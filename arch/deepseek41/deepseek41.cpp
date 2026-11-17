@@ -1446,7 +1446,12 @@ struct PskPlan {
     /* lever PSK-CR (ds41-pskcr, rad_psk_plan2): per prefill sequence bit 0 = a cone-replay chunk (empty: none) */
     std::vector<int32_t> flags;
 };
-static PskPlan g_psk_plan;     /* written by rad_psk_plan with every rank thread parked, read by the ranks' issue */
+/* written by rad_psk_plan with every rank thread parked, read by the ranks' issue. tp8 S5 + S6 merge: one plan a step in
+ * flight, by step number -- with lanes a lane's tail part is issued after other lanes' heads registered their steps'
+ * plans (one machine, one lane: the latest step's, as one plan was). */
+static constexpr int kPskPlans = 8;
+static PskPlan g_psk_plans[kPskPlans];
+static PskPlan& psk_slot(int step) { return g_psk_plans[(unsigned)step % (unsigned)kPskPlans]; }
 static int64_t psk_cone(int64_t n_layer, int64_t window, int64_t l) { return kPskBase + (n_layer - 1 - l) * window; }
 static int64_t psk_kv_cone(int64_t n_layer, int64_t window, int64_t l) { return psk_cone(n_layer, window, l); }
 /* The rows a prefill segment of `n` rows runs at a layer of cone C, its next target `ahead` rows past its end. */
@@ -1457,7 +1462,9 @@ static int64_t psk_rows(int64_t C, int32_t ahead, int64_t n) {
 }
 /* The plan for this trunk pass, or null. */
 static const PskPlan* psk_hint(const RadBatch* b) {
-    return b && b->draft_pass == 0 && g_psk_plan.step >= 0 && g_psk_plan.step == b->step ? &g_psk_plan : nullptr;
+    if (!b || b->draft_pass != 0 || b->step < 0) return nullptr;
+    const PskPlan& p = psk_slot(b->step);
+    return p.step >= 0 && p.step == b->step ? &p : nullptr;
 }
 /* A prefill sequence's `ahead`: the plan's, else design 1's (0) under ds41_psk >= 1, else no cut. */
 static int32_t psk_ahead(const PskPlan* p, size_t i) {
@@ -6083,6 +6090,12 @@ static int pp_send_after(const Model& m, int l) {
     if (m.pp_rank == 0 && m.pp_h > 0 && l == m.pp_h - 1) return RAD_PP_X1;
     return -1;
 }
+/* tp8 S5 + S6 merge: whether the leader's pass part `part` (abi/rad_pp.h) runs held layer l -- the head part the layers
+ * before the cut [0, h), the tail part those after it [t, n); the whole pass (one lane, the follower, one machine) all */
+static bool pp_in_part(const Model& m, int part, int l) {
+    if (!m.pp || m.pp_rank != 0 || part == RAD_PP_PART_WHOLE) return true;
+    return part == RAD_PP_PART_HEAD ? l < m.pp_h : l >= m.pp_t;
+}
 
 /* `psk_only`: a one-prefill-sequence step step() hands over for lever PSK alone (no BI segmenting; the BI stats skip it) */
 static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vector<BiSeg>& sg, bool psk_only = false) {
@@ -6252,14 +6265,22 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                         praw(batch->cu_seqlens + s.s0, RAD_I32, 1), brow_slice(m.bi_cu, s.k, 1, 2));
 
     /* the step's head ops: as step() (per-token, over the step); tp8 S6: on a pipeline node as step() does them -- the
-     * leader's lookup, X1 at W(0, t), the streams where the node's first layer is layer 0's successor of the lookup */
+     * leader's lookup, X1 at W(0, t), the streams where the node's first layer is layer 0's successor of the lookup.
+     * tp8 S5 + S6 merge: the leader's pass part as step()'s (the head: the prologue, layers [0, h), X1's send; the tail:
+     * the prologue but the lookup and the head's Engram ids, every layer's cut computed so `cur` is the head's at the
+     * boundary, X2's receive at t, layers [t, n)) */
+    RadPpInfo ppi{};
+    if (m.pp) ppi = rad_pp_query();
+    const int part = m.pp && m.pp_rank == 0 ? ppi.part : RAD_PP_PART_WHOLE;
+    const bool run_head = part != RAD_PP_PART_TAIL, run_tail = part != RAD_PP_PART_HEAD;
     media_route(m, batch);
-    if (!m.pp || m.pp_rank == 0) {
+    if ((!m.pp || m.pp_rank == 0) && run_head) {
         RAD_ISSUE_N(x, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token), brows(m.xcol, T));
         m.mrows.step(x, batch, m.xcol, T);
         if (m.embed_ar) RAD_ISSUE_N(x, m.embed_ar, T * D, brows(m.xcol, T), RAD_NONE);
     }
-    if (m.pp && m.pp_h == 0 && !pp_cross(x, m, batch, RAD_PP_X1, 0, T)) return;
+    if (m.pp && m.pp_h == 0 && run_head && !pp_cross(x, m, batch, RAD_PP_X1, 0, T)) return;
+    if (m.pp && m.pp_h == 0 && !run_tail) return;   /* tp8 S5: at W(0, t) the leader's head part ends with X1's send */
     if (!(m.pp && m.pp_rank == 1 && m.pp_h > 0)) {
         for (int64_t i = 0; i < c.hc; ++i)
             RAD_ISSUE_N(x, m.expand, T, brows(m.xcol, T), bcol(m.h0, i * D, D, T));
@@ -6274,7 +6295,7 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
     media_tokens(x, m, batch, T);
     ti_note(x, m);   /* lever TI */
     for (auto& L : m.layers) {
-        if (!L.e_ids) continue;
+        if (!L.e_ids || !pp_in_part(m, part, L.l)) continue;   /* tp8 S5 + S6: once a step, in its layer's part */
         const int l = L.l;
         const auto* tk = kv_batch(batch, m.tok);
         const int32_t* tk_idx = tk ? tk->state_index : nullptr;
@@ -6334,7 +6355,7 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
     for (auto& L : m.layers) {
         /* tp8 S3 / S6: another node's layer issues nothing, but its cut is computed below (the rows a crossing at the
          * next held layer carries are the previous layer's) */
-        const bool held = m.lr.held(L.l);
+        const bool held = m.lr.held(L.l) && pp_in_part(m, part, L.l);   /* tp8 S5 + S6: or the other part's */
         const int l = held ? L.l : (int)(&L - m.layers.data());
         const int64_t r = held ? L.r : c.ratio[(size_t)l];
         /* tp8 S6: the receiver's first layer after the cut starts from the crossing: its live rows are the previous
@@ -6433,7 +6454,7 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
              * receiver's layers run none either, and the copied source's entries cross all the same) */
             if (const int ring = held ? pp_send_after(m, l) : -1; ring >= 0) {
                 if (!pp_cross(x, m, batch, ring, T, 0)) return;
-                if (ring == RAD_PP_X2) {
+                if (ring == RAD_PP_X2 || !run_tail) {   /* (tp8 S5 + S6: the leader's head part ends with X1's send) */
                     bt_flush(x, m, batch);
                     return;
                 }
@@ -6995,7 +7016,7 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
             int64_t lo = 0, hi = 0;
             live_span(&lo, &hi);
             if (!pp_cross(x, m, batch, ring, lo, hi)) return;
-            if (ring == RAD_PP_X1) continue;
+            if (ring == RAD_PP_X1 && run_tail) continue;   /* (tp8 S5 + S6: the head part ends with X1's send) */
             bt_flush(x, m, batch);
             return;
         }
@@ -7145,15 +7166,30 @@ static void step(RadCtx* x, const RadBatch* batch) {
      * from there, and attn_sparse_sink recovers the base from it (docs/OPS.md). */
     const RadOperand wused = praw(wb->seqused, RAD_I32, S);
 
+    /* tp8 S5: the pass's lane (its rings) and, on the leader, its part (abi/rad_pp.h): a lane step's
+     * leader pass is issued as its head -- the lookup and X1's send -- and its tail -- the rest of
+     * the prologue, X2's receive at layer t and everything after -- with other lanes' passes between
+     * them. The tail re-runs the prologue's other ops (expand, the mixes, the rope tables, the token
+     * map) from the batch: what they write is a function of the batch, and the head's xcol / h0 /
+     * pre_f are overwritten at layer t by X2 and its boundary op before any read, as in the whole
+     * pass. One lane, the follower: the whole pass. tp8 S5 + S6 merge, W(h > 0, t): the head part is
+     * the prologue, layers [0, h) and X1's send after layer h - 1; the tail re-runs the prologue but
+     * for the lookup and the Engram ids of the head's layers (ngram_ids advances each Engram layer's
+     * token state: once a step), skips layers [0, h) and starts at X2's receive (pp_in_part). */
+    RadPpInfo ppi{};
+    if (m.pp) ppi = rad_pp_query();
+    const int part = m.pp && m.pp_rank == 0 ? ppi.part : RAD_PP_PART_WHOLE;
+    const bool run_head = part != RAD_PP_PART_TAIL, run_tail = part != RAD_PP_PART_HEAD;
     media_route(m, batch);
-    if (!m.pp || m.pp_rank == 0) {
+    if ((!m.pp || m.pp_rank == 0) && run_head) {
     RAD_ISSUE_N(x, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token), brows(m.xcol, T));
     m.mrows.step(x, batch, m.xcol, T);
     if (m.embed_ar) RAD_ISSUE_N(x, m.embed_ar, T * D, brows(m.xcol, T), RAD_NONE);
     }
     /* X1 at W(0, t): the leader's lookup out, the follower's in, where one process's lookup was (tp8 S6: at h > 0 X1 is
      * the residual after layer h - 1, below, and the follower's layer h starts from it: no streams of its own here) */
-    if (m.pp && m.pp_h == 0 && !pp_cross(x, m, batch, RAD_PP_X1, 0, T)) return;
+    if (m.pp && m.pp_h == 0 && run_head && !pp_cross(x, m, batch, RAD_PP_X1, 0, T)) return;
+    if (m.pp && m.pp_h == 0 && !run_tail) return;   /* tp8 S5: at W(0, t) the leader's head part ends with X1's send */
     if (!(m.pp && m.pp_rank == 1 && m.pp_h > 0)) {
     for (int64_t i = 0; i < c.hc; ++i)
         RAD_ISSUE_N(x, m.expand, T, brows(m.xcol, T), bcol(m.h0, i * D, D, T));
@@ -7178,7 +7214,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
      * where ngram_ids at its layer (and device-domain rows) made the device drain before every
      * gather and idle through it. */
     for (auto& L : m.layers) {
-        if (!L.e_ids) continue;
+        if (!L.e_ids || !pp_in_part(m, part, L.l)) continue;   /* tp8 S5 + S6: once a step, in its layer's part */
         const int l = L.l;
         const auto* tk = kv_batch(batch, m.tok);
         const int32_t* tk_idx = tk ? tk->state_index : nullptr;
@@ -7205,6 +7241,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
 
     for (auto& L : m.layers) {
         if (!m.lr.held(L.l)) continue;   /* tp8 S3: another node's layer */
+        if (!pp_in_part(m, part, L.l)) continue;   /* tp8 S5 + S6: the leader's other part's layer */
         const int l = L.l;
         const int64_t r = L.r;
         /* tp8 S4 / S6: the receiver's first layer after the cut (the leader's t, the follower's h > 0) starts from the
@@ -7665,7 +7702,10 @@ static void step(RadCtx* x, const RadBatch* batch) {
          * (the follower's t - 1: X2, then its pass ends; the leader's h - 1: X1, then its next layer is t) */
         if (const int ring = pp_send_after(m, L.l); ring >= 0) {
             if (!pp_cross(x, m, batch, ring, 0, T)) return;
-            if (ring == RAD_PP_X1) continue;
+            if (ring == RAD_PP_X1) {
+                if (!run_tail) return;   /* tp8 S5 + S6: the leader's head part ends with X1's send */
+                continue;
+            }
             bt_flush(x, m, batch);
             return;
         }
@@ -7884,6 +7924,8 @@ static int psk_plan_impl(int step, long long dec_tok, int n, const int32_t* ahea
     using namespace deepseek41;
     const int first = g_psk_first.load(std::memory_order_relaxed), nl = g_psk_nlayer.load(std::memory_order_relaxed);
     const int w = g_psk_window.load(std::memory_order_relaxed);
+    if (step < 0) return -1;
+    PskPlan& g_psk_plan = psk_slot(step);   /* (tp8 S5 + S6: this step's slot) */
     if (first <= 0 || nl <= first || n < 0 || (n > 0 && (!ahead || !rows))) {
         g_psk_plan.step = -1;
         return -1;
