@@ -23,6 +23,7 @@
 #include "rad_plugin.h"
 #include "r4d_ds41_ggml_pf.h"
 #include "r4d_plugin.h"
+#include "r4d_wkpf_table.h"
 
 #include <cmath>
 #include <cstdint>
@@ -151,11 +152,59 @@ void a11_check() {
     std::fflush(stdout);
 }
 
+/* tp8 loop A5c: RADIANCE_DS41_WKPF_TABLE's parse (malformed entries and unknown forms skipped, every one named) and its pick
+ * (shape + range, shape, type + range, type, else the shipped table: -1), on r4d_wkpf_table.h itself. */
+void a5c_check() {
+    auto known = [](int c) { return c == 0 || c == 326 || c == 334 || c == 350 || c == 366 || c == 414 || c == 9411; };
+    std::vector<std::string> skipped;
+    const auto t = r4d_wkpf::parse(
+        "q6_K:8192x1280=366,q6_K:8192x1280@49-1024=334,q6_K=350,q6_K@1025-2048=0,q8_0:1024x5120@49-96=9411,"
+        "q8_0=414,q6_K:8192x1280=999,q6_K:8192x1280@100-50=334,q6_K:8192=334,q4_K=326,q6_K:8192x1280@0-10=334,"
+        "q6_K:8192x1280=334x,=326,q6_K,,q5_K:1x1=326",
+        known, &skipped);
+    int bad = 0;
+    const size_t want_ok = 7, want_skip = 9;
+    if (t.size() != want_ok || skipped.size() != want_skip) {
+        std::printf("FAIL A5c parse: %zu entries (want %zu), %zu skipped (want %zu)\n", t.size(), want_ok, skipped.size(), want_skip);
+        for (const auto& s : skipped) std::printf("  skipped %s\n", s.c_str());
+        ++bad;
+    }
+    struct Want { int ty; long long N, K, M; int form; };   /* form -1: the shipped table */
+    const Want ws[] = {
+        { Q6_K, 8192, 1280, 1100, 366 },   /* the shape's plain entry (its range 49-1024 does not hold 1100) */
+        { Q6_K, 8192, 1280, 500, 334 },    /* the shape's ranged entry first */
+        { Q6_K, 8192, 1280, 1024, 334 }, { Q6_K, 8192, 1280, 1025, 366 },
+        { Q6_K, 512, 5120, 1100, 0 },      /* another shape: the type's ranged entry (1025-2048) */
+        { Q6_K, 512, 5120, 700, 350 },     /* ... outside it: the type's plain entry */
+        { Q6_K, 512, 5120, 4096, 350 },
+        { Q8_0, 1024, 5120, 64, 9411 }, { Q8_0, 1024, 5120, 97, 414 }, { Q8_0, 1536, 5120, 64, 414 },
+        { Q5_K, 1, 1, 64, 326 }, { Q5_K, 1280, 5120, 1100, -1 },   /* q5_K: only its 1x1 entry, the rest shipped */
+    };
+    for (const Want& w : ws) {
+        const int i = r4d_wkpf::pick(t, w.ty, w.N, w.K, w.M);
+        const int got = i < 0 ? -1 : t[(size_t)i].form;
+        ++g_cases;
+        if (got != w.form) {
+            std::printf("FAIL A5c pick %s %lldx%lld M=%lld: form %d, want %d\n", r4d_wkpf::type_name(w.ty), w.N, w.K, w.M, got, w.form);
+            ++bad;
+        }
+    }
+    if (!r4d_wkpf::parse(nullptr, known, nullptr).empty() || !r4d_wkpf::parse("", known, nullptr).empty()) {
+        std::printf("FAIL A5c: an unset / empty table has entries\n");
+        ++bad;
+    }
+    ++g_cases;
+    g_fail += bad;
+    std::printf("A5c WKPF table: %s (%d failures)\n", bad ? "FAIL" : "ok", bad);
+    std::fflush(stdout);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     const bool quick = argc > 1 && !std::strcmp(argv[1], "quick");
     a11_check();
+    a5c_check();
     const std::vector<int> Ks = quick ? std::vector<int>{ 768 } : std::vector<int>{ 256, 768, 1280 };
     const std::vector<int> Ms = quick ? std::vector<int>{ 49, 111 } : std::vector<int>{ 49, 64, 97, 111 };
     int fbuf[64];

@@ -16,12 +16,16 @@
 #include "r4d_ds41_ggml_pf.hip"
 #include "r4d_ds41_ggml_pf.h"
 #include "r4d_ds41_wmk.h"
+#include "r4d_wkpf_table.h"   /* tp8 loop A5c: RADIANCE_DS41_WKPF_TABLE */
 
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
+#include <string>
+#include <vector>
 
 namespace {
 /* ================================================================== gg_wk_kernel (ds41-wmk, BENCH prototype 13.11.2026)
@@ -1613,6 +1617,58 @@ int wkpf_form_tab(int ty, long long N, long long K) {
         if (e.ty == ty && e.N == N && e.K == K) return e.form;
     return kWkpfType(ty);
 }
+/* tp8 loop A5c (PREFILL round 14; audit DECISION item 5's serving half): RADIANCE_DS41_WKPF_TABLE at load overrides the table
+ * above for the shapes / row counts it names (r4d_wkpf_table.h: "type:NxK[@LO-HI]=form" / "type[@LO-HI]=form"), so a bench
+ * winner (326 vs 334 / 350 / 366 / a later form) is A/B'd in serving on one image. Unset: the shipped table (the published
+ * forms). A form here: 0 (the stock kernel with the part fold), a WKPF_FORMS code, a gg_wq code. Every form computes the part
+ * order's operations, so the table moves time, never bytes (366's TL: checked on cards by --perfwq's WMGVERDICT). Each entry
+ * prints one line the first time a launch takes it. */
+bool wkpf_form_known(int code) {
+    if (code == 0) return true;
+    if (code >= 9000) return wq_known(code);
+#define WKPF_K(mt, nt, wn, fi) if (code == pf_code(mt, nt, wn, fi, 0)) return true;
+    WKPF_FORMS(WKPF_K)
+#undef WKPF_K
+    return false;
+}
+struct WkpfEnv {
+    std::vector<r4d_wkpf::Ent> t;
+    std::unique_ptr<std::atomic<int>[]> used;
+};
+const WkpfEnv& wkpf_env() {
+    static const WkpfEnv* env = [] {
+        auto* e = new WkpfEnv;
+        const char* v = std::getenv("RADIANCE_DS41_WKPF_TABLE");
+        if (!v || !*v) return e;
+        std::vector<std::string> skipped;
+        e->t = r4d_wkpf::parse(v, wkpf_form_known, &skipped);
+        e->used.reset(new std::atomic<int>[e->t.size() + 1]);
+        for (size_t i = 0; i <= e->t.size(); ++i) e->used[i].store(0, std::memory_order_relaxed);
+        for (const std::string& s : skipped)
+            std::fprintf(stderr, "radiance: libr4d: RADIANCE_DS41_WKPF_TABLE entry %s skipped (tp8 loop A5c)\n", s.c_str());
+        std::fprintf(stderr, "radiance: libr4d: lever WMK's prefill rows take RADIANCE_DS41_WKPF_TABLE: %zu entries before the "
+                             "shipped form table, %zu skipped (tp8 loop A5c)\n", e->t.size(), skipped.size());
+        return e;
+    }();
+    return *env;
+}
+int wkpf_form_pick(int ty, long long N, long long K, long long M, bool* took) {
+    const WkpfEnv& env = wkpf_env();
+    *took = false;
+    if (!env.t.empty()) {
+        const int i = r4d_wkpf::pick(env.t, ty, N, K, M);
+        if (i >= 0) {
+            const r4d_wkpf::Ent& e = env.t[(size_t)i];
+            if (!env.used[(size_t)i].exchange(1, std::memory_order_relaxed))
+                std::fprintf(stderr, "radiance: libr4d: RADIANCE_DS41_WKPF_TABLE entry '%s' first taken by %s %lldx%lld at M %lld: "
+                                     "form %d (shipped %d) (tp8 loop A5c)\n", e.text.c_str(), r4d_wkpf::type_name(ty), N, K, M,
+                             e.form, wkpf_form_tab(ty, N, K));
+            *took = true;
+            return e.form;
+        }
+    }
+    return wkpf_form_tab(ty, N, K);
+}
 template <int T, int MT, int NT, int WN, int FI>
 int wkpf_launch_f(RadStream s, bool f32out, const GgTiledArgs& A) {
     const dim3 grid((unsigned)((A.M + 16 * MT - 1) / (16 * MT)), (unsigned)((A.N + 16 * NT * WN - 1) / (16 * NT * WN)));
@@ -1654,7 +1710,11 @@ int r4d_gg_wkpf_run(RadStream s, int ty, bool f32out, const uint16_t* x, long lo
     A.y = y; A.y_ld = y_ld;
     A.M = (int)M; A.N = (int)N; A.K = (int)K;
     A.x_al = 1; A.tab_bytes = 0;
-    if (!g_wkpf_follow) form = g_wkpf_default >= 0 ? g_wkpf_default : wkpf_form_tab(ty, N, K);
+    /* tp8 loop A5c: the env table first; `wkpf_env_took` -- an env entry took this launch, so no built-in rule below may change it
+     * (merging the DRAFTER track's 14f2ee6 q8_0 49-160-row rule: guard it with !wkpf_env_took) */
+    bool wkpf_env_took = false;
+    if (!g_wkpf_follow) form = g_wkpf_default >= 0 ? g_wkpf_default : wkpf_form_pick(ty, N, K, M, &wkpf_env_took);
+    (void)wkpf_env_took;
     g_wkpf_last.store(form, std::memory_order_relaxed);
     switch (ty) {
     case GG_Q8_0: return wkpf_launch_t<GG_Q8_0>(s, form, f32out, A);
