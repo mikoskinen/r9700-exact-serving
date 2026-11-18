@@ -1079,6 +1079,15 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
             la = &gate_args;
         }
     }
+    /* tp8 loop M6F (RADIANCE_AR_SETS=2): a collective issued on lane 1 takes the row's second instance set, so a pass on
+     * the second stream never shares an instance's slots with one on stream 0 */
+    RadArgs set_args;
+    if (ip.instance1 && lane_ == 1) {
+        set_args = *la;
+        set_args.instance = ip.instance1;
+        la = &set_args;
+        ++ar_set1_issues_;
+    }
 
     int s;
     if (profiling_ && dom == RAD_DOMAIN_HOST) {

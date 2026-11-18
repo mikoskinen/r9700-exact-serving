@@ -63,6 +63,9 @@ struct IssuePlan {
     int              gate_n_p = 0;
     /* Resolved::ranged_div: an issued value this does not divide is refused. 0 for most rows. */
     int64_t          ranged_div = 0;
+    /* tp8 loop M6F (RADIANCE_AR_SETS=2): a collective row's second instance, taken in place of args.instance by an
+     * issue on lane 1 (Resolved::instance1); null for every other row and without the env. */
+    void*            instance1 = nullptr;
 };
 
 /* Per declared op. Trivially copyable: it holds offsets into two flat Ctx-owned arrays (bucket
@@ -276,6 +279,7 @@ public:
      * the constraints on a second lane. */
     RadStream       cur_stream() const { return lane_ ? lane1_ : stream_; }
     int             lane()       const { return lane_; }
+    long long       ar_set1_issues() const { return ar_set1_issues_; }   /* tp8 loop M6F */
     int             set_lane(int lane);
     /* Builds the second stream and its events on first use; free when no lane is asked for. */
     int             lane_init();
@@ -770,6 +774,8 @@ private:
     RadStream lane1_      = nullptr;
     bool      own_lane1_  = false;
     int       lane_       = 0;
+    /* tp8 loop M6F: collectives issued on lane 1 with the row's second instance set (RADIANCE_AR_SETS=2) */
+    long long ar_set1_issues_ = 0;
     RadEvent  lane_ev_[2] = { nullptr, nullptr };
     /* An op was issued on lane 1 since lane 1 was last joined into lane 0; lane 0 joins it before
      * an op outside the second lane's window (Ctx::issue_body). */
