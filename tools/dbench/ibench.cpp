@@ -8,6 +8,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <functional>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -16,7 +17,7 @@
 #include <string>
 #include <vector>
 
-#include "rad_abi.h"
+#include "r4d_ds41_sparse.hip"   /* whole: the stock decode-band kernel's helpers for the exact variants below */
 
 const void** r4d_dispatch_log = nullptr;
 int r4d_dispatch_cap = 0;
@@ -24,8 +25,152 @@ int r4d_dispatch_n = 0;
 unsigned int* r4d_8a8_split_ctr(RadStream, const void*) { return nullptr; }
 int r4d_f32dec_rgs_form(int) { return 0; }
 
-extern "C" int r4d_rad_ds41_index_score(const RadArgs* a, RadStream s);
-void r4d_ix_ni_set(int v);
+
+/* lever IXQ (round 19, bench only): the stock decode-band kernel with q widened to f32 ONCE (a launch before), so the dots' q operands
+ * come from scalar loads as the f32 values the stock form converts in its loop (the same values, the same fmaf chain in d order, the
+ * same roundings and head-order sum = the stock bytes); NH heads a pass (stock 4). */
+namespace ix {
+__global__ void widen_kernel(const uint16_t* q, float* qf, long n) {
+    const long i = (long)blockIdx.x * 256 + threadIdx.x;
+    if (i < n) qf[i] = __uint_as_float((uint32_t)q[i] << 16);
+}
+template <int HS, int NH>
+__device__ __forceinline__ float score_entry_f(const DsScoreArgs& a, const float* qf, long m, const uint16_t* kp, float* part,
+                                               int e, int sub, int h0, int h1) {
+    constexpr int DM = 128, EPB = 256 / HS;
+    float acc = 0.0f;
+    if (kp) {
+        float k[DM];
+#pragma unroll
+        for (int c = 0; c < DM / 8; ++c) {
+            const uint4 v = *(const uint4*)(kp + c * 8);
+            k[c * 8 + 0] = bf16w_lo(v.x); k[c * 8 + 1] = bf16w_hi(v.x);
+            k[c * 8 + 2] = bf16w_lo(v.y); k[c * 8 + 3] = bf16w_hi(v.y);
+            k[c * 8 + 4] = bf16w_lo(v.z); k[c * 8 + 5] = bf16w_hi(v.z);
+            k[c * 8 + 6] = bf16w_lo(v.w); k[c * 8 + 7] = bf16w_hi(v.w);
+        }
+        const float* qrow = qf + m * (long)a.H * DM;
+        const uint16_t* wrow = a.w + m * a.wr;
+        for (int h = h0; h < h1; h += NH) {
+            const float* qh[NH];
+#pragma unroll
+            for (int u = 0; u < NH; ++u) qh[u] = qrow + (long)(h + u < h1 ? h + u : h) * DM;
+            float dd[NH];
+#pragma unroll
+            for (int u = 0; u < NH; ++u) dd[u] = 0.0f;
+#pragma unroll
+            for (int d = 0; d < DM; ++d)
+#pragma unroll
+                for (int u = 0; u < NH; ++u) dd[u] = __builtin_fmaf(qh[u][d], k[d], dd[u]);
+#pragma unroll
+            for (int u = 0; u < NH; ++u) {
+                if (h + u >= h1) break;
+                const int hh = h + u;
+                const float dot = ds_round_bf16(dd[u]);
+                const float wh = ds_round_bf16(ds_bf(wrow[(long)hh * a.wc]) * a.wscale);
+                const float c = ds_round_bf16((dot < 0.0f ? 0.0f : dot) * wh);
+                if (HS == 1) acc = acc + c;
+                else part[hh * EPB + e] = c;
+            }
+        }
+    }
+    if (HS > 1) {
+        __syncthreads();
+        if (sub == 0 && kp) {
+            acc = 0.0f;
+            for (int hh = 0; hh < a.H; ++hh) acc = acc + part[hh * EPB + e];
+        }
+        __syncthreads();
+    }
+    return acc;
+}
+/* lever IXS (round 19, bench only): the STOCK entry code byte for byte (bf16 q words through scalar loads, 4 heads a pass, the same
+ * fmaf order) with __builtin_amdgcn_sched_barrier(0) every G steps of the unrolled d loop: the compiler cannot hoist all 256 scalar q
+ * loads of a 4-head pass ahead (the stock kernel's 225 SGPR spills, -Rpass-analysis); scheduling only, the same operations. */
+template <int HS, int G>
+__device__ __forceinline__ float score_entry_s(const DsScoreArgs& a, long m, const uint16_t* kp, float* part, int e, int sub, int h0, int h1) {
+    constexpr int DM = 128, EPB = 256 / HS;
+    float acc = 0.0f;
+    if (kp) {
+        float k[DM];
+#pragma unroll
+        for (int c = 0; c < DM / 8; ++c) {
+            const uint4 v = *(const uint4*)(kp + c * 8);
+            k[c * 8 + 0] = bf16w_lo(v.x); k[c * 8 + 1] = bf16w_hi(v.x);
+            k[c * 8 + 2] = bf16w_lo(v.y); k[c * 8 + 3] = bf16w_hi(v.y);
+            k[c * 8 + 4] = bf16w_lo(v.z); k[c * 8 + 5] = bf16w_hi(v.z);
+            k[c * 8 + 6] = bf16w_lo(v.w); k[c * 8 + 7] = bf16w_hi(v.w);
+        }
+        const uint32_t* qrow = (const uint32_t*)(a.q + m * a.qr);
+        const uint16_t* wrow = a.w + m * a.wr;
+        for (int h = h0; h < h1; h += 4) {
+            const int nh = min(4, h1 - h);
+            const uint32_t* q0 = qrow + (long)h * (DM / 2);
+            const uint32_t* q1 = qrow + (long)(nh > 1 ? h + 1 : h) * (DM / 2);
+            const uint32_t* q2 = qrow + (long)(nh > 2 ? h + 2 : h) * (DM / 2);
+            const uint32_t* q3 = qrow + (long)(nh > 3 ? h + 3 : h) * (DM / 2);
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+#pragma unroll
+            for (int i = 0; i < DM / 2; ++i) {
+                const uint32_t w0 = q0[i], w1 = q1[i], w2 = q2[i], w3 = q3[i];
+                d0 = __builtin_fmaf(bf16w_lo(w0), k[2 * i], d0);
+                d1 = __builtin_fmaf(bf16w_lo(w1), k[2 * i], d1);
+                d2 = __builtin_fmaf(bf16w_lo(w2), k[2 * i], d2);
+                d3 = __builtin_fmaf(bf16w_lo(w3), k[2 * i], d3);
+                d0 = __builtin_fmaf(bf16w_hi(w0), k[2 * i + 1], d0);
+                d1 = __builtin_fmaf(bf16w_hi(w1), k[2 * i + 1], d1);
+                d2 = __builtin_fmaf(bf16w_hi(w2), k[2 * i + 1], d2);
+                d3 = __builtin_fmaf(bf16w_hi(w3), k[2 * i + 1], d3);
+                if constexpr (G > 0) { if (i % G == G - 1) __builtin_amdgcn_sched_barrier(0); }
+            }
+            const float dd[4] = { d0, d1, d2, d3 };
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                if (u >= nh) break;
+                const int hh = h + u;
+                const float dot = ds_round_bf16(dd[u]);
+                const float wh = ds_round_bf16(ds_bf(wrow[(long)hh * a.wc]) * a.wscale);
+                const float c = ds_round_bf16((dot < 0.0f ? 0.0f : dot) * wh);
+                if (HS == 1) acc = acc + c;
+                else part[hh * EPB + e] = c;
+            }
+        }
+    }
+    if (HS > 1) {
+        __syncthreads();
+        if (sub == 0 && kp) {
+            acc = 0.0f;
+            for (int hh = 0; hh < a.H; ++hh) acc = acc + part[hh * EPB + e];
+        }
+        __syncthreads();
+    }
+    return acc;
+}
+template <int HS, int NH>
+__global__ __launch_bounds__(256) void score_f_kernel(DsScoreArgs a, const float* qf) {
+    constexpr int EPB = 256 / HS;
+    float* part = (float*)r4d_ds41_sparse_dyn;
+    const int lane = threadIdx.x & 31, wave = __builtin_amdgcn_readfirstlane((int)(threadIdx.x >> 5));
+    const int grp = wave / HS, sub = wave % HS;
+    const int e = grp * 32 + lane;
+    const long jb = (long)blockIdx.x * EPB, j = jb + e;
+    const int hp = (a.H + HS - 1) / HS, h0 = sub * hp, h1 = min(a.H, h0 + hp);
+    for (long m = blockIdx.y; m < a.M; m += gridDim.y) {
+        float* srow = a.sc + m * a.sr;
+        const long reach = m < a.Mv ? ((long)a.pos[m * a.ps] + 1) / a.ratio : 0;
+        if (jb >= reach) {
+            if (sub == 0 && j < a.C && !a.ni) srow[j * a.scs] = -kDsInf;
+            continue;
+        }
+        const int s = ds_seq_of_row(a.cu, a.cs, a.S, a.row0 + m);
+        const uint16_t* kp = ds_entry_key(a, s, j, reach);
+        float acc;
+        if constexpr (NH >= 100) acc = score_entry_s<HS, NH - 100>(a, m, kp, part, e, sub, h0, h1);   /* IXS: G = NH - 100 */
+        else acc = score_entry_f<HS, NH>(a, qf, m, kp, part, e, sub, h0, h1);
+        if (sub == 0 && j < a.C && !(a.ni && j >= reach)) srow[j * a.scs] = kp ? ds_round_bf16(acc) : -kDsInf;
+    }
+}
+}  // namespace ix
 
 #define CK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) { std::fprintf(stderr, "%s:%d %s: %s\n", __FILE__, __LINE__, #x, hipGetErrorString(e_)); std::exit(2); } } while (0)
 
@@ -120,5 +265,64 @@ int main(int argc, char** argv) {
     }
     std::sort(c.begin(), c.end());
     std::printf("  index_score warm %.2f us, cold %.2f us; f32 fma floor at 24 TFLOPS %.2f us\n", warm, c[c.size() / 2], fma * 2 / 24e12 * 1e6);
+    /* lever IXQ: the same op (no keep, bf16 keys, part 0) through the variant, bytes vs the stock plane */
+    std::vector<float> ref((size_t)M * C), got((size_t)M * C);
+    CK(hipMemset(dsc, 0x5A, scb)); run(); CK(hipStreamSynchronize(st)); CK(hipMemcpy(ref.data(), dsc, scb, hipMemcpyDeviceToHost));
+    float* dqf; CK(hipMalloc(&dqf, (size_t)M * H * D * 4));
+    DsScoreArgs s{};
+    s.q = (const uint16_t*)dq; s.w = (const uint16_t*)dw; s.kc = (const uint16_t*)dk; s.bt = (const int*)dbt; s.pos = (const int*)dpos;
+    s.cu = (const int*)dcu; s.sc = (float*)dsc; s.keep = nullptr; s.qr = (long)H * D; s.wr = H; s.wc = 1; s.btr = nbt; s.btc = 1; s.nblk = nblk;
+    s.ps = 1; s.cs = 1; s.sr = C; s.scs = 1; s.row0 = 0; s.kr = 0; s.kcs = 0; s.nbt = nbt; s.S = S; s.M = M; s.Mv = M; s.C = C; s.H = H;
+    s.ratio = ratio; s.cbs = cbs; s.slot = slot; s.block = 1; s.bshift = 0; s.kmx = 0; s.wscale = (float)(1.0 / std::sqrt((double)D * H)); s.ni = ni;
+    const int epb = 256 / hs;
+    const dim3 grid((unsigned)((C + epb - 1) / epb), (unsigned)M);
+    const uint32_t lds = hs > 1 ? (uint32_t)(H * epb * 4) : 0u;
+    const long nq = (long)M * H * D;
+    int widen = 1;
+    auto variant = [&](auto kern) {
+        return [&, kern]() {
+            if (widen) hipLaunchKernelGGL(ix::widen_kernel, dim3((unsigned)((nq + 255) / 256)), dim3(256), 0, st, (const uint16_t*)dq, dqf, nq);
+            hipLaunchKernelGGL(kern, grid, dim3(256), lds, st, s, (const float*)dqf);
+        };
+    };
+#define IXP(N) switch (hs) { case 1: return ix::score_f_kernel<1, N>; case 2: return ix::score_f_kernel<2, N>; case 4: return ix::score_f_kernel<4, N>; default: return ix::score_f_kernel<8, N>; }
+    auto pick = [&](int nh) -> void (*)(DsScoreArgs, const float*) {
+        if (nh == 102) { IXP(102) }
+        if (nh == 104) { IXP(104) }
+        if (nh == 108) { IXP(108) }
+        if (nh == 116) { IXP(116) }
+        if (nh == 132) { IXP(132) }
+        if (nh == 100) { IXP(100) }
+        if (nh == 164) { IXP(164) }
+        IXP(4)
+    };
+    /* control: the stock kernel symbol itself launched directly (no R4D_EMIT), the same grid / LDS */
+    auto stockd = [&]() -> void (*)(DsScoreArgs) { switch (hs) { case 1: return ds41_index_score_kernel<1>; case 2: return ds41_index_score_kernel<2>;
+        case 4: return ds41_index_score_kernel<4>; default: return ds41_index_score_kernel<8>; } }();
+    for (int nh : { -1, 100, 116, 164 }) {
+        widen = nh >= 0 && nh < 100;
+        std::function<void()> f;
+        if (nh < 0) f = [&]() { hipLaunchKernelGGL(stockd, grid, dim3(256), lds, st, s); };
+        else f = variant(pick(nh));
+        CK(hipMemset(dsc, 0x5A, scb)); f(); CK(hipStreamSynchronize(st)); CK(hipMemcpy(got.data(), dsc, scb, hipMemcpyDeviceToHost));
+        const long nd = [&]() { long n = 0; for (size_t i = 0; i < ref.size(); ++i) n += std::memcmp(&ref[i], &got[i], 4) != 0; return n; }();
+        for (int i = 0; i < 5; ++i) f();
+        CK(hipStreamSynchronize(st)); CK(hipEventRecord(e0, st));
+        for (int i = 0; i < iters; ++i) f();
+        CK(hipEventRecord(e1, st)); CK(hipEventSynchronize(e1)); CK(hipEventElapsedTime(&ms, e0, e1));
+        const double vw = ms * 1000.0 / iters;
+        std::vector<double> vc;
+        for (int i = 0; i < 40; ++i) {
+            hipLaunchKernelGGL(flush_read, dim3(2048), dim3(256), 0, st, (const uint4*)dcold, ((size_t)256 << 20) / 16, (unsigned*)dsink);
+            CK(hipEventRecord(e0, st)); f(); CK(hipEventRecord(e1, st)); CK(hipEventSynchronize(e1));
+            CK(hipEventElapsedTime(&ms, e0, e1)); vc.push_back(ms * 1000.0);
+        }
+        std::sort(vc.begin(), vc.end());
+        if (nh < 0) std::printf("  stock kernel launched directly warm %.2f us, cold %.2f us [plane vs stock: %ld of %zu differ]\n", vw, vc[vc.size() / 2], nd, ref.size());
+        else if (nh >= 100) std::printf("  IXS (stock code, sched barrier every %d d-steps) warm %.2f us, cold %.2f us [plane vs stock: %ld of %zu differ]\n",
+                                   nh - 100, vw, vc[vc.size() / 2], nd, ref.size());
+        else std::printf("  IXQ (q widened once + the scored kernel, %d heads a pass) warm %.2f us, cold %.2f us [plane vs stock: %ld of %zu differ]\n",
+                         nh, vw, vc[vc.size() / 2], nd, ref.size());
+    }
     return 0;
 }
