@@ -2262,8 +2262,13 @@ struct FzKvNone {};
  * KV (rmsnorm_rope_roundtrip_kv_store, lever K1 fold c): the quant step also writes each bf16 it stores in
  * y to the row's cache slot, as kv_store_bf16 copies y's row there (kv_store_kernel: slot s < 0 or
  * s / block_size >= n_blocks stores nothing; else entry (s / block_size, s % block_size) of the one head,
- * K = y[0, n/2) at [0, n/2), V = y[n/2, n) at [n/2, n)): the same bytes, without the second launch. */
-template <bool WF32, uint32_t THR, bool KV = false, bool W8 = false>
+ * K = y[0, n/2) at [0, n/2), V = y[n/2, n) at [n/2, n)): the same bytes, without the second launch.
+ * VT > 0 (lever NRV, DRAFTER track 19.11.2026 round 20): THR real threads compute the row's sum of squares in the order
+ * a VT-thread launch does (thread t holds virtual threads t + k THR, k < VT / THR: each one's column chain and its own
+ * wave sum, the wave totals then added in virtual-wave order), so a decode row's bits are the VT-wide launch's while the
+ * workgroup is VT / THR times narrower (the kv fold's 1024-thread rows co-reside with a GEMM beside them). Everything
+ * after the sum is elementwise (the norm's scale, the rope pairs, the 32-column quant groups = one wave's lanes). */
+template <bool WF32, uint32_t THR, bool KV = false, bool W8 = false, uint32_t VT = 0>
 __global__ __launch_bounds__(THR) void norm_rope_rt_kernel(
     const uint16_t* __restrict__ x, uint32_t x_ld, const void* __restrict__ w,
     uint16_t* __restrict__ y, uint32_t y_ld, uint32_t n, float eps, float wadd, float mult,
@@ -2295,10 +2300,41 @@ __global__ __launch_bounds__(THR) void norm_rope_rt_kernel(
 #pragma unroll
         for (int c = 0; c < kFzCols; ++c) {
             xv[c] = bf16_to_f32(xb[c]);
-            if (i0 + (uint32_t)c * THR < n) ss += xv[c] * xv[c];
+            if constexpr (VT == 0)
+                if (i0 + (uint32_t)c * THR < n) ss += xv[c] * xv[c];
         }
     }
-    ss = fz_block_sum<THR / kFzWave>(ss, lds);
+    if constexpr (VT == 0) {
+        ss = fz_block_sum<THR / kFzWave>(ss, lds);
+    } else {   /* lever NRV: fz_block_sum<VT / kFzWave> of a VT-thread launch, its virtual threads' chains in order */
+        static_assert(VT % THR == 0 && THR % kFzWave == 0, "norm_rope_rt_kernel: VT a multiple of THR");
+        __shared__ float vl[VT / kFzWave];
+        const uint32_t lane = threadIdx.x & (kFzWave - 1), wave = threadIdx.x / kFzWave;
+#pragma unroll
+        for (uint32_t k = 0; k < VT / THR; ++k) {
+            const uint32_t v = threadIdx.x + k * THR;
+            float sv = 0.0f;
+#pragma unroll 1
+            for (uint32_t i0 = v; i0 < n; i0 += (uint32_t)kFzCols * VT) {
+#pragma unroll
+                for (int c = 0; c < kFzCols; ++c) {
+                    const uint32_t i = i0 + (uint32_t)c * VT;
+                    if (i < n) {
+                        const float xf = bf16_to_f32(xr[i]);
+                        sv += xf * xf;
+                    }
+                }
+            }
+            sv = r4d_wave_sum(sv);
+            if (lane == 0) vl[wave + k * (THR / kFzWave)] = sv;
+        }
+        __syncthreads();
+        float s2 = 0.0f;
+#pragma unroll
+        for (uint32_t q = 0; q < VT / kFzWave; ++q) s2 += vl[q];
+        ss = s2;
+        (void)lds;
+    }
     const float s = rsqrtf(ss / (float)n + eps);
     if (one) {
 #pragma unroll
@@ -2621,6 +2657,17 @@ int fz_rope_args(const RadArgs* a, const RadTensor& x, const RadTensor& cs, cons
 // Most columns the fused norm holds in LDS (the row as bf16); the row's constraint says the same.
 constexpr long kFzMaxN = 16384;
 
+/* Lever NRV (DRAFTER track 19.11.2026 round 20): 0 = today's launch; 256 / 512 = the fused norm_rope_rt's 1024-thread
+ * launches (r4d_act_threads at <= 32 rows: the decode band's kv fold pieces, kBiNorm) on that many real threads with the
+ * 1024-wide sum order (norm_rope_rt_kernel VT 1024): the same bytes. Start value RADIANCE_DS41_NRV; bench hook r4d_nrv_pin. */
+static int nrv_env() {
+    const char* e = std::getenv("RADIANCE_DS41_NRV");
+    const int v = e ? std::atoi(e) : 0;
+    return v == 256 || v == 512 ? v : 0;
+}
+std::atomic<int> g_nrv{nrv_env()};
+extern "C" void r4d_nrv_pin(int v) { g_nrv.store(v == 256 || v == 512 || v == 1 || v == 2 ? v : 0, std::memory_order_relaxed); }   /* 1 / 2: bench controls, today's kernel at 256 / 512 threads (VT 0) */
+
 /* x [M, n] (rows as rmsnorm reads them), w, y [M, n], cos_sin, positions; with KV
  * (rmsnorm_rope_roundtrip_kv_store) then kv_store_bf16's slot_mapping [M] and kv_cache [n_blocks, 1,
  * block_size, n] (block_size and kv_dtype bf16 as kv_store declares them). */
@@ -2674,13 +2721,17 @@ int norm_rope_rt_launch(const RadArgs* a, RadStream stream) {
     }
     const int thr = r4d_act_threads((int)M, (int)n);
     const uint32_t lds = (uint32_t)(n * sizeof(uint16_t));
-#define FZ_NRQ(WF, T, W)                                                                          \
-    R4D_EMIT(stream, (norm_rope_rt_kernel<WF, T, KV, W>), dim3(r4d_cliff_rows((uint32_t)M, 1, T / kFzWave)), \
+    /* lever NRV: a 1024-wide launch's rows on g_nrv (256 / 512) real threads, the 1024-wide sum order kept */
+    const int nrv = thr == 1024 ? g_nrv.load(std::memory_order_relaxed) : 0;
+#define FZ_NRQ(WF, T, W, V)                                                                       \
+    R4D_EMIT(stream, (norm_rope_rt_kernel<WF, T, KV, W, V>), dim3(r4d_cliff_rows((uint32_t)M, 1, T / kFzWave)), \
              dim3(T), lds, (const uint16_t*)x.data, (uint32_t)x_ld, (const void*)w.data,          \
              (uint16_t*)y.data, (uint32_t)y.stride[0], (uint32_t)n, eps, wadd, mult, (uint32_t)M, \
              r, (int)block, fmt, sc, kv)
 #define FZ_NRQ_W(WF, W)                                                                           \
-    return thr == 1024 ? FZ_NRQ(WF, 1024, W) : thr == 512 ? FZ_NRQ(WF, 512, W) : FZ_NRQ(WF, 256, W)
+    return nrv == 256 ? FZ_NRQ(WF, 256, W, 1024) : nrv == 512 ? FZ_NRQ(WF, 512, W, 1024) :      \
+           nrv == 1 ? FZ_NRQ(WF, 256, W, 0) : nrv == 2 ? FZ_NRQ(WF, 512, W, 0) :                   \
+           thr == 1024 ? FZ_NRQ(WF, 1024, W, 0) : thr == 512 ? FZ_NRQ(WF, 512, W, 0) : FZ_NRQ(WF, 256, W, 0)
     if constexpr (KV) {
         if (w8) {
             if (w.dtype == RAD_F32) FZ_NRQ_W(true, true);
