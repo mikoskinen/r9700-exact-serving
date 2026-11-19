@@ -146,6 +146,101 @@ __device__ __forceinline__ float score_entry_s(const DsScoreArgs& a, long m, con
     }
     return acc;
 }
+/* lever IXL (round 19, bench only): the row's q parked in LDS as f32 once a block (the values the stock form converts in its loop),
+ * read by every lane at one address (an LDS broadcast, 16 bytes = 4 d-steps a read) instead of 256 scalar loads a 4-head pass (the
+ * stock kernel's 225 SGPR spills); the same fmaf chain in d order per (entry, head), the same roundings, the same head-order sum. */
+template <int HS>
+__device__ __forceinline__ float score_entry_l(const DsScoreArgs& a, const float* qs, long m, const uint16_t* kp, float* part,
+                                               int e, int sub, int h0, int h1) {
+    constexpr int DM = 128, EPB = 256 / HS;
+    float acc = 0.0f;
+    if (kp) {
+        float k[DM];
+#pragma unroll
+        for (int c = 0; c < DM / 8; ++c) {
+            const uint4 v = *(const uint4*)(kp + c * 8);
+            k[c * 8 + 0] = bf16w_lo(v.x); k[c * 8 + 1] = bf16w_hi(v.x);
+            k[c * 8 + 2] = bf16w_lo(v.y); k[c * 8 + 3] = bf16w_hi(v.y);
+            k[c * 8 + 4] = bf16w_lo(v.z); k[c * 8 + 5] = bf16w_hi(v.z);
+            k[c * 8 + 6] = bf16w_lo(v.w); k[c * 8 + 7] = bf16w_hi(v.w);
+        }
+        const uint16_t* wrow = a.w + m * a.wr;
+        for (int h = h0; h < h1; h += 4) {
+            const int nh = min(4, h1 - h);
+            const float4* qa[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) qa[u] = (const float4*)(qs + (long)(u < nh ? h + u : h) * DM);
+            float dd[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+#pragma unroll
+            for (int i4 = 0; i4 < DM / 4; ++i4) {
+                float4 qv[4];
+#pragma unroll
+                for (int u = 0; u < 4; ++u) qv[u] = qa[u][i4];
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    dd[u] = __builtin_fmaf(qv[u].x, k[4 * i4 + 0], dd[u]);
+                    dd[u] = __builtin_fmaf(qv[u].y, k[4 * i4 + 1], dd[u]);
+                    dd[u] = __builtin_fmaf(qv[u].z, k[4 * i4 + 2], dd[u]);
+                    dd[u] = __builtin_fmaf(qv[u].w, k[4 * i4 + 3], dd[u]);
+                }
+                if (i4 % 2 == 1) __builtin_amdgcn_sched_barrier(0);   /* scheduling only: no hoisting of all 128 LDS reads */
+            }
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                if (u >= nh) break;
+                const int hh = h + u;
+                const float dot = ds_round_bf16(dd[u]);
+                const float wh = ds_round_bf16(ds_bf(wrow[(long)hh * a.wc]) * a.wscale);
+                const float c = ds_round_bf16((dot < 0.0f ? 0.0f : dot) * wh);
+                if (HS == 1) acc = acc + c;
+                else part[hh * EPB + e] = c;
+            }
+        }
+    }
+    if (HS > 1) {
+        __syncthreads();
+        if (sub == 0 && kp) {
+            acc = 0.0f;
+            for (int hh = 0; hh < a.H; ++hh) acc = acc + part[hh * EPB + e];
+        }
+        __syncthreads();
+    }
+    return acc;
+}
+/* dynamic LDS: [part H x EPB (HS > 1)] then [q H x 128 f32] */
+template <int HS>
+__global__ __launch_bounds__(256) void score_l_kernel(DsScoreArgs a) {
+    constexpr int EPB = 256 / HS;
+    float* part = (float*)r4d_ds41_sparse_dyn;
+    float* qs = part + (HS > 1 ? a.H * EPB : 0);
+    const int lane = threadIdx.x & 31, wave = __builtin_amdgcn_readfirstlane((int)(threadIdx.x >> 5));
+    const int grp = wave / HS, sub = wave % HS;
+    const int e = grp * 32 + lane;
+    const long jb = (long)blockIdx.x * EPB, j = jb + e;
+    const int hp = (a.H + HS - 1) / HS, h0 = sub * hp, h1 = min(a.H, h0 + hp);
+    for (long m = blockIdx.y; m < a.M; m += gridDim.y) {
+        float* srow = a.sc + m * a.sr;
+        const long reach = m < a.Mv ? ((long)a.pos[m * a.ps] + 1) / a.ratio : 0;
+        if (jb >= reach) {
+            if (sub == 0 && j < a.C && !a.ni) srow[j * a.scs] = -kDsInf;
+            continue;
+        }
+        {   /* park the row's q as f32 */
+            const uint32_t* qrow = (const uint32_t*)(a.q + m * a.qr);
+            for (int t = threadIdx.x; t < a.H * 64; t += 256) {
+                const uint32_t w = qrow[t];
+                qs[2 * t] = bf16w_lo(w);
+                qs[2 * t + 1] = bf16w_hi(w);
+            }
+            lds_barrier();
+        }
+        const int s = ds_seq_of_row(a.cu, a.cs, a.S, a.row0 + m);
+        const uint16_t* kp = ds_entry_key(a, s, j, reach);
+        const float acc = score_entry_l<HS>(a, qs, m, kp, part, e, sub, h0, h1);
+        if (sub == 0 && j < a.C && !(a.ni && j >= reach)) srow[j * a.scs] = kp ? ds_round_bf16(acc) : -kDsInf;
+        lds_barrier();   /* qs reused by the next row of this block */
+    }
+}
 template <int HS, int NH>
 __global__ __launch_bounds__(256) void score_f_kernel(DsScoreArgs a, const float* qf) {
     constexpr int EPB = 256 / HS;
@@ -299,10 +394,14 @@ int main(int argc, char** argv) {
     /* control: the stock kernel symbol itself launched directly (no R4D_EMIT), the same grid / LDS */
     auto stockd = [&]() -> void (*)(DsScoreArgs) { switch (hs) { case 1: return ds41_index_score_kernel<1>; case 2: return ds41_index_score_kernel<2>;
         case 4: return ds41_index_score_kernel<4>; default: return ds41_index_score_kernel<8>; } }();
-    for (int nh : { -1, 100, 116, 164 }) {
+    auto lkern = [&]() -> void (*)(DsScoreArgs) { switch (hs) { case 1: return ix::score_l_kernel<1>; case 2: return ix::score_l_kernel<2>;
+        case 4: return ix::score_l_kernel<4>; default: return ix::score_l_kernel<8>; } }();
+    const uint32_t llds = lds + (uint32_t)(H * 128 * 4);
+    for (int nh : { -1, -2, 100, -1, -2 }) {
         widen = nh >= 0 && nh < 100;
         std::function<void()> f;
-        if (nh < 0) f = [&]() { hipLaunchKernelGGL(stockd, grid, dim3(256), lds, st, s); };
+        if (nh == -1) f = [&]() { hipLaunchKernelGGL(stockd, grid, dim3(256), lds, st, s); };
+        else if (nh == -2) f = [&]() { hipLaunchKernelGGL(lkern, grid, dim3(256), llds, st, s); };
         else f = variant(pick(nh));
         CK(hipMemset(dsc, 0x5A, scb)); f(); CK(hipStreamSynchronize(st)); CK(hipMemcpy(got.data(), dsc, scb, hipMemcpyDeviceToHost));
         const long nd = [&]() { long n = 0; for (size_t i = 0; i < ref.size(); ++i) n += std::memcmp(&ref[i], &got[i], 4) != 0; return n; }();
@@ -318,7 +417,8 @@ int main(int argc, char** argv) {
             CK(hipEventElapsedTime(&ms, e0, e1)); vc.push_back(ms * 1000.0);
         }
         std::sort(vc.begin(), vc.end());
-        if (nh < 0) std::printf("  stock kernel launched directly warm %.2f us, cold %.2f us [plane vs stock: %ld of %zu differ]\n", vw, vc[vc.size() / 2], nd, ref.size());
+        if (nh == -2) std::printf("  IXL (q parked in LDS as f32, broadcast reads) warm %.2f us, cold %.2f us [plane vs stock: %ld of %zu differ]\n", vw, vc[vc.size() / 2], nd, ref.size());
+        else if (nh < 0) std::printf("  stock kernel launched directly warm %.2f us, cold %.2f us [plane vs stock: %ld of %zu differ]\n", vw, vc[vc.size() / 2], nd, ref.size());
         else if (nh >= 100) std::printf("  IXS (stock code, sched barrier every %d d-steps) warm %.2f us, cold %.2f us [plane vs stock: %ld of %zu differ]\n",
                                    nh - 100, vw, vc[vc.size() / 2], nd, ref.size());
         else std::printf("  IXQ (q widened once + the scored kernel, %d heads a pass) warm %.2f us, cold %.2f us [plane vs stock: %ld of %zu differ]\n",
