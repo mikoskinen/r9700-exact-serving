@@ -10,7 +10,8 @@
  * 16 heads a rank (64 / TP4), the 512-wide MQA latent, window 128 (bf16 window cache), ratio --ratio (CSA 4), top-k --topk (512),
  * context --ctx tokens a sequence. Timing: K issues back to back between two events (dependent launches), median of --iters.
  * usage: tbench [--seqs 16] [--bpr 3] [--ctx 8192] [--ratio 4] [--topk 512] [--iters 200] [--cold 0] [--pieces 1] [--k 10]
- *              [--dxs f1,f2,..] (lever DXS forms, round 14: bytes vs served must be 0; times) [--skip-dsk] */
+ *              [--band 64] (round 16, the band-64 line: the attention ops declare DECODE D25's `band`, so a 49..64-row pass is
+ *              ONE decode-band launch -- stock = the decode band's form at that height, TSK = one TSK launch) */
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -68,7 +69,7 @@ static float frand() { return (float)((rnd() >> 11) * (1.0 / 9007199254740992.0)
 struct Call { std::vector<RadTensor> t; std::vector<RadParam> p; RadArgs a; void fix() { std::memset(&a, 0, sizeof(a)); a.t = t.data(); a.n_t = (int)t.size(); a.p = p.data(); a.n_p = (int)p.size(); a.world_size = 1; a.wgp_count = 32; } };
 
 int main(int argc, char** argv) {
-    int S = 16, bpr = 3, ctx = 8192, ratio = 4, topk = 512, iters = 200, coldmb = 0, pieces = 1, K = 10, decpins = 0, timing = 1;
+    int S = 16, bpr = 3, ctx = 8192, ratio = 4, topk = 512, iters = 200, coldmb = 0, pieces = 1, K = 10, decpins = 0, timing = 1, band = 0;
     for (int i = 1; i < argc; ++i) {
         std::string k = argv[i];
         auto nx = [&]() { return i + 1 < argc ? argv[++i] : (char*)"0"; };
@@ -83,6 +84,7 @@ int main(int argc, char** argv) {
         else if (k == "--k") K = std::atoi(nx());
         else if (k == "--no-timing") timing = 0;
         else if (k == "--decpins") decpins = 1;
+        else if (k == "--band") band = std::atoi(nx());
         else { std::fprintf(stderr, "unknown %s\n", k.c_str()); return 1; }
     }
     const int H = 16, D = 512, ROT = 64, OFF = D - ROT, HD = H * D, win = 128, bs = 64, cbs = 64;
@@ -92,8 +94,8 @@ int main(int argc, char** argv) {
     const int nvb = 288, cslot = nvb / 2 / ratio;                      /* ds_nv4_bytes(512) = 288 */
     const int maxctx = used + 64;
     if (ncomp < topk) { std::fprintf(stderr, "ctx / ratio %d < topk %d\n", ncomp, topk); return 1; }
-    std::printf("tbench: rows %d (%d sequences x %d), heads %d x %d, window %d, ratio %d, topk %d, ctx %d (%d compressed entries a sequence), iters %d, cold %d MiB, pieces %d\n",
-                M, S, bpr, H, D, win, ratio, topk, ctx, ncomp, iters, coldmb, pieces);
+    std::printf("tbench: rows %d (%d sequences x %d), heads %d x %d, window %d, ratio %d, topk %d, ctx %d (%d compressed entries a sequence), iters %d, cold %d MiB, pieces %d, band %d\n",
+                M, S, bpr, H, D, win, ratio, topk, ctx, ncomp, iters, coldmb, pieces, band);
     std::vector<uint16_t> hq((size_t)M * HD), hc((size_t)nblk * bs * D);
     for (auto& v : hq) v = h_to_bf16(frand());
     for (auto& v : hc) v = h_to_bf16(frand());
@@ -174,8 +176,10 @@ int main(int argc, char** argv) {
         void* d; CK(hipMalloc(&d, c.size() * 4)); CK(hipMemcpy(d, c.data(), c.size() * 4, hipMemcpyHostToDevice)); pcu.push_back(d); return d;
     };
     auto ap = [&](int m) {
-        return std::vector<RadParam>{ PI("M", m), PI("heads", H), PI("dim", D), PI("window", win), PI("ratio", ratio), PI("topk", topk),
-                                      PF("scale", 1.0 / std::sqrt((double)D)), PS("dtype", "bf16"), PS("latent_format", "nvfp4") };
+        std::vector<RadParam> p{ PI("M", m), PI("heads", H), PI("dim", D), PI("window", win), PI("ratio", ratio), PI("topk", topk),
+                                 PF("scale", 1.0 / std::sqrt((double)D)), PS("dtype", "bf16"), PS("latent_format", "nvfp4") };
+        if (band > 0) p.push_back(PI("band", band));
+        return p;
     };
     auto ortp = [&](std::vector<RadParam> p) {
         for (auto q : { PI("rot", ROT), PI("off", OFF), PI("inverse", 1), PI("block", 32) }) p.push_back(q);
