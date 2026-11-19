@@ -37,6 +37,8 @@ extern "C" int r4d_rad_ds41_attn_sparse_sink_rope_roundtrip_unpacked(const RadAr
 extern "C" int r4d_rad_ds41_attn_sparse_sink_gathered(const RadArgs*, RadStream);
 extern "C" int r4d_rad_ds41_attn_sparse_sink_rope_roundtrip_gathered(const RadArgs*, RadStream);
 extern "C" void r4d_attn_skip_pin(int v);
+extern "C" void r4d_attn_ort_pin(int v);
+extern "C" long long r4d_attn_ort_calls();
 
 namespace {
 
@@ -493,23 +495,39 @@ void case_skip(const char* name, const Fix& f, const View& v, int64_t per) {
     uint16_t* u = (uint16_t*)(((uintptr_t)ubuf.data() + 15) & ~(uintptr_t)15);
     expect(unpack(f, v, u, v.n, per * kD) == RAD_OK, name, "latent_unpack");
     const RadTensor ut = tens(u, RAD_BF16, { v.n, per * kD });
-    int64_t bad = 0, vs_bf16 = 0, nz = 0;
+    int64_t bad = 0, vs_bf16 = 0, nz = 0, ort_calls = 0;
     for (int fold = 0; fold < 2; ++fold) {
         const RadLaunchFn plain = fold ? r4d_rad_ds41_attn_sparse_sink_rope_roundtrip : r4d_rad_ds41_attn_sparse_sink;
         const RadLaunchFn unp = fold ? r4d_rad_ds41_attn_sparse_sink_rope_roundtrip_unpacked : r4d_rad_ds41_attn_sparse_sink_unpacked;
         std::vector<uint16_t> ref;
         for (int form = 0; form < 4; ++form) {   /* bf16 cache, packed (DKV-F), plan rows, plan rows + plan_full */
-            std::vector<uint16_t> o[2] = { std::vector<uint16_t>(no, 0x1111), std::vector<uint16_t>(no, 0x2222) };
-            for (int sk = 0; sk < 2; ++sk) {
-                r4d_attn_skip_pin(sk);
+            /* cfg: bit 0 the skip (P32), bit 1 the fused rope epilogue (P32c; fold d only) -- every cfg the same bytes */
+            std::vector<uint16_t> o[4] = { std::vector<uint16_t>(no, 0x1111), std::vector<uint16_t>(no, 0x2222),
+                                           std::vector<uint16_t>(no, 0x3333), std::vector<uint16_t>(no, 0x4444) };
+            const int ncfg = fold ? 4 : 2;
+            for (int cfg = 0; cfg < ncfg; ++cfg) {
+                r4d_attn_skip_pin(cfg & 1);
+                r4d_attn_ort_pin(cfg >> 1);
                 g_plan_full = form == 3 ? 1 : 0;
-                const int rc = form < 2 ? attn(plain, f, v, form == 1, fold, o[sk].data(), nullptr)
-                                        : attn(unp, f, v, true, fold, o[sk].data(), &ut);
-                expect(rc == RAD_OK, name, "attention launch", form, sk);
+                const long long c0 = r4d_attn_ort_calls();
+                const int rc = form < 2 ? attn(plain, f, v, form == 1, fold, o[cfg].data(), nullptr)
+                                        : attn(unp, f, v, true, fold, o[cfg].data(), &ut);
+                expect(rc == RAD_OK, name, "attention launch", form, cfg);
+                if (cfg >> 1) {   /* the forms with the epilogue (DKV-F, DKV-U, plan_full) take it; the bf16 cache's keeps two launches */
+                    const long long dc = r4d_attn_ort_calls() - c0;
+                    expect(form == 0 ? dc == 0 : dc == 1, name, "the fused epilogue's launches", dc, form);
+                    ort_calls += dc;
+                }
             }
+            r4d_attn_ort_pin(-1);
             g_plan_full = 0;
-            const int64_t d = ndiff(o[0], o[1]);
-            expect(d == 0, name, "the skip changed an output", d, form + 4 * fold);
+            int64_t d = 0;
+            for (int cfg = 1; cfg < ncfg; ++cfg) {
+                const int64_t dd = ndiff(o[0], o[cfg]);
+                expect(dd == 0, name, cfg >= 2 ? "the fused rope epilogue changed an output" : "the skip changed an output", dd,
+                       form + 4 * fold + 16 * cfg);
+                d += dd;
+            }
             bad += d;
             if (form == 0) {
                 ref = o[0];
@@ -547,9 +565,10 @@ void case_skip(const char* name, const Fix& f, const View& v, int64_t per) {
             walked += any;
         }
     }
-    std::printf("%-58s rows %d ratio %d topk %d: skip vs all tiles %lld of %zu x 8 differ, forms vs bf16 %lld; tiles walked %lld "
-                "of %lld (%.1f %%)\n", name, v.n, f.ratio, f.topk, (long long)bad, no, (long long)vs_bf16, (long long)walked,
-                (long long)v.n * nkt, 100.0 * (double)walked / (double)(v.n * nkt));
+    std::printf("%-58s rows %d ratio %d topk %d: skip / fused rope epilogue vs neither %lld of %zu x 16 differ (%lld fused launches), "
+                "forms vs bf16 %lld; tiles walked %lld of %lld (%.1f %%)\n", name, v.n, f.ratio, f.topk, (long long)bad, no,
+                (long long)ort_calls, (long long)vs_bf16, (long long)walked, (long long)v.n * nkt,
+                100.0 * (double)walked / (double)(v.n * nkt));
 }
 
 /* every scale byte x every code through latent_unpack's decode (and the WMMA form's v3 decode, via the plan's rows),

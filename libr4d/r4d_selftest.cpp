@@ -3448,7 +3448,10 @@ static void ds41_attn_skip_case(const Plugin& pl) {
     const RadKernelInfo* rfu = find(pl, "ds41_attn_sparse_sink_rope_rt_unpacked_d512_bf16");
     const RadKernelInfo* rfp = find(pl, "ds41_attn_sparse_sink_rope_rt_d512_bf16");
     auto pin = (void (*)(int))dlsym(pl.h, "r4d_attn_skip_pin");
-    if (!rlu || !rfu || !rfp || !pin) { ok(name, false, "row or r4d_attn_skip_pin absent"); return; }
+    auto opin = (void (*)(int))dlsym(pl.h, "r4d_attn_ort_pin");   /* tp8 loop P32c */
+    auto ocalls = (long long (*)())dlsym(pl.h, "r4d_attn_ort_calls");
+    if (!rlu || !rfu || !rfp || !pin || !opin || !ocalls) { ok(name, false, "row or r4d_attn_skip_pin / r4d_attn_ort_pin absent"); return; }
+    int64_t obad = 0, ofused = 0;
     const int64_t H = 16, D = 512, n = H * D, win = 128, topk = 512, bs = 64, cbs = 64, rot = 64, E = 16, slots = 144;
     /* hot (an upper-bound cell, timing only; IDEAS rule 3): 1 = every selection names entry 0 (one cached row), 2 = also every
      * window block is block 0 -- the kernel with its key loads hitting the nearest cache: what a form that hides or shares
@@ -3461,7 +3464,7 @@ static void ds41_attn_skip_case(const Plugin& pl) {
     std::mt19937 rng(3232);
     std::normal_distribution<float> nd(0.f, 1.f);
     int64_t bad = 0, rc_bad = 0;
-    double nc_off[3] = { 0, 0, 0 }, nc_on[3] = { 0, 0, 0 };   /* the newcomer shape's us a launch at ratio 0 / 1 / 2 */
+    double nc_off[3] = { 0, 0, 0 }, nc_on[3] = { 0, 0, 0 }, nc_ort[3] = { 0, 0, 0 };   /* the newcomer shape's us a launch at ratio 0 / 1 / 2 */
     std::string first;
     for (const Shape& sh : shapes) {
         const int64_t M = sh.M, maxp = sh.p0 + M, r = sh.ratio;
@@ -3588,6 +3591,34 @@ static void ds41_attn_skip_case(const Plugin& pl) {
         const double tu = r ? k1_time_us([&] { unpack(); }) : 0.0;
         const double toff = 0.5 * (t0 + t2), ton = 0.5 * (t1 + t3);
         if (sh.p0 == 0 && M == 1150 && !sh.hot) { nc_off[r] = toff; nc_on[r] = ton; }
+        {   /* tp8 loop P32c: the fused rope epilogue (skip on both): every output bit, the launches that took it, its time */
+            pin(1);
+            opin(1);
+            const long long c0 = ocalls();
+            st_memset(doA, 0x33, ob);
+            const int r3 = attn(doA);
+            const long long dc = ocalls() - c0;
+            std::vector<uint16_t> oc((size_t)(M * n));
+            st_memcpy(oc.data(), doA, ob, hipMemcpyDeviceToHost);
+            int64_t dd = 0;
+            for (size_t i = 0; i < oc.size(); ++i) dd += oc[i] != obv[i];
+            obad += dd + (r3 != RAD_OK);
+            ofused += dc;
+            const double f1 = k1_time_us([&] { attn(doA); });
+            opin(0);
+            const double f0 = k1_time_us([&] { attn(doB); });
+            opin(1);
+            const double f3 = k1_time_us([&] { attn(doA); });
+            opin(0);
+            const double f2 = k1_time_us([&] { attn(doB); });
+            opin(-1);
+            pin(-1);
+            if (sh.p0 == 0 && M == 1150 && !sh.hot) { nc_ort[r] = 0.5 * (f1 + f3); }
+            std::printf("  info  P32c M %lld p0 %lld ratio %d%s: fused rope epilogue (skip on) %lld launch(es) took it, %lld of %zu outputs "
+                        "differ from the two launches; us a launch two launches %.1f / %.1f, fused %.1f / %.1f (B A B A) = %+.1f %%\n",
+                        (long long)M, (long long)sh.p0, sh.ratio, sh.hot ? " HOT" : "", dc, (long long)dd, oc.size(), f0, f2, f1, f3,
+                        100.0 * ((f1 + f3) / (f0 + f2) - 1.0));
+        }
         std::printf("  info  P32 M %lld p0 %lld ratio %d%s%s: skip off %.1f / %.1f us, on %.1f / %.1f us a launch (A B A B) = %+.1f %%; "
                     "tiles walked %lld of %lld (%.1f %%); %lld of %zu outputs differ (%lld non-zero); latent_unpack %.1f us\n",
                     (long long)M, (long long)sh.p0, sh.ratio, full ? " plan_full" : "",
@@ -3604,6 +3635,12 @@ static void ds41_attn_skip_case(const Plugin& pl) {
                 (10 * nc_on[2] + 12 * nc_on[1]) / 1e3, (10 * (nc_on[2] - nc_off[2]) + 12 * (nc_on[1] - nc_off[1])) / 1e3,
                 (2 * nc_off[0] + 8 * nc_off[2] + 8 * nc_off[1]) / 1e3, (2 * nc_on[0] + 8 * nc_on[2] + 8 * nc_on[1]) / 1e3,
                 (2 * (nc_on[0] - nc_off[0]) + 8 * (nc_on[2] - nc_off[2]) + 8 * (nc_on[1] - nc_off[1])) / 1e3);
+    std::printf("P32CNC a newcomer a rank with the skip AND the fused rope epilogue: follower %.2f ms (%+.2f vs neither), leader %.2f ms "
+                "(%+.2f; window-only layers keep two launches only if not DKV)\n", (10 * nc_ort[2] + 12 * nc_ort[1]) / 1e3,
+                (10 * (nc_ort[2] - nc_off[2]) + 12 * (nc_ort[1] - nc_off[1])) / 1e3, (2 * nc_ort[0] + 8 * nc_ort[2] + 8 * nc_ort[1]) / 1e3,
+                (2 * (nc_ort[0] - nc_off[0]) + 8 * (nc_ort[2] - nc_off[2]) + 8 * (nc_ort[1] - nc_off[1])) / 1e3);
+    ok("P32c: the fused rope epilogue gives every output bit of the two launches", obad == 0 && ofused > 0,
+       fmt("%lld outputs differ (or failed launches), %lld fused launches", (long long)obad, (long long)ofused));
     ok(name, bad == 0 && rc_bad == 0,
        fmt("%zu shapes: %lld outputs differ skip off vs on, %lld launch failures%s%s", shapes.size(), (long long)bad,
            (long long)rc_bad, first.empty() ? "" : "; first: ", first.c_str()));

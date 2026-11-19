@@ -2478,9 +2478,15 @@ __device__ __forceinline__ void ds_w8_unpack64(const DsW8Raw& r, uint4 (&o)[8]) 
  * accumulator -- the same bits, tile skipped or not. A newcomer's pass from position 0 has empty tiles at both ends of most
  * rows: the window's below position 127, the selections past reach = (p + 1) / ratio < topk (index_topk's -1 after its
  * ascending picks). The score buffers alternate by the walked tiles' count, so two walked tiles never share one. */
-template <bool LO, bool NV, bool W8 = false, bool FU = false, bool UX = false, bool NL = false>
+/* ORT (tp8 loop P32c, RADIANCE_DS41_ATTN_ORT=1): attn_sparse_sink_rope_roundtrip's epilogue (rope_rows_roundtrip's work: the inverse
+ * gptj rope on columns [off, off + 2 half), then quant_roundtrip over blocks of 32) on the rounded outputs in registers, as the decode
+ * band's kernel does (ds_ort_pair), instead of rope_rows_roundtrip's own launch over the pass's output: the bytes of the two launches.
+ * A lane holds head L % 16 at columns c0 + 16 j + 8 hf + e; a block of 32 = j in {2 k, 2 k + 1} x hf {0, 1}: the lane's 16 values,
+ * then its hf partner (ds_xor16, lane L ^ 16, the same head) -- the block's maximum in any grouping (ds_amax_term: never NaN or
+ * negative). Every lane runs it (the butterfly); a lane past the heads stores nothing. */
+template <bool LO, bool NV, bool W8 = false, bool FU = false, bool UX = false, bool NL = false, bool ORT = false>
 __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(std::conditional_t<UX, DsAttnArgsU, DsAttnArgs> a,
-                                                                       float sl2, int skp = 0) {
+                                                                       float sl2, int skp, DsOrt ort) {
     static_assert(!UX || (NV && !W8), "the unpacked plan reads the packed latent beside a bf16 window");
     static_assert(!NL || UX, "the LDS-free packed tile is the unpacked plan's fallback");
     constexpr int D = kDsAttnD;
@@ -2740,7 +2746,52 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(std::cond
         /* ---- den over both key halves, the sink, one rounding: lane L holds head L%16 at
          * columns c0 + 16 j + 8 hf + e */
         float dt = den + ds_xor16(den);
-        if (hok) {
+        if constexpr (ORT) {
+            namespace q = r4d_ds41q;
+            dt += ds_ex2(a.sink[(long)(hok ? hl : 0) * a.sks] * kL2e - mrun);
+            const bool prow = p >= 0 && p < ort.tab_rows;
+            uint16_t* op = a.out + m * a.outr + (long)(hok ? hl : 0) * D + c0 + 8 * hf;
+#pragma unroll
+            for (int kb = 0; kb < 4; ++kb) {   /* one block of 32 columns at a time: 16 values a lane in flight (no spill) */
+                float v[2][8];
+#pragma unroll
+                for (int jj = 0; jj < 2; ++jj) {
+                    const int j = 2 * kb + jj;
+#pragma unroll
+                    for (int qq = 0; qq < 4; ++qq) {
+                        float v0 = q::ds_bf((uint16_t)ds_bf16_bits(o[j][2 * qq] / dt));
+                        float v1 = q::ds_bf((uint16_t)ds_bf16_bits(o[j][2 * qq + 1] / dt));
+                        const int d0 = c0 + 16 * j + 8 * hf + 2 * qq - ort.off;
+                        if (prow && d0 >= 0 && d0 < 2 * ort.half) {   /* rope_rt's pair test and angles */
+                            const int i = d0 >> 1;
+                            const float c = ort.cs[p * ort.cp + (long)i * ort.cst];
+                            const float sn = ort.sign * ort.cs[p * ort.cp + (long)(ort.half + i) * ort.cst];
+                            const float va = v0, vb = v1;
+                            v0 = q::ds_bf(q::ds_bf16(va * c - vb * sn));
+                            v1 = q::ds_bf(q::ds_bf16(va * sn + vb * c));
+                        }
+                        v[jj][2 * qq] = v0;
+                        v[jj][2 * qq + 1] = v1;
+                    }
+                }
+                float am = 0.0f;
+#pragma unroll
+                for (int jj = 0; jj < 2; ++jj)
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) am = fmaxf(am, q::ds_amax_term(v[jj][e]));
+                am = fmaxf(am, ds_xor16(am));
+                const float bs = q::block_scale(am, ort.fmt, ort.sc);
+#pragma unroll
+                for (int jj = 0; jj < 2; ++jj) {
+                    uint32_t w[4];
+#pragma unroll
+                    for (int qq = 0; qq < 4; ++qq)
+                        w[qq] = (uint32_t)q::ds_bf16(q::roundtrip(v[jj][2 * qq], bs, ort.fmt)) |
+                                ((uint32_t)q::ds_bf16(q::roundtrip(v[jj][2 * qq + 1], bs, ort.fmt)) << 16);
+                    if (hok) *(uint4*)(op + 16 * (2 * kb + jj)) = make_uint4(w[0], w[1], w[2], w[3]);
+                }
+            }
+        } else if (hok) {
             dt += ds_ex2(a.sink[(long)hl * a.sks] * kL2e - mrun);
             uint16_t* op = a.out + m * a.outr + (long)hl * D + c0 + 8 * hf;
 #pragma unroll
@@ -3915,6 +3966,27 @@ int attn_skip_env() {
 }
 std::atomic<int> g_attn_skip_pin{-1};
 [[maybe_unused]] const int g_attn_skip_load = attn_skip_env();   /* read (and its line printed) when libr4d loads */
+/* tp8 loop P32c: RADIANCE_DS41_ATTN_ORT=1 at load -- attn_sparse_sink_rope_roundtrip at prefill heights runs rope_rows_roundtrip's
+ * work in the WMMA form's epilogue (DKV-U / DKV-F passes; any other pass keeps the two launches): the same bytes, one launch and
+ * the output written once. Unset / 0: the two launches (the program before). Bench / test hook r4d_attn_ort_pin (0 / 1 / -1 = env). */
+int attn_ort_env() {
+    static const int v = [] {
+        const char* e = std::getenv("RADIANCE_DS41_ATTN_ORT");
+        const int on = e && !std::strcmp(e, "1");
+        if (on)
+            std::fprintf(stderr, "radiance: libr4d: RADIANCE_DS41_ATTN_ORT=1 (tp8 loop P32c): attn_sparse_sink_rope_roundtrip at prefill "
+                                 "heights runs the rope + round trip in the WMMA form's epilogue (one launch, the same bytes)\n");
+        return on ? 1 : 0;
+    }();
+    return v;
+}
+std::atomic<int> g_attn_ort_pin{-1};
+std::atomic<long long> g_attn_ort_n{0};
+[[maybe_unused]] const int g_attn_ort_load = attn_ort_env();
+int attn_ort_now() {
+    const int p = g_attn_ort_pin.load(std::memory_order_relaxed);
+    return p >= 0 ? (p ? 1 : 0) : attn_ort_env();
+}
 int attn_skip_now() {
     const int p = g_attn_skip_pin.load(std::memory_order_relaxed);
     return p >= 0 ? (p ? 1 : 0) : attn_skip_env();
@@ -4177,7 +4249,8 @@ int tsk_emit(RadStream stream, const RadArgs* ra, const DsAttnArgsT<ORT>& s0, co
  * gth (lever DKV-G, attn_sparse_sink_gathered's): a decode-band pass over the packed latent reads latent_gather's rows.
  * Either absent, or not usable for the pass: today's launches. */
 int attn_body(const RadArgs* a, RadStream stream, const RadTensor* lu = nullptr, const RadTensor* gth = nullptr,
-              bool lu_full = false) {
+              bool lu_full = false, const DsOrt* ort = nullptr, bool* fused = nullptr) {
+    if (fused) *fused = false;
     DsAttnArgs s{};
     {
         const int rc = attn_setup(a, &s);
@@ -4203,8 +4276,8 @@ int attn_body(const RadArgs* a, RadStream stream, const RadTensor* lu = nullptr,
             const float sl2 = (float)((double)scale * 1.4426950408889634);
             const int skp = attn_skip_now();   /* tp8 loop P32 */
             if (s.wf8) {
-                if (s.cnv) return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, true, true>), grid, dim3(128), (uint32_t)lds, s, sl2, skp);
-                return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, false, true>), grid, dim3(128), (uint32_t)lds, s, sl2, skp);
+                if (s.cnv) return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, true, true>), grid, dim3(128), (uint32_t)lds, s, sl2, skp, DsOrt{});
+                return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, false, true>), grid, dim3(128), (uint32_t)lds, s, sl2, skp, DsOrt{});
             }
             long cap = 0;
             if (s.cnv && s.S <= kLuSeqMax && lu_operand(lu, &cap)) {   /* lever DKV-U */
@@ -4212,17 +4285,30 @@ int attn_body(const RadArgs* a, RadStream stream, const RadTensor* lu = nullptr,
                 static_cast<DsAttnArgs&>(u) = s;
                 u.lu = (uint16_t*)lu->data;
                 u.lucap = cap;
+                if (ort) {   /* tp8 loop P32c: rope_rows_roundtrip's work in the epilogue */
+                    if (fused) *fused = true;
+                    if (lu_full || ds_dkv_nolds() > 0)
+                        return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, true, false, true, true, true, true>), grid,
+                                        dim3(128), (uint32_t)(ds_wm_sbuf_off(nkt) + kWmSbufBytes), u, sl2, skp, *ort);
+                    return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, true, false, true, true, false, true>), grid, dim3(128),
+                                    (uint32_t)lds, u, sl2, skp, *ort);
+                }
                 if (lu_full || ds_dkv_nolds() > 0)   /* the LDS-free packed tiles: the plain form's LDS */
                     return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, true, false, true, true, true>), grid,
-                                    dim3(128), (uint32_t)(ds_wm_sbuf_off(nkt) + kWmSbufBytes), u, sl2, skp);
+                                    dim3(128), (uint32_t)(ds_wm_sbuf_off(nkt) + kWmSbufBytes), u, sl2, skp, DsOrt{});
                 return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, true, false, true, true>), grid, dim3(128),
-                                (uint32_t)lds, u, sl2, skp);
+                                (uint32_t)lds, u, sl2, skp, DsOrt{});
+            }
+            if (s.cnv && ds_nvfast() > 0 && ort) {   /* lever DKV-F + tp8 loop P32c */
+                if (fused) *fused = true;
+                return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, true, false, true, false, false, true>), grid, dim3(128),
+                                (uint32_t)lds, s, sl2, skp, *ort);
             }
             if (s.cnv && ds_nvfast() > 0)   /* lever DKV-F */
                 return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, true, false, true>), grid, dim3(128),
-                                (uint32_t)lds, s, sl2, skp);
-            if (s.cnv) return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, true>), grid, dim3(128), (uint32_t)lds, s, sl2, skp);
-            return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, false>), grid, dim3(128), (uint32_t)lds, s, sl2, skp);
+                                (uint32_t)lds, s, sl2, skp, DsOrt{});
+            if (s.cnv) return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, true>), grid, dim3(128), (uint32_t)lds, s, sl2, skp, DsOrt{});
+            return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, false>), grid, dim3(128), (uint32_t)lds, s, sl2, skp, DsOrt{});
         }
     }
     /* Head group and d split by how many workgroups the rows give. Every choice sums each output
@@ -4340,10 +4426,30 @@ int attn_ort_body(const RadArgs* a, RadStream stream, const RadTensor* lu = null
         const int rc2 = attn_dec_emit<true>(stream, so);
         if (rc2 != RAD_E_UNSUPPORTED) return rc2;
     }
-    /* the two launches: attn_sparse_sink, then rope_rows_roundtrip over out at its own parameters */
+    /* the two launches: attn_sparse_sink, then rope_rows_roundtrip over out at its own parameters -- or (tp8 loop P32c,
+     * RADIANCE_DS41_ATTN_ORT=1) the WMMA prefill form with rope_rows_roundtrip's work in its epilogue where the geometry is
+     * the decode band's fold's (gptj, `off` even, blocks of 32) and the pass takes a form that has it (DKV-U / DKV-F) */
     {
-        const int rc = attn_body(a, stream, lu, gth, lu_full);
+        bool fused = false;
+        DsOrt oo{};
+        const bool want = attn_ort_now() && out.shape[0] > band && gptj && !(off & 1) && block == 32 && off + rot <= D;
+        if (want) {
+            oo.cs = (const float*)cs.data;
+            oo.cp = (long)cs.stride[0];
+            oo.cst = (long)cs.stride[1];
+            oo.tab_rows = (long)cs.shape[0];
+            oo.off = (int)off;
+            oo.half = (int)(rot / 2);
+            oo.fmt = fmt;
+            oo.sc = sc;
+            oo.sign = inv ? -1.0f : 1.0f;
+        }
+        const int rc = attn_body(a, stream, lu, gth, lu_full, want ? &oo : nullptr, &fused);
         if (rc != RAD_OK) return rc;
+        if (fused) {
+            g_attn_ort_n.fetch_add(1, std::memory_order_relaxed);
+            return RAD_OK;
+        }
     }
     auto pint = [](const char* k, long long v) { RadParam r{}; r.key = k; r.kind = RAD_P_INT; r.ival = v; return r; };
     auto pstr = [](const char* k, const char* v) { RadParam r{}; r.key = k; r.kind = RAD_P_STR; r.sval = v; return r; };
@@ -4574,6 +4680,9 @@ extern "C" int r4d_attn_dec_sw_set(int v) {
 extern "C" long long r4d_attn_dec_sw_calls() { return g_dec_sw_calls.load(std::memory_order_relaxed); }
 extern "C" void r4d_attn_wm_from(int rows) { g_wm_from_pin.store(rows > 0 ? rows : 0, std::memory_order_relaxed); }
 /* tp8 loop P32: the WMMA prefill attention's empty-tile skip for benches / tests (0 off, 1 on, -1 = RADIANCE_DS41_ATTN_SKIP) */
+/* tp8 loop P32c: the fused rope epilogue at prefill heights (0 off, 1 on, -1 = RADIANCE_DS41_ATTN_ORT), and how many launches took it */
+extern "C" void r4d_attn_ort_pin(int v) { g_attn_ort_pin.store(v < 0 ? -1 : (v ? 1 : 0), std::memory_order_relaxed); }
+extern "C" long long r4d_attn_ort_calls() { return g_attn_ort_n.load(std::memory_order_relaxed); }
 extern "C" void r4d_attn_skip_pin(int v) { g_attn_skip_pin.store(v < 0 ? -1 : (v ? 1 : 0), std::memory_order_relaxed); }
 extern "C" int r4d_rad_ds41_attn_sparse_sink_rope_roundtrip(const RadArgs* a, RadStream stream) {
     return attn_ort_body(a, stream);
