@@ -13,6 +13,7 @@
 #include "r4d_ds41_elem.hip"
 
 #include <algorithm>
+#include <functional>
 #include <type_traits>
 #include <cstdio>
 #include <string>
@@ -295,6 +296,130 @@ __global__ __launch_bounds__(WR * WC * 32) void rgl_gemm_kernel(const uint16_t* 
         }
 }
 
+/* lever RGC (round 18, bench only): RGW's class groups on RGL's LDS double buffer. A 4-lane group holds the 32 k classes of an
+ * output (lane sub: classes 8 sub .. 8 sub + 7, one 16-byte LDS read of 8 values a 32-k block), each class the stock ascending fmaf
+ * chain, then RGW's butterfly (levels 16 / 8 across the group, 4 / 2 / 1 inside the lane) = the stock bytes. A wave = 8 groups;
+ * group g takes the wave's experts c * 8 + g (c < C) and the wave's R rows. Workgroup = WR x WC waves: RG = R WR rows, EG = 8 C WC
+ * experts, chunks of KC values double-buffered in LDS (16-byte global loads of chunk c+1 in flight while chunk c computes). Weight
+ * rows parked at KC + 32 bf16 (row stride = 64 B mod 256: a half-wave's 4 groups on 4 distinct bank quarters); XF: x parked as f32
+ * (converted once a workgroup), else bf16. WF: the weights parked as f32 too (no conversion in the loop). */
+template <int R, int C, int WR, int WC, int KC, bool XF, bool WF>
+__global__ __launch_bounds__(WR * WC * 32) void rgc_gemm_kernel(const uint16_t* x, long xp, const uint16_t* wt, long wtp, float* lg,
+                                                                 long lp, int m, int ne, int K) {
+    constexpr int NW = WR * WC, NT = NW * 32, RG = R * WR, EG = 8 * C * WC;
+    constexpr int WV = EG * KC / 8, XV = RG * KC / 8, NV = (WV + XV + NT - 1) / NT;
+    constexpr int WS = WF ? KC + 16 : KC + 32, XS = XF ? KC + 16 : KC + 32;   /* elements a parked row */
+    typedef typename std::conditional<XF, float, uint16_t>::type XT;
+    typedef typename std::conditional<WF, float, uint16_t>::type WTT;
+    __shared__ __attribute__((aligned(16))) WTT sw[2][EG * WS];
+    __shared__ __attribute__((aligned(16))) XT sx[2][RG * XS];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, wr = wave / WC, wc = wave % WC, g = lane >> 2, sub = lane & 3;
+    const int e0 = (int)blockIdx.x * EG, r0 = (int)blockIdx.y * RG;
+    uint4 st[NV];
+    auto issue = [&](int ch) {
+#pragma unroll
+        for (int i = 0; i < NV; ++i) {
+            const int v = tid + i * NT;
+            if (v < WV) {
+                const int e = v / (KC / 8), o = v % (KC / 8), ec = e0 + e < ne ? e0 + e : ne - 1;
+                st[i] = ((const uint4*)(wt + (long)ec * wtp + (long)ch * KC))[o];
+            } else if (v < WV + XV) {
+                const int q = (v - WV) / (KC / 8), o = (v - WV) % (KC / 8), rc = r0 + q < m ? r0 + q : m - 1;
+                st[i] = ((const uint4*)(x + (long)rc * xp + (long)ch * KC))[o];
+            }
+        }
+    };
+    auto park = [&](int b) {
+#pragma unroll
+        for (int i = 0; i < NV; ++i) {
+            const int v = tid + i * NT;
+            if (v < WV) {
+                const int e = v / (KC / 8), o = v % (KC / 8);
+                if constexpr (WF) {
+                    float f[8];
+                    bf8(st[i], f);
+                    *(float4*)&sw[b][e * WS + o * 8] = make_float4(f[0], f[1], f[2], f[3]);
+                    *(float4*)&sw[b][e * WS + o * 8 + 4] = make_float4(f[4], f[5], f[6], f[7]);
+                } else {
+                    *(uint4*)&sw[b][e * WS + o * 8] = st[i];
+                }
+            } else if (v < WV + XV) {
+                const int q = (v - WV) / (KC / 8), o = (v - WV) % (KC / 8);
+                if constexpr (XF) {
+                    float f[8];
+                    bf8(st[i], f);
+                    *(float4*)&sx[b][q * XS + o * 8] = make_float4(f[0], f[1], f[2], f[3]);
+                    *(float4*)&sx[b][q * XS + o * 8 + 4] = make_float4(f[4], f[5], f[6], f[7]);
+                } else {
+                    *(uint4*)&sx[b][q * XS + o * 8] = st[i];
+                }
+            }
+        }
+    };
+    float acc[R][C][8];
+#pragma unroll
+    for (int q = 0; q < R; ++q)
+#pragma unroll
+        for (int c = 0; c < C; ++c)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[q][c][j] = 0.0f;
+    const int nch = K / KC;
+    issue(0);
+    park(0);
+    lds_barrier();
+    for (int ch = 0; ch < nch; ++ch) {
+        const int b = ch & 1;
+        if (ch + 1 < nch) issue(ch + 1);
+#pragma unroll 2
+        for (int blk = 0; blk < KC / 32; ++blk) {
+            const int ko = blk * 32 + 8 * sub;
+            float wf[C][8];
+#pragma unroll
+            for (int c = 0; c < C; ++c) {
+                const int e = wc * 8 * C + c * 8 + g;
+                if constexpr (WF) {
+                    const float4 a = *(const float4*)&sw[b][e * WS + ko], d = *(const float4*)&sw[b][e * WS + ko + 4];
+                    wf[c][0] = a.x; wf[c][1] = a.y; wf[c][2] = a.z; wf[c][3] = a.w; wf[c][4] = d.x; wf[c][5] = d.y; wf[c][6] = d.z; wf[c][7] = d.w;
+                } else {
+                    bf8(*(const uint4*)&sw[b][e * WS + ko], wf[c]);
+                }
+            }
+#pragma unroll
+            for (int q = 0; q < R; ++q) {
+                float xf[8];
+                const int rq = wr * R + q;
+                if constexpr (XF) {
+                    const float4 a = *(const float4*)&sx[b][rq * XS + ko], d = *(const float4*)&sx[b][rq * XS + ko + 4];
+                    xf[0] = a.x; xf[1] = a.y; xf[2] = a.z; xf[3] = a.w; xf[4] = d.x; xf[5] = d.y; xf[6] = d.z; xf[7] = d.w;
+                } else {
+                    bf8(*(const uint4*)&sx[b][rq * XS + ko], xf);
+                }
+#pragma unroll
+                for (int c = 0; c < C; ++c)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[q][c][j] = fmaf(xf[j], wf[c][j], acc[q][c][j]);
+            }
+        }
+        if (ch + 1 < nch) park(b ^ 1);
+        lds_barrier();
+    }
+#pragma unroll
+    for (int q = 0; q < R; ++q)
+#pragma unroll
+        for (int c = 0; c < C; ++c) {
+            float* s = acc[q][c];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) s[j] += __shfl_xor(s[j], 2, 32);   /* level 16 */
+#pragma unroll
+            for (int j = 0; j < 8; ++j) s[j] += __shfl_xor(s[j], 1, 32);   /* level 8 */
+            const float t0 = s[0] + s[4], t1 = s[1] + s[5], t2 = s[2] + s[6], t3 = s[3] + s[7];
+            const float u0 = t0 + t2, u1 = t1 + t3;
+            const float v = u0 + u1;
+            const int r = r0 + wr * R + q, e = e0 + wc * 8 * C + c * 8 + g;
+            if (sub == 0 && r < m && e < ne) lg[(long)r * lp + e] = v;
+        }
+}
+
 }  // namespace rb
 
 static RadTensor T(void* d, uint32_t dt, std::vector<int64_t> shape) {
@@ -435,6 +560,30 @@ int main(int argc, char** argv) {
                         ((NE + (NW) * 8 * (C) - 1) / ((NW) * 8 * (C))) * ((M + (R) - 1) / (R)), w_, c_, check(g_, 0, 1).c_str()); \
             auto f_ = RGW(R, C, U, NW, true); timeit(f_, &w_, &c_); \
             std::printf("M %2d rgw+sel  %dx%d U%d NW%d            warm %6.2f cold %6.2f [%s]\n", M, R, C, U, (int)NW, w_, c_, check(f_, 0, 6).c_str()); } while (0)
+        if (std::getenv("RB_RGC")) {   /* lever RGC: the GEMM alone, A B x 2 vs the stock GEMM alone (round 18) */
+#define RGCL(R, C, WR, WC, KC, XF, WF) std::make_pair(std::string(#R "x" #C " " #WR "x" #WC " KC" #KC " xf" #XF " wf" #WF), \
+                std::function<void()>([&]() { hipLaunchKernelGGL((rb::rgc_gemm_kernel<R, C, WR, WC, KC, XF, WF>), \
+                dim3((NE + 8 * (C) * (WC) - 1) / (8 * (C) * (WC)), (M + (R) * (WR) - 1) / ((R) * (WR))), dim3((WR) * (WC) * 32), 0, st, \
+                (const uint16_t*)dx, (long)K, (const uint16_t*)dw, (long)K, (float*)o[1][0], (long)NE, M, NE, K); }))
+            std::vector<std::pair<std::string, std::function<void()>>> v = {
+                RGCL(4, 2, 2, 2, 256, true, false), RGCL(4, 2, 2, 2, 256, false, false), RGCL(4, 4, 2, 1, 128, true, false),
+                RGCL(2, 2, 4, 2, 256, true, false), RGCL(4, 2, 2, 2, 128, true, true) };
+            const char* only = std::getenv("RB_RGC_ONLY");
+            for (int rep = 0; rep < 2; ++rep) {
+                double a1, a2;
+                timeit(gemm, &a1, &a2);
+                std::printf("RGC M %2d rep %d | stock gemm 4x8U8NW16 %6.2f / %6.2f\n", M, rep, a1, a2);
+                for (size_t i = 0; i < v.size(); ++i) {
+                    if (only && std::to_string(i) != only) continue;
+                    const std::string k = rep == 0 ? check(v[i].second, 0, 1) : std::string("-");
+                    double b1, b2;
+                    timeit(v[i].second, &b1, &b2);
+                    std::printf("RGC M %2d rep %d | %-28s %6.2f / %6.2f [%s]\n", M, rep, v[i].first.c_str(), b1, b2, k.c_str());
+                }
+            }
+            std::fflush(stdout);
+            continue;
+        }
         if (std::getenv("RB_RGL")) {   /* lever RGL: the GEMM alone, A B x 2 vs the stock GEMM alone */
             auto sg = gemm;
 #define RGLL(R, C, WR, WC, KC, XF) [&]() { hipLaunchKernelGGL((rb::rgl_gemm_kernel<R, C, WR, WC, KC, XF>), dim3((NE + (C) * (WC) - 1) / ((C) * (WC)), \
