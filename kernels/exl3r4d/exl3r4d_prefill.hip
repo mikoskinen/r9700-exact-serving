@@ -739,9 +739,9 @@ static __device__ __forceinline__ void pf_body(const Exl3r4dGemm& p, const Plane
   constexpr int kAux = EXL3R4D_PF_NT ? 1 : 0;   // TH_LOAD_NT, as __builtin_nontemporal_load
   // X3D (A10): at K = 2 a lane's two runs are 16 bits apart and both lie in run 1's two ring words (woff[0] == woff[1]
   // for every lane, the decode band's X3D-F finding); sx[i] = plan.shift[1] + 6 - 2 i (exl3r4d.hip's x3d_sx).
-  static_assert(!X3D || (BITS == 2 && NW == 2 && WBUF && AM == 0 && !EXL3R4D_PF_ABLATE_WLOAD && !EXL3R4D_PF_ABLATE_MMA &&
-                         EXL3R4D_PF_SGB == 0),
-                "X3D (A10): K = 2's buffer-form AM 0 K loop only");
+  static_assert(!X3D || ((BITS == 2 || BITS == EXL3R4D_K25) && NW == 2 && WBUF && AM == 0 && !EXL3R4D_PF_ABLATE_WLOAD &&
+                         !EXL3R4D_PF_ABLATE_MMA && EXL3R4D_PF_SGB == 0),
+                "X3D (A10 at K = 2, PX2 at K = 2.5): the buffer-form AM 0 K loop only");
   [[maybe_unused]] unsigned x3d_sx[4];
   if constexpr (X3D) {
 #pragma unroll
@@ -753,7 +753,7 @@ static __device__ __forceinline__ void pf_body(const Exl3r4dGemm& p, const Plane
     if constexpr (WBUF && !EXL3R4D_PF_ABLATE_WLOAD) {                                                \
       const unsigned so_ = bso + (unsigned)(ks) * (unsigned)kbytes;                                  \
       _Pragma("unroll") for (int j = 0; j < NPW; j++) {                                              \
-        if constexpr (X3D) { /* K = 2: both runs read run 1's two words */                           \
+        if constexpr (X3D && BITS == 2) { /* K = 2: both runs read run 1's two words */              \
           W_[j][1][0] = __builtin_amdgcn_raw_buffer_load_b32(wrs, wvo[1][0] + j * WORDS * 4, so_, kAux); \
           W_[j][1][1] = __builtin_amdgcn_raw_buffer_load_b32(wrs, wvo[1][1] + j * WORDS * 4, so_, kAux); \
           W_[j][0][0] = W_[j][1][0]; W_[j][0][1] = W_[j][1][1];                                      \
@@ -806,7 +806,19 @@ static __device__ __forceinline__ void pf_body(const Exl3r4dGemm& p, const Plane
   } while (0)
 #define PF_COMPUTE(W_, A_)                                                                           \
   do {                                                                                               \
-    if constexpr (X3D) { /* A10: the NPW tiles' fragments phase by phase, then the WMMAs (j, i order) */ \
+    if constexpr (X3D && BITS == EXL3R4D_K25) { /* PX2: K25U U4's windows, the unpacked decode, the WMMAs */ \
+      unsigned r0_[NPW], r1_[NPW];                                                                   \
+      _Pragma("unroll") for (int j = 0; j < NPW; j++)                                                \
+        r0_[j] = __builtin_amdgcn_alignbit(W_[j][0][0], W_[j][0][1], plan.shift[0]);                 \
+      _Pragma("unroll") for (int j = 0; j < NPW; j++)                                                \
+        r1_[j] = __builtin_amdgcn_alignbit(W_[j][1][0], W_[j][1][1], plan.shift[1]);                 \
+      v8h wfs_[NPW];                                                                                 \
+      decode_frags_k25<NPW>(r0_, r1_, wfs_);                                                         \
+      _Pragma("unroll") for (int j = 0; j < NPW; j++)                                                \
+        _Pragma("unroll") for (int i = 0; i < MT; i++) acc[j][i] = mma(wfs_[j], A_[i], acc[j][i]);   \
+      break;                                                                                         \
+    }                                                                                                \
+    if constexpr (X3D && BITS == 2) { /* A10: the NPW tiles' fragments phase by phase, then the WMMAs (j, i order) */ \
       unsigned x0_[NPW], x1_[NPW];                                                                   \
       _Pragma("unroll") for (int j = 0; j < NPW; j++) { x0_[j] = W_[j][1][0]; x1_[j] = W_[j][1][1]; } \
       v8h wfs_[NPW];                                                                                 \
@@ -1377,7 +1389,7 @@ __global__ void __launch_bounds__(512) PF_WPE_ATTR PF_WPE_DN_ATTR exl3r4d_pf_gem
 // statement for statement, except pf_body's X3D (the K loop's one-word-pair decode, decode_frags_x3d). A kernel of its
 // own (the X3D-F pattern) so the shipped kernels keep their names and code. exl3r4d_launch_prefill takes it only when the
 // block's g.x3d is set (prefill.c: bits 2 and the fn4 switch exl3_x3d_pf) on the two-class build.
-template <int MATS, bool YS>
+template <int BITS, int MATS, bool YS>   // BITS 2 (A10) or EXL3R4D_K25 (tp8 loop PX2: K25U U4's decode)
 __global__ void __launch_bounds__(512) PF_WPE_ATTR PF_WPE_DN_ATTR exl3r4d_pf_gemm_x3d_kernel(Exl3r4dPrefill a) {
   constexpr int MTX = EXL3R4D_PF_MTX, NPW = EXL3R4D_PF_NPW;
   static_assert(!EXL3R4D_PF_PAIR && EXL3R4D_PF_DN_G == 1 && !EXL3R4D_PF_WGS_ON,
@@ -1405,7 +1417,7 @@ __global__ void __launch_bounds__(512) PF_WPE_ATTR PF_WPE_DN_ATTR exl3r4d_pf_gem
   }
   for (int rc = r0; rc < r1; rc += 16 * MTX) {   // one pass in the map form (an entry is at most 16 MTX rows)
     const int re = rc + 16 * MTX < r1 ? rc + 16 * MTX : r1;
-    pf_dispatch<2, 1, MTX, NPW, MATS, 0, YS, true>((re - rc + 15) / 16, p, w, rc, re, lds, rbase);
+    pf_dispatch<BITS, 1, MTX, NPW, MATS, 0, YS, true>((re - rc + 15) / 16, p, w, rc, re, lds, rbase);
   }
 }
 
@@ -2404,10 +2416,15 @@ extern "C" int exl3r4d_launch_prefill(const Exl3r4dPrefill* a, int gate_up, int 
   // A10 (fn4 exl3_x3d_pf): K = 2's map-form AM 0 GEMM with the one-word-pair decode. g.x3d in the PREFILL block is
   // prefill.c's (bits 2 and exl3_x3d_pf; the prefill kernels never read it on the card); the four-class build keeps the
   // shipped kernels.
+  // tp8 loop PX2: the same kernel at K = 2.5 with K25U U4's unpacked decode (prefill.c sets g.x3d by exl3_x3d_pf's bit 1).
   if (a->g.x3d && bits == 2 && !run && am == 0 && !pair && !fxr)   // (tp8 loop PX1: not over XR's copy-row kernel)
-    fn = gate_up ? (const void*)exl3r4d_pf_gemm_x3d_kernel<2, false>
-         : ys    ? (const void*)exl3r4d_pf_gemm_x3d_kernel<1, true>
-                 : (const void*)exl3r4d_pf_gemm_x3d_kernel<1, false>;
+    fn = gate_up ? (const void*)exl3r4d_pf_gemm_x3d_kernel<2, 2, false>
+         : ys    ? (const void*)exl3r4d_pf_gemm_x3d_kernel<2, 1, true>
+                 : (const void*)exl3r4d_pf_gemm_x3d_kernel<2, 1, false>;
+  if (a->g.x3d && bits == EXL3R4D_K25 && !run && am == 0 && !pair && !fxr)
+    fn = gate_up ? (const void*)exl3r4d_pf_gemm_x3d_kernel<EXL3R4D_K25, 2, false>
+         : ys    ? (const void*)exl3r4d_pf_gemm_x3d_kernel<EXL3R4D_K25, 1, true>
+                 : (const void*)exl3r4d_pf_gemm_x3d_kernel<EXL3R4D_K25, 1, false>;
 #endif
   (void)xr;
   int64_t smem = pf_lds(mats, mtx, am);

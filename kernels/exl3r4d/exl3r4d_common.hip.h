@@ -532,6 +532,51 @@ static __device__ __forceinline__ void decode_frags_x3d(const unsigned (&w0)[NPW
   }
 }
 
+// K25U (ds41-k25u, 13.11.2026; moved here from exl3r4d.hip by tp8 loop PX2, unchanged): K = 2.5's unpacked-state decode.
+// The NPW tiles' fragments from their windows, phase-ordered as decode_frags_x3d (X3D-F g12b: each phase over every
+// state before the next, so the hash chains overlap): the shifts, the 8 NPW v_pk_mul_lo_u16, the 8 NPW v_mad_u32_u16
+// (hash_pair's ha form on each state's own register), the byte sums, the fmas. State k = 8 j + 4 r + i: tile j, run r,
+// position i of the run. Element order as decode_frag: u[0] run 0 (0, 1), u[2] run 0 (2, 3), u[1] run 1 (0, 1), u[3]
+// run 1 (2, 3).
+template <int NPW, bool FOLD = false>   // FOLD: X5's codebook fold (decode_frags_x3d's note): the integer codes S, no fma
+static __device__ __forceinline__ void decode_frags_k25(const unsigned (&R0)[NPW], const unsigned (&R1)[NPW],
+                                                        v8h (&out)[NPW]) {
+  constexpr int N = 8 * NPW;
+  unsigned x[N], pa[N], hs[N];
+#pragma unroll
+  for (int j = 0; j < NPW; j++)
+#pragma unroll
+    for (int r = 0; r < 2; r++)
+#pragma unroll
+      for (int i = 0; i < 4; i++) x[8 * j + 4 * r + i] = (r ? R1[j] : R0[j]) >> exl3r4d_run_off(EXL3R4D_K25, i);
+#pragma unroll
+  for (int k = 0; k < N; k++) asm("v_pk_mul_lo_u16 %0, %1, %2 op_sel_hi:[0,1]" : "=v"(pa[k]) : "v"(x[k]), "s"(0x83DC0000u));
+#pragma unroll
+  for (int k = 0; k < N; k++) asm("v_mad_u32_u16 %0, %1, %2, %3" : "=v"(hs[k]) : "v"(x[k]), "s"(0xD12Du), "v"(pa[k]));
+  unsigned lo[NPW][4], sm[NPW][4];   // q = 2 r + p: run r, positions (2 p, 2 p + 1)
+#pragma unroll
+  for (int j = 0; j < NPW; j++)
+#pragma unroll
+    for (int q = 0; q < 4; q++) lo[j][q] = sad_lo(hs[8 * j + 4 * (q >> 1) + 2 * (q & 1)], 0x64006400u);
+#pragma unroll
+  for (int j = 0; j < NPW; j++)
+#pragma unroll
+    for (int q = 0; q < 4; q++) sm[j][q] = sad_hi(hs[8 * j + 4 * (q >> 1) + 2 * (q & 1) + 1], lo[j][q]);
+  const _Float16 kinv = __builtin_bit_cast(_Float16, (unsigned short)0x1EEE);
+  const _Float16 kbias = __builtin_bit_cast(_Float16, (unsigned short)0xC931);
+#pragma unroll
+  for (int j = 0; j < NPW; j++) {
+    union { unsigned u[4]; v8h f; } x8;
+    const int slot[4] = {0, 2, 1, 3};
+#pragma unroll
+    for (int q = 0; q < 4; q++)
+      x8.u[slot[q]] = (EXL3R4D_ABLATE_CBFMA || FOLD) ? sm[j][q]   // X4 reading build (wrong bytes) / X5's fold (S)
+                    : __builtin_bit_cast(unsigned, __builtin_elementwise_fma(__builtin_bit_cast(v2h, sm[j][q]),
+                                                                            (v2h){kinv, kinv}, (v2h){kbias, kbias}));
+    out[j] = x8.f;
+  }
+}
+
 // X5: the codebook's affine map as f32 (the exact values of the f16 constants the fma uses), and the all-ones weight
 // fragment whose WMMA against a k-step's activations gives every row's sum of them in each of its 16 columns.
 static __device__ __forceinline__ float x5_kinv() { return (float)__builtin_bit_cast(_Float16, (unsigned short)0x1EEE); }

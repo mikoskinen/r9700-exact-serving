@@ -65,7 +65,9 @@ __attribute__((visibility("default"))) int rad_host_pool_ranges(int rank, int n,
 }
 /* A10 (ds41-x3d-pf, 12.11.2026): fn4 switch "exl3_x3d_pf" 0 / 1 -- the same one-word-pair decode in THIS band's K = 2 map-form
  * GEMM (exl3r4d_prefill.hip exl3r4d_pf_gemm_x3d_kernel; the same f16 weights, each output's WMMA order unchanged). 0 at start =
- * today's kernels. Independent of exl3_x3d (the decode band's). */
+ * today's kernels. Independent of exl3_x3d (the decode band's). tp8 loop PX2 (19.11.2026): a BIT MASK -- bit 0 = A10 at K = 2, bit 1 =
+ * K = 2.5's map-form GEMM with K25U U4's unpacked-state decode (windows from each run's word pair, decode_frags_k25: the same f16
+ * weights as decode_frag<K25>, CPU proof tools/k25proof.cpp); 3 = both. */
 static volatile int g_fn4_x3d_pf = 0;
 int exl3r4d_fn4_x3d_pf(void) { return g_fn4_x3d_pf; }
 /* The fn4 hooks in exl3-main37's form (0 = not mine, -1 = refused value, 1 = taken; rad_fn4_value reports it), so a merge
@@ -77,7 +79,7 @@ __attribute__((visibility("default"))) int rad_fn4_accepts(const char* name, int
         return value == 0 || value == 2 || value == 4 || value == 8 || value == 101 || value == 102 || value == 104 ||
                value == 108 ? 1 : -1;
     if (!strcmp(name, "exl3_xr")) return value >= 0 && value <= 31 ? 1 : -1;   /* lever XR; SPEED-C 8 .. 31 */
-    if (!strcmp(name, "exl3_x3d_pf")) return value == 0 || value == 1 ? 1 : -1;   /* A10 (tp8 loop PX1) */
+    if (!strcmp(name, "exl3_x3d_pf")) return value >= 0 && value <= 3 ? 1 : -1;   /* bit 0 A10 (PX1, K = 2), bit 1 PX2 (K = 2.5) */
     return 0;
 }
 __attribute__((visibility("default"))) int rad_fn4_switch(const char* name, int value) {
@@ -260,7 +262,7 @@ int exl3r4d_pf_launch(const RadArgs* a, RadStream s, int op) {
     const int run = run_form(&g, T), am = am_of(&g, run);
     /* A10: in the prefill block g.x3d is this band's switch (exl3_x3d_pf, K = 2 only), not fill()'s decode-band value; the
      * prefill kernels never read it on the card -- exl3r4d_launch_prefill picks the K = 2 map-form GEMM by it. */
-    d.g.x3d = (g.bits == 2 && exl3r4d_fn4_x3d_pf()) ? 1 : 0;
+    d.g.x3d = ((g.bits == 2 && (exl3r4d_fn4_x3d_pf() & 1)) || (g.bits == EXL3R4D_BITS_H25 && (exl3r4d_fn4_x3d_pf() & 2))) ? 1 : 0;
     /* A rotation in the GEMM would rotate an h_rot input a second time: those arms refuse it by name. */
     if (dn_prerot(&g) && rot_am(am)) return RAD_E_UNSUPPORTED;
     {   /* the A operand's 32-bit lane offsets: T rows, or a chunk's at most (the scratch cap) */
