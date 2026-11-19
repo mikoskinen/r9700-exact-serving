@@ -71,6 +71,11 @@ int plan_buffers(Program& p, BufPlanReport* rep = nullptr);
 struct ArenaLevel {
     int64_t rows = 0;
     int64_t end = 0;
+    /* The first byte of the level's transients: the fixed region's end, or for a level packed at the arena's top (tp8 loop
+     * M6F step (b): a decode pass on lane 0 beside a BG pass on lane 1, which keeps a level below it) arena_bytes less its
+     * packed size. */
+    int64_t begin = 0;
+    bool    top = false;
     std::vector<int64_t>    offset;
     std::vector<RadBufDecl> decl;
 };
@@ -78,7 +83,7 @@ struct ArenaLevel {
  * in `why`, unless both declares describe the same buffers with only fewer rows; otherwise they
  * cannot share the real plan's fixed region and kernels. */
 int plan_level(const Program& full, const Program& probe, int64_t rows, ArenaLevel* out,
-               std::string* why);
+               std::string* why, bool top = false);
 
 /* Whether `rows` may be the activation arena's decode rung (lever VA "arena",
  * RADIANCE_DS41_ARENA_DECODE_ROWS) below a ladder whose first rung is `lo`; the reason in `why`
