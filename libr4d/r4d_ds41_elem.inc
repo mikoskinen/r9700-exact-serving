@@ -152,7 +152,8 @@ static const RadOperandSpec oDs41RouterGemmScored[] = {
     { "sorted_tok", RAD_OPD_OUT, 0 },   { "expert_offset", RAD_OPD_OUT, 0 }, { "expert_count", RAD_OPD_OUT, 0 },
     { "inverse", RAD_OPD_OUT, 1 } };
 static const RadConstraint cDs41RouterGemmScored[] = {
-    C_GE("M", 1),     C_LE("M", 48),     C_GE("K", 1),   C_LE("K", 16384), C_GE("n_expert", 1), C_LE("n_expert", 384),
+    /* M to 64 since lever RGP (kRgsMaxRows, r4d_ds41_elem.hip): the core declares 48 unless RADIANCE_RGS_ROWS=64 (FINDINGS F72) */
+    C_GE("M", 1),     C_LE("M", 64),     C_GE("K", 1),   C_LE("K", 16384), C_GE("n_expert", 1), C_LE("n_expert", 384),
     C_GE("top_k", 1), C_LE("top_k", 32), C_IN("score", "sqrtsoftplus"),    C_IN("dtype", "bf16"),
 };
 
@@ -329,7 +330,7 @@ static const RadConstraint cDs41PcnMix[] = {
            "`gemm_nt_f32` (a [M, K] bf16 x b [n_expert, K] f32 -> logits f32, the router's projection), then "
            "`router_scored_topk_scatter` over its logits (no gate), in one launch: the GEMM's last workgroup to "
            "finish ranks and sorts. Every output is the bytes the separate launches write. Device-only; "
-           "M <= 48, n_expert <= 384, score sqrtsoftplus."),
+           "M <= 64 (the core declares 48 unless RADIANCE_RGS_ROWS=64), n_expert <= 384, score sqrtsoftplus."),
     SCHEMA("embed_lookup_planes", pDs41EmbedPlanes, oDs41EmbedPlanes,
            "A gather from a table stored as single-level affine planes, read in place: x[m, i] = v * "
            "scale[id, i / group] * mult, v = table[code] when a table is given, else the code. Codes are i8, "
@@ -441,7 +442,7 @@ static const RadConstraint cDs41PcnMix[] = {
 { "router_gemm_f32_scored_topk_scatter_bf16", "router_gemm_f32_scored_topk_scatter", "moe",
   "the router's f32 projection, router_scored_topk and the stable counting sort in one launch -- the GEMM's last "
   "workgroup ranks and sorts (lever FUSE-R)",
-  "M <= 48, M*top_k <= 1024, n_expert <= 384, top_k <= 32, K <= 16384; the GEMM a wave a tile (8 / 16 waves a "
+  "M <= 64, M*top_k <= 1024, n_expert <= 384, top_k <= 32, K <= 16384; the GEMM a wave a tile (8 / 16 waves a "
   "workgroup), the selection a wave a row",
   "bf16 activation, f32 or bf16 projection, f32 bias; f32 logits and weights, i32 ids, sorted slots, offsets and "
   "counts",
