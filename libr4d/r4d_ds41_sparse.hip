@@ -2728,6 +2728,225 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(std::cond
     }
 }
 
+/* ================================================================== lever DSK (DRAFTER track round 13, BENCH prototype)
+ * The decode attention as SPLIT-KEY WMMA: the row's keys (libref's order: the window, then the selections) cut into chunks of
+ * kSkTiles 16-key tiles FIXED by key index (not by the pass), one workgroup a (16-head group, chunk, row) running
+ * ds41_attn_sparse_sink_wm_kernel's tile loop (LO, NV, the same WMMAs, online exp2 softmax) over its chunk alone, its
+ * partial (running max, denominator, unnormalised o) to a workspace; then ds41_attn_skw_merge_kernel folds the chunks in
+ * ascending order (m = max, each scaled by exp2(m_c - m)), adds the sink, divides, rounds once. Every row's bytes depend
+ * on its own keys only (the chunks are the key index's), so the form is row- and M-invariant and deterministic; NOT the
+ * prefill WMMA form's bits nor libref's (rule B). */
+constexpr int kSkTiles = 8;
+__host__ __device__ constexpr long ds_sk_lds(int tpc) { return ds_wm_sbuf_off(tpc) + kWmSbufBytes + kWmNvBytes; }
+template <int TPC, bool GA = false>
+__global__ __launch_bounds__(128) void ds41_attn_skw_kernel(DsAttnArgs a, float sl2, float* __restrict__ wso,
+                                                            float* __restrict__ wsm, int nch, const uint16_t* __restrict__ gth = nullptr, long gtr = 0) {
+    constexpr int D = kDsAttnD;
+    const int nkt = (a.nk + 15) >> 4;
+    const int ch = (int)blockIdx.y;
+    const int tb = ch * TPC, te = min(tb + TPC, nkt), lt = te - tb;
+    const uint16_t** kp = (const uint16_t**)r4d_ds41_sparse_dyn;
+    uint32_t* vmask = (uint32_t*)(r4d_ds41_sparse_dyn + ds_wm_mask_off(TPC));
+    float4* sbuf = (float4*)(r4d_ds41_sparse_dyn + ds_wm_sbuf_off(TPC));
+    const int tid = threadIdx.x, lane = tid & 31, hf = lane >> 4;
+    const int wave = __builtin_amdgcn_readfirstlane((int)(tid >> 5));
+    const int hl = blockIdx.x * 16 + (lane & 15);
+    const bool hok = hl < a.H;
+    const int c0 = wave * kWmCols;
+    const int kq = lane & 15;
+    const int ptk = a.win / 16;                       /* global tiles [0, ptk) plain (the bf16 window) */
+    for (long m = blockIdx.z; m < a.M; m += gridDim.z) {
+        const int s = ds_seq_of_row(a.cu, a.cs, a.S, m);
+        const long p = a.pos[m * a.ps];
+        long lr = (long)a.cu[(long)(s + 1) * a.cs] - 1;
+        lr = lr < 0 ? 0 : (lr >= a.M ? a.M - 1 : lr);
+        const long last = a.pos[lr * a.ps];
+        const long first = last + 1 - (long)a.wused[(long)s * a.wus];
+        if (lt > 0) {
+            const int kb = tb * 16, ke = te * 16;
+            for (int k0 = kb; k0 < ke; k0 += 128) {
+                const int k = k0 + tid;
+                const uint16_t* ptr = nullptr;
+                if (k < a.win) {
+                    const long j = p - a.win + 1 + k, r = j - first;
+                    if (j >= 0 && r >= 0 && r / a.bs < a.nwbt) {
+                        const long blk = a.wbt[(long)s * a.wbtr + (r / a.bs) * a.wbtc];
+                        if (blk >= 0 && blk < a.nwblk) ptr = a.wc + (blk * a.bs + r % a.bs) * (long)D;
+                    }
+                } else if (k < a.nk) {
+                    const long c = a.sel[m * a.selr + (long)(k - a.win) * a.selc];
+                    if (c >= 0 && (c * a.ratio) / a.cbs < a.ncbt) {
+                        const long blk = a.cbt[(long)s * a.cbtr + ((c * a.ratio) / a.cbs) * a.cbtc];
+                        if (blk >= 0 && blk < a.ncblk) ptr = GA ? gth + m * gtr + (long)(k - a.win) * D : a.cc + (blk * a.cbs + (c * a.ratio) % a.cbs) * (long)a.cslot;
+                    }
+                }
+                if (k < ke) kp[k - kb] = ptr ? ptr : kDsZeroKey;
+                const uint32_t b = (uint32_t)__builtin_amdgcn_ballot_w32(ptr != nullptr);
+                const int t0 = (k0 - kb + wave * 32) >> 4;
+                if (lane == 0) {
+                    if (t0 < lt) vmask[t0] = b & 0xffffu;
+                    if (t0 + 1 < lt) vmask[t0 + 1] = b >> 16;
+                }
+            }
+        }
+        __syncthreads();
+        uint4 qf[8];
+        {
+            const uint16_t* qp = a.q + m * a.qr + (long)(hok ? hl : 0) * D + c0 + 64 * hf;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                qf[i] = *(const uint4*)(qp + 8 * i);
+                if (!hok) qf[i] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        ds_v8f o[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) o[j] = (ds_v8f)(0.0f);
+        float mrun = -1e30f, den = 0.0f;
+        uint4 kn[8];
+        DsNv4Raw kr;
+        unsigned char* tw = (unsigned char*)sbuf + kWmSbufBytes + wave * (kWmCols * 16 * 2);
+        auto nvt = [&](int tt) -> bool { return !GA && a.cnv && tb + tt >= ptk; };
+        auto ldk = [&](int tt) {
+            const uint16_t* pk = kp[tt * 16 + kq];
+            if (nvt(tt)) {
+                const unsigned char* b = (const unsigned char*)pk;
+                kr.c0 = *(const uint4*)(b + (c0 + 64 * hf) / 2);
+                kr.c1 = *(const uint4*)(b + (c0 + 64 * hf) / 2 + 16);
+                kr.sc = *(const uint32_t*)(b + D / 2 + (c0 + 64 * hf) / 16);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) kn[i] = *(const uint4*)(pk + c0 + 64 * hf + 8 * i);
+            }
+        };
+        const int ktr = 8 * hf + (lane & 7);
+        const int dtr = c0 + 8 * ((lane >> 3) & 1);
+        if (lt > 0) ldk(0);
+        for (int t = 0; t < lt; ++t) {
+            uint4 kt[8];
+            if (nvt(t)) {
+                ds_nv4_unpack64(kr, kn);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t w[4] = { kn[i].x, kn[i].y, kn[i].z, kn[i].w };
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const int col = 64 * hf + 8 * i + e;
+                        *(uint16_t*)(tw + (col * 16 + kq) * 2) = (uint16_t)((e & 1) ? (w[e / 2] >> 16) : (w[e / 2] & 0xffffu));
+                    }
+                }
+                ds_wave_sync();
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int col = 8 * ((lane >> 3) & 1) + 16 * j + (lane & 7);
+                    kt[j] = *(const uint4*)(tw + (col * 16 + 8 * hf) * 2);
+                }
+                ds_wave_sync();
+            } else {
+                const uint16_t* pt = kp[t * 16 + ktr] + dtr;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) kt[j] = ds_load_tr(pt + 16 * j);
+            }
+            ds_v8f sp = (ds_v8f)(0.0f);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sp = ds_wmma(kn[i], qf[i], sp);
+            if (t + 1 < lt) ldk(t + 1);
+            float4* sb = sbuf + (t & 1) * (kWmWaves * 64);
+            sb[wave * 64 + lane] = make_float4(sp[0], sp[1], sp[2], sp[3]);
+            sb[wave * 64 + 32 + lane] = make_float4(sp[4], sp[5], sp[6], sp[7]);
+            lds_barrier();
+            float x[8];
+            {
+                const float4 l0 = sb[lane], h0 = sb[32 + lane];
+                x[0] = l0.x; x[1] = l0.y; x[2] = l0.z; x[3] = l0.w;
+                x[4] = h0.x; x[5] = h0.y; x[6] = h0.z; x[7] = h0.w;
+#pragma unroll
+                for (int w = 1; w < kWmWaves; ++w) {
+                    const float4 l = sb[w * 64 + lane], h = sb[w * 64 + 32 + lane];
+                    x[0] += l.x; x[1] += l.y; x[2] += l.z; x[3] += l.w;
+                    x[4] += h.x; x[5] += h.y; x[6] += h.z; x[7] += h.w;
+                }
+            }
+            const uint32_t vm = vmask[t] >> (8 * hf);
+            float tmax = -kDsInf;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                x[e] = ((vm >> e) & 1u) ? x[e] * sl2 : -kDsInf;
+                tmax = fmaxf(tmax, x[e]);
+            }
+            tmax = fmaxf(tmax, ds_xor16(tmax));
+            const float mnew = fmaxf(mrun, tmax);
+            const float alpha = ds_ex2(mrun - mnew);
+            float pe[8], ps = 0.0f;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                pe[e] = ds_ex2(x[e] - mnew);
+                ps += pe[e];
+            }
+            den = den * alpha + ps;
+            if (__builtin_amdgcn_ballot_w32(alpha != 1.0f)) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) o[j] *= alpha;
+            }
+            mrun = mnew;
+            uint32_t hw[4], lw[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float p0 = pe[2 * q], p1 = pe[2 * q + 1];
+                const uint32_t u0 = __float_as_uint(p0) & 0xffff0000u, u1 = __float_as_uint(p1) & 0xffff0000u;
+                hw[q] = __builtin_amdgcn_perm(u1, u0, 0x07060302u);
+                lw[q] = __builtin_amdgcn_perm(ds_rne_hi(p1 - __uint_as_float(u1)), ds_rne_hi(p0 - __uint_as_float(u0)), 0x07060302u);
+            }
+            const uint4 ph = make_uint4(hw[0], hw[1], hw[2], hw[3]);
+            const uint4 pl = make_uint4(lw[0], lw[1], lw[2], lw[3]);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) o[j] = ds_wmma(kt[j], ph, o[j]);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) o[j] = ds_wmma(kt[j], pl, o[j]);
+        }
+        /* the chunk's partial: m and den (both key halves) a head, o [head][512] unnormalised */
+        const float dt = den + ds_xor16(den);
+        if (hok) {
+            const long base = (m * nch + ch) * (long)a.H + hl;
+            if (wave == 0 && hf == 0) { wsm[2 * base] = mrun; wsm[2 * base + 1] = dt; }
+            float* op = wso + base * D + c0 + 8 * hf;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                *(float4*)(op + 16 * j) = make_float4(o[j][0], o[j][1], o[j][2], o[j][3]);
+                *(float4*)(op + 16 * j + 4) = make_float4(o[j][4], o[j][5], o[j][6], o[j][7]);
+            }
+        }
+        __syncthreads();
+    }
+}
+/* one thread a (row, head, 4 columns): the chunks in ascending order, the sink, one rounding */
+__global__ __launch_bounds__(256) void ds41_attn_skw_merge_kernel(DsAttnArgs a, const float* __restrict__ wso,
+                                                                  const float* __restrict__ wsm, int nch) {
+    constexpr int D = kDsAttnD;
+    constexpr float kL2e = 1.4426950408889634f;
+    const long i = (long)blockIdx.x * 256 + threadIdx.x;      /* (row, head, quad) */
+    const long nq = (long)a.H * (D / 4);
+    if (i >= (long)a.M * nq) return;
+    const long m = i / nq, hq = i % nq, h = hq / (D / 4), c = (hq % (D / 4)) * 4;
+    float M = -1e30f, den = 0.0f;
+    float4 O = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int ch = 0; ch < nch; ++ch) {
+        const long base = (m * nch + ch) * (long)a.H + h;
+        const float mc = wsm[2 * base], dc = wsm[2 * base + 1];
+        const float mn = fmaxf(M, mc);
+        const float al = ds_ex2(M - mn), be = ds_ex2(mc - mn);
+        const float4 oc = *(const float4*)(wso + base * D + c);
+        O.x = O.x * al + oc.x * be; O.y = O.y * al + oc.y * be; O.z = O.z * al + oc.z * be; O.w = O.w * al + oc.w * be;
+        den = den * al + dc * be;
+        M = mn;
+    }
+    den += ds_ex2(a.sink[h * a.sks] * kL2e - M);
+    uint16_t* op = a.out + m * a.outr + h * D + c;
+    const uint32_t w0 = ds_bf16_bits(O.x / den) | (ds_bf16_bits(O.y / den) << 16);
+    const uint32_t w1 = ds_bf16_bits(O.z / den) | (ds_bf16_bits(O.w / den) << 16);
+    *(uint2*)op = make_uint2(w0, w1);
+}
+
 /* ================================================================== index_score on WMMA
  *
  * Passes of more than kWmRows rows. A wave is a row and walks 16-entry tiles of its workgroup's
@@ -3554,6 +3773,7 @@ std::atomic<int> g_dec_wqa{1};   /* lever WQ-A on (bench: r4d_attn_wqa(0) = the 
  * the decode band's bits. Bench hook r4d_attn_wm_from (>= 1: every pass of at least that many rows; 0: the op's
  * param). */
 std::atomic<int> g_wm_from_pin{0};
+std::atomic<int> g_wm_force_pin{0};   /* DRAFTER round 13 bench-only (tbench): the WMMA form at any rows / selections */
 
 /* ORT (attn_sparse_sink_rope_roundtrip): the same forms with the fused epilogue; the knob's packed-only forms
  * 7-9 are not instantiated with it (the rule serves those requests). */
@@ -3733,7 +3953,9 @@ int attn_body(const RadArgs* a, RadStream stream, const RadTensor* lu = nullptr,
         const int wpin = g_wm_from_pin.load(std::memory_order_relaxed);
         const long long wfrom = wpin > 0 ? wpin : r4d_geti_or(a, "wm_from", 0);
         const bool wlow = wfrom >= 1 && s.M >= wfrom && !s.cnv && !s.wf8 && s.nk == s.win;
-        if ((s.M > kWmRows || wlow) && s.qr % 8 == 0 && s.outr % 8 == 0 && aligned(q.data, 16) &&
+        const int wfp = g_wm_force_pin.load(std::memory_order_relaxed);
+        const bool wforce = wfp >= 1 && s.M >= wfp;
+        if ((s.M > kWmRows || wlow || wforce) && s.qr % 8 == 0 && s.outr % 8 == 0 && aligned(q.data, 16) &&
             aligned(out.data, 16) && lds <= 65536 && (H + 15) / 16 <= 65535) {
             const unsigned gy = (unsigned)(s.M < 65535 ? s.M : 65535);
             const dim3 grid((unsigned)((H + 15) / 16), gy);
@@ -4071,6 +4293,44 @@ extern "C" int r4d_rad_ds41_attn_sparse_sink(const RadArgs* a, RadStream stream)
 extern "C" void r4d_attn_dec_pin(int c) { g_dec_pin.store(c, std::memory_order_relaxed); }
 extern "C" void r4d_attn_wqa(int on) { g_dec_wqa.store(on, std::memory_order_relaxed); }
 extern "C" void r4d_attn_wm_from(int rows) { g_wm_from_pin.store(rows > 0 ? rows : 0, std::memory_order_relaxed); }
+extern "C" void r4d_attn_wm_force(int rows) { g_wm_force_pin.store(rows > 0 ? rows : 0, std::memory_order_relaxed); }
+/* lever DSK bench entry (DRAFTER round 13, bench-only): attn_sparse_sink's operands -> the split-key WMMA form into out;
+ * ws: a workspace of at least r4d_attn_skw_ws(M, H, nk) bytes. Returns the launches' rc. */
+static int skw_tpc() { const char* e = std::getenv("R4D_SKW_TPC"); const int v = e ? std::atoi(e) : kSkTiles; return v == 1 || v == 2 || v == 4 || v == 8 || v == 16 ? v : kSkTiles; }
+extern "C" long long r4d_attn_skw_ws(int M, int H, int nk) {
+    const int nch = ((nk + 15) / 16 + 1 - 1) / 1;
+    return (long long)M * nch * H * (kDsAttnD + 2) * 4 + 256;
+}
+static const uint16_t* g_skw_gth = nullptr;
+static long g_skw_gtr = 0;
+extern "C" void r4d_attn_skw_gathered(const void* g, long row_elems) { g_skw_gth = (const uint16_t*)g; g_skw_gtr = row_elems; }
+extern "C" int r4d_attn_skw(const RadArgs* a, RadStream stream, void* ws) {
+    DsAttnArgs s{};
+    const int rc = attn_setup(a, &s);
+    if (rc != RAD_OK) return rc;
+    if (s.wf8) return R4D_NO(RAD_E_UNSUPPORTED);
+    const int tpc = skw_tpc();
+    const int nkt = (s.nk + 15) / 16, nch = (nkt + tpc - 1) / tpc;
+    float* wso = (float*)ws;
+    float* wsm = wso + (long)s.M * nch * s.H * kDsAttnD;
+    const float sl2 = (float)((double)s.scale * 1.4426950408889634);
+    const dim3 grid((unsigned)((s.H + 15) / 16), (unsigned)nch, (unsigned)(s.M < 65535 ? s.M : 65535));
+    int r;
+    switch (tpc) {
+        case 1: r = R4D_EMIT(stream, (ds41_attn_skw_kernel<1>), grid, dim3(128), (uint32_t)ds_sk_lds(1), s, sl2, wso, wsm, nch, (const uint16_t*)nullptr, 0L); break;
+        case 2: r = R4D_EMIT(stream, (ds41_attn_skw_kernel<2>), grid, dim3(128), (uint32_t)ds_sk_lds(2), s, sl2, wso, wsm, nch, (const uint16_t*)nullptr, 0L); break;
+        case 4: r = g_skw_gth ? R4D_EMIT(stream, (ds41_attn_skw_kernel<4, true>), grid, dim3(128), (uint32_t)ds_sk_lds(4), s, sl2, wso, wsm, nch, g_skw_gth, g_skw_gtr)
+                              : R4D_EMIT(stream, (ds41_attn_skw_kernel<4>), grid, dim3(128), (uint32_t)ds_sk_lds(4), s, sl2, wso, wsm, nch, (const uint16_t*)nullptr, 0L); break;
+        case 16: r = R4D_EMIT(stream, (ds41_attn_skw_kernel<16>), grid, dim3(128), (uint32_t)ds_sk_lds(16), s, sl2, wso, wsm, nch, (const uint16_t*)nullptr, 0L); break;
+        default: r = g_skw_gth ? R4D_EMIT(stream, (ds41_attn_skw_kernel<8, true>), grid, dim3(128), (uint32_t)ds_sk_lds(8), s, sl2, wso, wsm, nch, g_skw_gth, g_skw_gtr)
+                               : R4D_EMIT(stream, (ds41_attn_skw_kernel<8>), grid, dim3(128), (uint32_t)ds_sk_lds(8), s, sl2, wso, wsm, nch, (const uint16_t*)nullptr, 0L); break;
+    }
+    if (r != RAD_OK) return r;
+    const long n = (long)s.M * s.H * (kDsAttnD / 4);
+    if (std::getenv("R4D_SKW_NOMERGE")) return r;
+    if (std::getenv("R4D_SKW_ONLYMERGE")) {}
+    return R4D_EMIT(stream, ds41_attn_skw_merge_kernel, dim3((unsigned)((n + 255) / 256)), dim3(256), 0u, s, (const float*)wso, (const float*)wsm, nch);
+}
 extern "C" int r4d_rad_ds41_attn_sparse_sink_rope_roundtrip(const RadArgs* a, RadStream stream) {
     return attn_ort_body(a, stream);
 }
