@@ -1380,10 +1380,13 @@ __global__ void __launch_bounds__(512) PF_WPE_ATTR PF_WPE_DN_ATTR exl3r4d_pf_gem
 template <int MATS, bool YS>
 __global__ void __launch_bounds__(512) PF_WPE_ATTR PF_WPE_DN_ATTR exl3r4d_pf_gemm_x3d_kernel(Exl3r4dPrefill a) {
   constexpr int MTX = EXL3R4D_PF_MTX, NPW = EXL3R4D_PF_NPW;
-  static_assert(!EXL3R4D_PF_PAIR && EXL3R4D_PF_DN_G == 1 && !EXL3R4D_PF_WGS_ON,
-                "A10: the stock map-form path without PAIR, DN_G or the stamps (as configured)");
+  static_assert(!EXL3R4D_PF_PAIR && EXL3R4D_PF_DN_G == 1,
+                "A10: the stock map-form path without PAIR or DN_G (as configured)");
   EXL3R4D_KARG_PREFETCH();
   extern __shared__ float lds[];
+#if EXL3R4D_PF_WGS_ON
+  PfStamp pfst_;   // tp8 loop PX3: the stamps (a reading build only), as the stock kernel takes them
+#endif
   const Exl3r4dGemm& p = a.g;
   int lo, hi, rbase;
   pf_chunk(a, a.chunk_c, lo, hi, rbase);
@@ -1392,6 +1395,7 @@ __global__ void __launch_bounds__(512) PF_WPE_ATTR PF_WPE_DN_ATTR exl3r4d_pf_gem
   if (EXL3R4D_PF_LPT && MATS == 2 && a.order) k = (int)a.order[k];   // longest entries first (EXL3R4D_PF_LPT)
   const uint4 ent = ((const uint4*)a.map)[1 + k];
   const int r0 = (int)ent.y, r1 = (int)ent.z;
+  PF_STAMP_INFO(a.chunk_c, blockIdx.x, r1 - r0, ent.x == EXL3R4D_PF_ZERO ? 3u : ent.x % (unsigned)EXL3R4D_NCLS);
   if (ent.x == EXL3R4D_PF_ZERO) {
     zero_rows(p, r0, r1, blockIdx.x);
     return;
@@ -1400,6 +1404,7 @@ __global__ void __launch_bounds__(512) PF_WPE_ATTR PF_WPE_DN_ATTR exl3r4d_pf_gem
   const Planes w = planes_of(p, e);
   const int width = MATS == 2 ? w.rows / 2 : w.rows;
   if ((int)blockIdx.x * 128 >= width) {  // the narrower parity class: zeros past its own width
+    PF_STAMP_INFO(a.chunk_c, blockIdx.x, r1 - r0, 2u);
     zero_rows(p, r0, r1, blockIdx.x);
     return;
   }
