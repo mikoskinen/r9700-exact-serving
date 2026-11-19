@@ -3449,6 +3449,7 @@ static void ds41_attn_skip_case(const Plugin& pl) {
     const RadKernelInfo* rfp = find(pl, "ds41_attn_sparse_sink_rope_rt_d512_bf16");
     auto pin = (void (*)(int))dlsym(pl.h, "r4d_attn_skip_pin");
     auto rpin = (void (*)(int))dlsym(pl.h, "r4d_rope8_pin");   /* tp8 loop P32d */
+    auto tlpin = (void (*)(int))dlsym(pl.h, "r4d_attn_tl_pin");   /* WIP P32b (a) */
     if (!rlu || !rfu || !rfp || !pin || !rpin) { ok(name, false, "row or r4d_attn_skip_pin / r4d_rope8_pin absent"); return; }
     int64_t rbad = 0;
     double nc_r8[3] = { 0, 0, 0 };
@@ -3611,6 +3612,26 @@ static void ds41_attn_skip_case(const Plugin& pl) {
             rpin(-1);
             pin(-1);
             if (sh.p0 == 0 && M == 1150 && !sh.hot) nc_r8[r] = 0.5 * (g1 + g3);
+            if (tlpin && full) {   /* WIP P32b (a): kt through LDS from kn (skip on, rope8 on), bytes + time */
+                pin(1); rpin(1); tlpin(1);
+                st_memset(doA, 0x55, ob);
+                attn(doA);
+                std::vector<uint16_t> ot((size_t)(M * n));
+                st_memcpy(ot.data(), doA, ob, hipMemcpyDeviceToHost);
+                int64_t dt2 = 0;
+                for (size_t i = 0; i < ot.size(); ++i) dt2 += ot[i] != obv[i];
+                const double h1 = k1_time_us([&] { attn(doA); });
+                tlpin(0);
+                const double h0 = k1_time_us([&] { attn(doB); });
+                tlpin(1);
+                const double h3 = k1_time_us([&] { attn(doA); });
+                tlpin(0);
+                const double h2 = k1_time_us([&] { attn(doB); });
+                rpin(-1); pin(-1);
+                std::printf("  info  P32ba M %lld p0 %lld ratio %d%s: kt through LDS (skip + rope8 on): %lld outputs differ; us %.1f / %.1f -> %.1f / %.1f "
+                            "(B A B A) = %+.1f %%\n", (long long)M, (long long)sh.p0, sh.ratio, sh.hot ? " HOT" : "", (long long)dt2, h0, h2, h1, h3,
+                            100.0 * ((h1 + h3) / (h0 + h2) - 1.0));
+            }
             std::printf("  info  P32d M %lld p0 %lld ratio %d%s: the fold with rope_rows_roundtrip eight columns a thread (skip on): %lld of %zu "
                         "outputs differ; us a launch one column %.1f / %.1f, eight %.1f / %.1f (B A B A) = %+.1f %%\n", (long long)M,
                         (long long)sh.p0, sh.ratio, sh.hot ? " HOT" : "", (long long)dd, o8.size(), g0, g2, g1, g3,

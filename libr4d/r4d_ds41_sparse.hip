@@ -2478,9 +2478,12 @@ __device__ __forceinline__ void ds_w8_unpack64(const DsW8Raw& r, uint4 (&o)[8]) 
  * accumulator -- the same bits, tile skipped or not. A newcomer's pass from position 0 has empty tiles at both ends of most
  * rows: the window's below position 127, the selections past reach = (p + 1) / ratio < topk (index_topk's -1 after its
  * ascending picks). The score buffers alternate by the walked tiles' count, so two walked tiles never share one. */
-template <bool LO, bool NV, bool W8 = false, bool FU = false, bool UX = false, bool NL = false>
+/* TL (WIP P32b (a), bench pin r4d_attn_tl_pin only): a plain tile's transposed rows kt through the wave's LDS from kn (the
+ * packed tiles' path) instead of a second global read by global_load_tr -- the same bf16 values to the same WMMAs */
+template <bool LO, bool NV, bool W8 = false, bool FU = false, bool UX = false, bool NL = false, bool TL = false>
 __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(std::conditional_t<UX, DsAttnArgsU, DsAttnArgs> a,
                                                                        float sl2, int skp = 0) {
+    static_assert(!TL || !NL, "the LDS transpose needs the LDS the NL form does not have");
     static_assert(!UX || (NV && !W8), "the unpacked plan reads the packed latent beside a bf16 window");
     static_assert(!NL || UX, "the LDS-free packed tile is the unpacked plan's fallback");
     constexpr int D = kDsAttnD;
@@ -2618,10 +2621,12 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(std::cond
         while (t < nkt) {
             const int tn = walk(t + 1);
             uint4 kt[8];
-            if ((NV && nvt(t)) || (W8 && t < wtk)) {   /* tile-uniform */
+            if ((NV && nvt(t)) || (W8 && t < wtk) || TL) {   /* tile-uniform */
                 if (W8 && t < wtk) ds_w8_unpack64(kw8, kn);
-                else if constexpr (FU) ds_nv4_unpack64_fast(kr, kn);
-                else ds_nv4_unpack64(kr, kn);
+                else if (NV && nvt(t)) {
+                    if constexpr (FU) ds_nv4_unpack64_fast(kr, kn);
+                    else ds_nv4_unpack64(kr, kn);
+                }
               if constexpr (NL) {
                 /* kt[j] of lane L: keys 8 (L / 16) + e at column c0 + 8 ((L / 8) & 1) + 16 j + L % 8, each decoded from its
                  * entry: code byte col / 2 (nibble col & 1), scale byte 256 + col / 16 (the 8 j's scales are 8 bytes in a row) */
@@ -3914,6 +3919,7 @@ int attn_skip_env() {
     return v;
 }
 std::atomic<int> g_attn_skip_pin{-1};
+std::atomic<int> g_attn_tl_pin{0};   /* WIP P32b (a) */
 [[maybe_unused]] const int g_attn_skip_load = attn_skip_env();   /* read (and its line printed) when libr4d loads */
 int attn_skip_now() {
     const int p = g_attn_skip_pin.load(std::memory_order_relaxed);
@@ -4212,6 +4218,9 @@ int attn_body(const RadArgs* a, RadStream stream, const RadTensor* lu = nullptr,
                 static_cast<DsAttnArgs&>(u) = s;
                 u.lu = (uint16_t*)lu->data;
                 u.lucap = cap;
+                if (g_attn_tl_pin.load(std::memory_order_relaxed) > 0)   /* WIP P32b (a) bench */
+                    return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, true, false, true, true, false, true>), grid, dim3(128),
+                                    (uint32_t)(ds_wm_sbuf_off(nkt) + kWmSbufBytes + kWmNvBytes), u, sl2, skp);
                 if (lu_full || ds_dkv_nolds() > 0)   /* the LDS-free packed tiles: the plain form's LDS */
                     return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, true, false, true, true, true>), grid,
                                     dim3(128), (uint32_t)(ds_wm_sbuf_off(nkt) + kWmSbufBytes), u, sl2, skp);
@@ -4574,6 +4583,7 @@ extern "C" int r4d_attn_dec_sw_set(int v) {
 extern "C" long long r4d_attn_dec_sw_calls() { return g_dec_sw_calls.load(std::memory_order_relaxed); }
 extern "C" void r4d_attn_wm_from(int rows) { g_wm_from_pin.store(rows > 0 ? rows : 0, std::memory_order_relaxed); }
 /* tp8 loop P32: the WMMA prefill attention's empty-tile skip for benches / tests (0 off, 1 on, -1 = RADIANCE_DS41_ATTN_SKIP) */
+extern "C" void r4d_attn_tl_pin(int v) { g_attn_tl_pin.store(v > 0 ? 1 : 0, std::memory_order_relaxed); }
 extern "C" void r4d_attn_skip_pin(int v) { g_attn_skip_pin.store(v < 0 ? -1 : (v ? 1 : 0), std::memory_order_relaxed); }
 extern "C" int r4d_rad_ds41_attn_sparse_sink_rope_roundtrip(const RadArgs* a, RadStream stream) {
     return attn_ort_body(a, stream);
