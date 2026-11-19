@@ -1,0 +1,405 @@
+/* rbench (DRAFTER track, tp8 loop 19.11.2026 round 17) -- one card, the TRUNK's router (DeepSeek-V4.1: K 5120, 384 experts, top 6,
+ * sqrtsoftplus + bias, norm; bf16 weights; every expert local = TP4's expert split) at a lane's rows, through libr4d's own code
+ * (r4d_ds41_elem.hip included whole, so the stock templates are the served ones):
+ *   stock  router_gemm_scored_scatter_kernel = the served fused launch at <= 48 rows (form --form, 8 = the rule at 17..48; 0 = the
+ *          stock map); also run above 48 rows here (the engine caps it at 48: kRgsMaxRows) to price the 49..64-row case
+ *   gemm   its GEMM part alone (tile_wave on the same map, no arrival / tail)
+ *   tail   router_scored_scatter_kernel on the logits (= the served 49..64-row selection + sort launch)
+ *   rgp    lever RGP: the same GEMM map, then a per-ROW-GROUP last arriver runs router_scored_row for its R rows (in parallel across
+ *          row groups) into a slot list, and the last row group runs the stock small sort -- every output the stock bytes
+ * Timing: warm = --iters launches back to back between two events (mean); cold = each launch after a 256 MiB READ (TESTING.md rule 2; --coldw:
+ * a 256 MiB memset, r17a-f's method), median of 60.
+ * usage: rbench [--rows 16,24,32,40,48,56,64] [--iters 200] [--form 8] */
+#include "r4d_ds41_elem.hip"
+
+#include <algorithm>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+const void** r4d_dispatch_log = nullptr;
+int r4d_dispatch_cap = 0;
+int r4d_dispatch_n = 0;
+unsigned int* r4d_8a8_split_ctr(RadStream, const void*) { return nullptr; }
+static int g_form = 8;
+static int g_coldw = 0;   /* --coldw: the round-17 r17a-f cold = a 256 MiB WRITE (memset) before each launch; default the read (TESTING.md rule 2) */
+int r4d_f32dec_rgs_form(int) { return g_form; }
+
+#define CK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) { std::fprintf(stderr, "%s:%d %s: %s\n", __FILE__, __LINE__, #x, hipGetErrorString(e_)); std::exit(2); } } while (0)
+
+namespace rb {
+
+/* the GEMM part of the fused launch alone (router_gemm_scored_scatter_kernel's first two lines) */
+template <int R, int C, int U, uint32_t NW>
+__global__ __launch_bounds__(NW * 32) void gemm_only_kernel(const uint16_t* x, long xp, const uint16_t* wt, long wtp, float* lg,
+                                                            long lp, int m, int ne, int K) {
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const int c0 = ((int)blockIdx.x * (int)NW + wave) * C, r0 = (int)blockIdx.y * R;
+    if (c0 < ne && r0 < m) r4d_gf32::tile_wave<R, C, U, uint16_t>(x, wt, lg, xp, wtp, lp, m, ne, K, c0, r0, lane);
+}
+
+/* lever RGP: per-row-group selection. ctr[0] = the row groups' arrival counter, ctr[1 + y] = row group y's workgroups' counter
+ * (each reset by its last arriver, as the stock counter). slots[m * k] = the sort's slot list (sort_place of the row's experts, -1
+ * outside the slice), handed from the row groups to the sorting workgroup through memory (release / acquire fences as the
+ * stock launch hands its logits). */
+template <int R, int C, int U, uint32_t NW, bool INV>
+__global__ __launch_bounds__(NW * 32) void rgp_kernel(const uint16_t* x, long xp, const uint16_t* wt, long wtp, float* lg, long lp,
+                                                      int m, int ne, int K, const float* bias, long bp, int32_t* ids, long ip,
+                                                      float* weights, long wp, int32_t* sorted, int32_t* off, int32_t* cnt,
+                                                      int32_t* inv, int n_local, int k, int norm, float factor, int base,
+                                                      r4d_moesort::Protect prot, unsigned* ctr, int32_t* slots) {
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const int c0 = ((int)blockIdx.x * (int)NW + wave) * C, r0 = (int)blockIdx.y * R;
+    if (c0 < ne && r0 < m) r4d_gf32::tile_wave<R, C, U, uint16_t>(x, wt, lg, xp, wtp, lp, m, ne, K, c0, r0, lane);
+    __shared__ unsigned s_last;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned* c = ctr + 1 + blockIdx.y;
+        const unsigned old = __hip_atomic_fetch_add(c, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        s_last = old + 1u == gridDim.x ? 1u : 0u;
+        if (s_last) __hip_atomic_store(c, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();   /* the row group's logits from the other workgroups */
+    for (int r = r0 + wave; r < r0 + R && r < m; r += (int)NW) {
+        const int e = router_scored_row<12, kSqrtSoftplus>(lg, lp, bias, bp, ids, ip, weights, wp, r, ne, k, norm, factor, lane) - base;
+        if (lane < k) slots[r * k + lane] = e >= 0 && e < n_local ? r4d_moesort::sort_place(e, (uint32_t)n_local, prot) : -1;
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const unsigned old = __hip_atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        s_last = old + 1u == gridDim.y ? 1u : 0u;
+        if (s_last) __hip_atomic_store(ctr, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();
+    __shared__ r4d_moesort::ScatterLds<NW> sl;
+    for (int e = threadIdx.x; e < n_local; e += (int)(NW * 32)) sl.cnt[e] = 0;
+    for (int i = threadIdx.x; i < m * k; i += (int)(NW * 32)) sl.e[i] = __hip_atomic_load(slots + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    lds_barrier();
+    r4d_moesort::scatter_small_place<NW, INV>(sorted, off, cnt, (uint32_t)(m * k), (uint32_t)n_local, sl, inv);
+}
+
+
+/* lever RGW (round 17): the router GEMM with 16-byte loads and the stock arithmetic. The stock tile_wave gives lane l the k
+ * residue class l (k = l, l+32, ... ascending, fmaf) and then the xor butterfly 16, 8, 4, 2, 1 over the 32 class sums. Here a
+ * group of 4 lanes holds the 32 classes (lane sub holds classes 8 sub .. 8 sub + 7: one uint4 = 8 bf16 of k a step), each class
+ * the same ascending fmaf chain; the butterfly's levels 16 / 8 run across the group's lanes (xor 2 / xor 1), levels 4 / 2 / 1
+ * inside the lane, so every logit is the stock bytes (fp addition commutes: own + other = other + own). A wave = 8 groups x C
+ * experts each, R rows; FUSED adds rgp's per-row-group selection and the small sort. */
+__device__ __forceinline__ void bf8(const uint4 v, float* f) {
+    const uint32_t d[4] = { v.x, v.y, v.z, v.w };
+#pragma unroll
+    for (int i = 0; i < 4; ++i) { f[2 * i] = __uint_as_float(d[i] << 16); f[2 * i + 1] = __uint_as_float(d[i] & 0xffff0000u); }
+}
+template <int R, int C, int U, uint32_t NW, bool FUSED>
+__global__ __launch_bounds__(NW * 32) void rgw_kernel(const uint16_t* x, long xp, const uint16_t* wt, long wtp, float* lg, long lp,
+                                                      int m, int ne, int K, const float* bias, long bp, int32_t* ids, long ip,
+                                                      float* weights, long wp, int32_t* sorted, int32_t* off, int32_t* cnt,
+                                                      int n_local, int k, int norm, float factor, int base,
+                                                      r4d_moesort::Protect prot, unsigned* ctr, int32_t* slots) {
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, g = lane >> 2, sub = lane & 3;
+    const int wc0 = ((int)blockIdx.x * (int)NW + wave) * 8 * C, c0 = wc0 + g * C, r0 = (int)blockIdx.y * R;
+    if (wc0 < ne && r0 < m) {
+        const uint4* xr[R];
+        const uint4* wr[C];
+#pragma unroll
+        for (int q = 0; q < R; ++q) xr[q] = (const uint4*)(x + (long)(r0 + q < m ? r0 + q : m - 1) * xp);
+#pragma unroll
+        for (int c = 0; c < C; ++c) wr[c] = (const uint4*)(wt + (long)(c0 + c < ne ? c0 + c : ne - 1) * wtp);
+        float acc[R][C][8];
+#pragma unroll
+        for (int q = 0; q < R; ++q)
+#pragma unroll
+            for (int c = 0; c < C; ++c)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[q][c][j] = 0.0f;
+        const int nb = K / 8;   /* uint4 a row; the caller holds K % (32 U) == 0 */
+        for (int kb = sub; kb < nb; kb += 4 * U) {
+            uint4 wv[U][C], xv[U][R];
+#pragma unroll
+            for (int u = 0; u < U; ++u)
+#pragma unroll
+                for (int c = 0; c < C; ++c) wv[u][c] = wr[c][kb + 4 * u];
+#pragma unroll
+            for (int u = 0; u < U; ++u)
+#pragma unroll
+                for (int q = 0; q < R; ++q) xv[u][q] = xr[q][kb + 4 * u];
+            __builtin_amdgcn_sched_barrier(0);   /* every load of the step issued before its FMAs (the scheduler otherwise sinks them) */
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                float wf[C][8];
+#pragma unroll
+                for (int c = 0; c < C; ++c) bf8(wv[u][c], wf[c]);
+#pragma unroll
+                for (int q = 0; q < R; ++q) {
+                    float xf[8];
+                    bf8(xv[u][q], xf);
+#pragma unroll
+                    for (int c = 0; c < C; ++c)
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) acc[q][c][j] = fmaf(xf[j], wf[c][j], acc[q][c][j]);
+                }
+            }
+        }
+#pragma unroll
+        for (int q = 0; q < R; ++q)
+#pragma unroll
+            for (int c = 0; c < C; ++c) {
+                float* s = acc[q][c];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) s[j] += __shfl_xor(s[j], 2, 32);   /* level 16: class ^ 16 = sub ^ 2 */
+#pragma unroll
+                for (int j = 0; j < 8; ++j) s[j] += __shfl_xor(s[j], 1, 32);   /* level 8: sub ^ 1 */
+                const float t0 = s[0] + s[4], t1 = s[1] + s[5], t2 = s[2] + s[6], t3 = s[3] + s[7];   /* level 4 */
+                const float u0 = t0 + t2, u1 = t1 + t3;                                               /* level 2 */
+                const float v = u0 + u1;                                                              /* level 1 */
+                if (sub == 0 && r0 + q < m && c0 + c < ne) lg[(long)(r0 + q) * lp + c0 + c] = v;
+            }
+    }
+    if constexpr (FUSED) {
+        __shared__ unsigned s_last;
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            unsigned* cc = ctr + 1 + blockIdx.y;
+            const unsigned old = __hip_atomic_fetch_add(cc, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+            s_last = old + 1u == gridDim.x ? 1u : 0u;
+            if (s_last) __hip_atomic_store(cc, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        __syncthreads();
+        if (!s_last) return;
+        __threadfence();
+        for (int r = r0 + wave; r < r0 + R && r < m; r += (int)NW) {
+            const int e = router_scored_row<12, kSqrtSoftplus>(lg, lp, bias, bp, ids, ip, weights, wp, r, ne, k, norm, factor, lane) - base;
+            if (lane < k) slots[r * k + lane] = e >= 0 && e < n_local ? r4d_moesort::sort_place(e, (uint32_t)n_local, prot) : -1;
+        }
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            const unsigned old = __hip_atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+            s_last = old + 1u == gridDim.y ? 1u : 0u;
+            if (s_last) __hip_atomic_store(ctr, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        __syncthreads();
+        if (!s_last) return;
+        __threadfence();
+        __shared__ r4d_moesort::ScatterLds<NW> sl;
+        for (int e = threadIdx.x; e < n_local; e += (int)(NW * 32)) sl.cnt[e] = 0;
+        for (int i = threadIdx.x; i < m * k; i += (int)(NW * 32)) sl.e[i] = __hip_atomic_load(slots + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        lds_barrier();
+        r4d_moesort::scatter_small_place<NW, false>(sorted, off, cnt, (uint32_t)(m * k), (uint32_t)n_local, sl, nullptr);
+    }
+}
+
+/* TESTING.md rule 2's cold: a 256 MiB READ through the hierarchy before each launch (clean lines, no write-back on eviction) */
+__global__ __launch_bounds__(256) void flush_read_kernel(const uint4* p, size_t n, unsigned* sink) {
+    uint32_t acc = 0;
+    for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < n; i += (size_t)gridDim.x * 256) { const uint4 v = p[i]; acc ^= v.x ^ v.y ^ v.z ^ v.w; }
+    if (acc == 0x9e3779b9u) sink[0] = acc;
+}
+
+}  // namespace rb
+
+static RadTensor T(void* d, uint32_t dt, std::vector<int64_t> shape) {
+    RadTensor t; std::memset(&t, 0, sizeof(t));
+    t.data = d; t.dtype = dt; t.rank = (uint32_t)shape.size();
+    int64_t acc = 1;
+    for (int i = (int)shape.size() - 1; i >= 0; --i) { t.shape[i] = shape[i]; t.stride[i] = acc; acc *= shape[i]; }
+    return t;
+}
+static uint16_t h_to_bf16(float f) { uint32_t u; std::memcpy(&u, &f, 4); return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16); }
+static uint64_t g_rs = 0x5EEDD00Dull;
+static uint64_t rnd() { g_rs ^= g_rs << 13; g_rs ^= g_rs >> 7; g_rs ^= g_rs << 17; return g_rs; }
+static double gauss() { double u = ((rnd() >> 11) + 1.0) / 9007199254740993.0, v = (rnd() >> 11) / 9007199254740992.0; return std::sqrt(-2 * std::log(u)) * std::cos(6.283185307179586 * v); }
+static uint64_t fnv(const void* p, size_t n) { const uint8_t* b = (const uint8_t*)p; uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; } return h; }
+
+int main(int argc, char** argv) {
+    std::vector<int> rows = { 16, 24, 32, 40, 48, 56, 64 };
+    int iters = 200;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto nx = [&]() { return i + 1 < argc ? std::string(argv[++i]) : std::string("0"); };
+        if (a == "--rows") { rows.clear(); std::string s = nx(); size_t p = 0; while (p < s.size()) { size_t q = s.find(',', p); if (q == std::string::npos) q = s.size(); rows.push_back(std::atoi(s.substr(p, q - p).c_str())); p = q + 1; } }
+        else if (a == "--iters") iters = std::atoi(nx().c_str());
+        else if (a == "--form") g_form = std::atoi(nx().c_str());
+        else if (a == "--coldw") g_coldw = 1;
+        else { std::fprintf(stderr, "unknown %s\n", a.c_str()); return 1; }
+    }
+    constexpr int K = 5120, NE = 384, TK = 6, NL = 384, MMAX = 64;
+    const float factor = 1.5f;
+    std::vector<uint16_t> hw((size_t)NE * K), hx((size_t)MMAX * K);
+    std::vector<float> hb(NE);
+    for (auto& v : hw) v = h_to_bf16((float)(gauss() * 0.02));
+    for (auto& v : hb) v = (float)(gauss() * 0.05);
+    for (int r = 0; r < MMAX; ++r) { const double s = std::ldexp(1.0, (int)(rnd() % 5) - 2); for (int i = 0; i < K; ++i) hx[(size_t)r * K + i] = h_to_bf16((float)(gauss() * s)); }
+    void *dx, *dw, *db, *dcold, *dctr, *dslots;
+    CK(hipMalloc(&dx, hx.size() * 2)); CK(hipMalloc(&dw, hw.size() * 2)); CK(hipMalloc(&db, hb.size() * 4));
+    CK(hipMemcpy(dx, hx.data(), hx.size() * 2, hipMemcpyHostToDevice)); CK(hipMemcpy(dw, hw.data(), hw.size() * 2, hipMemcpyHostToDevice));
+    CK(hipMemcpy(db, hb.data(), hb.size() * 4, hipMemcpyHostToDevice));
+    CK(hipMalloc(&dcold, (size_t)256 << 20)); CK(hipMemset(dcold, 1, (size_t)256 << 20));
+    CK(hipMalloc(&dctr, 4096)); CK(hipMemset(dctr, 0, 4096));
+    CK(hipMalloc(&dslots, MMAX * TK * 4));
+    /* two output sets (A = stock, B = the variant), each with a guard tail */
+    const size_t tail = 64, szl = (size_t)MMAX * NE * 4 + tail, szk = (size_t)MMAX * TK * 4 + tail, szo = (size_t)(NL + 1) * 4 + tail, szc = (size_t)NL * 4 + tail;
+    void* o[2][6];
+    const size_t sz[6] = { szl, szk, szk, szk, szo, szc };
+    for (int f = 0; f < 2; ++f) for (int j = 0; j < 6; ++j) CK(hipMalloc(&o[f][j], sz[j]));
+    r4d_moesort::Protect prot; std::memset(&prot, 0, sizeof(prot));
+    hipEvent_t e0, e1; CK(hipEventCreate(&e0)); CK(hipEventCreate(&e1));
+    hipStream_t st; CK(hipStreamCreate(&st));
+    auto timeit = [&](auto&& launch, double* warm, double* cold) {
+        for (int i = 0; i < 5; ++i) launch();
+        CK(hipStreamSynchronize(st));
+        CK(hipEventRecord(e0, st));
+        for (int i = 0; i < iters; ++i) launch();
+        CK(hipEventRecord(e1, st)); CK(hipEventSynchronize(e1));
+        float ms = 0; CK(hipEventElapsedTime(&ms, e0, e1)); *warm = ms * 1000.0 / iters;
+        std::vector<double> c;
+        for (int i = 0; i < 60; ++i) {
+            if (g_coldw) CK(hipMemsetAsync(dcold, i & 0xff, (size_t)256 << 20, st));
+            else hipLaunchKernelGGL(rb::flush_read_kernel, dim3(2048), dim3(256), 0, st, (const uint4*)dcold, ((size_t)256 << 20) / 16, (unsigned*)dctr + 1000);
+            CK(hipEventRecord(e0, st)); launch(); CK(hipEventRecord(e1, st)); CK(hipEventSynchronize(e1));
+            CK(hipEventElapsedTime(&ms, e0, e1)); c.push_back(ms * 1000.0);
+        }
+        std::sort(c.begin(), c.end()); *cold = c[c.size() / 2];
+    };
+    std::printf("rbench: K %d, %d experts (all local), top %d, sqrtsoftplus + bias, norm, bf16 weights (%.2f MB), iters %d, stock form %d\n",
+                K, NE, TK, NE * K * 2 / 1e6, iters, g_form);
+    for (int M : rows) {
+        const RadTensor x = T(dx, RAD_BF16, { M, K }), w = T(dw, RAD_BF16, { NE, K }), bias = T(db, RAD_F32, { NE });
+        RadTensor ot[2][6];
+        for (int f = 0; f < 2; ++f) {
+            ot[f][0] = T(o[f][0], RAD_F32, { M, NE }); ot[f][1] = T(o[f][1], RAD_I32, { M, TK }); ot[f][2] = T(o[f][2], RAD_F32, { M, TK });
+            ot[f][3] = T(o[f][3], RAD_I32, { M * TK }); ot[f][4] = T(o[f][4], RAD_I32, { NL + 1 }); ot[f][5] = T(o[f][5], RAD_I32, { NL });
+        }
+        auto stock = [&](int f) {
+            const int rc = rgs_emit<uint16_t, kSqrtSoftplus>(st, x, w, ot[f][0], bias, ot[f][1], ot[f][2], ot[f][3], ot[f][4], ot[f][5],
+                                                             nullptr, M, NE, K, NL, TK, 1, factor, 0, prot, (unsigned*)dctr);
+            if (rc < 0) { std::fprintf(stderr, "stock rc %d\n", rc); std::exit(3); }
+        };
+        auto gemm = [&]() {
+            hipLaunchKernelGGL((rb::gemm_only_kernel<4, 8, 8, 16u>), dim3((NE + 16 * 8 - 1) / (16 * 8), (M + 3) / 4), dim3(16 * 32), 0, st,
+                               (const uint16_t*)dx, (long)K, (const uint16_t*)dw, (long)K, (float*)o[1][0], (long)NE, M, NE, K);
+        };
+        auto tail_ = [&]() {
+            const int rc = router_scored_scatter_emit<kSqrtSoftplus>(st, ot[0][0], bias, ot[1][1], ot[1][2], &ot[1][3], &ot[1][4], &ot[1][5],
+                                                                    nullptr, 0, nullptr, M, NE, NL, TK, 1, factor, 0, prot);
+            if (rc < 0) { std::fprintf(stderr, "tail rc %d\n", rc); std::exit(3); }
+        };
+#define RGP(R, C, U, NW)                                                                                                              \
+        [&]() {                                                                                                                       \
+            hipLaunchKernelGGL((rb::rgp_kernel<R, C, U, NW, false>), dim3((NE + (NW) * (C) - 1) / ((NW) * (C)), (M + (R) - 1) / (R)), \
+                               dim3((NW) * 32), 0, st, (const uint16_t*)dx, (long)K, (const uint16_t*)dw, (long)K, (float*)o[1][0], \
+                               (long)NE, M, NE, K, (const float*)db, 1L, (int32_t*)o[1][1], (long)TK, (float*)o[1][2], (long)TK,      \
+                               (int32_t*)o[1][3], (int32_t*)o[1][4], (int32_t*)o[1][5], (int32_t*)nullptr, NL, TK, 1, factor, 0, prot, \
+                               (unsigned*)dctr + 64, (int32_t*)dslots);                                                              \
+        }
+#define RGW(R, C, U, NW, FU)                                                                                                          \
+        [&]() {                                                                                                                       \
+            hipLaunchKernelGGL((rb::rgw_kernel<R, C, U, NW, FU>), dim3((NE + (NW) * 8 * (C) - 1) / ((NW) * 8 * (C)), (M + (R) - 1) / (R)), \
+                               dim3((NW) * 32), 0, st, (const uint16_t*)dx, (long)K, (const uint16_t*)dw, (long)K, (float*)o[1][0], \
+                               (long)NE, M, NE, K, (const float*)db, 1L, (int32_t*)o[1][1], (long)TK, (float*)o[1][2], (long)TK,      \
+                               (int32_t*)o[1][3], (int32_t*)o[1][4], (int32_t*)o[1][5], NL, TK, 1, factor, 0, prot,                  \
+                               (unsigned*)dctr + 512, (int32_t*)dslots);                                                             \
+        }
+        /* reference bytes */
+        for (int j = 0; j < 6; ++j) { CK(hipMemset(o[0][j], 0xA5, sz[j])); }
+        stock(0); CK(hipStreamSynchronize(st));
+        std::vector<uint64_t> ref(6);
+        std::vector<uint8_t> hbuf(szl);
+        for (int j = 0; j < 6; ++j) { CK(hipMemcpy(hbuf.data(), o[0][j], sz[j], hipMemcpyDeviceToHost)); ref[j] = fnv(hbuf.data(), sz[j]); }
+        auto check = [&](auto&& launch, int j0, int j1) {
+            for (int j = 0; j < 6; ++j) CK(hipMemset(o[1][j], 0xA5, sz[j]));
+            launch(); launch(); CK(hipStreamSynchronize(st));
+            std::string bad;
+            for (int j = j0; j < j1; ++j) { CK(hipMemcpy(hbuf.data(), o[1][j], sz[j], hipMemcpyDeviceToHost)); if (fnv(hbuf.data(), sz[j]) != ref[j]) bad += " " + std::to_string(j); }
+            return bad.empty() ? std::string("same") : "DIFFER(" + bad + ")";
+        };
+        double w_, c_;
+        timeit([&]() { stock(0); }, &w_, &c_);
+        std::printf("M %2d stock(form %d)            warm %6.2f cold %6.2f\n", M, g_form, w_, c_);
+        timeit(gemm, &w_, &c_);
+        std::printf("M %2d gemm 4x8 U8 NW16 alone    warm %6.2f cold %6.2f [logits %s]\n", M, w_, c_, check(gemm, 0, 1).c_str());
+        {   /* the tail on the stock logits: write the logits first */
+            auto t2 = [&]() { tail_(); };
+            timeit(t2, &w_, &c_);
+            for (int j = 1; j < 6; ++j) CK(hipMemset(o[1][j], 0xA5, sz[j]));
+            tail_(); CK(hipStreamSynchronize(st));
+            std::string kt;
+            for (int j = 1; j < 6; ++j) { CK(hipMemcpy(hbuf.data(), o[1][j], sz[j], hipMemcpyDeviceToHost)); if (fnv(hbuf.data(), sz[j]) != ref[j]) kt += " " + std::to_string(j); }
+            std::printf("M %2d tail (scored_scatter)     warm %6.2f cold %6.2f [%s]\n", M, w_, c_, kt.empty() ? "same" : ("DIFFER(" + kt + ")").c_str());
+        }
+#define RGPT(R, C, U, NW) do { auto f_ = RGP(R, C, U, NW); timeit(f_, &w_, &c_); \
+            std::printf("M %2d rgp %dx%d U%-2d NW%-2d grid %3d   warm %6.2f cold %6.2f [%s]\n", M, R, C, U, (int)NW, \
+                        ((NE + (NW) * (C) - 1) / ((NW) * (C))) * ((M + (R) - 1) / (R)), w_, c_, check(f_, 0, 6).c_str()); } while (0)
+
+#define RGWT(R, C, U, NW) do { auto g_ = RGW(R, C, U, NW, false); timeit(g_, &w_, &c_); \
+            std::printf("M %2d rgw gemm %dx%d U%d NW%d grid %3d   warm %6.2f cold %6.2f [logits %s]\n", M, R, C, U, (int)NW, \
+                        ((NE + (NW) * 8 * (C) - 1) / ((NW) * 8 * (C))) * ((M + (R) - 1) / (R)), w_, c_, check(g_, 0, 1).c_str()); \
+            auto f_ = RGW(R, C, U, NW, true); timeit(f_, &w_, &c_); \
+            std::printf("M %2d rgw+sel  %dx%d U%d NW%d            warm %6.2f cold %6.2f [%s]\n", M, R, C, U, (int)NW, w_, c_, check(f_, 0, 6).c_str()); } while (0)
+        if (std::getenv("RB_AB")) {   /* A B C D, twice: the stock fused launch vs the exact candidates */
+            auto pa = RGP(4, 4, 8, 8u);
+            auto pb = RGW(4, 2, 4, 4u, true);
+            auto pc = RGP(4, 4, 16, 8u);
+            std::string ka = check(pa, 0, 6), kb = check(pb, 0, 6), kc = check(pc, 0, 6);
+            /* the libr4d port (r4d_ds41_elem.hip forms 19 / 20 through rgs_emit, this unit's form stub) */
+            auto port = [&](int f) { return [&, f]() { const int sv = g_form; g_form = f; const int rc = rgs_emit<uint16_t, kSqrtSoftplus>(st, x, w,
+                ot[1][0], bias, ot[1][1], ot[1][2], ot[1][3], ot[1][4], ot[1][5], nullptr, M, NE, K, NL, TK, 1, factor, 0, prot, (unsigned*)dctr);
+                g_form = sv; if (rc < 0) { std::fprintf(stderr, "port rc %d\n", rc); std::exit(3); } }; };
+            auto p19 = port(19), p20 = port(20);
+            const std::string k19 = check(p19, 0, 6), k20 = check(p20, 0, 6);
+            double q1, q2, r1, r2;
+            timeit(p19, &q1, &q2);
+            timeit(p20, &r1, &r2);
+            std::printf("PORT M %2d | libr4d form 19 (RGP 4x4 U8 NW8) %6.2f / %6.2f [%s] | form 20 (RGP 4x4 U16 NW8) %6.2f / %6.2f [%s]\n", M, q1, q2,
+                        k19.c_str(), r1, r2, k20.c_str());
+            for (int rep = 0; rep < 2; ++rep) {
+                double a1, a2, b1, b2, c1, c2, d1, d2;
+                timeit([&]() { stock(0); }, &a1, &a2);
+                timeit(pa, &b1, &b2);
+                timeit(pb, &c1, &c2);
+                timeit(pc, &d1, &d2);
+                std::printf("AB M %2d rep %d | stock form %d %6.2f / %6.2f | rgp 4x4 U8 NW8 %6.2f / %6.2f [%s] | rgw+sel 4x2 U4 NW4 %6.2f / %6.2f [%s]"
+                            " | rgp 4x4 U16 NW8 %6.2f / %6.2f [%s]  (warm / cold us)\n", M, rep, g_form, a1, a2, b1, b2, ka.c_str(), c1, c2, kb.c_str(),
+                            d1, d2, kc.c_str());
+            }
+            std::fflush(stdout);
+            continue;
+        }
+        if (std::getenv("RB_RGW_ONLY") == nullptr) {
+        RGPT(4, 8, 8, 16u);
+        RGPT(4, 4, 8, 16u);
+        RGPT(4, 4, 8, 8u);
+        RGPT(4, 2, 8, 16u);
+        RGPT(4, 2, 8, 8u);
+        RGPT(2, 4, 8, 16u);
+        RGPT(4, 4, 16, 8u);
+        RGPT(4, 4, 16, 4u);
+        RGPT(2, 4, 16, 8u);
+        RGPT(4, 2, 16, 8u);
+        RGPT(2, 2, 16, 8u);
+        RGPT(8, 2, 8, 8u);
+        RGPT(8, 4, 8, 8u);
+        RGPT(8, 4, 8, 4u);
+        RGPT(2, 2, 32, 4u);
+        }
+        RGWT(4, 2, 2, 4u);
+        RGWT(4, 2, 4, 4u);
+        RGWT(8, 2, 2, 4u);
+        RGWT(4, 4, 2, 4u);
+        RGWT(8, 1, 2, 4u);
+        RGWT(4, 1, 4, 4u);
+        RGWT(8, 2, 2, 2u);
+        RGWT(4, 2, 2, 8u);
+        RGWT(2, 2, 4, 4u);
+        RGWT(4, 2, 2, 2u);
+        std::fflush(stdout);
+    }
+    return 0;
+}
