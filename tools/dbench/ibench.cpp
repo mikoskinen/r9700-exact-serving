@@ -267,6 +267,113 @@ __global__ __launch_bounds__(256) void score_f_kernel(DsScoreArgs a, const float
 }
 }  // namespace ix
 
+/* lever IXW (round 21, bench form): index_score's WMMA form (libr4d ds41_index_score_wm_kernel<HT, false> = the prefill heights'
+ * kernel: a wave a row, 16-head x 16-entry tiles, only the dot's summation order differs from libref, every rounding after it is
+ * libref's) at DECODE heights, EB entries a workgroup (the stock 128) and PF 1 = the next tile's key words loaded before this
+ * tile's WMMAs. Per entry the stock WM kernel's operations in the same order, so the stock WM kernel's bytes at every EB / PF;
+ * rule B against the decode band's scalar kernel (a row computed alone: M-invariant by construction). bf16 keys only here. */
+namespace ixw {
+template <int HT, int EB, int PF>
+__global__ __launch_bounds__(256) void score_wd_kernel(DsScoreArgs a) {
+    constexpr int DM = 128;
+    const int lane = threadIdx.x & 31, hf = lane >> 4;
+    const int wave = __builtin_amdgcn_readfirstlane((int)(threadIdx.x >> 5));
+    const long m = (long)blockIdx.y * 8 + wave;
+    if (m >= a.M) return;
+    const long jb = (long)blockIdx.x * EB;
+    const long jend = jb + EB < (long)a.C ? jb + EB : (long)a.C;
+    float* srow = a.sc + m * a.sr;
+    const long reach = m < a.Mv ? ((long)a.pos[m * a.ps] + 1) / a.ratio : 0;
+    if (jb >= reach) {
+        if (!a.ni)
+            for (long j = jb + lane; j < jend; j += 32) srow[j * a.scs] = -kDsInf;
+        return;
+    }
+    const int s = ds_seq_of_row(a.cu, a.cs, a.S, a.row0 + m);
+    auto tile_ptr = [&](long j0) -> const uint16_t* {
+        const long j = j0 + (lane & 15);
+        if (j >= jend || j >= reach) return nullptr;
+        const long col = (j * a.ratio) / a.cbs;
+        if (col >= a.nbt) return nullptr;
+        const long blk = a.bt[(long)s * a.btr + col * a.btc];
+        return blk >= 0 && blk < a.nblk ? a.kc + (blk * a.cbs + (j * a.ratio) % a.cbs) * (long)a.slot : nullptr;
+    };
+    uint4 qf[HT][8];
+    float wh[HT][8];
+#pragma unroll
+    for (int t = 0; t < HT; ++t) {
+        const int h = t * 16 + (lane & 15);
+        const uint16_t* qp = a.q + m * a.qr + (long)(h < a.H ? h : 0) * DM + 64 * hf;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            qf[t][i] = *(const uint4*)(qp + 8 * i);
+            if (h >= a.H) qf[t][i] = make_uint4(0u, 0u, 0u, 0u);
+        }
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int hh = t * 16 + 8 * hf + e;
+            wh[t][e] = hh < a.H ? ds_round_bf16(ds_bf(a.w[m * a.wr + (long)hh * a.wc]) * a.wscale) : 0.0f;
+        }
+    }
+    const uint16_t* kp = tile_ptr(jb);
+    uint4 kb[8];
+    {
+        const uint16_t* pk = (kp ? kp : kDsZeroKey) + 64 * hf;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) kb[i] = *(const uint4*)(pk + 8 * i);
+    }
+    for (long j0 = jb; j0 < jend; j0 += 16) {
+        if (j0 >= reach) {
+            if (!a.ni)
+                for (long j = j0 + lane; j < jend; j += 32) srow[j * a.scs] = -kDsInf;
+            break;
+        }
+        const long j = j0 + (lane & 15);
+        const uint16_t* kpn = nullptr;
+        uint4 kn[8];
+        const bool more = j0 + 16 < jend && j0 + 16 < reach;
+        if (PF && more) {
+            kpn = tile_ptr(j0 + 16);
+            const uint16_t* pk = (kpn ? kpn : kDsZeroKey) + 64 * hf;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) kn[i] = *(const uint4*)(pk + 8 * i);
+        }
+        ds_v8f d[HT];
+#pragma unroll
+        for (int t = 0; t < HT; ++t) {
+            d[t] = (ds_v8f)(0.0f);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) d[t] = ds_wmma(qf[t][i], kb[i], d[t]);
+        }
+        float acc = 0.0f;
+#pragma unroll
+        for (int t = 0; t < HT; ++t) {
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                if (t + half > 0) acc = ds_xor16(acc);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const float dot = ds_round_bf16(d[t][e]);
+                    acc = acc + ds_round_bf16((dot < 0.0f ? 0.0f : dot) * wh[t][e]);
+                }
+            }
+        }
+        if (hf == 1 && j < jend && !(a.ni && j >= reach)) srow[j * a.scs] = kp ? ds_round_bf16(acc) : -kDsInf;
+        if (!more) continue;
+        if (PF) {
+            kp = kpn;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) kb[i] = kn[i];
+        } else {
+            kp = tile_ptr(j0 + 16);
+            const uint16_t* pk = (kp ? kp : kDsZeroKey) + 64 * hf;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) kb[i] = *(const uint4*)(pk + 8 * i);
+        }
+    }
+}
+}  // namespace ixw
+
 #define CK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) { std::fprintf(stderr, "%s:%d %s: %s\n", __FILE__, __LINE__, #x, hipGetErrorString(e_)); std::exit(2); } } while (0)
 
 static RadTensor T(void* d, uint32_t dt, std::vector<int64_t> shape) {
@@ -292,7 +399,7 @@ __global__ void flush_read(const uint4* p, size_t n, unsigned* sink) {
 }
 
 int main(int argc, char** argv) {
-    int seqs = 16, rpr = 3, ctx = 3000, width = 0, H = 32, ratio = 4, iters = 100, ni = 0;
+    int seqs = 16, rpr = 3, ctx = 3000, width = 0, H = 32, ratio = 4, iters = 100, ni = 0, wm = 0, topk = 512;
     for (int i = 1; i < argc; ++i) {
         std::string k = argv[i];
         auto nx = [&]() { return i + 1 < argc ? argv[++i] : (char*)""; };
@@ -304,6 +411,8 @@ int main(int argc, char** argv) {
         else if (k == "--ratio") ratio = std::atoi(nx());
         else if (k == "--iters") iters = std::atoi(nx());
         else if (k == "--ni") ni = std::atoi(nx());
+        else if (k == "--wm") wm = std::atoi(nx());
+        else if (k == "--topk") topk = std::atoi(nx());
         else { std::fprintf(stderr, "unknown %s\n", k.c_str()); return 1; }
     }
     const int D = 128, cbs = 64, slot = D / ratio;
@@ -397,6 +506,146 @@ int main(int argc, char** argv) {
     auto lkern = [&]() -> void (*)(DsScoreArgs) { switch (hs) { case 1: return ix::score_l_kernel<1>; case 2: return ix::score_l_kernel<2>;
         case 4: return ix::score_l_kernel<4>; default: return ix::score_l_kernel<8>; } }();
     const uint32_t llds = lds + (uint32_t)(H * 128 * 4);
+    if (wm) {
+        /* lever IXW: the WMMA form at this decode height. Reference = the stock scalar kernel launched directly; the stock WM
+         * kernel (EB 128) = the variants' byte reference. Per variant: us warm / read-cold, plane bytes vs scalar and vs WM,
+         * max |diff| over finite entries, and index_topk's set (top-K by value desc, position asc = libref's order) per row. */
+        const int K = topk;
+        auto plane = [&](const std::function<void()>& f, std::vector<float>& out) {
+            CK(hipMemset(dsc, 0x5A, scb)); f(); CK(hipStreamSynchronize(st)); CK(hipMemcpy(out.data(), dsc, scb, hipMemcpyDeviceToHost));
+        };
+        auto timeit = [&](const std::function<void()>& f, double& w, double& cold) {
+            for (int i = 0; i < 5; ++i) f();
+            CK(hipStreamSynchronize(st)); CK(hipEventRecord(e0, st));
+            for (int i = 0; i < iters; ++i) f();
+            CK(hipEventRecord(e1, st)); CK(hipEventSynchronize(e1)); CK(hipEventElapsedTime(&ms, e0, e1));
+            w = ms * 1000.0 / iters;
+            std::vector<double> vc;
+            for (int i = 0; i < 40; ++i) {
+                hipLaunchKernelGGL(flush_read, dim3(2048), dim3(256), 0, st, (const uint4*)dcold, ((size_t)256 << 20) / 16, (unsigned*)dsink);
+                CK(hipEventRecord(e0, st)); f(); CK(hipEventRecord(e1, st)); CK(hipEventSynchronize(e1));
+                CK(hipEventElapsedTime(&ms, e0, e1)); vc.push_back(ms * 1000.0);
+            }
+            std::sort(vc.begin(), vc.end());
+            cold = vc[vc.size() / 2];
+        };
+        auto topsel = [&](const std::vector<float>& pl, int m, std::vector<int>& sel) {
+            const int r = std::min(pos[m] + 1, C * ratio) / ratio;
+            std::vector<int> idx(r);
+            for (int j = 0; j < r; ++j) idx[j] = j;
+            const float* row = pl.data() + (size_t)m * C;
+            const int k = std::min(K, r);
+            std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int x, int y) { return row[x] > row[y] || (row[x] == row[y] && x < y); });
+            sel.assign(idx.begin(), idx.begin() + k);
+            std::sort(sel.begin(), sel.end());
+        };
+        std::vector<float> wref((size_t)M * C);
+        const dim3 gw((unsigned)((C + 127) / 128), (unsigned)((M + 7) / 8));
+        auto wmk = H > 16 ? ds41_index_score_wm_kernel<2, false> : ds41_index_score_wm_kernel<1, false>;
+        std::function<void()> fw = [&]() { hipLaunchKernelGGL(wmk, gw, dim3(256), 0, st, s); };
+        plane(fw, wref);
+        double sw_, sc_;
+        std::function<void()> fs = [&]() { hipLaunchKernelGGL(stockd, grid, dim3(256), lds, st, s); };
+        timeit(fs, sw_, sc_);
+        std::printf("  [IXW] stock scalar <%d> direct: warm %.2f us, cold %.2f us\n", hs, sw_, sc_);
+        struct V { const char* name; int eb; void (*k)(DsScoreArgs); };
+        std::vector<V> vs = {
+            { "WM stock kernel EB 128", 128, nullptr },
+            { "IXW EB 128 PF 0", 128, H > 16 ? ixw::score_wd_kernel<2, 128, 0> : ixw::score_wd_kernel<1, 128, 0> },
+            { "IXW EB 64 PF 0", 64, H > 16 ? ixw::score_wd_kernel<2, 64, 0> : ixw::score_wd_kernel<1, 64, 0> },
+            { "IXW EB 32 PF 0", 32, H > 16 ? ixw::score_wd_kernel<2, 32, 0> : ixw::score_wd_kernel<1, 32, 0> },
+            { "IXW EB 16 PF 0", 16, H > 16 ? ixw::score_wd_kernel<2, 16, 0> : ixw::score_wd_kernel<1, 16, 0> },
+            { "IXW EB 128 PF 1", 128, H > 16 ? ixw::score_wd_kernel<2, 128, 1> : ixw::score_wd_kernel<1, 128, 1> },
+            { "IXW EB 64 PF 1", 64, H > 16 ? ixw::score_wd_kernel<2, 64, 1> : ixw::score_wd_kernel<1, 64, 1> },
+            { "IXW EB 32 PF 1", 32, H > 16 ? ixw::score_wd_kernel<2, 32, 1> : ixw::score_wd_kernel<1, 32, 1> },
+        };
+        std::vector<int> sa, sb;
+        if (wm == 2) {
+            /* the serving form through libr4d's own entry: fn4 ix_lds 2 (bit 1 = IXW) at this decode height vs
+             * (a) the stock WM kernel launched directly (the same form: 0 differ), (b) the same rows inside a 64-row pass at
+             * ix_lds 0 (the prefill heights' form by height: the row's score at every pass height), (c) each sequence's rows
+             * alone (row_part = the sequence: a run of rpr rows) vs inside this pass, (d) a repeat. */
+            auto entry_plane = [&](int lds_v, long rows, long part, std::vector<float>& out) {
+                void* d = nullptr;
+                CK(hipMalloc(&d, (size_t)rows * C * 4));
+                CK(hipMemset(d, 0x5A, (size_t)rows * C * 4));
+                std::vector<RadTensor> t2 = t;
+                t2[6] = T(d, RAD_F32, { rows, C });
+                std::vector<RadParam> p2 = { PI("M", rows), PI("heads", H), PI("dim", D), PI("ratio", ratio), PI("width", C),
+                                             PF("wscale", 1.0 / std::sqrt((double)D * H)), PS("dtype", "bf16"), PI("row_part", part) };
+                RadArgs a2; std::memset(&a2, 0, sizeof(a2)); a2.t = t2.data(); a2.n_t = (int)t2.size(); a2.p = p2.data(); a2.n_p = (int)p2.size();
+                a2.world_size = 1; a2.wgp_count = 32;
+                r4d_ix_lds_set(lds_v);
+                const int rc = r4d_rad_ds41_index_score(&a2, (RadStream)st);
+                CK(hipStreamSynchronize(st));
+                r4d_ix_lds_set(0);
+                out.assign((size_t)rows * C, 0.0f);
+                CK(hipMemcpy(out.data(), d, out.size() * 4, hipMemcpyDeviceToHost));
+                CK(hipFree(d));
+                return rc;
+            };
+            auto ndiff = [&](const float* x, const float* y, size_t n) { long k = 0; for (size_t i = 0; i < n; ++i) k += std::memcmp(x + i, y + i, 4) != 0; return k; };
+            std::vector<float> pa, pa2, ptall, palone;
+            const int rca = entry_plane(2, M, 0, pa), rcb = entry_plane(2, M, 0, pa2);
+            const int rct = entry_plane(0, 64 > M ? 64 : M + 8, 0, ptall);
+            const size_t n = (size_t)M * C;
+            long nalone = 0;
+            int rcl = 0;
+            for (int sq = 0; sq < S; ++sq) {
+                rcl |= entry_plane(2, rpr, sq, palone);
+                nalone += ndiff(palone.data(), pa.data() + (size_t)sq * rpr * C, (size_t)rpr * C);
+            }
+            std::vector<float> pstock;
+            const int rc0 = entry_plane(0, M, 0, pstock);
+            long nds = ndiff(pstock.data(), pa.data(), n);
+            long rows_d = 0, swapped = 0;
+            for (int m = 0; m < M; ++m) {
+                topsel(pstock, m, sa); topsel(pa, m, sb);
+                std::vector<int> x;
+                std::set_difference(sa.begin(), sa.end(), sb.begin(), sb.end(), std::back_inserter(x));
+                rows_d += !x.empty(); swapped += (long)x.size();
+            }
+            std::printf("  [IXW entry] rc %d / %d / %d / %d / %d; ix_lds 2 at %d rows vs: stock WM kernel %ld of %zu differ, the same rows in a %d-row pass at "
+                        "ix_lds 0 %ld, rows alone (%d runs of %d) %ld, repeat %ld; vs the scalar decode form (ix_lds 0) %ld differ, top-%d %ld of %d rows "
+                        "differ (%ld entries)\n", rca, rcb, rct, rcl, rc0, M, ndiff(wref.data(), pa.data(), n), n, 64 > M ? 64 : M + 8,
+                        ndiff(ptall.data(), pa.data(), n), S, rpr, nalone, ndiff(pa2.data(), pa.data(), n), nds, K, rows_d, M, swapped);
+            return 0;
+        }
+        for (const V& v : vs) {
+            std::function<void()> f;
+            if (!v.k) f = fw;
+            else {
+                const dim3 g((unsigned)((C + v.eb - 1) / v.eb), (unsigned)((M + 7) / 8));
+                auto k = v.k;
+                f = [&, g, k]() { hipLaunchKernelGGL(k, g, dim3(256), 0, st, s); };
+            }
+            plane(f, got);
+            long nds = 0, ndw = 0, ninf = 0;
+            double mx = 0.0, mrel = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                nds += std::memcmp(&ref[i], &got[i], 4) != 0;
+                ndw += std::memcmp(&wref[i], &got[i], 4) != 0;
+                if (std::isfinite(ref[i]) && std::isfinite(got[i])) {
+                    const double d = std::fabs((double)ref[i] - (double)got[i]);
+                    mx = std::max(mx, d);
+                    if (ref[i] != 0.0f) mrel = std::max(mrel, d / std::fabs((double)ref[i]));
+                } else ninf += std::isfinite(ref[i]) != std::isfinite(got[i]);
+            }
+            long rows_d = 0, swapped = 0;
+            for (int m = 0; m < M; ++m) {
+                topsel(ref, m, sa); topsel(got, m, sb);
+                std::vector<int> x;
+                std::set_difference(sa.begin(), sa.end(), sb.begin(), sb.end(), std::back_inserter(x));
+                rows_d += !x.empty(); swapped += (long)x.size();
+            }
+            double w, c;
+            timeit(f, w, c);
+            std::printf("  [IXW] %-24s warm %7.2f us, cold %7.2f us | plane vs scalar %ld of %zu differ (max |d| %.3g, max rel %.3g, inf mismatch %ld), "
+                        "vs WM stock %ld | top-%d: %ld of %d rows differ, %ld entries swapped\n",
+                        v.name, w, c, nds, ref.size(), mx, mrel, ninf, ndw, K, rows_d, M, swapped);
+        }
+        return 0;
+    }
     for (int nh : { -1, -2, 100, -1, -2 }) {
         widen = nh >= 0 && nh < 100;
         std::function<void()> f;
