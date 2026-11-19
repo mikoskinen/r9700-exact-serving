@@ -13,6 +13,7 @@
 #include "r4d_ds41_elem.hip"
 
 #include <algorithm>
+#include <type_traits>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -203,6 +204,97 @@ __global__ __launch_bounds__(256) void flush_read_kernel(const uint4* p, size_t 
     if (acc == 0x9e3779b9u) sink[0] = acc;
 }
 
+
+/* lever RGL (round 17, bench only): the router GEMM with its operands streamed through LDS -- the stock arithmetic (lane l: k = l, l+32,
+ * ... ascending fmaf, then the butterfly) on LDS reads; the workgroup loads chunk c+1 with 16-byte loads into registers while it computes
+ * chunk c, then parks them in the other LDS buffer (double buffer). Waves WR x WC, each an R x C tile; a workgroup RG = R WR rows x
+ * EG = C WC experts. XF: x parked as f32 (converted once a workgroup) instead of bf16. */
+template <int R, int C, int WR, int WC, int KC, bool XF>
+__global__ __launch_bounds__(WR * WC * 32) void rgl_gemm_kernel(const uint16_t* x, long xp, const uint16_t* wt, long wtp, float* lg,
+                                                                 long lp, int m, int ne, int K) {
+    constexpr int NW = WR * WC, NT = NW * 32, RG = R * WR, EG = C * WC;
+    constexpr int WV = EG * KC / 8, XV = RG * KC / 8, NV = (WV + XV + NT - 1) / NT;   /* uint4 a chunk, a thread */
+    typedef typename std::conditional<XF, float, uint16_t>::type XT;
+    __shared__ uint16_t sw[2][EG][KC];
+    __shared__ XT sx[2][RG][KC];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, wr = wave / WC, wc = wave % WC;
+    const int e0 = (int)blockIdx.x * EG, r0 = (int)blockIdx.y * RG;
+    uint4 st[NV];
+    auto issue = [&](int c) {
+#pragma unroll
+        for (int i = 0; i < NV; ++i) {
+            const int v = tid + i * NT;
+            if (v < WV) {
+                const int e = v / (KC / 8), o = v % (KC / 8), ec = e0 + e < ne ? e0 + e : ne - 1;
+                st[i] = ((const uint4*)(wt + (long)ec * wtp + (long)c * KC))[o];
+            } else if (v < WV + XV) {
+                const int q = (v - WV) / (KC / 8), o = (v - WV) % (KC / 8), rc = r0 + q < m ? r0 + q : m - 1;
+                st[i] = ((const uint4*)(x + (long)rc * xp + (long)c * KC))[o];
+            }
+        }
+    };
+    auto park = [&](int b) {
+#pragma unroll
+        for (int i = 0; i < NV; ++i) {
+            const int v = tid + i * NT;
+            if (v < WV) {
+                const int e = v / (KC / 8), o = v % (KC / 8);
+                *(uint4*)&sw[b][e][o * 8] = st[i];
+            } else if (v < WV + XV) {
+                const int q = (v - WV) / (KC / 8), o = (v - WV) % (KC / 8);
+                if constexpr (XF) {
+                    float f[8];
+                    bf8(st[i], f);
+                    *(float4*)&sx[b][q][o * 8] = make_float4(f[0], f[1], f[2], f[3]);
+                    *(float4*)&sx[b][q][o * 8 + 4] = make_float4(f[4], f[5], f[6], f[7]);
+                } else {
+                    *(uint4*)&sx[b][q][o * 8] = st[i];
+                }
+            }
+        }
+    };
+    float sum[R][C];
+#pragma unroll
+    for (int q = 0; q < R; ++q)
+#pragma unroll
+        for (int c = 0; c < C; ++c) sum[q][c] = 0.0f;
+    const int nch = K / KC;
+    issue(0);
+    park(0);
+    lds_barrier();
+    for (int ch = 0; ch < nch; ++ch) {
+        const int b = ch & 1;
+        if (ch + 1 < nch) issue(ch + 1);
+#pragma unroll 4
+        for (int kk = 0; kk < KC / 32; ++kk) {
+            const int j = kk * 32 + lane;
+            float wf[C];
+#pragma unroll
+            for (int c = 0; c < C; ++c) wf[c] = bf16_to_f32(sw[b][wc * C + c][j]);
+#pragma unroll
+            for (int q = 0; q < R; ++q) {
+                float v;
+                if constexpr (XF) v = sx[b][wr * R + q][j];
+                else v = bf16_to_f32(sx[b][wr * R + q][j]);
+#pragma unroll
+                for (int c = 0; c < C; ++c) sum[q][c] = fmaf(v, wf[c], sum[q][c]);
+            }
+        }
+        if (ch + 1 < nch) park(b ^ 1);
+        lds_barrier();
+    }
+#pragma unroll
+    for (int q = 0; q < R; ++q)
+#pragma unroll
+        for (int c = 0; c < C; ++c) {
+            float v = sum[q][c];
+#pragma unroll
+            for (int mask = 16; mask; mask >>= 1) v += __shfl_xor(v, mask, 32);
+            const int r = r0 + wr * R + q, e = e0 + wc * C + c;
+            if (lane == 0 && r < m && e < ne) lg[(long)r * lp + e] = v;
+        }
+}
+
 }  // namespace rb
 
 static RadTensor T(void* d, uint32_t dt, std::vector<int64_t> shape) {
@@ -343,6 +435,28 @@ int main(int argc, char** argv) {
                         ((NE + (NW) * 8 * (C) - 1) / ((NW) * 8 * (C))) * ((M + (R) - 1) / (R)), w_, c_, check(g_, 0, 1).c_str()); \
             auto f_ = RGW(R, C, U, NW, true); timeit(f_, &w_, &c_); \
             std::printf("M %2d rgw+sel  %dx%d U%d NW%d            warm %6.2f cold %6.2f [%s]\n", M, R, C, U, (int)NW, w_, c_, check(f_, 0, 6).c_str()); } while (0)
+        if (std::getenv("RB_RGL")) {   /* lever RGL: the GEMM alone, A B x 2 vs the stock GEMM alone */
+            auto sg = gemm;
+#define RGLL(R, C, WR, WC, KC, XF) [&]() { hipLaunchKernelGGL((rb::rgl_gemm_kernel<R, C, WR, WC, KC, XF>), dim3((NE + (C) * (WC) - 1) / ((C) * (WC)), \
+                (M + (R) * (WR) - 1) / ((R) * (WR))), dim3((WR) * (WC) * 32), 0, st, (const uint16_t*)dx, (long)K, (const uint16_t*)dw, (long)K, \
+                (float*)o[1][0], (long)NE, M, NE, K); }
+            auto l1 = RGLL(4, 4, 2, 4, 512, false);
+            auto l2 = RGLL(4, 4, 2, 4, 256, true);
+            auto l3 = RGLL(4, 4, 1, 8, 256, true);
+            auto l4 = RGLL(4, 2, 2, 4, 512, false);
+            auto l5 = RGLL(2, 4, 2, 4, 512, false);
+            auto l6 = RGLL(4, 4, 2, 2, 512, false);
+            const std::string k1 = check(l1, 0, 1), k2 = check(l2, 0, 1), k3 = check(l3, 0, 1), k4 = check(l4, 0, 1), k5 = check(l5, 0, 1), k6 = check(l6, 0, 1);
+            for (int rep = 0; rep < 2; ++rep) {
+                double a1, a2, b1, b2, c1, c2, d1, d2, e1_, e2_, f1, f2, g1, g2;
+                timeit(sg, &a1, &a2); timeit(l1, &b1, &b2); timeit(l2, &c1, &c2); timeit(l3, &d1, &d2); timeit(l4, &e1_, &e2_); timeit(l5, &f1, &f2); timeit(l6, &g1, &g2);
+                std::printf("RGL M %2d rep %d | stock gemm 4x8U8NW16 %6.2f / %6.2f | 4x4 2x4 KC512 bf %6.2f / %6.2f [%s] | 4x4 2x4 KC256 f32x %6.2f / %6.2f [%s]"
+                            " | 4x4 1x8 KC256 f32x %6.2f / %6.2f [%s] | 4x2 2x4 KC512 %6.2f / %6.2f [%s] | 2x4 2x4 KC512 %6.2f / %6.2f [%s] | 4x4 2x2 KC512 %6.2f / %6.2f [%s]\n",
+                            M, rep, a1, a2, b1, b2, k1.c_str(), c1, c2, k2.c_str(), d1, d2, k3.c_str(), e1_, e2_, k4.c_str(), f1, f2, k5.c_str(), g1, g2, k6.c_str());
+            }
+            std::fflush(stdout);
+            continue;
+        }
         if (std::getenv("RB_AB")) {   /* A B C D, twice: the stock fused launch vs the exact candidates */
             auto pa = RGP(4, 4, 8, 8u);
             auto pb = RGW(4, 2, 4, 4u, true);
