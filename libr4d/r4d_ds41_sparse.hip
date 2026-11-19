@@ -2478,7 +2478,11 @@ __device__ __forceinline__ void ds_w8_unpack64(const DsW8Raw& r, uint4 (&o)[8]) 
  * accumulator -- the same bits, tile skipped or not. A newcomer's pass from position 0 has empty tiles at both ends of most
  * rows: the window's below position 127, the selections past reach = (p + 1) / ratio < topk (index_topk's -1 after its
  * ascending picks). The score buffers alternate by the walked tiles' count, so two walked tiles never share one. */
-template <bool LO, bool NV, bool W8 = false, bool FU = false, bool UX = false, bool NL = false>
+/* UB (tp8 loop P32b, bench pin r4d_attn_ub_pin only; 0 everywhere else = the kernel as before): WRONG-VALUE upper-bound cells that drop
+ * one part of the per-tile chain, timing only -- bit 1 the four waves' score sum (no LDS partials, no barrier: each wave its own partial),
+ * bit 2 the online softmax's exponentials and rescale (p = the masked score, alpha 1), bit 4 the PV WMMAs, bit 8 the S WMMAs (the score
+ * = a word of the key row) */
+template <bool LO, bool NV, bool W8 = false, bool FU = false, bool UX = false, bool NL = false, int UB = 0>
 __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(std::conditional_t<UX, DsAttnArgsU, DsAttnArgs> a,
                                                                        float sl2, int skp = 0) {
     static_assert(!UX || (NV && !W8), "the unpacked plan reads the packed latent beside a bf16 window");
@@ -2509,10 +2513,77 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(std::cond
         [[maybe_unused]] long ulo = 0, uhi = 0, uoff = 0;   /* UX: the plan's entries of s at rows uoff .. of a.lu */
         if constexpr (UX) ds_lu_span(a, a.lucap, s, &ulo, &uhi, &uoff);
         [[maybe_unused]] uint32_t wpk = 0u;                  /* UX: this wave marked a packed tile */
+        uint4 qf[8];
+        auto ldq = [&]() {
+            const uint16_t* qp = a.q + m * a.qr + (long)(hok ? hl : 0) * D + c0 + 64 * hf;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                qf[i] = *(const uint4*)(qp + 8 * i);
+                if (!hok) qf[i] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        };
+        if constexpr ((UB & 64) != 0) ldq();
+        constexpr int KB = 5;
+        [[maybe_unused]] int cv[KB], bk[KB];
         for (int k0 = 0; k0 < nkk; k0 += 128) {
             const int k = k0 + tid;
             const uint16_t* ptr = nullptr;
             [[maybe_unused]] const uint16_t* uptr = nullptr;   /* UX: the key's unpacked row; null: the plan lacks it */
+            if constexpr ((UB & 64) != 0) {
+                /* EXACT batched setup: every window block / selection of the next KB x 128 keys first, then their blocks */
+                const int ib = (k0 / 128) % KB;
+                if (ib == 0) {
+#pragma unroll
+                    for (int i = 0; i < KB; ++i) {
+                        const int kk = k0 + 128 * i + tid;
+                        cv[i] = -1;
+                        bk[i] = -1;
+                        if (kk < a.win) {
+                            const long j = p - a.win + 1 + kk, r = j - first;
+                            if (j >= 0 && r >= 0 && r / a.bs < a.nwbt) bk[i] = a.wbt[(long)s * a.wbtr + (r / a.bs) * a.wbtc];
+                        } else if (kk < a.nk) {
+                            cv[i] = a.sel[m * a.selr + (long)(kk - a.win) * a.selc];
+                        }
+                    }
+#pragma unroll
+                    for (int i = 0; i < KB; ++i) {
+                        const int kk = k0 + 128 * i + tid;
+                        const long c = cv[i];
+                        if (kk >= a.win && kk < a.nk && c >= 0 && (c * a.ratio) / a.cbs < a.ncbt)
+                            bk[i] = a.cbt[(long)s * a.cbtr + ((c * a.ratio) / a.cbs) * a.cbtc];
+                    }
+                }
+                int cvi = cv[0], bki = bk[0];
+#pragma unroll
+                for (int i = 1; i < KB; ++i)
+                    if (ib == i) { cvi = cv[i]; bki = bk[i]; }
+                if (k < a.win) {
+                    const long j = p - a.win + 1 + k, r = j - first;
+                    const long blk = bki;
+                    if (j >= 0 && r >= 0 && r / a.bs < a.nwbt && blk >= 0 && blk < a.nwblk)
+                        ptr = a.wc + (blk * a.bs + r % a.bs) * (long)(W8 ? kDsW8Slot : D);
+                } else if (k < a.nk) {
+                    const long c = cvi, blk = bki;
+                    if (c >= 0 && (c * a.ratio) / a.cbs < a.ncbt && blk >= 0 && blk < a.ncblk) {
+                        ptr = a.cc + (blk * a.cbs + (c * a.ratio) % a.cbs) * (long)a.cslot;
+                        if constexpr (UX)
+                            if (c >= ulo && c < uhi) uptr = a.lu + (uoff + c - ulo) * (long)D;
+                    }
+                }
+            } else if constexpr ((UB & 32) != 0) {
+                /* WRONG-VALUE cell: the same validity, no dependent block-table / selection loads */
+                if (k < a.win) {
+                    const long j = p - a.win + 1 + k, r = j - first;
+                    if (j >= 0 && r >= 0 && r / a.bs < a.nwbt) ptr = a.wc + (r % ((long)a.nwblk * a.bs)) * (long)(W8 ? kDsW8Slot : D);
+                } else if (k < a.nk) {
+                    const long c = k - a.win;
+                    if (a.ratio > 0 && c < (p + 1) / a.ratio) {
+                        ptr = a.cc + (c % ((long)a.ncblk * a.cbs / a.ratio)) * (long)a.cslot;
+                        if constexpr (UX)
+                            if (uhi > ulo) uptr = a.lu + (uoff + c % (uhi - ulo)) * (long)D;
+                    }
+                }
+            } else
             if (k < a.win) {
                 const long j = p - a.win + 1 + k, r = j - first;
                 if (j >= 0 && r >= 0 && r / a.bs < a.nwbt) {
@@ -2561,15 +2632,7 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(std::cond
 
         /* ---- Q^T for this lane's head and the wave's columns: step i, half hf = columns
          * c0 + 64 hf + 8 i .. + 7 (the same split as the key rows below) */
-        uint4 qf[8];
-        {
-            const uint16_t* qp = a.q + m * a.qr + (long)(hok ? hl : 0) * D + c0 + 64 * hf;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                qf[i] = *(const uint4*)(qp + 8 * i);
-                if (!hok) qf[i] = make_uint4(0u, 0u, 0u, 0u);
-            }
-        }
+        if constexpr ((UB & 64) == 0) ldq();
         ds_v8f o[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j) o[j] = (ds_v8f)(0.0f);
@@ -2666,21 +2729,32 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(std::cond
                 }
                 ds_wave_sync();                      /* the reads before the next tile's writes */
               }
+            } else if constexpr ((UB & 16) != 0) {   /* WRONG-VALUE cell: no K^T load (kt = the K row) */
+#pragma unroll
+                for (int j = 0; j < 8; ++j) kt[j] = kn[j];
             } else {
                 const uint16_t* pt = kp[t * 16 + ktr] + dtr;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) kt[j] = ds_load_tr(pt + 16 * j);
             }
             ds_v8f sp = (ds_v8f)(0.0f);
+            if constexpr ((UB & 8) != 0) {
+                sp = (ds_v8f)(__uint_as_float(kn[0].x & 0x3f7fffffu));
+            } else {
 #pragma unroll
-            for (int i = 0; i < 8; ++i) sp = ds_wmma(kn[i], qf[i], sp);
+                for (int i = 0; i < 8; ++i) sp = ds_wmma(kn[i], qf[i], sp);
+            }
             if (tn < nkt) ldk(tn);
             float4* sb = sbuf + (wn & 1) * (kWmWaves * 64);   /* skp 0: wn == t */
             ++wn;
+            float x[8];
+            if constexpr ((UB & 1) != 0) {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) x[e] = sp[e];
+            } else {
             sb[wave * 64 + lane] = make_float4(sp[0], sp[1], sp[2], sp[3]);
             sb[wave * 64 + 32 + lane] = make_float4(sp[4], sp[5], sp[6], sp[7]);
             lds_barrier();
-            float x[8];
             {
                 const float4 l0 = sb[lane], h0 = sb[32 + lane];
                 x[0] = l0.x; x[1] = l0.y; x[2] = l0.z; x[3] = l0.w;
@@ -2692,6 +2766,7 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(std::cond
                     x[4] += h.x; x[5] += h.y; x[6] += h.z; x[7] += h.w;
                 }
             }
+            }
             const uint32_t vm = vmask[t] >> (8 * hf);
             float tmax = -kDsInf;
 #pragma unroll
@@ -2701,15 +2776,15 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(std::cond
             }
             tmax = fmaxf(tmax, ds_xor16(tmax));
             const float mnew = fmaxf(mrun, tmax);
-            const float alpha = ds_ex2(mrun - mnew);
+            const float alpha = (UB & 2) ? 1.0f : ds_ex2(mrun - mnew);
             float pe[8], ps = 0.0f;
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                pe[e] = ds_ex2(x[e] - mnew);
+                pe[e] = (UB & 2) ? fmaxf(x[e] - mnew, -1.0f) : ds_ex2(x[e] - mnew);
                 ps += pe[e];
             }
             den = den * alpha + ps;
-            if (__builtin_amdgcn_ballot_w32(alpha != 1.0f)) {
+            if (!(UB & 2) && __builtin_amdgcn_ballot_w32(alpha != 1.0f)) {
 #pragma unroll
                 for (int j = 0; j < 8; ++j) o[j] *= alpha;
             }
@@ -2728,12 +2803,17 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(std::cond
                 }
             }
             const uint4 ph = make_uint4(hw[0], hw[1], hw[2], hw[3]);
+            if constexpr ((UB & 4) != 0) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) o[j][0] += __uint_as_float(ph.x ^ kt[j].x) * 1e-30f;
+            } else {
 #pragma unroll
             for (int j = 0; j < 8; ++j) o[j] = ds_wmma(kt[j], ph, o[j]);
             if constexpr (LO) {
                 const uint4 pl = make_uint4(lw[0], lw[1], lw[2], lw[3]);
 #pragma unroll
                 for (int j = 0; j < 8; ++j) o[j] = ds_wmma(kt[j], pl, o[j]);
+            }
             }
             t = tn;
         }
@@ -3914,6 +3994,7 @@ int attn_skip_env() {
     return v;
 }
 std::atomic<int> g_attn_skip_pin{-1};
+std::atomic<int> g_attn_ub_pin{0};   /* tp8 loop P32b: the bench's wrong-value upper-bound cells (0 = never) */
 [[maybe_unused]] const int g_attn_skip_load = attn_skip_env();   /* read (and its line printed) when libr4d loads */
 int attn_skip_now() {
     const int p = g_attn_skip_pin.load(std::memory_order_relaxed);
@@ -4212,6 +4293,23 @@ int attn_body(const RadArgs* a, RadStream stream, const RadTensor* lu = nullptr,
                 static_cast<DsAttnArgs&>(u) = s;
                 u.lu = (uint16_t*)lu->data;
                 u.lucap = cap;
+                if (const int ub = g_attn_ub_pin.load(std::memory_order_relaxed); ub > 0 && lu_full) {   /* tp8 loop P32b bench cells */
+                    const uint32_t l0 = (uint32_t)(ds_wm_sbuf_off(nkt) + kWmSbufBytes);
+                    switch (ub) {
+                        case 1: return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, true, false, true, true, true, 1>), grid, dim3(128), l0, u, sl2, skp);
+                        case 2: return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, true, false, true, true, true, 2>), grid, dim3(128), l0, u, sl2, skp);
+                        case 4: return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, true, false, true, true, true, 4>), grid, dim3(128), l0, u, sl2, skp);
+                        case 8: return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, true, false, true, true, true, 8>), grid, dim3(128), l0, u, sl2, skp);
+                        case 3: return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, true, false, true, true, true, 3>), grid, dim3(128), l0, u, sl2, skp);
+                        case 15: return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, true, false, true, true, true, 15>), grid, dim3(128), l0, u, sl2, skp);
+                        case 16: return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, true, false, true, true, true, 16>), grid, dim3(128), l0, u, sl2, skp);
+                        case 32: return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, true, false, true, true, true, 32>), grid, dim3(128), l0, u, sl2, skp);
+                        case 48: return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, true, false, true, true, true, 48>), grid, dim3(128), l0, u, sl2, skp);
+                        case 64: return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, true, false, true, true, true, 64>), grid, dim3(128), l0, u, sl2, skp);
+                        case 80: return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, true, false, true, true, true, 80>), grid, dim3(128), l0, u, sl2, skp);
+                        default: break;
+                    }
+                }
                 if (lu_full || ds_dkv_nolds() > 0)   /* the LDS-free packed tiles: the plain form's LDS */
                     return R4D_EMIT(stream, (ds41_attn_sparse_sink_wm_kernel<true, true, false, true, true, true>), grid,
                                     dim3(128), (uint32_t)(ds_wm_sbuf_off(nkt) + kWmSbufBytes), u, sl2, skp);
@@ -4574,6 +4672,8 @@ extern "C" int r4d_attn_dec_sw_set(int v) {
 extern "C" long long r4d_attn_dec_sw_calls() { return g_dec_sw_calls.load(std::memory_order_relaxed); }
 extern "C" void r4d_attn_wm_from(int rows) { g_wm_from_pin.store(rows > 0 ? rows : 0, std::memory_order_relaxed); }
 /* tp8 loop P32: the WMMA prefill attention's empty-tile skip for benches / tests (0 off, 1 on, -1 = RADIANCE_DS41_ATTN_SKIP) */
+/* tp8 loop P32b: WRONG-VALUE upper-bound cells of the served newcomer form (plan_full), timing only: 1 / 2 / 3 / 4 / 8 / 15 (UB bits) */
+extern "C" void r4d_attn_ub_pin(int v) { g_attn_ub_pin.store(v > 0 ? v : 0, std::memory_order_relaxed); }
 extern "C" void r4d_attn_skip_pin(int v) { g_attn_skip_pin.store(v < 0 ? -1 : (v ? 1 : 0), std::memory_order_relaxed); }
 extern "C" int r4d_rad_ds41_attn_sparse_sink_rope_roundtrip(const RadArgs* a, RadStream stream) {
     return attn_ort_body(a, stream);

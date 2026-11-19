@@ -3449,6 +3449,8 @@ static void ds41_attn_skip_case(const Plugin& pl) {
     const RadKernelInfo* rfp = find(pl, "ds41_attn_sparse_sink_rope_rt_d512_bf16");
     auto pin = (void (*)(int))dlsym(pl.h, "r4d_attn_skip_pin");
     auto rpin = (void (*)(int))dlsym(pl.h, "r4d_rope8_pin");   /* tp8 loop P32d */
+    auto ubpin = (void (*)(int))dlsym(pl.h, "r4d_attn_ub_pin");   /* tp8 loop P32b: bench cells (absent: none) */
+    int64_t ubbad = 0;
     if (!rlu || !rfu || !rfp || !pin || !rpin) { ok(name, false, "row or r4d_attn_skip_pin / r4d_rope8_pin absent"); return; }
     int64_t rbad = 0;
     double nc_r8[3] = { 0, 0, 0 };
@@ -3616,6 +3618,39 @@ static void ds41_attn_skip_case(const Plugin& pl) {
                         (long long)sh.p0, sh.ratio, sh.hot ? " HOT" : "", (long long)dd, o8.size(), g0, g2, g1, g3,
                         100.0 * ((g1 + g3) / (g0 + g2) - 1.0));
         }
+        if (ubpin && full && !sh.hot && (M == 1150 || sh.p0 == 8192)) {   /* P32b round 27: cells on the skip + rope8 form */
+            pin(1);
+            rpin(1);
+            std::string ln;
+            int64_t d64 = 0;
+            {   /* 64 = EXACT (batched key setup + Q first): every output bit */
+                ubpin(64);
+                st_memset(doA, 0x55, ob);
+                const int r4 = attn(doA);
+                std::vector<uint16_t> o64((size_t)(M * n));
+                st_memcpy(o64.data(), doA, ob, hipMemcpyDeviceToHost);
+                for (size_t i = 0; i < o64.size(); ++i) d64 += o64[i] != obv[i];
+                ubbad += d64 + (r4 != RAD_OK);
+            }
+            ubpin(0);
+            const double b0 = k1_time_us([&] { attn(doB); });
+            for (int ub : { 16, 32, 48, 64, 80 }) {
+                ubpin(ub);
+                const double tu1 = k1_time_us([&] { attn(doB); });
+                ln += fmt(" ub%d %.1f (%+.1f %%)", ub, tu1, 100.0 * (tu1 / b0 - 1.0));
+            }
+            ubpin(0);
+            const double b1 = k1_time_us([&] { attn(doB); });
+            ubpin(64);
+            const double b64 = k1_time_us([&] { attn(doB); });
+            ubpin(0);
+            rpin(-1);
+            pin(-1);
+            std::printf("  info  P32b M %lld p0 %lld ratio %d, skip + rope8 %.1f / %.1f us (before / after); cells (16 no K^T load WRONG, 32 setup "
+                        "without its table loads WRONG, 48 both, 64 EXACT batched setup + Q first, 80 = 16 + 64):%s; 64 again %.1f; "
+                        "64: %lld of %zu outputs differ\n", (long long)M, (long long)sh.p0, sh.ratio, b0, b1, ln.c_str(), b64,
+                        (long long)d64, obv.size());
+        }
         std::printf("  info  P32 M %lld p0 %lld ratio %d%s%s: skip off %.1f / %.1f us, on %.1f / %.1f us a launch (A B A B) = %+.1f %%; "
                     "tiles walked %lld of %lld (%.1f %%); %lld of %zu outputs differ (%lld non-zero); latent_unpack %.1f us\n",
                     (long long)M, (long long)sh.p0, sh.ratio, full ? " plan_full" : "",
@@ -3637,6 +3672,7 @@ static void ds41_attn_skip_case(const Plugin& pl) {
                 (2 * nc_r8[0] + 8 * nc_r8[2] + 8 * nc_r8[1]) / 1e3,
                 (2 * (nc_r8[0] - nc_off[0]) + 8 * (nc_r8[2] - nc_off[2]) + 8 * (nc_r8[1] - nc_off[1])) / 1e3);
     ok("P32d: rope_rows_roundtrip eight columns a thread gives every output bit", rbad == 0, fmt("%lld outputs differ", (long long)rbad));
+    if (ubpin) ok("P32b: the batched key setup (bench cell 64) gives every output bit", ubbad == 0, fmt("%lld outputs differ", (long long)ubbad));
     ok(name, bad == 0 && rc_bad == 0,
        fmt("%zu shapes: %lld outputs differ skip off vs on, %lld launch failures%s%s", shapes.size(), (long long)bad,
            (long long)rc_bad, first.empty() ? "" : "; first: ", first.c_str()));
