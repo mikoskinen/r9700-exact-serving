@@ -204,7 +204,7 @@ static int64_t chunk_rows(const Exl3Geom* g, int64_t T, int run) {
 static int64_t rows_bytes(const Exl3Geom* g, int64_t T, int run) {
     if (dn_prerot(g) || rot_am(am_of(g, run))) return 0;
     const int64_t R = chunk_rmax(g, T, run);
-    return round256((R ? R + fm_of(g, run) : T) * row_bytes(g));
+    return round256((R ? R + fm_of(g, run) : T) * row_bytes(g)) * (R && EXL3R4D_PF_OVL ? 2 : 1);   /* PX3b: two regions */
 }
 static int64_t map_only_bytes(const Exl3Geom* g, int64_t T) { return round256(16 + 16 * map_entries(g, T)); }
 static int64_t ctab_bytes(const Exl3Geom* g, int64_t T, int run) {

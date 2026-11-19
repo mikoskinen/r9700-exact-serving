@@ -89,6 +89,13 @@ typedef struct Exl3r4dPrefill4 {
 #ifndef EXL3R4D_PF_SCRATCH_MB
 #define EXL3R4D_PF_SCRATCH_MB 46
 #endif
+/* OVL (tp8 loop PX3b, a ONE-CARD BENCH form, never in a served build: real HIP streams and events, which the engine's AQL
+ * backend refuses on its streams): gate_up's chunked map form with the prep's rows double-buffered (two regions of the
+ * cap's size in scratch) and chunk c + 1's prep on a side stream beside chunk c's GEMM; the same kernels on the same
+ * values, so the same bytes. 0: as shipped. */
+#ifndef EXL3R4D_PF_OVL
+#define EXL3R4D_PF_OVL 0
+#endif
 /* LPT (P10-K3, gate_up's map form): each GEMM launch takes its entries longest first, through an order array the map
  * kernel writes after the map (scratch: 4 bytes an entry); 0: the map's order (expert by expert). */
 #ifndef EXL3R4D_PF_LPT

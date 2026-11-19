@@ -2438,6 +2438,46 @@ extern "C" int exl3r4d_launch_prefill(const Exl3r4dPrefill* a, int gate_up, int 
     const int64_t cols = EXL3R4D_CLS_MAX(a->g, cols);
     const int64_t units = (int64_t)mats * (cols / 128) * EXL3R4D_PF_PREP_RS;
     const void* pk = gate_up ? (const void*)exl3r4d_pf_prep_kernel<2> : (const void*)exl3r4d_pf_prep_kernel<1>;
+#if EXL3R4D_PF_OVL
+    // PX3b (one-card bench only): chunk c's rows in region c % 2 (region 1 at the first region's size past it: a chunk's
+    // rows are at most chunk_rows + fm from its rbase, prefill.c gives two regions of the cap's rmax + fm); chunk c + 1's
+    // prep on the side stream once chunk c - 1's GEMM (the region's last reader) is done; chunk c's GEMM once its prep is.
+    if (!pair && !xr) {
+      static hipStream_t side = nullptr;
+      static hipEvent_t ev_m, ev_p[2], ev_g[2];
+      if (!side) {
+        if (hipStreamCreateWithFlags(&side, hipStreamNonBlocking) != hipSuccess) return RAD_E_DEVICE;
+        hipEvent_t* evs[5] = {&ev_m, &ev_p[0], &ev_p[1], &ev_g[0], &ev_g[1]};
+        for (hipEvent_t* e : evs)
+          if (hipEventCreateWithFlags(e, hipEventDisableTiming) != hipSuccess) return RAD_E_DEVICE;
+      }
+      const size_t half = (size_t)((((int64_t)a->chunk_rows + a->fm) * a->g.xr_pitch * 2 + 255) / 256 * 256);
+      const dim3 pg((unsigned)((units + 7) / 8), (unsigned)EXL3R4D_PF_PGY), gg((unsigned)(a->g.y_cols / 128), (unsigned)a->chunk_gy);
+      auto at = [&](int c) { Exl3r4dPrefill q = *a; q.chunk_c = c; q.g.xr = (char*)a->g.xr + (c & 1) * half; return q; };
+      if (hipEventRecord(ev_m, st) != hipSuccess || hipStreamWaitEvent(side, ev_m, 0) != hipSuccess) return RAD_E_DEVICE;
+      {
+        Exl3r4dPrefill q = at(0);
+        void* qa[] = {&q};
+        if (hipLaunchKernel(pk, pg, dim3(256), qa, 0, st) != hipSuccess) return RAD_E_DEVICE;
+      }
+      for (int c = 0; c < a->chunk_n; c++) {
+        if (c + 1 < a->chunk_n) {
+          Exl3r4dPrefill q = at(c + 1);
+          void* qa[] = {&q};
+          if ((c >= 1 && hipStreamWaitEvent(side, ev_g[(c + 1) & 1], 0) != hipSuccess) ||
+              hipLaunchKernel(pk, pg, dim3(256), qa, 0, side) != hipSuccess || hipEventRecord(ev_p[(c + 1) & 1], side) != hipSuccess)
+            return RAD_E_DEVICE;
+        }
+        Exl3r4dPrefill q = at(c);
+        void* qa[] = {&q};
+        if ((c >= 1 && hipStreamWaitEvent(st, ev_p[c & 1], 0) != hipSuccess) ||
+            hipLaunchKernel(fn, gg, dim3((unsigned)(wv * WAVE32)), qa, (size_t)smem, st) != hipSuccess ||
+            hipEventRecord(ev_g[c & 1], st) != hipSuccess)
+          return RAD_E_DEVICE;
+      }
+      return RAD_OK;
+    }
+#endif
     for (int c = 0; c < a->chunk_n; c++) {
       p.chunk_c = c;
       if (hipLaunchKernel(pk, dim3((unsigned)((units + 7) / 8), (unsigned)EXL3R4D_PF_PGY), dim3(256), args, 0, st) !=
