@@ -982,6 +982,9 @@ struct DsAttnArgs {
      * in the cache. Null: the cache (every other launch and kernel). */
     const uint16_t* cg;
     long cgr;
+    /* BENCH (wip-dxs round 14, lever QF): q as f32 [M][H D] (row pitch qfr floats); null: the bf16 q (every launch) */
+    const float* qf;
+    long qfr;
 };
 
 constexpr int kDsAttnD = 512;
@@ -1533,6 +1536,27 @@ __device__ __forceinline__ void ds_dec_dot_s(float (&acc)[HS], const uint4 (&r)[
     }
 }
 
+/* lever QF (bench): ds_dec_dot_s with q already f32 (the bf16's own values), read by scalar loads: no SALU split, no
+ * SALU -> VALU wait a value. The same fmas in the same order. */
+template <int HS>
+__device__ __forceinline__ void ds_dec_dot_sf(float (&acc)[HS], const uint4 (&r)[8], const float* qfw, const int (&hof)[HS]) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        uint32_t wk[4] = { r[i].x, r[i].y, r[i].z, r[i].w };
+        const int z = __builtin_amdgcn_readfirstlane(ds_dec_step<HS>(acc, wk));
+        const float* qi = qfw + z + i * 8;
+#pragma unroll
+        for (int h = 0; h < HS; ++h) {
+            const __attribute__((address_space(4))) float* qh = (const __attribute__((address_space(4))) float*)(qi + hof[h]);
+            const float q8[8] = { qh[0], qh[1], qh[2], qh[3], qh[4], qh[5], qh[6], qh[7] };
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                acc[h] = __builtin_fmaf(q8[2 * e], bf16w_lo(wk[e]), acc[h]);
+                acc[h] = __builtin_fmaf(q8[2 * e + 1], bf16w_hi(wk[e]), acc[h]);
+            }
+        }
+    }
+}
 /* ds_dec_dot (QS false) or ds_dec_dot_s (QS) over a packed key's 64 columns, the raw code words and
  * scale bytes of ds_nv4_ld64: each 8-column word is unpacked right before its fmas, behind the fence
  * of the previous word's sums (ds_dec_step), so one word's bf16 is live at a time. Unpacking all 64
@@ -1929,8 +1953,10 @@ __device__ __forceinline__ void ds_ort_pair(uint32_t& lo, uint32_t& hi, bool rot
 /* W8 (window_format fp8_e4m3, lever KVWIN): the window keys are packed (kDsW8Bytes): their key blocks [0, nwb)
  * scored by ds_dec_dot_w8, their PV by ds_dec_pv4_w8 (direct: ds_dec_pvld_w8; tiled: the raw slot through the
  * LDS tile, decoded where it is read) -- the f32 values of the bf16 keys, the same chains. */
+__device__ int g_ds_dec_skip;   /* BENCH-ONLY (wip-dxs, round 14): 1 no score tasks, 2 no expf, 4 no PV math, 8 no PV loop */
 template <int HG, int NT, int DPT, int P, bool PVD, bool NV, bool ORT = false, bool W8 = false>
 __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgsT<ORT> a) {
+    const int dskip = __builtin_amdgcn_readfirstlane(g_ds_dec_skip);
     static_assert(!NV || DPT == 2, "the packed latent's PV reads a column pair from one code byte");
     static_assert(!W8 || DPT == 2, "a packed window key's PV reads a column pair from one code pair");
     static_assert(!ORT || DPT == 2, "the fused round trip takes a column pair a thread");
@@ -1938,7 +1964,11 @@ __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgsT<ORT> a) {
     constexpr int NHP = (NT / NCG) < HG ? (NT / NCG) : HG;   /* head parts in PV */
     constexpr int HPT = HG / NHP;                           /* heads a PV thread */
     constexpr int HS = HG < 4 ? HG : 4, NSG = HG / HS;      /* heads a score task, tasks a key block */
+#ifdef R4D_DS_QLDS
+    constexpr bool QS = false;                              /* bench variant: q from LDS */
+#else
     constexpr bool QS = HS == 4;                            /* q by scalar loads in the scores */
+#endif
     static_assert(HG % HS == 0, "head subgroups");
     static_assert(NT % 64 == 0 && 32 % TK == 0 && TK % 4 == 0 && NT >= NCG && HG % NHP == 0 &&
                   (DPT == 1 || DPT == 2) && P >= 1, "layout");
@@ -2031,6 +2061,10 @@ __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgsT<ORT> a) {
         [[maybe_unused]] uint4 ra[8], rb[8];
         [[maybe_unused]] DsNv4Raw pa, pb;
         [[maybe_unused]] DsW8Raw wa, wb;
+        [[maybe_unused]] const float* qfw = a.qf + m * a.qfr + (long)hg0 * D;
+        [[maybe_unused]] int hof[HS];
+#pragma unroll
+        for (int h = 0; h < HS; ++h) hof[h] = (g * HS + h < hmax ? g * HS + h : 0) * D;
         if constexpr (PK == 1) pa = ds_nv4_ld64(kk, 0);
         else if constexpr (PK == 2) wa = ds_w8_ld64(kk, 0);
         else {
@@ -2058,12 +2092,14 @@ __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgsT<ORT> a) {
             } else {
 #pragma unroll
                 for (int i = 0; i < 8; ++i) rb[i] = ds_ldg16(kk, c + 8 + i);
-                if constexpr (QS) ds_dec_dot_s<HS>(acc, ra, qw + c * 4, ho);
+                if constexpr (PK == 3) ds_dec_dot_sf<HS>(acc, ra, qfw + c * 8, hof);
+                else if constexpr (QS) ds_dec_dot_s<HS>(acc, ra, qw + c * 4, ho);
                 else ds_dec_dot<HS>(acc, ra, qg + c * 8);
                 const int cn = c + 16 < D / 8 ? c + 16 : c;
 #pragma unroll
                 for (int i = 0; i < 8; ++i) ra[i] = ds_ldg16(kk, cn + i);
-                if constexpr (QS) ds_dec_dot_s<HS>(acc, rb, qw + (c + 8) * 4, ho);
+                if constexpr (PK == 3) ds_dec_dot_sf<HS>(acc, rb, qfw + (c + 8) * 8, hof);
+                else if constexpr (QS) ds_dec_dot_s<HS>(acc, rb, qw + (c + 8) * 4, ho);
                 else ds_dec_dot<HS>(acc, rb, qg + (c + 8) * 8);
             }
         }
@@ -2076,11 +2112,14 @@ __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgsT<ORT> a) {
             if (lane == 0) bmax[hh * nkb + kb] = t2;
         }
     };
-    {
+    if (!(dskip & 1)) {
         int t = wave;
         if constexpr (W8)
             for (; t < nwb * NSG; t += NW) score_task(t, std::integral_constant<int, 2>{});
-        else
+        else if constexpr (QS) {
+            if (a.qf) for (; t < nwb * NSG; t += NW) score_task(t, std::integral_constant<int, 3>{});
+            else for (; t < nwb * NSG; t += NW) score_task(t, std::integral_constant<int, 0>{});
+        } else
             for (; t < nwb * NSG; t += NW) score_task(t, std::integral_constant<int, 0>{});
         if constexpr (NV)
             for (; t < nkb * NSG; t += NW) score_task(t, std::integral_constant<int, 1>{});
@@ -2139,7 +2178,8 @@ __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgsT<ORT> a) {
         const float mx = r4d_wave_max(t);
         if (tid == 0) smx[h] = mx;
         float* sh = sp + (long)h * nkq;
-        for (int k = tid; k < nkq; k += NT) sh[k] = kp[k] != zero ? ds_expf_tab(sh[k] - mx, tab) : 0.0f;
+        if (dskip & 2) for (int k = tid; k < nkq; k += NT) sh[k] = kp[k] != zero ? sh[k] - mx : 0.0f;
+        else for (int k = tid; k < nkq; k += NT) sh[k] = kp[k] != zero ? ds_expf_tab(sh[k] - mx, tab) : 0.0f;
     }
     lds_barrier();                                       /* sq and bmax are dead: tiles may land */
 
@@ -2240,7 +2280,7 @@ __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgsT<ORT> a) {
         }
         lds_barrier();
 #pragma unroll 1
-        for (int t0 = 0; t0 < ntl; t0 += P) {
+        for (int t0 = 0; t0 < ((dskip & 8) ? 0 : ntl); t0 += P) {
 #pragma unroll
             for (int s = 0; s < P; ++s) {
                 const int t = t0 + s;
@@ -2258,7 +2298,7 @@ __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgsT<ORT> a) {
                         }
                         if constexpr (W8) ds_dec_pv4_w8<HPT, DPT>(acc, den, kw, ph, nkq, t * TK + u0, dw);
                     }
-                } else if (pvt && t < ntl) {
+                } else if (pvt && t < ntl && !(dskip & 4)) {
                     const unsigned char* tb = tiles + (t & 1) * (TK * D * 2) + dcol * 2;
 #pragma unroll
                     for (int u0 = 0; u0 < TK; u0 += 4) {
@@ -4339,8 +4379,13 @@ int dxs_emit(RadStream stream, const DsAttnArgsT<ORT>& s, void* ws, long wsb, in
 /* ORT (attn_sparse_sink_rope_roundtrip): the same forms with the fused epilogue; the knob's packed-only forms
  * 7-9 are not instantiated with it (the rule serves those requests). ws / wsb: the op's scratch for lever DXS
  * (null: no DXS). */
+const float* g_bench_qf = nullptr;   /* lever QF bench (wip-dxs round 14) */
+long g_bench_qfr = 0;
 template <bool ORT = false>
-int attn_dec_emit(RadStream stream, const DsAttnArgsT<ORT>& s, void* ws = nullptr, long wsb = 0) {
+int attn_dec_emit(RadStream stream, const DsAttnArgsT<ORT>& s0, void* ws = nullptr, long wsb = 0) {
+    DsAttnArgsT<ORT> sq = s0;
+    if (g_bench_qf) { sq.qf = g_bench_qf; sq.qfr = g_bench_qfr; }
+    const DsAttnArgsT<ORT>& s = sq;
     if (s.M > 65535 || (s.H + 0L) > 65535L * 8) return RAD_E_UNSUPPORTED;
     {   /* lever DXS */
         const int pin = g_dxs_pin.load(std::memory_order_relaxed);
@@ -4877,6 +4922,8 @@ extern "C" int r4d_rad_ds41_attn_sparse_sink(const RadArgs* a, RadStream stream)
 extern "C" void r4d_attn_dec_pin(int c) { g_dec_pin.store(c, std::memory_order_relaxed); }
 extern "C" void r4d_attn_wqa(int on) { g_dec_wqa.store(on, std::memory_order_relaxed); }
 extern "C" void r4d_attn_wm_from(int rows) { g_wm_from_pin.store(rows > 0 ? rows : 0, std::memory_order_relaxed); }
+extern "C" void r4d_attn_qf(const void* p, long pitch) { g_bench_qf = (const float*)p; g_bench_qfr = pitch; }   /* bench-only */
+extern "C" void r4d_dec_skip(int v) { (void)hipMemcpyToSymbol(HIP_SYMBOL(g_ds_dec_skip), &v, sizeof(v)); }   /* bench-only */
 extern "C" void r4d_attn_dxs_pin(int f) { g_dxs_pin.store(f, std::memory_order_relaxed); }   /* lever DXS bench pin */
 extern "C" void r4d_attn_wm_force(int rows) { g_wm_force_pin.store(rows > 0 ? rows : 0, std::memory_order_relaxed); }
 /* lever DSK bench entry (DRAFTER round 13, bench-only): attn_sparse_sink's operands -> the split-key WMMA form into out;

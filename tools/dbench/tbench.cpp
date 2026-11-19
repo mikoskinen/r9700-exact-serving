@@ -43,6 +43,8 @@ extern "C" long long r4d_attn_skw_ws(int M, int H, int nk);
 extern "C" void r4d_attn_skw_gathered(const void* g, long row_elems);
 extern "C" void r4d_attn_dxs_pin(int f);   /* lever DXS (round 14): f >= 1 form f - 1, 0 off */
 extern "C" void r4d_attn_dec_pin(int c);   /* the decode band's form 0-6 (-1: the rule) */
+extern "C" void r4d_dec_skip(int v);       /* bench-only phase skips (timing only) */
+extern "C" void r4d_attn_qf(const void* p, long pitch);   /* lever QF bench: q as f32 */
 
 #define CK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) { std::fprintf(stderr, "%s:%d %s: %s\n", __FILE__, __LINE__, #x, hipGetErrorString(e_)); std::exit(2); } } while (0)
 
@@ -232,6 +234,15 @@ int main(int argc, char** argv) {
         auto fnv = [](const std::vector<uint16_t>& h) { uint64_t x = 1469598103934665603ull; for (uint16_t v : h) { x ^= v; x *= 1099511628211ull; } return x; };
         std::printf("  hash: served %016llx packed %016llx\n", (unsigned long long)fnv(h0), (unsigned long long)fnv(h1));
     }
+    void* dqf = nullptr;
+    if (std::getenv("TB_QF")) {   /* lever QF: q as f32 (the bf16's values); bytes vs served */
+        std::vector<float> hqf(hq.size()); for (size_t i = 0; i < hq.size(); ++i) hqf[i] = bf2f(hq[i]);
+        CK(hipMalloc(&dqf, hqf.size() * 4)); CK(hipMemcpy(dqf, hqf.data(), hqf.size() * 4, hipMemcpyHostToDevice));
+        std::vector<uint16_t> x1(ob / 2), x2(ob / 2);
+        r4d_attn_qf(dqf, HD); CK(hipMemset(dout, 0xff, ob)); served(); grab(x1); CK(hipMemset(dout, 0xff, ob)); packed(); grab(x2); r4d_attn_qf(nullptr, 0);
+        long a1 = 0, a2 = 0; for (size_t i = 0; i < x1.size(); ++i) { a1 += x1[i] != h0[i]; a2 += x2[i] != h0[i]; }
+        std::printf("  QF bytes: gathered vs served %ld of %zu differ; packed (bf16 q on the NV blocks) %ld\n", a1, x1.size(), a2);
+    }
     std::printf("  bytes: packed (no gather) vs served %ld of %zu differ; wmma repeat %ld differ; wmma vs served %ld differ (%.2f %%), max |d| %.3e, rms rel %.3e, non-finite in served %ld\n",
                 d01, h0.size(), d23, d02, 100.0 * d02 / h0.size(), mx, std::sqrt(se / (sr > 0 ? sr : 1)), nan0);
     if (decpins) for (int c = 0; c <= 6; ++c) {   /* the decode band's forms: bytes vs the rule (all the same bits by construction) */
@@ -286,6 +297,11 @@ int main(int argc, char** argv) {
             float ms; CK(hipEventElapsedTime(&ms, e0, e1));
             if (it >= 3) v.push_back(ms * 1000.0f / K);
         }
+        if (std::getenv("TB_SEQ") && std::strstr(name, std::getenv("TB_SEQ"))) {   /* the iterations in order (bimodality: drift or random) */
+            std::printf("  seq %s:", name);
+            for (size_t i = 0; i < v.size(); ++i) std::printf(" %.0f", v[i]);
+            std::printf("\n");
+        }
         std::sort(v.begin(), v.end());
         std::printf("  %-44s %8.2f us  (p10 %.2f, p90 %.2f)  %.2f us a row\n", name, v[v.size() / 2], v[v.size() / 10], v[v.size() * 9 / 10], v[v.size() / 2] / M);
         return v[v.size() / 2];
@@ -299,6 +315,19 @@ int main(int argc, char** argv) {
         timed("  gather alone", gather_only);
         timed("  attn gathered alone (ORT)", attn_only);
         timed("packed: attn on the packed cache (ORT)", packed);
+        if (dqf) {
+            r4d_attn_qf(dqf, HD);
+            timed("QF: gather + attn gathered, q as f32", served);
+            timed("  QF attn gathered alone", attn_only);
+            r4d_attn_qf(nullptr, 0);
+            timed("  (control) gather + attn gathered", served);
+        }
+        if (std::getenv("TB_SKIPS")) for (int sk : { 1, 2, 3, 4, 8, 9, 11 }) {
+            char nm[96];
+            r4d_dec_skip(sk);
+            std::snprintf(nm, sizeof(nm), "  rule, phase skip %d (timing only): attn alone", sk); timed(nm, attn_only);
+            r4d_dec_skip(0);
+        }
         if (decpins) for (int c = 0; c <= 6; ++c) {
             char nm[96];
             r4d_attn_dec_pin(c);
