@@ -1500,6 +1500,15 @@ __device__ __forceinline__ void ds_dec_dot(float (&acc)[HS], const uint4 (&r)[8]
     }
 }
 
+/* Lever DXS-Q (DRAFTER track 19.11.2026 round 14): q's words through the constant address space -- q is an input no launch
+ * writes -- so the compiler issues them as scalar loads into SGPRs and splits each bf16 pair on the SALU; through the generic
+ * pointer it issued vector loads (the same 16 bytes in every lane) and one VALU conversion a fma. The same values: the same
+ * fmas, the same bits. */
+#ifdef R4D_EMU_HOST   /* tests/r4d_emu: the host has no address spaces */
+typedef const uint32_t* ds_cq;
+#else
+typedef const __attribute__((address_space(4))) uint32_t* ds_cq;
+#endif
 /* The HS-head dot of ds_dec_dot with q read straight from its bf16 row by scalar loads (wave-uniform
  * addresses: qw the row's words at this chunk, ho[h] head h's word offset), so the q values take
  * neither LDS bandwidth nor VGPRs. The same fmas in the same order. */
@@ -1513,7 +1522,7 @@ __device__ __forceinline__ void ds_dec_dot_s(float (&acc)[HS], const uint4 (&r)[
         const uint32_t* qi = qw + z + i * 4;
 #pragma unroll
         for (int h = 0; h < HS; ++h) {
-            const uint32_t* qh = qi + ho[h];
+            const ds_cq qh = (ds_cq)(qi + ho[h]);
             const uint32_t qq[4] = { qh[0], qh[1], qh[2], qh[3] };
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
@@ -1545,7 +1554,7 @@ __device__ __forceinline__ void ds_dec_dot_nv(float (&acc)[HS], const DsNv4Raw& 
             const uint32_t* qi = qw + __builtin_amdgcn_readfirstlane(z) + i * 4;
 #pragma unroll
             for (int h = 0; h < HS; ++h) {
-                const uint32_t* qh = qi + ho[h];
+                const ds_cq qh = (ds_cq)(qi + ho[h]);
                 const uint32_t qq[4] = { qh[0], qh[1], qh[2], qh[3] };
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
@@ -1810,7 +1819,7 @@ __device__ __forceinline__ void ds_dec_dot_w8(float (&acc)[HS], const DsW8Raw& r
             const uint32_t* qi = qw + __builtin_amdgcn_readfirstlane(z) + i * 4;
 #pragma unroll
             for (int h = 0; h < HS; ++h) {
-                const uint32_t* qh = qi + ho[h];
+                const ds_cq qh = (ds_cq)(qi + ho[h]);
                 const uint32_t qq[4] = { qh[0], qh[1], qh[2], qh[3] };
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
@@ -2304,6 +2313,441 @@ __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgsT<ORT> a) {
             } else {
                 orow[(long)h * D] = (uint16_t)ds_bf16_bits(acc[j][0] / dn);
             }
+        }
+    }
+}
+
+/* ================================================================== lever DXS (DRAFTER track 19.11.2026 round 14)
+ * The decode band's kernel above in TWO launches with its arithmetic unchanged -- every score's dot (a lane a key, d order),
+ * the block maxima and each head's max, every p = expf(s - max) (0 for no key), every (head, column) PV chain in key order
+ * (mul, then add), the den chain, the sinks' term and the epilogue are the kernel's own code -- so libref's bits, as forms
+ * 0-6 (a choice of form moves only the time):
+ *   ds41_attn_dxs_sp_kernel<NT, NV>: a workgroup a (row, 4 heads) over ALL the row's keys: the key setup, score_task (HS 4,
+ *     q by scalar loads), the maxima, p; then p [M][H][nkq] f32 and the max [M][H] to the workspace, and (head quad 0) the
+ *     row's key pointers [M][nkq].
+ *   ds41_attn_dxs_pv_kernel<HG, NT, CW, NV, ORT>: a workgroup a (HG heads, row, CW-column slice): the pointers and p from the
+ *     workspace, the direct PV walk of forms 0-3 over the slice's columns (the den in the wave of column groups 0-31), the
+ *     sinks' term and the epilogue (ORT: a half-wave's 16 column pairs are one 32-column block, as in the kernel).
+ * Why: the kernel's one workgroup a (8 heads, row) runs 8 x 640 dots and 8 x 640 x 512 PV terms in 16 waves, 96 workgroups
+ * at 48 rows for 32 WGPs (1.5 rounds); here the scores run 4 heads a workgroup and the PV a slice of the columns. */
+/* ds_dec_dot_s / ds_dec_dot_nv (QS) with q read through the constant address space: the compiler can then issue the q
+ * words as scalar loads into SGPRs and turn each into its two f32 values on the SALU (the generic pointer gave vector loads,
+ * the same 16 bytes in every lane, and one VALU conversion a fma). The same fmas with the same operands in the same order:
+ * the same bits. */
+template <int HS>
+__device__ __forceinline__ void ds_dec_dot_ss(float (&acc)[HS], const uint4 (&r)[8], const uint32_t* qw, const int (&ho)[HS]) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        uint32_t wk[4] = { r[i].x, r[i].y, r[i].z, r[i].w };
+        const int z = __builtin_amdgcn_readfirstlane(ds_dec_step<HS < 4 ? HS : 4>(*(const float(*)[HS < 4 ? HS : 4])acc, wk));
+        const uint32_t* qi = qw + z + i * 4;
+#pragma unroll
+        for (int h = 0; h < HS; ++h) {
+            const ds_cq qh = (ds_cq)(qi + ho[h]);
+            const uint32_t qq[4] = { qh[0], qh[1], qh[2], qh[3] };
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                acc[h] = __builtin_fmaf(bf16w_lo(qq[e]), bf16w_lo(wk[e]), acc[h]);
+                acc[h] = __builtin_fmaf(bf16w_hi(qq[e]), bf16w_hi(wk[e]), acc[h]);
+            }
+        }
+    }
+}
+template <int HS>
+__device__ __forceinline__ void ds_dec_dot_nv_ss(float (&acc)[HS], const DsNv4Raw& r, const uint32_t* qw, const int (&ho)[HS]) {
+    const uint32_t w8[8] = { r.c0.x, r.c0.y, r.c0.z, r.c0.w, r.c1.x, r.c1.y, r.c1.z, r.c1.w };
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        uint32_t f[4] = { w8[i], (r.sc >> (8 * (i / 2))) & 0xffu, 0u, 0u };
+        const int z = ds_dec_step<HS < 4 ? HS : 4>(*(const float(*)[HS < 4 ? HS : 4])acc, f);
+        const float sh = ds_e4m3_half(f[1]);
+        const float kf[8] = {
+            ds_nv4_at<0>(f[0], sh), ds_nv4_at<4>(f[0], sh), ds_nv4_at<8>(f[0], sh), ds_nv4_at<12>(f[0], sh),
+            ds_nv4_at<16>(f[0], sh), ds_nv4_at<20>(f[0], sh), ds_nv4_at<24>(f[0], sh), ds_nv4_at<28>(f[0], sh) };
+        const uint32_t* qi = qw + __builtin_amdgcn_readfirstlane(z) + i * 4;
+#pragma unroll
+        for (int h = 0; h < HS; ++h) {
+            const ds_cq qh = (ds_cq)(qi + ho[h]);
+            const uint32_t qq[4] = { qh[0], qh[1], qh[2], qh[3] };
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                acc[h] = __builtin_fmaf(bf16w_lo(qq[e]), kf[2 * e], acc[h]);
+                acc[h] = __builtin_fmaf(bf16w_hi(qq[e]), kf[2 * e + 1], acc[h]);
+            }
+        }
+    }
+}
+constexpr int kDxsHS = 4;   /* heads a score workgroup (= score_task's HS: q by scalar loads) */
+__host__ __device__ constexpr long ds_dxs_sp_lds(int nkq) {
+    return (long)nkq * 8 + (long)kDxsHS * nkq * 4 + (long)kDxsHS * (nkq / 32) * 4 + 32 * 8;
+}
+template <int NT, bool NV, int QV = 0>
+__global__ __launch_bounds__(NT) void ds41_attn_dxs_sp_kernel(DsAttnArgs a, float* __restrict__ wp, float* __restrict__ wmx,
+                                                              unsigned long long* __restrict__ wkp, int noexp) {
+    constexpr int D = kDsAttnD, NW = NT / 32, HS = kDxsHS;
+    const int nkq = (a.nk + 31) / 32 * 32, nkb = nkq / 32;
+    const uint16_t** kp = (const uint16_t**)r4d_ds41_sparse_dyn;
+    float* sp = (float*)(r4d_ds41_sparse_dyn + (long)nkq * 8);
+    float* bmax = sp + (long)HS * nkq;
+    unsigned long long* tab = (unsigned long long*)(r4d_ds41_sparse_dyn + ds_dxs_sp_lds(nkq) - 32 * 8);
+    const int tid = threadIdx.x, lane = tid & 31;
+    const int wave = __builtin_amdgcn_readfirstlane((int)(tid >> 5));
+    const int hg0 = blockIdx.x * HS;
+    const int hmax = min(HS, a.H - hg0);
+    const long m = blockIdx.y;
+    const uint16_t* zero = kDsZeroKey;
+    {   /* the row's keys, in libref's order: ds41_attn_dec_kernel's setup */
+        const int s = ds_seq_of_row(a.cu, a.cs, a.S, m);
+        const long p = a.pos[m * a.ps];
+        long lr = (long)a.cu[(long)(s + 1) * a.cs] - 1;
+        lr = lr < 0 ? 0 : (lr >= a.M ? a.M - 1 : lr);
+        const long last = a.pos[lr * a.ps];
+        const long first = last + 1 - (long)a.wused[(long)s * a.wus];
+        for (int k = tid; k < nkq; k += NT) {
+            const uint16_t* ptr = zero;
+            if (k < a.win) {
+                const long j = p - a.win + 1 + k, r = j - first;
+                if (j >= 0 && r >= 0 && r / a.bs < a.nwbt) {
+                    const long blk = a.wbt[(long)s * a.wbtr + (r / a.bs) * a.wbtc];
+                    if (blk >= 0 && blk < a.nwblk) ptr = a.wc + (blk * a.bs + r % a.bs) * (long)D;
+                }
+            } else if (k < a.nk) {
+                const long c = a.sel[m * a.selr + (long)(k - a.win) * a.selc];
+                if (c >= 0 && (c * a.ratio) / a.cbs < a.ncbt) {
+                    const long blk = a.cbt[(long)s * a.cbtr + ((c * a.ratio) / a.cbs) * a.cbtc];
+                    if (blk >= 0 && blk < a.ncblk)
+                        ptr = a.cg ? a.cg + (m * a.cgr + (long)(k - a.win) * D)
+                                   : a.cc + (blk * a.cbs + (c * a.ratio) % a.cbs) * (long)a.cslot;
+                }
+            }
+            kp[k] = ptr;
+        }
+        if (tid < 32) tab[tid] = kDsExp2fTab[tid];
+    }
+    lds_barrier();
+    const int nwb = NV ? (a.nk > a.win ? a.win / 32 : nkb) : nkb;
+    auto score_task = [&](int kb, auto packed) {   /* ds41_attn_dec_kernel's score_task, NSG 1, QS */
+        constexpr int PK = decltype(packed)::value;
+        const int k = kb * 32 + lane;
+        const uint16_t* kk = kp[k];
+        const bool have = kk != zero;
+        float acc[HS];
+#pragma unroll
+        for (int h = 0; h < HS; ++h) acc[h] = 0.0f;
+        const uint32_t* qw = (const uint32_t*)(a.q + m * a.qr) + (long)hg0 * (D / 2);
+        int ho[HS];
+#pragma unroll
+        for (int h = 0; h < HS; ++h) ho[h] = (h < hmax ? h : 0) * (D / 2);
+        [[maybe_unused]] uint4 ra[8], rb[8];
+        [[maybe_unused]] DsNv4Raw pa, pb;
+        if constexpr (PK == 1) pa = ds_nv4_ld64(kk, 0);
+        else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) ra[i] = ds_ldg16(kk, i);
+        }
+#pragma unroll 1
+        for (int c = 0; c < D / 8; c += 16) {
+            if constexpr (PK == 1) {
+                const int cn = c + 16 < D / 8 ? c + 16 : c;
+                pb = ds_nv4_ld64(kk, c + 8);
+                if constexpr (QV == 1) ds_dec_dot_nv_ss<HS>(acc, pa, qw + c * 4, ho);
+                else ds_dec_dot_nv<HS, true>(acc, pa, nullptr, qw + c * 4, ho);
+                pa = ds_nv4_ld64(kk, cn);
+                if constexpr (QV == 1) ds_dec_dot_nv_ss<HS>(acc, pb, qw + (c + 8) * 4, ho);
+                else ds_dec_dot_nv<HS, true>(acc, pb, nullptr, qw + (c + 8) * 4, ho);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) rb[i] = ds_ldg16(kk, c + 8 + i);
+                if constexpr (QV == 1) ds_dec_dot_ss<HS>(acc, ra, qw + c * 4, ho);
+                else ds_dec_dot_s<HS>(acc, ra, qw + c * 4, ho);
+                const int cn = c + 16 < D / 8 ? c + 16 : c;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) ra[i] = ds_ldg16(kk, cn + i);
+                if constexpr (QV == 1) ds_dec_dot_ss<HS>(acc, rb, qw + (c + 8) * 4, ho);
+                else ds_dec_dot_s<HS>(acc, rb, qw + (c + 8) * 4, ho);
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < HS; ++h) {
+            const float v = have ? acc[h] * a.scale : -kDsInf;
+            sp[(long)h * nkq + k] = v;
+            const float t2 = r4d_wave_max(-1e30f < v ? v : -1e30f);
+            if (lane == 0) bmax[h * nkb + kb] = t2;
+        }
+    };
+    {
+        int t = wave;
+        for (; t < nwb; t += NW) score_task(t, std::integral_constant<int, 0>{});
+        if constexpr (NV)
+            for (; t < nkb; t += NW) score_task(t, std::integral_constant<int, 1>{});
+    }
+    lds_barrier();
+    /* each head's max, then p, as the kernel; to the workspace */
+#pragma unroll 1
+    for (int h = 0; h < hmax; ++h) {
+        float t = -1e30f;
+        for (int j = lane; j < nkb; j += 32) t = fmaxf(t, bmax[h * nkb + j]);
+        const float mx = r4d_wave_max(t);
+        const long base = ((long)m * a.H + hg0 + h) * nkq;
+        if (tid == 0) wmx[(long)m * a.H + hg0 + h] = mx;
+        const float* sh = sp + (long)h * nkq;
+        if (noexp) for (int k = tid; k < nkq; k += NT) wp[base + k] = kp[k] != zero ? sh[k] - mx : 0.0f;   /* bench: timing only */
+        else for (int k = tid; k < nkq; k += NT) wp[base + k] = kp[k] != zero ? ds_expf_tab(sh[k] - mx, tab) : 0.0f;
+    }
+    if (blockIdx.x == 0)
+        for (int k = tid; k < nkq; k += NT) wkp[(long)m * nkq + k] = (unsigned long long)kp[k];
+}
+
+__host__ __device__ constexpr long ds_dxs_pv_lds(int nkq, int hg, bool nvt) {
+    const long o = ((long)nkq * 8 + (long)hg * nkq * 4 + 2L * hg * 4 + 15) / 16 * 16 + 32 * 8;
+    return nvt ? o + kDsNvTabBytes : o;
+}
+template <int HG, int NT, int CW, bool NV, bool ORT>
+__global__ __launch_bounds__(NT) void ds41_attn_dxs_pv_kernel(DsAttnArgsT<ORT> a, const float* __restrict__ wp,
+                                                              const float* __restrict__ wmx,
+                                                              const unsigned long long* __restrict__ wkp) {
+    constexpr int D = kDsAttnD, DPT = 2, NCG = CW / DPT;
+    constexpr int NHP = (NT / NCG) < HG ? (NT / NCG) : HG;   /* head parts */
+    constexpr int HPT = HG / NHP;                           /* heads a PV thread */
+    static_assert(NT % NCG == 0 && NCG % 32 == 0 && HG % NHP == 0 && D % CW == 0 && NT >= NCG, "layout");
+    static_assert(!NV || HPT * DPT <= 4, "the packed walk's fence reads at most four sums");
+    constexpr bool NVT = NV && HPT == 1;                    /* the packed PV by the LDS tables (ds_dec_nvt's rule) */
+    const int nkq = (a.nk + 31) / 32 * 32, nkb = nkq / 32;
+    const uint16_t** kp = (const uint16_t**)r4d_ds41_sparse_dyn;
+    float* sp = (float*)(r4d_ds41_sparse_dyn + (long)nkq * 8);
+    float* smx = sp + (long)HG * nkq;
+    float* sden = smx + HG;
+    const long tabo = ((long)nkq * 8 + (long)HG * nkq * 4 + 2L * HG * 4 + 15) / 16 * 16;
+    unsigned long long* tab = (unsigned long long*)(r4d_ds41_sparse_dyn + tabo);
+    [[maybe_unused]] unsigned char* nvt = r4d_ds41_sparse_dyn + tabo + 32 * 8;
+    const int tid = threadIdx.x, lane = tid & 31;
+    const int hg0 = blockIdx.x * HG;
+    const int hmax = min(HG, a.H - hg0);
+    const long m = blockIdx.y;
+    const int c0 = (int)blockIdx.z * CW;
+    const uint16_t* zero = kDsZeroKey;
+    for (int k = tid; k < nkq; k += NT) kp[k] = (const uint16_t*)wkp[(long)m * nkq + k];
+    for (int i = tid; i < HG * nkq; i += NT) {
+        const int h = i / nkq;
+        sp[i] = h < hmax ? wp[((long)m * a.H + hg0 + h) * nkq + (i - h * nkq)] : 0.0f;
+    }
+    if (tid < 32) tab[tid] = kDsExp2fTab[tid];
+    if (tid < hmax) {
+        sden[tid] = a.sink[(long)(hg0 + tid) * a.sks];   /* the sinks, until the den */
+        smx[tid] = wmx[(long)m * a.H + hg0 + tid];
+    }
+    if constexpr (NVT) {
+        for (int c = tid; c < 256; c += NT) {
+            ((uint2*)nvt)[c] = ds_nv4_tab((uint32_t)c);
+            ((float*)(nvt + 256 * 8))[c] = ds_e4m3_half((uint32_t)c);
+        }
+    }
+    lds_barrier();
+    (void)lane;
+    const int cg = tid % NCG, hp = tid / NCG;
+    const int dcol = c0 + cg * DPT;
+    float acc[HPT][DPT], den[HPT];
+#pragma unroll
+    for (int j = 0; j < HPT; ++j) {
+        den[j] = 0.0f;
+#pragma unroll
+        for (int d = 0; d < DPT; ++d) acc[j][d] = 0.0f;
+    }
+    const bool pvt = hp < NHP;                           /* wave-uniform: NCG is a multiple of 32 */
+    const bool dw = cg < 32;
+    const float* ph = sp + (long)(pvt ? hp * HPT : 0) * nkq;
+    const int nwb = NV ? (a.nk > a.win ? a.win / 32 : nkb) : nkb;
+    if (pvt) {   /* ds41_attn_dec_kernel's direct walk (PVD), the same loads and sums */
+        if (nwb > 0) {
+            uint32_t kv[2][32];
+            const uint16_t* lp = kp[lane];
+            ds_dec_pvld<DPT>(kv[0], lp, dcol);
+#pragma unroll 1
+            for (int kb = 0; kb < nwb; kb += 2) {
+                lp = kb + 1 < nwb ? kp[(kb + 1) * 32 + lane] : zero;
+                ds_dec_pvld<DPT>(kv[1], lp, dcol);
+                ds_dec_pvsum<HPT, DPT>(acc, den, kv[0], ph, nkq, kb * 32, dw);
+                lp = kb + 2 < nwb ? kp[(kb + 2) * 32 + lane] : zero;
+                ds_dec_pvld<DPT>(kv[0], lp, dcol);
+                if (kb + 1 < nwb) ds_dec_pvsum<HPT, DPT>(acc, den, kv[1], ph, nkq, (kb + 1) * 32, dw);
+            }
+        }
+        if constexpr (NV) {
+            if (nwb < nkb) {
+                const uint32_t cb = (uint32_t)dcol / 2u, sb = (uint32_t)(kDsAttnD / 2 + dcol / 16);
+                [[maybe_unused]] const uint2* tc = (const uint2*)nvt;
+                [[maybe_unused]] const float* ts = (const float*)(nvt + 256 * 8);
+                uint32_t kv[2][32];
+                const uint16_t* lp = kp[nwb * 32 + lane];
+                ds_dec_pvld_nv<32>(kv[0], lp, cb, sb, 0);
+#pragma unroll 1
+                for (int kb = nwb; kb < nkb; kb += 2) {
+                    lp = kb + 1 < nkb ? kp[(kb + 1) * 32 + lane] : zero;
+                    lp = ds_dec_pfence<HPT, DPT>(lp, acc);
+                    ds_dec_pvld_nv<32>(kv[1], lp, cb, sb, 0);
+                    if constexpr (NVT) ds_dec_pvsum_nvt<HPT, DPT, 32>(acc, den, kv[0], ph, nkq, kb * 32, dw, tc, ts);
+                    else ds_dec_pvsum_nv<HPT, DPT, 32>(acc, den, kv[0], ph, nkq, kb * 32, dw);
+                    lp = kb + 2 < nkb ? kp[(kb + 2) * 32 + lane] : zero;
+                    lp = ds_dec_pfence<HPT, DPT>(lp, acc);
+                    ds_dec_pvld_nv<32>(kv[0], lp, cb, sb, 0);
+                    if (kb + 1 < nkb) {
+                        if constexpr (NVT) ds_dec_pvsum_nvt<HPT, DPT, 32>(acc, den, kv[1], ph, nkq, (kb + 1) * 32, dw, tc, ts);
+                        else ds_dec_pvsum_nv<HPT, DPT, 32>(acc, den, kv[1], ph, nkq, (kb + 1) * 32, dw);
+                    }
+                }
+            }
+        }
+    }
+    if (pvt && cg == 0) {
+#pragma unroll
+        for (int j = 0; j < HPT; ++j) {
+            const int h = hp * HPT + j;
+            if (h < hmax) sden[h] = den[j] + ds_expf_tab(sden[h] - smx[h], tab);
+        }
+    }
+    lds_barrier();
+    if (pvt) {
+        uint16_t* orow = a.out + m * a.outr + (long)hg0 * D + dcol;
+        [[maybe_unused]] bool orot = false;
+        [[maybe_unused]] float oc = 0.0f, osn = 0.0f;
+        if constexpr (ORT) {
+            const long p = a.pos[m * a.ps];
+            const int d0 = dcol - a.o.off;
+            orot = d0 >= 0 && d0 < 2 * a.o.half && p >= 0 && p < a.o.tab_rows;
+            if (orot) {
+                const int i = d0 >> 1;
+                oc = a.o.cs[p * a.o.cp + (long)i * a.o.cst];
+                osn = a.o.sign * a.o.cs[p * a.o.cp + (long)(a.o.half + i) * a.o.cst];
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < HPT; ++j) {
+            const int h = hp * HPT + j;
+            if (h >= hmax) break;
+            const float dn = sden[h];
+            [[maybe_unused]] uint32_t lo = ds_bf16_bits(acc[j][0] / dn), hi = ds_bf16_bits(acc[j][DPT - 1] / dn);
+            if constexpr (ORT) ds_ort_pair(lo, hi, orot, oc, osn, a.o.fmt, a.o.sc);
+            *(uint32_t*)(orow + (long)h * D) = lo | (hi << 16);
+        }
+    }
+}
+
+/* Lever DXS PV, second form (plain keys: the bf16 window + the gathered selections, cnv 0): a workgroup a (NHP x HPT heads, row,
+ * CW-column slice); the key pointers and p read by SCALAR loads (constant address space: one address for the whole wave), so a
+ * key costs a lane one 4-byte load (SGPR base), its two conversions and the HPT heads' mul + add pairs -- no readlane, no LDS.
+ * The same products and sums in the same order as ds_dec_pv4 (each (head, column) chain in key order; the den in the wave of
+ * column groups 0-31). */
+typedef const __attribute__((address_space(4))) unsigned long long* ds_cq64;
+typedef const __attribute__((address_space(4))) float* ds_cqf;
+template <int HPT>
+__device__ __forceinline__ void ds_dxs_pvblk(float (&acc)[HPT][2], float (&den)[HPT], const uint32_t (&kv)[32], ds_cqf pq, long nkq,
+                                             int k0, bool dw) {
+#pragma unroll
+    for (int u0 = 0; u0 < 32; u0 += 4) {
+        float kf[4][2];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            kf[u][0] = bf16w_lo(kv[u0 + u]);
+            kf[u][1] = bf16w_hi(kv[u0 + u]);
+        }
+#pragma unroll
+        for (int j = 0; j < HPT; ++j) {
+            const ds_cqf pj = pq + (long)j * nkq + k0 + u0;
+            const float pk[4] = { pj[0], pj[1], pj[2], pj[3] };
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+#pragma unroll
+                for (int d = 0; d < 2; ++d) {
+                    const float prod = pk[u] * kf[u][d];
+                    acc[j][d] = acc[j][d] + prod;
+                }
+            }
+            if (dw) {
+#pragma unroll
+                for (int u = 0; u < 4; ++u) den[j] = den[j] + pk[u];
+            }
+        }
+    }
+}
+__device__ __forceinline__ void ds_dxs_pvld(uint32_t (&kv)[32], ds_cq64 kq, bool past, int dcol) {
+#pragma unroll
+    for (int u = 0; u < 32; ++u) {
+        const unsigned long long pu = past ? (unsigned long long)kDsZeroKey : kq[u];
+        kv[u] = *((__attribute__((address_space(1))) const uint32_t*)((const uint16_t*)pu + dcol));
+    }
+}
+template <int HPT, int NT, int CW, bool ORT>
+__global__ __launch_bounds__(NT) void ds41_attn_dxs_pv2_kernel(DsAttnArgsT<ORT> a, const float* __restrict__ wp,
+                                                               const float* __restrict__ wmx,
+                                                               const unsigned long long* __restrict__ wkp) {
+    constexpr int D = kDsAttnD, NCG = CW / 2, NHP = NT / NCG, HG = NHP * HPT;
+    static_assert(NT % NCG == 0 && NCG % 32 == 0 && D % CW == 0, "layout");
+    const int nkq = (a.nk + 31) / 32 * 32, nkb = nkq / 32;
+    float* smx = (float*)r4d_ds41_sparse_dyn;
+    float* sden = smx + HG;
+    unsigned long long* tab = (unsigned long long*)(r4d_ds41_sparse_dyn + (2 * HG * 4 + 15) / 16 * 16);
+    const int tid = threadIdx.x;
+    const int hg0 = blockIdx.x * HG;
+    const int hmax = min(HG, a.H - hg0);
+    const long m = blockIdx.y;
+    const int c0 = (int)blockIdx.z * CW;
+    if (tid < 32) tab[tid] = kDsExp2fTab[tid];
+    if (tid < hmax) {
+        sden[tid] = a.sink[(long)(hg0 + tid) * a.sks];
+        smx[tid] = wmx[(long)m * a.H + hg0 + tid];
+    }
+    lds_barrier();
+    const int cg = tid % NCG, hp = __builtin_amdgcn_readfirstlane(tid / NCG);
+    const int dcol = c0 + cg * 2;
+    float acc[HPT][2], den[HPT];
+#pragma unroll
+    for (int j = 0; j < HPT; ++j) { den[j] = 0.0f; acc[j][0] = 0.0f; acc[j][1] = 0.0f; }
+    const bool dw = cg < 32;
+    /* heads past hmax read head hg0's p (never stored) */
+    const int hb = hp * HPT < hmax ? hp * HPT : 0;
+    const ds_cq64 kq = (ds_cq64)(wkp + m * (long)nkq);
+    const ds_cqf pq = (ds_cqf)(wp + ((long)m * a.H + hg0 + hb) * nkq);
+    {
+        uint32_t kv[2][32];
+        ds_dxs_pvld(kv[0], kq, false, dcol);
+#pragma unroll 1
+        for (int kb = 0; kb < nkb; kb += 2) {
+            ds_dxs_pvld(kv[1], kq + (kb + 1) * 32, kb + 1 >= nkb, dcol);
+            ds_dxs_pvblk<HPT>(acc, den, kv[0], pq, nkq, kb * 32, dw);
+            ds_dxs_pvld(kv[0], kq + (kb + 2) * 32, kb + 2 >= nkb, dcol);
+            if (kb + 1 < nkb) ds_dxs_pvblk<HPT>(acc, den, kv[1], pq, nkq, (kb + 1) * 32, dw);
+        }
+    }
+    if (cg == 0 && hp * HPT < hmax) {
+#pragma unroll
+        for (int j = 0; j < HPT; ++j) {
+            const int h = hp * HPT + j;
+            if (h < hmax) sden[h] = den[j] + ds_expf_tab(sden[h] - smx[h], tab);
+        }
+    }
+    lds_barrier();
+    if (hp * HPT < hmax) {
+        uint16_t* orow = a.out + m * a.outr + (long)hg0 * D + dcol;
+        [[maybe_unused]] bool orot = false;
+        [[maybe_unused]] float oc = 0.0f, osn = 0.0f;
+        if constexpr (ORT) {
+            const long p = a.pos[m * a.ps];
+            const int d0 = dcol - a.o.off;
+            orot = d0 >= 0 && d0 < 2 * a.o.half && p >= 0 && p < a.o.tab_rows;
+            if (orot) {
+                const int i = d0 >> 1;
+                oc = a.o.cs[p * a.o.cp + (long)i * a.o.cst];
+                osn = a.o.sign * a.o.cs[p * a.o.cp + (long)(a.o.half + i) * a.o.cst];
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < HPT; ++j) {
+            const int h = hp * HPT + j;
+            if (h >= hmax) break;
+            const float dn = sden[h];
+            [[maybe_unused]] uint32_t lo = ds_bf16_bits(acc[j][0] / dn), hi = ds_bf16_bits(acc[j][1] / dn);
+            if constexpr (ORT) ds_ort_pair(lo, hi, orot, oc, osn, a.o.fmt, a.o.sc);
+            *(uint32_t*)(orow + (long)h * D) = lo | (hi << 16);
         }
     }
 }
@@ -3775,11 +4219,137 @@ std::atomic<int> g_dec_wqa{1};   /* lever WQ-A on (bench: r4d_attn_wqa(0) = the 
 std::atomic<int> g_wm_from_pin{0};
 std::atomic<int> g_wm_force_pin{0};   /* DRAFTER round 13 bench-only (tbench): the WMMA form at any rows / selections */
 
+/* Lever DXS's knob: RADIANCE_DS41_DXS=<rows> (read once; unset, 0 or not a number: off, today's launches): a decode-band pass
+ * of at least <rows> rows (window bf16) takes the two DXS launches, form RADIANCE_DS41_DXS_FORM (default 0), when the op's
+ * scratch holds the workspace (the scratch hook sizes it under the knob). The bench pin r4d_attn_dxs_pin(f): f >= 1 = form
+ * f - 1 at every decode-band pass, 0 = off, -1 = the knob. Every form gives the decode band's bits. */
+int ds_dxs_rows() {
+    static const int n = [] {
+        const char* e = std::getenv("RADIANCE_DS41_DXS");
+        const int v = e && *e ? std::atoi(e) : 0;
+        return v < 0 ? 0 : v;
+    }();
+    return n;
+}
+int ds_dxs_form_env() {
+    static const int f = [] {
+        const char* e = std::getenv("RADIANCE_DS41_DXS_FORM");
+        return e && *e ? std::atoi(e) : 0;
+    }();
+    return f;
+}
+std::atomic<int> g_dxs_pin{-1};
+long ds_dxs_ws_bytes(long M, long H, long nk) {
+    const long nkq = (nk + 31) / 32 * 32;
+    return (M * H * nkq * 4 + M * H * 4 + 15) / 16 * 16 + M * nkq * 8;
+}
+/* RAD_E_UNSUPPORTED (nothing launched) when the form's LDS does not fit */
+template <int HG, int NT, int CW, bool ORT>
+int dxs_go(RadStream stream, const DsAttnArgsT<ORT>& s, float* wp, float* wmx, unsigned long long* wkp, int spnt) {
+    constexpr int NCG = CW / 2, NHP = (NT / NCG) < HG ? (NT / NCG) : HG;
+    const int nkq = (s.nk + 31) / 32 * 32;
+    const bool nv = s.cnv != 0;
+    const long l1 = ds_dxs_sp_lds(nkq), l2 = ds_dxs_pv_lds(nkq, HG, nv && HG / NHP == 1);
+    if (l1 > 65536 || l2 > 65536 || (nv && HG / NHP * 2 > 4)) return RAD_E_UNSUPPORTED;
+    const DsAttnArgs& b = s;
+    const dim3 g1((unsigned)((s.H + kDxsHS - 1) / kDxsHS), (unsigned)s.M);
+    int rc = RAD_OK;
+    static const int only = [] { const char* e = std::getenv("R4D_DXS_ONLY"); return e && *e ? std::atoi(e) : 0; }();   /* bench: 1 scores, 2 PV */
+    if (only != 2) {
+    static const int qv = [] { const char* e = std::getenv("R4D_DXS_QV"); return e && *e ? std::atoi(e) : 1; }();   /* bench */
+    static const int nox = [] { const char* e = std::getenv("R4D_DXS_NOEXP"); return e && *e ? std::atoi(e) : 0; }(); /* bench */
+#define DXS_SP(NTV, NVV, QVV) R4D_EMIT(stream, (ds41_attn_dxs_sp_kernel<NTV, NVV, QVV>), g1, dim3(NTV), (uint32_t)l1, b, wp, wmx, wkp, nox)
+    if (qv == 1) {
+        if (spnt == 640) rc = nv ? DXS_SP(640, true, 1) : DXS_SP(640, false, 1);
+        else if (spnt == 320) rc = nv ? DXS_SP(320, true, 1) : DXS_SP(320, false, 1);
+        else rc = nv ? DXS_SP(256, true, 1) : DXS_SP(256, false, 1);
+    } else {
+        if (spnt == 640) rc = nv ? DXS_SP(640, true, 0) : DXS_SP(640, false, 0);
+        else if (spnt == 320) rc = nv ? DXS_SP(320, true, 0) : DXS_SP(320, false, 0);
+        else rc = nv ? DXS_SP(256, true, 0) : DXS_SP(256, false, 0);
+    }
+#undef DXS_SP
+    }
+    if (rc != RAD_OK || only == 1) return rc;
+    const dim3 g2((unsigned)((s.H + HG - 1) / HG), (unsigned)s.M, (unsigned)(kDsAttnD / CW));
+    if constexpr (HG / NHP * 2 <= 4) {
+        if (nv) return R4D_EMIT(stream, (ds41_attn_dxs_pv_kernel<HG, NT, CW, true, ORT>), g2, dim3(NT), (uint32_t)l2, s, wp, wmx, wkp);
+    }
+    return R4D_EMIT(stream, (ds41_attn_dxs_pv_kernel<HG, NT, CW, false, ORT>), g2, dim3(NT), (uint32_t)l2, s, wp, wmx, wkp);
+}
+/* the second PV form (plain keys only) after the score launch */
+template <int HPT, int NT, int CW, bool ORT>
+int dxs_go2(RadStream stream, const DsAttnArgsT<ORT>& s, float* wp, float* wmx, unsigned long long* wkp, int spnt) {
+    constexpr int NCG = CW / 2, NHP = NT / NCG, HG = NHP * HPT;
+    if (s.cnv) return RAD_E_UNSUPPORTED;
+    const int nkq = (s.nk + 31) / 32 * 32;
+    const long l1 = ds_dxs_sp_lds(nkq), l2 = (2 * HG * 4 + 15) / 16 * 16 + 32 * 8;
+    if (l1 > 65536) return RAD_E_UNSUPPORTED;
+    static const int only = [] { const char* e = std::getenv("R4D_DXS_ONLY"); return e && *e ? std::atoi(e) : 0; }();
+    static const int qv = [] { const char* e = std::getenv("R4D_DXS_QV"); return e && *e ? std::atoi(e) : 1; }();
+    static const int nox = [] { const char* e = std::getenv("R4D_DXS_NOEXP"); return e && *e ? std::atoi(e) : 0; }();
+    const DsAttnArgs& b = s;
+    const dim3 g1((unsigned)((s.H + kDxsHS - 1) / kDxsHS), (unsigned)s.M);
+    int rc = RAD_OK;
+    if (only != 2) {
+#define DXS_SP(NTV, QVV) R4D_EMIT(stream, (ds41_attn_dxs_sp_kernel<NTV, false, QVV>), g1, dim3(NTV), (uint32_t)l1, b, wp, wmx, wkp, nox)
+        if (qv == 1) rc = spnt == 640 ? DXS_SP(640, 1) : (spnt == 320 ? DXS_SP(320, 1) : DXS_SP(256, 1));
+        else rc = spnt == 640 ? DXS_SP(640, 0) : (spnt == 320 ? DXS_SP(320, 0) : DXS_SP(256, 0));
+#undef DXS_SP
+    }
+    if (rc != RAD_OK || only == 1) return rc;
+    const dim3 g2((unsigned)((s.H + HG - 1) / HG), (unsigned)s.M, (unsigned)(kDsAttnD / CW));
+    return R4D_EMIT(stream, (ds41_attn_dxs_pv2_kernel<HPT, NT, CW, ORT>), g2, dim3(NT), (uint32_t)l2, s, wp, wmx, wkp);
+}
+/* form f: f % 100 the PV kernel's form, f / 100 the score kernel's threads (0: 256, 1: 320, 2: 640) */
+template <bool ORT>
+int dxs_emit(RadStream stream, const DsAttnArgsT<ORT>& s, void* ws, long wsb, int f) {
+    if (s.wf8 || !ws || s.M < 1 || s.M > 65535) return RAD_E_UNSUPPORTED;
+    if (wsb < ds_dxs_ws_bytes(s.M, s.H, s.nk) || !aligned(ws, 16)) return RAD_E_UNSUPPORTED;
+    const int nkq = (s.nk + 31) / 32 * 32;
+    float* wp = (float*)ws;
+    float* wmx = wp + (long)s.M * s.H * nkq;
+    unsigned long long* wkp =
+        (unsigned long long*)((unsigned char*)ws + ((long)s.M * s.H * nkq * 4 + (long)s.M * s.H * 4 + 15) / 16 * 16);
+    const int spnt = f >= 100 ? (f / 100 == 1 ? 320 : 640) : 256;
+    switch (f % 100) {
+        case 8: return dxs_go2<4, 256, 128, ORT>(stream, s, wp, wmx, wkp, spnt);
+        case 9: return dxs_go2<2, 256, 128, ORT>(stream, s, wp, wmx, wkp, spnt);
+        case 10: return dxs_go2<8, 256, 256, ORT>(stream, s, wp, wmx, wkp, spnt);
+        case 11: return dxs_go2<4, 128, 128, ORT>(stream, s, wp, wmx, wkp, spnt);
+        case 12: return dxs_go2<2, 128, 64, ORT>(stream, s, wp, wmx, wkp, spnt);
+        case 13: return dxs_go2<4, 256, 64, ORT>(stream, s, wp, wmx, wkp, spnt);
+        case 14: return dxs_go2<8, 128, 128, ORT>(stream, s, wp, wmx, wkp, spnt);
+        case 15: return dxs_go<16, 256, 128, ORT>(stream, s, wp, wmx, wkp, spnt);
+        case 16: return dxs_go<8, 128, 128, ORT>(stream, s, wp, wmx, wkp, spnt);
+        case 17: return dxs_go<16, 128, 128, ORT>(stream, s, wp, wmx, wkp, spnt);
+        case 18: return dxs_go<16, 512, 256, ORT>(stream, s, wp, wmx, wkp, spnt);
+        case 0: return dxs_go<8, 256, 128, ORT>(stream, s, wp, wmx, wkp, spnt);
+        case 1: return dxs_go<4, 256, 128, ORT>(stream, s, wp, wmx, wkp, spnt);
+        case 2: return dxs_go<8, 256, 64, ORT>(stream, s, wp, wmx, wkp, spnt);
+        case 3: return dxs_go<16, 256, 64, ORT>(stream, s, wp, wmx, wkp, spnt);
+        case 4: return dxs_go<8, 512, 256, ORT>(stream, s, wp, wmx, wkp, spnt);
+        case 5: return dxs_go<16, 512, 128, ORT>(stream, s, wp, wmx, wkp, spnt);
+        case 6: return dxs_go<4, 128, 64, ORT>(stream, s, wp, wmx, wkp, spnt);
+        case 7: return dxs_go<2, 128, 128, ORT>(stream, s, wp, wmx, wkp, spnt);
+        default: return RAD_E_UNSUPPORTED;
+    }
+}
+
 /* ORT (attn_sparse_sink_rope_roundtrip): the same forms with the fused epilogue; the knob's packed-only forms
- * 7-9 are not instantiated with it (the rule serves those requests). */
+ * 7-9 are not instantiated with it (the rule serves those requests). ws / wsb: the op's scratch for lever DXS
+ * (null: no DXS). */
 template <bool ORT = false>
-int attn_dec_emit(RadStream stream, const DsAttnArgsT<ORT>& s) {
+int attn_dec_emit(RadStream stream, const DsAttnArgsT<ORT>& s, void* ws = nullptr, long wsb = 0) {
     if (s.M > 65535 || (s.H + 0L) > 65535L * 8) return RAD_E_UNSUPPORTED;
+    {   /* lever DXS */
+        const int pin = g_dxs_pin.load(std::memory_order_relaxed);
+        const int f = pin >= 1 ? pin - 1 : (pin == 0 ? -1 : (ds_dxs_rows() > 0 && s.M >= ds_dxs_rows() ? ds_dxs_form_env() : -1));
+        if (f >= 0) {
+            const int rc = dxs_emit<ORT>(stream, s, ws, wsb, f);
+            if (rc != RAD_E_UNSUPPORTED) return rc;
+        }
+    }
     const long hr = (long)s.M * s.H;
     if (s.cnv && ds_nvform() >= 0) {
         int rc = RAD_E_UNSUPPORTED;
@@ -3828,6 +4398,10 @@ int attn_dec_emit(RadStream stream, const DsAttnArgsT<ORT>& s) {
     }
     return RAD_E_UNSUPPORTED;
 }
+
+/* Lever DXS's workspace: the op's scratch, unless lever NVG holds it (its knob on) */
+void* dxs_ws(const RadArgs* a) { return a && ds_nvgather() < 1 ? a->scratch : nullptr; }
+long dxs_wsb(const RadArgs* a) { return a && ds_nvgather() < 1 && a->scratch ? (long)a->scratch_bytes : 0; }
 
 /* attn_sparse_sink's checks and arguments (the launch below; attn_sparse_sink_rope_roundtrip's too). */
 int attn_setup(const RadArgs* a, DsAttnArgs* res) {
@@ -3989,7 +4563,7 @@ int attn_body(const RadArgs* a, RadStream stream, const RadTensor* lu = nullptr,
     if (rows <= kWmRows && gth) {   /* lever DKV-G */
         DsAttnArgs g{};
         if (g_fold(s, gth, &g)) {
-            const int rc = attn_dec_emit<false>(stream, g);
+            const int rc = attn_dec_emit<false>(stream, g, dxs_ws(a), dxs_wsb(a));
             if (rc != RAD_E_UNSUPPORTED) return rc;
         }
     }
@@ -3998,10 +4572,10 @@ int attn_body(const RadArgs* a, RadStream stream, const RadTensor* lu = nullptr,
         const int gr = nv_gather(stream, a, s, &g);   /* lever NVG (off unless RADIANCE_DS41_NVGATHER) */
         if (gr != RAD_OK && gr != RAD_E_UNSUPPORTED) return gr;
         if (gr == RAD_OK) {
-            const int rc = attn_dec_emit<false>(stream, g);
+            const int rc = attn_dec_emit<false>(stream, g, nullptr, 0);
             if (rc != RAD_E_UNSUPPORTED) return rc;
         }
-        const int rc = attn_dec_emit<false>(stream, s);
+        const int rc = attn_dec_emit<false>(stream, s, dxs_ws(a), dxs_wsb(a));
         if (rc != RAD_E_UNSUPPORTED) return rc;
     }
     int HG = 8, DS = 1;
@@ -4077,16 +4651,16 @@ int attn_ort_body(const RadArgs* a, RadStream stream, const RadTensor* lu = null
         so.o.sign = inv ? -1.0f : 1.0f;
         DsAttnArgsOrt sg{};
         if (gth && g_fold(so, gth, &sg)) {   /* lever DKV-G */
-            const int rc4 = attn_dec_emit<true>(stream, sg);
+            const int rc4 = attn_dec_emit<true>(stream, sg, dxs_ws(a), dxs_wsb(a));
             if (rc4 != RAD_E_UNSUPPORTED) return rc4;
         }
         const int gr = nv_gather(stream, a, so, &sg);   /* lever NVG (off unless RADIANCE_DS41_NVGATHER) */
         if (gr != RAD_OK && gr != RAD_E_UNSUPPORTED) return gr;
         if (gr == RAD_OK) {
-            const int rc3 = attn_dec_emit<true>(stream, sg);
+            const int rc3 = attn_dec_emit<true>(stream, sg, nullptr, 0);
             if (rc3 != RAD_E_UNSUPPORTED) return rc3;
         }
-        const int rc2 = attn_dec_emit<true>(stream, so);
+        const int rc2 = attn_dec_emit<true>(stream, so, dxs_ws(a), dxs_wsb(a));
         if (rc2 != RAD_E_UNSUPPORTED) return rc2;
     }
     /* the two launches: attn_sparse_sink, then rope_rows_roundtrip over out at its own parameters */
@@ -4275,8 +4849,18 @@ extern "C" int64_t r4d_rad_ds41_index_topk_scratch(const RadArgs* a) {
 /* Lever NVG's scratch (attn_sparse_sink and attn_sparse_sink_rope_roundtrip): the knob's rows (at most the band's
  * upper bound) x topk unpacked entries of D bf16 when the op reads the packed latent and the knob is on; else none,
  * so unset the arena is today's. */
+/* Lever DXS (its knob on, NVG off): the band's rows (at most kWmRows) x heads x the row's keys of p, the maxima and the key
+ * pointers (ds_dxs_ws_bytes). */
 extern "C" int64_t r4d_rad_ds41_attn_sparse_sink_scratch(const RadArgs* a) {
     const int cap = ds_nvgather();
+    if (cap < 1 && ds_dxs_rows() > 0) {
+        long long M = r4d_geti_or(a, "M", kWmRows);
+        if (M < 1 || M > kWmRows) M = kWmRows;
+        const long long H = r4d_geti_or(a, "heads", 0), win = r4d_geti_or(a, "window", 0);
+        const long long nk = win + (r4d_geti_or(a, "ratio", 0) > 0 ? r4d_geti_or(a, "topk", 0) : 0);
+        if (H < 1 || H > 4096 || win < 1 || nk > 3072) return 0;
+        return (int64_t)ds_dxs_ws_bytes((long)M, (long)H, (long)nk);
+    }
     if (cap < 1) return 0;
     const char* lf = r4d_gets(a, "latent_format");
     if (!lf || std::strcmp(lf, "nvfp4") || r4d_geti_or(a, "ratio", 0) < 1) return 0;
@@ -4293,6 +4877,7 @@ extern "C" int r4d_rad_ds41_attn_sparse_sink(const RadArgs* a, RadStream stream)
 extern "C" void r4d_attn_dec_pin(int c) { g_dec_pin.store(c, std::memory_order_relaxed); }
 extern "C" void r4d_attn_wqa(int on) { g_dec_wqa.store(on, std::memory_order_relaxed); }
 extern "C" void r4d_attn_wm_from(int rows) { g_wm_from_pin.store(rows > 0 ? rows : 0, std::memory_order_relaxed); }
+extern "C" void r4d_attn_dxs_pin(int f) { g_dxs_pin.store(f, std::memory_order_relaxed); }   /* lever DXS bench pin */
 extern "C" void r4d_attn_wm_force(int rows) { g_wm_force_pin.store(rows > 0 ? rows : 0, std::memory_order_relaxed); }
 /* lever DSK bench entry (DRAFTER round 13, bench-only): attn_sparse_sink's operands -> the split-key WMMA form into out;
  * ws: a workspace of at least r4d_attn_skw_ws(M, H, nk) bytes. Returns the launches' rc. */

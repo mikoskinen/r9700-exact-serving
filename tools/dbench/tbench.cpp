@@ -9,7 +9,8 @@
  *            (rule B): values vs served printed
  * 16 heads a rank (64 / TP4), the 512-wide MQA latent, window 128 (bf16 window cache), ratio --ratio (CSA 4), top-k --topk (512),
  * context --ctx tokens a sequence. Timing: K issues back to back between two events (dependent launches), median of --iters.
- * usage: tbench [--seqs 16] [--bpr 3] [--ctx 8192] [--ratio 4] [--topk 512] [--iters 200] [--cold 0] [--pieces 1] [--k 10] */
+ * usage: tbench [--seqs 16] [--bpr 3] [--ctx 8192] [--ratio 4] [--topk 512] [--iters 200] [--cold 0] [--pieces 1] [--k 10]
+ *              [--dxs f1,f2,..] (lever DXS forms, round 14: bytes vs served must be 0; times) [--skip-dsk] */
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -40,6 +41,8 @@ extern "C" void r4d_attn_wm_force(int rows);   /* bench-only patch */
 extern "C" int r4d_attn_skw(const RadArgs* a, RadStream s, void* ws);   /* lever DSK prototype (bench-only patch) */
 extern "C" long long r4d_attn_skw_ws(int M, int H, int nk);
 extern "C" void r4d_attn_skw_gathered(const void* g, long row_elems);
+extern "C" void r4d_attn_dxs_pin(int f);   /* lever DXS (round 14): f >= 1 form f - 1, 0 off */
+extern "C" void r4d_attn_dec_pin(int c);   /* the decode band's form 0-6 (-1: the rule) */
 
 #define CK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) { std::fprintf(stderr, "%s:%d %s: %s\n", __FILE__, __LINE__, #x, hipGetErrorString(e_)); std::exit(2); } } while (0)
 
@@ -66,7 +69,8 @@ static float frand() { return (float)((rnd() >> 11) * (1.0 / 9007199254740992.0)
 struct Call { std::vector<RadTensor> t; std::vector<RadParam> p; RadArgs a; void fix() { std::memset(&a, 0, sizeof(a)); a.t = t.data(); a.n_t = (int)t.size(); a.p = p.data(); a.n_p = (int)p.size(); a.world_size = 1; a.wgp_count = 32; } };
 
 int main(int argc, char** argv) {
-    int S = 16, bpr = 3, ctx = 8192, ratio = 4, topk = 512, iters = 200, coldmb = 0, pieces = 1, K = 10;
+    int S = 16, bpr = 3, ctx = 8192, ratio = 4, topk = 512, iters = 200, coldmb = 0, pieces = 1, K = 10, skipdsk = 0, decpins = 0;
+    std::vector<int> dxsf;
     for (int i = 1; i < argc; ++i) {
         std::string k = argv[i];
         auto nx = [&]() { return i + 1 < argc ? argv[++i] : (char*)"0"; };
@@ -79,6 +83,9 @@ int main(int argc, char** argv) {
         else if (k == "--cold") coldmb = std::atoi(nx());
         else if (k == "--pieces") pieces = std::atoi(nx());
         else if (k == "--k") K = std::atoi(nx());
+        else if (k == "--dxs") { std::string v = nx(); size_t q = 0; while (q < v.size()) { size_t e = v.find(',', q); if (e == std::string::npos) e = v.size(); dxsf.push_back(std::atoi(v.substr(q, e - q).c_str())); q = e + 1; } }
+        else if (k == "--skip-dsk") skipdsk = 1;
+        else if (k == "--decpins") decpins = 1;
         else { std::fprintf(stderr, "unknown %s\n", k.c_str()); return 1; }
     }
     const int H = 16, D = 512, ROT = 64, OFF = D - ROT, HD = H * D, win = 128, bs = 64, cbs = 64;
@@ -198,6 +205,11 @@ int main(int argc, char** argv) {
     R[0].t = { T(dout, RAD_BF16, { M, HD }), T(dcs, RAD_F32, { maxctx, ROT }), T(dpos, RAD_I32, { M }) };
     R[0].p = { PI("M", M), PI("n_head", H), PI("head_dim", D), PI("rot", ROT), PI("off", OFF), PS("mode", "gptj"), PI("inverse", 1), PS("dtype", "bf16"),
                PI("block", 32), PS("format", "fp8_e4m3"), PS("scale", "ue8m0") }; R[0].fix();
+    /* lever DXS's workspace as the ops' scratch (the decode band takes DXS only under the pin) */
+    void* dscr; const size_t scrb = (size_t)M * H * ((win + topk + 31) / 32 * 32) * 4 + (size_t)M * H * 4 + 16 + (size_t)M * ((win + topk + 31) / 32 * 32) * 8 + 4096;
+    CK(hipMalloc(&dscr, scrb));
+    for (size_t i = 0; i < pc.size(); ++i) { A[i].a.scratch = dscr; A[i].a.scratch_bytes = (int64_t)scrb; P[i].a.scratch = dscr; P[i].a.scratch_bytes = (int64_t)scrb; }
+    r4d_attn_dxs_pin(0);
     auto served = [&]() { for (size_t i = 0; i < pc.size(); ++i) { run(G[i], r4d_rad_ds41_latent_gather, "latent_gather"); run(A[i], r4d_rad_ds41_attn_sparse_sink_rope_roundtrip_gathered, "attn gathered"); } };
     auto gather_only = [&]() { for (size_t i = 0; i < pc.size(); ++i) run(G[i], r4d_rad_ds41_latent_gather, "latent_gather"); };
     auto attn_only = [&]() { for (size_t i = 0; i < pc.size(); ++i) run(A[i], r4d_rad_ds41_attn_sparse_sink_rope_roundtrip_gathered, "attn gathered"); };
@@ -216,9 +228,30 @@ int main(int argc, char** argv) {
         if (!std::isfinite(a)) { ++nan0; continue; }
         se += (a - b) * (a - b); sr += a * a; mx = std::max(mx, std::fabs(a - b));
     }
+    {   /* FNV-1a of the served and packed outputs: the same inputs every run (seeded), so builds compare by these */
+        auto fnv = [](const std::vector<uint16_t>& h) { uint64_t x = 1469598103934665603ull; for (uint16_t v : h) { x ^= v; x *= 1099511628211ull; } return x; };
+        std::printf("  hash: served %016llx packed %016llx\n", (unsigned long long)fnv(h0), (unsigned long long)fnv(h1));
+    }
     std::printf("  bytes: packed (no gather) vs served %ld of %zu differ; wmma repeat %ld differ; wmma vs served %ld differ (%.2f %%), max |d| %.3e, rms rel %.3e, non-finite in served %ld\n",
                 d01, h0.size(), d23, d02, 100.0 * d02 / h0.size(), mx, std::sqrt(se / (sr > 0 ? sr : 1)), nan0);
-    {   /* lever DSK: its bytes vs served / wmma, its repeat, and sequence 0's rows alone (S 1) vs in the pass */
+    if (decpins) for (int c = 0; c <= 6; ++c) {   /* the decode band's forms: bytes vs the rule (all the same bits by construction) */
+        std::vector<uint16_t> x1(ob / 2);
+        r4d_attn_dec_pin(c); CK(hipMemset(dout, 0xff, ob)); served(); grab(x1); r4d_attn_dec_pin(-1);
+        long a1 = 0; for (size_t i = 0; i < x1.size(); ++i) a1 += x1[i] != h0[i];
+        std::printf("  decode form %d bytes: gathered vs served (the rule) %ld differ\n", c, a1);
+    }
+    for (int f : dxsf) {   /* lever DXS: the gathered (served) and the packed ops at form f, bytes vs served; repeat; sequence 0 alone */
+        std::vector<uint16_t> x1(ob / 2), x2(ob / 2), x3(ob / 2);
+        r4d_attn_dxs_pin(f + 1);
+        CK(hipMemset(dout, 0xff, ob)); served(); grab(x1);
+        CK(hipMemset(dout, 0xff, ob)); served(); grab(x2);
+        CK(hipMemset(dout, 0xff, ob)); packed(); grab(x3);
+        r4d_attn_dxs_pin(0);
+        long a1 = 0, a2 = 0, a3 = 0;
+        for (size_t i = 0; i < x1.size(); ++i) { a1 += x1[i] != h0[i]; a2 += x2[i] != x1[i]; a3 += x3[i] != h0[i]; }
+        std::printf("  DXS form %d bytes: gathered vs served %ld of %zu differ; repeat %ld; packed (no gather) vs served %ld\n", f, a1, x1.size(), a2, a3);
+    }
+    if (!skipdsk) {   /* lever DSK: its bytes vs served / wmma, its repeat, and sequence 0's rows alone (S 1) vs in the pass */
         std::vector<uint16_t> k1(ob / 2), k2(ob / 2);
         skwr(); grab(k1); skwr(); grab(k2);
         long dr = 0, dsv = 0, dwm = 0; double se2 = 0, sr2 = 0, mx2 = 0;
@@ -266,6 +299,21 @@ int main(int argc, char** argv) {
         timed("  gather alone", gather_only);
         timed("  attn gathered alone (ORT)", attn_only);
         timed("packed: attn on the packed cache (ORT)", packed);
+        if (decpins) for (int c = 0; c <= 6; ++c) {
+            char nm[96];
+            r4d_attn_dec_pin(c);
+            std::snprintf(nm, sizeof(nm), "  decode form %d: attn gathered alone", c); timed(nm, attn_only);
+            r4d_attn_dec_pin(-1);
+        }
+        for (int f : dxsf) {
+            char nm[96];
+            r4d_attn_dxs_pin(f + 1);
+            std::snprintf(nm, sizeof(nm), "DXS form %d: gather + attn gathered (ORT)", f); timed(nm, served);
+            std::snprintf(nm, sizeof(nm), "  DXS form %d attn gathered alone", f); timed(nm, attn_only);
+            std::snprintf(nm, sizeof(nm), "  DXS form %d packed (no gather)", f); timed(nm, packed);
+            r4d_attn_dxs_pin(0);
+        }
+        if (skipdsk) continue;
         timed("wmma: WMMA prefill form + rope_rows_rt", wmma);
         timed("DSK: split-key WMMA (R4D_SKW_TPC) + rope_rows_rt", skwr);
         timed("  DSK attention alone (chunks + merge)", [&]() { if (r4d_attn_skw(&W[0].a, rs, dws)) std::exit(3); });
