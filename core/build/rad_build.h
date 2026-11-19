@@ -85,6 +85,15 @@ struct ArenaLevel {
 int plan_level(const Program& full, const Program& probe, int64_t rows, ArenaLevel* out,
                std::string* why, bool top = false);
 
+/* tp8 loop M6F step (b), DECODE round 18: `lv` (a level packed from the fixed region's end) moved so its transients start
+ * at `begin` (kBufAlign-aligned up), the persistent / host buffers where they are. The follower's BG levels sit ABOVE the
+ * largest decode rung this way (a BG pass on lane 1 and a decode pass on lane 0 then share no transient byte), and below
+ * the arena's top, where the expert slab's loan grows down from (LoanStrip top = the arena's end) -- a level packed at the
+ * top (plan_level's `top`) would sit inside that loan. Refused (RAD_E_STATE, `why`) when it would start inside the fixed
+ * region or end past arena_bytes. */
+int shift_level(const ArenaLevel& lv, int64_t begin, int64_t arena_fixed_bytes, int64_t arena_bytes,
+                ArenaLevel* out, std::string* why);
+
 /* Whether `rows` may be the activation arena's decode rung (lever VA "arena",
  * RADIANCE_DS41_ARENA_DECODE_ROWS) below a ladder whose first rung is `lo`; the reason in `why`
  * when not. */
