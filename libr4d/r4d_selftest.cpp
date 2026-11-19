@@ -3448,6 +3448,7 @@ static void ds41_attn_skip_case(const Plugin& pl) {
     const RadKernelInfo* rfu = find(pl, "ds41_attn_sparse_sink_rope_rt_unpacked_d512_bf16");
     const RadKernelInfo* rfp = find(pl, "ds41_attn_sparse_sink_rope_rt_d512_bf16");
     auto pin = (void (*)(int))dlsym(pl.h, "r4d_attn_skip_pin");
+    auto ubpin = (void (*)(int))dlsym(pl.h, "r4d_attn_ub_pin");   /* tp8 loop P32b: wrong-value cells, timing only (absent: none) */
     if (!rlu || !rfu || !rfp || !pin) { ok(name, false, "row or r4d_attn_skip_pin absent"); return; }
     const int64_t H = 16, D = 512, n = H * D, win = 128, topk = 512, bs = 64, cbs = 64, rot = 64, E = 16, slots = 144;
     /* hot (an upper-bound cell, timing only; IDEAS rule 3): 1 = every selection names entry 0 (one cached row), 2 = also every
@@ -3588,6 +3589,19 @@ static void ds41_attn_skip_case(const Plugin& pl) {
         const double tu = r ? k1_time_us([&] { unpack(); }) : 0.0;
         const double toff = 0.5 * (t0 + t2), ton = 0.5 * (t1 + t3);
         if (sh.p0 == 0 && M == 1150 && !sh.hot) { nc_off[r] = toff; nc_on[r] = ton; }
+        if (ubpin && full && !sh.hot && (M == 1150 || sh.p0 == 8192)) {   /* P32b: what each part of the per-tile chain costs (skip on) */
+            std::string ln;
+            pin(1);
+            for (int ub : { 1, 2, 3, 4, 8, 15 }) {
+                ubpin(ub);
+                const double tu1 = k1_time_us([&] { attn(doB); });
+                ln += fmt(" ub%d %.1f (%+.1f %%)", ub, tu1, 100.0 * (tu1 / ton - 1.0));
+            }
+            ubpin(0);
+            pin(-1);
+            std::printf("  info  P32b M %lld p0 %lld ratio %d, skip on %.1f us; WRONG-VALUE cells (1 no score sum + barrier, 2 no exp / rescale, "
+                        "4 no PV, 8 no S, 3 / 15 the sums):%s\n", (long long)M, (long long)sh.p0, sh.ratio, ton, ln.c_str());
+        }
         std::printf("  info  P32 M %lld p0 %lld ratio %d%s%s: skip off %.1f / %.1f us, on %.1f / %.1f us a launch (A B A B) = %+.1f %%; "
                     "tiles walked %lld of %lld (%.1f %%); %lld of %zu outputs differ (%lld non-zero); latent_unpack %.1f us\n",
                     (long long)M, (long long)sh.p0, sh.ratio, full ? " plan_full" : "",
