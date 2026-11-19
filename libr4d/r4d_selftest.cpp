@@ -3449,6 +3449,7 @@ static void ds41_attn_skip_case(const Plugin& pl) {
     const RadKernelInfo* rfp = find(pl, "ds41_attn_sparse_sink_rope_rt_d512_bf16");
     auto pin = (void (*)(int))dlsym(pl.h, "r4d_attn_skip_pin");
     auto ubpin = (void (*)(int))dlsym(pl.h, "r4d_attn_ub_pin");   /* tp8 loop P32b: wrong-value cells, timing only (absent: none) */
+    const RadKernelInfo* rau = find(pl, "ds41_attn_sparse_sink_unpacked_d512_bf16");   /* P32b: the attention without the fold's rope launch */
     if (!rlu || !rfu || !rfp || !pin) { ok(name, false, "row or r4d_attn_skip_pin absent"); return; }
     const int64_t H = 16, D = 512, n = H * D, win = 128, topk = 512, bs = 64, cbs = 64, rot = 64, E = 16, slots = 144;
     /* hot (an upper-bound cell, timing only; IDEAS rule 3): 1 = every selection names entry 0 (one cached row), 2 = also every
@@ -3598,6 +3599,20 @@ static void ds41_attn_skip_case(const Plugin& pl) {
                 ln += fmt(" ub%d %.1f (%+.1f %%)", ub, tu1, 100.0 * (tu1 / ton - 1.0));
             }
             ubpin(0);
+            if (rau) {   /* the same op without rope_rows_roundtrip (the fold's second launch at prefill heights), skip on, UB 0 / 15 */
+                std::vector<RadParam> pn;
+                for (const RadParam& q : pa) {
+                    const std::string k = q.key;
+                    if (k == "rot" || k == "off" || k == "mode" || k == "inverse" || k == "block" || k == "format" || k == "block_scale") continue;
+                    pn.push_back(q);
+                }
+                auto opsn = [&](void* o) { std::vector<RadTensor> ts = ops(o); ts.erase(ts.begin() + 11); return ts; };
+                const double tn0 = k1_time_us([&] { k1_launch(rau, opsn(doB), pn); });
+                ubpin(15);
+                const double tn15 = k1_time_us([&] { k1_launch(rau, opsn(doB), pn); });
+                ubpin(0);
+                ln += fmt("; WITHOUT the rope launch %.1f (%+.1f %%), + ub15 %.1f", tn0, 100.0 * (tn0 / ton - 1.0), tn15);
+            }
             pin(-1);
             std::printf("  info  P32b M %lld p0 %lld ratio %d, skip on %.1f us; WRONG-VALUE cells (1 no score sum + barrier, 2 no exp / rescale, "
                         "4 no PV, 8 no S, 3 / 15 the sums):%s\n", (long long)M, (long long)sh.p0, sh.ratio, ton, ln.c_str());
