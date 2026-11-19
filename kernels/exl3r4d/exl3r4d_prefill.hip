@@ -747,13 +747,24 @@ static __device__ __forceinline__ void pf_body(const Exl3r4dGemm& p, const Plane
 #pragma unroll
     for (int i = 0; i < 4; i++) x3d_sx[i] = plan.shift[1] + 6u - 2u * (unsigned)i;
   }
+  // PX2b (K = 2.5, gate_up): K25U G3's loads -- a lane's words d1 - 2, d1 - 1, d1 (mod WORDS; d1 = run 1's end word, Plan's
+  // woff[1][1]) as three 4-byte loads, the ring wrap in the per-lane offsets (exl3r4d.hip k25_windows' G3 note)
+  [[maybe_unused]] unsigned k25o[3];
+  if constexpr (X3D && BITS == EXL3R4D_K25 && MATS == 2) {
+#pragma unroll
+    for (int k = 0; k < 3; k++) k25o[k] = 4u * (unsigned)((plan.woff[1][1] + WORDS - 2 + k) % WORDS);
+  }
 
 #define PF_WLOAD(ks, W_)                                                                             \
   do {                                                                                               \
     if constexpr (WBUF && !EXL3R4D_PF_ABLATE_WLOAD) {                                                \
       const unsigned so_ = bso + (unsigned)(ks) * (unsigned)kbytes;                                  \
       _Pragma("unroll") for (int j = 0; j < NPW; j++) {                                              \
-        if constexpr (X3D && BITS == 2) { /* K = 2: both runs read run 1's two words */              \
+        if constexpr (X3D && BITS == EXL3R4D_K25 && MATS == 2) { /* PX2b: K25U G3's three words */ \
+          W_[j][0][0] = __builtin_amdgcn_raw_buffer_load_b32(wrs, k25o[0] + j * WORDS * 4, so_, kAux); \
+          W_[j][0][1] = __builtin_amdgcn_raw_buffer_load_b32(wrs, k25o[1] + j * WORDS * 4, so_, kAux); \
+          W_[j][1][0] = __builtin_amdgcn_raw_buffer_load_b32(wrs, k25o[2] + j * WORDS * 4, so_, kAux); \
+        } else if constexpr (X3D && BITS == 2) { /* K = 2: both runs read run 1's two words */       \
           W_[j][1][0] = __builtin_amdgcn_raw_buffer_load_b32(wrs, wvo[1][0] + j * WORDS * 4, so_, kAux); \
           W_[j][1][1] = __builtin_amdgcn_raw_buffer_load_b32(wrs, wvo[1][1] + j * WORDS * 4, so_, kAux); \
           W_[j][0][0] = W_[j][1][0]; W_[j][0][1] = W_[j][1][1];                                      \
@@ -808,10 +819,18 @@ static __device__ __forceinline__ void pf_body(const Exl3r4dGemm& p, const Plane
   do {                                                                                               \
     if constexpr (X3D && BITS == EXL3R4D_K25) { /* PX2: K25U U4's windows, the unpacked decode, the WMMAs */ \
       unsigned r0_[NPW], r1_[NPW];                                                                   \
-      _Pragma("unroll") for (int j = 0; j < NPW; j++)                                                \
-        r0_[j] = __builtin_amdgcn_alignbit(W_[j][0][0], W_[j][0][1], plan.shift[0]);                 \
-      _Pragma("unroll") for (int j = 0; j < NPW; j++)                                                \
-        r1_[j] = __builtin_amdgcn_alignbit(W_[j][1][0], W_[j][1][1], plan.shift[1]);                 \
+      if constexpr (MATS == 2) { /* PX2b: G3's windows -- R1, then G = the 32 bits before it, R0 = 20 bits earlier */ \
+        _Pragma("unroll") for (int j = 0; j < NPW; j++)                                              \
+          r1_[j] = __builtin_amdgcn_alignbit(W_[j][0][1], W_[j][1][0], plan.shift[1]);               \
+        _Pragma("unroll") for (int j = 0; j < NPW; j++)                                              \
+          r0_[j] = __builtin_amdgcn_alignbit(__builtin_amdgcn_alignbit(W_[j][0][0], W_[j][0][1], plan.shift[1]), \
+                                             r1_[j], 20u);                                           \
+      } else { /* U4 (down): each run's word pair */                                                 \
+        _Pragma("unroll") for (int j = 0; j < NPW; j++)                                              \
+          r0_[j] = __builtin_amdgcn_alignbit(W_[j][0][0], W_[j][0][1], plan.shift[0]);               \
+        _Pragma("unroll") for (int j = 0; j < NPW; j++)                                              \
+          r1_[j] = __builtin_amdgcn_alignbit(W_[j][1][0], W_[j][1][1], plan.shift[1]);               \
+      }                                                                                              \
       v8h wfs_[NPW];                                                                                 \
       decode_frags_k25<NPW>(r0_, r1_, wfs_);                                                         \
       _Pragma("unroll") for (int j = 0; j < NPW; j++)                                                \
