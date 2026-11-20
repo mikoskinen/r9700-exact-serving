@@ -95,7 +95,9 @@ static void perf(const Plugin& pl, const char* mlist, int iters, int rounds, con
     if (!hooks(pl, h, "--perfwmg")) return;
     const std::vector<int64_t> Ms = ilist(mlist, "1,2,4,8,16,24,32,48");
     const std::string want = tlist && *tlist ? tlist : "q5_K,q6_K,q8_0";
-    const char* mode = g_cold > 0 ? "cold" : "rot";
+    const int chain_n = std::max(1, std::getenv("R4D_WMG_CHAIN") ? std::atoi(std::getenv("R4D_WMG_CHAIN")) : 1);
+    const std::string mode_s = std::string(g_cold > 0 ? "cold" : "rot") + (chain_n > 1 ? fmt("-chain%d", chain_n) : std::string());
+    const char* mode = mode_s.c_str();
     g_wk_cur = g_wk_codes.empty() ? 0 : g_wk_codes[0];
     const bool wk = g_wk_cur != 0;
     if (wk) std::printf("WMK: the W arm is gg_wk_kernel under r4d_gg_wk_pin(%d) (pair shapes ONE launch)\n", g_wk_cur);
@@ -295,13 +297,18 @@ static void perf(const Plugin& pl, const char* mlist, int iters, int rounds, con
                                    "hipMemcpyAsync", __LINE__);
                     };
                 }
+                /* DRAFTER track round 34, env R4D_WMG_CHAIN=N (bench only): a timed reading is N calls back to back on N consecutive
+                 * weight copies (each its own cold weights; one flush before the chain under --cold), the time divided by N = the
+                 * call's cost INSIDE a dependent chain on one stream (the engine's case) vs the isolated event-timed call (N 1). */
+                const int chn = std::max(1, std::getenv("R4D_WMG_CHAIN") ? std::atoi(std::getenv("R4D_WMG_CHAIN")) : 1);
                 if (rc0 == RAD_OK && rcd == RAD_OK && rcw == RAD_OK && wm_ran) {
                     for (int r = 0; r < rounds; ++r)
                         for (int k = 0; k < 4; ++k) {
                             const bool w = k == 1 || k == 2;   /* D W W D */
                             if (w) set_wm(h); else set_dec(h);
                             for (int i = 0; i < 20; ++i) launch(i, !w || wk);
-                            const double us = st_time_us([&](int i) { launch(i, !w || wk); }, iters, nullptr);
+                            const double us = st_time_us([&](int i) { for (int j = 0; j < chn; ++j) launch(i * chn + j, !w || wk); },
+                                                         iters, nullptr) / chn;
                             (w ? tw : td).push_back(us);
                         }
                 }
