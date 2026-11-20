@@ -555,12 +555,17 @@ std::atomic<int> g_gg_wk_last{0};
  * them in part order. Every output: the part partials of gg_wm_kernel's arithmetic, folded ((p0 + p1) + ...) in f32, rounded once.
  * PRO 1 / 2 (stage 2, r5): lever K1's folds a / e in the staging exactly as gg_wk_kernel's (the producer's bf16 octet of each staged
  * chunk, rmsnorm's row scales from a block prologue in mr_norm_scales' order; grid row 0 also stores h) -- the same bytes as the
- * producer's launch then the GEMM. */
-template <int T, int KP, int NM, int NT, typename OT, int PRO = 0, int DP = 1>   /* DP: as gg_wk_kernel's */
+ * producer's launch then the GEMM.
+ * PPV 1 (DRAFTER track round 37, lever G2P): the K-step pipeline (Wq PIPE) for the wide K-quants too (q6_K / q5_K are PIPE 0 for
+ * gg_wm_kernel's occupancy): step J + 1's B fragment decoded behind step J's WMMAs and its group-sum init (q6_K) / min sums (q5_K)
+ * read from LDS a step ahead. G2's grid holds 3.5 waves a SIMD (r35: latency-bound), so the registers it costs cost no residency.
+ * The same WMMA operands and the same fma order per output: the same bytes. */
+template <int T, int KP, int NM, int NT, typename OT, int PRO = 0, int DP = 1, int PPV = 0>   /* DP: as gg_wk_kernel's */
 __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) {
     using W = Wq<T>;
     using Pf = typename W::Pf;
     static_assert(W::TB == 0 && !W::PIPE || W::TB == 0, "gg_wk3_kernel: the table types are not built");
+    constexpr int WPIPE = W::PIPE || PPV;
     constexpr int NS = 8 / KP;
     constexpr int BMr = 16 * NM;                 /* rows a run stages */
     constexpr int BM = KP * BMr;
@@ -741,7 +746,7 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) {
 #pragma unroll
             for (int k = 0; k < W::RAW; ++k)
                 rc[nt][k] = DP == 2 ? rF[0][nt][k] : ((W::EARLY >> k) & 1u) ? rE[0][nt][k] : rR[nt][k];
-        if constexpr (W::PIPE) {
+        if constexpr (WPIPE) {
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) W::template pre<0>(rc[nt], h, gg_smem, pf[nt]);
 #pragma unroll
@@ -779,11 +784,11 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) {
 #pragma unroll
         for (int mt = 0; mt < NM; ++mt) {
             af[0][mt] = *(const r4d_u32x4*)(const void*)(xa + mt * 16 * kWmXP + W::xoff(0, h));
-            if constexpr (W::CINIT && W::PIPE) ci[mt] = *(const gg_v8f*)(const void*)(xgl + mt * 16);
+            if constexpr (W::CINIT && WPIPE) ci[mt] = *(const gg_v8f*)(const void*)(xgl + mt * 16);
         }
         gg_for<8>([&](auto jc) {
             constexpr int J = decltype(jc)::value, C = J & 1;
-            if constexpr (!W::PIPE) {
+            if constexpr (!WPIPE) {
                 if constexpr (J < 7) {
 #pragma unroll
                     for (int mt = 0; mt < NM; ++mt) af[C ^ 1][mt] = *(const r4d_u32x4*)(const void*)(xa + mt * 16 * kWmXP + W::xoff(J + 1, h));
@@ -805,7 +810,7 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) {
                 }
             }
             gg_v8f g8[NM];
-            if constexpr (W::MINS && W::PIPE && J % W::SPG == W::SPG - 1) {
+            if constexpr (W::MINS && WPIPE && J % W::SPG == W::SPG - 1) {
 #pragma unroll
                 for (int mt = 0; mt < NM; ++mt) g8[mt] = *(const gg_v8f*)(const void*)(xgl + (J * 16 / W::XG) * BM + mt * 16);
             }
@@ -813,7 +818,7 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) {
             for (int mt = 0; mt < NM; ++mt) {
                 if constexpr (J % W::SPG == 0) {
                     gg_v8f c0 = (gg_v8f)(0.0f);
-                    if constexpr (W::CINIT && W::PIPE) c0 = ci[mt];
+                    if constexpr (W::CINIT && WPIPE) c0 = ci[mt];
                     else if constexpr (W::CINIT) c0 = *(const gg_v8f*)(const void*)(xgl + (J * 16 / W::XG) * BM + mt * 16);
 #pragma unroll
                     for (int nt = 0; nt < NT; ++nt) P[mt][nt] = gg_wmma(af[C][mt], bf[C][nt], c0);
@@ -822,17 +827,17 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) {
                     for (int nt = 0; nt < NT; ++nt) P[mt][nt] = gg_wmma(af[C][mt], bf[C][nt], P[mt][nt]);
                 }
             }
-            if constexpr (W::CINIT && W::PIPE && J < 7 && (J + 1) % W::SPG == 0) {
+            if constexpr (W::CINIT && WPIPE && J < 7 && (J + 1) % W::SPG == 0) {
 #pragma unroll
                 for (int mt = 0; mt < NM; ++mt) ci[mt] = *(const gg_v8f*)(const void*)(xgl + ((J + 1) * 16 / W::XG) * BM + mt * 16);
             }
-            if constexpr (W::PIPE) {
+            if constexpr (WPIPE) {
 #pragma unroll
                 for (int nt = 0; nt < NT; ++nt) bf[C ^ 1][nt] = W::template bfrag<(J + 1) & 7>(rc[nt], h, pf[nt], J < 7 ? s : sn);
             }
             if constexpr (J % W::SPG == W::SPG - 1) {
                 float sc[NT], mn[NT];
-                if constexpr (J < 7 || !W::PIPE) {
+                if constexpr (J < 7 || !WPIPE) {
 #pragma unroll
                     for (int nt = 0; nt < NT; ++nt) {
                         sc[nt] = W::scale(rc[nt], J / W::SPG, s);
@@ -850,7 +855,7 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) {
                 }
 #pragma unroll
                 for (int mt = 0; mt < NM; ++mt) {
-                    if constexpr (W::MINS && !W::PIPE) g8[mt] = *(const gg_v8f*)(const void*)(xgl + (J * 16 / W::XG) * BM + mt * 16);
+                    if constexpr (W::MINS && !WPIPE) g8[mt] = *(const gg_v8f*)(const void*)(xgl + (J * 16 / W::XG) * BM + mt * 16);
 #pragma unroll
                     for (int nt = 0; nt < NT; ++nt)
 #pragma unroll
@@ -1025,7 +1030,8 @@ int gg_launch_wk_t(RadStream s, int code, int kp, bool f32out, int pro, const Gg
  * NT = 2 column tiles a wave at NM 2 where the partials fit 64 KiB (they reuse the staging), else 1 (NM 3; bit 22: always 1). */
 template <int T>
 static int gg_launch_wk3_t(RadStream s, int kp, int nmt, int nt, bool f32out, int pro, bool dp2, const GgWkArgs& A, dim3 grid,
-                           unsigned lds) {
+                           unsigned lds, bool pp = false) {
+    if constexpr (T == GG_Q8_0) pp = false;   /* lever G2P: q8_0 is PIPE already */
     if (dp2 && !pro) {   /* bit 23: DP 2 (bench) at the (NM, NT) the launch picks: (2, 2), (3, 1), bit 22's (2, 1) */
 #define GG_WK3_X2(KPV, NMV, NTV)                                                                                         \
         if (kp == KPV && nmt == NMV && nt == NTV) {                                                                       \
@@ -1044,7 +1050,10 @@ static int gg_launch_wk3_t(RadStream s, int kp, int nmt, int nt, bool f32out, in
     if (pro) {   /* the folds (bf16 out) at the K their shapes have: q_b K 1280 (P 2: KP 1, q5_K / q6_K), shexp down 768 / 512 (KP 1 / 2) */
         if (f32out) return R4D_WK_DECLINE;
 #define GG_WK3_F(KPV, NMV, NTV, PV)                                                                                     \
-        if (kp == KPV && nmt == NMV && nt == NTV && pro == PV) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, PV>), grid, dim3(256), lds, A);
+        if (kp == KPV && nmt == NMV && nt == NTV && pro == PV) {                                                        \
+            if constexpr (T != GG_Q8_0) if (pp) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, PV, 1, 1>), grid, dim3(256), lds, A); \
+            return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, PV>), grid, dim3(256), lds, A);               \
+        }
         if constexpr (T != GG_Q8_0) { GG_WK3_F(1, 2, 2, 1) GG_WK3_F(1, 3, 1, 1) GG_WK3_F(1, 2, 1, 1) }
         if constexpr (T != GG_Q5_K) {
             GG_WK3_F(1, 2, 2, 2) GG_WK3_F(1, 3, 1, 2) GG_WK3_F(1, 2, 1, 2)
@@ -1056,9 +1065,13 @@ static int gg_launch_wk3_t(RadStream s, int kp, int nmt, int nt, bool f32out, in
 #define GG_WK3_X(KPV, NMV, NTV)                                                                                       \
     if (kp == KPV && nmt == NMV && nt == NTV) {                                                                         \
         if (f32out) {   /* DRAFTER round 6 (bench): the head at KP 1 too (bit 24), q6_K only */                       \
-            if constexpr (KPV == 4 || (KPV == 1 && T == GG_Q6_K)) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, float>), grid, dim3(256), lds, A); \
+            if constexpr (KPV == 4 || (KPV == 1 && T == GG_Q6_K)) {                                                     \
+                if constexpr (T != GG_Q8_0) if (pp) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, float, 0, 1, 1>), grid, dim3(256), lds, A); \
+                return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, float>), grid, dim3(256), lds, A);                   \
+            }                                                                                                           \
             return R4D_WK_DECLINE;                                                                                      \
         }                                                                                                               \
+        if constexpr (T != GG_Q8_0) if (pp) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, 0, 1, 1>), grid, dim3(256), lds, A); \
         return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t>), grid, dim3(256), lds, A);                       \
     }
     GG_WK3_X(1, 2, 2) GG_WK3_X(1, 3, 2) GG_WK3_X(1, 2, 1) GG_WK3_X(1, 3, 1)
@@ -1122,12 +1135,15 @@ static int gg_wk3_run(RadStream s, int code, int ty, bool f32out, int nm, const 
     if (gy > 65535) return R4D_WK_DECLINE;
     const int pro = fo ? (fo->pro == 3 ? 1 : fo->pro) : 0;
     const bool dp2 = (code & 8388608) != 0;
+    /* lever G2P (round 37): the K-step pipeline for q6_K / q5_K in G2 (bench: env R4D_WK3_PIPE=1) */
+    static const bool pp_env = [] { const char* e = getenv("R4D_WK3_PIPE"); return e && e[0] == '1'; }();
+    const bool pp = pp_env;
     int rc;
     const dim3 grid(gx, (unsigned)gy);
     switch (ty) {
     case GG_Q8_0: rc = gg_launch_wk3_t<GG_Q8_0>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds); break;
-    case GG_Q6_K: rc = gg_launch_wk3_t<GG_Q6_K>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds); break;
-    default: rc = gg_launch_wk3_t<GG_Q5_K>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds); break;
+    case GG_Q6_K: rc = gg_launch_wk3_t<GG_Q6_K>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, pp); break;
+    default: rc = gg_launch_wk3_t<GG_Q5_K>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, pp); break;
     }
     if (rc != R4D_WK_DECLINE) {
         g_gg_wk_count.fetch_add(1, std::memory_order_relaxed);
