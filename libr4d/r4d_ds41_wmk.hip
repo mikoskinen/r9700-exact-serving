@@ -117,8 +117,16 @@ constexpr int gg_wk_parts(long long K) {
  * g_wk3_tl = { min entry, max exit, sum of block durations, blocks, max entry }; gg_wk3_run syncs and prints a WK3TL line. Round 35: gg_wk_kernel (G1) too
  * (r4d_gg_wk_run prints WK1TL). */
 __device__ unsigned long long g_wk3_tl[5];
+/* Round 49 (bench only, env R4D_WK3_TL=2): thread 0's per-phase clock a block, summed over blocks: [0] prologue done (first barrier),
+ * [1 + t] slab t done (t < 40), [41] K loop done, [42] part fold done, [43] blocks counted. */
+__device__ unsigned long long g_wk3_ph[44];
 struct Wk3Tl {
     unsigned long long t0;
+    __device__ __forceinline__ void ph(int on, int i) const {
+        if (on != 2 || threadIdx.x != 0) return;
+        atomicAdd(&g_wk3_ph[i], (unsigned long long)wall_clock64() - t0);
+        if (i == 0) atomicAdd(&g_wk3_ph[43], 1ull);
+    }
     __device__ __forceinline__ Wk3Tl() : t0((unsigned long long)wall_clock64()) {}
     __device__ __forceinline__ void done(bool on) const {
         if (!on || threadIdx.x != 0) return;
@@ -889,6 +897,7 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) {
     r4d_u32x4 bf[2][NT];
     Pf pf[NT];
     lds_barrier();
+    wtl.ph(A.tl, 0);
     {
         uint32_t rc[NT][W::RAW];
 #pragma unroll
@@ -1080,6 +1089,7 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) {
             }
             /* a later run's second part stays in acc */
         }
+        if (t < 39) wtl.ph(A.tl, 1 + t);
     };
     using I0 = std::integral_constant<int, 0>;
     using I1 = std::integral_constant<int, 1>;
@@ -1100,6 +1110,7 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) {
         }
         if (t < SW) slab(I0{}, I0{}, t);
     }
+    wtl.ph(A.tl, 41);
     if constexpr (KP > 1) {
         /* the later runs' partials (part kp PPW: tot, part kp PPW + 1: acc) over the staging region, then run 0 folds in order */
         lds_barrier();
@@ -1131,6 +1142,7 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) {
                 }
         }
     }
+    wtl.ph(A.tl, 42);
 #pragma unroll
     for (int mt = 0; mt < NM; ++mt)
 #pragma unroll
@@ -1622,14 +1634,15 @@ static int gg_wk3_run(RadStream s, int code, int ty, bool f32out, int nm, const 
     const bool dp2 = (code & 8388608) != 0;
     int rc;
     const dim3 grid(gx, (unsigned)gy);
-    static const int tl = [] { const char* e = std::getenv("R4D_WK3_TL"); return e && e[0] == '1' ? 1 : 0; }();
+    static const int tl = [] { const char* e = std::getenv("R4D_WK3_TL"); return e && (e[0] == '1' || e[0] == '2') ? e[0] - '0' : 0; }();
     static const int tlab = [] { const char* e = std::getenv("R4D_WK3_AB"); return e ? std::atoi(e) : 0; }();
     const GgWkArgs A0 = A;   /* round 42: the stored-layout arguments (the IL byte check) */
     if (!il && !gg_il_swap(A, ty, fo, tlab, nm, wd, Nv, K, w_ld)) return R4D_WK_DECLINE;
     if (tl) {
-        A.tl = 1;
+        A.tl = tl;
         const unsigned long long z[5] = { ~0ull, 0ull, 0ull, 0ull, 0ull };
         (void)hipMemcpyToSymbol(HIP_SYMBOL(g_wk3_tl), z, sizeof z);
+        if (tl == 2) { unsigned long long zp[44] = {}; (void)hipMemcpyToSymbol(HIP_SYMBOL(g_wk3_ph), zp, sizeof zp); }
     }
     switch (ty) {
     case GG_Q8_0: rc = gg_launch_wk3_t<GG_Q8_0>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0); break;
@@ -1672,6 +1685,17 @@ static int gg_wk3_run(RadStream s, int code, int ty, bool f32out, int nm, const 
             std::fprintf(stderr, "WK3TL ty %d N %lld K %lld M %lld kp %d nmt %d nt %d dp %d ab %d blocks %llu span %.2f mean_block %.2f last_entry %.2f\n",
                          ty, (long long)(nm == 2 ? Nv[0] + Nv[1] : Nv[0]), K, M, kp, nmt, nt, dp2 ? 2 : 1, tlab, r[3],
                          (double)(r[1] - r[0]) / 100.0, (double)r[2] / (double)r[3] / 100.0, (double)(r[4] - r[0]) / 100.0);
+        if (tl == 2) {   /* round 49: mean clock a block at each phase (us from the block's entry) */
+            unsigned long long p[44] = {};
+            (void)hipMemcpyFromSymbol(p, HIP_SYMBOL(g_wk3_ph), sizeof p);
+            if (p[43]) {
+                const double nb = (double)p[43];
+                std::fprintf(stderr, "WK3PH N %lld K %lld M %lld kp %d nmt %d nt %d SW %d blocks %llu pro %.2f", (long long)(nm == 2 ? Nv[0] + Nv[1] : Nv[0]),
+                             K, M, kp, nmt, nt, A.SW, p[43], (double)p[0] / nb / 100.0);
+                for (int t = 0; t < A.SW && t < 39; ++t) std::fprintf(stderr, " s%d %.2f", t, (double)p[1 + t] / nb / 100.0);
+                std::fprintf(stderr, " kloop %.2f fold %.2f exit %.2f\n", (double)p[41] / nb / 100.0, (double)p[42] / nb / 100.0, (double)r[2] / (double)r[3] / 100.0);
+            }
+        }
     }
     return rc;
 }
