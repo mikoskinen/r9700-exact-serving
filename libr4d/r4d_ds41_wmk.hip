@@ -840,7 +840,7 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) {
                 if constexpr (J % W::SPG == 0) {
                     gg_v8f c0 = (gg_v8f)(0.0f);
                     if constexpr (W::CINIT && WPIPE) c0 = ci[mt];
-                    else if constexpr (W::CINIT) c0 = *(const gg_v8f*)(const void*)(xgl + (J * 16 / W::XG) * BM + mt * 16);
+                    else if constexpr (W::CINIT && !(PPV & 4)) c0 = *(const gg_v8f*)(const void*)(xgl + (J * 16 / W::XG) * BM + mt * 16);   /* PPV 4: BENCH ONLY (wrong bytes), no init read */
 #pragma unroll
                     for (int nt = 0; nt < NT; ++nt) P[mt][nt] = gg_wmma(af[C][mt], bf[C][nt], c0);
                 } else {
@@ -1106,6 +1106,7 @@ static int gg_launch_wk3_t(RadStream s, int kp, int nmt, int nt, bool f32out, in
         if constexpr (T != GG_Q8_0) if (ppv == 1) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, 0, 1, 1>), grid, dim3(256), lds, A); \
         if constexpr (T != GG_Q8_0) if (ppv == 3) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, 0, 1, 3>), grid, dim3(256), lds, A); \
         if (ppv == 2) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, 0, 1, 2>), grid, dim3(256), lds, A); \
+        if constexpr (T == GG_Q6_K) if (ppv == 4) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, 0, 1, 4>), grid, dim3(256), lds, A); \
         return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t>), grid, dim3(256), lds, A);                       \
     }
     GG_WK3_X(1, 2, 2) GG_WK3_X(1, 3, 2) GG_WK3_X(1, 2, 1) GG_WK3_X(1, 3, 1)
@@ -1170,7 +1171,7 @@ static int gg_wk3_run(RadStream s, int code, int ty, bool f32out, int nm, const 
     const int pro = fo ? (fo->pro == 3 ? 1 : fo->pro) : 0;
     const bool dp2 = (code & 8388608) != 0;
     /* lever G2P (round 37): the K-step pipeline for q6_K / q5_K in G2 (bench: env R4D_WK3_PIPE=1) */
-    static const int pp_env = [] { const char* e = getenv("R4D_WK3_PIPE"); return e && e[0] >= '1' && e[0] <= '3' ? e[0] - '0' : 0; }();
+    static const int pp_env = [] { const char* e = getenv("R4D_WK3_PIPE"); return e && e[0] >= '1' && e[0] <= '4' ? e[0] - '0' : 0; }();   /* 4: q6_K without its init read (bench ablation, wrong bytes) */
     const int pp = pp_env ? pp_env : r4d_wmk_mode() == 18 ? 1 : 0;   /* fn4 ds41_wmk 18 = 17 + G2P; bench env 2 / 3: G2D / both */
     int rc;
     const dim3 grid(gx, (unsigned)gy);
