@@ -70,6 +70,7 @@ struct GgWkArgs {
     int h_al;
     int tl;                              /* round 30 bench: gg_wk3_kernel's block stamps (R4D_WK3_TL) */
     int gpb, gy;                         /* lever HTM: column groups a block, block rows in all (gg_wk3_kernel GP 1) */
+    int wpe;                             /* lever HWR (round 31 bench): code bit 27, the head's forms at more waves a SIMD */
 };
 
 
@@ -968,8 +969,12 @@ __device__ __forceinline__ void gg_wk3_body(const GgWkArgs& A, const int by) {
  * each group's whole K loop before the next -- a wave reads its 16 rows' bytes in turn instead of every row of NT tiles a slab
  * at a time (r30g gpat: the head's q6_K bytes slab-major over 32 rows 483 GB/s, row after row 604 GB/s). The same tile body,
  * K order and part fold for every output: the bytes of GP 0. */
-template <int T, int KP, int NM, int NT, typename OT, int PRO = 0, int DP = 1, int AB = 0, int GP = 0>
-__global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) {
+/* Lever HWR (DRAFTER track 20.11.2026 round 31, bench): WPE > 0 asks the compiler for WPE waves a SIMD (amdgpu_waves_per_eu; 1 = the
+ * default), so more blocks are resident -- r30h's block stamps: the head at 17..32 rows (127 blocks, NM 2 NT 2) runs ~96 at once,
+ * the last block enters at 154 us of 261; at 33..48 rows (253 blocks, NM 3 NT 1) the last at 201 of 324. Register allocation only:
+ * the same operations, the bytes of WPE 0. */
+template <int T, int KP, int NM, int NT, typename OT, int PRO = 0, int DP = 1, int AB = 0, int GP = 0, int WPE = 0>
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) void gg_wk3_kernel(GgWkArgs A) {
     const Wk3Tl wtl;
     if constexpr (GP == 0) {
         gg_wk3_body<T, KP, NM, NT, OT, PRO, DP, AB>(A, (int)blockIdx.y);
@@ -1068,6 +1073,22 @@ static int gg_launch_wk3_t(RadStream s, int kp, int nmt, int nt, bool f32out, in
 #undef GG_WK3_GP
         return R4D_WK_DECLINE;
     }
+    /* lever HWR (code bit 27: WPE 8 at NT 2, 16 at NT 1) + bit 28 (NT 2 at three row tiles): the head's q6_K f32 KP 1 forms; else decline */
+    if (A.wpe || (nmt == 3 && nt == 2)) {
+        if (pro || ab || !f32out || kp != 1) return R4D_WK_DECLINE;
+#define GG_WK3_W(NMV, NTV, DPV, WV)                                                                                         \
+        if (nmt == NMV && nt == NTV && (DPV == 2) == dp2 && (A.wpe ? WV : 0) == WV)                                         \
+            return R4D_EMIT(s, (gg_wk3_kernel<T, 1, NMV, NTV, float, 0, DPV, 0, 0, WV>), grid, dim3(256), lds, A);
+        if constexpr (T == GG_Q6_K) {
+            /* ef768c1's code object (-Rpass-analysis): NM 2 NT 2 DP 2 235 VGPRs (6 waves a SIMD: 96 of 127 blocks resident), DP 1 196 (7),
+             * NM 2 NT 1 DP 1 110 (12: 192 of 253), DP 2 131 (10), NM 3 NT 1 DP 1 153 (9: 128 of 253), NM 3 NT 2 DP 1 256 + 13 spilled.
+             * One round needs <= 192 VGPRs at 127 blocks (8 a SIMD) and <= 96 at 253 (16 a SIMD). */
+            GG_WK3_W(2, 2, 2, 8) GG_WK3_W(2, 2, 1, 8) GG_WK3_W(2, 1, 1, 16) GG_WK3_W(2, 1, 2, 16) GG_WK3_W(3, 1, 1, 16)
+            GG_WK3_W(3, 2, 1, 8) GG_WK3_W(3, 2, 1, 0)
+        }
+#undef GG_WK3_W
+        return R4D_WK_DECLINE;
+    }
     if (ab > 0 && ab < 8 && !pro) {
 #define GG_WK3_AB(KPV, NMV, NTV, OTV, DPV)                                                                                \
         if (kp == KPV && nmt == NMV && nt == NTV && (DPV == 2) == dp2 && f32out == std::is_same<OTV, float>::value) {     \
@@ -1140,9 +1161,14 @@ static int gg_wk3_run(RadStream s, int code, int ty, bool f32out, int nm, const 
     const unsigned stage = (unsigned)(kp * 16 * nmt * kWmXP * 2) + xg;
     auto parts_lds = [&](int nt) { return (unsigned)((kp - 1) * (P / kp) * (8 / kp) * 32 * nmt * nt * 8 * 4); };
     /* NT 2 at two row tiles; three tiles take NT 1 (NM 3 x NT 2 spills: 24-212 B of scratch in the 14.11. code object) */
-    int nt = (code & 4194304) || nmt >= 3 ? 1 : 2;
+    /* round 31 bench (bit 28): NT 2 at three row tiles too (the head's q6_K f32 KP 1 forms of lever HWR's block) */
+    int nt = (code & 4194304) || (nmt >= 3 && !(nmt == 3 && (code & 268435456))) ? 1 : 2;
     if (nt == 2 && std::max(stage, parts_lds(2)) > 65536u) nt = 1;
-    const unsigned lds = std::max(stage, parts_lds(nt));
+    /* round 31 bench (lever HRS): bits 29 / 30 pad the block's dynamic LDS so FEWER blocks are resident (fewer weight rows in flight):
+     * 29 alone 60 KiB (2 blocks a WGP of 128 KiB), 30 alone 40 KiB (3), both 30 KiB (4). Launch geometry only: the bytes of no pad. */
+    const unsigned lpad = !(code & (536870912 | 1073741824)) ? 0u : (code & 536870912) && (code & 1073741824) ? 30720u
+                          : (code & 536870912) ? 61440u : 40960u;
+    const unsigned lds = std::max(std::max(stage, parts_lds(nt)), lpad);
     if (lds > 65536u) return R4D_WK_DECLINE;
     const int NS = 8 / kp;
     GgWkArgs A{};
@@ -1172,6 +1198,7 @@ static int gg_wk3_run(RadStream s, int code, int ty, bool f32out, int nm, const 
     /* lever HTM (bit 26): two column groups a block, one after the other */
     A.gpb = (code & 67108864) ? 2 : 1;
     A.gy = (int)gy;
+    A.wpe = (code & 134217728) ? 1 : 0;   /* lever HWR (round 31 bench, bit 27) */
     const dim3 grid(1u, (unsigned)((gy + A.gpb - 1) / A.gpb));
     static const int tl = [] { const char* e = std::getenv("R4D_WK3_TL"); return e && e[0] == '1' ? 1 : 0; }();
     static const int tlab = [] { const char* e = std::getenv("R4D_WK3_AB"); return e ? std::atoi(e) : 0; }();
@@ -1194,8 +1221,8 @@ static int gg_wk3_run(RadStream s, int code, int ty, bool f32out, int nm, const 
         (void)hipDeviceSynchronize();
         (void)hipMemcpyFromSymbol(r, HIP_SYMBOL(g_wk3_tl), sizeof r);
         if (r[3])
-            std::fprintf(stderr, "WK3TL ty %d N %lld K %lld M %lld kp %d nmt %d nt %d dp %d gpb %d ab %d blocks %llu span %.2f mean_block %.2f last_entry %.2f\n",
-                         ty, (long long)(nm == 2 ? Nv[0] + Nv[1] : Nv[0]), K, M, kp, nmt, nt, dp2 ? 2 : 1, A.gpb, tlab, r[3],
+            std::fprintf(stderr, "WK3TL ty %d N %lld K %lld M %lld kp %d nmt %d nt %d dp %d gpb %d ab %d wpe %d lds %u blocks %llu span %.2f mean_block %.2f last_entry %.2f\n",
+                         ty, (long long)(nm == 2 ? Nv[0] + Nv[1] : Nv[0]), K, M, kp, nmt, nt, dp2 ? 2 : 1, A.gpb, tlab, A.wpe, lds, r[3],
                          (double)(r[1] - r[0]) / 100.0, (double)r[2] / (double)r[3] / 100.0, (double)(r[4] - r[0]) / 100.0);
     }
     return rc;
