@@ -181,6 +181,28 @@ struct World {
 };
 World& world() { static World w; return w; }
 
+/* tp8 loop F75 probe (DECODE round 33): the six-layer llama of ds41-pp-dev's World6 (W(2,5): a head boundary at 1, follower segments 3 / 4) */
+struct World6 {
+    tiny::TempDir dir{ "pp_e2e6" };
+    std::string llama, llama_rad, log;
+    bool ok = false;
+    World6() {
+        if (!dir.ok()) return;
+        llama = dir / "llama";
+        llama_rad = dir / "llama.rad";
+        if (mkdir(llama.c_str(), 0755) != 0) return;
+        tiny::Llama s;
+        s.layers = 6;
+        s.ctx = 65536;
+        if (!tiny::write_llama(llama, s) || !tiny::write_text(dir / "llama.recipe", tiny::kLlamaFp8Recipe)) return;
+        const int st = tiny::run({ RAD_E2E_CONVERT, llama, "-o", llama_rad, "--recipe", dir / "llama.recipe" },
+                                 engine_env(), &log);
+        if (st != 0) { fprintf(stderr, "    rad-convert (6 layers) exited %d:\n%s\n", st, tail(log).c_str()); return; }
+        ok = true;
+    }
+};
+World6& world6() { static World6 w; return w; }
+
 /* The common shape of every run here: two sequences, 64-token steps (so a document prefills in
  * several chunks, with decode rows beside them), the cache small enough to matter. */
 std::vector<std::string> shape() {
@@ -341,9 +363,11 @@ std::vector<int32_t> prompt_ids(uint64_t seed, size_t n) {
 struct Serving {
     Proc fol, lead;
     int port = 0, pp_port = 0;
+    std::string model;   /* F75 probe: another .rad (World6), else world()'s */
     bool start(const std::string& cut, const std::vector<std::string>& extra = {},
                const std::vector<std::string>& env = {}) {
-        World& w = world();
+        World& w0 = world();
+        struct { std::string llama_rad; } w{ model.empty() ? w0.llama_rad : model };
         std::vector<std::string> a = cat({ "--host", "127.0.0.1", "--port", "0", "--http-threads", "8" }, shape());
         a = cat(a, extra);
         if (!cut.empty()) {
@@ -3486,4 +3510,149 @@ TEST(relay_lane_serves_one_process_tokens) {
     }
     fprintf(stderr, "    relay lane BG steps, all arms: %lld\n", relay_all);
     CHECK(relay_all > 0);
+}
+
+/* tp8 loop F75 probe (DECODE round 33, COORDINATOR 04:53: "which pair of {reserve, LSP, tails-first, P23s} breaks the KV copy"):
+ * ds41-pp-dev's f75 case (581ee29: LSP / P23s / R9 alone, in pairs and all three, 0 differ) on THIS tree, which carries MERGE's
+ * pp_merge (the lever of lq197's arm `all` that ds41-pp-dev lacks): bit 1 = the merged decode lane, bit 64 = decode tails first.
+ * The six-layer llama at W(2,5) (head boundary 1, follower segments 3 / 4), 4 lanes BG 2 FOL_ORDER 2, the KV copy on
+ * (RADIANCE_LLAMA_PP_KVCOPY: X1 carries layer h - 1's KV = deepseek41's source 8 at W(10,32)) and checked at every trunk step;
+ * decoders + whole-newcomer bursts + long prompts of 3 / 4 chunks of 700 rows. Every request's tokens = one process's, 0 checks differ. */
+std::vector<std::vector<int32_t>> f75_set(int port) {
+    std::vector<std::future<std::vector<int32_t>>> f;
+    for (uint64_t s : { 71, 72, 73, 74 })
+        f.push_back(std::async(std::launch::async, [port, s] { return complete(port, prompt_ids(s, 12), 160); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    for (uint64_t s : { 81, 82, 83 }) {   /* a burst of whole newcomers (P23s batches them) */
+        f.push_back(std::async(std::launch::async, [port, s] { return complete(port, prompt_ids(s, 220 + 60 * (s - 81)), 12); }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    for (uint64_t s : { 91, 92 }) {       /* long prompts: 3 / 4 chunks */
+        f.push_back(std::async(std::launch::async, [port, s] { return complete(port, prompt_ids(s, 1500 + 700 * (s - 91)), 12); }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    for (uint64_t s : { 84, 85, 86 }) {   /* newcomers beside the long ones */
+        f.push_back(std::async(std::launch::async, [port, s] { return complete(port, prompt_ids(s, 300 + 50 * (s - 84)), 12); }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    }
+    std::vector<std::vector<int32_t>> out;
+    for (auto& x : f) out.push_back(x.get());
+    return out;
+}
+
+TEST(f75m_merge_and_order_levers_keep_the_kv_copy) {
+    REQUIRE(world().ok);
+    REQUIRE(world6().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "700", "--max-model-len", "4096" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        one.model = world6().llama_rad;
+        REQUIRE(one.start("", ext));
+        ref = f75_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    /* tw: RADIANCE_PP_TAIL_TEST_WAIT_MS (this probe branch's hook) -- the leader waits before it picks a tail behind a long pass, so the
+     * long pass's X2 and a later decode step's land together and bit 64 takes the decode tail first (counted on the merge line) */
+    struct Arm { const char* name; bool lsp, p23, r9; int merge; int tw = 0; };
+    int bad = 0;
+    long long merges_all = 0, tfirst_all = 0;
+    const char* only = std::getenv("F75M_WAIT_ONLY");
+    for (const Arm a : { Arm{ "none", false, false, false, 0 }, Arm{ "m1", false, false, false, 1 }, Arm{ "t64", false, false, false, 64 },
+                         Arm{ "m65", false, false, false, 65 }, Arm{ "m65+LSP", true, false, false, 65 },
+                         Arm{ "m65+P23s", false, true, false, 65 }, Arm{ "m65+R9", false, false, true, 65 },
+                         Arm{ "t64+LSP", true, false, false, 64 }, Arm{ "t64+P23s", false, true, false, 64 },
+                         Arm{ "t64+R9", false, false, true, 64 }, Arm{ "m1+L+P+R", true, true, true, 1 },
+                         Arm{ "t64+L+P+R", true, true, true, 64 }, Arm{ "L+P+R", true, true, true, 0 },
+                         Arm{ "all(l197)", true, true, true, 65 },
+                         Arm{ "w:none", false, false, false, 0, 6 }, Arm{ "w:t64", false, false, false, 64, 6 },
+                         Arm{ "w:m65", false, false, false, 65, 6 }, Arm{ "w:m65+LSP", true, false, false, 65, 6 },
+                         Arm{ "w:m65+P23s", false, true, false, 65, 6 }, Arm{ "w:m65+R9", false, false, true, 65, 6 },
+                         Arm{ "w:t64+L+P+R", true, true, true, 64, 6 }, Arm{ "w:L+P+R", true, true, true, 0, 6 },
+                         Arm{ "w:all", true, true, true, 65, 6 } }) {
+        if (only && *only && a.tw == 0) continue;
+        std::vector<std::string> env = kSplitEnv;
+        for (const char* v : { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0",
+                               "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_TEST_WAIT_MS=15",
+                               "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1", "RADIANCE_PP_LEAD_SEG=1",
+                               "RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=15", "RADIANCE_PP_LEAD_SEG_RINGS=2" })
+            env.push_back(v);
+        env.push_back(a.lsp ? "RADIANCE_PP_LEAD_SEG_FORM=2" : "RADIANCE_PP_LEAD_SEG_FORM=0");
+        if (a.p23) { env.push_back("RADIANCE_PP_BG_ROOM=700"); env.push_back("RADIANCE_PP_BG_JOIN_MS=250"); }
+        if (a.r9) env.push_back("RADIANCE_PP_FOL_RESERVE=4");
+        env.push_back("RADIANCE_PP_MERGE=" + std::to_string(a.merge));
+        if (a.tw > 0) env.push_back("RADIANCE_PP_TAIL_TEST_WAIT_MS=" + std::to_string(a.tw));
+        std::vector<std::string> ex = ext;
+        ex.push_back("--pp-lanes");
+        ex.push_back("4");
+        Serving pp;
+        pp.model = world6().llama_rad;
+        REQUIRE(pp.start("2,5", ex, env));
+        const std::vector<std::vector<int32_t>> got = f75_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        CHECK_EQ(pp.lead.finish(60), 0);
+        CHECK_EQ(pp.fol.finish(30), 0);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!ref[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long checks = -1, kdiff = -1;
+        if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+            if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+        const bool notowner = flog.find("NOT the owner's bytes") != std::string::npos;
+        long long steps = -1, parts = -1;
+        if (const size_t at = llog.rfind(" BG steps ran their leader parts in "); at != std::string::npos)
+            if (const size_t b = llog.rfind("two-node pipeline: ", at); b != std::string::npos)
+                (void)std::sscanf(llog.c_str() + b, "two-node pipeline: %lld BG steps ran their leader parts in %lld segments", &steps,
+                                  &parts);
+        long long lent = 0;
+        for (size_t at = llog.find(" chunk(s) planned by its lane "); at != std::string::npos; at = llog.find(" chunk(s) planned by its lane ", at + 1)) {
+            long long ln = 0, n = 0;
+            if (std::sscanf(llog.c_str() + at, " chunk(s) planned by its lane %lld, %lld lent", &ln, &n) == 2) lent += n;
+        }
+        long long bg_n = -1, bg_newc = -1, bg_b2 = -1, held = -1;
+        if (const size_t at = llog.rfind("two-node pipeline: BG steps over the run (RADIANCE_PP_BG_ROOM="); at != std::string::npos)
+            if (const size_t b = llog.find("): ", at); b != std::string::npos)
+                (void)std::sscanf(llog.c_str() + b, "): %lld steps with %lld newcomers; %lld steps", &bg_n, &bg_newc, &bg_b2);
+        if (const size_t at = flog.rfind("follower: body reserve "); at != std::string::npos)
+            if (const size_t b = flog.find("): ", at); b != std::string::npos) (void)std::sscanf(flog.c_str() + b, "): %lld BG bodies held", &held);
+        long long merges = -1, drains = -1, splits = -1, moved_in = -1, moved_out = -1, tfirst = -1;
+        double drain_ms = 0;
+        int pm = -1;
+        if (const size_t at = llog.rfind("two-node pipeline: merge over the run (fn4 pp_merge="); at != std::string::npos) {
+            (void)std::sscanf(llog.c_str() + at, "two-node pipeline: merge over the run (fn4 pp_merge=%d, tp8 MERGE): %lld merges (%lld "
+                                                 "drains, %lf ms), %lld splits", &pm, &merges, &drains, &drain_ms, &splits);
+            if (const size_t mi = llog.find("requests moved in ", at); mi != std::string::npos)
+                (void)std::sscanf(llog.c_str() + mi, "requests moved in %lld / out %lld", &moved_in, &moved_out);
+            static const char kTf[] = "decode tails before a landed long pass ";
+            if (const size_t ti = llog.find(kTf, at); ti != std::string::npos) tfirst = std::atoll(llog.c_str() + ti + std::strlen(kTf));
+        }
+        fprintf(stderr, "    %-10s: %d of %zu requests differ; KV-copy checks %lld, %lld differ%s; leader: %lld BG steps in %lld segments; "
+                        "%lld chunks lent; P23: %lld BG steps, %lld newcomers, %lld with >= 2; R9: %lld bodies held; merge %d: %lld merges, "
+                        "%lld splits, moved in %lld / out %lld; decode tails before a landed long pass %lld\n",
+                a.name, differ, ref.size(), checks, kdiff, notowner ? " (NOT the owner's bytes)" : "", steps, parts, lent, bg_n, bg_newc,
+                bg_b2, held, pm, merges, splits, moved_in, moved_out, tfirst);
+        if (only && *only) {
+            if (const size_t at = llog.rfind("(RADIANCE_PP_READY_FIRST=1)"); at != std::string::npos)
+                if (const size_t b = llog.rfind("\n", at); b != std::string::npos) fprintf(stderr, "      RF: %s\n", llog.substr(b + 1, at - b + 30).c_str());
+        }
+        if (a.merge & 1) merges_all += std::max(0LL, merges);
+        if (a.merge & 64) tfirst_all += std::max(0LL, tfirst);
+        CHECK_EQ(differ, 0);
+        CHECK(!notowner);
+        CHECK(checks > 0);
+        if (differ || notowner) {
+            ++bad;
+            fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 40).c_str());
+        }
+    }
+    fprintf(stderr, "    merge arms: %lld merges; tails-first arms: %lld decode tails before a landed long pass\n", merges_all, tfirst_all);
+    CHECK(tfirst_all > 0);   /* bit 64 exercised (the w: arms) */
+    CHECK_EQ(bad, 0);
 }

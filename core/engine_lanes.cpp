@@ -1451,6 +1451,10 @@ int Engine::step_loop_lanes() {
              * (lq187: the merged lane's tail taken 100-600 ms after its head behind BG tails / heads). Only the order of tails changes,
              * as ready-first's: a decode step of its own sequences reads only committed KV. */
             bool waited = false;
+            /* tp8 loop F75 probe (DECODE round 33, NOT for an image): RADIANCE_PP_TAIL_TEST_WAIT_MS holds the leader this long before it
+             * picks between a long pass and later steps, so that their X2s land together and bit 64's order is exercised on the host */
+            static const int tail_test_wait_ms = [] { const char* v = std::getenv("RADIANCE_PP_TAIL_TEST_WAIT_MS"); return v && *v ? std::atoi(v) : 0; }();
+            if (tail_test_wait_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(tail_test_wait_ms));
             for (;;) {
                 if (!(pm & 64) && x2_landed(fifo.front().first)) break;
                 for (size_t i = 1; i < fifo.size() && !pick; ++i)
