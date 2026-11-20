@@ -1026,6 +1026,7 @@ int gg_launch_wk_t(RadStream s, int code, int kp, bool f32out, int pro, const Gg
 
 }  // namespace
 
+extern "C" int r4d_wmk_mode();   /* r4d_ds41_ggml.hip's unit: fn4 ds41_wmk's value (18 = 17 + lever G2P) */
 /* G2's launch (code bit 21, M 17..48, no fold): NM = ceil(M / 16) row tiles in one block row, KP = P / 2 (a run owns <= 2 parts),
  * NT = 2 column tiles a wave at NM 2 where the partials fit 64 KiB (they reuse the staging), else 1 (NM 3; bit 22: always 1). */
 template <int T>
@@ -1137,7 +1138,7 @@ static int gg_wk3_run(RadStream s, int code, int ty, bool f32out, int nm, const 
     const bool dp2 = (code & 8388608) != 0;
     /* lever G2P (round 37): the K-step pipeline for q6_K / q5_K in G2 (bench: env R4D_WK3_PIPE=1) */
     static const bool pp_env = [] { const char* e = getenv("R4D_WK3_PIPE"); return e && e[0] == '1'; }();
-    const bool pp = pp_env;
+    const bool pp = pp_env || r4d_wmk_mode() == 18;   /* fn4 ds41_wmk 18 = 17 + G2P */
     int rc;
     const dim3 grid(gx, (unsigned)gy);
     switch (ty) {
