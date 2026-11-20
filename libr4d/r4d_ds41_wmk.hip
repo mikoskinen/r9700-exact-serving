@@ -562,7 +562,11 @@ std::atomic<int> g_gg_wk_last{0};
  * The same WMMA operands and the same fma order per output: the same bytes.
  * PPV bit 1 (round 37, lever G2D): a closed scale group's fma (acc += P sc, + the q5_K min term) is applied after the NEXT K step's
  * WMMAs are issued (its P kept in a second register set), so the VALU work waits on a WMMA issued a step earlier; a slab's last group is
- * applied at once. The groups reach acc in the same order: the same bytes. */
+ * applied at once. The groups reach acc in the same order: the same bytes.
+ * PPV 8 (round 37, lever G2I; q6_K's init, CINIT): the r37d ablation (no init read, wrong bytes) took q6_K's G2 at 40 / 48 rows 7-19 %
+ * faster -- the 2 ds_read_b128 a row tile a K step (8 f32 a lane, 16 lanes one address) are LDS return, not latency. G2I reads ONE f32 a
+ * lane (row 8h + (lane & 7)) and builds the 8-value C operand with 8 DPP row_share moves (lane q of each 16-lane row to all): the same
+ * init bits, the same WMMA: the same bytes. */
 template <int T, int KP, int NM, int NT, typename OT, int PRO = 0, int DP = 1, int PPV = 0>   /* DP: as gg_wk_kernel's */
 __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) {
     using W = Wq<T>;
@@ -715,6 +719,8 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) {
     };
     const uint16_t* xa = Xs + (kp * BMr + c16) * kWmXP;
     const float* xgl = Xg + kp * BMr + 8 * h;
+    const float* xgi = xgl + (lane & 7);   /* lever G2I: lane l's one init value (row 8h + (l & 7) of its tile) */
+    (void)xgi;
     gg_v8f acc[NM][NT], tot[NM][NT];
 #pragma unroll
     for (int m = 0; m < NM; ++m)
@@ -840,6 +846,13 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) {
                 if constexpr (J % W::SPG == 0) {
                     gg_v8f c0 = (gg_v8f)(0.0f);
                     if constexpr (W::CINIT && WPIPE) c0 = ci[mt];
+                    else if constexpr (W::CINIT && (PPV & 8)) {   /* lever G2I: one f32 a lane, its 16-lane row's lanes 0..7 shared (DPP row_share) */
+                        const float sv = xgi[(J * 16 / W::XG) * BM + mt * 16];
+                        gg_for<8>([&](auto qc) {
+                            constexpr int Q = decltype(qc)::value;
+                            c0[Q] = __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(sv), 0x150 + Q, 0xF, 0xF, false));
+                        });
+                    }
                     else if constexpr (W::CINIT && !(PPV & 4)) c0 = *(const gg_v8f*)(const void*)(xgl + (J * 16 / W::XG) * BM + mt * 16);   /* PPV 4: BENCH ONLY (wrong bytes), no init read */
 #pragma unroll
                     for (int nt = 0; nt < NT; ++nt) P[mt][nt] = gg_wmma(af[C][mt], bf[C][nt], c0);
@@ -1096,6 +1109,7 @@ static int gg_launch_wk3_t(RadStream s, int kp, int nmt, int nt, bool f32out, in
     if (kp == KPV && nmt == NMV && nt == NTV) {                                                                         \
         if (f32out) {   /* DRAFTER round 6 (bench): the head at KP 1 too (bit 24), q6_K only */                       \
             if constexpr (KPV == 4 || (KPV == 1 && T == GG_Q6_K)) {                                                     \
+                if constexpr (T == GG_Q6_K) if (ppv == 8) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, float, 0, 1, 8>), grid, dim3(256), lds, A); \
                 if constexpr (T != GG_Q8_0) if (ppv == 1) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, float, 0, 1, 1>), grid, dim3(256), lds, A); \
                 if constexpr (T != GG_Q8_0) if (ppv == 3) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, float, 0, 1, 3>), grid, dim3(256), lds, A); \
                 if (ppv == 2) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, float, 0, 1, 2>), grid, dim3(256), lds, A); \
@@ -1107,6 +1121,7 @@ static int gg_launch_wk3_t(RadStream s, int kp, int nmt, int nt, bool f32out, in
         if constexpr (T != GG_Q8_0) if (ppv == 3) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, 0, 1, 3>), grid, dim3(256), lds, A); \
         if (ppv == 2) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, 0, 1, 2>), grid, dim3(256), lds, A); \
         if constexpr (T == GG_Q6_K) if (ppv == 4) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, 0, 1, 4>), grid, dim3(256), lds, A); \
+        if constexpr (T == GG_Q6_K) if (ppv == 8) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, 0, 1, 8>), grid, dim3(256), lds, A); \
         return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t>), grid, dim3(256), lds, A);                       \
     }
     GG_WK3_X(1, 2, 2) GG_WK3_X(1, 3, 2) GG_WK3_X(1, 2, 1) GG_WK3_X(1, 3, 1)
@@ -1171,7 +1186,7 @@ static int gg_wk3_run(RadStream s, int code, int ty, bool f32out, int nm, const 
     const int pro = fo ? (fo->pro == 3 ? 1 : fo->pro) : 0;
     const bool dp2 = (code & 8388608) != 0;
     /* lever G2P (round 37): the K-step pipeline for q6_K / q5_K in G2 (bench: env R4D_WK3_PIPE=1) */
-    static const int pp_env = [] { const char* e = getenv("R4D_WK3_PIPE"); return e && e[0] >= '1' && e[0] <= '4' ? e[0] - '0' : 0; }();   /* 4: q6_K without its init read (bench ablation, wrong bytes) */
+    static const int pp_env = [] { const char* e = getenv("R4D_WK3_PIPE"); return e && e[0] >= '1' && e[0] <= '8' && e[0] != '5' && e[0] != '6' && e[0] != '7' ? e[0] - '0' : 0; }();   /* 4: q6_K without its init read (bench ablation, wrong bytes); 8: G2I */
     const int pp = pp_env ? pp_env : r4d_wmk_mode() == 18 ? 1 : 0;   /* fn4 ds41_wmk 18 = 17 + G2P; bench env 2 / 3: G2D / both */
     int rc;
     const dim3 grid(gx, (unsigned)gy);
