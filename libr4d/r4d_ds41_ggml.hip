@@ -3837,10 +3837,7 @@ static int wmk_code48(int ty, long long Ntot, long long K, bool no_qb = false) {
  *                     q6_K shexp gate_up 1536 / 1024   42.5 / 29.9 -> 595012 39.5 / DP 2 27.4
  *                     every other shape mode 8's code (wmk_code64); the head four-tile G2 (D22).
  * Every code computes the part order (a row's bytes do not depend on M, its tile place or the geometry): the same bytes as every
- * mode (--wmkroute under R4D_WMKROUTE_MODE 13, --wmgcheck over 595012 / 8459332 / 52499524). <= 32 rows: mode 12 exactly.
- * The K1 folds a / e stay in the staging at 49..64 rows under 13 (two launches under 5..10: lq190's d3w8 step ran 24 rmsnorm + 22
- * swiglu_clamped launches more, F 153 / L 71 us of their own + a dependent gap each): fold a = q_b's four-tile G2 with PRO 1, fold e
- * = G1 (q6_K) or the four-tile G2 with PRO 2 (q8_0); the same bytes as the producer's launch then the GEMM (--wmkroute's fold keys). */
+ * mode (--wmkroute under R4D_WMKROUTE_MODE 13, --wmgcheck over 595012 / 8459332 / 52499524). <= 32 rows: mode 12 exactly. */
 static int wmk_code13(int ty, long long Ntot, long long K, long long M) {
     constexpr int DP2 = kWmkCode | 8388608;   /* 8459332 */
     const bool kq = ty == GG_Q5_K || ty == GG_Q6_K;
@@ -4367,10 +4364,8 @@ extern "C" int r4d_rad_rmsnorm_gemm_nt_ggml(const RadArgs* a, RadStream s) {
     /* lever WMK (or the bench pin): the part-order form with rmsnorm in its staging (an f32 gain); declined, rmsnorm's own
      * launch and then gg_gemm_run's part-order GEMM -- the same bytes. D2's in-staging fold is the decode band's. tp8 loop D22
      * (ds41_wmk 5): at 49..64 rows the fold stays two launches (rmsnorm's own at the call's M, then the part-order GEMM, which
-     * mode 5 serves in the decode band's form) -- the in-staging norm is checked only within 48 rows. Lever DMX (DRAFTER round 32,
-     * ds41_wmk 13): the fold in the staging at 49..64 rows too (q_b's four-tile G2 with PRO 1; r4d_selftest --wmkroute checks the
-     * fold's h and y at 49 / 56 / 63 / 64 rows against rmsnorm's own launch then the GEMM). */
-    if (g_gg_wk || (wmk_take(M) && (M <= kGgDecodeRows || wmk_now() == 13))) {
+     * mode 5 serves in the decode band's form) -- the in-staging norm is checked only within 48 rows. */
+    if (g_gg_wk || (wmk_take(M) && M <= kGgDecodeRows)) {
         if (g->dtype == RAD_F32) {
             GgWkFold fo{};
             fo.pro = 1; fo.g = (const float*)g->data; fo.eps = eps; fo.wadd = wadd; fo.mult = mult;
@@ -4425,9 +4420,8 @@ extern "C" int r4d_rad_swiglu_clamped_gemm_nt_ggml(const RadArgs* a, RadStream s
     const long long g_ld = M > 1 ? gu->stride[0] : 2 * K;
     if (g_ld < 2 * K || h_ld < K) return R4D_NO(RAD_E_SHAPE);
     const int h_al = gg_al16(h->data, h_ld) ? 1 : 0;
-    /* lever WMK (or the bench pin): as fold a, swiglu_clamped in the staging; tp8 loop D22 (ds41_wmk 5): at 49..64 rows two launches;
-     * lever DMX (ds41_wmk 13): in the staging at 49..64 rows too (G1 for q6_K, the four-tile G2 with PRO 2 for q8_0) */
-    if (g_gg_wk || (wmk_take(M) && (M <= kGgDecodeRows || wmk_now() == 13))) {
+    /* lever WMK (or the bench pin): as fold a, swiglu_clamped in the staging; tp8 loop D22 (ds41_wmk 5): at 49..64 rows two launches */
+    if (g_gg_wk || (wmk_take(M) && M <= kGgDecodeRows)) {
         const uint16_t* gp = (const uint16_t*)gu->data;
         if (gg_al16(gp, g_ld) && gg_al16(gp + K, g_ld)) {
             GgWkFold fo{};

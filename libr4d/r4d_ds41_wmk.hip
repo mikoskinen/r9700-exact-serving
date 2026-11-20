@@ -1007,10 +1007,9 @@ static int gg_launch_wk3_t(RadStream s, int kp, int nmt, int nt, bool f32out, in
         if (f32out) return R4D_WK_DECLINE;
 #define GG_WK3_F(KPV, NMV, NTV, PV)                                                                                     \
         if (kp == KPV && nmt == NMV && nt == NTV && pro == PV) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, PV>), grid, dim3(256), lds, A);
-        /* GG_WK3_F(1, 4, 1, *): lever DMX (DRAFTER round 32, ds41_wmk 13): the folds in the four-tile G2 at 49..64 rows (code bit 25) */
-        if constexpr (T != GG_Q8_0) { GG_WK3_F(1, 2, 2, 1) GG_WK3_F(1, 3, 1, 1) GG_WK3_F(1, 2, 1, 1) GG_WK3_F(1, 4, 1, 1) }
+        if constexpr (T != GG_Q8_0) { GG_WK3_F(1, 2, 2, 1) GG_WK3_F(1, 3, 1, 1) GG_WK3_F(1, 2, 1, 1) }
         if constexpr (T != GG_Q5_K) {
-            GG_WK3_F(1, 2, 2, 2) GG_WK3_F(1, 3, 1, 2) GG_WK3_F(1, 2, 1, 2) GG_WK3_F(1, 4, 1, 2)
+            GG_WK3_F(1, 2, 2, 2) GG_WK3_F(1, 3, 1, 2) GG_WK3_F(1, 2, 1, 2)
             GG_WK3_F(2, 2, 2, 2) GG_WK3_F(2, 3, 1, 2) GG_WK3_F(2, 2, 1, 2)
         }
 #undef GG_WK3_F
