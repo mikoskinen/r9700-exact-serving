@@ -69,6 +69,7 @@ struct GgWkArgs {
     long long h_ld;
     int h_al;
     int tl;                              /* round 30 bench: gg_wk3_kernel's block stamps (R4D_WK3_TL) */
+    int gpb, gy;                         /* lever HTM: column groups a block, block rows in all (gg_wk3_kernel GP 1) */
 };
 
 
@@ -539,9 +540,10 @@ struct Wk3Tl {
         atomicMax(&g_wk3_tl[4], t0);
     }
 };
+/* The body of one block row `by` (a column group); gg_wk3_kernel runs it once (blockIdx.y), or under lever HTM (code bit 26,
+ * GP 1) for A.gpb column groups one after another, each one's K loop whole before the next's starts. */
 template <int T, int KP, int NM, int NT, typename OT, int PRO = 0, int DP = 1, int AB = 0>   /* DP: as gg_wk_kernel's */
-__global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) {
-    const Wk3Tl wtl;
+__device__ __forceinline__ void gg_wk3_body(const GgWkArgs& A, const int by) {
     using W = Wq<T>;
     using Pf = typename W::Pf;
     static_assert(W::TB == 0 && !W::PIPE || W::TB == 0, "gg_wk3_kernel: the table types are not built");
@@ -554,8 +556,8 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) {
     extern __shared__ __attribute__((aligned(16))) uint8_t gg_smem[];
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int kp = __builtin_amdgcn_readfirstlane(wave / NS), ns = __builtin_amdgcn_readfirstlane(wave % NS);
-    const int mi = (int)blockIdx.y >= A.gy0 ? 1 : 0;
-    const int n0 = ((int)blockIdx.y - (mi ? A.gy0 : 0)) * (16 * NT * NS);
+    const int mi = by >= A.gy0 ? 1 : 0;
+    const int n0 = (by - (mi ? A.gy0 : 0)) * (16 * NT * NS);
     const int N = A.N[mi];
     const int r0 = (int)blockIdx.x * BMr, r1 = min(r0 + BMr, A.M);
     uint16_t* Xs = (uint16_t*)(void*)gg_smem;
@@ -586,7 +588,7 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) {
     __shared__ float s_ws[PRO == 1 ? 16 * NM : 1][8], s_sc[PRO == 1 ? 16 * NM : 1];
     float4 gq[PRO == 1 ? KP : 1][2];
     r4d_u32x4 xu[PRO == 2 ? NX : 1];   /* PRO 2: the up half's chunks */
-    const bool hw = PRO > 0 && blockIdx.y == 0;   /* grid row 0's staged chunks (every live chunk once) go to h too */
+    const bool hw = PRO > 0 && by == 0;   /* grid row 0's staged chunks (every live chunk once) go to h too */
     if constexpr (PRO == 1) {
         const int mc = r1 - r0;
         for (int pv = wave; pv < mc * 8; pv += 8) {
@@ -961,6 +963,24 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) {
                 gg_put((OT*)A.y[mi] + (long long)row * A.y_ld[mi] + n, tot[mt][nt][q]);
             }
         }
+}
+/* Lever HTM (DRAFTER track 20.11.2026 round 30): GP 1 = A.gpb column groups a block, one after another (blockIdx.y * gpb + j),
+ * each group's whole K loop before the next -- a wave reads its 16 rows' bytes in turn instead of every row of NT tiles a slab
+ * at a time (r30g gpat: the head's q6_K bytes slab-major over 32 rows 483 GB/s, row after row 604 GB/s). The same tile body,
+ * K order and part fold for every output: the bytes of GP 0. */
+template <int T, int KP, int NM, int NT, typename OT, int PRO = 0, int DP = 1, int AB = 0, int GP = 0>
+__global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) {
+    const Wk3Tl wtl;
+    if constexpr (GP == 0) {
+        gg_wk3_body<T, KP, NM, NT, OT, PRO, DP, AB>(A, (int)blockIdx.y);
+    } else {
+        for (int j = 0; j < A.gpb; ++j) {
+            const int by = (int)blockIdx.y * A.gpb + j;
+            if (by >= A.gy) break;
+            if (j) lds_barrier();
+            gg_wk3_body<T, KP, NM, NT, OT, PRO, DP, AB>(A, by);
+        }
+    }
     wtl.done(A.tl != 0);
 }
 
@@ -1035,6 +1055,19 @@ static int gg_launch_wk3_t(RadStream s, int kp, int nmt, int nt, bool f32out, in
      * (DP 1, bf16) and the head's q6_K (KP 1, f32; DP 2 at NM 2 NT 2, DP 1 at NM 3 NT 1) */
     static const int ab = [] { const char* e = std::getenv("R4D_WK3_AB"); const int v = e ? std::atoi(e) : 0;
                                if (v) std::fprintf(stderr, "libr4d: gg_wk3 ABLATION %d (bench only)\n", v); return v; }();
+    if (A.gpb > 1) {   /* lever HTM (code bit 26): the head's combos only (q6_K f32, KP 1) and the q8_0 G2 NT 1 forms; else decline */
+        if (pro || ab) return R4D_WK_DECLINE;
+#define GG_WK3_GP(KPV, NMV, NTV, OTV, DPV)                                                                                \
+        if (kp == KPV && nmt == NMV && nt == NTV && (DPV == 2) == dp2 && f32out == std::is_same<OTV, float>::value)       \
+            return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, OTV, 0, DPV, 0, 1>), grid, dim3(256), lds, A);
+        if constexpr (T == GG_Q6_K) {
+            GG_WK3_GP(1, 2, 2, float, 2) GG_WK3_GP(1, 2, 1, float, 2) GG_WK3_GP(1, 3, 1, float, 2)
+            GG_WK3_GP(1, 2, 1, float, 1) GG_WK3_GP(1, 3, 1, float, 1)
+        }
+        if constexpr (T == GG_Q8_0) { GG_WK3_GP(4, 2, 1, uint16_t, 1) GG_WK3_GP(4, 3, 1, uint16_t, 1) GG_WK3_GP(1, 2, 1, uint16_t, 1) GG_WK3_GP(1, 3, 1, uint16_t, 1) }
+#undef GG_WK3_GP
+        return R4D_WK_DECLINE;
+    }
     if (ab > 0 && ab < 8 && !pro) {
 #define GG_WK3_AB(KPV, NMV, NTV, OTV, DPV)                                                                                \
         if (kp == KPV && nmt == NMV && nt == NTV && (DPV == 2) == dp2 && f32out == std::is_same<OTV, float>::value) {     \
@@ -1136,7 +1169,10 @@ static int gg_wk3_run(RadStream s, int code, int ty, bool f32out, int nm, const 
     const int pro = fo ? fo->pro : 0;
     const bool dp2 = (code & 8388608) != 0;
     int rc;
-    const dim3 grid(1u, (unsigned)gy);
+    /* lever HTM (bit 26): two column groups a block, one after the other */
+    A.gpb = (code & 67108864) ? 2 : 1;
+    A.gy = (int)gy;
+    const dim3 grid(1u, (unsigned)((gy + A.gpb - 1) / A.gpb));
     static const int tl = [] { const char* e = std::getenv("R4D_WK3_TL"); return e && e[0] == '1' ? 1 : 0; }();
     static const int tlab = [] { const char* e = std::getenv("R4D_WK3_AB"); return e ? std::atoi(e) : 0; }();
     if (tl) {
@@ -1158,8 +1194,8 @@ static int gg_wk3_run(RadStream s, int code, int ty, bool f32out, int nm, const 
         (void)hipDeviceSynchronize();
         (void)hipMemcpyFromSymbol(r, HIP_SYMBOL(g_wk3_tl), sizeof r);
         if (r[3])
-            std::fprintf(stderr, "WK3TL ty %d N %lld K %lld M %lld kp %d nmt %d nt %d dp %d ab %d blocks %llu span %.2f mean_block %.2f last_entry %.2f\n",
-                         ty, (long long)(nm == 2 ? Nv[0] + Nv[1] : Nv[0]), K, M, kp, nmt, nt, dp2 ? 2 : 1, tlab, r[3],
+            std::fprintf(stderr, "WK3TL ty %d N %lld K %lld M %lld kp %d nmt %d nt %d dp %d gpb %d ab %d blocks %llu span %.2f mean_block %.2f last_entry %.2f\n",
+                         ty, (long long)(nm == 2 ? Nv[0] + Nv[1] : Nv[0]), K, M, kp, nmt, nt, dp2 ? 2 : 1, A.gpb, tlab, r[3],
                          (double)(r[1] - r[0]) / 100.0, (double)r[2] / (double)r[3] / 100.0, (double)(r[4] - r[0]) / 100.0);
     }
     return rc;

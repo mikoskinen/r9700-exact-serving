@@ -115,6 +115,37 @@ __global__ __launch_bounds__(256) void pat6(G g) {
     __syncthreads();
     if (threadIdx.x == 0) { g.st[2 * blockIdx.x] = t0; g.st[2 * blockIdx.x + 1] = wall_clock64(); }
 }
+
+/* r30g: sc6 in the KERNEL's order -- slab-major (every tile of the wave at slab s, then s + 1), as gg_wk3_kernel loads (no math) */
+template <int NT>
+__global__ __launch_bounds__(256) void pat6s(G g) {
+    const unsigned long long t0 = wall_clock64();
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, c16 = lane & 15, h = lane >> 4;
+    const long long S = g.K / 128, RB = g.K / 256 * 210;
+    uint32_t a = 0;
+    const uint8_t* rows[NT];
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+        const long long n = ((long long)blockIdx.x * 8 + wave) * 16 * NT + nt * 16 + c16;
+        rows[nt] = g.w + (n < g.N ? n : g.N - 1) * RB;
+    }
+    for (long long s = 0; s < S; ++s) {
+        const int c = (int)(s & 1);
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            const uint8_t* b = rows[nt] + (s >> 1) * 210;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { const u32x2 q = *(gu64a2)(const void*)(b + 64 * c + 32 * (i >> 1) + 16 * (i & 1) + 8 * h); a ^= q.x ^ q.y; }
+#pragma unroll
+            for (int i = 0; i < 2; ++i) { const u32x2 q = *(gu64a2)(const void*)(b + 128 + 32 * c + 16 * i + 8 * h); a ^= q.x ^ q.y; }
+            const u32x2 sc = *(gu64a2)(const void*)(b + 192 + 8 * c);
+            a ^= sc.x ^ sc.y ^ *(gu16)(const void*)(b + 208);
+        }
+    }
+    if (a == 0x12345678u) g.o[0] = a;
+    __syncthreads();
+    if (threadIdx.x == 0) { g.st[2 * blockIdx.x] = t0; g.st[2 * blockIdx.x + 1] = wall_clock64(); }
+}
 __global__ __launch_bounds__(256) void rd(const uint4* p, long long n16, uint32_t* o, unsigned long long* st) {
     const unsigned long long t0 = wall_clock64();
     const long long per = (n16 + gridDim.x - 1) / gridDim.x;
@@ -174,11 +205,12 @@ int main(int argc, char** argv) {
         const int grid = (int)((N6 + 128 * nt6 - 1) / (128 * nt6));
         G g{ w, N6, K6, 1, o, st };
         std::string line;
-        for (int mode = 0; mode < 4; ++mode) {
+        for (int mode = 0; mode < 5; ++mode) {
             std::vector<double> sp;
             for (int r = 0; r < R + 2; ++r) {
                 flush<<<1024, 256>>>(f, FB / 16, o);
                 if (mode == 3) rd<<<grid, 256>>>((const uint4*)w, (long long)(bytes / 16), o, st);
+                else if (mode == 4) { if (nt6 == 2) pat6s<2><<<grid, 256>>>(g); else pat6s<1><<<grid, 256>>>(g); }
                 else if (nt6 == 2) { if (mode == 0) pat6<0, 2><<<grid, 256>>>(g); else if (mode == 1) pat6<1, 2><<<grid, 256>>>(g); else pat6<2, 2><<<grid, 256>>>(g); }
                 else { if (mode == 0) pat6<0, 1><<<grid, 256>>>(g); else if (mode == 1) pat6<1, 1><<<grid, 256>>>(g); else pat6<2, 1><<<grid, 256>>>(g); }
                 CK(hipDeviceSynchronize());
@@ -186,7 +218,7 @@ int main(int argc, char** argv) {
             }
             std::sort(sp.begin(), sp.end());
             const double us = sp[sp.size() / 2];
-            static const char* nm[] = { "sc6", "al6", "il6", "st" };
+            static const char* nm[] = { "sc6", "al6", "il6", "st", "sc6-slabmajor" };
             line += std::string(" ") + nm[mode] + " " + std::to_string(us).substr(0, 6) + " us " + std::to_string(bytes / 1e3 / us).substr(0, 5) + " GB/s |";
         }
         std::printf("GPAT6 head 32320x5120 q6_K %6.2f MB grid %4d NT %d:%s\n", bytes / 1e6, grid, nt6, line.c_str());
