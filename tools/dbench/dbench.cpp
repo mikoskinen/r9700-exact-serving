@@ -52,6 +52,11 @@ extern "C" int r4d_mx_tl_read(unsigned long long* out, int max);
 extern "C" void r4d_mx_wpe(int ab, int pd);
 #endif
 static int g_tl = 0;   /* --tl N: N passes of the item timeline after an IL form's timing */
+/* --ovl (DRAFTER round 47, lever CHN's oracle): after a form's timing, each stage's gate_up on stream s and its down on a second
+ * stream s2, (0) the down waiting for the gate_up (an event: the two-stream control) or (1) the two calls with NO dependency (the
+ * hardware packs the down's blocks into the gate_up's tail and beside it = the bound of one fused gate_up -> down launch); a stage
+ * waits for the previous stage's down. The down reads its own random activations, so (1) is timing only. */
+static int g_ovl = 0;
 void r4d_mx_mr_set(int on);
 /* The a8 arms (COORDINATOR 19:52): libr4d's moe_gemm_mxfp4a8 (r4d_moe_mxfp4.hip body(): canonical planes, E2M1 codes as exact
  * E4M3 bytes, fp8 WMMA, the E8M0 and the activation scales folded in f32 a 32-group) on activations quantised by
@@ -490,6 +495,7 @@ int main(int argc, char** argv) {
         else if (a == "--route-x7") route_x7 = nx();
         else if (a == "--quad") quad = 1;
         else if (a == "--tl") g_tl = std::atoi(nx().c_str());
+        else if (a == "--ovl") g_ovl = 1;
 #ifdef R4D_XM_TL
         else if (a == "--wpe") { const int ab = std::atoi(nx().c_str()); const int pd = std::atoi(nx().c_str()); r4d_mx_wpe(ab, pd); }
 #endif
@@ -796,6 +802,41 @@ int main(int argc, char** argv) {
                     per += fmt_stage(st, mx, sm / 4);
                 }
                 std::printf("             EP (4 ranks' records a stage): critical (slowest rank a stage) %.1f us a pass, mean rank %.1f |%s\n", crit, mean, per.c_str());
+            }
+            if (g_ovl && nc % 2 == 0) {
+                hipStream_t s2; CK(hipStreamCreateWithFlags(&s2, hipStreamNonBlocking));
+                const size_t ns = nc / 2;
+                for (int mode = 0; mode < 5; ++mode) {
+                    std::vector<hipEvent_t> eb(ns), eg(ns), ed(ns);
+                    for (size_t k = 0; k < ns; ++k) { CK(hipEventCreateWithFlags(&eb[k], hipEventDisableTiming)); CK(hipEventCreateWithFlags(&eg[k], hipEventDisableTiming)); CK(hipEventCreateWithFlags(&ed[k], hipEventDisableTiming)); }
+                    hipEvent_t a0, a1; CK(hipEventCreate(&a0)); CK(hipEventCreate(&a1));
+                    std::vector<float> pv;
+                    for (int it = -5; it < iters; ++it) {
+                        CK(hipEventRecord(a0, s));
+                        if (mode >= 3) {   /* 3: every gate_up on s, every down on s2, one join a pass (the pass's packing bound); 4: the same hops, one stream */
+                            CK(hipEventRecord(eb[0], s)); CK(hipStreamWaitEvent(s2, eb[0], 0));
+                            for (size_t k = 0; k < ns; ++k) { calls[2 * k].launch(s); calls[2 * k + 1].launch(mode == 3 ? s2 : s); }
+                            CK(hipEventRecord(ed[0], s2)); CK(hipStreamWaitEvent(s, ed[0], 0));
+                        }
+                        for (size_t k = 0; k < ns && mode < 3; ++k) {
+                            CK(hipEventRecord(eb[k], s)); CK(hipStreamWaitEvent(s2, eb[k], 0));
+                            calls[2 * k].launch(s);
+                            if (mode == 0) { CK(hipEventRecord(eg[k], s)); CK(hipStreamWaitEvent(s2, eg[k], 0)); }
+                            if (mode == 2) { calls[2 * k + 1].launch(s); CK(hipEventRecord(eg[k], s)); CK(hipStreamWaitEvent(s2, eg[k], 0)); }
+                            else calls[2 * k + 1].launch(s2);
+                            CK(hipEventRecord(ed[k], s2)); CK(hipStreamWaitEvent(s, ed[k], 0));
+                        }
+                        CK(hipEventRecord(a1, s)); CK(hipEventSynchronize(a1));
+                        float ms = 0; CK(hipEventElapsedTime(&ms, a0, a1));
+                        if (it >= 0) pv.push_back(ms * 1000.f);
+                    }
+                    std::sort(pv.begin(), pv.end());
+                    std::printf("             ovl %s: pass %.1f us (p10 %.1f p90 %.1f)\n", mode == 0 ? "two streams, down after gate_up" : mode == 1 ? "two streams, NO dependency (fused-chain bound)" : mode == 2 ? "one stream + the same cross-stream hops (hop cost)" : mode == 3 ? "all gate_ups on s, all downs on s2, one join (packing bound)" : "one stream + mode 3's two hops",
+                                (double)pv[pv.size() / 2], (double)pv[pv.size() / 10], (double)pv[pv.size() * 9 / 10]);
+                    for (size_t k = 0; k < ns; ++k) { hipEventDestroy(eb[k]); hipEventDestroy(eg[k]); hipEventDestroy(ed[k]); }
+                    hipEventDestroy(a0); hipEventDestroy(a1);
+                }
+                CK(hipStreamDestroy(s2));
             }
             if (f.on != 0 && !same && !((f.h >= 1024 || f.on == -2 || f.on == -6 || f.on == -7 || f.on == -8) && g_rb) && f.on > -3) ++fails;
 #ifdef R4D_XM_TL
