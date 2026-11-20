@@ -855,6 +855,142 @@ TEST(cone_rule_control_layer_20_without_its_slack_fails) {
 }
 
 namespace {
+/* ------------------------------------------------------------------ tp8 loop P39: THE ONE CONE PASS (row model, WIP)
+ * The second-to-last chunk K-2 runs its layers below the cut (layer 20's all-row part included: every row's layer-20 input) and NO
+ * row at a cut layer; the last chunk K-1 carries K-2's cone rows from there: at each cut layer l it computes, as a second segment
+ * beside its own, exactly the rows K-2 runs today -- [e2 - rows(C_l, a2, n2), e2) -- with the store-before-attention order of a
+ * layer (every computed row's key first, then every output). `carry` 0 = today (cone_model's passes), 1 = P39, 2 = a control:
+ * K-2 deferred, nothing carried (must break). Only where K-2's end is no target (a target's window state must be whole at its
+ * chunk's end). `passes` counts the (layer, pass) pairs that run a cut-layer row: the per-pass fixed parts P39 saves. */
+std::string cone_model_p39(int64_t N, const std::vector<std::pair<int64_t, int64_t>>& chunks, const std::vector<int64_t>& tg, bool l20,
+                           int carry, int64_t* passes = nullptr, int64_t* row_layers = nullptr) {
+    std::vector<std::vector<uint8_t>> key((size_t)kNL, std::vector<uint8_t>((size_t)N, 0));
+    std::vector<uint8_t> in((size_t)N), out((size_t)N);
+    std::vector<int32_t> pre((size_t)N + 1);
+    std::vector<std::vector<uint8_t>> tap(3, std::vector<uint8_t>((size_t)N, 0));
+    const int cut0 = l20 ? kL20 : kFirst;
+    const size_t K = chunks.size();
+    auto ahead_of = [&](int64_t s0, int64_t e0) -> int64_t {
+        for (int64_t t : tg)
+            if (t > s0) return t < e0 ? -1 : t - e0;
+        return -1;
+    };
+    const bool defer = carry > 0 && K >= 2 && !std::binary_search(tg.begin(), tg.end(), chunks[K - 2].second);
+    if (passes) *passes = 0;
+    if (row_layers) *row_layers = 0;
+    for (size_t i = 0; i < K; ++i) {
+        const int64_t s = chunks[i].first, e = chunks[i].second, n = e - s;
+        const int64_t ah = ahead_of(s, e);
+        if (ah < 0) return "target list does not cover chunk " + std::to_string(s);
+        const bool dk2 = defer && i + 2 == K, ck1 = defer && i + 1 == K && carry == 1;
+        /* segments of this pass: {s, e, ahead, n}; the carried one first (K-2's rows sit before K-1's) */
+        struct Seg { int64_t s, e, ahead, n; bool carried; };
+        std::vector<Seg> sg;
+        if (ck1) sg.push_back({ chunks[K - 2].first, chunks[K - 2].second, ahead_of(chunks[K - 2].first, chunks[K - 2].second),
+                                chunks[K - 2].second - chunks[K - 2].first, true });
+        sg.push_back({ s, e, ah, n, false });
+        for (int64_t p = s; p < e; ++p) in[(size_t)p] = 1;   /* the embedding: right */
+        for (int l = 0; l < kNL; ++l) {
+            /* each segment's computed rows [a, e) at this layer; a carried segment only from the cut on; a deferred pass none */
+            std::vector<int64_t> a(sg.size());
+            bool any = false;
+            for (size_t k = 0; k < sg.size(); ++k) {
+                const Seg& g = sg[k];
+                if (g.carried && l < cut0) { a[k] = g.e; continue; }
+                a[k] = g.s;
+                if (l >= cut0) a[k] = (dk2 && !g.carried) ? g.e : g.e - ds41cone::rows(ds41cone::cone(kNL, kW, l), (int32_t)g.ahead, g.n);
+                if (l >= cut0 && a[k] < g.e) any = true;
+                if (row_layers && l >= cut0) *row_layers += g.e - a[k];
+            }
+            if (any && passes) ++*passes;
+            if (l == 20)   /* the latent / index keys: every row's layer-20 input (the pass's own rows) */
+                for (int64_t p = s; p < e; ++p)
+                    if (!in[(size_t)p]) return "layer-20 input wrong at " + std::to_string(p);
+            for (size_t k = 0; k < sg.size(); ++k) {
+                const Seg& g = sg[k];
+                if (g.carried && l < cut0) continue;
+                if (l >= 37)
+                    for (int64_t p = g.s; p < g.e; ++p) tap[(size_t)(l - 37)][(size_t)p] = a[k] < g.e && in[(size_t)p];
+                for (int64_t p = a[k]; p < g.e; ++p) key[(size_t)l][(size_t)p] = in[(size_t)p];   /* every key first */
+            }
+            for (size_t k = 0; k < sg.size(); ++k) {
+                const Seg& g = sg[k];
+                if (g.carried && l < cut0) continue;
+                const int64_t w0 = std::max<int64_t>(0, g.s - kW);
+                pre[(size_t)w0] = 0;
+                for (int64_t p = w0; p < g.e; ++p) pre[(size_t)p + 1] = pre[(size_t)p] + key[(size_t)l][(size_t)p];
+                for (int64_t p = g.s; p < g.e; ++p) {
+                    if (p < a[k]) { out[(size_t)p] = 0; continue; }
+                    const int64_t q0 = std::max<int64_t>(0, p - kW + 1);
+                    out[(size_t)p] = in[(size_t)p] && pre[(size_t)p + 1] - pre[(size_t)q0] == p + 1 - q0;
+                }
+                for (int64_t p = g.s; p < g.e; ++p) in[(size_t)p] = out[(size_t)p];
+            }
+            if (dk2 && l + 1 == cut0) break;   /* the deferred pass ends below the cut: its rows' inputs wait in `in` */
+        }
+        if (std::binary_search(tg.begin(), tg.end(), e))
+            for (int l = 0; l < kNL; ++l)
+                for (int64_t q = std::max<int64_t>(0, e - kW + 1); q < e; ++q)
+                    if (!key[(size_t)l][(size_t)q])
+                        return "target " + std::to_string(e) + ": layer " + std::to_string(l) + " key " + std::to_string(q) + " wrong";
+        if (e == N) {
+            if (!in[(size_t)N - 1]) return "the last row's output wrong";
+            for (int64_t p = std::max<int64_t>(0, N - kW - 1); p < N; ++p)
+                for (int k = 0; k < 3; ++k)
+                    if (!tap[(size_t)k][(size_t)p]) return "tap " + std::to_string(37 + k) + " wrong at " + std::to_string(p);
+        }
+    }
+    return "";
+}
+
+}  // namespace
+
+/* tp8 loop P39 (WIP): the one cone pass is exactly as right as today's two cone passes -- every target's window state whole, the
+ * last row's output and the DSpark taps right, every row's layer-20 input right -- with the SAME cut-layer row-layers and one cut-layer
+ * pass fewer for each cut layer K-2 ran; the control (K-2 deferred, nothing carried) breaks. Chunk plans: BEST's (the 16k / 64k / 128k
+ * cold prompts' interval tails 2,048 + 1,441 / 2,048 + 2,162 / 2,048 + 2,113 after 2,048 / 4,096-row bodies), design 2's targets (the
+ * end, K-th grid points), with PSK-L20 on and off. */
+TEST(p39_one_cone_pass_keeps_the_cone_rule_and_saves_passes) {
+    struct P { int64_t N; std::vector<std::pair<int64_t, int64_t>> c; };
+    auto tail2 = [](int64_t N, int64_t body, int64_t last) {   /* bodies of `body` rows from 2048, then 2048-row intervals, the last piece */
+        std::vector<std::pair<int64_t, int64_t>> c{ { 0, 2048 } };
+        int64_t s = 2048;
+        while (N - s > 2048 + last && N - s - body >= 2048 + last) { c.push_back({ s, s + body }); s += body; }
+        while (N - s > last) { c.push_back({ s, s + 2048 }); s += 2048; }
+        c.push_back({ s, N });
+        return c;
+    };
+    const std::vector<P> plans = { { 15777, tail2(15777, 2048, 1441) }, { 65650, tail2(65650, 4096, 2162) },
+                                   { 131137, tail2(131137, 4096, 2113) }, { 16000, chunked(16000, 2048, 4096) } };
+    int checked = 0;
+    for (const P& p : plans)
+        for (int K : { 1000, 4, 8 })
+            for (bool l20 : { true, false }) {
+                const auto tg = targets_k(p.c, p.N, K);
+                int64_t ps0 = 0, ps1 = 0, rl0 = 0, rl1 = 0;
+                const std::string r0 = cone_model_p39(p.N, p.c, tg, l20, 0, &ps0, &rl0);
+                const std::string r1 = cone_model_p39(p.N, p.c, tg, l20, 1, &ps1, &rl1);
+                const std::string r2 = cone_model_p39(p.N, p.c, tg, l20, 2);
+                const bool d = !std::binary_search(tg.begin(), tg.end(), p.c[p.c.size() - 2].second);
+                fprintf(stderr, "    N %lld (%zu chunks, last two %lld + %lld), targets K %d, l20 %d: today %s / P39 %s / control %s; cut-layer passes "
+                                "%lld -> %lld, row-layers %lld -> %lld\n", (long long)p.N, p.c.size(),
+                        (long long)(p.c[p.c.size() - 2].second - p.c[p.c.size() - 2].first),
+                        (long long)(p.c.back().second - p.c.back().first), K, (int)l20, r0.empty() ? "ok" : r0.c_str(),
+                        r1.empty() ? "ok" : r1.c_str(), !d ? "= today (K-2 ends on a target: no deferral)" : r2.empty() ? "ok (NO TEETH)" : "breaks (as it must)", (long long)ps0,
+                        (long long)ps1, (long long)rl0, (long long)rl1);
+                CHECK(r0.empty());
+                CHECK(r1.empty());
+                CHECK_EQ(rl1, rl0);                   /* the same rows at every cut layer, one pass instead of two */
+                if (d) {
+                    CHECK(!r2.empty());
+                    CHECK(ps1 < ps0);
+                }
+                ++checked;
+            }
+    CHECK(checked >= 24);
+}
+
+namespace {
 /* positions for entries of the given lengths, each at its own base (far apart: told apart) */
 std::vector<int32_t> pos_of(const std::vector<int64_t>& len, std::vector<int64_t>* starts = nullptr) {
     std::vector<int32_t> p;
