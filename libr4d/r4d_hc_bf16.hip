@@ -2962,6 +2962,243 @@ void r4dchain_hc_read_g16p_down(const unsigned short* __restrict__ h, const floa
     r4d_chain_done();
 }
 
+/* qfn-on-ds lever A'R (Qwen loop round 2, 20.11.2026; hc_readv bits 13-14): kernel A' in G16p's form (two W_down tiles a
+ * block, the inject tile alone) under bi_dec with GPB 16-row groups a block instead of one. The constant operands -- this
+ * lane's W_down chunks of the block's tiles with their group scales (the inject tile: both bf16 halves, kept in the second
+ * tile's registers, which that block does not use), the stream's norm weights -- load ONCE a block (today: once a (tile
+ * pair, stream, 16-row group), so a 128-row read loads W_down's 3.3 MB eight times); then the block walks its groups in
+ * order. Per group everything is hc_read_g16p_down_body<16, false>'s: the same grouped norm sums, the same nb8 rebuild of
+ * N, the same WMMA chunk order and group-scale folds, the same wave partials into the group's scratch slot (part / tctr at
+ * the group's index, as blockIdx.y today) and the same last-arriving-block finish. A row's bytes do not depend on which
+ * block walks its group, so every output byte is G16p's. Unchained only (the chain wait sits before one group's work). */
+__global__ __launch_bounds__(kThreads)
+void hc_read_g16p_down_gb_kernel(const unsigned short* __restrict__ h, const float* __restrict__ w,
+                                 const unsigned char* __restrict__ downv, long dld,
+                                 const unsigned short* __restrict__ injw,
+                                 unsigned short* __restrict__ dout, unsigned short* __restrict__ inj,
+                                 float* __restrict__ scaleout, float* __restrict__ part,
+                                 unsigned int* __restrict__ tctr, long lr, long hrow, long irow,
+                                 float eps, float wadd, int ntd, long rows, int gpb) {
+    constexpr int RG = 16, NTB = 2;
+    __shared__ float sW[kHcGN];
+    __shared__ float s_red[NTB][kWaves][16][16];
+    __shared__ float s_part[kWaves][RG];
+    __shared__ float s_scale[RG];
+    __shared__ unsigned s_last[NTB];
+    constexpr int  hc = 4;
+    constexpr long HN = hc * kHcGN;
+    constexpr long NG = HN / r4d_hc8::kDownGroup;
+    const int tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
+    const int pb = (int)blockIdx.x / hc, c = (int)blockIdx.x % hc;
+    const int npairs = ntd / NTB;
+    const bool itile = pb == npairs;
+    const int nt_here = itile ? 1 : NTB;
+    int tt[NTB];
+#pragma unroll
+    for (int u = 0; u < NTB; ++u) tt[u] = itile ? ntd : NTB * pb + u;
+    const long gy = (rows + RG - 1) / RG;
+    const long gbeg = (long)blockIdx.y * gpb;
+    const long gend = gbeg + gpb < gy ? gbeg + gpb : gy;
+    const int col = lane & 15, hh = lane >> 4;
+    const long kslice = (long)c * kHcGN + (long)wave * kHcGSlice;
+    const long kl = kslice + 16 * hh;
+
+    /* ---- constant operands, once a block (hc_read_g16p_down_body's loads; the inject tile's second half too) */
+    uint4 wc[NTB][kHcGChunks];
+    float wsc[NTB][3];
+#pragma unroll
+    for (int u = 0; u < NTB; ++u) wsc[u][0] = wsc[u][1] = wsc[u][2] = 0.0f;
+    const long g0 = kslice / r4d_hc8::kDownGroup;
+    if (!itile) {
+#pragma unroll
+        for (int u = 0; u < NTB; ++u) {
+            long k = (long)tt[u] * kHcGTile + col;
+            if (k >= lr) k = lr - 1;
+            const unsigned char* row = downv + k * dld;
+#pragma unroll
+            for (int j = 0; j < kHcGChunks; ++j) wc[u][j] = *(const uint4*)(row + kl + 32 * j);
+            const float* sr = (const float*)(row + HN);
+#pragma unroll
+            for (int i = 0; i < 3; ++i) wsc[u][i] = sr[g0 + i < NG ? g0 + i : NG - 1];
+        }
+    } else {
+        const unsigned short* row = injw + (long)(col < hc ? col : hc - 1) * HN;
+#pragma unroll
+        for (int half = 0; half < 2; ++half)
+#pragma unroll
+            for (int j = 0; j < kHcGChunks / 2; ++j) {
+                const long o = kl + 32 * (j + half * (kHcGChunks / 2));
+                wc[half][2 * j]     = *(const uint4*)(row + o);
+                wc[half][2 * j + 1] = *(const uint4*)(row + o + 8);
+            }
+    }
+#pragma unroll
+    for (int p = 0; p < kHcGPer; ++p) sW[tid + p * kThreads] = w[(long)c * kHcGN + tid + (long)p * kThreads];
+    const long e0 = kl - (long)c * kHcGN;
+    const float inv_hc = 1.0f / (float)hc;
+    const long pstride = (long)RG * kHcGTile;
+
+#pragma unroll 1
+    for (long g = gbeg; g < gend; ++g) {
+        /* every thread is past group g - 1 (its s_red / s_scale / s_last reads) before they are rewritten; the first
+         * group's barrier below also orders sW */
+        if (g > gbeg) __syncthreads();
+        /* W_down stays packed across the groups: the opaque touch keeps the compiler from hoisting the per-chunk
+         * widening out of the group loop (as B3R's). WIP 20.11.: 214 VGPRs + 56 spills (116 B scratch) with this touch,
+         * 256 + 32 with a touch at each chunk's use, 256 + 91 with none (G16p: 194, 0) -- NOT HANDED; restructure first */
+#pragma unroll
+        for (int u = 0; u < NTB; ++u)
+#pragma unroll
+            for (int j = 0; j < kHcGChunks; ++j)
+                asm volatile("" : "+v"(wc[u][j].x), "+v"(wc[u][j].y), "+v"(wc[u][j].z), "+v"(wc[u][j].w));
+        const long r0 = g * RG;
+        const int  rr = (int)(rows - r0 < RG ? rows - r0 : RG);
+        const unsigned short* const hg = h + r0 * hrow;
+        unsigned short* const dg = dout + r0 * lr;
+        unsigned short* const ig = inj ? inj + r0 * irow : nullptr;
+        float* const sg = scaleout ? scaleout + r0 * kHcMax : nullptr;
+        float* const pg = part + g * (ntd + 1) * hc * RG * kHcGTile;
+        unsigned int* const cg = tctr + g * (ntd + 1);
+
+        /* ---- the grouped norm: G16's (= form G's) sums */
+        for (int r = 0; r < RG; ++r) {
+            const unsigned short* hr = hg + (long)(r < rr ? r : rr - 1) * hrow + (long)c * kHcGN;
+            uint32_t hv[kHcGPer];
+#pragma unroll
+            for (int p = 0; p < kHcGPer; ++p) hv[p] = bfw(hr + tid + (long)p * kThreads);
+            float acc = 0.0f;
+#pragma unroll
+            for (int p = 0; p < kHcGPer; ++p) { const float v = bfw_f(hv[p]); acc += v * v; }
+            acc = wave_sum(acc);
+            if (lane == 0) s_part[wave][r] = acc;
+        }
+        __syncthreads();
+        if (tid < RG) {
+            float ss = 0.0f;
+            for (int k = 0; k < kWaves; ++k) ss += s_part[k][tid];
+            s_scale[tid] = __frsqrt_rn(ss / (float)kHcGN + eps);
+            if (pb == 0 && sg && tid < rr) sg[(long)tid * kHcMax + c] = s_scale[tid];
+        }
+        __syncthreads();
+
+        const int  rowl = col < rr ? col : rr - 1;
+        const float scl = s_scale[rowl];
+        const unsigned short* hrw = hg + (long)rowl * hrow + (long)c * kHcGN;
+        auto nb8 = [&](long e) -> uint4 {
+            const uint4 hq = *(const uint4*)(hrw + e);
+            const uint32_t hw[4] = { hq.x, hq.y, hq.z, hq.w };
+            uint32_t o[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const unsigned short n0 = f2bf(bfw_f(hw[q] & 0xffffu) * scl * (sW[e + 2 * q] + wadd));
+                const unsigned short n1 = f2bf(bfw_f(hw[q] >> 16) * scl * (sW[e + 2 * q + 1] + wadd));
+                o[q] = (uint32_t)n0 | ((uint32_t)n1 << 16);
+            }
+            return make_uint4(o[0], o[1], o[2], o[3]);
+        };
+        float P[NTB][8];
+#pragma unroll
+        for (int u = 0; u < NTB; ++u)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) P[u][e] = 0.0f;
+        if (!itile) {
+            v8f D[NTB];
+#pragma unroll
+            for (int u = 0; u < NTB; ++u) D[u] = (v8f){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            int gi = 0;
+#pragma unroll
+            for (int j = 0; j < kHcGChunks; ++j) {
+                const int gg = (int)((kslice + 32 * j) / r4d_hc8::kDownGroup - g0);
+                if (gg != gi) {
+#pragma unroll
+                    for (int u = 0; u < NTB; ++u)
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) { P[u][e] = fmaf(D[u][e], wsc[u][gi], P[u][e]); D[u][e] = 0.0f; }
+                    gi = gg;
+                }
+                const uint4 a0 = nb8(e0 + 32 * j);
+                const uint4 a1 = nb8(e0 + 32 * j + 8);
+                const v8bf A0 = hcg_v8bf(a0.x, a0.y, a0.z, a0.w), A1 = hcg_v8bf(a1.x, a1.y, a1.z, a1.w);
+#pragma unroll
+                for (int u = 0; u < NTB; ++u) {
+                    /* W_down stays packed across the groups: the opaque touch right before the chunk's use keeps the
+                     * compiler from widening it ahead (out of the group loop, or all chunks at once); the widening is
+                     * per group and chunk, as in G16p */
+                    D[u] = mma(A0, hcg_e4m3_v8bf(wc[u][j].x, wc[u][j].y), D[u]);
+                    D[u] = mma(A1, hcg_e4m3_v8bf(wc[u][j].z, wc[u][j].w), D[u]);
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < NTB; ++u)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) P[u][e] = fmaf(D[u][e], wsc[u][gi], P[u][e]);
+        } else {
+            v8f D = {};
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+#pragma unroll
+                for (int j = 0; j < kHcGChunks / 2; ++j) {
+                    const int jj = j + half * (kHcGChunks / 2);
+                    const uint4 a0 = nb8(e0 + 32 * jj);
+                    const uint4 a1 = nb8(e0 + 32 * jj + 8);
+                    const uint4 b0 = wc[half][2 * j], b1 = wc[half][2 * j + 1];
+                    D = mma(hcg_v8bf(a0.x, a0.y, a0.z, a0.w), hcg_v8bf(b0.x, b0.y, b0.z, b0.w), D);
+                    D = mma(hcg_v8bf(a1.x, a1.y, a1.z, a1.w), hcg_v8bf(b1.x, b1.y, b1.z, b1.w), D);
+                }
+            }
+#pragma unroll
+            for (int e = 0; e < 8; ++e) P[0][e] = D[e];
+        }
+
+        /* ---- per tile: the waves' partials in ascending wave order into the group's scratch, the tile's last block
+         * finishes */
+#pragma unroll
+        for (int u = 0; u < NTB; ++u)
+            if (u < nt_here) {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) s_red[u][wave][col][8 * hh + e] = P[u][e];
+            }
+        __syncthreads();
+        for (int u = 0; u < nt_here; ++u) {
+            float* const pt = pg + (long)tt[u] * hc * pstride;
+            if (tid < RG * kHcGTile) {
+                const int r = tid / kHcGTile, n = tid % kHcGTile;
+                float v = 0.0f;
+                for (int k = 0; k < kWaves; ++k) v += s_red[u][k][n][r];
+                pt[(long)c * pstride + r * kHcGTile + n] = v;
+            }
+        }
+        __threadfence();
+        __syncthreads();
+        if (tid == 0)
+            for (int u = 0; u < nt_here; ++u)
+                s_last[u] = __hip_atomic_fetch_add(&cg[tt[u]], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u == (unsigned)hc;
+        __syncthreads();
+        for (int u = 0; u < nt_here; ++u) {
+            if (!s_last[u]) continue;
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+            const float* const pt = pg + (long)tt[u] * hc * pstride;
+            if (tid < RG * kHcGTile) {
+                const int r = tid / kHcGTile, n = tid % kHcGTile;
+                const float* pp = pt + r * kHcGTile + n;
+                float acc = pp[0];
+                acc += pp[pstride];
+                acc += pp[2 * pstride];
+                acc += pp[3 * pstride];
+                if (r >= rr) {
+                } else if (!itile) {
+                    const long k = (long)tt[u] * kHcGTile + n;
+                    if (k < lr) dg[(long)r * lr + k] = f2bf(siluf_(acc * inv_hc));
+                } else if (n < hc && ig) {
+                    ig[(long)r * irow + n] = f2bf(2.0f * sigmoidf_(acc * inv_hc));
+                }
+            }
+            __syncthreads();
+            if (tid == 0) __hip_atomic_store(&cg[tt[u]], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+}
+
 template <int RG>
 __global__ __launch_bounds__(kThreads)
 void hc_read_g16_down_kernel(const unsigned short* __restrict__ h, const float* __restrict__ w,
@@ -4256,14 +4493,16 @@ static bool hc_write_vec(long rows) {
  * optional `ss` output, the read's optional `ss` input, both [rows][kHcMax] f32, used from kHcSsMinRows rows;
  * see hc_ss_on), bits 4-5 the codes stage's groups a wave (W2, hc_quant_rows_g_kernel: 0 one, 1 two, 2 four, 3 five);
  * bits 6-10 the bi_dec kernel-A' forms (G16, PF2 column split, G16p, scales once, G16q); bits 11-12 (qfn-on-ds lever B3R)
- * kernel B3 under bi_dec past 16 rows with 1 (0, today), 2 (1), 4 (2) or every (3) 16-row group a block (b3r_gpb).
+ * kernel B3 under bi_dec past 16 rows with 1 (0, today), 2 (1), 4 (2) or every (3) 16-row group a block (b3r_gpb); bits 13-14
+ * (qfn-on-ds lever A'R) kernel A' in G16p's form (bit 8) under bi_dec from 32 rows with 1 / 2 / 4 / every 16-row group a
+ * block the same way (apr_gpb).
  * -1 until the environment is read. */
 static std::atomic<int> g_hc_readv{-1};
 static int hc_readv() {
     int v = g_hc_readv.load(std::memory_order_relaxed);
     if (v < 0) {
         const char* e = std::getenv("RADIANCE_FN4_HC_READV");
-        const int on = (e && *e) ? (std::atoi(e) & 8191) : 0;
+        const int on = (e && *e) ? (std::atoi(e) & 32767) : 0;
         int want = -1;
         g_hc_readv.compare_exchange_strong(want, on, std::memory_order_relaxed);
         v = g_hc_readv.load(std::memory_order_relaxed);
@@ -4273,6 +4512,12 @@ static int hc_readv() {
 /* qfn-on-ds lever B3R: 16-row groups a block of kernel B3 under bi_dec at `rows` decode rows (hc_readv bits 11-12) */
 static int b3r_gpb(long rows) {
     const int code = (hc_readv() >> 11) & 3;
+    const long gy = (rows + 15) / 16;
+    return code == 0 ? 1 : code == 1 ? 2 : code == 2 ? 4 : (int)gy;
+}
+/* qfn-on-ds lever A'R: 16-row groups a block of kernel A' (G16p) under bi_dec at `rows` decode rows (hc_readv bits 13-14) */
+static int apr_gpb(long rows) {
+    const int code = (hc_readv() >> 13) & 3;
     const long gy = (rows + 15) / 16;
     return code == 0 ? 1 : code == 1 ? 2 : code == 2 ? 4 : (int)gy;
 }
@@ -4354,9 +4599,11 @@ static int hc_bi() {
  * [bd N] ..." to stderr at most every 2 s at an issue, and before any fn4 switch lands (rad_fn4_switch). */
 /* B3R (qfn-on-ds lever, hc_readv bits 11-12) counts kernel B3's grouped form beside the call's kernel-A' form, so a read
  * that takes it is counted twice (once A's form, once B3R). */
-enum { kFcPf2, kFcTiled, kFcFused, kFcS, kFcG16q, kFcG16pp, kFcG16p, kFcG16, kFcG, kFcRowA, kFcA2, kFcApre, kFcA, kFcB3R, kFcN };
+/* A'R (qfn-on-ds lever, hc_readv bits 13-14) is G16p with several 16-row groups a block: counted as its own form G16pR. */
+enum { kFcPf2, kFcTiled, kFcFused, kFcS, kFcG16q, kFcG16pp, kFcG16p, kFcG16, kFcG, kFcRowA, kFcA2, kFcApre, kFcA, kFcB3R, kFcG16pR,
+       kFcN };
 static const char* const kFcName[kFcN] = {"pf2", "tiled", "fused", "S", "G16q", "G16pp", "G16p", "G16", "G", "rowA",
-                                          "A2", "Apre", "A", "B3R"};
+                                          "A2", "Apre", "A", "B3R", "G16pR"};
 static std::atomic<unsigned long long> g_fc_calls[16][kFcN], g_fc_rows[16][kFcN], g_fc_bd[16][kFcN];
 static std::atomic<long> g_fc_max[16][kFcN];
 static std::atomic<long long> g_fc_last{0};
@@ -7813,6 +8060,17 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
                                (const unsigned short*)injw->data, dbuf, (unsigned short*)inj->data,
                                scale, hcg_part, hcg_ctr, (long)lr, (long)hrow, (long)irow, eps, wadd,
                                (int)hcg_nt, (long)rows);
+    } else if (hcg && g16 && (hc_readv() & 256) != 0 && (hcg_nt % 2) == 0 && rows >= 32 && !hcg_ch && apr_gpb(rows) > 1) {
+        /* qfn-on-ds lever A'R (hc_readv bits 13-14, with bit 8): G16p with GPB 16-row groups a block, W_down once a block */
+        const int gpb = apr_gpb(rows);
+        fc_add(kFcG16pR, (long)rows, bidec);
+        emit_rc = R4D_EMIT(s, &hc_read_g16p_down_gb_kernel,
+                           dim3((unsigned)((hcg_nt / 2 + 1) * hc), (unsigned)((hcg_gy + gpb - 1) / gpb)), dim3(kThreads), 0,
+                           (const unsigned short*)h->data, (const float*)w->data,
+                           (const unsigned char*)down->data, (long)dld,
+                           (const unsigned short*)injw->data, dbuf, (unsigned short*)inj->data,
+                           scale, hcg_part, hcg_ctr, (long)lr, (long)hrow, (long)irow, eps, wadd,
+                           (int)hcg_nt, (long)rows, gpb);
     } else if (hcg && g16 && (hc_readv() & 256) != 0 && (hcg_nt % 2) == 0 && rows >= 32) {
         /* fn4 hc_readv bit 8: G16 with two tiles a block (and the inject tile alone), from 32 rows (x19 / x21 one card:
          * 16 rows +4 % slower, 32 -6 %, 64 -7 %) */
@@ -7967,7 +8225,7 @@ extern "C" void r4d_hc_read_pin_decode(int form) { g_hc_decode_form = form; }
 extern "C" void r4d_hc_read_fuse_down(int on) { g_hc_fuse_down.store(on < 0 ? 0 : on, std::memory_order_relaxed); }
 extern "C" void r4d_hc_read_norm_wave(int on) { g_hc_norm_wave.store(on < 0 ? 0 : on, std::memory_order_relaxed); }
 extern "C" void r4d_hc_write_vec(int on) { g_hc_write_vec.store(on < 0 ? 0 : on, std::memory_order_relaxed); }
-extern "C" void r4d_hc_readv(int v) { g_hc_readv.store(v < 0 ? 0 : (v & 8191), std::memory_order_relaxed); }
+extern "C" void r4d_hc_readv(int v) { g_hc_readv.store(v < 0 ? 0 : (v & 32767), std::memory_order_relaxed); }
 /* Test hook (r4d_selftest, fn4): frees this device's mix-counter slots. hc_mix_ctr keeps four
  * streams a device and never frees a slot, so a test that makes a stream a case runs out after four
  * and every later case takes the unfused up product (and no decode form G / S) -- the stock and the
@@ -8001,7 +8259,7 @@ extern "C" int r4d_fn4_switch_fn(const char* name, int value) {
     if (!std::strcmp(name, "hc_normwave")) { g_hc_norm_wave.store(value < 0 ? 0 : value, std::memory_order_relaxed); return 1; }
     if (!std::strcmp(name, "hc_writevec")) { g_hc_write_vec.store(value < 0 ? 0 : value, std::memory_order_relaxed); return 1; }
     if (!std::strcmp(name, "hc_readv")) {
-        if (value < 0 || value > 8191) return -1;   /* bit 6: G16; 7: the PF2 column split; 8: G16 two tiles a block; 9: + scales once; 10: four tiles; 11-12: B3R */
+        if (value < 0 || value > 32767) return -1;   /* bit 6: G16; 7: the PF2 column split; 8: G16 two tiles a block; 9: + scales once; 10: four tiles; 11-12: B3R; 13-14: A'R */
         g_hc_readv.store(value, std::memory_order_relaxed);
         return 1;
     }

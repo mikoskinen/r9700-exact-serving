@@ -768,7 +768,9 @@
  *                   RADIANCE_FN4_HC_SS=1, which declares their buffer), 16 / 32 / 48 the codes stage at 2 / 4 / 5 groups a
  *                   wave (W2); 64 / 128 / 256 / 512 / 1024 the bi_dec kernel-A' forms (G16, PF2 column split, G16p, scales
  *                   once, G16q); 2048 / 4096 / 6144 (qfn-on-ds lever B3R, 20.11.2026) kernel B3 under bi_dec past 16 rows
- *                   with 2 / 4 / every 16-row group(s) a block, W_up loaded once a block (the same bytes); 0..8191
+ *                   with 2 / 4 / every 16-row group(s) a block, W_up loaded once a block (the same bytes); 8192 / 16384 / 24576
+ *                   (qfn-on-ds lever A'R, 20.11.2026, with 256) kernel A' (G16p) under bi_dec from 32 rows with 2 / 4 /
+ *                   every 16-row group(s) a block, W_down loaded once a block (the same bytes); 0..32767
  *   ar_lanethreads  libr4d (rad_fn4_switch): the prefill all-reduce lane's block    RADIANCE_FN4_AR_LANE_THREADS
  *                   width -- 0 the resolved tunable, 256 / 512 / 1024
  *   hc_upmix        libr4d (rad_fn4_switch): hc_read's up-mix tile                  RADIANCE_FN4_HC_UPMIX
