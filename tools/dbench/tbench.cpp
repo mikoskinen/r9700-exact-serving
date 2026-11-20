@@ -42,8 +42,8 @@ extern "C" void r4d_attn_dec_pin(int c);   /* the decode band's form 0-6 (-1: th
 void r4d_tsk_set(int v);                   /* lever TSK (round 15): the fn4 switch ds41_tsk's setter (2 = TSKC, round 22) */
 void r4d_tsk_bench_nomerge(int v);          /* round 22: ds41_tsk 1 without its merge launch (bench only: prices the merge) */
 int r4d_tsk_get();
-void r4d_tsk_bench_dedup(int v);
-void r4d_tdd_set(int v);                    /* round 38: lever TDD on / off (-1 = RADIANCE_DS41_TDD) */            /* round 38: TDD bound (WRONG bytes): TSK GA reads its sequence's first row's copy, the gather writes first rows */
+void r4d_tsk_bench_dedup(int v) __attribute__((weak));   /* round 38: TDD bound (WRONG bytes; bench branch only): TSK GA reads its sequence's first row's copy, the gather writes first rows */
+void r4d_tdd_set(int v);                    /* round 38: lever TDD on / off (-1 = the switch: ds41_tsk 3) */
 extern "C" long long r4d_tsk_declines();
 
 #define CK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) { std::fprintf(stderr, "%s:%d %s: %s\n", __FILE__, __LINE__, #x, hipGetErrorString(e_)); std::exit(2); } } while (0)
@@ -373,11 +373,13 @@ int main(int argc, char** argv) {
         timed("  TDD attn gathered alone (ORT)", attn_only);
         timed("  TDD gather alone", gather_only);
         r4d_tdd_set(0);
-        r4d_tsk_bench_dedup(1);
-        timed("TDD bound: gather + attn gathered (ORT)", served);
-        timed("  TDD bound attn gathered alone (ORT)", attn_only);
-        timed("  TDD bound gather alone", gather_only);
-        r4d_tsk_bench_dedup(0);
+        if (r4d_tsk_bench_dedup) {
+            r4d_tsk_bench_dedup(1);
+            timed("TDD bound: gather + attn gathered (ORT)", served);
+            timed("  TDD bound attn gathered alone (ORT)", attn_only);
+            timed("  TDD bound gather alone", gather_only);
+            r4d_tsk_bench_dedup(0);
+        }
         r4d_tsk_set(0);
     }
     for (int rep = 0; rep < 2 && !fast; ++rep) {
