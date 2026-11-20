@@ -22,6 +22,22 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <mutex>
+
+unsigned int* r4d_8a8_split_ctr(RadStream s, const void* out);   /* r4d_gemm_fp8a8.hip: a zeroed counter block per (stream, output) */
+/* Lever XKS (DRAFTER round 34, BENCH prototype): the part partials' buffer per (stream, output), 16 MiB, made once, never freed
+ * (a serving form takes the op's scratch instead). */
+static float* xks_part_buf(RadStream s, const void* out, size_t bytes) {
+    constexpr size_t kCap = 16u << 20;
+    if (bytes > kCap) return nullptr;
+    static std::mutex m;
+    static std::map<std::pair<RadStream, const void*>, void*> bufs;
+    std::lock_guard<std::mutex> lk(m);
+    void*& p = bufs[std::make_pair(s, out)];
+    if (!p && hipMalloc(&p, kCap) != hipSuccess) p = nullptr;
+    return (float*)p;
+}
 
 namespace {
 /* ================================================================== gg_wk_kernel (ds41-wmk, BENCH prototype 13.11.2026)
@@ -68,6 +84,12 @@ struct GgWkArgs {
     long long h_ld;
     int h_al;
     int fpp;                             /* PRO 1: lever FPP's prologue (GgWkFold pro 3; gg_fold_norm_rows) */
+    /* Lever XKS (DRAFTER track 20.11.2026 round 34, gg_wk3_kernel XS 1): the P parts across blocks (blockIdx.z = the part); each
+     * block's part partial to xp [P][M][xn] (f32), the column group's last arriver (xc[blockIdx.y]) folds them in part order */
+    float* xp;
+    unsigned* xc;
+    int xn, xo1;                         /* the partial row's width (N0 + N1), weight 1's column offset in it */
+    int xab;                             /* bench ablation (env R4D_XKS_AB=1): no fold -- every part block writes its partial to y (wrong bytes) */
 };
 
 /* Lever FPP (DRAFTER track 20.11.2026 round 33): fold a's norm prologue (PRO 1) with RB rows' loads in flight at once. The old loop
@@ -556,8 +578,13 @@ std::atomic<int> g_gg_wk_last{0};
  * PRO 1 / 2 (stage 2, r5): lever K1's folds a / e in the staging exactly as gg_wk_kernel's (the producer's bf16 octet of each staged
  * chunk, rmsnorm's row scales from a block prologue in mr_norm_scales' order; grid row 0 also stores h) -- the same bytes as the
  * producer's launch then the GEMM. */
-template <int T, int KP, int NM, int NT, typename OT, int PRO = 0, int DP = 1>   /* DP: as gg_wk_kernel's */
+/* XS 1 (lever XKS, DRAFTER round 34): KP 1, the block runs ONE part (blockIdx.z) of SW = SP slabs -- its acc / tot after the part's
+ * last slab is the part partial a KP 1 block would fold at that place, bit for bit (the same slabs, the same per-slab arithmetic from
+ * acc = 0) -- writes it to A.xp, and the column group's last arriving block folds the P partials ((p0 + p1) + ...) in f32 and rounds
+ * once: the part order's bytes, as every code. */
+template <int T, int KP, int NM, int NT, typename OT, int PRO = 0, int DP = 1, int XS = 0>   /* DP: as gg_wk_kernel's */
 __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) {
+    static_assert(!XS || (KP == 1 && PRO == 0), "gg_wk3_kernel XS: KP 1, no fold");
     using W = Wq<T>;
     using Pf = typename W::Pf;
     static_assert(W::TB == 0 && !W::PIPE || W::TB == 0, "gg_wk3_kernel: the table types are not built");
@@ -578,7 +605,7 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) {
     float* Xg = (float*)(void*)(gg_smem + XE * 2);
     float* Pp = (float*)(void*)gg_smem;           /* after the K loop: the later runs' part partials, over the staging */
     const int S = A.S, SW = A.SW, SP = A.SP, PPW = A.PPW;
-    const int sb = kp * SW;
+    const int sb = XS ? (int)blockIdx.z * SW : kp * SW;   /* XS: SW = SP, the block's part */
     const uint8_t* wb = A.w[mi];
     const int h = lane >> 4, c16 = lane & 15;
     const uint8_t* wr[NT];
@@ -593,7 +620,7 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) {
 #pragma unroll
     for (int i = 0; i < NX; ++i) {
         const int run = i / NM, row = (i % NM) * 16 + (tid >> 4), kc = (tid & 15) * 8;
-        xsrc[i] = A.x[mi] + (long long)min(r0 + row, r1 - 1) * A.x_ld[mi] + kc + (long long)run * SW * kWmS;
+        xsrc[i] = A.x[mi] + (long long)min(r0 + row, r1 - 1) * A.x_ld[mi] + kc + (long long)(XS ? (int)blockIdx.z : run) * SW * kWmS;
         xdo[i] = (run * BMr + row) * kWmXP + kc;
         xgo[i] = ((tid & 15) * 8 / (W::XG > 0 ? W::XG : 1)) * BM + run * BMr + row;
     }
@@ -944,6 +971,72 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) {
                 }
         }
     }
+    if constexpr (XS) {
+        /* the part partial out; the column group's last arriver folds the P partials in part order (mix_split FIN's handshake) */
+        const int col0 = mi ? A.xo1 : 0;
+        if (A.xab == 1) {   /* bench ablation: the split K loop alone, no partials / fold (outputs = some part's partial) */
+#pragma unroll
+            for (int mt = 0; mt < NM; ++mt)
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    const int n = n0 + (ns * NT + nt) * 16 + c16;
+                    if (n >= N) continue;
+#pragma unroll
+                    for (int q = 0; q < 8; ++q) {
+                        const int row = r0 + mt * 16 + 8 * h + q;
+                        if (row < r1) gg_put((OT*)A.y[mi] + (long long)row * A.y_ld[mi] + n, tot[mt][nt][q]);
+                    }
+                }
+            return;
+        }
+        float* xpp = A.xp + (long long)blockIdx.z * A.M * A.xn;
+#pragma unroll
+        for (int mt = 0; mt < NM; ++mt)
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                const int n = n0 + (ns * NT + nt) * 16 + c16;
+                if (n >= N) continue;
+#pragma unroll
+                for (int q = 0; q < 8; ++q) {
+                    const int row = r0 + mt * 16 + 8 * h + q;
+                    if (row < r1) xpp[(long long)row * A.xn + col0 + n] = tot[mt][nt][q];
+                }
+            }
+        __shared__ unsigned s_last;
+        __threadfence();   /* this block's partial, device-wide, before its arrival */
+        __syncthreads();
+        if (tid == 0) {
+            const unsigned old = __hip_atomic_fetch_add(&A.xc[blockIdx.y], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+            s_last = old + 1u == (unsigned)A.P ? 1u : 0u;
+            if (s_last) __hip_atomic_store(&A.xc[blockIdx.y], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        __syncthreads();
+        if (!s_last) return;
+        __threadfence();   /* every other block's partial: no stale line */
+#pragma unroll
+        for (int mt = 0; mt < NM; ++mt)
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                const int n = n0 + (ns * NT + nt) * 16 + c16;
+                if (n >= N) continue;
+#pragma unroll
+                for (int q = 0; q < 8; ++q) {
+                    const int row = r0 + mt * 16 + 8 * h + q;
+                    if (row >= r1) continue;
+                    const float* src = A.xp + (long long)row * A.xn + col0 + n;
+                    const long long ps = (long long)A.M * A.xn;
+                    float v[8];   /* P <= 8 (gg_wk_parts): every part's load in flight, then the part-order fold */
+#pragma unroll
+                    for (int p = 0; p < 8; ++p) v[p] = p < A.P ? src[p * ps] : 0.0f;
+                    float f = v[0];
+#pragma unroll
+                    for (int p = 1; p < 8; ++p)
+                        if (p < A.P) f = f + v[p];
+                    gg_put((OT*)A.y[mi] + (long long)row * A.y_ld[mi] + n, f);
+                }
+            }
+        return;
+    }
 #pragma unroll
     for (int mt = 0; mt < NM; ++mt)
 #pragma unroll
@@ -1025,7 +1118,18 @@ int gg_launch_wk_t(RadStream s, int code, int kp, bool f32out, int pro, const Gg
  * NT = 2 column tiles a wave at NM 2 where the partials fit 64 KiB (they reuse the staging), else 1 (NM 3; bit 22: always 1). */
 template <int T>
 static int gg_launch_wk3_t(RadStream s, int kp, int nmt, int nt, bool f32out, int pro, bool dp2, const GgWkArgs& A, dim3 grid,
-                           unsigned lds) {
+                           unsigned lds, bool xs = false) {
+    if (xs) {   /* lever XKS (round 34, bench pin bit 20): the parts across blocks, KP 1, bf16 out, no fold */
+        if (kp != 1 || f32out || pro) return R4D_WK_DECLINE;
+#define GG_WK3_XS(NMV, NTV)                                                                                             \
+        if (nmt == NMV && nt == NTV) {                                                                                  \
+            if (dp2) return R4D_EMIT(s, (gg_wk3_kernel<T, 1, NMV, NTV, uint16_t, 0, 2, 1>), grid, dim3(256), lds, A);   \
+            return R4D_EMIT(s, (gg_wk3_kernel<T, 1, NMV, NTV, uint16_t, 0, 1, 1>), grid, dim3(256), lds, A);            \
+        }
+        GG_WK3_XS(2, 1) GG_WK3_XS(2, 2) GG_WK3_XS(3, 1)
+#undef GG_WK3_XS
+        return R4D_WK_DECLINE;
+    }
     if (dp2 && !pro) {   /* bit 23: DP 2 (bench) at the (NM, NT) the launch picks: (2, 2), (3, 1), bit 22's (2, 1) */
 #define GG_WK3_X2(KPV, NMV, NTV)                                                                                         \
         if (kp == KPV && nmt == NMV && nt == NTV) {                                                                       \
@@ -1072,7 +1176,9 @@ static int gg_wk3_run(RadStream s, int code, int ty, bool f32out, int nm, const 
                const uint8_t* const* wd, long long w_ld, void* const* yd, const long long* y_ld, const long long* Nv, long long M,
                long long K, const GgWkFold* fo) {
     const int P = gg_wk_parts(K);
-    const int kp = (code & 16777216) || P < 2 ? 1 : P / 2;   /* bit 24: KP 1 (one run holds the running total; no LDS partials) */
+    const bool xks = (code & 1048576) != 0;   /* bit 20 (lever XKS, DRAFTER round 34, bench pin): the P parts across blocks at KP 1 */
+    if (xks && (fo || f32out || P < 2)) return R4D_WK_DECLINE;
+    const int kp = xks || (code & 16777216) || P < 2 ? 1 : P / 2;   /* bit 24: KP 1 (one run holds the running total; no LDS partials) */
     const int nmt = (int)((M + 15) / 16);
     /* tp8 loop D22: four row tiles (49..64 rows, code bit 25) only at KP 1 (KP > 1 at four tiles stages past 64 KiB) */
     if (nmt < 2 || nmt > ((code & 33554432) ? 4 : 3) || kp > 4 || (nmt == 4 && kp != 1)) return R4D_WK_DECLINE;
@@ -1117,11 +1223,21 @@ static int gg_wk3_run(RadStream s, int code, int ty, bool f32out, int nm, const 
     const int pro = fo ? (fo->pro == 3 ? 1 : fo->pro) : 0;
     const bool dp2 = (code & 8388608) != 0;
     int rc;
-    const dim3 grid(1u, (unsigned)gy);
+    dim3 grid(1u, (unsigned)gy);
+    if (xks) {   /* lever XKS: a block a (column group, part); partials [P][M][N0 + N1] f32; split_ctr's counters a column group */
+        A.SW = A.SP;
+        A.xn = (int)(Nv[0] + (nm > 1 ? Nv[1] : 0)); A.xo1 = (int)Nv[0];
+        static const int xab = [] { const char* e = std::getenv("R4D_XKS_AB"); return e ? std::atoi(e) : 0; }();
+        A.xab = xab;
+        A.xc = r4d_8a8_split_ctr(s, yd[0]);
+        A.xp = xks_part_buf(s, yd[0], (size_t)P * (size_t)M * (size_t)A.xn * 4u);
+        if (!A.xc || !A.xp || gy > 8192) return R4D_WK_DECLINE;
+        grid = dim3(1u, (unsigned)gy, (unsigned)P);
+    }
     switch (ty) {
-    case GG_Q8_0: rc = gg_launch_wk3_t<GG_Q8_0>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds); break;
-    case GG_Q6_K: rc = gg_launch_wk3_t<GG_Q6_K>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds); break;
-    default: rc = gg_launch_wk3_t<GG_Q5_K>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds); break;
+    case GG_Q8_0: rc = gg_launch_wk3_t<GG_Q8_0>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, xks); break;
+    case GG_Q6_K: rc = gg_launch_wk3_t<GG_Q6_K>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, xks); break;
+    default: rc = gg_launch_wk3_t<GG_Q5_K>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, xks); break;
     }
     if (rc != R4D_WK_DECLINE) {
         g_gg_wk_count.fetch_add(1, std::memory_order_relaxed);
