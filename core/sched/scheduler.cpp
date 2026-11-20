@@ -672,6 +672,8 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     psk_ahead_.reserve((size_t)cfg.max_seqs);
     psk_rows_.reserve((size_t)cfg.max_seqs);
     psk_flags_.reserve((size_t)cfg.max_seqs);
+    /* tp8 loop P39 (WIP): the one cone pass's plan flags (RADIANCE_PP_ONECONE=1; unset: none) */
+    if (const char* oc = std::getenv("RADIANCE_PP_ONECONE")) one_cone_ = !std::strcmp(oc, "1");
     for (auto& v : hit_blocks_) v.reserve(64);
     return RAD_OK;
 }
@@ -789,6 +791,7 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.running = false;
     s.lent_hold = false;   /* tp8 M56 (lanes): a recycled slot holds nothing back */
     s.srf_kv = false;      /* tp8 loop P44 */
+    s.p39_defer_end = -1;  /* tp8 loop P39 (WIP) */
     s.drafter_reset();
     /* A new request's text, so a new estimate. */
     s.adapt.depth = 0;
@@ -4078,6 +4081,10 @@ const RadBatch* Scheduler::step() {
     psk_flags_.clear();
     {
         bool planned = false;
+        /* tp8 loop P39 (WIP): a lone cold prompt's step -- one prefill entry, no decode row */
+        int64_t p39_npf = 0, p39_dec = 0;
+        for (const StepEntry& e : plan_.e) (e.is_prefill ? p39_npf : p39_dec) += e.is_prefill ? 1 : e.n_tokens;
+        const bool p39_lone = one_cone_ && p39_npf == 1 && p39_dec == 0;
         for (const StepEntry& e : plan_.e) {
             if (!e.is_prefill) { psk_dec_ += e.n_tokens; continue; }
             const SchedReq* sr = e.slot >= 0 && (size_t)e.slot < reqs_.size() ? reqs_[(size_t)e.slot].get() : nullptr;
@@ -4099,6 +4106,25 @@ const RadBatch* Scheduler::step() {
                 if (e.cr_replay && sr->req->cr_end >= end) {
                     a = (int32_t)(sr->req->cr_end - end);
                     fl = kPskFlagReplay;
+                }
+                /* tp8 loop P39 (WIP): DEFER on the second-to-last chunk (its end no target; the next chunk, as one process plans it from
+                 * there, ends at the prompt's end), CARRY on the last chunk starting at a deferred end */
+                if (p39_lone && !e.cr_replay && e.n_spec == 0) {
+                    SchedReq& sm = const_cast<SchedReq&>(*sr);
+                    Scheduler* hm = this;
+                    if (e.home >= 0 && lanes_)
+                        if (Scheduler* h = lanes_->lane(e.home)) hm = h;
+                    const int64_t target = sm.seq_len();
+                    if (e.produces_token) {
+                        if (sm.p39_defer_end == from) fl |= kPskFlagCarry;
+                        sm.p39_defer_end = -1;
+                    } else if (a > 0 && end < target) {
+                        const int64_t nx = hm->lane_alone_chunk(sm, *sm.req, target, end, nullptr);
+                        if (nx > 0 && end + nx == target) {
+                            fl |= kPskFlagDefer;
+                            sm.p39_defer_end = end;
+                        }
+                    }
                 }
                 planned = true;
             }

@@ -56,6 +56,8 @@ struct SchedReq {
     bool     noa_starved = false;
     /* A displacement step skipped this running prefill's chunk: it is not displaced again before it ran its next one. */
     bool     noa_displaced = false;
+    /* tp8 loop P39 (WIP): the end of this prompt's chunk planned DEFER (its last chunk, starting there, carries); -1 none */
+    int64_t  p39_defer_end = -1;
     /* tp8 loop P44 (fn4 sched_srf): the KV valve -- the last plan that chose this prompt to run alone could not hold its chunk in
      * the pool (it yielded / waited): until it plans a chunk again it chooses nobody, so the prompts sitting out for it may run
      * (they hold KV this one cannot take from another lane; a pipeline lane preempts only its own). */
@@ -466,6 +468,13 @@ public:
     /* The plan as above, with each prefill entry's flags (kPskFlagReplay: a cone-replay chunk -- every layer cut to the
      * replay end's cone, no global-KV store). */
     static constexpr int32_t kPskFlagReplay = 1;
+    /* tp8 loop P39 (WIP, RADIANCE_PP_ONECONE=1; set_one_cone): the one cone pass -- a lone cold prompt's second-to-last chunk (its end no
+     * PSK target, the next chunk the prompt's last on the one-process grid) runs no cut-layer row (DEFER), and the last chunk carries
+     * its cone rows from the cut (CARRY). The plugin decides the carried rows (psk_rows(C_cut, ahead, n) of the deferred chunk) and keeps
+     * their cut-layer inputs; without a plugin that serves it the bits change nothing (rad_psk_plan2 reads bit 0 only). */
+    static constexpr int32_t kPskFlagDefer = 2;
+    static constexpr int32_t kPskFlagCarry = 4;
+    void     set_one_cone(bool on) { std::lock_guard<std::mutex> lk(mu_); one_cone_ = on; }
     bool     psk_plan(int step, std::vector<int32_t>* ahead, std::vector<int32_t>* rows, int64_t* dec_tok,
                       std::vector<int32_t>* flags) const;
     /* Lever PSK-CR's resume for a hit (pure, for tests and admission): the deepest periodic checkpoint position
@@ -826,6 +835,7 @@ private:
      * plans, true only for a prefill alone in its step, and read by plan_chunk. True outside a
      * step, so plan_chunk called directly answers for a span. */
     bool          span_now_ = true;
+    bool          one_cone_ = false;   /* tp8 loop P39 (WIP): RADIANCE_PP_ONECONE=1 at init, set_one_cone */
     /* tp8 loop P44 (fn4 sched_srf, upstream 67cf57b8; read at every step planned): the switch in force; whether the rule acts in
      * this step's plan; this scheduler's running request planned alone (-1: none here); whether the chosen prompt is another
      * lane's (sched_srf 2: every prompt of this lane sits out); the chosen's rows left to plan and its id (a lane under sched_srf 2

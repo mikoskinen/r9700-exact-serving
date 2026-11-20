@@ -16341,3 +16341,62 @@ TEST(srf_2_two_cold_prompts_beside_a_short_window_pool) {
         }
     }
 }
+
+/* tp8 loop P39 step 1 (WIP, RADIANCE_PP_ONECONE / set_one_cone): a lone cold prompt at the DS line's geometry (interval 2048, MNBT 4160,
+ * span 2, PSK targets with no grid anchor in reach, lever G's fine tail 256 inside the last chunk by lever TI -- BEST's sched_tail_grid
+ * 256 / sched_tail_inner 1)
+ * gets DEFER on exactly its second-to-last chunk and CARRY on its last; the chunks, the snapshots and every `ahead` are the ones without
+ * the switch; off: no bit. Without TI the tail snapshot is the last chunk's start (a target): no DEFER. */
+TEST(p39_one_cone_flags_mark_a_cold_prompts_last_two_chunks) {
+    for (int64_t N : { 15777, 40000, 63000 })   /* (prompt ids 1000 + i stay in the fixture's vocabulary) */
+    for (bool ti : { true, false }) {
+        std::vector<CrStep> st[2];
+        std::vector<int64_t> snaps[2];
+        for (int on : { 0, 1 }) {
+            TgSwitch g(256);
+            TiSwitch t(ti ? 1 : 0);
+            Fixture f;
+            f.build(/*blocks=*/16384, /*states=*/64, /*max_tok=*/4160, /*max_ctx=*/140000, /*windowed=*/true, /*linear=*/true);
+            f.cfg.checkpoint_interval = 2048;
+            f.cfg.prefill_span = 2;
+            f.cfg.prefix_exact = true;
+            f.pc.groups = { 0 };
+            f.kv.snap = { 3 };
+            CHECK_OK(f.start());
+            f.sch.set_span_min(16384);
+            f.sch.set_psk_mode(4);
+            f.sch.set_psk_k(1000);   /* no grid anchor in reach: the targets are the fine tail and the end (BEST's 16k: K-2's ahead 1,280) */
+            if (ti) f.sch.set_tail_inner_capable(true);
+            f.sch.set_one_cone(on != 0);
+            const uint64_t id = f.submit((int)N, 1);
+            st[on] = cr_run(f, id, 256);
+            snaps[on] = f.pc.committed;
+        }
+        REQUIRE(st[0].size() >= 3);
+        REQUIRE_EQ(st[0].size(), st[1].size());
+        int defer = 0, carry = 0, other = 0;
+        for (size_t k = 0; k < st[1].size(); ++k) {
+            CHECK_EQ(st[1][k].ctx, st[0][k].ctx);
+            CHECK_EQ(st[1][k].n, st[0][k].n);
+            CHECK_EQ(st[1][k].ahead, st[0][k].ahead);
+            CHECK(st[0][k].flag <= 0);
+            const int fl = st[1][k].flag < 0 ? 0 : st[1][k].flag;
+            if (fl & Scheduler::kPskFlagDefer) { ++defer; CHECK_EQ(k + 2, st[1].size()); }
+            if (fl & Scheduler::kPskFlagCarry) { ++carry; CHECK_EQ(k + 1, st[1].size()); }
+            other += (fl & ~(Scheduler::kPskFlagDefer | Scheduler::kPskFlagCarry)) != 0;
+        }
+        CHECK(snaps[1] == snaps[0]);
+        CHECK_EQ(other, 0);
+        const size_t K = st[1].size();
+        fprintf(stderr, "    N %lld, TI %d: %zu chunks, last two [%lld, +%lld) ahead %lld / [%lld, +%lld) ahead %lld; DEFER %d, CARRY %d\n",
+                (long long)N, (int)ti, K, (long long)st[1][K - 2].ctx, (long long)st[1][K - 2].n, (long long)st[1][K - 2].ahead,
+                (long long)st[1][K - 1].ctx, (long long)st[1][K - 1].n, (long long)st[1][K - 1].ahead, defer, carry);
+        if (st[1][K - 2].ahead > 0) {   /* the second-to-last chunk's end is no target */
+            CHECK_EQ(defer, 1);
+            CHECK_EQ(carry, 1);
+        } else {
+            CHECK_EQ(defer, 0);
+            CHECK_EQ(carry, 0);
+        }
+    }
+}
