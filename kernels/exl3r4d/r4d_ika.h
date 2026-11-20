@@ -21,7 +21,13 @@
 struct R4dIkaRel {
     __device__ __forceinline__ ~R4dIkaRel() { __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent"); }
 };
+#if R4D_IKA == 2
+/* form 2: the entry's invalidate at workgroup scope (global_inv scope:SCOPE_SE in WGP mode: the CU's L0 only, ~0 a wave vs SCOPE_DEV's
+ * +0.26 us at 64 x 256 threads, r50d); stale-read safety of this form is MEASURED (cohbench3 m2 arms: 0 stale), not the compiler's agent rule */
+#define R4D_IKA_ENTRY() __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup"); const R4dIkaRel r4d_ika_rel_ {}; (void)r4d_ika_rel_
+#else
 #define R4D_IKA_ENTRY() __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent"); const R4dIkaRel r4d_ika_rel_ {}; (void)r4d_ika_rel_
+#endif
 #else
 #define R4D_IKA_ENTRY() do {} while (0)
 #endif
