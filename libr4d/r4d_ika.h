@@ -21,7 +21,10 @@
 struct R4dIkaRel {
     __device__ __forceinline__ ~R4dIkaRel() { __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent"); }
 };
-#define R4D_IKA_ENTRY() __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent"); const R4dIkaRel r4d_ika_rel_ {}; (void)r4d_ika_rel_
+// Round 51: the entry also leaves a MARKER in the kernel's machine code, `s_mov_b32 sN, 0x494b4121` ("IKA!", one SALU op a wave):
+// the engine takes a kernel as IKA only when its own code holds it (core/device/aql.cpp ika_marked), never from the name alone.
+__device__ __forceinline__ void r4d_ika_mark() { unsigned r4d_ika_m_; asm volatile("s_mov_b32 %0, 0x494b4121" : "=s"(r4d_ika_m_)); }
+#define R4D_IKA_ENTRY() __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent"); r4d_ika_mark(); const R4dIkaRel r4d_ika_rel_ {}; (void)r4d_ika_rel_
 #else
 #define R4D_IKA_ENTRY() do {} while (0)
 #endif

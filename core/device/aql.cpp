@@ -540,7 +540,8 @@ struct ResolveClock {
  * since the last one (the plain rule's set; Ctx::haz_mark). cohbench3 (drafter/kit/mes): 0 stale elements in 300 trials
  * x 3 sizes with the kernel's own acquire and the packets' acquire + release none, vs 1.2 M - 1.9 G with none and no
  * kernel acquire. RADIANCE_AQL_IKA=1 at start: a kernel is IKA when the shared object holding its code exports
- * `const char* const* r4d_ika_kernels(int* n)` naming it (an identifier, matched as the mangled name's <length><name>). */
+ * `const char* const* r4d_ika_kernels(int* n)` naming it (an identifier = the function's own <source-name> in the mangled
+ * name, ika_func_ident) AND its machine code in the card's code object holds R4D_IKA_ENTRY()'s marker (ika_marked). */
 bool ika_on() {
     static const bool on = [] {
         const char* e = std::getenv("RADIANCE_AQL_IKA");
@@ -552,8 +553,55 @@ bool ika_on() {
     return on;
 }
 
-bool ika_kernel(const Module* m, const std::string& name) {
+/* The function's own identifier in an Itanium-mangled name: the last <source-name> of a nested name before its template
+ * arguments or its end ("_ZN12_GLOBAL__N_112gg_wk_kernelILi0E...E..." -> "gg_wk_kernel", "_ZN13r4d_moegather12_GLOBAL__N_1
+ * 13gather_kernelI..." -> "gather_kernel"), or the one <source-name> of "_Z[L]<len><name>...". Round 51: round 50 matched the
+ * first "<len><name>" not preceded by a digit, which an anonymous namespace ("_GLOBAL__N_1" + "12gg_wk_kernel") always is,
+ * so no libr4d kernel of an anonymous namespace (gg_wk, gg_pf, mix_split, the routers, ...) was ever taken as IKA. Empty
+ * for anything else (a substitution, an operator name): such a kernel is not IKA. */
+std::string ika_func_ident(const std::string& m) {
+    if (m.size() < 3 || m[0] != '_' || m[1] != 'Z') return m;   /* an extern "C" kernel: its symbol is its name */
+    size_t p = 2;
+    const bool nested = m[p] == 'N';
+    if (nested) {
+        ++p;
+        while (p < m.size() && std::strchr("rVKRO", m[p])) ++p;
+    } else if (p < m.size() && m[p] == 'L') {
+        ++p;
+    }
+    std::string last;
+    while (p < m.size() && std::isdigit((unsigned char)m[p])) {
+        size_t q = p, n = 0;
+        while (q < m.size() && std::isdigit((unsigned char)m[q])) n = n * 10 + (size_t)(m[q++] - '0');
+        if (n == 0 || q + n > m.size()) return {};
+        last = m.substr(q, n);
+        p = q + n;
+        if (!nested || p >= m.size() || m[p] == 'I' || m[p] == 'E') return last;
+    }
+    return {};
+}
+
+/* R4D_IKA_ENTRY()'s marker (libr4d r4d_ika.h, round 51): `s_mov_b32 sN, 0x494b4121` = SOP1 0xBE8n00FF + the literal. A
+ * kernel is IKA only when its own machine code holds it, so a kernel the list names by identifier but that lacks the entry
+ * (a same-named kernel of another unit of the same library) never plays without its fences. */
+bool ika_marked(const ModuleImage* im, const std::string& name) {
+    if (!im || !im->co) return false;
+    const unsigned char* at = nullptr;
+    size_t len = 0;
+    if (!code_object_func_code(im->co, im->size, name, &at, &len)) return false;
+    for (size_t o = 0; o + 8 <= len; o += 4) {
+        uint32_t w0 = 0, w1 = 0;
+        std::memcpy(&w0, at + o, 4);
+        std::memcpy(&w1, at + o + 4, 4);
+        if ((w0 & 0xFF80FFFFu) == 0xBE8000FFu && w1 == 0x494B4121u) return true;
+    }
+    return false;
+}
+
+bool ika_kernel(const Module* m, const ModuleImage* im, const std::string& name) {
     if (!ika_on() || !m || !m->bundle) return false;
+    const std::string ident = ika_func_ident(name);
+    if (ident.empty()) return false;
     Dl_info di{};
     if (!dladdr(m->bundle, &di) || !di.dli_fbase) return false;
     void* h = di.dli_fname ? dlopen(di.dli_fname, RTLD_LAZY | RTLD_NOLOAD) : nullptr;
@@ -566,15 +614,10 @@ bool ika_kernel(const Module* m, const std::string& name) {
     if (!fn || !dladdr(reinterpret_cast<void*>(fn), &fi) || fi.dli_fbase != di.dli_fbase) return false;
     int n = 0;
     const char* const* v = fn(&n);
-    for (int i = 0; v && i < n; ++i) {
-        if (!v[i] || !*v[i]) continue;
-        const std::string key = std::to_string(std::strlen(v[i])) + v[i];
-        const size_t at = name.find(key);
-        /* <length><name> starts the identifier: the character before it is not a digit */
-        if (at != std::string::npos && (at == 0 || !std::isdigit((unsigned char)name[at - 1]))) return true;
-        if (name == v[i]) return true;   /* an extern "C" kernel: its symbol is its name */
-    }
-    return false;
+    bool listed = false;
+    for (int i = 0; v && i < n && !listed; ++i)
+        if (v[i] && *v[i] && ident == v[i]) listed = true;
+    return listed && ika_marked(im, name);
 }
 
 KernelRec* resolve(Func* fn, int ord) {
@@ -615,7 +658,7 @@ KernelRec* resolve(Func* fn, int ord) {
     auto k = std::make_unique<KernelRec>();
     k->name = fn->name;
     k->chained = k->name.find("r4dchain") != std::string::npos;
-    k->ika = ika_kernel(m, k->name);
+    k->ika = ika_kernel(m, im, k->name);
     hsa_executable_symbol_get_info(s, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_OBJECT, &k->object);
     hsa_executable_symbol_get_info(s, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_KERNARG_SEGMENT_SIZE,
                                    &k->kernarg_size);

@@ -61,6 +61,12 @@ bool bundle_code_object(const void* bundle, const std::vector<std::string>& isas
 bool code_object_kernels(const void* elf, size_t size, std::vector<KernelMeta>* out,
                          std::string* why);
 
+/* Lever IKA (DRAFTER round 51): the machine code of the function `name` (a kernel's symbol without ".kd") in an AMDGPU
+ * code object, from its symbol table: the bytes at *at, *len of them. False when the object has no such function with
+ * a size inside its section. */
+bool code_object_func_code(const void* elf, size_t size, const std::string& name, const unsigned char** at,
+                           size_t* len);
+
 /* ------------------------------------------------------------------ fence policy
  *
  * Extra fence scope for the next dispatch on this thread, beyond the agent scope every kernel

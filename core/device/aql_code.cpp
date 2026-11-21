@@ -320,5 +320,63 @@ bool code_object_kernels(const void* elf, size_t size, std::vector<KernelMeta>* 
     return false;
 }
 
+/* ------------------------------------------------------------------ a function's code (lever IKA, DRAFTER round 51) */
+
+bool code_object_func_code(const void* elf, size_t size, const std::string& name, const unsigned char** at,
+                           size_t* len) {
+    *at = nullptr;
+    *len = 0;
+    const unsigned char* b = static_cast<const unsigned char*>(elf);
+    if (size < 64 || std::memcmp(b, "\x7f" "ELF", 4) != 0 || b[4] != 2 /* ELFCLASS64 */) return false;
+    uint64_t shoff = 0;
+    uint16_t shentsize = 0, shnum = 0;
+    std::memcpy(&shoff, b + 40, 8);
+    std::memcpy(&shentsize, b + 58, 2);
+    std::memcpy(&shnum, b + 60, 2);
+    if (shentsize < 64 || shnum == 0 || shoff > size || (uint64_t)shentsize * shnum > size - shoff) return false;
+    auto sh = [&](uint32_t i) { return b + shoff + (uint64_t)i * shentsize; };
+    for (uint16_t s = 0; s < shnum; ++s) {
+        uint32_t type = 0, link = 0;
+        uint64_t off = 0, ssz = 0, entsz = 0;
+        std::memcpy(&type, sh(s) + 4, 4);
+        if (type != 2 /* SHT_SYMTAB */) continue;
+        std::memcpy(&off, sh(s) + 24, 8);
+        std::memcpy(&ssz, sh(s) + 32, 8);
+        std::memcpy(&link, sh(s) + 40, 4);
+        std::memcpy(&entsz, sh(s) + 56, 8);
+        if (entsz < 24 || off > size || ssz > size - off || link >= shnum) return false;
+        uint64_t stroff = 0, strsz = 0;
+        std::memcpy(&stroff, sh(link) + 24, 8);
+        std::memcpy(&strsz, sh(link) + 32, 8);
+        if (stroff > size || strsz > size - stroff) return false;
+        for (uint64_t e = 0; e + entsz <= ssz; e += entsz) {
+            const unsigned char* y = b + off + e;
+            uint32_t nm = 0;
+            uint16_t shndx = 0;
+            uint64_t val = 0, fsz = 0;
+            std::memcpy(&nm, y, 4);
+            std::memcpy(&shndx, y + 6, 2);
+            std::memcpy(&val, y + 8, 8);
+            std::memcpy(&fsz, y + 16, 8);
+            if ((y[4] & 0xf) != 2 /* STT_FUNC */ || nm >= strsz || shndx == 0 || shndx >= shnum) continue;
+            const char* sn = reinterpret_cast<const char*>(b + stroff + nm);
+            const size_t room = (size_t)(strsz - nm);
+            if (strnlen(sn, room) != name.size() || std::memcmp(sn, name.data(), name.size()) != 0) continue;
+            uint64_t saddr = 0, soff = 0, secsz = 0;
+            std::memcpy(&saddr, sh(shndx) + 16, 8);
+            std::memcpy(&soff, sh(shndx) + 24, 8);
+            std::memcpy(&secsz, sh(shndx) + 32, 8);
+            if (fsz == 0 || val < saddr || val - saddr > secsz || fsz > secsz - (val - saddr)) return false;
+            const uint64_t fo = soff + (val - saddr);
+            if (fo > size || fsz > size - fo) return false;
+            *at = b + fo;
+            *len = (size_t)fsz;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
 }  // namespace aql
 }  // namespace rad
