@@ -48,7 +48,55 @@ struct R4dIkaRel {
 #ifndef R4D_CIK_FORM
 #define R4D_CIK_FORM 1
 #endif
-#if R4D_CIK_FORM == 6
+#if R4D_CIK_FORM == 7
+/* Form 7 (round 66): a CODEGEN-NEUTRAL wait WITH the scalar-cache invalidate. Lane 0 of the block polls the counter by a raw
+ * buffer load at device scope (a read-only intrinsic: a MemoryUse, never a clobber); the loop is kept by a sched_barrier in its
+ * body (a side effect, so not a deletable finite loop; the uniform-load analysis ignores sched_barrier as it does fences and
+ * s_barrier). Behind the loop the same wave empties the scalar data cache by a NON-volatile asm with an SGPR output and the last
+ * polled word as input: no memory clobber (readnone to the IR, so no MemoryDef), ordered after the loop by that input, kept by a
+ * never-taken use of its output, waited (s_wait_kmcnt) before the block barrier, so every wave of the block reads after it. */
+__device__ __forceinline__ unsigned long long r4d_cik_peek(unsigned long long* ctr, unsigned k) {
+    const __amdgpu_buffer_rsrc_t rs = __builtin_amdgcn_make_buffer_rsrc((void*)ctr, (short)0, 8, 0x31004000);
+    const auto v = __builtin_amdgcn_raw_buffer_load_b64(rs, 0, (int)(k >> 31), 0x10 /* SCOPE_DEV */);
+    return (unsigned long long)v[0] | ((unsigned long long)v[1] << 32);
+}
+__device__ __forceinline__ void r4d_cik_wait() {
+    const R4dChainRec* r = r4d_chain_rec();
+    const unsigned long long target = r ? r->target : 0ull;
+    if (target != 0) {
+        if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
+            unsigned long long* ctr = r->ctr;
+            unsigned long long v;
+            unsigned k = 0;
+#if defined(R4D_CIK_DBG) && R4D_CIK_DBG == 7   /* bisect: no sched_barrier (the loop may be deleted) */
+            while ((v = r4d_cik_peek(ctr, k)) < target) ++k;
+#else
+            while ((v = r4d_cik_peek(ctr, k)) < target) { ++k; __builtin_amdgcn_sched_barrier(0); }
+#endif
+#if !(defined(R4D_CIK_DBG) && R4D_CIK_DBG == 8)   /* bisect 8: no invalidate */
+            unsigned z;
+            asm("s_dcache_inv\n\ts_wait_kmcnt 0x0\n\ts_mov_b32 %0, 0" : "=s"(z) : "s"((unsigned)v));
+#if defined(R4D_CIK_DBG) && R4D_CIK_DBG == 9   /* bisect 9: the output used by a trap (llvm.trap: a MemoryDef) */
+            if (z) __builtin_trap();
+#else
+            if (z) __builtin_amdgcn_sched_barrier(0);   /* keeps the asm: a branch on its output; ignored by the uniform-load analysis */
+#endif
+#else
+            (void)v;
+#endif
+        }
+        __syncthreads();
+    }
+}
+struct R4dIkaChainRel {
+    __device__ __forceinline__ ~R4dIkaChainRel() {
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        const R4dChainRec* r = r4d_chain_rec();
+        if (r) __hip_atomic_fetch_add(r->ctr, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+};
+#define R4D_CIK_WAIT() r4d_cik_wait()
+#elif R4D_CIK_FORM == 6
 static __device__ unsigned long long r4d_cik_sink;
 /* The poll: a raw buffer load at device scope (L2, where the agent-scope adds land) -- a read-only intrinsic, not a clobber; its
  * soffset (k >> 31) of the unsigned poll count is 0 for 2^31 polls but not provably so (unbounded trip count), so the load is not
