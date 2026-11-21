@@ -117,6 +117,10 @@ void waitk_set_for_test(int mode);
  * (0 in a build without the AQL backend). */
 int waitk_mode_now();
 
+/* Lever IKA (DRAFTER round 51): RADIANCE_AQL_IKA=1 -- the blit launchers then pick the self-acquiring copy / fill forms for
+ * device-local work (aql_blit.hip), so a recorded copy can play without its packet fences as libr4d's IKA kernels do. */
+bool blit_ika();
+
 }  // namespace aql
 }  // namespace rad
 
@@ -137,4 +141,7 @@ int rad_aql_blit_wait(const void* value, void* stream);
 /* rad_memcpy_ranges_async's kernel: `prefix` a multiple of 16, both bases 16-byte aligned. */
 int rad_aql_blit_ranges(void* dst, const void* src, uint64_t prefix, const RadCopyRange* ranges,
                         int n, void* stream);
+/* Lever IKA (round 51): the self-acquiring forms above, by identifier (core/device/aql.cpp ika_kernel reads it for core's own
+ * fat binary; each also carries R4D_IKA_ENTRY()'s marker). */
+const char* const* rad_aql_blit_ika_kernels(int* n);
 }
