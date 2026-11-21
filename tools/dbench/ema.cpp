@@ -9,6 +9,8 @@
  * mask row (bf16 patterns drawn from every exponent, NaN payloads included). The all-reduce between the two gathers is the
  * identity on one card (its per-element fold is the same at S + 1 rows as at T: r4d_ar_entry.hip). Checks: EMA's h0 ==
  * today's h0 byte for byte at every (S, blk); times: back-to-back on one stream, event-timed, p50 of 7 x ITERS.
+ * Round 71 (lever DPR-E): + ema_x = one more gather xa -> x' [T, D] contiguous by the same plane; x' == x (today's d.x after
+ * the all-reduce, the rows the strips copy) byte for byte, and its time (EMA + ema_x vs EMA).
  * Usage: ema LIBR4D [ITERS]. */
 #include <hip/hip_runtime.h>
 #include <dlfcn.h>
@@ -57,13 +59,15 @@ int main(int argc, char** argv) {
         ia[0] = 1;
         for (int s = 0; s + 1 < Q; ++s) ia[1 + s] = s * blk < Q ? s * blk : 0;
         for (int r = 0; r < Q; ++r) ie[r] = r % blk ? 0 : 1 + r / blk;
-        void *dx, *dxa, *dh0, *dh1, *dia, *die;
+        void *dx, *dxa, *dh0, *dh1, *dia, *die, *dxe;
         hc(hipMalloc(&dx, (size_t)T * D * 2), "x");
         hc(hipMalloc(&dxa, (size_t)(S + 1) * D * 2), "xa");
         hc(hipMalloc(&dh0, (size_t)T * HC * D * 2), "h0");
         hc(hipMalloc(&dh1, (size_t)T * HC * D * 2), "h1");
         hc(hipMalloc(&dia, (size_t)Q * 4), "ia");
         hc(hipMalloc(&die, (size_t)Q * 4), "ie");
+        hc(hipMalloc(&dxe, (size_t)T * D * 2), "xe");
+        hc(hipMemset(dxe, 0xC3, (size_t)T * D * 2), "xe set");
         hc(hipMemcpy(dx, x.data(), x.size() * 2, hipMemcpyHostToDevice), "x up");
         hc(hipMemcpy(dia, ia.data(), ia.size() * 4, hipMemcpyHostToDevice), "ia up");
         hc(hipMemcpy(die, ie.data(), ie.size() * 4, hipMemcpyHostToDevice), "ie up");
@@ -83,9 +87,20 @@ int main(int argc, char** argv) {
                 if (gather((long)(uintptr_t)dxa, (long)(uintptr_t)die, (long)(uintptr_t)dh1 + (long)i * D * 2, T, D, S + 1,
                            D, HC * D, sl) != 0) { std::fprintf(stderr, "gather 2 failed\n"); std::exit(3); }
         };
+        auto emax = [&] {   /* lever DPR-E: ema_x */
+            if (gather((long)(uintptr_t)dxa, (long)(uintptr_t)die, (long)(uintptr_t)dxe, T, D, S + 1, D, D, sl) != 0) {
+                std::fprintf(stderr, "gather x failed\n"); std::exit(3);
+            }
+        };
+        auto ema5 = [&] { ema(); emax(); };
         today();
         ema();
+        emax();
         hc(hipStreamSynchronize(st), "sync");
+        std::vector<uint16_t> xe((size_t)T * D);
+        hc(hipMemcpy(xe.data(), dxe, xe.size() * 2, hipMemcpyDeviceToHost), "xe down");
+        long xdiff = 0;
+        for (size_t i = 0; i < xe.size(); ++i) xdiff += xe[i] != x[i];
         std::vector<uint16_t> a((size_t)T * HC * D), b((size_t)T * HC * D);
         hc(hipMemcpy(a.data(), dh0, a.size() * 2, hipMemcpyDeviceToHost), "h0 down");
         hc(hipMemcpy(b.data(), dh1, b.size() * 2, hipMemcpyDeviceToHost), "h1 down");
@@ -110,6 +125,10 @@ int main(int argc, char** argv) {
             return v[3];
         };
         const float ta = timeit(today), tb = timeit(ema), ta2 = timeit(today), tb2 = timeit(ema);
+        const float tc = timeit(ema5), tb3 = timeit(ema), tc2 = timeit(ema5);
+        std::printf("S %2d blk %d T %3d DPR-E: x' (ema_x) vs x %ld of %zu bf16 differ; us EMA %.2f / %.2f, EMA + ema_x %.2f / %.2f "
+                    "(+%.2f)\n", S, blk, T, xdiff, xe.size(), tb2, tb3, tc, tc2, 0.5f * (tc + tc2 - tb2 - tb3));
+        bad_cases += xdiff != 0;
         /* the all-reduce bytes (A, LEVERS RSF 204's four-card slope: 9.35 us + 0.0896 us a KB) */
         const double kb_t = (double)T * D * 2 / 1024, kb_e = (double)(S + 1) * D * 2 / 1024;
         std::printf("S %2d blk %d T %3d (%s): h0 EMA vs today %ld of %zu bf16 differ, today vs x rows %ld of %d strips wrong; "
@@ -118,7 +137,7 @@ int main(int argc, char** argv) {
                     S, blk, T, k.what, diff, a.size(), wrong_src, T * HC, ta, ta2, HC, tb, tb2, HC + 1, T, S + 1,
                     9.35 + 0.0896 * kb_t, 9.35 + 0.0896 * kb_e);
         bad_cases += diff != 0 || wrong_src != 0;
-        for (void* p : { dx, dxa, dh0, dh1, dia, die }) (void)hipFree(p);
+        for (void* p : { dx, dxa, dh0, dh1, dia, die, dxe }) (void)hipFree(p);
     }
     /* one gather_rows bf16 of M rows of 5120 (contiguous, a reversed index), back to back: the body libr4d picks at M */
     {
