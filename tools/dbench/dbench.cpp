@@ -43,6 +43,7 @@ extern "C" void r4d_mx_gemv_order(int on);
 extern "C" void r4d_mx_wm_slab(int bytes);
 extern "C" void r4d_mx_mr_il(int on);   /* lever WIL (round 27): the weights in the tile-interleaved layout */
 extern "C" void r4d_mx_mr_pg(int on);   /* lever XPG (round 28): the IL forms' grid at the resident capacity */
+extern "C" void r4d_mx_ks(int ks);      /* lever XSK's oracle (round 61): the IL gate_up items split in K halves */
 static int g_il = 0;
 #ifdef R4D_XM_TL
 /* round 28: the IL forms' item timeline (libr4d built with -DR4D_XM_TL) */
@@ -230,7 +231,7 @@ struct Call {          /* one (stage, projection) launch */
     }
 };
 
-struct Form { std::string name; int on, h, r, mt, wn, grid; int il = 0; int pg = 0; int wab = 0, wpd = 9; };
+struct Form { std::string name; int on, h, r, mt, wn, grid; int il = 0; int pg = 0; int wab = 0, wpd = 9; int ks = 1; };
 
 /* ---- value comparison (a rule-B form against the stock bytes) */
 static float bf2f(uint16_t b) { uint32_t u = (uint32_t)b << 16; float f; std::memcpy(&f, &u, 4); return f; }
@@ -314,7 +315,7 @@ static std::vector<std::string> split(const std::string& s) {
     return v;
 }
 static bool parse_form(const std::string& n0, Form* f) {
-    f->name = n0; f->h = 4; f->r = 1; f->mt = 4; f->wn = 0; f->grid = 0; f->il = 0; f->pg = 0; f->wab = 0; f->wpd = 9;
+    f->name = n0; f->h = 4; f->r = 1; f->mt = 4; f->wn = 0; f->grid = 0; f->il = 0; f->pg = 0; f->wab = 0; f->wpd = 9; f->ks = 1;
     std::string n = n0;
     /* a leading "wpeABpPD-" (bench, -DR4D_XM_TL builds): the IL gate_up's waves-per-EU form AB at PD */
     { int ab = 0, pd = 0; size_t q = n.find('-');
@@ -335,6 +336,7 @@ static bool parse_form(const std::string& n0, Form* f) {
     if (n == "mx6") { f->on = -11; return true; }    /* the switch drafter_mx 6 (lever XPG: 5's forms at the resident grid) */
     if (n == "mx6il") { f->on = -12; return true; }  /* drafter_mx 6 on the tile-interleaved weights (WIL + XPG) */
     if (n == "mx7il") { f->on = -13; return true; }  /* drafter_mx 7 on the tile-interleaved weights (WIL + XPG + XWO) */
+    if (n == "mx7ks") { f->on = -13; f->ks = 2; return true; }   /* round 61, lever XSK's ORACLE: mx7il's gate_up items split in K halves (timing only) */
     if (n == "mx4il") { f->on = -10; return true; }  /* lever WIL: drafter_mx 4's forms on the tile-interleaved weights */   /* the switch drafter_mx 5 (round 12, lever DTS: 4 + xm_wt PD 9 TS 4 below K 2048) */
     if (n == "a8") { f->on = -3; return true; }    /* fp8 quant + moe_gemm_mxfp4a8 a call */
     if (n == "mx3") { f->on = -6; return true; }   /* the switch drafter_mx 3 (xm_a8_kernel: fp8 x fp8 on the 17-byte blocks) */
@@ -383,6 +385,7 @@ static void apply_form(const Form& f) {
     g_il = f.on == -9 || f.on == -10 || f.on == -12 || f.on == -13 || f.il;
     r4d_mx_mr_il(g_il);
     r4d_mx_mr_pg(f.pg);
+    r4d_mx_ks(f.ks);
 #ifdef R4D_XM_TL
     r4d_mx_wpe(f.wab, f.wpd);
 #endif

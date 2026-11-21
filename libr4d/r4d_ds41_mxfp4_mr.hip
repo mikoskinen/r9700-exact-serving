@@ -695,7 +695,13 @@ void xm_wm_kernel(MxMrArgs A) { R4D_IKA_ENTRY();
     __syncthreads();
     const int nlive = s_n, nitems = s_items;
     uint8_t* const xs = smem + A.x_off;
-    for (int it = (int)blockIdx.x; it < nitems; it += (int)gridDim.x) {
+    /* AB 64 (lever XSK's ORACLE, DRAFTER round 61; timing only, outputs differ by design): every item split in two K halves
+     * (item 2 i + h runs blocks [h UK / 2, (h + 1) UK / 2)), each half writing its own partial -- the item count doubled at
+     * the same bytes, so the resident grid's last round is shorter */
+    constexpr int KS = (AB & 64) ? 2 : 1;
+    for (int itk = (int)blockIdx.x; itk < nitems * KS; itk += (int)gridDim.x) {
+        const int it = itk / KS, kh = itk - it * KS;
+        const int kb0 = kh * (A.UK / KS), kb1 = kh == KS - 1 ? A.UK : (kh + 1) * (A.UK / KS);
         XM_TL_T0(AB)
         int e = 0, r0 = 0, r1 = 0, rg = 0;
         xm_item<MT>(L, nlive, it, &e, &r0, &r1, &rg);
@@ -736,7 +742,7 @@ void xm_wm_kernel(MxMrArgs A) { R4D_IKA_ENTRY();
         for (int r = 0; r < WR; ++r) sb[r] = (int)((uintptr_t)wr[r] & 3u);
         r4d_u32x4 raw[PD][WR];
         auto load = [&](int b, r4d_u32x4 (&rw)[WR]) {
-            if (b < A.UK) {
+            if (b < kb1) {
 #pragma unroll
                 for (int r = 0; r < WR; ++r) {
                     if constexpr (IL != 0) {
@@ -753,7 +759,7 @@ void xm_wm_kernel(MxMrArgs A) { R4D_IKA_ENTRY();
             }
         };
 #pragma unroll
-        for (int k = 0; k < PD; ++k) load(k, raw[k]);
+        for (int k = 0; k < PD; ++k) load(kb0 + k, raw[k]);
         auto block = [&](int b, const uint8_t* xb, r4d_u32x4 (&rw)[WR]) {
             uint32_t q0[WR], q1[WR];
             float d[WR];
@@ -812,8 +818,8 @@ void xm_wm_kernel(MxMrArgs A) { R4D_IKA_ENTRY();
                 }
             }
         };
-        for (int b0 = 0; b0 < A.UK; b0 += A.SS) {
-            const int b1 = min(b0 + A.SS, A.UK);
+        for (int b0 = kb0; b0 < kb1; b0 += A.SS) {
+            const int b1 = min(b0 + A.SS, kb1);
             if constexpr ((AB & 4) == 0) {
                 lds_barrier();
                 xw_stage<NT>(A, xs, r0, mc, nt, b0, b1);
@@ -1352,6 +1358,7 @@ int g_xm_wpe = 0, g_xm_wpe_pd = 9;        /* bench: the IL gate_up's waves-per-E
  * holds at once (occupancy x WGPs: 4 x 32 for xm_wm PD 9, 5 x 32 for xm_wt PD 9 TS 4), each block looping over its items --
  * no idle blocks behind the items. Only which block computes an item moves (the same bytes). */
 int g_xm_pg = 0;
+int g_xm_ks = 1;                          /* bench (round 61, lever XSK oracle): 2 = the IL gate_up items split in K halves */
 extern int g_xm_on;
 int xm_cu_count();
 template <class K>
@@ -1374,12 +1381,28 @@ int xm_launch_wil(RadStream s, int PD, const MxMrArgs& A, unsigned grid, unsigne
     /* lever XWO (round 28; drafter_mx 7): the gate_up (PD 9's caller) at 12 waves a SIMD = 99 VGPRs, PD 4, 6 blocks a WGP at the
      * resident grid -- tools/dbench, five lq168 record sets, A B A B: pass -2.8..-6.4 % at 32 rows, +0.3..-6.5 % at 40 vs drafter_mx 6
      * (the same bytes: PD only moves when a block's words are loaded) */
+    /* lever XSK's oracle (round 61, bench hook r4d_mx_ks): drafter_mx 7's gate_up form with every item split in two K halves */
+    if (PD == 9 && g_xm_on == 7 && g_xm_ks == 2)
+        return R4D_EMIT(s, (xm_wm_kernel<1, 1, 4, 80, 1>), dim3(xm_pg_grid(xm_wm_kernel<1, 1, 4, 80, 1>, grid, thr, lds)), dim3(thr), lds, A);
     if (PD == 9 && g_xm_on == 7)
         return R4D_EMIT(s, (xm_wm_kernel<1, 1, 4, 16, 1>), dim3(xm_pg_grid(xm_wm_kernel<1, 1, 4, 16, 1>, grid, thr, lds)), dim3(thr), lds, A);
     if (PD == 9) return R4D_EMIT(s, (xm_wm_kernel<1, 1, 9, 0, 1>), dim3(xm_pg_grid(xm_wm_kernel<1, 1, 9, 0, 1>, grid, thr, lds)), dim3(thr), lds, A);
 #define XM_WIL(pd) if (PD == pd) return R4D_EMIT(s, (xm_wm_kernel<1, 1, pd, 0, 1>), dim3(grid), dim3(thr), lds, A);
     XM_WIL(2) XM_WIL(6) XM_WIL(9) XM_WIL(12) XM_WIL(16)
 #undef XM_WIL
+    return R4D_MX_MR_DECLINE;
+}
+/* lever MXH (DRAFTER track 21.11.2026 round 61; bench form): the IL WMMA form with NT 2..5 token tiles a segment, so a call
+ * whose rows sit on ONE expert (the DSpark head as an MXFP4 GEMM: 24..80 rows) reads and decodes each weight block once for
+ * up to 80 rows; a segment's per-row operations are NT 1's (each output: blocks in K order, the WMMA partial, one fma a block).
+ * AB 1 / 2: the 12 / 16-waves-a-SIMD request (template AB 16 / 32; XWO). Resident grid as XPG. */
+int xm_launch_wil_nt(RadStream s, int NT, int PD, int AB, const MxMrArgs& A, unsigned grid, unsigned thr, unsigned lds) {
+#define XM_WILN(nt, pd, abp, ab) if (NT == nt && PD == pd && AB == abp) \
+        return R4D_EMIT(s, (xm_wm_kernel<1, nt, pd, ab, 1>), dim3(xm_pg_grid(xm_wm_kernel<1, nt, pd, ab, 1>, grid, thr, lds)), dim3(thr), lds, A);
+    /* AB 1: 12 waves a SIMD (template AB 16), AB 2: 16 waves (AB 32) */
+    XM_WILN(2, 4, 1, 16) XM_WILN(2, 4, 0, 0) XM_WILN(2, 9, 0, 0) XM_WILN(3, 4, 1, 16) XM_WILN(3, 4, 0, 0) XM_WILN(3, 9, 0, 0) XM_WILN(4, 4, 0, 0) XM_WILN(5, 4, 0, 0) XM_WILN(5, 2, 0, 0)
+    XM_WILN(2, 2, 2, 32) XM_WILN(2, 4, 2, 32) XM_WILN(3, 2, 2, 32) XM_WILN(2, 2, 1, 16) XM_WILN(3, 2, 1, 16)
+#undef XM_WILN
     return R4D_MX_MR_DECLINE;
 }
 int xm_launch_til(RadStream s, int PD, int TS, const MxMrArgs& A, unsigned grid, unsigned thr, unsigned lds) {
@@ -1647,7 +1670,8 @@ int r4d_mx_mr_get() { return g_xm_on; }
 
 /* The WMMA form's launch (rule B): WR 16-row weight tiles a wave, segments of up to 16 NT rows, WN waves a block. */
 static int xm_wm_moe(RadStream s, const R4dMxMrCall& c, int WR, int NT, int PD, int AB, int WN, int gridcap, int il = g_xm_il) {
-    if (!xm_has_w(WR, NT, PD, AB) || (WN != 1 && WN != 2 && WN != 4 && WN != 8)) return R4D_MX_MR_DECLINE;
+    const bool il_nt = il && WR == 1 && NT >= 2 && NT <= 5;   /* lever MXH's bench forms (xm_launch_wil_nt) */
+    if ((!il_nt && !xm_has_w(WR, NT, PD, AB)) || (WN != 1 && WN != 2 && WN != 4 && WN != 8)) return R4D_MX_MR_DECLINE;
     MxMrArgs A{};
     A.x = c.x; A.x_ld = c.x_ld; A.w = c.w; A.wtab = c.wtab; A.w_ld = c.w_ld; A.w_es = c.w_es;
     A.y = c.y; A.y_ld = c.y_ld; A.sorted = c.sorted; A.off = c.off;
@@ -1673,6 +1697,11 @@ static int xm_wm_moe(RadStream s, const R4dMxMrCall& c, int WR, int NT, int PD, 
     if (grid < 1) grid = 1;
     std::snprintf(g_xm_last, sizeof g_xm_last, "wmma WR%d NT%d PD%d%s WN%d SS%d RB%d grid %lld lds %lld", WR, NT, PD, AB ? " ABL" : "", WN, A.SS,
                   A.RB, grid, lds);
+    if (il_nt) {
+        if (c.N % 16) return R4D_MX_MR_DECLINE;
+        std::snprintf(g_xm_last, sizeof g_xm_last, "wmma-IL WR1 NT%d PD%d%s WN%d SS%d RB%d grid %lld lds %lld", NT, PD, AB == 1 ? " w12" : AB == 2 ? " w16" : "", WN, A.SS, A.RB, grid, lds);
+        return xm_launch_wil_nt(s, NT, PD, AB, A, (unsigned)grid, 32u * WN, (unsigned)lds);
+    }
     if (il) {   /* lever WIL: 16-row groups, so N % 16 == 0; WR 1 NT 1 only */
         if (WR != 1 || NT != 1 || AB != 0 || c.N % 16) return R4D_MX_MR_DECLINE;
         std::snprintf(g_xm_last, sizeof g_xm_last, "wmma-IL WR1 NT1 PD%d WN%d SS%d RB%d grid %lld lds %lld", PD, WN, A.SS, A.RB, grid, lds);
@@ -1905,6 +1934,8 @@ extern "C" void r4d_mx_wm_slab(int bytes) { g_xm_wm_slab = bytes > 0 ? bytes : 0
 extern "C" void r4d_mx_mr_il(int on) { g_xm_il = on ? 1 : 0; }
 /* lever XPG (bench hook): 1 = the IL forms' grid at the card's resident capacity (xm_pg_grid). */
 extern "C" void r4d_mx_mr_pg(int on) { g_xm_pg = on ? 1 : 0; }
+/* lever XSK oracle (bench hook, round 61): 2 = drafter_mx 7's IL gate_up with each item split in two K halves (timing only) */
+extern "C" void r4d_mx_ks(int ks) { g_xm_ks = ks == 2 ? 2 : 1; }
 #ifdef R4D_XM_TL
 /* the item timeline (bench builds only): r4d_mx_tl(1) = the IL forms stamp their items; r4d_mx_tl_reset() before a call,
  * r4d_mx_tl_read(out, max) after it: records of 4 x u64 (block entry, item start, item end, HW_ID1 << 32 | (item + 1) << 12 | expert). */
