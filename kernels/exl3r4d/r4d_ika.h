@@ -21,15 +21,16 @@
 struct R4dIkaRel {
     __device__ __forceinline__ ~R4dIkaRel() { __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent"); }
 };
-// Round 51: the entry also leaves a MARKER in the kernel's machine code, `s_mov_b32 sN, 0x494b4121` ("IKA!", one SALU op a wave):
-// radiance takes a kernel as IKA only when its own code holds it (core/device/aql.cpp ika_marked), never from the name alone.
-__device__ __forceinline__ void r4d_ika_mark() { unsigned r4d_ika_m_; asm volatile("s_mov_b32 %0, 0x494b4121" : "=s"(r4d_ika_m_)); }
+// Round 51: the entry also declares a TAG, a function-local static `r4d_ika_tag` (no code): the code object's symbol table then names
+// it `_ZZ<the kernel's encoding>E11r4d_ika_tag`, and radiance takes a kernel as IKA only when that symbol exists (core/device/aql.cpp
+// ika_marked). An inline-asm marker in the code (0081467) moved register allocation: x3d layer-chain 941 -> 1,393 us (round 51).
+#define R4D_IKA_TAG() static __device__ __attribute__((used)) const unsigned r4d_ika_tag = 0x494b4121u; (void)r4d_ika_tag
 #if R4D_IKA == 2
 /* form 2: the entry's invalidate at workgroup scope (global_inv scope:SCOPE_SE in WGP mode: the CU's L0 only, ~0 a wave vs SCOPE_DEV's
  * +0.26 us at 64 x 256 threads, r50d); stale-read safety of this form is MEASURED (cohbench3 m2 arms: 0 stale), not the compiler's agent rule */
-#define R4D_IKA_ENTRY() __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup"); r4d_ika_mark(); const R4dIkaRel r4d_ika_rel_ {}; (void)r4d_ika_rel_
+#define R4D_IKA_ENTRY() __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup"); R4D_IKA_TAG(); const R4dIkaRel r4d_ika_rel_ {}; (void)r4d_ika_rel_
 #else
-#define R4D_IKA_ENTRY() __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent"); r4d_ika_mark(); const R4dIkaRel r4d_ika_rel_ {}; (void)r4d_ika_rel_
+#define R4D_IKA_ENTRY() __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent"); R4D_IKA_TAG(); const R4dIkaRel r4d_ika_rel_ {}; (void)r4d_ika_rel_
 #endif
 #else
 #define R4D_IKA_ENTRY() do {} while (0)
