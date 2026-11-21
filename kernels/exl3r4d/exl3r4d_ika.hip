@@ -5,6 +5,9 @@
 #ifndef R4D_IKA
 #define R4D_IKA 0
 #endif
+#ifndef R4D_IKA_CHAIN
+#define R4D_IKA_CHAIN 0
+#endif
 namespace {
 const char* const kExl3Ika[] = {
 #if R4D_IKA
@@ -43,3 +46,6 @@ extern "C" __attribute__((visibility("default"))) const char* const* r4d_ika_ker
     if (n) *n = (int)(sizeof(kExl3Ika) / sizeof(kExl3Ika[0])) - 1;
     return kExl3Ika;
 }
+/* Lever CIK (DRAFTER track round 65): 1 when the entry above is chain-capable (built with -DR4D_IKA=1 -DR4D_IKA_CHAIN=1; r4d_ika.h);
+ * radiance core/device/aql.cpp cik_module reads it by dlsym on this object and chains the listed kernels under RADIANCE_AQL_CIK=1. */
+extern "C" __attribute__((visibility("default"))) int r4d_ika_chain(void) { return (R4D_IKA && R4D_IKA_CHAIN) ? 1 : 0; }
