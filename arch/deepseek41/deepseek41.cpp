@@ -2162,9 +2162,27 @@ static std::atomic<int> g_sw_walk{0}, g_sw_walk_ok{0}, g_sw_walk2_ok{0}, g_sw_wa
  * row's source (its anchor, or the mask row) into h0's hc strips in place of the hc expand casts. The all-reduce folds
  * per element in rank order whatever the message (exact; with lever DAR b's fp8 wire every 16-byte word is coded alone),
  * so every h0 row is the bytes of today's. Declared only at the start env MHR=7 (blocks >= 2 rows; a block of 1 row keeps
- * the casts); issued only where every rank of the process declared it (g_ema_bad). */
+ * the casts); issued only where every rank of the process declared it (g_ema_bad).
+ * 8 (DRAFTER track 21.11.2026 round 60, lever DSF) = 7 with each stage's SHARED expert's clamped SwiGLU folded into its down
+ * (the trunk's lever K1 fold e, MoeFP8 op_swfold = swiglu_clamped_gemm_nt_ggml, through the drafter MoE's own swfold_live
+ * word g_dsp_swf) and that one op issued AFTER the routed down (SDD's order off, g_dsp_sdf 0). Why (one queue; an ordered
+ * packet waits for every packet before it, a packet with no in-flight producer goes unordered, Ctx::haz_mark): today the
+ * ordered routed down waits for the shared swiglu too (lq208 c32 stage 1: shared swiglu end 728.0, routed 725.3, routed
+ * down start 732.2), and with SDD (6 / 7) the shared down goes ordered ahead of it (it reads the in-flight shared swiglu's
+ * plane) so the routed down, unordered behind it, starts beside it; with the fold the shared arm has no in-flight producer
+ * at the routed down's point (its gate_up finished before the ordered mix_finish), so the fold goes UNORDERED right behind
+ * the routed down: the routed down waits for the routed swiglu alone and the fold runs beside it (SDD's gather gain kept).
+ * The fold's bytes are its two launches' (r4d_selftest swiglu_clamped_gemm_nt_ggml_qk32 'byte-identical to swiglu_clamped
+ * + gemm_nt_ggml', K 768 / 512, M 1..130). Declared only at the start env MHR=8 (which declares 5 / 7's levels too);
+ * dspark_mhr 8 in process (6 / 7 there issue the shared arm's two launches as before). */
 static std::atomic<int> g_sw_dmr{-1};
 static std::atomic<int> g_dsp_sdf{0};    /* lever SDD: the DSpark MoE's shexp_lane word (kMoeSdfBit or 0; set at each query pass) */
+static std::atomic<int> g_dsp_swf{0};    /* lever DSF: the DSpark MoE's swfold_live word (1 or 0; set at each query pass) */
+/* the start env RADIANCE_DS41_DSPARK_MHR as a level 1..8, 0 unset / other */
+static int dmr_env_level() {
+    const char* e = std::getenv("RADIANCE_DS41_DSPARK_MHR");
+    return e && e[0] >= '1' && e[0] <= '8' && !e[1] ? e[0] - '0' : 0;
+}
 static std::atomic<int> g_ema_bad{0};    /* lever EMA: a rank of this process could not declare it: off on every rank */
 static std::atomic<long long> g_ema_passes{0};
 /* Lever DHS (DRAFTER track 21.11.2026 round 57; Dsp::hs_*): switch "dspark_hs" (fn4, plugin; 0 = today's issue); its ops are
@@ -2192,7 +2210,7 @@ static int dmr_now() {
     if (v < 0) {
         const char* e = std::getenv("RADIANCE_DS41_DSPARK_MHR");
         int unread = -1;
-        g_sw_dmr.compare_exchange_strong(unread, e && e[0] >= '1' && e[0] <= '7' && !e[1] ? e[0] - '0' : 0);
+        g_sw_dmr.compare_exchange_strong(unread, e && e[0] >= '1' && e[0] <= '8' && !e[1] ? e[0] - '0' : 0);
         v = g_sw_dmr.load(std::memory_order_relaxed);
     }
     return v;
@@ -3007,7 +3025,7 @@ extern "C" int rad_fn4_accepts(const char* name, int value) {
     if (!std::strcmp(name, "dspark_walk"))
         return value == 0 || (value == 1 && g_sw_walk_ok.load(std::memory_order_relaxed)) ||
                (value == 2 && g_sw_walk2_ok.load(std::memory_order_relaxed)) ? 1 : -1;
-    if (!std::strcmp(name, "dspark_mhr")) return value >= 0 && value <= 7 ? 1 : -1;   /* lever DMR (2: + fold c; 3: + pcn; 4: + DML; 5: + DOF; 6: + SDD; 7: + EMA) */
+    if (!std::strcmp(name, "dspark_mhr")) return value >= 0 && value <= 8 ? 1 : -1;   /* lever DMR (2: + fold c; 3: + pcn; 4: + DML; 5: + DOF; 6: + SDD; 7: + EMA; 8: + DSF) */
     if (!std::strcmp(name, "dspark_hs"))   /* lever DHS: refused at 1 only where a rank tried its declare and failed; a node
                                               * that never declared it (the pipeline's follower: no drafter) takes the value and
                                               * issues as before (rad_fn4_value reports what the issue reads: hs_now) */
@@ -5187,7 +5205,7 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
          * RADIANCE_DS41_DSPARK_MHR=5 (an MHR=4 / unset start declares the published program); 0 where no library serves it. */
         {
             const char* me = std::getenv("RADIANCE_DS41_DSPARK_MHR");
-            L.o_f = me && me[0] >= '5' && me[0] <= '7' && !me[1]   /* 6 / 7 (round 59) include 5 */
+            L.o_f = me && me[0] >= '5' && me[0] <= '8' && !me[1]   /* 6 / 7 (round 59), 8 (round 60) include 5 */
                         ? rope_rt(b, m, Q, g.n_head, hd, 1, 32, "fp8_e4m3", "ue8m0", d.o, m.cs_a) : 0;
         }
         const int64_t gd = HD / m.gr;
@@ -5246,6 +5264,8 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
     s.cfg.shared_ungated = 1;
     s.cfg.gather_ar_rows = gather_ar_rows();
     s.cfg.rfuse_decl = dsp_rf_env() > 0 && rf_declared() ? 1 : 0;   /* lever DRF */
+    /* lever DSF (dspark_mhr 8): the shared arm's clamped SwiGLU + GGUF down as one op beside the pair, declared at MHR=8 */
+    s.cfg.shared_swfold = dmr_env_level() >= 8 && g.n_ff > 0 ? 1 : 0;
     if (dspark_arf() >= 1) {   /* lever DAR b: the drafter MoE's reduction on the fp8 wire */
         s.cfg.ar_wire = 1;
         s.cfg.ar_wire_nb = dspark_arf_geo("RADIANCE_DS41_DSPARK_ARF_NB", 16, 1, 64);
@@ -5263,6 +5283,10 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
     L.moe.gar_live = &g_sw_gar;   /* the same live bound as the trunk's (rad_fn4_*); one lane always */
     /* lever SDD (dspark_mhr 6): the drafter's own word, never a lane form (low bits 0) -- kMoeSdfBit or 0, set by dsp_query */
     L.moe.shexp_lane = &g_dsp_sdf;
+    /* lever DSF (dspark_mhr 8): the drafter's own fold e word, 1 / 0 set by dsp_query (the trunk's ds41_swfold never reaches it) */
+    L.moe.swfold_live = &g_dsp_swf;
+    if (s.cfg.shared_swfold && !L.moe.op_swfold)
+        rad_note(b, "lever DSF: the drafter's MoE layer %d has no swiglu_clamped_gemm_nt_ggml form: its shared arm keeps two launches", l);
     L.moe.rr1_live = &g_sw_rr1;   /* lever RR1: the trunk's switch */
     L.moe.rr1_count = g_rr1_count;
     g_sw_rr1_ok.store(1, std::memory_order_relaxed);
@@ -5520,7 +5544,7 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     d.ema_blk.clear();
     d.ema_host.clear();
     d.ema_up = false;
-    if (const char* me = std::getenv("RADIANCE_DS41_DSPARK_MHR"); me && me[0] == '7' && !me[1] && g.world > 1) {
+    if (const char* me = std::getenv("RADIANCE_DS41_DSPARK_MHR"); me && (me[0] == '7' || me[0] == '8') && !me[1] && g.world > 1) {
         if (d.block >= 2) d.ema_blk.push_back(d.block);
         for (int64_t sb : d.sblks)
             if (sb >= 2) d.ema_blk.push_back(sb);
@@ -8448,7 +8472,9 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
     }
 
     /* lever SDD (dspark_mhr 6): the stages' MoE read this word at their issue below (the same value on every rank) */
-    g_dsp_sdf.store(dmr_now() >= 6 ? kMoeSdfBit : 0, std::memory_order_relaxed);
+    /* lever DSF (dspark_mhr 8): the fold behind the routed down, unordered (g_sw_dmr's comment, level 8): SDD's order off */
+    g_dsp_sdf.store(dmr_now() >= 6 && dmr_now() < 8 ? kMoeSdfBit : 0, std::memory_order_relaxed);
+    g_dsp_swf.store(dmr_now() >= 8 ? 1 : 0, std::memory_order_relaxed);   /* lever DSF: read by the stages' MoE where op_swfold */
     /* lever EMA (dspark_mhr 7): the plane of this pass's block, where every rank declared it (a function of the pass key and
      * the switches; the all-reduce's shape is the same on every rank) */
     int64_t ek = -1;
