@@ -84,9 +84,14 @@ __device__ __forceinline__ void r4d_chain_wait() {
                     __builtin_amdgcn_s_sleep(R4D_CHAIN_SLOW);
                 }
             }
+            /* tp8 loop R48 variant ONE (side branch ds41-pp-dev-pf-wip-inv1): the waiting wave empties the scalar data cache once
+             * for the block, after its agent fence and before the barrier -- the cache is one per WGP (RDNA), shared by every wave
+             * of the block, and after this wave's fence the caches below it can only refill fresh lines. DRAFTER cohbench3 (FINDINGS
+             * DRAFTER 01:32): s_dcache_inv every wave +6 us a 64-block kernel, one wave + s_barrier +0.67 us. */
+            r4d_chain_acquire();
         }
         __syncthreads();
-        r4d_chain_acquire();   /* tp8 loop R48: upstream 8f2e511f part 2 */
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");   /* every wave: its own vector caches */
         return;
     }
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
