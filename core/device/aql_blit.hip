@@ -41,21 +41,19 @@ __global__ __launch_bounds__(kThreads) void aql_copy16(const u32x4* __restrict__
 }
 
 /* Lever IKA (DRAFTER track round 51; core/device/aql.cpp ika_kernel): the device-local copies and fills also exist in a form that
- * runs the agent acquire at entry and the agent release at every exit itself, with libr4d R4D_IKA_ENTRY()'s marker
- * (`s_mov_b32 sN, 0x494b4121`), launched only under RADIANCE_AQL_IKA=1 and never across the link (system scope stays the
+ * runs the agent acquire at entry and the agent release at every exit itself, with libr4d R4D_IKA_ENTRY()'s tag, launched only under RADIANCE_AQL_IKA=1 and never across the link (system scope stays the
  * packet's). Same loads and stores as the plain form. */
 struct AqlIka {
-    __device__ __forceinline__ AqlIka() {
-        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-        unsigned m;
-        asm volatile("s_mov_b32 %0, 0x494b4121" : "=s"(m));
-    }
+    __device__ __forceinline__ AqlIka() { __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent"); }
     __device__ __forceinline__ ~AqlIka() { __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent"); }
 };
+/* R4D_IKA_ENTRY()'s tag (libr4d r4d_ika.h): a used function-local static of the KERNEL (no code), which core/device/aql.cpp
+ * ika_marked finds in the code object's symbol table. */
+#define AQL_IKA_ENTRY() const AqlIka ika; static __device__ __attribute__((used)) const unsigned r4d_ika_tag = 0x494b4121u; (void)r4d_ika_tag
 
 __global__ __launch_bounds__(kThreads) void aql_copy16_ika(const u32x4* __restrict__ src,
                                                            u32x4* __restrict__ dst, uint64_t n) {
-    const AqlIka ika;
+    AQL_IKA_ENTRY();
     copy16_body(src, dst, n);
 }
 
@@ -117,7 +115,7 @@ __global__ __launch_bounds__(kThreads) void aql_copy1(const unsigned char* __res
 
 __global__ __launch_bounds__(kThreads) void aql_copy1_ika(const unsigned char* __restrict__ src,
                                                           unsigned char* __restrict__ dst, uint64_t n) {
-    const AqlIka ika;
+    AQL_IKA_ENTRY();
     copy1_body(src, dst, n);
 }
 
@@ -143,7 +141,7 @@ __global__ __launch_bounds__(kThreads) void aql_copy2d16_ika(const u32x4* __rest
                                                              u32x4* __restrict__ dst, uint64_t spitch16,
                                                              uint64_t dpitch16, uint64_t w16,
                                                              uint64_t height) {
-    const AqlIka ika;
+    AQL_IKA_ENTRY();
     copy2d16_body(src, dst, spitch16, dpitch16, w16, height);
 }
 
@@ -169,7 +167,7 @@ __global__ __launch_bounds__(kThreads) void aql_copy2d1_ika(const unsigned char*
                                                             unsigned char* __restrict__ dst,
                                                             uint64_t spitch, uint64_t dpitch,
                                                             uint64_t width, uint64_t height) {
-    const AqlIka ika;
+    AQL_IKA_ENTRY();
     copy2d1_body(src, dst, spitch, dpitch, width, height);
 }
 
@@ -227,7 +225,7 @@ __global__ __launch_bounds__(kThreads) void aql_fill16(u32x4* __restrict__ dst, 
 
 __global__ __launch_bounds__(kThreads) void aql_fill16_ika(u32x4* __restrict__ dst, unsigned v,
                                                            uint64_t n) {
-    const AqlIka ika;
+    AQL_IKA_ENTRY();
     fill16_body(dst, v, n);
 }
 
@@ -243,7 +241,7 @@ __global__ __launch_bounds__(kThreads) void aql_fill1(unsigned char* __restrict_
 
 __global__ __launch_bounds__(kThreads) void aql_fill1_ika(unsigned char* __restrict__ dst,
                                                           unsigned char v, uint64_t n) {
-    const AqlIka ika;
+    AQL_IKA_ENTRY();
     fill1_body(dst, v, n);
 }
 
@@ -340,7 +338,7 @@ extern "C" int rad_aql_blit_fill(void* dst, int value, uint64_t bytes, void* str
 }
 
 /* Lever IKA (round 51): core's own self-acquiring kernels, for core/device/aql.cpp ika_kernel (a kernel of this object's fat
- * binary is IKA when named here and its code holds the marker). */
+ * binary is IKA when named here and its tag symbol is in the code object). */
 extern "C" const char* const* rad_aql_blit_ika_kernels(int* n) {
     static const char* const k[] = { "aql_copy16_ika", "aql_copy1_ika", "aql_copy2d16_ika", "aql_copy2d1_ika", "aql_fill16_ika",
                                      "aql_fill1_ika", nullptr };

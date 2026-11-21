@@ -61,11 +61,8 @@ bool bundle_code_object(const void* bundle, const std::vector<std::string>& isas
 bool code_object_kernels(const void* elf, size_t size, std::vector<KernelMeta>* out,
                          std::string* why);
 
-/* Lever IKA (DRAFTER round 51): the machine code of the function `name` (a kernel's symbol without ".kd") in an AMDGPU
- * code object, from its symbol table: the bytes at *at, *len of them. False when the object has no such function with
- * a size inside its section. */
-bool code_object_func_code(const void* elf, size_t size, const std::string& name, const unsigned char** at,
-                           size_t* len);
+/* Lever IKA (DRAFTER round 51): an AMDGPU code object's symbol table holds a symbol named `name`. */
+bool code_object_has_symbol(const void* elf, size_t size, const std::string& name);
 
 /* ------------------------------------------------------------------ fence policy
  *
@@ -142,6 +139,6 @@ int rad_aql_blit_wait(const void* value, void* stream);
 int rad_aql_blit_ranges(void* dst, const void* src, uint64_t prefix, const RadCopyRange* ranges,
                         int n, void* stream);
 /* Lever IKA (round 51): the self-acquiring forms above, by identifier (core/device/aql.cpp ika_kernel reads it for core's own
- * fat binary; each also carries R4D_IKA_ENTRY()'s marker). */
+ * fat binary; each also carries R4D_IKA_ENTRY()'s tag symbol). */
 const char* const* rad_aql_blit_ika_kernels(int* n);
 }

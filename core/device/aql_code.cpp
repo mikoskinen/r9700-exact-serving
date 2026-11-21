@@ -320,12 +320,9 @@ bool code_object_kernels(const void* elf, size_t size, std::vector<KernelMeta>* 
     return false;
 }
 
-/* ------------------------------------------------------------------ a function's code (lever IKA, DRAFTER round 51) */
+/* ------------------------------------------------------------------ a symbol (lever IKA, DRAFTER round 51) */
 
-bool code_object_func_code(const void* elf, size_t size, const std::string& name, const unsigned char** at,
-                           size_t* len) {
-    *at = nullptr;
-    *len = 0;
+bool code_object_has_symbol(const void* elf, size_t size, const std::string& name) {
     const unsigned char* b = static_cast<const unsigned char*>(elf);
     if (size < 64 || std::memcmp(b, "\x7f" "ELF", 4) != 0 || b[4] != 2 /* ELFCLASS64 */) return false;
     uint64_t shoff = 0;
@@ -350,30 +347,12 @@ bool code_object_func_code(const void* elf, size_t size, const std::string& name
         std::memcpy(&strsz, sh(link) + 32, 8);
         if (stroff > size || strsz > size - stroff) return false;
         for (uint64_t e = 0; e + entsz <= ssz; e += entsz) {
-            const unsigned char* y = b + off + e;
             uint32_t nm = 0;
-            uint16_t shndx = 0;
-            uint64_t val = 0, fsz = 0;
-            std::memcpy(&nm, y, 4);
-            std::memcpy(&shndx, y + 6, 2);
-            std::memcpy(&val, y + 8, 8);
-            std::memcpy(&fsz, y + 16, 8);
-            if ((y[4] & 0xf) != 2 /* STT_FUNC */ || nm >= strsz || shndx == 0 || shndx >= shnum) continue;
+            std::memcpy(&nm, b + off + e, 4);
+            if (nm >= strsz) continue;
             const char* sn = reinterpret_cast<const char*>(b + stroff + nm);
-            const size_t room = (size_t)(strsz - nm);
-            if (strnlen(sn, room) != name.size() || std::memcmp(sn, name.data(), name.size()) != 0) continue;
-            uint64_t saddr = 0, soff = 0, secsz = 0;
-            std::memcpy(&saddr, sh(shndx) + 16, 8);
-            std::memcpy(&soff, sh(shndx) + 24, 8);
-            std::memcpy(&secsz, sh(shndx) + 32, 8);
-            if (fsz == 0 || val < saddr || val - saddr > secsz || fsz > secsz - (val - saddr)) return false;
-            const uint64_t fo = soff + (val - saddr);
-            if (fo > size || fsz > size - fo) return false;
-            *at = b + fo;
-            *len = (size_t)fsz;
-            return true;
+            if (strnlen(sn, (size_t)(strsz - nm)) == name.size() && std::memcmp(sn, name.data(), name.size()) == 0) return true;
         }
-        return false;
     }
     return false;
 }

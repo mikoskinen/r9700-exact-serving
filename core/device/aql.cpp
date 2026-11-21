@@ -541,7 +541,7 @@ struct ResolveClock {
  * x 3 sizes with the kernel's own acquire and the packets' acquire + release none, vs 1.2 M - 1.9 G with none and no
  * kernel acquire. RADIANCE_AQL_IKA=1 at start: a kernel is IKA when the shared object holding its code exports
  * `const char* const* r4d_ika_kernels(int* n)` naming it (an identifier = the function's own <source-name> in the mangled
- * name, ika_func_ident) AND its machine code in the card's code object holds R4D_IKA_ENTRY()'s marker (ika_marked). */
+ * name, ika_func_ident) AND the card's code object holds R4D_IKA_ENTRY()'s tag symbol for it (ika_marked). */
 bool ika_on() {
     static const bool on = [] {
         const char* e = std::getenv("RADIANCE_AQL_IKA");
@@ -581,21 +581,14 @@ std::string ika_func_ident(const std::string& m) {
     return {};
 }
 
-/* R4D_IKA_ENTRY()'s marker (libr4d r4d_ika.h, round 51): `s_mov_b32 sN, 0x494b4121` = SOP1 0xBE8n00FF + the literal. A
- * kernel is IKA only when its own machine code holds it, so a kernel the list names by identifier but that lacks the entry
- * (a same-named kernel of another unit of the same library) never plays without its fences. */
+/* R4D_IKA_ENTRY()'s tag (libr4d r4d_ika.h, round 51): a function-local static `r4d_ika_tag`, which the code object's symbol table
+ * names `_ZZ<the kernel's encoding>E11r4d_ika_tag` (the encoding = the mangled name without "_Z"; an extern "C" kernel's is
+ * <length><name>). A kernel is IKA only when its own tag is there, so a kernel the list names by identifier but that lacks the
+ * entry (a same-named kernel of another unit of the same library) never plays without its fences. */
 bool ika_marked(const ModuleImage* im, const std::string& name) {
-    if (!im || !im->co) return false;
-    const unsigned char* at = nullptr;
-    size_t len = 0;
-    if (!code_object_func_code(im->co, im->size, name, &at, &len)) return false;
-    for (size_t o = 0; o + 8 <= len; o += 4) {
-        uint32_t w0 = 0, w1 = 0;
-        std::memcpy(&w0, at + o, 4);
-        std::memcpy(&w1, at + o + 4, 4);
-        if ((w0 & 0xFF80FFFFu) == 0xBE8000FFu && w1 == 0x494B4121u) return true;
-    }
-    return false;
+    if (!im || !im->co || name.empty()) return false;
+    const std::string enc = name.size() > 2 && name[0] == '_' && name[1] == 'Z' ? name.substr(2) : std::to_string(name.size()) + name;
+    return code_object_has_symbol(im->co, im->size, "_ZZ" + enc + "E11r4d_ika_tag");
 }
 
 bool ika_kernel(const Module* m, const ModuleImage* im, const std::string& name) {
