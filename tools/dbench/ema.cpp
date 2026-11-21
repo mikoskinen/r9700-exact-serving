@@ -93,9 +93,29 @@ int main(int argc, char** argv) {
             }
         };
         auto ema5 = [&] { ema(); emax(); };
+        /* Round 74 (lever EMG): the hc strip gathers as ONE gather_rows over h0 seen as [hc x T, D] rows (pitch D): row
+         * hc r + i is strip i of row r, its index ie4[hc r + i] = ie[r] -- the same kernel, the same rows, one launch. */
+        std::vector<int32_t> ie4((size_t)HC * Q);
+        for (int r = 0; r < Q; ++r)
+            for (int i = 0; i < HC; ++i) ie4[(size_t)r * HC + i] = ie[r];
+        void *die4, *dh2;
+        hc(hipMalloc(&die4, ie4.size() * 4), "ie4");
+        hc(hipMalloc(&dh2, (size_t)T * HC * D * 2), "h2");
+        hc(hipMemcpy(die4, ie4.data(), ie4.size() * 4, hipMemcpyHostToDevice), "ie4 up");
+        hc(hipMemset(dh2, 0x3C, (size_t)T * HC * D * 2), "h2 set");
+        auto emg = [&] {
+            if (gather((long)(uintptr_t)dx, (long)(uintptr_t)dia, (long)(uintptr_t)dxa, S + 1, D, T, D, D, sl) != 0) {
+                std::fprintf(stderr, "gather 1 failed\n"); std::exit(3);
+            }
+            if (gather((long)(uintptr_t)dxa, (long)(uintptr_t)die4, (long)(uintptr_t)dh2, HC * T, D, S + 1, D, D, sl) != 0) {
+                std::fprintf(stderr, "gather emg failed\n"); std::exit(3);
+            }
+        };
+        auto emg5 = [&] { emg(); emax(); };
         today();
         ema();
         emax();
+        emg();
         hc(hipStreamSynchronize(st), "sync");
         std::vector<uint16_t> xe((size_t)T * D);
         hc(hipMemcpy(xe.data(), dxe, xe.size() * 2, hipMemcpyDeviceToHost), "xe down");
@@ -137,7 +157,20 @@ int main(int argc, char** argv) {
                     S, blk, T, k.what, diff, a.size(), wrong_src, T * HC, ta, ta2, HC, tb, tb2, HC + 1, T, S + 1,
                     9.35 + 0.0896 * kb_t, 9.35 + 0.0896 * kb_e);
         bad_cases += diff != 0 || wrong_src != 0;
-        for (void* p : { dx, dxa, dh0, dh1, dia, die, dxe }) (void)hipFree(p);
+        {   /* lever EMG: h2 == EMA's h1 byte for byte; times interleaved A B A B (EMA, EMG), then with ema_x */
+            std::vector<uint16_t> g((size_t)T * HC * D);
+            hc(hipMemcpy(g.data(), dh2, g.size() * 2, hipMemcpyDeviceToHost), "h2 down");
+            long gdiff = 0;
+            for (size_t i = 0; i < g.size(); ++i) gdiff += g[i] != b[i];
+            const float e1a = timeit(ema), g1a = timeit(emg), e1b = timeit(ema), g1b = timeit(emg);
+            const float e5a = timeit(ema5), g5a = timeit(emg5), e5b = timeit(ema5), g5b = timeit(emg5);
+            std::printf("S %2d blk %d T %3d EMG: h0 EMG vs EMA %ld of %zu bf16 differ; us EMA %.2f / %.2f (%d launches) -> EMG "
+                        "%.2f / %.2f (2 launches, %+.2f); + ema_x %.2f / %.2f -> %.2f / %.2f (%+.2f)\n",
+                        S, blk, T, gdiff, g.size(), e1a, e1b, HC + 1, g1a, g1b, 0.5f * (g1a + g1b - e1a - e1b), e5a, e5b, g5a,
+                        g5b, 0.5f * (g5a + g5b - e5a - e5b));
+            bad_cases += gdiff != 0;
+        }
+        for (void* p : { dx, dxa, dh0, dh1, dia, die, dxe, die4, dh2 }) (void)hipFree(p);
     }
     /* one gather_rows bf16 of M rows of 5120 (contiguous, a reversed index), back to back: the body libr4d picks at M */
     {
