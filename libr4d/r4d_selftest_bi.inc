@@ -379,6 +379,9 @@ std::vector<Case> cases() {
     v.push_back({ "mhc_post n=5120 hc=4", "mhc_post", "mhc", { PI("n", 5120), PI("hc", 4), PS("dtype", "bf16") }, "" });
     v.push_back({ "mhc_post_collapse_rmsnorm n=5120 hc=4", "mhc_post_collapse_rmsnorm", "mhc",
                   { PI("n", 5120), PI("hc", 4), PF("eps", 1e-20), PS("dtype", "bf16") }, "" });
+    /* lever DPH (DRAFTER track round 68): the 256-lane-partition form; skipped where the library has no such op */
+    v.push_back({ "mhc_post_collapse_rmsnorm_l256 n=5120 hc=4", "mhc_post_collapse_rmsnorm_l256", "mhc",
+                  { PI("n", 5120), PI("hc", 4), PF("eps", 1e-20), PS("dtype", "bf16") }, "" });
     v.push_back({ "mhc_contract n=5120 hc=4", "mhc_contract", "mhc", { PI("n", 5120), PI("hc", 4), PS("dtype", "bf16") }, "" });
     v.push_back({ "stream_gate_add n=5120 hc=4", "stream_gate_add", "mhc",
                   { PI("n", 5120), PI("hc", 4), PF("eps", 1e-20), PF("gate_eps", 1e-6), PS("dtype", "bf16") }, "" });
