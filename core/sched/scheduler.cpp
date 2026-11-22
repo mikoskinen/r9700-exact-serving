@@ -4971,8 +4971,14 @@ int Scheduler::commit(StepResult& res) {
                  * proposal, or another token) is counted: the rows past it are rolled back above and computed again next step. */
                 const int64_t d0 = s.rp_diff;
                 for (int32_t j = 0; j < a; ++j) r.output.push_back(s.rp_toks[(size_t)s.rp_at++]);
+                /* tp8 loop W41: the accept rule stops at an end-of-generation token (advance_impl.h ADV_ACCEPT, accept_greedy
+                 * + collect_step's cut), ignore_eos or not -- so where the known token at the cut is one and the card sampled
+                 * it, the card agreed with every row (y[0, a] = the known tokens); only another sample, or a cut on any other
+                 * known token, is the card's disagreement. (pp_e2e w41: every one of 59 / 115 such steps in the drafted arms
+                 * was this cut, the card's token = the known EOG; a d53 reply under ignore_eos holds them too.) */
+                const bool eog_cut = a < e.n_spec && is_eog(s.rp_toks[(size_t)s.rp_at]);
                 r.output.push_back(prd_next(s, res.token ? res.token[i] : -1));
-                if (a < e.n_spec && s.rp_diff == d0) ++s.rp_diff;
+                if (a < e.n_spec && !eog_cut && s.rp_diff == d0) ++s.rp_diff;
                 if (s.rp_diff != d0) ++m_.prd_diff;
                 ++s.rp_steps;
                 ++m_.prd_steps;
