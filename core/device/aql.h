@@ -69,8 +69,25 @@ bool code_object_kernels(const void* elf, size_t size, std::vector<KernelMeta>* 
  * every live dispatch keeps, but not the acquire bookkeeping (the system acquire owed after a host wait or a lap stays
  * with the next real packet, which then gets exactly the scope it would have got without the aside packet), and it
  * never completes a pending rad_ride (the next real dispatch does, as without it). */
-enum : uint8_t { kFenceAcquireSystem = 1, kFenceReleaseSystem = 2, kFenceAside = 4 };
+enum : uint8_t { kFenceAcquireSystem = 1, kFenceReleaseSystem = 2, kFenceAside = 4, kFenceNoChain = 8 };
 void set_next_fence(uint8_t f);
+/* Lever CKN (DRAFTER track 23.11.2026 round 121): the next KERNEL launch on this thread (hipLaunchKernel) goes out with
+ * kFenceNoChain -- a lever CIK kernel's dispatch issued with its record OFF, as the IKA kernel it also is (the R48 width
+ * bound's path, cik_kept_off): a property of the dispatch, so its recording holds it unchained and every play of the tape
+ * issues it as an IKA kernel (ordered where the recording or lever CKO orders it). The bit never reaches a tape record or a
+ * packet. The engine marks one launch of one op around its issue (rad_dev_next_nochain(k) ... (0); k = 1 the op's first kernel,
+ * 2 its second, e.g. mhc_mix's finish after its split): every launch counts the mark down and the k-th takes it, and the closing
+ * call clears a mark no launch took. Nothing else changes: without lever CIK (KernelRec::cik false) the dispatch is
+ * today's. */
+void set_next_nochain(int k);   /* k >= 1: the k-th next kernel launch on this thread (1 = the next); 0 clears */
+/* Whether a lever CIK kernel's dispatch of `lanes` work-items goes out unchained: wider than the start's bound
+ * (RADIANCE_AQL_CIK_LANES, cik_too_wide) or marked by lever CKN. A kernel that does not chain under CIK (`cik` false: a named
+ * chained form or a plain kernel) is never touched. */
+inline bool cik_kept_off(bool cik, uint64_t lanes, uint64_t max, bool nochain) {
+    return cik && (lanes > max || nochain);
+}
+/* Lever CKN: one kernel launch against the thread's mark `k` (set_next_nochain): counts it down; true for the launch that takes it. */
+inline bool nochain_take(int& k) { return k > 0 && --k == 0; }
 
 /* ------------------------------------------------------------------ lever WAITK
  *

@@ -46,6 +46,12 @@ extern "C" int  rad_dev_chain_enabled(void);
  * `cik` RADIANCE_AQL_CIK -- "2" turns it on too (lever CIK with the plugin's chained forms); "1" leaves it to `pays` (lever
  * CIK's kernels chain inside the AQL backend either way). */
 extern "C" int  rad_dev_chain_decide(int pays, int aql, const char* cik);
+/* Lever CKN (DRAFTER track 23.11.2026 round 121; AQL backend only, aql.cpp): `k` >= 1 marks the calling thread's k-th next
+ * kernel launch (1 = the next) -- a lever CIK kernel then goes out unchained, as the IKA kernel it also is, and its recording
+ * holds it so (aql.h set_next_nochain); 0 clears a mark no launch consumed. An engine marks one launch of one op:
+ * rad_dev_next_nochain(k); issue; (0). Without lever CIK nothing changes. The radiance binary exports it; a plugin binds it
+ * weakly (an older binary: no mark). */
+extern "C" void rad_dev_next_nochain(int k);
 extern "C" void rad_dev_chain_infer(int pays);
 
 /* One range of a ranged copy: `bytes` from source offset `src` to destination offset `dst`, all

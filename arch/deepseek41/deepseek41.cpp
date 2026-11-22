@@ -2315,7 +2315,41 @@ static std::atomic<int> g_sw_walk{0}, g_sw_walk_ok{0}, g_sw_walk2_ok{0}, g_sw_wa
  * column strips, hc launches) as ONE gather_rows over h0 seen as [hc x T, D] rows (h0 is [Q, hc x D] packed, so row hc r + i
  * IS strip i of row r) by a plane ie4[hc r + i] = ie[r]: the same kernel copying the same rows (rule A; tools/dbench/ema r74:
  * h0 equal byte for byte at 16 x 2 / 8 x 5 / 16 x 5 / 32 x 5 / 1 x 5 / 3 x 2), hc - 1 launches and their ordered gaps off the
- * pass's head. Declared only beside EMA under the start env. */
+ * pass's head. Declared only beside EMA under the start env.
+ * + 8192 (DRAFTER track 23.11.2026 round 121, lever CKN; ckn_now below): under lever CIK, each stage's o_b at a query pass of
+ * at least ckn_rows() rows issues UNCHAINED (core rad_dev_next_nochain); + 16384 with it: at every row count; + 32768 (form F):
+ * the stage's attention mix FINISH unchained instead (o_b then plays unordered and unchained beside it, the ck0 form). */
+/* Lever CKN (DRAFTER track 23.11.2026 round 121; dspark_mhr + 8192, start env RADIANCE_DS41_DSPARK_CKN=N, N = 1..4096 sets the bit
+ * and the row bound, 0 = off at start; the bit alone in process uses the last bound, 33 by default): under lever CIK (B7's start
+ * env: RADIANCE_AQL_CIK=1 with IKA + CHI + CTA, fn4 aql_cik 1) each DSpark stage's o_b at a query pass of >= N rows (any row
+ * count while the bit 16384 is on too: dspark_mhr X + 8192 + 16384, in process) issues with
+ * the core's no-chain mark (aql.h set_next_nochain), so it is recorded and played as the IKA kernel it also is instead of a
+ * chained one. Why (drafter/out/r119/lq254-cktl-107.txt, the pair's leader, c16 = 8-sequence lanes, 40 rows, ck0 vs ck1 in
+ * process): DML leaves o_b UNORDERED behind the ordered mix finish; under CIK the finish goes AHEAD (a chained kernel behind a
+ * chained one) and lever CKO plays o_b chained to the base before the finish (aql.cpp PlayRun::put): its blocks dispatch while
+ * mix_split's blocks and the finish's waiting ones hold slots, land unevenly (aql.cpp's lever CRD note: up to 5 blocks of one
+ * kernel on one WGP) and the o_b gg_wk ends 42.7 us after the finish instead of 24.0 (its kernel 28.8 -> 57.2 us), x 3 stages:
+ * +57 us a pass, the whole of CIK's loss on that tape. Unchained, lever CKO keeps o_b's barrier bit behind the ahead finish: its
+ * blocks dispatch onto an idle card. At 32 rows (tape 111, o_b gg_wk3) the chained o_b cost +3.4 us a call only, hence the row
+ * bound. One card (drafter/kit/mes/ckn.cpp = this tail with q_a + kv and q_b chained ahead, 3 stages, cold weight sets; r121d,
+ * card clock, 3 stage windows a pass): which pass loses is decided by block placement, not by the form -- there the 32-row pass
+ * loses (aql_cik 1 393.8 vs aql_cik 0 349.5 us; CKN 347.6, form F 345.8) and the 20 / 40 / 48-row passes gain from the chain
+ * (CKN +14.4..+17.1 us, form F +10.1..+15.4); so the bound and the form are read on the pair, in process. Launch order only:
+ * the same kernel over the same bytes (rule A; ckn.cpp: 128 / 128 output compares identical); without CIK the mark changes no
+ * packet (aql_cik 0: every order's windows within 0.3 us). */
+static int ckn_env() {   /* -1 unset / not a number, 0 off, else the row bound */
+    const char* q = std::getenv("RADIANCE_DS41_DSPARK_CKN");
+    if (!q || !*q) return -1;
+    char* end = nullptr;
+    const long v = std::strtol(q, &end, 10);
+    if (end == q || *end || v < 0 || v > 4096) {
+        fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_CKN=%s is not 0..4096: lever CKN off at start\n", q);
+        return -1;
+    }
+    return (int)v;
+}
+static std::atomic<long long> g_ckn_passes{0}, g_ckf_passes{0};   /* the first-pass lines (o_b / form F) */
+extern "C" __attribute__((weak)) void rad_dev_next_nochain(int k);   /* core/device/device.h (lever CKN); absent = no mark */
 static std::atomic<int> g_sw_dmr{-1};
 static std::atomic<int> g_dsp_sdf{0};    /* lever SDD: the DSpark MoE's shexp_lane word (kMoeSdfBit or 0; set at each query pass) */
 static std::atomic<int> g_ema_bad{0};    /* lever EMA: a rank of this process could not declare it: off on every rank */
@@ -2385,9 +2419,10 @@ static int dmr_raw() {   /* the switch's value: level (v & 7) + lever DPR's bit 
         const int dlz = lz && lz[0] == '1' && !lz[1] ? 4096 : 0;
         if (lz && *lz && !dlz && std::strcmp(lz, "0"))
             fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_SL2=%s is not 0 / 1: lever SL2 not declared\n", lz);
+        const int dcz = ckn_env() > 0 ? 8192 : 0;   /* lever CKN (round 121): N >= 1 = on at start from N rows, 0 = off */
         int unread = -1;
         g_sw_dmr.compare_exchange_strong(unread, (e && e[0] >= '1' && e[0] <= '7' && !e[1] ? e[0] - '0' : 0) | dp | dq | dr | dk |
-                                                     dg | dz | dgz | dfz | dkz | dlz);
+                                                     dg | dz | dgz | dfz | dkz | dlz | dcz);
         v = g_sw_dmr.load(std::memory_order_relaxed);
     }
     return v;
@@ -2509,6 +2544,14 @@ static int sl2_env() {
     return !std::strcmp(q, "0") || !std::strcmp(q, "1") ? 1 : -1;
 }
 static bool sl2_now() { return (dmr_raw() & 4096) != 0; }
+static bool ckn_now() { return (dmr_raw() & 8192) != 0; }   /* lever CKN (round 121) */
+static bool ckn_all() { return (dmr_raw() & 16384) != 0; }  /* lever CKN at every row count (with 8192 / 32768) */
+static bool ckn_fin() { return (dmr_raw() & 32768) != 0; }  /* lever CKN form F: the stage mix's FINISH unchained (o_b then plays
+                                                             * unordered and unchained beside it, as without CIK) */
+static int64_t ckn_rows() {   /* lever CKN's row bound: the start env's N, else 33 (the 8-sequence lane's 5-row block = 40 rows) */
+    static const int v = ckn_env();
+    return v > 0 ? v : 33;
+}
 static std::atomic<int> g_dsp_sl2{0};   /* lever SL2: the LAST stage's shexp_lane word (g_dsp_sdf's value + kMoeLateBit; set at each query pass) */
 static std::atomic<long long> g_sl2_passes{0};   /* the first-pass line */
 static std::atomic<long long> g_a8k_passes{0};   /* the first-pass line */
@@ -3446,7 +3489,7 @@ extern "C" int rad_fn4_accepts(const char* name, int value) {
         return value == 0 || (value == 1 && g_sw_walk_ok.load(std::memory_order_relaxed)) ||
                (value == 2 && g_sw_walk2_ok.load(std::memory_order_relaxed)) ||
                (value == 3 && g_sw_walk_ok.load(std::memory_order_relaxed) && g_sw_walk3_ok.load(std::memory_order_relaxed)) ? 1 : -1;
-    if (!std::strcmp(name, "dspark_mhr")) return value >= 0 && value <= 8191 ? 1 : -1;   /* lever DMR (2: + fold c; 3: + pcn; 4: + DML; 5: + DOF; 6: + SDD; 7: + EMA; + 8: lever DPR; + 16: lever DPH; + 32: lever DQR; + 64: lever DKP; + 128: lever EMG; + 256: lever PFX; + 512: lever GSE; + 1024: lever DSF on GSE; + 2048: lever A8K; + 4096: lever SL2) */
+    if (!std::strcmp(name, "dspark_mhr")) return value >= 0 && value <= 65535 ? 1 : -1;   /* lever DMR (2: + fold c; 3: + pcn; 4: + DML; 5: + DOF; 6: + SDD; 7: + EMA; + 8: lever DPR; + 16: lever DPH; + 32: lever DQR; + 64: lever DKP; + 128: lever EMG; + 256: lever PFX; + 512: lever GSE; + 1024: lever DSF on GSE; + 2048: lever A8K; + 4096: lever SL2; + 8192: lever CKN (o_b); + 16384: CKN at every row count; + 32768: CKN form F (the mix finish)) */
     if (!std::strcmp(name, "dspark_hs"))   /* lever DHS: refused at 1 only where a rank tried its declare and failed; a node
                                               * that never declared it (the pipeline's follower: no drafter) takes the value and
                                               * issues as before (rad_fn4_value reports what the issue reads: hs_now) */
@@ -9807,12 +9850,36 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
                 for (int j = 0; j < m.gr; ++j)
                     lin_issue(x, m, L.o_a[(size_t)j], Tq, bcol(ob, j * gd, gd, Tq), L.wo_a[(size_t)j],
                               bcol(d.oa, j * c.o_rank, c.o_rank, Tq));
-            if (dml) mix_a();   /* lever DML: beside o_a, o_b unordered behind its finish (step()'s `late`) */
+            if (dml) {   /* lever DML: beside o_a, o_b unordered behind its finish (step()'s `late`) */
+                /* lever CKN form F (round 121, dspark_mhr + 32768): the mix op's SECOND launch (mhc_mix: split, then finish) unchained */
+                const bool ckf = ckn_fin() && (ckn_all() || Tq >= ckn_rows()) && rad_dev_next_nochain;
+                if (ckf) rad_dev_next_nochain(2);
+                mix_a();
+                if (ckf) {
+                    rad_dev_next_nochain(0);
+                    if (g.rank == 0 && si == 0 && g_ckf_passes.fetch_add(1, std::memory_order_relaxed) == 0)
+                        fprintf(stderr, "radiance: deepseek41: lever CKN form F: first query pass issued with each stage's attention mix "
+                                        "finish unchained (%lld rows, bound %lld%s; counted at issue: a recorded pass once)\n",
+                                (long long)Tq, (long long)ckn_rows(), ckn_all() ? ", every row count" : "");
+                }
+            }
             if (a8) {
                 const int64_t G = RAD_FP8_BLOCK, ok = m.gr * c.o_rank;
                 a8_gemm_issue(x, m, L.o_b, Tq, { d.a8bq, ok, 0, ok }, { d.a8bs, ok / G, 0, ok / G }, L.wo_b, { d.attn_out, D, 0, D });
             }
-            else lin_issue(x, m, L.o_b, Tq, brows(d.oa, Tq), L.wo_b, brows(d.attn_out, Tq));
+            else {
+                /* lever CKN (round 121): the o_b launch unchained under lever CIK at >= ckn_rows() rows (ckn_env's comment) */
+                const bool ckn = ckn_now() && (ckn_all() || Tq >= ckn_rows()) && rad_dev_next_nochain;
+                if (ckn) rad_dev_next_nochain(1);
+                lin_issue(x, m, L.o_b, Tq, brows(d.oa, Tq), L.wo_b, brows(d.attn_out, Tq));
+                if (ckn) {
+                    rad_dev_next_nochain(0);
+                    if (g.rank == 0 && si == 0 && g_ckn_passes.fetch_add(1, std::memory_order_relaxed) == 0)
+                        fprintf(stderr, "radiance: deepseek41: lever CKN: first query pass issued with each stage's o_b unchained "
+                                        "(%lld rows, bound %lld%s; counted at issue: a recorded pass once)\n",
+                                (long long)Tq, (long long)ckn_rows(), ckn_all() ? ", every row count" : "");
+                }
+            }
         }
         if (wsp_pre && si == 0) {   /* lever WSP: part 1 beside stage 0's attention all-reduce on LANE 1, issued right before it
                                      * behind a join from lane 0 (round 85, DECODE NOTE 03:16: issued behind the opaque all-reduce

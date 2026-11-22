@@ -151,6 +151,7 @@ thread_local bool       t_ours = false;
 
 inline hipError_t ret(hipError_t e) { t_err = e; t_ours = true; return e; }
 thread_local uint8_t    t_next_fence = 0;
+thread_local int        t_next_nochain = 0;   /* lever CKN (aql.h set_next_nochain): launches until the marked one */
 
 /* Whether any work was forwarded to a HIP stream (a stream this backend does not own). Until
  * then HIP's default stream is empty and synchronising it is answered here; asking HIP would
@@ -1589,8 +1590,12 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     /* A chained kernel (RadKernelChainFn, named r4dchain*): its record in the slot's tail. A lever CIK kernel (KernelRec::cik)
      * chains whatever the plugins were told (tp8 loop W8: RADIANCE_AQL_CIK=1 leaves rad_dev_chain_enabled to the engine).
      * tp8 loop R48: a CIK kernel's dispatch wider than RADIANCE_AQL_CIK_LANES goes out with its record off (cik_too_wide; unset =
-     * no bound), as an IKA kernel -- a property of the dispatch, so its recording holds it unchained too. */
-    const bool wide = cik_too_wide(k->cik, gx * gy * gz, cik_lanes_max());
+     * no bound), as an IKA kernel -- a property of the dispatch, so its recording holds it unchained too.
+     * Lever CKN (DRAFTER round 121): the same for a dispatch the engine marked (kFenceNoChain, aql.h set_next_nochain); the
+     * mark itself is stripped here, so the tape record and the packet carry the fence flags they carry without it. */
+    const bool nochain = (fence & kFenceNoChain) != 0;
+    fence = (uint8_t)(fence & ~kFenceNoChain);
+    const bool wide = cik_kept_off(k->cik, gx * gy * gz, cik_lanes_max(), nochain);
     const bool chain_cap = k->chained && !wide && (k->cik || rad_dev_chain_enabled()) && s->chain_ctr &&
                            n <= RAD_CHAIN_KARG_OFF;
     /* tp8 loop W9: fn4 aql_cik 0 -- a chain-capable kernel issues as the IKA kernel it also is; a tape records the capability and
@@ -2073,6 +2078,7 @@ std::atomic<int64_t> g_pageable_bytes{0};
 }  // namespace
 
 void set_next_fence(uint8_t f) { t_next_fence = f; }
+void set_next_nochain(int k) { t_next_nochain = k > 0 ? k : 0; }
 
 }  // namespace aql
 
@@ -5077,7 +5083,8 @@ hipError_t hipLaunchKernel(const void* f, dim3 g, dim3 b, void** args, size_t sh
         g_hip_streams_used.store(true, std::memory_order_relaxed);
         return real().launch ? real().launch(f, g, b, args, shm, st) : hipErrorNotSupported;
     }
-    const uint8_t fence = t_next_fence;
+    const bool marked = nochain_take(t_next_nochain);   /* lever CKN: the engine's mark on its k-th launch */
+    const uint8_t fence = (uint8_t)(t_next_fence | (marked ? kFenceNoChain : 0));
     t_next_fence = 0;
     std::string why;
     KernelRec* k = kernel_for(f, s->ord, &why);
@@ -5087,6 +5094,9 @@ hipError_t hipLaunchKernel(const void* f, dim3 g, dim3 b, void** args, size_t sh
     }
     return ret(dispatch(s, k, g, b, args, shm, fence) < 0 ? hipErrorLaunchFailure : hipSuccess);
 }
+
+/* Lever CKN (core/device/device.h): mark the calling thread's k-th next kernel launch (k >= 1), or clear a mark no launch took (0). */
+void rad_dev_next_nochain(int k) { set_next_nochain(k); }
 
 hipError_t hipMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width,
                             size_t height, hipMemcpyKind kind, hipStream_t st) {

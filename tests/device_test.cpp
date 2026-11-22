@@ -1972,6 +1972,35 @@ TEST(cik_bound_keeps_only_wide_cik_dispatches_unchained_and_unset_bounds_nothing
     CHECK(cik_too_wide(true, 5632000, b));           /* BG newcomer quant plays as IKA */
 }
 
+/* Lever CKN (DRAFTER track round 121): the engine's per-dispatch mark joins the width bound in one rule (aql.h cik_kept_off): a
+ * marked CIK dispatch goes out unchained at any width and under any bound, an unmarked one is decided by the bound alone (= the
+ * R48 rule above), and a kernel that does not chain under CIK (a named chained form, a plain kernel) is never touched. */
+TEST(ckn_mark_keeps_a_marked_cik_dispatch_unchained_and_changes_nothing_else) {
+    using rad::aql::cik_kept_off;
+    using rad::aql::cik_lanes_of;
+    using rad::aql::cik_too_wide;
+    const uint64_t none = cik_lanes_of(nullptr), b = cik_lanes_of("262144");
+    for (uint64_t lanes : {uint64_t(1), uint64_t(256), uint64_t(81920), uint64_t(262144), uint64_t(262145), uint64_t(20971520)})
+        for (uint64_t max : {none, b, uint64_t(1)}) {
+            CHECK_EQ(cik_kept_off(true, lanes, max, false), cik_too_wide(true, lanes, max));   /* unmarked: the bound alone */
+            CHECK(cik_kept_off(true, lanes, max, true));                                      /* marked: always unchained */
+            CHECK(!cik_kept_off(false, lanes, max, true));                                    /* not a CIK kernel: untouched */
+            CHECK(!cik_kept_off(false, lanes, max, false));
+        }
+    CHECK_EQ((int)rad::aql::kFenceNoChain & ((int)rad::aql::kFenceAcquireSystem | (int)rad::aql::kFenceReleaseSystem |
+                                             (int)rad::aql::kFenceAside), 0);   /* its own bit */
+    /* the mark's count-down (set_next_nochain(k), one call a kernel launch): the k-th launch takes it, none before or after */
+    using rad::aql::nochain_take;
+    for (int k = 0; k <= 4; ++k) {
+        int m = k, taken = 0, at = -1;
+        for (int launch = 1; launch <= 6; ++launch)
+            if (nochain_take(m)) { ++taken; at = launch; }
+        CHECK_EQ(taken, k ? 1 : 0);
+        if (k) CHECK_EQ(at, k);
+        CHECK_EQ(m, 0);
+    }
+}
+
 /* The source side of the same rule (libr4d/r4d_ika_list.inc is what libr4d built with R4D_IKA exports): every kernel
  * definition in libr4d whose identifier the list names starts with R4D_IKA_ENTRY(), and every definition that starts
  * with it is listed. A same-named kernel without the entry (another unit's anonymous namespace, say) would be treated as
