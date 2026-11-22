@@ -448,6 +448,149 @@ __global__ __launch_bounds__(kWalkThreads) void dspark_walk_wm_kernel(
     }
 }
 
+/* Lever W8S (DRAFTER track 22.11.2026 round 111; rule B for the proposals only -- the trunk verifies every draft): the WMMA
+ * form with the succ rows as INT8 codes and an f32 scale a vocabulary row (amax / 127, round to nearest, |q| <= 127; built by
+ * dspark_succ_q8_kernel below from markov_w2's bf16) -- a step reads half the bytes (a TP4 rank's shard 16.5 -> 8.4 MB). B = the
+ * codes widened exactly to bf16 (an integer of <= 7 bits is a bf16), the same 16 WMMAs in the same K order as the bf16 form
+ * (lane half h: r = 128 h + 8 j .. + 7 of K-step j), score = logits + scale[v] * C (f32 multiply, then the add). Deterministic;
+ * a sequence's scores depend only on its own predecessor row (batch-invariant), as the bf16 form's. LE as WKG's. */
+__device__ __forceinline__ uint32_t walk_pk_i8(uint32_t w, int k) {
+    const float a = (float)(int)(int8_t)(w >> (8 * k)), b = (float)(int)(int8_t)(w >> (8 * k + 8));
+    return __builtin_amdgcn_perm(__float_as_uint(b), __float_as_uint(a), 0x07060302u);
+}
+template <int LE = 0>
+__global__ __launch_bounds__(kWalkThreads) void dspark_walk_w8_kernel(
+    const float* __restrict__ logits, long lpitch, const int* __restrict__ anchor, long astride,
+    const unsigned long long* __restrict__ prev, long ppitch, int world,
+    const r4d_u16* __restrict__ pred, const int8_t* __restrict__ succ8, const float* __restrict__ sscale,
+    unsigned long long* __restrict__ keys, long kpitch, int* __restrict__ tokens, long tpitch,
+    int S, int step, int steps, int V, int N, int voff) { R4D_IKA_ENTRY();
+    __shared__ int sprev[16];
+    __shared__ unsigned long long sbest[16 * kWalkWaves];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, nl = lane & 15, h = lane >> 4;
+    const int ntile = (N + 15) >> 4;
+    for (int g0 = 0; g0 < S; g0 += 16) {
+        const int ng = S - g0 < 16 ? S - g0 : 16;
+        if (tid < ng) {
+            const int s = g0 + tid;
+            int p;
+            if (step == 0) {
+                p = anchor[(long)s * astride];
+            } else {
+                unsigned long long k = 0ull;
+                for (int w = 0; w < world; ++w) k = walk_umax(k, prev[(long)s * ppitch + 2 * w]);
+                p = walk_token(k);
+                if (blockIdx.x == 0) tokens[(long)s * tpitch + step - 1] = p;
+            }
+            sprev[tid] = p;
+        }
+        if (step == steps) continue;
+        __syncthreads();
+        r4d_u32x4 af[16];
+        {
+            const int p = nl < ng ? sprev[nl] : -1;
+            const bool ok = p >= 0 && p < V;
+            const r4d_u16* pr = pred + (long)(ok ? p : 0) * kWmR + 128 * h;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                r4d_u32x4 z = { 0u, 0u, 0u, 0u };
+                if (ok) z = *(const r4d_u32x4*)(pr + 8 * j);
+                af[j] = z;
+            }
+        }
+        unsigned long long best[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) best[i] = 0ull;
+        for (int t = blockIdx.x * kWalkWaves + wave; t < ntile; t += gridDim.x * kWalkWaves) {
+            const int v = t * 16 + nl;
+            const bool vl = v < N;
+            const long row = (long)(voff + (vl ? v : 0));
+            float lg[8];
+            if constexpr (LE != 0) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int sl = 8 * h + i;
+                    lg[i] = (vl && sl < ng) ? logits[(long)((g0 + sl) * steps + step) * lpitch + v] : 0.0f;
+                }
+            }
+            const int8_t* sr = succ8 + row * kWmR + 128 * h;
+            r4d_u32x4 qb[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) qb[j] = *(const r4d_u32x4*)(sr + 16 * j);
+            const float scv = sscale[row];
+            walk_v8f c = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const uint32_t w0 = qb[j >> 1][2 * (j & 1)], w1 = qb[j >> 1][2 * (j & 1) + 1];
+                r4d_u32x4 b;
+                b[0] = walk_pk_i8(w0, 0);
+                b[1] = walk_pk_i8(w0, 2);
+                b[2] = walk_pk_i8(w1, 0);
+                b[3] = walk_pk_i8(w1, 2);
+                c = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(__builtin_bit_cast(walk_v8bf, af[j]), __builtin_bit_cast(walk_v8bf, b), c);
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int sl = 8 * h + i;
+                if (vl && sl < ng) {
+                    const float l = LE != 0 ? lg[i] : logits[(long)((g0 + sl) * steps + step) * lpitch + v];
+                    const float m = scv * c[i];
+                    const float sc = l + m;
+                    best[i] = walk_umax(best[i], walk_key(sc, voff + v));
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            unsigned long long k = best[i];
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) {
+                const unsigned hi = __shfl_xor((unsigned)(k >> 32), o, 32);
+                const unsigned lo = __shfl_xor((unsigned)(k & 0xffffffffull), o, 32);
+                k = walk_umax(k, ((unsigned long long)hi << 32) | lo);
+            }
+            if (nl == 0) sbest[(8 * h + i) * kWalkWaves + wave] = k;
+        }
+        __syncthreads();
+        if (tid < ng) {
+            unsigned long long k = 0ull;
+            for (int w = 0; w < kWalkWaves; ++w) k = walk_umax(k, sbest[tid * kWalkWaves + w]);
+            if (k) atomicMax(&keys[(long)(g0 + tid) * kpitch], k);
+        }
+        __syncthreads();
+    }
+}
+/* W8S's codes: one wave a row of R = 256 bf16 (8 a lane): amax over the row (a wave max, order-free), scale = amax / 127 (f32,
+ * 1 for an all-zero row), q = rint(x / scale) clamped to +-127 (x / scale correctly rounded: no fast-math). */
+__global__ __launch_bounds__(256) void dspark_succ_q8_kernel(const r4d_u16* __restrict__ succ, int8_t* __restrict__ q8,
+                                                            float* __restrict__ scale, int rows) {
+    const int lane = threadIdx.x & 31, row = (int)blockIdx.x * 8 + (int)(threadIdx.x >> 5);
+    if (row >= rows) return;
+    const r4d_u32x4 w = *(const r4d_u32x4*)(succ + (long)row * kWmR + 8 * lane);
+    float x[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        x[2 * i] = __uint_as_float(w[i] << 16);
+        x[2 * i + 1] = __uint_as_float(w[i] & 0xffff0000u);
+    }
+    float am = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) am = fmaxf(am, fabsf(x[i]));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor(am, o, 32));
+    const float sc = am > 0.0f ? am / 127.0f : 1.0f;
+    uint32_t lo = 0, hi = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float q = rintf(x[i] / sc);
+        q = fminf(fmaxf(q, -127.0f), 127.0f);
+        const uint32_t b = (uint32_t)(uint8_t)(int8_t)(int)q;
+        if (i < 4) lo |= b << (8 * i); else hi |= b << (8 * (i - 4));
+    }
+    *(uint2*)(q8 + (long)row * kWmR + 8 * lane) = make_uint2(lo, hi);
+    if (lane == 0) scale[row] = sc;
+}
+
 /* Lever WSP (DRAFTER track round 84, 22.11.2026; op dspark_walk_part): the WMMA form's step 0 in two launches. Step 0's
  * predecessor is the anchor -- the pass's own input token, known before the head -- so its product pred[anchor] . succ^T need not
  * wait for the logits. PART 1 (dspark_walk_wm_pre_kernel) runs, per 16-column tile, the WMMA form's 16 WMMAs on the same A (the
@@ -576,7 +719,30 @@ static int g_walk_geo = walk_geo_env();
 extern "C" void r4d_walk_geo(int le, int pf, int tpw) {
     g_walk_le = le ? 1 : 0; g_walk_pf = pf ? 1 : 0; g_walk_tpw = tpw >= 1 && tpw <= 8 ? tpw : 4;
 }
-enum { WK_LOGITS = 0, WK_ANCHOR, WK_PREV, WK_PRED, WK_SUCC, WK_KEYS, WK_TOKENS };
+/* DRAFTER round 111: the walk's geometry IN PROCESS (fn4 drafter_bf's tens, r4d_ds41_ggml.hip): 0 = as loaded (RADIANCE_DS41_WALK_GEO /
+ * the bench hook), 1 = 004 (the served form), 2 = 104 (lever WKG: logits early; the same tokens at every geometry). */
+static int g_walk_geo_sw = 0;
+enum { WK_LOGITS = 0, WK_ANCHOR, WK_PREV, WK_PRED, WK_SUCC, WK_KEYS, WK_TOKENS, WK_SUCC8, WK_SSCALE };
+/* Lever W8S (round 111): RADIANCE_DS41_WALK_W8=1 at load (bench hook r4d_walk_w8): a WMMA-form call that ALSO carries succ's
+ * int8 codes [>= voff + N, 256] i8 and their row scales [>= voff + N] f32 (operands 7 / 8) takes dspark_walk_w8_kernel; without
+ * them, or off, the bf16 form as before. */
+static int walk_w8_env() {
+    const char* v = std::getenv("RADIANCE_DS41_WALK_W8");
+    return v && v[0] == '1' && !v[1];
+}
+static int g_walk_w8 = walk_w8_env();
+extern "C" void r4d_walk_w8(int on) { g_walk_w8 = on ? 1 : 0; }
+/* fn4 drafter_bf + 10 G + 100 W (r4d_ds41_ggml.hip): G the geometry switch above, W = W8S on (1) / as loaded (0). */
+static int g_walk_w8_sw = 0;
+extern "C" void r4d_walk_fn4(int geo, int w8) { g_walk_geo_sw = geo >= 0 && geo <= 2 ? geo : 0; g_walk_w8_sw = w8 ? 1 : 0; }
+extern "C" int r4d_walk_fn4_get() { return 10 * g_walk_geo_sw + 100 * g_walk_w8_sw; }
+/* W8S's codes from succ's bf16 rows [rows, 256] (bench / load-time): q8 [rows, 256] i8, scale [rows] f32. */
+extern "C" int r4d_walk_succ_q8(const void* succ, void* q8, void* scale, int rows, RadStream stream) {
+    if (!succ || !q8 || !scale || rows < 1 || ((uintptr_t)succ & 15) || ((uintptr_t)q8 & 7)) return R4D_NO(RAD_E_INVAL);
+    hipLaunchKernelGGL(dspark_succ_q8_kernel, dim3((unsigned)((rows + 7) / 8)), dim3(256), 0, (hipStream_t)stream,
+                       (const r4d_u16*)succ, (int8_t*)q8, (float*)scale, rows);
+    return R4D_RAW((int)hipGetLastError());
+}
 
 /* An f32 [rows, 2 * width] plane read as [rows, width] u64 (a key slot is two of them): its row pitch in u64,
  * or -1. */
@@ -635,15 +801,31 @@ extern "C" int r4d_rad_dspark_walk_step(const RadArgs* a, RadStream stream) {
      * so the same bits); the rule keeps 8 */
     if (g_walk_wm && form == 0 && R == kWmR) {
         (void)g_walk_geo;
-        const int tpw = g_walk_tpw;
+        const int tpw = g_walk_geo_sw ? 4 : g_walk_tpw;
+        const int wle = g_walk_geo_sw ? g_walk_geo_sw - 1 : g_walk_le, wpf = g_walk_geo_sw ? 0 : g_walk_pf;
         const unsigned wb = step < steps && N > 0 ? (unsigned)(((N + 15) / 16 + kWalkWaves * tpw - 1) / (kWalkWaves * tpw)) : 1u;
+        const RadTensor* s8 = (g_walk_w8 || g_walk_w8_sw) && a->n_t > WK_SSCALE ? r4d_opt(a, WK_SUCC8) : nullptr;
+        const RadTensor* ss = s8 ? r4d_opt(a, WK_SSCALE) : nullptr;
+        if (s8 && ss && s8->data && ss->data) {   /* lever W8S */
+            if (s8->dtype != RAD_I8 || ss->dtype != RAD_F32 || !r4d_contig(s8) || !r4d_contig(ss) ||
+                r4d_numel(s8) < (voff + N) * R || r4d_numel(ss) < voff + N || ((uintptr_t)s8->data & 15))
+                return R4D_NO(RAD_E_SHAPE);
+#define WK_W8(le) hipLaunchKernelGGL((dspark_walk_w8_kernel<le>), dim3(wb), dim3(kWalkThreads), 0, (hipStream_t)stream, \
+                           lg, (long)lpitch, (const int*)anchor->data, (long)astride, pv, (long)ppitch, (int)world, \
+                           (const r4d_u16*)pred->data, (const int8_t*)s8->data, (const float*)ss->data, ks, (long)kpitch, \
+                           (int*)tokens->data, (long)tpitch, (int)S, (int)step, (int)steps, (int)V, (int)N, (int)voff)
+            if (wle) WK_W8(1);
+            else WK_W8(0);
+#undef WK_W8
+            return R4D_RAW((int)hipGetLastError());
+        }
 #define WK_WM(le, pf) hipLaunchKernelGGL((dspark_walk_wm_kernel<le, pf>), dim3(wb), dim3(kWalkThreads), 0, (hipStream_t)stream, \
                            lg, (long)lpitch, (const int*)anchor->data, (long)astride, pv, (long)ppitch, (int)world, \
                            (const r4d_u16*)pred->data, (const r4d_u16*)succ->data, ks, (long)kpitch, \
                            (int*)tokens->data, (long)tpitch, (int)S, (int)step, (int)steps, (int)V, (int)N, (int)voff)
-        if (g_walk_le && g_walk_pf) WK_WM(1, 1);
-        else if (g_walk_le) WK_WM(1, 0);
-        else if (g_walk_pf) WK_WM(0, 1);
+        if (wle && wpf) WK_WM(1, 1);
+        else if (wle) WK_WM(1, 0);
+        else if (wpf) WK_WM(0, 1);
         else WK_WM(0, 0);
 #undef WK_WM
         return R4D_RAW((int)hipGetLastError());
