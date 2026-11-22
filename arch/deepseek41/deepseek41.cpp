@@ -7485,6 +7485,7 @@ static bool pp_tcopy_pass(const Model& m, const RadBatch* b, bool tband_pass) {
     return DT == b->n_tok;
 }
 static std::atomic<long long> g_tcopy_passes{0}, g_tcopy_rows{0};
+static std::atomic<long long> g_tband_bi{0};   /* tp8 loop F85: tail band passes BI did not segment, run through its segments */
 
 /* The rows a kv source's entry stores run over in a step of T rows and S sequences (the compressor chain's: ratio > 1
  * the bound on its completed blocks, step()'s `rows`; ratio 1 every row). */
@@ -13228,6 +13229,27 @@ static void step(RadCtx* x, const RadBatch* batch) {
             return;
         }
     }
+    /* tp8 loop F85: every OTHER tail band pass is step_bi's as well, in bi_segments' segments, when lever BI is declared -- fn4
+     * pp_tband 3 / 4 / 5 (D46 / D50 / D51) mark a DECODE lane's step as a tail band pass, and BI's route above segments a lone
+     * decode segment only above kBiMoe rows (pieces) / kBiNorm, and nothing at ds41_bi 0: lq257c-dc8s's 1-row decode step at
+     * pp_tband 4 and lq257b's first steps (RADIANCE_PP_TAIL_BAND=4 in force before the switch set's ds41_bi) fell to the refusal
+     * below. A decode segment in step_bi issues step()'s decode forms on the same rows (the forms every mixed pass gives its
+     * decode rows: loadid32); at ds41_bi 0 step_bi runs bi 1's segments (as PSK design 2's planned passes do). */
+    if (m.tband_j > 0 && m.pp && m.bi_sub && batch->draft_pass == 0 && rad_pp_query().reserved[2] == m.tband_j) {
+        static thread_local std::vector<BiSeg> ps4;
+        (void)bi_segments(x, m, batch, ps4);
+        if (!ps4.empty()) {
+            if (rad_rank(x) == 0) {
+                const long long n = g_tband_bi.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n == 1 || n % 4096 == 0)
+                    fprintf(stderr, "radiance: deepseek41: tp8 loop F85: %lld tail band passes that lever BI does not segment ran "
+                                    "through its segments (this one step %d: %zu segment(s), %lld rows, ds41_bi %d)\n", n,
+                            batch->step, ps4.size(), (long long)batch->n_tok, bi_now());
+            }
+            step_bi(x, m, batch, ps4);
+            return;
+        }
+    }
     /* tp8 loop P41 step 4: a REVERSE pass (the engine's word: a lone prompt chunk) is step_bi's too, as its one segment */
     if (m.rband && m.pp && batch->draft_pass == 0 && batch->n_seq == 1 && rad_pp_query().reserved[3] == m.rb.l) {
         int64_t Dn = 0, DT = 0;
@@ -13271,8 +13293,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
         return;
     }
     if (t_tband) {   /* tp8 loop D39 step 2c: the same for a tail band pass (the route above takes every lone one) */
-        rad_step_fail(x, "deepseek41: RADIANCE_DS41_PP_TBAND: a tail band pass of several prompts reached the unsegmented step "
-                         "(ds41_bi 0 and no PSK plan; run it with ds41_bi > 0)");
+        rad_step_fail(x, "deepseek41: RADIANCE_DS41_PP_TBAND: a tail band pass reached the unsegmented step (lever BI is not "
+                         "declared: RADIANCE_DS41_BI at start; tp8 loop F85)");
         return;
     }
     const bool run_head = part != RAD_PP_PART_TAIL;
