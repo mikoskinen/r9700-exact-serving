@@ -2328,8 +2328,9 @@ struct PrdRun {
 };
 int32_t prd_tok(uint64_t id, int64_t q, bool shifted) { return 3000 + (int32_t)((7 * q + 13 * (int64_t)id) % 1000) + (shifted ? 1 : 0); }
 PrdRun prd_run(int64_t blocks, bool env) {
+    /* tp8 loop R67: PRD is ON BY DEFAULT (env unset = on), so the control arm says =0 (the recompute before) */
     struct Env { ~Env() { unsetenv("RADIANCE_SCHED_PREEMPT_REPLAY"); } } guard;
-    if (env) setenv("RADIANCE_SCHED_PREEMPT_REPLAY", "1", 1); else unsetenv("RADIANCE_SCHED_PREEMPT_REPLAY");
+    setenv("RADIANCE_SCHED_PREEMPT_REPLAY", env ? "1" : "0", 1);
     PrdRun out;
     Fixture f;
     f.build(blocks, /*states=*/64);
@@ -9627,6 +9628,10 @@ TEST(the_head_of_the_queue_blocks_admission_behind_it) {
  * stages prompt ++ output at positions 0.., its conv cursor starts over, and its client's stream
  * goes on with no token repeated or skipped. */
 TEST(a_preempted_request_continues_its_stream_exactly) {
+    /* the recompute's own form (lever PRD off: RADIANCE_SCHED_PREEMPT_REPLAY=0; PRD's form is p57_* and
+     * a_preempted_ring_sequence_under_prd_prefills_its_prompt_cold_then_replays_its_output) */
+    struct Env { ~Env() { unsetenv("RADIANCE_SCHED_PREEMPT_REPLAY"); } } guard;
+    setenv("RADIANCE_SCHED_PREEMPT_REPLAY", "0", 1);
     server::Sink sink;
     Fixture f;
     f.build(/*blocks=*/20, /*states=*/64);
@@ -9676,6 +9681,8 @@ TEST(a_preempted_request_continues_its_stream_exactly) {
  * output it replays: the prompt runs in chunks that end at the floor, then each output token a step,
  * attending as its decode step did, and the stream still goes on exactly. */
 TEST(a_preempted_ring_sequence_replays_its_output_a_token_a_step) {
+    struct Env { ~Env() { unsetenv("RADIANCE_SCHED_PREEMPT_REPLAY"); } } guard;   /* the recompute's form: PRD off */
+    setenv("RADIANCE_SCHED_PREEMPT_REPLAY", "0", 1);
     server::Sink sink;
     Fixture f;
     f.build(/*blocks=*/20, /*states=*/64);
@@ -9736,6 +9743,67 @@ TEST(a_preempted_ring_sequence_replays_its_output_a_token_a_step) {
     const std::vector<int32_t> want = { 100, 102 };
     CHECK(f.sch.find(a)->output == want);
     CHECK_EQ(sink.n_produced(), (int64_t)2);
+}
+
+/* tp8 loop R67: lever PRD is ON BY DEFAULT (RADIANCE_SCHED_PREEMPT_REPLAY unset). The same ring sequence and preemption as
+ * above: the prompt is planned again as its COLD run (chunks to the prompt's end, the last one samples, as the first run's
+ * did), the card's sample there is checked against the known first output token and not sent again, and the stream goes on
+ * exactly with the next token. */
+TEST(a_preempted_ring_sequence_under_prd_prefills_its_prompt_cold_then_replays_its_output) {
+    unsetenv("RADIANCE_SCHED_PREEMPT_REPLAY");
+    server::Sink sink;
+    Fixture f;
+    f.build(/*blocks=*/20, /*states=*/64);
+    f.kv.ring_w = 16;
+    CHECK_OK(f.start());
+    auto r = f.request(160, 64);
+    r->sink = &sink;
+    const uint64_t a = f.add(std::move(r));
+    const uint64_t b = f.submit(160, 64, /*priority=*/5);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK(f.kv.has_runtime_window(a));
+    f.commit_plain(100);
+    REQUIRE(f.sch.step() != nullptr);              /* both need a block at 160: a is preempted */
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Preempted);
+    CHECK_EQ(f.sch.metrics().prd_kept, 1);
+    f.commit_plain(101);
+    CHECK_OK(f.sch.cancel(b));
+    CHECK_OK(f.sch.reap(b));
+    CHECK_EQ(sink.n_produced(), (int64_t)1);
+
+    int64_t at = 0;
+    int sampled = 0;
+    for (int k = 0; k < 8 && at < 160; ++k) {
+        REQUIRE(f.sch.step() != nullptr);
+        REQUIRE_EQ(f.sch.plan().e.size(), (size_t)1);
+        const StepEntry& e = f.sch.plan().e[0];
+        CHECK_EQ(e.seq, a);
+        CHECK_EQ(e.ctx_len, at);
+        at += e.n_tokens;
+        CHECK(at <= 160);
+        sampled += e.produces_token ? 1 : 0;
+        CHECK_EQ(e.produces_token, at == 160);   /* only the prompt's last chunk samples: the cold run's form */
+        f.commit_plain(100);                       /* the card's sample = the known first token */
+    }
+    CHECK_EQ(at, 160);
+    CHECK_EQ(sampled, 1);
+    CHECK_EQ(sink.n_produced(), (int64_t)1);       /* the known token is not sent again */
+    CHECK_EQ(f.sch.metrics().prd_done, 1);
+    CHECK_EQ(f.sch.metrics().prd_diff, 0);
+    const RadBatch* rb = f.sch.step();             /* the request decodes on from its last token */
+    REQUIRE(rb != nullptr);
+    CHECK_EQ(f.sch.plan().e[0].ctx_len, 160);
+    CHECK_EQ(f.sch.plan().e[0].n_tokens, 1);
+    CHECK(f.sch.plan().e[0].produces_token);
+    CHECK_EQ(rb->token_ids[0], 100);
+    CHECK_EQ(rb->positions[0], 160);
+    f.commit_plain(102);
+    const std::vector<int32_t> want = { 100, 102 };
+    CHECK(f.sch.find(a)->output == want);
+    CHECK_EQ(sink.n_produced(), (int64_t)2);
+    server::SinkToken got[4];
+    REQUIRE_EQ(sink.read(got, 4), (size_t)2);
+    CHECK_EQ(got[0].token, 100); CHECK_EQ(got[1].token, 102);
 }
 
 /* ================================================================== media rows across chunks */

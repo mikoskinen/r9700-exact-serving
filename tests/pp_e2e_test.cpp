@@ -6995,7 +6995,8 @@ TEST(preemption_by_recompute_on_the_pipeline_serves_one_process_tokens) {
         if (only && !std::strstr(a.name, only)) continue;
         std::vector<std::string> env = cat(kSplitEnv, { "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" });
         if (a.best) env = cat(env, kBest);
-        if (a.prd) env = cat(env, { "RADIANCE_SCHED_PREEMPT_REPLAY=1" });
+        /* tp8 loop R67: lever PRD is ON BY DEFAULT -- the recompute arms say =0 (their form before), the PRD arms =1 */
+        env.push_back(a.prd ? "RADIANCE_SCHED_PREEMPT_REPLAY=1" : "RADIANCE_SCHED_PREEMPT_REPLAY=0");
         /* tp8 loop F84: BEST's shape names every preemption and its recompute's resume (RADIANCE_SCHED_PREEMPT_LOG=1, a log line only);
          * the other arms run without it (no such line) */
         if (a.best) env.push_back("RADIANCE_SCHED_PREEMPT_LOG=1");
@@ -7155,7 +7156,9 @@ TEST(f84_form_split_preemption_by_recompute_rereads_prefill_rows_host_repro) {
     }
     double pre_f = 0, pre_0 = 0;
     long long pool_f = 0, pool_0 = 0;
-    const std::vector<std::vector<int32_t>> got_f = one_run(kFs, hi, &pre_f, &pool_f);
+    /* tp8 loop R67: lever PRD is ON BY DEFAULT -- F84's own form is the recompute's (=0) */
+    const std::vector<std::string> kOff = { "RADIANCE_SCHED_PREEMPT_REPLAY=0" };
+    const std::vector<std::vector<int32_t>> got_f = one_run(cat(kFs, kOff), hi, &pre_f, &pool_f);
     fprintf(stderr, "    form split, one process, pool %lld tokens (%d MiB): %.0f preemption(s)\n", pool_f, hi, pre_f);
     REQUIRE_EQ(got_f.size(), ref_f.size());
     const int d_f = cmp("form split, one process preempted vs its unpreempted reference", ref_f, got_f);
@@ -7166,7 +7169,7 @@ TEST(f84_form_split_preemption_by_recompute_rereads_prefill_rows_host_repro) {
         long long q0 = 0;
         ref_0 = one_run({}, 0, &p0, &q0);
     }
-    const std::vector<std::vector<int32_t>> got_0 = one_run({}, hi, &pre_0, &pool_0);
+    const std::vector<std::vector<int32_t>> got_0 = one_run(kOff, hi, &pre_0, &pool_0);
     fprintf(stderr, "    no split, one process, pool %lld tokens (%d MiB): %.0f preemption(s)\n", pool_0, hi, pre_0);
     const int d_0 = cmp("no split (control), one process preempted vs unpreempted", ref_0, got_0);
     CHECK(pre_f > 0);
@@ -7187,7 +7190,8 @@ TEST(f84_form_split_preemption_by_recompute_rereads_prefill_rows_host_repro) {
     /* the pair at BEST's shape (W(1,3), 4 lanes BG 2) with the split, at its own preempting pool (the case above's bisect), named */
     const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
                                              "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
-    const std::vector<std::string> penv = cat(cat(kSplitEnv, kBest), cat(kFs, { "RADIANCE_SCHED_PREEMPT_LOG=1" }));
+    /* (=0: the recompute's form; the PRD arm below appends =1, applied in order) */
+    const std::vector<std::string> penv = cat(cat(kSplitEnv, kBest), cat(kFs, { "RADIANCE_SCHED_PREEMPT_LOG=1", "RADIANCE_SCHED_PREEMPT_REPLAY=0" }));
     const std::vector<std::string> ex = preempt_shape(4);
     auto ppool_at = [&](int mib) -> long long {
         Serving pr;
@@ -7384,8 +7388,8 @@ TEST(w41_prd_on_the_f84_form_split_bed_serves_the_unpreempted_tokens) {
         CHECK_EQ(one.refused, 0LL);
         if (f.ds) {
             CHECK(one.rsteps > 0 && one.rtok > 2 * one.rsteps);   /* the known tokens ride the drafter's count */
-            /* the negative control: the same pool without PRD */
-            const Run neg = run(model, "", cat(preempt_shape(0), spec), kFs, m1);
+            /* the negative control: the same pool without PRD (=0: on by default since tp8 loop R67) */
+            const Run neg = run(model, "", cat(preempt_shape(0), spec), cat(kFs, { "RADIANCE_SCHED_PREEMPT_REPLAY=0" }), m1);
             REQUIRE(neg.ok);
             prd_line("one process, no PRD (control)", neg);
             CHECK(neg.pre > 0);

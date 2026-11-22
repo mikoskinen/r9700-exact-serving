@@ -307,14 +307,16 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
          * wrote them as decode verify rows -- other sum orders (LEVERS BI FLIP 49 / BI-x3), and a later decode reads them. With it,
          * the prompt is prefilled again as its cold run's (target = the prompt), and the reply rides decode verify steps with the
          * known tokens as the proposal: the rows a decode step writes whatever its verify shape (what load identity shows). The
-         * leader's scheduler only; unset = today. */
+         * leader's scheduler only. ON BY DEFAULT since tp8 loop R67 (23.11.: lq259-prd = the D53 cell 32 / 32 twice, 0 card
+         * disagreements in 4,933 replay steps; lq260-prds = no cost unpreempted, every text = lq252's; BEST's start names it):
+         * unset or 1 = on, RADIANCE_SCHED_PREEMPT_REPLAY=0 = the recompute before (UPDATE 37's program). */
         const char* e = std::getenv("RADIANCE_SCHED_PREEMPT_REPLAY");
-        prd_on_ = e && !std::strcmp(e, "1");
+        prd_on_ = !(e && !std::strcmp(e, "0"));
         if (prd_on_ && lane_ <= 0)
-            RAD_INFO("scheduler: RADIANCE_SCHED_PREEMPT_REPLAY=1 (tp8 loop P57, lever PRD) -- a request preempted by recompute prefills its "
+            RAD_INFO("scheduler: RADIANCE_SCHED_PREEMPT_REPLAY=1 (tp8 loop P57, lever PRD%s) -- a request preempted by recompute prefills its "
                      "prompt again as its cold run and replays its output as decode verify rows (the known tokens as the proposal, "
                      "nothing sent again); a request with a grammar, penalties, a thinking budget, scores or an embedding recomputes "
-                     "as before");
+                     "as before", e ? "" : "; on by default since tp8 loop R67, =0 = the recompute before");
     }
     {   /* tp8 loop D56 (fn4 sched_lane_room, RADIANCE_SCHED_LANE_ROOM its start value): the room gates count every lane's runners
          * (room_runners); 0 = this lane's (today). The switch is read at every gate; the start line once. */
