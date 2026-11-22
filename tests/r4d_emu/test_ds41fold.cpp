@@ -196,14 +196,31 @@ void kv_case(const KvCase& c, uint32_t seed) {
         expect(launch(r4d_rad_rmsnorm_rope_roundtrip_kv_store, t, 7, pk) == RAD_OK, name,
                "rmsnorm_rope_roundtrip_kv_store");
     }
+    /* tp8 loop W43 (the DRAFTER's lever DKF: the DSpark context pass's fold writes y IN PLACE over its own input rows): the fold with
+     * y = x (one buffer holding x) gives the fold's y and cache to the byte -- the kernel reads its row before any store (one
+     * workgroup a row, the row through LDS across the barriers) */
+    std::vector<uint16_t> y3 = x, kv3((size_t)(nb * bs * n), 0x5a5a);
+    {
+        std::vector<RadParam> pk = p;
+        pk.push_back(pint("block_size", bs));
+        pk.push_back(pstr("kv_dtype", "bf16"));
+        RadTensor t[7] = { tens(y3.data(), RAD_BF16, { M, n }), tens(w, wdt, { n }), tens(y3.data(), RAD_BF16, { M, n }),
+                           tens(cs.data(), RAD_F32, { tab, c.rot }), tens(pos.data(), RAD_I32, { M }),
+                           tens(slot.data(), RAD_I32, { M }), tens(kv3.data(), RAD_BF16, { nb, 1, bs, n }) };
+        expect(launch(r4d_rad_rmsnorm_rope_roundtrip_kv_store, t, 7, pk) == RAD_OK, name,
+               "rmsnorm_rope_roundtrip_kv_store in place");
+    }
+    const long long dyi = diff(y2, y3), dki = diff(kv2, kv3);
+    expect(dyi == 0, name, "in place (y = x): y differs from the fold's", dyi, (long long)y2.size());
+    expect(dki == 0, name, "in place (y = x): the cache differs from the fold's", dki, (long long)kv2.size());
     const long long dy = diff(y1, y2), dk = diff(kv1, kv2);
     long long stored = 0;
     for (size_t i = 0; i < kv1.size(); ++i) stored += kv1[i] != 0x5a5a;
     expect(dy == 0, name, "y differs from rmsnorm_rope_roundtrip's", dy, (long long)y1.size());
     expect(dk == 0, name, "the cache differs from kv_store's", dk, (long long)kv1.size());
     expect(stored > 0, name, "the reference stored nothing (the fixture maps no slot)", stored, 0);
-    std::printf("fold c  %-44s y differ %lld of %lld, cache differ %lld of %lld (%lld stored)\n", name.c_str(), dy,
-                (long long)y1.size(), dk, (long long)kv1.size(), stored);
+    std::printf("fold c  %-44s y differ %lld of %lld, cache differ %lld of %lld (%lld stored); in place %lld / %lld\n", name.c_str(), dy,
+                (long long)y1.size(), dk, (long long)kv1.size(), stored, dyi, dki);
 }
 
 /* ============================================================ fold d (the fixture of test_ds41attn.cpp) */
