@@ -7173,6 +7173,17 @@ TEST(f84_form_split_preemption_by_recompute_rereads_prefill_rows_host_repro) {
     CHECK(pre_0 > 0);
     CHECK_EQ(d_0, 0);
     CHECK(d_f > 0);   /* F84 on the host: the recompute re-prefills decode-written rows */
+    /* tp8 loop P57: lever PRD (RADIANCE_SCHED_PREEMPT_REPLAY=1) at the same preempting pool -- the prompt re-prefilled as its cold run,
+     * the reply replayed as decode rows: every request = the unpreempted reference */
+    {
+        double pre_r = 0;
+        long long pool_r = 0;
+        const std::vector<std::vector<int32_t>> got_r = one_run(cat(kFs, { "RADIANCE_SCHED_PREEMPT_REPLAY=1" }), hi, &pre_r, &pool_r);
+        fprintf(stderr, "    form split + lever PRD, one process, pool %lld tokens (%d MiB): %.0f preemption(s)\n", pool_r, hi, pre_r);
+        REQUIRE_EQ(got_r.size(), ref_f.size());
+        CHECK(pre_r > 0);
+        CHECK_EQ(cmp("form split + lever PRD, one process preempted vs its unpreempted reference", ref_f, got_r), 0);
+    }
     /* the pair at BEST's shape (W(1,3), 4 lanes BG 2) with the split, at its own preempting pool (the case above's bisect), named */
     const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
                                              "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
@@ -7225,6 +7236,26 @@ TEST(f84_form_split_preemption_by_recompute_rereads_prefill_rows_host_repro) {
     CHECK(pre_p > 0);
     CHECK_EQ(named, (long long)pre_p);
     CHECK(d_p > 0);
+    /* tp8 loop P57: lever PRD on the pair at the same pool (the leader's env; node-own) -- = the one-process reference */
+    {
+        Serving pr;
+        REQUIRE(pr.start("1,3", ex, cat(penv, { "RADIANCE_SCHED_PREEMPT_REPLAY=1", "RADIANCE_HOST_VRAM_MIB=" + std::to_string(hi) })));
+        const std::vector<std::vector<int32_t>> got_r = preempt_set(pr.port);
+        const double pre_r = metric(get(pr.port, "/metrics"), "vllm:num_preemptions_total");
+        kill(pr.lead.child.pid, SIGTERM);
+        CHECK_EQ(pr.lead.finish(60), 0);
+        CHECK_EQ(pr.fol.finish(30), 0);
+        const std::string rlog = pr.lead.output();
+        auto count = [&](const char* t) { long long n = 0; for (size_t at = rlog.find(t); at != std::string::npos; at = rlog.find(t, at + 1)) ++n; return n; };
+        const long long kept = count("its output replays in decode form"), done = count(" output tokens in decode form: ");
+        fprintf(stderr, "    form split + lever PRD, the pair at BEST's shape, pool %lld tokens (%d MiB): %.0f preemption(s), PRD lines %lld kept / "
+                        "%lld replayed\n", pool_in(rlog), hi, pre_r, kept, done);
+        REQUIRE_EQ(got_r.size(), ref_f.size());
+        CHECK(pre_r > 0);
+        CHECK(kept > 0);
+        CHECK(done > 0);
+        CHECK_EQ(cmp("form split + lever PRD, the pair preempted vs one process unpreempted", ref_f, got_r), 0);
+    }
 }
 
 /* tp8 loop W41 (DECODE round 73): PREFILL's lever PRD (QUEUE P57, RADIANCE_SCHED_PREEMPT_REPLAY=1: a request preempted by
