@@ -75,6 +75,22 @@ static __host__ __device__ __forceinline__ int32_t exl3r4d_max4(int32_t a, int32
 #ifndef EXL3R4D_ABLATE_DECODE  // 1: skip the trellis decode (the raw words are the fragment)
 #define EXL3R4D_ABLATE_DECODE 0
 #endif
+// X19 (tp8 loop DECODE round 71, COORDINATOR 19:43 22.11.: "the decoded f16 by table lookup instead of the per-weight hash
+// arithmetic" -- X6m's named next target, reasoned away on 12.11. (1U-X3D feasibility read: 'LUT (65536-state 128 KB > LDS)') and never
+// timed): EXL3R4D_X19_LUT -- the K = 2 X3D-F decode (decode_frags_x3d, the served K2 kernels' decode at every exl3_x3d / exl3_x6w value)
+// with each state's S = 0x6400 + bytesum(state * 0x83DCD12D) READ from a table instead of computed (2 v_pk_mul_lo_u16 + 2 v_mad_u32_u16
+// + 2 v_sad a window of two states): the state's byte offset is ONE v_mad_u32_u16 (op_sel picks the window's half), then one 16-bit load.
+//   1 = EXACT: the whole 65,536-entry u16 table (128 KiB, constexpr, in device memory), one global_load_u16 a state -- the same S bits by
+//       construction (bytes must equal the served kernel's);
+//   2 = TIMING ONLY (wrong bytes on purpose, never shipped): the LDS form's rate bound -- gfx1201 gives a workgroup at most 64 KiB of LDS
+//       and an exact table needs >= 65,536 x 10 bits = 80 KiB, so no exact LDS form exists; this one reads a 4,096-entry table (8 KiB,
+//       each workgroup fills it at entry from the hash: 2,048 hash_pairs) with the state's low 12 bits (one more v_and a window): an LDS
+//       gather a state at today's occupancy (4 eight-wave workgroups a WGP keep <= 32 KiB each).
+// Under either value the K2 SW pin (EXL3R4D_X6_SGB 1's sched_group_barrier counts are the hash decode's) is not applied; the
+// unpinned served form is EXL3R4D_X6_SGB 0's build (the bench's base0 arm).
+#ifndef EXL3R4D_X19_LUT
+#define EXL3R4D_X19_LUT 0
+#endif
 // DIAGNOSTIC, never shipped (KL decomposition, 2026-10-16): 1 rounds every expert GEMM input -- each rotated
 // 128-feature block of x (gate, up) and of h (down) -- through the baseline's E4M3 quantiser (libr4d
 // r4d_quant_act_fp8.hip: scale amax/448, 1 for a zero block, clamp +-448, v_cvt_pk_fp8_f32) and back, so the KL
@@ -480,15 +496,75 @@ static __device__ __forceinline__ v8h decode_frag_x3d(unsigned w0, unsigned w1, 
 // w = f16(S kinv + kbias); the GEMM's caller applies the affine map to its f32 sums instead (moe_pass: acc kinv + kbias
 // sum_k x_k, the row sums from one more WMMA against ones). Its own reference (rule B): each weight is no longer rounded
 // to f16, so y moves by about that rounding (~2e-4 of |y|, tp8/dev/x4/fold.py); deterministic and per row as before.
+#if EXL3R4D_X19_LUT == 1
+struct X19Tab { unsigned short v[65536]; };
+static constexpr X19Tab x19_make() {   // S's f16 bits a state: 0x6400 + bytesum(state * 0x83DCD12D mod 2^32) (codebook_pair's)
+  X19Tab t{};
+  for (unsigned s = 0; s < 65536u; ++s) {
+    const unsigned h = s * 0x83DCD12Du;
+    t.v[s] = (unsigned short)(0x6400u + (h & 255u) + ((h >> 8) & 255u) + ((h >> 16) & 255u) + (h >> 24));
+  }
+  return t;
+}
+static __device__ const X19Tab exl3r4d_x19_tab = x19_make();
+#elif EXL3R4D_X19_LUT == 2
+static __shared__ unsigned short exl3r4d_x19_lds[4096];
+// each workgroup at entry (exl3r4d_gemm_x3d_kernel, uniform control flow): states 0 .. 4095 by hash_pair, two a dword, then a barrier
+static __device__ __forceinline__ void x19_fill() {
+  for (unsigned i = threadIdx.x; i < 2048u; i += blockDim.x) {
+    unsigned ha, hb;
+    hash_pair((2u * i) | (2u * i + 1u) << 16, ha, hb);
+    reinterpret_cast<unsigned*>(exl3r4d_x19_lds)[i] = sad_hi(hb, sad_lo(ha, 0x64006400u));
+  }
+  __syncthreads();
+}
+#endif
+#if EXL3R4D_X19_LUT
+// two states -> one dword of their S bits (first state in the low half): HI = the windows' high halves (run 0), else the low (run 1)
+template <bool HI>
+static __device__ __forceinline__ unsigned x19_pair(unsigned wa, unsigned wb) {
+  unsigned oa, ob;
+#if EXL3R4D_X19_LUT == 2
+  wa &= 0x0FFF0FFFu; wb &= 0x0FFF0FFFu;   // TIMING ONLY: 4,096 entries
+#endif
+  if constexpr (HI) {
+    asm("v_mad_u32_u16 %0, %1, 2, 0 op_sel:[1,0,0,0]" : "=v"(oa) : "v"(wa));
+    asm("v_mad_u32_u16 %0, %1, 2, 0 op_sel:[1,0,0,0]" : "=v"(ob) : "v"(wb));
+  } else {
+    asm("v_mad_u32_u16 %0, %1, 2, 0" : "=v"(oa) : "v"(wa));
+    asm("v_mad_u32_u16 %0, %1, 2, 0" : "=v"(ob) : "v"(wb));
+  }
+#if EXL3R4D_X19_LUT == 1
+  const char* t = reinterpret_cast<const char*>(exl3r4d_x19_tab.v);
+#else
+  const char* t = reinterpret_cast<const char*>(exl3r4d_x19_lds);
+#endif
+  const unsigned lo = *reinterpret_cast<const unsigned short*>(t + oa), hi = *reinterpret_cast<const unsigned short*>(t + ob);
+  return lo | hi << 16;
+}
+#endif
+
 template <int NPW, bool FOLD = false>
 static __device__ __forceinline__ void decode_frags_x3d(const unsigned (&w0)[NPW], const unsigned (&w1)[NPW],
                                                         const unsigned (&sx)[4], v8h (&out)[NPW]) {
   constexpr int N = 4 * NPW;
-  unsigned win[N], pa[N], pb[N], ha[N], hb[N];
+  unsigned win[N];
 #pragma unroll
   for (int j = 0; j < NPW; j++)
 #pragma unroll
     for (int i = 0; i < 4; i++) win[4 * j + i] = __builtin_amdgcn_alignbit(w0[j], w1[j], sx[i]);
+#if EXL3R4D_X19_LUT
+  unsigned sm[NPW][4];   // X19: the S pairs by table, slot q as below (0 / 1 = run 0 = high halves, 2 / 3 = run 1 = low halves)
+#pragma unroll
+  for (int j = 0; j < NPW; j++) {
+    const int b = 4 * j;
+    sm[j][0] = x19_pair<true>(win[b + 0], win[b + 1]);
+    sm[j][1] = x19_pair<true>(win[b + 2], win[b + 3]);
+    sm[j][2] = x19_pair<false>(win[b + 0], win[b + 1]);
+    sm[j][3] = x19_pair<false>(win[b + 2], win[b + 3]);
+  }
+#else
+  unsigned pa[N], pb[N], ha[N], hb[N];
 #pragma unroll
   for (int k = 0; k < N; k++) asm("v_pk_mul_lo_u16 %0, %1, %2 op_sel_hi:[0,1]" : "=v"(pa[k]) : "v"(win[k]), "s"(0x83DC0000u));
 #pragma unroll
@@ -516,6 +592,7 @@ static __device__ __forceinline__ void decode_frags_x3d(const unsigned (&w0)[NPW
     sm[j][2] = sad_hi(ha[b + 1], lo[j][2]);
     sm[j][3] = sad_hi(ha[b + 3], lo[j][3]);
   }
+#endif
   const _Float16 kinv = __builtin_bit_cast(_Float16, (unsigned short)0x1EEE);
   const _Float16 kbias = __builtin_bit_cast(_Float16, (unsigned short)0xC931);
 #pragma unroll

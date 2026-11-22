@@ -1462,7 +1462,8 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
       else { _Pragma("unroll") for (int j = 0; j < NPW; j++) acc[j] = x4_mma(wfs_[j], A_, acc[j]); } \
       if constexpr (FOLD && EXL3R4D_X5_SUM == 2) accs = x5_dot8(A_, accs); /* X5: the row's sum */ \
       else if constexpr (FOLD && EXL3R4D_X5_SUM == 1) accx = x4_mma(x5_ones(), A_, accx); /* X5: the rows' sums */ \
-      if constexpr (EXL3R4D_X6_SGB == 1 && SW) { /* SWK under the served pin: loads, decode, then the pair's SWMMACs */ \
+      if constexpr (EXL3R4D_X19_LUT) { /* X19: no pin (the counts below are the hash decode's) */ }           \
+      else if constexpr (EXL3R4D_X6_SGB == 1 && SW) { /* SWK under the served pin: loads, decode, then the pair's SWMMACs */ \
         __builtin_amdgcn_sched_group_barrier(0x020, 2 * NPW + (SW >= 2 ? 4 : 2), 0); \
         __builtin_amdgcn_sched_group_barrier(0x002, 32 * NPW, 0);                   \
         if (u & 1) __builtin_amdgcn_sched_group_barrier(0x008, NPW, 0);             \
@@ -1937,6 +1938,9 @@ __global__ void __launch_bounds__(EXL3R4D_LB) EXL3R4D_WPE_ATTR exl3r4d_gemm_x3d_
         zero_dead_rows(p, (int)blockIdx.y - run.nlive, (int)gridDim.y - run.nlive, spb_cb<G>(g));
     return;
   }
+#if EXL3R4D_X19_LUT == 2
+  x19_fill();   // X19 TIMING ONLY: this workgroup's LDS table (run.e is the workgroup's: uniform)
+#endif
   const Planes w = frp ? wpre : planes_of(p, run.e);
   const int width = MATS == 2 ? w.rows / 2 : w.rows;
   for (int g = 0; g < G; ++g) {
