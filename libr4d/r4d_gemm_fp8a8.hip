@@ -187,7 +187,7 @@ constexpr uint32_t f8_waves(bool full, uint32_t nt, uint32_t mw, uint32_t fk, bo
  * counted from there; the arrival counters stay per launch block). The launcher guarantees a split, FM a multiple of 128 and
  * N a multiple of FM, so a wave's 32 lanes x 4 values in the finisher are exactly one token's 128-column group. */
 template <bool Full, uint32_t NT, uint32_t MW, uint32_t FK,
-          bool GATED = false, bool I8 = false, bool BIAS = false, bool QOUT = false>
+          bool GATED = false, bool I8 = false, bool BIAS = false, bool QOUT = false, bool PF1 = false>
 __device__ __forceinline__ void gemm_fp8a8_body(
     const uint8_t* __restrict__ Ap, const void* __restrict__ Sa,
     const uint8_t* __restrict__ Bp, const void* __restrict__ Sb,
@@ -214,7 +214,10 @@ __device__ __forceinline__ void gemm_fp8a8_body(
     // ksplit from it, so every slice has work and starts on a scale boundary.
     const uint32_t kbeg = ck ? blockIdx.z * ck : 0u;
     const uint32_t kend = ck ? min(cols, kbeg + ck) : cols;
-    if (kbeg >= kend) return;
+    if (kbeg >= kend) {
+        if constexpr (PF1) R4D_IKA_LATE_WAIT();   /* lever PF1: every block waits before it counts itself in */
+        return;
+    }
 
     const uint32_t m0 = (QOUT ? (blockIdx.x >= y_ld ? blockIdx.x - y_ld : blockIdx.x) : blockIdx.x) * FM;
     const uint32_t n0 = blockIdx.y * FN;
@@ -277,6 +280,23 @@ __device__ __forceinline__ void gemm_fp8a8_body(
      * whenever split-K gives a block only one K iteration). */
     Stage8 pb[kBP];
     Stage8 pf[kAF], pfn[kAF];
+    if constexpr (PF1) {
+        /* Lever PF1: the weight's first K tile (A, written by no kernel in front) is in flight while the block waits for the
+         * chain; the activation (B) and the scales after the wait. The same loads and values as below, another issue order. */
+#pragma unroll
+        for (uint32_t p = 0; p < kAF; ++p) {
+            const uint32_t st = kbeg / r4d_fp8::kSuperK + p;
+            pf[p] = stage8_load(
+                afrag + (size_t)(arow * ksuper + st) * r4d_fp8::kTileBytes, alive && st < ksuper);
+        }
+        R4D_IKA_LATE_WAIT();
+#pragma unroll
+        for (uint32_t p = 0; p < kBP; ++p) {
+            const uint32_t r = sn + p * kRPP;
+            pb[p] = stage8_load(bsrc + (size_t)p * kRPP * b_ld + kbeg,
+                                k_live && r < FN && (Full || (n0 + r) < nb));
+        }
+    } else {
 #pragma unroll
     for (uint32_t p = 0; p < kBP; ++p) {
         const uint32_t r = sn + p * kRPP;
@@ -288,6 +308,7 @@ __device__ __forceinline__ void gemm_fp8a8_body(
         const uint32_t st = kbeg / r4d_fp8::kSuperK + p;
         pf[p] = stage8_load(
             afrag + (size_t)(arow * ksuper + st) * r4d_fp8::kTileBytes, alive && st < ksuper);
+    }
     }
 
     /* The fold's scales are staged through LDS one K tile ahead, beside the B tile. A fold that
@@ -751,8 +772,14 @@ void gemm_fp8a8_kernel(
     uint8_t* __restrict__ Q = nullptr, float* __restrict__ Sc = nullptr,
     uint16_t* __restrict__ Yb = nullptr,
     uint32_t q_ld = 0, uint32_t s_ld = 0, uint32_t y_ld = 0,
-    const uint16_t* __restrict__ Bias = nullptr, uint32_t c_ld = 0) { R4D_IKA_ENTRY();
+    const uint16_t* __restrict__ Bias = nullptr, uint32_t c_ld = 0) {
+#if R4D_PF1
+    R4D_IKA_LATE_ENTRY();   /* lever PF1: the wait inside the body, behind the first weight tile's loads */
+    gemm_fp8a8_body<Full, NT, MW, FK, GATED, I8, BIAS, false, true>(R4D_F8K_ARGS);
+#else
+    R4D_IKA_ENTRY();
     gemm_fp8a8_body<Full, NT, MW, FK, GATED, I8, BIAS>(R4D_F8K_ARGS);
+#endif
 }
 template <bool Full, uint32_t NT, uint32_t MW, uint32_t FK,
           bool GATED = false, bool I8 = false, bool BIAS = false>
@@ -784,9 +811,14 @@ void gemm_i8a8_pairq_kernel(
     const uint8_t* __restrict__ Bp, const float* __restrict__ Sb, float* __restrict__ Y, unsigned int* __restrict__ Ctr,
     uint32_t rows, uint32_t cols, uint32_t nb, uint32_t a_ld, uint32_t b_ld, uint32_t sa_ld, uint32_t sb_ld, uint32_t ck,
     uint8_t* __restrict__ Q, float* __restrict__ Sc, uint32_t q_ld, uint32_t s_ld, uint32_t gxg, uint32_t b_goff,
-    uint32_t s_goff, uint32_t y_goff, uint32_t q_goff) { R4D_IKA_ENTRY();
+    uint32_t s_goff, uint32_t y_goff, uint32_t q_goff) {
+#if R4D_PF1
+    R4D_IKA_LATE_ENTRY();   /* lever PF1 */
+#else
+    R4D_IKA_ENTRY();
+#endif
     const bool g = blockIdx.x >= gxg;
-    gemm_fp8a8_body<Full, NT, MW, FK, false, true, false, true>(
+    gemm_fp8a8_body<Full, NT, MW, FK, false, true, false, true, R4D_PF1 != 0>(
         g ? A1 : A0, g ? Sa1 : Sa0, Bp + (g ? b_goff : 0u), Sb + (g ? s_goff : 0u), Y + (g ? (size_t)y_goff : (size_t)0),
         nullptr, Ctr, rows, cols, nb, a_ld, b_ld, sa_ld, sb_ld, ck, Q + (g ? q_goff : 0u), Sc + (g ? q_goff / 128u : 0u),
         nullptr, q_ld, s_ld, gxg, nullptr, 0u);

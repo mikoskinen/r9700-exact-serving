@@ -49,7 +49,25 @@ struct R4dIkaChainRel {
 #else
 #define R4D_IKA_ENTRY() __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent"); const R4dIkaRel r4d_ika_rel_ {}; (void)r4d_ika_rel_
 #endif
+/* Lever PF1 (DRAFTER round 113; FINDINGS DRAFTER note 18:59 idea 2 = the MonoKernel 'next stage's weight loads before the poll'):
+ * the chain-capable entry SPLIT in two. R4D_IKA_LATE_ENTRY() at the kernel's entry = only the exit release (+ the chain count);
+ * the body issues the loads of what no kernel in front writes (its first weight K tile) and THEN calls R4D_IKA_LATE_WAIT() = the
+ * chain wait + the entry acquire, before its first read of an operand a kernel in front writes. Every block must reach the wait
+ * before it returns (an early-returning block that counted itself in without waiting could let the counter reach a later
+ * kernel's target before the kernels in front finished). Without a record: the IKA entry's fences, the loads merely reordered. */
+#define R4D_IKA_LATE_ENTRY() const R4dIkaChainRel r4d_ika_rel_ {}; (void)r4d_ika_rel_
+#define R4D_IKA_LATE_WAIT() do { r4d_chain_wait(); __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent"); } while (0)
 #else
 #define R4D_IKA_ENTRY() do {} while (0)
 #define R4D_IKA_CHAIN_ENTRY() do {} while (0)
+#define R4D_IKA_LATE_ENTRY() do {} while (0)
+#define R4D_IKA_LATE_WAIT() do {} while (0)
+#endif
+/* PF1 is built where the IKA entry is chain-capable (the CHAIN / CIK libraries); elsewhere the wrappers keep R4D_IKA_ENTRY(). */
+#ifndef R4D_PF1
+#if R4D_IKA && R4D_IKA_CHAIN
+#define R4D_PF1 1
+#else
+#define R4D_PF1 0
+#endif
 #endif
