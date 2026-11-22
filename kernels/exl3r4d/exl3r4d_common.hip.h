@@ -72,6 +72,9 @@ static __host__ __device__ __forceinline__ int32_t exl3r4d_max4(int32_t a, int32
 #ifndef EXL3R4D_ABLATE_DECODE  // 1: skip the trellis decode (the raw words are the fragment)
 #define EXL3R4D_ABLATE_DECODE 0
 #endif
+#ifndef EXL3R4D_ABLATE_MMA     // 1: delete the dense WMMA (both fragments folded into the accumulator; Qwen loop round 33, lever SWK's
+#define EXL3R4D_ABLATE_MMA 0   // bound: the matrix instructions' share of a K loop -- SWK can remove at most half of it)
+#endif
 // DIAGNOSTIC, never shipped (KL decomposition, 2026-10-16): 1 rounds every expert GEMM input -- each rotated
 // 128-feature block of x (gate, up) and of h (down) -- through the baseline's E4M3 quantiser (libr4d
 // r4d_quant_act_fp8.hip: scale amax/448, 1 for a zero block, clamp +-448, v_cvt_pk_fp8_f32) and back, so the KL
@@ -457,7 +460,14 @@ static __device__ __forceinline__ v8h frag_lds(const _Float16* p) {  // fragA fr
 }
 
 static __device__ __forceinline__ v8f mma(v8h wf, v8h af, v8f c) {
+#if EXL3R4D_ABLATE_MMA   // reading builds only (TIMING ONLY, wrong output): the DS line's x4_mma deletion form
+  union { v8h f; unsigned u[4]; } w, a;
+  w.f = wf; a.f = af;
+  c[0] = __builtin_bit_cast(float, __builtin_bit_cast(unsigned, c[0]) ^ w.u[0] ^ w.u[1] ^ w.u[2] ^ w.u[3] ^ a.u[0]);
+  return c;
+#else
   return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wf, af, c);
+#endif
 }
 
 // ----------------------------------------------------------------------------- epilogue helpers (verbatim)
