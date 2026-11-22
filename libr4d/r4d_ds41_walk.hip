@@ -458,11 +458,11 @@ __device__ __forceinline__ uint32_t walk_pk_i8(uint32_t w, int k) {
     const float a = (float)(int)(int8_t)(w >> (8 * k)), b = (float)(int)(int8_t)(w >> (8 * k + 8));
     return __builtin_amdgcn_perm(__float_as_uint(b), __float_as_uint(a), 0x07060302u);
 }
-template <int LE = 0>
+template <int LE = 0, int SBF = 0>   /* SBF 1: the row scales as bf16 (a rad-sidecar twin's i8*bf16[1x256] plane), widened exactly */
 __global__ __launch_bounds__(kWalkThreads) void dspark_walk_w8_kernel(
     const float* __restrict__ logits, long lpitch, const int* __restrict__ anchor, long astride,
     const unsigned long long* __restrict__ prev, long ppitch, int world,
-    const r4d_u16* __restrict__ pred, const int8_t* __restrict__ succ8, const float* __restrict__ sscale,
+    const r4d_u16* __restrict__ pred, const int8_t* __restrict__ succ8, const void* __restrict__ sscale,
     unsigned long long* __restrict__ keys, long kpitch, int* __restrict__ tokens, long tpitch,
     int S, int step, int steps, int V, int N, int voff) { R4D_IKA_ENTRY();
     __shared__ int sprev[16];
@@ -517,7 +517,7 @@ __global__ __launch_bounds__(kWalkThreads) void dspark_walk_w8_kernel(
             r4d_u32x4 qb[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) qb[j] = *(const r4d_u32x4*)(sr + 16 * j);
-            const float scv = sscale[row];
+            const float scv = SBF ? __uint_as_float((uint32_t)((const r4d_u16*)sscale)[row] << 16) : ((const float*)sscale)[row];
             walk_v8f c = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
 #pragma unroll
             for (int j = 0; j < 16; ++j) {
@@ -724,8 +724,8 @@ extern "C" void r4d_walk_geo(int le, int pf, int tpw) {
 static int g_walk_geo_sw = 0;
 enum { WK_LOGITS = 0, WK_ANCHOR, WK_PREV, WK_PRED, WK_SUCC, WK_KEYS, WK_TOKENS, WK_SUCC8, WK_SSCALE };
 /* Lever W8S (round 111): RADIANCE_DS41_WALK_W8=1 at load (bench hook r4d_walk_w8): a WMMA-form call that ALSO carries succ's
- * int8 codes [>= voff + N, 256] i8 and their row scales [>= voff + N] f32 (operands 7 / 8) takes dspark_walk_w8_kernel; without
- * them, or off, the bf16 form as before. */
+ * int8 codes [>= voff + N, 256] i8 and their row scales [>= voff + N] f32 or bf16 (operands 7 / 8) takes dspark_walk_w8_kernel;
+ * without them, or off, the bf16 form as before. */
 static int walk_w8_env() {
     const char* v = std::getenv("RADIANCE_DS41_WALK_W8");
     return v && v[0] == '1' && !v[1];
@@ -807,15 +807,18 @@ extern "C" int r4d_rad_dspark_walk_step(const RadArgs* a, RadStream stream) {
         const RadTensor* s8 = (g_walk_w8 || g_walk_w8_sw) && a->n_t > WK_SSCALE ? r4d_opt(a, WK_SUCC8) : nullptr;
         const RadTensor* ss = s8 ? r4d_opt(a, WK_SSCALE) : nullptr;
         if (s8 && ss && s8->data && ss->data) {   /* lever W8S */
-            if (s8->dtype != RAD_I8 || ss->dtype != RAD_F32 || !r4d_contig(s8) || !r4d_contig(ss) ||
+            if (s8->dtype != RAD_I8 || (ss->dtype != RAD_F32 && ss->dtype != RAD_BF16) || !r4d_contig(s8) || !r4d_contig(ss) ||
                 r4d_numel(s8) < (voff + N) * R || r4d_numel(ss) < voff + N || ((uintptr_t)s8->data & 15))
                 return R4D_NO(RAD_E_SHAPE);
-#define WK_W8(le) hipLaunchKernelGGL((dspark_walk_w8_kernel<le>), dim3(wb), dim3(kWalkThreads), 0, (hipStream_t)stream, \
+#define WK_W8(le, sb) hipLaunchKernelGGL((dspark_walk_w8_kernel<le, sb>), dim3(wb), dim3(kWalkThreads), 0, (hipStream_t)stream, \
                            lg, (long)lpitch, (const int*)anchor->data, (long)astride, pv, (long)ppitch, (int)world, \
-                           (const r4d_u16*)pred->data, (const int8_t*)s8->data, (const float*)ss->data, ks, (long)kpitch, \
+                           (const r4d_u16*)pred->data, (const int8_t*)s8->data, (const void*)ss->data, ks, (long)kpitch, \
                            (int*)tokens->data, (long)tpitch, (int)S, (int)step, (int)steps, (int)V, (int)N, (int)voff)
-            if (wle) WK_W8(1);
-            else WK_W8(0);
+            const int sbf = ss->dtype == RAD_BF16;
+            if (wle && sbf) WK_W8(1, 1);
+            else if (wle) WK_W8(1, 0);
+            else if (sbf) WK_W8(0, 1);
+            else WK_W8(0, 0);
 #undef WK_W8
             return R4D_RAW((int)hipGetLastError());
         }

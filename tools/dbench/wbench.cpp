@@ -87,6 +87,15 @@ int main(int argc, char** argv) {
     CK(hipMalloc(&d8, (size_t)(V * R))); CK(hipMalloc(&dsc, (size_t)V * 4));
     if (r4d_walk_succ_q8(dsu, d8, dsc, (int)V, (RadStream)s) != 0) { std::printf("succ_q8 failed\n"); return 2; }
     CK(hipStreamSynchronize(s));
+    /* the sidecar twin's form: bf16 row scales (dscb), and the same values as f32 (dscr) -- the two paths must give the same tokens */
+    void *dscb = nullptr, *dscr = nullptr;
+    {
+        std::vector<float> sc((size_t)V); CK(hipMemcpy(sc.data(), dsc, sc.size() * 4, hipMemcpyDeviceToHost));
+        std::vector<uint16_t> sb((size_t)V); std::vector<float> sr((size_t)V);
+        for (size_t i = 0; i < sc.size(); ++i) { sb[i] = bf(sc[i]); uint32_t u = (uint32_t)sb[i] << 16; std::memcpy(&sr[i], &u, 4); }
+        CK(hipMalloc(&dscb, sb.size() * 2)); CK(hipMemcpy(dscb, sb.data(), sb.size() * 2, hipMemcpyHostToDevice));
+        CK(hipMalloc(&dscr, sr.size() * 4)); CK(hipMemcpy(dscr, sr.data(), sr.size() * 4, hipMemcpyHostToDevice));
+    }
     {   /* host check of the codes: q = rint(x / (amax / 127)) clamped, the scale's bits */
         std::vector<int8_t> q((size_t)(V * R)); std::vector<float> sc((size_t)V);
         CK(hipMemcpy(q.data(), d8, q.size(), hipMemcpyDeviceToHost)); CK(hipMemcpy(sc.data(), dsc, sc.size() * 4, hipMemcpyDeviceToHost));
@@ -189,7 +198,7 @@ int main(int argc, char** argv) {
         CK(hipMalloc(&da, (size_t)S * 4)); CK(hipMemcpy(da, ha.data(), (size_t)S * 4, hipMemcpyHostToDevice));
         CK(hipMalloc(&dprev, (size_t)S * 16)); CK(hipMalloc(&dkeys, (size_t)S * 16)); CK(hipMalloc(&dtok, (size_t)S * steps * 4));
         std::vector<int32_t> ref, wmref, w8ref;
-        struct V_ { std::string nm; int form, seqs, wm, le, pf, tpw, w8 = 0, fg = 0, fw = 0; };
+        struct V_ { std::string nm; int form, seqs, wm, le, pf, tpw, w8 = 0, fg = 0, fw = 0, sc = 0; };
         std::vector<V_> vs = { { "form0 seqs8", 0, 8, 0, 0, 0, 4 }, { "form0 seqs16", 0, 16, 0, 0, 0, 4 }, { "wmma", 0, 0, 1, 0, 0, 4 }, { "wmma again", 0, 0, 1, 0, 0, 4 } };
         if (!geos.empty()) {
             vs.clear();
@@ -202,6 +211,8 @@ int main(int argc, char** argv) {
             if (w8) {   /* the in-process switch on a 004 load: fn4 drafter_bf 20 = WKG's 104, 120 = W8S at 104 (tokens = w8's) */
                 vs.push_back({ "fn4 bf 20", 0, 0, 1, 0, 0, 4, 0, 2, 0 });
                 vs.push_back({ "fn4 bf 120", 0, 0, 1, 0, 0, 4, 1, 2, 1 });
+                vs.push_back({ "w8 104 sr", 0, 0, 1, 1, 0, 4, 2, 0, 0, 1 });   /* f32 scales rounded to bf16 values */
+                vs.push_back({ "w8 104 sb", 0, 0, 1, 1, 0, 4, 2, 0, 0, 2 });   /* the same values as a bf16 [V, 1] plane */
             }
         }
         for (const V_& v : vs) {
@@ -217,7 +228,8 @@ int main(int argc, char** argv) {
                     std::vector<RadTensor> ts = { T(dl, RAD_F32, { S * steps, N }), T(da, RAD_I32, { S }), T(dprev, RAD_F32, { S, 4 }),
                                                   T(dp, RAD_BF16, { V, R }), T(dsu, RAD_BF16, { V, R }), T(dkeys, RAD_F32, { S, 4 }),
                                                   T(dtok, RAD_I32, { S, steps }),
-                                                  T(d8, RAD_I8, { V, R }), T(dsc, RAD_F32, { V }) };
+                                                  T(d8, RAD_I8, { V, R }),
+                                                  v.sc == 2 ? T(dscb, RAD_BF16, { V, 1 }) : T(v.sc == 1 ? dscr : dsc, RAD_F32, { V }) };
                     std::vector<RadParam> ps = { PI("step", st), PI("steps", steps), PI("rank", R), PI("n_vocab", V), PI("N", N),
                                                  PI("vocab_off", 0), PI("world", 1), PI("anchor_stride", 1), PI("form", v.form) };
                     RadArgs a{}; a.t = ts.data(); a.n_t = (int)ts.size(); a.p = ps.data(); a.n_p = (int)ps.size(); a.world_size = 1;
@@ -239,7 +251,11 @@ int main(int argc, char** argv) {
             bool same = true;
             int ndiff = 0;
             if (ref.empty()) ref = got; else { same = got == ref; for (size_t q = 0; q < got.size(); ++q) ndiff += got[q] != ref[q]; }
-            if (v.w8) {   /* W8S: rule B vs the bf16 form (counted, not a fail); its own runs must agree */
+            static std::vector<int32_t> srref;
+            if (v.w8 == 2) {   /* the bf16-scale path vs the f32 path on the same values: identical */
+                if (v.sc == 1) srref = got;
+                else if (got != srref) { std::printf("  W8S bf16 scales DIFFER from the f32 path on the same values\n"); ++fails; }
+            } else if (v.w8) {   /* W8S: rule B vs the bf16 form (counted, not a fail); its own runs must agree */
                 if (w8ref.empty()) w8ref = got;
                 else if (got != w8ref) { std::printf("  W8S NOT DETERMINISTIC / geometry-dependent\n"); ++fails; }
             } else if (!same && (!v.wm || !geos.empty())) ++fails;
