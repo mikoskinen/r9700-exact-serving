@@ -1275,6 +1275,9 @@ static void q6il(const Plugin& pl, const char* tlist) {
             hipEvent_t e0, e1;
             st_ev_create(&e0); st_ev_create(&e1);
             const int pin = [] { const char* e = std::getenv("R4D_Q6IL_PIN"); return e ? std::atoi(e) : 0; }();   /* a launch code for both arms (bench pin) */
+            /* round 45: R4D_Q6IL_MB=<mode>: both arms on the IL weight, arm A at the loop's mode, arm B at mode MB, alternated A B A B within each
+             * row count (the sequential mode loop drifted +2..+3 us between its first and second mode at an unchanged code in r45f) */
+            const int mb = [] { const char* e = std::getenv("R4D_Q6IL_MB"); return e ? std::atoi(e) : 0; }();
             bool warm = false;   /* round 45: one untimed ~0.1 s burst before the first timed cell (r45a / r45d: the first M timed in a process read 3-15 us high) */
             for (int64_t mode : modes) {
                 set_dec(h);
@@ -1296,9 +1299,10 @@ static void q6il(const Plugin& pl, const char* tlist) {
                     for (int rep = 0; rep < 11; ++rep)
                         for (int arm = 0; arm < 2; ++arm) {
                             const bool il = (rep + arm) & 1;
+                            if (mb) h.sw("ds41_wmk", il ? mb : (int)mode);
                             st_ev_record(e0, nullptr);
                             for (int c = 0; c < NC; ++c)
-                                prc += (il ? launch(iln, ci[(size_t)c], hil.size(), rbi, M) : launch(nan_, cw[(size_t)c], hw.size(), rb, M)) != RAD_OK;
+                                prc += (il || mb ? launch(iln, ci[(size_t)c], hil.size(), rbi, M) : launch(nan_, cw[(size_t)c], hw.size(), rb, M)) != RAD_OK;
                             st_ev_record(e1, nullptr);
                             st_ev_sync(e1);
                             float ms = 0;
@@ -1311,8 +1315,9 @@ static void q6il(const Plugin& pl, const char* tlist) {
                     line += fmt(" M %lld %.1f -> %.1f (%+.1f %%)%s;", (long long)M, a, b, 100.0 * (b - a) / a, prc ? fmt(" [%lld launches FAILED]", prc).c_str() : "");
                 }
                 if (pin) { h.wk_pin(0); line += fmt(" (pin %d)", pin); }
-                std::printf("Q6ILPERF %s %s %lldx%lld mode %lld chain %d copies, us a call native -> IL:%s\n", nan_, op.name, (long long)NY, (long long)K,
-                            (long long)mode, NC, line.c_str());
+                if (mb) h.sw("ds41_wmk", (int)mode);
+                std::printf("Q6ILPERF %s %s %lldx%lld mode %lld chain %d copies, us a call %s:%s\n", nan_, op.name, (long long)NY, (long long)K,
+                            (long long)mode, NC, mb ? fmt("IL at mode %lld -> IL at mode %d (A B A B)", (long long)mode, mb).c_str() : "native -> IL", line.c_str());
                 std::fflush(stdout);
             }
             st_ev_destroy(e0); st_ev_destroy(e1);
