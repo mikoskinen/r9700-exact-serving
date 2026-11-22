@@ -17,6 +17,12 @@
  *          whole plane, bf16 and MXFP4 keys, with keep, the decode band on the WMMA form (IXW), with special values (overflowing
  *          dots, NaN payloads, +-inf / zero weights). Mutation 6 (an infinity rounded as a NaN) must differ.
  *
+ *   IX-LDSB (tp8 loop P54) index_score under ix_lds base | 8 (bit 3: the LDS form over bf16 keys, BFR's selects with bit 2)
+ *          against base = 0 / 4 / 6 (the stock WMMA form, served = 6): the whole plane incl. -inf past each row's reach and
+ *          index_topk's selections over both planes, one sequence at ratio 1 / 2, two sequences in a run (the mixed-workgroup
+ *          walk), special values (NaN = NaN as BFR's case); the LDS launches over bf16 keys counted (rad_ix_stats out[5]);
+ *          bit 3 over MXFP4 keys = the stock form (bit 0's rule untouched). Mutation 3 (the chain reversed) must differ.
+ *
  *   r4d_emu_ds41i9b [quick] */
 #include "rad_abi.h"
 #include "rad_plugin.h"
@@ -42,6 +48,7 @@ extern "C" int r4d_rad_ds41_index_topk(const RadArgs*, RadStream);
 extern "C" int64_t r4d_rad_ds41_index_topk_scratch(const RadArgs*);
 extern "C" void r4d_i9b_mutate(int which);
 void r4d_ix_lds_set(int v);
+extern "C" int rad_ix_stats(long long* out, int n);
 void r4d_ix_ni_set(int v);
 
 namespace {
@@ -497,6 +504,73 @@ void bfr(const char* what, int64_t ratio, const std::vector<Seq>& sq, int64_t R,
     r4d_ix_lds_set(0);
 }
 
+/* tp8 loop P54 (lever IX-LDSB, ix_lds bit 3) */
+long long ldsb_launches() {
+    long long v[6] = { 0, 0, 0, 0, 0, 0 };
+    return rad_ix_stats(v, 6) >= 6 ? v[5] : -1;
+}
+void ldsb(const char* what, int64_t ratio, const std::vector<Seq>& sq, int64_t R, bool bf16keys, bool sp, int base, bool mutation) {
+    Ix c;
+    c.build(R, ratio, sq, bf16keys);
+    if (sp) c.specials();
+    const int64_t rows = std::min(c.T, c.R), topk = 64;
+    auto cmp = [](const std::vector<float>& a, const std::vector<float>& b, long long* other, long long* nanpay) {
+        *other = *nanpay = 0;
+        for (size_t i = 0; i < a.size(); ++i)
+            if (std::memcmp(&a[i], &b[i], 4)) {
+                if (std::isnan(a[i]) && std::isnan(b[i])) ++*nanpay;
+                else ++*other;
+            }
+    };
+    auto topk_on = [&](std::vector<float>& sc, std::vector<int32_t>& sel) {
+        sel.assign((size_t)(rows * topk), -9);
+        std::vector<RadTensor> t = { tens(sc.data(), RAD_F32, { rows, c.C }), tens(nullptr, RAD_I32, { rows, 1 }),
+                                     tens(c.pos.data(), RAD_I32, { rows }), tens(sel.data(), RAD_I32, { rows, topk }) };
+        t[1].data = nullptr;
+        t[1].rank = 0;
+        std::vector<RadParam> p = { pint("M", rows), pint("width", c.C), pint("topk", topk), pint("ratio", c.ratio) };
+        RadArgs a = args(t, p);
+        std::vector<uint8_t> scr((size_t)r4d_rad_ds41_index_topk_scratch(&a) + 64);
+        a.scratch = scr.data();
+        a.scratch_bytes = (int64_t)scr.size() - 64;
+        return r4d_rad_ds41_index_topk(&a, nullptr);
+    };
+    std::vector<float> s0 = poisoned((size_t)(c.R * c.C)), s1 = s0;
+    r4d_ix_ni_set(0);
+    r4d_ix_lds_set(base);
+    const long long n0 = ldsb_launches();
+    const int rc0 = c.score(s0, nullptr, 0, 0);
+    const long long n1 = ldsb_launches();
+    r4d_ix_lds_set(base | 8);
+    const int rc1 = c.score(s1, nullptr, 0, 0);
+    const long long n2 = ldsb_launches();
+    long long other = 0, nanpay = 0;
+    cmp(s0, s1, &other, &nanpay);
+    check(rc0 == RAD_OK && rc1 == RAD_OK && other == 0,
+          fmt("IX-LDSB index_score ix_lds %d vs %d: every non-NaN score byte for byte%s, %s", base | 8, base,
+              sp ? " (NaN = NaN)" : "", what),
+          fmt("rc %d %d, %lld differ, NaN payloads %lld", rc0, rc1, other, nanpay));
+    if (!sp) check(nanpay == 0, fmt("IX-LDSB no NaN at all on plain data, %s", what), fmt("%lld", nanpay), false);
+    const bool want = bf16keys;   /* bit 3 takes bf16 keys only: MXFP4 keys stay on the stock form (bit 0 off) */
+    check(n1 == n0 && (n2 - n1 > 0) == want,
+          fmt("IX-LDSB the LDS form over bf16 keys %s (rad_ix_stats out[5] %lld -> %lld -> %lld), %s", want ? "launched" : "NOT launched",
+              n0, n1, n2, what), "", false);
+    std::vector<int32_t> e0, e1;
+    const int t0 = topk_on(s0, e0), t1 = topk_on(s1, e1);
+    check(t0 == RAD_OK && t1 == RAD_OK && ndiff(e0, e1) == 0, fmt("IX-LDSB index_topk's selections byte for byte, %s", what),
+          fmt("rc %d %d, differing %lld", t0, t1, ndiff(e0, e1)));
+    if (mutation) {
+        std::vector<float> s2 = poisoned((size_t)(c.R * c.C));
+        r4d_i9b_mutate(3);
+        c.score(s2, nullptr, 0, 0);
+        r4d_i9b_mutate(0);
+        long long mo = 0, mn = 0;
+        cmp(s0, s2, &mo, &mn);
+        check(mo > 0, fmt("IX-LDSB mutation 3 (the chain reversed) caught, %s", what), "no difference", false);
+    }
+    r4d_ix_lds_set(0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -534,6 +608,17 @@ int main(int argc, char** argv) {
         bfr("the decode band WITH keep (IXW), 8 rows, bf16 keys, specials", 1, d8, 8, true, true, true, 2, false);
     }
     if (!quick) bfr("bf16 keys, ctx 6000, ratio 2, 96 rows, specials", 2, one(6000, 2, 96), 96, true, false, true, 2, true);
+    /* tp8 loop P54 (lever IX-LDSB) */
+    ldsb("bf16 keys, ctx 3000, ratio 2, 64 rows, the served base (ix_lds 6)", 2, one(3000, 2, 64), 64, true, false, 6, true);
+    ldsb("bf16 keys, ctx 2048, ratio 1, 64 rows, base 0 (no BFR: ds_round_bf16 both)", 1, one(2048, 1, 64), 64, true, false, 0, false);
+    ldsb("bf16 keys, ctx 3000, ratio 2, 64 rows, specials, base 4", 2, one(3000, 2, 64), 64, true, true, 4, false);
+    ldsb("two sequences in a 64-row run (rows 0-24 at ~2.5k, 25-49 at ~1.1k), 14 padded rows, bf16 keys, base 6", 1,
+         { { 25, 2500, 2600 }, { 25, 1100, 1200 } }, 64, true, false, 6, true);
+    ldsb("bf16 keys, 50 rows padded to 64, ratio 2, base 6", 2, { { 50, 2000, 1100 } }, 64, true, false, 6, false);
+    ldsb("MXFP4 keys under bit 3 (bit 0 off): the stock form, base 6", 1, one(2048, 1, 64), 64, false, false, 6, false);
+    /* the mutation on plain data: with specials ~97 % of the plane is NaN, which the comparison does not tell apart */
+    if (!quick) ldsb("bf16 keys, ctx 6000, ratio 2, 96 rows, specials, base 6", 2, one(6000, 2, 96), 96, true, true, 6, false);
+    if (!quick) ldsb("bf16 keys, ctx 6000, ratio 2, 96 rows, base 6", 2, one(6000, 2, 96), 96, true, false, 6, true);
     std::printf("%s: %d cases, %d failures\n", g_fail ? "FAIL" : "PASS", g_cases, g_fail);
     return g_fail ? 1 : 0;
 }

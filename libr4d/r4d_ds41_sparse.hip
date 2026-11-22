@@ -3409,10 +3409,24 @@ __device__ __forceinline__ void ds_iw_unpack(const uint16_t* kp, int hf, uint4 (
 #pragma unroll
     for (int i = 0; i < 8; ++i) kb[i] = ds_mx4_unpack8(cw[i], i < 4 ? e0 : e1);
 }
+/* tp8 loop P54 (lever IX-LDSB, ix_lds bit 3): a lane's half of an entry's key for the WMMA's B -- MXFP4 unpacked (IX-LDSR2) or,
+ * over bf16 keys, the stored words as the stock form loads them (kDsZeroKey where the entry has no key) */
+template <bool KMX>
+__device__ __forceinline__ void ds_iw_keyhalf(const uint16_t* kp, int hf, uint4 (&kb)[8]) {
+    if constexpr (KMX) {
+        ds_iw_unpack(kp, hf, kb);
+    } else {
+        const uint16_t* pk = (kp ? kp : kDsZeroKey) + 64 * hf;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) kb[i] = *(const uint4*)(pk + 8 * i);
+    }
+}
 constexpr int kIwLdsRows = 2;                        /* rows a wave */
 constexpr int kIwLdsPad = 17;                        /* uint4 an entry's LDS row */
 
-template <int HT, bool REVK>
+/* KMX: the keys' format (true = MXFP4, IX-LDSR2's form, the program before P54; false = bf16, lever IX-LDSB); BF: ds_rbf's form
+ * (lever BFR's selects, the same bits); <HT, REVK, true, 0> = IX-LDSR2's kernel as it was */
+template <int HT, bool REVK, bool KMX = true, int BF = 0>
 __global__ __launch_bounds__(256) void ds41_index_score_lds_kernel(DsScoreArgs a) { R4D_IKA_ENTRY();
     constexpr int DM = 128, EB = kIwEB, RPW = kIwLdsRows, KP = kIwLdsPad;
     __shared__ uint4 kl[EB * KP];
@@ -3459,7 +3473,7 @@ __global__ __launch_bounds__(256) void ds41_index_score_lds_kernel(DsScoreArgs a
             const long j = jb + e;
             const uint16_t* kp = j < jend && j < rwg ? ds_iw_key(a, s, j) : nullptr;
             uint4 kb[8];
-            ds_iw_unpack(kp, h2, kb);
+            ds_iw_keyhalf<KMX>(kp, h2, kb);
 #pragma unroll
             for (int i = 0; i < 8; ++i) kl[e * KP + 8 * h2 + i] = kb[i];
             if (h2 == 0) kmap[e] = kp ? 1 : 0;
@@ -3493,7 +3507,7 @@ __global__ __launch_bounds__(256) void ds41_index_score_lds_kernel(DsScoreArgs a
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const int hh = t * 16 + 8 * hf + e;
-                wh[t][e] = hh < a.H ? ds_round_bf16(ds_bf(a.w[m * a.wr + (long)hh * a.wc]) * a.wscale) : 0.0f;
+                wh[t][e] = hh < a.H ? ds_rbf<BF>(ds_bf(a.w[m * a.wr + (long)hh * a.wc]) * a.wscale) : 0.0f;
             }
         }
         for (long j0 = jb; j0 < jend; j0 += 16) {
@@ -3512,7 +3526,7 @@ __global__ __launch_bounds__(256) void ds41_index_score_lds_kernel(DsScoreArgs a
                 live = live && kmap[el] != 0;
             } else {
                 const uint16_t* kp = live ? ds_iw_key(a, sr, j) : nullptr;
-                ds_iw_unpack(kp, hf, kb);
+                ds_iw_keyhalf<KMX>(kp, hf, kb);
                 live = live && kp != nullptr;
             }
             ds_v8f d[HT];
@@ -3534,12 +3548,12 @@ __global__ __launch_bounds__(256) void ds41_index_score_lds_kernel(DsScoreArgs a
                     if (t + half > 0) acc = ds_xor16(acc);
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
-                        const float dot = ds_round_bf16(d[t][e]);
-                        acc = acc + ds_round_bf16((dot < 0.0f ? 0.0f : dot) * wh[t][e]);
+                        const float dot = ds_rbf<BF>(d[t][e]);
+                        acc = acc + ds_rbf<BF>((dot < 0.0f ? 0.0f : dot) * wh[t][e]);
                     }
                 }
             }
-            if (hf == 1 && j < jend && !(a.ni && j >= dead)) srow[j * a.scs] = live ? ds_round_bf16(acc) : -kDsInf;
+            if (hf == 1 && j < jend && !(a.ni && j >= dead)) srow[j * a.scs] = live ? ds_rbf<BF>(acc) : -kDsInf;
         }
     }
 }
@@ -3661,13 +3675,15 @@ int ix_env(const char* name) {
     return e && e[0] == '1' && !e[1] ? 1 : 0;
 }
 /* ix_lds's start value: RADIANCE_DS41_IX_LDS = 1 (as before), 2 or 3 (lever IXW below: bit 1), 4 .. 7 (lever BFR, tp8 loop
- * P38: bit 2); anything else 0. */
+ * P38: bit 2), 8 .. 15 (lever IX-LDSB, tp8 loop P54: bit 3); anything else 0. */
 int ix_lds_env() {
     const char* e = std::getenv("RADIANCE_DS41_IX_LDS");
-    return e && e[0] >= '1' && e[0] <= '7' && !e[1] ? e[0] - '0' : 0;
+    if (e && e[0] >= '1' && e[0] <= '9' && !e[1]) return e[0] - '0';
+    return e && e[0] == '1' && e[1] >= '0' && e[1] <= '5' && !e[2] ? 10 + (e[1] - '0') : 0;
 }
 std::atomic<int> g_ix_lds{-1}, g_ix_ni{-1}, g_ix_mut{0};
 std::atomic<long long> g_ix_lds_launch{0}, g_ix_lds_rows{0}, g_ix_ni_launch{0}, g_ix_ni_cand{0}, g_ix_bfr_launch{0};
+std::atomic<long long> g_ix_ldsb_launch{0};   /* tp8 loop P54: the LDS-form launches over bf16 keys (inside g_ix_lds_launch too) */
 int ix_lds_on() {
     int v = g_ix_lds.load(std::memory_order_relaxed);
     if (v < 0) {
@@ -3787,6 +3803,26 @@ int index_score_body(const RadArgs* a, RadStream stream) {
     const int ixl = ix_lds_on();
     if ((s.M > kWmRows || (ixl & 2)) && H <= 32 && s.qr % 8 == 0 && aligned(s.q, 16) &&
         (s.M + 7) / 8 <= 65535) {
+        /* tp8 loop P54 (lever IX-LDSB, ix_lds bit 3 = values 8 .. 15): the LDS form, without keep, over bf16 keys -- the stock
+         * form's per-output arithmetic on the same stored key words (staged once a workgroup, two rows a wave), its roundings
+         * BFR's selects when bit 2 is set (the same bits either way); MXFP4 keys keep bit 0's rule below */
+        if (!keep && !s.kmx && (ixl & 8) && s.M > kWmRows && (s.M + 8 * kIwLdsRows - 1) / (8 * kIwLdsRows) <= 65535) {
+            g_ix_lds_launch.fetch_add(1, std::memory_order_relaxed);
+            g_ix_lds_rows.fetch_add(s.Mv, std::memory_order_relaxed);
+            g_ix_ldsb_launch.fetch_add(1, std::memory_order_relaxed);
+            const dim3 grid((unsigned)((s.C + kIwEB - 1) / kIwEB), (unsigned)((s.M + 8 * kIwLdsRows - 1) / (8 * kIwLdsRows)));
+            const bool sel = (ixl & 4) != 0;
+            if (mut == 3) {
+                if (H > 16) return R4D_EMIT(stream, (ds41_index_score_lds_kernel<2, true, false, 1>), grid, dim3(256), 0u, s);
+                return R4D_EMIT(stream, (ds41_index_score_lds_kernel<1, true, false, 1>), grid, dim3(256), 0u, s);
+            }
+            if (H > 16) {
+                if (sel) return R4D_EMIT(stream, (ds41_index_score_lds_kernel<2, false, false, 1>), grid, dim3(256), 0u, s);
+                return R4D_EMIT(stream, (ds41_index_score_lds_kernel<2, false, false, 0>), grid, dim3(256), 0u, s);
+            }
+            if (sel) return R4D_EMIT(stream, (ds41_index_score_lds_kernel<1, false, false, 1>), grid, dim3(256), 0u, s);
+            return R4D_EMIT(stream, (ds41_index_score_lds_kernel<1, false, false, 0>), grid, dim3(256), 0u, s);
+        }
         /* lever IX-LDSR2 (ix_lds bit 0): the LDS form, without keep, over MXFP4 keys -- the same bits */
         if (!keep && s.kmx && (ixl & 1) && s.M > kWmRows && (s.M + 8 * kIwLdsRows - 1) / (8 * kIwLdsRows) <= 65535) {
             g_ix_lds_launch.fetch_add(1, std::memory_order_relaxed);
@@ -4904,7 +4940,7 @@ extern "C" int r4d_rad_ds41_index_score(const RadArgs* a, RadStream stream) {
  * selftest's mutation hook. */
 int r4d_ix_lds_get() { return ix_lds_on(); }
 int r4d_ix_ni_get() { return ix_ni_on(); }
-void r4d_ix_lds_set(int v) { g_ix_lds.store(v >= 0 && v <= 7 ? v : 0, std::memory_order_relaxed); }   /* bit 0 IX-LDSR2, bit 1 IXW, bit 2 BFR */
+void r4d_ix_lds_set(int v) { g_ix_lds.store(v >= 0 && v <= 15 ? v : 0, std::memory_order_relaxed); }   /* bit 0 IX-LDSR2, bit 1 IXW, bit 2 BFR, bit 3 IX-LDSB (P54) */
 void r4d_ix_ni_set(int v) { g_ix_ni.store(v ? 1 : 0, std::memory_order_relaxed); }
 extern "C" void r4d_ix_mutate(int which) { g_ix_mut.store(which, std::memory_order_relaxed); }
 /* out[0] LDS-form launches, [1] their rows (the run rows each launch holds), [2] index_score launches under ix_ni, [3]
@@ -4918,7 +4954,9 @@ extern "C" int rad_ix_stats(long long* out, int n) {
     out[3] = g_ix_ni_cand.load(std::memory_order_relaxed);
     if (n < 5) return 4;
     out[4] = g_ix_bfr_launch.load(std::memory_order_relaxed);
-    return 5;
+    if (n < 6) return 5;
+    out[5] = g_ix_ldsb_launch.load(std::memory_order_relaxed);   /* tp8 loop P54: of out[0], the bf16-key LDS launches */
+    return 6;
 }
 extern "C" int r4d_rad_ds41_index_candidates(const RadArgs* a, RadStream stream) {
     return index_candidates_body(a, stream);
