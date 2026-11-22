@@ -1200,7 +1200,7 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
         if (!src) return RAD_E_STATE;
         RAD_TRY(rad_memcpy_async(alt_host_, src, (int64_t)n * n_alt_ * alt_pitch_ * 4, r0.ctx.stream()));
     }
-    if (conf_val_ && dconf::policy_of(conf_val_).mode == 1) RAD_TRY(rad_event_record(conf_ev_, r0.ctx.stream()));
+    if (conf_val_ && dconf::policy_of(conf_val_).cuts()) RAD_TRY(rad_event_record(conf_ev_, r0.ctx.stream()));
     block_rows_ = n;
     return RAD_OK;
 }
@@ -1215,7 +1215,7 @@ int Engine::conf_gate() {
     conf_cut_.assign((size_t)std::max(0, block_rows_), -1);
     if (!conf_val_ || block_rows_ <= 0) return RAD_OK;
     const dconf::Policy p = dconf::policy_of(conf_val_);
-    if (p.mode == 1) RAD_TRY(rad_event_sync(conf_ev_));
+    if (p.cuts()) RAD_TRY(rad_event_sync(conf_ev_));
     if (conf_dbg_)   /* the test source: a logit in [-3, 3] from (sequence, step, position) */
         for (int i = 0; i < block_rows_; ++i)
             for (int64_t j = 0; j < conf_pitch_; ++j) {
@@ -1224,7 +1224,21 @@ int Engine::conf_gate() {
                 h ^= h >> 31; h *= 0xD6E8FEB86659FD93ull; h ^= h >> 32;
                 conf_host_[(int64_t)i * conf_pitch_ + j] = (float)((int)(h % 601) - 300) / 100.0f;
             }
-    if (p.mode != 1) return RAD_OK;
+    if (!p.cuts()) return RAD_OK;
+    if (p.mode == 3) {
+        /* Lever VLV form 2 (DRAFTER round 117): floor(rows x budget10 / 10) verified drafts over the cycle's
+         * rows, to the positions with the highest cumulative confidence (dconf::budget_counts); each row's
+         * count replaces its window's stop (capped by the cycle's depth, Scheduler::draft_cap). */
+        if (conf_k_.size() < (size_t)block_rows_) conf_k_.resize((size_t)block_rows_);
+        if (conf_pn_.size() < (size_t)block_rows_) conf_pn_.resize((size_t)block_rows_);
+        const int budget = (int)((int64_t)block_rows_ * p.budget10 / 10);
+        dconf::budget_counts(conf_host_, block_rows_, conf_pitch_, block_steps_, budget, conf_k_.data(), conf_pn_.data());
+        for (int i = 0; i < block_rows_; ++i) {
+            conf_cut_[(size_t)i] = conf_k_[(size_t)i];
+            lsched().set_draft_conf(block_row_[(size_t)i].seq, conf_k_[(size_t)i], p.replace);
+        }
+        return RAD_OK;
+    }
     for (int i = 0; i < block_rows_; ++i) {
         const int k = dconf::prefix_len(conf_host_ + (int64_t)i * conf_pitch_, block_steps_, p);
         conf_cut_[(size_t)i] = k;

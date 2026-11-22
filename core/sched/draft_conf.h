@@ -32,18 +32,32 @@
 namespace rad {
 namespace dconf {
 
-/* A dspark_conf value read: 0 off, 1 gate, 2 observe. `replace`: the gate's prefix replaces the
- * adaptive window's stop; else it is capped by it. `logit`: the threshold as a logit. */
+/* A dspark_conf value read: 0 off, 1 gate, 2 observe, 3 budget (lever VLV form 2, values 300..399).
+ * `replace`: the gate's prefix replaces the adaptive window's stop; else it is capped by it. `logit`:
+ * the threshold as a logit. `budget10`: mode 3's verified drafts a drafting sequence, in tenths. */
 struct Policy {
     int    mode = 0;
     bool   replace = true;
     double thr = 0.5;
     float  logit = 0.0f;
+    int    budget10 = 0;
+    /* whether the policy sets verify counts (and so waits for the plane before the next verify) */
+    bool cuts() const { return mode == 1 || mode == 3; }
 };
 Policy policy_of(int v);
 
 /* The longest prefix of `n` logits whose sigmoid is at least the policy's threshold. */
 int prefix_len(const float* logits, int n, const Policy& p);
+
+/* Lever VLV form 2 (DRAFTER round 117): a fixed budget of verified drafts over one cycle's proposals.
+ * Row i's logits are at logits + i * pitch, `steps` positions. Every (row, position) ranks by its
+ * CUMULATIVE confidence P_j = sigmoid(l_0) x .. x sigmoid(l_j) (the tracker's joint key, in double);
+ * the `budget` highest across the rows are verified, ties to the earlier position, then the earlier
+ * row. P_j never rises along a row, so each row's share is a prefix; a NaN logit ends its row's
+ * candidates. k[i] = row i's verify count; returns their sum (min(budget, the candidates)). `pn` is
+ * scratch of `rows` doubles. Equal to sorting every candidate by (P desc, position, row) and taking
+ * the first `budget` (a merge of the rows, no allocation). */
+int budget_counts(const float* logits, int rows, int64_t pitch, int steps, int budget, int* k, double* pn);
 
 class Tracker {
 public:

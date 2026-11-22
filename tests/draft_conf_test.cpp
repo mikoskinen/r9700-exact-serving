@@ -6,9 +6,13 @@
 #include "runtime/fn4_switch.h"
 #include "sched/draft_conf.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <string>
+#include <vector>
 
 using namespace rad;
 
@@ -38,6 +42,23 @@ TEST(policy_values) {
     CHECK_EQ(dconf::policy_of(196).mode, 0);
     for (int v : { 0, 1, 2, 5, 50, 95, 101, 105, 150, 195 }) CHECK(fn4::dspark_conf_value_ok(v));
     for (int v : { -1, 3, 4, 96, 100, 102, 104, 196, 200 }) CHECK(!fn4::dspark_conf_value_ok(v));
+    /* lever VLV form 2 (DRAFTER round 117): 300..399 = a fixed budget of (v - 300) / 10 drafts a row */
+    p = dconf::policy_of(310);
+    CHECK_EQ(p.mode, 3);
+    CHECK(p.replace);
+    CHECK(p.cuts());
+    CHECK_EQ(p.budget10, 10);
+    CHECK_EQ(dconf::policy_of(300).budget10, 0);
+    CHECK_EQ(dconf::policy_of(300).mode, 3);
+    CHECK_EQ(dconf::policy_of(399).budget10, 99);
+    CHECK_EQ(dconf::policy_of(299).mode, 0);
+    CHECK_EQ(dconf::policy_of(400).mode, 0);
+    CHECK(dconf::policy_of(1).cuts());
+    CHECK(dconf::policy_of(150).cuts());
+    CHECK(!dconf::policy_of(2).cuts());
+    CHECK(!dconf::policy_of(0).cuts());
+    for (int v : { 300, 305, 310, 315, 399 }) CHECK(fn4::dspark_conf_value_ok(v));
+    for (int v : { 299, 400, 1000 }) CHECK(!fn4::dspark_conf_value_ok(v));
 }
 
 TEST(prefix_is_the_longest_confident_run) {
@@ -50,6 +71,114 @@ TEST(prefix_is_the_longest_confident_run) {
     CHECK_EQ(dconf::prefix_len(a, 0, dconf::policy_of(1)), 0);
     const float b[3] = { 4.0f, nan, 4.0f };
     CHECK_EQ(dconf::prefix_len(b, 3, dconf::policy_of(1)), 1);    /* a NaN stops the prefix */
+}
+
+/* Lever VLV form 2 (DRAFTER round 117): the budget goes to the highest cumulative confidences, as a
+ * prefix of each row; ties to the earlier position, then the earlier row; a NaN ends its row. */
+TEST(budget_counts_take_the_highest_cumulative_confidence) {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    /* P: row 0 .881 .776 | row 1 .500 .476 | row 2 .269 .267 */
+    const float a[6] = { 2.0f, 2.0f, 0.0f, 3.0f, -1.0f, 5.0f };
+    int k[3];
+    double pn[3];
+    CHECK_EQ(dconf::budget_counts(a, 3, 2, 2, 3, k, pn), 3);
+    CHECK(k[0] == 2 && k[1] == 1 && k[2] == 0);
+    CHECK_EQ(dconf::budget_counts(a, 3, 2, 2, 4, k, pn), 4);
+    CHECK(k[0] == 2 && k[1] == 2 && k[2] == 0);
+    CHECK_EQ(dconf::budget_counts(a, 3, 2, 2, 10, k, pn), 6);   /* more budget than candidates */
+    CHECK(k[0] == 2 && k[1] == 2 && k[2] == 2);
+    CHECK_EQ(dconf::budget_counts(a, 3, 2, 2, 0, k, pn), 0);
+    CHECK(k[0] == 0 && k[1] == 0 && k[2] == 0);
+    CHECK_EQ(dconf::budget_counts(a, 3, 2, 1, 2, k, pn), 2);    /* one step: row 0 then row 1 */
+    CHECK(k[0] == 1 && k[1] == 1 && k[2] == 0);
+    CHECK_EQ(dconf::budget_counts(a, 3, 2, 0, 2, k, pn), 0);    /* no steps: nothing to verify */
+    /* pitch wider than the steps read */
+    const float w[8] = { 0.0f, 0.0f, 9.0f, 9.0f, 1.0f, 1.0f, 9.0f, 9.0f };
+    CHECK_EQ(dconf::budget_counts(w, 2, 4, 2, 2, k, pn), 2);
+    CHECK(k[0] == 0 && k[1] == 2);
+    /* ties: equal rows -> position first, then the earlier row */
+    const float t[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    CHECK_EQ(dconf::budget_counts(t, 2, 2, 2, 1, k, pn), 1);
+    CHECK(k[0] == 1 && k[1] == 0);
+    CHECK_EQ(dconf::budget_counts(t, 2, 2, 2, 3, k, pn), 3);
+    CHECK(k[0] == 2 && k[1] == 1);
+    /* sigmoid 1.0 in double (logit 40): P equal along the row, still a prefix */
+    const float s1[4] = { 40.0f, 40.0f, 40.0f, 40.0f };
+    CHECK_EQ(dconf::budget_counts(s1, 2, 2, 2, 3, k, pn), 3);
+    CHECK(k[0] == 2 && k[1] == 1);
+    /* NaN: row 0 stops after its first position, row 1 at none */
+    const float n[4] = { 5.0f, nan, nan, 5.0f };
+    CHECK_EQ(dconf::budget_counts(n, 2, 2, 2, 4, k, pn), 1);
+    CHECK(k[0] == 1 && k[1] == 0);
+    /* -inf: P 0, still a candidate after every positive one */
+    const float m[4] = { -std::numeric_limits<float>::infinity(), 0.0f, 0.0f, 0.0f };
+    CHECK_EQ(dconf::budget_counts(m, 2, 2, 2, 3, k, pn), 3);
+    CHECK(k[0] == 1 && k[1] == 2);
+}
+
+/* budget_counts = a sort of every candidate by (P desc, position, row) and its first `budget`, on
+ * random planes (rows 1..40, steps 1..6, budgets 0..all + 2); and its host time at served shapes. */
+TEST(budget_counts_equal_the_sorted_candidates) {
+    uint64_t h = 0x243F6A8885A308D3ull;
+    auto rnd = [&]() { h ^= h << 13; h ^= h >> 7; h ^= h << 17; return h; };
+    int64_t planes = 0;
+    for (int trial = 0; trial < 3000; ++trial) {
+        const int rows = 1 + (int)(rnd() % 40), steps = 1 + (int)(rnd() % 6);
+        const int64_t pitch = steps + (int64_t)(rnd() % 3);
+        std::vector<float> L((size_t)(rows * pitch));
+        for (float& x : L) {
+            const uint64_t r = rnd() % 1000;
+            /* coarse logits so ties happen; a few NaN / large ones */
+            x = r < 5 ? std::numeric_limits<float>::quiet_NaN() : r < 15 ? 40.0f : (float)((int)(r % 61) - 30) / 6.0f;
+        }
+        struct E { double p; int pos, row; };
+        std::vector<E> all;
+        for (int i = 0; i < rows; ++i) {
+            double pj = 1.0;
+            for (int j = 0; j < steps; ++j) {
+                const float x = L[(size_t)(i * pitch + j)];
+                if (std::isnan(x)) break;
+                pj *= 1.0 / (1.0 + std::exp(-(double)x));
+                all.push_back({ pj, j, i });
+            }
+        }
+        std::sort(all.begin(), all.end(), [](const E& a, const E& b) {
+            if (a.p != b.p) return a.p > b.p;
+            if (a.pos != b.pos) return a.pos < b.pos;
+            return a.row < b.row;
+        });
+        const int budget = (int)(rnd() % (uint64_t)(rows * steps + 3));
+        std::vector<int> want((size_t)rows, 0), k((size_t)rows, -1);
+        std::vector<double> pn((size_t)rows);
+        for (int e = 0; e < budget && e < (int)all.size(); ++e) ++want[(size_t)all[(size_t)e].row];
+        const int got = dconf::budget_counts(L.data(), rows, pitch, steps, budget, k.data(), pn.data());
+        CHECK_EQ(got, std::min(budget, (int)all.size()));
+        bool same = true, prefix = true;
+        for (int i = 0; i < rows; ++i) same = same && k[(size_t)i] == want[(size_t)i];
+        /* a prefix: every selected entry's earlier positions are selected (sorted order holds them earlier) */
+        for (int e = 0; e < budget && e < (int)all.size(); ++e) prefix = prefix && all[(size_t)e].pos < k[(size_t)all[(size_t)e].row];
+        CHECK(same);
+        CHECK(prefix);
+        ++planes;
+    }
+    CHECK_EQ(planes, (int64_t)3000);
+    /* host time a gate at served shapes (rows x steps, budget = rows): the step path's added cost */
+    static const int shapes[5][2] = { { 16, 2 }, { 16, 1 }, { 8, 4 }, { 32, 2 }, { 64, 4 } };
+    for (const auto& sh : shapes) {
+        const int rows = sh[0], steps = sh[1];
+        std::vector<float> L((size_t)(rows * steps));
+        for (float& x : L) x = (float)((int)(rnd() % 601) - 300) / 100.0f;
+        std::vector<int> k((size_t)rows);
+        std::vector<double> pn((size_t)rows);
+        const int reps = 20000;
+        int64_t sink = 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int r = 0; r < reps; ++r) sink += dconf::budget_counts(L.data(), rows, steps, steps, rows, k.data(), pn.data());
+        const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count() / reps;
+        fprintf(stderr, "    budget_counts %d rows x %d steps, budget %d: %.0f ns a gate (%lld)\n", rows, steps, rows, ns,
+                (long long)sink);
+        CHECK(ns < 50000.0);
+    }
 }
 
 /* The JSON's numbers in order after a key, for the checks below. */
