@@ -169,6 +169,9 @@ static __device__ __forceinline__ void inject_delay(bool here) {
 #endif                      // own f32 accumulator; TIMING ONLY (the accumulators are folded into acc unordered: wrong outputs). 0 = served.
                             // 2 = the same dots with real outputs (the rows' sums moved into the D layout at the loop's end): rule B.
                             // 3 = 2 with the K loop run once a 4-row window of the run (4 rows unrolled, not 16: a smaller kernel).
+#ifndef EXL3R4D_X6_DPP   // X6w (tp8 DECODE round 62): 1 = the window's row by a DPP row_share operand of v_dot2 (measured slower), 0 = v_permlane16
+#define EXL3R4D_X6_DPP 0
+#endif
 #ifndef EXL3R4D_TOKL  // P1h: the in-GEMM rotation takes each row's flat index from the pass's own tok registers
 #define EXL3R4D_TOKL 0
 #endif
@@ -729,10 +732,19 @@ static __device__ __forceinline__ void x6w_vdotw(const v8h (&wf)[NPW], v8h af, f
       v2h xb[4];
 #pragma unroll
       for (int q = 0; q < 4; q++) {
-        const unsigned v = r == 0 ? x6w_row_share<0>(a.u[q]) : r == 1 ? x6w_row_share<1>(a.u[q])
-                         : r == 2 ? x6w_row_share<2>(a.u[q]) : r == 3 ? x6w_row_share<3>(a.u[q])
-                         : r == 4 ? x6w_row_share<4>(a.u[q]) : r == 5 ? x6w_row_share<5>(a.u[q])
-                         : r == 6 ? x6w_row_share<6>(a.u[q]) : x6w_row_share<7>(a.u[q]);
+        /* EXL3R4D_X6_DPP 1: the DPP row_share operand (folded into v_dot2_f32_f16_e64_dpp); 0 (default): v_permlane16 with every
+         * selector r -- the same values. Xeon GPU2 r62e: the DPP form was SLOWER (grouped routing M 16: +1.5 % vs the permlane
+         * form's -2.3 % against the WMMA kernel), so the permlane stays. */
+        unsigned v;
+        if constexpr (EXL3R4D_X6_DPP)
+          v = r == 0 ? x6w_row_share<0>(a.u[q]) : r == 1 ? x6w_row_share<1>(a.u[q])
+            : r == 2 ? x6w_row_share<2>(a.u[q]) : r == 3 ? x6w_row_share<3>(a.u[q])
+            : r == 4 ? x6w_row_share<4>(a.u[q]) : r == 5 ? x6w_row_share<5>(a.u[q])
+            : r == 6 ? x6w_row_share<6>(a.u[q]) : x6w_row_share<7>(a.u[q]);
+        else {
+          const unsigned sel = 0x11111111u * (unsigned)r;   /* the window's rows are lanes 0 .. RW - 1 of each half (A shifted) */
+          v = (unsigned)__builtin_amdgcn_permlane16(a.u[q], a.u[q], sel, sel, false, false);
+        }
         xb[q] = __builtin_bit_cast(v2h, v);
       }
 #pragma unroll
