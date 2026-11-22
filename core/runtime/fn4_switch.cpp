@@ -981,7 +981,8 @@ void note_lend_engine(int64_t state, int64_t lends, int64_t reclaims, int64_t le
 }
 
 bool dspark_conf_value_ok(int v) {
-    return v == 0 || v == 1 || v == 2 || v == 101 || (v >= 5 && v <= 95) || (v >= 105 && v <= 195);
+    return v == 0 || v == 1 || v == 2 || v == 101 || (v >= 5 && v <= 95) || (v >= 105 && v <= 195) ||
+           (v >= 300 && v <= 399);   /* lever VLV form 2 (DRAFTER round 117) */
 }
 
 void dspark_register(bool conf_capable, bool alt_capable, int conf_start, int alt_start) {
@@ -1736,7 +1737,9 @@ static bool check_here(const std::string& name, int v, std::string* err) {
             if (err)
                 *err = conf ? "dspark_conf takes 0 (off), 1 (the reference rule: verify the longest prefix with "
                               "sigmoid >= 0.5), 5..95 (that rule at v/100), 101 or 105..195 (the rule capped by the "
-                              "adaptive window, at (v-100)/100, 101 = 0.5) or 2 (observe: count, cut nothing)"
+                              "adaptive window, at (v-100)/100, 101 = 0.5), 300..399 (a fixed budget of (v-300)/10 "
+                              "verified drafts a drafting sequence, given to the cycle's positions with the highest "
+                              "cumulative confidence) or 2 (observe: count, cut nothing)"
                             : "dspark_alt takes 1 (the shadow tree's branches, measured) or 0 (off)";
             return false;
         }

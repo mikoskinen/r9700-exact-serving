@@ -10,7 +10,12 @@
  *
  * Tracker: what the plane and the branches would have bought, counted against what the target emitted.
  *   calibration  per draft position, the verified positions by the sigmoid's decile: reached, accepted.
- *   shadow       the alternative branches (rad_drafter_alternatives) against a verify whose chain took no
+ *   joint        (DRAFTER round 116, lever VLV's instrument) per draft position, by the CUMULATIVE confidence
+ *                P_j = sigmoid(l_0) x .. x sigmoid(l_j) in twentieths: every verified position (also those after
+ *                the first rejection) and whether the verify took it (j < accepted: the prefix event VLV ranks
+ *                rows by), and every proposed position the verify did not carry (j >= drafted: the supply a
+ *                fixed row budget could swap in). Counting only; no proposal, cut or token changes.
+ *   shadow      the alternative branches (rad_drafter_alternatives) against a verify whose chain took no
  *                draft: when one branch's first token is the token the target emitted there, the branch is
  *                held to the next tokens the target emits until it disagrees or ends. A tree that verified
  *                the first `n` branches to depth L beside the chain would have emitted min(match, L) more
@@ -27,22 +32,36 @@
 namespace rad {
 namespace dconf {
 
-/* A dspark_conf value read: 0 off, 1 gate, 2 observe. `replace`: the gate's prefix replaces the
- * adaptive window's stop; else it is capped by it. `logit`: the threshold as a logit. */
+/* A dspark_conf value read: 0 off, 1 gate, 2 observe, 3 budget (lever VLV form 2, values 300..399).
+ * `replace`: the gate's prefix replaces the adaptive window's stop; else it is capped by it. `logit`:
+ * the threshold as a logit. `budget10`: mode 3's verified drafts a drafting sequence, in tenths. */
 struct Policy {
     int    mode = 0;
     bool   replace = true;
     double thr = 0.5;
     float  logit = 0.0f;
+    int    budget10 = 0;
+    /* whether the policy sets verify counts (and so waits for the plane before the next verify) */
+    bool cuts() const { return mode == 1 || mode == 3; }
 };
 Policy policy_of(int v);
 
 /* The longest prefix of `n` logits whose sigmoid is at least the policy's threshold. */
 int prefix_len(const float* logits, int n, const Policy& p);
 
+/* Lever VLV form 2 (DRAFTER round 117): a fixed budget of verified drafts over one cycle's proposals.
+ * Row i's logits are at logits + i * pitch, `steps` positions. Every (row, position) ranks by its
+ * CUMULATIVE confidence P_j = sigmoid(l_0) x .. x sigmoid(l_j) (the tracker's joint key, in double);
+ * the `budget` highest across the rows are verified, ties to the earlier position, then the earlier
+ * row. P_j never rises along a row, so each row's share is a prefix; a NaN logit ends its row's
+ * candidates. k[i] = row i's verify count; returns their sum (min(budget, the candidates)). `pn` is
+ * scratch of `rows` doubles. Equal to sorting every candidate by (P desc, position, row) and taking
+ * the first `budget` (a merge of the rows, no allocation). */
+int budget_counts(const float* logits, int rows, int64_t pitch, int steps, int budget, int* k, double* pn);
+
 class Tracker {
 public:
-    enum { kMaxLen = 16, kMaxAlt = 8, kDeciles = 10 };
+    enum { kMaxLen = 16, kMaxAlt = 8, kDeciles = 10, kJointBins = 20 };
 
     /* A proposal published for `seq`'s next verify (step `step`): its logits (null: none) and branches
      * (null: none), `n_alt` of `len` tokens, -1 where there is none. `cut` is the verify count the gate
@@ -75,6 +94,8 @@ private:
     std::map<uint64_t, Rec> recs_;
     /* calibration: [position][decile] */
     int64_t reached_[kMaxLen][kDeciles] = {}, hit_[kMaxLen][kDeciles] = {};
+    /* joint: [position][twentieth of P_j] -- verified (taken or not), taken, proposed but not verified */
+    int64_t jver_[kMaxLen][kJointBins] = {}, jhit_[kMaxLen][kJointBins] = {}, jsup_[kMaxLen][kJointBins] = {};
     int64_t cuts_ = 0, cut_hist_[kMaxLen + 1] = {}, cut_drafts_ = 0, cut_full_ = 0;
     int64_t lg_bounded_ = 0, lg_gated_ = 0;     /* dspark_conf_rows: cycles under a bound, cycles above it */
     /* shadow */
