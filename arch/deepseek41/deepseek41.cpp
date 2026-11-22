@@ -5449,13 +5449,20 @@ static int dsp_config(RadBuilder* b, Model& m, const RadModelMeta* meta, const R
         fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_GSE=%s is not 0 / 1\n", std::getenv("RADIANCE_DS41_GSE"));
         return RAD_E_INVAL;
     }
+    /* round 94 (PREFILL NOTE 08:44's DEFECT, option c): libref's host row (1baeac8b) registers moe_gemm_mxil_glu's schema on every
+     * start, so rad_op_declared answers yes on a home whose libr4d has no device kernel for it (the default / off / chain homes: the
+     * card declare then fails); the op's device kernel is the IKA home's libr4d only, whose starts set RADIANCE_AQL_IKA=1 (host
+     * declares of the IKA arm too) -- required here, so any other start takes the 'not declared' note as before 1baeac8b. */
+    const char* ika = std::getenv("RADIANCE_AQL_IKA");
+    const bool ika_on = ika && !std::strcmp(ika, "1");
     if (gse_env() > 0) {
-        if (!d.wil || !rad_op_declared(b, "moe_gemm_mxil_glu")) {
-            rad_note(b, "lever GSE (RADIANCE_DS41_GSE): %s -- not declared", !d.wil ? "needs lever WIL (RADIANCE_DS41_DSPARK_WIL=1)"
-                                                                                : "no loaded kernel plugin serves moe_gemm_mxil_glu");
+        if (!d.wil || !ika_on || !rad_op_declared(b, "moe_gemm_mxil_glu")) {
+            const char* why = !d.wil ? "needs lever WIL (RADIANCE_DS41_DSPARK_WIL=1)"
+                            : !ika_on ? "needs the IKA home (RADIANCE_AQL_IKA=1: its libr4d alone serves moe_gemm_mxil_glu on a card)"
+                                      : "no loaded kernel plugin serves moe_gemm_mxil_glu";
+            rad_note(b, "lever GSE (RADIANCE_DS41_GSE): %s -- not declared", why);
             if (g.rank == 0 && !ctx->shape_probe)
-                fprintf(stderr, "radiance: deepseek41: lever GSE (RADIANCE_DS41_GSE) not declared: %s\n",
-                        !d.wil ? "needs lever WIL" : "no loaded kernel plugin serves moe_gemm_mxil_glu");
+                fprintf(stderr, "radiance: deepseek41: lever GSE (RADIANCE_DS41_GSE) not declared: %s\n", why);
         } else {
             d.gse = true;
             rad_note(b, "DSpark drafter routed gate_up's GLU form declared (lever GSE, RADIANCE_DS41_GSE; dspark_mhr + 512 issues it): "
