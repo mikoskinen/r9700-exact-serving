@@ -203,7 +203,8 @@ static_assert(EXL3R4D_SWK != 2 || EXL3R4D_SWK_BLK == 8, "SWK 2: 8 tokens a pass 
 static_assert(EXL3R4D_SWK_DMOVE == 0 || EXL3R4D_SWK_DMOVE == 1 || EXL3R4D_SWK_DMOVE == 2 || EXL3R4D_SWK_DMOVE == 9, "SWK_DMOVE: 0 / 1 / 2 / 9");
 #ifndef EXL3R4D_X17_PIN   // tp8 DECODE round 68, QUEUE X17: a schedule pin on the K = 2.5 SW 2 K loops (bit 1: the fold's twins, FOLD; bit 2: SWK's
 #define EXL3R4D_X17_PIN 0    // own twins, !FOLD); 0 = no pin (the compiler's own order, as b2cca12). A pin moves issue order only: the same instructions on
-#endif                       // the same registers' values, so the same bytes (Xeon slot BYTES pinned vs unpinned = 0 differ)
+#endif                       // the same registers' values, so the same bytes (Xeon slot BYTES pinned vs unpinned = 0 differ). X18 (round 69): bit 4 = the
+                             // fold's gate_up twin only, bit 8 = the fold's down (U4) twin only (bit 1 = both, the kept form)
 #ifndef EXL3R4D_X17_FORM   // X17's form: 1 = X3D's served pin per step (the step's loads, its decode, the pair's SWMMACs on the odd step);
 #define EXL3R4D_X17_FORM 1   // 2 = per K-loop body (PF steps): every load of the body first, then the decode, then the SWMMACs (the order the compiler
 #endif                       // chose for SWK's own K2.5 twins: one 24-load clause at the top; the fold's twins spread their loads behind SALU waits)
@@ -827,8 +828,15 @@ template <int NPW>
 static __device__ __forceinline__ void swk_pair(const v8h (&w0)[NPW], const v8h (&w1)[NPW], v8h af, v8f (&acc)[NPW], int idx) {
 #pragma unroll
   for (int j = 0; j < NPW; j++) {
+#if EXL3R4D_ABLATE_MMA   // X18 reading build (TIMING ONLY, wrong bytes): x4_mma's deletion for the sparse pair -- both decoded fragments and the
+    union { v8h f; unsigned u[4]; } p, q, a;   // activation fragment xor-folded into the accumulator (all stay live), no SWMMAC
+    p.f = w0[j]; q.f = w1[j]; a.f = af;
+    acc[j][0] = __builtin_bit_cast(float, __builtin_bit_cast(unsigned, acc[j][0]) ^ p.u[0] ^ p.u[1] ^ p.u[2] ^ p.u[3] ^ q.u[0] ^ q.u[1] ^
+                                           q.u[2] ^ q.u[3] ^ a.u[0] ^ (unsigned)idx);
+#else
     const swk_v16h b = __builtin_shufflevector(w0[j], w1[j], 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
     acc[j] = swk_swmmac(af, b, acc[j], idx);
+#endif
   }
 }
 // SWK 2: lane (h, n = lane % 16) holds row r = 8 h + v of the sparse product in acc[v] (token v's first K half for h 0, its
@@ -1319,8 +1327,11 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
   [[maybe_unused]] constexpr int kB96H = kB96 ? b96_holder<BITS>() : 0;
   // X17 (tp8 DECODE round 68): the K = 2.5 SW 2 K loop pinned (EXL3R4D_X17_PIN bit 1 the fold's twins, bit 2 SWK's own); kX17L = a tile's weight
   // loads a step in the mode (G3 3 words, G2D a b32 + a b64, UB96 one b96, U4 two pairs) -- the pin's load group = those + SW 2's four A dwords
+  // X18 (tp8 DECODE round 69): bit 4 = the fold's gate_up twin only (G3 / G2D / UB96), bit 8 = the fold's down twin only (U4); bit 1 = both
   [[maybe_unused]] constexpr bool kX17 = EXL3R4D_X17_PIN != 0 && SW >= 2 && K25 != K25_OFF &&
-                                         ((FOLD && (EXL3R4D_X17_PIN & 1)) || (!FOLD && (EXL3R4D_X17_PIN & 2)));
+                                         ((FOLD && (EXL3R4D_X17_PIN & 1)) || (!FOLD && (EXL3R4D_X17_PIN & 2)) ||
+                                          (FOLD && K25 != K25_U4 && (EXL3R4D_X17_PIN & 4)) ||
+                                          (FOLD && K25 == K25_U4 && (EXL3R4D_X17_PIN & 8)));
   [[maybe_unused]] constexpr int kX17L = K25 == K25_G3 ? 3 : K25 == K25_G2D ? 2 : K25 == K25_UB96 ? 1 : 4;
   static_assert(!kB96 || (kB96H >= 0 && (kB96H & 3) >= 1), "b96_holder: no lane holds the tile's last word");
   // R23: the three-word buffer form is K = 4's (a lane's two runs share their middle word only there); every other K
@@ -1365,6 +1376,10 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
             q_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwp + j * 128, so_, kAux); \
           }                                                                          \
           W_[j][0][0] = m_; W_[j][0][1] = z_; W_[j][1][0] = z_; W_[j][1][1] = q_;   \
+        } else if constexpr (K25 == K25_G3 && EXL3R4D_ABLATE_WLOAD) { /* X18 reading (TIMING ONLY): no weight stream at K = 2.5 */ \
+          W_[j][0][0] = (unsigned)(ks) * 0x9E3779B1u + k25o[0] + j;                  \
+          W_[j][0][1] = W_[j][0][0] * 0x85EBCA6Bu + k25o[1];                         \
+          W_[j][1][0] = W_[j][0][1] * 0xC2B2AE35u + k25o[2];                         \
         } else if constexpr (K25 == K25_G3) { /* K25U: words d1-2, d1-1, d1 (mod WORDS) */ \
           W_[j][0][0] = __builtin_amdgcn_raw_buffer_load_b32(wrs, k25o[0] + j * WORDS * 4, so_, kAux); \
           W_[j][0][1] = __builtin_amdgcn_raw_buffer_load_b32(wrs, k25o[1] + j * WORDS * 4, so_, kAux); \
@@ -1388,7 +1403,9 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
         } else {                                                                     \
           _Pragma("unroll") for (int r = 0; r < 2; r++)                              \
             _Pragma("unroll") for (int x = 0; x < NW; x++)                           \
-              W_[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, wvo[r][x] + j * WORDS * 4, so_, kAux); \
+              W_[j][r][x] = (EXL3R4D_ABLATE_WLOAD && K25 != K25_OFF) /* X18 reading (TIMING ONLY): K = 2.5's U4 down */ \
+                          ? (unsigned)(ks) * 0x9E3779B1u + wvo[r][x] + j            \
+                          : __builtin_amdgcn_raw_buffer_load_b32(wrs, wvo[r][x] + j * WORDS * 4, so_, kAux); \
         }                                                                            \
       }                                                                              \
       if constexpr (SW >= 2 && (X3D || K25 != K25_OFF)) { /* SWK 2: four dwords 16 B apart */ \
