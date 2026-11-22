@@ -75,6 +75,10 @@ typedef struct Exl3r4dGemm4 {
 int exl3r4d_launch_gemm(const Exl3r4dGemm* a, int gate_up, int bits, int npw, void* stream);
 /* ...and the four-class build's (EXL3R4D_NCLS 4): the same launches over an Exl3r4dGemm4. */
 int exl3r4d_launch_gemm4(const Exl3r4dGemm4* a, int gate_up, int bits, int npw, void* stream);
+#if EXL3R4D_SWK4
+/* lever SWK at K = 4 (Qwen loop round 33): the fn4 switch exl3_swk (prefill.c) 0 / 2 / 4, 0 at start -- an EXL3R4D_SWK4 build only */
+int exl3r4d_fn4_swk(void);
+#endif
 
 /* The prep kernel alone: every row of every live run of a->sorted / a->off rotated into a->xr (f16 [T][xr_pitch],
  * matrix m at m * cols), dropped rows zeros -- what the GEMM's A fragments read when a->xr is set. One workgroup a

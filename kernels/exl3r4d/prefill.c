@@ -60,6 +60,15 @@ int exl3r4d_fn4_bi(void) { return g_fn4_bi; }
  * -> no value-reading reader in any form. */
 static volatile int g_fn4_drz = 0;
 int exl3r4d_fn4_drz(void) { return g_fn4_drz == 1; }
+#if EXL3R4D_SWK4
+/* lever SWK at K = 4 (Qwen loop round 33, QUEUE Q60; the DS line's SWK, ds41-swk), "exl3_swk" 0 / 2 / 4 -- an EXL3R4D_SWK4 build's SW
+ * twins of the K = 4 decode kernels (the fused gate_up_down chain and the split M > 16 band's plain gate_up / down): each tile's k-step
+ * pair as one 2:4 sparse v_swmmac_f32_16x16x32_f16, 8 tokens a pass, each token's K over two sparse-A rows, the rows' sums added once
+ * and moved into the WMMA's D layout (2: ds_bpermute, 4: VALU lane ops -- the same bytes). A token's bytes depend on its own
+ * activations and the weights alone; they differ from the WMMA form's by the f32 sum order. 0 at start = the served kernels. */
+static volatile int g_fn4_swk = 0;
+int exl3r4d_fn4_swk(void) { return g_fn4_swk; }
+#endif
 int exl3r4d_fn4_drz_nan(void) { return g_fn4_drz == 8; }
 int exl3r4d_fn4_drz_max(void) { return g_fn4_drz == 9; }
 __attribute__((visibility("default"))) int rad_fn4_accepts(const char* name, int value) {
@@ -68,6 +77,9 @@ __attribute__((visibility("default"))) int rad_fn4_accepts(const char* name, int
     if (!strcmp(name, "exl3_dz")) return EXL3R4D_DZ == 2 ? (value == 0 || value == 1 ? 1 : -1) : value == (EXL3R4D_DZ == 1) ? 1 : -1;
     if (!strcmp(name, "exl3_bi")) return value == 0 || value == 1 ? 1 : -1;
     if (!strcmp(name, "exl3_drz")) return value == 0 || value == 1 || (value >= 4 && value <= 9) ? 1 : -1;
+#if EXL3R4D_SWK4
+    if (!strcmp(name, "exl3_swk")) return value == 0 || value == 2 || value == 4 ? 1 : -1;   /* lever SWK at K = 4 */
+#endif
     return 0;
 }
 __attribute__((visibility("default"))) int rad_fn4_switch(const char* name, int value) {
@@ -76,6 +88,9 @@ __attribute__((visibility("default"))) int rad_fn4_switch(const char* name, int 
     if (!strcmp(name, "exl3_pfprep")) g_fn4_pf_prep_gu = value;
     else if (!strcmp(name, "exl3_bi")) g_fn4_bi = value;
     else if (!strcmp(name, "exl3_drz")) g_fn4_drz = value;
+#if EXL3R4D_SWK4
+    else if (!strcmp(name, "exl3_swk")) g_fn4_swk = value;
+#endif
     else if (EXL3R4D_DZ == 2) g_fn4_dz = value;
     return 1;
 }
@@ -85,6 +100,9 @@ __attribute__((visibility("default"))) int rad_fn4_value(const char* name, int* 
     if (!strcmp(name, "exl3_dz")) { *applied = exl3r4d_fn4_dz(); return 1; }
     if (!strcmp(name, "exl3_bi")) { *applied = g_fn4_bi; return 1; }
     if (!strcmp(name, "exl3_drz")) { *applied = g_fn4_drz; return 1; }
+#if EXL3R4D_SWK4
+    if (!strcmp(name, "exl3_swk")) { *applied = g_fn4_swk; return 1; }
+#endif
     return 0;
 }
 #if EXL3R4D_ROUTEDUMP
