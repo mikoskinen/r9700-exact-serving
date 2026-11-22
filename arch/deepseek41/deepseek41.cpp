@@ -2402,6 +2402,19 @@ static bool dkp_env() {
     const char* q = std::getenv("RADIANCE_DS41_DSPARK_DKP");
     return q && (!std::strcmp(q, "0") || !std::strcmp(q, "1"));
 }
+/* Lever DKF (DRAFTER track 23.11.2026 round 120; start env RADIANCE_DS41_DSPARK_DKF=1, read at declare, only with lever DKP): each
+ * stage's context-pass fold (d_kvfs2: kv_norm + rope + fp8 round trip + the window store) writes its y over ITS OWN projection rows
+ * (Layer::ckv2, in place) instead of a y buffer of its own (ckvn2, not declared). Why: nothing reads a fold's y, so each ckvn2 lived
+ * at its one op and the planner packed the three into the same arena bytes (transients with disjoint declared lives,
+ * rad_builder.cpp finish_buffer_liveness) -- Ctx::haz_mark then saw the three folds write one range and played them ORDERED
+ * (lq253 x23 stamps, tape 10: f0 O f1 O f2 O, 3.4 / 5.0-us gaps). ckv2's lives overlap (all projections first), so the folds play
+ * unordered beside each other. The kernel reads its row into LDS before any store (norm_rope_rt_kernel: x before the barrier, y
+ * after; one workgroup a row), so in place = the same bytes: caches and y byte-identical (drafter/kit/mes/ctxk.cpp r120a, 16..64
+ * rows; one card -5.8..-6.1 us a context pass). Rule A. Unset = today's DKP declare. */
+static bool dkf_env() {
+    const char* q = std::getenv("RADIANCE_DS41_DSPARK_DKF");
+    return q && !std::strcmp(q, "1");
+}
 static std::atomic<int> g_dkp_ok{0}, g_dkp_bad{0};   /* lever DKP: declared on a rank / a rank of this process could not */
 static std::atomic<long long> g_dkp_passes{0};       /* lever DKP: the first-pass line */
 static bool emg_now() { return (dmr_raw() & 128) != 0; }  /* lever EMG (round 74) */
@@ -6229,7 +6242,7 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
         if (all)
             for (auto& L : d.st) {
                 L.ckv2 = decl_b(b, nm.f("dspark_ctx_kv_dkp%d", si), RAD_BF16, { T, hd });
-                L.ckvn2 = decl_b(b, nm.f("dspark_ctx_kv_normed_dkp%d", si), RAD_BF16, { T, hd });
+                L.ckvn2 = dkf_env() ? L.ckv2 : decl_b(b, nm.f("dspark_ctx_kv_normed_dkp%d", si), RAD_BF16, { T, hd });   /* lever DKF */
                 all = all && L.ckv2 && L.ckvn2;
                 ++si;
             }
@@ -6250,9 +6263,10 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
             if (ctx->rank == 0)
                 fprintf(stderr, "radiance: deepseek41: DSpark lever DKP (RADIANCE_DS41_DSPARK_DKP, fn4 dspark_mhr + 64, now %s) %s: the "
                                 "context pass's %zu window-key projections + folds over each stage's own key rows, all the projections "
-                                "first (rule A: the same ops over the same values)\n",
+                                "first (rule A: the same ops over the same values)%s\n",
                         dkp_now() ? "on" : "off", all ? "declared" : "NOT declared (a stage has no fold c / an op is not served)",
-                        d.st.size());
+                        d.st.size(), dkf_env() ? "; lever DKF (RADIANCE_DS41_DSPARK_DKF=1): each fold's y in place over its own "
+                                                 "projection rows (no y buffer: the folds play unordered)" : "");
         }
     }
     for (const auto& L : d.st) DS_TRY(rad_bind_layer_kv(b, L.l, d.kv));
