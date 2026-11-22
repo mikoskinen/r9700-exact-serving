@@ -78,6 +78,13 @@ struct MxMrArgs {
     int live_cap;                        /* live-expert entries in LDS */
     int live_off, x_off;                 /* LDS byte offsets (the value table at 0) */
     float glu_limit;                     /* lever GSE (xm_wm_kernel GLU 1): swiglu_clamped's limit; y is [T, N / 2] */
+#ifdef R4D_XM_TL
+    /* DRAFTER round 100 (bench builds only): the item timeline's records / counter in a caller's buffer (r4d_mx_tl_buf) -- a host that
+     * loads the code object itself (radiance core's AQL path) holds its own copy of the __device__ globals, which hipMemcpyFromSymbol
+     * does not reach; nullptr = the globals (dbench) */
+    unsigned long long* tlb;
+    unsigned int* tln;
+#endif
 };
 
 /* ------------------------------------------------------------------ work items */
@@ -723,20 +730,21 @@ constexpr int kXmIlTile = 272;
 constexpr int kXmTlMax = 8192;
 __device__ unsigned long long g_xm_tlb[4 * kXmTlMax];
 __device__ unsigned int g_xm_tln;
-__device__ __forceinline__ void xm_tl_put(unsigned long long tin, unsigned long long t0, int it, int e) {
+__device__ __forceinline__ void xm_tl_put(const MxMrArgs& A, unsigned long long tin, unsigned long long t0, int it, int e) {
     if (threadIdx.x != 0) return;
     const unsigned long long t1 = (unsigned long long)wall_clock64();
     const unsigned int hw = (unsigned int)__builtin_amdgcn_s_getreg((31 << 11) | 23);
-    const unsigned int k = atomicAdd(&g_xm_tln, 1u);
+    unsigned long long* const tb = A.tlb ? A.tlb : g_xm_tlb;
+    const unsigned int k = atomicAdd(A.tln ? A.tln : &g_xm_tln, 1u);
     if (k < (unsigned)kXmTlMax) {
-        g_xm_tlb[4 * k] = tin; g_xm_tlb[4 * k + 1] = t0; g_xm_tlb[4 * k + 2] = t1;
-        g_xm_tlb[4 * k + 3] = ((unsigned long long)hw << 32) | ((unsigned long long)(uint32_t)(it + 1) << 12) | (unsigned long long)(e & 0xfff);
+        tb[4 * k] = tin; tb[4 * k + 1] = t0; tb[4 * k + 2] = t1;
+        tb[4 * k + 3] = ((unsigned long long)hw << 32) | ((unsigned long long)(uint32_t)(it + 1) << 12) | (unsigned long long)(e & 0xfff);
     }
 }
 #define XM_TL_IN(AB) const unsigned long long tl_in = ((AB) & 8) ? (unsigned long long)wall_clock64() : 0ull; int tl_did = 0;
 #define XM_TL_T0(AB) const unsigned long long tl_t0 = ((AB) & 8) ? (unsigned long long)wall_clock64() : 0ull;
-#define XM_TL_PUT(AB, it, e) do { if constexpr (((AB) & 8) != 0) { xm_tl_put(tl_in, tl_t0, (it), (e)); tl_did = 1; } } while (0)
-#define XM_TL_IDLE(AB) do { if constexpr (((AB) & 8) != 0) { if (!tl_did) xm_tl_put(tl_in, tl_in, -1, 0); } } while (0)
+#define XM_TL_PUT(AB, it, e) do { if constexpr (((AB) & 8) != 0) { xm_tl_put(A, tl_in, tl_t0, (it), (e)); tl_did = 1; } } while (0)
+#define XM_TL_IDLE(AB) do { if constexpr (((AB) & 8) != 0) { if (!tl_did) xm_tl_put(A, tl_in, tl_in, -1, 0); } } while (0)
 #else
 #define XM_TL_IN(AB)
 #define XM_TL_T0(AB)
@@ -1541,6 +1549,8 @@ int xm_launch_s(RadStream s, int R, int MT, int EX, const MxMrArgs& A, unsigned 
 /* lever WIL (bench): the IL forms -- WR 1 NT 1 at PD 2 / 9 (drafter_mx 4 / 5's gate_up) and the sequential-tile PD 9 TS 4 */
 #ifdef R4D_XM_TL
 int g_xm_tl = 0;                          /* bench (-DR4D_XM_TL): the IL forms PD 9 / PD 9 TS 4 with the item timeline (AB 8) */
+unsigned long long* g_xm_tlbuf = nullptr;  /* round 100: r4d_mx_tl_buf's records / counter (nullptr: the __device__ globals) */
+unsigned int* g_xm_tlcnt = nullptr;
 int g_xm_wpe = 0, g_xm_wpe_pd = 9;        /* bench: the IL gate_up's waves-per-EU forms (AB 16 / 32, + 8 with the timeline) */
 #endif
 /* lever XPG (DRAFTER track 20.11.2026 round 28; bench hook r4d_mx_mr_pg): the IL forms' grid capped at the blocks the card
@@ -1871,6 +1881,9 @@ static int xm_wm_moe(RadStream s, const R4dMxMrCall& c, int WR, int NT, int PD, 
     A.RB = WN * 16 * WR;
     A.nrg = (c.N + A.RB - 1) / A.RB;
     A.glu_limit = glu;
+#ifdef R4D_XM_TL
+    A.tlb = g_xm_tlbuf; A.tln = g_xm_tlcnt;
+#endif
     const long long sb = (long long)NT * 1024;   /* bytes a block of the segment's tiles */
     long long SS = (g_xm_wm_slab > 0 ? g_xm_wm_slab : 16384) / sb;
     if (SS < 1) SS = 1;
@@ -1896,6 +1909,11 @@ static int xm_wm_moe(RadStream s, const R4dMxMrCall& c, int WR, int NT, int PD, 
 #ifdef R4D_GLU_DBG
             if (g_glu_dbg == 2) return R4D_EMIT(s, (xm_wm_kernel<1, 1, 4, 16, 1, 2>), dim3((unsigned)grid), dim3(32u * WN), (unsigned)lds, A);
             if (g_glu_dbg == 3) return R4D_EMIT(s, (xm_wm_kernel<1, 1, 4, 16, 1, 3>), dim3((unsigned)grid), dim3(32u * WN), (unsigned)lds, A);
+#endif
+#ifdef R4D_XM_TL
+            /* bench (DRAFTER round 100): the served GLU gate_up with the item timeline (AB 16 + 8; the outputs are AB 16's) */
+            if (g_xm_tl) return R4D_EMIT(s, (xm_wm_kernel<1, 1, 4, 24, 1, 1>), dim3(xm_pg_grid(xm_wm_kernel<1, 1, 4, 24, 1, 1>, (unsigned)grid, 32u * WN, (unsigned)lds)),
+                                         dim3(32u * WN), (unsigned)lds, A);
 #endif
             return R4D_EMIT(s, (xm_wm_kernel<1, 1, 4, 16, 1, 1>), dim3(xm_pg_grid(xm_wm_kernel<1, 1, 4, 16, 1, 1>, (unsigned)grid, 32u * WN, (unsigned)lds)),
                             dim3(32u * WN), (unsigned)lds, A);
@@ -1926,6 +1944,9 @@ static int xm_wt_moe(RadStream s, const R4dMxMrCall& c, int PD, int TS, int WN, 
     A.SS = A.UK;
     A.RB = WN * 16 * TS;
     A.nrg = (c.N + A.RB - 1) / A.RB;
+#ifdef R4D_XM_TL
+    A.tlb = g_xm_tlbuf; A.tln = g_xm_tlcnt;
+#endif
     A.live_cap = c.n_expert < c.T ? c.n_expert : c.T;
     A.live_off = kXwTab;
     A.x_off = (int)(kXwTab + (4LL * A.live_cap * 4 + 15) / 16 * 16);
@@ -2150,6 +2171,8 @@ extern "C" void r4d_mx_mr_pg(int on) { g_xm_pg = on ? 1 : 0; }
 /* the item timeline (bench builds only): r4d_mx_tl(1) = the IL forms stamp their items; r4d_mx_tl_reset() before a call,
  * r4d_mx_tl_read(out, max) after it: records of 4 x u64 (block entry, item start, item end, HW_ID1 << 32 | (item + 1) << 12 | expert). */
 extern "C" void r4d_mx_tl(int on) { g_xm_tl = on ? 1 : 0; }
+/* round 100: records in the caller's device buffer: the counter (u32) at buf, the records from buf + 64 bytes (kXmTlMax x 32 bytes) */
+extern "C" void r4d_mx_tl_buf(void* buf) { g_xm_tlcnt = (unsigned int*)buf; g_xm_tlbuf = buf ? (unsigned long long*)((char*)buf + 64) : nullptr; }
 extern "C" void r4d_mx_wpe(int ab, int pd) { g_xm_wpe = ab; g_xm_wpe_pd = pd; }
 extern "C" int r4d_mx_tl_reset() {
     const unsigned int z = 0;
