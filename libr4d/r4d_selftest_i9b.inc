@@ -17,7 +17,11 @@
  *       inside a 64-row run at ix_lds 0 (the WMMA form by height), at 16 x 3 / 8 x 5 / 16 x 1 rows; control: the scalar decode form
  *       (ix_lds 0 at the decode height) differs from them somewhere (the check sees the form).
  *   --case ixbfr: lever BFR (tp8 loop P38), fn4 ix_lds 6 (bit 2) vs 2 -- the WMMA forms' roundings as selects, byte for byte at the
- *       served shapes (bf16 keys, 16k / 64k / 128k, keep, the decode band, MXFP4), special values + mutation 6; times A B A B. */
+ *       served shapes (bf16 keys, 16k / 64k / 128k, keep, the decode band, MXFP4), special values + mutation 6; times A B A B.
+ *   --case ixldsb: lever IX-LDSB (tp8 loop P54), fn4 ix_lds 14 (bit 3: the LDS form over bf16 keys) vs 6 (BEST's) -- byte for byte
+ *       on the whole plane + index_topk's selections at the served shapes (bf16 keys, ratio 2: layers 2 / 8 / 14; 256-row runs at
+ *       16k / 64k / 128k and the 512-row run a rank scores of a 2,048-row chunk at 128k), special values (NaN = NaN), mutation 3
+ *       (the chain reversed) caught; times A B A B. */
 
 namespace i9b {
 
@@ -752,9 +756,92 @@ static void bfr_case(const Plugin& pl) {
     hk.sw("ix_lds", 0);
 }
 
+/* tp8 loop P54 (lever IX-LDSB): see the header */
+static void ldsb_case(const Plugin& pl) {
+    IxHooks hk;
+    if (!hk.get(pl)) { ok("ixldsb hooks", false, "rad_fn4_switch / r4d_i9b_mutate / an index row absent"); return; }
+    if (hk.sw("ix_lds", 14) != 1 || hk.sw("ix_lds", 6) != 1) { ok("ixldsb switch", false, "ix_lds 14 not taken (a libr4d before lever IX-LDSB)"); return; }
+    hk.sw("ix_ni", 0);
+    g_rs = 0x5EED0054ull;
+    struct LC { const char* what; int64_t ratio, R; std::vector<IxSeq> sq; bool sp, mut, timed; };
+    auto runk = [](int64_t ctx, int64_t ratio, int64_t R) { return std::vector<IxSeq>{ { R, ctx - R, ctx / ratio + 16 } }; };
+    const LC cases[] = {
+        { "bf16 keys, ctx 16384, ratio 2, 256 rows", 2, 256, runk(16384, 2, 256), false, true, true },
+        { "bf16 keys, ctx 65536, ratio 2, 256 rows", 2, 256, runk(65536, 2, 256), false, false, true },
+        { "bf16 keys, ctx 131072, ratio 2, 256 rows", 2, 256, runk(131072, 2, 256), false, false, true },
+        { "bf16 keys, ctx 131072, ratio 2, 512 rows (a rank's quarter of a 2,048-row chunk)", 2, 512, runk(131072, 2, 512), false, false, true },
+        { "bf16 keys, ctx 65536, ratio 2, 256 rows, special values", 2, 256, runk(65536, 2, 256), true, false, false },
+    };
+    for (const LC& lc : cases) {
+        IxCase c;
+        if (!c.build(lc.R, lc.ratio, lc.sq, true, lc.sp)) { ok("ixldsb alloc", false, "hipMalloc failed"); dfree_all(); return; }
+        const int64_t rows = std::min(c.T, c.R), topk = 512;
+        const size_t bytes = (size_t)(c.R * c.C * 4);
+        void *s0 = dalloc(bytes), *s1 = dalloc(bytes);
+        void *e0 = dalloc((size_t)(rows * topk * 4)), *e1 = dalloc((size_t)(rows * topk * 4));
+        if (!s0 || !s1 || !e0 || !e1) { ok("ixldsb alloc", false, "hipMalloc failed"); dfree_all(); return; }
+        std::vector<RadTensor> t0 = c.score_ts(s0, nullptr, 0), t1 = c.score_ts(s1, nullptr, 0);
+        std::vector<RadParam> ps = c.score_ps(0);
+        st_memset(s0, 0x7F, bytes);
+        st_memset(s1, 0x7F, bytes);
+        hk.sw("ix_lds", 6);
+        const int rc0 = run(hk.score, t0, ps);
+        hk.sw("ix_lds", 14);
+        const int rc1 = run(hk.score, t1, ps);
+        long long other = 0, nanpay = 0;
+        nan_cmp(s0, s1, (size_t)(c.R * c.C), &other, &nanpay);
+        ok(fmt("index_score ix_lds 14 (IX-LDSB) vs 6, %s: %s (the whole %lld x %lld plane)", lc.what,
+               lc.sp ? "every non-NaN score byte for byte, a NaN a NaN in both" : "byte for byte", (long long)c.R, (long long)c.C).c_str(),
+           rc0 == RAD_OK && rc1 == RAD_OK && other == 0 && (lc.sp || nanpay == 0),
+           fmt("rc %d / %d, differing words %lld; NaN words of another payload / sign %lld", rc0, rc1, other, nanpay));
+        auto topk_on = [&](void* sc, void* sel) {
+            std::vector<RadTensor> t = { T(sc, RAD_F32, { rows, c.C }), T(nullptr, RAD_I32, { rows, 1 }), T(c.pos, RAD_I32, { rows }),
+                                         T(sel, RAD_I32, { rows, topk }) };
+            absent(t[1]);
+            t[0].stride[0] = c.C;
+            std::vector<RadParam> p = { PI("M", rows), PI("width", c.C), PI("topk", topk), PI("ratio", c.ratio) };
+            int64_t sb = 0;
+            void* scr = scratch_for(hk.topk, t, p, &sb);
+            return run(hk.topk, t, p, scr, sb);
+        };
+        const int rt0 = topk_on(s0, e0), rt1 = topk_on(s1, e1);
+        const long long dsel = diff16(e0, e1, (size_t)(rows * topk * 4));
+        ok(fmt("index_topk's selections byte for byte over both planes, %s", lc.what).c_str(),
+           rt0 == RAD_OK && rt1 == RAD_OK && dsel == 0, fmt("rc %d / %d, differing words %lld", rt0, rt1, dsel));
+        if (lc.mut) {
+            hk.mutate(3);
+            st_memset(s1, 0x7F, bytes);
+            run(hk.score, t1, ps);
+            hk.mutate(0);
+            long long mo = 0, mn = 0;
+            nan_cmp(s0, s1, (size_t)(c.R * c.C), &mo, &mn);
+            ok(fmt("mutation 3 (the chain reversed) caught under ix_lds 14, %s", lc.what).c_str(), mo > 0, "no difference");
+        }
+        if (lc.timed) {
+            RadArgs a0 = args(t0, ps), a1 = args(t1, ps);
+            hk.sw("ix_lds", 6);
+            const double u0 = st_time_us([&](int) { hk.score->launch(&a0, nullptr); }, 10, nullptr);
+            hk.sw("ix_lds", 14);
+            const double u1 = st_time_us([&](int) { hk.score->launch(&a1, nullptr); }, 10, nullptr);
+            hk.sw("ix_lds", 6);
+            const double v0 = st_time_us([&](int) { hk.score->launch(&a0, nullptr); }, 10, nullptr);
+            hk.sw("ix_lds", 14);
+            const double v1 = st_time_us([&](int) { hk.score->launch(&a1, nullptr); }, 10, nullptr);
+            const double gf = 2.0 * (double)rows * (double)c.C * 32.0 * 128.0 / 1e3;   /* FLOP / 1e3 a launch (a run at the prompt's end: reach ~C) */
+            info(fmt("index_score %s: ix_lds 6 %.1f / %.1f us, ix_lds 14 (IX-LDSB) %.1f / %.1f us (A B A B; %+.1f %%); ~%.1f / %.1f TFLOPS",
+                     lc.what, u0, v0, u1, v1, 100.0 * ((u1 + v1) - (u0 + v0)) / (u0 + v0), gf * 2.0 / (u0 + v0) / 1e3,
+                     gf * 2.0 / (u1 + v1) / 1e3));
+        }
+        hk.sw("ix_lds", 6);
+        dfree_all();
+    }
+    hk.sw("ix_lds", 0);
+}
+
 }  // namespace i9b
 
 static void i9b_cases(const Plugin& pl) {
+    if (sel("ixldsb")) i9b::ldsb_case(pl);
     if (sel("ixw")) i9b::ixw_case(pl);
     if (sel("ixbfr")) i9b::bfr_case(pl);
     if (sel("mhc_pcn_mix") || sel("mhc_post_collapse_rmsnorm_mix_bf16")) i9b::m1_case(pl);
