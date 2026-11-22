@@ -136,6 +136,53 @@ TEST(tracker_calibration_and_cuts) {
     CHECK_EQ(after(t.json(), "calib"), after(j, "calib"));
 }
 
+/* DRAFTER round 116: the joint counts -- every proposed position by its cumulative confidence in twentieths:
+ * verified positions (also past the first rejection) with whether the verify took them, then the positions
+ * the verify did not carry. */
+static std::string joint_of(const int (*e)[4], int n, int deep) {   /* e: {position, twentieth, field 0..2, count} */
+    std::string o = "[";
+    for (int j = 0; j < deep; ++j) {
+        o += j ? ", [" : "[";
+        for (int b = 0; b < 20; ++b) {
+            long long v[3] = { 0, 0, 0 };
+            for (int k = 0; k < n; ++k)
+                if (e[k][0] == j && e[k][1] == b) v[e[k][2]] += e[k][3];
+            o += (b ? ", [" : "[") + std::to_string(v[0]) + ", " + std::to_string(v[1]) + ", " + std::to_string(v[2]) + "]";
+        }
+        o += "]";
+    }
+    return o + "]";
+}
+
+TEST(tracker_joint_counts_every_proposed_position) {
+    dconf::Tracker t;
+    /* sigmoids 0.881, 0.269, 0.5, 0.953, 0.953 -> P 0.881 (17), 0.237 (4), 0.118 (2), 0.113 (2), 0.107 (2) */
+    const float lg[5] = { 2.0f, -1.0f, 0.0f, 3.0f, 3.0f };
+    t.proposed(1, 1, lg, 5, nullptr, 0, 0, -1);
+    const int32_t e[2] = { 40, 41 };
+    t.verified(1, 2, 3, 1, e, 2);   /* 3 verified: position 0 taken, 1 and 2 not; 3 and 4 proposed, not verified */
+    const int ex1[6][4] = { { 0, 17, 0, 1 }, { 0, 17, 1, 1 }, { 1, 4, 0, 1 }, { 2, 2, 0, 1 }, { 3, 2, 2, 1 }, { 4, 2, 2, 1 } };
+    CHECK_EQ(after(t.json(), "joint"), joint_of(ex1, 6, 5));
+    /* a verify with no proposal pending changes nothing */
+    t.verified(1, 3, 2, 2, e, 2);
+    CHECK_EQ(after(t.json(), "joint"), joint_of(ex1, 6, 5));
+    /* a second sequence: every draft taken; a NaN logit counts in the lowest twentieth from there on */
+    const float lg2[3] = { 4.0f, std::numeric_limits<float>::quiet_NaN(), 4.0f };   /* P 0.982 (19), NaN (0), NaN (0) */
+    t.proposed(2, 1, lg2, 3, nullptr, 0, 0, -1);
+    const int32_t e2[3] = { 50, 51, 52 };
+    t.verified(2, 2, 2, 2, e2, 3);
+    const int ex2[11][4] = { { 0, 17, 0, 1 }, { 0, 17, 1, 1 }, { 1, 4, 0, 1 }, { 2, 2, 0, 1 }, { 3, 2, 2, 1 }, { 4, 2, 2, 1 },
+                             { 0, 19, 0, 1 }, { 0, 19, 1, 1 }, { 1, 0, 0, 1 }, { 1, 0, 1, 1 }, { 2, 0, 2, 1 } };
+    CHECK_EQ(after(t.json(), "joint"), joint_of(ex2, 11, 5));
+    /* no logits (the plane off): nothing counted */
+    dconf::Tracker u;
+    u.proposed(3, 1, nullptr, 0, nullptr, 0, 0, -1);
+    u.verified(3, 2, 2, 1, e, 2);
+    CHECK_EQ(after(u.json(), "joint"), std::string("[]"));
+    /* the calibration beside it is unchanged by the joint counts (tracker_calibration_and_cuts' numbers) */
+    CHECK_EQ(after(t.json(), "calib").substr(0, 4), std::string("[[[0"));
+}
+
 /* ds41-small: dspark_conf_rows' counts -- a cycle without a bound is not counted. */
 TEST(tracker_counts_the_load_gate) {
     dconf::Tracker t;
