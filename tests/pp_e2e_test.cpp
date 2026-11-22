@@ -7096,6 +7096,168 @@ TEST(preemption_by_recompute_on_the_pipeline_serves_one_process_tokens) {
     fprintf(stderr, "    preemptions, all arms: %lld\n", pre_all);
 }
 
+/* tp8 loop F84 (lq250-d53pr: 1 of 32 requests differs after preemption by recompute on the cards): the HOST REPRO. On the host backend
+ * a decode row and a prefill row of one token are the same arithmetic, so the case above passes whatever the recompute re-prefills.
+ * RADIANCE_LLAMA_FORM_SPLIT=1 makes a row's value depend on its KIND (a batch's prefill rows [n_tok_decode, n_tok) take their embedding
+ * through an fp8 round trip, decode rows not; batch-invariant), as the cards' prefill and decode forms round one token's row apart. With
+ * it: one process at a pool that never preempts = the reference; ONE PROCESS at a pool that preempts and the pair at BEST's shape at one
+ * must DIFFER (the recompute re-prefills reply rows its reference wrote in decode form = F84's mechanism, pre-existing: the one-process
+ * program has it); without it the same small pool is identical (the control). The preempted pair also names its preemptions
+ * (RADIANCE_SCHED_PREEMPT_LOG=1). Each arm prints which requests differ and at which token. */
+TEST(f84_form_split_preemption_by_recompute_rereads_prefill_rows_host_repro) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> kFs = { "RADIANCE_LLAMA_FORM_SPLIT=1" };
+    auto one_run = [&](const std::vector<std::string>& env, int mib, double* pre, long long* pool) {
+        Serving one;
+        std::vector<std::string> e = env;
+        if (mib > 0) e.push_back("RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib));
+        std::vector<std::vector<int32_t>> got;
+        if (!one.start("", preempt_shape(0), e)) return got;
+        got = preempt_set(one.port);
+        *pre = metric(get(one.port, "/metrics"), "vllm:num_preemptions_total");
+        *pool = pool_in(one.lead.output());
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+        return got;
+    };
+    auto cmp = [](const char* what, const std::vector<std::vector<int32_t>>& a, const std::vector<std::vector<int32_t>>& b) {
+        int differ = 0;
+        std::string at;
+        for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+            if (a[i] == b[i]) continue;
+            ++differ;
+            size_t j = 0;
+            while (j < a[i].size() && j < b[i].size() && a[i][j] == b[i][j]) ++j;
+            at += " r" + std::to_string(i) + "@" + std::to_string(j);
+        }
+        fprintf(stderr, "    %s: %d of %zu requests differ%s\n", what, differ, a.size(), at.c_str());
+        return differ;
+    };
+    double pre = 0;
+    long long pool = 0;
+    const std::vector<std::vector<int32_t>> ref_f = one_run(kFs, 0, &pre, &pool);
+    REQUIRE_EQ(ref_f.size(), (size_t)10);
+    fprintf(stderr, "    form split, one process, pool %lld tokens: %.0f preemption(s) (the reference)\n", pool, pre);
+    CHECK_EQ(pre, 0.0);
+    /* the one-process device size whose pool is the smallest >= kPreLo (as the case above finds the pair's) */
+    auto pool_at = [&](int mib) -> long long {
+        Serving pr;
+        if (!pr.start("", preempt_shape(0), cat(kFs, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) }))) return -1;
+        const long long p = pool_in(pr.lead.output());
+        kill(pr.lead.child.pid, SIGTERM);
+        pr.lead.finish(60);
+        return p;
+    };
+    int lo = 16, hi = 512;
+    while (hi - lo > 1) {
+        const int m = (lo + hi) / 2;
+        if (pool_at(m) >= kPreLo) hi = m; else lo = m;
+    }
+    double pre_f = 0, pre_0 = 0;
+    long long pool_f = 0, pool_0 = 0;
+    const std::vector<std::vector<int32_t>> got_f = one_run(kFs, hi, &pre_f, &pool_f);
+    fprintf(stderr, "    form split, one process, pool %lld tokens (%d MiB): %.0f preemption(s)\n", pool_f, hi, pre_f);
+    REQUIRE_EQ(got_f.size(), ref_f.size());
+    const int d_f = cmp("form split, one process preempted vs its unpreempted reference", ref_f, got_f);
+    /* the control: the same small pool without the split */
+    std::vector<std::vector<int32_t>> ref_0;
+    {
+        double p0 = 0;
+        long long q0 = 0;
+        ref_0 = one_run({}, 0, &p0, &q0);
+    }
+    const std::vector<std::vector<int32_t>> got_0 = one_run({}, hi, &pre_0, &pool_0);
+    fprintf(stderr, "    no split, one process, pool %lld tokens (%d MiB): %.0f preemption(s)\n", pool_0, hi, pre_0);
+    const int d_0 = cmp("no split (control), one process preempted vs unpreempted", ref_0, got_0);
+    CHECK(pre_f > 0);
+    CHECK(pre_0 > 0);
+    CHECK_EQ(d_0, 0);
+    CHECK(d_f > 0);   /* F84 on the host: the recompute re-prefills decode-written rows */
+    /* tp8 loop P57: lever PRD (RADIANCE_SCHED_PREEMPT_REPLAY=1) at the same preempting pool -- the prompt re-prefilled as its cold run,
+     * the reply replayed as decode rows: every request = the unpreempted reference */
+    {
+        double pre_r = 0;
+        long long pool_r = 0;
+        const std::vector<std::vector<int32_t>> got_r = one_run(cat(kFs, { "RADIANCE_SCHED_PREEMPT_REPLAY=1" }), hi, &pre_r, &pool_r);
+        fprintf(stderr, "    form split + lever PRD, one process, pool %lld tokens (%d MiB): %.0f preemption(s)\n", pool_r, hi, pre_r);
+        REQUIRE_EQ(got_r.size(), ref_f.size());
+        CHECK(pre_r > 0);
+        CHECK_EQ(cmp("form split + lever PRD, one process preempted vs its unpreempted reference", ref_f, got_r), 0);
+    }
+    /* the pair at BEST's shape (W(1,3), 4 lanes BG 2) with the split, at its own preempting pool (the case above's bisect), named */
+    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
+                                             "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
+    const std::vector<std::string> penv = cat(cat(kSplitEnv, kBest), cat(kFs, { "RADIANCE_SCHED_PREEMPT_LOG=1" }));
+    const std::vector<std::string> ex = preempt_shape(4);
+    auto ppool_at = [&](int mib) -> long long {
+        Serving pr;
+        if (!pr.start("1,3", ex, cat(penv, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) }))) return -1;
+        const long long p = pool_in(pr.lead.output());
+        kill(pr.lead.child.pid, SIGTERM);
+        pr.lead.finish(60);
+        pr.fol.finish(30);
+        return p;
+    };
+    /* the split is batch-invariant: the pair at a pool that never preempts serves the one-process reference's tokens */
+    {
+        Serving pq;
+        REQUIRE(pq.start("1,3", ex, penv));
+        const std::vector<std::vector<int32_t>> got_q = preempt_set(pq.port);
+        const double pre_q = metric(get(pq.port, "/metrics"), "vllm:num_preemptions_total");
+        kill(pq.lead.child.pid, SIGTERM);
+        CHECK_EQ(pq.lead.finish(60), 0);
+        CHECK_EQ(pq.fol.finish(30), 0);
+        fprintf(stderr, "    form split, the pair at BEST's shape, pool %lld tokens: %.0f preemption(s)\n", pool_in(pq.lead.output()), pre_q);
+        REQUIRE_EQ(got_q.size(), ref_f.size());
+        CHECK_EQ(pre_q, 0.0);
+        CHECK_EQ(cmp("form split, the pair unpreempted vs one process (the split's batch invariance)", ref_f, got_q), 0);
+    }
+    lo = 64; hi = 512;
+    while (hi - lo > 1) {
+        const int m = (lo + hi) / 2;
+        if (ppool_at(m) >= kPreLo) hi = m; else lo = m;
+    }
+    Serving pp;
+    REQUIRE(pp.start("1,3", ex, cat(penv, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(hi) })));
+    const std::vector<std::vector<int32_t>> got_p = preempt_set(pp.port);
+    const double pre_p = metric(get(pp.port, "/metrics"), "vllm:num_preemptions_total");
+    kill(pp.lead.child.pid, SIGTERM);
+    CHECK_EQ(pp.lead.finish(60), 0);
+    CHECK_EQ(pp.fol.finish(30), 0);
+    const std::string llog = pp.lead.output();
+    long long named = 0;
+    for (size_t at = llog.find("preempted by recompute (tp8 loop F84)"); at != std::string::npos;
+         at = llog.find("preempted by recompute (tp8 loop F84)", at + 1))
+        ++named;
+    fprintf(stderr, "    form split, the pair at BEST's shape, pool %lld tokens (%d MiB): %.0f preemption(s), %lld named\n", pool_in(llog), hi,
+            pre_p, named);
+    REQUIRE_EQ(got_p.size(), ref_f.size());
+    const int d_p = cmp("form split, the pair preempted vs one process unpreempted", ref_f, got_p);
+    CHECK(pre_p > 0);
+    CHECK_EQ(named, (long long)pre_p);
+    CHECK(d_p > 0);
+    /* tp8 loop P57: lever PRD on the pair at the same pool (the leader's env; node-own) -- = the one-process reference */
+    {
+        Serving pr;
+        REQUIRE(pr.start("1,3", ex, cat(penv, { "RADIANCE_SCHED_PREEMPT_REPLAY=1", "RADIANCE_HOST_VRAM_MIB=" + std::to_string(hi) })));
+        const std::vector<std::vector<int32_t>> got_r = preempt_set(pr.port);
+        const double pre_r = metric(get(pr.port, "/metrics"), "vllm:num_preemptions_total");
+        kill(pr.lead.child.pid, SIGTERM);
+        CHECK_EQ(pr.lead.finish(60), 0);
+        CHECK_EQ(pr.fol.finish(30), 0);
+        const std::string rlog = pr.lead.output();
+        auto count = [&](const char* t) { long long n = 0; for (size_t at = rlog.find(t); at != std::string::npos; at = rlog.find(t, at + 1)) ++n; return n; };
+        const long long kept = count("its output replays in decode form"), done = count(" output tokens in decode form: ");
+        fprintf(stderr, "    form split + lever PRD, the pair at BEST's shape, pool %lld tokens (%d MiB): %.0f preemption(s), PRD lines %lld kept / "
+                        "%lld replayed\n", pool_in(rlog), hi, pre_r, kept, done);
+        REQUIRE_EQ(got_r.size(), ref_f.size());
+        CHECK(pre_r > 0);
+        CHECK(kept > 0);
+        CHECK(done > 0);
+        CHECK_EQ(cmp("form split + lever PRD, the pair preempted vs one process unpreempted", ref_f, got_r), 0);
+    }
+}
+
 /* tp8 loop D53b: CLIENTS THAT GO AWAY MID-REQUEST, through the pipeline. Claude Code drops requests (an interrupt closes the
  * connection): the server cancels at the scheduler while the request's step may be in flight on both nodes, a piece of its
  * prompt lent to another lane, or its blocks about to be reused by a newcomer. Six requests that stay and six that are dropped

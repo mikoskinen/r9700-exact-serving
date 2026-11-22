@@ -102,6 +102,12 @@ struct Model {
 
     rad_weight w_tok = 0, w_out_norm = 0, w_lm_head = 0;
     rad_op op_embed = 0, op_embed_ar = 0, op_final_norm = 0, op_gather = 0, op_logits = 0;
+    /* tp8 loop F84 (RADIANCE_LLAMA_FORM_SPLIT=1, a host test aid): a batch's PREFILL rows [n_tok_decode, n_tok) take their
+     * embedding through an fp8_e4m3 round trip, its decode rows not -- a row's value then depends on its KIND (prompt vs decode),
+     * never on the pass it rides in (batch-invariant), as the cards' prefill / decode forms round one token's row differently;
+     * so a recompute that re-prefills decode-written rows answers otherwise on the host too. Unset: nothing declared. */
+    rad_op op_fs_q = 0, op_fs_d = 0;
+    rad_buf b_fs = 0;
 
     std::vector<Layer> layers;
 
@@ -402,6 +408,17 @@ static int declare_dspark(RadBuilder* b, const RadModelMeta* meta, const RadBuil
     return RAD_OK;
 }
 
+/* tp8 loop F84: RADIANCE_LLAMA_FORM_SPLIT=1's round-trip casts, declared right behind the embedding where it is declared */
+static void declare_form_split(RadBuilder* b, Model& m, int64_t max_tok, int64_t n_embd, const char* dtype, const char* name) {
+    const char* v = std::getenv("RADIANCE_LLAMA_FORM_SPLIT");
+    if (!v || std::strcmp(v, "1") != 0) return;
+    m.b_fs = decl_b(b, name, RAD_F8E4M3, {max_tok, n_embd});
+    m.op_fs_q = rw(b, RAD_OP(b, "cast", RAD_PARAMS(RAD_RANGE("M", 1, max_tok), RAD_INT("n", n_embd), RAD_STR("from", dtype),
+                                              RAD_STR("to", "fp8_e4m3")), RAD_NOWEIGHTS), {m.b_x}, {m.b_fs});
+    m.op_fs_d = rw(b, RAD_OP(b, "cast", RAD_PARAMS(RAD_RANGE("M", 1, max_tok), RAD_INT("n", n_embd), RAD_STR("from", "fp8_e4m3"),
+                                              RAD_STR("to", dtype)), RAD_NOWEIGHTS), {m.b_fs}, {m.b_x});
+}
+
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
     if (ctx->rank < 0 || ctx->rank >= MAX_RANKS) return RAD_E_INVAL;
@@ -598,6 +615,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                           RAD_STR("dtype", g.dtype), RAD_INT("exact", 1)),
                                RAD_NOWEIGHTS),
                            {m.b_x}, {m.b_x});
+    declare_form_split(b, m, g.max_tok, g.n_embd, g.dtype, nm.f("form_split"));   /* tp8 loop F84 */
     }
     if (shell) {
     m.b_logits = decl_b(b, nm.f("logits"),   RAD_F32,     {g.max_logit_rows, g.n_vocab});
@@ -634,6 +652,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                           RAD_STR("dtype", g.dtype), RAD_INT("exact", 1)),
                                RAD_NOWEIGHTS),
                            {m.b_x}, {m.b_x});
+    declare_form_split(b, m, g.max_tok, g.n_embd, g.dtype, nm.f("form_split"));   /* tp8 loop F84 */
     }
 
     AttnFP8::Wire aw{};
@@ -1109,6 +1128,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (m.op_embed_ar && !ar_wire_is_exact(m.g, batch->n_tok))
         RAD_ISSUE_N(c, m.op_embed_ar, (int64_t)batch->n_tok * m.g.n_embd,
                     brows(m.b_x, batch->n_tok), RAD_NONE);
+    /* tp8 loop F84 (RADIANCE_LLAMA_FORM_SPLIT=1): the prefill rows' embedding through fp8 and back */
+    if (m.op_fs_q && batch->n_tok > batch->n_tok_decode) {
+        const int64_t r0 = batch->n_tok_decode, nr = batch->n_tok - batch->n_tok_decode, e = m.g.n_embd;
+        RAD_ISSUE(c, m.op_fs_q, brow_slice(m.b_x, r0, nr, e), brow_slice(m.b_fs, r0, nr, e));
+        RAD_ISSUE(c, m.op_fs_d, brow_slice(m.b_fs, r0, nr, e), brow_slice(m.b_x, r0, nr, e));
+    }
     }
     /* The follower starts at its first layer from the leader's X1 (tp8 S6 test: then stores layer h - 1's k / v
      * into its copy, as the leader's layer stored them, at the same slots). */
