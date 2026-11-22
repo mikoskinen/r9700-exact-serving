@@ -3,7 +3,7 @@
  * r4d_selftest --mxilcheck, written for the DRAFTER's lever WCN (round 87: the IL gate_up's loads kept in flight, a
  * PD-aligned K loop, the staging pipeline xw_ld16 / xw_st16, xw_stage1). Each expert's IL bytes are the native blocks
  * moved (the relayout's map, as --mxilcheck checks it on a card). Forms: drafter_mx 7 (PD 4 at 12 waves a SIMD: the
- * served gate_up), drafter_mx 4 / 6 (PD 9; 6 at the resident grid), and the IL down (K < 2048: xm_wt PD 9 TS 4). Shapes pick the paths inside WCN:
+ * served gate_up), drafter_mx 8 (7 without WCN: the A arm, the kernel before round 87), drafter_mx 4 / 6 (PD 9; 6 at the resident grid), and the IL down (K < 2048: xm_wt PD 9 TS 4). Shapes pick the paths inside WCN:
  * K 2048 (UK 64: the staging pipeline with aligned rows, xw_stage1 without), K 2176 (UK 68: PD-aligned, xw_stage1), K 2080
  * (UK 65: the guarded loop), K 576 (the down). Routings: several rows an expert (items past the grid), a dropped tail
  * (dead rows: the pipeline reads row 0 and stores zeros), tokens past AR, stacked experts and a table, a_order token /
@@ -111,7 +111,7 @@ void run(bool quick) {
                 const std::string fr = r4d_mx_mr_last();
                 r4d_mx_mr_pin(0, 0, 0, 0, 0, 0);
                 if (rr != 0) { std::printf("FAIL %dx%d tokens %d: reference rc %d\n", sh.N, sh.K, tk, rr); ++g_fail; ++sf; continue; }
-                for (int mx : { 7, 4, 6 }) {
+                for (int mx : { 7, 8, 4, 6 }) {   /* 8 = 7 without WCN (the served gate_up before round 87, xm_wm_kernel AB 80) */
                     std::fill(got.begin(), got.end(), 0x5A5A);
                     R4dMxMrCall ci = c;
                     ci.w = table ? nullptr : wi.data();
