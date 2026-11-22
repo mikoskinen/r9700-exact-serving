@@ -219,7 +219,26 @@ struct Route {
 std::vector<double> g_logp;
 int64_t g_group = 1;
 double g_group_mix = 0;
+// --rows-per-expert R (tp8 loop DECODE round 62, QUEUE X6w-S): every live expert gets exactly R rows -- tokens t of group
+// g = t / R all take the experts (o + g topk + j) mod E, j < topk, o one random offset a draw (a layer); needs
+// ceil(M / R) topk <= E. The decode band's per-live-expert cost at a fixed row count (X6w's dots vs the WMMA's 16-row tile).
+int64_t g_rpe = 0;
 Route draw(int64_t M, int64_t E, int64_t topk) {
+    if (g_rpe > 0) {
+        std::vector<std::vector<int32_t>> by((size_t)E);
+        const int64_t o = (int64_t)(unif() * (double)E) % E;
+        for (int64_t t = 0; t < M; ++t)
+            for (int64_t j = 0; j < topk; ++j) by[(size_t)((o + (t / g_rpe) * topk + j) % E)].push_back((int32_t)(t * topk + j));
+        Route r;
+        r.off.assign((size_t)E + 1, 0);
+        r.rows.assign((size_t)E, 0);
+        for (int64_t e = 0; e < E; ++e) {
+            r.rows[(size_t)e] = (int64_t)by[(size_t)e].size();
+            r.off[(size_t)e + 1] = r.off[(size_t)e] + (int32_t)r.rows[(size_t)e];
+            r.sorted.insert(r.sorted.end(), by[(size_t)e].begin(), by[(size_t)e].end());
+        }
+        return r;
+    }
     std::vector<double> logp((size_t)E);
     if (!g_logp.empty()) logp = g_logp;
     else for (auto& v : logp) v = 0.8 * std::sqrt(-2.0 * std::log(unif())) * std::cos(6.283185307 * unif());
@@ -411,6 +430,7 @@ int main(int argc, char** argv) {
         else if (a == "--host-us") o.host_us = true;
         else if (a == "--skew") o.skew = std::atof(nx());
         else if (a == "--group") g_group = std::atoll(nx());
+        else if (a == "--rows-per-expert") g_rpe = std::atoll(nx());
         else if (a == "--group-mix") g_group_mix = std::atof(nx());
         else if (a == "--bits") { const double kb = std::atof(nx()); o.bits = (int)kb; o.k2 = (int)(2 * kb + 0.5); }
         else if (a == "--a-rot") o.a_rot = std::atoi(nx());
@@ -432,6 +452,7 @@ int main(int argc, char** argv) {
     if (o.mod4 && o.tp != 4) die("--mod4 is the four-rank split (--tp 4)");
     if (o.bits < 2 || o.bits > 6) die("--bits is 2..6");
     if (g_group < 1 || g_group_mix < 0 || g_group_mix > 1) die("--group is >= 1, --group-mix 0..1");
+    if (g_rpe < 0 || (g_rpe > 0 && ((o.M + g_rpe - 1) / g_rpe) * o.topk > o.E)) die("--rows-per-expert R needs ceil(M / R) top_k <= experts");
     char kdt[16];
     if (o.k2 != 2 * o.bits && o.k2 != 5) die("--bits is 2..6 or 2.5");
     if (o.k2 & 1) std::snprintf(kdt, sizeof kdt, "exl3k%dh", o.bits);   // tp8 U14: the half-integer K

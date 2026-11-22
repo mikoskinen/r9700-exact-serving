@@ -802,8 +802,11 @@ static __device__ bool xs_combine(const Exl3r4dGemm& p, v8f (&acc)[NPW], int uni
 // fma, decode_frags_x3d<NPW, true>) and one more WMMA a k-step sums the step's activations against ones (accx: every row's
 // sum_k x_k in each column); before the split-K reduction each sum becomes acc kinv + kbias accx -- the affine codebook
 // applied to the f32 sum instead of each weight's f16 rounding (linear, so a split's partials fold alone and add).
+// X6w (VD; tp8 DECODE round 62, QUEUE X6w-S): the X6w form of THIS instance -- EXL3R4D_X6_VDOT's meaning, as a template
+// argument so one build holds the served kernels (VD 0 = the macro's default 0) and the per-row-dot kernels (VD 3) that
+// fn4 exl3_x6w picks at launch (exl3r4d_launch_gemm). Every use of the macro inside moe_pass reads VD.
 template <int BITS, int NPW, int MATS, bool APREP, bool RAW = false, int STAGED = 0, bool PIN = false, int PFO = 0,
-          bool XSM = false, bool X3D = false, int K25 = K25_OFF, bool FOLD = false>
+          bool XSM = false, bool X3D = false, int K25 = K25_OFF, bool FOLD = false, int VD = EXL3R4D_X6_VDOT>
 static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Planes& w, int rc, int r1, float* lds,
                                                 unsigned long long tk0 = 0, int cbx = -1, bool rot = true,
                                                 int wsub = 0, int xsn = 1, int xsl = 0, int xunit = 0) {
@@ -1038,11 +1041,11 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
   v8f acc[NPW];
 #pragma unroll
   for (int j = 0; j < NPW; j++) acc[j] = (v8f)(0.f);
-  // X6w (EXL3R4D_X6_VDOT 1, TIMING ONLY): the run's rows' own dot accumulators
+  // X6w (VD 1, TIMING ONLY): the run's rows' own dot accumulators
   [[maybe_unused]] float vacc[NPW][16];
   [[maybe_unused]] const int nrv = min(chunk, r1 - rc);
   [[maybe_unused]] float vacc4[NPW][4];   // X6w VDOT 3: one 4-row window's dots
-  if constexpr (EXL3R4D_X6_VDOT && (X3D || K25 != K25_OFF)) {
+  if constexpr (VD && (X3D || K25 != K25_OFF)) {
 #pragma unroll
     for (int j = 0; j < NPW; j++)
 #pragma unroll
@@ -1250,12 +1253,12 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
       v8h wfs_[NPW];                                                                 \
       if constexpr (EXL3R4D_ABLATE_DEC) x4_raw_frags<NPW>(x0_, x1_, wfs_);           \
       else decode_frags_x3d<NPW, FOLD>(x0_, x1_, x3d_sx, wfs_);                      \
-      if constexpr (EXL3R4D_X6_VDOT == 3) x6w_vdotw<NPW, 4>(wfs_, A_, vacc4, nrv, rg_); /* X6w: a window's dots */ \
-      else if constexpr (EXL3R4D_X6_VDOT) x6w_vdot<NPW>(wfs_, A_, vacc, nrv); /* X6w: dots, no WMMA */ \
+      if constexpr (VD == 3) x6w_vdotw<NPW, 4>(wfs_, A_, vacc4, nrv, rg_); /* X6w: a window's dots */ \
+      else if constexpr (VD) x6w_vdot<NPW>(wfs_, A_, vacc, nrv); /* X6w: dots, no WMMA */ \
       else { _Pragma("unroll") for (int j = 0; j < NPW; j++) acc[j] = x4_mma(wfs_[j], A_, acc[j]); } \
       if constexpr (FOLD && EXL3R4D_X5_SUM == 2) accs = x5_dot8(A_, accs); /* X5: the row's sum */ \
       else if constexpr (FOLD && EXL3R4D_X5_SUM == 1) accx = x4_mma(x5_ones(), A_, accx); /* X5: the rows' sums */ \
-      if constexpr (EXL3R4D_X6_SGB == 1 && !EXL3R4D_X6_VDOT) { /* X6 S1 probe: the step's loads, its decode, its WMMAs, in that order */ \
+      if constexpr (EXL3R4D_X6_SGB == 1 && !VD) { /* X6 S1 probe: the step's loads, its decode, its WMMAs, in that order */ \
         __builtin_amdgcn_sched_group_barrier(0x020, 2 * NPW + 2, 0);                \
         __builtin_amdgcn_sched_group_barrier(0x002, 32 * NPW, 0);                   \
         __builtin_amdgcn_sched_group_barrier(0x008, NPW, 0);                        \
@@ -1280,8 +1283,8 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
       v8h wfs_[NPW];                                                                 \
       if constexpr (EXL3R4D_ABLATE_DEC) x4_raw_frags<NPW>(r0_, r1_, wfs_);           \
       else decode_frags_k25<NPW, FOLD>(r0_, r1_, wfs_);                              \
-      if constexpr (EXL3R4D_X6_VDOT == 3) x6w_vdotw<NPW, 4>(wfs_, A_, vacc4, nrv, rg_); /* X6w: a window's dots */ \
-      else if constexpr (EXL3R4D_X6_VDOT) x6w_vdot<NPW>(wfs_, A_, vacc, nrv); /* X6w: dots, no WMMA */ \
+      if constexpr (VD == 3) x6w_vdotw<NPW, 4>(wfs_, A_, vacc4, nrv, rg_); /* X6w: a window's dots */ \
+      else if constexpr (VD) x6w_vdot<NPW>(wfs_, A_, vacc, nrv); /* X6w: dots, no WMMA */ \
       else { _Pragma("unroll") for (int j = 0; j < NPW; j++) acc[j] = x4_mma(wfs_[j], A_, acc[j]); } \
       if constexpr (FOLD && EXL3R4D_X5_SUM == 2) accs = x5_dot8(A_, accs); /* X5: the row's sum */ \
       else if constexpr (FOLD && EXL3R4D_X5_SUM == 1) accx = x4_mma(x5_ones(), A_, accx); /* X5: the rows' sums */ \
@@ -1343,7 +1346,7 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
     for (int u = 0; u < PF - 1; u++) /* the last kps % PF steps, already loaded into stages 0.. */ \
       if (ks + u < kps) EXL3_COMPUTE(wb[u], ab[u]); \
   } while (0)
-  if constexpr (EXL3R4D_X6_VDOT == 3 && (X3D || K25 != K25_OFF)) {
+  if constexpr (VD == 3 && (X3D || K25 != K25_OFF)) {
     for (int rg_ = 0; rg_ < nrv; rg_ += 4) {
 #pragma unroll
       for (int j = 0; j < NPW; j++)
@@ -1385,7 +1388,7 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
   if (acc[0][0] == 12345.678f) *(int*)p.y = 1;
   return;
 #endif
-  if constexpr (EXL3R4D_X6_VDOT == 1 && (X3D || K25 != K25_OFF)) {   // X6w, TIMING ONLY: keep the dots live (wrong outputs)
+  if constexpr (VD == 1 && (X3D || K25 != K25_OFF)) {   // X6w, TIMING ONLY: keep the dots live (wrong outputs)
 #pragma unroll
     for (int j = 0; j < NPW; j++)
 #pragma unroll
@@ -1394,7 +1397,7 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
   // X6w VDOT 2 (rule B, its own reference): the rows' dots into the WMMA's D layout -- a row's two half sums joined in one
   // order (h 0's first, swap16), then lane L (row L % 16, half H) element e takes column 8 H + e of its row from lane 8 H + e
   // (ds_bpermute); a row's bytes depend on its own activations and the weights alone (no other row, no row count).
-  if constexpr (EXL3R4D_X6_VDOT == 2 && (X3D || K25 != K25_OFF)) {
+  if constexpr (VD == 2 && (X3D || K25 != K25_OFF)) {
     const int hh = lane >> 4;
 #pragma unroll
     for (int r = 0; r < 16; r++) {
@@ -1637,7 +1640,7 @@ static_assert(sizeof(Exl3r4dGemm) == offsetof(Exl3r4dGemm, x3d) + 16, "x3d pads 
 template <int G>
 static __device__ __forceinline__ int spb_cb(int g) { return G == 1 ? (int)blockIdx.x : (int)blockIdx.x * G + g; }
 // X5 (FOLD, fn4 exl3_x3d 5): the same kernel with the codebook fold (moe_pass FOLD).
-template <int MATS, int G = 1, bool FOLD = false>
+template <int MATS, int G = 1, bool FOLD = false, int VD = EXL3R4D_X6_VDOT>   // VD: X6w (moe_pass VD; fn4 exl3_x6w)
 __global__ void __launch_bounds__(EXL3R4D_LB) EXL3R4D_WPE_ATTR exl3r4d_gemm_x3d_kernel(Exl3r4dGemm p) { R4D_IKA_ENTRY();
   static_assert(EXL3R4D_DNG == 1 || MATS == 2, "X3D-F: down's E2 grouping is not ported");
   static_assert(G == 1 || MATS == 1, "SPB-G: the down's column grouping only");
@@ -1668,7 +1671,7 @@ __global__ void __launch_bounds__(EXL3R4D_LB) EXL3R4D_WPE_ATTR exl3r4d_gemm_x3d_
       continue;
     }
     for (int rc = run.r0; rc < run.r1; rc += EXL3_BLOCK)
-      moe_pass<2, 2, MATS, false, false, 0, false, 0, false, true, K25_OFF, FOLD>(p, w, rc, run.r1, lds, tk0,
+      moe_pass<2, 2, MATS, false, false, 0, false, 0, false, true, K25_OFF, FOLD, VD>(p, w, rc, run.r1, lds, tk0,
                                                                          G == 1 ? -1 : cb);
   }
 }
@@ -1677,7 +1680,7 @@ __global__ void __launch_bounds__(EXL3R4D_LB) EXL3R4D_WPE_ATTR exl3r4d_gemm_x3d_
 // exactly (prep kernel rows, no DNW, EXL3R4D_DNG 1) except moe_pass's K25 mode (gate_up K25_G3 / K25_G2D / K25_UB96, down
 // K25_U4). exl3r4d_launch_gemm takes them only when the argument block's x3d is 2 .. 4 (fill(): bits 2.5 and the fn4
 // switch exl3_x3d at 2 / 3 / 4), so with the switch at 0 or 1 no launch reaches them.
-template <int MATS, int MODE, int G = 1, bool FOLD = false>   // G: SPB-G (above exl3r4d_gemm_x3d_kernel), the down only; FOLD: X5
+template <int MATS, int MODE, int G = 1, bool FOLD = false, int VD = EXL3R4D_X6_VDOT>   // G: SPB-G (above exl3r4d_gemm_x3d_kernel), the down only; FOLD: X5; VD: X6w
 __global__ void __launch_bounds__(EXL3R4D_LB) EXL3R4D_WPE_ATTR exl3r4d_gemm_k25_kernel(Exl3r4dGemm p) { R4D_IKA_ENTRY();
   static_assert(EXL3R4D_DNG == 1 || MATS == 2, "K25U: down's E2 grouping is not ported");
   static_assert(G == 1 || MATS == 1, "SPB-G: the down's column grouping only");
@@ -1708,7 +1711,7 @@ __global__ void __launch_bounds__(EXL3R4D_LB) EXL3R4D_WPE_ATTR exl3r4d_gemm_k25_
       continue;
     }
     for (int rc = run.r0; rc < run.r1; rc += EXL3_BLOCK)
-      moe_pass<EXL3R4D_K25, 2, MATS, false, false, 0, false, 0, false, false, MODE, FOLD>(p, w, rc, run.r1, lds, tk0,
+      moe_pass<EXL3R4D_K25, 2, MATS, false, false, 0, false, 0, false, false, MODE, FOLD, VD>(p, w, rc, run.r1, lds, tk0,
                                                                                          G == 1 ? -1 : cb);
   }
 }
@@ -4238,6 +4241,21 @@ extern "C" int exl3r4d_launch_gemm(const Exl3r4dGemm* a, int gate_up, int bits, 
          : a->x3d == 3 ? (const void*)exl3r4d_gemm_k25_kernel<2, K25_G2D>
                        : (const void*)exl3r4d_gemm_k25_kernel<2, K25_UB96>;
       if (!gate_up && sg > 1) gks.x = (unsigned)((a->y_cols / 128 + sg - 1) / sg);
+    }
+    // X6w (fn4 exl3_x6w 1; tp8 DECODE round 62, QUEUE X6w-S; rule B, its own reference): the VD 3 twins of the kernels
+    // chosen above -- the X3D-F (K = 2, x3d 1..4) and K25U (K = 2.5: gate_up G3 at x3d 2, down U4 at 2..4) K loops as
+    // per-row v_dot2_f32_f16 dots over 4-row windows of the run instead of the WMMAs (a row's bytes depend on its own
+    // activations and the weights alone). Same grid, block, LDS and arguments; the down at SPB-G 1 / 2 column blocks a
+    // workgroup (2 = served). Everything else keeps its kernel: the fold (x3d 5 / 6), K25U G2D / UB96, SPB-G 4 / 8, SPB-P
+    // (returned above), the prefill band. 0 at start = no launch changes.
+    if (exl3r4d_fn4_x6w() == 1 && !gscr && dngk == 1 && (gate_up || sg == 1 || sg == 2)) {
+      if (bits == 2 && a->x3d >= 1 && a->x3d <= 4)
+        kf = gate_up ? (const void*)exl3r4d_gemm_x3d_kernel<2, 1, false, 3>
+           : sg == 2 ? (const void*)exl3r4d_gemm_x3d_kernel<1, 2, false, 3> : (const void*)exl3r4d_gemm_x3d_kernel<1, 1, false, 3>;
+      else if (bits == EXL3R4D_K25 && a->x3d >= 2 && a->x3d <= 4 && (!gate_up || a->x3d == 2))
+        kf = gate_up ? (const void*)exl3r4d_gemm_k25_kernel<2, K25_G3, 1, false, 3>
+           : sg == 2 ? (const void*)exl3r4d_gemm_k25_kernel<1, K25_U4, 2, false, 3>
+                     : (const void*)exl3r4d_gemm_k25_kernel<1, K25_U4, 1, false, 3>;
     }
     if (hipLaunchKernel(kf, gks, dim3((unsigned)(wv * a->sk * WAVE32)), args, (size_t)smem, st) != hipSuccess)
       return RAD_E_DEVICE;
