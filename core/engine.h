@@ -915,7 +915,7 @@ private:
     /* ds41-acc: a chain block drafter's confidence plane and alternative branches
      * (rad_drafter_confidence / rad_drafter_alternatives, core/sched/draft_conf.h), rank 0's
      * handles, copied to the pinned planes behind the query pass while the switches ask for them
-     * (dspark_conf / dspark_alt). A gate (dspark_conf 1, 5..95, 101..195) waits for conf_ev_ before
+     * (dspark_conf / dspark_alt). A gate (dspark_conf 1, 5..95, 101..195, 300..399) waits for conf_ev_ before
      * the next verify is built, once a step (conf_gate), and leaves each block row's count in
      * conf_cut_ (-1: none); dconf_commit holds the step's verifies to them (draft_conf.h Tracker). */
     rad_buf  conf_buf_ = 0, alt_buf_ = 0;
@@ -928,6 +928,8 @@ private:
     bool     conf_dbg_ = false;   /* RADIANCE_DEBUG_DRAFT_CONF: hashed logits on the host (tests) */
     int      dconf_step_ = 0;
     std::vector<int32_t> conf_cut_;
+    std::vector<int>     conf_k_;    /* lever VLV form 2: budget_counts' counts and scratch (grown, never shrunk) */
+    std::vector<double>  conf_pn_;
     int  conf_gate();
     void dconf_commit(const StepPlan& plan, const StepOut& so, int step);
     int  issue_block_drafter(int step, StepOut& so);

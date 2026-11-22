@@ -849,7 +849,11 @@
  *                   issues no head, the engine reads nothing: today's passes); 1 the reference rule -- each
  *                   sequence verifies the longest prefix of its proposal whose sigmoid(logit) >= 0.5, in place
  *                   of the adaptive window's stop; 5..95 the same at threshold v / 100; 101, 105..195 the same
- *                   rule capped by the window (min of the two; 101 = 0.5); 2 observe -- the head runs and its
+ *                   rule capped by the window (min of the two; 101 = 0.5); 300..399 lever VLV form 2 (DRAFTER
+ *                   round 117): a fixed budget of floor(rows x (v - 300) / 10) verified drafts over the cycle's
+ *                   drafting rows, given to the (row, position) pairs with the highest cumulative confidence
+ *                   P_j = sigmoid(l_0) x .. x sigmoid(l_j) (ties: earlier position, then earlier row; each row's
+ *                   share a prefix), in place of the adaptive window's stop (dconf::budget_counts); 2 observe -- the head runs and its
  *                   calibration is counted (/stats draft_conf), nothing is cut. A gate waits for the query
  *                   pass before the step issued ahead is built (the cut is a row count). Exact: it changes how
  *                   many drafts a verify carries, never a proposal or an emitted token. Nonzero is refused

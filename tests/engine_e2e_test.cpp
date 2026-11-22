@@ -2419,6 +2419,32 @@ TEST(the_confidence_gate_cuts_a_block_heads_chain_and_keeps_the_plain_text) {
     CHECK_EQ(st, 200);
     same("dspark_conf 160, adaptive");
     CHECK_EQ(fn4get()["switches"].value("dspark_conf", -9), 160);
+    /* lever VLV form 2 (DRAFTER round 117): a fixed budget of 1.0 / 0.5 / 2.0 verified drafts a row over the cycle's
+     * rows, to the highest cumulative confidences -- one sequence and four in flight keep the plain text; cuts grow */
+    for (const int v : { 310, 305, 320 }) {
+        (void)post(s.port, "/admin/fn4", json{ { "dspark_conf", v }, { "draft_adaptive", -1 } }, &st);
+        CHECK_EQ(st, 200);
+        const int64_t c0 = stats()["draft_conf"]["conf"].value("cuts", (int64_t)0);
+        const std::string what = "dspark_conf " + std::to_string(v) + " (form 2)";
+        same(what.c_str());   /* the switch moves at a step release: read it after a request */
+        CHECK_EQ(fn4get()["switches"].value("dspark_conf", -9), v);
+        Call calls[4];
+        for (int i = 0; i < 4; ++i)
+            REQUIRE(calls[i].send(s.port, "POST", "/completion", completion(prompts[(size_t)i], 40).dump()));
+        for (int i = 0; i < 4; ++i) {
+            std::string body;
+            CHECK_EQ(calls[i].read(&body), 200);
+            const std::vector<int32_t> t = tokens_of(json::parse(body, nullptr, false));
+            if (t != plain[(size_t)i])
+                fprintf(stderr, "    %s, four in flight, prompt %d\n    plain %s\n    gated %s\n", what.c_str(), i,
+                        show(plain[(size_t)i]).c_str(), show(t).c_str());
+            CHECK(t == plain[(size_t)i]);
+        }
+        const json g = stats()["draft_conf"]["conf"];
+        fprintf(stderr, "    %s: cuts %lld -> %lld, histogram %s\n", what.c_str(), (long long)c0,
+                (long long)g.value("cuts", (int64_t)0), g["cut_hist"].dump().c_str());
+        CHECK(g.value("cuts", (int64_t)0) > c0);
+    }
     /* observe: logits counted, nothing cut */
     (void)post(s.port, "/admin/fn4", json{ { "dspark_conf", 2 }, { "draft_adaptive", -1 } }, &st);
     CHECK_EQ(st, 200);
@@ -2463,6 +2489,8 @@ TEST(the_confidence_gate_cuts_a_block_heads_chain_and_keeps_the_plain_text) {
     CHECK_EQ(st, 200);
     /* refused: a value outside the set, and branches the drafter does not declare */
     (void)post(s.port, "/admin/fn4", json{ { "dspark_conf", 3 } }, &st);
+    CHECK_EQ(st, 400);
+    (void)post(s.port, "/admin/fn4", json{ { "dspark_conf", 400 } }, &st);
     CHECK_EQ(st, 400);
     (void)post(s.port, "/admin/fn4", json{ { "dspark_alt", 1 } }, &st);
     CHECK_EQ(st, 400);

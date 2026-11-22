@@ -19,6 +19,10 @@ Policy policy_of(int v) {
         p.mode = 1;
         p.replace = false;
         p.thr = v == 101 ? 0.5 : (v - 100) / 100.0;
+    } else if (v >= 300 && v <= 399) {   /* lever VLV form 2 (DRAFTER round 117) */
+        p.mode = 3;
+        p.replace = true;
+        p.budget10 = v - 300;
     } else {
         return Policy{};
     }
@@ -31,6 +35,35 @@ int prefix_len(const float* logits, int n, const Policy& p) {
     /* sigmoid(x) >= thr is x >= logit(thr); a NaN fails the comparison and stops the prefix. */
     while (k < n && logits[k] >= p.logit) ++k;
     return k;
+}
+
+static double sig(float x) { return 1.0 / (1.0 + std::exp(-(double)x)); }
+
+int budget_counts(const float* logits, int rows, int64_t pitch, int steps, int budget, int* k, double* pn) {
+    /* pn[i]: P of row i's next candidate (position k[i]); -1 when the row has none left. */
+    for (int i = 0; i < rows; ++i) {
+        k[i] = 0;
+        const float x = steps > 0 ? logits[(int64_t)i * pitch] : 0.0f;
+        pn[i] = steps > 0 && !std::isnan(x) ? sig(x) : -1.0;
+    }
+    int taken = 0;
+    while (taken < budget) {
+        int best = -1;
+        for (int i = 0; i < rows; ++i) {
+            if (pn[i] < 0.0) continue;
+            if (best < 0 || pn[i] > pn[best] || (pn[i] == pn[best] && k[i] < k[best])) best = i;
+        }
+        if (best < 0) break;
+        ++taken;
+        const int j = ++k[best];
+        if (j >= steps) {
+            pn[best] = -1.0;
+            continue;
+        }
+        const float x = logits[(int64_t)best * pitch + j];
+        pn[best] = std::isnan(x) ? -1.0 : pn[best] * sig(x);
+    }
+    return taken;
 }
 
 static int decile(float logit) {
