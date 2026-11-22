@@ -7227,6 +7227,165 @@ TEST(f84_form_split_preemption_by_recompute_rereads_prefill_rows_host_repro) {
     CHECK(d_p > 0);
 }
 
+/* tp8 loop W41 (DECODE round 73): PREFILL's lever PRD (QUEUE P57, RADIANCE_SCHED_PREEMPT_REPLAY=1: a request preempted by
+ * recompute prefills its prompt again as its cold run and replays its output as decode verify rows) ON F84's FORM-SPLIT BED
+ * (RADIANCE_LLAMA_FORM_SPLIT=1: a row's value depends on its kind, prefill or decode, as the cards' forms round one token's row
+ * apart; the case above: one process preempted 6 / 10 differ, the pair 6-7 / 10). Two families: the plain llama (no drafter:
+ * a replay step verifies one known token) and the DSpark fixture at block 3 (the known tokens ride the drafter's own proposal
+ * count, so a replay step verifies up to 3 + 1). Each family: one process with the split at a pool that never preempts = the
+ * reference; ONE PROCESS at the smallest pool >= kPreLo WITH PRD and the pair at BEST's shape (W(1,3), 4 lanes BG 2, KV copy
+ * checked, the F84 log on) at its own such pool WITH PRD must serve the reference's tokens (0 of 10), every preemption with
+ * output kept for a replay, every replay finished, and the cards' verify never disagreeing with the known tokens
+ * (/stats preempt_replay.steps_card_differs 0); the drafted family's replay steps verify more than one token on average (the
+ * known tokens reach the verify: a card verifying its drafter's own proposals instead would disagree at a rejection). The
+ * negative control at the drafted family's one-process pool without PRD must differ (the bed can fail in that form too). */
+TEST(w41_prd_on_the_f84_form_split_bed_serves_the_unpreempted_tokens) {
+    REQUIRE(world().ok);
+    REQUIRE(worldds().ok);
+    const std::vector<std::string> kFs = { "RADIANCE_LLAMA_FORM_SPLIT=1" }, kPrd = { "RADIANCE_SCHED_PREEMPT_REPLAY=1" };
+    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
+                                             "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
+    struct Run {
+        std::vector<std::vector<int32_t>> tok;
+        double pre = -1;
+        long long pool = -1, kept = -1, tokens = -1, steps = -1, cdiff = -1, done = -1, refused = -1, kchecks = -1, kdiff = -1, again = 0, rtok = 0, rsteps = 0;
+        bool ok = false;
+        std::string llog;
+    };
+    auto run = [&](const std::string& model, const std::string& cut, const std::vector<std::string>& ex,
+                   const std::vector<std::string>& env, int mib) {
+        Run r;
+        Serving s;
+        s.model = model;
+        std::vector<std::string> e = env;
+        if (mib > 0) e.push_back("RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib));
+        if (!s.start(cut, ex, e)) return r;
+        r.tok = preempt_set(s.port);
+        r.pre = metric(get(s.port, "/metrics"), "vllm:num_preemptions_total");
+        const json st = json::parse(get(s.port, "/stats"), nullptr, false);
+        if (st.is_object() && st.contains("preempt_replay")) {
+            const json& p = st["preempt_replay"];
+            r.kept = p.value("kept", -1LL); r.tokens = p.value("tokens", -1LL); r.steps = p.value("steps", -1LL);
+            r.cdiff = p.value("steps_card_differs", -1LL); r.done = p.value("done", -1LL); r.refused = p.value("refused", -1LL);
+        }
+        kill(s.lead.child.pid, SIGTERM);
+        CHECK_EQ(s.lead.finish(60), 0);
+        r.llog = s.lead.output();
+        r.pool = pool_in(r.llog);
+        if (!cut.empty()) {
+            CHECK_EQ(s.fol.finish(30), 0);
+            const std::string flog = s.fol.output();
+            if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+                if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                    (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &r.kchecks, &r.kdiff);
+        }
+        for (size_t at = r.llog.find("again while replaying"); at != std::string::npos; at = r.llog.find("again while replaying", at + 1))
+            ++r.again;
+        /* each finished replay's own tokens and steps (its last, whole replay) */
+        for (size_t at = r.llog.find(" replayed "); at != std::string::npos; at = r.llog.find(" replayed ", at + 1)) {
+            long long n = 0, st = 0;
+            if (std::sscanf(r.llog.c_str() + at, " replayed %lld output tokens in decode form: %lld steps", &n, &st) == 2) {
+                r.rtok += n;
+                r.rsteps += st;
+            }
+        }
+        r.ok = r.tok.size() == 10;
+        return r;
+    };
+    /* the smallest device size in [lo, hi) MiB whose pool is >= kPreLo (each probe a start and a stop) */
+    auto smallest = [&](const std::string& model, const std::string& cut, const std::vector<std::string>& ex,
+                        const std::vector<std::string>& env, int lo, int hi) {
+        auto pool_at = [&](int mib) -> long long {
+            Serving pr;
+            pr.model = model;
+            if (!pr.start(cut, ex, cat(env, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) }))) return -1;
+            const long long p = pool_in(pr.lead.output());
+            kill(pr.lead.child.pid, SIGTERM);
+            pr.lead.finish(60);
+            if (!cut.empty()) pr.fol.finish(30);
+            return p;
+        };
+        while (hi - lo > 1) {
+            const int m = (lo + hi) / 2;
+            if (pool_at(m) >= kPreLo) hi = m; else lo = m;
+        }
+        return hi;
+    };
+    auto cmp = [](const char* what, const std::vector<std::vector<int32_t>>& a, const std::vector<std::vector<int32_t>>& b) {
+        int differ = 0;
+        std::string at;
+        for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+            if (a[i] == b[i]) continue;
+            ++differ;
+            size_t j = 0;
+            while (j < a[i].size() && j < b[i].size() && a[i][j] == b[i][j]) ++j;
+            at += " r" + std::to_string(i) + "@" + std::to_string(j);
+        }
+        fprintf(stderr, "      %s: %d of %zu requests differ%s\n", what, differ, a.size(), at.c_str());
+        return differ;
+    };
+    auto prd_line = [](const char* what, const Run& r) {
+        fprintf(stderr, "      %s: pool %lld tokens, %.0f preemption(s); PRD kept %lld (%lld again while replaying), tokens %lld, steps %lld, "
+                        "card differs %lld, done %lld (%lld tokens in %lld steps = %.2f a replay step), refused %lld; KV-copy checks %lld, %lld differ\n",
+                what, r.pool, r.pre, r.kept, r.again, r.tokens, r.steps, r.cdiff, r.done, r.rtok, r.rsteps,
+                r.rsteps > 0 ? (double)r.rtok / (double)r.rsteps : 0.0, r.refused, r.kchecks, r.kdiff);
+    };
+    struct Fam { const char* name; bool ds; };
+    for (const Fam f : { Fam{ "plain llama", false }, Fam{ "DSpark block 3", true } }) {
+        const std::string model = f.ds ? worldds().llama_rad : std::string();
+        const std::vector<std::string> spec = f.ds ? std::vector<std::string>{ "--num-speculative-tokens", "3" }
+                                                   : std::vector<std::string>{};
+        fprintf(stderr, "    %s:\n", f.name);
+        const Run ref = run(model, "", cat(preempt_shape(0), spec), kFs, 0);
+        REQUIRE(ref.ok);
+        fprintf(stderr, "      one process, the split, pool %lld tokens: %.0f preemption(s) (the reference)\n", ref.pool, ref.pre);
+        CHECK_EQ(ref.pre, 0.0);
+        /* one process, preempting pool, PRD */
+        const int m1 = smallest(model, "", cat(preempt_shape(0), spec), cat(kFs, kPrd), 16, 512);
+        const Run one = run(model, "", cat(preempt_shape(0), spec), cat(kFs, kPrd), m1);
+        REQUIRE(one.ok);
+        prd_line("one process + PRD", one);
+        CHECK(one.pre > 0);
+        CHECK_EQ(cmp("one process preempted + PRD vs its unpreempted reference", ref.tok, one.tok), 0);
+        CHECK(one.kept > 0);
+        CHECK_EQ(one.done, one.kept - one.again);   /* a stash kept again while it replays finishes once */
+        CHECK_EQ(one.cdiff, 0LL);
+        CHECK_EQ(one.refused, 0LL);
+        if (f.ds) {
+            CHECK(one.rsteps > 0 && one.rtok > 2 * one.rsteps);   /* the known tokens ride the drafter's count */
+            /* the negative control: the same pool without PRD */
+            const Run neg = run(model, "", cat(preempt_shape(0), spec), kFs, m1);
+            REQUIRE(neg.ok);
+            prd_line("one process, no PRD (control)", neg);
+            CHECK(neg.pre > 0);
+            CHECK_EQ(neg.kept, 0LL);
+            CHECK(cmp("one process preempted, no PRD vs its unpreempted reference", ref.tok, neg.tok) > 0);
+        }
+        /* the pair at BEST's shape, its own preempting pool, PRD, KV copy checked, F84's log */
+        const std::vector<std::string> penv = cat(cat(cat(kSplitEnv, kBest), cat(kFs, kPrd)),
+                                                  { "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1", "RADIANCE_SCHED_PREEMPT_LOG=1" });
+        const std::vector<std::string> pex = cat(preempt_shape(4), spec);
+        const int m2 = smallest(model, "1,3", pex, penv, 64, 512);
+        const Run pair = run(model, "1,3", pex, penv, m2);
+        REQUIRE(pair.ok);
+        prd_line("the pair at BEST's shape + PRD", pair);
+        long long named = 0;
+        for (size_t at = pair.llog.find("preempted by recompute (tp8 loop F84)"); at != std::string::npos;
+             at = pair.llog.find("preempted by recompute (tp8 loop F84)", at + 1))
+            ++named;
+        CHECK(pair.pre > 0);
+        CHECK_EQ(named, (long long)pair.pre);
+        CHECK_EQ(cmp("the pair preempted + PRD vs one process unpreempted", ref.tok, pair.tok), 0);
+        CHECK(pair.kept > 0);
+        CHECK_EQ(pair.done, pair.kept - pair.again);
+        CHECK_EQ(pair.cdiff, 0LL);
+        CHECK_EQ(pair.refused, 0LL);
+        CHECK(pair.kchecks > 0);
+        CHECK_EQ(pair.kdiff, 0LL);
+        if (f.ds) CHECK(pair.rsteps > 0 && pair.rtok > 2 * pair.rsteps);
+    }
+}
+
 /* tp8 loop D53b: CLIENTS THAT GO AWAY MID-REQUEST, through the pipeline. Claude Code drops requests (an interrupt closes the
  * connection): the server cancels at the scheduler while the request's step may be in flight on both nodes, a piece of its
  * prompt lent to another lane, or its blocks about to be reused by a newcomer. Six requests that stay and six that are dropped
