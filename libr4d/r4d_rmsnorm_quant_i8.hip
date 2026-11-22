@@ -35,6 +35,7 @@
 //
 // Returns a negative code instead of throwing, for the reason given in r4d_gemm_fp8a8.hip.
 #include "r4d_chain.h"
+#include "r4d_ika.h"   /* lever IKQ (DRAFTER round 106): R4D_IKA_ENTRY() in rmsnorm_quant_i8_reg_kernel */
 #include "r4d.h"
 #include "r4d_args.h"
 #include "r4d_emit.h"
@@ -316,7 +317,7 @@ __global__ __launch_bounds__(THR) void rmsnorm_quant_i8_reg_kernel(
     const uint16_t* __restrict__ x, uint16_t* __restrict__ res, const void* __restrict__ w,
     const void* __restrict__ wp, const void* __restrict__ sc, uint32_t sc_f32,
     signed char* __restrict__ q, float* __restrict__ S, uint16_t* __restrict__ yo,
-    uint32_t n, float eps, float wadd, uint32_t x_ld, uint32_t r_ld, uint32_t y_ld) {
+    uint32_t n, float eps, float wadd, uint32_t x_ld, uint32_t r_ld, uint32_t y_ld) { R4D_IKA_ENTRY();
     extern __shared__ uint16_t ybuf[];
     __shared__ float l1[THR / kWave], l2[THR / kWave], lm[THR / kWave];
     const uint32_t row = blockIdx.x;

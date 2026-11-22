@@ -26,6 +26,7 @@
 #include "r4d_fp8_wmma.h"
 #include "r4d_fwht.h"
 #include "r4d_chain.h"
+#include "r4d_ika.h"   /* lever IKQ (DRAFTER round 106): R4D_IKA_ENTRY() in the plain quant_act_fp8 wrapper */
 
 namespace {
 
@@ -103,7 +104,7 @@ __device__ __forceinline__ void quant_act_fp8_body(
 #define R4D_QAF_PARAMS const uint16_t* __restrict__ x, uint8_t* __restrict__ q,                  \
     float* __restrict__ s, uint32_t K, uint32_t nkb, uint32_t x_ld, uint32_t q_ld, uint32_t s_ld
 template <bool ROT, bool I8 = false>
-__global__ __launch_bounds__(kThreads) void quant_act_fp8_kernel(R4D_QAF_PARAMS) {
+__global__ __launch_bounds__(kThreads) void quant_act_fp8_kernel(R4D_QAF_PARAMS) { R4D_IKA_ENTRY();
     quant_act_fp8_body<ROT, I8, false>(x, q, s, K, nkb, x_ld, q_ld, s_ld);
 }
 template <bool ROT, bool I8 = false>

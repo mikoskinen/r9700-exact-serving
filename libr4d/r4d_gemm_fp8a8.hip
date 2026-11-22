@@ -29,6 +29,7 @@
 #include "r4d_fp8_args.h"
 #include "r4d_emit.h"
 #include "r4d_chain.h"
+#include "r4d_ika.h"   /* lever IKQ (DRAFTER round 106): R4D_IKA_ENTRY() in the plain gemm_fp8a8 / pairq wrappers */
 #include "r4d_fp8_wmma.h"
 #include "r4d_q8.h"      /* lever A8D fold (b) (DRAFTER round 95): QOUT finisher = quant_act_i8g's codes */
 
@@ -750,7 +751,7 @@ void gemm_fp8a8_kernel(
     uint8_t* __restrict__ Q = nullptr, float* __restrict__ Sc = nullptr,
     uint16_t* __restrict__ Yb = nullptr,
     uint32_t q_ld = 0, uint32_t s_ld = 0, uint32_t y_ld = 0,
-    const uint16_t* __restrict__ Bias = nullptr, uint32_t c_ld = 0) {
+    const uint16_t* __restrict__ Bias = nullptr, uint32_t c_ld = 0) { R4D_IKA_ENTRY();
     gemm_fp8a8_body<Full, NT, MW, FK, GATED, I8, BIAS>(R4D_F8K_ARGS);
 }
 template <bool Full, uint32_t NT, uint32_t MW, uint32_t FK,
@@ -783,7 +784,7 @@ void gemm_i8a8_pairq_kernel(
     const uint8_t* __restrict__ Bp, const float* __restrict__ Sb, float* __restrict__ Y, unsigned int* __restrict__ Ctr,
     uint32_t rows, uint32_t cols, uint32_t nb, uint32_t a_ld, uint32_t b_ld, uint32_t sa_ld, uint32_t sb_ld, uint32_t ck,
     uint8_t* __restrict__ Q, float* __restrict__ Sc, uint32_t q_ld, uint32_t s_ld, uint32_t gxg, uint32_t b_goff,
-    uint32_t s_goff, uint32_t y_goff, uint32_t q_goff) {
+    uint32_t s_goff, uint32_t y_goff, uint32_t q_goff) { R4D_IKA_ENTRY();
     const bool g = blockIdx.x >= gxg;
     gemm_fp8a8_body<Full, NT, MW, FK, false, true, false, true>(
         g ? A1 : A0, g ? Sa1 : Sa0, Bp + (g ? b_goff : 0u), Sb + (g ? s_goff : 0u), Y + (g ? (size_t)y_goff : (size_t)0),
