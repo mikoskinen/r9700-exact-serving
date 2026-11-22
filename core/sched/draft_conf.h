@@ -10,7 +10,12 @@
  *
  * Tracker: what the plane and the branches would have bought, counted against what the target emitted.
  *   calibration  per draft position, the verified positions by the sigmoid's decile: reached, accepted.
- *   shadow       the alternative branches (rad_drafter_alternatives) against a verify whose chain took no
+ *   joint        (DRAFTER round 116, lever VLV's instrument) per draft position, by the CUMULATIVE confidence
+ *                P_j = sigmoid(l_0) x .. x sigmoid(l_j) in twentieths: every verified position (also those after
+ *                the first rejection) and whether the verify took it (j < accepted: the prefix event VLV ranks
+ *                rows by), and every proposed position the verify did not carry (j >= drafted: the supply a
+ *                fixed row budget could swap in). Counting only; no proposal, cut or token changes.
+ *   shadow      the alternative branches (rad_drafter_alternatives) against a verify whose chain took no
  *                draft: when one branch's first token is the token the target emitted there, the branch is
  *                held to the next tokens the target emits until it disagrees or ends. A tree that verified
  *                the first `n` branches to depth L beside the chain would have emitted min(match, L) more
@@ -42,7 +47,7 @@ int prefix_len(const float* logits, int n, const Policy& p);
 
 class Tracker {
 public:
-    enum { kMaxLen = 16, kMaxAlt = 8, kDeciles = 10 };
+    enum { kMaxLen = 16, kMaxAlt = 8, kDeciles = 10, kJointBins = 20 };
 
     /* A proposal published for `seq`'s next verify (step `step`): its logits (null: none) and branches
      * (null: none), `n_alt` of `len` tokens, -1 where there is none. `cut` is the verify count the gate
@@ -75,6 +80,8 @@ private:
     std::map<uint64_t, Rec> recs_;
     /* calibration: [position][decile] */
     int64_t reached_[kMaxLen][kDeciles] = {}, hit_[kMaxLen][kDeciles] = {};
+    /* joint: [position][twentieth of P_j] -- verified (taken or not), taken, proposed but not verified */
+    int64_t jver_[kMaxLen][kJointBins] = {}, jhit_[kMaxLen][kJointBins] = {}, jsup_[kMaxLen][kJointBins] = {};
     int64_t cuts_ = 0, cut_hist_[kMaxLen + 1] = {}, cut_drafts_ = 0, cut_full_ = 0;
     int64_t lg_bounded_ = 0, lg_gated_ = 0;     /* dspark_conf_rows: cycles under a bound, cycles above it */
     /* shadow */

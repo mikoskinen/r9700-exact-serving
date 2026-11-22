@@ -39,6 +39,13 @@ static int decile(float logit) {
     return d < 0 ? 0 : d > 9 ? 9 : d;
 }
 
+/* joint: a cumulative confidence in [0, 1] in twentieths (NaN counts in the lowest). */
+static int twentieth(double p) {
+    if (!(p >= 0.0)) return 0;
+    const int b = (int)(p * (double)Tracker::kJointBins);
+    return b > Tracker::kJointBins - 1 ? Tracker::kJointBins - 1 : b;
+}
+
 void Tracker::proposed(uint64_t seq, int step, const float* logits, int n_logits, const int32_t* alt, int n_alt,
                        int len, int cut) {
     std::lock_guard<std::mutex> lk(mu_);
@@ -100,6 +107,21 @@ void Tracker::verified(uint64_t seq, int step, int drafted, int accepted, const 
             ++reached_[j][d];
             if (j < accepted) ++hit_[j][d];
         }
+    /* Joint (round 116): every proposed position by P_j -- verified ones (taken or not), then the
+     * ones this verify did not carry. */
+    if (r.has_logits) {
+        double pj = 1.0;
+        for (int j = 0; j < r.n_logits; ++j) {
+            pj *= 1.0 / (1.0 + std::exp(-(double)r.logits[j]));
+            const int b = twentieth(pj);
+            if (j < drafted) {
+                ++jver_[j][b];
+                if (j < accepted) ++jhit_[j][b];
+            } else {
+                ++jsup_[j][b];
+            }
+        }
+    }
     if (r.n_alt <= 0) return;
     if (drafted <= 0) {
         ++sh_zero_;
@@ -161,6 +183,19 @@ std::string Tracker::json() const {
         o += j ? ", [" : "[";
         for (int d = 0; d < kDeciles; ++d)
             o += (d ? ", [" : "[") + std::to_string(reached_[j][d]) + ", " + std::to_string(hit_[j][d]) + "]";
+        o += "]";
+    }
+    /* joint: [position][twentieth] = [verified, taken, proposed unverified] */
+    o += "], \"joint\": [";
+    int jdeep = 0;
+    for (int j = 0; j < kMaxLen; ++j)
+        for (int b = 0; b < kJointBins; ++b)
+            if (jver_[j][b] || jsup_[j][b]) jdeep = j + 1;
+    for (int j = 0; j < jdeep; ++j) {
+        o += j ? ", [" : "[";
+        for (int b = 0; b < kJointBins; ++b)
+            o += (b ? ", [" : "[") + std::to_string(jver_[j][b]) + ", " + std::to_string(jhit_[j][b]) + ", " +
+                 std::to_string(jsup_[j][b]) + "]";
         o += "]";
     }
     o += "]}, \"shadow\": {\"n_alt\": " + std::to_string(sh_n_alt_) + ", \"len\": " + std::to_string(sh_len_) +
