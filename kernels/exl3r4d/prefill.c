@@ -73,7 +73,8 @@ int exl3r4d_fn4_x3d_pf(void) { return g_fn4_x3d_pf; }
  * per-row v_dot2_f32_f16 dots over 4-row windows of a run, each row's two half sums joined in one order and moved into the
  * WMMA's D layout (exl3r4d.hip moe_pass VD 3): a row's bytes depend on its own activations and the weights alone (the same
  * bits whatever the other rows of its expert or the launch); they differ from the WMMA form's by the f32 sum order (Xeon
- * GPU2 r61 w5: rms d / rms y 3.2-4.8e-5). 0 at start = today's kernels. */
+ * GPU2 r61 w5: rms d / rms y 3.2-4.8e-5). 0 at start = today's kernels. 2 = the same dots (the same bytes as 1) with 8-row
+ * windows for runs above 4 rows (VD 4: a run of 5-8 rows decodes its weights once, not twice). */
 static volatile int g_fn4_x6w = 0;
 int exl3r4d_fn4_x6w(void) { return g_fn4_x6w; }
 /* The fn4 hooks in exl3-main37's form (0 = not mine, -1 = refused value, 1 = taken; rad_fn4_value reports it), so a merge
@@ -86,7 +87,7 @@ __attribute__((visibility("default"))) int rad_fn4_accepts(const char* name, int
                value == 108 ? 1 : -1;
     if (!strcmp(name, "exl3_xr")) return value >= 0 && value <= 31 ? 1 : -1;   /* lever XR; SPEED-C 8 .. 31 */
     if (!strcmp(name, "exl3_x3d_pf")) return value == 0 || value == 1 ? 1 : -1;   /* A10 (tp8 loop PX1) */
-    if (!strcmp(name, "exl3_x6w")) return value == 0 || value == 1 ? 1 : -1;   /* X6w (tp8 loop X6w-S) */
+    if (!strcmp(name, "exl3_x6w")) return value >= 0 && value <= 2 ? 1 : -1;   /* X6w (tp8 loop X6w-S): 1 VD 3, 2 VD 4 */
     return 0;
 }
 __attribute__((visibility("default"))) int rad_fn4_switch(const char* name, int value) {

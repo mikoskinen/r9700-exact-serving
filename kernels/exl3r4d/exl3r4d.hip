@@ -706,7 +706,16 @@ static __device__ __forceinline__ void decode_frags_k25(const unsigned (&R0)[NPW
 // X6w (EXL3R4D_X6_VDOT 1, TIMING ONLY): a k-step's dots without the WMMA -- lane l (column l % 16, k half l / 16) holds its 8
 // decoded weights; each of the run's nrv rows' 8 activations of the same k positions sit in lane 16 (l / 16) + r of the B
 // fragment, broadcast to the lane half by v_permlane16 (selector nibbles all r), then 4 v_dot2_f32_f16 a tile into vacc[j][r].
-// X6w VDOT 3: the same dots over a window of RW rows from row rg (the K loop runs once a window: rows rg .. rg + RW - 1)
+// X6w VDOT 3: the same dots over a window of RW rows from row rg (the K loop runs once a window: rows rg .. rg + RW - 1).
+// tp8 DECODE round 62 (X6w-S): the window's A fragments are loaded with the rows shifted by rg (lane 16 h + r holds row rg + r,
+// moe_pass sets avo a window), so row rg + r is lane r of each 16-lane row: a DPP row_share:r operand of the v_dot2 itself
+// (the compiler folds v_mov_b32_dpp into v_dot2_f32_f16_e64_dpp) instead of a v_permlane16 a dword -- the SAME values into the
+// same dots in the same order (lane r of the row = permlane16 with every selector r): the same bytes, 4 VALU a row a k-step less.
+template <int R>
+static __device__ __forceinline__ unsigned x6w_row_share(unsigned v) {
+  static_assert(R >= 0 && R < 16, "row_share lane");
+  return (unsigned)__builtin_amdgcn_update_dpp(0, (int)v, 0x150 + R, 0xF, 0xF, false);
+}
 template <int NPW, int RW>
 static __device__ __forceinline__ void x6w_vdotw(const v8h (&wf)[NPW], v8h af, float (&vacc)[NPW][RW], int nrv, int rg) {
   union { v8h f; unsigned u[4]; } a;
@@ -717,11 +726,15 @@ static __device__ __forceinline__ void x6w_vdotw(const v8h (&wf)[NPW], v8h af, f
 #pragma unroll
   for (int r = 0; r < RW; r++) {
     if (rg + r < nrv) {   // wave-uniform
-      const unsigned sel = 0x11111111u * (unsigned)(rg + r);
       v2h xb[4];
 #pragma unroll
-      for (int q = 0; q < 4; q++)
-        xb[q] = __builtin_bit_cast(v2h, (unsigned)__builtin_amdgcn_permlane16(a.u[q], a.u[q], sel, sel, false, false));
+      for (int q = 0; q < 4; q++) {
+        const unsigned v = r == 0 ? x6w_row_share<0>(a.u[q]) : r == 1 ? x6w_row_share<1>(a.u[q])
+                         : r == 2 ? x6w_row_share<2>(a.u[q]) : r == 3 ? x6w_row_share<3>(a.u[q])
+                         : r == 4 ? x6w_row_share<4>(a.u[q]) : r == 5 ? x6w_row_share<5>(a.u[q])
+                         : r == 6 ? x6w_row_share<6>(a.u[q]) : x6w_row_share<7>(a.u[q]);
+        xb[q] = __builtin_bit_cast(v2h, v);
+      }
 #pragma unroll
       for (int j = 0; j < NPW; j++)
 #pragma unroll
@@ -1045,6 +1058,7 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
   [[maybe_unused]] float vacc[NPW][16];
   [[maybe_unused]] const int nrv = min(chunk, r1 - rc);
   [[maybe_unused]] float vacc4[NPW][4];   // X6w VDOT 3: one 4-row window's dots
+  [[maybe_unused]] float vacc8[NPW][8];   // X6w VD 4: one 8-row window's dots (runs of more than 4 rows)
   if constexpr (VD && (X3D || K25 != K25_OFF)) {
 #pragma unroll
     for (int j = 0; j < NPW; j++)
@@ -1253,7 +1267,7 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
       v8h wfs_[NPW];                                                                 \
       if constexpr (EXL3R4D_ABLATE_DEC) x4_raw_frags<NPW>(x0_, x1_, wfs_);           \
       else decode_frags_x3d<NPW, FOLD>(x0_, x1_, x3d_sx, wfs_);                      \
-      if constexpr (VD == 3) x6w_vdotw<NPW, 4>(wfs_, A_, vacc4, nrv, rg_); /* X6w: a window's dots */ \
+      if constexpr (VD == 3 || VD == 4) x6w_vdotw<NPW, X6W_RW>(wfs_, A_, X6W_ACC, nrv, rg_); /* X6w: a window's dots */ \
       else if constexpr (VD) x6w_vdot<NPW>(wfs_, A_, vacc, nrv); /* X6w: dots, no WMMA */ \
       else { _Pragma("unroll") for (int j = 0; j < NPW; j++) acc[j] = x4_mma(wfs_[j], A_, acc[j]); } \
       if constexpr (FOLD && EXL3R4D_X5_SUM == 2) accs = x5_dot8(A_, accs); /* X5: the row's sum */ \
@@ -1283,7 +1297,7 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
       v8h wfs_[NPW];                                                                 \
       if constexpr (EXL3R4D_ABLATE_DEC) x4_raw_frags<NPW>(r0_, r1_, wfs_);           \
       else decode_frags_k25<NPW, FOLD>(r0_, r1_, wfs_);                              \
-      if constexpr (VD == 3) x6w_vdotw<NPW, 4>(wfs_, A_, vacc4, nrv, rg_); /* X6w: a window's dots */ \
+      if constexpr (VD == 3 || VD == 4) x6w_vdotw<NPW, X6W_RW>(wfs_, A_, X6W_ACC, nrv, rg_); /* X6w: a window's dots */ \
       else if constexpr (VD) x6w_vdot<NPW>(wfs_, A_, vacc, nrv); /* X6w: dots, no WMMA */ \
       else { _Pragma("unroll") for (int j = 0; j < NPW; j++) acc[j] = x4_mma(wfs_[j], A_, acc[j]); } \
       if constexpr (FOLD && EXL3R4D_X5_SUM == 2) accs = x5_dot8(A_, accs); /* X5: the row's sum */ \
@@ -1346,35 +1360,59 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
     for (int u = 0; u < PF - 1; u++) /* the last kps % PF steps, already loaded into stages 0.. */ \
       if (ks + u < kps) EXL3_COMPUTE(wb[u], ab[u]); \
   } while (0)
-  if constexpr (VD == 3 && (X3D || K25 != K25_OFF)) {
-    for (int rg_ = 0; rg_ < nrv; rg_ += 4) {
-#pragma unroll
-      for (int j = 0; j < NPW; j++)
-#pragma unroll
-        for (int r = 0; r < 4; r++) vacc4[j][r] = 0.f;
-      EXL3_KLOOP();
-      {   // the window's rows into the D layout (VDOT 2's move)
-        const int hh = lane >> 4;
-#pragma unroll
-        for (int r = 0; r < 4; r++) {
-          if (rg_ + r < nrv) {   // wave-uniform
-#pragma unroll
-            for (int j = 0; j < NPW; j++) {
-              const float o = swap16(vacc4[j][r]);
-              const float full = hh ? o + vacc4[j][r] : vacc4[j][r] + o;
-#pragma unroll
-              for (int e = 0; e < 8; e++) {
-                const float t = __builtin_bit_cast(float, __builtin_amdgcn_ds_bpermute((8 * hh + e) * 4, __builtin_bit_cast(int, full)));
-                if ((lane & 15) == rg_ + r) acc[j][e] = t;
-              }
-            }
-          }
-        }
-      }
+  // X6W_WIN(RW, ACC): the K loop once an RW-row window of the run, the window's A rows shifted by its base (x6w_vdotw's
+  // row_share), then its rows' sums moved into the D layout (VDOT 2's move). Every row the same dots in the same order
+  // whatever the window size or its place: VD 3 (4-row windows) and VD 4 (8-row windows for runs above 4 rows) give the
+  // same bytes.
+#define X6W_WIN(RW_, ACC_)                                                                                                \
+    for (int rg_ = 0; rg_ < nrv; rg_ += RW_) {                                                                            \
+      _Pragma("unroll") for (int j = 0; j < NPW; j++)                                                                    \
+        _Pragma("unroll") for (int r = 0; r < RW_; r++) ACC_[j][r] = 0.f;                                               \
+      avo = (unsigned)(((size_t)(nl + rg_ < nrv ? rc + nl + rg_ : rc) * p.xr_pitch + 4 * h) * 2);                       \
+      EXL3_KLOOP();                                                                                                      \
+      {                                                                                                                  \
+        const int hh = lane >> 4;                                                                                        \
+        _Pragma("unroll") for (int r = 0; r < RW_; r++) {                                                                \
+          if (rg_ + r < nrv) {   /* wave-uniform */                                                                      \
+            _Pragma("unroll") for (int j = 0; j < NPW; j++) {                                                            \
+              const float o = swap16(ACC_[j][r]);                                                                        \
+              const float full = hh ? o + ACC_[j][r] : ACC_[j][r] + o;                                                   \
+              _Pragma("unroll") for (int e = 0; e < 8; e++) {                                                            \
+                const float t = __builtin_bit_cast(float, __builtin_amdgcn_ds_bpermute((8 * hh + e) * 4,                \
+                                                                                       __builtin_bit_cast(int, full))); \
+                if ((lane & 15) == rg_ + r) acc[j][e] = t;                                                               \
+              }                                                                                                          \
+            }                                                                                                            \
+          }                                                                                                              \
+        }                                                                                                                \
+      }                                                                                                                  \
     }
+  if constexpr ((VD == 3 || VD == 4) && (X3D || K25 != K25_OFF)) {
+    const unsigned avo_run = avo;
+    bool wide = false;
+    if constexpr (VD == 4) wide = nrv > 4;   // wave-uniform
+    if (wide) {
+#define X6W_RW 8
+#define X6W_ACC vacc8
+      X6W_WIN(8, vacc8)
+#undef X6W_RW
+#undef X6W_ACC
+    } else {
+#define X6W_RW 4
+#define X6W_ACC vacc4
+      X6W_WIN(4, vacc4)
+#undef X6W_RW
+#undef X6W_ACC
+    }
+    avo = avo_run;
+#undef X6W_WIN
   } else {
     [[maybe_unused]] constexpr int rg_ = 0;
+#define X6W_RW 4
+#define X6W_ACC vacc4
     EXL3_KLOOP();
+#undef X6W_RW
+#undef X6W_ACC
   }
 #undef EXL3_KLOOP
 #undef EXL3_LOAD
@@ -4248,14 +4286,19 @@ extern "C" int exl3r4d_launch_gemm(const Exl3r4dGemm* a, int gate_up, int bits, 
     // activations and the weights alone). Same grid, block, LDS and arguments; the down at SPB-G 1 / 2 column blocks a
     // workgroup (2 = served). Everything else keeps its kernel: the fold (x3d 5 / 6), K25U G2D / UB96, SPB-G 4 / 8, SPB-P
     // (returned above), the prefill band. 0 at start = no launch changes.
-    if (exl3r4d_fn4_x6w() == 1 && !gscr && dngk == 1 && (gate_up || sg == 1 || sg == 2)) {
+    // exl3_x6w 2 (round 62): VD 4 -- the same dots (the same bytes as 1) with 8-row windows for runs above 4 rows (one weight
+    // decode a run of 5-8 rows instead of two).
+    const int x6w = exl3r4d_fn4_x6w();
+    if ((x6w == 1 || x6w == 2) && !gscr && dngk == 1 && (gate_up || sg == 1 || sg == 2)) {
+      const bool w8 = x6w == 2;
       if (bits == 2 && a->x3d >= 1 && a->x3d <= 4)
-        kf = gate_up ? (const void*)exl3r4d_gemm_x3d_kernel<2, 1, false, 3>
-           : sg == 2 ? (const void*)exl3r4d_gemm_x3d_kernel<1, 2, false, 3> : (const void*)exl3r4d_gemm_x3d_kernel<1, 1, false, 3>;
+        kf = gate_up ? (w8 ? (const void*)exl3r4d_gemm_x3d_kernel<2, 1, false, 4> : (const void*)exl3r4d_gemm_x3d_kernel<2, 1, false, 3>)
+           : sg == 2 ? (w8 ? (const void*)exl3r4d_gemm_x3d_kernel<1, 2, false, 4> : (const void*)exl3r4d_gemm_x3d_kernel<1, 2, false, 3>)
+                     : (w8 ? (const void*)exl3r4d_gemm_x3d_kernel<1, 1, false, 4> : (const void*)exl3r4d_gemm_x3d_kernel<1, 1, false, 3>);
       else if (bits == EXL3R4D_K25 && a->x3d >= 2 && a->x3d <= 4 && (!gate_up || a->x3d == 2))
-        kf = gate_up ? (const void*)exl3r4d_gemm_k25_kernel<2, K25_G3, 1, false, 3>
-           : sg == 2 ? (const void*)exl3r4d_gemm_k25_kernel<1, K25_U4, 2, false, 3>
-                     : (const void*)exl3r4d_gemm_k25_kernel<1, K25_U4, 1, false, 3>;
+        kf = gate_up ? (w8 ? (const void*)exl3r4d_gemm_k25_kernel<2, K25_G3, 1, false, 4> : (const void*)exl3r4d_gemm_k25_kernel<2, K25_G3, 1, false, 3>)
+           : sg == 2 ? (w8 ? (const void*)exl3r4d_gemm_k25_kernel<1, K25_U4, 2, false, 4> : (const void*)exl3r4d_gemm_k25_kernel<1, K25_U4, 2, false, 3>)
+                     : (w8 ? (const void*)exl3r4d_gemm_k25_kernel<1, K25_U4, 1, false, 4> : (const void*)exl3r4d_gemm_k25_kernel<1, K25_U4, 1, false, 3>);
     }
     if (hipLaunchKernel(kf, gks, dim3((unsigned)(wv * a->sk * WAVE32)), args, (size_t)smem, st) != hipSuccess)
       return RAD_E_DEVICE;
