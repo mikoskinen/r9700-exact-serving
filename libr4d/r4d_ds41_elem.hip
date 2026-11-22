@@ -2425,8 +2425,16 @@ int rgs_emit(RadStream stream, const RadTensor& x, const RadTensor& w, const Rad
              * = ET 1 at every height: 8 expert tiles x ceil(m / 16) row groups) */
             static const int rgd_et = [] { const char* e = std::getenv("R4D_RGD_ET"); return e && *e ? std::atoi(e) : 0; }();
             const bool et2 = rgd ? rgd_et == 2 : m > 32 && (ne & 31) == 0;
+            /* lever RGU (DRAFTER round 118): the K-slice loop's unroll U (loads of U WMMA steps issued before their WMMAs) -- speed
+             * only, the WMMA sequence of every logit is the same at each U (steps 0..39 in order). R4D_RGM_U (read once: 5 / 8 / 10 /
+             * 20 (10 at ET 2: its registers); bench knob) */
+            static const int rgm_u = [] { const char* e = std::getenv("R4D_RGM_U"); const int v = e && *e ? std::atoi(e) : 8;
+                                          return v == 5 || v == 10 || v == 20 ? v : 8; }();
 #define RGM_L(ET, AL, INV)                                                                                        \
-    R4D_EMIT(stream, (router_wm_rowkey_kernel<ET, 8, AL, 12, (SCORE == kSigmoid ? kSigmoid : kSqrtSoftplus), INV>),    \
+    (rgm_u == 20 ? RGM_LU(ET, ((ET) == 1 ? 20 : 10), AL, INV) : rgm_u == 10 ? RGM_LU(ET, 10, AL, INV)                    \
+                 : rgm_u == 5 ? RGM_LU(ET, 5, AL, INV) : RGM_LU(ET, 8, AL, INV))
+#define RGM_LU(ET, U, AL, INV)                                                                                    \
+    R4D_EMIT(stream, (router_wm_rowkey_kernel<ET, U, AL, 12, (SCORE == kSigmoid ? kSigmoid : kSqrtSoftplus), INV>),    \
              dim3((unsigned)((ne + 16 * (ET) - 1) / (16 * (ET))), (unsigned)((m + 15) / 16)), dim3(kRgmS * 32), 0, \
              (const uint16_t*)x.data, (long)x.stride[0], (const uint16_t*)w.data, (long)w.stride[0],                \
              (float*)lg.data, (long)lg.stride[0], m, ne, K, (const float*)bias.data, (long)bias.stride[0],         \
@@ -2438,6 +2446,7 @@ int rgs_emit(RadStream stream, const RadTensor& x, const RadTensor& w, const Rad
             return et2 ? RGM_A(2, false) : RGM_A(1, false);
 #undef RGM_A
 #undef RGM_L
+#undef RGM_LU
         }
         default: break;
     }
