@@ -2334,7 +2334,11 @@ __global__ __launch_bounds__(kRgmS * 32) void rgm_gemm_kernel(const uint16_t* x,
  * then router_keyed_row's tail verbatim (the chosen expert's score from sc, the sum in round order, the weights, ids, sort_place).
  * Logits, ids, weights, sorted_tok, expert_offset / count and the inverse are form 22's bytes at every M (r4d_selftest spdf32 under
  * RGM_VAL 13, the bench's 3,072 cases). Speed only: ET 2 from 25 rows at 384 experts (the bench: the GEMM's 48 workgroups of ET 1
- * take two passes over the WGPs at 25..32 rows). */
+ * take two passes over the WGPs at 25..32 rows).
+ * Round 137 (the same bytes, speed only): LT = the lists stored [row][j][tile] (a wave's list loads read contiguous words: lane L =
+ * tile L), OG = at one row group (m <= 16) the row group's last arriver is the call's: its slots go from registers to the sort's LDS
+ * list (no slot stores, no second arrival / fences, no reload of `sorted`); the sort writes every one of `sorted`'s m k words;
+ * the epilogue's ET passes unrolled, its bias words loaded at kernel entry (the same floats). */
 __device__ __forceinline__ unsigned long long rtk_x16(unsigned long long v, int s) {
     switch (s) {   /* a lane xor inside the 16-lane DPP row; s is a constant after unrolling */
         case 1: return r4d_xor_lane_u64<1>(v);
@@ -2368,7 +2372,7 @@ __device__ __forceinline__ void rtk_keyed_rows(const unsigned long long* cand, i
 #pragma unroll
     for (int t = 0; t < NR; ++t)
 #pragma unroll
-        for (int j = 0; j < KMAX; ++j) c[t][j] = lane < nlist && j < kl ? cand[(rr[t] * nlist + lane) * kl + j] : 0ull;
+        for (int j = 0; j < KMAX; ++j) c[t][j] = lane < nlist && j < kl ? cand[(rr[t] * kl + j) * nlist + lane] : 0ull;   /* [row][j][tile] */
     const int ks = (k >> 16) ? (k >> 16) : k;   /* lever DTKG: as router_keyed_row */
     k &= 0xffff;
     unsigned long long mine[NR];
@@ -2427,23 +2431,34 @@ __global__ __launch_bounds__(kRgmS * 32) void router_wm_rowkey_kernel(
     __shared__ float sp[kRgmS * ET * 256];
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     const int e0 = (int)blockIdx.x * 16 * ET, r0 = (int)blockIdx.y * 16;
+    float bpre[ET];   /* lever RTK (round 137): the epilogue's bias words loaded at entry (their latency under the GEMM) */
+    if constexpr (RTK) {
+#pragma unroll
+        for (int p2 = 0; p2 < ET; ++p2) {
+            const int col = e0 + 16 * p2 + (int)(threadIdx.x & 15);
+            bpre[p2] = col < ne ? bias[(long)col * bp] : 0.0f;
+        }
+    }
     rgm_wave<1, ET, U, AL>(x, xp, wt, wtp, m, ne, K, e0, r0, wave, lane, sp);
     __syncthreads();
     if constexpr (RTK) {
-        /* lever RTK: a half-wave = one row x 16 experts of tile it; its keys sorted across the half-wave, the top k to the list */
+        /* lever RTK: a half-wave = one row x 16 experts of tile it; its keys sorted across the half-wave, the top k to the list.
+         * The ET passes unrolled (round 137: their sort chains interleave); whole waves every pass: the sort's DPP needs every lane */
         const int nlist = ne >> 4;
-        for (int q = threadIdx.x; q < ET * 256; q += kRgmS * 32) {   /* whole waves every pass: the sort's DPP needs every lane */
-            const int row = r0 + ((q >> 4) & 15), it = q >> 8, col = e0 + 16 * it + (q & 15);
+#pragma unroll
+        for (int it = 0; it < ET; ++it) {
+            const int q = (int)threadIdx.x + kRgmS * 32 * it;
+            const int row = r0 + ((q >> 4) & 15), col = e0 + 16 * it + (q & 15);
             unsigned long long key = 0ull;
             if (row < m && col < ne) {
                 const float s = rgm_fold<1, ET>(sp, q);
                 lg[(long)row * lp + col] = s;
                 const float p = router_score_one<SCORE>(s);
                 sc[(long)row * ne + col] = p;
-                key = ds_rank_key(p + bias[(long)col * bp], col);
+                key = ds_rank_key(p + bpre[it], col);
             }
             key = rtk_sort16(key, lane);
-            if (row < m && (lane & 15) < k) keys[((long)row * nlist + (int)blockIdx.x * ET + it) * k + (lane & 15)] = key;
+            if (row < m && (lane & 15) < k) keys[((long)row * k + (lane & 15)) * nlist + (int)blockIdx.x * ET + it] = key;
         }
     } else {
         for (int q = threadIdx.x; q < ET * 256; q += kRgmS * 32) {
@@ -2469,6 +2484,10 @@ __global__ __launch_bounds__(kRgmS * 32) void router_wm_rowkey_kernel(
     __syncthreads();
     if (!s_last) return;
     __threadfence();   // the row group's keys from its other workgroups
+    /* lever RTK (round 137, OG): one row group (m <= 16) = this workgroup is the call's last arriver too -- its slots stay in
+     * registers and go straight to the sort's LDS list: no slot stores, no second arrival / fences, no reload */
+    const bool og = RTK && gridDim.y == 1;
+    int ov[2] = { -1, -1 };
     if constexpr (RTK) {
         /* lever RTK: the wave's rows r0 + wave and r0 + wave + 8 (a row group = 16 rows, 8 waves) together */
         const int rend = r0 + 16 < m ? r0 + 16 : m;
@@ -2480,15 +2499,16 @@ __global__ __launch_bounds__(kRgmS * 32) void router_wm_rowkey_kernel(
 #pragma unroll
             for (int t = 0; t < 2; ++t) {
                 const int e = eo[t] - base;
-                if (lane < k)
-                    sorted[rr[t] * k + lane] = e >= 0 && e < n_local ? r4d_moesort::sort_place(e, (uint32_t)n_local, prot) : -1;
+                ov[t] = e >= 0 && e < n_local ? r4d_moesort::sort_place(e, (uint32_t)n_local, prot) : -1;
+                if (!og && lane < k) sorted[rr[t] * k + lane] = ov[t];
             }
         } else if (ra < rend) {
             const long rr[1] = { ra };
             int eo[1];
             rtk_keyed_rows<kRtkMaxK, 1>(keys, ne >> 4, k, sc, ne, ids, ip, weights, wp, rr, kpk, norm, factor, lane, eo);
             const int e = eo[0] - base;
-            if (lane < k) sorted[ra * k + lane] = e >= 0 && e < n_local ? r4d_moesort::sort_place(e, (uint32_t)n_local, prot) : -1;
+            ov[0] = e >= 0 && e < n_local ? r4d_moesort::sort_place(e, (uint32_t)n_local, prot) : -1;
+            if (!og && lane < k) sorted[ra * k + lane] = ov[0];
         }
     } else {
         for (int r = r0 + wave; r < r0 + 16 && r < m; r += kRgmS) {
@@ -2497,19 +2517,28 @@ __global__ __launch_bounds__(kRgmS * 32) void router_wm_rowkey_kernel(
                 sorted[r * k + lane] = e >= 0 && e < n_local ? r4d_moesort::sort_place(e, (uint32_t)n_local, prot) : -1;
         }
     }
-    __threadfence();   // this row group's slots (and ids / weights) before its arrival
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        const unsigned old = __hip_atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-        s_last = old + 1u == gridDim.y ? 1u : 0u;
-        if (s_last) __hip_atomic_store(ctr, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    if (!og) {
+        __threadfence();   // this row group's slots (and ids / weights) before its arrival
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            const unsigned old = __hip_atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+            s_last = old + 1u == gridDim.y ? 1u : 0u;
+            if (s_last) __hip_atomic_store(ctr, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        __syncthreads();
+        if (!s_last) return;
+        __threadfence();   // every row group's slots
     }
-    __syncthreads();
-    if (!s_last) return;
-    __threadfence();   // every row group's slots
     __shared__ r4d_moesort::ScatterLds<(uint32_t)kRgmS> sl;
     for (int e = threadIdx.x; e < n_local; e += kRgmS * 32) sl.cnt[e] = 0;
-    for (int i = threadIdx.x; i < m * k; i += kRgmS * 32) sl.e[i] = sorted[i];
+    if (og) {   /* lever RTK OG: r0 = 0, the wave's rows wave / wave + 8 below m */
+        if (lane < k) {
+            if (wave < m) sl.e[wave * k + lane] = ov[0];
+            if (wave + kRgmS < m) sl.e[(wave + kRgmS) * k + lane] = ov[1];
+        }
+    } else {
+        for (int i = threadIdx.x; i < m * k; i += kRgmS * 32) sl.e[i] = sorted[i];
+    }
     lds_barrier();   // the slot list is in LDS before the sort writes `sorted`
     r4d_moesort::scatter_small_place<(uint32_t)kRgmS, INV>(sorted, off, cnt, (uint32_t)(m * k), (uint32_t)n_local, sl, inv);
 }
