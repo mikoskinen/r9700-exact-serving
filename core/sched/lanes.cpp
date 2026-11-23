@@ -729,6 +729,15 @@ void Scheduler::lane_split_own() {
      * before. 0 = M8's rule (a cold prompt's chunks keep to the decode lanes). */
     const bool cold_bg = bg && fn4::pp_cold_bg() > 0 && lane_cold_alone();
     std::vector<size_t> bg_out;   /* this plan's entries lent whole to the BG lane, taken out after the walk */
+    /* tp8 loop P59 (a): the decode sequences / rows of this plan, beside which its own prompt chunks run (a MIXED step) */
+    int32_t dec_seqs = 0;
+    int64_t dec_rows = 0;
+    if (plan_.phase == RAD_PHASE_MIXED)
+        for (const StepEntry& e : plan_.e)
+            if (!e.is_prefill) {
+                ++dec_seqs;
+                dec_rows += e.n_tokens;
+            }
     for (size_t ei = 0; ei < plan_.e.size(); ++ei) {
         StepEntry& e = plan_.e[ei];
         /* tp8 prefill P0: every chunk a lane plans of its own prompts, counted for the prompt's line */
@@ -737,6 +746,10 @@ void Scheduler::lane_split_own() {
             SchedReq& c = *reqs_[(size_t)e.slot];
             ++c.lst.home;
             if (!c.lst.t0_us) c.lst.t0_us = mono_us();
+            /* tp8 loop P59 (a): its rows (whether decode rows rode beside it: after the walk, M8's whole lends left out) */
+            if (c.lst.home == 1 || e.n_tokens < c.lst.rows_min) c.lst.rows_min = e.n_tokens;
+            if (e.n_tokens > c.lst.rows_max) c.lst.rows_max = e.n_tokens;
+            c.lst.rows_sum += e.n_tokens;
         }
         /* tp8 dev M8 (RADIANCE_PP_BG_LANE=1): a newcomer's whole rest beside decode rows, lent whole to the BG lane (an inner
          * tail snapshot -- lever TI -- goes with it and commits there, as a lent cold chunk's does) */
@@ -889,6 +902,19 @@ void Scheduler::lane_split_own() {
         s.lent_next = (int64_t)e.ctx_len + e.n_tokens;
         kv_->set_keep_floor(r.id, real);
     }
+    /* tp8 loop P59 (a): this lane's own prompt chunks that run in this MIXED step beside its decode sequences (not the ones M8 lends
+     * whole to a BG lane: they leave the plan below) */
+    if (dec_seqs > 0)
+        for (size_t ei = 0; ei < plan_.e.size(); ++ei) {
+            const StepEntry& e = plan_.e[ei];
+            if (e.home >= 0 || !e.is_prefill || e.slot < 0 || (size_t)e.slot >= reqs_.size() || !reqs_[(size_t)e.slot] ||
+                !reqs_[(size_t)e.slot]->req || std::find(bg_out.begin(), bg_out.end(), ei) != bg_out.end())
+                continue;
+            SchedReq& c = *reqs_[(size_t)e.slot];
+            ++c.lst.mixed;
+            c.lst.mixed_seqs += dec_seqs;
+            c.lst.mixed_rows += dec_rows;
+        }
     if (!bg_out.empty()) lane_bg_drop(bg_out);
 }
 
@@ -1274,7 +1300,8 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
     if (!lanes_ || n_lanes_ <= 1 || !s.req || !s.lst.t0_us) return;
     int32_t refused = 0;
     for (int k = 0; k < LaneSet::kWhyN; ++k) refused += s.lst.why[k];
-    if (s.lst.lent == 0 && refused == 0) { s.lst.t0_us = 0; return; }
+    /* tp8 loop P59 (a): also a prompt of two or more home chunks beside decode rows (a long prompt under load) */
+    if (s.lst.lent == 0 && refused == 0 && s.lst.mixed < 2) { s.lst.t0_us = 0; return; }
     std::string why;
     for (int k = 0; k < LaneSet::kWhyN; ++k)
         if (s.lst.why[k]) why += fmt("%s%s %d", why.empty() ? "" : ", ", LaneSet::why_name(k), (int)s.lst.why[k]);
@@ -1283,9 +1310,19 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
      * HTTP / tokeniser part (the client's TTFT less both figures), this wait and the prompt's own time on the line */
     const double wait_ms = s.arrived_us > 0 && s.lst.t0_us >= s.arrived_us ? (double)(s.lst.t0_us - s.arrived_us) / 1000.0 : -1.0;
     const double adm_ms = s.arrived_us > 0 && s.admitted_us >= s.arrived_us ? (double)(s.admitted_us - s.arrived_us) / 1000.0 : -1.0;
+    /* tp8 loop P59 (a): a prompt whose home chunks ran beside its lane's decode rows -- how many, what rode beside, their rows
+     * (one card cell then reads a long prompt under load from this line; nothing when every home chunk ran alone) */
+    const std::string p59 =
+        s.lst.mixed > 0
+            ? fmt("; tp8 loop P59: %d of its %d home chunk(s) in MIXED steps beside %.1f decode sequence(s) / %.1f row(s) a step; "
+                  "its home chunks %d / %.0f / %d rows (min / mean / max)",
+                  (int)s.lst.mixed, (int)s.lst.home, (double)s.lst.mixed_seqs / s.lst.mixed,
+                  (double)s.lst.mixed_rows / s.lst.mixed, (int)s.lst.rows_min,
+                  s.lst.home > 0 ? (double)s.lst.rows_sum / s.lst.home : 0.0, (int)s.lst.rows_max)
+            : std::string();
     RAD_INFO("lanes: request %llu's prompt of %lld tokens: %d chunk(s) planned by its lane %d, %d lent to other lanes%s; "
              "%s; first chunk's plan to its first token %.1f ms; at the scheduler %.1f ms before that plan (admitted after %.1f "
-             "ms; -1 = not stamped)%s", (unsigned long long)s.req->id,
+             "ms; -1 = not stamped)%s%s", (unsigned long long)s.req->id,
              (long long)s.req->prompt.size(), (int)s.lst.home, lane_, (int)s.lst.lent,
              s.lst.lent_bg ? fmt(" (%d of them to BG lanes: lever CDP, fn4 pp_cold_bg)", (int)s.lst.lent_bg).c_str() : "",
              why.empty() ? "every chunk after a home chunk lent" : why.c_str(),
@@ -1293,7 +1330,8 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
              s.lst.srf_out || s.lst.srf_held
                  ? fmt("; fn4 sched_srf (tp8 loop P44): sat out %d plan(s) of its lane, admission held %d", (int)s.lst.srf_out,
                        (int)s.lst.srf_held).c_str()
-                 : "");
+                 : "",
+             p59.c_str());
     s.lst.t0_us = 0;
 }
 

@@ -198,6 +198,12 @@ struct SchedReq {
         int32_t why[9] = {};
         int32_t srf_out = 0, srf_held = 0;   /* tp8 loop P44: plans it sat out / its admission was held (fn4 sched_srf) */
         int32_t lent_bg = 0;   /* tp8 loop P58 (lever CDP, fn4 pp_cold_bg 1): of `lent`, the chunks lent to idle BG lanes */
+        /* tp8 loop P59 (a): of `home`, the chunks planned in a MIXED step beside its lane's decode sequences (their count and
+         * rows summed over those steps), and the home chunks' rows (min / max / sum): a long prompt that arrives under load */
+        int32_t mixed = 0, mixed_seqs = 0;
+        int64_t mixed_rows = 0;
+        int32_t rows_min = 0, rows_max = 0;
+        int64_t rows_sum = 0;
         int64_t t0_us = 0;
     } lst;
     /* tp8 dev D11 (RADIANCE_PP_BG_HOLD_MS): when this newcomer was first held out of its home's MIXED step for the BG lanes'

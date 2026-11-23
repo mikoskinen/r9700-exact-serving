@@ -1494,6 +1494,81 @@ TEST(p58_cold_bg_on_a_drafted_pipeline_serves_one_process_tokens) {
     }
 }
 
+/* tp8 loop P59 (a): a long prompt that arrives while its lane decodes runs its chunks beside the decode rows (MIXED steps) -- its lanes
+ * line names how many of its home chunks did, what rode beside them and their rows, so ONE card cell (a cold 16k sent into a running
+ * c16 block) reads the case from the leader log. Two requests decoding, then a 700-token prompt, at 2 lanes W(1,3) and BEST's lane
+ * shape (4 lanes, BG lanes 2, follower segments): every request = one process's tokens; the long prompt's line carries 'tp8 loop P59:
+ * K of its N home chunk(s) in MIXED steps' with K >= 1; a lone prompt's line (a cold prompt with no decode beside it) carries none. */
+TEST(p59_a_long_prompt_beside_decode_rows_names_its_mixed_steps_and_serves_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<int32_t> d1 = prompt_ids(5901, 40), d2 = prompt_ids(5902, 52), lp = prompt_ids(5903, 700),
+                               lone = prompt_ids(5904, 400);
+    auto load = [&](int port) {
+        std::vector<std::vector<int32_t>> out(4);
+        out[3] = complete(port, lone, 8);   /* alone first: no P59 part in its line */
+        auto f1 = std::async(std::launch::async, [&] { return complete(port, d1, 400); });
+        auto f2 = std::async(std::launch::async, [&] { return complete(port, d2, 400); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        out[2] = complete(port, lp, 24);
+        out[0] = f1.get();
+        out[1] = f2.get();
+        return out;
+    };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", { "--max-num-seqs", "6" }));
+        ref = load(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    struct Arm { int lanes; const char* cut; int bg; };
+    for (const Arm arm : { Arm{ 2, "1,3", 0 }, Arm{ 4, "1,3", 2 } }) {
+        std::vector<std::string> env = { "RADIANCE_PP_SPLIT_MIN=16" };
+        if (arm.bg > 0)
+            env = cat(env, { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_READY_FIRST=1",
+                             "RADIANCE_PP_SEG_AHEAD=0" });
+        Serving sv;
+        REQUIRE(sv.start(arm.cut, { "--max-num-seqs", "6", "--pp-lanes", std::to_string(arm.lanes) }, env));
+        const std::vector<std::vector<int32_t>> got = load(sv.port);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string llog = sv.lead.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        auto line_of = [&](size_t n) {   /* the lanes line of the prompt of n (+ a BOS) tokens, or "" */
+            std::string found;
+            for (size_t at = llog.find("'s prompt of "); at != std::string::npos; at = llog.find("'s prompt of ", at + 1)) {
+                const long long t = std::atoll(llog.c_str() + at + 13);
+                if (t < (long long)n || t > (long long)n + 1) continue;
+                const size_t b = llog.rfind('\n', at), e = llog.find('\n', at);
+                const std::string l = llog.substr(b == std::string::npos ? 0 : b + 1,
+                                                  (e == std::string::npos ? llog.size() : e) - (b == std::string::npos ? 0 : b + 1));
+                if (l.find("lanes: request ") != std::string::npos) found = l;
+            }
+            return found;
+        };
+        const std::string ll = line_of(lp.size()), lo = line_of(lone.size());
+        int mixed = -1, home = -1;
+        if (const size_t at = ll.find("tp8 loop P59: "); at != std::string::npos)
+            (void)std::sscanf(ll.c_str() + at, "tp8 loop P59: %d of its %d home chunk(s)", &mixed, &home);
+        fprintf(stderr, "    %d lanes W(%s)%s: %d of %zu requests differ; the long prompt's line: %s\n    the lone prompt's line: %s\n",
+                arm.lanes, arm.cut, arm.bg ? ", BG lanes 2" : "", differ, ref.size(), ll.empty() ? "(none)" : ll.c_str() + ll.find("lanes: "),
+                lo.empty() ? "(none)" : lo.c_str() + lo.find("lanes: "));
+        CHECK_EQ(differ, 0);
+        CHECK(!ll.empty());
+        CHECK(mixed >= 1);
+        CHECK(home >= mixed);
+        CHECK(lo.find("tp8 loop P59") == std::string::npos);
+        if (differ || mixed < 1) fprintf(stderr, "    leader:\n%s\n", tail(llog, 30).c_str());
+    }
+}
+
 /* tp8 loop P34 (RADIANCE_PP_SPAN_FIRST=F with RADIANCE_PP_SPAN_SHORT): the switch acts only where the chunk geometry has a
  * checkpoint interval (a linear state, or a window under a prefix cache: sched_test lanes_span_first_* cuts DeepSeek's plan,
  * window keys and every row checked); the four-layer llama here has neither, so at 2 lanes W(0,2) / W(1,3) and 3 lanes W(0,3)
