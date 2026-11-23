@@ -1554,7 +1554,7 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         if (i == kDraftDcapN && !((b >= 1 && b <= 64) || (b >= 101 && b <= 164))) {
             if (err) *err = "draft_dcap_n takes 1 .. 64 (decode rows from which draft_dcap caps the head depth) or 101 .. 164 "
                             "(from n - 100 rows the depth is HELD at draft_dcap, tp8 loop D20), each + 200 (201 .. 264 / 301 .. 364: "
-                            "also UNDER those rows the head depth is held at the drafter's maximum, lever DLH, tp8 loop D89)";
+                            "also UNDER those rows the head depth is held at the deepest stop, lever DLH, tp8 loop D89)";
             return false;
         }
         const int cap = s.draft_capable.load(std::memory_order_acquire);

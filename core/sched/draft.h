@@ -346,8 +346,9 @@ public:
      * reads the value as set (100 + N while held). */
     static constexpr int kDcapHold = 100;
     /* tp8 loop D89 (lever DLH): draft_dcap_n 200 + v (v = 1 .. 64 or 101 .. 164, today's values) also HOLDS the head depth at
-     * max_depth on a cycle under N = dcap_n_ decode rows: no yield choice there (each sequence still drafts min(D, its stop), the
-     * stop being its own estimate's), while N rows and more go as v says. On the two-node pipeline the two decode lanes' own
+     * the deepest stop of the cycle's drafting sequences (at most max_depth) on a cycle under N = dcap_n_ decode rows: no yield
+     * choice there (each sequence still drafts min(D, its stop), the stop being its own estimate's; no deeper than that stop, as
+     * a block drafter's head runs step_depth() rows), while N rows and more go as v says. On the two-node pipeline the two decode lanes' own
      * controllers chose different depths at one load (lq301 c4: lane 0 window 5 in 559 of 570 multi-sequence steps, lane 1 window 4
      * in 395 of 519) where the lane step is nearly flat in rows (two-sequence p50 22.4 / 22.6 / 24.3 ms at windows 3 / 4 / 5) and
      * the deepest window yields the most tokens a ms by the pooled acceptance. dcap_n() reads the value as set. */

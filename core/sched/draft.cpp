@@ -396,7 +396,10 @@ int DraftController::plan_step(DraftAdapt* const* seq, int n_seq, int n_rows) {
 
     /* tp8 loop D20: the hold (draft_dcap_n 100 + N) -- from its N rows the depth is the cap, at once, no yield choice */
     const bool held = dcap_hold_ && dcap_d_ > 0 && n_rows >= dcap_n_;
-    /* tp8 loop D89 (lever DLH, draft_dcap_n + 200): under its N rows the depth is the maximum, at once, no yield choice */
+    /* tp8 loop D89 (lever DLH, draft_dcap_n + 200): under its N rows the depth is the deepest stop of the cycle's drafting
+     * sequences (top, at most max_depth), at once, no yield choice -- the deepest window any of them can verify, and no deeper:
+     * a block drafter's head runs step_depth() rows (lever DHD), so a depth past the deepest stop would only draft rows no
+     * sequence verifies */
     const bool low = n_rows < dcap_n_;
     /* Move only after kHold steps and only for kHyst more yield than the current depth. The
      * first drafting step takes the best outright. */
@@ -409,10 +412,10 @@ int DraftController::plan_step(DraftAdapt* const* seq, int n_seq, int n_rows) {
         step_held_ = 0;
         ++n_dhold_;
     } else if (dlo_ && low) {
-        if (step_d_ != M)
-            RAD_DEBUG("draft window: head depth %d -> %d held at the maximum over %d drafting of %d rows (draft_dcap_n %d: under %d "
-                      "rows, lever DLH)", step_d_, M, n_seq, n_rows, dcap_n(), dcap_n_);
-        step_d_ = M;
+        if (step_d_ != top)
+            RAD_DEBUG("draft window: head depth %d -> %d held at the deepest stop over %d drafting of %d rows (draft_dcap_n %d: under "
+                      "%d rows, lever DLH)", step_d_, top, n_seq, n_rows, dcap_n(), dcap_n_);
+        step_d_ = top;
         step_held_ = 0;
         ++n_lo_held_;
     } else if (step_d_ <= 0) {

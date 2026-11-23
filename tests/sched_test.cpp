@@ -6101,13 +6101,14 @@ TEST(the_depth_hold_sets_the_cap_from_its_rows_where_the_yield_would_choose_less
     CHECK_EQ(hold.dcap_n(), 164);
 }
 
-/* tp8 loop D89 (lever DLH): draft_dcap_n + 200 HOLDS the head depth at the drafter's maximum UNDER its N decode rows. Two
- * sequences at 0.9 / 0.7 a position and step times that make depth 2 the yield's choice at two rows (30 / 31 / 60 / 70 / 80 ms
- * at depths 1-5, class 2-3): 8 (today) chooses 2 there and counts every such cycle as one whose head depth cut the window under
- * the deepest stop (both stops 5); 208 runs depth 5 from the first cycle, counted as held, none cut; a sequence's own stop
- * still bounds its window (a third sequence at 0.3 a position stops at 1). From 8 rows 208 = 8 (D7's choice, which comes down
- * only past its hold); 308 = 108 there (the cap's hold at 3) and the maximum under 8 rows. dcap_n() reads back as set; the
- * counts by head depth add up to the cycles. */
+/* tp8 loop D89 (lever DLH): draft_dcap_n + 200 HOLDS the head depth at the deepest stop of the cycle's drafting sequences (at
+ * most the drafter's maximum) UNDER its N decode rows. Two sequences at 0.9 / 0.7 a position and step times that make depth 2 the
+ * yield's choice at two rows (30 / 31 / 60 / 70 / 80 ms at depths 1-5, class 2-3): 8 (today) chooses 2 there and counts every
+ * such cycle as one whose head depth cut the window under the deepest stop (both stops 5); 208 runs depth 5 from the first
+ * cycle, counted as held, none cut; a sequence's own stop still bounds its window (a third sequence at 0.3 a position stops at
+ * 1), and alone it holds the head depth at its stop, 1 -- not 5 (a block drafter's head runs step_depth() rows: no rows past the
+ * deepest stop). From 8 rows 208 = 8 (D7's choice, which comes down only past its hold); 308 = 108 there (the cap's hold at 3)
+ * and the deepest stop under 8 rows. dcap_n() reads back as set; the counts by head depth add up to the cycles. */
 TEST(the_low_hold_runs_the_maximum_head_depth_under_its_rows_where_the_yield_would_choose_less) {
     DraftController a = adaptive_controller(5);
     DraftAdapt u[9];
@@ -6147,7 +6148,7 @@ TEST(the_low_hold_runs_the_maximum_head_depth_under_its_rows_where_the_yield_wou
     CHECK_EQ(low.lo_cycles(), (int64_t)20);
     CHECK_EQ(low.lo_cut(), (int64_t)0);
     CHECK_EQ(low.lo_held(), (int64_t)20);
-    CHECK_EQ(low.lo_at(5), (int64_t)20);
+    CHECK_EQ(low.lo_at(5), (int64_t)20);   /* 21 after the mix cycle below */
     CHECK_EQ(low.step_window(), 5);
     for (int i = 0; i < 2; ++i) CHECK_EQ(low.window_for(u[i]), 5);
     /* a sequence's own stop still bounds its window under the hold */
@@ -6156,8 +6157,9 @@ TEST(the_low_hold_runs_the_maximum_head_depth_under_its_rows_where_the_yield_wou
     CHECK_EQ(low.window_for(u[8]), 1);
     CHECK_EQ(low.window_for(u[0]), 5);
     DraftAdapt* lone[1] = { &u[8] };
-    CHECK_EQ(low.plan_step(lone, 1, 1), 5);   /* D held at 5; the window is the one stop: 1 */
+    CHECK_EQ(low.plan_step(lone, 1, 1), 1);   /* D held at the one stop: 1, the head drafts no row nobody verifies */
     CHECK_EQ(low.step_window(), 1);
+    CHECK_EQ(low.lo_at(1), (int64_t)1);
     CHECK_EQ(low.lo_cut(), (int64_t)0);
     /* From 8 rows: 208 = D7's choice (down to 2 only past its hold), 308 = the cap's hold (3 at once). */
     int at2 = 0;
