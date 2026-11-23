@@ -15,6 +15,7 @@
 
 #include "lq_ggml_dequant.h"
 #include "lq_ggml_planes.h"
+#include "r4d_dex3e.h"
 
 #include <cstring>
 #include <vector>
@@ -412,6 +413,7 @@ extern "C" int r4d_ds41_mxil_relayout(const RadParam* p, int n_p, int operand, c
     std::vector<uint8_t> blk((size_t)(rows * nb * 17));
     const int rc = r4d_ds41_ggml_relayout(p, n_p, operand, enc, sel, planes, n_planes, blk.data(), (int64_t)blk.size());
     if (rc != RAD_OK) return rc;
+    r4d_dex3e::relayout_hook(blk.data(), rows, nb);   /* DEX3E (round 148): a no-op unless RADIANCE_DS41_DSPARK_DEX3E is set */
     il_pack(blk.data(), (uint8_t*)dst, rows, nb);
     return RAD_OK;
 }
