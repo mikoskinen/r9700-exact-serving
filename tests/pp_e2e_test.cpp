@@ -8652,6 +8652,116 @@ TEST(d82_head_cut_asked_of_the_plugin_refused_or_served_keeps_one_process_tokens
     }
 }
 
+/* tp8 loop D89 (lever DLH, fn4 draft_dcap_n + 200): the adaptive window's head depth HELD at the drafter's maximum under N decode
+ * rows a lane, through the pipeline. The DSpark llama world (block 3, --draft-window adaptive), drafted_set's six prompts (two
+ * alone, four at once), the switches POSTed after the start; every form's greedy tokens = the plain one-process run's, at one
+ * process, 2 lanes W(1,3) (the wrap-around cut), 3 lanes W(0,2) and BEST's shape (4 lanes BG 2):
+ *   cap1  draft_dcap 1 from 1 row: every cycle at head depth 1 (the shallow choice D7 can make, forced);
+ *   dlh   draft_dcap 1, draft_dcap_n 264: under 64 rows the head depth is the maximum (3) -- the cap never acts; the lanes'
+ *         run line 'draft depth under 64 decode rows a lane (tp8 loop D89; lever DLH on' with cycles held > 0 and none cut,
+ *         and more drafts verified than cap1 (a held depth 3 proposes up to 3 a sequence-step where cap1 proposes 1);
+ *   both  draft_dcap 1, draft_dcap_n 303: the requests alone (1 row a lane) run the maximum, the four at once the cap's hold at
+ *         1 where they share one scheduler (one process: drafted strictly between cap1's and dlh's); on the lanes they are 1-2
+ *         a lane, under 3 rows, so both = dlh there (drafted no more than dlh's);
+ * and fn4 refuses draft_dcap_n 200 / 265 / 365 (the reason names lever DLH). */
+TEST(d89_low_hold_runs_the_maximum_head_depth_under_its_rows_and_keeps_one_process_tokens) {
+    REQUIRE(worldds().ok);
+    std::vector<Drafted> plain;
+    {
+        Serving one;
+        one.model = worldds().llama_rad;
+        REQUIRE(one.start("", { "--num-speculative-tokens", "0", "--max-num-seqs", "6" }));
+        plain = drafted_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
+                                             "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
+    struct Arm { const char* name; const char* cut; int lanes; bool best; };
+    const Arm arms[] = { Arm{ "one process", "", 0, false }, Arm{ "2 lanes, wrap-around W(1,3)", "1,3", 2, false },
+                         Arm{ "3 lanes W(0,2)", "0,2", 3, false }, Arm{ "BEST's shape 4 lanes BG 2", "1,3", 4, true } };
+    struct Form { const char* name; int dcap_n; };
+    const Form forms[] = { Form{ "cap1", 1 }, Form{ "dlh", 264 }, Form{ "both", 303 } };
+    const char* kLine = "draft depth under ";
+    for (const Arm& a : arms) {
+        long long cap1_drafted = -1, dlh_drafted = -1;
+        for (const Form& f : forms) {
+            std::vector<std::string> env;
+            if (a.lanes > 0) env = cat(env, kSplitEnv);
+            if (a.best) env = cat(env, kBest);
+            std::vector<std::string> ex = { "--num-speculative-tokens", "3", "--draft-window", "adaptive" };
+            ex = cat(ex, a.lanes > 0 ? lane_shape(a.lanes) : std::vector<std::string>{ "--max-num-seqs", "6" });
+            Serving s;
+            s.model = worldds().llama_rad;
+            REQUIRE(s.start(a.cut, ex, env));
+            std::string out;
+            int st;
+            if (std::string(f.name) == "dlh") {   /* the refusals first: the values around the new range */
+                for (int bad : { 200, 265, 365 }) {
+                    Call c;
+                    st = c.send(s.port, "/admin/fn4", json{ { "draft_dcap_n", bad } }.dump()) ? c.read(&out) : -1;
+                    CHECK(st == 400);
+                    CHECK(out.find("lever DLH") != std::string::npos);
+                }
+            }
+            {
+                Call c;
+                st = c.send(s.port, "/admin/fn4", json{ { "draft_dcap", 1 }, { "draft_dcap_n", f.dcap_n } }.dump()) ? c.read(&out) : -1;
+            }
+            if (st != 200) fprintf(stderr, "    POST draft_dcap 1 / draft_dcap_n %d: %d %s\n", f.dcap_n, st, out.substr(0, 400).c_str());
+            CHECK_EQ(st, 200);
+            const std::vector<Drafted> got = drafted_set(s.port);
+            kill(s.lead.child.pid, SIGTERM);
+            const int lrc = s.lead.finish(60);
+            const int frc = a.lanes > 0 ? s.fol.finish(30) : 0;
+            const std::string llog = s.lead.output();
+            REQUIRE_EQ(got.size(), plain.size());
+            int differ = 0;
+            long long drafted = 0, accepted = 0;
+            for (size_t i = 0; i < plain.size(); ++i) {
+                differ += got[i].tok != plain[i].tok;
+                drafted += got[i].drafted;
+                accepted += got[i].accepted;
+            }
+            const size_t at = llog.rfind(kLine);
+            const std::string line = at == std::string::npos ? "" : llog.substr(at, llog.find('\n', at) - at);
+            long long held = 0, cut = 0, cyc = 0;
+            for (size_t p = line.find("lane "); p != std::string::npos; p = line.find("; lane ", p + 1)) {
+                long long l, c1, c2, c3;
+                const size_t q = line.find("lane ", p);
+                if (std::sscanf(line.c_str() + q, "lane %lld: %lld cycles, %lld with the head depth under the deepest stop, %lld held",
+                                &l, &c1, &c2, &c3) == 4) { cyc += c1; cut += c2; held += c3; }
+            }
+            fprintf(stderr, "    %-28s %-4s: %d of %zu requests differ from the plain run; %lld drafted, %lld accepted; exit %d / %d; "
+                            "D89 line: %lld cycles, %lld cut, %lld held\n",
+                    a.name, f.name, differ, plain.size(), drafted, accepted, lrc, frc, cyc, cut, held);
+            CHECK_EQ(differ, 0);
+            CHECK_EQ(lrc, 0);
+            CHECK_EQ(frc, 0);
+            CHECK(drafted > 0);
+            const std::string fn = f.name;
+            if (fn == "cap1") {
+                cap1_drafted = drafted;
+                CHECK(line.empty());   /* under 1 row: no cycle */
+            } else if (a.lanes > 0) {   /* the run line is the pipeline's (lanes_note) */
+                CHECK(line.find("lever DLH on") != std::string::npos);
+                CHECK(held > 0);
+                CHECK_EQ(cut, 0LL);
+                CHECK(held <= cyc);
+            }
+            if (fn == "dlh") {
+                CHECK(cap1_drafted > 0 && drafted > cap1_drafted);
+                dlh_drafted = drafted;
+            }
+            if (fn == "both") {
+                CHECK(drafted <= dlh_drafted);
+                if (a.lanes == 0) CHECK(drafted > cap1_drafted && drafted < dlh_drafted);
+            }
+            if (differ || lrc != 0) fprintf(stderr, "    leader:\n%s\n", tail(llog, 30).c_str());
+        }
+    }
+}
+
 /* tp8 loop D53b: CLIENTS THAT GO AWAY MID-REQUEST, through the pipeline. Claude Code drops requests (an interrupt closes the
  * connection): the server cancels at the scheduler while the request's step may be in flight on both nodes, a piece of its
  * prompt lent to another lane, or its blocks about to be reused by a newcomer. Six requests that stay and six that are dropped
