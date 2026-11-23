@@ -1717,7 +1717,10 @@ TEST(p58_cold_bg_on_a_drafted_pipeline_serves_one_process_tokens) {
  * line names how many of its home chunks did, what rode beside them and their rows, so ONE card cell (a cold 16k sent into a running
  * c16 block) reads the case from the leader log. Two requests decoding, then a 700-token prompt, at 2 lanes W(1,3) and BEST's lane
  * shape (4 lanes, BG lanes 2, follower segments): every request = one process's tokens; the long prompt's line carries 'tp8 loop P59:
- * K of its N home chunk(s) in MIXED steps' with K >= 1; a lone prompt's line (a cold prompt with no decode beside it) carries none. */
+ * K of its N home chunk(s) in MIXED steps' with K >= 1; a lone prompt's line (a cold prompt with no decode beside it) carries none.
+ * PREFILL round 80 (DECODE round 85's note: 'mixed >= 1' missed once under host load ~10, tokens 0 differ): the long prompt goes in once
+ * the two decoders DECODE (radiance:decode_tokens_total 4 past its value before them, up to 10 s), not after a fixed 150 ms -- under load
+ * their prefills could still be waiting, and the long prompt's one chunk then ran in a step with no decode row beside it. */
 TEST(p59_a_long_prompt_beside_decode_rows_names_its_mixed_steps_and_serves_one_process_tokens) {
     REQUIRE(world().ok);
     const std::vector<int32_t> d1 = prompt_ids(5901, 40), d2 = prompt_ids(5902, 52), lp = prompt_ids(5903, 700),
@@ -1725,9 +1728,12 @@ TEST(p59_a_long_prompt_beside_decode_rows_names_its_mixed_steps_and_serves_one_p
     auto load = [&](int port) {
         std::vector<std::vector<int32_t>> out(4);
         out[3] = complete(port, lone, 8);   /* alone first: no P59 part in its line */
+        const double dec0 = metric(get(port, "/metrics"), "radiance:decode_tokens_total");
         auto f1 = std::async(std::launch::async, [&] { return complete(port, d1, 400); });
         auto f2 = std::async(std::launch::async, [&] { return complete(port, d2, 400); });
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        for (int k = 0; k < 200 && metric(get(port, "/metrics"), "radiance:decode_tokens_total") < dec0 + 4; ++k)
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
         out[2] = complete(port, lp, 24);
         out[0] = f1.get();
         out[1] = f2.get();
