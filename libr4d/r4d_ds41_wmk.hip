@@ -244,31 +244,6 @@ __global__ __launch_bounds__(256) void gg_wk_kernel(GgWkArgs A) { R4D_IKA_ENTRY(
     float4 gq[NGQ][2];
     r4d_u32x4 xu[PRO == 2 ? NX : 1];   /* PRO 2: the up half's chunks */
     const bool hw = PRO > 0 && blockIdx.y == 0 && (!WL || ns == 0);   /* this thread's staged chunks go to h too */
-    if constexpr (PRO == 1) {
-        const int mc = r1 - r0;
-        if (A.fpp) gg_fold_norm_rows<16>(A.x[0], A.x_ld[0], r0, mc, A.K, wave, lane, s_ws);   /* lever FPP */
-        else
-        for (int pv = wave; pv < mc * 8; pv += 8) {
-            const int m = pv >> 3, vw = pv & 7;
-            const uint16_t* xr0 = A.x[0] + (long long)(r0 + m) * A.x_ld[0];
-            float ss = 0.0f;
-            for (int c = vw * 32 + lane; c < A.K; c += 256) {
-                const float v = bf16_to_f32(xr0[c]);
-                ss += v * v;
-            }
-            ss = r4d_wave_sum(ss);
-            if (lane == 0) s_ws[m][vw] = ss;
-        }
-        lds_barrier();
-        if (tid < mc) {
-            float tt = 0.0f;
-#pragma unroll
-            for (int w = 0; w < 8; ++w) tt += s_ws[tid][w];
-            for (int w = 8; w < A.nw; ++w) tt += 0.0f;
-            s_sc[tid] = rsqrtf(tt / (float)A.K + A.eps);
-        }
-        lds_barrier();
-    }
     int xt = 0;   /* the run slab xr holds (the h column of a fold's chunk) */
     auto xload = [&](int t) {
         xt = t;
@@ -404,6 +379,34 @@ __global__ __launch_bounds__(256) void gg_wk_kernel(GgWkArgs A) { R4D_IKA_ENTRY(
                 else rR[nt][k] = t[k];
             }
         }
+    }
+    /* Lever FPH (DRAFTER track 23.11.2026 round 139): PRO 1's norm prologue issued HERE, after the K loop's first x chunks and
+     * weight slab are requested (G1, gg_wk_kernel): their DRAM / L2 round trips run under the prologue's column steps instead of
+     * after them. The same loads, values and arithmetic in another issue order (rule A); produce() reads s_sc only from xstore on. */
+    if constexpr (PRO == 1) {
+        const int mc = r1 - r0;
+        if (A.fpp) gg_fold_norm_rows<16>(A.x[0], A.x_ld[0], r0, mc, A.K, wave, lane, s_ws);   /* lever FPP */
+        else
+        for (int pv = wave; pv < mc * 8; pv += 8) {
+            const int m = pv >> 3, vw = pv & 7;
+            const uint16_t* xr0 = A.x[0] + (long long)(r0 + m) * A.x_ld[0];
+            float ss = 0.0f;
+            for (int c = vw * 32 + lane; c < A.K; c += 256) {
+                const float v = bf16_to_f32(xr0[c]);
+                ss += v * v;
+            }
+            ss = r4d_wave_sum(ss);
+            if (lane == 0) s_ws[m][vw] = ss;
+        }
+        lds_barrier();
+        if (tid < mc) {
+            float tt = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) tt += s_ws[tid][w];
+            for (int w = 8; w < A.nw; ++w) tt += 0.0f;
+            s_sc[tid] = rsqrtf(tt / (float)A.K + A.eps);
+        }
+        lds_barrier();
     }
     xstore(0);
     xload(1 < SW ? 1 : SW - 1);
@@ -755,31 +758,6 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) { R4D_IKA_ENTRY
     float4 gq[PRO == 1 ? KP : 1][2];
     r4d_u32x4 xu[PRO == 2 ? NX : 1];   /* PRO 2: the up half's chunks */
     const bool hw = PRO > 0 && blockIdx.y == 0;   /* grid row 0's staged chunks (every live chunk once) go to h too */
-    if constexpr (PRO == 1) {
-        const int mc = r1 - r0;
-        if (A.fpp) gg_fold_norm_rows<16 * NM>(A.x[0], A.x_ld[0], r0, mc, A.K, wave, lane, s_ws);   /* lever FPP: the block's rows in one round (r33c: NM 2 q6_K 34.2 -> 33.5 us vs rounds of 16) */
-        else
-        for (int pv = wave; pv < mc * 8; pv += 8) {
-            const int m = pv >> 3, vw = pv & 7;
-            const uint16_t* xr0 = A.x[0] + (long long)(r0 + m) * A.x_ld[0];
-            float ss = 0.0f;
-            for (int c = vw * 32 + lane; c < A.K; c += 256) {
-                const float v = bf16_to_f32(xr0[c]);
-                ss += v * v;
-            }
-            ss = r4d_wave_sum(ss);
-            if (lane == 0) s_ws[m][vw] = ss;
-        }
-        lds_barrier();
-        if (tid < mc) {
-            float tt = 0.0f;
-#pragma unroll
-            for (int w = 0; w < 8; ++w) tt += s_ws[tid][w];
-            for (int w = 8; w < A.nw; ++w) tt += 0.0f;
-            s_sc[tid] = rsqrtf(tt / (float)A.K + A.eps);
-        }
-        lds_barrier();
-    }
     int xt = 0;   /* the run slab xr holds (the h column of a fold's chunk) */
     auto xload = [&](int t) {
         xt = t;
@@ -884,6 +862,34 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) { R4D_IKA_ENTRY
                 else rR[nt][k] = t[k];
             }
         }
+    }
+    /* Lever FPH (DRAFTER track 23.11.2026 round 139): PRO 1's norm prologue issued HERE, after the K loop's first x chunks and
+     * weight slab are requested (G2, gg_wk3_kernel): their DRAM / L2 round trips run under the prologue's column steps instead of
+     * after them. The same loads, values and arithmetic in another issue order (rule A); produce() reads s_sc only from xstore on. */
+    if constexpr (PRO == 1) {
+        const int mc = r1 - r0;
+        if (A.fpp) gg_fold_norm_rows<16 * NM>(A.x[0], A.x_ld[0], r0, mc, A.K, wave, lane, s_ws);   /* lever FPP: the block's rows in one round (r33c: NM 2 q6_K 34.2 -> 33.5 us vs rounds of 16) */
+        else
+        for (int pv = wave; pv < mc * 8; pv += 8) {
+            const int m = pv >> 3, vw = pv & 7;
+            const uint16_t* xr0 = A.x[0] + (long long)(r0 + m) * A.x_ld[0];
+            float ss = 0.0f;
+            for (int c = vw * 32 + lane; c < A.K; c += 256) {
+                const float v = bf16_to_f32(xr0[c]);
+                ss += v * v;
+            }
+            ss = r4d_wave_sum(ss);
+            if (lane == 0) s_ws[m][vw] = ss;
+        }
+        lds_barrier();
+        if (tid < mc) {
+            float tt = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) tt += s_ws[tid][w];
+            for (int w = 8; w < A.nw; ++w) tt += 0.0f;
+            s_sc[tid] = rsqrtf(tt / (float)A.K + A.eps);
+        }
+        lds_barrier();
     }
     xstore();
     xload(1 < SW ? 1 : SW - 1);
