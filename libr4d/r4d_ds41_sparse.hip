@@ -2571,6 +2571,21 @@ __device__ __forceinline__ uint4 ds_gld16(const void* p) {
     const ds_u32x4 v = *(const __attribute__((address_space(1))) ds_u32x4*)p;
     return make_uint4(v.x, v.y, v.z, v.w);
 }
+/* lever ORF (DRAFTER track round 156): r4d_ds41q::roundtrip's fp8 value path for two values with no branch -- v / s, the clamp
+ * to +-448, then gfx12's v_cvt_pk_fp8_f32 (RNE) + v_cvt_pk_f32_fp8 in place of ds_to_e4m3 / ds_e4m3, a NaN (clamp passes it)
+ * as ds_e4m3's s | 0x7fc00000 by select, times s. Bit-identical to ds_e4m3(ds_to_e4m3(ds_clamp(x))) over ALL 2^32 f32 x and to
+ * roundtrip(v, 2^e, kFp8) at e -30..127 + inf (drafter/kit/mes/e4m3x.hip, xeon r156b: 0 mismatches). Branch-free, so a lane's 16
+ * values of a block interleave (the branchy form runs them one after another: latency-bound at one wave a SIMD). */
+__device__ __forceinline__ float2 ds_rt_e4m3_pair(float a, float b, float s) {
+    namespace q = r4d_ds41q;
+    const float x = a / s, y = b / s;
+    const float xc = q::ds_clamp(x, -448.0f, 448.0f), yc = q::ds_clamp(y, -448.0f, 448.0f);
+    const int pk = __builtin_amdgcn_cvt_pk_fp8_f32(xc, yc, 0, false);
+    const auto d = __builtin_amdgcn_cvt_pk_f32_fp8(pk, false);
+    const float nx = __uint_as_float((__float_as_uint(x) & 0x80000000u) | 0x7fc00000u);
+    const float ny = __uint_as_float((__float_as_uint(y) & 0x80000000u) | 0x7fc00000u);
+    return make_float2((xc != xc ? nx : d[0]) * s, (yc != yc ? ny : d[1]) * s);
+}
 /* QO (lever DQR, attn_sparse_sink_dqr, DsAttnArgsQo; bit 0 q's rope, bit 1 the output's rope + round trip): q's forward rope applied to the loaded Q^T words (rope_rows_kernel's
  * expressions on the bf16 pairs it would have stored: a' = bf16(a c - b s), b' = bf16(a s + b c) at the row's qpos; a gptj pair
  * is one lane's column pair), and after the plain epilogue's store, behind a workgroup barrier, rope_rt8_kernel's loop over the
@@ -2901,7 +2916,100 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(
         /* ---- den over both key halves, the sink, one rounding: lane L holds head L%16 at
          * columns c0 + 16 j + 8 hf + e */
         float dt = den + ds_xor16(den);
-        if (hok) {
+        if constexpr ((QO & 2) != 0) {
+            if (!(a.abl & 2)) {
+                /* lever ORF (DRAFTER track round 156; was lever DQR's re-read loop, r69f: +27.8 us at 32 rows): rope_rt8_kernel's
+                 * work (rope_rows_roundtrip at blocks of 32; the same expressions, so the same bytes as rope_rt_kernel<32> and as
+                 * o_rope + o_q) on the lane's OWN 64 values, no global re-read and no workgroup barrier: the lane stages its bf16
+                 * row values (the plain epilogue's words) in the NV region the plain form never touches ([8 chunks][128 threads]
+                 * uint4, 16 KiB, conflict-free), then a ROLLED loop over its four 32-column blocks (chunks j = 2 b, 2 b + 1; the
+                 * block's other 16 columns are lane ^ 16's, the same head: one permlanex16 for the block's amax) rotates the
+                 * chunks inside [off, off + rot) and round-trips 16 values (compact code: the unrolled per-lane form of r69b was
+                 * 28.7 k instructions). The op takes heads % 16 == 0 (hok in every lane of a workgroup). */
+                namespace q = r4d_ds41q;
+                if (hok) dt += ds_ex2(a.sink[(long)hl * a.sks] * kL2e - mrun);
+                uint4* ost = (uint4*)(r4d_ds41_sparse_dyn + ds_wm_sbuf_off(nkt) + kWmSbufBytes);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    uint32_t w[4];
+#pragma unroll
+                    for (int qq = 0; qq < 4; ++qq)
+                        w[qq] = ds_bf16_bits(o[j][2 * qq] / dt) | (ds_bf16_bits(o[j][2 * qq + 1] / dt) << 16);
+                    ost[j * 128 + tid] = make_uint4(w[0], w[1], w[2], w[3]);
+                }
+                const long rp = a.qpos[m * a.qps];
+                const bool pin = rp >= 0 && rp < a.o.tab_rows;
+                const float* csr = a.o.cs + (pin ? rp : 0) * a.o.cp;
+                uint16_t* op = a.out + m * a.outr + (long)(hok ? hl : 0) * D + c0 + 8 * hf;
+#pragma unroll 1
+                for (int b = 0; b < 4; ++b) {
+                    float v[16];
+#pragma unroll
+                    for (int jj = 0; jj < 2; ++jj) {
+                        const uint4 w = ost[(2 * b + jj) * 128 + tid];
+                        const uint32_t ww[4] = { w.x, w.y, w.z, w.w };
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            v[8 * jj + 2 * e] = q::ds_bf((uint16_t)(ww[e] & 0xffffu));
+                            v[8 * jj + 2 * e + 1] = q::ds_bf((uint16_t)(ww[e] >> 16));
+                        }
+                        const int d8 = c0 + 16 * (2 * b + jj) + 8 * hf - a.o.off;
+                        if (pin && d8 + 8 > 0 && d8 < 2 * a.o.half) {
+#pragma unroll
+                            for (int e = 0; e < 4; ++e) {   /* unconditional loads, the result selected (as the prologue) */
+                                const int d = d8 + 2 * e;
+                                const bool r = d >= 0 && d < 2 * a.o.half;
+                                const int ii = r ? d >> 1 : 0;
+                                const float c = csr[(long)ii * a.o.cst];
+                                const float sn = a.o.sign * csr[(long)(a.o.half + ii) * a.o.cst];
+                                const float va = v[8 * jj + 2 * e], vb = v[8 * jj + 2 * e + 1];
+                                const float ra = q::ds_bf(q::ds_bf16(va * c - vb * sn)), rb = q::ds_bf(q::ds_bf16(va * sn + vb * c));
+                                v[8 * jj + 2 * e] = r ? ra : va;
+                                v[8 * jj + 2 * e + 1] = r ? rb : vb;
+                            }
+                        }
+                    }
+                    float am = 0.0f;
+#pragma unroll
+                    for (int e = 0; e < 16; ++e) {
+                        float t = fabsf(v[e]);
+                        t = t == t ? t : 0.0f;
+                        am = fmaxf(am, t);
+                    }
+                    am = fmaxf(am, ds_xor16(am));
+                    const float bs = q::block_scale(am, a.o.fmt, a.o.sc);
+                    uint32_t ov[8];
+                    if (a.o.fmt == q::kFp8) {   /* the served format: the branch-free pair (bit-identical, see ds_rt_e4m3_pair) */
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            const float2 r = ds_rt_e4m3_pair(v[2 * e], v[2 * e + 1], bs);
+                            ov[e] = (uint32_t)q::ds_bf16(r.x) | ((uint32_t)q::ds_bf16(r.y) << 16);
+                        }
+                    } else {
+#pragma unroll
+                        for (int e = 0; e < 8; ++e)
+                            ov[e] = (uint32_t)q::ds_bf16(q::roundtrip(v[2 * e], bs, a.o.fmt)) |
+                                    ((uint32_t)q::ds_bf16(q::roundtrip(v[2 * e + 1], bs, a.o.fmt)) << 16);
+                    }
+                    if (hok) {
+#pragma unroll
+                        for (int jj = 0; jj < 2; ++jj)
+                            *(uint4*)(op + 16 * (2 * b + jj)) = make_uint4(ov[4 * jj], ov[4 * jj + 1], ov[4 * jj + 2], ov[4 * jj + 3]);
+                    }
+                }
+            } else if (hok) {
+                dt += ds_ex2(a.sink[(long)hl * a.sks] * kL2e - mrun);
+                uint16_t* op = a.out + m * a.outr + (long)hl * D + c0 + 8 * hf;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    uint32_t w[4];
+#pragma unroll
+                    for (int qq = 0; qq < 4; ++qq)
+                        w[qq] = ds_bf16_bits(o[j][2 * qq] / dt) | (ds_bf16_bits(o[j][2 * qq + 1] / dt) << 16);
+                    *(uint4*)(op + 16 * j) = make_uint4(w[0], w[1], w[2], w[3]);
+                }
+            }
+        } else if (hok) {
             dt += ds_ex2(a.sink[(long)hl * a.sks] * kL2e - mrun);
             uint16_t* op = a.out + m * a.outr + (long)hl * D + c0 + 8 * hf;
 #pragma unroll
@@ -2911,60 +3019,6 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(
                 for (int q = 0; q < 4; ++q)
                     w[q] = ds_bf16_bits(o[j][2 * q] / dt) | (ds_bf16_bits(o[j][2 * q + 1] / dt) << 16);
                 *(uint4*)(op + 16 * j) = make_uint4(w[0], w[1], w[2], w[3]);
-            }
-        }
-        if constexpr ((QO & 2) != 0) if (!(a.abl & 2)) {
-            /* lever DQR: rope_rt8_kernel's work (rope_rows_roundtrip at blocks of 32, eight columns a thread; the same
-             * expressions, so the same bytes as rope_rt_kernel<32> and as o_rope + o_q) over the workgroup's part of row m (its 16
-             * heads x 512 columns) as the plain epilogue stored it -- behind the workgroup barrier (gfx12: its fences order the
-             * waves' stores for the re-read). A loop of eight 16-byte steps a thread: compact code (r69b: the 64-value per-lane
-             * form unrolled to 28.7 k instructions, 126 us a launch). The op takes heads % 16 == 0: every step a whole wave. */
-            namespace q = r4d_ds41q;
-            __syncthreads();
-            const long rp = a.qpos[m * a.qps];
-            const bool pin = rp >= 0 && rp < a.o.tab_rows;
-            const float* csr = a.o.cs + (pin ? rp : 0) * a.o.cp;
-            uint16_t* row = a.out + m * a.outr + (long)blockIdx.x * 16 * D;
-#pragma unroll 2
-            for (int c8 = tid * 8; c8 < 16 * D; c8 += 128 * 8) {
-                const uint4 w = *(const uint4*)(row + c8);
-                const uint32_t ww[4] = { w.x, w.y, w.z, w.w };
-                float v[8];
-#pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    v[2 * e] = q::ds_bf((uint16_t)(ww[e] & 0xffffu));
-                    v[2 * e + 1] = q::ds_bf((uint16_t)(ww[e] >> 16));
-                }
-                const int d8 = (c8 & (D - 1)) - a.o.off;
-                if (pin && d8 + 8 > 0 && d8 < 2 * a.o.half) {
-#pragma unroll
-                    for (int e = 0; e < 4; ++e) {   /* unconditional loads, the result selected (as the prologue) */
-                        const int d = d8 + 2 * e;
-                        const bool r = d >= 0 && d < 2 * a.o.half;
-                        const int ii = r ? d >> 1 : 0;
-                        const float c = csr[(long)ii * a.o.cst];
-                        const float sn = a.o.sign * csr[(long)(a.o.half + ii) * a.o.cst];
-                        const float va = v[2 * e], vb = v[2 * e + 1];
-                        const float ra = q::ds_bf(q::ds_bf16(va * c - vb * sn)), rb = q::ds_bf(q::ds_bf16(va * sn + vb * c));
-                        v[2 * e] = r ? ra : va;
-                        v[2 * e + 1] = r ? rb : vb;
-                    }
-                }
-                float am = 0.0f;
-#pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    float t = fabsf(v[e]);
-                    t = t == t ? t : 0.0f;
-                    am = fmaxf(am, t);
-                }
-                am = r4d_xor_max<4>(am);
-                const float bs = q::block_scale(am, a.o.fmt, a.o.sc);
-                uint32_t ov[4];
-#pragma unroll
-                for (int e = 0; e < 4; ++e)
-                    ov[e] = (uint32_t)q::ds_bf16(q::roundtrip(v[2 * e], bs, a.o.fmt)) |
-                            ((uint32_t)q::ds_bf16(q::roundtrip(v[2 * e + 1], bs, a.o.fmt)) << 16);
-                *(uint4*)(row + c8) = make_uint4(ov[0], ov[1], ov[2], ov[3]);
             }
         }
         __syncthreads();
