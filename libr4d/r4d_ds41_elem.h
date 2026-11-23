@@ -36,6 +36,8 @@ int r4d_rad_mhc_collapse_rmsnorm(const RadArgs* a, RadStream stream);
 int r4d_rad_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream stream);
 /* lever DPH (DRAFTER track round 68): the same op with the norm in rmsnorm_bf16's 256-lane partition (the chain's bytes) */
 int r4d_rad_mhc_post_collapse_rmsnorm_l256(const RadArgs* a, RadStream stream);
+/* lever CNL (DRAFTER track round 153): mhc_collapse_rmsnorm with the norm in rmsnorm_bf16's 256-lane partition */
+int r4d_rad_mhc_collapse_rmsnorm_l256(const RadArgs* a, RadStream stream);
 /* lever BIW (DRAFTER track round 75): the fused norms at the 1024-thread form at every M (the <= 32-row pieces' bytes in one launch) */
 int r4d_rad_mhc_post_collapse_rmsnorm_w1k(const RadArgs* a, RadStream stream);
 int r4d_rad_mhc_collapse_rmsnorm_w1k(const RadArgs* a, RadStream stream);

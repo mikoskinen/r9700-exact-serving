@@ -3199,7 +3199,12 @@ std::atomic<int> g_rope8_pin{-1};
  * the row is one batch (n <= kFzCols * THR: DeepSeek-V4.1's decode rows) the collapsed values and
  * gains stay in registers across the barrier, else the second pass re-reads what this thread stored
  * (as add_rmsnorm_body), so no barrier between. HCM: streams loaded a column (4 or 8, hc <= HCM). */
-template <bool WF32, uint32_t THR, int HCM>
+/* L256 (DRAFTER track round 153, lever CNL; the op mhc_collapse_rmsnorm_l256): the norm's sum of squares in rmsnorm_bf16's
+ * own partition instead -- behind a barrier, lane v < kR4dSumLanes adds the stored x's columns v, v + 256, .. in order
+ * (r4d_lanes_sumsq over the row this block just wrote, as post_collapse_norm_kernel's L256 = lever DPH), then the same
+ * block_sum -- so x AND y are mhc_collapse -> rmsnorm's bytes at every M (the default fold over r4d_act_threads(M, n)
+ * threads is not: r152a, 72 of 96 cells differ in y). */
+template <bool WF32, uint32_t THR, int HCM, bool L256 = false>
 __global__ __launch_bounds__(THR) void collapse_norm_kernel(
     const uint16_t* __restrict__ h, long hp, const float* __restrict__ pre, long pp, long pst,
     uint16_t* __restrict__ x, uint32_t x_ld, const void* __restrict__ w, uint16_t* __restrict__ y,
@@ -3237,9 +3242,13 @@ __global__ __launch_bounds__(THR) void collapse_norm_kernel(
             xv[c] = bf16_to_f32(b);
             if (i < n) {
                 xr[i] = b;
-                ss += xv[c] * xv[c];
+                if constexpr (!L256) ss += xv[c] * xv[c];
             }
         }
+    }
+    if constexpr (L256) {   /* lever CNL: rmsnorm_bf16's partition over the x this block stored */
+        __syncthreads();
+        ss = r4d_lanes_sumsq(xr, n, [](uint16_t q) { return bf16_to_f32(q); });
     }
     ss = fz_block_sum<THR / kFzWave>(ss, lds);
     const float s = rsqrtf(ss / (float)n + eps);
@@ -3805,7 +3814,7 @@ int rope_rt_body(const RadArgs* a, RadStream stream) {
 }
 
 /* h [M, hc*n], pre [M, hc] f32, x [M, n] (the collapsed row, stored), w, y (rows as rmsnorm). */
-int collapse_norm_body(const RadArgs* a, RadStream stream, bool w1k = false) {
+int collapse_norm_body(const RadArgs* a, RadStream stream, bool w1k = false, bool l256 = false) {
     if (!a || a->n_t < 5) return RAD_E_INVAL;
     const long n = (long)r4d_geti_or(a, "n", 0), hc = (long)r4d_geti_or(a, "hc", 0);
     if (n <= 0 || hc < 2 || hc > 8 || hc * n > INT_MAX) return R4D_NO(RAD_E_SHAPE);
@@ -3828,6 +3837,26 @@ int collapse_norm_body(const RadArgs* a, RadStream stream, bool w1k = false) {
     const float eps = (float)r4d_getf(a, "eps", 1e-6), wadd = (float)r4d_getf(a, "wadd", 0.0);
     const float mult = (float)r4d_getf(a, "mult", 1.0);
     const int thr = w1k ? 1024 : r4d_act_threads((int)rows, (int)n);   /* lever BIW: see norm_rope_rt_launch */
+    /* lever CNL (DRAFTER track round 153): l256 (the op mhc_collapse_rmsnorm_l256) = the norm in rmsnorm_bf16's 256-lane
+     * partition (mhc_collapse -> rmsnorm's bytes at every M); else the fold over thr threads, as before */
+    if (l256) {
+#define FZ_CNL(WF, T, HM)                                                                          \
+    R4D_EMIT(stream, (collapse_norm_kernel<WF, T, HM, true>),                                      \
+             dim3(r4d_cliff_rows((uint32_t)rows, 1, T / kFzWave)), dim3(T), 0,                     \
+             (const uint16_t*)h.data, (long)h.stride[0], (const float*)pre.data,                   \
+             (long)pre.stride[0], (long)pre.stride[1], (uint16_t*)x.data, (uint32_t)x.stride[0],   \
+             (const void*)w.data, (uint16_t*)y.data, (uint32_t)y_ld, (uint32_t)n, (int)hc, eps,    \
+             wadd, mult, (uint32_t)rows)
+#define FZ_CNL_T(WF, HM)                                                                           \
+    return thr == 1024 ? FZ_CNL(WF, 1024, HM) : thr == 512 ? FZ_CNL(WF, 512, HM) : FZ_CNL(WF, 256, HM)
+#define FZ_CNL_W(WF)                                                                               \
+    do { if (hc <= 4) FZ_CNL_T(WF, 4); FZ_CNL_T(WF, 8); } while (0)
+        if (w.dtype == RAD_F32) FZ_CNL_W(true);
+        FZ_CNL_W(false);
+#undef FZ_CNL_W
+#undef FZ_CNL_T
+#undef FZ_CNL
+    }
 #define FZ_CN(WF, T, HM)                                                                           \
     R4D_EMIT(stream, (collapse_norm_kernel<WF, T, HM>),                                            \
              dim3(r4d_cliff_rows((uint32_t)rows, 1, T / kFzWave)), dim3(T), 0,                     \
@@ -4501,6 +4530,10 @@ extern "C" int r4d_rad_mhc_post_collapse_rmsnorm_w1k(const RadArgs* a, RadStream
 }
 extern "C" int r4d_rad_mhc_collapse_rmsnorm_w1k(const RadArgs* a, RadStream s) {
     return collapse_norm_body(a, s, true);
+}
+/* lever CNL (DRAFTER track round 153): mhc_collapse_rmsnorm with the norm in rmsnorm_bf16's 256-lane partition */
+extern "C" int r4d_rad_mhc_collapse_rmsnorm_l256(const RadArgs* a, RadStream s) {
+    return collapse_norm_body(a, s, false, true);
 }
 extern "C" int r4d_rad_rmsnorm_rope_roundtrip_kv_store_w1k(const RadArgs* a, RadStream s) {
     return norm_rope_rt_kv_body_w1k(a, s);
