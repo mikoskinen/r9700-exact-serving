@@ -319,8 +319,8 @@ void pcv_unaligned() {
     check(r4d_mix_wv_get() == 1000, "ds41_mix_wv: 1000 (lever PCV) reads back 1000");
     r4d_mix_wv_set(1600);
     check(r4d_mix_wv_get() == 1600, "ds41_mix_wv: 1600 (PCV + MXS) reads back 1600");
-    r4d_mix_wv_set(2000);
-    check(r4d_mix_wv_get() == 0, "ds41_mix_wv: an unknown value (2000) reads back 0");
+    r4d_mix_wv_set(5000);   /* lever ARPN (DRAFTER round 135): thousands 2 / 3 / 4 are known now; 5 is not */
+    check(r4d_mix_wv_get() == 0, "ds41_mix_wv: an unknown value (5000) reads back 0");
     r4d_mix_wv_set(1700);
     check(r4d_mix_wv_get() == 0, "ds41_mix_wv: an unknown value (1700) reads back 0");
     r4d_mix_wv_set(0);

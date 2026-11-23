@@ -26,6 +26,7 @@
 #include "r4d_ar_links.h"
 #include "r4d_ar_fp8.h"     /* lever DAR b (DRAFTER round 58): the fp8 wire's gather launcher */
 #include "r4d_ar_arc.h"     /* lever ARC (ds41-int10): the coded wire at overlap 0, fn4 ds41_arcoded */
+#include "r4d_ar_wide.h"    /* lever ARPN (DRAFTER round 135): R4D_AR_WIDE_MAX_BLOCKS, the parity words' offset in seq_ctrs */
 
 #include <atomic>
 #include <condition_variable>
@@ -2258,6 +2259,79 @@ extern "C" int r4d_rad_ar_hc_write(const RadArgs* a, RadStream s) {
  * are a split_ctr block of this stream and xc (zero, kept zero by each row's last arriver). */
 enum { AP_X = 0, AP_H, AP_POST, AP_COMB, AP_OUT, AP_PRE, AP_XC, AP_W, AP_Y };
 unsigned int* r4d_8a8_split_ctr(RadStream s, const void* out);
+
+/* Lever ARPN (DRAFTER round 135; libr4d fn4 ds41_mix_wv thousands 2 / 3 / 4, r4d_ds41_elem.hip): the op as the all-reduce the
+ * plain all_reduce op would launch on this message (its one-shot below ts_min, its exact two-shot from there: the same grid
+ * rule, XPUSH form and chain parameter, the instance's slots), then the pcn as its own launch (r4d_rad_mhc_post_collapse_rmsnorm:
+ * PCV by the thousands digit) -- the pair's kernels in one op. At 3, where the two-shot applies, the two-shot runs WITHOUT
+ * its local assemble (r4d_ar_twoshot_4rank_exact_noasm) and the pcn is pcn_vec_rd_kernel (r4d_ds41_pcn_rd): it reads the
+ * peers' words of x from this rank's region B at the launch's parity and stores them into x (x = the reduced message after
+ * the op, as after the pair). Lifetime (FINDINGS DECODE PRE-REVIEW 08:58 + CORRECTION 09:09: a reader must finish before its
+ * rank's next launch on the instance): the reader is this op's second launch on the same stream, so the next launch on the
+ * instance (a later collective, ordered behind it) cannot start before it ends; no reader of region B outside the op. */
+extern "C" int r4d_ds41_pcn_rd_ok(const RadArgs* a);
+extern "C" int r4d_ds41_pcn_rd(const RadArgs* a, RadStream stream, const void* rb, const unsigned* par_word, long slot16,
+                               const int* off5, int sh_max, int rank, int xw);
+extern "C" int r4d_rad_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream s);
+int r4d_mix_wv_get();
+static int ar_pcn_split(const RadArgs* a, RadStream s, const ArInst* in, int th) {
+    const RadTensor* x = r4d_opt(a, AP_X);
+    if (!x || !r4d_contig(x) || !r4d_aligned(x->data, 16)) return RAD_E_STRIDE;
+    const long numel = (long)r4d_numel(x);
+    if (numel <= 0 || numel > in->max_numel) return RAD_E_SHAPE;
+    if (((long long)numel * in->esize) % 16) return RAD_E_ALIGN;
+    const long words16 = numel * in->esize / 16;
+    R4dArCfg cfgv;
+    r4d_cfg_ar(a, &cfgv);
+    const long gate = link_gate(a), early = in->host ? 0L : gate, xp = r4d_addr(x);
+    const long ts_min = r4d_cfg_ar_ts_min(a);
+    if (ts_min > 0 && numel >= ts_min && words16 % in->world == 0 && 2 * (numel * in->esize) / in->world <= in->slot_bytes &&
+        numel <= R4D_AR_TWOSHOT_WIDE_MAX_ELEMS) {
+        int nb = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for_shard(words16 / in->world, in->nb_cap > 24 ? 24 : in->nb_cap);
+        if (nb > in->max_blocks) nb = in->max_blocks;
+        const long form = ar_xpush_form(numel), chain = ar_chain(a, numel);
+        if (th == 3 && !in->host && !chain && in->dtype == 0 && r4d_ds41_pcn_rd_ok(a)) {
+            long off[R4D_MAX_RANKS + 1];
+            const long sh_max = r4d_ar_shard_table(words16, in->world, nullptr, off);
+            int off5[5];
+            for (int i = 0; i < 5; ++i) off5[i] = (int)off[i];
+            R4D_TRY("ar_mhc_post_collapse_rmsnorm (ARPN: two-shot without its assemble)",
+                r4d_ar_twoshot_4rank_exact_noasm(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                                                 in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                                                 in->my_scratch, in->my_flags, in->my_seq, in->slot16, xp, xp, numel,
+                                                 in->rank, (long)(uintptr_t)s, nb, cfgv.nthreads, cfgv.drain, cfgv.acq,
+                                                 cfgv.pub, early, early ? in->gate_ctr : 0L, form));
+            static std::atomic<int> said{0};
+            if (said.exchange(1, std::memory_order_relaxed) == 0)
+                std::fprintf(stderr, "[r4d] lever ARPN (ds41_mix_wv thousands 3): ar_mhc_post_collapse_rmsnorm as the exact "
+                                     "two-shot without its assemble + pcn_vec_rd_kernel; the first at %ld rows\n",
+                             (long)x->shape[0]);
+            const int rc = r4d_ds41_pcn_rd(a, s, (const void*)in->my_scratch,
+                                           (const unsigned*)in->my_seq + R4D_AR_WIDE_MAX_BLOCKS, in->slot16, off5,
+                                           (int)sh_max, in->rank, 1);
+            if (rc != RAD_OK) return rc;
+            return early ? RAD_LINK_ENDED : RAD_OK;
+        }
+        R4D_TRY("ar_mhc_post_collapse_rmsnorm (the pair's two-shot)",
+            r4d_ar_twoshot_4rank_exact(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                                       in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                                       in->my_scratch, in->my_flags, in->my_seq, in->slot16, xp, xp, numel, in->dtype,
+                                       in->rank, (long)(uintptr_t)s, nb, cfgv.nthreads, cfgv.drain, cfgv.acq, cfgv.pub,
+                                       early, early ? in->gate_ctr : 0L, chain, form));
+    } else {
+        int nb = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16, in->nb_cap);
+        if (nb > in->max_blocks) nb = in->max_blocks;
+        R4D_TRY("ar_mhc_post_collapse_rmsnorm (the pair's one-shot)",
+            r4d_ar_oneshot_4rank_exact(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                                       in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                                       in->my_scratch, in->my_flags, in->my_seq, in->slot16, xp, xp, numel, in->dtype,
+                                       in->rank, (long)(uintptr_t)s, nb, cfgv.nthreads, cfgv.drain, cfgv.acq, cfgv.pub,
+                                       early, early ? in->gate_ctr : 0L));
+    }
+    const int rc = r4d_rad_mhc_post_collapse_rmsnorm(a, s);
+    if (rc != RAD_OK) return rc;
+    return early ? RAD_LINK_ENDED : RAD_OK;
+}
 extern "C" int r4d_rad_ar_mhc_pcn_4rank(const RadArgs* a, RadStream s) {
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
     if (!in) return RAD_E_STATE;
@@ -2285,6 +2359,8 @@ extern "C" int r4d_rad_ar_mhc_pcn_4rank(const RadArgs* a, RadStream s) {
     const long long hrow = r4d_row_pitch(h), orow = r4d_row_pitch(o), prow = r4d_row_pitch(po),
                     crow = r4d_row_pitch(cb), xrow = r4d_row_pitch(xc), yrow = r4d_row_pitch(y);
     if (hrow < 0 || orow < 0 || prow < 0 || crow < 0 || xrow < 0 || yrow < 0) return RAD_E_STRIDE;
+    /* lever ARPN: thousands 2 / 3 / 4 = the pair's kernels (or ARPN) in this op, never the one-shot epilogue form */
+    if (const int th = r4d_mix_wv_get() / 1000; th >= 2) return ar_pcn_split(a, s, in, th);
     unsigned int* ctr = r4d_8a8_split_ctr(s, xc->data);
     if (!ctr || M > 8192) return RAD_E_STATE;   /* no counter block (or past its 8192 rows): the pair serves */
     R4dArCfg cfgv;

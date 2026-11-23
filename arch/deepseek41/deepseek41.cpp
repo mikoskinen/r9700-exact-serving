@@ -7298,7 +7298,9 @@ static int lr_read(Model& m, const RadBuildCtx* ctx) {
                     m.lr.text.c_str());
         return RAD_OK;
     }
-    const char* why = ds41_ar_pcn_mode() != 0                  ? "RADIANCE_DS41_AR_PCN's collectives pair a layer with the one before it"
+    /* lever ARPN (DRAFTER round 135): mode 1 (the attention's all-reduce + pcn_f, inside one layer) holds with ranges; mode 2's
+     * MoE collective pairs a layer with the one before it */
+    const char* why = ds41_ar_pcn_mode() == 2                  ? "RADIANCE_DS41_AR_PCN=2's collectives pair a layer with the one before it"
                       : (ctx->calib_dir && ctx->calib_dir[0]) ? "calibration records its own layers (--calib-layers)"
                       : (m.pp && m.media)                     ? "pictures (the encoder's rows are not shipped to the follower)"
                                                               : nullptr;
@@ -9024,9 +9026,12 @@ static const char* bt_dir() {
 static int bi_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     if (!bi_declared()) return RAD_OK;
     /* The all-reduce + post-collapse-norm collectives (RADIANCE_DS41_AR_PCN) take the step's rows whole; step_bi issues
-     * the all-reduce and the fused norms apart, so the two are not combined: lever BI stays undeclared (1 refused). */
+     * the all-reduce and the fused norms apart, so the two are not combined: lever BI stays undeclared (1 refused).
+     * Lever ARPN (DRAFTER round 135): mode 1's ar_pcn_f leaves the attention's pair declared and changes no block, so BI
+     * keeps it -- step_bi issues the pair, step() (one decode segment at <= kBiNorm rows) the collective; mode 2's MoE
+     * collective takes the block's all-reduce (ar_out), which step_bi does not issue: still refused. */
     bool arpcn = m.ar_pcn_fin != 0;
-    for (const Layer& L : m.layers) arpcn = arpcn || L.ar_pcn_f || L.ar_pcn_a;
+    for (const Layer& L : m.layers) arpcn = arpcn || L.ar_pcn_a;
     if (arpcn) {
         if (ctx->rank == 0 && !ctx->shape_probe)
             fprintf(stderr, "radiance: deepseek41: lever BI not declared: RADIANCE_DS41_AR_PCN's collectives take a step's "
@@ -9088,8 +9093,8 @@ static int psk_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     const int first = last + 1;
     bool ok = last >= 0 && first < (int)c.n_layer && c.window > 0 && m.calib_hi <= m.calib_lo && c.cand < first;
     for (const Layer& L : m.layers) ok = ok && !(L.l >= first && L.src);
-    bool arpcn = m.ar_pcn_fin != 0;
-    for (const Layer& L : m.layers) arpcn = arpcn || L.ar_pcn_f || L.ar_pcn_a;
+    bool arpcn = m.ar_pcn_fin != 0;   /* lever ARPN: mode 1's ar_pcn_f as for lever BI above (PSK's cut passes run step_bi) */
+    for (const Layer& L : m.layers) arpcn = arpcn || L.ar_pcn_a;
     if (!ok || arpcn) {
         if (ctx->rank == 0 && !ctx->shape_probe)
             fprintf(stderr, "radiance: deepseek41: lever PSK not declared: %s\n",
