@@ -1030,14 +1030,23 @@ int Engine::step_loop_lanes() {
      * of after the host's wait for them (lq248-ms12: the drafter's end -> its next head issued 0.43-0.45 ms p50, the leader card
      * idle 462-513 us a chain in the clean stretches). It rides D10's machinery (ADV_TRUNK writes the token ids on the card,
      * X1 carries them to the follower): RADIANCE_PP_ISSUE_AHEAD=1 on both nodes is required; unset = the program before. */
-    bool post_ahead = false;
+    bool post_ahead = false, post_away = false;
     if (const char* v = std::getenv("RADIANCE_PP_POST_AHEAD"); v && *v && std::strcmp(v, "0") != 0) {
-        if (std::strcmp(v, "1") != 0) {
-            RAD_ERR("two-node pipeline: RADIANCE_PP_POST_AHEAD=%s: only 1 (tp8 loop D80) or 0", v);
+        if (std::strcmp(v, "1") != 0 && std::strcmp(v, "2") != 0) {
+            RAD_ERR("two-node pipeline: RADIANCE_PP_POST_AHEAD=%s: only 1 (tp8 loop D80), 2 (+ D80c) or 0", v);
             return fail_loop(RAD_E_INVAL);
         }
         /* the follower already refused RADIANCE_PP_ISSUE_AHEAD=1 where its pass reads token ids X1 does not carry */
         post_ahead = ia;
+        /* tp8 loop D80c (=2): also a lane whose other running requests are all away -- a newcomer lent whole to a BG lane with
+         * its first token's piece (Scheduler::set_post_away) -- plans its decoding sequences' next step after the commit */
+        post_away = post_ahead && v[0] == '2';
+        for (int l = 0; l < lanes_.n(); ++l)
+            if (Scheduler* ls = lanes_.lane(l)) ls->set_post_away(post_away);
+        if (post_away)
+            RAD_INFO("two-node pipeline: RADIANCE_PP_POST_AHEAD=2 -- D80 (below) and also beside a newcomer AWAY on another lane (lent "
+                     "whole with its first token's piece): the lane's decoding sequences' next step is planned after the commit, the "
+                     "newcomer joins at the step after (tp8 loop D80c)");
         RAD_INFO("two-node pipeline: RADIANCE_PP_POST_AHEAD=1 %s", post_ahead
                      ? (pp_x1_ids() ? "-- a drafted decode lane's next step is planned after its commit, its head released and its "
                                       "frame shipped while the card runs the step's drafter passes (tp8 loop D80; X1 carries the "
@@ -1056,6 +1065,21 @@ int Engine::step_loop_lanes() {
                  pp_post_n_ ? pp_post_lead_ms_ / (double)pp_post_n_ : 0.0, (long long)pp_post_why_[kPostConf],
                  (long long)pp_post_why_[kPostDraft], (long long)pp_post_why_[kPostEarly], (long long)pp_post_why_[kPostNext],
                  (long long)post_skip[0], (long long)post_skip[1], (long long)post_skip[2]);
+        /* tp8 loop D80c: step_next_post's declines by why, every lane's (Scheduler::kPostNo*), and the steps planned beside an away
+         * newcomer (RADIANCE_PP_POST_AHEAD=2 only) */
+        int64_t pw[Scheduler::kPostNoN] = {}, pa = 0;
+        for (int l = 0; l < lanes_.n(); ++l)
+            if (const Scheduler* ls = lanes_.lane(l)) {
+                for (int k = 0; k < Scheduler::kPostNoN; ++k) pw[k] += ls->post_why_n(k);
+                pa += ls->post_away_n();
+            }
+        RAD_INFO("two-node pipeline: step_next_post declined by why (tp8 loop D80c)%s -- just committed state %lld, a request waiting / "
+                 "a held prompt %lld, a newcomer away on another lane %lld (planned beside one at RADIANCE_PP_POST_AHEAD=2: %lld), "
+                 "another request outside the step %lld, a hybrid lookup %lld, a row not decoding / lent / ended %lld, a PRD replay %lld, "
+                 "KV / context / build %lld", when, (long long)pw[Scheduler::kPostNoState], (long long)pw[Scheduler::kPostNoQueue],
+                 (long long)pw[Scheduler::kPostNoAway], (long long)pa, (long long)pw[Scheduler::kPostNoOther],
+                 (long long)pw[Scheduler::kPostNoHybrid], (long long)pw[Scheduler::kPostNoEntry], (long long)pw[Scheduler::kPostNoReplay],
+                 (long long)pw[Scheduler::kPostNoKv]);
     };
     /* tp8 dev M9 (RADIANCE_PP_LEAD_SEG=k, the leader; the plugin reads k and declares the boundaries; with RADIANCE_PP_BG_LANE,
      * not with TAIL_AHEAD): a BG lane's step of >= RADIANCE_PP_SEG_ROWS rows runs its leader parts in layer segments -- the

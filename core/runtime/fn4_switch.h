@@ -876,7 +876,11 @@
  *                   P_j = sigmoid(l_0) x .. x sigmoid(l_j) (ties: earlier position, then earlier row; each row's
  *                   share a prefix), in place of the adaptive window's stop (dconf::budget_counts); 2 observe -- the head runs and its
  *                   calibration is counted (/stats draft_conf), nothing is cut. A gate waits for the query
- *                   pass before the step issued ahead is built (the cut is a row count). Exact: it changes how
+ *                   pass before the step issued ahead is built (the cut is a row count). Lever VLH (DRAFTER round 126):
+ *                   1000 x N + V (N 2..64, V 300..399) splits by load -- at a cycle whose step decoded at least N
+ *                   sequences the budget V acts (dspark_conf_rows is not consulted), below N the reference rule 1
+ *                   under dspark_conf_rows; /stats draft_conf.conf split_cycles / split_hi count the cycles and the
+ *                   budget side. Exact: it changes how
  *                   many drafts a verify carries, never a proposal or an emitted token. Nonzero is refused
  *                   where no confidence plane is declared.
  *   dspark_alt      engine (ds41-acc, lever T1): 1 the drafter's alternative branches (rad_drafter_alternatives;

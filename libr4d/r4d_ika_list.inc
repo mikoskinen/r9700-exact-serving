@@ -13,6 +13,8 @@
     "collapse_vec_kernel",
     "conf_cnf_kernel",
     "conf_kernel",
+    "conf_wk_cnf_kernel",
+    "conf_wk_kernel",
     "conv1d_direct_kernel",
     "conv1d_f32_direct_kernel",
     "conv1d_f32_kernel",

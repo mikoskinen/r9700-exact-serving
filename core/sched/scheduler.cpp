@@ -4812,7 +4812,8 @@ const RadBatch* Scheduler::step_next_locked() {
  * a sequence the step did not carry) decides, as without the switch. */
 const RadBatch* Scheduler::step_next_post() {
     std::lock_guard<std::mutex> lk(mu_);
-    auto refuse = [&]() -> const RadBatch* {
+    auto refuse = [&](int why) -> const RadBatch* {   /* tp8 loop D80c: counted by why (kPostNo*) */
+        ++post_no_[why];
         for (const StepEntry& e : plan_.e)
             if (e.home < 0 && e.slot >= 0 && (size_t)e.slot < reqs_.size() && reqs_[(size_t)e.slot]) {
                 reqs_[(size_t)e.slot]->draft_next = 0;
@@ -4821,9 +4822,27 @@ const RadBatch* Scheduler::step_next_post() {
         return nullptr;
     };
     /* just committed (commit() closed the step), nothing planned since, nothing issued ahead */
-    if (step_open_ || next_open_ || plan_.e.empty() || plan_.phase != RAD_PHASE_DECODE) return refuse();
-    if (!waiting_.empty() || held_prefill_ > 0) return refuse();
-    if (running_.size() != plan_.e.size()) return refuse();
+    if (step_open_ || next_open_ || plan_.e.empty() || plan_.phase != RAD_PHASE_DECODE) return refuse(kPostNoState);
+    if (!waiting_.empty() || held_prefill_ > 0) return refuse(kPostNoQueue);
+    /* Every running request is in the step -- or (tp8 loop D80c, RADIANCE_PP_POST_AHEAD=2) AWAY: lent whole to another lane with
+     * its whole prompt computed or lent and its first token's piece among them, so nothing in it is this lane's to plan */
+    int away = 0;
+    if (running_.size() != plan_.e.size()) {
+        int other = running_.size() < plan_.e.size() ? 1 : 0;   /* a step's sequence no longer running: step() frees it */
+        for (const int32_t slot : running_) {
+            bool in = false;
+            for (const StepEntry& e : plan_.e) in = in || e.slot == slot;
+            if (in) continue;
+            const SchedReq* q = slot >= 0 && (size_t)slot < reqs_.size() ? reqs_[(size_t)slot].get() : nullptr;
+            if (q && q->req && q->lent > 0 && q->lent_tok && q->req->n_computed + q->lent >= (int64_t)q->req->prompt.size())
+                ++away;
+            else
+                ++other;
+        }
+        /* counted apart: a lane whose only extra requests are away (what RADIANCE_PP_POST_AHEAD=2 plans; 1 declines it) */
+        if (other > 0 || away == 0) return refuse(kPostNoOther);
+        if (!post_away_) return refuse(kPostNoAway);
+    }
     if (hybrid_on() && draft_.head_runs()) {
         for (const StepEntry& e : plan_.e) {
             if (e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
@@ -4833,26 +4852,26 @@ const RadBatch* Scheduler::step_next_post() {
             int match = 0;
             if (lookup_into(s, draft_.next_depth(), look, &match, hybrid_match_) > 0 && match >= hybrid_match_) {
                 ++hybrid_unahead_;
-                return refuse();
+                return refuse(kPostNoHybrid);
             }
         }
     }
     plan_next_.reset();
     plan_next_.spec_is_tree = tree_;
     for (const StepEntry& e : plan_.e) {
-        if (e.home >= 0 || e.is_prefill || !e.produces_token) return refuse();
-        if (e.slot < 0 || (size_t)e.slot >= reqs_.size() || !reqs_[(size_t)e.slot]) return refuse();
+        if (e.home >= 0 || e.is_prefill || !e.produces_token) return refuse(kPostNoEntry);
+        if (e.slot < 0 || (size_t)e.slot >= reqs_.size() || !reqs_[(size_t)e.slot]) return refuse(kPostNoEntry);
         SchedReq& s = *reqs_[(size_t)e.slot];
-        if (!s.req || s.req->state != ReqState::Running || !s.running || s.lent > 0 || s.lent_pending > 0) return refuse();
-        if (s.rp_left() > 0) return refuse();   /* lever PRD: a replay step's tokens are the host's stash */
+        if (!s.req || s.req->state != ReqState::Running || !s.running || s.lent > 0 || s.lent_pending > 0) return refuse(kPostNoEntry);
+        if (s.rp_left() > 0) return refuse(kPostNoReplay);   /* lever PRD: a replay step's tokens are the host's stash */
         Request& r = *s.req;
-        if (!r.speculation_fixed || r.token_scores || r.embed) return refuse();
-        if (r.n_computed < (int64_t)r.prompt.size()) return refuse();
+        if (!r.speculation_fixed || r.token_scores || r.embed) return refuse(kPostNoEntry);
+        if (r.n_computed < (int64_t)r.prompt.size()) return refuse(kPostNoEntry);
         const int64_t ctx0 = r.n_computed;
         const int32_t d    = s.draft_next;
         const int64_t want = 1 + d;
-        if (ctx_limit_ > 0 && ctx0 + want > ctx_limit_) return refuse();
-        if (kv_->ensure_from(r.id, ctx0 + want, r.n_computed) < 0) return refuse();
+        if (ctx_limit_ > 0 && ctx0 + want > ctx_limit_) return refuse(kPostNoKv);
+        if (kv_->ensure_from(r.id, ctx0 + want, r.n_computed) < 0) return refuse(kPostNoKv);
         StepEntry n;
         n.req            = &r;
         n.seq            = r.id;
@@ -4889,12 +4908,13 @@ const RadBatch* Scheduler::step_next_post() {
         }
     }
     const RadBatch* b = builder_.build(plan_next_, *kv_, step_);
-    if (!b) { plan_next_.reset(); return refuse(); }
+    if (!b) { plan_next_.reset(); return refuse(kPostNoKv); }
     for (size_t i = 0; i < plan_next_.e.size(); ++i)
         reqs_[(size_t)plan_next_.e[i].slot]->entry_next = (int32_t)i;
     next_open_ = true;
     next_numbered_ = n_lanes_ > 1;
     if (next_numbered_) ++step_;
+    if (away > 0) ++post_away_n_;   /* tp8 loop D80c */
     return b;
 }
 

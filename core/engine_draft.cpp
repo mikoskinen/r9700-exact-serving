@@ -1181,9 +1181,17 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
      * plugin issued them (the switches move only at a step release, after this). A gate records
      * the event the next verify's build waits on (conf_gate). */
     conf_val_ = conf_buf_ || conf_dbg_ ? std::max(0, fn4::get(fn4::kDsparkConf)) : 0;
+    /* Lever VLH (DRAFTER round 126): a load-split value 1000 x N + V runs the budget V at a cycle whose step decoded
+     * at least N sequences (no dspark_conf_rows bound there), the reference gate (1) below N under the bound. */
+    bool conf_hi = false;
+    if (conf_val_) {
+        const bool split = dconf::split_ok(conf_val_);
+        conf_val_ = dconf::effective(conf_val_, (int)lsched().decoded_seqs(), &conf_hi);
+        dconf::tracker().load_split(split, conf_hi);
+    }
     /* ds41-small: dspark_conf_rows, the gate's load bound -- above it this cycle reads no plane and
      * waits for nothing, as dspark_conf 0 (the head the plugin issued is left unread). */
-    if (conf_val_) {
+    if (conf_val_ && !conf_hi) {
         const int cap = fn4::get(fn4::kDsparkConfRows);
         const bool gated = cap > 0 && lsched().decoded_seqs() > cap;
         dconf::tracker().load_gate(cap > 0, gated);

@@ -28,7 +28,7 @@ static void t1(RadTensor& t, void* p, uint32_t dt, long long n) {
     t.data = p; t.dtype = dt; t.rank = 1; t.shape[0] = n; t.stride[0] = 1;
 }
 
-static int conf_cases(std::mt19937& rng, int& cases) {
+static int conf_cases(std::mt19937& rng, int& cases, bool keysf = false) {
     int fails = 0;
     struct Sh { int M, steps, D, R, V, astr, xpad, opad; float bias; };
     const Sh shapes[] = { { 1, 5, 5120, 256, 900, 5, 0, 0, 0.0f }, { 3, 5, 5120, 256, 900, 5, 8, 3, 0.25f },
@@ -60,31 +60,61 @@ static int conf_cases(std::mt19937& rng, int& cases) {
                     for (int r = 0; r < R; ++r) acc += (double)w[D + r] * b2f(pred[(size_t)pid * R + r]);
                 ref[(size_t)m * S + j] = (float)acc;
             }
+        /* lever CWK (DRAFTER round 124): the same proposals as the W1 walk's gathered keys -- `kw` ranks a step, the winner's
+         * key carries ~pid (any id, out of range included), the others smaller; one (sequence, step) with no key at all (token
+         * 0); rows j < krows computed, the rest untouched */
+        const int kw = 3, kst = M + 2, kpitch = 4 * kw + 2;
+        const int krows = keysf ? 1 + (int)(rng() % (unsigned)S) : S;
+        std::vector<float> kp((size_t)((S > 1 ? (S - 2) * kst + M : 1) * kpitch), 0.0f);
+        if (keysf) {
+            for (int m = 0; m < M; ++m)
+                for (int j = 1; j < S; ++j) {
+                    unsigned long long* r = (unsigned long long*)(kp.data() + (size_t)((j - 1) * kst + m) * kpitch);
+                    if (m == M - 1 && j == 1) { tok[(size_t)m * tld] = 0; continue; }   /* no key: token 0 */
+                    const int win = (int)(rng() % (unsigned)kw);
+                    const unsigned hi = 0x80000000u + (unsigned)(rng() % 0x7fffff00u) + 64u;
+                    for (int w2 = 0; w2 < kw; ++w2)
+                        r[2 * w2] = w2 == win ? ((unsigned long long)hi << 32) | (unsigned long long)(~(uint32_t)tok[(size_t)m * tld + j - 1])
+                                              : ((unsigned long long)(hi - 1 - (rng() % 64u)) << 32) | (unsigned long long)rng();
+                }
+            for (int m = 0; m < M; ++m)
+                for (int j = 0; j < S; ++j) {
+                    const int pid = j == 0 ? anc[(size_t)m * sh.astr] : tok[(size_t)m * tld + j - 1];
+                    double acc = sh.bias;
+                    for (int k = 0; k < D; ++k) acc += (double)w[k] * b2f(x[((size_t)m * S + j) * xld + k]);
+                    if (pid >= 0 && pid < V)
+                        for (int r = 0; r < R; ++r) acc += (double)w[D + r] * b2f(pred[(size_t)pid * R + r]);
+                    ref[(size_t)m * S + j] = (float)acc;
+                }
+        }
         RadTensor t[6];
         t2(t[0], x.data(), RAD_BF16, (long long)M * S, D, xld);
         t1(t[1], anc.data(), RAD_I32, (long long)M * sh.astr);
-        t2(t[2], tok.data(), RAD_I32, M, tld, tld);
+        if (keysf) t2(t[2], kp.data(), RAD_F32, (long long)(kp.size() / kpitch), 4 * kw, kpitch);
+        else t2(t[2], tok.data(), RAD_I32, M, tld, tld);
         t2(t[3], pred.data(), RAD_BF16, V, R, R);
         t1(t[4], w.data(), RAD_F32, D + R);
         t2(t[5], out.data(), RAD_F32, M, S, old);
-        RadParam p[8]{};
+        RadParam p[11]{};
         p[0] = { "M", RAD_P_INT, M }; p[1] = { "steps", RAD_P_INT, S }; p[2] = { "n_embd", RAD_P_INT, D };
         p[3] = { "rank", RAD_P_INT, R }; p[4] = { "n_vocab", RAD_P_INT, V };
         p[5] = { "anchor_stride", RAD_P_INT, sh.astr };
         p[6].key = "bias"; p[6].kind = RAD_P_F64; p[6].dval = sh.bias;
         p[7].key = "dtype"; p[7].kind = RAD_P_STR; p[7].sval = "bf16";
-        RadArgs a{}; a.t = t; a.n_t = 6; a.p = p; a.n_p = 8;
+        p[8] = { "keys_world", RAD_P_INT, kw }; p[9] = { "keys_step", RAD_P_INT, kst }; p[10] = { "keys_rows", RAD_P_INT, krows };
+        RadArgs a{}; a.t = t; a.n_t = 6; a.p = p; a.n_p = keysf ? 11 : 8;
         const int rc = r4d_rad_dspark_conf(&a, nullptr);
         bool ok = rc == 0;
         for (int m = 0; m < M && ok; ++m) {
-            for (int j = 0; j < S && ok; ++j) ok = out[(size_t)m * old + j] == ref[(size_t)m * S + j];
+            for (int j = 0; j < S && ok; ++j)
+                ok = j < krows ? out[(size_t)m * old + j] == ref[(size_t)m * S + j] : out[(size_t)m * old + j] == 777.0f;
             for (int j = S; j < old && ok; ++j) ok = out[(size_t)m * old + j] == 777.0f;
         }
         ++cases;
         if (!ok) {
             ++fails;
-            std::printf("FAIL dspark_conf M %d steps %d D %d R %d rc %d: out[0] %.9g ref %.9g\n", M, S, D, R, rc,
-                        out[0], ref[0]);
+            std::printf("FAIL dspark_conf%s M %d steps %d D %d R %d rc %d: out[0] %.9g ref %.9g\n", keysf ? " (keys form)" : "", M, S, D,
+                        R, rc, out[0], ref[0]);
         }
     }
     return fails;
@@ -222,7 +252,9 @@ int main() {
     int f1 = conf_cases(rng, cases);
     r4d_conf_cnf(1);
     f1 += conf_cases(rng, cases);   /* lever CNF's kernel on fresh draws of the same shapes */
+    f1 += conf_cases(rng, cases, true);   /* lever CWK: the keys form, CNF's kernel */
     r4d_conf_cnf(0);
+    f1 += conf_cases(rng, cases, true);   /* lever CWK: the keys form, conf_kernel's */
     const int f2 = alt_cases(rng, cases);
     std::printf("dspark_conf / dspark_alt: %d cases, %d failure(s)\n", cases, f1 + f2);
     return (f1 + f2) != 0;

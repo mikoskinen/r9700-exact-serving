@@ -48,6 +48,8 @@
 #include <string>
 #include <vector>
 
+extern "C" void r4d_conf_cnf(int on);   /* lever CNF (DRAFTER round 67): conf_cnf_kernel, the same bytes */
+
 namespace {
 
 int64_t per_rank(int64_t total, int world) {   /* arch/common/rad_arch.h vocab_per_rank */
@@ -122,10 +124,13 @@ RadTensor vec(void* d, uint32_t dt, int64_t n) {
 }
 RadParam pint(const char* k, int64_t v) { RadParam p{}; p.key = k; p.kind = RAD_P_INT; p.ival = v; return p; }
 
+int g_cases = 0, g_fails = 0;
+
 /* The sharded walk over W ranks as deepseek41 issues it; every rank's tokens (pitch steps + 2, padding
  * sentinel -77) into `tok[w]`. Returns false on a refused launch. */
 bool sharded_walk(const Walk& w, int W, std::vector<std::vector<int32_t>>& tok, std::string* why, int form = 0,
-                  std::vector<uint64_t>* keylog = nullptr) {
+                  std::vector<uint64_t>* keylog = nullptr, std::vector<uint64_t>* plane = nullptr, int64_t wseqs = 0,
+                  int64_t ppitch = 0) {
     const int S = w.S, steps = w.steps, tp = steps + 2;
     std::vector<std::vector<float>> lg((size_t)W);
     std::vector<int64_t> beg((size_t)W), ext((size_t)W), lp((size_t)W);
@@ -180,11 +185,86 @@ bool sharded_walk(const Walk& w, int W, std::vector<std::vector<int32_t>>& tok, 
                 for (int r = 0; r < W; ++r)
                     for (int64_t q = 0; q < U; ++q)
                         gath[(size_t)((s * W + r) * U + q)] = keys[(size_t)r][(size_t)(s * U + q)];
+        /* lever CWK's twin (conf_twin): the same gathers stacked as deepseek41 keeps them -- step l's rows at
+         * ds41walk::step_row(l, wseqs) of one plane, `ppitch` u64 a row (dspark_walk_keys_all) */
+        if (step < steps && plane)
+            for (int s = 0; s < S; ++s)
+                for (int64_t q = 0; q < (int64_t)W * U; ++q)
+                    (*plane)[(size_t)((ds41walk::step_row(step, wseqs) + s) * ppitch + q)] = gath[(size_t)(s * W * U + q)];
     }
     return true;
 }
 
-int g_cases = 0, g_fails = 0;
+/* Lever CWK (DRAFTER round 124; deepseek41 RADIANCE_DS41_DSPARK_CWK / dspark_mhr + 131072, DECODE review W44): the confidence
+ * head's KEYS form (dspark_conf with keys_world / keys_step / keys_rows: every predecessor id from the walk's gathered keys
+ * plane) against its TOKENS form (today's: the ids dspark_walk_step wrote to tokens[s][j - 1]) over ONE walk's own planes --
+ * the tokens rank 0 wrote and the gathers stacked as deepseek41 issues them (step l at step_row(l, wseqs), rank w's slot at
+ * [w]) -- not over synthetic keys. Rows j < J must be the tokens form's bit for bit, rows j >= J untouched; both conf kernels
+ * (conf_kernel / lever CNF's conf_cnf_kernel). `xsteps` = the op's steps (the x rows a sequence: the block, or H under DHS),
+ * J = keys_rows (the walked depth). Returns the number of failures (0 / 1). */
+int conf_twin(const char* what, const Walk& w, int W, int64_t wseqs, int64_t pad, int xsteps, int J, std::mt19937& rng) {
+    const int S = w.S, steps = w.steps, D = 300;
+    const int64_t U = ds41walk::kSlot / 2, ppitch = (int64_t)W * U + pad;   /* u64 a row; pad 0 = deepseek41's plane */
+    std::vector<std::vector<int32_t>> tok;
+    std::vector<uint64_t> plane((size_t)(ds41walk::plane_rows(steps, wseqs) * ppitch), 0x5a5a5a5a5a5a5a5aull);
+    std::string why;
+    ++g_cases;
+    if (!sharded_walk(w, W, tok, &why, 0, nullptr, &plane, wseqs, ppitch)) {
+        std::printf("%-58s the walk refused (%s)\n", what, why.c_str());
+        ++g_fails;
+        return 1;
+    }
+    /* the tokens form's plane: rank 0's tokens at a pitch of the op's steps + 1 (padding -9: a row the op must not read) */
+    const int tp = std::max(xsteps, steps) + 1;
+    std::vector<int32_t> tk((size_t)S * tp, -9);
+    for (int s = 0; s < S; ++s)
+        for (int l = 0; l < steps; ++l) tk[(size_t)s * tp + l] = tok[0][(size_t)s * (steps + 2) + l];
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const int xld = D + 4;
+    std::vector<uint16_t> x((size_t)S * xsteps * xld);
+    for (auto& v : x) v = f2b(nd(rng));
+    std::vector<float> cw((size_t)(D + w.R));
+    for (auto& v : cw) v = nd(rng) * 0.05f;
+    const double bias = -0.375;
+    int bad = 0, touched = 0, refused = 0;
+    for (const int cnf : { 0, 1 }) {
+        r4d_conf_cnf(cnf);
+        const int old = xsteps + 3;
+        std::vector<float> o0((size_t)S * old, 777.0f), o1((size_t)S * old, 777.0f);
+        for (const int keys : { 0, 1 }) {
+            RadTensor t[6] = {
+                mat(x.data(), RAD_BF16, (int64_t)S * xsteps, D, xld),
+                vec((void*)w.anchor.data(), RAD_I32, (int64_t)w.anchor.size()),
+                keys ? mat(plane.data(), RAD_F32, ds41walk::plane_rows(steps, wseqs), ds41walk::gath_cols(W), ppitch * 2)
+                     : mat(tk.data(), RAD_I32, S, tp, tp),
+                mat((void*)w.w1, RAD_BF16, w.V, w.R, w.R),
+                vec(cw.data(), RAD_F32, (int64_t)cw.size()),
+                mat(keys ? o1.data() : o0.data(), RAD_F32, S, xsteps, old),
+            };
+            RadParam p[11] = { pint("M", S), pint("steps", xsteps), pint("n_embd", D), pint("rank", w.R), pint("n_vocab", w.V),
+                               pint("anchor_stride", w.astride), RadParam{}, RadParam{}, pint("keys_world", W),
+                               pint("keys_step", wseqs), pint("keys_rows", J) };
+            p[6].key = "bias"; p[6].kind = RAD_P_F64; p[6].dval = bias;
+            p[7].key = "dtype"; p[7].kind = RAD_P_STR; p[7].sval = "bf16";
+            RadArgs a{};
+            a.t = t; a.n_t = 6; a.p = p; a.n_p = keys ? 11 : 8;
+            refused += r4d_rad_dspark_conf(&a, nullptr) != RAD_OK;
+        }
+        for (int s = 0; s < S; ++s)
+            for (int j = 0; j < old; ++j) {
+                const float a = o0[(size_t)s * old + j], b = o1[(size_t)s * old + j];
+                if (j < J) bad += std::memcmp(&a, &b, 4) != 0 || b == 777.0f;
+                else touched += b != 777.0f;
+            }
+    }
+    r4d_conf_cnf(0);
+    const bool ok = !refused && !bad && !touched;
+    std::printf("%-58s V %5d S %2d W %d wseqs %2lld pad %lld steps %d J %d: %s\n", what, w.V, S, W, (long long)wseqs, (long long)pad,
+                xsteps, J, refused ? "REFUSED" : bad ? "DIFFERS" : touched ? "ROWS PAST J TOUCHED"
+                : "keys form = tokens form, bit for bit (both kernels)");
+    if (!ok) ++g_fails;
+    return ok ? 0 : 1;
+}
 
 /* Run one walk at every W in `worlds` against the plain walk. */
 void check(const char* what, const Walk& w, std::initializer_list<int> worlds, const std::vector<int32_t>* want_in = nullptr) {
@@ -433,6 +513,54 @@ int main(int argc, char** argv) {
     } else {
         std::printf("checkpoint tables: not run (RADIANCE_DS41_WALK_TABLES unset%s)\n", quick ? ", or --quick" : "");
     }
+    /* ---- lever CWK (DRAFTER round 124, DECODE review W44): the confidence head's keys form over the walk's own planes, every
+     * form deepseek41 declares it in -- the block (d.cwk[5]: steps 5, J 5), a DHD cut WITHOUT DHS (d.cwk[H]: steps 5 over the
+     * block's x rows, J H, the walk at H steps), a DHD cut WITH DHS (hs_cwk[H]: steps H, J H, the anchors at the block's
+     * pitch 5), the short block (Short::cwk: 2 steps, pitch 2) -- at worlds 2 / 3 / 4, wseqs 16 (the plane's rows past S
+     * unused) and wseqs = S at a padded row, anchors in and out of the vocabulary, and the NaN / -inf walk (a step with no key:
+     * token 0). */
+    {
+        int f = 0;
+        for (const Rnd& c : rnd) {
+            Walk w;
+            w.V = c.V; w.R = c.R; w.S = c.S;
+            std::vector<uint16_t> w1, w2;
+            fill_random(w, w1, w2, rng, c.ts, c.ls, c.bad);
+            for (int W : { 2, 3, 4 }) {
+                f += conf_twin("lever CWK: the block (d.cwk[5])", w, W, 16, 0, 5, 5, rng);
+                if (W != 3) f += conf_twin("lever CWK: the block, wseqs = S, a padded plane row", w, W, w.S, 1, 5, 5, rng);
+            }
+        }
+        for (const int H : { 1, 2, 3, 4 })
+            for (int k = 0; k < 6; k += quick ? 3 : 1) {
+                const Rnd& c = rnd[k];
+                Walk w;
+                w.V = c.V; w.R = c.R; w.S = c.S; w.steps = H; w.astride = 5;
+                std::vector<uint16_t> w1, w2;
+                fill_random(w, w1, w2, rng, c.ts, c.ls, c.bad);
+                f += conf_twin("lever CWK: a DHD cut, no DHS (d.cwk[H] at steps 5)", w, 4, 16, 0, 5, H, rng);
+                f += conf_twin("lever CWK: a DHD cut under DHS (hs_cwk[H] at steps H)", w, 4, 16, 0, H, H, rng);
+            }
+        for (const Rnd& c : rnd) {
+            Walk w;
+            w.V = c.V; w.R = c.R; w.S = c.S; w.steps = 2; w.astride = 2;
+            std::vector<uint16_t> w1, w2;
+            fill_random(w, w1, w2, rng, c.ts, c.ls, c.bad);
+            f += conf_twin("lever CWK: the short block of 2 (Short::cwk)", w, 4, 16, 0, 2, 2, rng);
+        }
+        {
+            Walk w;
+            w.V = 1800; w.R = 32; w.S = 3;
+            std::vector<uint16_t> w1, w2;
+            fill_random(w, w1, w2, rng, 0.4f, 2.f, false);
+            for (size_t i = 0; i < w.logits.size(); i += 37) w.logits[i] = std::numeric_limits<float>::quiet_NaN();
+            float* all_nan = w.logits.data() + (size_t)(1 * w.steps + 2) * w.V;
+            for (int v = 0; v < w.V; ++v) all_nan[v] = std::numeric_limits<float>::quiet_NaN();
+            for (int W : { 2, 4 }) f += conf_twin("lever CWK: NaN logits, a step with no key (token 0)", w, W, 16, 0, 5, 5, rng);
+        }
+        std::printf("%-58s %s\n", "lever CWK: keys form vs tokens form over the walk's planes", f ? "FAILURES above" : "all equal");
+    }
+
     /* ---- the gather between steps, as deepseek41 issues it, against libr4d's admission of the gather rows */
     {
         ++g_cases;

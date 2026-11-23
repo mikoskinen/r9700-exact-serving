@@ -124,6 +124,90 @@ __global__ __launch_bounds__(256) void conf_cnf_kernel(ConfArgs A) { R4D_IKA_ENT
     }
 }
 
+/* Lever CWK (DRAFTER track 23.11.2026 round 124; deepseek41 RADIANCE_DS41_DSPARK_CWK / fn4 dspark_mhr + 131072): the confidence
+ * head with every predecessor id read from the W1 walk's GATHERED keys instead of the tokens plane -- pid(s, j) for j >= 1 =
+ * the token of the largest of the `world` keys of sequence s at walk step j - 1 (the f32 plane dspark_walk_keys_all, row
+ * (j - 1) * kstep + s, rank w's u64 key at [2 w]: what dspark_walk_step at step j writes to tokens[s][j - 1], the same max and
+ * the same walk_token, r4d_ds41_walk.hip), the anchor at j = 0 as before. Rows j < krows only (the walked depth; rows past it
+ * are not read by the engine, block_steps_). So the head no longer waits for the walk's last scoring step to write the
+ * tokens: the plugin issues it beside that step (it reads nothing the step writes). The sums are conf_kernel's /
+ * conf_cnf_kernel's line for line (same k order, same tree): the same bits for the same pid. */
+struct ConfKArgs {
+    ConfArgs A;
+    const unsigned long long* keys; long long k_ld;   /* u64 row pitch */
+    int kworld; long long kstep;
+};
+__device__ __forceinline__ int conf_key_pid(const ConfKArgs& B, int s, int j) {   /* j >= 1 */
+    const unsigned long long* r = B.keys + ((long long)(j - 1) * B.kstep + s) * B.k_ld;
+    unsigned long long m = 0ull;
+    for (int w = 0; w < B.kworld; ++w) {
+        const unsigned long long v = r[2 * w];
+        m = v > m ? v : m;
+    }
+    return m ? (int)(~(unsigned)(m & 0xffffffffull)) : 0;
+}
+
+__global__ __launch_bounds__(256) void conf_wk_kernel(ConfKArgs B) { R4D_IKA_ENTRY();
+    const ConfArgs& A = B.A;
+    __shared__ float part[kThreads];
+    __shared__ int spid;
+    const int s = (int)blockIdx.x, j = (int)blockIdx.y, t = (int)threadIdx.x;
+    if (t == 0) spid = j == 0 ? A.anchor[(long long)s * A.astr] : conf_key_pid(B, s, j);
+    __syncthreads();
+    const u16* xr = A.x + ((long long)s * A.steps + j) * A.x_ld;
+    float acc = 0.0f;
+    for (int k = t; k < A.D; k += kThreads) acc += A.w[k] * bf2f(xr[k]);
+    const int pid = spid;
+    if (pid >= 0 && pid < A.V) {
+        const u16* pr = A.pred + (long long)pid * A.R;
+        for (int r = t; r < A.R; r += kThreads) acc += A.w[A.D + r] * bf2f(pr[r]);
+    }
+    part[t] = acc;
+    __syncthreads();
+    for (int o = kThreads / 2; o > 0; o >>= 1) {
+        if (t < o) part[t] += part[t + o];
+        __syncthreads();
+    }
+    if (t == 0) A.out[(long long)s * A.o_ld + j] = part[0] + A.bias;
+}
+
+__global__ __launch_bounds__(256) void conf_wk_cnf_kernel(ConfKArgs B) { R4D_IKA_ENTRY();
+    const ConfArgs& A = B.A;
+    __shared__ float part[kThreads];
+    const int s = (int)blockIdx.x, j = (int)blockIdx.y, t = (int)threadIdx.x;
+    const int pid = j == 0 ? A.anchor[(long long)s * A.astr] : conf_key_pid(B, s, j);
+    const u16* xr = A.x + ((long long)s * A.steps + j) * A.x_ld;
+    float acc = 0.0f;
+    int k = t;
+    for (; k + 3 * kThreads < A.D; k += 4 * kThreads) {
+        const float w0 = A.w[k], w1 = A.w[k + kThreads], w2 = A.w[k + 2 * kThreads], w3 = A.w[k + 3 * kThreads];
+        const u16 x0 = xr[k], x1 = xr[k + kThreads], x2 = xr[k + 2 * kThreads], x3 = xr[k + 3 * kThreads];
+        acc += w0 * bf2f(x0);
+        acc += w1 * bf2f(x1);
+        acc += w2 * bf2f(x2);
+        acc += w3 * bf2f(x3);
+    }
+    for (; k < A.D; k += kThreads) acc += A.w[k] * bf2f(xr[k]);
+    if (pid >= 0 && pid < A.V) {
+        const u16* pr = A.pred + (long long)pid * A.R;
+        for (int r = t; r < A.R; r += kThreads) acc += A.w[A.D + r] * bf2f(pr[r]);
+    }
+    part[t] = acc;
+    __syncthreads();
+    for (int o = kThreads / 2; o >= 32; o >>= 1) {
+        if (t < o) part[t] += part[t + o];
+        __syncthreads();
+    }
+    if (t < 32) {
+        float v = part[t];
+        for (int o = 16; o > 0; o >>= 1) {
+            const float u = __shfl_down(v, o, 32);
+            if (t < o) v += u;
+        }
+        if (t == 0) A.out[(long long)s * A.o_ld + j] = v + A.bias;
+    }
+}
+
 struct AltArgs {
     const int* cand; const float* unary; long long c_ld;
     const int* anchor; long long astr;
@@ -252,17 +336,25 @@ extern "C" int r4d_rad_dspark_conf(const RadArgs* a, RadStream stream) {
     const long long steps = rad_args_geti_or(a, "steps", 0), D = rad_args_geti_or(a, "n_embd", 0);
     const long long R = rad_args_geti_or(a, "rank", 0), V = rad_args_geti_or(a, "n_vocab", 0);
     const long long astr = rad_args_geti_or(a, "anchor_stride", 1);
+    /* lever CWK (conf_wk_kernel's note): keys_world > 0 = operand 2 is the walk's gathered keys plane (f32 [rows, >= 4 world],
+     * step l's sequences at rows l * keys_step + s), rows j < keys_rows computed (default steps) */
+    const long long kw = rad_args_geti_or(a, "keys_world", 0), kst = rad_args_geti_or(a, "keys_step", 0);
+    const long long krows = rad_args_geti_or(a, "keys_rows", steps);
     if (out->rank < 1) return RAD_E_SHAPE;
     const long long M = out->shape[0];
     if (M <= 0) return RAD_OK;
     if (steps < 1 || D < 1 || R < 1 || V < 1 || astr < 1) return RAD_E_INVAL;
+    if (kw < 0 || (kw > 0 && (kst < M || krows < 1 || krows > steps))) return RAD_E_INVAL;
     if (x->dtype != RAD_BF16 || pr->dtype != RAD_BF16 || w->dtype != RAD_F32 || out->dtype != RAD_F32 ||
-        (anc->dtype != RAD_I32 && anc->dtype != RAD_U32) || (tok->dtype != RAD_I32 && tok->dtype != RAD_U32))
+        (anc->dtype != RAD_I32 && anc->dtype != RAD_U32) ||
+        (kw > 0 ? tok->dtype != RAD_F32 : (tok->dtype != RAD_I32 && tok->dtype != RAD_U32)))
         return RAD_E_DTYPE;
     const long long x_ld = plane(x, RAD_BF16, D, M * steps);
     const long long o_ld = plane(out, RAD_F32, steps, M);
-    const long long t_ld = steps > 1 ? plane(tok, tok->dtype, steps - 1, M) : 1;
+    const long long t_ld = kw > 0 ? (krows > 1 ? plane(tok, RAD_F32, 4 * kw, (krows - 2) * kst + M) : 2)
+                                  : steps > 1 ? plane(tok, tok->dtype, steps - 1, M) : 1;
     if (x_ld < 0 || o_ld < 0 || t_ld < 0) return RAD_E_SHAPE;
+    if (kw > 0 && ((t_ld & 1) || ((uintptr_t)tok->data & 7))) return RAD_E_STRIDE;   /* read as u64 */
     if (numel(anc) < (M - 1) * astr + 1 || numel(w) < D + R || numel(pr) < V * R) return RAD_E_SHAPE;
     if (!rad_tensor_is_contiguous(pr) || !rad_tensor_is_contiguous(w) || !rad_tensor_is_contiguous(anc))
         return RAD_E_STRIDE;
@@ -279,6 +371,20 @@ extern "C" int r4d_rad_dspark_conf(const RadArgs* a, RadStream stream) {
     A.out = (float*)out->data; A.o_ld = o_ld;
     A.steps = (int)steps; A.D = (int)D; A.R = (int)R; A.V = (int)V;
     A.bias = (float)bias;
+    if (kw > 0) {   /* lever CWK */
+        ConfKArgs B{};
+        B.A = A;
+        B.A.tok = nullptr; B.A.t_ld = 0;
+        B.keys = (const unsigned long long*)tok->data; B.k_ld = t_ld / 2;
+        B.kworld = (int)kw; B.kstep = kst;
+        if (g_cnf)
+            R4D_KLAUNCH(R4D_KNAME(r4d_dspx::conf_wk_cnf_kernel), dim3((unsigned)M, (unsigned)krows), dim3(kThreads),
+                        (hipStream_t)stream, B);
+        else
+            R4D_KLAUNCH(R4D_KNAME(r4d_dspx::conf_wk_kernel), dim3((unsigned)M, (unsigned)krows), dim3(kThreads),
+                        (hipStream_t)stream, B);
+        return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
     if (g_cnf)
         R4D_KLAUNCH(R4D_KNAME(r4d_dspx::conf_cnf_kernel), dim3((unsigned)M, (unsigned)steps), dim3(kThreads),
                     (hipStream_t)stream, A);
