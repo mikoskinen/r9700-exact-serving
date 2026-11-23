@@ -38,6 +38,7 @@ extern "C" int r4d_rad_ds41_index_score(const RadArgs*, RadStream);
 extern "C" int r4d_rad_ds41_index_topk(const RadArgs*, RadStream);
 extern "C" int64_t r4d_rad_ds41_index_topk_scratch(const RadArgs*);
 extern "C" int r4d_ds41_entry_store_mx4(const RadArgs*, RadStream);
+void r4d_ix_lds_set(int v);   /* libr4d's fn4 ix_lds (D87's case reads the scalar and BEST's WMMA decode forms) */
 
 namespace {
 
@@ -563,6 +564,144 @@ void packed_keys(const char* name, Fix f, int block, int kb, const Ref& ref) {
                 (long long)db, (long long)dr, M > 48 ? "WMMA" : "scalar");
 }
 
+/* (d) tp8 loop D87, the short-step split (deepseek41 idx_split v >= 2): a step the plain deal leaves as ONE run of its
+ * M rows -- a decode / verify step, every rank scoring every row today -- dealt over `world` ranks by
+ * ds41_idx_short_split (runs of ceil(M / world) rows, run r on rank r): each rank scores its run through row_part (the
+ * candidate layer's score, the host's candidates into keep, the restricted score), selects it (index_topk at the run's
+ * height: the chunk-parallel form at <= 16 rows, as the engine's scratch gives), and the parts are laid as the
+ * all_gather lays them (rank r's R rows at r R). Every row's two score rows and its selection must be the one-run
+ * step's bits, at the decode form the run heights keep (ix_lds 0: the scalar kernel; ix_lds 6: IXW + BFR's WMMA
+ * decode form, BEST's). mut 1 (a control that must FAIL): the gather lays rank r's part one row late. */
+int64_t short_deal(const char* name, const Fix& f, int block, int kb, int k, int ixl, int mut = 0) {
+    const int64_t M = f.M, C = f.C, KW = keep_words(C, block);
+    r4d_ix_lds_set(ixl);
+    const Ds41IdxRuns u = ds41_idx_runs(M, 96, C, 1, 0, true);   /* deepseek41's irows floor 96: one run */
+    expect(u.n == 1 && u.R == M && !u.split, name, "the fixture is not a one-run step", u.n, u.R);
+    /* the one-run step (what every rank computes today) */
+    std::vector<int32_t> one((size_t)(M * k), 0x77777777), keep1((size_t)(M * KW), 0x0F0F0F0F);
+    std::vector<float> one1((size_t)(M * C)), one2((size_t)(M * C));
+    expect(score(r4d_rad_ds41_index_score, f, true, M, 0, nullptr, 0, block, one1.data()) == RAD_OK, name, "one-run cand score");
+    host_candidates(f, one1.data(), M, f.pos.data(), block, kb, keep1.data());
+    expect(score(r4d_rad_ds41_index_score, f, false, M, 0, keep1.data(), M, block, one2.data()) == RAD_OK, name,
+           "one-run restricted score");
+    expect(topk(r4d_rad_ds41_index_topk, f, one2.data(), M, keep1.data(), f.pos.data(), block, k, M <= 16, one.data()) ==
+           RAD_OK, name, "one-run topk");
+    int64_t bad_all = 0;
+    for (int world : { 2, 3, 4 }) {
+        const Ds41IdxRuns uw = ds41_idx_runs(M, 96, C, world, 0, false);   /* today's decode deal at this world: unsplit */
+        const Ds41IdxRuns r0 = ds41_idx_short_split(uw, M, C, world, 0, 1024, 2);
+        expect(r0.split && r0.q == 1 && r0.n >= 2 && r0.n <= world && r0.R <= M, name, "no short split taken", r0.n, r0.R);
+        const int64_t rows_all = (int64_t)world * r0.R;
+        std::vector<int32_t> got((size_t)(std::max(rows_all + 1, M) * k), 0x77777777);
+        std::vector<float> g1((size_t)(M * C)), g2((size_t)(M * C));
+        int64_t covered = 0;
+        for (int rank = 0; rank < world; ++rank) {
+            const Ds41IdxRuns uk = ds41_idx_runs(M, 96, C, world, rank, false);
+            const Ds41IdxRuns r = ds41_idx_short_split(uk, M, C, world, rank, 1024, 2);
+            expect(r.n == r0.n && r.R == r0.R && r.q == 1 && r.split, name, "the ranks deal differently");
+            expect(r.p1 - r.p0 == (rank < r.n ? 1 : 0), name, "a rank's runs", r.p0, r.p1);
+            std::vector<int32_t> keep((size_t)(M * KW), 0x0F0F0F0F);
+            std::vector<int32_t> part((size_t)(r.R * k), 0x66666666);
+            std::vector<float> plane((size_t)(r.R * C));
+            for (int64_t p = r.p0; p < r.p1; ++p) {
+                const int64_t rr0 = p * r.R, rows = std::min(r.R, M - rr0);
+                expect(rows >= 1 && (r.R > kDs41IdxFormRows) == (M > kDs41IdxFormRows), name, "a run past the step or "
+                       "across the form", rows, r.R);
+                covered += rows;
+                expect(score(r4d_rad_ds41_index_score, f, true, r.R, (int)p, nullptr, 0, block, plane.data()) == RAD_OK,
+                       name, "run cand score");
+                std::memcpy(g1.data() + rr0 * C, plane.data(), (size_t)(rows * C) * 4);
+                host_candidates(f, plane.data(), rows, f.pos.data() + rr0, block, kb, keep.data() + rr0 * KW);
+                expect(score(r4d_rad_ds41_index_score, f, false, r.R, (int)p, keep.data() + rr0 * KW, rows, block,
+                             plane.data()) == RAD_OK, name, "run restricted score");
+                std::memcpy(g2.data() + rr0 * C, plane.data(), (size_t)(rows * C) * 4);
+                expect(topk(r4d_rad_ds41_index_topk, f, plane.data(), rows, keep.data() + rr0 * KW, f.pos.data() + rr0,
+                            block, k, rows <= 16, part.data()) == RAD_OK, name, "run topk");
+            }
+            /* the all_gather: rank r's q R = R rows at r R (every rank sends its part, a rank without a run too) */
+            std::memcpy(got.data() + (size_t)((rank * r.R + (mut == 1 ? 1 : 0)) * k), part.data(), (size_t)(r.R * k) * 4);
+        }
+        expect(covered == M, name, "the runs do not cover the step once", covered, M);
+        int64_t d = 0, ds = 0;
+        for (int64_t i = 0; i < M * k; ++i) d += got[(size_t)i] != one[(size_t)i];
+        for (int64_t i = 0; i < M * C; ++i)
+            ds += (bits(g1[(size_t)i]) != bits(one1[(size_t)i])) + (bits(g2[(size_t)i]) != bits(one2[(size_t)i]));
+        bad_all += d + ds;
+        if (!mut) {
+            char what[160];
+            std::snprintf(what, sizeof what, "world %d short split (%lld runs of %lld rows) differs from the one-run step",
+                          world, (long long)r0.n, (long long)r0.R);
+            expect(d == 0, name, what, d, M * k);
+            expect(ds == 0, name, "short split: score bits differ from the one-run step's", ds, 2 * M * C);
+        }
+        std::printf("%-48s ix_lds %d world %d: %lld runs of %lld rows (one run of %lld on every rank today), %s form; "
+                    "%lld of %lld entries, %lld of %lld score bits differ%s\n",
+                    name, ixl, world, (long long)r0.n, (long long)r0.R, (long long)M,
+                    (ixl & 2) ? "WMMA decode" : "scalar decode", (long long)d, (long long)(M * k), (long long)ds,
+                    (long long)(2 * M * C), mut ? " (mutation: gather one row late)" : "");
+    }
+    r4d_ix_lds_set(0);
+    return bad_all;
+}
+
+/* (d) the deal's own rules, host arithmetic: today's switch values change nothing, the thresholds, the form guard, the
+ * values the switch takes. */
+void short_rules() {
+    const char* nm = "short split rules";
+    for (int64_t T = 1; T <= 200; ++T)
+        for (int world : { 1, 2, 3, 4 })
+            for (int64_t irows : { (int64_t)48, (int64_t)96 }) {
+                const Ds41IdxRuns u = ds41_idx_runs(T, irows, 70000, world, 0, false);
+                /* off (min_live 0), below the live threshold, below the rows threshold: u unchanged */
+                for (const Ds41IdxRuns& r : { ds41_idx_short_split(u, T, 70000, world, 0, 0, 2),
+                                              ds41_idx_short_split(u, T, 70000, world, 0, 70001, 2),
+                                              ds41_idx_short_split(u, T, 70000, world, 0, 1024, T + 1) })
+                    expect(r.n == u.n && r.R == u.R && r.split == u.split && r.p0 == u.p0 && r.p1 == u.p1, nm,
+                           "an inactive short split changed the deal", T, world);
+                const Ds41IdxRuns s = ds41_idx_short_split(u, T, 70000, world, 0, 1024, 2);
+                const int64_t R = (T + world - 1) / world, n = world > 0 ? (T + R - 1) / R : 0;
+                const bool want = world >= 2 && T >= 2 && u.n < world && n >= 2 && (R > 48) == (u.R > 48);
+                expect(s.split == want, nm, "taken where it must not be or not where it must", T, world);
+                if (s.split) {
+                    expect(s.R == R && s.n == n && s.q == 1 && s.R <= u.R && s.R <= irows, nm, "the short deal's runs", T, s.R);
+                    /* the gather lays row p R + i of run p at p R + i: rank r's part at r q R */
+                    for (int rank = 0; rank < world; ++rank) {
+                        const Ds41IdxRuns rr = ds41_idx_short_split(ds41_idx_runs(T, irows, 70000, world, rank, false), T,
+                                                                    70000, world, rank, 1024, 2);
+                        expect(rr.p0 == std::min<int64_t>(rank, n) && rr.p1 == std::min<int64_t>(rank + 1, n), nm,
+                               "rank's run", rank, rr.p0);
+                        expect(rr.p0 * rr.R == (int64_t)rank * rr.q * rr.R || rr.p0 == rr.p1, nm, "gather placement", rank, rr.p0);
+                    }
+                }
+                /* a split deal is never touched */
+                const Ds41IdxRuns sp = ds41_idx_runs(T, irows, 70000, world, 0, true);
+                const Ds41IdxRuns s2 = ds41_idx_short_split(sp, T, 70000, world, 0, 1024, 2);
+                expect(!sp.split || (s2.n == sp.n && s2.R == sp.R && s2.q == sp.q), nm, "a split deal re-dealt", T, world);
+            }
+    /* the form guard: a one-run 60-row step (WMMA at 60 > 48) is not cut into 15-row (decode form) runs */
+    {
+        const Ds41IdxRuns u = ds41_idx_runs(60, 96, 70000, 4, 0, false);
+        const Ds41IdxRuns s = ds41_idx_short_split(u, 60, 70000, 4, 0, 1024, 2);
+        expect(!s.split && s.R == 60, nm, "the form guard", s.R, 60);
+    }
+    /* the switch: 0 / 1 = before D87 (no short split), the fields, refused values */
+    expect(ds41_idx_switch(0).min_live == 0 && !ds41_idx_switch(0).balance, nm, "v 0");
+    expect(ds41_idx_switch(1).min_live == 0 && ds41_idx_switch(1).balance, nm, "v 1");
+    expect(ds41_idx_switch(-1).min_live == 0 && !ds41_idx_switch(-1).balance, nm, "v -1 (unread)");
+    {
+        const Ds41IdxSwitch s = ds41_idx_switch(1 + 2 * 16 + 2048 * 9);
+        expect(s.balance && s.min_live == 16 * 1024 && s.min_rows == 9, nm, "v 1 + 2 x 16 + 2048 x 9", s.min_live, s.min_rows);
+        const Ds41IdxSwitch t = ds41_idx_switch(2 * 8);
+        expect(!t.balance && t.min_live == 8 * 1024 && t.min_rows == 2, nm, "v 16", t.min_live, t.min_rows);
+    }
+    for (int v : { 0, 1, 3, 17, 33, 2047, 1 + 2 * 4 + 2048 * 48 })
+        expect(ds41_idx_switch_known(v), nm, "a value refused", v);
+    for (int v : { -1, 2048, 2049, 1 + 2048 * 49 + 2, 1 + 2048 * 5 })
+        expect(!ds41_idx_switch_known(v), nm, "a value taken", v);
+    std::printf("%-48s T 1..200 x worlds 1-4 x irows 48 / 96: inactive values keep the deal, the short deal where "
+                "it must be, the form guard, the switch's fields\n", nm);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -623,6 +762,22 @@ int main(int argc, char** argv) {
         deal("row split, 260 rows, runs <= 128", h, 128, 8, 64, 128);
         const Fix i = make(26, 16, 2, { { 400, 8399 } });
         deal("row split, 400 rows, ratio 2, runs <= 128", i, 128, 8, 48, 96);
+    }
+    {
+        /* (d) tp8 loop D87: decode / verify steps of one run dealt over the ranks -- 10 rows of 3 sequences (3 / 5 / 2,
+         * reach 3,000-5,000, ratio 1), a c8 lane's 21 rows of 4 sequences (ratio 1), 3 one-row sequences (ratio 2: the
+         * source layers 2 / 8 / 14); the scalar decode form and BEST's (ix_lds 6); then the mutation, which must differ */
+        short_rules();
+        const Fix a = make(31, 32, 1, { { 3, 4999 }, { 5, 4200 }, { 2, 3000 } });
+        const Fix b = make(32, 16, 1, { { 5, 4999 }, { 6, 4500 }, { 4, 4000 }, { 6, 3500 } });
+        const Fix c = make(33, 32, 2, { { 1, 4001 }, { 1, 3501 }, { 1, 2999 } });
+        for (int ixl : { 0, 6 }) {
+            short_deal("short split, 10 decode rows, 3 sequences", a, 8, 64, 128, ixl);
+            short_deal("short split, 21 rows (a c8 lane)", b, 8, 48, 96, ixl);
+            short_deal("short split, 3 one-row sequences, ratio 2", c, 8, 40, 64, ixl);
+        }
+        const int64_t m = short_deal("short split MUTATION (gather one row late)", a, 8, 64, 128, 6, 1);
+        expect(m > 0, "short split mutation", "the gather one row late was not caught", m, 0);
     }
     if (longrun) {
         const Fix f = make(17, 16, 1, { { 49, 299999 } });
