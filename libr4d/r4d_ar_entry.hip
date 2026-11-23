@@ -2270,11 +2270,15 @@ unsigned int* r4d_8a8_split_ctr(RadStream s, const void* out);
  * rank's next launch on the instance): the reader is this op's second launch on the same stream, so the next launch on the
  * instance (a later collective, ordered behind it) cannot start before it ends; no reader of region B outside the op. */
 extern "C" int r4d_ds41_pcn_rd_ok(const RadArgs* a);
+extern "C" int r4d_ds41_pcn_rd_ok_w1k(const RadArgs* a);   /* tp8 loop W51c */
+extern "C" int r4d_rad_mhc_post_collapse_rmsnorm_w1k(const RadArgs* a, RadStream s);   /* tp8 loop W51c (lever BIW's op) */
 extern "C" int r4d_ds41_pcn_rd(const RadArgs* a, RadStream stream, const void* rb, const unsigned* par_word, long slot16,
                                const int* off5, int sh_max, int rank, int xw);
 extern "C" int r4d_rad_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream s);
 int r4d_mix_wv_get();
-static int ar_pcn_split(const RadArgs* a, RadStream s, const ArInst* in, int th) {
+/* tp8 loop W51c (DECODE round 79): w1k = ar_mhc_post_collapse_rmsnorm_w1k -- the pcn at 1024 threads a row for every M (the reader's
+ * partition and the pair's mhc_post_collapse_rmsnorm_w1k), whatever the thousands digit picks for the all-reduce. */
+static int ar_pcn_split(const RadArgs* a, RadStream s, const ArInst* in, int th, bool w1k = false) {
     const RadTensor* x = r4d_opt(a, AP_X);
     if (!x || !r4d_contig(x) || !r4d_aligned(x->data, 16)) return RAD_E_STRIDE;
     const long numel = (long)r4d_numel(x);
@@ -2290,7 +2294,7 @@ static int ar_pcn_split(const RadArgs* a, RadStream s, const ArInst* in, int th)
         int nb = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for_shard(words16 / in->world, in->nb_cap > 24 ? 24 : in->nb_cap);
         if (nb > in->max_blocks) nb = in->max_blocks;
         const long form = ar_xpush_form(numel), chain = ar_chain(a, numel);
-        if (th == 3 && !in->host && !chain && in->dtype == 0 && r4d_ds41_pcn_rd_ok(a)) {
+        if (th == 3 && !in->host && !chain && in->dtype == 0 && (w1k ? r4d_ds41_pcn_rd_ok_w1k(a) : r4d_ds41_pcn_rd_ok(a))) {
             long off[R4D_MAX_RANKS + 1];
             const long sh_max = r4d_ar_shard_table(words16, in->world, nullptr, off);
             int off5[5];
@@ -2308,7 +2312,7 @@ static int ar_pcn_split(const RadArgs* a, RadStream s, const ArInst* in, int th)
                              (long)x->shape[0]);
             const int rc = r4d_ds41_pcn_rd(a, s, (const void*)in->my_scratch,
                                            (const unsigned*)in->my_seq + R4D_AR_WIDE_MAX_BLOCKS, in->slot16, off5,
-                                           (int)sh_max, in->rank, 1);
+                                           (int)sh_max, in->rank, w1k ? 3 : 1);
             if (rc != RAD_OK) return rc;
             return early ? RAD_LINK_ENDED : RAD_OK;
         }
@@ -2328,11 +2332,12 @@ static int ar_pcn_split(const RadArgs* a, RadStream s, const ArInst* in, int th)
                                        in->rank, (long)(uintptr_t)s, nb, cfgv.nthreads, cfgv.drain, cfgv.acq, cfgv.pub,
                                        early, early ? in->gate_ctr : 0L));
     }
-    const int rc = r4d_rad_mhc_post_collapse_rmsnorm(a, s);
+    const int rc = w1k ? r4d_rad_mhc_post_collapse_rmsnorm_w1k(a, s) : r4d_rad_mhc_post_collapse_rmsnorm(a, s);
     if (rc != RAD_OK) return rc;
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
-extern "C" int r4d_rad_ar_mhc_pcn_4rank(const RadArgs* a, RadStream s) {
+/* The fused op's operand checks (r4d_rad_ar_mhc_pcn_4rank's, shared with its _w1k twin, tp8 loop W51c). */
+static int ar_mhc_pcn_front(const RadArgs* a) {
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
     if (!in) return RAD_E_STATE;
     if (in->world != 4) return RAD_E_SHAPE;
@@ -2359,6 +2364,27 @@ extern "C" int r4d_rad_ar_mhc_pcn_4rank(const RadArgs* a, RadStream s) {
     const long long hrow = r4d_row_pitch(h), orow = r4d_row_pitch(o), prow = r4d_row_pitch(po),
                     crow = r4d_row_pitch(cb), xrow = r4d_row_pitch(xc), yrow = r4d_row_pitch(y);
     if (hrow < 0 || orow < 0 || prow < 0 || crow < 0 || xrow < 0 || yrow < 0) return RAD_E_STRIDE;
+    return RAD_OK;
+}
+/* tp8 loop W51c (DECODE round 79): ar_mhc_post_collapse_rmsnorm_w1k -- the same op with mhc_post_collapse_rmsnorm_w1k's norm
+ * partition (1024 threads a row at every M: each row the bytes of its <= 32-row piece, lever BIW), for deepseek41's lever-BI decode
+ * segments of 33..64 rows (W51b's branch). Never the one-shot epilogue form (its own partition): thousands 3 = lever ARPN with the
+ * reader at 1024 threads, any other digit = the pair's kernels in this op (the plain op's all-reduce + the _w1k pcn, PCV by the
+ * digit as for every pcn). Exact as the pair: the same all-reduce, then the _w1k op's bytes. */
+extern "C" int r4d_rad_ar_mhc_pcn_4rank_w1k(const RadArgs* a, RadStream s) {
+    if (const int rc = ar_mhc_pcn_front(a); rc != RAD_OK) return rc;
+    const ArInst* in = (const ArInst*)a->instance;
+    return ar_pcn_split(a, s, in, r4d_mix_wv_get() / 1000 == 3 ? 3 : 2, true);
+}
+extern "C" int r4d_rad_ar_mhc_pcn_4rank(const RadArgs* a, RadStream s) {
+    if (const int rc = ar_mhc_pcn_front(a); rc != RAD_OK) return rc;
+    const ArInst* in = (const ArInst*)a->instance;
+    const RadTensor *x = r4d_opt(a, AP_X), *h = r4d_opt(a, AP_H), *po = r4d_opt(a, AP_POST),
+                    *cb = r4d_opt(a, AP_COMB), *o = r4d_opt(a, AP_OUT), *pre = r4d_opt(a, AP_PRE),
+                    *xc = r4d_opt(a, AP_XC), *w = r4d_opt(a, AP_W), *y = r4d_opt(a, AP_Y);
+    const long long M = x->shape[0], n = x->shape[1], hc = r4d_geti_or(a, "hc", 0);
+    const long long hrow = r4d_row_pitch(h), orow = r4d_row_pitch(o), prow = r4d_row_pitch(po),
+                    crow = r4d_row_pitch(cb), xrow = r4d_row_pitch(xc), yrow = r4d_row_pitch(y);
     /* lever ARPN: thousands 2 / 3 / 4 = the pair's kernels (or ARPN) in this op, never the one-shot epilogue form */
     if (const int th = r4d_mix_wv_get() / 1000; th >= 2) return ar_pcn_split(a, s, in, th);
     unsigned int* ctr = r4d_8a8_split_ctr(s, xc->data);
