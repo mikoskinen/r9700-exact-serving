@@ -6108,6 +6108,97 @@ TEST(the_depth_hold_sets_the_cap_from_its_rows_where_the_yield_would_choose_less
     CHECK_EQ(hold.dcap_n(), 164);
 }
 
+/* tp8 loop D89 (lever DLH): draft_dcap_n + 200 HOLDS the head depth at the deepest stop of the cycle's drafting sequences (at
+ * most the drafter's maximum) UNDER its N decode rows. Two sequences at 0.9 / 0.7 a position and step times that make depth 2 the
+ * yield's choice at two rows (30 / 31 / 60 / 70 / 80 ms at depths 1-5, class 2-3): 8 (today) chooses 2 there and counts every
+ * such cycle as one whose head depth cut the window under the deepest stop (both stops 5); 208 runs depth 5 from the first
+ * cycle, counted as held, none cut; a sequence's own stop still bounds its window (a third sequence at 0.3 a position stops at
+ * 1), and alone it holds the head depth at its stop, 1 -- not 5 (a block drafter's head runs step_depth() rows: no rows past the
+ * deepest stop). From 8 rows 208 = 8 (D7's choice, which comes down only past its hold); 308 = 108 there (the cap's hold at 3)
+ * and the deepest stop under 8 rows. dcap_n() reads back as set; the counts by head depth add up to the cycles. */
+TEST(the_low_hold_runs_the_maximum_head_depth_under_its_rows_where_the_yield_would_choose_less) {
+    DraftController a = adaptive_controller(5);
+    DraftAdapt u[9];
+    DraftAdapt* uf[9];
+    for (int i = 0; i < 8; ++i) { u[i] = estimate(a, 0.9, 0.7); uf[i] = &u[i]; }
+    u[8] = estimate(a, 0.3, 0.3);
+    uf[8] = &u[8];
+    CHECK_EQ(u[0].depth, 5);
+    CHECK_EQ(u[8].depth, 1);
+    const double ms[6] = { 0.0, 30.0, 31.0, 60.0, 70.0, 80.0 };
+    for (int d = 1; d <= 5; ++d)
+        for (int k = 0; k < 4; ++k) {
+            a.step_time(d, 2, ms[d]);
+            a.step_time(d, 8, ms[d]);
+        }
+    DraftController off = a, low = a, both = a;
+    low.set_dcap_n(208);
+    CHECK(low.dcap_low());
+    CHECK(!low.dcap_hold());
+    CHECK_EQ(low.dcap_n(), 208);
+    both.set_dcap(3);
+    both.set_dcap_n(308);
+    CHECK(both.dcap_low());
+    CHECK(both.dcap_hold());
+    CHECK_EQ(both.dcap_n(), 308);
+    CHECK(!off.dcap_low());
+    CHECK_EQ(off.dcap_n(), DraftController::kDcapN);
+    for (int t = 0; t < 20; ++t) {
+        CHECK_EQ(off.plan_step(uf, 2, 2), 2);
+        CHECK_EQ(low.plan_step(uf, 2, 2), 5);
+        CHECK_EQ(both.plan_step(uf, 2, 2), 5);
+    }
+    CHECK_EQ(off.lo_cycles(), (int64_t)20);
+    CHECK_EQ(off.lo_cut(), (int64_t)20);
+    CHECK_EQ(off.lo_held(), (int64_t)0);
+    CHECK_EQ(off.lo_at(2), (int64_t)20);
+    CHECK_EQ(low.lo_cycles(), (int64_t)20);
+    CHECK_EQ(low.lo_cut(), (int64_t)0);
+    CHECK_EQ(low.lo_held(), (int64_t)20);
+    CHECK_EQ(low.lo_at(5), (int64_t)20);   /* 21 after the mix cycle below */
+    CHECK_EQ(low.step_window(), 5);
+    for (int i = 0; i < 2; ++i) CHECK_EQ(low.window_for(u[i]), 5);
+    /* a sequence's own stop still bounds its window under the hold */
+    DraftAdapt* mix[2] = { &u[8], &u[0] };
+    CHECK_EQ(low.plan_step(mix, 2, 2), 5);
+    CHECK_EQ(low.window_for(u[8]), 1);
+    CHECK_EQ(low.window_for(u[0]), 5);
+    DraftAdapt* lone[1] = { &u[8] };
+    CHECK_EQ(low.plan_step(lone, 1, 1), 1);   /* D held at the one stop: 1, the head drafts no row nobody verifies */
+    CHECK_EQ(low.step_window(), 1);
+    CHECK_EQ(low.lo_at(1), (int64_t)1);
+    CHECK_EQ(low.lo_cut(), (int64_t)0);
+    /* From 8 rows: 208 = D7's choice (down to 2 only past its hold), 308 = the cap's hold (3 at once). */
+    int at2 = 0;
+    for (int t = 0; t < DraftController::kHold + 4; ++t) {
+        at2 += low.plan_step(uf, 8, 8) == 2 ? 1 : 0;
+        CHECK_EQ(both.plan_step(uf, 8, 8), 3);
+    }
+    CHECK(at2 > 0 && at2 < DraftController::kHold + 4);
+    CHECK_EQ(low.lo_cycles(), (int64_t)22);   /* rows >= 8 are not counted */
+    CHECK_EQ(both.dcap_held_cycles(), (int64_t)(DraftController::kHold + 4));
+    /* Under 8 rows again: the maximum at once. */
+    CHECK_EQ(low.plan_step(uf, 3, 3), 5);
+    CHECK_EQ(both.plan_step(uf, 3, 3), 5);
+    int64_t sum = 0;
+    for (int d = 0; d < DraftController::kLoAt; ++d) sum += low.lo_at(d);
+    CHECK_EQ(sum, low.lo_cycles());
+    /* Back to 8: D7 decides under 8 rows again (from 5: down to 2 only past its hold). */
+    low.set_dcap_n(8);
+    CHECK(!low.dcap_low());
+    CHECK_EQ(low.dcap_n(), 8);
+    int at2b = 0;
+    for (int t = 0; t < DraftController::kHold + 4; ++t) at2b += low.plan_step(uf, 2, 2) == 2 ? 1 : 0;
+    CHECK(at2b > 0 && at2b < DraftController::kHold + 4);
+    low.set_dcap_n(364);
+    CHECK(low.dcap_low());
+    CHECK(low.dcap_hold());
+    CHECK_EQ(low.dcap_n(), 364);
+    low.set_dcap_n(264);
+    CHECK_EQ(low.dcap_n(), 264);
+    CHECK(!low.dcap_hold());
+}
+
 /* DCA, a drafting depth's cost key by age (draft_cost_age; lq141 c16w): eight sequences (0.8 a position) at 8 rows under
  * draft_dcap 3. Depth 3 was measured at 90 ms (a slower drafter), then the controller sat at depth 2 (58 ms) and 400
  * decode steps ran elsewhere (16 rows): with the age off depth 2 stays for good (its key is the only one that moves);

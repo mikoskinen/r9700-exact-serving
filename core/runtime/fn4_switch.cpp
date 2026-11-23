@@ -1633,15 +1633,17 @@ static bool check_here(const std::string& name, int v, std::string* err) {
             if (err) *err = "draft_dcap takes 0 (off) .. 64 (the most head depth from draft_dcap_n decode rows)";
             return false;
         }
-        if (i == kDraftDcapN && !((v >= 1 && v <= 64) || (v >= 101 && v <= 164))) {
+        const int b = i == kDraftDcapN && v > 200 ? v - 200 : v;   /* tp8 loop D89: + 200 = lever DLH */
+        if (i == kDraftDcapN && !((b >= 1 && b <= 64) || (b >= 101 && b <= 164))) {
             if (err) *err = "draft_dcap_n takes 1 .. 64 (decode rows from which draft_dcap caps the head depth) or 101 .. 164 "
-                            "(from n - 100 rows the depth is HELD at draft_dcap, tp8 loop D20)";
+                            "(from n - 100 rows the depth is HELD at draft_dcap, tp8 loop D20), each + 200 (201 .. 264 / 301 .. 364: "
+                            "also UNDER those rows the head depth is held at the deepest stop, lever DLH, tp8 loop D89)";
             return false;
         }
         const int cap = s.draft_capable.load(std::memory_order_acquire);
-        if (i == kDraftDcap && v > 0 && cap != 1) {
+        if (((i == kDraftDcap && v > 0) || (i == kDraftDcapN && v > 200)) && cap != 1) {
             if (err)
-                *err = std::string("draft_dcap=") + std::to_string(v) + " refused: " +
+                *err = std::string(i == kDraftDcap ? "draft_dcap=" : "draft_dcap_n=") + std::to_string(v) + " refused: " +
                        (cap < 0 ? "no scheduler has registered a drafter"
                                 : "this deployment's drafter cannot run the adaptive window");
             return false;
