@@ -1799,7 +1799,9 @@ TEST(p59_a_long_prompt_beside_decode_rows_names_its_mixed_steps_and_serves_one_p
  * (a lone prompt, two decoders, a 700-token prompt beside them) and a prefix hit on the long prompt's head with a cold rest, at BEST's
  * lane shape (4 lanes, BG lanes 2, follower segments, READY_FIRST) at the wrap-around cut W(1,3) with the KV copy checked (env 2), at
  * 3 lanes BG 1 W(0,2) (env 1), and at 4 lanes BG 2 W(0,2) with the switch POSTed 1 before the load: every request = one process's
- * tokens, the long prompt's lanes line names the lever's pieces (>= 1), the leader's run-end line counts them, KV copies byte-equal. */
+ * tokens, the long prompt's lanes line names the lever's pieces (>= 1), the leader's run-end line counts them, KV copies byte-equal.
+ * PREFILL round 81 (DECODE round 85's note 'p59b 5 / 6 alone: load-dependent coverage checks, tokens always 0 differ'): the long prompt
+ * goes in once the two decoders DECODE (as p59_a since round 80), so its chunks meet a decoding home lane and LBG has pieces to lend. */
 TEST(p59b_long_bg_lends_a_long_prompts_chunks_under_load_to_idle_bg_lanes_and_serves_one_process_tokens) {
     REQUIRE(world().ok);
     const std::vector<int32_t> d1 = prompt_ids(5911, 40), d2 = prompt_ids(5912, 52), lp = prompt_ids(5913, 700),
@@ -1812,9 +1814,12 @@ TEST(p59b_long_bg_lends_a_long_prompts_chunks_under_load_to_idle_bg_lanes_and_se
     auto load = [&](int port) {
         std::vector<std::vector<int32_t>> out(5);
         out[3] = complete(port, lone, 8);
+        const double dec0 = metric(get(port, "/metrics"), "radiance:decode_tokens_total");
         auto f1 = std::async(std::launch::async, [&] { return complete(port, d1, 400); });
         auto f2 = std::async(std::launch::async, [&] { return complete(port, d2, 400); });
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        for (int k = 0; k < 200 && metric(get(port, "/metrics"), "radiance:decode_tokens_total") < dec0 + 4; ++k)
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));   /* PREFILL round 81: as p59_a (round 80) */
         out[2] = complete(port, lp, 24);
         out[4] = complete(port, hit, 24);
         out[0] = f1.get();
