@@ -350,6 +350,7 @@ struct Layer {
      * attention_output_a groups as one (oa_pair); 0 where not declared. */
     rad_op qkv_pair = 0, oa_pair = 0;
     rad_op mix_a = 0, col_a = 0, norm_a = 0;
+    rad_op mix_a_fin = 0;   /* lever MXA (mxa_env): the DSpark stage's mix_a in libr4d's one-launch FIN form; 0 where not declared */
     rad_op q_a = 0, q_an = 0, q_b = 0, q_rope = 0;
     rad_op kv_g = 0, kv_n = 0, kv_rope = 0, kv_q = 0, kv_st = 0;
     rad_op c_gemm = 0, c_work = 0, c_pool = 0, c_norm = 0, c_tab = 0;
@@ -2416,9 +2417,13 @@ static int dmr_raw() {   /* the switch's value: level (v & 7) + lever DPR's bit 
         const int dwz = wz && wz[0] == '1' && !wz[1] ? 262144 : 0;
         if (wz && *wz && !dwz && std::strcmp(wz, "0"))
             fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_W1P=%s is not 0 / 1: lever W1P not declared\n", wz);
+        const char* mz = std::getenv("RADIANCE_DS41_DSPARK_MXA");   /* lever MXA (round 149): 1 = on at start, 0 = declared, off */
+        const int dmz = mz && mz[0] == '1' && !mz[1] ? 8192 : 0;
+        if (mz && *mz && !dmz && std::strcmp(mz, "0"))
+            fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_MXA=%s is not 0 / 1: lever MXA not declared\n", mz);
         int unread = -1;
         g_sw_dmr.compare_exchange_strong(unread, (e && e[0] >= '1' && e[0] <= '7' && !e[1] ? e[0] - '0' : 0) | dp | dq | dr | dk |
-                                                     dg | dz | dgz | dfz | dkz | dlz | doz | dcz | dwz);
+                                                     dg | dz | dgz | dfz | dkz | dlz | doz | dcz | dwz | dmz);
         v = g_sw_dmr.load(std::memory_order_relaxed);
     }
     return v;
@@ -2606,6 +2611,28 @@ static int w1p_env() {
     return wm && wm[0] == '1' && !wm[1] ? 1 : -2;
 }
 static bool w1p_now() { return (dmr_raw() & 262144) != 0; }
+/* Lever MXA (DRAFTER track 23.11.2026 round 149; dspark_mhr + 8192, start env RADIANCE_DS41_DSPARK_MXA=1 declares it and sets the
+ * bit, =0 declares it off; unset declares nothing): each DSpark stage's ATTENTION mix (mhc_mix over the stage's streams; its pre_a /
+ * post / comb are read first by post_a / pcn_f after the attention's all-reduce) issued RIGHT BEHIND that all-reduce, in libr4d's
+ * one-launch FIN form (mhc_mix param fin 1: the last workgroup of each row group runs mix_finish_kernel's row over the same partials
+ * in the same chunk order -- the finish kernel's bits), instead of DML's place (dspark_mhr >= 4: the split unordered beside o_a, its
+ * finish ordered, o_b unordered behind the finish). Why: o_b's issue waits for the whole split and the finish's barrier (lq291
+ * card-0 stamps: the split ends 2.7 / 5.7 / 7.0 us after o_a at 20 / 40 / 48 rows, then the finish's dispatch), and A8D's 8-bit
+ * o_a would leave the split ~15-20 us alone on that path; behind the all-reduce (a two-shot that mostly waits on the wire) the one
+ * launch runs unordered and pcn_f's barrier covers it (r149, kit/mes/ckn2.cpp on one card: o_a + o_b windows -7.0 / -11.3 / -14.1
+ * us a stage at 20 / 40 / 48 rows, the all-reduce window + 0.2..0.4). The same kernels' bits on the same operands (nothing between
+ * o_a and pcn_f reads pre_a / post / comb or writes the streams; mix_f, which writes post / comb too, stays after pcn_f): rule A.
+ * Needs DML (dspark_mhr >= 4), the attention all-reduce (world > 1) and <= 48 rows (libr4d's FIN bound, kMixFinRows); elsewhere
+ * DML's place. */
+static int mxa_env() {
+    const char* q = std::getenv("RADIANCE_DS41_DSPARK_MXA");
+    if (!q || !*q) return 0;
+    return !std::strcmp(q, "0") || !std::strcmp(q, "1") ? 1 : -1;
+}
+static bool mxa_now() { return (dmr_raw() & 8192) != 0; }
+static std::atomic<long long> g_mxa_passes{0};   /* the first-pass line */
+static std::atomic<int> g_mxa_noted{0};          /* the declare line */
+constexpr int64_t kMxaRows = 48;                 /* libr4d's kMixFinRows */
 static std::atomic<long long> g_w1p_passes{0};   /* the first-pass line */
 static std::atomic<long long> g_cwk_passes{0};   /* the first-pass line */
 static std::atomic<int> g_dsp_sl2{0};   /* lever SL2: the LAST stage's shexp_lane word (g_dsp_sdf's value + kMoeLateBit; set at each query pass) */
@@ -3561,7 +3588,7 @@ extern "C" int rad_fn4_accepts(const char* name, int value) {
         return value == 0 || (value == 1 && g_sw_walk_ok.load(std::memory_order_relaxed)) ||
                (value == 2 && g_sw_walk2_ok.load(std::memory_order_relaxed)) ||
                (value == 3 && g_sw_walk_ok.load(std::memory_order_relaxed) && g_sw_walk3_ok.load(std::memory_order_relaxed)) ? 1 : -1;
-    if (!std::strcmp(name, "dspark_mhr")) return value >= 0 && value <= 524287 && !(value & 57344) ? 1 : -1;   /* lever DMR (2: + fold c; 3: + pcn; 4: + DML; 5: + DOF; 6: + SDD; 7: + EMA; + 8: lever DPR; + 16: lever DPH; + 32: lever DQR; + 64: lever DKP; + 128: lever EMG; + 256: lever PFX; + 512: lever GSE; + 1024: lever DSF on GSE; + 2048: lever A8K; + 4096: lever SL2; + 65536: lever PWO; + 131072: lever CWK; + 262144: lever W1P; 8192 / 16384 / 32768 unused here) */
+    if (!std::strcmp(name, "dspark_mhr")) return value >= 0 && value <= 524287 && !(value & 49152) ? 1 : -1;   /* lever DMR (2: + fold c; 3: + pcn; 4: + DML; 5: + DOF; 6: + SDD; 7: + EMA; + 8: lever DPR; + 16: lever DPH; + 32: lever DQR; + 64: lever DKP; + 128: lever EMG; + 256: lever PFX; + 512: lever GSE; + 1024: lever DSF on GSE; + 2048: lever A8K; + 4096: lever SL2; + 65536: lever PWO; + 131072: lever CWK; + 262144: lever W1P; + 8192: lever MXA; 16384 / 32768 unused here) */
     if (!std::strcmp(name, "dspark_hs"))   /* lever DHS: refused at 1 only where a rank tried its declare and failed; a node
                                               * that never declared it (the pipeline's follower: no drafter) takes the value and
                                               * issues as before (rad_fn4_value reports what the issue reads: hs_now) */
@@ -5881,6 +5908,19 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
     const std::vector<RadParam> hcp = { RAD_RANGE("M", 1, Q), RAD_INT("n", D), RAD_INT("hc", c.hc),
                                         RAD_STR("dtype", "bf16") };
     L.mix_a = op(b, "mhc_mix", mixp, { L.hc_a_fn, L.hc_a_scale, L.hc_a_base }, { d.h0 }, { d.pre_a, d.post, d.comb });
+    if (mxa_env() == 1 && !m.zero) {   /* lever MXA (mxa_env's comment): the same op at <= kMxaRows rows with fin 1 */
+        std::vector<RadParam> mixpf = mixp;
+        mixpf[0] = RAD_RANGE("M", 1, std::min<int64_t>(Q, kMxaRows));
+        mixpf.push_back(RAD_INT("fin", 1));
+        L.mix_a_fin = fused(b, "mhc_mix", mixpf, { L.hc_a_fn, L.hc_a_scale, L.hc_a_base }, { d.h0 }, { d.pre_a, d.post, d.comb });
+        if (m.g.rank == 0 && g_mxa_noted.fetch_add(1, std::memory_order_relaxed) == 0)
+            fprintf(stderr, "radiance: deepseek41: DSpark lever MXA (RADIANCE_DS41_DSPARK_MXA=%s, dspark_mhr + 8192, %s at start) %s"
+                            "(the stage's attention mix behind its all-reduce in the FIN form, <= %lld rows)\n",
+                    std::getenv("RADIANCE_DS41_DSPARK_MXA"), mxa_now() ? "on" : "off",
+                    L.mix_a_fin ? "declared " : "NOT declared: no library serves mhc_mix with fin 1 ", (long long)kMxaRows);
+    } else if (mxa_env() < 0 && m.g.rank == 0 && g_mxa_noted.fetch_add(1, std::memory_order_relaxed) == 0) {
+        fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_MXA is not 0 / 1: lever MXA not declared\n");
+    }
     L.col_a = op(b, "mhc_collapse", hcp, {}, { d.h0, d.pre_f }, { d.x });
     if (m.zero) {
         L.attn_fill = op(b, "fill", { RAD_RANGE("M", 1, Q), RAD_INT("n", D), RAD_STR("dtype", "bf16"),
@@ -9983,6 +10023,7 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
             RAD_ISSUE_N(x, L.mix_a, Tq, brows(hA, Tq), RAD_W(L.hc_a_fn), RAD_W(L.hc_a_scale), RAD_W(L.hc_a_base),
                         brows(d.pre_a, Tq), brows(d.post, Tq), brows(d.comb, Tq));
         };
+        bool mxa = false;   /* lever MXA: this stage's attention mix behind its all-reduce (decided where DML would place it) */
         if (!dmr) mix_a();
         const bool kvfold = dmrv >= 2 && L.kv_fs;   /* lever DMR 2: the window key as the trunk's fold c */
         const bool pc8 = pa && d.a8d && L.pcn_a8;   /* lever A8D fold (c): pcn_a writes the stage input's pair too */
@@ -10117,7 +10158,8 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
                 for (int j = 0; j < m.gr; ++j)
                     lin_issue(x, m, L.o_a[(size_t)j], Tq, bcol(ob, j * gd, gd, Tq), L.wo_a[(size_t)j],
                               bcol(d.oa, j * c.o_rank, c.o_rank, Tq));
-            if (dml) mix_a();   /* lever DML: beside o_a, o_b unordered behind its finish (step()'s `late`) */
+            mxa = dml && L.mix_a_fin && L.ar_attn && Tq <= kMxaRows && mxa_now();
+            if (dml && !mxa) mix_a();   /* lever DML: beside o_a, o_b unordered behind its finish (step()'s `late`) */
             if (a8) {
                 const int64_t G = RAD_FP8_BLOCK, ok = m.gr * c.o_rank;
                 a8_gemm_issue(x, m, L.o_b, Tq, { d.a8bq, ok, 0, ok }, { d.a8bs, ok / G, 0, ok / G }, L.wo_b, { d.attn_out, D, 0, D });
@@ -10141,6 +10183,13 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
                         (long long)S, (long long)blk, wsp_kind == 1 ? "a DHD cut walk" : "the block's walk", wsp_l1 ? 1 : 0);
         }
         if (L.ar_attn) RAD_ISSUE_N(x, L.ar_attn, Tq * D, brows(d.attn_out, Tq), RAD_NONE);
+        if (mxa) {   /* lever MXA (mxa_env's comment): one launch, unordered behind the all-reduce; pcn_f / post_a after it */
+            RAD_ISSUE_N(x, L.mix_a_fin, Tq, brows(hA, Tq), RAD_W(L.hc_a_fn), RAD_W(L.hc_a_scale), RAD_W(L.hc_a_base),
+                        brows(d.pre_a, Tq), brows(d.post, Tq), brows(d.comb, Tq));
+            if (g.rank == 0 && g_mxa_passes.fetch_add(1, std::memory_order_relaxed) == 0)
+                fprintf(stderr, "radiance: deepseek41: DSpark lever MXA: first query pass issued with the attention mix behind the "
+                                "all-reduce (%lld rows; counted at issue: a recorded pass once)\n", (long long)Tq);
+        }
         const bool pf = dmr3 && L.pcn_f;
         if (pf)   /* post_a, col_f and norm_f in one (the trunk's pcn_f) */
             RAD_ISSUE_N(x, L.pcn_f, Tq, brows(d.attn_out, Tq), brows(hA, Tq), brows(d.post, Tq), brows(d.comb, Tq),

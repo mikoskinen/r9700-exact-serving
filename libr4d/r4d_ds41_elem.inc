@@ -56,7 +56,7 @@ static const RadConstraint cDs41QuantFp4[] = {
 
 static const RadParamSpec pDs41MhcMix[] = { P_INT("M"),          P_INT("n"),   P_INT("hc"),
                                             P_INT("iterations"), P_F64("eps"), P_F64("hc_eps"),
-                                            P_STR("dtype") };
+                                            P_STR("dtype"), P_INTO("fin") };   /* fin: lever MXA (mhc_mix_body) */
 static const RadOperandSpec oDs41MhcMix[] = {
     { "h", RAD_OPD_IN, 0 },      { "fn", RAD_OPD_WEIGHT, 0 }, { "scale", RAD_OPD_WEIGHT, 0 },
     { "base", RAD_OPD_WEIGHT, 0 }, { "pre", RAD_OPD_OUT, 0 }, { "post", RAD_OPD_OUT, 0 },

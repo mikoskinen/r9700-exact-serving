@@ -1270,7 +1270,7 @@ unsigned* ds_mix_ctr(RadStream s, const void* out) { return r4d_8a8_split_ctr(s,
 
 template <int HC>
 int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const MixOut& o, long rows,
-             void* scratch, int64_t scratch_bytes) {
+             void* scratch, int64_t scratch_bytes, bool fin_call = false) {
     constexpr int MIX = HC * (HC + 2);
     const long chunks = mix_chunks(o.width);
     const int64_t need = (int64_t)rows * chunks * (MIX + 1) * (int64_t)sizeof(float);
@@ -1287,7 +1287,9 @@ int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const Mi
         const long groups = (rows + RSel - 1) / RSel, gy = grid_rows(groups);
         /* lever FUSE-M: ds41_mix_fin 1 takes FIN at decode heights (rows <= kMixFinRows) where mix_wv's wide form is not
          * asked for */
-        const bool fin_sw = !ds_mix_fuse_on() && rows <= kMixFinRows && mix_fin_now() > 0 &&
+        /* lever MXA (DRAFTER track round 149): a call with param fin 1 takes the same FIN form at those heights whatever
+         * ds41_mix_fin says (the DSpark stage's attention mix issued unordered behind its all-reduce, one launch) */
+        const bool fin_sw = !ds_mix_fuse_on() && rows <= kMixFinRows && (mix_fin_now() > 0 || fin_call) &&
                             !(HC == 4 && rows <= 8 && mix_wv_now() % 1000 != 0);
         unsigned* const ctr = (ds_mix_fuse_on() || fin_sw) && gy <= (long)kDsMixCtr ? ds_mix_ctr(stream, o.pre) : nullptr;
 #define MIX_SPLIT(RS, TS)                                                                          \
@@ -1414,14 +1416,19 @@ int mhc_mix_body(const RadArgs* a, RadStream stream) {
     o.iters = (int)iters;
     o.eps = eps;
     o.heps = heps;
+    /* lever MXA: param fin 1 = the one-launch FIN form where mix_emit can take it (<= kMixFinRows rows, scratch, a counter
+     * block); 0 / absent = the switch's choice, as before */
+    const long fin_p = (long)r4d_geti_or(a, "fin", 0);
+    if (fin_p < 0 || fin_p > 1) return R4D_NO(RAD_E_SHAPE);
+    const bool fc = fin_p == 1;
     switch (hc) {
-        case 2: return mix_emit<2>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes);
-        case 3: return mix_emit<3>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes);
-        case 4: return mix_emit<4>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes);
-        case 5: return mix_emit<5>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes);
-        case 6: return mix_emit<6>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes);
-        case 7: return mix_emit<7>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes);
-        case 8: return mix_emit<8>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes);
+        case 2: return mix_emit<2>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes, fc);
+        case 3: return mix_emit<3>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes, fc);
+        case 4: return mix_emit<4>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes, fc);
+        case 5: return mix_emit<5>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes, fc);
+        case 6: return mix_emit<6>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes, fc);
+        case 7: return mix_emit<7>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes, fc);
+        case 8: return mix_emit<8>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes, fc);
         default: return R4D_NO(RAD_E_SHAPE);
     }
 }
