@@ -324,4 +324,42 @@ TEST(tracker_counts_the_load_gate) {
     CHECK_EQ(after(j, "rows_gated"), std::string("2"));
 }
 
+/* Lever VLH (DRAFTER round 126): a load-split value 1000 x N + V -- the budget V from N decoded sequences, the reference
+ * gate 1 below; any other value is itself; the tracker counts the split cycles and their budget side. */
+TEST(load_split_values_and_counts) {
+    CHECK(dconf::split_ok(12320));
+    CHECK(dconf::split_ok(2300));
+    CHECK(dconf::split_ok(64399));
+    CHECK(!dconf::split_ok(1320));    /* N 1: no split below one sequence */
+    CHECK(!dconf::split_ok(65320));   /* N > 64 */
+    CHECK(!dconf::split_ok(12400));   /* V outside 300..399 */
+    CHECK(!dconf::split_ok(12299));
+    CHECK(!dconf::split_ok(320));
+    CHECK(!dconf::split_ok(1));
+    bool hi = true;
+    CHECK_EQ(dconf::effective(12320, 16, &hi), 320);
+    CHECK(hi);
+    CHECK_EQ(dconf::effective(12320, 12, &hi), 320);
+    CHECK(hi);
+    CHECK_EQ(dconf::effective(12320, 11, &hi), 1);
+    CHECK(!hi);
+    CHECK_EQ(dconf::effective(12320, 1, &hi), 1);
+    CHECK(!hi);
+    CHECK_EQ(dconf::effective(320, 16, &hi), 320);
+    CHECK(!hi);
+    CHECK_EQ(dconf::effective(2, 1, &hi), 2);
+    CHECK(!hi);
+    CHECK_EQ(dconf::effective(0, 16, nullptr), 0);
+    CHECK_EQ(dconf::policy_of(dconf::effective(12325, 13, nullptr)).budget10, 25);
+    CHECK_EQ(dconf::policy_of(dconf::effective(12325, 3, nullptr)).mode, 1);
+    CHECK_EQ(dconf::policy_of(12320).mode, 0);   /* never read raw: the engine resolves it first */
+    dconf::Tracker t;
+    t.load_split(false, false);
+    t.load_split(true, false);
+    t.load_split(true, true);
+    const std::string j = t.json();
+    CHECK_EQ(after(j, "split_cycles"), std::string("2"));
+    CHECK_EQ(after(j, "split_hi"), std::string("1"));
+}
+
 RAD_TEST_MAIN()

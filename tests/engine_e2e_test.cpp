@@ -2483,6 +2483,40 @@ TEST(the_confidence_gate_cuts_a_block_heads_chain_and_keeps_the_plain_text) {
             (long long)r1.value("rows_bounded", (int64_t)0), (long long)r2.value("rows_bounded", (int64_t)0),
             (long long)r1.value("rows_gated", (int64_t)0), (long long)r2.value("rows_gated", (int64_t)0));
     CHECK(r2.value("rows_gated", (int64_t)0) > r1.value("rows_gated", (int64_t)0));
+    /* lever VLH (DRAFTER round 126): the load split 4320 -- one sequence runs the reference gate under dspark_conf_rows 1,
+     * four in flight the budget 2.0 (VLV form 2) from 4 decoded sequences; the plain text either way, split_hi grows */
+    (void)post(s.port, "/admin/fn4", json{ { "dspark_conf", 4320 }, { "draft_adaptive", -1 } }, &st);
+    CHECK_EQ(st, 200);
+    same("dspark_conf 4320 (load split), one sequence");
+    same("dspark_conf 4320 (load split), one sequence again");   /* the first may have started under the earlier value */
+    CHECK_EQ(fn4get()["switches"].value("dspark_conf", -9), 4320);
+    const json h1 = stats()["draft_conf"]["conf"];
+    CHECK(h1.value("split_cycles", (int64_t)0) > 0);
+    {
+        Call calls[4];
+        for (int i = 0; i < 4; ++i)
+            REQUIRE(calls[i].send(s.port, "POST", "/completion", completion(prompts[(size_t)i], 40).dump()));
+        for (int i = 0; i < 4; ++i) {
+            std::string body;
+            CHECK_EQ(calls[i].read(&body), 200);
+            const std::vector<int32_t> t = tokens_of(json::parse(body, nullptr, false));
+            if (t != plain[(size_t)i])
+                fprintf(stderr, "    load split 4320, four in flight, prompt %d\n    plain %s\n    split %s\n", i,
+                        show(plain[(size_t)i]).c_str(), show(t).c_str());
+            CHECK(t == plain[(size_t)i]);
+        }
+    }
+    const json h2 = stats()["draft_conf"]["conf"];
+    fprintf(stderr, "    load split: cycles %lld -> %lld, budget side %lld -> %lld, cuts %lld -> %lld\n",
+            (long long)h1.value("split_cycles", (int64_t)0), (long long)h2.value("split_cycles", (int64_t)0),
+            (long long)h1.value("split_hi", (int64_t)0), (long long)h2.value("split_hi", (int64_t)0),
+            (long long)h1.value("cuts", (int64_t)0), (long long)h2.value("cuts", (int64_t)0));
+    CHECK(h2.value("split_hi", (int64_t)0) > h1.value("split_hi", (int64_t)0));
+    CHECK(h2.value("cuts", (int64_t)0) > h1.value("cuts", (int64_t)0));
+    for (const int bad : { 1320, 65320, 4400, 4299 }) {
+        (void)post(s.port, "/admin/fn4", json{ { "dspark_conf", bad } }, &st);
+        CHECK_EQ(st, 400);
+    }
     (void)post(s.port, "/admin/fn4", json{ { "dspark_conf_rows", 65 } }, &st);
     CHECK_EQ(st, 400);
     (void)post(s.port, "/admin/fn4", json{ { "dspark_conf", 0 }, { "dspark_conf_rows", 0 } }, &st);
