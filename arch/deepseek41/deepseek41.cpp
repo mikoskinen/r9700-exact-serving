@@ -534,6 +534,10 @@ struct Dsp {
     ActFP8 act{};
     MoeFP8::Wire mw{};
     rad_weight fc = 0, main_norm = 0, norm = 0, mk1 = 0, mk2 = 0;
+    /* lever W8S (DRAFTER track round 112; RADIANCE_DS41_WALK_W8=0 / 1 declares): markov_w2's int8 twin ('dspark.markov_w2.weight#pf',
+     * a weight sidecar's rtn i8 codes [vocab, 256] + one bf16 scale a row [vocab, 1]) -- the W1 walk's steps are then
+     * dspark_walk_step_w8 with these as weights 7 / 8 (libr4d reads them while its W8S switch is on); 0: not declared */
+    rad_weight mk2q = 0, mk2s = 0;
     rad_op c_tab = 0, c_fc = 0, c_norm = 0, sizing = 0;
     /* lever FCS (RADIANCE_DS41_DSPARK_FCS; fn4 ds41_e2 bit 1): main_proj as this rank's column part (rows [rank P, (rank + 1) P)
      * of the replicated fc, an operand view) into `cpart` + the row-interleaved all_gather into `c`, at <= fc_rows rows */
@@ -2667,6 +2671,22 @@ static bool wsp_env() {
 }
 static std::atomic<int> g_sw_walk3_ok{0};
 static std::atomic<long long> g_wsp_passes{0};   /* the first-pass line */
+/* Lever W8S (DRAFTER track round 112): the W1 walk's succ (markov_w2, [vocab, 256] bf16: a TP4 rank's 16.5-MB shard read at every
+ * step) as int8 codes + one bf16 scale a row, from a weight sidecar's twin 'dspark.markov_w2.weight#pf' (the quantiser chooses the
+ * numbers: drafter/kit/w8s/w8s-succ.recipe). RADIANCE_DS41_WALK_W8=0 or 1 at the first declare declares the twin and issues the
+ * walk's form-0 steps as dspark_walk_step_w8 (libr4d) with the codes / scales as weights 7 / 8; libr4d reads them while its W8S
+ * switch is on (=1 at load, or fn4 drafter_bf + 100 in process), else the bf16 succ as before (dspark_walk_w8_kernel: the same 16
+ * WMMAs in the same K order on the codes widened exactly to bf16, score = logits + scale[v] * C: rule B for the proposals only,
+ * the trunk verifies). Unset declares nothing (the published program); W1b's form-1 steps and WSP's parts keep the bf16 succ. */
+static int w8s_env() {
+    const char* q = std::getenv("RADIANCE_DS41_WALK_W8");
+    if (!q || !*q) return -1;
+    return !std::strcmp(q, "0") ? 0 : !std::strcmp(q, "1") ? 1 : -2;
+}
+static const char* walk_op_name(const Dsp& d) { return d.mk2q ? "dspark_walk_step_w8" : "dspark_walk_step"; }
+static std::vector<rad_weight> walk_op_w(const Dsp& d) {
+    return d.mk2q ? std::vector<rad_weight>{ d.mk1, d.mk2, d.mk2q, d.mk2s } : std::vector<rad_weight>{ d.mk1, d.mk2 };
+}
 static void walk_read_env() {
     int unread = -2;
     const char* e = std::getenv("RADIANCE_DS41_DSPARK_WALK");
@@ -6125,14 +6145,16 @@ static rad_op wsp_part(RadBuilder* b, Model& m, const Geom& g, int pt, int64_t s
 static std::vector<rad_op> w1p_steps(RadBuilder* b, Model& m, const Geom& g, int64_t steps, int64_t astr) {
     auto& d = m.dsp;
     std::vector<rad_op> v;
-    if (w1p_env() <= 0 || g.world != 4 || !d.wfill || !rad_op_declared(b, "dspark_walk_step_ag")) return v;
+    /* lever W8S (round 145): dspark_walk_step_ag_w8 with the twin as weights 8 / 9 where the twin is declared */
+    const char* agop = d.mk2q ? "dspark_walk_step_ag_w8" : "dspark_walk_step_ag";
+    if (w1p_env() <= 0 || g.world != 4 || !d.wfill || !rad_op_declared(b, agop)) return v;
     for (int64_t l = 0; l < steps; ++l) {
-        const rad_op w = op(b, "dspark_walk_step_ag",
+        const rad_op w = op(b, agop,
                             { RAD_RANGE("M", 1, d.wseqs), RAD_INT("step", l), RAD_INT("steps", steps), RAD_INT("rank", d.rank),
                               RAD_INT("n_vocab", m.c.n_vocab), RAD_INT("N", g.n_vocab), RAD_INT("vocab_off", g.vocab_off),
                               RAD_INT("world", g.world), RAD_INT("anchor_stride", astr), RAD_STR("dtype", "f32"),
                               RAD_INT("world_size", g.world), RAD_INT("numel", ds41walk::gather_numel(d.wseqs)) },
-                            { d.mk1, d.mk2 }, { d.logits, d.wgath, d.wkeys }, { d.wkeys, d.tokens, d.wgath });
+                            walk_op_w(d), { d.logits, d.wgath, d.wkeys }, { d.wkeys, d.tokens, d.wgath });
         if (!w || !rad_op_resolved(b, w)) return {};
         v.push_back(w);
     }
@@ -6321,6 +6343,54 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     d.mk1 = wt(b, nm.f("dspark.markov_w1.weight"), RAD_BF16, { c.n_vocab, d.rank }, grp_model(), RAD_ACCESS_VOCAB);
     d.mk2 = wt(b, nm.f("dspark.markov_w2.weight"), RAD_BF16, { c.n_vocab, d.rank }, grp_model(), RAD_ACCESS_VOCAB);
     if (!d.norm || !d.mk1 || !d.mk2) return RAD_E_INVAL;
+    /* lever W8S (round 112): markov_w2's int8 twin, replicated as markov_w2 is (a rank reads its shard's rows) */
+    d.mk2q = d.mk2s = 0;
+    if (const int w8e = w8s_env(); w8e != -1) {
+        const std::string tn = std::string(nm.f("dspark.markov_w2.weight")) + kTwinSfx;
+        RadEncoding te{};
+        const RadEncPlane* cp = nullptr;
+        const RadEncPlane* sp = nullptr;
+        const char* why = nullptr;
+        if (w8e < 0) why = "RADIANCE_DS41_WALK_W8 is not 0 or 1";
+        else if (g_sw_walk_env.load(std::memory_order_relaxed) < 0) why = "the W1 walk is not asked (RADIANCE_DS41_DSPARK_WALK)";
+        else if (g.world < 2) why = "one rank: the walk is dflash_markov_greedy_f32";
+        else if (d.rank != 256) why = "the walk's rank is not 256 (the WMMA form's)";
+        else if (!rad_op_declared(b, "dspark_walk_step_w8")) why = "no loaded kernel plugin has the op dspark_walk_step_w8";
+        else if (!weight_enc(b, tn.c_str(), &te)) why = "no weight sidecar holds 'dspark.markov_w2.weight#pf'";
+        else if (te.n_planes != 2 || te.transform[0] || !(cp = rad_enc_plane(&te, "codes")) || cp->dtype != RAD_I8 ||
+                 !(sp = rad_enc_plane(&te, "scale")) || sp->dtype != RAD_BF16 || sp->block[0] != 1 || sp->block[1] != d.rank)
+            why = "the twin is not int8 codes + one bf16 scale a 256-wide row (i8 * bf16 [1 x 256])";
+        else {
+            const char* tname = m.nm.ckpt("%s", tn.c_str());   /* scoped already: no second prefix (lever A8K's form) */
+            if (map_copy(b, tname, ckpt_name(tname)) != RAD_OK) {
+                why = "the twin's name was refused";
+            } else {
+                d.mk2q = decl_view(b, tname, nullptr, "codes", RAD_I8, { c.n_vocab, d.rank }, RAD_ACCESS_VOCAB, RAD_SHARD_NONE,
+                                   grp_model());
+                d.mk2s = decl_view(b, m.nm.f("%s.scale", tname), tname, "scale", RAD_BF16, { c.n_vocab, 1 }, RAD_ACCESS_VOCAB,
+                                   RAD_SHARD_NONE, grp_model());
+                if (!d.mk2q || !d.mk2s) {
+                    d.mk2q = d.mk2s = 0;
+                    why = "the twin's codes / scale views were refused";
+                }
+            }
+        }
+        rad_note(b, why ? "DSpark lever W8S (RADIANCE_DS41_WALK_W8) NOT declared: %s"
+                        : "DSpark lever W8S: the W1 walk's steps as dspark_walk_step_w8 on markov_w2's int8 twin%s",
+                 why ? why : "");
+        if (g.rank == 0 && !ctx->shape_probe) {
+            if (why)
+                fprintf(stderr, "radiance: deepseek41: lever W8S (RADIANCE_DS41_WALK_W8=%s) NOT declared: %s; the walk reads the bf16 "
+                                "markov_w2\n", std::getenv("RADIANCE_DS41_WALK_W8"), why);
+            else
+                fprintf(stderr, "radiance: deepseek41: lever W8S (RADIANCE_DS41_WALK_W8=%d): the W1 walk's form-0 steps as "
+                                "dspark_walk_step_w8 with markov_w2's int8 twin (codes [%lld, %lld] i8 + scale [%lld, 1] bf16, %.1f MB a "
+                                "card) as weights 7 / 8; libr4d reads them while its W8S switch is on (fn4 drafter_bf + 100, or =1 at "
+                                "load; rule B: proposals only)\n",
+                        w8e, (long long)c.n_vocab, (long long)d.rank, (long long)c.n_vocab,
+                        (double)(c.n_vocab * d.rank + 2 * c.n_vocab) / 1e6);
+        }
+    }
 
     /* ---- the context pass, and the drafter's window cache: the context keys of every committed
      * position plus, past them, the block keys a query pass writes (the next context pass overwrites
@@ -6698,12 +6768,12 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                                           RAD_STR("dtype", "f32"), RAD_INT("row", ds41walk::gather_row()) },
                        {}, { d.wkeys }, { d.wgath });
             for (int64_t l = 0; l <= d.block; ++l) {
-                const rad_op w = op(b, "dspark_walk_step",
+                const rad_op w = op(b, walk_op_name(d),   /* lever W8S: dspark_walk_step_w8 where the twin is declared */
                                     { RAD_RANGE("M", 1, d.wseqs), RAD_INT("step", l), RAD_INT("steps", d.block),
                                       RAD_INT("rank", d.rank), RAD_INT("n_vocab", c.n_vocab), RAD_INT("N", g.n_vocab),
                                       RAD_INT("vocab_off", g.vocab_off), RAD_INT("world", g.world),
                                       RAD_INT("anchor_stride", d.block), RAD_STR("dtype", "f32") },
-                                    { d.mk1, d.mk2 }, { d.logits, d.wgath, d.wkeys }, { d.wkeys, d.tokens });
+                                    walk_op_w(d), { d.logits, d.wgath, d.wkeys }, { d.wkeys, d.tokens });
                 wok = wok && w && rad_op_resolved(b, w);   /* declared, and a kernel serves it on this device */
                 d.wstep.push_back(w);
             }
@@ -6726,12 +6796,12 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                 d.wcut.assign((size_t)d.block, {});
                 for (int64_t H = 1; H < d.block && cok; ++H)
                     for (int64_t l = 0; l <= H; ++l) {
-                        const rad_op w = op(b, "dspark_walk_step",
+                        const rad_op w = op(b, walk_op_name(d),
                                             { RAD_RANGE("M", 1, d.wseqs), RAD_INT("step", l), RAD_INT("steps", H),
                                               RAD_INT("rank", d.rank), RAD_INT("n_vocab", c.n_vocab), RAD_INT("N", g.n_vocab),
                                               RAD_INT("vocab_off", g.vocab_off), RAD_INT("world", g.world),
                                               RAD_INT("anchor_stride", d.block), RAD_STR("dtype", "f32") },
-                                            { d.mk1, d.mk2 }, { d.logits, d.wgath, d.wkeys }, { d.wkeys, d.tokens });
+                                            walk_op_w(d), { d.logits, d.wgath, d.wkeys }, { d.wkeys, d.tokens });
                         cok = cok && w && rad_op_resolved(b, w);
                         d.wcut[(size_t)H].push_back(w);
                     }
@@ -6792,8 +6862,10 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                 const char* why = we == -1 ? "RADIANCE_DS41_DSPARK_W1P is not 0 / 1"
                                 : we == -2 ? "RADIANCE_DS41_WALK_WM=1 is not set (the op runs the WMMA form only)"
                                 : g.world != 4 ? "the world is not 4"
-                                : !rad_op_declared(b, "dspark_walk_step_ag") ? "no loaded kernel plugin has the op dspark_walk_step_ag"
-                                : d.wagst.empty() ? "no kernel serves dspark_walk_step_ag at the walk's shape" : nullptr;
+                                : !rad_op_declared(b, d.mk2q ? "dspark_walk_step_ag_w8" : "dspark_walk_step_ag")
+                                    ? (d.mk2q ? "no loaded kernel plugin has the op dspark_walk_step_ag_w8 (lever W8S's twin is declared)"
+                                              : "no loaded kernel plugin has the op dspark_walk_step_ag")
+                                : d.wagst.empty() ? "no kernel serves dspark_walk_step_ag(_w8) at the walk's shape" : nullptr;
                 rad_note(b, "DSpark lever W1P %s%s", why ? "NOT declared: " : "declared", why ? why : "");
                 if (ctx->rank == 0 && !ctx->shape_probe)
                     fprintf(stderr, "radiance: deepseek41: DSpark lever W1P (RADIANCE_DS41_DSPARK_W1P=%s, dspark_mhr + 262144, %s at start) "
@@ -6981,12 +7053,12 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
         /* W1 at SB steps on the same planes (step l's rows [l * wseqs, ...), SB * wseqs <= block * wseqs) */
         if (!sbwhy && d.wfill) {
             for (int64_t l = 0; l <= SB && !sbwhy; ++l) {
-                const rad_op w = op(b, "dspark_walk_step",
+                const rad_op w = op(b, walk_op_name(d),
                                     { RAD_RANGE("M", 1, d.wseqs), RAD_INT("step", l), RAD_INT("steps", SB),
                                       RAD_INT("rank", d.rank), RAD_INT("n_vocab", c.n_vocab), RAD_INT("N", g.n_vocab),
                                       RAD_INT("vocab_off", g.vocab_off), RAD_INT("world", g.world),
                                       RAD_INT("anchor_stride", SB), RAD_STR("dtype", "f32") },
-                                    { d.mk1, d.mk2 }, { d.logits, d.wgath, d.wkeys }, { d.wkeys, d.tokens });
+                                    walk_op_w(d), { d.logits, d.wgath, d.wkeys }, { d.wkeys, d.tokens });
                 if (!w || !rad_op_resolved(b, w)) sbwhy = "dspark_walk_step at the short block: no kernel serves it";
                 z.wstep.push_back(w);
             }
@@ -10234,6 +10306,23 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
                     (long long)J);
         return true;
     };
+    /* lever W1P on W8S (round 145): a dspark_walk_step_ag_w8 step (every W1P step where the twin is declared) takes the codes /
+     * scales as operands 8 / 9, behind its gathered rows */
+    const auto wag_issue = [&](rad_op w, const RadOperand& lg, const RadOperand& an, const RadOperand& pv, const RadOperand& ks,
+                               const RadOperand& tk, const RadOperand& gt) {
+        if (d.mk2q)
+            RAD_ISSUE_N(x, w, S, lg, an, pv, RAD_W(d.mk1), RAD_W(d.mk2), ks, tk, gt, RAD_W(d.mk2q), RAD_W(d.mk2s));
+        else
+            RAD_ISSUE_N(x, w, S, lg, an, pv, RAD_W(d.mk1), RAD_W(d.mk2), ks, tk, gt);
+    };
+    /* lever W8S: a dspark_walk_step_w8 step (every form-0 step where the twin is declared) takes its codes / scales as operands 7 / 8 */
+    const auto wstep_issue = [&](rad_op w, bool w8, const RadOperand& lg, const RadOperand& an, const RadOperand& pv,
+                                 const RadOperand& ks, const RadOperand& tk) {
+        if (w8 && d.mk2q)
+            RAD_ISSUE_N(x, w, S, lg, an, pv, RAD_W(d.mk1), RAD_W(d.mk2), ks, tk, RAD_W(d.mk2q), RAD_W(d.mk2s));
+        else
+            RAD_ISSUE_N(x, w, S, lg, an, pv, RAD_W(d.mk1), RAD_W(d.mk2), ks, tk);
+    };
     if (cutw) {
         const RadOperand anchor = praw(batch->token_ids, RAD_I32, T);
         const int64_t WS = d.wseqs, KC = ds41walk::keys_cols(), GW = ds41walk::gath_cols(g.world);
@@ -10248,9 +10337,9 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
         for (int64_t l = 0; l < hb; ++l) {
             const int64_t r0 = ds41walk::step_row(l, WS);
             if (wagc && !(wsp && l == 0)) {
-                RAD_ISSUE_N(x, (*wagc)[(size_t)l], S, brows(d.logits, N), anchor,
-                            l ? brow_slice(d.wgath, ds41walk::step_row(l - 1, WS), S, GW) : RAD_NONE, RAD_W(d.mk1),
-                            RAD_W(d.mk2), brow_slice(d.wkeys, r0, S, KC), brows(d.tokens, S), brow_slice(d.wgath, r0, S, GW));
+                wag_issue((*wagc)[(size_t)l], brows(d.logits, N), anchor,
+                          l ? brow_slice(d.wgath, ds41walk::step_row(l - 1, WS), S, GW) : RAD_NONE, brow_slice(d.wkeys, r0, S, KC),
+                          brows(d.tokens, S), brow_slice(d.wgath, r0, S, GW));
                 if (l == hb - 1 && !cwk_issue(hb, KR)) return;   /* lever CWK: behind the step (its gathered rows unread) */
                 continue;
             }
@@ -10258,15 +10347,14 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
                 RAD_ISSUE_N(x, wsp_add, S, brows(d.logits, N), RAD_NONE, RAD_W(d.mk1), RAD_W(d.mk2), brows(d.wacc, S),
                             brow_slice(d.wkeys, r0, S, KC));
             else
-                RAD_ISSUE_N(x, wst[(size_t)l], S, brows(d.logits, N), anchor,
-                            l ? brow_slice(d.wgath, ds41walk::step_row(l - 1, WS), S, GW) : RAD_NONE, RAD_W(d.mk1),
-                            RAD_W(d.mk2), brow_slice(d.wkeys, r0, S, KC), brows(d.tokens, S));
+                wstep_issue(wst[(size_t)l], true, brows(d.logits, N), anchor,
+                            l ? brow_slice(d.wgath, ds41walk::step_row(l - 1, WS), S, GW) : RAD_NONE,
+                            brow_slice(d.wkeys, r0, S, KC), brows(d.tokens, S));
             if (l == hb - 1 && !cwk_issue(hb, KR)) return;   /* lever CWK */
             RAD_ISSUE(x, d.wag, brow_slice(d.wkeys, r0, S, KC), brow_slice(d.wgath, r0, S, GW));
         }
-        RAD_ISSUE_N(x, wst[(size_t)hb], S, brows(d.logits, N), anchor,
-                    brow_slice(d.wgath, ds41walk::step_row(hb - 1, WS), S, GW), RAD_W(d.mk1), RAD_W(d.mk2),
-                    RAD_NONE, brows(d.tokens, S));
+        wstep_issue(wst[(size_t)hb], true, brows(d.logits, N), anchor,
+                    brow_slice(d.wgath, ds41walk::step_row(hb - 1, WS), S, GW), RAD_NONE, brows(d.tokens, S));
     } else if (sampled) {
         const RadOperand anchor = praw(batch->token_ids, RAD_I32, T);
         const int64_t SS = d.sseqs, SR = 16, GW = SR * g.world;
@@ -10290,6 +10378,7 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
         const int64_t KR = ds41walk::plane_rows(blk, WS);
         /* the scoring steps: W1b's form 1 while dspark_walk is 2 at the drafter's own block; the short block's form 0 */
         const std::vector<rad_op>& wst = lo ? lo->wstep : (wsw == 2 && !d.wstep2.empty() ? d.wstep2 : d.wstep);
+        const bool w8s = &wst != &d.wstep2;   /* lever W8S: W1b's form-1 steps are the plain op */
         const bool wsp = wsp_kind == 2 && wsp_add == (lo ? lo->wadd : d.wadd);   /* lever WSP: keys zeroed, products made */
         if (wsp_l1) rad_lane_join(x, 1, 0);   /* part 1's acc / keys on lane 1: in front of part 2 (and of any fill of the keys) */
         if (!wsp) RAD_ISSUE_N(x, d.wfill, KR, brows(d.wkeys, KR));
@@ -10302,9 +10391,9 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
         for (int64_t l = 0; l < blk; ++l) {
             const int64_t r0 = ds41walk::step_row(l, WS);
             if (w1p && !(wsp && l == 0)) {
-                RAD_ISSUE_N(x, wagv[(size_t)l], S, brows(d.logits, N), anchor,
-                            l ? brow_slice(d.wgath, ds41walk::step_row(l - 1, WS), S, GW) : RAD_NONE, RAD_W(d.mk1),
-                            RAD_W(d.mk2), brow_slice(d.wkeys, r0, S, KC), brows(d.tokens, S), brow_slice(d.wgath, r0, S, GW));
+                wag_issue(wagv[(size_t)l], brows(d.logits, N), anchor,
+                          l ? brow_slice(d.wgath, ds41walk::step_row(l - 1, WS), S, GW) : RAD_NONE, brow_slice(d.wkeys, r0, S, KC),
+                          brows(d.tokens, S), brow_slice(d.wgath, r0, S, GW));
                 if (l == blk - 1 && !cwk_issue(blk, KR)) return;   /* lever CWK: behind the step (its gathered rows unread) */
                 continue;
             }
@@ -10312,15 +10401,14 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
                 RAD_ISSUE_N(x, wsp_add, S, brows(d.logits, N), RAD_NONE, RAD_W(d.mk1), RAD_W(d.mk2), brows(d.wacc, S),
                             brow_slice(d.wkeys, r0, S, KC));
             else
-                RAD_ISSUE_N(x, wst[(size_t)l], S, brows(d.logits, N), anchor,
-                            l ? brow_slice(d.wgath, ds41walk::step_row(l - 1, WS), S, GW) : RAD_NONE, RAD_W(d.mk1),
-                            RAD_W(d.mk2), brow_slice(d.wkeys, r0, S, KC), brows(d.tokens, S));
+                wstep_issue(wst[(size_t)l], w8s, brows(d.logits, N), anchor,
+                            l ? brow_slice(d.wgath, ds41walk::step_row(l - 1, WS), S, GW) : RAD_NONE,
+                            brow_slice(d.wkeys, r0, S, KC), brows(d.tokens, S));
             if (l == blk - 1 && !cwk_issue(blk, KR)) return;   /* lever CWK */
             RAD_ISSUE(x, d.wag, brow_slice(d.wkeys, r0, S, KC), brow_slice(d.wgath, r0, S, GW));
         }
-        RAD_ISSUE_N(x, (lo ? lo->wstep : d.wstep)[(size_t)blk], S, brows(d.logits, N), anchor,
-                    brow_slice(d.wgath, ds41walk::step_row(blk - 1, WS), S, GW), RAD_W(d.mk1), RAD_W(d.mk2),
-                    RAD_NONE, brows(d.tokens, S));
+        wstep_issue((lo ? lo->wstep : d.wstep)[(size_t)blk], true, brows(d.logits, N), anchor,
+                    brow_slice(d.wgath, ds41walk::step_row(blk - 1, WS), S, GW), RAD_NONE, brows(d.tokens, S));
     } else {
         if (d.merge) {
             RAD_ISSUE_N(x, d.topk, N, brows(d.logits, N), brows(d.cand_, N), brows(d.unary, N), brows(d.pairs, N));
