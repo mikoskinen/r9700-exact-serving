@@ -1158,6 +1158,7 @@ void Scheduler::publish_prompt_done(SchedReq& s) {
 /* tp8 loop D55b: RADIANCE_SCHED_PUB_PROMPT=2 -- the committed part of a running prompt, chunk by chunk */
 void Scheduler::publish_chunk_done(SchedReq& s) {
     if (pub_mode_ < 2 || s.pub_prompt || !s.req || s.req->embed) return;
+    if (!cfg_.prefix_cache || !pc_) return;   /* tp8 loop P61: nothing to publish (publish_prefix would refuse), nothing counted */
     if ((int64_t)s.req->n_computed >= (int64_t)s.req->prompt.size()) return;   /* the last chunk: publish_prompt_done */
     const auto t0 = std::chrono::steady_clock::now();   /* tp8 loop P61: the publish's host time, lever PCI's own quantity */
     (void)publish_prefix(s, /*chunk=*/true);
