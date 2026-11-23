@@ -749,7 +749,8 @@ TEST(pp_long_bg_is_the_leaders_alone_after_sched_pub_inc) {
 }
 
 /* tp8 loop P65 (lever WST): pp_wait_steal is switch 121, after pp_long_bg, the leader's alone (its decode lanes' plans; not a follower
- * switch, not handed over); 0 .. 8 are taken, 9 and -1 are refused by name; unset it is the start's 0. */
+ * switch, not handed over); 0 .. 8 are taken, 9 and -1 are refused by name; unset it is the start's 0. tp8 loop P76 (lever WSH): D + 256
+ * = 257 .. 264 taken too (named in the reason), 256 / 265 / 9 .. 255 refused. */
 TEST(pp_wait_steal_is_the_leaders_alone_after_pp_long_bg) {
     const int i = fn4::switch_index("pp_wait_steal");
     REQUIRE(i == (int)fn4::kPpWaitSteal);
@@ -763,7 +764,10 @@ TEST(pp_wait_steal_is_the_leaders_alone_after_pp_long_bg) {
     for (int v = 0; v <= 8; ++v) CHECK(fn4::check("pp_wait_steal", v, &e));
     CHECK(!fn4::check("pp_wait_steal", 9, &e));
     CHECK(e.find("pp_wait_steal takes 0") != std::string::npos);
+    CHECK(e.find("lever WSH, tp8 loop P76") != std::string::npos);
     CHECK(!fn4::check("pp_wait_steal", -1, &e));
+    for (int v = 257; v <= 264; ++v) CHECK(fn4::check("pp_wait_steal", v, &e));   /* tp8 loop P76 */
+    for (int v : { 10, 100, 255, 256, 265, 512 }) CHECK(!fn4::check("pp_wait_steal", v, &e));
     CHECK(fn4::check("bogus_wait_steal", 1, &e) == false);
     CHECK(e.find("pp_wait_steal") != std::string::npos);   /* the unknown-switch reason lists it */
     std::vector<uint32_t> count(fn4::kSwitches, 0), taken(fn4::kSwitches, 0);

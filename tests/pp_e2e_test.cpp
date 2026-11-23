@@ -1943,6 +1943,108 @@ TEST(p65_wait_steal_admits_a_waiting_request_at_the_first_decode_plan_and_serves
     fprintf(stderr, "    WST takes over the three arms: %lld\n", taken_all);
 }
 
+/* tp8 loop P76 (lever WSH, fn4 pp_wait_steal D + 256, RADIANCE_PP_WAIT_STEAL=258 / 257 its start value): a long prompt (700 tokens,
+ * 64-token steps) beside short closed-loop clients under --prefill-interleave 8 -- its MIXED chunks arm its lane's hold, and the short
+ * requests landing there are what the lever takes to the other decode lane -- at BEST's lane shape (4 lanes, BG lanes 2, follower
+ * segments, READY_FIRST) W(1,3) with the KV copy checked, and at 3 lanes BG 1 W(0,2): every request = one process's tokens (a request's
+ * tokens do not depend on the lane that admits it, rule A as WST), KV copies byte-equal, the leader names the form at start and counts
+ * the takes out of a hold at the run's end (how many arise is the load's timing: printed, not required). */
+TEST(p76_wait_steal_256_out_of_a_prefill_hold_serves_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "6", "--max-num-batched-tokens", "64", "--max-model-len", "2048",
+                                           "--prefill-interleave", "8" };
+    auto load = [&](int port) {
+        std::vector<std::vector<int32_t>> out(13);
+        std::vector<std::future<void>> cl;
+        cl.push_back(std::async(std::launch::async, [&] { out[12] = complete(port, prompt_ids(7600, 700), 8); }));
+        for (int c = 0; c < 4; ++c)
+            cl.push_back(std::async(std::launch::async, [&, c] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20 + 15 * c));
+                for (int k = 0; k < 3; ++k) out[(size_t)(3 * c + k)] = complete(port, prompt_ids(7650 + 10 * c + k, 40 + 8 * k + 4 * c), 10 + 4 * c);
+            }));
+        for (auto& f : cl) f.get();
+        return out;
+    };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", ext));
+        ref = load(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    struct Arm { int lanes; const char* cut; int bg; const char* env_n; };
+    long long held_all = 0;
+    for (const Arm arm : { Arm{ 4, "1,3", 2, "258" }, Arm{ 3, "0,2", 1, "257" } }) {
+        std::vector<std::string> env = { "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                                         "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_LLAMA_PP_KVCOPY=1",
+                                         "RADIANCE_PP_KV_CHECK=1", std::string("RADIANCE_PP_WAIT_STEAL=") + arm.env_n };
+        if (arm.bg > 0) env.push_back("RADIANCE_PP_BG_LANE=" + std::to_string(arm.bg));
+        std::vector<std::string> ex = ext;
+        ex.push_back("--pp-lanes");
+        ex.push_back(std::to_string(arm.lanes));
+        Serving sv;
+        REQUIRE(sv.start(arm.cut, ex, env));
+        const std::vector<std::vector<int32_t>> got = load(sv.port);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long taken = -1, held = -1, left = -1, bound = 0, card = 0;
+        /* the run-end line (the last one: lanes_note prints the same line earlier too) */
+        if (const size_t at = llog.rfind("lever WST (fn4 pp_wait_steal "); at != std::string::npos) {
+            int d = 0;
+            (void)std::sscanf(llog.c_str() + at, "lever WST (fn4 pp_wait_steal %d now, tp8 loop P65): %lld waiting requests a decode lane's "
+                              "plan took from another decode lane's queue; takes refused: %lld for the lanes' live-count bound, %lld", &d, &taken,
+                              &bound, &card);
+            if (const size_t h = llog.find("lever WSH (+ 256, tp8 loop P76): ", at); h != std::string::npos)
+                (void)std::sscanf(llog.c_str() + h, "lever WSH (+ 256, tp8 loop P76): %lld of the takes out of their lane's --prefill-interleave "
+                                  "hold, %lld", &held, &left);
+        }
+        int lines = 0, out_of_hold = 0;
+        for (size_t at = llog.find("I lanes: request "); at != std::string::npos; at = llog.find("I lanes: request ", at + 1)) {
+            const size_t e = llog.find('\n', at);
+            const std::string l = llog.substr(at, (e == std::string::npos ? llog.size() : e) - at);
+            ++lines;
+            if (l.find("prefill hold after ") != std::string::npos) ++out_of_hold;
+        }
+        const bool kv_equal = flog.find("NOT the owner's bytes") == std::string::npos;
+        fprintf(stderr, "    %d lanes W(%s), BG lanes %d, RADIANCE_PP_WAIT_STEAL=%s: %d of %zu requests differ; KV copy %s; WST takes %lld (out "
+                        "of a hold %lld, held-only left for the taking lane's hold %lld; refused bound %lld / card %lld); lanes lines %d, "
+                        "naming a take out of a hold %d\n", arm.lanes, arm.cut, arm.bg, arm.env_n, differ, ref.size(),
+                kv_equal ? "byte-equal" : "DIFFERS", taken, held, left, bound, card, lines, out_of_hold);
+        CHECK_EQ(differ, 0);
+        CHECK(kv_equal);
+        CHECK(taken >= 0);   /* the run-end line is there */
+        CHECK(held >= 0);    /* with its WSH part */
+        CHECK(held <= taken);
+        CHECK(out_of_hold <= (int)held);   /* a lanes line only for the prompts that got one (lent / split ones) */
+        CHECK(llog.find("RADIANCE_PP_WAIT_STEAL=" + std::string(arm.env_n) + " (tp8 loop P65, lever WST") != std::string::npos);
+        CHECK(llog.find("+ 256 (tp8 loop P76, lever WSH)") != std::string::npos);
+        if (held > 0) held_all += held;
+        if (differ) fprintf(stderr, "    leader:\n%s\n", tail(llog, 30).c_str());
+        if (held < 0 || out_of_hold > held || differ) {
+            for (size_t at = llog.find("lever W"); at != std::string::npos; at = llog.find("lever W", at + 1)) {
+                const size_t b = llog.rfind('\n', at), e = llog.find('\n', at);
+                fprintf(stderr, "    | %s\n", llog.substr(b == std::string::npos ? 0 : b + 1, (e == std::string::npos ? llog.size() : e) - (b == std::string::npos ? 0 : b + 1)).c_str());
+                at = e == std::string::npos ? llog.size() - 1 : e;
+            }
+            for (size_t at = llog.find("prefill hold after "); at != std::string::npos; at = llog.find("prefill hold after ", at + 1)) {
+                const size_t b = llog.rfind('\n', at), e = llog.find('\n', at);
+                fprintf(stderr, "    > %s\n", llog.substr(b + 1, e - b - 1).c_str());
+                at = e;
+            }
+        }
+    }
+    fprintf(stderr, "    WSH takes out of a hold over the two arms: %lld\n", held_all);
+}
+
 /* tp8 loop P70 (lever SNH, fn4 pp_snap_head = core switch 123, RADIANCE_PP_SNAP_HEAD=1 its start value; PREFILL round 76): follow-up turns
  * -- three clients, each turn's prompt = its last prompt + that reply + 16 new ids (the Claude Code shape: every turn a prefix hit) --
  * with the switch ON at BEST's lane shape (4 lanes, BG lanes 2, levers RBG + LBG 2, READY_FIRST) at the wrap-around cut W(1,3) with

@@ -16319,6 +16319,118 @@ TEST(lanes_wait_steal_takes_a_fresh_waiting_request_from_another_decode_lane) {
     }
 }
 
+/* tp8 loop P76 (lever WSH, fn4 pp_wait_steal D + 256): a newcomer that lands on decode lane 0 while lane 0 is in a --prefill-interleave
+ * hold (a 700-token prompt's MIXED chunk beside its decoders armed it, LBG off) waits out the hold today: its lane's plans admit nothing
+ * and lever WST's fresh rule never takes it once lane 0 has planned since its arrival. At D + 256 lane 1's plan takes it -- every plan of
+ * lane 0 so far a hold, no walk asked for it, lane 0 still holding, lane 1 holding none -- and admits it (M8 lends it whole to a BG lane);
+ * it is not taken at plain D (2), nor while lane 1 holds too (a long prompt of its own), nor after a held step's walk asked for it (lever
+ * DST's bypass at N 16 < its 40 rows: asked and refused = not fresh in substance), nor at 0. In every arm the newcomer's prompt is
+ * computed once in position order and its tokens come; lane 1's lanes line names the take ('out of that lane's prefill hold after 1
+ * plan(s)') and the counts split the takes. 4 lanes BG 2 (BEST's lane shape), a 16-token window group (P68's hold fixture). */
+TEST(lanes_wait_steal_256_takes_a_request_its_lanes_prefill_hold_keeps_out) {
+    struct Env {
+        ~Env() { unsetenv("RADIANCE_PP_BG_LANE"); }
+    } env;
+    struct Level {
+        Log was = log_level();
+        Level() { log_set_level(Log::Info); }
+        ~Level() { log_set_level(was); }
+    } level;
+    struct Arm { int d; int bypass; bool both; const char* what; };
+    for (const Arm arm : { Arm{ 0, 0, false, "off" }, Arm{ 2, 0, false, "WST alone" }, Arm{ 258, 0, false, "taken" },
+                           Arm{ 258, 0, true, "the taking lane holds too" }, Arm{ 258, 16, false, "asked by a held step's walk" },
+                           Arm{ 257, 0, false, "taken at D 1" } }) {
+        setenv("RADIANCE_PP_BG_LANE", "2", 1);
+        DstSwitches restore;
+        struct Off { ~Off() { DstSwitches::set("pp_wait_steal", 0); } } off;
+        Lanes L;
+        L.win = 16;
+        L.seqs = 8;
+        L.cfg.prefill_interleave = 8;
+        REQUIRE_EQ(L.start(4), RAD_OK);
+        auto others = [&](int l) {
+            std::vector<int> o;
+            for (int j = 1; j < 4; ++j) o.push_back((l + j) % 4);
+            return o;
+        };
+        auto round = [&]() {
+            std::vector<int> fl;
+            for (int l = 0; l < 4; ++l)
+                if (L.plan(l, others(l))) fl.push_back(l);
+            for (int l : fl) CHECK(L.commit(l, 7) >= 0);
+        };
+        std::vector<std::pair<int, uint64_t>> dec;
+        for (int k = 0; k < 2; ++k) dec.emplace_back(0, L.submit(0, 24 + 8 * k, 100000, 21000 + 1000 * k));
+        for (int k = 0; k < 2; ++k) dec.emplace_back(1, L.submit(1, 28 + 8 * k, 100000, 26000 + 1000 * k));
+        for (const auto& d : dec) REQUIRE(d.second != 0);
+        for (int k = 0; k < 4; ++k) round();
+        /* the long prompt(s) beside the decoders, admitted by their own lanes (the switch still 0): a MIXED chunk arms the hold (its
+         * prompt continues) */
+        const uint64_t lp0 = L.submit(0, 700, 2, 30000);
+        const uint64_t lp1 = arm.both ? L.submit(1, 700, 2, 50000) : 1;
+        REQUIRE(lp0 != 0);
+        REQUIRE(lp1 != 0);
+        round();
+        CHECK(L.req(0, lp0) != nullptr);
+        if (arm.both) CHECK(L.req(1, lp1) != nullptr);
+        CHECK(DstSwitches::set("pp_wait_steal", arm.d));
+        CHECK_EQ(fn4::pp_wait_steal(), arm.d);
+        if (arm.bypass) CHECK(DstSwitches::set("sched_short_bypass", arm.bypass));
+        uint64_t n = 0;
+        const std::string log = stderr_of([&] {
+            /* the newcomer on lane 0, then lane 0's held plan, then lane 1's plan */
+            n = L.submit(0, 40, 4, 40000);
+            REQUIRE(n != 0);
+            CHECK(L.plan(0, others(0)) != nullptr);
+            CHECK(L.commit(0, 7) >= 0);
+            const LaneSet::Counts c0 = L.set.counts();
+            CHECK(L.plan(1, others(1)) != nullptr);
+            const LaneSet::Counts c = L.set.counts();
+            const bool taken = std::string(arm.what).rfind("taken", 0) == 0;
+            CHECK_EQ(L.req(1, n) != nullptr, taken);
+            CHECK_EQ(L.req(0, n) != nullptr, !taken);
+            CHECK_EQ(c.wst - c0.wst, (int64_t)(taken ? 1 : 0));
+            CHECK_EQ(c.wst_held - c0.wst_held, (int64_t)(taken ? 1 : 0));
+            if (std::string(arm.what) == "the taking lane holds too") CHECK(c.wst_held_hold - c0.wst_held_hold >= 1);
+            else CHECK_EQ(c.wst_held_hold, (int64_t)0);
+            CHECK_EQ(c.wst_card, (int64_t)0);
+            CHECK_EQ(c.wst_bound, (int64_t)0);
+            if (taken) {   /* admitted by lane 1's plan: in its plan or lent whole to a BG lane by M8 */
+                CHECK(L.entry_of(1, n) != nullptr || c.bg > c0.bg);
+                CHECK_EQ(L.req(1, n)->state, ReqState::Running);
+            }
+            CHECK(L.commit(1, 7) >= 0);
+            for (int l : { 2, 3 })
+                if (L.plan(l, others(l))) CHECK(L.commit(l, 7) >= 0);
+            const int home = taken ? 1 : 0;
+            for (int k = 0; k < 400; ++k) {
+                const Request* q = L.req(home, n);
+                if (!q || q->state == ReqState::Finished) break;
+                round();
+            }
+            const Request* q = L.req(home, n);
+            CHECK(q == nullptr || q->state == ReqState::Finished);
+        });
+        CHECK(L.set.broken().empty());
+        for (const auto& d : dec) {
+            const Request* r = L.req(d.first, d.second);
+            CHECK(r == nullptr || r->state == ReqState::Finished || (r->state == ReqState::Running && !r->output.empty()));
+        }
+        const std::string key = "lanes: request " + std::to_string(n) + "'s prompt";
+        const size_t at = log.find(key);
+        CHECK(at != std::string::npos);
+        const std::string line = at == std::string::npos ? std::string() : log.substr(at, log.find('\n', at) - at);
+        const bool taken = std::string(arm.what).rfind("taken", 0) == 0;
+        CHECK_EQ(line.find("out of that lane's prefill hold after 1 plan(s) (lever WSH, + 256, tp8 loop P76)") != std::string::npos, taken);
+        CHECK_EQ(line.find("; taken from lane 0's queue (lever WST, fn4 pp_wait_steal)") != std::string::npos, taken);
+        if (!taken) CHECK(line.find("a prefill hold (--prefill-interleave)") != std::string::npos);
+        const LaneSet::Counts c = L.set.counts();
+        fprintf(stderr, "    pp_wait_steal %d, bypass %d (%s): WST takes %lld, out of a hold %lld, left for the taking lane's hold %lld; %s\n",
+                arm.d, arm.bypass, arm.what, (long long)c.wst, (long long)c.wst_held, (long long)c.wst_held_hold,
+                line.find("; tp8 loop P65") != std::string::npos ? line.substr(line.find("; tp8 loop P65")).c_str() : line.c_str());
+    }
+}
+
 /* tp8 loop P67: a follow-up turn under load -- a newcomer whose admission restores a snapshot (a prefix hit at a linear checkpoint),
  * planned beside its lane's decoders, is never lent to a BG lane (M8's kBgRestore): it runs home in a MIXED step, and its lanes line
  * now names it ('tp8 loop P67: 1 chunk(s) kept home beside decode rows for a snapshot restore') with the P65 split; a fresh newcomer of
