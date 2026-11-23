@@ -52,7 +52,11 @@ __device__ __forceinline__ void r4d_ar_from_f(float v, __hip_bfloat16& o) { o = 
 // inside the handshake), 3 s_wait_storecnt 0.
 __device__ __forceinline__ void r4d_ar_drain(int drain) {
   if (drain == 1) __threadfence_system();
+#if defined(__HIP__)
   else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
+#endif
+  /* tests/r4d_emu (lever W1P's walk tail on the host, DECODE review W46) compiles this as C++: the host has no store
+   * counter, and an emulated block's stores are in memory before the publish (fibers switch at its barrier) */
 }
 // acq: 0 acquire-only fence (global_inv, no writeback half), 1 full threadfence_system,
 // 2 none -- fine-grained scratch only.
