@@ -34906,6 +34906,10 @@ struct MgAr {
     std::vector<float> ewf;
     std::vector<int32_t> sorted;
     std::vector<std::vector<uint16_t>> y_out;  /* one a launch */
+    /* tp8 loop D84: > 0 (R4D_SELFTEST_MGAR_REPS, DeepSeek's n 5120 shapes) -- after each launch's checked copy, 3 warm-ups and
+     * `reps` launches back to back at the same ts_min, their wall time a launch -> us (one a launch of `ts`) */
+    int reps = 0;
+    std::vector<double> us;
 };
 
 static void mgar_worker(MgAr* t) {
@@ -34960,6 +34964,14 @@ static void mgar_worker(MgAr* t) {
             if (rc != RAD_OK && rc != RAD_LINK_ENDED) { t->rc_launch = rc; break; }
             t->y_out.emplace_back((size_t)(t->M * t->n));
             st_memcpy(t->y_out.back().data(), y, yb, hipMemcpyDeviceToHost);
+            if (t->reps > 0) {   /* tp8 loop D84 (the checked launch above is untouched) */
+                for (int w = 0; w < 3; ++w) t->row->launch(&a, nullptr);
+                st_stream_sync(nullptr);
+                const auto c0 = std::chrono::steady_clock::now();
+                for (int w = 0; w < t->reps; ++w) t->row->launch(&a, nullptr);
+                st_stream_sync(nullptr);
+                t->us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - c0).count() / t->reps);
+            }
         }
     }
     for (void* p : { y, ye, ew, so, sh, sg, scr }) if (p) st_free(p);
@@ -34981,6 +34993,9 @@ static void moe_gather_ar_case(const Plugin& pl, const std::vector<int>& devs, c
     shapes.push_back({ 300, 512, 8, 64, false, "none", true });
     const std::string nm(name);
     int64_t n_twoshot = 0, n_oneshot = 0;
+    /* tp8 loop D84: R4D_SELFTEST_MGAR_REPS=N times DeepSeek's shapes (n 5120) at each launch's ts_min (INFO 'MGAR4TS' lines) */
+    int mg_reps = 0;
+    if (const char* e = std::getenv("R4D_SELFTEST_MGAR_REPS")) mg_reps = std::max(0, std::min(1000, std::atoi(e)));
     for (const Shape& s : shapes) {
         const int64_t M = s.M, n = s.n, k = s.top_k, T = M * k, E = s.n_expert, El = E / 4;
         const bool sig = s.act && !std::strcmp(s.act, "sigmoid");
@@ -35018,6 +35033,7 @@ static void moe_gather_ar_case(const Plugin& pl, const std::vector<int>& devs, c
             x.row = row; x.rank = r; x.dev = devs[(size_t)r];
             x.M = M; x.n = n; x.top_k = k; x.f32w = s.f32w; x.act = s.act; x.use_scratch = s.scratch;
             x.ts = { -1, 0, -1 };
+            x.reps = n == 5120 ? mg_reps : 0;   /* tp8 loop D84 */
             x.sorted.assign((size_t)T, -1);
             int64_t pos = 0;
             for (int32_t e = (int32_t)(r * El); e < (int32_t)((r + 1) * El); ++e)
@@ -35050,6 +35066,19 @@ static void moe_gather_ar_case(const Plugin& pl, const std::vector<int>& devs, c
         if (!up) { ok((nm + at + " init (peer rendezvous)").c_str(), false, "init/launch rc " + rcs); return; }
         if (row->fini) for (MgAr& x : t) if (x.inst) row->fini(x.inst);
         if (!ran) { ok((nm + at + " launch").c_str(), false, "init/launch rc " + rcs); continue; }
+        if (mg_reps > 0 && n == 5120) {   /* tp8 loop D84: the slowest rank's us a launch at each ts_min */
+            double u[3] = { 0.0, 0.0, 0.0 };
+            bool all = true;
+            for (const MgAr& x : t) {
+                if (x.us.size() != 3) { all = false; break; }
+                for (int q = 0; q < 3; ++q) u[q] = std::max(u[q], x.us[(size_t)q]);
+            }
+            if (all)
+                std::printf("  info  MGAR4TS M=%lld x 5120 bf16 top_k %lld: the default ts_min (%s) %.1f / %.1f us, ts_min 0 (the one-shot) %.1f us "
+                            "a launch (%+.1f %% vs the default's mean), the slowest rank, %d launches back to back\n", (long long)M,
+                            (long long)k, M * n >= 32768 ? "two-shot" : "one-shot", u[0], u[2], u[1],
+                            (u[0] + u[2]) > 0 ? 100.0 * (2.0 * u[1] / (u[0] + u[2]) - 1.0) : 0.0, mg_reps);
+        }
 
         /* The oracle: each rank's partial in slot order, then the ascending-rank fold. */
         std::vector<std::vector<uint16_t>> part(4, std::vector<uint16_t>((size_t)(M * n)));
