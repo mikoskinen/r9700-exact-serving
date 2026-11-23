@@ -7723,20 +7723,32 @@ TEST(w42_vlv_form2_budget_gate_on_the_pipeline_keeps_one_process_tokens) {
     }
     const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
                                              "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
-    struct Arm { const char* name; const char* cut; int lanes; bool best; };
+    /* d80 (DECODE review W45): BEST's shape with D80 (ISSUE_AHEAD=1 both, POST_AHEAD=1 the leader) and BEST's dspark_conf_rows 1, at
+     * the split only -- a cycle that cuts (the gate side at one sequence, the budget side from two) sends no head ahead, D80 counts it
+     * 'a confidence gate cut'; the tokens stay the plain run's */
+    struct Arm { const char* name; const char* cut; int lanes; bool best; bool d80 = false; };
     for (const Arm a : { Arm{ "one process", "", 0, false }, Arm{ "2 lanes, wrap-around", "1,3", 2, false },
-                         Arm{ "BEST's shape 4 lanes BG 2", "1,3", 4, true } }) {
+                         Arm{ "BEST's shape 4 lanes BG 2", "1,3", 4, true }, Arm{ "BEST's shape + D80, rows 1", "1,3", 4, true, true } }) {
         for (const int v : { 310, 305, 320, 2320 }) {   /* 2320: lever VLH's load split (DRAFTER round 126), 2.0 from 2 sequences */
+            if (a.d80 && v != 2320) continue;
             const bool split = v >= 1000;
             const int bv = split ? v % 1000 : v;
             std::vector<std::string> env = { "RADIANCE_DEBUG_DRAFT_CONF=1", "RADIANCE_FN4_DSPARK_CONF=" + std::to_string(v) };
             if (a.lanes > 0) env = cat(env, kSplitEnv);
             if (a.best) env = cat(env, kBest);
+            if (a.d80) env.push_back("RADIANCE_PP_ISSUE_AHEAD=1");
             std::vector<std::string> ex = { "--num-speculative-tokens", "3" };
             ex = cat(ex, a.lanes > 0 ? lane_shape(a.lanes) : std::vector<std::string>{ "--max-num-seqs", "6" });
             Serving s;
             s.model = worldds().llama_rad;
+            if (a.d80) s.lenv_more.push_back("RADIANCE_PP_POST_AHEAD=1");
             REQUIRE(s.start(a.cut, ex, env));
+            if (a.d80) {   /* BEST's dspark_conf_rows 1 */
+                Call c;
+                std::string out;
+                const int rs = c.send(s.port, "/admin/fn4", json{ { "dspark_conf_rows", 1 } }.dump()) ? c.read(&out) : -1;
+                CHECK_EQ(rs, 200);
+            }
             const std::vector<Drafted> got = drafted_set(s.port);
             const json st = json::parse(get(s.port, "/stats"), nullptr, false);
             kill(s.lead.child.pid, SIGTERM);
@@ -7781,6 +7793,19 @@ TEST(w42_vlv_form2_budget_gate_on_the_pipeline_keeps_one_process_tokens) {
             }
             CHECK(jv + js > 0);
             CHECK(llog.find("dspark_conf") != std::string::npos);
+            if (a.d80) {   /* D80's run line: heads issued, and the cutting cycles counted as such */
+                long long n_post = -1, n_conf = -1;
+                const char* key = " lane steps' heads issued in their lane's drafter wait after the commit";
+                if (const size_t at = llog.rfind(key); at != std::string::npos) {
+                    if (const size_t b = llog.rfind("two-node pipeline: ", at); b != std::string::npos) n_post = std::atoll(llog.c_str() + b + 19);
+                    if (const size_t c = llog.find("a confidence gate cut ", at); c != std::string::npos)
+                        n_conf = std::atoll(llog.c_str() + c + std::strlen("a confidence gate cut "));
+                }
+                fprintf(stderr, "      D80 beside the split: heads issued in the drafter wait %lld, cycles a confidence cut sent none %lld\n",
+                        n_post, n_conf);
+                CHECK(n_post >= 0);
+                CHECK(n_conf > 0);
+            }
             if (differ) fprintf(stderr, "    leader:\n%s\n", tail(llog, 30).c_str());
         }
     }
