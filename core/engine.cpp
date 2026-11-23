@@ -1960,14 +1960,16 @@ int Engine::snap_rows_build() {
 
 int Engine::save_checkpoints(int part) {
     const StepPlan& plan = lsched().plan();
-    bool any_save = false, any_part = false;
+    bool any_save = false, any_snap = false;
     for (const StepEntry& e : plan.e)
         if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0 && (part != 1 || e.snap_head)) {
             any_save = true;
-            any_part = any_part || e.snap_head;
+            any_snap = any_snap || e.snap_head;
         }
-    /* tp8 loop P70: the row parts only for a step that has a snap_head entry (a single node / h = 0 never builds them) */
-    if (part != 0 && any_part) RAD_TRY(snap_rows_build());
+    /* tp8 loop P70 (DECODE pre-review 23.11.): the row parts only where a snap_head entry saves. A part-2 save without one is
+     * today's whole save at any cut -- a single process's drafter-snap save (issue_block_drafter) and W(0, t)'s lane tails
+     * run with pp_cut_h 0, where snap_rows_build refuses (RAD_E_STATE) */
+    if (any_snap && part != 0) RAD_TRY(snap_rows_build());
     if (any_save) {
         const int ss = lsched().locked([&]() -> int {
             for (const StepEntry& e : plan.e) {
