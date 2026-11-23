@@ -12415,3 +12415,123 @@ TEST(h1_p70_snap_head_with_window_state_at_a_cut_serves_one_process_tokens) {
     fprintf(stderr, "    H1 x P70: %lld snapshots saved by node part over the pp_snap_head 1 arms\n", saved_on);
     CHECK(saved_on > 0);
 }
+/* tp8 loop H1 x P77 (DECODE round 84 pre-review of lever RBH, scratch branch ds41-pp-dev-wip-h1rbh = ds41-pp-dev-pf 73b8f0d5 + H1): a
+ * follow-up turn's restore entry HELD for a BG lane (fn4 pp_bg_restore 2) on a host family with window state at a cut -- the H1 llama
+ * (RADIANCE_LLAMA_TEST_SWA=24, --checkpoint-interval 64), six clients x three turns (420.. tokens + 90 new ids a turn: the BG lanes busy
+ * with LBG pieces when a turn's restore is planned) and then the short-tail probes, against one process (cache on, same env): 4 lanes
+ * BG 2 W(2,4) and W(1,3) at pp_bg_restore 2, W(2,4) at 1 (RBG, served). Every turn + probe (tokens + every probability) = one
+ * process's; the RBH run-end line counts held plans (> 0 over the arms) and its pins taken = released at the end. */
+TEST(h1_rbh_held_restores_with_window_state_at_a_cut_serve_one_process_tokens) {
+    REQUIRE(world().ok);
+    auto cnt = [](const std::string& s, const std::string& what) {
+        size_t n = 0;
+        for (size_t at = s.find(what); at != std::string::npos; at = s.find(what, at + what.size())) ++n;
+        return n;
+    };
+    /* then PROBES, one at a time: each follow-up turn's prompt cut 10 ids past every 64-row checkpoint inside its rest, plus 6 new
+     * ids (the shortest that still resumes AT the checkpoint under exact's 16-row margin; the prompt's last rows then sit within
+     * the 24-token window of the checkpoint, so even the LAST layer's restored window rows reach the logits) -- each resumes from the snapshot at that checkpoint (its tokens and probabilities compared), among them the ones lever SNH saved by node part (the next turn
+     * resumes at the tail snapshot, which SNH never takes: the chunk after it is the prompt's last) */
+    auto load = [&](int port) {
+        std::vector<std::vector<int32_t>> out(18), prm(18);
+        std::vector<std::future<void>> cl;
+        for (int c = 0; c < 6; ++c)
+            cl.push_back(std::async(std::launch::async, [&, c] {
+                std::vector<int32_t> p = prompt_ids(7500 + c, 420 + 60 * c);
+                for (int k = 0; k < 3; ++k) {
+                    std::vector<int32_t>& o = out[(size_t)(3 * c + k)];
+                    prm[(size_t)(3 * c + k)] = p;
+                    o = complete(port, p, 10 + 2 * c);
+                    p.insert(p.end(), o.begin(), o.end());
+                    const std::vector<int32_t> more = prompt_ids(7600 + 10 * c + k, 90);
+                    p.insert(p.end(), more.begin(), more.end());
+                }
+            }));
+        for (auto& f : cl) f.get();
+        for (int c = 0; c < 6; ++c)
+            for (int k = 1; k < 3; ++k) {
+                const std::vector<int32_t>& p = prm[(size_t)(3 * c + k)];
+                const size_t from = prm[(size_t)(3 * c + k - 1)].size();
+                for (size_t q = (from + 63) / 64 * 64; q + 10 < p.size(); q += 64) {
+                    std::vector<int32_t> pr(p.begin(), p.begin() + (std::ptrdiff_t)(q + 10));
+                    for (int32_t x : prompt_ids(7700 + 100 * c + 10 * k + q / 64, 6)) pr.push_back(x);
+                    /* tokens + every probability of the reply (n_probs 3), folded into one more int: a restored window's bytes move a
+                     * probability before they move a greedy token */
+                    const json b = { { "prompt", pr }, { "n_predict", 6 }, { "temperature", 0.0 }, { "ignore_eos", true },
+                                     { "return_tokens", true }, { "n_probs", 3 } };
+                    Call call;
+                    std::string body;
+                    const json j = call.send(port, "/completion", b.dump()) && call.read(&body) == 200 ? json::parse(body, nullptr, false)
+                                                                                                      : json();
+                    std::vector<int32_t> o = j.is_object() && j.contains("tokens") ? j["tokens"].get<std::vector<int32_t>>()
+                                                                                    : std::vector<int32_t>{};
+                    if (!o.empty())
+                        o.push_back((int32_t)std::hash<std::string>{}(j.value("completion_probabilities", json::array()).dump()));
+                    if (std::getenv("H1P70_PROBES"))
+                        fprintf(stderr, "    probe c%d k%d q %zu (prompt %zu): cache_n %lld\n", c, k, q, pr.size(),
+                                j.is_object() ? j.value(json::json_pointer("/timings/cache_n"), (long long)-1) : -2LL);
+                    out.push_back(o);
+                }
+            }
+        return out;
+    };
+    const std::vector<std::string> swa = { "RADIANCE_LLAMA_TEST_SWA=24" };
+    const std::vector<std::string> ck = { "--checkpoint-interval", "64" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", cat({ "--max-num-seqs", "6" }, ck), swa));
+        ref = load(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    struct Arm { int lanes; const char* cut; int bg; int snh; int hold_ms = 0; };   /* hold_ms: RADIANCE_PP_LONG_BG_HOLD_MS (0 = its default) */
+    long long held_all = 0;
+    for (const Arm arm : { Arm{ 4, "2,4", 2, 2 }, Arm{ 4, "1,3", 2, 2 }, Arm{ 4, "2,4", 2, 2, 1 }, Arm{ 4, "2,4", 2, 1 } }) {
+        std::vector<std::string> env = cat(swa, { "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                                                  "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_SEG_AHEAD=0" });
+        /* arm.snh here = pp_bg_restore: 2 = lever RBH, 1 = RBG (today's served value) */
+        env = cat(env, { "RADIANCE_PP_BG_LANE=" + std::to_string(arm.bg), "RADIANCE_PP_BG_RESTORE=" + std::to_string(arm.snh),
+                         "RADIANCE_PP_LONG_BG=2" });
+        if (arm.hold_ms > 0) env.push_back("RADIANCE_PP_LONG_BG_HOLD_MS=" + std::to_string(arm.hold_ms));   /* the bound runs out: home */
+        Serving sv;
+        REQUIRE(sv.start(arm.cut, cat({ "--max-num-seqs", "6", "--pp-lanes", std::to_string(arm.lanes) }, ck), env));
+        const std::vector<std::vector<int32_t>> got = load(sv.port);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long held = -1, lent = -1, home = -1, pins = -1, unpins = -1, rs = -1, sa = -1, wb = -1;
+        /* the LAST run-end BG line */
+        if (const size_t at = llog.rfind("lever RBH (pp_bg_restore 2, tp8 loop P77): "); at != std::string::npos)
+            (void)std::sscanf(llog.c_str() + at, "lever RBH (pp_bg_restore 2, tp8 loop P77): %lld plans a restore entry was held for a BG "
+                                                 "lane, held restores then lent %lld / run home %lld, the hold's pins taken %lld / released %lld",
+                              &held, &lent, &home, &pins, &unpins);
+        if (const size_t at = flog.find("checkpoint restore(s) and "); at != std::string::npos) {
+            const size_t ls = flog.rfind("follower: ", at);
+            if (ls != std::string::npos)
+                (void)std::sscanf(flog.c_str() + ls, "follower: %lld checkpoint restore(s) and %lld save(s) mirrored from the leader's "
+                                                     "steps, %lld window", &rs, &sa, &wb);
+        }
+        const size_t elines = cnt(llog, "\nE ") + cnt(flog, "\nE ");
+        const size_t rbh_lines = cnt(llog, "(lever RBH, tp8 loop P77)") + cnt(llog, "held N plan(s) for a BG lane first");
+        fprintf(stderr, "    H1 x RBH: %d lanes W(%s), BG lanes %d, pp_bg_restore %d, hold bound %d ms: %d of %zu turns + probes differ; RBH run-end: held %lld plans, "
+                        "then lent %lld / home %lld, pins %lld / released %lld; %zu lanes lines name a hold; the follower mirrored %lld "
+                        "restore(s), %lld save(s), %lld window block(s); %zu E lines\n", arm.lanes, arm.cut, arm.bg, arm.snh, arm.hold_ms, differ, ref.size(),
+                held, lent, home, pins, unpins, rbh_lines, rs, sa, wb, elines);
+        if (differ || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 30).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(rs > 0);
+        CHECK(sa > 0);
+        if (arm.snh == 2) { CHECK_EQ(pins, unpins); held_all += held > 0 ? held : 0; }
+    }
+    fprintf(stderr, "    H1 x RBH: %lld plans held a restore entry over the pp_bg_restore 2 arms\n", held_all);
+    CHECK(held_all > 0);
+}
