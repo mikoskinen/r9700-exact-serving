@@ -5157,7 +5157,8 @@ const RadBatch* Scheduler::step_next_post() {
         for (StepEntry& e : plan_next_.e) {
             e.dev_tok = (int32_t)(k + e.n_tokens - 1 - e.n_spec);
             e.dev_out = row;
-            e.dev_aux = e.n_spec;
+            /* RADIANCE_DRAFT_FORCE_AL (F77): the post-commit step issued ahead (D80) carries the bit as step_next_locked's */
+            e.dev_aux = e.n_spec | (fal_eos_bit && e.req && e.req->ignore_eos ? (int32_t)kAdvAuxKeepEos : 0);
             row += 1 + e.n_spec;
             k += e.n_tokens;
         }
