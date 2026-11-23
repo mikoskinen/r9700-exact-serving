@@ -40,3 +40,17 @@ extern "C" int r4d_shape_dspark_walk_part(const RadParam* p, int n_p, int operan
     };
     R4D_PICK(l);
 }
+
+/* lever W1P (DRAFTER track round 127): dspark_walk_step_ag, in schema order: dspark_walk_step's seven, then gath [M, 4 * world_size]
+ * f32 (the gathered key slots). */
+extern "C" int r4d_shape_dspark_walk_step_ag(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t world = pi(p, n_p, "world_size"), M = pi(p, n_p, "M");
+    if (world <= 0 || M <= 0) return RAD_E_UNSUPPORTED;
+    if (operand == 7) {
+        const RadOpdDesc l[] = { opd((uint32_t)RAD_F32, M, 4 * world) };
+        if (!out) return RAD_E_INVAL;
+        *out = l[0];
+        return RAD_OK;
+    }
+    return r4d_shape_dspark_walk_step(p, n_p, operand, out);
+}
