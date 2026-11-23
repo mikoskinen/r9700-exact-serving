@@ -2871,7 +2871,11 @@ int Engine::lane_tail_finish(int lane, const RadBatch* b, StepOut& so, bool t_on
         if (why >= 0) {
             ++pp_post_why_[why];
         } else {
-            for (int i = 0; i < block_rows_; ++i) lsched().expect_draft(block_row_[(size_t)i].seq, block_steps_);
+            /* the drafter's count for each row whose proposal finish_block_drafter publishes (set_draft); a row it skips (its sampler
+             * allows no speculation) verifies none, so the card's ADV_TRUNK stages its bonus token alone */
+            for (int i = 0; i < block_rows_; ++i)
+                if (ranks_[0]->sampler.allows_speculation(block_row_[(size_t)i].seq))
+                    lsched().expect_draft(block_row_[(size_t)i].seq, block_steps_);
             const RadBatch* nb = lsched().step_next_post();
             if (!nb) {
                 ++pp_post_why_[kPostNext];
