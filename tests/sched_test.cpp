@@ -17131,12 +17131,13 @@ TEST(lanes_long_bg_lbt_lends_through_the_prefill_hold) {
     struct Env {
         ~Env() { unsetenv("RADIANCE_PP_BG_LANE"); unsetenv("RADIANCE_PP_LONG_BG_HOLD_MS"); }
     } env;
-    struct Arm { int lbg; const char* hold; const char* name; };
+    struct Arm { int lbg; const char* hold; const char* name; bool head = false; };
     int64_t home_env0 = -1, commits_env0 = -1, mixed_env0 = -1, home_lbn = -1;
     int mixed_lbn = -1;
     for (const Arm arm : { Arm{ 2, "0", "pp_long_bg 2, hold 0 ms (env)" }, Arm{ 2 + 32, nullptr, "pp_long_bg 34 (LBN)" },
                            Arm{ 2 + 16 + 32, nullptr, "pp_long_bg 50 (LBT + LBN)" }, Arm{ 2 + 16, nullptr, "pp_long_bg 18 (LBT)" },
-                           Arm{ 1 + 16 + 32, nullptr, "pp_long_bg 49 (LBT + LBN, one BG lane)" } }) {
+                           Arm{ 1 + 16 + 32, nullptr, "pp_long_bg 49 (LBT + LBN, one BG lane)" },
+                           Arm{ 2 + 16 + 32, nullptr, "pp_long_bg 50 (LBT + LBN), head state (W(h > 0, t))", true } }) {
         setenv("RADIANCE_PP_BG_LANE", "2", 1);
         if (arm.hold) setenv("RADIANCE_PP_LONG_BG_HOLD_MS", arm.hold, 1); else unsetenv("RADIANCE_PP_LONG_BG_HOLD_MS");
         DstSwitches restore;
@@ -17151,6 +17152,7 @@ TEST(lanes_long_bg_lbt_lends_through_the_prefill_hold) {
         L.kv_blocks = 8192;
         L.cfg.prefill_interleave = 8;
         REQUIRE_EQ(L.start(4), RAD_OK);
+        if (arm.head) L.set.set_head_state(true);   /* a snapshot piece holds its sequence until its commit (lent_hold) */
         CHECK(DstSwitches::set("pp_long_bg", arm.lbg));
         CHECK_EQ(fn4::pp_long_bg(), arm.lbg);
         std::vector<uint64_t> dec;
@@ -17241,14 +17243,14 @@ TEST(lanes_long_bg_lbt_lends_through_the_prefill_hold) {
             CHECK_EQ(c.lbt_planned, (int64_t)0);
             home_lbn = c.long_home;
             mixed_lbn = home_mixed;
-        } else if (arm.lbg == 50) {   /* LBT on top of LBN */
+        } else if (arm.lbg == 50 && !arm.head) {   /* LBT on top of LBN */
             CHECK(c.long_home > 0 || home_lbn == 0);
             CHECK(c.lbt_planned > 0);
             CHECK(c.lbt_lent > 0);
             CHECK(c.lbt_pieces >= c.lbt_lent);
             CHECK_EQ(c.lbt_planned, c.lbt_lent + c.lbt_none);
             CHECK(home_mixed <= mixed_lbn);
-        } else if (arm.lbg == 49) {
+        } else if (arm.lbg == 49 || arm.head) {
             CHECK_EQ(c.lbt_planned, c.lbt_lent + c.lbt_none);
         }
         fprintf(stderr, "    DS geometry, 4 lanes BG 2, %s: two long prompts (%d / %d tokens) beside three decoders: %lld LBG pieces (%lld "
