@@ -249,8 +249,10 @@ bool node_own_env(const std::string& k) {
      * the pair, and the follower serves no client */
     /* tp8 loop P57: lever PRD (RADIANCE_SCHED_PREEMPT_REPLAY) is the leader's scheduler's -- which step a preempted request's
      * rows ride; the follower plans nothing */
+    /* tp8 loop P60: RADIANCE_PREFIX_RESET_TRIM is the leader's scheduler's -- when its reset hands the allocator's free lists back */
     static const char* own_key[] = { "RADIANCE_DS41_DSPARK_SHORT", "RADIANCE_DRAFT_SHORT_TIERS", "RADIANCE_STUCK_EXIT_S",
-                                     "RADIANCE_DEBUG_HANG_STEP", "RADIANCE_RPF", "RADIANCE_SCHED_PREEMPT_REPLAY" };
+                                     "RADIANCE_DEBUG_HANG_STEP", "RADIANCE_RPF", "RADIANCE_SCHED_PREEMPT_REPLAY",
+                                     "RADIANCE_PREFIX_RESET_TRIM" };
     for (const char* o : own_key)
         if (k == o) return true;
     return false;

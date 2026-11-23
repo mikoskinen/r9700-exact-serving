@@ -301,6 +301,15 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                      "only: the rows its decode steps wrote never enter the prefix cache (a later hit through a reply resumes at the snapshot "
                      "before it and prefills the reply, as its cold run does)");
     }
+    {   /* tp8 loop P60 (RADIANCE_PREFIX_RESET_TRIM=1): a prefix-cache reset hands the allocator's free lists back before it
+         * returns (reset_prefix_cache), so the next prompt's first plan does not consolidate them. Unset / 0 = today. */
+        const char* e = std::getenv("RADIANCE_PREFIX_RESET_TRIM");
+        reset_trim_ = e && !std::strcmp(e, "1");
+        if (reset_trim_ && lane_ <= 0 && cfg.prefix_cache)
+            RAD_INFO("scheduler: RADIANCE_PREFIX_RESET_TRIM=1 (tp8 loop P60) -- a prefix-cache reset drops its entries under the step "
+                     "lock as before, then hands the allocator's free lists back (malloc_trim) outside it and returns after that: the "
+                     "next prompt's first plan does not consolidate ~3 small chunks a dropped entry");
+    }
     {   /* tp8 loop P57 (lever PRD, RADIANCE_SCHED_PREEMPT_REPLAY=1): a request preempted by recompute replays its output in DECODE
          * form. Why (F84, lq250: 1 of 32 greedy requests differs after a preemption, deterministically): a recompute's lookup keys
          * on the prompt (PCBinding::lookup), so it re-prefills every row of its reply in prefill form, where the unpreempted run
@@ -1028,10 +1037,24 @@ static server::Finish finish_of(ReqState st, const std::string& reason) {
 /* Drop every entry, in VRAM or not (IPrefixCache::reset): an eviction does not forget an entry
  * the idle tiers hold a copy of. */
 int64_t Scheduler::reset_prefix_cache() {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!pc_ || !cfg_.prefix_cache) return RAD_E_UNSUPPORTED;
-    const int64_t dropped = pc_->reset();
-    RAD_INFO("prefix cache: reset, %lld entries dropped", (long long)dropped);
+    int64_t dropped = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!pc_ || !cfg_.prefix_cache) return RAD_E_UNSUPPORTED;
+        dropped = pc_->reset();
+        if (!reset_trim_) {
+            RAD_INFO("prefix cache: reset, %lld entries dropped", (long long)dropped);
+            return dropped;
+        }
+    }
+    /* tp8 loop P60 (RADIANCE_PREFIX_RESET_TRIM=1): the entries' small chunks wait in the fastbins of the arena that made them
+     * (the step path's), and the next allocation above the small-bin range there consolidates them all -- the next prompt's
+     * first plan (lq264: 170-271 ms after ~800k entries). Done here, outside the step lock, the admin call returns after it. */
+    const int64_t fb = rad_alloc_fastbin_chunks();
+    const double ms = rad_alloc_trim();
+    RAD_INFO("prefix cache: reset, %lld entries dropped; the allocator's free lists handed back in %.1f ms (%lld small free "
+             "chunks before, %lld after; RADIANCE_PREFIX_RESET_TRIM=1, tp8 loop P60)", (long long)dropped, ms, (long long)fb,
+             (long long)rad_alloc_fastbin_chunks());
     return dropped;
 }
 

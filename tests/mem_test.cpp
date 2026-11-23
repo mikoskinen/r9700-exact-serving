@@ -8781,3 +8781,38 @@ TEST(lever_ti_a_patch_writes_the_conv_window_of_a_row_inside_the_step) {
     CHECK_OK(rad_stream_sync(st));
     rad_stream_destroy(st);
 }
+
+/* tp8 loop P60 (RADIANCE_PREFIX_RESET_TRIM=1): a reset frees ~3 small chunks an entry into the fastbins of the arena that made
+ * them, where the next allocation above the small-bin range consolidates them all (lq264: a cold prompt's first plan 170-271 ms
+ * after the kit's reset of ~800k entries). rad_alloc_trim hands them back at once, and the cache works after it. glibc only
+ * (mallinfo2); an address-sanitised build has its own allocator. */
+TEST(p60_a_reset_leaves_small_free_chunks_that_the_allocator_trim_hands_back) {
+#if !defined(__SANITIZE_ADDRESS__)
+    if (rad_alloc_fastbin_chunks() < 0) return;
+    Fixture f;
+    f.cfg.vram_kv_mib = 32;                         /* 16,384 blocks of 2 KiB */
+    REQUIRE_EQ(f.build(/*with_linear=*/false), RAD_OK);
+    const int kSeqs = 40, kTok = 4096;              /* 40 x 256 = 10,240 entries */
+    for (int s = 0; s < kSeqs; ++s) {
+        publish(f, (uint64_t)(100 + s), tok_run(1000 + s * 7919, kTok), kTok);
+        f.kv.free_sequence((uint64_t)(100 + s));
+    }
+    const int64_t n = f.pc.size();
+    CHECK_EQ(n, (int64_t)kSeqs * kTok / 16);
+    (void)rad_alloc_trim();                         /* start from empty fastbins */
+    const int64_t before = rad_alloc_fastbin_chunks();
+    f.pc.clear();
+    const int64_t after = rad_alloc_fastbin_chunks();
+    CHECK_EQ(f.pc.size(), 0);
+    CHECK(after - before >= n);                     /* at least one small free chunk a dropped entry waits there */
+    const double ms = rad_alloc_trim();
+    const int64_t left = rad_alloc_fastbin_chunks();
+    CHECK(left < 64);
+    std::printf("    p60: %lld entries dropped -> %lld small free chunks in the fastbins; the trim handed them back in %.2f ms "
+                "(%lld left)\n", (long long)n, (long long)(after - before), ms, (long long)left);
+    /* the cache after the trim: a publish and its hit as before */
+    const auto t = tok_run(500000, 336);
+    publish(f, 7, t, 320);
+    CHECK_EQ(f.pc.lookup(t, {}).n_attn_tokens, 320);
+#endif
+}

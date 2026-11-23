@@ -10,6 +10,9 @@
 #include <ctime>
 #include <iterator>
 #include <unistd.h>
+#if defined(__GLIBC__)
+#include <malloc.h>   /* tp8 loop P60: malloc_trim, mallinfo2 */
+#endif
 
 namespace rad {
 
@@ -143,6 +146,25 @@ std::string fmt(const char* f, ...) {
 uint64_t rad_mono_ns() {
     return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+/* tp8 loop P60 (rad_internal.h) */
+double rad_alloc_trim() {
+#if defined(__GLIBC__)
+    const uint64_t t0 = rad_mono_ns();
+    (void)malloc_trim(0);
+    return (double)(rad_mono_ns() - t0) / 1e6;
+#else
+    return 0.0;
+#endif
+}
+
+int64_t rad_alloc_fastbin_chunks() {
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+    return (int64_t)mallinfo2().smblks;
+#else
+    return -1;
+#endif
 }
 
 std::string humanb(int64_t b) {

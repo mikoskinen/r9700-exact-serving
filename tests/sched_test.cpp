@@ -17826,3 +17826,31 @@ TEST(host_spin_the_switch_takes_n_and_sites_and_starts_off) {
     CHECK(!DstSwitches::set("host_spin", 4096));
     CHECK_EQ(fn4::host_spin(), 0);
 }
+
+/* tp8 loop P60 (RADIANCE_PREFIX_RESET_TRIM=1, read at init): a reset drops the same entries, returns the same count and
+ * leaves the scheduler planning as before; the only addition is the allocator trim after the step lock is let go. Unset: today. */
+TEST(p60_a_reset_with_the_allocator_trim_drops_and_returns_as_before) {
+    for (int arm = 0; arm < 3; ++arm) {
+        if (arm == 1) setenv("RADIANCE_PREFIX_RESET_TRIM", "1", 1);
+        else if (arm == 2) setenv("RADIANCE_PREFIX_RESET_TRIM", "0", 1);
+        else unsetenv("RADIANCE_PREFIX_RESET_TRIM");
+        Fixture f;
+        f.build(/*blocks=*/64, /*states=*/64);
+        CHECK_OK(f.start());
+        f.pc.evict_grant = 3000;                     /* IPrefixCache::reset's evict(1024) rounds take 1024 + 1024 + 952 */
+        CHECK_EQ(f.sch.reset_prefix_cache(), (int64_t)3000);
+        CHECK_EQ(f.pc.evicted, (int64_t)3000);
+        CHECK_EQ(f.sch.reset_prefix_cache(), (int64_t)0);
+        const uint64_t a = f.submit(100, 4);
+        CHECK(f.sch.step() != nullptr);
+        CHECK_EQ(f.sch.plan().e.size(), (size_t)1);
+        CHECK_EQ(f.sch.plan().e[0].seq, a);
+        f.commit_plain();
+    }
+    unsetenv("RADIANCE_PREFIX_RESET_TRIM");
+    Fixture off;                                     /* no prefix cache: refused as before, the switch or not */
+    off.build();
+    off.cfg.prefix_cache = false;
+    CHECK_OK(off.start());
+    CHECK_EQ(off.sch.reset_prefix_cache(), (int64_t)RAD_E_UNSUPPORTED);
+}

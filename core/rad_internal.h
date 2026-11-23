@@ -90,6 +90,16 @@ std::string humanb(int64_t bytes);
  * clock. Monotonic so an NTP step cannot age entries. */
 uint64_t rad_mono_ns();
 
+/* tp8 loop P60: hand the allocator's free lists back after a bulk free (glibc: malloc_trim(0), which first consolidates every
+ * arena's fastbins). Dropping ~800k prefix-cache entries leaves ~2.4M small chunks in the fastbins of the arena that made them,
+ * and the next allocation above the small-bin range on that arena runs malloc_consolidate over all of them: ~200 ms for the
+ * scheduler's next plan (lq264: a cold prompt admitted 170-271 ms late after the kit's reset). Called from the thread that
+ * freed, outside the scheduler's lock, the cost lands there instead. Returns the ms it took; 0 without glibc. */
+double rad_alloc_trim();
+/* tp8 loop P60: the small free chunks the allocator holds in its fastbins over every arena (glibc mallinfo2's smblks), -1
+ * where it cannot tell -- what rad_alloc_trim hands back; for the host test. */
+int64_t rad_alloc_fastbin_chunks();
+
 /* Split on spaces, tabs and commas: the encoding of RAD_C_IN's set. */
 std::vector<std::string_view> split_ws(std::string_view s);
 

@@ -1438,6 +1438,8 @@ private:
     bool pub_prompt_ = false;
     /* tp8 loop P55b (lever PPO, RADIANCE_PREFIX_PROMPT_ONLY=1 at init): publish_prefix gives the cache a request's prompt rows only */
     bool pub_prompt_only_ = false;
+    /* tp8 loop P60 (RADIANCE_PREFIX_RESET_TRIM=1 at init): reset_prefix_cache hands the allocator's free lists back after the drop */
+    bool reset_trim_ = false;
     /* tp8 loop P57 (lever PRD, RADIANCE_SCHED_PREEMPT_REPLAY=1 at init): a request preempted by recompute replays its output in
      * decode form (SchedReq::rp_toks). prd_stash at preempt_back; prd_fill in step()'s decode branch (the known tokens as the
      * proposal); prd_take at a commit (the known tokens emitted, nothing pushed to the sink). */
