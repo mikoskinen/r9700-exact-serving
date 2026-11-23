@@ -99,6 +99,7 @@
     "pcn_mix_k1_kernel",
     "pcn_mix_k2_kernel",
     "pcn_vec_kernel",
+    "pcn_vec_rd_kernel",
     "pcn_words_kernel",
     "post_collapse_norm_kernel",
     "quant_group8_kernel",

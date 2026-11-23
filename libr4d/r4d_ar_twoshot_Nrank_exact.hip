@@ -60,13 +60,17 @@ struct R4DArShardOff {
 // PIECED false fixes pieces at 1, so the unpipelined launch keeps the straight-line kernel.
 // CHAIN: the chained form's wait (before the sequence take, so a block of the next launch on the
 // instance never starts ahead of this one's) and add (r4d_chain.h); no block returns early.
-template <typename T, int LANES, int WS, bool PIECED, int FORM, bool CHAIN>
+// NOASM (lever ARPN, DRAFTER round 135): the launch ends after its last handshake without the local assemble -- this rank's
+// out holds its own reduced shard, every peer shard stays in this rank's region B at the launch's parity; only for a reader
+// launched by the same op before this rank's next launch on the instance (r4d_ar_entry.hip ar_pcn_split). One piece only.
+template <typename T, int LANES, int WS, bool PIECED, int FORM, bool CHAIN, bool NOASM = false>
 __device__ __forceinline__ void r4d_ar_twoshot_wide_exact_body(
     const int4* __restrict__ in4, R4DArWidePeers<int4, WS - 1> peers,
     const int4* __restrict__ my_base, unsigned int* __restrict__ my_flags,
     int4* __restrict__ out4, unsigned int* __restrict__ seq_ctrs, R4DArShardOff<WS> sh,
     int slot_stride16, int rank, int drain, int acq, int pub,
     long long* gate, unsigned int* gate_ctr, int pieces_arg, long long* tl_all) {
+  static_assert(!NOASM || (!PIECED && FORM != R4D_AR8_FORM_SPLIT && !CHAIN), "ARPN: one piece, lockstep / XPUSH, unchained");
   if (CHAIN) r4d_chain_wait();
   constexpr int NPEERS = WS - 1;
   const int pieces = PIECED ? pieces_arg : 1;
@@ -184,7 +188,7 @@ __device__ __forceinline__ void r4d_ar_twoshot_wide_exact_body(
      * its flag store and every peer's pushes to this rank have been waited on; only the local
      * assemble of the last piece is left (r4d_ar_seq.h). */
     r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
-    assemble(pieces - 1);
+    if constexpr (!NOASM) assemble(pieces - 1);
     if (tl) {
       __syncthreads();
       r4d_ar_tl_stamp(tl, 3 + 2 * pieces);
@@ -330,6 +334,11 @@ __global__ void r4d_ar_twoshot_wide_exact_kernel(R4D_ARTS_PARAMS) {
 template <typename T, int LANES, int WS, bool PIECED, int FORM>
 __global__ void r4dchain_ar_twoshot_wide_exact(R4D_ARTS_PARAMS) {
   r4d_ar_twoshot_wide_exact_body<T, LANES, WS, PIECED, FORM, true>(R4D_ARTS_ARGS);
+}
+// lever ARPN (DRAFTER round 135): the same launch without its local assemble (NOASM above)
+template <typename T, int LANES, int WS, int FORM>
+__global__ void r4d_ar_twoshot_wide_exact_noasm_kernel(R4D_ARTS_PARAMS) {
+  r4d_ar_twoshot_wide_exact_body<T, LANES, WS, false, FORM, false, true>(R4D_ARTS_ARGS);
 }
 #undef R4D_ARTS_ARGS
 #undef R4D_ARTS_PARAMS
@@ -591,7 +600,8 @@ static void ar_twoshot_launch(const long* peer_scratch, const long* peer_flags, 
                               long out, long n_elem, long dtype, long rank, long stream_i,
                               long nblocks, long nthreads, long drain, long acq, long pub,
                               long gate, long gate_ctr, const int* shard_weights,
-                              long pieces, long timeline, long form, bool chain = false) {
+                              long pieces, long timeline, long form, bool chain = false,
+                              bool noasm = false) {
   constexpr int NPEERS = WS - 1;
   if (rank < 0 || rank >= WS)
     throw std::runtime_error("all_reduce: rank " + std::to_string(rank) +
@@ -672,6 +682,25 @@ static void ar_twoshot_launch(const long* peer_scratch, const long* peer_flags, 
   }
 
   hipStream_t st = (hipStream_t)stream_i;
+  /* lever ARPN: the launch without its assemble -- four ranks, bf16, one piece, unchained, lockstep or XPUSH */
+  if (noasm) {
+    if constexpr (WS == 4) {
+      if (dtype != 0 || np != 1 || chain || timeline ||
+          (form != R4D_AR8_FORM_LOCKSTEP && form != R4D_AR8_FORM_XPUSH))
+        throw std::runtime_error("all_reduce (ARPN): bf16, one piece, unchained, lockstep / XPUSH only");
+#define R4D_AR_TS_NOASM(F)                                                                       \
+  r4d_ar_twoshot_wide_exact_noasm_kernel<__hip_bfloat16, 8, WS, F><<<nb, nt, 0, st>>>(           \
+      (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags, (int4*)out,     \
+      (unsigned int*)seq_ctrs, sh, (int)slot_stride16, (int)rank, (int)drain, (int)acq,          \
+      (int)pub, (long long*)gate, (unsigned int*)gate_ctr, 1, (long long*)nullptr)
+      if (form == R4D_AR8_FORM_XPUSH) R4D_AR_TS_NOASM(R4D_AR8_FORM_XPUSH);
+      else R4D_AR_TS_NOASM(R4D_AR8_FORM_LOCKSTEP);
+#undef R4D_AR_TS_NOASM
+      return;
+    } else {
+      throw std::runtime_error("all_reduce (ARPN): four ranks only");
+    }
+  }
 #define R4D_AR_TS_LAUNCH_F(T, LN, P, F)                                               \
   (chain ? r4dchain_ar_twoshot_wide_exact<T, LN, WS, P, F>                            \
          : r4d_ar_twoshot_wide_exact_kernel<T, LN, WS, P, F>)<<<nb, nt, 0, st>>>(     \
@@ -734,6 +763,24 @@ void r4d_ar_twoshot_4rank_exact(long peer_scratch0, long peer_scratch1, long pee
   ar_twoshot_launch<4>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
                        dtype, rank, stream, nblocks, nthreads, drain, acq, pub, gate, gate_ctr,
                        nullptr, 1L, 0L, form, chain != 0);
+}
+
+/* lever ARPN (DRAFTER round 135): r4d_ar_twoshot_4rank_exact without the local assemble (unchained). On return this rank's
+ * out holds its own reduced shard only; the peers' reduced shards are in this rank's region B at the launch's parity
+ * (my_scratch + ((parity * 4 + owner) * slot_stride16 + sh_max) words, parity = the instance's parity word & 1 once the
+ * launch is done) until this rank's next launch on the instance. Its one caller (ar_pcn_split, r4d_ar_entry.hip) launches
+ * the reader (r4d_ds41_pcn_rd) right behind it in the same op. */
+void r4d_ar_twoshot_4rank_exact_noasm(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                      long peer_flags0, long peer_flags1, long peer_flags2,
+                                      long my_scratch, long my_flags, long seq_ctrs,
+                                      long slot_stride16, long inp, long out, long n_elem,
+                                      long rank, long stream, long nblocks, long nthreads, long drain,
+                                      long acq, long pub, long gate, long gate_ctr, long form) {
+  const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
+  const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
+  ar_twoshot_launch<4>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
+                       0L, rank, stream, nblocks, nthreads, drain, acq, pub, gate, gate_ctr,
+                       nullptr, 1L, 0L, form, false, true);
 }
 
 /* The coded form's conditions: bf16, a message that shards evenly into whole waves' 32 chunks

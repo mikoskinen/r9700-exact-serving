@@ -1224,12 +1224,19 @@ int mix_fin_now() {
  * 9 .. 24) with its activation chunk staged in LDS once a workgroup (mix_split_lds_kernel); the same partials. */
 /* Lever PCV (DRAFTER round 132): thousands 1 = mhc_post_collapse_rmsnorm (stock, _w1k, _l256) by pcn_vec_kernel where it
  * applies (the stock's bytes); the units and hundreds keep their meaning (mhc_mix reads v % 1000). */
+/* Lever ARPN (DRAFTER round 135): thousands 2 / 3 / 4 = the fused collective ar_mhc_post_collapse_rmsnorm (deepseek41
+ * RADIANCE_DS41_AR_PCN=1: the attention's all-reduce + pcn_f) runs as the all-reduce the plain op would launch followed by
+ * the pcn, instead of its one-shot epilogue form (thousands 0 / 1, as before): 2 = that pair with the stock pcn kernel
+ * (PCV off everywhere), 4 = the pair with PCV (PCV on everywhere, as 1), 3 = ARPN (PCV on everywhere): where the plain op
+ * would take the exact two-shot, the two-shot WITHOUT its local assemble and pcn_vec_rd_kernel, which reads each word of x
+ * where that launch left it (r4d_ar_entry.hip ar_pcn_split). 3 vs 4 = the lever's own A/B; every form the pair's bytes. */
 bool mix_wv_known(int v) {
     const int u = v % 100, hv = (v / 100) % 10, th = v / 1000;
-    return v >= 0 && th <= 1 && hv <= 6 && (u == 0 || u == 12 || u == 16 || u == 24);
+    return v >= 0 && th <= 4 && hv <= 6 && (u == 0 || u == 12 || u == 16 || u == 24);
 }
+static inline bool pcv_on(int v) { const int th = v / 1000; return th == 1 || th == 3 || th == 4; }
 std::atomic<int> g_mix_wv{-1};
-std::atomic<long long> g_mx_launch{0}, g_mx_rows{0}, g_mxs_launch{0}, g_pcv_launch{0};
+std::atomic<long long> g_mx_launch{0}, g_mx_rows{0}, g_mxs_launch{0}, g_pcv_launch{0}, g_arpn_launch{0};
 int mix_wv_now() {
     int v = g_mix_wv.load(std::memory_order_relaxed);
     if (v < 0) {
@@ -3274,6 +3281,129 @@ __global__ __launch_bounds__(kPcvThreads) void pcn_vec_kernel(
     }
 }
 
+/* Lever ARPN (DRAFTER track round 135; ds41_mix_wv thousands 3): pcn_vec_kernel over x = the message of a four-rank exact
+ * two-shot launched WITHOUT its local assemble (r4d_ar_twoshot_4rank_exact_noasm) by the same op just before. Word g of the
+ * message (row m, word t: g = m n / 8 + t; x unpitched) belongs to the shard o with off[o] <= g < off[o + 1] (the launch's
+ * table); this rank's own shard is in x (its reduce wrote it there), a peer's in this rank's region B at the launch's
+ * parity: rb + (par * 4 + o) * slot16 + sh_max + (g - off[o]), par = the instance's parity word & 1 (no launch on the
+ * instance between the two: the reader is the op's second launch). Those are the words the assemble would have copied, so
+ * every output is pcn_vec_kernel's = the stock's bytes; xw 1 also stores each peer word into x (x = the reduced message, as
+ * after the plain launch). The reader replaces the AR's assemble (3 peer shards over its 2 x 1024 threads after the last
+ * handshake) with one more load path in a launch that reads x anyway. */
+struct R4dPcnRdGeo { int off[5]; int sh_max; int rank; };
+template <bool WF32, int HCM, int VT>
+__global__ __launch_bounds__(kPcvThreads) void pcn_vec_rd_kernel(
+    uint16_t* __restrict__ xin, const uint16_t* __restrict__ h, long hp,
+    const float* __restrict__ post, long ptp, const float* __restrict__ comb, long cbp,
+    uint16_t* __restrict__ out, long op, const float* __restrict__ pre, long pp, long pst,
+    uint16_t* __restrict__ x, uint32_t x_ld, const void* __restrict__ w, uint16_t* __restrict__ y,
+    uint32_t y_ld, uint32_t n, int hc, float eps, float wadd, float mult, uint32_t M,
+    const uint4* __restrict__ rb, const unsigned* __restrict__ par_word, long slot16, R4dPcnRdGeo geo,
+    int xwb) { R4D_IKA_ENTRY();
+    constexpr uint32_t RT = kPcvThreads, NWS = (VT > 0 ? (uint32_t)VT : RT) / kFzWave;
+    __shared__ float lds[NWS];
+    __shared__ float vss[VT > 0 ? VT : 1];
+    __shared__ __align__(16) uint16_t sx[8 * RT];   /* the row's xc */
+    const uint32_t m = blockIdx.x;
+    if (m >= M) return;
+    const uint32_t t = threadIdx.x;
+    const bool act = t < n / 8;
+    const uint32_t i0 = (act ? t : 0) * 8;
+    const float* __restrict__ pr = pre + (long)m * pp;
+    float pj[HCM], pk[HCM], cb[HCM][HCM];
+#pragma unroll
+    for (int k = 0; k < HCM; ++k) {
+        const int kk = k < hc ? k : hc - 1;
+        pj[k] = pr[(long)kk * pst];
+        pk[k] = post[(long)m * ptp + kk];
+#pragma unroll
+        for (int j = 0; j < HCM; ++j) cb[j][k] = comb[(long)m * cbp + (j < hc ? j : hc - 1) * hc + kk];
+    }
+    float xv[8], gv[8];
+    uint4 hw[HCM];
+#pragma unroll
+    for (int j = 0; j < HCM; ++j) hw[j] = *(const uint4*)(h + (long)m * hp + (long)(j < hc ? j : hc - 1) * n + i0);
+    /* x's word: own shard from x, a peer's from region B (the four-rank table: o by three compares, no indexed kernarg) */
+    const long g = (long)m * (long)(n / 8) + (long)(i0 / 8);
+    const int o = (g >= geo.off[1]) + (g >= geo.off[2]) + (g >= geo.off[3]);
+    uint4 xw;
+    if (o == geo.rank) {
+        xw = *(const uint4*)(xin + g * 8);
+    } else {
+        const long base = o == 0 ? geo.off[0] : o == 1 ? geo.off[1] : o == 2 ? geo.off[2] : geo.off[3];
+        const unsigned par = par_word[0] & 1u;
+        xw = rb[((long)par * 4 + o) * slot16 + geo.sh_max + (g - base)];
+        if (xwb && act) *(uint4*)(xin + g * 8) = xw;
+    }
+    if constexpr (WF32) {
+        const float4 g0 = *(const float4*)((const float*)w + i0), g1 = *(const float4*)((const float*)w + i0 + 4);
+        gv[0] = g0.x; gv[1] = g0.y; gv[2] = g0.z; gv[3] = g0.w; gv[4] = g1.x; gv[5] = g1.y; gv[6] = g1.z; gv[7] = g1.w;
+    } else {
+        const uint4 gw = *(const uint4*)((const uint16_t*)w + i0);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) gv[e] = bf16_to_f32(((const uint16_t*)&gw)[e]);
+    }
+    uint16_t ob[HCM][8], xb[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        float v = 0;
+#pragma unroll
+        for (int k = 0; k < HCM; ++k) {
+            if (k >= hc) continue;
+            float u = 0;
+#pragma unroll
+            for (int j = 0; j < HCM; ++j)
+                if (j < hc) u += cb[j][k] * bf16_to_f32(((const uint16_t*)&hw[j])[e]);
+            u += pk[k] * bf16_to_f32(((const uint16_t*)&xw)[e]);
+            const uint16_t ov = f32_to_bf16(u);
+            ob[k][e] = ov;
+            v += pj[k] * ds_bf(ov);
+        }
+        xb[e] = ds_bf16(v);
+        xv[e] = bf16_to_f32(xb[e]);
+    }
+    if (act) {
+#pragma unroll
+        for (int k = 0; k < HCM; ++k)
+            if (k < hc) *(uint4*)(out + (long)m * op + (long)k * n + i0) = *(const uint4*)ob[k];
+        *(uint4*)(x + (size_t)m * x_ld + i0) = *(const uint4*)xb;
+        *(uint4*)(sx + i0) = *(const uint4*)xb;
+    }
+    __syncthreads();
+    float s;
+    if constexpr (VT == 0) {
+        float ss = r4d_lanes_sumsq(sx, n, [](uint16_t q) { return bf16_to_f32(q); });
+        ss = fz_block_sum<NWS>(ss, lds);
+        s = rsqrtf(ss / (float)n + eps);
+    } else {
+        for (uint32_t v = t; v < (uint32_t)VT; v += RT) {
+            float ss = 0.0f;
+            for (uint32_t i = v; i < n; i += (uint32_t)VT) {
+                const float a = bf16_to_f32(sx[i]);
+                ss += a * a;
+            }
+            vss[v] = ss;
+        }
+        __syncthreads();
+        const uint32_t lane = t & (kFzWave - 1), wave = t / kFzWave;
+        for (uint32_t vw = wave; vw < NWS; vw += RT / kFzWave) {
+            const float a = r4d_wave_sum(vss[vw * kFzWave + lane]);
+            if (lane == 0) lds[vw] = a;
+        }
+        __syncthreads();
+        float ss = 0.0f;
+#pragma unroll
+        for (uint32_t q = 0; q < NWS; ++q) ss += lds[q];
+        s = rsqrtf(ss / (float)n + eps);
+    }
+    if (act) {
+        uint16_t yb[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) yb[e] = f32_to_bf16(xv[e] * s * (gv[e] + wadd) * mult);
+        *(uint4*)(y + (size_t)m * y_ld + i0) = *(const uint4*)yb;
+    }
+}
+
 // quant_rt_body's format and scale names.
 bool fz_quant_fmt(const RadArgs* a, int* fmt, int* sc) {
     const char* fs = r4d_gets(a, "format");
@@ -3607,7 +3737,7 @@ int post_collapse_norm_body(const RadArgs* a, RadStream stream, bool l256, bool 
     const float mult = (float)r4d_getf(a, "mult", 1.0);
     const int thr = w1k ? 1024 : r4d_act_threads((int)rows, (int)n);   /* lever BIW: see norm_rope_rt_launch */
     /* lever PCV (DRAFTER round 132, ds41_mix_wv thousands 1): the same op in 16-byte words, the stock's bytes (pcn_vec_kernel) */
-    if (mix_wv_now() / 1000 == 1 && pcv_ok(xi, h, o, x, y, y_ld, w, n, hc, thr)) {
+    if (pcv_on(mix_wv_now()) && pcv_ok(xi, h, o, x, y, y_ld, w, n, hc, thr)) {
         g_pcv_launch.fetch_add(1, std::memory_order_relaxed);
 #define FZ_PCV(WF, VT)                                                                             \
     R4D_EMIT(stream, (pcn_vec_kernel<WF, 4, VT>),                                                  \
@@ -3941,7 +4071,9 @@ extern "C" int rad_mx_stats(long long* out, int n) {
     out[2] = g_mxs_launch.load(std::memory_order_relaxed);   /* lever MXS: of out[0], the LDS-staged launches */
     if (n < 4) return 3;
     out[3] = g_pcv_launch.load(std::memory_order_relaxed);   /* lever PCV: mhc_post_collapse_rmsnorm launches in pcn_vec_kernel */
-    return 4;
+    if (n < 5) return 4;
+    out[4] = g_arpn_launch.load(std::memory_order_relaxed);  /* lever ARPN: pcn_vec_rd_kernel launches (r4d_ds41_pcn_rd) */
+    return 5;
 }
 /* Partials of every chunk of every row of the band, so the projection spreads over workgroups. */
 extern "C" int64_t r4d_rad_mhc_mix_scratch(const RadArgs* a) {
@@ -4054,6 +4186,88 @@ extern "C" int r4d_rad_rope_rows_roundtrip(const RadArgs* a, RadStream s) {
 }
 extern "C" int r4d_rad_mhc_collapse_rmsnorm(const RadArgs* a, RadStream s) {
     return collapse_norm_body(a, s);
+}
+/* Lever ARPN (DRAFTER round 135): the reader of a no-assemble two-shot (pcn_vec_rd_kernel) over mhc_post_collapse_rmsnorm's
+ * operands ([0] x = the message, [1] h, [2] post, [3] comb, [4] out, [5] pre, [6] xc, [7] w, [8] y; params n, hc, eps, wadd,
+ * mult = the stock op's), in the stock op's norm partition (THR = r4d_act_threads(rows, n)). r4d_ds41_pcn_rd_ok: whether it
+ * applies (asked BEFORE the all-reduce is launched without its assemble): the stock op's checks, PCV's (pcv_ok) and x
+ * unpitched (the message). r4d_ds41_pcn_rd: the launch; rb = this rank's scratch (16-byte words), par_word = the instance's
+ * parity word (block 0's), slot16 / off[0..4] / sh_max / rank = the launch's geometry, xw 1 = store the peer words into x. */
+namespace {
+struct PcnRd {
+    long n, hc, rows;
+    long long y_ld;
+    int thr;
+    float eps, wadd, mult;
+};
+int pcn_rd_geom(const RadArgs* a, PcnRd* g) {
+    if (!a || a->n_t < 9) return RAD_E_INVAL;
+    const long n = (long)r4d_geti_or(a, "n", 0), hc = (long)r4d_geti_or(a, "hc", 0);
+    if (n <= 0 || n > 16384 || hc < 2 || hc > 8) return RAD_E_SHAPE;
+    const RadTensor &xi = a->t[0], &h = a->t[1], &po = a->t[2], &cb = a->t[3], &o = a->t[4];
+    const RadTensor &pre = a->t[5], &x = a->t[6], &w = a->t[7], &y = a->t[8];
+    if (!xi.data || !w.data || !y.data) return RAD_E_INVAL;
+    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 65535) return RAD_E_SHAPE;
+    const long rows = xi.shape[0];
+    if (xi.dtype != RAD_BF16 || h.dtype != RAD_BF16 || po.dtype != RAD_F32 || cb.dtype != RAD_F32 ||
+        o.dtype != RAD_BF16 || pre.dtype != RAD_F32 || x.dtype != RAD_BF16 || y.dtype != RAD_BF16)
+        return RAD_E_DTYPE;
+    if (!mat(xi, RAD_BF16, rows, n) || !mat(h, RAD_BF16, rows, hc * n) ||
+        !mat(po, RAD_F32, rows, hc) || !mat(cb, RAD_F32, rows, hc * hc) ||
+        !mat(o, RAD_BF16, rows, hc * n) || o.data == h.data || !mat_s(pre, RAD_F32, rows, hc) ||
+        !mat(x, RAD_BF16, rows, n))
+        return RAD_E_SHAPE;
+    if (xi.stride[0] != n) return RAD_E_STRIDE;   /* the message: unpitched */
+    if (!r4d_contig(&w)) return RAD_E_STRIDE;
+    if (w.dtype != RAD_F32 && w.dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (r4d_numel(&w) < n) return RAD_E_SHAPE;
+    long long My = 0;
+    const long long y_ld = r4d_rows_pitch(&y, n, &My);
+    if (y_ld < 0) return RAD_E_STRIDE;
+    if (My < rows) return RAD_E_SHAPE;
+    const int thr = r4d_act_threads((int)rows, (int)n);
+    if (!pcv_ok(xi, h, o, x, y, y_ld, w, n, hc, thr)) return RAD_E_UNSUPPORTED;
+    g->n = n; g->hc = hc; g->rows = rows; g->y_ld = y_ld; g->thr = thr;
+    g->eps = (float)r4d_getf(a, "eps", 1e-6);
+    g->wadd = (float)r4d_getf(a, "wadd", 0.0);
+    g->mult = (float)r4d_getf(a, "mult", 1.0);
+    return RAD_OK;
+}
+}  // namespace
+extern "C" int r4d_ds41_pcn_rd_ok(const RadArgs* a) {
+    PcnRd g;
+    return pcn_rd_geom(a, &g) == RAD_OK ? 1 : 0;
+}
+extern "C" int r4d_ds41_pcn_rd(const RadArgs* a, RadStream stream, const void* rb, const unsigned* par_word, long slot16,
+                               const int* off5, int sh_max, int rank, int xw) {
+    PcnRd g;
+    const int rc = pcn_rd_geom(a, &g);
+    if (rc != RAD_OK) return R4D_NO(rc);
+    if (!rb || !par_word || !off5 || rank < 0 || rank > 3 || slot16 < 2L * sh_max) return R4D_NO(RAD_E_INVAL);
+    R4dPcnRdGeo geo{};
+    for (int i = 0; i < 5; ++i) geo.off[i] = off5[i];
+    geo.sh_max = sh_max;
+    geo.rank = rank;
+    if (geo.off[0] != 0 || geo.off[4] != (int)(g.rows * g.n / 8)) return R4D_NO(RAD_E_SHAPE);
+    const RadTensor &xi = a->t[0], &h = a->t[1], &po = a->t[2], &cb = a->t[3], &o = a->t[4];
+    const RadTensor &pre = a->t[5], &x = a->t[6], &w = a->t[7], &y = a->t[8];
+    g_arpn_launch.fetch_add(1, std::memory_order_relaxed);
+#define FZ_PCR(WF, VT)                                                                             \
+    R4D_EMIT(stream, (pcn_vec_rd_kernel<WF, 4, VT>),                                               \
+             dim3(r4d_cliff_rows((uint32_t)g.rows, 1, kPcvThreads / kFzWave)), dim3(kPcvThreads), 0, \
+             (uint16_t*)xi.data, (const uint16_t*)h.data,                                          \
+             (long)h.stride[0], (const float*)po.data, (long)po.stride[0],                         \
+             (const float*)cb.data, (long)cb.stride[0], (uint16_t*)o.data, (long)o.stride[0],      \
+             (const float*)pre.data, (long)pre.stride[0], (long)pre.stride[1], (uint16_t*)x.data,  \
+             (uint32_t)x.stride[0], (const void*)w.data, (uint16_t*)y.data, (uint32_t)g.y_ld,      \
+             (uint32_t)g.n, (int)g.hc, g.eps, g.wadd, g.mult, (uint32_t)g.rows,                    \
+             (const uint4*)rb, par_word, slot16, geo, xw)
+#define FZ_PCR_T(WF)                                                                               \
+    return g.thr == 1024 ? FZ_PCR(WF, 1024) : g.thr == 512 ? FZ_PCR(WF, 512) : FZ_PCR(WF, 256)
+    if (w.dtype == RAD_F32) FZ_PCR_T(true);
+    FZ_PCR_T(false);
+#undef FZ_PCR_T
+#undef FZ_PCR
 }
 extern "C" int r4d_rad_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream s) {
     return post_collapse_norm_body(a, s, false);
