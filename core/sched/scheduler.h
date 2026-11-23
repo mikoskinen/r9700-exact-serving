@@ -194,6 +194,7 @@ struct SchedReq {
         int32_t home = 0, lent = 0;
         int32_t why[9] = {};
         int32_t srf_out = 0, srf_held = 0;   /* tp8 loop P44: plans it sat out / its admission was held (fn4 sched_srf) */
+        int32_t lent_bg = 0;   /* tp8 loop P58 (lever CDP, fn4 pp_cold_bg 1): of `lent`, the chunks lent to idle BG lanes */
         int64_t t0_us = 0;
     } lst;
     /* tp8 dev D11 (RADIANCE_PP_BG_HOLD_MS): when this newcomer was first held out of its home's MIXED step for the BG lanes'
@@ -719,6 +720,8 @@ public:
     int64_t ctx_pending() const;
 
     const StepPlan&      plan() const { return plan_; }
+    /* tp8 loop P58 (lever CDP): the planned step is a BG lane's carrying only a lone cold prompt's chunks (the frame's bit 128) */
+    bool                 cold_bg_step() const { return cold_bg_step_; }
     const ChunkGeometry& geometry() const { return geo_; }
     DraftController&     draft() { return draft_; }
     LookupGate&          lookup_gate() { return lookup_; }
@@ -1278,6 +1281,11 @@ private:
     int64_t lane_reserve(int64_t budget);
     void    lane_take_inbox();
     void    lane_split_own();
+    /* tp8 loop P58 (lever CDP): this lane's plan holds no decode row and no other lane runs a sequence of its own (the lanes' lock held) */
+    bool    lane_cold_alone() const;
+    /* tp8 loop P58: this step (a BG lane's) carries only chunks a lone cold prompt lent it under fn4 pp_cold_bg 1 -- its frame's bit
+     * 128, so the follower runs it whole as a decode lane's step (set by lane_take_inbox at every plan) */
+    bool    cold_bg_step_ = false;
     void    lane_split_mixed(StepEntry& e);   /* tp8 dev M5b */
     bool    lane_split_bg(StepEntry& e, int* why = nullptr);   /* tp8 dev M8 (RADIANCE_PP_BG_LANE=1): e lent whole to the BG lane */
     bool    lane_bg_hold(StepEntry& e, int why);   /* tp8 dev D11 (RADIANCE_PP_BG_HOLD_MS): e left out of this step for the BG lanes */

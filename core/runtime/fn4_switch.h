@@ -675,6 +675,15 @@
  *                   reference); elsewhere 4 = 2; at 2 / 3 the fold keeps its own WMMA kernel. 5 (QUEUE X15b / X15c; plugin
  *                   ds41-swk 104f670 / b2cca12) -- 4 at K = 2 only: the K = 2.5 layers under exl3_x3d 5 run SWK's own twins (the
  *                   fold's K2.5 twins lost to them, Xeon GPU2 slots s6 / s7); the arm the cards run (ORDER 14:46 4 (a)).
+ *   pp_cold_bg      scheduler, the two-node LEADER (tp8 loop P58, lever CDP; 118 here, after exl3_x6w): 1 -- a LONE cold prompt (its
+ *                   home lane plans a step of prompt rows only and no other lane runs a sequence of its own) lends its chunks to the
+ *                   BG lanes too where one is idle (no step in flight, an empty inbox), not only to the decode lanes: up to
+ *                   --pp-lanes chunks in flight instead of the decode lanes' count, so the lane round trip (head, X1, the
+ *                   follower's pass, X2, tail, plan) stops gating the next head. Such a step's frame carries flag bit 128 and the
+ *                   follower runs it WHOLE as a decode lane's (no RADIANCE_PP_SEG_LAYERS segments). The chunks are the ones the
+ *                   walk lends today (the one-process grid, lane_alone_chunk; a KV refusal stops the walk): rule A, the same
+ *                   tokens. 0 = today (M8: a cold prompt's chunks keep to the decode lanes). Read at every lending walk; the
+ *                   leader's (not a follower switch, not handed over). Unset: the start's RADIANCE_PP_COLD_BG (0 / 1).
  *   pp_tband       engine, the two-node LEADER (tp8 loop D39, the TAIL band; 97 here, after exl3_x3d_pf): 1 -- a BG lane's step of
  *                   fresh prompts runs as a tail band pass (the follower over [h, t - j) + layer t - j's key chain, the leader's tail
  *                   from t - j); 0 -- such a step runs W(h, t)'s (the band layer stays declared on the leader, so the KV pool is the
@@ -915,7 +924,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kRouteCopyOv, kDs41Wmk, kDs41Moe1, kSchedTailGrid, kDraftDcap, kDraftDcapN, kExl3Dng, kDs41F32Dec,
               kExl3Xr, kSchedTailInner, kStageLone, kDraftCostAge, kDraftShortBlk, kDs41Prefetch, kDs41AttnDec, kDs41Sphc,
               kDs41SphcAttn, kDs41SphcSeg, kPpBgRoom, kPpBgJoinMs, kDs41Twin, kDs41Tsk, kDraftHeadCut,
-              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kSwitches };
+              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSwitches };
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
  * runs (note_sched). */
 bool sched_switch(int i);
@@ -1096,6 +1105,8 @@ bool pp_tband_bound(int* ms, int* h);
  * chain declared and issued for all-top-1 steps); sample_narrow_env is the start's env alone (the sampler's declare). */
 int  sample_narrow();
 int  sample_narrow_env();
+/* tp8 loop P58 (pp_cold_bg, lever CDP): the switch once set, else RADIANCE_PP_COLD_BG at start (0 = off); read at every lending walk. */
+int  pp_cold_bg();
 /* Lever TI: the plugin's source of a CONV group's window at a row inside a step (rad_ckpt_conv_src): for rank `rank`, the
  * device address of the step's mapped token ids (one i32 a row, in the batch's row order) and the window's ids `ctx`
  * (conv_width - 1). 1 when a plugin serves it, else 0. */

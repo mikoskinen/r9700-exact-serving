@@ -956,6 +956,7 @@ int Engine::pp_frame(const RadBatch* b, bool run, std::vector<uint8_t>* out, con
     if (run && pp_ship_rband_) h.flags |= 32;  /* tp8 loop P41: a reverse pass (the follower's parts start at the band layer h - 1) */
     if (run && pp_ship_rkeys_) h.flags |= 64;  /* tp8 loop P41 step 5: X1 in the keys form (the follower stores layer h - 1's keys) */
     if (run && lane >= 0 && lane < 32 && ((pp_relay_mask_ >> lane) & 1u)) h.flags |= 16;   /* tp8 MERGE: a relay lane's BG step (bit 8 = D39's tail band on the dev line) */
+    if (run && sched_of(lane).cold_bg_step()) h.flags |= 128;   /* tp8 loop P58 (lever CDP): a lone cold prompt's chunk on a BG lane, run whole */
     if (run) {
         h.n_fn4 = fn4::kSwitches;
         fn4::requests(h.fn4_n, h.fn4_v);
@@ -1699,6 +1700,7 @@ int Engine::follower_loop() {
      * card ahead of the running one; RADIANCE_PP_SEG_TEST_WAIT_MS (host tests): wait that long for a frame at each gap. */
     const std::vector<int32_t> segs = pp_segments();
     int64_t seg_rows = 512, seg_ahead = 1, seg_wait_ms = 0;
+    int64_t cold_bg_n = 0;   /* tp8 loop P58 (lever CDP): BG lane steps of lone cold prompts' chunks run whole (frame bit 128) */
     /* only passes with decode rows beside their prompt rows (a newcomer's MIXED step: another lane decodes) unless
      * RADIANCE_PP_SEG_PREFILL=1 (a lone prefill chunk too: its segments cost a boundary each and nothing decodes beside it) */
     bool seg_prefill = false;
@@ -2071,9 +2073,15 @@ int Engine::follower_loop() {
         }
         /* tp8 dev M4: the pass's parts -- [h, t) whole, or its segments at the declared boundaries */
         std::vector<std::pair<int, int>> parts;
-        const bool split = may_split && !segs.empty() && b->n_tok >= seg_rows &&
+        /* tp8 loop P58 (lever CDP): a BG lane's step of a lone cold prompt's chunks (frame bit 128, the leader's fn4 pp_cold_bg 1)
+         * runs whole, as the decode lane's step it stands in for */
+        const bool cold_bg = (h.flags & 128) != 0;
+        const bool split = may_split && !segs.empty() && b->n_tok >= seg_rows && !cold_bg &&
                            (seg_prefill || b->phase == RAD_PHASE_MIXED || b->n_tok_decode > 0 || (seg_bg >= 0 && h.lane >= seg_bg) ||
                             (h.flags & 16));   /* tp8 MERGE bit 32: a relay lane's BG step, segmented as a BG lane's (header bit 16 here) */
+        if (cold_bg && cold_bg_n++ == 0)
+            RAD_INFO("follower: lever CDP (tp8 loop P58): step %d of BG lane %d carries a lone cold prompt's chunk (%d rows): it runs "
+                     "whole, as a decode lane's step (the first such step of the run)", h.step, h.lane, (int)b->n_tok);
         if (split) {
             /* tp8 loop D33: the set's boundaries (0 = every declared one: the program before D33) */
             const int sv = segset_now();
@@ -2263,7 +2271,7 @@ int Engine::follower_loop() {
             PpNodeIdle* n;
             NiBg(PpNodeIdle* p, bool on) : n(p && on && p->split ? p : nullptr) { if (n) ++n->bg_depth; }
             ~NiBg() { if (n) --n->bg_depth; }
-        } ni_bg(pp_ni_, seg_bg >= 0 && lane >= seg_bg);
+        } ni_bg(pp_ni_, seg_bg >= 0 && lane >= seg_bg && !cold_bg);   /* tp8 loop P58: a lone cold prompt's chunk is no BG work */
         for (size_t k = 0; k < parts.size(); ++k) {
             if (k > 0) {
                 /* the segment k - 1 - ahead must have run before segment k goes out (ahead 1: one queued behind the

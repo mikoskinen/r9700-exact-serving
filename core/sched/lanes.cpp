@@ -1,6 +1,7 @@
 /* lanes.cpp -- tp8 S5: a two-node pipeline's lanes (lanes.h): the set, the routing of requests, and
  * the scheduler's cross-lane halves (a newcomer's chunk split into one piece a lane). */
 #include "lanes.h"
+#include "runtime/fn4_switch.h"   /* tp8 loop P58: fn4 pp_cold_bg */
 
 #include "server/sink.h"
 
@@ -515,6 +516,7 @@ int64_t Scheduler::lane_reserve(int64_t budget) {
 
 /* The pieces other lanes lent this one, appended to its plan as prefill entries of their home lane. */
 void Scheduler::lane_take_inbox() {
+    cold_bg_step_ = false;   /* tp8 loop P58: set below for a BG lane's step of lone-cold chunks only */
     if (!lanes_ || n_lanes_ <= 1) return;
     std::vector<LaneSet::Piece> got;
     lanes_->take_locked(lane_, &got);
@@ -614,6 +616,13 @@ void Scheduler::lane_take_inbox() {
         lanes_->note_bg_step_locked(newc, rows);
         lanes_->note_bg_take_locked(lane_, rows, mono_us());   /* tp8 loop P23b: the step's plan time, for the BG lane's us a row */
     }
+    /* tp8 loop P58 (lever CDP): a BG lane's step of chunks lent by lone cold prompts under fn4 pp_cold_bg 1 only -- its frame says
+     * so (bit 128) and the follower runs it whole, as the decode lane's step it stands in for */
+    if (!got.empty() && lanes_->is_bg(lane_) && !lanes_->relay_bg(lane_)) {
+        bool all = true;
+        for (const LaneSet::Piece& p : got) all = all && p.cold;
+        cold_bg_step_ = all;
+    }
     for (LaneSet::Piece& p : got) {
         if (Scheduler* home = lanes_->lane(p.home)) {
             auto it = home->by_id_.find(p.e.seq);
@@ -643,6 +652,7 @@ void Scheduler::lane_return_pieces() {
         p.home = e.home;
         p.e = e;
         p.e.home = -1;
+        p.cold = cold_bg_step_;   /* tp8 loop P58: a lone cold prompt's chunk stays one (its next try is run whole too) */
         lanes_->lend_locked(lane_, p, /*count=*/false);
         if (Scheduler* home = lanes_->lane(e.home)) {
             auto it = home->by_id_.find(e.seq);
@@ -686,6 +696,19 @@ int64_t Scheduler::lane_alone_chunk(const SchedReq& s, Request& r, int64_t targe
  * preempting. Where the leader's head writes state (LaneSet::head_state: a cut W(h > 0, t)), a chunk that takes a
  * snapshot is never followed by its sequence's next chunk before its commit (its home's own: nothing lent behind it;
  * a lent one: the last lent, its home holds the sequence until it commits). */
+/* tp8 loop P58 (lever CDP): this lane's plan holds prompt rows only and every other lane runs no sequence of its own (its running
+ * and waiting sets empty; lent pieces are no sequence of a borrower's): a lone cold prompt, the only work of the pipeline. */
+bool Scheduler::lane_cold_alone() const {
+    for (const StepEntry& e : plan_.e)
+        if (!e.is_prefill) return false;
+    for (int q = 0; q < n_lanes_; ++q) {
+        if (q == lane_) continue;
+        const Scheduler* o = lanes_->lane(q);
+        if (o && (!o->running_.empty() || !o->waiting_.empty())) return false;
+    }
+    return true;
+}
+
 void Scheduler::lane_split_own() {
     if (!lanes_ || n_lanes_ <= 1 || !lanes_->split_on()) return;
     const std::vector<int>& order = lanes_->planners_locked();
@@ -698,6 +721,13 @@ void Scheduler::lane_split_own() {
                                                                          : cfg_.max_tok;
     /* tp8 dev M8: the BG lanes (RADIANCE_PP_BG_LANE=k) -- whole newcomers beside decode rows go to them; they lend nothing */
     const bool bg = lanes_->bg_lane() >= 0;
+    /* tp8 loop P58 (lever CDP, fn4 pp_cold_bg 1): a LONE cold prompt -- this lane plans no decode row and no other lane runs a
+     * sequence of its own -- lends its chunks to the BG lanes too, each with an empty inbox (its step in flight, if any, is then
+     * one of these chunks: nothing else is running), so up to --pp-lanes chunks are in flight, not the decode lanes' count, and
+     * the lane round trip (head, X1, the follower's pass, X2, tail, plan) stops gating the next head. The chunks are the walk's
+     * own (lane_alone_chunk: the one-process grid), so the tokens are one process's (rule A); a KV refusal stops the walk as
+     * before. 0 = M8's rule (a cold prompt's chunks keep to the decode lanes). */
+    const bool cold_bg = bg && fn4::pp_cold_bg() > 0 && lane_cold_alone();
     std::vector<size_t> bg_out;   /* this plan's entries lent whole to the BG lane, taken out after the walk */
     for (size_t ei = 0; ei < plan_.e.size(); ++ei) {
         StepEntry& e = plan_.e[ei];
@@ -772,7 +802,10 @@ void Scheduler::lane_split_own() {
         size_t j = 0;
         for (; j < order.size() && p < (dpiece ? s.bi_end : target); ++j) {
             const int to = order[j];
-            if (lanes_->is_bg(to) || lanes_->relay_bg(to)) continue;   /* tp8 dev M8: a cold prompt's chunks keep to the decode lanes (tp8 MERGE: and off a relay lane) */
+            const bool to_bg = lanes_->is_bg(to) || lanes_->relay_bg(to);
+            /* tp8 dev M8: a cold prompt's chunks keep to the decode lanes (tp8 MERGE: and off a relay lane); tp8 loop P58: a lone
+             * one's also go to a BG lane with an empty inbox under fn4 pp_cold_bg 1 (never a relay lane, never a D piece) */
+            if (to_bg && !(cold_bg && !dpiece && !lanes_->relay_bg(to) && lanes_->inbox_n_locked(to) == 0)) continue;
             int64_t ck = -1;
             const int64_t n = dpiece ? lane_d_piece(s, p, &ck) : lane_alone_chunk(s, r, target, p, &ck);
             if (n <= 0) break;
@@ -818,7 +851,16 @@ void Scheduler::lane_split_own() {
             pc.e.n_accepted = 1;
             /* its snapshot, reserved as the home's plan reserves one; commit_checkpoint at its commit (lane_piece_done) */
             if (ck > 0) reserve_ckpt(pc.e, r, ck, (int32_t)(ck - p - 1));
+            pc.cold = to_bg;   /* tp8 loop P58: the BG lane's step is run whole on the follower (frame bit 128) */
             lanes_->lend_locked(to, pc);
+            if (to_bg) {
+                ++s.lst.lent_bg;
+                if (lanes_->note_cold_bg_locked(n))
+                    RAD_INFO("lanes: lever CDP (fn4 pp_cold_bg 1, tp8 loop P58): request %llu's chunk [%lld, %lld) lent to the idle BG "
+                             "lane %d -- a lone cold prompt's chunks go to the BG lanes too (up to %d in flight), run whole on the "
+                             "follower (the first such chunk of the run)", (unsigned long long)r.id, (long long)p,
+                             (long long)(p + n), to, n_lanes_);
+            }
             undo.to.emplace_back(to, pc.e.ctx_len);
             s.lent += (int32_t)n;
             ++s.lent_pending;
@@ -1238,10 +1280,11 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
      * HTTP / tokeniser part (the client's TTFT less both figures), this wait and the prompt's own time on the line */
     const double wait_ms = s.arrived_us > 0 && s.lst.t0_us >= s.arrived_us ? (double)(s.lst.t0_us - s.arrived_us) / 1000.0 : -1.0;
     const double adm_ms = s.arrived_us > 0 && s.admitted_us >= s.arrived_us ? (double)(s.admitted_us - s.arrived_us) / 1000.0 : -1.0;
-    RAD_INFO("lanes: request %llu's prompt of %lld tokens: %d chunk(s) planned by its lane %d, %d lent to other lanes; "
+    RAD_INFO("lanes: request %llu's prompt of %lld tokens: %d chunk(s) planned by its lane %d, %d lent to other lanes%s; "
              "%s; first chunk's plan to its first token %.1f ms; at the scheduler %.1f ms before that plan (admitted after %.1f "
              "ms; -1 = not stamped)%s", (unsigned long long)s.req->id,
              (long long)s.req->prompt.size(), (int)s.lst.home, lane_, (int)s.lst.lent,
+             s.lst.lent_bg ? fmt(" (%d of them to idle BG lanes: lever CDP, fn4 pp_cold_bg 1)", (int)s.lst.lent_bg).c_str() : "",
              why.empty() ? "every chunk after a home chunk lent" : why.c_str(),
              (double)(mono_us() - s.lst.t0_us) / 1000.0, wait_ms, adm_ms,
              s.lst.srf_out || s.lst.srf_held

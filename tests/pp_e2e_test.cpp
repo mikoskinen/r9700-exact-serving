@@ -1228,6 +1228,114 @@ TEST(a_cold_prompt_at_two_lanes_is_one_processes_tokens_and_chunk_plan) {
     }
 }
 
+/* tp8 loop P58 (lever CDP, fn4 pp_cold_bg = core switch 118, RADIANCE_PP_COLD_BG its start value): a LONE cold prompt lends its
+ * chunks to the idle BG lanes too. BEST's lane form (--pp-lanes 4 with two BG lanes, SEG_LAYERS segments, READY_FIRST) at W(0,2)
+ * and the wrap-around cut W(1,3) with the KV copy checked, and 3 lanes with one BG lane at W(0,2); one start each with the env on,
+ * then the switch 0 and 1 again in process (POST /admin/fn4): four multi-chunk prompts in turn -- two cold, a prefix hit on the first
+ * one's rows with its own cold rest, a third cold one -- serve one process's greedy tokens AND its chunk plan in every arm; at 1 the
+ * leader names the lever and lends chunks to BG lanes ('of them to idle BG lanes'), the follower runs those steps WHOLE (frame bit
+ * 128: its lever line, and no split pass for them), every KV copy byte-equal. */
+TEST(p58_cold_bg_lends_a_lone_cold_prompts_chunks_to_idle_bg_lanes_with_one_process_tokens_and_plan) {
+    REQUIRE(world().ok);
+    const std::vector<int32_t> a = prompt_ids(5801, 700), b = prompt_ids(5802, 1000), d = prompt_ids(5804, 900);
+    std::vector<int32_t> c(a.begin(), a.begin() + 520);
+    {
+        const std::vector<int32_t> rest = prompt_ids(5803, 420);
+        c.insert(c.end(), rest.begin(), rest.end());
+    }
+    const std::vector<const std::vector<int32_t>*> ps = { &a, &b, &c, &d };
+    /* a 2-token request after each POST puts the switch in force (applied at a step's release: the test kit's setsw does the same);
+     * the reference sends it too, so the prefix cache holds the same */
+    const std::vector<int32_t> tiny = prompt_ids(5809, 2);
+    std::vector<std::vector<int32_t>> ref;
+    std::vector<std::pair<int, int>> ref_plan;
+    {
+        Serving one;
+        REQUIRE(one.start("", { "--max-num-seqs", "6" }, { "RADIANCE_LOG_STEPS=1" }));
+        for (size_t i = 0; i < ps.size(); ++i) {
+            if (i == 2 || i == 3) (void)complete(one.port, tiny, 2);
+            ref.push_back(complete(one.port, *ps[i], 24));
+        }
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+        ref_plan = chunks_of(one.lead.output());
+    }
+    CHECK(ref_plan.size() >= 12);
+    struct Arm { int lanes; const char* cut; int bg; };
+    for (const Arm arm : { Arm{ 4, "0,2", 2 }, Arm{ 4, "1,3", 2 }, Arm{ 3, "0,2", 1 } }) {
+        std::vector<std::string> env = cat(kSplitEnv, { "RADIANCE_LOG_STEPS=1", "RADIANCE_PP_COLD_BG=1", "RADIANCE_PP_SEG_AHEAD=0",
+                                                        "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_READY_FIRST=1",
+                                                        "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" });
+        env.push_back(arm.bg == 1 ? "RADIANCE_PP_BG_LANE=1" : "RADIANCE_PP_BG_LANE=2");
+        Serving sv;
+        REQUIRE(sv.start(arm.cut, { "--max-num-seqs", "6", "--pp-lanes", std::to_string(arm.lanes) }, env));
+        std::vector<std::vector<int32_t>> got;
+        int posts = 0;
+        for (size_t i = 0; i < ps.size(); ++i) {
+            if (i == 2 || i == 3) {   /* the third prompt at pp_cold_bg 0 (today's walk), the fourth at 1 again */
+                Call cl;
+                std::string out;
+                const int st = cl.send(sv.port, "/admin/fn4", json{ { "pp_cold_bg", i == 2 ? 0 : 1 } }.dump()) ? cl.read(&out) : -1;
+                CHECK_EQ(st, 200);
+                if (st == 200) ++posts;
+                else fprintf(stderr, "    POST pp_cold_bg: %d %s\n", st, out.c_str());
+                (void)complete(sv.port, tiny, 2);
+            }
+            got.push_back(complete(sv.port, *ps[i], 24));
+        }
+        {   /* a value out of range is refused by name */
+            Call cl;
+            std::string out;
+            const int st = cl.send(sv.port, "/admin/fn4", json{ { "pp_cold_bg", 2 } }.dump()) ? cl.read(&out) : -1;
+            CHECK(st != 200);
+            CHECK(out.find("pp_cold_bg takes 0") != std::string::npos);
+        }
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        const std::vector<std::pair<int, int>> plan = chunks_of(llog);
+        int differ = 0;
+        REQUIRE_EQ(ref.size(), got.size());
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!ref[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        /* the chunks lent to BG lanes, from the prompts' lanes lines */
+        long long to_bg = 0;
+        int prompts_bg = 0;
+        const char* key = " of them to idle BG lanes: lever CDP";
+        for (size_t at = llog.find(key); at != std::string::npos; at = llog.find(key, at + 1)) {
+            const size_t o = llog.rfind(" (", at);
+            if (o != std::string::npos) to_bg += std::atoll(llog.c_str() + o + 2);
+            ++prompts_bg;
+        }
+        long long whole = 0;
+        for (size_t at = flog.find("follower: lever CDP (tp8 loop P58)"); at != std::string::npos;
+             at = flog.find("follower: lever CDP (tp8 loop P58)", at + 1))
+            ++whole;
+        long long fsplit = -1;   /* the follower's split passes: none of a lone cold prompt's (no other work in this case) */
+        if (const size_t at = flog.rfind(" passes ran in "); at != std::string::npos)
+            if (const size_t b0 = flog.rfind("follower: ", at); b0 != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b0, "follower: %lld passes ran in", &fsplit);
+        fprintf(stderr, "    %d lanes, BG lanes %d, W(%s): %d of %zu requests differ, plan %s (%zu chunks, one process %zu); %d prompt(s) "
+                        "lent %lld chunk(s) to BG lanes; follower lever line %lld, split passes %lld; KV copy %s\n", arm.lanes, arm.bg, arm.cut,
+                differ, ref.size(), plan == ref_plan ? "identical" : "DIFFERENT", plan.size(), ref_plan.size(), prompts_bg, to_bg, whole, fsplit,
+                flog.find("NOT the owner's bytes") == std::string::npos ? "byte-equal" : "DIFFERS");
+        CHECK_EQ(differ, 0);
+        CHECK(plan == ref_plan);
+        CHECK_EQ(posts, 2);
+        CHECK(llog.find("lanes: lever CDP (fn4 pp_cold_bg 1, tp8 loop P58)") != std::string::npos);
+        CHECK_EQ(prompts_bg, 3);   /* the first, second and fourth prompts ran at 1; the third (switch 0) lends none to a BG lane */
+        CHECK_EQ(fsplit, 0LL);
+        CHECK(to_bg > 0);
+        CHECK_EQ(whole, 1LL);    /* named once a run */
+        CHECK(flog.find("NOT the owner's bytes") == std::string::npos);
+        if (differ || plan != ref_plan)
+            fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 30).c_str());
+    }
+}
+
 /* tp8 loop P34 (RADIANCE_PP_SPAN_FIRST=F with RADIANCE_PP_SPAN_SHORT): the switch acts only where the chunk geometry has a
  * checkpoint interval (a linear state, or a window under a prefix cache: sched_test lanes_span_first_* cuts DeepSeek's plan,
  * window keys and every row checked); the four-layer llama here has neither, so at 2 lanes W(0,2) / W(1,3) and 3 lanes W(0,3)
