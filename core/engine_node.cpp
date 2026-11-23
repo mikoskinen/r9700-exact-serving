@@ -888,6 +888,13 @@ int Engine::pp_serve_setup() {
                      "copied layer's held blocks, a cursor a layer walking them in order, so the whole pool is compared every %d "
                      "checks at a %d-th of the cost (the follower CRCs the range the frame names)",
                      pp_kv_check_roll_, pp_kv_check_roll_, pp_kv_check_roll_, pp_kv_check_roll_);
+            /* tp8 loop D85b: the cursor paced to the pool's growth (unset = D85's cursor) */
+            if (env_ms("RADIANCE_PP_KV_CHECK_ROLL_PACE", 0) == 1) {
+                pp_kv_roll_pace_ = true;
+                RAD_INFO("two-node pipeline: RADIANCE_PP_KV_CHECK_ROLL_PACE=1 (tp8 loop D85b): each check also takes the blocks a "
+                         "layer's held top grew by since its last check, so a sweep of [0, held top) ends within %d checks however "
+                         "fast the pool grows", pp_kv_check_roll_);
+            }
         }
         /* tp8 loop P37: the check's timing under lanes (the leader plans; the follower compares whenever it arrives) */
         if (const char* v = std::getenv("RADIANCE_PP_KV_CHECK_DEFER"); v && std::atoi(v) > 0 && cfg_.pp_rank == 0) {
@@ -1505,7 +1512,8 @@ int Engine::pp_kv_crc(int32_t group, int32_t slot, int64_t first, int64_t count,
 
 /* The leader: [n, then per copied layer: group, layer, blocks, crc, bytes] after trunk step pp_steps_shipped_ (form 0:
  * blocks [0, held top)); under tp8 loop D85 (RADIANCE_PP_KV_CHECK_ROLL=K) [n, then per copied layer: group, layer, first,
- * count, held top, crc, bytes] (form 1, the frame's aux): the layer's cursor's next ceil(top / K) blocks, wrapping at top. */
+ * count, held top, crc, bytes] (form 1, the frame's aux): the layer's cursor's next ceil(top / K) blocks, wrapping at top
+ * (tp8 loop D85b, RADIANCE_PP_KV_CHECK_ROLL_PACE=1: + the blocks the layer's held top grew by since its last check). */
 void Engine::pp_kv_check_send() {
     std::vector<std::array<int32_t, 3>> regs;
     {
@@ -1515,6 +1523,7 @@ void Engine::pp_kv_check_send() {
     }
     const int K = pp_kv_check_roll_;
     if (K > 1 && pp_kv_roll_cur_.size() < regs.size()) pp_kv_roll_cur_.resize(regs.size(), 0);
+    if (K > 1 && pp_kv_roll_pace_ && pp_kv_roll_top_.size() < regs.size()) pp_kv_roll_top_.resize(regs.size(), -1);
     std::vector<int64_t> body(1, 0);
     for (size_t i = 0; i < regs.size(); ++i) {
         const auto& c = regs[i];
@@ -1522,7 +1531,15 @@ void Engine::pp_kv_check_send() {
         int64_t first = 0, count = top;
         if (K > 1) {
             first = pp_kv_roll_cur_[i] < top ? pp_kv_roll_cur_[i] : 0;
-            count = std::min<int64_t>((top + K - 1) / K, top - first);
+            int64_t want = (top + K - 1) / K;
+            /* tp8 loop D85b: + the growth since this layer's last check (none at its first check or after the top fell): the gap
+             * top - cursor then shrinks by >= ceil(top / K) a check, so a sweep ends within K checks */
+            if (pp_kv_roll_pace_) {
+                const int64_t prev = pp_kv_roll_top_[i];
+                if (prev >= 0 && top > prev) want += top - prev;
+                pp_kv_roll_top_[i] = top;
+            }
+            count = std::min<int64_t>(want, top - first);
             pp_kv_roll_cur_[i] = first + count >= top ? 0 : first + count;
         }
         uint32_t crc = 0;
