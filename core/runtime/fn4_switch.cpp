@@ -495,14 +495,15 @@ int env_pp_wait_steal() {
     return env;
 }
 
-/* tp8 loop P67 (lever RBG): RADIANCE_PP_BG_RESTORE=1 at start (anything else, or unset, is 0). */
+/* tp8 loop P67 (lever RBG): RADIANCE_PP_BG_RESTORE=1 at start; 2 = + tp8 loop P77 (lever RBH: a restore entry with no BG lane to take it
+ * is held for one, its snapshot pinned); anything else, or unset, is 0. */
 int env_pp_bg_restore() {
     static const int env = [] {
         const char* e = std::getenv("RADIANCE_PP_BG_RESTORE");
         if (!e || !*e) return 0;
-        if (e[1] == 0 && (e[0] == '0' || e[0] == '1')) return e[0] - '0';
-        std::fprintf(stderr, "radiance: RADIANCE_PP_BG_RESTORE=%s is not 0 / 1 (a follow-up turn's restore lent to a BG lane): 0 "
-                             "(tp8 loop P67)\n", e);
+        if (e[1] == 0 && e[0] >= '0' && e[0] <= '2') return e[0] - '0';
+        std::fprintf(stderr, "radiance: RADIANCE_PP_BG_RESTORE=%s is not 0 / 1 / 2 (a follow-up turn's restore lent to a BG lane; 2: held for "
+                             "one, tp8 loop P77): 0 (tp8 loop P67)\n", e);
         return 0;
     }();
     return env;
@@ -2091,9 +2092,11 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kPpBgRestore) {       /* tp8 loop P67: the leader's scheduler, read at every plan of a decode lane */
-        if (v < 0 || v > 1) {
-            if (err) *err = "pp_bg_restore takes 0 (a follow-up turn's snapshot restore stays on its home lane's MIXED step, as before) or 1 "
-                            "(its rest goes to a BG lane with the restore, the snapshot pinned until the piece commits; lever RBG, tp8 loop P67)";
+        if (v < 0 || v > 2) {
+            if (err) *err = "pp_bg_restore takes 0 (a follow-up turn's snapshot restore stays on its home lane's MIXED step, as before), 1 "
+                            "(its rest goes to a BG lane with the restore, the snapshot pinned until the piece commits; lever RBG, tp8 loop P67) "
+                            "or 2 (1 + a restore no BG lane can take now is held for one, its snapshot pinned, up to RADIANCE_PP_LONG_BG_HOLD_MS; "
+                            "lever RBH, tp8 loop P77)";
             return false;
         }
         return true;

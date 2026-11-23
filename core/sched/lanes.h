@@ -366,6 +366,12 @@ public:
     bool note_rbg_locked(bool whole) { ++(whole ? rbg_whole_ : rbg_long_); return rbg_whole_ + rbg_long_ == 1; }
     void note_rbg_done_locked() { ++rbg_done_; }
     void note_rbg_back_locked() { ++rbg_back_; }
+    /* tp8 loop P77 (lever RBH, fn4 pp_bg_restore 2): a restore entry held for a BG lane (one count a plan; true the first time: the caller
+     * names the lever once a run), a held restore then lent / run home (the bound out, or a refusal), and the hold's pins taken / released */
+    bool note_rbh_held_locked() { return rbh_held_++ == 0; }
+    void note_rbh_lent_locked() { ++rbh_lent_; }
+    void note_rbh_home_locked() { ++rbh_home_; }
+    void note_rbh_pin_locked(bool pin) { ++(pin ? rbh_pins_ : rbh_unpins_); }
     /* tp8 loop P59b (RADIANCE_PP_LONG_BG_HOLD_MS=H, 0 .. 60000, default 5000): with no idle BG lane and nothing of the prompt in flight,
      * its chunk is held too -- out of the home's step, planned again at the next -- for up to H ms from its first such hold, so a second
      * long prompt on the lane (or BG lanes busy with newcomers for a moment) does not fall back to a MIXED chunk that arms the
@@ -407,6 +413,9 @@ public:
         int64_t wst_held = 0, wst_held_hold = 0;
         /* tp8 loop P67 (lever RBG): restores lent whole / as LBG's first piece, their pieces committed, taken back by a failed build */
         int64_t rbg_whole = 0, rbg_long = 0, rbg_done = 0, rbg_back = 0;
+        /* tp8 loop P77 (lever RBH): plans a restore entry was held for a BG lane, held restores later lent / run home, the hold's pins
+         * taken / released (equal once nothing is held) */
+        int64_t rbh_held = 0, rbh_lent = 0, rbh_home = 0, rbh_pins = 0, rbh_unpins = 0;
     };
     Counts counts() const {
         std::lock_guard<std::mutex> lk(*mu_);
@@ -451,6 +460,11 @@ public:
         c.rbg_long = rbg_long_;
         c.rbg_done = rbg_done_;
         c.rbg_back = rbg_back_;
+        c.rbh_held = rbh_held_;
+        c.rbh_lent = rbh_lent_;
+        c.rbh_home = rbh_home_;
+        c.rbh_pins = rbh_pins_;
+        c.rbh_unpins = rbh_unpins_;
         return c;
     }
     void note_lent_locked(int64_t rows, bool tok) { rows_ += rows; if (tok) ++tok_; }
@@ -478,6 +492,7 @@ private:
     int64_t wst_n_ = 0, wst_bound_ = 0, wst_card_ = 0;   /* tp8 loop P65 (lever WST) */
     int64_t wst_held_ = 0, wst_held_hold_ = 0;           /* tp8 loop P76 (lever WSH) */
     int64_t rbg_whole_ = 0, rbg_long_ = 0, rbg_done_ = 0, rbg_back_ = 0;   /* tp8 loop P67 (lever RBG) */
+    int64_t rbh_held_ = 0, rbh_lent_ = 0, rbh_home_ = 0, rbh_pins_ = 0, rbh_unpins_ = 0;   /* tp8 loop P77 (lever RBH) */
     int64_t long_hold_ms_ = 5000;           /* RADIANCE_PP_LONG_BG_HOLD_MS (long_hold_ms, tp8 loop P59b) */
     bool    span_on_ = true;                /* RADIANCE_PP_SPAN (span_on) */
     int64_t span_tail_ = 0;                 /* RADIANCE_PP_SPAN_TAIL (span_tail) */

@@ -700,7 +700,15 @@
  *                   the --prefill-interleave arm behind it (a newcomer on that lane admitted at its plan 9, 603.7 ms at the
  *                   scheduler). The rows, the restore and the cut are the home plan's own; only step composition changes: rule A
  *                   (M8's argument). 0 = today (kept home, kBgRestore). Read at every plan of a decode lane; the leader's (not a
- *                   follower switch). Unset: the start's RADIANCE_PP_BG_RESTORE (0 / 1).
+ *                   follower switch). Unset: the start's RADIANCE_PP_BG_RESTORE (0 / 1 / 2).
+ *                   2 (tp8 loop P77, lever RBH): 1 + a restore entry that no BG lane takes NOW (M8: no room; LBG: no idle BG lane) is
+ *                   HELD for one -- out of this step, planned again at the next -- instead of running home as a MIXED chunk: its
+ *                   SchedReq::ckpt_src is set back (the next plan's entry restores again) and its snapshot pinned once
+ *                   (SchedReq::rbh_pin) across the hold, released when the re-planned entry is lent (the lend pins its own) or
+ *                   runs home (at this lane's next plan: its step has committed) or the request leaves; the bound is LBG's,
+ *                   RADIANCE_PP_LONG_BG_HOLD_MS (default 5000) from its first hold, then home as at 1. Why (lq292-stk50's RBG arms,
+ *                   read-only): 8 of 65 follow-up turns found no BG lane for the restore and ran it home -- plan -> first token
+ *                   749-1,989 ms (mean 1,405) vs 762-768 ms lent. The same restore, rows and cut a later step: rule A.
  *   pp_snap_head    scheduler + engine, the two-node LEADER (tp8 loop P70; 123 here, after pp_bg_restore): 1 -- at a cut W(h > 0, t)
  *                   a chunk whose snapshot sits at its END, of a sequence that started from a prefix hit (a follow-up turn: never
  *                   a P28 band / D39 tail band / P41 reverse pass, which need fresh / clean sequences), no longer holds its

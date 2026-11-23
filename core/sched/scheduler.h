@@ -221,6 +221,8 @@ struct SchedReq {
          * (admit_one: a lookup, a reservation or a refusal) -- such a request is never fresh again */
         int16_t wst_held = 0;
         bool    adm_asked = false;
+        /* tp8 loop P77 (lever RBH, fn4 pp_bg_restore 2): the plans its restore entry was held out of for a BG lane */
+        int16_t rbh_held = 0;
         /* tp8 loop P67: its chunks beside decode rows kept home (never lent to a BG lane) for a snapshot restore / a cone replay */
         int16_t kept_restore = 0, kept_cr = 0;
         /* tp8 loop P67 (lever RBG, fn4 pp_bg_restore 1): its chunks lent to a BG lane WITH the snapshot restore (M8 whole / LBG first piece) */
@@ -242,6 +244,10 @@ struct SchedReq {
     /* tp8 loop P59b (lever LBG, RADIANCE_PP_LONG_BG_HOLD_MS): when this prompt's chunk was first held out of its home's MIXED step for
      * an idle BG lane with nothing of it in flight (mono us; 0: not held). Cleared when a piece of it is lent or the chunk runs at home. */
     int64_t  long_hold_us = 0;
+    /* tp8 loop P77 (lever RBH, fn4 pp_bg_restore 2): the snapshot slot its HELD restore entry pinned (-1: none) -- taken once at its first
+     * hold, released when the re-planned entry is lent (the lend pins its own), runs home (rbh_unpin_: at this lane's next plan) or the
+     * request leaves (Scheduler::rbh_release) */
+    int32_t  rbh_pin = -1;
     /* Lever PSK design 2 (fn4 ds41_psk 2 / 3, ds41-psk2): latched when the request is admitted (Scheduler::psk_latch) and
      * fixed while it is prefilled, so every chunk of its prompt computes the same targets -- the anchor stride K over the
      * periodic checkpoint positions (0: not planned, every chunk runs as before) and the first one at or past 32768. */
@@ -1369,6 +1375,16 @@ private:
     void    lane_split_mixed(StepEntry& e);   /* tp8 dev M5b */
     bool    lane_split_bg(StepEntry& e, int* why = nullptr);   /* tp8 dev M8 (RADIANCE_PP_BG_LANE=1): e lent whole to the BG lane */
     bool    lane_bg_hold(StepEntry& e, int why);   /* tp8 dev D11 (RADIANCE_PP_BG_HOLD_MS): e left out of this step for the BG lanes */
+    /* tp8 loop P77 (lever RBH, fn4 pp_bg_restore 2): restore entry e, which no BG lane takes now, is held for one (true: the caller drops
+     * it) -- its restore set back on its request and the snapshot pinned once -- while LaneSet::long_hold_ms() from its first hold runs;
+     * false: the switch below 2, not a restore, the pin refused or the bound run out (then the entry runs home and the hold's pin, if
+     * any, is released after this step: rbh_unpin_) */
+    bool    lane_rbh_hold(StepEntry& e);
+    /* tp8 loop P77: the request's held-restore pin released now (it leaves, is preempted or its hit is given back) */
+    void    rbh_release(SchedReq& s);
+    /* tp8 loop P77: an entry restoring from slot `rst` was lent (its piece pinned the slot itself): the hold's pin, if this request held
+     * one, is released and counted lent */
+    void    rbh_lent(SchedReq& s, int32_t rst);
     void    lane_bg_drop(const std::vector<size_t>& at);
     /* The chunk an idle engine (one process, this prompt alone) plans from position `n` of `r`, and the snapshot its
      * end takes (as bi_chunk_plan's alone piece; lever PSK design 2's targets applied): the one-process grid */
@@ -1403,6 +1419,8 @@ private:
         int32_t restore = -1;   /* tp8 loop P67 (lever RBG): the snapshot slot a lent piece restores from (pinned), -1 none */
     };
     std::vector<LaneLent> lane_lent_now_;
+    /* tp8 loop P77 (lever RBH): held-restore pins of entries that ran home in this lane's last step, released at its next plan */
+    std::vector<int32_t> rbh_unpin_;
     void    lane_unsplit_own();
     bool    lane_others_hold() const;
     /* tp8 loop D53: no request of ANY lane holds the shared pool (running_ empty and !lane_others_hold()) -- one lane:

@@ -953,6 +953,7 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.pending_free = false;
     s.reap_pending = false;
     s.ckpt_src = -1;
+    s.rbh_pin = -1;   /* tp8 loop P77 */
     s.hit_attn = 0;
     s.hit_owed = false;
     /* Slots are reused: a request that inherited `restore_waited` would never wait for a deferred
@@ -1320,6 +1321,7 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
      * and failed requests are published too; their prompts were computed, and a client that hangs
      * up mid-answer is likely to ask for that prefix again. */
     if (publish) (void)publish_prefix(s);
+    rbh_release(s);   /* tp8 loop P77 (lever RBH): a held restore's pin, if any */
 
     if (cfg_.prefix_cache && pc_) pc_->release(*s.req);
     if (pc_) pc_->chunk_forget(s.req->id);   /* tp8 loop P61 */
@@ -2699,6 +2701,9 @@ bool Scheduler::preempt_back() {
     drop_card(s);
     r.n_computed = 0;
     r.n_cached = 0;
+    /* tp8 loop P77 (lever RBH): a held restore entry's restore (ckpt_src set back) and pin go with the hit: the recompute looks up again */
+    s.ckpt_src = -1;
+    rbh_release(s);
     r.cr_end = 0;   /* lever PSK-CR: a recompute looks its hit up again */
     s.cr_from = 0;
     r.n_accepted = 0;
@@ -3350,6 +3355,7 @@ void Scheduler::undo_hit(SchedReq& s) {
     r.cr_end = 0;
     s.cr_from = 0;
     s.ckpt_src = -1;
+    rbh_release(s);   /* tp8 loop P77 */
     s.hit_attn = 0;
 }
 
@@ -4510,6 +4516,18 @@ const RadBatch* Scheduler::step() {
     }
     /* tp8 S5: this lane's chunks cut into one piece a lane (lanes.cpp), after the interleave read them whole */
     if (lanes_) lane_split_own();
+    /* tp8 loop P77 (lever RBH): a held restore that runs home in this step (the hold's bound ran out, or no lending walk took it) restores
+     * from its pinned slot here; the pin goes at this lane's next plan (lane_plan_begin: this step has committed by then) */
+    if (lanes_)
+        for (const StepEntry& e : plan_.e)
+            if (e.home < 0 && e.ckpt_restore >= 0 && e.slot >= 0 && (size_t)e.slot < reqs_.size() && reqs_[(size_t)e.slot] &&
+                reqs_[(size_t)e.slot]->rbh_pin == e.ckpt_restore) {
+                SchedReq& h = *reqs_[(size_t)e.slot];
+                rbh_unpin_.push_back(h.rbh_pin);
+                h.rbh_pin = -1;
+                h.long_hold_us = 0;
+                lanes_->note_rbh_home_locked();
+            }
     for (const StepEntry& e : plan_.e)
         if (!e.is_prefill && e.n_spec == 0) ++m_.decode_rows_unspeculated;
     plan_.n_seq_decode = n_dec;

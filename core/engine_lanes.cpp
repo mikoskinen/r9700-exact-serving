@@ -928,7 +928,7 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
         RAD_INFO("two-node pipeline: BG lane(s) from %d (RADIANCE_PP_BG_LANE, tp8 dev M8): %lld newcomers lent whole beside decode "
                  "rows (%lld rows; %lld of them in two pieces on the 512 grid, RADIANCE_PP_BG_SPLIT / pp_bg_split; %lld whole for want "
                  "of two lanes' room, %lld for a busy BG lane under pp_bg_split 2); kept home: a prefix restore %lld, the BG lanes' room "
-                 "%lld, not a planner %lld; drafter ranges opened by a lent piece's commit %lld (on, tp8 loop F22)%s%s%s%s", lanes_.bg_lane(),
+                 "%lld, not a planner %lld; drafter ranges opened by a lent piece's commit %lld (on, tp8 loop F22)%s%s%s%s%s", lanes_.bg_lane(),
                  (long long)c.bg, (long long)c.bg_rows, (long long)c.bg_split, (long long)c.bg_skip[LaneSet::kBgSplitRoom],
                  (long long)c.bg_skip[LaneSet::kBgSplitBusy],
                  (long long)c.bg_skip[LaneSet::kBgRestore], (long long)c.bg_skip[LaneSet::kBgRoom],
@@ -957,6 +957,12 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
                            "%lld, snapshots pinned now %lld", fn4::pp_bg_restore(), (long long)c.rbg_whole, (long long)c.rbg_long,
                            (long long)c.rbg_done, (long long)c.rbg_back,
                            (long long)(c.rbg_whole + c.rbg_long - c.rbg_done - c.rbg_back)).c_str()
+                     : "",
+                 fn4::pp_bg_restore() >= 2 || c.rbh_held || c.rbh_pins
+                     ? fmt("; lever RBH (pp_bg_restore 2, tp8 loop P77): %lld plans a restore entry was held for a BG lane, held restores "
+                           "then lent %lld / run home %lld, the hold's pins taken %lld / released %lld (held now %lld)", (long long)c.rbh_held,
+                           (long long)c.rbh_lent, (long long)c.rbh_home, (long long)c.rbh_pins, (long long)c.rbh_unpins,
+                           (long long)(c.rbh_pins - c.rbh_unpins)).c_str()
                      : "");
     if (fn4::pp_wait_steal() > 0 || c.wst || c.wst_bound || c.wst_card)   /* tp8 loop P65 */
         RAD_INFO("two-node pipeline: lever WST (fn4 pp_wait_steal %d now, tp8 loop P65): %lld waiting requests a decode lane's plan took "
