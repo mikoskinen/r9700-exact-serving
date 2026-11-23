@@ -441,6 +441,22 @@ int Engine::lanes_init(const std::vector<BatchBuilder::RankIO>& rio) {
 /* A lane step's first leader pass: its build shipped to the follower, then the leader's part up to
  * and including stage_send X1, with no sampler (kIssueModel). */
 /* tp8 loop P7: the lane step's one prefill entry when it is a lone prefill's chunk (the timeline's steps), else null */
+/* tp8 loop D88: RADIANCE_LOG_STEP_HOST's line under lanes (the lane's scheduler note of this step's plan) */
+static void lane_host_line(const Scheduler& sc, int lane, const RadBatch* b, double min_ms) {
+    if (!sc.host_note_on()) return;
+    const Scheduler::HostNote& h = sc.host_note();
+    if (h.step_ms < min_ms) return;
+    static const char* const site[Scheduler::kEvSites] = { "prewait", "gate", "ensure", "overdue", "grow", "noa" };
+    std::string ev;
+    for (int k = 0; k < Scheduler::kEvSites; ++k)
+        if (h.ev_n[k] > 0) ev += fmt(" %s %lld/%lld/%.2f", site[k], (long long)h.ev_n[k], (long long)h.ev_got[k], h.ev_ms[k]);
+    RAD_INFO("lane-step-host lane %d step %d %s: sched %.2f ms: lock %.2f walk %.2f asked %lld restores %lld / %.2f ms; evict "
+             "calls/entries/ms:%s | waiting %lld running %lld | agr refused %lld stops %lld on %lld", lane, b ? b->step : -1,
+             !b ? "-" : b->phase == RAD_PHASE_PREFILL ? "prefill" : b->phase == RAD_PHASE_DECODE ? "decode" : "MIXED", h.step_ms,
+             h.lock_ms, h.walk_ms, (long long)h.asked, (long long)h.restores, h.restore_ms, ev.empty() ? " none" : ev.c_str(),
+             (long long)h.waiting, (long long)h.running, (long long)h.agr[0], (long long)h.agr[1], (long long)h.agr[2]);
+}
+
 static const StepEntry* pf_entry(const RadBatch* b, const StepPlan& plan) {
     if (!b || b->phase != RAD_PHASE_PREFILL || plan.e.size() != 1 || !plan.e[0].is_prefill) return nullptr;
     return &plan.e[0];
@@ -972,6 +988,35 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
                      (long long)t[Scheduler::kSrfAlone], (long long)t[Scheduler::kSrfOut], (long long)t[Scheduler::kSrfHeld],
                      (long long)t[Scheduler::kSrfKv]);
     }
+    {   /* tp8 loop D88 (lever AGR, RADIANCE_SCHED_ADMIT_GATE): the admission walk's work over the run, summed over the lanes'
+         * schedulers -- what F78's stall was made of (restores refused afterwards, the room gate's evictions) and AGR's own
+         * counts; printed once a prompt was restored or evicted for, or with the switch on */
+        Scheduler::AdmitCounts t;
+        int gate = 0;
+        for (int l = 0; l < lanes_.n(); ++l)
+            if (const Scheduler* ls = lanes_.lane(l)) {
+                const Scheduler::AdmitCounts c = ls->admit_counts();
+                gate = std::max(gate, ls->admit_gate());
+                t.asked += c.asked;
+                t.restores += c.restores;
+                t.restore_ms += c.restore_ms;
+                for (int k = 0; k < 3; ++k) t.agr[k] += c.agr[k];
+                for (int k = 0; k < Scheduler::kEvSites; ++k) { t.ev_n[k] += c.ev_n[k]; t.ev_got[k] += c.ev_got[k]; }
+            }
+        int64_t evn = 0;
+        for (int k = 0; k < Scheduler::kEvSites; ++k) evn += t.ev_n[k];
+        if (gate || t.restores > 0 || evn > 0) {
+            static const char* const site[Scheduler::kEvSites] = { "prewait", "gate", "ensure", "overdue", "grow", "noa" };
+            std::string ev;
+            for (int k = 0; k < Scheduler::kEvSites; ++k)
+                if (t.ev_n[k] > 0) ev += fmt(" %s %lld/%lld", site[k], (long long)t.ev_n[k], (long long)t.ev_got[k]);
+            RAD_INFO("two-node pipeline: admission (tp8 loop D88): %lld requests asked by the lanes' walks, %lld prefix restores (%.1f "
+                     "ms), prefix-cache evict calls/entries by site:%s; lever AGR (RADIANCE_SCHED_ADMIT_GATE=%d): %lld fresh prompts "
+                     "refused before a restore, %lld walks ended at a refused fresh prompt, %lld let on to the room gate",
+                     (long long)t.asked, (long long)t.restores, t.restore_ms, ev.empty() ? " none" : ev.c_str(), gate,
+                     (long long)t.agr[0], (long long)t.agr[1], (long long)t.agr[2]);
+        }
+    }
     if (lanes_.lane_rows_m() > 0)   /* tp8 loop D47b */
         RAD_INFO("two-node pipeline: a decode lane's rows (RADIANCE_PP_LANE_ROWS=%lld, tp8 loop D47b) turned away %lld lends over the run",
                  (long long)lanes_.lane_rows_m(), (long long)lanes_.lane_rows_kept());
@@ -1055,6 +1100,16 @@ int Engine::step_loop_lanes() {
         ctxs_.on = 0;
     }
     const bool t_on = (int)log_level() >= (int)Log::Debug;
+    {   /* tp8 loop D88: RADIANCE_LOG_STEP_HOST=<ms> under lanes -- a 'lane-step-host' line for every lane step whose scheduler
+         * step() took at least <ms> (0: every one): the scheduler's split (lock, admission walk, restores, evictions by site) and
+         * lever AGR's counts. The engine's phases interleave the lanes, so they are not split here (step_loop's line has them). */
+        const char* e = std::getenv("RADIANCE_LOG_STEP_HOST");
+        step_host_ms_ = e ? std::max(0.0, std::atof(e)) : -1;
+        if (step_host_ms_ >= 0)
+            RAD_INFO("RADIANCE_LOG_STEP_HOST=%g (tp8 loop D88, qfn-on-ds Q92's timer under lanes): a 'lane-step-host' line for every lane "
+                     "step whose plan took at least %g ms -- the scheduler's lock / admission walk / restores / evictions by site, AGR's "
+                     "counts", step_host_ms_, step_host_ms_);
+    }
     /* tp8 dev 1b: RADIANCE_PP_TAIL_AHEAD=1 (both nodes; the follower does nothing with it) -- the next lane's model part
      * goes out before this lane's collect, so the leader's cards run it while the host commits, plans and ships. Only
      * where the leader's head part issues no work the follower waits on (RADIANCE_PP_FOLLOWER_EMBED=1 at W(0, t)):
@@ -3092,6 +3147,7 @@ int Engine::lane_tail_finish(int lane, const RadBatch* b, StepOut& so, bool t_on
     expire_tick(now);
     drain_completed();
     lsched().publish(/*idle=*/false);
+    if (step_host_ms_ >= 0) lane_host_line(lsched(), lane, b, step_host_ms_);   /* tp8 loop D88 */
     if (pph_on) pph_->t[lane][4] = rad_mono_ns();   /* tp8 loop D60: the bookkeeping's end */
     if (pf_tl_) pf_finish(pf_tl_, b, pff0, pf_tok);
     if (t_on) {
