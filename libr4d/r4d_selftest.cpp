@@ -33911,6 +33911,216 @@ static void dspark_walk_gather_case(const Plugin& pl, const std::vector<int>& de
     }
 }
 
+/* Lever W1P (DRAFTER track round 127): dspark_walk_step_ag_4rank -- the WMMA walk step with the four-rank gather of its keys in
+ * its last block -- against the two launches it replaces (dspark_walk_step_f32 in the WMMA form + ar_gather_4rank), over whole
+ * walks at the TP4 shard of the real vocabulary (V 129280, N 32320 a rank, R 256): for S 1 / 8 / 16 / 32 sequences and blocks of
+ * 2 and 5, every rank's tokens and every step's gathered plane (its padding bytes included) must be the pair's byte for byte, and
+ * every rank's tokens the same. Then the walk's wall a rank, both forms alternated (events on the rank's stream; with
+ * R4D_SELFTEST_ONE_CARD=1 the four ranks share one card: the bits are checked as on four cards, the times are not a board's).
+ * Needs RADIANCE_DS41_WALK_WM=1 at load (the WMMA form; the AG row refuses otherwise: a skip line). */
+struct WalkAgRank {
+    int rank = 0, dev = 0;
+    const RadKernelInfo *ag = nullptr, *walk = nullptr, *gat = nullptr;
+    void *inst_ag = nullptr, *inst_g = nullptr;
+    int rc_init = RAD_E_STATE, rc = RAD_OK;
+    int64_t bad_tok = 0, bad_gath = 0, refused = 0;
+    std::vector<std::vector<int32_t>> tok;   /* per config, the W1P form's tokens (cross-rank check) */
+    std::vector<double> ms_a, ms_b;          /* per config, median walk wall: the pair, W1P */
+    std::string first;
+};
+static void walk_ag_worker(WalkAgRank* t, const std::vector<std::pair<int64_t, int64_t>>* cfgs, int iters) {
+    if (st_set_device(t->dev) != hipSuccess) { t->rc_init = RAD_E_DEVICE; return; }
+    hipStream_t st = nullptr;
+    if (hipStreamCreateWithFlags(&st, hipStreamNonBlocking) != hipSuccess) { t->rc_init = RAD_E_DEVICE; return; }
+    const int W = 4;
+    const int64_t V = 129280, R = 256, N = 32320, voff = (int64_t)t->rank * N, Smax = 32, Bmax = 5;
+    std::vector<RadParam> ip = { PI("world_size", W), PI("numel", Smax * 4), PS("dtype", "f32") };
+    t->rc_init = t->ag->init(ip.data(), (int)ip.size(), t->rank, W, &t->inst_ag);
+    if (t->rc_init != RAD_OK) return;
+    t->rc_init = t->gat->init(ip.data(), (int)ip.size(), t->rank, W, &t->inst_g);
+    if (t->rc_init != RAD_OK) return;
+    void *d_w1 = nullptr, *d_w2 = nullptr, *d_lg = nullptr, *d_anc = nullptr, *d_k = nullptr, *d_g = nullptr, *d_t = nullptr;
+    bool okm = hipMalloc(&d_w1, (size_t)(V * R) * 2) == hipSuccess && hipMalloc(&d_w2, (size_t)(V * R) * 2) == hipSuccess &&
+               hipMalloc(&d_lg, (size_t)(Smax * Bmax * N) * 4) == hipSuccess && hipMalloc(&d_anc, (size_t)(Smax * Bmax) * 4) == hipSuccess &&
+               hipMalloc(&d_k, (size_t)(Bmax * Smax * 4) * 4) == hipSuccess && hipMalloc(&d_g, (size_t)(Bmax * Smax * 16) * 4) == hipSuccess &&
+               hipMalloc(&d_t, (size_t)(Smax * Bmax) * 4) == hipSuccess;
+    if (!okm) { t->rc_init = RAD_E_NOMEM; return; }
+    /* the same pred / succ on every rank (one model), each rank its own logits shard */
+    {
+        uint32_t s0 = 0x51ed2701u;
+        auto rnd = [&]() { s0 = s0 * 1664525u + 1013904223u; return ((float)(s0 >> 8) / 16777216.0f) * 2.0f - 1.0f; };
+        std::vector<uint16_t> w((size_t)(V * R));
+        for (auto& x : w) x = h_to_bf16(rnd() * 0.25f);
+        st_memcpy(d_w1, w.data(), w.size() * 2, hipMemcpyHostToDevice);
+        for (auto& x : w) x = h_to_bf16(rnd() * 0.25f);
+        st_memcpy(d_w2, w.data(), w.size() * 2, hipMemcpyHostToDevice);
+    }
+    for (const auto& c : *cfgs) {
+        const int64_t S = c.first, B = c.second;
+        uint32_t s1 = 0x2545f491u ^ (uint32_t)(S * 131 + B * 7 + t->rank * 7919);
+        auto rnd = [&]() { s1 = s1 * 1664525u + 1013904223u; return ((float)(s1 >> 8) / 16777216.0f) * 2.0f - 1.0f; };
+        std::vector<float> lg((size_t)(S * B * N));
+        for (auto& x : lg) x = rnd() * 3.0f;
+        st_memcpy(d_lg, lg.data(), lg.size() * 4, hipMemcpyHostToDevice);
+        std::vector<int32_t> anc((size_t)(S * B), 0);
+        for (int64_t s = 0; s < S; ++s) anc[(size_t)(s * B)] = (int32_t)((s * 7919 + 104729) % V);
+        st_memcpy(d_anc, anc.data(), anc.size() * 4, hipMemcpyHostToDevice);
+        auto kr = [&](int64_t l) { return (void*)((float*)d_k + l * Smax * 4); };
+        auto gr = [&](int64_t l) { return (void*)((float*)d_g + l * Smax * 16); };
+        auto walk_args = [&](int64_t l, std::vector<RadTensor>& ts, std::vector<RadParam>& ps, bool ag) {
+            ts = { T(d_lg, RAD_F32, { S * B, N }), T(d_anc, RAD_I32, { S * B }), T(l > 0 ? gr(l - 1) : nullptr, RAD_F32, { S, 16 }),
+                   T(d_w1, RAD_BF16, { V, R }), T(d_w2, RAD_BF16, { V, R }), T(l < B ? kr(l) : nullptr, RAD_F32, { S, 4 }),
+                   T(d_t, RAD_I32, { S, B }) };
+            if (l == 0) absent(ts[2]);
+            if (l == B) absent(ts[5]);
+            ps = { PI("M", S), PI("step", l), PI("steps", B), PI("rank", R), PI("n_vocab", V), PI("N", N), PI("vocab_off", voff),
+                   PI("world", W), PI("anchor_stride", B), PS("dtype", "f32"), PI("form", 0) };
+            if (ag) {
+                ts.push_back(T(gr(l), RAD_F32, { S, 16 }));
+                ps.push_back(PI("world_size", W));
+                ps.push_back(PI("numel", Smax * 4));
+            }
+        };
+        /* one whole walk: form 0 = the pair (step + all_gather), 1 = W1P */
+        auto run = [&](int form) -> int {
+            int rc = RAD_OK;
+            hipMemsetAsync(d_k, 0, (size_t)(Bmax * Smax * 4) * 4, st);
+            for (int64_t l = 0; l <= B && rc == RAD_OK; ++l) {
+                std::vector<RadTensor> ts;
+                std::vector<RadParam> ps;
+                RadArgs a;
+                std::memset(&a, 0, sizeof(a));
+                const bool ag = form == 1 && l < B;
+                walk_args(l, ts, ps, ag);
+                a.t = ts.data(); a.n_t = (int)ts.size(); a.p = ps.data(); a.n_p = (int)ps.size();
+                if (ag) { a.instance = t->inst_ag; a.rank = t->rank; a.world_size = W; }
+                else a.world_size = 1;
+                rc = (ag ? t->ag : t->walk)->launch(&a, (RadStream)st);
+                if (rc != RAD_OK || form == 1 || l == B) continue;
+                std::vector<RadTensor> gt = { T(kr(l), RAD_F32, { S, 4 }), T(gr(l), RAD_F32, { S, 16 }) };
+                std::vector<RadParam> gp = { PI("world_size", W), PI("numel", Smax * 4), PS("dtype", "f32"), PI("row", 4) };
+                RadArgs g;
+                std::memset(&g, 0, sizeof(g));
+                g.t = gt.data(); g.n_t = 2; g.p = gp.data(); g.n_p = (int)gp.size();
+                g.instance = t->inst_g; g.rank = t->rank; g.world_size = W;
+                rc = t->gat->launch(&g, (RadStream)st);
+            }
+            return rc;
+        };
+        std::vector<int32_t> tk[2];
+        std::vector<uint32_t> gk[2];
+        for (int form = 0; form < 2; ++form) {
+            hipMemsetAsync(d_g, 0xA5, (size_t)(Bmax * Smax * 16) * 4, st);
+            hipMemsetAsync(d_t, 0xFF, (size_t)(Smax * Bmax) * 4, st);
+            const int rc = run(form);
+            if (rc != RAD_OK) { t->rc = rc; if (form == 1) ++t->refused; break; }
+            st_stream_sync(st);
+            tk[form].assign((size_t)(S * B), 0);
+            st_memcpy(tk[form].data(), d_t, tk[form].size() * 4, hipMemcpyDeviceToHost);
+            gk[form].assign((size_t)(B * Smax * 16), 0);
+            st_memcpy(gk[form].data(), d_g, gk[form].size() * 4, hipMemcpyDeviceToHost);
+        }
+        if (t->rc != RAD_OK) { t->tok.push_back({}); t->ms_a.push_back(0); t->ms_b.push_back(0); continue; }
+        for (size_t i = 0; i < tk[0].size(); ++i)
+            if (tk[0][i] != tk[1][i]) {
+                if (!t->bad_tok && t->first.empty())
+                    t->first = fmt("S %lld block %lld rank %d seq %lld pos %lld: W1P %d, the pair %d", (long long)S, (long long)B, t->rank,
+                                   (long long)(i / B), (long long)(i % B), tk[1][i], tk[0][i]);
+                ++t->bad_tok;
+            }
+        for (int64_t l = 0; l < B; ++l)   /* the gathered rows of every scoring step, padding included */
+            for (int64_t i = 0; i < S * 16; ++i) {
+                const size_t at = (size_t)(l * Smax * 16 + i);
+                if (gk[0][at] != gk[1][at]) {
+                    if (!t->bad_gath && t->first.empty())
+                        t->first = fmt("S %lld block %lld rank %d step %lld word %lld: W1P %08x, the pair %08x", (long long)S, (long long)B,
+                                       t->rank, (long long)l, (long long)i, gk[1][at], gk[0][at]);
+                    ++t->bad_gath;
+                }
+            }
+        t->tok.push_back(tk[1]);
+        /* the walk's wall, the two forms alternated */
+        hipEvent_t e0, e1;
+        st_ev_create(&e0); st_ev_create(&e1);
+        std::vector<double> wa, wb;
+        for (int it = 0; it < iters + 2; ++it)
+            for (int form = 0; form < 2; ++form) {
+                st_ev_record(e0, st);
+                (void)run(form);
+                st_ev_record(e1, st);
+                st_ev_sync(e1);
+                float ms = 0.0f;
+                st_ev_elapsed(&ms, e0, e1);
+                if (it >= 2) (form ? wb : wa).push_back(ms);
+            }
+        st_ev_destroy(e0); st_ev_destroy(e1);
+        std::sort(wa.begin(), wa.end());
+        std::sort(wb.begin(), wb.end());
+        t->ms_a.push_back(wa.empty() ? 0 : wa[wa.size() / 2]);
+        t->ms_b.push_back(wb.empty() ? 0 : wb[wb.size() / 2]);
+    }
+    hipFree(d_w1); hipFree(d_w2); hipFree(d_lg); hipFree(d_anc); hipFree(d_k); hipFree(d_g); hipFree(d_t);
+    hipStreamDestroy(st);
+}
+static void dspark_walk_ag_case(const Plugin& pl, const std::vector<int>& devs) {
+    const char* name = "dspark_walk_step_ag_4rank";
+    const RadKernelInfo* ag = find(pl, name);
+    const RadKernelInfo* walk = find(pl, "dspark_walk_step_f32");
+    const RadKernelInfo* gat = find(pl, "ar_gather_4rank");
+    if (!ag || !walk || !gat) { ok(name, false, "row absent (dspark_walk_step_ag_4rank, dspark_walk_step_f32 or ar_gather_4rank)"); return; }
+    std::vector<int> d4;
+    if ((int)devs.size() >= 4 && ar_peer_path_ok(devs, 4)) d4.assign(devs.begin(), devs.begin() + 4);
+    else if (st_one_card() && !devs.empty()) {
+        std::printf("dspark_walk_step_ag_4rank: four ranks on device %d (R4D_SELFTEST_ONE_CARD): the bits are checked as on four "
+                    "cards; the times are not a board's (the card time-slices the ranks' queues)\n", devs[0]);
+        d4.assign(4, devs[0]);
+    } else { skip(name, "needs 4 peer-connected gfx1201 cards, or R4D_SELFTEST_ONE_CARD=1"); return; }
+    const std::vector<std::pair<int64_t, int64_t>> cfgs = { { 1, 2 }, { 8, 5 }, { 16, 2 }, { 16, 3 }, { 32, 2 }, { 8, 2 }, { 32, 5 } };
+    const int iters = std::getenv("R4D_W1P_ITERS") ? std::max(1, std::atoi(std::getenv("R4D_W1P_ITERS"))) : 20;
+    std::vector<WalkAgRank> t(4);
+    std::vector<std::thread> th;
+    for (int r = 0; r < 4; ++r) {
+        t[(size_t)r].rank = r; t[(size_t)r].dev = d4[(size_t)r];
+        t[(size_t)r].ag = ag; t[(size_t)r].walk = walk; t[(size_t)r].gat = gat;
+        th.emplace_back(walk_ag_worker, &t[(size_t)r], &cfgs, iters);
+    }
+    for (std::thread& x : th) x.join();
+    bool up = true, refused = false;
+    std::string rcs;
+    for (const WalkAgRank& a : t) {
+        up = up && a.rc_init == RAD_OK;
+        refused = refused || a.refused > 0;
+        rcs += std::to_string(a.rc_init) + "/" + std::to_string(a.rc) + " ";
+    }
+    ok("dspark_walk_step_ag_4rank init (the all-gather's instance, peer rendezvous)", up, "init/launch rc " + rcs);
+    if (up && refused) { skip(name, "the AG launch was refused: RADIANCE_DS41_WALK_WM=1 is not set (the WMMA form)"); }
+    else if (up) {
+        int64_t bt = 0, bg = 0, xr = 0;
+        std::string first;
+        for (const WalkAgRank& a : t) { bt += a.bad_tok; bg += a.bad_gath; if (first.empty()) first = a.first; }
+        for (size_t k = 0; k < cfgs.size(); ++k)
+            for (int r = 1; r < 4; ++r) xr += t[(size_t)r].tok[k] != t[0].tok[k];
+        bool rc_ok = true;
+        for (const WalkAgRank& a : t) rc_ok = rc_ok && a.rc == RAD_OK;
+        ok("dspark_walk_step_ag_4rank: every rank's tokens and every step's gathered plane (padding included) = the pair's "
+           "(dspark_walk_step_f32 WMMA + ar_gather_4rank), S 1 / 8 / 16 / 32, blocks 2 / 3 / 5",
+           rc_ok && bt == 0 && bg == 0, rc_ok ? fmt("%lld tokens, %lld gathered words differ; %s", (long long)bt, (long long)bg, first.c_str())
+                                                : "launch rc " + rcs);
+        ok("dspark_walk_step_ag_4rank: the four ranks' tokens agree", rc_ok && xr == 0, fmt("%lld configs differ", (long long)xr));
+        for (size_t k = 0; k < cfgs.size(); ++k) {
+            double ma = 0, mb = 0;
+            for (const WalkAgRank& a : t) { ma = std::max(ma, a.ms_a[k]); mb = std::max(mb, a.ms_b[k]); }
+            std::printf("  PERF  dspark_walk W1P S %lld block %lld: the pair %.1f us, W1P %.1f us a walk (%+.1f us, %+.1f us a gather; "
+                        "median of %d, slowest rank)\n", (long long)cfgs[k].first, (long long)cfgs[k].second, ma * 1e3, mb * 1e3,
+                        (mb - ma) * 1e3, (mb - ma) * 1e3 / (double)cfgs[k].second, iters);
+        }
+    }
+    for (WalkAgRank& a : t) {
+        if (a.inst_ag && ag->fini) ag->fini(a.inst_ag);
+        if (a.inst_g && gat->fini) gat->fini(a.inst_g);
+    }
+}
+
 static void gather_wide_rank(const Plugin& pl, const std::vector<int>& devs, const char* name,
                              int world) {
     const RadKernelInfo* row = find(pl, name);
@@ -37500,6 +37710,8 @@ static void device_phase(const Plugin& pl) {
         dspark_walk_case(pl);
         dspark_walk_gather_case(pl, devs);
     }
+    /* --- lever W1P: the walk step with its four-rank gather in its last block (R4D_SELFTEST_ONE_CARD=1: four ranks on one card) */
+    if (sel("dspark_walk_step_ag_4rank")) dspark_walk_ag_case(pl, devs);
 
     /* --- GEMM --- */
     {
