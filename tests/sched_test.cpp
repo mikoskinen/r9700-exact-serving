@@ -16626,6 +16626,174 @@ TEST(lanes_rbg_a_follow_up_turns_restore_goes_to_a_bg_lane_pinned_until_its_piec
     }
 }
 
+/* tp8 loop P77 (lever RBH, fn4 pp_bg_restore 2): a follow-up turn (the fake cache's hit at 512 from slot 3) planned beside lane 0's
+ * decoders while BOTH BG lanes' inboxes already hold a newcomer each (lane 1's two newcomers lent whole by M8 in the same round, before
+ * the BG lanes planned): no BG lane has room for its restore entry now. (rbg1) pp_bg_restore 1: it runs home now (today: 'kept home ...
+ * M8 / LBG lend neither'); (held) 2: it is HELD -- out of lane 0's step, its snapshot pinned once -- and lent whole with its restore at
+ * lane 0's next plan, the hold's pin released at that lend (the piece's own pin holds the slot to its commit); (long) 2 with a 100-row
+ * rest under pp_long_bg 2: LBG finds no idle BG lane, held, then its first piece carries the restore; (bound0) 2 under
+ * RADIANCE_PP_LONG_BG_HOLD_MS=0: no hold, home as at 1; (cancel) 2, the turn cancelled while held: its pin released. In every arm the
+ * restore runs exactly once (home or a BG lane, never both), nothing stays pinned at the end, lane 0's decoders decode in every round
+ * and (but cancel) the turn's first token comes; the counts and the lanes line name the hold. */
+TEST(lanes_rbh_a_follow_up_turns_restore_with_no_bg_lane_is_held_for_one_pinned) {
+    struct Env {
+        ~Env() {
+            unsetenv("RADIANCE_PP_BG_LANE");
+            unsetenv("RADIANCE_PP_LONG_BG_HOLD_MS");
+            DstSwitches::set("pp_bg_restore", 0);
+            DstSwitches::set("pp_long_bg", 0);
+        }
+    } env;
+    struct Level {
+        Log was = log_level();
+        Level() { log_set_level(Log::Info); }
+        ~Level() { log_set_level(was); }
+    } level;
+    struct Arm { const char* what; int rbg, lbg, rest; bool bound0, cancel, expire; };
+    for (const Arm& arm : { Arm{ "rbg1", 1, 0, 48, false, false, false }, Arm{ "held", 2, 0, 48, false, false, false },
+                            Arm{ "long", 2, 2, 100, false, false, false }, Arm{ "bound0", 2, 0, 48, true, false, false },
+                            Arm{ "cancel", 2, 0, 48, false, true, false }, Arm{ "expire", 2, 0, 48, false, false, true } }) {
+        setenv("RADIANCE_PP_BG_LANE", "2", 1);
+        if (arm.bound0) setenv("RADIANCE_PP_LONG_BG_HOLD_MS", "0", 1);
+        else if (arm.expire) setenv("RADIANCE_PP_LONG_BG_HOLD_MS", "2", 1);
+        else unsetenv("RADIANCE_PP_LONG_BG_HOLD_MS");
+        REQUIRE(DstSwitches::set("pp_bg_restore", arm.rbg));
+        REQUIRE(DstSwitches::set("pp_long_bg", arm.lbg));
+        Lanes L;
+        L.grid = 512;
+        L.prefix = true;
+        L.seqs = 8;
+        REQUIRE_EQ(L.start(4), RAD_OK);
+        auto others = [&](int l) {
+            std::vector<int> o;
+            for (int j = 1; j < 4; ++j) o.push_back((l + j) % 4);
+            return o;
+        };
+        std::vector<std::pair<int, uint64_t>> dec;
+        for (int k = 0; k < 2; ++k) dec.emplace_back(0, L.submit(0, 24 + 8 * k, 100000, 21000 + 1000 * k));
+        for (int k = 0; k < 2; ++k) dec.emplace_back(1, L.submit(1, 28 + 8 * k, 100000, 26000 + 1000 * k));
+        for (const auto& d : dec) REQUIRE(d.second != 0);
+        auto round = [&]() {
+            std::vector<int> fl;
+            for (int l = 0; l < 4; ++l)
+                if (L.plan(l, others(l))) fl.push_back(l);
+            for (int l : fl) CHECK(L.commit(l, 7) >= 0);
+        };
+        for (int k = 0; k < 6; ++k) round();
+        int restore_home = 0, restore_bg = 0, bad_home = 0, unpinned_restore = 0, dec_missed = 0, held_plans = 0;
+        uint64_t w = 0;
+        const std::string log = stderr_of([&] {
+            /* the round that fills the BG inboxes: lane 1 lends two newcomers whole (no hit: the cache is seeded after its plan) */
+            const uint64_t n1 = L.submit(1, 40, 2, 40000), n2 = L.submit(1, 44, 2, 41000);
+            REQUIRE(n1 != 0);
+            REQUIRE(n2 != 0);
+            std::vector<int> fl;
+            /* two plans of lane 1 (a 64-row step admits one 40-row newcomer beside its decoders): n1 to BG lane 2, n2 to BG lane 3 (no
+             * room left in lane 2's inbox: 40 + 44 > 64); the BG lanes do not plan in between, so their inboxes keep the pieces */
+            for (int k = 0; k < 2; ++k)
+                if (L.plan(1, { 2, 3, 0 })) CHECK(L.commit(1, 7) >= 0);
+            CHECK_EQ(L.set.inbox_n(2), (size_t)1);
+            CHECK_EQ(L.set.inbox_n(3), (size_t)1);
+            L.pc.seed(512);
+            L.pc.lin = 512;
+            L.pc.src = 3;
+            w = L.submit(0, 512 + arm.rest, 2, 30000);
+            REQUIRE(w != 0);
+            auto scan0 = [&]() {   /* lane 0's plan just made: the turn's restore at home? its decoders beside? */
+                int decs = 0;
+                for (const StepEntry& e : L.at(0).plan().e) {
+                    if (!e.is_prefill) ++decs;
+                    if (e.seq == w && e.is_prefill && e.ckpt_restore >= 0) ++restore_home;
+                }
+                if (decs < 2) ++dec_missed;
+            };
+            if (L.plan(0, { 2, 3, 1 })) { fl.push_back(0); scan0(); }
+            const bool held_now = L.req(0, w) && L.req(0, w)->state == ReqState::Running && L.entry_of(0, w) == nullptr &&
+                                  L.set.counts().rbh_held > 0;
+            if (held_now) ++held_plans;
+            if (std::string(arm.what) == "held" || std::string(arm.what) == "long" || std::string(arm.what) == "cancel" || arm.expire) {
+                CHECK(held_now);
+                CHECK_EQ(L.pc.pins.size(), (size_t)1);   /* the hold's pin */
+            }
+            if (arm.expire) {   /* the 2-ms bound runs out with the BG inboxes still full: lane 0's next plan runs it home WITH the restore */
+                CHECK(L.commit(0, 7) >= 0);
+                fl.erase(std::remove(fl.begin(), fl.end(), 0), fl.end());
+                std::this_thread::sleep_for(std::chrono::milliseconds(6));
+                if (L.plan(0, { 2, 3, 1 })) { fl.push_back(0); scan0(); }
+                const StepEntry* we = L.entry_of(0, w);
+                CHECK(we != nullptr && we->ckpt_restore == 3);
+                CHECK_EQ(L.pc.pins.size(), (size_t)1);   /* kept until lane 0's next plan: the step restoring from it has not run */
+                CHECK(L.commit(0, 7) >= 0);
+                fl.erase(std::remove(fl.begin(), fl.end(), 0), fl.end());
+                if (L.plan(0, { 2, 3, 1 })) { fl.push_back(0); scan0(); }
+                CHECK(L.pc.pins.empty());                /* released at that plan */
+            }
+            for (int l : { 2, 3 })
+                if (L.plan(l, others(l))) fl.push_back(l);
+            for (int l : fl) CHECK(L.commit(l, 7) >= 0);
+            if (arm.cancel) {
+                CHECK_OK(L.at(0).cancel(w));
+                CHECK(L.pc.pins.empty());   /* released with the request */
+            }
+            for (int k = 0; k < 40 && L.req(0, w) && L.req(0, w)->output.empty() && L.req(0, w)->state == ReqState::Running; ++k) {
+                std::vector<int> f2;
+                for (int l = 0; l < 4; ++l)
+                    if (L.plan(l, others(l))) {
+                        f2.push_back(l);
+                        if (l == 0) { scan0(); continue; }
+                        for (const StepEntry& e : L.at(l).plan().e) {
+                            if (e.seq != w || !e.is_prefill || e.ckpt_restore < 0) continue;
+                            if (l >= 2) {
+                                ++restore_bg;
+                                if (e.home != 0 || e.ckpt_restore != 3) ++bad_home;
+                                if (std::find(L.pc.pins.begin(), L.pc.pins.end(), 3) == L.pc.pins.end()) ++unpinned_restore;
+                            }
+                        }
+                    }
+                for (int l : f2) CHECK(L.commit(l, 7) >= 0);
+            }
+        });
+        const LaneSet::Counts c = L.set.counts();
+        const bool held = std::string(arm.what) == "held" || std::string(arm.what) == "long" || std::string(arm.what) == "cancel" || arm.expire;
+        const bool lent_after = held && !arm.cancel && !arm.expire;
+        if (!arm.cancel) CHECK(L.req(0, w) && !L.req(0, w)->output.empty());
+        CHECK_EQ(dec_missed, 0);
+        CHECK_EQ(bad_home, 0);
+        CHECK_EQ(unpinned_restore, 0);
+        CHECK(L.pc.pins.empty());                              /* nothing pinned at the end */
+        CHECK_EQ(c.rbh_pins, c.rbh_unpins);
+        CHECK_EQ(c.rbh_pins, (int64_t)(held ? 1 : 0));
+        CHECK_EQ(held_plans, held ? 1 : 0);
+        if (arm.cancel) {
+            CHECK_EQ(restore_home + restore_bg, 0);
+        } else {
+            CHECK_EQ(restore_home + restore_bg, 1);   /* the restore runs exactly once */
+            CHECK_EQ(restore_bg, lent_after ? 1 : 0);
+            CHECK_EQ(c.rbh_lent, (int64_t)(lent_after ? 1 : 0));
+            CHECK_EQ(c.rbh_home, (int64_t)(arm.expire ? 1 : 0));
+        }
+        const std::string key = "lanes: request " + std::to_string(w) + "'s prompt";
+        const size_t at = log.find(key);
+        const std::string lw = at == std::string::npos ? std::string() : log.substr(at, log.find('\n', at) - at);
+        if (lent_after) {
+            CHECK(lw.find("lent to a BG lane with the restore after its restore entry was held 1 plan(s) for a BG lane (lever RBH, tp8 loop P77)") !=
+                  std::string::npos);
+            CHECK(log.find("lanes: lever RBH (fn4 pp_bg_restore 2, tp8 loop P77): request " + std::to_string(w)) != std::string::npos);
+        } else if (arm.expire) {
+            CHECK(lw.find("; tp8 loop P67: 1 chunk(s) kept home beside decode rows for a snapshot restore, 0 for a cone replay (M8 / LBG lend "
+                          "neither; held 1 plan(s) for a BG lane first (lever RBH, tp8 loop P77))") != std::string::npos);
+        } else if (!arm.cancel) {
+            CHECK(lw.find("; tp8 loop P67: 1 chunk(s) kept home beside decode rows for a snapshot restore") != std::string::npos);
+            CHECK(lw.find("lever RBH") == std::string::npos);
+        }
+        CHECK(L.set.broken().empty());
+        fprintf(stderr, "    %s: restore home %d / BG %d, held plans %d, rbh held %lld lent %lld home %lld pins %lld / %lld, pin calls %lld / unpin %lld; "
+                        "line: %s\n", arm.what, restore_home, restore_bg, held_plans, (long long)c.rbh_held, (long long)c.rbh_lent,
+                (long long)c.rbh_home, (long long)c.rbh_pins, (long long)c.rbh_unpins, (long long)L.pc.pin_calls, (long long)L.pc.unpin_calls,
+                lw.empty() ? "(none)" : lw.substr(lw.find("; tp8 loop P67") == std::string::npos ? 0 : lw.find("; tp8 loop P67")).c_str());
+    }
+}
+
 /* tp8 loop P70 (fn4 pp_snap_head 1): at a cut W(h > 0, t) (head_state) a follow-up turn's chunk whose snapshot sits at its end no
  * longer holds its sequence to the commit. 2 lanes, a linear group on the 512 grid, 4160-row steps, the fake cache's hit at 512 from
  * slot 3, a 1,212-token turn: its rest [512, 1212) runs as [512, 1024) (the restore + the snapshot at 1024) and [1024, 1212). Arms:

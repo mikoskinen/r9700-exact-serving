@@ -782,7 +782,8 @@ TEST(pp_wait_steal_is_the_leaders_alone_after_pp_long_bg) {
 }
 
 /* tp8 loop P67 (lever RBG): pp_bg_restore is switch 122, after pp_wait_steal, the leader's alone (its decode lanes' lending walks; not a
- * follower switch, not handed over); 0 / 1 are taken, 2 and -1 are refused by name; unset it is the start's 0. */
+ * follower switch, not handed over); 0 / 1 are taken, 2 and -1 are refused by name; unset it is the start's 0. tp8 loop P77 (lever RBH):
+ * 2 taken too (named in the reason), 3 refused. */
 TEST(pp_bg_restore_is_the_leaders_alone_after_pp_wait_steal) {
     const int i = fn4::switch_index("pp_bg_restore");
     REQUIRE(i == (int)fn4::kPpBgRestore);
@@ -795,8 +796,10 @@ TEST(pp_bg_restore_is_the_leaders_alone_after_pp_wait_steal) {
     std::string e;
     CHECK(fn4::check("pp_bg_restore", 0, &e));
     CHECK(fn4::check("pp_bg_restore", 1, &e));
-    CHECK(!fn4::check("pp_bg_restore", 2, &e));
+    CHECK(fn4::check("pp_bg_restore", 2, &e));   /* tp8 loop P77 */
+    CHECK(!fn4::check("pp_bg_restore", 3, &e));
     CHECK(e.find("pp_bg_restore takes 0") != std::string::npos);
+    CHECK(e.find("lever RBH, tp8 loop P77") != std::string::npos);
     CHECK(!fn4::check("pp_bg_restore", -1, &e));
     CHECK(fn4::check("bogus_bg_restore", 1, &e) == false);
     CHECK(e.find("pp_bg_restore") != std::string::npos);   /* the unknown-switch reason lists it */
