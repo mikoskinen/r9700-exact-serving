@@ -16483,6 +16483,93 @@ TEST(lanes_rbg_a_follow_up_turns_restore_goes_to_a_bg_lane_pinned_until_its_piec
     }
 }
 
+/* tp8 loop P70 (fn4 pp_snap_head 1): at a cut W(h > 0, t) (head_state) a follow-up turn's chunk whose snapshot sits at its end no
+ * longer holds its sequence to the commit. 2 lanes, a linear group on the 512 grid, 4160-row steps, the fake cache's hit at 512 from
+ * slot 3, a 1,212-token turn: its rest [512, 1212) runs as [512, 1024) (the restore + the snapshot at 1024) and [1024, 1212). Arms:
+ * (on) the first chunk carries snap_head and the second is lent to lane 1 in the SAME round (before the first commits); the lanes line
+ * says 'tp8 loop P70: 1 snapshot(s) saved by node part'; (off) pp_snap_head 0: no snap_head, the second chunk only in a later round
+ * (today's hold); (cold) the switch on, a cold 1,212-token prompt (no hit): its snapshot chunks hold as before (no snap_head); (flat)
+ * the switch on at h = 0 (no head_state): nothing to save by part, no snap_head. In every arm the turn's first token comes. */
+TEST(lanes_p70_a_follow_up_turns_snapshot_chunk_does_not_hold_its_next_chunk_under_pp_snap_head) {
+    struct Env {
+        ~Env() { DstSwitches::set("pp_snap_head", 0); }
+    } env;
+    struct Level {
+        Log was = log_level();
+        Level() { log_set_level(Log::Info); }
+        ~Level() { log_set_level(was); }
+    } level;
+    struct Arm { const char* what; int sw; bool hit, head; };
+    for (const Arm& arm : { Arm{ "on", 1, true, true }, Arm{ "off", 0, true, true }, Arm{ "cold", 1, false, true },
+                            Arm{ "flat", 1, true, false } }) {
+        REQUIRE(DstSwitches::set("pp_snap_head", arm.sw));
+        Lanes L;
+        L.grid = 512;
+        L.prefix = true;
+        L.max_tok = 4160;
+        L.max_ctx = 4096;
+        L.seqs = 6;
+        REQUIRE_EQ(L.start(2), RAD_OK);
+        L.set.set_head_state(arm.head);
+        int snap_head = 0, bad = 0, round_first = -1, round_second = -1, lent_second = 0, rounds = 0;
+        uint64_t w = 0;
+        const std::string log = stderr_of([&] {
+            if (arm.hit) {
+                L.pc.seed(512);
+                L.pc.lin = 512;
+                L.pc.src = 3;
+            }
+            w = L.submit(0, 1212, 2, 30000);
+            REQUIRE(w != 0);
+            for (int k = 0; k < 40 && L.req(0, w) && L.req(0, w)->output.empty(); ++k, ++rounds) {
+                std::vector<int> fl;
+                for (int l = 0; l < 2; ++l)
+                    if (L.plan(l, { 1 - l })) {
+                        fl.push_back(l);
+                        for (const StepEntry& e : L.at(l).plan().e) {
+                            if (e.seq != w || !e.is_prefill) continue;
+                            snap_head += e.snap_head;
+                            if (e.snap_head && (e.ckpt_slot < 0 || e.ckpt_tok != e.n_tokens - 1 || e.produces_token)) ++bad;   /* never */
+                            if (e.ctx_len == 512 && round_first < 0) round_first = k;
+                            if (e.ctx_len == 1024 && round_second < 0) {
+                                round_second = k;
+                                lent_second += l == 1 && e.home == 0;
+                            }
+                        }
+                    }
+                for (int l : fl) CHECK(L.commit(l, 7) >= 0);
+            }
+        });
+        CHECK(L.req(0, w) && !L.req(0, w)->output.empty());
+        CHECK(L.set.broken().empty());
+        CHECK_EQ(bad, 0);
+        const std::string key = "lanes: request " + std::to_string(w) + "'s prompt";
+        const size_t at = log.find(key);
+        const std::string lw = at == std::string::npos ? std::string() : log.substr(at, log.find('\n', at) - at);
+        const bool on = std::string(arm.what) == "on", flat = std::string(arm.what) == "flat";
+        if (arm.hit) {
+            CHECK(round_first >= 0 && round_second >= 0);
+            CHECK_EQ(snap_head, on ? 1 : 0);
+            if (on) {
+                CHECK_EQ(round_second, round_first);   /* lent beside the snapshot chunk, before its commit */
+                CHECK_EQ(lent_second, 1);
+                CHECK(lw.find("; tp8 loop P70: 1 snapshot(s) saved by node part, no commit hold (fn4 pp_snap_head)") != std::string::npos);
+            } else if (flat) {
+                CHECK_EQ(round_second, round_first);   /* h = 0: no head state, nothing held (today), nothing saved by part */
+                CHECK(lw.find("tp8 loop P70") == std::string::npos);
+            } else {
+                CHECK(round_second > round_first);       /* today's hold */
+                CHECK(lw.find("tp8 loop P70") == std::string::npos);
+            }
+        } else {
+            CHECK_EQ(snap_head, 0);
+            CHECK(lw.find("tp8 loop P70") == std::string::npos);
+        }
+        fprintf(stderr, "    %s: snap_head %d, the turn's chunks at 512 / 1024 in rounds %d / %d (lent %d), %d rounds\n", arm.what, snap_head,
+                round_first, round_second, lent_second, rounds);
+    }
+}
+
 /* tp8 loop P68 (log only): a waiting request's lanes line names why its lane's plans before the admitting one did not admit it, one
  * count a plan, so one card run splits a long wait at the scheduler. 4 lanes BG 2 (BEST's lane shape), newcomers lent whole to a BG lane
  * (M8: so each gets a lanes line). (a) NO FREE CARD: 4 cards = 2 a decode lane, both of lane 0's held by decoders with 10 tokens to go;
