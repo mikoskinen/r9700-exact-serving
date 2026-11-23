@@ -321,10 +321,127 @@ static void pcn_perf_case(const Plugin& pl) {
     sw("ds41_mix_wv", 0);
 }
 
+/* ======================================================================= lever ARPN (DRAFTER round 135)
+ * --case arpn_rd: the reader of a no-assemble two-shot (r4d_ds41_pcn_rd -> pcn_vec_rd_kernel) on one card over a stand-in
+ * instance: a fine-grained scratch of 2 x 4 slots (region B at sh_max) holding the three peer shards of the reduced message
+ * at parity P (the parity word P + 2 k), x holding this rank's shard and junk elsewhere (the in-place two-shot's own
+ * contribution). Checks at n 5120, hc 4, w f32, M 7 / 8 / 16 / 20 / 24 / 28 / 32 / 40 / 48 / 64 (ranks 0..3 in turn, parity M % 2):
+ * x after the reader = the message, out / xc / y = the stock mhc_post_collapse_rmsnorm (ds41_mix_wv 0) over the message byte
+ * for byte, the ARPN counter (rad_mx_stats out[4]) moved, and a control (the reader at the other parity differs). us a call:
+ * stock, PCV (ds41_mix_wv 1000) over the message, the reader with x stored back (xw 1, served) and without (xw 0). ARPNPERF
+ * lines by M. The all-reduce side (the assemble the reader replaces) needs four cards: drafter/kit/mes/asmb.hip r133a. */
+static void arpn_rd_case(const Plugin& pl) {
+    auto sw = (int (*)(const char*, int))dlsym(pl.h, "rad_fn4_switch");
+    auto stats = (int (*)(long long*, int))dlsym(pl.h, "rad_mx_stats");
+    auto rd = (int (*)(const RadArgs*, RadStream, const void*, const unsigned*, long, const int*, int, int, int))dlsym(
+        pl.h, "r4d_ds41_pcn_rd");
+    const RadKernelInfo* r = find(pl, "mhc_post_collapse_rmsnorm_bf16");
+    if (!sw || !stats || !rd || !r || sw("ds41_mix_wv", 3000) != 1 || sw("ds41_mix_wv", 0) != 1) {
+        ok("arpn_rd", false, "rad_fn4_switch / rad_mx_stats / r4d_ds41_pcn_rd / the row absent, or ds41_mix_wv 3000 refused");
+        return;
+    }
+    constexpr int64_t n = 5120, hc = 4, W = hc * n, kMaxM = 64;
+    const long slot16 = 2L * (kMaxM * n / 8 / 4);
+    void* sc = nullptr;
+    if (hipExtMallocWithFlags(&sc, (size_t)(8 * slot16 * 16), hipDeviceMallocFinegrained) != hipSuccess) {
+        ok("arpn_rd fine-grained scratch", false, "hipExtMallocWithFlags failed");
+        return;
+    }
+    std::string l0, l1, l2, l3;
+    int ci = 0;
+    for (int64_t M : { 7, 8, 16, 20, 24, 28, 32, 40, 48, 64 }) {
+        const int rank = ci++ % 4;
+        const unsigned parw = 2u * 7u + (unsigned)(M % 2);   /* the parity word after some launches: parity = M % 2 */
+        const int P = (int)(parw & 1u);
+        g_rs = 0x5EED0135ull + (uint64_t)M;
+        std::vector<uint16_t> want((size_t)(M * n)), h((size_t)(M * W));
+        std::vector<float> post((size_t)(M * hc)), comb((size_t)(M * hc * hc)), pre((size_t)(M * hc)), wf((size_t)n);
+        for (int64_t q = 0; q < M; ++q) {
+            const double rs = std::ldexp(1.0, (int)(rnd() % 7) - 3);
+            for (int64_t i = 0; i < W; ++i) h[(size_t)(q * W + i)] = bf((float)(gauss() * rs));
+            for (int64_t i = 0; i < n; ++i) want[(size_t)(q * n + i)] = bf((float)(gauss() * 0.3 * rs));
+            for (int64_t k = 0; k < hc; ++k) {
+                post[(size_t)(q * hc + k)] = (float)(0.5 + 0.2 * gauss());
+                pre[(size_t)(q * hc + k)] = (float)(0.1 + 0.9 * uni());
+                for (int64_t j = 0; j < hc; ++j) comb[(size_t)(q * hc * hc + j * hc + k)] = (float)(0.3 * gauss());
+            }
+        }
+        for (int64_t i = 0; i < n; ++i) wf[(size_t)i] = (float)(1.0 + 0.2 * gauss());
+        /* the launch's shard table (even: words16 % 4 == 0 at n 5120) */
+        const long w16 = M * n / 8, L = w16 / 4;
+        int off5[5];
+        for (int k = 0; k <= 4; ++k) off5[k] = (int)(k * L);
+        /* x: own shard = the message's, elsewhere junk; region B [P][o] = o's shard */
+        std::vector<uint16_t> xr(want.size());
+        for (size_t i = 0; i < xr.size(); ++i) xr[i] = bf((float)(gauss() * 0.1));
+        std::memcpy(xr.data() + (size_t)off5[rank] * 8, want.data() + (size_t)off5[rank] * 8, (size_t)L * 16);
+        st_memset(sc, 0x7f, (size_t)(8 * slot16 * 16));
+        for (int o = 0; o < 4; ++o)
+            if (o != rank)
+                st_memcpy((char*)sc + ((size_t)(P * 4 + o) * slot16 + (size_t)L) * 16, want.data() + (size_t)off5[o] * 8,
+                          (size_t)L * 16, hipMemcpyHostToDevice);
+        std::vector<unsigned> pw = { parw, parw ^ 1u };
+        void *dpar = up(pw), *dxr = up(xr), *dxw = up(want), *dxb = up(xr), *dh = up(h), *dpo = up(post), *dcb = up(comb),
+             *dpr = up(pre), *dw = up(wf);
+        const size_t bo = (size_t)(M * W * 2), bx = (size_t)(M * n * 2);
+        void *o0 = dalloc(bo), *x0 = dalloc(bx), *y0 = dalloc(bx), *o1 = dalloc(bo), *x1 = dalloc(bx), *y1 = dalloc(bx);
+        void *o2 = dalloc(bo), *x2 = dalloc(bx), *y2 = dalloc(bx);
+        if (!dpar || !dxr || !dw || !y2) { ok("arpn_rd alloc", false, "hipMalloc failed"); break; }
+        std::vector<RadParam> ps = { PI("M", M), PI("n", n), PI("hc", hc), PF("eps", 1e-6), PS("dtype", "bf16") };
+        auto ts = [&](void* xm, void* o, void* x, void* y) {
+            return std::vector<RadTensor>{ T(xm, RAD_BF16, { M, n }), T(dh, RAD_BF16, { M, W }), T(dpo, RAD_F32, { M, hc }),
+                                           T(dcb, RAD_F32, { M, hc * hc }), T(o, RAD_BF16, { M, W }), T(dpr, RAD_F32, { M, hc }),
+                                           T(x, RAD_BF16, { M, n }), T(dw, RAD_F32, { n }), T(y, RAD_BF16, { M, n }) };
+        };
+        std::vector<RadTensor> t0 = ts(dxw, o0, x0, y0), t1 = ts(dxr, o1, x1, y1), t2 = ts(dxb, o2, x2, y2);
+        RadArgs a0 = args(t0, ps), a1 = args(t1, ps), a2 = args(t2, ps);
+        sw("ds41_mix_wv", 0);
+        const int rc0 = r->launch(&a0, nullptr);
+        long long q0[5] = { 0, 0, 0, 0, 0 }, q1[5] = { 0, 0, 0, 0, 0 };
+        stats(q0, 5);
+        const int rc1 = rd(&a1, nullptr, sc, (const unsigned*)dpar, slot16, off5, (int)L, rank, 1);
+        stats(q1, 5);
+        const int rc2 = rd(&a2, nullptr, sc, (const unsigned*)dpar + 1, slot16, off5, (int)L, rank, 1);   /* other parity */
+        (void)hipDeviceSynchronize();
+        const long long d = diff32(o0, o1, bo) + diff32(x0, x1, bx) + diff32(y0, y1, bx), dx = diff32(dxr, dxw, bx);
+        const long long dc = diff32(o0, o2, bo) + diff32(x0, x2, bx) + diff32(y0, y2, bx) + diff32(dxb, dxw, bx);
+        ok(fmt("arpn_rd M=%lld rank %d parity %d: x after the reader = the message, out / xc / y = the stock op over it", (long long)M,
+               rank, P).c_str(),
+           rc0 == RAD_OK && rc1 == RAD_OK && d == 0 && dx == 0 && q1[4] == q0[4] + 1,
+           fmt("rc %d / %d, %lld differing words (out / xc / y), x %lld, ARPN launches %lld -> %lld", rc0, rc1, d, dx, q0[4], q1[4]));
+        ok(fmt("arpn_rd M=%lld control: the reader at the other parity differs", (long long)M).c_str(), rc2 == RAD_OK && dc > 0,
+           fmt("rc %d, %lld differing words", rc2, dc));
+        /* us a call */
+        sw("ds41_mix_wv", 0);
+        const double u0 = st_time_us([&](int) { r->launch(&a0, nullptr); }, 200, nullptr);
+        sw("ds41_mix_wv", 1000);
+        const double u1 = st_time_us([&](int) { r->launch(&a0, nullptr); }, 200, nullptr);
+        sw("ds41_mix_wv", 0);
+        const double u2 = st_time_us([&](int) { rd(&a1, nullptr, sc, (const unsigned*)dpar, slot16, off5, (int)L, rank, 1); },
+                                     200, nullptr);
+        const double u3 = st_time_us([&](int) { rd(&a1, nullptr, sc, (const unsigned*)dpar, slot16, off5, (int)L, rank, 0); },
+                                     200, nullptr);
+        info(fmt("arpn_rd M=%lld: stock %.2f, PCV %.2f, reader xw 1 %.2f, reader xw 0 %.2f us a call%s", (long long)M, u0, u1, u2, u3,
+                 g_cold > 0 ? " (cold)" : " (warm)"));
+        l0 += fmt("%s%lld:%.2f", l0.empty() ? "" : " ", (long long)M, u0);
+        l1 += fmt("%s%lld:%.2f", l1.empty() ? "" : " ", (long long)M, u1);
+        l2 += fmt("%s%lld:%.2f", l2.empty() ? "" : " ", (long long)M, u2);
+        l3 += fmt("%s%lld:%.2f", l3.empty() ? "" : " ", (long long)M, u3);
+        dfree_all();
+    }
+    std::printf("ARPNPERF stock    %s us a call by M (%s)\n", l0.c_str(), g_cold > 0 ? "cold" : "warm");
+    std::printf("ARPNPERF PCV      %s us a call by M (%s)\n", l1.c_str(), g_cold > 0 ? "cold" : "warm");
+    std::printf("ARPNPERF reader1  %s us a call by M (%s; x stored back)\n", l2.c_str(), g_cold > 0 ? "cold" : "warm");
+    std::printf("ARPNPERF reader0  %s us a call by M (%s; x not stored)\n", l3.c_str(), g_cold > 0 ? "cold" : "warm");
+    sw("ds41_mix_wv", 0);
+    (void)hipFree(sc);
+}
+
 }  // namespace i11
 
 static void i11_cases(const Plugin& pl) {
     if (sel("mix_wv") || sel("mhc_mix_bf16")) i11::mx_case(pl);
     if (sel("mix_perf")) i11::mix_perf_case(pl);
     if (sel("pcn_perf")) i11::pcn_perf_case(pl);
+    if (sel("arpn_rd")) i11::arpn_rd_case(pl);
 }
