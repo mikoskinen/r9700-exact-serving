@@ -1881,6 +1881,100 @@ TEST(p59b_long_bg_lends_a_long_prompts_chunks_under_load_to_idle_bg_lanes_and_se
     }
 }
 
+/* tp8 loop P79 (PREFILL round 78; the card cell kit/lcburst.sh): A BURST of long cold prompts sent at once while two requests decode, under
+ * --prefill-interleave 8 (BEST's hold) and 64-token steps, at BEST's lane shape (4 lanes, BG lanes 2, follower segments, READY_FIRST) at the
+ * wrap-around cut W(1,3) with the KV copy checked: the card cell's arms b0 (nothing), lb (RADIANCE_PP_LONG_BG=2, lever LBG) and lbi (LBG 2 +
+ * fn4 sched_interleave 0 POSTed before the burst) each serve one process's tokens for every request (rule A: LBG's pieces are the one-process
+ * grid's, the hold only orders steps), KV copies byte-equal; under LBG the burst's prompts name their pieces and the run-end line counts them.
+ * The burst's wall and its prompts' P68 hold counts are printed (timing, not required). */
+TEST(p79_a_burst_of_long_prompts_beside_decode_serves_one_process_tokens_with_lbg_and_without_the_hold) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "64", "--max-model-len", "2048",
+                                           "--prefill-interleave", "8" };
+    const std::vector<int32_t> d1 = prompt_ids(7901, 40), d2 = prompt_ids(7902, 52);
+    std::vector<std::vector<int32_t>> burst;
+    for (int k = 0; k < 5; ++k) burst.push_back(prompt_ids(7910 + k, 520 + 40 * k));
+    double wall_ms = 0;
+    auto load = [&](int port) {
+        std::vector<std::vector<int32_t>> out(2 + burst.size());
+        auto f1 = std::async(std::launch::async, [&] { return complete(port, d1, 300); });
+        auto f2 = std::async(std::launch::async, [&] { return complete(port, d2, 300); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<std::future<std::vector<int32_t>>> fb;
+        for (const auto& p : burst) fb.push_back(std::async(std::launch::async, [&, p] { return complete(port, p, 12); }));
+        for (size_t k = 0; k < fb.size(); ++k) out[2 + k] = fb[k].get();
+        wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        out[0] = f1.get();
+        out[1] = f2.get();
+        return out;
+    };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", ext));
+        ref = load(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    struct Arm { const char* name; const char* lbg; bool il0; };
+    for (const Arm arm : { Arm{ "b0", nullptr, false }, Arm{ "lb", "2", false }, Arm{ "lbi", "2", true } }) {
+        std::vector<std::string> env = { "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                                         "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" };
+        if (arm.lbg) env.push_back(std::string("RADIANCE_PP_LONG_BG=") + arm.lbg);
+        Serving sv;
+        REQUIRE(sv.start("1,3", cat(ext, { "--pp-lanes", "4" }), env));
+        if (arm.il0) {
+            Call cl;
+            std::string out;
+            const int st = cl.send(sv.port, "/admin/fn4", json{ { "sched_interleave", 0 } }.dump()) ? cl.read(&out) : -1;
+            CHECK_EQ(st, 200);
+            if (st != 200) fprintf(stderr, "    POST sched_interleave 0: %d %s\n", st, out.c_str());
+        }
+        const std::vector<std::vector<int32_t>> got = load(sv.port);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long pieces = 0, holds = 0, lines = 0;
+        for (const auto& p : burst)
+            for (size_t at = llog.find("'s prompt of " + std::to_string(p.size())); at != std::string::npos;
+                 at = llog.find("'s prompt of " + std::to_string(p.size()), at + 1)) {
+                const size_t e = llog.find('\n', at);
+                const std::string l = llog.substr(at, (e == std::string::npos ? llog.size() : e) - at);
+                if (l.find(" tokens: ") == std::string::npos) continue;
+                ++lines;
+                int n = 0;
+                if (const size_t q = l.find("lever LBG (fn4 pp_long_bg, tp8 loop P59b): "); q != std::string::npos &&
+                    std::sscanf(l.c_str() + q, "lever LBG (fn4 pp_long_bg, tp8 loop P59b): %d piece(s)", &n) == 1)
+                    pieces += n;
+                if (const size_t q = l.find("a prefill hold (--prefill-interleave) "); q != std::string::npos)
+                    holds += std::atoll(l.c_str() + q + std::strlen("a prefill hold (--prefill-interleave) "));
+            }
+        const bool kv_equal = flog.find("NOT the owner's bytes") == std::string::npos;
+        fprintf(stderr, "    %-3s (4 lanes W(1,3), BG lanes 2, --prefill-interleave 8%s%s): %d of %zu requests differ; KV copy %s; the burst of %zu "
+                        "prompts in %.0f ms, %lld lanes lines, LBG pieces %lld, their lanes' plans held by the hold %lld\n", arm.name,
+                arm.lbg ? ", pp_long_bg 2" : "", arm.il0 ? ", sched_interleave 0" : "", differ, ref.size(), kv_equal ? "byte-equal" : "DIFFERS",
+                burst.size(), wall_ms, lines, pieces, holds);
+        CHECK_EQ(differ, 0);
+        CHECK(kv_equal);
+        CHECK(lines >= (long long)burst.size());
+        if (arm.lbg) {
+            CHECK(pieces >= 1);
+            CHECK(llog.find("; lever LBG (fn4 pp_long_bg ") != std::string::npos);
+        } else {
+            CHECK_EQ(pieces, 0LL);
+        }
+        if (differ) fprintf(stderr, "    leader:\n%s\n", tail(llog, 30).c_str());
+    }
+}
+
 /* tp8 loop P65 (lever WST, fn4 pp_wait_steal = core switch 121, RADIANCE_PP_WAIT_STEAL its start value): a closed loop -- four clients,
  * each sending its next request when its last one ends (three each), so a newcomer lands on the lane that just lost a request -- at
  * BEST's lane shape (4 lanes, BG lanes 2, follower segments, READY_FIRST) at the wrap-around cut W(1,3) with the KV copy checked
