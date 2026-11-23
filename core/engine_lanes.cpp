@@ -1010,8 +1010,8 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
             std::string ev;
             for (int k = 0; k < Scheduler::kEvSites; ++k)
                 if (t.ev_n[k] > 0) ev += fmt(" %s %lld/%lld", site[k], (long long)t.ev_n[k], (long long)t.ev_got[k]);
-            RAD_INFO("two-node pipeline: admission (tp8 loop D88): %lld requests asked by the lanes' walks, %lld prefix restores (%.1f "
-                     "ms), prefix-cache evict calls/entries by site:%s; lever AGR (RADIANCE_SCHED_ADMIT_GATE=%d): %lld fresh prompts "
+            RAD_INFO("two-node pipeline: admission (tp8 loop D88): %lld requests asked by the lanes' walks, %lld prefix-tier restore calls "
+                     "(%.1f ms; a pipeline node has no host tier: no copy), prefix-cache evict calls/entries by site:%s; lever AGR (RADIANCE_SCHED_ADMIT_GATE=%d): %lld fresh prompts "
                      "refused before a restore, %lld walks ended at a refused fresh prompt, %lld let on to the room gate",
                      (long long)t.asked, (long long)t.restores, t.restore_ms, ev.empty() ? " none" : ev.c_str(), gate,
                      (long long)t.agr[0], (long long)t.agr[1], (long long)t.agr[2]);

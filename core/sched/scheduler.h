@@ -903,7 +903,8 @@ public:
     bool            host_note_on() const { return hn_on_; }
     const HostNote& host_note() const { return hn_; }
     /* tp8 loop D88 (lever AGR on the pair): the run's admission counters, counted whatever the switches (lanes_note sums
-     * them over the lanes' schedulers): requests the walks asked, prefix restores (and their ms), the prefix-cache
+     * them over the lanes' schedulers): requests the walks asked, pc_->restore calls (and their ms; a pipeline node has no
+     * host tier, so they copy nothing there), the prefix-cache
      * evictions by call site (kEvSites: calls, entries freed), AGR's refused / walks ended / let on (agr_n_). Read at the
      * note's time on the step thread, as srf_counts. */
     struct AdmitCounts {
