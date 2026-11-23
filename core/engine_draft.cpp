@@ -1177,7 +1177,7 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     RAD_TRY(block_context_pass(step));
     /* A snapshot carrying the drafter's window is saved now, with the step's context rows stored
      * and before the query pass and the step issued ahead (save_checkpoints). */
-    if (drafter_snap_) RAD_TRY(save_checkpoints());
+    if (drafter_snap_) RAD_TRY(save_checkpoints(2));   /* tp8 loop P70: 2 = 0 without snap_head entries (a lane step's tail part) */
     if (n <= 0) return RAD_OK;
     const RadBatch* qb = lsched().block_query(step);
     if (!qb) return RAD_OK;

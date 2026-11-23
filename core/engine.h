@@ -926,7 +926,14 @@ private:
     /* The drafter's window rides in the window snapshot (KVManager::drafter_window_snapshot), so
      * the checkpoint save waits for its context pass (save_checkpoints). */
     bool drafter_snap_ = false;
-    int  save_checkpoints();
+    /* tp8 loop P70 (fn4 pp_snap_head, StepEntry::snap_head): `part` 0 = every snapshot of the step, whole (today); 1 = behind the
+     * HEAD: only the snap_head entries, their head-layer rows ([0, h) of each group); 2 = behind the tail: the snap_head entries'
+     * other rows, every other entry whole. Parts 1 + 2 write the whole save's bytes (KVManager row parts). */
+    int  save_checkpoints(int part = 0);
+    /* tp8 loop P70: the leader's head-layer rows ([0, pp_cut_h)) of each group by handle, and their complement; built once */
+    KVManager::RowParts snap_rows_head_, snap_rows_tail_;
+    int64_t snap_head_saves_ = 0;   /* head-part saves issued (entries), for the run's lanes line */
+    int  snap_rows_build();
     int  restore_checkpoints();   /* a prefix hit's snapshot restores, before the release (lsched()'s plan) */
     /* A tree drafter (rad_drafter_tree), driven on the card only: ADV_BTAKE takes its parents,
      * ADV_COMPACT moves the accepted path's K and V after the acceptance, and ADV_CTXTREE stages

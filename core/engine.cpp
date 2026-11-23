@@ -1929,15 +1929,54 @@ int Engine::restore_checkpoints() {
  * state after it. Under the scheduler's lock, as the restore. A block drafter's window in the
  * snapshot (drafter_snap_) is saved behind the drafter's context pass (issue_block_drafter),
  * which writes only the drafter's groups. */
-int Engine::save_checkpoints() {
+/* tp8 loop P70: the leader's head layers [0, pp_cut_h) as pool rows of each group (rank 0's binding: every rank's layout is the
+ * same), one byte a row; the tail part is its complement. A group with no head row gets an all-zero head entry (copies nothing). */
+int Engine::snap_rows_build() {
+    if (!snap_rows_head_.empty()) return RAD_OK;
+    const KVManager& kv = ranks_[0]->kv;
+    const int h = cfg_.pp_cut_h;
+    if (h <= 0) return RAD_E_STATE;
+    snap_rows_head_.assign(kv.plans().size(), {});
+    snap_rows_tail_.assign(kv.plans().size(), {});
+    for (size_t g = 0; g < kv.plans().size(); ++g) {
+        const int64_t n = kv.plans()[g].n_layers;
+        if (n <= 0) continue;
+        std::vector<uint8_t> head((size_t)n, 0), tail((size_t)n, 1);
+        for (int l = 0; l < h; ++l) {
+            const int64_t r = ranks_[0]->ctx.kv_layer_index((rad_kvgroup)g, l);
+            if (r < 0) continue;
+            if (r >= n) {
+                RAD_ERR("tp8 loop P70: group %zu maps layer %d to row %lld of %lld", g, l, (long long)r, (long long)n);
+                return RAD_E_STATE;
+            }
+            head[(size_t)r] = 1;
+            tail[(size_t)r] = 0;
+        }
+        snap_rows_head_[g] = std::move(head);
+        snap_rows_tail_[g] = std::move(tail);
+    }
+    return RAD_OK;
+}
+
+int Engine::save_checkpoints(int part) {
     const StepPlan& plan = lsched().plan();
     bool any_save = false;
     for (const StepEntry& e : plan.e)
-        if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0) { any_save = true; break; }
+        if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0 && (part != 1 || e.snap_head)) { any_save = true; break; }
+    if (any_save && part != 0) RAD_TRY(snap_rows_build());
     if (any_save) {
         const int ss = lsched().locked([&]() -> int {
             for (const StepEntry& e : plan.e) {
                 if (e.ckpt_slot < 0 || e.ckpt_tok < 0) continue;
+                if (part == 1 && !e.snap_head) continue;   /* tp8 loop P70: behind the head, only the snap_head entries */
+                if (part == 1) ++snap_head_saves_;
+                /* tp8 loop P70: their head rows behind the head, the rest behind the tail; every other entry whole, as before */
+                const KVManager::RowParts* rows = part == 0 || !e.snap_head ? nullptr : part == 1 ? &snap_rows_head_ : &snap_rows_tail_;
+                if (rows && e.ckpt_tok < e.n_tokens - 1) {
+                    RAD_ERR("tp8 loop P70: sequence %llu's snap_head snapshot lies inside its chunk (row %d of %d)", (unsigned long long)e.seq,
+                            (int)e.ckpt_tok, (int)e.n_tokens);
+                    return RAD_E_STATE;
+                }
                 if (!state_slots_of(e.seq, &ckpt_slots_)) continue;
                 /* The window behind the checkpoint position. This step's chunk reaches it, and
                  * a window slides only from a step's first query, so a miss is a broken
@@ -1974,7 +2013,7 @@ int Engine::save_checkpoints() {
                     const int s = rk->kv.checkpoint_save(ckpt_slots_.data(),
                                                          (int)ckpt_slots_.size(),
                                                          e.ckpt_slot, rk->ctx.stream(),
-                                                         &ckpt_win_);
+                                                         &ckpt_win_, rows);
                     if (s < 0) {
                         RAD_ERR("rank %d could not snapshot sequence %llu into checkpoint slot "
                                 "%d: %s", rk->index, (unsigned long long)e.seq,

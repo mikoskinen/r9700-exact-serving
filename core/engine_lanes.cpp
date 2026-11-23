@@ -792,13 +792,18 @@ int Engine::lane_head(int lane, const RadBatch* b) {
      * the frame before its pass); the tail reads the restored state on the same stream */
     RAD_TRY(restore_checkpoints());
     if (pph_rm_) pph_rm_[PostPhases::kRRestore] = rad_mono_ns();   /* tp8 loop D78 */
+    /* tp8 loop P70: a step with a snap_head entry saves its snapshot's head-layer rows behind THIS head, so its head must run
+     * exactly [0, h): no band, tail band or reverse pass (the scheduler sets snap_head only for follow-up turns, which none of them
+     * takes; this keeps it so whatever the lane loop pre-chose) */
+    bool snaph = false;
+    for (const StepEntry& e : lsched().plan().e) snaph = snaph || e.snap_head;
     /* tp8 loop P28: the frame says so; the head runs [0, h + k) */
-    const int band = band_pre >= 0 ? band_pre : pp_band_step(lane, b);
+    const int band = snaph ? 0 : band_pre >= 0 ? band_pre : pp_band_step(lane, b);
     /* tp8 loop D39: a tail band (never beside a head band); the frame says so, the lane keeps j for its tail part */
-    const int tband = band > 0 ? 0 : pp_tband_step(lane, b, true);
+    const int tband = snaph || band > 0 ? 0 : pp_tband_step(lane, b, true);
     /* tp8 loop P41: a reverse pass (never beside a band / tail band); the frame says so */
     int rkeys = 0;   /* step 5: X1 in the keys form */
-    const int rband = band > 0 || tband > 0 ? 0 : pp_rband_step(lane, b, &rkeys);
+    const int rband = snaph || band > 0 || tband > 0 ? 0 : pp_rband_step(lane, b, &rkeys);
     if (pph_rm_) pph_rm_[PostPhases::kRBand] = rad_mono_ns();   /* tp8 loop D78 */
     pp_ship_band_ = band;
     pp_ship_tband_ = tband;
@@ -870,6 +875,9 @@ int Engine::lane_head(int lane, const RadBatch* b) {
     pp_set_pass(lane, RAD_PP_PART_WHOLE);
     const int st = step_status_.load(std::memory_order_acquire);
     if (st < 0) RAD_ERR("lane %d step %d's head pass failed: %s -- the engine cannot continue", lane, b->step, rad_strerror(st));
+    /* tp8 loop P70: the head is issued on the rank streams and the ranks are parked: its snap_head snapshots' head-layer rows go now,
+     * ahead (stream order) of any later head that writes those layers' state; the rest of each goes behind this step's tail */
+    if (st >= 0 && snaph) RAD_TRY(save_checkpoints(1));
     return st;
 }
 
@@ -2818,7 +2826,7 @@ int Engine::lane_tail_issue(int lane, const RadBatch* b, StepOut& so, std::vecto
         RAD_ERR("lane %d step %d failed: %s -- the engine cannot continue", lane, b->step, rad_strerror(st));
         return st;
     }
-    if (!(block_drafting() && drafter_snap_)) RAD_TRY(save_checkpoints());
+    if (!(block_drafting() && drafter_snap_)) RAD_TRY(save_checkpoints(2));   /* tp8 loop P70: 2 = 0 without snap_head entries */
     if (t_on) phase_mark(PH_SAVE);
     /* tp8 loop D68b: the drafter + step end as a part of its own in the parts line (a continuation mark; ranks parked: after the join) */
     if (pp_ni_) pp_ni_->begin_more(PpNodeIdle::kPartDrafter, b->phase, b->n_seq, b->n_tok);
