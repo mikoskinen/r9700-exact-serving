@@ -7479,6 +7479,124 @@ TEST(a_checkpoint_carries_linear_state_and_the_window_together) {
     rad_stream_destroy(st);
 }
 
+/* tp8 loop P70: a snapshot saved in two row parts (the rows a node's head writes behind the head, the others behind the
+ * tail) is the whole save's slot byte for byte, and each part writes only its own rows; restoring by the same parts puts
+ * back what the whole restore does. The parts here are every other pool row of every group (so a group's part has
+ * several runs) and the complement; an entry of the wrong size is refused before anything is copied. */
+TEST(p70_a_snapshot_saved_in_two_row_parts_is_the_whole_save) {
+    if (!host_backend_or_skip("the part checkpoint round trip")) return;
+    Fixture f;
+    f.cfg.checkpoint_slots = 4;
+    std::vector<KVGroupInfo> g = hybrid_conv_groups();
+    g.push_back(paged_group("swa", RAD_KV_WINDOW, 2, 16, { 7, 8 }, 64));   /* handle 4 */
+    REQUIRE_EQ(f.build_groups(g), RAD_OK);
+    const KVGroupPlan* w = f.kv.plan(4);
+    REQUIRE(w && w->win_snap && f.kv.has_window_snapshot());
+    const int64_t lb = w->layer_bytes_per_block();
+    auto block = [&](int64_t l, int32_t b) { return (unsigned char*)w->base + l * w->layer_stride() + b * lb; };
+    for (int64_t l = 0; l < w->n_layers; ++l)
+        for (int32_t b = 0; b < (int32_t)w->n_blocks; ++b)
+            for (int64_t i = 0; i < lb; ++i) block(l, b)[i] = pat(7, l, b, i);
+    CHECK_OK(f.kv.add_sequence(1));
+    CHECK_OK(f.kv.ensure(1, 400));
+    const std::vector<int32_t> a = slots_of(f.kv, 1);
+    fill_states(f.kv, 0);
+    std::vector<int32_t> rows;
+    REQUIRE(f.kv.window_rows(1, 400, &rows));
+
+    /* The parts: every other row of each group (A: rows 0, 2, ..; B: 1, 3, ..), and the blob bytes part A owns. */
+    KVManager::RowParts pa(f.kv.plans().size()), pb(f.kv.plans().size());
+    int64_t multi = 0;
+    for (const KVGroupPlan& p : f.kv.plans()) {
+        if (p.n_layers <= 0 || (!p.stateful() && !p.win_snap)) continue;
+        pa[(size_t)p.index].assign((size_t)p.n_layers, 0);
+        pb[(size_t)p.index].assign((size_t)p.n_layers, 0);
+        for (int64_t r = 0; r < p.n_layers; ++r) (r % 2 == 0 ? pa : pb)[(size_t)p.index][(size_t)r] = 1;
+        multi += p.n_layers > 2;
+    }
+    const int64_t nb = f.kv.checkpoint_bytes();
+    std::vector<uint8_t> own_a((size_t)nb, 0);
+    int64_t off = 0;
+    for (const KVGroupPlan& p : f.kv.plans()) {
+        if (!p.stateful()) continue;
+        const int64_t sl = p.bytes_per_state / p.n_layers;
+        for (int64_t l = 0; l < p.n_layers; ++l, off += sl)
+            if (pa[(size_t)p.index][(size_t)l]) std::fill(own_a.begin() + off, own_a.begin() + off + sl, 1);
+    }
+    for (const KVGroupPlan& p : f.kv.plans()) {
+        if (!p.win_snap) continue;
+        for (int64_t j = 0; j < p.window_blocks; ++j, off += p.bytes_per_block)
+            for (int64_t l = 0; l < p.n_layers; ++l)
+                if (pa[(size_t)p.index][(size_t)l])
+                    std::fill(own_a.begin() + off + l * lb, own_a.begin() + off + (l + 1) * lb, 1);
+    }
+    REQUIRE_EQ(off, nb);
+
+    int32_t c1 = -1, c2 = -1;
+    REQUIRE_EQ(f.kv.alloc_checkpoint(&c1), RAD_OK);
+    REQUIRE_EQ(f.kv.alloc_checkpoint(&c2), RAD_OK);
+    unsigned char* whole = (unsigned char*)f.kv.checkpoint_ptr(c1);
+    unsigned char* parts = (unsigned char*)f.kv.checkpoint_ptr(c2);
+    std::memset(whole, 0x5A, (size_t)nb);
+    std::memset(parts, 0x5A, (size_t)nb);
+    RadStream st = nullptr;
+    REQUIRE_EQ(rad_stream_create(&st, 0), RAD_OK);
+    CHECK_OK(f.kv.checkpoint_save(a.data(), (int)a.size(), c1, st, &rows));
+    CHECK_OK(f.kv.checkpoint_save(a.data(), (int)a.size(), c2, st, &rows, &pa));
+    CHECK_OK(rad_stream_sync(st));
+    int64_t wrong = 0, owned = 0;
+    for (int64_t i = 0; i < nb; ++i) {
+        owned += own_a[(size_t)i];
+        wrong += parts[i] != (own_a[(size_t)i] ? whole[i] : 0x5A);
+    }
+    CHECK(owned > 0 && owned < nb);
+    CHECK_EQ(wrong, 0ll);                                              /* part A wrote its rows only */
+    CHECK(multi > 0);                                                  /* some group's part has several runs */
+    CHECK_OK(f.kv.checkpoint_save(a.data(), (int)a.size(), c2, st, &rows, &pb));
+    CHECK_OK(rad_stream_sync(st));
+    CHECK_EQ(std::memcmp(parts, whole, (size_t)nb), 0);               /* A then B = the whole save */
+    CHECK_EQ(states_wrong(f.kv, 0, a, a), 0ll);                        /* a save writes no state slot */
+
+    /* Restore by the same parts into a fresh sequence = the whole restore's state and pages. */
+    CHECK_OK(f.kv.add_sequence(2));
+    CHECK_OK(f.kv.seed_window(2, 400));
+    CHECK_OK(f.kv.ensure(2, 432, 400));
+    const std::vector<int32_t> b = slots_of(f.kv, 2);
+    std::vector<int32_t> rows2;
+    REQUIRE(f.kv.window_rows(2, 400, &rows2));
+    for (int64_t l = 0; l < w->n_layers; ++l)
+        for (int32_t r : rows2) if (r >= 0) std::memset(block(l, r), 0xEE, (size_t)lb);
+    CHECK_OK(f.kv.checkpoint_restore(b.data(), (int)b.size(), c2, st, &rows2, &pa));
+    CHECK_OK(rad_stream_sync(st));
+    int64_t untouched = 0;                                             /* part B's window rows still 0xEE */
+    for (int32_t r : rows2)
+        if (r >= 0)
+            for (int64_t l = 0; l < w->n_layers; ++l)
+                if (pb[4][(size_t)l]) for (int64_t i = 0; i < lb; ++i) untouched += block(l, r)[i] == 0xEE;
+    CHECK(untouched > 0);
+    CHECK_OK(f.kv.checkpoint_restore(b.data(), (int)b.size(), c2, st, &rows2, &pb));
+    CHECK_OK(rad_stream_sync(st));
+    CHECK_EQ(states_wrong(f.kv, 0, b, a), 0ll);
+    wrong = 0;
+    for (size_t j = 0; j < rows2.size(); ++j) {
+        if (rows2[j] < 0) continue;
+        for (int64_t l = 0; l < w->n_layers; ++l)
+            for (int64_t i = 0; i < lb; ++i) wrong += block(l, rows2[j])[i] != pat(7, l, rows[j], i);
+    }
+    CHECK_EQ(wrong, 0ll);
+
+    /* A part entry of the wrong size: refused, the slot untouched. */
+    KVManager::RowParts bad = pa;
+    bad[4].push_back(1);
+    std::memset(parts, 0x3C, (size_t)nb);
+    CHECK_EQ(f.kv.checkpoint_save(a.data(), (int)a.size(), c2, st, &rows, &bad), RAD_E_INVAL);
+    CHECK_OK(rad_stream_sync(st));
+    int64_t moved = 0;
+    for (int64_t i = 0; i < nb; ++i) moved += parts[i] != 0x3C;
+    CHECK_EQ(moved, 0ll);
+    rad_stream_destroy(st);
+}
+
 /* ================================================================== multimodal prefix keys
  *
  * Placeholder token ids are the same for every picture, so the content key of each media span
