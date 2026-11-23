@@ -17121,6 +17121,154 @@ TEST(lanes_long_bg_holds_a_second_long_prompt_for_an_idle_bg_lane) {
     }
 }
 
+/* tp8 loop R79 (fn4 pp_long_bg + 16 = LBT, + 32 = LBN): the same two long prompts beside three decoders (DS geometry, 4 lanes BG 2,
+ * --prefill-interleave 8). LBN (+ 32) is RADIANCE_PP_LONG_BG_HOLD_MS=0 in-process: the same plans, home chunks and commits as the env
+ * arm. LBT (+ 16) on top: while lane 0's prefill hold runs (armed by a home MIXED chunk) its plans still lend the prompts' next pieces
+ * to the idle BG lanes -- never a prompt row home in a held plan: every lane-0 plan's own prompt rows come from a non-held plan, so the
+ * home MIXED chunks are at most LBN's, LBT lent >= 1 piece, and both prompts' chunks still cover [0, n) in order once each with 0 window
+ * keys missed, 0 failed / broken (the pieces are LBG's: the one-process grid). The switch takes N + 16 / + 32 / + 48 (N 1 .. 8). */
+TEST(lanes_long_bg_lbt_lends_through_the_prefill_hold) {
+    struct Env {
+        ~Env() { unsetenv("RADIANCE_PP_BG_LANE"); unsetenv("RADIANCE_PP_LONG_BG_HOLD_MS"); }
+    } env;
+    struct Arm { int lbg; const char* hold; const char* name; };
+    int64_t home_env0 = -1, commits_env0 = -1, mixed_env0 = -1, home_lbn = -1;
+    int mixed_lbn = -1;
+    for (const Arm arm : { Arm{ 2, "0", "pp_long_bg 2, hold 0 ms (env)" }, Arm{ 2 + 32, nullptr, "pp_long_bg 34 (LBN)" },
+                           Arm{ 2 + 16 + 32, nullptr, "pp_long_bg 50 (LBT + LBN)" }, Arm{ 2 + 16, nullptr, "pp_long_bg 18 (LBT)" },
+                           Arm{ 1 + 16 + 32, nullptr, "pp_long_bg 49 (LBT + LBN, one BG lane)" } }) {
+        setenv("RADIANCE_PP_BG_LANE", "2", 1);
+        if (arm.hold) setenv("RADIANCE_PP_LONG_BG_HOLD_MS", arm.hold, 1); else unsetenv("RADIANCE_PP_LONG_BG_HOLD_MS");
+        DstSwitches restore;
+        struct Off { ~Off() { DstSwitches::set("pp_long_bg", 0); } } off;
+        Lanes L;
+        L.grid = 2048;
+        L.cfg.prefill_span = 2;
+        L.max_tok = 4160;
+        L.max_ctx = 60000;
+        L.stage_rows = 1024;
+        L.seqs = 12;
+        L.kv_blocks = 8192;
+        L.cfg.prefill_interleave = 8;
+        REQUIRE_EQ(L.start(4), RAD_OK);
+        CHECK(DstSwitches::set("pp_long_bg", arm.lbg));
+        CHECK_EQ(fn4::pp_long_bg(), arm.lbg);
+        std::vector<uint64_t> dec;
+        for (int k = 0; k < 3; ++k) {
+            dec.push_back(L.submit(0, 40 + 8 * k, 100000, 30000 + 1000 * k));
+            REQUIRE(dec.back() != 0);
+        }
+        for (int k = 0; k < 6; ++k)
+            if (L.plan(0, { 1, 2, 3 })) L.commit(0, 7);
+        const int n1 = 20000, n2 = 12000;
+        const uint64_t p1 = L.submit(0, n1, 2, 1000), p2 = L.submit(0, n2, 2, 40000);
+        REQUIRE(p1 != 0);
+        REQUIRE(p2 != 0);
+        std::map<uint64_t, std::vector<std::pair<int, int>>> got;
+        int failed = 0, home_mixed = 0;
+        int64_t misses = 0, commits = 0;
+        std::vector<int> fifo;
+        std::vector<char> busy(4, 0);
+        int next = 0;
+        for (int round = 0; round < 20000; ++round) {
+            const Request* a = L.req(0, p1);
+            const Request* b = L.req(0, p2);
+            if (!a || !b || a->state == ReqState::Failed || b->state == ReqState::Failed) break;
+            if (!a->output.empty() && !b->output.empty()) break;
+            std::vector<int> todo;
+            for (int k = 0; k < 4; ++k) todo.push_back((next + k) % 4);
+            for (size_t at = 0; at < todo.size(); ++at) {
+                const int l = todo[at];
+                if (busy[(size_t)l]) continue;
+                std::vector<int> order, idle_after;
+                for (int j = 1; j < 4; ++j)
+                    if (!busy[(size_t)((l + j) % 4)]) { order.push_back((l + j) % 4); idle_after.push_back((l + j) % 4); }
+                for (int f : fifo) order.push_back(f);
+                const RadBatch* bt = L.plan(l, order);
+                if (!bt) continue;
+                misses += L.window_misses(l, bt);
+                bool dec_rows = false, mine = false;
+                for (const StepEntry& e : L.at(l).plan().e) {
+                    if (!e.is_prefill) dec_rows = true;
+                    if ((e.seq == p1 || e.seq == p2) && e.is_prefill) {
+                        got[e.seq].emplace_back(e.ctx_len, e.ctx_len + e.n_tokens);
+                        mine = true;
+                    }
+                }
+                if (l == 0 && mine && dec_rows) ++home_mixed;
+                busy[(size_t)l] = 1;
+                fifo.push_back(l);
+                next = (l + 1) % 4;
+                todo.insert(todo.begin() + (ptrdiff_t)at + 1, idle_after.begin(), idle_after.end());
+            }
+            if (fifo.empty()) break;
+            const int l = fifo.front();
+            fifo.erase(fifo.begin());
+            if (L.commit(l, 5) < 0) ++failed;
+            ++commits;
+            busy[(size_t)l] = 0;
+        }
+        CHECK_EQ(failed, 0);
+        CHECK_EQ(misses, (int64_t)0);
+        CHECK(L.set.broken().empty());
+        for (const auto& [id, n] : { std::pair<uint64_t, int>{ p1, n1 }, std::pair<uint64_t, int>{ p2, n2 } }) {
+            const Request* r = L.req(0, id);
+            REQUIRE(r != nullptr);
+            CHECK(r->n_computed >= (int64_t)n);
+            CHECK(!r->output.empty());
+            std::vector<std::pair<int, int>> c = got[id];
+            std::vector<std::pair<int, int>> sorted = c;
+            std::sort(sorted.begin(), sorted.end());
+            CHECK(sorted == c);
+            int at = 0;
+            for (const auto& x : sorted) {
+                CHECK_EQ(x.first, at);
+                at = x.second;
+            }
+            CHECK_EQ(at, n);
+        }
+        const LaneSet::Counts c = L.set.counts();
+        CHECK(c.long_bg > 0);
+        if (arm.hold) {   /* the env arm: hold 0 */
+            home_env0 = c.long_home;
+            commits_env0 = commits;
+            mixed_env0 = home_mixed;
+            CHECK_EQ(c.lbt_planned, (int64_t)0);
+        } else if (arm.lbg == 34) {   /* LBN = the env arm's hold 0, in-process */
+            CHECK_EQ(c.long_home, home_env0);
+            CHECK_EQ(commits, commits_env0);
+            CHECK_EQ((int64_t)home_mixed, mixed_env0);
+            CHECK_EQ(c.lbt_planned, (int64_t)0);
+            home_lbn = c.long_home;
+            mixed_lbn = home_mixed;
+        } else if (arm.lbg == 50) {   /* LBT on top of LBN */
+            CHECK(c.long_home > 0 || home_lbn == 0);
+            CHECK(c.lbt_planned > 0);
+            CHECK(c.lbt_lent > 0);
+            CHECK(c.lbt_pieces >= c.lbt_lent);
+            CHECK_EQ(c.lbt_planned, c.lbt_lent + c.lbt_none);
+            CHECK(home_mixed <= mixed_lbn);
+        } else if (arm.lbg == 49) {
+            CHECK_EQ(c.lbt_planned, c.lbt_lent + c.lbt_none);
+        }
+        fprintf(stderr, "    DS geometry, 4 lanes BG 2, %s: two long prompts (%d / %d tokens) beside three decoders: %lld LBG pieces (%lld "
+                        "rows), %lld plans held, %lld MIXED chunks left at home, %d home MIXED steps; LBT planned %lld, lent %lld (%lld "
+                        "pieces, %lld rows), none %lld; both first tokens after %lld commits, %lld window keys missed\n", arm.name, n1, n2,
+                (long long)c.long_bg, (long long)c.long_bg_rows, (long long)c.long_held, (long long)c.long_home, home_mixed,
+                (long long)c.lbt_planned, (long long)c.lbt_lent, (long long)c.lbt_pieces, (long long)c.lbt_rows, (long long)c.lbt_none,
+                (long long)commits, (long long)misses);
+    }
+    /* the switch's range: N + 16 / + 32 / + 48 with N 1 .. 8; 16 / 32 / 48 alone (no lanes), 9, 64 and -1 refused */
+    std::string e;
+    for (int v : { 0, 1, 8, 17, 24, 33, 40, 49, 56 }) CHECK(fn4::check("pp_long_bg", v, &e));
+    for (int v : { -1, 9, 15, 16, 25, 32, 48, 57, 64, 65 }) CHECK(!fn4::check("pp_long_bg", v, &e));
+    CHECK(e.find("+ 16 (LBT") != std::string::npos);
+    CHECK_EQ(fn4::long_bg_lanes(50), 2);
+    CHECK(fn4::long_bg_lbt(50) && fn4::long_bg_lbn(50));
+    CHECK(fn4::long_bg_lbt(18) && !fn4::long_bg_lbn(18));
+    CHECK(!fn4::long_bg_lbt(2) && !fn4::long_bg_lbn(34 - 32));
+}
+
 /* tp8 dev D11 (RADIANCE_PP_BG_HOLD_MS=N with RADIANCE_PP_BG_LANE=1): two newcomers planned beside decode rows in one round (lane
  * 0's and lane 1's), the BG lane's room (the shared budget 2112 of the DS geometry) for one of them. Without the hold the second
  * runs whole as a MIXED step of its home (today, M8's 'kept home: the BG lanes' room'); with the hold it is left out of its

@@ -360,6 +360,14 @@ public:
     bool note_long_bg_locked(int64_t rows) { long_bg_rows_ += rows; return long_bg_n_++ == 0; }
     void note_long_held_locked() { ++long_held_; }
     void note_long_home_locked() { ++long_home_; }
+    /* tp8 loop R79 (lever LBT, fn4 pp_long_bg + 16): chunks a decode lane planned through its --prefill-interleave hold for the idle BG
+     * lanes (one count a planned entry), of them the ones that lent >= 1 piece (their pieces / rows; also counted in LBG's), and the
+     * ones dropped with nothing lent (a refusal, or another such entry took the idle lanes first) */
+    void note_lbt_locked(int64_t pieces, int64_t rows) {
+        ++lbt_planned_;
+        if (pieces > 0) { ++lbt_lent_; lbt_pieces_ += pieces; lbt_rows_ += rows; }
+        else ++lbt_none_;
+    }
     /* tp8 loop P67 (lever RBG, fn4 pp_bg_restore 1): a follow-up turn's entry lent to a BG lane WITH its snapshot restore (whole: M8;
      * the first piece of a longer rest: LBG), true the first time (the caller names the lever once a run); a pinned restore's piece
      * committed (unpinned there) / taken back by a failed build (unpinned, the hit given back) */
@@ -405,6 +413,7 @@ public:
          * BG steps' measured us a row (x 100) */
         int64_t bg_join_yes = 0, bg_join_no = 0, bg_us_row_x100 = 0;
         int64_t long_bg = 0, long_bg_rows = 0, long_held = 0, long_home = 0;   /* tp8 loop P59b (lever LBG) */
+        int64_t lbt_planned = 0, lbt_lent = 0, lbt_none = 0, lbt_pieces = 0, lbt_rows = 0;   /* tp8 loop R79 (lever LBT) */
         /* tp8 loop P65 (lever WST, fn4 pp_wait_steal D): waiting requests a decode lane's plan took from another decode lane's queue,
          * and the takes refused for the lanes' live-count bound / for want of a free card (a fresh request another lane held) */
         int64_t wst = 0, wst_bound = 0, wst_card = 0;
@@ -451,6 +460,11 @@ public:
         c.long_bg_rows = long_bg_rows_;
         c.long_held = long_held_;
         c.long_home = long_home_;
+        c.lbt_planned = lbt_planned_;
+        c.lbt_lent = lbt_lent_;
+        c.lbt_none = lbt_none_;
+        c.lbt_pieces = lbt_pieces_;
+        c.lbt_rows = lbt_rows_;
         c.wst = wst_n_;
         c.wst_bound = wst_bound_;
         c.wst_card = wst_card_;
@@ -489,6 +503,7 @@ private:
     bool    split_on_ = true;
     int64_t cold_bg_n_ = 0, cold_bg_rows_ = 0;   /* tp8 loop P58 (lever CDP) */
     int64_t long_bg_n_ = 0, long_bg_rows_ = 0, long_held_ = 0, long_home_ = 0;   /* tp8 loop P59b (lever LBG) */
+    int64_t lbt_planned_ = 0, lbt_lent_ = 0, lbt_none_ = 0, lbt_pieces_ = 0, lbt_rows_ = 0;   /* tp8 loop R79 (lever LBT) */
     int64_t wst_n_ = 0, wst_bound_ = 0, wst_card_ = 0;   /* tp8 loop P65 (lever WST) */
     int64_t wst_held_ = 0, wst_held_hold_ = 0;           /* tp8 loop P76 (lever WSH) */
     int64_t rbg_whole_ = 0, rbg_long_ = 0, rbg_done_ = 0, rbg_back_ = 0;   /* tp8 loop P67 (lever RBG) */

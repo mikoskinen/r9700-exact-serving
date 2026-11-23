@@ -90,8 +90,13 @@ void LaneSet::init(std::vector<Scheduler*> lanes) {
             RAD_INFO("lanes: RADIANCE_PP_LONG_BG=%d (tp8 loop P59b, lever LBG; fn4 pp_long_bg) -- a decode lane's chunk of a prompt that "
                      "continues past it, beside the lane's decode rows, goes as interval-grid pieces to the first %d BG lane(s) that are "
                      "idle (held while none is idle: while pieces of it are in flight, else up to %lld ms, RADIANCE_PP_LONG_BG_HOLD_MS); "
-                     "the home's step keeps its decode rows alone", fn4::pp_long_bg(), std::min(fn4::pp_long_bg(), bg_),
-                     (long long)long_hold_ms_);
+                     "the home's step keeps its decode rows alone%s%s", fn4::pp_long_bg(), std::min(fn4::long_bg_lanes(fn4::pp_long_bg()), bg_),
+                     (long long)long_hold_ms_,
+                     fn4::long_bg_lbt(fn4::pp_long_bg()) ? "; + 16 (tp8 loop R79, LBT): also while a lane's --prefill-interleave hold runs, a "
+                                                           "running prompt's next chunk is planned for the idle BG lanes only (lent, or left "
+                                                           "out: never home)" : "",
+                     fn4::long_bg_lbn(fn4::pp_long_bg()) ? "; + 32 (tp8 loop R79, LBN): no time hold -- with no idle BG lane and nothing "
+                                                           "of it in flight the chunk runs home at once" : "");
         else
             RAD_WARN("lanes: RADIANCE_PP_LONG_BG=%d (tp8 loop P59b) without BG lanes (RADIANCE_PP_BG_LANE): nothing to lend to, a long "
                      "prompt's chunks run as before", fn4::pp_long_bg());
@@ -849,10 +854,84 @@ bool Scheduler::snap_head_ok(const StepEntry& e, const Request& r) const {
            e.ckpt_tok == e.n_tokens - 1 && !e.produces_token && !e.cr_replay && r.n_cached > 0;
 }
 
+/* tp8 loop R79 (lever LBT, fn4 pp_long_bg + 16): under this decode lane's --prefill-interleave hold (the plan carries no prompt row
+ * of its own), running prompts' next interval-grid chunks planned for the idle BG lanes ONLY -- one entry for each idle BG lane among
+ * the first N in the planning order, each the piece an idle engine plans from n_computed with no span (lane_alone_chunk: LBG's first
+ * piece), never a last chunk (M8's after the hold), a restore, a cone replay, a bypass or an SRF sit-out; planned after the plan's
+ * own rows, admissions and inbox pieces (nothing loses budget or a card to them); no KV ensured and no snapshot reserved here (LBG's
+ * walk ensures each piece, never preempting, and reserves its own). lane_split_own then lends them (lane_long_bg, lbt) or drops
+ * them: never run home, so the hold's decode-only steps stay as they are and the tokens are LBG's (rule A). The lock is held. */
+void Scheduler::lane_lbt_plan(bool hold_prefill) {
+    lbt_slots_.clear();
+    if (!hold_prefill || !lanes_ || n_lanes_ <= 1 || !lanes_->split_on() || lanes_->planners_locked().empty()) return;
+    const int v = fn4::pp_long_bg();
+    const int n_bg = fn4::long_bg_lanes(v);
+    const int b0 = lanes_->bg_lane();
+    if (!fn4::long_bg_lbt(v) || n_bg <= 0 || b0 < 0 || lanes_->is_bg(lane_) || lanes_->relay_bg(lane_)) return;
+    int idle = 0;
+    for (int l : lanes_->planners_locked())
+        if (lanes_->is_bg(l) && l - b0 < n_bg && lanes_->bg_idle_locked(l)) ++idle;
+    if (idle <= 0) return;
+    bool any_dec = false;   /* LBG's walk runs from a MIXED plan (decode rows beside): a plan with none takes nothing here */
+    for (const StepEntry& pe : plan_.e) any_dec = any_dec || !pe.is_prefill;
+    if (!any_dec) return;
+    for (size_t k = 0; k < running_.size() && idle > 0 && (int64_t)plan_.e.size() < cfg_.max_seqs; ++k) {
+        const int32_t slot = running_[k];
+        if (slot < 0 || (size_t)slot >= reqs_.size() || !reqs_[(size_t)slot]) continue;
+        SchedReq& s = *reqs_[(size_t)slot];
+        if (!s.req || !s.running) continue;
+        Request& r = *s.req;
+        const int64_t target = s.seq_len();
+        if (!(r.n_computed < (int64_t)r.prompt.size() || r.n_computed + 1 < target)) continue;   /* decoding */
+        if (r.embed || r.media || r.token_scores || r.n_draft != 0) continue;
+        if (s.lent_hold || s.lent_pending > 0 || s.lent_tok || s.ckpt_src >= 0 || s.bypass_run) continue;
+        if (r.cr_end > r.n_computed || srf_sits_out(slot)) continue;
+        bool in = false;
+        for (const StepEntry& pe : plan_.e) in = in || (pe.home < 0 && pe.slot == slot);
+        if (in) continue;
+        int64_t ck = -1;
+        const int64_t want = lane_alone_chunk(s, r, target, r.n_computed, &ck, /*no_span=*/true);
+        if (want <= 0 || r.n_computed + want >= target) continue;
+        StepEntry e;
+        e.req = &r;
+        e.seq = r.id;
+        e.slot = slot;
+        e.card = s.card;
+        e.n_tokens = (int32_t)want;
+        e.ctx_len = (int32_t)r.n_computed;
+        e.n_spec = 0;
+        e.n_accepted = 1;
+        e.conv_cursor = s.conv_cursor;
+        e.draft = s.draft;
+        e.n_draft = s.n_draft;
+        e.is_prefill = true;
+        e.cr_replay = false;
+        e.produces_token = false;
+        e.ckpt_restore = -1;
+        s.entry = (int32_t)plan_.e.size();
+        s.sched_tokens = (int32_t)want;
+        plan_.e.push_back(e);
+        plan_.n_tok += want;
+        lbt_slots_.push_back(slot);
+        --idle;
+    }
+}
+
 void Scheduler::lane_split_own() {
-    if (!lanes_ || n_lanes_ <= 1 || !lanes_->split_on()) return;
+    /* tp8 loop R79: entries planned through the hold for the BG lanes only never stay in a plan the lending walk does not see */
+    struct LbtClear { std::vector<int32_t>& v; ~LbtClear() { v.clear(); } } lbt_clear{lbt_slots_};
+    if (!lanes_ || n_lanes_ <= 1 || !lanes_->split_on() || lanes_->planners_locked().empty()) {
+        if (!lbt_slots_.empty()) {
+            std::vector<size_t> out;
+            for (size_t i = 0; i < plan_.e.size(); ++i)
+                if (plan_.e[i].home < 0 && plan_.e[i].is_prefill &&
+                    std::find(lbt_slots_.begin(), lbt_slots_.end(), plan_.e[i].slot) != lbt_slots_.end())
+                    out.push_back(i);
+            if (!out.empty()) lane_bg_drop(out);
+        }
+        return;
+    }
     const std::vector<int>& order = lanes_->planners_locked();
-    if (order.empty()) return;
     const bool hold = lanes_->head_state();
     /* tp8 S5 review: a borrower's rows within the shared budget under a span -- a step carrying another lane's chunk
      * is a shared step and a step wider than the shared budget must be one sequence (RadBuildCtx::max_mixed_tok); two
@@ -880,16 +959,38 @@ void Scheduler::lane_split_own() {
             }
     /* tp8 loop P59b (lever LBG, fn4 pp_long_bg N): this decode lane's MIXED step -- its chunks of prompts that continue past them go
      * to idle BG lanes as interval-grid pieces (lane_long_bg) */
-    const int long_bg = bg && !lanes_->is_bg(lane_) && !lanes_->relay_bg(lane_) && dec_seqs > 0 ? fn4::pp_long_bg() : 0;
+    const int lbg_v = bg && !lanes_->is_bg(lane_) && !lanes_->relay_bg(lane_) && dec_seqs > 0 ? fn4::pp_long_bg() : 0;
+    const int long_bg = fn4::long_bg_lanes(lbg_v);
+    const bool lbn = fn4::long_bg_lbn(lbg_v);   /* tp8 loop R79 (+ 32): no time hold */
     /* tp8 loop P67 (lever RBG, fn4 pp_bg_restore 1): a follow-up turn's entry WITH its snapshot restore may go to a BG lane too (M8 whole,
      * LBG's first piece), the snapshot pinned until the piece commits */
     const bool rbg = bg && !lanes_->is_bg(lane_) && !lanes_->relay_bg(lane_) && fn4::pp_bg_restore() > 0;
     bool long_out = false;
     for (size_t ei = 0; ei < plan_.e.size(); ++ei) {
         StepEntry& e = plan_.e[ei];
+        /* tp8 loop R79 (lever LBT): a chunk planned through this lane's --prefill-interleave hold for the idle BG lanes only -- lent by LBG's
+         * walk, else dropped (never run home: the hold goes on, and a lend arms nor cuts it) */
+        if (e.home < 0 && e.is_prefill && e.slot >= 0 && !lbt_slots_.empty() &&
+            std::find(lbt_slots_.begin(), lbt_slots_.end(), e.slot) != lbt_slots_.end()) {
+            const int64_t lent0 = reqs_[(size_t)e.slot] ? reqs_[(size_t)e.slot]->lst.long_bg : 0;
+            int got = 3;
+            if (long_bg > 0 && !e.produces_token && reqs_[(size_t)e.slot] && reqs_[(size_t)e.slot]->req && !e.cr_replay &&
+                e.n_spec == 0 && e.ckpt_restore < 0)
+                got = lane_long_bg(e, long_bg, lbn, /*lbt=*/true);
+            if (SchedReq* q = reqs_[(size_t)e.slot].get()) {
+                const int64_t pieces = got == 1 ? q->lst.long_bg - lent0 : 0;
+                int64_t rows = 0;
+                if (pieces > 0 && !lane_lent_now_.empty() && lane_lent_now_.back().slot == e.slot) rows = lane_lent_now_.back().rows;
+                if (pieces > 0) q->lst.lbt = (int16_t)(q->lst.lbt + pieces);
+                else ++q->lst.lbt_none;
+                lanes_->note_lbt_locked(pieces, rows);
+            }
+            bg_out.push_back(ei);
+            continue;
+        }
         if (long_bg > 0 && e.home < 0 && e.is_prefill && !e.produces_token && e.slot >= 0 && (size_t)e.slot < reqs_.size() &&
             reqs_[(size_t)e.slot] && reqs_[(size_t)e.slot]->req && !e.cr_replay && e.n_spec == 0 && (e.ckpt_restore < 0 || rbg) &&
-            lane_long_bg(e, long_bg) > 0) {
+            lane_long_bg(e, long_bg, lbn) > 0) {
             bg_out.push_back(ei);
             long_out = true;
             continue;
@@ -1134,7 +1235,7 @@ void Scheduler::lane_split_own() {
  * nothing in flight: 0, e stays (today's MIXED step). 1 / 2: the caller drops e (lane_bg_drop: the step goes out with its decode rows alone). Its rows, KV and snapshot
  * reservation are untouched by the drop (a plan bumps no n_computed; D11's argument), the pieces are the walk's own (Piece, the
  * home's commit by lane_piece_done), so the tokens are one process's (rule A). The lock is held. */
-int Scheduler::lane_long_bg(StepEntry& e, int n_bg) {
+int Scheduler::lane_long_bg(StepEntry& e, int n_bg, bool lbn, bool lbt) {
     SchedReq& s = *reqs_[(size_t)e.slot];
     Request& r = *s.req;
     const int b0 = lanes_->bg_lane();
@@ -1240,6 +1341,8 @@ int Scheduler::lane_long_bg(StepEntry& e, int n_bg) {
     if (why >= 0) lane_why(s, why);
     if (rows == 0) {
         if (fresh_floor) kv_->set_keep_floor(r.id, -1);
+        /* tp8 loop R79 (lever LBT): planned through the hold for the idle BG lanes only -- nothing lent: dropped, no hold or home counted */
+        if (lbt) return 3;
         /* tp8 loop P67: a restore entry is never held -- it runs home now, as without the lever; tp8 loop P77 (lever RBH, fn4
          * pp_bg_restore 2): held for an idle BG lane instead when nothing refused it (why < 0: none idle), its snapshot pinned */
         if (rst >= 0) {
@@ -1252,7 +1355,8 @@ int Scheduler::lane_long_bg(StepEntry& e, int n_bg) {
         /* no idle BG lane (not a refusal): wait for one -- while pieces of it are in flight, else up to RADIANCE_PP_LONG_BG_HOLD_MS from its
          * first such hold (a BG step ends within ~0.3-0.6 s on the cards) */
         bool wait = s.lent > 0;
-        if (!wait && why < 0 && lanes_->long_hold_ms() > 0) {
+        /* tp8 loop R79 (lever LBN, pp_long_bg + 32): no time hold -- with nothing of it in flight it runs home at once */
+        if (!wait && why < 0 && lanes_->long_hold_ms() > 0 && !lbn) {
             const int64_t now = mono_us();
             if (s.long_hold_us <= 0) s.long_hold_us = now > 0 ? now : 1;
             wait = now - s.long_hold_us < lanes_->long_hold_ms() * 1000;
@@ -1762,7 +1866,7 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
     int32_t refused = 0;
     for (int k = 0; k < LaneSet::kWhyN; ++k) refused += s.lst.why[k];
     /* tp8 loop P59 (a): also a prompt of two or more home chunks beside decode rows (a long prompt under load) */
-    if (s.lst.lent == 0 && refused == 0 && s.lst.mixed < 2 && s.lst.long_held == 0 && s.lst.long_home == 0 && s.lst.kept_restore == 0 &&
+    if (s.lst.lent == 0 && refused == 0 && s.lst.mixed < 2 && s.lst.long_held == 0 && s.lst.long_home == 0 && s.lst.lbt_none == 0 && s.lst.kept_restore == 0 &&
         s.lst.kept_cr == 0 && s.lst.lent_restore == 0 && s.lst.snap_head == 0) { s.lst.t0_us = 0; return; }
     std::string why;
     for (int k = 0; k < LaneSet::kWhyN; ++k)
@@ -1786,8 +1890,12 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
     const std::string lbg =
         s.lst.long_bg || s.lst.long_held || s.lst.long_home
             ? fmt("; lever LBG (fn4 pp_long_bg, tp8 loop P59b): %d piece(s) to idle BG lanes, held %d plan(s) for a BG lane, %d MIXED "
-                  "chunk(s) left at home (no idle BG lane, nothing in flight)", (int)s.lst.long_bg, (int)s.lst.long_held,
-                  (int)s.lst.long_home)
+                  "chunk(s) left at home (no idle BG lane, nothing in flight)%s", (int)s.lst.long_bg, (int)s.lst.long_held,
+                  (int)s.lst.long_home,
+                  s.lst.lbt || s.lst.lbt_none
+                      ? fmt("; LBT (+ 16, tp8 loop R79): %d of the pieces lent through its lane's prefill hold, %d such plan(s) lent "
+                            "nothing", (int)s.lst.lbt, (int)s.lst.lbt_none).c_str()
+                      : "")
             : std::string();
     /* tp8 loop P65: the wait at the scheduler split -- the first plan of the lane it waited in after its arrival, the plans of that
      * lane it waited through (the admitting one counted), the first plan of any decode lane after its arrival (the lane), the BG lanes

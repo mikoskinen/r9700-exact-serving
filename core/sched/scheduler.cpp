@@ -4460,6 +4460,9 @@ const RadBatch* Scheduler::step() {
     /* tp8 S5: the pieces other lanes lent this one (lanes.cpp) */
     if (lanes_) lane_take_inbox();
     if (plan_.e.empty()) { interleave_left_ = 0; held_prefill_ = 0; return nullptr; }
+    /* tp8 loop R79 (lever LBT, fn4 pp_long_bg + 16): under this lane's prefill hold, prompts' next chunks for the idle BG lanes only
+     * (lane_split_own lends or drops them; never run here) */
+    if (lanes_ && !preempted_here) lane_lbt_plan(hold_prefill);
 
     /* Decode rows first, so each half is contiguous. The running loop walks `running_` in
      * priority order, interleaving the two kinds; sorted, a block can issue the recurrent path

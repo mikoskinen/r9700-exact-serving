@@ -202,6 +202,9 @@ struct SchedReq {
          * plans it was held out of for a BG lane (pieces in flight, none idle); its MIXED chunks the lever left at home (none idle,
          * nothing in flight) */
         int32_t long_bg = 0, long_held = 0, long_home = 0;
+        /* tp8 loop R79 (lever LBT, fn4 pp_long_bg + 16): of long_bg, the pieces lent from a plan under its lane's --prefill-interleave
+         * hold; the plans that planned its chunk so and lent nothing (it waited for the hold's end, or a BG lane, as before) */
+        int16_t lbt = 0, lbt_none = 0;
         /* tp8 loop P59 (a): of `home`, the chunks planned in a MIXED step beside its lane's decode sequences (their count and
          * rows summed over those steps), and the home chunks' rows (min / max / sum): a long prompt that arrives under load */
         int32_t mixed = 0, mixed_seqs = 0;
@@ -1391,8 +1394,16 @@ private:
     int64_t lane_alone_chunk(const SchedReq& s, Request& r, int64_t target, int64_t n, int64_t* ckpt, bool no_span = false);
     /* tp8 loop P59b (lever LBG, fn4 pp_long_bg N): entry e -- this decode lane's chunk of a prompt that continues past it, beside its
      * decode rows -- planned again from e.ctx_len as interval-grid pieces lent to the first N idle BG lanes (1), or held out of this
-     * step while pieces of it are in flight and no BG lane is idle (2); 0: e stays (today's MIXED step). 1 / 2: the caller drops e. */
-    int     lane_long_bg(StepEntry& e, int n_bg);
+     * step while pieces of it are in flight and no BG lane is idle (2); 0: e stays (today's MIXED step). 1 / 2: the caller drops e.
+     * tp8 loop R79: `lbn` (pp_long_bg + 32) -- no time hold (RADIANCE_PP_LONG_BG_HOLD_MS acts as 0); `lbt` -- e was planned through
+     * this lane's --prefill-interleave hold for the idle BG lanes only (lane_lbt_plan): nothing lent is 3 (dropped, never home, no
+     * hold or home counted). */
+    int     lane_long_bg(StepEntry& e, int n_bg, bool lbn = false, bool lbt = false);
+    /* tp8 loop R79 (lever LBT, fn4 pp_long_bg + 16): in a plan under this decode lane's --prefill-interleave hold, after its own rows
+     * and admissions -- running prompts' next interval-grid chunks for the idle BG lanes only (lent by lane_split_own's LBG walk, else
+     * dropped: never run home); their slots in lbt_slots_. The lock is held. */
+    void    lane_lbt_plan(bool hold_prefill);
+    std::vector<int32_t> lbt_slots_;
     /* tp8 dev M5: the piece one process (option D, sched_bi_chunk 3) cuts next from `p` inside s's alone piece [bi_beg,
      * bi_end) beside decode rows -- the largest grid end within the room one process plans a mixed piece at (the budget in
      * force less its decode room), else the first end with >= kBiMinPiece rows a side, else the piece's rest -- and the

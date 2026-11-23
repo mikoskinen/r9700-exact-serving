@@ -999,8 +999,14 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
                  c.long_bg || c.long_held || c.long_home
                      ? fmt("; lever LBG (fn4 pp_long_bg %d now, tp8 loop P59b): %lld pieces of long prompts beside decode rows lent to idle "
                            "BG lanes (%lld rows), %lld plans held for a BG lane, %lld MIXED chunks left at home (no idle BG lane, nothing "
-                           "in flight)", fn4::pp_long_bg(), (long long)c.long_bg, (long long)c.long_bg_rows, (long long)c.long_held,
-                           (long long)c.long_home).c_str()
+                           "in flight)%s", fn4::pp_long_bg(), (long long)c.long_bg, (long long)c.long_bg_rows, (long long)c.long_held,
+                           (long long)c.long_home,
+                           c.lbt_planned > 0
+                               ? fmt("; LBT (+ 16, tp8 loop R79): %lld chunks planned through a decode lane's prefill hold for the idle BG "
+                                     "lanes, %lld of them lent %lld pieces (%lld rows), %lld lent nothing (dropped, never home)",
+                                     (long long)c.lbt_planned, (long long)c.lbt_lent, (long long)c.lbt_pieces, (long long)c.lbt_rows,
+                                     (long long)c.lbt_none).c_str()
+                               : "").c_str()
                      : "",
                  fn4::pp_bg_restore() > 0 || c.rbg_whole || c.rbg_long
                      ? fmt("; lever RBG (fn4 pp_bg_restore %d now, tp8 loop P67): %lld follow-up turns' rests lent whole WITH their snapshot "

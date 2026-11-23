@@ -753,7 +753,17 @@
  *                   ~2,048-row piece every ~12 home steps (sched_interleave 8) while the BG lanes idle ~85-90 %. 0 = today. Read at
  *                   every plan of a decode lane; the leader's (not a follower switch, not handed over). Unset: the start's
  *                   RADIANCE_PP_LONG_BG (0 .. 8).
- *   pp_cold_bg      scheduler, the two-node LEADER (tp8 loop P58, lever CDP; 118 here, after exl3_x6w): N = 1 .. 8 -- a LONE cold
+ *                   + 16 (tp8 loop R79, LBT): ALSO while its lane's --prefill-interleave hold runs (the plan carries no prompt row
+ *                   home), a running prompt's next interval-grid chunk is planned FOR THE IDLE BG LANES ONLY -- lent there as above
+ *                   or left out of the step, never run home, the hold going on -- so the BG lanes keep taking a burst's pieces while
+ *                   home chunks hold their lanes. Planned after the step's own rows and admissions (they lose no budget), never with
+ *                   a restore, a cone replay or a last chunk (those wait for the hold's end as before), never preempting (a KV
+ *                   refusal stops the walk). Why (FINDINGS PREFILL NOTE 22:xx 23.11., lq297's lc32l burst read-only): both nodes
+ *                   worked ~55-62 % while 32 x ~75k cold prompts went in beside decode: every decode lane ran one ~4.1k-row MIXED
+ *                   step + 7-8 decode-only hold steps a cycle and the BG lanes ran 11 steps in 6 min. + 32 (LBN): no time hold
+ *                   (RADIANCE_PP_LONG_BG_HOLD_MS acts as 0): with no idle BG lane and nothing of it in flight the chunk runs home at
+ *                   once (today's MIXED chunk + hold), so home chunks and BG pieces run side by side. The pieces are LBG's: rule A.
+ *   pp_cold_bg     scheduler, the two-node LEADER (tp8 loop P58, lever CDP; 118 here, after exl3_x6w): N = 1 .. 8 -- a LONE cold
  *                   prompt (its home lane plans a step of prompt rows only and no other lane runs a sequence of its own) lends its
  *                   chunks to the first N BG lanes too where one has an empty inbox, not only to the decode lanes: up to decode
  *                   lanes + N chunks in flight, so the lane round trip (head, X1, the follower's pass, X2, tail, plan) stops gating
@@ -1198,6 +1208,12 @@ int  pp_cold_bg();
 int  sched_pub_inc();
 /* tp8 loop P59b (pp_long_bg, lever LBG): the switch once set, else RADIANCE_PP_LONG_BG at start (0 = off, N = BG lanes); read at every plan of a decode lane. */
 int  pp_long_bg();
+/* tp8 loop R79: pp_long_bg's value = N (1 .. 8 BG lanes) + 16 (LBT: through its lane's --prefill-interleave hold) + 32 (LBN: no time
+ * hold), or 0. The lanes, LBT, LBN of a value. */
+inline bool pp_long_bg_ok(int v) { return v == 0 || ((v & 15) >= 1 && (v & 15) <= 8 && (v & ~63) == 0); }
+inline int  long_bg_lanes(int v) { return pp_long_bg_ok(v) ? (v & 15) : 0; }
+inline bool long_bg_lbt(int v) { return long_bg_lanes(v) > 0 && (v & 16) != 0; }
+inline bool long_bg_lbn(int v) { return long_bg_lanes(v) > 0 && (v & 32) != 0; }
 /* tp8 loop P65 (pp_wait_steal, lever WST): the switch once set, else RADIANCE_PP_WAIT_STEAL at start (0 = off, D = the lanes' live
  * count bound); read at every plan of a decode lane. */
 int  pp_wait_steal();

@@ -1918,7 +1918,10 @@ TEST(p79_a_burst_of_long_prompts_beside_decode_serves_one_process_tokens_with_lb
         CHECK_EQ(one.lead.finish(60), 0);
     }
     struct Arm { const char* name; const char* lbg; bool il0; };
-    for (const Arm arm : { Arm{ "b0", nullptr, false }, Arm{ "lb", "2", false }, Arm{ "lbi", "2", true } }) {
+    /* tp8 loop R79: + lbt (RADIANCE_PP_LONG_BG=50 = LBG 2 + LBT 16 + LBN 32: home chunks and BG pieces side by side, the BG lanes fed through
+     * the hold) and lbt18 (LBG 2 + LBT under the default time hold) */
+    for (const Arm arm : { Arm{ "b0", nullptr, false }, Arm{ "lb", "2", false }, Arm{ "lbi", "2", true }, Arm{ "lbt", "50", false },
+                           Arm{ "lbt18", "18", false } }) {
         std::vector<std::string> env = { "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
                                          "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" };
         if (arm.lbg) env.push_back(std::string("RADIANCE_PP_LONG_BG=") + arm.lbg);
@@ -1958,16 +1961,26 @@ TEST(p79_a_burst_of_long_prompts_beside_decode_serves_one_process_tokens_with_lb
                     holds += std::atoll(l.c_str() + q + std::strlen("a prefill hold (--prefill-interleave) "));
             }
         const bool kv_equal = flog.find("NOT the owner's bytes") == std::string::npos;
-        fprintf(stderr, "    %-3s (4 lanes W(1,3), BG lanes 2, --prefill-interleave 8%s%s): %d of %zu requests differ; KV copy %s; the burst of %zu "
-                        "prompts in %.0f ms, %lld lanes lines, LBG pieces %lld, their lanes' plans held by the hold %lld\n", arm.name,
-                arm.lbg ? ", pp_long_bg 2" : "", arm.il0 ? ", sched_interleave 0" : "", differ, ref.size(), kv_equal ? "byte-equal" : "DIFFERS",
-                burst.size(), wall_ms, lines, pieces, holds);
+        /* tp8 loop R79: the run line's LBT part (pieces lent through a decode lane's prefill hold) */
+        long long lbt_planned = 0, lbt_lent = 0, lbt_pieces = 0;
+        /* the run line's (the requests' lanes lines carry their own 'LBT (+ 16' part: the first one that parses whole) */
+        for (size_t q = llog.find("; LBT (+ 16, tp8 loop R79): "); q != std::string::npos; q = llog.find("; LBT (+ 16, tp8 loop R79): ", q + 1))
+            if (std::sscanf(llog.c_str() + q, "; LBT (+ 16, tp8 loop R79): %lld chunks planned through a decode lane's prefill hold for the "
+                                              "idle BG lanes, %lld of them lent %lld pieces", &lbt_planned, &lbt_lent, &lbt_pieces) == 3)
+                break;
+        fprintf(stderr, "    %-5s (4 lanes W(1,3), BG lanes 2, --prefill-interleave 8%s%s%s): %d of %zu requests differ; KV copy %s; the burst of %zu "
+                        "prompts in %.0f ms, %lld lanes lines, LBG pieces %lld, their lanes' plans held by the hold %lld; LBT planned %lld, lent "
+                        "%lld (%lld pieces)\n", arm.name, arm.lbg ? ", pp_long_bg " : "", arm.lbg ? arm.lbg : "", arm.il0 ? ", sched_interleave 0" : "",
+                differ, ref.size(), kv_equal ? "byte-equal" : "DIFFERS", burst.size(), wall_ms, lines, pieces, holds, lbt_planned, lbt_lent,
+                lbt_pieces);
         CHECK_EQ(differ, 0);
         CHECK(kv_equal);
         CHECK(lines >= (long long)burst.size());
         if (arm.lbg) {
             CHECK(pieces >= 1);
             CHECK(llog.find("; lever LBG (fn4 pp_long_bg ") != std::string::npos);
+            if (std::atoi(arm.lbg) & 16) CHECK(llog.find("+ 16 (tp8 loop R79, LBT)") != std::string::npos);   /* the start line names it */
+            if (std::atoi(arm.lbg) & 32) CHECK(llog.find("+ 32 (tp8 loop R79, LBN)") != std::string::npos);
         } else {
             CHECK_EQ(pieces, 0LL);
         }
