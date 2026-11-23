@@ -784,13 +784,23 @@ void xm_wm_kernel(MxMrArgs A) { R4D_IKA_ENTRY();
         const int mc = r1 - r0, n0 = rg * A.RB;
         /* rows past the segment's last live row (the dropped tail opened to T) take no tile: zeros only */
         int ml = 0;
+        /* lever EPL (DRAFTER round 160): MT <= 32 -- the item's live rows as ONE mask (bit m = row m live, the ballot below: the
+         * same mx_moe_tok test), read by the epilogue instead of a sorted[] load + wait a row (8 dependent round trips an item in
+         * the served GLU form's ISA); the same booleans, so the same bytes (rule A) */
+        [[maybe_unused]] uint32_t lmk = 0u;
         for (int m0 = 0; m0 < mc; m0 += 32) {
             const int m = m0 + lane;
             const bool lv = m < mc && mx_moe_tok(A.sorted, r0 + m, A.top_k, A.a_sorted, A.AR) >= 0;
             const uint32_t bal = __builtin_amdgcn_ballot_w32(lv);
             if (bal) ml = m0 + 32 - __builtin_clz(bal);
+            if constexpr (MT <= 32) lmk = bal;
         }
         ml = __builtin_amdgcn_readfirstlane(ml);
+        if constexpr (MT <= 32) lmk = (uint32_t)__builtin_amdgcn_readfirstlane((int)lmk);
+        auto row_live = [&](int m) -> bool {
+            if constexpr (MT <= 32) return ((lmk >> m) & 1u) != 0u;
+            else return mx_moe_tok(A.sorted, r0 + m, A.top_k, A.a_sorted, A.AR) >= 0;
+        };
         /* GLU: this lane's output column cg (8 a wave) and weight row (the gate row cg or its up row N / 2 + cg) */
         const int cg = GLU ? rg * (A.RB >> 1) + wave * 8 + (nl & 7) : 0;
         if (ml == 0) {
@@ -1005,7 +1015,7 @@ void xm_wm_kernel(MxMrArgs A) { R4D_IKA_ENTRY();
                 for (int i = 0; i < 8; ++i) {
                     const int m = 8 * h + i;
                     if (m < mc) {
-                        const bool live = mx_moe_tok(A.sorted, r0 + m, A.top_k, A.a_sorted, A.AR) >= 0;
+                        const bool live = row_live(m);
                         uint16_t o = 0;   /* a dead row: the pair's gate and up 0, swiglu_clamped 0 */
                         if (live) {
                             const float gt = bf16_to_f32((uint16_t)(bf16_hi_rne_nan(acc[0][0][i]) >> 16));
@@ -1031,7 +1041,7 @@ void xm_wm_kernel(MxMrArgs A) { R4D_IKA_ENTRY();
                 for (int i = 0; i < 8; ++i) {
                     const int m = 16 * t + 8 * h + i;
                     if (m < mc) {
-                        const bool live = mx_moe_tok(A.sorted, r0 + m, A.top_k, A.a_sorted, A.AR) >= 0;
+                        const bool live = row_live(m);
                         mx_put(A.y + (long long)(r0 + m) * A.y_ld + n, live ? acc[r][t][i] : 0.0f);
                     }
                 }
