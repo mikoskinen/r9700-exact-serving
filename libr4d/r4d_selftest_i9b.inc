@@ -757,7 +757,8 @@ static void bfr_case(const Plugin& pl) {
  * 4 / 6 = 21, c16 8 x 4 = 32, c32 16 seqs = 44) at ~16k / 64k / 128k, BEST's form (bf16 keys, fn4 ix_lds 6), at the three
  * index-layer kinds (ratio 2 = layers 2 / 8 / 14; ratio 1 = 20; ratio 1 with keep = the reindex layers 24-36 from 32k): the one
  * run every rank scores today (M = T) vs a rank's run under D87 (R = ceil(T / 4) rows at row_part p, its own index_topk at R
- * rows), timed (us a launch, 10 iterations after a ramp). Byte checks: every dealt run's plane rows and selections = the one
+ * rows), timed (us a launch, 10 iterations after a ramp). tp8 loop LC4: every cell twice, bf16 keys (BEST's) then MXFP4 keys
+ * (RADIANCE_DS41_IDXKEY=mxfp4: the decode form unpacks each 16-entry tile a row; 80 instead of 256 bytes an entry). Byte checks: every dealt run's plane rows and selections = the one
  * run's rows. The info line is the price of D87's kernel side a layer and rank; the gather it adds (an all_gather of R x 512
  * words) is not timed here. */
 static void d87_case(const Plugin& pl) {
@@ -773,9 +774,13 @@ static void d87_case(const Plugin& pl) {
                              { "c32 lane (16 seqs, 44 rows)", { 3, 3, 2, 3, 3, 2, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3 } } };
     struct Kind { const char* what; int64_t ratio; bool keep; };
     const Kind kinds[] = { { "ratio 2", 2, false }, { "ratio 1", 1, false }, { "ratio 1 + keep", 1, true } };
+    /* tp8 loop LC4 (DECODE round 85): the same shapes over MXFP4 keys (deepseek41 RADIANCE_DS41_IDXKEY=mxfp4, 80 bytes an entry)
+     * after the bf16 ones (BEST's, 256 bytes): the decode form's unpack cost against its key bytes at D87's run heights */
+    for (const bool kbf : { true, false })
     for (int64_t ctx : { (int64_t)16384, (int64_t)65536, (int64_t)131072 })
         for (const Kind& kd : kinds) {
             if (kd.keep && ctx < 32768) continue;   /* deepseek41 restricts the reindex layers from 32,768 positions */
+            const char* kn = kbf ? "bf16 keys" : "mxfp4 keys";
             for (const Shape& sh : shapes) {
                 std::vector<IxSeq> sq;
                 int64_t Tn = 0;
@@ -785,7 +790,7 @@ static void d87_case(const Plugin& pl) {
                     Tn += sh.rows[i];
                 }
                 IxCase c;
-                if (!c.build(Tn, kd.ratio, sq, true, false)) { ok("ixd87 alloc", false, "hipMalloc failed"); dfree_all(); return; }
+                if (!c.build(Tn, kd.ratio, sq, kbf, false)) { ok("ixd87 alloc", false, "hipMalloc failed"); dfree_all(); return; }
                 const int64_t kw = kwords(c.C, block), R = (Tn + 3) / 4, n = (Tn + R - 1) / R;
                 void* kp = nullptr;
                 if (kd.keep) {   /* the candidate layer's keep: a quarter of the 8-blocks below reach, the newest pinned */
@@ -863,14 +868,14 @@ static void d87_case(const Plugin& pl) {
                         tkR = tk;
                     }
                 }
-                ok(fmt("ixd87 ctx %lld %s, %s: %lld runs of %lld rows = the one %lld-row run (plane rows + selections)", (long long)ctx,
-                       kd.what, sh.what, (long long)n, (long long)R, (long long)Tn).c_str(),
+                ok(fmt("ixd87 %s ctx %lld %s, %s: %lld runs of %lld rows = the one %lld-row run (plane rows + selections)", kn,
+                       (long long)ctx, kd.what, sh.what, (long long)n, (long long)R, (long long)Tn).c_str(),
                    rc1 == RAD_OK && tk1.first == RAD_OK && rcs == RAD_OK && dplane == 0 && dsel == 0,
                    fmt("rc %d / %d / %d, differing plane words %lld, selection words %lld", rc1, tk1.first, rcs, dplane, dsel));
                 RadArgs a1 = args(t1, p1);
                 const double u1 = st_time_us([&](int) { hk.score->launch(&a1, nullptr); }, 10, nullptr);
-                info(fmt("ixd87 ctx %lld %s, %s: index_score one run of %lld rows %.1f us, a rank's %lld-row run %.1f us (%+.1f %%); "
-                         "index_topk %lld rows %.1f us, %lld rows %.1f us (%+.1f %%); a rank's indexer %.1f -> %.1f us",
+                info(fmt("ixd87 %s ctx %lld %s, %s: index_score one run of %lld rows %.1f us, a rank's %lld-row run %.1f us (%+.1f %%); "
+                         "index_topk %lld rows %.1f us, %lld rows %.1f us (%+.1f %%); a rank's indexer %.1f -> %.1f us", kn,
                          (long long)ctx, kd.what, sh.what, (long long)Tn, u1, (long long)R, uR, 100.0 * (uR - u1) / u1, (long long)Tn,
                          tk1.second, (long long)R, tkR.second, tk1.second > 0 ? 100.0 * (tkR.second - tk1.second) / tk1.second : 0.0,
                          u1 + tk1.second, uR + tkR.second));
