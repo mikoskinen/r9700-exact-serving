@@ -881,6 +881,14 @@ int Engine::pp_serve_setup() {
         RAD_INFO("two-node pipeline: RADIANCE_PP_KV_CHECK=%d: the copied KV layers (%s) zeroed on every rank; the "
                  "leader sends their CRC-32C every %d trunk steps and the follower compares its own",
                  pp_kv_check_every_, names.empty() ? "none on this cut" : names.c_str(), pp_kv_check_every_);
+        /* tp8 loop D85: the check's cost bounded (the leader names each check's block range; the follower follows the frame) */
+        if (const int k = env_ms("RADIANCE_PP_KV_CHECK_ROLL", 0); k > 1 && cfg_.pp_rank == 0) {
+            pp_kv_check_roll_ = std::min(k, 1 << 20);
+            RAD_INFO("two-node pipeline: RADIANCE_PP_KV_CHECK_ROLL=%d (tp8 loop D85): each KV-copy check compares one %d-th of every "
+                     "copied layer's held blocks, a cursor a layer walking them in order, so the whole pool is compared every %d "
+                     "checks at a %d-th of the cost (the follower CRCs the range the frame names)",
+                     pp_kv_check_roll_, pp_kv_check_roll_, pp_kv_check_roll_, pp_kv_check_roll_);
+        }
         /* tp8 loop P37: the check's timing under lanes (the leader plans; the follower compares whenever it arrives) */
         if (const char* v = std::getenv("RADIANCE_PP_KV_CHECK_DEFER"); v && std::atoi(v) > 0 && cfg_.pp_rank == 0) {
             pp_kv_check_defer_ = true;
@@ -1462,12 +1470,15 @@ int Engine::pp_ck_apply(const int32_t* q, int32_t n, bool save) {
     return i == n ? RAD_OK : RAD_E_STATE;
 }
 
-/* CRC-32C of a copied layer's first `top` blocks on rank 0 (its stream drained first). */
-int Engine::pp_kv_crc(int32_t group, int32_t slot, int64_t top, uint32_t* crc, int64_t* bytes) {
+/* CRC-32C of a copied layer's blocks [first, first + count) on rank 0 (its stream drained first); today's check passes
+ * first 0 and count = the held top. */
+int Engine::pp_kv_crc(int32_t group, int32_t slot, int64_t first, int64_t count, uint32_t* crc, int64_t* bytes) {
     const KVGroupPlan* p = ranks_[0]->kv.plan(group);
     if (!p || !p->base || p->zero || !p->paged() || slot < 0 || slot >= p->n_layers) return RAD_E_STATE;
-    const int64_t per = p->layer_bytes_per_block(), nb = std::max<int64_t>(0, std::min<int64_t>(top, p->pool_blocks()));
-    const char* base = (const char*)p->base + (int64_t)slot * p->layer_stride();
+    const int64_t pool = p->pool_blocks();
+    if (first < 0 || first > pool) return RAD_E_STATE;
+    const int64_t per = p->layer_bytes_per_block(), nb = std::max<int64_t>(0, std::min<int64_t>(count, pool - first));
+    const char* base = (const char*)p->base + (int64_t)slot * p->layer_stride() + first * per;
     *bytes = nb * per;
     RadStream s = ranks_[0]->ctx.stream();
     if (rad_stream_sync(s) < 0) return RAD_E_DEVICE;
@@ -1492,7 +1503,9 @@ int Engine::pp_kv_crc(int32_t group, int32_t slot, int64_t top, uint32_t* crc, i
     return RAD_OK;
 }
 
-/* The leader: [n, then per copied layer: group, layer, blocks, crc, bytes] after trunk step pp_steps_shipped_. */
+/* The leader: [n, then per copied layer: group, layer, blocks, crc, bytes] after trunk step pp_steps_shipped_ (form 0:
+ * blocks [0, held top)); under tp8 loop D85 (RADIANCE_PP_KV_CHECK_ROLL=K) [n, then per copied layer: group, layer, first,
+ * count, held top, crc, bytes] (form 1, the frame's aux): the layer's cursor's next ceil(top / K) blocks, wrapping at top. */
 void Engine::pp_kv_check_send() {
     std::vector<std::array<int32_t, 3>> regs;
     {
@@ -1500,22 +1513,33 @@ void Engine::pp_kv_check_send() {
         std::lock_guard<std::mutex> lk(g.kv_mu);
         regs = g.kv_copies;
     }
+    const int K = pp_kv_check_roll_;
+    if (K > 1 && pp_kv_roll_cur_.size() < regs.size()) pp_kv_roll_cur_.resize(regs.size(), 0);
     std::vector<int64_t> body(1, 0);
-    for (const auto& c : regs) {
+    for (size_t i = 0; i < regs.size(); ++i) {
+        const auto& c = regs[i];
         const int64_t top = ranks_[0]->kv.held_top_blocks(c[0]);
+        int64_t first = 0, count = top;
+        if (K > 1) {
+            first = pp_kv_roll_cur_[i] < top ? pp_kv_roll_cur_[i] : 0;
+            count = std::min<int64_t>((top + K - 1) / K, top - first);
+            pp_kv_roll_cur_[i] = first + count >= top ? 0 : first + count;
+        }
         uint32_t crc = 0;
         int64_t bytes = 0;
-        if (pp_kv_crc(c[0], c[1], top, &crc, &bytes) < 0) continue;
-        body.insert(body.end(), { (int64_t)c[0], (int64_t)c[2], top, (int64_t)crc, bytes });
+        if (pp_kv_crc(c[0], c[1], first, count, &crc, &bytes) < 0) continue;
+        if (K > 1) body.insert(body.end(), { (int64_t)c[0], (int64_t)c[2], first, count, top, (int64_t)crc, bytes });
+        else body.insert(body.end(), { (int64_t)c[0], (int64_t)c[2], top, (int64_t)crc, bytes });
         ++body[0];
     }
-    if (pp_link_->send(net::kKvCheck, (uint64_t)pp_steps_shipped_, 0, body.data(), (int64_t)(body.size() * 8)) < 0)
+    if (pp_link_->send(net::kKvCheck, (uint64_t)pp_steps_shipped_, K > 1 ? 1 : 0, body.data(), (int64_t)(body.size() * 8)) < 0)
         RAD_WARN("two-node pipeline: the KV-copy check after step %lld did not go out", (long long)pp_steps_shipped_);
     ++pp_kv_checks_;
 }
 
-/* The follower: its own CRC of each layer the leader named, over the same blocks, after its own last step. */
-int Engine::pp_kv_check_recv(const std::vector<uint8_t>& body, uint64_t step) {
+/* The follower: its own CRC of each layer the leader named, over the same blocks, after its own last step (form 0: blocks
+ * [0, blocks); form 1, tp8 loop D85: the range the entry names). */
+int Engine::pp_kv_check_recv(const std::vector<uint8_t>& body, uint64_t step, uint64_t form) {
     if (body.size() < 8 || body.size() % 8) return RAD_OK;
     std::vector<int64_t> v(body.size() / 8);
     std::memcpy(v.data(), body.data(), body.size());
@@ -1526,32 +1550,39 @@ int Engine::pp_kv_check_recv(const std::vector<uint8_t>& body, uint64_t step) {
         regs = g.kv_copies;
     }
     const int64_t n = v[0];
-    for (int64_t k = 0; k < n && (size_t)(1 + 5 * k + 4) < v.size(); ++k) {
-        const int64_t* e = &v[(size_t)(1 + 5 * k)];
+    const size_t w = form == 1 ? 7 : 5;   /* the entry's words */
+    for (int64_t k = 0; k < n && 1 + w * (size_t)k + (w - 1) < v.size(); ++k) {
+        const int64_t* e = &v[1 + w * (size_t)k];
         const int32_t grp = (int32_t)e[0], layer = (int32_t)e[1];
+        /* form 0: [group, layer, blocks, crc, bytes]; form 1: [group, layer, first, count, top, crc, bytes] */
+        const int64_t first = form == 1 ? e[2] : 0, count = form == 1 ? e[3] : e[2], top = form == 1 ? e[4] : e[2];
+        const int64_t lcrc = form == 1 ? e[5] : e[3], lbytes = form == 1 ? e[6] : e[4];
         int32_t slot = -1;
         for (const auto& c : regs)
             if (c[0] == grp && c[2] == layer) slot = c[1];
         uint32_t crc = 0;
         int64_t bytes = 0;
         const KVGroupPlan* p = ranks_[0]->kv.plan(grp);
-        if (slot < 0 || pp_kv_crc(grp, slot, e[2], &crc, &bytes) < 0) {
+        if (slot < 0 || pp_kv_crc(grp, slot, first, count, &crc, &bytes) < 0) {
             ++pp_kv_bad_;
             RAD_ERR("follower: KV-copy check after trunk step %llu: %s layer %d is not held here",
                     (unsigned long long)step, p ? p->name.c_str() : "?", (int)layer);
             continue;
         }
         ++pp_kv_checks_;
-        if ((uint32_t)e[3] == crc && e[4] == bytes) {
-            RAD_INFO("follower: KV-copy check after trunk step %llu: %s layer %d, %lld blocks (%s): CRC-32C %08x on "
+        const std::string what = form == 1 ? fmt("blocks [%lld, %lld) of %lld (RADIANCE_PP_KV_CHECK_ROLL)", (long long)first,
+                                                  (long long)(first + count), (long long)top)
+                                            : fmt("%lld blocks", (long long)count);
+        if ((uint32_t)lcrc == crc && lbytes == bytes) {
+            RAD_INFO("follower: KV-copy check after trunk step %llu: %s layer %d, %s (%s): CRC-32C %08x on "
                      "both nodes (%lld checks, %lld differ)", (unsigned long long)step, p->name.c_str(), (int)layer,
-                     (long long)e[2], humanb(bytes).c_str(), crc, (long long)pp_kv_checks_, (long long)pp_kv_bad_);
+                     what.c_str(), humanb(bytes).c_str(), crc, (long long)pp_kv_checks_, (long long)pp_kv_bad_);
         } else {
             ++pp_kv_bad_;
-            RAD_ERR("follower: KV-copy check after trunk step %llu: %s layer %d, %lld blocks: the leader's CRC-32C %08x "
+            RAD_ERR("follower: KV-copy check after trunk step %llu: %s layer %d, %s: the leader's CRC-32C %08x "
                     "(%lld bytes), this node's %08x (%lld bytes) -- the copy is NOT the owner's bytes (%lld checks, %lld "
-                    "differ)", (unsigned long long)step, p->name.c_str(), (int)layer, (long long)e[2], (unsigned)e[3],
-                    (long long)e[4], crc, (long long)bytes, (long long)pp_kv_checks_, (long long)pp_kv_bad_);
+                    "differ)", (unsigned long long)step, p->name.c_str(), (int)layer, what.c_str(), (unsigned)lcrc,
+                    (long long)lbytes, crc, (long long)bytes, (long long)pp_kv_checks_, (long long)pp_kv_bad_);
         }
     }
     return RAD_OK;
@@ -1938,7 +1969,7 @@ int Engine::follower_loop() {
             return RAD_OK;
         }
         if (m.h.kind == net::kKvCheck) {   /* tp8 S6 (debug): the leader's CRCs after its last trunk step */
-            if (pp_kv_check_recv(m.body, m.h.seq) < 0) return fail_loop(RAD_E_STATE);
+            if (pp_kv_check_recv(m.body, m.h.seq, m.h.aux) < 0) return fail_loop(RAD_E_STATE);
             return RAD_OK;
         }
         pp_link_->fail(fmt("the follower got a %s frame while serving", net::frame_name(m.h.kind)));

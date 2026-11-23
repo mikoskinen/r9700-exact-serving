@@ -498,10 +498,17 @@ private:
     int  pp_ck_list(std::vector<int32_t>* out, int lane = 0);
     int  pp_ck_apply(const int32_t* q, int32_t n, bool save);
     void pp_kv_check_send();
-    int  pp_kv_check_recv(const std::vector<uint8_t>& body, uint64_t step);
-    int  pp_kv_crc(int32_t group, int32_t slot, int64_t top, uint32_t* crc, int64_t* bytes);
+    int  pp_kv_check_recv(const std::vector<uint8_t>& body, uint64_t step, uint64_t form = 0);
+    /* CRC-32C of a copied layer's blocks [first, first + count) on rank 0 */
+    int  pp_kv_crc(int32_t group, int32_t slot, int64_t first, int64_t count, uint32_t* crc, int64_t* bytes);
     int  pp_kv_check_every_ = 0;
     int64_t pp_kv_checks_ = 0, pp_kv_bad_ = 0;
+    /* tp8 loop D85 (RADIANCE_PP_KV_CHECK_ROLL=K, leader env, with RADIANCE_PP_KV_CHECK=N): each check covers one K-th of every
+     * copied layer's held blocks, a cursor a layer (pp_kv_roll_cur_, by kv_copies' order) walking [0, held top), so the whole
+     * pool is compared every K checks at a K-th of the cost; the frame names the range (form 1) and the follower CRCs that
+     * range. 0 = today's check of [0, held top) every time (form 0). */
+    int pp_kv_check_roll_ = 0;
+    std::vector<int64_t> pp_kv_roll_cur_;
     /* tp8 loop P37 (RADIANCE_PP_KV_CHECK_DEFER=1, with RADIANCE_PP_KV_CHECK=N): under lanes a due check waits for a round
      * with no prompt rows in flight or waiting, up to N more trunk steps (engine_lanes.cpp), instead of draining the
      * pipeline inside a prompt. Off (0) = today's drain at once. */

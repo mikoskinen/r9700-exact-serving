@@ -627,7 +627,7 @@ static void rgm_part(const Plugin& pl, void (*pin)(int, int)) {
 }
 
 /* ---- lever DTKG (DRAFTER track round 110; SPD_PART=dtk): fn4 drafter_mx + 100 KE + 1000 G selects the DSpark router's (128
- * experts, top 3) top KE in passes of <= 8 G rows (G 0: every pass). Checks, under ds41_f32dec 1 / 9 / 12 (the stock fused form,
+ * experts, top 3) top KE in passes of <= 8 G rows (G 0: every pass). Checks, under ds41_f32dec 1 / 9 / 12 / 13 (the stock fused form,
  * RGK's form 21, RGD's form 22) and the three-launch chain, M 1..64, ETP and an EP slice:
  *   (a) top 2 of a top-3 call = a declared top-2 call: logits; ids / weights of slots 0, 1 (bytes); slot 2 = id -1, weight 0;
  *       expert_count, expert_offset; sorted_tok's live rows = the top-2 call's with slot r 2 + j renamed r 3 + j, -1 past them;
@@ -703,7 +703,7 @@ static void dtk_part(const Plugin& pl) {
     };
     std::string fa, fb, fc;
     int na = 0, nb = 0, nc = 0;
-    for (int val : { 1, 9, 12 }) {
+    for (int val : { 1, 9, 12, 13 }) {
         sw("ds41_f32dec", val);
         for (int64_t M : { 1, 2, 3, 5, 8, 9, 16, 17, 24, 32, 33, 40, 48, 49, 64 }) {
             for (int lay : { 0, 1 }) {
@@ -767,7 +767,7 @@ static void dtk_part(const Plugin& pl) {
     sw("drafter_mx", FORM);
     sw("ds41_f32dec", 0);
     ok(fmt("spdf32 dtk (a): drafter_mx %d + 200 at a top-3 DSpark router = a declared top-2 call (logits, slots 0-1 ids / weights, slot 2 "
-           "dropped, offsets, counts, sorted renamed), ds41_f32dec 1 / 9 / 12, fused + chain, ETP + EP, M 1..64 (%d cases)", FORM, na).c_str(),
+           "dropped, offsets, counts, sorted renamed), ds41_f32dec 1 / 9 / 12 / 13, fused + chain, ETP + EP, M 1..64 (%d cases)", FORM, na).c_str(),
        fa.empty(), fa);
     ok(fmt("spdf32 dtk (b): the fused launch = the chain under the switch, 6 outputs + tails (%d cases)", nb).c_str(), fb.empty(), fb);
     ok(fmt("spdf32 dtk (c): + 1200 (<= 8 rows): a pass above 8 rows = the switch off, at <= 8 rows = + 200, byte for byte (%d cases)", nc).c_str(),
