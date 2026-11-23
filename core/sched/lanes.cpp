@@ -79,13 +79,19 @@ void LaneSet::init(std::vector<Scheduler*> lanes) {
         const long long v = std::strtoll(m, nullptr, 10);
         if (v > 0) split_min_ = (int64_t)v;
     }
+    if (const char* lh = std::getenv("RADIANCE_PP_LONG_BG_HOLD_MS"); lh && *lh) {   /* tp8 loop P59b */
+        char* end = nullptr;
+        const long long v = std::strtoll(lh, &end, 10);
+        set_long_hold_ms(end && !*end ? (int64_t)v : -1);
+    }
     /* tp8 loop P59b (lever LBG): the start value of fn4 pp_long_bg, named once (the leader's lanes; a lone lane plans nothing here) */
     if (lanes_.size() > 1 && std::getenv("RADIANCE_PP_LONG_BG") && fn4::pp_long_bg() > 0) {
         if (bg_lane() >= 0)
             RAD_INFO("lanes: RADIANCE_PP_LONG_BG=%d (tp8 loop P59b, lever LBG; fn4 pp_long_bg) -- a decode lane's chunk of a prompt that "
                      "continues past it, beside the lane's decode rows, goes as interval-grid pieces to the first %d BG lane(s) that are "
-                     "idle (held while pieces of it are in flight and none is idle); the home's step keeps its decode rows alone",
-                     fn4::pp_long_bg(), std::min(fn4::pp_long_bg(), bg_));
+                     "idle (held while none is idle: while pieces of it are in flight, else up to %lld ms, RADIANCE_PP_LONG_BG_HOLD_MS); "
+                     "the home's step keeps its decode rows alone", fn4::pp_long_bg(), std::min(fn4::pp_long_bg(), bg_),
+                     (long long)long_hold_ms_);
         else
             RAD_WARN("lanes: RADIANCE_PP_LONG_BG=%d (tp8 loop P59b) without BG lanes (RADIANCE_PP_BG_LANE): nothing to lend to, a long "
                      "prompt's chunks run as before", fn4::pp_long_bg());
@@ -956,10 +962,11 @@ void Scheduler::lane_split_own() {
  * plans there WITHOUT a span (lane_alone_chunk: the checkpoint-interval grid, the tail, the prompt's end -- the pieces one process
  * plans beside other work, at most the shared budget) and lent one a lane, in the planning order, to the first N BG lanes that are
  * IDLE (an empty inbox and no step in flight: a newcomer waiting there keeps its place, M8 / D11); a KV refusal (never preempt), a BG
- * lane's slab rows (D47) or a snapshot at h > 0 (lent_hold) stops the walk as lane_split_own's. Nothing lent while pieces of the prompt
- * are in flight: e is HELD (2) -- out of this step, planned again at the next, so the prompt waits for a BG lane instead of riding a
- * ~2k-row MIXED step and arming --prefill-interleave's decode-only steps. Nothing lent and nothing in flight: 0, e stays (today's
- * MIXED step). 1 / 2: the caller drops e (lane_bg_drop: the step goes out with its decode rows alone). Its rows, KV and snapshot
+ * lane's slab rows (D47) or a snapshot at h > 0 (lent_hold) stops the walk as lane_split_own's. Nothing lent for want of an idle BG
+ * lane: e is HELD (2) -- out of this step, planned again at the next, so the prompt waits for a BG lane instead of riding a ~2k-row
+ * MIXED step and arming --prefill-interleave's decode-only steps (which would stop every LBG walk on the lane) -- while pieces of it are
+ * in flight, else up to RADIANCE_PP_LONG_BG_HOLD_MS (default 5000) from its first such hold. After that, or on a KV / slab refusal with
+ * nothing in flight: 0, e stays (today's MIXED step). 1 / 2: the caller drops e (lane_bg_drop: the step goes out with its decode rows alone). Its rows, KV and snapshot
  * reservation are untouched by the drop (a plan bumps no n_computed; D11's argument), the pieces are the walk's own (Piece, the
  * home's commit by lane_piece_done), so the tokens are one process's (rule A). The lock is held. */
 int Scheduler::lane_long_bg(StepEntry& e, int n_bg) {
@@ -1036,15 +1043,25 @@ int Scheduler::lane_long_bg(StepEntry& e, int n_bg) {
     if (why >= 0) lane_why(s, why);
     if (rows == 0) {
         if (fresh_floor) kv_->set_keep_floor(r.id, -1);
-        if (s.lent > 0) {   /* pieces of it in flight, no BG lane idle: wait for one */
+        /* no idle BG lane (not a refusal): wait for one -- while pieces of it are in flight, else up to RADIANCE_PP_LONG_BG_HOLD_MS from its
+         * first such hold (a BG step ends within ~0.3-0.6 s on the cards) */
+        bool wait = s.lent > 0;
+        if (!wait && why < 0 && lanes_->long_hold_ms() > 0) {
+            const int64_t now = mono_us();
+            if (s.long_hold_us <= 0) s.long_hold_us = now > 0 ? now : 1;
+            wait = now - s.long_hold_us < lanes_->long_hold_ms() * 1000;
+        }
+        if (wait) {
             ++s.lst.long_held;
             lanes_->note_long_held_locked();
             return 2;
         }
+        s.long_hold_us = 0;
         ++s.lst.long_home;
         lanes_->note_long_home_locked();
         return 0;
     }
+    s.long_hold_us = 0;
     s.lst.lent += (int32_t)undo.to.size();
     undo.rows = rows;
     undo.tok = tok;

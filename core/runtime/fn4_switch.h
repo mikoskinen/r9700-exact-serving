@@ -693,9 +693,10 @@
  *                   it leaves the step, and its rows from there go as the chunks an idle engine plans with no span (lane_alone_chunk
  *                   at the checkpoint-interval grid: the pieces one process plans beside other work, <= the shared budget) one a
  *                   lane to the first N BG lanes that are IDLE (an empty inbox, no step in flight), in the planning order; with no
- *                   idle BG lane while pieces of the prompt are in flight it is held (left out of the step, planned again at the
- *                   next); either way the home's step goes out with its decode rows alone and arms no --prefill-interleave hold.
- *                   With no idle BG lane and nothing of it in flight the chunk stays: today's MIXED step. The pieces are ordinary
+ *                   idle BG lane it is held (left out of the step, planned again at the next) while pieces of the prompt are in
+ *                   flight, else up to RADIANCE_PP_LONG_BG_HOLD_MS (leader start env, 0 .. 60000, default 5000) from its first such
+ *                   hold; either way the home's step goes out with its decode rows alone and arms no --prefill-interleave hold.
+ *                   After that, or on a KV / slab refusal with nothing of it in flight, the chunk stays: today's MIXED step. The pieces are ordinary
  *                   lent pieces of a BG lane (segmented on the follower as a newcomer's, M8), on the interval grid, >= the quantum;
  *                   a KV refusal or a snapshot at h > 0 stops the walk as the lending walk's: rule A, the same tokens. Measured
  *                   case (lq278 / lq279 loadid32): a 31,416-token cold prompt into c32 = TTFT 17.1-25.0 s vs ~2.2 s alone, one
