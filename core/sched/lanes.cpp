@@ -1002,7 +1002,10 @@ int Scheduler::lane_long_bg(StepEntry& e, int n_bg) {
         if (!lanes_->is_bg(to) || to - b0 >= n_bg || !lanes_->bg_idle_locked(to)) continue;
         int64_t ck = -1;
         const int64_t n = lane_alone_chunk(s, r, target, p, &ck, /*no_span=*/true);
-        if (n <= 0 || n > base) break;
+        if (n <= 0 || n > base) {   /* a piece past the shared budget (an interval wider than it): never lent, and no hold for it */
+            if (n > base) why = LaneSet::kWideBusy;
+            break;
+        }
         if ((int64_t)lanes_->inbox_n_locked(to) + 1 > lanes_->bg_rows(cfg_.max_seqs)) {   /* tp8 loop D47: the BG lane's slab rows */
             lanes_->note_bg_rows_kept_locked();
             why = LaneSet::kRoom;
