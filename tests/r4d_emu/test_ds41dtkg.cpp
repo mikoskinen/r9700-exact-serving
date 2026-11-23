@@ -14,7 +14,9 @@
  *       the switch (r4d_dtk_pack's n_expert / KE gates);
  *   (e) the switch's own functions: r4d_dtk_known / _set / _get / _pack (rad_fn4_* is r4d_ds41_ggml.hip's, not in this build);
  *   (f) lever RTK (DRAFTER round 136): form 22 under ds41_f32dec 13 (the selection on pre-sorted tile lists) = 12 byte for byte at 384
- *       (top 6) and 128 (top 3) experts, M 1 .. 64, random and tied ranks, ETP and an EP slice, DTKG KE 2 at 128.
+ *       (top 6) and 128 (top 3) experts, M 1 .. 64, random and tied ranks, ETP and an EP slice, DTKG KE 2 at 128;
+ *   (g) RTK at its argument's edges (DECODE review, QUEUE W52): every row's whole top k inside one tile, and rows with fewer finite
+ *       ranks than k (key-0 rounds).
  *
  *   r4d_emu_ds41dtkg [quick] */
 #include "rad_abi.h"
@@ -140,6 +142,15 @@ struct Router {
             for (int64_t e = 1; e < ne; e += 2) {
                 std::memcpy(&wf[(size_t)(e * K)], &wf[(size_t)((e - 1) * K)], (size_t)K * 4);
                 bias[(size_t)e] = bias[(size_t)e - 1];
+            }
+        if (mode == 2) {   /* (g) every row's whole top k inside ONE 16-expert tile (tile 7 at 384, 2 at 128: inside the EP slices) */
+            const int64_t t0 = 16 * (ne == 384 ? 7 : 2);
+            for (int64_t e = t0; e < t0 + 16; ++e) bias[(size_t)e] += 8.0f;
+        }
+        if (mode == 3)   /* (g) fewer finite ranks than k: a -inf bias everywhere but 4 experts (2 at 128) in two tiles -> key-0 rounds */
+            for (int64_t e = 0; e < ne; ++e) {
+                const bool live = ne == 384 ? (e == 100 || e == 101 || e == 150 || e == 377) : (e == 35 || e == 90);
+                if (!live) bias[(size_t)e] = -INFINITY;
             }
         wb.resize(wf.size());
         for (size_t i = 0; i < wb.size(); ++i) {
@@ -309,7 +320,8 @@ void case_rtk(void* inst, int64_t ne, int64_t k, int64_t M, int mode, int64_t nl
                         ndiff(a.cnt, b.cnt) + ndiff(a.inv, b.inv);
     check(ra == RAD_OK && rb == RAD_OK && n == 0,
           fmt("RTK: form 22 under ds41_f32dec 13 = 12, %lld experts top %lld, M=%lld, %s, %lld local at %lld, drafter_mx + %d: logits / ids / "
-              "weights / sorted / offsets / counts / inverse + tails", (long long)ne, (long long)k, (long long)M, mode ? "tied" : "random",
+              "weights / sorted / offsets / counts / inverse + tails", (long long)ne, (long long)k, (long long)M,
+              mode == 3 ? "few finite ranks" : mode == 2 ? "top k in one tile" : mode ? "tied" : "random",
               (long long)nl, (long long)base, code),
           fmt("rc %d / %d, %lld words differ", ra, rb, n));
 }
@@ -398,6 +410,17 @@ int main(int argc, char** argv) {
     /* (f) lever RTK: value 13 = 12 at both routers, every row-group count, the 25-row ET switch, ties, an EP slice, DTKG KE 2 */
     for (int64_t M : quick ? std::vector<int64_t>{ 9, 25, 33 } : std::vector<int64_t>{ 1, 7, 8, 9, 16, 17, 24, 25, 31, 32, 33, 47, 48, 64 })
         for (int mode : { 0, 1 }) {
+            case_rtk(inst, 384, 6, M, mode, 384, 0, 0);
+            case_rtk(inst, 384, 6, M, mode, 96, 96, 0);
+            case_rtk(inst, 128, 3, M, mode, 128, 0, 0);
+            case_rtk(inst, 128, 3, M, mode, 32, 32, 0);
+            case_rtk(inst, 128, 3, M, mode, 128, 0, 200);
+        }
+    /* (g) lever RTK at its exactness argument's edges (DECODE review round 80, QUEUE W52): a row's whole top k from ONE tile (the list
+     * length k is needed: a list of k - 1 misses the k-th) and rows with fewer finite ranks than k (key-0 rounds -> expert 0, weight from
+     * sc[0], as router_keyed_row) -- 13 = 12 byte for byte, both routers, ETP + an EP slice, DTKG KE 2, one and several row groups */
+    for (int64_t M : quick ? std::vector<int64_t>{ 9, 25 } : std::vector<int64_t>{ 1, 8, 9, 16, 17, 25, 33, 64 })
+        for (int mode : { 2, 3 }) {
             case_rtk(inst, 384, 6, M, mode, 384, 0, 0);
             case_rtk(inst, 384, 6, M, mode, 96, 96, 0);
             case_rtk(inst, 128, 3, M, mode, 128, 0, 0);
