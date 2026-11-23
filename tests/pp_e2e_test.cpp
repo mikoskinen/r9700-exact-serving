@@ -12671,3 +12671,200 @@ TEST(h1_rbh_held_restores_with_window_state_at_a_cut_serve_one_process_tokens) {
     fprintf(stderr, "    H1 x RBH: %lld plans held a restore entry over the pp_bg_restore 2 arms\n", held_all);
     CHECK(held_all > 0);
 }
+
+/* tp8 loop D88 (lever AGR on the pair, RADIANCE_SCHED_ADMIT_GATE; the Qwen line's FINDINGS F78 / qfn-on-ds f40c9683): AT THE POOL'S
+ * CEILING a fresh prompt that cannot fit beside the running sequences, even with every cache-only block given back, ran the room
+ * gate's evict rounds every time the walk asked it -- on a pipeline node (no host tier: engine_node.cpp turns --prefix-cache-mib
+ * off) that drops the VRAM prefix cache's entries, other sessions' cached contexts, for nothing. Bed (sizes from the arm's own pool
+ * N, bracketed as D56's: the smallest device size holding >= kD88Lo tokens): a session S (0.15 N) answered alone and cached; three
+ * decoders (0.12 N prompts, 0.12 N to decode each) start; while they decode a long prompt L (0.7 N: it cannot fit beside them,
+ * the cache given back or not) arrives, then S's follow-up F (S + 40 tokens). Arms: one process, 2 lanes W(0,2), 3 lanes W(1,3)
+ * (wrap-around) and BEST's shape 4 lanes BG 2 at W(1,3) with the llama KV copy checked; RADIANCE_SCHED_LANE_ROOM=1 in the lane
+ * arms (BEST's start); forms RADIANCE_SCHED_ADMIT_GATE unset / 1 / 3 (+ RADIANCE_LOG_STEP_HOST=0 at 1 / 3). Every request's tokens =
+ * one process's on the default pool (admission order only), all answered, both nodes exit 0, no E line, KV-copy 0 differ.
+ * The lever's own quantity: unset -> L's gate evicts S's blocks before F is asked and F misses its prefix (the F78 class on the
+ * pair); 1 -> AGR refuses L before any eviction (counted) and F hits S's cached prefix; 3 -> also the walk ends at L (counted;
+ * F's hit not asserted: behind L in one lane it waits for L, first come first seated). Lane arms: the run's 'admission (tp8 loop
+ * D88)' line names the counts; at 3 'lane-step-host' lines carry AGR's counters. */
+namespace {
+constexpr long long kD88Lo = 2000, kD88Hi = 4200;
+struct D88Set { std::vector<int32_t> s, f, l; std::vector<std::vector<int32_t>> dec; int dec_n = 0; };
+D88Set d88_set(long long n) {
+    D88Set d;
+    d.s = prompt_ids(881, (size_t)(0.15 * (double)n));
+    d.f = d.s;
+    for (int32_t t : prompt_ids(882, 40)) d.f.push_back(t);
+    for (uint64_t k = 0; k < 3; ++k) d.dec.push_back(prompt_ids(883 + k, (size_t)(0.12 * (double)n)));
+    d.dec_n = (int)(0.12 * (double)n);
+    d.l = prompt_ids(887, (size_t)(0.7 * (double)n));
+    return d;
+}
+struct D88Run { std::vector<std::vector<int32_t>> tok; std::vector<int> status; double f_hit = -1; };
+D88Run d88_run(int port, const D88Set& d) {
+    D88Run out;
+    auto one = [&](const std::vector<int32_t>& p, int n) {
+        int st = -1;
+        out.tok.push_back(complete(port, p, n, &st));
+        out.status.push_back(st);
+    };
+    one(d.s, 8);   /* S answered alone: its prompt + reply cached */
+    std::vector<std::future<std::pair<int, std::vector<int32_t>>>> f;
+    for (size_t k = 0; k < d.dec.size(); ++k)
+        f.push_back(std::async(std::launch::async, [port, &d, k] {
+            int st = -1;
+            std::vector<int32_t> t = complete(port, d.dec[k], d.dec_n, &st);
+            return std::make_pair(st, t);
+        }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));   /* the decoders' prompts are in; they decode */
+    f.push_back(std::async(std::launch::async, [port, &d] {
+        int st = -1;
+        std::vector<int32_t> t = complete(port, d.l, 8, &st);
+        return std::make_pair(st, t);
+    }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));   /* L waits at the ceiling: the walk asks it */
+    const double m0 = metric(get(port, "/metrics"), "radiance:attn_cached_tokens_total");
+    f.push_back(std::async(std::launch::async, [port, &d] {
+        int st = -1;
+        std::vector<int32_t> t = complete(port, d.f, 8, &st);
+        return std::make_pair(st, t);
+    }));
+    for (auto& x : f) {
+        auto r = x.get();
+        out.status.push_back(r.first);
+        out.tok.push_back(std::move(r.second));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));   /* every lane's idle publish of its metrics */
+    out.f_hit = metric(get(port, "/metrics"), "radiance:attn_cached_tokens_total") - m0;   /* F's (S, the decoders and L share nothing) */
+    return out;
+}
+long long d88_after(const std::string& log, const char* key) {
+    const size_t at = log.rfind("admission (tp8 loop D88)");
+    if (at == std::string::npos) return -1;
+    const size_t k = log.find(key, at);
+    const size_t e = log.find('\n', at);
+    if (k == std::string::npos || (e != std::string::npos && k > e)) return -1;
+    size_t b = k;
+    while (b > at && log[b - 1] == ' ') --b;
+    while (b > at && std::isdigit((unsigned char)log[b - 1])) --b;
+    return std::atoll(log.c_str() + b);
+}
+}  /* namespace */
+
+TEST(d88_agr_at_the_pools_ceiling_keeps_the_cache_and_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
+                                             "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
+    struct Arm { const char* name; const char* cut; int lanes; bool best, kv; };
+    const char* only = std::getenv("PP_E2E_D88_ARM");   /* a debugging aid: the arms whose name holds this text */
+    std::map<long long, D88Run> refs;                   /* one process on the default pool, by the sizes' N */
+    for (const Arm a : { Arm{ "one process", "", 0, false, false }, Arm{ "2 lanes W(0,2)", "0,2", 2, false, false },
+                         Arm{ "3 lanes W(1,3) wrap", "1,3", 3, false, true }, Arm{ "BEST's shape 4 lanes BG 2", "1,3", 4, true, true } }) {
+        if (only && !std::strstr(a.name, only)) continue;
+        std::vector<std::string> env = a.lanes ? cat(kSplitEnv, { "RADIANCE_SCHED_LANE_ROOM=1" }) : std::vector<std::string>{};
+        if (a.kv) env = cat(env, { "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" });
+        if (a.best) env = cat(env, kBest);
+        std::vector<std::string> ex = { "--max-num-seqs", "8", "--max-model-len", "4096" };
+        if (a.lanes) ex = cat(ex, { "--pp-lanes", std::to_string(a.lanes) });
+        auto pool_at = [&](int mib) -> long long {
+            Serving pr;
+            if (!pr.start(a.cut, ex, cat(env, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) }))) return -1;
+            const long long p = pool_in(pr.lead.output());
+            kill(pr.lead.child.pid, SIGTERM);
+            pr.lead.finish(60);
+            if (a.lanes) pr.fol.finish(30);
+            return p;
+        };
+        int lo = 64, hi = 512;
+        long long plo = pool_at(lo), phi = pool_at(hi);
+        REQUIRE(plo < kD88Lo && phi >= kD88Lo);
+        while (hi - lo > 1) {
+            const int m = (lo + hi) / 2;
+            const long long p = pool_at(m);
+            if (p >= kD88Lo) { hi = m; phi = p; } else { lo = m; plo = p; }
+        }
+        REQUIRE(phi < kD88Hi);
+        const D88Set set = d88_set(phi);
+        if (!refs.count(phi)) {
+            Serving one;
+            REQUIRE(one.start("", { "--max-num-seqs", "8", "--max-model-len", "4096" }));
+            refs[phi] = d88_run(one.port, set);
+            kill(one.lead.child.pid, SIGTERM);
+            CHECK_EQ(one.lead.finish(60), 0);
+        }
+        const D88Run& ref = refs[phi];
+        for (size_t i = 0; i < ref.tok.size(); ++i) { CHECK_EQ(ref.status[i], 200); CHECK(!ref.tok[i].empty()); }
+        for (const char* gate : { "", "1", "3" }) {
+            std::vector<std::string> fenv = cat(env, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(hi) });
+            if (*gate) fenv.push_back(std::string("RADIANCE_SCHED_ADMIT_GATE=") + gate);
+            if (*gate) fenv.push_back("RADIANCE_LOG_STEP_HOST=0");   /* the counts' lines (one process: step-host's) */
+            Serving pp;
+            REQUIRE(pp.start(a.cut, ex, fenv));
+            /* PP_E2E_D88_SW = a JSON of fn4 switches POSTed after the start (a tree whose served switches this branch lacks, e.g. a
+             * PREFILL fold: BEST's milestone set pp_snap_head / pp_wait_steal / pp_bg_restore / pp_long_bg); applied at the next
+             * step's release (one short request) */
+            if (const char* sw = std::getenv("PP_E2E_D88_SW"); sw && *sw) {
+                std::string out;
+                Call c;
+                const int st = c.send(pp.port, "/admin/fn4", sw) ? c.read(&out) : -1;
+                if (st != 200) fprintf(stderr, "    D88 POST %s: %d %s\n", sw, st, out.c_str());
+                REQUIRE_EQ(st, 200);
+                CHECK(!complete(pp.port, prompt_ids(7, 12), 4).empty());
+            }
+            const D88Run got = d88_run(pp.port, set);
+            kill(pp.lead.child.pid, SIGTERM);
+            CHECK_EQ(pp.lead.finish(60), 0);
+            if (a.lanes) CHECK_EQ(pp.fol.finish(30), 0);
+            const std::string llog = pp.lead.output(), flog = a.lanes ? pp.fol.output() : "";
+            REQUIRE_EQ(got.tok.size(), ref.tok.size());
+            int differ = 0, failed = 0;
+            for (size_t i = 0; i < ref.tok.size(); ++i) {
+                if (got.status[i] != 200 || got.tok[i].empty()) { ++failed; continue; }
+                if (got.tok[i] != ref.tok[i]) ++differ;
+            }
+            long long checks = -1, kdiff = -1;
+            if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+                if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                    (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+            const size_t elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
+            /* AGR's counts: the lanes' run line, or (one process) the last step-host line's */
+            long long refused = -1, stops = -1, gate_ev = -1;
+            if (a.lanes) {
+                refused = d88_after(llog, " fresh prompts refused before a restore");
+                stops = d88_after(llog, " walks ended at a refused fresh prompt");
+                if (const size_t at = llog.rfind("admission (tp8 loop D88)"); at != std::string::npos) {
+                    const size_t g = llog.find(" gate ", at), e = llog.find('\n', at);
+                    gate_ev = g != std::string::npos && g < e ? std::atoll(llog.c_str() + g + 6) : 0;
+                }
+            } else if (const size_t at = llog.rfind("agr refused "); at != std::string::npos) {
+                (void)std::sscanf(llog.c_str() + at, "agr refused %lld stops %lld", &refused, &stops);
+            }
+            const size_t hostl = count_of(llog, a.lanes ? "lane-step-host lane " : "step-host ");
+            const long long s_blocks = ((long long)set.s.size() / 16) * 16;
+            if (const char* dd = std::getenv("PP_E2E_D88_LOGS")) {
+                const std::string base = std::string(dd) + "/" + std::to_string(a.lanes) + "-g" + (*gate ? gate : "0");
+                tiny::write_text(base + "-leader.log", llog);
+                if (a.lanes) tiny::write_text(base + "-follower.log", flog);
+            }
+            fprintf(stderr, "    D88 %-26s gate %s: pool %lld tokens (%d MiB), S %zu / decoders 3 x %zu + %d / L %zu tokens; %d of %zu differ, "
+                            "%d failed; F's cached %.0f (S's blocks %lld); AGR refused %lld, walks ended %lld, gate evict calls %lld; "
+                            "step-host lines %zu; KV-copy checks %lld, %lld differ; %zu E lines\n",
+                    a.name, *gate ? gate : "unset", phi, hi, set.s.size(), set.dec[0].size(), set.dec_n, set.l.size(), differ,
+                    ref.tok.size(), failed, got.f_hit, s_blocks, refused, stops, gate_ev, hostl, checks, kdiff, elines);
+            CHECK_EQ(differ, 0);
+            CHECK_EQ(failed, 0);
+            CHECK_EQ(elines, (size_t)0);
+            if (a.kv) { CHECK(checks > 0); CHECK_EQ(kdiff, 0); }
+            if (!*gate) {
+                CHECK(got.f_hit < (double)s_blocks);   /* the F78 class: L's gate gave S's blocks back for nothing */
+                if (a.lanes) CHECK(gate_ev > 0);
+            } else {
+                CHECK(refused > 0);                    /* AGR counted L first */
+                CHECK(hostl > 0);
+                if (!std::strcmp(gate, "1")) CHECK(got.f_hit >= (double)s_blocks);   /* S's prefix kept for its follow-up */
+                if (!std::strcmp(gate, "3")) CHECK(stops > 0);
+            }
+            if (differ || failed || elines)
+                fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 30).c_str());
+        }
+    }
+}
