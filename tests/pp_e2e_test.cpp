@@ -206,6 +206,30 @@ struct World6 {
 };
 World6& world6() { static World6 w; return w; }
 
+/* tp8 loop H1 part 2: the four-layer llama with the RADIANCE_LLAMA_TEST_NGRAM tensors (tiny::Llama::test_ngram; the rest byte for byte
+ * world()'s), converted with the env set */
+struct WorldNg {
+    tiny::TempDir dir{ "pp_e2eng" };
+    std::string llama, llama_rad, log;
+    bool ok = false;
+    WorldNg() {
+        if (!dir.ok()) return;
+        llama = dir / "llama";
+        llama_rad = dir / "llama.rad";
+        if (mkdir(llama.c_str(), 0755) != 0) return;
+        tiny::Llama s;
+        s.layers = 4;
+        s.ctx = 65536;
+        s.test_ngram = true;
+        if (!tiny::write_llama(llama, s) || !tiny::write_text(dir / "llama.recipe", tiny::kLlamaFp8Recipe)) return;
+        const int st = tiny::run({ RAD_E2E_CONVERT, llama, "-o", llama_rad, "--recipe", dir / "llama.recipe" },
+                                 engine_env({ "RADIANCE_LLAMA_TEST_NGRAM=0" }), &log);
+        if (st != 0) { fprintf(stderr, "    rad-convert (test ngram) exited %d:\n%s\n", st, tail(log).c_str()); return; }
+        ok = true;
+    }
+};
+WorldNg& worldng() { static WorldNg w; return w; }
+
 /* tp8 loop D38a: the four-layer llama with a DSpark block drafter merged (rad-convert --draft-model), its one tap at layer
  * 3 -- inside the leader's tail [t, 4) at every cut t <= 3 -- and a block of 3 (the depth it serves): the host fixture for
  * a DRAFTED decode lane (D38's issue-ahead of drafted lanes needs one to prove its tokens). */
@@ -12128,4 +12152,95 @@ TEST(h1_rbh_held_restores_with_window_state_at_a_cut_serve_one_process_tokens) {
     }
     fprintf(stderr, "    H1 x RBH: %lld plans held a restore entry over the pp_bg_restore 2 arms\n", held_all);
     CHECK(held_all > 0);
+/* tp8 loop H1 part 2: CONV STATE AT A CUT -- the tiny llama under RADIANCE_LLAMA_TEST_NGRAM=0,2: layers 0 and 2 each add a row of a
+ * 64-row table addressed by a 2-gram hash of the token ids (ngram_ids over a RAD_KV_CONV window of the committed ids: DeepSeek's
+ * Engram form), so every snapshot carries a CONV window and, at W(1,3) / W(2,4), each node holds one such layer (0 the leader's,
+ * 2 the follower's). --checkpoint-interval 64; three requests alone (300 tokens, the same + 40, the first again), a probe resuming
+ * AT the 256 snapshot (its tokens + every n_probs 3 probability: the first new row's 2-gram reads the restored window) and three at
+ * once: one process with the cache on = with it off; the pipeline at W(1,3) one / two lanes and W(2,4) two / three lanes = one
+ * process (cache off), attention-cached = one process's, the follower mirrored restores and saves. */
+TEST(h1b_conv_windows_at_a_cut_restore_on_both_nodes_and_serve_one_process_tokens) {
+    REQUIRE(worldng().ok);
+    const std::vector<std::string> ng = { "RADIANCE_LLAMA_TEST_NGRAM=0,2" };
+    const std::vector<std::string> ck = { "--checkpoint-interval", "64" };
+    const std::vector<int32_t> base = prompt_ids(81, 300);
+    std::vector<int32_t> longer = base;
+    for (int32_t t : prompt_ids(82, 40)) longer.push_back(t);
+    const std::vector<int32_t> other = prompt_ids(83, 200);
+    auto run = [&](int port, double* hit_alone) {
+        std::vector<std::vector<int32_t>> out;
+        out.push_back(complete(port, base, 16));
+        out.push_back(complete(port, longer, 16));
+        out.push_back(complete(port, base, 8));
+        {
+            std::vector<int32_t> pr(base.begin(), base.begin() + 266);
+            for (int32_t x : prompt_ids(84, 6)) pr.push_back(x);
+            const json b = { { "prompt", pr }, { "n_predict", 6 }, { "temperature", 0.0 }, { "ignore_eos", true },
+                             { "return_tokens", true }, { "n_probs", 3 } };
+            Call call;
+            std::string body;
+            const json j = call.send(port, "/completion", b.dump()) && call.read(&body) == 200 ? json::parse(body, nullptr, false)
+                                                                                              : json();
+            std::vector<int32_t> o = j.is_object() && j.contains("tokens") ? j["tokens"].get<std::vector<int32_t>>()
+                                                                            : std::vector<int32_t>{};
+            if (!o.empty()) o.push_back((int32_t)std::hash<std::string>{}(j.value("completion_probabilities", json::array()).dump()));
+            out.push_back(o);
+        }
+        *hit_alone = metric(get(port, "/metrics"), "radiance:attn_cached_tokens_total");
+        std::vector<std::future<std::vector<int32_t>>> f;
+        for (const std::vector<int32_t>* p : std::vector<const std::vector<int32_t>*>{ &longer, &other, &base })
+            f.push_back(std::async(std::launch::async, [port, p] { return complete(port, *p, 12); }));
+        for (auto& x : f) out.push_back(x.get());
+        return out;
+    };
+    std::vector<std::vector<int32_t>> cold, warm;
+    double hit_cold = -1, hit_one = -1;
+    for (int cache = 0; cache < 2; ++cache) {
+        Serving sv;
+        sv.model = worldng().llama_rad;
+        REQUIRE(sv.start("", cat(cat({ "--max-num-seqs", "6" }, ck), cache ? std::vector<std::string>{}
+                                                                             : std::vector<std::string>{ "--no-prefix-cache" }),
+                         ng));
+        (cache ? warm : cold) = run(sv.port, cache ? &hit_one : &hit_cold);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+    }
+    int wd = 0;
+    for (size_t i = 0; i < cold.size(); ++i) { CHECK(!cold[i].empty()); if (cold[i] != warm[i]) ++wd; }
+    fprintf(stderr, "    H1b one process, 2-gram CONV on layers 0 / 2: attention-cached tokens alone %.0f with the cache (%.0f without); %d of "
+                    "%zu requests differ from the cache-off run\n", hit_one, hit_cold, wd, cold.size());
+    CHECK_EQ(wd, 0);
+    CHECK(hit_one > 0);
+    struct Arm { const char* cut; std::vector<std::string> lanes; };
+    const std::vector<std::string> kLanes3 = { "--max-num-seqs", "6", "--pp-lanes", "3" };
+    for (const Arm& a : { Arm{ "1,3", { "--max-num-seqs", "6" } }, Arm{ "1,3", kLanes2 }, Arm{ "2,4", kLanes2 },
+                          Arm{ "2,4", kLanes3 } }) {
+        Serving sv;
+        sv.model = worldng().llama_rad;
+        REQUIRE(sv.start(a.cut, cat(a.lanes, ck), ng));
+        double hit = -1;
+        const std::vector<std::vector<int32_t>> got = run(sv.port, &hit);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string flog = sv.fol.output();
+        int differ = 0;
+        REQUIRE_EQ(cold.size(), got.size());
+        for (size_t i = 0; i < cold.size(); ++i) if (cold[i] != got[i]) ++differ;
+        long long rs = -1, sa = -1, wb = -1;
+        if (const size_t at = flog.find("checkpoint restore(s) and "); at != std::string::npos) {
+            const size_t ls = flog.rfind("follower: ", at);
+            if (ls != std::string::npos)
+                std::sscanf(flog.c_str() + ls, "follower: %lld checkpoint restore(s) and %lld save(s) mirrored from the leader's "
+                                               "steps, %lld window", &rs, &sa, &wb);
+        }
+        fprintf(stderr, "    H1b W(%s) %s lane(s), 2-gram CONV on layers 0 / 2: %d of %zu requests differ from one process (cache off); "
+                        "attention-cached alone %.0f (one process %.0f); the follower mirrored %lld restore(s), %lld save(s)\n", a.cut,
+                a.lanes.size() > 2 ? a.lanes[3].c_str() : "1", differ, cold.size(), hit, hit_one, rs, sa);
+        if (differ || rs <= 0) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(sv.lead.output()).c_str(), tail(flog).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(hit, hit_one);
+        CHECK(rs > 0);
+        CHECK(sa > 0);
+    }
 }
