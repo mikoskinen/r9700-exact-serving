@@ -159,6 +159,9 @@ struct State {
     std::atomic<int> tband_capable{-1};      /* tp8 loop D39 (pp_tband): the leader took RADIANCE_PP_TAIL_BAND=1, -1 unregistered, 0 / 1 */
     std::atomic<int> segset_n{-1};           /* tp8 loop D33 (pp_seg_set): the follower's boundaries inside W(h, t), -1 unregistered */
     std::atomic<int64_t> shb[2];
+    std::atomic<int> frsp_nm{-1};             /* DRAFTER round 129, probe FRSP: -1 unregistered, else the thresholds' count */
+    std::atomic<int32_t> frsp_m[4];
+    std::atomic<int64_t> frsp[kFrspN];
     std::mutex mu;
     int  want[kSwitches];
     bool pend[kSwitches];
@@ -914,6 +917,26 @@ void note_short_blk(int64_t rows) {
     State& s = st();
     s.shb[0].fetch_add(1, std::memory_order_relaxed);
     s.shb[1].fetch_add(rows, std::memory_order_relaxed);
+}
+
+void frsp_register(const int32_t* m, int n) {   /* DRAFTER round 129, probe FRSP */
+    State& s = st();
+    if (n < 0) n = 0;
+    if (n > 4) n = 4;
+    for (int k = 0; k < n; ++k) s.frsp_m[k].store(m[k], std::memory_order_relaxed);
+    s.frsp_nm.store(n, std::memory_order_release);
+}
+void note_frsp_add(const int64_t v[kFrspN]) {
+    State& s = st();
+    for (int k = 0; k < kFrspN; ++k)
+        if (v[k]) s.frsp[k].fetch_add(v[k], std::memory_order_relaxed);
+}
+int frsp_read(int32_t m[4], int64_t v[kFrspN]) {
+    State& s = st();
+    const int nm = s.frsp_nm.load(std::memory_order_acquire);
+    for (int k = 0; k < 4; ++k) m[k] = k < nm ? s.frsp_m[k].load(std::memory_order_relaxed) : 0;
+    for (int k = 0; k < kFrspN; ++k) v[k] = s.frsp[k].load(std::memory_order_relaxed);
+    return nm;
 }
 
 void note_draft_accept(int64_t head_drafted, int64_t head_accepted, int64_t lookup_drafted, int64_t lookup_accepted) {
@@ -2488,6 +2511,21 @@ std::string state_json() {
              ", \"in_force\": " + std::to_string(reported(s, kDraftShortBlk)) +
              ", \"passes\": " + std::to_string((long long)s.shb[0].load(std::memory_order_relaxed)) +
              ", \"rows\": " + std::to_string((long long)s.shb[1].load(std::memory_order_relaxed)) + "}";
+    /* DRAFTER round 129, probe FRSP: cumulative over the lanes; lost / out / alt one entry a threshold */
+    if (const int nm = s.frsp_nm.load(std::memory_order_acquire); nm > 0) {
+        const auto num = [&](int k) { return std::to_string((long long)s.frsp[k].load(std::memory_order_relaxed)); };
+        o += ", \"frs_probe\": {\"m\": [";
+        for (int k = 0; k < nm; ++k)
+            o += std::string(k ? ", " : "") + std::to_string((int)s.frsp_m[k].load(std::memory_order_relaxed));
+        o += "], \"rows\": " + num(0) + ", \"drafted\": " + num(1) + ", \"accepted\": " + num(2) + ", \"tokens\": " + num(3);
+        static const char* const kF[3] = { "lost", "out", "alt" };
+        for (int f = 0; f < 3; ++f) {
+            o += std::string(", \"") + kF[f] + "\": [";
+            for (int k = 0; k < nm; ++k) o += std::string(k ? ", " : "") + num(4 + 3 * k + f);
+            o += "]";
+        }
+        o += "}";
+    }
     o += "}";
     return o;
 }
