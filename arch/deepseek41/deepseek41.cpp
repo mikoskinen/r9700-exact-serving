@@ -438,6 +438,9 @@ struct Layer {
     /* ar_attn + pcn_f as one four-rank collective (ar_mhc_post_collapse_rmsnorm, RADIANCE_DS41_AR_PCN=1), issued
      * instead of the pair for a step ar_wide_write_exact takes; 0 = the pair. */
     rad_op ar_pcn_f = 0;
+    /* tp8 loop W51c: the same with the pcn at 1024 threads a row for every M (ar_mhc_post_collapse_rmsnorm_w1k), declared only under
+     * RADIANCE_DS41_AR_PCN_BI=1 for lever BI's decode segments of kBiNorm + 1 .. kBiNormW rows; 0 = none (those keep the pair). */
+    rad_op ar_pcn_f_w = 0;
     /* The previous layer's MoE all-reduce + pcn_a as one collective (RADIANCE_DS41_AR_PCN=2), issued in place of
      * that block's all-reduce and pcn_a for a step ar_wide_write_exact takes; the block leaves the all-reduce to it
      * (its ar_out, kArOutExact, set when this is declared). 0 = the pair. */
@@ -4039,6 +4042,7 @@ static int ds41_ar_pcn_bi() {
     return v;
 }
 static std::atomic<long long> g_arpn_bi{0}, g_arpn_bi_pair{0};   /* W51b, rank 0: BI steps' layers issued as ar_pcn_f / as the pair */
+static std::atomic<long long> g_arpn_bi_w{0};                    /* W51c, rank 0: of g_arpn_bi, the _w1k op's (33 .. kBiNormW rows) */
 static int ds41_ar_pcn_moe() { return ds41_ar_pcn_mode() == 2; }
 /* tp8 loop D33 (RADIANCE_PP_SEG_MAX=N on a node; unset 16): at most N - 1 segment boundaries on this node (the M4 follower's, the
  * M9 leader's), 2 <= N <= RAD_PP_MAX_SEGS (32). 16 is the bound before D33: at W(10,32) SEG_LAYERS=1 the follower's boundaries
@@ -5331,6 +5335,14 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                                  RAD_INT("world_size", g.world), RAD_STR("dtype", "bf16"), RAD_INT("wire", 0) },
                                { L.ffn_norm }, { m.attn_out, m.h0, m.post, m.comb, m.pre_a },
                                { m.attn_out, m.h1, m.xcol, m.act.x });
+        /* tp8 loop W51c: the _w1k op for W51b's branch at 33 .. 64 rows (where a library serves it: the IKA home's libr4d) */
+        const int64_t rw = std::min<int64_t>(rr, kBiNormW);
+        if (L.ar_pcn_f && ds41_ar_pcn_bi() && rw > kBiNorm)
+            L.ar_pcn_f_w = fused(b, "ar_mhc_post_collapse_rmsnorm_w1k",
+                                 { RAD_RANGE("M", 1, rw), RAD_INT("n", D), RAD_INT("hc", c.hc), RAD_F64("eps", c.eps),
+                                   RAD_INT("world_size", g.world), RAD_STR("dtype", "bf16"), RAD_INT("wire", 0) },
+                                 { L.ffn_norm }, { m.attn_out, m.h0, m.post, m.comb, m.pre_a },
+                                 { m.attn_out, m.h1, m.xcol, m.act.x });
     }
     MoeFP8::Src s;
     s.norm = nullptr;
@@ -12945,22 +12957,28 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
         pfl.sub(l, 6);   /* P42 step 2: r = the attention all-reduce + post / collapse / norm into the FFN input */
         if (L.ar_attn && (pfb & 3)) pf_attn(x, L, pfb);   /* tp8 loop D24: beside the attention all-reduce below */
         const int64_t fmin_w = L.pcn_mix_f ? mhc_fuse_min() : 0;
-        const bool arpn_bi = L.ar_pcn_f && L.ar_attn && L.pcn_f && ds41_ar_pcn_bi() && pa == 0 && !tbo_a && !sp_l &&
+        /* W51c: 33 .. kBiNormW rows with the _w1k op (BI runs pcn_f there as <= 32-row pieces or BIW's _w1k launches: every row
+         * at 1024 threads, the _w1k op's partition) */
+        const rad_op arpn_op = T <= kBiNorm ? L.ar_pcn_f : T <= kBiNormW ? L.ar_pcn_f_w : 0;
+        const bool arpn_bi = arpn_op && L.ar_attn && L.pcn_f && ds41_ar_pcn_bi() && pa == 0 && !tbo_a && !sp_l &&
                              cur->size() == 1 && cur->front().dec && cur->front().r0 == 0 && cur->front().n == T &&
-                             T <= kBiNorm && ar_wide_write_exact(m.g, T) && !(fmin_w > 0 && T >= fmin_w);
+                             ar_wide_write_exact(m.g, T) && !(fmin_w > 0 && T >= fmin_w);
         if (L.ar_pcn_f && ds41_ar_pcn_bi() && rad_rank(x) == 0) {
             const long long k = (arpn_bi ? g_arpn_bi : g_arpn_bi_pair).fetch_add(1, std::memory_order_relaxed) + 1;
+            if (arpn_bi && T > kBiNorm) g_arpn_bi_w.fetch_add(1, std::memory_order_relaxed);
             if ((arpn_bi && k == 1) || ((g_arpn_bi.load(std::memory_order_relaxed) +
                                          g_arpn_bi_pair.load(std::memory_order_relaxed)) % 65536 == 0))
                 fprintf(stderr, "radiance: deepseek41: tp8 loop W51b (RADIANCE_DS41_AR_PCN_BI=1): %lld BI-step layers issued the "
                                 "attention's all-reduce + pcn_f as ar_mhc_post_collapse_rmsnorm (one decode segment of <= %lld "
-                                "rows), %lld kept the pair (counted at issue: a recorded pass once)\n",
-                        g_arpn_bi.load(std::memory_order_relaxed), (long long)kBiNorm,
+                                "rows; W51c: %lld of them as its _w1k twin at %lld .. %lld rows), %lld kept the pair (counted at "
+                                "issue: a recorded pass once)\n",
+                        g_arpn_bi.load(std::memory_order_relaxed), (long long)(L.ar_pcn_f_w ? kBiNormW : kBiNorm),
+                        g_arpn_bi_w.load(std::memory_order_relaxed), (long long)kBiNorm + 1, (long long)kBiNormW,
                         g_arpn_bi_pair.load(std::memory_order_relaxed));
         }
         if (arpn_bi) {
             /* W51b: the one collective, as step() issues it (the same operands; libr4d's form by ds41_mix_wv) */
-            RAD_ISSUE_N(x, L.ar_pcn_f, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T), brows(m.comb, T),
+            RAD_ISSUE_N(x, arpn_op, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T), brows(m.comb, T),
                         brows(m.h1, T), brows(m.pre_a, T), brows(m.xcol, T), RAD_W(L.ffn_norm), brows(m.act.x, T));
         } else if (L.ar_attn && pa > 0 && tbo_a) {
             /* tp8 loop P15 bit 1: lane 0 behind piece 0's all-reduce (lane 1) for piece 0's pcn below; piece 1's

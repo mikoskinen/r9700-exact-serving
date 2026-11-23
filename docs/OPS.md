@@ -2764,6 +2764,7 @@ device code.
 | `ar_rmsnorm_quant_i8` | `M` `n` `eps`:f64 `world_size` `dtype` `wadd`:f64/opt `sp`/opt | `x`:inout, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`?; `w_post`w?, `scalar`w? |
 | `ar_rmsnorm_quant_i8g` | `M` `n` `eps`:f64 `world_size` `dtype` `wadd`:f64/opt | `x`:inout, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`?; `w_post`w?, `scalar`w? |
 | `ar_mhc_post_collapse_rmsnorm` | `M`(range) `n` `hc` `eps`:f64 `world_size` `dtype` `wire`/opt | `x`:inout, `h`, `post`, `comb`, `out`:out, `pre`, `xc`:out, `w`w, `y`:out |
+| `ar_mhc_post_collapse_rmsnorm_w1k` | as `ar_mhc_post_collapse_rmsnorm` | as `ar_mhc_post_collapse_rmsnorm` |
 | `ar_hc_write` | `M`(range) `n` `hc` `world_size` `dtype` `wire`/opt | `y`:inout, `inj`, `h`:inout |
 | `ar_gather_hc_write` | `M`(range) `n` `hc` `top_k` `world_size` `dtype` `act`/opt `wire`/opt | `y_expert`, `expert_w`, `sorted_tok`, `shared`?, `shared_gate`?, `y`:inout, `inj`, `h`:inout |
 | `moe_gather_all_reduce` | `M`(range) `n` `top_k` `world_size` `dtype` `act`/opt `wire`/opt `wire_nb`/opt `wire_nt`/opt | `y_expert`, `expert_w`, `sorted_tok`, `shared`?, `shared_gate`?, `y`:inout |
@@ -2795,6 +2796,9 @@ the arch blocks issue the plain ops.
 and `y` as that op writes them, byte for byte. It is the wide one-shot (same handshake, slots and block partition as
 the plain all-reduce, so they share an instance) with the post/collapse of each 16-byte word as its epilogue; the
 block that completes a row runs the norm over the stored `xc` in the norm's own summation order. `M` up to 8192.
+`ar_mhc_post_collapse_rmsnorm_w1k` (device-only, the same operands) is `all_reduce` of `x` followed by
+`mhc_post_collapse_rmsnorm_w1k`: the norm at 1024 threads a row for every `M`, so each row keeps the bytes of a <= 32-row launch
+(tp8 loop W51c: deepseek41's lever-BI decode segments of 33..64 rows). It is never the one-shot epilogue form.
 
 `ar_hc_write` is `all_reduce` of `y` followed by `hc_write` of the reduced `y`, for a block whose
 output feeds a gated residual rather than a norm; `y` is inout as `x` is above. It serves both

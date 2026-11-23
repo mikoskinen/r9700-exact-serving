@@ -4123,6 +4123,9 @@ static const RadOpSchema kSchemas[] = {
            "the all-reduce of x and mhc_post_collapse_rmsnorm over the reduced x, in one kernel: x as the "
            "all-reduce leaves it, then out, xc and y as mhc_post_collapse_rmsnorm writes them. The exact wire at "
            "four ranks."),
+    SCHEMA("ar_mhc_post_collapse_rmsnorm_w1k", pArMhcPcn, oArMhcPcn,
+           "ar_mhc_post_collapse_rmsnorm with mhc_post_collapse_rmsnorm_w1k after the all-reduce: the norm at 1024 "
+           "threads a row for every M. The exact wire at four ranks."),
     SCHEMA("ar_hc_write", pArHcWrite, oArHcWrite,
            "the all-reduce and the gated residual's write that follows it, in one kernel. Both "
            "wires at two ranks, the exact one at four."),
@@ -5656,6 +5659,7 @@ static const RadConstraint cArHcWrite4[] = {
     C_EQ("world_size", 4), C_EQ("wire", 0),
     C_P2P,
 };
+extern "C" int r4d_rad_ar_mhc_pcn_4rank_w1k(const RadArgs*, RadStream);   /* tp8 loop W51c (r4d_ar_entry.hip) */
 /* ar_mhc_post_collapse_rmsnorm: the wide one-shot at four ranks, exact wire (as cArHcWrite4); M to the 8192 row
  * counters a split_ctr block holds, n a multiple of 8 up to the norm's 16384. */
 static const RadConstraint cArMhcPcn4[] = {
@@ -10328,6 +10332,19 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   ROW(cArMhcPcn4), ROW(tAr), nullptr,
   r4d_rad_ar_hc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_mhc_pcn_4rank, nullptr, nullptr, nullptr,
   r4d_shape_ar_mhc_pcn },
+/* tp8 loop W51c (DECODE round 79): deepseek41's lever-BI decode segments of 33..64 rows (RADIANCE_DS41_AR_PCN_BI) -- the pcn at
+ * 1024 threads a row for every M, so a row keeps the bytes of BI's <= 32-row pieces; the all-reduce and lever ARPN (ds41_mix_wv
+ * thousands 3) as the op above, never its one-shot epilogue form. A new op, so the default home's schema never meets it. */
+{ "ar_mhc_post_collapse_rmsnorm_w1k_4rank", "ar_mhc_post_collapse_rmsnorm_w1k", "norm",
+  "the four-rank exact all-reduce, then mhc_post_collapse_rmsnorm_w1k over the reduced x (two launches; lever ARPN at thousands 3)",
+  "exactly 4 ranks, all peer-accessible; exact wire only; n a multiple of 8, x unpitched (the message); M up to 8192; the plain "
+  "all-reduce's handshake, slots and grid, so it shares a stream and an instance with it",
+  "bf16 throughout; the sum as the four-rank exact all-reduce stores it, then out, xc and y as mhc_post_collapse_rmsnorm_w1k "
+  "writes them -- byte-identical to the pair it replaces",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cArMhcPcn4), ROW(tAr), nullptr,
+  r4d_rad_ar_hc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_mhc_pcn_4rank_w1k, nullptr, nullptr, nullptr,
+  r4d_shape_ar_mhc_pcn },
 
 { "ar_gather_hc_write", "ar_gather_hc_write", "norm",
   "moe_gather folded in front of ar_hc_write: each block sums its words' tokens back from the "
@@ -11719,6 +11736,7 @@ extern "C" int rad_kernel_collective(int i) {
         r4d_rad_ar_oneshot_4rank_exact, r4d_rad_ar_twoshot_4rank_exact,
         r4d_rad_ar_twoshot_4rank_ti8, r4d_rad_ar_gather_4rank,
         r4d_rad_ar_hc_write_4rank, r4d_rad_ar_gather_hc_write_4rank, r4d_rad_ar_mhc_pcn_4rank,
+        r4d_rad_ar_mhc_pcn_4rank_w1k,   /* tp8 loop W51c */
         r4d_rad_ar_rmsnorm_quant_i8_4rank, r4d_rad_moe_gather_ar_4rank,
     };
     for (RadLaunchFn f : kReleasing)

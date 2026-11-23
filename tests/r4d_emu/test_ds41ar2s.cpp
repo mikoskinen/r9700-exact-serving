@@ -81,7 +81,7 @@ struct Inst {                                                /* one rank's all-r
 };
 struct Res {
     long long launches, gathers, words, bad_out, bad_guard, bad_b0, bad_b1, exposed, exposed_hit, ctl_k2, ctl_par, ctl_runs, bad_ctr, stalls, ahead;
-    long long arpn, arpn_rc, arpn_bad, arpn_ctl_par, arpn_ctl_asm;
+    long long arpn, arpn_rc, arpn_bad, arpn_ctl_par, arpn_ctl_asm, arpn_w1k;
     int done;
     char first[240];
 };
@@ -168,7 +168,7 @@ RadTensor tens(const void* d, uint32_t dt, int64_t r, int64_t c) {
 }
 /* the op over x (the reader with rb / par / geometry, else the stock op); p's outputs written */
 int pcn_run(PcnIn& p, uint16_t* x, int M, bool reader, const Inst* me, const unsigned* par, const R4DArShardOff<kWs>* sh,
-            int rank) {
+            int rank, int xw = 1) {
     std::vector<RadTensor> t = { tens(x, RAD_BF16, M, kD), tens(p.h.data(), RAD_BF16, M, 4L * kD), tens(p.post.data(), RAD_F32, M, 4),
                                  tens(p.comb.data(), RAD_F32, M, 16), tens(p.o.data(), RAD_BF16, M, 4L * kD),
                                  tens(p.pre.data(), RAD_F32, M, 4), tens(p.xc.data(), RAD_BF16, M, kD), tens(p.w.data(), RAD_F32, kD, 0),
@@ -181,7 +181,27 @@ int pcn_run(PcnIn& p, uint16_t* x, int M, bool reader, const Inst* me, const uns
     if (!reader) return r4d_rad_mhc_post_collapse_rmsnorm(&a, nullptr);
     int off5[5];
     for (int k = 0; k < 5; ++k) off5[k] = sh->off[k];
-    return r4d_ds41_pcn_rd(&a, nullptr, me->scratch, par, kSlot16, off5, sh->sh_max, rank, 1);
+    return r4d_ds41_pcn_rd(&a, nullptr, me->scratch, par, kSlot16, off5, sh->sh_max, rank, xw);
+}
+/* tp8 loop W51c: the stock op over x as lever BI issues it at a decode segment of more than 32 rows -- pieces of <= 32 rows (rows
+ * [r0, r0 + 32) a launch, each operand sliced by rows), the bytes ar_mhc_post_collapse_rmsnorm_w1k's reader must give */
+int pcn_run_pieces(PcnIn& p, uint16_t* x, int M) {
+    for (int r0 = 0; r0 < M; r0 += 32) {
+        const int n = M - r0 < 32 ? M - r0 : 32;
+        std::vector<RadTensor> t = { tens(x + (size_t)r0 * kD, RAD_BF16, n, kD), tens(p.h.data() + (size_t)r0 * 4 * kD, RAD_BF16, n, 4L * kD),
+                                     tens(p.post.data() + (size_t)r0 * 4, RAD_F32, n, 4), tens(p.comb.data() + (size_t)r0 * 16, RAD_F32, n, 16),
+                                     tens(p.o.data() + (size_t)r0 * 4 * kD, RAD_BF16, n, 4L * kD), tens(p.pre.data() + (size_t)r0 * 4, RAD_F32, n, 4),
+                                     tens(p.xc.data() + (size_t)r0 * kD, RAD_BF16, n, kD), tens(p.w.data(), RAD_F32, kD, 0),
+                                     tens(p.y.data() + (size_t)r0 * kD, RAD_BF16, n, kD) };
+        std::vector<RadParam> q = { { "M", RAD_P_INT, n, 0, nullptr, 0.0 }, { "n", RAD_P_INT, kD, 0, nullptr, 0.0 },
+                                    { "hc", RAD_P_INT, 4, 0, nullptr, 0.0 }, { "eps", RAD_P_F64, 0, 0, nullptr, 1e-6 },
+                                    { "dtype", RAD_P_STR, 0, 0, "bf16", 0.0 } };
+        RadArgs a{};
+        a.t = t.data(); a.n_t = (int)t.size(); a.p = q.data(); a.n_p = (int)q.size(); a.world_size = 1;
+        const int rc = r4d_rad_mhc_post_collapse_rmsnorm(&a, nullptr);
+        if (rc != RAD_OK) return rc;
+    }
+    return RAD_OK;
 }
 
 /* the reader lever ARPN form (a) would run: own shard from out, peer shards from this rank's region B at `parity` */
@@ -338,7 +358,9 @@ int rank_main(Shared* S, int rank, const std::vector<Launch>& plan, uint64_t see
                      (const int4*)me.scratch, (unsigned*)me.flags, (unsigned*)me.seq, sh, (int)(L.width / 8), (int)kSlot16, rank,
                      3, 0, 1, gather_args(gd, rank), (long long*)nullptr, (unsigned*)nullptr);
             ++R.gathers;
-        } else if (L.kind == 2) {   /* lever ARPN: the two-shot without its assemble, then the op's reader on the message */
+        } else if (L.kind == 2 || L.kind == 3) {   /* lever ARPN: the two-shot without its assemble, then the op's reader on the message
+                                                      (kind 3, tp8 loop W51c: the _w1k op's reader at 1024 threads, rows 33 .. 64) */
+            const bool w1k = L.kind == 3;
             if (L.form == R4D_AR8_FORM_XPUSH)
                 launch_noasm<R4D_AR8_FORM_XPUSH>(L, (const int4*)x.data(), peers, me, (int4*)x.data(), sh, rank);
             else
@@ -356,14 +378,15 @@ int rank_main(Shared* S, int rank, const std::vector<Launch>& plan, uint64_t see
             /* the stock op over the fold (the reference) */
             std::vector<uint16_t> xs(want.begin(), want.begin() + n);
             r4d_mix_wv_set(0);
-            const int rcs = pcn_run(ps, xs.data(), L.rows, false, nullptr, nullptr, nullptr, rank);
+            const int rcs = w1k ? pcn_run_pieces(ps, xs.data(), L.rows) : pcn_run(ps, xs.data(), L.rows, false, nullptr, nullptr, nullptr, rank);
+            if (w1k) ++R.arpn_w1k;
             /* control 2: the reader at the other parity (on a copy of x): its x and its y must differ from the reference */
             std::vector<uint16_t> xc2(x.begin(), x.begin() + n);
             const unsigned bad = me.seq[kNbw] ^ 1u;
-            const int rc2 = pcn_run(pc, xc2.data(), L.rows, true, &me, &bad, &sh, rank);
+            const int rc2 = pcn_run(pc, xc2.data(), L.rows, true, &me, &bad, &sh, rank, w1k ? 3 : 1);
             if (rc2 == RAD_OK && differ(xc2, want, n, &fa) && pc.y != ps.y) ++R.arpn_ctl_par;
             /* the reader at the launch's parity (the parity word = block 0's), x in place */
-            const int rc = pcn_run(pr, x.data(), L.rows, true, &me, &me.seq[kNbw], &sh, rank);
+            const int rc = pcn_run(pr, x.data(), L.rows, true, &me, &me.seq[kNbw], &sh, rank, w1k ? 3 : 1);
             if (rc != RAD_OK || rc2 != RAD_OK || rcs != RAD_OK) {
                 note(R, "launch %zu rank %d (ARPN, rows %d): rc reader %d / other parity %d / stock %d", i, rank, L.rows, rc, rc2, rcs);
                 ++R.arpn_rc;
@@ -404,7 +427,7 @@ int rank_main(Shared* S, int rank, const std::vector<Launch>& plan, uint64_t see
         }
         /* the slow rank stalls BEFORE its read: its peers run into launch i + 1 meanwhile (lever ARPN, kind 2: the stall
          * ran between the launch and the op's reader, above) */
-        if (slow_on && L.slow == rank && L.kind != 2) stall(i);
+        if (slow_on && L.slow == rank && L.kind != 2 && L.kind != 3) stall(i);
         std::vector<uint16_t> got;
         read_b(me, sh, rank, parity, o, got);
         const long d0 = differ(got, want, n, &f);
@@ -506,6 +529,14 @@ int main() {
             plan.push_back(Launch{ kind == 1 ? 2 : 1, rows[k], kD, rows[k] >= 56 ? 3 : 2, 1024,
                                    kind == 1 && (k & 1) ? R4D_AR8_FORM_XPUSH : R4D_AR8_FORM_LOCKSTEP, 1,
                                    kind == 1 && (k & 1) ? k % kWs : -1, 2000 + 900 * k });
+    /* tp8 loop W51c: the _w1k op (kind 3) at lever BI's 33 .. 64-row decode segments, before a MoE gather, both first hops, a slow
+     * rank on every other one */
+    const int rows3[] = { 33, 40, 47, 48, 56, 64 };
+    for (int k = 0; k < 6; ++k)
+        for (int kind = 1; kind < 3; ++kind)
+            plan.push_back(Launch{ kind == 1 ? 3 : 1, rows3[k], kD, rows3[k] >= 56 ? 3 : 2, 1024,
+                                   kind == 1 && (k & 1) ? R4D_AR8_FORM_XPUSH : R4D_AR8_FORM_LOCKSTEP, 1,
+                                   kind == 1 && (k & 1) ? (k + 1) % kWs : -1, 2500 + 700 * k });
     const int nbs[] = { 1, 2, 3, 4, 8, 16 }, nts[] = { 64, 256, 1024 };
     for (int k = 0; k < 96; ++k) {
         Launch L{};
@@ -551,7 +582,7 @@ int main() {
         t.bad_b0 += x.bad_b0; t.bad_b1 += x.bad_b1; t.ctl_k2 += x.ctl_k2; t.ctl_par += x.ctl_par; t.ctl_runs += x.ctl_runs;
         t.bad_ctr += x.bad_ctr; t.stalls += x.stalls; t.ahead += x.ahead; t.exposed += x.exposed; t.exposed_hit += x.exposed_hit;
         t.arpn += x.arpn; t.arpn_rc += x.arpn_rc; t.arpn_bad += x.arpn_bad; t.arpn_ctl_par += x.arpn_ctl_par;
-        t.arpn_ctl_asm += x.arpn_ctl_asm;
+        t.arpn_ctl_asm += x.arpn_ctl_asm; t.arpn_w1k += x.arpn_w1k;
         const bool ok = pid[r] > 0 && WIFEXITED(st[r]) && WEXITSTATUS(st[r]) == 0 && x.done;
         up = up && ok;
         if (!ok) ex += " rank " + std::to_string(r) + (pid[r] <= 0 ? " not started" : WIFSIGNALED(st[r]) ? " killed by signal " +
@@ -585,10 +616,11 @@ int main() {
     check(t.ctl_par > 0 && t.ctl_par == (long long)kWs * ((long long)plan.size() - 1),
           "control: the read at the parity counter's value after launch k + 1 differs in every case (" +
           std::to_string(t.ctl_par) + " of " + std::to_string((long long)kWs * ((long long)plan.size() - 1)) + ")");
-    check(t.arpn > 0 && t.arpn_rc == 0 && t.arpn_bad == 0,
+    check(t.arpn > 0 && t.arpn_w1k > 0 && t.arpn_rc == 0 && t.arpn_bad == 0,
           "lever ARPN: the two-shot without its assemble + the reader (pcn_vec_rd_kernel): x = the fold (above) and out / xc / y = "
           "the stock mhc_post_collapse_rmsnorm over the fold byte for byte (" + std::to_string(t.arpn) + " rank launches; " +
-          std::to_string(t.arpn_bad) + " words differ, " + std::to_string(t.arpn_rc) + " refused)");
+          std::to_string(t.arpn_bad) + " words differ, " + std::to_string(t.arpn_rc) + " refused; tp8 loop W51c: " +
+          std::to_string(t.arpn_w1k) + " of them the _w1k op's reader at 33..64 rows vs the stock op in <= 32-row pieces)");
     check(t.arpn > 0 && t.arpn_ctl_par == t.arpn && t.arpn_ctl_asm == t.arpn,
           "lever ARPN controls: the reader at the other parity differs (" + std::to_string(t.arpn_ctl_par) + " of " +
           std::to_string(t.arpn) + "), out before the reader differs from the fold (" + std::to_string(t.arpn_ctl_asm) + ")");
