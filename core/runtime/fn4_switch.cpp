@@ -159,6 +159,9 @@ struct State {
     std::atomic<int> tband_capable{-1};      /* tp8 loop D39 (pp_tband): the leader took RADIANCE_PP_TAIL_BAND=1, -1 unregistered, 0 / 1 */
     std::atomic<int> segset_n{-1};           /* tp8 loop D33 (pp_seg_set): the follower's boundaries inside W(h, t), -1 unregistered */
     std::atomic<int64_t> shb[2];
+    std::atomic<int> frsp_nm{-1};             /* DRAFTER round 129, probe FRSP: -1 unregistered, else the thresholds' count */
+    std::atomic<int32_t> frsp_m[4];
+    std::atomic<int64_t> frsp[kFrspN];
     std::mutex mu;
     int  want[kSwitches];
     bool pend[kSwitches];
@@ -953,6 +956,26 @@ void note_short_blk(int64_t rows) {
     s.shb[1].fetch_add(rows, std::memory_order_relaxed);
 }
 
+void frsp_register(const int32_t* m, int n) {   /* DRAFTER round 129, probe FRSP */
+    State& s = st();
+    if (n < 0) n = 0;
+    if (n > 4) n = 4;
+    for (int k = 0; k < n; ++k) s.frsp_m[k].store(m[k], std::memory_order_relaxed);
+    s.frsp_nm.store(n, std::memory_order_release);
+}
+void note_frsp_add(const int64_t v[kFrspN]) {
+    State& s = st();
+    for (int k = 0; k < kFrspN; ++k)
+        if (v[k]) s.frsp[k].fetch_add(v[k], std::memory_order_relaxed);
+}
+int frsp_read(int32_t m[4], int64_t v[kFrspN]) {
+    State& s = st();
+    const int nm = s.frsp_nm.load(std::memory_order_acquire);
+    for (int k = 0; k < 4; ++k) m[k] = k < nm ? s.frsp_m[k].load(std::memory_order_relaxed) : 0;
+    for (int k = 0; k < kFrspN; ++k) v[k] = s.frsp[k].load(std::memory_order_relaxed);
+    return nm;
+}
+
 void note_draft_accept(int64_t head_drafted, int64_t head_accepted, int64_t lookup_drafted, int64_t lookup_accepted) {
     State& s = st();
     const int64_t v[4] = { head_drafted, head_accepted, lookup_drafted, lookup_accepted };
@@ -1020,7 +1043,9 @@ void note_lend_engine(int64_t state, int64_t lends, int64_t reclaims, int64_t le
 bool dspark_conf_value_ok(int v) {
     return v == 0 || v == 1 || v == 2 || v == 101 || (v >= 5 && v <= 95) || (v >= 105 && v <= 195) ||
            (v >= 300 && v <= 399) ||   /* lever VLV form 2 (DRAFTER round 117) */
-           (v >= 2000 && v <= 64399 && v % 1000 >= 300 && v % 1000 <= 399);   /* lever VLH: 1000 x N + V (dconf::split_ok) */
+           (v >= 2000 && v <= 64399 && v % 1000 >= 300 && v % 1000 <= 399) ||   /* lever VLH: 1000 x N + V (dconf::split_ok) */
+           (v >= 30000000 && v / 10000000 <= 64 && (v / 1000) % 100 >= 2 && (v / 1000) % 100 < v / 10000000 &&
+            v % 1000 >= 300 && v % 1000 <= 399);   /* lever VLH2: 10^7 x N2 + 10^5 x (V2 - 300) + 1000 x N1 + V1 (dconf::split_ok) */
 }
 
 void dspark_register(bool conf_capable, bool alt_capable, int conf_start, int alt_start) {
@@ -1778,7 +1803,9 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                               "adaptive window, at (v-100)/100, 101 = 0.5), 300..399 (a fixed budget of (v-300)/10 "
                               "verified drafts a drafting sequence, given to the cycle's positions with the highest "
                               "cumulative confidence), 1000 x N + V (N 2..64, V 300..399: the budget V at a cycle that "
-                              "decoded at least N sequences, the reference rule 1 below N under dspark_conf_rows) or 2 "
+                              "decoded at least N sequences, the reference rule 1 below N under dspark_conf_rows), "
+                              "10^7 x N2 + 10^5 x (V2 - 300) + 1000 x N1 + V1 (2 <= N1 < N2 <= 64, V1 / V2 300..399: "
+                              "the budget V2 from N2 decoded sequences, V1 from N1, the reference rule 1 below N1) or 2 "
                               "(observe: count, cut nothing)"
                             : "dspark_alt takes 1 (the shadow tree's branches, measured) or 0 (off)";
             return false;
@@ -2539,6 +2566,21 @@ std::string state_json() {
              ", \"in_force\": " + std::to_string(reported(s, kDraftShortBlk)) +
              ", \"passes\": " + std::to_string((long long)s.shb[0].load(std::memory_order_relaxed)) +
              ", \"rows\": " + std::to_string((long long)s.shb[1].load(std::memory_order_relaxed)) + "}";
+    /* DRAFTER round 129, probe FRSP: cumulative over the lanes; lost / out / alt one entry a threshold */
+    if (const int nm = s.frsp_nm.load(std::memory_order_acquire); nm > 0) {
+        const auto num = [&](int k) { return std::to_string((long long)s.frsp[k].load(std::memory_order_relaxed)); };
+        o += ", \"frs_probe\": {\"m\": [";
+        for (int k = 0; k < nm; ++k)
+            o += std::string(k ? ", " : "") + std::to_string((int)s.frsp_m[k].load(std::memory_order_relaxed));
+        o += "], \"rows\": " + num(0) + ", \"drafted\": " + num(1) + ", \"accepted\": " + num(2) + ", \"tokens\": " + num(3);
+        static const char* const kF[3] = { "lost", "out", "alt" };
+        for (int f = 0; f < 3; ++f) {
+            o += std::string(", \"") + kF[f] + "\": [";
+            for (int k = 0; k < nm; ++k) o += std::string(k ? ", " : "") + num(4 + 3 * k + f);
+            o += "]";
+        }
+        o += "}";
+    }
     o += "}";
     return o;
 }

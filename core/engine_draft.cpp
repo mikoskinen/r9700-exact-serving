@@ -1055,10 +1055,25 @@ void Engine::block_shape(int* block, int* steps) {
 
 /* tp8 loop D18: the short block's share of the query passes so far (only while one is served). */
 void Engine::short_block_line(const char* when) const {
+    {   /* DRAFTER track round 129, probe FRSP (sched/scheduler.h frsp_rank_): the lanes' sums */
+        int32_t m[4];
+        int64_t v[fn4::kFrspN];
+        if (const int nm = fn4::frsp_read(m, v); nm > 0) {
+            std::string t;
+            for (int k = 0; k < nm; ++k)
+                t += fmt("%sM %d: %lld lost (%.3f %% of tokens), %lld proposals outside, %lld alt", k ? "; " : "", (int)m[k],
+                         (long long)v[4 + 3 * k], v[3] ? 100.0 * (double)v[4 + 3 * k] / (double)v[3] : 0.0,
+                         (long long)v[5 + 3 * k], (long long)v[6 + 3 * k]);
+            RAD_INFO("speculation%s: probe FRSP: %lld drafted rows, %lld drafts, %lld accepted, %lld tokens; %s -- "
+                     "RADIANCE_DRAFT_FRS_PROBE", when, (long long)v[0], (long long)v[1], (long long)v[2], (long long)v[3],
+                     t.c_str());
+        }
+    }
     if (head_cut_)   /* DRAFTER track round 11, lever DHD */
         RAD_INFO("speculation%s: lever DHD: %lld query passes at '%s''s own block ran its head on the first D rows of each "
-                 "block (%lld head rows left out in all) -- RADIANCE_DRAFT_HEAD_CUT", when, (long long)head_cut_n_,
-                 drafter_name_.c_str(), (long long)head_cut_rows_);
+                 "block (%lld head rows left out in all), %lld budget cycles ran the whole block (lever VLH3) -- "
+                 "RADIANCE_DRAFT_HEAD_CUT", when, (long long)head_cut_n_, drafter_name_.c_str(), (long long)head_cut_rows_,
+                 (long long)head_cut_budget_);
     if (drafter_short_ <= 0) return;
     if (forced_q_n_ > 0 || short_blk_.load(std::memory_order_relaxed) > 0)   /* tp8 loop D23 */
         RAD_INFO("speculation%s: %lld query passes ran fn4 draft_short_blk's block (now %d; %lld rows, %.2f a pass) -- the "
@@ -1112,13 +1127,31 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
      * step issued ahead reads, so the first D proposals are the same tokens (each a row's own head row and the walk's
      * first D steps) and the verify is unchanged. Not at a short block (its own op set), not while the sampled walk
      * may run (draft_sample: that walk is declared at the whole block only), not before a depth is chosen. */
+    /* Lever VLH3 (DRAFTER round 128): not on a cycle that runs VLV form 2's budget (a 3xx value, or a load split's budget
+     * side): the budget picks among ALL the block's proposals by confidence (dconf::budget_counts over block_steps_
+     * positions) and its counts are capped by the configured depth (Scheduler::draft_cap: next_depth), not by the cycle's
+     * head depth -- cut to D, the budget would see only D positions a row (lq277 c16 v33c, budget 3.0 at 8 sequences,
+     * -3.8 % request cycle, ran the whole 5-row block: draft_adaptive 0 leaves no cut). The cycle's value is resolved as
+     * the confidence read below resolves it (the switches move only at a step release, after both reads). */
+    bool budget_cycle = false;
+    if (conf_buf_ || conf_dbg_) {
+        bool hi = false;
+        const int dec = (int)lsched().decoded_seqs();
+        const int cv = dconf::effective(std::max(0, fn4::get(fn4::kDsparkConf)), dec, &hi);
+        const int cap = fn4::get(fn4::kDsparkConfRows);
+        budget_cycle = cv > 0 && dconf::policy_of(cv).mode == 3 && (hi || !(cap > 0 && dec > cap));
+    }
     if (head_cut_ && fn4::get(fn4::kDraftHeadCut) == 1 && !tree_ && block == (int)drafter_.block &&
         fn4::get(fn4::kDraftSample) < 1) {
         const int d = lsched().block_head_cap();
         if (d > 0 && d < steps) {
-            ++head_cut_n_;
-            head_cut_rows_ += steps - d;
-            steps = d;
+            if (budget_cycle) {
+                ++head_cut_budget_;
+            } else {
+                ++head_cut_n_;
+                head_cut_rows_ += steps - d;
+                steps = d;
+            }
         }
     }
     block_steps_ = steps;

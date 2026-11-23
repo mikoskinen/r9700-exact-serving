@@ -216,9 +216,9 @@ void rf(void* inst, int64_t M, int64_t K, int wbf, int mode, int64_t base) {
 
 void rf_refusals(void* inst) {
     const int64_t K = 256;
-    std::vector<uint16_t> x((size_t)(49 * K), 0), wb((size_t)(385 * K), 0);
-    std::vector<float> bias(385, 0.0f), lg((size_t)(49 * 385), 0.0f), w((size_t)(49 * TK), 0.0f);
-    std::vector<int32_t> ids((size_t)(49 * TK)), so((size_t)(49 * TK)), off(NL + 1), cnt(NL);
+    std::vector<uint16_t> x((size_t)(65 * K), 0), wb((size_t)(385 * K), 0);
+    std::vector<float> bias(385, 0.0f), lg((size_t)(65 * 385), 0.0f), w((size_t)(65 * TK), 0.0f);
+    std::vector<int32_t> ids((size_t)(65 * TK)), so((size_t)(65 * TK)), off(NL + 1), cnt(NL);
     auto run = [&](int64_t M, int64_t ne, const char* score, void* in) {
         std::vector<RadParam> p = { pint("M", M), pint("K", K), pint("n_expert", ne), pint("n_local", NL), pint("top_k", TK),
                                     pint("norm", 1), pf64("route_scale", 1.5), pstr("score", score), pstr("dtype", "bf16") };
@@ -230,7 +230,9 @@ void rf_refusals(void* inst) {
         RadArgs a = mkargs(t, p, in);
         return r4d_rad_router_gemm_scored_scatter(&a, nullptr);
     };
-    check(run(49, NE, "sqrtsoftplus", inst) != RAD_OK, "FUSE-R form 2 refuses M 49 (past the decode band)");
+    /* M 65: past the launch's kRgsMaxRows 64 (lever RGP, DRAFTER round 17, took it from 48; the core declares the fused launch
+     * to 48 rows unless RADIANCE_RGS_ROWS=64) -- the old M 49 check is served since RGP (tp8 loop DECODE round 76) */
+    check(run(65, NE, "sqrtsoftplus", inst) != RAD_OK, "FUSE-R form 2 refuses M 65 (past kRgsMaxRows 64)");
     check(run(8, 385, "sqrtsoftplus", inst) != RAD_OK, "FUSE-R form 2 refuses 385 experts");
     check(run(8, NE, "sigmoid", inst) != RAD_OK, "FUSE-R form 2 refuses a score other than sqrtsoftplus");
     check(run(8, NE, "sqrtsoftplus", nullptr) != RAD_OK, "FUSE-R form 2 refuses a launch without its instance");

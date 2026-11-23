@@ -644,6 +644,51 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                      "planned after the commit", hybrid_match_);
         hybrid_lookup_ = hybrid_head_ = hybrid_unahead_ = 0;
         acc_head_d_ = acc_head_a_ = acc_look_d_ = acc_look_a_ = 0;
+        /* DRAFTER track round 129, probe FRSP (scheduler.h frsp_rank_): the ranking file once, the thresholds */
+        frsp_rank_.clear();
+        frsp_nm_ = 0;
+        if (const char* e = std::getenv("RADIANCE_DRAFT_FRS_PROBE"); e && *e && draft_head_) {
+            std::string spec(e), path = spec;
+            const size_t colon = spec.rfind(':');
+            if (colon != std::string::npos) {
+                path = spec.substr(0, colon);
+                const char* q = spec.c_str() + colon + 1;
+                for (char* end = nullptr; frsp_nm_ < 4 && *q; q = end) {
+                    const long v = std::strtol(q, &end, 10);
+                    if (end == q || v < 1 || v > INT32_MAX) { frsp_nm_ = 0; break; }
+                    frsp_m_[frsp_nm_++] = (int32_t)v;
+                    if (*end == ',') ++end;
+                }
+            } else {
+                const int32_t dm[3] = { 8080, 12288, 16160 };
+                for (int32_t m : dm) frsp_m_[frsp_nm_++] = m;
+            }
+            const int64_t nv = prog.meta.n_vocab;
+            if (FILE* fp = frsp_nm_ > 0 && nv > 0 ? std::fopen(path.c_str(), "rb") : nullptr) {
+                frsp_rank_.resize((size_t)nv);
+                const size_t got = std::fread(frsp_rank_.data(), sizeof(int32_t), (size_t)nv, fp);
+                char extra;
+                const bool tail = std::fread(&extra, 1, 1, fp) == 1;
+                std::fclose(fp);
+                if (got != (size_t)nv || tail) frsp_rank_.clear();
+            }
+            if (frsp_rank_.empty()) {
+                RAD_WARN("RADIANCE_DRAFT_FRS_PROBE=%s: not FILE[:M1,M2,M3,M4] with FILE = %lld i32 values; off", e,
+                         (long long)nv);
+                frsp_nm_ = 0;
+            } else {
+                int64_t kept[4] = {};
+                for (int32_t v : frsp_rank_)
+                    for (int k = 0; k < frsp_nm_; ++k) kept[k] += v < frsp_m_[k];
+                static std::atomic<int> said{0};
+                if (said.fetch_add(1, std::memory_order_relaxed) == 0)
+                    RAD_INFO("probe FRSP (RADIANCE_DRAFT_FRS_PROBE): accepted head drafts outside each shard's top M of %s, M "
+                             "%d / %d / %d / %d (tokens kept %lld / %lld / %lld / %lld of %lld; 0 = no such M) -- log only, "
+                             "fn4 \"frs_probe\"", path.c_str(), frsp_m_[0], frsp_m_[1], frsp_m_[2], frsp_m_[3],
+                             (long long)kept[0], (long long)kept[1], (long long)kept[2], (long long)kept[3], (long long)nv);
+                fn4::frsp_register(frsp_m_, frsp_nm_);
+            }
+        }
     }
     RAD_TRY(draft_.configure(dp));
     /* fn4 (runtime/fn4_switch.h): /admin/fn4 reports this scheduler's window and refuses an
@@ -5180,6 +5225,32 @@ int Scheduler::commit(StepResult& res) {
                 draft_.observe(e.n_spec, a);
                 if (e.ngram) { acc_look_d_ += e.n_spec; acc_look_a_ += a; }
                 else         { acc_head_d_ += e.n_spec; acc_head_a_ += a; }
+                if (!e.ngram && frsp_nm_ > 0) {   /* DRAFTER track round 129, probe FRSP (scheduler.h frsp_rank_) */
+                    const int32_t* pth = res.path ? res.path + (size_t)i * RAD_SCHED_MAX_SPEC : nullptr;
+                    const auto place = [&](int32_t t) {
+                        return t >= 0 && (size_t)t < frsp_rank_.size() ? frsp_rank_[(size_t)t] : INT32_MAX;
+                    };
+                    const auto drafted = [&](int32_t j) {   /* the j-th checked proposal, as emit reads it */
+                        const int32_t d = pth ? pth[j] - 1 : j;
+                        return place(d >= 0 && d < e.n_spec ? s.draft[d] : s.draft[j]);
+                    };
+                    int64_t v[fn4::kFrspN] = {};
+                    v[0] = 1; v[1] = e.n_spec; v[2] = a; v[3] = 1 + a;
+                    const int32_t chk = std::min<int32_t>(a + 1, e.n_spec);
+                    for (int k = 0; k < frsp_nm_; ++k) {
+                        const int32_t m = frsp_m_[k];
+                        int32_t jstar = -1;
+                        for (int32_t j = 0; j < chk; ++j) {
+                            if (drafted(j) < m) continue;
+                            ++v[5 + 3 * k];
+                            if (j < a && jstar < 0) jstar = j;
+                        }
+                        if (jstar >= 0) v[4 + 3 * k] = a - jstar;
+                        else if (!pth && a < e.n_spec && res.token && drafted(a) >= m && place(res.token[i]) < m)
+                            v[6 + 3 * k] = 1;
+                    }
+                    fn4::note_frsp_add(v);
+                }
                 /* And this sequence's own estimate under the adaptive window, only when the head
                  * drafted: a prompt-lookup proposal is accepted on different text by a different
                  * rule. A move takes effect at the next draft; this step's drafter already ran. */

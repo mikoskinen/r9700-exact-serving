@@ -362,4 +362,46 @@ TEST(load_split_values_and_counts) {
     CHECK_EQ(after(j, "split_hi"), std::string("1"));
 }
 
+/* Lever VLH2 (DRAFTER round 128): the two-tier value 10^7 x N2 + 10^5 x (V2 - 300) + 1000 x N1 + V1 -- V2 from N2 decoded
+ * sequences, V1 from N1 to N2 - 1, the reference gate 1 below N1; the one-tier forms keep their meaning. */
+TEST(load_split_two_tiers) {
+    CHECK(dconf::split_ok(122006330));    /* 2.0 from 12, 3.0 from 6 */
+    CHECK(dconf::split_ok(30002300));     /* N2 3, V2 300, N1 2, V1 300 */
+    CHECK(dconf::split_ok(649963399));    /* the largest: N2 64, V2 399, N1 63, V1 399 */
+    CHECK(!dconf::split_ok(122012330));   /* N1 = N2 */
+    CHECK(!dconf::split_ok(122013330));   /* N1 > N2 */
+    CHECK(!dconf::split_ok(122001330));   /* N1 1 */
+    CHECK(!dconf::split_ok(122006400));   /* V1 outside 300..399 */
+    CHECK(!dconf::split_ok(122006299));
+    CHECK(!dconf::split_ok(652006330));   /* N2 65 */
+    CHECK(!dconf::split_ok(20002300));    /* N2 2 leaves no N1 */
+    CHECK(!dconf::split_ok(10000000));
+    bool hi = false;
+    CHECK_EQ(dconf::effective(122006330, 16, &hi), 320);
+    CHECK(hi);
+    CHECK_EQ(dconf::effective(122006330, 12, &hi), 320);
+    CHECK(hi);
+    CHECK_EQ(dconf::effective(122006330, 11, &hi), 330);
+    CHECK(hi);
+    CHECK_EQ(dconf::effective(122006330, 8, &hi), 330);
+    CHECK(hi);
+    CHECK_EQ(dconf::effective(122006330, 6, &hi), 330);
+    CHECK(hi);
+    CHECK_EQ(dconf::effective(122006330, 5, &hi), 1);
+    CHECK(!hi);
+    CHECK_EQ(dconf::effective(122006330, 1, &hi), 1);
+    CHECK(!hi);
+    CHECK_EQ(dconf::effective(122006330, 0, &hi), 1);
+    CHECK(!hi);
+    CHECK_EQ(dconf::policy_of(dconf::effective(649963399, 64, nullptr)).budget10, 99);
+    CHECK_EQ(dconf::policy_of(dconf::effective(649963399, 63, nullptr)).budget10, 99);
+    CHECK_EQ(dconf::policy_of(dconf::effective(30002300, 2, nullptr)).budget10, 0);
+    CHECK_EQ(dconf::policy_of(dconf::effective(122006330, 9, nullptr)).mode, 3);
+    CHECK_EQ(dconf::policy_of(122006330).mode, 0);   /* never read raw: the engine resolves it first */
+    /* the one-tier VLH values keep their meaning */
+    CHECK_EQ(dconf::effective(12320, 11, &hi), 1);
+    CHECK_EQ(dconf::effective(6330, 8, &hi), 330);
+    CHECK(hi);
+}
+
 RAD_TEST_MAIN()

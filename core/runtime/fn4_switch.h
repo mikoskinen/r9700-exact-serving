@@ -884,7 +884,9 @@
  *                   1000 x N + V (N 2..64, V 300..399) splits by load -- at a cycle whose step decoded at least N
  *                   sequences the budget V acts (dspark_conf_rows is not consulted), below N the reference rule 1
  *                   under dspark_conf_rows; /stats draft_conf.conf split_cycles / split_hi count the cycles and the
- *                   budget side. Exact: it changes how
+ *                   budget side. Lever VLH2 (DRAFTER round 128): 10^7 x N2 + 10^5 x (V2 - 300) + 1000 x N1 + V1
+ *                   (2 <= N1 < N2 <= 64, V1 / V2 300..399) = two tiers -- V2 from N2 decoded sequences, V1 from N1 to
+ *                   N2 - 1, the reference rule 1 below N1 (122006330: 2.0 from 12, 3.0 from 6). Exact: it changes how
  *                   many drafts a verify carries, never a proposal or an emitted token. Nonzero is refused
  *                   where no confidence plane is declared.
  *   dspark_alt      engine (ds41-acc, lever T1): 1 the drafter's alternative branches (rad_drafter_alternatives;
@@ -1223,6 +1225,14 @@ int  engdd_stats(int64_t out[7]);
 /* The scheduler, after every step: drafts verified and accepted, the head's and prompt lookup's apart (GET
  * "accept"; under draft_depth0 2 every head draft is a probe's). */
 void note_draft_accept(int64_t head_drafted, int64_t head_accepted, int64_t lookup_drafted, int64_t lookup_accepted);
+/* DRAFTER track round 129, probe FRSP (scheduler.h frsp_rank_; start env RADIANCE_DRAFT_FRS_PROBE): the thresholds once
+ * (GET "frs_probe" only once registered), then each lane's additions a committed row: [rows, drafted, accepted, tokens,
+ * then per threshold k: lost, out, alt at 4 + 3 k]. Log only. */
+constexpr int kFrspN = 16;
+void frsp_register(const int32_t* m, int n);
+void note_frsp_add(const int64_t v[kFrspN]);
+/* The thresholds and the sums so far; returns their count (-1: not registered). */
+int  frsp_read(int32_t m[4], int64_t v[kFrspN]);
 /* The depth-0 context skip (draft_ctxskip). The engine, at bring-up: whether it set the skip up (draft_ctxskip=1 is
  * refused otherwise; GET "ctxskip" only once registered). */
 void ctxskip_register(bool capable);
