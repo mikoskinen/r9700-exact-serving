@@ -11,6 +11,8 @@
  *           for the trunk's norms (n 5120) it must differ somewhere over the cells (else the PIECES check could not see a width
  *           change); for the window key (n 512) only the 256-thread fold (M > 72) is another order (1024 / 512 threads: one order, the
  *           columns past 512 add zeros), so it is required over the full set and printed in quick.
+ *   PCV     lever PCV (DRAFTER round 132): ds41_mix_wv thousands 1 (pcn_vec_kernel) vs the stock kernel, the three pcn ops at
+ *           THR 1024 / 512 / 256, byte for byte, the launch counter, an unaligned operand left to the stock kernel.
  * Inputs: three kinds (typical rows; magnitudes 2^-60 .. 2^60 a row; specials: zeros, subnormals, +-inf and NaN payloads in
  * a few rows), f32 and bf16 norm weights; the window key at its serving geometry (n 512, gptj rot 64 at off 448, fp8 e4m3 /
  * ue8m0 in blocks of 32, block_size 16) with a bf16 and an fp8 (lever KVWIN) cache, slots unmapped / past the cache,
@@ -35,6 +37,10 @@ extern "C" int r4d_rad_mhc_collapse_rmsnorm(const RadArgs*, RadStream);
 extern "C" int r4d_rad_mhc_collapse_rmsnorm_w1k(const RadArgs*, RadStream);
 extern "C" int r4d_rad_rmsnorm_rope_roundtrip_kv_store(const RadArgs*, RadStream);
 extern "C" int r4d_rad_rmsnorm_rope_roundtrip_kv_store_w1k(const RadArgs*, RadStream);
+extern "C" int r4d_rad_mhc_post_collapse_rmsnorm_l256(const RadArgs*, RadStream);
+extern "C" int rad_mx_stats(long long* out, int n);
+void r4d_mix_wv_set(int v);
+int r4d_mix_wv_get();
 
 namespace {
 
@@ -123,7 +129,7 @@ struct In {
     std::vector<float> post, comb, pre, wf;
     std::vector<uint16_t> wb;
 };
-In make_inputs(int kind) {
+In make_inputs(int kind, int64_t kMR = ::kMR) {   /* lever PCV: its own row count (136) */
     In in;
     in.xin.resize((size_t)(kMR * kN));
     in.h.resize((size_t)(kMR * kW));
@@ -162,7 +168,7 @@ In make_inputs(int kind) {
 }
 struct Out {
     std::vector<uint16_t> o, xc, y;
-    void reset() {
+    void reset(int64_t kMR = ::kMR) {
         o.assign((size_t)(kMR * kW), 0xA5A5);
         xc.assign((size_t)(kMR * kN), 0xA5A5);
         y.assign((size_t)(kMR * kN), 0xA5A5);
@@ -232,6 +238,93 @@ void trunk_set(int kind, bool wbf, const std::vector<int64_t>& Ms) {
                         wbf ? "bf16" : "f32", (long long)M, c);
         }
     }
+}
+
+/* ---- lever PCV (DRAFTER round 132): libr4d fn4 ds41_mix_wv thousands 1 = mhc_post_collapse_rmsnorm (stock / _w1k / _l256) in
+ * pcn_vec_kernel (16-byte words, xc staged in LDS for the stock's own norm partition at the same THR). Each op at 1000 / 1600
+ * must give the bytes it gives at 0 / 600 (out / xc / y, nothing past row M), at THR 1024 (M <= 32 or _w1k), 512 (33 .. 120)
+ * and 256 (M > 120: WPT 4); the PCV counter (rad_mx_stats out[3]) moves by one a launch exactly where it is taken; a row
+ * operand off 16-byte alignment (x shifted by one element) is left to the stock kernel (counter unmoved, same bytes). */
+constexpr int64_t kMRP = 136;
+long long g_pcv_nan = 0;
+long long pcv_count() {
+    long long st[4] = { 0, 0, 0, 0 };
+    return rad_mx_stats(st, 4) >= 4 ? st[3] : -1;
+}
+void pcv_set(int kind, bool wbf, const std::vector<int64_t>& Ms) {
+    const In in = make_inputs(kind, kMRP);
+    const char* kn = kind == 0 ? "typical" : kind == 1 ? "2^-60..2^60 a row" : "specials";
+    const OpFn ops[3] = { r4d_rad_mhc_post_collapse_rmsnorm, r4d_rad_mhc_post_collapse_rmsnorm_w1k, r4d_rad_mhc_post_collapse_rmsnorm_l256 };
+    const char* on[3] = { "stock", "_w1k", "_l256" };
+    for (int64_t M : Ms)
+        for (int f = 0; f < 3; ++f) {
+            Out A, B;
+            A.reset(kMRP); B.reset(kMRP);
+            r4d_mix_wv_set(600);
+            const long long c0 = pcv_count();
+            const int r1 = pcn(ops[f], in, 0, M, wbf, A);
+            const long long c1 = pcv_count();
+            r4d_mix_wv_set(1600);
+            const int r2 = pcn(ops[f], in, 0, M, wbf, B);
+            const long long c2 = pcv_count();
+            r4d_mix_wv_set(0);
+            /* a word where both forms hold a NaN is counted apart (nan): its payload is which NaN operand an add keeps where two
+             * meet, the compiler's operand order -- the stock kernel's own instances differ there (CTRL-NAN below) */
+            long long dO = 0, nO = 0, dX = 0, nX = 0, dY = 0, nY = 0;
+            auto cmp = [](const std::vector<uint16_t>& a, const std::vector<uint16_t>& b, long long& d, long long& nn) {
+                for (size_t i = 0; i < a.size(); ++i)
+                    if (a[i] != b[i]) ((a[i] & 0x7fff) > 0x7f80 && (b[i] & 0x7fff) > 0x7f80 ? nn : d) += 1;
+            };
+            cmp(A.o, B.o, dO, nO); cmp(A.xc, B.xc, dX, nX); cmp(A.y, B.y, dY, nY);
+            g_pcv_nan += nO + nX + nY;
+            const bool tail = M >= kMRP || (B.y[(size_t)(M * kN)] == 0xA5A5 && B.xc[(size_t)(M * kN)] == 0xA5A5 && B.o[(size_t)(M * kW)] == 0xA5A5);
+            check(r1 == RAD_OK && r2 == RAD_OK && dO + dX + dY == 0 && tail && c1 == c0 && c2 == c1 + 1,
+                  fmt("PCV pcn %s %s, w %s, M %lld: ds41_mix_wv 1600 (pcn_vec_kernel) = 600 (the stock kernel), out / xc / y", on[f], kn,
+                      wbf ? "bf16" : "f32", (long long)M),
+                  fmt("rc %d %d; differing out %lld xc %lld y %lld (NaN payload only: %lld %lld %lld); PCV launches %lld -> %lld -> %lld%s",
+                      r1, r2, dO, dX, dY, nO, nX, nY, c0, c1, c2, tail ? "" : "; wrote past row M"));
+        }
+}
+void pcv_unaligned() {
+    const In in = make_inputs(0, kMRP);
+    const int64_t M = 16;
+    /* xin shifted by one bf16 (2 bytes): every row operand stays contiguous, xin is off 16-byte alignment */
+    std::vector<uint16_t> xs(in.xin.size() + 8);
+    std::memcpy(xs.data() + 1, in.xin.data(), in.xin.size() * 2);
+    In in2 = in;
+    Out A, B;
+    A.reset(kMRP); B.reset(kMRP);
+    auto run = [&](Out& r) {
+        std::vector<RadTensor> t = { tens(xs.data() + 1, RAD_BF16, { M, kN }), tens(in.h.data(), RAD_BF16, { M, kW }),
+                                     tens(in.post.data(), RAD_F32, { M, kHc }), tens(in.comb.data(), RAD_F32, { M, kHc * kHc }),
+                                     tens(r.o.data(), RAD_BF16, { M, kW }), tens(in.pre.data(), RAD_F32, { M, kHc }),
+                                     tens(r.xc.data(), RAD_BF16, { M, kN }), tens(in.wf.data(), RAD_F32, { kN }),
+                                     tens(r.y.data(), RAD_BF16, { M, kN }) };
+        std::vector<RadParam> p = { pint("M", M), pint("n", kN), pint("hc", kHc), pf64("eps", 1e-6), pstr("dtype", "bf16") };
+        RadArgs a = args(t, p);
+        return r4d_rad_mhc_post_collapse_rmsnorm(&a, nullptr);
+    };
+    r4d_mix_wv_set(0);
+    const int r1 = run(A);
+    const long long c0 = pcv_count();
+    r4d_mix_wv_set(1000);
+    const int r2 = run(B);
+    const long long c1 = pcv_count();
+    r4d_mix_wv_set(0);
+    const long long d = ndiff(A.o, B.o, 0, A.o.size()) + ndiff(A.xc, B.xc, 0, A.xc.size()) + ndiff(A.y, B.y, 0, A.y.size());
+    check(r1 == RAD_OK && r2 == RAD_OK && d == 0 && c1 == c0,
+          "PCV unaligned: xin off 16 bytes at ds41_mix_wv 1000 -> the stock kernel (counter unmoved), the same bytes",
+          fmt("rc %d %d; %lld differ; PCV launches %lld -> %lld", r1, r2, d, c0, c1));
+    r4d_mix_wv_set(1000);
+    check(r4d_mix_wv_get() == 1000, "ds41_mix_wv: 1000 (lever PCV) reads back 1000");
+    r4d_mix_wv_set(1600);
+    check(r4d_mix_wv_get() == 1600, "ds41_mix_wv: 1600 (PCV + MXS) reads back 1600");
+    r4d_mix_wv_set(2000);
+    check(r4d_mix_wv_get() == 0, "ds41_mix_wv: an unknown value (2000) reads back 0");
+    r4d_mix_wv_set(1700);
+    check(r4d_mix_wv_get() == 0, "ds41_mix_wv: an unknown value (1700) reads back 0");
+    r4d_mix_wv_set(0);
+    (void)in2;
 }
 
 /* ---- rmsnorm_rope_roundtrip_kv_store at the window key's geometry */
@@ -326,6 +419,27 @@ int main(int argc, char** argv) {
     kv_set(1, false, true, quick ? few : all);
     kv_set(2, true, true, few);
     if (!quick) kv_set(0, true, false, few);
+    {   /* lever PCV (DRAFTER round 132) */
+        const std::vector<int64_t> pa = { 1, 3, 32, 33, 48, 64, 65, 130 }, pf = { 1, 33, 130 };
+        pcv_set(0, false, quick ? pf : pa);
+        pcv_set(1, false, quick ? pf : pa);
+        pcv_set(2, false, quick ? pf : pa);
+        pcv_set(0, true, pf);
+        pcv_unaligned();
+        {   /* CTRL-NAN: the STOCK kernel at THR 256 (the op at M 130) vs THR 1024 (_w1k) over the same specials rows */
+            const In in = make_inputs(2, kMRP);
+            Out A, B;
+            A.reset(kMRP); B.reset(kMRP);
+            r4d_mix_wv_set(0);
+            const int r1 = pcn(r4d_rad_mhc_post_collapse_rmsnorm, in, 0, 130, false, A);
+            const int r2 = pcn(r4d_rad_mhc_post_collapse_rmsnorm_w1k, in, 0, 130, false, B);
+            long long nn = 0, other = 0;
+            for (size_t i = 0; i < (size_t)(130 * kW); ++i)
+                if (A.o[i] != B.o[i]) ((A.o[i] & 0x7fff) > 0x7f80 && (B.o[i] & 0x7fff) > 0x7f80 ? nn : other) += 1;
+            std::printf("info CTRL-NAN stock kernel THR 256 vs THR 1024 (_w1k), specials, M 130, out: %lld NaN-payload-only word(s) differ, "
+                        "%lld other (rc %d %d); PCV NaN-payload-only words over all cells: %lld\n", nn, other, r1, r2, g_pcv_nan);
+        }
+    }
     check(g_ctrl_pcn > 0, "CTRL pcn: the served op in one launch above 32 rows differs from the pieces somewhere",
           fmt("%lld value(s)", g_ctrl_pcn));
     check(g_ctrl_cn > 0, "CTRL cn: the served op in one launch above 32 rows differs from the pieces somewhere",
