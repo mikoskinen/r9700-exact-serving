@@ -7595,7 +7595,9 @@ TEST(w42_vlv_form2_budget_gate_on_the_pipeline_keeps_one_process_tokens) {
     struct Arm { const char* name; const char* cut; int lanes; bool best; };
     for (const Arm a : { Arm{ "one process", "", 0, false }, Arm{ "2 lanes, wrap-around", "1,3", 2, false },
                          Arm{ "BEST's shape 4 lanes BG 2", "1,3", 4, true } }) {
-        for (const int v : { 310, 305, 320 }) {
+        for (const int v : { 310, 305, 320, 2320 }) {   /* 2320: lever VLH's load split (DRAFTER round 126), 2.0 from 2 sequences */
+            const bool split = v >= 1000;
+            const int bv = split ? v % 1000 : v;
             std::vector<std::string> env = { "RADIANCE_DEBUG_DRAFT_CONF=1", "RADIANCE_FN4_DSPARK_CONF=" + std::to_string(v) };
             if (a.lanes > 0) env = cat(env, kSplitEnv);
             if (a.best) env = cat(env, kBest);
@@ -7618,23 +7620,34 @@ TEST(w42_vlv_form2_budget_gate_on_the_pipeline_keeps_one_process_tokens) {
                 drafted += got[i].drafted;
                 accepted += got[i].accepted;
             }
-            long long cuts = -1, cut_drafts = -1, jv = 0, js = 0;
+            long long cuts = -1, cut_drafts = -1, jv = 0, js = 0, s_cyc = -1, s_hi = -1;
             if (st.is_object() && st.contains("draft_conf") && st["draft_conf"].contains("conf")) {
                 const json& c = st["draft_conf"]["conf"];
                 cuts = c.value("cuts", -1LL);
                 cut_drafts = c.value("cut_drafts", -1LL);
+                s_cyc = c.value("split_cycles", -1LL);
+                s_hi = c.value("split_hi", -1LL);
                 if (c.contains("joint"))
                     for (const auto& pos : c["joint"])
                         for (const auto& b : pos) { jv += b[0].get<long long>(); js += b[2].get<long long>(); }
             }
             const double mean = cuts > 0 ? (double)cut_drafts / (double)cuts : -1.0;
             fprintf(stderr, "    %-26s dspark_conf %d: %d of %zu requests differ from the plain run; %lld drafted, %lld accepted; gate cuts "
-                            "%lld (%lld drafts verified), %.3f a cut row (budget %.1f); joint verified %lld, not verified %lld\n",
-                    a.name, v, differ, plain.size(), drafted, accepted, cuts, cut_drafts, mean, (v - 300) / 10.0, jv, js);
+                            "%lld (%lld drafts verified), %.3f a cut row (budget %.1f); joint verified %lld, not verified %lld; "
+                            "split cycles %lld, budget side %lld\n",
+                    a.name, v, differ, plain.size(), drafted, accepted, cuts, cut_drafts, mean, (bv - 300) / 10.0, jv, js,
+                    s_cyc, s_hi);
             CHECK_EQ(differ, 0);
             CHECK(drafted > 0);
             CHECK(cuts > 0);
-            CHECK(mean >= 0.0 && mean <= (v - 300) / 10.0 + 1e-9);
+            if (split) {   /* the gate side (one sequence) may verify up to the depth: the mean is not bounded by the budget */
+                CHECK(s_cyc > 0);
+                CHECK(s_hi > 0);
+                CHECK(s_hi <= s_cyc);
+            } else {
+                CHECK(mean >= 0.0 && mean <= (bv - 300) / 10.0 + 1e-9);
+                CHECK_EQ(s_cyc, 0LL);
+            }
             CHECK(jv + js > 0);
             CHECK(llog.find("dspark_conf") != std::string::npos);
             if (differ) fprintf(stderr, "    leader:\n%s\n", tail(llog, 30).c_str());
