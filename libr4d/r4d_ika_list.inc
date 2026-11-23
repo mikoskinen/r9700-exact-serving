@@ -92,11 +92,13 @@
     "mix_finish_kernel",
     "mix_fused_kernel",
     "mix_split_kernel",
+    "mix_split_lds_kernel",
     "mul_weight_f32_kernel",
     "mul_wf32_kernel",
     "norm_rope_rt_kernel",
     "pcn_mix_k1_kernel",
     "pcn_mix_k2_kernel",
+    "pcn_vec_kernel",
     "pcn_words_kernel",
     "post_collapse_norm_kernel",
     "post_collapse_norm_q8_kernel",   /* lever A8D fold (c), DRAFTER round 95: post_collapse_norm_kernel's entry (R4D_IKA_ENTRY first) */
