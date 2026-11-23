@@ -855,8 +855,9 @@ static void route(const Plugin& pl, const char* tlist) {
     auto wkpf_ts = (void (*)(int))dlsym(pl.h, "r4d_gg_wkpf_ts");
     auto wkpf_follow = (void (*)(int))dlsym(pl.h, "r4d_gg_wkpf_follow");
     struct Op { const char* name; int kind; int64_t N, N2, K; const char* types; bool a2; };   /* kind 0 gemm, 1 logits, 2 pair, 3 fold a, 4 fold e */
+    /* DRAFTER round 134 (lever QNF): fold a on q8_0 too (the DSpark drafter's DLW q_b at the trunk's TP4 shape) */
     const Op ops[] = {
-        { "attn_q_b(fold a)", 3, 8192, 0, 1280, "q5_K,q6_K", false },  { "attn_q_b", 0, 8192, 0, 1280, "q5_K,q6_K", false },
+        { "attn_q_b(fold a)", 3, 8192, 0, 1280, "q5_K,q6_K,q8_0", false },  { "attn_q_b", 0, 8192, 0, 1280, "q5_K,q6_K", false },
         { "q_a+attn_kv(pair)", 2, 1280, 512, 5120, "q5_K,q6_K", false }, { "attn_output_a g0+g1(pair a2)", 2, 1024, 1024, 4096, "q5_K,q6_K", true },
         { "attn_output_b", 0, 5120, 0, 2048, "q5_K,q6_K", false },     { "shexp_gate_up", 0, 1536, 0, 5120, "q6_K,q8_0", false },
         { "shexp_gate_up_w512", 0, 1024, 0, 5120, "q6_K,q8_0", false }, { "shexp_down(fold e)", 4, 5120, 0, 768, "q6_K,q8_0", false },
@@ -1232,11 +1233,14 @@ static void q6il(const Plugin& pl, const char* tlist) {
         /* round 45: R4D_Q6IL_PIN applies to the byte check too (both arms under the pinned code: a pin the IL instances do not serve
          * shows as rc bad, not as a fast empty call in the chain) */
         const int pinc = [] { const char* e = std::getenv("R4D_Q6IL_PIN"); return e ? std::atoi(e) : 0; }();
+        /* DRAFTER round 134 (lever QNF): R4D_Q6IL_XMODE=X also runs the IL call under ds41_wmk X and compares it with the mode's own IL
+         * bytes (y and h) -- e.g. 19 (fold a one launch) vs 14 (its two launches at 17..48 rows) */
+        const int xmode = [] { const char* e = std::getenv("R4D_Q6IL_XMODE"); return e ? std::atoi(e) : 0; }();
         for (int64_t mode : modes) {
             set_dec(h);
             h.sw("ds41_wmk", (int)mode);
             if (pinc) h.wk_pin(pinc);
-            long long cmp = 0, diff = 0, rc_bad = 0, ndecl = 0;
+            long long cmp = 0, diff = 0, rc_bad = 0, ndecl = 0, xcmp = 0, xdiff = 0;
             std::string fails;
             for (int64_t M : Ms) {
                 if (M > RB) continue;
@@ -1250,9 +1254,18 @@ static void q6il(const Plugin& pl, const char* tlist) {
                 if (rn_ != RAD_OK || ri != RAD_OK) { ++rc_bad; if (fails.size() < 300) fails += fmt(" M=%lld rc %d/%d;", (long long)M, rn_, ri); continue; }
                 ++cmp;
                 if (on != oi) { ++diff; if (fails.size() < 300) fails += fmt(" M=%lld differ;", (long long)M); }
+                if (xmode > 0) {
+                    std::vector<uint8_t> ox;
+                    h.sw("ds41_wmk", xmode);
+                    const int rx = call(true, M, ox);
+                    h.sw("ds41_wmk", (int)mode);
+                    ++xcmp;
+                    if (rx != RAD_OK || ox != oi) { ++xdiff; if (fails.size() < 300) fails += fmt(" M=%lld IL mode %d differs;", (long long)M, xmode); }
+                }
             }
             if (pinc) h.wk_pin(0);
-            const bool kb = rt_bad || rc_bad || diff || ndecl;
+            if (xmode > 0) std::printf("Q6ILX %s %s mode %lld vs mode %d (IL, y + h): %lld calls compared, %lld differ\n", nan_, op.name, (long long)mode, xmode, xcmp, xdiff);
+            const bool kb = rt_bad || rc_bad || diff || ndecl || xdiff;
             ++keys;
             if (kb) { ++bad_keys; ++g_fail; }
             std::printf("Q6IL %s %s %lldx%lld%s mode %lld | pack inverse %s | calls compared %lld, IL != native %lld, rc bad %lld, WMK declines on IL %lld -> %s%s\n",

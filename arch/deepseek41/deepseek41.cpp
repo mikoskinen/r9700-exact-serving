@@ -2504,6 +2504,23 @@ static int a8d_env() {
     return !std::strcmp(q, "1") ? 1 : !std::strcmp(q, "0") ? 0 : -1;
 }
 static std::atomic<long long> g_a8d_passes{0};   /* the first-pass line */
+/* Lever QNF (DRAFTER track round 134; Layer::q_bf on the drafter's stages): RADIANCE_DS41_DSPARK_QNF=1 declares the stages' q_an + q_b as
+ * the trunk's K1 fold a (rmsnorm_gemm_nt_ggml over the DLW's q8_0 q_b, beside the pair) and the query pass issues it in their place:
+ * one launch where libr4d's fold takes the call (ds41_wmk 19: FPP's prologue in G1 at 3..32 rows -- the q8_0 IL G2 code declines a
+ * PRO 1 fold; 33..48 rows its two launches inside the op), the same bytes as the pair (rule A: --wmkroute q8_0 fold == its two
+ * launches, M 1..130; --q6ilcheck R4D_IL_TYPE=q8_0 IL == native; pfx order 4 == v). Issued only at <= 16 rows: on the engine's AQL
+ * tape (xeon r134c, pfx v vs 4, stages 1-2, IKA, Q8IL, us a play) 8 rows 228.5 / 231.0 -> 227.2 / 229.6, but 20 rows 243.3 / 245.8 ->
+ * 245.5 / 247.7 and 32 rows 244.1 / 246.4 -> 245.6 / 247.9 (the FPP prologue costs more than the norm's own launch there), 40 / 48 rows
+ * equal; a G2 FPP form (q8_0 IL instances, r134a) ran 0.7-1.3 us a call slower than the pair in a stream chain. Unset / 0: the
+ * published program. NOT KEPT for serving (DRAFTER round 134: -1.3 us a stage at <= 16 rows only). */
+static int dsp_qnf_env() {
+    static const int v = [] {
+        const char* q = std::getenv("RADIANCE_DS41_DSPARK_QNF");
+        return q && !std::strcmp(q, "1") ? 1 : 0;
+    }();
+    return v;
+}
+static std::atomic<long long> g_qnf_passes{0};   /* the first-pass line */
 /* Lever A8D folds (b) + (c) (DRAFTER track round 95; Layer::o_ap / Layer::pcn_a8): RADIANCE_DS41_DSPARK_A8B=0 keeps the o_a groups
  * + their quantisers as four ops and pcn_a + the stage input's quantiser as two (round 94's form, the same bytes); unset / 1
  * declares the fused ops where a library serves them. Oracle (one card, pfx
@@ -5857,6 +5874,14 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
         gq_qkv(b, m, L, Q, d.xn, d.qr, d.kv_);
         L.q_an = rmsnorm(b, m, Q, L.q_norm, c.q_lora, d.qr, d.qrn);
         L.q_b = linear(b, m, Q, L.wq_b, HD, c.q_lora, d.qrn, d.q);
+        if (dsp_qnf_env() > 0 && L.q_an && L.q_b && !m.wsc.count(L.wq_b)) {   /* lever QNF: the pair as one op, beside it */
+            const auto ty = m.wty.find(L.wq_b);
+            if (ty != m.wty.end())
+                L.q_bf = fused(b, "rmsnorm_gemm_nt_ggml",
+                               { RAD_RANGE("M", 1, Q), RAD_INT("N", HD), RAD_INT("K", c.q_lora), RAD_STR("type", ty->second),
+                                 RAD_STR("dtype", g.dtype), RAD_F64("eps", c.eps) },
+                               { L.wq_b, L.q_norm }, { d.qr }, { d.qrn, d.q });
+        }
         }
         L.q_rope = rope_rows(b, m, Q, g.n_head, hd, 0, d.q, m.cs_a);
         if (!a8) L.kv_g = linear(b, m, Q, L.wkv, hd, D, d.xn, d.kv_);
@@ -9927,8 +9952,15 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
             if (gqp) gq_qkv_issue(x, m, L, T, brows(d.xn, T), brows(d.qr, T), brows(d.kv_, T));
             else lin_issue(x, m, L.q_a, T, brows(d.xn, T), L.wq_a, brows(d.qr, T));
             if (pwo && si == 0) pwo_tab();   /* lever PWO (a) */
-            RAD_ISSUE_N(x, L.q_an, T, brows(d.qr, T), RAD_W(L.q_norm), brows(d.qrn, T));
-            lin_issue(x, m, L.q_b, T, brows(d.qrn, T), L.wq_b, brows(d.q, T));
+            if (L.q_bf && T <= 16) {   /* lever QNF: q_an + q_b as one op (the trunk's fold a), the pair's operands; <= 16 rows only (r134c) */
+                RAD_ISSUE_N(x, L.q_bf, T, brows(d.qr, T), RAD_W(L.wq_b), RAD_W(L.q_norm), brows(d.qrn, T), brows(d.q, T));
+                if (g.rank == 0 && si == 0 && g_qnf_passes.fetch_add(1, std::memory_order_relaxed) == 0)
+                    fprintf(stderr, "radiance: deepseek41: lever QNF: first query pass issued with q_an + q_b as rmsnorm_gemm_nt_ggml at "
+                                    "%lld rows (counted at issue: a recorded pass once)\n", (long long)T);
+            } else {
+                RAD_ISSUE_N(x, L.q_an, T, brows(d.qr, T), RAD_W(L.q_norm), brows(d.qrn, T));
+                lin_issue(x, m, L.q_b, T, brows(d.qrn, T), L.wq_b, brows(d.q, T));
+            }
             if (pwo && si == 0) pwo_apos();   /* lever PWO (a) */
             }
             /* lever DQR (dspark_mhr + 32): q_rope and the attention as one op (a function of the switches
