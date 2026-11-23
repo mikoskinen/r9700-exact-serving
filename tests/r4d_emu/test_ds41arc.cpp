@@ -22,8 +22,7 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 
-/* the emulator's runtime has int4 but not HIP's make_int4, which the codec calls */
-inline int4 make_int4(int a, int b, int c, int d) { return int4{ a, b, c, d }; }
+/* the codec calls HIP's make_int4: the emulator's runtime has it since DECODE W46's 2130af7f (hip_runtime.h) */
 
 #include "r4d_ar_coded.h"
 #include "r4d_ar_arc.h"

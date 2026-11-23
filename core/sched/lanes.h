@@ -318,6 +318,7 @@ public:
     struct Piece {
         int       home = -1;
         StepEntry e;
+        bool      cold = false;   /* tp8 loop P58 (lever CDP): a lone cold prompt's chunk lent to a BG lane (fn4 pp_cold_bg 1) */
     };
     const std::vector<int>& planners_locked() const { return order_; }
     void    lend_locked(int to, const Piece& p, bool count = true) { inbox_[(size_t)to].push_back(p); if (count) ++lent_; }
@@ -349,6 +350,10 @@ public:
         return k >= 0 && k < kWhyN ? n[k] : "?";
     }
     void note_why_locked(int k) { if (k >= 0 && k < kWhyN) ++why_[k]; }
+    /* tp8 loop P58 (lever CDP, fn4 pp_cold_bg 1): chunks of lone cold prompts lent to idle BG lanes, their rows; true the first time
+     * (the caller names the lever once a run) */
+    bool note_cold_bg_locked(int64_t rows) { cold_bg_rows_ += rows; return cold_bg_n_++ == 0; }
+    int64_t cold_bg_n() const { std::lock_guard<std::mutex> lk(*mu_); return cold_bg_n_; }
 
     /* Counters (any thread, under the lock): pieces lent, pieces committed, rows lent. */
     struct Counts {
@@ -415,6 +420,7 @@ private:
     bool    pick_rr_ = false;               /* RADIANCE_PP_PICK=rr (pick) */
     mutable std::atomic<uint64_t> rr_{ 0 };
     bool    split_on_ = true;
+    int64_t cold_bg_n_ = 0, cold_bg_rows_ = 0;   /* tp8 loop P58 (lever CDP) */
     bool    span_on_ = true;                /* RADIANCE_PP_SPAN (span_on) */
     int64_t span_tail_ = 0;                 /* RADIANCE_PP_SPAN_TAIL (span_tail) */
     int64_t span_short_ = 0;                /* RADIANCE_PP_SPAN_SHORT (span_short) */

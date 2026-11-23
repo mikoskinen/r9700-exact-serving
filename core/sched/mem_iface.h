@@ -11,10 +11,12 @@
  * core/mem/prefix.h; do not redefine it here (ODR).
  */
 #pragma once
+#include <cstdlib>
 #include <functional>
 #include "mem/prefix.h"
 #include "rad_core.h"
 #include "mm/processor.h"
+#include "runtime/fn4_switch.h"
 
 #include <vector>
 
@@ -204,6 +206,13 @@ struct IPrefixCache {
      * own blocks are released. */
     virtual int insert(const Request& r, const std::vector<std::vector<int32_t>>& blocks,
                        int64_t n_tokens) = 0;
+    /* tp8 loop P61 (lever PCI, fn4 sched_pub_inc): a RUNNING prompt's chunk-by-chunk publish (D55b), the same insert done
+     * only over what changed since this request's last one (PrefixCache::insert_inc); a cache without the form inserts
+     * whole. chunk_forget drops the request's state (its prompt published whole, preempted or closed). */
+    virtual int insert_chunk(const Request& r, const std::vector<std::vector<int32_t>>& blocks, int64_t n_tokens) {
+        return insert(r, blocks, n_tokens);
+    }
+    virtual void chunk_forget(uint64_t /*id*/) {}
 
     /* Release the least recently used entries and their KV references. The scheduler tries this
      * before preempting a running request. */
@@ -449,6 +458,9 @@ struct PCBinding final : IPrefixCache {
     /* Scratch for a request's media keys, reused so a text request's lookup allocates nothing. */
     mutable std::vector<MMContentKey> mm_;
     explicit PCBinding(PC* p) : m(p) {}
+    /* tp8 loop P63: prefix_hash extends a request's prompt chain from its memo (RADIANCE_PC_HASH_MEMO=1 at construction, or fn4
+     * sched_pub_inc bit 2 at the call) */
+    bool ph_memo = [] { const char* e = std::getenv("RADIANCE_PC_HASH_MEMO"); return e && e[0] == '1' && !e[1]; }();
 
     CacheHit lookup(const Request& r, std::vector<std::vector<int32_t>>* out,
                     const HitCap* cap) const override {
@@ -512,6 +524,13 @@ struct PCBinding final : IPrefixCache {
         media_keys(r, &mm_, salt_id);
         return m->insert(r.id, toks, mm_, blocks, n_tokens, r.session_label);
     }
+    /* tp8 loop P61: as insert, through PrefixCache::insert_inc (a running prompt's tokens are its prompt's) */
+    int insert_chunk(const Request& r, const std::vector<std::vector<int32_t>>& blocks, int64_t n_tokens) override {
+        if (n_tokens > (int64_t)r.prompt.size() || !r.output.empty()) return insert(r, blocks, n_tokens);
+        media_keys(r, &mm_, salt_id);
+        return m->insert_inc(r.id, r.prompt, mm_, blocks, n_tokens, r.session_label);
+    }
+    void chunk_forget(uint64_t id) override { m->inc_forget(id); }
     /* Installed by the engine when the idle tiers are on: lands every pending host copy now and
      * returns whether any landed. Runs on the step thread under the scheduler's lock. */
     std::function<bool()> flush_fn;
@@ -571,10 +590,22 @@ struct PCBinding final : IPrefixCache {
     void commit_checkpoint(const Request& r, int64_t pos) override {
         m->commit_checkpoint(prefix_hash(r, pos));
     }
+    /* tp8 loop P63: memo hits and the blocks they did not hash again (tests, the engine's line) */
+    int64_t ph_hits() const { return ph_hits_; }
+    int64_t ph_blocks_saved() const { return ph_blocks_saved_; }
+    BlockHash prefix_hash_for_test(const Request& r, int64_t pos) const { return prefix_hash(r, pos); }
 
 private:
     uint64_t lost_warned_ns_ = 0;
     mutable std::vector<int32_t> blk_;   /* prefix_hash's block of tokens, kept for its capacity */
+    /* tp8 loop P63 (RADIANCE_PC_HASH_MEMO=1): prefix_hash's chain over a request's PROMPT blocks, kept so the next call extends it
+     * instead of hashing from block 0 again (a cold prompt reserves and commits its window snapshots every 2,048 rows, each a chain
+     * over its whole prefix: ~O(context) a call). Only the prompt part (a request's prompt never changes; its output may be
+     * replayed or cut), keyed by request id + prompt length + the salt; a few requests at once. Unset = today. */
+    struct PhMemo { uint64_t id = 0, salt = 0; int64_t np = -1, blocks = 0; BlockHash h{}; uint64_t used = 0; };
+    mutable PhMemo ph_[16];
+    mutable uint64_t ph_clock_ = 0;
+    mutable int64_t ph_hits_ = 0, ph_blocks_saved_ = 0;
 
     /* The chain reserve_checkpoint and commit_checkpoint both key on; shared so they cannot
      * drift apart. */
@@ -586,17 +617,39 @@ private:
         const int64_t np = (int64_t)r.prompt.size(), no = (int64_t)r.output.size();
         const int64_t have = np + no;
         const int64_t n_blocks = (pos < have ? pos : have) / bs;
+        /* tp8 loop P63: start from the request's memo where it covers a prefix of the blocks asked; remember the deepest
+         * prompt-only point this call reaches */
+        int64_t b0 = 0;
+        PhMemo* mo = nullptr;
+        const int64_t pb = np / bs;   /* blocks wholly inside the prompt */
+        if (ph_memo || (fn4::sched_pub_inc() & 2)) {
+            PhMemo* old = &ph_[0];
+            for (PhMemo& x : ph_) {
+                if (x.id == r.id && x.salt == salt_id && x.np == np) { mo = &x; break; }
+                if (x.used < old->used) old = &x;
+            }
+            if (!mo) { *old = PhMemo{}; old->id = r.id; old->salt = salt_id; old->np = np; mo = old; }
+            mo->used = ++ph_clock_;
+            if (mo->blocks > 0 && mo->blocks <= n_blocks) {
+                b0 = mo->blocks;
+                h = mo->h;
+                ++ph_hits_;
+                ph_blocks_saved_ += b0;
+            }
+        }
         blk_.resize((size_t)bs);
-        for (int64_t b = 0; b < n_blocks; ++b) {
+        for (int64_t b = b0; b < n_blocks; ++b) {
             const int64_t base = b * bs;
             for (int64_t j = 0; j < bs; ++j) {
                 const int64_t k = base + j;
                 blk_[(size_t)j] = k < np ? r.prompt[(size_t)k] : r.output[(size_t)(k - np)];
             }
             h = chain_block_hash(h, blk_.data(), (int32_t)bs, mm_.data(), (int32_t)mm_.size(), base);
+            if (mo && b + 1 <= pb && b + 1 > mo->blocks) { mo->blocks = b + 1; mo->h = h; }
         }
         return h;
     }
+
 };
 
 }  /* namespace rad */

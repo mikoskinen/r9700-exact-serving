@@ -291,6 +291,47 @@ public:
                const std::vector<std::vector<int32_t>>& blocks,
                int64_t n_tokens,
                const std::string& label = std::string());
+    /* tp8 loop P61 (lever PCI, fn4 sched_pub_inc): a RUNNING prompt's chunk-by-chunk publish (the scheduler's D55b) as the
+     * same insert, done only over what changed since this session's last one. insert() redoes the whole computed prefix every
+     * chunk (the chain, a map find a step for the loop, the touch, the snapshot pin and the tiers' note: ~9.9 ms a 4096-row
+     * chunk at 128k on the host, ~147 ms over a 128k prompt -- the leader's 'idle before heads' 134.6 ms in lq260), so its cost
+     * grows with the context. Here the entries [0, w) the last publish left holding this session's own blocks are skipped:
+     * live (this sequence holds them), so no eviction, trim or republish takes them, the loop would do nothing on them and
+     * their LRU place matters to nobody until the close's whole insert touches them again. What insert() would still do there
+     * is done: the entries it left holding other blocks (`foreign`) get the whole step every time, the snapshot pin covers
+     * [the last pass's deepest, the deepest now), the tiers' session row and take_over get the whole chain. Falls back to
+     * insert() (and starts over) at the first publish, after anything that can drop an entry a live sequence holds (gen_:
+     * clear, release_session, an expiry of one), when the block table moved, and with the host tier on. Exact as long as the
+     * TTL outlives a prompt's prefill (an expiry would otherwise reach the older stamps first). */
+    struct IncPub {
+        uint64_t session = 0;
+        int64_t  w = 0;                  /* entries [0, w) done by the session's last publish */
+        int64_t  under_done = 0;         /* the snapshot pin has covered [0, under_done) */
+        uint64_t gen = 0;                /* gen_ then */
+        std::vector<BlockHash> hs;       /* the chain over [0, w) */
+        std::vector<int64_t> foreign;    /* entries in [0, w) that did not hold this session's blocks, ascending */
+        std::vector<int32_t> mark;       /* entry w - 1's block ids then (a moved table falls back) */
+    };
+    int insert_inc(uint64_t session,
+                   const std::vector<int32_t>& tokens,
+                   const std::vector<MMContentKey>& mm,
+                   const std::vector<std::vector<int32_t>>& blocks,
+                   int64_t n_tokens,
+                   const std::string& label = std::string());
+    /* tp8 loop P61: forget a session's incremental state (its prompt's last chunk published whole, preempted or closed) */
+    void inc_forget(uint64_t session) { inc_.erase(session); }
+    /* tp8 loop P61: publishes taken incrementally / whole by insert_inc, and the states held (tests, the scheduler's line) */
+    int64_t inc_taken() const { return inc_n_; }
+    int64_t inc_whole() const { return inc_whole_n_; }
+    size_t  inc_states() const { return inc_.size(); }
+    /* tp8 loop P61: every entry as text, sorted by key (key, blocks, tokens, in_lru, pinned, children) -- the host tests'
+     * whole-state compare of insert and insert_inc */
+    std::vector<std::string> dump_entries() const;
+    /* tp8 loop P61: the entry under `h` holds these block ids (empty: no such entry) -- the host tests' LRU filter */
+    std::vector<int32_t> entry_blocks(const BlockHash& h) const {
+        auto it = map_.find(h);
+        return it == map_.end() ? std::vector<int32_t>{} : it->second.blocks;
+    }
 
     /* Release up to `n_entries` least recently used entries' KV references; returns how many went.
      * Entries a live sequence also holds are skipped, since releasing them frees nothing. With the
@@ -558,6 +599,12 @@ private:
 
     mutable std::unordered_map<BlockHash, Entry, BlockHashHash> map_;
     mutable std::list<BlockHash> lru_;    /* front = oldest; resident entries only */
+    /* tp8 loop P61: insert_inc's per-session state, and the count of the paths that may drop an entry a live sequence holds */
+    std::unordered_map<uint64_t, IncPub> inc_;
+    uint64_t gen_ = 1;
+    int64_t  inc_n_ = 0, inc_whole_n_ = 0;
+    int insert_impl(uint64_t session, const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
+                    const std::vector<std::vector<int32_t>>& blocks, int64_t n_tokens, const std::string& label, IncPub* st);
     /* Clean entries a sequence was still reading at drop_clean's last pass, and the pool's
      * sequence-free count then. They are rechecked only once that count moves. */
     std::vector<BlockHash> drop_wait_;

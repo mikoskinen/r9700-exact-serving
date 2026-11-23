@@ -675,6 +675,31 @@
  *                   reference); elsewhere 4 = 2; at 2 / 3 the fold keeps its own WMMA kernel. 5 (QUEUE X15b / X15c; plugin
  *                   ds41-swk 104f670 / b2cca12) -- 4 at K = 2 only: the K = 2.5 layers under exl3_x3d 5 run SWK's own twins (the
  *                   fold's K2.5 twins lost to them, Xeon GPU2 slots s6 / s7); the arm the cards run (ORDER 14:46 4 (a)).
+ *   sched_pub_inc   scheduler (tp8 loop P61, lever PCI; 119 here, after pp_cold_bg): 1 -- a RUNNING prompt's chunk-by-chunk publish
+ *                   (RADIANCE_SCHED_PUB_PROMPT=2, D55b) goes through PrefixCache::insert_inc: the same insert, done only over the
+ *                   entries that changed since the request's last publish (its new chunk, entries that held another copy, the
+ *                   snapshot pin's new range), not the whole computed prefix again (~9.9 ms a 4096-row chunk at 128k on the host,
+ *                   O(context) a chunk on the leader's engine thread between a lane's tail and its next head), the last chunk's
+ *                   publish (D55, before its first token) too; the close still publishes whole. Planning only, the cache's entries / blocks / pins / snapshots as the
+ *                   whole insert leaves them (the LRU place of entries the running sequence holds differs until its close):
+ *                   rule A. 0 = today (every chunk publish inserts the whole prefix). Read at every chunk publish; each node's
+ *                   scheduler's own (the follower publishes nothing). Unset: the start's RADIANCE_SCHED_PUB_INC (0 .. 3).
+ *                   Bit 2 (tp8 loop P63): a snapshot's key (PCBinding::prefix_hash, at every reserve and commit of a window snapshot,
+ *                   every 2,048 rows on DeepSeek) extends the request's PROMPT chain from its memo instead of hashing from block 0
+ *                   (host: 72.7 -> 1.2 ms over a 128k prompt, 4.43 -> 0.04 ms in its last chunk); the same keys (rule A). 1 = PCI
+ *                   alone (READY 04:58), 2 = the memo alone, 3 = both.
+ *   pp_cold_bg      scheduler, the two-node LEADER (tp8 loop P58, lever CDP; 118 here, after exl3_x6w): N = 1 .. 8 -- a LONE cold
+ *                   prompt (its home lane plans a step of prompt rows only and no other lane runs a sequence of its own) lends its
+ *                   chunks to the first N BG lanes too where one has an empty inbox, not only to the decode lanes: up to decode
+ *                   lanes + N chunks in flight, so the lane round trip (head, X1, the follower's pass, X2, tail, plan) stops gating
+ *                   the next head. Such a step's frame carries flag bit 128 and the follower runs it WHOLE as a decode lane's (no
+ *                   RADIANCE_PP_SEG_LAYERS segments). The chunks are the ones the walk lends today (the one-process grid,
+ *                   lane_alone_chunk; a KV refusal stops the walk): rule A, the same tokens. The window pool must hold the chunks in
+ *                   flight AND one waiting in each other lane's inbox (2 x lanes used - 1 chunks from the keep floor), else a lane
+ *                   idles until the home plans again: at the DS geometry (4096-row chunks, RADIANCE_PP_WIN_STEPS=3: 18,112 window
+ *                   tokens) N = 1 fits (4 chunks), N = 2 wants WIN_STEPS 5 or more. 0 = today (M8: a cold prompt's chunks keep to the
+ *                   decode lanes). Read at every lending walk; the leader's (not a follower switch, not handed over). Unset: the
+ *                   start's RADIANCE_PP_COLD_BG (0 .. 8).
  *   pp_tband       engine, the two-node LEADER (tp8 loop D39, the TAIL band; 97 here, after exl3_x3d_pf): 1 -- a BG lane's step of
  *                   fresh prompts runs as a tail band pass (the follower over [h, t - j) + layer t - j's key chain, the leader's tail
  *                   from t - j); 0 -- such a step runs W(h, t)'s (the band layer stays declared on the leader, so the KV pool is the
@@ -921,7 +946,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kRouteCopyOv, kDs41Wmk, kDs41Moe1, kSchedTailGrid, kDraftDcap, kDraftDcapN, kExl3Dng, kDs41F32Dec,
               kExl3Xr, kSchedTailInner, kStageLone, kDraftCostAge, kDraftShortBlk, kDs41Prefetch, kDs41AttnDec, kDs41Sphc,
               kDs41SphcAttn, kDs41SphcSeg, kPpBgRoom, kPpBgJoinMs, kDs41Twin, kDs41Tsk, kDraftHeadCut,
-              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kSwitches };
+              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kSwitches };
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
  * runs (note_sched). */
 bool sched_switch(int i);
@@ -1102,6 +1127,10 @@ bool pp_tband_bound(int* ms, int* h);
  * chain declared and issued for all-top-1 steps); sample_narrow_env is the start's env alone (the sampler's declare). */
 int  sample_narrow();
 int  sample_narrow_env();
+/* tp8 loop P58 (pp_cold_bg, lever CDP): the switch once set, else RADIANCE_PP_COLD_BG at start (0 = off, N = BG lanes); read at every lending walk. */
+int  pp_cold_bg();
+/* tp8 loop P61 (sched_pub_inc, lever PCI): the switch once set, else RADIANCE_SCHED_PUB_INC at start (0 = off); read at every chunk publish. */
+int  sched_pub_inc();
 /* Lever TI: the plugin's source of a CONV group's window at a row inside a step (rad_ckpt_conv_src): for rank `rank`, the
  * device address of the step's mapped token ids (one i32 a row, in the batch's row order) and the window's ids `ctx`
  * (conv_width - 1). 1 when a plugin serves it, else 0. */

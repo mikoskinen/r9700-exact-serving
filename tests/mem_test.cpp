@@ -8781,3 +8781,207 @@ TEST(lever_ti_a_patch_writes_the_conv_window_of_a_row_inside_the_step) {
     CHECK_OK(rad_stream_sync(st));
     rad_stream_destroy(st);
 }
+
+/* tp8 loop P60 (RADIANCE_PREFIX_RESET_TRIM=1): a reset frees ~3 small chunks an entry into the fastbins of the arena that made
+ * them, where the next allocation above the small-bin range consolidates them all (lq264: a cold prompt's first plan 170-271 ms
+ * after the kit's reset of ~800k entries). rad_alloc_trim hands them back at once, and the cache works after it. glibc only
+ * (mallinfo2); an address-sanitised build has its own allocator. */
+TEST(p60_a_reset_leaves_small_free_chunks_that_the_allocator_trim_hands_back) {
+#if !defined(__SANITIZE_ADDRESS__)
+    if (rad_alloc_fastbin_chunks() < 0) return;
+    Fixture f;
+    f.cfg.vram_kv_mib = 32;                         /* 16,384 blocks of 2 KiB */
+    REQUIRE_EQ(f.build(/*with_linear=*/false), RAD_OK);
+    const int kSeqs = 40, kTok = 4096;              /* 40 x 256 = 10,240 entries */
+    for (int s = 0; s < kSeqs; ++s) {
+        publish(f, (uint64_t)(100 + s), tok_run(1000 + s * 7919, kTok), kTok);
+        f.kv.free_sequence((uint64_t)(100 + s));
+    }
+    const int64_t n = f.pc.size();
+    CHECK_EQ(n, (int64_t)kSeqs * kTok / 16);
+    (void)rad_alloc_trim();                         /* start from empty fastbins */
+    const int64_t before = rad_alloc_fastbin_chunks();
+    f.pc.clear();
+    const int64_t after = rad_alloc_fastbin_chunks();
+    CHECK_EQ(f.pc.size(), 0);
+    CHECK(after - before >= n);                     /* at least one small free chunk a dropped entry waits there */
+    const double ms = rad_alloc_trim();
+    const int64_t left = rad_alloc_fastbin_chunks();
+    CHECK(left < 64);
+    std::printf("    p60: %lld entries dropped -> %lld small free chunks in the fastbins; the trim handed them back in %.2f ms "
+                "(%lld left)\n", (long long)n, (long long)(after - before), ms, (long long)left);
+    /* the cache after the trim: a publish and its hit as before */
+    const auto t = tok_run(500000, 336);
+    publish(f, 7, t, 320);
+    CHECK_EQ(f.pc.lookup(t, {}).n_attn_tokens, 320);
+#endif
+}
+
+/* tp8 loop P61 (lever PCI, fn4 sched_pub_inc): a running prompt's chunk publishes through insert_inc leave the cache as the whole
+ * insert leaves it -- every entry's key, blocks, tokens, LRU membership, pin and child count after every publish, the LRU order of
+ * every entry the running sequence does not hold, and after the prompt's last (whole) publish the whole LRU order -- through a
+ * first copy of its head another request computed and freed (republished to its bytes under its snapshot), another request's
+ * copy of entries it reaches later (foreign, then republished when its snapshot covers them), evictions and a trim between its
+ * chunks, and its snapshots every 512 rows. Then a clear: the next incremental publish goes whole. */
+TEST(p61_the_incremental_chunk_publish_leaves_the_cache_as_the_whole_insert) {
+    Fixture A, B;
+    for (Fixture* f : { &A, &B }) {
+        f->cfg.vram_kv_mib = 8;
+        REQUIRE_EQ(f->build(/*with_linear=*/true, /*ckpt_slots=*/16), RAD_OK);
+    }
+    const auto P = tok_run(20000, 2048 + 8);
+    const auto hsP = chain_of(P, 16);
+    auto head = [&](int64_t n) { return std::vector<int32_t>(P.begin(), P.begin() + n); };
+    auto lru_free = [](Fixture& f) {   /* the LRU order of entries no live sequence holds */
+        std::vector<std::string> out;
+        for (const BlockHash& h : f.pc.lru_order()) {
+            const auto bl = f.pc.entry_blocks(h);
+            if (!bl.empty() && f.kv.block_refcount(G_FULL, bl[0]) > 1) continue;
+            out.push_back(h.str());
+        }
+        return out;
+    };
+    auto lru_all = [](Fixture& f) {
+        std::vector<std::string> out;
+        for (const BlockHash& h : f.pc.lru_order()) out.push_back(h.str());
+        return out;
+    };
+    for (Fixture* f : { &A, &B }) {
+        publish(*f, 50, tok_run(90000, 640), 640);   /* W: unrelated, evictable */
+        f->kv.free_sequence(50);
+        publish(*f, 2, head(512), 512);              /* Y: its own copy of P's first 32 entries, freed */
+        f->kv.free_sequence(2);
+        CHECK_OK(f->kv.add_sequence(1));             /* X: P in chunks of 256 */
+    }
+    int compared = 0;
+    for (int c = 1; c <= 8; ++c) {
+        const int64_t n = (int64_t)c * 256;
+        for (int k = 0; k < 2; ++k) {
+            Fixture& f = k ? B : A;
+            CHECK_OK(f.kv.ensure(1, n));
+            if (n % 512 == 0) (void)ckpt_at(f, 1, hsP, n);   /* X's snapshot every 512 rows, committed before its publish */
+            std::vector<std::vector<int32_t>> bt;
+            for (int32_t g : f.pc.cached_groups()) bt.push_back(f.kv.block_table(1, g));
+            if (c == 8) CHECK_OK(f.pc.insert(1, P, {}, bt, n));          /* the last chunk: whole, as publish_prompt_done */
+            else if (k == 0) CHECK_OK(f.pc.insert(1, P, {}, bt, n));     /* today's chunk publish */
+            else CHECK_OK(f.pc.insert_inc(1, P, {}, bt, n));             /* lever PCI */
+        }
+        CHECK(A.pc.dump_entries() == B.pc.dump_entries());
+        CHECK(lru_free(A) == lru_free(B));
+        ++compared;
+        for (int k = 0; k < 2; ++k) {
+            Fixture& f = k ? B : A;
+            if (c == 3) {   /* V: its own copy of P's first 1280 rows (80 entries), freed: [48, 80) are V's when X gets there */
+                publish(f, 3, head(1280), 1280);
+                f.kv.free_sequence(3);
+            }
+            if (c == 4) CHECK_EQ(f.pc.evict_lru(10), 10);
+            if (c == 6) CHECK(f.pc.trim(20) > 0);
+        }
+        CHECK(A.pc.dump_entries() == B.pc.dump_entries());
+        CHECK(lru_free(A) == lru_free(B));
+    }
+    CHECK_EQ(compared, 8);
+    CHECK(lru_all(A) == lru_all(B));                 /* after the whole publish the whole order */
+    CHECK_EQ(B.pc.inc_whole(), 1);                   /* the first chunk publish */
+    CHECK_EQ(B.pc.inc_taken(), 6);                   /* chunks 2 .. 7 */
+    CHECK_EQ(B.pc.inc_states(), 0u);                 /* the whole publish dropped the state */
+    CHECK(A.pc.stats().republished > 0);             /* Y's and V's copies went to X's bytes under its snapshots */
+    CHECK_EQ(A.pc.stats().republished, B.pc.stats().republished);
+    /* a clear between two chunk publishes: the next one goes whole */
+    Fixture C;
+    C.cfg.vram_kv_mib = 8;
+    REQUIRE_EQ(C.build(true, 16), RAD_OK);
+    CHECK_OK(C.kv.add_sequence(9));
+    for (int c = 1; c <= 3; ++c) {
+        CHECK_OK(C.kv.ensure(9, (int64_t)c * 256));
+        std::vector<std::vector<int32_t>> bt;
+        for (int32_t g : C.pc.cached_groups()) bt.push_back(C.kv.block_table(9, g));
+        if (c == 3) C.pc.clear();
+        CHECK_OK(C.pc.insert_inc(9, P, {}, bt, (int64_t)c * 256));
+    }
+    CHECK_EQ(C.pc.inc_whole(), 2);
+    CHECK_EQ(C.pc.inc_taken(), 1);
+    CHECK_EQ(C.pc.size(), 48);
+}
+
+/* tp8 loop P63 (RADIANCE_PC_HASH_MEMO=1): PCBinding::prefix_hash (a snapshot's key, at every reserve and commit) from the request's
+ * prompt-chain memo equals the hash from block 0 -- growing positions as a cold prompt's snapshots go, a smaller one after a deeper
+ * one, positions past the prompt into its output, two requests interleaved, a prompt of the same id but another length, another
+ * salt -- and the memo spares the blocks; the time a 128k prompt's 64 snapshot keys take with and without it is printed. */
+TEST(p63_the_prefix_hash_memo_gives_the_hash_from_block_zero) {
+    Fixture f;
+    f.cfg.vram_kv_mib = 8;
+    REQUIRE_EQ(f.build(/*with_linear=*/true, /*ckpt_slots=*/16), RAD_OK);
+    PCBinding<PrefixCache> off(&f.pc), on(&f.pc);
+    off.ph_memo = false;
+    on.ph_memo = true;
+    Request a, b;
+    a.id = 41; a.prompt = tok_run(7000, 4096 + 40);
+    b.id = 42; b.prompt = tok_run(9000, 3000);
+    int checked = 0;
+    for (int64_t pos : { 512, 1024, 2048, 1536, 4096, 4096, 64, 4096 + 32 }) {
+        CHECK(on.prefix_hash_for_test(a, pos) == off.prefix_hash_for_test(a, pos));
+        CHECK(on.prefix_hash_for_test(b, pos / 2) == off.prefix_hash_for_test(b, pos / 2));
+        ++checked;
+    }
+    a.output = tok_run(123, 200);                  /* past the prompt: the output's blocks hashed after the memo's prompt point */
+    for (int64_t pos : { 4096 + 64, 4096 + 200, 4096 + 240, 4096 + 16 })
+        CHECK(on.prefix_hash_for_test(a, pos) == off.prefix_hash_for_test(a, pos));
+    a.output.assign(a.output.begin(), a.output.begin() + 50);   /* an output cut back: the memo covers the prompt only */
+    CHECK(on.prefix_hash_for_test(a, 4096 + 48) == off.prefix_hash_for_test(a, 4096 + 48));
+    Request a2 = a; a2.prompt.resize(2000);        /* the same id, another prompt length: no memo */
+    CHECK(on.prefix_hash_for_test(a2, 1984) == off.prefix_hash_for_test(a2, 1984));
+    on.salt_id = off.salt_id = 77;                 /* another salt: no memo */
+    CHECK(on.prefix_hash_for_test(a, 1024) == off.prefix_hash_for_test(a, 1024));
+    CHECK_EQ(checked, 8);
+    CHECK(on.ph_hits() > 0);
+    CHECK(on.ph_blocks_saved() > 0);
+    CHECK_EQ(off.ph_hits(), 0);
+    /* the cost: a 128k prompt's snapshot keys every 2,048 rows, a reserve and a commit each (block 16 here; DS's entry is 2 tokens) */
+    Request big; big.id = 99; big.prompt = tok_run(1, 131072);
+    double ms[2] = { 0, 0 };
+    BlockHash last[2];
+    for (int k = 0; k < 2; ++k) {
+        PCBinding<PrefixCache>& bd = k ? on : off;
+        bd.salt_id = 0;
+        const uint64_t t0 = rad_mono_ns();
+        for (int64_t pos = 2048; pos <= 131072; pos += 2048) { last[k] = bd.prefix_hash_for_test(big, pos); (void)bd.prefix_hash_for_test(big, pos); }
+        ms[k] = (double)(rad_mono_ns() - t0) / 1e6;
+    }
+    CHECK(last[0] == last[1]);
+    std::printf("    p63: a 128k prompt's 64 snapshot keys x 2 (16-token blocks): %.2f ms from block 0, %.2f ms with the memo\n", ms[0], ms[1]);
+    /* DeepSeek's geometry: 2-token entries (two paged groups of 2-token blocks + a linear group for the snapshots) */
+    Fixture g;
+    g.cfg.vram_kv_mib = 8;
+    g.cfg.checkpoint_interval = 2048;
+    g.cfg.checkpoint_slots = 16;
+    std::vector<KVGroupInfo> gs;
+    gs.push_back(null_group());
+    for (int k = 0; k < 2; ++k) {
+        KVGroupInfo x; x.name = k ? "full2" : "full"; x.decl.kind = RAD_KV_FULL; x.decl.dtype = RAD_BF16; x.decl.n_head_kv = 1;
+        x.decl.head_dim = 8; x.block_size = 2; x.layers = { 2 * k, 2 * k + 1 }; gs.push_back(x);
+    }
+    { KVGroupInfo x; x.name = "gdn"; x.decl.kind = RAD_KV_LINEAR; x.decl.dtype = RAD_F32; x.decl.n_head_kv = 1;
+      x.decl.state_dim[0] = 4; x.decl.state_dim[1] = 4; x.layers = { 4 }; gs.push_back(x); }
+    REQUIRE_EQ(g.build_groups(gs), RAD_OK);
+    REQUIRE_EQ(g.pc.block_size(), 2);
+    PCBinding<PrefixCache> off2(&g.pc), on2(&g.pc);
+    off2.ph_memo = false;
+    on2.ph_memo = true;
+    double ms2[2] = { 0, 0 }, last_chunk[2] = { 0, 0 };
+    for (int k = 0; k < 2; ++k) {
+        PCBinding<PrefixCache>& bd = k ? on2 : off2;
+        const uint64_t t0 = rad_mono_ns();
+        for (int64_t pos = 2048; pos <= 131072; pos += 2048) {
+            const uint64_t c0 = rad_mono_ns();
+            last[k] = bd.prefix_hash_for_test(big, pos);
+            (void)bd.prefix_hash_for_test(big, pos);
+            if (pos > 131072 - 4096) last_chunk[k] += (double)(rad_mono_ns() - c0) / 1e6;
+        }
+        ms2[k] = (double)(rad_mono_ns() - t0) / 1e6;
+    }
+    CHECK(last[0] == last[1]);
+    std::printf("    p63: the same with 2-token entries (DeepSeek's): %.2f ms from block 0 (the last 4096-row chunk's 2 snapshots x reserve + commit "
+                "%.2f ms), %.2f ms with the memo (%.3f ms)\n", ms2[0], last_chunk[0], ms2[1], last_chunk[1]);
+}
