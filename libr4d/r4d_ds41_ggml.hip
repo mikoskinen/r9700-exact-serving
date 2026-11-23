@@ -4976,6 +4976,8 @@ extern "C" int r4d_attn_dec_sw_known(int v);
 bool r4d_tsk_known(int v);
 int r4d_tsk_get();
 void r4d_tsk_set(int v);
+extern "C" void r4d_walk_fn4(int geo, int w8);   /* r4d_ds41_walk.hip (DRAFTER round 111) */
+extern "C" int r4d_walk_fn4_get();
 extern "C" int rad_fn4_accepts(const char* name, int value) {
     if (!name) return 0;
     if (!std::strcmp(name, "ds41_tsk")) return r4d_tsk_known(value) ? 1 : -1;
@@ -4994,7 +4996,8 @@ extern "C" int rad_fn4_accepts(const char* name, int value) {
     if (!std::strcmp(name, "ds41_f32dec")) return r4d_f32dec_known(value) ? 1 : -1;   /* lever SPD-F */
     if (!std::strcmp(name, "drafter_mx"))   /* 2: the WMMA form, 3: fp8 x fp8 (rule B both), 4 / 5 / 6 / 7: 2's bytes faster (6: lever XPG, 7: + XWO) */
         return value >= 0 && value % 100 <= 7 && r4d_dtk_known(value - value % 100) ? 1 : -1;   /* + 100 KE + 1000 G: lever DTKG (round 110) */
-    if (!std::strcmp(name, "drafter_bf")) return value == 0 || value == 1 ? 1 : -1;
+    if (!std::strcmp(name, "drafter_bf"))   /* + 10 G (walk geometry 1 = 004, 2 = 104 = lever WKG) + 100 W (lever W8S): DRAFTER round 111 */
+        return value >= 0 && value % 10 <= 1 && (value / 10) % 10 <= 2 && value / 100 <= 1 ? 1 : -1;
     return 0;
 }
 extern "C" int rad_fn4_switch(const char* name, int value) {
@@ -5011,7 +5014,7 @@ extern "C" int rad_fn4_switch(const char* name, int value) {
     if (!std::strcmp(name, "ds41_attn_dec")) return r4d_attn_dec_sw_set(value);
     if (!std::strcmp(name, "gg_gemv_m16")) { r4d_gg_mr_m16_set(value); return 1; }
     if (!std::strcmp(name, "drafter_mx")) { r4d_mx_mr_set(value % 100); r4d_dtk_set(value - value % 100); return 1; }
-    if (!std::strcmp(name, "drafter_bf")) { r4d_bf_pf_set(value); return 1; }
+    if (!std::strcmp(name, "drafter_bf")) { r4d_bf_pf_set(value % 10); r4d_walk_fn4((value / 10) % 10, value / 100); return 1; }
     if (!std::strcmp(name, "gg_pf")) return r4d_gg_pf_set(value);
     if (!std::strcmp(name, "ds41_f32dec")) return r4d_f32dec_set(value);
     if (!std::strcmp(name, "f32_pf")) return r4d_f32pf_set(value);
@@ -5036,7 +5039,7 @@ extern "C" int rad_fn4_value(const char* name, int* applied) {
     if (!std::strcmp(name, "ds41_attn_dec")) { *applied = r4d_attn_dec_sw_get(); return 1; }
     if (!std::strcmp(name, "gg_gemv_m16")) { *applied = r4d_gg_mr_m16_get(); return 1; }
     if (!std::strcmp(name, "drafter_mx")) { *applied = r4d_mx_mr_get() + r4d_dtk_get(); return 1; }
-    if (!std::strcmp(name, "drafter_bf")) { *applied = r4d_bf_pf_get(); return 1; }
+    if (!std::strcmp(name, "drafter_bf")) { *applied = r4d_bf_pf_get() + r4d_walk_fn4_get(); return 1; }
     if (!std::strcmp(name, "gg_pf")) { *applied = r4d_gg_pf_get(); return 1; }
     if (!std::strcmp(name, "f32_pf")) { *applied = r4d_f32pf_get(); return 1; }
     if (!std::strcmp(name, "ds41_f32dec")) { *applied = r4d_f32dec_get(); return 1; }
