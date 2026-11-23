@@ -1662,6 +1662,87 @@ TEST(p59b_long_bg_lends_a_long_prompts_chunks_under_load_to_idle_bg_lanes_and_se
     }
 }
 
+/* tp8 loop P65 (lever WST, fn4 pp_wait_steal = core switch 121, RADIANCE_PP_WAIT_STEAL its start value): a closed loop -- four clients,
+ * each sending its next request when its last one ends (three each), so a newcomer lands on the lane that just lost a request -- at
+ * BEST's lane shape (4 lanes, BG lanes 2, follower segments, READY_FIRST) at the wrap-around cut W(1,3) with the KV copy checked
+ * (env 2), at 3 lanes BG 1 W(0,2) (env 1) and at 2 lanes W(0,2) with the switch POSTed 2 before the load: every request = one
+ * process's tokens (a request's tokens do not depend on the lane that admits it), KV copies byte-equal, the leader names the lever
+ * (start line, run-end line with its takes) and every lanes line of a lent newcomer carries the wait at the scheduler's split. */
+TEST(p65_wait_steal_admits_a_waiting_request_at_the_first_decode_plan_and_serves_one_process_tokens) {
+    REQUIRE(world().ok);
+    auto load = [&](int port) {
+        std::vector<std::vector<int32_t>> out(12);
+        std::vector<std::future<void>> cl;
+        for (int c = 0; c < 4; ++c)
+            cl.push_back(std::async(std::launch::async, [&, c] {
+                for (int k = 0; k < 3; ++k) out[(size_t)(3 * c + k)] = complete(port, prompt_ids(6500 + 10 * c + k, 40 + 16 * k + 8 * c), 12 + 4 * c);
+            }));
+        for (auto& f : cl) f.get();
+        return out;
+    };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", { "--max-num-seqs", "6" }));
+        ref = load(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    struct Arm { int lanes; const char* cut; int bg; const char* env_n; bool post; };
+    long long taken_all = 0;
+    for (const Arm arm : { Arm{ 4, "1,3", 2, "2", false }, Arm{ 3, "0,2", 1, "1", false }, Arm{ 2, "0,2", 0, nullptr, true } }) {
+        std::vector<std::string> env = { "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                                         "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_LLAMA_PP_KVCOPY=1",
+                                         "RADIANCE_PP_KV_CHECK=1" };
+        if (arm.bg > 0) env.push_back("RADIANCE_PP_BG_LANE=" + std::to_string(arm.bg));
+        if (arm.env_n) env.push_back(std::string("RADIANCE_PP_WAIT_STEAL=") + arm.env_n);
+        Serving sv;
+        REQUIRE(sv.start(arm.cut, { "--max-num-seqs", "6", "--pp-lanes", std::to_string(arm.lanes) }, env));
+        if (arm.post) {
+            Call cl;
+            std::string out;
+            const int st = cl.send(sv.port, "/admin/fn4", json{ { "pp_wait_steal", 2 } }.dump()) ? cl.read(&out) : -1;
+            CHECK_EQ(st, 200);
+            if (st != 200) fprintf(stderr, "    POST pp_wait_steal: %d %s\n", st, out.c_str());
+        }
+        const std::vector<std::vector<int32_t>> got = load(sv.port);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long taken = -1;
+        if (const size_t at = llog.find("lever WST (fn4 pp_wait_steal "); at != std::string::npos) {
+            int d = 0;
+            (void)std::sscanf(llog.c_str() + at, "lever WST (fn4 pp_wait_steal %d now, tp8 loop P65): %lld", &d, &taken);
+        }
+        int lines = 0, split = 0;
+        for (size_t at = llog.find("I lanes: request "); at != std::string::npos; at = llog.find("I lanes: request ", at + 1)) {
+            const size_t e = llog.find('\n', at);
+            const std::string l = llog.substr(at, (e == std::string::npos ? llog.size() : e) - at);
+            ++lines;
+            if (l.find("; tp8 loop P65: its lane's first plan ") != std::string::npos) ++split;
+        }
+        const bool kv_equal = flog.find("NOT the owner's bytes") == std::string::npos;
+        fprintf(stderr, "    %d lanes W(%s), BG lanes %d, pp_wait_steal %s: %d of %zu requests differ; KV copy %s; WST takes %lld; lanes "
+                        "lines %d, with the P65 split %d\n", arm.lanes, arm.cut, arm.bg, arm.env_n ? arm.env_n : "2 (POST)", differ,
+                ref.size(), kv_equal ? "byte-equal" : "DIFFERS", taken, lines, split);
+        CHECK_EQ(differ, 0);
+        CHECK(kv_equal);
+        CHECK(taken >= 0);   /* the run-end line is there */
+        CHECK_EQ(split, lines);
+        if (taken > 0) taken_all += taken;
+        if (arm.env_n) CHECK(llog.find("RADIANCE_PP_WAIT_STEAL=" + std::string(arm.env_n) + " (tp8 loop P65, lever WST") != std::string::npos);
+        if (differ) fprintf(stderr, "    leader:\n%s\n", tail(llog, 30).c_str());
+    }
+    fprintf(stderr, "    WST takes over the three arms: %lld\n", taken_all);
+}
+
 /* tp8 loop P34 (RADIANCE_PP_SPAN_FIRST=F with RADIANCE_PP_SPAN_SHORT): the switch acts only where the chunk geometry has a
  * checkpoint interval (a linear state, or a window under a prefix cache: sched_test lanes_span_first_* cuts DeepSeek's plan,
  * window keys and every row checked); the four-layer llama here has neither, so at 2 lanes W(0,2) / W(1,3) and 3 lanes W(0,3)
