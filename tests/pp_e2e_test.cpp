@@ -5879,7 +5879,7 @@ TEST(d60_post_phases_line_on_the_drafted_pipeline_keeps_one_process_tokens) {
  * there), 2 lanes W(1,3) (the wrap-around cut: the
  * leader holds both ends), 3 lanes W(0,3), BEST's shape (4 lanes BG 2 + READY_FIRST, W(1,3)) and with the follower's own lookup
  * from X1's ids (FE, 2 lanes W(0,2)); heads are issued so (the run line's count > 0, with the KV-copy check every 4 trunk steps
- * at 2 lanes: 0 differ); ISSUE_AHEAD alone prints no D80 line; a value other than 0 / 1 is refused by name. (KL recordings do
+ * at 2 lanes: 0 differ); ISSUE_AHEAD alone prints no D80 line; a value other than 0 / 1 / 2 is refused by name (2 = D80c). (KL recordings do
  * not take it: --kld-record reads the ids after the drafter, so the step goes without -- counted 'ids not read early'.) */
 TEST(d80_post_commit_issue_ahead_of_drafted_lanes_keeps_one_process_tokens) {
     REQUIRE(worldds().ok);
@@ -5898,7 +5898,7 @@ TEST(d80_post_commit_issue_ahead_of_drafted_lanes_keeps_one_process_tokens) {
     struct Arm { int lanes; int bg; const char* cut; const char* val; bool fe = false; bool kvc = false; int tband = 0; };
     for (const Arm a : { Arm{ 1, -1, "0,2", "1" }, Arm{ 2, -1, "1,3", "1" }, Arm{ 3, -1, "0,3", "1" }, Arm{ 4, 2, "1,3", "1" },
                          Arm{ 2, -1, "0,2", "1", true }, Arm{ 2, -1, "1,3", "1", false, true }, Arm{ 4, 2, "1,3", "1", false, true, 4 },
-                         Arm{ 4, 2, "1,3", "1", false, true, 5 }, Arm{ 2, -1, "1,3", nullptr }, Arm{ 2, -1, "1,3", "2" } }) {
+                         Arm{ 4, 2, "1,3", "1", false, true, 5 }, Arm{ 2, -1, "1,3", nullptr }, Arm{ 2, -1, "1,3", "3" } }) {
         std::vector<std::string> env = kSplitEnv;
         env.push_back("RADIANCE_PP_ISSUE_AHEAD=1");
         if (a.fe) env.push_back("RADIANCE_PP_FOLLOWER_EMBED=1");
@@ -5923,7 +5923,7 @@ TEST(d80_post_commit_issue_ahead_of_drafted_lanes_keeps_one_process_tokens) {
         pp.model = worldds().llama_rad;
         if (a.val) pp.lenv_more.push_back(std::string("RADIANCE_PP_POST_AHEAD=") + a.val);
         const bool up = pp.start(a.cut, cat(spec, lane_shape(a.lanes)), env);
-        if (a.val && !std::strcmp(a.val, "2")) {   /* refused by name: the leader's loop stops at its start */
+        if (a.val && !std::strcmp(a.val, "3")) {   /* refused by name: the leader's loop stops at its start (2 = D80c's: d80c_*) */
             if (up) {
                 (void)drafted_set(pp.port);
                 kill(pp.lead.child.pid, SIGTERM);
@@ -5931,8 +5931,8 @@ TEST(d80_post_commit_issue_ahead_of_drafted_lanes_keeps_one_process_tokens) {
             (void)pp.lead.finish(60);
             (void)pp.fol.finish(30);
             const std::string llog = pp.lead.output();
-            const bool named = llog.find("RADIANCE_PP_POST_AHEAD=2: only 1 (tp8 loop D80) or 0") != std::string::npos;
-            if (!named) fprintf(stderr, "    POST_AHEAD=2:\n%s\n", tail(llog, 20).c_str());
+            const bool named = llog.find("RADIANCE_PP_POST_AHEAD=3: only 1 (tp8 loop D80), 2 (+ D80c) or 0") != std::string::npos;
+            if (!named) fprintf(stderr, "    POST_AHEAD=3:\n%s\n", tail(llog, 20).c_str());
             CHECK(named);
             continue;
         }
@@ -5995,6 +5995,137 @@ TEST(d80_post_commit_issue_ahead_of_drafted_lanes_keeps_one_process_tokens) {
         }
     }
 }
+/* tp8 loop D80c's load: two long drafted requests, then four newcomers 150 ms apart while they decode -- at BEST's shape each
+ * newcomer lands on a decode lane that holds a decoding request, its prompt lent whole to a BG lane (M8), i.e. AWAY. */
+std::vector<Drafted> away_set(int port) {
+    std::vector<std::future<Drafted>> f;
+    for (uint64_t s : { 31, 32 })
+        f.push_back(std::async(std::launch::async, [port, s] { return complete_drafted(port, prompt_ids(s, 50 + 7 * s), 72); }));
+    for (uint64_t s : { 33, 34, 35, 36 }) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        f.push_back(std::async(std::launch::async, [port, s] { return complete_drafted(port, prompt_ids(s, 90 + 5 * s), 20); }));
+    }
+    std::vector<Drafted> out;
+    for (auto& x : f) out.push_back(x.get());
+    return out;
+}
+
+/* tp8 loop D80c (RADIANCE_PP_POST_AHEAD=2, the leader): D80's post-commit issue-ahead also on a lane whose other running requests
+ * are all AWAY -- a newcomer lent whole to a BG lane with its first token's piece (Scheduler::step_next_post) -- so the lane's
+ * decoding sequences' next step is planned after the commit and the newcomer joins at the step after. Every request's tokens are
+ * one process's at BEST's shape (4 lanes BG 2, READY_FIRST, W(1,3)), with the KV-copy check every 4 trunk steps and D51's tail
+ * band (pp_tband 5, START DC8S's t5: the start D51 + D80 is next), and at 3 lanes BG 1 W(0,3); at 2 the run counts steps planned
+ * beside an away newcomer (> 0: the case ran), at 1 the same load counts them declined as 'a newcomer away' (> 0) and plans none
+ * so; a value other than 0 / 1 / 2 is refused by name. A run where no newcomer happened to be away at a commit is retried (up to 3
+ * runs; timing on the host decides where the newcomers land). */
+TEST(d80c_post_ahead_beside_an_away_newcomer_keeps_one_process_tokens) {
+    REQUIRE(worldds().ok);
+    const std::vector<std::string> spec = { "--num-speculative-tokens", "3" };
+    std::vector<Drafted> ref;
+    {
+        Serving one;
+        one.model = worldds().llama_rad;
+        REQUIRE(one.start("", cat(spec, { "--max-num-seqs", "6" })));
+        ref = away_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    REQUIRE_EQ(ref.size(), (size_t)6);
+    struct Arm { int lanes; int bg; const char* cut; const char* val; bool kvc = false; int tband = 0; };
+    for (const Arm a : { Arm{ 4, 2, "1,3", "2" }, Arm{ 4, 2, "1,3", "1" }, Arm{ 4, 2, "1,3", "2", true, 5 }, Arm{ 3, 1, "0,3", "2" },
+                         Arm{ 4, 2, "1,3", "3" } }) {
+        std::vector<std::string> env = kSplitEnv;
+        env.push_back("RADIANCE_PP_ISSUE_AHEAD=1");
+        env.push_back(std::string("RADIANCE_PP_BG_LANE=") + std::to_string(a.bg));
+        env.push_back("RADIANCE_PP_READY_FIRST=1");
+        if (a.tband) {
+            env.push_back("RADIANCE_LLAMA_PP_TBAND=1");
+            env.push_back("RADIANCE_LLAMA_PP_TBAND_COPY=1");
+            env.push_back("RADIANCE_PP_TAIL_BAND=" + std::to_string(a.tband));
+            env.push_back("RADIANCE_PP_NODE_IDLE=1");
+            env.push_back("RADIANCE_PP_LOAD_REPORT_MS=25");
+        }
+        if (a.kvc) {
+            env.push_back("RADIANCE_LLAMA_PP_KVCOPY=1");
+            env.push_back("RADIANCE_PP_KV_CHECK=4");
+        }
+        const bool bad = !std::strcmp(a.val, "3");
+        for (int attempt = 0; attempt < (bad ? 1 : 3); ++attempt) {
+            Serving pp;
+            pp.model = worldds().llama_rad;
+            pp.lenv_more.push_back(std::string("RADIANCE_PP_POST_AHEAD=") + a.val);
+            const bool up = pp.start(a.cut, cat(spec, lane_shape(a.lanes)), env);
+            if (bad) {   /* refused by name: the leader's loop stops at its start */
+                if (up) {
+                    (void)away_set(pp.port);
+                    kill(pp.lead.child.pid, SIGTERM);
+                }
+                (void)pp.lead.finish(60);
+                (void)pp.fol.finish(30);
+                const std::string llog = pp.lead.output();
+                const bool named = llog.find("RADIANCE_PP_POST_AHEAD=3: only 1 (tp8 loop D80), 2 (+ D80c) or 0") != std::string::npos;
+                if (!named) fprintf(stderr, "    POST_AHEAD=3:\n%s\n", tail(llog, 20).c_str());
+                CHECK(named);
+                break;
+            }
+            REQUIRE(up);
+            const std::vector<Drafted> got = away_set(pp.port);
+            kill(pp.lead.child.pid, SIGTERM);
+            CHECK_EQ(pp.lead.finish(60), 0);
+            CHECK_EQ(pp.fol.finish(30), 0);
+            const std::string llog = pp.lead.output(), flog = pp.fol.output();
+            REQUIRE_EQ(ref.size(), got.size());
+            int differ = 0;
+            long long accepted = 0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                CHECK(!got[i].tok.empty());
+                if (ref[i].tok != got[i].tok) ++differ;
+                accepted += got[i].accepted;
+            }
+            long long n_post = -1;
+            const char* key = " lane steps' heads issued in their lane's drafter wait after the commit";
+            if (const size_t at = llog.rfind(key); at != std::string::npos)
+                if (const size_t b = llog.rfind("two-node pipeline: ", at); b != std::string::npos) n_post = std::atoll(llog.c_str() + b + 19);
+            const char* k2 = "step_next_post declined by why (tp8 loop D80c) over the run -- ";
+            long long w[9] = { -1, -1, -1, -1, -1, -1, -1, -1, -1 };
+            int got_w = 0;
+            if (const size_t at = llog.rfind(k2); at != std::string::npos)
+                got_w = std::sscanf(llog.c_str() + at + std::strlen(k2),
+                                    "just committed state %lld, a request waiting / a held prompt %lld, a newcomer away on another lane "
+                                    "%lld (planned beside one at RADIANCE_PP_POST_AHEAD=2: %lld), another request outside the step %lld, "
+                                    "a hybrid lookup %lld, a row not decoding / lent / ended %lld, a PRD replay %lld, KV / context / build "
+                                    "%lld", &w[0], &w[1], &w[2], &w[3], &w[4], &w[5], &w[6], &w[7], &w[8]);
+            long long kv_ok = 0;
+            for (size_t at = 0; (at = flog.find("on both nodes (", at)) != std::string::npos; ++at) ++kv_ok;
+            fprintf(stderr, "    D80c POST_AHEAD=%s, %d lanes BG %d W(%s)%s%s (run %d): %d of %zu prompts differ; %lld accepted; heads issued in "
+                            "the drafter wait %lld; declined: state %lld, waiting %lld, AWAY %lld (planned beside one %lld), other %lld, "
+                            "entry %lld, replay %lld, KV %lld; KV checks equal %lld\n", a.val, a.lanes, a.bg, a.cut,
+                    a.kvc ? " + KV check 4" : "", a.tband ? " + tail band 5" : "", attempt + 1, differ, ref.size(), accepted, n_post,
+                    w[0], w[1], w[2], w[3], w[4], w[6], w[7], w[8], kv_ok);
+            if (differ) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
+            CHECK_EQ(differ, 0);
+            CHECK(accepted > 0);
+            CHECK_EQ(got_w, 9);
+            if (got_w != 9) fprintf(stderr, "    leader:\n%s\n", tail(llog, 30).c_str());
+            CHECK(n_post > 0);
+            const bool two = !std::strcmp(a.val, "2");
+            CHECK_EQ(two, llog.find("RADIANCE_PP_POST_AHEAD=2 -- D80 (below) and also beside a newcomer AWAY") != std::string::npos);
+            if (!two) CHECK_EQ(w[3], 0LL);   /* POST_AHEAD=1 plans none beside an away newcomer */
+            if (a.kvc) {
+                CHECK(kv_ok >= 4);
+                CHECK(flog.find("NOT the owner's bytes") == std::string::npos);
+            }
+            /* the case ran: at 2 steps planned beside an away newcomer, at 1 declines counted as 'a newcomer away' */
+            const bool ran = two ? w[3] > 0 : w[2] > 0;
+            if (ran || attempt == 2) {
+                CHECK(ran);
+                break;
+            }
+            fprintf(stderr, "      (no newcomer away at a commit in this run: again)\n");
+        }
+    }
+}
+
 /* tp8 loop D68 (RADIANCE_PP_NODE_IDLE_PARTS=1 beside NODE_IDLE, either node; log only): the DSpark-drafted pipeline with the parts'
  * card time kept by kind, phase and sequences -- the leader's heads and its tails with their sampler + drafter, the follower's
  * passes -- serves one process's tokens at 2 lanes W(1,3), 3 lanes W(0,3) and BEST's shape (4 lanes BG 2, READY_FIRST, the stretch

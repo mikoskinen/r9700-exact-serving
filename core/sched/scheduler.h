@@ -565,6 +565,17 @@ public:
      * the lane holds anything else (a request waiting or prefilling, a running one the step did not carry, a lent piece), and
      * on step_next's own refusals; then step() plans after the drafter as before. promote_next() opens it, as step_next's. */
     const RadBatch* step_next_post();
+    /* tp8 loop D80c (RADIANCE_PP_POST_AHEAD=2, the leader's lanes): step_next_post also plans a lane whose running requests outside
+     * the step are all AWAY -- a newcomer lent whole to another lane (M8's BG lanes), its whole prompt computed or lent
+     * (n_computed + lent >= prompt) with its first token's piece among them (lent_tok): nothing in it is this lane's to plan
+     * until that piece commits, and the step carries the same rows step() would plan for the lane's decoding sequences. Its
+     * first decode step then follows the lane's next step() (as with D10's issue-ahead, which never asked). Off = as D80.
+     * Counted by why step_next_post declined (kPostNo*; post_why_n), and the steps planned beside an away newcomer. */
+    enum { kPostNoState, kPostNoQueue, kPostNoAway, kPostNoOther, kPostNoHybrid, kPostNoEntry, kPostNoReplay, kPostNoKv,
+           kPostNoN };
+    void    set_post_away(bool on) { post_away_ = on; }
+    int64_t post_why_n(int k) const { return k >= 0 && k < kPostNoN ? post_no_[k] : 0; }
+    int64_t post_away_n() const { return post_away_n_; }
     /* Whether the step just issued likely ends every request it carries; step_next_locked then
      * issues nothing behind it. */
     bool            ends_every_request() const;
@@ -1068,6 +1079,10 @@ private:
     bool    hybrid_ = false;
     int     hybrid_match_ = LookupGate::kLongMatch;
     int64_t hybrid_lookup_ = 0, hybrid_head_ = 0, hybrid_unahead_ = 0;
+    /* tp8 loop D80c (set_post_away / post_why_n): the engine thread's own counters (step_next_post runs under mu_) */
+    bool    post_away_ = false;
+    int64_t post_no_[kPostNoN] = {};
+    int64_t post_away_n_ = 0;
     /* Drafts verified and accepted, the head's and prompt lookup's (fn4 "accept"). */
     int64_t acc_head_d_ = 0, acc_head_a_ = 0, acc_look_d_ = 0, acc_look_a_ = 0;
     /* Lever DL (set_lend_view). The lend's state and transition count as the cycle opened
