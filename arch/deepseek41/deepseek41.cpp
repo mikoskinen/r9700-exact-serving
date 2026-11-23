@@ -582,6 +582,12 @@ struct Dsp {
     rad_buf wacc = 0;
     rad_op wpre = 0, wadd = 0;
     std::vector<rad_op> wcut_add;
+    /* DRAFTER track round 127, lever W1P (RADIANCE_DS41_DSPARK_W1P=1 declares and sets dspark_mhr + 262144, =0 declares it off;
+     * needs RADIANCE_DS41_WALK_WM=1 and world 4): libr4d's dspark_walk_step_ag -- a WMMA scoring step whose last block gathers the
+     * keys itself -- for steps 0 .. steps - 1 in place of dspark_walk_step + the all_gather (wag); the last merge stays wstep's.
+     * wagst at the drafter's block, wcut_ag[H] at each DHD depth H, Short::wagst at a short block. Empty: not declared. */
+    std::vector<rad_op> wagst;
+    std::vector<std::vector<rad_op>> wcut_ag;
     /* DRAFTER track round 57, lever DHS (RADIANCE_DS41_DSPARK_HS=1 declares; fn4 dspark_hs 0 / 1 in process): at a DHD-cut
      * query pass (n_out = S x H, H < block, the W1 cut walk) the LAST stage's post-attention ops run on the S x H head rows
      * only -- hs_go gathers the attention output rows by out_ids into d.q (dead past the last attention), hs_gh the streams
@@ -636,6 +642,7 @@ struct Dsp {
         std::vector<rad_op> attn_q;   /* lever DQR: each stage's fused form at the short block's window (0: not declared) */
         rad_op wpre = 0, wadd = 0;    /* lever WSP: step 0's parts at the short block (anchor pitch S, steps S) */
         rad_op cwk = 0;               /* lever CWK: the confidence head's keys form at S */
+        std::vector<rad_op> wagst;    /* lever W1P: the scoring steps with their gather at S (empty: not declared) */
     };
     std::vector<int64_t> sblks;   /* the env's lengths, in its order */
     std::vector<Short> sh;        /* the declared sets (empty: none, or not served -- sbwhy) */
@@ -2398,9 +2405,13 @@ static int dmr_raw() {   /* the switch's value: level (v & 7) + lever DPR's bit 
         const int dcz = cz && cz[0] == '1' && !cz[1] ? 131072 : 0;
         if (cz && *cz && !dcz && std::strcmp(cz, "0"))
             fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_CWK=%s is not 0 / 1: lever CWK not declared\n", cz);
+        const char* wz = std::getenv("RADIANCE_DS41_DSPARK_W1P");   /* lever W1P (round 127): 1 = on at start, 0 = declared, off */
+        const int dwz = wz && wz[0] == '1' && !wz[1] ? 262144 : 0;
+        if (wz && *wz && !dwz && std::strcmp(wz, "0"))
+            fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_W1P=%s is not 0 / 1: lever W1P not declared\n", wz);
         int unread = -1;
         g_sw_dmr.compare_exchange_strong(unread, (e && e[0] >= '1' && e[0] <= '7' && !e[1] ? e[0] - '0' : 0) | dp | dq | dr | dk |
-                                                     dg | dz | dgz | dfz | dkz | dlz | doz | dcz);
+                                                     dg | dz | dgz | dfz | dkz | dlz | doz | dcz | dwz);
         v = g_sw_dmr.load(std::memory_order_relaxed);
     }
     return v;
@@ -2572,6 +2583,23 @@ static int cwk_env() {
     return !std::strcmp(q, "0") || !std::strcmp(q, "1") ? 1 : -1;
 }
 static bool cwk_now() { return (dmr_raw() & 131072) != 0; }
+/* Lever W1P (DRAFTER track 23.11.2026 round 127; dspark_mhr + 262144, start env RADIANCE_DS41_DSPARK_W1P=1 declares it and sets the
+ * bit, =0 declares it off; unset declares nothing): the W1 walk's scoring steps as libr4d's dspark_walk_step_ag -- the WMMA step
+ * whose LAST block (a ticket in the first key slot's padding) runs ar_gather_4rank's one-shot push / handshake / placement for the
+ * step's key slots as a one-block launch on the all_gather's own instance -- in place of dspark_walk_step + the all_gather between
+ * two steps: one dispatch a step fewer (lq262 stamps: step -> all_gather gap 7.1-8.5 us at steps >= 1, the gather 6.6-7.5 us, the
+ * gather -> next step gap 4.0-4.1 us). The keys, the gathered bytes (a slot's padding included) and the tokens are today's bit for
+ * bit (rule A; r4d_selftest --case dspark_walk_step_ag_4rank). Declared only at world 4 with RADIANCE_DS41_WALK_WM=1 (the WMMA form
+ * the op runs; libr4d refuses it otherwise) and a libr4d with the op; the step 0 of a WSP pass stays part 2 + all_gather. */
+static int w1p_env() {
+    const char* q = std::getenv("RADIANCE_DS41_DSPARK_W1P");
+    if (!q || !*q) return 0;
+    if (std::strcmp(q, "0") && std::strcmp(q, "1")) return -1;
+    const char* wm = std::getenv("RADIANCE_DS41_WALK_WM");
+    return wm && wm[0] == '1' && !wm[1] ? 1 : -2;
+}
+static bool w1p_now() { return (dmr_raw() & 262144) != 0; }
+static std::atomic<long long> g_w1p_passes{0};   /* the first-pass line */
 static std::atomic<long long> g_cwk_passes{0};   /* the first-pass line */
 static std::atomic<int> g_dsp_sl2{0};   /* lever SL2: the LAST stage's shexp_lane word (g_dsp_sdf's value + kMoeLateBit; set at each query pass) */
 static std::atomic<long long> g_sl2_passes{0};   /* the first-pass line */
@@ -3510,7 +3538,7 @@ extern "C" int rad_fn4_accepts(const char* name, int value) {
         return value == 0 || (value == 1 && g_sw_walk_ok.load(std::memory_order_relaxed)) ||
                (value == 2 && g_sw_walk2_ok.load(std::memory_order_relaxed)) ||
                (value == 3 && g_sw_walk_ok.load(std::memory_order_relaxed) && g_sw_walk3_ok.load(std::memory_order_relaxed)) ? 1 : -1;
-    if (!std::strcmp(name, "dspark_mhr")) return value >= 0 && value <= 262143 && !(value & 57344) ? 1 : -1;   /* lever DMR (2: + fold c; 3: + pcn; 4: + DML; 5: + DOF; 6: + SDD; 7: + EMA; + 8: lever DPR; + 16: lever DPH; + 32: lever DQR; + 64: lever DKP; + 128: lever EMG; + 256: lever PFX; + 512: lever GSE; + 1024: lever DSF on GSE; + 2048: lever A8K; + 4096: lever SL2; + 65536: lever PWO; + 131072: lever CWK; 8192 / 16384 / 32768 unused here) */
+    if (!std::strcmp(name, "dspark_mhr")) return value >= 0 && value <= 524287 && !(value & 57344) ? 1 : -1;   /* lever DMR (2: + fold c; 3: + pcn; 4: + DML; 5: + DOF; 6: + SDD; 7: + EMA; + 8: lever DPR; + 16: lever DPH; + 32: lever DQR; + 64: lever DKP; + 128: lever EMG; + 256: lever PFX; + 512: lever GSE; + 1024: lever DSF on GSE; + 2048: lever A8K; + 4096: lever SL2; + 65536: lever PWO; + 131072: lever CWK; + 262144: lever W1P; 8192 / 16384 / 32768 unused here) */
     if (!std::strcmp(name, "dspark_hs"))   /* lever DHS: refused at 1 only where a rank tried its declare and failed; a node
                                               * that never declared it (the pipeline's follower: no drafter) takes the value and
                                               * issues as before (rad_fn4_value reports what the issue reads: hs_now) */
@@ -6022,6 +6050,26 @@ static rad_op wsp_part(RadBuilder* b, Model& m, const Geom& g, int pt, int64_t s
     return w && rad_op_resolved(b, w) ? w : (rad_op)0;
 }
 
+/* Lever W1P (w1p_env's comment): dspark_walk_step_ag for steps 0 .. steps - 1 at the anchor pitch `astr` on the walk's planes
+ * (the keys of step l at rows [l * wseqs, ..), its gathered rows the same rows of wgath); empty when any is not served. Its
+ * instance is the all_gather's: world_size = the world, numel = the gather's bound (ds41walk::gather_numel). */
+static std::vector<rad_op> w1p_steps(RadBuilder* b, Model& m, const Geom& g, int64_t steps, int64_t astr) {
+    auto& d = m.dsp;
+    std::vector<rad_op> v;
+    if (w1p_env() <= 0 || g.world != 4 || !d.wfill || !rad_op_declared(b, "dspark_walk_step_ag")) return v;
+    for (int64_t l = 0; l < steps; ++l) {
+        const rad_op w = op(b, "dspark_walk_step_ag",
+                            { RAD_RANGE("M", 1, d.wseqs), RAD_INT("step", l), RAD_INT("steps", steps), RAD_INT("rank", d.rank),
+                              RAD_INT("n_vocab", m.c.n_vocab), RAD_INT("N", g.n_vocab), RAD_INT("vocab_off", g.vocab_off),
+                              RAD_INT("world", g.world), RAD_INT("anchor_stride", astr), RAD_STR("dtype", "f32"),
+                              RAD_INT("world_size", g.world), RAD_INT("numel", ds41walk::gather_numel(d.wseqs)) },
+                            { d.mk1, d.mk2 }, { d.logits, d.wgath, d.wkeys }, { d.wkeys, d.tokens, d.wgath });
+        if (!w || !rad_op_resolved(b, w)) return {};
+        v.push_back(w);
+    }
+    return v;
+}
+
 /* Everything of the drafter past the trunk's head (declaration order is the buffer planner's
  * liveness: the drafter's passes run after the whole trunk step, as arch/llama_fp8 declares its own). */
 static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
@@ -6663,6 +6711,29 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
         if (wok) {
             g_sw_walk_ok.store(1, std::memory_order_relaxed);
             if (!d.wstep2.empty()) g_sw_walk2_ok.store(1, std::memory_order_relaxed);
+            /* lever W1P: the scoring steps with their gather, at the block and at each DHD depth (w1p_env's comment) */
+            if (w1p_env() != 0 && g.world > 1) {
+                d.wagst = w1p_steps(b, m, g, d.block, d.block);
+                if (!d.wagst.empty() && !d.wcut.empty()) {
+                    d.wcut_ag.assign((size_t)d.block, {});
+                    for (int64_t H = 1; H < d.block; ++H)
+                        if ((d.wcut_ag[(size_t)H] = w1p_steps(b, m, g, H, d.block)).empty()) { d.wcut_ag.clear(); break; }
+                }
+                const int we = w1p_env();
+                const char* why = we == -1 ? "RADIANCE_DS41_DSPARK_W1P is not 0 / 1"
+                                : we == -2 ? "RADIANCE_DS41_WALK_WM=1 is not set (the op runs the WMMA form only)"
+                                : g.world != 4 ? "the world is not 4"
+                                : !rad_op_declared(b, "dspark_walk_step_ag") ? "no loaded kernel plugin has the op dspark_walk_step_ag"
+                                : d.wagst.empty() ? "no kernel serves dspark_walk_step_ag at the walk's shape" : nullptr;
+                rad_note(b, "DSpark lever W1P %s%s", why ? "NOT declared: " : "declared", why ? why : "");
+                if (ctx->rank == 0 && !ctx->shape_probe)
+                    fprintf(stderr, "radiance: deepseek41: DSpark lever W1P (RADIANCE_DS41_DSPARK_W1P=%s, dspark_mhr + 262144, %s at start) "
+                                    "%s%s: the W1 walk's scoring steps %s\n",
+                            std::getenv("RADIANCE_DS41_DSPARK_W1P"), w1p_now() ? "on" : "off", why ? "NOT declared: " : "declared",
+                            why ? why : "", why ? "stay dspark_walk_step + all_gather"
+                                                : d.wcut_ag.empty() ? "gather their keys in their last block (the drafter's block; DHD cuts: today's)"
+                                                                    : "gather their keys in their last block (the drafter's block and every DHD depth)");
+            }
             if (d.wpre && d.wadd) {   /* lever WSP: 3 takes; a start at 1 goes to 3 */
                 g_sw_walk3_ok.store(1, std::memory_order_relaxed);
                 int one = 1;
@@ -6850,6 +6921,7 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                 if (!w || !rad_op_resolved(b, w)) sbwhy = "dspark_walk_step at the short block: no kernel serves it";
                 z.wstep.push_back(w);
             }
+            if (!sbwhy && !d.wagst.empty()) z.wagst = w1p_steps(b, m, g, SB, SB);   /* lever W1P at the short block */
             /* lever WSP: step 0's parts at SB (anchor pitch SB, steps SB); none declared -> the short block keeps step 0 whole */
             if (!sbwhy && d.wpre && d.wadd) {
                 z.wpre = wsp_part(b, m, g, 1, SB, SB);
@@ -10096,8 +10168,18 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
         const bool wsp = wsp_kind == 1 && wsp_add == d.wcut_add[(size_t)hb];   /* lever WSP: the keys zeroed and step 0's products made */
         if (wsp_l1) rad_lane_join(x, 1, 0);   /* part 1's acc / keys on lane 1: in front of part 2 (and of any fill of the keys) */
         if (!wsp) RAD_ISSUE_N(x, d.wfill, KR, brows(d.wkeys, KR));
+        /* lever W1P: the scoring steps with their gather at this depth (w1p_env's comment) */
+        const std::vector<rad_op>* wagc = w1p_now() && (size_t)hb < d.wcut_ag.size() && !d.wcut_ag[(size_t)hb].empty()
+                                              ? &d.wcut_ag[(size_t)hb] : nullptr;
         for (int64_t l = 0; l < hb; ++l) {
             const int64_t r0 = ds41walk::step_row(l, WS);
+            if (wagc && !(wsp && l == 0)) {
+                RAD_ISSUE_N(x, (*wagc)[(size_t)l], S, brows(d.logits, N), anchor,
+                            l ? brow_slice(d.wgath, ds41walk::step_row(l - 1, WS), S, GW) : RAD_NONE, RAD_W(d.mk1),
+                            RAD_W(d.mk2), brow_slice(d.wkeys, r0, S, KC), brows(d.tokens, S), brow_slice(d.wgath, r0, S, GW));
+                if (l == hb - 1 && !cwk_issue(hb, KR)) return;   /* lever CWK: behind the step (its gathered rows unread) */
+                continue;
+            }
             if (wsp && l == 0)
                 RAD_ISSUE_N(x, wsp_add, S, brows(d.logits, N), RAD_NONE, RAD_W(d.mk1), RAD_W(d.mk2), brows(d.wacc, S),
                             brow_slice(d.wkeys, r0, S, KC));
@@ -10137,8 +10219,21 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
         const bool wsp = wsp_kind == 2 && wsp_add == (lo ? lo->wadd : d.wadd);   /* lever WSP: keys zeroed, products made */
         if (wsp_l1) rad_lane_join(x, 1, 0);   /* part 1's acc / keys on lane 1: in front of part 2 (and of any fill of the keys) */
         if (!wsp) RAD_ISSUE_N(x, d.wfill, KR, brows(d.wkeys, KR));
+        /* lever W1P: the scoring steps with their gather (form 0 = the WMMA form only: not at dspark_walk 2's form 1) */
+        const std::vector<rad_op>& wagv = lo ? lo->wagst : d.wagst;
+        const bool w1p = w1p_now() && !wagv.empty() && &wst == &(lo ? lo->wstep : d.wstep);
+        if (w1p && g.rank == 0 && g_w1p_passes.fetch_add(1, std::memory_order_relaxed) == 0)
+            fprintf(stderr, "radiance: deepseek41: lever W1P: first query pass issued with the walk's gathers in its scoring steps (%lld "
+                            "sequences, %lld steps; counted at issue: a recorded pass once)\n", (long long)S, (long long)blk);
         for (int64_t l = 0; l < blk; ++l) {
             const int64_t r0 = ds41walk::step_row(l, WS);
+            if (w1p && !(wsp && l == 0)) {
+                RAD_ISSUE_N(x, wagv[(size_t)l], S, brows(d.logits, N), anchor,
+                            l ? brow_slice(d.wgath, ds41walk::step_row(l - 1, WS), S, GW) : RAD_NONE, RAD_W(d.mk1),
+                            RAD_W(d.mk2), brow_slice(d.wkeys, r0, S, KC), brows(d.tokens, S), brow_slice(d.wgath, r0, S, GW));
+                if (l == blk - 1 && !cwk_issue(blk, KR)) return;   /* lever CWK: behind the step (its gathered rows unread) */
+                continue;
+            }
             if (wsp && l == 0)
                 RAD_ISSUE_N(x, wsp_add, S, brows(d.logits, N), RAD_NONE, RAD_W(d.mk1), RAD_W(d.mk2), brows(d.wacc, S),
                             brow_slice(d.wkeys, r0, S, KC));
