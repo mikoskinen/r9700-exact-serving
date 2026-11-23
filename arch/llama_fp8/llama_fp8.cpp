@@ -41,6 +41,7 @@
 #define LLAMA_QUANT "fp8_e4m3"
 #endif
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -55,6 +56,18 @@
 namespace LLAMA_NS {
 
 using namespace rad::arch;
+
+/* tp8 loop D82 (b): the DSpark declares of this process that were asked for lever DHD's cut query pass (the engine's env
+ * RADIANCE_DRAFT_HEAD_CUT, unless RADIANCE_LLAMA_DSPARK_CUT=0) and declared its walks / did not; rad_draft_head_cut_ok's answer. */
+static std::atomic<int> g_ds_cut_ok{0}, g_ds_cut_no{0};
+static bool ds_cut_asked() {
+    const char* v = std::getenv("RADIANCE_DRAFT_HEAD_CUT");
+    const char* o = std::getenv("RADIANCE_LLAMA_DSPARK_CUT");
+    return v && *v && std::strcmp(v, "0") && !(o && !std::strcmp(o, "0"));
+}
+[[maybe_unused]] static int ds_cut_ok() {
+    return g_ds_cut_ok.load(std::memory_order_relaxed) > 0 && g_ds_cut_no.load(std::memory_order_relaxed) == 0 ? 1 : 0;
+}
 
 struct Layer {
     AttnFP8 attn;
@@ -367,9 +380,12 @@ static int declare_dspark(RadBuilder* b, const RadModelMeta* meta, const RadBuil
 
     /* The same lm_head sources as the trunk's head (embedding as the tied alternative), so both
      * project onto one vocabulary. */
+    /* tp8 loop D82 (b): lever DHD's cut query pass, declared with the engine's env (rad_block_dspark.h op_sel_cut) */
+    m.ds.head_cut = ds_cut_asked();
     RAD_ARCH_TRY(m.ds.declare(b, nm, dg, dc, base_layer, m.kv_draft, m.w_tok, "draft",
                               nm.ckpt("lm_head.weight"), nm.ckpt("model.embed_tokens.weight"),
                               dw));
+    if (m.ds.head_cut) (m.ds.head_cut_served() ? g_ds_cut_ok : g_ds_cut_no).fetch_add(1, std::memory_order_relaxed);
     m.have_ds = true;
 
     /* Block drafter: a context pass mirroring the trunk step, then one pass filling the whole
@@ -1299,4 +1315,10 @@ LLAMA_PLUGIN_X(LLAMA_NS, "llama", LLAMA_QUANT, "0.1.0",
                "LLaMA-shaped decoders (MiniCPM5, Llama 3, and every derivative that reports "
                "model_type llama), block-scaled fp8 weights and fp8 activations")
 #endif
+/* tp8 loop D82: lever DHD's capability, asked by the engine's bring-up after declare before it takes RADIANCE_DRAFT_HEAD_CUT=1:
+ * 1 when every DSpark declare of this process that was asked for the cut query pass declared its walks (rad_block_dspark.h
+ * op_sel_cut), else 0 (none asked: RADIANCE_LLAMA_DSPARK_CUT=0, or no DSpark drafter). */
+extern "C" int rad_draft_head_cut_ok(void) {
+    return LLAMA_NS::ds_cut_ok();
+}
 #endif

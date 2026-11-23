@@ -119,6 +119,8 @@
 #include "rad_arch.h"
 #include "rad_fp8.h"
 
+#include <vector>
+
 namespace rad {
 namespace arch {
 
@@ -234,6 +236,15 @@ struct Dspark {
     rad_op op_gather = 0, op_dquant = 0, op_dlogits = 0, op_dtopk = 0;
     rad_op op_dgather = 0, op_dmerge = 0;   /* the vocab-parallel pair; 0 when the head is whole */
     rad_op op_sel = 0;
+    /* tp8 loop D82 (b): lever DHD's cut query pass (RADIANCE_DRAFT_HEAD_CUT=1 + fn4 draft_head_cut 1: the engine runs the head on
+     * the first H rows of each block, n_out = sequences x H, H < steps()). A plugin that serves it sets `head_cut` before declare;
+     * declare then adds the walk at each depth H = 1 .. steps() - 1 (op_sel_cut[H]: dflash_select at steps H over the head's
+     * packed rows s * H + l, anchor_stride block, writing the first H columns of `tokens` at its declared pitch) -- the first H
+     * steps of the whole block's greedy walk, so the same first H drafts. Empty (no op declared) unless asked, or when any depth's
+     * walk does not resolve; then a cut pass is not served and the plugin says so (rad_draft_head_cut_ok). */
+    bool                head_cut = false;
+    std::vector<rad_op> op_sel_cut;
+    bool head_cut_served() const { return !op_sel_cut.empty(); }
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int base_layer,
                  rad_kvgroup group, rad_weight tok_embd, const char* ck_prefix,
@@ -673,6 +684,25 @@ inline int Dspark::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
                               RAD_INT("anchor_stride", cfg.block), RAD_STR("dtype", g.dtype)),
                    RAD_WEIGHTS(w_mk1, w_mk2)),
                {w.cand, w.unary}, {w.tokens});
+    /* tp8 loop D82 (b): the walk at each cut depth (op_sel_cut's comment) */
+    op_sel_cut.clear();
+    if (head_cut && op_sel) {
+        std::vector<rad_op> cut((size_t)cfg.steps(), 0);
+        bool ok = true;
+        for (int64_t H = 1; H < cfg.steps() && ok; ++H) {
+            cut[(size_t)H] = rw(b, RAD_OP(b, "dflash_select",
+                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs), RAD_INT("steps", H),
+                                          RAD_INT("top_k", cfg.top_k), RAD_INT("rank", cfg.rank),
+                                          RAD_INT("n_vocab", g.n_vocab_all),
+                                          RAD_INT("anchor_stride", cfg.block), RAD_STR("dtype", g.dtype)),
+                               RAD_WEIGHTS(w_mk1, w_mk2)),
+                           {w.cand, w.unary}, {w.tokens});
+            ok = cut[(size_t)H] && rad_op_resolved(b, cut[(size_t)H]);
+        }
+        if (ok) op_sel_cut = std::move(cut);
+        rad_note(b, "DSpark lever DHD: the walk %sdeclared at head depths 1 .. %lld (RADIANCE_DRAFT_HEAD_CUT; tp8 loop D82)",
+                 ok ? "" : "NOT ", (long long)(cfg.steps() - 1));
+    }
 
     return RAD_OK;
 }
@@ -804,6 +834,16 @@ inline void Dspark::step(RadCtx* c, const RadBatch* batch) const {
     } else {
         RAD_ISSUE_N(c, op_dtopk, S, brows(w.dlog, S), brows(w.cand, S), brows(w.unary, S),
                     RAD_NONE);
+    }
+    /* tp8 loop D82 (b): a pass whose head the engine cut to the first H rows of each block (n_out = sequences x H, H < steps())
+     * walks H steps over those packed rows and writes the first H columns of `tokens` (its declared pitch, which the engine
+     * reads the proposals at); every other pass, and every pass with no cut declared, issues the whole block's walk as before. */
+    const int64_t hc = batch->n_seq > 0 && S % batch->n_seq == 0 ? S / batch->n_seq : 0;
+    if (hc >= 1 && hc < cfg.steps() && (size_t)hc < op_sel_cut.size() && op_sel_cut[(size_t)hc]) {
+        RAD_ISSUE_N(c, op_sel_cut[(size_t)hc], batch->n_seq, brows(w.cand, S), brows(w.unary, S), RAD_NONE,
+                    praw(batch->token_ids, RAD_I32, T), RAD_W(w_mk1), RAD_W(w_mk2),
+                    bcol(w.tokens, 0, hc, batch->n_seq));
+        return;
     }
     /* RAD_NONE in the third slot is the absent hidden projection: the bigram form. */
     RAD_ISSUE_N(c, op_sel, batch->n_seq, brows(w.cand, S), brows(w.unary, S), RAD_NONE,
