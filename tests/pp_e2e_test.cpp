@@ -1120,6 +1120,107 @@ TEST(d85_a_rolling_kv_check_compares_every_block_at_a_kth_of_the_cost) {
     CHECK(pr.flog.find("(RADIANCE_PP_KV_CHECK_ROLL)") != std::string::npos);
 }
 
+/* tp8 loop D85b (RADIANCE_PP_KV_CHECK_ROLL_PACE=1 beside ROLL=K on the leader): each rolling check also takes the blocks the
+ * layer's held top grew by since its last check, so a sweep of [0, top) ends within K checks however fast the pool grows (lq287:
+ * D85's cursor made 0 full sweeps in 348 checks -- the pool grew faster than top / 16 a check and the kit's prefix resets
+ * restarted it). Served at W(1,3) one lane and W(2,4) two lanes with the copy on, K 8, a check every trunk step, the three D85
+ * prompts (a 300-token prompt lands mid-sweep: the top jumps): one process's tokens, every check equal, ranges consecutive;
+ * every check's count = the leader's rule read back from the follower's lines -- PACE: min(ceil(top / K) + growth since the
+ * layer's last check, top - first), D85 (the control, same K): min(ceil(top / K), top - first); under PACE no sweep spans more
+ * than K checks; the control must differ from PACE's rule somewhere (a check where the pool grew). */
+TEST(d85b_a_paced_rolling_kv_check_ends_a_sweep_within_k_checks_while_the_pool_grows) {
+    REQUIRE(world().ok);
+    const std::vector<std::vector<int32_t>> ps = { prompt_ids(851, 60), prompt_ids(852, 300), prompt_ids(853, 140) };
+    auto serve = [&](const char* cut, const std::vector<std::string>& extra, const std::vector<std::string>& env,
+                     std::string* llog, std::string* flog) {
+        std::vector<std::vector<int32_t>> out;
+        Serving sv;
+        if (!sv.start(cut, extra, env)) return out;
+        for (const auto& p : ps) out.push_back(complete(sv.port, p, 48));
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        if (*cut) CHECK_EQ(sv.fol.finish(30), 0);
+        if (llog) *llog = sv.lead.output();
+        if (flog) *flog = sv.fol.output();
+        return out;
+    };
+    const std::vector<std::string> six = { "--max-num-seqs", "6" };
+    const auto ref = serve("", six, {}, nullptr, nullptr);
+    REQUIRE_EQ(ref.size(), ps.size());
+    const int K = 8;
+    struct Arm { const char* cut; int lanes; bool pace; };
+    long long rule_differs_ctl = 0, ctl_longest = 0;
+    for (const Arm a : { Arm{ "1,3", 1, true }, Arm{ "1,3", 1, false }, Arm{ "2,4", 2, true } }) {
+        std::vector<std::string> env = { "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1", "RADIANCE_PP_KV_CHECK_ROLL=8" };
+        if (a.pace) env.push_back("RADIANCE_PP_KV_CHECK_ROLL_PACE=1");
+        if (a.lanes > 1) env = cat(kSplitEnv, env);
+        std::string llog, flog;
+        const auto got = serve(a.cut, a.lanes > 1 ? lane_shape(a.lanes) : six, env, &llog, &flog);
+        std::map<int, std::vector<std::array<long long, 3>>> by_layer;
+        long long eq = 0;
+        std::istringstream in(flog);
+        for (std::string line; std::getline(in, line);) {
+            const size_t at = line.find(" layer ");
+            if (line.find("KV-copy check after trunk step") == std::string::npos || at == std::string::npos ||
+                line.find(", blocks [") == std::string::npos || line.find("on both nodes (") == std::string::npos)
+                continue;
+            ++eq;
+            int layer = -1;
+            long long b0 = -1, b1 = -1, top = -1;
+            if (std::sscanf(line.c_str() + at, " layer %d, blocks [%lld, %lld) of %lld", &layer, &b0, &b1, &top) != 4) continue;
+            by_layer[layer].push_back({ b0, b1, top });
+        }
+        long long not_next = 0, rule_bad = 0, grew = 0, sweeps = 0, longest = 0;
+        for (const auto& kv : by_layer) {
+            const auto& r = kv.second;
+            long long from = -1;
+            for (size_t i = 0; i < r.size(); ++i) {
+                const long long b0 = r[i][0], cnt = r[i][1] - r[i][0], top = r[i][2];
+                if (i > 0) {
+                    const auto& p = r[i - 1];
+                    const long long expect = p[1] >= p[2] || p[1] >= top ? 0 : p[1];
+                    if (b0 != expect) ++not_next;
+                }
+                const long long growth = i > 0 && top > r[i - 1][2] ? top - r[i - 1][2] : 0;
+                grew += growth > 0;
+                const long long base = (top + K - 1) / K;
+                const long long paced = std::min(base + growth, top - b0), plain = std::min(base, top - b0);
+                if (cnt != (a.pace ? paced : plain)) ++rule_bad;
+                if (!a.pace && paced != plain) ++rule_differs_ctl;
+                if (b0 == 0) from = (long long)i;
+                if (from >= 0 && r[i][1] == top && top > 0) {
+                    ++sweeps;
+                    longest = std::max(longest, (long long)i - from + 1);
+                    from = -1;
+                }
+            }
+        }
+        fprintf(stderr, "    W(%s) %d lane(s), ROLL %d%s: tokens %s; checks equal %lld over %zu layer(s), not consecutive %lld, count != the "
+                        "rule %lld, checks after growth %lld, sweeps %lld, the longest %lld checks\n", a.cut, a.lanes, K,
+                a.pace ? " + PACE" : " (D85, control)", got == ref ? "identical" : "DIFFERENT", eq, by_layer.size(), not_next,
+                rule_bad, grew, sweeps, longest);
+        CHECK(got == ref);
+        CHECK(eq >= 20);
+        CHECK(!by_layer.empty());
+        CHECK_EQ(not_next, 0);
+        CHECK_EQ(rule_bad, 0);
+        CHECK(grew > 0);
+        CHECK(flog.find("NOT the owner's bytes") == std::string::npos);
+        if (a.pace) {
+            CHECK(sweeps >= 2);
+            CHECK(longest <= K);
+            CHECK(llog.find("RADIANCE_PP_KV_CHECK_ROLL_PACE=1 (tp8 loop D85b)") != std::string::npos);
+        } else {
+            CHECK(llog.find("RADIANCE_PP_KV_CHECK_ROLL_PACE=1") == std::string::npos);
+            ctl_longest = longest;
+        }
+    }
+    fprintf(stderr, "    control: checks where PACE's rule would have taken more %lld, its longest sweep %lld checks (K %d)\n",
+            rule_differs_ctl, ctl_longest, K);
+    CHECK(rule_differs_ctl > 0);
+    CHECK(ctl_longest > K);   /* the fixture's growth does stretch D85's sweeps past K: the PACE bound above is not vacuous */
+}
+
 /* A prefix hit across the cut: the second request reuses the first one's cached blocks (the attention-cached
  * counter moves on the leader), and a wrap-around pipeline answers both with one process's greedy tokens -- the
  * follower's layers read the same block ids, which its own earlier steps wrote. */
