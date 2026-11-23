@@ -32415,6 +32415,135 @@ static void ar_tsmin_perf(const Plugin& pl, const std::vector<int>& devs) {
     }
 }
 
+/* tp8 loop D86b (COORD 15:43 23.11.: 'settle the block count with the default and the candidates ALTERNATED in one process at 20 /
+ * 24 rows, A B B A, enough launches to get the spread under 2 %'): --case ar_nb_abba (only when named; INFO + byte checks) -- the
+ * decode row ar_oneshot_4rank_exact on its exact TWO-SHOT (ts_min 16384, as served from 6.4 rows) at rows x 5120 bf16
+ * (R4D_SELFTEST_ABBA_ROWS, default 20,24) under its default grid (nb_for_shard: 2 blocks there) and each candidate block count
+ * (R4D_SELFTEST_ABBA_NB, default 3,4), the arms in the order default, nb_1 .. nb_m, nb_m .. nb_1, default a cycle
+ * (R4D_SELFTEST_ABBA_CYCLES cycles, default 12), each arm a run of R4D_SELFTEST_ABBA_REPS launches back to back (default 200) and
+ * as many ALONE (ar_pattern_run's two timings, the slowest rank). Every run's first launch == the fp32 ascending-rank fold on
+ * every rank (an ok line a row and arm: the grid moves no byte). INFO 'AR4AB rows R: nblocks N vs the default grid D: back to
+ * back x.x %, alone y.y %, each +- 2 SE of the K cycles' paired differences (an arm's two runs in a cycle against the default's
+ * two)', then 'AR4AB rows R verdict ...': the count is shorter where the whole +- 2 SE interval is below 0. */
+static bool st_int_list(const char* env, const char* dflt, int64_t lo, int64_t hi, std::vector<int64_t>* out) {
+    out->clear();
+    const char* e = std::getenv(env);
+    if (!e || !*e) e = dflt;
+    for (const char* q = e; *q;) {
+        char* end = nullptr;
+        const long long v = std::strtoll(q, &end, 10);
+        if (end == q || v < lo || v > hi || (*end && *end != ',')) return false;
+        out->push_back(v);
+        q = *end == ',' ? end + 1 : end;
+    }
+    return !out->empty();
+}
+static void ar_nb_abba(const Plugin& pl, const std::vector<int>& devs) {
+    const RadKernelInfo* row = find(pl, "ar_oneshot_4rank_exact");
+    if (!row) { ok("ar_nb_abba", false, "row ar_oneshot_4rank_exact absent"); return; }
+    if ((int)devs.size() < 4) { skip("ar_nb_abba", "needs 4 gfx1201 cards"); return; }
+    if (!ar_peer_path_ok(devs, 4)) { skip("ar_nb_abba", "no peer path between the cards (device.p2p)"); return; }
+    std::vector<int64_t> rows, nbs, cyc, reps;
+    if (!st_int_list("R4D_SELFTEST_ABBA_ROWS", "20,24", 7, 64, &rows) || !st_int_list("R4D_SELFTEST_ABBA_NB", "3,4", 1, 64, &nbs) ||
+        !st_int_list("R4D_SELFTEST_ABBA_CYCLES", "12", 2, 200, &cyc) || !st_int_list("R4D_SELFTEST_ABBA_REPS", "200", 10, 5000, &reps)) {
+        ok("ar_nb_abba: R4D_SELFTEST_ABBA_ROWS 7..64, _NB 1..64 (comma lists), _CYCLES 2..200, _REPS 10..5000", false, "a malformed value");
+        return;
+    }
+    const int K = (int)cyc[0], m = (int)nbs.size();
+    for (int64_t r : rows) {
+        const int64_t n = r * 5120;
+        const int64_t dnb = std::min<int64_t>(8, std::max<int64_t>(2, (n * 2 / 16 / 4) / 2688));   /* nb_for_shard's default */
+        /* us[arm][cycle][occurrence 0 / 1], ui alike; arm 0 = the default grid */
+        std::vector<std::vector<std::array<double, 2>>> us((size_t)m + 1, std::vector<std::array<double, 2>>((size_t)K)),
+            ui = us;
+        std::vector<int64_t> bad_arm((size_t)m + 1, 0);
+        bool fine = true;
+        std::string rcs_bad;
+        for (int c = 0; c < K && fine; ++c) {
+            std::vector<int> order;   /* default, nb_1 .. nb_m, nb_m .. nb_1, default */
+            order.push_back(0);
+            for (int j = 1; j <= m; ++j) order.push_back(j);
+            for (int j = m; j >= 1; --j) order.push_back(j);
+            order.push_back(0);
+            std::vector<int> seen((size_t)m + 1, 0);
+            for (int a : order) {
+                StBarrier bar(4);
+                std::vector<ArPattern> t(4);
+                for (ArPattern& x : t) {
+                    x.row = row; x.dtype = "bf16"; x.sizes = { n }; x.out_of_place = -1; x.reps = (int)reps[0]; x.ts_min = 16384;
+                    x.nblocks = a == 0 ? -1 : nbs[(size_t)a - 1]; x.iso_bar = &bar;
+                }
+                ar_pattern_run(t, devs);
+                int64_t bad = 0;
+                for (int64_t i = 0; i < n; ++i) {
+                    float acc = 0.0f;
+                    for (int k = 0; k < 4; ++k) acc += h_bf16(h_to_bf16(ar_rough_value(k, i)));
+                    const float want = h_bf16(h_to_bf16(acc));
+                    for (int k = 0; k < 4; ++k)
+                        if (t[(size_t)k].out.empty() || t[(size_t)k].out[0][(size_t)i] != want) ++bad;
+                }
+                double sb = 0.0, si = 0.0;
+                for (const ArPattern& x : t) {
+                    if (x.rc_init != RAD_OK || x.rc_launch != RAD_OK || x.us.empty() || x.us_iso.empty()) {
+                        fine = false;
+                        rcs_bad += std::to_string(x.rc_init) + "/" + std::to_string(x.rc_launch) + " ";
+                    } else { sb = std::max(sb, x.us[0]); si = std::max(si, x.us_iso[0]); }
+                }
+                if (row->fini) for (ArPattern& x : t) if (x.inst) row->fini(x.inst);
+                bad_arm[(size_t)a] += bad;
+                const int o = seen[(size_t)a]++ ? 1 : 0;
+                us[(size_t)a][(size_t)c][(size_t)o] = sb;
+                ui[(size_t)a][(size_t)c][(size_t)o] = si;
+                if (!fine) break;
+            }
+        }
+        for (int a = 0; a <= m; ++a)
+            ok(fmt("ar_nb_abba %lld x 5120 bf16, the two-shot at %s: every run's first launch == the fp32 ascending-rank fold on every "
+                   "rank, bit for bit", (long long)r, a == 0 ? fmt("the default grid (%lld blocks)", (long long)dnb).c_str()
+                                                              : fmt("nblocks %lld", (long long)nbs[(size_t)a - 1]).c_str()).c_str(),
+               fine && bad_arm[(size_t)a] == 0, fmt("%lld elements wrong; init/launch rc %s", (long long)bad_arm[(size_t)a], rcs_bad.c_str()));
+        if (!fine) continue;
+        auto pair_stats = [&](const std::vector<std::vector<std::array<double, 2>>>& v, int a, double* mean, double* se2, double* am) {
+            std::vector<double> d((size_t)K);
+            double s = 0.0, sa = 0.0;
+            for (int c = 0; c < K; ++c) {
+                const double b = 0.5 * (v[0][(size_t)c][0] + v[0][(size_t)c][1]), x = 0.5 * (v[(size_t)a][(size_t)c][0] + v[(size_t)a][(size_t)c][1]);
+                d[(size_t)c] = b > 0 ? 100.0 * (x / b - 1.0) : 0.0;
+                s += d[(size_t)c];
+                sa += x;
+            }
+            *mean = s / K;
+            *am = sa / K;
+            double q = 0.0;
+            for (double x : d) q += (x - *mean) * (x - *mean);
+            *se2 = 2.0 * std::sqrt(q / (K - 1) / K);
+        };
+        double base_b = 0.0, base_i = 0.0;
+        for (int c = 0; c < K; ++c) { base_b += 0.5 * (us[0][(size_t)c][0] + us[0][(size_t)c][1]); base_i += 0.5 * (ui[0][(size_t)c][0] + ui[0][(size_t)c][1]); }
+        base_b /= K;
+        base_i /= K;
+        std::string verdict;
+        double best = 0.0;
+        int64_t best_nb = 0;
+        for (int a = 1; a <= m; ++a) {
+            double mb, sb, ab, mi, si, ai;
+            pair_stats(us, a, &mb, &sb, &ab);
+            pair_stats(ui, a, &mi, &si, &ai);
+            std::printf("  info  AR4AB rows %lld x 5120 bf16: nblocks %lld %.2f us back to back / %.2f alone vs the default grid (%lld blocks) "
+                        "%.2f / %.2f: %+.2f %% +- %.2f / %+.2f %% +- %.2f (2 SE of %d cycles' paired differences, %lld launches a run, "
+                        "the slowest rank)\n", (long long)r, (long long)nbs[(size_t)a - 1], ab, ai, (long long)dnb, base_b, base_i, mb, sb,
+                        mi, si, K, (long long)reps[0]);
+            if (nbs[(size_t)a - 1] != dnb && mb + sb < 0.0 && mi + si < 0.0 && mb < best) { best = mb; best_nb = nbs[(size_t)a - 1]; }
+        }
+        if (best_nb > 0)
+            verdict = fmt("nblocks %lld is shorter both ways beyond 2 SE (%+.2f %% back to back): a RADIANCE_TUNE / ar_xpush A pin at %lld "
+                          "rows is a measured gain", (long long)best_nb, best, (long long)r);
+        else
+            verdict = "no candidate is shorter both ways beyond 2 SE: the default grid stays (close the block-count question at these rows)";
+        std::printf("  info  AR4AB rows %lld verdict: %s\n", (long long)r, verdict.c_str());
+    }
+}
+
 /* tp8 loop P20: --case sp_rows_exact -- reduce_scatter_rows raw 1 (row sp_rs_rows_4rank_ti8) then all_gather_rows raw 1
  * (row sp_ag_rows_4rank) at four ranks over whole-row shards, rows x 5120 bf16 (deepseek41's residual width; rows
  * R4D_SELFTEST_SPROWS, default 4096,2049,2048,1441,1024,512; 2049 / 1441 give an uneven last shard), in place, the input
@@ -39466,6 +39595,8 @@ static void device_phase(const Plugin& pl) {
         if (!g_case) std::printf("\ncross-rank, the decode all-reduce's one-shot vs two-shot timed (ts_min 0 / 16384)\n");
         ar_tsmin_perf(pl, devs);
     }
+    /* tp8 loop D86b: --case ar_nb_abba (only when named) -- the decode two-shot's block count, A B B A in one process */
+    if (g_case && sel("ar_nb_abba")) ar_nb_abba(pl, devs);
     /* tp8 loop P20 rounds 3 + 4: --case stage_shard -- the row-sharded send / receive (split 3) over one pinned host ring */
     if (sel("stage_shard")) {
         if (!g_case) std::printf("\ncross-rank, stage_send / stage_recv `shard` over one pinned host ring\n");
