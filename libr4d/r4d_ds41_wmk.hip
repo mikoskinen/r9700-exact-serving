@@ -82,9 +82,16 @@ struct GgWkArgs {
  * them. Every row's arithmetic is the old loop's: lane `lane` of virtual wave vw = wave sums columns 32 vw + lane, + 256, ... from 0
  * in order (the same expression, so the same contraction), r4d_wave_sum, s_ws[m][vw] -- the same bytes (a row past mc loads the
  * last live row and stores nothing). */
+/* Lever FPL (DRAFTER track 23.11.2026 round 140): the column loop above ran one column step at a time -- RB loads, a wait for all of
+ * them, RB fma, then the next step's loads (the ISA of the served q6_K G1 fold: 16 global_load_u16, s_wait_loadcnt 0xf..0x0, the loop
+ * branch, five times at K 1280 = five dependent L2 round trips before the K loop's first slab). Here U column steps' loads are issued
+ * together (U = 5 at RB 16: K 1280 in one round trip; 2 at RB 32; 1 at RB 48 = the old loop), then the same steps' values are added in
+ * the old order: row u's sum is ss[u] += v * v over its columns 32 vw + lane, + 256, ... from 0 in order -- the same expression, so
+ * the same contraction, the same bytes (rule A: only the issue order of the loads changes). */
 template <int RB>
 __device__ __forceinline__ void gg_fold_norm_rows(const uint16_t* x, long long x_ld, int r0, int mc, int K, int wave, int lane,
                                                   float (*s_ws)[8]) {
+    constexpr int U = RB <= 16 ? 5 : RB <= 32 ? 2 : 1;   /* lever FPL: column steps a round of loads */
     for (int m0 = 0; m0 < mc; m0 += RB) {
         const uint16_t* xr[RB];
         float ss[RB];
@@ -93,12 +100,23 @@ __device__ __forceinline__ void gg_fold_norm_rows(const uint16_t* x, long long x
             xr[u] = x + (long long)(r0 + min(m0 + u, mc - 1)) * x_ld;
             ss[u] = 0.0f;
         }
-        for (int c = wave * 32 + lane; c < K; c += 256) {
-            float v[RB];
+        for (int c0 = wave * 32 + lane; c0 < K; c0 += 256 * U) {
+            uint16_t raw[U][RB];
 #pragma unroll
-            for (int u = 0; u < RB; ++u) v[u] = bf16_to_f32(xr[u][c]);
+            for (int j = 0; j < U; ++j)
+                if (c0 + 256 * j < K) {
 #pragma unroll
-            for (int u = 0; u < RB; ++u) ss[u] += v[u] * v[u];
+                    for (int u = 0; u < RB; ++u) raw[j][u] = xr[u][c0 + 256 * j];
+                }
+#pragma unroll
+            for (int j = 0; j < U; ++j)
+                if (c0 + 256 * j < K) {
+                    float v[RB];
+#pragma unroll
+                    for (int u = 0; u < RB; ++u) v[u] = bf16_to_f32(raw[j][u]);
+#pragma unroll
+                    for (int u = 0; u < RB; ++u) ss[u] += v[u] * v[u];
+                }
         }
 #pragma unroll
         for (int u = 0; u < RB; ++u) {
