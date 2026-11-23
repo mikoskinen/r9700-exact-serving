@@ -82,17 +82,21 @@ long long ndiff(const std::vector<V>& a, const std::vector<V>& b) {
     return d + (long long)(a.size() > b.size() ? a.size() - b.size() : b.size() - a.size());
 }
 
-void mx(int64_t M, const std::vector<int>& wvs) {
-    constexpr int64_t n = 5120, hc = 4, W = hc * n, MIX = hc * (hc + 2), S = MIX + 1, iters = 20;
+/* n / hp: DeepSeek serves n 5120 (20 full 1024-column chunks, rows contiguous); n 1001 with a row stride hp 4008 (DECODE
+ * pre-review W48 note 2) runs the partial last chunk and a split last 8-column group with padding words that hold junk */
+void mx(int64_t M, const std::vector<int>& wvs, int64_t n = 5120, int64_t hp = 0) {
+    constexpr int64_t hc = 4, MIX = hc * (hc + 2), S = MIX + 1, iters = 20;
+    const int64_t W = hc * n, P = hp ? hp : W;
     const int64_t chunks = (W + 1023) / 1024;
     std::vector<float> fn((size_t)(MIX * W)), base(MIX), scale(3);
     for (auto& x : fn) x = (float)(gauss() * 0.01);
     for (auto& x : base) x = (float)(gauss() * 0.5);
     for (auto& x : scale) x = (float)(gauss() * 0.1 + 0.5);
-    std::vector<uint16_t> h((size_t)(M * W));
+    std::vector<uint16_t> h((size_t)(M * P));
     for (int64_t r = 0; r < M; ++r) {
         const double rs = std::ldexp(1.0, (int)(rnd() % 5) - 2);
-        for (int64_t i = 0; i < W; ++i) h[(size_t)(r * W + i)] = bf((float)(gauss() * rs));
+        for (int64_t i = 0; i < W; ++i) h[(size_t)(r * P + i)] = bf((float)(gauss() * rs));
+        for (int64_t i = W; i < P; ++i) h[(size_t)(r * P + i)] = bf(1.0e4f);   // past width: never a summand
     }
     struct Out {
         std::vector<float> pre, post, comb, scr;
@@ -104,7 +108,9 @@ void mx(int64_t M, const std::vector<int>& wvs) {
         o.post.assign((size_t)(M * hc), -7.0f);
         o.comb.assign((size_t)(M * hc * hc), -7.0f);
         o.scr.assign((size_t)(M * S * chunks + 1024), -9.0f);
-        std::vector<RadTensor> t = { tens(h.data(), RAD_BF16, { M, W }), tens(fn.data(), RAD_F32, { MIX, W }),
+        RadTensor th = tens(h.data(), RAD_BF16, { M, W });
+        th.stride[0] = P;
+        std::vector<RadTensor> t = { th, tens(fn.data(), RAD_F32, { MIX, W }),
                                      tens(scale.data(), RAD_F32, { 3 }), tens(base.data(), RAD_F32, { MIX }),
                                      tens(o.pre.data(), RAD_F32, { M, hc }), tens(o.post.data(), RAD_F32, { M, hc }),
                                      tens(o.comb.data(), RAD_F32, { M, hc * hc }) };
@@ -170,6 +176,10 @@ int main(int argc, char** argv) {
      * 9 .. 24, 8 above) and a partial last group */
     mx(24, { 600 });
     mx(33, { 600 });
+    /* DECODE pre-review W48 note 2: MXS taken on a partial last chunk (n 1001: 4,004 columns, the last 8-group 4 wide) over
+     * padded rows (stride 4,008), at both row groupings */
+    mx(16, { 600 }, 1001, 4008);
+    mx(41, { 600 }, 1001, 4008);
     if (!quick) {
         mx(16, { 100, 300, 500, 600 });
         mx(40, { 100, 200, 400, 600 });
