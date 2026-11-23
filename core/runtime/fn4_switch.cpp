@@ -464,8 +464,8 @@ int env_pp_cold_bg() {
 /* tp8 loop P61 (lever PCI): RADIANCE_SCHED_PUB_INC=1 at start (anything else, or unset, is 0). */
 int env_sched_pub_inc() {
     static const int env = [] {
-        const char* e = std::getenv("RADIANCE_SCHED_PUB_INC");
-        return e && !std::strcmp(e, "1") ? 1 : 0;
+        const char* e = std::getenv("RADIANCE_SCHED_PUB_INC");   /* tp8 loop P63: 0 .. 3 (bit 1 PCI, bit 2 the snapshot-key memo) */
+        return e && e[0] >= '0' && e[0] <= '3' && !e[1] ? e[0] - '0' : 0;
     }();
     return env;
 }
@@ -1957,9 +1957,10 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kSchedPubInc) {       /* tp8 loop P61: the scheduler's, read at every chunk publish */
-        if (v != 0 && v != 1) {
-            if (err) *err = "sched_pub_inc takes 0 (a running prompt's chunk publish inserts the whole computed prefix, as before) or 1 "
-                            "(it inserts only what changed since the request's last publish; lever PCI, tp8 loop P61)";
+        if (v < 0 || v > 3) {
+            if (err) *err = "sched_pub_inc takes 0 .. 3: bit 1 = a running prompt's chunk publish inserts only what changed since the "
+                            "request's last publish (lever PCI, tp8 loop P61; 0 = the whole computed prefix, as before), bit 2 = a snapshot's "
+                            "key extends the request's prompt chain from its memo (tp8 loop P63; 0 = hashed from block 0, as before)";
             return false;
         }
         return true;

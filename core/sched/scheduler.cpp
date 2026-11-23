@@ -301,11 +301,14 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                      "only: the rows its decode steps wrote never enter the prefix cache (a later hit through a reply resumes at the snapshot "
                      "before it and prefills the reply, as its cold run does)");
     }
-    if (fn4::sched_pub_inc() == 1 && lane_ <= 0 && cfg.prefix_cache)   /* tp8 loop P61 (lever PCI) */
+    if ((fn4::sched_pub_inc() & 1) && lane_ <= 0 && cfg.prefix_cache)   /* tp8 loop P61 (lever PCI) */
         RAD_INFO("scheduler: RADIANCE_SCHED_PUB_INC=1 (tp8 loop P61, lever PCI) -- a running prompt's chunk publish inserts only what "
                  "changed since its last one (its new entries, entries that held another copy, the snapshot pin's new range), not the "
                  "whole computed prefix again, the last chunk's (before its first token) too; the close publishes whole%s",
                  pub_mode_ >= 2 ? "" : " (INERT here: chunk publishes need RADIANCE_SCHED_PUB_PROMPT=2)");
+    if ((fn4::sched_pub_inc() & 2) && lane_ <= 0 && cfg.prefix_cache)   /* tp8 loop P63 */
+        RAD_INFO("scheduler: RADIANCE_SCHED_PUB_INC bit 2 (tp8 loop P63) -- a snapshot's key (at every reserve and commit) extends the "
+                 "request's prompt chain from its memo instead of hashing the whole prefix from block 0; the same keys");
     {   /* tp8 loop P60 (RADIANCE_PREFIX_RESET_TRIM=1): a prefix-cache reset hands the allocator's free lists back before it
          * returns (reset_prefix_cache), so the next prompt's first plan does not consolidate them. Unset / 0 = today. */
         const char* e = std::getenv("RADIANCE_PREFIX_RESET_TRIM");
@@ -1135,7 +1138,7 @@ void Scheduler::publish_prompt_done(SchedReq& s) {
     s.pub_prompt = true;
     /* tp8 loop P61 (lever PCI): this publish runs in the last chunk's commit, before its first token is emitted, so at 1 it is
      * incremental too (the close publishes whole and drops the state) */
-    const bool pci = fn4::sched_pub_inc() == 1;
+    const bool pci = (fn4::sched_pub_inc() & 1) != 0;
     const int inc_before = s.pci_inc;
     const auto t0 = std::chrono::steady_clock::now();
     const bool published = publish_prefix(s, /*chunk=*/pci);
@@ -1246,7 +1249,7 @@ bool Scheduler::publish_prefix(SchedReq& s, bool chunk) {
                 n_pub = (int64_t)s.req->prompt.size();
             }
             /* tp8 loop P61 (lever PCI, fn4 sched_pub_inc 1): a running prompt's chunk publish only over what changed */
-            const bool inc = chunk && fn4::sched_pub_inc() == 1;
+            const bool inc = chunk && (fn4::sched_pub_inc() & 1);
             if (inc) ++s.pci_inc;
             const int rc = inc ? pc_->insert_chunk(*s.req, pub_blocks_, n_pub) : pc_->insert(*s.req, pub_blocks_, n_pub);
             if (rc < 0)

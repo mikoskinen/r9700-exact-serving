@@ -8904,3 +8904,84 @@ TEST(p61_the_incremental_chunk_publish_leaves_the_cache_as_the_whole_insert) {
     CHECK_EQ(C.pc.inc_taken(), 1);
     CHECK_EQ(C.pc.size(), 48);
 }
+
+/* tp8 loop P63 (RADIANCE_PC_HASH_MEMO=1): PCBinding::prefix_hash (a snapshot's key, at every reserve and commit) from the request's
+ * prompt-chain memo equals the hash from block 0 -- growing positions as a cold prompt's snapshots go, a smaller one after a deeper
+ * one, positions past the prompt into its output, two requests interleaved, a prompt of the same id but another length, another
+ * salt -- and the memo spares the blocks; the time a 128k prompt's 64 snapshot keys take with and without it is printed. */
+TEST(p63_the_prefix_hash_memo_gives_the_hash_from_block_zero) {
+    Fixture f;
+    f.cfg.vram_kv_mib = 8;
+    REQUIRE_EQ(f.build(/*with_linear=*/true, /*ckpt_slots=*/16), RAD_OK);
+    PCBinding<PrefixCache> off(&f.pc), on(&f.pc);
+    off.ph_memo = false;
+    on.ph_memo = true;
+    Request a, b;
+    a.id = 41; a.prompt = tok_run(7000, 4096 + 40);
+    b.id = 42; b.prompt = tok_run(9000, 3000);
+    int checked = 0;
+    for (int64_t pos : { 512, 1024, 2048, 1536, 4096, 4096, 64, 4096 + 32 }) {
+        CHECK(on.prefix_hash_for_test(a, pos) == off.prefix_hash_for_test(a, pos));
+        CHECK(on.prefix_hash_for_test(b, pos / 2) == off.prefix_hash_for_test(b, pos / 2));
+        ++checked;
+    }
+    a.output = tok_run(123, 200);                  /* past the prompt: the output's blocks hashed after the memo's prompt point */
+    for (int64_t pos : { 4096 + 64, 4096 + 200, 4096 + 240, 4096 + 16 })
+        CHECK(on.prefix_hash_for_test(a, pos) == off.prefix_hash_for_test(a, pos));
+    a.output.assign(a.output.begin(), a.output.begin() + 50);   /* an output cut back: the memo covers the prompt only */
+    CHECK(on.prefix_hash_for_test(a, 4096 + 48) == off.prefix_hash_for_test(a, 4096 + 48));
+    Request a2 = a; a2.prompt.resize(2000);        /* the same id, another prompt length: no memo */
+    CHECK(on.prefix_hash_for_test(a2, 1984) == off.prefix_hash_for_test(a2, 1984));
+    on.salt_id = off.salt_id = 77;                 /* another salt: no memo */
+    CHECK(on.prefix_hash_for_test(a, 1024) == off.prefix_hash_for_test(a, 1024));
+    CHECK_EQ(checked, 8);
+    CHECK(on.ph_hits() > 0);
+    CHECK(on.ph_blocks_saved() > 0);
+    CHECK_EQ(off.ph_hits(), 0);
+    /* the cost: a 128k prompt's snapshot keys every 2,048 rows, a reserve and a commit each (block 16 here; DS's entry is 2 tokens) */
+    Request big; big.id = 99; big.prompt = tok_run(1, 131072);
+    double ms[2] = { 0, 0 };
+    BlockHash last[2];
+    for (int k = 0; k < 2; ++k) {
+        PCBinding<PrefixCache>& bd = k ? on : off;
+        bd.salt_id = 0;
+        const uint64_t t0 = rad_mono_ns();
+        for (int64_t pos = 2048; pos <= 131072; pos += 2048) { last[k] = bd.prefix_hash_for_test(big, pos); (void)bd.prefix_hash_for_test(big, pos); }
+        ms[k] = (double)(rad_mono_ns() - t0) / 1e6;
+    }
+    CHECK(last[0] == last[1]);
+    std::printf("    p63: a 128k prompt's 64 snapshot keys x 2 (16-token blocks): %.2f ms from block 0, %.2f ms with the memo\n", ms[0], ms[1]);
+    /* DeepSeek's geometry: 2-token entries (two paged groups of 2-token blocks + a linear group for the snapshots) */
+    Fixture g;
+    g.cfg.vram_kv_mib = 8;
+    g.cfg.checkpoint_interval = 2048;
+    g.cfg.checkpoint_slots = 16;
+    std::vector<KVGroupInfo> gs;
+    gs.push_back(null_group());
+    for (int k = 0; k < 2; ++k) {
+        KVGroupInfo x; x.name = k ? "full2" : "full"; x.decl.kind = RAD_KV_FULL; x.decl.dtype = RAD_BF16; x.decl.n_head_kv = 1;
+        x.decl.head_dim = 8; x.block_size = 2; x.layers = { 2 * k, 2 * k + 1 }; gs.push_back(x);
+    }
+    { KVGroupInfo x; x.name = "gdn"; x.decl.kind = RAD_KV_LINEAR; x.decl.dtype = RAD_F32; x.decl.n_head_kv = 1;
+      x.decl.state_dim[0] = 4; x.decl.state_dim[1] = 4; x.layers = { 4 }; gs.push_back(x); }
+    REQUIRE_EQ(g.build_groups(gs), RAD_OK);
+    REQUIRE_EQ(g.pc.block_size(), 2);
+    PCBinding<PrefixCache> off2(&g.pc), on2(&g.pc);
+    off2.ph_memo = false;
+    on2.ph_memo = true;
+    double ms2[2] = { 0, 0 }, last_chunk[2] = { 0, 0 };
+    for (int k = 0; k < 2; ++k) {
+        PCBinding<PrefixCache>& bd = k ? on2 : off2;
+        const uint64_t t0 = rad_mono_ns();
+        for (int64_t pos = 2048; pos <= 131072; pos += 2048) {
+            const uint64_t c0 = rad_mono_ns();
+            last[k] = bd.prefix_hash_for_test(big, pos);
+            (void)bd.prefix_hash_for_test(big, pos);
+            if (pos > 131072 - 4096) last_chunk[k] += (double)(rad_mono_ns() - c0) / 1e6;
+        }
+        ms2[k] = (double)(rad_mono_ns() - t0) / 1e6;
+    }
+    CHECK(last[0] == last[1]);
+    std::printf("    p63: the same with 2-token entries (DeepSeek's): %.2f ms from block 0 (the last 4096-row chunk's 2 snapshots x reserve + commit "
+                "%.2f ms), %.2f ms with the memo (%.3f ms)\n", ms2[0], last_chunk[0], ms2[1], last_chunk[1]);
+}

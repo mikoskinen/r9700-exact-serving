@@ -702,8 +702,10 @@ TEST(sched_pub_inc_is_the_schedulers_after_pp_cold_bg) {
     std::string e;
     CHECK(fn4::check("sched_pub_inc", 0, &e));
     CHECK(fn4::check("sched_pub_inc", 1, &e));
-    CHECK(!fn4::check("sched_pub_inc", 2, &e));
-    CHECK(e.find("sched_pub_inc takes 0") != std::string::npos);
+    CHECK(fn4::check("sched_pub_inc", 2, &e));   /* tp8 loop P63: bit 2 = the snapshot-key memo */
+    CHECK(fn4::check("sched_pub_inc", 3, &e));
+    CHECK(!fn4::check("sched_pub_inc", 4, &e));
+    CHECK(e.find("sched_pub_inc takes 0 .. 3") != std::string::npos);
     CHECK(fn4::check("bogus_pub_inc", 1, &e) == false);
     CHECK(e.find("sched_pub_inc") != std::string::npos);   /* the unknown-switch reason lists it */
     std::vector<uint32_t> count(fn4::kSwitches, 0), taken(fn4::kSwitches, 0);

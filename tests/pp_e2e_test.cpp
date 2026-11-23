@@ -1264,8 +1264,9 @@ TEST(p61_incremental_chunk_publishes_serve_one_process_tokens_and_plan) {
         ref_plan = chunks_of(one.lead.output());
     }
     CHECK(ref_plan.size() >= 12);
-    struct Arm { int lanes; const char* cut; int bg; bool env_on; bool post; };
-    for (const Arm arm : { Arm{ 2, "0,2", 0, true, false }, Arm{ 4, "1,3", 2, false, true } }) {
+    struct Arm { int lanes; const char* cut; int bg; bool env_on; bool post; const char* envv = "1"; };
+    /* tp8 loop P63: the third arm sets bit 2 too (the snapshot-key memo) */
+    for (const Arm arm : { Arm{ 2, "0,2", 0, true, false }, Arm{ 4, "1,3", 2, false, true }, Arm{ 2, "0,2", 0, true, false, "3" } }) {
         std::vector<std::string> env = cat(kSplitEnv, { "RADIANCE_LOG_STEPS=1", "RADIANCE_SCHED_PUB_PROMPT=2", "RADIANCE_PP_SEG_AHEAD=0",
                                                         "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_READY_FIRST=1",
                                                         "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" });
@@ -1273,7 +1274,7 @@ TEST(p61_incremental_chunk_publishes_serve_one_process_tokens_and_plan) {
             env.push_back("RADIANCE_PP_BG_LANE=2");
             env.push_back("RADIANCE_PP_COLD_BG=2");
         }
-        if (arm.env_on) env.push_back("RADIANCE_SCHED_PUB_INC=1");
+        if (arm.env_on) env.push_back(std::string("RADIANCE_SCHED_PUB_INC=") + arm.envv);
         Serving sv;
         REQUIRE(sv.start(arm.cut, { "--max-num-seqs", "6", "--pp-lanes", std::to_string(arm.lanes) }, env));
         std::vector<std::vector<int32_t>> got;

@@ -683,7 +683,11 @@
  *                   publish (D55, before its first token) too; the close still publishes whole. Planning only, the cache's entries / blocks / pins / snapshots as the
  *                   whole insert leaves them (the LRU place of entries the running sequence holds differs until its close):
  *                   rule A. 0 = today (every chunk publish inserts the whole prefix). Read at every chunk publish; each node's
- *                   scheduler's own (the follower publishes nothing). Unset: the start's RADIANCE_SCHED_PUB_INC (0 / 1).
+ *                   scheduler's own (the follower publishes nothing). Unset: the start's RADIANCE_SCHED_PUB_INC (0 .. 3).
+ *                   Bit 2 (tp8 loop P63): a snapshot's key (PCBinding::prefix_hash, at every reserve and commit of a window snapshot,
+ *                   every 2,048 rows on DeepSeek) extends the request's PROMPT chain from its memo instead of hashing from block 0
+ *                   (host: 72.7 -> 1.2 ms over a 128k prompt, 4.43 -> 0.04 ms in its last chunk); the same keys (rule A). 1 = PCI
+ *                   alone (READY 04:58), 2 = the memo alone, 3 = both.
  *   pp_cold_bg      scheduler, the two-node LEADER (tp8 loop P58, lever CDP; 118 here, after exl3_x6w): N = 1 .. 8 -- a LONE cold
  *                   prompt (its home lane plans a step of prompt rows only and no other lane runs a sequence of its own) lends its
  *                   chunks to the first N BG lanes too where one has an empty inbox, not only to the decode lanes: up to decode
