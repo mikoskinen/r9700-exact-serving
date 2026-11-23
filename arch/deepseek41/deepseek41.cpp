@@ -350,6 +350,10 @@ struct Layer {
      * attention_output_a groups as one (oa_pair); 0 where not declared. */
     rad_op qkv_pair = 0, oa_pair = 0;
     rad_op mix_a = 0, col_a = 0, norm_a = 0;
+    /* lever CNL (DRAFTER track round 153; the DSpark query pass's first stage only): col_a + norm_a as ONE
+     * mhc_collapse_rmsnorm_l256 (the norm in rmsnorm's own 256-lane partition: x and xn are the two ops' bytes at every M);
+     * 0 where not declared (cnl_env's comment) */
+    rad_op cnl_a = 0;
     rad_op q_a = 0, q_an = 0, q_b = 0, q_rope = 0;
     rad_op kv_g = 0, kv_n = 0, kv_rope = 0, kv_q = 0, kv_st = 0;
     rad_op c_gemm = 0, c_work = 0, c_pool = 0, c_norm = 0, c_tab = 0;
@@ -2429,9 +2433,13 @@ static int dmr_raw() {   /* the switch's value: level (v & 7) + lever DPR's bit 
         const int dpcz = pcz && pcz[0] == '1' && !pcz[1] ? 524288 : 0;
         if (pcz && *pcz && !dpcz && std::strcmp(pcz, "0"))
             fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_DPC=%s is not 0 / 1: lever DPC not declared\n", pcz);
+        const char* clz = std::getenv("RADIANCE_DS41_DSPARK_CNL");   /* lever CNL (round 153): 1 = on at start, 0 = declared, off */
+        const int dclz = clz && clz[0] == '1' && !clz[1] ? 1048576 : 0;
+        if (clz && *clz && !dclz && std::strcmp(clz, "0"))
+            fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_CNL=%s is not 0 / 1: lever CNL not declared\n", clz);
         int unread = -1;
         g_sw_dmr.compare_exchange_strong(unread, (e && e[0] >= '1' && e[0] <= '7' && !e[1] ? e[0] - '0' : 0) | dp | dq | dr | dk |
-                                                     dg | dz | dgz | dfz | dkz | dlz | doz | dcz | dwz | dpcz);
+                                                     dg | dz | dgz | dfz | dkz | dlz | doz | dcz | dwz | dpcz | dclz);
         v = g_sw_dmr.load(std::memory_order_relaxed);
     }
     return v;
@@ -2688,6 +2696,22 @@ static int dpc_env() {
     return !std::strcmp(q, "0") || !std::strcmp(q, "1") ? 1 : -1;
 }
 static bool dpc_now() { return (dmr_raw() & 524288) != 0; }
+/* Lever CNL (DRAFTER track 23.11.2026 round 153; dspark_mhr + 1048576, start env RADIANCE_DS41_DSPARK_CNL=1 declares it and sets
+ * the bit, =0 declares it off; unset declares nothing): the query pass's FIRST stage issues col_a (mhc_collapse, h0 + pre ->
+ * x) and norm_a (rmsnorm, x -> xn) as two dependent launches (every later stage runs them inside pcn_a); libr4d's
+ * mhc_collapse_rmsnorm_l256 is one launch with the norm's sum of squares in rmsnorm's own 256-lane partition, so x and xn are
+ * the two ops' bytes at every M (tools/dbench/dpc part D: 96 cells, 41.3 M values, 0 differ; rows of an M = T launch = the
+ * same rows of the M = 160 launch). The stock mhc_collapse_rmsnorm folds over r4d_act_threads(M, n) threads instead and is
+ * NOT those bytes (r152a: 72 of 96 cells differ in xn) -- that is why the drafter kept two launches. Rule A. Over pre_c where
+ * lever DPC (a) reads it, else pre_f. Not on an attention-zero rank (no norm_a there) nor under lever A8D (norm_a is the
+ * int8 pair's quantiser). */
+static int cnl_env() {
+    const char* q = std::getenv("RADIANCE_DS41_DSPARK_CNL");
+    if (!q || !*q) return 0;
+    return !std::strcmp(q, "0") || !std::strcmp(q, "1") ? 1 : -1;
+}
+static bool cnl_now() { return (dmr_raw() & 1048576) != 0; }
+static std::atomic<long long> g_cnl_passes{0};   /* lever CNL: the first-pass line */
 static std::atomic<long long> g_dpc_passes{0};   /* lever DPC (a): the first-pass line */
 static std::atomic<long long> g_dpcb_passes{0};  /* lever DPC (b): the first-pass line */
 /* Lever WSP (DRAFTER track round 84, 22.11.2026): the WMMA walk's step 0 in two parts (Dsp::wpre / wadd). Declared where
@@ -3593,7 +3617,7 @@ extern "C" int rad_fn4_accepts(const char* name, int value) {
         return value == 0 || (value == 1 && g_sw_walk_ok.load(std::memory_order_relaxed)) ||
                (value == 2 && g_sw_walk2_ok.load(std::memory_order_relaxed)) ||
                (value == 3 && g_sw_walk_ok.load(std::memory_order_relaxed) && g_sw_walk3_ok.load(std::memory_order_relaxed)) ? 1 : -1;
-    if (!std::strcmp(name, "dspark_mhr")) return value >= 0 && value <= 1048575 && !(value & 57344) ? 1 : -1;   /* lever DMR (2: + fold c; 3: + pcn; 4: + DML; 5: + DOF; 6: + SDD; 7: + EMA; + 8: lever DPR; + 16: lever DPH; + 32: lever DQR; + 64: lever DKP; + 128: lever EMG; + 256: lever PFX; + 512: lever GSE; + 1024: lever DSF on GSE; + 2048: lever A8K; + 4096: lever SL2; + 65536: lever PWO; + 131072: lever CWK; + 262144: lever W1P; + 524288: lever DPC; 8192 / 16384 / 32768 unused here) */
+    if (!std::strcmp(name, "dspark_mhr")) return value >= 0 && value <= 2097151 && !(value & 57344) ? 1 : -1;   /* lever DMR (2: + fold c; 3: + pcn; 4: + DML; 5: + DOF; 6: + SDD; 7: + EMA; + 8: lever DPR; + 16: lever DPH; + 32: lever DQR; + 64: lever DKP; + 128: lever EMG; + 256: lever PFX; + 512: lever GSE; + 1024: lever DSF on GSE; + 2048: lever A8K; + 4096: lever SL2; + 65536: lever PWO; + 131072: lever CWK; + 262144: lever W1P; + 524288: lever DPC; + 1048576: lever CNL; 8192 / 16384 / 32768 unused here) */
     if (!std::strcmp(name, "dspark_hs"))   /* lever DHS: refused at 1 only where a rank tried its declare and failed; a node
                                               * that never declared it (the pipeline's follower: no drafter) takes the value and
                                               * issues as before (rad_fn4_value reports what the issue reads: hs_now) */
@@ -5962,6 +5986,23 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
          * rmsnorm_quant_i8g, or a8_xq after pcn_a), q_a and kv_g over it back to back, q_an as rmsnorm_quant_i8g into q_b's pair */
         const bool a8 = d.a8d;
         L.norm_a = a8 ? a8_rmsq(b, m, Q, L.attn_norm, D, d.x, d.a8xq, d.a8xs, d.xn) : rmsnorm(b, m, Q, L.attn_norm, D, d.x, d.xn);
+        /* lever CNL (cnl_env's comment): the first stage's col_a + norm_a as one launch, declared right behind them (issue order) */
+        L.cnl_a = 0;
+        if (!a8 && cnl_env() > 0 && !d.st.empty() && &L == &d.st.front() && rad_op_declared(b, "mhc_collapse_rmsnorm_l256")) {
+            L.cnl_a = collapse_norm(b, m, Q, L.attn_norm, d.h0, d.pre_f, d.x, d.xn, "mhc_collapse_rmsnorm_l256");
+            if (L.cnl_a && !rad_op_resolved(b, L.cnl_a)) L.cnl_a = 0;
+        }
+        if (cnl_env() > 0 && !d.st.empty() && &L == &d.st.front()) {
+            const char* why = a8 ? "lever A8D's norm_a is the int8 pair's quantiser"
+                              : !rad_op_declared(b, "mhc_collapse_rmsnorm_l256") ? "no kernel library here declares mhc_collapse_rmsnorm_l256"
+                              : !L.cnl_a ? "mhc_collapse_rmsnorm_l256 does not resolve here" : nullptr;
+            rad_note(b, "DSpark lever CNL (RADIANCE_DS41_DSPARK_CNL): %s%s", why ? "NOT declared: " : "declared", why ? why : "");
+            static std::atomic<int> once{0};
+            if (g.rank == 0 && once.exchange(1) == 0)
+                fprintf(stderr, "radiance: deepseek41: DSpark lever CNL (RADIANCE_DS41_DSPARK_CNL, fn4 dspark_mhr + 1048576, now %s) %s%s: "
+                                "the first stage's collapse + norm as one mhc_collapse_rmsnorm_l256\n", cnl_now() ? "on" : "off",
+                        why ? "NOT declared: " : "declared", why ? why : "");
+        }
         if (a8) {   /* kv stays the DLW's q8_0 (the context pass's wkv: its rows do not depend on the row count), over the bf16 x_n */
             L.a8_xq = a8_quant(b, Q, D, d.xn, d.a8xq, d.a8xs);
             L.q_a = iqr_gemm(b, m, Q, L.wq_a, c.q_lora, D, d.a8xq, d.a8xs, d.qr);
@@ -10106,6 +10147,8 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
         const size_t si = (size_t)(&L - d.st.data());   /* tp8 loop D18: the stage's short-block attention */
         const Layer* nx = &L != &d.st.back() ? &L + 1 : nullptr;
         const bool pa = dmr3 && L.pcn_a;   /* the previous stage left its post_f to this stage's pcn_a */
+        /* lever CNL (cnl_env's comment): the first stage's col_a + norm_a as one launch where both would be issued */
+        const bool cnl = si == 0 && L.cnl_a && cnl_now() && !pa && !m.zero && !d.a8d && !dpr;
         int64_t Tq = T;      /* the stage's rows past its attention (lever DHS: N in the last stage) */
         rad_buf ob = d.o;    /* the attention output o_a reads (lever DHS: the gathered rows in d.q) */
         rad_buf hA = d.h0, hB = d.h1;   /* the streams in / after the attention's post (lever DHS: swapped) */
@@ -10122,7 +10165,14 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
         else if (pa)
             RAD_ISSUE_N(x, L.pcn_a, T, brows(d.act.x, T), brows(d.h1, T), brows(d.post, T), brows(d.comb, T), brows(d.h0, T),
                         brows(d.pre_f, T), brows(d.x, T), RAD_W(L.attn_norm), brows(d.xn, T));
-        else if (!(dpr && si == 0))   /* lever DPR: stage 0's collapse would write d.x's own bytes */
+        else if (cnl && si == 0) {   /* lever CNL: col_a + norm_a as one launch (norm_a below is skipped) */
+            RAD_ISSUE_N(x, L.cnl_a, T, brows(d.h0, T), brows(dpc ? d.pre_c : d.pre_f, T), brows(d.x, T), RAD_W(L.attn_norm),
+                        brows(d.xn, T));
+            if (g.rank == 0 && g_cnl_passes.fetch_add(1, std::memory_order_relaxed) == 0)
+                fprintf(stderr, "radiance: deepseek41: lever CNL: first query pass issued with the first stage's collapse + norm as one "
+                                "mhc_collapse_rmsnorm_l256 over %s at %lld rows (counted at issue: a recorded pass once)\n",
+                        dpc ? "the one-hot plane (DPC)" : "pre_f", (long long)T);
+        } else if (!(dpr && si == 0))   /* lever DPR: stage 0's collapse would write d.x's own bytes */
             RAD_ISSUE_N(x, L.col_a, T, brows(d.h0, T), brows(dpc && si == 0 ? d.pre_c : d.pre_f, T), brows(d.x, T));   /* + DPC (a) */
         if (m.zero) {
             RAD_ISSUE_N(x, L.attn_fill, T, brows(d.attn_out, T));
@@ -10131,7 +10181,7 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
             if (a8) {
                 if (!pa) a8_rmsq_issue(x, L.norm_a, T, brows(d.x, T), L.attn_norm, brows(d.a8xq, T), brows(d.a8xs, T), brows(d.xn, T));
                 else if (!pc8) RAD_ISSUE_N(x, L.a8_xq, T, brows(d.xn, T), brows(d.a8xq, T), brows(d.a8xs, T));
-            } else if (!pa)
+            } else if (!pa && !(cnl && si == 0))   /* lever CNL: issued above with the collapse */
                 RAD_ISSUE_N(x, L.norm_a, T, brows(d.x, T), RAD_W(L.attn_norm), brows(d.xn, T));
             if (dmr && !dml) mix_a();
             const bool gqp = !a8 && gq_qkv_on(L, T);   /* lever 1U-GQ: q_a + kv_g as one launch at q_a's point */
