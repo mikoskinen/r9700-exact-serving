@@ -619,6 +619,9 @@ struct Dsp {
     rad_buf cwb = 0, conf = 0, alt = 0;
     rad_op conf_op = 0, alt_op = 0;
     bool cw_up = false;
+    /* lever CWK (cwk_env's comment): the head's keys form a walked depth J (index J = 1..block; 0 unused) at steps block, and
+     * at each DHS cut depth H (hs_cwk[H], steps H); Short::cwk at the short block */
+    std::vector<rad_op> cwk, hs_cwk;
     /* tp8 loop D18, the short block (RADIANCE_DS41_DSPARK_SHORT=S, rad_drafter_short_block; --draft-short-from picks it
      * per step): S rows a drafting sequence, the anchor first, each row proposing the token after it (S proposals, the
      * front of each proposal row). The ops whose shape names the block, declared again at S: the rows' offsets to the
@@ -632,6 +635,7 @@ struct Dsp {
         std::vector<rad_op> attn, wstep, sstep;
         std::vector<rad_op> attn_q;   /* lever DQR: each stage's fused form at the short block's window (0: not declared) */
         rad_op wpre = 0, wadd = 0;    /* lever WSP: step 0's parts at the short block (anchor pitch S, steps S) */
+        rad_op cwk = 0;               /* lever CWK: the confidence head's keys form at S */
     };
     std::vector<int64_t> sblks;   /* the env's lengths, in its order */
     std::vector<Short> sh;        /* the declared sets (empty: none, or not served -- sbwhy) */
@@ -2390,9 +2394,13 @@ static int dmr_raw() {   /* the switch's value: level (v & 7) + lever DPR's bit 
         const int doz = oz && oz[0] == '1' && !oz[1] ? 65536 : 0;
         if (oz && *oz && !doz && std::strcmp(oz, "0"))
             fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_PWO=%s is not 0 / 1: lever PWO not declared\n", oz);
+        const char* cz = std::getenv("RADIANCE_DS41_DSPARK_CWK");   /* lever CWK (round 124): 1 = on at start, 0 = declared, off */
+        const int dcz = cz && cz[0] == '1' && !cz[1] ? 131072 : 0;
+        if (cz && *cz && !dcz && std::strcmp(cz, "0"))
+            fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_CWK=%s is not 0 / 1: lever CWK not declared\n", cz);
         int unread = -1;
         g_sw_dmr.compare_exchange_strong(unread, (e && e[0] >= '1' && e[0] <= '7' && !e[1] ? e[0] - '0' : 0) | dp | dq | dr | dk |
-                                                     dg | dz | dgz | dfz | dkz | dlz | doz);
+                                                     dg | dz | dgz | dfz | dkz | dlz | doz | dcz);
         v = g_sw_dmr.load(std::memory_order_relaxed);
     }
     return v;
@@ -2548,6 +2556,23 @@ static int pwo_env() {
 }
 static bool pwo_now() { return (dmr_raw() & 65536) != 0; }
 static std::atomic<long long> g_pwo_passes{0};   /* the first-pass line */
+/* Lever CWK (DRAFTER track 23.11.2026 round 124; dspark_mhr + 131072, start env RADIANCE_DS41_DSPARK_CWK=1 declares it and sets the
+ * bit, =0 declares it off; unset declares nothing): the confidence head (dspark_conf, rank 0, issued while the engine's
+ * dspark_conf switch is on) BESIDE the W1 walk's last scoring step instead of after its merge. Today the head reads the tokens
+ * plane, which the last scoring step writes (its block 0 writes tokens[s][steps - 2]) and the merge writes after it, so it is
+ * issued last and the pass ends ~6.9 us after the merge (lq262 c16 tape 92: merge 2,287.6-2,289.0, gap 3.3, conf 2,292.3-2,295.9;
+ * c32 tape 90 the same). Here the head reads every predecessor id from the walk's GATHERED keys (libr4d conf_wk_kernel: the max
+ * over the ranks' keys of step j - 1 and its token = what the walk writes to tokens[s][j - 1]), so it reads nothing the last
+ * scoring step writes and haz_mark issues it unordered beside that step (an opaque all-gather follows, ordered, as today). Rows
+ * j < the walked depth only (the engine reads conf rows < block_steps_); its value at each of them is today's bit for bit (the
+ * same pid, the same sums: rule A). Declared only where the walk's gathered plane is (world > 1) and the head is (rank 0). */
+static int cwk_env() {
+    const char* q = std::getenv("RADIANCE_DS41_DSPARK_CWK");
+    if (!q || !*q) return 0;
+    return !std::strcmp(q, "0") || !std::strcmp(q, "1") ? 1 : -1;
+}
+static bool cwk_now() { return (dmr_raw() & 131072) != 0; }
+static std::atomic<long long> g_cwk_passes{0};   /* the first-pass line */
 static std::atomic<int> g_dsp_sl2{0};   /* lever SL2: the LAST stage's shexp_lane word (g_dsp_sdf's value + kMoeLateBit; set at each query pass) */
 static std::atomic<long long> g_sl2_passes{0};   /* the first-pass line */
 static std::atomic<long long> g_a8k_passes{0};   /* the first-pass line */
@@ -3485,7 +3510,7 @@ extern "C" int rad_fn4_accepts(const char* name, int value) {
         return value == 0 || (value == 1 && g_sw_walk_ok.load(std::memory_order_relaxed)) ||
                (value == 2 && g_sw_walk2_ok.load(std::memory_order_relaxed)) ||
                (value == 3 && g_sw_walk_ok.load(std::memory_order_relaxed) && g_sw_walk3_ok.load(std::memory_order_relaxed)) ? 1 : -1;
-    if (!std::strcmp(name, "dspark_mhr")) return value >= 0 && value <= 131071 && !(value & 57344) ? 1 : -1;   /* lever DMR (2: + fold c; 3: + pcn; 4: + DML; 5: + DOF; 6: + SDD; 7: + EMA; + 8: lever DPR; + 16: lever DPH; + 32: lever DQR; + 64: lever DKP; + 128: lever EMG; + 256: lever PFX; + 512: lever GSE; + 1024: lever DSF on GSE; + 2048: lever A8K; + 4096: lever SL2; + 65536: lever PWO; 8192 / 16384 / 32768 unused here) */
+    if (!std::strcmp(name, "dspark_mhr")) return value >= 0 && value <= 262143 && !(value & 57344) ? 1 : -1;   /* lever DMR (2: + fold c; 3: + pcn; 4: + DML; 5: + DOF; 6: + SDD; 7: + EMA; + 8: lever DPR; + 16: lever DPH; + 32: lever DQR; + 64: lever DKP; + 128: lever EMG; + 256: lever PFX; + 512: lever GSE; + 1024: lever DSF on GSE; + 2048: lever A8K; + 4096: lever SL2; + 65536: lever PWO; + 131072: lever CWK; 8192 / 16384 / 32768 unused here) */
     if (!std::strcmp(name, "dspark_hs"))   /* lever DHS: refused at 1 only where a rank tried its declare and failed; a node
                                               * that never declared it (the pipeline's follower: no drafter) takes the value and
                                               * issues as before (rad_fn4_value reports what the issue reads: hs_now) */
@@ -6919,6 +6944,48 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                     hs_now(), d.hs_ok ? "declared" : "NOT declared: ", why ? why : "");
     }
 
+    /* Lever CWK (cwk_env's comment): the confidence head's keys forms, after every other DSpark op (the walk's gathered plane and
+     * the head's rows stay live to here). Rank 0 (where the head is), world > 1 (where the gathered plane is). */
+    if (cwk_env() < 0) {
+        fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_CWK=%s is not 0 / 1\n", std::getenv("RADIANCE_DS41_DSPARK_CWK"));
+        return RAD_E_INVAL;
+    }
+    if (cwk_env() > 0 && d.conf_op) {
+        const char* why = nullptr;
+        if (g.world < 2 || !d.wgath || !d.wfill || d.wseqs < 1) why = "no W1 walk's gathered keys plane here (world 1 or no walk)";
+        const auto ck = [&](int64_t steps, int64_t astr, int64_t J) -> rad_op {
+            const rad_op o = op(b, "dspark_conf_wk",
+                                { RAD_RANGE("M", 1, g.max_seqs), RAD_INT("steps", steps), RAD_INT("n_embd", D),
+                                  RAD_INT("rank", d.rank), RAD_INT("n_vocab", c.n_vocab), RAD_INT("anchor_stride", astr),
+                                  RAD_F64("bias", d.cbias), RAD_STR("dtype", "bf16"), RAD_INT("keys_world", g.world),
+                                  RAD_INT("keys_step", d.wseqs), RAD_INT("keys_rows", J) },
+                                { d.mk1 }, { d.x, d.wgath, d.cwb }, { d.conf });
+            if (!o || !rad_op_resolved(b, o)) why = "no kernel serves dspark_conf_wk (libr4d, cards only)";
+            return o;
+        };
+        if (!why) {
+            d.cwk.assign((size_t)d.block + 1, 0);
+            for (int64_t J = 1; J <= d.block && !why; ++J) d.cwk[(size_t)J] = ck(d.block, d.block, J);
+        }
+        for (auto& z : d.sh)
+            if (!why && z.conf) z.cwk = ck(z.S, z.S, z.S);
+        if (!why && d.hs_ok && !d.hs_conf.empty()) {
+            d.hs_cwk.assign((size_t)d.block, 0);
+            for (int64_t H = 1; H < d.block && !why; ++H) d.hs_cwk[(size_t)H] = ck(H, d.block, H);
+        }
+        if (why) {
+            d.cwk.clear();
+            d.hs_cwk.clear();
+            for (auto& z : d.sh) z.cwk = 0;
+        }
+        rad_note(b, "DSpark lever CWK (RADIANCE_DS41_DSPARK_CWK): %s%s", why ? "NOT declared: " : "declared", why ? why : "");
+        if (!ctx->shape_probe)
+            fprintf(stderr, "radiance: deepseek41: DSpark lever CWK (RADIANCE_DS41_DSPARK_CWK=%s, dspark_mhr + 131072, %s at start) %s%s: "
+                            "the confidence head reads the walk's gathered keys and is issued beside its last scoring step\n",
+                    std::getenv("RADIANCE_DS41_DSPARK_CWK"), cwk_now() ? "on" : "off", why ? "NOT declared: " : "declared",
+                    why ? why : "");
+    }
+
     /* Lever PFX (Layer::dpfx, pfx_now's comment): one prefetch_multi of each stage's attention weights where a library declares and
      * serves the op and the deployment did not turn the reads off (--weight-prefetch off); none (the host backend, a libr4d before
      * round 85) -> the bit reads nothing (no stage has reads to issue). */
@@ -9985,6 +10052,42 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
     const bool cutw = !sampled && hb >= 1 && hb < blk && (size_t)hb < d.wcut.size() && !d.wcut[(size_t)hb].empty() &&
                       d.wfill && wsw >= 1 && S <= d.wseqs;
     const bool walked = sampled || cutw || (wdecl && wsw >= 1 && N == S * blk && S <= d.wseqs);
+    /* The confidence head (below, or lever CWK's keys form beside the walk's last scoring step): its weights once, landed before
+     * it is issued */
+    const bool conf_on = (lo ? lo->conf : d.conf_op) && ds41_switch("dspark_conf") > 0;
+    bool conf_done = false;
+    const auto conf_upload = [&]() -> bool {
+        if (d.cw_up) return true;
+        void* p = rad_buf_ptr(x, d.cwb);
+        if (!p || rad_memcpy_async(p, d.cw.data(), (int64_t)d.cw.size() * 4, rad_stream(x)) < 0 ||
+            rad_stream_sync(rad_stream(x)) < 0) {
+            rad_step_fail(x, "deepseek41: the DSpark confidence head's weights could not be copied to the card");
+            return false;
+        }
+        d.cw_up = true;
+        return true;
+    };
+    /* lever CWK: the keys form at walked depth J (0: none -- today's issue after the walk) */
+    const bool cwk_go = conf_on && cwk_now() && !d.cwk.empty();
+    const auto cwk_at = [&](int64_t J) -> rad_op {
+        if (!cwk_go || J < 1) return 0;
+        if (hs) return J == hsH && (size_t)J < d.hs_cwk.size() ? d.hs_cwk[(size_t)J] : 0;
+        if (lo) return J == blk ? lo->cwk : 0;
+        return (size_t)J < d.cwk.size() ? d.cwk[(size_t)J] : 0;
+    };
+    const auto cwk_issue = [&](int64_t J, int64_t KR) -> bool {   /* false: the step failed */
+        const rad_op cw = cwk_at(J);
+        if (!cw) return true;
+        if (!conf_upload()) return false;
+        RAD_ISSUE_N(x, cw, S, brows(d.x, Tf), praw(batch->token_ids, RAD_I32, T), brows(d.wgath, KR), RAD_W(d.mk1),
+                    brows(d.cwb, 1), brows(d.conf, S));
+        conf_done = true;
+        if (g.rank == 0 && g_cwk_passes.fetch_add(1, std::memory_order_relaxed) == 0)
+            fprintf(stderr, "radiance: deepseek41: lever CWK: first query pass issued with the confidence head beside the walk's last "
+                            "scoring step (%lld sequences, depth %lld; counted at issue: a recorded pass once)\n", (long long)S,
+                    (long long)J);
+        return true;
+    };
     if (cutw) {
         const RadOperand anchor = praw(batch->token_ids, RAD_I32, T);
         const int64_t WS = d.wseqs, KC = ds41walk::keys_cols(), GW = ds41walk::gath_cols(g.world);
@@ -10002,6 +10105,7 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
                 RAD_ISSUE_N(x, wst[(size_t)l], S, brows(d.logits, N), anchor,
                             l ? brow_slice(d.wgath, ds41walk::step_row(l - 1, WS), S, GW) : RAD_NONE, RAD_W(d.mk1),
                             RAD_W(d.mk2), brow_slice(d.wkeys, r0, S, KC), brows(d.tokens, S));
+            if (l == hb - 1 && !cwk_issue(hb, KR)) return;   /* lever CWK */
             RAD_ISSUE(x, d.wag, brow_slice(d.wkeys, r0, S, KC), brow_slice(d.wgath, r0, S, GW));
         }
         RAD_ISSUE_N(x, wst[(size_t)hb], S, brows(d.logits, N), anchor,
@@ -10042,6 +10146,7 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
                 RAD_ISSUE_N(x, wst[(size_t)l], S, brows(d.logits, N), anchor,
                             l ? brow_slice(d.wgath, ds41walk::step_row(l - 1, WS), S, GW) : RAD_NONE, RAD_W(d.mk1),
                             RAD_W(d.mk2), brow_slice(d.wkeys, r0, S, KC), brows(d.tokens, S));
+            if (l == blk - 1 && !cwk_issue(blk, KR)) return;   /* lever CWK */
             RAD_ISSUE(x, d.wag, brow_slice(d.wkeys, r0, S, KC), brow_slice(d.wgath, r0, S, GW));
         }
         RAD_ISSUE_N(x, (lo ? lo->wstep : d.wstep)[(size_t)blk], S, brows(d.logits, N), anchor,
@@ -10060,16 +10165,8 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
     }
     /* The DSpark extras (ds41-acc, rank 0), each only while its switch is on: the switches move at a
      * step release with a new epoch, so a pass recorded without them is never played with them. */
-    if ((lo ? lo->conf : d.conf_op) && ds41_switch("dspark_conf") > 0) {
-        if (!d.cw_up) {   /* the sidecar's weights, once, landed before the head is issued */
-            void* p = rad_buf_ptr(x, d.cwb);
-            if (!p || rad_memcpy_async(p, d.cw.data(), (int64_t)d.cw.size() * 4, rad_stream(x)) < 0 ||
-                rad_stream_sync(rad_stream(x)) < 0) {
-                rad_step_fail(x, "deepseek41: the DSpark confidence head's weights could not be copied to the card");
-                return;
-            }
-            d.cw_up = true;
-        }
+    if (conf_on && !conf_done) {   /* lever CWK: issued already beside the walk's last scoring step */
+        if (!conf_upload()) return;   /* the sidecar's weights, once, landed before the head is issued */
         /* lever DHS: d.x holds the S x H head rows; the cut depth's op reads them at steps H (anchor still at the block pitch) */
         RAD_ISSUE_N(x, hs ? d.hs_conf[(size_t)hsH] : lo ? lo->conf : d.conf_op, S, brows(d.x, Tf),
                     praw(batch->token_ids, RAD_I32, T), brows(d.tokens, S), RAD_W(d.mk1), brows(d.cwb, 1), brows(d.conf, S));
