@@ -1337,6 +1337,57 @@ TEST(p58_cold_bg_lends_a_lone_cold_prompts_chunks_to_idle_bg_lanes_with_one_proc
     }
 }
 
+/* tp8 loop P58 (lever CDP) on the DSpark-DRAFTED stand-in (D38a's world): a lone cold multi-chunk prompt at BEST's lane shape (4 lanes,
+ * BG lanes 2, READY_FIRST, SEG_LAYERS segments) with RADIANCE_PP_COLD_BG=2 runs its chunks over the BG lanes too (the drafter's
+ * context pass on those lanes' steps) and serves one process's tokens; then the drafted set (requests beside each other: the lever
+ * stays out while another lane runs a sequence) is one process's too. */
+TEST(p58_cold_bg_on_a_drafted_pipeline_serves_one_process_tokens) {
+    REQUIRE(worldds().ok);
+    const std::vector<std::string> spec = { "--num-speculative-tokens", "3" };
+    const std::vector<int32_t> p = prompt_ids(5811, 700);
+    std::vector<int32_t> ref_cold;
+    std::vector<Drafted> ref;
+    {
+        Serving one;
+        one.model = worldds().llama_rad;
+        REQUIRE(one.start("", cat(spec, { "--max-num-seqs", "6" })));
+        ref_cold = complete(one.port, p, 24);
+        ref = drafted_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    for (const char* cut : { "1,3", "0,2" }) {
+        std::vector<std::string> env = cat(kSplitEnv, { "RADIANCE_PP_COLD_BG=2", "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1",
+                                                        "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_AHEAD=0" });
+        Serving pp;
+        pp.model = worldds().llama_rad;
+        REQUIRE(pp.start(cut, cat(spec, lane_shape(4)), env));
+        const std::vector<int32_t> got_cold = complete(pp.port, p, 24);
+        const std::vector<Drafted> got = drafted_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        CHECK_EQ(pp.lead.finish(60), 0);
+        CHECK_EQ(pp.fol.finish(30), 0);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].tok.empty());
+            if (ref[i].tok != got[i].tok) ++differ;
+        }
+        const bool lent = llog.find(" of them to BG lanes: lever CDP") != std::string::npos;
+        const bool whole = flog.find("follower: lever CDP (tp8 loop P58)") != std::string::npos;
+        fprintf(stderr, "    drafted stand-in, 4 lanes BG 2 W(%s), RADIANCE_PP_COLD_BG=2: cold prompt tokens %s, %d of %zu drafted requests "
+                        "differ; chunks to BG lanes %s, the follower's lever line %s\n", cut, got_cold == ref_cold ? "identical" : "DIFFERENT",
+                differ, ref.size(), lent ? "yes" : "no", whole ? "yes" : "no");
+        CHECK(!ref_cold.empty());
+        CHECK(got_cold == ref_cold);
+        CHECK_EQ(differ, 0);
+        CHECK(lent);
+        CHECK(whole);
+        if (got_cold != ref_cold || differ) fprintf(stderr, "    leader:\n%s\n", tail(llog, 30).c_str());
+    }
+}
+
 /* tp8 loop P34 (RADIANCE_PP_SPAN_FIRST=F with RADIANCE_PP_SPAN_SHORT): the switch acts only where the chunk geometry has a
  * checkpoint interval (a linear state, or a window under a prefix cache: sched_test lanes_span_first_* cuts DeepSeek's plan,
  * window keys and every row checked); the four-layer llama here has neither, so at 2 lanes W(0,2) / W(1,3) and 3 lanes W(0,3)
