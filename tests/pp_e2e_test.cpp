@@ -8226,15 +8226,31 @@ TEST(w47_vlh2_two_tier_values_on_the_pipeline_keep_one_process_tokens) {
     }
 }
 
-/* tp8 loop D82 (DECODE round 77): lever DHD's env asked of the ARCHITECTURE plugin -- RADIANCE_DRAFT_HEAD_CUT=1 is taken at
- * bring-up only where the arch plugin exports rad_draft_head_cut_ok() > 0 (deepseek41); this fixture's plugin (the llama arch's
- * DSpark, block = depth 3) exports none, so the leader says one W line ('tp8 loop D82') and its drafter runs whole blocks. Before
- * D82 the engine took the env here (block = depth) and STOPPED at the first cut query pass ('ref_dflash_select refused op
- * dflash_select at M=...', DECODE round 76's W47 read). The cut is forced on every cycle where it could run: --draft-window
- * adaptive + fn4 draft_head_cut 1 + draft_dcap 2 from 1 decode row (the head depth in force 2 < block 3). At one process, 2 lanes
- * W(1,3) and BEST's shape (4 lanes BG 2): every request's greedy tokens = the plain one-process run's, drafts run (drafted > 0),
- * both nodes exit 0, the leader names the refusal and never the DHD 'while fn4 draft_head_cut is 1' line. */
-TEST(d82_head_cut_env_on_a_plugin_that_serves_no_cut_is_refused_at_bring_up) {
+/* tp8 loop D82 (DECODE round 77): lever DHD's env asked of the ARCHITECTURE plugin, and the cut query pass SERVED on the host.
+ * RADIANCE_DRAFT_HEAD_CUT=1 is taken at bring-up only where the arch plugin exports rad_draft_head_cut_ok() > 0 (D82 (a)); the
+ * llama arch's DSpark now serves the cut (D82 (b): rad_block_dspark.h op_sel_cut = dflash_select at steps H over the head's first H
+ * rows of each block, writing the first H columns of the proposal) and exports 1, unless RADIANCE_LLAMA_DSPARK_CUT=0 (not asked:
+ * it exports 0). Before D82 the engine took the env here (block = depth 3) and STOPPED at the first cut query pass
+ * ('ref_dflash_select refused op dflash_select at M=...', DECODE round 76's W47 read). The cut is forced wherever it can run:
+ * --draft-window adaptive + fn4 draft_head_cut 1 + draft_dcap 2 from 1 decode row (the head depth in force <= 2 < block 3).
+ * Every arm's greedy tokens = the plain one-process run's, at one process, 2 lanes W(1,3) and BEST's shape (4 lanes BG 2):
+ *   ref   no env (the same dcap): the drafted / accepted reference a cell;
+ *   no    RADIANCE_LLAMA_DSPARK_CUT=0: the leader names the refusal ('declared no cut query pass'), the drafter runs whole blocks;
+ *   cut   the env taken (DHD's bring-up line), cut passes counted on the lanes' DHD line (> 0), and the cut drafts verify like the
+ *         whole block's first H (accepted within 25 % of ref's: a wrong proposal pitch would leave the 2nd draft of every
+ *         sequence past the first misplaced);
+ *   vlh3  + the DRAFTER's lever VLH3 (a budget cycle keeps the whole block under the cut): dspark_conf 32002330 (VLV form 2's
+ *         budget from 2 decoded sequences, the gate below) with the test confidence source: on the lanes, budget cycles kept > 0
+ *         and gate cycles cut > 0 -- VLH3's first host proof (W47 had none). */
+namespace d82 {
+struct Run { std::vector<Drafted> got; std::string llog; int lrc = -1, frc = 0; };
+long long after(const std::string& s, const char* key) {
+    const size_t at = s.rfind(key);
+    return at == std::string::npos ? -1 : std::atoll(s.c_str() + at + std::strlen(key));
+}
+}  // namespace d82
+
+TEST(d82_head_cut_asked_of_the_plugin_refused_or_served_keeps_one_process_tokens) {
     REQUIRE(worldds().ok);
     std::vector<Drafted> plain;
     {
@@ -8248,46 +8264,79 @@ TEST(d82_head_cut_env_on_a_plugin_that_serves_no_cut_is_refused_at_bring_up) {
     const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
                                              "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
     struct Arm { const char* name; const char* cut; int lanes; bool best; };
-    for (const Arm a : { Arm{ "one process", "", 0, false }, Arm{ "2 lanes, wrap-around", "1,3", 2, false },
-                         Arm{ "BEST's shape 4 lanes BG 2", "1,3", 4, true } }) {
-        std::vector<std::string> env = { "RADIANCE_DRAFT_HEAD_CUT=1" };
+    const Arm arms[] = { Arm{ "one process", "", 0, false }, Arm{ "2 lanes, wrap-around", "1,3", 2, false },
+                         Arm{ "BEST's shape 4 lanes BG 2", "1,3", 4, true } };
+    const auto run = [&](const Arm& a, const std::vector<std::string>& extra) {
+        d82::Run r;
+        std::vector<std::string> env = extra;
         if (a.lanes > 0) env = cat(env, kSplitEnv);
         if (a.best) env = cat(env, kBest);
         std::vector<std::string> ex = { "--num-speculative-tokens", "3", "--draft-window", "adaptive" };
         ex = cat(ex, a.lanes > 0 ? lane_shape(a.lanes) : std::vector<std::string>{ "--max-num-seqs", "6" });
         Serving s;
         s.model = worldds().llama_rad;
-        REQUIRE(s.start(a.cut, ex, env));
+        if (!s.start(a.cut, ex, env)) return r;
         std::string out;
         Call c;
         const int st = c.send(s.port, "/admin/fn4", json{ { "draft_head_cut", 1 }, { "draft_dcap", 2 }, { "draft_dcap_n", 1 } }.dump())
                            ? c.read(&out) : -1;
         if (st != 200) fprintf(stderr, "    POST draft_head_cut 1 / draft_dcap 2 / draft_dcap_n 1: %d %s\n", st, out.substr(0, 400).c_str());
         CHECK_EQ(st, 200);
-        const std::vector<Drafted> got = drafted_set(s.port);
+        r.got = drafted_set(s.port);
         kill(s.lead.child.pid, SIGTERM);
-        const int lrc = s.lead.finish(60);
-        CHECK_EQ(lrc, 0);
-        if (a.lanes > 0) CHECK_EQ(s.fol.finish(30), 0);
-        const std::string llog = s.lead.output();
-        REQUIRE_EQ(got.size(), plain.size());
-        int differ = 0;
-        long long drafted = 0, accepted = 0;
-        for (size_t i = 0; i < plain.size(); ++i) {
-            differ += got[i].tok != plain[i].tok;
-            drafted += got[i].drafted;
-            accepted += got[i].accepted;
+        r.lrc = s.lead.finish(60);
+        if (a.lanes > 0) r.frc = s.fol.finish(30);
+        r.llog = s.lead.output();
+        return r;
+    };
+    const char* kTaken = "lever DHD (RADIANCE_DRAFT_HEAD_CUT): while fn4 draft_head_cut is 1";
+    const char* kRefused = "runs whole blocks (lever DHD, tp8 loop D82)";
+    for (const Arm& a : arms) {
+        long long ref_acc = -1;
+        for (const char* form : { "ref", "no", "cut", "vlh3" }) {
+            const std::string f = form;
+            if (f == "vlh3" && a.lanes == 2) continue;   /* one process and BEST's shape carry it */
+            std::vector<std::string> env;
+            if (f != "ref") env.push_back("RADIANCE_DRAFT_HEAD_CUT=1");
+            if (f == "no") env.push_back("RADIANCE_LLAMA_DSPARK_CUT=0");
+            if (f == "vlh3") env = cat(env, { "RADIANCE_DEBUG_DRAFT_CONF=1", "RADIANCE_FN4_DSPARK_CONF=32002330" });
+            const d82::Run r = run(a, env);
+            REQUIRE_EQ(r.got.size(), plain.size());
+            int differ = 0;
+            long long drafted = 0, accepted = 0;
+            for (size_t i = 0; i < plain.size(); ++i) {
+                differ += r.got[i].tok != plain[i].tok;
+                drafted += r.got[i].drafted;
+                accepted += r.got[i].accepted;
+            }
+            const bool taken = r.llog.find(kTaken) != std::string::npos, refused = r.llog.find(kRefused) != std::string::npos;
+            const long long cuts = d82::after(r.llog, "lever DHD: "),
+                            kept = d82::after(r.llog, "head rows left out in all), ");
+            fprintf(stderr, "    %-26s %-4s: %d of %zu requests differ from the plain run; %lld drafted, %lld accepted; exit %d / %d; "
+                            "DHD taken %s, D82 refused %s; cut passes %lld, budget cycles whole %lld\n",
+                    a.name, form, differ, plain.size(), drafted, accepted, r.lrc, r.frc, taken ? "yes" : "no", refused ? "yes" : "no",
+                    cuts, kept);
+            CHECK_EQ(differ, 0);
+            CHECK_EQ(r.lrc, 0);
+            CHECK_EQ(r.frc, 0);
+            CHECK(drafted > 0);
+            if (f == "ref") {
+                ref_acc = accepted;
+                CHECK(!taken && !refused);
+            } else if (f == "no") {
+                CHECK(refused && !taken);
+                CHECK(r.llog.find("declared no cut query pass (rad_draft_head_cut_ok 0)") != std::string::npos);
+            } else {
+                CHECK(taken && !refused);
+                if (a.lanes > 0) CHECK(cuts > 0);
+                if (f == "cut") {
+                    CHECK(ref_acc > 0 && accepted * 4 >= ref_acc * 3 && accepted * 4 <= ref_acc * 5);
+                } else if (a.lanes > 0) {
+                    CHECK(kept > 0);
+                }
+            }
+            if (differ || r.lrc != 0) fprintf(stderr, "    leader:\n%s\n", tail(r.llog, 30).c_str());
         }
-        const bool refused = llog.find("runs whole blocks (lever DHD, tp8 loop D82)") != std::string::npos;
-        const bool taken = llog.find("lever DHD (RADIANCE_DRAFT_HEAD_CUT): while fn4 draft_head_cut is 1") != std::string::npos;
-        fprintf(stderr, "    %-26s HEAD_CUT=1, draft_head_cut 1, dcap 2: %d of %zu requests differ from the plain run; %lld drafted, "
-                        "%lld accepted; leader exit %d; refused at bring-up %s, DHD taken %s\n",
-                a.name, differ, plain.size(), drafted, accepted, lrc, refused ? "yes" : "NO", taken ? "YES" : "no");
-        CHECK_EQ(differ, 0);
-        CHECK(drafted > 0);
-        CHECK(refused);
-        CHECK(!taken);
-        if (differ || lrc != 0 || !refused) fprintf(stderr, "    leader:\n%s\n", tail(llog, 30).c_str());
     }
 }
 
