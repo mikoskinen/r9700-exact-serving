@@ -16371,6 +16371,105 @@ TEST(lanes_a_restore_newcomer_beside_decode_rows_stays_home_and_its_lanes_line_s
             lf.empty() ? "(none)" : lf.c_str());
 }
 
+/* tp8 loop P68 (log only): a waiting request's lanes line names why its lane's plans before the admitting one did not admit it, one
+ * count a plan, so one card run splits a long wait at the scheduler. 4 lanes BG 2 (BEST's lane shape), newcomers lent whole to a BG lane
+ * (M8: so each gets a lanes line). (a) NO FREE CARD: 4 cards = 2 a decode lane, both of lane 0's held by decoders with 10 tokens to go;
+ * a newcomer on lane 0 waits until one finishes ('no free card on its lane' >= 1). (b) A PREFILL HOLD: --prefill-interleave 8, a
+ * 700-token prompt in 64-row MIXED chunks beside lane 0's decoders (LBG off: the hold's decode-only steps), then a newcomer on lane 0
+ * ('a prefill hold (--prefill-interleave)' >= 1). In both: the named counts sum to the plans it waited through less the admitting
+ * one (nothing unattributed), the line keeps P65's form, the newcomer's tokens come, every decoder keeps decoding. */
+TEST(lanes_p68_a_newcomers_lanes_line_names_why_its_lanes_plans_did_not_admit_it) {
+    struct Env {
+        ~Env() { unsetenv("RADIANCE_PP_BG_LANE"); }
+    } env;
+    struct Level {
+        Log was = log_level();
+        Level() { log_set_level(Log::Info); }
+        ~Level() { log_set_level(was); }
+    } level;
+    for (const char* arm : { "card", "hold" }) {
+        const bool card = std::string(arm) == "card";
+        setenv("RADIANCE_PP_BG_LANE", "2", 1);
+        Lanes L;
+        if (card) {
+            L.seqs = 4;
+        } else {
+            L.win = 16;
+            L.seqs = 8;
+            L.cfg.prefill_interleave = 8;
+        }
+        REQUIRE_EQ(L.start(4), RAD_OK);
+        auto others = [&](int l) {
+            std::vector<int> o;
+            for (int j = 1; j < 4; ++j) o.push_back((l + j) % 4);
+            return o;
+        };
+        auto round = [&]() {
+            std::vector<int> fl;
+            for (int l = 0; l < 4; ++l)
+                if (L.plan(l, others(l))) fl.push_back(l);
+            for (int l : fl) CHECK(L.commit(l, 7) >= 0);
+        };
+        std::vector<uint64_t> dec;
+        const int n_dec = card ? 2 : 3;
+        for (int k = 0; k < n_dec; ++k) dec.push_back(L.submit(0, 24 + 8 * k, card ? 10 + k : 100000, 21000 + 1000 * k));
+        for (uint64_t d : dec) REQUIRE(d != 0);
+        for (int k = 0; k < 4; ++k) round();
+        uint64_t lp = 0, n = 0;
+        const std::string log = stderr_of([&] {
+            if (!card) {   /* the long prompt beside the decoders: MIXED chunks, the hold between them */
+                lp = L.submit(0, 700, 2, 30000);
+                REQUIRE(lp != 0);
+                for (int k = 0; k < 3; ++k) round();
+            }
+            n = L.submit(0, 40, 2, 40000);
+            REQUIRE(n != 0);
+            for (int k = 0; k < 200 && L.req(0, n) && L.req(0, n)->output.empty(); ++k) round();
+        });
+        const Request* q = L.req(0, n);
+        CHECK(q == nullptr || !q->output.empty() || q->state == ReqState::Finished);
+        CHECK(L.set.broken().empty());
+        const std::string key = "lanes: request " + std::to_string(n) + "'s prompt";
+        const size_t at = log.find(key);
+        CHECK(at != std::string::npos);
+        const std::string line = at == std::string::npos ? std::string() : log.substr(at, log.find('\n', at) - at);
+        int plans = -1;
+        if (const size_t p = line.find("admitted at that lane's plan "); p != std::string::npos)
+            plans = std::atoi(line.c_str() + p + std::strlen("admitted at that lane's plan "));
+        const std::string tag = "; tp8 loop P68: its lane's plans that did not admit it: ";
+        const size_t t = line.find(tag);
+        CHECK(t != std::string::npos);
+        std::string why = t == std::string::npos ? std::string() : line.substr(t + tag.size());
+        if (const size_t e = why.find(';'); e != std::string::npos) why = why.substr(0, e);
+        /* the counts: every ', '-separated part ends in its number */
+        int sum = 0, card_n = 0, hold_n = 0, unat = 0;
+        if (why != "none")
+            for (size_t b = 0; b < why.size();) {
+                size_t e = why.find(", ", b);
+                if (e == std::string::npos) e = why.size();
+                const std::string part = why.substr(b, e - b);
+                const size_t sp = part.rfind(' ');
+                const int v = sp == std::string::npos ? 0 : std::atoi(part.c_str() + sp + 1);
+                sum += v;
+                if (part.rfind("no free card on its lane", 0) == 0) card_n = v;
+                if (part.rfind("a prefill hold (--prefill-interleave)", 0) == 0) hold_n = v;
+                if (part.rfind("unattributed", 0) == 0) unat = v;
+                b = e + 2;
+            }
+        CHECK(plans >= 2);
+        CHECK_EQ(sum, plans - 1);
+        CHECK_EQ(unat, 0);
+        if (card) CHECK(card_n >= 1);
+        else CHECK(hold_n >= 1);
+        CHECK(line.find("; tp8 loop P65: its lane's first plan ") != std::string::npos);
+        for (uint64_t d : dec) {
+            const Request* r = L.req(0, d);
+            CHECK(r == nullptr || r->state == ReqState::Finished || (r->state == ReqState::Running && !r->output.empty()));
+        }
+        fprintf(stderr, "    %s: admitted at its lane's plan %d; %s\n", card ? "no free card" : "a prefill hold", plans, why.c_str());
+    }
+}
+
 /* tp8 loop P59b (lever LBG, RADIANCE_PP_LONG_BG_HOLD_MS): TWO long prompts on one decode lane beside its decoders (DS geometry, 4 lanes
  * with two BG lanes, --prefill-interleave 8). At pp_long_bg N the first prompt's pieces fill the idle BG lanes; the second finds none and,
  * with nothing of it in flight, is held for up to H ms (default 5000) instead of running a MIXED chunk at home -- whose interleave hold

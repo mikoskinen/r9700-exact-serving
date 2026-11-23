@@ -1721,21 +1721,26 @@ TEST(p65_wait_steal_admits_a_waiting_request_at_the_first_decode_plan_and_serves
             int d = 0;
             (void)std::sscanf(llog.c_str() + at, "lever WST (fn4 pp_wait_steal %d now, tp8 loop P65): %lld", &d, &taken);
         }
-        int lines = 0, split = 0;
+        int lines = 0, split = 0, whys = 0, unat = 0;
         for (size_t at = llog.find("I lanes: request "); at != std::string::npos; at = llog.find("I lanes: request ", at + 1)) {
             const size_t e = llog.find('\n', at);
             const std::string l = llog.substr(at, (e == std::string::npos ? llog.size() : e) - at);
             ++lines;
             if (l.find("; tp8 loop P65: its lane's first plan ") != std::string::npos) ++split;
+            /* tp8 loop P68: the why of its lane's plans before the admitting one, on every line (nothing unattributed) */
+            if (l.find("; tp8 loop P68: its lane's plans that did not admit it: ") != std::string::npos) ++whys;
+            if (l.find("unattributed") != std::string::npos) ++unat;
         }
         const bool kv_equal = flog.find("NOT the owner's bytes") == std::string::npos;
         fprintf(stderr, "    %d lanes W(%s), BG lanes %d, pp_wait_steal %s: %d of %zu requests differ; KV copy %s; WST takes %lld; lanes "
-                        "lines %d, with the P65 split %d\n", arm.lanes, arm.cut, arm.bg, arm.env_n ? arm.env_n : "2 (POST)", differ,
-                ref.size(), kv_equal ? "byte-equal" : "DIFFERS", taken, lines, split);
+                        "lines %d, with the P65 split %d, the P68 whys %d (unattributed %d)\n", arm.lanes, arm.cut, arm.bg,
+                arm.env_n ? arm.env_n : "2 (POST)", differ, ref.size(), kv_equal ? "byte-equal" : "DIFFERS", taken, lines, split, whys, unat);
         CHECK_EQ(differ, 0);
         CHECK(kv_equal);
         CHECK(taken >= 0);   /* the run-end line is there */
         CHECK_EQ(split, lines);
+        CHECK_EQ(whys, lines);   /* tp8 loop P68 */
+        CHECK_EQ(unat, 0);
         if (taken > 0) taken_all += taken;
         if (arm.env_n) CHECK(llog.find("RADIANCE_PP_WAIT_STEAL=" + std::string(arm.env_n) + " (tp8 loop P65, lever WST") != std::string::npos);
         if (differ) fprintf(stderr, "    leader:\n%s\n", tail(llog, 30).c_str());
