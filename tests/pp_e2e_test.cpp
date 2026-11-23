@@ -12794,6 +12794,17 @@ TEST(d88_agr_at_the_pools_ceiling_keeps_the_cache_and_one_process_tokens) {
             if (*gate) fenv.push_back("RADIANCE_LOG_STEP_HOST=0");   /* the counts' lines (one process: step-host's) */
             Serving pp;
             REQUIRE(pp.start(a.cut, ex, fenv));
+            /* PP_E2E_D88_SW = a JSON of fn4 switches POSTed after the start (a tree whose served switches this branch lacks, e.g. a
+             * PREFILL fold: BEST's milestone set pp_snap_head / pp_wait_steal / pp_bg_restore / pp_long_bg); applied at the next
+             * step's release (one short request) */
+            if (const char* sw = std::getenv("PP_E2E_D88_SW"); sw && *sw) {
+                std::string out;
+                Call c;
+                const int st = c.send(pp.port, "/admin/fn4", sw) ? c.read(&out) : -1;
+                if (st != 200) fprintf(stderr, "    D88 POST %s: %d %s\n", sw, st, out.c_str());
+                REQUIRE_EQ(st, 200);
+                CHECK(!complete(pp.port, prompt_ids(7, 12), 4).empty());
+            }
             const D88Run got = d88_run(pp.port, set);
             kill(pp.lead.child.pid, SIGTERM);
             CHECK_EQ(pp.lead.finish(60), 0);
