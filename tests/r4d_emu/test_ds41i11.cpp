@@ -155,21 +155,27 @@ int main(int argc, char** argv) {
     if (!quick) mx(24, { 12 });
     /* tp8 loop X8 step 1: ds41_mix_wv's hundreds = the 9 .. 64-row split launch's form (16 rows a wave / WV 12 / WV 24 /
      * 4 rows a wave / TS 8), each the served form's bytes; above 64 rows not taken; 600 and 113 unknown */
+    r4d_mix_wv_set(700);
+    check(r4d_mix_wv_get() == 0, "ds41_mix_wv: an unknown value (700) reads back 0");
     r4d_mix_wv_set(600);
-    check(r4d_mix_wv_get() == 0, "ds41_mix_wv: an unknown value (600) reads back 0");
+    check(r4d_mix_wv_get() == 600, "ds41_mix_wv: 600 (lever MXS, DRAFTER round 130) reads back 600");
     r4d_mix_wv_set(113);
     check(r4d_mix_wv_get() == 0, "ds41_mix_wv: an unknown value (113) reads back 0");
     r4d_mix_wv_set(112);
     check(r4d_mix_wv_get() == 112, "ds41_mix_wv: 112 (X8 form 1 + the <= 8-row WV 12) reads back 112");
     r4d_mix_wv_set(0);
-    mx(9, { 100, 200, 300, 400, 500 });
-    mx(48, { 100, 200, 300, 400, 500 });
+    mx(9, { 100, 200, 300, 400, 500, 600 });
+    mx(48, { 100, 200, 300, 400, 500, 600 });
+    /* lever MXS: hundreds 6 = the served split with the activation chunk staged in LDS, at both row groupings (4 rows at
+     * 9 .. 24, 8 above) and a partial last group */
+    mx(24, { 600 });
+    mx(33, { 600 });
     if (!quick) {
-        mx(16, { 100, 300, 500 });
-        mx(40, { 100, 200, 400 });
-        mx(64, { 100, 200, 300, 400, 500 });
-        mx(65, { 100, 500 });
-        mx(6, { 112 });
+        mx(16, { 100, 300, 500, 600 });
+        mx(40, { 100, 200, 400, 600 });
+        mx(64, { 100, 200, 300, 400, 500, 600 });
+        mx(65, { 100, 500, 600 });
+        mx(6, { 112, 612 });
     }
     std::printf("%s: %d cases, %d failures\n", g_fail ? "FAIL" : "PASS", g_cases, g_fail);
     return g_fail ? 1 : 0;
