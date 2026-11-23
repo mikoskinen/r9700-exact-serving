@@ -1222,12 +1222,14 @@ int mix_fin_now() {
  * row count), the finish unchanged; not the FIN form. */
 /* Lever MXS (DRAFTER round 130): hundreds 6 = the served 9 .. 64-row split (8 rows, WV 8, TS 4 above 24 rows; 4 rows at
  * 9 .. 24) with its activation chunk staged in LDS once a workgroup (mix_split_lds_kernel); the same partials. */
+/* Lever PCV (DRAFTER round 132): thousands 1 = mhc_post_collapse_rmsnorm (stock, _w1k, _l256) by pcn_vec_kernel where it
+ * applies (the stock's bytes); the units and hundreds keep their meaning (mhc_mix reads v % 1000). */
 bool mix_wv_known(int v) {
-    const int u = v % 100, hv = v / 100;
-    return v >= 0 && hv <= 6 && (u == 0 || u == 12 || u == 16 || u == 24);
+    const int u = v % 100, hv = (v / 100) % 10, th = v / 1000;
+    return v >= 0 && th <= 1 && hv <= 6 && (u == 0 || u == 12 || u == 16 || u == 24);
 }
 std::atomic<int> g_mix_wv{-1};
-std::atomic<long long> g_mx_launch{0}, g_mx_rows{0}, g_mxs_launch{0};
+std::atomic<long long> g_mx_launch{0}, g_mx_rows{0}, g_mxs_launch{0}, g_pcv_launch{0};
 int mix_wv_now() {
     int v = g_mix_wv.load(std::memory_order_relaxed);
     if (v < 0) {
@@ -1275,7 +1277,7 @@ int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const Mi
         /* lever FUSE-M: ds41_mix_fin 1 takes FIN at decode heights (rows <= kMixFinRows) where mix_wv's wide form is not
          * asked for */
         const bool fin_sw = !ds_mix_fuse_on() && rows <= kMixFinRows && mix_fin_now() > 0 &&
-                            !(HC == 4 && rows <= 8 && mix_wv_now() != 0);
+                            !(HC == 4 && rows <= 8 && mix_wv_now() % 1000 != 0);
         unsigned* const ctr = (ds_mix_fuse_on() || fin_sw) && gy <= (long)kDsMixCtr ? ds_mix_ctr(stream, o.pre) : nullptr;
 #define MIX_SPLIT(RS, TS)                                                                          \
     (ctr ? R4D_EMIT(stream, (mix_split_kernel<HC, RS, 8, TS, true>),                               \
@@ -1289,7 +1291,7 @@ int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const Mi
         /* lever 1U-MX: the decode heights' launch with more waves a chunk (the same partials; not the FIN form) */
         const int wv = HC == 4 && rows <= 8 && !ctr ? mix_wv_now() % 100 : 0;
         /* tp8 loop X8 step 1: the 9 .. 64-row launch's form by ds41_mix_wv's hundreds (the same partials; not the FIN form) */
-        const int xv = HC == 4 && rows > 8 && rows <= 64 && !ctr ? mix_wv_now() / 100 : 0;
+        const int xv = HC == 4 && rows > 8 && rows <= 64 && !ctr ? mix_wv_now() % 1000 / 100 : 0;
 #define MIX_X8(RS, WV, TS)                                                                                     \
     R4D_EMIT(stream, (mix_split_kernel<HC, RS, WV, TS>), dim3((unsigned)chunks, grid_rows((rows + (RS) - 1) / (RS))), \
              dim3(32 * (WV)), 0, (const uint16_t*)h.data, (long)h.stride[0], (const float*)fn.data,           \
@@ -3156,6 +3158,122 @@ __global__ __launch_bounds__(THR) void post_collapse_norm_kernel(
     }
 }
 
+/* Lever PCV (DRAFTER track round 132; ds41_mix_wv thousands 1): post_collapse_norm_kernel's row in 16-byte words on 640
+ * threads -- thread t forms word t (columns 8t .. 8t + 7: 16-byte loads of h's streams, x and w, 16-byte stores of out / xc / y)
+ * with the stock's per-column expressions (from zero, comb[j][k] * h[j] in j order, + post[k] * x, f32_to_bf16; pre[k] * out[k]
+ * in k order, ds_bf16), keeps xc / w in registers and stages xc in LDS. The norm's sum of squares is read from that LDS copy in
+ * the stock launch's own partition: VT 0 = L256 (lane v < 256 adds columns v, v + 256, .. : r4d_lanes_sumsq, then the block
+ * sum, whose waves past the 8th add zeros as the stock's do); VT = the stock's THR (r4d_act_threads, or 1024 for _w1k):
+ * virtual thread v < VT adds columns v, v + VT, .. ascending from zero (the stock's i0 / c walk), each virtual wave of 32 closes
+ * with r4d_wave_sum on a real wave's lanes, the VT / 32 wave sums are added from zero in order (fz_block_sum) -- then rsqrtf and
+ * y = f32_to_bf16(xv * s * (g + wadd) * mult): out, xc and y are the stock kernel's bytes at every M (a word where two NaN
+ * operands meet may keep the other NaN's payload: the compiler's operand order; the stock's own THR instances differ there too).
+ * The stock reads its xc back from memory for the norm and, past n = 4 THR, again for y in a second pass, with 2-byte lane loads,
+ * on 1024 / 512 / 256 threads. Bench drafter/kit/mes/pcnb.hip (n 5120, hc 4, w f32, R9700, back to back incl. ~2.7 us launch):
+ * stock (VT) 16 / 28 / 32 / 40 / 48 rows 7.5 / 7.7 / 7.8 / 9.2 / 9.2 -> 5.9 / 6.2 / 6.3 / 8.1 / 8.4 us warm; L256 (the DSpark
+ * stage's) 8.6 / 8.7 / 8.7 / 9.8 / 9.9 -> 5.6 / 5.9 / 6.0 / 8.0 / 8.3; 0 bytes differ. Taken where n % 8 == 0, n <= 5120,
+ * hc <= 4 and every row operand is 16-byte aligned (pcv_ok). */
+constexpr uint32_t kPcvThreads = 640;
+template <bool WF32, int HCM, int VT>
+__global__ __launch_bounds__(kPcvThreads) void pcn_vec_kernel(
+    const uint16_t* __restrict__ xin, long xp, const uint16_t* __restrict__ h, long hp,
+    const float* __restrict__ post, long ptp, const float* __restrict__ comb, long cbp,
+    uint16_t* __restrict__ out, long op, const float* __restrict__ pre, long pp, long pst,
+    uint16_t* __restrict__ x, uint32_t x_ld, const void* __restrict__ w, uint16_t* __restrict__ y,
+    uint32_t y_ld, uint32_t n, int hc, float eps, float wadd, float mult, uint32_t M) { R4D_IKA_ENTRY();
+    constexpr uint32_t RT = kPcvThreads, NWS = (VT > 0 ? (uint32_t)VT : RT) / kFzWave;
+    __shared__ float lds[NWS];
+    __shared__ float vss[VT > 0 ? VT : 1];
+    __shared__ __align__(16) uint16_t sx[8 * RT];   /* the row's xc */
+    const uint32_t m = blockIdx.x;
+    if (m >= M) return;
+    const uint32_t t = threadIdx.x;
+    const bool act = t < n / 8;
+    const uint32_t i0 = (act ? t : 0) * 8;
+    const float* __restrict__ pr = pre + (long)m * pp;
+    float pj[HCM], pk[HCM], cb[HCM][HCM];
+#pragma unroll
+    for (int k = 0; k < HCM; ++k) {
+        const int kk = k < hc ? k : hc - 1;
+        pj[k] = pr[(long)kk * pst];
+        pk[k] = post[(long)m * ptp + kk];
+#pragma unroll
+        for (int j = 0; j < HCM; ++j) cb[j][k] = comb[(long)m * cbp + (j < hc ? j : hc - 1) * hc + kk];
+    }
+    float xv[8], gv[8];
+    uint4 hw[HCM];
+#pragma unroll
+    for (int j = 0; j < HCM; ++j) hw[j] = *(const uint4*)(h + (long)m * hp + (long)(j < hc ? j : hc - 1) * n + i0);
+    const uint4 xw = *(const uint4*)(xin + (long)m * xp + i0);
+    if constexpr (WF32) {
+        const float4 g0 = *(const float4*)((const float*)w + i0), g1 = *(const float4*)((const float*)w + i0 + 4);
+        gv[0] = g0.x; gv[1] = g0.y; gv[2] = g0.z; gv[3] = g0.w; gv[4] = g1.x; gv[5] = g1.y; gv[6] = g1.z; gv[7] = g1.w;
+    } else {
+        const uint4 gw = *(const uint4*)((const uint16_t*)w + i0);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) gv[e] = bf16_to_f32(((const uint16_t*)&gw)[e]);
+    }
+    uint16_t ob[HCM][8], xb[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        float v = 0;
+#pragma unroll
+        for (int k = 0; k < HCM; ++k) {
+            if (k >= hc) continue;
+            float u = 0;
+#pragma unroll
+            for (int j = 0; j < HCM; ++j)
+                if (j < hc) u += cb[j][k] * bf16_to_f32(((const uint16_t*)&hw[j])[e]);
+            u += pk[k] * bf16_to_f32(((const uint16_t*)&xw)[e]);
+            const uint16_t o = f32_to_bf16(u);
+            ob[k][e] = o;
+            v += pj[k] * ds_bf(o);
+        }
+        xb[e] = ds_bf16(v);
+        xv[e] = bf16_to_f32(xb[e]);
+    }
+    if (act) {
+#pragma unroll
+        for (int k = 0; k < HCM; ++k)
+            if (k < hc) *(uint4*)(out + (long)m * op + (long)k * n + i0) = *(const uint4*)ob[k];
+        *(uint4*)(x + (size_t)m * x_ld + i0) = *(const uint4*)xb;
+        *(uint4*)(sx + i0) = *(const uint4*)xb;
+    }
+    __syncthreads();
+    float s;
+    if constexpr (VT == 0) {
+        float ss = r4d_lanes_sumsq(sx, n, [](uint16_t q) { return bf16_to_f32(q); });
+        ss = fz_block_sum<NWS>(ss, lds);
+        s = rsqrtf(ss / (float)n + eps);
+    } else {
+        for (uint32_t v = t; v < (uint32_t)VT; v += RT) {
+            float ss = 0.0f;
+            for (uint32_t i = v; i < n; i += (uint32_t)VT) {
+                const float a = bf16_to_f32(sx[i]);
+                ss += a * a;
+            }
+            vss[v] = ss;
+        }
+        __syncthreads();
+        const uint32_t lane = t & (kFzWave - 1), wave = t / kFzWave;
+        for (uint32_t vw = wave; vw < NWS; vw += RT / kFzWave) {
+            const float a = r4d_wave_sum(vss[vw * kFzWave + lane]);
+            if (lane == 0) lds[vw] = a;
+        }
+        __syncthreads();
+        float ss = 0.0f;
+#pragma unroll
+        for (uint32_t q = 0; q < NWS; ++q) ss += lds[q];
+        s = rsqrtf(ss / (float)n + eps);
+    }
+    if (act) {
+        uint16_t yb[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) yb[e] = f32_to_bf16(xv[e] * s * (gv[e] + wadd) * mult);
+        *(uint4*)(y + (size_t)m * y_ld + i0) = *(const uint4*)yb;
+    }
+}
+
 // quant_rt_body's format and scale names.
 bool fz_quant_fmt(const RadArgs* a, int* fmt, int* sc) {
     const char* fs = r4d_gets(a, "format");
@@ -3450,6 +3568,17 @@ int pcn_words_body(const RadArgs* a, RadStream stream, int nb, unsigned* ctr) {
                     (long)xi.stride[0], A);
 }
 
+/* lever PCV: pcn_vec_kernel takes the pass -- hc <= 4, n a multiple of 8 up to 8 x 640 = 5120 (a word a thread), the stock's
+ * THR one the kernel folds (1024 / 512 / 256), every row operand and its row pitch 16-byte aligned (w contiguous). */
+bool pcv_ok(const RadTensor& xi, const RadTensor& h, const RadTensor& o, const RadTensor& x, const RadTensor& y,
+            long long y_ld, const RadTensor& w, long n, long hc, int thr) {
+    if (hc > 4 || n % 8 || n > 8 * (long)kPcvThreads || (thr != 1024 && thr != 512 && thr != 256)) return false;
+    auto al = [](const void* p) { return ((uintptr_t)p & 15u) == 0; };
+    if (!al(xi.data) || !al(h.data) || !al(o.data) || !al(x.data) || !al(y.data) || !al(w.data)) return false;
+    if (xi.stride[0] % 8 || h.stride[0] % 8 || o.stride[0] % 8 || x.stride[0] % 8 || y_ld % 8) return false;
+    return true;
+}
+
 int post_collapse_norm_body(const RadArgs* a, RadStream stream, bool l256, bool w1k = false) {
     if (!a || a->n_t < 9) return RAD_E_INVAL;
     const long n = (long)r4d_geti_or(a, "n", 0), hc = (long)r4d_geti_or(a, "hc", 0);
@@ -3477,6 +3606,25 @@ int post_collapse_norm_body(const RadArgs* a, RadStream stream, bool l256, bool 
     const float eps = (float)r4d_getf(a, "eps", 1e-6), wadd = (float)r4d_getf(a, "wadd", 0.0);
     const float mult = (float)r4d_getf(a, "mult", 1.0);
     const int thr = w1k ? 1024 : r4d_act_threads((int)rows, (int)n);   /* lever BIW: see norm_rope_rt_launch */
+    /* lever PCV (DRAFTER round 132, ds41_mix_wv thousands 1): the same op in 16-byte words, the stock's bytes (pcn_vec_kernel) */
+    if (mix_wv_now() / 1000 == 1 && pcv_ok(xi, h, o, x, y, y_ld, w, n, hc, thr)) {
+        g_pcv_launch.fetch_add(1, std::memory_order_relaxed);
+#define FZ_PCV(WF, VT)                                                                             \
+    R4D_EMIT(stream, (pcn_vec_kernel<WF, 4, VT>),                                                  \
+             dim3(r4d_cliff_rows((uint32_t)rows, 1, kPcvThreads / kFzWave)), dim3(kPcvThreads), 0, \
+             (const uint16_t*)xi.data, (long)xi.stride[0], (const uint16_t*)h.data,                \
+             (long)h.stride[0], (const float*)po.data, (long)po.stride[0],                         \
+             (const float*)cb.data, (long)cb.stride[0], (uint16_t*)o.data, (long)o.stride[0],      \
+             (const float*)pre.data, (long)pre.stride[0], (long)pre.stride[1], (uint16_t*)x.data,  \
+             (uint32_t)x.stride[0], (const void*)w.data, (uint16_t*)y.data, (uint32_t)y_ld,        \
+             (uint32_t)n, (int)hc, eps, wadd, mult, (uint32_t)rows)
+#define FZ_PCV_T(WF)                                                                               \
+    return l256 ? FZ_PCV(WF, 0) : thr == 1024 ? FZ_PCV(WF, 1024) : thr == 512 ? FZ_PCV(WF, 512) : FZ_PCV(WF, 256)
+        if (w.dtype == RAD_F32) FZ_PCV_T(true);
+        FZ_PCV_T(false);
+#undef FZ_PCV_T
+#undef FZ_PCV
+    }
     /* lever DPH (DRAFTER track round 68): l256 (the op mhc_post_collapse_rmsnorm_l256) = the norm in rmsnorm_bf16's
      * 256-lane partition (the three ops' bytes at every M); else the fold over thr threads, as before */
     if (l256) {
@@ -3791,7 +3939,9 @@ extern "C" int rad_mx_stats(long long* out, int n) {
     out[1] = g_mx_rows.load(std::memory_order_relaxed);
     if (n < 3) return 2;
     out[2] = g_mxs_launch.load(std::memory_order_relaxed);   /* lever MXS: of out[0], the LDS-staged launches */
-    return 3;
+    if (n < 4) return 3;
+    out[3] = g_pcv_launch.load(std::memory_order_relaxed);   /* lever PCV: mhc_post_collapse_rmsnorm launches in pcn_vec_kernel */
+    return 4;
 }
 /* Partials of every chunk of every row of the band, so the projection spreads over workgroups. */
 extern "C" int64_t r4d_rad_mhc_mix_scratch(const RadArgs* a) {
