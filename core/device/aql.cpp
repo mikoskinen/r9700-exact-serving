@@ -2762,41 +2762,76 @@ struct Stamps {
     std::string  gate;
     int          gate_open = -1;
     uint64_t     gate_next_ns = 0;
+    int          ord = 0;            /* tp8 loop D83: the card these stamps are of */
 };
 constexpr uint64_t kGateNs = 20000000;   /* 20 ms */
+/* tp8 loop D83 (RADIANCE_AQL_STAMP_CARDS=N, 1 .. kStampCards; unset / 1 = card 0 alone, as before): the same stamps on cards
+ * 0 .. N - 1 of the process, one Stamps a card -- its own pass count (every rank plays the same passes, so pass p is the same
+ * pass on every card), signals, drain thread and gate read -- into one file a card: card 0 RADIANCE_AQL_STAMP_OUT's (or the
+ * default) file as before, card k the same name with "-c<k>" before ".csv" (after it, without one). The times are read from
+ * that card's agent; HSA gives them in the system-time domain, so a dispatch's start / end compare across the cards: the
+ * per-rank profile card 0's stamps cannot give (an all-reduce's wait for the last rank, a rank's longer expert chain). Card
+ * 0's instance is built exactly as before; a card past N (or past kStampCards) gets an instance with every = 0. */
+constexpr int kStampCards = 8;
 
 void stamps_at_exit();
 void stamps_drain_loop(Stamps* st);
 
-Stamps& stamps() {
-    static Stamps* st = [] {
-        Stamps* x = new Stamps();
+/* tp8 loop D83: card k's file name from card 0's */
+std::string stamps_card_path(const std::string& p0, int k) {
+    const size_t n = p0.size();
+    if (n >= 4 && p0.compare(n - 4, 4, ".csv") == 0) return p0.substr(0, n - 4) + fmt("-c%d.csv", k);
+    return p0 + fmt("-c%d", k);
+}
+
+Stamps& stamps(int ord = 0) {
+    /* kStampCards + 1: the last stays off, for a card past the table */
+    static Stamps** all = [] {
+        Stamps** a = new Stamps*[kStampCards + 1]();
         const char* n = std::getenv("RADIANCE_AQL_STAMP");
-        x->every = n ? std::max(0, std::atoi(n)) : 0;
+        const int every = n ? std::max(0, std::atoi(n)) : 0;
         const char* o = std::getenv("RADIANCE_AQL_STAMP_OUT");
-        x->path = o && *o ? std::string(o) : fmt("/tmp/radiance-stamps-%d.csv", (int)getpid());
-        if (x->every) {
-            RAD_WARN("device: RADIANCE_AQL_STAMP times every dispatch of one pass in %d on card 0, "
-                     "into %s", x->every, x->path.c_str());
+        const std::string p0 = o && *o ? std::string(o) : fmt("/tmp/radiance-stamps-%d.csv", (int)getpid());
+        int cards = 1;
+        if (const char* c = std::getenv("RADIANCE_AQL_STAMP_CARDS")) {
+            const int v = std::atoi(c);
+            if (v >= 1 && v <= kStampCards) cards = v;
+            else RAD_WARN("device: RADIANCE_AQL_STAMP_CARDS=%s is not 1 .. %d: card 0 alone (tp8 loop D83)", c, kStampCards);
+        }
+        for (int k = 0; k <= kStampCards; ++k) {
+            Stamps* x = new Stamps();
+            x->ord = k;
+            x->every = k < cards ? every : 0;
+            x->path = k == 0 ? p0 : stamps_card_path(p0, k);
+            a[k] = x;
+            if (!x->every) continue;
+            if (k == 0)
+                RAD_WARN("device: RADIANCE_AQL_STAMP times every dispatch of one pass in %d on card 0, "
+                         "into %s", x->every, x->path.c_str());
+            else
+                RAD_WARN("device: RADIANCE_AQL_STAMP_CARDS=%d -- card %d's dispatches too, the same passes, into %s "
+                         "(tp8 loop D83)", cards, k, x->path.c_str());
             /* tp8 loop D43: the reading off the plays' thread (the thread never calls stamps(): it is given x) */
             const char* d = std::getenv("RADIANCE_AQL_STAMP_DRAIN");
             x->drain_th = d && std::atoi(d) > 0;
             if (x->drain_th) {
                 x->th = std::thread(stamps_drain_loop, x);
-                RAD_WARN("device: RADIANCE_AQL_STAMP_DRAIN=1 -- a thread of its own reads the stamps' signals and writes the "
-                         "lines; card 0's plays only take signals (tp8 loop D43)");
+                if (k == 0)
+                    RAD_WARN("device: RADIANCE_AQL_STAMP_DRAIN=1 -- a thread of its own reads the stamps' signals and writes "
+                             "the lines; card 0's plays only take signals (tp8 loop D43)");
             }
             const char* g = std::getenv("RADIANCE_AQL_STAMP_GATE");
             if (g && *g) {
                 x->gate = g;
-                RAD_WARN("device: RADIANCE_AQL_STAMP_GATE=%s -- a pass is stamped only while that file exists (looked at once "
-                         "in 20 ms at most; DRAFTER round 77, lever STG)", g);
+                if (k == 0)
+                    RAD_WARN("device: RADIANCE_AQL_STAMP_GATE=%s -- a pass is stamped only while that file exists (looked at "
+                             "once in 20 ms at most; DRAFTER round 77, lever STG)", g);
             }
-            std::atexit(stamps_at_exit);
         }
-        return x;
+        if (every) std::atexit(stamps_at_exit);
+        return a;
     }();
-    return *st;
+    return *all[ord >= 0 && ord < kStampCards ? ord : kStampCards];
 }
 
 bool stamps_file(Stamps& st) {
@@ -2868,7 +2903,7 @@ void stamps_read(Stamps& st, bool wait) {
                                        HSA_WAIT_STATE_ACTIVE) != 0))
             break;
         hsa_amd_profiling_dispatch_time_t t{};
-        const bool timed = hsa_amd_profiling_get_dispatch_time(G().dev[0].agent, w.h, &t) ==
+        const bool timed = hsa_amd_profiling_get_dispatch_time(G().dev[(size_t)st.ord].agent, w.h, &t) ==
                            HSA_STATUS_SUCCESS;
         if (w.own) st.free.push_back(w.h);
         else stamp_hold(w.h, false);
@@ -2913,7 +2948,7 @@ void stamps_drain_loop(Stamps* sp) {
         const bool file = stamps_file(st);
         for (const StampRow& w : got) {
             hsa_amd_profiling_dispatch_time_t t{};
-            const bool timed = hsa_amd_profiling_get_dispatch_time(G().dev[0].agent, w.h, &t) ==
+            const bool timed = hsa_amd_profiling_get_dispatch_time(G().dev[(size_t)st.ord].agent, w.h, &t) ==
                                HSA_STATUS_SUCCESS;
             if (!file) continue;
             std::fprintf(st.out, "%" PRIu64 ",%d,%u,%s,%d,%d,", w.pass, w.seq, w.queue,
@@ -2934,22 +2969,26 @@ void stamps_drain_loop(Stamps* sp) {
 }
 
 void stamps_at_exit() {
-    Stamps& st = stamps();
-    if (st.th.joinable()) {   /* tp8 loop D43: the thread's last lines first; then the rest as before */
-        st.th_stop.store(true, std::memory_order_release);
-        st.th.join();
+    for (int k = 0; k < kStampCards; ++k) {   /* tp8 loop D83: every card's (card 0's alone unless STAMP_CARDS) */
+        Stamps& st = stamps(k);
+        if (!st.every) continue;
+        if (st.th.joinable()) {   /* tp8 loop D43: the thread's last lines first; then the rest as before */
+            st.th_stop.store(true, std::memory_order_release);
+            st.th.join();
+        }
+        std::lock_guard<std::mutex> lk(st.mu);
+        stamps_read(st, true);
+        if (st.out) std::fclose(st.out);
+        st.out = nullptr;
+        st.out_failed = true;
     }
-    std::lock_guard<std::mutex> lk(st.mu);
-    stamps_read(st, true);
-    if (st.out) std::fclose(st.out);
-    st.out = nullptr;
-    st.out_failed = true;
 }
 
 /* The stamping of one play: a signal for each of its dispatches, taken up front so the play
  * takes the lock twice rather than once a dispatch. */
 struct StampRun {
     bool     on = false;
+    int      ord = 0;                /* tp8 loop D83: the card of the play */
     uint64_t pass = 0;
     uint32_t play = 0;
     uint32_t records = 0;
@@ -2958,8 +2997,10 @@ struct StampRun {
     std::vector<StampRow> rows;
 
     void begin(const Tape* t, int from, int to) {
-        Stamps& st = stamps();
-        if (!st.every || from >= to || t->rec[(size_t)from].s->ord != 0) return;
+        if (!stamps(0).every || from >= to) return;
+        ord = t->rec[(size_t)from].s->ord;   /* tp8 loop D83: card 0 alone unless RADIANCE_AQL_STAMP_CARDS */
+        Stamps& st = stamps(ord);
+        if (!st.every) return;
         std::lock_guard<std::mutex> lk(st.mu);
         if (!st.drain_th) stamps_read(st, false);   /* tp8 loop D43: with the drain thread, the thread reads them */
         if (from == 0) {
@@ -3021,7 +3062,7 @@ struct StampRun {
     }
     void end() {
         if (sig.empty()) return;
-        Stamps& st = stamps();
+        Stamps& st = stamps(ord);
         std::lock_guard<std::mutex> lk(st.mu);
         st.free.insert(st.free.end(), sig.begin() + (std::ptrdiff_t)used, sig.end());
         st.rows.insert(st.rows.end(), rows.begin(), rows.end());
