@@ -36,11 +36,24 @@
  *             byte for byte; controls (must differ): the reader at the other parity, and out before the reader (the
  *             assemble skipped: the peer shards still hold this rank's own contribution).
  *
+ *   D86       tp8 loop D86 (DECODE round 81): libr4d fn4 ar_xpush's fields A / G / N / T (r4d_ar_dg.h) -- (1) the decision
+ *             functions r4d_ar_entry.hip applies, at every field, height, pin and bound, against the rule they must leave alone
+ *             outside their band (v 0 / 1 = the old switch); (2) the KERNELS at the grids and forms five switch values give at
+ *             the served decode heights (8..64 rows of 5120), derived through those functions, interleaved on the one instance:
+ *             the plain two-shot (kind 0) and lever ARPN (kinds 2 / 3) at A / N, the MoE gather's two-shot (kind 1) at G / N,
+ *             and THE ONE-SHOT (kind 4: r4d_ar_oneshot_wide_exact_kernel, r4d_ar_oneshot_Nrank_exact.hip compiled with
+ *             R4D_AR_ONESHOT_EMU_KERNELS) where T keeps the plain all-reduce / ARPN's message on it -- every out = the fold;
+ *             a one-shot launch writes no region B (no read after it) and its first hop reaches an earlier launch's region B
+ *             wherever its whole message is longer than that launch's sh_max (counted like a longer two-shot's).
+ *
  *   r4d_emu_ds41ar2s (R4D_AR2S_SLOW=0: no stalls) */
 #include <hip/hip_runtime.h>
 
 #define R4D_AR_TWOSHOT_EMU_KERNELS 1
 #include "r4d_ar_twoshot_Nrank_exact.hip"
+#define R4D_AR_ONESHOT_EMU_KERNELS 1   /* tp8 loop D86: the one-shot's kernel (field T), not its host side */
+#include "r4d_ar_oneshot_Nrank_exact.hip"
+#include "r4d_ar_dg.h"                  /* tp8 loop D86: the switch's decision functions */
 #include "r4d_moe_gather.h"   /* the unfused gather: the gather two-shot's reference partials */
 #include "rad_abi.h"
 
@@ -71,7 +84,9 @@ constexpr int kWs = 4, kNbw = R4D_AR_WIDE_MAX_BLOCKS;
 constexpr int kD = 5120;                                     /* DeepSeek-V4.1's residual width (bf16) */
 constexpr int kMaxRows = 64;
 constexpr long kN16Max = (long)kMaxRows * kD * 2 / 16;       /* 40,960 words */
-constexpr long kSlot16 = 2 * ((kN16Max + kWs - 1) / kWs);    /* regions A and B of the longest shard */
+constexpr long kSlot16 = kN16Max;                            /* regions A and B of the longest shard (2 x 10,240 words), and
+                                                                tp8 loop D86's one-shot: the whole 64-row message (as the engine's
+                                                                slot, sized from max_numel, holds) */
 constexpr uint32_t kGuard = 0x6a75ba5eu;
 
 struct Inst {                                                /* one rank's all-reduce instance, r4d_ar_entry.hip's layout */
@@ -90,7 +105,8 @@ struct Shared {
     unsigned bar_n, bar_gen;
     Res res[kWs];
 };
-struct Launch { int kind, rows, width, nb, nt, form, inplace, slow, slow_us; };   /* kind 0 all_reduce, 1 the MoE gather's, 2 ARPN */
+struct Launch { int kind, rows, width, nb, nt, form, inplace, slow, slow_us; };   /* kind 0 all_reduce, 1 the MoE gather's, 2 ARPN
+                                                                                       (3 its _w1k op), 4 the one-shot (D86's T) */
 
 void barrier(Shared* sh) {
     const unsigned g = __atomic_load_n(&sh->bar_gen, __ATOMIC_SEQ_CST);
@@ -130,6 +146,14 @@ void launch(const Launch& L, const int4* in, R4DArWidePeers<int4, kWs - 1> peers
     R4D_EMIT(nullptr, (r4d_ar_twoshot_wide_exact_kernel<__hip_bfloat16, 8, kWs, false, FORM>), dim3(L.nb), dim3(L.nt), 0,
              in, peers, (const int4*)me.scratch, (unsigned*)me.flags, out, (unsigned*)me.seq, sh, (int)kSlot16, rank, 3, 0, 1,
              (long long*)nullptr, (unsigned*)nullptr, 1, (long long*)nullptr);
+}
+
+/* tp8 loop D86: the plain all-reduce's ONE-SHOT (field T) on the same instance (its launcher's arguments: my_base = this
+ * rank's scratch, the slot stride, drain 3 / acq 0 / pub 1, no link gate) */
+void launch_oneshot(const Launch& L, const int4* in, R4DArWidePeers<int4, kWs - 1> peers, Inst& me, int4* out, int rank) {
+    R4D_EMIT(nullptr, (r4d_ar_oneshot_wide_exact_kernel<__hip_bfloat16, 8, kWs>), dim3(L.nb), dim3(L.nt), 0, in, peers,
+             (const int4*)me.scratch, (unsigned*)me.flags, out, (unsigned*)me.seq, (int)((long)L.rows * L.width / 8), (int)kSlot16,
+             rank, 3, 0, 1, (long long*)nullptr, (unsigned*)nullptr);
 }
 
 /* lever ARPN: the same launch without its local assemble */
@@ -400,7 +424,9 @@ int rank_main(Shared* S, int rank, const std::vector<Launch>& plan, uint64_t see
                         "the fold", i, rank, L.rows, L.nb, L.nt, L.form, d);
                 R.arpn_bad += d;
             }
-        } else if (L.form == R4D_AR8_FORM_XPUSH)
+        } else if (L.kind == 4)   /* tp8 loop D86: the one-shot (field T) */
+            launch_oneshot(L, (const int4*)x.data(), peers, me, (int4*)o.data(), rank);
+        else if (L.form == R4D_AR8_FORM_XPUSH)
             launch<R4D_AR8_FORM_XPUSH>(L, (const int4*)x.data(), peers, me, (int4*)o.data(), sh, rank);
         else
             launch<R4D_AR8_FORM_LOCKSTEP>(L, (const int4*)x.data(), peers, me, (int4*)o.data(), sh, rank);
@@ -430,7 +456,7 @@ int rank_main(Shared* S, int rank, const std::vector<Launch>& plan, uint64_t see
         if (slow_on && L.slow == rank && L.kind != 2 && L.kind != 3) stall(i);
         std::vector<uint16_t> got;
         read_b(me, sh, rank, parity, o, got);
-        const long d0 = differ(got, want, n, &f);
+        const long d0 = L.kind == 4 ? 0 : differ(got, want, n, &f);   /* tp8 loop D86: a one-shot writes no region B */
         if (d0) {
             note(R, "launch %zu rank %d: region B read right after the launch%s: %ld words differ, first %ld", i, rank,
                  slow_on && L.slow == rank ? " (after the stall)" : "", d0, f);
@@ -451,7 +477,8 @@ int rank_main(Shared* S, int rank, const std::vector<Launch>& plan, uint64_t see
                     const Launch& L2 = plan[(size_t)p.i + 2];
                     long o2[kWs + 1];
                     r4d_ar_shard_table((long)L2.rows * L2.width / 8, kWs, nullptr, o2);
-                    a2 = o2[rank + 1] - o2[rank];
+                    a2 = L2.kind == 4 ? (long)L2.rows * L2.width / 8   /* tp8 loop D86: a one-shot's first hop = its whole message */
+                                      : o2[rank + 1] - o2[rank];
                 }
                 if (a2 > p.sh.sh_max) {
                     ++R.exposed;
@@ -474,6 +501,10 @@ int rank_main(Shared* S, int rank, const std::vector<Launch>& plan, uint64_t see
                 for (int q = 0; q < kWs; ++q) {
                     if (q == rank) continue;
                     const long r0 = p.sh.sh_max, r1 = r0 + (p.sh.off[q + 1] - p.sh.off[q]);
+                    if (L.kind == 4) {   /* tp8 loop D86: a one-shot wrote slot [parity][q] at [0, its whole message) */
+                        if (r0 < n16 && 0 < r1) meets = true;
+                        continue;
+                    }
                     const long a1 = sh.off[rank + 1] - sh.off[rank];
                     const long b0 = sh.sh_max, b1 = b0 + (sh.off[q + 1] - sh.off[q]);
                     if ((r0 < a1 && 0 < r1) || (r0 < b1 && b0 < r1)) meets = true;
@@ -485,7 +516,8 @@ int rank_main(Shared* S, int rank, const std::vector<Launch>& plan, uint64_t see
             }
         }
         pend.erase(std::remove_if(pend.begin(), pend.end(), [&](const Pending& p) { return (int)i - p.i >= 2; }), pend.end());
-        pend.push_back(Pending{ (int)i, parity, sh, n, want, std::vector<uint16_t>(o.begin(), o.begin() + n) });
+        if (L.kind != 4)   /* tp8 loop D86: nothing reads a one-shot's region B */
+            pend.push_back(Pending{ (int)i, parity, sh, n, want, std::vector<uint16_t>(o.begin(), o.begin() + n) });
     }
     /* the instance after the run: parity words = launches, handshake word b = launches with block b, flags 2x that */
     barrier(S);
@@ -516,6 +548,45 @@ int main() {
     const bool slow_on = !se || std::strcmp(se, "0");
     std::mt19937 rng(781123);
     std::vector<Launch> plan;
+    /* tp8 loop D86: the decision functions (host only), before the ranks start */
+    int dg_cases = 0, dg_fails = 0;
+    auto dg = [&](bool ok, const char* what, long a, long b) {
+        ++dg_cases;
+        if (!ok) { ++dg_fails; std::printf("FAIL D86 decision: %s (%ld, %ld)\n", what, a, b); }
+    };
+    {
+        const long r16 = 16L * kD, r48 = 48L * kD, r64 = 64L * kD, r65 = 65L * kD, big = 4160L * kD;
+        for (int v : { 0, 1 }) {   /* the old switch: every field 0 = the rule everywhere */
+            dg(r4d_ar_dg_known(v), "v 0 / 1 known", v, 0);
+            for (long n : { r16, r48, r64, r65, big }) {
+                dg(r4d_ar_dg_blocks(v, n, 0, 2, false) == 2 && r4d_ar_dg_blocks(v, n, 0, 4, true) == 4, "v 0 / 1 keep the rule's blocks", v, n);
+                dg(r4d_ar_dg_threads(v, n, 1024) == 1024, "v 0 / 1 keep the tuned threads", v, n);
+                dg(r4d_ar_dg_ts_min(v, n, 32768) == 32768, "v 0 / 1 keep the tuned ts_min", v, n);
+            }
+        }
+        for (int v : { 2, -1, 250, 25000, 400000, 65000000, 1 + 10 * 25 }) dg(!r4d_ar_dg_known(v), "refused", v, 0);
+        for (int v : { 41, 208000, 16000060, 32124120, 48316241, 64000000, 24240 + 300000 + 1 }) dg(r4d_ar_dg_known(v), "known", v, 0);
+        /* A: the plain / ARPN two-shot only, decode heights only, a pin first */
+        dg(r4d_ar_dg_blocks(40, r16, 0, 2, false) == 4 && r4d_ar_dg_blocks(40, r16, 0, 2, true) == 2, "A 4: plain 4, gather the rule", 40, r16);
+        dg(r4d_ar_dg_blocks(40, r64, 0, 2, false) == 4 && r4d_ar_dg_blocks(40, r65, 0, 2, false) == 2, "A 4 to 64 rows, not 65", 40, r65);
+        dg(r4d_ar_dg_blocks(40, big, 0, 16, false) == 16, "A 4 leaves a cold chunk's grid", 40, big);
+        dg(r4d_ar_dg_blocks(40, r16, 8, 2, false) == 8 && r4d_ar_dg_blocks(4000, r16, 8, 4, true) == 8, "a RADIANCE_TUNE pin first", 40, 8);
+        /* G: the gather only */
+        dg(r4d_ar_dg_blocks(6000, r48, 0, 3, true) == 6 && r4d_ar_dg_blocks(6000, r48, 0, 2, false) == 2, "G 6: gather 6, plain the rule", 6000, r48);
+        /* N */
+        dg(r4d_ar_dg_threads(100000, r16, 1024) == 256 && r4d_ar_dg_threads(200000, r16, 1024) == 512 &&
+           r4d_ar_dg_threads(300000, r16, 512) == 1024 && r4d_ar_dg_threads(100000, r65, 1024) == 1024, "N 1 / 2 / 3, decode heights", 0, 0);
+        /* T: <= T rows of 5120 on the one-shot; the tuned 0 (no two-shot at all) kept; never past 64 rows */
+        dg(r4d_ar_dg_ts_min(16000000, 16L * kD, 32768) == 0 && r4d_ar_dg_ts_min(16000000, 16L * kD + 8, 32768) == 32768,
+           "T 16: 16 rows one-shot, a word more the two-shot", 16, 16L * kD);
+        dg(r4d_ar_dg_ts_min(64000000, r64, 32768) == 0 && r4d_ar_dg_ts_min(64000000, r65, 32768) == 32768, "T 64: to 64 rows", 64, r65);
+        dg(r4d_ar_dg_ts_min(16000000, r16, 0) == 0 && r4d_ar_dg_ts_min(16000000, r48, 0) == 0, "tuned 0 kept", 16, 0);
+        dg(r4d_ar_dg_ts_min(16000000, 4L * kD, 32768) == 0, "T below ts_min: the one-shot as before", 16, 4L * kD);
+        /* the fields apart: X never moves a grid; T never a block count */
+        dg(r4d_ar_dg_blocks(1, r16, 0, 2, false) == 2 && r4d_ar_dg_x(48316241) == 1 && r4d_ar_dg_a(48316241) == 24 &&
+           r4d_ar_dg_g(48316241) == 16 && r4d_ar_dg_n(48316241) == 3 && r4d_ar_dg_t(48316241) == 48, "fields apart", 48316241, 0);
+    }
+    std::printf("%s D86 decision functions: %d cases, %d failed\n", dg_fails ? "FAIL" : "ok  ", dg_cases, dg_fails);
     /* the served decode band first (rows 7..64 at 5120: nb_for_shard's 2 / 3 blocks of 1,024 threads), then the spread */
     const int rows[] = { 7, 8, 16, 28, 40, 48, 50, 64, 9, 31, 33, 57 };
     for (int k = 0; k < 12; ++k)   /* as a trunk layer issues them: the attention's all-reduce, then the MoE gather's */
@@ -537,6 +608,31 @@ int main() {
             plan.push_back(Launch{ kind == 1 ? 3 : 1, rows3[k], kD, rows3[k] >= 56 ? 3 : 2, 1024,
                                    kind == 1 && (k & 1) ? R4D_AR8_FORM_XPUSH : R4D_AR8_FORM_LOCKSTEP, 1,
                                    kind == 1 && (k & 1) ? (k + 1) % kWs : -1, 2500 + 700 * k });
+    /* tp8 loop D86: the KERNELS at the grids / forms five switch values give (through r4d_ar_dg.h, as r4d_ar_entry.hip applies
+     * them) at the served decode heights, one layer's attention all-reduce (or ARPN) then its MoE gather, interleaved on the
+     * instance as a switch flip mid-run issues them */
+    const int dvals[] = { 41, 208000, 16000060, 32124120, 48316241 };
+    const int drows[] = { 8, 16, 21, 24, 29, 32, 40, 43, 48, 57, 64 };
+    long long d86 = 0, d86_one = 0;
+    for (int v : dvals)
+        for (int r : drows) {
+            const long n = (long)r * kD, n16 = n / 8, sh16 = n16 / kWs;
+            int rule = (int)(sh16 / 2688);   /* nb_for_shard (cap 24 >= 8), then the gather's floor of a block a 8,192 words */
+            rule = rule < 2 ? 2 : rule > 8 ? 8 : rule;
+            int grule = rule;
+            const int g = (int)((n16 + 8191) / 8192);
+            if (grule < g) grule = g < 16 ? g : 16;
+            const bool one = r4d_ar_dg_ts_min(v, n, 32768) == 0;   /* field T: the attention's all-reduce on the one-shot */
+            const int nt = r4d_ar_dg_threads(v, n, 1024);
+            int onb = (int)(n16 / 1400);                            /* the one-shot's grid: nb_for over the message (cap 24) */
+            onb = onb < 4 ? 4 : onb > 24 ? 24 : onb;
+            const int akind = one ? 4 : (v % 3 == 0 ? 0 : (r > 32 ? 3 : 2));   /* plain or ARPN (its _w1k op above 32 rows) */
+            plan.push_back(Launch{ akind, r, kD, one ? onb : r4d_ar_dg_blocks(v, n, 0, rule, false), one ? 1024 : nt,
+                                   R4D_AR8_FORM_LOCKSTEP, 1, -1, 0 });
+            plan.push_back(Launch{ 1, r, kD, r4d_ar_dg_blocks(v, n, 0, grule, true), nt, R4D_AR8_FORM_LOCKSTEP, 1, -1, 0 });
+            d86 += 2;
+            d86_one += one;
+        }
     const int nbs[] = { 1, 2, 3, 4, 8, 16 }, nts[] = { 64, 256, 1024 };
     for (int k = 0; k < 96; ++k) {
         Launch L{};
@@ -613,9 +709,11 @@ int main() {
     check(t.ctl_runs > 0 && t.ctl_k2 == t.ctl_runs,
           "control: the read after the instance's launch k + 2 differs wherever k + 2 wrote those words (" + std::to_string(t.ctl_k2) + " of " +
           std::to_string(t.ctl_runs) + ")");
-    check(t.ctl_par > 0 && t.ctl_par == (long long)kWs * ((long long)plan.size() - 1),
+    long long after_ts = 0;   /* launches k + 1 whose launch k left a region B to read (tp8 loop D86: a one-shot leaves none) */
+    for (size_t i = 1; i < plan.size(); ++i) after_ts += plan[i - 1].kind != 4;
+    check(t.ctl_par > 0 && t.ctl_par == (long long)kWs * after_ts,
           "control: the read at the parity counter's value after launch k + 1 differs in every case (" +
-          std::to_string(t.ctl_par) + " of " + std::to_string((long long)kWs * ((long long)plan.size() - 1)) + ")");
+          std::to_string(t.ctl_par) + " of " + std::to_string((long long)kWs * after_ts) + ")");
     check(t.arpn > 0 && t.arpn_w1k > 0 && t.arpn_rc == 0 && t.arpn_bad == 0,
           "lever ARPN: the two-shot without its assemble + the reader (pcn_vec_rd_kernel): x = the fold (above) and out / xc / y = "
           "the stock mhc_post_collapse_rmsnorm over the fold byte for byte (" + std::to_string(t.arpn) + " rank launches; " +
@@ -626,6 +724,10 @@ int main() {
           std::to_string(t.arpn) + "), out before the reader differs from the fold (" + std::to_string(t.arpn_ctl_asm) + ")");
     check(t.bad_ctr == 0, "counters + flags: parity words = launches, handshake word b = launches holding block b, flags 2x (" +
                           std::to_string(t.bad_ctr) + " wrong)");
+    check(dg_fails == 0 && d86 > 0 && d86_one > 0,
+          "tp8 loop D86: the decision functions (" + std::to_string(dg_cases) + " cases) and the kernels at five ar_xpush values' "
+          "grids / forms (" + std::to_string(d86) + " launches, " + std::to_string(d86_one) + " of them the one-shot by T) -- their "
+          "bytes in the two checks above");
     if (!first.empty()) std::printf("     first: %s\n", first.c_str());
     std::printf("ds41ar2s: %d of %d checks pass\n", cases - fails, cases);
     munmap(m, sizeof(Shared));
