@@ -419,6 +419,9 @@ static const RadConstraint cDs41PairQ[] = {
     SCHEMA("rmsnorm_rope_roundtrip_kv_store_w1k", pDs41NormRopeRtKv, oDs41NormRopeRtKv,
            "rmsnorm_rope_roundtrip_kv_store at its <= 32-row workgroup width (1024 threads a row) at every M: each row's y "
            "and cache entry are the bytes that row gets in any rmsnorm_rope_roundtrip_kv_store launch of <= 32 rows."),
+    SCHEMA("mhc_collapse_rmsnorm_l256", pDs41CollapseNorm, oDs41CollapseNorm,
+           "mhc_collapse_rmsnorm with the norm's sum of squares in rmsnorm's own 256-lane partition: x and y are "
+           "mhc_collapse -> rmsnorm's bytes at every M."),
     SCHEMA("mhc_post_collapse_rmsnorm_l256", pDs41CollapseNorm, oDs41PostCollapseNorm,
            "mhc_post_collapse_rmsnorm with the norm's sum of squares in rmsnorm's own 256-lane partition: out, xc "
            "and y are the three ops' bytes at every M (mhc_post_collapse_rmsnorm folds the norm over its workgroup, "
@@ -607,6 +610,15 @@ static const RadConstraint cDs41PairQ[] = {
   R4D_PRIO_ONLY, ROW(cDs41PostCollapseNorm), NOTUNE, nullptr, nullptr,
   r4d_rad_mhc_post_collapse_rmsnorm_w1k, nullptr, nullptr, nullptr,
   r4d_shape_mhc_post_collapse_rmsnorm, nullptr, r4d_fuse_mhc_post_collapse_rmsnorm },
+/* lever CNL (DRAFTER track 23.11.2026 round 153). No `replaces`: deepseek41 issues it in place of the DSpark query pass's
+ * stage-0 col_a + norm_a (RADIANCE_DS41_DSPARK_CNL). tools/dbench/dpc part D holds it to the two ops byte for byte. */
+{ "mhc_collapse_rmsnorm_l256_bf16", "mhc_collapse_rmsnorm_l256", "norm",
+  "mhc_collapse_rmsnorm, the norm's sum of squares in rmsnorm_bf16's 256-lane partition (behind a barrier, over the x the "
+  "workgroup stored)",
+  "any M and n, hc 2..8; rmsnorm_bf16's workgroup a row (r4d_act_threads), its sum in kR4dSumLanes' order",
+  "bf16 h, x and y, f32 pre, f32 or bf16 w", RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cDs41CollapseNorm), NOTUNE, nullptr, nullptr, r4d_rad_mhc_collapse_rmsnorm_l256, nullptr,
+  nullptr, nullptr, r4d_shape_mhc_collapse_rmsnorm, nullptr, r4d_fuse_mhc_collapse_rmsnorm },
 { "mhc_collapse_rmsnorm_w1k_bf16", "mhc_collapse_rmsnorm_w1k", "norm",
   "mhc_collapse_rmsnorm at 1024 threads a row at every M",
   "any M and n, hc 2..8; a 1024-thread workgroup a row (r4d_act_threads at M <= 32)",
