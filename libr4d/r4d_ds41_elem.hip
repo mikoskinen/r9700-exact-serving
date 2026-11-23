@@ -2319,10 +2319,104 @@ __global__ __launch_bounds__(kRgmS * 32) void rgm_gemm_kernel(const uint16_t* x,
         if (row < m && col < n) y[(long)row * yp + col] = rgm_fold<RT, ET>(sp, q);
     }
 }
+/* ==================================================================== lever RTK (rule A)
+ * Lever RTK (DRAFTER track round 136, ds41_f32dec 13 = 12 + this): form 22's selection on lists the GEMM workgroups pre-sort.
+ * Why (M, xeon card 1, drafter/kit/mes/rgmph.hip: form 22 by phase on the card clock): at 16..48 rows the row group's last arriver
+ * spends 4.2..4.6 us (trunk, 2 rows a wave) / 2.4..2.8 us (DSpark) in router_keyed_row -- 6 (3) rounds, each a scan of 12 keys a
+ * lane through a 64-bit compare chain + a 5-step wave max, one row after the other -- the largest phase after the GEMM.
+ * Form: in the epilogue each half-wave holds one row x 16 experts (q = 16 row + col); their rank keys are sorted descending across
+ * the 16 lanes (bitonic, DPP row_xmask) and the top k go to the scratch as that tile's list ([row][tile][k], tiles = n_expert / 16;
+ * the per-(stream, logits) scratch of form 21 / 22, 64 x 24 x 6 keys fit its keys part). The last arriver takes the wave's rows
+ * together: lane L < tiles holds tile L's list; a round's winner = the wave max of the lists' heads; its list pops.
+ * Exact (rule A, the same bytes as form 22): a key is (rank bits, ~expert) -- unique -- so the largest key below the previous round's
+ * winner over all n_expert keys = the largest head of the lists with the earlier winners removed; a row's top k holds at most k
+ * keys of one tile, so a tile's top k is enough; key 0 (a NaN / -inf rank) as before: a round with no key left takes 0 -> expert 0;
+ * then router_keyed_row's tail verbatim (the chosen expert's score from sc, the sum in round order, the weights, ids, sort_place).
+ * Logits, ids, weights, sorted_tok, expert_offset / count and the inverse are form 22's bytes at every M (r4d_selftest spdf32 under
+ * RGM_VAL 13, the bench's 3,072 cases). Speed only: ET 2 from 25 rows at 384 experts (the bench: the GEMM's 48 workgroups of ET 1
+ * take two passes over the WGPs at 25..32 rows). */
+__device__ __forceinline__ unsigned long long rtk_x16(unsigned long long v, int s) {
+    switch (s) {   /* a lane xor inside the 16-lane DPP row; s is a constant after unrolling */
+        case 1: return r4d_xor_lane_u64<1>(v);
+        case 2: return r4d_xor_lane_u64<2>(v);
+        case 4: return r4d_xor_lane_u64<4>(v);
+        default: return r4d_xor_lane_u64<8>(v);
+    }
+}
+/* the 16 keys of a half-wave sorted descending across its lanes (lane & 15 = rank); every lane of the wave active */
+__device__ __forceinline__ unsigned long long rtk_sort16(unsigned long long key, int lane) {
+    const int l = lane & 15;
+#pragma unroll
+    for (int size = 2; size <= 16; size <<= 1)
+#pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const unsigned long long pk = rtk_x16(key, stride);
+            const bool keepmax = ((l & stride) == 0) == ((l & size) == 0);
+            const unsigned long long mx = pk > key ? pk : key, mn = pk > key ? key : pk;
+            key = keepmax ? mx : mn;
+        }
+    return key;
+}
+/* router_keyed_row for the wave's NR rows rr[t] together over their tiles' lists (lane L < nlist: tile L's top kl, descending):
+ * both rows' lists loaded at once, the rounds interleaved, both chosen scores loaded at once; then router_keyed_row's tail per row.
+ * eo[t] = what router_keyed_row returns for row t. */
+template <int KMAX, int NR>
+__device__ __forceinline__ void rtk_keyed_rows(const unsigned long long* cand, int nlist, int kl, const float* sc, long kp, int32_t* ids,
+                                               long ip, float* weights, long wp, const long (&rr)[NR], int k, int norm, float factor,
+                                               int lane, int (&eo)[NR]) {
+    unsigned long long c[NR][KMAX];
+#pragma unroll
+    for (int t = 0; t < NR; ++t)
+#pragma unroll
+        for (int j = 0; j < KMAX; ++j) c[t][j] = lane < nlist && j < kl ? cand[(rr[t] * nlist + lane) * kl + j] : 0ull;
+    const int ks = (k >> 16) ? (k >> 16) : k;   /* lever DTKG: as router_keyed_row */
+    k &= 0xffff;
+    unsigned long long mine[NR];
+#pragma unroll
+    for (int t = 0; t < NR; ++t) mine[t] = 0;
+    for (int j = 0; j < ks; ++j) {
+        unsigned long long best[NR];
+#pragma unroll
+        for (int t = 0; t < NR; ++t) best[t] = ds_wave_max_u64(c[t][0]);
+#pragma unroll
+        for (int t = 0; t < NR; ++t) {
+            if (lane == j) mine[t] = best[t];
+            const bool own = best[t] != 0ull && c[t][0] == best[t];
+#pragma unroll
+            for (int i = 0; i + 1 < KMAX; ++i) c[t][i] = own ? c[t][i + 1] : c[t][i];
+            c[t][KMAX - 1] = own ? 0ull : c[t][KMAX - 1];
+        }
+    }
+    int e[NR];
+    float chosen[NR];
+#pragma unroll
+    for (int t = 0; t < NR; ++t) {
+        e[t] = mine[t] ? (int)~(uint32_t)mine[t] : 0;
+        chosen[t] = sc[rr[t] * kp + e[t]];
+    }
+#pragma unroll
+    for (int t = 0; t < NR; ++t) {
+        float total = 0;
+        for (int j = 0; j < ks; ++j) total += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(chosen[t]), j));
+        const float mult = norm ? factor / (total + 1e-20f) : factor;
+        const long r = rr[t];
+        eo[t] = e[t];
+        if (lane < ks) {
+            ids[r * ip + lane] = e[t];
+            weights[r * wp + lane] = chosen[t] * mult;
+        } else if (lane < k) {
+            ids[r * ip + lane] = -1;
+            weights[r * wp + lane] = 0.0f;
+            eo[t] = INT_MIN / 2;
+        }
+    }
+}
+constexpr int kRtkMaxK = 6;   /* the lists' length bound: DeepSeek-V4.1's top 6 (the DSpark's 3) */
+
 /* form 22: the fused router at 1..64 rows -- the logits as code 40's, then lever RGK's epilogue (score + rank key of each logit,
  * the same element functions), the row group's (16 rows) last arriver runs router_keyed_row (the stock 6 rounds), the last row
- * group the stock small sort */
-template <int ET, int U, bool AL, int OWN, int SCORE, bool INV>
+ * group the stock small sort. RTK: the epilogue writes each tile's pre-sorted top k and the last arriver merges them (above). */
+template <int ET, int U, bool AL, int OWN, int SCORE, bool INV, bool RTK = false>
 __global__ __launch_bounds__(kRgmS * 32) void router_wm_rowkey_kernel(
     const uint16_t* x, long xp, const uint16_t* wt, long wtp, float* lg, long lp, int m, int ne, int K,
     const float* bias, long bp, int32_t* ids, long ip, float* weights, long wp, int32_t* sorted,
@@ -2335,14 +2429,32 @@ __global__ __launch_bounds__(kRgmS * 32) void router_wm_rowkey_kernel(
     const int e0 = (int)blockIdx.x * 16 * ET, r0 = (int)blockIdx.y * 16;
     rgm_wave<1, ET, U, AL>(x, xp, wt, wtp, m, ne, K, e0, r0, wave, lane, sp);
     __syncthreads();
-    for (int q = threadIdx.x; q < ET * 256; q += kRgmS * 32) {
-        const int row = r0 + ((q >> 4) & 15), col = e0 + 16 * (q >> 8) + (q & 15);
-        if (row < m && col < ne) {
-            const float s = rgm_fold<1, ET>(sp, q);
-            lg[(long)row * lp + col] = s;
-            const float p = router_score_one<SCORE>(s);
-            sc[(long)row * ne + col] = p;
-            keys[(long)row * ne + col] = ds_rank_key(p + bias[(long)col * bp], col);
+    if constexpr (RTK) {
+        /* lever RTK: a half-wave = one row x 16 experts of tile it; its keys sorted across the half-wave, the top k to the list */
+        const int nlist = ne >> 4;
+        for (int q = threadIdx.x; q < ET * 256; q += kRgmS * 32) {   /* whole waves every pass: the sort's DPP needs every lane */
+            const int row = r0 + ((q >> 4) & 15), it = q >> 8, col = e0 + 16 * it + (q & 15);
+            unsigned long long key = 0ull;
+            if (row < m && col < ne) {
+                const float s = rgm_fold<1, ET>(sp, q);
+                lg[(long)row * lp + col] = s;
+                const float p = router_score_one<SCORE>(s);
+                sc[(long)row * ne + col] = p;
+                key = ds_rank_key(p + bias[(long)col * bp], col);
+            }
+            key = rtk_sort16(key, lane);
+            if (row < m && (lane & 15) < k) keys[((long)row * nlist + (int)blockIdx.x * ET + it) * k + (lane & 15)] = key;
+        }
+    } else {
+        for (int q = threadIdx.x; q < ET * 256; q += kRgmS * 32) {
+            const int row = r0 + ((q >> 4) & 15), col = e0 + 16 * (q >> 8) + (q & 15);
+            if (row < m && col < ne) {
+                const float s = rgm_fold<1, ET>(sp, q);
+                lg[(long)row * lp + col] = s;
+                const float p = router_score_one<SCORE>(s);
+                sc[(long)row * ne + col] = p;
+                keys[(long)row * ne + col] = ds_rank_key(p + bias[(long)col * bp], col);
+            }
         }
     }
     __shared__ unsigned s_last;
@@ -2357,10 +2469,33 @@ __global__ __launch_bounds__(kRgmS * 32) void router_wm_rowkey_kernel(
     __syncthreads();
     if (!s_last) return;
     __threadfence();   // the row group's keys from its other workgroups
-    for (int r = r0 + wave; r < r0 + 16 && r < m; r += kRgmS) {
-        const int e = router_keyed_row<OWN>(keys, sc, ne, ids, ip, weights, wp, r, ne, kpk, norm, factor, lane) - base;
-        if (lane < k)
-            sorted[r * k + lane] = e >= 0 && e < n_local ? r4d_moesort::sort_place(e, (uint32_t)n_local, prot) : -1;
+    if constexpr (RTK) {
+        /* lever RTK: the wave's rows r0 + wave and r0 + wave + 8 (a row group = 16 rows, 8 waves) together */
+        const int rend = r0 + 16 < m ? r0 + 16 : m;
+        const long ra = r0 + wave, rb = ra + kRgmS;
+        if (rb < rend) {
+            const long rr[2] = { ra, rb };
+            int eo[2];
+            rtk_keyed_rows<kRtkMaxK, 2>(keys, ne >> 4, k, sc, ne, ids, ip, weights, wp, rr, kpk, norm, factor, lane, eo);
+#pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                const int e = eo[t] - base;
+                if (lane < k)
+                    sorted[rr[t] * k + lane] = e >= 0 && e < n_local ? r4d_moesort::sort_place(e, (uint32_t)n_local, prot) : -1;
+            }
+        } else if (ra < rend) {
+            const long rr[1] = { ra };
+            int eo[1];
+            rtk_keyed_rows<kRtkMaxK, 1>(keys, ne >> 4, k, sc, ne, ids, ip, weights, wp, rr, kpk, norm, factor, lane, eo);
+            const int e = eo[0] - base;
+            if (lane < k) sorted[ra * k + lane] = e >= 0 && e < n_local ? r4d_moesort::sort_place(e, (uint32_t)n_local, prot) : -1;
+        }
+    } else {
+        for (int r = r0 + wave; r < r0 + 16 && r < m; r += kRgmS) {
+            const int e = router_keyed_row<OWN>(keys, sc, ne, ids, ip, weights, wp, r, ne, kpk, norm, factor, lane) - base;
+            if (lane < k)
+                sorted[r * k + lane] = e >= 0 && e < n_local ? r4d_moesort::sort_place(e, (uint32_t)n_local, prot) : -1;
+        }
     }
     __threadfence();   // this row group's slots (and ids / weights) before its arrival
     __syncthreads();
@@ -2529,7 +2664,8 @@ int rgs_emit(RadStream stream, const RadTensor& x, const RadTensor& w, const Rad
             /* the trunk router (384 experts, the shape r4d_rgm_route takes in gemm_nt_f32); the DSpark drafter's router (128 experts)
              * only under value 12 (lever RGD, DRAFTER round 41: r4d_rgm_route then takes its context pass's gemm_nt_f32 at N 128 too,
              * so its logits are one function in every pass); below 12 it stays in form 21 (the stock arithmetic) */
-            const bool rgd = ne == 128 && r4d_f32dec_get() == 12;
+            const int f32v = r4d_f32dec_get();
+            const bool rgd = ne == 128 && (f32v == 12 || f32v == 13);   /* 13 = 12 + lever RTK */
             if (!std::is_same<WT, uint16_t>::value || K != kRgmK || (ne != 384 && !rgd)) {
                 if (!sk) return RGP_I(4, 4, 8, 8u);
                 float* sc = (float*)(sk + kRgkRows * kRgkExperts);
@@ -2547,12 +2683,18 @@ int rgs_emit(RadStream stream, const RadTensor& x, const RadTensor& w, const Rad
             if (!sk) return R4D_NO(RAD_E_NOMEM);   /* the WMMA logits or nothing: never the stock arithmetic for a bf16 router */
             float* sc = (float*)(sk + kRgkRows * kRgkExperts);
             const bool al = rgm_aligned(x.data, (long)x.stride[0], w.data, (long)w.stride[0]);
-            /* speed only: ET 2 above 32 rows at 384 experts; the DSpark router (128) by R4D_RGD_ET (bench knob, read once: 1 / 2; unset
+            /* lever RTK (DRAFTER round 136): value 13 = form 22 with the selection on the GEMM workgroups' pre-sorted tile lists (the
+             * same bytes); lists of whole 16-expert tiles, at most 32 of them, of at most kRtkMaxK keys */
+            const bool rtk = f32v == 13 && (ne & 15) == 0 && ne <= 512 && (k & 0xffff) <= kRtkMaxK;
+            /* speed only: ET 2 above 32 rows at 384 experts (above 24 under RTK: xeon card 1 r136j, ET 2 vs 1 at 26 / 28 / 30 rows
+             * -0.12 / -0.40 / -0.52 us warm, at 24 +0.28); the DSpark router (128) by R4D_RGD_ET (bench knob, read once: 1 / 2; unset
              * = ET 1 at every height: 8 expert tiles x ceil(m / 16) row groups) */
             static const int rgd_et = [] { const char* e = std::getenv("R4D_RGD_ET"); return e && *e ? std::atoi(e) : 0; }();
-            const bool et2 = rgd ? rgd_et == 2 : m > 32 && (ne & 31) == 0;
+            const bool et2 = rgd ? rgd_et == 2 : m > (rtk ? 24 : 32) && (ne & 31) == 0;
 #define RGM_L(ET, AL, INV)                                                                                        \
-    R4D_EMIT(stream, (router_wm_rowkey_kernel<ET, 8, AL, 12, (SCORE == kSigmoid ? kSigmoid : kSqrtSoftplus), INV>),    \
+    (rtk ? RGM_LK(ET, AL, INV, true) : RGM_LK(ET, AL, INV, false))
+#define RGM_LK(ET, AL, INV, RTKB)                                                                                 \
+    R4D_EMIT(stream, (router_wm_rowkey_kernel<ET, 8, AL, 12, (SCORE == kSigmoid ? kSigmoid : kSqrtSoftplus), INV, RTKB>), \
              dim3((unsigned)((ne + 16 * (ET) - 1) / (16 * (ET))), (unsigned)((m + 15) / 16)), dim3(kRgmS * 32), 0, \
              (const uint16_t*)x.data, (long)x.stride[0], (const uint16_t*)w.data, (long)w.stride[0],                \
              (float*)lg.data, (long)lg.stride[0], m, ne, K, (const float*)bias.data, (long)bias.stride[0],         \
@@ -2563,6 +2705,7 @@ int rgs_emit(RadStream stream, const RadTensor& x, const RadTensor& w, const Rad
             if (inv) return et2 ? RGM_A(2, true) : RGM_A(1, true);
             return et2 ? RGM_A(2, false) : RGM_A(1, false);
 #undef RGM_A
+#undef RGM_LK
 #undef RGM_L
         }
         default: break;

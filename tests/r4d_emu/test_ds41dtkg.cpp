@@ -12,7 +12,9 @@
  *   (c) the row gate: 1200 (<= 8 rows) / 3200 (<= 24 rows) are top 2 at or under the bound and today's top-3 bytes above it;
  *   (d) the trunk's router (384 experts, top 6) and a 128-expert call whose KE is not below k (top 2 under 200) keep today's bytes under
  *       the switch (r4d_dtk_pack's n_expert / KE gates);
- *   (e) the switch's own functions: r4d_dtk_known / _set / _get / _pack (rad_fn4_* is r4d_ds41_ggml.hip's, not in this build).
+ *   (e) the switch's own functions: r4d_dtk_known / _set / _get / _pack (rad_fn4_* is r4d_ds41_ggml.hip's, not in this build);
+ *   (f) lever RTK (DRAFTER round 136): form 22 under ds41_f32dec 13 (the selection on pre-sorted tile lists) = 12 byte for byte at 384
+ *       (top 6) and 128 (top 3) experts, M 1 .. 64, random and tied ranks, ETP and an EP slice, DTKG KE 2 at 128.
  *
  *   r4d_emu_ds41dtkg [quick] */
 #include "rad_abi.h"
@@ -292,6 +294,25 @@ void case_off(void* inst, int entry, int64_t ne, int64_t k, int64_t M, int64_t K
           bad);
 }
 
+
+/* lever RTK (DRAFTER round 136): ds41_f32dec 13 (form 22's selection on the GEMM workgroups' pre-sorted tile lists) = 12 byte for byte,
+ * every output word and tail, with the DTKG code given (0 = off) */
+void case_rtk(void* inst, int64_t ne, int64_t k, int64_t M, int mode, int64_t nl, int64_t base, int code) {
+    const Router R(ne, M, 5120, mode);
+    Out a, b;
+    r4d_f32dec_set(12);
+    const int ra = run(inst, R, 0, 22, true, k, nl, base, code, a);
+    r4d_f32dec_set(13);
+    const int rb = run(inst, R, 0, 22, true, k, nl, base, code, b);
+    r4d_f32dec_set(0);
+    const long long n = ndiff(a.lg, b.lg) + ndiff(a.ids, b.ids) + ndiff(a.w, b.w) + ndiff(a.so, b.so) + ndiff(a.off, b.off) +
+                        ndiff(a.cnt, b.cnt) + ndiff(a.inv, b.inv);
+    check(ra == RAD_OK && rb == RAD_OK && n == 0,
+          fmt("RTK: form 22 under ds41_f32dec 13 = 12, %lld experts top %lld, M=%lld, %s, %lld local at %lld, drafter_mx + %d: logits / ids / "
+              "weights / sorted / offsets / counts / inverse + tails", (long long)ne, (long long)k, (long long)M, mode ? "tied" : "random",
+              (long long)nl, (long long)base, code),
+          fmt("rc %d / %d, %lld words differ", ra, rb, n));
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -374,6 +395,17 @@ int main(int argc, char** argv) {
     r4d_f32dec_set(12);
     case_off(inst, 0, 384, 6, 24, 5120, 200, { 22 }, "384 experts at RGM");
     r4d_f32dec_set(0);
+    /* (f) lever RTK: value 13 = 12 at both routers, every row-group count, the 25-row ET switch, ties, an EP slice, DTKG KE 2 */
+    for (int64_t M : quick ? std::vector<int64_t>{ 9, 25, 33 } : std::vector<int64_t>{ 1, 7, 8, 9, 16, 17, 24, 25, 31, 32, 33, 47, 48, 64 })
+        for (int mode : { 0, 1 }) {
+            case_rtk(inst, 384, 6, M, mode, 384, 0, 0);
+            case_rtk(inst, 384, 6, M, mode, 96, 96, 0);
+            case_rtk(inst, 128, 3, M, mode, 128, 0, 0);
+            case_rtk(inst, 128, 3, M, mode, 32, 32, 0);
+            case_rtk(inst, 128, 3, M, mode, 128, 0, 200);
+        }
+    /* the switch takes 13 */
+    check(r4d_f32dec_set(13) == 1 && r4d_f32dec_set(14) < 0 && r4d_f32dec_set(0) == 1, "ds41_f32dec: 13 (RTK) taken, 14 refused");
     r4d_rad_router_gemm_scored_scatter_fini(inst);
     std::printf("%d cases, %d failed\n", g_cases, g_fail);
     return g_fail ? 1 : 0;
