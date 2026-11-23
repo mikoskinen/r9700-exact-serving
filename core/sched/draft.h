@@ -351,18 +351,27 @@ public:
      * a block drafter's head runs step_depth() rows), while N rows and more go as v says. On the two-node pipeline the two decode lanes' own
      * controllers chose different depths at one load (lq301 c4: lane 0 window 5 in 559 of 570 multi-sequence steps, lane 1 window 4
      * in 395 of 519) where the lane step is nearly flat in rows (two-sequence p50 22.4 / 22.6 / 24.3 ms at windows 3 / 4 / 5) and
-     * the deepest window yields the most tokens a ms by the pooled acceptance. dcap_n() reads the value as set. */
-    static constexpr int kDcapLow = 200;
-    int  dcap_n() const { return (dlo_ ? kDcapLow : 0) + (dcap_hold_ ? kDcapHold : 0) + dcap_n_; }
+     * the deepest window yields the most tokens a ms by the pooled acceptance. 400 + v (401 .. 464 / 501 .. 564) holds it at
+     * max_depth itself (lever DLH's MAX form): where a confidence gate REPLACES the adaptive stop (BEST's dspark_conf 1 under 6
+     * decoded sequences a lane: each sequence verifies the confident prefix of its D proposals), D is every window's ceiling,
+     * and the max form lets the gate use the whole block whatever the sequence's estimate says (lq301 c1's third request began
+     * under a ceiling of 4 from its lane's prior: 138 decode steps vs 128); the head drafts max_depth rows. dcap_n() reads the
+     * value as set. */
+    static constexpr int kDcapLow = 200, kDcapLowMax = 400;
+    int  dcap_n() const {
+        return (dlo_ ? (dlo_max_ ? kDcapLowMax : kDcapLow) : 0) + (dcap_hold_ ? kDcapHold : 0) + dcap_n_;
+    }
     void set_dcap_n(int n) {
+        dlo_max_ = n > kDcapLowMax;
         dlo_ = n > kDcapLow;
-        if (dlo_) n -= kDcapLow;
+        if (dlo_) n -= dlo_max_ ? kDcapLowMax : kDcapLow;
         dcap_hold_ = n > kDcapHold;
         const int a = dcap_hold_ ? n - kDcapHold : n;
         dcap_n_ = a < 1 ? 1 : a > 64 ? 64 : a;
     }
     bool dcap_hold() const { return dcap_hold_; }
-    bool dcap_low() const { return dlo_; }   /* D89: draft_dcap_n 201 .. 364 */
+    bool dcap_low() const { return dlo_; }   /* D89: draft_dcap_n 201 .. 364 / 401 .. 564 */
+    bool dcap_low_max() const { return dlo_ && dlo_max_; }   /* D89: 401 .. 564 (the max form) */
     /* D89's counts (kept whatever the switch, a reader of D7's choice under N rows; nothing reads them back): cycles planned under
      * dcap_n_ decode rows, those whose head depth in force was under the deepest stop (the window cut by D, not by a sequence's
      * stop), those the hold set, and the cycles by the head depth in force (lo_at(d), d = 1 .. kLoAt - 1; deeper ones at
@@ -562,7 +571,7 @@ private:
     bool    dcap_hold_ = false;                   /* D20: draft_dcap_n 101 .. 164 */
     int64_t n_dhold_ = 0;
     /* D89 (lever DLH): draft_dcap_n 201 .. 364; its counts (lo_cycles() ..) */
-    bool    dlo_ = false;
+    bool    dlo_ = false, dlo_max_ = false;
     int64_t n_lo_cyc_ = 0, n_lo_cut_ = 0, n_lo_held_ = 0;
     int64_t lo_at_[kLoAt] = {};
     /* DCA (cost_age()): the switch, the decode steps step_time has seen, each key's step at its last sample. */

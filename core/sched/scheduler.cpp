@@ -169,9 +169,10 @@ int Scheduler::set_draft_dcap(int v) {   /* SPB */
 }
 
 int Scheduler::set_draft_dcap_n(int v) {   /* SPB (tp8 loop D20: 101 .. 164 holds the depth at the cap from v - 100 rows; D89:
-                                              * + 200 also holds it at the deepest stop under those rows, lever DLH) */
+                                              * + 200 also holds it at the deepest stop under those rows, + 400 at the maximum,
+                                              * lever DLH) */
     std::lock_guard<std::mutex> lk(mu_);
-    const int b = v > 200 ? v - 200 : v;
+    const int b = v > 400 ? v - 400 : v > 200 ? v - 200 : v;
     if ((b >= 1 && b <= 64) || (b >= 101 && b <= 164)) draft_.set_dcap_n(v);
     return draft_.dcap_n();
 }

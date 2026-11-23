@@ -1633,11 +1633,12 @@ static bool check_here(const std::string& name, int v, std::string* err) {
             if (err) *err = "draft_dcap takes 0 (off) .. 64 (the most head depth from draft_dcap_n decode rows)";
             return false;
         }
-        const int b = i == kDraftDcapN && v > 200 ? v - 200 : v;   /* tp8 loop D89: + 200 = lever DLH */
+        const int b = i == kDraftDcapN && v > 400 ? v - 400 : i == kDraftDcapN && v > 200 ? v - 200 : v;   /* tp8 loop D89: lever DLH */
         if (i == kDraftDcapN && !((b >= 1 && b <= 64) || (b >= 101 && b <= 164))) {
             if (err) *err = "draft_dcap_n takes 1 .. 64 (decode rows from which draft_dcap caps the head depth) or 101 .. 164 "
                             "(from n - 100 rows the depth is HELD at draft_dcap, tp8 loop D20), each + 200 (201 .. 264 / 301 .. 364: "
-                            "also UNDER those rows the head depth is held at the deepest stop, lever DLH, tp8 loop D89)";
+                            "also UNDER those rows the head depth is held at the deepest stop, lever DLH, tp8 loop D89), each + 400 "
+                            "(401 .. 464 / 501 .. 564: held at the drafter's maximum, DLH's max form)";
             return false;
         }
         const int cap = s.draft_capable.load(std::memory_order_acquire);
