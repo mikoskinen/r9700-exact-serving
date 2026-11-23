@@ -8226,6 +8226,71 @@ TEST(w47_vlh2_two_tier_values_on_the_pipeline_keep_one_process_tokens) {
     }
 }
 
+/* tp8 loop D82 (DECODE round 77): lever DHD's env asked of the ARCHITECTURE plugin -- RADIANCE_DRAFT_HEAD_CUT=1 is taken at
+ * bring-up only where the arch plugin exports rad_draft_head_cut_ok() > 0 (deepseek41); this fixture's plugin (the llama arch's
+ * DSpark, block = depth 3) exports none, so the leader says one W line ('tp8 loop D82') and its drafter runs whole blocks. Before
+ * D82 the engine took the env here (block = depth) and STOPPED at the first cut query pass ('ref_dflash_select refused op
+ * dflash_select at M=...', DECODE round 76's W47 read). The cut is forced on every cycle where it could run: --draft-window
+ * adaptive + fn4 draft_head_cut 1 + draft_dcap 2 from 1 decode row (the head depth in force 2 < block 3). At one process, 2 lanes
+ * W(1,3) and BEST's shape (4 lanes BG 2): every request's greedy tokens = the plain one-process run's, drafts run (drafted > 0),
+ * both nodes exit 0, the leader names the refusal and never the DHD 'while fn4 draft_head_cut is 1' line. */
+TEST(d82_head_cut_env_on_a_plugin_that_serves_no_cut_is_refused_at_bring_up) {
+    REQUIRE(worldds().ok);
+    std::vector<Drafted> plain;
+    {
+        Serving one;
+        one.model = worldds().llama_rad;
+        REQUIRE(one.start("", { "--num-speculative-tokens", "0", "--max-num-seqs", "6" }));
+        plain = drafted_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
+                                             "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
+    struct Arm { const char* name; const char* cut; int lanes; bool best; };
+    for (const Arm a : { Arm{ "one process", "", 0, false }, Arm{ "2 lanes, wrap-around", "1,3", 2, false },
+                         Arm{ "BEST's shape 4 lanes BG 2", "1,3", 4, true } }) {
+        std::vector<std::string> env = { "RADIANCE_DRAFT_HEAD_CUT=1" };
+        if (a.lanes > 0) env = cat(env, kSplitEnv);
+        if (a.best) env = cat(env, kBest);
+        std::vector<std::string> ex = { "--num-speculative-tokens", "3", "--draft-window", "adaptive" };
+        ex = cat(ex, a.lanes > 0 ? lane_shape(a.lanes) : std::vector<std::string>{ "--max-num-seqs", "6" });
+        Serving s;
+        s.model = worldds().llama_rad;
+        REQUIRE(s.start(a.cut, ex, env));
+        std::string out;
+        Call c;
+        const int st = c.send(s.port, "/admin/fn4", json{ { "draft_head_cut", 1 }, { "draft_dcap", 2 }, { "draft_dcap_n", 1 } }.dump())
+                           ? c.read(&out) : -1;
+        if (st != 200) fprintf(stderr, "    POST draft_head_cut 1 / draft_dcap 2 / draft_dcap_n 1: %d %s\n", st, out.substr(0, 400).c_str());
+        CHECK_EQ(st, 200);
+        const std::vector<Drafted> got = drafted_set(s.port);
+        kill(s.lead.child.pid, SIGTERM);
+        const int lrc = s.lead.finish(60);
+        CHECK_EQ(lrc, 0);
+        if (a.lanes > 0) CHECK_EQ(s.fol.finish(30), 0);
+        const std::string llog = s.lead.output();
+        REQUIRE_EQ(got.size(), plain.size());
+        int differ = 0;
+        long long drafted = 0, accepted = 0;
+        for (size_t i = 0; i < plain.size(); ++i) {
+            differ += got[i].tok != plain[i].tok;
+            drafted += got[i].drafted;
+            accepted += got[i].accepted;
+        }
+        const bool refused = llog.find("runs whole blocks (lever DHD, tp8 loop D82)") != std::string::npos;
+        const bool taken = llog.find("lever DHD (RADIANCE_DRAFT_HEAD_CUT): while fn4 draft_head_cut is 1") != std::string::npos;
+        fprintf(stderr, "    %-26s HEAD_CUT=1, draft_head_cut 1, dcap 2: %d of %zu requests differ from the plain run; %lld drafted, "
+                        "%lld accepted; leader exit %d; refused at bring-up %s, DHD taken %s\n",
+                a.name, differ, plain.size(), drafted, accepted, lrc, refused ? "yes" : "NO", taken ? "YES" : "no");
+        CHECK_EQ(differ, 0);
+        CHECK(drafted > 0);
+        CHECK(refused);
+        CHECK(!taken);
+        if (differ || lrc != 0 || !refused) fprintf(stderr, "    leader:\n%s\n", tail(llog, 30).c_str());
+    }
+}
+
 /* tp8 loop D53b: CLIENTS THAT GO AWAY MID-REQUEST, through the pipeline. Claude Code drops requests (an interrupt closes the
  * connection): the server cancels at the scheduler while the request's step may be in flight on both nodes, a piece of its
  * prompt lent to another lane, or its blocks about to be reused by a newcomer. Six requests that stay and six that are dropped
