@@ -352,6 +352,7 @@ __global__ void r4d_ar_gather_hc_write_wide_kernel(
 }
 
 // --- host side ---
+#ifndef R4D_AR_ONESHOT_EMU_KERNELS  // tp8 loop D86: tests/r4d_emu ds41ar2s takes the kernels above, not the host side
 template <int WS>
 static void ar_wide_launch(const long* peer_scratch, const long* peer_flags, long my_scratch,
                            long my_flags, long seq_ctrs, long slot_stride16, long inp, long out,
@@ -737,3 +738,4 @@ void r4d_ar_wide_dims(int* max_blocks, int* nb_design, int* max_peers) {
   if (nb_design) *nb_design = R4D_AR_NB_DESIGN;
   if (max_peers) *max_peers = R4D_AR_WIDE_MAX_PEERS;
 }
+#endif  // R4D_AR_ONESHOT_EMU_KERNELS

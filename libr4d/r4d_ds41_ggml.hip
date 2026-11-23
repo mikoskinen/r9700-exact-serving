@@ -34,6 +34,7 @@
  * are generated from libquant/lq_ggml_tables.cpp (ggml-common.h's, verbatim; IQ1_S's stored as
  * grid + 1 so a value is an unsigned byte).
  */
+#include "r4d_ar_dg.h"   /* tp8 loop D86: ar_xpush's value space */
 #include "r4d.h"
 #include "r4d_ika.h"   // lever IKA (DRAFTER track round 50): R4D_IKA_ENTRY()
 #include "r4d_args.h"
@@ -4956,7 +4957,10 @@ void r4d_ix_ni_set(int v);
 int r4d_arc_get();
 void r4d_arc_set(int v);
 /* ds41-int13 XPUSH (r4d_ar_entry.hip, ported from fn4-x3-sp3 808866c2): "ar_xpush" 0 / 1 -- the four-rank exact two-shot's
- * plain launch of >= 1048576 elements (int14c, FN 5f0352a8; RADIANCE_FN4_AR_XPUSH_MIN) pushes its first hop interleaved over the peers (R4D_AR8_FORM_XPUSH; the same bytes). */
+ * plain launch of >= 1048576 elements (int14c, FN 5f0352a8; RADIANCE_FN4_AR_XPUSH_MIN) pushes its first hop interleaved over the peers (R4D_AR8_FORM_XPUSH; the same bytes).
+ * tp8 loop D86: the value's other digits = the decode all-reduce's form in process, v = X + 10 A + 1000 G + 100000 N + 1000000 T
+ * (X the XPUSH bit above; A / G the plain / ARPN and the MoE gather two-shot's blocks, N their threads, T the plain / ARPN one-shot
+ * through T rows of 5120; decode-height messages only, the same bytes): r4d_ar_dg.h. */
 int r4d_ar_xpush_get();
 void r4d_ar_xpush_set(int v);
 /* Lever 1U-MX (ds41-int11, r4d_ds41_elem.hip): "ds41_mix_wv" 0 / 12 / 16 / 24 -- mhc_mix's split launch at decode heights
@@ -4998,7 +5002,7 @@ extern "C" int rad_fn4_accepts(const char* name, int value) {
     if (!std::strcmp(name, "ix_lds")) return value >= 0 && value <= 7 ? 1 : -1;   /* bit 0 IX-LDSR2, bit 1 IXW (the decode band in the WMMA forms, rule B), bit 2 BFR (tp8 loop P38: the roundings as selects, the same bits) */
     if (!std::strcmp(name, "ix_ni")) return value == 0 || value == 1 ? 1 : -1;
     if (!std::strcmp(name, "ds41_arcoded")) return value >= 0 && value <= 1048576 ? 1 : -1;
-    if (!std::strcmp(name, "ar_xpush")) return value == 0 || value == 1 ? 1 : -1;
+    if (!std::strcmp(name, "ar_xpush")) return r4d_ar_dg_known(value) ? 1 : -1;   /* tp8 loop D86: X + 10 A + 1000 G + 100000 N + 1000000 T (r4d_ar_dg.h) */
     if (!std::strcmp(name, "gg_gemv")) return gg_gemv_known(value) ? 1 : -1;
     if (!std::strcmp(name, "gg_pf")) return r4d_gg_pf_known(value) ? 1 : -1;
     if (!std::strcmp(name, "f32_pf")) return r4d_f32pf_known(value) ? 1 : -1;

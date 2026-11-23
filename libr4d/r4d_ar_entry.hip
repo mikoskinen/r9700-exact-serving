@@ -27,6 +27,7 @@
 #include "r4d_ar_fp8.h"     /* lever DAR b (DRAFTER round 58): the fp8 wire's gather launcher */
 #include "r4d_ar_arc.h"     /* lever ARC (ds41-int10): the coded wire at overlap 0, fn4 ds41_arcoded */
 #include "r4d_ar_wide.h"    /* lever ARPN (DRAFTER round 135): R4D_AR_WIDE_MAX_BLOCKS, the parity words' offset in seq_ctrs */
+#include "r4d_ar_dg.h"      /* tp8 loop D86: the decode all-reduce's form in process (fn4 ar_xpush's fields A / G / N / T) */
 
 #include <atomic>
 #include <condition_variable>
@@ -1039,8 +1040,25 @@ static long ar_xpush_form(long numel) {
                              "from %lld elements; the first at %ld\n", g_ar_xpush_min, numel);
     return (long)R4D_AR8_FORM_XPUSH;
 }
-int r4d_ar_xpush_get() { return ar_xpush_on(); }
-void r4d_ar_xpush_set(int v) { g_ar_xpush.store(v == 1 ? 1 : 0, std::memory_order_relaxed); }
+/* tp8 loop D86 (r4d_ar_dg.h): ar_xpush's fields A / G / N / T (v - X), applied with X at a step release, every rank parked */
+static std::atomic<int> g_ar_dg{0};
+static int ar_dg() { return g_ar_dg.load(std::memory_order_relaxed); }
+/* A launch whose grid or form a field moved says so on stderr, once a switch value: STEP 0's reach line. */
+static void ar_dg_said(const char* what, long numel, int nb, int nt, int nb0, int nt0) {
+    static std::atomic<int> said{0};
+    const int v = ar_dg() + 1;
+    if (said.exchange(v, std::memory_order_relaxed) == v) return;
+    char grid[96] = "";
+    if (nb > 0) std::snprintf(grid, sizeof grid, ", %d x %d (the rule's %d x %d)", nb, nt, nb0, nt0);
+    std::fprintf(stderr, "[r4d] tp8 loop D86 (ar_xpush fields %d: A %d / G %d blocks, N %d, T %d rows): the first decode-height "
+                         "launch it moves: %s at %ld elements%s\n", v - 1, r4d_ar_dg_a(v - 1), r4d_ar_dg_g(v - 1),
+                 r4d_ar_dg_n(v - 1), r4d_ar_dg_t(v - 1), what, numel, grid);
+}
+int r4d_ar_xpush_get() { return ar_xpush_on() + ar_dg(); }
+void r4d_ar_xpush_set(int v) {
+    g_ar_xpush.store(v % 10 == 1 ? 1 : 0, std::memory_order_relaxed);
+    g_ar_dg.store(r4d_ar_dg_known(v) ? v - v % 10 : 0, std::memory_order_relaxed);
+}
 
 extern "C" int r4d_rad_ar_oneshot_4rank_exact(const RadArgs* a, RadStream s) {
     ArCall c;
@@ -1068,24 +1086,31 @@ extern "C" int r4d_rad_ar_oneshot_4rank_exact(const RadArgs* a, RadStream s) {
                                      early ? in->gate_ctr : 0L));
         return early ? RAD_LINK_ENDED : RAD_OK;
     }
-    const long ts_min = r4d_cfg_ar_ts_min(a);
+    /* tp8 loop D86: field T keeps a decode-height message of <= T rows on the one-shot below (r4d_ar_dg.h) */
+    const int dg = ar_dg();
+    const long ts_tuned = r4d_cfg_ar_ts_min(a), ts_min = r4d_ar_dg_ts_min(dg, c.numel, ts_tuned);
+    if (ts_min != ts_tuned && c.numel >= ts_tuned) ar_dg_said("all_reduce (the one-shot by T)", c.numel, 0, 0, 0, 0);
     const long words16 = c.numel * in->esize / 16;
     if (ts_min > 0 && c.numel >= ts_min && words16 % in->world == 0 &&
         2 * (c.numel * in->esize) / in->world <= in->slot_bytes &&
         c.numel <= R4D_AR_TWOSHOT_WIDE_MAX_ELEMS) {
         R4dArCfg cfgv;
         r4d_cfg_ar(a, &cfgv);
-        int nb = cfgv.nblocks > 0 ? cfgv.nblocks
-                                  : nb_for_shard(words16 / in->world,
-                                                 in->nb_cap > 24 ? 24 : in->nb_cap);
+        const int nb0 = cfgv.nblocks > 0 ? cfgv.nblocks
+                                         : nb_for_shard(words16 / in->world,
+                                                        in->nb_cap > 24 ? 24 : in->nb_cap);
+        /* tp8 loop D86: fields A / N at a decode height (r4d_ar_dg.h; a RADIANCE_TUNE pin keeps precedence) */
+        int nb = r4d_ar_dg_blocks(dg, c.numel, cfgv.nblocks, nb0, false);
         if (nb > in->max_blocks) nb = in->max_blocks;
+        const int nt = r4d_ar_dg_threads(dg, c.numel, c.nthreads);
+        if (nb != nb0 || nt != c.nthreads) ar_dg_said("all_reduce (two-shot)", c.numel, nb, nt, nb0, c.nthreads);
         const long gate = link_gate(a), early = in->host ? 0L : gate;
         R4D_TRY("ar_oneshot_4rank_exact (two-shot)",
             r4d_ar_twoshot_4rank_exact(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                                        in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
                                        in->my_scratch, in->my_flags, in->my_seq, in->slot16,
                                        c.inp, c.out, c.numel, in->dtype, in->rank,
-                                       (long)(uintptr_t)s, nb, c.nthreads, c.drain, c.acq,
+                                       (long)(uintptr_t)s, nb, nt, c.drain, c.acq,
                                        c.pub, early, early ? in->gate_ctr : 0L,
                                        ar_chain(a, c.numel), ar_xpush_form(c.numel)));
         return early ? RAD_LINK_ENDED : RAD_OK;
@@ -1274,6 +1299,17 @@ extern "C" int r4d_rad_ar_twoshot_4rank_exact(const RadArgs* a, RadStream s) {
             if (thr > 0) g_arc_ctr[rows < thr ? 4 : 5].fetch_add(1, std::memory_order_relaxed);
         }
     }
+    /* tp8 loop D86: fields A / N at a decode height (r4d_ar_dg.h; a RADIANCE_TUNE pin keeps precedence) */
+    int nb = c.nblocks, nt = c.nthreads;
+    {
+        R4dArCfg cv;
+        r4d_cfg_ar(a, &cv);
+        const int dg = ar_dg();
+        nb = r4d_ar_dg_blocks(dg, c.numel, cv.nblocks, c.nblocks, false);
+        if (nb > in->max_blocks) nb = in->max_blocks;
+        nt = r4d_ar_dg_threads(dg, c.numel, c.nthreads);
+        if (nb != c.nblocks || nt != c.nthreads) ar_dg_said("ar_twoshot_4rank_exact", c.numel, nb, nt, c.nblocks, c.nthreads);
+    }
     /* The kernel ends the hold after its second handshake (its reduce is fused with the phase-2
      * push); through the host mailbox early stays 0 and the engine releases by barrier. */
     const long gate = link_gate(a), early = in->host ? 0L : gate;
@@ -1282,7 +1318,7 @@ extern "C" int r4d_rad_ar_twoshot_4rank_exact(const RadArgs* a, RadStream s) {
                                    in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
                                    in->my_scratch, in->my_flags, in->my_seq, in->slot16,
                                    c.inp, c.out, c.numel, in->dtype, in->rank,
-                                   (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
+                                   (long)(uintptr_t)s, nb, nt, c.drain, c.acq,
                                    c.pub, early, early ? in->gate_ctr : 0L,
                                    ar_chain(a, c.numel), ar_xpush_form(c.numel)));
     return early ? RAD_LINK_ENDED : RAD_OK;
@@ -2124,13 +2160,19 @@ extern "C" int r4d_rad_moe_gather_ar_4rank(const RadArgs* a, RadStream s) {
     const long ts_min = r4d_cfg_ar_ts_min(a);
     if (ts_min > 0 && (long)(M * n) >= ts_min &&
         r4d_ar_gather_twoshot_ok((long)M, (long)n, (long)top_k, in->slot16)) {
-        int nb = cfgv.nblocks;
-        if (nb <= 0) {
-            nb = nb_for_shard(words16 / 4, in->nb_cap > 24 ? 24 : in->nb_cap);
+        int nb0 = cfgv.nblocks;
+        if (nb0 <= 0) {
+            nb0 = nb_for_shard(words16 / 4, in->nb_cap > 24 ? 24 : in->nb_cap);
             const int g = (int)((words16 + 8191) / 8192);
-            if (nb < g) nb = g < 16 ? g : 16;
+            if (nb0 < g) nb0 = g < 16 ? g : 16;
         }
+        /* tp8 loop D86: fields G / N at a decode height (r4d_ar_dg.h; a RADIANCE_TUNE pin keeps precedence) */
+        const int dg = ar_dg();
+        int nb = r4d_ar_dg_blocks(dg, (long)(M * n), cfgv.nblocks, nb0, true);
         if (nb > in->max_blocks) nb = in->max_blocks;
+        const int nt = r4d_ar_dg_threads(dg, (long)(M * n), cfgv.nthreads);
+        if (nb != nb0 || nt != cfgv.nthreads)
+            ar_dg_said("moe_gather_all_reduce (two-shot)", (long)(M * n), nb, nt, nb0, cfgv.nthreads);
         R4D_TRY("moe_gather_ar_4rank (two-shot)",
             r4d_ar_gather_twoshot_4rank(
                 in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
@@ -2139,7 +2181,7 @@ extern "C" int r4d_rad_moe_gather_ar_4rank(const RadArgs* a, RadStream s) {
                 r4d_addr(y), (long)M, (long)n, r4d_addr(ye), r4d_addr(ew), r4d_addr(so),
                 sh ? r4d_addr(sh) : 0L, sh ? r4d_addr(sg) : 0L, (long)ye_ld, (long)ew_ld,
                 (long)sh_ld, (long)sg_ld, (long)top_k, (long)sig | ewf, (long)in->rank,
-                (long)(uintptr_t)s, nb, cfgv.nthreads, cfgv.drain, cfgv.acq, cfgv.pub, early,
+                (long)(uintptr_t)s, nb, nt, cfgv.drain, cfgv.acq, cfgv.pub, early,
                 early ? in->gate_ctr : 0L));
         return early ? RAD_LINK_ENDED : RAD_OK;
     }
@@ -2288,11 +2330,17 @@ static int ar_pcn_split(const RadArgs* a, RadStream s, const ArInst* in, int th,
     R4dArCfg cfgv;
     r4d_cfg_ar(a, &cfgv);
     const long gate = link_gate(a), early = in->host ? 0L : gate, xp = r4d_addr(x);
-    const long ts_min = r4d_cfg_ar_ts_min(a);
+    /* tp8 loop D86: fields T / A / N (r4d_ar_dg.h; a RADIANCE_TUNE pin keeps precedence over A) */
+    const int dg = ar_dg();
+    const long ts_tuned = r4d_cfg_ar_ts_min(a), ts_min = r4d_ar_dg_ts_min(dg, numel, ts_tuned);
+    if (ts_min != ts_tuned && numel >= ts_tuned) ar_dg_said("ar_mhc_post_collapse_rmsnorm (the one-shot by T)", numel, 0, 0, 0, 0);
     if (ts_min > 0 && numel >= ts_min && words16 % in->world == 0 && 2 * (numel * in->esize) / in->world <= in->slot_bytes &&
         numel <= R4D_AR_TWOSHOT_WIDE_MAX_ELEMS) {
-        int nb = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for_shard(words16 / in->world, in->nb_cap > 24 ? 24 : in->nb_cap);
+        const int nb0 = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for_shard(words16 / in->world, in->nb_cap > 24 ? 24 : in->nb_cap);
+        int nb = r4d_ar_dg_blocks(dg, numel, cfgv.nblocks, nb0, false);
         if (nb > in->max_blocks) nb = in->max_blocks;
+        const int nt = r4d_ar_dg_threads(dg, numel, cfgv.nthreads);
+        if (nb != nb0 || nt != cfgv.nthreads) ar_dg_said("ar_mhc_post_collapse_rmsnorm (two-shot)", numel, nb, nt, nb0, cfgv.nthreads);
         const long form = ar_xpush_form(numel), chain = ar_chain(a, numel);
         if (th == 3 && !in->host && !chain && in->dtype == 0 && (w1k ? r4d_ds41_pcn_rd_ok_w1k(a) : r4d_ds41_pcn_rd_ok(a))) {
             long off[R4D_MAX_RANKS + 1];
@@ -2303,7 +2351,7 @@ static int ar_pcn_split(const RadArgs* a, RadStream s, const ArInst* in, int th,
                 r4d_ar_twoshot_4rank_exact_noasm(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                                                  in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
                                                  in->my_scratch, in->my_flags, in->my_seq, in->slot16, xp, xp, numel,
-                                                 in->rank, (long)(uintptr_t)s, nb, cfgv.nthreads, cfgv.drain, cfgv.acq,
+                                                 in->rank, (long)(uintptr_t)s, nb, nt, cfgv.drain, cfgv.acq,
                                                  cfgv.pub, early, early ? in->gate_ctr : 0L, form));
             static std::atomic<int> said{0};
             if (said.exchange(1, std::memory_order_relaxed) == 0)
@@ -2320,7 +2368,7 @@ static int ar_pcn_split(const RadArgs* a, RadStream s, const ArInst* in, int th,
             r4d_ar_twoshot_4rank_exact(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                                        in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
                                        in->my_scratch, in->my_flags, in->my_seq, in->slot16, xp, xp, numel, in->dtype,
-                                       in->rank, (long)(uintptr_t)s, nb, cfgv.nthreads, cfgv.drain, cfgv.acq, cfgv.pub,
+                                       in->rank, (long)(uintptr_t)s, nb, nt, cfgv.drain, cfgv.acq, cfgv.pub,
                                        early, early ? in->gate_ctr : 0L, chain, form));
     } else {
         int nb = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16, in->nb_cap);

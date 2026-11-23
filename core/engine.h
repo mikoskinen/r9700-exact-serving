@@ -509,6 +509,11 @@ private:
      * range. 0 = today's check of [0, held top) every time (form 0). */
     int pp_kv_check_roll_ = 0;
     std::vector<int64_t> pp_kv_roll_cur_;
+    /* tp8 loop D85b (RADIANCE_PP_KV_CHECK_ROLL_PACE=1, leader env, with ROLL): each check also takes the blocks the layer's held
+     * top grew by since its last check (pp_kv_roll_top_, -1 = none yet), so the cursor gains ceil(top / K) a check on the top and
+     * a sweep ends within K checks however fast the pool grows (lq287: 0 full sweeps in 348 checks without it). 0 = D85's cursor. */
+    bool pp_kv_roll_pace_ = false;
+    std::vector<int64_t> pp_kv_roll_top_;
     /* tp8 loop P37 (RADIANCE_PP_KV_CHECK_DEFER=1, with RADIANCE_PP_KV_CHECK=N): under lanes a due check waits for a round
      * with no prompt rows in flight or waiting, up to N more trunk steps (engine_lanes.cpp), instead of draining the
      * pipeline inside a prompt. Off (0) = today's drain at once. */
