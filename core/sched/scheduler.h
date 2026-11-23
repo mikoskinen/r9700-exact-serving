@@ -218,6 +218,8 @@ struct SchedReq {
         int16_t adm_any_lane = -1, bg_idle_arr = -1, wst_from = -1;
         /* tp8 loop P67: its chunks beside decode rows kept home (never lent to a BG lane) for a snapshot restore / a cone replay */
         int16_t kept_restore = 0, kept_cr = 0;
+        /* tp8 loop P67 (lever RBG, fn4 pp_bg_restore 1): its chunks lent to a BG lane WITH the snapshot restore (M8 whole / LBG first piece) */
+        int16_t lent_restore = 0;
         /* tp8 loop P68: the plans of its lane that did not admit it (the P65 split's plans less the admitting one), by why --
          * Scheduler::AdmWhy (adm_why_name); adm_tag = the admission walk of that lane that counted it last (one count a plan) */
         int16_t adm_why[10] = {};
@@ -1384,6 +1386,7 @@ private:
         int64_t rows = 0;                     /* rows lent */
         bool    tok = false;
         std::vector<std::pair<int, int32_t>> to;   /* (borrower, piece's first position) */
+        int32_t restore = -1;   /* tp8 loop P67 (lever RBG): the snapshot slot a lent piece restores from (pinned), -1 none */
     };
     std::vector<LaneLent> lane_lent_now_;
     void    lane_unsplit_own();

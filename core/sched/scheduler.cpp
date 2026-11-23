@@ -4537,6 +4537,15 @@ const RadBatch* Scheduler::step() {
     bool lost_restore = false;
     for (const StepEntry& e : plan_.e) {
         if (e.ckpt_restore < 0 || kv_->checkpoint_held(e.ckpt_restore)) continue;
+        /* tp8 loop P67 (lever RBG): another lane's piece restores from a snapshot pinned at its lend -- a lost one is a pin defect,
+         * and its home's request cannot be given back from here: the pipeline stops, named, instead of retrying it forever */
+        if (e.home >= 0 && lanes_) {
+            lanes_->note_broken_locked(fmt("lane %d: request %llu's piece at %d (lane %d's) was to restore from checkpoint slot %d, which the "
+                                           "store no longer holds although it was pinned at its lend (lever RBG, tp8 loop P67)", lane_,
+                                           (unsigned long long)e.seq, (int)e.ctx_len, (int)e.home, (int)e.ckpt_restore));
+            lost_restore = true;
+            continue;
+        }
         RAD_ERR("sequence %llu was to resume from checkpoint slot %d, which the store no longer "
                 "holds; its hit is given back and its prompt prefilled again",
                 (unsigned long long)e.seq, (int)e.ckpt_restore);

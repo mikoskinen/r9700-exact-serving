@@ -183,6 +183,11 @@ struct IPrefixCache {
     }
     /* A step's admissions begin; the last step's lookup results have been consumed. */
     virtual void begin_step() {}
+    /* tp8 loop P67 (lever RBG, fn4 pp_bg_restore): keep the snapshot in `slot` (one lookup handed out this step) past begin_step,
+     * against every retirement, until unpin_snapshot -- an admission whose first chunk another lane's step carries restores from it
+     * there. False: no snapshot holds the slot (nothing pinned). Counted. */
+    virtual bool pin_snapshot(int32_t slot) { (void)slot; return true; }
+    virtual void unpin_snapshot(int32_t slot) { (void)slot; }
     /* Keep this waiting request's chain in VRAM until release(). Called when admission is refused
      * after restore(), so the restored chain is not moved out again before the next attempt. */
     virtual void hold(const Request&) {}
@@ -503,6 +508,8 @@ struct PCBinding final : IPrefixCache {
         return want;
     }
     void begin_step() override { m->begin_step(); }
+    bool pin_snapshot(int32_t slot) override { return m->pin_snapshot(slot); }
+    void unpin_snapshot(int32_t slot) override { m->unpin_snapshot(slot); }
     void hold(const Request& r) override {
         media_keys(r, &mm_, salt_id);
         m->hold(r.id, r.prompt, mm_);

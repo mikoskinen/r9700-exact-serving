@@ -422,6 +422,13 @@ public:
      * issues the save before the next step is planned); until this call they keep their slots
      * against retention, reserve_checkpoint's eviction and expiry. */
     void begin_step() { handed_.clear(); reserved_.clear(); }
+    /* tp8 loop P67 (lever RBG, fn4 pp_bg_restore): keep the snapshot in `slot` -- one a lookup handed out to an admission whose
+     * first chunk another lane's step carries (a two-node BG lane) -- against retention, eviction, expiry, clear and
+     * release_session as a hand-out is kept, but past begin_step: until unpin_snapshot (the piece's commit). Counted: a slot pinned
+     * twice needs two unpins. A slot no valid snapshot holds pins nothing (false). */
+    bool pin_snapshot(int32_t slot);
+    void unpin_snapshot(int32_t slot);
+    int64_t pinned_n() const { return (int64_t)pinned_.size(); }
 
     /* ---------------- expiry ----------------
      *
@@ -619,7 +626,11 @@ private:
     mutable std::unordered_map<uint64_t, std::vector<BlockHash>> ck_by_session_;
     /* Snapshots lookup handed out since begin_step; kept in their slots until the next one. */
     mutable std::vector<BlockHash> handed_;
+    /* tp8 loop P67: snapshots pin_snapshot kept past begin_step, with the slot they were pinned by (one entry a pin) */
+    std::vector<std::pair<int32_t, BlockHash>> pinned_;
     bool handed(const BlockHash& h) const {
+        for (const auto& p : pinned_)
+            if (p.second == h) return true;
         return std::find(handed_.begin(), handed_.end(), h) != handed_.end();
     }
     /* Snapshots reserve_checkpoint reserved and commit_checkpoint has not committed: the step's

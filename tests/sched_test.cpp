@@ -3751,7 +3751,7 @@ TEST(pp_lead_seg_is_the_leaders_switch_form_and_stride) {
     CHECK_EQ(fn4::switch_index("host_slack"), 114);      /* tp8 loop D63 (each node's own threads) */
     CHECK(fn4::sched_switch(fn4::kPpBgSplit));
     CHECK(!fn4::follower_switch(fn4::kPpBgSplit));
-    CHECK_EQ(i + 28, (int)fn4::kSwitches);
+    CHECK_EQ(i + 29, (int)fn4::kSwitches);
     CHECK(!fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
     std::string err;
@@ -3821,7 +3821,7 @@ TEST(exl3_x3d_pf_is_the_exl3r4d_plugins_switch_after_pp_seg_set) {
     REQUIRE(i == (int)fn4::kExl3X3dPf);
     CHECK_EQ(i, 96);
     CHECK_EQ(i, (int)fn4::kPpSegSet + 1);
-    CHECK_EQ(i + 26, (int)fn4::kSwitches);   /* tp8 loop D39: pp_tband (97) after it; tp8 MERGE: pp_merge 98 / pp_merge_ms 99; P41: pp_rband 100; P44: sched_srf 101; U1: aql_hdp 102; P47: ds41_csplit 103; D56: sched_lane_room 104; P46: pp_send_ash 105; W1s: aql_waitk 106; W3s: aql_ika 107 */
+    CHECK_EQ(i + 27, (int)fn4::kSwitches);   /* tp8 loop D39: pp_tband (97) after it; tp8 MERGE: pp_merge 98 / pp_merge_ms 99; P41: pp_rband 100; P44: sched_srf 101; U1: aql_hdp 102; P47: ds41_csplit 103; D56: sched_lane_room 104; P46: pp_send_ash 105; W1s: aql_waitk 106; W3s: aql_ika 107 */
     CHECK(std::string(fn4::switch_name(i)) == "exl3_x3d_pf");
     CHECK(!fn4::sched_switch(i));
     CHECK(fn4::follower_switch(i));
@@ -3839,7 +3839,7 @@ TEST(pp_tband_is_the_leaders_switch_after_exl3_x3d_pf) {
     REQUIRE(i == (int)fn4::kPpTband);
     CHECK_EQ(i, 97);
     CHECK_EQ(i, (int)fn4::kExl3X3dPf + 1);
-    CHECK_EQ(i + 25, (int)fn4::kSwitches);   /* tp8 MERGE: pp_merge 98 / pp_merge_ms 99 after it; tp8 loop P41: pp_rband 100; P44: sched_srf 101; U1: aql_hdp 102; P47: ds41_csplit 103; D56: sched_lane_room 104; P46: pp_send_ash 105; W1s: aql_waitk 106; W3s: aql_ika 107 */
+    CHECK_EQ(i + 26, (int)fn4::kSwitches);   /* tp8 MERGE: pp_merge 98 / pp_merge_ms 99 after it; tp8 loop P41: pp_rband 100; P44: sched_srf 101; U1: aql_hdp 102; P47: ds41_csplit 103; D56: sched_lane_room 104; P46: pp_send_ash 105; W1s: aql_waitk 106; W3s: aql_ika 107 */
     CHECK(std::string(fn4::switch_name(i)) == "pp_tband");
     CHECK(!fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -3950,7 +3950,7 @@ TEST(pp_seg_set_is_the_followers_switch_n_and_stride) {
     const int i = fn4::switch_index("pp_seg_set");
     REQUIRE(i == (int)fn4::kPpSegSet);
     CHECK_EQ(i, 95);
-    CHECK_EQ(i + 27, (int)fn4::kSwitches);   /* tp8 loop PX1: exl3_x3d_pf (96) after it; tp8 loop D39: pp_tband (97); tp8 MERGE: 98 / 99; P41: 100; P44: 101; U1: 102; P47: 103; D56: 104; P46: 105; W1s: 106; W3s: aql_ika 107 */
+    CHECK_EQ(i + 28, (int)fn4::kSwitches);   /* tp8 loop PX1: exl3_x3d_pf (96) after it; tp8 loop D39: pp_tband (97); tp8 MERGE: 98 / 99; P41: 100; P44: 101; U1: 102; P47: 103; D56: 104; P46: 105; W1s: 106; W3s: aql_ika 107 */
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
     CHECK(std::string(fn4::switch_name(i)) == "pp_seg_set");
@@ -12077,7 +12077,7 @@ TEST(noa_switch_check_and_report) {
     CHECK(!fn4::check("no_such_switch", 1, &err));
     CHECK(err.find("sched_noa, stage_short, stage_pick, place_hb, stage_full_min, stage_full_pick, mhc_fuse, ix_lds, ix_ni, "
                    "ds41_arcoded, sched_row_cap, ds41_mix_wv, ds41_gq, ds41_e2, sched_cb_hold_ms, sched_cb_hold_k, exl3_x3d, ar_xpush, "
-                   "gg_gemv_m16, place_swap_lent, heat_min_gain_x100, heat_hyst_x100, ds41_rfuse, ds41_mix_fin, route_copy_ov, ds41_wmk, ds41_moe1, sched_tail_grid, draft_dcap, draft_dcap_n, exl3_dng, ds41_f32dec, exl3_xr, sched_tail_inner, stage_lone, draft_cost_age, draft_short_blk, ds41_prefetch, ds41_attn_dec, ds41_sphc, ds41_sphc_attn, ds41_sphc_seg, pp_bg_room, pp_bg_join_ms, ds41_twin, ds41_tsk, draft_head_cut, pp_fol_reserve, pp_lead_seg, pp_seg_set, exl3_x3d_pf, pp_tband, pp_merge, pp_merge_ms, pp_rband, sched_srf, aql_hdp, ds41_csplit, sched_lane_room, pp_send_ash, aql_waitk, aql_ika, ds41_rr1, dspark_mhr, dspark_hs, host_spin, pp_bg_split, aql_cik, host_slack, pp_tband_bound, sample_narrow, exl3_x6w, pp_cold_bg, sched_pub_inc, pp_long_bg, pp_wait_steal, epoch_bump)") !=
+                   "gg_gemv_m16, place_swap_lent, heat_min_gain_x100, heat_hyst_x100, ds41_rfuse, ds41_mix_fin, route_copy_ov, ds41_wmk, ds41_moe1, sched_tail_grid, draft_dcap, draft_dcap_n, exl3_dng, ds41_f32dec, exl3_xr, sched_tail_inner, stage_lone, draft_cost_age, draft_short_blk, ds41_prefetch, ds41_attn_dec, ds41_sphc, ds41_sphc_attn, ds41_sphc_seg, pp_bg_room, pp_bg_join_ms, ds41_twin, ds41_tsk, draft_head_cut, pp_fol_reserve, pp_lead_seg, pp_seg_set, exl3_x3d_pf, pp_tband, pp_merge, pp_merge_ms, pp_rband, sched_srf, aql_hdp, ds41_csplit, sched_lane_room, pp_send_ash, aql_waitk, aql_ika, ds41_rr1, dspark_mhr, dspark_hs, host_spin, pp_bg_split, aql_cik, host_slack, pp_tband_bound, sample_narrow, exl3_x6w, pp_cold_bg, sched_pub_inc, pp_long_bg, pp_wait_steal, pp_bg_restore, epoch_bump)") !=
           std::string::npos);   /* ds41-int8: SA / HB after NOA; ds41-int9: SP after HB; int12: X3D-F exl3_x3d; int13: XPUSH ar_xpush; int14c: A4 gg_gemv_m16, then SWL / L2 last */
     CHECK(DstSwitches::set("sched_noa", 2));
     CHECK_EQ(fn4::value(fn4::kSchedNoa), 2);
@@ -13049,7 +13049,7 @@ TEST(cbh_switch_check_and_report) {
     CHECK(!fn4::check("sched_cb_hold_k", 65, &err));
     CHECK(!fn4::check("no_such_switch", 1, &err));
     CHECK(err.find("sched_row_cap, ds41_mix_wv, ds41_gq, ds41_e2, sched_cb_hold_ms, sched_cb_hold_k, exl3_x3d, ar_xpush, gg_gemv_m16, "
-                   "place_swap_lent, heat_min_gain_x100, heat_hyst_x100, ds41_rfuse, ds41_mix_fin, route_copy_ov, ds41_wmk, ds41_moe1, sched_tail_grid, draft_dcap, draft_dcap_n, exl3_dng, ds41_f32dec, exl3_xr, sched_tail_inner, stage_lone, draft_cost_age, draft_short_blk, ds41_prefetch, ds41_attn_dec, ds41_sphc, ds41_sphc_attn, ds41_sphc_seg, pp_bg_room, pp_bg_join_ms, ds41_twin, ds41_tsk, draft_head_cut, pp_fol_reserve, pp_lead_seg, pp_seg_set, exl3_x3d_pf, pp_tband, pp_merge, pp_merge_ms, pp_rband, sched_srf, aql_hdp, ds41_csplit, sched_lane_room, pp_send_ash, aql_waitk, aql_ika, ds41_rr1, dspark_mhr, dspark_hs, host_spin, pp_bg_split, aql_cik, host_slack, pp_tband_bound, sample_narrow, exl3_x6w, pp_cold_bg, sched_pub_inc, pp_long_bg, pp_wait_steal, epoch_bump)") != std::string::npos);
+                   "place_swap_lent, heat_min_gain_x100, heat_hyst_x100, ds41_rfuse, ds41_mix_fin, route_copy_ov, ds41_wmk, ds41_moe1, sched_tail_grid, draft_dcap, draft_dcap_n, exl3_dng, ds41_f32dec, exl3_xr, sched_tail_inner, stage_lone, draft_cost_age, draft_short_blk, ds41_prefetch, ds41_attn_dec, ds41_sphc, ds41_sphc_attn, ds41_sphc_seg, pp_bg_room, pp_bg_join_ms, ds41_twin, ds41_tsk, draft_head_cut, pp_fol_reserve, pp_lead_seg, pp_seg_set, exl3_x3d_pf, pp_tband, pp_merge, pp_merge_ms, pp_rband, sched_srf, aql_hdp, ds41_csplit, sched_lane_room, pp_send_ash, aql_waitk, aql_ika, ds41_rr1, dspark_mhr, dspark_hs, host_spin, pp_bg_split, aql_cik, host_slack, pp_tband_bound, sample_narrow, exl3_x6w, pp_cold_bg, sched_pub_inc, pp_long_bg, pp_wait_steal, pp_bg_restore, epoch_bump)") != std::string::npos);
     CHECK(DstSwitches::set("sched_cb_hold_ms", 250));
     CHECK(DstSwitches::set("sched_cb_hold_k", 3));
     CHECK_EQ(fn4::sched_cb_hold_ms(), 250);
@@ -13672,7 +13672,7 @@ TEST(ds41_csplit_is_a_follower_plugin_switch_after_aql_hdp) {
     REQUIRE(i == (int)fn4::kDs41Csplit);
     CHECK_EQ(i, (int)fn4::kAqlHdp + 1);
     CHECK_EQ(i, 103);
-    CHECK_EQ(i + 19, (int)fn4::kSwitches);   /* D56: sched_lane_room 104; P46: pp_send_ash 105; W1s: aql_waitk 106; W3s: aql_ika 107 */
+    CHECK_EQ(i + 20, (int)fn4::kSwitches);   /* D56: sched_lane_room 104; P46: pp_send_ash 105; W1s: aql_waitk 106; W3s: aql_ika 107 */
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
     CHECK(std::string(fn4::switch_name(i)) == "ds41_csplit");
@@ -13694,7 +13694,7 @@ TEST(dspark_mhr_and_dspark_hs_are_follower_plugin_switches_after_ds41_rr1) {
     CHECK_EQ(m, (int)fn4::kDs41Rr1 + 1);
     CHECK_EQ(m, 109);
     CHECK_EQ(h, 110);
-    CHECK_EQ(h + 12, (int)fn4::kSwitches);
+    CHECK_EQ(h + 13, (int)fn4::kSwitches);
     for (const int i : { m, h }) {
         CHECK(fn4::follower_switch(i));
         CHECK(!fn4::sched_switch(i));
@@ -16371,6 +16371,118 @@ TEST(lanes_a_restore_newcomer_beside_decode_rows_stays_home_and_its_lanes_line_s
             lf.empty() ? "(none)" : lf.c_str());
 }
 
+/* tp8 loop P67 (lever RBG, fn4 pp_bg_restore 1): the same follow-up turn under load goes to a BG lane WITH its restore. 4 lanes BG 2, a linear
+ * group on the 512 grid, the fake cache's hit at 512 from slot 3, two decoders on lane 0. Arms: (whole) its 48-row rest lent whole (M8):
+ * a BG lane's plan carries it with ckpt_restore 3 and home 0, no plan of lane 0 does, the snapshot is pinned from the lend to the
+ * piece's commit (pinned at every plan in between, none after), the lanes line names 'lever RBG ... 1 lent to a BG lane with the
+ * restore' and keeps nothing home, the run counts say 1 lent whole / 1 committed; (long) a 100-row rest under fn4 pp_long_bg 2 (two
+ * 64-row steps: the first chunk continues): its FIRST interval-grid piece carries the restore to an idle BG lane, the later piece none;
+ * (refused) the cache finds no snapshot in the slot (pin refused): it stays home as before, nothing pinned; (off) pp_bg_restore 0: home,
+ * no pin call. In every arm the follow-up's first token comes and lane 0's decoders decode in every round. */
+TEST(lanes_rbg_a_follow_up_turns_restore_goes_to_a_bg_lane_pinned_until_its_piece_commits) {
+    struct Env {
+        ~Env() {
+            unsetenv("RADIANCE_PP_BG_LANE");
+            DstSwitches::set("pp_bg_restore", 0);
+            DstSwitches::set("pp_long_bg", 0);
+        }
+    } env;
+    struct Level {
+        Log was = log_level();
+        Level() { log_set_level(Log::Info); }
+        ~Level() { log_set_level(was); }
+    } level;
+    struct Arm { const char* what; int rbg, lbg, rest; bool refuse; };
+    for (const Arm& arm : { Arm{ "whole", 1, 0, 48, false }, Arm{ "long", 1, 2, 100, false }, Arm{ "refused", 1, 0, 48, true },
+                            Arm{ "off", 0, 0, 48, false } }) {
+        setenv("RADIANCE_PP_BG_LANE", "2", 1);
+        REQUIRE(DstSwitches::set("pp_bg_restore", arm.rbg));
+        REQUIRE(DstSwitches::set("pp_long_bg", arm.lbg));
+        Lanes L;
+        L.grid = 512;
+        L.prefix = true;
+        L.seqs = 8;
+        REQUIRE_EQ(L.start(4), RAD_OK);
+        auto others = [&](int l) {
+            std::vector<int> o;
+            for (int j = 1; j < 4; ++j) o.push_back((l + j) % 4);
+            return o;
+        };
+        std::vector<uint64_t> dec;
+        for (int k = 0; k < 2; ++k) dec.push_back(L.submit(0, 24 + 8 * k, 100000, 21000 + 1000 * k));
+        for (int k = 0; k < 6; ++k) {
+            std::vector<int> fl;
+            for (int l = 0; l < 4; ++l)
+                if (L.plan(l, others(l))) fl.push_back(l);
+            for (int l : fl) CHECK(L.commit(l, 7) >= 0);
+        }
+        int restore_home = 0, restore_bg = 0, bad_home = 0, pinned_plans = 0, unpinned_restore = 0, dec_missed = 0, w_pieces = 0;
+        uint64_t w = 0;
+        L.pc.pin_refuse = arm.refuse;
+        const std::string log = stderr_of([&] {
+            L.pc.seed(512);
+            L.pc.lin = 512;
+            L.pc.src = 3;
+            w = L.submit(0, 512 + arm.rest, 2, 30000);
+            REQUIRE(w != 0);
+            for (int k = 0; k < 40 && L.req(0, w) && L.req(0, w)->output.empty(); ++k) {
+                std::vector<int> fl;
+                for (int l = 0; l < 4; ++l)
+                    if (L.plan(l, others(l))) {
+                        fl.push_back(l);
+                        int decs = 0;
+                        for (const StepEntry& e : L.at(l).plan().e) {
+                            if (l == 0 && !e.is_prefill) ++decs;
+                            if (e.seq != w || !e.is_prefill) continue;
+                            if (l >= 2) ++w_pieces;
+                            if (e.ckpt_restore < 0) continue;
+                            ++(l == 0 ? restore_home : restore_bg);
+                            if (l >= 2 && (e.home != 0 || e.ckpt_restore != 3)) ++bad_home;
+                            /* a BG lane's plan carrying the restore: the snapshot is pinned now */
+                            if (l >= 2 && std::find(L.pc.pins.begin(), L.pc.pins.end(), 3) == L.pc.pins.end()) ++unpinned_restore;
+                        }
+                        if (l == 0 && decs < 2) ++dec_missed;
+                        if (!L.pc.pins.empty()) ++pinned_plans;
+                    }
+                for (int l : fl) CHECK(L.commit(l, 7) >= 0);
+            }
+        });
+        const LaneSet::Counts c = L.set.counts();
+        CHECK(L.req(0, w) && !L.req(0, w)->output.empty());
+        CHECK_EQ(dec_missed, 0);
+        CHECK_EQ(bad_home, 0);
+        CHECK_EQ(unpinned_restore, 0);
+        CHECK(L.pc.pins.empty());   /* nothing pinned once the piece committed */
+        const bool lent = arm.rbg && !arm.refuse;
+        CHECK_EQ(restore_home, lent ? 0 : 1);
+        CHECK_EQ(restore_bg, lent ? 1 : 0);
+        CHECK_EQ(L.pc.pin_calls, (int64_t)(arm.rbg ? 1 : 0));
+        CHECK_EQ(L.pc.unpin_calls, (int64_t)(lent ? 1 : 0));
+        CHECK_EQ(c.rbg_whole, (int64_t)(lent && !arm.lbg ? 1 : 0));
+        CHECK_EQ(c.rbg_long, (int64_t)(lent && arm.lbg ? 1 : 0));
+        CHECK_EQ(c.rbg_done, (int64_t)(lent ? 1 : 0));
+        CHECK_EQ(c.rbg_back, 0);
+        if (lent) CHECK(pinned_plans >= 1);
+        if (lent && arm.lbg) CHECK(w_pieces >= 2);   /* the first piece with the restore, a later one without */
+        const std::string key = "lanes: request " + std::to_string(w) + "'s prompt";
+        const size_t at = log.find(key);
+        const std::string lw = at == std::string::npos ? std::string() : log.substr(at, log.find('\n', at) - at);
+        if (lent) {
+            CHECK(lw.find("; tp8 loop P67: 0 chunk(s) kept home beside decode rows for a snapshot restore, 0 for a cone replay (lever RBG, "
+                          "fn4 pp_bg_restore: 1 lent to a BG lane with the restore)") != std::string::npos);
+            CHECK(log.find("lanes: lever RBG (fn4 pp_bg_restore, tp8 loop P67): request " + std::to_string(w)) != std::string::npos);
+        } else {
+            CHECK(lw.find("; tp8 loop P67: 1 chunk(s) kept home beside decode rows for a snapshot restore, 0 for a cone replay (M8 / LBG "
+                          "lend neither)") != std::string::npos);
+            CHECK(c.bg_skip[LaneSet::kBgRestore] >= (arm.lbg ? 0 : 1));
+        }
+        CHECK(L.set.broken().empty());
+        fprintf(stderr, "    %s: restore home %d / BG %d, pins %lld / unpins %lld, plans with a pin %d, rbg whole %lld long %lld done %lld; "
+                        "line: %s\n", arm.what, restore_home, restore_bg, (long long)L.pc.pin_calls, (long long)L.pc.unpin_calls,
+                pinned_plans, (long long)c.rbg_whole, (long long)c.rbg_long, (long long)c.rbg_done, lw.empty() ? "(none)" : lw.c_str());
+    }
+}
+
 /* tp8 loop P68 (log only): a waiting request's lanes line names why its lane's plans before the admitting one did not admit it, one
  * count a plan, so one card run splits a long wait at the scheduler. 4 lanes BG 2 (BEST's lane shape), newcomers lent whole to a BG lane
  * (M8: so each gets a lanes line). (a) NO FREE CARD: 4 cards = 2 a decode lane, both of lane 0's held by decoders with 10 tokens to go;
@@ -18063,7 +18175,7 @@ TEST(pp_send_ash_the_switch_takes_0_1_needs_its_env_and_follows) {
     REQUIRE(i == (int)fn4::kPpSendAsh);
     CHECK_EQ(i, 105);
     CHECK_EQ(i, (int)fn4::kSchedLaneRoom + 1);
-    CHECK_EQ(i + 17, (int)fn4::kSwitches);   /* tp8 loop W1s: aql_waitk 106 after it; W3s: aql_ika 107 */
+    CHECK_EQ(i + 18, (int)fn4::kSwitches);   /* tp8 loop W1s: aql_waitk 106 after it; W3s: aql_ika 107 */
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
     std::string err;
@@ -18088,7 +18200,7 @@ TEST(aql_waitk_the_switch_takes_0_1_2_and_reads_its_env_unset) {
     REQUIRE(i == (int)fn4::kAqlWaitk);
     CHECK_EQ(i, 106);
     CHECK_EQ(i, (int)fn4::kPpSendAsh + 1);
-    CHECK_EQ(i + 16, (int)fn4::kSwitches);   /* tp8 loop W3s: aql_ika 107 after it */
+    CHECK_EQ(i + 17, (int)fn4::kSwitches);   /* tp8 loop W3s: aql_ika 107 after it */
     CHECK(std::string(fn4::switch_name(i)) == "aql_waitk");
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -18122,7 +18234,7 @@ TEST(aql_cik_the_switch_takes_0_1_needs_its_env_and_follows) {
     REQUIRE(i == (int)fn4::kAqlCik);
     CHECK_EQ(i, 113);
     CHECK_EQ(i, (int)fn4::kPpBgSplit + 1);
-    CHECK_EQ(i + 9, (int)fn4::kSwitches);
+    CHECK_EQ(i + 10, (int)fn4::kSwitches);
     CHECK(std::string(fn4::switch_name(i)) == "aql_cik");
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -18160,7 +18272,7 @@ TEST(host_slack_the_switch_takes_0_to_1000_us_and_sets_each_threads_timer_slack)
     REQUIRE(i == (int)fn4::kHostSlack);
     CHECK_EQ(i, 114);
     CHECK_EQ(i, (int)fn4::kAqlCik + 1);
-    CHECK_EQ(i + 8, (int)fn4::kSwitches);
+    CHECK_EQ(i + 9, (int)fn4::kSwitches);
     CHECK(std::string(fn4::switch_name(i)) == "host_slack");
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -18244,7 +18356,7 @@ TEST(pp_tband_bound_the_switch_takes_w_plus_10000_h_and_follows) {
     REQUIRE(i == (int)fn4::kPpTbandBound);
     CHECK_EQ(i, 115);
     CHECK_EQ(i, (int)fn4::kHostSlack + 1);
-    CHECK_EQ(i + 7, (int)fn4::kSwitches);
+    CHECK_EQ(i + 8, (int)fn4::kSwitches);
     CHECK(std::string(fn4::switch_name(i)) == "pp_tband_bound");
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -18296,7 +18408,7 @@ TEST(aql_ika_the_switch_takes_0_1_needs_its_env_and_follows) {
     REQUIRE(i == (int)fn4::kAqlIka);
     CHECK_EQ(i, 107);
     CHECK_EQ(i, (int)fn4::kAqlWaitk + 1);
-    CHECK_EQ(i + 15, (int)fn4::kSwitches);
+    CHECK_EQ(i + 16, (int)fn4::kSwitches);
     CHECK(std::string(fn4::switch_name(i)) == "aql_ika");
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -18333,7 +18445,7 @@ TEST(host_spin_the_switch_takes_n_and_sites_and_starts_off) {
     REQUIRE(i == (int)fn4::kHostSpin);
     CHECK_EQ(i, 111);
     CHECK_EQ(i, (int)fn4::kDsparkHs + 1);
-    CHECK_EQ(i + 11, (int)fn4::kSwitches);
+    CHECK_EQ(i + 12, (int)fn4::kSwitches);
     CHECK(std::string(fn4::switch_name(i)) == "host_spin");
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));

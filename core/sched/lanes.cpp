@@ -96,6 +96,16 @@ void LaneSet::init(std::vector<Scheduler*> lanes) {
             RAD_WARN("lanes: RADIANCE_PP_LONG_BG=%d (tp8 loop P59b) without BG lanes (RADIANCE_PP_BG_LANE): nothing to lend to, a long "
                      "prompt's chunks run as before", fn4::pp_long_bg());
     }
+    /* tp8 loop P67 (lever RBG): the start value of fn4 pp_bg_restore, named once */
+    if (lanes_.size() > 1 && std::getenv("RADIANCE_PP_BG_RESTORE") && fn4::pp_bg_restore() > 0) {
+        if (bg_lane() >= 0)
+            RAD_INFO("lanes: RADIANCE_PP_BG_RESTORE=1 (tp8 loop P67, lever RBG; fn4 pp_bg_restore) -- a follow-up turn beside a decode lane's "
+                     "rows (a prefix hit restoring a snapshot) goes to a BG lane with its restore: its whole rest as M8 lends a newcomer, the "
+                     "first piece of a longer rest under fn4 pp_long_bg; the snapshot stays pinned in the prefix cache until that piece commits");
+        else
+            RAD_WARN("lanes: RADIANCE_PP_BG_RESTORE=1 (tp8 loop P67) without BG lanes (RADIANCE_PP_BG_LANE): nothing to lend to, a follow-up "
+                     "turn's restore runs home as before");
+    }
 }
 
 int LaneSet::bg_env() {
@@ -834,11 +844,14 @@ void Scheduler::lane_split_own() {
     /* tp8 loop P59b (lever LBG, fn4 pp_long_bg N): this decode lane's MIXED step -- its chunks of prompts that continue past them go
      * to idle BG lanes as interval-grid pieces (lane_long_bg) */
     const int long_bg = bg && !lanes_->is_bg(lane_) && !lanes_->relay_bg(lane_) && dec_seqs > 0 ? fn4::pp_long_bg() : 0;
+    /* tp8 loop P67 (lever RBG, fn4 pp_bg_restore 1): a follow-up turn's entry WITH its snapshot restore may go to a BG lane too (M8 whole,
+     * LBG's first piece), the snapshot pinned until the piece commits */
+    const bool rbg = bg && !lanes_->is_bg(lane_) && !lanes_->relay_bg(lane_) && fn4::pp_bg_restore() > 0;
     bool long_out = false;
     for (size_t ei = 0; ei < plan_.e.size(); ++ei) {
         StepEntry& e = plan_.e[ei];
         if (long_bg > 0 && e.home < 0 && e.is_prefill && !e.produces_token && e.slot >= 0 && (size_t)e.slot < reqs_.size() &&
-            reqs_[(size_t)e.slot] && reqs_[(size_t)e.slot]->req && !e.cr_replay && e.n_spec == 0 && e.ckpt_restore < 0 &&
+            reqs_[(size_t)e.slot] && reqs_[(size_t)e.slot]->req && !e.cr_replay && e.n_spec == 0 && (e.ckpt_restore < 0 || rbg) &&
             lane_long_bg(e, long_bg) > 0) {
             bg_out.push_back(ei);
             long_out = true;
@@ -856,13 +869,19 @@ void Scheduler::lane_split_own() {
             c.lst.rows_sum += e.n_tokens;
         }
         /* tp8 loop P67: a newcomer's rest beside decode rows that M8 / LBG keep home for its prefix hit -- a snapshot restore or a
-         * PSK-CR cone replay rides only its home's step (the Claude Code follow-up turn): counted for its lanes line */
+         * PSK-CR cone replay rides only its home's step (the Claude Code follow-up turn): counted for its lanes line (a restore M8 lends
+         * under lever RBG is not kept: counted below only when it stays) */
+        SchedReq* p67 = nullptr;
+        int p67k = 0;
         if (bg && !lanes_->is_bg(lane_) && !lanes_->relay_bg(lane_) && plan_.phase == RAD_PHASE_MIXED && e.home < 0 && e.is_prefill &&
             e.slot >= 0 && (size_t)e.slot < reqs_.size() && reqs_[(size_t)e.slot] && reqs_[(size_t)e.slot]->req) {
-            SchedReq& c = *reqs_[(size_t)e.slot];
-            if (e.cr_replay) ++c.lst.kept_cr;
-            else if (e.ckpt_restore >= 0) ++c.lst.kept_restore;
+            p67 = reqs_[(size_t)e.slot].get();
+            p67k = e.cr_replay ? 2 : e.ckpt_restore >= 0 ? 1 : 0;
         }
+        auto p67_kept = [&]() {
+            if (p67 && p67k == 2) ++p67->lst.kept_cr;
+            else if (p67 && p67k == 1) ++p67->lst.kept_restore;
+        };
         /* tp8 dev M8 (RADIANCE_PP_BG_LANE=1): a newcomer's whole rest beside decode rows, lent whole to the BG lane (an inner
          * tail snapshot -- lever TI -- goes with it and commits there, as a lent cold chunk's does) */
         if (bg && !lanes_->is_bg(lane_) && !lanes_->relay_bg(lane_) && plan_.phase == RAD_PHASE_MIXED && e.home < 0 && e.is_prefill && e.produces_token &&
@@ -870,8 +889,10 @@ void Scheduler::lane_split_own() {
             !e.cr_replay && e.n_spec == 0 && (e.ckpt_slot < 0 || e.ckpt_tok >= 0)) {
             int bwhy = -1;
             if (lane_split_bg(e, &bwhy) || lane_bg_hold(e, bwhy)) bg_out.push_back(ei);
+            else p67_kept();
             continue;
         }
+        p67_kept();
         /* tp8 dev M5b (RADIANCE_PP_LEND_MIXED=2): a newcomer's whole rest beside decode rows, cut on the 512 grid */
         if (lanes_->lend_split() && plan_.phase == RAD_PHASE_MIXED && e.home < 0 && e.is_prefill && e.produces_token &&
             e.slot >= 0 && (size_t)e.slot < reqs_.size() && reqs_[(size_t)e.slot] && reqs_[(size_t)e.slot]->req &&
@@ -1057,6 +1078,10 @@ int Scheduler::lane_long_bg(StepEntry& e, int n_bg) {
     const int b0 = lanes_->bg_lane();
     if (b0 < 0 || n_bg <= 0) return 0;
     if (r.embed || r.media || r.token_scores || r.n_draft != 0 || s.lent_hold || s.lent_pending > 0 || s.lent_tok) return 0;
+    /* tp8 loop P67 (lever RBG): a follow-up turn's first chunk -- its admission's snapshot restore goes with the first piece (pinned until
+     * that piece commits); such an entry is never HELD (the restore was consumed by this plan: a later plan would run without it) */
+    const int32_t rst = e.ckpt_restore;
+    if (rst >= 0 && (fn4::pp_bg_restore() <= 0 || !pc_)) return 0;
     if (!s.lst.t0_us) s.lst.t0_us = mono_us();
     const std::vector<int>& order = lanes_->planners_locked();
     const bool hold = lanes_->head_state();
@@ -1080,6 +1105,7 @@ int Scheduler::lane_long_bg(StepEntry& e, int n_bg) {
     bool tok = false;
     int why = -1;
     for (size_t j = 0; j < order.size() && p < target; ++j) {
+        const bool first_rst = rst >= 0 && p == e.ctx_len;   /* tp8 loop P67: this piece carries the restore */
         const int to = order[j];
         if (!lanes_->is_bg(to) || to - b0 >= n_bg || !lanes_->bg_idle_locked(to)) continue;
         int64_t ck = -1;
@@ -1097,6 +1123,10 @@ int Scheduler::lane_long_bg(StepEntry& e, int n_bg) {
             why = LaneSet::kKv;
             break;
         }
+        if (first_rst && !pc_->pin_snapshot(rst)) {   /* tp8 loop P67: no snapshot in the slot (never: handed out by this plan) */
+            why = LaneSet::kKv;
+            break;
+        }
         LaneSet::Piece pc;
         pc.home = lane_;
         pc.e = e;
@@ -1104,13 +1134,21 @@ int Scheduler::lane_long_bg(StepEntry& e, int n_bg) {
         pc.e.n_tokens = (int32_t)n;
         pc.e.produces_token = p + n >= target;
         pc.e.dev = false;
-        pc.e.ckpt_restore = -1;
+        pc.e.ckpt_restore = first_rst ? rst : -1;
         pc.e.ckpt_slot = -1;
         pc.e.ckpt_tok = -1;
         pc.e.n_accepted = 1;
         /* its snapshot, reserved as the home's plan reserves one; commit_checkpoint at its commit (lane_piece_done) */
         if (ck > 0) reserve_ckpt(pc.e, r, ck, (int32_t)(ck - p - 1));
         lanes_->lend_locked(to, pc);
+        if (first_rst) {   /* tp8 loop P67 (lever RBG) */
+            undo.restore = rst;
+            ++s.lst.lent_restore;
+            if (lanes_->note_rbg_locked(false))
+                RAD_INFO("lanes: lever RBG (fn4 pp_bg_restore, tp8 loop P67): request %llu's first piece [%lld, %lld) beside lane %d's decode "
+                         "rows lent to idle BG lane %d WITH its snapshot restore (slot %d, pinned until the piece commits) -- the first "
+                         "such restore of the run", (unsigned long long)r.id, (long long)p, (long long)(p + n), lane_, to, (int)rst);
+        }
         if (lanes_->note_long_bg_locked(n))
             RAD_INFO("lanes: lever LBG (fn4 pp_long_bg, tp8 loop P59b): request %llu's chunk [%lld, %lld) beside lane %d's decode rows lent "
                      "to idle BG lane %d -- a long prompt's chunks under load go as interval-grid pieces to the first %d BG lane(s) that "
@@ -1128,6 +1166,13 @@ int Scheduler::lane_long_bg(StepEntry& e, int n_bg) {
     if (why >= 0) lane_why(s, why);
     if (rows == 0) {
         if (fresh_floor) kv_->set_keep_floor(r.id, -1);
+        /* tp8 loop P67: a restore entry is never held -- it runs home now, as without the lever */
+        if (rst >= 0) {
+            s.long_hold_us = 0;
+            ++s.lst.long_home;
+            lanes_->note_long_home_locked();
+            return 0;
+        }
         /* no idle BG lane (not a refusal): wait for one -- while pieces of it are in flight, else up to RADIANCE_PP_LONG_BG_HOLD_MS from its
          * first such hold (a BG step ends within ~0.3-0.6 s on the cards) */
         bool wait = s.lent > 0;
@@ -1167,7 +1212,10 @@ bool Scheduler::lane_split_bg(StepEntry& e, int* why) {
     Request& r = *s.req;
     if (why) *why = -1;
     if (r.embed || r.media || r.token_scores || r.n_draft != 0 || s.lent_hold || s.lent_pending > 0 || s.lent > 0) return false;
-    if (e.ckpt_restore >= 0) {
+    /* tp8 loop P67 (lever RBG, fn4 pp_bg_restore 1): a follow-up turn's whole rest goes WITH its snapshot restore (pinned below until the
+     * piece commits); 0: it stays home, as before */
+    const int32_t rst = e.ckpt_restore;
+    if (rst >= 0 && (fn4::pp_bg_restore() <= 0 || !pc_)) {
         lanes_->note_bg_skip_locked(LaneSet::kBgRestore);
         if (why) *why = LaneSet::kBgRestore;
         return false;
@@ -1237,6 +1285,12 @@ bool Scheduler::lane_split_bg(StepEntry& e, int* why) {
         if (why) *why = !bgo.empty() ? LaneSet::kBgRoom : LaneSet::kBgOrder;
         return false;
     }
+    /* tp8 loop P67: the snapshot this plan's lookup handed out stays in its slot past the next lane's plan (begin_step) */
+    if (rst >= 0 && !pc_->pin_snapshot(rst)) {
+        lanes_->note_bg_skip_locked(LaneSet::kBgRestore);
+        if (why) *why = LaneSet::kBgRestore;
+        return false;
+    }
     /* tp8 dev D11: a held newcomer's hold ends here, lent */
     if (s.bg_hold_us > 0) {
         lanes_->note_hold_end_locked(true, std::max<int64_t>(0, mono_us() - s.bg_hold_us));
@@ -1259,10 +1313,11 @@ bool Scheduler::lane_split_bg(StepEntry& e, int* why) {
     pc.home = lane_;
     pc.e = e;
     pc.e.dev = false;
-    pc.e.ckpt_restore = -1;
+    pc.e.ckpt_restore = rst;   /* tp8 loop P67: -1 without lever RBG (a restore entry stayed home above) */
     pc.e.n_accepted = 1;
+    undo.restore = rst;
     if (x) {   /* RADIANCE_PP_BG_SPLIT: [c, x) without a token or a snapshot, then [x, end) with both */
-        LaneSet::Piece p1 = pc;
+        LaneSet::Piece p1 = pc;   /* (and the restore, under lever RBG: the first piece's head restores) */
         p1.e.n_tokens = (int32_t)(x - e.ctx_len);
         p1.e.produces_token = false;
         p1.e.ckpt_slot = -1;
@@ -1270,6 +1325,7 @@ bool Scheduler::lane_split_bg(StepEntry& e, int* why) {
         lanes_->lend_locked(to, p1);
         undo.to.emplace_back(to, p1.e.ctx_len);
         ++s.lent_pending;
+        pc.e.ckpt_restore = -1;
         pc.e.ctx_len = (int32_t)x;
         pc.e.n_tokens = (int32_t)(e.ctx_len + n - x);
         if (pc.e.ckpt_slot >= 0) pc.e.ckpt_tok = (int32_t)(e.ckpt_tok - (x - e.ctx_len));
@@ -1286,6 +1342,13 @@ bool Scheduler::lane_split_bg(StepEntry& e, int* why) {
     lanes_->note_lent_locked(n, true);
     lanes_->note_bg_locked(n);
     ++s.lst.lent;
+    if (rst >= 0) {   /* tp8 loop P67 (lever RBG) */
+        ++s.lst.lent_restore;
+        if (lanes_->note_rbg_locked(true))
+            RAD_INFO("lanes: lever RBG (fn4 pp_bg_restore, tp8 loop P67): request %llu's rest [%d, %lld) beside lane %d's decode rows lent "
+                     "whole to BG lane %d WITH its snapshot restore (slot %d, pinned until the piece commits) -- the first such restore of "
+                     "the run", (unsigned long long)r.id, (int)e.ctx_len, (long long)(e.ctx_len + n), lane_, to, (int)rst);
+    }
     s.lent_tok = true;
     s.lent_next = e.ctx_len;
     /* at W(h > 0, t) a lent snapshot holds its sequence until its commit (lane_split_own's rule) -- it is held anyway (lent_tok) */
@@ -1440,6 +1503,20 @@ void Scheduler::lane_unsplit_own() {
         s.lent_next = u.lent_next;
         s.lent_hold = u.lent_hold;
         if (s.req && s.lent == 0) kv_->set_keep_floor(s.req->id, -1);
+        /* tp8 loop P67 (lever RBG): the restore the piece carried was this plan's -- unpinned, and the hit given back as the failure path
+         * gives back a home entry's (Scheduler::step): the request returns to the queue for a fresh lookup */
+        if (u.restore >= 0) {
+            if (pc_) pc_->unpin_snapshot(u.restore);
+            lanes_->note_rbg_back_locked();
+            if (s.req) {
+                undo_hit(s);
+                s.entry = -1;
+                s.running = false;
+                s.req->state = ReqState::Waiting;
+                queue_erase(running_, s.slot);
+                queue_insert(waiting_, s.slot);
+            }
+        }
     }
     lane_lent_now_.clear();
 }
@@ -1449,6 +1526,11 @@ void Scheduler::lane_unsplit_own() {
  * lane's own commit would. The lock is held. */
 void Scheduler::lane_piece_done(const StepEntry& e, int i, const StepResult& res) {
     if (lanes_) lanes_->note_done_locked();
+    /* tp8 loop P67 (lever RBG): the piece that restored from a pinned snapshot committed -- both nodes ran the restore */
+    if (e.ckpt_restore >= 0) {
+        if (pc_) pc_->unpin_snapshot(e.ckpt_restore);
+        if (lanes_) lanes_->note_rbg_done_locked();
+    }
     auto it = by_id_.find(e.seq);
     if (it == by_id_.end() || !reqs_[(size_t)it->second]) return;
     SchedReq& s = *reqs_[(size_t)it->second];
@@ -1542,7 +1624,7 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
     for (int k = 0; k < LaneSet::kWhyN; ++k) refused += s.lst.why[k];
     /* tp8 loop P59 (a): also a prompt of two or more home chunks beside decode rows (a long prompt under load) */
     if (s.lst.lent == 0 && refused == 0 && s.lst.mixed < 2 && s.lst.long_held == 0 && s.lst.long_home == 0 && s.lst.kept_restore == 0 &&
-        s.lst.kept_cr == 0) { s.lst.t0_us = 0; return; }
+        s.lst.kept_cr == 0 && s.lst.lent_restore == 0) { s.lst.t0_us = 0; return; }
     std::string why;
     for (int k = 0; k < LaneSet::kWhyN; ++k)
         if (s.lst.why[k]) why += fmt("%s%s %d", why.empty() ? "" : ", ", LaneSet::why_name(k), (int)s.lst.why[k]);
@@ -1595,9 +1677,11 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
             : std::string();
     /* tp8 loop P67: its MIXED chunks beside decode rows that stayed home for a prefix restore / a cone replay (no BG lane takes one) */
     const std::string p67 =
-        s.lst.kept_restore || s.lst.kept_cr
-            ? fmt("; tp8 loop P67: %d chunk(s) kept home beside decode rows for a snapshot restore, %d for a cone replay (M8 / LBG lend neither)",
-                  (int)s.lst.kept_restore, (int)s.lst.kept_cr)
+        s.lst.kept_restore || s.lst.kept_cr || s.lst.lent_restore
+            ? fmt("; tp8 loop P67: %d chunk(s) kept home beside decode rows for a snapshot restore, %d for a cone replay (%s)",
+                  (int)s.lst.kept_restore, (int)s.lst.kept_cr,
+                  s.lst.lent_restore ? fmt("lever RBG, fn4 pp_bg_restore: %d lent to a BG lane with the restore", (int)s.lst.lent_restore).c_str()
+                                     : "M8 / LBG lend neither")
             : std::string();
     RAD_INFO("lanes: request %llu's prompt of %lld tokens: %d chunk(s) planned by its lane %d, %d lent to other lanes%s; "
              "%s; first chunk's plan to its first token %.1f ms; at the scheduler %.1f ms before that plan (admitted after %.1f "

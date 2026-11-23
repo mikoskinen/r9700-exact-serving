@@ -3040,6 +3040,64 @@ TEST(a_snapshot_handed_out_this_step_survives_retention) {
     CHECK(kept_192);
 }
 
+/* tp8 loop P67 (lever RBG): a snapshot PINNED by pin_snapshot keeps its slot past begin_step -- an admission whose first chunk a two-node
+ * BG lane carries restores from it there, after other lanes' plans began their steps -- against eviction and clear, until
+ * unpin_snapshot. One checkpoint slot (a_snapshot_handed_out_this_step_is_not_evicted's form): after the hand-out and a later
+ * begin_step, a reservation evicts the unpinned snapshot (the control: begin_step ends the hand-out's protection) and is refused
+ * beside a pinned one; a reset drops the unpinned one and keeps the pinned one; once unpinned, the next reservation takes the slot.
+ * Two pins of one slot need two unpins. A slot no snapshot holds pins nothing. */
+TEST(a_pinned_snapshot_outlives_begin_step_until_unpinned) {
+    for (int pin = 0; pin < 2; ++pin) {
+        for (int how = 0; how < 2; ++how) {   /* 0: a reservation's eviction, 1: a reset */
+            Fixture f;
+            CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/1));
+            const auto a = tok_run(5151, 16 * 9);
+            publish(f, 1, a, 16 * 8);
+            const std::vector<BlockHash> hs = chain_of(a);
+            const int32_t s1 = ckpt_at(f, 1, hs, 64);
+            f.pc.begin_step();
+            std::vector<std::vector<int32_t>> hit;
+            const CacheHit h = f.pc.lookup(a, {}, &hit);
+            REQUIRE_EQ(h.checkpoint_slot, s1);
+            if (pin) {
+                CHECK(f.pc.pin_snapshot(s1));
+                CHECK(f.pc.pin_snapshot(s1));   /* counted: a second pin of the slot */
+                CHECK_EQ(f.pc.pinned_n(), 2ll);
+            }
+            f.pc.begin_step();   /* another lane's plan begins its step */
+            int32_t s2 = -1;
+            if (how == 0) {
+                const int rc = f.pc.reserve_checkpoint(1, 128, hs[7], &s2);
+                CHECK_EQ(rc, pin ? RAD_E_FULL : RAD_OK);
+                CHECK_EQ(f.pc.stats().ckpt_evictions, pin ? 0ll : 1ll);
+            } else {
+                f.pc.clear();
+            }
+            CHECK_EQ(f.kv.checkpoint_held(s1), pin == 1 || (how == 0 && s2 == s1));
+            if (!pin) continue;
+            f.pc.unpin_snapshot(s1);
+            CHECK_EQ(f.pc.pinned_n(), 1ll);
+            f.pc.begin_step();
+            if (how == 0) CHECK_EQ(f.pc.reserve_checkpoint(1, 128, hs[7], &s2), RAD_E_FULL);   /* one pin left */
+            else {
+                f.pc.clear();
+                CHECK(f.kv.checkpoint_held(s1));
+            }
+            f.pc.unpin_snapshot(s1);
+            CHECK_EQ(f.pc.pinned_n(), 0ll);
+            f.pc.begin_step();
+            if (how == 0) CHECK_OK(f.pc.reserve_checkpoint(1, 128, hs[7], &s2));
+            else {
+                f.pc.clear();
+                CHECK(!f.kv.checkpoint_held(s1));
+                CHECK(!f.pc.pin_snapshot(s1));   /* no snapshot in the slot now */
+            }
+            CHECK(!f.pc.pin_snapshot(-1));
+            f.pc.unpin_snapshot(s1);   /* nothing pinned: a no-op */
+        }
+    }
+}
+
 /* Eviction after retention also skips it. With one slot, the handed snapshot is the only
  * candidate, so the reservation is refused: that chunk goes without a checkpoint and the restore
  * keeps its state. */

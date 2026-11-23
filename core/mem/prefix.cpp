@@ -1175,6 +1175,26 @@ void PrefixCache::retire_ckpt(std::unordered_map<BlockHash, Ckpt, BlockHashHash>
     ck_by_prefix_.erase(it);
 }
 
+/* tp8 loop P67 (lever RBG): the snapshot a lookup handed out from `slot`, kept past begin_step until unpin_snapshot. Its hand-out
+ * protection (handed()) is what every retirement path checks, so a pin is one more entry handed() sees. */
+bool PrefixCache::pin_snapshot(int32_t slot) {
+    if (slot < 0) return false;
+    for (const auto& kvp : ck_by_prefix_)
+        if (kvp.second.valid && kvp.second.slot == slot) {
+            pinned_.emplace_back(slot, kvp.first);
+            return true;
+        }
+    return false;
+}
+
+void PrefixCache::unpin_snapshot(int32_t slot) {
+    for (size_t k = 0; k < pinned_.size(); ++k)
+        if (pinned_[k].first == slot) {
+            pinned_.erase(pinned_.begin() + (ptrdiff_t)k);
+            return;
+        }
+}
+
 bool PrefixCache::is_tip(const Ckpt& c) const {
     auto s = ck_by_session_.find(c.session);
     if (s == ck_by_session_.end()) return false;

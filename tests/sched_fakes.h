@@ -564,6 +564,21 @@ struct FakePC : IPrefixCache {
     }
     const std::vector<int32_t>& cached_groups() const override { return groups; }
     void set_drafter_floor(int64_t tokens) override { drafter_floor = tokens; }
+    /* tp8 loop P67 (lever RBG): the slots pinned now (one entry a pin) and every pin / unpin; pin_refuse: no snapshot in the slot */
+    std::vector<int32_t> pins;
+    int64_t pin_calls = 0, unpin_calls = 0;
+    bool pin_refuse = false;
+    bool pin_snapshot(int32_t slot) override {
+        ++pin_calls;
+        if (pin_refuse) return false;
+        pins.push_back(slot);
+        return true;
+    }
+    void unpin_snapshot(int32_t slot) override {
+        ++unpin_calls;
+        for (size_t k = 0; k < pins.size(); ++k)
+            if (pins[k] == slot) { pins.erase(pins.begin() + (ptrdiff_t)k); return; }
+    }
 
     /* What the scheduler published and asked to be evicted, recorded rather than acted on: these
      * tests check that the scheduler publishes before it frees and evicts before it preempts, not
