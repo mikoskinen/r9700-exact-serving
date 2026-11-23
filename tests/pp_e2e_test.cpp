@@ -7811,6 +7811,80 @@ TEST(w42_vlv_form2_budget_gate_on_the_pipeline_keeps_one_process_tokens) {
     }
 }
 
+/* tp8 loop W47 (DECODE round 76): the DRAFTER's lever VLH2 (dspark_conf 10^7 x N2 + 10^5 x (V2 - 300) + 1000 x N1 + V1: VLV form 2's
+ * budget V2 from N2 decoded sequences, V1 from N1, the reference gate below N1) ON THE PIPELINE -- the DSpark fixture at block 3 with the
+ * test source of confidence logits, at one process, 2 lanes W(1,3) and BEST's shape (4 lanes BG 2), for the gate (1), a one-tier VLH
+ * value (2320) and two two-tier values scaled to the fixture's lanes of <= 3 sequences (32002330 = 2.0 from 3 decoded sequences, 3.0
+ * from 2; 32102310 = 2.1 from 3, 1.0 from 2): every request's greedy tokens are the plain one-process run's, the gate acts (cuts > 0),
+ * and at a split value the budget side acts on the lane's own cycles (split_hi > 0). Lever VLH3 (a budget cycle keeps the whole block
+ * under lever DHD's head cut) is NOT exercised here: this fixture's plugin (the llama arch's DSpark) serves no cut query pass -- with
+ * RADIANCE_DRAFT_HEAD_CUT=1 the engine takes the env at bring-up (block = depth) and stops at the first cut pass ('ref_dflash_select
+ * refused op dflash_select at M=1 ...', DECODE round 76, read with this case's first form), and engine_e2e's DFlash2 is not DHD-capable;
+ * only deepseek41 cuts, so VLH3's own read is the card's DHD line ('N budget cycles ran the whole block'). */
+TEST(w47_vlh2_two_tier_values_on_the_pipeline_keep_one_process_tokens) {
+    REQUIRE(worldds().ok);
+    std::vector<Drafted> plain;
+    {
+        Serving one;
+        one.model = worldds().llama_rad;
+        REQUIRE(one.start("", { "--num-speculative-tokens", "0", "--max-num-seqs", "6" }));
+        plain = drafted_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
+                                             "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
+    struct Arm { const char* name; const char* cut; int lanes; bool best; };
+    for (const Arm a : { Arm{ "one process", "", 0, false }, Arm{ "2 lanes, wrap-around", "1,3", 2, false },
+                         Arm{ "BEST's shape 4 lanes BG 2", "1,3", 4, true } }) {
+        for (const int v : { 1, 2320, 32002330, 32102310 }) {
+            const bool split = v >= 1000;
+            std::vector<std::string> env = { "RADIANCE_DEBUG_DRAFT_CONF=1", "RADIANCE_FN4_DSPARK_CONF=" + std::to_string(v) };
+            if (a.lanes > 0) env = cat(env, kSplitEnv);
+            if (a.best) env = cat(env, kBest);
+            std::vector<std::string> ex = { "--num-speculative-tokens", "3" };
+            ex = cat(ex, a.lanes > 0 ? lane_shape(a.lanes) : std::vector<std::string>{ "--max-num-seqs", "6" });
+            Serving s;
+            s.model = worldds().llama_rad;
+            REQUIRE(s.start(a.cut, ex, env));
+            const std::vector<Drafted> got = drafted_set(s.port);
+            const json st = json::parse(get(s.port, "/stats"), nullptr, false);
+            kill(s.lead.child.pid, SIGTERM);
+            CHECK_EQ(s.lead.finish(60), 0);
+            if (a.lanes > 0) CHECK_EQ(s.fol.finish(30), 0);
+            const std::string llog = s.lead.output();
+            REQUIRE_EQ(got.size(), plain.size());
+            int differ = 0;
+            long long drafted = 0, accepted = 0;
+            for (size_t i = 0; i < plain.size(); ++i) {
+                differ += got[i].tok != plain[i].tok;
+                drafted += got[i].drafted;
+                accepted += got[i].accepted;
+            }
+            long long cuts = -1, s_cyc = -1, s_hi = -1;
+            if (st.is_object() && st.contains("draft_conf") && st["draft_conf"].contains("conf")) {
+                const json& c = st["draft_conf"]["conf"];
+                cuts = c.value("cuts", -1LL);
+                s_cyc = c.value("split_cycles", -1LL);
+                s_hi = c.value("split_hi", -1LL);
+            }
+            fprintf(stderr, "    %-26s dspark_conf %d: %d of %zu requests differ from the plain run; %lld drafted, %lld accepted; gate "
+                            "cuts %lld; split cycles %lld, budget side %lld\n",
+                    a.name, v, differ, plain.size(), drafted, accepted, cuts, s_cyc, s_hi);
+            CHECK_EQ(differ, 0);
+            CHECK(drafted > 0);
+            CHECK(cuts > 0);
+            if (split) {
+                CHECK(s_cyc > 0);
+                CHECK(s_hi > 0);
+                CHECK(s_hi <= s_cyc);
+            } else
+                CHECK_EQ(s_cyc, 0LL);
+            if (differ) fprintf(stderr, "    leader:\n%s\n", tail(llog, 30).c_str());
+        }
+    }
+}
+
 /* tp8 loop D53b: CLIENTS THAT GO AWAY MID-REQUEST, through the pipeline. Claude Code drops requests (an interrupt closes the
  * connection): the server cancels at the scheduler while the request's step may be in flight on both nodes, a piece of its
  * prompt lent to another lane, or its blocks about to be reused by a newcomer. Six requests that stay and six that are dropped
