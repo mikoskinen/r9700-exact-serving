@@ -1085,6 +1085,19 @@ private:
     int64_t post_away_n_ = 0;
     /* Drafts verified and accepted, the head's and prompt lookup's (fn4 "accept"). */
     int64_t acc_head_d_ = 0, acc_head_a_ = 0, acc_look_d_ = 0, acc_look_a_ = 0;
+    /* DRAFTER track round 129, probe FRSP (start env RADIANCE_DRAFT_FRS_PROBE=FILE[:M1,M2,M3,M4]; log only, the served
+     * stream unchanged): what lever FRS-L -- the drafter head + walk over each TP rank's top-M rows of ITS OWN vocabulary
+     * shard -- would cost in accepted drafts. FILE = i32 [n_vocab], a token's place in its shard's ranking (INT32_MAX:
+     * unranked; M <= place = outside the kept set). frsp_row (fn4 "frs_probe", each lane adds its own): per committed
+     * decode row with head drafts the rows, drafts, accepted drafts, tokens (1 + accepted); per M: lost = a - j* (j* the
+     * first ACCEPTED draft outside the set: the restricted walk proposes another token there and the accepted run ends;
+     * positions before j* are the same argmax over a subset holding it), out = proposals outside the set among the checked
+     * positions (<= a), alt = rows with no accepted draft outside whose first rejected draft is outside and the verified
+     * token inside (where the restricted walk MIGHT do better: an upper count, not a gain). Chains only (a tree's path:
+     * lost / out, no alt). */
+    std::vector<int32_t> frsp_rank_;
+    int     frsp_nm_ = 0;
+    int32_t frsp_m_[4] = {};
     /* Lever DL (set_lend_view). The lend's state and transition count as the cycle opened
      * (draft_cycle), the cycles since its last transition, and the counters for the fn4 report:
      * cycles planned while lent; decode steps while lent, plain and drafting (a probe reading the

@@ -1196,6 +1196,14 @@ int  engdd_stats(int64_t out[7]);
 /* The scheduler, after every step: drafts verified and accepted, the head's and prompt lookup's apart (GET
  * "accept"; under draft_depth0 2 every head draft is a probe's). */
 void note_draft_accept(int64_t head_drafted, int64_t head_accepted, int64_t lookup_drafted, int64_t lookup_accepted);
+/* DRAFTER track round 129, probe FRSP (scheduler.h frsp_rank_; start env RADIANCE_DRAFT_FRS_PROBE): the thresholds once
+ * (GET "frs_probe" only once registered), then each lane's additions a committed row: [rows, drafted, accepted, tokens,
+ * then per threshold k: lost, out, alt at 4 + 3 k]. Log only. */
+constexpr int kFrspN = 16;
+void frsp_register(const int32_t* m, int n);
+void note_frsp_add(const int64_t v[kFrspN]);
+/* The thresholds and the sums so far; returns their count (-1: not registered). */
+int  frsp_read(int32_t m[4], int64_t v[kFrspN]);
 /* The depth-0 context skip (draft_ctxskip). The engine, at bring-up: whether it set the skip up (draft_ctxskip=1 is
  * refused otherwise; GET "ctxskip" only once registered). */
 void ctxskip_register(bool capable);

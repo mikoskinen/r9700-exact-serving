@@ -1055,6 +1055,20 @@ void Engine::block_shape(int* block, int* steps) {
 
 /* tp8 loop D18: the short block's share of the query passes so far (only while one is served). */
 void Engine::short_block_line(const char* when) const {
+    {   /* DRAFTER track round 129, probe FRSP (sched/scheduler.h frsp_rank_): the lanes' sums */
+        int32_t m[4];
+        int64_t v[fn4::kFrspN];
+        if (const int nm = fn4::frsp_read(m, v); nm > 0) {
+            std::string t;
+            for (int k = 0; k < nm; ++k)
+                t += fmt("%sM %d: %lld lost (%.3f %% of tokens), %lld proposals outside, %lld alt", k ? "; " : "", (int)m[k],
+                         (long long)v[4 + 3 * k], v[3] ? 100.0 * (double)v[4 + 3 * k] / (double)v[3] : 0.0,
+                         (long long)v[5 + 3 * k], (long long)v[6 + 3 * k]);
+            RAD_INFO("speculation%s: probe FRSP: %lld drafted rows, %lld drafts, %lld accepted, %lld tokens; %s -- "
+                     "RADIANCE_DRAFT_FRS_PROBE", when, (long long)v[0], (long long)v[1], (long long)v[2], (long long)v[3],
+                     t.c_str());
+        }
+    }
     if (head_cut_)   /* DRAFTER track round 11, lever DHD */
         RAD_INFO("speculation%s: lever DHD: %lld query passes at '%s''s own block ran its head on the first D rows of each "
                  "block (%lld head rows left out in all), %lld budget cycles ran the whole block (lever VLH3) -- "
