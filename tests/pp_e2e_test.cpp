@@ -2045,6 +2045,106 @@ TEST(p76_wait_steal_256_out_of_a_prefill_hold_serves_one_process_tokens) {
     fprintf(stderr, "    WSH takes out of a hold over the two arms: %lld\n", held_all);
 }
 
+/* tp8 loop P77 (PREFILL round 77, on DECODE's H1 host family with STATE AT A CUT): Claude Code-shaped FOLLOW-UP TURNS under load with
+ * every new admission lever on -- RBG + RBH (RADIANCE_PP_BG_RESTORE=2: a restore lent to a BG lane, held for one when none takes it),
+ * LBG 2, SNH (RADIANCE_PP_SNAP_HEAD=1) and WST + WSH (RADIANCE_PP_WAIT_STEAL=258) -- at BEST's lane shape (4 lanes, BG lanes 2,
+ * follower segments, READY_FIRST) on the wrap-around cut W(1,3), the tiny llama under RADIANCE_LLAMA_TEST_SWA=24 (odd layers on a
+ * 24-token window: the prefix cache takes window snapshots at every 64-row chunk end and a hit restores them on BOTH nodes), 64-token
+ * steps. Load: a 300-token head primed alone, then two decoders (64 tokens each) and, while they decode,
+ * follow-up turns on the primed head (+40 / +100 / +12 rows: hits restoring its snapshots, one rest of two chunks) right behind
+ * four short newcomers that fill the BG lanes' inboxes (M8), with two more beside them. Claims: every request's tokens = one process's with the prefix cache OFF (a restore lent, held or run home
+ * restores exact); the follower mirrors restores (> 0); the leader names the levers at start and its run-end
+ * lines count RBG / RBH / SNH / WST (how many arise is the load's timing: printed, not required). */
+TEST(p77_follow_up_turns_with_rbg_rbh_snh_wsh_on_a_state_cut_serve_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> swa = { "RADIANCE_LLAMA_TEST_SWA=24" };
+    const std::vector<int32_t> head = prompt_ids(71, 300);
+    auto plus = [&](int seed, int n) {
+        std::vector<int32_t> v = head;
+        for (int32_t x : prompt_ids(seed, n)) v.push_back(x);
+        return v;
+    };
+    const std::vector<int32_t> f1 = plus(72, 40), f2 = plus(73, 100), f3 = plus(74, 12);
+    auto load = [&](int port) {
+        std::vector<std::vector<int32_t>> out(12);
+        out[0] = complete(port, head, 8);   /* primes the head's snapshots */
+        std::vector<std::future<void>> cl;
+        cl.push_back(std::async(std::launch::async, [&] { out[1] = complete(port, prompt_ids(75, 90), 64); }));
+        cl.push_back(std::async(std::launch::async, [&] { out[2] = complete(port, prompt_ids(76, 70), 64); }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        /* newcomers that fill the BG lanes' inboxes (M8 lends each whole), then the follow-up turns right behind them */
+        for (int k = 0; k < 4; ++k)
+            cl.push_back(std::async(std::launch::async, [&, k] { out[(size_t)(8 + k)] = complete(port, prompt_ids(79 + k, 48 + 2 * k), 8); }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        cl.push_back(std::async(std::launch::async, [&] { out[3] = complete(port, f1, 12); }));
+        cl.push_back(std::async(std::launch::async, [&] { out[4] = complete(port, prompt_ids(77, 50), 10); }));
+        cl.push_back(std::async(std::launch::async, [&] { out[5] = complete(port, f2, 12); }));
+        cl.push_back(std::async(std::launch::async, [&] { out[6] = complete(port, prompt_ids(78, 56), 10); }));
+        cl.push_back(std::async(std::launch::async, [&] { out[7] = complete(port, f3, 12); }));
+        for (auto& f : cl) f.get();
+        return out;
+    };
+    const std::vector<std::string> ext = { "--max-num-seqs", "12", "--max-num-batched-tokens", "64", "--max-model-len", "1024",
+                                           "--checkpoint-interval", "64" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", cat(ext, { "--no-prefix-cache" }), swa));
+        ref = load(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    struct Arm { const char* name; std::vector<std::string> env; };
+    const std::vector<std::string> base_env = { "RADIANCE_LLAMA_TEST_SWA=24", "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_SEG_LAYERS=1",
+                                                "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_SEG_AHEAD=0",
+                                                "RADIANCE_PP_BG_LANE=2" };
+    for (const Arm& a : { Arm{ "levers off", {} },
+                          Arm{ "RBG 2 + LBG 2 + SNH 1 + WSH 258", { "RADIANCE_PP_BG_RESTORE=2", "RADIANCE_PP_LONG_BG=2", "RADIANCE_PP_SNAP_HEAD=1",
+                                                                     "RADIANCE_PP_WAIT_STEAL=258" } },
+                          Arm{ "RBG 1 + LBG 2", { "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_LONG_BG=2" } } }) {
+        Serving sv;
+        REQUIRE(sv.start("1,3", cat(ext, { "--pp-lanes", "4" }), cat(base_env, a.env)));
+        const std::vector<std::vector<int32_t>> got = load(sv.port);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long rs = -1, sa = -1, wb = -1;
+        if (const size_t at = flog.find("checkpoint restore(s) and "); at != std::string::npos)
+            if (const size_t ls = flog.rfind("follower: ", at); ls != std::string::npos)
+                std::sscanf(flog.c_str() + ls, "follower: %lld checkpoint restore(s) and %lld save(s) mirrored from the leader's steps, "
+                                               "%lld window", &rs, &sa, &wb);
+        auto part = [&](const char* key) {   /* the last run-end line's part from `key` to its ';' */
+            const size_t at = llog.rfind(key);
+            if (at == std::string::npos) return std::string("(none)");
+            const size_t e = llog.find_first_of(";\n", at + 1);
+            return llog.substr(at, (e == std::string::npos ? llog.size() : e) - at);
+        };
+        const bool kv_equal = flog.find("NOT the owner's bytes") == std::string::npos;
+        fprintf(stderr, "    W(1,3) 4 lanes BG 2, window 24, %s: %d of %zu requests differ from one process (cache off); KV copy %s; the "
+                        "follower mirrored %lld restore(s), %lld save(s); %s | %s | %s | %s\n", a.name, differ, ref.size(),
+                kv_equal ? "byte-equal" : "DIFFERS", rs, sa, part("lever RBG (fn4 pp_bg_restore").c_str(),
+                part("lever RBH (pp_bg_restore 2").c_str(), part("lever SNH (fn4 pp_snap_head").c_str(),
+                part("lever WST (fn4 pp_wait_steal").c_str());
+        if (differ || !kv_equal) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK(kv_equal);
+        CHECK(rs > 0);
+        if (!a.env.empty()) CHECK(llog.find("tp8 loop P67, lever RBG") != std::string::npos);
+        if (a.env.size() > 2) {
+            CHECK(llog.find("2 (tp8 loop P77, lever RBH)") != std::string::npos);
+            CHECK(llog.find("+ 256 (tp8 loop P76, lever WSH)") != std::string::npos);
+            CHECK(llog.find("held now 0") != std::string::npos || llog.find("lever RBH (pp_bg_restore 2") == std::string::npos);
+        }
+    }
+}
+
 /* tp8 loop P70 (lever SNH, fn4 pp_snap_head = core switch 123, RADIANCE_PP_SNAP_HEAD=1 its start value; PREFILL round 76): follow-up turns
  * -- three clients, each turn's prompt = its last prompt + that reply + 16 new ids (the Claude Code shape: every turn a prefix hit) --
  * with the switch ON at BEST's lane shape (4 lanes, BG lanes 2, levers RBG + LBG 2, READY_FIRST) at the wrap-around cut W(1,3) with
