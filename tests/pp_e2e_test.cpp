@@ -7702,6 +7702,32 @@ TEST(w41_prd_on_the_f84_form_split_bed_serves_the_unpreempted_tokens) {
         CHECK(pair.kchecks > 0);
         CHECK_EQ(pair.kdiff, 0LL);
         if (f.ds) CHECK(pair.rsteps > 0 && pair.rtok > 2 * pair.rsteps);
+        if (f.ds) {
+            /* tp8 loop D80 (DECODE round 74): the same pair, pool and load with RADIANCE_PP_POST_AHEAD=1 + ISSUE_AHEAD=1 (the KV-copy check
+             * every 4 trunk steps: a check due every step leaves D80 nothing to take) -- a drafted lane's next step issued after its
+             * commit must refuse a replaying row (its tokens are the stash's) and a lane whose request was preempted (it no longer
+             * runs), and serve the reference's tokens with heads issued in the drafter wait */
+            const std::vector<std::string> denv = cat(cat(cat(kSplitEnv, kBest), cat(kFs, kPrd)),
+                                                      { "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=4", "RADIANCE_SCHED_PREEMPT_LOG=1",
+                                                        "RADIANCE_PP_ISSUE_AHEAD=1", "RADIANCE_PP_POST_AHEAD=1" });
+            const Run d80 = run(model, "1,3", pex, denv, m2);
+            REQUIRE(d80.ok);
+            prd_line("the pair at BEST's shape + PRD + D80", d80);
+            long long n_post = -1;
+            const char* key = " lane steps' heads issued in their lane's drafter wait after the commit";
+            if (const size_t at = d80.llog.rfind(key); at != std::string::npos)
+                if (const size_t b = d80.llog.rfind("two-node pipeline: ", at); b != std::string::npos)
+                    n_post = std::atoll(d80.llog.c_str() + b + 19);
+            fprintf(stderr, "      D80: %lld heads issued in the drafter wait\n", n_post);
+            CHECK(d80.pre > 0);
+            CHECK_EQ(cmp("the pair preempted + PRD + D80 vs one process unpreempted", ref.tok, d80.tok), 0);
+            CHECK(d80.kept > 0);
+            CHECK_EQ(d80.done, d80.kept - d80.again);
+            CHECK_EQ(d80.cdiff, 0LL);
+            CHECK(d80.kchecks > 0);
+            CHECK_EQ(d80.kdiff, 0LL);
+            CHECK(n_post > 0);
+        }
     }
 }
 
