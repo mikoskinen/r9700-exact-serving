@@ -172,7 +172,7 @@ static void mix_perf_case(const Plugin& pl) {
     for (auto& x : base) x = (float)(gauss() * 0.5);
     for (auto& x : scale) x = (float)(gauss() * 0.1 + 0.5);
     void *dfn = up(fn), *dbase = up(base), *dscale = up(scale);
-    std::string line, xl[6];
+    std::string line, xl[7];
     for (int64_t M : { 1, 8, 16, 24, 32, 40, 48, 56, 64 }) {
         std::vector<uint16_t> h((size_t)(M * W));
         for (int64_t r = 0; r < M; ++r) {
@@ -206,7 +206,7 @@ static void mix_perf_case(const Plugin& pl) {
         auto stats = (int (*)(long long*, int))dlsym(pl.h, "rad_mx_stats");
         if (M > 8 && sw && stats) {
             void* scr1 = dalloc(bs + 4096);
-            for (int H = 1; H <= 5; ++H) {
+            for (int H = 1; H <= 6; ++H) {   /* 6 = lever MXS (DRAFTER round 130): the served split, activations staged in LDS */
                 if (sw("ds41_mix_wv", 100 * H) != 1) { ok(fmt("mix_perf ds41_mix_wv %d taken", 100 * H).c_str(), false, "refused"); continue; }
                 st_memset(pre1, 0xA5, bp);
                 st_memset(post1, 0xA5, bp);
@@ -233,7 +233,7 @@ static void mix_perf_case(const Plugin& pl) {
         dfn = up(fn); dbase = up(base); dscale = up(scale);
     }
     std::printf("MIXPERF %s us a call by M (%s)\n", line.c_str(), g_cold > 0 ? "cold" : "warm");
-    for (int H = 1; H <= 5; ++H)
+    for (int H = 1; H <= 6; ++H)
         if (!xl[H].empty())
             std::printf("MIXPERF-X8-%d %s us a call by M (%s; ds41_mix_wv %d)\n", H, xl[H].c_str(), g_cold > 0 ? "cold" : "warm", 100 * H);
     dfree_all();
