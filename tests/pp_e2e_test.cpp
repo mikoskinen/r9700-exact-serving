@@ -12364,3 +12364,74 @@ TEST(h1b_conv_windows_at_a_cut_restore_on_both_nodes_and_serve_one_process_token
         CHECK(sa > 0);
     }
 }
+
+/* tp8 loop H1 part 2 + lever TI AT A CUT (loop FINDINGS F27's class): RADIANCE_LLAMA_TEST_NGRAM=0,2 in lever G's geometry (engine_e2e
+ * lever_g_a_turn_resumed_at_a_fine_tail's, scaled the same: --checkpoint-interval 512, --prefill-span 2, --max-num-batched-tokens 1088,
+ * RADIANCE_SCHED_TAIL_GRID=256) with RADIANCE_SCHED_TAIL_INNER=1: a prompt's tail snapshot lies INSIDE its last chunk (lever G's fine
+ * tail), so the CONV window saved there is patched from the step's token ids (rad_ckpt_conv_src) -- on the leader in save_checkpoints,
+ * on the follower in pp_ck_apply from its own ids. A conversation (2,000 tokens, + 500, + 700, the last again): each later request
+ * resumes at the previous prompt's fine tail (cache_n = 1792 / 2304 / 3072) and returns, token and probability, a cold run's of the
+ * same prompt (one process, no prefix cache), at W(1,3) and W(2,4) two lanes and in one process with the cache. */
+TEST(h1b_ti_conv_patch_at_a_cut_resumes_a_fine_tail_with_one_process_tokens) {
+    REQUIRE(worldng().ok);
+    std::vector<int32_t> a = prompt_ids(91, 2000), bb = a, c;
+    for (int32_t t : prompt_ids(92, 500)) bb.push_back(t);
+    c = bb;
+    for (int32_t t : prompt_ids(93, 700)) c.push_back(t);
+    const std::vector<std::string> env = { "RADIANCE_LLAMA_TEST_NGRAM=0,2", "RADIANCE_SCHED_TAIL_GRID=256", "RADIANCE_SCHED_TAIL_INNER=1" };
+    const std::vector<std::string> geo = { "--checkpoint-interval", "512", "--prefill-span", "2", "--max-num-batched-tokens", "1088",
+                                           "--max-model-len", "4096", "--max-num-seqs", "4" };
+    auto post = [](int port, const std::vector<int32_t>& p, int n) {
+        const json b = { { "prompt", p }, { "n_predict", n }, { "temperature", 0.0 }, { "ignore_eos", true }, { "return_tokens", true },
+                         { "n_probs", 3 } };
+        Call call;
+        std::string body;
+        return call.send(port, "/completion", b.dump()) && call.read(&body) == 200 ? json::parse(body, nullptr, false) : json();
+    };
+    auto key = [](const json& j) {   /* tokens + a hash of every probability */
+        std::vector<int32_t> o = j.is_object() && j.contains("tokens") ? j["tokens"].get<std::vector<int32_t>>() : std::vector<int32_t>{};
+        if (!o.empty()) o.push_back((int32_t)std::hash<std::string>{}(j.value("completion_probabilities", json::array()).dump()));
+        return o;
+    };
+    auto cache_n = [](const json& j) { return j.is_object() ? j.value(json::json_pointer("/timings/cache_n"), (long long)-1) : -2LL; };
+    std::vector<std::vector<int32_t>> cold;
+    {
+        Serving sv;
+        sv.model = worldng().llama_rad;
+        REQUIRE(sv.start("", cat(geo, { "--no-prefix-cache" }), env));
+        for (const std::vector<int32_t>* p : { &a, &bb, &c }) cold.push_back(key(post(sv.port, *p, 12)));
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+    }
+    for (const char* cut : { "", "1,3", "2,4" }) {
+        Serving sv;
+        sv.model = worldng().llama_rad;
+        REQUIRE(sv.start(cut, *cut ? cat(geo, { "--pp-lanes", "2" }) : geo, env));
+        const json ra = post(sv.port, a, 12), rb = post(sv.port, bb, 12), rc = post(sv.port, c, 12), r2 = post(sv.port, c, 12);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        if (*cut) CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string llog = sv.lead.output(), flog = *cut ? sv.fol.output() : "";
+        const bool same = key(ra) == cold[0] && key(rb) == cold[1] && key(rc) == cold[2] && key(r2) == cold[2];
+        long long rs = -1, sa = -1, wb = -1;
+        if (const size_t at = flog.find("checkpoint restore(s) and "); at != std::string::npos) {
+            const size_t ls = flog.rfind("follower: ", at);
+            if (ls != std::string::npos)
+                std::sscanf(flog.c_str() + ls, "follower: %lld checkpoint restore(s) and %lld save(s) mirrored from the leader's "
+                                               "steps, %lld window", &rs, &sa, &wb);
+        }
+        const bool ti_on = llog.find("lever TI (fn4 sched_tail_inner, RADIANCE_SCHED_TAIL_INNER) available") != std::string::npos;
+        fprintf(stderr, "    H1b TI %s%s: cached %lld / %lld / %lld / %lld (want <= 0 / 1792 / 2304 / 3072), %s a cold run's (tokens + "
+                        "probabilities); lever TI line %s; the follower mirrored %lld restore(s), %lld save(s)\n", *cut ? "W(" : "one process",
+                *cut ? (std::string(cut) + ") 2 lanes").c_str() : "", cache_n(ra), cache_n(rb), cache_n(rc), cache_n(r2),
+                same ? "equal to" : "NOT equal to", ti_on ? "present" : "ABSENT", rs, sa);
+        if (!same) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 20).c_str(), tail(flog, 20).c_str());
+        CHECK(same);
+        CHECK(cache_n(ra) <= 0);
+        CHECK_EQ(cache_n(rb), 1792LL);
+        CHECK_EQ(cache_n(rc), 2304LL);
+        CHECK_EQ(cache_n(r2), 3072LL);
+        CHECK(ti_on);
+        if (*cut) { CHECK(rs > 0); CHECK(sa > 0); }
+    }
+}
