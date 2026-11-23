@@ -6190,6 +6190,36 @@ TEST(the_low_hold_runs_the_maximum_head_depth_under_its_rows_where_the_yield_wou
     low.set_dcap_n(264);
     CHECK_EQ(low.dcap_n(), 264);
     CHECK(!low.dcap_hold());
+    CHECK(!low.dcap_low_max());
+    /* The max form (+ 400): under its rows D is the drafter's maximum even over a stop-1 sequence alone (the window stays its
+     * stop under the adaptive cap; a confidence gate that replaces the stop sees all 5 proposals); 508 = 8 + the max form,
+     * 564 = 164 + it; from N rows as v says. */
+    DraftController mx = a;
+    mx.set_dcap_n(408);
+    CHECK(mx.dcap_low());
+    CHECK(mx.dcap_low_max());
+    CHECK(!mx.dcap_hold());
+    CHECK_EQ(mx.dcap_n(), 408);
+    CHECK_EQ(mx.plan_step(lone, 1, 1), 5);
+    CHECK_EQ(mx.step_window(), 1);
+    CHECK_EQ(mx.window_for(u[8]), 1);
+    for (int t = 0; t < 5; ++t) CHECK_EQ(mx.plan_step(uf, 2, 2), 5);
+    CHECK_EQ(mx.lo_held(), (int64_t)6);
+    CHECK_EQ(mx.lo_cut(), (int64_t)0);
+    CHECK_EQ(mx.lo_at(5), (int64_t)6);
+    mx.set_dcap(3);
+    mx.set_dcap_n(508);
+    CHECK(mx.dcap_hold());
+    CHECK(mx.dcap_low_max());
+    CHECK_EQ(mx.dcap_n(), 508);
+    CHECK_EQ(mx.plan_step(uf, 8, 8), 3);   /* from 8 rows: the cap's hold */
+    CHECK_EQ(mx.plan_step(lone, 1, 1), 5);
+    mx.set_dcap_n(564);
+    CHECK_EQ(mx.dcap_n(), 564);
+    mx.set_dcap_n(308);
+    CHECK(!mx.dcap_low_max());
+    CHECK_EQ(mx.dcap_n(), 308);
+    CHECK_EQ(mx.plan_step(lone, 1, 1), 1);   /* back to the deepest stop */
 }
 
 /* DCA, a drafting depth's cost key by age (draft_cost_age; lq141 c16w): eight sequences (0.8 a position) at 8 rows under

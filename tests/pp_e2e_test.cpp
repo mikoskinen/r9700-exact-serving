@@ -8664,7 +8664,8 @@ TEST(d82_head_cut_asked_of_the_plugin_refused_or_served_keeps_one_process_tokens
  *         1 where they share one scheduler (one process: drafted strictly between cap1's and dlh's); on the lanes they are 1-2
  *         a lane, under 3 rows, so both = dlh's form there (drafted above cap1's; the count moves a few with which sequences
  *         share a step, 285 / 288);
- * and fn4 refuses draft_dcap_n 200 / 265 / 365 (the reason names lever DLH). */
+ *   max   draft_dcap 1, draft_dcap_n 464: the max form (+ 400) -- the head depth the drafter's maximum (3) under 64 rows, held > 0;
+ * and fn4 refuses draft_dcap_n 200 / 265 / 365 / 465 / 565 (the reason names lever DLH). */
 TEST(d89_low_hold_runs_the_maximum_head_depth_under_its_rows_and_keeps_one_process_tokens) {
     REQUIRE(worldds().ok);
     std::vector<Drafted> plain;
@@ -8682,7 +8683,7 @@ TEST(d89_low_hold_runs_the_maximum_head_depth_under_its_rows_and_keeps_one_proce
     const Arm arms[] = { Arm{ "one process", "", 0, false }, Arm{ "2 lanes, wrap-around W(1,3)", "1,3", 2, false },
                          Arm{ "3 lanes W(0,2)", "0,2", 3, false }, Arm{ "BEST's shape 4 lanes BG 2", "1,3", 4, true } };
     struct Form { const char* name; int dcap_n; };
-    const Form forms[] = { Form{ "cap1", 1 }, Form{ "dlh", 264 }, Form{ "both", 303 } };
+    const Form forms[] = { Form{ "cap1", 1 }, Form{ "dlh", 264 }, Form{ "both", 303 }, Form{ "max", 464 } };
     const char* kLine = "draft depth under ";
     for (const Arm& a : arms) {
         long long cap1_drafted = -1, dlh_drafted = -1;
@@ -8698,7 +8699,7 @@ TEST(d89_low_hold_runs_the_maximum_head_depth_under_its_rows_and_keeps_one_proce
             std::string out;
             int st;
             if (std::string(f.name) == "dlh") {   /* the refusals first: the values around the new range */
-                for (int bad : { 200, 265, 365 }) {
+                for (int bad : { 200, 265, 365, 465, 565 }) {
                     Call c;
                     st = c.send(s.port, "/admin/fn4", json{ { "draft_dcap_n", bad } }.dump()) ? c.read(&out) : -1;
                     CHECK(st == 400);
@@ -8745,7 +8746,7 @@ TEST(d89_low_hold_runs_the_maximum_head_depth_under_its_rows_and_keeps_one_proce
                 cap1_drafted = drafted;
                 CHECK(line.empty());   /* under 1 row: no cycle */
             } else if (a.lanes > 0) {   /* the run line is the pipeline's (lanes_note) */
-                CHECK(line.find("lever DLH on") != std::string::npos);
+                CHECK(line.find(fn == "max" ? "lever DLH on (+ 400)" : "lever DLH on:") != std::string::npos);
                 CHECK(held > 0);
                 CHECK_EQ(cut, 0LL);
                 CHECK(held <= cyc);

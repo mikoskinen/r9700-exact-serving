@@ -399,7 +399,8 @@
  *                   forced.
  *   draft_dcap_n    scheduler (SPB; 75 here, 74 on ds41-etp-spb): the decode rows from which draft_dcap holds, 1 .. 64; starts 8.
  *                   101 .. 164 (tp8 loop D20): from n - 100 rows the depth is HELD at draft_dcap. Each + 200 (201 .. 264 / 301 ..
- *                   364; tp8 loop D89, lever DLH): also UNDER those rows the head depth is held at the deepest stop of the
+ *                   364; tp8 loop D89, lever DLH; + 400 = 401 .. 464 / 501 .. 564: held at the drafter's maximum instead, the
+ *                   max form): also UNDER those rows the head depth is held at the deepest stop of the
  *                   cycle's drafting sequences (at most the drafter's maximum) -- no yield choice there, each sequence still
  *                   drafts min(D, its own stop); refused without a drafter that runs
  *                   the adaptive window. Exact: it moves only which depth a step verifies. The pipeline's run line 'draft depth
