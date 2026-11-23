@@ -209,6 +209,13 @@ struct SchedReq {
         int32_t rows_min = 0, rows_max = 0;
         int64_t rows_sum = 0;
         int64_t t0_us = 0;
+        /* tp8 loop P65: the wait at the scheduler split -- the first plan of the lane it waits in after its arrival (mono us; 0: none
+         * yet), the plans of that lane it waited through (the admitting one counted), the first plan of ANY decode lane after its
+         * arrival and that lane (LaneSet::wait_scan_locked), the BG lanes idle at its arrival (-1: no BG lanes), and the decode lane
+         * lever WST took it from (-1: none) */
+        int64_t adm_home_us = 0, adm_any_us = 0;
+        int32_t adm_plans = 0;
+        int16_t adm_any_lane = -1, bg_idle_arr = -1, wst_from = -1;
     } lst;
     /* tp8 dev D11 (RADIANCE_PP_BG_HOLD_MS): when this newcomer was first held out of its home's MIXED step for the BG lanes'
      * room (mono us; 0: not held). Cleared when it is lent to a BG lane or runs at home. */
@@ -1505,7 +1512,8 @@ private:
      * at most N ms from its arrival (pub_holds). 0 / unset: no hold. */
     int  pub_mode_ = 0;
     int64_t pub_hold_us_ = 0;
-    int64_t pub_hold_n_ = 0;   /* admission walks that held a request (a request counts once a walk) */
+    int64_t pub_hold_n_ = 0;
+    bool    wst_said_ = false;   /* tp8 loop P65: lever WST's first take named once a lane */   /* admission walks that held a request (a request counts once a walk) */
     static constexpr int64_t kPubHoldMin = 256;
     void publish_chunk_done(SchedReq& s);
     /* `walk`: also this admission walk's own admissions (took_: only valid inside the walk) */

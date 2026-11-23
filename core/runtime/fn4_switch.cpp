@@ -51,7 +51,8 @@ const char* const kNames[kSwitches] = { "draft_adaptive", "gg_gemv", "aql_acq", 
                                         "sched_srf", "aql_hdp", "ds41_csplit", "sched_lane_room", "pp_send_ash",
                                         "aql_waitk", "aql_ika", "ds41_rr1", "dspark_mhr", "dspark_hs",
                                         "host_spin", "pp_bg_split", "aql_cik", "host_slack",
-                                        "pp_tband_bound", "sample_narrow", "exl3_x6w", "pp_cold_bg", "sched_pub_inc", "pp_long_bg" };
+                                        "pp_tband_bound", "sample_narrow", "exl3_x6w", "pp_cold_bg", "sched_pub_inc", "pp_long_bg",
+                                        "pp_wait_steal" };
 /* Switches a plugin serves (the rest are the core's own). */
 bool plugin_switch(int i) {
     return i == kGgGemv || i == kDs41Argather || i == kDs41ShexpLane || i == kDs41KvFold || i == kDs41OFold ||
@@ -477,6 +478,19 @@ int env_pp_long_bg() {
     return env;
 }
 
+/* tp8 loop P65 (lever WST): RADIANCE_PP_WAIT_STEAL=D at start, D 0 .. 8 (anything else, or unset, is 0). */
+int env_pp_wait_steal() {
+    static const int env = [] {
+        const char* e = std::getenv("RADIANCE_PP_WAIT_STEAL");
+        if (!e || !*e) return 0;
+        if (e[1] == 0 && e[0] >= '0' && e[0] <= '8') return e[0] - '0';
+        std::fprintf(stderr, "radiance: RADIANCE_PP_WAIT_STEAL=%s is not 0 .. 8 (the decode lanes' live-count bound for taking a waiting "
+                             "request): 0 (tp8 loop P65)\n", e);
+        return 0;
+    }();
+    return env;
+}
+
 /* tp8 loop P61 (lever PCI): RADIANCE_SCHED_PUB_INC=1 at start (anything else, or unset, is 0). */
 int env_sched_pub_inc() {
     static const int env = [] {
@@ -562,6 +576,10 @@ int reported(State& s, int i) {
     if (i == kPpLongBg) {          /* tp8 loop P59b: set, else RADIANCE_PP_LONG_BG (0 = off) */
         const int v = s.val[i].load(std::memory_order_acquire);
         return v >= 0 ? v : env_pp_long_bg();
+    }
+    if (i == kPpWaitSteal) {       /* tp8 loop P65: set, else RADIANCE_PP_WAIT_STEAL (0 = off) */
+        const int v = s.val[i].load(std::memory_order_acquire);
+        return v >= 0 ? v : env_pp_wait_steal();
     }
     if (i == kSchedPubInc) {       /* tp8 loop P61: set, else RADIANCE_SCHED_PUB_INC (0 = off) */
         const int v = s.val[i].load(std::memory_order_acquire);
@@ -716,6 +734,10 @@ int sched_lane_room() {
 int pp_long_bg() {   /* tp8 loop P59b, lever LBG */
     const int v = st().val[kPpLongBg].load(std::memory_order_acquire);
     return v >= 0 ? v : env_pp_long_bg();
+}
+int pp_wait_steal() {   /* tp8 loop P65, lever WST */
+    const int v = st().val[kPpWaitSteal].load(std::memory_order_acquire);
+    return v >= 0 ? v : env_pp_wait_steal();
 }
 int sched_pub_inc() {   /* tp8 loop P61, lever PCI */
     const int v = st().val[kSchedPubInc].load(std::memory_order_acquire);
@@ -1318,7 +1340,7 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                         "ds41_psk_cr, ds41_engdd, sched_noa, stage_short, stage_pick, place_hb, stage_full_min, "
                         "stage_full_pick, mhc_fuse, ix_lds, ix_ni, ds41_arcoded, sched_row_cap, ds41_mix_wv, ds41_gq, ds41_e2, "
                         "sched_cb_hold_ms, sched_cb_hold_k, exl3_x3d, ar_xpush, gg_gemv_m16, place_swap_lent, heat_min_gain_x100, "
-                        "heat_hyst_x100, ds41_rfuse, ds41_mix_fin, route_copy_ov, ds41_wmk, ds41_moe1, sched_tail_grid, draft_dcap, draft_dcap_n, exl3_dng, ds41_f32dec, exl3_xr, sched_tail_inner, stage_lone, draft_cost_age, draft_short_blk, ds41_prefetch, ds41_attn_dec, ds41_sphc, ds41_sphc_attn, ds41_sphc_seg, pp_bg_room, pp_bg_join_ms, ds41_twin, ds41_tsk, draft_head_cut, pp_fol_reserve, pp_lead_seg, pp_seg_set, exl3_x3d_pf, pp_tband, pp_merge, pp_merge_ms, pp_rband, sched_srf, aql_hdp, ds41_csplit, sched_lane_room, pp_send_ash, aql_waitk, aql_ika, ds41_rr1, dspark_mhr, dspark_hs, host_spin, pp_bg_split, aql_cik, host_slack, pp_tband_bound, sample_narrow, exl3_x6w, pp_cold_bg, sched_pub_inc, pp_long_bg, epoch_bump)";
+                        "heat_hyst_x100, ds41_rfuse, ds41_mix_fin, route_copy_ov, ds41_wmk, ds41_moe1, sched_tail_grid, draft_dcap, draft_dcap_n, exl3_dng, ds41_f32dec, exl3_xr, sched_tail_inner, stage_lone, draft_cost_age, draft_short_blk, ds41_prefetch, ds41_attn_dec, ds41_sphc, ds41_sphc_attn, ds41_sphc_seg, pp_bg_room, pp_bg_join_ms, ds41_twin, ds41_tsk, draft_head_cut, pp_fol_reserve, pp_lead_seg, pp_seg_set, exl3_x3d_pf, pp_tband, pp_merge, pp_merge_ms, pp_rband, sched_srf, aql_hdp, ds41_csplit, sched_lane_room, pp_send_ash, aql_waitk, aql_ika, ds41_rr1, dspark_mhr, dspark_hs, host_spin, pp_bg_split, aql_cik, host_slack, pp_tband_bound, sample_narrow, exl3_x6w, pp_cold_bg, sched_pub_inc, pp_long_bg, pp_wait_steal, epoch_bump)";
         return false;
     }
     State& s = st();
@@ -2013,6 +2035,15 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         }
         return true;
     }
+    if (i == kPpWaitSteal) {       /* tp8 loop P65: the leader's scheduler, read at every plan of a decode lane */
+        if (v < 0 || v > 8) {
+            if (err) *err = "pp_wait_steal takes 0 (a waiting request is admitted only by the lane it was routed to, as before) or D = 1 .. 8 "
+                            "(a decode lane's plan also takes fresh waiting requests from the other decode lanes while it has a free card "
+                            "and the lanes' live counts stay within D; lever WST, tp8 loop P65)";
+            return false;
+        }
+        return true;
+    }
     if (i == kPpLongBg) {          /* tp8 loop P59b: the leader's scheduler, read at every plan of a decode lane */
         if (v < 0 || v > 8) {
             if (err) *err = "pp_long_bg takes 0 (a long prompt's chunks beside its lane's decode rows run there, as before) or N = 1 .. 8 "
@@ -2317,7 +2348,7 @@ bool apply_pending(int step, int* sched) {
             continue;
         }
         if (reported(s, i) == v) {
-            if (i == kAqlAcq || i == kAqlHdp || i == kRouteCopyOv || i == kSchedTailGrid || i == kSchedTailInner || i == kSchedSrf || i == kSchedLaneRoom || i == kPpColdBg || i == kSchedPubInc || i == kPpLongBg || i == kPpSendAsh || i == kAqlWaitk || i == kAqlIka || i == kAqlCik || i == kHostSpin || i == kHostSlack || i == kSampleNarrow || i == kSchedBiChunk || i == kSchedInterleave || i == kSchedMixedTok || i == kSchedShortBypass ||
+            if (i == kAqlAcq || i == kAqlHdp || i == kRouteCopyOv || i == kSchedTailGrid || i == kSchedTailInner || i == kSchedSrf || i == kSchedLaneRoom || i == kPpColdBg || i == kSchedPubInc || i == kPpLongBg || i == kPpWaitSteal || i == kPpSendAsh || i == kAqlWaitk || i == kAqlIka || i == kAqlCik || i == kHostSpin || i == kHostSlack || i == kSampleNarrow || i == kSchedBiChunk || i == kSchedInterleave || i == kSchedMixedTok || i == kSchedShortBypass ||
                 i == kSchedBypassTotal || i == kSchedNoa || i == kStageShort || i == kStagePick || i == kPlaceHb ||
                 i == kStageFullMin || i == kStageFullPick || i == kSchedRowCap || i == kSchedCbHoldMs || i == kSchedCbHoldK ||
                 i == kStageLone || i == kDraftShortBlk)

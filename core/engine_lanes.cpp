@@ -270,6 +270,11 @@ int Engine::lanes_init(const std::vector<BatchBuilder::RankIO>& rio) {
                  "decode lanes), and takes a lent piece only while its inbox holds fewer than %lld", (long long)lm, (long long)lm,
                  (long long)LaneSet::lane_rows(cfg_.max_seqs / std::max(1, n_lanes_ - lanes_.bg_n()), lm, cfg_.max_seqs),
                  (long long)cfg_.max_seqs, n_lanes_ - lanes_.bg_n(), (long long)lm);
+    if (const int d = fn4::pp_wait_steal(); d > 0)   /* tp8 loop P65 */
+        RAD_INFO("two-node pipeline: RADIANCE_PP_WAIT_STEAL=%d (tp8 loop P65, lever WST) -- a decode lane's plan first takes fresh waiting "
+                 "requests (no plan of their lane since their arrival) from the other decode lanes' queues while it has a free card for "
+                 "each and the two lanes' live counts stay within %d, and admits them itself (fn4 pp_wait_steal; 0 = only the lane a "
+                 "request was routed to admits it)", d, d);
     if (lanes_.bg_lane() >= 0)
         RAD_INFO("two-node pipeline: a lent piece's commit opens its home request's drafter range as the home's own chunk would, so "
                  "a newcomer the BG lane ran whole drafts from its second token on (tp8 loop F22)");
@@ -926,6 +931,10 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
                            "in flight)", fn4::pp_long_bg(), (long long)c.long_bg, (long long)c.long_bg_rows, (long long)c.long_held,
                            (long long)c.long_home).c_str()
                      : "");
+    if (fn4::pp_wait_steal() > 0 || c.wst || c.wst_bound || c.wst_card)   /* tp8 loop P65 */
+        RAD_INFO("two-node pipeline: lever WST (fn4 pp_wait_steal %d now, tp8 loop P65): %lld waiting requests a decode lane's plan took "
+                 "from another decode lane's queue; takes refused: %lld for the lanes' live-count bound, %lld for want of a free card",
+                 fn4::pp_wait_steal(), (long long)c.wst, (long long)c.wst_bound, (long long)c.wst_card);
 }
 
 int Engine::step_loop_lanes() {

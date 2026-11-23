@@ -920,6 +920,11 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.cbh_free = false;
     s.first_tok_us = 0;
     s.lst = SchedReq::LaneStats{};   /* tp8 prefill P0 */
+    if (lanes_ && n_lanes_ > 1 && lanes_->bg_lane() >= 0) {   /* tp8 loop P65: the BG lanes idle at its arrival (the lock is held) */
+        int16_t idle = 0;
+        for (int l = lanes_->bg_lane(); l < lanes_->n(); ++l) idle += lanes_->bg_idle_locked(l) ? 1 : 0;
+        s.lst.bg_idle_arr = idle;
+    }
     s.preempted_us = 0;
     /* A recycled slot keeps its struct, and the prefill figure is computed from admitted_us
      * whenever it is non-zero: left standing, it would date this request's first token to the
@@ -3558,6 +3563,15 @@ const RadBatch* Scheduler::step() {
     /* tp8 S5: a pipeline lane's sequences with pieces in other lanes (lanes.cpp); nothing on one lane */
     struct LaneEnd { Scheduler* s; ~LaneEnd() { if (s) s->lane_plan_end(); } } lane_end{ lanes_ ? this : nullptr };
     if (lanes_) lane_plan_begin();
+    /* tp8 loop P65: the wait at the scheduler's stamps and lever WST (fn4 pp_wait_steal) -- a decode lane's plan only */
+    if (lanes_ && n_lanes_ > 1 && !lanes_->is_bg(lane_)) {
+        const int wst = fn4::pp_wait_steal();
+        if (lanes_->wait_scan_locked(lane_, wst) > 0 && !wst_said_) {
+            wst_said_ = true;
+            RAD_INFO("lanes: lane %d's plan took a waiting request from another decode lane's queue (lever WST, fn4 pp_wait_steal %d, "
+                     "tp8 loop P65): the first time this run", lane_, wst);
+        }
+    }
 
     /* tp8 loop D56: a POSTed fn4 sched_lane_room names itself once a change, with the preemptions so far (every lane's), so an
      * in-process A/B reads each arm's count from the log (lane 0 / one process only; nothing while the start value stands) */

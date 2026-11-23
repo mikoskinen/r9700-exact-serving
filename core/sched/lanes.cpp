@@ -122,6 +122,77 @@ int64_t LaneSet::lane_rows_env() {   /* tp8 loop D47b */
     return end && !*end && n >= 1 && n <= 256 ? (int64_t)n : 0;
 }
 
+/* tp8 loop P65 (lanes.h wait_scan_locked): the wait at the scheduler's stamps, then lever WST. */
+int LaneSet::wait_scan_locked(int lane, int d) {
+    const int nd = decode_n();
+    if (lanes_.size() <= 1 || lane < 0 || lane >= nd || merged_to() >= 0) return 0;
+    Scheduler& me = *lanes_[(size_t)lane];
+    const int64_t now = std::max<int64_t>(mono_us(), 1);
+    auto at = [](Scheduler& s, int32_t slot) -> SchedReq* {
+        return slot >= 0 && (size_t)slot < s.reqs_.size() ? s.reqs_[(size_t)slot].get() : nullptr;
+    };
+    for (int l = 0; l < nd; ++l) {
+        Scheduler& L = *lanes_[(size_t)l];
+        for (int32_t slot : L.waiting_) {
+            SchedReq* q = at(L, slot);
+            if (!q || !q->req || q->admitted_us) continue;
+            if (!q->lst.adm_any_us) {
+                q->lst.adm_any_us = now;
+                q->lst.adm_any_lane = (int16_t)lane;
+            }
+            if (l == lane) {
+                if (!q->lst.adm_home_us) q->lst.adm_home_us = now;
+                ++q->lst.adm_plans;
+            }
+        }
+    }
+    if (d <= 0) return 0;
+    /* the cards this lane can still give: its free cards less its own waiting requests that hold none */
+    int64_t free = (int64_t)me.free_cards_.size();
+    for (int32_t slot : me.waiting_)
+        if (const SchedReq* q = at(me, slot); q && q->req && q->card < 0) --free;
+    auto live = [](const Scheduler& s) { return (int64_t)(s.running_.size() + s.waiting_.size()); };
+    int moved = 0;
+    std::vector<int32_t> cand;
+    for (int l = 0; l < nd; ++l) {
+        if (l == lane) continue;
+        Scheduler& A = *lanes_[(size_t)l];
+        cand.clear();
+        for (int32_t slot : A.waiting_) {
+            const SchedReq* q = at(A, slot);
+            if (!q || !q->req) continue;
+            const Request& r = *q->req;
+            /* FRESH: no plan of its lane since its arrival (nothing looked up, reserved, held or asked for it), never admitted, a
+             * plain prompt (no embedding, media or scored rows), no card, nothing of it anywhere else */
+            if (q->admitted_us || q->lst.adm_plans > 0 || r.state != ReqState::Waiting || r.n_computed != 0 || r.embed || r.media ||
+                r.token_scores || q->card >= 0 || q->ckpt_src >= 0 || unmovable_locked(A, *q) >= 0)
+                continue;
+            cand.push_back(slot);
+        }
+        for (int32_t slot : cand) {
+            if (free <= 0) { ++wst_card_; continue; }
+            if (live(me) + 1 - (live(A) - 1) > (int64_t)d) { ++wst_bound_; continue; }
+            SchedReq* q = at(A, slot);
+            const uint64_t id = q->req->id;
+            q->lst.wst_from = (int16_t)l;
+            move_locked(A, slot, me);
+            /* in this lane's queue order from here (its arrival counter), and this plan is the first of its lane it waits through */
+            if (auto it = me.by_id_.find(id); it != me.by_id_.end()) {
+                SchedReq& m = *me.reqs_[(size_t)it->second];
+                Scheduler::queue_erase(me.waiting_, it->second);
+                m.arrival = ++me.arrival_;
+                me.queue_insert(me.waiting_, it->second);
+                m.lst.adm_home_us = now;
+                m.lst.adm_plans = 1;
+            }
+            ++moved;
+            ++wst_n_;
+            --free;
+        }
+    }
+    return moved;
+}
+
 int LaneSet::pick() const {
     if (lanes_.size() <= 1) return 0;
     std::lock_guard<std::mutex> lk(*mu_);
@@ -1485,9 +1556,21 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
                   "chunk(s) left at home (no idle BG lane, nothing in flight)", (int)s.lst.long_bg, (int)s.lst.long_held,
                   (int)s.lst.long_home)
             : std::string();
+    /* tp8 loop P65: the wait at the scheduler split -- the first plan of the lane it waited in after its arrival, the plans of that
+     * lane it waited through (the admitting one counted), the first plan of any decode lane after its arrival (the lane), the BG lanes
+     * idle at its arrival, the lane lever WST took it from */
+    const std::string p65 =
+        s.arrived_us > 0 && s.lst.adm_home_us > 0
+            ? fmt("; tp8 loop P65: its lane's first plan %.1f ms after its arrival, admitted at that lane's plan %d; any decode lane's "
+                  "first plan %.1f ms (lane %d); BG lanes idle at its arrival %d%s",
+                  (double)(s.lst.adm_home_us - s.arrived_us) / 1000.0, (int)s.lst.adm_plans,
+                  s.lst.adm_any_us > 0 ? (double)(s.lst.adm_any_us - s.arrived_us) / 1000.0 : -1.0, (int)s.lst.adm_any_lane,
+                  (int)s.lst.bg_idle_arr,
+                  s.lst.wst_from >= 0 ? fmt("; taken from lane %d's queue (lever WST, fn4 pp_wait_steal)", (int)s.lst.wst_from).c_str() : "")
+            : std::string();
     RAD_INFO("lanes: request %llu's prompt of %lld tokens: %d chunk(s) planned by its lane %d, %d lent to other lanes%s; "
              "%s; first chunk's plan to its first token %.1f ms; at the scheduler %.1f ms before that plan (admitted after %.1f "
-             "ms; -1 = not stamped)%s%s%s", (unsigned long long)s.req->id,
+             "ms; -1 = not stamped)%s%s%s%s", (unsigned long long)s.req->id,
              (long long)s.req->prompt.size(), (int)s.lst.home, lane_, (int)s.lst.lent,
              s.lst.lent_bg ? fmt(" (%d of them to BG lanes: lever CDP, fn4 pp_cold_bg)", (int)s.lst.lent_bg).c_str() : "",
              why.empty() ? "every chunk after a home chunk lent" : why.c_str(),
@@ -1496,7 +1579,7 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
                  ? fmt("; fn4 sched_srf (tp8 loop P44): sat out %d plan(s) of its lane, admission held %d", (int)s.lst.srf_out,
                        (int)s.lst.srf_held).c_str()
                  : "",
-             p59.c_str(), lbg.c_str());
+             p59.c_str(), lbg.c_str(), p65.c_str());
     s.lst.t0_us = 0;
 }
 

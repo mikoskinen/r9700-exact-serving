@@ -688,6 +688,16 @@
  *                   every 2,048 rows on DeepSeek) extends the request's PROMPT chain from its memo instead of hashing from block 0
  *                   (host: 72.7 -> 1.2 ms over a 128k prompt, 4.43 -> 0.04 ms in its last chunk); the same keys (rule A). 1 = PCI
  *                   alone (READY 04:58), 2 = the memo alone, 3 = both.
+ *   pp_wait_steal   scheduler, the two-node LEADER (tp8 loop P65, lever WST; 121 here, after pp_long_bg): D = 1 .. 8 -- a decode
+ *                   lane's plan first takes FRESH waiting requests (never planned, nothing looked up or held) from the other decode
+ *                   lanes' queues while it has a free card for each and the two lanes' live counts (running + waiting) stay within D
+ *                   of each other after the move; it admits them in this plan (M8 then lends a newcomer whole to a BG lane as before)
+ *                   and they are its sequences for life. Why (lq280, read-only): a newcomer's wait at the scheduler is its home
+ *                   decode lane's next plan -- the closed loop lands it on the lane that just lost a request 3-4 ms after that lane
+ *                   planned, so it waits one lane cycle (c16 / c32 p50 44 / 52 ms) while the other decode lane plans p50 ~20 ms
+ *                   earlier at c16. A request's tokens do not depend on its lane (batch invariance across lanes): rule A. 0 =
+ *                   today. Read at every plan of a decode lane; the leader's (not a follower switch, not handed over). Unset: the
+ *                   start's RADIANCE_PP_WAIT_STEAL (0 .. 8).
  *   pp_long_bg      scheduler, the two-node LEADER (tp8 loop P59b, lever LBG; 120 here, after sched_pub_inc): N = 1 .. 8 -- a LONG
  *                   prompt under load: a chunk a decode lane plans beside its decode rows (a MIXED step) whose prompt continues past
  *                   it leaves the step, and its rows from there go as the chunks an idle engine plans with no span (lane_alone_chunk
@@ -961,7 +971,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kRouteCopyOv, kDs41Wmk, kDs41Moe1, kSchedTailGrid, kDraftDcap, kDraftDcapN, kExl3Dng, kDs41F32Dec,
               kExl3Xr, kSchedTailInner, kStageLone, kDraftCostAge, kDraftShortBlk, kDs41Prefetch, kDs41AttnDec, kDs41Sphc,
               kDs41SphcAttn, kDs41SphcSeg, kPpBgRoom, kPpBgJoinMs, kDs41Twin, kDs41Tsk, kDraftHeadCut,
-              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kSwitches };
+              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kPpWaitSteal, kSwitches };
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
  * runs (note_sched). */
 bool sched_switch(int i);
@@ -1148,6 +1158,9 @@ int  pp_cold_bg();
 int  sched_pub_inc();
 /* tp8 loop P59b (pp_long_bg, lever LBG): the switch once set, else RADIANCE_PP_LONG_BG at start (0 = off, N = BG lanes); read at every plan of a decode lane. */
 int  pp_long_bg();
+/* tp8 loop P65 (pp_wait_steal, lever WST): the switch once set, else RADIANCE_PP_WAIT_STEAL at start (0 = off, D = the lanes' live
+ * count bound); read at every plan of a decode lane. */
+int  pp_wait_steal();
 /* Lever TI: the plugin's source of a CONV group's window at a row inside a step (rad_ckpt_conv_src): for rank `rank`, the
  * device address of the step's mapped token ids (one i32 a row, in the batch's row order) and the window's ids `ctx`
  * (conv_width - 1). 1 when a plugin serves it, else 0. */

@@ -366,6 +366,13 @@ public:
      * --prefill-interleave hold (which plans no prompt row on the lane: every LBG walk there stops with it). 0: held only while pieces of
      * it are in flight. After H ms, or on a KV / slab refusal: today's MIXED chunk. */
     int64_t long_hold_ms() const { return long_hold_ms_; }
+    /* tp8 loop P65: a decode lane `lane` starts its plan (Scheduler::step, the lock held): every decode lane's FRESH waiting request
+     * (not admitted yet) notes the first decode plan after its arrival and, in `lane`'s own queue, a plan of its home lane (the wait
+     * at the scheduler split by the lanes line); then lever WST (fn4 pp_wait_steal D > 0): fresh waiting requests of the other decode
+     * lanes that no plan has seen yet move to `lane`'s queue, oldest first, while `lane` has a free card for each beyond its own
+     * waiting requests and the two lanes' live counts (running + waiting) differ by at most D after the move -- this plan admits
+     * them (rule A: a request's tokens do not depend on its lane). Returns the requests moved. Nothing on a BG lane, while merged. */
+    int  wait_scan_locked(int lane, int d);
     void set_long_hold_ms(int64_t ms) { long_hold_ms_ = ms >= 0 && ms <= 60000 ? ms : 5000; }
 
     /* Counters (any thread, under the lock): pieces lent, pieces committed, rows lent. */
@@ -381,6 +388,9 @@ public:
          * BG steps' measured us a row (x 100) */
         int64_t bg_join_yes = 0, bg_join_no = 0, bg_us_row_x100 = 0;
         int64_t long_bg = 0, long_bg_rows = 0, long_held = 0, long_home = 0;   /* tp8 loop P59b (lever LBG) */
+        /* tp8 loop P65 (lever WST, fn4 pp_wait_steal D): waiting requests a decode lane's plan took from another decode lane's queue,
+         * and the takes refused for the lanes' live-count bound / for want of a free card (a fresh request another lane held) */
+        int64_t wst = 0, wst_bound = 0, wst_card = 0;
     };
     Counts counts() const {
         std::lock_guard<std::mutex> lk(*mu_);
@@ -416,6 +426,9 @@ public:
         c.long_bg_rows = long_bg_rows_;
         c.long_held = long_held_;
         c.long_home = long_home_;
+        c.wst = wst_n_;
+        c.wst_bound = wst_bound_;
+        c.wst_card = wst_card_;
         return c;
     }
     void note_lent_locked(int64_t rows, bool tok) { rows_ += rows; if (tok) ++tok_; }
@@ -440,6 +453,7 @@ private:
     bool    split_on_ = true;
     int64_t cold_bg_n_ = 0, cold_bg_rows_ = 0;   /* tp8 loop P58 (lever CDP) */
     int64_t long_bg_n_ = 0, long_bg_rows_ = 0, long_held_ = 0, long_home_ = 0;   /* tp8 loop P59b (lever LBG) */
+    int64_t wst_n_ = 0, wst_bound_ = 0, wst_card_ = 0;   /* tp8 loop P65 (lever WST) */
     int64_t long_hold_ms_ = 5000;           /* RADIANCE_PP_LONG_BG_HOLD_MS (long_hold_ms, tp8 loop P59b) */
     bool    span_on_ = true;                /* RADIANCE_PP_SPAN (span_on) */
     int64_t span_tail_ = 0;                 /* RADIANCE_PP_SPAN_TAIL (span_tail) */
