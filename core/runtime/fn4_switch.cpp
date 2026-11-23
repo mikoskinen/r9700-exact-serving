@@ -1476,8 +1476,12 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kPpFolReserve) {   /* tp8 loop IDEAS #9: the follower's; the leader checks the range */
+        /* tp8 loop R78 (TEST note 20:25 23.11.): -1 = back to the start's value (RADIANCE_PP_FOL_RESERVE on the follower) -- the
+         * table's 'never requested', what GET /admin/fn4 shows before any request, so a kit's undo can POST what it read */
+        if (v == -1) return true;
         if (v < 0 || v > 63) {
-            if (err) *err = "pp_fol_reserve takes 0 (off) or 1 .. 63 (the layer a BG newcomer's body holds its parts from)";
+            if (err) *err = "pp_fol_reserve takes 0 (off) or 1 .. 63 (the layer a BG newcomer's body holds its parts from), or -1 "
+                            "(back to the start's: RADIANCE_PP_FOL_RESERVE on the follower)";
             return false;
         }
         const int64_t m = s.reserve_mask.load(std::memory_order_acquire);
@@ -1495,9 +1499,13 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kPpSegSet) {   /* tp8 loop D33: the follower's; the leader checks the range */
+        /* tp8 loop R78 (TEST note 20:25 23.11.): -1 = back to the start's value (RADIANCE_PP_SEG_SET on the follower, unset 0 = every
+         * declared boundary) -- the table's 'never requested', what GET /admin/fn4 shows before any request: a kit's undo POSTs it */
+        if (v == -1) return true;
         if (v < 0 || v > 511 || (v & 63) > 31) {
             if (err) *err = "pp_seg_set takes n + 64 x s: n 0 .. 31 (the first n of the boundaries taken; 0 = all), s 0 .. 7 (every s-th "
-                            "declared boundary inside W(h, t); 0 = 1)";
+                            "declared boundary inside W(h, t); 0 = 1), or -1 (back to the start's: RADIANCE_PP_SEG_SET on the follower, "
+                            "unset 0)";
             return false;
         }
         const int n = s.segset_n.load(std::memory_order_acquire);

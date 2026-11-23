@@ -474,7 +474,8 @@
  *                   lane's frame arrives or RADIANCE_PP_FOL_RESERVE_MS (default 300) pass, every other frame running meanwhile.
  *                   RADIANCE_PP_FOL_RESERVE=L on the follower starts it at L; the follower takes the leader's request (its own
  *                   check: L a declared segment boundary inside W(h, t), a BG lane there; the leader checks the range only).
- *                   Order only: a pass's later segments go later, never another pass (rule A, as M4's segment gaps).
+ *                   Order only: a pass's later segments go later, never another pass (rule A, as M4's segment gaps). -1 (tp8
+ *                   loop R78) = back to the start's value (the table's 'never requested', GET's value before any request).
  *   pp_lead_seg     engine, the two-node LEADER (tp8 loop D32 = LSP; 94 here, after pp_fol_reserve): form + 16 x stride. Form 0 -- a BG
  *                   lane's step runs its leader head / tail whole (BEST's program beside the declared boundaries); 1 -- M9 as built
  *                   (RADIANCE_PP_LEAD_SEG_AHEAD as its env); 2 -- DECODE FIRST: a decode tail whose X2 landed goes before the BG
@@ -510,6 +511,7 @@
  *                   set). A body reserve's boundary (pp_fol_reserve) splits the pass whatever the set. RADIANCE_PP_SEG_SET=v on the
  *                   follower starts it at v; the follower takes the leader's request (its own check: boundaries declared; the
  *                   leader checks the range only). Order only: where a pass's segments end, never a pass's ops (rule A, M4).
+ *                   -1 (tp8 loop R78) = back to the start's value (the table's 'never requested', GET's value before any request).
  *   exl3_x3d_pf     exl3r4d (A10, ds41-x3d-pf 12.11.; tp8 loop PX1 on the served plugin line ds41-u14-band 4fd50e4; 96 here, after
  *                   pp_seg_set): 0 (today) or 1 -- K = 2's prefill-band (M > 16) map-form GEMM decodes a lane's eight trellis states
  *                   from ONE word pair (decode_frags_x3d, the decode band's X3D-F form): the same f16 weights, each output's WMMA

@@ -6294,7 +6294,9 @@ TEST(follower_segment_set_serves_one_process_tokens) {
                          Arm{ 4, 2, true, "2", nullptr, nullptr, nullptr, nullptr, "1" },
                          Arm{ 3, 1, true, "32", "128", nullptr, nullptr, "0", "1, 2" },
                          Arm{ 4, 2, true, nullptr, "1", "2", nullptr, nullptr, "1, 2" },
-                         Arm{ 4, 2, false, nullptr, nullptr, nullptr, "1", nullptr, nullptr } }) {
+                         Arm{ 4, 2, false, nullptr, nullptr, nullptr, "1", nullptr, nullptr },
+                         /* tp8 loop R78 (TEST note 20:25): -1 = back to the start's value (here RADIANCE_PP_SEG_SET=1, not 0 = all) */
+                         Arm{ 4, 2, true, nullptr, "1", nullptr, "128", "-1", "1, 2" } }) {
         std::vector<std::string> env = kSplitEnv;
         env.push_back(std::string("RADIANCE_PP_BG_LANE=") + std::to_string(a.bg));
         env.push_back("RADIANCE_PP_FOL_ORDER=2");
@@ -6375,7 +6377,18 @@ TEST(follower_segment_set_serves_one_process_tokens) {
         else
             CHECK(flog.find("follower: segment set (tp8 loop D33): ") == std::string::npos);
         if (a.post1) CHECK(flog.find(std::string("follower: pp_seg_set ") + a.post1 + " (tp8 loop D33)") != std::string::npos);
-        if (a.post2) CHECK(flog.find(std::string("follower: pp_seg_set ") + a.post2 + " (tp8 loop D33)") != std::string::npos);
+        if (a.post2 && std::strcmp(a.post2, "-1") != 0)
+            CHECK(flog.find(std::string("follower: pp_seg_set ") + a.post2 + " (tp8 loop D33)") != std::string::npos);
+        if (a.post2 && std::strcmp(a.post2, "-1") == 0) {
+            /* tp8 loop R78: after 128's set {2}, the follower took -1 and its passes split at the start's set again (1 = {1}) */
+            const size_t at128 = flog.find("follower: pp_seg_set 128 (tp8 loop D33): a split pass of W(0,3) now ends its segments at 2 (2 segments)");
+            CHECK(at128 != std::string::npos);
+            const size_t back = at128 == std::string::npos ? std::string::npos
+                                : flog.find("follower: pp_seg_set 1 (tp8 loop D33): a split pass of W(0,3) now ends its segments at 1 (2 segments)", at128);
+            if (back == std::string::npos) fprintf(stderr, "    follower:\n%s\n", tail(flog, 30).c_str());
+            CHECK(back != std::string::npos);
+            CHECK(flog.find("pp_seg_set=-1") != std::string::npos);   /* the follower's fn4 line: the request taken as asked */
+        }
         if (a.post1 && std::strcmp(a.post1, "128") == 0)
             CHECK(flog.find("follower: pp_seg_set 128 (tp8 loop D33): a split pass of W(0,3) now ends its segments at 2 (2 segments)") !=
                   std::string::npos);

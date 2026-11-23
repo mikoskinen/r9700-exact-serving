@@ -3697,9 +3697,13 @@ TEST(pp_fol_reserve_is_the_followers_switch_checked_against_its_boundaries) {
     CHECK(fn4::check("pp_fol_reserve", 25, &err));    /* unregistered: the range only */
     CHECK(!fn4::check("pp_fol_reserve", 64, &err));
     CHECK(err.find("pp_fol_reserve takes 0 (off) or 1 .. 63") != std::string::npos);
+    CHECK(fn4::check("pp_fol_reserve", -1, &err));    /* tp8 loop R78: back to the start's (GET's 'never requested') */
+    CHECK(!fn4::check("pp_fol_reserve", -2, &err));
+    CHECK(err.find("or -1 (back to the start's") != std::string::npos);
     fn4::reserve_register((1ull << 22) | (1ull << 25));
     CHECK(fn4::check("pp_fol_reserve", 25, &err));
     CHECK(fn4::check("pp_fol_reserve", 0, &err));
+    CHECK(fn4::check("pp_fol_reserve", -1, &err));    /* registered: -1 still the start's, taken */
     CHECK(!fn4::check("pp_fol_reserve", 24, &err));
     CHECK(err.find("is not a declared segment boundary inside W(h, t) (declared: 22, 25)") != std::string::npos);
     fn4::reserve_register(0);
@@ -3962,9 +3966,12 @@ TEST(pp_seg_set_is_the_followers_switch_n_and_stride) {
     CHECK(!fn4::check("pp_seg_set", 32, &err));
     CHECK(err.find("pp_seg_set takes n + 64 x s") != std::string::npos);
     CHECK(!fn4::check("pp_seg_set", 512, &err));
-    CHECK(!fn4::check("pp_seg_set", -1, &err));
+    CHECK(fn4::check("pp_seg_set", -1, &err));        /* tp8 loop R78: back to the start's (GET's 'never requested') */
+    CHECK(!fn4::check("pp_seg_set", -2, &err));
+    CHECK(err.find("or -1 (back to the start's") != std::string::npos);
     fn4::segset_register(0);
     CHECK(fn4::check("pp_seg_set", 0, &err));
+    CHECK(fn4::check("pp_seg_set", -1, &err));        /* no boundary declared: -1 = the start's 0, taken */
     CHECK(!fn4::check("pp_seg_set", 15, &err));
     CHECK(err.find("declared no segment boundary (RADIANCE_PP_SEG_LAYERS") != std::string::npos);
     fn4::segset_register(21);
