@@ -412,10 +412,11 @@ int DraftController::plan_step(DraftAdapt* const* seq, int n_seq, int n_rows) {
         step_held_ = 0;
         ++n_dhold_;
     } else if (dlo_ && low) {
-        if (step_d_ != top)
-            RAD_DEBUG("draft window: head depth %d -> %d held at the deepest stop over %d drafting of %d rows (draft_dcap_n %d: under "
-                      "%d rows, lever DLH)", step_d_, top, n_seq, n_rows, dcap_n(), dcap_n_);
-        step_d_ = top;
+        const int hd = dlo_max_ ? M : top;   /* the max form: the drafter's maximum; else the deepest stop */
+        if (step_d_ != hd)
+            RAD_DEBUG("draft window: head depth %d -> %d held at the %s over %d drafting of %d rows (draft_dcap_n %d: under %d rows, "
+                      "lever DLH)", step_d_, hd, dlo_max_ ? "maximum" : "deepest stop", n_seq, n_rows, dcap_n(), dcap_n_);
+        step_d_ = hd;
         step_held_ = 0;
         ++n_lo_held_;
     } else if (step_d_ <= 0) {
