@@ -16297,6 +16297,12 @@ TEST(lanes_a_restore_newcomer_beside_decode_rows_stays_home_and_its_lanes_line_s
     struct Env {
         ~Env() { unsetenv("RADIANCE_PP_BG_LANE"); }
     } env;
+    /* the lanes lines are Info lines: earlier cases leave the level at Error */
+    struct Level {
+        Log was = log_level();
+        Level() { log_set_level(Log::Info); }
+        ~Level() { log_set_level(was); }
+    } level;
     setenv("RADIANCE_PP_BG_LANE", "2", 1);
     Lanes L;
     L.grid = 512;
