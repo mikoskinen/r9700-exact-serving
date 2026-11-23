@@ -99,6 +99,59 @@ inline Ds41IdxRuns ds41_idx_runs(int64_t T, int64_t irows, int64_t live, int wor
     return r;
 }
 
+/* tp8 loop D87 (deepseek41's idx_split switch at v >= 2: the short-step split). A step (or lever BI's decode segment) that
+ * the deal above leaves unsplit -- one run of its T rows (T <= irows), a decode segment's band runs, or a step below
+ * split_min_live -- scores every row on EVERY rank: at a long context that is each rank's whole indexer for rows three of
+ * four ranks could leave to the others. Here it is dealt over the ranks instead: n = ceil(T / R) runs of R = ceil(T /
+ * world) rows (n <= world), rank r the run r (q = 1), the same all_gather joining the parts (rank r's R rows at r R, so
+ * row p R + i lands at p R + i, as the header's split). Exact for the header's reasons: a row's score is its own at the
+ * kernel form its run's height picks, and R stays on the side of kDs41IdxFormRows the unsplit runs' height u.R is on
+ * (else the unsplit deal is kept); index_candidates / index_topk select a row alone. Taken only where `u` is unsplit in
+ * fewer runs than the world (so R = ceil(T / world) <= u.R: the plane, the parts and the run ops hold it as declared),
+ * the world is > 1, n >= 2, T >= min_rows, live >= min_live (> 0) and n <= max_runs (0: no limit). Every rank computes
+ * the same deal from the same T and live, so every rank issues the same collective; the candidate layer and the layers
+ * reading its blocks share a ratio, so they share live and the decision. */
+inline Ds41IdxRuns ds41_idx_short_split(const Ds41IdxRuns& u, int64_t T, int64_t live, int world, int rank,
+                                        int64_t min_live, int64_t min_rows, int64_t max_runs = 0) {
+    if (u.split || u.n < 1 || u.n >= world || world < 2 || min_live < 1 || T < 2 || T < min_rows || live < min_live)
+        return u;
+    const int64_t R = (T + world - 1) / world;
+    const int64_t n = (T + R - 1) / R;
+    if (n < 2 || (max_runs > 0 && n > max_runs) || (R > kDs41IdxFormRows) != (u.R > kDs41IdxFormRows)) return u;
+    Ds41IdxRuns r;
+    r.n = n;
+    r.R = R;
+    r.split = true;
+    r.q = 1;
+    r.p0 = (int64_t)rank < n ? (int64_t)rank : n;
+    r.p1 = r.p0 + 1 < n ? r.p0 + 1 : n;
+    return r;
+}
+
+/* The idx_split switch's value (deepseek41 rad_fn4_*): bit 0 = the balanced deal (lever I1, as 0 / 1 always meant); from
+ * bit 1, D87's short-step split: K = (v >> 1) & 1023 (live >= K x 1024 positions; 0 = off) and M = v >> 11 (at least M
+ * rows; 0 = 2). v 0 / 1 = the switch before D87. */
+struct Ds41IdxSwitch {
+    bool    balance = false;
+    int64_t min_live = 0;   /* 0: D87 off */
+    int64_t min_rows = 2;
+};
+inline Ds41IdxSwitch ds41_idx_switch(int v) {
+    Ds41IdxSwitch s;
+    if (v < 0) return s;
+    s.balance = (v & 1) != 0;
+    s.min_live = (int64_t)((v >> 1) & 1023) * 1024;
+    const int64_t m = (int64_t)(v >> 11);
+    s.min_rows = m > 2 ? m : 2;
+    return s;
+}
+/* The values the switch takes: 0 / 1, and with D87 K in 1 .. 1023 and M in 0 .. 48 (a decode segment's band). */
+inline bool ds41_idx_switch_known(int v) {
+    if (v == 0 || v == 1) return true;
+    if (v < 0 || ((v >> 1) & 1023) == 0) return false;
+    return (v >> 11) <= kDs41IdxFormRows;
+}
+
 /* Lever PSK's skip (deepseek41 step_bi): a run of a cut prefill segment whose rows [seg_r0 + q0, seg_r0 + q0 + qn) all lie
  * before the layer's cut row cut0 is not issued; a run reaching cut0 runs whole. One function, so the issue and the tests
  * (ds41_sp_test, tp8 loop P47) read the same rule. */
