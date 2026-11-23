@@ -11888,3 +11888,124 @@ TEST(h1_window_snapshots_at_a_cut_restore_on_both_nodes_and_serve_one_process_to
         CHECK(flog.find("NOT the owner's bytes") == std::string::npos);
     }
 }
+
+/* tp8 loop H1 x P70 (DECODE round 84, scratch branch ds41-pp-dev-wip-h1pf = ds41-pp-dev-pf c228f145 + H1): lever SNH's head / tail
+ * split on a host family WITH state at a cut -- the tiny llama under RADIANCE_LLAMA_TEST_SWA=24 (odd layers windowed, a RAD_KV_WINDOW
+ * group) and --checkpoint-interval 64, so a follow-up turn's chunk ends at a window snapshot. Three clients, three turns each (each turn =
+ * its last prompt + that reply + 90 new ids: every turn a prefix hit whose rest spans two or more 64-row chunks), against one process
+ * (cache on, the same env): at 4 lanes BG 2 (RBG + LBG 2, READY_FIRST, follower segments) W(2,4) -- the leader's head [0, 2) holds the
+ * windowed layer 1, so a part save's HEAD rows are window rows -- and W(1,3) (head [0, 1): no window layer in it), and at 2 lanes W(2,4);
+ * each with pp_snap_head 1 and 0. Every turn = one process's tokens; with the switch on the run-end line counts snapshots saved by node
+ * part (> 0 where a turn qualified); the follower mirrored restores and saves. */
+TEST(h1_p70_snap_head_with_window_state_at_a_cut_serves_one_process_tokens) {
+    REQUIRE(world().ok);
+    auto cnt = [](const std::string& s, const std::string& what) {
+        size_t n = 0;
+        for (size_t at = s.find(what); at != std::string::npos; at = s.find(what, at + what.size())) ++n;
+        return n;
+    };
+    /* then PROBES, one at a time: each follow-up turn's prompt cut 10 ids past every 64-row checkpoint inside its rest, plus 6 new
+     * ids (the shortest that still resumes AT the checkpoint under exact's 16-row margin; the prompt's last rows then sit within
+     * the 24-token window of the checkpoint, so even the LAST layer's restored window rows reach the logits) -- each resumes from the snapshot at that checkpoint (its tokens and probabilities compared), among them the ones lever SNH saved by node part (the next turn
+     * resumes at the tail snapshot, which SNH never takes: the chunk after it is the prompt's last) */
+    auto load = [&](int port) {
+        std::vector<std::vector<int32_t>> out(9), prm(9);
+        std::vector<std::future<void>> cl;
+        for (int c = 0; c < 3; ++c)
+            cl.push_back(std::async(std::launch::async, [&, c] {
+                std::vector<int32_t> p = prompt_ids(7200 + c, 300 + 40 * c);
+                for (int k = 0; k < 3; ++k) {
+                    std::vector<int32_t>& o = out[(size_t)(3 * c + k)];
+                    prm[(size_t)(3 * c + k)] = p;
+                    o = complete(port, p, 10 + 2 * c);
+                    p.insert(p.end(), o.begin(), o.end());
+                    const std::vector<int32_t> more = prompt_ids(7300 + 10 * c + k, 90);
+                    p.insert(p.end(), more.begin(), more.end());
+                }
+            }));
+        for (auto& f : cl) f.get();
+        for (int c = 0; c < 3; ++c)
+            for (int k = 1; k < 3; ++k) {
+                const std::vector<int32_t>& p = prm[(size_t)(3 * c + k)];
+                const size_t from = prm[(size_t)(3 * c + k - 1)].size();
+                for (size_t q = (from + 63) / 64 * 64; q + 10 < p.size(); q += 64) {
+                    std::vector<int32_t> pr(p.begin(), p.begin() + (std::ptrdiff_t)(q + 10));
+                    for (int32_t x : prompt_ids(7400 + 100 * c + 10 * k + q / 64, 6)) pr.push_back(x);
+                    /* tokens + every probability of the reply (n_probs 3), folded into one more int: a restored window's bytes move a
+                     * probability before they move a greedy token */
+                    const json b = { { "prompt", pr }, { "n_predict", 6 }, { "temperature", 0.0 }, { "ignore_eos", true },
+                                     { "return_tokens", true }, { "n_probs", 3 } };
+                    Call call;
+                    std::string body;
+                    const json j = call.send(port, "/completion", b.dump()) && call.read(&body) == 200 ? json::parse(body, nullptr, false)
+                                                                                                      : json();
+                    std::vector<int32_t> o = j.is_object() && j.contains("tokens") ? j["tokens"].get<std::vector<int32_t>>()
+                                                                                    : std::vector<int32_t>{};
+                    if (!o.empty())
+                        o.push_back((int32_t)std::hash<std::string>{}(j.value("completion_probabilities", json::array()).dump()));
+                    if (std::getenv("H1P70_PROBES"))
+                        fprintf(stderr, "    probe c%d k%d q %zu (prompt %zu): cache_n %lld\n", c, k, q, pr.size(),
+                                j.is_object() ? j.value(json::json_pointer("/timings/cache_n"), (long long)-1) : -2LL);
+                    out.push_back(o);
+                }
+            }
+        return out;
+    };
+    const std::vector<std::string> swa = { "RADIANCE_LLAMA_TEST_SWA=24" };
+    const std::vector<std::string> ck = { "--checkpoint-interval", "64" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", cat({ "--max-num-seqs", "6" }, ck), swa));
+        ref = load(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    struct Arm { int lanes; const char* cut; int bg; int snh; };
+    long long saved_on = 0;
+    for (const Arm arm : { Arm{ 4, "2,4", 2, 1 }, Arm{ 4, "2,4", 2, 0 }, Arm{ 4, "1,3", 2, 1 }, Arm{ 2, "2,4", 0, 1 } }) {
+        std::vector<std::string> env = cat(swa, { "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                                                  "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_SEG_AHEAD=0" });
+        if (arm.snh) env.push_back("RADIANCE_PP_SNAP_HEAD=1");
+        if (arm.bg > 0) env = cat(env, { "RADIANCE_PP_BG_LANE=" + std::to_string(arm.bg), "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_LONG_BG=2" });
+        Serving sv;
+        REQUIRE(sv.start(arm.cut, cat({ "--max-num-seqs", "6", "--pp-lanes", std::to_string(arm.lanes) }, ck), env));
+        const std::vector<std::vector<int32_t>> got = load(sv.port);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long saved = -1, rs = -1, sa = -1, wb = -1;
+        int now = -1;
+        /* the LAST run-end line (the first is printed before the run ends) */
+        if (const size_t at = llog.rfind("lever SNH (fn4 pp_snap_head "); at != std::string::npos)
+            (void)std::sscanf(llog.c_str() + at, "lever SNH (fn4 pp_snap_head %d now, tp8 loop P70): %lld", &now, &saved);
+        if (const size_t at = flog.find("checkpoint restore(s) and "); at != std::string::npos) {
+            const size_t ls = flog.rfind("follower: ", at);
+            if (ls != std::string::npos)
+                (void)std::sscanf(flog.c_str() + ls, "follower: %lld checkpoint restore(s) and %lld save(s) mirrored from the leader's "
+                                                     "steps, %lld window", &rs, &sa, &wb);
+        }
+        const size_t elines = cnt(llog, "\nE ") + cnt(flog, "\nE ");
+        const size_t p70_lines = cnt(llog, " snapshot(s) saved by node part");   /* lanes lines that name a part save */
+        fprintf(stderr, "    H1 x P70: %d lanes W(%s), BG lanes %d, pp_snap_head %d: %d of %zu turns + probes differ; run-end: pp_snap_head %d now, %lld "
+                        "snapshots saved by node part; %zu lanes lines name a part save; the follower mirrored %lld restore(s), %lld save(s), %lld "
+                        "window block(s); %zu E lines\n", arm.lanes, arm.cut, arm.bg, arm.snh, differ, ref.size(), now, saved, p70_lines, rs,
+                sa, wb, elines);
+        if (differ || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 30).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(rs > 0);
+        CHECK(sa > 0);
+        if (arm.snh) { CHECK_EQ(now, 1); CHECK(p70_lines > 0); saved_on += saved > 0 ? saved : 0; }
+        else         CHECK_EQ(p70_lines, (size_t)0);
+    }
+    fprintf(stderr, "    H1 x P70: %lld snapshots saved by node part over the pp_snap_head 1 arms\n", saved_on);
+    CHECK(saved_on > 0);
+}
