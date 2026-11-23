@@ -523,6 +523,8 @@ int  r4d_rad_ar_hc_write(const RadArgs*, RadStream);
 /* ar_hc_write at four ranks, exact wire only, on an instance of the wide family keyed by its own
  * M bound. */
 int  r4d_rad_ar_hc_wide_init(const RadParam*, int, int rank, int world, void** out);
+/* moe_gather_all_reduce_4rank's: as r4d_rad_ar_hc_wide_init, plus `wire` 1 (lever DAR b's fp8 gather two-shot). */
+int  r4d_rad_moe_gather_ar_init(const RadParam*, int, int rank, int world, void** out);
 int  r4d_rad_ar_hc_write_4rank(const RadArgs*, RadStream);
 int  r4d_rad_ar_mhc_pcn_4rank(const RadArgs*, RadStream);
 int  r4d_rad_ar_gather_hc_write(const RadArgs*, RadStream);

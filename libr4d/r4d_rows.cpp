@@ -10378,7 +10378,7 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   "two kernels it replaces",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cMoeGatherAr4), ROW(tAr), nullptr,
-  r4d_rad_ar_hc_wide_init, r4d_rad_ar_fini, r4d_rad_moe_gather_ar_4rank,
+  r4d_rad_moe_gather_ar_init, r4d_rad_ar_fini, r4d_rad_moe_gather_ar_4rank,
   r4d_rad_ar_gather_hc_write_scratch, nullptr, nullptr,
   r4d_shape_moe_gather_ar, nullptr, r4d_fuse_moe_gather_ar },
 
@@ -11523,6 +11523,7 @@ RadInitFn host_init_for(RadInitFn f) {
     if (f == r4d_rad_ar_init)         return r4d_rad_ar_host_init;
     if (f == r4d_rad_ar_ln_init)      return r4d_rad_ar_ln_host_init;
     if (f == r4d_rad_ar_hc_wide_init) return r4d_rad_ar_hc_wide_host_init;
+    if (f == r4d_rad_moe_gather_ar_init) return r4d_rad_ar_hc_wide_host_init;   /* exact wire only on the host twin */
     return nullptr;
 }
 
