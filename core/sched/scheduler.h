@@ -559,6 +559,13 @@ public:
     void            set_draft_conf(uint64_t id, int n, bool replace);
     const RadBatch* step_next();
     const RadBatch* step_next_locked();
+    /* tp8 loop D80 (RADIANCE_PP_POST_AHEAD=1, a pipeline leader's lane): step_next for the step that has JUST COMMITTED, while
+     * its drafter's passes still run on the card and before their proposals are published (set_draft): every row of it, still
+     * running and decoding, continues at its committed end -- exact on the host, which read the step's acceptance -- and
+     * verifies the drafts expect_draft() named, whose ids the card writes (ADV_TRUNK; device rows, as step_next's). Null when
+     * the lane holds anything else (a request waiting or prefilling, a running one the step did not carry, a lent piece), and
+     * on step_next's own refusals; then step() plans after the drafter as before. promote_next() opens it, as step_next's. */
+    const RadBatch* step_next_post();
     /* Whether the step just issued likely ends every request it carries; step_next_locked then
      * issues nothing behind it. */
     bool            ends_every_request() const;

@@ -531,6 +531,15 @@ private:
     bool    pp_draft_ship_ = false;
     int64_t pp_dship_n_ = 0, pp_dship_builds_ = 0;
     double  pp_dship_ms_ = 0;
+    /* tp8 loop D80 (RADIANCE_PP_POST_AHEAD=1, the leader, with RADIANCE_PP_ISSUE_AHEAD=1 on both nodes): a drafted decode lane's
+     * next step planned right after its commit (Scheduler::step_next_post), its head released and its frame shipped while the
+     * card still runs the step's drafter passes -- lane_tail_finish does it when the loop asks (pp_post_want_) and hands the
+     * step back in pp_post_nb_. Counted: heads issued so, and why a tail went without (kPostWhy). */
+    enum { kPostConf, kPostDraft, kPostEarly, kPostNext, kPostWhy };
+    bool            pp_post_want_ = false;
+    const RadBatch* pp_post_nb_ = nullptr;
+    int64_t         pp_post_n_ = 0, pp_post_why_[kPostWhy] = {};
+    double          pp_post_lead_ms_ = 0;   /* the head issued -> the drafter's end, as the host sees it (summed) */
     void pp_on_build(const RadBatch* b, int lane);
     /* tp8 S5: the plugin's view of the pass the ranks issue next (rad_pp_info): its lane and part. */
     void pp_set_pass(int lane, int part, int seg_l0 = 0, int seg_l1 = 0, int band = 0, int lflags = 0, int tband = 0, int rband = 0,
