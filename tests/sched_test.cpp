@@ -16040,21 +16040,22 @@ TEST(lanes_cold_bg_lends_a_lone_cold_prompts_chunks_to_the_idle_bg_lanes_too) {
  * failure or broken order, every decoder keeps decoding; at N the BG pieces sit on the first N BG lanes only, are at most the shared
  * budget and (DS geometry) start and end on the 2,048 interval grid or at the prompt's end; the first token comes in fewer commits than
  * at 0. Geometries: 64-row chunks with a window group, the same with the window pool the keep floor reaches (refusals, never a
- * failure), the DS line's (interval 2048, MNBT 4160, span 2, stager 1024). */
+ * failure), the DS line's (interval 2048, MNBT 4160, span 2, stager 1024), and the DS line's at a cut W(h > 0, t) (head_state: a
+ * piece that takes a snapshot is the last one lent until its commit, lent_hold). */
 TEST(lanes_long_bg_lends_a_long_prompts_chunks_beside_decode_rows_to_idle_bg_lanes) {
     struct Env {
         ~Env() { unsetenv("RADIANCE_PP_BG_LANE"); }
     } env;
     struct Arm { int lanes, bg, lbg; };
-    for (const int geo : { 0, 1, 2 }) {
-        const int n_prompt = geo == 1 ? 20000 : geo == 2 ? 1000 : 700;
+    for (const int geo : { 0, 1, 2, 3 }) {
+        const int n_prompt = geo == 1 || geo == 3 ? 20000 : geo == 2 ? 1000 : 700;
         int64_t commits_off = -1;
         for (const Arm arm : { Arm{ 4, 2, 0 }, Arm{ 4, 2, 1 }, Arm{ 4, 2, 2 }, Arm{ 3, 1, 1 } }) {
             setenv("RADIANCE_PP_BG_LANE", std::to_string(arm.bg).c_str(), 1);
             DstSwitches restore;
             struct Off { ~Off() { DstSwitches::set("pp_long_bg", 0); } } off;
             Lanes L;
-            if (geo != 1) {
+            if (geo == 0 || geo == 2) {
                 L.win = 16;
                 L.seqs = 8;
                 if (geo == 2) L.win_pool = 8 * ((16 + 15) / 16 + 2) + 64 / 16;
@@ -16069,6 +16070,7 @@ TEST(lanes_long_bg_lends_a_long_prompts_chunks_beside_decode_rows_to_idle_bg_lan
             }
             L.cfg.prefill_interleave = 8;
             REQUIRE_EQ(L.start(arm.lanes), RAD_OK);
+            if (geo == 3) L.set.set_head_state(true);
             CHECK(DstSwitches::set("pp_long_bg", arm.lbg));
             CHECK_EQ(fn4::pp_long_bg(), arm.lbg);
             const int b0 = L.set.bg_lane();
@@ -16123,7 +16125,7 @@ TEST(lanes_long_bg_lends_a_long_prompts_chunks_beside_decode_rows_to_idle_bg_lan
                                 ++bg_pieces;
                                 max_bg = std::max(max_bg, l);
                                 if (e.n_tokens > 2112) ++wide;
-                                if (geo == 1 && (e.ctx_len % 2048 != 0 ||
+                                if (geo % 2 == 1 && (e.ctx_len % 2048 != 0 ||
                                                  ((e.ctx_len + e.n_tokens) % 2048 != 0 && e.ctx_len + e.n_tokens != n_prompt)))
                                     ++off_grid;
                             }
@@ -16183,7 +16185,8 @@ TEST(lanes_long_bg_lends_a_long_prompts_chunks_beside_decode_rows_to_idle_bg_lan
             fprintf(stderr, "    %s, %d lanes BG %d, pp_long_bg %d: %zu chunks, %d on BG lanes (LBG %lld, %lld rows; held %lld plans, "
                             "left home %lld), %d home MIXED steps, %d home decode-only steps after it began, first token after %lld "
                             "commits, %lld window keys missed, %lld lend(s) refused for KV\n",
-                    geo == 0 ? "64-row chunks" : geo == 2 ? "64-row chunks, window pool from the keep floor" : "DS geometry", arm.lanes,
+                    geo == 0 ? "64-row chunks" : geo == 2 ? "64-row chunks, window pool from the keep floor"
+                    : geo == 3 ? "DS geometry, head state (W(h > 0, t))" : "DS geometry", arm.lanes,
                     arm.bg, arm.lbg, got.size(), bg_pieces, (long long)c.long_bg, (long long)c.long_bg_rows, (long long)c.long_held,
                     (long long)c.long_home, home_mixed, home_dec_alone, (long long)commits, (long long)misses,
                     (long long)c.why[LaneSet::kKv]);
