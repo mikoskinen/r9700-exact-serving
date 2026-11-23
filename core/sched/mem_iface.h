@@ -204,6 +204,13 @@ struct IPrefixCache {
      * own blocks are released. */
     virtual int insert(const Request& r, const std::vector<std::vector<int32_t>>& blocks,
                        int64_t n_tokens) = 0;
+    /* tp8 loop P61 (lever PCI, fn4 sched_pub_inc): a RUNNING prompt's chunk-by-chunk publish (D55b), the same insert done
+     * only over what changed since this request's last one (PrefixCache::insert_inc); a cache without the form inserts
+     * whole. chunk_forget drops the request's state (its prompt published whole, preempted or closed). */
+    virtual int insert_chunk(const Request& r, const std::vector<std::vector<int32_t>>& blocks, int64_t n_tokens) {
+        return insert(r, blocks, n_tokens);
+    }
+    virtual void chunk_forget(uint64_t /*id*/) {}
 
     /* Release the least recently used entries and their KV references. The scheduler tries this
      * before preempting a running request. */
@@ -512,6 +519,13 @@ struct PCBinding final : IPrefixCache {
         media_keys(r, &mm_, salt_id);
         return m->insert(r.id, toks, mm_, blocks, n_tokens, r.session_label);
     }
+    /* tp8 loop P61: as insert, through PrefixCache::insert_inc (a running prompt's tokens are its prompt's) */
+    int insert_chunk(const Request& r, const std::vector<std::vector<int32_t>>& blocks, int64_t n_tokens) override {
+        if (n_tokens > (int64_t)r.prompt.size() || !r.output.empty()) return insert(r, blocks, n_tokens);
+        media_keys(r, &mm_, salt_id);
+        return m->insert_inc(r.id, r.prompt, mm_, blocks, n_tokens, r.session_label);
+    }
+    void chunk_forget(uint64_t id) override { m->inc_forget(id); }
     /* Installed by the engine when the idle tiers are on: lands every pending host copy now and
      * returns whether any landed. Runs on the step thread under the scheduler's lock. */
     std::function<bool()> flush_fn;

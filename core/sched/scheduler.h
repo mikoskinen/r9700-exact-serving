@@ -184,6 +184,9 @@ struct SchedReq {
     bool     pub_prompt = false;
     /* tp8 loop D55b (RADIANCE_SCHED_PUB_HOLD_MS): an admission walk held it for a running sibling's head (counted once) */
     bool     pub_held = false;
+    /* tp8 loop P61: its chunk publishes (D55b) -- how many, of them incremental (fn4 sched_pub_inc 1), their host ms and the longest */
+    int32_t  pci_n = 0, pci_inc = 0;
+    double   pci_ms = 0, pci_max = 0;
     /* The first position of the next piece another lane must take from its inbox: pieces are taken
      * (and so issued) in position order, which LaneSet checks loudly (-1: none waiting). */
     int64_t  lent_next = -1;
@@ -1431,7 +1434,7 @@ private:
     /* Both snapshots resolve the same way; the two wrappers exist because the row types differ. */
     const Request* live_req(int32_t slot, uint64_t id) const;
     bool preempt_back();                                      /* true: the victim published its prefix */
-    bool publish_prefix(SchedReq& s);
+    bool publish_prefix(SchedReq& s, bool chunk = false);   /* chunk: D55b's publish of a running prompt (tp8 loop P61) */
     /* tp8 loop D55 (RADIANCE_SCHED_PUB_PROMPT=1, pub_prompt_): a request whose last prompt chunk just committed publishes its
      * computed prompt then, not only at its close; once a request (SchedReq::pub_prompt). */
     void publish_prompt_done(SchedReq& s);

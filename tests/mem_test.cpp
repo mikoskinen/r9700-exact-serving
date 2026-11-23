@@ -8816,3 +8816,91 @@ TEST(p60_a_reset_leaves_small_free_chunks_that_the_allocator_trim_hands_back) {
     CHECK_EQ(f.pc.lookup(t, {}).n_attn_tokens, 320);
 #endif
 }
+
+/* tp8 loop P61 (lever PCI, fn4 sched_pub_inc): a running prompt's chunk publishes through insert_inc leave the cache as the whole
+ * insert leaves it -- every entry's key, blocks, tokens, LRU membership, pin and child count after every publish, the LRU order of
+ * every entry the running sequence does not hold, and after the prompt's last (whole) publish the whole LRU order -- through a
+ * first copy of its head another request computed and freed (republished to its bytes under its snapshot), another request's
+ * copy of entries it reaches later (foreign, then republished when its snapshot covers them), evictions and a trim between its
+ * chunks, and its snapshots every 512 rows. Then a clear: the next incremental publish goes whole. */
+TEST(p61_the_incremental_chunk_publish_leaves_the_cache_as_the_whole_insert) {
+    Fixture A, B;
+    for (Fixture* f : { &A, &B }) {
+        f->cfg.vram_kv_mib = 8;
+        REQUIRE_EQ(f->build(/*with_linear=*/true, /*ckpt_slots=*/16), RAD_OK);
+    }
+    const auto P = tok_run(20000, 2048 + 8);
+    const auto hsP = chain_of(P, 16);
+    auto head = [&](int64_t n) { return std::vector<int32_t>(P.begin(), P.begin() + n); };
+    auto lru_free = [](Fixture& f) {   /* the LRU order of entries no live sequence holds */
+        std::vector<std::string> out;
+        for (const BlockHash& h : f.pc.lru_order()) {
+            const auto bl = f.pc.entry_blocks(h);
+            if (!bl.empty() && f.kv.block_refcount(G_FULL, bl[0]) > 1) continue;
+            out.push_back(h.str());
+        }
+        return out;
+    };
+    auto lru_all = [](Fixture& f) {
+        std::vector<std::string> out;
+        for (const BlockHash& h : f.pc.lru_order()) out.push_back(h.str());
+        return out;
+    };
+    for (Fixture* f : { &A, &B }) {
+        publish(*f, 50, tok_run(90000, 640), 640);   /* W: unrelated, evictable */
+        f->kv.free_sequence(50);
+        publish(*f, 2, head(512), 512);              /* Y: its own copy of P's first 32 entries, freed */
+        f->kv.free_sequence(2);
+        CHECK_OK(f->kv.add_sequence(1));             /* X: P in chunks of 256 */
+    }
+    int compared = 0;
+    for (int c = 1; c <= 8; ++c) {
+        const int64_t n = (int64_t)c * 256;
+        for (int k = 0; k < 2; ++k) {
+            Fixture& f = k ? B : A;
+            CHECK_OK(f.kv.ensure(1, n));
+            if (n % 512 == 0) (void)ckpt_at(f, 1, hsP, n);   /* X's snapshot every 512 rows, committed before its publish */
+            std::vector<std::vector<int32_t>> bt;
+            for (int32_t g : f.pc.cached_groups()) bt.push_back(f.kv.block_table(1, g));
+            if (c == 8) CHECK_OK(f.pc.insert(1, P, {}, bt, n));          /* the last chunk: whole, as publish_prompt_done */
+            else if (k == 0) CHECK_OK(f.pc.insert(1, P, {}, bt, n));     /* today's chunk publish */
+            else CHECK_OK(f.pc.insert_inc(1, P, {}, bt, n));             /* lever PCI */
+        }
+        CHECK(A.pc.dump_entries() == B.pc.dump_entries());
+        CHECK(lru_free(A) == lru_free(B));
+        ++compared;
+        for (int k = 0; k < 2; ++k) {
+            Fixture& f = k ? B : A;
+            if (c == 3) {   /* V: its own copy of P's first 1280 rows (80 entries), freed: [48, 80) are V's when X gets there */
+                publish(f, 3, head(1280), 1280);
+                f.kv.free_sequence(3);
+            }
+            if (c == 4) CHECK_EQ(f.pc.evict_lru(10), 10);
+            if (c == 6) CHECK(f.pc.trim(20) > 0);
+        }
+        CHECK(A.pc.dump_entries() == B.pc.dump_entries());
+        CHECK(lru_free(A) == lru_free(B));
+    }
+    CHECK_EQ(compared, 8);
+    CHECK(lru_all(A) == lru_all(B));                 /* after the whole publish the whole order */
+    CHECK_EQ(B.pc.inc_whole(), 1);                   /* the first chunk publish */
+    CHECK_EQ(B.pc.inc_taken(), 6);                   /* chunks 2 .. 7 */
+    CHECK_EQ(B.pc.inc_states(), 0u);                 /* the whole publish dropped the state */
+    CHECK(A.pc.stats().republished > 0);             /* Y's and V's copies went to X's bytes under its snapshots */
+    CHECK_EQ(A.pc.stats().republished, B.pc.stats().republished);
+    /* a clear between two chunk publishes: the next one goes whole */
+    Fixture C;
+    C.cfg.vram_kv_mib = 8;
+    REQUIRE_EQ(C.build(true, 16), RAD_OK);
+    CHECK_OK(C.kv.add_sequence(9));
+    for (int c = 1; c <= 3; ++c) {
+        CHECK_OK(C.kv.ensure(9, (int64_t)c * 256));
+        std::vector<std::vector<int32_t>> bt;
+        for (int32_t g : C.pc.cached_groups()) bt.push_back(C.kv.block_table(9, g));
+        if (c == 3) C.pc.clear();
+        CHECK_OK(C.pc.insert_inc(9, P, {}, bt, (int64_t)c * 256));
+    }
+    CHECK_EQ(C.pc.inc_whole(), 2);
+    CHECK_EQ(C.pc.inc_taken(), 1);
+    CHECK_EQ(C.pc.size(), 48);
+}

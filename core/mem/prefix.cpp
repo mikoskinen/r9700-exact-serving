@@ -172,6 +172,7 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
     entry_groups_.clear();
     map_.clear(); lru_.clear();
     ck_by_prefix_.clear(); ck_by_session_.clear();
+    ++gen_; inc_.clear();   /* tp8 loop P61 */
     /* set_policy() may override this afterwards. */
     policy_ = make_checkpoint_policy(cfg.checkpoint_policy, checkpoint_interval);
     policy_->set_floor(drafter_floor_);
@@ -439,6 +440,31 @@ int PrefixCache::insert(uint64_t session,
                         const std::vector<MMContentKey>& mm,
                         const std::vector<std::vector<int32_t>>& blocks,
                         int64_t n_tokens, const std::string& label) {
+    /* tp8 loop P61: a whole publish restarts the session's incremental state */
+    if (!inc_.empty()) inc_.erase(session);
+    return insert_impl(session, tokens, mm, blocks, n_tokens, label, nullptr);
+}
+
+/* tp8 loop P61 (prefix.h IncPub) */
+int PrefixCache::insert_inc(uint64_t session,
+                            const std::vector<int32_t>& tokens,
+                            const std::vector<MMContentKey>& mm,
+                            const std::vector<std::vector<int32_t>>& blocks,
+                            int64_t n_tokens, const std::string& label) {
+    if (!enabled_) return RAD_OK;
+    /* bounded: a request that ends without its whole publish leaves a state; dropping them all only costs whole publishes */
+    if (inc_.size() > 256 && inc_.find(session) == inc_.end()) inc_.clear();
+    IncPub& st = inc_[session];
+    const int rc = insert_impl(session, tokens, mm, blocks, n_tokens, label, &st);
+    if (rc < 0) inc_.erase(session);
+    return rc;
+}
+
+int PrefixCache::insert_impl(uint64_t session,
+                             const std::vector<int32_t>& tokens,
+                             const std::vector<MMContentKey>& mm,
+                             const std::vector<std::vector<int32_t>>& blocks,
+                             int64_t n_tokens, const std::string& label, IncPub* st) {
     if (!enabled_) return RAD_OK;
     if (blocks.size() != groups_.size()) return RAD_E_INVAL;
     if (n_tokens > (int64_t)tokens.size()) return RAD_E_INVAL;
@@ -448,7 +474,37 @@ int PrefixCache::insert(uint64_t session,
     for (size_t g = 0; g < blocks.size(); ++g)
         if ((int64_t)blocks[g].size() < n_full * per_[g]) return RAD_E_INVAL;
 
-    std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
+    /* tp8 loop P61: incremental only over a state this session's last publish left, nothing since that may have dropped an
+     * entry a live sequence holds, the same block table under entry w - 1, and no host tier (whose off-device paths it skips) */
+    bool inc = st && st->w > 0 && st->w <= n_full && st->session == session && st->gen == gen_ &&
+               (int64_t)st->hs.size() == st->w && !(tiers_ && tiers_->host_on()) &&
+               st->mark.size() == entry_groups_.size();
+    if (inc) {
+        for (size_t k = 0, g = 0; inc && g < groups_.size(); ++g)
+            for (int32_t j = 0; j < per_[g]; ++j, ++k)
+                if (blocks[g][(size_t)((st->w - 1) * per_[g] + j)] != st->mark[k]) { inc = false; break; }
+    }
+    std::vector<BlockHash> local;
+    std::vector<BlockHash>& hs = st ? st->hs : local;
+    int64_t from = 0;
+    if (inc) {
+        from = st->w;
+        hs.reserve((size_t)n_full);
+        BlockHash parent = hs.back();
+        for (int64_t b = from; b < n_full; ++b) {
+            parent = chain_block_hash(parent, tokens.data() + b * block_size_, (int32_t)block_size_, mm.data(),
+                                      (int32_t)mm.size(), b * block_size_);
+            hs.push_back(parent);
+        }
+        ++inc_n_;
+    } else {
+        hs = chain_all(tokens, mm, n_full);
+        if (st) {
+            st->foreign.clear();
+            st->under_done = 0;
+            ++inc_whole_n_;
+        }
+    }
     const uint64_t now = rad_mono_ns();
     /* Entries the deepest committed snapshot on this chain rests on: this request's own (its
      * checkpoints commit mid-request, before this publish) or the one it resumed from. */
@@ -458,7 +514,8 @@ int PrefixCache::insert(uint64_t session,
         if (d != ck_by_prefix_.end()) under = d->second.pos / block_size_;
     }
     int64_t taken = 0;
-    for (int64_t b = 0; b < n_full; ++b) {
+    /* One entry of the publish; RAD_E_STATE when a block could not be retained. */
+    auto one = [&](int64_t b) -> int {
         const BlockHash& h = hs[(size_t)b];
         auto it = map_.find(h);
         /* With snapshots (recurrent state or a sliding window) an existing entry keeps the bytes
@@ -475,14 +532,14 @@ int PrefixCache::insert(uint64_t session,
         if (it != map_.end() && (it->second.in_lru || has_linear_)) {
             if (b < under && !it->second.pinned && republish(h, it->second, blocks, b, now))
                 ++taken;
-            continue;                                                      /* touched below */
+            return RAD_OK;                                                 /* touched below */
         }
         if (it != map_.end()) {
             /* Without snapshots, an off-device entry this request recomputed (a restore that did
              * not fit, or a chain cut short): its blocks become the entry's device copy and the
              * tier copy goes (IdleTiers::rebound). An entry with a promotion in flight is left
              * alone. */
-            if (!tiers_ || !tiers_->resident_off_device(h)) continue;
+            if (!tiers_ || !tiers_->resident_off_device(h)) return RAD_OK;
             std::vector<int32_t> mine;
             if (!retain_entry(blocks, b, &mine)) return RAD_E_STATE;
             Entry& e = it->second;
@@ -492,7 +549,7 @@ int PrefixCache::insert(uint64_t session,
             e.lru = std::prev(lru_.end());
             e.in_lru = true;
             tiers_->rebound(h, e.blocks, now, b);
-            continue;
+            return RAD_OK;
         }
 
         Entry e;
@@ -508,15 +565,38 @@ int PrefixCache::insert(uint64_t session,
             auto p = map_.find(hs[(size_t)b - 1]);
             if (p != map_.end() && p->second.n_children < 255) ++p->second.n_children;
         }
+        return RAD_OK;
+    };
+    if (!inc) {
+        for (int64_t b = 0; b < n_full; ++b)
+            if (const int rc = one(b); rc < 0) return rc;
+    } else {
+        /* the entries [0, w) that held other blocks first, ascending, then the new ones: insert()'s order on those */
+        for (int64_t b : st->foreign)
+            if (const int rc = one(b); rc < 0) return rc;
+        for (int64_t b = from; b < n_full; ++b)
+            if (const int rc = one(b); rc < 0) return rc;
     }
     /* Deepest first, as in lookup: the first block ends most recent. */
-    for (int64_t b = n_full - 1; b >= 0; --b) touch(hs[(size_t)b], now);
+    if (!inc) {
+        for (int64_t b = n_full - 1; b >= 0; --b) touch(hs[(size_t)b], now);
+    } else {
+        for (int64_t b = n_full - 1; b >= from; --b) touch(hs[(size_t)b], now);
+        for (size_t i = st->foreign.size(); i-- > 0;) touch(hs[(size_t)st->foreign[i]], now);
+    }
     /* The snapshot rests on what the cache now holds wherever that is this request's own copy
      * (published, adopted or taken over above); those bytes stay from here on. */
-    for (int64_t b = 0; b < under; ++b) {
+    auto pin = [&](int64_t b) {
         auto it = map_.find(hs[(size_t)b]);
-        if (it == map_.end() || it->second.pinned || !it->second.in_lru) continue;
+        if (it == map_.end() || it->second.pinned || !it->second.in_lru) return;
         if (holds_own(it->second, blocks, b)) it->second.pinned = true;
+    };
+    if (!inc) {
+        for (int64_t b = 0; b < under; ++b) pin(b);
+    } else {
+        for (int64_t b : st->foreign)
+            if (b < under && b < st->under_done) pin(b);
+        for (int64_t b = st->under_done; b < under; ++b) pin(b);
     }
     if (taken > 0) {
         stats_.republished += taken;
@@ -531,8 +611,10 @@ int PrefixCache::insert(uint64_t session,
      *
      * The ids come from the map, not from `blocks`. For an entry that already existed the loop
      * above kept the cache's blocks, and `blocks` belongs to a sequence about to be freed; the
-     * tiers would copy from blocks reassigned to another sequence. */
-    if (tiers_ && demotable_) {
+     * tiers would copy from blocks reassigned to another sequence.
+     *
+     * tp8 loop P61: incremental only with the host tier off, where note_used returns before it reads anything. */
+    if (tiers_ && demotable_ && !inc) {
         for (int64_t b = 0; b < n_full; ++b) {
             auto it = map_.find(hs[(size_t)b]);
             if (it == map_.end()) continue;
@@ -543,6 +625,29 @@ int PrefixCache::insert(uint64_t session,
     if (tiers_) tiers_->note_session(session, hs, n_tokens, now, label);
 
     take_over(session, hs, n_full * block_size_);
+
+    if (st) {   /* tp8 loop P61: what the next publish may skip */
+        std::vector<int64_t> keep;
+        auto own_now = [&](int64_t b) {
+            auto it = map_.find(hs[(size_t)b]);
+            return it != map_.end() && it->second.in_lru && holds_own(it->second, blocks, b);
+        };
+        if (inc) {
+            for (int64_t b : st->foreign)
+                if (!own_now(b)) keep.push_back(b);
+        }
+        for (int64_t b = from; b < n_full; ++b)
+            if (!own_now(b)) keep.push_back(b);
+        st->foreign = std::move(keep);
+        st->session = session;
+        st->w = n_full;
+        st->gen = gen_;
+        st->under_done = inc ? std::max(st->under_done, under) : under;
+        st->mark.clear();
+        for (size_t g = 0; g < groups_.size(); ++g)
+            for (int32_t j = 0; j < per_[g]; ++j)
+                st->mark.push_back(blocks[g][(size_t)((n_full - 1) * per_[g] + j)]);
+    }
     return RAD_OK;
 }
 
@@ -635,6 +740,7 @@ void PrefixCache::drop_offdevice(const BlockHash& key) {
     /* No release_block: the ids name blocks the pool has reassigned (see the declaration). */
     if (it->second.in_lru) lru_.erase(it->second.lru);
     map_.erase(it);
+    ++gen_;   /* tp8 loop P61: an erase insert_inc's skipped range does not see */
     ++stats_.evictions;
     /* A snapshot under the same key stays: no lookup reaches it past the missing block, and
      * retention or expiry retires it via retire_ckpt. It cannot be retired here because the tiers
@@ -847,6 +953,8 @@ int64_t PrefixCache::unshared_tokens() const {
 }
 
 void PrefixCache::clear() {
+    ++gen_;   /* tp8 loop P61 */
+    inc_.clear();
     for (auto& kv : map_) {
         if (kv.second.in_lru) release_blocks(kv.second);
         if (tiers_) tiers_->forget(kv.first);
@@ -871,6 +979,22 @@ void PrefixCache::clear() {
         unindex_ckpt(session, h);
         ++stats_.ckpt_released;
     }
+}
+
+std::vector<std::string> PrefixCache::dump_entries() const {   /* tp8 loop P61 */
+    std::vector<std::string> out;
+    out.reserve(map_.size());
+    for (const auto& kv : map_) {
+        const Entry& e = kv.second;
+        std::string t = fmt("%016llx%016llx b", (unsigned long long)kv.first.hi, (unsigned long long)kv.first.lo);
+        for (int32_t b : e.blocks) t += fmt(" %d", b);
+        t += " t";
+        for (int32_t x : e.tokens) t += fmt(" %d", x);
+        t += fmt(" lru %d pin %d dw %d ch %d", (int)e.in_lru, (int)e.pinned, (int)e.drop_wait, (int)e.n_children);
+        out.push_back(std::move(t));
+    }
+    std::sort(out.begin(), out.end());
+    return out;
 }
 
 std::vector<BlockHash> PrefixCache::lru_order() const {
@@ -1114,6 +1238,7 @@ int64_t PrefixCache::expire(uint64_t now_ns, uint64_t ttl_ns) {
         if (it == map_.end()) { lru_.pop_front(); continue; }
         Entry& e = it->second;
         if (e.used_ns >= cutoff) break;
+        if (shared_with_live(e)) ++gen_;   /* tp8 loop P61: a running prompt's entry; its next incremental publish goes whole */
         lru_.pop_front();
         e.in_lru = false;
         release_blocks(e);
@@ -1132,6 +1257,7 @@ int64_t PrefixCache::expire(uint64_t now_ns, uint64_t ttl_ns) {
             auto it = map_.find(h);
             if (it == map_.end() || it->second.in_lru) continue;
             map_.erase(it);
+            ++gen_;   /* tp8 loop P61 */
             ++n;
         }
     }
@@ -1217,6 +1343,7 @@ int PrefixCache::release_session(const std::string& label, uint64_t id, int64_t 
                     out->host_bytes += tiers_->entry_bytes();
                 tiers_->forget(h);
                 map_.erase(it);
+                ++gen_;   /* tp8 loop P61 */
                 ++out->entries;
             }
             auto ck = ck_by_prefix_.find(h);

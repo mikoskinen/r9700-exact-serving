@@ -301,6 +301,11 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                      "only: the rows its decode steps wrote never enter the prefix cache (a later hit through a reply resumes at the snapshot "
                      "before it and prefills the reply, as its cold run does)");
     }
+    if (fn4::sched_pub_inc() == 1 && lane_ <= 0 && cfg.prefix_cache)   /* tp8 loop P61 (lever PCI) */
+        RAD_INFO("scheduler: RADIANCE_SCHED_PUB_INC=1 (tp8 loop P61, lever PCI) -- a running prompt's chunk publish inserts only what "
+                 "changed since its last one (its new entries, entries that held another copy, the snapshot pin's new range), not the "
+                 "whole computed prefix again; the last chunk and the close publish whole%s",
+                 pub_mode_ >= 2 ? "" : " (INERT here: chunk publishes need RADIANCE_SCHED_PUB_PROMPT=2)");
     {   /* tp8 loop P60 (RADIANCE_PREFIX_RESET_TRIM=1): a prefix-cache reset hands the allocator's free lists back before it
          * returns (reset_prefix_cache), so the next prompt's first plan does not consolidate them. Unset / 0 = today. */
         const char* e = std::getenv("RADIANCE_PREFIX_RESET_TRIM");
@@ -882,6 +887,8 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.rp_toks.clear();     /* tp8 loop P57 (lever PRD): a recycled slot replays nothing */
     s.rp_at = 0;
     s.pub_held = false;    /* tp8 loop D55b */
+    s.pci_n = s.pci_inc = 0;   /* tp8 loop P61 */
+    s.pci_ms = s.pci_max = 0;
     s.drafter_reset();
     /* A new request's text, so a new estimate. */
     s.adapt.depth = 0;
@@ -1126,6 +1133,12 @@ void Scheduler::publish_prompt_done(SchedReq& s) {
     if (!pub_prompt_ || s.pub_prompt || !s.req || s.lent > 0 || s.req->embed) return;
     if ((int64_t)s.req->n_computed < (int64_t)s.req->prompt.size()) return;
     s.pub_prompt = true;
+    if (s.pci_n >= 1)   /* tp8 loop P61: the chunk publishes before this whole one (a prompt of 2+ chunks), whichever lane is its home */
+        RAD_INFO("prefix cache: request %llu's prompt of %zu tokens: %d chunk publishes (tp8 loop D55b) took %.1f ms on the host, the "
+                 "longest %.2f ms; %d of them incremental (fn4 sched_pub_inc, lever PCI, tp8 loop P61)", (unsigned long long)s.req->id,
+                 s.req->prompt.size(), (int)s.pci_n, s.pci_ms, s.pci_max, (int)s.pci_inc);
+    s.pci_n = s.pci_inc = 0;
+    s.pci_ms = s.pci_max = 0;
     if (publish_prefix(s)) {
         ++pub_prompt_n_;
         pub_prompt_tok_ += s.req->n_computed;
@@ -1138,7 +1151,12 @@ void Scheduler::publish_prompt_done(SchedReq& s) {
 void Scheduler::publish_chunk_done(SchedReq& s) {
     if (pub_mode_ < 2 || s.pub_prompt || !s.req || s.req->embed) return;
     if ((int64_t)s.req->n_computed >= (int64_t)s.req->prompt.size()) return;   /* the last chunk: publish_prompt_done */
-    (void)publish_prefix(s);
+    const auto t0 = std::chrono::steady_clock::now();   /* tp8 loop P61: the publish's host time, lever PCI's own quantity */
+    (void)publish_prefix(s, /*chunk=*/true);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    ++s.pci_n;
+    s.pci_ms += ms;
+    s.pci_max = std::max(s.pci_max, ms);
 }
 
 /* tp8 loop D55b: does a RUNNING prompt (this lane's or another's: the lane schedulers share lane 0's mutex) share at least
@@ -1193,7 +1211,7 @@ bool Scheduler::pub_holds(const SchedReq& s, bool walk) const {
     return scan(*this);
 }
 
-bool Scheduler::publish_prefix(SchedReq& s) {
+bool Scheduler::publish_prefix(SchedReq& s, bool chunk) {
     if (cfg_.prefix_cache && pc_ && kv_->has_sequence(s.req->id) &&
         s.req->n_computed > 0 && !kv_->has_runtime_window(s.req->id)) {
         /* R-SWA: a sequence with a runtime window is not published (KVManager::set_window). Its
@@ -1218,7 +1236,10 @@ bool Scheduler::publish_prefix(SchedReq& s) {
                 m_.ppo_rows += n_pub - (int64_t)s.req->prompt.size();
                 n_pub = (int64_t)s.req->prompt.size();
             }
-            const int rc = pc_->insert(*s.req, pub_blocks_, n_pub);
+            /* tp8 loop P61 (lever PCI, fn4 sched_pub_inc 1): a running prompt's chunk publish only over what changed */
+            const bool inc = chunk && fn4::sched_pub_inc() == 1;
+            if (inc) ++s.pci_inc;
+            const int rc = inc ? pc_->insert_chunk(*s.req, pub_blocks_, n_pub) : pc_->insert(*s.req, pub_blocks_, n_pub);
             if (rc < 0)
                 RAD_DEBUG("prefix cache: request %llu not published: %s",
                           (unsigned long long)s.req->id, rad_strerror(rc));
@@ -1239,6 +1260,7 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
     if (publish) (void)publish_prefix(s);
 
     if (cfg_.prefix_cache && pc_) pc_->release(*s.req);
+    if (pc_) pc_->chunk_forget(s.req->id);   /* tp8 loop P61 */
     /* Prompt lookup's index is this text's alone. */
     s.ngram_ix.reset();
     if (lookup_gate_on_ && s.look.started && s.look.proposed > 0)
@@ -2609,6 +2631,7 @@ bool Scheduler::preempt_back() {
      * is published first: the recompute adopts it from the cache, and under pressure the cache gives
      * the blocks back (the newest entries last). */
     const bool published = publish_prefix(s);
+    if (pc_) pc_->chunk_forget(r.id);   /* tp8 loop P61: its recompute's chunk publishes start over */
     prd_stash(s);   /* tp8 loop P57 (lever PRD): the output to replay in decode form (off / not eligible: nothing) */
     kv_->preempt(r.id);
     drop_card(s);

@@ -1235,6 +1235,107 @@ TEST(a_cold_prompt_at_two_lanes_is_one_processes_tokens_and_chunk_plan) {
  * one's rows with its own cold rest, a third cold one -- serve one process's greedy tokens AND its chunk plan in every arm; at 1 the
  * leader names the lever and lends chunks to BG lanes ('of them to BG lanes'), the follower runs those steps WHOLE (frame bit
  * 128: its lever line, and no split pass for them), every KV copy byte-equal. */
+/* tp8 loop P61 (lever PCI, fn4 sched_pub_inc): with RADIANCE_SCHED_PUB_PROMPT=2 (D55b: a running prompt published at every chunk's
+ * commit, BEST's leader env) the chunk publishes go through PrefixCache::insert_inc -- by env at 2 lanes W(0, 2) and in process (POST
+ * 0 / 1) at 4 lanes BG 2 W(1, 3) with lever CDP's walk -- and the pair serves one process's tokens and chunk plan: four multi-chunk
+ * cold prompts, the third a prefix hit on the first's head with a cold rest; the leader's per-prompt line counts the incremental
+ * publishes (> 0 where the switch is on, 0 where off); KV copies byte-equal. */
+TEST(p61_incremental_chunk_publishes_serve_one_process_tokens_and_plan) {
+    REQUIRE(world().ok);
+    const std::vector<int32_t> a = prompt_ids(6101, 700), b = prompt_ids(6102, 1000), d = prompt_ids(6104, 900);
+    std::vector<int32_t> c(a.begin(), a.begin() + 520);
+    {
+        const std::vector<int32_t> rest = prompt_ids(6103, 420);
+        c.insert(c.end(), rest.begin(), rest.end());
+    }
+    const std::vector<const std::vector<int32_t>*> ps = { &a, &b, &c, &d };
+    const std::vector<int32_t> tiny = prompt_ids(6109, 2);
+    std::vector<std::vector<int32_t>> ref;
+    std::vector<std::pair<int, int>> ref_plan;
+    {
+        Serving one;
+        REQUIRE(one.start("", { "--max-num-seqs", "6" }, { "RADIANCE_LOG_STEPS=1", "RADIANCE_SCHED_PUB_PROMPT=2" }));
+        for (size_t i = 0; i < ps.size(); ++i) {
+            if (i == 2 || i == 3) (void)complete(one.port, tiny, 2);
+            ref.push_back(complete(one.port, *ps[i], 24));
+        }
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+        ref_plan = chunks_of(one.lead.output());
+    }
+    CHECK(ref_plan.size() >= 12);
+    struct Arm { int lanes; const char* cut; int bg; bool env_on; bool post; };
+    for (const Arm arm : { Arm{ 2, "0,2", 0, true, false }, Arm{ 4, "1,3", 2, false, true } }) {
+        std::vector<std::string> env = cat(kSplitEnv, { "RADIANCE_LOG_STEPS=1", "RADIANCE_SCHED_PUB_PROMPT=2", "RADIANCE_PP_SEG_AHEAD=0",
+                                                        "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_READY_FIRST=1",
+                                                        "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" });
+        if (arm.bg > 0) {
+            env.push_back("RADIANCE_PP_BG_LANE=2");
+            env.push_back("RADIANCE_PP_COLD_BG=2");
+        }
+        if (arm.env_on) env.push_back("RADIANCE_SCHED_PUB_INC=1");
+        Serving sv;
+        REQUIRE(sv.start(arm.cut, { "--max-num-seqs", "6", "--pp-lanes", std::to_string(arm.lanes) }, env));
+        std::vector<std::vector<int32_t>> got;
+        int posts = 0;
+        for (size_t i = 0; i < ps.size(); ++i) {
+            if (i == 2 || i == 3) {   /* POST arm: the first two prompts at 0 (today), the third at 1, the fourth at 0 again */
+                if (arm.post) {
+                    Call cl;
+                    std::string out;
+                    const int st = cl.send(sv.port, "/admin/fn4", json{ { "sched_pub_inc", i == 2 ? 1 : 0 } }.dump()) ? cl.read(&out) : -1;
+                    CHECK_EQ(st, 200);
+                    if (st == 200) ++posts;
+                    else fprintf(stderr, "    POST sched_pub_inc: %d %s\n", st, out.c_str());
+                }
+                (void)complete(sv.port, tiny, 2);
+            }
+            got.push_back(complete(sv.port, *ps[i], 24));
+        }
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        const std::vector<std::pair<int, int>> plan = chunks_of(llog);
+        int differ = 0;
+        REQUIRE_EQ(ref.size(), got.size());
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!ref[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        /* the per-prompt lines: '... N chunk publishes (tp8 loop D55b) took X ms on the host, the longest Y ms; K of them incremental' */
+        int lines = 0;
+        long long pubs = 0, incs = 0;
+        const char* key = " chunk publishes (tp8 loop D55b) took ";
+        for (size_t at = llog.find(key); at != std::string::npos; at = llog.find(key, at + 1)) {
+            const size_t o = llog.rfind(": ", at);
+            if (o != std::string::npos) pubs += std::atoll(llog.c_str() + o + 2);
+            const size_t k = llog.find(" of them incremental", at), k0 = llog.rfind("; ", k);
+            if (k != std::string::npos && k0 != std::string::npos) incs += std::atoll(llog.c_str() + k0 + 2);
+            ++lines;
+        }
+        fprintf(stderr, "    %d lanes, W(%s), PCI by %s: %d of %zu requests differ, plan %s (%zu chunks, one process %zu); %d prompt line(s): "
+                        "%lld chunk publishes, %lld incremental; KV copy %s\n", arm.lanes, arm.cut, arm.env_on ? "env" : "POST", differ,
+                ref.size(), plan == ref_plan ? "identical" : "DIFFERENT", plan.size(), ref_plan.size(), lines, pubs, incs,
+                flog.find("NOT the owner's bytes") == std::string::npos ? "byte-equal" : "DIFFERS");
+        CHECK_EQ(differ, 0);
+        CHECK(plan == ref_plan);
+        CHECK(lines >= 3);
+        CHECK(pubs >= 6);
+        if (arm.env_on) {
+            CHECK(llog.find("RADIANCE_SCHED_PUB_INC=1 (tp8 loop P61, lever PCI)") != std::string::npos);
+            CHECK_EQ(incs, pubs);
+        } else {
+            CHECK_EQ(posts, 2);
+            CHECK(incs > 0);     /* the third prompt's */
+            CHECK(incs < pubs);  /* the others' at 0 */
+        }
+        CHECK(flog.find("NOT the owner's bytes") == std::string::npos);
+        if (differ || plan != ref_plan)
+            fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 30).c_str());
+    }
+}
+
 TEST(p58_cold_bg_lends_a_lone_cold_prompts_chunks_to_idle_bg_lanes_with_one_process_tokens_and_plan) {
     REQUIRE(world().ok);
     const std::vector<int32_t> a = prompt_ids(5801, 700), b = prompt_ids(5802, 1000), d = prompt_ids(5804, 900);
