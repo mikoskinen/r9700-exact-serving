@@ -39,6 +39,7 @@
 #include "r4d_ar_gather_admit.h"
 #include "../../arch/deepseek41/ds41_walk_geom.h"
 #include <algorithm>
+#include <cstdarg>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -47,8 +48,19 @@
 #include <random>
 #include <string>
 #include <vector>
+#include <sched.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "r4d_ar_wide.h"   /* lever W1P's twin: R4D_AR_WIDE_MAX_BLOCKS, the instance's counter layout */
 
 extern "C" void r4d_conf_cnf(int on);   /* lever CNF (DRAFTER round 67): conf_cnf_kernel, the same bytes */
+/* lever W1P (DRAFTER round 127; DECODE review W46): the WMMA walk step whose last block gathers the keys (r4d_ds41_walk.hip) */
+extern "C" int r4d_ds41_walk_ag_launch(const RadArgs* a, RadStream stream, const long* ps, const long* pf, long my_scratch,
+                                       long my_flags, long seq_ctrs, long slot16, int rank, int drain, int acq, int pub);
+extern "C" void r4d_walk_wm(int on);
+extern "C" void r4d_walk_geo(int le, int pf, int tpw);
 
 namespace {
 
@@ -323,6 +335,236 @@ void fill_random(Walk& w, std::vector<uint16_t>& w1, std::vector<uint16_t>& w2, 
         w.anchor[0] = -1;
         w.anchor[(size_t)(w.S - 1) * w.astride] = w.V + 3;
     }
+}
+
+
+/* ---- Lever W1P (DRAFTER round 127, deepseek41 RADIANCE_DS41_DSPARK_W1P / dspark_mhr + 262144; DECODE review W46, 23.11.2026):
+ * libr4d's dspark_walk_step_ag -- the WMMA walk step whose LAST block runs ar_gather_4rank's one-shot protocol for the step's
+ * key slots (r4d_ds41_walk.hip walk_ag_tail: a ticket in the first key slot's bytes 8..11, a one-block sequence take, push
+ * (key, 0, 0) into slot [parity][rank] of every peer's scratch, publish 2 * seq, wait, place [s][w]) -- on FOUR ranks emulated
+ * in four PROCESSES over shared memory (the instance's scratch, flags and counters; the emulator's system-scope atomics are
+ * host atomics), against the pair it replaces: dspark_walk_step + the all_gather's bytes (rank w's whole 16-byte slot of
+ * sequence s at gath[s][w], r4d_ar_gather_Nrank.hip's placement at row 4). Every rank's tokens (padding columns included),
+ * every step's gathered rows (at a padded pitch too: the padding words untouched) and keys plane (the ticket word = the
+ * launch's block count, every other byte the pair's) must be the pair's; after all walks the instance's counters and flags
+ * must be those K ONE-BLOCK ar_gather_4rank launches leave (handshake word 0 = K, words 1.. 0, every parity word K, the
+ * landed counter 0; flag [0][src] = 2 K from every peer), so an all_gather that follows on the instance (a WSP pass's step 0,
+ * the next pass's gathers) stays in step. Forms: the four WMMA geometries (lever WKG's le / pf) at 1 / 2 / 4 tiles a wave
+ * (4-16 blocks a launch), S 1 / 5 / 8 / 16, blocks of 2 / 3 / 5 and a DHD cut (3 steps at the block's anchor pitch 5), a
+ * full and a partial last tile, two walks a geometry. */
+constexpr int kW1pRanks = 4, kW1pSlot = 16, kW1pMaxB = 5, kW1pNbw = R4D_AR_WIDE_MAX_BLOCKS;
+struct W1pInst {                                   /* one rank's all-gather instance (r4d_ar_entry.hip's buffers, at its layout) */
+    int4 scratch[2 * kW1pRanks * kW1pSlot];        /* slot [parity][source] at (parity * 4 + source) * slot16 */
+    unsigned flags[kW1pNbw * kW1pRanks + 2 * kW1pNbw];   /* [b][source] + the push-check words (unused by the gather) */
+    unsigned seq[2 * kW1pNbw + 1];                 /* handshake [0, nbw), parity [nbw, 2 nbw), landed [2 nbw] */
+};
+struct W1pRes {
+    long long bad_tok, bad_gath, bad_keys, bad_ticket, bad_ctr, launches, refused, cases;
+    int done;
+    char first[200];
+};
+struct W1pShared {
+    W1pInst inst[kW1pRanks];
+    uint64_t xk[kW1pRanks][kW1pMaxB][kW1pSlot * 2];   /* the pair's exchange: rank w's keys of step l, 16-byte slots */
+    unsigned bar_n, bar_gen;
+    W1pRes res[kW1pRanks];
+};
+struct W1pCfg { int V, S, steps, astride, le, pf, tpw, gp; };
+void w1p_barrier(W1pShared* sh) {
+    const unsigned g = __atomic_load_n(&sh->bar_gen, __ATOMIC_SEQ_CST);
+    if (__atomic_add_fetch(&sh->bar_n, 1u, __ATOMIC_SEQ_CST) == (unsigned)kW1pRanks) {
+        __atomic_store_n(&sh->bar_n, 0u, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&sh->bar_gen, 1u, __ATOMIC_SEQ_CST);
+    } else
+        while (__atomic_load_n(&sh->bar_gen, __ATOMIC_SEQ_CST) == g) sched_yield();
+}
+void w1p_note(W1pRes& r, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+void w1p_note(W1pRes& r, const char* fmt, ...) {
+    if (r.first[0]) return;
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(r.first, sizeof r.first, fmt, ap);
+    va_end(ap);
+}
+/* One rank's process: every config, the pair then W1P, twice. */
+int w1p_rank(W1pShared* sh, int rank, const std::vector<W1pCfg>& cfgs, const std::vector<Walk>& walks) {
+    W1pRes& res = sh->res[rank];
+    r4d_walk_wm(1);
+    long ps[3], pf[3];
+    for (int i = 0; i < 3; ++i) {
+        const int peer = i < rank ? i : i + 1;   /* ascending global rank without this one */
+        ps[i] = (long)(uintptr_t)sh->inst[peer].scratch;
+        pf[i] = (long)(uintptr_t)sh->inst[peer].flags;
+    }
+    W1pInst& me = sh->inst[rank];
+    for (size_t ci = 0; ci < cfgs.size(); ++ci) {
+        const W1pCfg& c = cfgs[ci];
+        const Walk& w = walks[ci];
+        r4d_walk_geo(c.le, c.pf, c.tpw);
+        const int S = c.S, B = c.steps, tp = B + 2, GP = c.gp;
+        const int64_t beg = sh_begin(w.V, kW1pRanks, rank), N = sh_extent(w.V, kW1pRanks, rank), lp = N + 3;
+        std::vector<float> lg((size_t)(S * B) * lp, 1e30f);
+        for (int i = 0; i < S * B; ++i)
+            for (int64_t j = 0; j < N; ++j) lg[(size_t)(i * lp + j)] = w.logits[(size_t)i * w.V + beg + j];
+        const unsigned blocks = N > 0 ? (unsigned)(((N + 15) / 16 + 4 * c.tpw - 1) / (4 * c.tpw)) : 1u;
+        for (int rep = 0; rep < 2; ++rep) {
+            std::vector<uint64_t> kp((size_t)B * S * 2, 0), ka((size_t)B * S * 2, 0);
+            std::vector<float> gpl((size_t)B * S * GP), gal((size_t)B * S * GP);
+            std::memset(gpl.data(), 0xA5, gpl.size() * 4);
+            std::memset(gal.data(), 0xA5, gal.size() * 4);
+            std::vector<int32_t> tpl((size_t)S * tp, -77), tal((size_t)S * tp, -77);
+            for (int form = 0; form < 2; ++form) {   /* 0: the pair (step + the all_gather's bytes), 1: W1P */
+                std::vector<uint64_t>& keys = form ? ka : kp;
+                std::vector<float>& gath = form ? gal : gpl;
+                std::vector<int32_t>& tok = form ? tal : tpl;
+                for (int l = 0; l <= B; ++l) {
+                    RadTensor t[8] = {
+                        mat(lg.data(), RAD_F32, (int64_t)S * B, N, lp),
+                        vec((void*)w.anchor.data(), RAD_I32, (int64_t)w.anchor.size()),
+                        l > 0 ? mat(gath.data() + (size_t)(l - 1) * S * GP, RAD_F32, S, 16, GP) : RadTensor{},
+                        mat((void*)w.w1, RAD_BF16, w.V, w.R, w.R),
+                        mat((void*)w.w2, RAD_BF16, w.V, w.R, w.R),
+                        l < B ? mat(keys.data() + (size_t)l * S * 2, RAD_F32, S, 4, 4) : RadTensor{},
+                        mat(tok.data(), RAD_I32, S, B, tp),
+                        l < B ? mat(gath.data() + (size_t)l * S * GP, RAD_F32, S, 16, GP) : RadTensor{},
+                    };
+                    RadParam p[13] = { pint("M", S), pint("step", l), pint("steps", B), pint("rank", w.R), pint("n_vocab", w.V),
+                                       pint("N", N), pint("vocab_off", beg), pint("world", kW1pRanks),
+                                       pint("anchor_stride", c.astride), RadParam{}, pint("form", 0),
+                                       pint("world_size", kW1pRanks), pint("numel", kW1pSlot * 4) };
+                    p[9].key = "dtype"; p[9].kind = RAD_P_STR; p[9].sval = "f32";
+                    RadArgs a{};
+                    a.t = t; a.p = p;
+                    const bool ag = form == 1 && l < B;
+                    a.n_t = ag ? 8 : 7;
+                    a.n_p = ag ? 13 : 11;
+                    int rc;
+                    if (ag) {
+                        a.rank = rank; a.world_size = kW1pRanks;
+                        rc = r4d_ds41_walk_ag_launch(&a, nullptr, ps, pf, (long)(uintptr_t)me.scratch, (long)(uintptr_t)me.flags,
+                                                     (long)(uintptr_t)me.seq, kW1pSlot, rank, 3, 0, 1);
+                        ++res.launches;
+                    } else
+                        rc = r4d_rad_dspark_walk_step(&a, nullptr);
+                    if (rc != RAD_OK) {
+                        ++res.refused;
+                        w1p_note(res, "cfg %zu rank %d form %d step %d: rc %d", ci, rank, form, l, rc);
+                        return 2;   /* the peers would wait at this step's gather: the parent's timeout ends them */
+                    }
+                    if (form == 0 && l < B) {   /* the all_gather: rank w's whole slot s at gath[s][w] */
+                        std::memcpy(sh->xk[rank][l], keys.data() + (size_t)l * S * 2, (size_t)S * 16);
+                        w1p_barrier(sh);
+                        for (int s2 = 0; s2 < S; ++s2)
+                            for (int r = 0; r < kW1pRanks; ++r)
+                                std::memcpy(&gath[(size_t)(l * S + s2) * GP + 4 * r], &sh->xk[r][l][s2 * 2], 16);
+                        w1p_barrier(sh);
+                    }
+                }
+            }
+            ++res.cases;
+            for (size_t i = 0; i < tpl.size(); ++i)
+                if (tpl[i] != tal[i]) {
+                    w1p_note(res, "cfg %zu rep %d rank %d: token [%zu][%zu] W1P %d, the pair %d", ci, rep, rank, i / tp, i % tp,
+                             tal[i], tpl[i]);
+                    ++res.bad_tok;
+                }
+            for (size_t i = 0; i < gpl.size(); ++i)
+                if (std::memcmp(&gpl[i], &gal[i], 4)) {
+                    w1p_note(res, "cfg %zu rep %d rank %d: gathered step %zu row %zu word %zu W1P %08x, the pair %08x", ci, rep, rank,
+                             i / ((size_t)S * GP), i / GP % S, i % GP, __builtin_bit_cast(unsigned, gal[i]),
+                             __builtin_bit_cast(unsigned, gpl[i]));
+                    ++res.bad_gath;
+                }
+            for (int l = 0; l < B; ++l)
+                for (int s2 = 0; s2 < S; ++s2)
+                    for (int q = 0; q < 2; ++q) {
+                        const size_t i = (size_t)(l * S + s2) * 2 + q;
+                        if (s2 == 0 && q == 1) {   /* the ticket: bytes 8..11 = the launch's blocks, 12..15 zero; the pair's zero */
+                            if (ka[i] != (uint64_t)blocks || kp[i] != 0) {
+                                w1p_note(res, "cfg %zu rep %d rank %d step %d: the ticket word %llx (want %x), the pair's %llx", ci, rep,
+                                         rank, l, (unsigned long long)ka[i], blocks, (unsigned long long)kp[i]);
+                                ++res.bad_ticket;
+                            }
+                        } else if (ka[i] != kp[i]) {
+                            w1p_note(res, "cfg %zu rep %d rank %d step %d: keys row %d u64 %d W1P %llx, the pair %llx", ci, rep, rank, l,
+                                     s2, q, (unsigned long long)ka[i], (unsigned long long)kp[i]);
+                            ++res.bad_keys;
+                        }
+                    }
+        }
+    }
+    /* the instance after K launches = after K one-block ar_gather_4rank launches (r4d_ar_seq_take at b 0 of 1) */
+    w1p_barrier(sh);
+    const unsigned K = (unsigned)res.launches;
+    for (int i = 0; i < 2 * kW1pNbw + 1; ++i) {
+        const unsigned want = i == 0 ? K : i < kW1pNbw ? 0u : i < 2 * kW1pNbw ? K : 0u;
+        if (me.seq[i] != want) { w1p_note(res, "rank %d: counter word %d = %u, want %u", rank, i, me.seq[i], want); ++res.bad_ctr; }
+    }
+    for (int i = 0; i < kW1pNbw * kW1pRanks; ++i) {
+        const unsigned want = i < kW1pRanks && i != rank ? 2u * K : 0u;
+        if (me.flags[i] != want) { w1p_note(res, "rank %d: flag word %d = %u, want %u", rank, i, me.flags[i], want); ++res.bad_ctr; }
+    }
+    res.done = 1;
+    return 0;
+}
+/* The four processes; returns failures (0 or 1). */
+int w1p_twin(std::mt19937& rng) {
+    const std::vector<W1pCfg> cfgs = {
+        { 4096, 1, 2, 2, 0, 0, 4, 16 },    /* S 1, the short block of 2, today's geometry, deepseek41's tight plane */
+        { 4096, 16, 5, 5, 0, 0, 4, 16 },   /* 16 sequences, the drafter's block of 5 */
+        { 4000, 5, 3, 3, 1, 0, 2, 20 },    /* a partial last tile (1000 a rank), le, 2 tiles a wave, a padded gathered pitch */
+        { 4096, 8, 3, 5, 0, 1, 1, 16 },    /* a DHD cut (3 of 5 at the block's pitch), pf, 1 tile a wave = 16 blocks */
+        { 4000, 16, 2, 2, 1, 1, 4, 20 },   /* le + pf, a padded pitch */
+        { 4096, 5, 5, 5, 1, 1, 1, 16 },
+    };
+    std::vector<Walk> walks(cfgs.size());
+    std::vector<std::vector<uint16_t>> t1(cfgs.size()), t2(cfgs.size());
+    for (size_t i = 0; i < cfgs.size(); ++i) {
+        Walk& w = walks[i];
+        w.V = cfgs[i].V; w.R = 256; w.S = cfgs[i].S; w.steps = cfgs[i].steps; w.astride = cfgs[i].astride;
+        fill_random(w, t1[i], t2[i], rng, 0.4f, 2.5f, i == 2);
+    }
+    void* m = mmap(nullptr, sizeof(W1pShared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) { std::printf("lever W1P twin: no shared memory\n"); ++g_cases; ++g_fails; return 1; }
+    W1pShared* sh = (W1pShared*)m;
+    std::memset(sh, 0, sizeof(W1pShared));
+    std::fflush(stdout);
+    std::fflush(stderr);
+    pid_t pid[kW1pRanks];
+    for (int r = 0; r < kW1pRanks; ++r) {
+        pid[r] = fork();
+        if (pid[r] == 0) {
+            alarm(600);   /* a gather that never completes: the transport traps first (R4D_AR_SPIN_MAX), this ends the rest */
+            _exit(w1p_rank(sh, r, cfgs, walks));
+        }
+    }
+    int st[kW1pRanks];
+    for (int r = 0; r < kW1pRanks; ++r) {
+        st[r] = -1;
+        if (pid[r] > 0) waitpid(pid[r], &st[r], 0);
+    }
+    W1pRes t{};
+    std::string ex, first;
+    bool up = true;
+    for (int r = 0; r < kW1pRanks; ++r) {
+        const W1pRes& x = sh->res[r];
+        t.bad_tok += x.bad_tok; t.bad_gath += x.bad_gath; t.bad_keys += x.bad_keys; t.bad_ticket += x.bad_ticket;
+        t.bad_ctr += x.bad_ctr; t.launches += x.launches; t.refused += x.refused; t.cases += x.cases;
+        const bool ok = pid[r] > 0 && WIFEXITED(st[r]) && WEXITSTATUS(st[r]) == 0 && x.done;
+        up = up && ok;
+        if (!ok) ex += " rank " + std::to_string(r) + (pid[r] <= 0 ? " not started" : WIFSIGNALED(st[r]) ? " killed by signal " +
+                       std::to_string(WTERMSIG(st[r])) : " exit " + std::to_string(WEXITSTATUS(st[r])));
+        if (first.empty() && x.first[0]) first = x.first;
+    }
+    const bool pass = up && !t.bad_tok && !t.bad_gath && !t.bad_keys && !t.bad_ticket && !t.bad_ctr && !t.refused;
+    ++g_cases;
+    std::printf("%-58s %lld walks a rank x 4 processes, %lld W1P launches: tokens %lld, gathered words %lld, keys %lld, tickets %lld, "
+                "counters / flags %lld differ%s%s%s%s\n", "lever W1P: walk + gather in one launch vs the pair, 4 ranks",
+                t.cases / kW1pRanks, t.launches, t.bad_tok, t.bad_gath, t.bad_keys, t.bad_ticket, t.bad_ctr,
+                ex.empty() ? "" : ";", ex.c_str(), first.empty() ? "" : "; first: ", first.c_str());
+    munmap(m, sizeof(W1pShared));
+    if (!pass) { ++g_fails; return 1; }
+    return 0;
 }
 
 }  // namespace
@@ -609,6 +851,8 @@ int main(int argc, char** argv) {
         std::printf("%-58s refused: %s (rc %d)\n", "the old 8-byte key row (row 2 f32), as on the cards", old != RAD_OK ? "yes" : "NO", old);
         if (old == RAD_OK) ++g_fails;
     }
+    /* ---- lever W1P: the walk step with its four-rank gather in its last block (four processes; R4D_W1P_TWIN=0 skips) */
+    if (!std::getenv("R4D_W1P_TWIN") || std::strcmp(std::getenv("R4D_W1P_TWIN"), "0")) w1p_twin(rng);
     std::printf("ds41 walk: %d case(s), %d failure(s)\n", g_cases, g_fails);
     return g_fails ? 1 : 0;
 }
