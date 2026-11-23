@@ -184,6 +184,9 @@ int LaneSet::wait_scan_locked(int lane, int d) {
                 me.queue_insert(me.waiting_, it->second);
                 m.lst.adm_home_us = now;
                 m.lst.adm_plans = 1;
+                /* tp8 loop P68: its whys count this lane's plans from here (another lane's walk tag means nothing here) */
+                for (int16_t& k : m.lst.adm_why) k = 0;
+                m.lst.adm_tag = 0;
             }
             ++moved;
             ++wst_n_;
@@ -1568,14 +1571,27 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
     /* tp8 loop P65: the wait at the scheduler split -- the first plan of the lane it waited in after its arrival, the plans of that
      * lane it waited through (the admitting one counted), the first plan of any decode lane after its arrival (the lane), the BG lanes
      * idle at its arrival, the lane lever WST took it from */
+    /* tp8 loop P68: why the plans of its lane before the admitting one did not admit it (counts; 'unattributed' = plans no walk named) */
+    std::string p68;
+    if (s.arrived_us > 0 && s.lst.adm_home_us > 0) {
+        int named = 0;
+        for (int k = 0; k < Scheduler::kAwN; ++k)
+            if (s.lst.adm_why[k]) {
+                p68 += fmt("%s%s %d", p68.empty() ? "" : ", ", adm_why_name(k), (int)s.lst.adm_why[k]);
+                named += s.lst.adm_why[k];
+            }
+        if (const int un = (int)s.lst.adm_plans - 1 - named; un > 0) p68 += fmt("%sunattributed %d", p68.empty() ? "" : ", ", un);
+        p68 = fmt("; tp8 loop P68: its lane's plans that did not admit it: %s", p68.empty() ? "none" : p68.c_str());
+    }
     const std::string p65 =
         s.arrived_us > 0 && s.lst.adm_home_us > 0
             ? fmt("; tp8 loop P65: its lane's first plan %.1f ms after its arrival, admitted at that lane's plan %d; any decode lane's "
-                  "first plan %.1f ms (lane %d); BG lanes idle at its arrival %d%s",
+                  "first plan %.1f ms (lane %d); BG lanes idle at its arrival %d%s%s",
                   (double)(s.lst.adm_home_us - s.arrived_us) / 1000.0, (int)s.lst.adm_plans,
                   s.lst.adm_any_us > 0 ? (double)(s.lst.adm_any_us - s.arrived_us) / 1000.0 : -1.0, (int)s.lst.adm_any_lane,
                   (int)s.lst.bg_idle_arr,
-                  s.lst.wst_from >= 0 ? fmt("; taken from lane %d's queue (lever WST, fn4 pp_wait_steal)", (int)s.lst.wst_from).c_str() : "")
+                  s.lst.wst_from >= 0 ? fmt("; taken from lane %d's queue (lever WST, fn4 pp_wait_steal)", (int)s.lst.wst_from).c_str() : "",
+                  p68.c_str())
             : std::string();
     /* tp8 loop P67: its MIXED chunks beside decode rows that stayed home for a prefix restore / a cone replay (no BG lane takes one) */
     const std::string p67 =

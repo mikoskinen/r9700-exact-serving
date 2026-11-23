@@ -2817,6 +2817,22 @@ void Scheduler::prd_close(SchedReq& s) {
 /* ------------------------------------------------------------------ admission */
 /* Admission checks the KV budget before a request enters running; a request admitted without the
  * blocks to run would be preempted on its first step, a full recompute for nothing. */
+/* tp8 loop P68: why a plan of a waiting request's lane did not admit it (the lanes line names the counts) */
+const char* Scheduler::adm_why_name(int k) {
+    static_assert(kAwN == (int)(sizeof(SchedReq::LaneStats::adm_why) / sizeof(int16_t)), "SchedReq::lst.adm_why holds one count a why");
+    static const char* const n[kAwN] = { "a prefill hold (--prefill-interleave)", "a co-batch hold (CBH)", "the step preempted",
+                                         "the plan full of sequences", "no budget left (or a restore's wait)", "no free card on its lane",
+                                         "the pool cannot hold its whole prompt", "behind a refused request", "a prefix-publish hold (D55b)",
+                                         "other (a span step, sched_srf, NOA, media)" };
+    return k >= 0 && k < kAwN ? n[k] : "?";
+}
+void Scheduler::adm_note(SchedReq& s, int why) {
+    if (!lanes_ || n_lanes_ <= 1 || lanes_->is_bg(lane_) || s.admitted_us || s.lst.adm_tag == adm_walk_ || why < 0 || why >= kAwN)
+        return;
+    s.lst.adm_tag = adm_walk_;
+    if (s.lst.adm_why[why] < INT16_MAX) ++s.lst.adm_why[why];
+}
+
 int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t whole_max) {
     Request& r = *s.req;
 
@@ -4235,6 +4251,10 @@ const RadBatch* Scheduler::step() {
     /* lever DST (sched_short_bypass): a held step admits too, but only a waiting request whose uncached rest is one whole
      * piece of its alone plan of at most bypass_now_ rows (admit_one's whole_max); the rest of the queue keeps its place. */
     const bool bypass = hold_prefill && bypass_now_ > 0;
+    /* tp8 loop P68: this plan's admission walk, for the lanes line's why (a decode lane under lanes only; adm_note) */
+    const bool aw_on = lanes_ && n_lanes_ > 1 && !lanes_->is_bg(lane_);
+    if (aw_on) ++adm_walk_;
+    int aw_end = -1;   /* why the walk stopped short of the queue's end (AdmWhy), -1: it reached the end or did not run */
     /* lever CBH (fn4 sched_cb_hold_ms): on a step that would ask the queue, a co-batch hold may keep it from asking (cbh_decide);
      * once it ends the walk below runs as without the switch. Off with no hold standing: not entered. */
     bool cb_held = false;
@@ -4253,19 +4273,20 @@ const RadBatch* Scheduler::step() {
         while (at < waiting_.size() &&
                (int64_t)plan_.e.size() < cfg_.max_seqs && (budget > 0 || noa_room() > 0)) {
             /* A step planned for one prefill holds that one (span_now_ above). */
-            if (cfg_.prefill_span > 1 && span_now_ && !plan_.e.empty()) break;
+            if (cfg_.prefill_span > 1 && span_now_ && !plan_.e.empty()) { aw_end = kAwOther; break; }
             int32_t slot = waiting_[at];
             SchedReq& s = *reqs_[(size_t)slot];
             /* lever DST: on a held step only a fresh request not turned away before is asked */
             if (bypass && (s.bypass_no || !s.req || s.req->embed || s.req->media ||
-                           s.req->state == ReqState::Preempted)) { ++at; continue; }
+                           s.req->state == ReqState::Preempted)) { adm_note(s, kAwHold); ++at; continue; }
             /* lever NOA: a displacement step admits only a starved request (the one it displaced the others for) */
-            if (noa_disp_ && !s.noa_starved) { ++at; continue; }
+            if (noa_disp_ && !s.noa_starved) { adm_note(s, kAwOther); ++at; continue; }
             /* tp8 loop P44 (fn4 sched_srf 2): a waiting prompt not ahead of the chosen one keeps its place */
-            if (srf_holds(s)) { ++at; continue; }
+            if (srf_holds(s)) { adm_note(s, kAwOther); ++at; continue; }
             /* tp8 loop D55b (RADIANCE_SCHED_PUB_HOLD_MS): a running sibling is computing this prompt's head -- wait for it */
             if (pub_hold_us_ > 0 && pub_holds(s)) {
                 if (!s.pub_held) { s.pub_held = true; ++pub_hold_n_; }
+                adm_note(s, kAwPub);
                 ++at;
                 continue;
             }
@@ -4283,7 +4304,7 @@ const RadBatch* Scheduler::step() {
             }
             /* Media first: a request whose items are not encoded keeps its place and the next is
              * asked; the engine encodes before the next step (encodes_pending). */
-            if (s.req->media && !media_ready(s)) { ++at; continue; }
+            if (s.req->media && !media_ready(s)) { adm_note(s, kAwOther); ++at; continue; }
             /* Leave one share for the next queued request when there is one and a slot for it
              * (busy_cap). Embed inputs are whole-or-nothing, so a share could only turn their
              * admission into a refusal. */
@@ -4293,13 +4314,14 @@ const RadBatch* Scheduler::step() {
                     ? share_tok : 0;
             admit_full_ = 0;
             admit_next_step_ = false;
+            const bool aw_nocard = s.card < 0 && free_cards_.empty();   /* tp8 loop P68: admit_one's first refusal */
             const int as = admit_one(s, budget, bypass ? 0 : areserve, bypass ? bypass_now_ : 0);
             /* tp8 loop P44: the KV valve for a chosen waiting prompt the pool cannot take now (it chooses nobody until admitted) */
             if (as == RAD_OK) s.srf_kv = false;
             else if (as == kAdmitWait && srf_on_ && slot == srf_wslot_) s.srf_kv = true;
             /* lever DST: a request the bypass does not take keeps its place for the next ordinary admission, and the
              * walk asks the one behind it */
-            if (bypass && as != RAD_OK) { ++at; continue; }
+            if (bypass && as != RAD_OK) { adm_note(s, kAwHold); ++at; continue; }
             if (bypass) ++n_bypassed_;
             /* A preempted request waiting for its whole-recompute gate lets the next one be asked;
              * an overdue one does not. The room the overdue path made this step is for it, and a
@@ -4308,7 +4330,8 @@ const RadBatch* Scheduler::step() {
              * same victim was forced off and re-admitted 26 times in 16 s while the overdue request
              * waited. */
             if (as == kAdmitWait) {
-                if (s.req->state == ReqState::Preempted && preempt_wait_overdue(s)) break;
+                adm_note(s, kAwKv);   /* tp8 loop P68 */
+                if (s.req->state == ReqState::Preempted && preempt_wait_overdue(s)) { aw_end = kAwBehind; break; }
                 ++at;
                 continue;
             }
@@ -4330,7 +4353,11 @@ const RadBatch* Scheduler::step() {
                               "overdue preempted prefill could not be admitted on an idle engine");
                 continue;
             }
-            if (as < 0) break;                     /* head of line: do not admit behind it */
+            if (as < 0) {                          /* head of line: do not admit behind it */
+                adm_note(s, as == RAD_E_FULL ? (aw_nocard ? kAwCard : kAwBudget) : kAwOther);   /* tp8 loop P68 */
+                aw_end = kAwBehind;
+                break;
+            }
             if (admit_full_ > s.sched_tokens && capped_at < 0) {
                 capped_at = (int32_t)plan_.e.size();
                 capped_full = admit_full_;
@@ -4370,6 +4397,9 @@ const RadBatch* Scheduler::step() {
             took_.push_back(at);
             ++at;
         }
+        /* tp8 loop P68: the walk ended on its own condition with requests left: the plan's sequences or its budget */
+        if (aw_end < 0 && at < waiting_.size())
+            aw_end = (int64_t)plan_.e.size() >= cfg_.max_seqs ? kAwSeqs : kAwBudget;
         /* lever CBH's mix counts (any setting): steps that admitted two or more waiting requests, and steps that admitted one */
         if (took_.size() >= 2) { ++cbh_n_[7]; cbh_n_[8] += (int64_t)took_.size(); }
         else if (took_.size() == 1) ++cbh_n_[9];
@@ -4382,6 +4412,12 @@ const RadBatch* Scheduler::step() {
             }
             waiting_.resize(w);
         }
+    }
+    /* tp8 loop P68: every fresh waiting request of this lane that this plan did not admit and the walk did not name: the plan's why */
+    if (aw_on) {
+        const int why = preempted_here ? kAwPre : cb_held ? kAwCbh : hold_prefill && !bypass ? kAwHold : aw_end >= 0 ? aw_end : kAwOther;
+        for (int32_t slot : waiting_)
+            if (SchedReq* q = reqs_[(size_t)slot].get(); q && q->req && !q->admitted_us && q->lst.adm_tag != adm_walk_) adm_note(*q, why);
     }
 
     /* Budget the held-back chunk reserved for others but they did not use goes back to it. The

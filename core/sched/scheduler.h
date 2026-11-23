@@ -218,6 +218,10 @@ struct SchedReq {
         int16_t adm_any_lane = -1, bg_idle_arr = -1, wst_from = -1;
         /* tp8 loop P67: its chunks beside decode rows kept home (never lent to a BG lane) for a snapshot restore / a cone replay */
         int16_t kept_restore = 0, kept_cr = 0;
+        /* tp8 loop P68: the plans of its lane that did not admit it (the P65 split's plans less the admitting one), by why --
+         * Scheduler::AdmWhy (adm_why_name); adm_tag = the admission walk of that lane that counted it last (one count a plan) */
+        int16_t adm_why[10] = {};
+        uint32_t adm_tag = 0;
     } lst;
     /* tp8 dev D11 (RADIANCE_PP_BG_HOLD_MS): when this newcomer was first held out of its home's MIXED step for the BG lanes'
      * room (mono us; 0: not held). Cleared when it is lent to a BG lane or runs at home. */
@@ -1552,6 +1556,15 @@ private:
     /* Positive sentinel from admit_one: the request waits (its context is still being read off
      * disk, or a preempted prefill has no room yet) and the walk may ask the one behind it. */
     static constexpr int kAdmitWait = 1;
+    /* tp8 loop P68 (log only): why a plan of a waiting request's lane did not admit it, counted a request a plan for the lanes line
+     * (a decode lane under --pp-lanes only): the step held prefill (--prefill-interleave's decode-only steps; lever DST's bypass not
+     * taking it), lever CBH's co-batch hold, the step preempted, the plan full of sequences, no budget left for its chunk (or a
+     * restore waiting a step), no free card on its lane, the pool cannot hold its whole prompt (admit_one's kAdmitWait), behind a
+     * refused request at the queue's head, D55b's prefix-publish hold, anything else (a span step, sched_srf, NOA, media). */
+    enum AdmWhy { kAwHold = 0, kAwCbh, kAwPre, kAwSeqs, kAwBudget, kAwCard, kAwKv, kAwBehind, kAwPub, kAwOther, kAwN };
+    static const char* adm_why_name(int k);
+    uint32_t adm_walk_ = 0;   /* this lane's admission walks (tp8 loop P68), the tag a request carries once a walk counted it */
+    void adm_note(SchedReq& s, int why);
     /* The queue positions one step's admission took, kept to reuse the allocation. */
     std::vector<size_t> took_;
     /* A step's prefill entries while step() moves its decode entries first; reserved at init,
