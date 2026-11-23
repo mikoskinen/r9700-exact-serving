@@ -89,7 +89,10 @@ struct PfTimeline {
     enum Kind : uint8_t { kA, kB, kC, kD };
     static constexpr size_t kCap = 2048;
     struct Rec { RadEvent ev; uint8_t kind; uint64_t seq; int ci; };
-    struct Chunk { int64_t rows = 0, ctx = 0; float gap_a = -1, head = -1, gap_c = -1, tail = -1, issue = -1; };   /* issue: tp8 loop P31 */
+    struct Chunk { int64_t rows = 0, ctx = 0; float gap_a = -1, head = -1, gap_c = -1, tail = -1, issue = -1;   /* issue: tp8 loop P31 */
+                   /* tp8 loop R78: a second event at the head's start kept to the tail's start (another lane's parts may run between,
+                    * so A -> C is not a pair of neighbouring records), with the host times of both releases */
+                   RadEvent ak = nullptr; uint64_t ha_ns = 0, hc_ns = 0; float a2c = -1; };
     struct Prompt {
         std::vector<Chunk> ch;
         double plan = 0, rel = 0, issue = 0, tissue = 0, fin = 0;
@@ -106,6 +109,7 @@ struct PfTimeline {
     int64_t dropped = 0, unread = 0;
 
     ~PfTimeline() {
+        for (auto& kv : by_seq) release(kv.second);   /* tp8 loop R78: the kept head starts back to the pool */
         for (RadEvent e : pool) rad_event_destroy(e);
         for (const Rec& r : recs) rad_event_destroy(r.ev);
         if (last.ev) rad_event_destroy(last.ev);
@@ -118,6 +122,18 @@ struct PfTimeline {
         ++made;
         return e;
     }
+    /* tp8 loop R78: the chunk's head start, kept (recorded right behind its A) */
+    void keep_a(Chunk& c) {
+        RadEvent e = take();
+        if (!e) { ++dropped; return; }
+        if (rad_event_record(e, s) < 0) { pool.push_back(e); ++dropped; return; }
+        c.ak = e;
+        c.ha_ns = rad_mono_ns();
+    }
+    void release(Prompt& P) {
+        for (Chunk& c : P.ch)
+            if (c.ak) { pool.push_back(c.ak); c.ak = nullptr; }
+    }
     void mark(Kind k, uint64_t seq, int ci) {
         RadEvent e = take();
         if (!e) { ++dropped; return; }
@@ -129,6 +145,19 @@ struct PfTimeline {
         while (!recs.empty() && rad_event_query(recs.front().ev) == 1) {
             const Rec r = recs.front();
             recs.pop_front();
+            if (r.kind == kC) {   /* tp8 loop R78: the chunk's head start -> this tail start, on the card */
+                auto it = by_seq.find(r.seq);
+                if (it != by_seq.end() && r.ci >= 0 && (size_t)r.ci < it->second.ch.size()) {
+                    Chunk& c = it->second.ch[(size_t)r.ci];
+                    if (c.ak) {
+                        float ms = 0.0f;
+                        if (rad_event_elapsed_ms(c.ak, r.ev, &ms) < 0) ++unread;
+                        else c.a2c = ms;
+                        pool.push_back(c.ak);
+                        c.ak = nullptr;
+                    }
+                }
+            }
             if (last.ev && last.seq == r.seq) {
                 float ms = 0.0f;
                 auto it = by_seq.find(r.seq);
@@ -203,6 +232,24 @@ static void pf_finish(PfTimeline* tl, const RadBatch* b, uint64_t t0, bool tok) 
         RAD_INFO("prefill timeline request %llu chunks %zu-%zu (rows@context: idle before | head ms, idle before | tail ms; "
                  "-1 = not read): %s", (unsigned long long)seq, k0, std::min(n, k0 + 16) - 1, t.c_str());
     }
+    /* tp8 loop R78: per chunk, the host's head release -> tail release (X) beside the card's head start -> tail start (Y): X - Y = the
+     * head's queue on the leader's card less the tail's (the tail's own queue is a few ms: its release -> the first token = the tail
+     * + the commit), and Y - head = head end -> tail start (X1, the follower's queue and passes, X2) */
+    for (size_t k0 = 0; k0 < n; k0 += 16) {
+        std::string t;
+        int read = 0;
+        for (size_t k = k0; k < n && k < k0 + 16; ++k) {
+            const PfTimeline::Chunk& c = P.ch[k];
+            const double x = c.hc_ns > c.ha_ns && c.ha_ns ? (double)(c.hc_ns - c.ha_ns) / 1e6 : -1.0;
+            if (c.a2c >= 0 && x >= 0) ++read;
+            t += fmt("%s%zu: %.1f|%.1f|%.1f", k > k0 ? "  " : "", k, x, (double)c.a2c,
+                     c.a2c >= 0 && c.head >= 0 ? (double)(c.a2c - c.head) : -1.0);
+        }
+        RAD_INFO("prefill timeline request %llu head -> tail (RADIANCE_PP_PF_TIMELINE=1, tp8 loop R78) chunks %zu-%zu (host head release -> "
+                 "tail release | card head start -> tail start | head end -> tail start ms; -1 = not read; %d read): %s",
+                 (unsigned long long)seq, k0, std::min(n, k0 + 16) - 1, read, t.c_str());
+    }
+    tl->release(pit->second);
     tl->by_seq.erase(pit);
 }
 
@@ -846,7 +893,10 @@ int Engine::lane_head(int lane, const RadBatch* b) {
     int pf_ci = -1;
     uint64_t pf1 = 0;
     if (pfe) {   /* the ranks wait at the barrier: rank 0's stream is the engine thread's to record on */
-        if (pf_tl_->by_seq.size() > 64) pf_tl_->by_seq.erase(pf_tl_->by_seq.begin());   /* prompts never finished */
+        if (pf_tl_->by_seq.size() > 64) {   /* prompts never finished */
+            pf_tl_->release(pf_tl_->by_seq.begin()->second);
+            pf_tl_->by_seq.erase(pf_tl_->by_seq.begin());
+        }
         pfp = &pf_tl_->by_seq[pfe->seq];
         pf_ci = (int)pfp->ch.size();
         PfTimeline::Chunk c;
@@ -858,6 +908,7 @@ int Engine::lane_head(int lane, const RadBatch* b) {
         pf1 = rad_mono_ns();
         pfp->rel += (double)(pf1 - pf0) / 1e6;
         pf_tl_->mark(PfTimeline::kA, pfe->seq, pf_ci);
+        pf_tl_->keep_a(pfp->ch[(size_t)pf_ci]);   /* tp8 loop R78 */
     }
     if (pp_ni_) {
         pp_ni_->tag(PpNodeIdle::kPartHead, b->phase, b->n_seq, b->n_tok);   /* tp8 loop D68 */
@@ -2817,7 +2868,10 @@ int Engine::lane_tail_issue(int lane, const RadBatch* b, StepOut& so, std::vecto
     }
     step_batch_.store(b, std::memory_order_release);
     const uint64_t t0 = pp_stamps_ ? rad_mono_ns() : 0;
-    if (pfp) pf_tl_->mark(PfTimeline::kC, pf_seq, pf_ci);
+    if (pfp) {
+        if (pf_ci >= 0 && (size_t)pf_ci < pfp->ch.size()) pfp->ch[(size_t)pf_ci].hc_ns = rad_mono_ns();   /* tp8 loop R78 */
+        pf_tl_->mark(PfTimeline::kC, pf_seq, pf_ci);
+    }
     if (pp_ni_) {   /* tp8 loop D68: the tail with its logits + sampler (the sampler alone when its model part went ahead) */
         pp_ni_->tag(model_done ? PpNodeIdle::kPartSampler : PpNodeIdle::kPartTail, b->phase, b->n_seq, b->n_tok);
         pp_ni_->begin();              /* tp8 dev D8: the tail, its drafter and its step end */

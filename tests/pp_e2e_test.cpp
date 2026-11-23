@@ -2353,6 +2353,17 @@ TEST(the_prefill_timeline_names_a_cold_prompts_chunks_and_serves_one_process_tok
         CHECK(llog.find("prefill timeline request ") != std::string::npos);   /* the per-chunk lines */
         fprintf(stderr, "    %s lanes W(%s): tokens %s, plan %s\n    %s\n", lanes, cut, got == ref ? "identical" : "DIFFERENT",
                 chunks_of(llog) == ref_plan ? "identical" : "DIFFERENT", line.c_str());
+        /* tp8 loop R78: the head -> tail line, every chunk of the first 16 read (host releases and the card's head start -> tail start) */
+        const size_t ht = llog.find("head -> tail (RADIANCE_PP_PF_TIMELINE=1, tp8 loop R78) chunks 0-");
+        CHECK(ht != std::string::npos);
+        if (ht != std::string::npos) {
+            const std::string hl = llog.substr(ht, llog.find('\n', ht) - ht);
+            char hwant[32];
+            std::snprintf(hwant, sizeof hwant, "; %zu read): 0: ", std::min<size_t>(ref_plan.size(), 16));
+            CHECK(hl.find(hwant) != std::string::npos);
+            CHECK(hl.find("|-1.0|") == std::string::npos);   /* no card A -> C unread */
+            fprintf(stderr, "    %s\n", hl.c_str());
+        }
         /* tp8 loop P22: the follower's side -- the same switch there times the prompt's lone prefill passes (as many as the
          * plan's chunks, every one read, its rows), printed once the prompt's first decode step arrived */
         const std::string flog = sv.fol.output();
