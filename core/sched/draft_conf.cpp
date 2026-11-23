@@ -30,7 +30,20 @@ Policy policy_of(int v) {
     return p;
 }
 
+/* lever VLH2 (DRAFTER round 128): the two-tier value 10^7 x N2 + 10^5 x (V2 - 300) + 1000 x N1 + V1 */
+static bool split2_parts(int v, int* n2, int* v2, int* n1, int* v1) {
+    if (v < 10000000) return false;
+    const int a = v / 10000000, b = (v / 100000) % 100, c = (v / 1000) % 100, d = v % 1000;
+    if (a < 3 || a > 64 || c < 2 || c >= a || d < 300 || d > 399) return false;
+    if (n2) *n2 = a;
+    if (v2) *v2 = 300 + b;
+    if (n1) *n1 = c;
+    if (v1) *v1 = d;
+    return true;
+}
+
 bool split_ok(int v) {
+    if (v >= 10000000) return split2_parts(v, nullptr, nullptr, nullptr, nullptr);
     if (v < 1000) return false;
     const int n = v / 1000, b = v % 1000;
     return n >= 2 && n <= 64 && b >= 300 && b <= 399;
@@ -39,6 +52,14 @@ bool split_ok(int v) {
 int effective(int v, int decoded, bool* hi) {
     if (hi) *hi = false;
     if (!split_ok(v)) return v;
+    int n2 = 0, v2 = 0, n1 = 0, v1 = 0;
+    if (split2_parts(v, &n2, &v2, &n1, &v1)) {   /* lever VLH2: the upper tier first, then the lower, else the gate */
+        if (decoded >= n2 || decoded >= n1) {
+            if (hi) *hi = true;
+            return decoded >= n2 ? v2 : v1;
+        }
+        return 1;
+    }
     if (decoded >= v / 1000) {
         if (hi) *hi = true;
         return v % 1000;
