@@ -852,6 +852,14 @@ void Scheduler::lane_split_own() {
             if (e.n_tokens > c.lst.rows_max) c.lst.rows_max = e.n_tokens;
             c.lst.rows_sum += e.n_tokens;
         }
+        /* tp8 loop P67: a newcomer's rest beside decode rows that M8 / LBG keep home for its prefix hit -- a snapshot restore or a
+         * PSK-CR cone replay rides only its home's step (the Claude Code follow-up turn): counted for its lanes line */
+        if (bg && !lanes_->is_bg(lane_) && !lanes_->relay_bg(lane_) && plan_.phase == RAD_PHASE_MIXED && e.home < 0 && e.is_prefill &&
+            e.slot >= 0 && (size_t)e.slot < reqs_.size() && reqs_[(size_t)e.slot] && reqs_[(size_t)e.slot]->req) {
+            SchedReq& c = *reqs_[(size_t)e.slot];
+            if (e.cr_replay) ++c.lst.kept_cr;
+            else if (e.ckpt_restore >= 0) ++c.lst.kept_restore;
+        }
         /* tp8 dev M8 (RADIANCE_PP_BG_LANE=1): a newcomer's whole rest beside decode rows, lent whole to the BG lane (an inner
          * tail snapshot -- lever TI -- goes with it and commits there, as a lent cold chunk's does) */
         if (bg && !lanes_->is_bg(lane_) && !lanes_->relay_bg(lane_) && plan_.phase == RAD_PHASE_MIXED && e.home < 0 && e.is_prefill && e.produces_token &&
@@ -1530,7 +1538,8 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
     int32_t refused = 0;
     for (int k = 0; k < LaneSet::kWhyN; ++k) refused += s.lst.why[k];
     /* tp8 loop P59 (a): also a prompt of two or more home chunks beside decode rows (a long prompt under load) */
-    if (s.lst.lent == 0 && refused == 0 && s.lst.mixed < 2 && s.lst.long_held == 0 && s.lst.long_home == 0) { s.lst.t0_us = 0; return; }
+    if (s.lst.lent == 0 && refused == 0 && s.lst.mixed < 2 && s.lst.long_held == 0 && s.lst.long_home == 0 && s.lst.kept_restore == 0 &&
+        s.lst.kept_cr == 0) { s.lst.t0_us = 0; return; }
     std::string why;
     for (int k = 0; k < LaneSet::kWhyN; ++k)
         if (s.lst.why[k]) why += fmt("%s%s %d", why.empty() ? "" : ", ", LaneSet::why_name(k), (int)s.lst.why[k]);
@@ -1568,9 +1577,15 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
                   (int)s.lst.bg_idle_arr,
                   s.lst.wst_from >= 0 ? fmt("; taken from lane %d's queue (lever WST, fn4 pp_wait_steal)", (int)s.lst.wst_from).c_str() : "")
             : std::string();
+    /* tp8 loop P67: its MIXED chunks beside decode rows that stayed home for a prefix restore / a cone replay (no BG lane takes one) */
+    const std::string p67 =
+        s.lst.kept_restore || s.lst.kept_cr
+            ? fmt("; tp8 loop P67: %d chunk(s) kept home beside decode rows for a snapshot restore, %d for a cone replay (M8 / LBG lend neither)",
+                  (int)s.lst.kept_restore, (int)s.lst.kept_cr)
+            : std::string();
     RAD_INFO("lanes: request %llu's prompt of %lld tokens: %d chunk(s) planned by its lane %d, %d lent to other lanes%s; "
              "%s; first chunk's plan to its first token %.1f ms; at the scheduler %.1f ms before that plan (admitted after %.1f "
-             "ms; -1 = not stamped)%s%s%s%s", (unsigned long long)s.req->id,
+             "ms; -1 = not stamped)%s%s%s%s%s", (unsigned long long)s.req->id,
              (long long)s.req->prompt.size(), (int)s.lst.home, lane_, (int)s.lst.lent,
              s.lst.lent_bg ? fmt(" (%d of them to BG lanes: lever CDP, fn4 pp_cold_bg)", (int)s.lst.lent_bg).c_str() : "",
              why.empty() ? "every chunk after a home chunk lent" : why.c_str(),
@@ -1579,7 +1594,7 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
                  ? fmt("; fn4 sched_srf (tp8 loop P44): sat out %d plan(s) of its lane, admission held %d", (int)s.lst.srf_out,
                        (int)s.lst.srf_held).c_str()
                  : "",
-             p59.c_str(), lbg.c_str(), p65.c_str());
+             p59.c_str(), lbg.c_str(), p65.c_str(), p67.c_str());
     s.lst.t0_us = 0;
 }
 

@@ -216,6 +216,8 @@ struct SchedReq {
         int64_t adm_home_us = 0, adm_any_us = 0;
         int32_t adm_plans = 0;
         int16_t adm_any_lane = -1, bg_idle_arr = -1, wst_from = -1;
+        /* tp8 loop P67: its chunks beside decode rows kept home (never lent to a BG lane) for a snapshot restore / a cone replay */
+        int16_t kept_restore = 0, kept_cr = 0;
     } lst;
     /* tp8 dev D11 (RADIANCE_PP_BG_HOLD_MS): when this newcomer was first held out of its home's MIXED step for the BG lanes'
      * room (mono us; 0: not held). Cleared when it is lent to a BG lane or runs at home. */

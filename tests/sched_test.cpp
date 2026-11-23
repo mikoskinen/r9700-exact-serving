@@ -16288,6 +16288,83 @@ TEST(lanes_wait_steal_takes_a_fresh_waiting_request_from_another_decode_lane) {
     }
 }
 
+/* tp8 loop P67: a follow-up turn under load -- a newcomer whose admission restores a snapshot (a prefix hit at a linear checkpoint),
+ * planned beside its lane's decoders, is never lent to a BG lane (M8's kBgRestore): it runs home in a MIXED step, and its lanes line
+ * now names it ('tp8 loop P67: 1 chunk(s) kept home beside decode rows for a snapshot restore') with the P65 split; a fresh newcomer of
+ * the same length beside the same decoders goes whole to a BG lane and its line carries no P67 part. 4 lanes BG 2, a linear group on
+ * the 512 grid, the fake cache's hit at 512 tokens from slot 3. */
+TEST(lanes_a_restore_newcomer_beside_decode_rows_stays_home_and_its_lanes_line_says_so) {
+    struct Env {
+        ~Env() { unsetenv("RADIANCE_PP_BG_LANE"); }
+    } env;
+    setenv("RADIANCE_PP_BG_LANE", "2", 1);
+    Lanes L;
+    L.grid = 512;
+    L.prefix = true;
+    L.seqs = 8;
+    REQUIRE_EQ(L.start(4), RAD_OK);
+    auto others = [&](int l) {
+        std::vector<int> o;
+        for (int j = 1; j < 4; ++j) o.push_back((l + j) % 4);
+        return o;
+    };
+    std::vector<uint64_t> dec;
+    for (int k = 0; k < 2; ++k) dec.push_back(L.submit(0, 24 + 8 * k, 100000, 21000 + 1000 * k));
+    auto round = [&]() {
+        std::vector<int> fl;
+        for (int l = 0; l < 4; ++l)
+            if (L.plan(l, others(l))) fl.push_back(l);
+        for (int l : fl) CHECK(L.commit(l, 7) >= 0);
+    };
+    for (int k = 0; k < 6; ++k) round();
+    for (uint64_t d : dec) CHECK(L.req(0, d) && L.req(0, d)->state == ReqState::Running && !L.req(0, d)->output.empty());
+    int restore_home = 0, restore_bg = 0;
+    uint64_t w = 0, f = 0;
+    const std::string log = stderr_of([&] {
+        /* the follow-up turn: a hit at 512 (attention + the linear snapshot in slot 3), 48 rows to run */
+        L.pc.seed(512);
+        L.pc.lin = 512;
+        L.pc.src = 3;
+        w = L.submit(0, 560, 2, 30000);
+        REQUIRE(w != 0);
+        for (int k = 0; k < 40 && L.req(0, w) && L.req(0, w)->output.empty(); ++k) {
+            std::vector<int> fl;
+            for (int l = 0; l < 4; ++l)
+                if (L.plan(l, others(l))) {
+                    fl.push_back(l);
+                    for (const StepEntry& e : L.at(l).plan().e)
+                        if (e.seq == w && e.is_prefill && e.ckpt_restore >= 0) ++(l == 0 ? restore_home : restore_bg);
+                }
+            for (int l : fl) CHECK(L.commit(l, 7) >= 0);
+        }
+        /* a fresh newcomer of the same length (no hit: the fake cache emptied) */
+        L.pc.attn = 0;
+        L.pc.lin = 0;
+        L.pc.src = -1;
+        L.pc.seeded.clear();
+        f = L.submit(0, 560, 2, 40000);
+        REQUIRE(f != 0);
+        for (int k = 0; k < 80 && L.req(0, f) && L.req(0, f)->output.empty(); ++k) round();
+    });
+    CHECK_EQ(restore_home, 1);
+    CHECK_EQ(restore_bg, 0);
+    CHECK(L.set.counts().bg_skip[LaneSet::kBgRestore] >= 1);
+    auto line_of = [&](uint64_t id) {
+        const std::string key = "lanes: request " + std::to_string(id) + "'s prompt";
+        const size_t at = log.find(key);
+        if (at == std::string::npos) return std::string();
+        const size_t e = log.find('\n', at);
+        return log.substr(at, (e == std::string::npos ? log.size() : e) - at);
+    };
+    const std::string lw = line_of(w), lf = line_of(f);
+    CHECK(lw.find("; tp8 loop P67: 1 chunk(s) kept home beside decode rows for a snapshot restore, 0 for a cone replay") != std::string::npos);
+    CHECK(lw.find("; tp8 loop P65: its lane's first plan ") != std::string::npos);
+    CHECK(lf.find("tp8 loop P67") == std::string::npos);
+    CHECK(lf.find("1 lent to other lanes") != std::string::npos);
+    fprintf(stderr, "    the follow-up's line: %s\n    the fresh newcomer's line: %s\n", lw.empty() ? "(none)" : lw.c_str(),
+            lf.empty() ? "(none)" : lf.c_str());
+}
+
 /* tp8 loop P59b (lever LBG, RADIANCE_PP_LONG_BG_HOLD_MS): TWO long prompts on one decode lane beside its decoders (DS geometry, 4 lanes
  * with two BG lanes, --prefill-interleave 8). At pp_long_bg N the first prompt's pieces fill the idle BG lanes; the second finds none and,
  * with nothing of it in flight, is held for up to H ms (default 5000) instead of running a MIXED chunk at home -- whose interleave hold
