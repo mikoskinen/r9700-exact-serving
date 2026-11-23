@@ -644,6 +644,100 @@ int64_t short_deal(const char* name, const Fix& f, int block, int kb, int k, int
     return bad_all;
 }
 
+/* (e) tp8 loop LC4 (DECODE round 85): the SERVED decode path with lossless MXFP4 index keys (deepseek41
+ * RADIANCE_DS41_IDXKEY=mxfp4: 80 bytes an entry instead of 256; the keys deepseek41 stores are quant_roundtrip(fp4_e2m1, ue8m0, 32)
+ * values, so the packed cache holds every stored bit) -- BEST's decode form (ix_lds 6: IXW's WMMA decode band + BFR) and lever
+ * D87's short split (the step's rows dealt over `world` ranks through row_part, the parts joined as the all_gather lays them):
+ * every bit of the candidate layer's score and of the restricted score, the keep words and every selection over the packed cache
+ * equal the bf16 cache's one-run step, at worlds 1 (the one run), 2 and 4. mut 1 (a control that must FAIL): one live entry's
+ * first scale byte one higher in the packed cache (its first 32 values doubled). Returns the differing words. */
+int64_t packed_served(const char* name, Fix f, int block, int kb, int k, int mut = 0, bool deal = true) {
+    fp4_roundtrip_keys(f);
+    const int64_t M = f.M, C = f.C, KW = keep_words(C, block);
+    std::vector<uint16_t> pk((size_t)(f.nblk * kMx4Slots), 0x7777);
+    expect(store_mx4(r4d_ds41_entry_store_mx4, f, pk.data()) == RAD_OK, name, "entry_store mxfp4");
+    if (mut == 1) {   /* the first sequence's newest mapped entry: every row of it reaches it */
+        int64_t blk = -1;
+        for (int64_t c = 0; c < f.nbt; ++c)
+            if (f.bt[(size_t)c] >= 0 && f.bt[(size_t)c] < f.nblk && (c + 1) * f.ratio <= f.pos[0]) blk = f.bt[(size_t)c];
+        expect(blk >= 0, name, "no mapped entry to mutate");
+        if (blk >= 0) ((uint8_t*)&pk[(size_t)(blk * kMx4Slots)])[kDim / 2] += 1;
+    }
+    r4d_ix_lds_set(6);
+    /* the one-run step over a key cache (packed or bf16): the candidate score, the host's keep, the restricted score, topk */
+    auto one_run = [&](const uint16_t* packed, std::vector<float>& s1, std::vector<float>& s2, std::vector<int32_t>& keep,
+                       std::vector<int32_t>& sel) {
+        expect(score(r4d_rad_ds41_index_score, f, true, M, 0, nullptr, 0, block, s1.data(), packed) == RAD_OK, name, "cand score");
+        host_candidates(f, s1.data(), M, f.pos.data(), block, kb, keep.data());
+        expect(score(r4d_rad_ds41_index_score, f, false, M, 0, keep.data(), M, block, s2.data(), packed) == RAD_OK, name,
+               "restricted score");
+        expect(topk(r4d_rad_ds41_index_topk, f, s2.data(), M, keep.data(), f.pos.data(), block, k, M <= 16, sel.data()) == RAD_OK,
+               name, "topk");
+    };
+    std::vector<float> b1((size_t)(M * C)), b2((size_t)(M * C)), m1((size_t)(M * C)), m2((size_t)(M * C));
+    std::vector<int32_t> bk((size_t)(M * KW), 0x0F0F0F0F), mk((size_t)(M * KW), 0x0F0F0F0F);
+    std::vector<int32_t> bs((size_t)(M * k), 0x77777777), ms((size_t)(M * k), 0x66666666);
+    one_run(nullptr, b1, b2, bk, bs);
+    one_run(pk.data(), m1, m2, mk, ms);
+    int64_t d1 = 0, dk = 0, dsel = 0, live = 0;
+    for (int64_t i = 0; i < M * C; ++i) {
+        d1 += (bits(b1[(size_t)i]) != bits(m1[(size_t)i])) + (bits(b2[(size_t)i]) != bits(m2[(size_t)i]));
+        live += b2[(size_t)i] > -INFINITY;
+    }
+    for (int64_t i = 0; i < M * KW; ++i) dk += bk[(size_t)i] != mk[(size_t)i];
+    for (int64_t i = 0; i < M * k; ++i) dsel += bs[(size_t)i] != ms[(size_t)i];
+    int64_t bad = d1 + dk + dsel;
+    if (!mut) {
+        expect(d1 == 0, name, "mxfp4 keys: one-run score bits differ from the bf16 cache's", d1, 2 * M * C);
+        expect(dk == 0 && dsel == 0, name, "mxfp4 keys: one-run keep / selections differ", dk, dsel);
+    }
+    std::printf("%-48s ix_lds 6 world 1: %lld rows x %lld, %lld live restricted scores; mxfp4 vs bf16 cache: %lld of %lld score "
+                "bits, %lld keep words, %lld of %lld entries differ%s\n", name, (long long)M, (long long)C, (long long)live,
+                (long long)d1, (long long)(2 * M * C), (long long)dk, (long long)dsel, (long long)(M * k),
+                mut ? " (mutation: one scale byte)" : "");
+    for (int world : { 2, 4 }) {
+        if (!deal) break;   /* a prefill-height step (> 48 rows): D87 deals no such step (the form guard) */
+        const Ds41IdxRuns uw = ds41_idx_runs(M, 96, C, world, 0, false);
+        const Ds41IdxRuns r0 = ds41_idx_short_split(uw, M, C, world, 0, 1024, 2);
+        expect(r0.split && r0.q == 1 && r0.n >= 2, name, "no short split taken", r0.n, r0.R);
+        std::vector<int32_t> got((size_t)(std::max((int64_t)world * r0.R, M) * k), 0x77777777);
+        std::vector<int32_t> keep((size_t)(M * KW), 0x0F0F0F0F);
+        std::vector<float> g1((size_t)(M * C)), g2((size_t)(M * C)), plane((size_t)(r0.R * C));
+        for (int rank = 0; rank < world; ++rank) {
+            const Ds41IdxRuns r = ds41_idx_short_split(ds41_idx_runs(M, 96, C, world, rank, false), M, C, world, rank, 1024, 2);
+            std::vector<int32_t> part((size_t)(r.R * k), 0x66666666);
+            for (int64_t p = r.p0; p < r.p1; ++p) {
+                const int64_t rr0 = p * r.R, rows = std::min(r.R, M - rr0);
+                expect(score(r4d_rad_ds41_index_score, f, true, r.R, (int)p, nullptr, 0, block, plane.data(), pk.data()) == RAD_OK,
+                       name, "run cand score");
+                std::memcpy(g1.data() + rr0 * C, plane.data(), (size_t)(rows * C) * 4);
+                host_candidates(f, plane.data(), rows, f.pos.data() + rr0, block, kb, keep.data() + rr0 * KW);
+                expect(score(r4d_rad_ds41_index_score, f, false, r.R, (int)p, keep.data() + rr0 * KW, rows, block, plane.data(),
+                             pk.data()) == RAD_OK, name, "run restricted score");
+                std::memcpy(g2.data() + rr0 * C, plane.data(), (size_t)(rows * C) * 4);
+                expect(topk(r4d_rad_ds41_index_topk, f, plane.data(), rows, keep.data() + rr0 * KW, f.pos.data() + rr0, block, k,
+                            rows <= 16, part.data()) == RAD_OK, name, "run topk");
+            }
+            std::memcpy(got.data() + (size_t)(rank * r.R * k), part.data(), (size_t)(r.R * k) * 4);
+        }
+        int64_t ds = 0, dkw = 0, de = 0;
+        for (int64_t i = 0; i < M * C; ++i)
+            ds += (bits(g1[(size_t)i]) != bits(b1[(size_t)i])) + (bits(g2[(size_t)i]) != bits(b2[(size_t)i]));
+        for (int64_t i = 0; i < M * KW; ++i) dkw += keep[(size_t)i] != bk[(size_t)i];
+        for (int64_t i = 0; i < M * k; ++i) de += got[(size_t)i] != bs[(size_t)i];
+        bad += ds + dkw + de;
+        if (!mut) {
+            expect(ds == 0, name, "mxfp4 keys, dealt runs: score bits differ from the bf16 one-run step", ds, 2 * M * C);
+            expect(dkw == 0 && de == 0, name, "mxfp4 keys, dealt runs: keep / selections differ from the bf16 one-run step", dkw, de);
+        }
+        std::printf("%-48s ix_lds 6 world %d: %lld runs of %lld rows over the mxfp4 cache vs the bf16 one-run step: %lld score "
+                    "bits, %lld keep words, %lld of %lld entries differ%s\n", name, world, (long long)r0.n, (long long)r0.R,
+                    (long long)ds, (long long)dkw, (long long)de, (long long)(M * k), mut ? " (mutation: one scale byte)" : "");
+    }
+    r4d_ix_lds_set(0);
+    return bad;
+}
+
 /* (d) the deal's own rules, host arithmetic: today's switch values change nothing, the thresholds, the form guard, the
  * values the switch takes. */
 void short_rules() {
@@ -778,6 +872,23 @@ int main(int argc, char** argv) {
         }
         const int64_t m = short_deal("short split MUTATION (gather one row late)", a, 8, 64, 128, 6, 1);
         expect(m > 0, "short split mutation", "the gather one row late was not caught", m, 0);
+    }
+    {
+        /* (e) tp8 loop LC4: the served decode path (ix_lds 6 + D87's deal) over lossless MXFP4 keys = the bf16 cache's -- the
+         * same three fixture shapes as (d) (10 rows of 3 sequences, a c8 lane's 21 rows of 4, 3 one-row sequences at ratio 2:
+         * the source layers 2 / 8 / 14), then the mutation, which must differ */
+        packed_served("mxfp4 served, 10 decode rows, 3 sequences", make(41, 32, 1, { { 3, 4999 }, { 5, 4200 }, { 2, 3000 } }), 8,
+                      64, 128);
+        packed_served("mxfp4 served, 21 rows (a c8 lane)", make(42, 16, 1, { { 5, 4999 }, { 6, 4500 }, { 4, 4000 }, { 6, 3500 } }),
+                      8, 48, 96);
+        packed_served("mxfp4 served, 3 one-row sequences, ratio 2", make(43, 32, 2, { { 1, 4001 }, { 1, 3501 }, { 1, 2999 } }), 8,
+                      40, 64);
+        /* a prefill-height step on the WMMA form under ix_lds 6 (BFR's rounding as selects): 2 decode rows beside a 64-row chunk */
+        packed_served("mxfp4 served, 66 rows (WMMA prefill height)", make(44, 32, 1, { { 2, 3100 }, { 64, 4999 } }), 8, 64, 128, 0,
+                      false);
+        const int64_t m = packed_served("mxfp4 served MUTATION (one scale byte)",
+                                        make(41, 32, 1, { { 3, 4999 }, { 5, 4200 }, { 2, 3000 } }), 8, 64, 128, 1);
+        expect(m > 0, "mxfp4 served mutation", "a scale byte one higher was not caught", m, 0);
     }
     if (longrun) {
         const Fix f = make(17, 16, 1, { { 49, 299999 } });
