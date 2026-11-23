@@ -2225,16 +2225,20 @@ TEST(p77_follow_up_turns_with_rbg_rbh_snh_wsh_on_a_state_cut_serve_one_process_t
         kill(one.lead.child.pid, SIGTERM);
         CHECK_EQ(one.lead.finish(60), 0);
     }
-    struct Arm { const char* name; std::vector<std::string> env; };
+    struct Arm { const char* name; std::vector<std::string> env; std::vector<std::string> args = {}; };
     const std::vector<std::string> base_env = { "RADIANCE_LLAMA_TEST_SWA=24", "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_SEG_LAYERS=1",
                                                 "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_SEG_AHEAD=0",
                                                 "RADIANCE_PP_BG_LANE=2" };
     for (const Arm& a : { Arm{ "levers off", {} },
                           Arm{ "RBG 2 + LBG 2 + SNH 1 + WSH 258", { "RADIANCE_PP_BG_RESTORE=2", "RADIANCE_PP_LONG_BG=2", "RADIANCE_PP_SNAP_HEAD=1",
                                                                      "RADIANCE_PP_WAIT_STEAL=258" } },
-                          Arm{ "RBG 1 + LBG 2", { "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_LONG_BG=2" } } }) {
+                          Arm{ "RBG 1 + LBG 2", { "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_LONG_BG=2" } },
+                          /* tp8 loop R79: levers LBT + LBN (pp_long_bg 50) on the state cut, --prefill-interleave 8 so home chunks arm holds */
+                          Arm{ "RBG 2 + LBG 50 (LBT + LBN) + SNH 1 + WSH 258, --prefill-interleave 8",
+                               { "RADIANCE_PP_BG_RESTORE=2", "RADIANCE_PP_LONG_BG=50", "RADIANCE_PP_SNAP_HEAD=1", "RADIANCE_PP_WAIT_STEAL=258" },
+                               { "--prefill-interleave", "8" } } }) {
         Serving sv;
-        REQUIRE(sv.start("1,3", cat(ext, { "--pp-lanes", "4" }), cat(base_env, a.env)));
+        REQUIRE(sv.start("1,3", cat(cat(ext, { "--pp-lanes", "4" }), a.args), cat(base_env, a.env)));
         const std::vector<std::vector<int32_t>> got = load(sv.port);
         kill(sv.lead.child.pid, SIGTERM);
         CHECK_EQ(sv.lead.finish(60), 0);
@@ -2263,6 +2267,7 @@ TEST(p77_follow_up_turns_with_rbg_rbh_snh_wsh_on_a_state_cut_serve_one_process_t
                 kv_equal ? "byte-equal" : "DIFFERS", rs, sa, part("lever RBG (fn4 pp_bg_restore").c_str(),
                 part("lever RBH (pp_bg_restore 2").c_str(), part("lever SNH (fn4 pp_snap_head").c_str(),
                 part("lever WST (fn4 pp_wait_steal").c_str());
+        if (!a.args.empty()) fprintf(stderr, "    %s\n", part("; LBT (+ 16, tp8 loop R79): ").c_str());
         if (differ || !kv_equal) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
         CHECK_EQ(differ, 0);
         CHECK(kv_equal);
