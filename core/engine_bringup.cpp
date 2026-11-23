@@ -1868,10 +1868,31 @@ int Engine::declare() {
      * force (Engine::issue_block_drafter); unset, nothing here changes. */
     head_cut_ = false;
     if (const char* v = std::getenv("RADIANCE_DRAFT_HEAD_CUT"); v && *v && std::strcmp(v, "0")) {
+        /* tp8 loop D82: the cut query pass (n_out = sequences x D at the drafter's own block) is the ARCHITECTURE plugin's
+         * to serve, so the env is taken only where that plugin says it serves one: it exports rad_draft_head_cut_ok()
+         * and it returns > 0 after its declare (deepseek41: its DSpark). Any other plugin's block drafter (the llama arch's
+         * DSpark of the host fixtures, gemma / qwen / nemotron's) would stop the engine at the first cut pass (the
+         * reference dflash_select refuses M = sequences x D) -- one W line, no cut: the drafter runs whole blocks. */
+        int cut_ok = -1;
+        if (const Plugin* ap = rad_tools_registry().plugin(plugins_.arch_plugin); ap && ap->handle) {
+            dlerror();
+            void* f = dlsym(ap->handle, "rad_draft_head_cut_ok");
+            if (f && !dlerror()) {
+                int (*fn)(void) = nullptr;
+                std::memcpy(&fn, &f, sizeof f);
+                cut_ok = fn ? fn() : -1;
+            }
+        }
         if (drafter_.kind != RAD_DRAFT_BLOCK || tree_ || drafter_.block != drafter_.depth)
             RAD_WARN("RADIANCE_DRAFT_HEAD_CUT=%s: '%s' is not a chain block drafter whose every row proposes (block %lld, "
                      "depth %lld); ignored (lever DHD)", v, drafter_name_.c_str(), (long long)drafter_.block,
                      (long long)drafter_.depth);
+        else if (cut_ok <= 0)
+            RAD_WARN("RADIANCE_DRAFT_HEAD_CUT=%s: the architecture plugin '%s' %s; ignored, '%s' runs whole blocks (lever DHD, "
+                     "tp8 loop D82)", v, plugins_.arch_plugin.c_str(),
+                     cut_ok < 0 ? "serves no cut query pass (it exports no rad_draft_head_cut_ok)"
+                                : "declared no cut query pass (rad_draft_head_cut_ok 0)",
+                     drafter_name_.c_str());
         else {
             head_cut_ = true;
             RAD_INFO("speculation: lever DHD (RADIANCE_DRAFT_HEAD_CUT): while fn4 draft_head_cut is 1, '%s''s query pass at "

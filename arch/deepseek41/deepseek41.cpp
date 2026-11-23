@@ -14475,6 +14475,15 @@ extern "C" int rad_psk_cr_reach(void) {
     return (int)psk_cone(nl, w, 0);
 }
 
+/* tp8 loop D82: lever DHD's capability, asked by the engine's bring-up (after declare) before it takes
+ * RADIANCE_DRAFT_HEAD_CUT=1 -- an architecture plugin without this export gets one W line and no cut. This plugin's DSpark
+ * serves a cut query pass (n_out = sequences x H at its own block: the W1 walk's first H steps where Dsp::wcut is declared,
+ * the issue's predicate cutw), so it answers 1 whatever its declare took: the engine cuts on deepseek41 exactly as before
+ * the export (no op, buffer or switch moves). */
+extern "C" int rad_draft_head_cut_ok(void) {
+    return 1;
+}
+
 /* Lever PSK-DS's live counters for /stats "dspark_pfctx" (ds41-pskl20), rank 0's, cumulative: out[0] the switch
  * (dspark_pfctx), [1] context passes cut, [2] their rows not run, [3] the rows they ran. Returns how many it wrote (4),
  * 0 when no declare has the context pass here. */
