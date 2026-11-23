@@ -752,9 +752,138 @@ static void bfr_case(const Plugin& pl) {
     hk.sw("ix_lds", 0);
 }
 
+/* tp8 loop D87 (lever DSPLIT, deepseek41 idx_split v >= 2): --case ixd87 (only when named; INFO + byte checks) -- what the
+ * short-step split buys ONE rank at the served decode shapes, on one card: a decode step of T rows (c1 1 x 3, c8 4 seqs 5 / 6 /
+ * 4 / 6 = 21, c16 8 x 4 = 32, c32 16 seqs = 44) at ~16k / 64k / 128k, BEST's form (bf16 keys, fn4 ix_lds 6), at the three
+ * index-layer kinds (ratio 2 = layers 2 / 8 / 14; ratio 1 = 20; ratio 1 with keep = the reindex layers 24-36 from 32k): the one
+ * run every rank scores today (M = T) vs a rank's run under D87 (R = ceil(T / 4) rows at row_part p, its own index_topk at R
+ * rows), timed (us a launch, 10 iterations after a ramp). Byte checks: every dealt run's plane rows and selections = the one
+ * run's rows. The info line is the price of D87's kernel side a layer and rank; the gather it adds (an all_gather of R x 512
+ * words) is not timed here. */
+static void d87_case(const Plugin& pl) {
+    IxHooks hk;
+    if (!hk.get(pl)) { ok("ixd87 hooks", false, "rad_fn4_switch / r4d_i9b_mutate / an index row absent"); return; }
+    if (hk.sw("ix_lds", 6) != 1) { ok("ixd87 switch", false, "ix_lds 6 not taken (a libr4d before lever BFR)"); return; }
+    hk.sw("ix_ni", 0);
+    g_rs = 0x5EED0087ull;
+    const int64_t block = 8, topk = 512;
+    struct Shape { const char* what; std::vector<int64_t> rows; };
+    const Shape shapes[] = { { "c1 (1 x 3)", { 3 } }, { "c8 lane (5 / 6 / 4 / 6)", { 5, 6, 4, 6 } },
+                             { "c16 lane (8 x 4)", { 4, 4, 4, 4, 4, 4, 4, 4 } },
+                             { "c32 lane (16 seqs, 44 rows)", { 3, 3, 2, 3, 3, 2, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3 } } };
+    struct Kind { const char* what; int64_t ratio; bool keep; };
+    const Kind kinds[] = { { "ratio 2", 2, false }, { "ratio 1", 1, false }, { "ratio 1 + keep", 1, true } };
+    for (int64_t ctx : { (int64_t)16384, (int64_t)65536, (int64_t)131072 })
+        for (const Kind& kd : kinds) {
+            if (kd.keep && ctx < 32768) continue;   /* deepseek41 restricts the reindex layers from 32,768 positions */
+            for (const Shape& sh : shapes) {
+                std::vector<IxSeq> sq;
+                int64_t Tn = 0;
+                for (size_t i = 0; i < sh.rows.size(); ++i) {
+                    const int64_t p0 = ctx - 64 * (int64_t)i - (int64_t)(rnd() % 50) - sh.rows[i];
+                    sq.push_back({ sh.rows[i], p0, (p0 + sh.rows[i]) / kd.ratio + 16 });
+                    Tn += sh.rows[i];
+                }
+                IxCase c;
+                if (!c.build(Tn, kd.ratio, sq, true, false)) { ok("ixd87 alloc", false, "hipMalloc failed"); dfree_all(); return; }
+                const int64_t kw = kwords(c.C, block), R = (Tn + 3) / 4, n = (Tn + R - 1) / R;
+                void* kp = nullptr;
+                if (kd.keep) {   /* the candidate layer's keep: a quarter of the 8-blocks below reach, the newest pinned */
+                    std::vector<int32_t> kv((size_t)(Tn * kw), 0);
+                    for (int64_t m = 0; m < Tn; ++m) {
+                        const int64_t nb = (c.reach(m) + block - 1) / block;
+                        for (int64_t b = 0; b < nb; ++b)
+                            if (rnd() % 4 == 0 || b == nb - 1) kv[(size_t)(m * kw + b / 32)] |= (int32_t)(1u << (b % 32));
+                    }
+                    kp = up(kv);
+                }
+                void* s1 = dalloc((size_t)(Tn * c.C * 4));
+                void* sR = dalloc((size_t)(R * c.C * 4));
+                void *e1 = dalloc((size_t)(Tn * topk * 4)), *eR = dalloc((size_t)(R * topk * 4));
+                if (!s1 || !sR || !e1 || !eR || (kd.keep && !kp)) { ok("ixd87 alloc", false, "hipMalloc failed"); dfree_all(); return; }
+                /* the one run (M = Tn rows, row_part 0) */
+                std::vector<RadTensor> t1 = c.score_ts(s1, kp, kw);
+                std::vector<RadParam> p1 = c.score_ps(kd.keep ? block : 0);
+                st_memset(s1, 0x7F, (size_t)(Tn * c.C * 4));
+                const int rc1 = run(hk.score, t1, p1);
+                /* a dealt run p: plane R rows, row_part p (q / w / pos read from row p R), keep rows from p R */
+                auto dealt = [&](int64_t p, std::vector<RadTensor>* t, std::vector<RadParam>* ps) {
+                    *t = c.score_ts(sR, kp ? (void*)((int32_t*)kp + p * R * kw) : nullptr, kw);
+                    (*t)[6].shape[0] = R;
+                    if (kp) (*t)[7].shape[0] = R;
+                    *ps = c.score_ps(kd.keep ? block : 0);
+                    for (RadParam& x : *ps) {
+                        if (!std::strcmp(x.key, "M")) x.ival = R;
+                        if (!std::strcmp(x.key, "row_part")) x.ival = p;
+                    }
+                };
+                auto topk_on = [&](void* sc, int64_t r0, int64_t rows, void* sel) {
+                    std::vector<RadTensor> t = { T(sc, RAD_F32, { rows, c.C }),
+                                                 T(kp ? (void*)((int32_t*)kp + r0 * kw) : nullptr, RAD_I32, { rows, kw }),
+                                                 T((void*)((int32_t*)c.pos + r0), RAD_I32, { rows }), T(sel, RAD_I32, { rows, topk }) };
+                    if (!kp) absent(t[1]);
+                    t[0].stride[0] = c.C;
+                    std::vector<RadParam> p = { PI("M", rows), PI("width", c.C), PI("topk", topk), PI("ratio", c.ratio) };
+                    if (kp) p.push_back(PI("block", block));
+                    int64_t sb = 0;
+                    void* scr = scratch_for(hk.topk, t, p, &sb);
+                    RadArgs a = args(t, p);
+                    a.scratch = scr;
+                    a.scratch_bytes = sb;
+                    const int rc = hk.topk->launch(&a, nullptr);
+                    st_stream_sync(nullptr);
+                    if (rc != RAD_OK) return std::make_pair(rc, 0.0);
+                    const double us = st_time_us([&](int) { hk.topk->launch(&a, nullptr); }, 10, nullptr);
+                    return std::make_pair(rc, us);
+                };
+                const auto tk1 = topk_on(s1, 0, Tn, e1);
+                std::vector<int32_t> one = down<int32_t>(s1, (size_t)(Tn * c.C)), sel1 = down<int32_t>(e1, (size_t)(Tn * topk));
+                long long dplane = 0, dsel = 0;
+                int rcs = RAD_OK;
+                std::pair<int, double> tkR{ RAD_OK, 0.0 };
+                double uR = 0.0;
+                for (int64_t p = 0; p < n; ++p) {
+                    std::vector<RadTensor> tR;
+                    std::vector<RadParam> pR;
+                    dealt(p, &tR, &pR);
+                    st_memset(sR, 0x7F, (size_t)(R * c.C * 4));
+                    const int rc = run(hk.score, tR, pR);
+                    if (rc != RAD_OK) rcs = rc;
+                    const int64_t rows = std::min(R, Tn - p * R);
+                    const auto tk = topk_on(sR, p * R, rows, eR);
+                    if (tk.first != RAD_OK) rcs = tk.first;
+                    std::vector<int32_t> pl = down<int32_t>(sR, (size_t)(R * c.C)), se = down<int32_t>(eR, (size_t)(rows * topk));
+                    for (int64_t m = 0; m < rows; ++m) {
+                        for (int64_t j = 0; j < c.C; ++j) dplane += pl[(size_t)(m * c.C + j)] != one[(size_t)((p * R + m) * c.C + j)];
+                        for (int64_t j = 0; j < topk; ++j) dsel += se[(size_t)(m * topk + j)] != sel1[(size_t)((p * R + m) * topk + j)];
+                    }
+                    if (p == 0) {   /* the dealt run every rank but the last runs: R rows */
+                        RadArgs a = args(tR, pR);
+                        uR = st_time_us([&](int) { hk.score->launch(&a, nullptr); }, 10, nullptr);
+                        tkR = tk;
+                    }
+                }
+                ok(fmt("ixd87 ctx %lld %s, %s: %lld runs of %lld rows = the one %lld-row run (plane rows + selections)", (long long)ctx,
+                       kd.what, sh.what, (long long)n, (long long)R, (long long)Tn).c_str(),
+                   rc1 == RAD_OK && tk1.first == RAD_OK && rcs == RAD_OK && dplane == 0 && dsel == 0,
+                   fmt("rc %d / %d / %d, differing plane words %lld, selection words %lld", rc1, tk1.first, rcs, dplane, dsel));
+                RadArgs a1 = args(t1, p1);
+                const double u1 = st_time_us([&](int) { hk.score->launch(&a1, nullptr); }, 10, nullptr);
+                info(fmt("ixd87 ctx %lld %s, %s: index_score one run of %lld rows %.1f us, a rank's %lld-row run %.1f us (%+.1f %%); "
+                         "index_topk %lld rows %.1f us, %lld rows %.1f us (%+.1f %%); a rank's indexer %.1f -> %.1f us",
+                         (long long)ctx, kd.what, sh.what, (long long)Tn, u1, (long long)R, uR, 100.0 * (uR - u1) / u1, (long long)Tn,
+                         tk1.second, (long long)R, tkR.second, tk1.second > 0 ? 100.0 * (tkR.second - tk1.second) / tk1.second : 0.0,
+                         u1 + tk1.second, uR + tkR.second));
+                dfree_all();
+            }
+        }
+    hk.sw("ix_lds", 0);
+}
+
 }  // namespace i9b
 
 static void i9b_cases(const Plugin& pl) {
+    if (g_case && sel("ixd87")) i9b::d87_case(pl);   /* tp8 loop D87: only when named (a timed price, ~1-2 min) */
     if (sel("ixw")) i9b::ixw_case(pl);
     if (sel("ixbfr")) i9b::bfr_case(pl);
     if (sel("mhc_pcn_mix") || sel("mhc_post_collapse_rmsnorm_mix_bf16")) i9b::m1_case(pl);

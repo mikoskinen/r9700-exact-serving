@@ -3940,11 +3940,18 @@ static void idx_balance_env() {
     const char* e = std::getenv("RADIANCE_DS41_IDX_BALANCE");
     g_idx_bal.compare_exchange_strong(unread, e && !std::strcmp(e, "1") ? 1 : 0);
 }
-static bool idx_balance() { return g_idx_bal.load(std::memory_order_relaxed) == 1; }
-/* The hooks' idx_split part (rad_fn4_* below): 1 / 0 / -1 as the core reads them. */
+/* tp8 loop D87: the switch's value is ds41_index_split.h's Ds41IdxSwitch -- bit 0 the balanced deal as before, from bit 1
+ * the short-step split (K x 1024 positions, M rows); 0 / 1 read exactly as before. */
+static bool idx_balance() {
+    const int v = g_idx_bal.load(std::memory_order_relaxed);
+    return v > 0 && (v & 1);
+}
+/* The hooks' idx_split part (rad_fn4_* below): 1 / 0 / -1 as the core reads them. D87's values need the row split's
+ * gather as 1 does. */
 static int idx_fn4_accepts(const char* name, int value) {
     if (!name || std::strcmp(name, "idx_split")) return 0;
-    return value == 0 || (value == 1 && g_idx_bal_ok.load(std::memory_order_relaxed)) ? 1 : -1;
+    return value == 0 || (value > 0 && ds41_idx_switch_known(value) && g_idx_bal_ok.load(std::memory_order_relaxed)) ? 1
+                                                                                                                       : -1;
 }
 static int idx_fn4_switch(const char* name, int value) {
     const int ok = idx_fn4_accepts(name, value);
@@ -3953,8 +3960,40 @@ static int idx_fn4_switch(const char* name, int value) {
 }
 static int idx_fn4_value(const char* name, int* applied) {
     if (!name || !applied || std::strcmp(name, "idx_split")) return 0;
-    *applied = idx_balance() ? 1 : 0;
+    const int v = g_idx_bal.load(std::memory_order_relaxed);
+    *applied = v > 0 ? v : 0;   /* 0 / 1 as before; a D87 value as set */
     return 1;
+}
+
+/* tp8 loop D87 -- the short-step split (idx_split v >= 2: K = (v >> 1) & 1023, M = v >> 11; ds41_index_split.h
+ * ds41_idx_short_split): a step, or lever BI's decode segment, that the plain deal leaves unsplit (a decode / verify
+ * step's rows are one run: every rank scores, selects and keeps EVERY row over the whole context) is dealt over the
+ * attention ranks from live >= K x 1024 positions and M rows on: rank r scores run r of ceil(T / ceil(T / world)), the
+ * existing all_gather joins the selections (and P47's keep gather the candidate layer's keep rows), as the prefill split
+ * does. Exact: the header's argument (a row's bits are its own at its run height's kernel form, which the deal keeps;
+ * the selections are per row; the gather moves words). Nothing is declared for it (q = 1 run of <= T rows fits the
+ * plain split's parts, plane and run ops; not at a sizing level with its own score rows). Why (FINDINGS DECODE NOTE r82,
+ * QUEUE D87): a decode lane step at 64k / 128k contexts runs 8 index layers whose score / candidates / selection scan
+ * the whole context for every row on all four ranks of a node. Counters: rank 0's split index issues + their rows. */
+static std::atomic<long long> g_d87_issues{0}, g_d87_rows{0};
+static Ds41IdxRuns d87_runs(RadCtx* x, const Model& m, const Ds41IdxRuns& u, int64_t T, int64_t live, bool split,
+                            int64_t max_runs, int layer) {
+    if (!split || m.score_rows > 0) return u;
+    const int v = g_idx_bal.load(std::memory_order_relaxed);
+    if (v < 2) return u;   /* 0 / 1: the switch before D87, nothing read */
+    const Ds41IdxSwitch sw = ds41_idx_switch(v);
+    const Ds41IdxRuns r = ds41_idx_short_split(u, T, live, m.aw, m.ar, sw.min_live, sw.min_rows, max_runs);
+    if (r.split && !u.split && rad_rank(x) == 0) {
+        const long long n = g_d87_issues.fetch_add(1, std::memory_order_relaxed) + 1;
+        const long long rows = g_d87_rows.fetch_add(T, std::memory_order_relaxed) + T;
+        if (n == 1 || n % 4096 == 0)
+            fprintf(stderr, "radiance: deepseek41: tp8 loop D87 (idx_split %d: live >= %lld positions, >= %lld rows): %lld "
+                            "short-step indexer issues dealt over %d ranks (%lld rows); this one layer %d, %lld rows at "
+                            "live %lld as %lld runs of %lld (unsplit: %lld run(s) of %lld on every rank)\n",
+                    v, (long long)sw.min_live, (long long)sw.min_rows, n, m.aw, rows, layer, (long long)T,
+                    (long long)live, (long long)r.n, (long long)r.R, (long long)u.n, (long long)u.R);
+    }
+    return r;
 }
 
 /* RADIANCE_DS41_INDEX: a list of `keep` (the candidate restriction) and `split` (the row split
@@ -12781,6 +12820,8 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                             if (rad_rank(x) == 0) g_dband_runs.fetch_add(rd.n, std::memory_order_relaxed);
                         }
                     }
+                    /* tp8 loop D87: a decode segment's runs dealt over the ranks (idx_split v >= 2; else ru as above) */
+                    if (s.dec) ru = d87_runs(x, m, ru, s.n, live, split, (int64_t)L.i_runs.size(), l);
                     /* tp8 loop P47: this segment's candidates into the rank's keep part (split runs only) */
                     const bool kpart = csp && ru.split;
                     for (int64_t p = ru.p0; p < ru.p1; ++p) {
@@ -13988,8 +14029,10 @@ static void step(RadCtx* x, const RadBatch* batch) {
                  * under tp8 loop P47 (m.csplit: its keep rows gathered after the runs) */
                 const bool csp = m.csplit && m.keep_gather && l == c.cand && csplit_on() > 0;
                 const bool split = m.isplit && m.sel_gather && (!(m.pp_unsplit_cand && l == c.cand) || csp);
-                const Ds41IdxRuns ru = ds41_idx_runs(T, m.irows, live, m.aw, m.ar, split, m.split_min_live,
-                                                     split && idx_balance(), (int64_t)L.i_runs.size());
+                Ds41IdxRuns ru = ds41_idx_runs(T, m.irows, live, m.aw, m.ar, split, m.split_min_live,
+                                               split && idx_balance(), (int64_t)L.i_runs.size());
+                /* tp8 loop D87: a step the deal leaves unsplit (decode, verify, a short prefill) dealt over the ranks */
+                ru = d87_runs(x, m, ru, T, live, split, (int64_t)L.i_runs.size(), l);
                 if (ru.balanced && m.ar == 0 && !g_idx_bal_noted.exchange(1, std::memory_order_relaxed)) {
                     const Ds41IdxRuns pl = ds41_idx_runs(T, m.irows, live, m.aw, 0, split, m.split_min_live);
                     fprintf(stderr, "radiance: deepseek41 indexer deal: idx_split 1 took its first step: %lld rows as "
