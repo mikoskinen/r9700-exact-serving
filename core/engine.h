@@ -503,6 +503,9 @@ private:
     int  pp_kv_crc(int32_t group, int32_t slot, int64_t first, int64_t count, uint32_t* crc, int64_t* bytes);
     int  pp_kv_check_every_ = 0;
     int64_t pp_kv_checks_ = 0, pp_kv_bad_ = 0;
+    /* tp8 loop H1: the leader's checkpoint restores [0] / saves [1] this follower mirrored (pp_ck_apply) and their window rows,
+     * named in its stop line */
+    int64_t pp_ck_done_[2] = { 0, 0 }, pp_ck_rows_ = 0;
     /* tp8 loop D85 (RADIANCE_PP_KV_CHECK_ROLL=K, leader env, with RADIANCE_PP_KV_CHECK=N): each check covers one K-th of every
      * copied layer's held blocks, a cursor a layer (pp_kv_roll_cur_, by kv_copies' order) walking [0, held top), so the whole
      * pool is compared every K checks at a K-th of the cost; the frame names the range (form 1) and the follower CRCs that
