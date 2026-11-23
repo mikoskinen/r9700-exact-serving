@@ -11756,3 +11756,116 @@ TEST(stuck_exit_set_but_not_firing_serves_one_process_tokens_and_stops_cleanly) 
         CHECK(same);
     }
 }
+
+/* tp8 loop H1 (QUEUE H1, part 1): STATE AT A CUT -- window snapshots saved and restored on BOTH nodes (REVIEW-S6 O3: until
+ * now no host family reached pp_ck_list / pp_ck_apply; n_ck was 0 in every pp_e2e run). The tiny llama under
+ * RADIANCE_LLAMA_TEST_SWA=24 attends a 24-token causal window on its odd layers, their K / V in a RAD_KV_WINDOW group of
+ * their own, so the prefix cache takes window snapshots (--checkpoint-interval 64: at every 64-row chunk end, and the
+ * exact grid's tail) and a hit resumes the windowed layers from a checkpoint slot. W(1,3) and W(2,4) are wrap-around cuts
+ * where each node holds an odd and an even layer: every snapshot's window pages exist on both nodes, the follower takes
+ * the leader's restores / saves off the step frame. Claims: (1) the windowed model's KL recordings at W(1,3) / W(2,4) at
+ * one and two lanes = one process's (the window group's block tables cross with the step); (2) the greedy tokens of three
+ * requests alone (300 tokens, the same + 40, the first again: hits on snapshots) and three at once, with the cache on, at
+ * W(1,3) one lane, W(1,3) two lanes, W(2,4) two and three lanes = one process's with the cache OFF (a hit restored exact),
+ * and the alone requests' attention-cached tokens = one process's with the cache on (the same hits); (3) the follower's
+ * stop line names the restores and saves it mirrored, both > 0, with window blocks in them. */
+TEST(h1_window_snapshots_at_a_cut_restore_on_both_nodes_and_serve_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> swa = { "RADIANCE_LLAMA_TEST_SWA=24" };
+    const std::vector<std::string> ck = { "--checkpoint-interval", "64" };
+    /* (1) KL recordings */
+    {
+        tiny::TempDir d("pp_h1");
+        World& w = world();
+        std::string log;
+        const std::string one = d / "single";
+        const int st = tiny::run(engine_argv(w.llama_rad, cat(cat({ "--kld-record", one, "--kld-corpus", w.corpus }, shape()),
+                                                             { "--max-num-seqs", "6" })),
+                                 engine_env(swa), &log, 240);
+        if (st != 0) fprintf(stderr, "    windowed single run exited %d:\n%s\n", st, tail(log).c_str());
+        REQUIRE_EQ(st, 0);
+        struct Arm { const char* cut; std::vector<std::string> lanes; };
+        for (const Arm& a : { Arm{ "1,3", {} }, Arm{ "2,4", kLanes2 } }) {
+            const std::string out = d / (std::string("pp-") + a.cut + "-" + std::to_string(a.lanes.size()));
+            const PipeRun pr = record_pipeline(out, a.cut, swa, a.lanes, a.lanes, swa);
+            std::string why;
+            const bool same = pr.leader == 0 && pr.follower == 0 && same_recording(one, out, &why);
+            fprintf(stderr, "    H1 KL W(%s) %s, window 24 on the odd layers: %s%s (exits %d / %d)\n", a.cut,
+                    a.lanes.empty() ? "one lane" : "two lanes", same ? "identical" : "DIFFERENT ", same ? "" : why.c_str(),
+                    pr.leader, pr.follower);
+            if (!same) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(pr.llog).c_str(), tail(pr.flog).c_str());
+            CHECK(same);
+        }
+    }
+    /* (2) + (3) prefix hits on window snapshots */
+    const std::vector<int32_t> base = prompt_ids(61, 300);
+    std::vector<int32_t> longer = base;
+    const std::vector<int32_t> more = prompt_ids(62, 40);
+    longer.insert(longer.end(), more.begin(), more.end());
+    const std::vector<int32_t> other = prompt_ids(63, 200);
+    auto run = [&](int port, double* hit_alone) {
+        std::vector<std::vector<int32_t>> out;
+        out.push_back(complete(port, base, 16));
+        out.push_back(complete(port, longer, 16));
+        out.push_back(complete(port, base, 8));
+        *hit_alone = metric(get(port, "/metrics"), "radiance:attn_cached_tokens_total");
+        std::vector<std::future<std::vector<int32_t>>> f;
+        for (const std::vector<int32_t>* p : std::vector<const std::vector<int32_t>*>{ &longer, &other, &base })
+            f.push_back(std::async(std::launch::async, [port, p] { return complete(port, *p, 12); }));
+        for (auto& x : f) out.push_back(x.get());
+        return out;
+    };
+    std::vector<std::vector<int32_t>> cold, warm;
+    double hit_cold = -1, hit_one = -1;
+    for (int cache = 0; cache < 2; ++cache) {
+        Serving sv;
+        REQUIRE(sv.start("", cat(cat({ "--max-num-seqs", "6" }, ck), cache ? std::vector<std::string>{}
+                                                                             : std::vector<std::string>{ "--no-prefix-cache" }),
+                         swa));
+        (cache ? warm : cold) = run(sv.port, cache ? &hit_one : &hit_cold);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+    }
+    int wd = 0;
+    for (size_t i = 0; i < cold.size(); ++i) { CHECK(!cold[i].empty()); if (cold[i] != warm[i]) ++wd; }
+    fprintf(stderr, "    H1 one process, window 24: attention-cached tokens alone %.0f with the cache (%.0f without); %d of %zu "
+                    "requests differ from the cache-off run\n", hit_one, hit_cold, wd, cold.size());
+    CHECK_EQ(wd, 0);
+    CHECK(hit_one > 0);
+    struct Arm { const char* cut; std::vector<std::string> lanes; };
+    const std::vector<std::string> kLanes3 = { "--max-num-seqs", "6", "--pp-lanes", "3" };
+    for (const Arm& a : { Arm{ "1,3", { "--max-num-seqs", "6" } }, Arm{ "1,3", kLanes2 }, Arm{ "2,4", kLanes2 },
+                          Arm{ "2,4", kLanes3 } }) {
+        Serving sv;
+        REQUIRE(sv.start(a.cut, cat(a.lanes, ck), swa));
+        double hit = -1;
+        const std::vector<std::vector<int32_t>> got = run(sv.port, &hit);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string flog = sv.fol.output();
+        int differ = 0;
+        REQUIRE_EQ(cold.size(), got.size());
+        for (size_t i = 0; i < cold.size(); ++i) if (cold[i] != got[i]) ++differ;
+        long long rs = -1, sa = -1, wb = -1;
+        const size_t at = flog.find("checkpoint restore(s) and ");
+        if (at != std::string::npos) {
+            const size_t ls = flog.rfind("follower: ", at);
+            if (ls != std::string::npos)
+                std::sscanf(flog.c_str() + ls, "follower: %lld checkpoint restore(s) and %lld save(s) mirrored from the leader's "
+                                               "steps, %lld window", &rs, &sa, &wb);
+        }
+        fprintf(stderr, "    H1 W(%s) %s lane(s), window 24: %d of %zu requests differ from one process (cache off); "
+                        "attention-cached alone %.0f (one process %.0f); the follower mirrored %lld restore(s), %lld save(s), "
+                        "%lld window block(s)\n", a.cut, a.lanes.size() > 2 ? a.lanes[3].c_str() : "1", differ, cold.size(),
+                hit, hit_one, rs, sa, wb);
+        if (differ || rs <= 0) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(sv.lead.output()).c_str(),
+                                       tail(flog).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(hit, hit_one);
+        CHECK(rs > 0);
+        CHECK(sa > 0);
+        CHECK(wb > 0);
+        CHECK(flog.find("NOT the owner's bytes") == std::string::npos);
+    }
+}
