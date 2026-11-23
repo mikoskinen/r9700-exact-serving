@@ -239,9 +239,92 @@ static void mix_perf_case(const Plugin& pl) {
     dfree_all();
 }
 
+/* ======================================================================= lever PCV (DRAFTER round 132)
+ * --case pcn_perf: mhc_post_collapse_rmsnorm (stock / _w1k / _l256 rows) under ds41_mix_wv 1000 (pcn_vec_kernel) vs 0 on one
+ * card at n 5120, hc 4 (the trunk's and the DSpark stages' shape), w f32 (+ bf16 at three M), M 1 / 8 / 16 / 24 / 28 / 32 /
+ * 40 / 48 / 56 / 64 / 130: out, xc and y byte for byte, the PCV launch counter (rad_mx_stats out[3]) moved by the launch, us
+ * a call of both (warm, or --cold MIB: a flush before each launch). PCNPERF lines: stock and PCV us by M. */
+static void pcn_perf_case(const Plugin& pl) {
+    const char* names[3] = { "mhc_post_collapse_rmsnorm_bf16", "mhc_post_collapse_rmsnorm_w1k_bf16", "mhc_post_collapse_rmsnorm_l256_bf16" };
+    auto sw = (int (*)(const char*, int))dlsym(pl.h, "rad_fn4_switch");
+    auto stats = (int (*)(long long*, int))dlsym(pl.h, "rad_mx_stats");
+    if (!sw || !stats || sw("ds41_mix_wv", 1000) != 1 || sw("ds41_mix_wv", 0) != 1) {
+        ok("pcn_perf", false, "rad_fn4_switch / rad_mx_stats absent or ds41_mix_wv 1000 refused");
+        return;
+    }
+    constexpr int64_t n = 5120, hc = 4, W = hc * n;
+    for (int f = 0; f < 3; ++f) {
+        const RadKernelInfo* r = find(pl, names[f]);
+        if (!r) { ok(fmt("pcn_perf %s", names[f]).c_str(), false, "row absent"); continue; }
+        std::string l0, l1;
+        for (int64_t M : { 1, 8, 16, 24, 28, 32, 40, 48, 56, 64, 130 }) {
+            for (int wb = 0; wb < 2; ++wb) {
+                if (wb && M != 8 && M != 32 && M != 48) continue;
+                g_rs = 0x5EED0132ull + (uint64_t)(M * 7 + f * 3 + wb);
+                std::vector<uint16_t> xin((size_t)(M * n)), h((size_t)(M * W)), wbv((size_t)n);
+                std::vector<float> post((size_t)(M * hc)), comb((size_t)(M * hc * hc)), pre((size_t)(M * hc)), wf((size_t)n);
+                for (int64_t q = 0; q < M; ++q) {
+                    const double rs = std::ldexp(1.0, (int)(rnd() % 7) - 3);
+                    for (int64_t i = 0; i < W; ++i) h[(size_t)(q * W + i)] = bf((float)(gauss() * rs));
+                    for (int64_t i = 0; i < n; ++i) xin[(size_t)(q * n + i)] = bf((float)(gauss() * 0.3 * rs));
+                    for (int64_t k = 0; k < hc; ++k) {
+                        post[(size_t)(q * hc + k)] = (float)(0.5 + 0.2 * gauss());
+                        pre[(size_t)(q * hc + k)] = (float)(0.1 + 0.9 * uni());
+                        for (int64_t j = 0; j < hc; ++j) comb[(size_t)(q * hc * hc + j * hc + k)] = (float)(0.3 * gauss());
+                    }
+                }
+                for (int64_t i = 0; i < n; ++i) { wf[(size_t)i] = (float)(1.0 + 0.2 * gauss()); wbv[(size_t)i] = bf(wf[(size_t)i]); }
+                void *dx = up(xin), *dh = up(h), *dpo = up(post), *dcb = up(comb), *dpr = up(pre), *dw = wb ? up(wbv) : up(wf);
+                const size_t bo = (size_t)(M * W * 2), bx = (size_t)(M * n * 2);
+                void *o0 = dalloc(bo), *x0 = dalloc(bx), *y0 = dalloc(bx), *o1 = dalloc(bo), *x1 = dalloc(bx), *y1 = dalloc(bx);
+                if (!dx || !dh || !dw || !y1) { ok("pcn_perf alloc", false, "hipMalloc failed"); dfree_all(); return; }
+                std::vector<RadParam> ps = { PI("M", M), PI("n", n), PI("hc", hc), PF("eps", 1e-6), PS("dtype", "bf16") };
+                auto ts = [&](void* o, void* x, void* y) {
+                    return std::vector<RadTensor>{ T(dx, RAD_BF16, { M, n }), T(dh, RAD_BF16, { M, W }), T(dpo, RAD_F32, { M, hc }),
+                                                   T(dcb, RAD_F32, { M, hc * hc }), T(o, RAD_BF16, { M, W }), T(dpr, RAD_F32, { M, hc }),
+                                                   T(x, RAD_BF16, { M, n }), T(dw, wb ? RAD_BF16 : RAD_F32, { n }), T(y, RAD_BF16, { M, n }) };
+                };
+                std::vector<RadTensor> t0 = ts(o0, x0, y0), t1 = ts(o1, x1, y1);
+                st_memset(o0, 0xA5, bo); st_memset(x0, 0xA5, bx); st_memset(y0, 0xA5, bx);
+                st_memset(o1, 0x5A, bo); st_memset(x1, 0x5A, bx); st_memset(y1, 0x5A, bx);
+                sw("ds41_mix_wv", 0);
+                long long q0[4] = { 0, 0, 0, 0 }, q1[4] = { 0, 0, 0, 0 }, q2[4] = { 0, 0, 0, 0 };
+                stats(q0, 4);
+                const int rc0 = run(r, t0, ps);
+                stats(q1, 4);
+                sw("ds41_mix_wv", 1000);
+                const int rc1 = run(r, t1, ps);
+                stats(q2, 4);
+                const long long d = diff32(o0, o1, bo) + diff32(x0, x1, bx) + diff32(y0, y1, bx);
+                ok(fmt("pcn_perf %s ds41_mix_wv 1000 (lever PCV) byte for byte vs 0, M=%lld, w %s (out, xc, y)", names[f], (long long)M,
+                       wb ? "bf16" : "f32").c_str(),
+                   rc0 == RAD_OK && rc1 == RAD_OK && d == 0 && q1[3] == q0[3] && q2[3] == q1[3] + 1,
+                   fmt("rc %d / %d, %lld differing words, PCV launches %lld -> %lld -> %lld", rc0, rc1, d, q0[3], q1[3], q2[3]));
+                if (!wb) {
+                    RadArgs a0 = args(t0, ps), a1 = args(t1, ps);
+                    sw("ds41_mix_wv", 0);
+                    const double u0 = st_time_us([&](int) { r->launch(&a0, nullptr); }, 200, nullptr);
+                    sw("ds41_mix_wv", 1000);
+                    const double u1 = st_time_us([&](int) { r->launch(&a1, nullptr); }, 200, nullptr);
+                    info(fmt("pcn_perf %s M=%lld: stock %.2f us, PCV %.2f us a call (%+.1f %%)%s", names[f], (long long)M, u0, u1,
+                             100.0 * (u1 - u0) / u0, g_cold > 0 ? " (cold)" : " (warm)"));
+                    l0 += fmt("%s%lld:%.2f", l0.empty() ? "" : " ", (long long)M, u0);
+                    l1 += fmt("%s%lld:%.2f", l1.empty() ? "" : " ", (long long)M, u1);
+                }
+                sw("ds41_mix_wv", 0);
+                dfree_all();
+            }
+        }
+        std::printf("PCNPERF %s stock %s us a call by M (%s)\n", names[f], l0.c_str(), g_cold > 0 ? "cold" : "warm");
+        std::printf("PCNPERF %s PCV   %s us a call by M (%s)\n", names[f], l1.c_str(), g_cold > 0 ? "cold" : "warm");
+    }
+    sw("ds41_mix_wv", 0);
+}
+
 }  // namespace i11
 
 static void i11_cases(const Plugin& pl) {
     if (sel("mix_wv") || sel("mhc_mix_bf16")) i11::mx_case(pl);
     if (sel("mix_perf")) i11::mix_perf_case(pl);
+    if (sel("pcn_perf")) i11::pcn_perf_case(pl);
 }
