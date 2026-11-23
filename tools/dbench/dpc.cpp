@@ -8,6 +8,10 @@
  *     hc copies of a row set (what EMG's gather writes), three input kinds (typical, magnitudes 2^-60..2^60 a row, specials
  *     -0.0 / +-inf / NaN / subnormals / zero rows); also pre_c == the fills' pre_f.
  *  B  time back to back on one stream (HIP launch path, event-timed, p50 of 7 x ITERS): the four launches vs the one.
+ *  D  (round 153, lever CNL) the served DPC (a) form's two launches col_a over pre_c + norm_a vs ONE
+ *     r4d_rad_mhc_collapse_rmsnorm_l256 over pre_c (the norm's sum in rmsnorm's 256-lane partition): x and xn byte for byte at
+ *     the 32 row counts x 3 kinds, + row invariance (rows of an M = T launch vs the same rows of the M = 160 launch), + time.
+ *     Skipped when the library has no _l256 entry.
  * Usage: dpc LIBR4D [ITERS] */
 #include <hip/hip_runtime.h>
 #include <dlfcn.h>
@@ -174,6 +178,53 @@ int main(int argc, char** argv) {
     std::printf("C  served DPC (a) = col_a over pre_c + norm_a vs fills + col_a + norm_a: %d of %d cells differ -> %s\n", cfails, ccells,
                 cfails ? "FAIL" : "PASS");
     fails = cfails;   /* the verdict this bench reports = the served form's; A documents why the one-launch fold is NOT taken */
+    /* D (lever CNL): col_a over pre_c + norm_a (set 0) vs ONE mhc_collapse_rmsnorm_l256 over pre_c (set 1) */
+    auto cnl = (Entry)dlsym(lib, "r4d_rad_mhc_collapse_rmsnorm_l256");
+    if (cnl) {
+        int dfails = 0, dcells = 0, dinv = 0;
+        long dtot = 0;
+        for (int kind = 0; kind < 3; ++kind) {
+            fill_inputs(kind);
+            std::vector<uint8_t> refx, refy;   /* the M = 160 launch of the one-launch form: row invariance */
+            {
+                hc(hipMemset(dX[1], 0xa5, nx * 2), "ms"); hc(hipMemset(dY[1], 0xa5, nx * 2), "ms");
+                Call c1; mk_dpc(MAXM, c1);
+                if (cnl(&c1.a, (RadStream)st)) { std::printf("D  _l256 at M %d refused\n", MAXM); ++dfails; }
+                hc(hipStreamSynchronize(st), "sync");
+                refx = get(dX[1], nx * 2); refy = get(dY[1], nx * 2);
+            }
+            int fk = 0;
+            for (int T : rows) {
+                for (int o = 0; o < 2; ++o) { hc(hipMemset(dX[o], 0xa5, nx * 2), "ms"); hc(hipMemset(dY[o], 0xa5, nx * 2), "ms"); }
+                Call c2, n2, c1;
+                c2.t = { T2(dh, RAD_BF16, T, (int64_t)HC * D, (int64_t)HC * D), T2(dpc, RAD_F32, T, HC, HC), T2(dX[0], RAD_BF16, T, D, D) };
+                c2.p = { PI("M", T), PI("n", D), PI("hc", HC), PS("dtype", "bf16") }; c2.fix();
+                n2.t = { T2(dX[0], RAD_BF16, T, D, D), T1(dw, RAD_F32, D), T2(dY[0], RAD_BF16, T, D, D) };
+                n2.p = { PI("M", T), PI("n", D), PF("eps", eps), PS("dtype", "bf16") }; n2.fix();
+                mk_dpc(T, c1);
+                int rc = col(&c2.a, (RadStream)st) | nrm(&n2.a, (RadStream)st);
+                rc |= cnl(&c1.a, (RadStream)st);
+                hc(hipStreamSynchronize(st), "sync");
+                const size_t b = (size_t)T * D * 2;
+                const auto x1 = get(dX[1], b), y1 = get(dY[1], b);
+                const long dx = ndiff16(get(dX[0], b), x1), dy = ndiff16(get(dY[0], b), y1);
+                const bool inv = std::equal(x1.begin(), x1.end(), refx.begin()) && std::equal(y1.begin(), y1.end(), refy.begin());
+                dinv += !inv;
+                const bool ok = !dx && !dy && !rc && inv;
+                fk += !ok; ++dcells; dtot += 2L * T * D;
+                if (!ok || (kind == 0 && (T == 20 || T == 40 || T == 48)))
+                    std::printf("D  kind %d T %3d rc %d: x %ld / xn %ld of %d values differ, rows %s the M %d launch's -> %s\n", kind, T, rc, dx,
+                                dy, T * D, inv ? "==" : "!=", MAXM, ok ? "IDENTICAL" : "DIFFER");
+            }
+            std::printf("D  kind %d: %d of %d row counts differ\n", kind, fk, (int)(sizeof rows / sizeof rows[0]));
+            dfails += fk;
+        }
+        std::printf("D  lever CNL: _l256 one launch vs col_a over pre_c + norm_a: %d cells, %ld values (x + xn): %d cells differ (rows != the M %d "
+                    "launch's in %d) -> %s\n", dcells, dtot, dfails, MAXM, dinv, dfails ? "FAIL" : "PASS");
+        fails += dfails;
+    } else {
+        std::printf("D  skipped: no r4d_rad_mhc_collapse_rmsnorm_l256 in this library\n");
+    }
 
     fill_inputs(0);
     for (int T : { 5, 10, 15, 20, 32, 40, 48, 64 }) {
@@ -194,8 +245,16 @@ int main(int argc, char** argv) {
         const double t4 = timed([&] { fill(&f0.a, (RadStream)st); fill(&f1.a, (RadStream)st); col(&cc.a, (RadStream)st); nrm(&nn.a, (RadStream)st); });
         const double tcn = timed([&] { col(&cc.a, (RadStream)st); nrm(&nn.a, (RadStream)st); });
         const double t1 = timed([&] { cn(&c1.a, (RadStream)st); });
+        Call cpc, npc; /* the served DPC (a) form: col_a over pre_c + norm_a */
+        cpc.t = { T2(dh, RAD_BF16, T, (int64_t)HC * D, (int64_t)HC * D), T2(dpc, RAD_F32, T, HC, HC), T2(dX[0], RAD_BF16, T, D, D) };
+        cpc.p = { PI("M", T), PI("n", D), PI("hc", HC), PS("dtype", "bf16") }; cpc.fix();
+        npc.t = { T2(dX[0], RAD_BF16, T, D, D), T1(dw, RAD_F32, D), T2(dY[0], RAD_BF16, T, D, D) };
+        npc.p = { PI("M", T), PI("n", D), PF("eps", eps), PS("dtype", "bf16") }; npc.fix();
+        const double tpc = timed([&] { col(&cpc.a, (RadStream)st); nrm(&npc.a, (RadStream)st); });
+        const double tl = cnl ? timed([&] { cnl(&c1.a, (RadStream)st); }) : 0.0;
         std::printf("B  T %3d: us back to back (p50 of 7 x %d): fills + collapse + rmsnorm %.2f, collapse + rmsnorm %.2f -> DPC one launch %.2f "
-                    "(%+.2f vs the four)\n", T, iters, t4, tcn, t1, t1 - t4);
+                    "(%+.2f vs the four); D: col_a(pre_c) + norm_a %.2f -> CNL _l256 %.2f (%+.2f)\n", T, iters, t4, tcn, t1, t1 - t4, tpc, tl,
+                    tl - tpc);
     }
     std::printf("dpc: %s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
