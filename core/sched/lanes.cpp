@@ -532,7 +532,9 @@ void Scheduler::lane_plan_begin() {
         const int32_t slot = running_[i];
         SchedReq& s = *reqs_[(size_t)slot];
         if (s.req && (s.lent_pending > 0 || s.lent_tok || s.lent_hold)) {
-            if (s.lent_hold) lane_why(s, LaneSet::kHold);
+            /* tp8 loop P70 (PREFILL round 76): a plan the snapshot's hold ALONE keeps it out of -- a sequence whose first-token piece
+             * is in flight (lent_tok: M8 / RBG's whole rest, its inner snapshot with it) is out for that, nothing after it to hold */
+            if (s.lent_hold && !s.lent_tok) lane_why(s, LaneSet::kHold);
             lane_out_.push_back(slot);
             running_.erase(running_.begin() + (ptrdiff_t)i);
             continue;
@@ -1392,10 +1394,7 @@ bool Scheduler::lane_split_bg(StepEntry& e, int* why) {
     s.lent_tok = true;
     s.lent_next = e.ctx_len;
     /* at W(h > 0, t) a lent snapshot holds its sequence until its commit (lane_split_own's rule) -- it is held anyway (lent_tok) */
-    if (lanes_->head_state() && pc.e.ckpt_slot >= 0) {
-        s.lent_hold = true;
-        if (!s.lst.hold_t0_us) { s.lst.hold_t0_us = mono_us(); ++s.lst.hold_n; }   /* tp8 loop P70: the hold's time (held anyway: lent_tok) */
-    }
+    if (lanes_->head_state() && pc.e.ckpt_slot >= 0) s.lent_hold = true;   /* no hold time: the whole rest, nothing after it (P70's line) */
     return true;
 }
 
