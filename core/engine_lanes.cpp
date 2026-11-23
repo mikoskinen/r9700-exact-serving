@@ -903,7 +903,7 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
         RAD_INFO("two-node pipeline: BG lane(s) from %d (RADIANCE_PP_BG_LANE, tp8 dev M8): %lld newcomers lent whole beside decode "
                  "rows (%lld rows; %lld of them in two pieces on the 512 grid, RADIANCE_PP_BG_SPLIT / pp_bg_split; %lld whole for want "
                  "of two lanes' room, %lld for a busy BG lane under pp_bg_split 2); kept home: a prefix restore %lld, the BG lanes' room "
-                 "%lld, not a planner %lld; drafter ranges opened by a lent piece's commit %lld (on, tp8 loop F22)%s%s", lanes_.bg_lane(),
+                 "%lld, not a planner %lld; drafter ranges opened by a lent piece's commit %lld (on, tp8 loop F22)%s%s%s", lanes_.bg_lane(),
                  (long long)c.bg, (long long)c.bg_rows, (long long)c.bg_split, (long long)c.bg_skip[LaneSet::kBgSplitRoom],
                  (long long)c.bg_skip[LaneSet::kBgSplitBusy],
                  (long long)c.bg_skip[LaneSet::kBgRestore], (long long)c.bg_skip[LaneSet::kBgRoom],
@@ -919,6 +919,12 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
                  lanes_.bg_rows(cfg_.max_seqs) < cfg_.max_seqs
                      ? fmt("; a BG lane's %lld-row slab turned away %lld lends (RADIANCE_PP_BG_ROWS, tp8 loop D47)",
                            (long long)lanes_.bg_rows(cfg_.max_seqs), (long long)lanes_.bg_rows_kept()).c_str()
+                     : "",
+                 c.long_bg || c.long_held || c.long_home
+                     ? fmt("; lever LBG (fn4 pp_long_bg %d now, tp8 loop P59b): %lld pieces of long prompts beside decode rows lent to idle "
+                           "BG lanes (%lld rows), %lld plans held for a BG lane, %lld MIXED chunks left at home (no idle BG lane, nothing "
+                           "in flight)", fn4::pp_long_bg(), (long long)c.long_bg, (long long)c.long_bg_rows, (long long)c.long_held,
+                           (long long)c.long_home).c_str()
                      : "");
 }
 

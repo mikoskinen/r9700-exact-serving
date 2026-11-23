@@ -198,6 +198,10 @@ struct SchedReq {
         int32_t why[9] = {};
         int32_t srf_out = 0, srf_held = 0;   /* tp8 loop P44: plans it sat out / its admission was held (fn4 sched_srf) */
         int32_t lent_bg = 0;   /* tp8 loop P58 (lever CDP, fn4 pp_cold_bg 1): of `lent`, the chunks lent to idle BG lanes */
+        /* tp8 loop P59b (lever LBG, fn4 pp_long_bg N): of `lent`, the pieces lent to idle BG lanes beside its lane's decode rows; the
+         * plans it was held out of for a BG lane (pieces in flight, none idle); its MIXED chunks the lever left at home (none idle,
+         * nothing in flight) */
+        int32_t long_bg = 0, long_held = 0, long_home = 0;
         /* tp8 loop P59 (a): of `home`, the chunks planned in a MIXED step beside its lane's decode sequences (their count and
          * rows summed over those steps), and the home chunks' rows (min / max / sum): a long prompt that arrives under load */
         int32_t mixed = 0, mixed_seqs = 0;
@@ -1336,7 +1340,11 @@ private:
     void    lane_bg_drop(const std::vector<size_t>& at);
     /* The chunk an idle engine (one process, this prompt alone) plans from position `n` of `r`, and the snapshot its
      * end takes (as bi_chunk_plan's alone piece; lever PSK design 2's targets applied): the one-process grid */
-    int64_t lane_alone_chunk(const SchedReq& s, Request& r, int64_t target, int64_t n, int64_t* ckpt);
+    int64_t lane_alone_chunk(const SchedReq& s, Request& r, int64_t target, int64_t n, int64_t* ckpt, bool no_span = false);
+    /* tp8 loop P59b (lever LBG, fn4 pp_long_bg N): entry e -- this decode lane's chunk of a prompt that continues past it, beside its
+     * decode rows -- planned again from e.ctx_len as interval-grid pieces lent to the first N idle BG lanes (1), or held out of this
+     * step while pieces of it are in flight and no BG lane is idle (2); 0: e stays (today's MIXED step). 1 / 2: the caller drops e. */
+    int     lane_long_bg(StepEntry& e, int n_bg);
     /* tp8 dev M5: the piece one process (option D, sched_bi_chunk 3) cuts next from `p` inside s's alone piece [bi_beg,
      * bi_end) beside decode rows -- the largest grid end within the room one process plans a mixed piece at (the budget in
      * force less its decode room), else the first end with >= kBiMinPiece rows a side, else the piece's rest -- and the
