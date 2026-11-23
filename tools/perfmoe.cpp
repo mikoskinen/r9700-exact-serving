@@ -26,6 +26,10 @@
 // every token's top_k is drawn over E x N experts and this rank keeps experts [r E, r E + E) (--experts E is the rank's
 // count, e.g. 128 of Flash-Next's 512 at EP4); the other ranks' slots are DROPPED (sorted_tok -1 past off[E], the sort's
 // EP form). --ep-rank r picks the rank (default 0); -1 takes, a layer, the rank with the most live experts.
+// --tp-worst (Qwen loop round 49, QUEUE Q89 = the ETP one-card bench; with --tp 4 --mod4, drawn routings): every layer is timed as
+// its SLOWEST rank of the four-class split -- the class with the most live experts (ties: rows) is relabelled onto this rank's wide
+// class (expert e -> (e + shift) % E keeps every class whole), so rank --rank's two-block class holds it. The mod4 twin of
+// --ep-rank -1 (EP's most-live rank a layer): the same draw, the same seed, so the two arms time the same tokens' routing.
 // --fn4 name=value (fn4, 10.11.2026): calls the exl3r4d library's rad_fn4_switch(name, value) before any launch, as the
 // engine's fn4 switch does between steps (e.g. exl3_pfprep=2); refused or unknown -> exit 1.
 // --x3map (fn4, with --chain; interface v10): the chain's gate_up and down share one routing map buffer (operand `map`),
@@ -227,6 +231,8 @@ struct Route {
 // of G tokens draws one Gumbel vector its tokens share; a token's score is logp + R x shared + (1 - R) x its own. R 0 is
 // the independent draw; R 0.53 gives ~26 live experts at M = 4, top-10 of 512 (P4b's verify reading), ~146 at M = 32.
 std::vector<double> g_logp;
+bool g_tp_worst = false;     // --tp-worst (see the header)
+double g_tp_worst_live = 0;  // the wide class's live experts, summed over layers
 int64_t g_group = 1;
 double g_group_mix = 0;
 Route draw(int64_t M, int64_t E, int64_t topk) {
@@ -402,6 +408,7 @@ int main(int argc, char** argv) {
         else if (a == "--chain") o.chain = true;
         else if (a == "--ep") o.ep = std::atoi(nx());
         else if (a == "--ep-rank") o.ep_rank = std::atoi(nx());
+        else if (a == "--tp-worst") g_tp_worst = true;
         else if (a == "--x3map") o.x3map = true;
         else if (a == "--band") {   // fn4 BI-dual: LO:HI[,LO:HI...] half-open token ranges
             std::string v = nx();
@@ -461,6 +468,7 @@ int main(int argc, char** argv) {
     if (o.ep < 1 || o.ep > 64 || o.ep_rank < -1 || o.ep_rank >= o.ep) die("--ep is 1..64, --ep-rank below it (or -1)");
     if (o.ep > 1 && (o.tp != 1 || o.mod4)) die("--ep splits whole experts: --tp 1 (the rank's widths are whole)");
     if (o.x3map && (!o.chain || o.mod4)) die("--x3map needs --chain (two classes)");
+    if (g_tp_worst && (!o.mod4 || !o.routing.empty() || o.E % 4)) die("--tp-worst is a --tp 4 --mod4 reading over drawn routings (E a multiple of 4)");
     if (!o.band.empty() && !o.chain) die("--band needs --chain");
     for (const auto& b : o.band)
         if (b.first < 0 || b.second <= b.first || b.second > o.M) die("--band ranges are 0 <= LO < HI <= --M");
@@ -573,9 +581,33 @@ int main(int argc, char** argv) {
             if (r.off[(size_t)o.E] != Tr) die("--routing: a record's rows do not add to M * top_k");
             route.push_back(r);
         }
+        if (g_tp_worst) {   // --tp-worst: this layer's slowest rank of the four-class split, by relabelling (see the flag)
+            Route& r0 = route.back();
+            int64_t lv[4] = {0, 0, 0, 0}, rw[4] = {0, 0, 0, 0};
+            for (int64_t e = 0; e < o.E; ++e) { lv[e & 3] += r0.rows[(size_t)e] > 0; rw[e & 3] += r0.rows[(size_t)e]; }
+            int cs = 0;
+            for (int c = 1; c < 4; ++c)
+                if (lv[c] > lv[cs] || (lv[c] == lv[cs] && rw[c] > rw[cs])) cs = c;
+            const int64_t sh = ((int64_t)o.rank - cs + 4) % 4;   // expert e -> (e + sh) % E: class cs lands on class o.rank
+            Route r2;
+            r2.off.assign((size_t)o.E + 1, 0);
+            r2.rows.assign((size_t)o.E, 0);
+            for (int64_t e2 = 0; e2 < o.E; ++e2) {
+                const int64_t e = (e2 - sh + o.E) % o.E;
+                r2.rows[(size_t)e2] = r0.rows[(size_t)e];
+                r2.off[(size_t)e2 + 1] = r2.off[(size_t)e2] + (int32_t)r0.rows[(size_t)e];
+                r2.sorted.insert(r2.sorted.end(), r0.sorted.begin() + r0.off[(size_t)e], r0.sorted.begin() + r0.off[(size_t)e + 1]);
+            }
+            r2.sorted.resize(r0.sorted.size(), -1);
+            g_tp_worst_live += (double)lv[cs];
+            r0 = r2;
+        }
         for (int64_t e = 0; e < o.E; ++e) live_sum += route.back().rows[(size_t)e] > 0;
     }
     std::printf("perfmoe: %.1f live experts a dispatch (mean over layers)\n", live_sum / o.layers);
+    if (g_tp_worst)
+        std::printf("perfmoe: --tp-worst: every layer as its slowest rank's work -- the class with the most live experts takes this rank's "
+                    "wide slice (%.2f live experts in it a layer, mean)\n", g_tp_worst_live / o.layers);
     // --live-rows: the byte range of layer 0's live rows in y (bf16 rows of --hidden); the checks below count only there
     size_t live_lo = 0, live_hi = ~(size_t)0;
     if (o.live_rows) {
