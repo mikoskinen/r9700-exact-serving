@@ -851,6 +851,26 @@ extern "C" int r4d_rad_ar_gather_4rank(const RadArgs* a, RadStream s) {
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
+/* Lever W1P (DRAFTER track round 127): op dspark_walk_step_ag -- a DSpark walk scoring step (the WMMA form) whose last block runs
+ * the four-rank gather of the step's key slots on this instance (r4d_ds41_walk.hip WalkAg: a one-block ar_gather_4rank launch,
+ * handshake word / flag block 0). The instance is all_gather's for the walk (init r4d_rad_ar_init over world_size / numel / dtype
+ * f32: deepseek41 declares numel = the walk's gather bound, so the key is the all_gather's and the two share counters, flags and
+ * slots, as every op on one instance does). The gather's settings are ar_gather_4rank's at the walk's 16-sequence message
+ * (r4d_cfg_ar's table defaults: drain 3, acq 0, pub 1 -- read directly, since operand 0 here is the logits, not the message). No
+ * link gate: the row answers 1 to rad_kernel_collective (not in kReleasing), so the engine releases by its barrier. */
+extern "C" int r4d_ds41_walk_ag_launch(const RadArgs* a, RadStream stream, const long* ps, const long* pf, long my_scratch,
+                                       long my_flags, long seq_ctrs, long slot16, int rank, int drain, int acq, int pub);
+extern "C" int r4d_rad_dspark_walk_step_ag_4rank(const RadArgs* a, RadStream s) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;              /* init did not run: a core sequencing bug */
+    if (in->world != 4) return RAD_E_SHAPE;   /* the peer bundle is compiled for four */
+    int rc = RAD_OK;
+    R4D_TRY("dspark_walk_step_ag_4rank",
+        rc = r4d_ds41_walk_ag_launch(a, s, in->peer_scratch, in->peer_flags, in->my_scratch, in->my_flags, in->my_seq,
+                                     in->slot16, in->rank, 3, 0, 1));
+    return rc;
+}
+
 extern "C" int r4d_rad_ar_gather_8rank(const RadArgs* a, RadStream s) {
     const ArInst* in = nullptr;
     ArCall c;
