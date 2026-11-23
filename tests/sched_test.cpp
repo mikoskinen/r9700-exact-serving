@@ -16096,6 +16096,13 @@ TEST(lanes_long_bg_lends_a_long_prompts_chunks_beside_decode_rows_to_idle_bg_lan
             std::vector<int> fifo;
             std::vector<char> busy((size_t)arm.lanes, 0);
             int next = 0;
+            /* tp8 loop P70 (PREFILL round 76): the DS geometry's prompt lines read at Info (the hold's ms on its lanes line) */
+            struct Level {
+                Log was = log_level();
+                explicit Level(bool on) { if (on) log_set_level(Log::Info); }
+                ~Level() { log_set_level(was); }
+            } level(geo % 2 == 1);
+            const std::string lg = stderr_of([&] {
             for (int round = 0; round < 20000; ++round) {
                 const Request* r0 = L.req(0, s);
                 if (!r0 || r0->state == ReqState::Failed || r0->state == ReqState::Finished || !r0->output.empty()) break;
@@ -16144,6 +16151,30 @@ TEST(lanes_long_bg_lends_a_long_prompts_chunks_beside_decode_rows_to_idle_bg_lan
                 if (L.commit(l, 5) < 0) ++failed;
                 ++commits;
                 busy[(size_t)l] = 0;
+            }
+            });
+            /* tp8 loop P70: at W(h > 0, t) a lent piece taking a snapshot holds the prompt (lent_hold) -- its lanes line then gives the
+             * hold's ms and count beside the plans counted 'held for a snapshot's commit'; without head state there is no such hold */
+            if (geo % 2 == 1) {
+                const std::string key = "lanes: request " + std::to_string(s) + "'s prompt";
+                const size_t pa = lg.find(key);
+                const std::string pl = pa == std::string::npos ? std::string() : lg.substr(pa, lg.find('\n', pa) - pa);
+                CHECK(!pl.empty());
+                const bool held_plans = pl.find("held for a snapshot's commit") != std::string::npos;
+                const size_t hm = pl.find("; tp8 loop P70: its sequence held ");
+                double held_ms = -1;
+                int held_n = 0;
+                if (hm != std::string::npos)
+                    (void)std::sscanf(pl.c_str() + hm, "; tp8 loop P70: its sequence held %lf ms for %d lent snapshot commit", &held_ms, &held_n);
+                if (geo == 3 && arm.lbg > 0) {
+                    CHECK(hm != std::string::npos);   /* LBG's pieces on the 2,048 grid take the snapshots: each held to its commit */
+                    CHECK(held_n >= 1);
+                    CHECK(held_ms >= 0.0);
+                }
+                if (geo == 1) CHECK(hm == std::string::npos);   /* no head state: nothing held for a commit */
+                if (held_plans) CHECK(hm != std::string::npos);
+                fprintf(stderr, "      its lanes line: held for a snapshot's commit (plans) %s; the hold %.3f ms over %d piece(s)\n",
+                        held_plans ? "yes" : "no", held_ms, held_n);
             }
             const Request* r = L.req(0, s);
             REQUIRE(r != nullptr);
@@ -16569,15 +16600,15 @@ TEST(lanes_p70_a_follow_up_turns_snapshot_chunk_does_not_hold_its_next_chunk_und
                 CHECK(lw.find("; tp8 loop P70: 1 snapshot(s) saved by node part, no commit hold (fn4 pp_snap_head)") != std::string::npos);
             } else if (flat) {
                 CHECK_EQ(round_second, round_first);   /* h = 0: no head state, nothing held (today), nothing saved by part */
-                CHECK(lw.find("tp8 loop P70") == std::string::npos);
+                CHECK(lw.find("saved by node part") == std::string::npos);
             } else {
                 CHECK(round_second > round_first);       /* today's hold (busy: nothing lent, the home's own next step) */
                 CHECK_EQ(lent_second, 0);
-                CHECK(lw.find("tp8 loop P70") == std::string::npos);
+                CHECK(lw.find("saved by node part") == std::string::npos);
             }
         } else {
             CHECK_EQ(snap_head, 0);
-            CHECK(lw.find("tp8 loop P70") == std::string::npos);
+            CHECK(lw.find("saved by node part") == std::string::npos);
         }
         fprintf(stderr, "    %s: snap_head %d, the turn's chunks at 512 / 1024 in rounds %d / %d (lent %d), %d rounds\n", arm.what, snap_head,
                 round_first, round_second, lent_second, rounds);

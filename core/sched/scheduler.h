@@ -222,6 +222,10 @@ struct SchedReq {
         int16_t lent_restore = 0;
         /* tp8 loop P70 (fn4 pp_snap_head 1): its chunks with a snapshot at their end whose next chunk did not wait for the commit */
         int16_t snap_head = 0;
+        /* tp8 loop P70 (PREFILL round 76): the time its sequence was held for a LENT snapshot's commit (lent_hold, at W(h > 0, t)) --
+         * from the lend of the piece taking the snapshot to that piece's commit (mono us), summed; hold_t0_us != 0 while one runs */
+        int64_t hold_us = 0, hold_t0_us = 0;
+        int16_t hold_n = 0;   /* the holds begun (one a lent snapshot piece) */
         /* tp8 loop P68: the plans of its lane that did not admit it (the P65 split's plans less the admitting one), by why --
          * Scheduler::AdmWhy (adm_why_name); adm_tag = the admission walk of that lane that counted it last (one count a plan) */
         int16_t adm_why[10] = {};

@@ -1037,7 +1037,12 @@ void Scheduler::lane_split_own() {
             any = true;
             p += n;
             if (pc.e.produces_token) { tok = true; break; }
-            if (hold && pc.e.ckpt_slot >= 0 && !pc.e.snap_head) { s.lent_hold = true; why = LaneSet::kSnap; break; }
+            if (hold && pc.e.ckpt_slot >= 0 && !pc.e.snap_head) {
+                s.lent_hold = true;
+                if (!s.lst.hold_t0_us) { s.lst.hold_t0_us = mono_us(); ++s.lst.hold_n; }   /* tp8 loop P70: the hold's time, for its lanes line */
+                why = LaneSet::kSnap;
+                break;
+            }
         }
         if (why < 0 && !tok && p < (dpiece ? s.bi_end : target) && j >= order.size()) why = LaneSet::kNoLane;
         if (dpiece && rows > 0) lanes_->note_dpiece_locked();
@@ -1191,7 +1196,12 @@ int Scheduler::lane_long_bg(StepEntry& e, int n_bg) {
         rows += n;
         p += n;
         if (pc.e.produces_token) { tok = true; break; }
-        if (hold && pc.e.ckpt_slot >= 0 && !pc.e.snap_head) { s.lent_hold = true; why = LaneSet::kSnap; break; }
+        if (hold && pc.e.ckpt_slot >= 0 && !pc.e.snap_head) {
+            s.lent_hold = true;
+            if (!s.lst.hold_t0_us) { s.lst.hold_t0_us = mono_us(); ++s.lst.hold_n; }   /* tp8 loop P70: the hold's time, for its lanes line */
+            why = LaneSet::kSnap;
+            break;
+        }
     }
     if (why >= 0) lane_why(s, why);
     if (rows == 0) {
@@ -1382,7 +1392,10 @@ bool Scheduler::lane_split_bg(StepEntry& e, int* why) {
     s.lent_tok = true;
     s.lent_next = e.ctx_len;
     /* at W(h > 0, t) a lent snapshot holds its sequence until its commit (lane_split_own's rule) -- it is held anyway (lent_tok) */
-    if (lanes_->head_state() && pc.e.ckpt_slot >= 0) s.lent_hold = true;
+    if (lanes_->head_state() && pc.e.ckpt_slot >= 0) {
+        s.lent_hold = true;
+        if (!s.lst.hold_t0_us) { s.lst.hold_t0_us = mono_us(); ++s.lst.hold_n; }   /* tp8 loop P70: the hold's time (held anyway: lent_tok) */
+    }
     return true;
 }
 
@@ -1533,6 +1546,10 @@ void Scheduler::lane_unsplit_own() {
         s.lent_tok = u.lent_tok;
         s.lent_next = u.lent_next;
         s.lent_hold = u.lent_hold;
+        if (!s.lent_hold && s.lst.hold_t0_us) {   /* tp8 loop P70: a hold this failed lend began is no hold */
+            s.lst.hold_t0_us = 0;
+            if (s.lst.hold_n > 0) --s.lst.hold_n;
+        }
         if (s.req && s.lent == 0) kv_->set_keep_floor(s.req->id, -1);
         /* tp8 loop P67 (lever RBG): the restore the piece carried was this plan's -- unpinned, and the hit given back as the failure path
          * gives back a home entry's (Scheduler::step): the request returns to the queue for a fresh lookup */
@@ -1573,6 +1590,10 @@ void Scheduler::lane_piece_done(const StepEntry& e, int i, const StepResult& res
     if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0) {
         if (pc_ && r.state == ReqState::Running) pc_->commit_checkpoint(r, (int64_t)e.ctx_len + e.ckpt_tok + 1);
         s.lent_hold = false;
+        if (s.lst.hold_t0_us) {   /* tp8 loop P70: the hold ends at the snapshot piece's commit */
+            s.lst.hold_us += mono_us() - s.lst.hold_t0_us;
+            s.lst.hold_t0_us = 0;
+        }
     }
     if (r.state != ReqState::Running) {
         /* Cancelled or failed while the piece ran: its blocks waited for it (in_step). */
@@ -1715,9 +1736,13 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
                                      : "M8 / LBG lend neither")
             : std::string();
     /* tp8 loop P70: its chunks whose snapshot (at their end) was saved by node part, its next chunk not held for the commit */
-    const std::string p70 = s.lst.snap_head ? fmt("; tp8 loop P70: %d snapshot(s) saved by node part, no commit hold (fn4 pp_snap_head)",
-                                                  (int)s.lst.snap_head)
-                                            : std::string();
+    std::string p70 = s.lst.snap_head ? fmt("; tp8 loop P70: %d snapshot(s) saved by node part, no commit hold (fn4 pp_snap_head)",
+                                            (int)s.lst.snap_head)
+                                      : std::string();
+    /* tp8 loop P70 (PREFILL round 76): the ms its sequence was held for lent snapshots' commits (lent_hold), what lever SNH removes */
+    if (s.lst.hold_n > 0)
+        p70 += fmt("; tp8 loop P70: its sequence held %.1f ms for %d lent snapshot commit(s)", (double)s.lst.hold_us / 1000.0,
+                   (int)s.lst.hold_n);
     RAD_INFO("lanes: request %llu's prompt of %lld tokens: %d chunk(s) planned by its lane %d, %d lent to other lanes%s; "
              "%s; first chunk's plan to its first token %.1f ms; at the scheduler %.1f ms before that plan (admitted after %.1f "
              "ms; -1 = not stamped)%s%s%s%s%s%s", (unsigned long long)s.req->id,
