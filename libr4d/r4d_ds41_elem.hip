@@ -1022,7 +1022,7 @@ template <int HC, int R, int WV, int TS>
 __global__ __launch_bounds__(32 * WV) void mix_split_lds_kernel(const uint16_t* h, long hp, const float* fn, long fp,
                                                                 float* part, int width, int chunks, long rows) { R4D_IKA_ENTRY();
     constexpr int MIX = HC * (HC + 2), S = MIX + 1, JW = (MIX + WV - 1) / WV, V8 = kMixCols / 8;
-    __shared__ uint16_t sh[R][kMixCols];
+    __shared__ __align__(16) uint16_t sh[R][kMixCols];   // 16-byte stores below (DECODE pre-review W48 note 1)
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, chunk = blockIdx.x;
     const int c0 = chunk * kMixCols;
     const float* wr[JW];  // a slot past the last dot walks row 0 and is dropped
