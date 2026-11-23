@@ -612,6 +612,15 @@ struct Dsp {
      * (lever DHS's passes: in place of hs_cf's copy). Declared after every other DSpark op (liveness to the end). */
     rad_op pcn_h = 0, pcn_hr = 0;
     bool hs_ok = false;
+    /* DRAFTER track round 152, lever DPC (dspark_mhr + 524288; start env RADIANCE_DS41_DSPARK_DPC=0 / 1 declares, 1 = on at
+     * start; dpc_env's comment): (a) pre_c [Q, hc] f32 PERSISTENT = the one-hot rows (1, 0, .., 0) pre0 + pre1 write into
+     * pre_f every pass, uploaded once beside lever EMA's planes (prec_host) -- stage 0's collapse reads it, so an EMA pass
+     * that keeps col_a (lever DPR off: the fp8 wire, ARF 2) issues no pre0 / pre1; (b) head_f = the head's op over d.fin
+     * (the final norm's rows) -- at a full block (n_out = T: block_query's out_ids are then 0 .. T - 1) the head reads
+     * d.fin and the gather into d.rows is not issued. */
+    rad_buf pre_c = 0;
+    std::vector<float> prec_host;
+    rad_op head_f = 0;
     /* lever SD, sampled drafting (--draft-coupling on; fn4 draft_sample, the engine's): the walk of W1 sampled, a
      * dspark_walk_sample_step a step + the last merge (libr4d r4d_ds41_wsamp.hip). The coupling planes the engine finds
      * by name -- draws [max_seqs, 8] u32 it stages, q_temp [max_seqs, 1] f32 it stages (the request's temperature x the
@@ -2416,9 +2425,13 @@ static int dmr_raw() {   /* the switch's value: level (v & 7) + lever DPR's bit 
         const int dwz = wz && wz[0] == '1' && !wz[1] ? 262144 : 0;
         if (wz && *wz && !dwz && std::strcmp(wz, "0"))
             fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_W1P=%s is not 0 / 1: lever W1P not declared\n", wz);
+        const char* pcz = std::getenv("RADIANCE_DS41_DSPARK_DPC");   /* lever DPC (round 152): 1 = on at start, 0 = declared, off */
+        const int dpcz = pcz && pcz[0] == '1' && !pcz[1] ? 524288 : 0;
+        if (pcz && *pcz && !dpcz && std::strcmp(pcz, "0"))
+            fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_DPC=%s is not 0 / 1: lever DPC not declared\n", pcz);
         int unread = -1;
         g_sw_dmr.compare_exchange_strong(unread, (e && e[0] >= '1' && e[0] <= '7' && !e[1] ? e[0] - '0' : 0) | dp | dq | dr | dk |
-                                                     dg | dz | dgz | dfz | dkz | dlz | doz | dcz | dwz);
+                                                     dg | dz | dgz | dfz | dkz | dlz | doz | dcz | dwz | dpcz);
         v = g_sw_dmr.load(std::memory_order_relaxed);
     }
     return v;
@@ -2658,6 +2671,25 @@ static bool dph_env() {
     return q && (!std::strcmp(q, "0") || !std::strcmp(q, "1"));
 }
 static std::atomic<long long> g_dph_passes{0};   /* lever DPH (round 68): the first-pass line */
+/* Lever DPC (DRAFTER track 23.11.2026 round 152; dspark_mhr + 524288, start env RADIANCE_DS41_DSPARK_DPC=1 declares it and sets
+ * the bit, =0 declares it off; unset declares nothing): two copies the DSpark query pass makes every pass, removed with no byte
+ * moved. (a) On an EMA pass that keeps stage 0's collapse (lever DPR off -- the fp8 wire, ARF 2, keeps it on: lq295b's tapes
+ * c1..c32 show pre0 (fill, unordered) + pre1 (fill, ordered behind pre0) between EMG's gather and col_a, gather end -> col_a
+ * start 11.1-11.6 us vs one dependent dispatch ~4.1) col_a reads pre_c, a persistent [Q, hc] f32 plane of the same one-hot
+ * rows (1, 0, .., 0) uploaded once beside EMA's planes, and pre0 / pre1 are not issued: col_a's operands are byte for byte
+ * the fills' (tools/dbench/dpc: pre_c == pre_f at every row count), and pre_f is read by nothing else before stage 0's mix_f
+ * writes it (lever DPR's reasoning). (b) At a full block (n_out = T: every row of every block is a head row; block_query
+ * then names out_ids 0 .. T - 1, batch.cpp h_out from hidden_row = the entry's first row, hidden_n = block) the head reads
+ * d.fin itself (head_f) and the gather into d.rows is not issued (lq295b: fin's writer end -> head start 10.3-10.5 us with
+ * the gather between, 2.0-2.2 us of it). Rule A: the same kernels on the same bytes. Declared only beside EMA (MHR=7). */
+static int dpc_env() {
+    const char* q = std::getenv("RADIANCE_DS41_DSPARK_DPC");
+    if (!q || !*q) return 0;
+    return !std::strcmp(q, "0") || !std::strcmp(q, "1") ? 1 : -1;
+}
+static bool dpc_now() { return (dmr_raw() & 524288) != 0; }
+static std::atomic<long long> g_dpc_passes{0};   /* lever DPC (a): the first-pass line */
+static std::atomic<long long> g_dpcb_passes{0};  /* lever DPC (b): the first-pass line */
 /* Lever WSP (DRAFTER track round 84, 22.11.2026): the WMMA walk's step 0 in two parts (Dsp::wpre / wadd). Declared where
  * RADIANCE_DS41_WSP=1 AND libr4d's RADIANCE_DS41_WALK_WM=1 (the steps' WMMA form: part 1's products are that form's accumulators,
  * so step 0 then keys the same bits) are set at the first declare, on a W1 walk of world > 1 at rank 256; the switch "dspark_walk"
@@ -3561,7 +3593,7 @@ extern "C" int rad_fn4_accepts(const char* name, int value) {
         return value == 0 || (value == 1 && g_sw_walk_ok.load(std::memory_order_relaxed)) ||
                (value == 2 && g_sw_walk2_ok.load(std::memory_order_relaxed)) ||
                (value == 3 && g_sw_walk_ok.load(std::memory_order_relaxed) && g_sw_walk3_ok.load(std::memory_order_relaxed)) ? 1 : -1;
-    if (!std::strcmp(name, "dspark_mhr")) return value >= 0 && value <= 524287 && !(value & 57344) ? 1 : -1;   /* lever DMR (2: + fold c; 3: + pcn; 4: + DML; 5: + DOF; 6: + SDD; 7: + EMA; + 8: lever DPR; + 16: lever DPH; + 32: lever DQR; + 64: lever DKP; + 128: lever EMG; + 256: lever PFX; + 512: lever GSE; + 1024: lever DSF on GSE; + 2048: lever A8K; + 4096: lever SL2; + 65536: lever PWO; + 131072: lever CWK; + 262144: lever W1P; 8192 / 16384 / 32768 unused here) */
+    if (!std::strcmp(name, "dspark_mhr")) return value >= 0 && value <= 1048575 && !(value & 57344) ? 1 : -1;   /* lever DMR (2: + fold c; 3: + pcn; 4: + DML; 5: + DOF; 6: + SDD; 7: + EMA; + 8: lever DPR; + 16: lever DPH; + 32: lever DQR; + 64: lever DKP; + 128: lever EMG; + 256: lever PFX; + 512: lever GSE; + 1024: lever DSF on GSE; + 2048: lever A8K; + 4096: lever SL2; + 65536: lever PWO; + 131072: lever CWK; + 262144: lever W1P; + 524288: lever DPC; 8192 / 16384 / 32768 unused here) */
     if (!std::strcmp(name, "dspark_hs"))   /* lever DHS: refused at 1 only where a rank tried its declare and failed; a node
                                               * that never declared it (the pipeline's follower: no drafter) takes the value and
                                               * issues as before (rad_fn4_value reports what the issue reads: hs_now) */
@@ -6649,6 +6681,16 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                         for (int64_t i = 0; i < c.hc; ++i) ie4[r * c.hc + i] = ie[r];
                 }
             }
+            /* lever DPC (a) (dpc_env's comment): the one-hot plane stage 0's collapse reads on an EMA pass, uploaded with the planes */
+            d.pre_c = 0;
+            d.prec_host.clear();
+            if (dpc_env() > 0 && !m.zero) {
+                d.pre_c = decl_b(b, nm.f("dspark_pre_onehot"), RAD_F32, { Q, c.hc }, RAD_BUF_PERSIST);
+                if (d.pre_c) {
+                    d.prec_host.assign((size_t)(Q * c.hc), 0.0f);
+                    for (int64_t r = 0; r < Q; ++r) d.prec_host[(size_t)(r * c.hc)] = 1.0f;
+                }
+            }
         } else {
             d.ema_eh = 0;
             d.ema_ie4 = 0;
@@ -6717,6 +6759,47 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
         d.head = op(b, "logits_gemm",
                     { RAD_RANGE("M", 1, Q), RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", D), RAD_STR("dtype", "bf16") },
                     { m.head }, { d.rows }, { d.logits });
+    /* lever DPC (b) (dpc_env's comment): the same op over d.fin, issued at a full block in place of the gather + head */
+    d.head_f = 0;
+    if (dpc_env() > 0 && !m.zero && d.pre_c) {
+        if (hs2 != m.wsc.end() && hc2 != m.wcod.end() && hc2->second == RAD_I8)
+            d.head_f = op(b, "logits_gemm_iqr",
+                          { RAD_RANGE("M", 1, Q), RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", D),
+                            RAD_STR("dtype", "bf16") },
+                          { m.head, hs2->second }, { d.fin }, { d.logits });
+        else if (hs2 != m.wsc.end() && hc2 != m.wcod.end())
+            d.head_f = op(b, "logits_gemm",
+                          { RAD_RANGE("M", 1, Q), RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", D),
+                            RAD_STR("dtype", "bf16") },
+                          { m.head }, { d.fin }, { d.logits });
+        else if (ht != m.wty.end())
+            d.head_f = op(b, "logits_gemm_ggml",
+                          { RAD_RANGE("M", 1, Q), RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", D),
+                            RAD_STR("type", ht->second), RAD_STR("dtype", "bf16") },
+                          { m.head }, { d.fin }, { d.logits });
+        else
+            d.head_f = op(b, "logits_gemm",
+                          { RAD_RANGE("M", 1, Q), RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", D), RAD_STR("dtype", "bf16") },
+                          { m.head }, { d.fin }, { d.logits });
+    }
+    if (dpc_env() < 0) {
+        fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_DPC=%s is not 0 / 1\n", std::getenv("RADIANCE_DS41_DSPARK_DPC"));
+        return RAD_E_INVAL;
+    }
+    if (dpc_env() > 0 && !m.zero) {
+        const char* why = !d.pre_c ? "no EMA planes here (RADIANCE_DS41_DSPARK_MHR=7 and world > 1 declare them)"
+                          : !d.head_f || !rad_op_resolved(b, d.head_f) ? "the head over d.fin does not resolve" : nullptr;
+        if (why) {
+            d.pre_c = 0;
+            d.head_f = 0;
+        }
+        rad_note(b, "DSpark lever DPC (RADIANCE_DS41_DSPARK_DPC): %s%s", why ? "NOT declared: " : "declared", why ? why : "");
+        if (ctx->rank == 0 && !ctx->shape_probe)
+            fprintf(stderr, "radiance: deepseek41: DSpark lever DPC (RADIANCE_DS41_DSPARK_DPC, fn4 dspark_mhr + 524288, now %s) %s%s: stage 0's "
+                            "collapse over a persistent one-hot pre (no pre0 / pre1 on an EMA pass that keeps it) + the head over the "
+                            "final rows at a full block (no gather)\n", dpc_now() ? "on" : "off", why ? "NOT declared: " : "declared",
+                    why ? why : "");
+    }
     /* The candidates: this rank's top-R of its vocabulary shard, merged to the global top-R across
      * ranks (ties to the lower id, as an unsharded top-R). */
     if (g.world > 1) {
@@ -9895,9 +9978,11 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
         void* pa = rad_buf_ptr(x, d.ema_ia);
         void* pe = rad_buf_ptr(x, d.ema_ie);
         void* p4 = d.ema_ie4 ? rad_buf_ptr(x, d.ema_ie4) : nullptr;   /* lever EMG's plane */
-        if (!pa || !pe || (d.ema_ie4 && !p4) || rad_memcpy_async(pa, d.ema_host.data(), nq * 4, rad_stream(x)) < 0 ||
+        void* pc = d.pre_c ? rad_buf_ptr(x, d.pre_c) : nullptr;   /* lever DPC (a): the one-hot plane with them */
+        if (!pa || !pe || (d.ema_ie4 && !p4) || (d.pre_c && !pc) || rad_memcpy_async(pa, d.ema_host.data(), nq * 4, rad_stream(x)) < 0 ||
             rad_memcpy_async(pe, d.ema_host.data() + nq, nq * 4, rad_stream(x)) < 0 ||
             (p4 && rad_memcpy_async(p4, d.ema_host.data() + 2 * nq, nq * c.hc * 4, rad_stream(x)) < 0) ||
+            (pc && rad_memcpy_async(pc, d.prec_host.data(), (int64_t)d.prec_host.size() * 4, rad_stream(x)) < 0) ||
             rad_stream_sync(rad_stream(x)) < 0) {
             rad_step_fail(x, "deepseek41: lever EMA's index planes could not be copied to the card");
             return;
@@ -9950,10 +10035,16 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
         fprintf(stderr, "radiance: deepseek41: lever DPR: first query pass issued without pre0 / pre1 / stage 0's collapse at %lld "
                         "rows%s (counted at issue: a recorded pass once)\n", (long long)T,
                 ek >= 0 ? " (DPR-E: an EMA pass, x gathered from the reduced rows)" : "");
-    if (!dpr) {
+    /* lever DPC (a) (dpc_env's comment): on an EMA pass that keeps stage 0's collapse, it reads the uploaded one-hot plane */
+    const bool dpc = !dpr && dpc_now() && d.pre_c && ek >= 0 && d.ema_up && !m.zero && !d.st.empty() &&
+                     !(dmr_now() >= 3 && d.st[0].pcn_a);
+    if (!dpr && !dpc) {
         RAD_ISSUE_N(x, d.pre0, T, brows(d.pre_f, T));
         RAD_ISSUE_N(x, d.pre1, T, bcol(d.pre_f, 0, 1, T));
     }
+    if (dpc && g.rank == 0 && g_dpc_passes.fetch_add(1, std::memory_order_relaxed) == 0)
+        fprintf(stderr, "radiance: deepseek41: lever DPC: first query pass issued with stage 0's collapse over the one-hot plane "
+                        "(no pre0 / pre1) at %lld rows (counted at issue: a recorded pass once)\n", (long long)T);
     /* lever PWO (pwo_env's comment): (a) q_tab + poff behind stage 0's q_a, apos behind its q_b; else here, as before */
     const bool pwo = d.pwo && pwo_now() && !m.zero && !d.st.empty();
     const auto pwo_tab = [&] {
@@ -10032,7 +10123,7 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
             RAD_ISSUE_N(x, L.pcn_a, T, brows(d.act.x, T), brows(d.h1, T), brows(d.post, T), brows(d.comb, T), brows(d.h0, T),
                         brows(d.pre_f, T), brows(d.x, T), RAD_W(L.attn_norm), brows(d.xn, T));
         else if (!(dpr && si == 0))   /* lever DPR: stage 0's collapse would write d.x's own bytes */
-            RAD_ISSUE_N(x, L.col_a, T, brows(d.h0, T), brows(d.pre_f, T), brows(d.x, T));
+            RAD_ISSUE_N(x, L.col_a, T, brows(d.h0, T), brows(dpc && si == 0 ? d.pre_c : d.pre_f, T), brows(d.x, T));   /* + DPC (a) */
         if (m.zero) {
             RAD_ISSUE_N(x, L.attn_fill, T, brows(d.attn_out, T));
         } else {
@@ -10243,6 +10334,14 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
         RAD_ISSUE_N(x, d.fnorm, Tf, brows(d.x, Tf), RAD_W(d.norm), brows(d.fin, Tf));
     }
     if (N <= 0) return;
+    /* lever DPC (b) (dpc_env's comment): a full block's head rows ARE d.fin's rows 0 .. T - 1 in order (block_query) */
+    const bool dpcb = dpc_now() && d.head_f && !dphr && !hs && N == T && Tf == T;
+    if (dpcb) {
+        RAD_ISSUE_N(x, d.head_f, N, brows(d.fin, N), RAD_W(m.head), brows(d.logits, N));
+        if (g.rank == 0 && g_dpcb_passes.fetch_add(1, std::memory_order_relaxed) == 0)
+            fprintf(stderr, "radiance: deepseek41: lever DPC: first query pass issued with the head over the final rows (no gather) "
+                            "at %lld rows (counted at issue: a recorded pass once)\n", (long long)N);
+    } else {
     if (dphr) {
         /* lever DPH: d.rows already holds the head rows */
     } else if (hs)   /* lever DHS: d.fin already holds the head rows in out_ids order */
@@ -10250,6 +10349,7 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
     else
         RAD_ISSUE_N(x, d.gather, N, brows(d.fin, T), praw(batch->out_ids, RAD_I32, N), brows(d.rows, N));
     RAD_ISSUE_N(x, d.head, N, brows(d.rows, N), RAD_W(m.head), brows(d.logits, N));
+    }
     /* Lever W1: the full-vocabulary walk while the dspark_walk switch is 1 (declared: RADIANCE_DS41_DSPARK_WALK).
      * ds41-int3: the walk no longer returns before the DSpark extras below -- the confidence head (dspark_conf, rank 0)
      * reads the walk's proposals in d.tokens whichever walk wrote them, so with dspark_walk >= 1 and dspark_conf on the
