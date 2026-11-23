@@ -812,6 +812,11 @@ bool Scheduler::lane_cold_alone() const {
     return true;
 }
 
+bool Scheduler::snap_head_ok(const StepEntry& e, const Request& r) const {
+    return lanes_ && lanes_->head_state() && fn4::pp_snap_head() > 0 && e.ckpt_slot >= 0 && e.ckpt_tok >= 0 &&
+           e.ckpt_tok == e.n_tokens - 1 && !e.produces_token && !e.cr_replay && r.n_cached > 0;
+}
+
 void Scheduler::lane_split_own() {
     if (!lanes_ || n_lanes_ <= 1 || !lanes_->split_on()) return;
     const std::vector<int>& order = lanes_->planners_locked();
@@ -902,9 +907,18 @@ void Scheduler::lane_split_own() {
         }
         if (e.home >= 0 || !e.is_prefill || e.produces_token || e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
         if (e.cr_replay || e.n_spec != 0) continue;
+        /* tp8 loop P70: a follow-up turn's snapshot at its chunk's end saved by node part -- the walk lends the chunks after it. The
+         * entry carries snap_head (and its lanes line counts it) only when the walk below lent a piece after it (DECODE pre-review
+         * note (a), 23.11.): with nothing lent its next chunk is the home's own next step, planned after this commit as today, so the
+         * whole save behind the tail stays */
+        bool own_snap = false;
         if (hold && e.ckpt_slot >= 0 && e.ckpt_tok >= 0) {
-            if (reqs_[(size_t)e.slot]) lane_why(*reqs_[(size_t)e.slot], LaneSet::kSnap);
-            continue;
+            if (reqs_[(size_t)e.slot] && reqs_[(size_t)e.slot]->req && snap_head_ok(e, *reqs_[(size_t)e.slot]->req)) {
+                own_snap = true;
+            } else {
+                if (reqs_[(size_t)e.slot]) lane_why(*reqs_[(size_t)e.slot], LaneSet::kSnap);
+                continue;
+            }
         }
         SchedReq& s = *reqs_[(size_t)e.slot];
         if (!s.req) continue;
@@ -996,9 +1010,15 @@ void Scheduler::lane_split_own() {
             pc.e.ckpt_restore = -1;
             pc.e.ckpt_slot = -1;
             pc.e.ckpt_tok = -1;
+            pc.e.snap_head = false;   /* tp8 loop P70: a piece carries its own (set below), never its home entry's */
             pc.e.n_accepted = 1;
             /* its snapshot, reserved as the home's plan reserves one; commit_checkpoint at its commit (lane_piece_done) */
             if (ck > 0) reserve_ckpt(pc.e, r, ck, (int32_t)(ck - p - 1));
+            /* tp8 loop P70: a piece whose snapshot sits at its end, of a follow-up turn: saved by node part, its next piece lent too */
+            if (hold && pc.e.ckpt_slot >= 0 && snap_head_ok(pc.e, r)) {
+                pc.e.snap_head = true;
+                ++s.lst.snap_head;
+            }
             pc.cold = to_bg;   /* tp8 loop P58: the BG lane's step is run whole on the follower (frame bit 128) */
             lanes_->lend_locked(to, pc);
             if (to_bg) {
@@ -1017,7 +1037,7 @@ void Scheduler::lane_split_own() {
             any = true;
             p += n;
             if (pc.e.produces_token) { tok = true; break; }
-            if (hold && pc.e.ckpt_slot >= 0) { s.lent_hold = true; why = LaneSet::kSnap; break; }
+            if (hold && pc.e.ckpt_slot >= 0 && !pc.e.snap_head) { s.lent_hold = true; why = LaneSet::kSnap; break; }
         }
         if (why < 0 && !tok && p < (dpiece ? s.bi_end : target) && j >= order.size()) why = LaneSet::kNoLane;
         if (dpiece && rows > 0) lanes_->note_dpiece_locked();
@@ -1026,6 +1046,10 @@ void Scheduler::lane_split_own() {
         if (!any) {
             if (fresh_floor) kv_->set_keep_floor(r.id, -1);
             continue;
+        }
+        if (own_snap) {   /* tp8 loop P70: a piece after this entry's chunk is lent: its snapshot is saved by node part */
+            e.snap_head = true;
+            ++s.lst.snap_head;
         }
         undo.rows = rows;
         undo.tok = tok;
@@ -1137,9 +1161,15 @@ int Scheduler::lane_long_bg(StepEntry& e, int n_bg) {
         pc.e.ckpt_restore = first_rst ? rst : -1;
         pc.e.ckpt_slot = -1;
         pc.e.ckpt_tok = -1;
+        pc.e.snap_head = false;   /* tp8 loop P70: a piece carries its own (set below), never its home entry's */
         pc.e.n_accepted = 1;
         /* its snapshot, reserved as the home's plan reserves one; commit_checkpoint at its commit (lane_piece_done) */
         if (ck > 0) reserve_ckpt(pc.e, r, ck, (int32_t)(ck - p - 1));
+        /* tp8 loop P70: as lane_split_own's walk */
+        if (hold && pc.e.ckpt_slot >= 0 && snap_head_ok(pc.e, r)) {
+            pc.e.snap_head = true;
+            ++s.lst.snap_head;
+        }
         lanes_->lend_locked(to, pc);
         if (first_rst) {   /* tp8 loop P67 (lever RBG) */
             undo.restore = rst;
@@ -1161,7 +1191,7 @@ int Scheduler::lane_long_bg(StepEntry& e, int n_bg) {
         rows += n;
         p += n;
         if (pc.e.produces_token) { tok = true; break; }
-        if (hold && pc.e.ckpt_slot >= 0) { s.lent_hold = true; why = LaneSet::kSnap; break; }
+        if (hold && pc.e.ckpt_slot >= 0 && !pc.e.snap_head) { s.lent_hold = true; why = LaneSet::kSnap; break; }
     }
     if (why >= 0) lane_why(s, why);
     if (rows == 0) {
@@ -1462,6 +1492,7 @@ void Scheduler::lane_split_mixed(StepEntry& e) {
     pc.e.ckpt_restore = -1;
     pc.e.ckpt_slot = -1;
     pc.e.ckpt_tok = -1;
+    pc.e.snap_head = false;   /* tp8 loop P70: a piece carries its own (set below), never its home entry's */
     pc.e.n_accepted = 1;
     lanes_->lend_locked(to, pc);
     undo.to.emplace_back(to, pc.e.ctx_len);
@@ -1624,7 +1655,7 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
     for (int k = 0; k < LaneSet::kWhyN; ++k) refused += s.lst.why[k];
     /* tp8 loop P59 (a): also a prompt of two or more home chunks beside decode rows (a long prompt under load) */
     if (s.lst.lent == 0 && refused == 0 && s.lst.mixed < 2 && s.lst.long_held == 0 && s.lst.long_home == 0 && s.lst.kept_restore == 0 &&
-        s.lst.kept_cr == 0 && s.lst.lent_restore == 0) { s.lst.t0_us = 0; return; }
+        s.lst.kept_cr == 0 && s.lst.lent_restore == 0 && s.lst.snap_head == 0) { s.lst.t0_us = 0; return; }
     std::string why;
     for (int k = 0; k < LaneSet::kWhyN; ++k)
         if (s.lst.why[k]) why += fmt("%s%s %d", why.empty() ? "" : ", ", LaneSet::why_name(k), (int)s.lst.why[k]);
@@ -1683,9 +1714,13 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
                   s.lst.lent_restore ? fmt("lever RBG, fn4 pp_bg_restore: %d lent to a BG lane with the restore", (int)s.lst.lent_restore).c_str()
                                      : "M8 / LBG lend neither")
             : std::string();
+    /* tp8 loop P70: its chunks whose snapshot (at their end) was saved by node part, its next chunk not held for the commit */
+    const std::string p70 = s.lst.snap_head ? fmt("; tp8 loop P70: %d snapshot(s) saved by node part, no commit hold (fn4 pp_snap_head)",
+                                                  (int)s.lst.snap_head)
+                                            : std::string();
     RAD_INFO("lanes: request %llu's prompt of %lld tokens: %d chunk(s) planned by its lane %d, %d lent to other lanes%s; "
              "%s; first chunk's plan to its first token %.1f ms; at the scheduler %.1f ms before that plan (admitted after %.1f "
-             "ms; -1 = not stamped)%s%s%s%s%s", (unsigned long long)s.req->id,
+             "ms; -1 = not stamped)%s%s%s%s%s%s", (unsigned long long)s.req->id,
              (long long)s.req->prompt.size(), (int)s.lst.home, lane_, (int)s.lst.lent,
              s.lst.lent_bg ? fmt(" (%d of them to BG lanes: lever CDP, fn4 pp_cold_bg)", (int)s.lst.lent_bg).c_str() : "",
              why.empty() ? "every chunk after a home chunk lent" : why.c_str(),
@@ -1694,7 +1729,7 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
                  ? fmt("; fn4 sched_srf (tp8 loop P44): sat out %d plan(s) of its lane, admission held %d", (int)s.lst.srf_out,
                        (int)s.lst.srf_held).c_str()
                  : "",
-             p59.c_str(), lbg.c_str(), p65.c_str(), p67.c_str());
+             p59.c_str(), lbg.c_str(), p65.c_str(), p67.c_str(), p70.c_str());
     s.lst.t0_us = 0;
 }
 

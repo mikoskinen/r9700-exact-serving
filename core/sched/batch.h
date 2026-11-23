@@ -64,6 +64,11 @@ struct StepEntry {
      * RAD_KV_LINEAR group to -1, so nothing of those is written (a store skips a negative slot); its window and conv
      * groups are written as any prefill's. */
     bool    cr_replay = false;
+    /* tp8 loop P70 (fn4 pp_snap_head 1): this entry's snapshot sits at its end and its sequence's next chunk does NOT wait for its
+     * commit: the leader saves the snapshot's head-layer rows right behind the step's head and the rest behind its tail
+     * (Engine::save_checkpoints by row parts), so a later head cannot overwrite them. Set by the scheduler only at a cut W(h > 0, t)
+     * for a sequence that started from a prefix hit (never a band / tail band / reverse pass). */
+    bool    snap_head = false;
     bool    produces_token = false;   /* this entry's last token is the sequence's last */
     /* The drafts came from prompt lookup, not the declared drafter. They count toward reported
      * acceptance but not the adaptive window's estimate of the draft head (DraftController,

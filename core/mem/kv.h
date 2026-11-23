@@ -598,11 +598,19 @@ public:
      *
      * Enqueued on `s`, so stream order puts a save after the step that produced the state and a
      * restore before the step that reads it. One pitched copy per stateful group. RAD_E_INVAL on
-     * a bad slot or an unknown sequence. */
+     * a bad slot or an unknown sequence.
+     *
+     * tp8 loop P70 (`rows`): a part of the slot -- per group handle, one byte per pool row (the group's layer slot):
+     * nonzero = this call copies that row of the group's linear state and of each of its window pages, at the row's own
+     * place in the blob; every other byte of the slot is left as it is. A null `rows`, a group past its end or an empty
+     * entry = every row (today's call). So the rows a node's head writes can be saved behind its head and the others
+     * behind its tail: the two part saves write the whole save's bytes. RAD_E_INVAL when an entry's size is not the
+     * group's n_layers. */
+    using RowParts = std::vector<std::vector<uint8_t>>;
     int checkpoint_save(const int32_t* state_slots, int n_slots, int32_t ck_slot, RadStream s,
-                        const std::vector<int32_t>* win = nullptr);
+                        const std::vector<int32_t>* win = nullptr, const RowParts* rows = nullptr);
     int checkpoint_restore(const int32_t* state_slots, int n_slots, int32_t ck_slot, RadStream s,
-                           const std::vector<int32_t>* win = nullptr);
+                           const std::vector<int32_t>* win = nullptr, const RowParts* rows = nullptr);
     /* Lever TI (ds41-pf2): after checkpoint_save of a snapshot whose position lies inside the step that wrote the state,
      * overwrite each CONV group's window in slot `ck_slot` -- the first `ctx` 4-byte ids of every layer's row, the
      * layout a prefill leaves (ngram_ids / ple_conv: the last conv_width - 1 ids at offset zero) -- with the `ctx` ids at
@@ -660,7 +668,7 @@ private:
 
     /* One traversal serving both checkpoint directions; see checkpoint_save. */
     int checkpoint_copy(const int32_t* state_slots, int n_slots, int32_t ck_slot, bool save,
-                        RadStream s, const std::vector<int32_t>* win);
+                        RadStream s, const std::vector<int32_t>* win, const RowParts* rows);
 
     struct Seq {
         uint64_t id = 0;

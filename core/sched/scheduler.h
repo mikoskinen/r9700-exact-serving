@@ -220,6 +220,8 @@ struct SchedReq {
         int16_t kept_restore = 0, kept_cr = 0;
         /* tp8 loop P67 (lever RBG, fn4 pp_bg_restore 1): its chunks lent to a BG lane WITH the snapshot restore (M8 whole / LBG first piece) */
         int16_t lent_restore = 0;
+        /* tp8 loop P70 (fn4 pp_snap_head 1): its chunks with a snapshot at their end whose next chunk did not wait for the commit */
+        int16_t snap_head = 0;
         /* tp8 loop P68: the plans of its lane that did not admit it (the P65 split's plans less the admitting one), by why --
          * Scheduler::AdmWhy (adm_why_name); adm_tag = the admission walk of that lane that counted it last (one count a plan) */
         int16_t adm_why[10] = {};
@@ -1349,6 +1351,9 @@ private:
     void    lane_split_own();
     /* tp8 loop P58 (lever CDP): this lane's plan holds no decode row and no other lane runs a sequence of its own (the lanes' lock held) */
     bool    lane_cold_alone() const;
+    /* tp8 loop P70: entry e (its snapshot reserved) may skip the snapshot-commit hold -- fn4 pp_snap_head 1, a cut W(h > 0, t), the
+     * snapshot at the entry's end, not its prompt's last chunk, not a cone replay, and its sequence started from a prefix hit */
+    bool    snap_head_ok(const StepEntry& e, const Request& r) const;
     /* tp8 loop P58: this step (a BG lane's) carries only chunks a lone cold prompt lent it under fn4 pp_cold_bg 1 -- its frame's bit
      * 128, so the follower runs it whole as a decode lane's step (set by lane_take_inbox at every plan) */
     bool    cold_bg_step_ = false;

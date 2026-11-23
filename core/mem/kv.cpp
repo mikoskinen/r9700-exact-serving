@@ -1629,10 +1629,36 @@ void* KVManager::checkpoint_ptr(int32_t slot) const {
 /* Save and restore share one traversal because the blob has no header: its layout is defined
  * only by this walk order. */
 int KVManager::checkpoint_copy(const int32_t* state_slots, int n_slots, int32_t ck_slot,
-                               bool save, RadStream s, const std::vector<int32_t>* win) {
+                               bool save, RadStream s, const std::vector<int32_t>* win, const RowParts* rows) {
     /* The slot must be held in the shared store (rank 0 hands out ids, so followers check the
      * store). A slot not in use is a lifetime fault in whoever handed out the id. */
     const char* dir = save ? "save into" : "restore from";
+    /* tp8 loop P70: the group's row part (null = every row); its size is checked before any copy */
+    auto part = [&](size_t g) -> const std::vector<uint8_t>* {
+        return rows && g < rows->size() && !(*rows)[g].empty() ? &(*rows)[g] : nullptr;
+    };
+    if (rows)
+        for (size_t g = 0; g < plans_.size(); ++g)
+            if (const std::vector<uint8_t>* m = part(g); m && (int64_t)m->size() != plans_[g].n_layers) {
+                RAD_ERR("checkpoint %s slot %d: a row part of %zu row(s) for group %d of %lld layer(s)", dir,
+                        (int)ck_slot, m->size(), (int)g, (long long)plans_[g].n_layers);
+                return RAD_E_INVAL;
+            }
+    /* One pitched copy per run of the part's rows [r0, r1) (the whole [0, n) without a part): host rows `hp` bytes
+     * apart from `host`, device rows `dp` apart from `dev`, `w` bytes each. */
+    auto runs = [&](const std::vector<uint8_t>* m, int64_t n, char* host, int64_t hp, char* dev, int64_t dp,
+                    int64_t w) -> int {
+        for (int64_t r0 = 0; r0 < n;) {
+            if (m && !(*m)[(size_t)r0]) { ++r0; continue; }
+            int64_t r1 = r0 + 1;
+            while (r1 < n && (!m || (*m)[(size_t)r1])) ++r1;
+            const int cs = save ? rad_memcpy_2d_async(host + r0 * hp, hp, dev + r0 * dp, dp, w, r1 - r0, s)
+                                : rad_memcpy_2d_async(dev + r0 * dp, dp, host + r0 * hp, hp, w, r1 - r0, s);
+            if (cs < 0) return cs;
+            r0 = r1;
+        }
+        return RAD_OK;
+    };
     if (!ck_store_) {
         RAD_ERR("checkpoint %s slot %d: this rank has no snapshot store", dir, (int)ck_slot);
         return RAD_E_INVAL;
@@ -1678,10 +1704,8 @@ int KVManager::checkpoint_copy(const int32_t* state_slots, int n_slots, int32_t 
                     "a rank", (int)ck_slot, (long long)checkpoint_bytes_);
             return RAD_E_STATE;
         }
-        const int cs = save ? rad_memcpy_2d_async(ck + off, nbytes, st, p.layer_stride(), nbytes,
-                                                  p.n_layers, s)
-                            : rad_memcpy_2d_async(st, p.layer_stride(), ck + off, nbytes, nbytes,
-                                                  p.n_layers, s);
+        /* tp8 loop P70: without a part one copy of every row, as before; with one, one copy a run of its rows */
+        const int cs = runs(part(g), p.n_layers, ck + off, nbytes, (char*)st, p.layer_stride(), nbytes);
         if (cs < 0) {
             RAD_ERR("checkpoint %s slot %d: the device refused the copy of group %d (%lld rows of "
                     "%lld bytes): %s", dir, (int)ck_slot, (int)g, (long long)p.n_layers,
@@ -1728,10 +1752,8 @@ int KVManager::checkpoint_copy(const int32_t* state_slots, int n_slots, int32_t 
                 }
                 char* dev = (char*)p.base + (int64_t)b * lb;
                 char* host = ck + off + j * p.bytes_per_block;
-                const int cs = save ? rad_memcpy_2d_async(host, lb, dev, p.layer_stride(), lb,
-                                                          p.n_layers, s)
-                                    : rad_memcpy_2d_async(dev, p.layer_stride(), host, lb, lb,
-                                                          p.n_layers, s);
+                /* tp8 loop P70: the page's rows of the group's part only (a part names pool rows = the page's layer rows) */
+                const int cs = runs(part(g), p.n_layers, host, lb, dev, p.layer_stride(), lb);
                 if (cs < 0) {
                     RAD_ERR("checkpoint %s slot %d: the device refused window page %lld of "
                             "group %d: %s", dir, (int)ck_slot, (long long)j, (int)g,
@@ -1784,12 +1806,12 @@ int KVManager::checkpoint_patch_conv(int32_t ck_slot, const void* ids, int64_t c
 }
 
 int KVManager::checkpoint_save(const int32_t* slots, int n, int32_t ck, RadStream s,
-                               const std::vector<int32_t>* win) {
-    return checkpoint_copy(slots, n, ck, /*save=*/true, s, win);
+                               const std::vector<int32_t>* win, const RowParts* rows) {
+    return checkpoint_copy(slots, n, ck, /*save=*/true, s, win, rows);
 }
 int KVManager::checkpoint_restore(const int32_t* slots, int n, int32_t ck, RadStream s,
-                                  const std::vector<int32_t>* win) {
-    return checkpoint_copy(slots, n, ck, /*save=*/false, s, win);
+                                  const std::vector<int32_t>* win, const RowParts* rows) {
+    return checkpoint_copy(slots, n, ck, /*save=*/false, s, win, rows);
 }
 
 bool KVManager::window_rows(uint64_t id, int64_t pos, std::vector<int32_t>* out) const {

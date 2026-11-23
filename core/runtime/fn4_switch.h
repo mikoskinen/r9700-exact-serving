@@ -701,6 +701,15 @@
  *                   scheduler). The rows, the restore and the cut are the home plan's own; only step composition changes: rule A
  *                   (M8's argument). 0 = today (kept home, kBgRestore). Read at every plan of a decode lane; the leader's (not a
  *                   follower switch). Unset: the start's RADIANCE_PP_BG_RESTORE (0 / 1).
+ *   pp_snap_head    scheduler + engine, the two-node LEADER (tp8 loop P70; 123 here, after pp_bg_restore): 1 -- at a cut W(h > 0, t)
+ *                   a chunk whose snapshot sits at its END, of a sequence that started from a prefix hit (a follow-up turn: never
+ *                   a P28 band / D39 tail band / P41 reverse pass, which need fresh / clean sequences), no longer holds its
+ *                   sequence until its commit: the entry carries StepEntry::snap_head, the lending walks go on past it, and the
+ *                   leader saves the snapshot's head-layer rows right behind the step's head (KVManager::checkpoint_save by row
+ *                   parts) and the rest behind its tail, so the next chunk's head (issued later on the same rank streams) cannot
+ *                   overwrite them. Why (FINDINGS PREFILL NOTE 15:58 23.11.): 54.7 % of the AgentX corpus's Claude Code requests
+ *                   are follow-up turns whose rest crosses a 2,048 checkpoint point and pay that hold (lq283 p67a: ~0.4 s of a
+ *                   1.40 s warm turn at c16). The same bytes saved (rule A); 0 = today. Unset: the start's RADIANCE_PP_SNAP_HEAD.
  *   pp_wait_steal   scheduler, the two-node LEADER (tp8 loop P65, lever WST; 121 here, after pp_long_bg): D = 1 .. 8 -- a decode
  *                   lane's plan first takes FRESH waiting requests (never planned, nothing looked up or held) from the other decode
  *                   lanes' queues while it has a free card for each and the two lanes' live counts (running + waiting) stay within D
@@ -984,7 +993,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kRouteCopyOv, kDs41Wmk, kDs41Moe1, kSchedTailGrid, kDraftDcap, kDraftDcapN, kExl3Dng, kDs41F32Dec,
               kExl3Xr, kSchedTailInner, kStageLone, kDraftCostAge, kDraftShortBlk, kDs41Prefetch, kDs41AttnDec, kDs41Sphc,
               kDs41SphcAttn, kDs41SphcSeg, kPpBgRoom, kPpBgJoinMs, kDs41Twin, kDs41Tsk, kDraftHeadCut,
-              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kPpWaitSteal, kPpBgRestore, kSwitches };
+              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kPpWaitSteal, kPpBgRestore, kPpSnapHead, kSwitches };
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
  * runs (note_sched). */
 bool sched_switch(int i);
@@ -1177,6 +1186,8 @@ int  pp_wait_steal();
 /* tp8 loop P67 (pp_bg_restore, lever RBG): the switch once set, else RADIANCE_PP_BG_RESTORE at start (0 = off); read at every plan of
  * a decode lane. */
 int  pp_bg_restore();
+/* tp8 loop P70 (pp_snap_head): the switch once set, else RADIANCE_PP_SNAP_HEAD at start (0 = off); read at every plan of a lane. */
+int  pp_snap_head();
 /* Lever TI: the plugin's source of a CONV group's window at a row inside a step (rad_ckpt_conv_src): for rank `rank`, the
  * device address of the step's mapped token ids (one i32 a row, in the batch's row order) and the window's ids `ctx`
  * (conv_width - 1). 1 when a plugin serves it, else 0. */
