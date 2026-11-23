@@ -33924,6 +33924,7 @@ struct WalkAgRank {
     void *inst_ag = nullptr, *inst_g = nullptr;
     int rc_init = RAD_E_STATE, rc = RAD_OK;
     int64_t bad_tok = 0, bad_gath = 0, refused = 0;
+    bool w8 = false;                         /* lever W8S (DRAFTER round 145): the _w8 rows with succ's int8 codes + bf16 scales */
     std::vector<std::vector<int32_t>> tok;   /* per config, the W1P form's tokens (cross-rank check) */
     std::vector<double> ms_a, ms_b;          /* per config, median walk wall: the pair, W1P */
     std::string first;
@@ -33945,6 +33946,11 @@ static void walk_ag_worker(WalkAgRank* t, const std::vector<std::pair<int64_t, i
                hipMalloc(&d_k, (size_t)(Bmax * Smax * 4) * 4) == hipSuccess && hipMalloc(&d_g, (size_t)(Bmax * Smax * 16) * 4) == hipSuccess &&
                hipMalloc(&d_t, (size_t)(Smax * Bmax) * 4) == hipSuccess;
     if (!okm) { t->rc_init = RAD_E_NOMEM; return; }
+    void *d_q8 = nullptr, *d_sc = nullptr;   /* lever W8S: succ's codes [V, R] i8 + one bf16 scale a row [V, 1] */
+    if (t->w8 && (hipMalloc(&d_q8, (size_t)(V * R)) != hipSuccess || hipMalloc(&d_sc, (size_t)V * 2) != hipSuccess)) {
+        t->rc_init = RAD_E_NOMEM;
+        return;
+    }
     /* the same pred / succ on every rank (one model), each rank its own logits shard */
     {
         uint32_t s0 = 0x51ed2701u;
@@ -33954,6 +33960,29 @@ static void walk_ag_worker(WalkAgRank* t, const std::vector<std::pair<int64_t, i
         st_memcpy(d_w1, w.data(), w.size() * 2, hipMemcpyHostToDevice);
         for (auto& x : w) x = h_to_bf16(rnd() * 0.25f);
         st_memcpy(d_w2, w.data(), w.size() * 2, hipMemcpyHostToDevice);
+        if (t->w8) {   /* the twin's form: scale = bf16(amax / 127) a row, q = rint(x / scale) clamped to +-127 */
+            std::vector<int8_t> q((size_t)(V * R));
+            std::vector<uint16_t> sc((size_t)V);
+            for (int64_t v = 0; v < V; ++v) {
+                float am = 0.0f;
+                for (int64_t r = 0; r < R; ++r) {
+                    uint32_t u = (uint32_t)w[(size_t)(v * R + r)] << 16;
+                    float x; std::memcpy(&x, &u, 4);
+                    am = std::max(am, std::fabs(x));
+                }
+                sc[(size_t)v] = h_to_bf16(am > 0.0f ? am / 127.0f : 1.0f);
+                uint32_t su = (uint32_t)sc[(size_t)v] << 16;
+                float sf; std::memcpy(&sf, &su, 4);
+                for (int64_t r = 0; r < R; ++r) {
+                    uint32_t u = (uint32_t)w[(size_t)(v * R + r)] << 16;
+                    float x; std::memcpy(&x, &u, 4);
+                    const float qq = std::fmin(std::fmax(std::rint(x / sf), -127.0f), 127.0f);
+                    q[(size_t)(v * R + r)] = (int8_t)(int)qq;
+                }
+            }
+            st_memcpy(d_q8, q.data(), q.size(), hipMemcpyHostToDevice);
+            st_memcpy(d_sc, sc.data(), sc.size() * 2, hipMemcpyHostToDevice);
+        }
     }
     for (const auto& c : *cfgs) {
         const int64_t S = c.first, B = c.second;
@@ -33979,6 +34008,10 @@ static void walk_ag_worker(WalkAgRank* t, const std::vector<std::pair<int64_t, i
                 ts.push_back(T(gr(l), RAD_F32, { S, 16 }));
                 ps.push_back(PI("world_size", W));
                 ps.push_back(PI("numel", Smax * 4));
+            }
+            if (t->w8) {   /* lever W8S: the codes / scales behind the op's own operands (7 / 8; 8 / 9 for the AG row) */
+                ts.push_back(T(d_q8, RAD_I8, { V, R }));
+                ts.push_back(T(d_sc, RAD_BF16, { V, 1 }));
             }
         };
         /* one whole walk: form 0 = the pair (step + all_gather), 1 = W1P */
@@ -34060,14 +34093,25 @@ static void walk_ag_worker(WalkAgRank* t, const std::vector<std::pair<int64_t, i
         t->ms_b.push_back(wb.empty() ? 0 : wb[wb.size() / 2]);
     }
     hipFree(d_w1); hipFree(d_w2); hipFree(d_lg); hipFree(d_anc); hipFree(d_k); hipFree(d_g); hipFree(d_t);
+    if (d_q8) hipFree(d_q8);
+    if (d_sc) hipFree(d_sc);
     hipStreamDestroy(st);
 }
-static void dspark_walk_ag_case(const Plugin& pl, const std::vector<int>& devs) {
-    const char* name = "dspark_walk_step_ag_4rank";
+/* w8 (lever W8S on W1P, DRAFTER round 145; case dspark_walk_step_ag_w8_4rank): the _w8 rows -- dspark_walk_step_ag_w8_4rank against
+ * dspark_walk_step_w8_f32 + ar_gather_4rank, both reading succ's int8 codes + bf16 row scales; needs RADIANCE_DS41_WALK_W8=1 at
+ * load as well (else both rows run the bf16 succ: the check still holds, a line says so). */
+static void dspark_walk_ag_case(const Plugin& pl, const std::vector<int>& devs, bool w8 = false) {
+    const char* name = w8 ? "dspark_walk_step_ag_w8_4rank" : "dspark_walk_step_ag_4rank";
     const RadKernelInfo* ag = find(pl, name);
-    const RadKernelInfo* walk = find(pl, "dspark_walk_step_f32");
+    const RadKernelInfo* walk = find(pl, w8 ? "dspark_walk_step_w8_f32" : "dspark_walk_step_f32");
     const RadKernelInfo* gat = find(pl, "ar_gather_4rank");
-    if (!ag || !walk || !gat) { ok(name, false, "row absent (dspark_walk_step_ag_4rank, dspark_walk_step_f32 or ar_gather_4rank)"); return; }
+    if (!ag || !walk || !gat) { ok(name, false, w8 ? "row absent (dspark_walk_step_ag_w8_4rank, dspark_walk_step_w8_f32 or ar_gather_4rank)"
+                                                    : "row absent (dspark_walk_step_ag_4rank, dspark_walk_step_f32 or ar_gather_4rank)"); return; }
+    if (w8) {
+        const char* e = std::getenv("RADIANCE_DS41_WALK_W8");
+        std::printf("%s: RADIANCE_DS41_WALK_W8=%s at load: both forms %s\n", name, e ? e : "(unset)",
+                    e && e[0] == '1' && !e[1] ? "read the int8 codes (lever W8S)" : "read the bf16 succ (the codes are carried, unread)");
+    }
     std::vector<int> d4;
     if ((int)devs.size() >= 4 && ar_peer_path_ok(devs, 4)) d4.assign(devs.begin(), devs.begin() + 4);
     else if (st_one_card() && !devs.empty()) {
@@ -34081,7 +34125,7 @@ static void dspark_walk_ag_case(const Plugin& pl, const std::vector<int>& devs) 
     std::vector<std::thread> th;
     for (int r = 0; r < 4; ++r) {
         t[(size_t)r].rank = r; t[(size_t)r].dev = d4[(size_t)r];
-        t[(size_t)r].ag = ag; t[(size_t)r].walk = walk; t[(size_t)r].gat = gat;
+        t[(size_t)r].ag = ag; t[(size_t)r].walk = walk; t[(size_t)r].gat = gat; t[(size_t)r].w8 = w8;
         th.emplace_back(walk_ag_worker, &t[(size_t)r], &cfgs, iters);
     }
     for (std::thread& x : th) x.join();
@@ -34092,7 +34136,7 @@ static void dspark_walk_ag_case(const Plugin& pl, const std::vector<int>& devs) 
         refused = refused || a.refused > 0;
         rcs += std::to_string(a.rc_init) + "/" + std::to_string(a.rc) + " ";
     }
-    ok("dspark_walk_step_ag_4rank init (the all-gather's instance, peer rendezvous)", up, "init/launch rc " + rcs);
+    ok((std::string(name) + " init (the all-gather's instance, peer rendezvous)").c_str(), up, "init/launch rc " + rcs);
     if (up && refused) { skip(name, "the AG launch was refused: RADIANCE_DS41_WALK_WM=1 is not set (the WMMA form)"); }
     else if (up) {
         int64_t bt = 0, bg = 0, xr = 0;
@@ -34102,16 +34146,17 @@ static void dspark_walk_ag_case(const Plugin& pl, const std::vector<int>& devs) 
             for (int r = 1; r < 4; ++r) xr += t[(size_t)r].tok[k] != t[0].tok[k];
         bool rc_ok = true;
         for (const WalkAgRank& a : t) rc_ok = rc_ok && a.rc == RAD_OK;
-        ok("dspark_walk_step_ag_4rank: every rank's tokens and every step's gathered plane (padding included) = the pair's "
-           "(dspark_walk_step_f32 WMMA + ar_gather_4rank), S 1 / 8 / 16 / 32, blocks 2 / 3 / 5",
+        ok((std::string(name) + ": every rank's tokens and every step's gathered plane (padding included) = the pair's " +
+            (w8 ? "(dspark_walk_step_w8_f32 + ar_gather_4rank)" : "(dspark_walk_step_f32 WMMA + ar_gather_4rank)") +
+            ", S 1 / 8 / 16 / 32, blocks 2 / 3 / 5").c_str(),
            rc_ok && bt == 0 && bg == 0, rc_ok ? fmt("%lld tokens, %lld gathered words differ; %s", (long long)bt, (long long)bg, first.c_str())
                                                 : "launch rc " + rcs);
-        ok("dspark_walk_step_ag_4rank: the four ranks' tokens agree", rc_ok && xr == 0, fmt("%lld configs differ", (long long)xr));
+        ok((std::string(name) + ": the four ranks' tokens agree").c_str(), rc_ok && xr == 0, fmt("%lld configs differ", (long long)xr));
         for (size_t k = 0; k < cfgs.size(); ++k) {
             double ma = 0, mb = 0;
             for (const WalkAgRank& a : t) { ma = std::max(ma, a.ms_a[k]); mb = std::max(mb, a.ms_b[k]); }
-            std::printf("  PERF  dspark_walk W1P S %lld block %lld: the pair %.1f us, W1P %.1f us a walk (%+.1f us, %+.1f us a gather; "
-                        "median of %d, slowest rank)\n", (long long)cfgs[k].first, (long long)cfgs[k].second, ma * 1e3, mb * 1e3,
+            std::printf("  PERF  dspark_walk W1P%s S %lld block %lld: the pair %.1f us, W1P %.1f us a walk (%+.1f us, %+.1f us a gather; "
+                        "median of %d, slowest rank)\n", w8 ? " (W8S rows)" : "", (long long)cfgs[k].first, (long long)cfgs[k].second, ma * 1e3, mb * 1e3,
                         (mb - ma) * 1e3, (mb - ma) * 1e3 / (double)cfgs[k].second, iters);
         }
     }
@@ -37712,6 +37757,7 @@ static void device_phase(const Plugin& pl) {
     }
     /* --- lever W1P: the walk step with its four-rank gather in its last block (R4D_SELFTEST_ONE_CARD=1: four ranks on one card) */
     if (sel("dspark_walk_step_ag_4rank")) dspark_walk_ag_case(pl, devs);
+    if (sel("dspark_walk_step_ag_w8_4rank")) dspark_walk_ag_case(pl, devs, true);
 
     /* --- GEMM --- */
     {
