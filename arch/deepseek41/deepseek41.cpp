@@ -510,6 +510,7 @@ struct Dsp {
     bool gse = false;                     /* lever GSE (gse_env): the routed gate_up's GLU form declared beside the pair */
     bool dsf = false;                     /* lever DSF on GSE (dsf_env, round 92): the shared arm's fold e declared beside GSE */
     bool sl2 = false;                     /* lever SL2 (sl2_env, round 102): the last stage's late lane form declared */
+    bool pwo = false;                     /* lever PWO (pwo_env, round 123): poff / apos PERSIST (the issue may move them) */
     /* lever A8D (round 94, a8d_env): the stages' attention dense linears are int8 IQR views (a sidecar's i8*bf16[1x128]) served
      * as gemm_nt_q i8a8 (libr4d's narrow tile) over the drafter's own activation pairs: x (q_a + kv), q (q_b), o (o_a's groups),
      * b (o_b), each [Q, K] int8 + f32 [Q, K / 128]; oa8: the o_a groups' own [Q, o_rank] outputs (the int8 GEMM writes C at
@@ -2385,9 +2386,13 @@ static int dmr_raw() {   /* the switch's value: level (v & 7) + lever DPR's bit 
         const int dlz = lz && lz[0] == '1' && !lz[1] ? 4096 : 0;
         if (lz && *lz && !dlz && std::strcmp(lz, "0"))
             fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_SL2=%s is not 0 / 1: lever SL2 not declared\n", lz);
+        const char* oz = std::getenv("RADIANCE_DS41_DSPARK_PWO");   /* lever PWO (round 123): 1 = on at start, 0 = declared, off */
+        const int doz = oz && oz[0] == '1' && !oz[1] ? 65536 : 0;
+        if (oz && *oz && !doz && std::strcmp(oz, "0"))
+            fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_PWO=%s is not 0 / 1: lever PWO not declared\n", oz);
         int unread = -1;
         g_sw_dmr.compare_exchange_strong(unread, (e && e[0] >= '1' && e[0] <= '7' && !e[1] ? e[0] - '0' : 0) | dp | dq | dr | dk |
-                                                     dg | dz | dgz | dfz | dkz | dlz);
+                                                     dg | dz | dgz | dfz | dkz | dlz | doz);
         v = g_sw_dmr.load(std::memory_order_relaxed);
     }
     return v;
@@ -2522,6 +2527,27 @@ static int sl2_env() {
     return !std::strcmp(q, "0") || !std::strcmp(q, "1") ? 1 : -1;
 }
 static bool sl2_now() { return (dmr_raw() & 4096) != 0; }
+/* Lever PWO (DRAFTER track 23.11.2026 round 123; dspark_mhr + 65536, start env RADIANCE_DS41_DSPARK_PWO=1 declares it and sets the bit,
+ * =0 declares it off; unset declares nothing): the DSpark query pass's ISSUE ORDER in its prologue, nothing else.
+ * The prologue's rope table (q_tab), the block's position offsets (the iota poff) and the attention positions (apos = pos + poff)
+ * go behind stage 0's q_a (q_tab + poff) and q_b (apos) instead of in front of stage 0's attention norm. Today apos's add
+ * depends on the iota in flight, so it keeps its barrier bit and holds the queue until the iota ends; the norm, an overlap
+ * record behind it, then starts ~10 us after its own input (lq262 c16 tape 92: ema_x ends 45.1, iota 50.6, add 54.3, norm
+ * 55.5). Moved, the norm is the first record behind the inputs it reads; q_tab and poff run beside q_a and apos beside q_b
+ * (their readers -- q_rope / the kv fold / the attention -- come after q_b). poff and apos are PERSIST where the lever is
+ * declared (the moved writes must not meet a transient the planner packed onto them: its liveness follows the declared op
+ * order, not this pass's issue order). Every byte is today's (rule A): the same ops on the same operands; only when each is
+ * issued. The attention-zero rank keeps today's order. One card (drafter/kit/mes/pwo.cpp orders S / P, 200 plays x 4 A B B A,
+ * card clock, r123a / r123b): the window from the embedding all-reduce to stage 0's attention 85.4 -> 81.3 us at 40 rows
+ * (8 seqs x 5), 79.9 -> 74.7 at 32 (16 x 2); outputs identical. The walk's key fill moved in front of / behind the tail op
+ * instead (round 123's form (b)) LOST 0.6-2.4 us there: not in the lever. */
+static int pwo_env() {
+    const char* q = std::getenv("RADIANCE_DS41_DSPARK_PWO");
+    if (!q || !*q) return 0;
+    return !std::strcmp(q, "0") || !std::strcmp(q, "1") ? 1 : -1;
+}
+static bool pwo_now() { return (dmr_raw() & 65536) != 0; }
+static std::atomic<long long> g_pwo_passes{0};   /* the first-pass line */
 static std::atomic<int> g_dsp_sl2{0};   /* lever SL2: the LAST stage's shexp_lane word (g_dsp_sdf's value + kMoeLateBit; set at each query pass) */
 static std::atomic<long long> g_sl2_passes{0};   /* the first-pass line */
 static std::atomic<long long> g_a8k_passes{0};   /* the first-pass line */
@@ -3459,7 +3485,7 @@ extern "C" int rad_fn4_accepts(const char* name, int value) {
         return value == 0 || (value == 1 && g_sw_walk_ok.load(std::memory_order_relaxed)) ||
                (value == 2 && g_sw_walk2_ok.load(std::memory_order_relaxed)) ||
                (value == 3 && g_sw_walk_ok.load(std::memory_order_relaxed) && g_sw_walk3_ok.load(std::memory_order_relaxed)) ? 1 : -1;
-    if (!std::strcmp(name, "dspark_mhr")) return value >= 0 && value <= 8191 ? 1 : -1;   /* lever DMR (2: + fold c; 3: + pcn; 4: + DML; 5: + DOF; 6: + SDD; 7: + EMA; + 8: lever DPR; + 16: lever DPH; + 32: lever DQR; + 64: lever DKP; + 128: lever EMG; + 256: lever PFX; + 512: lever GSE; + 1024: lever DSF on GSE; + 2048: lever A8K; + 4096: lever SL2) */
+    if (!std::strcmp(name, "dspark_mhr")) return value >= 0 && value <= 131071 && !(value & 57344) ? 1 : -1;   /* lever DMR (2: + fold c; 3: + pcn; 4: + DML; 5: + DOF; 6: + SDD; 7: + EMA; + 8: lever DPR; + 16: lever DPH; + 32: lever DQR; + 64: lever DKP; + 128: lever EMG; + 256: lever PFX; + 512: lever GSE; + 1024: lever DSF on GSE; + 2048: lever A8K; + 4096: lever SL2; + 65536: lever PWO; 8192 / 16384 / 32768 unused here) */
     if (!std::strcmp(name, "dspark_hs"))   /* lever DHS: refused at 1 only where a rank tried its declare and failed; a node
                                               * that never declared it (the pipeline's follower: no drafter) takes the value and
                                               * issues as before (rad_fn4_value reports what the issue reads: hs_now) */
@@ -6003,8 +6029,19 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     d.o = bf("dspark_attn_o", { Q, HD });
     d.oa = bf("dspark_attn_o_lora", { Q, m.gr * c.o_rank });
     d.attn_out = bf("dspark_attn_out", { Q, D });
-    d.poff = decl_b(b, nm.f("dspark_pos_offset"), RAD_I32, { Q, 1 });
-    d.apos = decl_b(b, nm.f("dspark_attn_pos"), RAD_I32, { Q, 1 });
+    /* lever PWO (round 123): PERSIST where the start env declares it (pwo_env's comment) */
+    if (pwo_env() < 0) {
+        fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_PWO=%s is not 0 / 1\n", std::getenv("RADIANCE_DS41_DSPARK_PWO"));
+        return RAD_E_INVAL;
+    }
+    d.pwo = pwo_env() > 0 && !m.zero;
+    if (d.pwo && g.rank == 0 && !ctx->shape_probe)
+        fprintf(stderr, "radiance: deepseek41: lever PWO (RADIANCE_DS41_DSPARK_PWO=%s): the query pass's rope table + position offsets "
+                        "behind stage 0's q_a, its attention positions behind q_b; poff / apos PERSIST; issued at dspark_mhr + 65536 "
+                        "(%s at start)\n",
+                std::getenv("RADIANCE_DS41_DSPARK_PWO"), pwo_now() ? "on" : "off");
+    d.poff = decl_b(b, nm.f("dspark_pos_offset"), RAD_I32, { Q, 1 }, d.pwo ? RAD_BUF_PERSIST : RAD_BUF_TRANSIENT);
+    d.apos = decl_b(b, nm.f("dspark_attn_pos"), RAD_I32, { Q, 1 }, d.pwo ? RAD_BUF_PERSIST : RAD_BUF_TRANSIENT);
     d.act.x = bf("dspark_ffn_normed", { Q, D });
     auto& mw = d.mw;
     mw.x = d.x;
@@ -9632,9 +9669,17 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
         RAD_ISSUE_N(x, d.pre0, T, brows(d.pre_f, T));
         RAD_ISSUE_N(x, d.pre1, T, bcol(d.pre_f, 0, 1, T));
     }
-    RAD_ISSUE_N(x, d.q_tab, T, pos, brows(m.cs_a, g.max_ctx));
-    RAD_ISSUE_N(x, lo ? lo->poff : d.poff_op, T, brows(d.poff, T));
-    RAD_ISSUE_N(x, d.apos_op, T, pos, brows(d.poff, T), brows(d.apos, T));
+    /* lever PWO (pwo_env's comment): (a) q_tab + poff behind stage 0's q_a, apos behind its q_b; else here, as before */
+    const bool pwo = d.pwo && pwo_now() && !m.zero && !d.st.empty();
+    const auto pwo_tab = [&] {
+        RAD_ISSUE_N(x, d.q_tab, T, pos, brows(m.cs_a, g.max_ctx));
+        RAD_ISSUE_N(x, lo ? lo->poff : d.poff_op, T, brows(d.poff, T));
+    };
+    const auto pwo_apos = [&] { RAD_ISSUE_N(x, d.apos_op, T, pos, brows(d.poff, T), brows(d.apos, T)); };
+    if (!pwo) {
+        pwo_tab();
+        pwo_apos();
+    }
 
     /* lever DMR (dmr_now): collapse + norm ahead of the connection's mix; the attention-zero rank keeps today's order */
     const int dmrv = m.zero ? 0 : dmr_now();
@@ -9720,6 +9765,7 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
                 a8_gemm_issue(x, m, L.q_a, T, { d.a8xq, D, 0, D }, { d.a8xs, D / G, 0, D / G }, L.wq_a, { d.qr, c.q_lora, 0, c.q_lora });
                 if (k8) a8_gemm_issue(x, m, L.kv8, T, { d.a8xq, D, 0, D }, { d.a8xs, D / G, 0, D / G }, L.wkv8, { d.kv_, c.head_dim, 0, c.head_dim });
                 else lin_issue(x, m, L.kv_g, T, brows(d.xn, T), L.wkv, brows(d.kv_, T));   /* q8_0 */
+                if (pwo && si == 0) pwo_tab();   /* lever PWO (a) */
                 if (k8 && g.rank == 0 && si == 0 && g_a8k_passes.fetch_add(1, std::memory_order_relaxed) == 0)
                     fprintf(stderr, "radiance: deepseek41: lever A8K: first query pass issued with kv on its int8 twin (gemm_nt_q i8a8 over "
                                     "the stage input's pair, beside q_a) at %lld rows%s (counted at issue: a recorded pass once)\n", (long long)T,
@@ -9727,6 +9773,7 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
                 a8_rmsq_issue(x, L.q_an, T, brows(d.qr, T), L.q_norm, brows(d.a8qq, T), brows(d.a8qs, T));
                 a8_gemm_issue(x, m, L.q_b, T, { d.a8qq, c.q_lora, 0, c.q_lora }, { d.a8qs, c.q_lora / G, 0, c.q_lora / G }, L.wq_b,
                               { d.q, HD, 0, HD });
+                if (pwo && si == 0) pwo_apos();   /* lever PWO (a) */
                 if (g.rank == 0 && si == 0 && g_a8d_passes.fetch_add(1, std::memory_order_relaxed) == 0)
                     fprintf(stderr, "radiance: deepseek41: lever A8D: first query pass issued with the stages' attention linears "
                                     "on the int8 pairs at %lld rows; o's pair %s; o_a + o_b's pair %s; stages 1-2's input pair %s (counted "
@@ -9740,8 +9787,10 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
             } else {
             if (gqp) gq_qkv_issue(x, m, L, T, brows(d.xn, T), brows(d.qr, T), brows(d.kv_, T));
             else lin_issue(x, m, L.q_a, T, brows(d.xn, T), L.wq_a, brows(d.qr, T));
+            if (pwo && si == 0) pwo_tab();   /* lever PWO (a) */
             RAD_ISSUE_N(x, L.q_an, T, brows(d.qr, T), RAD_W(L.q_norm), brows(d.qrn, T));
             lin_issue(x, m, L.q_b, T, brows(d.qrn, T), L.wq_b, brows(d.q, T));
+            if (pwo && si == 0) pwo_apos();   /* lever PWO (a) */
             }
             /* lever DQR (dspark_mhr + 32): q_rope and the attention as one op (a function of the switches
              * and the declare alone: the same on every pass of a key; nothing in it is a collective) */
@@ -9893,6 +9942,9 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
     }
 
     const int64_t N = batch->n_out;
+    if (pwo && g.rank == 0 && g_pwo_passes.fetch_add(1, std::memory_order_relaxed) == 0)
+        fprintf(stderr, "radiance: deepseek41: lever PWO: first query pass issued with the rope table / position offsets behind stage "
+                        "0's q_a and apos behind its q_b (%lld rows; counted at issue: a recorded pass once)\n", (long long)T);
     /* lever DPH: under DHS (Tf = N, d.fin = the head rows in out_ids order) y goes straight into d.rows */
     const bool dphr = dph && hs && d.pcn_hr && N > 0 && N == Tf;
     if (dph) {
