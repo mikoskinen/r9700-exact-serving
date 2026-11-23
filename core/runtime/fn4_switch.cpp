@@ -946,7 +946,19 @@ void nap_us(int us) {
     }
     note_spin(kSpinNap, true, (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
 }
+/* tp8 loop H1: the serving architecture's source, once declared (set_ckpt_conv_arch) */
+static std::atomic<int> g_conv_arch_set{0};
+static int (*g_conv_arch)(int, const void**, int*) = nullptr;
+void set_ckpt_conv_arch(int (*fn)(int, const void**, int*)) {
+    g_conv_arch = fn;
+    g_conv_arch_set.store(1, std::memory_order_release);
+}
 int ckpt_conv_src(int rank, const void** ids, int* ctx) {
+    if (g_conv_arch_set.load(std::memory_order_acquire)) {
+        if (ids) *ids = nullptr;
+        if (ctx) *ctx = 0;
+        return g_conv_arch && g_conv_arch(rank, ids, ctx) > 0 ? 1 : 0;
+    }
     State& s = st();
     std::lock_guard<std::mutex> lk(s.mu);
     find_hooks(s);
