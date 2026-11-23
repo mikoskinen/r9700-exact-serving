@@ -1019,6 +1019,30 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
                      (long long)t.agr[0], (long long)t.agr[1], (long long)t.agr[2]);
         }
     }
+    {   /* tp8 loop D89 (lever DLH, fn4 draft_dcap_n + 200): each decode lane's head depth under draft_dcap_n's rows -- the cycles,
+         * those whose head depth in force cut the window under the deepest stop (D7's choice, not a sequence's stop), those the
+         * hold set, and the cycles by head depth; printed where a lane ran the adaptive window under those rows */
+        std::string per;
+        int n_rows = 0, low = 0, mx = 0;
+        for (int l = 0; l < lanes_.n(); ++l) {
+            const Scheduler* ls = lanes_.lane(l);
+            if (!ls || lanes_.is_bg(l)) continue;
+            const DraftController& d = ls->draft_ctl();
+            if (!d.adaptive() || d.lo_cycles() <= 0) continue;
+            n_rows = d.dcap_n() % 100;
+            low = d.dcap_low() ? 1 : low;
+            mx = d.params().max_depth;
+            std::string at;
+            for (int k = 1; k < DraftController::kLoAt && k <= mx; ++k)
+                at += fmt("%s%lld", k > 1 ? " / " : "", (long long)d.lo_at(k));
+            per += fmt("%slane %d: %lld cycles, %lld with the head depth under the deepest stop, %lld held at the maximum; by head "
+                       "depth 1 .. %d: %s", per.empty() ? "" : "; ", l, (long long)d.lo_cycles(), (long long)d.lo_cut(),
+                       (long long)d.lo_held(), std::min(mx, DraftController::kLoAt - 1), at.c_str());
+        }
+        if (!per.empty())
+            RAD_INFO("two-node pipeline: draft depth under %d decode rows a lane (tp8 loop D89; lever DLH %s, fn4 draft_dcap_n + 200): %s",
+                     n_rows, low ? "on: the head depth held at the maximum there" : "off: the adaptive window's choice", per.c_str());
+    }
     if (lanes_.lane_rows_m() > 0)   /* tp8 loop D47b */
         RAD_INFO("two-node pipeline: a decode lane's rows (RADIANCE_PP_LANE_ROWS=%lld, tp8 loop D47b) turned away %lld lends over the run",
                  (long long)lanes_.lane_rows_m(), (long long)lanes_.lane_rows_kept());

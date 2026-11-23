@@ -345,13 +345,32 @@ public:
      * lq141, -7.2 % tokens a step for -7.4 % lane step, c16 -2.7 %). (Not a negative value: fn4's kNoChange is -2.) dcap_n()
      * reads the value as set (100 + N while held). */
     static constexpr int kDcapHold = 100;
-    int  dcap_n() const { return dcap_hold_ ? kDcapHold + dcap_n_ : dcap_n_; }
+    /* tp8 loop D89 (lever DLH): draft_dcap_n 200 + v (v = 1 .. 64 or 101 .. 164, today's values) also HOLDS the head depth at
+     * max_depth on a cycle under N = dcap_n_ decode rows: no yield choice there (each sequence still drafts min(D, its stop), the
+     * stop being its own estimate's), while N rows and more go as v says. On the two-node pipeline the two decode lanes' own
+     * controllers chose different depths at one load (lq301 c4: lane 0 window 5 in 559 of 570 multi-sequence steps, lane 1 window 4
+     * in 395 of 519) where the lane step is nearly flat in rows (two-sequence p50 22.4 / 22.6 / 24.3 ms at windows 3 / 4 / 5) and
+     * the deepest window yields the most tokens a ms by the pooled acceptance. dcap_n() reads the value as set. */
+    static constexpr int kDcapLow = 200;
+    int  dcap_n() const { return (dlo_ ? kDcapLow : 0) + (dcap_hold_ ? kDcapHold : 0) + dcap_n_; }
     void set_dcap_n(int n) {
+        dlo_ = n > kDcapLow;
+        if (dlo_) n -= kDcapLow;
         dcap_hold_ = n > kDcapHold;
         const int a = dcap_hold_ ? n - kDcapHold : n;
         dcap_n_ = a < 1 ? 1 : a > 64 ? 64 : a;
     }
     bool dcap_hold() const { return dcap_hold_; }
+    bool dcap_low() const { return dlo_; }   /* D89: draft_dcap_n 201 .. 364 */
+    /* D89's counts (kept whatever the switch, a reader of D7's choice under N rows; nothing reads them back): cycles planned under
+     * dcap_n_ decode rows, those whose head depth in force was under the deepest stop (the window cut by D, not by a sequence's
+     * stop), those the hold set, and the cycles by the head depth in force (lo_at(d), d = 1 .. kLoAt - 1; deeper ones at
+     * kLoAt - 1). For the lanes' run line and tests. */
+    static constexpr int kLoAt = 9;
+    int64_t lo_cycles() const { return n_lo_cyc_; }
+    int64_t lo_cut() const { return n_lo_cut_; }
+    int64_t lo_held() const { return n_lo_held_; }
+    int64_t lo_at(int d) const { return d >= 0 && d < kLoAt ? lo_at_[d] : 0; }
     /* DCA, a drafting depth's cost key by age (fn4 draft_cost_age; DRAFTER track 18.11.2026, lq141 c16w): 0 off (D7 as
      * it was). A > 0: a key of depth >= 1 last sampled more than A decode steps of this scheduler ago does not price its
      * depth while a FRESH drafting key of the same row class exists -- that key scaled by the prior's ratio stands in, as
@@ -541,6 +560,10 @@ private:
     int64_t n_dcap_ = 0, n_dcap_moves_ = 0;
     bool    dcap_hold_ = false;                   /* D20: draft_dcap_n 101 .. 164 */
     int64_t n_dhold_ = 0;
+    /* D89 (lever DLH): draft_dcap_n 201 .. 364; its counts (lo_cycles() ..) */
+    bool    dlo_ = false;
+    int64_t n_lo_cyc_ = 0, n_lo_cut_ = 0, n_lo_held_ = 0;
+    int64_t lo_at_[kLoAt] = {};
     /* DCA (cost_age()): the switch, the decode steps step_time has seen, each key's step at its last sample. */
     int32_t cost_age_ = 0;
     int64_t steps_seen_ = 0;

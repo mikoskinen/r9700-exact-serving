@@ -396,6 +396,8 @@ int DraftController::plan_step(DraftAdapt* const* seq, int n_seq, int n_rows) {
 
     /* tp8 loop D20: the hold (draft_dcap_n 100 + N) -- from its N rows the depth is the cap, at once, no yield choice */
     const bool held = dcap_hold_ && dcap_d_ > 0 && n_rows >= dcap_n_;
+    /* tp8 loop D89 (lever DLH, draft_dcap_n + 200): under its N rows the depth is the maximum, at once, no yield choice */
+    const bool low = n_rows < dcap_n_;
     /* Move only after kHold steps and only for kHyst more yield than the current depth. The
      * first drafting step takes the best outright. */
     if (held) {
@@ -406,6 +408,13 @@ int DraftController::plan_step(DraftAdapt* const* seq, int n_seq, int n_rows) {
         step_d_ = hd;
         step_held_ = 0;
         ++n_dhold_;
+    } else if (dlo_ && low) {
+        if (step_d_ != M)
+            RAD_DEBUG("draft window: head depth %d -> %d held at the maximum over %d drafting of %d rows (draft_dcap_n %d: under %d "
+                      "rows, lever DLH)", step_d_, M, n_seq, n_rows, dcap_n(), dcap_n_);
+        step_d_ = M;
+        step_held_ = 0;
+        ++n_lo_held_;
     } else if (step_d_ <= 0) {
         step_d_ = best;
         step_held_ = 0;
@@ -431,6 +440,11 @@ int DraftController::plan_step(DraftAdapt* const* seq, int n_seq, int n_rows) {
         }
     }
     step_w_ = step_d_ < top ? step_d_ : top;
+    if (low) {   /* D89's counts, whatever the switch (log only) */
+        ++n_lo_cyc_;
+        if (step_d_ < top) ++n_lo_cut_;
+        ++lo_at_[step_d_ < kLoAt ? (step_d_ > 0 ? step_d_ : 0) : kLoAt - 1];
+    }
     if (depth0_) {
         plan_zero(tok, plain, n_rows);
         zero_run_ = zero_now() ? (zero_run_ < INT32_MAX ? zero_run_ + 1 : zero_run_) : 0;

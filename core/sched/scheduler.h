@@ -919,6 +919,10 @@ public:
         return c;
     }
     int admit_gate() const { return agr_; }
+    /* tp8 loop D89 (lever DLH, fn4 draft_dcap_n + 200): the lane's draft controller, for lanes_note's line of its counts under
+     * draft_dcap_n's rows (DraftController::lo_cycles .. lo_at, counted whatever the value). Read at the note's time on the
+     * step thread, as admit_counts. */
+    const DraftController& draft_ctl() const { return draft_; }
 
 private:
 #ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK
