@@ -867,6 +867,21 @@ public:
     };
     bool            host_note_on() const { return hn_on_; }
     const HostNote& host_note() const { return hn_; }
+    /* tp8 loop D88 (lever AGR on the pair): the run's admission counters, counted whatever the switches (lanes_note sums
+     * them over the lanes' schedulers): requests the walks asked, prefix restores (and their ms), the prefix-cache
+     * evictions by call site (kEvSites: calls, entries freed), AGR's refused / walks ended / let on (agr_n_). Read at the
+     * note's time on the step thread, as srf_counts. */
+    struct AdmitCounts {
+        int64_t asked = 0, restores = 0, agr[3] = {};
+        int64_t ev_n[kEvSites] = {}, ev_got[kEvSites] = {};
+        double  restore_ms = 0;
+    };
+    AdmitCounts admit_counts() const {
+        AdmitCounts c = adm_;
+        for (int k = 0; k < 3; ++k) c.agr[k] = agr_n_[k];
+        return c;
+    }
+    int admit_gate() const { return agr_; }
 
 private:
 #ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK
@@ -1560,6 +1575,7 @@ private:
     bool     hn_on_ = false;
     HostNote hn_;
     int64_t  agr_n_[3] = {};
+    AdmitCounts adm_;                 /* tp8 loop D88: admit_counts()'s (always counted) */
     int64_t  pc_evict(int site, int64_t n);
     /* Give blocks back from the prefix cache until the pool has headroom again. */
     void trim_prefix_cache();

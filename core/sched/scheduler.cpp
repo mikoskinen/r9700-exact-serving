@@ -2931,9 +2931,14 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t w
          * behind another conversation's last turn would come back cut and prefill the rest. Such
          * a restore waits one step, once, instead of being cut. */
         const bool whole_only = n_deferred_ > 0 && !s.restore_waited;
-        const uint64_t hn_t0 = hn_on_ ? hn_ns() : 0;
+        const uint64_t hn_t0 = hn_ns();   /* tp8 loop D88: counted always (admit_counts), the step-host note when on */
         const RestoreResult rr = pc_->restore(r, whole_only);
-        if (hn_on_) { ++hn_.restores; hn_.restore_ms += (double)(hn_ns() - hn_t0) / 1e6; }
+        {
+            const double ms = (double)(hn_ns() - hn_t0) / 1e6;
+            ++adm_.restores;
+            adm_.restore_ms += ms;
+            if (hn_on_) { ++hn_.restores; hn_.restore_ms += ms; }
+        }
         if (rr == RestoreResult::Declined) {
             s.restore_waited = true;
             admit_next_step_ = true;
@@ -3470,14 +3475,19 @@ bool Scheduler::fresh_prefill_room_early(const SchedReq& s) const {
         resident = pc_->lookup(r, nullptr, nullptr).n_attn_tokens;
         lendable = std::max<int64_t>(0, pc_->held_tokens());
     }
+    /* tp8 loop D88 (the pair): the same runners as fresh_prefill_can_fit's count -- every lane's under fn4 sched_lane_room 1
+     * (D56: the lanes share one pool), this lane's at 0 -- so the early count refuses only where the gate after its evict
+     * rounds would refuse too */
+    std::vector<const SchedReq*> run;
+    room_runners(&run, fn4::sched_lane_room() > 0);
     for (size_t g = 0; g < kvgeom_.g.size(); ++g) {
         const KVGeom::G& gg = kvgeom_.g[g];
         if (gg.kind != RAD_KV_FULL || !gg.paged || kv_->total_blocks((int32_t)g) <= 0) continue;
         int64_t need = (target + gg.block_size - 1) / gg.block_size -
                        (int64_t)kv_->block_table(r.id, (int32_t)g).size() - resident / gg.block_size;
         if (need < 0) need = 0;
-        for (int32_t slot : running_) {
-            const SchedReq& rs = *reqs_[(size_t)slot];
+        for (const SchedReq* rp : run) {
+            const SchedReq& rs = *rp;
             if (!rs.req) continue;
             const Request& rr = *rs.req;
             int64_t goal = rr.n_computed + 1;
@@ -3495,9 +3505,16 @@ bool Scheduler::fresh_prefill_room_early(const SchedReq& s) const {
 
 /* qfn-on-ds Q92: every pc_->evict the scheduler makes, counted by call site into the step-host note when it is on */
 int64_t Scheduler::pc_evict(int site, int64_t n) {
-    if (!hn_on_) return pc_->evict(n);
+    if (!hn_on_) {   /* tp8 loop D88: the run's counts (admit_counts) whatever the note */
+        const int64_t got = pc_->evict(n);
+        ++adm_.ev_n[site];
+        if (got > 0) adm_.ev_got[site] += got;
+        return got;
+    }
     const uint64_t t0 = hn_ns();
     const int64_t got = pc_->evict(n);
+    ++adm_.ev_n[site];
+    if (got > 0) adm_.ev_got[site] += got;
     ++hn_.ev_n[site];
     hn_.ev_ms[site] += (double)(hn_ns() - t0) / 1e6;
     if (got > 0) hn_.ev_got[site] += got;
@@ -4380,6 +4397,7 @@ const RadBatch* Scheduler::step() {
             admit_next_step_ = false;
             const int as = admit_one(s, budget, bypass ? 0 : areserve, bypass ? bypass_now_ : 0);
             if (hn_on_) ++hn_.asked;
+            ++adm_.asked;   /* tp8 loop D88 */
             /* tp8 loop P44: the KV valve for a chosen waiting prompt the pool cannot take now (it chooses nobody until admitted) */
             if (as == RAD_OK) s.srf_kv = false;
             else if (as == kAdmitWait && srf_on_ && slot == srf_wslot_) s.srf_kv = true;
