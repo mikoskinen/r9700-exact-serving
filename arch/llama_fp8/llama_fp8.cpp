@@ -81,6 +81,11 @@ struct Model {
     int64_t n_main = 0;
 
     rad_kvgroup kv_full = 0;
+    /* tp8 loop H1 (RADIANCE_LLAMA_TEST_SWA=W, a host test stand-in): the odd layers attend a causal window of W tokens from a
+     * RAD_KV_WINDOW group of their own, declared right after kv_attn -- so a step's window rows are snapshot state (the
+     * core's window snapshots: checkpoint saves / restores, and at a cut the follower's mirroring of them); 0 = not declared */
+    rad_kvgroup kv_swa = 0;
+    int64_t     swa = 0;
 
     rad_buf b_x = 0, b_hout = 0, b_logits = 0;
     ActFP8  a_h{};
@@ -550,6 +555,36 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.kv_full = rad_decl_kv_group(b, nm.f("kv_attn"), &fd);
     g.kv_dtype = rad_dtype_name(fd.dtype);
 
+    /* tp8 loop H1: RADIANCE_LLAMA_TEST_SWA=W (a host test stand-in; unset = nothing declared, the declare as before) -- the odd
+     * layers are sliding-window attention over the last W positions (attn_paged's causal `window`, gemma4's sliding class),
+     * their K / V in a RAD_KV_WINDOW group of window W, so the prefix cache takes WINDOW SNAPSHOTS (a hit resumes the windowed
+     * layers from a checkpoint slot) and a pipeline node mirrors them (pp_ck_list / pp_ck_apply) -- the state at a cut that
+     * no other host family has (REVIEW-S6 O3). Each node must hold an odd and an even layer (both groups take their block
+     * size off a layer's attention); the band / tail band / reverse band / KV copy stand-ins and a drafter are refused (their
+     * layers are kv_attn's). */
+    if (const char* sw = std::getenv("RADIANCE_LLAMA_TEST_SWA"); sw && std::atoll(sw) > 0) {
+        m.swa = std::atoll(sw);
+        const char* kc = std::getenv("RADIANCE_LLAMA_PP_KVCOPY");
+        if (m.band || m.tband || m.rband || m.fe || (kc && !std::strcmp(kc, "1"))) {
+            fprintf(stderr, "radiance: llama: RADIANCE_LLAMA_TEST_SWA is not served with the band / tail band / reverse band "
+                            "/ KV copy stand-ins or the follower's own embedding\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        int odd = 0, even = 0;
+        for (int64_t l = 0; l < m.n_main; ++l)
+            if (m.held[(size_t)l]) ++((l & 1) ? odd : even);
+        if (odd == 0 || even == 0) {
+            fprintf(stderr, "radiance: llama: RADIANCE_LLAMA_TEST_SWA needs an odd (windowed) and an even layer on this node; "
+                            "it holds %d and %d\n", odd, even);
+            return RAD_E_UNSUPPORTED;
+        }
+        RadKVGroupDecl sd = fd;
+        sd.kind   = RAD_KV_WINDOW;
+        sd.window = m.swa;
+        m.kv_swa = rad_decl_kv_group(b, nm.f("kv_swa"), &sd);
+        if (!m.kv_swa) return RAD_E_INVAL;
+    }
+
     /* ---- activations. */
     const int64_t q_dim = g.q_dim(), kv_dim = g.kv_dim();
     m.b_x      = decl_b(b, nm.f("x"),        g.act_dtype, {g.max_tok, g.n_embd});
@@ -717,6 +752,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         else      rad_op_writes(b, h, pb.data(), (int)pb.size());
         return h;
     };
+    if (m.swa > 0 && (m.n_taps > 0 || m.pp_draft_zero)) {   /* tp8 loop H1 */
+        fprintf(stderr, "radiance: llama: RADIANCE_LLAMA_TEST_SWA is not served with a drafter\n");
+        return RAD_E_UNSUPPORTED;
+    }
     m.seg_send.assign(m.seg_b.size(), 0);
     m.seg_recv.assign(m.seg_b.size(), 0);
     for (int64_t l = 0; l < m.n_main; ++l) {
@@ -736,8 +775,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         as.k    = nm.ckpt("%s.%lld.self_attn.k_proj.weight", pre, (long long)l);
         as.v    = nm.ckpt("%s.%lld.self_attn.v_proj.weight", pre, (long long)l);
         as.o    = nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l);
-        RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_full));
-        RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv_full, m.n_rot, aw, as,
+        const bool swl = m.swa > 0 && (l & 1);   /* tp8 loop H1 */
+        lay.attn.window = swl ? m.swa : 0;
+        RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, swl ? m.kv_swa : m.kv_full));
+        RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, swl ? m.kv_swa : m.kv_full, m.n_rot, aw, as,
                                       f.mix_fold, false, f.mix_ar_in, f.mix_ar_out));
 
         MlpFP8::Src ms{};
