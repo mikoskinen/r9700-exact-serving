@@ -55,6 +55,7 @@
 #include "pp_nodeidle.h"     /* tp8 dev D8 */
 #include "sched/geometry.h"  /* tp8 loop P23: prefill_shared_tok */
 #include "sched/tcopy.h"     /* tp8 loop D46 */
+#include "sched/draft_conf.h" /* tp8 loop D80: the confidence gate's policy */
 
 #include <algorithm>
 #include <chrono>
@@ -1024,6 +1025,38 @@ int Engine::step_loop_lanes() {
                                      : "is not taken with RADIANCE_PP_TAIL_AHEAD=1",
                  ia && ids ? "; X1 carries the step's token ids, which the follower takes before it reads any (round 2)" : "");
     }
+    /* tp8 loop D80 (RADIANCE_PP_POST_AHEAD=1, the leader): a DRAFTED decode lane's next step is planned right after its commit,
+     * its head released and its frame shipped while the card still runs the step's drafter passes (lane_tail_finish), instead
+     * of after the host's wait for them (lq248-ms12: the drafter's end -> its next head issued 0.43-0.45 ms p50, the leader card
+     * idle 462-513 us a chain in the clean stretches). It rides D10's machinery (ADV_TRUNK writes the token ids on the card,
+     * X1 carries them to the follower): RADIANCE_PP_ISSUE_AHEAD=1 on both nodes is required; unset = the program before. */
+    bool post_ahead = false;
+    if (const char* v = std::getenv("RADIANCE_PP_POST_AHEAD"); v && *v && std::strcmp(v, "0") != 0) {
+        if (std::strcmp(v, "1") != 0) {
+            RAD_ERR("two-node pipeline: RADIANCE_PP_POST_AHEAD=%s: only 1 (tp8 loop D80) or 0", v);
+            return fail_loop(RAD_E_INVAL);
+        }
+        /* the follower already refused RADIANCE_PP_ISSUE_AHEAD=1 where its pass reads token ids X1 does not carry */
+        post_ahead = ia;
+        RAD_INFO("two-node pipeline: RADIANCE_PP_POST_AHEAD=1 %s", post_ahead
+                     ? (pp_x1_ids() ? "-- a drafted decode lane's next step is planned after its commit, its head released and its "
+                                      "frame shipped while the card runs the step's drafter passes (tp8 loop D80; X1 carries the "
+                                      "step's token ids)"
+                                    : "-- a drafted decode lane's next step is planned after its commit, its head released and its "
+                                      "frame shipped while the card runs the step's drafter passes (tp8 loop D80; the follower reads "
+                                      "no token id)")
+                     : "is not taken: it needs RADIANCE_PP_ISSUE_AHEAD=1 taken on this node (tp8 loop D80)");
+    }
+    int64_t post_skip[3] = {};   /* tp8 loop D80: why the loop did not ask -- KV check due / a BG or relay lane / not a decode lane step */
+    auto post_line = [&](const char* when) {
+        RAD_INFO("two-node pipeline: %lld lane steps' heads issued in their lane's drafter wait after the commit (RADIANCE_PP_POST_AHEAD=1, "
+                 "tp8 loop D80)%s, %.3f ms ahead of the drafter's end on average -- without: a confidence gate cut %lld, no block "
+                 "drafter cycle %lld, ids not read early %lld, step_next_post declined %lld; not asked: KV check due %lld, a BG / relay "
+                 "lane %lld, a lent / MIXED / prefill step or inbox %lld", (long long)pp_post_n_, when,
+                 pp_post_n_ ? pp_post_lead_ms_ / (double)pp_post_n_ : 0.0, (long long)pp_post_why_[kPostConf],
+                 (long long)pp_post_why_[kPostDraft], (long long)pp_post_why_[kPostEarly], (long long)pp_post_why_[kPostNext],
+                 (long long)post_skip[0], (long long)post_skip[1], (long long)post_skip[2]);
+    };
     /* tp8 dev M9 (RADIANCE_PP_LEAD_SEG=k, the leader; the plugin reads k and declares the boundaries; with RADIANCE_PP_BG_LANE,
      * not with TAIL_AHEAD): a BG lane's step of >= RADIANCE_PP_SEG_ROWS rows runs its leader parts in layer segments -- the
      * head [0, h) and the tail [t, n) at the boundaries the plugin declared on this node -- and between two of them the loop
@@ -2220,13 +2253,26 @@ int Engine::step_loop_lanes() {
                 }
             }
             if (!nb) ++ia_skip;
-            if (const int fs = lane_tail_finish(lane, b, so, t_on); fs < 0) return fail_loop(fs);
+            /* tp8 loop D80: D10 took nothing -- a drafted decode lane's next step after the commit, in its drafter wait */
+            if (!nb && post_ahead) {
+                const int pw = kv_due ? 0 : (lanes_.is_bg(lane) || lane_relay[(size_t)lane] || mg.on) ? 1
+                               : (b->phase != RAD_PHASE_DECODE || carries_lent(lane)) ? 2 : -1;
+                if (pw >= 0) ++post_skip[pw];
+                pp_post_want_ = pw < 0;
+            }
+            pp_post_nb_ = nullptr;
+            const int fs = lane_tail_finish(lane, b, so, t_on);
+            pp_post_want_ = false;
+            if (fs < 0) return fail_loop(fs);
+            const bool post = !nb && pp_post_nb_;
+            if (post) nb = pp_post_nb_;
+            pp_post_nb_ = nullptr;
             if (nb) {
                 lane_select(lane);
                 lsched().promote_next();
                 gaps.head(false, lane_steps);
                 fifo.emplace_back(lane, nb);
-                ++ia_n;
+                if (!post) ++ia_n;
             }
         } else if (!tail_ahead_) {
             if (const int ts = lane_tail(lane, b, so, cancel, t_on); ts < 0) return fail_loop(ts);
@@ -2354,6 +2400,7 @@ int Engine::step_loop_lanes() {
             const uint64_t now = rad_mono_ns();
             if (lane_steps == 1 || now - ia_line_ns >= 60000000000ull) {
                 ia_line(lane_steps == 1 ? "" : " over the run so far");
+                if (post_ahead) post_line(lane_steps == 1 ? "" : " over the run so far");   /* tp8 loop D80 */
                 ia_line_ns = now;
             }
         }
@@ -2440,6 +2487,7 @@ int Engine::step_loop_lanes() {
     if (lanes_.bg_room() > 0 || bgst_seen) bgst_line(" over the run");
     if (mg_seen && merge_ok) mg_line(" over the run");   /* tp8 MERGE */
     if (ia) ia_line(" over the run");
+    if (post_ahead) post_line(" over the run");   /* tp8 loop D80 */
     short_block_line(" over the run");   /* tp8 loop D18 */
     return RAD_OK;
 }
@@ -2803,6 +2851,43 @@ int Engine::lane_tail_finish(int lane, const RadBatch* b, StepOut& so, bool t_on
         pph_->t[lane][1] = rad_mono_ns();
         pph_->dend[lane] = !so.early || rad_event_query(step_end_) == 1;
     }
+    /* tp8 loop D80 (RADIANCE_PP_POST_AHEAD=1; the loop asked: a decode lane, nothing lent to or from it, no KV-copy check due):
+     * the host holds this step's acceptance already (the ids were read ahead of the drafter's passes, so.early) and the commit has
+     * moved every row to its exact end -- so the lane's next step is planned now (each drafting row at the drafter's count), its
+     * token ids written on the card behind the query pass (ADV_TRUNK: the bonus token + ADV_BTAKE's proposals), its head released
+     * and its frame shipped (X1 carries the ids: D10 round 2), all while the card runs the drafter; the card runs the head right
+     * behind it. A confidence gate that cuts this cycle needs the query pass first: not then. Only the order of issue changes. */
+    uint64_t post_t0 = 0;
+    if (pp_post_want_) {
+        const bool cuts = conf_val_ && dconf::policy_of(conf_val_).cuts();
+        const int why = !block_drafting() || block_rows_ <= 0 || tree_ || couple_cycle_ ? kPostDraft : !so.early ? kPostEarly
+                        : cuts ? kPostConf : -1;
+        if (why >= 0) {
+            ++pp_post_why_[why];
+        } else {
+            for (int i = 0; i < block_rows_; ++i) lsched().expect_draft(block_row_[(size_t)i].seq, block_steps_);
+            const RadBatch* nb = lsched().step_next_post();
+            if (!nb) {
+                ++pp_post_why_[kPostNext];
+            } else {
+                RAD_TRY(advance_all(ADV_TRUNK, 0, false));
+                /* tp8 loop D60 / D78: this chain's next head is not planned on the loop's path -- the chain is dropped */
+                if (pph_on) {
+                    pph_->t[lane][0] = 0;
+                    ++pph_->win_drop;
+                    ++pph_->run_drop;
+                }
+                pp_ship_ahead_ = true;   /* the follower takes the step's token ids from X1 (round 2) */
+                const int hs = lane_head(lane, nb);
+                pp_ship_ahead_ = false;
+                if (hs < 0) return hs;
+                lane_select(lane);
+                pp_post_nb_ = nb;
+                ++pp_post_n_;
+                post_t0 = rad_mono_ns();
+            }
+        }
+    }
     /* tp8 loop D79 (RADIANCE_PP_DRAFT_SHIP=1): the drafter builds this lane's tail queued (and any other lane's still queued) go out
      * now, in the host's wait for the drafter's passes, not on the next head's path; the same messages in the same order */
     if (pp_draft_ship_ && so.early && !pp_draft_q_.empty()) {
@@ -2832,6 +2917,7 @@ int Engine::lane_tail_finish(int lane, const RadBatch* b, StepOut& so, bool t_on
         if (st < 0) { RAD_ERR("step %d: waiting for its draft passes: %s", b->step, rad_strerror(st)); return st; }
         so.early = false;
     }
+    if (post_t0) pp_post_lead_ms_ += (double)(rad_mono_ns() - post_t0) / 1e6;   /* tp8 loop D80: how far ahead of the drafter's end */
     if (pph_on) {   /* tp8 loop D60: the drafter's end as the host sees it; another lane's X2 in, its tail not yet taken */
         pph_->t[lane][2] = rad_mono_ns();
         for (int q = 0; q < n_lanes_ && q < RAD_PP_MAX_LANES; ++q) {

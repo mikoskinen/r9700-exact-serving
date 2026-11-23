@@ -4750,6 +4750,99 @@ const RadBatch* Scheduler::step_next_locked() {
     return b;
 }
 
+/* tp8 loop D80: see scheduler.h. The rows step_next_locked would build, with the committed end in place of the furthest
+ * reach: ctx = n_computed (the commit added the accepted drafts and moved the cursor), so the frame a pipeline leader ships
+ * carries the positions, contexts and slots the card's ADV_TRUNK writes from its own StepSlot (S.ctx = the same end). The
+ * lane must hold exactly the committed step's sequences, every one decoding: otherwise step() (admission, a prompt chunk,
+ * a sequence the step did not carry) decides, as without the switch. */
+const RadBatch* Scheduler::step_next_post() {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto refuse = [&]() -> const RadBatch* {
+        for (const StepEntry& e : plan_.e)
+            if (e.home < 0 && e.slot >= 0 && (size_t)e.slot < reqs_.size() && reqs_[(size_t)e.slot]) {
+                reqs_[(size_t)e.slot]->draft_next = 0;
+                reqs_[(size_t)e.slot]->cap_cut_next = false;   /* lever CAP48 */
+            }
+        return nullptr;
+    };
+    /* just committed (commit() closed the step), nothing planned since, nothing issued ahead */
+    if (step_open_ || next_open_ || plan_.e.empty() || plan_.phase != RAD_PHASE_DECODE) return refuse();
+    if (!waiting_.empty() || held_prefill_ > 0) return refuse();
+    if (running_.size() != plan_.e.size()) return refuse();
+    if (hybrid_on() && draft_.head_runs()) {
+        for (const StepEntry& e : plan_.e) {
+            if (e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
+            SchedReq& s = *reqs_[(size_t)e.slot];
+            if (!s.req || !s.req->may_speculate) continue;
+            int32_t look[RAD_SCHED_MAX_SPEC];
+            int match = 0;
+            if (lookup_into(s, draft_.next_depth(), look, &match, hybrid_match_) > 0 && match >= hybrid_match_) {
+                ++hybrid_unahead_;
+                return refuse();
+            }
+        }
+    }
+    plan_next_.reset();
+    plan_next_.spec_is_tree = tree_;
+    for (const StepEntry& e : plan_.e) {
+        if (e.home >= 0 || e.is_prefill || !e.produces_token) return refuse();
+        if (e.slot < 0 || (size_t)e.slot >= reqs_.size() || !reqs_[(size_t)e.slot]) return refuse();
+        SchedReq& s = *reqs_[(size_t)e.slot];
+        if (!s.req || s.req->state != ReqState::Running || !s.running || s.lent > 0 || s.lent_pending > 0) return refuse();
+        if (s.rp_left() > 0) return refuse();   /* lever PRD: a replay step's tokens are the host's stash */
+        Request& r = *s.req;
+        if (!r.speculation_fixed || r.token_scores || r.embed) return refuse();
+        if (r.n_computed < (int64_t)r.prompt.size()) return refuse();
+        const int64_t ctx0 = r.n_computed;
+        const int32_t d    = s.draft_next;
+        const int64_t want = 1 + d;
+        if (ctx_limit_ > 0 && ctx0 + want > ctx_limit_) return refuse();
+        if (kv_->ensure_from(r.id, ctx0 + want, r.n_computed) < 0) return refuse();
+        StepEntry n;
+        n.req            = &r;
+        n.seq            = r.id;
+        n.slot           = e.slot;
+        n.card           = e.card;
+        n.n_tokens       = (int32_t)want;
+        n.ctx_len        = (int32_t)ctx0;
+        n.n_spec         = d;
+        n.n_accepted     = 1;          /* the card's: StepSlot::n_acc */
+        n.conv_cursor    = s.conv_cursor;
+        n.draft          = s.draft;    /* published before this step commits (set_draft) */
+        n.draft_parent   = tree_ ? s.draft_par : nullptr;
+        n.n_draft        = d;
+        n.is_prefill     = false;
+        n.produces_token = true;
+        n.dev            = true;
+        plan_next_.e.push_back(n);
+        plan_next_.n_tok += want;
+        if (d > plan_next_.n_spec) plan_next_.n_spec = d;
+    }
+    (void)cap_rows(plan_next_, /*ahead=*/true);
+    plan_next_.phase        = RAD_PHASE_DECODE;
+    plan_next_.n_seq_decode = (int64_t)plan_next_.e.size();
+    plan_next_.n_tok_decode = plan_next_.n_tok;
+    {
+        int64_t k = 0;
+        int32_t row = 0;
+        for (StepEntry& e : plan_next_.e) {
+            e.dev_tok = (int32_t)(k + e.n_tokens - 1 - e.n_spec);
+            e.dev_out = row;
+            e.dev_aux = e.n_spec;
+            row += 1 + e.n_spec;
+            k += e.n_tokens;
+        }
+    }
+    const RadBatch* b = builder_.build(plan_next_, *kv_, step_);
+    if (!b) { plan_next_.reset(); return refuse(); }
+    for (size_t i = 0; i < plan_next_.e.size(); ++i)
+        reqs_[(size_t)plan_next_.e[i].slot]->entry_next = (int32_t)i;
+    next_open_ = true;
+    next_numbered_ = n_lanes_ > 1;
+    if (next_numbered_) ++step_;
+    return b;
+}
+
 void Scheduler::promote_next() {
     std::lock_guard<std::mutex> lk(mu_);
     if (!next_open_) return;

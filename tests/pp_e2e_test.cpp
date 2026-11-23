@@ -5871,6 +5871,111 @@ TEST(d60_post_phases_line_on_the_drafted_pipeline_keeps_one_process_tokens) {
         }
     }
 }
+
+/* tp8 loop D80 (RADIANCE_PP_POST_AHEAD=1, the leader, beside RADIANCE_PP_ISSUE_AHEAD=1 on both nodes): a DSpark-DRAFTED decode
+ * lane's next step is planned right after its commit (Scheduler::step_next_post: every row at its committed end, the drafter's
+ * count of drafts whose ids the card writes, ADV_TRUNK), its head released and its frame shipped while the card still runs the
+ * step's drafter passes. Every request's tokens are one process's at 1 lane W(0,2) (the classic loop: the env does nothing
+ * there), 2 lanes W(1,3) (the wrap-around cut: the
+ * leader holds both ends), 3 lanes W(0,3), BEST's shape (4 lanes BG 2 + READY_FIRST, W(1,3)) and with the follower's own lookup
+ * from X1's ids (FE, 2 lanes W(0,2)); heads are issued so (the run line's count > 0, with the KV-copy check every 4 trunk steps
+ * at 2 lanes: 0 differ); ISSUE_AHEAD alone prints no D80 line; a value other than 0 / 1 is refused by name. (KL recordings do
+ * not take it: --kld-record reads the ids after the drafter, so the step goes without -- counted 'ids not read early'.) */
+TEST(d80_post_commit_issue_ahead_of_drafted_lanes_keeps_one_process_tokens) {
+    REQUIRE(worldds().ok);
+    const std::vector<std::string> spec = { "--num-speculative-tokens", "3" };
+    std::vector<Drafted> ref;
+    {
+        Serving one;
+        one.model = worldds().llama_rad;
+        REQUIRE(one.start("", cat(spec, { "--max-num-seqs", "6" })));
+        ref = drafted_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    struct Arm { int lanes; int bg; const char* cut; const char* val; bool fe = false; bool kvc = false; };
+    for (const Arm a : { Arm{ 1, -1, "0,2", "1" }, Arm{ 2, -1, "1,3", "1" }, Arm{ 3, -1, "0,3", "1" }, Arm{ 4, 2, "1,3", "1" },
+                         Arm{ 2, -1, "0,2", "1", true }, Arm{ 2, -1, "1,3", "1", false, true }, Arm{ 2, -1, "1,3", nullptr },
+                         Arm{ 2, -1, "1,3", "2" } }) {
+        std::vector<std::string> env = kSplitEnv;
+        env.push_back("RADIANCE_PP_ISSUE_AHEAD=1");
+        if (a.fe) env.push_back("RADIANCE_PP_FOLLOWER_EMBED=1");
+        if (a.kvc) {   /* the stand-in copies its KV layers so the core's check has something to compare */
+            env.push_back("RADIANCE_LLAMA_PP_KVCOPY=1");
+            env.push_back("RADIANCE_PP_KV_CHECK=4");
+        }
+        if (a.bg >= 0) {
+            env.push_back(std::string("RADIANCE_PP_BG_LANE=") + std::to_string(a.bg));
+            env.push_back("RADIANCE_PP_READY_FIRST=1");
+        }
+        Serving pp;
+        pp.model = worldds().llama_rad;
+        if (a.val) pp.lenv_more.push_back(std::string("RADIANCE_PP_POST_AHEAD=") + a.val);
+        const bool up = pp.start(a.cut, cat(spec, lane_shape(a.lanes)), env);
+        if (a.val && !std::strcmp(a.val, "2")) {   /* refused by name: the leader's loop stops at its start */
+            if (up) {
+                (void)drafted_set(pp.port);
+                kill(pp.lead.child.pid, SIGTERM);
+            }
+            (void)pp.lead.finish(60);
+            (void)pp.fol.finish(30);
+            const std::string llog = pp.lead.output();
+            const bool named = llog.find("RADIANCE_PP_POST_AHEAD=2: only 1 (tp8 loop D80) or 0") != std::string::npos;
+            if (!named) fprintf(stderr, "    POST_AHEAD=2:\n%s\n", tail(llog, 20).c_str());
+            CHECK(named);
+            continue;
+        }
+        REQUIRE(up);
+        const std::vector<Drafted> got = drafted_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        CHECK_EQ(pp.lead.finish(60), 0);
+        CHECK_EQ(pp.fol.finish(30), 0);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        long long drafted = 0, accepted = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].tok.empty());
+            if (ref[i].tok != got[i].tok) ++differ;
+            drafted += got[i].drafted;
+            accepted += got[i].accepted;
+        }
+        const char* key = " lane steps' heads issued in their lane's drafter wait after the commit";
+        long long n_post = -1;
+        if (const size_t at = llog.rfind(key); at != std::string::npos) {
+            const size_t b = llog.rfind("two-node pipeline: ", at);
+            if (b != std::string::npos) n_post = std::atoll(llog.c_str() + b + 19);
+        }
+        long long kv_ok = 0;
+        for (size_t at = 0; (at = flog.find("on both nodes (", at)) != std::string::npos; ++at) ++kv_ok;
+        fprintf(stderr, "    D80 %s, %d lane(s)%s W(%s)%s%s: %d of %zu prompts differ; %lld drafted, %lld accepted; heads issued in "
+                        "the drafter wait %lld; KV checks equal %lld\n", a.val ? a.val : "unset", a.lanes,
+                a.bg >= 0 ? " BG 2" : "", a.cut, a.fe ? " + follower embeds" : "", a.kvc ? " + KV check 4" : "", differ,
+                ref.size(), drafted, accepted, n_post, kv_ok);
+        if (const size_t at = llog.rfind(key); at != std::string::npos) {   /* the run line itself: why a tail went without */
+            const size_t e = llog.find('\n', at);
+            fprintf(stderr, "      %s\n", llog.substr(at + 1, e == std::string::npos ? std::string::npos : e - at - 1).c_str());
+        }
+        if (differ) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK(drafted > accepted);
+        CHECK(accepted > 0);
+        if (a.val && a.lanes == 1) {
+            CHECK(llog.find("tp8 loop D80") == std::string::npos);   /* one lane: the classic step loop, which reads no D80 env */
+        } else if (a.val) {
+            CHECK(llog.find("RADIANCE_PP_POST_AHEAD=1 -- a drafted decode lane's next step is planned after its commit") !=
+                  std::string::npos);
+            if (n_post <= 0) fprintf(stderr, "    leader:\n%s\n", tail(llog, 30).c_str());
+            CHECK(n_post > 0);
+            if (a.kvc) {
+                CHECK(kv_ok >= 4);
+                CHECK(flog.find("NOT the owner's bytes") == std::string::npos);
+            }
+        } else {
+            CHECK(llog.find("tp8 loop D80") == std::string::npos);
+        }
+    }
+}
 /* tp8 loop D68 (RADIANCE_PP_NODE_IDLE_PARTS=1 beside NODE_IDLE, either node; log only): the DSpark-drafted pipeline with the parts'
  * card time kept by kind, phase and sequences -- the leader's heads and its tails with their sampler + drafter, the follower's
  * passes -- serves one process's tokens at 2 lanes W(1,3), 3 lanes W(0,3) and BEST's shape (4 lanes BG 2, READY_FIRST, the stretch
