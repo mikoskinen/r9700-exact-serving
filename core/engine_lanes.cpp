@@ -230,6 +230,16 @@ int Engine::lanes_init(const std::vector<BatchBuilder::RankIO>& rio) {
     lanes_.init(all);
     /* tp8 M56: at W(h > 0, t) the leader's head part runs layers [0, h) and writes their state (lanes.h) */
     lanes_.set_head_state(cfg_.pp_cut_h > 0);
+    /* tp8 loop P70 (lever SNH): the start value of fn4 pp_snap_head, named once (the start line that proves the lever is live) */
+    if (n_lanes_ > 1 && std::getenv("RADIANCE_PP_SNAP_HEAD") && fn4::pp_snap_head() > 0) {
+        if (cfg_.pp_cut_h > 0)
+            RAD_INFO("lanes: RADIANCE_PP_SNAP_HEAD=1 (tp8 loop P70, lever SNH; fn4 pp_snap_head) -- a follow-up turn's snapshot at its chunk's "
+                     "end is saved by node part (head-layer rows [0, %d) behind the head, the rest behind the tail), so the chunk after it is "
+                     "lent before the commit", cfg_.pp_cut_h);
+        else
+            RAD_WARN("lanes: RADIANCE_PP_SNAP_HEAD=1 (tp8 loop P70) at h = 0: the head writes no state, no snapshot holds its sequence; "
+                     "nothing to save by part");
+    }
     /* tp8 S5 review: draft_ctxskip=1 refused by name under lanes (fn4), not accepted and left off: a run kit
      * that reads its switches back drops it instead of stopping on a value that differs */
     /* tp8 dev D4: under RADIANCE_PP_CTXSKIP_LANES=1 the ring is one region a lane (ctxskip_setup), so the skip is taken */
@@ -950,6 +960,10 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
         RAD_INFO("two-node pipeline: lever WST (fn4 pp_wait_steal %d now, tp8 loop P65): %lld waiting requests a decode lane's plan took "
                  "from another decode lane's queue; takes refused: %lld for the lanes' live-count bound, %lld for want of a free card",
                  fn4::pp_wait_steal(), (long long)c.wst, (long long)c.wst_bound, (long long)c.wst_card);
+    if (fn4::pp_snap_head() > 0 || snap_head_saves_ > 0)   /* tp8 loop P70 */
+        RAD_INFO("two-node pipeline: lever SNH (fn4 pp_snap_head %d now, tp8 loop P70): %lld follow-up turns' snapshots saved by node "
+                 "part -- head-layer rows [0, %d) behind the head, the rest behind the tail -- so the chunk after each was lent before the "
+                 "commit", fn4::pp_snap_head(), (long long)snap_head_saves_, cfg_.pp_cut_h);
 }
 
 int Engine::step_loop_lanes() {

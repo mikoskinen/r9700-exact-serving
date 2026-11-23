@@ -1943,6 +1943,89 @@ TEST(p65_wait_steal_admits_a_waiting_request_at_the_first_decode_plan_and_serves
     fprintf(stderr, "    WST takes over the three arms: %lld\n", taken_all);
 }
 
+/* tp8 loop P70 (lever SNH, fn4 pp_snap_head = core switch 123, RADIANCE_PP_SNAP_HEAD=1 its start value; PREFILL round 76): follow-up turns
+ * -- three clients, each turn's prompt = its last prompt + that reply + 16 new ids (the Claude Code shape: every turn a prefix hit) --
+ * with the switch ON at BEST's lane shape (4 lanes, BG lanes 2, levers RBG + LBG 2, READY_FIRST) at the wrap-around cut W(1,3) with
+ * the KV copy checked, and at 2 lanes W(0,2) (h = 0): every turn = one process's tokens, KV copies byte-equal, 0 E lines; the leader
+ * names the lever at start (W(1,3)) or says there is nothing to save by part (h = 0), and its run-end line counts the snapshots saved
+ * by node part. This host family has no state group (REVIEW-S6 O3: no snapshot is ever taken), so the count is 0 and the head / tail
+ * split itself is checked on cards (READY 76's A/B); here the switch's other paths (the walk, the run lines, the h = 0 refusal) serve
+ * one process's tokens. */
+TEST(p70_snap_head_on_serves_follow_up_turns_one_process_tokens) {
+    REQUIRE(world().ok);
+    auto cnt = [](const std::string& s, const std::string& what) {
+        size_t n = 0;
+        for (size_t at = s.find(what); at != std::string::npos; at = s.find(what, at + what.size())) ++n;
+        return n;
+    };
+    auto load = [&](int port) {
+        std::vector<std::vector<int32_t>> out(9);
+        std::vector<std::future<void>> cl;
+        for (int c = 0; c < 3; ++c)
+            cl.push_back(std::async(std::launch::async, [&, c] {
+                std::vector<int32_t> p = prompt_ids(7000 + c, 300 + 40 * c);
+                for (int k = 0; k < 3; ++k) {
+                    std::vector<int32_t>& o = out[(size_t)(3 * c + k)];
+                    o = complete(port, p, 10 + 2 * c);
+                    p.insert(p.end(), o.begin(), o.end());
+                    const std::vector<int32_t> more = prompt_ids(7100 + 10 * c + k, 16);
+                    p.insert(p.end(), more.begin(), more.end());
+                }
+            }));
+        for (auto& f : cl) f.get();
+        return out;
+    };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", { "--max-num-seqs", "6" }));
+        ref = load(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    struct Arm { int lanes; const char* cut; int bg; };
+    for (const Arm arm : { Arm{ 4, "1,3", 2 }, Arm{ 2, "0,2", 0 } }) {
+        std::vector<std::string> env = { "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                                         "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_LLAMA_PP_KVCOPY=1",
+                                         "RADIANCE_PP_KV_CHECK=1", "RADIANCE_PP_SNAP_HEAD=1" };
+        if (arm.bg > 0) env = cat(env, { "RADIANCE_PP_BG_LANE=" + std::to_string(arm.bg), "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_LONG_BG=2" });
+        Serving sv;
+        REQUIRE(sv.start(arm.cut, { "--max-num-seqs", "6", "--pp-lanes", std::to_string(arm.lanes) }, env));
+        const std::vector<std::vector<int32_t>> got = load(sv.port);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long saved = -1;
+        int now = -1;
+        if (const size_t at = llog.find("lever SNH (fn4 pp_snap_head "); at != std::string::npos)
+            (void)std::sscanf(llog.c_str() + at, "lever SNH (fn4 pp_snap_head %d now, tp8 loop P70): %lld", &now, &saved);
+        const bool kv_equal = flog.find("NOT the owner's bytes") == std::string::npos;
+        const size_t elines = cnt(llog, "\nE ") + cnt(flog, "\nE ");
+        const size_t on_line = cnt(llog, "RADIANCE_PP_SNAP_HEAD=1 (tp8 loop P70, lever SNH"),
+                     h0_line = cnt(llog, "RADIANCE_PP_SNAP_HEAD=1 (tp8 loop P70) at h = 0");
+        const size_t hits = cnt(llog, "I lanes: request ");
+        fprintf(stderr, "    %d lanes W(%s), BG lanes %d, pp_snap_head 1: %d of %zu turns differ; KV copy %s; start line %zu / h = 0 line %zu; "
+                        "run-end: pp_snap_head %d now, %lld snapshots saved by node part; lanes lines %zu; %zu E lines\n", arm.lanes, arm.cut,
+                arm.bg, differ, ref.size(), kv_equal ? "byte-equal" : "DIFFERS", on_line, h0_line, now, saved, hits, elines);
+        CHECK_EQ(differ, 0);
+        CHECK(kv_equal);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK_EQ(now, 1);
+        CHECK_EQ(saved, 0LL);   /* no state group on this family: nothing is ever saved by part */
+        CHECK_EQ(on_line, arm.cut[0] != '0' ? (size_t)1 : (size_t)0);
+        CHECK_EQ(h0_line, arm.cut[0] == '0' ? (size_t)1 : (size_t)0);
+        CHECK_EQ(cnt(llog, "tp8 loop P70: "), (size_t)0);   /* no lanes line claims a part save */
+        if (differ || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 30).c_str());
+    }
+}
+
 /* tp8 loop P34 (RADIANCE_PP_SPAN_FIRST=F with RADIANCE_PP_SPAN_SHORT): the switch acts only where the chunk geometry has a
  * checkpoint interval (a linear state, or a window under a prefix cache: sched_test lanes_span_first_* cuts DeepSeek's plan,
  * window keys and every row checked); the four-layer llama here has neither, so at 2 lanes W(0,2) / W(1,3) and 3 lanes W(0,3)
