@@ -7855,6 +7855,42 @@ TEST(a_block_query_cut_to_the_first_rows_reads_each_block_from_its_anchor) {
     }
 }
 
+/* DRAFTER track round 158 (DECODE W62's note on lever DPC (b)): deepseek41's DSpark head reads the final rows d.fin
+ * directly, no gather_rows, when a query pass has n_out = n_tok (dsp_query: N == T). That is right only if such a pass's
+ * out_ids are 0 .. n_tok - 1 in order. The plugin cannot check it on the host: out_ids is device memory (rad_runtime.h)
+ * and its issue runs once for a recorded pass. So the scheduler's block_query carries the contract, and this case pins it:
+ * at depth = block (the only way n_out reaches n_tok) every block's rows are named from its first row, with or without
+ * `front`, at the full block (5) and the short blocks (3, 2), drafted on the host or on the card. */
+TEST(a_full_block_query_names_every_row_in_order) {
+    const int blocks[] = { 5, 3, 2 };
+    for (int blk : blocks)
+        for (int mode = 0; mode < 4; ++mode) {   /* bit 0: front, bit 1: on_card */
+            Fixture f;
+            f.build();
+            f.cfg.n_spec = 5;
+            CHECK_OK(f.start());
+            uint64_t a = f.submit(96, 64);
+            uint64_t b = f.submit(80, 64);
+            uint64_t c = f.submit(72, 64);
+            CHECK(f.sch.step() != nullptr);
+            f.commit_plain();
+            Scheduler::BlockRow rows[4];
+            CHECK_EQ(f.sch.block_begin(blk, /*depth=*/blk, /*window=*/0, /*mask=*/99, rows, 4,
+                                       /*on_card=*/(mode & 2) != 0, /*front=*/(mode & 1) != 0), 3);
+            CHECK(rows[0].seq == a);
+            CHECK(rows[1].seq == b);
+            CHECK(rows[2].seq == c);
+            REQUIRE(f.sch.block_context(1) != nullptr);
+            const RadBatch* qb = f.sch.block_query(1);
+            REQUIRE(qb != nullptr);
+            CHECK_EQ(qb->n_seq, 3);
+            REQUIRE_EQ(qb->n_tok, 3 * blk);
+            REQUIRE_EQ(qb->n_out, qb->n_tok);
+            for (int64_t r = 0; r < qb->n_out; ++r) CHECK_EQ(qb->out_ids[r], (int32_t)r);
+            f.sch.block_end();
+        }
+}
+
 /* A restore the pool cannot hold whole waits one step while a closed sequence still holds blocks
  * until the next commit: its conversation's VRAM may be the room the restore needs. It waits once,
  * and with nothing deferred it is not asked to come back whole. */
