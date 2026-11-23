@@ -826,6 +826,16 @@ static const RadParamSpec pDsparkConf[] = {
     { "n_vocab", RAD_P_INT, RAD_REQUIRED }, { "anchor_stride", RAD_P_INT, RAD_OPTIONAL },
     { "bias", RAD_P_F64, RAD_OPTIONAL }, { "dtype", RAD_P_STR, RAD_REQUIRED },
 };
+/* lever CWK (DRAFTER round 124, r4d_dspark_extra.hip conf_wk_kernel): dspark_conf with `tokens` = the W1 walk's gathered keys
+ * plane -- its own op (libref's dspark_conf schema stays as it is; no host kernel serves this one) */
+static const RadParamSpec pDsparkConfWk[] = {
+    { "M", RAD_P_INT, RAD_REQUIRED }, { "steps", RAD_P_INT, RAD_REQUIRED },
+    { "n_embd", RAD_P_INT, RAD_REQUIRED }, { "rank", RAD_P_INT, RAD_REQUIRED },
+    { "n_vocab", RAD_P_INT, RAD_REQUIRED }, { "anchor_stride", RAD_P_INT, RAD_OPTIONAL },
+    { "bias", RAD_P_F64, RAD_OPTIONAL }, { "dtype", RAD_P_STR, RAD_REQUIRED },
+    { "keys_world", RAD_P_INT, RAD_REQUIRED }, { "keys_step", RAD_P_INT, RAD_REQUIRED },
+    { "keys_rows", RAD_P_INT, RAD_REQUIRED },
+};
 static const RadOperandSpec oDsparkConf[] = {
     { "x", RAD_OPD_IN, 0 }, { "anchor", RAD_OPD_IN, 0 }, { "tokens", RAD_OPD_IN, 0 },
     { "pred", RAD_OPD_WEIGHT, 0 }, { "w", RAD_OPD_IN, 0 }, { "conf", RAD_OPD_OUT, 0 },
@@ -3733,6 +3743,10 @@ static const RadOpSchema kSchemas[] = {
            "DSpark's confidence head over a query pass: conf[s, j] = bias + w[:n_embd] . x[s*steps+j] "
            "+ w[n_embd:] . pred[pid], pid the anchor at j = 0 and tokens[s, j-1] after; f32. A "
            "logit for proposal j; it changes no proposal."),
+    SCHEMA("dspark_conf_wk", pDsparkConfWk, oDsparkConf,
+           "dspark_conf with every predecessor id read from the W1 walk's gathered keys (lever CWK): pid at "
+           "j >= 1 = the token of the largest of keys_world keys of sequence s at row (j-1)*keys_step + s "
+           "(rank w's u64 key at [2w]); rows j < keys_rows; the same sums as dspark_conf."),
     SCHEMA("dspark_alt", pDsparkAlt, oDsparkAlt,
            "The DSpark walk's n_alt next-best first proposals (dflash_select's row-0 scores, the walk's "
            "own first proposal and invalid ids left out, ties to the lower index), each continued "
@@ -5090,6 +5104,10 @@ static const RadConstraint cDflashTree[] = {
 /* dspark_alt keeps the candidates' scores and the predecessor row in LDS; dspark_conf any width. */
 static const RadConstraint cDsparkConf[] = {
     C_GE("steps", 1), C_GE("n_embd", 1), C_GE("rank", 1), C_GE("n_vocab", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cDsparkConfWk[] = {
+    C_GE("steps", 1), C_GE("n_embd", 1), C_GE("rank", 1), C_GE("n_vocab", 1), C_IN("dtype", "bf16"),
+    C_GE("keys_world", 1), C_GE("keys_step", 1), C_GE("keys_rows", 1),
 };
 static const RadConstraint cDsparkAlt[] = {
     C_GE("steps", 1), C_GE("top_k", 1), C_LE("top_k", 32), C_GE("rank", 1), C_LE("rank", 512),
@@ -10523,6 +10541,14 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   "bf16 rows and table, f32 weights and logits, i32 anchor and proposals",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cDsparkConf), NOTUNE,
+  nullptr, nullptr, r4d_rad_dspark_conf, nullptr, nullptr, nullptr, nullptr },
+
+{ "dspark_conf_wk_bf16", "dspark_conf_wk", "dflash",
+  "lever CWK: DSpark's confidence head with the predecessors from the W1 walk's gathered keys, one workgroup a row",
+  "any width; the keys plane f32 [rows, >= 4 keys_world] at an even pitch; rows j < keys_rows",
+  "bf16 rows and table, f32 weights, logits and keys plane, i32 anchor",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cDsparkConfWk), NOTUNE,
   nullptr, nullptr, r4d_rad_dspark_conf, nullptr, nullptr, nullptr, nullptr },
 
 { "dspark_alt_bf16", "dspark_alt", "dflash",

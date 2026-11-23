@@ -22,6 +22,35 @@ static const RadConstraint cDs41Walk[] = {
     C_GE("n_vocab", 1), C_GE("N", 0), C_GE("vocab_off", 0), C_GE("world", 1), C_LE("world", 64),
     C_IN("dtype", "f32"),
 };
+/* lever WSP (DRAFTER track round 84): dspark_walk_part, the WMMA form's step 0 in two parts */
+static const RadParamSpec pDs41WalkPart[] = {
+    P_INT("M"), P_INT("part"), P_INT("steps"), P_INT("rank"), P_INT("n_vocab"), P_INT("N"), P_INT("vocab_off"),
+    P_INTO("anchor_stride"), P_STR("dtype"),
+};
+static const RadOperandSpec oDs41WalkPart[] = {
+    { "logits", RAD_OPD_IN, 1 },     { "anchor", RAD_OPD_IN, 1 }, { "pred", RAD_OPD_WEIGHT, 0 },
+    { "succ", RAD_OPD_WEIGHT, 0 },   { "acc", RAD_OPD_INOUT, 0 }, { "keys", RAD_OPD_INOUT, 1 },
+};
+/* lever W1P (DRAFTER track round 127): dspark_walk_step_ag = dspark_walk_step's parameters and operands + the all-gather's
+ * (world_size, numel: the instance's key; the gathered rows `gath`) */
+static const RadParamSpec pDs41WalkAg[] = {
+    P_INT("M"), P_INT("step"), P_INT("steps"), P_INT("rank"), P_INT("n_vocab"), P_INT("N"),
+    P_INT("vocab_off"), P_INT("world"), P_INTO("anchor_stride"), P_STR("dtype"), P_INTO("form"),
+    P_INT("world_size"), P_INT("numel"),
+};
+static const RadOperandSpec oDs41WalkAg[] = {
+    { "logits", RAD_OPD_IN, 0 },     { "anchor", RAD_OPD_IN, 0 }, { "prev", RAD_OPD_IN, 1 },
+    { "pred", RAD_OPD_WEIGHT, 0 },   { "succ", RAD_OPD_WEIGHT, 0 }, { "keys", RAD_OPD_INOUT, 0 },
+    { "tokens", RAD_OPD_OUT, 0 },    { "gath", RAD_OPD_OUT, 0 },
+};
+static const RadConstraint cDs41WalkAg[] = {
+    C_GE("M", 1), C_GE("steps", 1), C_GE("step", 0), C_EQ("rank", 256), C_GE("n_vocab", 1), C_GE("N", 0), C_GE("vocab_off", 0),
+    C_EQ("world", 4), C_EQ("world_size", 4), C_GE("numel", 4), C_IN("dtype", "f32"), C_P2P,
+};
+static const RadConstraint cDs41WalkPart[] = {
+    C_GE("M", 1), C_GE("part", 1), C_LE("part", 2), C_GE("steps", 1), C_GE("rank", 256), C_LE("rank", 256), C_GE("n_vocab", 1),
+    C_GE("N", 1), C_GE("vocab_off", 0), C_IN("dtype", "f32"),
+};
 
 #elif defined(R4D_DS41_SCHEMAS)
 
@@ -34,6 +63,17 @@ SCHEMA("dspark_walk_step", pDs41Walk, oDs41Walk,
        "best max-ed into keys[s] (the u64 of a 16-byte slot, an f32 [M, 4] plane, zeroed before). step = steps only merges the "
        "last token. `form` (default 0) picks how a block reads succ (1: through LDS as whole lines); the bits are the "
        "same."),
+SCHEMA("dspark_walk_step_ag", pDs41WalkAg, oDs41WalkAg,
+       "lever W1P: dspark_walk_step at a scoring step (step < steps) followed by the all_gather of its keys, in one launch: keys "
+       "[M, 4] as dspark_walk_step leaves them, then gath [M, 4 * world_size] = all_gather(keys, row 4) -- rank w's 16-byte slot "
+       "of sequence s at gath[s][4 w .. 4 w + 3], its bytes 8..15 zero (the slot as the walk's fill leaves it). keys' first slot's "
+       "bytes 8..11 serve the launch as a block ticket (they must be zero before it; nobody reads them). The same keys, gathered "
+       "bytes and tokens as the two ops."),
+SCHEMA("dspark_walk_part", pDs41WalkPart, oDs41WalkPart,
+       "dspark_walk_step's step 0 in two parts (lever WSP), the WMMA form (rank 256) only: part 1 stores the products "
+       "sum_r pred[anchor][r] * succ[vocab_off + j][r] of every sequence and shard column (the WMMA form's accumulator, f32) in "
+       "acc [M, N] (and, keys given, zeros in all its [rows, 4] slots: the walk's fill); part 2 keys logits[s * steps][j] + acc[s][j] and max-es the shard's best into keys[s] (pre-zeroed) as step "
+       "0 does. The same keys as dspark_walk_step's step 0 in the WMMA form, bit for bit."),
 
 #elif defined(R4D_DS41_ROWS)
 
@@ -49,5 +89,28 @@ SCHEMA("dspark_walk_step", pDs41Walk, oDs41Walk,
   ROW(cDs41Walk), NOTUNE,
   nullptr, nullptr, r4d_rad_dspark_walk_step, nullptr, nullptr, nullptr,
   r4d_shape_dspark_walk_step },
+{ "dspark_walk_step_ag_4rank", "dspark_walk_step_ag", "dflash",
+  "lever W1P: the WMMA walk step (dspark_walk_wm_kernel) whose last block, found by a ticket in the first key slot's padding, "
+  "runs ar_gather_4rank's one-shot push / handshake / placement for the step's key slots as a one-block launch on the "
+  "all-gather's instance -- no all_gather dispatch between two steps",
+  "rank 256 and RADIANCE_DS41_WALK_WM=1 at load (the WMMA form; else refused at launch), exactly 4 ranks, all peer-accessible, "
+  "step < steps, M <= the instance's slot (numel / 4), keys' slots zeroed before the step (the ticket), gath [M, >= 16] f32 "
+  "16-byte rows",
+  "the WMMA walk step's keys bit for bit (the same kernel body); the gather moves bytes, never sums: gath = all_gather's",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cDs41WalkAg), NOTUNE,
+  r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_dspark_walk_step_ag_4rank, nullptr, nullptr, nullptr,
+  r4d_shape_dspark_walk_step_ag },
+{ "dspark_walk_part_f32", "dspark_walk_part", "dflash",
+  "lever WSP: the WMMA walk's step 0 split at its product -- part 1 (anchors' pred rows x the shard's succ rows, 16 WMMAs a "
+  "16-column tile, acc stored f32) can run before the head; part 2 (a thread a column, logits + acc keyed, one atomicMax a "
+  "block and sequence) after it",
+  "rank 256 (the WMMA form), vocab_off + N <= n_vocab, succ / pred 16-byte aligned, acc [M, >= N] f32, keys [M, 4] f32 slots "
+  "zeroed before part 2; refused unless RADIANCE_DS41_WALK_WM=1 (the steps' form)",
+  "f32 logits / acc, bf16 pred / succ (WMMA bf16 x bf16 -> f32 in the WMMA form's K order), u64 keys in 16-byte slots",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cDs41WalkPart), NOTUNE,
+  nullptr, nullptr, r4d_rad_dspark_walk_part, nullptr, nullptr, nullptr,
+  r4d_shape_dspark_walk_part },
 
 #endif

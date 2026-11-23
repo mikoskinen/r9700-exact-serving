@@ -12,5 +12,12 @@
 
 int r4d_rad_dspark_walk_step(const RadArgs*, RadStream);
 int r4d_shape_dspark_walk_step(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+/* lever WSP (DRAFTER track round 84): step 0 of the WMMA form in two parts */
+int r4d_rad_dspark_walk_part(const RadArgs*, RadStream);
+int r4d_shape_dspark_walk_part(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+/* lever W1P (DRAFTER track round 127): a scoring step whose last block gathers the keys over four ranks (entry in r4d_ar_entry.hip,
+ * which owns the all-gather instance; the kernel's launch r4d_ds41_walk_ag_launch in r4d_ds41_walk.hip) */
+int r4d_rad_dspark_walk_step_ag_4rank(const RadArgs*, RadStream);
+int r4d_shape_dspark_walk_step_ag(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
 #endif
