@@ -16238,7 +16238,11 @@ TEST(lanes_long_bg_lends_a_long_prompts_chunks_beside_decode_rows_to_idle_bg_lan
  * decodes on lane 1 from then on. The take is refused for want of a free card on lane 1 (its cards all held) and for the lanes'
  * live-count bound (lane 1 two over lane 0 after the move at D = 1); a request lane 0 has planned since its arrival (a plan saw it:
  * fresh no more) is never taken. Shapes: 4 lanes BG 2 (BEST's), 3 lanes BG 1, 2 lanes (no BG lane). In every arm the newcomer's
- * prompt is computed once in position order and it decodes; the lanes' counts name the takes / refusals. */
+ * prompt is computed once in position order and it decodes; the lanes' counts name the takes / refusals.
+ * tp8 loop P80 (lever WSL, D + 512): the bound shrinks with the two lanes' live total (min(D, (a + b) / 4)): lane 0 at 1 decoder + the
+ * newcomer, lane 1 at 2 (the c4 cell's 3 + 1 split) -- taken at D 2, refused at 514 by WSL's bound (counted apart from D's); 2 + 1 vs 2
+ * taken at 514 (a 3 + 2 move is within 5 / 4 = 1); 3 + 1 vs 4 at 16 cards taken at 514 (8 / 4 = 2: today's c8 5 + 3); both lanes idle
+ * and the newcomer alone on lane 0 (the c1 cell): taken at D 2 (today: it changes lanes), kept on lane 0 at 514 and at 770 (+ 256). */
 TEST(lanes_wait_steal_takes_a_fresh_waiting_request_from_another_decode_lane) {
     struct Env {
         ~Env() { unsetenv("RADIANCE_PP_BG_LANE"); }
@@ -16246,7 +16250,13 @@ TEST(lanes_wait_steal_takes_a_fresh_waiting_request_from_another_decode_lane) {
     struct Arm { int lanes, bg, d; int seqs; int dec0, dec1; const char* what; };
     for (const Arm arm : { Arm{ 4, 2, 0, 8, 2, 2, "off" }, Arm{ 4, 2, 2, 8, 2, 2, "taken" }, Arm{ 3, 1, 2, 8, 2, 2, "taken" },
                            Arm{ 2, 0, 2, 8, 2, 2, "taken" }, Arm{ 4, 2, 2, 4, 1, 2, "no free card" }, Arm{ 4, 2, 1, 8, 2, 3, "bound" },
-                           Arm{ 4, 2, 2, 8, 2, 3, "taken at the bound" }, Arm{ 4, 2, 2, 8, 2, 2, "planned by its lane first" } }) {
+                           Arm{ 4, 2, 2, 8, 2, 3, "taken at the bound" }, Arm{ 4, 2, 2, 8, 2, 2, "planned by its lane first" },
+                           /* tp8 loop P80 (lever WSL) */
+                           Arm{ 4, 2, 2, 8, 1, 2, "taken 3 + 1 (c4 today)" }, Arm{ 4, 2, 514, 8, 1, 2, "load bound" },
+                           Arm{ 4, 2, 514, 8, 2, 2, "taken under WSL (3 + 2)" }, Arm{ 4, 2, 514, 16, 3, 4, "taken under WSL (5 + 3)" },
+                           Arm{ 4, 2, 2, 8, 0, 0, "taken alone (c1 today)" }, Arm{ 4, 2, 514, 8, 0, 0, "alone kept" },
+                           Arm{ 4, 2, 770, 8, 0, 0, "alone kept" }, Arm{ 3, 1, 514, 8, 1, 2, "load bound" },
+                           Arm{ 2, 0, 514, 8, 1, 2, "load bound" } }) {
         if (arm.bg > 0) setenv("RADIANCE_PP_BG_LANE", std::to_string(arm.bg).c_str(), 1);
         else unsetenv("RADIANCE_PP_BG_LANE");
         DstSwitches restore;
@@ -16281,9 +16291,10 @@ TEST(lanes_wait_steal_takes_a_fresh_waiting_request_from_another_decode_lane) {
         /* the switch from here (set before the decoders' first plans, lane 0's first plan would take lane 1's too: the lever's form) */
         CHECK(DstSwitches::set("pp_wait_steal", arm.d));
         CHECK_EQ(fn4::pp_wait_steal(), arm.d);
-        /* lane 0 plans (its step in flight), then the newcomer lands on lane 0 */
+        /* lane 0 plans (its step in flight), then the newcomer lands on lane 0 (P80's c1 arms: both lanes idle, nothing to plan) */
         const bool first_own = std::string(arm.what) == "planned by its lane first";
-        CHECK(L.plan(0, others(0)) != nullptr);
+        const bool p0 = L.plan(0, others(0)) != nullptr;
+        CHECK_EQ(p0, arm.dec0 > 0);
         const uint64_t n = L.submit(0, 40, 4, 40000);
         REQUIRE(n != 0);
         if (first_own) {   /* lane 0 commits and plans again first: its plan sees (and admits) the newcomer */
@@ -16291,9 +16302,11 @@ TEST(lanes_wait_steal_takes_a_fresh_waiting_request_from_another_decode_lane) {
             CHECK(L.plan(0, others(0)) != nullptr);
         }
         /* lane 1's plan comes next */
-        CHECK(L.plan(1, others(1)) != nullptr);
-        const LaneSet::Counts c = L.set.counts();
         const bool taken = std::string(arm.what).rfind("taken", 0) == 0;
+        const bool p1 = L.plan(1, others(1)) != nullptr;
+        if (arm.dec1 > 0) CHECK(p1);
+        else if (!taken) CHECK(!p1);   /* taken alone: M8 may have lent it whole to a BG lane (lane 1's own batch empty) */
+        const LaneSet::Counts c = L.set.counts();
         CHECK_EQ(L.req(1, n) != nullptr, taken);
         CHECK_EQ(L.req(0, n) != nullptr, !taken);
         CHECK_EQ(c.wst, (int64_t)(taken ? 1 : 0));
@@ -16301,6 +16314,9 @@ TEST(lanes_wait_steal_takes_a_fresh_waiting_request_from_another_decode_lane) {
         else CHECK_EQ(c.wst_card, (int64_t)0);
         if (std::string(arm.what) == "bound") CHECK(c.wst_bound >= 1);
         else CHECK_EQ(c.wst_bound, (int64_t)0);
+        /* tp8 loop P80: WSL's refusals counted apart (only where D let the move through) */
+        if (std::string(arm.what) == "load bound" || std::string(arm.what) == "alone kept") CHECK(c.wsl_bound >= 1);
+        else CHECK_EQ(c.wsl_bound, (int64_t)0);
         if (taken) {
             /* admitted by lane 1's plan: in its plan (MIXED beside its decoders) or lent whole to a BG lane by M8 */
             const bool in_plan = L.entry_of(1, n) != nullptr;
@@ -16308,7 +16324,8 @@ TEST(lanes_wait_steal_takes_a_fresh_waiting_request_from_another_decode_lane) {
             CHECK_EQ(L.req(1, n)->state, ReqState::Running);
         }
         /* everything to the end: the newcomer's prompt, then its tokens */
-        for (int l : { 0, 1 }) CHECK(L.commit(l, 7) >= 0);
+        if (p0 || first_own) CHECK(L.commit(0, 7) >= 0);
+        if (p1) CHECK(L.commit(1, 7) >= 0);
         int rounds = 0;
         const int home = taken ? 1 : 0;
         for (; rounds < 200; ++rounds) {
@@ -16320,9 +16337,10 @@ TEST(lanes_wait_steal_takes_a_fresh_waiting_request_from_another_decode_lane) {
         CHECK(q == nullptr || q->state == ReqState::Finished);   /* 4 tokens: finished (its slot may be reaped) */
         CHECK(L.set.broken().empty());
         CHECK(rounds < 200);
-        fprintf(stderr, "    %d lanes BG %d, pp_wait_steal %d, %d cards, lane 1 decoders %d (%s): taken %lld, refused bound %lld / card %lld, "
-                        "lent whole to BG lanes %lld, done after %d rounds on lane %d\n", arm.lanes, arm.bg, arm.d, arm.seqs, arm.dec1, arm.what,
-                (long long)c.wst, (long long)c.wst_bound, (long long)c.wst_card, (long long)c.bg, rounds, home);
+        fprintf(stderr, "    %d lanes BG %d, pp_wait_steal %d, %d cards, lane 0 / 1 decoders %d / %d (%s): taken %lld, refused bound %lld / "
+                        "card %lld / WSL %lld, lent whole to BG lanes %lld, done after %d rounds on lane %d\n", arm.lanes, arm.bg, arm.d,
+                arm.seqs, arm.dec0, arm.dec1, arm.what, (long long)c.wst, (long long)c.wst_bound, (long long)c.wst_card,
+                (long long)c.wsl_bound, (long long)c.bg, rounds, home);
     }
 }
 

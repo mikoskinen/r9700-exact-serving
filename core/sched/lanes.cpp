@@ -167,6 +167,8 @@ int LaneSet::wait_scan_locked(int lane, int d) {
     if (d <= 0) return 0;
     /* tp8 loop P76 (lever WSH): d = D + 256 also takes requests their lane's --prefill-interleave hold keeps out; the bound is D */
     const bool wsh = (d & 256) != 0;
+    /* tp8 loop P80 (lever WSL): d + 512 -- the bound also shrinks with the two lanes' live total: D_eff = min(D, (a + b) / 4) */
+    const bool wsl = (d & 512) != 0;
     d &= 255;
     if (d <= 0) return 0;
     /* a lane in a --prefill-interleave hold: its next plan admits nothing (Scheduler::step: interleave_left_ > 0 while decoding) */
@@ -207,6 +209,7 @@ int LaneSet::wait_scan_locked(int lane, int d) {
             const int32_t slot = cand[ci];
             if (free <= 0) { ++wst_card_; continue; }
             if (live(me) + 1 - (live(A) - 1) > (int64_t)d) { ++wst_bound_; continue; }
+            if (wsl && live(me) + 1 - (live(A) - 1) > (live(me) + live(A)) / 4) { ++wsl_bound_; continue; }   /* tp8 loop P80 */
             SchedReq* q = at(A, slot);
             const uint64_t id = q->req->id;
             q->lst.wst_from = (int16_t)l;

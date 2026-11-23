@@ -729,7 +729,7 @@
  *                   planned, so it waits one lane cycle (c16 / c32 p50 44 / 52 ms) while the other decode lane plans p50 ~20 ms
  *                   earlier at c16. A request's tokens do not depend on its lane (batch invariance across lanes): rule A. 0 =
  *                   today. Read at every plan of a decode lane; the leader's (not a follower switch, not handed over). Unset: the
- *                   start's RADIANCE_PP_WAIT_STEAL (0 .. 8, 257 .. 264).
+ *                   start's RADIANCE_PP_WAIT_STEAL (0 .. 8, 257 .. 264, 513 .. 520, 769 .. 776).
  *                   + 256 (tp8 loop P76, lever WSH): ALSO a waiting request that its own lane's plans have only HELD under
  *                   --prefill-interleave (every one of them a hold: no admission walk asked for it, nothing looked up or reserved) while
  *                   that lane's hold goes on, when the taking lane holds none -- the same free-card and D rule. Why (FINDINGS PREFILL
@@ -738,6 +738,13 @@
  *                   and 204 of loadid32's 470 short newcomers for 2,151 ms; WST's fresh rule never takes them (their lane planned).
  *                   The held lane keeps its decode-only steps; the request rides the taking lane's plan (M8 lends a newcomer whole to an
  *                   idle BG lane as before). Rule A as WST. D + 256 with D 1 .. 8; 256 alone is not taken.
+ *                   + 512 (tp8 loop P80, lever WSL; on D or D + 256): THE BOUND SHRINKS AT LOW LOAD -- a move must also leave the
+ *                   two lanes' live counts within (a + b) / 4 of each other (a + b = their live total, integer division): D_eff =
+ *                   min(D, (a + b) / 4). One or two sequences never move (c1 / c2), four keep 2 + 2 (a 3 + 1 split refused), eight
+ *                   and more as D. Why (FINDINGS PREFILL NOTE 22:56 23.11., lq301 vs lq293 read-only): at D 2 a c4 cell ran 3 + 1
+ *                   splits in 21-25 % of its decode-lane steps (2-sequence steps 36-38 % vs 81-85 % without WST; c4 -5.0 %) and a
+ *                   lone c1 request alternated the decode lanes; D 1 alone also refuses the c16 / c32 takes (7 + 1 -> 9 + 7) that
+ *                   carried WST's -26..-32 % wait. Rule A as WST. 512 alone is not taken.
  *   pp_long_bg      scheduler, the two-node LEADER (tp8 loop P59b, lever LBG; 120 here, after sched_pub_inc): N = 1 .. 8 -- a LONG
  *                   prompt under load: a chunk a decode lane plans beside its decode rows (a MIXED step) whose prompt continues past
  *                   it leaves the step, and its rows from there go as the chunks an idle engine plans with no span (lane_alone_chunk
@@ -1217,6 +1224,8 @@ inline bool long_bg_lbn(int v) { return long_bg_lanes(v) > 0 && (v & 32) != 0; }
 /* tp8 loop P65 (pp_wait_steal, lever WST): the switch once set, else RADIANCE_PP_WAIT_STEAL at start (0 = off, D = the lanes' live
  * count bound); read at every plan of a decode lane. */
 int  pp_wait_steal();
+/* tp8 loop P80: pp_wait_steal's values = 0, or D (1 .. 8) + 256 (WSH) and / or + 512 (WSL: the bound shrinks at low load). */
+inline bool pp_wait_steal_ok(int v) { return v == 0 || (v > 0 && (v & 255) >= 1 && (v & 255) <= 8 && (v & ~(255 | 256 | 512)) == 0); }
 /* tp8 loop P67 (pp_bg_restore, lever RBG): the switch once set, else RADIANCE_PP_BG_RESTORE at start (0 = off); read at every plan of
  * a decode lane. */
 int  pp_bg_restore();

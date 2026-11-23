@@ -1993,7 +1993,10 @@ TEST(p79_a_burst_of_long_prompts_beside_decode_serves_one_process_tokens_with_lb
  * BEST's lane shape (4 lanes, BG lanes 2, follower segments, READY_FIRST) at the wrap-around cut W(1,3) with the KV copy checked
  * (env 2), at 3 lanes BG 1 W(0,2) (env 1) and at 2 lanes W(0,2) with the switch POSTed 2 before the load: every request = one
  * process's tokens (a request's tokens do not depend on the lane that admits it), KV copies byte-equal, the leader names the lever
- * (start line, run-end line with its takes) and every lanes line of a lent newcomer carries the wait at the scheduler's split. */
+ * (start line, run-end line with its takes) and every lanes line of a lent newcomer carries the wait at the scheduler's split.
+ * tp8 loop P80 (lever WSL, + 512): the same closed loop (four clients = the c4 cell's shape) at 4 lanes BG 2 W(1,3) env 514, 3 lanes BG 1
+ * W(0,2) env 770 (+ WSH) and 2 lanes W(0,2) POST 514: one process's tokens, KV copies byte-equal, the start line names + 512 and the
+ * run-end line counts WSL's refusals apart (how many arise is the load's timing: printed, not required). */
 TEST(p65_wait_steal_admits_a_waiting_request_at_the_first_decode_plan_and_serves_one_process_tokens) {
     REQUIRE(world().ok);
     auto load = [&](int port) {
@@ -2014,9 +2017,11 @@ TEST(p65_wait_steal_admits_a_waiting_request_at_the_first_decode_plan_and_serves
         kill(one.lead.child.pid, SIGTERM);
         CHECK_EQ(one.lead.finish(60), 0);
     }
-    struct Arm { int lanes; const char* cut; int bg; const char* env_n; bool post; };
-    long long taken_all = 0;
-    for (const Arm arm : { Arm{ 4, "1,3", 2, "2", false }, Arm{ 3, "0,2", 1, "1", false }, Arm{ 2, "0,2", 0, nullptr, true } }) {
+    struct Arm { int lanes; const char* cut; int bg; const char* env_n; int post; };
+    long long taken_all = 0, wsl_all = 0;
+    for (const Arm arm : { Arm{ 4, "1,3", 2, "2", 0 }, Arm{ 3, "0,2", 1, "1", 0 }, Arm{ 2, "0,2", 0, nullptr, 2 },
+                           /* tp8 loop P80 (lever WSL) */
+                           Arm{ 4, "1,3", 2, "514", 0 }, Arm{ 3, "0,2", 1, "770", 0 }, Arm{ 2, "0,2", 0, nullptr, 514 } }) {
         std::vector<std::string> env = { "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
                                          "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_LLAMA_PP_KVCOPY=1",
                                          "RADIANCE_PP_KV_CHECK=1" };
@@ -2027,7 +2032,7 @@ TEST(p65_wait_steal_admits_a_waiting_request_at_the_first_decode_plan_and_serves
         if (arm.post) {
             Call cl;
             std::string out;
-            const int st = cl.send(sv.port, "/admin/fn4", json{ { "pp_wait_steal", 2 } }.dump()) ? cl.read(&out) : -1;
+            const int st = cl.send(sv.port, "/admin/fn4", json{ { "pp_wait_steal", arm.post } }.dump()) ? cl.read(&out) : -1;
             CHECK_EQ(st, 200);
             if (st != 200) fprintf(stderr, "    POST pp_wait_steal: %d %s\n", st, out.c_str());
         }
@@ -2058,9 +2063,16 @@ TEST(p65_wait_steal_admits_a_waiting_request_at_the_first_decode_plan_and_serves
             if (l.find("unattributed") != std::string::npos) ++unat;
         }
         const bool kv_equal = flog.find("NOT the owner's bytes") == std::string::npos;
-        fprintf(stderr, "    %d lanes W(%s), BG lanes %d, pp_wait_steal %s: %d of %zu requests differ; KV copy %s; WST takes %lld; lanes "
-                        "lines %d, with the P65 split %d, the P68 whys %d (unattributed %d)\n", arm.lanes, arm.cut, arm.bg,
-                arm.env_n ? arm.env_n : "2 (POST)", differ, ref.size(), kv_equal ? "byte-equal" : "DIFFERS", taken, lines, split, whys, unat);
+        /* tp8 loop P80: WSL's refusals on the run-end line */
+        const int wv = arm.env_n ? std::atoi(arm.env_n) : arm.post;
+        long long wsl = -1;
+        if (const size_t at = llog.find(" for lever WSL's load bound (+ 512"); at != std::string::npos) {
+            const size_t b = llog.rfind(", ", at);
+            if (b != std::string::npos) wsl = std::atoll(llog.c_str() + b + 2);
+        }
+        fprintf(stderr, "    %d lanes W(%s), BG lanes %d, pp_wait_steal %d%s: %d of %zu requests differ; KV copy %s; WST takes %lld, WSL "
+                        "refusals %lld; lanes lines %d, with the P65 split %d, the P68 whys %d (unattributed %d)\n", arm.lanes, arm.cut, arm.bg,
+                wv, arm.env_n ? "" : " (POST)", differ, ref.size(), kv_equal ? "byte-equal" : "DIFFERS", taken, wsl, lines, split, whys, unat);
         CHECK_EQ(differ, 0);
         CHECK(kv_equal);
         CHECK(taken >= 0);   /* the run-end line is there */
@@ -2069,9 +2081,16 @@ TEST(p65_wait_steal_admits_a_waiting_request_at_the_first_decode_plan_and_serves
         CHECK_EQ(unat, 0);
         if (taken > 0) taken_all += taken;
         if (arm.env_n) CHECK(llog.find("RADIANCE_PP_WAIT_STEAL=" + std::string(arm.env_n) + " (tp8 loop P65, lever WST") != std::string::npos);
+        if (wv & 512) {   /* tp8 loop P80 */
+            CHECK(wsl >= 0);
+            if (arm.env_n) CHECK(llog.find("+ 512 (tp8 loop P80, lever WSL)") != std::string::npos);
+            if (wsl > 0) wsl_all += wsl;
+        } else {
+            CHECK(wsl < 0);
+        }
         if (differ) fprintf(stderr, "    leader:\n%s\n", tail(llog, 30).c_str());
     }
-    fprintf(stderr, "    WST takes over the three arms: %lld\n", taken_all);
+    fprintf(stderr, "    WST takes over the six arms: %lld; WSL refusals over its three: %lld\n", taken_all, wsl_all);
 }
 
 /* tp8 loop P76 (lever WSH, fn4 pp_wait_steal D + 256, RADIANCE_PP_WAIT_STEAL=258 / 257 its start value): a long prompt (700 tokens,

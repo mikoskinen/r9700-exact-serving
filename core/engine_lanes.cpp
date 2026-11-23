@@ -331,9 +331,11 @@ int Engine::lanes_init(const std::vector<BatchBuilder::RankIO>& rio) {
         RAD_INFO("two-node pipeline: RADIANCE_PP_WAIT_STEAL=%d (tp8 loop P65, lever WST) -- a decode lane's plan first takes fresh waiting "
                  "requests (no plan of their lane since their arrival) from the other decode lanes' queues while it has a free card for "
                  "each and the two lanes' live counts stay within %d, and admits them itself (fn4 pp_wait_steal; 0 = only the lane a "
-                 "request was routed to admits it)%s", d, d & 255,
+                 "request was routed to admits it)%s%s", d, d & 255,
                  (d & 256) ? "; + 256 (tp8 loop P76, lever WSH): also requests their lane's --prefill-interleave hold alone keeps out "
-                             "(every plan of it so far a hold, nothing asked for them) while the taking lane holds none" : "");
+                             "(every plan of it so far a hold, nothing asked for them) while the taking lane holds none" : "",
+                 (d & 512) ? "; + 512 (tp8 loop P80, lever WSL): the bound shrinks at low load -- min(D, (a + b) / 4) with a + b the two "
+                             "lanes' live total (one or two sequences never moved, four kept 2 + 2)" : "");
     if (lanes_.bg_lane() >= 0)
         RAD_INFO("two-node pipeline: a lent piece's commit opens its home request's drafter range as the home's own chunk would, so "
                  "a newcomer the BG lane ran whole drafts from its second token on (tp8 loop F22)");
@@ -1066,10 +1068,13 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
                            (long long)c.rbh_lent, (long long)c.rbh_home, (long long)c.rbh_pins, (long long)c.rbh_unpins,
                            (long long)(c.rbh_pins - c.rbh_unpins)).c_str()
                      : "");
-    if (fn4::pp_wait_steal() > 0 || c.wst || c.wst_bound || c.wst_card)   /* tp8 loop P65 */
+    if (fn4::pp_wait_steal() > 0 || c.wst || c.wst_bound || c.wst_card || c.wsl_bound)   /* tp8 loop P65 */
         RAD_INFO("two-node pipeline: lever WST (fn4 pp_wait_steal %d now, tp8 loop P65): %lld waiting requests a decode lane's plan took "
-                 "from another decode lane's queue; takes refused: %lld for the lanes' live-count bound, %lld for want of a free card%s",
+                 "from another decode lane's queue; takes refused: %lld for the lanes' live-count bound, %lld for want of a free card%s%s",
                  fn4::pp_wait_steal(), (long long)c.wst, (long long)c.wst_bound, (long long)c.wst_card,
+                 (fn4::pp_wait_steal() & 512) || c.wsl_bound
+                     ? fmt(", %lld for lever WSL's load bound (+ 512, tp8 loop P80: min(D, (a + b) / 4))", (long long)c.wsl_bound).c_str()
+                     : "",
                  (fn4::pp_wait_steal() & 256) || c.wst_held || c.wst_held_hold
                      ? fmt("; lever WSH (+ 256, tp8 loop P76): %lld of the takes out of their lane's --prefill-interleave hold, %lld "
                            "held-only requests left for the taking lane's own hold", (long long)c.wst_held, (long long)c.wst_held_hold).c_str()

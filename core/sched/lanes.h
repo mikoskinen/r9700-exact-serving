@@ -396,7 +396,11 @@ public:
      * (Scheduler::kAwHold each, no admission walk asked for it: nothing looked up, reserved or refused -- fresh in substance) while
      * that lane's hold goes on, when `lane` is not in a hold of its own -- the same bound and free-card rule; the hold keeps its
      * lane's decode rows from MIXED chunks, and the request's rows ride `lane`'s plan instead (M8 lends a newcomer whole to an idle
-     * BG lane as before). D + 256 with D 1 .. 8; the bound is D. */
+     * BG lane as before). D + 256 with D 1 .. 8; the bound is D.
+     * tp8 loop P80 (lever WSL, d + 512 on either form): the bound shrinks at low load -- a move must ALSO leave the two lanes' live
+     * counts within (a + b) / 4 of each other (a + b = the two lanes' live total, which the move does not change; integer division):
+     * D_eff = min(D, (a + b) / 4). One or two sequences (c1 / c2) are never moved, four (c4) keep 2 + 2 (a 3 + 1 split refused),
+     * eight and more move as D says. */
     int  wait_scan_locked(int lane, int d);
     void set_long_hold_ms(int64_t ms) { long_hold_ms_ = ms >= 0 && ms <= 60000 ? ms : 5000; }
 
@@ -420,6 +424,8 @@ public:
         /* tp8 loop P76 (lever WSH, + 256): of `wst`, the requests taken out of their lane's prefill hold; held-only requests not taken
          * because the taking lane was in a hold of its own */
         int64_t wst_held = 0, wst_held_hold = 0;
+        /* tp8 loop P80 (lever WSL, + 512): takes the D bound let through but the load-scaled bound (a + b) / 4 refused */
+        int64_t wsl_bound = 0;
         /* tp8 loop P67 (lever RBG): restores lent whole / as LBG's first piece, their pieces committed, taken back by a failed build */
         int64_t rbg_whole = 0, rbg_long = 0, rbg_done = 0, rbg_back = 0;
         /* tp8 loop P77 (lever RBH): plans a restore entry was held for a BG lane, held restores later lent / run home, the hold's pins
@@ -470,6 +476,7 @@ public:
         c.wst_card = wst_card_;
         c.wst_held = wst_held_;
         c.wst_held_hold = wst_held_hold_;
+        c.wsl_bound = wsl_bound_;
         c.rbg_whole = rbg_whole_;
         c.rbg_long = rbg_long_;
         c.rbg_done = rbg_done_;
@@ -506,6 +513,7 @@ private:
     int64_t lbt_planned_ = 0, lbt_lent_ = 0, lbt_none_ = 0, lbt_pieces_ = 0, lbt_rows_ = 0;   /* tp8 loop R79 (lever LBT) */
     int64_t wst_n_ = 0, wst_bound_ = 0, wst_card_ = 0;   /* tp8 loop P65 (lever WST) */
     int64_t wst_held_ = 0, wst_held_hold_ = 0;           /* tp8 loop P76 (lever WSH) */
+    int64_t wsl_bound_ = 0;                               /* tp8 loop P80 (lever WSL) */
     int64_t rbg_whole_ = 0, rbg_long_ = 0, rbg_done_ = 0, rbg_back_ = 0;   /* tp8 loop P67 (lever RBG) */
     int64_t rbh_held_ = 0, rbh_lent_ = 0, rbh_home_ = 0, rbh_pins_ = 0, rbh_unpins_ = 0;   /* tp8 loop P77 (lever RBH) */
     int64_t long_hold_ms_ = 5000;           /* RADIANCE_PP_LONG_BG_HOLD_MS (long_hold_ms, tp8 loop P59b) */
