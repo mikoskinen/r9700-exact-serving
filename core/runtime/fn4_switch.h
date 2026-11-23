@@ -1152,6 +1152,9 @@ int  pp_long_bg();
  * device address of the step's mapped token ids (one i32 a row, in the batch's row order) and the window's ids `ctx`
  * (conv_width - 1). 1 when a plugin serves it, else 0. */
 int  ckpt_conv_src(int rank, const void** ids, int* ctx);
+/* tp8 loop H1: the serving architecture plugin's rad_ckpt_conv_src (null: it exports none), set at declare; once set,
+ * ckpt_conv_src asks it alone (the hook scan's first exporter could be another loaded architecture). */
+void set_ckpt_conv_arch(int (*fn)(int, const void**, int*));
 /* Lever SAL (ds41-pf2, stage_lone; 80 here, after sched_tail_inner): 1 = lever SA's stage_short arms the prefill stager only on a
  * step with no decode rows (a lone prefill's chunk at the span's shared level: a prompt shorter than the span's minimum, a long
  * prompt's first interval, a turn's tail), never beside decoding sequences; 0 = stage_short as built (any step it admits). The

@@ -1863,6 +1863,18 @@ int Engine::declare() {
                      (long long)drafter_short_);
         }
     }
+    /* tp8 loop H1 (lever TI's source): the CONV window's source at a row inside a step is the SERVING architecture's
+     * rad_ckpt_conv_src. fn4's hook scan took the first loaded object exporting rad_fn4_switch, so deepseek41.so loaded beside
+     * another serving plugin answered the engine's probe 'capable' and then gave no ids (the host llama with a CONV group under
+     * lever TI stopped at its first in-chunk snapshot); a serving plugin without the export now answers 0 (TI acts as 0). With
+     * deepseek41 serving: the same function as before. */
+    if (const Plugin* ap = rad_tools_registry().plugin(plugins_.arch_plugin); ap && ap->handle) {
+        dlerror();
+        void* f = dlsym(ap->handle, "rad_ckpt_conv_src");
+        int (*fn)(int, const void**, int*) = nullptr;
+        if (f && !dlerror()) std::memcpy(&fn, &f, sizeof f);
+        fn4::set_ckpt_conv_arch(fn);
+    }
     /* DRAFTER track round 11, lever DHD: RADIANCE_DRAFT_HEAD_CUT=1 -- a chain block drafter whose every row proposes
      * (block = depth, DSpark's convention) runs its head on the first D rows of each block only, D = the head depth in
      * force (Engine::issue_block_drafter); unset, nothing here changes. */
