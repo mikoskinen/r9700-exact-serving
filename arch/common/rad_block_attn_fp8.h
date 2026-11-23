@@ -59,6 +59,9 @@ struct AttnFP8 {
     /* The rotation pairs halves (NeoX, HF's rotate_half), as LLaMA derivatives ship. Stated
      * explicitly: GPT-J's adjacent pairs would pass every per-op check too. */
     const char* mode  = "neox";
+    /* attn_paged's causal `window` (0: none), set before declare; the caller hands a RAD_KV_WINDOW group of the same
+     * window as `group` (tp8 loop H1: llama_fp8's RADIANCE_LLAMA_TEST_SWA stand-in) */
+    int64_t     window = 0;
 
     rad_weight w_norm = 0;
     LinearFP8  qkv{}, o{};
@@ -143,7 +146,7 @@ inline int AttnFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, r
     op_attn = rw(b, decl_attn(b, g, "attn_paged",
                      RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok), RAD_INT("head_dim", g.head_dim),
                                 RAD_INT("gqa", g.gqa()), RAD_INT("causal", 1),
-                                RAD_INT("window", 0), RAD_INT("n_head", g.n_head),
+                                RAD_INT("window", window), RAD_INT("n_head", g.n_head),
                                 RAD_INT("block_size", RAD_KV_BLOCK),
                                 RAD_INT("max_seqs", g.max_seqs), RAD_INT("max_ctx", g.max_ctx),
                                 RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
