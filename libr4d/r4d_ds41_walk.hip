@@ -529,8 +529,10 @@ __device__ __forceinline__ uint32_t walk_pk_i8(uint32_t w, int k) {
 /* SBF 1: the row scales as bf16 (a rad-sidecar twin's i8*bf16[1x256] plane), widened exactly. AG 1 (lever W1P, DRAFTER round
  * 145): every block then runs walk_ag_tail, whose last block gathers the step's keys (`ag`; unread at AG 0) -- the bf16 form's
  * tail, the same slots and handshake: the gathered plane is the W8S step + ar_gather_4rank's byte for byte. */
+/* Lever WLT: amdgpu_waves_per_eu(7) keeps the pinned tile (codes, scale, A, the chain) in <= 216 VGPRs, no spill (without it the
+ * pins take 256 VGPRs + 14 spilled, occupancy 5). */
 template <int LE = 0, int SBF = 0, int AG = 0>
-__global__ __launch_bounds__(kWalkThreads) void dspark_walk_w8_kernel(
+__global__ __launch_bounds__(kWalkThreads) __attribute__((amdgpu_waves_per_eu(7))) void dspark_walk_w8_kernel(
     const float* __restrict__ logits, long lpitch, const int* __restrict__ anchor, long astride,
     const unsigned long long* __restrict__ prev, long ppitch, int world,
     const r4d_u16* __restrict__ pred, const int8_t* __restrict__ succ8, const void* __restrict__ sscale,
@@ -588,7 +590,14 @@ __global__ __launch_bounds__(kWalkThreads) void dspark_walk_w8_kernel(
             r4d_u32x4 qb[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) qb[j] = *(const r4d_u32x4*)(sr + 16 * j);
-            const float scv = SBF ? __uint_as_float((uint32_t)((const r4d_u16*)sscale)[row] << 16) : ((const float*)sscale)[row];
+            float scv = SBF ? __uint_as_float((uint32_t)((const r4d_u16*)sscale)[row] << 16) : ((const float*)sscale)[row];
+            /* Lever WLT (DRAFTER track 24.11.2026 round 159): the tile's eight code loads and its row scale complete TOGETHER -- one
+             * memory round trip a tile. Without the pins the compiler issues the codes two at a time between the WMMAs and the scale
+             * after the chain (four + one dependent round trips a tile: drafter/kit/r159/wrp.cpp, the S0 vs L1 arms). The pins move
+             * no value: the same codes, scale and WMMAs, the same bits (rule A; every bench arm's tokens identical). */
+#pragma unroll
+            for (int j = 0; j < 8; ++j) asm volatile("" : "+v"(qb[j]));
+            asm volatile("" : "+v"(scv));
             walk_v8f c = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
 #pragma unroll
             for (int j = 0; j < 16; ++j) {
