@@ -41,6 +41,7 @@
 #include <thread>
 #include <sstream>
 #include <algorithm>
+#include <array>
 
 using json = nlohmann::json;
 
@@ -1024,6 +1025,99 @@ TEST(a_left_out_copy_store_is_caught_by_the_kv_check) {
     const bool caught = pr.flog.find("NOT the owner's bytes") != std::string::npos;
     if (!caught) fprintf(stderr, "    follower:\n%s\n", tail(pr.flog, 30).c_str());
     CHECK(caught);
+}
+
+/* tp8 loop D85 (RADIANCE_PP_KV_CHECK_ROLL=K on the leader): each KV-copy check compares one K-th of every copied layer's held
+ * blocks, a cursor a layer walking [0, held top), the follower CRCing the range the frame names. Served at the wrap-around
+ * cuts W(1,3) / W(2,4) with the copy on, one lane and two (the lanes' drain path), K 3 and 2, a check every trunk step, three
+ * prompts of 60-300 tokens decoding 48 each: one process's tokens; every check equal; every range inside [0, top) and each
+ * layer's ranges consecutive (the next starts where the last ended, or at 0 after reaching top or when top fell below the
+ * cursor); full sweeps 0 .. top of a layer at one top; the follower's lines name the range; the leader says the switch. A
+ * follower that leaves its copy store out at one pass (RADIANCE_PP_TEST_KVCOPY_SKIP=2) is still caught. Unset, the frames keep
+ * today's form (the cases above). */
+TEST(d85_a_rolling_kv_check_compares_every_block_at_a_kth_of_the_cost) {
+    REQUIRE(world().ok);
+    const std::vector<std::vector<int32_t>> ps = { prompt_ids(851, 60), prompt_ids(852, 300), prompt_ids(853, 140) };
+    auto serve = [&](const char* cut, const std::vector<std::string>& extra, const std::vector<std::string>& env,
+                     std::string* llog, std::string* flog) {
+        std::vector<std::vector<int32_t>> out;
+        Serving sv;
+        if (!sv.start(cut, extra, env)) return out;
+        for (const auto& p : ps) out.push_back(complete(sv.port, p, 48));
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        if (*cut) CHECK_EQ(sv.fol.finish(30), 0);
+        if (llog) *llog = sv.lead.output();
+        if (flog) *flog = sv.fol.output();
+        return out;
+    };
+    const std::vector<std::string> six = { "--max-num-seqs", "6" };
+    const auto ref = serve("", six, {}, nullptr, nullptr);
+    REQUIRE_EQ(ref.size(), ps.size());
+    struct Arm { const char* cut; int lanes; int k; };
+    for (const Arm a : { Arm{ "1,3", 1, 3 }, Arm{ "2,4", 1, 2 }, Arm{ "1,3", 2, 3 } }) {
+        const std::string roll = std::string("RADIANCE_PP_KV_CHECK_ROLL=") + std::to_string(a.k);
+        std::vector<std::string> env = { "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1", roll };
+        if (a.lanes > 1) env = cat(kSplitEnv, env);
+        std::string llog, flog;
+        const auto got = serve(a.cut, a.lanes > 1 ? lane_shape(a.lanes) : six, env, &llog, &flog);
+        /* the follower's lines: "... layer L, blocks [a, b) of t (RADIANCE_PP_KV_CHECK_ROLL) (...): CRC-32C ... on both nodes" */
+        std::map<int, std::vector<std::array<long long, 3>>> by_layer;
+        long long eq = 0, bad_range = 0, not_next = 0, sweeps = 0;
+        std::istringstream in(flog);
+        for (std::string line; std::getline(in, line);) {
+            const size_t at = line.find(" layer ");
+            if (line.find("KV-copy check after trunk step") == std::string::npos || at == std::string::npos ||
+                line.find(", blocks [") == std::string::npos || line.find("on both nodes (") == std::string::npos)
+                continue;
+            ++eq;
+            int layer = -1;
+            long long b0 = -1, b1 = -1, top = -1;
+            if (std::sscanf(line.c_str() + at, " layer %d, blocks [%lld, %lld) of %lld", &layer, &b0, &b1, &top) != 4) continue;
+            if (b0 < 0 || b1 < b0 || b1 > top || (top > 0 && b0 >= top)) ++bad_range;
+            by_layer[layer].push_back({ b0, b1, top });
+        }
+        for (const auto& kv : by_layer) {
+            const auto& r = kv.second;
+            long long from = -1;   /* index of the current sweep's first range (first 0), or -1 */
+            for (size_t i = 0; i < r.size(); ++i) {
+                if (i > 0) {
+                    const auto& p = r[i - 1];
+                    const long long expect = p[1] >= p[2] || p[1] >= r[i][2] ? 0 : p[1];
+                    if (r[i][0] != expect) ++not_next;
+                }
+                if (r[i][0] == 0) from = (long long)i;
+                if (from >= 0 && r[i][1] == r[i][2] && r[i][2] > 0) {
+                    bool one_top = true;
+                    for (size_t j = (size_t)from; j <= i; ++j) one_top = one_top && r[j][2] == r[i][2];
+                    if (one_top && (long long)i > from) ++sweeps;   /* a sweep of more than one range: each a part of the pool */
+                    from = -1;
+                }
+            }
+        }
+        fprintf(stderr, "    W(%s) %d lane(s), ROLL %d: tokens %s; checks equal %lld over %zu layer(s), ranges outside [0, top) %lld, "
+                        "not consecutive %lld, full sweeps at one top %lld\n", a.cut, a.lanes, a.k, got == ref ? "identical" : "DIFFERENT",
+                eq, by_layer.size(), bad_range, not_next, sweeps);
+        CHECK(got == ref);
+        CHECK(eq >= 20);
+        CHECK(!by_layer.empty());
+        CHECK_EQ(bad_range, 0);
+        CHECK_EQ(not_next, 0);
+        CHECK(sweeps >= 2);
+        CHECK(flog.find("NOT the owner's bytes") == std::string::npos);
+        CHECK(llog.find(roll + " (tp8 loop D85)") != std::string::npos);
+        CHECK(flog.find("(RADIANCE_PP_KV_CHECK_ROLL)") != std::string::npos);
+    }
+    /* the check's own test under the switch */
+    tiny::TempDir d("pp_d85");
+    const std::vector<std::string> env = { "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" };
+    const PipeRun pr = record_pipeline(d / "bad", "1,3", cat(env, { "RADIANCE_PP_TEST_KVCOPY_SKIP=2" }), {}, {},
+                                       cat(env, { "RADIANCE_PP_KV_CHECK_ROLL=3" }));
+    CHECK_EQ(pr.leader, 0);
+    const bool caught = pr.flog.find("NOT the owner's bytes") != std::string::npos;
+    if (!caught) fprintf(stderr, "    follower:\n%s\n", tail(pr.flog, 30).c_str());
+    CHECK(caught);
+    CHECK(pr.flog.find("(RADIANCE_PP_KV_CHECK_ROLL)") != std::string::npos);
 }
 
 /* A prefix hit across the cut: the second request reuses the first one's cached blocks (the attention-cached
