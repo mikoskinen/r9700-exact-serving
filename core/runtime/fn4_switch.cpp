@@ -478,14 +478,18 @@ int env_pp_long_bg() {
     return env;
 }
 
-/* tp8 loop P65 (lever WST): RADIANCE_PP_WAIT_STEAL=D at start, D 0 .. 8 (anything else, or unset, is 0). */
+/* tp8 loop P65 (lever WST): RADIANCE_PP_WAIT_STEAL=D at start, D 0 .. 8, or D + 256 = 257 .. 264 (tp8 loop P76, lever WSH: also requests
+ * their lane's --prefill-interleave hold keeps out); anything else, or unset, is 0. */
 int env_pp_wait_steal() {
     static const int env = [] {
         const char* e = std::getenv("RADIANCE_PP_WAIT_STEAL");
         if (!e || !*e) return 0;
         if (e[1] == 0 && e[0] >= '0' && e[0] <= '8') return e[0] - '0';
+        char* end = nullptr;
+        const long v = std::strtol(e, &end, 10);
+        if (end && !*end && v >= 257 && v <= 264) return (int)v;
         std::fprintf(stderr, "radiance: RADIANCE_PP_WAIT_STEAL=%s is not 0 .. 8 (the decode lanes' live-count bound for taking a waiting "
-                             "request): 0 (tp8 loop P65)\n", e);
+                             "request) or 257 .. 264 (the bound + 256: also out of a lane's prefill hold, tp8 loop P76): 0 (tp8 loop P65)\n", e);
         return 0;
     }();
     return env;
@@ -2095,10 +2099,11 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kPpWaitSteal) {       /* tp8 loop P65: the leader's scheduler, read at every plan of a decode lane */
-        if (v < 0 || v > 8) {
-            if (err) *err = "pp_wait_steal takes 0 (a waiting request is admitted only by the lane it was routed to, as before) or D = 1 .. 8 "
+        if (v < 0 || (v > 8 && v < 257) || v > 264) {
+            if (err) *err = "pp_wait_steal takes 0 (a waiting request is admitted only by the lane it was routed to, as before), D = 1 .. 8 "
                             "(a decode lane's plan also takes fresh waiting requests from the other decode lanes while it has a free card "
-                            "and the lanes' live counts stay within D; lever WST, tp8 loop P65)";
+                            "and the lanes' live counts stay within D; lever WST, tp8 loop P65) or D + 256 = 257 .. 264 (and requests "
+                            "their lane's --prefill-interleave hold keeps out, while the taking lane holds none; lever WSH, tp8 loop P76)";
             return false;
         }
         return true;

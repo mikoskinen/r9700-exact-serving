@@ -216,6 +216,11 @@ struct SchedReq {
         int64_t adm_home_us = 0, adm_any_us = 0;
         int32_t adm_plans = 0;
         int16_t adm_any_lane = -1, bg_idle_arr = -1, wst_from = -1;
+        /* tp8 loop P76 (lever WSH, fn4 pp_wait_steal D + 256): the plans of its lane's --prefill-interleave hold it waited through
+         * before lever WST took it from that lane (0: taken fresh, or never taken); adm_asked = an admission walk asked for it once
+         * (admit_one: a lookup, a reservation or a refusal) -- such a request is never fresh again */
+        int16_t wst_held = 0;
+        bool    adm_asked = false;
         /* tp8 loop P67: its chunks beside decode rows kept home (never lent to a BG lane) for a snapshot restore / a cone replay */
         int16_t kept_restore = 0, kept_cr = 0;
         /* tp8 loop P67 (lever RBG, fn4 pp_bg_restore 1): its chunks lent to a BG lane WITH the snapshot restore (M8 whole / LBG first piece) */

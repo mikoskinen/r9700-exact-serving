@@ -719,7 +719,15 @@
  *                   planned, so it waits one lane cycle (c16 / c32 p50 44 / 52 ms) while the other decode lane plans p50 ~20 ms
  *                   earlier at c16. A request's tokens do not depend on its lane (batch invariance across lanes): rule A. 0 =
  *                   today. Read at every plan of a decode lane; the leader's (not a follower switch, not handed over). Unset: the
- *                   start's RADIANCE_PP_WAIT_STEAL (0 .. 8).
+ *                   start's RADIANCE_PP_WAIT_STEAL (0 .. 8, 257 .. 264).
+ *                   + 256 (tp8 loop P76, lever WSH): ALSO a waiting request that its own lane's plans have only HELD under
+ *                   --prefill-interleave (every one of them a hold: no admission walk asked for it, nothing looked up or reserved) while
+ *                   that lane's hold goes on, when the taking lane holds none -- the same free-card and D rule. Why (FINDINGS PREFILL
+ *                   NOTE 19:xx 23.11., lq292 read-only): the hold (after a MIXED chunk of a continuing prompt, N steps admit nothing)
+ *                   kept 1-7 newcomers a c16 follow-up-turn arm out for 241-873 ms mean (17-38 % of the arm's wait at the scheduler)
+ *                   and 204 of loadid32's 470 short newcomers for 2,151 ms; WST's fresh rule never takes them (their lane planned).
+ *                   The held lane keeps its decode-only steps; the request rides the taking lane's plan (M8 lends a newcomer whole to an
+ *                   idle BG lane as before). Rule A as WST. D + 256 with D 1 .. 8; 256 alone is not taken.
  *   pp_long_bg      scheduler, the two-node LEADER (tp8 loop P59b, lever LBG; 120 here, after sched_pub_inc): N = 1 .. 8 -- a LONG
  *                   prompt under load: a chunk a decode lane plans beside its decode rows (a MIXED step) whose prompt continues past
  *                   it leaves the step, and its rows from there go as the chunks an idle engine plans with no span (lane_alone_chunk

@@ -157,6 +157,13 @@ int LaneSet::wait_scan_locked(int lane, int d) {
         }
     }
     if (d <= 0) return 0;
+    /* tp8 loop P76 (lever WSH): d = D + 256 also takes requests their lane's --prefill-interleave hold keeps out; the bound is D */
+    const bool wsh = (d & 256) != 0;
+    d &= 255;
+    if (d <= 0) return 0;
+    /* a lane in a --prefill-interleave hold: its next plan admits nothing (Scheduler::step: interleave_left_ > 0 while decoding) */
+    auto holding = [](const Scheduler& s) { return s.il_now_ != 0 && s.interleave_left_ > 0; };
+    const bool me_holds = holding(me);
     /* the cards this lane can still give: its free cards less its own waiting requests that hold none */
     int64_t free = (int64_t)me.free_cards_.size();
     for (int32_t slot : me.waiting_)
@@ -164,27 +171,41 @@ int LaneSet::wait_scan_locked(int lane, int d) {
     auto live = [](const Scheduler& s) { return (int64_t)(s.running_.size() + s.waiting_.size()); };
     int moved = 0;
     std::vector<int32_t> cand;
+    std::vector<char> cand_held;
     for (int l = 0; l < nd; ++l) {
         if (l == lane) continue;
         Scheduler& A = *lanes_[(size_t)l];
         cand.clear();
+        cand_held.clear();
+        const bool a_holds = wsh && holding(A);
         for (int32_t slot : A.waiting_) {
             const SchedReq* q = at(A, slot);
             if (!q || !q->req) continue;
             const Request& r = *q->req;
+            /* tp8 loop P76 (lever WSH): HELD-ONLY -- every plan of its lane since its arrival held under --prefill-interleave (no walk:
+             * nothing looked up, reserved or asked for it -- adm_asked false), that lane still holding, never taken by WST before */
+            const bool held_only = a_holds && q->lst.adm_plans > 0 && !q->lst.adm_asked && q->lst.wst_from < 0 &&
+                                   (int32_t)q->lst.adm_why[Scheduler::kAwHold] >= q->lst.adm_plans;
             /* FRESH: no plan of its lane since its arrival (nothing looked up, reserved, held or asked for it), never admitted, a
              * plain prompt (no embedding, media or scored rows), no card, nothing of it anywhere else */
-            if (q->admitted_us || q->lst.adm_plans > 0 || r.state != ReqState::Waiting || r.n_computed != 0 || r.embed || r.media ||
-                r.token_scores || q->card >= 0 || q->ckpt_src >= 0 || unmovable_locked(A, *q) >= 0)
+            if (q->admitted_us || (q->lst.adm_plans > 0 && !held_only) || r.state != ReqState::Waiting || r.n_computed != 0 || r.embed ||
+                r.media || r.token_scores || q->card >= 0 || q->ckpt_src >= 0 || unmovable_locked(A, *q) >= 0)
                 continue;
+            if (held_only && me_holds) { ++wst_held_hold_; continue; }   /* this lane would hold it too */
             cand.push_back(slot);
+            cand_held.push_back(held_only ? 1 : 0);
         }
-        for (int32_t slot : cand) {
+        for (size_t ci = 0; ci < cand.size(); ++ci) {
+            const int32_t slot = cand[ci];
             if (free <= 0) { ++wst_card_; continue; }
             if (live(me) + 1 - (live(A) - 1) > (int64_t)d) { ++wst_bound_; continue; }
             SchedReq* q = at(A, slot);
             const uint64_t id = q->req->id;
             q->lst.wst_from = (int16_t)l;
+            if (cand_held[ci]) {   /* tp8 loop P76: the hold plans it waited through on lane l */
+                q->lst.wst_held = (int16_t)std::min<int32_t>(q->lst.adm_plans, INT16_MAX);
+                ++wst_held_;
+            }
             move_locked(A, slot, me);
             /* in this lane's queue order from here (its arrival counter), and this plan is the first of its lane it waits through */
             if (auto it = me.by_id_.find(id); it != me.by_id_.end()) {
@@ -1723,7 +1744,9 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
                   (double)(s.lst.adm_home_us - s.arrived_us) / 1000.0, (int)s.lst.adm_plans,
                   s.lst.adm_any_us > 0 ? (double)(s.lst.adm_any_us - s.arrived_us) / 1000.0 : -1.0, (int)s.lst.adm_any_lane,
                   (int)s.lst.bg_idle_arr,
-                  s.lst.wst_from >= 0 ? fmt("; taken from lane %d's queue (lever WST, fn4 pp_wait_steal)", (int)s.lst.wst_from).c_str() : "",
+                  s.lst.wst_from >= 0 ? fmt("; taken from lane %d's queue (lever WST, fn4 pp_wait_steal)%s", (int)s.lst.wst_from,
+                                            s.lst.wst_held > 0 ? fmt(" out of that lane's prefill hold after %d plan(s) (lever WSH, + 256, tp8 "
+                                                                     "loop P76)", (int)s.lst.wst_held).c_str() : "").c_str() : "",
                   p68.c_str())
             : std::string();
     /* tp8 loop P67: its MIXED chunks beside decode rows that stayed home for a prefix restore / a cone replay (no BG lane takes one) */

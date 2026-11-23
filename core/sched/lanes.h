@@ -377,7 +377,12 @@ public:
      * at the scheduler split by the lanes line); then lever WST (fn4 pp_wait_steal D > 0): fresh waiting requests of the other decode
      * lanes that no plan has seen yet move to `lane`'s queue, oldest first, while `lane` has a free card for each beyond its own
      * waiting requests and the two lanes' live counts (running + waiting) differ by at most D after the move -- this plan admits
-     * them (rule A: a request's tokens do not depend on its lane). Returns the requests moved. Nothing on a BG lane, while merged. */
+     * them (rule A: a request's tokens do not depend on its lane). Returns the requests moved. Nothing on a BG lane, while merged.
+     * tp8 loop P76 (lever WSH, d = D + 256): ALSO a waiting request every plan of its lane so far HELD under --prefill-interleave
+     * (Scheduler::kAwHold each, no admission walk asked for it: nothing looked up, reserved or refused -- fresh in substance) while
+     * that lane's hold goes on, when `lane` is not in a hold of its own -- the same bound and free-card rule; the hold keeps its
+     * lane's decode rows from MIXED chunks, and the request's rows ride `lane`'s plan instead (M8 lends a newcomer whole to an idle
+     * BG lane as before). D + 256 with D 1 .. 8; the bound is D. */
     int  wait_scan_locked(int lane, int d);
     void set_long_hold_ms(int64_t ms) { long_hold_ms_ = ms >= 0 && ms <= 60000 ? ms : 5000; }
 
@@ -397,6 +402,9 @@ public:
         /* tp8 loop P65 (lever WST, fn4 pp_wait_steal D): waiting requests a decode lane's plan took from another decode lane's queue,
          * and the takes refused for the lanes' live-count bound / for want of a free card (a fresh request another lane held) */
         int64_t wst = 0, wst_bound = 0, wst_card = 0;
+        /* tp8 loop P76 (lever WSH, + 256): of `wst`, the requests taken out of their lane's prefill hold; held-only requests not taken
+         * because the taking lane was in a hold of its own */
+        int64_t wst_held = 0, wst_held_hold = 0;
         /* tp8 loop P67 (lever RBG): restores lent whole / as LBG's first piece, their pieces committed, taken back by a failed build */
         int64_t rbg_whole = 0, rbg_long = 0, rbg_done = 0, rbg_back = 0;
     };
@@ -437,6 +445,8 @@ public:
         c.wst = wst_n_;
         c.wst_bound = wst_bound_;
         c.wst_card = wst_card_;
+        c.wst_held = wst_held_;
+        c.wst_held_hold = wst_held_hold_;
         c.rbg_whole = rbg_whole_;
         c.rbg_long = rbg_long_;
         c.rbg_done = rbg_done_;
@@ -466,6 +476,7 @@ private:
     int64_t cold_bg_n_ = 0, cold_bg_rows_ = 0;   /* tp8 loop P58 (lever CDP) */
     int64_t long_bg_n_ = 0, long_bg_rows_ = 0, long_held_ = 0, long_home_ = 0;   /* tp8 loop P59b (lever LBG) */
     int64_t wst_n_ = 0, wst_bound_ = 0, wst_card_ = 0;   /* tp8 loop P65 (lever WST) */
+    int64_t wst_held_ = 0, wst_held_hold_ = 0;           /* tp8 loop P76 (lever WSH) */
     int64_t rbg_whole_ = 0, rbg_long_ = 0, rbg_done_ = 0, rbg_back_ = 0;   /* tp8 loop P67 (lever RBG) */
     int64_t long_hold_ms_ = 5000;           /* RADIANCE_PP_LONG_BG_HOLD_MS (long_hold_ms, tp8 loop P59b) */
     bool    span_on_ = true;                /* RADIANCE_PP_SPAN (span_on) */

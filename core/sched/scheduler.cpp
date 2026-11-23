@@ -2835,6 +2835,7 @@ void Scheduler::adm_note(SchedReq& s, int why) {
 
 int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t whole_max) {
     Request& r = *s.req;
+    s.lst.adm_asked = true;   /* tp8 loop P76: asked once -> lever WSH never takes it as held-only */
 
     /* A REQUEST THAT WAS PREEMPTED WAITS FOR ROOM FOR THE WHOLE RECOMPUTE, plus one block of
      * headroom for every sequence already running. Admitting it on a shortfall is what turns
