@@ -478,7 +478,7 @@ __global__ void r4d_ar_gather_twoshot_kernel(
   }
 }
 
-// ---- lever DAR b: moe_gather_all_reduce's two-shot form on the FP8 wire (the gather in front of r4d_ar_twoshot_fp8_body's
+#ifndef R4D_AR_TWOSHOT_EMU_KERNELS  // ---- lever DAR b: moe_gather_all_reduce's two-shot form on the FP8 wire (the gather in front of r4d_ar_twoshot_fp8_body's
 // reduce and assemble): phase 1 gathers every word of the block's range once, as the exact form does; a word of my own
 // shard stays bf16 in y4 (the reduce codes it like every contribution), a peer's word goes coded into that owner's
 // region A. Then the fp8 body's reduce, phase-2 push and assemble. = moe_gather + the fp8-wire all-reduce, byte for byte
@@ -1007,3 +1007,4 @@ void r4d_ar_gather_twoshot_4rank_fp8(long peer_scratch0, long peer_scratch1, lon
       shd, (int)(n / 8), (int)slot_stride16, (int)rank, (int)drain, (int)acq, (int)pub, G,
       (long long*)gate, (unsigned int*)gate_ctr);
 }
+#endif  // R4D_AR_TWOSHOT_EMU_KERNELS: tests/r4d_emu ds41ar2s takes the exact kernels above, not the fp8 gather or the host side

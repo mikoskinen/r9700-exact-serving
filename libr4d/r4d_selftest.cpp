@@ -32019,6 +32019,12 @@ struct ArPattern {
     int reps = 0;                      /* ds41-int13 ar_xpush_perf: > 0 -- after a size's checked launch, 3 warm-ups and `reps`
                                           launches back to back (in place), their wall time a launch -> us */
     std::vector<double> us;            /* per size, when reps > 0 */
+    /* tp8 loop D84 (ar_tsmin_perf): >= 0 -- the launch's `ts_min` parameter (r4d_rad_ar_oneshot_4rank_exact reads it as the
+     * tuned point: 0 keeps the one-shot, a value <= the message's elements takes the exact two-shot); with reps > 0 and
+     * iso_bar set, also `reps` launches each ALONE (the ranks meet at iso_bar, launch, sync), their median -> us_iso */
+    int64_t ts_min = -1;
+    StBarrier* iso_bar = nullptr;
+    std::vector<double> us_iso;
     /* Set when the ranks share a card (st_one_card): the ranks meet here before their first
      * launch, since an allocation may wait for the card, and the card for a launch spinning on a
      * rank that has not launched yet. */
@@ -32125,6 +32131,7 @@ static void ar_pattern_worker(ArPattern* t) {
         if (k < t->pieces.size() && t->pieces[k] > 0) lp.push_back(PI("pieces", t->pieces[k]));
         if (t->coded >= 0) lp.push_back(PI("coded", t->coded));
         if (t->form >= 0) lp.push_back(PI("form", t->form));
+        if (t->ts_min >= 0) lp.push_back(PI("ts_min", t->ts_min));   /* tp8 loop D84 */
         a.p = lp.data(); a.n_p = (int)lp.size();
         a.instance = t->inst;
         a.rank = t->rank;
@@ -32146,6 +32153,18 @@ static void ar_pattern_worker(ArPattern* t) {
             for (int w = 0; w < t->reps; ++w) t->row->launch(&a, st);
             st_stream_sync(st);
             t->us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - c0).count() / t->reps);
+            if (t->iso_bar) {   /* tp8 loop D84: each launch alone, every rank starting at the barrier */
+                std::vector<double> v;
+                for (int w = 0; w < t->reps; ++w) {
+                    t->iso_bar->wait();
+                    const auto c1 = std::chrono::steady_clock::now();
+                    t->row->launch(&a, st);
+                    st_stream_sync(st);
+                    v.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - c1).count());
+                }
+                std::sort(v.begin(), v.end());
+                t->us_iso.push_back(v[v.size() / 2]);
+            }
         }
     }
     if (in) st_free(in);
@@ -32293,6 +32312,75 @@ static void ar_xpush_perf(const Plugin& pl, const std::vector<int>& devs) {
                         us[0] > 0 ? 100.0 * (us[1] / us[0] - 1.0) : 0.0, kReps);
     }
     sw("ar_xpush", 0);
+}
+
+/* tp8 loop D84: --case ar_tsmin_perf (INFO) -- the decode row ar_oneshot_4rank_exact (deepseek41's trunk all-reduce at decode
+ * heights) at rows x 5120 bf16 (R4D_SELFTEST_TSMIN_ROWS, default 4,6,7,8,12,16,20,24,28,32,40,48,56,64) in its two forms, which
+ * give the same bytes (the same fp32 ascending-rank fold a word): ts_min 0 = the ONE-SHOT (one handshake, 3x the message out a
+ * rank) and ts_min 16384 = the exact TWO-SHOT (two handshakes, 1.5x out) -- served today: one-shot below ts_min 32768 elements
+ * (6.4 rows), two-shot above, a default tuned on another model (r4d_rows.cpp kArTsMin). Each form's first launch == the fold on
+ * every rank (an ok line), then 3 warm-ups, 40 launches back to back and 40 launches each ALONE (the ranks meet at a barrier,
+ * launch, sync; the median); "info AR4TS" lines give the slowest rank's us a launch both ways. A row where the one-shot is
+ * shorter is a ts_min pin (RADIANCE_TUNE=all_reduce:ts_min=N;moe_gather_all_reduce:ts_min=N at start, N in 0 / 65536 / 131072 /
+ * 262144): exact, no code. */
+static void ar_tsmin_perf(const Plugin& pl, const std::vector<int>& devs) {
+    const char* name = "ar_oneshot_4rank_exact";
+    const RadKernelInfo* row = find(pl, name);
+    if (!row) { ok("ar_tsmin_perf", false, "row ar_oneshot_4rank_exact absent"); return; }
+    if ((int)devs.size() < 4) { skip("ar_tsmin_perf", "needs 4 gfx1201 cards"); return; }
+    if (!ar_peer_path_ok(devs, 4)) { skip("ar_tsmin_perf", "no peer path between the cards (device.p2p)"); return; }
+    std::vector<int64_t> rows = { 4, 6, 7, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64 };
+    if (const char* e = std::getenv("R4D_SELFTEST_TSMIN_ROWS")) {
+        rows.clear();
+        for (const char* q = e; *q;) {
+            char* end = nullptr;
+            const long long v = std::strtoll(q, &end, 10);
+            if (end == q || v < 4 || v > 96) { ok("ar_tsmin_perf: R4D_SELFTEST_TSMIN_ROWS is rows 4..96, comma separated", false, e); return; }
+            rows.push_back(v);
+            q = *end == ',' ? end + 1 : end;
+            if (*end && *end != ',') { ok("ar_tsmin_perf: R4D_SELFTEST_TSMIN_ROWS is rows 4..96, comma separated", false, e); return; }
+        }
+    }
+    constexpr int kReps = 40;
+    const int64_t tsm[2] = { 0, 16384 };
+    const char* fname[2] = { "one-shot", "two-shot" };
+    for (int64_t r : rows) {
+        const int64_t n = r * 5120;
+        double us[2] = { 0.0, 0.0 }, ui[2] = { 0.0, 0.0 };
+        bool fine = true;
+        for (int f = 0; f < 2 && fine; ++f) {
+            StBarrier bar(4);
+            std::vector<ArPattern> t(4);
+            for (ArPattern& x : t) {
+                x.row = row; x.dtype = "bf16"; x.sizes = { n }; x.out_of_place = -1; x.reps = kReps; x.ts_min = tsm[f]; x.iso_bar = &bar;
+            }
+            ar_pattern_run(t, devs);
+            int64_t bad = 0;
+            for (int64_t i = 0; i < n; ++i) {
+                float acc = 0.0f;
+                for (int k = 0; k < 4; ++k) acc += h_bf16(h_to_bf16(ar_rough_value(k, i)));
+                const float want = h_bf16(h_to_bf16(acc));
+                for (int k = 0; k < 4; ++k)
+                    if (t[(size_t)k].out.empty() || t[(size_t)k].out[0][(size_t)i] != want) ++bad;
+            }
+            std::string rcs;
+            for (const ArPattern& x : t) {
+                rcs += std::to_string(x.rc_init) + "/" + std::to_string(x.rc_launch) + " ";
+                if (x.rc_init != RAD_OK || x.rc_launch != RAD_OK || x.us.empty() || x.us_iso.empty()) fine = false;
+                else { us[f] = std::max(us[f], x.us[0]); ui[f] = std::max(ui[f], x.us_iso[0]); }
+            }
+            ok(fmt("ar_tsmin_perf %lld x 5120 bf16, %s (ts_min %lld): the first launch == the fp32 ascending-rank fold on every rank, "
+                   "bit for bit", (long long)r, fname[f], (long long)tsm[f]).c_str(), fine && bad == 0,
+               std::to_string(bad) + " elements wrong, init/launch rc " + rcs);
+            if (row->fini) for (ArPattern& x : t) if (x.inst) row->fini(x.inst);
+            if (bad) fine = false;
+        }
+        if (fine)
+            std::printf("  info  AR4TS rows %lld x 5120 bf16 (%.2f MB, %lld elements; served today: %s): one-shot %.1f us back to back / "
+                        "%.1f alone, two-shot %.1f / %.1f; one-shot vs two-shot %+.1f %% / %+.1f %%, the slowest rank, %d launches each way\n",
+                        (long long)r, (double)n * 2 / 1e6, (long long)n, n >= 32768 ? "two-shot" : "one-shot", us[0], ui[0], us[1], ui[1],
+                        us[1] > 0 ? 100.0 * (us[0] / us[1] - 1.0) : 0.0, ui[1] > 0 ? 100.0 * (ui[0] / ui[1] - 1.0) : 0.0, kReps);
+    }
 }
 
 /* tp8 loop P20: --case sp_rows_exact -- reduce_scatter_rows raw 1 (row sp_rs_rows_4rank_ti8) then all_gather_rows raw 1
@@ -34818,6 +34906,10 @@ struct MgAr {
     std::vector<float> ewf;
     std::vector<int32_t> sorted;
     std::vector<std::vector<uint16_t>> y_out;  /* one a launch */
+    /* tp8 loop D84: > 0 (R4D_SELFTEST_MGAR_REPS, DeepSeek's n 5120 shapes) -- after each launch's checked copy, 3 warm-ups and
+     * `reps` launches back to back at the same ts_min, their wall time a launch -> us (one a launch of `ts`) */
+    int reps = 0;
+    std::vector<double> us;
 };
 
 static void mgar_worker(MgAr* t) {
@@ -34872,6 +34964,14 @@ static void mgar_worker(MgAr* t) {
             if (rc != RAD_OK && rc != RAD_LINK_ENDED) { t->rc_launch = rc; break; }
             t->y_out.emplace_back((size_t)(t->M * t->n));
             st_memcpy(t->y_out.back().data(), y, yb, hipMemcpyDeviceToHost);
+            if (t->reps > 0) {   /* tp8 loop D84 (the checked launch above is untouched) */
+                for (int w = 0; w < 3; ++w) t->row->launch(&a, nullptr);
+                st_stream_sync(nullptr);
+                const auto c0 = std::chrono::steady_clock::now();
+                for (int w = 0; w < t->reps; ++w) t->row->launch(&a, nullptr);
+                st_stream_sync(nullptr);
+                t->us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - c0).count() / t->reps);
+            }
         }
     }
     for (void* p : { y, ye, ew, so, sh, sg, scr }) if (p) st_free(p);
@@ -34893,6 +34993,9 @@ static void moe_gather_ar_case(const Plugin& pl, const std::vector<int>& devs, c
     shapes.push_back({ 300, 512, 8, 64, false, "none", true });
     const std::string nm(name);
     int64_t n_twoshot = 0, n_oneshot = 0;
+    /* tp8 loop D84: R4D_SELFTEST_MGAR_REPS=N times DeepSeek's shapes (n 5120) at each launch's ts_min (INFO 'MGAR4TS' lines) */
+    int mg_reps = 0;
+    if (const char* e = std::getenv("R4D_SELFTEST_MGAR_REPS")) mg_reps = std::max(0, std::min(1000, std::atoi(e)));
     for (const Shape& s : shapes) {
         const int64_t M = s.M, n = s.n, k = s.top_k, T = M * k, E = s.n_expert, El = E / 4;
         const bool sig = s.act && !std::strcmp(s.act, "sigmoid");
@@ -34930,6 +35033,7 @@ static void moe_gather_ar_case(const Plugin& pl, const std::vector<int>& devs, c
             x.row = row; x.rank = r; x.dev = devs[(size_t)r];
             x.M = M; x.n = n; x.top_k = k; x.f32w = s.f32w; x.act = s.act; x.use_scratch = s.scratch;
             x.ts = { -1, 0, -1 };
+            x.reps = n == 5120 ? mg_reps : 0;   /* tp8 loop D84 */
             x.sorted.assign((size_t)T, -1);
             int64_t pos = 0;
             for (int32_t e = (int32_t)(r * El); e < (int32_t)((r + 1) * El); ++e)
@@ -34962,6 +35066,19 @@ static void moe_gather_ar_case(const Plugin& pl, const std::vector<int>& devs, c
         if (!up) { ok((nm + at + " init (peer rendezvous)").c_str(), false, "init/launch rc " + rcs); return; }
         if (row->fini) for (MgAr& x : t) if (x.inst) row->fini(x.inst);
         if (!ran) { ok((nm + at + " launch").c_str(), false, "init/launch rc " + rcs); continue; }
+        if (mg_reps > 0 && n == 5120) {   /* tp8 loop D84: the slowest rank's us a launch at each ts_min */
+            double u[3] = { 0.0, 0.0, 0.0 };
+            bool all = true;
+            for (const MgAr& x : t) {
+                if (x.us.size() != 3) { all = false; break; }
+                for (int q = 0; q < 3; ++q) u[q] = std::max(u[q], x.us[(size_t)q]);
+            }
+            if (all)
+                std::printf("  info  MGAR4TS M=%lld x 5120 bf16 top_k %lld: the default ts_min (%s) %.1f / %.1f us, ts_min 0 (the one-shot) %.1f us "
+                            "a launch (%+.1f %% vs the default's mean), the slowest rank, %d launches back to back\n", (long long)M,
+                            (long long)k, M * n >= 32768 ? "two-shot" : "one-shot", u[0], u[2], u[1],
+                            (u[0] + u[2]) > 0 ? 100.0 * (2.0 * u[1] / (u[0] + u[2]) - 1.0) : 0.0, mg_reps);
+        }
 
         /* The oracle: each rank's partial in slot order, then the ascending-rank fold. */
         std::vector<std::vector<uint16_t>> part(4, std::vector<uint16_t>((size_t)(M * n)));
@@ -39290,6 +39407,11 @@ static void device_phase(const Plugin& pl) {
     if (sel("ar_xpush_perf")) {
         if (!g_case) std::printf("\ncross-rank, XPUSH timed (ar_xpush 0 / 1)\n");
         ar_xpush_perf(pl, devs);
+    }
+    /* tp8 loop D84: --case ar_tsmin_perf -- the decode row's one-shot and two-shot timed at decode heights (INFO) */
+    if (sel("ar_tsmin_perf")) {
+        if (!g_case) std::printf("\ncross-rank, the decode all-reduce's one-shot vs two-shot timed (ts_min 0 / 16384)\n");
+        ar_tsmin_perf(pl, devs);
     }
     /* tp8 loop P20 rounds 3 + 4: --case stage_shard -- the row-sharded send / receive (split 3) over one pinned host ring */
     if (sel("stage_shard")) {
