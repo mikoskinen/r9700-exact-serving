@@ -2566,6 +2566,63 @@ TEST(the_confidence_gate_cuts_a_block_heads_chain_and_keeps_the_plain_text) {
     CHECK(has(s.output(), "hashed confidence logits"));
 }
 
+/* Lever VLH3 (DRAFTER round 128): under lever DHD's head cut (RADIANCE_DRAFT_HEAD_CUT=1, fn4 draft_head_cut 1, the adaptive
+ * window choosing D), a cycle that runs VLV form 2's budget keeps the whole block (the budget chooses among all its
+ * positions); a gate cycle is cut as before. The greedy text stays the plain run's either way. */
+TEST(a_budget_cycle_keeps_the_whole_block_under_the_head_cut) {
+    REQUIRE(world().ok);
+    std::vector<std::vector<int32_t>> prompts;
+    for (uint64_t i = 0; i < 4; ++i) prompts.push_back(prompt_ids(311 + i, 80 + 19 * i));
+    std::vector<std::vector<int32_t>> plain;
+    {
+        Server s;
+        REQUIRE(s.start(world().g31_df2, { "--num-speculative-tokens", "0", "--no-prefix-cache" }));
+        for (const auto& p : prompts) plain.push_back(tokens_of(post(s.port, "/completion", completion(p, 40))));
+        CHECK_EQ(s.stop(), 0);
+    }
+    Server s;
+    REQUIRE(s.start(world().g31_df2, { "--num-speculative-tokens", "7", "--no-prefix-cache", "--max-num-seqs", "4" },
+                    { "RADIANCE_DEBUG_DRAFT_CONF=1", "RADIANCE_FN4_DSPARK_CONF=1", "RADIANCE_DRAFT_HEAD_CUT=1" }));
+    int st = 0;
+    (void)post(s.port, "/admin/fn4", json{ { "draft_adaptive", 1 }, { "draft_head_cut", 1 } }, &st);
+    CHECK_EQ(st, 200);
+    auto four = [&](const char* what) {
+        Call calls[4];
+        for (int i = 0; i < 4; ++i)
+            REQUIRE(calls[i].send(s.port, "POST", "/completion", completion(prompts[(size_t)i], 40).dump()));
+        for (int i = 0; i < 4; ++i) {
+            std::string body;
+            CHECK_EQ(calls[i].read(&body), 200);
+            const std::vector<int32_t> t = tokens_of(json::parse(body, nullptr, false));
+            if (t != plain[(size_t)i])
+                fprintf(stderr, "    %s, prompt %d\n    plain %s\n    got   %s\n", what, i, show(plain[(size_t)i]).c_str(),
+                        show(t).c_str());
+            CHECK(t == plain[(size_t)i]);
+        }
+    };
+    four("gate 1 under the head cut, four in flight");
+    (void)post(s.port, "/admin/fn4", json{ { "dspark_conf", 330 } }, &st);
+    CHECK_EQ(st, 200);
+    four("budget 3.0 under the head cut, four in flight");
+    (void)post(s.port, "/admin/fn4", json{ { "dspark_conf", 2330 } }, &st);   /* VLH: the budget from 2 decoded sequences */
+    CHECK_EQ(st, 200);
+    four("load split 2330 under the head cut, four in flight");
+    CHECK_EQ(s.stop(), 0);
+    const std::string out = s.output();
+    const size_t at = out.rfind("lever DHD: ");
+    if (!has(out, "lever DHD (RADIANCE_DRAFT_HEAD_CUT)") || at == std::string::npos) {
+        fprintf(stderr, "    the test drafter takes no head cut here (no DHD line): only the plain text is checked\n");
+        return;
+    }
+    const std::string line = out.substr(at, out.find('\n', at) - at);
+    fprintf(stderr, "    %s\n", line.c_str());
+    const size_t b = line.find(" budget cycles ran the whole block");
+    REQUIRE(b != std::string::npos);
+    size_t a = line.rfind(' ', b - 1);
+    const long long kept = std::atoll(line.substr(a + 1, b - a - 1).c_str());
+    CHECK(kept > 0);
+}
+
 /* Prompt lookup alone on a container that carries a draft head (DFlash2 here; DSpark on
  * deepseek41): --spec-ngram K leaves the head out -- the plugin is told (RadBuildCtx::
  * draft_head_off) and declares none of it, so the serve declares exactly the weights a plain one

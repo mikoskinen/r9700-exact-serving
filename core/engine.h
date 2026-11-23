@@ -780,6 +780,7 @@ private:
      * and the head rows they left out, for the minute / stop lines (short_block_line). */
     bool                 head_cut_ = false;
     int64_t              head_cut_n_ = 0, head_cut_rows_ = 0;
+    int64_t              head_cut_budget_ = 0;   /* lever VLH3 (DRAFTER round 128): cycles the budget kept from the cut */
 
     /* Serial driver (spec §10): `depth` dependent passes after the step commits, each embedding
      * the previous proposal. MTP, EAGLE and Medusa-serial have this shape. */
