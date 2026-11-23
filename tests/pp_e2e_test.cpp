@@ -6053,13 +6053,24 @@ TEST(d80_post_commit_issue_ahead_of_drafted_lanes_keeps_one_process_tokens) {
         kill(one.lead.child.pid, SIGTERM);
         CHECK_EQ(one.lead.finish(60), 0);
     }
-    struct Arm { int lanes; int bg; const char* cut; const char* val; bool fe = false; bool kvc = false; };
+    /* tband: D50 / D51's tail band beside it (RADIANCE_LLAMA_PP_TBAND=1 + _COPY=1, RADIANCE_PP_TAIL_BAND 4 = every held decode step a band
+     * pass, 5 = by the measured bound) at BEST's shape -- START DC8S's forms -- with the KV-copy check every 4 trunk steps */
+    struct Arm { int lanes; int bg; const char* cut; const char* val; bool fe = false; bool kvc = false; int tband = 0; };
     for (const Arm a : { Arm{ 1, -1, "0,2", "1" }, Arm{ 2, -1, "1,3", "1" }, Arm{ 3, -1, "0,3", "1" }, Arm{ 4, 2, "1,3", "1" },
-                         Arm{ 2, -1, "0,2", "1", true }, Arm{ 2, -1, "1,3", "1", false, true }, Arm{ 2, -1, "1,3", nullptr },
-                         Arm{ 2, -1, "1,3", "2" } }) {
+                         Arm{ 2, -1, "0,2", "1", true }, Arm{ 2, -1, "1,3", "1", false, true }, Arm{ 4, 2, "1,3", "1", false, true, 4 },
+                         Arm{ 4, 2, "1,3", "1", false, true, 5 }, Arm{ 2, -1, "1,3", nullptr }, Arm{ 2, -1, "1,3", "2" } }) {
         std::vector<std::string> env = kSplitEnv;
         env.push_back("RADIANCE_PP_ISSUE_AHEAD=1");
         if (a.fe) env.push_back("RADIANCE_PP_FOLLOWER_EMBED=1");
+        if (a.tband) {
+            env.push_back("RADIANCE_LLAMA_PP_TBAND=1");
+            env.push_back("RADIANCE_LLAMA_PP_TBAND_COPY=1");
+            env.push_back("RADIANCE_PP_TAIL_BAND=" + std::to_string(a.tband));
+            if (a.tband == 5) {
+                env.push_back("RADIANCE_PP_NODE_IDLE=1");
+                env.push_back("RADIANCE_PP_LOAD_REPORT_MS=25");
+            }
+        }
         if (a.kvc) {   /* the stand-in copies its KV layers so the core's check has something to compare */
             env.push_back("RADIANCE_LLAMA_PP_KVCOPY=1");
             env.push_back("RADIANCE_PP_KV_CHECK=4");
@@ -6108,10 +6119,17 @@ TEST(d80_post_commit_issue_ahead_of_drafted_lanes_keeps_one_process_tokens) {
         }
         long long kv_ok = 0;
         for (size_t at = 0; (at = flog.find("on both nodes (", at)) != std::string::npos; ++at) ++kv_ok;
-        fprintf(stderr, "    D80 %s, %d lane(s)%s W(%s)%s%s: %d of %zu prompts differ; %lld drafted, %lld accepted; heads issued in "
-                        "the drafter wait %lld; KV checks equal %lld\n", a.val ? a.val : "unset", a.lanes,
-                a.bg >= 0 ? " BG 2" : "", a.cut, a.fe ? " + follower embeds" : "", a.kvc ? " + KV check 4" : "", differ,
-                ref.size(), drafted, accepted, n_post, kv_ok);
+        long long n_band = -1;   /* D39 / D50's run line: lane steps that ran as tail band passes */
+        if (const size_t at = llog.rfind(" lane steps ran as tail band passes"); at != std::string::npos) {
+            const size_t b = llog.rfind("two-node pipeline: ", at);
+            if (b != std::string::npos) n_band = std::atoll(llog.c_str() + b + 19);
+        }
+        fprintf(stderr, "    D80 %s, %d lane(s)%s W(%s)%s%s%s: %d of %zu prompts differ; %lld drafted, %lld accepted; heads issued in "
+                        "the drafter wait %lld; KV checks equal %lld; tail band passes %lld\n", a.val ? a.val : "unset", a.lanes,
+                a.bg >= 0 ? " BG 2" : "", a.cut, a.fe ? " + follower embeds" : "",
+                a.kvc ? " + KV check 4" : "",
+                a.tband ? (a.tband == 4 ? " + tail band 4" : " + tail band 5") : "", differ, ref.size(), drafted, accepted, n_post,
+                kv_ok, n_band);
         if (const size_t at = llog.rfind(key); at != std::string::npos) {   /* the run line itself: why a tail went without */
             const size_t e = llog.find('\n', at);
             fprintf(stderr, "      %s\n", llog.substr(at + 1, e == std::string::npos ? std::string::npos : e - at - 1).c_str());
@@ -6127,6 +6145,7 @@ TEST(d80_post_commit_issue_ahead_of_drafted_lanes_keeps_one_process_tokens) {
                   std::string::npos);
             if (n_post <= 0) fprintf(stderr, "    leader:\n%s\n", tail(llog, 30).c_str());
             CHECK(n_post > 0);
+            if (a.tband) CHECK(n_band > 0);
             if (a.kvc) {
                 CHECK(kv_ok >= 4);
                 CHECK(flog.find("NOT the owner's bytes") == std::string::npos);

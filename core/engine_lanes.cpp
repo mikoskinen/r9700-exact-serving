@@ -2259,6 +2259,12 @@ int Engine::step_loop_lanes() {
                                : (b->phase != RAD_PHASE_DECODE || carries_lent(lane)) ? 2 : -1;
                 if (pw >= 0) ++post_skip[pw];
                 pp_post_want_ = pw < 0;
+                if (pp_post_want_ && pp_tband_copy_) {   /* tp8 loop D46: the stretch this head sees, as the planning loop sets it */
+                    bool bgb = false;
+                    for (int q = 0; q < n_lanes_; ++q)
+                        if (lanes_.is_bg(q) && (busy[(size_t)q] || lanes_.inbox_n(q) > 0)) bgb = true;
+                    pp_tband_bg_ = bgb;
+                }
             }
             pp_post_nb_ = nullptr;
             const int fs = lane_tail_finish(lane, b, so, t_on);
@@ -2865,7 +2871,11 @@ int Engine::lane_tail_finish(int lane, const RadBatch* b, StepOut& so, bool t_on
         if (why >= 0) {
             ++pp_post_why_[why];
         } else {
-            for (int i = 0; i < block_rows_; ++i) lsched().expect_draft(block_row_[(size_t)i].seq, block_steps_);
+            /* the drafter's count for each row whose proposal finish_block_drafter publishes (set_draft); a row it skips (its sampler
+             * allows no speculation) verifies none, so the card's ADV_TRUNK stages its bonus token alone */
+            for (int i = 0; i < block_rows_; ++i)
+                if (ranks_[0]->sampler.allows_speculation(block_row_[(size_t)i].seq))
+                    lsched().expect_draft(block_row_[(size_t)i].seq, block_steps_);
             const RadBatch* nb = lsched().step_next_post();
             if (!nb) {
                 ++pp_post_why_[kPostNext];
