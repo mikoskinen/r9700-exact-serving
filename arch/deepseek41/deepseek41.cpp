@@ -2614,7 +2614,7 @@ static bool w1p_now() { return (dmr_raw() & 262144) != 0; }
 /* Lever MXA (DRAFTER track 23.11.2026 round 149; dspark_mhr + 8192, start env RADIANCE_DS41_DSPARK_MXA=1 declares it and sets the
  * bit, =0 declares it off; unset declares nothing): each DSpark stage's ATTENTION mix (mhc_mix over the stage's streams; its pre_a /
  * post / comb are read first by post_a / pcn_f after the attention's all-reduce) issued RIGHT BEHIND that all-reduce, in libr4d's
- * one-launch FIN form (mhc_mix param fin 1: the last workgroup of each row group runs mix_finish_kernel's row over the same partials
+ * one-launch FIN form (op mhc_mix_fin, device only: the last workgroup of each row group runs mix_finish_kernel's row over the same partials
  * in the same chunk order -- the finish kernel's bits), instead of DML's place (dspark_mhr >= 4: the split unordered beside o_a, its
  * finish ordered, o_b unordered behind the finish). Why: o_b's issue waits for the whole split and the finish's barrier (lq291
  * card-0 stamps: the split ends 2.7 / 5.7 / 7.0 us after o_a at 20 / 40 / 48 rows, then the finish's dispatch), and A8D's 8-bit
@@ -2623,7 +2623,13 @@ static bool w1p_now() { return (dmr_raw() & 262144) != 0; }
  * us a stage at 20 / 40 / 48 rows, the all-reduce window + 0.2..0.4). The same kernels' bits on the same operands (nothing between
  * o_a and pcn_f reads pre_a / post / comb or writes the streams; mix_f, which writes post / comb too, stays after pcn_f): rule A.
  * Needs DML (dspark_mhr >= 4), the attention all-reduce (world > 1) and <= 48 rows (libr4d's FIN bound, kMixFinRows); elsewhere
- * DML's place. */
+ * DML's place.
+ * WIP, NOT A SERVING FORM (round 149): issued on LANE 0 right behind the all-reduce, the served tape ORDERS it behind the collective
+ * (the AR is opaque to haz_mark, issue.cpp o.opaque = p.collective; ctx.cpp: the next dispatch keeps its barrier bit -- FINDINGS
+ * 'opaque', W27 / WSP's case), so the mix would run AFTER the all-reduce, in front of pcn_f: a loss. The bench numbers above are the
+ * hand-placed (unordered) oracle. The serving form needs lane 1 (WSP's join 0 -> 1 right before the all-reduce, the join back before
+ * pcn_f) or a core rule for a non-collective dispatch beside an opaque one; on lane 0 the mix beside o_b (r149e) or in its FIN form
+ * beside o_a (r149a order P) both measured slower than DML. */
 static int mxa_env() {
     const char* q = std::getenv("RADIANCE_DS41_DSPARK_MXA");
     if (!q || !*q) return 0;
@@ -5908,16 +5914,15 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
     const std::vector<RadParam> hcp = { RAD_RANGE("M", 1, Q), RAD_INT("n", D), RAD_INT("hc", c.hc),
                                         RAD_STR("dtype", "bf16") };
     L.mix_a = op(b, "mhc_mix", mixp, { L.hc_a_fn, L.hc_a_scale, L.hc_a_base }, { d.h0 }, { d.pre_a, d.post, d.comb });
-    if (mxa_env() == 1 && !m.zero) {   /* lever MXA (mxa_env's comment): the same op at <= kMxaRows rows with fin 1 */
+    if (mxa_env() == 1 && !m.zero) {   /* lever MXA (mxa_env's comment): libr4d's mhc_mix_fin at <= kMxaRows rows */
         std::vector<RadParam> mixpf = mixp;
         mixpf[0] = RAD_RANGE("M", 1, std::min<int64_t>(Q, kMxaRows));
-        mixpf.push_back(RAD_INT("fin", 1));
-        L.mix_a_fin = fused(b, "mhc_mix", mixpf, { L.hc_a_fn, L.hc_a_scale, L.hc_a_base }, { d.h0 }, { d.pre_a, d.post, d.comb });
+        L.mix_a_fin = fused(b, "mhc_mix_fin", mixpf, { L.hc_a_fn, L.hc_a_scale, L.hc_a_base }, { d.h0 }, { d.pre_a, d.post, d.comb });
         if (m.g.rank == 0 && g_mxa_noted.fetch_add(1, std::memory_order_relaxed) == 0)
             fprintf(stderr, "radiance: deepseek41: DSpark lever MXA (RADIANCE_DS41_DSPARK_MXA=%s, dspark_mhr + 8192, %s at start) %s"
                             "(the stage's attention mix behind its all-reduce in the FIN form, <= %lld rows)\n",
                     std::getenv("RADIANCE_DS41_DSPARK_MXA"), mxa_now() ? "on" : "off",
-                    L.mix_a_fin ? "declared " : "NOT declared: no library serves mhc_mix with fin 1 ", (long long)kMxaRows);
+                    L.mix_a_fin ? "declared " : "NOT declared: no library serves mhc_mix_fin ", (long long)kMxaRows);
     } else if (mxa_env() < 0 && m.g.rank == 0 && g_mxa_noted.fetch_add(1, std::memory_order_relaxed) == 0) {
         fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_MXA is not 0 / 1: lever MXA not declared\n");
     }

@@ -1380,7 +1380,7 @@ bool mix_params(const RadArgs* a, long* n, long* hc, long* iters, float* eps, fl
            *heps >= 0;
 }
 
-int mhc_mix_body(const RadArgs* a, RadStream stream) {
+int mhc_mix_body(const RadArgs* a, RadStream stream, bool fc = false) {
     if (!a || a->n_t < 7) return RAD_E_INVAL;
     long n, hc, iters;
     float eps, heps;
@@ -1416,11 +1416,9 @@ int mhc_mix_body(const RadArgs* a, RadStream stream) {
     o.iters = (int)iters;
     o.eps = eps;
     o.heps = heps;
-    /* lever MXA: param fin 1 = the one-launch FIN form where mix_emit can take it (<= kMixFinRows rows, scratch, a counter
-     * block); 0 / absent = the switch's choice, as before */
-    const long fin_p = (long)r4d_geti_or(a, "fin", 0);
-    if (fin_p < 0 || fin_p > 1) return R4D_NO(RAD_E_SHAPE);
-    const bool fc = fin_p == 1;
+    /* lever MXA: fc (op mhc_mix_fin) = the one-launch FIN form where mix_emit can take it (<= kMixFinRows rows, scratch, a
+     * counter block); mhc_mix = the switch's choice, as before */
+    if (fc && rows > kMixFinRows) return R4D_NO(RAD_E_SHAPE);
     switch (hc) {
         case 2: return mix_emit<2>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes, fc);
         case 3: return mix_emit<3>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes, fc);
@@ -4519,6 +4517,8 @@ extern "C" void r4d_wq_pin(int v) { g_wq_pin.store(v, std::memory_order_relaxed)
 /* Lever QG8's bench pin (g_qg8_pin: -1 the rule, 0 the one-column kernel). */
 extern "C" void r4d_qg8_pin(int v) { g_qg8_pin.store(v, std::memory_order_relaxed); }
 extern "C" int r4d_rad_mhc_mix(const RadArgs* a, RadStream s) { return mhc_mix_body(a, s); }
+/* lever MXA (DRAFTER round 149): the same op in its one-launch FIN form at <= kMixFinRows rows */
+extern "C" int r4d_rad_mhc_mix_fin(const RadArgs* a, RadStream s) { return mhc_mix_body(a, s, true); }
 extern "C" void r4d_ds41_mix_fuse_force(int on) { g_mix_fuse_force.store(on, std::memory_order_relaxed); }
 /* Lever 1U-MX (ds41-int11): the fn4 switch ds41_mix_wv (r4d_ds41_ggml.hip's rad_fn4_*) and its counters. */
 bool r4d_mix_wv_known(int v) { return mix_wv_known(v); }

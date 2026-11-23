@@ -56,7 +56,7 @@ static const RadConstraint cDs41QuantFp4[] = {
 
 static const RadParamSpec pDs41MhcMix[] = { P_INT("M"),          P_INT("n"),   P_INT("hc"),
                                             P_INT("iterations"), P_F64("eps"), P_F64("hc_eps"),
-                                            P_STR("dtype"), P_INTO("fin") };   /* fin: lever MXA (mhc_mix_body) */
+                                            P_STR("dtype") };
 static const RadOperandSpec oDs41MhcMix[] = {
     { "h", RAD_OPD_IN, 0 },      { "fn", RAD_OPD_WEIGHT, 0 }, { "scale", RAD_OPD_WEIGHT, 0 },
     { "base", RAD_OPD_WEIGHT, 0 }, { "pre", RAD_OPD_OUT, 0 }, { "post", RAD_OPD_OUT, 0 },
@@ -64,6 +64,11 @@ static const RadOperandSpec oDs41MhcMix[] = {
 };
 static const RadConstraint cDs41MhcMix[] = {
     C_GE("M", 1),          C_GE("n", 1),           C_GE("hc", 2), C_LE("hc", 8),
+    C_GE("iterations", 1), C_LE("iterations", 256), C_IN("dtype", "bf16"),
+};
+/* lever MXA (DRAFTER round 149): mhc_mix_fin = mhc_mix in its one-launch FIN form, decode heights only (kMixFinRows) */
+static const RadConstraint cDs41MhcMixFin[] = {
+    C_GE("M", 1),          C_LE("M", 48),          C_GE("n", 1),  C_GE("hc", 2), C_LE("hc", 8),
     C_GE("iterations", 1), C_LE("iterations", 256), C_IN("dtype", "bf16"),
 };
 
@@ -341,6 +346,9 @@ static const RadConstraint cDs41PairQ[] = {
            "the pre gates written to `pre` (f32 [M, hc]) instead of collapsing h. For models that collapse "
            "a sublayer's input with gates an earlier sublayer computed (DeepSeek-V4.1); mhc_collapse "
            "applies them."),
+    SCHEMA("mhc_mix_fin", pDs41MhcMix, oDs41MhcMix,
+           "mhc_mix in ONE launch (DRAFTER lever MXA): the split's last workgroup of each row group runs the finish over the "
+           "same partials in the same chunk order -- mhc_mix's bytes. Device only (libr4d), M <= 48."),
     SCHEMA("mhc_collapse", pDs41MhcCollapse, oDs41MhcCollapse,
            "x[i] = sum over hc streams of pre[stream] * h[stream, i], accumulated in f32 and rounded once "
            "to dtype. pre is f32 [M, hc]; with every pre 1/hc it is mhc_contract."),
@@ -478,6 +486,12 @@ static const RadConstraint cDs41PairQ[] = {
   "row (one wave a row walking the chunks without scratch, the same bits)",
   "bf16 h, f32 fn, scale, base, pre, post and comb", RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cDs41MhcMix), NOTUNE, nullptr, nullptr, r4d_rad_mhc_mix, r4d_rad_mhc_mix_scratch, nullptr,
+  nullptr, r4d_shape_mhc_mix },
+{ "mhc_mix_fin_bf16", "mhc_mix_fin", "norm",
+  "mHC mix in one launch: the 1024-column chunk partials in scratch, the last workgroup of a row group finishes its rows",
+  "M 1..48, any n, hc 2..8, iterations 1..256 (the FIN form of mhc_mix_bf16, the same bits)",
+  "bf16 h, f32 fn, scale, base, pre, post and comb", RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cDs41MhcMixFin), NOTUNE, nullptr, nullptr, r4d_rad_mhc_mix_fin, r4d_rad_mhc_mix_scratch, nullptr,
   nullptr, r4d_shape_mhc_mix },
 { "mhc_collapse_bf16", "mhc_collapse", "norm", "x = sum over streams of pre[j] h[j]",
   "any M and n, hc 2..8; eight columns a thread on 16-byte rows", "bf16 h and x, f32 pre",
