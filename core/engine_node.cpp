@@ -1442,6 +1442,8 @@ int Engine::pp_ck_apply(const int32_t* q, int32_t n, bool save) {
                 return RAD_E_STATE;
             }
             win.assign(q + i + H + ns, q + i + H + ns + nw);
+            ++pp_ck_done_[save ? 1 : 0];   /* tp8 loop H1 */
+            pp_ck_rows_ += nw;
             for (auto& rk : ranks_) {
                 if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
                 int st = save ? rk->kv.checkpoint_save(q + i + H, ns, ck, rk->ctx.stream(), &win)
@@ -2468,6 +2470,10 @@ int Engine::follower_loop() {
                                  "(tp8 dev D10 round 2)", (long long)ia_deferred);
                     reserve_line("over the run");
                     d33_print("over the run");
+                    if (pp_ck_done_[0] + pp_ck_done_[1] > 0)   /* tp8 loop H1 */
+                        RAD_INFO("follower: %lld checkpoint restore(s) and %lld save(s) mirrored from the leader's steps, %lld "
+                                 "window block(s) in them (tp8 S6)", (long long)pp_ck_done_[0], (long long)pp_ck_done_[1],
+                                 (long long)pp_ck_rows_);
                     if (fol_order && !segs.empty())
                         RAD_INFO("follower: frame order over the run (RADIANCE_PP_FOL_ORDER=%d, tp8 loop D15): %lld decode "
                                  "frames waited between segments for their X1, %lld went before an older waiting frame, %lld "
