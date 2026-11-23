@@ -6895,6 +6895,119 @@ TEST(d80_post_commit_issue_ahead_of_drafted_lanes_keeps_one_process_tokens) {
         }
     }
 }
+/* tp8 DRAFTER round 157 (COORD 22:21, DS AGENTX IMAGE): RADIANCE_DRAFT_FORCE_AL (measurement only) on the DSpark-drafted
+ * pipeline -- the forced count is drawn on the leader (its card's ADV_ACCEPT and its host's collect_step from one key) and
+ * the follower runs no acceptance. Load: eight requests at once, 320 tokens each under ignore_eos (the AgentX harness's
+ * form), on the DSpark fixture at its block 3 with the golden DeepSeek V4.1 Flash table (thinking_on depths 1-3). Arms: one
+ * process; the pair at 2 lanes W(1,3) with issue-ahead (D10) + post-commit issue-ahead (D80), the env on both nodes; the
+ * pair at 4 lanes BG 2 W(1,3) + the KV-copy check every 4 steps, the env on the LEADER only (the follower's names it
+ * through RADIANCE_PP_ALLOW_DIFF, as TEST's start kit does). Each arm: both nodes exit 0, every request its 320 tokens, no
+ * card / host disagreement ('the card accepted'), the leader's stop line by depth within 4 binomial sigmas (+ 0.002) of
+ * the table at every depth with >= 200 verifies and >= 600 verifies over all, 0 cut by a stop token, the follower's
+ * own line where it carries the env; the record (RADIANCE_SPEC_DECODE_METRICS=1) on the pair's /v1/completions with
+ * mean_acceptance_length = 1 + accepted / steps; the KV-copy check equal on both nodes. */
+TEST(fal_forced_acceptance_on_the_drafted_pipeline_is_drawn_on_the_leader_at_the_golden_length) {
+    REQUIRE(worldds().ok);
+    const std::string table = "1:1.81,2:2.43,3:2.90";
+    const double gold[4] = { 0, 1.81, 2.43, 2.90 };
+    const std::vector<std::string> spec = { "--num-speculative-tokens", "3" };
+    const std::vector<std::string> fenv = { "RADIANCE_DRAFT_FORCE_AL=" + table, "RADIANCE_SPEC_DECODE_METRICS=1" };
+    struct Arm { int lanes; int bg; const char* cut; bool lead_only; bool kvc; };
+    for (const Arm a : { Arm{ 0, -1, "", false, false }, Arm{ 2, -1, "1,3", false, false }, Arm{ 4, 2, "1,3", true, true } }) {
+        std::vector<std::string> env = kSplitEnv, extra = spec;
+        Serving sv;
+        sv.model = worldds().llama_rad;
+        if (a.lanes > 0) {
+            env.push_back("RADIANCE_PP_ISSUE_AHEAD=1");
+            sv.lenv_more.push_back("RADIANCE_PP_POST_AHEAD=1");
+            extra = cat(extra, lane_shape(a.lanes));
+        } else {
+            extra = cat(extra, { "--max-num-seqs", "6" });
+        }
+        if (a.bg >= 0) {
+            env.push_back(std::string("RADIANCE_PP_BG_LANE=") + std::to_string(a.bg));
+            env.push_back("RADIANCE_PP_READY_FIRST=1");
+        }
+        if (a.kvc) {
+            env.push_back("RADIANCE_LLAMA_PP_KVCOPY=1");
+            env.push_back("RADIANCE_PP_KV_CHECK=4");
+        }
+        if (a.lead_only) {
+            for (const std::string& e : fenv) sv.lenv_more.push_back(e);
+            env.push_back("RADIANCE_PP_ALLOW_DIFF=env RADIANCE_DRAFT_FORCE_AL,env RADIANCE_SPEC_DECODE_METRICS");
+        } else {
+            for (const std::string& e : fenv) env.push_back(e);
+        }
+        REQUIRE(sv.start(a.cut, extra, env));
+        /* the per-request record on the OpenAI body */
+        json rec;
+        {
+            const json b = { { "prompt", prompt_ids(40, 70) }, { "max_tokens", 96 }, { "temperature", 0.0 }, { "ignore_eos", true } };
+            Call c;
+            std::string out;
+            if (c.send(sv.port, "/v1/completions", b.dump()) && c.read(&out) == 200) {
+                const json j = json::parse(out, nullptr, false);
+                if (j.is_object()) rec = j.value("metrics", json::object()).value("speculative_decoding", json::object());
+            }
+        }
+        std::vector<std::future<Drafted>> f;
+        for (uint64_t s : { 41, 42, 43, 44, 45, 46, 47, 48 })
+            f.push_back(std::async(std::launch::async, [&sv, s] { return complete_drafted(sv.port, prompt_ids(s, 50 + 7 * s), 320); }));
+        int short_replies = 0;
+        for (auto& x : f) short_replies += x.get().tok.size() != 320;
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(90), 0);
+        if (a.lanes > 0) CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string llog = sv.lead.output(), flog = a.lanes > 0 ? sv.fol.output() : std::string();
+        CHECK_EQ(short_replies, 0);
+        CHECK(llog.find("RADIANCE_DRAFT_FORCE_AL=" + table + ": MEASUREMENT ONLY") != std::string::npos);
+        CHECK(llog.find("the card accepted") == std::string::npos);
+        if (a.lanes > 0 && !a.lead_only)
+            CHECK(flog.find("RADIANCE_DRAFT_FORCE_AL=" + table + ": the leader's setting -- this follower runs no acceptance") !=
+                  std::string::npos);
+        if (a.lead_only) CHECK(flog.find("RADIANCE_DRAFT_FORCE_AL") == std::string::npos);
+        const size_t at = llog.find("RADIANCE_DRAFT_FORCE_AL (measurement only) at the stop");
+        CHECK(at != std::string::npos);
+        const std::string line = at == std::string::npos ? std::string() : llog.substr(at, llog.find('\n', at) - at);
+        fprintf(stderr, "    %s%s W(%s): %s\n", a.lanes ? "pair, lanes " : "one process", a.lanes ? std::to_string(a.lanes).c_str() : "",
+                a.cut, line.c_str());
+        CHECK(line.find(", 0 cut below their draw by a stop token") != std::string::npos);
+        long long n_all = 0;
+        for (int d = 1; d <= 3; ++d) {
+            const std::string key = "depth " + std::to_string(d) + ": ";
+            const size_t p = line.find(key);
+            if (p == std::string::npos) continue;
+            long long n = 0;
+            double al = 0, want = 0;
+            CHECK_EQ(std::sscanf(line.c_str() + p + key.size(), "%lld verifies, AL %lf (target %lf)", &n, &al, &want), 3);
+            n_all += n;
+            CHECK(std::fabs(want - gold[d]) < 1e-6);
+            if (n < 200) continue;
+            const double fr = gold[d] - 1.0 - std::floor(gold[d] - 1.0);
+            const double tol = 4.0 * std::sqrt(fr * (1.0 - fr) / (double)n) + 0.002;
+            if (std::fabs(al - gold[d]) > tol) fprintf(stderr, "      depth %d: AL %.4f vs %.2f, bound %.4f\n", d, al, gold[d], tol);
+            CHECK(std::fabs(al - gold[d]) <= tol);
+        }
+        CHECK(n_all >= 600);
+        {
+            const int64_t steps = rec.value("num_spec_steps", (int64_t)-1), acc = rec.value("num_accepted_draft_tokens", (int64_t)-1);
+            fprintf(stderr, "      record: %s\n", rec.dump().c_str());
+            CHECK(steps > 10);
+            CHECK(acc > 0);
+            CHECK(std::fabs(rec.value("mean_acceptance_length", 0.0) - (1.0 + (double)acc / (double)std::max<int64_t>(steps, 1))) <
+                  1e-9);
+        }
+        if (a.kvc) {
+            long long kv_ok = 0;
+            for (size_t q = 0; (q = flog.find("on both nodes (", q)) != std::string::npos; ++q) ++kv_ok;
+            fprintf(stderr, "      KV checks equal on both nodes: %lld\n", kv_ok);
+            CHECK(kv_ok >= 4);
+            CHECK(flog.find("NOT the owner's bytes") == std::string::npos);
+        }
+        if (line.empty() || short_replies) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
+    }
+}
+
 /* tp8 loop D80c's load: two long drafted requests, then four newcomers 150 ms apart while they decode -- at BEST's shape each
  * newcomer lands on a decode lane that holds a decoding request, its prompt lent whole to a BG lane (M8), i.e. AWAY. */
 std::vector<Drafted> away_set(int port) {

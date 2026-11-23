@@ -506,6 +506,67 @@ TEST(under_ignore_eos_drafted_stop_tokens_keep_the_golden_acceptance_length) {
     }
 }
 
+/* tp8 DRAFTER round 157 (COORD 22:21, DS AGENTX IMAGE): the golden DeepSeek V4.1 Flash DSpark curve (probabilistic draft,
+ * block verify; SPEED-Bench coding, ~/gpu/agentx/notes/golden/deepseek-v4.1-flash__dspark__native__probabilistic-block.yaml),
+ * both thinking modes, depths 1-5 (the drafter's block 5; the pair verifies 1..5 under --draft-window adaptive and its short
+ * blocks of 2 / 3). (a) The card's ADV_ACCEPT over 10,000 verifies a depth, eight slots a key (keys step as the pair's
+ * step numbers), drafts that never agree: realized AL within 1 % of the golden, every count floor or floor + 1;
+ * (b) the same with EVERY draft the stop token under ignore_eos (kAdvAuxKeepEos): within 1 %, 0 cut; without the bit
+ * nothing is accepted (the negative control); (c) the draw itself over 10,000 keys x 64 slots (the pair's slot range
+ * at --max-num-seqs 64): the host's fal_count mean within 0.25 % of AL - 1 at every depth. */
+TEST(the_golden_deepseek_dspark_curve_is_realized_within_a_percent_at_every_depth_and_both_modes) {
+    struct Mode { const char* name; const char* table; double al[6]; };
+    const Mode modes[2] = { { "thinking_off", "1:1.88,2:2.62,3:3.27,4:3.73,5:4.07", { 0, 1.88, 2.62, 3.27, 3.73, 4.07 } },
+                            { "thinking_on", "1:1.81,2:2.43,3:2.90,4:3.26,5:3.51", { 0, 1.81, 2.43, 2.90, 3.26, 3.51 } } };
+    for (const Mode& md : modes) {
+        ForceAl f;
+        std::string why, desc;
+        CHECK(fal_parse(md.table, &f, &why, &desc));
+        f.seed = 0x51ed5eedu;
+        for (int d = 1; d <= 5; ++d) {
+            const int lo = (int)std::floor(md.al[d] - 1.0);
+            int64_t sum = 0, off = 0, keep = 0, ends = 0, cut = 0;
+            for (int c = 0; c < 10000; ++c) {
+                const int card = c % 8;
+                const uint32_t key = 40000u + (uint32_t)(c / 8);
+                for (int arm = 0; arm < 3; ++arm) {
+                    Slab s(ADV_ACCEPT);
+                    s.a.fal = f;
+                    s.a.fal.key = key;
+                    if (arm > 0) s.set_eog({ 2 });
+                    s.row(0, true, 0, 1 + d, 100, card, 0, 0, d | (arm == 1 ? (int32_t)kAdvAuxKeepEos : 0));
+                    s.w[Slab::TOK] = 50;
+                    for (int j = 0; j < d; ++j) s.w[Slab::TOK + 1 + j] = arm == 0 ? 7 : 2;   /* arm 1 / 2: every draft a stop */
+                    for (int j = 0; j <= d; ++j) s.src[j] = 9;
+                    s.run();
+                    const int acc = s.st[card].acc;
+                    if (arm == 0) { sum += acc; off += acc != lo && acc != lo + 1; }
+                    else if (arm == 1) { keep += acc; cut += acc < fal_count(f, key, card, d); }
+                    else ends += acc;
+                }
+            }
+            const double al = 1.0 + (double)sum / 10000.0, alk = 1.0 + (double)keep / 10000.0;
+            double draw = 0;
+            for (uint32_t k = 0; k < 10000; ++k)
+                for (int sl = 0; sl < 64; ++sl) draw += fal_count(f, 90000u + k, sl, d);
+            draw = 1.0 + draw / 640000.0;
+            std::fprintf(stderr, "    DS %s depth %d: golden %.2f; card AL %.4f (%+.2f %%), stops drafted under ignore_eos %.4f "
+                                 "(%+.2f %%, %lld cut), without ignore_eos %.4f; draw over 64 slots %.4f (%+.3f %%)\n",
+                         md.name, d, md.al[d], al, 100.0 * (al - md.al[d]) / md.al[d], alk,
+                         100.0 * (alk - md.al[d]) / md.al[d], (long long)cut, 1.0 + (double)ends / 10000.0, draw,
+                         100.0 * (draw - md.al[d]) / md.al[d]);
+            CHECK(std::fabs(al - md.al[d]) <= 0.01 * md.al[d]);
+            CHECK(std::fabs(alk - md.al[d]) <= 0.01 * md.al[d]);
+            CHECK(std::fabs(draw - md.al[d]) <= 0.0025 * md.al[d]);
+            CHECK_EQ(off, 0);
+            CHECK_EQ(cut, 0);
+            CHECK_EQ(ends, 0);
+        }
+        /* a depth past the table (the walk never verifies more than its block 5): reads depth 5's AL */
+        CHECK_EQ(f.m[6], f.m[5]);
+    }
+}
+
 /* ================================================================== ADV_TRUNK */
 
 /* A verify step issued ahead takes its rows from the StepSlots: the bonus token and the head's

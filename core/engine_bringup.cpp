@@ -1927,12 +1927,15 @@ int Engine::declare() {
                     "verify only", v, drafter_name_.c_str());
             return RAD_E_UNSUPPORTED;
         }
-        if (cfg_.pp_nodes > 1) {
-            RAD_ERR("RADIANCE_DRAFT_FORCE_AL=%s: not covered on a two-node pipeline (both nodes' cards would have to "
-                    "draw alike; one machine only)", v);
-            return RAD_E_UNSUPPORTED;
-        }
-        if (drafter_.kind == RAD_DRAFT_NONE && cfg_.spec_ngram <= 0) {
+        /* tp8 DRAFTER round 157 (COORD 22:21, DS AGENTX IMAGE): the two-node pipeline takes it on the leader. Every
+         * verify's count is decided there -- the leader's card (ADV_ACCEPT, which ADV_TRUNK and the drafter's query pass
+         * continue from) and its host (collect_step), agreeing as one process's do (finish_*_drafter refuses a step where
+         * they differ). The follower runs no advance and no acceptance (engine_node.cpp): its passes take the rows and the
+         * X1 token ids the leader ships, as they do for the agreed count. */
+        if (pp_follower()) {
+            RAD_INFO("RADIANCE_DRAFT_FORCE_AL=%s: the leader's setting -- this follower runs no acceptance (every verify's "
+                     "count is the leader's card's and host's; its passes take the rows the leader ships)", v);
+        } else if (drafter_.kind == RAD_DRAFT_NONE && cfg_.spec_ngram <= 0) {
             RAD_WARN("RADIANCE_DRAFT_FORCE_AL=%s: this deployment drafts nothing (--num-speculative-tokens 0); ignored", v);
         } else {
             if (const char* sd = std::getenv("RADIANCE_DRAFT_FORCE_SEED"); sd && *sd)
@@ -1944,7 +1947,6 @@ int Engine::declare() {
             Scheduler::fal_eos_bit = true;   /* F77: a request under ignore_eos is never cut at a drafted stop token */
             for (auto& rk : ranks_) {
                 rk->sampler.set_no_spec_under_grammar(true);
-                rk->bg_sampler.set_no_spec_under_grammar(true);
             }
             RAD_WARN("RADIANCE_DRAFT_FORCE_AL=%s: MEASUREMENT ONLY, the answers are not the model's -- a chain verify of d "
                      "drafts accepts floor(AL - 1) of them and one more with probability frac(AL - 1) (vLLM's "
