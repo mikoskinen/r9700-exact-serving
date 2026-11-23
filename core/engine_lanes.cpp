@@ -2052,6 +2052,11 @@ int Engine::step_loop_lanes() {
                 for (int m2 = 0; m2 < n_lanes_; ++m2) seg_step = seg_step && lanes_.inbox_n(m2) <= inbox0[(size_t)m2];
                 seg_step = seg_step && lanes_.inbox_n(l) == 0;
             }
+            /* tp8 loop P70 (DECODE pre-review 23.11.): a step with a snap_head entry runs its head whole -- its snapshot's head-layer
+             * rows are saved at the end of lane_head (save_checkpoints(1)), which a head in segments (lane_head_seg) never reaches;
+             * F81's position guard already keeps such a step whole (not a whole fresh prompt), pp_lead_seg + 65536 lifts that guard */
+            if (seg_step)
+                for (const StepEntry& e : lsched().plan().e) seg_step = seg_step && !e.snap_head;
             if (seg_step) {
                 LSeg& s = lsg[(size_t)l];
                 s = LSeg{};
