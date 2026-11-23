@@ -69,6 +69,12 @@ static bool ds_cut_asked() {
     return g_ds_cut_ok.load(std::memory_order_relaxed) > 0 && g_ds_cut_no.load(std::memory_order_relaxed) == 0 ? 1 : 0;
 }
 
+/* tp8 loop H1 part 2: lever TI's source of the CONV window at a row inside a step (rad_ckpt_conv_src): each rank's test_ngram_tok
+ * of the step it issued last, and whether this node holds a RADIANCE_LLAMA_TEST_NGRAM layer */
+static constexpr int kNgRanks = 16;
+static std::atomic<const void*> g_ng_tok[kNgRanks];
+static std::atomic<int> g_ng_cap{0};
+
 struct Layer {
     AttnFP8 attn;
     MlpFP8  mlp;
@@ -86,6 +92,15 @@ struct Model {
      * core's window snapshots: checkpoint saves / restores, and at a cut the follower's mirroring of them); 0 = not declared */
     rad_kvgroup kv_swa = 0;
     int64_t     swa = 0;
+    /* tp8 loop H1 part 2 (RADIANCE_LLAMA_TEST_NGRAM=l[,l..], a host test stand-in): each listed layer adds, to its input, a row
+     * of a 64-row table addressed by a 2-gram hash of the token ids (ngram_ids over a RAD_KV_CONV window of the committed ids,
+     * DeepSeek's Engram form) -- CONV state at a cut, and lever TI's in-chunk snapshot patch (rad_ckpt_conv_src below) */
+    bool        ng = false;
+    std::vector<uint8_t> ng_on;
+    rad_kvgroup kv_ng = 0;
+    rad_weight  w_ng_mult = 0, w_ng_vsz = 0, w_ng_off = 0, w_ng_tab = 0;
+    rad_buf     b_ng_tok = 0, b_ng_ids = 0, b_ng_e = 0;
+    rad_op      op_ng_tok = 0, op_ng_ids = 0, op_ng_emb = 0, op_ng_add = 0;
 
     rad_buf b_x = 0, b_hout = 0, b_logits = 0;
     ActFP8  a_h{};
@@ -585,6 +600,39 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (!m.kv_swa) return RAD_E_INVAL;
     }
 
+    /* tp8 loop H1 part 2: RADIANCE_LLAMA_TEST_NGRAM=l[,l..] (unset = nothing declared): the listed layers' 2-gram injection (Model
+     * comment); the CONV group on every node (one block table, groups by position), its weights, buffers and ops only where a
+     * listed layer is held; the checkpoint must carry model.test_ngram.* (tests/tiny_model.h Llama::test_ngram, converted with
+     * the env set). Tensor parallel 1 only (the table is not sharded); the stand-ins above and a drafter are refused. */
+    if (const char* ngv = std::getenv("RADIANCE_LLAMA_TEST_NGRAM"); ngv && *ngv) {
+        m.ng_on.assign((size_t)m.n_main, 0);
+        for (const char* q = ngv; *q;) {
+            const long l = std::strtol(q, nullptr, 10);
+            if (l < 0 || l >= m.n_main) {
+                fprintf(stderr, "radiance: llama: RADIANCE_LLAMA_TEST_NGRAM names layer %ld of %lld\n", l, (long long)m.n_main);
+                return RAD_E_INVAL;
+            }
+            m.ng_on[(size_t)l] = 1;
+            while (*q && *q != ',') ++q;
+            if (*q == ',') ++q;
+        }
+        const char* kc = std::getenv("RADIANCE_LLAMA_PP_KVCOPY");
+        if (g.world != 1 || m.band || m.tband || m.rband || m.fe || (kc && !std::strcmp(kc, "1"))) {
+            fprintf(stderr, "radiance: llama: RADIANCE_LLAMA_TEST_NGRAM is served at --tp 1 without the band / tail band / reverse "
+                            "band / KV copy stand-ins or the follower's own embedding\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        m.ng = true;
+        RadKVGroupDecl nd{};
+        nd.kind = RAD_KV_CONV;
+        nd.dtype = RAD_I32;
+        nd.conv_width = 2;      /* the 2-gram: one committed id before the step (+ the speculative slack) */
+        nd.n_head_kv = 1;
+        nd.head_dim = 1;
+        m.kv_ng = rad_decl_kv_group(b, nm.f("kv_test_ngram"), &nd);
+        if (!m.kv_ng) return RAD_E_INVAL;
+    }
+
     /* ---- activations. */
     const int64_t q_dim = g.q_dim(), kv_dim = g.kv_dim();
     m.b_x      = decl_b(b, nm.f("x"),        g.act_dtype, {g.max_tok, g.n_embd});
@@ -752,9 +800,47 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         else      rad_op_writes(b, h, pb.data(), (int)pb.size());
         return h;
     };
-    if (m.swa > 0 && (m.n_taps > 0 || m.pp_draft_zero)) {   /* tp8 loop H1 */
-        fprintf(stderr, "radiance: llama: RADIANCE_LLAMA_TEST_SWA is not served with a drafter\n");
+    if ((m.swa > 0 || m.ng) && (m.n_taps > 0 || m.pp_draft_zero)) {   /* tp8 loop H1 */
+        fprintf(stderr, "radiance: llama: RADIANCE_LLAMA_TEST_SWA / _NGRAM are not served with a drafter\n");
         return RAD_E_UNSUPPORTED;
+    }
+    /* tp8 loop H1 part 2: the NGRAM stand-in's weights, buffers and ops where a listed layer is held (b_x is declared by now) */
+    if (m.ng) {
+    bool here = false;
+    for (int64_t l = 0; l < m.n_main; ++l) here = here || (m.ng_on[(size_t)l] && m.held[(size_t)l]);
+    if (here) {
+        RAD_ARCH_TRY(map_copy(b, nm.f("test_ngram.mult"), nm.ckpt("model.test_ngram.mult")));
+        RAD_ARCH_TRY(map_copy(b, nm.f("test_ngram.vocab_sizes"), nm.ckpt("model.test_ngram.vocab_sizes")));
+        RAD_ARCH_TRY(map_copy(b, nm.f("test_ngram.offsets"), nm.ckpt("model.test_ngram.offsets")));
+        RAD_ARCH_TRY(map_copy(b, nm.f("test_ngram.table"), nm.ckpt("model.test_ngram.table")));
+        m.w_ng_mult = decl_w(b, nm.f("test_ngram.mult"), RAD_I64, {2}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
+        m.w_ng_vsz = decl_w(b, nm.f("test_ngram.vocab_sizes"), RAD_I64, {1}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
+        m.w_ng_off = decl_w(b, nm.f("test_ngram.offsets"), RAD_I64, {1}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
+        m.w_ng_tab = decl_w(b, nm.f("test_ngram.table"), RAD_BF16, {64, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
+        m.b_ng_tok = decl_b(b, nm.f("test_ngram_tok"), RAD_I32, {g.max_tok}, RAD_BUF_PERSIST);
+        m.b_ng_ids = decl_b(b, nm.f("test_ngram_ids"), RAD_I32, {g.max_tok, 1});
+        m.b_ng_e   = decl_b(b, nm.f("test_ngram_e"), g.act_dtype, {g.max_tok, g.n_embd});
+        m.op_ng_tok = rw(b, RAD_OP(b, "cast", RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", 1), RAD_STR("from", "i32"),
+                                                     RAD_STR("to", "i32")), RAD_NOWEIGHTS), {}, {m.b_ng_tok});
+        m.op_ng_ids = rw(b, RAD_OP(b, "ngram_ids",
+                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", 1), RAD_INT("ngram", 2),
+                                        RAD_INT("eos", rad_meta_geti(meta, "eos_token_id", 0))),
+                             RAD_WEIGHTS(m.w_ng_mult, m.w_ng_vsz, m.w_ng_off)),
+                         {m.b_ng_tok}, {m.b_ng_ids});
+        m.op_ng_emb = rw(b, RAD_OP(b, "embed_lookup",
+                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", g.n_embd), RAD_INT("n_vocab", 64),
+                                        RAD_STR("dtype", g.dtype), RAD_INT("vocab_offset", 0)),
+                             RAD_WEIGHTS(m.w_ng_tab)),
+                         {m.b_ng_ids}, {m.b_ng_e});
+        m.op_ng_add = rw(b, RAD_OP(b, "add", RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd), RAD_STR("dtype", g.dtype)),
+                             RAD_NOWEIGHTS),
+                         {m.b_x, m.b_ng_e}, {m.b_x});
+        if (!m.w_ng_mult || !m.w_ng_vsz || !m.w_ng_off || !m.w_ng_tab || !m.op_ng_tok || !m.op_ng_ids || !m.op_ng_emb || !m.op_ng_add)
+            return RAD_E_INVAL;
+        for (int64_t l = 0; l < m.n_main; ++l)
+            if (m.ng_on[(size_t)l] && m.held[(size_t)l]) RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_ng));
+    }
+    g_ng_cap.store(here ? 1 : 0, std::memory_order_release);
     }
     m.seg_send.assign(m.seg_b.size(), 0);
     m.seg_recv.assign(m.seg_b.size(), 0);
@@ -1063,6 +1149,31 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     return RAD_OK;
 }
 
+/* tp8 loop H1 part 2: layer l's 2-gram injection, issued as rad_block_ple.h's ids(): the step's token ids copied into test_ngram_tok
+ * (lever TI's source), ngram_ids once a half of the step (the decode rows [0, D) with num_accepted, the prefill chunks without), the
+ * table rows, added to the layer's input */
+static void ng_step(const Model& m, RadCtx* c, const RadBatch* batch, int l) {
+    const int64_t T = batch->n_tok, S = batch->n_seq;
+    const RadKVGroupBatch* kb = kv_batch(batch, m.kv_ng);
+    const int32_t* idx = kb ? kb->state_index : nullptr;
+    int64_t D = 0, DT = 0;
+    batch_split(batch, &D, &DT);
+    const int64_t P = S - D;
+    RAD_ISSUE(c, m.op_ng_tok, praw(batch->token_ids, RAD_I32, T), brows(m.b_ng_tok, T));
+    if (D > 0)
+        RAD_ISSUE_N(c, m.op_ng_ids, DT, brows(m.b_ng_tok, DT), kv_cache(m.kv_ng, l), praw(batch->cu_seqlens, RAD_I32, D + 1),
+                    RAD_W(m.w_ng_mult), RAD_W(m.w_ng_vsz), RAD_W(m.w_ng_off), praw(idx, RAD_I32, D), praw(batch->ctx_lens, RAD_I32, D),
+                    praw(batch->num_accepted, RAD_I32, D), brows(m.b_ng_ids, DT), RAD_NONE);
+    if (P > 0)
+        RAD_ISSUE_N(c, m.op_ng_ids, T, brows(m.b_ng_tok, T), kv_cache(m.kv_ng, l), praw(batch->cu_seqlens + D, RAD_I32, P + 1),
+                    RAD_W(m.w_ng_mult), RAD_W(m.w_ng_vsz), RAD_W(m.w_ng_off), praw(idx ? idx + D : nullptr, RAD_I32, P),
+                    praw(batch->ctx_lens + D, RAD_I32, P), RAD_NONE, brows(m.b_ng_ids, T), RAD_NONE);
+    RAD_ISSUE(c, m.op_ng_emb, brows(m.b_ng_ids, T), RAD_W(m.w_ng_tab), brows(m.b_ng_e, T));
+    RAD_ISSUE(c, m.op_ng_add, brows(m.b_x, T), brows(m.b_ng_e, T), brows(m.b_x, T));
+    const int rk = rad_rank(c);
+    if (rk >= 0 && rk < kNgRanks) g_ng_tok[rk].store(rad_buf_ptr(c, m.b_ng_tok), std::memory_order_release);
+}
+
 static void step(RadCtx* c, const RadBatch* batch) {
     Model& m = g_model[rad_rank(c)];
     /* A drafter pass; the sign gives the kind. Positive is the query pass, proposing the whole
@@ -1262,6 +1373,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
             if (lseg && ((int64_t)li < l0 || (int64_t)li >= l1)) continue;
             if (lseg && (int64_t)li == l0 && !lfirst && !seg_issue(l0, false)) return;
         }
+        if (m.ng && m.ng_on[li]) ng_step(m, c, batch, (int)li);   /* tp8 loop H1 part 2 */
         m.layers[li].attn.step(c, batch);
         m.layers[li].mlp.step(c, batch);
         /* tp8 dev M4: a segment that ends before t saves the boundary's live set and ends */
@@ -1361,5 +1473,17 @@ LLAMA_PLUGIN_X(LLAMA_NS, "llama", LLAMA_QUANT, "0.1.0",
  * op_sel_cut), else 0 (none asked: RADIANCE_LLAMA_DSPARK_CUT=0, or no DSpark drafter). */
 extern "C" int rad_draft_head_cut_ok(void) {
     return LLAMA_NS::ds_cut_ok();
+}
+/* tp8 loop H1 part 2 (lever TI's source, as deepseek41's): rank -1 = 1 when this node holds a RADIANCE_LLAMA_TEST_NGRAM layer (its
+ * CONV window can be patched at a row inside a step from the step's token ids); rank >= 0 = that rank's test_ngram_tok of its last
+ * issued step and the window's ids (ngram - 1 = 1). 0 elsewhere: the engine then takes fn4 sched_tail_inner as 0. */
+extern "C" int rad_ckpt_conv_src(int rank, const void** ids, int* ctx) {
+    if (ids) *ids = nullptr;
+    if (ctx) *ctx = 0;
+    if (rank < 0) return LLAMA_NS::g_ng_cap.load(std::memory_order_acquire);
+    if (rank >= LLAMA_NS::kNgRanks || !ids || !ctx) return 0;
+    *ids = LLAMA_NS::g_ng_tok[rank].load(std::memory_order_acquire);
+    *ctx = 1;
+    return *ids ? 1 : 0;
 }
 #endif

@@ -659,6 +659,10 @@ struct Llama {
     int64_t vocab = 320, ctx = 4096;
     float    branch = 0.5f, head = 2.0f;        /* see Gains */
     uint64_t seed = 4;
+    /* tp8 loop H1 part 2: + the tensors of llama_fp8's RADIANCE_LLAMA_TEST_NGRAM stand-in (a 2-gram id hash into a 64-row
+     * table added to one layer's input: mult [2] / vocab_sizes [1] / offsets [1] I64, table [64, hidden] BF16), written after
+     * every other tensor from a seed of their own, so the rest of the checkpoint is the plain one byte for byte */
+    bool     test_ngram = false;
 };
 
 inline bool write_llama(const std::string& dir, const Llama& s) {
@@ -699,6 +703,19 @@ inline bool write_llama(const std::string& dir, const Llama& s) {
     }
     ts.push_back(noise(m + "norm.weight", { H }, r, 0.1f, 1.0f));
     ts.push_back(linear("lm_head.weight", s.vocab, H, r, s.head));
+    if (s.test_ngram) {   /* tp8 loop H1 part 2 */
+        auto i64 = [](const std::string& name, const std::vector<int64_t>& v) {
+            Tensor t{ name, "I64", { (int64_t)v.size() }, {} };
+            t.bytes.resize(v.size() * 8);
+            std::memcpy(t.bytes.data(), v.data(), t.bytes.size());
+            return t;
+        };
+        Rng rn(s.seed + 1000);
+        ts.push_back(i64(m + "test_ngram.mult", { 1000003, 998244353 }));
+        ts.push_back(i64(m + "test_ngram.vocab_sizes", { 64 }));
+        ts.push_back(i64(m + "test_ngram.offsets", { 0 }));
+        ts.push_back(noise(m + "test_ngram.table", { 64, H }, rn, 1.0f));
+    }
     return write_checkpoint(dir, c, ts);
 }
 
