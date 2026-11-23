@@ -46,6 +46,13 @@ struct Policy {
 };
 Policy policy_of(int v);
 
+/* Lever VLH (DRAFTER round 126): a dspark_conf value 1000 x N + V (N 2..64, V 300..399) is a LOAD-SPLIT policy -- at a
+ * cycle whose step decoded at least N sequences the budget V (VLV form 2) acts and dspark_conf_rows is not consulted;
+ * below N the reference gate (dspark_conf 1) acts under dspark_conf_rows as today. effective() returns the value the
+ * cycle runs (V, 1 or `v` itself when it is not a split); `hi` says the budget side was taken. */
+bool split_ok(int v);
+int effective(int v, int decoded, bool* hi);
+
 /* The longest prefix of `n` logits whose sigmoid is at least the policy's threshold. */
 int prefix_len(const float* logits, int n, const Policy& p);
 
@@ -75,6 +82,8 @@ public:
     void purge(int step, int age = 64);
     /* dspark_conf_rows: a cycle under a load bound (`bounded`), and whether its load was above it (`gated`). */
     void load_gate(bool bounded, bool gated);
+    /* lever VLH: a cycle under a load-split value (`split`), and whether it ran the budget side (`hi`) */
+    void load_split(bool split, bool hi);
     std::string json() const;
 
 private:
@@ -98,6 +107,7 @@ private:
     int64_t jver_[kMaxLen][kJointBins] = {}, jhit_[kMaxLen][kJointBins] = {}, jsup_[kMaxLen][kJointBins] = {};
     int64_t cuts_ = 0, cut_hist_[kMaxLen + 1] = {}, cut_drafts_ = 0, cut_full_ = 0;
     int64_t lg_bounded_ = 0, lg_gated_ = 0;     /* dspark_conf_rows: cycles under a bound, cycles above it */
+    int64_t ls_split_ = 0, ls_hi_ = 0;          /* lever VLH: cycles under a load-split value, cycles on its budget side */
     /* shadow */
     int64_t sh_verifies_ = 0, sh_chain_acc_ = 0, sh_p1_miss_ = 0, sh_zero_ = 0;
     int64_t sh_hit_[kMaxAlt] = {};

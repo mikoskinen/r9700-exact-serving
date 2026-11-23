@@ -30,6 +30,22 @@ Policy policy_of(int v) {
     return p;
 }
 
+bool split_ok(int v) {
+    if (v < 1000) return false;
+    const int n = v / 1000, b = v % 1000;
+    return n >= 2 && n <= 64 && b >= 300 && b <= 399;
+}
+
+int effective(int v, int decoded, bool* hi) {
+    if (hi) *hi = false;
+    if (!split_ok(v)) return v;
+    if (decoded >= v / 1000) {
+        if (hi) *hi = true;
+        return v % 1000;
+    }
+    return 1;
+}
+
 int prefix_len(const float* logits, int n, const Policy& p) {
     int k = 0;
     /* sigmoid(x) >= thr is x >= logit(thr); a NaN fails the comparison and stops the prefix. */
@@ -198,10 +214,18 @@ void Tracker::load_gate(bool bounded, bool gated) {
     if (gated) ++lg_gated_;
 }
 
+void Tracker::load_split(bool split, bool hi) {
+    if (!split) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    ++ls_split_;
+    if (hi) ++ls_hi_;
+}
+
 std::string Tracker::json() const {
     std::lock_guard<std::mutex> lk(mu_);
     std::string o = "{\"conf\": {\"rows_bounded\": " + std::to_string(lg_bounded_) + ", \"rows_gated\": " +
-                    std::to_string(lg_gated_) + ", \"cuts\": " + std::to_string(cuts_) + ", \"cut_drafts\": " +
+                    std::to_string(lg_gated_) + ", \"split_cycles\": " + std::to_string(ls_split_) +
+                    ", \"split_hi\": " + std::to_string(ls_hi_) + ", \"cuts\": " + std::to_string(cuts_) + ", \"cut_drafts\": " +
                     std::to_string(cut_drafts_) + ", \"cut_full\": " + std::to_string(cut_full_) + ", \"cut_hist\": [";
     int top = 0;
     for (int k = 0; k <= kMaxLen; ++k)
