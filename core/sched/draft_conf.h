@@ -49,7 +49,10 @@ Policy policy_of(int v);
 /* Lever VLH (DRAFTER round 126): a dspark_conf value 1000 x N + V (N 2..64, V 300..399) is a LOAD-SPLIT policy -- at a
  * cycle whose step decoded at least N sequences the budget V (VLV form 2) acts and dspark_conf_rows is not consulted;
  * below N the reference gate (dspark_conf 1) acts under dspark_conf_rows as today. effective() returns the value the
- * cycle runs (V, 1 or `v` itself when it is not a split); `hi` says the budget side was taken. */
+ * cycle runs (V, 1 or `v` itself when it is not a split); `hi` says the budget side was taken.
+ * Lever VLH2 (DRAFTER round 128): a TWO-TIER value 10^7 x N2 + 10^5 x (V2 - 300) + 1000 x N1 + V1 (2 <= N1 < N2 <= 64,
+ * V1 / V2 300..399): the budget V2 from N2 decoded sequences, V1 from N1 to N2 - 1, the reference gate 1 below N1
+ * (e.g. 122006330 = 2.0 drafts a sequence from 12 decoded sequences, 3.0 from 6 to 11, the gate below 6). */
 bool split_ok(int v);
 int effective(int v, int decoded, bool* hi);
 

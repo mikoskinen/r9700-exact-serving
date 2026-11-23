@@ -2517,6 +2517,39 @@ TEST(the_confidence_gate_cuts_a_block_heads_chain_and_keeps_the_plain_text) {
         (void)post(s.port, "/admin/fn4", json{ { "dspark_conf", bad } }, &st);
         CHECK_EQ(st, 400);
     }
+    /* lever VLH2 (DRAFTER round 128): the two-tier value 83002320 -- 3.0 drafts from 8 decoded sequences, 2.0 from 2 to 7, the
+     * reference gate below 2: one sequence = the gate side, four in flight = the LOWER tier's budget; the plain text either way */
+    (void)post(s.port, "/admin/fn4", json{ { "dspark_conf", 83002320 } }, &st);
+    CHECK_EQ(st, 200);
+    same("dspark_conf 83002320 (two tiers), one sequence");
+    same("dspark_conf 83002320 (two tiers), one sequence again");
+    CHECK_EQ(fn4get()["switches"].value("dspark_conf", -9), 83002320);
+    const json h3 = stats()["draft_conf"]["conf"];
+    {
+        Call calls[4];
+        for (int i = 0; i < 4; ++i)
+            REQUIRE(calls[i].send(s.port, "POST", "/completion", completion(prompts[(size_t)i], 40).dump()));
+        for (int i = 0; i < 4; ++i) {
+            std::string body;
+            CHECK_EQ(calls[i].read(&body), 200);
+            const std::vector<int32_t> t = tokens_of(json::parse(body, nullptr, false));
+            if (t != plain[(size_t)i])
+                fprintf(stderr, "    two tiers 83002320, four in flight, prompt %d\n    plain %s\n    split %s\n", i,
+                        show(plain[(size_t)i]).c_str(), show(t).c_str());
+            CHECK(t == plain[(size_t)i]);
+        }
+    }
+    const json h4 = stats()["draft_conf"]["conf"];
+    fprintf(stderr, "    two tiers: cycles %lld -> %lld, budget side %lld -> %lld, cuts %lld -> %lld\n",
+            (long long)h3.value("split_cycles", (int64_t)0), (long long)h4.value("split_cycles", (int64_t)0),
+            (long long)h3.value("split_hi", (int64_t)0), (long long)h4.value("split_hi", (int64_t)0),
+            (long long)h3.value("cuts", (int64_t)0), (long long)h4.value("cuts", (int64_t)0));
+    CHECK(h4.value("split_hi", (int64_t)0) > h3.value("split_hi", (int64_t)0));
+    CHECK(h4.value("cuts", (int64_t)0) > h3.value("cuts", (int64_t)0));
+    for (const int bad : { 122012330, 20002300, 652006330, 122006299, 10000000 }) {
+        (void)post(s.port, "/admin/fn4", json{ { "dspark_conf", bad } }, &st);
+        CHECK_EQ(st, 400);
+    }
     (void)post(s.port, "/admin/fn4", json{ { "dspark_conf_rows", 65 } }, &st);
     CHECK_EQ(st, 400);
     (void)post(s.port, "/admin/fn4", json{ { "dspark_conf", 0 }, { "dspark_conf_rows", 0 } }, &st);
