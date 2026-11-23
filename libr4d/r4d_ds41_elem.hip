@@ -4192,7 +4192,8 @@ extern "C" int r4d_rad_mhc_collapse_rmsnorm(const RadArgs* a, RadStream s) {
  * mult = the stock op's), in the stock op's norm partition (THR = r4d_act_threads(rows, n)). r4d_ds41_pcn_rd_ok: whether it
  * applies (asked BEFORE the all-reduce is launched without its assemble): the stock op's checks, PCV's (pcv_ok) and x
  * unpitched (the message). r4d_ds41_pcn_rd: the launch; rb = this rank's scratch (16-byte words), par_word = the instance's
- * parity word (block 0's), slot16 / off[0..4] / sh_max / rank = the launch's geometry, xw 1 = store the peer words into x. */
+ * parity word (block 0's), slot16 / off[0..4] / sh_max / rank = the launch's geometry, xw bit 0 = store the peer words into x,
+ * bit 1 (tp8 loop W51c) = the norm's partition at 1024 threads for every M (mhc_post_collapse_rmsnorm_w1k's), not r4d_act_threads'. */
 namespace {
 struct PcnRd {
     long n, hc, rows;
@@ -4200,7 +4201,7 @@ struct PcnRd {
     int thr;
     float eps, wadd, mult;
 };
-int pcn_rd_geom(const RadArgs* a, PcnRd* g) {
+int pcn_rd_geom(const RadArgs* a, PcnRd* g, bool w1k = false) {
     if (!a || a->n_t < 9) return RAD_E_INVAL;
     const long n = (long)r4d_geti_or(a, "n", 0), hc = (long)r4d_geti_or(a, "hc", 0);
     if (n <= 0 || n > 16384 || hc < 2 || hc > 8) return RAD_E_SHAPE;
@@ -4225,7 +4226,8 @@ int pcn_rd_geom(const RadArgs* a, PcnRd* g) {
     const long long y_ld = r4d_rows_pitch(&y, n, &My);
     if (y_ld < 0) return RAD_E_STRIDE;
     if (My < rows) return RAD_E_SHAPE;
-    const int thr = r4d_act_threads((int)rows, (int)n);
+    /* tp8 loop W51c: w1k = the norm's partition at 1024 threads for every M (mhc_post_collapse_rmsnorm_w1k's, lever BIW) */
+    const int thr = w1k ? 1024 : r4d_act_threads((int)rows, (int)n);
     if (!pcv_ok(xi, h, o, x, y, y_ld, w, n, hc, thr)) return RAD_E_UNSUPPORTED;
     g->n = n; g->hc = hc; g->rows = rows; g->y_ld = y_ld; g->thr = thr;
     g->eps = (float)r4d_getf(a, "eps", 1e-6);
@@ -4238,10 +4240,15 @@ extern "C" int r4d_ds41_pcn_rd_ok(const RadArgs* a) {
     PcnRd g;
     return pcn_rd_geom(a, &g) == RAD_OK ? 1 : 0;
 }
+/* tp8 loop W51c: the same at the 1024-thread partition for every M (ar_mhc_post_collapse_rmsnorm_w1k) */
+extern "C" int r4d_ds41_pcn_rd_ok_w1k(const RadArgs* a) {
+    PcnRd g;
+    return pcn_rd_geom(a, &g, true) == RAD_OK ? 1 : 0;
+}
 extern "C" int r4d_ds41_pcn_rd(const RadArgs* a, RadStream stream, const void* rb, const unsigned* par_word, long slot16,
                                const int* off5, int sh_max, int rank, int xw) {
     PcnRd g;
-    const int rc = pcn_rd_geom(a, &g);
+    const int rc = pcn_rd_geom(a, &g, (xw & 2) != 0);   /* tp8 loop W51c: xw bit 1 = the 1024-thread partition (w1k) */
     if (rc != RAD_OK) return R4D_NO(rc);
     if (!rb || !par_word || !off5 || rank < 0 || rank > 3 || slot16 < 2L * sh_max) return R4D_NO(RAD_E_INVAL);
     R4dPcnRdGeo geo{};
@@ -4261,7 +4268,7 @@ extern "C" int r4d_ds41_pcn_rd(const RadArgs* a, RadStream stream, const void* r
              (const float*)pre.data, (long)pre.stride[0], (long)pre.stride[1], (uint16_t*)x.data,  \
              (uint32_t)x.stride[0], (const void*)w.data, (uint16_t*)y.data, (uint32_t)g.y_ld,      \
              (uint32_t)g.n, (int)g.hc, g.eps, g.wadd, g.mult, (uint32_t)g.rows,                    \
-             (const uint4*)rb, par_word, slot16, geo, xw)
+             (const uint4*)rb, par_word, slot16, geo, xw & 1)
 #define FZ_PCR_T(WF)                                                                               \
     return g.thr == 1024 ? FZ_PCR(WF, 1024) : g.thr == 512 ? FZ_PCR(WF, 512) : FZ_PCR(WF, 256)
     if (w.dtype == RAD_F32) FZ_PCR_T(true);
