@@ -90,13 +90,18 @@ void LaneSet::init(std::vector<Scheduler*> lanes) {
             RAD_INFO("lanes: RADIANCE_PP_LONG_BG=%d (tp8 loop P59b, lever LBG; fn4 pp_long_bg) -- a decode lane's chunk of a prompt that "
                      "continues past it, beside the lane's decode rows, goes as interval-grid pieces to the first %d BG lane(s) that are "
                      "idle (held while none is idle: while pieces of it are in flight, else up to %lld ms, RADIANCE_PP_LONG_BG_HOLD_MS); "
-                     "the home's step keeps its decode rows alone%s%s", fn4::pp_long_bg(), std::min(fn4::long_bg_lanes(fn4::pp_long_bg()), bg_),
+                     "the home's step keeps its decode rows alone%s%s%s", fn4::pp_long_bg(), std::min(fn4::long_bg_lanes(fn4::pp_long_bg()), bg_),
                      (long long)long_hold_ms_,
                      fn4::long_bg_lbt(fn4::pp_long_bg()) ? "; + 16 (tp8 loop R79, LBT): also while a lane's --prefill-interleave hold runs, a "
                                                            "running prompt's next chunk is planned for the idle BG lanes only (lent, or left "
                                                            "out: never home)" : "",
                      fn4::long_bg_lbn(fn4::pp_long_bg()) ? "; + 32 (tp8 loop R79, LBN): no time hold -- with no idle BG lane and nothing "
-                                                           "of it in flight the chunk runs home at once" : "");
+                                                           "of it in flight the chunk runs home at once" : "",
+                     !fn4::long_bg_lbw(fn4::pp_long_bg()) ? ""
+                     : bg_room() == 0 ? "; + 64 (tp8 loop P79b, LBW): an idle BG lane's piece is the span piece an idle engine plans there "
+                                        "(wider than the shared budget: that BG step's one sequence)"
+                                      : "; + 64 (tp8 loop P79b, LBW) acts as 0: RADIANCE_PP_BG_ROOM is raised (newcomers join a busy BG "
+                                        "inbox), so the pieces stay no-span");
         else
             RAD_WARN("lanes: RADIANCE_PP_LONG_BG=%d (tp8 loop P59b) without BG lanes (RADIANCE_PP_BG_LANE): nothing to lend to, a long "
                      "prompt's chunks run as before", fn4::pp_long_bg());
@@ -1253,6 +1258,10 @@ int Scheduler::lane_long_bg(StepEntry& e, int n_bg, bool lbn, bool lbt) {
     const bool hold = lanes_->head_state();
     const int64_t target = s.seq_len();
     const int64_t base = geo_.shared_tok > 0 ? std::min<int64_t>(cfg_.max_tok, geo_.shared_tok) : cfg_.max_tok;
+    /* tp8 loop P79b (lever LBW, fn4 pp_long_bg + 64): an idle BG lane's piece is the span piece an idle engine plans from there (one
+     * process's grid for this prompt alone, as CDP's lent chunks); a piece wider than the shared budget is that BG step's one sequence
+     * (lane_reserve), which a raised BG room (RADIANCE_PP_BG_ROOM: newcomers join a busy BG inbox) would break -- then no-span pieces */
+    const bool lbw = fn4::long_bg_lbw(fn4::pp_long_bg()) && lanes_->bg_room() == 0;
     /* The committed end, below which no piece in flight reads (this step's bump undone): the keep floor, as a lend's */
     int64_t real = r.n_computed;
     for (const auto& [slot, rows] : lane_bump_)
@@ -1275,8 +1284,18 @@ int Scheduler::lane_long_bg(StepEntry& e, int n_bg, bool lbn, bool lbt) {
         const int to = order[j];
         if (!lanes_->is_bg(to) || to - b0 >= n_bg || !lanes_->bg_idle_locked(to)) continue;
         int64_t ck = -1;
-        const int64_t n = lane_alone_chunk(s, r, target, p, &ck, /*no_span=*/true);
-        if (n <= 0 || n > base) {   /* a piece past the shared budget (an interval wider than it): never lent, and no hold for it */
+        int64_t n = lane_alone_chunk(s, r, target, p, &ck, /*no_span=*/true);
+        bool span_piece = false;
+        if (lbw && n > 0 && n <= base) {   /* tp8 loop P79b (LBW): the span piece, if longer (the BG lane is idle: checked above) */
+            int64_t ck2 = -1;
+            const int64_t n2 = lane_alone_chunk(s, r, target, p, &ck2, /*no_span=*/false);
+            if (n2 > n && n2 <= cfg_.max_tok) {
+                n = n2;
+                ck = ck2;
+                span_piece = true;
+            }
+        }
+        if (n <= 0 || (n > base && !span_piece)) {   /* a piece past the shared budget (an interval wider than it): never lent, and no hold for it */
             if (n > base) why = LaneSet::kWideBusy;
             break;
         }
@@ -1327,6 +1346,13 @@ int Scheduler::lane_long_bg(StepEntry& e, int n_bg, bool lbn, bool lbt) {
                      "to idle BG lane %d -- a long prompt's chunks under load go as interval-grid pieces to the first %d BG lane(s) that "
                      "are idle (the first such piece of the run)", (unsigned long long)r.id, (long long)p, (long long)(p + n), lane_, to,
                      std::min(n_bg, lanes_->bg_n()));
+        if (span_piece) {   /* tp8 loop P79b (lever LBW) */
+            ++s.lst.lbw;
+            if (lanes_->note_lbw_locked(n, n > base))
+                RAD_INFO("lanes: lever LBW (fn4 pp_long_bg + 64, tp8 loop P79b): request %llu's piece [%lld, %lld) to idle BG lane %d is the "
+                         "span piece an idle engine plans there (%lld rows; the shared budget %lld) -- the first such piece of the run",
+                         (unsigned long long)r.id, (long long)p, (long long)(p + n), to, (long long)n, (long long)base);
+        }
         undo.to.emplace_back(to, pc.e.ctx_len);
         s.lent += (int32_t)n;
         ++s.lent_pending;
@@ -1893,12 +1919,13 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
     const std::string lbg =
         s.lst.long_bg || s.lst.long_held || s.lst.long_home
             ? fmt("; lever LBG (fn4 pp_long_bg, tp8 loop P59b): %d piece(s) to idle BG lanes, held %d plan(s) for a BG lane, %d MIXED "
-                  "chunk(s) left at home (no idle BG lane, nothing in flight)%s", (int)s.lst.long_bg, (int)s.lst.long_held,
+                  "chunk(s) left at home (no idle BG lane, nothing in flight)%s%s", (int)s.lst.long_bg, (int)s.lst.long_held,
                   (int)s.lst.long_home,
                   s.lst.lbt || s.lst.lbt_none
                       ? fmt("; LBT (+ 16, tp8 loop R79): %d of the pieces lent through its lane's prefill hold, %d such plan(s) lent "
                             "nothing", (int)s.lst.lbt, (int)s.lst.lbt_none).c_str()
-                      : "")
+                      : "",
+                  s.lst.lbw ? fmt("; LBW (+ 64, tp8 loop P79b): %d of the pieces span pieces", (int)s.lst.lbw).c_str() : "")
             : std::string();
     /* tp8 loop P65: the wait at the scheduler split -- the first plan of the lane it waited in after its arrival, the plans of that
      * lane it waited through (the admitting one counted), the first plan of any decode lane after its arrival (the lane), the BG lanes

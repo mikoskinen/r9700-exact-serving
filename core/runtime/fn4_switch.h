@@ -770,6 +770,14 @@
  *                   step + 7-8 decode-only hold steps a cycle and the BG lanes ran 11 steps in 6 min. + 32 (LBN): no time hold
  *                   (RADIANCE_PP_LONG_BG_HOLD_MS acts as 0): with no idle BG lane and nothing of it in flight the chunk runs home at
  *                   once (today's MIXED chunk + hold), so home chunks and BG pieces run side by side. The pieces are LBG's: rule A.
+ *                   + 64 (tp8 loop P79b, LBW): a piece for an IDLE BG lane (empty inbox, no step in flight) is the chunk an idle
+ *                   engine plans from there WITH its span (lane_alone_chunk: one process's grid for this prompt alone, e.g. 4,096
+ *                   rows at --prefill-span 2, as lever CDP lends a lone cold prompt's chunks) instead of the no-span interval piece
+ *                   (<= the shared budget): a piece wider than the shared budget is that BG step's one sequence (lane_reserve; M8's
+ *                   room check keeps newcomers out of its inbox), so not while RADIANCE_PP_BG_ROOM is raised. Why (QUEUE P79b,
+ *                   lq297's burst): a BG pass has a fixed part (~68 ms follower / ~95 ms leader, F44), so twice the rows a pass is
+ *                   half the round trips a BG lane and -10..-15 % node time a prompt row (A). Rule A as CDP / LBG (one process's
+ *                   grid). Any N + 64 with N 1 .. 8, with or without + 16 / + 32.
  *   pp_cold_bg     scheduler, the two-node LEADER (tp8 loop P58, lever CDP; 118 here, after exl3_x6w): N = 1 .. 8 -- a LONE cold
  *                   prompt (its home lane plans a step of prompt rows only and no other lane runs a sequence of its own) lends its
  *                   chunks to the first N BG lanes too where one has an empty inbox, not only to the decode lanes: up to decode
@@ -1216,11 +1224,12 @@ int  sched_pub_inc();
 /* tp8 loop P59b (pp_long_bg, lever LBG): the switch once set, else RADIANCE_PP_LONG_BG at start (0 = off, N = BG lanes); read at every plan of a decode lane. */
 int  pp_long_bg();
 /* tp8 loop R79: pp_long_bg's value = N (1 .. 8 BG lanes) + 16 (LBT: through its lane's --prefill-interleave hold) + 32 (LBN: no time
- * hold), or 0. The lanes, LBT, LBN of a value. */
-inline bool pp_long_bg_ok(int v) { return v == 0 || ((v & 15) >= 1 && (v & 15) <= 8 && (v & ~63) == 0); }
+ * hold) + 64 (tp8 loop P79b, LBW: span pieces on idle BG lanes), or 0. The lanes, LBT, LBN, LBW of a value. */
+inline bool pp_long_bg_ok(int v) { return v == 0 || ((v & 15) >= 1 && (v & 15) <= 8 && (v & ~127) == 0); }
 inline int  long_bg_lanes(int v) { return pp_long_bg_ok(v) ? (v & 15) : 0; }
 inline bool long_bg_lbt(int v) { return long_bg_lanes(v) > 0 && (v & 16) != 0; }
 inline bool long_bg_lbn(int v) { return long_bg_lanes(v) > 0 && (v & 32) != 0; }
+inline bool long_bg_lbw(int v) { return long_bg_lanes(v) > 0 && (v & 64) != 0; }
 /* tp8 loop P65 (pp_wait_steal, lever WST): the switch once set, else RADIANCE_PP_WAIT_STEAL at start (0 = off, D = the lanes' live
  * count bound); read at every plan of a decode lane. */
 int  pp_wait_steal();

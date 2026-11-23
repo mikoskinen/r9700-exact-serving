@@ -466,7 +466,7 @@ int env_pp_cold_bg() {
 }
 
 /* tp8 loop P59b (lever LBG): RADIANCE_PP_LONG_BG=N at start, N 0 .. 8 BG lanes; tp8 loop R79: N + 16 (LBT) / + 32 (LBN) / + 48 with
- * N 1 .. 8 (pp_long_bg_ok; anything else, or unset, is 0). */
+ * N 1 .. 8; tp8 loop P79b: + 64 (LBW) on any of them (pp_long_bg_ok; anything else, or unset, is 0). */
 int env_pp_long_bg() {
     static const int env = [] {
         const char* e = std::getenv("RADIANCE_PP_LONG_BG");
@@ -475,7 +475,8 @@ int env_pp_long_bg() {
         const long v = std::strtol(e, &end, 10);
         if (end && !*end && pp_long_bg_ok((int)v)) return (int)v;
         std::fprintf(stderr, "radiance: RADIANCE_PP_LONG_BG=%s is not 0 .. 8 (the BG lanes a long prompt under load may use) or N + 16 / "
-                             "+ 32 / + 48 with N 1 .. 8 (tp8 loop R79: through the hold / no time hold): 0 (tp8 loop P59b)\n", e);
+                             "+ 32 / + 48 with N 1 .. 8 (tp8 loop R79: through the hold / no time hold), + 64 on any (tp8 loop P79b: span "
+                             "pieces on idle BG lanes): 0 (tp8 loop P59b)\n", e);
         return 0;
     }();
     return env;
@@ -2144,7 +2145,8 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                             "(they go as interval-grid pieces to the first N BG lanes that are idle, the home's step keeping its decode "
                             "rows alone; lever LBG, tp8 loop P59b), + 16 (LBT: also while its lane's --prefill-interleave hold runs, for "
                             "the idle BG lanes only) and / or + 32 (LBN: no time hold -- with no idle BG lane and nothing of it in flight "
-                            "the chunk runs home at once; tp8 loop R79)";
+                            "the chunk runs home at once; tp8 loop R79) and / or + 64 (LBW: an idle BG lane's piece is the span piece an "
+                            "idle engine plans there; tp8 loop P79b)";
             return false;
         }
         return true;

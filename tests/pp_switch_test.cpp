@@ -734,6 +734,9 @@ TEST(pp_long_bg_is_the_leaders_alone_after_sched_pub_inc) {
     for (int v = 0; v <= 8; ++v) CHECK(fn4::check("pp_long_bg", v, &e));
     for (int v : { 17, 24, 33, 40, 49, 56 }) CHECK(fn4::check("pp_long_bg", v, &e));   /* tp8 loop R79: N + 16 (LBT) / + 32 (LBN) / + 48 */
     for (int v : { 16, 32, 48, 57, 64 }) CHECK(!fn4::check("pp_long_bg", v, &e));
+    for (int v : { 65, 66, 72, 82, 98, 114, 120 }) CHECK(fn4::check("pp_long_bg", v, &e));   /* tp8 loop P79b: + 64 (LBW) on any */
+    for (int v : { 80, 96, 112, 121, 128, 129, 130, 192 }) CHECK(!fn4::check("pp_long_bg", v, &e));
+    CHECK(e.find("+ 64 (LBW") != std::string::npos);
     CHECK(!fn4::check("pp_long_bg", 9, &e));
     CHECK(e.find("pp_long_bg takes 0") != std::string::npos);
     CHECK(!fn4::check("pp_long_bg", -1, &e));

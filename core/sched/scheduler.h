@@ -205,6 +205,7 @@ struct SchedReq {
         /* tp8 loop R79 (lever LBT, fn4 pp_long_bg + 16): of long_bg, the pieces lent from a plan under its lane's --prefill-interleave
          * hold; the plans that planned its chunk so and lent nothing (it waited for the hold's end, or a BG lane, as before) */
         int16_t lbt = 0, lbt_none = 0;
+        int16_t lbw = 0;   /* tp8 loop P79b (lever LBW, + 64): of long_bg, the span pieces */
         /* tp8 loop P59 (a): of `home`, the chunks planned in a MIXED step beside its lane's decode sequences (their count and
          * rows summed over those steps), and the home chunks' rows (min / max / sum): a long prompt that arrives under load */
         int32_t mixed = 0, mixed_seqs = 0;

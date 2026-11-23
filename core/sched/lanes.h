@@ -363,6 +363,9 @@ public:
     /* tp8 loop R79 (lever LBT, fn4 pp_long_bg + 16): chunks a decode lane planned through its --prefill-interleave hold for the idle BG
      * lanes (one count a planned entry), of them the ones that lent >= 1 piece (their pieces / rows; also counted in LBG's), and the
      * ones dropped with nothing lent (a refusal, or another such entry took the idle lanes first) */
+    /* tp8 loop P79b (lever LBW, fn4 pp_long_bg + 64): LBG pieces that are the span piece an idle engine plans (longer than the no-span
+     * piece), their rows, those wider than the shared budget (the BG step's one sequence); true the first time (named once a run) */
+    bool note_lbw_locked(int64_t rows, bool wide) { lbw_rows_ += rows; lbw_wide_ += wide ? 1 : 0; return lbw_pieces_++ == 0; }
     void note_lbt_locked(int64_t pieces, int64_t rows) {
         ++lbt_planned_;
         if (pieces > 0) { ++lbt_lent_; lbt_pieces_ += pieces; lbt_rows_ += rows; }
@@ -418,6 +421,7 @@ public:
         int64_t bg_join_yes = 0, bg_join_no = 0, bg_us_row_x100 = 0;
         int64_t long_bg = 0, long_bg_rows = 0, long_held = 0, long_home = 0;   /* tp8 loop P59b (lever LBG) */
         int64_t lbt_planned = 0, lbt_lent = 0, lbt_none = 0, lbt_pieces = 0, lbt_rows = 0;   /* tp8 loop R79 (lever LBT) */
+        int64_t lbw_pieces = 0, lbw_rows = 0, lbw_wide = 0;   /* tp8 loop P79b (lever LBW): span pieces, rows, wider than the shared budget */
         /* tp8 loop P65 (lever WST, fn4 pp_wait_steal D): waiting requests a decode lane's plan took from another decode lane's queue,
          * and the takes refused for the lanes' live-count bound / for want of a free card (a fresh request another lane held) */
         int64_t wst = 0, wst_bound = 0, wst_card = 0;
@@ -471,6 +475,9 @@ public:
         c.lbt_none = lbt_none_;
         c.lbt_pieces = lbt_pieces_;
         c.lbt_rows = lbt_rows_;
+        c.lbw_pieces = lbw_pieces_;
+        c.lbw_rows = lbw_rows_;
+        c.lbw_wide = lbw_wide_;
         c.wst = wst_n_;
         c.wst_bound = wst_bound_;
         c.wst_card = wst_card_;
@@ -511,6 +518,7 @@ private:
     int64_t cold_bg_n_ = 0, cold_bg_rows_ = 0;   /* tp8 loop P58 (lever CDP) */
     int64_t long_bg_n_ = 0, long_bg_rows_ = 0, long_held_ = 0, long_home_ = 0;   /* tp8 loop P59b (lever LBG) */
     int64_t lbt_planned_ = 0, lbt_lent_ = 0, lbt_none_ = 0, lbt_pieces_ = 0, lbt_rows_ = 0;   /* tp8 loop R79 (lever LBT) */
+    int64_t lbw_pieces_ = 0, lbw_rows_ = 0, lbw_wide_ = 0;   /* tp8 loop P79b (lever LBW) */
     int64_t wst_n_ = 0, wst_bound_ = 0, wst_card_ = 0;   /* tp8 loop P65 (lever WST) */
     int64_t wst_held_ = 0, wst_held_hold_ = 0;           /* tp8 loop P76 (lever WSH) */
     int64_t wsl_bound_ = 0;                               /* tp8 loop P80 (lever WSL) */

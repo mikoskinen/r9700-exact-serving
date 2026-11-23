@@ -17144,19 +17144,28 @@ TEST(lanes_long_bg_holds_a_second_long_prompt_for_an_idle_bg_lane) {
  * arm. LBT (+ 16) on top: while lane 0's prefill hold runs (armed by a home MIXED chunk) its plans still lend the prompts' next pieces
  * to the idle BG lanes -- never a prompt row home in a held plan: every lane-0 plan's own prompt rows come from a non-held plan, so the
  * home MIXED chunks are at most LBN's, LBT lent >= 1 piece, and both prompts' chunks still cover [0, n) in order once each with 0 window
- * keys missed, 0 failed / broken (the pieces are LBG's: the one-process grid). The switch takes N + 16 / + 32 / + 48 (N 1 .. 8). */
+ * keys missed, 0 failed / broken (the pieces are LBG's: the one-process grid). The switch takes N + 16 / + 32 / + 48 (N 1 .. 8).
+ * tp8 loop P79b (+ 64 = LBW): an idle BG lane's piece is the span piece an idle engine plans there (4,096 rows at --prefill-span 2,
+ * wider than the 2,112 shared budget: that BG step's one sequence) -- 66 (LBG 2 + LBW) / 114 (50 + LBW, also at a head-state cut):
+ * span pieces lent and counted (wider than the budget), their mean rows above LBG's no-span pieces, the same cover / order / window
+ * checks; 114 needs no more commits than 50 to both first tokens; with RADIANCE_PP_BG_ROOM raised LBW acts as 0 (no span piece). */
 TEST(lanes_long_bg_lbt_lends_through_the_prefill_hold) {
     struct Env {
-        ~Env() { unsetenv("RADIANCE_PP_BG_LANE"); unsetenv("RADIANCE_PP_LONG_BG_HOLD_MS"); }
+        ~Env() { unsetenv("RADIANCE_PP_BG_LANE"); unsetenv("RADIANCE_PP_LONG_BG_HOLD_MS"); unsetenv("RADIANCE_PP_BG_ROOM"); }
     } env;
-    struct Arm { int lbg; const char* hold; const char* name; bool head = false; };
-    int64_t home_env0 = -1, commits_env0 = -1, mixed_env0 = -1, home_lbn = -1;
+    struct Arm { int lbg; const char* hold; const char* name; bool head = false; const char* room = nullptr; };
+    int64_t home_env0 = -1, commits_env0 = -1, mixed_env0 = -1, home_lbn = -1, commits_50 = -1;
     int mixed_lbn = -1;
     for (const Arm arm : { Arm{ 2, "0", "pp_long_bg 2, hold 0 ms (env)" }, Arm{ 2 + 32, nullptr, "pp_long_bg 34 (LBN)" },
                            Arm{ 2 + 16 + 32, nullptr, "pp_long_bg 50 (LBT + LBN)" }, Arm{ 2 + 16, nullptr, "pp_long_bg 18 (LBT)" },
                            Arm{ 1 + 16 + 32, nullptr, "pp_long_bg 49 (LBT + LBN, one BG lane)" },
-                           Arm{ 2 + 16 + 32, nullptr, "pp_long_bg 50 (LBT + LBN), head state (W(h > 0, t))", true } }) {
+                           Arm{ 2 + 16 + 32, nullptr, "pp_long_bg 50 (LBT + LBN), head state (W(h > 0, t))", true },
+                           /* tp8 loop P79b (LBW) */
+                           Arm{ 2 + 64, nullptr, "pp_long_bg 66 (LBW)" }, Arm{ 2 + 16 + 32 + 64, nullptr, "pp_long_bg 114 (LBT + LBN + LBW)" },
+                           Arm{ 2 + 16 + 32 + 64, nullptr, "pp_long_bg 114, head state (W(h > 0, t))", true },
+                           Arm{ 2 + 16 + 32 + 64, nullptr, "pp_long_bg 114, RADIANCE_PP_BG_ROOM=4160 (LBW acts as 0)", false, "4160" } }) {
         setenv("RADIANCE_PP_BG_LANE", "2", 1);
+        if (arm.room) setenv("RADIANCE_PP_BG_ROOM", arm.room, 1); else unsetenv("RADIANCE_PP_BG_ROOM");
         if (arm.hold) setenv("RADIANCE_PP_LONG_BG_HOLD_MS", arm.hold, 1); else unsetenv("RADIANCE_PP_LONG_BG_HOLD_MS");
         DstSwitches restore;
         struct Off { ~Off() { DstSwitches::set("pp_long_bg", 0); } } off;
@@ -17268,25 +17277,41 @@ TEST(lanes_long_bg_lbt_lends_through_the_prefill_hold) {
             CHECK(c.lbt_pieces >= c.lbt_lent);
             CHECK_EQ(c.lbt_planned, c.lbt_lent + c.lbt_none);
             CHECK(home_mixed <= mixed_lbn);
+            commits_50 = commits;
         } else if (arm.lbg == 49 || arm.head) {
             CHECK_EQ(c.lbt_planned, c.lbt_lent + c.lbt_none);
         }
+        /* tp8 loop P79b (LBW): span pieces lent (wider than the 2,112 shared budget), longer on average than LBG's no-span pieces */
+        if ((arm.lbg & 64) && !arm.room) {
+            CHECK(c.lbw_pieces > 0);
+            CHECK(c.lbw_wide > 0);
+            CHECK(c.lbw_pieces <= c.long_bg);
+            CHECK(c.long_bg_rows > 2112 * c.long_bg / 2);
+            CHECK(c.lbw_rows > 2112 * c.lbw_pieces);
+            if (arm.lbg == 114 && !arm.head) CHECK(commits <= commits_50);
+        } else {
+            CHECK_EQ(c.lbw_pieces, (int64_t)0);   /* off, or a raised BG room: LBW acts as 0 */
+        }
         fprintf(stderr, "    DS geometry, 4 lanes BG 2, %s: two long prompts (%d / %d tokens) beside three decoders: %lld LBG pieces (%lld "
                         "rows), %lld plans held, %lld MIXED chunks left at home, %d home MIXED steps; LBT planned %lld, lent %lld (%lld "
-                        "pieces, %lld rows), none %lld; both first tokens after %lld commits, %lld window keys missed\n", arm.name, n1, n2,
+                        "pieces, %lld rows), none %lld; LBW span pieces %lld (%lld rows, %lld wider than the shared budget); both first "
+                        "tokens after %lld commits, %lld window keys missed\n", arm.name, n1, n2,
                 (long long)c.long_bg, (long long)c.long_bg_rows, (long long)c.long_held, (long long)c.long_home, home_mixed,
                 (long long)c.lbt_planned, (long long)c.lbt_lent, (long long)c.lbt_pieces, (long long)c.lbt_rows, (long long)c.lbt_none,
-                (long long)commits, (long long)misses);
+                (long long)c.lbw_pieces, (long long)c.lbw_rows, (long long)c.lbw_wide, (long long)commits, (long long)misses);
     }
-    /* the switch's range: N + 16 / + 32 / + 48 with N 1 .. 8; 16 / 32 / 48 alone (no lanes), 9, 64 and -1 refused */
+    /* the switch's range: N + 16 / + 32 / + 48 with N 1 .. 8; 16 / 32 / 48 alone (no lanes), 9, 64 and -1 refused; tp8 loop P79b: + 64
+     * on any of them taken (65 .. 72, 114, 120), 64 / 80 / 128 refused */
     std::string e;
-    for (int v : { 0, 1, 8, 17, 24, 33, 40, 49, 56 }) CHECK(fn4::check("pp_long_bg", v, &e));
-    for (int v : { -1, 9, 15, 16, 25, 32, 48, 57, 64, 65 }) CHECK(!fn4::check("pp_long_bg", v, &e));
+    for (int v : { 0, 1, 8, 17, 24, 33, 40, 49, 56, 65, 72, 114, 120 }) CHECK(fn4::check("pp_long_bg", v, &e));
+    for (int v : { -1, 9, 15, 16, 25, 32, 48, 57, 64, 80, 128, 129 }) CHECK(!fn4::check("pp_long_bg", v, &e));
     CHECK(e.find("+ 16 (LBT") != std::string::npos);
     CHECK_EQ(fn4::long_bg_lanes(50), 2);
     CHECK(fn4::long_bg_lbt(50) && fn4::long_bg_lbn(50));
     CHECK(fn4::long_bg_lbt(18) && !fn4::long_bg_lbn(18));
     CHECK(!fn4::long_bg_lbt(2) && !fn4::long_bg_lbn(34 - 32));
+    CHECK(fn4::long_bg_lbw(66) && fn4::long_bg_lbw(114) && !fn4::long_bg_lbw(50) && !fn4::long_bg_lbw(64));
+    CHECK_EQ(fn4::long_bg_lanes(114), 2);
 }
 
 /* tp8 dev D11 (RADIANCE_PP_BG_HOLD_MS=N with RADIANCE_PP_BG_LANE=1): two newcomers planned beside decode rows in one round (lane

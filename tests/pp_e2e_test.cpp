@@ -1988,6 +1988,109 @@ TEST(p79_a_burst_of_long_prompts_beside_decode_serves_one_process_tokens_with_lb
     }
 }
 
+/* tp8 loop P79b (lever LBW, fn4 pp_long_bg + 64; PREFILL round 80): the burst in the SPAN geometry with a chunk grid (--max-num-batched-tokens
+ * 2112, --prefill-span 2, --checkpoint-interval 1024 on the NGRAM world, RADIANCE_LLAMA_TEST_NGRAM=0,2: the CONV ids window is state, so
+ * chunks end on the interval grid and spans exist as DeepSeek's (shared budget 1088, a no-span piece <= 1,024 rows, a span piece 2,048:
+ * DeepSeek's grid halved; a window group alone gives no span) -- four cold prompts of 3,000-4,200 tokens at once while two requests decode,
+ * --prefill-interleave 8. Arms: lb (RADIANCE_PP_LONG_BG=2: no-span pieces), lbw (66 = LBG 2 + LBW: an idle BG lane's piece is the span piece
+ * an idle engine plans there, wider than the shared budget = that BG step's one sequence), lbwt (114 = 50 + LBW) at BEST's lane shape (4
+ * lanes, BG lanes 2, follower segments, READY_FIRST) at the wrap-around cut W(1,3) (CONV state in the head: a snapshot piece holds its
+ * sequence to its commit), lbw2 (66) at W(2,4) and lbw1 (65) at 3 lanes BG 1 W(1,3): every request = one process's tokens on the same flags
+ * (the pieces are the one-process grid: rule A, as CDP's lent chunks), the start line names + 64, the run-end line counts the span pieces
+ * (how many arise is timing: > 0 over the LBW arms required). No KV copy stand-in here (llama_fp8 refuses it beside the CONV state; the
+ * follower mirrors the snapshots; p79 checks LBG's KV copies byte-equal without a grid, where LBW has no span piece to give). */
+TEST(p79b_span_pieces_on_idle_bg_lanes_in_a_burst_serve_one_process_tokens) {
+    REQUIRE(worldng().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "2112", "--max-model-len", "8192",
+                                           "--prefill-span", "2", "--checkpoint-interval", "1024", "--prefill-interleave", "8" };
+    const std::vector<std::string> swa = { "RADIANCE_LLAMA_TEST_NGRAM=0,2" };
+    const std::vector<int32_t> d1 = prompt_ids(7951, 40), d2 = prompt_ids(7952, 52);
+    std::vector<std::vector<int32_t>> burst;
+    for (int k = 0; k < 4; ++k) burst.push_back(prompt_ids(7960 + k, 3000 + 400 * k));
+    double wall_ms = 0;
+    auto load = [&](int port) {
+        std::vector<std::vector<int32_t>> out(2 + burst.size());
+        auto f1 = std::async(std::launch::async, [&] { return complete(port, d1, 200); });
+        auto f2 = std::async(std::launch::async, [&] { return complete(port, d2, 200); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<std::future<std::vector<int32_t>>> fb;
+        for (const auto& p : burst) fb.push_back(std::async(std::launch::async, [&, p] { return complete(port, p, 12); }));
+        for (size_t k = 0; k < fb.size(); ++k) out[2 + k] = fb[k].get();
+        wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        out[0] = f1.get();
+        out[1] = f2.get();
+        return out;
+    };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        one.model = worldng().llama_rad;
+        REQUIRE(one.start("", ext, swa));
+        ref = load(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    struct Arm { const char* name; int lanes; const char* cut; int bg; const char* lbg; };
+    long long lbw_all = 0;
+    for (const Arm arm : { Arm{ "lb", 4, "1,3", 2, "2" }, Arm{ "lbw", 4, "1,3", 2, "66" }, Arm{ "lbwt", 4, "1,3", 2, "114" },
+                           Arm{ "lbw2", 4, "2,4", 2, "66" }, Arm{ "lbw1", 3, "1,3", 1, "65" } }) {
+        /* no KV copy stand-in: llama_fp8 refuses it beside RADIANCE_LLAMA_TEST_NGRAM (the follower mirrors the snapshots instead) */
+        std::vector<std::string> env = { "RADIANCE_LLAMA_TEST_NGRAM=0,2", "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                                         "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_SEG_AHEAD=0",
+                                         "RADIANCE_PP_BG_LANE=" + std::to_string(arm.bg), std::string("RADIANCE_PP_LONG_BG=") + arm.lbg };
+        Serving sv;
+        sv.model = worldng().llama_rad;
+        REQUIRE(sv.start(arm.cut, cat(ext, { "--pp-lanes", std::to_string(arm.lanes) }), env));
+        const std::vector<std::vector<int32_t>> got = load(sv.port);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        const bool kv_equal = flog.find("NOT the owner's bytes") == std::string::npos;
+        long long lbg = -1, lbw = -1, lbw_rows = 0, lbw_wide = 0;
+        if (const size_t q = llog.find("; lever LBG (fn4 pp_long_bg "); q != std::string::npos) {
+            int v = 0;
+            (void)std::sscanf(llog.c_str() + q, "; lever LBG (fn4 pp_long_bg %d now, tp8 loop P59b): %lld", &v, &lbg);
+        }
+        /* the run line's (the requests' lanes lines carry their own 'LBW (+ 64' part: the first one that parses whole) */
+        for (size_t q = llog.find("; LBW (+ 64, tp8 loop P79b): "); q != std::string::npos; q = llog.find("; LBW (+ 64, tp8 loop P79b): ", q + 1))
+            if (std::sscanf(llog.c_str() + q, "; LBW (+ 64, tp8 loop P79b): %lld of the pieces the span piece an idle engine plans (%lld rows, %lld",
+                            &lbw, &lbw_rows, &lbw_wide) == 3)
+                break;
+            else
+                lbw = -1;
+        const bool w = (std::atoi(arm.lbg) & 64) != 0;
+        fprintf(stderr, "    %-4s (%d lanes W(%s), BG lanes %d, pp_long_bg %s): %d of %zu requests differ; KV copy %s; the burst of %zu prompts "
+                        "in %.0f ms; LBG pieces %lld, LBW span pieces %lld (%lld rows, %lld wider than the 1,088 shared budget)\n", arm.name,
+                arm.lanes, arm.cut, arm.bg, arm.lbg, differ, ref.size(), kv_equal ? "byte-equal" : "DIFFERS", burst.size(), wall_ms, lbg, lbw,
+                lbw_rows, lbw_wide);
+        CHECK_EQ(differ, 0);
+        CHECK(kv_equal);
+        CHECK(lbg >= 1);
+        if (w) {
+            CHECK(lbw >= 0);   /* the run line's part */
+            CHECK(llog.find("+ 64 (tp8 loop P79b, LBW): an idle BG lane's piece is the span piece") != std::string::npos);   /* start line */
+            if (lbw > 0) { lbw_all += lbw; CHECK(lbw_rows > 1088 * lbw); }
+        } else {
+            CHECK(lbw < 0);
+        }
+        if (differ || lbg < 1) {
+            fprintf(stderr, "    leader:\n%s\n", tail(llog, 30).c_str());
+            for (size_t at = llog.find("I lanes: request "); at != std::string::npos; at = llog.find("I lanes: request ", at + 1))
+                fprintf(stderr, "    %s\n", llog.substr(at, std::min<size_t>(700, llog.find('\n', at) - at)).c_str());
+        }
+    }
+    fprintf(stderr, "    LBW span pieces over the four LBW arms: %lld\n", lbw_all);
+    CHECK(lbw_all > 0);
+}
+
 /* tp8 loop P65 (lever WST, fn4 pp_wait_steal = core switch 121, RADIANCE_PP_WAIT_STEAL its start value): a closed loop -- four clients,
  * each sending its next request when its last one ends (three each), so a newcomer lands on the lane that just lost a request -- at
  * BEST's lane shape (4 lanes, BG lanes 2, follower segments, READY_FIRST) at the wrap-around cut W(1,3) with the KV copy checked
