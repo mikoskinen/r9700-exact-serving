@@ -721,9 +721,9 @@ void Scheduler::lane_split_own() {
                                                                          : cfg_.max_tok;
     /* tp8 dev M8: the BG lanes (RADIANCE_PP_BG_LANE=k) -- whole newcomers beside decode rows go to them; they lend nothing */
     const bool bg = lanes_->bg_lane() >= 0;
-    /* tp8 loop P58 (lever CDP, fn4 pp_cold_bg 1): a LONE cold prompt -- this lane plans no decode row and no other lane runs a
-     * sequence of its own -- lends its chunks to the BG lanes too, each with an empty inbox (its step in flight, if any, is then
-     * one of these chunks: nothing else is running), so up to --pp-lanes chunks are in flight, not the decode lanes' count, and
+    /* tp8 loop P58 (lever CDP, fn4 pp_cold_bg N): a LONE cold prompt -- this lane plans no decode row and no other lane runs a
+     * sequence of its own -- lends its chunks to the first N BG lanes too, each with an empty inbox (its step in flight, if any, is
+     * then one of these chunks: nothing else is running), so up to decode lanes + N chunks are in flight, not the decode lanes', and
      * the lane round trip (head, X1, the follower's pass, X2, tail, plan) stops gating the next head. The chunks are the walk's
      * own (lane_alone_chunk: the one-process grid), so the tokens are one process's (rule A); a KV refusal stops the walk as
      * before. 0 = M8's rule (a cold prompt's chunks keep to the decode lanes). */
@@ -804,8 +804,10 @@ void Scheduler::lane_split_own() {
             const int to = order[j];
             const bool to_bg = lanes_->is_bg(to) || lanes_->relay_bg(to);
             /* tp8 dev M8: a cold prompt's chunks keep to the decode lanes (tp8 MERGE: and off a relay lane); tp8 loop P58: a lone
-             * one's also go to a BG lane with an empty inbox under fn4 pp_cold_bg 1 (never a relay lane, never a D piece) */
-            if (to_bg && !(cold_bg && !dpiece && !lanes_->relay_bg(to) && lanes_->inbox_n_locked(to) == 0)) continue;
+             * one's also go to the first N BG lanes with an empty inbox under fn4 pp_cold_bg N (never a relay lane, never a D piece) */
+            if (to_bg && !(cold_bg && !dpiece && !lanes_->relay_bg(to) && to - lanes_->bg_lane() < fn4::pp_cold_bg() &&
+                           lanes_->inbox_n_locked(to) == 0))
+                continue;
             int64_t ck = -1;
             const int64_t n = dpiece ? lane_d_piece(s, p, &ck) : lane_alone_chunk(s, r, target, p, &ck);
             if (n <= 0) break;
@@ -856,10 +858,11 @@ void Scheduler::lane_split_own() {
             if (to_bg) {
                 ++s.lst.lent_bg;
                 if (lanes_->note_cold_bg_locked(n))
-                    RAD_INFO("lanes: lever CDP (fn4 pp_cold_bg 1, tp8 loop P58): request %llu's chunk [%lld, %lld) lent to the idle BG "
-                             "lane %d -- a lone cold prompt's chunks go to the BG lanes too (up to %d in flight), run whole on the "
-                             "follower (the first such chunk of the run)", (unsigned long long)r.id, (long long)p,
-                             (long long)(p + n), to, n_lanes_);
+                    RAD_INFO("lanes: lever CDP (fn4 pp_cold_bg, tp8 loop P58): request %llu's chunk [%lld, %lld) lent to BG "
+                             "lane %d -- a lone cold prompt's chunks go to the first %d BG lane(s) too (up to %d in flight), run whole "
+                             "on the follower (the first such chunk of the run)", (unsigned long long)r.id, (long long)p,
+                             (long long)(p + n), to, std::min(fn4::pp_cold_bg(), lanes_->bg_n()),
+                             n_lanes_ - lanes_->bg_n() + std::min(fn4::pp_cold_bg(), lanes_->bg_n()));
             }
             undo.to.emplace_back(to, pc.e.ctx_len);
             s.lent += (int32_t)n;
@@ -1284,7 +1287,7 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
              "%s; first chunk's plan to its first token %.1f ms; at the scheduler %.1f ms before that plan (admitted after %.1f "
              "ms; -1 = not stamped)%s", (unsigned long long)s.req->id,
              (long long)s.req->prompt.size(), (int)s.lst.home, lane_, (int)s.lst.lent,
-             s.lst.lent_bg ? fmt(" (%d of them to idle BG lanes: lever CDP, fn4 pp_cold_bg 1)", (int)s.lst.lent_bg).c_str() : "",
+             s.lst.lent_bg ? fmt(" (%d of them to BG lanes: lever CDP, fn4 pp_cold_bg)", (int)s.lst.lent_bg).c_str() : "",
              why.empty() ? "every chunk after a home chunk lent" : why.c_str(),
              (double)(mono_us() - s.lst.t0_us) / 1000.0, wait_ms, adm_ms,
              s.lst.srf_out || s.lst.srf_held

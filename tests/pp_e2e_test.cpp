@@ -1230,10 +1230,10 @@ TEST(a_cold_prompt_at_two_lanes_is_one_processes_tokens_and_chunk_plan) {
 
 /* tp8 loop P58 (lever CDP, fn4 pp_cold_bg = core switch 118, RADIANCE_PP_COLD_BG its start value): a LONE cold prompt lends its
  * chunks to the idle BG lanes too. BEST's lane form (--pp-lanes 4 with two BG lanes, SEG_LAYERS segments, READY_FIRST) at W(0,2)
- * and the wrap-around cut W(1,3) with the KV copy checked, and 3 lanes with one BG lane at W(0,2); one start each with the env on,
- * then the switch 0 and 1 again in process (POST /admin/fn4): four multi-chunk prompts in turn -- two cold, a prefix hit on the first
+ * and the wrap-around cut W(1,3) with the KV copy checked, and 3 lanes with one BG lane at W(0,2); one start each with the env at 2
+ * (both BG lanes), then the switch 0 and 1 (one BG lane) in process (POST /admin/fn4): four multi-chunk prompts in turn -- two cold, a prefix hit on the first
  * one's rows with its own cold rest, a third cold one -- serve one process's greedy tokens AND its chunk plan in every arm; at 1 the
- * leader names the lever and lends chunks to BG lanes ('of them to idle BG lanes'), the follower runs those steps WHOLE (frame bit
+ * leader names the lever and lends chunks to BG lanes ('of them to BG lanes'), the follower runs those steps WHOLE (frame bit
  * 128: its lever line, and no split pass for them), every KV copy byte-equal. */
 TEST(p58_cold_bg_lends_a_lone_cold_prompts_chunks_to_idle_bg_lanes_with_one_process_tokens_and_plan) {
     REQUIRE(world().ok);
@@ -1263,7 +1263,7 @@ TEST(p58_cold_bg_lends_a_lone_cold_prompts_chunks_to_idle_bg_lanes_with_one_proc
     CHECK(ref_plan.size() >= 12);
     struct Arm { int lanes; const char* cut; int bg; };
     for (const Arm arm : { Arm{ 4, "0,2", 2 }, Arm{ 4, "1,3", 2 }, Arm{ 3, "0,2", 1 } }) {
-        std::vector<std::string> env = cat(kSplitEnv, { "RADIANCE_LOG_STEPS=1", "RADIANCE_PP_COLD_BG=1", "RADIANCE_PP_SEG_AHEAD=0",
+        std::vector<std::string> env = cat(kSplitEnv, { "RADIANCE_LOG_STEPS=1", "RADIANCE_PP_COLD_BG=2", "RADIANCE_PP_SEG_AHEAD=0",
                                                         "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_READY_FIRST=1",
                                                         "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" });
         env.push_back(arm.bg == 1 ? "RADIANCE_PP_BG_LANE=1" : "RADIANCE_PP_BG_LANE=2");
@@ -1286,7 +1286,7 @@ TEST(p58_cold_bg_lends_a_lone_cold_prompts_chunks_to_idle_bg_lanes_with_one_proc
         {   /* a value out of range is refused by name */
             Call cl;
             std::string out;
-            const int st = cl.send(sv.port, "/admin/fn4", json{ { "pp_cold_bg", 2 } }.dump()) ? cl.read(&out) : -1;
+            const int st = cl.send(sv.port, "/admin/fn4", json{ { "pp_cold_bg", 9 } }.dump()) ? cl.read(&out) : -1;
             CHECK(st != 200);
             CHECK(out.find("pp_cold_bg takes 0") != std::string::npos);
         }
@@ -1304,7 +1304,7 @@ TEST(p58_cold_bg_lends_a_lone_cold_prompts_chunks_to_idle_bg_lanes_with_one_proc
         /* the chunks lent to BG lanes, from the prompts' lanes lines */
         long long to_bg = 0;
         int prompts_bg = 0;
-        const char* key = " of them to idle BG lanes: lever CDP";
+        const char* key = " of them to BG lanes: lever CDP";
         for (size_t at = llog.find(key); at != std::string::npos; at = llog.find(key, at + 1)) {
             const size_t o = llog.rfind(" (", at);
             if (o != std::string::npos) to_bg += std::atoll(llog.c_str() + o + 2);
@@ -1325,8 +1325,9 @@ TEST(p58_cold_bg_lends_a_lone_cold_prompts_chunks_to_idle_bg_lanes_with_one_proc
         CHECK_EQ(differ, 0);
         CHECK(plan == ref_plan);
         CHECK_EQ(posts, 2);
-        CHECK(llog.find("lanes: lever CDP (fn4 pp_cold_bg 1, tp8 loop P58)") != std::string::npos);
-        CHECK_EQ(prompts_bg, 3);   /* the first, second and fourth prompts ran at 1; the third (switch 0) lends none to a BG lane */
+        CHECK(llog.find("lanes: lever CDP (fn4 pp_cold_bg, tp8 loop P58)") != std::string::npos);
+        CHECK_EQ(prompts_bg, 3);   /* the first, second (2) and fourth (1) prompts lend to BG lanes; the third (switch 0) none */
+        CHECK(llog.find("lent to BG lane " + std::to_string(arm.lanes - arm.bg)) != std::string::npos);
         CHECK_EQ(fsplit, 0LL);
         CHECK(to_bg > 0);
         CHECK_EQ(whole, 1LL);    /* named once a run */

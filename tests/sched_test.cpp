@@ -15866,7 +15866,8 @@ TEST(lanes_cold_bg_lends_a_lone_cold_prompts_chunks_to_the_idle_bg_lanes_too) {
         ~Env() { unsetenv("RADIANCE_PP_BG_LANE"); }
     } env;
     struct Run { std::vector<std::pair<int, int>> got; std::vector<int> lane_of; int depth = 0, bg_chunks = 0, cold_steps = 0,
-                 cold_steps_wrong = 0, failed = 0; int64_t misses = 0, cold_bg = 0, kv_refused = 0; };
+                 cold_steps_wrong = 0, failed = 0, max_bg_lane = -1; int64_t misses = 0, cold_bg = 0, kv_refused = 0;
+                 std::vector<int> at_commit; /* lanes holding a chunk of the prompt at each commit */ };
     /* run_cold's loop, also naming each chunk's lane, the most lanes holding a chunk of the prompt at once, and the BG lanes'
      * cold_bg_step marks; `other` (>= 0): a decoding request on lane 1 beside it */
     const auto go = [](Lanes& L, int lanes, uint64_t s, bool want_cold) {
@@ -15895,7 +15896,7 @@ TEST(lanes_cold_bg_lends_a_lone_cold_prompts_chunks_to_the_idle_bg_lanes_too) {
                         o.got.emplace_back(e.ctx_len, e.ctx_len + e.n_tokens);
                         o.lane_of.push_back(l);
                         mine = true;
-                        if (L.set.is_bg(l)) ++o.bg_chunks;
+                        if (L.set.is_bg(l)) { ++o.bg_chunks; o.max_bg_lane = std::max(o.max_bg_lane, l); }
                     }
                 if (L.at(l).cold_bg_step()) ++o.cold_steps;
                 if (L.at(l).cold_bg_step() != (want_cold && mine && L.set.is_bg(l))) ++o.cold_steps_wrong;
@@ -15909,6 +15910,11 @@ TEST(lanes_cold_bg_lends_a_lone_cold_prompts_chunks_to_the_idle_bg_lanes_too) {
                 todo.insert(todo.begin() + (ptrdiff_t)at + 1, idle_after.begin(), idle_after.end());
             }
             if (fifo.empty()) break;
+            {
+                int dnow = 0;
+                for (char h : holds) dnow += h;
+                if (dnow > 0) o.at_commit.push_back(dnow);
+            }
             const int l = fifo.front();
             fifo.erase(fifo.begin());
             if (L.commit(l, 5) < 0) ++o.failed;
@@ -15921,11 +15927,14 @@ TEST(lanes_cold_bg_lends_a_lone_cold_prompts_chunks_to_the_idle_bg_lanes_too) {
         o.kv_refused = L.set.counts().why[LaneSet::kKv];
         return o;
     };
-    for (const int geo : { 0, 1, 2 }) {   /* 2: geometry 0 with the window pool the keep floor reaches (a lend refused for KV) */
-        const int n_prompt = geo == 1 ? 20000 : 700;
+    /* geometry 2: geometry 0 with the window pool the keep floor reaches (a lend refused for KV); 3: a pool of about four chunks
+     * from the keep floor (the DS line's 18,112 window tokens at 4096-row chunks): one BG lane (3 in flight + 1 in an inbox) keeps
+     * its depth, two BG lanes overfill the pool with chunks in flight and the lanes run dry until the home plans again */
+    for (const int geo : { 0, 1, 2, 3 }) {
+        const int n_prompt = geo == 1 ? 20000 : geo == 3 ? 1000 : 700;
         std::vector<std::pair<int, int>> ref;
         for (const int lanes : { 1, 4 })
-            for (const int cold : { 0, 1 })
+            for (const int cold : { 0, 1, 2 })
                 for (const int other : { 0, 1 }) {
                     if (lanes == 1 && (cold || other)) continue;
                     if (lanes == 4) setenv("RADIANCE_PP_BG_LANE", "2", 1); else unsetenv("RADIANCE_PP_BG_LANE");
@@ -15936,6 +15945,7 @@ TEST(lanes_cold_bg_lends_a_lone_cold_prompts_chunks_to_the_idle_bg_lanes_too) {
                         L.win = 16;
                         L.seqs = 8;
                         if (geo == 2) L.win_pool = 8 * ((16 + 15) / 16 + 2) + 64 / 16;   /* lanes_a_lone_cold_prompt_fits_the_window_pool_*'s */
+                        if (geo == 3) L.win_pool = 20;   /* ~4.7 chunks of 64 from the keep floor (the DS line: 18,112 / 4096 = ~4.4) */
                     } else {
                         L.grid = 2048;
                         L.cfg.prefill_span = 2;
@@ -15960,7 +15970,7 @@ TEST(lanes_cold_bg_lends_a_lone_cold_prompts_chunks_to_the_idle_bg_lanes_too) {
                     }
                     const uint64_t s = L.submit(0, n_prompt, 2);
                     REQUIRE(s != 0);
-                    const Run o = go(L, lanes, s, cold == 1 && !other);
+                    const Run o = go(L, lanes, s, cold > 0 && !other);
                     CHECK_EQ(o.failed, 0);
                     CHECK_EQ(o.misses, (int64_t)0);
                     CHECK(L.set.broken().empty());
@@ -15977,8 +15987,27 @@ TEST(lanes_cold_bg_lends_a_lone_cold_prompts_chunks_to_the_idle_bg_lanes_too) {
                             CHECK(o.bg_chunks > 0);
                             CHECK_EQ((int64_t)o.bg_chunks, o.cold_bg);
                             CHECK_EQ(o.cold_steps, o.bg_chunks);
-                            if (geo != 2) CHECK(o.depth > 2);   /* more than the two decode lanes' chunks in flight */
-                            if (geo == 2) CHECK(o.kv_refused > 0);   /* the deeper walk meets the window pool: refused, never failed */
+                            CHECK(o.max_bg_lane < 2 + cold);   /* only the first `cold` BG lanes take a chunk */
+                            if (geo < 2) CHECK_EQ(o.depth, 2 + cold);   /* decode lanes + N chunks in flight */
+                            if (geo == 2) CHECK(o.kv_refused > 0 || cold == 1);   /* the deeper walk meets the window pool: refused, never failed */
+                            if (geo == 3) {   /* one BG lane: never below the decode lanes' 2 in the body; two: the pool runs dry (1) */
+                                int lo = 99;
+                                double mean = 0;
+                                for (size_t k = 0; k < o.at_commit.size(); ++k) {
+                                    mean += o.at_commit[k];
+                                    if (k >= 3 && k + 3 < o.at_commit.size()) lo = std::min(lo, o.at_commit[k]);
+                                }
+                                mean /= (double)std::max<size_t>(1, o.at_commit.size());
+                                CHECK(o.kv_refused > 0);
+                                if (cold == 1) {
+                                    CHECK_EQ(o.depth, 3);
+                                    CHECK(lo >= 2);
+                                    CHECK(mean > 2.4);
+                                } else {
+                                    CHECK_EQ(o.depth, 4);
+                                    CHECK(lo <= 1);   /* the trap the window note in fn4_switch.h names: RADIANCE_PP_WIN_STEPS first */
+                                }
+                            }
                         } else {
                             CHECK_EQ(o.cold_bg, (int64_t)0);
                             CHECK_EQ(o.bg_chunks, 0);
@@ -15986,10 +16015,19 @@ TEST(lanes_cold_bg_lends_a_lone_cold_prompts_chunks_to_the_idle_bg_lanes_too) {
                             CHECK(o.depth <= 2);
                         }
                     }
-                    fprintf(stderr, "    %s, %d lanes, pp_cold_bg %d%s: %zu chunks (one lane %zu), on BG lanes %d, most in flight %d, "
-                                    "%lld window keys missed, %lld lend(s) refused for KV\n", geo == 0 ? "64-row chunks" : geo == 2 ? "64-row chunks, window pool from the keep floor" : "DS geometry",
-                            lanes, cold, other ? " beside lane 1's decoder" : "", o.got.size(), ref.size(), o.bg_chunks, o.depth,
-                            (long long)o.misses, (long long)o.kv_refused);
+                    double mean = 0;
+                    int lo = 99;
+                    for (size_t k = 0; k < o.at_commit.size(); ++k) {
+                        mean += o.at_commit[k];
+                        if (k >= 3 && k + 3 < o.at_commit.size()) lo = std::min(lo, o.at_commit[k]);
+                    }
+                    if (!o.at_commit.empty()) mean /= (double)o.at_commit.size();
+                    fprintf(stderr, "    %s, %d lanes, pp_cold_bg %d%s: %zu chunks (one lane %zu), on BG lanes %d, most in flight %d, at a "
+                                    "commit %.2f on average and at least %d in the body, %lld window keys missed, %lld lend(s) refused for KV\n",
+                            geo == 0 ? "64-row chunks" : geo == 2 ? "64-row chunks, window pool from the keep floor"
+                            : geo == 3 ? "64-row chunks, a four-chunk window pool" : "DS geometry",
+                            lanes, cold, other ? " beside lane 1's decoder" : "", o.got.size(), ref.size(), o.bg_chunks, o.depth, mean,
+                            lo == 99 ? 0 : lo, (long long)o.misses, (long long)o.kv_refused);
                 }
     }
 }

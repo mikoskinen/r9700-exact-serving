@@ -659,7 +659,7 @@ TEST(exl3_x6w_is_the_exl3r4d_plugins_switch_after_sample_narrow) {
 
 /* tp8 loop P58 (lever CDP): pp_cold_bg is switch 118, after exl3_x6w, the leader's scheduler's alone (its lending walk; the follower
  * reads frame bit 128, not the switch): a follower takes the leader's record of it without asking for it, nothing is skipped and
- * its own value stays the start's (0 here); 0 / 1 are taken, anything else is refused by name. */
+ * its own value stays the start's (0 here); 0 .. 8 (the BG lanes a lone cold prompt may use) are taken, anything else is refused by name. */
 TEST(pp_cold_bg_is_the_leaders_alone_after_exl3_x6w) {
     const int i = fn4::switch_index("pp_cold_bg");
     REQUIRE(i == (int)fn4::kPpColdBg);
@@ -672,8 +672,10 @@ TEST(pp_cold_bg_is_the_leaders_alone_after_exl3_x6w) {
     std::string e;
     CHECK(fn4::check("pp_cold_bg", 0, &e));
     CHECK(fn4::check("pp_cold_bg", 1, &e));
-    CHECK(!fn4::check("pp_cold_bg", 2, &e));
-    CHECK(e.find("pp_cold_bg") != std::string::npos);
+    CHECK(fn4::check("pp_cold_bg", 2, &e));
+    CHECK(fn4::check("pp_cold_bg", 8, &e));
+    CHECK(!fn4::check("pp_cold_bg", 9, &e));
+    CHECK(e.find("pp_cold_bg takes 0") != std::string::npos);
     CHECK(!fn4::check("pp_cold_bg", -1, &e));
     std::vector<uint32_t> count(fn4::kSwitches, 0), taken(fn4::kSwitches, 0);
     std::vector<int32_t> value(fn4::kSwitches, 0);

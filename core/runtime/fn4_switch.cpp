@@ -449,11 +449,14 @@ int env_host_spin() {
     return env;
 }
 
-/* tp8 loop P58 (lever CDP): RADIANCE_PP_COLD_BG=1 at start (anything else, or unset, is 0). */
+/* tp8 loop P58 (lever CDP): RADIANCE_PP_COLD_BG=N at start, N 0 .. 8 BG lanes (anything else, or unset, is 0). */
 int env_pp_cold_bg() {
     static const int env = [] {
         const char* e = std::getenv("RADIANCE_PP_COLD_BG");
-        return e && !std::strcmp(e, "1") ? 1 : 0;
+        if (!e || !*e) return 0;
+        if (e[1] == 0 && e[0] >= '0' && e[0] <= '8') return e[0] - '0';
+        std::fprintf(stderr, "radiance: RADIANCE_PP_COLD_BG=%s is not 0 .. 8 (the BG lanes a lone cold prompt may use): 0 (tp8 loop P58)\n", e);
+        return 0;
     }();
     return env;
 }
@@ -1934,9 +1937,10 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kPpColdBg) {          /* tp8 loop P58: the leader's scheduler, read at every lending walk */
-        if (v != 0 && v != 1) {
-            if (err) *err = "pp_cold_bg takes 0 (a lone cold prompt's chunks keep to the decode lanes, as before) or 1 (they also go to "
-                            "the idle BG lanes, so up to --pp-lanes chunks are in flight; lever CDP, tp8 loop P58)";
+        if (v < 0 || v > 8) {
+            if (err) *err = "pp_cold_bg takes 0 (a lone cold prompt's chunks keep to the decode lanes, as before) or N = 1 .. 8 (they also "
+                            "go to the first N BG lanes where one has an empty inbox: up to decode lanes + N chunks in flight; lever CDP, "
+                            "tp8 loop P58)";
             return false;
         }
         return true;
