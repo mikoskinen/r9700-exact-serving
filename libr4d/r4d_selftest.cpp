@@ -35072,6 +35072,9 @@ struct MgAr {
      * `reps` launches back to back at the same ts_min, their wall time a launch -> us (one a launch of `ts`) */
     int reps = 0;
     std::vector<double> us;
+    /* lever DAR b (DRAFTER round 143, r4d_selftest_arf.inc): 1 = `wire` 1 + wire_nb x wire_nt at init and every launch, as
+     * the DSpark drafter's MoE declares its reduction under RADIANCE_DS41_DSPARK_ARF; 0 = not passed (every other case) */
+    int wire = 0, wire_nb = 16, wire_nt = 256;
 };
 
 static void mgar_worker(MgAr* t) {
@@ -35080,6 +35083,7 @@ static void mgar_worker(MgAr* t) {
     std::vector<RadParam> ps = { PI("world_size", 4), PI("M", t->M), PI("n", t->n), PI("top_k", t->top_k),
                                  PS("dtype", "bf16") };
     if (t->act) ps.push_back(PS("act", t->act));
+    if (t->wire) { ps.push_back(PI("wire", t->wire)); ps.push_back(PI("wire_nb", t->wire_nb)); ps.push_back(PI("wire_nt", t->wire_nt)); }
     t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, 4, &t->inst);
     if (t->rc_init != RAD_OK) return;
     void* ye = nullptr; void* ew = nullptr; void* so = nullptr; void* sh = nullptr; void* sg = nullptr;

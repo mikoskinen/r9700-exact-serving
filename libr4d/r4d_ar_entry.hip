@@ -599,6 +599,21 @@ extern "C" int r4d_rad_ar_hc_wide_host_init(const RadParam* p, int n_p, int rank
                                             void** out) {
     return ar_hc_wide_init(p, n_p, rank, world, 1, out);
 }
+/* moe_gather_all_reduce_4rank's own init (lever DAR b, DEFECT fix of DRAFTER round 143): its entry takes `wire` 1 -- the
+ * gather two-shot on the fp8 wire (r4d_ar_gather_twoshot_4rank_fp8, round 58), whose regions fit wherever the exact wire's
+ * fit (r4d_ar_fp8.h), on the same instance -- but the row shared ar_hc_wide_init, which refuses every wire but 0, so a
+ * start with RADIANCE_DS41_DSPARK_ARF set stopped at declare ('init() refused the instance: unsupported', lq288-arf).
+ * Here `wire` 0 or 1, else as ar_hc_wide_init; the host twin keeps ar_hc_wide_init (exact wire only). */
+extern "C" int r4d_rad_moe_gather_ar_init(const RadParam* p, int n_p, int rank, int world,
+                                          void** out) {
+    if (pgeti_hi(p, n_p, "wire", 0) != 1) return ar_hc_wide_init(p, n_p, rank, world, 0, out);
+    if (!out) return RAD_E_INVAL;
+    *out = nullptr;
+    const long long ws_param = pgeti_hi(p, n_p, "world_size", world);
+    if (ws_param != world) return RAD_E_SHAPE;
+    if (world != 4) return RAD_E_SHAPE;
+    return ar_mn_acquire(p, n_p, rank, world, 0, out);
+}
 
 extern "C" void r4d_rad_ar_fini(void* instance) {
     /* One fini per successful init; the instance is shared, so the last release frees it. */
