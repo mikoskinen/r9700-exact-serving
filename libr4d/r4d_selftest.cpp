@@ -32023,6 +32023,7 @@ struct ArPattern {
      * tuned point: 0 keeps the one-shot, a value <= the message's elements takes the exact two-shot); with reps > 0 and
      * iso_bar set, also `reps` launches each ALONE (the ranks meet at iso_bar, launch, sync), their median -> us_iso */
     int64_t ts_min = -1;
+    int64_t nblocks = -1;   /* tp8 loop D84b: >= 1 -- the launch's `nblocks` parameter (the entry's grid; it moves no byte) */
     StBarrier* iso_bar = nullptr;
     std::vector<double> us_iso;
     /* Set when the ranks share a card (st_one_card): the ranks meet here before their first
@@ -32132,6 +32133,7 @@ static void ar_pattern_worker(ArPattern* t) {
         if (t->coded >= 0) lp.push_back(PI("coded", t->coded));
         if (t->form >= 0) lp.push_back(PI("form", t->form));
         if (t->ts_min >= 0) lp.push_back(PI("ts_min", t->ts_min));   /* tp8 loop D84 */
+        if (t->nblocks >= 1) lp.push_back(PI("nblocks", t->nblocks));   /* tp8 loop D84b */
         a.p = lp.data(); a.n_p = (int)lp.size();
         a.instance = t->inst;
         a.rank = t->rank;
@@ -32323,6 +32325,21 @@ static void ar_xpush_perf(const Plugin& pl, const std::vector<int>& devs) {
  * launch, sync; the median); "info AR4TS" lines give the slowest rank's us a launch both ways. A row where the one-shot is
  * shorter is a ts_min pin (RADIANCE_TUNE=all_reduce:ts_min=N;moe_gather_all_reduce:ts_min=N at start, N in 0 / 65536 / 131072 /
  * 262144): exact, no code. */
+/* tp8 loop D84b: R4D_SELFTEST_TSMIN_NB / R4D_SELFTEST_MGAR_NB = block counts 1..64, comma separated (unset: none) -> the list;
+ * false on a malformed value */
+static bool st_nb_list(const char* env, std::vector<int64_t>* out) {
+    out->clear();
+    const char* e = std::getenv(env);
+    if (!e || !*e) return true;
+    for (const char* q = e; *q;) {
+        char* end = nullptr;
+        const long long v = std::strtoll(q, &end, 10);
+        if (end == q || v < 1 || v > 64 || (*end && *end != ',')) return false;
+        out->push_back(v);
+        q = *end == ',' ? end + 1 : end;
+    }
+    return true;
+}
 static void ar_tsmin_perf(const Plugin& pl, const std::vector<int>& devs) {
     const char* name = "ar_oneshot_4rank_exact";
     const RadKernelInfo* row = find(pl, name);
@@ -32342,17 +32359,26 @@ static void ar_tsmin_perf(const Plugin& pl, const std::vector<int>& devs) {
         }
     }
     constexpr int kReps = 40;
-    const int64_t tsm[2] = { 0, 16384 };
-    const char* fname[2] = { "one-shot", "two-shot" };
+    /* tp8 loop D84b: R4D_SELFTEST_TSMIN_NB=N,.. adds the two-shot at nblocks N (form 2 + i; the default grid is nb_for_shard's) */
+    std::vector<int64_t> nbs;
+    if (!st_nb_list("R4D_SELFTEST_TSMIN_NB", &nbs)) {
+        ok("ar_tsmin_perf: R4D_SELFTEST_TSMIN_NB is block counts 1..64, comma separated", false, std::getenv("R4D_SELFTEST_TSMIN_NB"));
+        return;
+    }
+    const int nf = 2 + (int)nbs.size();
+    std::vector<int64_t> tsm = { 0, 16384 }, fnb = { -1, -1 };
+    std::vector<std::string> fname = { "one-shot", "two-shot" };
+    for (int64_t b : nbs) { tsm.push_back(16384); fnb.push_back(b); fname.push_back("two-shot nblocks " + std::to_string(b)); }
     for (int64_t r : rows) {
         const int64_t n = r * 5120;
-        double us[2] = { 0.0, 0.0 }, ui[2] = { 0.0, 0.0 };
+        std::vector<double> us((size_t)nf, 0.0), ui((size_t)nf, 0.0);
         bool fine = true;
-        for (int f = 0; f < 2 && fine; ++f) {
+        for (int f = 0; f < nf && fine; ++f) {
             StBarrier bar(4);
             std::vector<ArPattern> t(4);
             for (ArPattern& x : t) {
-                x.row = row; x.dtype = "bf16"; x.sizes = { n }; x.out_of_place = -1; x.reps = kReps; x.ts_min = tsm[f]; x.iso_bar = &bar;
+                x.row = row; x.dtype = "bf16"; x.sizes = { n }; x.out_of_place = -1; x.reps = kReps; x.ts_min = tsm[(size_t)f];
+                x.nblocks = fnb[(size_t)f]; x.iso_bar = &bar;
             }
             ar_pattern_run(t, devs);
             int64_t bad = 0;
@@ -32367,10 +32393,10 @@ static void ar_tsmin_perf(const Plugin& pl, const std::vector<int>& devs) {
             for (const ArPattern& x : t) {
                 rcs += std::to_string(x.rc_init) + "/" + std::to_string(x.rc_launch) + " ";
                 if (x.rc_init != RAD_OK || x.rc_launch != RAD_OK || x.us.empty() || x.us_iso.empty()) fine = false;
-                else { us[f] = std::max(us[f], x.us[0]); ui[f] = std::max(ui[f], x.us_iso[0]); }
+                else { us[(size_t)f] = std::max(us[(size_t)f], x.us[0]); ui[(size_t)f] = std::max(ui[(size_t)f], x.us_iso[0]); }
             }
             ok(fmt("ar_tsmin_perf %lld x 5120 bf16, %s (ts_min %lld): the first launch == the fp32 ascending-rank fold on every rank, "
-                   "bit for bit", (long long)r, fname[f], (long long)tsm[f]).c_str(), fine && bad == 0,
+                   "bit for bit", (long long)r, fname[(size_t)f].c_str(), (long long)tsm[(size_t)f]).c_str(), fine && bad == 0,
                std::to_string(bad) + " elements wrong, init/launch rc " + rcs);
             if (row->fini) for (ArPattern& x : t) if (x.inst) row->fini(x.inst);
             if (bad) fine = false;
@@ -32380,6 +32406,12 @@ static void ar_tsmin_perf(const Plugin& pl, const std::vector<int>& devs) {
                         "%.1f alone, two-shot %.1f / %.1f; one-shot vs two-shot %+.1f %% / %+.1f %%, the slowest rank, %d launches each way\n",
                         (long long)r, (double)n * 2 / 1e6, (long long)n, n >= 32768 ? "two-shot" : "one-shot", us[0], ui[0], us[1], ui[1],
                         us[1] > 0 ? 100.0 * (us[0] / us[1] - 1.0) : 0.0, ui[1] > 0 ? 100.0 * (ui[0] / ui[1] - 1.0) : 0.0, kReps);
+        for (size_t i = 0; fine && i < nbs.size(); ++i)   /* tp8 loop D84b */
+            std::printf("  info  AR4NB rows %lld x 5120 bf16: two-shot nblocks %lld %.1f us back to back / %.1f alone vs the default grid "
+                        "(nb_for_shard: %lld) %.1f / %.1f (%+.1f %% / %+.1f %%), the slowest rank, %d launches each way\n", (long long)r,
+                        (long long)nbs[i], us[2 + i], ui[2 + i], (long long)std::min<int64_t>(8, std::max<int64_t>(2, (n * 2 / 16 / 4) / 2688)),
+                        us[1], ui[1], us[1] > 0 ? 100.0 * (us[2 + i] / us[1] - 1.0) : 0.0, ui[1] > 0 ? 100.0 * (ui[2 + i] / ui[1] - 1.0) : 0.0,
+                        kReps);
     }
 }
 
@@ -34900,6 +34932,7 @@ struct MgAr {
     bool f32w = false, use_scratch = false;
     const char* act = nullptr;
     std::vector<int64_t> ts;                   /* each launch's ts_min, -1 = not passed (the default) */
+    std::vector<int64_t> nb;                   /* tp8 loop D84b: each launch's nblocks (parallel to ts; absent / -1 = not passed) */
     void* inst = nullptr;
     int rc_init = RAD_E_STATE, rc_launch = RAD_OK;
     std::vector<uint16_t> ye, ewb, sh, sg;
@@ -34942,9 +34975,11 @@ static void mgar_worker(MgAr* t) {
                                       T(so, RAD_I32, { Tn }), T(sh, RAD_BF16, { t->M, t->n }),
                                       T(sg, RAD_BF16, { t->M, 1 }), T(y, RAD_BF16, { t->M, t->n }) };
         if (!t->act) { absent(ts[3]); absent(ts[4]); }
-        for (const int64_t tsm : t->ts) {
+        for (size_t li = 0; li < t->ts.size(); ++li) {
+            const int64_t tsm = t->ts[li];
             std::vector<RadParam> lp = ps;
             if (tsm >= 0) lp.push_back(PI("ts_min", tsm));
+            if (li < t->nb.size() && t->nb[li] >= 1) lp.push_back(PI("nblocks", t->nb[li]));   /* tp8 loop D84b */
             RadArgs a;
             std::memset(&a, 0, sizeof(a));
             a.t = ts.data(); a.n_t = (int)ts.size();
@@ -34996,6 +35031,14 @@ static void moe_gather_ar_case(const Plugin& pl, const std::vector<int>& devs, c
     /* tp8 loop D84: R4D_SELFTEST_MGAR_REPS=N times DeepSeek's shapes (n 5120) at each launch's ts_min (INFO 'MGAR4TS' lines) */
     int mg_reps = 0;
     if (const char* e = std::getenv("R4D_SELFTEST_MGAR_REPS")) mg_reps = std::max(0, std::min(1000, std::atoi(e)));
+    /* tp8 loop D84b: R4D_SELFTEST_MGAR_NB=N,.. -- DeepSeek's shapes (n 5120) also launch the default ts_min at nblocks N, after the
+     * three launches above (each byte-checked as they are; with R4D_SELFTEST_MGAR_REPS also timed: 'info MGAR4NB') */
+    std::vector<int64_t> mg_nb;
+    if (!st_nb_list("R4D_SELFTEST_MGAR_NB", &mg_nb)) {
+        ok((std::string(name) + ": R4D_SELFTEST_MGAR_NB is block counts 1..64, comma separated").c_str(), false,
+           std::getenv("R4D_SELFTEST_MGAR_NB"));
+        return;
+    }
     for (const Shape& s : shapes) {
         const int64_t M = s.M, n = s.n, k = s.top_k, T = M * k, E = s.n_expert, El = E / 4;
         const bool sig = s.act && !std::strcmp(s.act, "sigmoid");
@@ -35033,6 +35076,9 @@ static void moe_gather_ar_case(const Plugin& pl, const std::vector<int>& devs, c
             x.row = row; x.rank = r; x.dev = devs[(size_t)r];
             x.M = M; x.n = n; x.top_k = k; x.f32w = s.f32w; x.act = s.act; x.use_scratch = s.scratch;
             x.ts = { -1, 0, -1 };
+            x.nb = { -1, -1, -1 };
+            if (n == 5120)   /* tp8 loop D84b */
+                for (int64_t b : mg_nb) { x.ts.push_back(-1); x.nb.push_back(b); }
             x.reps = n == 5120 ? mg_reps : 0;   /* tp8 loop D84 */
             x.sorted.assign((size_t)T, -1);
             int64_t pos = 0;
@@ -35069,10 +35115,17 @@ static void moe_gather_ar_case(const Plugin& pl, const std::vector<int>& devs, c
         if (mg_reps > 0 && n == 5120) {   /* tp8 loop D84: the slowest rank's us a launch at each ts_min */
             double u[3] = { 0.0, 0.0, 0.0 };
             bool all = true;
+            std::vector<double> ub(mg_nb.size(), 0.0);   /* tp8 loop D84b */
             for (const MgAr& x : t) {
-                if (x.us.size() != 3) { all = false; break; }
+                if (x.us.size() != 3 + mg_nb.size()) { all = false; break; }
                 for (int q = 0; q < 3; ++q) u[q] = std::max(u[q], x.us[(size_t)q]);
+                for (size_t q = 0; q < mg_nb.size(); ++q) ub[q] = std::max(ub[q], x.us[3 + q]);
             }
+            for (size_t q = 0; all && q < mg_nb.size(); ++q)
+                std::printf("  info  MGAR4NB M=%lld x 5120 bf16 top_k %lld: the default ts_min (%s) at nblocks %lld %.1f us vs its default grid "
+                            "%.1f us (%+.1f %%), the slowest rank, %d launches back to back\n", (long long)M, (long long)k,
+                            M * n >= 32768 ? "two-shot" : "one-shot", (long long)mg_nb[q], ub[q], 0.5 * (u[0] + u[2]),
+                            (u[0] + u[2]) > 0 ? 100.0 * (2.0 * ub[q] / (u[0] + u[2]) - 1.0) : 0.0, mg_reps);
             if (all)
                 std::printf("  info  MGAR4TS M=%lld x 5120 bf16 top_k %lld: the default ts_min (%s) %.1f / %.1f us, ts_min 0 (the one-shot) %.1f us "
                             "a launch (%+.1f %% vs the default's mean), the slowest rank, %d launches back to back\n", (long long)M,

@@ -4021,6 +4021,24 @@ static int ds41_ar_pcn_mode() {
     return m;
 }
 static int ds41_ar_pcn() { return ds41_ar_pcn_mode() >= 1; }
+/* tp8 loop W51b (DECODE round 79, review of lever ARPN = QUEUE W51): RADIANCE_DS41_AR_PCN_BI=1 (start env, every node; unset / 0 =
+ * as before) -- with RADIANCE_DS41_AR_PCN=1, a lever-BI step (step_bi) that is ONE decode segment of at most kBiNorm rows issues
+ * the attention's all-reduce + pcn_f as the one collective (Layer::ar_pcn_f) instead of the pair. Why: under ds41_bi 6 (BEST)
+ * every decode step of more than kBiMoe = 16 rows runs step_bi (bi_segments), which issues the pair, so ar_pcn_f (and lever
+ * ARPN's form inside it, libr4d ds41_mix_wv thousands 3) was reached only by decode steps of <= 16 rows -- none of the c8 / c16 /
+ * c32 cells' lanes (~20-24 / ~32 / ~48 rows). Exact (rule A): in such a step whole() issues the all-reduce over [0, T) and
+ * nrows() pcn_f as ONE launch over [0, T) (a decode segment of <= kBiNorm rows is one launch of the op itself, w false), which is
+ * the pair ar_pcn_f replaces in step() at the same rows; its pcn's norm partition is r4d_act_threads(T, n) = 1024 threads at
+ * T <= kBiNorm, BI's piece width. 33..48 rows (c32) keep the pair: there BI runs pcn_f in 32-row pieces (or BIW's _w1k twin),
+ * and the op's pcn over T rows would take r4d_act_threads(T)'s narrower partition (other bytes). */
+static int ds41_ar_pcn_bi() {
+    static const int v = [] {
+        const char* e = std::getenv("RADIANCE_DS41_AR_PCN_BI");
+        return e && e[0] == '1' && !e[1] ? 1 : 0;
+    }();
+    return v;
+}
+static std::atomic<long long> g_arpn_bi{0}, g_arpn_bi_pair{0};   /* W51b, rank 0: BI steps' layers issued as ar_pcn_f / as the pair */
 static int ds41_ar_pcn_moe() { return ds41_ar_pcn_mode() == 2; }
 /* tp8 loop D33 (RADIANCE_PP_SEG_MAX=N on a node; unset 16): at most N - 1 segment boundaries on this node (the M4 follower's, the
  * M9 leader's), 2 <= N <= RAD_PP_MAX_SEGS (32). 16 is the bound before D33: at W(10,32) SEG_LAYERS=1 the follower's boundaries
@@ -7298,7 +7316,9 @@ static int lr_read(Model& m, const RadBuildCtx* ctx) {
                     m.lr.text.c_str());
         return RAD_OK;
     }
-    const char* why = ds41_ar_pcn_mode() != 0                  ? "RADIANCE_DS41_AR_PCN's collectives pair a layer with the one before it"
+    /* lever ARPN (DRAFTER round 135): mode 1 (the attention's all-reduce + pcn_f, inside one layer) holds with ranges; mode 2's
+     * MoE collective pairs a layer with the one before it */
+    const char* why = ds41_ar_pcn_mode() == 2                  ? "RADIANCE_DS41_AR_PCN=2's collectives pair a layer with the one before it"
                       : (ctx->calib_dir && ctx->calib_dir[0]) ? "calibration records its own layers (--calib-layers)"
                       : (m.pp && m.media)                     ? "pictures (the encoder's rows are not shipped to the follower)"
                                                               : nullptr;
@@ -9024,9 +9044,12 @@ static const char* bt_dir() {
 static int bi_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     if (!bi_declared()) return RAD_OK;
     /* The all-reduce + post-collapse-norm collectives (RADIANCE_DS41_AR_PCN) take the step's rows whole; step_bi issues
-     * the all-reduce and the fused norms apart, so the two are not combined: lever BI stays undeclared (1 refused). */
+     * the all-reduce and the fused norms apart, so the two are not combined: lever BI stays undeclared (1 refused).
+     * Lever ARPN (DRAFTER round 135): mode 1's ar_pcn_f leaves the attention's pair declared and changes no block, so BI
+     * keeps it -- step_bi issues the pair, step() (one decode segment at <= kBiNorm rows) the collective; mode 2's MoE
+     * collective takes the block's all-reduce (ar_out), which step_bi does not issue: still refused. */
     bool arpcn = m.ar_pcn_fin != 0;
-    for (const Layer& L : m.layers) arpcn = arpcn || L.ar_pcn_f || L.ar_pcn_a;
+    for (const Layer& L : m.layers) arpcn = arpcn || L.ar_pcn_a;
     if (arpcn) {
         if (ctx->rank == 0 && !ctx->shape_probe)
             fprintf(stderr, "radiance: deepseek41: lever BI not declared: RADIANCE_DS41_AR_PCN's collectives take a step's "
@@ -9088,8 +9111,8 @@ static int psk_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     const int first = last + 1;
     bool ok = last >= 0 && first < (int)c.n_layer && c.window > 0 && m.calib_hi <= m.calib_lo && c.cand < first;
     for (const Layer& L : m.layers) ok = ok && !(L.l >= first && L.src);
-    bool arpcn = m.ar_pcn_fin != 0;
-    for (const Layer& L : m.layers) arpcn = arpcn || L.ar_pcn_f || L.ar_pcn_a;
+    bool arpcn = m.ar_pcn_fin != 0;   /* lever ARPN: mode 1's ar_pcn_f as for lever BI above (PSK's cut passes run step_bi) */
+    for (const Layer& L : m.layers) arpcn = arpcn || L.ar_pcn_a;
     if (!ok || arpcn) {
         if (ctx->rank == 0 && !ctx->shape_probe)
             fprintf(stderr, "radiance: deepseek41: lever PSK not declared: %s\n",
@@ -12916,10 +12939,30 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
             bt_pt(x, m, m.attn_out, T, "attn_out", l);
         }
         /* the attention's all-reduce over the step (exact: 0 + r0 + .. + r3 a value), then post / collapse / norm (a
-         * fused norm) by segment; ar_pcn_f (the all-reduce with it, RADIANCE_DS41_AR_PCN) is not taken under ds41_bi */
+         * fused norm) by segment; ar_pcn_f (the all-reduce with it, RADIANCE_DS41_AR_PCN) is not taken under ds41_bi --
+         * except under tp8 loop W51b (RADIANCE_DS41_AR_PCN_BI=1, ds41_ar_pcn_bi): a step of ONE decode segment of at most
+         * kBiNorm rows from row 0, where the pair below is the all-reduce over [0, T) and pcn_f as one launch over [0, T) */
         pfl.sub(l, 6);   /* P42 step 2: r = the attention all-reduce + post / collapse / norm into the FFN input */
         if (L.ar_attn && (pfb & 3)) pf_attn(x, L, pfb);   /* tp8 loop D24: beside the attention all-reduce below */
-        if (L.ar_attn && pa > 0 && tbo_a) {
+        const int64_t fmin_w = L.pcn_mix_f ? mhc_fuse_min() : 0;
+        const bool arpn_bi = L.ar_pcn_f && L.ar_attn && L.pcn_f && ds41_ar_pcn_bi() && pa == 0 && !tbo_a && !sp_l &&
+                             cur->size() == 1 && cur->front().dec && cur->front().r0 == 0 && cur->front().n == T &&
+                             T <= kBiNorm && ar_wide_write_exact(m.g, T) && !(fmin_w > 0 && T >= fmin_w);
+        if (L.ar_pcn_f && ds41_ar_pcn_bi() && rad_rank(x) == 0) {
+            const long long k = (arpn_bi ? g_arpn_bi : g_arpn_bi_pair).fetch_add(1, std::memory_order_relaxed) + 1;
+            if ((arpn_bi && k == 1) || ((g_arpn_bi.load(std::memory_order_relaxed) +
+                                         g_arpn_bi_pair.load(std::memory_order_relaxed)) % 65536 == 0))
+                fprintf(stderr, "radiance: deepseek41: tp8 loop W51b (RADIANCE_DS41_AR_PCN_BI=1): %lld BI-step layers issued the "
+                                "attention's all-reduce + pcn_f as ar_mhc_post_collapse_rmsnorm (one decode segment of <= %lld "
+                                "rows), %lld kept the pair (counted at issue: a recorded pass once)\n",
+                        g_arpn_bi.load(std::memory_order_relaxed), (long long)kBiNorm,
+                        g_arpn_bi_pair.load(std::memory_order_relaxed));
+        }
+        if (arpn_bi) {
+            /* W51b: the one collective, as step() issues it (the same operands; libr4d's form by ds41_mix_wv) */
+            RAD_ISSUE_N(x, L.ar_pcn_f, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T), brows(m.comb, T),
+                        brows(m.h1, T), brows(m.pre_a, T), brows(m.xcol, T), RAD_W(L.ffn_norm), brows(m.act.x, T));
+        } else if (L.ar_attn && pa > 0 && tbo_a) {
             /* tp8 loop P15 bit 1: lane 0 behind piece 0's all-reduce (lane 1) for piece 0's pcn below; piece 1's
              * all-reduce goes to lane 1 in the MoE section, beside MoE pass 0 (no attention-zero rank under P15) */
             rad_lane_join(x, 1, 0);
@@ -12978,7 +13021,9 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
             });
         }
         };
-        if (tbo_a) with_rows(p0, pa, pcn_f_issue);   /* P15 bit 1: piece 0 now, piece 1 after MoE pass 0 (below) */
+        if (arpn_bi) {
+            /* W51b: post / collapse / norm ran inside ar_pcn_f; the ffn mix stays the MoE block's (t_mhc_f empty, as in step()) */
+        } else if (tbo_a) with_rows(p0, pa, pcn_f_issue);   /* P15 bit 1: piece 0 now, piece 1 after MoE pass 0 (below) */
         else if (sp_l) {
             /* tp8 loop P20: post / collapse / norm (+ the ffn mix) over this rank's quarter, the FFN input gathered raw */
             with_rows(sp0, spn, pcn_f_issue);
