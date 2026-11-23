@@ -5,6 +5,7 @@
 #include <cstring>
 #include <memory>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 /* ---- the context switch: callee-saved registers and the stack pointer (x86-64 SysV) */
@@ -342,6 +343,12 @@ static void lds_reserve(size_t bytes) {
 int emu_grids = 0;
 int emu_last_block = 0;
 const char* emu_last_kernel = "";
+/* the device wall clock (wall_clock64, 100 MHz) as the host's monotonic clock: the wide transport's trap deadline (hip_runtime.h) */
+unsigned long long wall_clock64() {
+    timespec t{};
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (unsigned long long)t.tv_sec * 100000000ull + (unsigned long long)t.tv_nsec / 10ull;
+}
 void emu_run_grid(dim3 grid, dim3 block, void (*body)(void*), void* ctx, size_t dyn_lds) {
     ++emu_grids;
     const int n = (int)(block.x * block.y * block.z);

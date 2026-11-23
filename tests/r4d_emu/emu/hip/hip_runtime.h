@@ -227,6 +227,26 @@ inline void __threadfence() {}
 #define __HIP_MEMORY_SCOPE_AGENT 3
 #define __hip_atomic_fetch_add(p, v, order, scope) emu_atomic_fetch_add((p), (v))
 template <typename T> inline T emu_atomic_fetch_add(T* p, T v) { const T o = *p; *p = o + v; return o; }
+/* The wide all-gather's transport (libr4d r4d_ar_wide.h / r4d_ar_seq.h), which lever W1P's walk step (r4d_ds41_walk.hip
+ * walk_ag_tail) runs in its last block (DECODE review W46, 23.11.2026): its flag words are read and written at system scope.
+ * Here a real (sequentially consistent) host atomic, so ranks emulated in separate PROCESSES over shared memory
+ * (test_ds41walk's W1P twin) see each other's flags and the pushes stored before them; in one process it is a plain load /
+ * store. wall_clock64 (the transport's trap deadline) is the host's monotonic clock at the card's 100 MHz. */
+#define __HIP_MEMORY_SCOPE_SYSTEM 5
+#define __hip_atomic_load(p, order, scope) __atomic_load_n((p), __ATOMIC_SEQ_CST)
+#define __hip_atomic_store(p, v, order, scope) __atomic_store_n((p), (v), __ATOMIC_SEQ_CST)
+unsigned long long wall_clock64();
+/* the transport's host half names these (r4d_ar_check_extent: never called by an emulated kernel) */
+typedef void* hipDeviceptr_t;
+inline hipError_t hipMemGetAddressRange(hipDeviceptr_t* base, size_t* sz, hipDeviceptr_t p) {
+    *base = p;
+    *sz = (size_t)1 << 40;
+    return hipSuccess;
+}
+/* r4d_ar_wide.h's f16 overloads (the f16 wires; no emulated walk reads them) */
+typedef _Float16 __half;
+inline float __half2float(__half x) { return (float)x; }
+inline __half __float2half(float v) { return (__half)v; }
 /* The device allocations a unit makes for itself (counter blocks): host memory here. */
 inline hipError_t hipMalloc(void** p, size_t n) { *p = std::calloc(n ? n : 1, 1); return *p ? 0 : 2; }
 inline hipError_t hipMemset(void* p, int v, size_t n) { std::memset(p, v, n); return 0; }
@@ -238,6 +258,7 @@ struct alignas(16) uint4  { unsigned x, y, z, w; };
 struct alignas(16) int4   { int x, y, z, w; };
 struct alignas(16) float4 { float x, y, z, w; };
 inline uint4 make_uint4(unsigned a, unsigned b, unsigned c, unsigned d) { return uint4{a, b, c, d}; }
+inline int4 make_int4(int a, int b, int c, int d) { return int4{a, b, c, d}; }
 inline uint2 make_uint2(unsigned a, unsigned b) { return uint2{a, b}; }
 inline float4 make_float4(float a, float b, float c, float d) { return float4{a, b, c, d}; }
 inline float __uint_as_float(unsigned u) { float f; std::memcpy(&f, &u, 4); return f; }
