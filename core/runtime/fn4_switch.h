@@ -688,6 +688,21 @@
  *                   every 2,048 rows on DeepSeek) extends the request's PROMPT chain from its memo instead of hashing from block 0
  *                   (host: 72.7 -> 1.2 ms over a 128k prompt, 4.43 -> 0.04 ms in its last chunk); the same keys (rule A). 1 = PCI
  *                   alone (READY 04:58), 2 = the memo alone, 3 = both.
+ *   pp_long_bg      scheduler, the two-node LEADER (tp8 loop P59b, lever LBG; 120 here, after sched_pub_inc): N = 1 .. 8 -- a LONG
+ *                   prompt under load: a chunk a decode lane plans beside its decode rows (a MIXED step) whose prompt continues past
+ *                   it leaves the step, and its rows from there go as the chunks an idle engine plans with no span (lane_alone_chunk
+ *                   at the checkpoint-interval grid: the pieces one process plans beside other work, <= the shared budget) one a
+ *                   lane to the first N BG lanes that are IDLE (an empty inbox, no step in flight), in the planning order; with no
+ *                   idle BG lane it is held (left out of the step, planned again at the next) while pieces of the prompt are in
+ *                   flight, else up to RADIANCE_PP_LONG_BG_HOLD_MS (leader start env, 0 .. 60000, default 5000) from its first such
+ *                   hold; either way the home's step goes out with its decode rows alone and arms no --prefill-interleave hold.
+ *                   After that, or on a KV / slab refusal with nothing of it in flight, the chunk stays: today's MIXED step. The pieces are ordinary
+ *                   lent pieces of a BG lane (segmented on the follower as a newcomer's, M8), on the interval grid, >= the quantum;
+ *                   a KV refusal or a snapshot at h > 0 stops the walk as the lending walk's: rule A, the same tokens. Measured
+ *                   case (lq278 / lq279 loadid32): a 31,416-token cold prompt into c32 = TTFT 17.1-25.0 s vs ~2.2 s alone, one
+ *                   ~2,048-row piece every ~12 home steps (sched_interleave 8) while the BG lanes idle ~85-90 %. 0 = today. Read at
+ *                   every plan of a decode lane; the leader's (not a follower switch, not handed over). Unset: the start's
+ *                   RADIANCE_PP_LONG_BG (0 .. 8).
  *   pp_cold_bg      scheduler, the two-node LEADER (tp8 loop P58, lever CDP; 118 here, after exl3_x6w): N = 1 .. 8 -- a LONE cold
  *                   prompt (its home lane plans a step of prompt rows only and no other lane runs a sequence of its own) lends its
  *                   chunks to the first N BG lanes too where one has an empty inbox, not only to the decode lanes: up to decode
@@ -946,7 +961,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kRouteCopyOv, kDs41Wmk, kDs41Moe1, kSchedTailGrid, kDraftDcap, kDraftDcapN, kExl3Dng, kDs41F32Dec,
               kExl3Xr, kSchedTailInner, kStageLone, kDraftCostAge, kDraftShortBlk, kDs41Prefetch, kDs41AttnDec, kDs41Sphc,
               kDs41SphcAttn, kDs41SphcSeg, kPpBgRoom, kPpBgJoinMs, kDs41Twin, kDs41Tsk, kDraftHeadCut,
-              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kSwitches };
+              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kSwitches };
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
  * runs (note_sched). */
 bool sched_switch(int i);
@@ -1131,6 +1146,8 @@ int  sample_narrow_env();
 int  pp_cold_bg();
 /* tp8 loop P61 (sched_pub_inc, lever PCI): the switch once set, else RADIANCE_SCHED_PUB_INC at start (0 = off); read at every chunk publish. */
 int  sched_pub_inc();
+/* tp8 loop P59b (pp_long_bg, lever LBG): the switch once set, else RADIANCE_PP_LONG_BG at start (0 = off, N = BG lanes); read at every plan of a decode lane. */
+int  pp_long_bg();
 /* Lever TI: the plugin's source of a CONV group's window at a row inside a step (rad_ckpt_conv_src): for rank `rank`, the
  * device address of the step's mapped token ids (one i32 a row, in the batch's row order) and the window's ids `ctx`
  * (conv_width - 1). 1 when a plugin serves it, else 0. */

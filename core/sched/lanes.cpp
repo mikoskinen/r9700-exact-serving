@@ -79,6 +79,23 @@ void LaneSet::init(std::vector<Scheduler*> lanes) {
         const long long v = std::strtoll(m, nullptr, 10);
         if (v > 0) split_min_ = (int64_t)v;
     }
+    if (const char* lh = std::getenv("RADIANCE_PP_LONG_BG_HOLD_MS"); lh && *lh) {   /* tp8 loop P59b */
+        char* end = nullptr;
+        const long long v = std::strtoll(lh, &end, 10);
+        set_long_hold_ms(end && !*end ? (int64_t)v : -1);
+    }
+    /* tp8 loop P59b (lever LBG): the start value of fn4 pp_long_bg, named once (the leader's lanes; a lone lane plans nothing here) */
+    if (lanes_.size() > 1 && std::getenv("RADIANCE_PP_LONG_BG") && fn4::pp_long_bg() > 0) {
+        if (bg_lane() >= 0)
+            RAD_INFO("lanes: RADIANCE_PP_LONG_BG=%d (tp8 loop P59b, lever LBG; fn4 pp_long_bg) -- a decode lane's chunk of a prompt that "
+                     "continues past it, beside the lane's decode rows, goes as interval-grid pieces to the first %d BG lane(s) that are "
+                     "idle (held while none is idle: while pieces of it are in flight, else up to %lld ms, RADIANCE_PP_LONG_BG_HOLD_MS); "
+                     "the home's step keeps its decode rows alone", fn4::pp_long_bg(), std::min(fn4::pp_long_bg(), bg_),
+                     (long long)long_hold_ms_);
+        else
+            RAD_WARN("lanes: RADIANCE_PP_LONG_BG=%d (tp8 loop P59b) without BG lanes (RADIANCE_PP_BG_LANE): nothing to lend to, a long "
+                     "prompt's chunks run as before", fn4::pp_long_bg());
+    }
 }
 
 int LaneSet::bg_env() {
@@ -668,11 +685,13 @@ void Scheduler::lane_return_pieces() {
 /* The chunk an idle engine plans from position n (bi_chunk_plan's alone piece: the span where the request would span
  * alone, the interval grid, the tail, the prompt's end; lever TI's tail inside the chunk where the whole chunk fits a
  * step), with r's n_computed seen at n while it plans. */
-int64_t Scheduler::lane_alone_chunk(const SchedReq& s, Request& r, int64_t target, int64_t n, int64_t* ckpt) {
+int64_t Scheduler::lane_alone_chunk(const SchedReq& s, Request& r, int64_t target, int64_t n, int64_t* ckpt, bool no_span) {
     const int64_t had = r.n_computed;
     r.n_computed = n;
     const bool keep = span_now_;
-    span_now_ = alone_spans(r, target);
+    /* tp8 loop P59b: no_span -- the chunk an idle engine plans from n without a span (the interval grid: the pieces one process
+     * plans beside other work, at the shared budget) */
+    span_now_ = no_span ? false : alone_spans(r, target);
     const int64_t keep_ti = ti_limit_;
     ti_limit_ = cfg_.max_tok;
     int64_t ck = -1;
@@ -738,8 +757,19 @@ void Scheduler::lane_split_own() {
                 ++dec_seqs;
                 dec_rows += e.n_tokens;
             }
+    /* tp8 loop P59b (lever LBG, fn4 pp_long_bg N): this decode lane's MIXED step -- its chunks of prompts that continue past them go
+     * to idle BG lanes as interval-grid pieces (lane_long_bg) */
+    const int long_bg = bg && !lanes_->is_bg(lane_) && !lanes_->relay_bg(lane_) && dec_seqs > 0 ? fn4::pp_long_bg() : 0;
+    bool long_out = false;
     for (size_t ei = 0; ei < plan_.e.size(); ++ei) {
         StepEntry& e = plan_.e[ei];
+        if (long_bg > 0 && e.home < 0 && e.is_prefill && !e.produces_token && e.slot >= 0 && (size_t)e.slot < reqs_.size() &&
+            reqs_[(size_t)e.slot] && reqs_[(size_t)e.slot]->req && !e.cr_replay && e.n_spec == 0 && e.ckpt_restore < 0 &&
+            lane_long_bg(e, long_bg) > 0) {
+            bg_out.push_back(ei);
+            long_out = true;
+            continue;
+        }
         /* tp8 prefill P0: every chunk a lane plans of its own prompts, counted for the prompt's line */
         if (e.home < 0 && e.is_prefill && e.slot >= 0 && (size_t)e.slot < reqs_.size() && reqs_[(size_t)e.slot] &&
             reqs_[(size_t)e.slot]->req) {
@@ -916,6 +946,131 @@ void Scheduler::lane_split_own() {
             c.lst.mixed_rows += dec_rows;
         }
     if (!bg_out.empty()) lane_bg_drop(bg_out);
+    /* tp8 loop P59b: a step whose own chunk of a continuing prompt left for a BG lane (or was held for one) arms no --prefill-interleave
+     * hold -- the arm (step(), before this walk) read the chunk; with no such chunk left in the plan the step carries none, so the
+     * home plans the prompt again at its next step (lent pieces: once they are taken) */
+    if (long_out && il_now_ != 0) {
+        bool continues = false;
+        for (const StepEntry& x : plan_.e)
+            if (x.is_prefill && !x.produces_token && x.home < 0) continues = true;
+        if (!continues) interleave_left_ = 0;
+    }
+}
+
+/* tp8 loop P59b (lever LBG, fn4 pp_long_bg N): entry e -- a chunk this decode lane planned beside its decode rows (a MIXED step) of a
+ * prompt that continues past it -- leaves the step: the prompt's rows from e.ctx_len are planned again as the chunks an idle engine
+ * plans there WITHOUT a span (lane_alone_chunk: the checkpoint-interval grid, the tail, the prompt's end -- the pieces one process
+ * plans beside other work, at most the shared budget) and lent one a lane, in the planning order, to the first N BG lanes that are
+ * IDLE (an empty inbox and no step in flight: a newcomer waiting there keeps its place, M8 / D11); a KV refusal (never preempt), a BG
+ * lane's slab rows (D47) or a snapshot at h > 0 (lent_hold) stops the walk as lane_split_own's. Nothing lent for want of an idle BG
+ * lane: e is HELD (2) -- out of this step, planned again at the next, so the prompt waits for a BG lane instead of riding a ~2k-row
+ * MIXED step and arming --prefill-interleave's decode-only steps (which would stop every LBG walk on the lane) -- while pieces of it are
+ * in flight, else up to RADIANCE_PP_LONG_BG_HOLD_MS (default 5000) from its first such hold. After that, or on a KV / slab refusal with
+ * nothing in flight: 0, e stays (today's MIXED step). 1 / 2: the caller drops e (lane_bg_drop: the step goes out with its decode rows alone). Its rows, KV and snapshot
+ * reservation are untouched by the drop (a plan bumps no n_computed; D11's argument), the pieces are the walk's own (Piece, the
+ * home's commit by lane_piece_done), so the tokens are one process's (rule A). The lock is held. */
+int Scheduler::lane_long_bg(StepEntry& e, int n_bg) {
+    SchedReq& s = *reqs_[(size_t)e.slot];
+    Request& r = *s.req;
+    const int b0 = lanes_->bg_lane();
+    if (b0 < 0 || n_bg <= 0) return 0;
+    if (r.embed || r.media || r.token_scores || r.n_draft != 0 || s.lent_hold || s.lent_pending > 0 || s.lent_tok) return 0;
+    if (!s.lst.t0_us) s.lst.t0_us = mono_us();
+    const std::vector<int>& order = lanes_->planners_locked();
+    const bool hold = lanes_->head_state();
+    const int64_t target = s.seq_len();
+    const int64_t base = geo_.shared_tok > 0 ? std::min<int64_t>(cfg_.max_tok, geo_.shared_tok) : cfg_.max_tok;
+    /* The committed end, below which no piece in flight reads (this step's bump undone): the keep floor, as a lend's */
+    int64_t real = r.n_computed;
+    for (const auto& [slot, rows] : lane_bump_)
+        if (slot == e.slot) real -= rows;
+    const bool fresh_floor = s.lent == 0;
+    if (fresh_floor) kv_->set_keep_floor(r.id, real);
+    LaneLent undo;
+    undo.slot = e.slot;
+    undo.seq = e.seq;
+    undo.lent = s.lent;
+    undo.lent_pending = s.lent_pending;
+    undo.lent_tok = s.lent_tok;
+    undo.lent_next = s.lent_next;
+    undo.lent_hold = s.lent_hold;
+    int64_t p = e.ctx_len, rows = 0;
+    bool tok = false;
+    int why = -1;
+    for (size_t j = 0; j < order.size() && p < target; ++j) {
+        const int to = order[j];
+        if (!lanes_->is_bg(to) || to - b0 >= n_bg || !lanes_->bg_idle_locked(to)) continue;
+        int64_t ck = -1;
+        const int64_t n = lane_alone_chunk(s, r, target, p, &ck, /*no_span=*/true);
+        if (n <= 0 || n > base) break;
+        if ((int64_t)lanes_->inbox_n_locked(to) + 1 > lanes_->bg_rows(cfg_.max_seqs)) {   /* tp8 loop D47: the BG lane's slab rows */
+            lanes_->note_bg_rows_kept_locked();
+            why = LaneSet::kRoom;
+            break;
+        }
+        if (kv_->ensure_from(r.id, p + n, p) < 0) {   /* never preempt for a lent piece */
+            why = LaneSet::kKv;
+            break;
+        }
+        LaneSet::Piece pc;
+        pc.home = lane_;
+        pc.e = e;
+        pc.e.ctx_len = (int32_t)p;
+        pc.e.n_tokens = (int32_t)n;
+        pc.e.produces_token = p + n >= target;
+        pc.e.dev = false;
+        pc.e.ckpt_restore = -1;
+        pc.e.ckpt_slot = -1;
+        pc.e.ckpt_tok = -1;
+        pc.e.n_accepted = 1;
+        /* its snapshot, reserved as the home's plan reserves one; commit_checkpoint at its commit (lane_piece_done) */
+        if (ck > 0) reserve_ckpt(pc.e, r, ck, (int32_t)(ck - p - 1));
+        lanes_->lend_locked(to, pc);
+        if (lanes_->note_long_bg_locked(n))
+            RAD_INFO("lanes: lever LBG (fn4 pp_long_bg, tp8 loop P59b): request %llu's chunk [%lld, %lld) beside lane %d's decode rows lent "
+                     "to idle BG lane %d -- a long prompt's chunks under load go as interval-grid pieces to the first %d BG lane(s) that "
+                     "are idle (the first such piece of the run)", (unsigned long long)r.id, (long long)p, (long long)(p + n), lane_, to,
+                     std::min(n_bg, lanes_->bg_n()));
+        undo.to.emplace_back(to, pc.e.ctx_len);
+        s.lent += (int32_t)n;
+        ++s.lent_pending;
+        ++s.lst.long_bg;
+        rows += n;
+        p += n;
+        if (pc.e.produces_token) { tok = true; break; }
+        if (hold && pc.e.ckpt_slot >= 0) { s.lent_hold = true; why = LaneSet::kSnap; break; }
+    }
+    if (why >= 0) lane_why(s, why);
+    if (rows == 0) {
+        if (fresh_floor) kv_->set_keep_floor(r.id, -1);
+        /* no idle BG lane (not a refusal): wait for one -- while pieces of it are in flight, else up to RADIANCE_PP_LONG_BG_HOLD_MS from its
+         * first such hold (a BG step ends within ~0.3-0.6 s on the cards) */
+        bool wait = s.lent > 0;
+        if (!wait && why < 0 && lanes_->long_hold_ms() > 0) {
+            const int64_t now = mono_us();
+            if (s.long_hold_us <= 0) s.long_hold_us = now > 0 ? now : 1;
+            wait = now - s.long_hold_us < lanes_->long_hold_ms() * 1000;
+        }
+        if (wait) {
+            ++s.lst.long_held;
+            lanes_->note_long_held_locked();
+            return 2;
+        }
+        s.long_hold_us = 0;
+        ++s.lst.long_home;
+        lanes_->note_long_home_locked();
+        return 0;
+    }
+    s.long_hold_us = 0;
+    s.lst.lent += (int32_t)undo.to.size();
+    undo.rows = rows;
+    undo.tok = tok;
+    lane_lent_now_.push_back(std::move(undo));
+    lanes_->note_lent_locked(rows, tok);
+    s.lent_tok = s.lent_tok || tok;
+    s.lent_next = e.ctx_len;
+    kv_->set_keep_floor(r.id, real);
+    return 1;
 }
 
 /* tp8 dev M8: entry e (a newcomer's whole rest beside this lane's decoders) lent whole to a BG lane -- the first one in this
@@ -1301,7 +1456,7 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
     int32_t refused = 0;
     for (int k = 0; k < LaneSet::kWhyN; ++k) refused += s.lst.why[k];
     /* tp8 loop P59 (a): also a prompt of two or more home chunks beside decode rows (a long prompt under load) */
-    if (s.lst.lent == 0 && refused == 0 && s.lst.mixed < 2) { s.lst.t0_us = 0; return; }
+    if (s.lst.lent == 0 && refused == 0 && s.lst.mixed < 2 && s.lst.long_held == 0 && s.lst.long_home == 0) { s.lst.t0_us = 0; return; }
     std::string why;
     for (int k = 0; k < LaneSet::kWhyN; ++k)
         if (s.lst.why[k]) why += fmt("%s%s %d", why.empty() ? "" : ", ", LaneSet::why_name(k), (int)s.lst.why[k]);
@@ -1320,9 +1475,16 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
                   (double)s.lst.mixed_rows / s.lst.mixed, (int)s.lst.rows_min,
                   s.lst.home > 0 ? (double)s.lst.rows_sum / s.lst.home : 0.0, (int)s.lst.rows_max)
             : std::string();
+    /* tp8 loop P59b (lever LBG, fn4 pp_long_bg): what the lever did with its chunks beside decode rows */
+    const std::string lbg =
+        s.lst.long_bg || s.lst.long_held || s.lst.long_home
+            ? fmt("; lever LBG (fn4 pp_long_bg, tp8 loop P59b): %d piece(s) to idle BG lanes, held %d plan(s) for a BG lane, %d MIXED "
+                  "chunk(s) left at home (no idle BG lane, nothing in flight)", (int)s.lst.long_bg, (int)s.lst.long_held,
+                  (int)s.lst.long_home)
+            : std::string();
     RAD_INFO("lanes: request %llu's prompt of %lld tokens: %d chunk(s) planned by its lane %d, %d lent to other lanes%s; "
              "%s; first chunk's plan to its first token %.1f ms; at the scheduler %.1f ms before that plan (admitted after %.1f "
-             "ms; -1 = not stamped)%s%s", (unsigned long long)s.req->id,
+             "ms; -1 = not stamped)%s%s%s", (unsigned long long)s.req->id,
              (long long)s.req->prompt.size(), (int)s.lst.home, lane_, (int)s.lst.lent,
              s.lst.lent_bg ? fmt(" (%d of them to BG lanes: lever CDP, fn4 pp_cold_bg)", (int)s.lst.lent_bg).c_str() : "",
              why.empty() ? "every chunk after a home chunk lent" : why.c_str(),
@@ -1331,7 +1493,7 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
                  ? fmt("; fn4 sched_srf (tp8 loop P44): sat out %d plan(s) of its lane, admission held %d", (int)s.lst.srf_out,
                        (int)s.lst.srf_held).c_str()
                  : "",
-             p59.c_str());
+             p59.c_str(), lbg.c_str());
     s.lst.t0_us = 0;
 }
 

@@ -354,6 +354,19 @@ public:
      * (the caller names the lever once a run) */
     bool note_cold_bg_locked(int64_t rows) { cold_bg_rows_ += rows; return cold_bg_n_++ == 0; }
     int64_t cold_bg_n() const { std::lock_guard<std::mutex> lk(*mu_); return cold_bg_n_; }
+    /* tp8 loop P59b (lever LBG, fn4 pp_long_bg N): pieces of long prompts beside decode rows lent to idle BG lanes and their rows (true
+     * the first time: the caller names the lever once a run), plans in which such a prompt was held for a BG lane (pieces of it in
+     * flight, none idle), and its MIXED chunks left at home (no idle BG lane, nothing of it in flight) */
+    bool note_long_bg_locked(int64_t rows) { long_bg_rows_ += rows; return long_bg_n_++ == 0; }
+    void note_long_held_locked() { ++long_held_; }
+    void note_long_home_locked() { ++long_home_; }
+    /* tp8 loop P59b (RADIANCE_PP_LONG_BG_HOLD_MS=H, 0 .. 60000, default 5000): with no idle BG lane and nothing of the prompt in flight,
+     * its chunk is held too -- out of the home's step, planned again at the next -- for up to H ms from its first such hold, so a second
+     * long prompt on the lane (or BG lanes busy with newcomers for a moment) does not fall back to a MIXED chunk that arms the
+     * --prefill-interleave hold (which plans no prompt row on the lane: every LBG walk there stops with it). 0: held only while pieces of
+     * it are in flight. After H ms, or on a KV / slab refusal: today's MIXED chunk. */
+    int64_t long_hold_ms() const { return long_hold_ms_; }
+    void set_long_hold_ms(int64_t ms) { long_hold_ms_ = ms >= 0 && ms <= 60000 ? ms : 5000; }
 
     /* Counters (any thread, under the lock): pieces lent, pieces committed, rows lent. */
     struct Counts {
@@ -367,6 +380,7 @@ public:
         /* tp8 loop P23b: newcomers past the shared room that joined a busy BG lane / were sent home by RADIANCE_PP_BG_JOIN_MS, the
          * BG steps' measured us a row (x 100) */
         int64_t bg_join_yes = 0, bg_join_no = 0, bg_us_row_x100 = 0;
+        int64_t long_bg = 0, long_bg_rows = 0, long_held = 0, long_home = 0;   /* tp8 loop P59b (lever LBG) */
     };
     Counts counts() const {
         std::lock_guard<std::mutex> lk(*mu_);
@@ -398,6 +412,10 @@ public:
         c.bg_join_yes = bg_join_yes_;
         c.bg_join_no = bg_join_no_;
         c.bg_us_row_x100 = (int64_t)(bg_us_row_ * 100.0);
+        c.long_bg = long_bg_n_;
+        c.long_bg_rows = long_bg_rows_;
+        c.long_held = long_held_;
+        c.long_home = long_home_;
         return c;
     }
     void note_lent_locked(int64_t rows, bool tok) { rows_ += rows; if (tok) ++tok_; }
@@ -421,6 +439,8 @@ private:
     mutable std::atomic<uint64_t> rr_{ 0 };
     bool    split_on_ = true;
     int64_t cold_bg_n_ = 0, cold_bg_rows_ = 0;   /* tp8 loop P58 (lever CDP) */
+    int64_t long_bg_n_ = 0, long_bg_rows_ = 0, long_held_ = 0, long_home_ = 0;   /* tp8 loop P59b (lever LBG) */
+    int64_t long_hold_ms_ = 5000;           /* RADIANCE_PP_LONG_BG_HOLD_MS (long_hold_ms, tp8 loop P59b) */
     bool    span_on_ = true;                /* RADIANCE_PP_SPAN (span_on) */
     int64_t span_tail_ = 0;                 /* RADIANCE_PP_SPAN_TAIL (span_tail) */
     int64_t span_short_ = 0;                /* RADIANCE_PP_SPAN_SHORT (span_short) */
