@@ -133,6 +133,19 @@ __device__ __forceinline__ float ds_e2m1_rt(float v) {
 }
 
 __device__ __forceinline__ float roundtrip(float v, float scale, int fmt) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    /* lever HRT (DRAFTER track round 156): the same value path with gfx12's v_cvt_pk_fp8_f32 (RNE) + v_cvt_pk_f32_fp8 in place of
+     * ds_to_e4m3 / ds_e4m3 (branchy: a subnormal loop, saturation and NaN cases), a NaN (the clamp passes it) as ds_e4m3's
+     * s | 0x7fc00000 by select. Bit-identical: ds_e4m3(ds_to_e4m3(ds_clamp(x))) over ALL 2^32 f32 x, and roundtrip(v, 2^e, kFp8) at
+     * e -30..127 + inf (drafter/kit/mes/e4m3x.hip, xeon r156b: 0 mismatches); v / scale and * scale are the lines below, unchanged. */
+    if (fmt == kFp8) {
+        const float x = v / scale;
+        const float xc = ds_clamp(x, -448.0f, 448.0f);
+        const int pk = __builtin_amdgcn_cvt_pk_fp8_f32(xc, xc, 0, false);
+        const auto d = __builtin_amdgcn_cvt_pk_f32_fp8(pk, false);
+        return (xc != xc ? __uint_as_float((__float_as_uint(x) & 0x80000000u) | 0x7fc00000u) : d[0]) * scale;
+    }
+#endif
     if (fmt == kFp8) return ds_e4m3(ds_to_e4m3(ds_clamp(v / scale, -448.0f, 448.0f))) * scale;
     return ds_e2m1_rt(ds_clamp(v / scale, -6.0f, 6.0f)) * scale;
 }
