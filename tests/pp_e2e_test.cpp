@@ -11494,7 +11494,9 @@ TEST(stuck_exit_set_but_not_firing_serves_one_process_tokens_and_stops_cleanly) 
  * where each node holds an odd and an even layer: every snapshot's window pages exist on both nodes, the follower takes
  * the leader's restores / saves off the step frame. Claims: (1) the windowed model's KL recordings at W(1,3) / W(2,4) at
  * one and two lanes = one process's (the window group's block tables cross with the step); (2) the greedy tokens of three
- * requests alone (300 tokens, the same + 40, the first again: hits on snapshots) and three at once, with the cache on, at
+ * requests alone (300 tokens, the same + 40, the first again: hits on snapshots), a probe that resumes at the 256 snapshot
+ * with a 16-row tail (its tokens + probabilities: even the LAST layer's restored window rows reach its logits) and three at once,
+ * with the cache on, at
  * W(1,3) one lane, W(1,3) two lanes, W(2,4) two and three lanes = one process's with the cache OFF (a hit restored exact),
  * and the alone requests' attention-cached tokens = one process's with the cache on (the same hits); (3) the follower's
  * stop line names the restores and saves it mirrored, both > 0, with window blocks in them. */
@@ -11537,6 +11539,23 @@ TEST(h1_window_snapshots_at_a_cut_restore_on_both_nodes_and_serve_one_process_to
         out.push_back(complete(port, base, 16));
         out.push_back(complete(port, longer, 16));
         out.push_back(complete(port, base, 8));
+        /* a probe: base cut 10 ids past its 256 snapshot + 6 new ids (resumes AT 256 under exact's 16-row margin), so its last
+         * prompt rows and replies attend restored window rows on EVERY windowed layer, the last one included; its tokens and a
+         * hash of every n_probs 3 probability */
+        {
+            std::vector<int32_t> pr(base.begin(), base.begin() + 266);
+            for (int32_t x : prompt_ids(64, 6)) pr.push_back(x);
+            const json b = { { "prompt", pr }, { "n_predict", 6 }, { "temperature", 0.0 }, { "ignore_eos", true },
+                             { "return_tokens", true }, { "n_probs", 3 } };
+            Call call;
+            std::string body;
+            const json j = call.send(port, "/completion", b.dump()) && call.read(&body) == 200 ? json::parse(body, nullptr, false)
+                                                                                              : json();
+            std::vector<int32_t> o = j.is_object() && j.contains("tokens") ? j["tokens"].get<std::vector<int32_t>>()
+                                                                            : std::vector<int32_t>{};
+            if (!o.empty()) o.push_back((int32_t)std::hash<std::string>{}(j.value("completion_probabilities", json::array()).dump()));
+            out.push_back(o);
+        }
         *hit_alone = metric(get(port, "/metrics"), "radiance:attn_cached_tokens_total");
         std::vector<std::future<std::vector<int32_t>>> f;
         for (const std::vector<int32_t>* p : std::vector<const std::vector<int32_t>*>{ &longer, &other, &base })
