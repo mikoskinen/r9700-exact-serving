@@ -16489,7 +16489,10 @@ TEST(lanes_rbg_a_follow_up_turns_restore_goes_to_a_bg_lane_pinned_until_its_piec
  * (on) the first chunk carries snap_head and the second is lent to lane 1 in the SAME round (before the first commits); the lanes line
  * says 'tp8 loop P70: 1 snapshot(s) saved by node part'; (off) pp_snap_head 0: no snap_head, the second chunk only in a later round
  * (today's hold); (cold) the switch on, a cold 1,212-token prompt (no hit): its snapshot chunks hold as before (no snap_head); (flat)
- * the switch on at h = 0 (no head_state): nothing to save by part, no snap_head. In every arm the turn's first token comes. */
+ * the switch on at h = 0 (no head_state): nothing to save by part, no snap_head; (busy, PREFILL round 76 = DECODE pre-review note (a))
+ * the switch on but lane 1 decodes a request of its own under RADIANCE_PP_LEND_BUSY=0, so the walk lends nothing after the snapshot chunk: the home entry does NOT
+ * carry snap_head (a whole save behind the tail, as today), the lanes line does not count it, the second chunk is the home's own later
+ * step. In every arm the turn's first token comes. */
 TEST(lanes_p70_a_follow_up_turns_snapshot_chunk_does_not_hold_its_next_chunk_under_pp_snap_head) {
     struct Env {
         ~Env() { DstSwitches::set("pp_snap_head", 0); }
@@ -16499,9 +16502,9 @@ TEST(lanes_p70_a_follow_up_turns_snapshot_chunk_does_not_hold_its_next_chunk_und
         Level() { log_set_level(Log::Info); }
         ~Level() { log_set_level(was); }
     } level;
-    struct Arm { const char* what; int sw; bool hit, head; };
-    for (const Arm& arm : { Arm{ "on", 1, true, true }, Arm{ "off", 0, true, true }, Arm{ "cold", 1, false, true },
-                            Arm{ "flat", 1, true, false } }) {
+    struct Arm { const char* what; int sw; bool hit, head, busy; };
+    for (const Arm& arm : { Arm{ "on", 1, true, true, false }, Arm{ "off", 0, true, true, false }, Arm{ "cold", 1, false, true, false },
+                            Arm{ "flat", 1, true, false, false }, Arm{ "busy", 1, true, true, true } }) {
         REQUIRE(DstSwitches::set("pp_snap_head", arm.sw));
         Lanes L;
         L.grid = 512;
@@ -16512,7 +16515,16 @@ TEST(lanes_p70_a_follow_up_turns_snapshot_chunk_does_not_hold_its_next_chunk_und
         REQUIRE_EQ(L.start(2), RAD_OK);
         L.set.set_head_state(arm.head);
         int snap_head = 0, bad = 0, round_first = -1, round_second = -1, lent_second = 0, rounds = 0;
-        uint64_t w = 0;
+        uint64_t w = 0, b1 = 0;
+        if (arm.busy) {   /* lane 1 decodes a request of its own (admitted before the cache is seeded: no hit), for every round below, and
+                           * lends to no busy lane (RADIANCE_PP_LEND_BUSY=0): the walk refuses kBusy */
+            L.set.set_lend_busy(false);
+            b1 = L.submit(1, 64, 1000, 50000);
+            REQUIRE(b1 != 0);
+            for (int k = 0; k < 3; ++k)
+                if (L.plan(1, { 0 })) CHECK(L.commit(1, 7) >= 0);
+            REQUIRE(L.req(1, b1) && !L.req(1, b1)->output.empty());
+        }
         const std::string log = stderr_of([&] {
             if (arm.hit) {
                 L.pc.seed(512);
@@ -16547,6 +16559,7 @@ TEST(lanes_p70_a_follow_up_turns_snapshot_chunk_does_not_hold_its_next_chunk_und
         const size_t at = log.find(key);
         const std::string lw = at == std::string::npos ? std::string() : log.substr(at, log.find('\n', at) - at);
         const bool on = std::string(arm.what) == "on", flat = std::string(arm.what) == "flat";
+        if (arm.busy) CHECK(L.req(1, b1) && L.req(1, b1)->output.size() < 1000);   /* still decoding at the end */
         if (arm.hit) {
             CHECK(round_first >= 0 && round_second >= 0);
             CHECK_EQ(snap_head, on ? 1 : 0);
@@ -16558,7 +16571,8 @@ TEST(lanes_p70_a_follow_up_turns_snapshot_chunk_does_not_hold_its_next_chunk_und
                 CHECK_EQ(round_second, round_first);   /* h = 0: no head state, nothing held (today), nothing saved by part */
                 CHECK(lw.find("tp8 loop P70") == std::string::npos);
             } else {
-                CHECK(round_second > round_first);       /* today's hold */
+                CHECK(round_second > round_first);       /* today's hold (busy: nothing lent, the home's own next step) */
+                CHECK_EQ(lent_second, 0);
                 CHECK(lw.find("tp8 loop P70") == std::string::npos);
             }
         } else {

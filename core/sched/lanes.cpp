@@ -907,11 +907,14 @@ void Scheduler::lane_split_own() {
         }
         if (e.home >= 0 || !e.is_prefill || e.produces_token || e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
         if (e.cr_replay || e.n_spec != 0) continue;
+        /* tp8 loop P70: a follow-up turn's snapshot at its chunk's end saved by node part -- the walk lends the chunks after it. The
+         * entry carries snap_head (and its lanes line counts it) only when the walk below lent a piece after it (DECODE pre-review
+         * note (a), 23.11.): with nothing lent its next chunk is the home's own next step, planned after this commit as today, so the
+         * whole save behind the tail stays */
+        bool own_snap = false;
         if (hold && e.ckpt_slot >= 0 && e.ckpt_tok >= 0) {
-            /* tp8 loop P70: a follow-up turn's snapshot at its chunk's end saved by node part -- the walk lends the chunks after it */
             if (reqs_[(size_t)e.slot] && reqs_[(size_t)e.slot]->req && snap_head_ok(e, *reqs_[(size_t)e.slot]->req)) {
-                e.snap_head = true;
-                ++reqs_[(size_t)e.slot]->lst.snap_head;
+                own_snap = true;
             } else {
                 if (reqs_[(size_t)e.slot]) lane_why(*reqs_[(size_t)e.slot], LaneSet::kSnap);
                 continue;
@@ -1043,6 +1046,10 @@ void Scheduler::lane_split_own() {
         if (!any) {
             if (fresh_floor) kv_->set_keep_floor(r.id, -1);
             continue;
+        }
+        if (own_snap) {   /* tp8 loop P70: a piece after this entry's chunk is lent: its snapshot is saved by node part */
+            e.snap_head = true;
+            ++s.lst.snap_head;
         }
         undo.rows = rows;
         undo.tok = tok;
