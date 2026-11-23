@@ -304,7 +304,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     if (fn4::sched_pub_inc() == 1 && lane_ <= 0 && cfg.prefix_cache)   /* tp8 loop P61 (lever PCI) */
         RAD_INFO("scheduler: RADIANCE_SCHED_PUB_INC=1 (tp8 loop P61, lever PCI) -- a running prompt's chunk publish inserts only what "
                  "changed since its last one (its new entries, entries that held another copy, the snapshot pin's new range), not the "
-                 "whole computed prefix again; the last chunk and the close publish whole%s",
+                 "whole computed prefix again, the last chunk's (before its first token) too; the close publishes whole%s",
                  pub_mode_ >= 2 ? "" : " (INERT here: chunk publishes need RADIANCE_SCHED_PUB_PROMPT=2)");
     {   /* tp8 loop P60 (RADIANCE_PREFIX_RESET_TRIM=1): a prefix-cache reset hands the allocator's free lists back before it
          * returns (reset_prefix_cache), so the next prompt's first plan does not consolidate them. Unset / 0 = today. */
@@ -1133,13 +1133,21 @@ void Scheduler::publish_prompt_done(SchedReq& s) {
     if (!pub_prompt_ || s.pub_prompt || !s.req || s.lent > 0 || s.req->embed) return;
     if ((int64_t)s.req->n_computed < (int64_t)s.req->prompt.size()) return;
     s.pub_prompt = true;
-    if (s.pci_n >= 1)   /* tp8 loop P61: the chunk publishes before this whole one (a prompt of 2+ chunks), whichever lane is its home */
+    /* tp8 loop P61 (lever PCI): this publish runs in the last chunk's commit, before its first token is emitted, so at 1 it is
+     * incremental too (the close publishes whole and drops the state) */
+    const bool pci = fn4::sched_pub_inc() == 1;
+    const int inc_before = s.pci_inc;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool published = publish_prefix(s, /*chunk=*/pci);
+    const double last_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (s.pci_n >= 1)   /* the chunk publishes before this one (a prompt of 2+ chunks), whichever lane is its home */
         RAD_INFO("prefix cache: request %llu's prompt of %zu tokens: %d chunk publishes (tp8 loop D55b) took %.1f ms on the host, the "
-                 "longest %.2f ms; %d of them incremental (fn4 sched_pub_inc, lever PCI, tp8 loop P61)", (unsigned long long)s.req->id,
-                 s.req->prompt.size(), (int)s.pci_n, s.pci_ms, s.pci_max, (int)s.pci_inc);
+                 "longest %.2f ms; %d of them incremental; its last chunk's publish %.2f ms (%s) before its first token (fn4 "
+                 "sched_pub_inc, lever PCI, tp8 loop P61)", (unsigned long long)s.req->id, s.req->prompt.size(), (int)s.pci_n, s.pci_ms,
+                 s.pci_max, inc_before, last_ms, s.pci_inc > inc_before ? "incremental" : "whole");
     s.pci_n = s.pci_inc = 0;
     s.pci_ms = s.pci_max = 0;
-    if (publish_prefix(s)) {
+    if (published) {
         ++pub_prompt_n_;
         pub_prompt_tok_ += s.req->n_computed;
         RAD_DEBUG("prefix cache: request %llu's prompt of %lld tokens published at its last chunk's commit (tp8 loop D55; %lld so "

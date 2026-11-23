@@ -679,8 +679,8 @@
  *                   (RADIANCE_SCHED_PUB_PROMPT=2, D55b) goes through PrefixCache::insert_inc: the same insert, done only over the
  *                   entries that changed since the request's last publish (its new chunk, entries that held another copy, the
  *                   snapshot pin's new range), not the whole computed prefix again (~9.9 ms a 4096-row chunk at 128k on the host,
- *                   O(context) a chunk on the leader's engine thread between a lane's tail and its next head). The prompt's last
- *                   chunk and the close still publish whole. Planning only, the cache's entries / blocks / pins / snapshots as the
+ *                   O(context) a chunk on the leader's engine thread between a lane's tail and its next head), the last chunk's
+ *                   publish (D55, before its first token) too; the close still publishes whole. Planning only, the cache's entries / blocks / pins / snapshots as the
  *                   whole insert leaves them (the LRU place of entries the running sequence holds differs until its close):
  *                   rule A. 0 = today (every chunk publish inserts the whole prefix). Read at every chunk publish; each node's
  *                   scheduler's own (the follower publishes nothing). Unset: the start's RADIANCE_SCHED_PUB_INC (0 / 1).

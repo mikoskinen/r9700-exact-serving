@@ -1325,10 +1325,14 @@ TEST(p61_incremental_chunk_publishes_serve_one_process_tokens_and_plan) {
         if (arm.env_on) {
             CHECK(llog.find("RADIANCE_SCHED_PUB_INC=1 (tp8 loop P61, lever PCI)") != std::string::npos);
             CHECK_EQ(incs, pubs);
+            CHECK(llog.find("ms (incremental) before its first token") != std::string::npos);   /* the last chunk's too */
+            CHECK(llog.find("ms (whole) before its first token") == std::string::npos);
         } else {
             CHECK_EQ(posts, 2);
             CHECK(incs > 0);     /* the third prompt's */
             CHECK(incs < pubs);  /* the others' at 0 */
+            CHECK(llog.find("ms (incremental) before its first token") != std::string::npos);
+            CHECK(llog.find("ms (whole) before its first token") != std::string::npos);
         }
         CHECK(flog.find("NOT the owner's bytes") == std::string::npos);
         if (differ || plan != ref_plan)
