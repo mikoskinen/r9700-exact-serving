@@ -1006,6 +1006,95 @@ __global__ __launch_bounds__(32 * WV) void mix_split_kernel(const uint16_t* h, l
     }
 }
 
+/* Lever MXS (DRAFTER track round 130; ds41_mix_wv hundreds 6, the 9 .. 64-row split launch): mix_split_kernel's walk with its R
+ * rows' 1024-column activation chunk staged ONCE a workgroup in LDS by 16-byte loads (the stock form has every one of the WV
+ * waves load the same R rows itself, 2 bytes a lane a load: WV x the bytes, by the texture path). The walk is mix_split_kernel's
+ * (lane L: columns L, L + 32, .. in order, each product added unfused; the dots split over the waves; r4d_wave_sum; the sum of
+ * squares on wave MIX % WV), the weights read as there, a column past `width` or a row past the group zero on both operands as
+ * there -> the same partials, so the finish's bytes. The host takes it only where the 16-byte row loads are aligned (h and its
+ * row stride a multiple of 8 elements); not the FIN form. Bench (drafter/kit/mes/mxs.hip, one card, cold weights): us a call
+ * 32 / 48 rows 15.1 / 19.0 -> 11.3 / 15.5. */
+template <int HC, int R, int WV, int TS>
+__global__ __launch_bounds__(32 * WV) void mix_split_lds_kernel(const uint16_t* h, long hp, const float* fn, long fp,
+                                                                float* part, int width, int chunks, long rows) { R4D_IKA_ENTRY();
+    constexpr int MIX = HC * (HC + 2), S = MIX + 1, JW = (MIX + WV - 1) / WV, V8 = kMixCols / 8;
+    __shared__ __align__(16) uint16_t sh[R][kMixCols];   // 16-byte stores below (DECODE pre-review W48 note 1)
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, chunk = blockIdx.x;
+    const int c0 = chunk * kMixCols;
+    const float* wr[JW];  // a slot past the last dot walks row 0 and is dropped
+#pragma unroll
+    for (int q = 0; q < JW; ++q) {
+        const int j = wave + WV * q;
+        wr[q] = fn + (long)(j < MIX ? j : 0) * fp;
+    }
+    const bool full = c0 + kMixCols <= width, sq = wave == MIX % WV;
+    for (long g = blockIdx.y; g * R < rows; g += gridDim.y) {
+        const long r0 = g * R;
+        const int nr = (int)(rows - r0 < R ? rows - r0 : R);
+        __syncthreads();   // the previous group's walk is done with sh
+        for (int i = threadIdx.x; i < R * V8; i += 32 * WV) {
+            const int r = i / V8, k = i % V8, col = c0 + 8 * k;
+            uint4 x = make_uint4(0u, 0u, 0u, 0u);
+            if (r < nr) {
+                const uint16_t* src = h + (r0 + r) * hp + col;
+                if (col + 8 <= width) {
+                    x = *(const uint4*)src;
+                } else {
+                    uint16_t e[8];
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) e[u] = col + u < width ? src[u] : (uint16_t)0;
+                    x = make_uint4((uint32_t)e[0] | (uint32_t)e[1] << 16, (uint32_t)e[2] | (uint32_t)e[3] << 16,
+                                   (uint32_t)e[4] | (uint32_t)e[5] << 16, (uint32_t)e[6] | (uint32_t)e[7] << 16);
+                }
+            }
+            *(uint4*)&sh[r][8 * k] = x;
+        }
+        __syncthreads();
+        float acc[JW + 1][R];  // [JW]: the sum of squares
+#pragma unroll
+        for (int q = 0; q <= JW; ++q)
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[q][r] = 0.0f;
+#pragma unroll 1
+        for (int t0 = 0; t0 < kMixCols / 32; t0 += TS) {
+            float v[TS][R], w[TS][JW];
+#pragma unroll
+            for (int u = 0; u < TS; ++u) {
+                const int cl = (t0 + u) * 32 + lane, col = c0 + cl;
+                const bool in = full || col < width;
+                const int cc = in ? col : 0;  // a valid address; the value is replaced by 0
+#pragma unroll
+                for (int r = 0; r < R; ++r) v[u][r] = ds_bf(sh[r][cl]);   // 0 past width or past nr: staged so
+#pragma unroll
+                for (int q = 0; q < JW; ++q) {
+                    const float x = wr[q][cc];
+                    w[u][q] = in ? x : 0.0f;
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < TS; ++u) {
+#pragma unroll
+                for (int q = 0; q < JW; ++q)
+#pragma unroll
+                    for (int r = 0; r < R; ++r) acc[q][r] += v[u][r] * w[u][q];
+                if (sq)
+#pragma unroll
+                    for (int r = 0; r < R; ++r) acc[JW][r] += v[u][r] * v[u][r];
+            }
+        }
+#pragma unroll
+        for (int q = 0; q <= JW; ++q) {
+            const int j = q < JW ? wave + WV * q : MIX;
+            if (q < JW ? j >= MIX : !sq) continue;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float s = r4d_wave_sum(acc[q][r]);
+                if (!lane && r < nr) part[((r0 + r) * S + j) * chunks + chunk] = s;
+            }
+        }
+    }
+}
+
 template <int HC>
 __device__ __forceinline__ void mix_finish_row(const float* part, int chunks, const MixOut& o, long row,
                                                int lane) {
@@ -1131,12 +1220,14 @@ int mix_fin_now() {
  * a wave (WV 8, TS 4), 2 = WV 12, 3 = WV 24 (8 rows, TS 4), 4 = 4 rows a wave (WV 8, TS 4), 5 = TS 8 (8 rows, WV 8); 0 = today's
  * (8 rows, WV 8, TS 4 above 24 rows; 4 rows, TS 4 at 9 .. 24). The same partials by mix_split_kernel's note (any R, WV, TS and
  * row count), the finish unchanged; not the FIN form. */
+/* Lever MXS (DRAFTER round 130): hundreds 6 = the served 9 .. 64-row split (8 rows, WV 8, TS 4 above 24 rows; 4 rows at
+ * 9 .. 24) with its activation chunk staged in LDS once a workgroup (mix_split_lds_kernel); the same partials. */
 bool mix_wv_known(int v) {
     const int u = v % 100, hv = v / 100;
-    return v >= 0 && hv <= 5 && (u == 0 || u == 12 || u == 16 || u == 24);
+    return v >= 0 && hv <= 6 && (u == 0 || u == 12 || u == 16 || u == 24);
 }
 std::atomic<int> g_mix_wv{-1};
-std::atomic<long long> g_mx_launch{0}, g_mx_rows{0};
+std::atomic<long long> g_mx_launch{0}, g_mx_rows{0}, g_mxs_launch{0};
 int mix_wv_now() {
     int v = g_mix_wv.load(std::memory_order_relaxed);
     if (v < 0) {
@@ -1203,6 +1294,10 @@ int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const Mi
     R4D_EMIT(stream, (mix_split_kernel<HC, RS, WV, TS>), dim3((unsigned)chunks, grid_rows((rows + (RS) - 1) / (RS))), \
              dim3(32 * (WV)), 0, (const uint16_t*)h.data, (long)h.stride[0], (const float*)fn.data,           \
              (long)fn.stride[0], part, o.width, (int)chunks, rows, (unsigned*)nullptr, o)
+#define MIX_LDS(RS, WV, TS)                                                                                    \
+    R4D_EMIT(stream, (mix_split_lds_kernel<HC, RS, WV, TS>), dim3((unsigned)chunks, grid_rows((rows + (RS) - 1) / (RS))), \
+             dim3(32 * (WV)), 0, (const uint16_t*)h.data, (long)h.stride[0], (const float*)fn.data,                    \
+             (long)fn.stride[0], part, o.width, (int)chunks, rows)
 #define MIX_WIDE(WV)                                                                                       \
     R4D_EMIT(stream, (mix_split_kernel<HC, 1, WV, kMixSteps>), dim3((unsigned)chunks, grid_rows(rows)),    \
              dim3(32 * (WV)), 0, (const uint16_t*)h.data, (long)h.stride[0], (const float*)fn.data,       \
@@ -1225,11 +1320,24 @@ int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const Mi
                 g_mx_launch.fetch_add(1, std::memory_order_relaxed);
                 g_mx_rows.fetch_add(rows, std::memory_order_relaxed);
             }
+        } else if (xv == 6 && ((uintptr_t)h.data & 15) == 0 && (h.stride[0] & 7) == 0) {
+            /* lever MXS (DRAFTER round 130): the served split's R / WV / TS with the activation chunk staged in LDS */
+            if constexpr (HC == 4) {
+                rc = rows <= 24 ? MIX_LDS(RM, 8, 4) : MIX_LDS(RB, 8, 4);
+            } else {
+                rc = -1;
+            }
+            if (rc >= 0) {
+                g_mx_launch.fetch_add(1, std::memory_order_relaxed);
+                g_mx_rows.fetch_add(rows, std::memory_order_relaxed);
+                g_mxs_launch.fetch_add(1, std::memory_order_relaxed);
+            }
         } else {
             rc = rows <= 8 ? MIX_SPLIT(1, kMixSteps)
                  : rows <= 24 ? MIX_SPLIT(RM, 4)
                               : MIX_SPLIT(RB, 4);
         }
+#undef MIX_LDS
 #undef MIX_X8
 #undef MIX_WIDE
 #undef MIX_SPLIT
@@ -3646,7 +3754,9 @@ extern "C" int rad_mx_stats(long long* out, int n) {
     if (!out || n < 2) return 0;
     out[0] = g_mx_launch.load(std::memory_order_relaxed);
     out[1] = g_mx_rows.load(std::memory_order_relaxed);
-    return 2;
+    if (n < 3) return 2;
+    out[2] = g_mxs_launch.load(std::memory_order_relaxed);   /* lever MXS: of out[0], the LDS-staged launches */
+    return 3;
 }
 /* Partials of every chunk of every row of the band, so the projection spreads over workgroups. */
 extern "C" int64_t r4d_rad_mhc_mix_scratch(const RadArgs* a) {

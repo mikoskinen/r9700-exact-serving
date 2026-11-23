@@ -92,6 +92,7 @@
     "mix_finish_kernel",
     "mix_fused_kernel",
     "mix_split_kernel",
+    "mix_split_lds_kernel",
     "mul_weight_f32_kernel",
     "mul_wf32_kernel",
     "norm_rope_rt_kernel",
