@@ -5871,6 +5871,29 @@ TEST(draft_cold_pins_only_the_cold_head_experts) {
     CHECK_EQ(p3.draft_host_bytes, (int64_t)0);
 }
 
+TEST(draft_cold_needs_every_expert_of_a_draft_layer_on_the_rank) {
+    /* Expert parallel: the rank holds 4 of the file's 8 experts, so its group ids are not the file's: nothing cold. */
+    Fixture f;
+    build_drafted(f, 2, 1, 4, 1 * MiB);
+    const std::string js = dch_write("dch-d",
+        "{\"format\": \"radiance-expert-stats/1\", \"n_trunk_layers\": 2, \"counts\": {\"draft\": "
+        "[[0], [0], [5, 0, 7, 0, 1, 1, 1, 1]]}}");
+    setenv("RADIANCE_DRAFT_COLD", js.c_str(), 1);
+    Config c = base_config();
+    c.placement = "all_vram";
+    c.vram_weights_mib = 1024;
+    c.host_pool_mib = 64;
+    PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0};
+    Plan p;
+    CHECK_OK(Planner(in).plan(&p));
+    for (const MoveUnit& mu : p.units) CHECK(!mu.host_forced);
+    WeightFootprint wf;
+    weight_footprint(f.prog, &wf, TablePlacement::Vram, TablePlacement::Disk, false, false);
+    CHECK_EQ(wf.draft_cold, (int64_t)0);
+    unsetenv("RADIANCE_DRAFT_COLD");
+    std::remove(js.c_str());
+}
+
 TEST(draft_cold_refuses_a_file_it_cannot_use) {
     Fixture f;
     build_drafted(f, 2, 1, 4, 1 * MiB);
