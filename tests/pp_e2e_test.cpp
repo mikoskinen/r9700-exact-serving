@@ -14661,3 +14661,95 @@ TEST(d96_lso_beside_lba_and_the_agentx_admission_set_serves_one_process_tokens) 
                     "the seven arms (%lld in bed (a)'s d96_set arms, beside LSO's pieces with the KV-copy check)\n", seg_a, acts_all, adm_all, adm_a);
     CHECK(seg_a > 0);
 }
+
+/* tp8 loop D96 (DECODE round 92): LSO and LBA SWITCHED WHILE PIECES ARE IN FLIGHT -- the card kit moves its arms by POST /admin/fn4 inside
+ * one start (swx files, lcburst.sh), so an LSO step may be in head or tail segments when pp_lead_seg loses + 524288 (its rules must
+ * still hold for it: lsg's lso flag is the step's own, rule 1 runs for every step's head) and LBA's rows may be taken out of a plan when
+ * pp_long_bg loses + 128. d95's bed (W(2,4) six-layer llama, the KV copy + its check every trunk step, 4 lanes BG 2, two rings, segments
+ * paced 15 ms; d95_set's load) started at pp_lead_seg 2 / pp_long_bg 2; a thread POSTs {pp_lead_seg, pp_long_bg} = (1572866, 130),
+ * (524290, 2), (2, 130), (524290, 130), ... every 90 ms until the load ends. Claims: every POST 200, every request = one process's
+ * tokens, the KV-copy checks 0 differ, LSO's run line counts > 0 piece steps in segments. */
+TEST(d96b_lso_and_lba_switched_while_pieces_are_in_flight_serve_one_process_tokens) {
+    REQUIRE(world6().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "256", "--max-model-len", "4096" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        one.model = world6().llama_rad;
+        REQUIRE(one.start("", ext));
+        ref = d95_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    std::vector<std::string> env = kSplitEnv;
+    for (const char* v : { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0",
+                           "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_TEST_WAIT_MS=15", "RADIANCE_LLAMA_PP_KVCOPY=1",
+                           "RADIANCE_PP_KV_CHECK=1", "RADIANCE_PP_LONG_BG=2", "RADIANCE_PP_LEAD_SEG=1", "RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=15",
+                           "RADIANCE_PP_LEAD_SEG_FORM=2", "RADIANCE_PP_LEAD_SEG_RINGS=2" })
+        env.push_back(v);
+    Serving pp;
+    pp.model = world6().llama_rad;
+    REQUIRE(pp.start("2,4", cat(ext, { "--pp-lanes", "4" }), env));
+    std::atomic<bool> done{ false };
+    std::atomic<int> posts{ 0 }, bad{ 0 };
+    std::thread tog([&] {
+        const int forms[4][2] = { { 1572866, 130 }, { 524290, 2 }, { 2, 130 }, { 524290, 130 } };
+        for (int i = 0; !done.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(90));
+            if (done.load()) break;
+            Call cl;
+            std::string out;
+            const int* f = forms[i % 4];
+            const int st = cl.send(pp.port, "/admin/fn4", json{ { "pp_lead_seg", f[0] }, { "pp_long_bg", f[1] } }.dump()) ? cl.read(&out) : -1;
+            ++posts;
+            if (st != 200) {
+                ++bad;
+                fprintf(stderr, "    POST pp_lead_seg %d pp_long_bg %d: %d %s\n", f[0], f[1], st, out.substr(0, 300).c_str());
+            }
+        }
+    });
+    const std::vector<std::vector<int32_t>> got = d95_set(pp.port);
+    done = true;
+    tog.join();
+    kill(pp.lead.child.pid, SIGTERM);
+    CHECK_EQ(pp.lead.finish(60), 0);
+    CHECK_EQ(pp.fol.finish(30), 0);
+    const std::string llog = pp.lead.output(), flog = pp.fol.output();
+    REQUIRE_EQ(ref.size(), got.size());
+    int differ = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        CHECK(!got[i].empty());
+        if (ref[i] != got[i]) ++differ;
+    }
+    long long checks = -1, kdiff = -1;
+    if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+        if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+            (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+    long long n = -1, nh = -1, fl = -1, fsegs = -1, tw = -1;
+    const std::string lkey = "two-node pipeline: lever LSO (pp_lead_seg + 524288, tp8 loop D95)";
+    if (const size_t at = llog.rfind(lkey); at != std::string::npos)
+        if (const size_t b = llog.find(": ", at + lkey.size()); b != std::string::npos)
+            (void)std::sscanf(llog.c_str() + b, ": %lld steps carrying a piece of a longer prompt ran their leader parts in segments in "
+                                                "position order (%lld of them their head), %lld heads first issued another step's "
+                                                "remaining head segments of one of their requests (%lld segments), %lld tail starts",
+                              &n, &nh, &fl, &fsegs, &tw);
+    long long plans = -1, rows = -1;
+    if (const size_t q = llog.rfind("two-node pipeline: lever LBA (fn4 pp_long_bg "); q != std::string::npos) {
+        int v = 0, k = 0;
+        (void)std::sscanf(llog.c_str() + q, "two-node pipeline: lever LBA (fn4 pp_long_bg %d now = rests of <= %d rows, tp8 loop P86): %lld "
+                                            "plans ran LBG's walk before the admission walk and took %lld rows out", &v, &k, &plans, &rows);
+    }
+    const bool kv_equal = flog.find("NOT the owner's bytes") == std::string::npos;
+    fprintf(stderr, "    W(2,4) 4 lanes BG 2, two rings, pp_lead_seg / pp_long_bg switched %d times in flight (%d not 200): %d of %zu requests "
+                    "differ; KV-copy checks %lld, %lld differ%s; LSO: %lld piece steps in segments (%lld heads), %lld flushes (%lld segments), "
+                    "%lld tail starts held; LBA: %lld plans took %lld rows out\n", posts.load(), bad.load(), differ, ref.size(), checks, kdiff,
+            kv_equal ? "" : " (NOT the owner's bytes)", n, nh, fl, fsegs, tw, plans, rows);
+    if (differ || kdiff) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
+    CHECK_EQ(differ, 0);
+    CHECK(checks > 0);
+    CHECK_EQ(kdiff, 0LL);
+    CHECK(kv_equal);
+    CHECK(posts.load() > 4);
+    CHECK_EQ(bad.load(), 0);
+    CHECK(n > 0);
+}
