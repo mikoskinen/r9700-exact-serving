@@ -366,6 +366,16 @@ public:
     /* tp8 loop P79b (lever LBW, fn4 pp_long_bg + 64): LBG pieces that are the span piece an idle engine plans (longer than the no-span
      * piece), their rows, those wider than the shared budget (the BG step's one sequence); true the first time (named once a run) */
     bool note_lbw_locked(int64_t rows, bool wide) { lbw_rows_ += rows; lbw_wide_ += wide ? 1 : 0; return lbw_pieces_++ == 0; }
+    /* tp8 loop P86 (lever LBA, fn4 pp_long_bg + 128 x k): plans whose LBG walk ran before the admission walk and took rows out of the
+     * plan (chunks lent / held, their rows); the asks past a head refused for budget, the requests they admitted (their rows) and the
+     * refusals (not a whole rest of <= 256 x k rows: never asked again; no room or the pool / card now); true the first admission */
+    void note_lba_early_locked(int64_t lent, int64_t held, int64_t rows) { ++lba_plans_; lba_lent_ += lent; lba_held_ += held; lba_rows_ += rows; }
+    bool note_lba_ask_locked(int rc, bool no, int64_t rows) {
+        ++lba_asked_;
+        if (rc == 0) { lba_rows_adm_ += rows; return lba_adm_++ == 0; }
+        ++(no ? lba_no_ : lba_room_);
+        return false;
+    }
     void note_lbt_locked(int64_t pieces, int64_t rows) {
         ++lbt_planned_;
         if (pieces > 0) { ++lbt_lent_; lbt_pieces_ += pieces; lbt_rows_ += rows; }
@@ -422,6 +432,9 @@ public:
         int64_t long_bg = 0, long_bg_rows = 0, long_held = 0, long_home = 0;   /* tp8 loop P59b (lever LBG) */
         int64_t lbt_planned = 0, lbt_lent = 0, lbt_none = 0, lbt_pieces = 0, lbt_rows = 0;   /* tp8 loop R79 (lever LBT) */
         int64_t lbw_pieces = 0, lbw_rows = 0, lbw_wide = 0;   /* tp8 loop P79b (lever LBW): span pieces, rows, wider than the shared budget */
+        /* tp8 loop P86 (lever LBA): plans with rows taken out before the walk, chunks lent / held there, their rows; asks past a refused
+         * head, admitted (rows), refused as not a whole short rest / for room, pool or card */
+        int64_t lba_plans = 0, lba_lent = 0, lba_held = 0, lba_rows = 0, lba_asked = 0, lba_adm = 0, lba_rows_adm = 0, lba_no = 0, lba_room = 0;
         /* tp8 loop P65 (lever WST, fn4 pp_wait_steal D): waiting requests a decode lane's plan took from another decode lane's queue,
          * and the takes refused for the lanes' live-count bound / for want of a free card (a fresh request another lane held) */
         int64_t wst = 0, wst_bound = 0, wst_card = 0;
@@ -478,6 +491,15 @@ public:
         c.lbw_pieces = lbw_pieces_;
         c.lbw_rows = lbw_rows_;
         c.lbw_wide = lbw_wide_;
+        c.lba_plans = lba_plans_;
+        c.lba_lent = lba_lent_;
+        c.lba_held = lba_held_;
+        c.lba_rows = lba_rows_;
+        c.lba_asked = lba_asked_;
+        c.lba_adm = lba_adm_;
+        c.lba_rows_adm = lba_rows_adm_;
+        c.lba_no = lba_no_;
+        c.lba_room = lba_room_;
         c.wst = wst_n_;
         c.wst_bound = wst_bound_;
         c.wst_card = wst_card_;
@@ -519,6 +541,8 @@ private:
     int64_t long_bg_n_ = 0, long_bg_rows_ = 0, long_held_ = 0, long_home_ = 0;   /* tp8 loop P59b (lever LBG) */
     int64_t lbt_planned_ = 0, lbt_lent_ = 0, lbt_none_ = 0, lbt_pieces_ = 0, lbt_rows_ = 0;   /* tp8 loop R79 (lever LBT) */
     int64_t lbw_pieces_ = 0, lbw_rows_ = 0, lbw_wide_ = 0;   /* tp8 loop P79b (lever LBW) */
+    int64_t lba_plans_ = 0, lba_lent_ = 0, lba_held_ = 0, lba_rows_ = 0, lba_asked_ = 0, lba_adm_ = 0, lba_rows_adm_ = 0, lba_no_ = 0,
+            lba_room_ = 0;   /* tp8 loop P86 (lever LBA) */
     int64_t wst_n_ = 0, wst_bound_ = 0, wst_card_ = 0;   /* tp8 loop P65 (lever WST) */
     int64_t wst_held_ = 0, wst_held_hold_ = 0;           /* tp8 loop P76 (lever WSH) */
     int64_t wsl_bound_ = 0;                               /* tp8 loop P80 (lever WSL) */

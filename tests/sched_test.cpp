@@ -17483,6 +17483,147 @@ TEST(lanes_long_bg_holds_a_second_long_prompt_for_an_idle_bg_lane) {
     }
 }
 
+/* tp8 loop P86 (lever LBA, fn4 pp_long_bg + 128 x k): BEST's planning form (DS geometry, 4 lanes BG 2, sched_bi_chunk 3, --prefill-interleave
+ * 8) -- three decoders on lane 0, then two long cold prompts (20,000 / 12,000 tokens) and, behind them, three short ones (600 / 420 / 900
+ * tokens). At pp_long_bg 2 a short prompt waits behind the second long prompt whenever a long prompt's chunk takes the plan's budget,
+ * although LBG then lends or holds that chunk out of the step; at 2 + 128 x 4 (whole rests of <= 1,024 rows) LBG's walk runs before the
+ * admission walk and the short ones are admitted past the refused head on the rows it took out. Both arms: every prompt's chunks cover
+ * [0, n) in order once each (lent pieces included), 0 failed / broken; each short prompt runs as ONE piece [0, n) -- the piece one
+ * process plans for it (rule A); LBA admitted >= 1 (the run counts, the prompt's lanes line names P86) and the short prompts' first
+ * tokens come in no more commits than without it; the long prompts' too (printed). The same at 3 lanes BG 1 (pp_long_bg 1 / 1 + 512). */
+TEST(lanes_lba_admits_short_whole_rests_past_a_head_refused_for_budget) {
+    struct Env { ~Env() { unsetenv("RADIANCE_PP_BG_LANE"); } } env;
+    struct Level { Log was = log_level(); Level() { log_set_level(Log::Info); } ~Level() { log_set_level(was); } } level;
+    int64_t short_off = -1, long_off = -1;
+    struct Arm { int nl; int bg; int lbg; };
+    for (const Arm arm : { Arm{ 4, 2, 2 }, Arm{ 4, 2, 2 + 128 * 4 }, Arm{ 3, 1, 1 }, Arm{ 3, 1, 1 + 128 * 4 } }) {
+        const int nl = arm.nl, lbg = arm.lbg;
+        setenv("RADIANCE_PP_BG_LANE", std::to_string(arm.bg).c_str(), 1);
+        DstSwitches restore;
+        struct Off { ~Off() { DstSwitches::set("pp_long_bg", 0); } } off;
+        Lanes L;
+        L.grid = 2048;
+        L.cfg.prefill_span = 2;
+        L.max_tok = 4160;
+        L.max_ctx = 60000;
+        L.stage_rows = 1024;
+        L.seqs = 12;
+        L.kv_blocks = 8192;
+        L.cfg.prefill_interleave = 8;
+        REQUIRE_EQ(L.start(nl), RAD_OK);
+        CHECK(DstSwitches::set("sched_bi_chunk", 3));
+        CHECK(DstSwitches::set("pp_long_bg", lbg));
+        CHECK_EQ(fn4::long_bg_lba_rows(lbg), lbg > 128 ? 1024 : 0);
+        for (int k = 0; k < 3; ++k) REQUIRE(L.submit(0, 40 + 8 * k, 100000, 30000 + 1000 * k) != 0);
+        std::vector<int> rest0;
+        for (int j = 1; j < nl; ++j) rest0.push_back(j);
+        for (int k = 0; k < 6; ++k)
+            if (L.plan(0, rest0)) L.commit(0, 7);
+        const std::vector<int> lens = { 20000, 12000, 600, 420, 900 }, bases = { 1000, 21100, 40000, 41000, 42000 };   /* ids < the vocabulary */
+        std::vector<uint64_t> ids;
+        std::map<uint64_t, std::vector<std::pair<int, int>>> got;
+        std::map<uint64_t, int64_t> first;   /* the commit after which its first token was in */
+        int failed = 0;
+        int64_t commits = 0;
+        std::vector<int> fifo;
+        std::vector<char> busy((size_t)nl, 0);
+        int next = 0;
+        const std::string log = stderr_of([&] {
+            for (size_t k = 0; k < lens.size(); ++k) {
+                ids.push_back(L.submit(0, lens[k], 2, bases[k]));
+                REQUIRE(ids.back() != 0);
+            }
+            for (int round = 0; round < 20000; ++round) {
+                if (first.size() == ids.size()) break;   /* every prompt's last chunk planned (its first token at that step's commit) */
+                for (uint64_t id : ids)
+                    if (!first.count(id) && (!L.req(0, id) || L.req(0, id)->state == ReqState::Failed)) ++failed;
+                if (failed) break;
+                std::vector<int> todo;
+                for (int k = 0; k < nl; ++k) todo.push_back((next + k) % nl);
+                for (size_t at = 0; at < todo.size(); ++at) {
+                    const int l = todo[at];
+                    if (busy[(size_t)l]) continue;
+                    std::vector<int> order, idle_after;
+                    for (int j = 1; j < nl; ++j)
+                        if (!busy[(size_t)((l + j) % nl)]) { order.push_back((l + j) % nl); idle_after.push_back((l + j) % nl); }
+                    for (int f : fifo) order.push_back(f);
+                    const RadBatch* bt = L.plan(l, order);
+                    if (!bt) continue;
+                    for (const StepEntry& e : L.at(l).plan().e)
+                        if (e.is_prefill && std::find(ids.begin(), ids.end(), e.seq) != ids.end()) {
+                            got[e.seq].emplace_back(e.ctx_len, e.ctx_len + e.n_tokens);
+                            if (e.produces_token && !first.count(e.seq)) first[e.seq] = commits + 1;
+                        }
+                    busy[(size_t)l] = 1;
+                    fifo.push_back(l);
+                    next = (l + 1) % nl;
+                    todo.insert(todo.begin() + (ptrdiff_t)at + 1, idle_after.begin(), idle_after.end());
+                }
+                if (fifo.empty()) break;
+                const int l = fifo.front();
+                fifo.erase(fifo.begin());
+                if (L.commit(l, 5) < 0) ++failed;
+                ++commits;
+                busy[(size_t)l] = 0;
+            }
+        });
+        CHECK_EQ(failed, 0);
+        CHECK(L.set.broken().empty());
+        int64_t short_sum = 0, long_sum = 0;
+        if (ids.size() != lens.size()) fprintf(stderr, "%s\n", log.substr(log.size() > 3000 ? log.size() - 3000 : 0).c_str());
+        REQUIRE_EQ(ids.size(), lens.size());
+        for (size_t k = 0; k < ids.size(); ++k) {
+            CHECK(first.count(ids[k]) == 1);
+            std::vector<std::pair<int, int>> c = got[ids[k]];
+            std::vector<std::pair<int, int>> sorted = c;
+            std::sort(sorted.begin(), sorted.end());
+            CHECK(sorted == c);
+            int at = 0;
+            for (const auto& x : sorted) {
+                CHECK_EQ(x.first, at);
+                at = x.second;
+            }
+            CHECK_EQ(at, lens[k]);
+            if (k >= 2) {
+                CHECK_EQ(c.size(), (size_t)1);   /* a short prompt: one piece, the one process's [0, n) */
+                short_sum += first[ids[k]];
+            } else {
+                long_sum += first[ids[k]];
+            }
+        }
+        const LaneSet::Counts c = L.set.counts();
+        int named = 0;
+        for (size_t k = 2; k < ids.size(); ++k) {
+            const size_t a = log.find("lanes: request " + std::to_string(ids[k]) + "'s prompt");
+            if (a != std::string::npos && log.substr(a, log.find('\n', a) - a).find("; tp8 loop P86: admitted past a head refused") != std::string::npos)
+                ++named;
+        }
+        if (lbg > 128) {
+            CHECK(c.lba_plans >= 1);
+            CHECK(c.lba_adm >= 1);
+            CHECK_EQ(c.lba_adm, (int64_t)named);
+            CHECK(c.lba_rows_adm <= 600 + 420 + 900);
+            CHECK(short_sum <= short_off);
+            CHECK(log.find("lever LBA (fn4 pp_long_bg + 128 x k, tp8 loop P86): request ") != std::string::npos);   /* the first admission */
+        } else {
+            CHECK_EQ(c.lba_plans, (int64_t)0);
+            CHECK_EQ(c.lba_asked, (int64_t)0);
+            CHECK_EQ(named, 0);
+            short_off = short_sum;
+            long_off = long_sum;
+        }
+        fprintf(stderr, "    DS geometry, BI 3, %d lanes BG %d, pp_long_bg %d: long prompts' first tokens after %lld / %lld commits, short "
+                        "ones' after %lld / %lld / %lld (summed %lld; LBG off-arm %lld); LBG pieces %lld, held %lld, home %lld; LBA: %lld plans "
+                        "took %lld rows out (%lld lent, %lld held), %lld asks, %lld admitted (%lld rows), %lld not short, %lld no room; "
+                        "%lld commits\n", nl, arm.bg, lbg, (long long)first[ids[0]], (long long)first[ids[1]], (long long)first[ids[2]],
+                (long long)first[ids[3]], (long long)first[ids[4]], (long long)short_sum, (long long)short_off, (long long)c.long_bg,
+                (long long)c.long_held, (long long)c.long_home, (long long)c.lba_plans, (long long)c.lba_rows, (long long)c.lba_lent,
+                (long long)c.lba_held, (long long)c.lba_asked, (long long)c.lba_adm, (long long)c.lba_rows_adm, (long long)c.lba_no,
+                (long long)c.lba_room, (long long)commits);
+        (void)long_off;
+    }
+}
+
 /* tp8 loop R79 (fn4 pp_long_bg + 16 = LBT, + 32 = LBN): the same two long prompts beside three decoders (DS geometry, 4 lanes BG 2,
  * --prefill-interleave 8). LBN (+ 32) is RADIANCE_PP_LONG_BG_HOLD_MS=0 in-process: the same plans, home chunks and commits as the env
  * arm. LBT (+ 16) on top: while lane 0's prefill hold runs (armed by a home MIXED chunk) its plans still lend the prompts' next pieces
@@ -17648,7 +17789,7 @@ TEST(lanes_long_bg_lbt_lends_through_the_prefill_hold) {
      * on any of them taken (65 .. 72, 114, 120), 64 / 80 / 128 refused */
     std::string e;
     for (int v : { 0, 1, 8, 17, 24, 33, 40, 49, 56, 65, 72, 114, 120 }) CHECK(fn4::check("pp_long_bg", v, &e));
-    for (int v : { -1, 9, 15, 16, 25, 32, 48, 57, 64, 80, 128, 129 }) CHECK(!fn4::check("pp_long_bg", v, &e));
+    for (int v : { -1, 9, 15, 16, 25, 32, 48, 57, 64, 80, 128, 192 }) CHECK(!fn4::check("pp_long_bg", v, &e));   /* 129: tp8 loop P86 (LBA) */
     CHECK(e.find("+ 16 (LBT") != std::string::npos);
     CHECK_EQ(fn4::long_bg_lanes(50), 2);
     CHECK(fn4::long_bg_lbt(50) && fn4::long_bg_lbn(50));

@@ -988,6 +988,7 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.bi_beg = s.bi_end = 0;
     s.bi_ckpt = -1;
     s.bypass_no = false;
+    s.lba_no = false;   /* tp8 loop P86 */
     s.bypass_run = false;
     s.noa_starved = false;
     s.noa_displaced = false;
@@ -1917,7 +1918,7 @@ int64_t Scheduler::bi_chunk_plan(SchedReq& s, const Request& r, int64_t target, 
      * --max-num-batched-tokens less what is planned; the rows behind it that no longer fit wait a step. Without this a
      * long prefill waits as long as more decode rows than the slack (2112 - 2048 = 64 at the DS line's budget) run beside
      * it. The piece is one D would cut at any budget, so exactness is D's. */
-    bool pf = false;
+    bool pf = lba_rows_ > 0;   /* tp8 loop P86 (lever LBA): a chunk LBG's early walk took out of the plan was its first prefill */
     for (const StepEntry& e : plan_.e) pf = pf || e.is_prefill;
     if (pf) return 0;
     int64_t emin = pe;
@@ -1962,6 +1963,7 @@ int64_t Scheduler::lane_d_piece(const SchedReq& s, int64_t p, int64_t* ckpt) con
  * sched_noa 1 the step already carries a NOA piece. */
 int64_t Scheduler::noa_room() const {
     if (!noa_step_ || (noa_mode_ == 1 && noa_pieces_now_ > 0)) return 0;
+    if (lba_rows_ > 0) return std::max<int64_t>(0, cfg_.max_tok - room_taken());   /* tp8 loop P86: the chunk LBA's early walk took out */
     for (const StepEntry& e : plan_.e)
         if (e.is_prefill) return std::max<int64_t>(0, cfg_.max_tok - room_taken());   /* tp8 loop F71: + the inbox rows when set */
     return 0;
@@ -3906,6 +3908,8 @@ const RadBatch* Scheduler::step() {
 
     plan_.reset();
     plan_.spec_is_tree = tree_;
+    lba_rows_ = 0;       /* tp8 loop P86: set again by this plan's lane_lba_early, before its admission walk */
+    lba_out_ = false;
     step_prefill_tok_ = 0;
     step_decode_tok_ = 0;
 
@@ -4570,12 +4574,18 @@ const RadBatch* Scheduler::step() {
         if (d == kCbhHold) { cbh_hold(now); cb_held = true; }
         else cbh_release(d, now);
     }
+    /* tp8 loop P86 (lever LBA, fn4 pp_long_bg + 128 x k): LBG's walk over this plan's continuing prompt chunks before the admission walk;
+     * the rows that leave the plan are the room LBA's asks may take past a head refused for budget (lane_lba_early). Off: nothing. */
+    lba_rows_ = 0;
+    lba_out_ = false;
+    if (lanes_ && !preempted_here && !cb_held && !hold_prefill) lane_lba_early(hold_prefill, &capped_at);
     if (!preempted_here && !cb_held && (!hold_prefill || bypass)) {
         /* `at` walks the queue and `took_` is what it admitted: a request whose media is not
          * encoded yet stays where it is and the one behind it is asked, so the queue is compacted
          * after the walk rather than cut at its front. */
         took_.clear();
         size_t at = 0;
+        bool lba_budget_head = false;   /* tp8 loop P86: the walk stopped at a head refused for budget */
         struct HnWalk {
             Scheduler* s; uint64_t t0;
             ~HnWalk() { if (s) s->hn_.walk_ms = (double)(hn_ns() - t0) / 1e6; }
@@ -4684,6 +4694,8 @@ const RadBatch* Scheduler::step() {
             if (as < 0) {                          /* head of line: do not admit behind it */
                 adm_note(s, as == RAD_E_FULL ? (aw_nocard ? kAwCard : kAwBudget) : kAwOther);   /* tp8 loop P68 */
                 aw_end = kAwBehind;
+                /* tp8 loop P86 (lever LBA): refused for the budget -- a free card left and not a restore's wait */
+                lba_budget_head = as == RAD_E_FULL && !aw_nocard && !free_cards_.empty() && !admit_next_step_;
                 /* tp8 loop P84: the budget it left the ones behind it (none without a free card), and why it was refused */
                 p84_beh_card_ = !free_cards_.empty(); p84_beh_room_ = p84_beh_card_ ? budget : 0;
                 p84_head_ = as != RAD_E_FULL ? kP84HeadOther
@@ -4734,6 +4746,88 @@ const RadBatch* Scheduler::step() {
         /* tp8 loop P68: the walk ended on its own condition with requests left: the plan's sequences or its budget */
         if (aw_end < 0 && at < waiting_.size())
             aw_end = (int64_t)plan_.e.size() >= cfg_.max_seqs ? kAwSeqs : kAwBudget;
+        /* tp8 loop P86 (lever LBA, fn4 pp_long_bg + 128 x k): the walk stopped at a head refused for budget (or ran out of budget)
+         * while LBG took rows out of this plan before it (lane_lba_early) -- it goes on from that head over the queue for FRESH requests
+         * whose uncached rest is ONE whole alone piece of <= 256 x k rows (admit_one's whole_max path, lever DST's: the piece one process
+         * plans there, rule A) on the budget plus those rows, keeping one free card for a request it leaves waiting ahead (the head
+         * keeps its place: no long prompt is admitted here). A request found not to be such a rest is not asked by LBA again (lba_no);
+         * at most kLbaAsks asks a plan (each may look its prefix up). Each admitted rest then goes the M8 / RBG / RBH way of any
+         * newcomer beside decode rows (lane_split_own). */
+        if (lba_rows_ > 0 && at < waiting_.size() && (lba_budget_head || aw_end == kAwBudget)) {
+            constexpr int kLbaAsks = 8;
+            const int64_t N = fn4::long_bg_lba_rows(fn4::pp_long_bg());
+            bool kept = false;   /* a request this walk left waiting ahead of the next one: one free card stays for it */
+            int asks = 0;
+            for (size_t i = at; i < waiting_.size() && N > 0 && asks < kLbaAsks && (int64_t)plan_.e.size() < cfg_.max_seqs; ++i) {
+                const int64_t room = budget + lba_rows_;
+                if (room < std::max<int64_t>(geo_.quantum, 1)) break;
+                const int32_t slot = waiting_[i];
+                SchedReq& s = *reqs_[(size_t)slot];
+                if (!s.req || s.req->embed || s.req->media || s.req->state == ReqState::Preempted || s.lba_no || srf_holds(s) ||
+                    (pub_hold_us_ > 0 && pub_holds(s)) || (noa_disp_ && !s.noa_starved) ||
+                    (ctx_limit_ > 0 && s.seq_len() >= ctx_limit_)) {
+                    kept = true;
+                    continue;
+                }
+                if (s.card < 0 && free_cards_.size() < (kept ? (size_t)2 : (size_t)1)) break;
+                ++asks;
+                if (hn_on_) ++hn_.asked;
+                ++adm_.asked;   /* tp8 loop D88 */
+                /* DST's own state stays DST's: its whole path with no bypass_total (admit_one sets bypass_no where the rest is not such a
+                 * piece; that is LBA's lba_no here) */
+                const bool bn = s.bypass_no;
+                const int64_t bt = bypass_total_, nbr = n_bypass_refused_;
+                bypass_total_ = 0;
+                s.bypass_no = false;
+                admit_full_ = 0;
+                admit_next_step_ = false;
+                const int as = admit_one(s, room, 0, N);
+                const bool no = s.bypass_no;
+                s.bypass_no = bn;
+                bypass_total_ = bt;
+                n_bypass_refused_ = nbr;
+                if (as != RAD_OK) {
+                    if (no) s.lba_no = true;
+                    if (lanes_) lanes_->note_lba_ask_locked(as, no, 0);
+                    kept = true;
+                    continue;
+                }
+                Request& r = *s.req;
+                StepEntry e;
+                e.req = &r;
+                e.seq = r.id;
+                e.slot = slot;
+                e.card = s.card;
+                e.n_tokens = s.sched_tokens;
+                e.ctx_len = (int32_t)r.n_computed;
+                e.n_spec = 0;
+                r.n_draft = 0;
+                r.draft = nullptr;
+                r.draft_parent = nullptr;
+                e.n_accepted = 1;
+                e.conv_cursor = s.conv_cursor;
+                e.draft = s.draft;
+                e.n_draft = 0;
+                e.is_prefill = true;
+                e.cr_replay = r.cr_end > r.n_computed;   /* lever PSK-CR (never here: a replay's rest is not one whole piece) */
+                e.produces_token = (r.n_computed + s.sched_tokens >= s.seq_len());
+                e.ckpt_restore = s.ckpt_src;
+                s.ckpt_src = -1;
+                if (s.pending_ckpt > 0)
+                    reserve_ckpt(e, r, s.pending_ckpt, (int32_t)(s.pending_ckpt - r.n_computed - 1));
+                s.entry = (int32_t)plan_.e.size();
+                plan_.e.push_back(e);
+                plan_.n_tok += s.sched_tokens;
+                budget -= s.sched_tokens;
+                took_.push_back(i);
+                s.lst.lba = 1;
+                if (lanes_ && lanes_->note_lba_ask_locked(RAD_OK, false, s.sched_tokens))
+                    RAD_INFO("lanes: lever LBA (fn4 pp_long_bg + 128 x k, tp8 loop P86): request %llu's whole rest [%d, %d) admitted on lane %d past "
+                             "a head refused for budget, on the %lld rows LBG took out of the plan before the walk -- the first such "
+                             "admission of the run", (unsigned long long)r.id, (int)e.ctx_len, (int)(e.ctx_len + e.n_tokens), lane_,
+                             (long long)lba_rows_);
+            }
+        }
         /* lever CBH's mix counts (any setting): steps that admitted two or more waiting requests, and steps that admitted one */
         if (took_.size() >= 2) { ++cbh_n_[7]; cbh_n_[8] += (int64_t)took_.size(); }
         else if (took_.size() == 1) ++cbh_n_[9];

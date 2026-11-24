@@ -48,6 +48,9 @@ struct SchedReq {
     /* Lever DST (sched_short_bypass): an admission on a held step turned this request away because its uncached rest is
      * longer than the bypass or not one alone piece; held steps do not ask it again (its next admission is an ordinary one). */
     bool     bypass_no = false;
+    /* tp8 loop P86 (lever LBA, fn4 pp_long_bg + 128 x k): an LBA ask past a refused head found its uncached rest longer than 256 x k
+     * rows or not one alone piece; LBA does not ask it again (its own flag: DST's bypass_no keeps DST's meaning) */
+    bool     lba_no = false;
     /* sched_bypass_total: the bypass took this request; it runs its alone plan piece by piece (Scheduler::bypass_piece),
      * held steps included, until its prompt is done. */
     bool     bypass_run = false;
@@ -206,6 +209,7 @@ struct SchedReq {
          * hold; the plans that planned its chunk so and lent nothing (it waited for the hold's end, or a BG lane, as before) */
         int16_t lbt = 0, lbt_none = 0;
         int16_t lbw = 0;   /* tp8 loop P79b (lever LBW, + 64): of long_bg, the span pieces */
+        int16_t lba = 0;   /* tp8 loop P86 (lever LBA, + 128 x k): 1 when an LBA ask past a head refused for budget admitted it */
         /* tp8 loop P59 (a): of `home`, the chunks planned in a MIXED step beside its lane's decode sequences (their count and
          * rows summed over those steps), and the home chunks' rows (min / max / sum): a long prompt that arrives under load */
         int32_t mixed = 0, mixed_seqs = 0;
@@ -1431,7 +1435,9 @@ private:
      * would otherwise be refused by the build and re-planned unchanged (the F83 livelock); inbox_defer_n_ = such steps. */
     bool     inbox_defer_ = true;
     int64_t  inbox_defer_n_ = 0;
-    int64_t  room_taken() const { return plan_.n_tok + (plan_reserved_ ? lane_reserved_ : 0); }
+    /* tp8 loop P86 (lever LBA): + the rows LBG's early walk took out of the plan (lba_rows_), so BI's over-budget rule and NOA's room
+     * see the step as without the lever; LBA's own asks take those rows (scheduler.cpp, the admission walk) */
+    int64_t  room_taken() const { return plan_.n_tok + lba_rows_ + (plan_reserved_ ? lane_reserved_ : 0); }
     void    lane_plan_begin();
     void    lane_plan_end();
     int64_t lane_reserve(int64_t budget);
@@ -1474,6 +1480,14 @@ private:
      * dropped: never run home); their slots in lbt_slots_. The lock is held. */
     void    lane_lbt_plan(bool hold_prefill);
     std::vector<int32_t> lbt_slots_;
+    /* tp8 loop P86 (lever LBA, fn4 pp_long_bg + 128 x k): on a decode lane's plan (not under its --prefill-interleave hold, decode rows
+     * planned, a request waiting), LBG's walk over the running prompts' continuing chunks BEFORE the admission walk -- lane_long_bg as
+     * lane_split_own runs it after the walk; a chunk lent (1) or held (2) leaves the plan here (lane_bg_drop) -- and the rows that left,
+     * the room the admission walk's LBA asks may take past a head refused for budget (lba_rows_; 0 off / none). lba_out_: a chunk left
+     * here (lane_split_own's --prefill-interleave reset reads it as its own long_out). The lock is held. */
+    int64_t lane_lba_early(bool hold_prefill, int32_t* capped_at);
+    int64_t lba_rows_ = 0;
+    bool    lba_out_ = false;
     /* tp8 dev M5: the piece one process (option D, sched_bi_chunk 3) cuts next from `p` inside s's alone piece [bi_beg,
      * bi_end) beside decode rows -- the largest grid end within the room one process plans a mixed piece at (the budget in
      * force less its decode room), else the first end with >= kBiMinPiece rows a side, else the piece's rest -- and the

@@ -820,6 +820,17 @@
  *                   lq297's burst): a BG pass has a fixed part (~68 ms follower / ~95 ms leader, F44), so twice the rows a pass is
  *                   half the round trips a BG lane and -10..-15 % node time a prompt row (A). Rule A as CDP / LBG (one process's
  *                   grid). Any N + 64 with N 1 .. 8, with or without + 16 / + 32.
+ *                   + 128 x k, k = 1 .. 16 (tp8 loop P86, LBA: LBG-aware admission of short whole rests): on a decode lane's plan
+ *                   (not under its --prefill-interleave hold, decode rows planned, a request waiting) LBG's walk runs over the
+ *                   running prompts' continuing chunks BEFORE the admission walk (the same lane_long_bg: a chunk lent or held leaves
+ *                   the plan and its rows become room); when the admission walk then stops at a head refused for BUDGET (a free card
+ *                   left, not a restore's wait), it goes on over the queue from that head for fresh requests whose uncached rest is
+ *                   ONE whole alone piece of <= 256 x k rows (lever DST's whole path: the piece one process plans there, rule A) on
+ *                   the budget plus those rows, keeping one free card for a head it leaves waiting; each such rest then goes the M8 /
+ *                   RBG / RBH way of any newcomer beside decode rows. Long prompts keep their place behind the head (no new MIXED
+ *                   chunk at home). Why (QUEUE P86, lq308-agx l2 leader log read-only): under BI a waiting prompt's head is refused for
+ *                   the budget the running prompt's chunk took although LBG then lends or holds that chunk out of the step -- long
+ *                   prompts waited 110.8 s mean at the scheduler with 37,675 of their plans 'behind a refused request'. Rule A.
  *   pp_cold_bg     scheduler, the two-node LEADER (tp8 loop P58, lever CDP; 118 here, after exl3_x6w): N = 1 .. 8 -- a LONE cold
  *                   prompt (its home lane plans a step of prompt rows only and no other lane runs a sequence of its own) lends its
  *                   chunks to the first N BG lanes too where one has an empty inbox, not only to the decode lanes: up to decode
@@ -1270,12 +1281,15 @@ int  sched_pub_inc();
 /* tp8 loop P59b (pp_long_bg, lever LBG): the switch once set, else RADIANCE_PP_LONG_BG at start (0 = off, N = BG lanes); read at every plan of a decode lane. */
 int  pp_long_bg();
 /* tp8 loop R79: pp_long_bg's value = N (1 .. 8 BG lanes) + 16 (LBT: through its lane's --prefill-interleave hold) + 32 (LBN: no time
- * hold) + 64 (tp8 loop P79b, LBW: span pieces on idle BG lanes), or 0. The lanes, LBT, LBN, LBW of a value. */
-inline bool pp_long_bg_ok(int v) { return v == 0 || ((v & 15) >= 1 && (v & 15) <= 8 && (v & ~127) == 0); }
+ * hold) + 64 (tp8 loop P79b, LBW: span pieces on idle BG lanes) + 128 x k (tp8 loop P86, LBA: k = 1 .. 16, short whole rests of <= 256 x k
+ * rows admitted past a head refused for budget on the rows LBG takes out of the plan), or 0. The lanes, LBT, LBN, LBW, LBA of a value. */
+inline bool pp_long_bg_ok(int v) { return v == 0 || ((v & 15) >= 1 && (v & 15) <= 8 && v >= 0 && (v >> 7) <= 16); }
 inline int  long_bg_lanes(int v) { return pp_long_bg_ok(v) ? (v & 15) : 0; }
 inline bool long_bg_lbt(int v) { return long_bg_lanes(v) > 0 && (v & 16) != 0; }
 inline bool long_bg_lbn(int v) { return long_bg_lanes(v) > 0 && (v & 32) != 0; }
 inline bool long_bg_lbw(int v) { return long_bg_lanes(v) > 0 && (v & 64) != 0; }
+/* tp8 loop P86 (LBA): the longest whole rest the admission walk takes past a head refused for budget (256 x k rows; 0: off) */
+inline int  long_bg_lba_rows(int v) { return long_bg_lanes(v) > 0 ? 256 * (v >> 7) : 0; }
 /* tp8 loop P65 (pp_wait_steal, lever WST): the switch once set, else RADIANCE_PP_WAIT_STEAL at start (0 = off, D = the lanes' live
  * count bound); read at every plan of a decode lane. */
 int  pp_wait_steal();

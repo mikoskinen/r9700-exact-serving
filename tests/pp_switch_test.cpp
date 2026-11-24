@@ -756,8 +756,18 @@ TEST(pp_long_bg_is_the_leaders_alone_after_sched_pub_inc) {
     for (int v : { 17, 24, 33, 40, 49, 56 }) CHECK(fn4::check("pp_long_bg", v, &e));   /* tp8 loop R79: N + 16 (LBT) / + 32 (LBN) / + 48 */
     for (int v : { 16, 32, 48, 57, 64 }) CHECK(!fn4::check("pp_long_bg", v, &e));
     for (int v : { 65, 66, 72, 82, 98, 114, 120 }) CHECK(fn4::check("pp_long_bg", v, &e));   /* tp8 loop P79b: + 64 (LBW) on any */
-    for (int v : { 80, 96, 112, 121, 128, 129, 130, 192 }) CHECK(!fn4::check("pp_long_bg", v, &e));
+    for (int v : { 80, 96, 112, 121, 128, 192, 256, 2048, 2178 }) CHECK(!fn4::check("pp_long_bg", v, &e));
     CHECK(e.find("+ 64 (LBW") != std::string::npos);
+    /* tp8 loop P86: + 128 x k (LBA, k 1 .. 16) on any of them -- 129 / 130 (k 1), 258 (2 + 2 x 128), 2050 (2 + 16 x 128), 2168 (all bits) */
+    for (int v : { 129, 130, 258, 594, 2050, 2168 }) CHECK(fn4::check("pp_long_bg", v, &e));
+    CHECK(!fn4::check("pp_long_bg", 2 + 17 * 128, &e));
+    CHECK(e.find("+ 128 x k, k = 1 .. 16 (LBA") != std::string::npos);
+    CHECK_EQ(fn4::long_bg_lba_rows(2), 0);
+    CHECK_EQ(fn4::long_bg_lba_rows(258), 512);
+    CHECK_EQ(fn4::long_bg_lba_rows(2050), 4096);
+    CHECK_EQ(fn4::long_bg_lba_rows(128), 0);   /* no lanes: refused, nothing */
+    CHECK_EQ(fn4::long_bg_lanes(578), 2);      /* 2 + 64 + 4 x 128 */
+    CHECK(fn4::long_bg_lbw(578) && !fn4::long_bg_lbt(578) && fn4::long_bg_lbt(594));
     CHECK(!fn4::check("pp_long_bg", 9, &e));
     CHECK(e.find("pp_long_bg takes 0") != std::string::npos);
     CHECK(!fn4::check("pp_long_bg", -1, &e));

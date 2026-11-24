@@ -90,7 +90,7 @@ void LaneSet::init(std::vector<Scheduler*> lanes) {
             RAD_INFO("lanes: RADIANCE_PP_LONG_BG=%d (tp8 loop P59b, lever LBG; fn4 pp_long_bg) -- a decode lane's chunk of a prompt that "
                      "continues past it, beside the lane's decode rows, goes as interval-grid pieces to the first %d BG lane(s) that are "
                      "idle (held while none is idle: while pieces of it are in flight, else up to %lld ms, RADIANCE_PP_LONG_BG_HOLD_MS); "
-                     "the home's step keeps its decode rows alone%s%s%s", fn4::pp_long_bg(), std::min(fn4::long_bg_lanes(fn4::pp_long_bg()), bg_),
+                     "the home's step keeps its decode rows alone%s%s%s%s", fn4::pp_long_bg(), std::min(fn4::long_bg_lanes(fn4::pp_long_bg()), bg_),
                      (long long)long_hold_ms_,
                      fn4::long_bg_lbt(fn4::pp_long_bg()) ? "; + 16 (tp8 loop R79, LBT): also while a lane's --prefill-interleave hold runs, a "
                                                            "running prompt's next chunk is planned for the idle BG lanes only (lent, or left "
@@ -101,7 +101,12 @@ void LaneSet::init(std::vector<Scheduler*> lanes) {
                      : bg_room() == 0 ? "; + 64 (tp8 loop P79b, LBW): an idle BG lane's piece is the span piece an idle engine plans there "
                                         "(wider than the shared budget: that BG step's one sequence)"
                                       : "; + 64 (tp8 loop P79b, LBW) acts as 0: RADIANCE_PP_BG_ROOM is raised (newcomers join a busy BG "
-                                        "inbox), so the pieces stay no-span");
+                                        "inbox), so the pieces stay no-span",
+                     fn4::long_bg_lba_rows(fn4::pp_long_bg()) > 0
+                         ? fmt("; + 128 x %d (tp8 loop P86, LBA): LBG's walk runs before the admission walk, and a walk stopped at a head "
+                               "refused for budget goes on for fresh whole rests of <= %d rows on the rows it took out", fn4::pp_long_bg() >> 7,
+                               fn4::long_bg_lba_rows(fn4::pp_long_bg())).c_str()
+                         : "");
         else
             RAD_WARN("lanes: RADIANCE_PP_LONG_BG=%d (tp8 loop P59b) without BG lanes (RADIANCE_PP_BG_LANE): nothing to lend to, a long "
                      "prompt's chunks run as before", fn4::pp_long_bg());
@@ -929,6 +934,58 @@ void Scheduler::lane_lbt_plan(bool hold_prefill) {
     }
 }
 
+/* tp8 loop P86 (lever LBA, fn4 pp_long_bg + 128 x k; scheduler.h). LBG's own walk (lane_long_bg, lane_split_own's LBG branch and its
+ * conditions) over this plan's continuing prompt chunks, run before the admission walk instead of after it. Nothing between here and
+ * lane_split_own lends to a BG lane (the admission walk admits, lane_take_inbox reads this lane's own inbox, lane_lbt_plan runs under a
+ * hold only), so the chunks meet the BG lanes as lane_split_own's LBG branch would -- except that a running entry M8 lends whole (a held
+ * RBH restore re-planned) now comes after them, not in plan order: which BG lane runs what may differ, the pieces and their rows are
+ * lane_long_bg's either way (rule A). A chunk lent or held leaves the plan here, and its rows are the room LBA's asks may take. The lock
+ * is held. */
+int64_t Scheduler::lane_lba_early(bool hold_prefill, int32_t* capped_at) {
+    lba_rows_ = 0;
+    lba_out_ = false;
+    if (hold_prefill || waiting_.empty() || !lanes_ || n_lanes_ <= 1 || !lanes_->split_on() || lanes_->planners_locked().empty()) return 0;
+    if (lanes_->bg_lane() < 0 || lanes_->is_bg(lane_) || lanes_->relay_bg(lane_)) return 0;
+    const int v = fn4::pp_long_bg();
+    if (fn4::long_bg_lba_rows(v) <= 0) return 0;
+    const int long_bg = fn4::long_bg_lanes(v);
+    const bool lbn = fn4::long_bg_lbn(v);
+    const bool rbg = fn4::pp_bg_restore() > 0;
+    bool any_dec = false;   /* lane_split_own's LBG walk runs in a MIXED plan only (decode rows beside) */
+    for (const StepEntry& e : plan_.e) any_dec = any_dec || !e.is_prefill;
+    if (!any_dec) return 0;
+    std::vector<size_t> out;
+    int64_t rows = 0, lent = 0, held = 0;
+    for (size_t ei = 0; ei < plan_.e.size(); ++ei) {
+        StepEntry& e = plan_.e[ei];
+        if (!(e.home < 0 && e.is_prefill && !e.produces_token && e.slot >= 0 && (size_t)e.slot < reqs_.size() &&
+              reqs_[(size_t)e.slot] && reqs_[(size_t)e.slot]->req && !e.cr_replay && e.n_spec == 0 && (e.ckpt_restore < 0 || rbg)))
+            continue;
+        const int got = lane_long_bg(e, long_bg, lbn);
+        if (got <= 0) continue;
+        out.push_back(ei);
+        rows += e.n_tokens;
+        ++(got == 1 ? lent : held);
+    }
+    if (out.empty()) return 0;
+    /* the chunk --busy-prefill-chunk held back (step()'s capped_at, an index into plan_.e): gone with it, or one place on per entry
+     * taken out ahead of it */
+    if (capped_at && *capped_at >= 0) {
+        int32_t ahead = 0;
+        bool gone = false;
+        for (size_t x : out) {
+            if ((int32_t)x == *capped_at) gone = true;
+            else if ((int32_t)x < *capped_at) ++ahead;
+        }
+        *capped_at = gone ? -1 : *capped_at - ahead;
+    }
+    lane_bg_drop(out);   /* plan_.phase is still reset()'s DECODE here: no step counter moves */
+    lba_out_ = true;
+    lba_rows_ = rows;
+    lanes_->note_lba_early_locked(lent, held, rows);
+    return rows;
+}
+
 void Scheduler::lane_split_own() {
     /* tp8 loop R79: entries planned through the hold for the BG lanes only never stay in a plan the lending walk does not see */
     struct LbtClear { std::vector<int32_t>& v; ~LbtClear() { v.clear(); } } lbt_clear{lbt_slots_};
@@ -1227,7 +1284,7 @@ void Scheduler::lane_split_own() {
     /* tp8 loop P59b: a step whose own chunk of a continuing prompt left for a BG lane (or was held for one) arms no --prefill-interleave
      * hold -- the arm (step(), before this walk) read the chunk; with no such chunk left in the plan the step carries none, so the
      * home plans the prompt again at its next step (lent pieces: once they are taken) */
-    if (long_out && il_now_ != 0) {
+    if ((long_out || lba_out_) && il_now_ != 0) {   /* tp8 loop P86: a chunk LBA's early walk took out (lane_lba_early) counts too */
         bool continues = false;
         for (const StepEntry& x : plan_.e)
             if (x.is_prefill && !x.produces_token && x.home < 0) continues = true;
@@ -1979,6 +2036,8 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
     if (s.lst.hold_n > 0)
         p70 += fmt("; tp8 loop P70: its sequence held %.1f ms for %d lent snapshot commit(s)", (double)s.lst.hold_us / 1000.0,
                    (int)s.lst.hold_n);
+    /* tp8 loop P86 (lever LBA): an LBA ask past a head refused for budget admitted it */
+    if (s.lst.lba > 0) p70 += "; tp8 loop P86: admitted past a head refused for budget (lever LBA, fn4 pp_long_bg + 128 x k)";
     RAD_INFO("lanes: request %llu's prompt of %lld tokens: %d chunk(s) planned by its lane %d, %d lent to other lanes%s; "
              "%s; first chunk's plan to its first token %.1f ms; at the scheduler %.1f ms before that plan (admitted after %.1f "
              "ms; -1 = not stamped)%s%s%s%s%s%s", (unsigned long long)s.req->id,

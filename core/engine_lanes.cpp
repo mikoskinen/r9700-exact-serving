@@ -1172,6 +1172,13 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
                      ? fmt("; lever WSH (+ 256, tp8 loop P76): %lld of the takes out of their lane's --prefill-interleave hold, %lld "
                            "held-only requests left for the taking lane's own hold", (long long)c.wst_held, (long long)c.wst_held_hold).c_str()
                      : "");
+    if (fn4::long_bg_lba_rows(fn4::pp_long_bg()) > 0 || c.lba_plans || c.lba_asked)   /* tp8 loop P86 */
+        RAD_INFO("two-node pipeline: lever LBA (fn4 pp_long_bg %d now = rests of <= %d rows, tp8 loop P86): %lld plans ran LBG's walk before "
+                 "the admission walk and took %lld rows out (%lld chunks lent, %lld held); %lld asks past a head refused for budget admitted "
+                 "%lld whole rests (%lld rows), refused %lld as not a whole rest of <= 256 x k rows (not asked again), %lld for room / the "
+                 "pool / a card", fn4::pp_long_bg(), fn4::long_bg_lba_rows(fn4::pp_long_bg()), (long long)c.lba_plans,
+                 (long long)c.lba_rows, (long long)c.lba_lent, (long long)c.lba_held, (long long)c.lba_asked, (long long)c.lba_adm,
+                 (long long)c.lba_rows_adm, (long long)c.lba_no, (long long)c.lba_room);
     if (fn4::pp_snap_head() > 0 || snap_head_saves_ > 0)   /* tp8 loop P70 */
         RAD_INFO("two-node pipeline: lever SNH (fn4 pp_snap_head %d now, tp8 loop P70): %lld follow-up turns' snapshots saved by node "
                  "part -- head-layer rows [0, %d) behind the head, the rest behind the tail -- so the chunk after each was lent before the "
