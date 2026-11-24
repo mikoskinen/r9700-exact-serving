@@ -427,3 +427,45 @@ extern "C" int r4d_ds41_mxil_unrelayout(const RadParam* p, int n_p, int operand,
     il_unpack((const uint8_t*)src, blk.data(), rows, nb);
     return r4d_ds41_ggml_unrelayout(p, n_p, operand, enc, sel, blk.data(), (int64_t)blk.size(), planes, n_planes);
 }
+
+/* ds41_q_window (lever PSF W1, DRAFTER track round 168): its three GGUF weights are operands 1 (q_a) and 2 (kv) at K, and 4 (q_b)
+ * at K = N, each stored as gemm_nt_ggml (operand 1) stores it at that K -- the same tag and bytes, so one stored form serves the
+ * window and the chain's ops. Every other operand (the f32 gain) is not a GGUF plane. */
+namespace {
+int psfq_weight(const RadParam* p, int n_p, int operand, std::vector<RadParam>* q) {
+    if (operand == 1 || operand == 2) { q->assign(p, p + n_p); return RAD_OK; }
+    if (operand != 4) return RAD_E_DTYPE;
+    const int64_t N = gg_pint(p, n_p, "N");
+    if (N <= 0) return RAD_E_SHAPE;
+    q->clear();
+    for (int i = 0; i < n_p; ++i)
+        if (!p[i].key || std::strcmp(p[i].key, "K")) q->push_back(p[i]);
+    RadParam k{};
+    k.key = "K";
+    k.kind = RAD_P_INT;
+    k.ival = N;
+    q->push_back(k);
+    return RAD_OK;
+}
+}  // namespace
+extern "C" int r4d_ds41_q_window_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                                        const RadTensor* planes, int n_planes, RadLayout* out) {
+    std::vector<RadParam> q;
+    const int rc = psfq_weight(p, n_p, operand, &q);
+    if (rc != RAD_OK) return rc;
+    return r4d_ds41_ggml_layout(q.data(), (int)q.size(), 1, enc, sel, planes, n_planes, out);
+}
+extern "C" int r4d_ds41_q_window_relayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                                          const RadTensor* planes, int n_planes, void* dst, int64_t dst_bytes) {
+    std::vector<RadParam> q;
+    const int rc = psfq_weight(p, n_p, operand, &q);
+    if (rc != RAD_OK) return rc;
+    return r4d_ds41_ggml_relayout(q.data(), (int)q.size(), 1, enc, sel, planes, n_planes, dst, dst_bytes);
+}
+extern "C" int r4d_ds41_q_window_unrelayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                                            const void* src, int64_t src_bytes, const RadTensor* planes, int n_planes) {
+    std::vector<RadParam> q;
+    const int rc = psfq_weight(p, n_p, operand, &q);
+    if (rc != RAD_OK) return rc;
+    return r4d_ds41_ggml_unrelayout(q.data(), (int)q.size(), 1, enc, sel, src, src_bytes, planes, n_planes);
+}
