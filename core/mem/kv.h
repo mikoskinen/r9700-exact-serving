@@ -472,6 +472,8 @@ public:
 
     /* Whether `seq` can grow to `n_tokens` without taking blocks from another sequence. */
     bool can_grow(uint64_t seq, int64_t n_tokens) const;
+    /* tp8 loop D108 (lever GUC): can_grow over the groups not in `skip` only (IKVManager::can_grow_except) */
+    bool can_grow_except(uint64_t seq, int64_t n_tokens, const std::vector<int32_t>& skip) const;
     /* Drop every sequence's state slot and put back any slot neither free nor held. The
      * scheduler calls this only when nothing is running (IKVManager::release_idle_states). */
     int release_idle_states();

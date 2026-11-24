@@ -352,12 +352,15 @@ struct FakeKV : IKVManager {
             if (geom.g[i].paged && rows_for((int)i, n) > total[i]) return false;
         return true;
     }
-    bool can_grow(uint64_t id, int64_t n) const override {
+    bool can_grow(uint64_t id, int64_t n) const override { return can_grow_except(id, n, {}); }
+    /* tp8 loop D108: can_grow over the groups not in `skip` (can_grow = none skipped, its test unchanged) */
+    bool can_grow_except(uint64_t id, int64_t n, const std::vector<int32_t>& skip) const override {
         auto it = seqs.find(id);
         if (it == seqs.end()) return false;
         const Seq& q = it->second;
         if (n <= q.n) return true;
         for (size_t i = 0; i < gs.size(); ++i) {
+            if (std::find(skip.begin(), skip.end(), (int32_t)i) != skip.end()) continue;
             if (geom.g[i].paged) {
                 int64_t need = rows_for((int)i, n) - (int64_t)q.blocks[i].size();
                 if (need > 0 && need > (int64_t)freelist[i].size()) return false;

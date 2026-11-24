@@ -20074,6 +20074,76 @@ TEST(gpb_the_room_gate_asks_no_eviction_that_could_not_seat_the_prompt) {
     CHECK_EQ(g13unk.gpb, 0);
 }
 
+/* tp8 loop D108 lever GUC (RADIANCE_SCHED_ADMIT_GATE bit 16): TEST's lq319 (START 2b without D104 / NBT, live leader log): plans of
+ * 'gate 512/512/313.59 ms' .. 'gate 2560/2560' = every asked prompt's 256 rounds of ONE entry (GEV asks max(short, 1); short = 0: the
+ * full groups fit) while the gate stays shut -- a group no eviction frees (DS: kv_engram_tokens 32 conv slots, kv_comp_tail_r2 64
+ * linear slots, the two windows) refuses. Here the fixture's state groups have 2 slots, two decoders hold them, the cache holds 100
+ * cache-only blocks it gives back, and a 320-token prompt B (blocks fit) waits for a slot: 13 (GEV) asks one-entry evictions until the
+ * cache is empty (103 calls, all 100 entries dropped for nothing); 29 (+ GUC) asks none and counts it; B waits, then runs at the same
+ * step once a decoder ends (step 3 in both), the same plans.
+ * Control: a block shortfall (no state slot short) is asked as 13 asks it. */
+TEST(guc_the_room_gate_asks_no_eviction_a_state_slot_short_cannot_use) {
+    struct Env { ~Env() { unsetenv("RADIANCE_SCHED_ADMIT_GATE"); } } env;
+    struct Out { int64_t evict_calls = 0, evicted = 0, guc = 0; std::vector<int64_t> rows; int b_state = -1, b_run_at = -1; };
+    auto run = [&](const char* mode, int states, int b_tokens, Out* o) {
+        setenv("RADIANCE_SCHED_ADMIT_GATE", mode, 1);
+        Fixture f;
+        f.build(/*blocks=*/600, /*states=*/states, /*max_tok=*/512, /*max_ctx=*/32768);
+        f.prog.meta.n_ctx_train = 32768;
+        f.cfg.max_seqs = 8;
+        f.cfg.prefill_room_gate = true;
+        CHECK_OK(f.start());
+        const uint64_t a1 = f.submit(64, /*max_tokens=*/4, /*priority=*/5);
+        const uint64_t a2 = f.submit(64, /*max_tokens=*/200, /*priority=*/5);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        CHECK_EQ((int)f.sch.find(a1)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(a2)->state, (int)ReqState::Running);
+        f.pc.seed(100 * 16);                        /* 100 blocks only the cache holds, given back on eviction */
+        f.pc.held = 100 * 16;
+        f.pc.evict_grant = 1 << 20;
+        f.pc.evict_frees = true;
+        const uint64_t b = f.submit(b_tokens, 8);
+        const int64_t ev0 = f.pc.evict_calls, ed0 = f.pc.evicted;
+        for (int k = 0; k < 8; ++k) {
+            REQUIRE(f.sch.step() != nullptr);
+            o->rows.push_back((int64_t)f.sch.plan().e.size());
+            f.commit_plain();
+            const Request* sb = f.sch.find(b);
+            if (o->b_run_at < 0 && sb && sb->state == ReqState::Running) o->b_run_at = k;
+        }
+        o->evict_calls = f.pc.evict_calls - ev0;
+        o->evicted = f.pc.evicted - ed0;
+        o->guc = f.sch.admit_counts().guc[0];
+        o->b_state = f.sch.find(b) ? (int)f.sch.find(b)->state : -1;
+    };
+    Out g13, g29, c13, c29;
+    run("13", 2, 320, &g13);
+    run("29", 2, 320, &g29);
+    fprintf(stderr, "    a state slot short: 13 %lld evict calls / %lld entries, B runs at step %d; 29 %lld / %lld, GUC %lld, B at %d\n",
+            (long long)g13.evict_calls, (long long)g13.evicted, g13.b_run_at, (long long)g29.evict_calls, (long long)g29.evicted,
+            (long long)g29.guc, g29.b_run_at);
+    CHECK(g13.evict_calls > 100);                    /* today: one-entry rounds (up to 256 an attempt) while the gate stays shut ... */
+    CHECK_EQ(g13.evicted, 100);                      /* ... the whole cache (100 entries) dropped for nothing */
+    CHECK_EQ(g29.evict_calls, 0);                    /* none asked */
+    CHECK_EQ(g29.evicted, 0);
+    CHECK(g29.guc >= 1);
+    CHECK(g13.b_run_at >= 1);                        /* B waited for a decoder's slot ... */
+    CHECK_EQ(g29.b_run_at, g13.b_run_at);            /* ... and runs at the same step */
+    CHECK(g29.rows == g13.rows);                     /* the same plans */
+    /* control: slots to spare, B short of BLOCKS (a 9,000-token prompt beside 100 cached of 600): the gate's eviction as 13's */
+    run("13", 8, 9000, &c13);
+    run("29", 8, 9000, &c29);
+    fprintf(stderr, "    blocks short: 13 %lld evict calls / %lld entries; 29 %lld / %lld, GUC %lld\n", (long long)c13.evict_calls,
+            (long long)c13.evicted, (long long)c29.evict_calls, (long long)c29.evicted, (long long)c29.guc);
+    CHECK(c13.evict_calls >= 1);
+    CHECK_EQ(c29.evict_calls, c13.evict_calls);
+    CHECK_EQ(c29.evicted, c13.evicted);
+    CHECK_EQ(c29.guc, 0);
+    CHECK(c29.rows == c13.rows);
+    CHECK_EQ(c29.b_run_at, c13.b_run_at);
+}
+
 TEST(gev_the_room_gate_asks_the_cache_for_its_shortfall_in_one_call) {
     struct Env { ~Env() { unsetenv("RADIANCE_SCHED_ADMIT_GATE"); } } env;
     struct Out { int64_t evict_calls = 0, evicted = 0, plan_rows = 0; int b_state = -1; };

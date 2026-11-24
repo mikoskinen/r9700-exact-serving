@@ -960,6 +960,7 @@ public:
     struct AdmitCounts {
         int64_t asked = 0, restores = 0, agr[3] = {};
         int64_t gpb = 0;   /* tp8 loop D94: room-gate refusals asked no eviction (lever GPB) */
+        int64_t guc[3] = {};   /* tp8 loop D108: the gate / preempted waits / overdue loops asked no eviction (lever GUC) */
         int64_t ev_n[kEvSites] = {}, ev_got[kEvSites] = {};
         double  restore_ms = 0;
         /* tp8 loop P82: the ms every evict call took by site, and the publish trims (calls, entries, ms) */
@@ -971,6 +972,7 @@ public:
         AdmitCounts c = adm_;
         for (int k = 0; k < 3; ++k) c.agr[k] = agr_n_[k];
         c.gpb = gpb_n_;
+        for (int k = 0; k < 3; ++k) c.guc[k] = guc_n_[k];   /* tp8 loop D108 */
         return c;
     }
     int admit_gate() const { return agr_; }
@@ -1770,6 +1772,11 @@ private:
      * prompts only, n_computed 0); gpb_n_ counts those refusals */
     bool fresh_prefill_could_fit(const SchedReq& s) const;
     int64_t gpb_n_ = 0;
+    /* tp8 loop D108 lever GUC (RADIANCE_SCHED_ADMIT_GATE bit 16): whether a group no eviction frees (not one of the prefix cache's
+     * cached groups: a window's blocks, a state slot) refuses `s`'s growth to `target` or a runner's next token; guc_n_ counts the
+     * room-gate refusals [0], the preempted waits [1] and the overdue loops [2] that asked no eviction for it */
+    bool evict_cannot_seat(const SchedReq& s, int64_t target, bool all_lanes) const;
+    int64_t guc_n_[3] = {};
     /* qfn-on-ds Q103 lever GEV (RADIANCE_SCHED_ADMIT_GATE bit 4; FINDINGS F80; tp8 loop D92): the prefix-cache entries the room
      * gate is short for a fresh prompt (fresh_prefill_can_fit's full-group count past the available blocks), 0 when they fit */
     int64_t fresh_prefill_short_entries(const SchedReq& s) const;
