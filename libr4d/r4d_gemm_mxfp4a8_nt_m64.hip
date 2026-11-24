@@ -268,6 +268,7 @@ extern "C" int r4d_rad_gemm_mxfp4a8_m64(const RadArgs* a, RadStream s) {
     int rc = gemm_ops(a, &g, 1, /*parts=*/1);
     if (rc != RAD_OK) return rc;
     if (g.N % 16) return R4D_NO(RAD_E_SHAPE);
+    if (g.y->dtype == RAD_F32) return R4D_NO(RAD_E_DTYPE);   /* f32 C is gemm_mxfp4a8_gemv(_wide)'s alone (lever HMX) */
     if (g.M > r4d_gemm_mxfp4a8_nt_m64_max_m()) return R4D_NO(RAD_E_SHAPE);
     if (!g.ascale) return R4D_NO(RAD_E_INVAL);
     /* The per-row reference exponent arrives as gemm_nt_q's trailing optional operand (RadArgs

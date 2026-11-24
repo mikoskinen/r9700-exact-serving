@@ -17778,6 +17778,54 @@ static void mx_perf(const Plugin& pl, int64_t N, int64_t K, int64_t M, int iters
         std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K), PI("group", 32),
                                      PS("dtype", "mxfp4a8") };
         perf_row(pl, row, ts, ps, d_w, wq.size(), copies, (double)(wq.size() + ws.size()), iters);
+        /* lever HMX (DRAFTER round 178), R4D_MXD_F32=1: the gemv row's f32 output (the DSpark head's logits) on the same
+         * operands -- every value's round-to-nearest-even bf16 = the bf16 output's bits; rows 0 .. m - 1 of an m-row launch
+         * = the M-row launch's (m = 1 .. M) -- then its time beside the bf16 row's above. */
+        if (!std::strcmp(row, "gemm_mxfp4a8_gemv") && std::getenv("R4D_MXD_F32") && K % 128 == 0 && M <= 64) {
+            void* d_y32 = dalloc((size_t)(M * N * 4));
+            if (!d_y32) { std::printf("  f32: hipMalloc failed\n"); continue; }
+            auto run = [&](int64_t m, bool f32) -> int {
+                std::vector<RadTensor> t = ts;
+                t[0] = T(d_a, RAD_F8E4M3, { m, K });
+                t[1] = T(d_s, RAD_F32, { m, nkb });
+                t[4] = f32 ? T(d_y32, RAD_F32, { m, N }) : T(d_y, RAD_BF16, { m, N });
+                std::vector<RadParam> q = { PI("M", m), PI("N", N), PI("K", K), PI("group", 32), PS("dtype", "mxfp4a8") };
+                RadArgs a;
+                std::memset(&a, 0, sizeof(a));
+                a.t = t.data(); a.n_t = (int)t.size();
+                a.p = q.data(); a.n_p = (int)q.size();
+                a.world_size = 1;
+                const int rc = r->launch(&a, nullptr);
+                return rc != RAD_OK ? rc : (st_stream_sync(nullptr) == hipSuccess ? RAD_OK : -1);
+            };
+            std::vector<uint16_t> yb((size_t)(M * N));
+            std::vector<float> yf((size_t)(M * N)), ym((size_t)(M * N));
+            int rc = run(M, false);
+            if (rc == RAD_OK) { st_memcpy(yb.data(), d_y, yb.size() * 2, hipMemcpyDeviceToHost); rc = run(M, true); }
+            if (rc != RAD_OK) { ok("HMX f32 output: launches", false, "rc " + std::to_string(rc)); continue; }
+            st_memcpy(yf.data(), d_y32, yf.size() * 4, hipMemcpyDeviceToHost);
+            int64_t bad = 0, nz = 0;
+            for (size_t i = 0; i < yf.size(); ++i) { bad += h_to_bf16(yf[i]) != yb[i]; nz += yf[i] != 0.f; }
+            char nm[160];
+            std::snprintf(nm, sizeof nm, "HMX f32 C rounds to the bf16 C, N=%lld K=%lld M=%lld (%lld values, %lld non-zero)",
+                          (long long)N, (long long)K, (long long)M, (long long)yf.size(), (long long)nz);
+            ok(nm, bad == 0, std::to_string(bad) + " differ");
+            int64_t mbad = 0, mrun = 0;
+            for (int64_t m = 1; m < M; ++m) {
+                if (run(m, true) != RAD_OK) { ++mbad; continue; }
+                ++mrun;
+                st_memcpy(ym.data(), d_y32, (size_t)(m * N) * 4, hipMemcpyDeviceToHost);
+                mbad += std::memcmp(ym.data(), yf.data(), (size_t)(m * N) * 4) != 0;
+            }
+            std::snprintf(nm, sizeof nm, "HMX f32 C: rows of an m-row launch = the %lld-row launch's, m = 1..%lld (%lld launches)",
+                          (long long)M, (long long)(M - 1), (long long)mrun);
+            ok(nm, mbad == 0, std::to_string(mbad) + " launches differ");
+            std::vector<RadTensor> t32 = ts;
+            t32[4] = T(d_y32, RAD_F32, { M, N });
+            char lb[40];
+            std::snprintf(lb, sizeof lb, "%s f32", row);
+            perf_row(pl, row, t32, ps, d_w, wq.size(), copies, (double)(wq.size() + ws.size()), iters, 2, lb);
+        }
         /* At a gate_up shape the gemv row's GEMM (gemv_wide's from 9 rows) is half of a pair:
          * time the other half -- gated_quant_fp8 over its output (SwiGLU), and gelu_mul then
          * quant_act_fp8 (GeGLU) -- and the fold that replaces each, the gated row of the band. */
