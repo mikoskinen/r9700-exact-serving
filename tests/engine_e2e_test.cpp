@@ -3520,15 +3520,26 @@ TEST(round56_exact_3_under_preempt_keep_pressure_keeps_the_streams_whole) {
     env.push_back("RADIANCE_LOG=info");
     Server s;
     REQUIRE(s.start(world().qwen35_kv, args, env));
-    Call calls[4];
-    for (int i = 0; i < 4; ++i)
-        REQUIRE(calls[i].send(s.port, "POST", "/completion", completion(prompts[i], 64).dump()));
-    for (int i = 0; i < 4; ++i) {
-        std::string body;
-        CHECK_EQ(calls[i].read(&body), 200);
-        CHECK_EQ(tokens_of(json::parse(body, nullptr, false)).size(), (size_t)64);
+    /* Qwen loop Q146 (suites r69b: 0 preemptions in 1 of 4 runs at workstation load 13-500): the squeeze needs the four prompts
+     * admitted before the first ones grow past the pool's ~70 free tokens, which the arrival of four concurrent sends does not
+     * promise on a loaded host. Up to kRounds squeezes on the same start, each with four fresh prompts of the same lengths (the
+     * pool's window holds for them), until the engine counts a preemption; every round's streams are checked whole. */
+    const int kRounds = 4;
+    double n = 0;
+    int rounds = 0;
+    for (int round = 0; round < kRounds && n <= 0; ++round, ++rounds) {
+        Call calls[4];
+        for (int i = 0; i < 4; ++i)
+            REQUIRE(calls[i].send(s.port, "POST", "/completion",
+                                  completion(prompt_ids(300 + 10 * (uint64_t)round + i, 200 + 20 * i), 64).dump()));   /* round 0 = prompts[i] */
+        for (int i = 0; i < 4; ++i) {
+            std::string body;
+            CHECK_EQ(calls[i].read(&body), 200);
+            CHECK_EQ(tokens_of(json::parse(body, nullptr, false)).size(), (size_t)64);
+        }
+        n = metric(s.port, "vllm:num_preemptions_total");
     }
-    const double n = metric(s.port, "vllm:num_preemptions_total");
+    fprintf(stderr, "    squeeze rounds %d of %d\n", rounds, kRounds);
     /* after the squeeze: one request alone, its whole length (a kept copy left behind would hold blocks for good) */
     const json after = post(s.port, "/completion", completion(prompt_ids(399, 230), 64));
     CHECK_EQ(tokens_of(after).size(), (size_t)64);
