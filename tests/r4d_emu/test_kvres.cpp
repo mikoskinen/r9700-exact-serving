@@ -232,7 +232,7 @@ int dev_resolve(Fix& f) {
                        tens(f.ctl.data(), RAD_I32, { 16 }),
                        tens(f.host.data(), RAD_U8, { f.blocks, f.bbytes }),
                        tens(f.pool.data(), RAD_U8, { f.slots, f.bbytes }) };
-    RadParam p[9]{};
+    RadParam p[10]{};
     p[0] = { "M", RAD_P_INT, f.M };
     p[1] = { "blocks", RAD_P_INT, f.blocks };
     p[2] = { "slots", RAD_P_INT, f.slots };
@@ -242,11 +242,12 @@ int dev_resolve(Fix& f) {
     p[6] = { "fix", RAD_P_INT, g_fix };
     p[7] = { "kvm_min", RAD_P_INT, 1 };   /* lever KVM at every fixture's row count (the shim's floor is 16 rows) */
     p[8] = { "vic", RAD_P_INT, g_vic };
+    p[9] = { "kvw_min", RAD_P_INT, 1 };   /* lever KVW (kvs_flat 3) at every fixture's row count (the shim's floor is 32 rows) */
     RadArgs a{};
     a.t = t;
     a.n_t = 8;
     a.p = p;
-    a.n_p = 9;
+    a.n_p = 10;
     const int64_t need = r4d_rad_kv_resolve_scratch(&a);
     if (need > (int64_t)scratch.size() * 4) scratch.assign((size_t)((need + 3) / 4) + 2, 0);
     a.scratch = scratch.data();

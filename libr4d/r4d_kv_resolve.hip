@@ -383,6 +383,9 @@ __device__ __forceinline__ unsigned long long* kv_st_base(int32_t* miss_slot, in
  * cache sit in the row scratch past the stamp area: `E` ids of claims, then `E` entry values, E = M * pitch (kv_kvm_base;
  * the shim takes this form only when the scratch holds them and the launch has kKvmMinRows..kKvmMaxRows rows). */
 constexpr int kKvmThreads = 256, kKvmU = 4, kKvmMinRows = 16, kKvmMaxRows = 128, kKvmCtlClaims = 14, kKvmCtlHits = 15;
+/* lever KVW (kvs_flat 3): the rewrite launch from this many rows (below it the one-workgroup kernel's step 7 is ~4 us on gpu03 at 20 rows,
+ * about the ordered gap a third dispatch adds in a played pass, so kvs_flat 3 runs kvs_flat 2's two launches there) */
+constexpr int kKvwMinRows = 32;
 __device__ __forceinline__ int32_t* kv_kvm_base(int32_t* miss_slot, int slots) {
     return (int32_t*)((char*)kv_st_base(miss_slot, slots) + 256);
 }
@@ -1360,9 +1363,10 @@ extern "C" int r4d_kv_vic_set(int on) {
  * (kv_lookup_kernel), where the row scratch holds its claim list and entry cache -- r4d_rad_kv_resolve_scratch sizes them when
  * the value at declare is 2 (RADIANCE_FN4_KVS_FLAT=2, or the launch parameter) -- and the launch has kKvmMinRows..kKvmMaxRows
  * rows; elsewhere 2 runs kvs_flat 1's form. Env and launch values above 2 read as 2 (they read as 1 before round 66).
- * Lever KVW (Qwen loop round 68): 3 = 2 with step 7 in a launch of its own on the lookup launch's grid (kv_rewrite_kernel); the same
- * scratch as 2 (RADIANCE_FN4_KVS_FLAT=3 at declare sizes it too); where 2 runs kvs_flat 1's form, so does 3. Env and launch values
- * above 3 read as 3 (they read as 2 before round 68). */
+ * Lever KVW (Qwen loop round 68): 3 = 2 with step 7 in a launch of its own on the lookup launch's grid (kv_rewrite_kernel) at
+ * kKvwMinRows rows or more (`kvw_min`, a test-only launch parameter, lowers it), 2's two launches below; the same scratch as 2
+ * (RADIANCE_FN4_KVS_FLAT=3 at declare sizes it too); where 2 runs kvs_flat 1's form, so does 3. Env and launch values above 3 read
+ * as 3 (they read as 2 before round 68). */
 static std::atomic<int> g_kv_flat{-1};
 static int kv_flat(const RadArgs* a) {
     int v = g_kv_flat.load(std::memory_order_relaxed);
@@ -1493,7 +1497,8 @@ extern "C" int r4d_rad_kv_resolve(const RadArgs* a, RadStream stream) {
                                r4d_addr(st), r4d_addr(ct), r4d_addr(ho), r4d_addr(ca),
                                (long)(uintptr_t)miss_block, (long)(uintptr_t)miss_slot,
                                (int)M, (int)blocks, (int)slots, (int)pitch, (int)bbytes,
-                               (int)st->stride[0], kv_vic(a), fl, kv_fix(a), kvm, kvm && fl == 3, stream);
+                               (int)st->stride[0], kv_vic(a), fl, kv_fix(a), kvm,
+                               kvm && fl == 3 && M >= r4d_geti_or(a, "kvw_min", kKvwMinRows), stream);
 }
 
 /* `next_pow2(slots)` block ids (a wide launch sorts its claims here), then `slots` slots, then `slots` ids of victim

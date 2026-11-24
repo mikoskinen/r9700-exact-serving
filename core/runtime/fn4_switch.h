@@ -987,7 +987,8 @@
  *                   at start sizes it (else 2 runs 1's form); the same placement, maps, counters and selection
  *                   + 3 (lever KVW, Qwen loop round 68): 2 with step 7 (the rewrite of every entry as its slot) in a launch of its
  *                   own on the lookup launch's grid instead of the one workgroup's walk (59.4 of 63.2 in-kernel us at 128 rows /
- *                   0 % misses, R111 kit); RADIANCE_FN4_KVS_FLAT=3 at start sizes 2's scratch; where 2 runs 1's form, so does 3
+ *                   0 % misses, R111 kit) at 32 rows or more (2's two launches below); RADIANCE_FN4_KVS_FLAT=3 at start sizes 2's
+ *                   scratch; where 2 runs 1's form, so does 3
  *                                                                                                  RADIANCE_FN4_KVS_FLAT
  *   kvs_fix         libr4d (qfn-on-ds lever KVX, Qwen loop round 54, QUEUE Q105): kv_resolve's passes over EVERY ring slot cut to
  *                   one -- step 3b's free count also counts step 4b's unstamped slots and their largest heat (4b keeps its pass only
