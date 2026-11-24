@@ -15139,3 +15139,257 @@ TEST(d97_hkt_beneath_the_agentx_lanes_set_serves_one_process_tokens) {
     CHECK(llog.find("pp_lead_seg + 524288 = lever LSO (tp8 loop D95): ON at start") != std::string::npos);
     CHECK(llog.find("(tp8 loop P86, LBA): LBG's walk runs before the admission walk") != std::string::npos);
 }
+
+/* tp8 loop D98 (RADIANCE_PREFIX_EXACT: bit 4 observe, bit 1 lever EGN; the Qwen line's gap (a) on this cache): P82's load (three
+ * clients, three turns each: each turn = its last prompt + that reply + 90 new ids) on the host family WITH state at a cut (the
+ * llama under RADIANCE_LLAMA_TEST_SWA=24, --checkpoint-interval 64: a hit resumes from a window snapshot) in a SMALL pool (the device
+ * size bisected so the pair's pool at W(1,3), 3 lanes is just >= 1,400 tokens), so entries a snapshot rests on are erased while the
+ * snapshot stays in the store and the next turns index those tokens again. Arms: 1 lane W(1,3) bit 1; 2 lanes W(0,2) bit 4; 3 lanes
+ * W(1,3) wrap + the KV copy and its check, bit 1; BEST's shape 4 lanes BG 2 W(2,4) + the KV copy, bits 1 and 4. Every turn = one
+ * process's tokens (the default pool, no env; the host backend's rows are one byte pattern whatever the step shape, so a refused
+ * snapshot only moves where a turn resumes); both nodes exit 0, no E line, KV-copy 0 differ; the start line names the bits; the lanes'
+ * run line 'prefix cache exactness (tp8 loop D98 ...' says the pool was cut under snapshots (erase / republish stamps > 0) and the
+ * publishes sealed their snapshots (seals > 0); the stale / refused / retired counts are printed (the load decides whether a lookup
+ * meets a re-indexed entry under a sealed snapshot; mem_test d98_egn_... holds the mechanism). */
+TEST(d98_egn_under_eviction_keeps_one_process_tokens) {
+    REQUIRE(world().ok);
+    auto load = [&](int port) {
+        std::vector<std::vector<int32_t>> out(9);
+        std::vector<std::future<void>> cl;
+        for (int c = 0; c < 3; ++c)
+            cl.push_back(std::async(std::launch::async, [&, c] {
+                std::vector<int32_t> p = prompt_ids(9800 + c, 300 + 40 * c);
+                for (int k = 0; k < 3; ++k) {
+                    std::vector<int32_t>& o = out[(size_t)(3 * c + k)];
+                    o = complete(port, p, 10 + 2 * c);
+                    p.insert(p.end(), o.begin(), o.end());
+                    const std::vector<int32_t> more = prompt_ids(9900 + 10 * c + k, 90);
+                    p.insert(p.end(), more.begin(), more.end());
+                }
+            }));
+        for (auto& f : cl) f.get();
+        return out;
+    };
+    const std::vector<std::string> swa = { "RADIANCE_LLAMA_TEST_SWA=24" };
+    const std::vector<std::string> ck = { "--checkpoint-interval", "64" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", cat({ "--max-num-seqs", "6" }, ck), swa));
+        ref = load(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    constexpr long long kLo = 1400, kHi = 3200;
+    int mib = 0;
+    {
+        auto pool_at = [&](int m) -> long long {
+            Serving pr;
+            if (!pr.start("1,3", cat({ "--max-num-seqs", "6", "--pp-lanes", "3" }, ck),
+                          cat(cat(kSplitEnv, swa), { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(m) }))) {
+                if (m == 512) fprintf(stderr, "    D98: no start at %d MiB:\n%s\n%s\n", m, tail(pr.lead.output(), 12).c_str(), tail(pr.fol.output(), 8).c_str());
+                kill(pr.lead.child.pid, SIGTERM);
+                pr.lead.finish(30);
+                pr.fol.finish(30);
+                return -1;
+            }
+            const long long p = pool_in(pr.lead.output());
+            kill(pr.lead.child.pid, SIGTERM);
+            pr.lead.finish(60);
+            pr.fol.finish(30);
+            return p;
+        };
+        int lo = 32, hi = 512;
+        const long long plo = pool_at(lo), phi0 = pool_at(hi);
+        if (!(plo < kLo && phi0 >= kLo)) fprintf(stderr, "    D98: pools %lld / %lld tokens at %d / %d MiB do not bracket %lld\n", plo, phi0, lo, hi, kLo);
+        REQUIRE(plo < kLo && phi0 >= kLo);
+        long long phi = phi0;
+        while (hi - lo > 1) {
+            const int m = (lo + hi) / 2;
+            const long long p = pool_at(m);
+            if (p >= kLo) { hi = m; phi = p; } else lo = m;
+        }
+        fprintf(stderr, "    D98: the small pool %lld tokens at %d MiB (W(1,3), 3 lanes)\n", phi, hi);
+        REQUIRE(phi < kHi);
+        mib = hi;
+    }
+    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
+                                             "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                                             "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_LONG_BG=2" };
+    struct Arm { const char* name; const char* cut; int lanes; int bits; bool kv, best; };
+    long long stale_all = 0, refused_all = 0, retired_all = 0;
+    for (const Arm a : { Arm{ "1 lane W(1,3)", "1,3", 1, 1, false, false },
+                         Arm{ "2 lanes W(0,2)", "0,2", 2, 4, false, false },
+                         Arm{ "3 lanes W(1,3) wrap", "1,3", 3, 1, false, false },
+                         Arm{ "4 lanes BG 2 W(2,4)", "2,4", 4, 1, false, true },
+                         Arm{ "4 lanes BG 2 W(2,4)", "2,4", 4, 4, false, true } }) {
+        std::vector<std::string> env = cat(cat(kSplitEnv, swa), { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib),
+                                                                  "RADIANCE_PREFIX_EXACT=" + std::to_string(a.bits) });
+        if (a.kv) env = cat(env, { "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" });
+        if (a.best) env = cat(env, kBest);
+        Serving sv;
+        REQUIRE(sv.start(a.cut, cat({ "--max-num-seqs", "6", "--pp-lanes", std::to_string(a.lanes) }, ck), env));
+        const std::vector<std::vector<int32_t>> got = load(sv.port);
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        kill(sv.lead.child.pid, SIGTERM);
+        const int lrc = sv.lead.finish(60), frc = sv.fol.finish(30);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0, empty = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            if (got[i].empty()) ++empty;
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long checks = -1, kdiff = -1;
+        if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+            if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+        const size_t elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
+        const long long pool = pool_in(llog);
+        int bits = -1;
+        long long stale = -1, lost = -1, refused = -1, retired = -1, reowned = -1, sealed = -1, f72p = -1, f72s = -1, stamps = -1;
+        const char* key = "prefix cache exactness (tp8 loop D98, RADIANCE_PREFIX_EXACT=";
+        const size_t at = llog.rfind(key);
+        if (at != std::string::npos) {
+            (void)std::sscanf(llog.c_str() + at + std::strlen(key), "%d", &bits);
+            if (const size_t b = llog.find("): ", at); b != std::string::npos)
+                (void)std::sscanf(llog.c_str() + b, "): %lld lookups found their deepest snapshot over an entry indexed again since its "
+                                                    "owner published (%lld tokens of resume a refusal costs; %lld refused); %lld stale "
+                                                    "snapshots retired by a re-indexing publish, %lld re-owned by a re-save, %lld seals; "
+                                                    "%lld publishes whose own %lld snapshots rest deeper than an entry the cache keeps "
+                                                    "another publisher's copy of (Qwen F72's case: counted, not refused); %lld erase",
+                                  &stale, &lost, &refused, &retired, &reowned, &sealed, &f72p, &f72s, &stamps);
+        }
+        const bool start_line = llog.find("prefix cache: RADIANCE_PREFIX_EXACT=" + std::to_string(a.bits) + " (tp8 loop D98)") != std::string::npos;
+        fprintf(stderr, "    D98 %-30s bits %d: pool %lld tokens; %d of %zu turns differ (%d empty); run line bits %d: %lld stale lookups "
+                        "(%lld tokens), %lld refused, %lld retired, %lld re-owned, %lld seals, F72 %lld / %lld, %lld erase / republish "
+                        "stamps; KV-copy checks %lld, %lld differ; exits %d / %d, %zu E lines\n",
+                a.name, a.bits, pool, differ, ref.size(), empty, bits, stale, lost, refused, retired, reowned, sealed, f72p, f72s, stamps,
+                checks, kdiff, lrc, frc, elines);
+        if (differ || elines || lrc || frc)
+            fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(empty, 0);
+        CHECK_EQ(lrc, 0);
+        CHECK_EQ(frc, 0);
+        CHECK_EQ(elines, (size_t)0);
+        if (a.kv) { CHECK(checks > 0); CHECK_EQ(kdiff, 0LL); }
+        CHECK(start_line);
+        if (a.lanes > 1) {     /* the lanes' note prints the run line; one lane has none */
+            CHECK_EQ(bits, a.bits);
+            CHECK(stamps > 0);     /* entries were erased under the load */
+            CHECK(sealed > 0);     /* the publishes sealed their snapshots */
+            if (a.bits == 4) { CHECK_EQ(refused, 0LL); CHECK_EQ(retired, 0LL); }
+            else CHECK_EQ(refused, stale);
+            stale_all += stale; refused_all += refused; retired_all += retired;
+        }
+    }
+    fprintf(stderr, "    D98: over the arms %lld stale lookups, %lld refused, %lld retired\n", stale_all, refused_all, retired_all);
+
+    /* gap (a) by construction through the server, with lever G's tail snapshots (RADIANCE_SCHED_TAIL_GRID=128 under
+     * --checkpoint-interval 512: a prompt's tail snapshot at a multiple of 128 off the 512 grid, as BEST's 256 under 2,048): A = P
+     * (1,000 ids) publishes with its snapshots at 512 (grid) and 768 (its tail; keep-all, 64 slots: they stay); three 600-id fillers
+     * push A's entries out of the small pool; B = P + 100 ids computes P again (no hit) and publishes it -- its chunk-end snapshot at
+     * 512 re-saves A's (re-owned), A's 768 (a point B does not save) stays A's, sealed, over B's entries now; C = P + 60 other ids
+     * hits B's copy to 992 and resumes at the deepest snapshot on it. Observe: C's lookup counted stale (768 over B's bytes); EGN:
+     * B's whole publish retired it, C resumes at 512; control (bits 0): no line. Tokens = one process in every arm. */
+    auto seq = [&](int port) {
+        std::vector<std::vector<int32_t>> out;
+        const std::vector<int32_t> P = prompt_ids(9700, 1000);
+        out.push_back(complete(port, P, 4));
+        for (int k = 0; k < 3; ++k) out.push_back(complete(port, prompt_ids(9710 + k, 600), 4));
+        std::vector<int32_t> B = P, C = P;
+        const std::vector<int32_t> z = prompt_ids(9720, 100), w = prompt_ids(9730, 60);
+        B.insert(B.end(), z.begin(), z.end());
+        C.insert(C.end(), w.begin(), w.end());
+        out.push_back(complete(port, B, 4));
+        out.push_back(complete(port, C, 6));
+        return out;
+    };
+    const std::vector<std::string> ck64 = { "--checkpoint-interval", "512", "--checkpoint-slots", "64", "--checkpoint-policy", "keep-all",
+                                            "--max-model-len", "1536" };
+    const std::vector<std::string> swag = cat(swa, { "RADIANCE_SCHED_TAIL_GRID=128" });
+    std::vector<std::vector<int32_t>> sref;
+    {
+        Serving one;
+        REQUIRE(one.start("", cat({ "--max-num-seqs", "6" }, ck64), swag));
+        sref = seq(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    for (const Arm a : { Arm{ "seq 2 lanes W(0,2)", "0,2", 2, 0, false, false }, Arm{ "seq 2 lanes W(0,2)", "0,2", 2, 4, false, false },
+                         Arm{ "seq 2 lanes W(0,2)", "0,2", 2, 1, false, false }, Arm{ "seq 4 lanes BG 2 W(2,4)", "2,4", 4, 4, false, true },
+                         Arm{ "seq 4 lanes BG 2 W(2,4)", "2,4", 4, 1, false, true } }) {
+        std::vector<std::string> env = cat(kSplitEnv, swag);
+        if (a.bits) env.push_back("RADIANCE_PREFIX_EXACT=" + std::to_string(a.bits));
+        if (a.best) env = cat(env, kBest);
+        const std::vector<std::string> sargs = cat({ "--max-num-seqs", "6", "--pp-lanes", std::to_string(a.lanes) }, ck64);
+        /* this arm's own small pool: the smallest device size that starts with a pool >= 1,600 tokens (A + its reply and B fit,
+         * A + the fillers do not) */
+        auto spool = [&](int m) -> long long {
+            Serving pr;
+            const bool ok = pr.start(a.cut, sargs, cat(env, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(m) }));
+            const long long p = ok ? pool_in(pr.lead.output()) : -1;
+            kill(pr.lead.child.pid, SIGTERM);
+            pr.lead.finish(60);
+            pr.fol.finish(30);
+            return p;
+        };
+        int slo = 32, shi = 512;
+        REQUIRE(spool(slo) < 1600 && spool(shi) >= 1600);
+        while (shi - slo > 1) {
+            const int m = (slo + shi) / 2;
+            if (spool(m) >= 1600) shi = m; else slo = m;
+        }
+        env.push_back("RADIANCE_HOST_VRAM_MIB=" + std::to_string(shi));
+        Serving sv;
+        REQUIRE(sv.start(a.cut, sargs, env));
+        const std::vector<std::vector<int32_t>> got = seq(sv.port);
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        kill(sv.lead.child.pid, SIGTERM);
+        const int lrc = sv.lead.finish(60), frc = sv.fol.finish(30);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        REQUIRE_EQ(sref.size(), got.size());
+        int differ = 0;
+        std::string sizes;
+        for (size_t i = 0; i < sref.size(); ++i) {
+            if (sref[i] != got[i] || got[i].empty()) ++differ;
+            sizes += " " + std::to_string(got[i].size()) + "/" + std::to_string(sref[i].size()) + (sref[i] != got[i] ? "!" : "");
+        }
+        if (differ) fprintf(stderr, "    D98 seq: tokens a request (got / one process):%s\n", sizes.c_str());
+        const size_t elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
+        long long stale = -1, lost = -1, refused = -1, retired = -1, reowned = -1, sealed = -1;
+        const char* key = "prefix cache exactness (tp8 loop D98, RADIANCE_PREFIX_EXACT=";
+        const size_t at = llog.rfind(key);
+        if (at != std::string::npos)
+            if (const size_t b = llog.find("): ", at); b != std::string::npos)
+                (void)std::sscanf(llog.c_str() + b, "): %lld lookups found their deepest snapshot over an entry indexed again since its "
+                                                    "owner published (%lld tokens of resume a refusal costs; %lld refused); %lld stale "
+                                                    "snapshots retired by a re-indexing publish, %lld re-owned by a re-save, %lld seals",
+                                  &stale, &lost, &refused, &retired, &reowned, &sealed);
+        const size_t handed = count_of(llog, "handed out (observe) (tp8 loop D98"), ret_lines = count_of(llog, "retired (tp8 loop D98 EGN");
+        fprintf(stderr, "    D98 %-26s bits %d: pool %lld tokens; %d of %zu requests differ; run line: %lld stale lookups (%lld tokens), %lld "
+                        "refused, %lld retired, %lld re-owned, %lld seals; %zu 'handed out (observe)' / %zu 'retired' lines; exits %d / %d, "
+                        "%zu E lines\n", a.name, a.bits, pool_in(llog), differ, sref.size(), stale, lost, refused, retired, reowned, sealed,
+                handed, ret_lines, lrc, frc, elines);
+        if (differ || elines || lrc || frc || (a.bits == 4 && stale <= 0) || (a.bits == 1 && retired <= 0)) {
+            std::string d98;
+            for (size_t p0 = 0; p0 < llog.size();) {
+                size_t e = llog.find('\n', p0);
+                if (e == std::string::npos) e = llog.size();
+                const std::string ln = llog.substr(p0, e - p0);
+                if (ln.find("prefix cache") != std::string::npos || ln.find("snapshot") != std::string::npos) d98 += ln.substr(0, 300) + "\n";
+                p0 = e + 1;
+            }
+            fprintf(stderr, "    leader prefix / snapshot lines:\n%s\n", d98.c_str());
+        }
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(lrc, 0);
+        CHECK_EQ(frc, 0);
+        CHECK_EQ(elines, (size_t)0);
+        if (a.bits == 0) { CHECK_EQ(at, std::string::npos); continue; }   /* the control: today's log */
+        CHECK(sealed > 0);   /* re-owned: B's chunk-end snapshots re-save A's where B computes them (the pool decides how far B hits) */
+        if (a.bits == 4) { CHECK(stale > 0); CHECK(handed > 0); CHECK_EQ(retired, 0LL); }
+        else { CHECK(retired > 0); CHECK(ret_lines > 0); CHECK_EQ(refused, stale); }
+    }
+}
