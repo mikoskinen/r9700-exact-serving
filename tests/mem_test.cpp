@@ -10024,3 +10024,83 @@ TEST(ideas_der_a_full_store_gives_up_by_today_s_lru_by_conversation_demand_or_by
         CHECK_EQ(f.pc.stats().ckpt_lru, 1ll);
     }
 }
+
+/* tp8 loop D103 (fn4 pc_unrest, lever UNR3 in process): the scheduler hands the cache a new F72 mode right after a reset. A
+ * reset keeps a snapshot handed out that step (STALESNAP's rule), so a UNR3 overlay can outlive a 3 -> 0 switch; under mode 0 /
+ * 1 another request may then save into that snapshot's slot (mode 3 refuses it) -- the slot's state is then the saver's, computed
+ * over the cache's copies, so the overlay (the first request's copies) goes at the reservation, and a later hit resumes over the
+ * cache's (= the saver's) blocks. Negative control: under mode 3 the same reservation is refused and the overlay stays; the
+ * first request's own re-save under mode 0 keeps it (its own copies). Mode 0 from the start never makes an overlay: no change. */
+TEST(d103_an_overlay_kept_through_a_reset_goes_when_another_request_saves_into_its_snapshot) {
+    for (int arm : { 0, 1, 2 }) {          /* 0: 3 -> 0 at the reset, another saves; 1: stays 3 (refused); 2: 3 -> 0, the owner saves */
+        TierFixture x;
+        CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/4));
+        x.f.pc.set_unrest_mode(3);
+        const auto prompt = tok_run(7600, 336);
+        const auto keys = chain_of(prompt);
+        std::vector<int32_t> other(prompt.begin(), prompt.begin() + 32);
+        const auto tail = tok_run(9600, 32);
+        other.insert(other.end(), tail.begin(), tail.end());
+        publish(x.f, 1, other, (int64_t)other.size());               /* a live reader on the head's two entries */
+        const std::vector<int32_t> theirs = x.f.kv.block_table(1, G_FULL);
+        CHECK_OK(x.f.kv.add_sequence(2));
+        CHECK_OK(x.f.kv.ensure(2, (int64_t)prompt.size()));
+        const std::vector<int32_t> mine = x.f.kv.block_table(2, G_FULL);
+        ckpt_at(x.f, 2, keys, 320);
+        CHECK_OK(x.f.pc.insert(2, prompt, {}, { mine }, 320));
+        CHECK_EQ(x.f.pc.stats().unr3_overlays, 1ll);
+        CHECK_EQ(x.f.pc.stats().unr3_live, 2ll);
+        x.f.kv.free_sequence(1);
+        x.f.kv.free_sequence(2);
+        CHECK_EQ(x.f.kv.block_refcount(G_FULL, mine[0]), 1);         /* the overlay holds request 2's head copy */
+        /* the reset's step: a hit hands request 2's snapshot out, then the reset drops every entry but keeps that snapshot */
+        x.f.pc.begin_step();
+        std::vector<std::vector<int32_t>> hit;
+        CHECK_EQ(x.f.pc.lookup(prompt, {}, &hit).n_linear_tokens, 320);
+        REQUIRE(hit.size() == 1u && hit[0].size() >= 2u);
+        CHECK_EQ(hit[0][0], mine[0]);
+        x.f.pc.clear();
+        CHECK_EQ(x.f.pc.size(), (int64_t)0);
+        CHECK_EQ(x.f.pc.stats().unr3_live, 2ll);                    /* kept with its handed-out snapshot */
+        if (arm != 1) x.f.pc.set_unrest_mode(0);                     /* Scheduler::apply_pc_unrest after the drop */
+        x.f.pc.begin_step();
+        /* request 4 computes the same chain over its own blocks and saves at 320 */
+        const uint64_t saver = arm == 2 ? 2 : 4;
+        CHECK_OK(x.f.kv.add_sequence(saver));
+        CHECK_OK(x.f.kv.ensure(saver, (int64_t)prompt.size()));
+        const std::vector<int32_t> t4 = x.f.kv.block_table(saver, G_FULL);
+        int32_t s4 = -1;
+        const int rc = x.f.pc.reserve_checkpoint(saver, 320, keys[19], &s4);
+        if (arm == 1) {
+            CHECK_EQ(rc, RAD_E_FULL);                                 /* mode 3: another request's snapshot is not saved over */
+            CHECK_EQ(x.f.pc.stats().unr3_refused, 1ll);
+            CHECK_EQ(x.f.pc.stats().unr3_live, 2ll);
+            x.f.kv.free_sequence(saver);
+            x.f.pc.begin_step();
+            x.f.pc.clear();
+            CHECK_EQ(x.f.pc.stats().unr3_live, 0ll);
+            CHECK_EQ(x.f.kv.block_refcount(G_FULL, mine[0]), 0);
+            continue;
+        }
+        CHECK_OK(rc);
+        CHECK(s4 >= 0);
+        CHECK_EQ(x.f.pc.stats().unr3_live, arm == 0 ? 0ll : 2ll);    /* another's save: the overlay goes; the owner's: it stays */
+        CHECK_EQ(x.f.kv.block_refcount(G_FULL, mine[0]), arm == 0 ? 0 : 1);
+        x.f.pc.commit_checkpoint(keys[19]);
+        CHECK_OK(x.f.pc.insert(saver, prompt, {}, { t4 }, 320));
+        x.f.kv.free_sequence(saver);
+        x.f.pc.begin_step();
+        std::vector<std::vector<int32_t>> h2;
+        CHECK_EQ(x.f.pc.lookup(prompt, {}, &h2).n_linear_tokens, 320);
+        REQUIRE(h2.size() == 1u && h2[0].size() >= 20u);
+        /* arm 0: the saver's state over the saver's copies (the cache's); arm 2: the owner's own re-save -- its overlay (its first
+         * copies) or the cache's (its second) both hold what it computed */
+        if (arm == 0) for (int i = 0; i < 20; ++i) CHECK_EQ(h2[0][(size_t)i], t4[(size_t)i]);
+        CHECK_EQ(x.f.pc.stats().unr3_overlays, 1ll);                 /* mode 0 made none */
+        x.f.pc.begin_step();
+        x.f.pc.clear();
+        CHECK_EQ(x.f.pc.stats().unr3_live, 0ll);
+        CHECK_EQ(x.f.kv.block_refcount(G_FULL, mine[0]), 0);
+        CHECK_EQ(x.f.kv.block_refcount(G_FULL, t4[0]), 0);
+    }
+}
