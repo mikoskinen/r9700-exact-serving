@@ -16105,3 +16105,122 @@ TEST(p92_der_victim_order_beneath_a_tiny_store_on_a_state_cut_serves_one_process
         CHECK(looked >= 6);
     }
 }
+
+/* tp8 loop P93 (PREFILL round 88): lever SRF (fn4 sched_srf 2, P44, never on cards) BENEATH THE DS AgentX SET -- START 1's a0 warm-up
+ * (66 cold full-set prompts at once, nothing decoding) ran 99.4 % of its prompt rows as two-prompt prefill-only steps (BI 3 halves each
+ * alone piece when another prefill is behind it), which run no SP layer; SRF 2 runs such prompts one at a time over the lanes as a lone
+ * prompt's plan. Before it goes into an AgentX arm it must keep one process's tokens beside LBG 2 + LBA (+ LBW), LSO (pieces in leader
+ * segments), SRB 20000 under BI 3, RBG 1, SNH 1, WSL 770, the room gate 13, FWS, pc_keep 17 + the miss accounting -- none of which
+ * existed when P44 was tested. P89's span bed (the NGRAM world, --max-num-batched-tokens 2112, --prefill-span 2, --checkpoint-interval
+ * 1024, --prefill-interleave 8); load: four cold prompts of 3,000-4,200 tokens at once with nothing decoding (the warm-up's shape: SRF
+ * acts), then two decoders and two more cold prompts beside them (SRF steps aside while a lane decodes). Arms at BEST's lane shape:
+ * c0 (sched_srf 0) and s2 (2 at start) at W(1,3), s2p (2 POSTed in process, the card arm's form) at W(2,4) where LSO acts, s2w (+ LBW)
+ * at W(2,4), s2-3 at 3 lanes BG 1. Claims: every request = one process's tokens (one process, the same flags, no lever), both nodes exit
+ * 0 with no E line, SRB's run line 20000, SRF's run line counts plans under the rule > 0 in every SRF arm and none at 0. */
+TEST(p93_srf_beneath_the_agentx_set_serves_one_process_tokens) {
+    REQUIRE(worldng().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "2112", "--max-model-len", "8192",
+                                           "--prefill-span", "2", "--checkpoint-interval", "1024", "--prefill-interleave", "8" };
+    const std::vector<std::string> ngram = { "RADIANCE_LLAMA_TEST_NGRAM=0,2" };
+    std::vector<std::vector<int32_t>> burst, late;
+    for (int k = 0; k < 4; ++k) burst.push_back(prompt_ids(9360 + k, 3000 + 400 * k));
+    for (int k = 0; k < 2; ++k) late.push_back(prompt_ids(9370 + k, 2600 + 500 * k));
+    const std::vector<int32_t> d1 = prompt_ids(9351, 40), d2 = prompt_ids(9352, 52);
+    double burst_ms = 0;
+    auto load = [&](int port) {
+        std::vector<std::vector<int32_t>> out;
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<std::future<std::vector<int32_t>>> fb;
+        for (const auto& p : burst) {
+            fb.push_back(std::async(std::launch::async, [&, p] { return complete(port, p, 12); }));
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        for (auto& x : fb) out.push_back(x.get());
+        burst_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        auto f1 = std::async(std::launch::async, [&] { return complete(port, d1, 160); });
+        auto f2 = std::async(std::launch::async, [&] { return complete(port, d2, 160); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        std::vector<std::future<std::vector<int32_t>>> fl;
+        for (const auto& p : late) fl.push_back(std::async(std::launch::async, [&, p] { return complete(port, p, 12); }));
+        for (auto& x : fl) out.push_back(x.get());
+        out.push_back(f1.get());
+        out.push_back(f2.get());
+        return out;
+    };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        one.model = worldng().llama_rad;
+        REQUIRE(one.start("", ext, ngram));
+        ref = load(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    REQUIRE_EQ(ref.size(), (size_t)8);
+    const std::vector<std::string> agx = { "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_SNAP_HEAD=1", "RADIANCE_PP_WAIT_STEAL=770",
+                                           "RADIANCE_SCHED_ADMIT_GATE=13", "RADIANCE_PC_WALK_SKIP=1", "RADIANCE_PC_KEEP=17", "RADIANCE_PC_MISS=1",
+                                           "RADIANCE_SCHED_BI_CHUNK=3", "RADIANCE_SCHED_BI_SRPT=20000",
+                                           "RADIANCE_PP_LEAD_SEG=1", "RADIANCE_PP_LEAD_SEG_FORM=1572866", "RADIANCE_PP_LEAD_SEG_RINGS=2",
+                                           "RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=15" };
+    struct Arm { const char* name; int lanes; const char* cut; int bg; const char* lbg; int srf; bool post; };
+    long long srf_all = 0;
+    for (const Arm arm : { Arm{ "c0", 4, "1,3", 2, "130", 0, false }, Arm{ "s2", 4, "1,3", 2, "130", 2, false },
+                           Arm{ "s2p", 4, "2,4", 2, "130", 2, true }, Arm{ "s2w", 4, "2,4", 2, "194", 2, false },
+                           Arm{ "s2-3", 3, "1,3", 1, "193", 2, false } }) {
+        std::vector<std::string> env = { "RADIANCE_LLAMA_TEST_NGRAM=0,2", "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                                         "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SPAN_SHORT=24576",
+                                         "RADIANCE_PP_BG_LANE=" + std::to_string(arm.bg), std::string("RADIANCE_PP_LONG_BG=") + arm.lbg };
+        if (arm.srf && !arm.post) env.push_back("RADIANCE_SCHED_SRF=" + std::to_string(arm.srf));
+        env = cat(env, agx);
+        Serving sv;
+        sv.model = worldng().llama_rad;
+        REQUIRE(sv.start(arm.cut, cat(ext, { "--pp-lanes", std::to_string(arm.lanes) }), env));
+        if (arm.post) {
+            Call c;
+            std::string body;
+            const int st = c.send(sv.port, "/admin/fn4", json{ { "sched_srf", arm.srf } }.dump()) ? c.read(&body) : -1;
+            CHECK_EQ(st, 200);
+            (void)complete(sv.port, prompt_ids(9, 8), 2);   /* a step release applies it */
+        }
+        const std::vector<std::vector<int32_t>> got = load(sv.port);
+        kill(sv.lead.child.pid, SIGTERM);
+        const int le = sv.lead.finish(60), fe = sv.fol.finish(30);
+        CHECK_EQ(le, 0);
+        CHECK_EQ(fe, 0);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        const long long plans = srf_field(llog, "lane plans under the rule"), out = srf_field(llog, "times a running prompt sat a plan out"),
+                        held = srf_field(llog, "admissions held");
+        long long srb = -1;
+        if (const size_t q = llog.rfind("two-node pipeline: lever SRB (fn4 sched_bi_srpt "); q != std::string::npos) {
+            int v = 0;
+            (void)std::sscanf(llog.c_str() + q, "two-node pipeline: lever SRB (fn4 sched_bi_srpt %d now", &v);
+            srb = v;
+        }
+        int elines = 0;
+        for (const std::string* lg : { &llog, &flog })
+            for (size_t at = lg->find("\nE "); at != std::string::npos; at = lg->find("\nE ", at + 1)) ++elines;
+        fprintf(stderr, "    P93 %-4s (%d lanes W(%s), BG lanes %d, pp_long_bg %s + LSO 1572866 two rings + SRB 20000 BI 3 + RBG 1 SNH 1 WSL 770 "
+                        "gate 13 FWS pc_keep 17), sched_srf %d%s: %d of %zu requests differ from one process; the cold burst of %zu in %.0f ms; "
+                        "SRF plans under the rule %lld, sat out %lld, admissions held %lld; SRB line %lld; exits %d / %d, E lines %d\n",
+                arm.name, arm.lanes, arm.cut, arm.bg, arm.lbg, arm.srf, arm.post ? " (POSTed)" : "", differ, ref.size(), burst.size(), burst_ms,
+                plans, out, held, srb, le, fe, elines);
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(elines, 0);
+        CHECK_EQ(srb, 20000LL);
+        if (arm.srf == 0) CHECK(plans <= 0);
+        else { CHECK(plans > 0); srf_all += plans; }
+        if (differ || elines || (arm.srf && plans <= 0)) {
+            fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
+            for (size_t at = llog.find("I lanes: request "); at != std::string::npos; at = llog.find("I lanes: request ", at + 1))
+                fprintf(stderr, "    %s\n", llog.substr(at, std::min<size_t>(700, llog.find('\n', at) - at)).c_str());
+        }
+    }
+    fprintf(stderr, "    P93: SRF plans under the rule over the four SRF arms beneath the AgentX set: %lld\n", srf_all);
+    CHECK(srf_all > 0);
+}
