@@ -16239,6 +16239,113 @@ TEST(d104_d47_slab_rows_beneath_the_agentx_set_serve_one_process_tokens) {
     fprintf(stderr, "    D104 over the arms: the BG slabs turned away %lld lends, the lane rows %lld\n", bg_kept_all, lane_kept_all);
 }
 
+/* tp8 loop D111 (DECODE round 100): LEVER LSO UNDER DECODE LOAD, the card arm's form. lq321b x1 (32 sessions, the AgentX full set): a BG
+ * step is in flight 66 % of the profiling window and decode runs 289.5 tok/s there vs 540.6 without; one decode step a decode lane between
+ * two piece heads at every depth (piece-to-piece 207-296 ms) -- the pieces' leader heads run whole on rank 0's stream. LSO (D95) was built
+ * for exactly that, but its card value 1581090 carries D49b's load rule (+ 1024 x 8): above 8 decoded sequences every piece runs whole
+ * (lq312 a1: 483 BG steps whole by that rule; lq321b x1 decodes ~26), while d95 / d96 / d104 ran LSO WITHOUT the rule. Here the load rule
+ * at host scale (+ 1024 x 1: whole while > 1 sequence decodes; d95_set keeps two decoders busy beside three long prompts' LBG pieces)
+ * against the card arm's form without it (1572866 = form 2, LSO, pieces only; one boundary ring as agx65.sh's LSO=1 start), each beneath
+ * TODAY's AgentX switch set (lq321b's start in host terms: D47 rows 2 / 2, NBT, the seat valve + SRB, the room gate 29 (GUC), EGN 5,
+ * UNR3, tape_cap 256, LBA 130, RBG / SNH / WSL 770 / FWS / pc_keep 17 / the miss accounting) on d95's bed (W(2,4) six-layer llama, the KV
+ * copy + its check every trunk step, 4 lanes BG 2, segments paced 15 ms). Claims: every request = one process's tokens, KV-copy 0 differ,
+ * no E line, both nodes exit 0; the load-rule arm keeps pieces whole by that rule (its count > 0), the card form puts them in segments
+ * (LSO's count > 0) with the rule's count 0. Order of issue only (rule A), as LSO / LSP. */
+TEST(d111_lso_without_the_load_rule_segments_pieces_beside_busy_decode_lanes_and_keeps_one_process_tokens) {
+    REQUIRE(world6().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "256", "--max-model-len", "4096" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        one.model = world6().llama_rad;
+        REQUIRE(one.start("", ext));
+        ref = d95_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    const std::vector<std::string> agx = { "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_SNAP_HEAD=1", "RADIANCE_PP_WAIT_STEAL=770",
+                                           "RADIANCE_SCHED_ADMIT_GATE=29", "RADIANCE_PC_WALK_SKIP=1", "RADIANCE_PC_KEEP=17", "RADIANCE_PC_MISS=1",
+                                           "RADIANCE_PREFIX_EXACT=5", "RADIANCE_SCHED_BI_SRPT=20000", "RADIANCE_SCHED_SRB_SEAT=1",
+                                           "RADIANCE_STEP_NULL_BT=1", "RADIANCE_PP_BG_ROWS=2", "RADIANCE_PP_LANE_ROWS=2",
+                                           "RADIANCE_PREFIX_UNREST=3", "RADIANCE_TAPE_CAP=256" };
+    struct Arm { const char* name; int form; };
+    long long load_whole[2] = { -1, -1 }, lso_n[2] = { -1, -1 };
+    int k = 0;
+    for (const Arm a : { Arm{ "rule", 1572866 + 1024 }, Arm{ "card", 1572866 } }) {
+        std::vector<std::string> env = kSplitEnv;
+        for (const char* v : { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0",
+                               "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_TEST_WAIT_MS=15",
+                               "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1", "RADIANCE_PP_LONG_BG=130", "RADIANCE_PP_LEAD_SEG=1",
+                               "RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=15" })
+            env.push_back(v);
+        env.push_back("RADIANCE_PP_LEAD_SEG_FORM=" + std::to_string(a.form));
+        env = cat(env, agx);
+        Serving pp;
+        pp.model = world6().llama_rad;
+        REQUIRE(pp.start("2,4", cat(ext, { "--pp-lanes", "4" }), env));
+        const std::vector<std::vector<int32_t>> got = d95_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        CHECK_EQ(pp.lead.finish(60), 0);
+        CHECK_EQ(pp.fol.finish(30), 0);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long checks = -1, kdiff = -1, pieces = 0, steps = -1, parts = -1, load = -1, guard = -1, n = -1, nh = -1, fl = -1, fsegs = -1, tw = -1;
+        if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+            if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+        for (size_t at = llog.find("lever LBG (fn4 pp_long_bg, tp8 loop P59b): "); at != std::string::npos;
+             at = llog.find("lever LBG (fn4 pp_long_bg, tp8 loop P59b): ", at + 1)) {
+            int p = 0;
+            if (std::sscanf(llog.c_str() + at, "lever LBG (fn4 pp_long_bg, tp8 loop P59b): %d piece(s)", &p) == 1) pieces += p;
+        }
+        if (const size_t at = llog.rfind(" BG steps ran their leader parts in "); at != std::string::npos)
+            if (const size_t b = llog.rfind("two-node pipeline: ", at); b != std::string::npos)
+                (void)std::sscanf(llog.c_str() + b, "two-node pipeline: %lld BG steps ran their leader parts in %lld segments", &steps, &parts);
+        auto count_before = [&](const char* key) -> long long {
+            if (const size_t at = llog.rfind(key); at != std::string::npos)
+                if (const size_t b = llog.rfind(", ", at); b != std::string::npos) return std::atoll(llog.c_str() + b + 2);
+            return -1;
+        };
+        load = count_before(" BG steps ran their parts whole by the decode load rule");
+        guard = count_before(" steps ran their parts whole by the position-order guard");
+        const std::string lkey = "two-node pipeline: lever LSO (pp_lead_seg + 524288, tp8 loop D95)";
+        if (const size_t at = llog.rfind(lkey); at != std::string::npos)
+            if (const size_t b = llog.find(": ", at + lkey.size()); b != std::string::npos)
+                (void)std::sscanf(llog.c_str() + b, ": %lld steps carrying a piece of a longer prompt ran their leader parts in segments in "
+                                                    "position order (%lld of them their head), %lld heads first issued another step's "
+                                                    "remaining head segments of one of their requests (%lld segments), %lld tail starts",
+                                  &n, &nh, &fl, &fsegs, &tw);
+        const size_t elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
+        const bool start_line = llog.find("pp_lead_seg + 524288 = lever LSO (tp8 loop D95): ON at start, pieces only") != std::string::npos,
+                   nbt = llog.find("tp8 loop D106") != std::string::npos;
+        fprintf(stderr, "    D111 %-4s (pp_lead_seg %d, one ring, today's AgentX set): %d of %zu requests differ; KV-copy checks %lld, %lld differ; "
+                        "E %zu; LBG pieces %lld; leader: %lld BG steps in %lld segments, %lld whole by the decode load rule, %lld by the guard; "
+                        "LSO: %lld piece steps in segments (%lld heads), %lld flushes (%lld segments), %lld tail starts held; NBT line %d\n",
+                a.name, a.form, differ, ref.size(), checks, kdiff, elines, pieces, steps, parts, load, guard, n, nh, fl, fsegs, tw, (int)nbt);
+        if (differ || kdiff || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK(checks > 0);
+        CHECK_EQ(kdiff, 0LL);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(pieces > 0);
+        CHECK(start_line);
+        load_whole[k] = load;
+        lso_n[k] = n;
+        ++k;
+    }
+    fprintf(stderr, "    D111: pieces kept whole by the load rule %lld (rule) vs %lld (card form); LSO piece steps in segments %lld vs %lld\n",
+            load_whole[0], load_whole[1], lso_n[0], lso_n[1]);
+    CHECK(load_whole[0] > 0);    /* + 1024 x 1 with two decoders busy: the pieces whole by the rule (the card's 1581090 at 26 sequences) */
+    CHECK_EQ(load_whole[1], 0LL);
+    CHECK(lso_n[1] > 0);         /* the card form: LSO's pieces in segments beside busy decode lanes */
+    CHECK(lso_n[1] > lso_n[0]);
+}
+
 /* tp8 loop D106 (lever NBT, RADIANCE_STEP_NULL_BT=1 on BOTH nodes; DECODE round 96): KV handle 0 -- the Builder's sentinel, no layer --
  * carved one block-table entry a row in every lane's step slab instead of --max-model-len + 1 (START 1: 4.0 MiB of each row's 16.0 MiB,
  * 512 MiB a card over 4 lanes; sched_test d106 has the carve and the batch-level equality). Through the server: the one-process reference
