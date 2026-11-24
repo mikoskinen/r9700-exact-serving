@@ -56,6 +56,14 @@ std::vector<std::string> engine_env(const std::vector<std::string>& more = {}) {
                                    std::string("RADIANCE_HOME=") + RAD_E2E_HOME,
                                    "RADIANCE_PP_CONNECT_MS=60000", "RADIANCE_PP_DEAD_MS=2000" };
     e.insert(e.end(), more.begin(), more.end());
+    /* tp8 loop P97 round 91 (a sweep knob, tests only): RAD_E2E_ENGINE_ENV="K=V K2=V2" is appended to every engine's env (both nodes), e.g.
+     * RADIANCE_DEBUG_PP_INFLIGHT=1 over every pair bed; unset = as before */
+    if (const char* x = std::getenv("RAD_E2E_ENGINE_ENV"); x && *x) {
+        std::string w;
+        for (const char* c = x;; ++c) {
+            if (*c == ' ' || !*c) { if (!w.empty()) e.push_back(w); w.clear(); if (!*c) break; } else w += *c;
+        }
+    }
     return e;
 }
 
@@ -143,6 +151,20 @@ struct Proc {
     ~Proc() {
         if (child.pid > 0) kill(child.pid, SIGKILL);
         if (drain.joinable()) drain.join();
+        /* tp8 loop P97 round 91 (a sweep knob, tests only): RAD_E2E_GREP=text + RAD_E2E_GREP_OUT=file -- each engine's lines holding the
+         * text are appended to the file under the case's name (a sweep's counts from beds that pass); unset = nothing */
+        const char* g = std::getenv("RAD_E2E_GREP");
+        const char* o = std::getenv("RAD_E2E_GREP_OUT");
+        if (g && *g && o && *o && !log.empty())
+            if (FILE* f = std::fopen(o, "a")) {
+                for (size_t at = 0; (at = log.find(g, at)) != std::string::npos;) {
+                    const size_t l0 = log.rfind('\n', at), l1 = log.find('\n', at);
+                    const size_t b = l0 == std::string::npos ? 0 : l0 + 1, e = l1 == std::string::npos ? log.size() : l1;
+                    std::fprintf(f, "%s\t%.*s\n", ::radtest::current(), (int)(e - b), log.c_str() + b);
+                    at = e;
+                }
+                std::fclose(f);
+            }
     }
 };
 
