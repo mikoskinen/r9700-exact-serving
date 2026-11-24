@@ -2737,8 +2737,10 @@ void Engine::tier_tick() {
                 if (st < 0) P.copy_st[i] = st;
             }
             if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
-            /* tp8 loop P85 (lever HKT): the follower node's part, in issue order (nothing without the lever) */
-            (void)pp_tier_send(false, P.copy, nullptr);
+            /* tp8 loop P85 (lever HKT): the follower node's part, in issue order (nothing without the lever); not a batch a
+             * rank here refused at issue -- it fails whole and its slots go back, so the follower has nothing to copy */
+            if (std::none_of(P.copy_st.begin(), P.copy_st.end(), [](int v) { return v < 0; }))
+                (void)pp_tier_send(false, P.copy, nullptr);
         }
     }
 
@@ -2813,7 +2815,9 @@ bool Engine::flush_copies() {
             if (st < 0) P.copy_st[i] = st;
         }
         if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
-        (void)pp_tier_send(false, P.copy, nullptr);   /* tp8 loop P85 (lever HKT) */
+        /* tp8 loop P85 (lever HKT): as in tier_tick, not a batch a rank here refused at issue */
+        if (std::none_of(P.copy_st.begin(), P.copy_st.end(), [](int v) { return v < 0; }))
+            (void)pp_tier_send(false, P.copy, nullptr);
     }
     return landed;
 }
