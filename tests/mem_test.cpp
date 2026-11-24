@@ -10410,3 +10410,42 @@ TEST(d103_an_overlay_kept_through_a_reset_goes_when_another_request_saves_into_i
         CHECK_EQ(x.f.kv.block_refcount(G_FULL, t4[0]), 0);
     }
 }
+
+/* tp8 loop D109 (2): RADIANCE_KV_STATE_SEQS=N (N above --max-num-seqs, at most 4096) gives every stateful group N logical slots x its
+ * copies; unset, = max_seqs, below it, or not a number: max_seqs slots (today). With N the (max_seqs + 1)th sequence takes a slot of its
+ * own; without it that sequence is refused for the slot (can_grow false, ensure fails) while the blocks would fit. The full group's
+ * geometry is today's; its blocks give way only to the states' bytes. */
+TEST(d109_state_seqs_gives_the_stateful_groups_more_slots_than_max_seqs) {
+    struct Env { ~Env() { unsetenv("RADIANCE_KV_STATE_SEQS"); } } env;
+    int64_t blocks_today = -1;
+    for (const char* v : { (const char*)nullptr, "16", "8", "3", "x" }) {
+        if (v) setenv("RADIANCE_KV_STATE_SEQS", v, 1); else unsetenv("RADIANCE_KV_STATE_SEQS");
+        Fixture f;
+        f.cfg.n_spec = 2;                            /* two copies a slot, as the pair's comp_tail_r2 */
+        CHECK_OK(f.build(/*with_linear=*/true));
+        const KVGroupPlan* ps = f.kv.plan(G_GDN);
+        const KVGroupPlan* pf = f.kv.plan(G_FULL);
+        REQUIRE(ps != nullptr);
+        REQUIRE(pf != nullptr);
+        const int64_t want = v && !std::strcmp(v, "16") ? 16 : 8;   /* small_config: max_seqs 8 */
+        CHECK_EQ(ps->n_states, want * 2);
+        CHECK_EQ(ps->n_seq_states(), want);
+        CHECK_EQ(pf->block_size, 16ll);
+        if (!v) blocks_today = pf->n_blocks;
+        else if (want == 8) CHECK_EQ(pf->n_blocks, blocks_today);   /* the refused values: today's carve */
+        else CHECK(pf->n_blocks <= blocks_today);
+        for (uint64_t i = 1; i <= (uint64_t)want; ++i) {
+            CHECK_OK(f.kv.add_sequence(i));
+            CHECK_OK(f.kv.ensure(i, 16));
+            CHECK(f.kv.state_slot(i, G_GDN) >= 0);
+        }
+        CHECK_OK(f.kv.add_sequence(1000));
+        CHECK(!f.kv.can_grow(1000, 16));               /* every slot held */
+        CHECK(f.kv.ensure(1000, 16) < 0);
+        f.kv.free_sequence(1);
+        CHECK(f.kv.can_grow(1000, 16));                /* a slot back: seated */
+        CHECK_OK(f.kv.ensure(1000, 16));
+        fprintf(stderr, "    RADIANCE_KV_STATE_SEQS=%s: %lld logical slots (%lld states), full group %lld blocks\n", v ? v : "(unset)",
+                (long long)ps->n_seq_states(), (long long)ps->n_states, (long long)pf->n_blocks);
+    }
+}

@@ -106,6 +106,24 @@ int KVManager::plan_groups(const std::vector<KVGroupInfo>& groups, const Config&
     max_ctx_  = cfg.max_ctx > 0 ? cfg.max_ctx : 0;
     max_tok_  = cfg.max_tok > 0 ? cfg.max_tok : 0;
     win_steps_ = window_steps(cfg);
+    /* tp8 loop D109 (2): RADIANCE_KV_STATE_SEQS=N (N > --max-num-seqs, <= 4096) gives every stateful group N logical slots (x its
+     * copies) instead of --max-num-seqs: a sequence holds its slot from its first ensure to its free, so requests the lanes hold
+     * beside the runners (a closed one whose free is deferred, a waiting one with a slot) can exhaust max_seqs slots while fewer
+     * run. The state tensors are the pool's [n_states, ...] (runtime/ctx.h), indexed by slot; nothing else is sized by them. Both
+     * nodes: the pair's layout line carries n_states. Unset / <= max_seqs: max_seqs (today). */
+    state_seqs_ = max_seqs_;
+    if (const char* e = std::getenv("RADIANCE_KV_STATE_SEQS"); e && *e) {
+        char* end = nullptr;
+        const long long n = std::strtoll(e, &end, 10);
+        if (end && !*end && n > max_seqs_ && n <= 4096) {
+            state_seqs_ = n;
+            RAD_INFO("KV manager: RADIANCE_KV_STATE_SEQS=%lld (tp8 loop D109): every stateful group holds %lld logical slots, not "
+                     "--max-num-seqs %lld", n, n, (long long)max_seqs_);
+        } else if (!(end && !*end && n == max_seqs_)) {
+            RAD_WARN("RADIANCE_KV_STATE_SEQS=%s: not a count above --max-num-seqs %lld and at most 4096 -- the stateful groups hold "
+                     "%lld slots", e, (long long)max_seqs_, (long long)max_seqs_);
+        }
+    }
     if (win_steps_ > 1)
         RAD_INFO("KV manager: a window group's pool holds %lld steps' tokens beside the %lld windows "
                  "(RADIANCE_PP_WIN_STEPS, %d lanes): a newcomer's chunks over the lanes from its keep floor",
@@ -232,8 +250,9 @@ int KVManager::plan_groups(const std::vector<KVGroupInfo>& groups, const Config&
                         (long long)p.n_layers);
                 return RAD_E_SHAPE;
             }
-            /* One logical state per concurrent sequence, times the copies the kernel needs. */
-            p.n_states = max_seqs_ * p.state_copies;
+            /* One logical state per concurrent sequence, times the copies the kernel needs (tp8 loop D109 (2): state_seqs_,
+             * = max_seqs_ unless RADIANCE_KV_STATE_SEQS) */
+            p.n_states = state_seqs_ * p.state_copies;
         } else {
             RAD_ERR("KV group '%s': unknown kind %d", p.name.c_str(), p.kind);
             return RAD_E_INVAL;
@@ -939,6 +958,17 @@ int KVManager::follow(const KVManager& leader) {
 }
 int64_t KVManager::free_states(int32_t g) const {
     return (g >= 0 && g < (int32_t)free_states_.size()) ? (int64_t)free_states_[(size_t)g].size() : 0;
+}
+
+/* tp8 loop D109: the logical slots of a stateful group (the free list holds logical slots) and the free ones */
+int64_t KVManager::state_slots(int32_t g, int64_t* free_out) const {
+    const KVGroupPlan* p = plan(g);
+    if (!p || !p->stateful()) {
+        if (free_out) *free_out = -1;
+        return -1;
+    }
+    if (free_out) *free_out = free_states(g);
+    return p->n_seq_states();
 }
 
 /* Counted by the objects a group hands out, not KVGroupPlan::pool_bytes, which may include

@@ -69,6 +69,29 @@ int prefix_len(const float* logits, int n, const Policy& p);
  * the first `budget` (a merge of the rows, no allocation). */
 int budget_counts(const float* logits, int rows, int64_t pitch, int steps, int budget, int* k, double* pn);
 
+/* Lever FAC (DRAFTER round 189): a dspark_conf value + kFac (10^9) is the same policy reading, under
+ * RADIANCE_DRAFT_FORCE_AL (sched/force_al.h, the AgentX measurement form), the FORCED TABLE's own confidences in place
+ * of the drafter's. A forced verify of d drafts accepts m_d = AL(d) - 1 on average whatever the confidences say, so a
+ * sequence's (j + 1)-th verified draft gains g_{j+1} = m_{j+1} - m_j tokens, the same on every row; ranked by the
+ * drafter's confidences, VLV's budget spreads the drafts unevenly (some rows 5, some 1), which under a concave table
+ * yields fewer tokens than the same drafts spread evenly (lq314's AgentX h1: +2.9 % tokens at the same rows, +4.5 % on
+ * lanes of 12+ sequences). fac_logits gives position j the logit whose sigmoids' product along the row is g_{j+1}
+ * (sigmoid(l_0) = g_1, sigmoid(l_j) = g_{j+1} / g_j, kept inside (0, 1)): every row then holds the same cumulative key,
+ * so budget_counts takes whole positions in turn (ties: the earlier position, then the earlier row) = the even spread,
+ * and the gate keeps a position whose conditional g_{j+1} / g_j clears its threshold (all of the DS golden table's at
+ * 0.5). The verify count only: measurement form, never a served one (FORCE_AL's answers are not the model's). */
+enum { kFac = 1000000000 };
+/* `v` without the FAC flag; `fac` (may be null) says whether it was set. */
+int fac_strip(int v, bool* fac);
+/* m[d] = AL(d) - 1 for d = 1 .. steps (m[0] unused); out[j] = position j's logit, j = 0 .. steps - 1. */
+void fac_logits(const double* m, int steps, float* out);
+/* Rows' verify counts k[0 .. rows - 1]: whether they differ by at most one (the FAC spread, its self-check). */
+bool fac_even(const int* k, int rows);
+/* FAC where no plane is read (dspark_conf_rows above its bound): the rows' adaptive windows w[] (-1 = a row the
+ * scheduler does not hold, left alone) re-spread evenly with the same sum -- k[i] = floor(W / n) + (one more for the
+ * first W mod n held rows); returns how many held rows' counts differ from their window. Same rows a step. */
+int fac_spread(const int* w, int rows, int* k);
+
 class Tracker {
 public:
     enum { kMaxLen = 16, kMaxAlt = 8, kDeciles = 10, kJointBins = 20 };

@@ -370,6 +370,16 @@ struct FakeKV : IKVManager {
         }
         return true;
     }
+    /* tp8 loop D109: a stateful group's slots / free ones; the sequences held */
+    int64_t state_slots(int32_t g, int64_t* free_out) const override {
+        if (g < 0 || (size_t)g >= gs.size() || geom.g[(size_t)g].paged || n_state_slots[(size_t)g] <= 0) {
+            if (free_out) *free_out = -1;
+            return -1;
+        }
+        if (free_out) *free_out = (int64_t)state_free[(size_t)g].size();
+        return n_state_slots[(size_t)g];
+    }
+    int64_t sequences() const override { return (int64_t)seqs.size(); }
     /* IKVManager::release_idle_states. A test leaks a slot by clearing state_free; the next idle
      * overdue step must put it back rather than wait forever. */
     int release_idle_states() override {

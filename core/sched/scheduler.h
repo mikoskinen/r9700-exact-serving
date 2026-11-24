@@ -648,6 +648,9 @@ public:
      * runs, so a count never outlives its proposal. */
     void            draft_conf_begin();
     void            set_draft_conf(uint64_t id, int n, bool replace);
+    /* Lever FAC (DRAFTER round 189): w[i] = the window ids[i]'s proposal is capped by now (draft_cap: the adaptive
+     * window, or this cycle's count once set), -1 for an id this scheduler does not hold. */
+    void            draft_windows(const uint64_t* ids, int n, int* w);
     const RadBatch* step_next();
     const RadBatch* step_next_locked();
     /* tp8 loop D80 (RADIANCE_PP_POST_AHEAD=1, a pipeline leader's lane): step_next for the step that has JUST COMMITTED, while
@@ -1777,6 +1780,45 @@ private:
      * room-gate refusals [0], the preempted waits [1] and the overdue loops [2] that asked no eviction for it */
     bool evict_cannot_seat(const SchedReq& s, int64_t target, bool all_lanes) const;
     int64_t guc_n_[3] = {};
+public:
+    /* tp8 loop D109: WHY the room gates refuse -- counted at every fresh prompt the room gate sends back (kAdmitWait after its evict
+     * rounds) [0] and every preempted recompute its wait sends back [1], by the FIRST test that fails in fresh_prefill_can_fit's /
+     * preempted_can_prefill's own order: a FULL group short with the runners' whole rests counted while the request and the runners'
+     * next blocks alone would fit (kWhyRests = D56's reservation), a FULL group short without them (kWhyFull), the request's own
+     * growth refused by a window group's blocks / a state slot / a full group (can_grow), a runner's next token so refused, or none
+     * (the tests passed when read again). Reads only (no block, slot, cache entry or decision changes); on unless
+     * RADIANCE_SCHED_ROOM_WHY=0. At a window / slot refusal a census of that group's holders is kept (at most every 2 s). */
+    enum RoomWhy { kWhyRests = 0, kWhyFull, kWhyOwnWin, kWhyOwnSlot, kWhyOwnFull, kWhyRunWin, kWhyRunSlot, kWhyRunFull, kWhyNone, kWhyN };
+    static constexpr int kWhyGroups = 16;   /* group index past it: counted at the last */
+    struct RoomWhyCensus {
+        int64_t total = -1;        /* the group's slots (stateful) or blocks (paged window); -1 = no census yet */
+        int64_t held = 0;          /* of them held */
+        int64_t by_run = 0;        /* held by the runners every lane holds the pool for (room_runners, all lanes) */
+        int64_t by_queued = 0;     /* held by requests a lane knows that wait (waiting, preempted, held) */
+        int64_t by_closed = 0;     /* held by requests a lane closed whose free is deferred (pending_free / reap_pending, terminal) */
+        int64_t n_run = 0, n_queued = 0, n_closed = 0;
+        int64_t kv_seqs = -1;      /* sequences the KV manager holds (-1: not known) */
+        int64_t at_us = 0;
+    };
+    struct RoomWhyCounts {
+        int64_t n[2][kWhyN] = {};                /* [fresh / preempted][cause] */
+        int64_t g[2][kWhyN][kWhyGroups] = {};    /* the group that refused */
+        /* the FULL-group refusals (kWhyRests + kWhyFull), tokens summed: the request's own need, the runners' rests + next blocks,
+         * the room (available blocks) of the group that refused */
+        double own_tok[2] = {}, rest_tok[2] = {}, room_tok[2] = {};
+        RoomWhyCensus census[kWhyGroups];
+    };
+    RoomWhyCounts room_why_counts() const { return why_; }   /* read at the lanes' note on the step thread, as admit_counts */
+    bool room_why_on() const { return why_on_; }
+    const char* kv_group_name(int g) const;
+private:
+    void room_why_note(const SchedReq& s, int64_t target, bool fresh);
+    int  room_why_group(uint64_t id, int64_t n) const;   /* the first group whose own can_grow test refuses id's growth to n; -1 none */
+    void room_why_census(int g, const std::vector<const SchedReq*>& run);
+    bool why_on_ = true;
+    RoomWhyCounts why_;
+    mutable uint64_t why_hit_id_ = 0;   /* the request preempted_can_prefill last looked up, and its hit (tokens) */
+    mutable int64_t  why_hit_ = 0;
     /* qfn-on-ds Q103 lever GEV (RADIANCE_SCHED_ADMIT_GATE bit 4; FINDINGS F80; tp8 loop D92): the prefix-cache entries the room
      * gate is short for a fresh prompt (fresh_prefill_can_fit's full-group count past the available blocks), 0 when they fit */
     int64_t fresh_prefill_short_entries(const SchedReq& s) const;

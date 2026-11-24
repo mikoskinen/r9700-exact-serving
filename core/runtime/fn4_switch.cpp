@@ -1229,6 +1229,9 @@ void note_lend_engine(int64_t state, int64_t lends, int64_t reclaims, int64_t le
 }
 
 bool dspark_conf_value_ok(int v) {
+    /* lever FAC (DRAFTER round 189, core/sched/draft_conf.h): any cutting value + 10^9 = that policy on the forced
+     * table's logits under RADIANCE_DRAFT_FORCE_AL */
+    if (v >= 1000000000) return v - 1000000000 != 0 && v - 1000000000 != 2 && dspark_conf_value_ok(v - 1000000000);
     return v == 0 || v == 1 || v == 2 || v == 101 || (v >= 5 && v <= 95) || (v >= 105 && v <= 195) ||
            (v >= 300 && v <= 399) ||   /* lever VLV form 2 (DRAFTER round 117) */
            (v >= 2000 && v <= 64399 && v % 1000 >= 300 && v % 1000 <= 399) ||   /* lever VLH: 1000 x N + V (dconf::split_ok) */
@@ -2012,7 +2015,9 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                               "decoded at least N sequences, the reference rule 1 below N under dspark_conf_rows), "
                               "10^7 x N2 + 10^5 x (V2 - 300) + 1000 x N1 + V1 (2 <= N1 < N2 <= 64, V1 / V2 300..399: "
                               "the budget V2 from N2 decoded sequences, V1 from N1, the reference rule 1 below N1) or 2 "
-                              "(observe: count, cut nothing)"
+                              "(observe: count, cut nothing); any of them but 0 / 2 + 1000000000 (lever FAC: under "
+                              "RADIANCE_DRAFT_FORCE_AL that policy reads the forced table's confidences -- a budget "
+                              "spread evenly, the gate keeping what the table's conditionals clear)"
                             : "dspark_alt takes 1 (the shadow tree's branches, measured) or 0 (off)";
             return false;
         }

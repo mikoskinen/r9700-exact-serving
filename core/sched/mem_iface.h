@@ -95,6 +95,15 @@ struct IKVManager {
         (void)seq; (void)n_tokens; (void)groups;
         return true;
     }
+    /* tp8 loop D109 (the room gates' refusals by cause): a stateful group's logical slots (state_copies counted once) and how
+     * many are free; -1 / -1 where the manager cannot say (a paged group, or a manager without the count) */
+    virtual int64_t state_slots(int32_t group, int64_t* free_out) const {
+        (void)group;
+        if (free_out) *free_out = -1;
+        return -1;
+    }
+    /* tp8 loop D109: how many sequences the manager holds (a waiting request with a sequence counts); -1 = not known */
+    virtual int64_t sequences() const { return -1; }
     /* Return state slots no running sequence holds, and any slot neither free nor held.
      * The caller guarantees nothing is running. A slot held by a zeroed or forgotten sequence
      * would otherwise keep an overdue preempted prefill waiting forever (spec §17). Returns
@@ -401,6 +410,8 @@ struct KVBinding final : IKVManager {
     bool can_grow_except(uint64_t s, int64_t n, const std::vector<int32_t>& g) const override {   /* tp8 loop D108 */
         return m->can_grow_except(s, n, g);
     }
+    int64_t state_slots(int32_t g, int64_t* f) const override { return m->state_slots(g, f); }   /* tp8 loop D109 */
+    int64_t sequences() const override { return m->sequences(); }   /* tp8 loop D109 */
     int  release_idle_states() override                 { return m->release_idle_states(); }
     const std::vector<int32_t>& block_table(uint64_t s, int32_t g) const override {
         return m->block_table(s, g);

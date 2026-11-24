@@ -20674,3 +20674,176 @@ TEST(p94_srb_seat_valve_keeps_the_running_prefill_going_beside_an_unseatable_age
             (long long)a40.c[Scheduler::kSrbOut], a40v.first.at(a40v.l), a40v.first.at(a40v.w), (long long)a40v.c[Scheduler::kSrbSeat],
             (long long)a40v.c[Scheduler::kSrbRefused], (long long)a40v.c[Scheduler::kSrbOut]);
 }
+
+/* tp8 loop D109: the room gates' refusals counted by cause (reads only). Each arm runs twice, with the count (unset) and without
+ * (RADIANCE_SCHED_ROOM_WHY=0): the plans, the request states and the evict calls are equal -- the count changes no decision -- and
+ * the cause / group / census name what refused:
+ *   slot   two decoders hold both slots of the state groups, a 320-token B waits for one (GUC's bed): own slot, group 'gdn' (the first
+ *          stateful group), census 2 of 2 held by the 2 runners, 0 by queued requests;
+ *   full   a 9,500-token B beside two decoders in a 600-block pool: 594 + 2 next blocks > 590 available = a full group short alone;
+ *   rests  A (4,000 tokens, max_tok 512) prefills; B (5,700) arrives after A's first chunk: 357 + A's rest 218 + 1 > 568, while
+ *          357 + 1 alone fits = the runners' whole rests (D56's reservation), group 'attn', means own 5,712 / rests 3,504 tokens;
+ *   window a full-attention trunk with a 64-token sliding window over a 9-block pool: two decoders hold 8, B's own growth wants 4 of
+ *          the 1 free = own window, group 'swa', census 8 of 9 held by the 2 runners;
+ *   wait   GUC's preempted bed: B preempted for blocks, C takes the last slot -> B's recompute is sent back by its wait for a SLOT
+ *          (preempted own slot). */
+namespace {
+struct D109Out {
+    std::vector<int64_t> rows;
+    std::vector<int> states;
+    int64_t evict_calls = 0, lookups = 0;
+    Scheduler::RoomWhyCounts w;
+};
+}  // namespace
+
+TEST(d109_room_refusals_are_counted_by_cause_and_change_no_decision) {
+    struct Env { ~Env() { unsetenv("RADIANCE_SCHED_ROOM_WHY"); unsetenv("RADIANCE_SCHED_ADMIT_GATE"); } } env;
+    auto finish = [](Fixture& f, std::initializer_list<uint64_t> ids, int steps, D109Out* o) {
+        for (int k = 0; k < steps; ++k) {
+            if (!f.sch.step()) break;
+            o->rows.push_back((int64_t)f.sch.plan().e.size());
+            f.commit_plain();
+            for (uint64_t id : ids) { const Request* r = f.sch.find(id); o->states.push_back(r ? (int)r->state : -1); }
+        }
+        o->evict_calls = f.pc.evict_calls;
+        o->lookups = (int64_t)f.pc.lookups;   /* the count asks the cache nothing (a lookup touches the LRU and counts stats) */
+        o->w = f.sch.room_why_counts();
+    };
+    auto slot = [&](D109Out* o) {
+        Fixture f;
+        f.build(/*blocks=*/600, /*states=*/2, /*max_tok=*/512, /*max_ctx=*/32768);
+        f.prog.meta.n_ctx_train = 32768;
+        f.cfg.max_seqs = 8;
+        f.cfg.prefill_room_gate = true;
+        CHECK_OK(f.start());
+        const uint64_t a1 = f.submit(64, 4, 5), a2 = f.submit(64, 200, 5);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        const uint64_t b = f.submit(320, 8);
+        finish(f, { a1, a2, b }, 8, o);
+    };
+    auto full = [&](D109Out* o) {
+        Fixture f;
+        f.build(600, 8, 512, 32768);
+        f.prog.meta.n_ctx_train = 32768;
+        f.cfg.max_seqs = 8;
+        f.cfg.prefill_room_gate = true;
+        CHECK_OK(f.start());
+        const uint64_t a1 = f.submit(64, 40, 5), a2 = f.submit(64, 40, 5);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        const uint64_t b = f.submit(9500, 8);
+        finish(f, { a1, a2, b }, 4, o);
+    };
+    auto rests = [&](D109Out* o) {
+        Fixture f;
+        f.build(600, 8, 512, 32768);
+        f.prog.meta.n_ctx_train = 32768;
+        f.cfg.max_seqs = 8;
+        f.cfg.prefill_room_gate = true;
+        CHECK_OK(f.start());
+        const uint64_t a = f.submit(4000, 8, 5);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        const uint64_t b = f.submit(5700, 8);
+        finish(f, { a, b }, 4, o);
+    };
+    auto window = [&](D109Out* o) {
+        Fixture f;
+        f.build(600, 8, 512, 32768, /*windowed=*/true, /*linear=*/false);
+        f.prog.meta.n_ctx_train = 32768;
+        f.kv.resize_group(1, 9);                    /* 'swa': 9 blocks of 16 = two 64-token windows (4 each) + 1 */
+        f.pc.groups = { 0 };                        /* the cache holds 'attn' only (a window is not prefix-cached) */
+        f.cfg.max_seqs = 8;
+        f.cfg.prefill_room_gate = true;
+        CHECK_OK(f.start());
+        const uint64_t a1 = f.submit(64, 40, 5), a2 = f.submit(64, 40, 5);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        const uint64_t b = f.submit(320, 8);
+        finish(f, { a1, a2, b }, 4, o);
+    };
+    auto wait = [&](D109Out* o) {
+        Fixture f;
+        f.build(/*blocks=*/26, /*states=*/2);
+        f.cfg.preempt_wait_ms = 0;
+        f.cfg.max_seqs = 3;
+        CHECK_OK(f.start());
+        const uint64_t b = f.submit(287, 64, 0);
+        const uint64_t a = f.submit(128, 6, 5);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
+        f.commit_plain();
+        const uint64_t c = f.submit(32, 40, 5);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        f.pc.evict_frees = true;
+        f.pc.evict_grant = 1 << 20;
+        f.pc.seed(160);                              /* GUC's bed: 10 blocks only the cache holds */
+        finish(f, { a, b, c }, 12, o);
+    };
+    /* the AgentX starts' gate 13 (AGR 1 + GEV 4 + GPB 8); the full / rests arms at 12: AGR's early count (bit 1) refuses a prompt
+     * no eviction could seat BEFORE its restore -- counted there already (agr_n_[0], the D88 line's 'refused before a restore') */
+    struct Arm { const char* name; const char* gate; std::function<void(D109Out*)> fn; };
+    const Arm arms[] = { { "slot", "13", slot }, { "full", "12", full }, { "rests", "12", rests }, { "window", "13", window },
+                         { "wait", "13", wait } };
+    std::map<std::string, D109Out> on, off;
+    for (const Arm& a : arms) {
+        setenv("RADIANCE_SCHED_ADMIT_GATE", a.gate, 1);
+        unsetenv("RADIANCE_SCHED_ROOM_WHY");
+        a.fn(&on[a.name]);
+        setenv("RADIANCE_SCHED_ROOM_WHY", "0", 1);
+        a.fn(&off[a.name]);
+        /* no decision changes: the same plans, states and evict calls with and without the count */
+        CHECK(on[a.name].rows == off[a.name].rows);
+        CHECK(on[a.name].states == off[a.name].states);
+        CHECK_EQ(on[a.name].evict_calls, off[a.name].evict_calls);
+        CHECK_EQ(on[a.name].lookups, off[a.name].lookups);
+        int64_t n_off = 0;
+        for (int k = 0; k < 2; ++k) for (int w = 0; w < Scheduler::kWhyN; ++w) n_off += off[a.name].w.n[k][w];
+        CHECK_EQ(n_off, (int64_t)0);                 /* =0: nothing counted */
+    }
+    const Scheduler::RoomWhyCounts& s = on["slot"].w;
+    CHECK(s.n[0][Scheduler::kWhyOwnSlot] >= 1);
+    CHECK_EQ(s.n[0][Scheduler::kWhyOwnSlot], s.g[0][Scheduler::kWhyOwnSlot][1]);   /* group 1 = 'gdn' */
+    CHECK_EQ(s.n[0][Scheduler::kWhyRests] + s.n[0][Scheduler::kWhyFull] + s.n[0][Scheduler::kWhyOwnWin], (int64_t)0);
+    CHECK_EQ(s.census[1].total, (int64_t)2);
+    CHECK_EQ(s.census[1].held, (int64_t)2);
+    CHECK_EQ(s.census[1].by_run, (int64_t)2);
+    CHECK_EQ(s.census[1].by_queued, (int64_t)0);
+    CHECK_EQ(s.census[1].by_closed, (int64_t)0);
+    CHECK(s.census[1].kv_seqs >= 3);                  /* A1, A2 and the waiting B (admit_one adds its sequence first) */
+    const Scheduler::RoomWhyCounts& fu = on["full"].w;
+    CHECK(fu.n[0][Scheduler::kWhyFull] >= 1);
+    CHECK_EQ(fu.n[0][Scheduler::kWhyRests], (int64_t)0);
+    CHECK_EQ(fu.g[0][Scheduler::kWhyFull][0], fu.n[0][Scheduler::kWhyFull]);       /* group 0 = 'attn' */
+    const Scheduler::RoomWhyCounts& re = on["rests"].w;
+    CHECK(re.n[0][Scheduler::kWhyRests] >= 1);
+    CHECK_EQ(re.n[0][Scheduler::kWhyFull], (int64_t)0);
+    CHECK_EQ(re.g[0][Scheduler::kWhyRests][0], re.n[0][Scheduler::kWhyRests]);
+    const Scheduler::RoomWhyCounts& wi = on["window"].w;
+    CHECK(wi.n[0][Scheduler::kWhyOwnWin] >= 1);
+    CHECK_EQ(wi.g[0][Scheduler::kWhyOwnWin][1], wi.n[0][Scheduler::kWhyOwnWin]);   /* group 1 = 'swa' */
+    CHECK_EQ(wi.census[1].total, (int64_t)9);
+    CHECK_EQ(wi.census[1].by_run, (int64_t)8);
+    const Scheduler::RoomWhyCounts& wa = on["wait"].w;
+    int64_t nwa = 0;
+    for (int w = 0; w < Scheduler::kWhyN; ++w) nwa += wa.n[1][w];
+    CHECK(nwa >= 1);                                 /* B's recompute sent back by its wait, counted */
+    CHECK_EQ(wa.n[0][Scheduler::kWhyOwnSlot] + wa.n[0][Scheduler::kWhyFull], (int64_t)0);   /* nothing fresh was refused */
+    {
+        const int64_t nre = re.n[0][Scheduler::kWhyRests];
+        fprintf(stderr, "    slot: own slot %lld (census gdn %lld of %lld held, %lld by %lld runners, %lld queued, KV sequences %lld); full: short "
+                        "alone %lld; rests: beside the rests %lld (means own %.0f / rests %.0f / room %.0f tokens); window: own window %lld "
+                        "(census swa %lld of %lld, %lld by runners); wait: preempted own slot %lld, runner slot %lld, full %lld\n",
+                (long long)s.n[0][Scheduler::kWhyOwnSlot], (long long)s.census[1].held, (long long)s.census[1].total,
+                (long long)s.census[1].by_run, (long long)s.census[1].n_run, (long long)s.census[1].by_queued,
+                (long long)s.census[1].kv_seqs, (long long)fu.n[0][Scheduler::kWhyFull], (long long)nre,
+                nre ? re.own_tok[0] / nre : 0.0, nre ? re.rest_tok[0] / nre : 0.0, nre ? re.room_tok[0] / nre : 0.0,
+                (long long)wi.n[0][Scheduler::kWhyOwnWin], (long long)wi.census[1].held, (long long)wi.census[1].total,
+                (long long)wi.census[1].by_run, (long long)wa.n[1][Scheduler::kWhyOwnSlot], (long long)wa.n[1][Scheduler::kWhyRunSlot],
+                (long long)(wa.n[1][Scheduler::kWhyFull] + wa.n[1][Scheduler::kWhyRests]));
+    }
+}
