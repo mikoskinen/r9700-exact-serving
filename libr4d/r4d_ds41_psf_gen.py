@@ -27,7 +27,7 @@ nse = find(w, lambda s: s.startswith("}  // namespace"), ns + 1, "namespace end"
 lt = find(w, lambda s: s.startswith("int gg_launch_wk_t("), ns, "gg_launch_wk_t")
 assert lt < nse
 cut = lt
-while not w[cut].startswith("template <int T>"): cut -= 1   # the launcher's template line (its comment sits between)
+while not w[cut].startswith(("template <int T>", "template <int T, int CI = 0>")): cut -= 1   # the launcher's template line (its comment sits between; lever CIF round 196: + CI)
 body = w[ns + 1:cut]
 txt = "\n".join(body)
 def kernel_to_body(txt, name, newname):
