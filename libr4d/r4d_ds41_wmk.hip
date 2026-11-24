@@ -757,17 +757,24 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) { R4D_IKA_ENTRY
     const uint16_t* xsrc[NX];
     int xdo[NX], xgo[NX];
     int xhf[HS && NX % 2 != 0 ? NX : 1];   /* HSS, odd NX: chunk i's half (wave-uniform) */
+    if constexpr (HS) {
+#pragma unroll
+        for (int i = 0; i < NX; ++i) {   /* lever HSS: flat chunk f = 256 i + tid; half f / (128 NX), row (f mod 128 NX) / 8, values 64 half + 8 (f mod 8) */
+            const int f = 256 * i + tid, hf = f / (128 * NX), g = f - hf * (128 * NX), R = g >> 3;
+            const int run = R / BMr, row = R - run * BMr, kc = 64 * hf + (g & 7) * 8;
+            if constexpr (NX % 2 != 0) xhf[i] = hf;
+            xsrc[i] = A.x[mi] + (long long)min(r0 + row, r1 - 1) * A.x_ld[mi] + kc + (long long)run * SW * kWmS;
+            xdo[i] = (run * BMr + row) * kWmXP + kc;
+            xgo[i] = (kc / (W::XG > 0 ? W::XG : 1)) * BM + run * BMr + row;
+        }
+    } else {   /* the stock map, its source unchanged */
 #pragma unroll
     for (int i = 0; i < NX; ++i) {
-        int run = i / NM, row = (i % NM) * 16 + (tid >> 4), kc = (tid & 15) * 8;
-        if constexpr (HS) {   /* lever HSS: flat chunk f = 256 i + tid; half f / (128 NX), row (f mod 128 NX) / 8, values 64 half + 8 (f mod 8) */
-            const int f = 256 * i + tid, hf = f / (128 * NX), g = f - hf * (128 * NX), R = g >> 3;
-            run = R / BMr; row = R - run * BMr; kc = 64 * hf + (g & 7) * 8;
-            if constexpr (NX % 2 != 0) xhf[i] = hf;
-        }
+        const int run = i / NM, row = (i % NM) * 16 + (tid >> 4), kc = (tid & 15) * 8;
         xsrc[i] = A.x[mi] + (long long)min(r0 + row, r1 - 1) * A.x_ld[mi] + kc + (long long)run * SW * kWmS;
         xdo[i] = (run * BMr + row) * kWmXP + kc;
-        xgo[i] = (kc / (W::XG > 0 ? W::XG : 1)) * BM + run * BMr + row;
+        xgo[i] = ((tid & 15) * 8 / (W::XG > 0 ? W::XG : 1)) * BM + run * BMr + row;
+    }
     }
     /* lever HSS: chunk i stages into half hf (even NX: i < NX / 2 is half 0, at compile time) */
     auto inhalf = [&](int i, int hf) -> bool {
