@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <deque>
@@ -1526,6 +1527,30 @@ inline void batch_split(const RadBatch* b, int64_t* n_seq_dec, int64_t* n_tok_de
         case RAD_PHASE_DECODE:  *n_seq_dec = b->n_seq;       *n_tok_dec = b->n_tok;       break;
         default:                *n_seq_dec = b->n_seq_decode; *n_tok_dec = b->n_tok_decode; break;
     }
+}
+
+/* IDEAS track lever IRS ("role split"; ~/gpu/ds41/tp8/audit-1118/HYPERFLARE-IDEAS.md row 1, ~/gpu/ds41/tp8/ideas/STATE.md
+ * item 1): in a trunk MIXED pass the ops that MIX rows in one launch and are issued over every row today -- the routed MoE
+ * (router GEMM + experts grouped by expert + gather; bit 1), the delta net's a|b projection (gemm_nt; bit 2), the PLE's key /
+ * value projections (gemm_nt; bit 4) -- run as two launches, the decode rows [0, DT) and the prefill rows [DT, T), so a
+ * decode row (a rider) meets each of them in a launch of the decode rows alone, as in its decode-only step, and its bytes no
+ * longer rest on the kernel keeping every row's arithmetic independent of the launch height (libr4d: narrow tiles are
+ * M-invariant to 64 rows, the tiled forms above differ in rare elements -- rad_fp8.h BiCuts; an expert's M in a MIXED pass
+ * counts the prefill rows routed to it). Every other op of the pass is already split by role (bi_seg's linears, hc_bi's
+ * reads, the delta net's recurrent vs chunked path, the PLE's two halves, att_bi / lever RIDE's attention) or is per row.
+ * fn4 role_split / RADIANCE_FN4_ROLE_SPLIT = bit mask 0..7; 0 / unset = one launch over every row, today's program. */
+inline std::atomic<int>& fn4_role_split_flag() {
+    static std::atomic<int> f{[] { const char* e = std::getenv("RADIANCE_FN4_ROLE_SPLIT");
+                                   const int v = e && *e ? std::atoi(e) : 0; return v < 0 || v > 7 ? 0 : v; }()};
+    return f;
+}
+/* lever IRS: the decode rows DT of a trunk MIXED pass (0 < DT < T) where role_split's `bit` is on; 0 = one launch (today) */
+inline int64_t role_split_dt(const RadBatch* b, int bit) {
+    if (!b || (fn4_role_split_flag().load(std::memory_order_relaxed) & bit) == 0) return 0;
+    if (b->draft_pass != 0 || b->phase != RAD_PHASE_MIXED) return 0;
+    int64_t d = 0, dt = 0;
+    batch_split(b, &d, &dt);
+    return dt > 0 && dt < b->n_tok ? dt : 0;
 }
 
 /* The step batch's entry for one declared KV group (built once per step by the core, spec §8). */

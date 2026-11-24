@@ -501,18 +501,30 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     }
 
     if (!ext_in) nq_h.step(c, T);
+    /* IDEAS lever IRS bit 2 (rad_arch.h role_split_dt): in a MIXED pass the a|b projection over the decode rows, then the
+     * prefill rows; 0 = one launch over every row (today) */
+    const int64_t irs = role_split_dt(batch, 2);
+    auto issue_ab = [&] {
+        if (irs > 0) {
+            RAD_ISSUE_N(c, op_ab, irs, brow_slice(w.h.x, 0, irs, g.n_embd), RAD_W(w_ab), brow_slice(w.ab, 0, irs, 2 * H));
+            RAD_ISSUE_N(c, op_ab, T - irs, brow_slice(w.h.x, irs, T - irs, g.n_embd), RAD_W(w_ab),
+                        brow_slice(w.ab, irs, T - irs, 2 * H));
+            return;
+        }
+        RAD_ISSUE_N(c, op_ab, T, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
+    };
     /* At decode and verify sizes the a|b projection is nearly all launch cost and reads only the
      * norm's output, as the in-projection does, so it runs beside it on lane 1 and is joined before
      * the convolution reads `ab`. A prefill chunk keeps one lane, where the two would share
      * bandwidth. */
     if (ab_lane && T <= 64 && rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK) {
-        RAD_ISSUE_N(c, op_ab, T, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
+        issue_ab();
         rad_lane(c, 0);
         in.step(c, w.h, w.in.x, T);
         rad_lane_join(c, 1, 0);
     } else {
         in.step(c, w.h, w.in.x, T);
-        RAD_ISSUE_N(c, op_ab, T, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
+        issue_ab();
     }
 
     /* Each path runs over its own run of sequences. The step is sorted decode-first: decode rows

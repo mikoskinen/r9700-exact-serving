@@ -1122,6 +1122,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kMoeSdf,        /* Qwen loop round 64: the Qwen plugins, lever SDF (the shared down ahead of the routed down) */
               kPcWalk,        /* Qwen loop round 65: core/mem, lever PCW (the prefix cache finds a chain entry once a call) */
               kPfHide,        /* Qwen loop round 69: the Qwen plugin (qwen4exp_fp8), lever PFH (the hc_sp 2 MoE tail's two waits moved) */
+              kRoleSplit,     /* IDEAS track lever IRS (ideas/STATE.md item 1): the plugins, a MIXED pass's row-mixing ops per role */
               kSwitches };
 static constexpr int kQwenFirst = kNoRoute;
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
