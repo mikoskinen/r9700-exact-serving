@@ -68,16 +68,16 @@ namespace arch {
  * of 7), so without the pin a row's bytes move with its sequence's depth. At a depth-3 start every full-depth row keeps
  * today's bytes; rows below depth 3 (a cut window) and above it take the depth-3 law (a new reference there). Dense rows
  * keep 5's launches (their law gives one-tile segments at any depth up to 4 at gqa 6). The enabler of a depth rule. */
-/* 7 (24.11.2026, Qwen loop round 63, lever DSP; FINDINGS TEST notes 13:27 / 14:20, DEV answer 14:18: the KOW cell's A beside
+/* 7 (24.11.2026, Qwen loop round 63, lever DSP; FINDINGS TEST notes 13:27 / 14:20, DEV note 14:26: the KOW cell's A beside
  * load differs from A alone at token 105 on the all-VRAM hero form; its BITRACE: L03.att, position 1,024, the same block):
  * as 6, and every DECODE sequence of an ordinary pass takes the SPARSE path through the pinned law at every context -- alone
- * (a dense one-sequence step too), beside load, in a dense step and in a staged MIXED pass whose reach is dense. Up to 6 a
- * dense decode row runs the plain attn_paged alone but att_bi 3's attn_paged_pin beside a sparse sequence, and the two differ
- * for a row past 1,024 keys (a 5-row block from ctx 1,020..1,024: positions 1,024..1,028); the path is also the BLOCK's
- * (sparse iff q == 1 or bound(c) + q > qsa_exact_to), so such a position could take either path by where its block starts.
- * Under 7 a decode row's launch has one form whatever runs beside it or wherever its block starts. Prefill sequences keep
- * 4's alone choice; draft passes are unchanged (they keep the step's path). Changes the bytes of decode rows the dense
- * path served (alone too). */
+ * (a dense one-sequence step too), beside load, in a dense step and in a staged MIXED pass whose reach is dense. Up to 6 the
+ * HOST picks the path from the step's planned context: a step issued ahead plans ctx_len = n_computed + the previous step's
+ * rows (scheduler.cpp, the furthest it can reach) while the card runs the real one, so a 5-row block run from 1,023 was sparse
+ * alone (planned at 1,025) and dense beside load (planned at commit, 1,023); dense and sparse differ past 1,024 keys. The path
+ * is also the BLOCK's (sparse iff q == 1 or bound(c) + q > qsa_exact_to). Under 7 no host-side context picks a decode row's
+ * launch. Prefill sequences keep 4's alone choice; draft passes are unchanged (they keep the step's path). Changes the bytes
+ * of decode rows the dense path served (alone too). */
 inline std::atomic<int>& fn4_attbi_flag() {
     static std::atomic<int> f{[] { const char* e = std::getenv("RADIANCE_FN4_ATT_BI");
                                    const int v = e && *e ? std::atoi(e) : 0;
