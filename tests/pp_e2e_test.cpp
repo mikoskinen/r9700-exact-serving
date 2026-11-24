@@ -17457,7 +17457,7 @@ static void p97e_bed(int variant) {
                                  1, 2, 2, 1 },
                             Arm{ "4 lanes BG 2 W(1,3), best set, PRD + D55b, in-flight check + write-back fence", 4, true, false, 1, 0, 0, 1 } };
     long long defer_ctl = -1;
-    long long inf_ctl_freed = -1, inf_ctl_restored = -1;
+    long long inf_ctl_freed = -1, inf_ctl_restored = -1, inf_ctl_wb2 = -1;
     for (const Arm& a : arms) {
         std::vector<std::string> env = cat(cat(base, tcopy), { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) });
         if (a.best) env = cat(env, kBest);
@@ -17565,6 +17565,7 @@ static void p97e_bed(int variant) {
         if (a.inflight == 2) {   /* the control: every reuse of a block once written counts; the tokens / copies stay right */
             inf_ctl_freed = inf_freed;
             inf_ctl_restored = inf_restored;
+            inf_ctl_wb2 = inf_wb2;   /* tp8 loop P97 round 92: the control keeps the pending marks too */
             elines = 0;          /* its E lines are the check's own hits */
             for (const std::string* lg : { &llog, &flog })
                 for (size_t q = 0; (q = lg->find("\nE ", q)) != std::string::npos; ++q)
@@ -17638,7 +17639,9 @@ static void p97e_bed(int variant) {
         fprintf(stderr, "    P97f: %lld preemption(s) and %lld restore chain(s) over the arms; the in-flight check's control (=2): %lld blocks "
                         "freed, %lld restored over blocks a step once wrote (%s)\n", pre_all, restores_all, inf_ctl_freed, inf_ctl_restored,
                 inf_ctl_freed > 0 ? "the check sees reuse" : "the check sees NOTHING (a weak check)");
+        fprintf(stderr, "    P97f: the control's W2 (blocks a step wrote after a write-back of them, marks kept): %lld\n", inf_ctl_wb2);
         CHECK(inf_ctl_freed > 0);
+        CHECK(inf_ctl_wb2 > 0);   /* tp8 loop P97 round 92 */
     }
 }
 TEST(p97e_hkt_with_an_inbound_kv_copy_under_preemption_keeps_the_copies_and_one_process_tokens) { p97e_bed(0); }

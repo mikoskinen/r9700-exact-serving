@@ -2114,7 +2114,8 @@ void Engine::wb_fence_issued(const std::vector<TierJob>& jobs, const std::vector
 }
 
 void Engine::dbg_inf_wb_landed(const std::vector<TierJob>& jobs) {
-    if (dbg_inf_mode_ <= 0 || jobs.empty()) return;
+    /* =2 (the control) keeps the marks too: a later step writing a block once written back counts, so W2 is seen to fire */
+    if (dbg_inf_mode_ <= 0 || dbg_inf_mode_ == 2 || jobs.empty()) return;
     const std::vector<int32_t>& cg = ranks_[0]->prefix.entry_groups();
     std::lock_guard<std::mutex> lk(dbg_inf_mu_);
     if (dbg_inf_wbp_.empty()) return;
@@ -2133,10 +2134,14 @@ void Engine::dbg_inf_wb_landed(const std::vector<TierJob>& jobs) {
 
 /* tp8 loop P97 round 92 (RADIANCE_KV_TIER_WB_DEFER): write-backs not gathered this tick go back to the tier unmoved (a failed copy:
  * its slot freed, the entry queued for a copy again); nothing was issued for them on any rank or sent to the follower. */
-void Engine::dbg_inf_defer_report(std::vector<TierJob>& deferred) {
+void Engine::dbg_inf_defer_report(std::vector<TierJob>& deferred, bool locked) {
     if (deferred.empty()) return;
     ++dbg_inf_defer_ticks_;
     const std::vector<char> no(deferred.size(), 0);
+    if (locked) {   /* round 92 (p97g's first run hung here: flush_copies is called under the scheduler's lock) */
+        ranks_[0]->tierx.report_pass(deferred, no, rad_mono_ns());
+        return;
+    }
     const auto lk = sched_.hold();
     ranks_[0]->tierx.report_pass(deferred, no, rad_mono_ns());
 }

@@ -2816,10 +2816,11 @@ bool Engine::flush_copies() {
         }
         if (!lead.tiers.writeback_waiting()) break;
         lead.tiers.plan_writeback(P.max_copy, &P.copy);
-        {   /* tp8 loop P97 round 92 (RADIANCE_DEBUG_PP_INFLIGHT, debug; RADIANCE_KV_TIER_WB_DEFER: deferred to a later tick) */
+        {   /* tp8 loop P97 round 92 (RADIANCE_DEBUG_PP_INFLIGHT, debug; RADIANCE_KV_TIER_WB_DEFER: deferred to a later tick) -- here
+             * under the scheduler's lock (the prefix cache's flush_fn) */
             std::vector<TierJob> later;
             dbg_inf_writeback_check(P.copy, dbg_inf_defer_ > 0 ? &later : nullptr);
-            if (!later.empty()) dbg_inf_defer_report(later);
+            if (!later.empty()) dbg_inf_defer_report(later, /*locked=*/true);
         }
         if (P.copy.empty()) break;
         P.copy_st.assign(ranks_.size(), 0);

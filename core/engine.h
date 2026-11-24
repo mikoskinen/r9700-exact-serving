@@ -552,7 +552,8 @@ private:
     int     dbg_inf_defer_ = 0;            /* RADIANCE_KV_TIER_WB_DEFER (0 off, 1 on, 2 the host control) */
     int64_t dbg_inf_deferred_ = 0, dbg_inf_defer_ticks_ = 0;
     std::unordered_set<uint64_t> dbg_inf_ctl_;   /* =2: the entries deferred once */
-    void dbg_inf_defer_report(std::vector<TierJob>& deferred);
+    /* `locked`: the caller holds the scheduler's lock (flush_copies runs under it, as the prefix cache's flush_fn) */
+    void dbg_inf_defer_report(std::vector<TierJob>& deferred, bool locked = false);
     /* tp8 loop P97 round 92 (debug, with the check on): the blocks of the write-back batch issued and not yet landed -- a lane step whose
      * write set holds one is counted at its head (W2: a later pass writes what the unfenced leader gather may still read) */
     std::vector<std::vector<uint16_t>> dbg_inf_wbp_;
