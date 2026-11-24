@@ -21,6 +21,9 @@
 #define R4D_GG_WM_PARTFOLD 1
 #include "r4d_ds41_ggml.hip"
 #include "r4d_ika.h"
+#if __has_include("r4d_ika_x.h")
+#include "r4d_ika_x.h"   /* the trees with lever CIK-X: r4d_ds41_elem.hip's copied kernels (mix_finish_kernel) enter with R4D_IKA_ENTRY_X() */
+#endif
 #include "r4d_ds41_wmk.h"
 #include "r4d_ds41_qrt.h"
 #include "r4d_args.h"
