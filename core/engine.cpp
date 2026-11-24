@@ -290,10 +290,8 @@ Engine::~Engine() {
     /* --profile-ops prints its final table here, the last point where the program still holds
      * the op table the rows name. */
     if (cfg_.profile_ops) for (auto& r : ranks_) r->ctx.dump_profile();
-    if (stream_ctl_p_) rad_dev_free(stream_ctl_p_, RAD_MEM_HOST_PINNED);
-    for (float* p : kld_host_) if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
-    if (pooled_host_) rad_dev_free(pooled_host_, RAD_MEM_HOST_PINNED);
-    for (auto& r : ranks_) if (r->score_host) rad_dev_free(r->score_host, RAD_MEM_HOST_PINNED);
+    /* (the step's pinned read-back targets -- KV streaming's counters, the KL / pooled / score rows -- are freed below, after
+     * the drains: Qwen loop round 64, FINDINGS TEST note 15:08) */
     /* The tiering summary, here for the same reason, and only for a dynamic plan. Its per-layer
      * residency histogram shows whether the global ranking starved a layer, which a hit rate
      * cannot. */
@@ -317,6 +315,18 @@ Engine::~Engine() {
         r->ctx.shutdown();
         if (r->bg_ready) r->bg_ctx.shutdown();   /* qfn-on-ds lever BGL stage 2 */
     }
+    /* The pinned host memory a step's own copies land in, freed only now that every compute stream has drained (Qwen loop
+     * round 64, FINDINGS TEST note 15:08): a stop leaves the step issued ahead in flight (step_loop exits at its top with
+     * `ahead` set), and its stream_probe_issue copies (aql_copy_link into stream_ctl_p_) ran after the free that stood above
+     * -- agx34s / agx45s 'GPU memory fault ... inside FREED host-pinned 512 B ... freed 0.1-0.2 s ago', fatal, exit 70, the
+     * kernel log's gfxhub page fault. */
+    if (stream_ctl_p_) rad_dev_free(stream_ctl_p_, RAD_MEM_HOST_PINNED);
+    stream_ctl_p_ = nullptr;
+    for (float* p : kld_host_) if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
+    kld_host_.clear();
+    if (pooled_host_) rad_dev_free(pooled_host_, RAD_MEM_HOST_PINNED);
+    pooled_host_ = nullptr;
+    for (auto& r : ranks_) if (r->score_host) { rad_dev_free(r->score_host, RAD_MEM_HOST_PINNED); r->score_host = nullptr; }
     /* The streamed groups' host mirrors are pinned outside every pool; freed after the contexts,
      * since a pass reads them. Safe after a failed bring-up. */
     for (auto& r : ranks_) r->kv.free_stream(rad_device_allocator());
