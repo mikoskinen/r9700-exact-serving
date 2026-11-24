@@ -383,6 +383,26 @@ public:
     struct WalkCounts { int64_t walks = 0, visited = 0, skips = 0, listed_checked = 0, listed_evicted = 0; };
     WalkCounts walk_counts() const { return fws_n_; }
     std::string walk_summary() const;
+    /* tp8 loop D98 (RADIANCE_PREFIX_EXACT at configure, a bit set; tests: set_exact; unset / 0 = today word for word). The Qwen
+     * line's gap (a) (qfn-on-ds cf24ddef lever EGN) in this cache: an entry a sealed snapshot rests on can be erased (evict_lru /
+     * trim / expiry: the snapshot stays in the store) and indexed again by another publisher whose copy rounds otherwise (another
+     * step shape, decode-written vs prefilled); deepest_ckpt matches the snapshot by its chain key, so a hit would resume its state
+     * over bytes it was not computed from. With any bit set every entry carries the D98 clock value its bytes were indexed at
+     * (born: a new entry, a republish; a host round trip keeps it) and a snapshot the value its owner's publish sealed it at.
+     * Bit 4 = OBSERVE: counts only -- lookups whose snapshot rests on an entry born after its seal (and the tokens a refusal would
+     * cost), and publishes whose own snapshots rest deeper than an entry the cache keeps another publisher's copy of (Qwen F72's
+     * case, not refused here). Bit 1 = EGN: such a snapshot is never handed out (the lookup takes the deepest one that is not),
+     * a whole publish that re-indexes the entries retires the stale ones on its chain, and a reservation at another request's
+     * snapshot makes the saver its owner at the commit (unsealed until its publish). Bit 2 (the Qwen line's KOW) is not on this
+     * line: the pair does not run fn4 preempt_keep. */
+    void set_exact(int bits) { exact_ = bits < 0 ? 0 : bits & 5; }
+    int  exact() const { return exact_; }
+    struct EgnCounts {
+        int64_t stale = 0, stale_tokens_lost = 0, refused = 0, retired = 0, reowned = 0, sealed = 0;
+        int64_t f72_pubs = 0, f72_snaps = 0, rebirths = 0;
+    };
+    EgnCounts egn_counts() const { return egn_n_; }
+    std::string egn_summary() const;
     /* Give up every VRAM copy that costs nothing to drop: host copy landed and no running sequence
      * reading it. Used when the memory has a better use (the expert slab's loan). Entries still
      * shared are retried after a sequence frees blocks. Returns how many entries left VRAM. */
@@ -565,10 +585,16 @@ private:
         /* Last hit or publish, monotonic clock. Every path that moves an entry to the LRU's back
          * stamps it, so the list is in this order and expiry stops at the first entry it keeps. */
         uint64_t used_ns = 0;
+        /* tp8 loop D98: egn_clock_ when these bytes were indexed (a new entry, a republish); a restore keeps it; 0 with the bits off */
+        uint64_t born = 0;
         std::list<BlockHash>::iterator lru;
     };
     struct Ckpt {
         uint64_t  session = 0;
+        /* tp8 loop D98: the request whose step computed this state (the reserving one; take_over re-indexes `session` for retention,
+         * this stays); egn_clock_ at its owner's publish (every entry under it indexed by then; 0 = not sealed, not checked); the
+         * request a re-reservation by another session hands it to at its commit (0 = none) */
+        uint64_t  owner = 0, sealed = 0, next_owner = 0;
         int64_t   pos = 0;
         BlockHash prefix;
         int32_t   slot = -1;
@@ -651,6 +677,27 @@ private:
     uint64_t entry_used(const Entry& e) const {
         return fws_ && e.in_lru && walked_ns_ > e.used_ns ? walked_ns_ : e.used_ns;
     }
+    /* tp8 loop D98 (set_exact): the bits, the clock born / sealed read (its own: clock_'s snapshot order is untouched), the last
+     * value stamped where an indexed entry's bytes could change (an erase, a republish: before it no sealed snapshot can be
+     * stale), the lookup's scratch (running maxima of born over the matched entries) and the counts */
+    int      exact_ = 0;
+    uint64_t egn_clock_ = 0, egn_rebirth_ = 0;
+    mutable std::vector<uint64_t> egn_pm_;
+    mutable EgnCounts egn_n_;
+    void egn_reborn() { if (exact_) { egn_rebirth_ = ++egn_clock_; ++egn_n_.rebirths; } }
+    /* whether snapshot `c` may be handed out over a chain whose first entries' running born maxima are `pm` */
+    bool egn_ok(const Ckpt& c, const std::vector<uint64_t>& pm) const {
+        if (c.sealed == 0 || c.sealed > egn_rebirth_) return true;
+        const int64_t n = c.pos / block_size_;
+        if (n <= 0) return true;
+        if (n > (int64_t)pm.size()) return false;
+        return pm[(size_t)n - 1] <= c.sealed;
+    }
+    /* the same over the chain `hs` from the index (walks the entries under `c`, stops at the first born after its seal) */
+    bool egn_ok_walk(const Ckpt& c, const std::vector<BlockHash>& hs) const;
+    /* deepest_ckpt with the snapshots egn_ok refuses passed over */
+    std::unordered_map<BlockHash, Ckpt, BlockHashHash>::iterator
+    deepest_ok(const std::vector<BlockHash>& hs, int64_t limit, const std::vector<uint64_t>& pm) const;
 
     KVManager*  kv_ = nullptr;
     IdleTiers*  tiers_ = nullptr;

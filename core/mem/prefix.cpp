@@ -184,6 +184,23 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
                      "entry still shared (no block fell to one holder since the last walk that visited them all) checks only the entries "
                      "listed since; the same entries go in the same order as the walk's");
     }
+    {   /* tp8 loop D98: RADIANCE_PREFIX_EXACT -- see set_exact() */
+        const char* e = std::getenv("RADIANCE_PREFIX_EXACT");
+        const int v = e && *e ? std::atoi(e) : 0;
+        set_exact(v);
+        egn_clock_ = egn_rebirth_ = 0;
+        egn_n_ = EgnCounts{};
+        if (v & 2)
+            RAD_WARN("prefix cache: RADIANCE_PREFIX_EXACT=%d: bit 2 (the Qwen line's KOW, fn4 preempt_keep's rejoin) is not on this line; "
+                     "ignored", v);
+        if (exact_)
+            RAD_INFO("prefix cache: RADIANCE_PREFIX_EXACT=%d (tp8 loop D98)%s%s", v,
+                     (exact_ & 1) ? " -- lever EGN: no snapshot is resumed over an entry indexed again since its owner published (erased "
+                                    "under it, re-published with other bytes); a whole publish retires such snapshots on its chain" : "",
+                     (exact_ & 4) ? " -- OBSERVE: lookups whose snapshot rests on an entry indexed again since its owner published, and "
+                                    "publishes whose own snapshots rest on another publisher's kept copy, are counted (the lanes' line "
+                                    "'prefix cache exactness (tp8 loop D98 ...)')" : "");
+    }
     /* set_policy() may override this afterwards. */
     policy_ = make_checkpoint_policy(cfg.checkpoint_policy, checkpoint_interval);
     policy_->set_floor(drafter_floor_);
@@ -459,6 +476,46 @@ PrefixCache::deepest_ckpt(const std::vector<BlockHash>& hs, int64_t limit) const
     return best;
 }
 
+/* tp8 loop D98: deepest_ckpt's choice among the snapshots egn_ok lets through */
+std::unordered_map<BlockHash, PrefixCache::Ckpt, BlockHashHash>::iterator
+PrefixCache::deepest_ok(const std::vector<BlockHash>& hs, int64_t limit, const std::vector<uint64_t>& pm) const {
+    auto best = ck_by_prefix_.end();
+    for (auto it = ck_by_prefix_.begin(); it != ck_by_prefix_.end(); ++it) {
+        const Ckpt& c = it->second;
+        if (!c.valid || c.slot < 0 || c.pos <= 0 || c.pos > limit || c.pos % block_size_ != 0 ||
+            c.pos / block_size_ > (int64_t)hs.size())
+            continue;
+        if (best != ck_by_prefix_.end() && c.pos <= best->second.pos) continue;
+        if (hs[(size_t)(c.pos / block_size_ - 1)] != it->first) continue;
+        if (!egn_ok(c, pm)) continue;
+        best = it;
+    }
+    return best;
+}
+
+bool PrefixCache::egn_ok_walk(const Ckpt& c, const std::vector<BlockHash>& hs) const {
+    if (c.sealed == 0 || c.sealed > egn_rebirth_) return true;
+    const int64_t n = c.pos / block_size_;
+    if (n > (int64_t)hs.size()) return false;
+    for (int64_t b = 0; b < n; ++b) {
+        const auto it = map_.find(hs[(size_t)b]);
+        if (it == map_.end() || it->second.born > c.sealed) return false;
+    }
+    return true;
+}
+
+std::string PrefixCache::egn_summary() const {
+    const EgnCounts& e = egn_n_;
+    return fmt("prefix cache exactness (tp8 loop D98, RADIANCE_PREFIX_EXACT=%d: %s): %lld lookups found their deepest snapshot over an "
+               "entry indexed again since its owner published (%lld tokens of resume a refusal costs; %lld refused); %lld stale "
+               "snapshots retired by a re-indexing publish, %lld re-owned by a re-save, %lld seals; %lld publishes whose own %lld "
+               "snapshots rest deeper than an entry the cache keeps another publisher's copy of (Qwen F72's case: counted, not "
+               "refused); %lld erase / republish stamps (an evict, a trim, an expiry, a release, a reset, a republish)",
+               exact_, (exact_ & 1) ? "EGN refuses" : "observe only", (long long)e.stale, (long long)e.stale_tokens_lost,
+               (long long)e.refused, (long long)e.retired, (long long)e.reowned, (long long)e.sealed, (long long)e.f72_pubs,
+               (long long)e.f72_snaps, (long long)e.rebirths);
+}
+
 void PrefixCache::touch(const BlockHash& h, uint64_t now_ns) const {
     auto it = map_.find(h);
     if (it == map_.end() || !it->second.in_lru) return;
@@ -478,6 +535,10 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
     const int64_t n_full = (int64_t)tokens.size() / block_size_;
     std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
 
+    /* tp8 loop D98: the running maxima of the matched entries' born values (egn_ok) */
+    const bool egn = exact_ != 0 && has_linear_;
+    std::vector<uint64_t>& pm = egn_pm_;
+    pm.clear();
     int64_t matched = 0;
     bool departed = false;              /* the prompt goes on where nothing is cached */
     for (; matched < n_full; ++matched) {
@@ -488,6 +549,7 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
          * the caller may promote and look up again (restorable_from). */
         if (!it->second.in_lru) break;
         if (!same_tokens(it->second, tokens.data() + matched * block_size_)) break;
+        if (egn) pm.push_back(std::max(pm.empty() ? (uint64_t)0 : pm.back(), it->second.born));
     }
 
     if (departed && matched > 0 && map_.find(hs[(size_t)matched - 1])->second.n_children >= 2)
@@ -498,7 +560,9 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
     /* Back a full hit off by one entry so one token remains to compute a logit from. */
     if (matched * block_size_ >= (int64_t)tokens.size() && matched > 0) --matched;
 
-    auto deepest = [&](int64_t limit) { return deepest_ckpt(hs, limit); };
+    /* tp8 loop D98: under EGN (bit 1) a snapshot over an entry indexed again since its owner published is passed over */
+    const bool refuse = egn && (exact_ & 1);
+    auto deepest = [&](int64_t limit) { return refuse ? deepest_ok(hs, limit, pm) : deepest_ckpt(hs, limit); };
     /* Tokens a hit of `m` blocks lets a sequence skip: all of them, or with recurrent state only
      * up to the deepest checkpoint (Scheduler::admit_one resumes there). */
     auto reusable = [&](int64_t m) -> int64_t {
@@ -544,7 +608,24 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
         if (pmr_go) pmr_account(hs, n_full, m0, hit, session, (int64_t)tokens.size());
         return hit;
     }
-    const auto best = deepest(hit.n_attn_tokens);
+    auto best = deepest(hit.n_attn_tokens);
+    if (egn) {   /* tp8 loop D98: today's choice, and whether its state rests on the bytes the cache holds now */
+        const auto raw = refuse ? deepest_ckpt(hs, hit.n_attn_tokens) : best;
+        if (raw != ck_by_prefix_.end() && !egn_ok(raw->second, pm)) {
+            const auto ok = refuse ? best : deepest_ok(hs, hit.n_attn_tokens, pm);
+            ++egn_n_.stale;
+            egn_n_.stale_tokens_lost += raw->second.pos - (ok == ck_by_prefix_.end() ? 0 : ok->second.pos);
+            if (refuse) ++egn_n_.refused;
+            if (egn_n_.stale <= 8 || (egn_n_.stale & (egn_n_.stale - 1)) == 0)
+                RAD_INFO("prefix cache: request %llu: the snapshot at %lld (request %llu's, sealed %llu) rests on an entry indexed again "
+                         "since (born %llu): %s (tp8 loop D98; %lld so far)", (unsigned long long)session, (long long)raw->second.pos,
+                         (unsigned long long)raw->second.owner, (unsigned long long)raw->second.sealed,
+                         (unsigned long long)((size_t)(raw->second.pos / block_size_) <= pm.size() && raw->second.pos >= block_size_
+                                                  ? pm[(size_t)(raw->second.pos / block_size_) - 1] : 0),
+                         refuse ? (ok == ck_by_prefix_.end() ? "refused, no snapshot below it" : "refused, resumes deeper down")
+                                : "handed out (observe)", (long long)egn_n_.stale);
+        }
+    }
     if (best == ck_by_prefix_.end()) {
         ++stats_.ckpt_misses;
         if (pmr_go) pmr_account(hs, n_full, m0, hit, session, (int64_t)tokens.size());
@@ -652,8 +733,21 @@ int PrefixCache::insert_impl(uint64_t session,
     /* Entries the deepest committed snapshot on this chain rests on: this request's own (its
      * checkpoints commit mid-request, before this publish) or the one it resumed from. */
     int64_t under = 0;
+    /* tp8 loop D98: under EGN not a snapshot of another request resting on an entry indexed again since its owner published (it
+     * rests on nothing here); a live request's own snapshots rest on blocks it holds, so they are not walked */
+    const bool egn = exact_ != 0 && has_linear_, refuse = egn && (exact_ & 1);
+    int64_t f72_b = n_full;   /* tp8 loop D98 observe: the first entry below `under` the cache keeps another publisher's copy of */
     if (has_linear_) {
-        const auto d = deepest_ckpt(hs, n_full * block_size_);
+        auto d = deepest_ckpt(hs, n_full * block_size_);
+        if (refuse && d != ck_by_prefix_.end() && d->second.owner != session && !egn_ok_walk(d->second, hs)) {
+            std::vector<uint64_t> pmw;
+            pmw.reserve((size_t)n_full);
+            for (int64_t b = 0; b < n_full; ++b) {
+                const auto it = map_.find(hs[(size_t)b]);
+                pmw.push_back(std::max(pmw.empty() ? (uint64_t)0 : pmw.back(), it == map_.end() ? UINT64_MAX : it->second.born));
+            }
+            d = deepest_ok(hs, n_full * block_size_, pmw);
+        }
         if (d != ck_by_prefix_.end()) under = d->second.pos / block_size_;
     }
     int64_t taken = 0;
@@ -675,6 +769,8 @@ int PrefixCache::insert_impl(uint64_t session,
         if (it != map_.end() && (it->second.in_lru || has_linear_)) {
             if (b < under && !it->second.pinned && republish(h, it->second, blocks, b, now))
                 ++taken;
+            else if (egn && b < under && b < f72_b && it->second.in_lru && !holds_own(it->second, blocks, b))
+                f72_b = b;   /* tp8 loop D98: this request's snapshots deeper were computed from its own copy */
             return RAD_OK;                                                 /* touched below */
         }
         if (it != map_.end()) {
@@ -687,6 +783,7 @@ int PrefixCache::insert_impl(uint64_t session,
             if (!retain_entry(blocks, b, &mine)) return RAD_E_STATE;
             Entry& e = it->second;
             e.blocks = std::move(mine);
+            if (exact_) { egn_reborn(); e.born = egn_rebirth_; }   /* tp8 loop D98: other bytes */
             e.used_ns = now;
             lru_.push_back(h);
             e.lru = std::prev(lru_.end());
@@ -700,6 +797,7 @@ int PrefixCache::insert_impl(uint64_t session,
         if (!retain_entry(blocks, b, &e.blocks)) return RAD_E_STATE;
         e.tokens.assign(tokens.begin() + b * block_size_,
                         tokens.begin() + (b + 1) * block_size_);
+        if (exact_) e.born = ++egn_clock_;   /* tp8 loop D98 */
         e.used_ns = now;
         lru_.push_back(h);
         e.lru = std::prev(lru_.end());
@@ -749,6 +847,55 @@ int PrefixCache::insert_impl(uint64_t session,
                  "publisher's bytes, this request's, which its snapshots rest on; no snapshot "
                  "rested on the copy they replace", (unsigned long long)session, (long long)taken,
                  (long long)(taken * block_size_));
+    }
+    /* tp8 loop D98: this request's snapshots on the chain are sealed now (every entry under them is indexed by here); its own
+     * snapshots deeper than an entry the cache keeps another publisher's copy of are counted (Qwen F72's case); under EGN a whole
+     * publish retires the snapshots of other requests on its chain that rest on an entry indexed again since THEIR owner's seal
+     * (erased under them, indexed now with this request's bytes): their state saw other bytes */
+    if (egn) {
+        const uint64_t seal = ++egn_clock_;
+        int64_t f72_snaps = 0;
+        std::vector<BlockHash> cand;
+        for (auto& kvp : ck_by_prefix_) {
+            Ckpt& c = kvp.second;
+            const int64_t p = c.pos;
+            if (p <= 0 || p % block_size_ != 0 || p / block_size_ > n_full || hs[(size_t)(p / block_size_ - 1)] != kvp.first)
+                continue;
+            if (c.owner == session) {
+                c.sealed = seal;
+                ++egn_n_.sealed;
+                if (p > f72_b * block_size_) ++f72_snaps;
+                continue;
+            }
+            if (c.next_owner == session) continue;   /* this request's save lands in it (its owner at the commit) */
+            if (refuse && !inc && c.sealed != 0 && c.sealed <= egn_rebirth_) cand.push_back(kvp.first);
+        }
+        if (f72_snaps > 0) { ++egn_n_.f72_pubs; egn_n_.f72_snaps += f72_snaps; }
+        if (!cand.empty()) {
+            std::vector<uint64_t> pmw;
+            pmw.reserve((size_t)n_full);
+            for (int64_t b = 0; b < n_full; ++b) {
+                const auto it = map_.find(hs[(size_t)b]);
+                pmw.push_back(std::max(pmw.empty() ? (uint64_t)0 : pmw.back(), it == map_.end() ? UINT64_MAX : it->second.born));
+            }
+            int64_t gone = 0;
+            for (const BlockHash& k : cand) {
+                auto it = ck_by_prefix_.find(k);
+                if (it == ck_by_prefix_.end() || egn_ok(it->second, pmw)) continue;
+                if (handed(k) || reserved(k)) continue;   /* in use this step: the lookups pass over it; a later publish retires it */
+                const uint64_t sess = it->second.session;
+                retire_ckpt(it);
+                unindex_ckpt(sess, k);
+                ++gone;
+            }
+            if (gone > 0) {
+                egn_n_.retired += gone;
+                RAD_INFO("prefix cache: session %llu: %lld snapshots of other requests on this chain rest on entries indexed again "
+                         "since their owners published (erased under them, this request's bytes now): retired (tp8 loop D98 EGN; %lld so "
+                         "far, %lld lookups refused)", (unsigned long long)session, (long long)gone, (long long)egn_n_.retired,
+                         (long long)egn_n_.refused);
+            }
+        }
     }
 
     /* The tiers learn the chain only here: insert() is the one call that knows a chain was
@@ -885,6 +1032,7 @@ void PrefixCache::drop_offdevice(const BlockHash& key) {
     /* No release_block: the ids name blocks the pool has reassigned (see the declaration). */
     if (it->second.in_lru) lru_.erase(it->second.lru);
     map_.erase(it);
+    egn_reborn();   /* tp8 loop D98 */
     ++gen_;   /* tp8 loop P61: an erase insert_inc's skipped range does not see */
     ++stats_.evictions;
     /* A snapshot under the same key stays: no lookup reaches it past the missing block, and
@@ -951,6 +1099,7 @@ bool PrefixCache::republish(const BlockHash& h, Entry& e,
         e.in_lru = true;
     }
     e.blocks = std::move(mine);
+    if (exact_) { egn_reborn(); e.born = egn_rebirth_; }   /* tp8 loop D98: the publisher's bytes from here */
     e.used_ns = now_ns;
     fws_note(h);   /* tp8 loop D93: listed, or a listed entry's blocks changed */
     /* A host copy of the old bytes is dropped and the new blocks are queued for their own. */
@@ -1011,6 +1160,7 @@ int64_t PrefixCache::evict_lru(int64_t n) {
         }
         ghost_note(h, ev_site_);   /* tp8 loop P82 */
         map_.erase(it);
+        egn_reborn();   /* tp8 loop D98 */
         ++done;
         ++stats_.evictions;
     }
@@ -1059,6 +1209,7 @@ int64_t PrefixCache::trim_sparing(int64_t n_entries,
             if (tiers_) tiers_->forget(h);
             ghost_note(h, ev_site_);   /* tp8 loop P82 */
             map_.erase(m);
+            egn_reborn();   /* tp8 loop D98 */
             ++stats_.evictions;
         }
         ++done;
@@ -1100,6 +1251,7 @@ bool PrefixCache::fws_try(int64_t n, int64_t* out) {
         if (tiers_) tiers_->forget(h);   /* attached with no host room (a pipeline node): bookkeeping, as the walk's */
         ghost_note(h, ev_site_);   /* tp8 loop P82's accounting, as the walks note an eviction (merge of D93 onto P82) */
         map_.erase(it);
+        egn_reborn();   /* tp8 loop D98 */
         ++stats_.evictions;
     }
     fws_fresh_.clear();
@@ -1179,6 +1331,7 @@ void PrefixCache::clear() {
         ++stats_.evictions;
     }
     map_.clear();
+    egn_reborn();   /* tp8 loop D98 */
     lru_.clear();
     drop_wait_.clear();
     fws_valid_ = false; fws_fresh_.clear();   /* tp8 loop D93 */
@@ -1307,6 +1460,9 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
     }
     auto existing = ck_by_prefix_.find(prefix);
     if (existing != ck_by_prefix_.end()) {
+        /* tp8 loop D98: the slot will hold this request's state (computed over its own path): it owns the snapshot from the commit
+         * on, unsealed until its publish */
+        if (exact_) existing->second.next_owner = existing->second.owner != session ? session : 0;
         existing->second.used = ++clock_;
         existing->second.used_ns = rad_mono_ns();
         /* Another session's snapshot, this step's save target: retention run by a later
@@ -1361,6 +1517,7 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
 
     Ckpt c;
     c.session = session; c.pos = pos; c.prefix = prefix; c.slot = slot;
+    c.owner = session;   /* tp8 loop D98 (read only with RADIANCE_PREFIX_EXACT set) */
     c.used = c.made = ++clock_;
     c.used_ns = rad_mono_ns();
     ck_by_prefix_.emplace(prefix, c);
@@ -1380,6 +1537,12 @@ void PrefixCache::commit_checkpoint(const BlockHash& prefix) {
     if (it == ck_by_prefix_.end()) return;
     /* One that lost its slot since the reservation holds nothing to serve. */
     if (it->second.slot < 0) return;
+    if (it->second.next_owner != 0) {   /* tp8 loop D98: another request's state is in the slot now */
+        it->second.owner = it->second.next_owner;
+        it->second.next_owner = 0;
+        it->second.sealed = 0;
+        ++egn_n_.reowned;
+    }
     it->second.valid = true;
     /* Tell the tiers (for the session view) only now that the slot holds this state. */
     if (tiers_) tiers_->note_snapshot(prefix, it->second.slot, it->second.pos);
@@ -1486,6 +1649,7 @@ int64_t PrefixCache::expire(uint64_t now_ns, uint64_t ttl_ns) {
         /* The host copy goes with it: an expired entry is not demoted. */
         if (tiers_) tiers_->forget(h);
         map_.erase(it);
+        egn_reborn();   /* tp8 loop D98 */
         ++n;
     }
 
@@ -1498,6 +1662,7 @@ int64_t PrefixCache::expire(uint64_t now_ns, uint64_t ttl_ns) {
             auto it = map_.find(h);
             if (it == map_.end() || it->second.in_lru) continue;
             map_.erase(it);
+            egn_reborn();   /* tp8 loop D98 */
             ++gen_;   /* tp8 loop P61 */
             ++n;
         }
@@ -1584,6 +1749,7 @@ int PrefixCache::release_session(const std::string& label, uint64_t id, int64_t 
                     out->host_bytes += tiers_->entry_bytes();
                 tiers_->forget(h);
                 map_.erase(it);
+                egn_reborn();   /* tp8 loop D98 */
                 ++gen_;   /* tp8 loop P61 */
                 ++out->entries;
             }

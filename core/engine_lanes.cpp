@@ -1079,6 +1079,9 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
         const Scheduler* l0 = lanes_.n() > 0 ? lanes_.lane(0) : nullptr;
         const std::string ws = l0 ? l0->pc_walk_note() : std::string();   /* under the step lock: the lanes plan meanwhile */
         if (!ws.empty()) RAD_INFO("two-node pipeline: %s", ws.c_str());
+        /* tp8 loop D98 (RADIANCE_PREFIX_EXACT): stale snapshots a lookup found / refused, retired, F72's case counted */
+        const std::string es = l0 ? l0->pc_egn_note() : std::string();
+        if (!es.empty()) RAD_INFO("two-node pipeline: %s", es.c_str());
     }
     {   /* tp8 loop D89 (lever DLH, fn4 draft_dcap_n + 200): each decode lane's head depth under draft_dcap_n's rows -- the cycles,
          * those whose head depth in force cut the window under the deepest stop (D7's choice, not a sequence's stop), those the
