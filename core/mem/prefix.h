@@ -390,9 +390,26 @@ public:
      * and so leaves the list's order as it was -- or walks for real when they reach the asked count. The walk's stamps
      * (used_ns of every entry it found shared) are kept as one time (walked_ns_) that expire() and the snapshot expiry read
      * through entry_used(). Counted whatever the switch: walks / entries they visited / calls answered without one. */
-    void set_walk_skip(bool on) { fws_ = on; fws_valid_ = false; fws_fresh_.clear(); }
+    void set_walk_skip(bool on) { set_walk_skip_mode(on ? 1 : 0); }
     bool walk_skip() const { return fws_; }
-    struct WalkCounts { int64_t walks = 0, visited = 0, skips = 0, listed_checked = 0, listed_evicted = 0; };
+    /* tp8 loop P96 lever FWT (RADIANCE_PC_WALK_SKIP=2 at configure; tests: set_walk_skip_mode(2)): FWS kept with a LIVE host tier
+     * (mode 1 is off wherever the tier is on, fws_on). The record is the same claim -- every listed entry but those listed since is
+     * shared -- and a walk keeps it under the tier unless a trim walk left an unshared entry in place because its host copy was
+     * still in flight (that walk records nothing). A call answered from the record evicts as the calling walk would: trim drops an
+     * entry whose copy has landed to the host tier (a candidate still in flight -> a real walk), evict_lru drops a landed one and
+     * erases the rest; the candidates go in the list's order (Entry::lru_seq), as the walk meets them. Unset / 0 / 1 = today. */
+    void set_walk_skip_mode(int m) {
+        fws_ = m == 1 || m == 2;
+        fwt_ = m == 2;
+        fws_valid_ = false;
+        fws_fresh_.clear();
+    }
+    int walk_skip_mode() const { return fwt_ ? 2 : fws_ ? 1 : 0; }
+    struct WalkCounts {
+        int64_t walks = 0, visited = 0, skips = 0, listed_checked = 0, listed_evicted = 0;
+        int64_t inflight = 0;     /* tp8 loop P96: calls left to a trim walk for a candidate whose host copy was in flight */
+        int64_t tier_drops = 0;   /* tp8 loop P96: of listed_evicted, entries dropped to the host tier (kept in the index) */
+    };
     WalkCounts walk_counts() const { return fws_n_; }
     std::string walk_summary() const;
     /* tp8 loop D98 (RADIANCE_PREFIX_EXACT at configure, a bit set; tests: set_exact; unset / 0 = today word for word). The Qwen
@@ -627,6 +644,9 @@ private:
         uint64_t used_ns = 0;
         /* tp8 loop D98: egn_clock_ when these bytes were indexed (a new entry, a republish); a restore keeps it; 0 with the bits off */
         uint64_t born = 0;
+        /* tp8 loop P96 (lever FWT): lru_clock_ when the entry last went to the LRU's back (a listing, a touch, a walk's splice);
+         * every path that moves an entry moves it there, so the list is in this order (lru_back) */
+        uint64_t lru_seq = 0;
         std::list<BlockHash>::iterator lru;
     };
     struct Ckpt {
@@ -704,6 +724,9 @@ private:
      * leaves it to the walk; fws_record after a walk that visited every entry. entry_used = the entry's used_ns as the
      * walks would have stamped it. */
     bool     fws_ = false, fws_valid_ = false;
+    bool     fwt_ = false;   /* tp8 loop P96 (set_walk_skip_mode 2) */
+    mutable uint64_t lru_clock_ = 0;   /* tp8 loop P96: Entry::lru_seq's clock (touch() is const) */
+    void lru_back(Entry& e) const { e.lru_seq = ++lru_clock_; }
     uint64_t fws_drops_ = 0, walked_ns_ = 0;
     std::vector<BlockHash> fws_fresh_;
     WalkCounts fws_n_;
@@ -714,7 +737,7 @@ private:
         fws_fresh_.push_back(h);
     }
     bool fws_on() const;
-    bool fws_try(int64_t n, int64_t* out);
+    bool fws_try(int64_t n, int64_t* out, bool trim_walk);
     void fws_record(uint64_t now_ns);
     uint64_t entry_used(const Entry& e) const {
         return fws_ && e.in_lru && walked_ns_ > e.used_ns ? walked_ns_ : e.used_ns;
