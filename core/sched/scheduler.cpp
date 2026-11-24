@@ -1228,6 +1228,7 @@ void Scheduler::trim_prefix_cache() {
         const int64_t bs = kvgeom_.g[(size_t)g].block_size;
         if (bs > 0) entry = entry > 0 ? std::lcm(entry, bs) : bs;
     }
+    if (pc_->entry_tokens() > 0) entry = pc_->entry_tokens();   /* tp8 loop D110 (lever PCE): the cache's own entry (= the lcm unset) */
     /* tp8 loop P82 (lever PCK, fn4 pc_keep / 4): the reserve as a share of the pool -- a quarter (0, today), an eighth, a
      * sixteenth, a thirty-second, or none (4: entries go only when an admission or a growth needs the room, pc_evict) */
     static const int kResDiv[5] = { 4, 8, 16, 32, 0 };
@@ -3639,6 +3640,7 @@ int64_t Scheduler::fresh_prefill_short_entries(const SchedReq& s) const {
         const int64_t bs = kvgeom_.g[(size_t)g].block_size;
         if (bs > 0) entry = entry > 0 ? std::lcm(entry, bs) : bs;
     }
+    if (pc_->entry_tokens() > 0) entry = pc_->entry_tokens();   /* tp8 loop D110 (lever PCE): the cache's own entry (= the lcm unset) */
     int64_t short_by = 0;
     for (size_t g = 0; g < kvgeom_.g.size(); ++g) {
         const KVGeom::G& gg = kvgeom_.g[g];

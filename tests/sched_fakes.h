@@ -622,10 +622,11 @@ struct FakePC : IPrefixCache {
         int64_t took = n < evict_grant ? n : evict_grant;
         if (evict_frees) {
             /* An entry is one block in every cached group: give that many back to the pool. */
-            int64_t have = seeded.empty() ? 0 : (int64_t)seeded[0].size();
+            const int64_t per = entry_tok > 16 ? entry_tok / 16 : 1;   /* tp8 loop D110 */
+            int64_t have = seeded.empty() ? 0 : (int64_t)seeded[0].size() / per;
             took = std::min(took, have);
             for (size_t i = 0; i < groups.size() && i < seeded.size(); ++i)
-                for (int64_t k = 0; k < took; ++k) {
+                for (int64_t k = 0; k < took * per; ++k) {
                     kv->release(groups[i], seeded[i].back());
                     seeded[i].pop_back();
                 }
@@ -635,6 +636,11 @@ struct FakePC : IPrefixCache {
         return took;
     }
     bool evict_frees = false;    /* evict() returns the seeded blocks to the pool */
+    /* tp8 loop D110 (lever PCE): the entry the cache reports (0: none, the scheduler takes the groups' lcm); with evict_frees an
+     * entry gives back entry_tok / 16 blocks of every cached group */
+    int64_t entry_tok = 0;
+    int64_t entry_tokens() const override { return entry_tok; }
+    int64_t entry_lcm() const override { return entry_tok > 0 ? 16 : 0; }
     /* tp8 loop D103 (fn4 pc_unrest): the F72 mode the scheduler handed over at a reset, call by call */
     int unrest = 0;
     std::vector<int> unrest_sets;
