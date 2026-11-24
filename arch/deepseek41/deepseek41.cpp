@@ -459,6 +459,7 @@ struct Layer {
     rad_op ar_pcn_a = 0;
     rad_weight ffn_norm = 0;
     rad_op mix_f = 0, col_f = 0, norm_f = 0, post_f = 0;
+    rad_op mix_f_fin = 0;   /* lever MXG (mxg_env): a DSpark stage's mix_f in libr4d's one-launch FIN form; 0 where not declared */
     MoeFP8 moe{};
     /* A DSpark target layer: the hc mean of its input streams (after its Engram) into column slice
      * `tap_col` of the drafter's source rows. */
@@ -2445,9 +2446,13 @@ static int dmr_raw() {   /* the switch's value: level (v & 7) + lever DPR's bit 
         const int dclz = clz && clz[0] == '1' && !clz[1] ? 1048576 : 0;
         if (clz && *clz && !dclz && std::strcmp(clz, "0"))
             fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_CNL=%s is not 0 / 1: lever CNL not declared\n", clz);
+        const char* mgz = std::getenv("RADIANCE_DS41_DSPARK_MXG");   /* lever MXG (round 172): 1 = on at start, 0 = declared, off */
+        const int dmgz = mgz && mgz[0] == '1' && !mgz[1] ? 2097152 : 0;
+        if (mgz && *mgz && !dmgz && std::strcmp(mgz, "0"))
+            fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_MXG=%s is not 0 / 1: lever MXG not declared\n", mgz);
         int unread = -1;
         g_sw_dmr.compare_exchange_strong(unread, (e && e[0] >= '1' && e[0] <= '7' && !e[1] ? e[0] - '0' : 0) | dp | dq | dr | dk |
-                                                     dg | dz | dgz | dfz | dkz | dlz | doz | dcz | dwz | dpcz | dclz);
+                                                     dg | dz | dgz | dfz | dkz | dlz | doz | dcz | dwz | dpcz | dclz | dmgz);
         v = g_sw_dmr.load(std::memory_order_relaxed);
     }
     return v;
@@ -2528,6 +2533,32 @@ static bool psfk_env() {
     return e && e[0] == '1' && !e[1];
 }
 static std::atomic<long long> g_psfo_passes{0};   /* the first-pass line */
+/* Lever MXG (DRAFTER track 24.11.2026 round 172; dspark_mhr + 2097152, start env RADIANCE_DS41_DSPARK_MXG=1 declares it and sets the
+ * bit, =0 declares it off; unset declares nothing): each DSpark stage's FFN mix (mix_f: mhc_mix over h1 -> pre_f / post / comb,
+ * issued beside the MoE's routed GLU gate_up under DMR) at <= kMxgRows rows as libr4d's device-only mhc_mix_fin -- the one-launch
+ * FIN form (the split's last workgroup of each row group runs mix_finish_kernel's row over the same partials in the same chunk
+ * order: the finish kernel's bits; rule A) instead of the split + its ORDERED finish behind the whole gate_up level. haz_mark then
+ * orders the shared down fold (it reads the shared gate_up) and leaves the routed down unordered, as before behind the finish.
+ * Why the row gate: one card (drafter/kit/mes/pfs.cpp, the 3 stages' MoE windows as served, lever MXF r164a / r164b): us a pass
+ * -4.0..-4.6 at 5 tokens (c1), -3.6..-5.7 at 10 (c4), but +2..+8 / -4 at 20 and +14..+25 at 40 / 48 (the FIN's finish trails a
+ * GLU that fills the card). The op exists only in libr4d (fused(): 0 where no library serves it, then the stage keeps mhc_mix). */
+static int mxg_env() {
+    const char* q = std::getenv("RADIANCE_DS41_DSPARK_MXG");
+    if (!q || !*q) return 0;
+    return !std::strcmp(q, "0") || !std::strcmp(q, "1") ? 1 : -1;
+}
+static bool mxg_now() { return (dmr_raw() & 2097152) != 0; }
+constexpr int64_t kMxgRows = 10;                 /* <= libr4d's kMixFinRows (48) */
+static std::atomic<long long> g_mxg_passes{0};   /* the first-pass line */
+static std::atomic<int> g_mxg_noted{0};          /* the declare line */
+/* lever MXG: the stage's ffn mix op for a pass of T rows (mix_f_fin where declared, on and T <= kMxgRows) */
+static rad_op mxg_mix_f(const Layer& L, int64_t T, int rank) {
+    if (!L.mix_f_fin || T > kMxgRows || !mxg_now()) return L.mix_f;
+    if (rank == 0 && g_mxg_passes.fetch_add(1, std::memory_order_relaxed) == 0)
+        fprintf(stderr, "radiance: deepseek41: DSpark lever MXG: first query pass issued with the ffn mix in the FIN form (%lld rows; "
+                        "counted at issue: a recorded pass once)\n", (long long)T);
+    return L.mix_f_fin;
+}
 static bool psfo_env() {
     const char* e = std::getenv("RADIANCE_DS41_DSPARK_PSFO");
     return e && e[0] == '1' && !e[1];
@@ -3660,7 +3691,7 @@ extern "C" int rad_fn4_accepts(const char* name, int value) {
         return value == 0 || (value == 1 && g_sw_walk_ok.load(std::memory_order_relaxed)) ||
                (value == 2 && g_sw_walk2_ok.load(std::memory_order_relaxed)) ||
                (value == 3 && g_sw_walk_ok.load(std::memory_order_relaxed) && g_sw_walk3_ok.load(std::memory_order_relaxed)) ? 1 : -1;
-    if (!std::strcmp(name, "dspark_mhr")) return value >= 0 && value <= 2097151 ? 1 : -1;   /* lever DMR (2: + fold c; 3: + pcn; 4: + DML; 5: + DOF; 6: + SDD; 7: + EMA; + 8: lever DPR; + 16: lever DPH; + 32: lever DQR; + 64: lever DKP; + 128: lever EMG; + 256: lever PFX; + 512: lever GSE; + 1024: lever DSF on GSE; + 2048: lever A8K; + 4096: lever SL2; + 65536: lever PWO; + 131072: lever CWK; + 262144: lever W1P; + 524288: lever DPC; + 1048576: lever CNL; + 8192: lever PSF W1; + 16384: lever PSF W1o; + 32768: lever PSF W1k) */
+    if (!std::strcmp(name, "dspark_mhr")) return value >= 0 && value <= 4194303 ? 1 : -1;   /* lever DMR (2: + fold c; 3: + pcn; 4: + DML; 5: + DOF; 6: + SDD; 7: + EMA; + 8: lever DPR; + 16: lever DPH; + 32: lever DQR; + 64: lever DKP; + 128: lever EMG; + 256: lever PFX; + 512: lever GSE; + 1024: lever DSF on GSE; + 2048: lever A8K; + 4096: lever SL2; + 65536: lever PWO; + 131072: lever CWK; + 262144: lever W1P; + 524288: lever DPC; + 1048576: lever CNL; + 8192: lever PSF W1; + 16384: lever PSF W1o; + 32768: lever PSF W1k; + 2097152: lever MXG) */
     if (!std::strcmp(name, "dspark_hs"))   /* lever DHS: refused at 1 only where a rank tried its declare and failed; a node
                                               * that never declared it (the pipeline's follower: no drafter) takes the value and
                                               * issues as before (rad_fn4_value reports what the issue reads: hs_now) */
@@ -6226,6 +6257,18 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
     }
     L.post_a = op(b, "mhc_post", hcp, {}, { d.attn_out, d.h0, d.post, d.comb }, { d.h1 });
     L.mix_f = op(b, "mhc_mix", mixp, { L.hc_f_fn, L.hc_f_scale, L.hc_f_base }, { d.h1 }, { d.pre_f, d.post, d.comb });
+    if (mxg_env() == 1 && !m.zero) {   /* lever MXG (mxg_env's comment): libr4d's mhc_mix_fin at <= kMxgRows rows */
+        std::vector<RadParam> mixpf = mixp;
+        mixpf[0] = RAD_RANGE("M", 1, std::min<int64_t>(Q, kMxgRows));
+        L.mix_f_fin = fused(b, "mhc_mix_fin", mixpf, { L.hc_f_fn, L.hc_f_scale, L.hc_f_base }, { d.h1 }, { d.pre_f, d.post, d.comb });
+        if (m.g.rank == 0 && g_mxg_noted.fetch_add(1, std::memory_order_relaxed) == 0)
+            fprintf(stderr, "radiance: deepseek41: DSpark lever MXG (RADIANCE_DS41_DSPARK_MXG=%s, dspark_mhr + 2097152, %s at start) %s"
+                            "(the stage's ffn mix in the FIN form, <= %lld rows)\n",
+                    std::getenv("RADIANCE_DS41_DSPARK_MXG"), mxg_now() ? "on" : "off",
+                    L.mix_f_fin ? "declared " : "NOT declared: no library serves mhc_mix_fin ", (long long)kMxgRows);
+    } else if (mxg_env() < 0 && m.g.rank == 0 && g_mxg_noted.fetch_add(1, std::memory_order_relaxed) == 0) {
+        fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_MXG is not 0 / 1: lever MXG not declared\n");
+    }
     L.col_f = op(b, "mhc_collapse", hcp, {}, { d.h1, d.pre_a }, { d.x });
     L.norm_f = rmsnorm(b, m, Q, L.ffn_norm, D, d.x, d.act.x);
     MoeFP8::Src s;
@@ -10061,13 +10104,14 @@ struct DspMixBeside {
     const Dsp* d;
     int64_t T;
     rad_buf h1;   /* the connection's post-attention streams (lever DHS: d.h0 in the last stage) */
+    int rank = 0;   /* lever MXG: the first-pass line on rank 0 */
 };
 static void dsp_mix_f_beside(RadCtx* x, void* a) {
     const DspMixBeside& p = *(const DspMixBeside*)a;
     const Layer& L = *p.L;
     const Dsp& d = *p.d;
     const int64_t T = p.T;
-    RAD_ISSUE_N(x, L.mix_f, T, brows(p.h1, T), RAD_W(L.hc_f_fn), RAD_W(L.hc_f_scale), RAD_W(L.hc_f_base),
+    RAD_ISSUE_N(x, mxg_mix_f(L, T, p.rank), T, brows(p.h1, T), RAD_W(L.hc_f_fn), RAD_W(L.hc_f_scale), RAD_W(L.hc_f_base),
                 brows(d.pre_f, T), brows(d.post, T), brows(d.comb, T));
 }
 
@@ -10482,7 +10526,7 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
             RAD_ISSUE_N(x, L.post_a, Tq, brows(d.attn_out, Tq), brows(hA, Tq), brows(d.post, Tq), brows(d.comb, Tq),
                         brows(hB, Tq));
         const auto mix_f = [&] {
-            RAD_ISSUE_N(x, L.mix_f, Tq, brows(hB, Tq), RAD_W(L.hc_f_fn), RAD_W(L.hc_f_scale), RAD_W(L.hc_f_base),
+            RAD_ISSUE_N(x, mxg_mix_f(L, Tq, g.rank), Tq, brows(hB, Tq), RAD_W(L.hc_f_fn), RAD_W(L.hc_f_scale), RAD_W(L.hc_f_base),
                         brows(d.pre_f, Tq), brows(d.post, Tq), brows(d.comb, Tq));
         };
         if (!dmr) mix_f();
@@ -10492,7 +10536,7 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
         }
         if (dmr) {
             /* the trunk's own order (step(): col_f, norm_f, then the MoE with mix_f beside its routed gate_up) */
-            DspMixBeside mb{ &L, &d, Tq, hB };
+            DspMixBeside mb{ &L, &d, Tq, hB, (int)g.rank };
             MoeFP8::Beside bs;
             bs.fn = dsp_mix_f_beside;
             bs.arg = &mb;
