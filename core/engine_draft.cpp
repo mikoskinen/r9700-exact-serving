@@ -601,6 +601,12 @@ void Engine::fal_note(bool final_line) {
     RAD_INFO("RADIANCE_DRAFT_FORCE_AL (measurement only)%s: %lld verifies, AL %.4f, %lld cut below their draw by a stop "
              "token -- %s", final_line ? " at the stop" : "", (long long)n, n ? 1.0 + (double)a / (double)n : 0.0,
              (long long)fal_cut_, t.empty() ? "none drafted" : t.c_str());
+    if (conf_fac_n_)
+        RAD_INFO("lever FAC (dspark_conf + %d, DRAFTER round 189)%s: %lld confidence cycles read the forced table's "
+                 "logits, %lld of them a budget, %lld budgets with rows' counts more than one apart (on the drafter's "
+                 "own confidences %lld would have been)", (int)dconf::kFac, final_line ? " at the stop" : "",
+                 (long long)conf_fac_n_, (long long)conf_fac_budget_, (long long)conf_fac_uneven_,
+                 (long long)conf_fac_plane_uneven_);
 }
 
 /* One advance on every rank against the scheduler's latest build, over its first `rows` rows
@@ -1162,7 +1168,7 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     if (conf_buf_ || conf_dbg_) {
         bool hi = false;
         const int dec = (int)lsched().decoded_seqs();
-        const int cv = dconf::effective(std::max(0, fn4::get(fn4::kDsparkConf)), dec, &hi);
+        const int cv = dconf::effective(dconf::fac_strip(std::max(0, fn4::get(fn4::kDsparkConf)), nullptr), dec, &hi);
         const int cap = fn4::get(fn4::kDsparkConfRows);
         budget_cycle = cv > 0 && dconf::policy_of(cv).mode == 3 && (hi || !(cap > 0 && dec > cap));
     }
@@ -1239,6 +1245,16 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
      * plugin issued them (the switches move only at a step release, after this). A gate records
      * the event the next verify's build waits on (conf_gate). */
     conf_val_ = conf_buf_ || conf_dbg_ ? std::max(0, fn4::get(fn4::kDsparkConf)) : 0;
+    /* Lever FAC (DRAFTER round 189): + dconf::kFac = the same policy on the forced table's logits (conf_gate), only
+     * under RADIANCE_DRAFT_FORCE_AL; without it the base value runs (counted for the stop line). */
+    {
+        bool fac = false;
+        conf_val_ = dconf::fac_strip(conf_val_, &fac);
+        conf_fac_ = fac && fal_.on;
+        if (fac && !fal_.on && ++conf_fac_noal_ == 1)
+            RAD_WARN("dspark_conf %d + %d (lever FAC) without RADIANCE_DRAFT_FORCE_AL: there is no forced table to "
+                     "read, the base value %d runs", conf_val_, (int)dconf::kFac, conf_val_);
+    }
     /* Lever VLH (DRAFTER round 126): a load-split value 1000 x N + V runs the budget V at a cycle whose step decoded
      * at least N sequences (no dspark_conf_rows bound there), the reference gate (1) below N under the bound. */
     bool conf_hi = false;
@@ -1291,6 +1307,26 @@ int Engine::conf_gate() {
                 conf_host_[(int64_t)i * conf_pitch_ + j] = (float)((int)(h % 601) - 300) / 100.0f;
             }
     if (!p.cuts()) return RAD_OK;
+    /* Lever FAC (DRAFTER round 189; draft_conf.h): under RADIANCE_DRAFT_FORCE_AL the policy reads the forced table's
+     * logits -- the same on every row, NaN where the plane has no candidate -- so a budget spreads evenly and the
+     * gate keeps what the table's conditionals clear. The tracker and every count path below are the base's. */
+    const float* conf_l = conf_host_;
+    if (conf_fac_ && block_steps_ > 0) {
+        const int steps = (int)std::min<int64_t>(block_steps_, std::min<int64_t>(conf_pitch_, (int64_t)kFalDepths - 1));
+        double m[kFalDepths] = {};
+        for (int d = 1; d < kFalDepths; ++d) m[d] = (double)fal_.m[d] / 16777216.0;
+        float tab[kFalDepths] = {};
+        dconf::fac_logits(m, steps, tab);
+        const size_t need = (size_t)block_rows_ * (size_t)conf_pitch_;
+        if (conf_facl_.size() < need) conf_facl_.resize(need);
+        for (int i = 0; i < block_rows_; ++i)
+            for (int64_t j = 0; j < conf_pitch_; ++j) {
+                const float x = conf_host_[(int64_t)i * conf_pitch_ + j];
+                conf_facl_[(size_t)((int64_t)i * conf_pitch_ + j)] = std::isnan(x) || j >= steps ? x : tab[j];
+            }
+        conf_l = conf_facl_.data();
+        ++conf_fac_n_;
+    }
     if (p.mode == 3) {
         /* Lever VLV form 2 (DRAFTER round 117): floor(rows x budget10 / 10) verified drafts over the cycle's
          * rows, to the positions with the highest cumulative confidence (dconf::budget_counts); each row's
@@ -1298,7 +1334,16 @@ int Engine::conf_gate() {
         if (conf_k_.size() < (size_t)block_rows_) conf_k_.resize((size_t)block_rows_);
         if (conf_pn_.size() < (size_t)block_rows_) conf_pn_.resize((size_t)block_rows_);
         const int budget = (int)((int64_t)block_rows_ * p.budget10 / 10);
-        dconf::budget_counts(conf_host_, block_rows_, conf_pitch_, block_steps_, budget, conf_k_.data(), conf_pn_.data());
+        dconf::budget_counts(conf_l, block_rows_, conf_pitch_, block_steps_, budget, conf_k_.data(), conf_pn_.data());
+        if (conf_l != conf_host_) {
+            /* the self-check, and what the drafter's own confidences would have spread (counted only) */
+            ++conf_fac_budget_;
+            if (!dconf::fac_even(conf_k_.data(), block_rows_)) ++conf_fac_uneven_;
+            if (conf_fac_k_.size() < (size_t)block_rows_) conf_fac_k_.resize((size_t)block_rows_);
+            dconf::budget_counts(conf_host_, block_rows_, conf_pitch_, block_steps_, budget, conf_fac_k_.data(),
+                                 conf_pn_.data());
+            if (!dconf::fac_even(conf_fac_k_.data(), block_rows_)) ++conf_fac_plane_uneven_;
+        }
         for (int i = 0; i < block_rows_; ++i) {
             conf_cut_[(size_t)i] = conf_k_[(size_t)i];
             lsched().set_draft_conf(block_row_[(size_t)i].seq, conf_k_[(size_t)i], p.replace);
@@ -1306,7 +1351,7 @@ int Engine::conf_gate() {
         return RAD_OK;
     }
     for (int i = 0; i < block_rows_; ++i) {
-        const int k = dconf::prefix_len(conf_host_ + (int64_t)i * conf_pitch_, block_steps_, p);
+        const int k = dconf::prefix_len(conf_l + (int64_t)i * conf_pitch_, block_steps_, p);
         conf_cut_[(size_t)i] = k;
         lsched().set_draft_conf(block_row_[(size_t)i].seq, k, p.replace);
     }

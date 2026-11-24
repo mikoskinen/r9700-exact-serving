@@ -1073,7 +1073,11 @@
  *                   (2 <= N1 < N2 <= 64, V1 / V2 300..399) = two tiers -- V2 from N2 decoded sequences, V1 from N1 to
  *                   N2 - 1, the reference rule 1 below N1 (122006330: 2.0 from 12, 3.0 from 6). Exact: it changes how
  *                   many drafts a verify carries, never a proposal or an emitted token. Nonzero is refused
- *                   where no confidence plane is declared.
+ *                   where no confidence plane is declared. Lever FAC (DRAFTER round 189): any cutting value
+ *                   + 1000000000 = that policy reading, under RADIANCE_DRAFT_FORCE_AL (the AgentX measurement form),
+ *                   the forced table's confidences in place of the drafter's (dconf::fac_logits: the same on every
+ *                   row, so a budget spreads evenly; the gate keeps what the table's conditionals clear); without
+ *                   FORCE_AL the base value runs (a warning once).
  *   dspark_alt      engine (ds41-acc, lever T1): 1 the drafter's alternative branches (rad_drafter_alternatives;
  *                   deepseek41 with RADIANCE_DS41_DSPARK_ALT) are computed and compared with the tokens the
  *                   target emits -- a shadow of a tree that branches at the first draft, counted under

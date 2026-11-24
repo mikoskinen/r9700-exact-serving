@@ -1011,6 +1011,15 @@ private:
     std::vector<int32_t> conf_cut_;
     std::vector<int>     conf_k_;    /* lever VLV form 2: budget_counts' counts and scratch (grown, never shrunk) */
     std::vector<double>  conf_pn_;
+    /* Lever FAC (DRAFTER round 189; draft_conf.h): this cycle's dspark_conf carried + dconf::kFac and
+     * RADIANCE_DRAFT_FORCE_AL is set -> conf_gate reads conf_facl_ (the forced table's logits, rows x conf_pitch_,
+     * NaN kept where the plane has none) in place of conf_host_. Counts for the stop line: cycles read so, budget
+     * cycles, and budget cycles whose rows' counts differ by more than one (the self-check: only rows that ran out of
+     * candidates may); conf_fac_noal_ = cycles that asked FAC without FORCE_AL (the base value ran). */
+    bool     conf_fac_ = false;
+    std::vector<float> conf_facl_;
+    std::vector<int>   conf_fac_k_;   /* the budget the plane's own logits would have set (counted only) */
+    int64_t  conf_fac_n_ = 0, conf_fac_budget_ = 0, conf_fac_uneven_ = 0, conf_fac_plane_uneven_ = 0, conf_fac_noal_ = 0;
     int  conf_gate();
     void dconf_commit(const StepPlan& plan, const StepOut& so, int step);
     int  issue_block_drafter(int step, StepOut& so);

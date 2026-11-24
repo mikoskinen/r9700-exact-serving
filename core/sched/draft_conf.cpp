@@ -103,6 +103,36 @@ int budget_counts(const float* logits, int rows, int64_t pitch, int steps, int b
     return taken;
 }
 
+int fac_strip(int v, bool* fac) {
+    const bool f = v >= (int)kFac;
+    if (fac) *fac = f;
+    return f ? v - (int)kFac : v;
+}
+
+void fac_logits(const double* m, int steps, float* out) {
+    /* sigmoid(l_j) = g_{j+1} / g_j (g_0 = 1), held inside [1e-6, 1 - 1e-6] so the cumulative key never rises and
+     * stays finite: a table that is not concave there (g_{j+1} >= g_j) keeps the key flat, one that stops growing
+     * (g <= 0) ranks the position after every other. */
+    double prev = 1.0, mj = 0.0;
+    for (int j = 0; j < steps; ++j) {
+        const double g = m[j + 1] - mj;
+        mj = m[j + 1];
+        double r = prev > 0.0 ? g / prev : 0.0;
+        r = r < 1e-6 ? 1e-6 : r > 1.0 - 1e-6 ? 1.0 - 1e-6 : r;
+        out[j] = (float)std::log(r / (1.0 - r));
+        prev = g > 0.0 ? g : 0.0;
+    }
+}
+
+bool fac_even(const int* k, int rows) {
+    int lo = 0, hi = 0;
+    for (int i = 0; i < rows; ++i) {
+        if (i == 0 || k[i] < lo) lo = k[i];
+        if (i == 0 || k[i] > hi) hi = k[i];
+    }
+    return hi - lo <= 1;
+}
+
 static int decile(float logit) {
     const double s = 1.0 / (1.0 + std::exp(-(double)logit));
     int d = (int)(s * 10.0);
