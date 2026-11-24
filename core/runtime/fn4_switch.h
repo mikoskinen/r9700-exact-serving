@@ -631,6 +631,12 @@
  *                   ~3.4 ms a step on its card for X1 (lq301): the sends go where the follower has slack. Not where pp_ship owes
  *                   a KV-copy check before the frame (one lane); M9 / P27's segmented heads keep their own ship. The follower
  *                   takes the value and ignores the bit.
+ *                   + 8192 x L (tp8 loop D91b, lever SAI's LOAD BOUND, DECODE round 89; L 1 .. 63, only with + 4096: up to
+ *                   8191 + 8192 x 63 = 524287): SAI acts on a head only while the decode lanes' last steps decoded <= L
+ *                   sequences in all (Scheduler::decoded_seqs over the lanes that are not BG: the load PREFILL's lever MLB and
+ *                   D49b read); above L that head ships first, as without the bit (counted). One value = SAI at c1 / c4 and
+ *                   today's ship at c8 and up (COORD 04:06: lq306 sa c1 -0.115 ms a step, c4 +2.4 %, c8 -1.6 % one run).
+ *                   RADIANCE_HOST_SPIN takes the same values at start. Rule A as SAI (only when the sends happen).
  *   pp_bg_split     engine, the two-node LEADER's lanes (tp8 loop D62, DECODE round 49; 112 here, after host_spin): how a BG newcomer
  *                   is lent (Scheduler::lane_split_bg) with two BG lanes or more (RADIANCE_PP_BG_LANE >= 2): 0 -- whole, to one BG
  *                   lane (today's program); 1 -- tp8 dev M8's RADIANCE_PP_BG_SPLIT=1: cut at the 512-grid point nearest its middle
@@ -1124,6 +1130,8 @@ int  aql_ika();
 int  host_spin();
 /* tp8 loop D91 (lever SAI, host_spin + 4096): the two-node leader issues a whole lane head before it sends that step's frame. */
 bool ship_after_issue();
+/* tp8 loop D91b (lever SAI's load bound, host_spin + 8192 x L with + 4096): L 1 .. 63, 0 = no bound (SAI at every load). */
+int  ship_after_bound();
 /* tp8 loop W9 (aql_cik): the switch once set, else 1 where RADIANCE_AQL_CIK=1 / 2 at start (0 = off); read at every live issue and
  * played packet of a chain-capable kernel (rad::aql's dispatch / PlayRun::put, with lever CIK on). Lever CKW (DRAFTER round 108):
  * N >= 2 = CIK for dispatches of at most N work-items only (wider ones issue / play as IKA kernels). */
