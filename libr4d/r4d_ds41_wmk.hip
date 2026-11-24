@@ -1012,7 +1012,7 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) { R4D_IKA_ENTRY
         gg_for<8>([&](auto jc) {
             constexpr int J = decltype(jc)::value, C = J & 1;
             if constexpr (!W::PIPE) {
-                if constexpr (J < 7) {
+                if constexpr (J < 7 && !(HS && J == 3)) {   /* HSS: step 4's A fragment (half 1) after step 3's barrier */
 #pragma unroll
                     for (int mt = 0; mt < NM; ++mt) af[C ^ 1][mt] = *(const r4d_u32x4*)(const void*)(xa + mt * 16 * kWmXP + W::xoff(J + 1, h));
                 }
@@ -1026,8 +1026,10 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) { R4D_IKA_ENTRY
                     } else bf[C][nt] = W::template bfrag<J>(rc[nt], h, pf[nt], s);
                 }
             } else if constexpr (J < 7) {
+                if constexpr (!(HS && J == 3)) {   /* HSS: step 4's A fragment (half 1) after step 3's barrier */
 #pragma unroll
-                for (int mt = 0; mt < NM; ++mt) af[C ^ 1][mt] = *(const r4d_u32x4*)(const void*)(xa + mt * 16 * kWmXP + W::xoff(J + 1, h));
+                    for (int mt = 0; mt < NM; ++mt) af[C ^ 1][mt] = *(const r4d_u32x4*)(const void*)(xa + mt * 16 * kWmXP + W::xoff(J + 1, h));
+                }
 #pragma unroll
                 for (int nt = 0; nt < NT; ++nt) W::template pre<J + 1>(rc[nt], h, gg_smem, pf[nt]);
             } else {
@@ -1103,9 +1105,14 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) { R4D_IKA_ENTRY
                 for (int nt = 0; nt < NT; ++nt) W::template reload<J>(wr[nt], sn, h, rR[nt]);
             }
             __builtin_amdgcn_sched_barrier(0);
-            if constexpr (HS && J == 3) {   /* lever HSS: every wave done with half 0 of slab t -> half 0 of slab t + 1 in, slab t + 2's half-0 loads */
+            if constexpr (HS && J == 3) {
+                /* lever HSS: every wave done with half 0 of slab t -> half 0 of slab t + 1 in, slab t + 2's half-0 loads. Past this
+                 * barrier every wave has also stored its half 1 of slab t (after the previous slab's step-7 barrier), so step 4's A
+                 * fragment is read here, not a step ahead (r195a: read before it, a fast wave raced a slow wave's half-1 store) */
                 lds_barrier();
                 if (t + 1 < SW) xstore_h(0);
+#pragma unroll
+                for (int mt = 0; mt < NM; ++mt) af[C ^ 1][mt] = *(const r4d_u32x4*)(const void*)(xa + mt * 16 * kWmXP + W::xoff(J + 1, h));
                 if (t + 2 < SW) xload_h(0, t + 2);
                 __builtin_amdgcn_sched_barrier(0);
             }
