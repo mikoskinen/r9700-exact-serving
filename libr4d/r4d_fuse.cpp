@@ -1260,3 +1260,43 @@ extern "C" int r4d_fuse_gemm_nt_ggml_pair(const RadParam* p, int n_p, uint64_t p
         return RAD_E_NOTFOUND;
     }
 }
+
+/* ds41_q_window (lever PSF W1, DRAFTER track round 168): gemm_nt_ggml_pair, rmsnorm, gemm_nt_ggml and ds41_rope_rows as one
+ * launch (row ds41_q_window_q8il, r4d_ds41_psf.hip: each phase the library's own body over its own library grid, a grid barrier
+ * between; a height with no window instance runs exactly these launches). The rope is optional: cos_sin (operand 5) absent ends
+ * the chain with q_b.
+ * Operands: [0] x  [1] w  [2] w2  [3] g  [4] wb  [5] cos_sin  [6] positions  [7] y  [8] y2  [9] h  [10] q */
+extern "C" int r4d_fuse_ds41_q_window(const RadParam* p, int n_p, uint64_t present, int step, RadFuseStep* out) {
+    if (!out) return RAD_E_INVAL;
+    if (pi(p, n_p, "M") <= 0 || pi(p, n_p, "K") <= 0 || pi(p, n_p, "N") <= 0 || pi(p, n_p, "N2") <= 0 || pi(p, n_p, "Nb") <= 0)
+        return RAD_E_UNSUPPORTED;
+    switch (step) {
+    case 0: {
+        Step s(out, "gemm_nt_ggml_pair");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "N").mirror(p, n_p, "N2").mirror(p, n_p, "K").mirror(p, n_p, "type")
+         .mirror(p, n_p, "dtype");
+        return s.wire({ 0, 1, RAD_FUSE_NONE, 2, 7, 8 });   /* a = x, w, a2 absent, w2, y, y2 */
+    }
+    case 1: {
+        Step s(out, "rmsnorm");
+        s.mirror(p, n_p, "M").pint("n", (long long)pi(p, n_p, "N")).mirror(p, n_p, "eps").mirror(p, n_p, "dtype")
+         .mirror_opt(p, n_p, "wadd").mirror_opt(p, n_p, "mult");
+        return s.wire({ 7, 3, 9 });                        /* x = y, w = g, y = h */
+    }
+    case 2: {
+        Step s(out, "gemm_nt_ggml");
+        s.mirror(p, n_p, "M").pint("N", (long long)pi(p, n_p, "Nb")).pint("K", (long long)pi(p, n_p, "N")).mirror(p, n_p, "type")
+         .mirror(p, n_p, "dtype");
+        return s.wire({ 9, 4, 10 });                       /* a = h, w = wb, y = q */
+    }
+    case 3: {
+        if (!RAD_FUSE_HAS(present, 5)) return RAD_E_NOTFOUND;   /* no cos_sin: the chain ends with q_b */
+        Step s(out, "ds41_rope_rows");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n_head").mirror(p, n_p, "head_dim").mirror(p, n_p, "rot").mirror(p, n_p, "off")
+         .mirror(p, n_p, "mode").mirror(p, n_p, "inverse").mirror(p, n_p, "dtype");
+        return s.wire({ 10, 5, 6 });                       /* x = q in place, cos_sin, positions */
+    }
+    default:
+        return RAD_E_NOTFOUND;
+    }
+}
