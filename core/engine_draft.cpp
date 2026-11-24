@@ -1087,6 +1087,22 @@ void Engine::block_shape(int* block, int* steps) {
 
 /* tp8 loop D18: the short block's share of the query passes so far (only while one is served). */
 long long rad_r32c_read(int lane, int k);   /* R32C (core/sched/scheduler.cpp, round 195) */
+/* R32C2 (DRAFTER track 25.11.2026 round 197, READS ONLY): the confidence gate by drafter cycle, by lane -- why conf_val_ is what it is at
+ * the pass's issue (0 the budget band of a VLH split (conf_hi), 1 on below the bound (the reference gate), 2 OFF by dspark_conf_rows
+ * (decoded_seqs above it, outside the split's band), 3 OFF from the switch (dspark_conf 0 / no plane)), the path conf_gate takes (0 FAC,
+ * 1 the budget (mode 3), 2 the prefix policy, 3 returned with no count: conf_val_ 0, 4 the policy cuts nothing), by the cycle's
+ * lsched().decoded_seqs() band (<= 1, 2..5, 6..11, >= 12): cycles, the block's rows (sequences drafted) and the step's decoded sequences
+ * the block left out (decoded - block rows, when positive). Read at the end in the 'speculation' lines (R32C2 lane N). */
+static std::atomic<long long> g_r32c2[8][4][5][4][3];
+static std::atomic<int> g_r32c2_why[8], g_r32c2_dec[8];
+static int r32c2_band(int d) { return d <= 1 ? 0 : d <= 5 ? 1 : d <= 11 ? 2 : 3; }
+static void r32c2_count(int lane, int path, int rows) {
+    const int l = lane & 7, w = g_r32c2_why[l].load(std::memory_order_relaxed) & 3, d = g_r32c2_dec[l].load(std::memory_order_relaxed);
+    const int b = r32c2_band(d);
+    g_r32c2[l][w][path][b][0].fetch_add(1, std::memory_order_relaxed);
+    g_r32c2[l][w][path][b][1].fetch_add(rows, std::memory_order_relaxed);
+    if (d > rows) g_r32c2[l][w][path][b][2].fetch_add(d - rows, std::memory_order_relaxed);
+}
 void Engine::short_block_line(const char* when) const {
     {   /* DRAFTER track round 129, probe FRSP (sched/scheduler.h frsp_rank_): the lanes' sums */
         int32_t m[4];
@@ -1111,6 +1127,28 @@ void Engine::short_block_line(const char* when) const {
                      "cut by draft_cap %lld; draft_conf_begin %lld, set_draft_conf %lld (%lld not this lane's)", when, l,
                      (long long)c[0], (long long)c[1], (long long)c[2], (long long)c[3], (long long)c[4], (long long)c[5],
                      (long long)c[6], (long long)c[7], (long long)c[8], (long long)c[9], (long long)c[10], (long long)c[11]);
+    }
+    for (int l = 0; l < n_lanes_ && l < 8; ++l) {   /* R32C2 (DRAFTER round 197, reads only): the gate by cycle, by lane */
+        static const char* const kWhy[4] = { "budget band", "below the bound", "OFF by the bound", "OFF by the switch" };
+        static const char* const kPath[5] = { "FAC", "budget", "prefix", "no count", "cuts nothing" };
+        std::string t;
+        for (int w = 0; w < 4; ++w)
+            for (int p = 0; p < 5; ++p) {
+                long long cy[4], rw[4], mi[4], any = 0;
+                for (int b = 0; b < 4; ++b) {
+                    cy[b] = g_r32c2[l][w][p][b][0].load(std::memory_order_relaxed);
+                    rw[b] = g_r32c2[l][w][p][b][1].load(std::memory_order_relaxed);
+                    mi[b] = g_r32c2[l][w][p][b][2].load(std::memory_order_relaxed);
+                    any += cy[b];
+                }
+                if (!any) continue;
+                char buf[320];
+                std::snprintf(buf, sizeof(buf), "%s%s -> %s: cycles %lld / %lld / %lld / %lld, rows %lld / %lld / %lld / %lld, decoded left out %lld / %lld / %lld / %lld",
+                              t.empty() ? "" : "; ", kWhy[w], kPath[p], cy[0], cy[1], cy[2], cy[3], rw[0], rw[1], rw[2], rw[3], mi[0], mi[1], mi[2], mi[3]);
+                t += buf;
+            }
+        if (!t.empty())
+            RAD_INFO("speculation%s: R32C2 lane %d (by the cycle's decoded_seqs <= 1 / 2..5 / 6..11 / >= 12): %s", when, l, t.c_str());
     }
     if (head_cut_)   /* DRAFTER track round 11, lever DHD */
         RAD_INFO("speculation%s: lever DHD: %lld query passes at '%s''s own block ran its head on the first D rows of each "
@@ -1278,11 +1316,19 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     }
     /* ds41-small: dspark_conf_rows, the gate's load bound -- above it this cycle reads no plane and
      * waits for nothing, as dspark_conf 0 (the head the plugin issued is left unread). */
+    const int r32c2_v0 = conf_val_;   /* R32C2 (reads only) */
+    bool r32c2_gated = false;
     if (conf_val_ && !conf_hi) {
         const int cap = fn4::get(fn4::kDsparkConfRows);
         const bool gated = cap > 0 && lsched().decoded_seqs() > cap;
         dconf::tracker().load_gate(cap > 0, gated);
         if (gated) conf_val_ = 0;
+        r32c2_gated = gated;
+    }
+    {   /* R32C2 (reads only): why the gate is on / off this cycle, the cycle's decoded_seqs */
+        const int l = lsched().lane() & 7;
+        g_r32c2_why[l].store(!r32c2_v0 ? 3 : r32c2_gated ? 2 : conf_hi ? 0 : 1, std::memory_order_relaxed);
+        g_r32c2_dec[l].store(lsched().decoded_seqs(), std::memory_order_relaxed);
     }
     alt_on_   = alt_buf_ && fn4::get(fn4::kDsparkAlt) == 1;
     if (conf_val_ && conf_buf_) {
@@ -1319,6 +1365,7 @@ int Engine::conf_gate() {
         lsched().draft_windows(conf_fac_ids_.data(), block_rows_, conf_fac_k_.data());
         conf_fac_np_moved_ += dconf::fac_spread(conf_fac_k_.data(), block_rows_, conf_k_.data());
         ++conf_fac_np_;
+        r32c2_count(lsched().lane(), 0, block_rows_);   /* R32C2 (reads only) */
         for (int i = 0; i < block_rows_; ++i) {
             if (conf_k_[(size_t)i] < 0) continue;
             conf_fac_np_drafts_ += conf_k_[(size_t)i];
@@ -1327,7 +1374,10 @@ int Engine::conf_gate() {
         }
         return RAD_OK;
     }
-    if (!conf_val_ || block_rows_ <= 0) return RAD_OK;
+    if (!conf_val_ || block_rows_ <= 0) {
+        if (block_rows_ > 0) r32c2_count(lsched().lane(), 3, block_rows_);   /* R32C2 (reads only) */
+        return RAD_OK;
+    }
     const dconf::Policy p = dconf::policy_of(conf_val_);
     if (p.cuts()) RAD_TRY(rad_event_sync(conf_ev_));
     if (conf_dbg_)   /* the test source: a logit in [-3, 3] from (sequence, step, position) */
@@ -1338,7 +1388,10 @@ int Engine::conf_gate() {
                 h ^= h >> 31; h *= 0xD6E8FEB86659FD93ull; h ^= h >> 32;
                 conf_host_[(int64_t)i * conf_pitch_ + j] = (float)((int)(h % 601) - 300) / 100.0f;
             }
-    if (!p.cuts()) return RAD_OK;
+    if (!p.cuts()) {
+        r32c2_count(lsched().lane(), 4, block_rows_);   /* R32C2 (reads only) */
+        return RAD_OK;
+    }
     /* Lever FAC (DRAFTER round 189; draft_conf.h): under RADIANCE_DRAFT_FORCE_AL the policy reads the forced table's
      * logits -- the same on every row, NaN where the plane has no candidate -- so a budget spreads evenly and the
      * gate keeps what the table's conditionals clear. The tracker and every count path below are the base's. */
@@ -1376,12 +1429,14 @@ int Engine::conf_gate() {
                                  conf_pn_.data());
             if (!dconf::fac_even(conf_fac_k_.data(), block_rows_)) ++conf_fac_plane_uneven_;
         }
+        r32c2_count(lsched().lane(), 1, block_rows_);   /* R32C2 (reads only) */
         for (int i = 0; i < block_rows_; ++i) {
             conf_cut_[(size_t)i] = conf_k_[(size_t)i];
             lsched().set_draft_conf(block_row_[(size_t)i].seq, conf_k_[(size_t)i], p.replace);
         }
         return RAD_OK;
     }
+    r32c2_count(lsched().lane(), 2, block_rows_);   /* R32C2 (reads only) */
     for (int i = 0; i < block_rows_; ++i) {
         const int k = dconf::prefix_len(conf_l + (int64_t)i * conf_pitch_, block_steps_, p);
         conf_cut_[(size_t)i] = k;
