@@ -1184,11 +1184,16 @@ void Scheduler::trim_prefix_cache() {
         const int64_t bs = kvgeom_.g[(size_t)g].block_size;
         if (bs > 0) entry = entry > 0 ? std::lcm(entry, bs) : bs;
     }
+    /* tp8 loop P82 (lever PCK, fn4 pc_keep / 4): the reserve as a share of the pool -- a quarter (0, today), an eighth, a
+     * sixteenth, a thirty-second, or none (4: entries go only when an admission or a growth needs the room, pc_evict) */
+    static const int kResDiv[5] = { 4, 8, 16, 32, 0 };
+    const int rsel = std::min(fn4::pc_keep() / 4, 4);
+    if (kResDiv[rsel] == 0) return;
     int64_t short_by = 0;
     for (int32_t g : cg) {
         const int64_t total = kv_->total_blocks(g), bs = kvgeom_.g[(size_t)g].block_size;
         if (total <= 0 || bs <= 0) continue;
-        const int64_t reserve = total / 4;          /* a quarter of the pool stays free */
+        const int64_t reserve = total / kResDiv[rsel];   /* a quarter of the pool stays free (pc_keep R 0) */
         /* Free against the carve, not free_blocks(): on an elastic pool free_blocks() is bounded
          * by the live mark, so a pool that returned its unused top would read as nearly full and
          * the trim would drain the cache for room the pool can grow back into. */
@@ -1196,7 +1201,11 @@ void Scheduler::trim_prefix_cache() {
         const int64_t per = std::max<int64_t>(entry / bs, 1);
         if (blocks > 0) short_by = std::max(short_by, (blocks + per - 1) / per);
     }
-    if (short_by > 0) (void)pc_->trim(short_by);
+    if (short_by > 0) {
+        pc_->note_evict_site(7);   /* tp8 loop P82: the free reserve's trim */
+        (void)pc_->trim(short_by);
+        pc_->note_evict_site(0);
+    }
 }
 
 /* What a request computed, into the prefix cache, while it still owns the blocks: at its close,
@@ -1400,6 +1409,7 @@ void Scheduler::reserve_ckpt(StepEntry& e, const Request& r, int64_t pos, int32_
      * the ring is not the [lo, pos) block list a restore seeds. The prefix cache can never reuse
      * it either, so the copy would be dead weight. */
     if (kv_->has_runtime_window(r.id)) return;
+    pc_->set_ckpt_policy(fn4::pc_keep() % 4);   /* tp8 loop P82 (lever PCK): the retention a full store runs; 0 = the start's */
     if (pc_->reserve_checkpoint(r, pos, &cs) < 0 || cs < 0) return;
     e.ckpt_tok = tok;
     e.ckpt_slot = cs;
@@ -3536,6 +3546,8 @@ bool Scheduler::fresh_prefill_room_early(const SchedReq& s) const {
 
 /* qfn-on-ds Q92: every pc_->evict the scheduler makes, counted by call site into the step-host note when it is on */
 int64_t Scheduler::pc_evict(int site, int64_t n) {
+    pc_->note_evict_site(site + 1);   /* tp8 loop P82: the accounting's ghosts name the site (off: nothing recorded) */
+    struct SiteOff { IPrefixCache* p; ~SiteOff() { p->note_evict_site(0); } } site_off{ pc_ };
     if (!hn_on_) {   /* tp8 loop D88: the run's counts (admit_counts) whatever the note */
         const int64_t got = pc_->evict(n);
         ++adm_.ev_n[site];

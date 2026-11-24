@@ -287,6 +287,11 @@ int Engine::lanes_init(const std::vector<BatchBuilder::RankIO>& rio) {
             RAD_WARN("lanes: RADIANCE_PP_SNAP_HEAD=1 (tp8 loop P70) at h = 0: the head writes no state, no snapshot holds its sequence; "
                      "nothing to save by part");
     }
+    /* tp8 loop P82 (RADIANCE_PC_MISS / lever PCK): the start values, named once */
+    if (n_lanes_ > 1 && (std::getenv("RADIANCE_PC_MISS") || std::getenv("RADIANCE_PC_KEEP")))
+        RAD_INFO("lanes: prefix cache (tp8 loop P82): miss accounting %s (RADIANCE_PC_MISS), fn4 pc_keep %d at start (RADIANCE_PC_KEEP; "
+                 "lever PCK: P + 4 x R, P the retention a full store runs, R the publish trim's free reserve)",
+                 pc_iface_ && !pc_iface_->pmr_summary().empty() ? "on" : "off", fn4::pc_keep());
     /* tp8 S5 review: draft_ctxskip=1 refused by name under lanes (fn4), not accepted and left off: a run kit
      * that reads its switches back drops it instead of stopping on a value that differs */
     /* tp8 dev D4: under RADIANCE_PP_CTXSKIP_LANES=1 the ring is one region a lane (ctxskip_setup), so the skip is taken */
@@ -1043,6 +1048,15 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
                      (long long)t.asked, (long long)t.restores, t.restore_ms, ev.empty() ? " none" : ev.c_str(), gate,
                      (long long)t.agr[0], (long long)t.agr[1], (long long)t.agr[2]);
         }
+    }
+    {   /* tp8 loop P82 (RADIANCE_PC_MISS=1; lever PCK, fn4 pc_keep): what the prefix cache lost to evictions, by cause, and its
+         * snapshot store -- so ONE run says whether a long session's next turn missed for the store, the free reserve or the room */
+        const std::string pm = pc_iface_ ? pc_iface_->pmr_summary() : std::string();
+        if (!pm.empty() || fn4::pc_keep() != 0)
+            RAD_INFO("two-node pipeline: prefix cache (tp8 loop P82; fn4 pc_keep %d now = retention %s, free reserve %s): %s",
+                     fn4::pc_keep(), (const char* const[]){ "the start's", "geometric-backoff", "tip-only", "keep-all" }[fn4::pc_keep() % 4],
+                     (const char* const[]){ "a quarter", "an eighth", "a sixteenth", "a thirty-second", "none" }[std::min(fn4::pc_keep() / 4, 4)],
+                     pm.empty() ? "the accounting is off (RADIANCE_PC_MISS=1 turns it on)" : pm.c_str());
     }
     {   /* tp8 loop D89 (lever DLH, fn4 draft_dcap_n + 200): each decode lane's head depth under draft_dcap_n's rows -- the cycles,
          * those whose head depth in force cut the window under the deepest stop (D7's choice, not a sequence's stop), those the

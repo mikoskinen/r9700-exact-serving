@@ -228,6 +228,12 @@ struct IPrefixCache {
      * whose blocks are shorter than the entry (PrefixCache::blocks_per_entry). Returns the number
      * of entries freed. */
     virtual int64_t trim(int64_t n_entries) = 0;
+    /* tp8 loop P82: the scheduler names the site of the evict / trim it is about to ask for (PrefixCache::kPmr*: 1 .. 6 the
+     * scheduler's kEv* sites + 1, 7 the publish trim's reserve, 0 none), so the accounting (RADIANCE_PC_MISS=1) can say what cut a
+     * later turn's chain; the retention a full store runs (fn4 pc_keep % 4, lever PCK); the accounting's line body (empty: off). */
+    virtual void note_evict_site(int) {}
+    virtual void set_ckpt_policy(int) {}
+    virtual std::string pmr_summary() const { return {}; }
 
     /* Drop every entry in every tier. Implementations with idle tiers must override this: there,
      * evict() keeps an entry whose host copy has landed. Returns the number of entries dropped. */
@@ -564,6 +570,9 @@ struct PCBinding final : IPrefixCache {
         return k;
     }
     int64_t trim(int64_t n) override { return m->trim(n); }
+    void note_evict_site(int site) override { m->set_evict_site(site); }   /* tp8 loop P82 */
+    void set_ckpt_policy(int p) override { m->set_policy_override(p); }
+    std::string pmr_summary() const override { return m->pmr_on() ? m->pmr_summary() : std::string(); }
     int64_t reset() override {
         const int64_t n = m->size();
         m->clear();

@@ -13652,3 +13652,106 @@ TEST(p81b_merge_in_bests_drafting_form_keeps_one_process_tokens) {
         }
     }
 }
+
+/* tp8 loop P82 (RADIANCE_PC_MISS=1; lever PCK, fn4 pc_keep): the prefix cache's miss accounting and the run-time retention / free
+ * reserve on a host family WITH state at a cut -- the tiny llama under RADIANCE_LLAMA_TEST_SWA=24 (windowed odd layers: a hit resumes
+ * from a window snapshot) and --checkpoint-interval 64, with a TINY snapshot store (--checkpoint-slots 6, keep-all, BEST's policy) so
+ * three conversations' snapshots evict each other the way 32 AgentX sessions' do in 512 slots. Three clients, three turns each (each
+ * turn = its last prompt + that reply + 90 new ids), against one process (cache on, the store auto): at BEST's lane shape 4 lanes BG 2
+ * (RBG + LBG 2, READY_FIRST, follower segments) W(2,4) with pc_keep 0 (keep-all, the quarter reserve), 1 (geometric-backoff), 17
+ * (geometric-backoff, no reserve trim) and 3 (keep-all by the switch), each with the accounting on; and pc_keep 0 with it off. Every
+ * turn = one process's tokens (rule A: which snapshot a hit resumes from moves, --prefix-resume exact keeps every answer); the run-end
+ * 'prefix cache (tp8 loop P82 ...' line names the switch's value and, with the accounting on, its lookups and the store's
+ * evictions by reason; keep-all's tiny store loses turns to a full store and says so ('prefix lookup (tp8 loop P82)' lines). */
+TEST(p82_prefix_miss_accounting_and_pc_keep_on_a_state_cut_serve_one_process_tokens) {
+    REQUIRE(world().ok);
+    auto cnt = [](const std::string& s, const std::string& what) {
+        size_t n = 0;
+        for (size_t at = s.find(what); at != std::string::npos; at = s.find(what, at + what.size())) ++n;
+        return n;
+    };
+    auto load = [&](int port) {
+        std::vector<std::vector<int32_t>> out(9);
+        std::vector<std::future<void>> cl;
+        for (int c = 0; c < 3; ++c)
+            cl.push_back(std::async(std::launch::async, [&, c] {
+                std::vector<int32_t> p = prompt_ids(8200 + c, 300 + 40 * c);
+                for (int k = 0; k < 3; ++k) {
+                    std::vector<int32_t>& o = out[(size_t)(3 * c + k)];
+                    o = complete(port, p, 10 + 2 * c);
+                    p.insert(p.end(), o.begin(), o.end());
+                    const std::vector<int32_t> more = prompt_ids(8300 + 10 * c + k, 90);
+                    p.insert(p.end(), more.begin(), more.end());
+                }
+            }));
+        for (auto& f : cl) f.get();
+        return out;
+    };
+    const std::vector<std::string> swa = { "RADIANCE_LLAMA_TEST_SWA=24" };
+    const std::vector<std::string> ck = { "--checkpoint-interval", "64" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", cat({ "--max-num-seqs", "6" }, ck), swa));
+        ref = load(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    struct Arm { int keep; bool pmr; };
+    long long lossy_keepall = 0;
+    for (const Arm arm : { Arm{ 0, true }, Arm{ 1, true }, Arm{ 17, true }, Arm{ 3, true }, Arm{ 0, false } }) {
+        std::vector<std::string> env = cat(swa, { "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                                                  "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_BG_LANE=2",
+                                                  "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_LONG_BG=2" });
+        if (arm.pmr) env.push_back("RADIANCE_PC_MISS=1");
+        if (arm.keep) env.push_back("RADIANCE_PC_KEEP=" + std::to_string(arm.keep));
+        Serving sv;
+        REQUIRE(sv.start("2,4", cat({ "--max-num-seqs", "6", "--pp-lanes", "4", "--checkpoint-slots", "6", "--checkpoint-policy",
+                                      "keep-all" }, ck), env));
+        const std::vector<std::vector<int32_t>> got = load(sv.port);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        int now = -1;
+        long long looked = -1, resumed = -1, lossy = -1, lost = -1;
+        const size_t at = llog.rfind("two-node pipeline: prefix cache (tp8 loop P82; fn4 pc_keep ");
+        if (at != std::string::npos) {
+            (void)std::sscanf(llog.c_str() + at, "two-node pipeline: prefix cache (tp8 loop P82; fn4 pc_keep %d now", &now);
+            const size_t b = llog.find("): ", at);
+            if (b != std::string::npos)
+                (void)std::sscanf(llog.c_str() + b, "): %lld admissions looked up (%lld tokens resumed), %lld of them short of what was "
+                                                    "evicted by %lld tokens", &looked, &resumed, &lossy, &lost);
+        }
+        const std::string line = at == std::string::npos ? std::string() : llog.substr(at, llog.find('\n', at) - at);
+        const size_t per = cnt(llog, "prefix lookup (tp8 loop P82): request ");
+        const size_t elines = cnt(llog, "\nE ") + cnt(flog, "\nE ");
+        fprintf(stderr, "    P82 pc_keep %2d, accounting %s: %d of %zu turns differ; run-end pc_keep %d, %lld lookups, %lld tokens resumed, %lld "
+                        "short by %lld tokens; %zu per-request lines; %zu E lines\n      %s\n", arm.keep, arm.pmr ? "on " : "off", differ,
+                ref.size(), now, looked, resumed, lossy, lost, per, elines, line.c_str());
+        if (differ || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 30).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(llog.find(arm.pmr ? "lanes: prefix cache (tp8 loop P82): miss accounting on" : "miss accounting on") != std::string::npos ||
+              (!arm.pmr && !arm.keep));
+        if (arm.pmr) {
+            CHECK_EQ(now, arm.keep);
+            CHECK(looked >= 6);   /* the six follow-up turns at least */
+            CHECK(resumed >= 0);
+            CHECK_EQ((long long)per, lossy);
+            CHECK(line.find(arm.keep % 4 == 1 ? "retention 'geometric-backoff'" : "retention 'keep-all'") != std::string::npos);
+            if (arm.keep % 4 != 1) lossy_keepall += lossy;
+        } else {
+            CHECK_EQ(at, std::string::npos);   /* pc_keep 0 and the accounting off: no line, today's log */
+            CHECK_EQ(per, (size_t)0);
+        }
+    }
+    fprintf(stderr, "    P82: %lld turns short under keep-all's six slots\n", lossy_keepall);
+    CHECK(lossy_keepall > 0);
+}

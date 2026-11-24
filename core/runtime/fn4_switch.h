@@ -742,6 +742,17 @@
  *                   overwrite them. Why (FINDINGS PREFILL NOTE 15:58 23.11.): 54.7 % of the AgentX corpus's Claude Code requests
  *                   are follow-up turns whose rest crosses a 2,048 checkpoint point and pay that hold (lq283 p67a: ~0.4 s of a
  *                   1.40 s warm turn at c16). The same bytes saved (rule A); 0 = today. Unset: the start's RADIANCE_PP_SNAP_HEAD.
+ *   pc_keep         scheduler + prefix cache, the two-node LEADER or one process (tp8 loop P82, lever PCK; 124 here, after
+ *                   pp_snap_head): what the prefix cache keeps when it is full, P + 4 x R (0 .. 19). P = the snapshot retention in
+ *                   force: 0 the start's --checkpoint-policy, 1 geometric-backoff, 2 tip-only, 3 keep-all (PrefixCache::retain runs
+ *                   it when a reservation finds the store full, before the least recently used snapshot is evicted). R = the
+ *                   pool's free reserve the publish trim keeps (Scheduler::trim_prefix_cache): 0 a quarter (today), 1 an eighth,
+ *                   2 a sixteenth, 3 a thirty-second, 4 none (entries go only when an admission / a growth needs the room). Why
+ *                   (lq308-agx l0, the DS AgentX A/B, harness export read-only): 21 of 164 measured requests were follow-up turns
+ *                   whose session had a prefix and resumed at 0 (46 % of the arm's summed TTFT), with keep-all's ~49 snapshots a
+ *                   100k session in 512 slots and the pool held at 75 % by the trim. Which snapshot or entry a hit resumes from
+ *                   moves, never a byte of an answer (--prefix-resume exact: a hit resumes only where a cold prefill starts a
+ *                   chunk): rule A. 0 = today. Unset: the start's RADIANCE_PC_KEEP.
  *   pp_wait_steal   scheduler, the two-node LEADER (tp8 loop P65, lever WST; 121 here, after pp_long_bg): D = 1 .. 8 -- a decode
  *                   lane's plan first takes FRESH waiting requests (never planned, nothing looked up or held) from the other decode
  *                   lanes' queues while it has a free card for each and the two lanes' live counts (running + waiting) stay within D
@@ -1058,7 +1069,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kRouteCopyOv, kDs41Wmk, kDs41Moe1, kSchedTailGrid, kDraftDcap, kDraftDcapN, kExl3Dng, kDs41F32Dec,
               kExl3Xr, kSchedTailInner, kStageLone, kDraftCostAge, kDraftShortBlk, kDs41Prefetch, kDs41AttnDec, kDs41Sphc,
               kDs41SphcAttn, kDs41SphcSeg, kPpBgRoom, kPpBgJoinMs, kDs41Twin, kDs41Tsk, kDraftHeadCut,
-              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kPpWaitSteal, kPpBgRestore, kPpSnapHead, kSwitches };
+              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kPpWaitSteal, kPpBgRestore, kPpSnapHead, kPcKeep, kSwitches };
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
  * runs (note_sched). */
 bool sched_switch(int i);
@@ -1264,6 +1275,10 @@ inline bool pp_wait_steal_ok(int v) { return v == 0 || (v > 0 && (v & 255) >= 1 
 int  pp_bg_restore();
 /* tp8 loop P70 (pp_snap_head): the switch once set, else RADIANCE_PP_SNAP_HEAD at start (0 = off); read at every plan of a lane. */
 int  pp_snap_head();
+/* tp8 loop P82 (pc_keep, lever PCK): the switch once set, else RADIANCE_PC_KEEP at start (0 = today); P = v % 4 (retention:
+ * 0 the start's, 1 geometric-backoff, 2 tip-only, 3 keep-all), R = v / 4 (the publish trim's free reserve: a quarter, an eighth,
+ * a sixteenth, a thirty-second, none). Read at every publish trim and every snapshot reservation. */
+int  pc_keep();
 /* Lever TI: the plugin's source of a CONV group's window at a row inside a step (rad_ckpt_conv_src): for rank `rank`, the
  * device address of the step's mapped token ids (one i32 a row, in the batch's row order) and the window's ids `ctx`
  * (conv_width - 1). 1 when a plugin serves it, else 0. */

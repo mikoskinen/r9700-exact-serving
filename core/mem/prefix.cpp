@@ -4,6 +4,7 @@
 #include "mem/kvtier.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <unordered_set>
@@ -176,6 +177,15 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
     /* set_policy() may override this afterwards. */
     policy_ = make_checkpoint_policy(cfg.checkpoint_policy, checkpoint_interval);
     policy_->set_floor(drafter_floor_);
+    /* tp8 loop P82 (lever PCK, fn4 pc_keep % 4): the three named policies at the same interval, for a run-time choice */
+    over_[1] = make_checkpoint_policy("geometric-backoff", checkpoint_interval);
+    over_[2] = make_checkpoint_policy("tip-only", checkpoint_interval);
+    over_[3] = make_checkpoint_policy("keep-all", checkpoint_interval);
+    for (int k = 1; k <= 3; ++k) over_[k]->set_floor(drafter_floor_);
+    {   /* tp8 loop P82: RADIANCE_PC_MISS=1 at start (the accounting; anything else, or unset, is off) */
+        const char* e = std::getenv("RADIANCE_PC_MISS");
+        set_pmr(e && e[0] == '1' && !e[1]);
+    }
     report_.clear();
 
     if (!kv) return RAD_E_INVAL;
@@ -285,6 +295,124 @@ void PrefixCache::set_policy(std::unique_ptr<CheckpointPolicy> p) {
 void PrefixCache::set_drafter_floor(int64_t tokens) {
     drafter_floor_ = tokens > 0 ? tokens : 0;
     if (policy_) policy_->set_floor(drafter_floor_);
+    for (int k = 1; k <= 3; ++k)
+        if (over_[k]) over_[k]->set_floor(drafter_floor_);   /* tp8 loop P82 */
+}
+
+/* ------------------------------------------------------------------ tp8 loop P82: prefix miss accounting */
+
+const char* PrefixCache::pmr_name(int c) {
+    static const char* const n[kPmrN] = { "entries evicted (site not named)", "entries evicted for a preempted request's wait",
+                                          "entries evicted by the room gate", "entries evicted for a chunk's blocks",
+                                          "entries evicted for an overdue preempted request", "entries evicted for a decode's growth",
+                                          "entries evicted for a no-alloc admission", "entries trimmed for the free reserve",
+                                          "a snapshot released by retention", "a snapshot evicted from a full store",
+                                          "other (a snapshot never taken or not committed)" };
+    return c >= 0 && c < kPmrN ? n[c] : "?";
+}
+
+void PrefixCache::set_pmr(bool on) {
+    pmr_on_ = on;
+    if (on) {
+        if (ghost_.empty()) ghost_.assign((size_t)1 << 22, 0);
+        if (ck_ghost_ring_.empty()) ck_ghost_ring_.assign((size_t)1 << 16, BlockHash{});
+        if (pmr_seen_.empty()) pmr_seen_.assign(8192, 0);
+    }
+}
+
+void PrefixCache::ghost_note(const BlockHash& h, int site) {
+    if (!pmr_on_ || ghost_.empty()) return;
+    const int code = site >= 1 && site <= 7 ? site : 0;
+    /* site 0 (not named) is stored as 8 + 0 so a ghost is never the empty word */
+    ghost_[(size_t)(h.lo & (ghost_.size() - 1))] = (h.hi & ~(uint64_t)15) | (uint64_t)(code | 8);
+    ++pmr_.ghosts;
+}
+
+int PrefixCache::ghost_site(const BlockHash& h) const {
+    if (ghost_.empty()) return -1;
+    const uint64_t g = ghost_[(size_t)(h.lo & (ghost_.size() - 1))];
+    if (!(g & 8) || (g & ~(uint64_t)15) != (h.hi & ~(uint64_t)15)) return -1;
+    return (int)(g & 7);
+}
+
+void PrefixCache::ck_ghost_note(const BlockHash& h, int64_t pos, int reason) const {
+    if (!pmr_on_ || ck_ghost_ring_.empty()) return;
+    BlockHash& slot = ck_ghost_ring_[ck_ghost_at_];
+    if (slot.valid()) ck_ghost_.erase(slot);
+    slot = h;
+    ck_ghost_at_ = (ck_ghost_at_ + 1) % ck_ghost_ring_.size();
+    ck_ghost_[h] = CkGhost{ pos, reason };
+    ++pmr_.ck_ghosts;
+}
+
+void PrefixCache::pmr_account(const std::vector<BlockHash>& hs, int64_t n_full, int64_t m0, const CacheHit& hit,
+                              uint64_t session, int64_t n_tok) const {
+    if (!pmr_on_ || session == 0 || block_size_ <= 0) return;
+    for (uint64_t x : pmr_seen_)
+        if (x == session) return;   /* once a request: an admission that waits looks up again */
+    pmr_seen_[pmr_seen_at_] = session;
+    pmr_seen_at_ = (pmr_seen_at_ + 1) % pmr_seen_.size();
+    ++pmr_.lookups;
+    const int64_t actual = has_linear_ ? hit.n_linear_tokens : hit.n_attn_tokens;
+    pmr_.resumed_tok += actual;
+    /* the chain on past the live entries, through the ghosts */
+    int64_t k = m0;
+    int site = -1;
+    while (k < n_full && k < (int64_t)hs.size()) {
+        auto it = map_.find(hs[(size_t)k]);
+        if (it != map_.end() && it->second.in_lru) { ++k; continue; }
+        const int g = ghost_site(hs[(size_t)k]);
+        if (g < 0) break;
+        if (site < 0) site = g;
+        ++k;
+    }
+    const int64_t top = n_tok > 0 ? ((n_tok - 1) / block_size_) * block_size_ : 0;   /* one token stays to compute a logit from */
+    int64_t would = std::min(k * block_size_, top);
+    int ck_reason = 0;
+    if (has_linear_) {
+        int64_t best = 0;
+        const auto live = deepest_ckpt(hs, would);
+        if (live != ck_by_prefix_.end()) best = live->second.pos;
+        for (const auto& g : ck_ghost_) {
+            const int64_t pos = g.second.pos;
+            if (pos <= best || pos > would || pos <= 0 || pos % block_size_ != 0 || pos / block_size_ > (int64_t)hs.size()) continue;
+            if (hs[(size_t)(pos / block_size_ - 1)] != g.first) continue;
+            best = pos;
+            ck_reason = g.second.reason;
+        }
+        if (live != ck_by_prefix_.end() && best == live->second.pos) ck_reason = 0;
+        would = best;
+    }
+    int64_t lost = would - actual - (int64_t)hit.given_back;
+    if (lost <= 0) return;
+    int cause = kPmrOther;
+    if (site >= 0 && would > m0 * block_size_) cause = site;   /* the evicted entries cut the chain below the resume point */
+    else if (ck_reason) cause = ck_reason;
+    ++pmr_.lossy;
+    pmr_.lost_tok += lost;
+    ++pmr_.n[cause];
+    pmr_.tok[cause] += lost;
+    RAD_INFO("prefix lookup (tp8 loop P82): request %llu's prompt of %lld tokens resumes at %lld (%lld attention tokens matched); "
+             "with what was evicted it would resume at %lld: %lld tokens lost to %s",
+             (unsigned long long)session, (long long)n_tok, (long long)actual, (long long)hit.n_attn_tokens, (long long)would,
+             (long long)lost, pmr_name(cause));
+}
+
+std::string PrefixCache::pmr_summary() const {
+    std::string by;
+    for (int c = 0; c < kPmrN; ++c)
+        if (pmr_.n[c] > 0) by += fmt("%s%s %lld / %lld tokens", by.empty() ? "" : ", ", pmr_name(c), (long long)pmr_.n[c],
+                                     (long long)pmr_.tok[c]);
+    int64_t used = 0;
+    for (const auto& c : ck_by_prefix_)
+        if (c.second.slot >= 0) ++used;
+    return fmt("%lld admissions looked up (%lld tokens resumed), %lld of them short of what was evicted by %lld tokens%s%s; snapshot "
+               "store %lld of %lld slots held by %lld session(s), retention '%s', snapshots released by retention %lld, evicted from a "
+               "full store %lld, reservations refused %lld; entries evicted %lld (ghosts %lld, snapshot ghosts %lld)",
+               (long long)pmr_.lookups, (long long)pmr_.resumed_tok, (long long)pmr_.lossy, (long long)pmr_.lost_tok,
+               by.empty() ? "" : ": ", by.c_str(), (long long)used, (long long)(kv_ ? kv_->checkpoint_slots() : 0),
+               (long long)ck_by_session_.size(), active_policy().name(), (long long)stats_.ckpt_retired, (long long)stats_.ckpt_lru,
+               (long long)stats_.ckpt_refused, (long long)stats_.evictions, (long long)pmr_.ghosts, (long long)pmr_.ck_ghosts);
 }
 
 std::string PrefixCache::report() const { return report_; }
@@ -354,6 +482,8 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
 
     if (departed && matched > 0 && map_.find(hs[(size_t)matched - 1])->second.n_children >= 2)
         hit.branch_at = (int32_t)(matched * block_size_);
+    const int64_t m0 = matched;   /* tp8 loop P82: the live chain, before the full hit's back-off and a cap */
+    const bool pmr_go = pmr_on_ && blocks_out && session != 0;
 
     /* Back a full hit off by one entry so one token remains to compute a logit from. */
     if (matched * block_size_ >= (int64_t)tokens.size() && matched > 0) --matched;
@@ -401,11 +531,13 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
      * scheduler resumes there (Scheduler::admit_one) and recomputes the tokens in between. */
     if (!has_linear_) {
         hit.n_linear_tokens = hit.n_attn_tokens;
+        if (pmr_go) pmr_account(hs, n_full, m0, hit, session, (int64_t)tokens.size());
         return hit;
     }
     const auto best = deepest(hit.n_attn_tokens);
     if (best == ck_by_prefix_.end()) {
         ++stats_.ckpt_misses;
+        if (pmr_go) pmr_account(hs, n_full, m0, hit, session, (int64_t)tokens.size());
         return hit;
     }
     hit.n_linear_tokens = (int32_t)best->second.pos;
@@ -415,6 +547,7 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
     handed_.push_back(best->first);
     ++stats_.ckpt_hits;
     if (session != 0) take_over(session, hs, hit.n_attn_tokens);
+    if (pmr_go) pmr_account(hs, n_full, m0, hit, session, (int64_t)tokens.size());
     return hit;
 }
 
@@ -858,6 +991,7 @@ int64_t PrefixCache::evict_lru(int64_t n) {
             }
             tiers_->forget(h);
         }
+        ghost_note(h, ev_site_);   /* tp8 loop P82 */
         map_.erase(it);
         ++done;
         ++stats_.evictions;
@@ -899,6 +1033,7 @@ int64_t PrefixCache::trim_sparing(int64_t n_entries,
             ++stats_.drops;
         } else {
             if (tiers_) tiers_->forget(h);
+            ghost_note(h, ev_site_);   /* tp8 loop P82 */
             map_.erase(m);
             ++stats_.evictions;
         }
@@ -1038,7 +1173,7 @@ int64_t PrefixCache::retain(uint64_t session) {
     std::vector<int64_t> pos;
     for (const auto& a : all) pos.push_back(a.first);
     std::vector<int64_t> keep;
-    policy_->select(pos, &keep);
+    active_policy().select(pos, &keep);   /* tp8 loop P82: fn4 pc_keep % 4 may choose another */
     /* A policy may return its keep set in any order; the lookup below needs it sorted. */
     std::sort(keep.begin(), keep.end());
     const uint64_t tip_made = all.empty() ? 0 : ck_by_prefix_.find(all.back().second)->second.made;
@@ -1058,8 +1193,9 @@ int64_t PrefixCache::retain(uint64_t session) {
         if (e->second.resumed > tip_made) { kept.push_back(a.second); continue; }
         RAD_DEBUG("prefix cache: snapshot at %lld of session %llu released by retention '%s' "
                   "(unused for %.1f s)", (long long)e->second.pos,
-                  (unsigned long long)e->second.session, policy_->name(),
+                  (unsigned long long)e->second.session, active_policy().name(),
                   idle_s(e->second.used_ns));
+        ck_ghost_note(e->first, e->second.pos, kPmrSnapRetain);   /* tp8 loop P82 */
         retire_ckpt(e);
         ++freed;
         ++stats_.ckpt_evictions;
@@ -1130,6 +1266,7 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
                       is_tip(*victim) ? "its tip" : "below its tip", idle_s(victim->used_ns));
             const BlockHash vh = victim->prefix;
             const uint64_t vs = victim->session;
+            ck_ghost_note(vh, victim->pos, kPmrSnapFull);   /* tp8 loop P82 */
             retire_ckpt(ck_by_prefix_.find(vh));
             ++stats_.ckpt_evictions;
             ++stats_.ckpt_lru;

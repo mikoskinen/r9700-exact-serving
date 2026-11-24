@@ -268,6 +268,32 @@ public:
     /* The drafter's refill window (CheckpointPolicy::set_floor), held across set_policy. */
     void set_drafter_floor(int64_t tokens);
     const CheckpointPolicy& policy() const { return *policy_; }
+    /* tp8 loop P82 (lever PCK, fn4 pc_keep % 4): the retention retain() runs, chosen at run time -- 0 the policy configure() /
+     * set_policy() installed, 1 geometric-backoff, 2 tip-only, 3 keep-all (made at configure, at the resolved interval, with the
+     * drafter floor). Takes effect at the next retention (a reservation that finds the store full). */
+    void set_policy_override(int p) { pol_over_ = (p >= 1 && p <= 3) ? p : 0; }
+    const CheckpointPolicy& active_policy() const { return pol_over_ > 0 && over_[pol_over_] ? *over_[pol_over_] : *policy_; }
+
+    /* tp8 loop P82: prefix miss accounting (RADIANCE_PC_MISS=1 at configure; off = nothing recorded, nothing printed). Every
+     * entry an eviction or a trim erases is remembered as a ghost (a direct-mapped table of 2^22 words: the key's high half
+     * and the site that erased it) and every snapshot retention or a full store takes as a snapshot ghost (its position and
+     * reason, the last 65,536); an admission's lookup (blocks wanted, a session) then walks its chain on through the ghosts
+     * to where it WOULD have resumed, and a shortfall is printed once a request ('prefix lookup (tp8 loop P82): ...') and
+     * counted by cause. The scheduler names the site of each eviction / trim it asks for (set_evict_site). */
+    enum { kPmrUnknown = 0, kPmrPrewait, kPmrGate, kPmrEnsure, kPmrOverdue, kPmrGrow, kPmrNoa, kPmrTrim, kPmrSnapRetain,
+           kPmrSnapFull, kPmrOther, kPmrN };
+    static const char* pmr_name(int c);
+    bool pmr_on() const { return pmr_on_; }
+    void set_pmr(bool on);
+    void set_evict_site(int site) { ev_site_ = site >= 0 && site < 8 ? site : 0; }
+    struct Pmr {
+        int64_t lookups = 0, resumed_tok = 0, lossy = 0, lost_tok = 0;
+        int64_t n[kPmrN] = {}, tok[kPmrN] = {};
+        int64_t ghosts = 0, ck_ghosts = 0;
+    };
+    const Pmr& pmr() const { return pmr_; }
+    /* One line's body: lookups, tokens resumed, tokens lost by cause, the snapshot store's state and evictions by reason. */
+    std::string pmr_summary() const;
 
     /* ---------------- full attention ---------------- */
     /* Longest cached prefix, in whole entries, plus the checkpoint that covers the linear state
@@ -643,6 +669,25 @@ private:
     mutable uint64_t clock_ = 0;
     std::unique_ptr<CheckpointPolicy> policy_;
     int64_t drafter_floor_ = 0;
+    /* tp8 loop P82 (lever PCK): the run-time retention choices (index 1..3), and the one in force (0: policy_) */
+    std::unique_ptr<CheckpointPolicy> over_[4];
+    int pol_over_ = 0;
+    /* tp8 loop P82 (RADIANCE_PC_MISS=1): ghosts and the accounting (mutable: lookup() is const) */
+    bool pmr_on_ = false;
+    int  ev_site_ = 0;
+    std::vector<uint64_t> ghost_;
+    struct CkGhost { int64_t pos = 0; int reason = 0; };
+    mutable std::unordered_map<BlockHash, CkGhost, BlockHashHash> ck_ghost_;
+    mutable std::vector<BlockHash> ck_ghost_ring_;
+    mutable size_t ck_ghost_at_ = 0;
+    mutable std::vector<uint64_t> pmr_seen_;
+    mutable size_t pmr_seen_at_ = 0;
+    mutable Pmr pmr_;
+    void ghost_note(const BlockHash& h, int site);
+    int  ghost_site(const BlockHash& h) const;
+    void ck_ghost_note(const BlockHash& h, int64_t pos, int reason) const;
+    void pmr_account(const std::vector<BlockHash>& hs, int64_t n_full, int64_t m0, const CacheHit& hit, uint64_t session,
+                     int64_t n_tok) const;
     mutable Stats stats_;
     std::string report_;
 };

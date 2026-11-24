@@ -3171,6 +3171,118 @@ TEST(a_full_store_evicts_the_least_recently_used_snapshot_tip_or_not) {
     CHECK_EQ(f.pc.stats().ckpt_evictions, 2ll);
 }
 
+/* tp8 loop P82 (lever PCK, fn4 pc_keep % 4): a full store's retention follows the run-time choice. The start's policy keep-all
+ * releases nothing and evicts the least recently used; with the override 1 (geometric-backoff) the same ninth reservation releases
+ * keep-all's ladder rungs (as checkpoint_retention_is_budgeted_and_keeps_the_tip) and evicts none; back to 0 = keep-all again. */
+TEST(p82_pc_keep_retention_override_runs_geometric_backoff_on_a_keep_all_store) {
+    for (int over : { 0, 1 }) {
+        Fixture f;
+        CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+        f.pc.set_policy(std::make_unique<KeepAll>());
+        auto prompt = tok_run(4343, 16 * 64);
+        const std::vector<BlockHash> hs = chain_of(prompt);
+        for (int i = 1; i <= 8; ++i) {
+            f.pc.begin_step();
+            int32_t s = -1;
+            CHECK_OK(f.pc.reserve_checkpoint(1, i * 64, hs[(size_t)(i * 4 - 1)], &s));
+        }
+        f.pc.set_policy_override(over);
+        CHECK(std::string(f.pc.active_policy().name()) == (over ? "geometric-backoff" : "keep-all"));
+        f.pc.begin_step();
+        int32_t s9 = -1;
+        CHECK_OK(f.pc.reserve_checkpoint(1, 9 * 64, hs[9 * 4 - 1], &s9));
+        CHECK_EQ(f.pc.checkpoints(1).back(), 9ll * 64);
+        CHECK_EQ(f.pc.stats().ckpt_retired, over ? 3ll : 0ll);
+        CHECK_EQ(f.pc.stats().ckpt_lru, over ? 0ll : 1ll);
+        f.pc.set_policy_override(0);
+        CHECK(std::string(f.pc.active_policy().name()) == "keep-all");
+        f.pc.set_policy_override(7);   /* out of range: the start's */
+        CHECK(std::string(f.pc.active_policy().name()) == "keep-all");
+    }
+}
+
+/* tp8 loop P82 (RADIANCE_PC_MISS): a later turn whose snapshots a full store gave to other sessions -- its entries still cached --
+ * resumes at 0 where it would have resumed at 128: counted once a request under 'a snapshot evicted from a full store'; off, nothing
+ * is counted. */
+TEST(p82_a_turn_whose_snapshots_a_full_store_took_is_counted_by_cause) {
+    for (bool on : { true, false }) {
+        Fixture f;
+        CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/4));
+        f.pc.set_policy(std::make_unique<KeepAll>());
+        f.pc.set_pmr(on);
+        const auto a = tok_run(6161, 16 * 9);
+        publish(f, 1, a, 16 * 8);
+        const std::vector<BlockHash> hs = chain_of(a);
+        ckpt_at(f, 1, hs, 64);
+        ckpt_at(f, 1, hs, 128);
+        /* four other sessions' snapshots fill the store: session 1's two are the least recently used */
+        for (uint64_t sess = 2; sess <= 5; ++sess) {
+            f.pc.begin_step();
+            BlockHash h = hs[3];
+            h.lo ^= 0x1000 + sess;
+            int32_t s = -1;
+            CHECK_OK(f.pc.reserve_checkpoint(sess, 64, h, &s));
+            f.pc.commit_checkpoint(h);
+        }
+        CHECK(f.pc.checkpoints(1).empty());
+        CHECK_EQ(f.pc.stats().ckpt_lru, 2ll);
+        auto next = a;
+        for (int32_t x : tok_run(7171, 16)) next.push_back(x);   /* the next turn: 160 tokens */
+        std::vector<std::vector<int32_t>> blocks;
+        f.pc.begin_step();
+        const CacheHit h1 = f.pc.lookup(next, {}, &blocks, nullptr, 77);
+        CHECK_EQ(h1.n_attn_tokens, 128);
+        CHECK_EQ(h1.n_linear_tokens, 0);
+        f.pc.begin_step();
+        (void)f.pc.lookup(next, {}, &blocks, nullptr, 77);   /* the same request again (its admission waited): not counted twice */
+        const PrefixCache::Pmr& m = f.pc.pmr();
+        if (on) {
+            CHECK_EQ(m.lookups, 1ll);
+            CHECK_EQ(m.lossy, 1ll);
+            CHECK_EQ(m.lost_tok, 128ll);
+            CHECK_EQ(m.n[PrefixCache::kPmrSnapFull], 1ll);
+            CHECK_EQ(m.tok[PrefixCache::kPmrSnapFull], 128ll);
+            CHECK(f.pc.pmr_summary().find("a snapshot evicted from a full store 1 / 128 tokens") != std::string::npos);
+        } else {
+            CHECK_EQ(m.lookups, 0ll);
+            CHECK_EQ(m.lossy, 0ll);
+        }
+    }
+}
+
+/* tp8 loop P82: entries the publish trim (site 7, the free reserve) erased cut a later turn's chain: no attention hit, while the
+ * ghosts say it would have resumed at its last whole entry below the prompt's end -- counted under 'entries trimmed for the free
+ * reserve'; an eviction with no site named is counted apart, and a fresh prompt (no chain, no ghosts) is no loss. */
+TEST(p82_entries_trimmed_for_the_reserve_are_named_as_a_later_turns_loss) {
+    for (int site : { 7, 0 }) {
+        Fixture f;
+        CHECK_OK(f.build(/*with_linear=*/false));
+        f.pc.set_pmr(true);
+        const auto a = tok_run(8181, 16 * 8);
+        publish(f, 1, a, 16 * 8);
+        f.kv.free_sequence(1);
+        f.pc.set_evict_site(site);
+        CHECK(f.pc.trim(100) > 0);
+        f.pc.set_evict_site(0);
+        CHECK_EQ(f.pc.size(), 0ll);
+        auto next = a;
+        for (int32_t x : tok_run(9191, 20)) next.push_back(x);
+        std::vector<std::vector<int32_t>> blocks;
+        f.pc.begin_step();
+        const CacheHit h = f.pc.lookup(next, {}, &blocks, nullptr, 88);
+        CHECK_EQ(h.n_attn_tokens, 0);
+        f.pc.begin_step();
+        (void)f.pc.lookup(tok_run(123456, 16 * 5), {}, &blocks, nullptr, 89);   /* fresh: no chain */
+        const PrefixCache::Pmr& m = f.pc.pmr();
+        CHECK_EQ(m.lookups, 2ll);
+        CHECK_EQ(m.lossy, 1ll);
+        CHECK_EQ(m.lost_tok, 128ll);
+        const int cause = site == 7 ? PrefixCache::kPmrTrim : PrefixCache::kPmrUnknown;
+        CHECK_EQ(m.n[cause], 1ll);
+        CHECK_EQ(m.tok[cause], 128ll);
+    }
+}
+
 TEST(a_snapshot_handed_out_this_step_is_not_evicted) {
     Fixture f;
     CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/1));
