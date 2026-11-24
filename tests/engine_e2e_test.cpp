@@ -3338,16 +3338,23 @@ TEST(preemption_by_recompute_continues_each_stream_exactly) {
  * compared to alone here; with tiers -- the cards -- the rejoin is the path, and qwen/EXACT-PRESSURE.md reads it.) */
 TEST(fn4_preempt_keep_without_a_host_tier_falls_back_to_recompute_cleanly) {
     REQUIRE(world().ok);
+    /* Qwen loop Q146 (round 70: this case's squeeze preempted 0 times once in suites r70a at workstation load ~10-25; the round56
+     * case's twin): up to kRounds squeezes on one start, round r with four fresh prompts of the same lengths (seeds 300 + 10 r +
+     * i; round 0 = the case's), until the engine counts a preemption; each round's streams checked against their own alone run */
+    const int kRounds = 4;
     for (const bool spec : { false, true }) {
-        std::vector<std::vector<int32_t>> prompts;
-        for (uint64_t i = 0; i < 4; ++i) prompts.push_back(prompt_ids(300 + i, 200 + 20 * i));
+        std::vector<std::vector<int32_t>> all[kRounds];
+        for (int r = 0; r < kRounds; ++r)
+            for (uint64_t i = 0; i < 4; ++i) all[r].push_back(prompt_ids(300 + 10 * (uint64_t)r + i, 200 + 20 * i));
+        const std::vector<std::vector<int32_t>>& prompts = all[0];
         std::vector<std::string> base = { "--num-speculative-tokens", spec ? "4" : "0" };
-        std::vector<std::vector<int32_t>> alone;
+        std::vector<std::vector<int32_t>> alone_r[kRounds];
         {
             Server s;
             REQUIRE(s.start(world().qwen35_kv, base));
-            for (const auto& p : prompts)
-                alone.push_back(tokens_of(post(s.port, "/completion", completion(p, 64))));
+            for (int r = 0; r < kRounds; ++r)
+                for (const auto& p : all[r])
+                    alone_r[r].push_back(tokens_of(post(s.port, "/completion", completion(p, 64))));
             CHECK_EQ(s.stop(), 0);
         }
         std::vector<std::string> args = base;
@@ -3378,21 +3385,28 @@ TEST(fn4_preempt_keep_without_a_host_tier_falls_back_to_recompute_cleanly) {
         env.push_back("RADIANCE_LOG=info");
         Server s;
         REQUIRE(s.start(world().qwen35_kv, args, env));
-        Call calls[4];
-        for (int i = 0; i < 4; ++i)
-            REQUIRE(calls[i].send(s.port, "POST", "/completion", completion(prompts[i], 64).dump()));
-        int same = 0;
-        for (int i = 0; i < 4; ++i) {
-            std::string body;
-            CHECK_EQ(calls[i].read(&body), 200);
-            const std::vector<int32_t> t = tokens_of(json::parse(body, nullptr, false));
-            if (t != alone[(size_t)i])
-                fprintf(stderr, "    spec %d prompt %d\n    alone    %s\n    together %s\n", (int)spec, i,
-                        show(alone[(size_t)i]).c_str(), show(t).c_str());
-            same += t == alone[(size_t)i];
-            CHECK_EQ(t.size(), alone[(size_t)i].size());
+        double n = 0;
+        int same = 0, rounds = 0;
+        for (int r = 0; r < kRounds && n <= 0; ++r, ++rounds) {
+            const std::vector<std::vector<int32_t>>& alone = alone_r[r];
+            Call calls[4];
+            for (int i = 0; i < 4; ++i)
+                REQUIRE(calls[i].send(s.port, "POST", "/completion", completion(all[r][(size_t)i], 64).dump()));
+            same = 0;
+            for (int i = 0; i < 4; ++i) {
+                std::string body;
+                CHECK_EQ(calls[i].read(&body), 200);
+                const std::vector<int32_t> t = tokens_of(json::parse(body, nullptr, false));
+                if (t != alone[(size_t)i])
+                    fprintf(stderr, "    spec %d round %d prompt %d\n    alone    %s\n    together %s\n", (int)spec, r, i,
+                            show(alone[(size_t)i]).c_str(), show(t).c_str());
+                same += t == alone[(size_t)i];
+                CHECK_EQ(t.size(), alone[(size_t)i].size());
+            }
+            CHECK(same >= 2);
+            n = metric(s.port, "vllm:num_preemptions_total");
         }
-        const double n = metric(s.port, "vllm:num_preemptions_total");
+        fprintf(stderr, "    spec %d: squeeze rounds %d of %d\n", (int)spec, rounds, kRounds);
         CHECK_EQ(s.stop(), 0);
         const std::string log = s.output();
         const bool kept = log.find("fn4 preempt_keep: request") != std::string::npos &&
@@ -3413,7 +3427,6 @@ TEST(fn4_preempt_keep_without_a_host_tier_falls_back_to_recompute_cleanly) {
         }
         CHECK(n > 0);
         CHECK(kept);
-        CHECK(same >= 2);
     }
 }
 
