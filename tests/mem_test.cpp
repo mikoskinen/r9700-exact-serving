@@ -3201,6 +3201,34 @@ TEST(p82_pc_keep_retention_override_runs_geometric_backoff_on_a_keep_all_store) 
     }
 }
 
+/* tp8 loop P87 (lever SRB on the pair; the Qwen line's PrefixCache::probe): probe = the tokens the lookup would let the next turn skip
+ * (with window / linear state: the deepest snapshot on the hit), with no effect on the cache -- no lookup counted, nothing handed out, the
+ * same answer twice, the lookup after it the same resume point; a cold prompt probes 0; a prompt on the chain below every snapshot 0. */
+TEST(p87_probe_is_the_lookups_resume_point_without_its_effects) {
+    Fixture f;
+    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/4));
+    const auto a = tok_run(6161, 16 * 9);
+    publish(f, 1, a, 16 * 8);
+    const std::vector<BlockHash> hs = chain_of(a);
+    ckpt_at(f, 1, hs, 64);
+    ckpt_at(f, 1, hs, 128);
+    auto next = a;
+    for (int32_t x : tok_run(7171, 16)) next.push_back(x);   /* the next turn: 160 tokens */
+    const int64_t lookups = f.pc.stats().lookups;
+    const int64_t hits = f.pc.stats().ckpt_hits;
+    CHECK_EQ(f.pc.probe(next, {}), (int64_t)128);
+    CHECK_EQ(f.pc.probe(next, {}), (int64_t)128);
+    CHECK_EQ(f.pc.stats().lookups, lookups);      /* the probes counted nothing */
+    CHECK_EQ(f.pc.stats().ckpt_hits, hits);
+    std::vector<std::vector<int32_t>> blocks;
+    f.pc.begin_step();
+    const CacheHit h = f.pc.lookup(next, {}, &blocks, nullptr, 0);
+    CHECK_EQ(h.n_linear_tokens, 128);
+    CHECK_EQ(f.pc.stats().lookups, lookups + 1);
+    CHECK_EQ(f.pc.probe(tok_run(40000, 16 * 6), {}), (int64_t)0);   /* cold */
+    CHECK_EQ(f.pc.probe(std::vector<int32_t>(a.begin(), a.begin() + 60), {}), (int64_t)0);   /* on the chain, below the first snapshot */
+}
+
 /* tp8 loop P82 (RADIANCE_PC_MISS): a later turn whose snapshots a full store gave to other sessions -- its entries still cached --
  * resumes at 0 where it would have resumed at 128: counted once a request under 'a snapshot evicted from a full store'; off, nothing
  * is counted. */

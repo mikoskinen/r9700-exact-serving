@@ -15139,3 +15139,119 @@ TEST(d97_hkt_beneath_the_agentx_lanes_set_serves_one_process_tokens) {
     CHECK(llog.find("pp_lead_seg + 524288 = lever LSO (tp8 loop D95): ON at start") != std::string::npos);
     CHECK(llog.find("(tp8 loop P86, LBA): LBG's walk runs before the admission walk") != std::string::npos);
 }
+
+/* tp8 loop P87 (lever SRB on the pair, fn4 sched_bi_srpt = core switch 125, RADIANCE_SCHED_BI_SRPT its start value): P86's state-cut bed
+ * (SWA window 24, snapshots restored on both nodes, a 700-token long head with follow-up turns and newcomers right behind it) under
+ * sched_bi_chunk 3 (the served form's chunking, RADIANCE_SCHED_BI_CHUNK=3) -- the control (SRB 0) and SRB 1 at 4 lanes BG 2 W(1,3) with
+ * LBG 2 + RBG 1, SRB with a 50-ms age bound beside LBA 256 + RBG 2 + SNH 1 + WSH 258 at W(1,3), SRB 1 beside LBA at W(0,2) and at 3 lanes
+ * BG 1 W(0,2), and one process with its prefix cache at SRB 1: 0 of 13 requests differ from one process (cache off), the KV copy
+ * byte-equal, the follower mirrors the restores; the run-end 'lever SRB' line counts the rule's choices (some not today's choice over
+ * the SRB arms), none at 0. Only WHEN a chunk runs moves (rule A). */
+TEST(p87_srb_short_rests_ahead_of_a_long_head_serve_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> swa = { "RADIANCE_LLAMA_TEST_SWA=24" };
+    const std::vector<int32_t> head = prompt_ids(86, 300), longp = prompt_ids(860, 700);
+    auto plus = [&](int seed, int n) {
+        std::vector<int32_t> v = head;
+        for (int32_t x : prompt_ids(seed, n)) v.push_back(x);
+        return v;
+    };
+    const std::vector<int32_t> f1 = plus(861, 56), f2 = plus(862, 100), f3 = plus(863, 52);
+    auto load = [&](int port) {
+        std::vector<std::vector<int32_t>> out(13);
+        out[0] = complete(port, head, 8);   /* primes the head's snapshots */
+        std::vector<std::future<void>> cl;
+        cl.push_back(std::async(std::launch::async, [&] { out[1] = complete(port, prompt_ids(864, 90), 64); }));
+        cl.push_back(std::async(std::launch::async, [&] { out[2] = complete(port, prompt_ids(865, 70), 64); }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        cl.push_back(std::async(std::launch::async, [&] { out[12] = complete(port, longp, 8); }));   /* the long head */
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        cl.push_back(std::async(std::launch::async, [&] { out[7] = complete(port, f3, 12); }));
+        cl.push_back(std::async(std::launch::async, [&] { out[3] = complete(port, f1, 12); }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        for (int k = 0; k < 4; ++k)
+            cl.push_back(std::async(std::launch::async, [&, k] { out[(size_t)(8 + k)] = complete(port, prompt_ids(866 + k, 48 + 2 * k), 8); }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        cl.push_back(std::async(std::launch::async, [&] { out[4] = complete(port, prompt_ids(870, 50), 10); }));
+        cl.push_back(std::async(std::launch::async, [&] { out[5] = complete(port, f2, 12); }));
+        cl.push_back(std::async(std::launch::async, [&] { out[6] = complete(port, prompt_ids(871, 56), 10); }));
+        for (auto& f : cl) f.get();
+        return out;
+    };
+    const std::vector<std::string> ext = { "--max-num-seqs", "12", "--max-num-batched-tokens", "64", "--max-model-len", "1024",
+                                           "--checkpoint-interval", "64" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", cat(ext, { "--no-prefix-cache" }), swa));
+        ref = load(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    struct Arm { const char* name; int lanes; const char* cut; int bg; int srb; std::vector<std::string> env; };
+    long long ahead_all = 0, chose_all = 0;
+    for (const Arm& a : { Arm{ "BI 3 + LBG 2 + RBG 1, SRB 0", 4, "1,3", 2, 0, { "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_LONG_BG=2" } },
+                          Arm{ "BI 3 + LBG 2 + RBG 1, SRB 1", 4, "1,3", 2, 1, { "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_LONG_BG=2" } },
+                          Arm{ "BI 3 + LBG 2 + LBA 256 + RBG 2 + SNH 1 + WSH 258, SRB 50 ms", 4, "1,3", 2, 50,
+                               { "RADIANCE_PP_BG_RESTORE=2", "RADIANCE_PP_LONG_BG=130", "RADIANCE_PP_SNAP_HEAD=1", "RADIANCE_PP_WAIT_STEAL=258" } },
+                          Arm{ "BI 3 + LBG 2 + LBA 256 + RBG 1, SRB 1", 4, "0,2", 2, 1, { "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_LONG_BG=130" } },
+                          Arm{ "BI 3 + LBG 1 + LBA 256 + RBG 1, SRB 1", 3, "0,2", 1, 1, { "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_LONG_BG=129" } },
+                          Arm{ "one process, its prefix cache, BI 3, SRB 1", 0, "", 0, 1, {} } }) {
+        const bool pair = a.lanes > 0;
+        std::vector<std::string> env = { "RADIANCE_LLAMA_TEST_SWA=24", "RADIANCE_SCHED_BI_CHUNK=3",
+                                         "RADIANCE_SCHED_BI_SRPT=" + std::to_string(a.srb) };
+        if (pair)
+            env = cat(env, { "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_READY_FIRST=1",
+                             "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_BG_LANE=" + std::to_string(a.bg) });
+        Serving sv;
+        REQUIRE(sv.start(a.cut, pair ? cat(ext, { "--pp-lanes", std::to_string(a.lanes) }) : ext, cat(env, a.env)));
+        const std::vector<std::vector<int32_t>> got = load(sv.port);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        if (pair) CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string llog = sv.lead.output(), flog = pair ? sv.fol.output() : std::string();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long rs = -1, sa = -1;
+        if (const size_t at = flog.find("checkpoint restore(s) and "); at != std::string::npos)
+            if (const size_t ls = flog.rfind("follower: ", at); ls != std::string::npos)
+                std::sscanf(flog.c_str() + ls, "follower: %lld checkpoint restore(s) and %lld save(s) mirrored", &rs, &sa);
+        long long chose = -1, ahead = -1, adm_ahead = -1, aged = -1;
+        int v = -1;
+        if (const size_t q = llog.rfind("two-node pipeline: lever SRB (fn4 sched_bi_srpt "); q != std::string::npos) {
+            (void)std::sscanf(llog.c_str() + q, "two-node pipeline: lever SRB (fn4 sched_bi_srpt %d now", &v);
+            const size_t b = llog.find("): ", q);
+            if (b != std::string::npos)
+                (void)std::sscanf(llog.c_str() + b, "): %lld decode-lane plans chose, %lld of them not today's choice (%lld waiting prompts "
+                                                    "admitted ahead of a running prefill), %lld by the age bound", &chose, &ahead, &adm_ahead, &aged);
+        }
+        /* one process: the scheduler's own line every 2,000 choices is all it prints; its counts are read from the prompts' order here */
+        const bool kv_equal = flog.find("NOT the owner's bytes") == std::string::npos;
+        fprintf(stderr, "    P87 %s%s%s, %d lanes BG %d, window 24, %s: %d of %zu requests differ from one process (cache off); KV copy %s; the "
+                        "follower mirrored %lld restore(s), %lld save(s); SRB line: v %d, %lld plans chose, %lld not today's (%lld ahead of a "
+                        "running prefill), %lld by the age bound\n", pair ? "W(" : "", a.cut, pair ? ")" : "one process", a.lanes, a.bg, a.name,
+                differ, ref.size(), kv_equal ? "byte-equal" : "DIFFERS", rs, sa, v, chose, ahead, adm_ahead, aged);
+        if (differ || !kv_equal) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK(kv_equal);
+        if (pair) {
+            CHECK(rs > 0);
+            if (a.srb > 0) {
+                CHECK_EQ(v, a.srb);
+                CHECK(chose >= 0);
+                if (chose > 0) chose_all += chose;
+                if (ahead > 0) ahead_all += ahead;
+            } else {
+                CHECK(llog.find("lever SRB") == std::string::npos);   /* off: no line names it */
+                CHECK(llog.find("tp8 loop P87") == std::string::npos);
+            }
+        }
+    }
+    fprintf(stderr, "    P87 SRB over the four pair arms: %lld plans chose, %lld not today's choice\n", chose_all, ahead_all);
+    CHECK(chose_all > 0);
+    CHECK(ahead_all > 0);
+}

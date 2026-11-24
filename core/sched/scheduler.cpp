@@ -959,6 +959,9 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.running = false;
     s.lent_hold = false;   /* tp8 M56 (lanes): a recycled slot holds nothing back */
     s.srf_kv = false;      /* tp8 loop P44 */
+    s.srb_est = -1;        /* tp8 loop P87 (the Qwen line's c6199839: a recycled slot starts with no estimate) */
+    s.srb_since_us = 0;
+    s.srb_refused_us = 0;
     s.pub_prompt = false;  /* tp8 loop D55: a recycled slot's request has not published its prompt */
     s.rp_toks.clear();     /* tp8 loop P57 (lever PRD): a recycled slot replays nothing */
     s.rp_at = 0;
@@ -3849,6 +3852,129 @@ void Scheduler::srf_choose(bool after_finish) {
     else if (lanes_->inbox_rows_locked(lane_) == 0) srf_wslot_ = pk.slot;
 }
 
+/* ------------------------------------------------------------------ tp8 loop P87: lever SRB on the pair, the fewest rows left first */
+/* fn4 sched_bi_srpt (the Qwen line's lever SRB, qfn-on-ds a5eef820 / 6afa33c3 / c6199839, there under BI 5 in one process only; here
+ * under BI 3 / 4 on one process or a pipeline's decode lane). Today a plan serves its running prompts first -- the first running
+ * prefill's BI chunk takes the step's prefill -- and admits by a FIFO walk that stops at a refused head, so a follow-up turn with a
+ * few thousand rows past its cached prefix waits behind every earlier prompt's whole prefill (lq308-agx, QUEUE R87: the <= 8-chunk
+ * prompts' TTFT 93 % at the scheduler). Here the step's prefill goes to the prompt with the fewest rows left: a running prefill by
+ * the rows to its prompt's end (n_computed is bumped past lent rows on a lane), a fresh waiting prompt (a card free, room in
+ * max_seqs, no preempted request waiting) by the rows past the prefix cache's probe (once a request, at most kSrbProbes a plan;
+ * unprobed = its whole prompt); ties: a running one, then the lower id. v >= 2: the longest-waiting prompt whose wait for its next
+ * chunk reached v ms goes first. A running choice plans first: the running prefills ahead of it sit the plan out (the ones behind may
+ * fill what its chunk leaves, as today). A waiting choice is admitted with every running prefill sitting out and the waiting prompts
+ * ahead of it keeping their places (srb_holds; the ones behind it may fill what it leaves, as today). Only WHEN a chunk runs changes:
+ * each is bi_chunk_plan's / admit_one's from its own request's state (rule A). The rule leaves the plan as today on a BG lane, under
+ * the --prefill-interleave hold, under lever DST / CBH / a NOA displacement / sched_srf, in a lone span step, and while a running
+ * prefill carries a restore, a cone replay, a decode-form replay or a bypass run. */
+void Scheduler::srb_choose(bool hold_prefill) {
+    srb_on_ = false;
+    srb_wslot_ = -1;
+    srb_sit_.clear();
+    srb_now_ = fn4::sched_bi_srpt();
+    const int v = srb_now_;
+    if (v <= 0 || (bi_chunk_ != 3 && bi_chunk_ != 4)) return;
+    if (lanes_ && (lanes_->is_bg(lane_) || lanes_->relay_bg(lane_))) return;   /* a BG lane holds no prompt of its own */
+    if (hold_prefill || srf_on_ || noa_disp_ || bypass_now_ > 0 || cbh_ms_ > 0 || cbh_on_) return;
+    if (cfg_.prefill_span > 1 && span_now_) return;   /* a lone prefill's span step: one prompt by design */
+    const int64_t now = srb_clock_ ? srb_clock_() : mono_us();
+    const int64_t age_us = v >= 2 ? (int64_t)v * 1000 : 0;
+    struct Pick { int32_t slot = -1; bool waiting = false; int64_t left = 0, since = 0; uint64_t id = 0; };
+    Pick best, aged;
+    auto consider = [&](int32_t slot, bool w, int64_t left, int64_t since, uint64_t id) {
+        if (age_us > 0 && now - since >= age_us &&
+            (aged.slot < 0 || since < aged.since || (since == aged.since && id < aged.id)))
+            aged = Pick{slot, w, left, since, id};
+        if (best.slot < 0 || left < best.left ||
+            (left == best.left && ((!w && best.waiting) || (w == best.waiting && id < best.id))))
+            best = Pick{slot, w, left, since, id};
+    };
+    int32_t first_pf = -1;   /* today's choice among the running: the first running prefill in running_'s order */
+    int n_pf = 0;
+    for (int32_t sl : running_) {
+        SchedReq& q = *reqs_[(size_t)sl];
+        if (!q.req || !q.running) continue;
+        const Request& rr = *q.req;
+        const int64_t tg = q.seq_len();
+        if (!(rr.n_computed < (int64_t)rr.prompt.size() || rr.n_computed + 1 < tg)) continue;   /* decoding */
+        if (q.bypass_run || q.ckpt_src >= 0 || q.rbh_pin >= 0 || rr.cr_end > rr.n_computed || q.rp_left() > 0 || rr.embed ||
+            rr.media || rr.token_scores)
+            return;   /* today's plan */
+        if (first_pf < 0) first_pf = sl;
+        ++n_pf;
+        const int64_t goal = std::max<int64_t>((int64_t)rr.prompt.size(), tg - 1);
+        if (q.srb_since_us == 0) q.srb_since_us = now;
+        consider(sl, false, std::max<int64_t>(1, goal - rr.n_computed), q.srb_since_us, rr.id);
+    }
+    bool w_ok = !waiting_.empty() && !free_cards_.empty() && (int64_t)running_.size() < cfg_.max_seqs;
+    if (w_ok)
+        for (int32_t w : waiting_) {
+            const SchedReq& x = *reqs_[(size_t)w];
+            if (x.req && x.req->state == ReqState::Preempted) { w_ok = false; break; }
+        }
+    if (w_ok) {
+        int probes = 0;
+        for (int32_t w : waiting_) {
+            SchedReq& ws = *reqs_[(size_t)w];
+            if (!ws.req || ws.req->media || ws.req->embed || ws.req->token_scores) continue;
+            if (ctx_limit_ > 0 && ws.seq_len() >= ctx_limit_) continue;
+            if (pub_hold_us_ > 0 && pub_holds(ws, false)) continue;   /* the D55b hold keeps it out: it cannot be admitted now */
+            if (ws.srb_refused_us != 0 && now - ws.srb_refused_us < kSrbRefuseUs) continue;
+            if (ws.srb_est < 0 && pc_ && cfg_.prefix_cache && probes < kSrbProbes) {
+                ++probes;
+                ++srb_n_[kSrbProbe];
+                const int64_t hit = pc_->probe(*ws.req);
+                ws.srb_est = hit >= 0 ? std::max<int64_t>(1, ws.seq_len() - hit) : ws.seq_len();
+            }
+            const int64_t est = ws.srb_est >= 0 ? ws.srb_est : ws.seq_len();
+            if (ws.srb_since_us == 0) ws.srb_since_us = srb_clock_ || ws.arrived_us <= 0 ? now : ws.arrived_us;
+            consider(w, true, est, ws.srb_since_us, ws.req->id);
+        }
+    }
+    const Pick& p = aged.slot >= 0 ? aged : best;
+    if (p.slot < 0) return;
+    ++srb_n_[kSrbSteps];
+    if (aged.slot >= 0) ++srb_n_[kSrbAged];
+    reqs_[(size_t)p.slot]->srb_since_us = 0;   /* it runs now: its wait starts again after */
+    if (p.waiting) {
+        /* today: the running prefills first, then the queue in its order -- the same choice only with no running prefill and the
+         * chosen at the queue's head */
+        if (n_pf == 0 && p.slot == waiting_[0]) return;
+        srb_on_ = true;
+        srb_wslot_ = p.slot;
+        for (int32_t sl : running_) {
+            const SchedReq& q = *reqs_[(size_t)sl];
+            if (!q.req || !q.running) continue;
+            const Request& rr = *q.req;
+            if (rr.n_computed < (int64_t)rr.prompt.size() || rr.n_computed + 1 < q.seq_len()) srb_sit_.push_back(sl);
+        }
+        ++srb_n_[kSrbAhead];
+        if (n_pf > 0) ++srb_n_[kSrbAdmitAhead];
+        srb_wrest_ = p.left;
+        srb_waged_ = aged.slot >= 0;
+    } else {
+        if (p.slot == first_pf) return;   /* today's choice */
+        srb_on_ = true;
+        for (int32_t sl : running_) {   /* the running prefills ahead of the chosen one sit the plan out */
+            if (sl == p.slot) break;
+            const SchedReq& q = *reqs_[(size_t)sl];
+            if (!q.req || !q.running) continue;
+            const Request& rr = *q.req;
+            if (rr.n_computed < (int64_t)rr.prompt.size() || rr.n_computed + 1 < q.seq_len()) srb_sit_.push_back(sl);
+        }
+        ++srb_n_[kSrbAhead];
+    }
+    if (srb_n_[kSrbSteps] - srb_logged_ >= 2000) {
+        srb_logged_ = srb_n_[kSrbSteps];
+        RAD_INFO("scheduler%s: fn4 sched_bi_srpt %d (lever SRB, tp8 loop P87): %lld plans chose, %lld not today's choice (%lld waiting "
+                 "prompts admitted ahead of a running prefill), %lld by the age bound, %lld prefix probes, %lld choices refused at "
+                 "admission, %lld admitted; running prefills sat out %lld plans", lanes_ ? fmt(" (lane %d)", lane_).c_str() : "", v,
+                 (long long)srb_n_[kSrbSteps], (long long)srb_n_[kSrbAhead], (long long)srb_n_[kSrbAdmitAhead],
+                 (long long)srb_n_[kSrbAged], (long long)srb_n_[kSrbProbe], (long long)srb_n_[kSrbRefused],
+                 (long long)srb_n_[kSrbAdmitted], (long long)srb_n_[kSrbOut]);
+    }
+}
+
 /* ------------------------------------------------------------------ the step */
 const RadBatch* Scheduler::step() {
     const uint64_t hn_t0 = hn_on_ ? hn_ns() : 0;   /* qfn-on-ds Q92: the step-host note (RADIANCE_LOG_STEP_HOST) */
@@ -4145,6 +4271,9 @@ const RadBatch* Scheduler::step() {
             }
         noa_disp_ = starved && others > 0 && !blocked;
     }
+    /* tp8 loop P87 (lever SRB on the pair, fn4 sched_bi_srpt): the step's prefill to the prompt with the fewest rows left (srb_choose);
+     * 0 = today's plan below, untouched */
+    srb_choose(hold_prefill);
 
     /* A mixed step takes drafts like any other: the linear blocks run the recurrent path over its
      * decode rows and the chunked path over its prefill rows, so a verifying row rolls back as in
@@ -4167,11 +4296,11 @@ const RadBatch* Scheduler::step() {
             const Request& rr = *reqs_[(size_t)slot]->req;
             const int64_t tg = reqs_[(size_t)slot]->seq_len();
             const bool pf = (rr.n_computed < (int64_t)rr.prompt.size()) || (rr.n_computed + 1 < tg);
-            if (pf && srf_sits_out(slot)) continue;   /* tp8 loop P44: those the rule leaves out take no share of the step */
+            if (pf && (srf_sits_out(slot) || srb_sits_out(slot))) continue;   /* tp8 loop P44 / P87: those a rule leaves out take no share */
             if (pf) ++behind_pf; else behind_dec += dec_row_tok;
         }
     }
-    const bool admit_waits = share_step && (srf_on_ ? srf_nw > 0 : !waiting_.empty()) && !free_cards_.empty() &&
+    const bool admit_waits = share_step && (srf_on_ ? srf_nw > 0 : !waiting_.empty()) && !free_cards_.empty() &&   /* P87: SRB's choice waits */
                              (int64_t)running_.size() < cfg_.max_seqs;
     /* The first prefill chunk held back this step (its index in plan_.e before the sort) and what
      * it would have taken: whatever the work it made room for did not use goes back to it. */
@@ -4208,6 +4337,14 @@ const RadBatch* Scheduler::step() {
         if (prefill && srf_sits_out(slot)) {
             ++s.lst.srf_out;
             ++srf_n_[kSrfOut];
+            ++i;
+            continue;
+        }
+        /* tp8 loop P87 (lever SRB): a running prompt with more rows left than the rule's choice sits this plan out (planned unchanged at
+         * the next) */
+        if (prefill && srb_sits_out(slot)) {
+            ++s.lst.srb_out;
+            ++srb_n_[kSrbOut];
             ++i;
             continue;
         }
@@ -4480,7 +4617,7 @@ const RadBatch* Scheduler::step() {
             const int64_t target = s.seq_len();
             if (!(r.n_computed < (int64_t)r.prompt.size() || r.n_computed + 1 < target)) continue;
             if (noa_disp_ && !s.noa_starved) continue;   /* displaced this step */
-            if (srf_sits_out(slot)) continue;            /* tp8 loop P44 */
+            if (srf_sits_out(slot) || srb_sits_out(slot)) continue;   /* tp8 loop P44 / P87 */
             bool in = false;
             for (const StepEntry& pe : plan_.e) in = in || pe.slot == slot;
             if (in) continue;
@@ -4604,6 +4741,8 @@ const RadBatch* Scheduler::step() {
             if (noa_disp_ && !s.noa_starved) { adm_note(s, kAwOther); ++at; continue; }
             /* tp8 loop P44 (fn4 sched_srf 2): a waiting prompt not ahead of the chosen one keeps its place */
             if (srf_holds(s)) { adm_note(s, kAwOther); ++at; continue; }
+            /* tp8 loop P87 (lever SRB): a waiting prompt ahead of the rule's choice keeps its place this plan */
+            if (srb_holds(s)) { adm_note(s, kAwOther); ++at; continue; }
             /* tp8 loop D55b (RADIANCE_SCHED_PUB_HOLD_MS): a running sibling is computing this prompt's head -- wait for it */
             if (pub_hold_us_ > 0 && pub_holds(s)) {
                 if (!s.pub_held) { s.pub_held = true; ++pub_hold_n_; }
@@ -4642,6 +4781,17 @@ const RadBatch* Scheduler::step() {
             /* tp8 loop P44: the KV valve for a chosen waiting prompt the pool cannot take now (it chooses nobody until admitted) */
             if (as == RAD_OK) s.srf_kv = false;
             else if (as == kAdmitWait && srf_on_ && slot == srf_wslot_) s.srf_kv = true;
+            /* tp8 loop P87 (lever SRB): the rule's choice admitted, or refused (not chosen again for kSrbRefuseUs) */
+            if (srb_on_ && slot == srb_wslot_) {
+                if (as == RAD_OK) {
+                    ++srb_n_[kSrbAdmitted];
+                    s.lst.srb = (int16_t)(1 + (srb_waged_ ? 2 : 0));
+                    s.lst.srb_rest = srb_wrest_;
+                } else {
+                    s.srb_refused_us = srb_clock_ ? srb_clock_() : mono_us();
+                    ++srb_n_[kSrbRefused];
+                }
+            }
             /* lever DST: a request the bypass does not take keeps its place for the next ordinary admission, and the
              * walk asks the one behind it */
             if (bypass && as != RAD_OK) { adm_note(s, kAwHold); ++at; continue; }
@@ -4763,7 +4913,7 @@ const RadBatch* Scheduler::step() {
                 if (room < std::max<int64_t>(geo_.quantum, 1)) break;
                 const int32_t slot = waiting_[i];
                 SchedReq& s = *reqs_[(size_t)slot];
-                if (!s.req || s.req->embed || s.req->media || s.req->state == ReqState::Preempted || s.lba_no || srf_holds(s) ||
+                if (!s.req || s.req->embed || s.req->media || s.req->state == ReqState::Preempted || s.lba_no || srf_holds(s) || srb_holds(s) ||
                     (pub_hold_us_ > 0 && pub_holds(s)) || (noa_disp_ && !s.noa_starved) ||
                     (ctx_limit_ > 0 && s.seq_len() >= ctx_limit_)) {
                     kept = true;
