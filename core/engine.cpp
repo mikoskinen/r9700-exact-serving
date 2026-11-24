@@ -3020,6 +3020,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
             }
             /* Back to rank 0's device: the admission continues by growing rank 0's pool. */
             if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+            dbg_inf_restore_check(jobs, ok);   /* tp8 loop P97 round 91 (RADIANCE_DEBUG_PP_INFLIGHT, debug; off: nothing) */
             /* tp8 loop P85 (lever HKT): the chain rank 0 reserved, to the follower node before the step that reads it */
             (void)pp_tier_send(true, jobs, nullptr);
             ranks_[0]->tierx.report_pass(jobs, ok, rad_mono_ns());

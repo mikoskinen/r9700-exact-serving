@@ -252,7 +252,9 @@ bool node_own_env(const std::string& k) {
     /* tp8 loop P60: RADIANCE_PREFIX_RESET_TRIM is the leader's scheduler's -- when its reset hands the allocator's free lists back */
     static const char* own_key[] = { "RADIANCE_DS41_DSPARK_SHORT", "RADIANCE_DRAFT_SHORT_TIERS", "RADIANCE_STUCK_EXIT_S",
                                      "RADIANCE_DEBUG_HANG_STEP", "RADIANCE_RPF", "RADIANCE_SCHED_PREEMPT_REPLAY",
-                                     "RADIANCE_PREFIX_RESET_TRIM" };
+                                     "RADIANCE_PREFIX_RESET_TRIM",
+                                     /* tp8 loop P97 round 91: the leader's debug of its own scheduler's frees (no byte changes) */
+                                     "RADIANCE_DEBUG_PP_INFLIGHT" };
     for (const char* o : own_key)
         if (k == o) return true;
     return false;
@@ -1457,7 +1459,7 @@ void Engine::pp_close(const char* why) {
                  (long long)pp_tier_jobs_[0], (long long)pp_tier_frames_[1], (long long)pp_tier_jobs_[1]);
     if (pp_kv_tier_ && ranks_[0]->tierx.stats().restore_fenced > 0)   /* tp8 loop P97 round 90 */
         RAD_INFO("two-node pipeline: host KV tier: %lld restore(s) on rank 0 waited for its compute stream first "
-                 "(RADIANCE_KV_TIER_RESTORE_FENCE=1, tp8 loop P97)", (long long)ranks_[0]->tierx.stats().restore_fenced);
+                 "(RADIANCE_KV_TIER_RESTORE_FENCE=1 / 2, tp8 loop P97)", (long long)ranks_[0]->tierx.stats().restore_fenced);
 }
 
 /* ================================================================== tp8 S6: checkpoints, the KV-copy check */
@@ -1865,6 +1867,150 @@ void Engine::pp_tier_journal(int64_t tag, int64_t seq, int64_t step, const int32
     if (nw > 0) (void)std::fwrite(w, sizeof(int32_t), (size_t)nw, pp_tj_);
     std::fflush(pp_tj_);
     pp_tj_bytes_ += add;
+}
+
+/* ================================================================== tp8 loop P97 round 91: RADIANCE_DEBUG_PP_INFLIGHT (debug, leader) */
+/* Reads the env once (the lane loop's start); on: every paged group the prefix cache's entries hold, a counter a block. */
+void Engine::dbg_inf_init() {
+    if (dbg_inf_mode_ >= 0) return;
+    dbg_inf_mode_ = 0;
+    const char* v = std::getenv("RADIANCE_DEBUG_PP_INFLIGHT");
+    if (!v || !*v || !std::strcmp(v, "0")) return;
+    if (std::strcmp(v, "1") != 0 && std::strcmp(v, "2") != 0) {
+        RAD_WARN("two-node pipeline: RADIANCE_DEBUG_PP_INFLIGHT=%s: only 1, or 2 (the control) -- off (tp8 loop P97)", v);
+        return;
+    }
+    if (!pp_link_ || !pp_leader()) {
+        RAD_WARN("two-node pipeline: RADIANCE_DEBUG_PP_INFLIGHT=%s is the leader's (its scheduler frees the blocks) -- off here", v);
+        return;
+    }
+    KVManager& kv = ranks_[0]->kv;
+    dbg_inf_gi_.assign(kv.plans().size(), -1);
+    std::string names;
+    for (int32_t g : ranks_[0]->prefix.entry_groups()) {
+        if (g < 0 || (size_t)g >= dbg_inf_gi_.size() || dbg_inf_gi_[(size_t)g] >= 0) continue;
+        const KVGroupPlan* p = kv.plan(g);
+        if (!p || !p->paged() || p->block_size <= 0 || p->n_blocks <= 0) continue;
+        dbg_inf_gi_[(size_t)g] = (int32_t)dbg_inf_g_.size();
+        dbg_inf_g_.push_back(g);
+        dbg_inf_cnt_.emplace_back((size_t)p->n_blocks, (uint16_t)0);
+        names += (names.empty() ? "" : ", ") + p->name + (p->zero ? " (zero here)" : "");
+    }
+    if (dbg_inf_g_.empty()) {
+        RAD_WARN("two-node pipeline: RADIANCE_DEBUG_PP_INFLIGHT=%s: no prefix-cache group to track -- off (tp8 loop P97)", v);
+        return;
+    }
+    dbg_inf_mode_ = v[0] - '0';
+    kv.set_free_hook(&Engine::dbg_inf_free_cb, this);
+    RAD_INFO("two-node pipeline: RADIANCE_DEBUG_PP_INFLIGHT=%d (tp8 loop P97, debug)%s: the blocks of %s that each lane step in "
+             "flight writes are held from its head to its collect; the stop line counts blocks freed, and blocks a host-tier restore "
+             "chain wrote, while a step in flight writes them", dbg_inf_mode_,
+             dbg_inf_mode_ == 2 ? " -- THE CONTROL: a step's blocks are never let go, so every reuse counts" : "", names.c_str());
+}
+
+/* The step's write set: each entry's rows [ctx_len, ctx_len + n_tokens) in every tracked group, from rank 0's tables (as planned). */
+void Engine::dbg_inf_record(int lane, const RadBatch* b) {
+    if (dbg_inf_mode_ <= 0 || !b) return;
+    std::vector<std::pair<int32_t, int32_t>> w;
+    std::string who = fmt("lane %d step %d (", lane, b->step);
+    {
+        const auto lk = sched_.hold();
+        const KVManager& kv = ranks_[0]->kv;
+        int n = 0;
+        for (const StepEntry& e : sched_of(lane).plan().e) {
+            if (e.n_tokens <= 0 || !kv.has_sequence(e.seq)) continue;
+            if (n++ < 6) who += fmt("%srequest %llu rows [%d, %d)%s", n > 1 ? ", " : "", (unsigned long long)e.seq, e.ctx_len,
+                                    e.ctx_len + e.n_tokens, e.is_prefill ? " prompt" : "");
+            for (size_t gi = 0; gi < dbg_inf_g_.size(); ++gi) {
+                const int32_t g = dbg_inf_g_[gi];
+                const KVGroupPlan* p = kv.plan(g);
+                const std::vector<int32_t>& t = kv.block_table(e.seq, g);
+                const int64_t first = kv.first_block_pos(e.seq, g) / p->block_size;
+                const int64_t lo = (int64_t)e.ctx_len / p->block_size - first;
+                const int64_t hi = ((int64_t)e.ctx_len + e.n_tokens - 1) / p->block_size - first;
+                for (int64_t i = std::max<int64_t>(0, lo); i <= hi && i < (int64_t)t.size(); ++i)
+                    if (t[(size_t)i] >= 0 && (size_t)t[(size_t)i] < dbg_inf_cnt_[gi].size()) w.emplace_back((int32_t)gi, t[(size_t)i]);
+            }
+        }
+        if (n > 6) who += fmt(", %d more", n - 6);
+        who += ")";
+    }
+    std::lock_guard<std::mutex> lk(dbg_inf_mu_);
+    for (const auto& x : w) {
+        uint16_t& c = dbg_inf_cnt_[(size_t)x.first][(size_t)x.second];
+        if (c < 65535) ++c;
+    }
+    ++dbg_inf_steps_;
+    dbg_inf_max_ = std::max<int64_t>(dbg_inf_max_, (int64_t)w.size());
+    auto& v = dbg_inf_step_[b->step];
+    v.insert(v.end(), w.begin(), w.end());
+    dbg_inf_who_[b->step] = who;
+}
+
+/* At the step's collect, before its commit frees anything (=2, the control: the counts stay). */
+void Engine::dbg_inf_release(const RadBatch* b) {
+    if (dbg_inf_mode_ <= 0 || !b) return;
+    std::lock_guard<std::mutex> lk(dbg_inf_mu_);
+    auto it = dbg_inf_step_.find(b->step);
+    if (it == dbg_inf_step_.end()) return;
+    if (dbg_inf_mode_ == 1)
+        for (const auto& x : it->second) {
+            uint16_t& c = dbg_inf_cnt_[(size_t)x.first][(size_t)x.second];
+            if (c > 0) --c;
+        }
+    dbg_inf_step_.erase(it);
+    dbg_inf_who_.erase(b->step);
+}
+
+std::string Engine::dbg_inf_owner(int32_t gi, int32_t block) {
+    for (const auto& [step, v] : dbg_inf_step_)
+        for (const auto& x : v)
+            if (x.first == gi && x.second == block) {
+                const auto w = dbg_inf_who_.find(step);
+                return w == dbg_inf_who_.end() ? fmt("step %lld", (long long)step) : w->second;
+            }
+    return dbg_inf_mode_ == 2 ? std::string("a step collected before (the control keeps its count)") : std::string("a step in flight");
+}
+
+void Engine::dbg_inf_free_cb(void* ctx, int32_t group, int32_t block, const char* site) {
+    Engine* e = static_cast<Engine*>(ctx);
+    std::lock_guard<std::mutex> lk(e->dbg_inf_mu_);
+    if (group < 0 || (size_t)group >= e->dbg_inf_gi_.size()) return;
+    const int32_t gi = e->dbg_inf_gi_[(size_t)group];
+    if (gi < 0 || block < 0 || (size_t)block >= e->dbg_inf_cnt_[(size_t)gi].size() || e->dbg_inf_cnt_[(size_t)gi][(size_t)block] == 0)
+        return;
+    ++e->dbg_inf_freed_;
+    ++e->dbg_inf_sites_[site ? site : "?"];
+    if (e->dbg_inf_logged_ < 16) {
+        ++e->dbg_inf_logged_;
+        const KVGroupPlan* p = e->ranks_[0]->kv.plan(group);
+        RAD_ERR("two-node pipeline: RADIANCE_DEBUG_PP_INFLIGHT (tp8 loop P97): block %d of %s went free (KVManager::%s) while %s "
+                "writes it", (int)block, p ? p->name.c_str() : "?", site ? site : "?", e->dbg_inf_owner(gi, block).c_str());
+    }
+}
+
+/* A restore chain rank 0 reserved (its jobs' block ids, one a cached group): the blocks a step in flight writes. */
+void Engine::dbg_inf_restore_check(const std::vector<TierJob>& jobs, const std::vector<char>& ok) {
+    if (dbg_inf_mode_ <= 0) return;
+    const std::vector<int32_t>& cg = ranks_[0]->prefix.entry_groups();
+    std::lock_guard<std::mutex> lk(dbg_inf_mu_);
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        if (i >= ok.size() || !ok[i] || jobs[i].blocks.size() != cg.size()) continue;
+        for (size_t k = 0; k < cg.size(); ++k) {
+            const int32_t g = cg[k], b = jobs[i].blocks[k];
+            if (g < 0 || (size_t)g >= dbg_inf_gi_.size() || b < 0) continue;
+            const int32_t gi = dbg_inf_gi_[(size_t)g];
+            if (gi < 0 || (size_t)b >= dbg_inf_cnt_[(size_t)gi].size() || dbg_inf_cnt_[(size_t)gi][(size_t)b] == 0) continue;
+            ++dbg_inf_restored_;
+            if (dbg_inf_logged_ < 16) {
+                ++dbg_inf_logged_;
+                const KVGroupPlan* p = ranks_[0]->kv.plan(g);
+                RAD_ERR("two-node pipeline: RADIANCE_DEBUG_PP_INFLIGHT (tp8 loop P97): a host-tier restore chain wrote block %d of %s "
+                        "(host slot %d) while %s writes it", (int)b, p ? p->name.c_str() : "?", (int)jobs[i].host_slot,
+                        dbg_inf_owner(gi, b).c_str());
+            }
+        }
+    }
 }
 
 /* The leader: [n, then per copied layer: group, layer, blocks, crc, bytes] after trunk step pp_steps_shipped_ (form 0:

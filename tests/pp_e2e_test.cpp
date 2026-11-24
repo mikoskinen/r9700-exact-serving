@@ -17340,7 +17340,8 @@ TEST(p97d_hkt_tier_verify_on_the_follower_keys_its_round_trips_by_host_slot) {
  * publish (the AgentX starts' RADIANCE_SCHED_PUB_PROMPT=2). Claims: every request = one process's tokens (default pool, no tier, no
  * preemption), preemptions > 0 and the PRD replay lines, restore chains > 0 and equal on both nodes, both exit 0, no E line, the KV
  * copies 0 differ. Control: the leader's inbound store left out (RADIANCE_PP_TEST_TCOPY_SKIP=1) -> the check names the inbound layer. */
-TEST(p97e_hkt_with_an_inbound_kv_copy_under_preemption_keeps_the_copies_and_one_process_tokens) {
+/* the bed; variant 0 = P97e's arms, 1 = P97f's (RADIANCE_DEBUG_PP_INFLIGHT + the narrow restore fence) */
+static void p97e_bed(int variant) {
     REQUIRE(world().ok);
     const std::vector<std::string> tier_args = p85_tier_args();
     REQUIRE(!tier_args.empty());
@@ -17406,21 +17407,29 @@ TEST(p97e_hkt_with_an_inbound_kv_copy_under_preemption_keeps_the_copies_and_one_
         tok.push_back(complete(port, h, 10));
         return tok;
     };
-    struct Arm { const char* name; int lanes; bool best, skip; };
+    struct Arm { const char* name; int lanes; bool best, skip; int inflight = 0, fence = 0; };
     const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0",
                                              "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
     std::vector<std::vector<int32_t>> ref;
     long long n_ref = -1;
     int ctl_named = -1;
     long long pre_all = 0, restores_all = 0;
-    for (const Arm a : { Arm{ "3 lanes W(1,3), both copies, D55b publish, PRD", 3, false, false },
-                         Arm{ "4 lanes BG 2 W(1,3), both copies, best set, D55b publish, PRD", 4, true, false },
-                         Arm{ "3 lanes W(1,3), the leader's inbound store left out (ctl)", 3, false, true } }) {
+    const std::vector<Arm> arms = variant == 0
+        ? std::vector<Arm>{ Arm{ "3 lanes W(1,3), both copies, D55b publish, PRD", 3, false, false },
+                            Arm{ "4 lanes BG 2 W(1,3), both copies, best set, D55b publish, PRD", 4, true, false },
+                            Arm{ "3 lanes W(1,3), the leader's inbound store left out (ctl)", 3, false, true } }
+        : std::vector<Arm>{ Arm{ "3 lanes W(1,3), PRD + D55b, in-flight check, restore fence 2", 3, false, false, 1, 2 },
+                            Arm{ "4 lanes BG 2 W(1,3), best set, PRD + D55b, in-flight check", 4, true, false, 1, 0 },
+                            Arm{ "3 lanes W(1,3), PRD + D55b, the in-flight check's control (=2)", 3, false, false, 2, 0 } };
+    long long inf_ctl_freed = -1, inf_ctl_restored = -1;
+    for (const Arm& a : arms) {
         std::vector<std::string> env = cat(cat(base, tcopy), { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) });
         if (a.best) env = cat(env, kBest);
         if (a.skip) env.push_back("RADIANCE_PP_TEST_TCOPY_SKIP=1");
+        if (a.fence) env.push_back("RADIANCE_KV_TIER_RESTORE_FENCE=" + std::to_string(a.fence));
         const std::vector<std::string> ex = cat({ "--max-num-seqs", "8", "--pp-lanes", std::to_string(a.lanes) }, tier_args);
         Serving pp;
+        if (a.inflight) pp.lenv_more = { "RADIANCE_DEBUG_PP_INFLIGHT=" + std::to_string(a.inflight) };
         REQUIRE(pp.start("1,3", ex, env));
         const long long n = pool_in(pp.lead.output());
         REQUIRE(n > 0);
@@ -17478,6 +17487,53 @@ TEST(p97e_hkt_with_an_inbound_kv_copy_under_preemption_keeps_the_copies_and_one_
             ctl_named = named_in > 0 || differ > 0 ? 1 : 0;
             continue;
         }
+        /* tp8 loop P97 round 91: the in-flight check's stop line (leader) and the fenced restores (rank 0 of each node) */
+        long long inf_mode = -1, inf_steps = -1, inf_max = -1, inf_freed = -1, inf_restored = -1;
+        if (a.inflight) {
+            const char* ih = "RADIANCE_DEBUG_PP_INFLIGHT=";
+            for (size_t q = 0; (q = llog.find(ih, q)) != std::string::npos; ++q) {
+                long long m = -1, st = -1, mx = -1, fr = -1;
+                if (std::sscanf(llog.c_str() + q + std::strlen(ih), "%lld (tp8 loop P97): %lld lane steps tracked (up to %lld blocks a step); "
+                                                                    "%lld blocks went free", &m, &st, &mx, &fr) == 4) {
+                    inf_mode = m;
+                    inf_steps = st;
+                    inf_max = mx;
+                    inf_freed = fr;
+                    const size_t r = llog.find("; ", llog.find("went free", q) + 1);
+                    if (r != std::string::npos) (void)std::sscanf(llog.c_str() + r, "; %lld blocks a host-tier restore", &inf_restored);
+                }
+            }
+            fprintf(stderr, "      in-flight check =%d: %lld lane steps tracked (up to %lld blocks a step), %lld blocks freed while in flight, %lld "
+                            "restored over in-flight blocks\n", a.inflight, inf_steps, inf_max, inf_freed, inf_restored);
+        }
+        long long fen_l = -1, fen_f = -1;
+        if (a.fence) {
+            const char* fh = "host KV tier: ";
+            for (const auto& pr : { std::make_pair(&llog, &fen_l), std::make_pair(&flog, &fen_f) })
+                for (size_t q = 0; (q = pr.first->find(fh, q)) != std::string::npos; ++q)
+                    (void)std::sscanf(pr.first->c_str() + q + std::strlen(fh), "%lld restore(s) on rank 0 waited", pr.second);
+            fprintf(stderr, "      restore fence =%d: rank 0 fenced leader %lld, follower %lld (chains %lld)\n", a.fence, fen_l, fen_f, ls[2]);
+        }
+        static const std::string kInfE = "two-node pipeline: RADIANCE_DEBUG_PP_INFLIGHT (tp8 loop P97): ";
+        if (a.inflight == 2) {   /* the control: every reuse of a block once written counts; the tokens / copies stay right */
+            inf_ctl_freed = inf_freed;
+            inf_ctl_restored = inf_restored;
+            elines = 0;          /* its E lines are the check's own hits */
+            for (const std::string* lg : { &llog, &flog })
+                for (size_t q = 0; (q = lg->find("\nE ", q)) != std::string::npos; ++q)
+                    if (lg->compare(q + 3, kInfE.size(), kInfE) != 0) ++elines;
+        }
+        if (a.inflight == 1) {
+            CHECK_EQ(inf_mode, 1LL);
+            CHECK(inf_steps > 0);
+            CHECK_EQ(inf_freed, 0LL);
+            CHECK_EQ(inf_restored, 0LL);
+        }
+        if (a.fence) {
+            CHECK(llog.find("RADIANCE_KV_TIER_RESTORE_FENCE=2") != std::string::npos);
+            CHECK_EQ(fen_l, ls[2]);
+            CHECK_EQ(fen_f, fs[2]);
+        }
         if (differ || lrc || frc || elines || kdiff)
             fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
         pre_all += (long long)pre;
@@ -17493,10 +17549,24 @@ TEST(p97e_hkt_with_an_inbound_kv_copy_under_preemption_keeps_the_copies_and_one_
         CHECK(checks > 0);
         CHECK_EQ(kdiff, 0);
     }
-    fprintf(stderr, "    P97e: %lld preemption(s) and %lld restore chain(s) over the arms; the control (no inbound store) %s\n", pre_all,
-            restores_all, ctl_named > 0 ? "is caught" : "is NOT caught (a weak bed)");
-    CHECK_EQ(ctl_named, 1);
+    if (variant == 0) {
+        fprintf(stderr, "    P97e: %lld preemption(s) and %lld restore chain(s) over the arms; the control (no inbound store) %s\n", pre_all,
+                restores_all, ctl_named > 0 ? "is caught" : "is NOT caught (a weak bed)");
+        CHECK_EQ(ctl_named, 1);
+    } else {
+        fprintf(stderr, "    P97f: %lld preemption(s) and %lld restore chain(s) over the arms; the in-flight check's control (=2): %lld blocks "
+                        "freed, %lld restored over blocks a step once wrote (%s)\n", pre_all, restores_all, inf_ctl_freed, inf_ctl_restored,
+                inf_ctl_freed > 0 ? "the check sees reuse" : "the check sees NOTHING (a weak check)");
+        CHECK(inf_ctl_freed > 0);
+    }
 }
+TEST(p97e_hkt_with_an_inbound_kv_copy_under_preemption_keeps_the_copies_and_one_process_tokens) { p97e_bed(0); }
+/* tp8 loop P97 round 91: P97e's bed with RADIANCE_DEBUG_PP_INFLIGHT=1 on the leader (each lane step's write set in the prefix cache's
+ * groups held from its head to its collect; the stop line counts blocks freed / restored over while a step in flight writes them:
+ * 0 / 0 here) -- at 3 lanes also RADIANCE_KV_TIER_RESTORE_FENCE=2 on both nodes (the narrow fence: only the restore's scatter waits for
+ * the compute stream; every chain fenced on rank 0 of each node); the tokens = one process's, the KV copies 0 differ, both exit 0, no
+ * E line. Control: =2 (a step's blocks never let go) -> blocks freed > 0 (the check sees reuse), the tokens still one process's. */
+TEST(p97f_hkt_in_flight_check_and_the_narrow_restore_fence_under_preemption) { p97e_bed(1); }
 
 /* tp8 loop D109 (the room refusals' cause, reads only): D93's bed at the pool's ceiling (the long prompt L refused by the room gate
  * while the decoders hold the pool) through the pair in BEST's shape (4 lanes BG 2, W(1,3), the KV-copy check), gate 4 (GEV; AGR's

@@ -756,6 +756,16 @@ int KVManager::grab_block(int32_t g, int32_t* out) {
     return RAD_E_FULL;
 }
 
+/* tp8 loop P97 round 91 (debug): names the outermost KVManager entry point dropping blocks for free_hook_ while it runs */
+namespace {
+struct FreeSite {
+    const char*& r;
+    const char*  o;
+    FreeSite(const char*& site, const char* name) : r(site), o(site) { if (!r) r = name; }
+    ~FreeSite() { r = o; }
+};
+}  /* namespace */
+
 void KVManager::drop_block(int32_t g, int32_t b) {
     auto& rc = refcount_[(size_t)g][(size_t)b];
     if (rc <= 0) { RAD_ERR("KV group %d: double free of block %d", g, b); return; }
@@ -772,6 +782,7 @@ void KVManager::drop_block(int32_t g, int32_t b) {
     std::push_heap(fl.begin(), fl.end(), std::greater<int32_t>());
     ++free_usable_[(size_t)g];
     note_held(g, b, -1);
+    if (free_hook_) free_hook_(free_hook_ctx_, g, b, free_site_ ? free_site_ : "drop_block");   /* tp8 loop P97 round 91 (debug) */
 }
 
 void KVManager::add_ref(size_t g, int32_t b) {
@@ -1157,10 +1168,12 @@ int KVManager::add_sequence(uint64_t id) {
 }
 
 void KVManager::free_sequence(uint64_t id) {
+    FreeSite fsite(free_site_, "free_sequence");   /* tp8 loop P97 round 91 (debug): the entry point free_hook_ names */
     if (preempt(id) == RAD_OK) seqs_.erase(id);
 }
 
 int KVManager::preempt(uint64_t id) {
+    FreeSite fsite(free_site_, "preempt");   /* tp8 loop P97 round 91 (debug): the entry point free_hook_ names */
     Seq* s = find(id);
     if (!s) return RAD_E_NOTFOUND;
     for (size_t g = 0; g < plans_.size(); ++g) {
@@ -1182,6 +1195,7 @@ int KVManager::preempt(uint64_t id) {
 /* ------------------------------------------------------------------ rollback (spec §10) */
 /* Paged groups only; see kv.h. */
 int KVManager::rollback(uint64_t id, int64_t n_tokens) {
+    FreeSite fsite(free_site_, "rollback");   /* tp8 loop P97 round 91 (debug): the entry point free_hook_ names */
     Seq* s = find(id);
     if (!s) return RAD_E_NOTFOUND;
     if (n_tokens < 0) return RAD_E_INVAL;
@@ -1379,6 +1393,7 @@ void KVManager::cache_reserved_block(int32_t g, int32_t b) {
 /* Releasing a marked block releases the cache's reference, so the mark goes with it; other
  * callers (a restore returning a reservation) release unmarked blocks. */
 void KVManager::release_block(int32_t g, int32_t b) {
+    FreeSite fsite(free_site_, "release_block");   /* tp8 loop P97 round 91 (debug): the entry point free_hook_ names */
     if (g < 0 || g >= (int32_t)refcount_.size()) return;
     if (b < 0 || b >= (int32_t)refcount_[(size_t)g].size()) return;
     uint8_t& mark = cached_[(size_t)g][(size_t)b];
@@ -1441,6 +1456,7 @@ int64_t KVManager::step_blocks(const KVGroupPlan& p) const {
  * the table is below a sliding floor to recycle; the ring's blocks are rewritten in place and
  * the table never moves (SeqWindow). */
 void KVManager::recycle_window(Seq* s, int64_t keep_from) {
+    FreeSite fsite(free_site_, "recycle_window");   /* tp8 loop P97 round 91 (debug): the entry point free_hook_ names */
     /* tp8 S5: a piece of this prompt still in flight in another lane's step reads from here */
     if (s->keep_floor >= 0 && keep_from > s->keep_floor) keep_from = s->keep_floor;
     for (size_t g = 0; g < plans_.size(); ++g) {
@@ -1472,6 +1488,7 @@ void KVManager::trim_window(uint64_t id, int64_t keep_from) {
 }
 
 int KVManager::ensure(uint64_t id, int64_t n_tokens, int64_t keep_from) {
+    FreeSite fsite(free_site_, "ensure");   /* tp8 loop P97 round 91 (debug): the entry point free_hook_ names */
     Seq* s = find(id);
     if (!s) return RAD_E_NOTFOUND;
     /* Below the sequence's length nothing grows -- but a window group that does not reach n_tokens yet: lever PSK-CR's

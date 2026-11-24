@@ -522,6 +522,27 @@ private:
      * KV-copy check it sends / compares, appended in order (kit/kvdumpdiff.py --journal reads it: which restore last wrote a
      * differing block, which write-back last read it). Unset: no file. */
     void pp_tier_journal(int64_t tag, int64_t seq, int64_t step, const int32_t* w, int64_t nw);
+    /* tp8 loop P97 round 91 (RADIANCE_DEBUG_PP_INFLIGHT=1, the leader of a pipeline with lanes; debug): which blocks of the prefix
+     * cache's groups each lane step in flight writes (its entries' rows [ctx_len, ctx_len + n_tokens), recorded at its head's
+     * issue, dropped at its collect, before the commit), and two counts against them: blocks whose last reference went while
+     * a step in flight writes them (KVManager's free hook, by entry point), and blocks a host-tier restore chain wrote while a
+     * step in flight writes them. Either is F88's shape: a restore (unordered with the compute stream) into a block a pass
+     * still in flight stores into. =2 is the control: a step's blocks are never dropped (every reuse counts). Unset: nothing. */
+    int  dbg_inf_mode_ = -1;   /* -1 unread, 0 off, 1 on, 2 the control */
+    std::mutex dbg_inf_mu_;
+    std::vector<int32_t> dbg_inf_gi_;                     /* KV group -> its index below, -1 when no entry holds it */
+    std::vector<int32_t> dbg_inf_g_;                      /* the cached groups (PrefixCache::entry_groups, distinct) */
+    std::vector<std::vector<uint16_t>> dbg_inf_cnt_;      /* [group index][block]: steps in flight writing it */
+    std::unordered_map<int64_t, std::vector<std::pair<int32_t, int32_t>>> dbg_inf_step_;   /* step -> (group index, block) */
+    std::unordered_map<int64_t, std::string> dbg_inf_who_;                                    /* step -> lane / requests */
+    int64_t dbg_inf_freed_ = 0, dbg_inf_restored_ = 0, dbg_inf_steps_ = 0, dbg_inf_max_ = 0, dbg_inf_logged_ = 0;
+    std::map<std::string, int64_t> dbg_inf_sites_;
+    void dbg_inf_init();
+    void dbg_inf_record(int lane, const RadBatch* b);
+    void dbg_inf_release(const RadBatch* b);
+    void dbg_inf_restore_check(const std::vector<TierJob>& jobs, const std::vector<char>& ok);
+    std::string dbg_inf_owner(int32_t gi, int32_t block);   /* under dbg_inf_mu_ */
+    static void dbg_inf_free_cb(void* ctx, int32_t group, int32_t block, const char* site);
     FILE* pp_tj_ = nullptr;
     int   pp_tj_state_ = -1;   /* -1 unread, 0 off, 1 on, 2 full (RADIANCE_PP_TIER_JOURNAL_MAX_MB reached) */
     int64_t pp_tj_bytes_ = 0, pp_tj_cap_ = 0;

@@ -418,6 +418,11 @@ public:
     void cache_reserved_block(int32_t group, int32_t block);
     /* Releases the cache's reference on a marked block, or a reservation's on any other. */
     void release_block(int32_t group, int32_t block);
+    /* tp8 loop P97 round 91 (debug; the engine sets it under RADIANCE_DEBUG_PP_INFLIGHT on a pipeline's leader): called with
+     * (group, block, the entry point that dropped it) each time a paged block's last reference goes, under the caller's lock
+     * (the scheduler's). Unset = nothing called. */
+    using FreeHook = void (*)(void* ctx, int32_t group, int32_t block, const char* site);
+    void set_free_hook(FreeHook f, void* ctx) { free_hook_ = f; free_hook_ctx_ = ctx; }
     int32_t block_refcount(int32_t group, int32_t block) const;
     /* Blocks only the cache holds: marked, at refcount one. This is what an eviction would free.
      * Maintained at every refcount change because it is read under the scheduler's lock, where a
@@ -772,6 +777,9 @@ private:
     int64_t  loan_ = 0;                     /* tokens lent from the top of every lendable group */
     uint64_t seq_frees_ = 0;
     uint64_t one_holder_drops_ = 0;          /* tp8 loop D93: see one_holder_drops() */
+    FreeHook    free_hook_ = nullptr;        /* tp8 loop P97 round 91 (debug): see set_free_hook() */
+    void*       free_hook_ctx_ = nullptr;
+    const char* free_site_ = nullptr;        /* the entry point dropping blocks now (free_hook_ only) */
     std::function<int(int64_t)> reclaim_;
     std::vector<int64_t>  live_;            /* per group: blocks the cache may hand out */
     std::vector<int64_t>  free_usable_;     /* per group: free ids below live_ */
