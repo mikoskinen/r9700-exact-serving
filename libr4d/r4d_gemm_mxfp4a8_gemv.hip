@@ -172,12 +172,16 @@ void r4d_gemm_mxfp4a8_gemv_kernel(
 // each activation fragment once for both. On narrow or shallow weights two tiles lose (fewer
 // blocks than the part has units, a short K a wave), so the launcher takes two only from N 4096
 // and K 3072, past 24 rows. Four tiles spill past 32 rows.
-template <bool ABLK, int RT, int TN = 1>
+//
+// CT: the output element. bf16 (every row's form), or f32 (lever HMX, DRAFTER round 178: the DSpark head's logits, which
+// row_topk and the walk read as f32): the same float as the bf16 form's conversion takes, stored unrounded -- the bf16 form's
+// bits are the f32 form's value rounded to nearest even, at every M.
+template <bool ABLK, int RT, int TN = 1, typename CT = __hip_bfloat16>
 __global__ __launch_bounds__(R4D_MXG_KW * 32)
 void r4d_gemm_mxfp4a8_gemvw_kernel(
     const unsigned char* __restrict__ A, const float* __restrict__ As,
     const unsigned char* __restrict__ W, const unsigned char* __restrict__ Ws,
-    const unsigned char* __restrict__ Wref, __hip_bfloat16* __restrict__ C, int M, int K,
+    const unsigned char* __restrict__ Wref, CT* __restrict__ C, int M, int K,
     int as_rs, int lda, int ldws, int ldc) {
   constexpr int KW = R4D_MXG_KW;
   __shared__ float sP[KW][16 * RT][16];
@@ -260,7 +264,7 @@ void r4d_gemm_mxfp4a8_gemvw_kernel(
         for (int w = 0; w < KW; ++w) sum += sP[w][m][c];
         const int cc = (nt0 + t) * 16 + c;
         const float rf = __int_as_float((int)Wref[cc] << 23);
-        C[(size_t)m * ldc + cc] = (__hip_bfloat16)(ABLK ? sum * rf : sum * rf * As[(size_t)m * as_rs]);
+        C[(size_t)m * ldc + cc] = (CT)(ABLK ? sum * rf : sum * rf * As[(size_t)m * as_rs]);
       }
     }
   }
@@ -268,7 +272,7 @@ void r4d_gemm_mxfp4a8_gemvw_kernel(
 
 namespace {
 void mxg_launch(long a, long ascale, long wq, long ws, long wref, long c, int M, int K, int N,
-                int as_group, int as_rs, long stream, int lda, int ldws, int ldc) {
+                int as_group, int as_rs, long stream, int lda, int ldws, int ldc, bool cf32 = false) {
   if (M < 1 || M > (K % 128 == 0 ? R4D_MXG_WMMA_MAX_M : R4D_MXG_MAX_M))
     throw std::runtime_error("r4d gemm_mxfp4a8_gemv: M must be 1..8, or 1..64 when K % 128 == 0");
   if (N < 16 || N % 16) throw std::runtime_error("r4d gemm_mxfp4a8_gemv: N must be a multiple of 16");
@@ -276,6 +280,8 @@ void mxg_launch(long a, long ascale, long wq, long ws, long wref, long c, int M,
   if (as_group != 0 && as_group != 128)
     throw std::runtime_error("r4d gemm_mxfp4a8_gemv: the activation scale is per row or per 128 of K");
   const bool ablk = as_group == 128;
+  if (cf32 && K % 128)
+    throw std::runtime_error("r4d gemm_mxfp4a8_gemv: an f32 output is the WMMA form's alone (K a multiple of 128)");
   const int tiles = N / 16;
   hipStream_t st = (hipStream_t)stream;
   auto Ap = (const unsigned char*)a;
@@ -290,9 +296,12 @@ void mxg_launch(long a, long ascale, long wq, long ws, long wref, long c, int M,
     // Two column tiles a block from 25 rows on a wide and deep enough weight (see the kernel); an
     // odd tile count keeps one.
     const bool tn2 = M > 24 && tiles % 2 == 0 && N >= 4096 && K >= 3072;
-#define MXW_L(AB_, RT_, TN_) hipLaunchKernelGGL((r4d_gemm_mxfp4a8_gemvw_kernel<AB_, RT_, TN_>), \
+#define MXW_L(AB_, RT_, TN_) do { if (cf32) hipLaunchKernelGGL((r4d_gemm_mxfp4a8_gemvw_kernel<AB_, RT_, TN_, float>), \
                                                 dim3(tiles / TN_), block, 0, st, Ap, Sp, Wp, Zp, Rp, \
-                                                Cp, M, K, as_rs, lda, ldws, ldc)
+                                                (float*)c, M, K, as_rs, lda, ldws, ldc); \
+                              else hipLaunchKernelGGL((r4d_gemm_mxfp4a8_gemvw_kernel<AB_, RT_, TN_>), \
+                                                dim3(tiles / TN_), block, 0, st, Ap, Sp, Wp, Zp, Rp, \
+                                                Cp, M, K, as_rs, lda, ldws, ldc); } while (0)
 #define MXW_TN(AB_, RT_) { if (tn2) MXW_L(AB_, RT_, 2); else MXW_L(AB_, RT_, 1); }
 #define MXW_AB(RT_) { if (ablk) MXW_TN(true, RT_) else MXW_TN(false, RT_) }
     // One row tile is at most 16 rows, below the two-column threshold.
@@ -341,15 +350,19 @@ extern "C" int r4d_rad_gemm_mxfp4a8_gemv(const RadArgs* a, RadStream s) {
     int as_group = 0, as_rs = 1;
     rc = mx_ascale_grid(g, &as_group, &as_rs, mp.n);
     if (rc != RAD_OK) return rc;
+    /* lever HMX (DRAFTER round 178): an f32 output (the DSpark head's logits) in the WMMA form; bf16 otherwise, as before */
+    const bool cf32 = g.y->dtype == RAD_F32;
+    if (!cf32 && g.y->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    if (cf32 && g.K % 128) return R4D_NO(RAD_E_DTYPE);
     const long long kb = (g.K + 127) / 128;
     for (int p = 0; p < mp.n; ++p) {
         const long long n0 = mp.n0[p], np = mp.n1[p] - mp.n0[p];
         R4D_TRY("gemm_mxfp4a8_gemv",
             mxg_launch(r4d_addr(g.a) + p * g.K, r4d_addr(g.ascale) + (long)(p * kb * 4),
                        r4d_addr(g.b) + n0 * g.K / 2, r4d_addr(g.bscale) + n0,
-                       r4d_addr(g.bref) + n0, r4d_addr(g.y) + n0 * 2,
+                       r4d_addr(g.bref) + n0, r4d_addr(g.y) + n0 * (cf32 ? 4 : 2),
                        (int)g.M, (int)g.K, (int)np, as_group, as_rs, (long)(uintptr_t)s,
-                       (int)(mp.lda ? mp.lda : g.K), (int)g.N, (int)g.N));
+                       (int)(mp.lda ? mp.lda : g.K), (int)g.N, (int)g.N, cf32));
     }
     return RAD_OK;
 }

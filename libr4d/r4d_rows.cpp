@@ -9250,7 +9250,8 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   "M <= 8; N a multiple of 16; K a multiple of 64; the skinny kernel's fragment-order weight, "
   "[K/32][N] E8M0 exponents and per-row reference exponent",
   "e4m3 A with an f32 scale per row or per (row, 128), e2m1 W with an E8M0 scale per 32 K folded "
-  "into the element against a per-row reference, bf16 C, fp32 accumulate",
+  "into the element against a per-row reference, bf16 C (or f32 C where K % 128 == 0: the same "
+  "value unrounded), fp32 accumulate",
   RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_MXGEMV,
   ROW(cGemmMxfp4A8Gemv), NOTUNE,
   nullptr, nullptr, r4d_rad_gemm_mxfp4a8_gemv, nullptr,
@@ -9262,7 +9263,8 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   "9 <= M <= 64; K a multiple of 128; N a multiple of 16; the skinny kernel's fragment-order "
   "weight, [K/32][N] E8M0 exponents and per-row reference exponent",
   "e4m3 A with an f32 scale per row or per (row, 128), e2m1 W with an E8M0 scale per 32 K folded "
-  "into the element against a per-row reference, bf16 C, fp32 accumulate",
+  "into the element against a per-row reference, bf16 C (or f32 C: the same value unrounded), "
+  "fp32 accumulate",
   RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_MXGEMV,
   ROW(cGemmMxfp4A8GemvWide), NOTUNE,
   nullptr, nullptr, r4d_rad_gemm_mxfp4a8_gemv, nullptr,
