@@ -553,6 +553,17 @@ private:
     int64_t dbg_inf_deferred_ = 0, dbg_inf_defer_ticks_ = 0;
     std::unordered_set<uint64_t> dbg_inf_ctl_;   /* =2: the entries deferred once */
     void dbg_inf_defer_report(std::vector<TierJob>& deferred);
+    /* tp8 loop P97 round 92 (debug, with the check on): the blocks of the write-back batch issued and not yet landed -- a lane step whose
+     * write set holds one is counted at its head (W2: a later pass writes what the unfenced leader gather may still read) */
+    std::vector<std::vector<uint16_t>> dbg_inf_wbp_;
+    int64_t dbg_inf_wb2_ = 0;
+    void dbg_inf_wb_landed(const std::vector<TierJob>& jobs);
+    /* tp8 loop P97 round 92 (RADIANCE_KV_TIER_WB_FENCE=1, the node that plans write-backs; a switch, unset = today): every rank's compute
+     * stream waits for its write-back gather as the follower's does (TierExec::fence_copy), so no later pass writes a block before the
+     * gather read it; and the pending-block marks for the check */
+    int     wb_fence_ = -1;   /* -1 unread, 0 off, 1 on */
+    int64_t wb_fenced_ = 0;
+    void wb_fence_issued(const std::vector<TierJob>& jobs, const std::vector<int>& st);
     std::string dbg_inf_owner(int32_t gi, int32_t block);   /* under dbg_inf_mu_ */
     static void dbg_inf_free_cb(void* ctx, int32_t group, int32_t block, const char* site);
     FILE* pp_tj_ = nullptr;

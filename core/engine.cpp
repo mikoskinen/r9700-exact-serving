@@ -2716,6 +2716,7 @@ void Engine::tier_tick() {
             /* A copy is good only if every rank's shard landed; otherwise the host copy is
              * partly stale, so the whole batch fails and every slot goes back. */
             const std::vector<char> ok(P.copy.size(), good ? 1 : 0);
+            dbg_inf_wb_landed(P.copy);   /* tp8 loop P97 round 92 (debug; off: nothing) */
             {
                 const auto lk = sched_.hold();
                 lead.tierx.report_pass(P.copy, ok, now);
@@ -2741,6 +2742,7 @@ void Engine::tier_tick() {
                 const int st = ranks_[i]->tierx.issue_copy(P.copy, ranks_[i]->ctx.stream());
                 if (st < 0) P.copy_st[i] = st;
             }
+            wb_fence_issued(P.copy, P.copy_st);   /* tp8 loop P97 round 92: RADIANCE_KV_TIER_WB_FENCE + the pending count (off: nothing) */
             if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
             /* tp8 loop P85 (lever HKT): the follower node's part, in issue order (nothing without the lever); not a batch a
              * rank here refused at issue -- it fails whole and its slots go back, so the follower has nothing to copy */
@@ -2807,6 +2809,7 @@ bool Engine::flush_copies() {
             }
             if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
             const std::vector<char> ok(P.copy.size(), good ? 1 : 0);
+            dbg_inf_wb_landed(P.copy);   /* tp8 loop P97 round 92 (debug; off: nothing) */
             lead.tierx.report_pass(P.copy, ok, rad_mono_ns());
             P.copy.clear();
             landed = landed || good;
@@ -2824,6 +2827,7 @@ bool Engine::flush_copies() {
             const int st = ranks_[i]->tierx.issue_copy(P.copy, ranks_[i]->ctx.stream());
             if (st < 0) P.copy_st[i] = st;
         }
+        wb_fence_issued(P.copy, P.copy_st);   /* tp8 loop P97 round 92 */
         if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
         /* tp8 loop P85 (lever HKT): as in tier_tick, not a batch a rank here refused at issue */
         if (std::none_of(P.copy_st.begin(), P.copy_st.end(), [](int v) { return v < 0; }))
