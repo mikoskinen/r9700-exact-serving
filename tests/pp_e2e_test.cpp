@@ -17434,7 +17434,7 @@ static void p97e_bed(int variant) {
         tok.push_back(complete(port, h, 10));
         return tok;
     };
-    struct Arm { const char* name; int lanes; bool best, skip; int inflight = 0, fence = 0; };
+    struct Arm { const char* name; int lanes; bool best, skip; int inflight = 0, fence = 0, defer = 0; };
     const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0",
                                              "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
     std::vector<std::vector<int32_t>> ref;
@@ -17445,9 +17445,16 @@ static void p97e_bed(int variant) {
         ? std::vector<Arm>{ Arm{ "3 lanes W(1,3), both copies, D55b publish, PRD", 3, false, false },
                             Arm{ "4 lanes BG 2 W(1,3), both copies, best set, D55b publish, PRD", 4, true, false },
                             Arm{ "3 lanes W(1,3), the leader's inbound store left out (ctl)", 3, false, true } }
-        : std::vector<Arm>{ Arm{ "3 lanes W(1,3), PRD + D55b, in-flight check, restore fence 2", 3, false, false, 1, 2 },
+        : variant == 1
+        ? std::vector<Arm>{ Arm{ "3 lanes W(1,3), PRD + D55b, in-flight check, restore fence 2", 3, false, false, 1, 2 },
                             Arm{ "4 lanes BG 2 W(1,3), best set, PRD + D55b, in-flight check", 4, true, false, 1, 0 },
-                            Arm{ "3 lanes W(1,3), PRD + D55b, the in-flight check's control (=2)", 3, false, false, 2, 0 } };
+                            Arm{ "3 lanes W(1,3), PRD + D55b, the in-flight check's control (=2)", 3, false, false, 2, 0 } }
+        /* tp8 loop P97 round 92 (p97g): RADIANCE_KV_TIER_WB_DEFER on the leader -- =1 (the tracking on with the debug unset), =2 its host
+         * control (every entry's first write-back deferred once: the re-queue path runs on every entry) */
+        : std::vector<Arm>{ Arm{ "3 lanes W(1,3), PRD + D55b, write-back deferral =1", 3, false, false, 0, 0, 1 },
+                            Arm{ "4 lanes BG 2 W(1,3), best set, PRD + D55b, write-back deferral =2 (every entry once)", 4, true, false, 0, 0, 2 },
+                            Arm{ "3 lanes W(1,3), PRD + D55b, in-flight check + deferral =2 + restore fence 2", 3, false, false, 1, 2, 2 } };
+    long long defer_ctl = -1;
     long long inf_ctl_freed = -1, inf_ctl_restored = -1;
     for (const Arm& a : arms) {
         std::vector<std::string> env = cat(cat(base, tcopy), { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) });
@@ -17457,6 +17464,7 @@ static void p97e_bed(int variant) {
         const std::vector<std::string> ex = cat({ "--max-num-seqs", "8", "--pp-lanes", std::to_string(a.lanes) }, tier_args);
         Serving pp;
         if (a.inflight) pp.lenv_more = { "RADIANCE_DEBUG_PP_INFLIGHT=" + std::to_string(a.inflight) };
+        if (a.defer) pp.lenv_more.push_back("RADIANCE_KV_TIER_WB_DEFER=" + std::to_string(a.defer));   /* tp8 loop P97 round 92 */
         REQUIRE(pp.start("1,3", ex, env));
         const long long n = pool_in(pp.lead.output());
         REQUIRE(n > 0);
@@ -17567,6 +17575,25 @@ static void p97e_bed(int variant) {
             CHECK_EQ(fen_l, ls[2]);
             CHECK_EQ(fen_f, fs[2]);
         }
+        if (a.defer) {   /* tp8 loop P97 round 92: the deferral's stop line (leader) */
+            long long dm = -1, dn = -1, dt = -1;
+            const char* dh = "RADIANCE_KV_TIER_WB_DEFER=";
+            for (size_t q = 0; (q = llog.find(dh, q)) != std::string::npos; ++q)
+                if (std::sscanf(llog.c_str() + q + std::strlen(dh), "%lld (tp8 loop P97): %lld write-back entr", &dm, &dn) == 2) {
+                    const size_t t = llog.find(" deferred to a later tick in ", q);
+                    if (t != std::string::npos) (void)std::sscanf(llog.c_str() + t, " deferred to a later tick in %lld tick", &dt);
+                }
+            fprintf(stderr, "      write-back deferral =%d: %lld entries deferred in %lld ticks; write-backs sent %lld / %lld entries\n", a.defer,
+                    dn, dt, ls[0], ls[1]);
+            CHECK_EQ(dm, (long long)a.defer);
+            CHECK(dn >= 0);
+            if (a.defer == 2) {
+                CHECK(dn > 0);      /* every entry's first write-back went back once */
+                CHECK(dt > 0);
+                defer_ctl = std::max(defer_ctl, dn);
+            }
+            CHECK(ls[0] > 0);       /* and the entries were still copied out at a later tick */
+        }
         if (differ || lrc || frc || elines || kdiff)
             fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
         pre_all += (long long)pre;
@@ -17586,6 +17613,10 @@ static void p97e_bed(int variant) {
         fprintf(stderr, "    P97e: %lld preemption(s) and %lld restore chain(s) over the arms; the control (no inbound store) %s\n", pre_all,
                 restores_all, ctl_named > 0 ? "is caught" : "is NOT caught (a weak bed)");
         CHECK_EQ(ctl_named, 1);
+    } else if (variant == 2) {
+        fprintf(stderr, "    P97g: %lld preemption(s) and %lld restore chain(s) over the arms; the deferral's host control deferred %lld entries\n",
+                pre_all, restores_all, defer_ctl);
+        CHECK(defer_ctl > 0);
     } else {
         fprintf(stderr, "    P97f: %lld preemption(s) and %lld restore chain(s) over the arms; the in-flight check's control (=2): %lld blocks "
                         "freed, %lld restored over blocks a step once wrote (%s)\n", pre_all, restores_all, inf_ctl_freed, inf_ctl_restored,
@@ -17600,6 +17631,10 @@ TEST(p97e_hkt_with_an_inbound_kv_copy_under_preemption_keeps_the_copies_and_one_
  * the compute stream; every chain fenced on rank 0 of each node); the tokens = one process's, the KV copies 0 differ, both exit 0, no
  * E line. Control: =2 (a step's blocks never let go) -> blocks freed > 0 (the check sees reuse), the tokens still one process's. */
 TEST(p97f_hkt_in_flight_check_and_the_narrow_restore_fence_under_preemption) { p97e_bed(1); }
+/* tp8 loop P97 round 92: P97e's bed with RADIANCE_KV_TIER_WB_DEFER on the leader (a write-back entry whose blocks a lane step in flight
+ * writes waits for a later tick; =2 the host control: every entry's first write-back is deferred once, so the re-queue runs on all of
+ * them) -- the tokens = one process's, the KV copies 0 differ, both exit 0, no E line, the entries still reach the host tier. */
+TEST(p97g_hkt_write_back_deferral_keeps_the_copies_and_one_process_tokens) { p97e_bed(2); }
 
 /* tp8 loop P98 (lever PHL, fn4 sched_pub_inc + 4): D55b's siblings at the same moment (four prompts over one 500-byte head) with the
  * hold's bound at 1 ms -- past it a held prompt computes the head itself (lq321b: two copies of a 645k prompt computed at once, three

@@ -2730,7 +2730,11 @@ void Engine::tier_tick() {
             const auto lk = sched_.hold();
             lead.tiers.plan_writeback(P.max_copy, &P.copy);
         }
-        dbg_inf_writeback_check(P.copy);   /* tp8 loop P97 round 91b (RADIANCE_DEBUG_PP_INFLIGHT, debug; off: nothing) */
+        {   /* tp8 loop P97 round 91b (RADIANCE_DEBUG_PP_INFLIGHT, debug; off: nothing) + round 92 (RADIANCE_KV_TIER_WB_DEFER) */
+            std::vector<TierJob> later;
+            dbg_inf_writeback_check(P.copy, dbg_inf_defer_ > 0 ? &later : nullptr);
+            if (!later.empty()) dbg_inf_defer_report(later);
+        }
         if (!P.copy.empty()) {
             P.copy_st.assign(ranks_.size(), 0);
             for (size_t i = 0; i < ranks_.size(); ++i) {
@@ -2809,7 +2813,11 @@ bool Engine::flush_copies() {
         }
         if (!lead.tiers.writeback_waiting()) break;
         lead.tiers.plan_writeback(P.max_copy, &P.copy);
-        dbg_inf_writeback_check(P.copy);   /* tp8 loop P97 round 92 (RADIANCE_DEBUG_PP_INFLIGHT, debug; off: nothing) */
+        {   /* tp8 loop P97 round 92 (RADIANCE_DEBUG_PP_INFLIGHT, debug; RADIANCE_KV_TIER_WB_DEFER: deferred to a later tick) */
+            std::vector<TierJob> later;
+            dbg_inf_writeback_check(P.copy, dbg_inf_defer_ > 0 ? &later : nullptr);
+            if (!later.empty()) dbg_inf_defer_report(later);
+        }
         if (P.copy.empty()) break;
         P.copy_st.assign(ranks_.size(), 0);
         for (size_t i = 0; i < ranks_.size(); ++i) {

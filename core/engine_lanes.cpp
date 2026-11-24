@@ -3112,6 +3112,11 @@ int Engine::step_loop_lanes() {
                  "flight writes them; %lld blocks a host-tier write-back gathered while a step in flight writes them", dbg_inf_mode_,
                  (long long)dbg_inf_steps_, (long long)dbg_inf_max_, (long long)dbg_inf_freed_, by.c_str(), (long long)dbg_inf_restored_,
                  (long long)dbg_inf_wb_);
+        if (dbg_inf_defer_ > 0)   /* tp8 loop P97 round 92 */
+            RAD_INFO("two-node pipeline: RADIANCE_KV_TIER_WB_DEFER=%d (tp8 loop P97): %lld write-back entr%s deferred to a later tick in "
+                     "%lld tick(s) (a step in flight wrote their blocks%s)", dbg_inf_defer_, (long long)dbg_inf_deferred_,
+                     dbg_inf_deferred_ == 1 ? "y" : "ies", (long long)dbg_inf_defer_ticks_,
+                     dbg_inf_defer_ == 2 ? ", or the host control's first write-back of each entry" : "");
     }
     return RAD_OK;
 }
