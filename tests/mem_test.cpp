@@ -29,6 +29,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <atomic>
+#include <chrono>
+#include <set>
+#include <thread>
+#include <atomic>
+#include <chrono>
+#include <set>
+#include <thread>
 #include <memory>
 #include <numeric>
 #include <set>
@@ -9887,5 +9895,132 @@ TEST(d98_observe_counts_own_snapshots_over_another_publishers_kept_copy) {
         CHECK_EQ(f.pc.egn_counts().f72_snaps, bits == 4 || bits == 1 ? 2ll : 0ll);
         CHECK_EQ(f.pc.egn_counts().stale, 0ll);
         if (bits) CHECK(f.pc.egn_summary().find("Qwen F72's case") != std::string::npos);
+    }
+}
+
+/* ======================================================================================================================
+ * IDEAS track (24.11.2026; ~/gpu/ds41/tp8/ideas/STATE.md item 3; HYPERFLARE-IDEAS rows 10 + 11).
+ * Lever HSL (HostArena::open_lazy, RADIANCE_CK_LAZY_MIB): the store pinned a chunk at a time while `may_pin` says the host
+ * can, adopted on the owner's thread; ids / bytes as open()'s; a run never crosses a chunk's end; a refused chunk leaves the
+ * store full (the owner evicts) and is asked again after a chunk's worth of allocation attempts.
+ * ==================================================================================================================== */
+static bool ideas_wait_poll(HostArena& a, int64_t ready_want) {
+    for (int i = 0; i < 2000 && a.ready_slots() < ready_want; ++i) {
+        if (!a.poll()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return a.ready_slots() >= ready_want;
+}
+TEST(ideas_hsl_a_lazy_store_grows_a_chunk_at_a_time_and_keeps_open_s_ids_and_bytes) {
+    const int64_t SB = 4096;
+    /* today's form: one region, every slot ready at once */
+    HostArena t;
+    CHECK_OK(t.open(SB, SB * 10));
+    CHECK(!t.lazy());
+    CHECK_EQ(t.ready_slots(), 10ll);
+    CHECK_EQ(t.capacity(), 10ll);
+    CHECK_EQ((char*)t.at(7) - (char*)t.at(0), 7 * SB);
+    /* lazy: chunks of 3 slots, 10 at most, the host always says yes */
+    std::atomic<int> asked{0};
+    HostArena a;
+    CHECK_OK(a.open_lazy(SB, SB * 10, SB * 3 + 100, [&](int64_t b) { ++asked; return b > 0; }));
+    CHECK(a.lazy());
+    CHECK_EQ(a.capacity(), 10ll);
+    CHECK_EQ(a.ready_slots(), 3ll);
+    CHECK_EQ(a.chunks(), 1ll);
+    std::vector<int32_t> got;
+    std::set<char*> ptrs;
+    for (int i = 0; i < 10; ++i) {
+        int32_t s = a.alloc();
+        if (s < 0) {   /* the chunk is pinning beside: the owner would evict; the test waits for it instead */
+            CHECK(ideas_wait_poll(a, a.ready_slots() + 1));
+            s = a.alloc();
+        }
+        REQUIRE(s >= 0);
+        got.push_back(s);
+        char* p = (char*)a.at(s);
+        REQUIRE(p != nullptr);
+        ptrs.insert(p);
+        std::memset(p, 0x40 + i, (size_t)SB);   /* every byte of the slot is the process's */
+    }
+    CHECK_EQ((int64_t)ptrs.size(), 10ll);
+    CHECK_EQ(a.ready_slots(), 10ll);
+    CHECK_EQ(a.chunks(), 4ll);                 /* 3 + 3 + 3 + 1 */
+    CHECK(a.full());
+    CHECK_EQ(a.alloc(), -1);                   /* at the cap: no further chunk asked */
+    for (int i = 0; i < 10; ++i) CHECK_EQ(((unsigned char*)a.at(got[(size_t)i]))[SB - 1], 0x40 + i);
+    /* inside a chunk the slots are consecutive, as open()'s */
+    CHECK_EQ((char*)a.at(1) - (char*)a.at(0), SB);
+    CHECK_EQ((char*)a.at(2) - (char*)a.at(1), SB);
+    /* a run never crosses a chunk's end: free 2..7, ask for 6 from slot 2 -> 1 (2), then 3 (3..5), then 2 (6..7) */
+    for (int32_t s = 2; s <= 7; ++s) a.free(s);
+    int32_t n = 0;
+    std::vector<std::pair<int32_t, int32_t>> runs;
+    for (int k = 0; k < 4; ++k) {
+        const int32_t s = a.alloc_run(6, &n);
+        if (s < 0) break;
+        runs.push_back({ s, n });
+    }
+    int64_t total = 0;
+    for (auto& r : runs) {
+        CHECK_EQ(r.first / 3, (r.first + r.second - 1) / 3);   /* one chunk */
+        total += r.second;
+    }
+    CHECK_EQ(total, 6ll);
+    a.close();
+    CHECK(!a.enabled());
+
+    /* NEGATIVE CONTROL: the host says no -> the store stays at its first chunk, full; the refusal is counted once and the
+     * chunk asked again only after a chunk's worth of allocation attempts; then the host says yes and it grows */
+    std::atomic<bool> yes{false};
+    HostArena r;
+    CHECK_OK(r.open_lazy(SB, SB * 10, SB * 3, [&](int64_t) { return yes.load(); }));
+    for (int i = 0; i < 3; ++i) CHECK(r.alloc() >= 0);
+    for (int i = 0; i < 40 && r.grow_refused() == 0; ++i) { (void)r.alloc(); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+    CHECK_EQ(r.grow_refused(), 1ll);
+    CHECK_EQ(r.ready_slots(), 3ll);
+    CHECK(r.full());
+    yes.store(true);
+    bool grew = false;
+    for (int i = 0; i < 200 && !grew; ++i) {
+        (void)r.alloc();
+        r.poll();
+        grew = r.ready_slots() > 3;
+        if (!grew) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(grew);
+    CHECK_EQ(r.grow_refused(), 1ll);
+}
+
+/* Lever DER (PrefixCache::set_retain_order, RADIANCE_PC_RETAIN): which snapshot a full store gives up. Four snapshots in a
+ * 4-slot keep-all store, reserved in this order: B's tip 128 (the oldest use), A's interior 64, B's interior 64, A's tip 128,
+ * then A's tip handed out (A is the conversation in demand). One more reservation evicts: 0 = today, the least recently
+ * used = B's TIP; 1 = conversation demand first = B (newest use older than A's), its shallowest = B's 64; 2 = role first =
+ * the least recently used non-tip = A's 64. (Each order is the negative control of the other two.) */
+TEST(ideas_der_a_full_store_gives_up_by_today_s_lru_by_conversation_demand_or_by_role) {
+    for (int mode = 0; mode <= 2; ++mode) {
+        Fixture f;
+        CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/4));
+        f.pc.set_policy(std::make_unique<KeepAll>());
+        f.pc.set_retain_order(mode);
+        CHECK_EQ(f.pc.retain_order(), mode);
+        const auto a = tok_run(5151, 16 * 9), b = tok_run(9191, 16 * 9);
+        publish(f, 1, a, 16 * 8);
+        publish(f, 2, b, 16 * 8);
+        const std::vector<BlockHash> ha = chain_of(a), hb = chain_of(b);
+        ckpt_at(f, 2, hb, 128);
+        ckpt_at(f, 1, ha, 64);
+        ckpt_at(f, 2, hb, 64);
+        ckpt_at(f, 1, ha, 128);
+        f.pc.begin_step();
+        REQUIRE_EQ(f.pc.lookup(a, {}).n_linear_tokens, 128);   /* A in demand: its tip handed out */
+        f.pc.begin_step();
+        BlockHash n1 = ha[3]; n1.lo ^= 0x77ull;
+        int32_t s = -1;
+        CHECK_OK(f.pc.reserve_checkpoint(9, 64, n1, &s));
+        const auto ka = f.pc.checkpoints(1), kb = f.pc.checkpoints(2);
+        if (mode == 0) { CHECK(ka == (std::vector<int64_t>{ 64, 128 })); CHECK(kb == (std::vector<int64_t>{ 64 })); }
+        if (mode == 1) { CHECK(ka == (std::vector<int64_t>{ 64, 128 })); CHECK(kb == (std::vector<int64_t>{ 128 })); }
+        if (mode == 2) { CHECK(ka == (std::vector<int64_t>{ 128 }));     CHECK(kb == (std::vector<int64_t>{ 64, 128 })); }
+        CHECK_EQ(f.pc.stats().ckpt_lru, 1ll);
     }
 }
