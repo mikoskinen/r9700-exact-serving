@@ -363,8 +363,8 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
 
     __shared__ int s_epoch, s_lookups, s_nmiss, s_distinct, s_placed, s_overflow, s_claims, s_hits;
     __shared__ int s_free;
-    /* lever KVM (Pre): the lookup launch's hit count */
-    __shared__ int s_hpre;
+    /* lever KVM (Pre): the lookup launch's hit count, the lookups summed a row a thread */
+    __shared__ int s_hpre, s_lkp;
     /* fn4 kvs_vic: step 4's hand-off to 4b */
     __shared__ int s_kc, s_hand, s_vovf, s_vser, s_vavail, s_vheat;
     __shared__ int s_cnt[kThreads], s_off[kThreads];
@@ -399,6 +399,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
         if constexpr (Fix) { s_vavail = 0; s_vheat = 0; }
         /* lever KVM: the lookup launch's claim and hit counts, zeroed for the next call (ctl ends as libref's) */
         s_hpre = 0;
+        s_lkp = 0;
         if constexpr (Pre) {
             s_claims = ctl[kKvmCtlClaims];
             s_hpre = ctl[kKvmCtlHits];
@@ -417,13 +418,14 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
         const int32_t* const glist = kv_kvm_base(miss_slot, slots);
         const int nl = s_claims < cap ? s_claims : cap;
         for (int i = tid; i < nl; i += kThreads) s_list[i] = glist[i];
-        if (tid == 0)
-            for (int q = 0; q < M; ++q) {
-                int n = nsel[q];
-                if (n < 0) n = 0;
-                if (n > pitch) n = pitch;
-                lookups += n;
-            }
+        /* the lookup count: one row a thread into s_lkp (zeroed in step 1), read by thread 0 below -- not thread 0 alone
+         * walking M rows' nsel one dependent load after another (the flat form's loop) */
+        for (int q = tid; q < M; q += kThreads) {
+            int n = nsel[q];
+            if (n < 0) n = 0;
+            if (n > pitch) n = pitch;
+            if (n) atomicAdd(&s_lkp, n);
+        }
     } else
     if constexpr (Flat) {
         /* fn4 kvs_flat (Qwen loop round 52): the same lookups over the flat entry space e = q * pitch + i, every thread
@@ -516,7 +518,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
         int used = 0;
         for (int t = 0; t < 32; ++t) used += s_off[t];
         s_hits = used + s_hpre;   /* lever KVM: the lookup launch's (0 otherwise) */
-        s_lookups = lookups;
+        s_lookups = Pre ? s_lkp : lookups;
         s_distinct = s_claims;
     }
     __syncthreads();
