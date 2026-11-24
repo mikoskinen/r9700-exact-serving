@@ -15,6 +15,7 @@
 
 #include "runtime/fn4_switch.h"
 #include "device/aql.h"
+#include "mem/prefix.h"
 
 #include <cstring>
 #include <map>
@@ -360,6 +361,41 @@ TEST(aql_waitk_is_the_cores_and_the_backends_wait_mode_follows_it) {
     CHECK(fn4::request("aql_waitk", 0, &why));
     (void)fn4::apply_pending(32, sw);
     CHECK_EQ(rad::aql::waitk_mode_now(), 0);
+}
+
+/* Qwen loop round 65 (lever PCW): pc_walk is the core's (no plugin hook takes it), POST 1 / 0 / 1 reach every PrefixCache at
+ * its next insert / lookup (walk_on reads the switch at every call), 2 and -1 are refused and change nothing (negative
+ * control), and a cache's test value wins over the switch and hands back. */
+TEST(pc_walk_is_the_cores_and_the_prefix_cache_reads_it_at_every_call) {
+    const int i = fn4::switch_index("pc_walk");
+    REQUIRE(i == fn4::kPcWalk);
+    PrefixCache pc;
+    CHECK_EQ(fn4::pc_walk(), 0);
+    CHECK(!pc.walk_on());
+    std::string why;
+    int sw[fn4::kSwitches];
+    for (int v : { 1, 0, 1 }) {
+        why.clear();
+        CHECK(fn4::request("pc_walk", v, &why));
+        CHECK(why.empty());
+        (void)fn4::apply_pending(40 + v, sw);
+        CHECK_EQ(fn4::pc_walk(), v);
+        CHECK_EQ(fn4::value(i), v);
+        CHECK_EQ(pc.walk_on(), v == 1);
+    }
+    why.clear();
+    CHECK(!fn4::request("pc_walk", 2, &why));
+    CHECK(why == "pc_walk takes 0..1");
+    CHECK(!fn4::request("pc_walk", -1, &why));
+    (void)fn4::apply_pending(50, sw);
+    CHECK(pc.walk_on());                        /* the refused values changed nothing */
+    pc.set_walk_for_test(0);                    /* the test value still wins over the switch */
+    CHECK(!pc.walk_on());
+    pc.set_walk_for_test(-1);
+    CHECK(pc.walk_on());
+    CHECK(fn4::request("pc_walk", 0, &why));
+    (void)fn4::apply_pending(51, sw);
+    CHECK(!pc.walk_on());
 }
 
 }  /* namespace */
