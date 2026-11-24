@@ -218,6 +218,19 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
     }
 
     for (U& mu : units) mu.mapped = mapped_unit(mu.mapped, container && mu.direct, host_backend);
+    /* Lever DCH: the stats file numbers a draft layer's experts model-wide; a rank's group expert ids are those only
+     * when it holds every expert of the layer (lever DEP's width slices). Under expert parallelism (fewer units than
+     * the file's row) nothing is cold here, and pin_draft_experts makes the same call. */
+    std::map<int32_t, int64_t> dch_units;
+    if (draft_cold().on)
+        for (const U& mu : units)
+            if (mu.expert >= 0 && prog.drafter.kind != RAD_DRAFT_NONE && prog.meta.n_layers > 0 &&
+                mu.layer >= (int32_t)prog.meta.n_layers) ++dch_units[mu.layer];
+    auto dch_full = [&](int32_t layer) {
+        const DraftCold& dc = draft_cold();
+        return (size_t)layer < dc.cold.size() && !dc.cold[(size_t)layer].empty() &&
+               dch_units[layer] == (int64_t)dc.cold[(size_t)layer].size();
+    };
     std::map<int32_t, int64_t> layer_experts;
     std::set<int64_t> expert_strides;
     bool ngram_host = true;
@@ -252,7 +265,7 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
                 mu.layer >= (int32_t)prog.meta.n_layers) {
                 out->draft_experts += b;
                 out->draft_unit_max = std::max(out->draft_unit_max, b);
-                if (draft_cold().is(mu.layer, mu.expert)) out->draft_cold += b;   /* lever DCH */
+                if (draft_cold().is(mu.layer, mu.expert) && dch_full(mu.layer)) out->draft_cold += b;   /* lever DCH */
             }
         }
         else                     out->statics += b;
@@ -1142,9 +1155,16 @@ int Planner::pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) 
     if (!all && dc.on) {
         if (prog.drafter.kind == RAD_DRAFT_NONE || prog.meta.n_layers == 0) return RAD_OK;
         const int32_t trunk = (int32_t)prog.meta.n_layers;
+        std::map<int32_t, int64_t> per;   /* the drafter's units a layer: the file's ids hold only with all of them */
+        for (const MoveUnit& mu : p->units)
+            if (mu.expert >= 0 && mu.layer >= trunk) ++per[mu.layer];
+        auto full = [&](int32_t layer) {
+            return (size_t)layer < dc.cold.size() && !dc.cold[(size_t)layer].empty() &&
+                   per[layer] == (int64_t)dc.cold[(size_t)layer].size();
+        };
         auto cold = [&](const MoveUnit& mu) {
             return mu.expert >= 0 && mu.layer >= trunk && mu.tier != Tier::Mapped && !mu.host_forced &&
-                   dc.is(mu.layer, mu.expert);
+                   dc.is(mu.layer, mu.expert) && full(mu.layer);
         };
         int64_t need = 0, n = 0, widest = 0, all_n = 0;
         for (const MoveUnit& mu : p->units) {
@@ -1152,8 +1172,9 @@ int Planner::pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) 
             if (cold(mu)) { need += mu.slot_bytes; widest = std::max(widest, mu.slot_bytes); ++n; }
         }
         if (!n) {
-            RAD_WARN("placement: RADIANCE_DRAFT_COLD (lever DCH): none of the drafter's %lld expert units is cold in %s; "
-                     "every one stays where the strategy puts it", (long long)all_n, dc.path.c_str());
+            RAD_WARN("placement: RADIANCE_DRAFT_COLD (lever DCH): none of the drafter's %lld expert units is cold in %s "
+                     "(or this rank holds only a part of each draft layer's experts: expert parallel, the file's ids do not "
+                     "apply); every one stays where the strategy puts it", (long long)all_n, dc.path.c_str());
             return RAD_OK;
         }
         if (need > p->host_budget) {
