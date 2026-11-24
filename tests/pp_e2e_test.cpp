@@ -14410,6 +14410,258 @@ TEST(d95b_lso_beside_rbg_snh_wsh_on_a_state_cut_serves_one_process_tokens) {
     }
 }
 
+/* tp8 loop D96 (DECODE round 92): THE DS AGENTX ARM SET TOGETHER -- lever LSO (fn4 pp_lead_seg + 524288, D95: a long prompt's pieces run
+ * their leader parts in segments under two order rules) beside lever LBA (fn4 pp_long_bg + 128 x k, P86: LBG's walk runs BEFORE the
+ * admission walk -- a running M8 whole lend now after LBG's pieces, so which BG lane runs what may differ -- and short whole rests are
+ * admitted past a head refused for budget) and the admission / prefix-cache levers the next DS AgentX starts carry: RBG 1, SNH 1, WSL
+ * 770, the room gate 13 (AGR + GEV + GPB), FWS, pc_keep 17 + the miss accounting. The two KEEP candidates of that window are A/B'd as
+ * separate arms on cards; this is the host case for them in ONE start. Two beds:
+ * (a) d95's: W(2,4) of the six-layer llama (the leader's head [0, 2) with LEAD_SEG=1's boundary 1, its tail [4, 6) with boundary 5, the
+ *     follower in one-layer segments), the KV copy (RADIANCE_LLAMA_PP_KVCOPY) + its check every trunk step, 4 lanes BG 2, FOL_ORDER 2,
+ *     READY_FIRST, segments paced 15 ms; d95_set's load (two decoders, three long prompts = LBG's pieces, four one-chunk newcomers after
+ *     them) with arms lso + lba (524290, one ring), lsop + lba (1572866 = pieces only, two rings) and the AgentX set on lsop, and d96_set's
+ *     (four short whole rests right behind a second long head while the first one's chunks go out as pieces = LBA's asks, beside LSO's
+ *     segments and the KV-copy check) with lso + lba and the AgentX set;
+ * (b) d95b's state cut (RADIANCE_LLAMA_TEST_SWA=24 window snapshots restored on both nodes, no KV copy; follow-up turns whose rests run
+ *     3-5 chunks of 64 beside two decoders); arms RBG 2 + SNH 1 + WSH 258 + LBG 2 + LBA + LSO, and the AgentX set on lsop.
+ * Every request = one process's tokens (bed (b): the prefix cache off there), KV copies byte-equal, the follower mirrors restores in (b);
+ * LSO and LBA name themselves at start and count in their run lines. How many pieces go in segments and how many rests LBA admits is the
+ * host's timing (printed, with the short rests' lanes lines of the d96_set arms); required: LSO's pieces in segments > 0 over bed (a)'s
+ * arms. Round 92 (three runs): LBG's early walk took 496-1,856 rows out of 3-8 plans an arm in bed (a), 0 asks there (the short rests
+ * waited 134-168 ms for their lane's next plan, not behind a head refused for budget: a long prompt whose pieces are in flight is not
+ * in its lane's plan); LBA's asks 0-4 and admissions 0-1 an arm in bed (b) -- its admission path is p86's case. */
+/* d96's second load for bed (a): the short whole newcomers come RIGHT BEHIND a second long head while the first long prompt's chunks
+ * go out as LBG's pieces, so that head is refused for the budget the running chunk took and LBA's asks (past it) admit them beside
+ * LSO's pieces in segments; a third long prompt after them. */
+static std::vector<std::vector<int32_t>> d96_set(int port) {
+    std::vector<std::vector<int32_t>> out(9);
+    const double dec0 = metric(get(port, "/metrics"), "radiance:decode_tokens_total");
+    auto f1 = std::async(std::launch::async, [port] { return complete(port, prompt_ids(9601, 40), 360); });
+    auto f2 = std::async(std::launch::async, [port] { return complete(port, prompt_ids(9602, 56), 360); });
+    for (int k = 0; k < 200 && metric(get(port, "/metrics"), "radiance:decode_tokens_total") < dec0 + 8; ++k)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::vector<std::future<std::vector<int32_t>>> f;
+    f.push_back(std::async(std::launch::async, [port] { return complete(port, prompt_ids(9611, 2200), 16); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    f.push_back(std::async(std::launch::async, [port] { return complete(port, prompt_ids(9612, 1900), 16); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    for (uint64_t s : { 9621, 9622, 9623, 9624 })   /* short whole rests behind the second long head */
+        f.push_back(std::async(std::launch::async, [port, s] { return complete(port, prompt_ids(s, 40 + 10 * (int)(s - 9621)), 12); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    f.push_back(std::async(std::launch::async, [port] { return complete(port, prompt_ids(9613, 1700), 16); }));
+    for (size_t i = 0; i < f.size(); ++i) out[2 + i] = f[i].get();
+    out[0] = f1.get();
+    out[1] = f2.get();
+    return out;
+}
+
+TEST(d96_lso_beside_lba_and_the_agentx_admission_set_serves_one_process_tokens) {
+    REQUIRE(world6().ok);
+    struct Got { int differ = -1; long long checks = -1, kdiff = -1, rs = -1, pieces = 0, n = -1, nh = -1, fl = -1, fsegs = -1, tw = -1;
+                 long long plans = -1, rows = -1, asks = -1, adm = -1; bool kv_equal = false, lso_start = false, lba_start = false; };
+    auto read = [](const std::string& llog, const std::string& flog, const std::vector<std::vector<int32_t>>& ref,
+                   const std::vector<std::vector<int32_t>>& got) {
+        Got g;
+        g.differ = 0;
+        for (size_t i = 0; i < ref.size() && i < got.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++g.differ;
+        }
+        if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+            if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &g.checks, &g.kdiff);
+        g.kv_equal = flog.find("NOT the owner's bytes") == std::string::npos;
+        if (const size_t at = flog.find("checkpoint restore(s) and "); at != std::string::npos)
+            if (const size_t ls = flog.rfind("follower: ", at); ls != std::string::npos) {
+                long long sa = -1, wb = -1;
+                (void)std::sscanf(flog.c_str() + ls, "follower: %lld checkpoint restore(s) and %lld save(s) mirrored from the leader's steps, "
+                                                     "%lld window", &g.rs, &sa, &wb);
+            }
+        for (size_t at = llog.find("lever LBG (fn4 pp_long_bg, tp8 loop P59b): "); at != std::string::npos;
+             at = llog.find("lever LBG (fn4 pp_long_bg, tp8 loop P59b): ", at + 1)) {
+            int k = 0;
+            if (std::sscanf(llog.c_str() + at, "lever LBG (fn4 pp_long_bg, tp8 loop P59b): %d piece(s)", &k) == 1) g.pieces += k;
+        }
+        const std::string lkey = "two-node pipeline: lever LSO (pp_lead_seg + 524288, tp8 loop D95)";
+        if (const size_t at = llog.rfind(lkey); at != std::string::npos)
+            if (const size_t b = llog.find(": ", at + lkey.size()); b != std::string::npos)
+                (void)std::sscanf(llog.c_str() + b, ": %lld steps carrying a piece of a longer prompt ran their leader parts in segments in "
+                                                    "position order (%lld of them their head), %lld heads first issued another step's "
+                                                    "remaining head segments of one of their requests (%lld segments), %lld tail starts",
+                                  &g.n, &g.nh, &g.fl, &g.fsegs, &g.tw);
+        if (const size_t q = llog.rfind("two-node pipeline: lever LBA (fn4 pp_long_bg "); q != std::string::npos) {
+            int v = 0, n = 0;
+            (void)std::sscanf(llog.c_str() + q, "two-node pipeline: lever LBA (fn4 pp_long_bg %d now = rests of <= %d rows, tp8 loop P86): %lld "
+                                                "plans ran LBG's walk before the admission walk and took %lld rows out", &v, &n, &g.plans, &g.rows);
+        }
+        if (const size_t q = llog.rfind("asks past a head refused for budget admitted "); q != std::string::npos)
+            if (const size_t b = llog.rfind("; ", q); b != std::string::npos)
+                (void)std::sscanf(llog.c_str() + b, "; %lld asks past a head refused for budget admitted %lld", &g.asks, &g.adm);
+        g.lso_start = llog.find("pp_lead_seg + 524288 = lever LSO (tp8 loop D95): ON at start") != std::string::npos;
+        g.lba_start = llog.find("(tp8 loop P86, LBA): LBG's walk runs before the admission walk") != std::string::npos;
+        return g;
+    };
+    const std::vector<std::string> agx = { "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_SNAP_HEAD=1", "RADIANCE_PP_WAIT_STEAL=770",
+                                           "RADIANCE_SCHED_ADMIT_GATE=13", "RADIANCE_PC_WALK_SKIP=1", "RADIANCE_PC_KEEP=17", "RADIANCE_PC_MISS=1" };
+    long long seg_a = 0, adm_all = 0, acts_all = 0, adm_a = 0;
+    /* bed (a) */
+    {
+        const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "256", "--max-model-len", "4096" };
+        using SetFn = std::vector<std::vector<int32_t>> (*)(int);
+        const SetFn sets[2] = { d95_set, d96_set };
+        std::vector<std::vector<int32_t>> refs[2];
+        for (int k = 0; k < 2; ++k) {
+            Serving one;
+            one.model = world6().llama_rad;
+            REQUIRE(one.start("", ext));
+            refs[k] = sets[k](one.port);
+            kill(one.lead.child.pid, SIGTERM);
+            CHECK_EQ(one.lead.finish(60), 0);
+        }
+        struct Arm { const char* name; const char* form; bool rings2; bool agx; int set; };
+        for (const Arm a : { Arm{ "lso+lba", "524290", false, false, 0 }, Arm{ "lsop+lba", "1572866", true, false, 0 },
+                             Arm{ "agx", "1572866", true, true, 0 }, Arm{ "lso+lba", "524290", false, false, 1 },
+                             Arm{ "agx", "1572866", true, true, 1 } }) {
+            const std::vector<std::vector<int32_t>>& ref = refs[a.set];
+            std::vector<std::string> env = kSplitEnv;
+            for (const char* v : { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0",
+                                   "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_TEST_WAIT_MS=15",
+                                   "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1", "RADIANCE_PP_LONG_BG=130", "RADIANCE_PP_LEAD_SEG=1",
+                                   "RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=15" })
+                env.push_back(v);
+            env.push_back(std::string("RADIANCE_PP_LEAD_SEG_FORM=") + a.form);
+            if (a.rings2) env.push_back("RADIANCE_PP_LEAD_SEG_RINGS=2");
+            if (a.agx) env = cat(env, agx);
+            Serving pp;
+            pp.model = world6().llama_rad;
+            REQUIRE(pp.start("2,4", cat(ext, { "--pp-lanes", "4" }), env));
+            const std::vector<std::vector<int32_t>> got = sets[a.set](pp.port);
+            kill(pp.lead.child.pid, SIGTERM);
+            CHECK_EQ(pp.lead.finish(60), 0);
+            CHECK_EQ(pp.fol.finish(30), 0);
+            const std::string llog = pp.lead.output(), flog = pp.fol.output();
+            REQUIRE_EQ(ref.size(), got.size());
+            const Got g = read(llog, flog, ref, got);
+            fprintf(stderr, "    (a) %s %-8s (form %s%s%s): ", a.set ? "d96_set" : "d95_set", a.name, a.form, a.rings2 ? ", two rings" : "",
+                    a.agx ? ", + RBG 1 SNH 1 WSL 770 gate 13 FWS pc_keep 17 PC_MISS" : "");
+            fprintf(stderr, "%d of %zu requests differ; KV-copy checks %lld, %lld differ%s; LBG pieces %lld; LSO: %lld "
+                            "piece steps in segments (%lld heads), %lld heads flushed another's head segments (%lld segments), %lld tail starts "
+                            "held; LBA: %lld plans took %lld rows out, %lld asks, %lld admitted\n",
+                    g.differ, ref.size(), g.checks, g.kdiff, g.kv_equal ? "" : " (NOT the owner's bytes)", g.pieces, g.n, g.nh, g.fl, g.fsegs,
+                    g.tw, g.plans, g.rows, g.asks, g.adm);
+            if (g.differ || g.kdiff) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
+            CHECK_EQ(g.differ, 0);
+            CHECK(g.checks > 0);
+            CHECK_EQ(g.kdiff, 0LL);
+            CHECK(g.kv_equal);
+            CHECK(g.pieces > 0);
+            CHECK(g.lso_start);
+            CHECK(g.lba_start);
+            CHECK(g.n >= 0);
+            CHECK(g.plans >= 0);
+            CHECK(g.asks >= 0);
+            if (a.agx) {
+                CHECK(llog.find("RADIANCE_PC_WALK_SKIP=1 (tp8 loop D93, lever FWS)") != std::string::npos);
+                CHECK(llog.find("(tp8 loop D94 lever GPB)") != std::string::npos);
+            }
+            if (a.set == 1) {   /* the short rests' lanes lines (where they waited and how they went in) */
+                adm_a += std::max(0LL, g.adm);
+                for (size_t at = llog.find("lanes: request "); at != std::string::npos; at = llog.find("lanes: request ", at + 1)) {
+                    long long id = 0, n = 0;
+                    if (std::sscanf(llog.c_str() + at, "lanes: request %lld's prompt of %lld tokens", &id, &n) != 2 || n >= 100) continue;
+                    const size_t e = llog.find('\n', at);
+                    const std::string line = llog.substr(at, (e == std::string::npos ? llog.size() : e) - at);
+                    fprintf(stderr, "      %s%s\n", line.substr(0, 420).c_str(), line.size() > 420 ? " ..." : "");
+                }
+            }
+            seg_a += std::max(0LL, g.n);
+            adm_all += std::max(0LL, g.adm);
+            acts_all += std::max(0LL, g.fl) + std::max(0LL, g.tw);
+        }
+    }
+    /* bed (b) */
+    {
+        const std::vector<std::string> swa = { "RADIANCE_LLAMA_TEST_SWA=24" };
+        const std::vector<int32_t> head = prompt_ids(9631, 300);
+        auto plus = [&](int seed, int n) {
+            std::vector<int32_t> v = head;
+            for (int32_t x : prompt_ids(seed, n)) v.push_back(x);
+            return v;
+        };
+        const std::vector<int32_t> f1 = plus(9632, 200), f2 = plus(9633, 300), f3 = plus(9634, 150);
+        auto load = [&](int port) {
+            std::vector<std::vector<int32_t>> out(11);
+            out[0] = complete(port, head, 8);   /* primes the head's snapshots */
+            std::vector<std::future<void>> cl;
+            cl.push_back(std::async(std::launch::async, [&] { out[1] = complete(port, prompt_ids(9635, 90), 160); }));
+            cl.push_back(std::async(std::launch::async, [&] { out[2] = complete(port, prompt_ids(9636, 70), 160); }));
+            std::this_thread::sleep_for(std::chrono::milliseconds(120));
+            cl.push_back(std::async(std::launch::async, [&] { out[3] = complete(port, f1, 12); }));
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            /* short whole newcomers right behind a follow-up turn's long rest (LBA's asks) */
+            cl.push_back(std::async(std::launch::async, [&] { out[4] = complete(port, prompt_ids(9637, 50), 10); }));
+            cl.push_back(std::async(std::launch::async, [&] { out[9] = complete(port, prompt_ids(9640, 44), 10); }));
+            cl.push_back(std::async(std::launch::async, [&] { out[5] = complete(port, f2, 12); }));
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            cl.push_back(std::async(std::launch::async, [&] { out[10] = complete(port, prompt_ids(9641, 60), 10); }));
+            cl.push_back(std::async(std::launch::async, [&] { out[6] = complete(port, prompt_ids(9638, 56), 10); }));
+            cl.push_back(std::async(std::launch::async, [&] { out[7] = complete(port, f3, 12); }));
+            cl.push_back(std::async(std::launch::async, [&] { out[8] = complete(port, plus(9639, 240), 12); }));
+            for (auto& f : cl) f.get();
+            return out;
+        };
+        const std::vector<std::string> ext = { "--max-num-seqs", "12", "--max-num-batched-tokens", "64", "--max-model-len", "1024",
+                                               "--checkpoint-interval", "64" };
+        std::vector<std::vector<int32_t>> ref;
+        {
+            Serving one;
+            one.model = world6().llama_rad;
+            REQUIRE(one.start("", cat(ext, { "--no-prefix-cache" }), swa));
+            ref = load(one.port);
+            kill(one.lead.child.pid, SIGTERM);
+            CHECK_EQ(one.lead.finish(60), 0);
+        }
+        const std::vector<std::string> base_env = { "RADIANCE_LLAMA_TEST_SWA=24", "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_SEG_LAYERS=1",
+                                                    "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_SEG_AHEAD=0",
+                                                    "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_LONG_BG=130",
+                                                    "RADIANCE_PP_LEAD_SEG=1", "RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=15" };
+        struct Arm { const char* name; std::vector<std::string> env; };
+        for (const Arm& a : { Arm{ "rbh", { "RADIANCE_PP_LEAD_SEG_FORM=524290", "RADIANCE_PP_BG_RESTORE=2", "RADIANCE_PP_SNAP_HEAD=1",
+                                            "RADIANCE_PP_WAIT_STEAL=258" } },
+                              Arm{ "agx", cat({ "RADIANCE_PP_LEAD_SEG_FORM=1572866", "RADIANCE_PP_LEAD_SEG_RINGS=2" }, agx) } }) {
+            Serving sv;
+            sv.model = world6().llama_rad;
+            REQUIRE(sv.start("2,4", cat(ext, { "--pp-lanes", "4" }), cat(base_env, a.env)));
+            const std::vector<std::vector<int32_t>> got = load(sv.port);
+            kill(sv.lead.child.pid, SIGTERM);
+            CHECK_EQ(sv.lead.finish(60), 0);
+            CHECK_EQ(sv.fol.finish(30), 0);
+            const std::string llog = sv.lead.output(), flog = sv.fol.output();
+            REQUIRE_EQ(ref.size(), got.size());
+            const Got g = read(llog, flog, ref, got);
+            fprintf(stderr, "    (b) %-4s (W(2,4) 4 lanes BG 2, window 24, %s): %d of %zu requests differ from one process (cache off); KV copy %s; "
+                            "the follower mirrored %lld restore(s); LBG pieces %lld; LSO: %lld piece steps in segments (%lld heads), %lld "
+                            "flushes, %lld tail starts held; LBA: %lld plans took %lld rows out, %lld asks, %lld admitted\n",
+                    a.name, a.name[0] == 'r' ? "LSO 524290 + LBG 2 + LBA 256 + RBG 2 + SNH 1 + WSH 258"
+                                             : "lsop two rings + LBG 2 + LBA 256 + RBG 1 + SNH 1 + WSL 770 + gate 13 + FWS + pc_keep 17",
+                    g.differ, ref.size(), g.kv_equal ? "byte-equal" : "DIFFERS", g.rs, g.pieces, g.n, g.nh, g.fl, g.tw, g.plans, g.rows,
+                    g.asks, g.adm);
+            if (g.differ || !g.kv_equal) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
+            CHECK_EQ(g.differ, 0);
+            CHECK(g.kv_equal);
+            CHECK(g.rs > 0);
+            CHECK(g.lso_start);
+            CHECK(g.lba_start);
+            CHECK(llog.find("tp8 loop P67, lever RBG") != std::string::npos);
+            adm_all += std::max(0LL, g.adm);
+            acts_all += std::max(0LL, g.fl) + std::max(0LL, g.tw);
+        }
+    }
+    fprintf(stderr, "    D96: LSO piece steps in segments over bed (a) %lld; LSO's order rules acted %lld times; LBA admitted %lld rests over "
+                    "the seven arms (%lld in bed (a)'s d96_set arms, beside LSO's pieces with the KV-copy check)\n", seg_a, acts_all, adm_all, adm_a);
+    CHECK(seg_a > 0);
+}
+
 /* tp8 loop P85 (lever HKT, RADIANCE_KV_TIER_PAIR=1 on both nodes + --prefix-cache-mib): the prefix cache's host KV tier on the
  * pair. A session S is answered and cached (its finished conversation copied to the host tier at once, the follower's layers by
  * the leader's kTier frames), unrelated fillers then push it out of VRAM (the pool's own size, the arm's start report), and S's
