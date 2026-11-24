@@ -383,6 +383,9 @@ struct WeightFootprint {
      * pool's room for the trunk, and the largest such unit. */
     int64_t draft_experts    = 0;
     int64_t draft_unit_max   = 0;
+    /* Lever DCH (RADIANCE_DRAFT_COLD, xstats.h DraftCold): the part of `draft_experts` that is cold, which the planner
+     * pins in the host pool when --draft-expert-placement is not host. */
+    int64_t draft_cold       = 0;
     /* Upper bound on an expert-tiered plan's spare slab: per expert slab class, the shadow slots,
      * staging ring and tail pad (Planner::assign_expert_tiered). Same weight budget as residents. */
     int64_t expert_spare     = 0;

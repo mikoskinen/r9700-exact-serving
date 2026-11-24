@@ -5801,6 +5801,111 @@ TEST(draft_placement_host_refuses_when_the_pool_is_short) {
     CHECK(p.report(f.prog).find("DID NOT FIT") != std::string::npos);
 }
 
+/* Lever DCH: RADIANCE_DRAFT_COLD names an expert-stats file; only the draft head's experts with at most
+ * RADIANCE_DRAFT_COLD_MAX draft selections there are pinned in the host pool, the rest stay with the strategy. */
+static std::string dch_write(const char* name, const char* body) {
+    const std::string path = std::string("/tmp/") + name + "-" + std::to_string((long long)getpid()) + ".json";
+    FILE* f = std::fopen(path.c_str(), "w");
+    if (f) { std::fputs(body, f); std::fclose(f); }
+    return path;
+}
+
+TEST(draft_cold_pins_only_the_cold_head_experts) {
+    Fixture f;
+    build_drafted(f, 2, 1, 4, 1 * MiB);
+    const std::string js = dch_write("dch-a",
+        "{\"format\": \"radiance-expert-stats/1\", \"n_trunk_layers\": 2, \"counts\": {\"draft\": "
+        "[[0, 0, 0, 0], [0, 0, 0, 0], [5, 0, 7, 0]]}}");
+    setenv("RADIANCE_DRAFT_COLD", js.c_str(), 1);
+    unsetenv("RADIANCE_DRAFT_COLD_MAX");
+
+    Config c = base_config();
+    c.placement = "all_vram";
+    c.vram_weights_mib = 1024;
+    c.host_pool_mib = 64;
+
+    PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0};
+    Plan p;
+    CHECK_OK(Planner(in).plan(&p));
+    int cold = 0, kept = 0;
+    for (const MoveUnit& mu : p.units) {
+        if (mu.expert < 0 || mu.layer < 2) continue;
+        if (mu.expert == 1 || mu.expert == 3) {
+            CHECK(mu.host_forced);
+            CHECK(mu.tier == Tier::HostPinned);
+            CHECK(mu.site == Site::DeviceZeroCopy);
+            CHECK(!mu.movable);
+            ++cold;
+        } else {
+            CHECK(!mu.host_forced);
+            CHECK(mu.tier == Tier::VRAM);
+            ++kept;
+        }
+    }
+    CHECK_EQ(cold, 2);
+    CHECK_EQ(kept, 2);
+    CHECK(p.draft_host_bytes >= 2 * MiB);
+
+    WeightFootprint wf;
+    weight_footprint(f.prog, &wf, TablePlacement::Vram, TablePlacement::Disk, false, false);
+    CHECK(wf.draft_cold >= 2 * MiB);
+    CHECK(wf.draft_cold < wf.draft_experts);
+
+    /* A count bound: expert 0 (5 selections) joins at RADIANCE_DRAFT_COLD_MAX=5. */
+    setenv("RADIANCE_DRAFT_COLD_MAX", "5", 1);
+    Plan p2;
+    CHECK_OK(Planner(in).plan(&p2));
+    int cold2 = 0;
+    for (const MoveUnit& mu : p2.units)
+        if (mu.expert >= 0 && mu.layer >= 2 && mu.host_forced) ++cold2;
+    CHECK_EQ(cold2, 3);
+
+    unsetenv("RADIANCE_DRAFT_COLD_MAX");
+    unsetenv("RADIANCE_DRAFT_COLD");
+    std::remove(js.c_str());
+    /* Unset: nothing pinned. */
+    Plan p3;
+    CHECK_OK(Planner(in).plan(&p3));
+    for (const MoveUnit& mu : p3.units)
+        if (mu.expert >= 0 && mu.layer >= 2) CHECK(!mu.host_forced);
+    CHECK_EQ(p3.draft_host_bytes, (int64_t)0);
+}
+
+TEST(draft_cold_refuses_a_file_it_cannot_use) {
+    Fixture f;
+    build_drafted(f, 2, 1, 4, 1 * MiB);
+    const std::string js = dch_write("dch-b", "{\"format\": \"something-else\"}");
+    setenv("RADIANCE_DRAFT_COLD", js.c_str(), 1);
+    Config c = base_config();
+    c.placement = "all_vram";
+    c.vram_weights_mib = 1024;
+    c.host_pool_mib = 64;
+    PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0};
+    Plan p;
+    CHECK_EQ(Planner(in).plan(&p), RAD_E_INVAL);
+    unsetenv("RADIANCE_DRAFT_COLD");
+    std::remove(js.c_str());
+}
+
+TEST(draft_cold_leaves_a_model_with_no_drafter_alone) {
+    Fixture f;
+    build_moe_layers(f, 3, 4, 1 * MiB, 0);
+    const std::string js = dch_write("dch-c",
+        "{\"format\": \"radiance-expert-stats/1\", \"n_trunk_layers\": 2, \"counts\": {\"draft\": "
+        "[[0, 0, 0, 0], [0, 0, 0, 0], [5, 0, 7, 0]]}}");
+    setenv("RADIANCE_DRAFT_COLD", js.c_str(), 1);
+    Config c = base_config();
+    c.placement = "all_vram";
+    c.vram_weights_mib = 1024;
+    c.host_pool_mib = 64;
+    PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0};
+    Plan p;
+    CHECK_OK(Planner(in).plan(&p));
+    for (const MoveUnit& mu : p.units) CHECK(!mu.host_forced);
+    unsetenv("RADIANCE_DRAFT_COLD");
+    std::remove(js.c_str());
+}
+
 TEST(expert_pin_top_keeps_the_hottest_resident) {
     Fixture f;
     build_moe_layers(f, 2, 8, 1 * MiB, 0);
