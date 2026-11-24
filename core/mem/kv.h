@@ -152,6 +152,17 @@ struct KVGroupPlan {
      * group once, in a window at its front that rank 0 writes and every rank reads
      * (TierExec::slot_layout). The pool is carved as for any group. */
     bool        replicated = false;
+    /* KVRAM (rad_kv_group_host_backed, RADIANCE_KVRAM=1; core/kvram/): every block's bytes live in
+     * `hb_host`, a pinned host mirror laid out like the pool over the whole id space (layer l's row
+     * of block b at hb_host + l * hb_host_stride + b * layer_bytes_per_block()), always complete;
+     * the device pool is a slot cache `n_slots` blocks deep and `hb_res[b]` (device, one int32 a
+     * block, every layer) names block b's slot or -1. `n_blocks` is the id space as for every paged
+     * group (allocator, refcounts, tables, prefix cache); only addressing goes through the map. */
+    bool        host_backed = false;
+    int32_t*    hb_res = nullptr;
+    uint8_t*    hb_host = nullptr;
+    int64_t     hb_host_stride = 0;
+    int64_t     hb_host_bytes = 0;
     int64_t     n_states = 0;          /* LINEAR/CONV: n_seq_states * state_copies */
     /* Physical slots per logical state: 1, or 2 under speculation. A verify runs 1 + n_spec
      * tokens through the recurrence before acceptance is known; libr4d keeps the committed state
@@ -172,7 +183,9 @@ struct KVGroupPlan {
      * `n_blocks`. */
     int64_t     pool_blocks() const { return n_slots > 0 ? n_slots : n_blocks; }
     /* The pool holds fewer blocks than the group addresses; a residency map says which. */
-    bool        streamed() const { return paged() && n_slots > 0 && n_slots < n_blocks; }
+    bool        streamed() const { return paged() && !host_backed && n_slots > 0 && n_slots < n_blocks; }
+    /* KVRAM: the device pool caches slots of a host mirror (host_backed above). */
+    bool        kvram() const { return paged() && host_backed && !zero && n_slots > 0; }
 
     /* The pool is layer-major, as the ABI requires: a RAD_OPK_KV operand carries the layer as its
      * offset and resolves to `base + layer * layer_stride` (RadOperand in rad_runtime.h,
@@ -262,6 +275,26 @@ public:
      * because paged_split is monotone in the budget. */
     int64_t pool_mib_for_tokens(int64_t tokens, int64_t max_mib) const;
     void    cap_paged_tokens(int64_t tokens) { tokens_cap_ = tokens > 0 ? tokens : 0; }
+
+    /* ---- KVRAM (core/kvram/kvram.h): host-backed groups. Off (no group host-backed) unless the
+     * program declared one AND RADIANCE_KVRAM=1; then every call below is a no-op / zero. ---- */
+    bool    kvram_on() const;
+    /* The slot cache's depth in TOKENS every host-backed group of this rank gets (each group
+     * n_slots = tokens / block_size). The engine sets the least any rank / node can give before the
+     * carve (kvram_slot_want), so one residency plan serves every rank of both nodes. */
+    void    cap_kvram_slots(int64_t tokens) { kvram_slot_tokens_ = tokens > 0 ? tokens : 0; }
+    int64_t kvram_slot_tokens() const { return kvram_slot_tokens_; }
+    /* What this rank would give the slot cache at the switch's share of `budget_bytes`
+     * (RADIANCE_KVRAM_SLOTS percent of the pool past the fixed costs), in tokens; 0 when off. */
+    int64_t kvram_slot_want(int64_t budget_bytes) const;
+    /* The host mirrors of every host-backed group, after carve(): pinned RAD_MEM_HOST_MAPPED, the
+     * whole id space, zeroed. */
+    int     alloc_kvram(MemAllocator& host_alloc);
+    void    free_kvram(MemAllocator& host_alloc);
+    int64_t kvram_host_bytes() const;
+    /* Host-backed blocks whose last reference went (drop_block) since the last take: the residency
+     * manager clears their slots before an id is read again. Rank 0's manager only. */
+    std::vector<int32_t>& kvram_freed(int32_t group);
 
     /* ---- KV streaming: KVStreamStore's state and lifecycle under the manager's names, so callers
      * need not include kvstream/mirror.h, which documents each. */
@@ -738,6 +771,8 @@ private:
     int64_t   fixed_ = 0;      /* the non-negotiable floor: states, conv slots, padding */
     int64_t   ckpts_ = 0;      /* --checkpoint-slots, kept for the warning on a model with none */
     int64_t   tokens_cap_ = 0; /* cap_paged_tokens(): the least any rank can carve; 0 is none */
+    int64_t   kvram_slot_tokens_ = 0;   /* cap_kvram_slots() */
+    std::vector<std::vector<int32_t>> kvram_freed_;   /* per group: see kvram_freed() */
     /* KV streaming's state by group handle (kvstream/mirror.h); empty when nothing streams. */
     KVStreamStore stream_;
 
@@ -775,6 +810,10 @@ private:
     std::vector<std::vector<int32_t>> held_hist_;   /* per group, per bucket: held blocks */
 
     int64_t  buf_blocks(size_t i) const;
+    /* KVRAM: a host-backed group's slot cache in blocks (cap_kvram_slots' tokens, at most its id
+     * space once carved) and in reserved bytes. */
+    int64_t  kvram_slot_blocks(const KVGroupPlan& p) const;
+    int64_t  kvram_slot_bytes(const KVGroupPlan& p) const;
     /* One past the highest held block, rounded up to a bucket. */
     int64_t  held_top(size_t i) const;
     /* The blocks a loan of `tokens` takes off the top of group i. */

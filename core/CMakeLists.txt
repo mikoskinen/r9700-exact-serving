@@ -4,7 +4,7 @@
 # Sources are globbed per subdirectory with CONFIGURE_DEPENDS. Re-run cmake if a new file does not
 # appear.
 set(RAD_CORE_DIRS util device plugin build runtime mem sched place sample text server format mm diag gen
-                  lora kvstream net)
+                  lora kvstream kvram net)
 
 set(RAD_CORE_SRC "")
 foreach(d ${RAD_CORE_DIRS})
@@ -79,6 +79,9 @@ if(RAD_HIP_FOUND)
   # Weight-table entries written in stream order, values passed as arguments (runtime/wtab.h).
   target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/wtab.hip)
   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/runtime/wtab.hip PROPERTIES LANGUAGE HIP)
+  # KVRAM: a step's residency records (clears, mirror -> slot promotions) on the card (kvram/exec.h).
+  target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/kvram/kvram_apply.hip)
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/kvram/kvram_apply.hip PROPERTIES LANGUAGE HIP)
   # Next-layer expert prefetch: prediction, plan and table patches (runtime/xprefetch.h).
   target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/xprefetch.hip)
   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/runtime/xprefetch.hip PROPERTIES LANGUAGE HIP)

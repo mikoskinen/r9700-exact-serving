@@ -1,6 +1,7 @@
 /* kv.cpp -- see kv.h. */
 #include "mem/kv.h"
 
+#include "kvram/kvram.h"
 #include "kvstream/carve.h"
 #include "kvstream/plan.h"
 
@@ -8,6 +9,7 @@
 #include <cassert>
 #include <cstring>
 #include <cstdlib>
+#include <thread>
 
 namespace rad {
 
@@ -246,6 +248,9 @@ int KVManager::plan_groups(const std::vector<KVGroupInfo>& groups, const Config&
             p.bytes_per_state = 0;
         }
         p.replicated = g.replicated && p.paged() && !g.zero;
+        /* KVRAM: taken only under RADIANCE_KVRAM=1 (kvram.h); a full group only (the builder refuses
+         * the rest). A zero group keeps the flag (the shared plan) and carves nothing. */
+        p.host_backed = g.host_backed && kvram_knobs().on && p.kind == RAD_KV_FULL;
         plans_.push_back(std::move(p));
     }
     bundling_ = compare_bundling(bundles);
@@ -300,6 +305,8 @@ int KVManager::plan_groups(const std::vector<KVGroupInfo>& groups, const Config&
         if (p.stateful()) fixed += align_up(p.bytes_per_state * p.n_states, RAD_ALIGN_UNIT);
     /* And one unit per paged group, whose size need not be a multiple of the alignment. */
     for (const auto& p : plans_) if (p.paged()) fixed += RAD_ALIGN_UNIT;
+    /* KVRAM: a host-backed group reserves its residency map beside its slot pool. */
+    for (const auto& p : plans_) if (p.paged() && p.host_backed && !p.zero) fixed += RAD_ALIGN_UNIT;
     /* A runtime window's ring is per sequence and on top of the context the split sizes: one
      * ring a sequence, carved as a fixed cost. Its reference is the context itself, which the
      * split already covers (the group is not capped at window_blocks). */
@@ -323,6 +330,10 @@ int64_t KVManager::ceiling(int64_t ctx) const {
         int64_t blocks = max_seqs_ * ((ctx + p.block_size - 1) / p.block_size);
         if (p.kind == RAD_KV_WINDOW && !p.runtime_win && p.window_blocks > 0)
             blocks = std::min(blocks, window_pool_cap(p));
+        if (p.host_backed && !p.zero) {   /* KVRAM: the map, and at most one slot a block */
+            need += blocks * ((int64_t)sizeof(int32_t) + p.bytes_per_block);
+            continue;
+        }
         need += kv_ceiling_bytes(p, blocks, stream_.resident_blocks(p));
     }
     /* The streamed groups' maps come out of this pool too (kvstream/carve.h). */
@@ -443,6 +454,11 @@ int64_t KVManager::paged_split(int64_t budget_bytes, std::vector<int64_t>* block
         else if (!stream_.windowed(p.index)) open.push_back(p.index);
     }
     kvstream_split_windows(plans_, stream_, max_ctx_, max_seqs_, &remaining, &out);
+    /* KVRAM: a host-backed group's slot pool is a fixed cost (cap_kvram_slots' tokens); per token it
+     * costs only its residency map, one int32 a block (its bytes are in the host mirror). */
+    for (const auto& p : plans_)
+        if (p.paged() && p.host_backed && !p.zero)
+            remaining -= kvram_slot_bytes(p);
     /* Every paged group is zero: this rank limits nothing, so take the cap, or report unbounded. */
     if (open.empty() && !zeros.empty()) {
         const int64_t tokens = tokens_cap_ > 0 ? tokens_cap_ : kUnboundedTokens;
@@ -457,12 +473,16 @@ int64_t KVManager::paged_split(int64_t budget_bytes, std::vector<int64_t>* block
     while (!open.empty() && remaining > 0) {
         double cost = 0;
         for (int32_t i : open)
-            cost += (double)plans_[i].bytes_per_block / (double)plans_[i].block_size;
+            cost += (plans_[i].host_backed ? (double)sizeof(int32_t) : (double)plans_[i].bytes_per_block) /
+                    (double)plans_[i].block_size;
         if (cost <= 0) break;
         tokens = (int64_t)((double)remaining / cost);
         /* One block table serves every rank (Engine::serve checks it), so no rank carves more
          * than the least of them. */
         if (tokens_cap_ > 0 && tokens > tokens_cap_) tokens = tokens_cap_;
+        /* KVRAM: RADIANCE_KVRAM_TOKENS caps the count (and so the host mirrors) */
+        if (kvram_on() && kvram_knobs().tokens_cap > 0 && tokens > kvram_knobs().tokens_cap)
+            tokens = kvram_knobs().tokens_cap;
 
         /* A windowed group cannot address past its pool cap; cap it and give the bytes back to
          * the others. A runtime-window group's cap is the context plus its ring (a fixed cost). */
@@ -570,8 +590,19 @@ int KVManager::carve_into(Pool& kv_pool) {
 
     /* ---- carve. Every reservation comes from the KV pool only; the mover works inside the
      * weight slab and cannot reach it (spec §6). ---- */
+    /* KVRAM: a host-backed group's pool is its slot cache (cap_kvram_slots), its id space the split's */
     for (auto& p : plans_) {
-        int64_t bytes = p.paged() ? kv_pool_bytes(p)
+        if (!p.paged() || !p.host_backed) continue;
+        p.n_slots = kvram_slot_blocks(p);
+        if (!p.zero && p.n_slots <= 0) {
+            RAD_ERR("KV group '%s' is host-backed (RADIANCE_KVRAM=1) and its slot cache is empty: give it "
+                    "RADIANCE_KVRAM_SLOTS > 0 or RADIANCE_KVRAM_SLOT_TOKENS >= its block size (%lld)",
+                    p.name.c_str(), (long long)p.block_size);
+            return RAD_E_INVAL;
+        }
+    }
+    for (auto& p : plans_) {
+        int64_t bytes = p.paged() ? (p.host_backed ? p.n_slots * p.bytes_per_block : kv_pool_bytes(p))
                                   : p.n_states * p.bytes_per_state;
         if (p.zero) {
             p.base = nullptr;
@@ -592,6 +623,16 @@ int KVManager::carve_into(Pool& kv_pool) {
         p.base = ptr;
         p.pool_offset = off;
         p.pool_bytes = bytes;
+        if (p.paged() && p.host_backed) {   /* KVRAM: the residency map, one int32 a block id */
+            void* rm = kv_pool.reserve(p.name + ":kvram_res", p.n_blocks * (int64_t)sizeof(int32_t),
+                                       RAD_ALIGN_UNIT, nullptr);
+            if (!rm) {
+                RAD_ERR("KV group '%s': its KVRAM residency map (%s) did not fit the KV pool", p.name.c_str(),
+                        humanb(p.n_blocks * (int64_t)sizeof(int32_t)).c_str());
+                return RAD_E_NOMEM;
+            }
+            p.hb_res = (int32_t*)rm;
+        }
     }
     /* --checkpoint-slots does nothing on a model with no recurrent state; say so. */
     if (ckpts_ > 0 && checkpoint_bytes_ <= 0)
@@ -604,6 +645,7 @@ int KVManager::carve_into(Pool& kv_pool) {
     cached_.resize(plans_.size());
     cache_only_.assign(plans_.size(), 0);
     free_states_.resize(plans_.size());
+    kvram_freed_.assign(plans_.size(), {});
     for (size_t i = 0; i < plans_.size(); ++i) {
         const auto& p = plans_[i];
         if (p.paged()) {
@@ -674,6 +716,12 @@ int KVManager::carve_into(Pool& kv_pool) {
                            (long long)(p.n_blocks * p.block_size));
             if (p.streamed())
                 report_ += kvstream_report_line(p);
+            if (p.host_backed)
+                report_ += fmt("    %-14s KVRAM: host mirror of %lld blocks (%s a rank, every layer), slot cache %lld blocks "
+                               "(%lld tokens) on the card, residency map %s\n",
+                               "", (long long)p.n_blocks, humanb(p.n_blocks * p.bytes_per_block).c_str(),
+                               (long long)p.n_slots, (long long)(p.n_slots * p.block_size),
+                               humanb(p.n_blocks * (int64_t)sizeof(int32_t)).c_str());
         } else
             report_ += fmt("    %-14s %-6s %3lld layers  state %8s  %7lld slots = %9s\n",
                            p.name.c_str(), kind_of(p), (long long)p.n_layers,
@@ -753,6 +801,8 @@ void KVManager::drop_block(int32_t g, int32_t b) {
     std::push_heap(fl.begin(), fl.end(), std::greater<int32_t>());
     ++free_usable_[(size_t)g];
     note_held(g, b, -1);
+    /* KVRAM: its slot (if any) is cleared by the residency manager before the id is read again */
+    if (plans_[(size_t)g].host_backed && (size_t)g < kvram_freed_.size()) kvram_freed_[(size_t)g].push_back(b);
 }
 
 void KVManager::add_ref(size_t g, int32_t b) {
@@ -837,7 +887,7 @@ bool KVManager::lendable(int32_t g) const {
     /* A streamed group never lends: its pool is the ring, and a lent block would leave fewer
      * slots than one launch's selection needs. */
     return p && p->kind == RAD_KV_FULL && p->n_blocks > 0 && p->block_size > 0 &&
-           p->bytes_per_block > 0 && !p->streamed();
+           p->bytes_per_block > 0 && !p->streamed() && !p->host_backed;   /* KVRAM: a slot cache never lends */
 }
 
 int64_t KVManager::lent_blocks(size_t i, int64_t tokens) const {
@@ -1936,6 +1986,91 @@ void* KVManager::state_ptr(int32_t g, int32_t layer, int32_t s) const {
     if (layer < 0 || layer >= p->n_layers) return nullptr;
     return (char*)p->base + (int64_t)layer * p->layer_stride()
                           + (int64_t)s * p->layer_bytes_per_state();
+}
+
+/* ------------------------------------------------------------------ KVRAM (core/kvram/kvram.h) */
+bool KVManager::kvram_on() const {
+    for (const auto& p : plans_) if (p.paged() && p.host_backed) return true;
+    return false;
+}
+
+int64_t KVManager::kvram_slot_blocks(const KVGroupPlan& p) const {
+    if (!p.paged() || !p.host_backed || p.block_size <= 0) return 0;
+    int64_t b = kvram_slot_tokens_ / p.block_size;
+    if (p.n_blocks > 0 && b > p.n_blocks) b = p.n_blocks;
+    return b;
+}
+
+int64_t KVManager::kvram_slot_bytes(const KVGroupPlan& p) const {
+    if (!p.paged() || !p.host_backed || p.zero || p.block_size <= 0) return 0;
+    return align_up((kvram_slot_tokens_ / p.block_size) * p.bytes_per_block, RAD_ALIGN_UNIT);
+}
+
+int64_t KVManager::kvram_slot_want(int64_t budget_bytes) const {
+    if (!kvram_on()) return 0;
+    const KvramKnobs& k = kvram_knobs();
+    if (k.slot_tokens > 0) return k.slot_tokens;
+    double per_token = 0;
+    for (const auto& p : plans_)
+        if (p.paged() && p.host_backed && !p.zero && p.block_size > 0)
+            per_token += (double)p.bytes_per_block / (double)p.block_size;
+    if (per_token <= 0) return KVManager::kUnboundedTokens;   /* every host-backed group is zero here */
+    const int64_t room = budget_bytes - fixed_;
+    if (room <= 0) return 0;
+    return (int64_t)((double)room * (double)k.slot_pct / 100.0 / per_token);
+}
+
+int KVManager::alloc_kvram(MemAllocator& host_alloc) {
+    for (auto& p : plans_) {
+        if (!p.paged() || !p.host_backed || p.zero || p.n_blocks <= 0) continue;
+        p.hb_host_bytes  = p.n_blocks * p.bytes_per_block;
+        p.hb_host_stride = p.n_blocks * p.layer_bytes_per_block();
+        p.hb_host = static_cast<uint8_t*>(host_alloc.alloc(p.hb_host_bytes, RAD_MEM_HOST_MAPPED));
+        if (!p.hb_host) {
+            RAD_ERR("KV group '%s': the KVRAM host mirror of %s (%lld blocks of %s) could not be pinned: "
+                    "lower RADIANCE_KVRAM_TOKENS or raise RADIANCE_KVRAM_SLOTS", p.name.c_str(),
+                    humanb(p.hb_host_bytes).c_str(), (long long)p.n_blocks, humanb(p.bytes_per_block).c_str());
+            free_kvram(host_alloc);
+            return RAD_E_NOMEM;
+        }
+        /* Defined bytes for every block, as a zeroed pool would read: a KV-copy check sums ranges with
+         * blocks nothing has written yet, and both nodes must sum the same zeros. In pieces, on
+         * threads: a mirror is gigabytes. */
+        const int64_t piece = (int64_t)1 << 28;
+        const int64_t n = (p.hb_host_bytes + piece - 1) / piece;
+        std::vector<std::thread> th;
+        const int64_t nt = std::min<int64_t>(n, 16);
+        for (int64_t t = 0; t < nt; ++t)
+            th.emplace_back([&, t]() {
+                for (int64_t i = t; i < n; i += nt) {
+                    const int64_t at = i * piece, len = std::min(piece, p.hb_host_bytes - at);
+                    std::memset(p.hb_host + at, 0, (size_t)len);
+                }
+            });
+        for (auto& x : th) x.join();
+    }
+    return RAD_OK;
+}
+
+void KVManager::free_kvram(MemAllocator& host_alloc) {
+    for (auto& p : plans_) {
+        if (!p.hb_host) continue;
+        host_alloc.free(p.hb_host, RAD_MEM_HOST_MAPPED);
+        p.hb_host = nullptr;
+        p.hb_host_bytes = p.hb_host_stride = 0;
+    }
+}
+
+int64_t KVManager::kvram_host_bytes() const {
+    int64_t b = 0;
+    for (const auto& p : plans_) b += p.hb_host_bytes;
+    return b;
+}
+
+std::vector<int32_t>& KVManager::kvram_freed(int32_t group) {
+    static std::vector<int32_t> none;
+    if (group < 0 || (size_t)group >= kvram_freed_.size()) { none.clear(); return none; }
+    return kvram_freed_[(size_t)group];
 }
 
 }  /* namespace rad */

@@ -320,6 +320,9 @@ Engine::~Engine() {
     /* The streamed groups' host mirrors are pinned outside every pool; freed after the contexts,
      * since a pass reads them. Safe after a failed bring-up. */
     for (auto& r : ranks_) r->kv.free_stream(rad_device_allocator());
+    /* KVRAM: the host mirrors, pinned outside every pool, after the contexts (a pass reads them) */
+    if (kvram_.on()) RAD_INFO("kvram at the stop: %s", kvram_.stats_text().c_str());
+    for (auto& r : ranks_) r->kv.free_kvram(rad_device_allocator());
     step_state_fini();
     ranks_.clear();
     for (TableCopy& c : table_copies_) table_copy_free(&c);
@@ -1184,6 +1187,7 @@ int Engine::issue_ahead(const RadBatch** out) {
     /* Its rows' tokens, positions and slots, advanced on the card behind this step's acceptance
      * and drafts. */
     RAD_TRY(advance_all(ADV_TRUNK, 0, false));
+    RAD_TRY(kvram_step(0));   /* KVRAM: this step's residency records before its pass (kvram.h) */
     RAD_TRY(prepare_release(nb));
     issue_what_.store(kIssueModel, std::memory_order_release);
     step_batch_.store(nb, std::memory_order_release);
@@ -1477,6 +1481,10 @@ int Engine::step_loop() {
 
         /* Restore the recurrent half of a prefix hit before the step that reads it (restore_checkpoints). */
         if (const int rs = restore_checkpoints(); rs < 0) return fail_loop(rs);
+        /* KVRAM: the step's residency records on every rank's stream, before the pass (kvram.h); a step issued ahead
+         * took them in issue_ahead, before its release */
+        if (!issued)
+            if (const int ks = kvram_step(0); ks < 0) return fail_loop(ks);
 
         /* Host time before the release, with the device idle; time between the two arrivals is
          * the ranks enqueueing. The split separates host-bound from device-bound steps. */

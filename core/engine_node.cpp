@@ -709,7 +709,9 @@ int Engine::pp_serve_setup() {
         for (const KVGroupPlan& p : kv.plans()) {
             f.add(fmt("kv group %d", p.index),
                   fmt("%s kind %d block %lld window_blocks %lld states %lld", p.name.c_str(), p.kind,
-                      (long long)p.block_size, (long long)p.window_blocks, (long long)p.n_states));
+                      (long long)p.block_size, (long long)p.window_blocks, (long long)p.n_states) +
+                      /* KVRAM: the leader's residency lists name slots: both nodes' slot caches are one size */
+                      (p.host_backed ? fmt(" kvram_slots %lld", (long long)p.n_slots) : std::string()));
             /* Review F1: each group's carve -- block (or state) count and whether this node holds it
              * -- checked below: an id the leader hands out must exist wherever the follower holds the
              * group (pp_kv_agree capped both before the carve, so the counts come out equal). */
@@ -888,6 +890,8 @@ int Engine::pp_serve_setup() {
                 (void)rad_memset_async((char*)p->base + (int64_t)c[1] * p->layer_stride(), 0, p->layer_stride(),
                                        rk->ctx.stream());
                 (void)rad_stream_sync(rk->ctx.stream());
+                if (p->kvram() && p->hb_host)   /* KVRAM: the copy layer's mirror rows too (what the check sums) */
+                    std::memset(p->hb_host + (int64_t)c[1] * p->hb_host_stride, 0, (size_t)p->hb_host_stride);
                 if (rk.get() == ranks_[0].get())
                     names += fmt("%s%s layer %d", names.empty() ? "" : ", ", p->name.c_str(), (int)c[2]);
             }
@@ -1468,6 +1472,12 @@ void Engine::pp_close(const char* why) {
  * groups are the leader's in the same order, so the ids address its own pools and checkpoint store. */
 int Engine::pp_ck_list(std::vector<int32_t>* out, int lane) {
     out->clear();
+    /* KVRAM: the lane's residency records (kvram_step, before this frame), first -- the follower applies them before
+     * its pass, like the restores (kind 2: [2, group, words, 0, 0, (block, slot) words]) */
+    if (lane >= 0 && lane < RAD_PP_MAX_LANES && !kvram_words_[lane].empty()) {
+        out->swap(kvram_words_[lane]);
+        kvram_words_[lane].clear();
+    }
     /* tp8 S5 + S6: the lane's plan (its scheduler's lock is lane 0's: one lock for every lane) */
     Scheduler& ls = sched_of(lane);
     const StepPlan& plan = ls.plan();
@@ -1522,6 +1532,11 @@ int Engine::pp_ck_apply(const int32_t* q, int32_t n, bool save) {
     while (i + H <= n) {
         const int32_t kind = q[i], ck = q[i + 1], ns = q[i + 2], nw = q[i + 3], first = q[i + 4];
         if (ns < 0 || nw < 0 || (int64_t)i + H + ns + nw > n) return RAD_E_STATE;
+        if (kind == 2) {   /* KVRAM: the leader's residency records, before the pass (never with the saves) */
+            if (!save) RAD_TRY(kvram_apply_words(q + i, H + ns + nw));
+            i += H + ns + nw;
+            continue;
+        }
         if ((kind == 1) == save) {
             /* tp8 F2: the slot ids are the leader's (its store hands them out and gives them back); this node's store
              * mirrors them, so a save takes the leader's id here (it is never handed out on this node) and a restore
@@ -1735,10 +1750,13 @@ int Engine::pp_tier_apply(const std::vector<uint8_t>& body, uint64_t seq) {
 int Engine::pp_kv_crc(int32_t group, int32_t slot, int64_t first, int64_t count, uint32_t* crc, int64_t* bytes) {
     const KVGroupPlan* p = ranks_[0]->kv.plan(group);
     if (!p || !p->base || p->zero || !p->paged() || slot < 0 || slot >= p->n_layers) return RAD_E_STATE;
-    const int64_t pool = p->pool_blocks();
+    /* KVRAM: a host-backed group's bytes are its mirror's (always complete; a slot equals its row) */
+    const bool hb = p->kvram() && p->hb_host;
+    const int64_t pool = hb ? p->n_blocks : p->pool_blocks();
     if (first < 0 || first > pool) return RAD_E_STATE;
     const int64_t per = p->layer_bytes_per_block(), nb = std::max<int64_t>(0, std::min<int64_t>(count, pool - first));
-    const char* base = (const char*)p->base + (int64_t)slot * p->layer_stride() + first * per;
+    const char* base = hb ? (const char*)p->hb_host + (int64_t)slot * p->hb_host_stride + first * per
+                          : (const char*)p->base + (int64_t)slot * p->layer_stride() + first * per;
     *bytes = nb * per;
     RadStream s = ranks_[0]->ctx.stream();
     if (rad_stream_sync(s) < 0) return RAD_E_DEVICE;
@@ -1755,7 +1773,9 @@ int Engine::pp_kv_crc(int32_t group, int32_t slot, int64_t first, int64_t count,
     }
     for (int64_t off = 0; off < *bytes; off += (int64_t)buf.size()) {
         const int64_t k = std::min<int64_t>((int64_t)buf.size(), *bytes - off);
-        if (rad_memcpy_async(buf.data(), base + off, k, s) < 0 || rad_stream_sync(s) < 0) {
+        if (hb) {
+            std::memcpy(buf.data(), base + off, (size_t)k);   /* the stream drained above: its writes are in */
+        } else if (rad_memcpy_async(buf.data(), base + off, k, s) < 0 || rad_stream_sync(s) < 0) {
             if (df) std::fclose(df);
             return RAD_E_DEVICE;
         }

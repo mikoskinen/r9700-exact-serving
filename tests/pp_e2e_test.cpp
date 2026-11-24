@@ -17239,3 +17239,131 @@ TEST(p97c_hkt_journal_check_classes_and_the_restore_fence) {
         (void)rmdir(dir.c_str());
     }
 }
+
+/* KVRAM (24.11.2026, core/kvram/kvram.h): the stand-in's kv_attn host-backed (RADIANCE_LLAMA_TEST_KVRAM=1 + RADIANCE_KVRAM=1, both
+ * nodes) -- every block in a host mirror a rank, a slot cache of 256 tokens on the "card" (16 blocks: P85's load overflows it at once,
+ * so prefills evict, decodes read the mirror in place, freed ids are cleared and reused), the leader's residency records in the step
+ * frame (pp_ck_list kind 2), applied by the follower before its pass. P97's bed: W(1,3) of the four-layer llama, the outbound S6 copy
+ * + the inbound tail copy, the KV check every trunk step (it sums the mirror rows), RADIANCE_KVRAM_VERIFY=1 (every step, both nodes:
+ * every resident slot = its mirror rows), the token count capped at the plain start's pool (RADIANCE_KVRAM_TOKENS) so P85's load
+ * pushes the same prefixes out. Arms: 3 lanes with and without the host tier (HKT moves a host-backed group's rows from / to the
+ * mirror), 4 lanes BG 2 + the best set + D55b publish with the tier, and one process. Claims: one plain process's tokens, 0 E lines, KV
+ * checks > 0 with 0 differ, the kvram stop line with promotions, clears and evictions > 0, every verify clean. Negative controls (each
+ * must be caught: tokens differ, a verify E line, or a differing KV check): RADIANCE_KVRAM_TEST_MUT=1 (a promotion's copy skipped),
+ * 2 (the clears of freed ids skipped), 3 (libref's writer skips the mirror). And one robustness arm: 4 (the follower ignores the
+ * leader's records -- its slots stay empty and it reads its mirror, which the writer keeps complete) must still serve the tokens. */
+TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> tier_args = p85_tier_args();
+    REQUIRE(!tier_args.empty());
+    const std::vector<std::string> tcopy = { "RADIANCE_LLAMA_PP_TBAND=1", "RADIANCE_LLAMA_PP_TBAND_COPY=1", "RADIANCE_PP_READY_FIRST=1",
+                                             "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" };
+    const std::vector<std::string> base = cat(kSplitEnv, { "RADIANCE_KV_TIER_PAIR=1", "RADIANCE_TEST_HOST_DEVICE_ROWS=radtest_rows" });
+    const int mib = 96;
+    /* the plain start's pool at this size: the KVRAM arms cap their token count there */
+    long long n = -1;
+    {
+        Serving pr;
+        REQUIRE(pr.start("1,3", cat({ "--max-num-seqs", "6", "--pp-lanes", "3" }, tier_args),
+                         cat(cat(base, tcopy), { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) })));
+        n = pool_in(pr.lead.output());
+        kill(pr.lead.child.pid, SIGTERM);
+        pr.lead.finish(60);
+        pr.fol.finish(30);
+    }
+    REQUIRE(n > 0);
+    const P85Set d = p85_set(n);
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", { "--max-num-seqs", "6" }));
+        ref = p85_run(one.port, d).tok;
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    REQUIRE(!ref.empty());
+    const std::vector<std::string> kv = { "RADIANCE_KVRAM=1", "RADIANCE_LLAMA_TEST_KVRAM=1", "RADIANCE_KVRAM_SLOT_TOKENS=256",
+                                          "RADIANCE_KVRAM_TOKENS=" + std::to_string(n), "RADIANCE_KVRAM_VERIFY=1",
+                                          "RADIANCE_KVRAM_TAIL=2" };
+    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0",
+                                             "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
+    struct Arm { const char* name; const char* cut; int lanes; bool tier, best, pub; int mut; };
+    int caught[5] = { -1, -1, -1, -1, -1 };
+    for (const Arm a : { Arm{ "pair 3 lanes W(1,3), tier", "1,3", 3, true, false, false, 0 },
+                         Arm{ "pair 3 lanes W(1,3), no tier", "1,3", 3, false, false, false, 0 },
+                         Arm{ "pair 4 lanes BG 2 W(1,3), best set + D55b publish, tier", "1,3", 4, true, true, true, 0 },
+                         Arm{ "one process, tier", "", 1, true, false, false, 0 },
+                         Arm{ "ctl 1: a promotion's copy skipped", "1,3", 3, true, false, false, 1 },
+                         Arm{ "ctl 2: the clears of freed ids skipped", "1,3", 3, true, false, false, 2 },
+                         Arm{ "ctl 3: the writer skips the mirror", "1,3", 3, true, false, false, 3 },
+                         Arm{ "follower ignores the leader's records (reads its mirror)", "1,3", 3, true, false, false, 4 } }) {
+        std::vector<std::string> env = cat(cat(base, a.cut[0] ? tcopy : std::vector<std::string>{}), kv);
+        env.push_back("RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib));
+        if (a.best) env = cat(env, kBest);
+        if (a.pub) env = cat(env, { "RADIANCE_SCHED_PUB_PROMPT=2", "RADIANCE_SCHED_PUB_HOLD_MS=3000" });
+        if (a.mut) env.push_back("RADIANCE_KVRAM_TEST_MUT=" + std::to_string(a.mut));
+        std::vector<std::string> ex = { "--max-num-seqs", a.lanes >= 4 ? "8" : "6" };
+        if (a.cut[0]) ex = cat(ex, { "--pp-lanes", std::to_string(a.lanes) });
+        if (a.tier) ex = cat(ex, tier_args);
+        Serving sv;
+        const bool started = sv.start(a.cut, ex, env);
+        if (!started) {
+            fprintf(stderr, "    KVRAM %s: the start failed\n    leader:\n%s\n    follower:\n%s\n", a.name, tail(sv.lead.output(), 30).c_str(),
+                    tail(sv.fol.output(), 20).c_str());
+            if (a.mut) { caught[a.mut] = 1; continue; }
+        }
+        REQUIRE(started);
+        const P85Run got = p85_run(sv.port, d);
+        kill(sv.lead.child.pid, SIGTERM);
+        const int lrc = sv.lead.finish(60), frc = a.cut[0] ? sv.fol.finish(30) : 0;
+        const std::string llog = sv.lead.output(), flog = a.cut[0] ? sv.fol.output() : std::string();
+        int differ = 0;
+        const bool same_n = ref.size() == got.tok.size();
+        for (size_t i = 0; same_n && i < ref.size(); ++i) if (ref[i] != got.tok[i]) ++differ;
+        if (!same_n) differ = 1 << 20;
+        long long checks = -1, kdiff = -1;
+        if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+            if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+        size_t elines = 0, verify_bad = 0, verify_ok = 0;
+        for (const std::string* lg : { &llog, &flog }) {
+            for (size_t at = 0; (at = lg->find("\nE ", at)) != std::string::npos; ++at) ++elines;
+            for (size_t at = 0; (at = lg->find("are NOT their mirror rows", at)) != std::string::npos; ++at) ++verify_bad;
+            for (size_t at = 0; (at = lg->find("every slot = its mirror rows", at)) != std::string::npos; ++at) ++verify_ok;
+        }
+        long long promoted = -1, cleared = -1, evictions = -1;
+        if (const size_t at = llog.rfind("kvram at the stop: "); at != std::string::npos) {
+            const std::string ln = llog.substr(at, llog.find('\n', at) - at);
+            if (const size_t p = ln.find("promoted "); p != std::string::npos) promoted = std::atoll(ln.c_str() + p + 9);
+            if (const size_t p = ln.find("cleared "); p != std::string::npos) cleared = std::atoll(ln.c_str() + p + 8);
+            if (const size_t p = ln.find("evictions "); p != std::string::npos) evictions = std::atoll(ln.c_str() + p + 10);
+        }
+        const bool on_line = llog.find("kvram: host-backed KV groups on (RADIANCE_KVRAM=1)") != std::string::npos;
+        fprintf(stderr, "    KVRAM %s, %lld tokens: %d of %zu requests differ from one plain process; KV checks %lld, %lld differ; verify "
+                        "%zu clean / %zu differing; promoted %lld, cleared %lld, evictions %lld; exits %d / %d, E lines %zu\n",
+                a.name, n, differ, ref.size(), checks, kdiff, verify_ok, verify_bad, promoted, cleared, evictions, lrc, frc, elines);
+        if (a.mut && a.mut < 4) {
+            caught[a.mut] = differ > 0 || verify_bad > 0 || kdiff > 0 || elines > 0 ? 1 : 0;
+            continue;
+        }
+        if (differ || lrc || frc || elines)
+            fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
+        CHECK(on_line);
+        CHECK_EQ(lrc, 0);
+        CHECK_EQ(frc, 0);
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK_EQ(verify_bad, (size_t)0);
+        CHECK(verify_ok > 0 || a.mut == 4);   /* mut 4: the follower's slots stay empty (its verify has nothing to compare) */
+        CHECK(promoted > 0);
+        CHECK(cleared > 0);
+        CHECK(evictions > 0);
+        if (a.cut[0]) {
+            CHECK(checks > 0);
+            CHECK_EQ(kdiff, 0);
+        }
+    }
+    fprintf(stderr, "    KVRAM controls caught: copy skipped %d, clears skipped %d, writer skips the mirror %d\n", caught[1], caught[2],
+            caught[3]);
+    for (int k = 1; k <= 3; ++k) CHECK_EQ(caught[k], 1);
+}

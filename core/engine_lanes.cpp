@@ -905,6 +905,7 @@ int Engine::lane_head(int lane, const RadBatch* b) {
     /* tp8 S6: a prefix hit's snapshot restores, on this node's streams before the head (the follower runs them from
      * the frame before its pass); the tail reads the restored state on the same stream */
     RAD_TRY(restore_checkpoints());
+    RAD_TRY(kvram_step(lane));   /* KVRAM: before the pass and before the frame that carries the records */
     if (pph_rm_) pph_rm_[PostPhases::kRRestore] = rad_mono_ns();   /* tp8 loop D78 */
     /* tp8 loop P70: a step with a snap_head entry saves its snapshot's head-layer rows behind THIS head, so its head must run
      * exactly [0, h): no band, tail band or reverse pass (the scheduler sets snap_head only for follow-up turns, which none of them
@@ -3064,6 +3065,7 @@ int Engine::lane_head_seg(int lane, const RadBatch* b, int s0, int s1, bool firs
         }
         pp_rband_note(lane, 0, 0);   /* tp8 loop P41: a segmented step is no reverse pass and crosses no keys: its prompts drop */
         RAD_TRY(restore_checkpoints());
+        RAD_TRY(kvram_step(lane));   /* KVRAM: before the first segment and the held frame */
         /* tp8 loop D36: a band step's held frame says so (flags bit 2: the follower's parts start at h + k); D64: a tail band
          * step's (flags bit 3: the follower's parts end at t - j) */
         pp_ship_band_ = band;

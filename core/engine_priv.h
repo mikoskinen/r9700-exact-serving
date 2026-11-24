@@ -17,6 +17,7 @@
 #include "mem/prefix.h"
 #include "mem/kvtier.h"
 #include "runtime/tierexec.h"
+#include "kvram/exec.h"
 #include "build/rad_build.h"
 #include "lora/declare.h"
 #include "place/heat.h"
@@ -73,6 +74,8 @@ struct Engine::Rank {
      * every KV block. Both are inert unless --prefix-cache-mib sizes the host tier. */
     IdleTiers tiers;
     TierExec  tierx;
+    /* KVRAM (core/kvram): this rank's host-backed groups -- the residency records applied on its stream. */
+    KvramExec kvx;
     /* The activation arena's smaller levels, smallest step first (Engine::probe_arena_levels). */
     std::vector<ArenaLevel> arena_levels;
     /* Per Ctx level (0 is the full plan): the bytes at the top of this rank's arena that level
