@@ -272,6 +272,12 @@ public:
      * set_policy() installed, 1 geometric-backoff, 2 tip-only, 3 keep-all (made at configure, at the resolved interval, with the
      * drafter floor). Takes effect at the next retention (a reservation that finds the store full). */
     void set_policy_override(int p) { pol_over_ = (p >= 1 && p <= 3) ? p : 0; }
+    /* IDEAS track lever DER (HYPERFLARE-IDEAS row 10; ~/gpu/ds41/tp8/ideas/STATE.md item 3): the full store's victim order.
+     * 0 (RADIANCE_PC_RETAIN unset) = today: the least recently used snapshot, a tip like any other. 1 = CONVERSATION DEMAND
+     * first: the session whose newest use is oldest gives up its snapshots, the shallowest first and its tip last. 2 = ROLE
+     * first: the least recently used snapshot that is NOT its session's tip; a tip only when every remaining one is. */
+    void set_retain_order(int mode) { retain_order_ = mode < 0 || mode > 2 ? 0 : mode; }
+    int  retain_order() const { return retain_order_; }
     const CheckpointPolicy& active_policy() const { return pol_over_ > 0 && over_[pol_over_] ? *over_[pol_over_] : *policy_; }
 
     /* tp8 loop P82: prefix miss accounting (RADIANCE_PC_MISS=1 at configure; off = nothing recorded, nothing printed). Every
@@ -706,6 +712,8 @@ private:
     }
     mutable uint64_t clock_ = 0;
     std::unique_ptr<CheckpointPolicy> policy_;
+    int         retain_order_ = [] { const char* e = std::getenv("RADIANCE_PC_RETAIN");
+                                     const int v = e && *e ? std::atoi(e) : 0; return v < 0 || v > 2 ? 0 : v; }();
     int64_t drafter_floor_ = 0;
     /* tp8 loop P82 (lever PCK): the run-time retention choices (index 1..3), and the one in force (0: policy_) */
     std::unique_ptr<CheckpointPolicy> over_[4];

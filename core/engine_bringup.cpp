@@ -4617,11 +4617,39 @@ int Engine::configure_kv() {
             const int64_t marg = host_reserve_for_floor(
                 want_bytes, lockable_bytes(0, host_headroom_bytes(), &guard_why),
                 host_headroom_bytes());
+            /* IDEAS track lever HSL (RADIANCE_CK_LAZY_MIB = a chunk's MiB; core/mem/hostarena.h open_lazy): the store pins
+             * its first chunk now and grows a chunk at a time beside the steps while the host can pin one (the same rule as
+             * here, read when the chunk is asked for), so the snapshots take what the mirror, the tier and the pools left,
+             * as they fill it. Not on a pipeline node (a follower's store mirrors the leader's slot ids). Unset = today. */
+            const char* lz = std::getenv("RADIANCE_CK_LAZY_MIB");
+            const int64_t lazy_mib = lz && *lz ? std::max<int64_t>(0, std::atoll(lz)) : 0;
+            if (lazy_mib > 0 && pp_on()) {
+                RAD_WARN("checkpoint slots: RADIANCE_CK_LAZY_MIB (lever HSL) is not taken on a pipeline node: the store is "
+                         "pinned whole at start, as without it");
+            }
+            if (lazy_mib > 0 && !pp_on()) {
+                const int64_t chunk = std::max<int64_t>(slot, (lazy_mib << 20) / slot * slot);
+                const int64_t first = std::min<int64_t>(chunk, want_bytes);
+                if (!lockable_room(first, 0, marg, false, &why))
+                    return refuse("does not fit (its first chunk under RADIANCE_CK_LAZY_MIB): " + why);
+                const int64_t hr = host_headroom_bytes();
+                if (ck_store_.open_lazy(slot, want_bytes, chunk, [hr](int64_t b) {
+                        std::string w;
+                        return lockable_room(b, 0, hr, false, &w);
+                    }) != RAD_OK)
+                    return refuse(std::string("the host did not pin its first chunk: ") + rad_dev_last_error());
+                RAD_INFO("checkpoint slots (lever HSL, RADIANCE_CK_LAZY_MIB=%lld): up to %lld %s snapshot(s) of %s (%s), "
+                         "pinned a chunk of %lld at a time while the host can pin one: %lld now (%s)",
+                         (long long)lazy_mib, (long long)n, what, humanb(slot).c_str(), humanb(want_bytes).c_str(),
+                         (long long)(chunk / slot), (long long)ck_store_.ready_slots(),
+                         humanb(ck_store_.ready_slots() * slot).c_str());
+            } else {
             if (!lockable_room(want_bytes, 0, marg, false, &why))
                 return refuse("does not fit: " + why);
             if (ck_store_.open(slot, slot * n) != RAD_OK)
                 return refuse(std::string("the host did not pin: ") + rad_dev_last_error());
-            if (!sized_auto)
+            }
+            if (!sized_auto && !ck_store_.lazy())
                 RAD_INFO("checkpoint slots: %lld %s snapshot(s) of %s in pinned host memory (%s), "
                          "none of it on the card", (long long)n, what, humanb(slot).c_str(),
                          humanb(ck_store_.cap_bytes()).c_str());
