@@ -1524,6 +1524,13 @@ int Engine::step_loop_lanes() {
     /* tp8 loop D95: the requests of the prompt entries (StepEntry::seq) of each lane's step in flight, set at its head in the planning
      * loop, cleared when its tail is taken -- what LSO's two rules compare (empty for a decode-only step) */
     std::vector<std::vector<uint64_t>> lso_seqs((size_t)n_lanes_);
+    /* host tests only (RADIANCE_PP_LSO_TEST_RULES=m): bit 1 drops rule 1, bit 2 rule 2 -- the mutants pp_e2e d95 runs beside LSO */
+    int lso_mut = 0;
+    if (const char* v = std::getenv("RADIANCE_PP_LSO_TEST_RULES"); v && *v) {
+        lso_mut = std::atoi(v) & 3;
+        RAD_WARN("two-node pipeline: RADIANCE_PP_LSO_TEST_RULES=%d -- lever LSO WITHOUT its rule%s %s (a host test's mutant; never on cards)",
+                 lso_mut, lso_mut == 3 ? "s" : "", lso_mut == 3 ? "1 and 2" : lso_mut == 1 ? "1" : "2");
+    }
     auto lso_shares = [](const std::vector<uint64_t>& a, const std::vector<uint64_t>& b) {
         for (uint64_t x : a)
             for (uint64_t y : b)
@@ -2314,7 +2321,7 @@ int Engine::step_loop_lanes() {
                 qs.clear();
                 for (const StepEntry& e : lsched().plan().e)
                     if (e.is_prefill) qs.push_back(e.seq);
-                if (!qs.empty())
+                if (!qs.empty() && !(lso_mut & 1))
                     for (int o = 0; o < n_lanes_; ++o)
                         if (o != l && lsg[(size_t)o].lso && lsg[(size_t)o].st == kLsHead && lso_shares(lso_seqs[(size_t)o], qs)) {
                             ++lso_fl;
@@ -2553,7 +2560,7 @@ int Engine::step_loop_lanes() {
                     s.st = kLsHeadDone;
                     ++adv;
                 } else if (s.st == kLsHeadDone && !s.whole_tail && x2_landed(l) && !lseg_ring_busy(s.ring)) {
-                    if (!lso_tail_free(l)) {   /* tp8 loop D95 (LSO rule 2): an older step of one of its requests has its tail to take */
+                    if (!(lso_mut & 2) && !lso_tail_free(l)) {   /* tp8 loop D95 (LSO rule 2): an older step of one of its requests has its tail to take */
                         if (!s.lso_held) ++lso_tw;
                         s.lso_held = true;
                         continue;
