@@ -9439,3 +9439,147 @@ TEST(fws_the_cache_skips_a_walk_that_cannot_free_anything) {
         CHECK(wb.listed_checked > 0);   /* entries listed since a full walk were answered from the list (shared: a publisher holds them) */
     }
 }
+
+/* Every chain entry's block ids as a hit hands them (one cached group here). */
+static std::vector<int32_t> d98_hit_blocks(Fixture& f, const std::vector<int32_t>& prompt, CacheHit* h) {
+    std::vector<std::vector<int32_t>> hit;
+    *h = f.pc.lookup(prompt, {}, &hit, nullptr, 0);
+    return hit.empty() ? std::vector<int32_t>{} : hit[0];
+}
+
+/* tp8 loop D98 (RADIANCE_PREFIX_EXACT; the Qwen line's gap (a), qfn-on-ds cf24ddef lever EGN, on this cache). Request 1 computes
+ * a 336-token prompt in its own blocks with snapshots at 160 and 320 and publishes; the pool's pressure erases every entry (no
+ * host copy) while the snapshots stay in the store. Request 2 computes the head again in ITS blocks (another step shape: other
+ * bytes) and publishes it. Bits 0 (today, the negative control): a hit resumes request 1's state over request 2's bytes. Bits 4
+ * (observe): the same hand-out, counted, with the depth a refusal costs. Bits 1 (EGN): no snapshot over an entry indexed after
+ * its owner's publish; the whole publish that re-indexes it retires those on its chain. Two shapes: request 2 publishes the whole
+ * 320 (both stale snapshots on its chain), or only 160 (the one at 320 lies past it) and request 3 adopts that head and publishes
+ * the rest with its own snapshot at 256. A re-reservation at a snapshot hands it to the new saver. */
+TEST(d98_egn_a_snapshot_is_not_resumed_over_an_entry_erased_under_it_and_indexed_again) {
+    for (int whole : { 1, 0 }) {
+        for (int bits : { 0, 4, 1 }) {
+            Fixture f;
+            CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/6));
+            f.pc.set_exact(bits);
+            CHECK_EQ(f.pc.exact(), bits);
+            const auto prompt = tok_run(7600, 336);
+            const auto keys = chain_of(prompt);
+            CHECK_OK(f.kv.add_sequence(1));
+            CHECK_OK(f.kv.ensure(1, (int64_t)prompt.size()));
+            const std::vector<int32_t> first = f.kv.block_table(1, G_FULL);
+            ckpt_at(f, 1, keys, 160);
+            ckpt_at(f, 1, keys, 320);
+            CHECK_OK(f.pc.insert(1, prompt, {}, { first }, 320));
+            f.kv.free_sequence(1);
+            f.pc.begin_step();
+            CHECK_EQ(f.pc.evict_lru(1000), 20ll);                     /* no tiers: every entry erased */
+            CHECK_EQ(f.pc.size(), 0ll);
+            CHECK_EQ(f.pc.checkpoints(1).size(), 2u);                 /* the snapshots stay in the store */
+            CacheHit h;
+            CHECK_EQ(d98_hit_blocks(f, prompt, &h).size(), 0u);       /* nothing reachable yet */
+            CHECK_EQ(h.n_linear_tokens, 0);
+            /* request 2: the head again in its own blocks, its own snapshot at 64 */
+            CHECK_OK(f.kv.add_sequence(2));
+            CHECK_OK(f.kv.ensure(2, (int64_t)prompt.size()));
+            const std::vector<int32_t> mine = f.kv.block_table(2, G_FULL);
+            ckpt_at(f, 2, keys, 64);
+            CHECK_OK(f.pc.insert(2, prompt, {}, { mine }, whole ? 320 : 160));
+            f.kv.free_sequence(2);
+            f.pc.begin_step();
+            if (whole) {
+                const std::vector<int32_t> got = d98_hit_blocks(f, prompt, &h);
+                REQUIRE(got.size() >= 20u);
+                CHECK_EQ(got[0], mine[0]);                            /* the cache's head is request 2's copy */
+                if (bits != 1) {
+                    CHECK_EQ(h.n_linear_tokens, 320);                 /* request 1's state over request 2's bytes (the gap) */
+                    CHECK_EQ(f.pc.egn_counts().retired, 0ll);
+                    CHECK_EQ(f.pc.egn_counts().stale, bits ? 1ll : 0ll);
+                    CHECK_EQ(f.pc.egn_counts().stale_tokens_lost, bits ? 256ll : 0ll);   /* 320 -> request 2's own 64 */
+                    CHECK_EQ(f.pc.egn_counts().refused, 0ll);
+                } else {
+                    CHECK_EQ(h.n_linear_tokens, 64);                  /* request 2's own snapshot, over its own bytes */
+                    CHECK_EQ(f.pc.egn_counts().retired, 2ll);         /* 160 and 320 retired at request 2's publish */
+                    CHECK_EQ(f.pc.egn_counts().stale, 0ll);           /* nothing left for a lookup to pass over */
+                    CHECK_EQ(f.pc.checkpoints(2).size(), 1u);
+                }
+                continue;
+            }
+            /* only 160 published: the snapshot at 160 is on request 2's chain, the one at 320 is not */
+            const std::vector<int32_t> got2 = d98_hit_blocks(f, prompt, &h);
+            REQUIRE(got2.size() >= 10u);
+            CHECK_EQ(h.n_attn_tokens, 160);
+            CHECK_EQ(h.n_linear_tokens, bits == 1 ? 64 : 160);
+            CHECK_EQ(f.pc.egn_counts().retired, bits == 1 ? 1ll : 0ll);
+            CHECK_EQ(f.pc.egn_counts().stale, bits == 4 ? 1ll : 0ll);
+            /* request 3 adopts the cached head (request 2's), computes 160..336 in its blocks, snapshot at 256, publishes */
+            f.pc.begin_step();
+            CHECK_OK(f.kv.add_sequence(3));
+            std::vector<int32_t> head(got2.begin(), got2.begin() + 10);
+            CHECK_OK(f.kv.adopt(3, G_FULL, head, 160));
+            CHECK_OK(f.kv.ensure(3, (int64_t)prompt.size()));
+            const std::vector<int32_t> third = f.kv.block_table(3, G_FULL);
+            CHECK_EQ(third[0], mine[0]);
+            ckpt_at(f, 3, keys, 256);
+            CHECK_OK(f.pc.insert(3, prompt, {}, { third }, 320));
+            f.kv.free_sequence(3);
+            f.pc.begin_step();
+            const std::vector<int32_t> got3 = d98_hit_blocks(f, prompt, &h);
+            REQUIRE(got3.size() >= 20u);
+            CHECK_EQ(got3[0], mine[0]);
+            CHECK_EQ(got3[15], third[15]);
+            if (bits != 1) {
+                CHECK_EQ(h.n_linear_tokens, 320);                     /* request 1's 320 over requests 2 + 3's bytes */
+                CHECK_EQ(f.pc.egn_counts().stale, bits ? 2ll : 0ll);
+            } else {
+                CHECK_EQ(h.n_linear_tokens, 256);                     /* request 3's own */
+                CHECK_EQ(f.pc.egn_counts().retired, 2ll);             /* + the one at 320 at request 3's publish */
+                /* a re-reservation at the 256 snapshot by request 4 makes it request 4's at the commit (its state then);
+                 * unsealed until request 4 publishes */
+                const int64_t before = f.pc.egn_counts().reowned;
+                ckpt_at(f, 4, keys, 256);
+                CHECK_EQ(f.pc.egn_counts().reowned - before, 1ll);
+                f.pc.begin_step();
+                CHECK_EQ(f.pc.lookup(prompt, {}).n_linear_tokens, 256);
+            }
+        }
+    }
+}
+
+/* tp8 loop D98 observe, Qwen F72's case on this cache (counted, not refused): request 1 publishes a prompt with a snapshot at
+ * 64, so the cache pins its copy of entries 0..3; request 2 computed the same prompt in its own blocks with snapshots at 64
+ * (a re-save into request 1's slot) and 160 and publishes -- entries 0..3 keep request 1's bytes (pinned), 4..9 take request 2's
+ * (republish), and request 2's two snapshots rest on its own copy of 0..3, which the cache does not hold. Bits 0 / 1: nothing
+ * counted; bits 4: one publish, two snapshots; the lookup hands request 2's 160 in every arm (this lever does not refuse it). */
+TEST(d98_observe_counts_own_snapshots_over_another_publishers_kept_copy) {
+    for (int bits : { 0, 1, 4 }) {
+        Fixture f;
+        CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/6));
+        f.pc.set_exact(bits);
+        const auto prompt = tok_run(9100, 200);
+        const auto keys = chain_of(prompt);
+        CHECK_OK(f.kv.add_sequence(1));
+        CHECK_OK(f.kv.ensure(1, (int64_t)prompt.size()));
+        CHECK_OK(f.kv.add_sequence(2));
+        CHECK_OK(f.kv.ensure(2, (int64_t)prompt.size()));
+        const std::vector<int32_t> b1 = f.kv.block_table(1, G_FULL), b2 = f.kv.block_table(2, G_FULL);
+        ckpt_at(f, 1, keys, 64);
+        CHECK_OK(f.pc.insert(1, prompt, {}, { b1 }, 160));
+        f.kv.free_sequence(1);
+        f.pc.begin_step();
+        ckpt_at(f, 2, keys, 64);
+        ckpt_at(f, 2, keys, 160);
+        CHECK_OK(f.pc.insert(2, prompt, {}, { b2 }, 160));
+        f.kv.free_sequence(2);
+        f.pc.begin_step();
+        CacheHit h;
+        const std::vector<int32_t> got = d98_hit_blocks(f, prompt, &h);
+        REQUIRE(got.size() >= 10u);
+        CHECK_EQ(got[0], b1[0]);                                      /* entries 0..3: request 1's bytes (pinned) */
+        CHECK_EQ(got[5], b2[5]);                                      /* entries 4..9: request 2's (republished) */
+        CHECK_EQ(h.n_linear_tokens, 160);
+        CHECK_EQ(f.pc.egn_counts().f72_pubs, bits == 4 || bits == 1 ? 1ll : 0ll);
+        CHECK_EQ(f.pc.egn_counts().f72_snaps, bits == 4 || bits == 1 ? 2ll : 0ll);
+        CHECK_EQ(f.pc.egn_counts().stale, 0ll);
+        if (bits) CHECK(f.pc.egn_summary().find("Qwen F72's case") != std::string::npos);
+    }
+}
