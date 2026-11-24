@@ -1049,10 +1049,12 @@
  *                   MoE tail moved. Bit 1 (WLR): the last piece's ffn write waits for the last MoE reduce-scatter alone (lane
  *                   mark 14), not for the whole second lane, which also holds the next block's gather of the piece before;
  *                   bit 2 (RSE, under P2S): the last pair's first reduce-scatter goes out right after its piece's finish,
- *                   beside the second piece's finish. Why (agx48's stamps, the AgentX form's played 4,096-row pieces): 16.2 ms
- *                   and 17.3 ms of the 85.7 ms of collectives exposed a ~480-ms pass sit at these two waits. Issue order and
- *                   lane-0 waits only: the same ops over the same operands (arch_test flashnext_pfh_*: each lane's list =
- *                   today's, no race). 0 today, 1 / 2 / 3 the bits                                        RADIANCE_FN4_PF_HIDE
+ *                   beside the second piece's finish; bit 4 (RFP, under P2S): the last pair's first piece's router GEMM + top-k
+ *                   and shared arm right after its codes, beside the second piece's gather. Why (agx48's stamps, the AgentX
+ *                   form's played 4,096-row pieces): 16.2, 17.3 and 16.1 ms of the 85.7 ms of collectives exposed a ~480-ms
+ *                   pass sit at these three places. Issue order and lane-0 waits only: the same ops over the same operands
+ *                   (arch_test flashnext_pfh_*: no race, lane 1's list = today's, lane 0's a reorder of disjoint ops).
+ *                   0 today, 1..7 the bits                                                                 RADIANCE_FN4_PF_HIDE
  *
  * Start-time only (not switches): RADIANCE_FN4_HC_SS=1 (qwen4exp declares the hc_write -> hc_read scale buffer),
  * RADIANCE_FN4_CHAIN=1 (qwen4exp's probe says chained launches pay, so the core turns them on at bring-up).

@@ -104,7 +104,7 @@ int qwen_hi(int i) {
          : i == kSchedBiSrpt ? 600000   /* lever SRB (Qwen loop round 58): 1 on, N >= 2 on with an N-ms age bound */
          : i == kSchedBiRide ? 65536    /* lever TLR (Qwen loop round 60): the most rows a prompt's last piece rides BI5's decode turn with */
          : i == kAqlWaitk ? 2           /* lever WAITK in process (Qwen loop round 64): 0 off, 1 event waits, 2 + ride waits */
-         : i == kPfHide ? 3             /* lever PFH (Qwen loop round 69): bit 1 WLR, bit 2 RSE */
+         : i == kPfHide ? 7             /* lever PFH (Qwen loop round 69): bit 1 WLR, bit 2 RSE, bit 4 RFP */
          : i == kMtpDec ? 31   /* levers MTD / MTE / W2K / W2N (Qwen loop rounds 45 / 47 / 49): the MTP draft passes' decode forms, bit 1 the EXL3 chain, bit 2 the bi_dec reads (the plugins), bit 4 mtp_enter's split-K form, bit 8 the w2a8 draft head at sk 4 / nt 0, bit 16 with 8: at sk 4 / nt 1 (libr4d) */
          : 1;   /* exl3_drz 4..7: DRZ's reading values (exl3r4d accepts 0, 1, 4..7; F43); rg_tail 0..4095: rows + 256 x lever
                     RGU's form (libr4d refuses a row field above 128 and KU code 3, Qwen loop round 36) */

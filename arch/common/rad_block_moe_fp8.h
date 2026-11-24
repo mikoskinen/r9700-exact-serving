@@ -837,7 +837,12 @@ struct MoeFP8 {
      * and [P0 + R, P0 + N)), so a four-piece step runs two pairs. The step-tall buffers (h.x, logits, ids, ew, the shared
      * arm's) are sliced at the pair's rows; the pass scratch (sorted, eoff, inv, x3h, edn) starts at 0 as in pass(); down's
      * band operand at P0 (pass()'s r0). P0 0, N T = the K = 2 form above, word for word. */
-    void pair_routed_at(RadCtx* c, int64_t T, int64_t P0, int64_t N, int64_t R, bool shared_in) const;
+    void pair_routed_at(RadCtx* c, int64_t T, int64_t P0, int64_t N, int64_t R, bool shared_in, bool first_routed = false) const;
+    /* qfn-on-ds lever PFH bit 4 (RFP, Qwen loop round 69): the pair's FIRST piece [P0, P0 + R)'s router GEMM + top-k (pair_routed_at's
+     * q = 0 issues, word for word) and, with `shared`, its shared arm (pair_finish's, word for word), issued ahead -- right after the
+     * piece's codes, beside the second piece's gather; the caller then passes first_routed to pair_routed_at and shared_here false to
+     * the first piece's pair_finish. The same ops over the same operands; only their place in lane 0's order moves. */
+    void pair_route_first(RadCtx* c, int64_t T, int64_t P0, int64_t R, bool shared) const;
     /* P0 / N: the pair's first row and its rows (0 / 0 = the K = 2 form: the pair at [0, T)) -- the inverse table and edn are
      * pass scratch from the pair's first row */
     void pair_finish(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool shared_here, int64_t P0 = 0, int64_t N = 0) const;
@@ -3287,7 +3292,19 @@ inline const char* MoeFP8::pair_why(int64_t T, int64_t R) const {
     return nullptr;
 }
 
-inline void MoeFP8::pair_routed_at(RadCtx* c_, int64_t T, int64_t P0, int64_t N, int64_t R, bool shared_in) const {
+inline void MoeFP8::pair_route_first(RadCtx* c_, int64_t T, int64_t P0, int64_t R, bool shared) const {
+    const int64_t ne_all = c.n_expert_all, k = c.top_k;
+    RAD_ISSUE_N(c_, op_router, R, brow_slice(w.h.x, P0, R, g.n_embd), RAD_W(w_router), brow_slice(w.logits, P0, R, ne_all));
+    RAD_ISSUE_N(c_, op_topk, R, brow_slice(w.logits, P0, R, ne_all), brow_slice(w.ids, P0, R, k), brow_slice(w.ew, P0, R, k));
+    if (shared && op_sgate != 0) {
+        shared_up(c_, T, P0, R, false);
+        gq_sh.step(c_, w.sgu, T, P0, R);
+        sh_down.step(c_, w.sff, w.sout, T, P0, R);
+    }
+}
+
+inline void MoeFP8::pair_routed_at(RadCtx* c_, int64_t T, int64_t P0, int64_t N, int64_t R, bool shared_in,
+                                   bool first_routed) const {
     const int64_t ne = c.n_expert, ne_all = c.n_expert_all, k = c.top_k;
     const bool shared = op_sgate != 0;
     const bool inv_now = inv_ok && fn4_gather_inv_flag().load(std::memory_order_relaxed) == 1;
@@ -3295,7 +3312,7 @@ inline void MoeFP8::pair_routed_at(RadCtx* c_, int64_t T, int64_t P0, int64_t N,
     if (xp_next && xp_next->xp.n_parts > 0)
         (void)rad_expert_prefetch(c_, &xp_next->xp, w.h.x, P0, N, g.n_embd);
     const RadOperand ecnt = brows(w.ecnt, ne);
-    for (int q = 0; q < 2; ++q) {
+    for (int q = first_routed ? 1 : 0; q < 2; ++q) {   /* lever PFH bit 4 (RFP): piece 0's pair went out ahead (pair_route_first) */
         RAD_ISSUE_N(c_, op_router, prn[q], brow_slice(w.h.x, pr0[q], prn[q], g.n_embd), RAD_W(w_router),
                     brow_slice(w.logits, pr0[q], prn[q], ne_all));
         RAD_ISSUE_N(c_, op_topk, prn[q], brow_slice(w.logits, pr0[q], prn[q], ne_all),

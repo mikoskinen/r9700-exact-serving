@@ -2860,13 +2860,16 @@ static std::atomic<int>& fn4_pair_flag() {
  *                that piece's ffn write and next read run beside the gather of the piece before it.
  *   bit 2 (RSE): under P2S, the LAST pair's first reduce-scatter goes out right after its piece's finish (the whole-lane wait
  *                the step issues before it, then mark 15 as today), beside the second piece's finish.
+ *   bit 4 (RFP): under P2S, the LAST pair's first piece's router GEMM + top-k and (moe_pair 1 / 4) its shared arm right after
+ *                its codes (MoeFP8::pair_route_first), beside the second piece's gather -- the MoE boundary's exposed gather
+ *                (47 a pass, 16.1 ms, p50 343 us); the joint pass then issues piece 1's router / top-k only.
  * Issue order and lane-0 waits only: the same ops over the same operands; every reordered pair touches disjoint rows (the
  * race check of arch_test flashnext_pfh_...). */
 static std::atomic<int>& fn4_pfh_flag() {
     static std::atomic<int> f{[] {
         const char* v = std::getenv("RADIANCE_FN4_PF_HIDE");
         const int n = v && *v ? std::atoi(v) : 0;
-        return n >= 0 && n <= 3 ? n : 0;
+        return n >= 0 && n <= 7 ? n : 0;
     }()};
     return f;
 }
@@ -3208,6 +3211,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         int64_t pp_lo = 0, pp_n = 0;   /* qfn-on-ds P2S: the last pass's pieces [pp_lo, pp_lo + pp_n) still to be reduce-scattered */
         bool pp_mark = false;          /* P2S: the writes wait for piece K - 2's reduce-scatter by mark 15 */
         bool wlr_mark = false;         /* lever PFH bit 1 (WLR): the last piece's write waits for the last reduce-scatter by mark 14 */
+        bool rfp_done = false;         /* lever PFH bit 4 (RFP): the last pair's first piece's router / top-k (+ shared arm) went out ahead */
         bool behind = pc.handed == 0;     /* lane 1 already behind the whole mixer */
         const bool pair_now = pair_on && l.mlp.pair_ok(T, R);
         if (pair_on && li == l0 && g.rank == 0 && m.pair_noted != (pair_now ? pmode : -1)) {
@@ -3281,13 +3285,22 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                     pp_n = 0;
                 }
                 l.hc_ffn.codes(c, r0(p), rn(p));
-                if (first) continue;
+                if (first) {
+                    /* lever PFH bit 4 (RFP): the last pair's first piece's router GEMM + top-k and (modes 1 / 4) its shared arm
+                     * right after its codes, so they run beside the second piece's gather (the wait below at p + 1) */
+                    if ((pfh & 4) && pmode != 3 && p + 1 == K - 1 && rn(p) == R) {
+                        l.mlp.pair_route_first(c, T, r0(p), R, pmode != 2);
+                        rfp_done = true;
+                    }
+                    continue;
+                }
                 if (second && pmode != 3) {
                     /* PN: the pair's rows -- 2 R, or R + the partial last piece under lever PSP (pair_routed_at's second piece
                      * is N - R rows) */
                     const int64_t P0 = r0(p - 1), PN = rn(p - 1) + rn(p);
-                    l.mlp.pair_routed_at(c, T, P0, PN, R, pmode == 2);
-                    l.mlp.pair_finish(c, T, P0, rn(p - 1), pmode != 2, P0, PN);
+                    l.mlp.pair_routed_at(c, T, P0, PN, R, pmode == 2, rfp_done);
+                    const bool sh0 = pmode != 2 && !rfp_done;   /* RFP: piece p - 1's shared arm went out ahead */
+                    l.mlp.pair_finish(c, T, P0, rn(p - 1), sh0, P0, PN);
                     if ((pfh & 2) && p == K - 1) {
                         /* lever PFH bit 2 (RSE): the last pair's reduce-scatters as the block after the loop issues them (the
                          * whole-lane wait, piece p - 1's, mark 15, piece p's), but piece p - 1's right after its finish, so it runs
@@ -4347,8 +4360,8 @@ extern "C" int rad_fn4_switch(const char* name, int value) {
         qwen4exp_fp8::fn4_sdf_word().store(value ? rad::arch::kMoeSdfBit : 0, std::memory_order_relaxed);
         return 1;
     }
-    if (name && std::strcmp(name, "pf_hide") == 0) {   /* lever PFH (Qwen loop round 69): the MoE tail's two waits moved */
-        if (value < 0 || value > 3) return -1;
+    if (name && std::strcmp(name, "pf_hide") == 0) {   /* lever PFH (Qwen loop round 69): the MoE tail's waits moved (bits 1 / 2 / 4) */
+        if (value < 0 || value > 7) return -1;
         qwen4exp_fp8::fn4_pfh_flag().store(value, std::memory_order_relaxed);
         return 1;
     }

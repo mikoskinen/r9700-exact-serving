@@ -13285,7 +13285,12 @@ TEST(flashnext_pfh_moves_the_moe_tails_waits_and_keeps_every_lanes_ops_and_no_ra
     setenv("RADIANCE_FN4_GATHER_INV", "1", 1);
     MetaKV mk = q4_small();
     const RadModelMeta& meta = *mk.meta();
-    struct Rec { std::vector<std::string> lane[2]; std::vector<RecJoin> joins; int marks = 0, whole10 = 0, rse = 0, layers = 0; };
+    struct Rec {
+        std::vector<std::string> lane[2];
+        std::vector<size_t> at0;   /* lane 0's issues' numbers */
+        std::vector<RecJoin> joins;
+        int marks = 0, whole10 = 0, rse = 0, rfp = 0, layers = 0;
+    };
     auto sig = [](const RadBuilder& b, const RecIssue& i) {
         const RecOp* o = b.op_of(i.op);
         std::string t = (o ? o->op : "<null>") + " n" + std::to_string(i.n);
@@ -13298,7 +13303,7 @@ TEST(flashnext_pfh_moves_the_moe_tails_waits_and_keeps_every_lanes_ops_and_no_ra
         for (int pair : { 1, 0 })
             for (int rank = 0; rank < 4; rank += 3) {
                 Rec ref;
-                for (int pfh : { 0, 0, 1, 2, 3 }) {
+                for (int pfh : { 0, 0, 1, 2, 3, 4, 7 }) {
                     RadBuilder b;
                     b.encs = { { "draft_head", u2_head() } };
                     RadBuildCtx ctx = q4_ctx(rank, 4);
@@ -13322,13 +13327,24 @@ TEST(flashnext_pfh_moves_the_moe_tails_waits_and_keeps_every_lanes_ops_and_no_ra
                     CHECK_EQ(races(b, c), 0);
                     Rec r;
                     r.joins = c.joins;
-                    const int64_t K = T / 2048, E = m.g.n_embd;
+                    const int64_t K = T / 2048, E = m.g.n_embd, NA = m.moecfg.n_expert_all;
                     int64_t last_rs_km2 = -1;   /* this layer's reduce-scatter of piece K - 2's rows */
+                    int64_t topk_km2 = -1;      /* this layer's top-k of piece K - 2's rows (RFP: before the wait for gather K - 1) */
                     for (size_t x = 0; x < c.issues.size(); ++x) {
                         const RecIssue& i = c.issues[x];
                         r.lane[i.lane & 1].push_back(sig(b, i));
+                        if ((i.lane & 1) == 0) r.at0.push_back(x);
                         const RecOp* o = b.op_of(i.op);
                         if (!o) continue;
+                        if (o->op == "router_topk" && !i.opd.empty() && i.opd[0].offset == (K - 2) * 2048 * NA) topk_km2 = (int64_t)x;
+                        if (o->op.rfind("moe_scatter", 0) == 0 && topk_km2 >= 0) {
+                            for (const RecJoin& j : c.joins)
+                                if (j.from == 1 && j.to == 0 && j.upto == SIZE_MAX && (int64_t)j.at > topk_km2 && j.at <= x) {
+                                    ++r.rfp;
+                                    break;
+                                }
+                            topk_km2 = -1;
+                        }
                         if (o->op == "reduce_scatter_rows" && !i.opd.empty() && i.opd[0].offset == (K - 2) * 2048 * E)
                             last_rs_km2 = (int64_t)x;
                         /* piece K - 1's MoE gather: RSE puts piece K - 2's reduce-scatter before it */
@@ -13350,9 +13366,55 @@ TEST(flashnext_pfh_moves_the_moe_tails_waits_and_keeps_every_lanes_ops_and_no_ra
                     m.pipe_cu_tried = false;
                     if (ref.layers == 0) { ref = r; continue; }   /* the first pf_hide 0 */
                     CHECK_EQ(r.layers, ref.layers);
-                    CHECK(r.lane[0] == ref.lane[0]);   /* each lane: today's ops in today's order */
-                    CHECK(r.lane[1] == ref.lane[1]);
-                    const bool wlr = (pfh & 1) != 0, rse = (pfh & 2) && pair == 1;
+                    CHECK(r.lane[1] == ref.lane[1]);   /* lane 1: today's ops in today's order */
+                    const bool wlr = (pfh & 1) != 0, rse = (pfh & 2) && pair == 1, rfp = (pfh & 4) && pair == 1;
+                    if (!rfp) {
+                        CHECK(r.lane[0] == ref.lane[0]);   /* lane 0 too, without RFP */
+                    } else {
+                        /* RFP reorders lane 0: the same ops (a permutation of today's list), and no two ops whose order flipped
+                         * reach a common element that either WRITES (by its declared writes; every named buffer where an op
+                         * declared none) -- so they commute */
+                        std::vector<std::string> a = r.lane[0], bb = ref.lane[0];
+                        std::sort(a.begin(), a.end());
+                        std::sort(bb.begin(), bb.end());
+                        REQUIRE(a == bb);
+                        std::map<std::string, std::vector<size_t>> pos;   /* today's index of each signature, by occurrence */
+                        for (size_t x = 0; x < ref.lane[0].size(); ++x) pos[ref.lane[0][x]].push_back(x);
+                        std::map<std::string, size_t> seen;
+                        std::vector<size_t> was(r.lane[0].size());
+                        for (size_t x = 0; x < r.lane[0].size(); ++x) was[x] = pos[r.lane[0][x]][seen[r.lane[0][x]]++];
+                        int flipped = 0, clash = 0;
+                        for (size_t x = 0; x < was.size(); ++x)
+                            for (size_t y = x + 1; y < was.size(); ++y) {
+                                if (was[x] < was[y]) continue;
+                                ++flipped;
+                                const RecIssue& ix = c.issues[r.at0[x]];
+                                const RecIssue& iy = c.issues[r.at0[y]];
+                                const RecOp* ox = b.op_of(ix.op);
+                                const RecOp* oy = b.op_of(iy.op);
+                                /* an op writes a buffer it declared as written -- or any it names, where it declared none
+                                 * (rad_op_reads / _writes not called): two READS of the same rows commute */
+                                auto writes = [](const RecOp* o, rad_buf h) {
+                                    return !o || !o->uses_declared || std::find(o->writes.begin(), o->writes.end(), h) != o->writes.end();
+                                };
+                                bool meet = false;
+                                for (const RadOperand& p1 : ix.opd)
+                                    for (const RadOperand& q1 : iy.opd) {
+                                        rad_buf bp = 0, bq = 0;
+                                        int64_t pl = 0, ph = 0, ql = 0, qh = 0;
+                                        if (reach(b, p1, &bp, &pl, &ph) && reach(b, q1, &bq, &ql, &qh) && bp == bq && pl < qh && ql < ph &&
+                                            (writes(ox, bp) || writes(oy, bp)))
+                                            meet = true;
+                                    }
+                                clash += meet;
+                            }
+                        CHECK(flipped > 0);
+                        CHECK_EQ(clash, 0);
+                        fprintf(stderr, "    pfh RFP: T %lld rank %d pf_hide %d: %d lane-0 pairs flipped, %d reach a common element\n",
+                                (long long)T, rank, pfh, flipped, clash);
+                    }
+                    CHECK_EQ(r.rfp, rfp ? r.layers : 0);
+                    CHECK_EQ(ref.rfp, 0);
                     if (pfh == 0) {   /* control: the same joins */
                         CHECK_EQ(r.joins.size(), ref.joins.size());
                         CHECK_EQ(r.marks, ref.marks);
@@ -13373,8 +13435,8 @@ TEST(flashnext_pfh_moves_the_moe_tails_waits_and_keeps_every_lanes_ops_and_no_ra
                         CHECK_EQ(r.marks, ref.marks);
                     }
                     fprintf(stderr, "    pfh: T %lld moe_pair %d rank %d pf_hide %d: %d layers, mark waits %d (today %d), whole "
-                                    "1->0 joins %d (today %d), RSE layers %d\n",
-                            (long long)T, pair, rank, pfh, r.layers, r.marks, ref.marks, r.whole10, ref.whole10, r.rse);
+                                    "1->0 joins %d (today %d), RSE layers %d, RFP layers %d\n",
+                            (long long)T, pair, rank, pfh, r.layers, r.marks, ref.marks, r.whole10, ref.whole10, r.rse, r.rfp);
                 }
                 CHECK(ref.layers > 0);
             }
