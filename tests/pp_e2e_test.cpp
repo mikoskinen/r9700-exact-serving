@@ -16875,3 +16875,226 @@ TEST(p97b_kv_check_dump_keep_holds_a_bounded_ring_and_the_latest_mismatch) {
         (void)rmdir(dir.c_str());
     }
 }
+
+/* tp8 loop P97 round 90 (TEST F88's next cell): three debug aids for an HKT AgentX start, on P97's bed (W(1,3) of the four-layer llama,
+ * 3 lanes, S6's outbound copy + the stand-in's inbound tail copy, the tier on at the small pool, the KV check every trunk step):
+ *   (a) RADIANCE_PP_TIER_JOURNAL=path (each node its own file): every kTier frame the leader sends / the follower runs and every KV
+ *       check each sends / compares, in order -- the two journals' frame records must be the same words in the same order, as many as
+ *       the stop lines count;
+ *   (b) beside RADIANCE_PP_KV_CHECK_DUMP the leader's .ref file per dump: a byte a checked block, its class at the check (0 free, 1 a
+ *       sequence's, 2 the cache's, 3 both, 4 the cache's at refcount 0 = never) -- as many bytes as the check's block count;
+ *   (c) RADIANCE_KV_TIER_RESTORE_FENCE=1 (both nodes): a restore waits for its rank's compute stream -- the tokens stay one process's,
+ *       the KV copy equal, every restore chain fenced on rank 0 of each node.
+ * Every arm: 0 of 10 requests differ from one process, KV-copy 0 differ, exits 0, no E line. */
+namespace {
+struct TjRec { int64_t tag = 0, seq = 0, step = 0; std::vector<int32_t> w; };
+std::vector<TjRec> tj_read(const std::string& path) {
+    std::vector<TjRec> out;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return out;
+    for (;;) {
+        int64_t h[4];
+        if (std::fread(h, sizeof h, 1, f) != 1) break;
+        TjRec r;
+        r.tag = h[0]; r.seq = h[1]; r.step = h[2];
+        if (h[3] < 0 || h[3] > (1 << 26)) break;
+        r.w.resize((size_t)h[3]);
+        if (h[3] > 0 && std::fread(r.w.data(), sizeof(int32_t), (size_t)h[3], f) != (size_t)h[3]) break;
+        out.push_back(std::move(r));
+    }
+    std::fclose(f);
+    return out;
+}
+}  /* namespace */
+
+TEST(p97c_hkt_journal_check_classes_and_the_restore_fence) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> tier_args = p85_tier_args();
+    REQUIRE(!tier_args.empty());
+    const std::vector<std::string> tcopy = { "RADIANCE_LLAMA_PP_TBAND=1", "RADIANCE_LLAMA_PP_TBAND_COPY=1", "RADIANCE_PP_READY_FIRST=1",
+                                             "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" };
+    const std::vector<std::string> base = cat(kSplitEnv, { "RADIANCE_KV_TIER_PAIR=1", "RADIANCE_TEST_HOST_DEVICE_ROWS=radtest_rows" });
+    const std::vector<std::string> ex3 = cat({ "--max-num-seqs", "6", "--pp-lanes", "3" }, tier_args);
+    constexpr long long kLo = 1800, kHi = 4000;
+    int mib = 0;
+    {   /* P97's small pool at this form */
+        auto pool_at = [&](int m) -> long long {
+            Serving pr;
+            if (!pr.start("1,3", ex3, cat(cat(base, tcopy), { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(m) }))) {
+                kill(pr.lead.child.pid, SIGTERM);
+                pr.lead.finish(30);
+                pr.fol.finish(30);
+                return -1;
+            }
+            const long long p = pool_in(pr.lead.output());
+            kill(pr.lead.child.pid, SIGTERM);
+            pr.lead.finish(60);
+            pr.fol.finish(30);
+            return p;
+        };
+        int lo = 48, hi = 512;
+        REQUIRE(pool_at(lo) < kLo);
+        long long phi = pool_at(hi);
+        REQUIRE(phi >= kLo);
+        while (hi - lo > 1) {
+            const int m = (lo + hi) / 2;
+            const long long p = pool_at(m);
+            if (p >= kLo) { hi = m; phi = p; } else lo = m;
+        }
+        fprintf(stderr, "    P97c: the small pool %lld tokens at %d MiB\n", phi, hi);
+        REQUIRE(phi < kHi);
+        mib = hi;
+    }
+    std::vector<std::vector<int32_t>> ref;
+    /* arm 2 = the control (the leader's inbound store left out, RADIANCE_PP_TEST_TCOPY_SKIP=1) with the journal + dumps: its checks
+     * differ; RAD_P97C_KEEP=dir keeps its files there (+ fol.log) for kit/kvdumpdiff.py's own check */
+    for (const int arm : { 0, 1, 2 }) {
+        const bool fence = arm == 1, ctl = arm == 2;
+        char tmpl[] = "/tmp/pp_e2e_p97c_XXXXXX";
+        REQUIRE(mkdtemp(tmpl) != nullptr);
+        const char* keep = std::getenv("RAD_P97C_KEEP");
+        const std::string dir = ctl && keep && *keep ? std::string(keep) : std::string(tmpl), jl = dir + "/tj-leader.bin",
+                          jf = dir + "/tj-follower.bin";
+        if (dir != tmpl) (void)rmdir(tmpl);
+        std::vector<std::string> env = cat(cat(base, tcopy), { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) });
+        if (fence) env.push_back("RADIANCE_KV_TIER_RESTORE_FENCE=1");
+        else env.push_back("RADIANCE_PP_KV_CHECK_DUMP=" + dir);
+        if (ctl) env.push_back("RADIANCE_PP_TEST_TCOPY_SKIP=1");
+        Serving pp;
+        if (!fence) {   /* arms 0 and 2 */
+            pp.lenv_more = { "RADIANCE_PP_TIER_JOURNAL=" + jl };
+            pp.fenv_more = { "RADIANCE_PP_TIER_JOURNAL=" + jf };
+        }
+        REQUIRE(pp.start("1,3", ex3, env));
+        const long long n = pool_in(pp.lead.output());
+        REQUIRE(n > 0);
+        const P85Set d = p85_set(n);
+        const P85Run got = p85_run(pp.port, d);
+        kill(pp.lead.child.pid, SIGTERM);
+        const int lrc = pp.lead.finish(60), frc = pp.fol.finish(30);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        if (ref.empty()) {
+            Serving one;
+            REQUIRE(one.start("", { "--max-num-seqs", "6" }));
+            ref = p85_run(one.port, d).tok;
+            kill(one.lead.child.pid, SIGTERM);
+            CHECK_EQ(one.lead.finish(60), 0);
+        }
+        int differ = 0;
+        REQUIRE_EQ(ref.size(), got.tok.size());
+        for (size_t i = 0; i < ref.size(); ++i) if (ref[i] != got.tok[i]) ++differ;
+        const std::array<long long, 4> ls = p85_line(llog, "host KV tier (lever HKT, tp8 loop P85): ");
+        const std::array<long long, 4> fs = p85_line(flog, "host KV tier (lever HKT, tp8 loop P85): ");
+        long long checks = -1, kdiff = -1;
+        if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+            if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+        size_t elines = 0;
+        for (const std::string* lg : { &llog, &flog })
+            for (size_t at = 0; (at = lg->find("\nE ", at)) != std::string::npos; ++at) ++elines;
+        fprintf(stderr, "    P97c %s: %d of %zu requests differ, F's hit %.0f tokens; leader sent %lld / %lld, %lld / %lld; follower ran %lld / "
+                        "%lld, %lld / %lld; KV checks %lld, %lld differ; exits %d / %d, E lines %zu\n",
+                fence ? "restore fence" : ctl ? "control (inbound store left out) + journal + dumps" : "journal + dump classes", differ,
+                ref.size(), got.f_hit, ls[0], ls[1], ls[2], ls[3], fs[0], fs[1], fs[2], fs[3], checks, kdiff, lrc, frc, elines);
+        if (ctl) {
+            CHECK_EQ(lrc, 0);
+            CHECK_EQ(frc, 0);
+            CHECK(kdiff > 0);
+            const std::vector<TjRec> a = tj_read(jl);
+            long long a3 = 0;
+            for (const TjRec& r : a) a3 += r.tag == 3;
+            CHECK(a3 > 0);
+            if (keep && *keep) {
+                if (FILE* f = std::fopen((dir + "/fol.log").c_str(), "wb")) {
+                    (void)std::fwrite(flog.data(), 1, flog.size(), f);
+                    std::fclose(f);
+                }
+                fprintf(stderr, "      control's files kept in %s (RAD_P97C_KEEP)\n", dir.c_str());
+                continue;
+            }
+            if (DIR* dd = opendir(dir.c_str())) {
+                std::vector<std::string> names;
+                while (dirent* e = readdir(dd)) if (e->d_name[0] != '.') names.push_back(dir + "/" + e->d_name);
+                closedir(dd);
+                for (const std::string& nm : names) (void)std::remove(nm.c_str());
+            }
+            (void)rmdir(dir.c_str());
+            continue;
+        }
+        if (differ || lrc || frc || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(lrc, 0);
+        CHECK_EQ(frc, 0);
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(ls[2] > 0);
+        CHECK(ls == fs);
+        CHECK(checks > 0);
+        CHECK_EQ(kdiff, 0);
+        if (fence) {
+            /* every restore chain fenced on rank 0 of each node (the leader's issue_restore calls with ids = the chains sent) */
+            long long fl = -1, ff = -1;
+            const char* fh = "host KV tier: ";
+            for (const auto& pr : { std::make_pair(&llog, &fl), std::make_pair(&flog, &ff) })
+                for (size_t at = 0; (at = pr.first->find(fh, at)) != std::string::npos; ++at)
+                    (void)std::sscanf(pr.first->c_str() + at + std::strlen(fh), "%lld restore(s) on rank 0 waited", pr.second);
+            fprintf(stderr, "      fenced restores on rank 0: leader %lld, follower %lld (chains %lld)\n", fl, ff, ls[2]);
+            CHECK(llog.find("RADIANCE_KV_TIER_RESTORE_FENCE=1") != std::string::npos);
+            CHECK_EQ(fl, ls[2]);
+            CHECK_EQ(ff, fs[2]);
+        } else {
+            const std::vector<TjRec> a = tj_read(jl), b = tj_read(jf);
+            std::vector<const TjRec*> at, bt;
+            long long a3 = 0, b3 = 0, a1 = 0, a2 = 0;
+            for (const TjRec& r : a) {
+                if (r.tag == 1 || r.tag == 2) at.push_back(&r);
+                a1 += r.tag == 1; a2 += r.tag == 2; a3 += r.tag == 3;
+            }
+            for (const TjRec& r : b) {
+                if (r.tag == 1 || r.tag == 2) bt.push_back(&r);
+                b3 += r.tag == 3;
+            }
+            bool same = at.size() == bt.size();
+            for (size_t i = 0; same && i < at.size(); ++i) same = at[i]->tag == bt[i]->tag && at[i]->w == bt[i]->w && at[i]->seq == bt[i]->seq;
+            fprintf(stderr, "      journals: leader %zu records (%lld write-backs, %lld restores, %lld checks), follower %zu (%lld checks); "
+                            "frames the same words in the same order: %s\n", a.size(), a1, a2, a3, b.size(), b3, same ? "yes" : "NO");
+            CHECK(!a.empty() && a.front().tag == 0 && !a.front().w.empty());
+            CHECK(!b.empty() && b.front().tag == 0 && b.front().w == a.front().w);
+            CHECK_EQ(a1, ls[0]);
+            CHECK_EQ(a2, ls[2]);
+            CHECK(same);
+            CHECK(a3 > 0);
+            CHECK(b3 > 0 && b3 <= a3);
+            /* the class maps: one per leader dump, its size = the check's block count for that (group, layer) */
+            long long refs = 0, held = 0, odd = 0, sized = 0;
+            for (const TjRec& r : a) {
+                if (r.tag != 3) continue;
+                for (size_t k = 0; k + 4 < r.w.size(); k += 5) {
+                    const int32_t g = r.w[k], sl = r.w[k + 1], cnt = r.w[k + 4];
+                    /* the record names the group and slot of this check's (seq) file */
+                    const std::string hit = dir + "/kvcheck-leader-g" + std::to_string(g) + "-s" + std::to_string(sl) + "-" + std::to_string(r.seq) + ".ref";
+                    if (::access(hit.c_str(), R_OK) != 0) continue;
+                    ++refs;
+                    FILE* f = std::fopen(hit.c_str(), "rb");
+                    std::vector<uint8_t> c((size_t)std::max<int32_t>(cnt, 0) + 1);
+                    const size_t got_n = f ? std::fread(c.data(), 1, c.size(), f) : 0;
+                    if (f) std::fclose(f);
+                    sized += got_n == (size_t)cnt;
+                    for (size_t i = 0; i < got_n; ++i) { held += c[i] != 0; odd += c[i] > 3; }
+                }
+            }
+            fprintf(stderr, "      class maps: %lld found for %lld checks, %lld of them the check's size, %lld held blocks, %lld odd\n", refs, a3,
+                    sized, held, odd);
+            CHECK(refs > 0);
+            CHECK_EQ(sized, refs);
+            CHECK(held > 0);
+            CHECK_EQ(odd, 0);
+        }
+        if (DIR* dd = opendir(dir.c_str())) {
+            std::vector<std::string> names;
+            while (dirent* e = readdir(dd)) if (e->d_name[0] != '.') names.push_back(dir + "/" + e->d_name);
+            closedir(dd);
+            for (const std::string& nm : names) (void)std::remove(nm.c_str());
+        }
+        (void)rmdir(dir.c_str());
+    }
+}

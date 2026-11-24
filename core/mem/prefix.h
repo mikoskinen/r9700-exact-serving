@@ -433,6 +433,19 @@ public:
     void    clear();
     /* Diagnostic: the LRU order, oldest first. */
     std::vector<BlockHash> lru_order() const;
+    /* tp8 loop P97 (diagnostic, the KV check's block classes): `mark(id)` for every block of `group` an on-device entry (on the
+     * LRU) or a UNR3 overlay holds; an off-device entry's ids name reassigned blocks and are skipped */
+    template <class F> void for_each_device_block(int32_t group, F&& mark) const {
+        for (const auto& kv : map_) {
+            if (!kv.second.in_lru) continue;
+            for (size_t k = 0; k < entry_groups_.size() && k < kv.second.blocks.size(); ++k)
+                if (entry_groups_[k] == group) mark(kv.second.blocks[k]);
+        }
+        const size_t W = entry_groups_.size();
+        for (const auto& ov : overlays_)
+            for (size_t i = 0; W > 0 && i < ov.second.blocks.size(); ++i)
+                if (entry_groups_[i % W] == group) mark(ov.second.blocks[i]);
+    }
     /* Diagnostic: clean entries drop_clean() is waiting to recheck, each listed once. */
     size_t drop_waiting() const { return drop_wait_.size(); }
 

@@ -514,6 +514,17 @@ private:
     std::map<std::pair<int32_t, int32_t>, std::vector<std::string>> pp_kv_dump_ring_;
     std::map<std::pair<int32_t, int32_t>, std::string> pp_kv_dump_held_;
     std::string pp_kv_dump_last_;   /* the file the last pp_kv_crc wrote ("" none) */
+    /* tp8 loop P97 round 90 (debug, beside RADIANCE_PP_KV_CHECK_DUMP on the leader): each dump file gets a sibling .ref -- one byte a
+     * block of the checked range, the block's class on the leader at the check (0 free, 1 held by a sequence only, 2 held by the
+     * prefix cache only, 3 the cache's and a sequence's) -- so a differing block is named free (a check artefact) or live */
+    void pp_kv_dump_ref(int32_t group, int64_t first, int64_t count, const std::string& bin);
+    /* tp8 loop P97 round 90 (RADIANCE_PP_TIER_JOURNAL=path, either node, debug): every kTier frame this node sends / runs and every
+     * KV-copy check it sends / compares, appended in order (kit/kvdumpdiff.py --journal reads it: which restore last wrote a
+     * differing block, which write-back last read it). Unset: no file. */
+    void pp_tier_journal(int64_t tag, int64_t seq, int64_t step, const int32_t* w, int64_t nw);
+    FILE* pp_tj_ = nullptr;
+    int   pp_tj_state_ = -1;   /* -1 unread, 0 off, 1 on, 2 full (RADIANCE_PP_TIER_JOURNAL_MAX_MB reached) */
+    int64_t pp_tj_bytes_ = 0, pp_tj_cap_ = 0;
     /* tp8 loop H1: the leader's checkpoint restores [0] / saves [1] this follower mirrored (pp_ck_apply) and their window rows,
      * named in its stop line */
     int64_t pp_ck_done_[2] = { 0, 0 }, pp_ck_rows_ = 0;
