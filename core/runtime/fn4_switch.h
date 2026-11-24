@@ -526,6 +526,8 @@
  *                   RADIANCE_PP_LEAD_SEG_SHIP=1 (P27); + 65536 (no guard) wins over it. Order of issue only (rule A). Why: the
  *                   AgentX shape's LBG pieces (2,048 rows at 30-130k context) run their leader parts whole, so a decode step
  *                   beside one takes p50 152 ms vs 24 ms (lq308 l2).
+ *                   + 1048576 (tp8 loop D95): segments for those pieces ONLY -- a BG step of whole fresh prompts runs its parts whole
+ *                   (LSP's own segments off), so the bit's A/B moves the pieces alone (a c4 / c8 newcomer keeps BEST's whole parts).
  *   pp_seg_set      engine, the two-node FOLLOWER (tp8 loop D33; 95 here, after pp_lead_seg): which of the follower's declared
  *                   segment boundaries (RADIANCE_PP_SEG_LAYERS, at most RADIANCE_PP_SEG_MAX - 1 of them) split a pass: n + 64 x s,
  *                   n 0 .. 31, s 0 .. 7 -- every s-th boundary inside W(h, t) (0 = 1: all), then the first n of those (0: all

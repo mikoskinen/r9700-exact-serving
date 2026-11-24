@@ -14063,7 +14063,8 @@ TEST(d95_lso_runs_long_prompt_pieces_in_leader_segments_in_position_order) {
     struct Arm { const char* name; const char* form; bool rings2; bool neg; int wait = 15; int mut = 0; };
     long long acts_all = 0, held_all = 0;
     for (const Arm a : { Arm{ "lsp", "2", false, false }, Arm{ "lso", "524290", false, false }, Arm{ "lso2", "524290", true, false },
-                         Arm{ "lso2w", "524290", true, false, 40 }, Arm{ "ng2", "65538", true, true },
+                         Arm{ "lso2w", "524290", true, false, 40 }, Arm{ "lsop", "1572866", true, false },
+                         Arm{ "ng2", "65538", true, true },
                          Arm{ "m1", "524290", true, true, 15, 1 }, Arm{ "m2w", "524290", true, true, 40, 2 } }) {
         std::vector<std::string> env = kSplitEnv;
         for (const char* v : { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0",
@@ -14110,7 +14111,7 @@ TEST(d95_lso_runs_long_prompt_pieces_in_leader_segments_in_position_order) {
         const char* gkey = " steps ran their parts whole by the position-order guard";
         if (const size_t at = llog.rfind(gkey); at != std::string::npos)
             if (const size_t b = llog.rfind(", ", at); b != std::string::npos) guard = std::atoll(llog.c_str() + b + 2);
-        long long n = -1, nh = -1, fl = -1, fsegs = -1, tw = -1;
+        long long n = -1, nh = -1, fl = -1, fsegs = -1, tw = -1, fresh = -1;
         const std::string lkey = "two-node pipeline: lever LSO (pp_lead_seg + 524288, tp8 loop D95)";
         const bool lso_line = llog.find(lkey) != std::string::npos;
         if (const size_t at = llog.rfind(lkey); at != std::string::npos)
@@ -14119,6 +14120,8 @@ TEST(d95_lso_runs_long_prompt_pieces_in_leader_segments_in_position_order) {
                                                     "position order (%lld of them their head), %lld heads first issued another step's "
                                                     "remaining head segments of one of their requests (%lld segments), %lld tail starts",
                                   &n, &nh, &fl, &fsegs, &tw);
+        if (const size_t at = llog.rfind(" BG steps of whole fresh prompts ran whole by + 1048576"); at != std::string::npos)
+            if (const size_t b = llog.rfind("; ", at); b != std::string::npos) fresh = std::atoll(llog.c_str() + b + 2);
         const bool start_line = llog.find("pp_lead_seg + 524288 = lever LSO (tp8 loop D95): ON at start") != std::string::npos;
         fprintf(stderr, "    %-5s (form %s%s, pacing %d ms%s): %d of %zu requests differ; KV-copy checks %lld, %lld differ%s; LBG pieces %lld; leader: "
                         "%lld BG steps in %lld segments, the F81 guard kept %lld whole; LSO: %lld piece steps in segments (%lld heads), %lld heads "
@@ -14153,12 +14156,19 @@ TEST(d95_lso_runs_long_prompt_pieces_in_leader_segments_in_position_order) {
             CHECK(nh > 0);
             CHECK(nh <= n);
             CHECK(fsegs >= fl);
+            if (std::strcmp(a.name, "lsop") == 0) {   /* pieces only: every segmented BG step is LSO's, whole newcomers whole */
+                fprintf(stderr, "    lsop: %lld whole fresh BG steps kept whole by + 1048576\n", fresh);
+                CHECK_EQ(steps, n);
+                CHECK(fresh > 0);
+            } else {
+                CHECK_EQ(fresh, 0LL);
+            }
             acts_all += std::max(0LL, fl) + std::max(0LL, tw);
             held_all += std::max(0LL, tw);
         }
         if (differ || kdiff) fprintf(stderr, "    leader:\n%s\n", tail(llog, 40).c_str());
     }
-    fprintf(stderr, "    LSO's order rules acted %lld times over the three LSO arms (%lld tail starts held by rule 2)\n", acts_all, held_all);
+    fprintf(stderr, "    LSO's order rules acted %lld times over the four LSO arms (%lld tail starts held by rule 2)\n", acts_all, held_all);
     CHECK(acts_all > 0);
 }
 
