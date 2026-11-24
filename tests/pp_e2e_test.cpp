@@ -16378,15 +16378,21 @@ TEST(d113_dha_holds_bg_heads_behind_ready_decode_tails_and_keeps_one_process_tok
                                            "RADIANCE_PREFIX_EXACT=5", "RADIANCE_SCHED_BI_SRPT=20000", "RADIANCE_SCHED_SRB_SEAT=1",
                                            "RADIANCE_STEP_NULL_BT=1", "RADIANCE_PP_BG_ROWS=2", "RADIANCE_PP_LANE_ROWS=2",
                                            "RADIANCE_PREFIX_UNREST=3", "RADIANCE_TAPE_CAP=256" };
-    struct Arm { const char* name; int form; int bound_ms; };
-    long long held_all = 0;
-    for (const Arm a : { Arm{ "dha", 2097152, 0 }, Arm{ "lso+dha", 1572866 + 2097152, 0 }, Arm{ "dha-1ms", 2097152, 1 } }) {
+    /* kv: the KV-copy check's period in trunk steps -- every step (1) makes a due check hold every plan while a head is held (the drain), so
+     * no decode head ever passes a held one; the kv16 arm (every 16 steps, deferred while prompt rows are in flight) lets the decode lanes
+     * plan and issue past held BG heads, the reorder DHA exists for */
+    struct Arm { const char* name; int form; int bound_ms; int kv; };
+    long long held_all = 0, ahead_all = 0;
+    for (const Arm a : { Arm{ "dha", 2097152, 0, 1 }, Arm{ "lso+dha", 1572866 + 2097152, 0, 1 }, Arm{ "dha-1ms", 2097152, 1, 1 },
+                         Arm{ "dha-kv16", 2097152, 0, 16 } }) {
         std::vector<std::string> env = kSplitEnv;
         for (const char* v : { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0",
                                "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_TEST_WAIT_MS=15",
-                               "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1", "RADIANCE_PP_LONG_BG=130", "RADIANCE_PP_LEAD_SEG=1",
+                               "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_LONG_BG=130", "RADIANCE_PP_LEAD_SEG=1",
                                "RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=15" })
             env.push_back(v);
+        env.push_back("RADIANCE_PP_KV_CHECK=" + std::to_string(a.kv));
+        if (a.kv > 1) env.push_back("RADIANCE_PP_KV_CHECK_DEFER=1");
         env.push_back("RADIANCE_PP_LEAD_SEG_FORM=" + std::to_string(a.form));
         if (a.bound_ms > 0) env.push_back("RADIANCE_PP_DHA_BOUND_MS=" + std::to_string(a.bound_ms));
         env = cat(env, agx);
@@ -16423,9 +16429,9 @@ TEST(d113_dha_holds_bg_heads_behind_ready_decode_tails_and_keeps_one_process_tok
                 (void)std::sscanf(llog.c_str() + b, ": %lld steps carrying a piece", &n);
         const size_t elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
         const bool start_on = llog.find("pp_lead_seg + 2097152 = lever DHA (tp8 loop D113): ON at start") != std::string::npos;
-        fprintf(stderr, "    D113 %-7s (pp_lead_seg %d%s): %d of %zu requests differ; KV-copy checks %lld, %lld differ; E %zu; LSO piece steps in "
+        fprintf(stderr, "    D113 %-8s (pp_lead_seg %d%s, KV check every %d): %d of %zu requests differ; KV-copy checks %lld, %lld differ; E %zu; LSO piece steps in "
                         "segments %lld; DHA: held %lld, issued %lld, at the bound %lld, decode heads ahead %lld\n      %s\n",
-                a.name, a.form, a.bound_ms ? ", bound 1 ms" : "", differ, ref.size(), checks, kdiff, elines, n, held, issued, bound, ahead,
+                a.name, a.form, a.bound_ms ? ", bound 1 ms" : "", a.kv, differ, ref.size(), checks, kdiff, elines, n, held, issued, bound, ahead,
                 line.substr(0, 400).c_str());
         if (differ || kdiff || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
         CHECK_EQ(differ, 0);
@@ -16439,9 +16445,11 @@ TEST(d113_dha_holds_bg_heads_behind_ready_decode_tails_and_keeps_one_process_tok
         if (a.bound_ms) CHECK(bound <= held);
         if (a.form & 524288) CHECK(n > 0);
         held_all += std::max(0LL, held);
+        if (a.kv > 1) ahead_all += std::max(0LL, ahead);
     }
-    fprintf(stderr, "    D113: heads held over the arms %lld\n", held_all);
+    fprintf(stderr, "    D113: heads held over the arms %lld; decode-only heads ahead of a held one in the kv16 arm %lld\n", held_all, ahead_all);
     CHECK(held_all > 0);
+    CHECK(ahead_all > 0);
 }
 
 /* tp8 loop D106 (lever NBT, RADIANCE_STEP_NULL_BT=1 on BOTH nodes; DECODE round 96): KV handle 0 -- the Builder's sentinel, no layer --
