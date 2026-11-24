@@ -691,6 +691,67 @@ static bool arf_take(const RadArgs* a, long numel, int dtype, int world, long sl
 }
 extern "C" long rad_arf_calls() { return g_arf_calls.load(std::memory_order_relaxed); }
 
+/* Lever ARO (DRAFTER track round 174): under `wire` 1 a message of <= g_arf_os rows of 5120 takes the fp8 wire's ONE-SHOT
+ * form (r4d_ar_oneshot_4rank_fp8: one handshake round, the whole coded message pushed), the two-shot's bytes on every rank
+ * (r4d_ar_fp8.h), so the drafter's rows keep their bits whichever form their pass's size takes (rule B as the wire). Why:
+ * the lq295b c1 stamps (leader) -- the drafter's fp8 two-shot 18.8 us a call at 5 rows (the gather form 24.6) beside the
+ * trunk's exact one-shot 11.0 (13.7) at the same rows: at a few rows the second round trip, not the bytes, is the cost.
+ * In process: libr4d fn4 drafter_bf + 1000 x rows (0 = today: the two-shot at every size; r4d_arf_os_set); 0 .. 64. */
+int r4d_ar_oneshot_fp8_ok(long n_elem, long dtype, long world, long slot_stride16);
+void r4d_ar_oneshot_4rank_fp8(long peer_scratch0, long peer_scratch1, long peer_scratch2, long peer_flags0,
+                              long peer_flags1, long peer_flags2, long my_scratch, long my_flags, long seq_ctrs,
+                              long slot_stride16, long inp, long out, long n_elem, long rank, long stream,
+                              long nblocks, long nthreads, long drain, long acq, long pub, long gate,
+                              long gate_ctr);
+static std::atomic<int> g_arf_os{-1};
+static std::atomic<long> g_arf_os_calls{0};
+extern "C" int r4d_arf_os_get() {
+    int v = g_arf_os.load(std::memory_order_relaxed);
+    if (v < 0) {   /* first use: R4D_ARF_OS (rows) at load, else 0 */
+        const char* e = std::getenv("R4D_ARF_OS");
+        v = e && *e ? std::atoi(e) : 0;
+        if (v < 0 || v > 64) v = 0;
+        int want = -1;
+        g_arf_os.compare_exchange_strong(want, v, std::memory_order_relaxed);
+        v = g_arf_os.load(std::memory_order_relaxed);
+    }
+    return v;
+}
+int r4d_ar_gather_oneshot_fp8_ok(long M, long n, long top_k, long slot_stride16);
+void r4d_ar_gather_oneshot_4rank_fp8(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                     long peer_flags0, long peer_flags1, long peer_flags2,
+                                     long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+                                     long y, long M, long n, long ye, long ew, long sorted, long sh,
+                                     long sg, long ye_ld, long ew_ld, long sh_ld, long sg_ld,
+                                     long top_k, long sig, long rank, long stream, long nblocks,
+                                     long nthreads, long drain, long acq, long pub, long gate,
+                                     long gate_ctr);
+extern "C" void r4d_arf_os_set(int rows) { g_arf_os.store(rows >= 0 && rows <= 64 ? rows : 0, std::memory_order_relaxed); }
+extern "C" long rad_arf_os_calls() { return g_arf_os_calls.load(std::memory_order_relaxed); }
+/* the fp8 wire's launch, one-shot under the bound, else the two-shot (both counted by rad_arf_calls) */
+static void arf_launch(const RadArgs* a, const ArInst* in, long inp, long out, long numel, long stream, long drain,
+                       long acq, long pub, long early) {
+    int fnb = (int)r4d_geti_or(a, "wire_nb", 16);
+    if (fnb > in->max_blocks) fnb = in->max_blocks;
+    const long fnt = r4d_geti_or(a, "wire_nt", 256);
+    g_arf_calls.fetch_add(1, std::memory_order_relaxed);
+    const int os = r4d_arf_os_get();
+    if (os > 0 && numel <= (long)os * 5120 && r4d_ar_oneshot_fp8_ok(numel, in->dtype, in->world, in->slot16)) {
+        g_arf_os_calls.fetch_add(1, std::memory_order_relaxed);
+        r4d_ar_oneshot_4rank_fp8(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                                 in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                                 in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+                                 inp, out, numel, in->rank, stream, fnb, fnt, drain, acq, pub, early,
+                                 early ? in->gate_ctr : 0L);
+        return;
+    }
+    r4d_ar_twoshot_4rank_fp8(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                             in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                             in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+                             inp, out, numel, in->rank, stream, fnb, fnt, drain, acq, pub, early,
+                             early ? in->gate_ctr : 0L);
+}
+
 /* Shared front half of every all-reduce launch: find the instance, check the message against
  * init's sizing, resolve the tuned point. Every kernel of the family is safe in place (`y` absent
  * or equal to `x`); each entry point says why. */
@@ -1104,16 +1165,8 @@ extern "C" int r4d_rad_ar_oneshot_4rank_exact(const RadArgs* a, RadStream s) {
      * arf_take: the band made a row's bits depend on the pass's row count) */
     if (arf_take(a, c.numel, in->dtype, in->world, in->slot16)) {
         const long gate = link_gate(a), early = in->host ? 0L : gate;
-        int fnb = (int)r4d_geti_or(a, "wire_nb", 16);
-        if (fnb > in->max_blocks) fnb = in->max_blocks;
-        g_arf_calls.fetch_add(1, std::memory_order_relaxed);
-        R4D_TRY("ar_oneshot_4rank_exact (two-shot, fp8 wire)",
-            r4d_ar_twoshot_4rank_fp8(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
-                                     in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
-                                     in->my_scratch, in->my_flags, in->my_seq, in->slot16,
-                                     c.inp, c.out, c.numel, in->rank, (long)(uintptr_t)s, fnb,
-                                     r4d_geti_or(a, "wire_nt", 256), c.drain, c.acq, c.pub, early,
-                                     early ? in->gate_ctr : 0L));
+        R4D_TRY("ar_oneshot_4rank_exact (fp8 wire)",
+            arf_launch(a, in, c.inp, c.out, c.numel, (long)(uintptr_t)s, c.drain, c.acq, c.pub, early));
         return early ? RAD_LINK_ENDED : RAD_OK;
     }
     const long ts_min = r4d_cfg_ar_ts_min(a);
@@ -1257,16 +1310,8 @@ extern "C" int r4d_rad_ar_twoshot_4rank_exact(const RadArgs* a, RadStream s) {
     /* lever DAR b, round 59: a `wire` 1 launch takes the fp8 form first, ahead of the coded wire (see arf_take) */
     if (arf_take(a, c.numel, in->dtype, in->world, in->slot16)) {
         const long gate = link_gate(a), early = in->host ? 0L : gate;
-        int fnb = (int)r4d_geti_or(a, "wire_nb", 16);
-        if (fnb > in->max_blocks) fnb = in->max_blocks;
-        g_arf_calls.fetch_add(1, std::memory_order_relaxed);
         R4D_TRY("ar_twoshot_4rank_exact (fp8 wire)",
-            r4d_ar_twoshot_4rank_fp8(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
-                                     in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
-                                     in->my_scratch, in->my_flags, in->my_seq, in->slot16,
-                                     c.inp, c.out, c.numel, in->rank, (long)(uintptr_t)s, fnb,
-                                     r4d_geti_or(a, "wire_nt", 256), c.drain, c.acq, c.pub, early,
-                                     early ? in->gate_ctr : 0L));
+            arf_launch(a, in, c.inp, c.out, c.numel, (long)(uintptr_t)s, c.drain, c.acq, c.pub, early));
         return early ? RAD_LINK_ENDED : RAD_OK;
     }
     /* A reduction beside compute (overlap 1) carries its pushes coded at ~12.2 bits a bf16 value
@@ -2157,6 +2202,22 @@ extern "C" int r4d_rad_moe_gather_ar_4rank(const RadArgs* a, RadStream s) {
         int fnb = (int)r4d_geti_or(a, "wire_nb", 16);
         if (fnb > in->max_blocks) fnb = in->max_blocks;
         g_arf_calls.fetch_add(1, std::memory_order_relaxed);
+        /* lever ARO (round 174): the one-shot gather under the bound, the two-shot gather's bytes */
+        const int os = r4d_arf_os_get();
+        if (os > 0 && (long)M * n <= (long)os * 5120 && r4d_ar_gather_oneshot_fp8_ok((long)M, (long)n, (long)top_k, in->slot16)) {
+            g_arf_os_calls.fetch_add(1, std::memory_order_relaxed);
+            R4D_TRY("moe_gather_ar_4rank (one-shot, fp8 wire)",
+                r4d_ar_gather_oneshot_4rank_fp8(
+                    in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                    in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                    in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+                    r4d_addr(y), (long)M, (long)n, r4d_addr(ye), r4d_addr(ew), r4d_addr(so),
+                    sh ? r4d_addr(sh) : 0L, sh ? r4d_addr(sg) : 0L, (long)ye_ld, (long)ew_ld,
+                    (long)sh_ld, (long)sg_ld, (long)top_k, (long)sig | ewf, (long)in->rank,
+                    (long)(uintptr_t)s, fnb, r4d_geti_or(a, "wire_nt", 256), cfgv.drain, cfgv.acq, cfgv.pub, early,
+                    early ? in->gate_ctr : 0L));
+            return early ? RAD_LINK_ENDED : RAD_OK;
+        }
         R4D_TRY("moe_gather_ar_4rank (two-shot, fp8 wire)",
             r4d_ar_gather_twoshot_4rank_fp8(
                 in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],

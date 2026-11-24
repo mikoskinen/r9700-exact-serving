@@ -375,6 +375,16 @@ __global__ void r4d_ar_twoshot_fp8_kernel(const int4* __restrict__ in4, R4DArWid
   r4d_ar_twoshot_fp8_body<WS>(in4, peers, my_base, my_flags, out4, seq_ctrs, sh, slot_stride16, rank, drain, acq, pub,
                               gate, gate_ctr);
 }
+// lever ARO (DRAFTER round 174): the fp8 wire's one-shot form, the two-shot's bytes (r4d_ar_fp8.h)
+template <int WS>
+__global__ void r4d_ar_oneshot_fp8_kernel(const int4* __restrict__ in4, R4DArWidePeers<int4, WS - 1> peers,
+                                          const int4* __restrict__ my_base, unsigned int* __restrict__ my_flags,
+                                          int4* __restrict__ out4, unsigned int* __restrict__ seq_ctrs, int n_words,
+                                          int slot_stride16, int rank, int drain, int acq, int pub, long long* gate,
+                                          unsigned int* gate_ctr) {
+  r4d_ar_oneshot_fp8_body<WS>(in4, peers, my_base, my_flags, out4, seq_ctrs, n_words, slot_stride16, rank, drain, acq,
+                              pub, gate, gate_ctr);
+}
 
 // ---- moe_gather_all_reduce's two-shot form (four ranks, exact wire, bf16): the MoE gather in
 // front of the plain two-shot's reduce and assemble, for a message from the one-shot's `ts_min` on
@@ -901,6 +911,54 @@ void r4d_ar_twoshot_4rank_fp8(long peer_scratch0, long peer_scratch1, long peer_
                                                    (long long*)gate, (unsigned int*)gate_ctr);
 }
 
+/* Lever ARO (DRAFTER round 174): the fp8 wire's one-shot fits where the two-shot's does and region A holds the whole
+ * coded message (9 bytes a word) in a slot. */
+int r4d_ar_oneshot_fp8_ok(long n_elem, long dtype, long world, long slot_stride16) {
+  if (!r4d_ar_twoshot_fp8_ok(n_elem, dtype, world, slot_stride16)) return 0;
+  return r4d_arf_rb(n_elem / 8) <= slot_stride16 * 16 ? 1 : 0;
+}
+
+void r4d_ar_oneshot_4rank_fp8(long peer_scratch0, long peer_scratch1, long peer_scratch2, long peer_flags0,
+                              long peer_flags1, long peer_flags2, long my_scratch, long my_flags, long seq_ctrs,
+                              long slot_stride16, long inp, long out, long n_elem, long rank, long stream,
+                              long nblocks, long nthreads, long drain, long acq, long pub, long gate,
+                              long gate_ctr) {
+  constexpr int WS = 4, NPEERS = 3;
+  if (!r4d_ar_oneshot_fp8_ok(n_elem, 0, WS, slot_stride16))
+    throw std::runtime_error("all_reduce (fp8 wire, one-shot): message or slot outside the form");
+  if (rank < 0 || rank >= WS) throw std::runtime_error("all_reduce (fp8 wire, one-shot): rank out of range");
+  const long n_words = n_elem / 8;
+  int nb = (int)nblocks;
+  if (nb < 1) nb = 16;
+  if (nb > n_words) nb = (int)n_words;
+  if (nb > R4D_AR_WIDE_MAX_BLOCKS) nb = R4D_AR_WIDE_MAX_BLOCKS;
+  int nt = (int)nthreads;
+  if (nt < 64) nt = 64;
+  if (nt > 1024) nt = 1024;
+  R4DArWidePeers<int4, NPEERS> peers{};
+  const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
+  const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
+  for (int i = 0; i < NPEERS; ++i) {
+    if (!ps[i] || !pf[i]) throw std::runtime_error("all_reduce (fp8 wire, one-shot): null peer pointer");
+    peers.scratch[i] = (int4*)ps[i];
+    peers.flags[i] = (unsigned int*)pf[i];
+    peers.rank[i] = (i < (int)rank) ? i : i + 1;
+  }
+  const long slot_bytes = 2L * WS * (long)slot_stride16 * 16;
+  const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
+  r4d_ar_check_extent(my_scratch, slot_bytes, "all_reduce (fp8 wire, one-shot)", "my_scratch");
+  r4d_ar_check_extent(my_flags, flag_bytes, "all_reduce (fp8 wire, one-shot)", "my_flags");
+  for (int i = 0; i < NPEERS; ++i) {
+    r4d_ar_check_extent(ps[i], slot_bytes, "all_reduce (fp8 wire, one-shot)", "peer scratch");
+    r4d_ar_check_extent(pf[i], flag_bytes, "all_reduce (fp8 wire, one-shot)", "peer flags");
+  }
+  hipStream_t st = (hipStream_t)stream;
+  r4d_ar_oneshot_fp8_kernel<WS><<<nb, nt, 0, st>>>((const int4*)inp, peers, (const int4*)my_scratch,
+                                                   (unsigned int*)my_flags, (int4*)out, (unsigned int*)seq_ctrs,
+                                                   (int)n_words, (int)slot_stride16, (int)rank, (int)drain, (int)acq,
+                                                   (int)pub, (long long*)gate, (unsigned int*)gate_ctr);
+}
+
 /* moe_gather_all_reduce's two-shot form fits: a slot list in the block's LDS (M rows, M * top_k
  * slots), a message of at least a word a rank, and both regions of its longest shard in a slot. */
 int r4d_ar_gather_twoshot_ok(long M, long n, long top_k, long slot_stride16) {
@@ -994,6 +1052,136 @@ int r4d_ar_gather_twoshot_fp8_ok(long M, long n, long top_k, long slot_stride16)
   long off[5];
   const long sh_max = r4d_ar_shard_table(M * n / 8, 4, nullptr, off);
   return r4d_arf_slot_bytes(sh_max) <= slot_stride16 * 16 ? 1 : 0;
+}
+
+// ---- lever ARO (DRAFTER round 174): moe_gather_all_reduce's ONE-SHOT form on the fp8 wire -- every word of the block's range
+// of the WHOLE message gathered once (r4d_ar_gather_word_list, as the two-shot gathers), kept bf16 in y4 and pushed coded into
+// every peer's region A; ONE handshake (2s); then every word folded here with the two-shot owner's arithmetic (own word coded
+// from y4, peers' decoded, fp32 ascending rank from 0.0f, dequant(quant(sum))) -> the two-shot gather's bytes on every rank.
+template <int WS>
+__global__ void r4d_ar_gather_oneshot_fp8_kernel(
+    int4* __restrict__ y4, R4DArWidePeers<int4, WS - 1> peers, const int4* __restrict__ my_base,
+    unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs, int n_words, int wpr, int slot_stride16,
+    int rank, int drain, int acq, int pub, R4dArGather G, long long* gate, unsigned int* gate_ctr) {
+  constexpr int NPEERS = WS - 1;
+  const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+  __shared__ unsigned int s_seq, s_slot;
+  __shared__ int   s_i[R4D_ARGL_TAB];
+  __shared__ float s_w[R4D_ARGL_TAB];
+  __shared__ int   s_n[R4D_ARGL_ROWS];
+  __shared__ float s_g[R4D_ARGL_ROWS];
+  const long long gate_word = r4d_ar_link_word(gate, (unsigned int)tid);
+  r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
+  const unsigned int v = 2u * s_seq;
+  const int parity = (int)s_slot;
+  r4d_ar_gather_list(G, s_i, s_w, s_n, s_g);
+  const int K = G.top_k;
+  const int w = (n_words + nb - 1) / nb;
+  const int w0 = b * w;
+  int w1 = w0 + w; if (w1 > n_words) w1 = n_words;
+  const size_t slot_b = (size_t)slot_stride16 * 16u;
+  unsigned char* pa[NPEERS];
+#pragma unroll
+  for (int p = 0; p < NPEERS; ++p)
+    pa[p] = reinterpret_cast<unsigned char*>(peers.scratch[p]) + ((size_t)parity * WS + rank) * slot_b;
+  const unsigned char* mb = reinterpret_cast<const unsigned char*>(my_base) + (size_t)parity * WS * slot_b;
+  for (int k = w0 + tid; k < w1; k += nt) {
+    const int row = k / wpr, i0 = (k - row * wpr) * 8;
+    const int4 g = r4d_ar_gather_word_list(G, s_i + row * K, s_w + row * K, s_n[row], G.sh ? s_g[row] : 0.0f, row, i0);
+    y4[k] = g;
+    float x[8]; r4d_arf_bf16x8(g, x);
+    int2 d; unsigned sc; r4d_arf_enc8(x, d, sc);
+#pragma unroll
+    for (int p = 0; p < NPEERS; ++p) {
+      reinterpret_cast<int2*>(pa[p])[k] = d;
+      pa[p][(size_t)8 * n_words + k] = (unsigned char)sc;
+    }
+  }
+  r4d_ar_handshake<WS>(peers, my_flags, b, rank, v, drain, acq, pub);
+  r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+  for (int k = w0 + tid; k < w1; k += nt) {
+    float acc[8];
+#pragma unroll
+    for (int l = 0; l < 8; ++l) acc[l] = 0.0f;
+#pragma unroll
+    for (int r = 0; r < WS; ++r) {
+      int2 d; unsigned sc;
+      if (r == rank) {
+        float x[8]; r4d_arf_bf16x8(y4[k], x);
+        r4d_arf_enc8(x, d, sc);
+      } else {
+        const unsigned char* ra = mb + (size_t)r * slot_b;
+        d = reinterpret_cast<const int2*>(ra)[k];
+        sc = ra[(size_t)8 * n_words + k];
+      }
+      float x[8]; r4d_arf_dec8(d, sc, x);
+#pragma unroll
+      for (int l = 0; l < 8; ++l) acc[l] += x[l];
+    }
+    int2 d; unsigned sc; r4d_arf_enc8(acc, d, sc);
+    float o[8]; r4d_arf_dec8(d, sc, o);
+    y4[k] = r4d_arf_to_bf16x8(o);
+  }
+}
+
+int r4d_ar_gather_oneshot_fp8_ok(long M, long n, long top_k, long slot_stride16) {
+  if (!r4d_ar_gather_twoshot_fp8_ok(M, n, top_k, slot_stride16)) return 0;
+  return r4d_arf_rb(M * n / 8) <= slot_stride16 * 16 ? 1 : 0;
+}
+
+void r4d_ar_gather_oneshot_4rank_fp8(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                     long peer_flags0, long peer_flags1, long peer_flags2,
+                                     long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+                                     long y, long M, long n, long ye, long ew, long sorted, long sh,
+                                     long sg, long ye_ld, long ew_ld, long sh_ld, long sg_ld,
+                                     long top_k, long sig, long rank, long stream, long nblocks,
+                                     long nthreads, long drain, long acq, long pub, long gate,
+                                     long gate_ctr) {
+  constexpr int WS = 4, NPEERS = 3;
+  if (rank < 0 || rank >= WS) throw std::runtime_error("moe_gather_ar (one-shot, fp8 wire): rank out of range");
+  if (!r4d_ar_gather_oneshot_fp8_ok(M, n, top_k, slot_stride16))
+    throw std::runtime_error("moe_gather_ar (one-shot, fp8 wire): the call is outside the form");
+  if (!ye || !ew || !sorted || ye_ld % 8 || (sh && sh_ld < n) || (sh != 0) != (sg != 0))
+    throw std::runtime_error("moe_gather_ar (one-shot, fp8 wire): the gather's operands are not 16B rows");
+  const long n_words = M * n / 8;
+  int nb = (int)nblocks;
+  if (nb < 1) nb = 16;
+  if (nb > n_words) nb = (int)n_words;
+  if (nb > R4D_AR_WIDE_MAX_BLOCKS) nb = R4D_AR_WIDE_MAX_BLOCKS;
+  int nt = (int)nthreads;
+  if (nt < 64) nt = 64;
+  if (nt > 1024) nt = 1024;
+  R4DArWidePeers<int4, NPEERS> peers{};
+  const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
+  const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
+  for (int i = 0; i < NPEERS; ++i) {
+    if (!ps[i] || !pf[i]) throw std::runtime_error("moe_gather_ar (one-shot, fp8 wire): null peer pointer");
+    peers.scratch[i] = (int4*)ps[i];
+    peers.flags[i] = (unsigned int*)pf[i];
+    peers.rank[i] = (i < (int)rank) ? i : i + 1;
+  }
+  const long slot_bytes = 2L * WS * (long)slot_stride16 * 16;
+  const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
+  r4d_ar_check_extent(my_scratch, slot_bytes, "moe_gather_ar (one-shot, fp8 wire)", "my_scratch");
+  r4d_ar_check_extent(my_flags, flag_bytes, "moe_gather_ar (one-shot, fp8 wire)", "my_flags");
+  for (int i = 0; i < NPEERS; ++i) {
+    r4d_ar_check_extent(ps[i], slot_bytes, "moe_gather_ar (one-shot, fp8 wire)", "peer scratch");
+    r4d_ar_check_extent(pf[i], flag_bytes, "moe_gather_ar (one-shot, fp8 wire)", "peer flags");
+  }
+  R4dArGather G;
+  std::memset(&G, 0, sizeof G);
+  G.ye = (const unsigned short*)ye;
+  G.ew = (const unsigned short*)ew;
+  G.sorted = (const int*)sorted;
+  G.sh = (const unsigned short*)sh;
+  G.sg = (const unsigned short*)sg;
+  G.ye_ld = ye_ld; G.ew_ld = ew_ld; G.sh_ld = sh_ld; G.sg_ld = sg_ld;
+  G.top_k = (int)top_k; G.T = (int)(M * top_k); G.sig = (int)(sig & 1); G.ew_f32 = (int)((sig >> 1) & 1);
+  hipStream_t st = (hipStream_t)stream;
+  r4d_ar_gather_oneshot_fp8_kernel<WS><<<nb, nt, 0, st>>>(
+      (int4*)y, peers, (const int4*)my_scratch, (unsigned int*)my_flags, (unsigned int*)seq_ctrs,
+      (int)n_words, (int)(n / 8), (int)slot_stride16, (int)rank, (int)drain, (int)acq, (int)pub, G,
+      (long long*)gate, (unsigned int*)gate_ctr);
 }
 
 void r4d_ar_gather_twoshot_4rank_fp8(long peer_scratch0, long peer_scratch1, long peer_scratch2,

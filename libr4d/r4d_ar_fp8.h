@@ -249,5 +249,76 @@ __device__ __forceinline__ void r4d_ar_twoshot_fp8_body(
     }
   }
 }
+
+// Lever ARO (DRAFTER track 24.11.2026 round 174): the fp8 wire as a ONE-SHOT for small messages -- the same bits as the
+// two-shot above on every rank (so the wire stays batch-invariant whichever form a message size takes): every rank codes
+// its WHOLE message word by word (r4d_arf_enc8, the two-shot's phase-1 code), pushes it into its region A slot in every
+// peer, ONE handshake (2s, the exact one-shot's flag value), then folds every word of its block's range itself: the 4
+// contributions decoded in ascending rank (its own coded and decoded here, as the two-shot's owner does), fp32 from
+// 0.0f, coded once more and decoded = the two-shot owner's dequant(quant(sum)), which the two-shot's assemble hands every
+// rank. Per word the arithmetic is the owner's, so the bytes are the two-shot's at any block count. Region A holds the
+// whole message: 9 bytes a word (r4d_arf_rb(n_words) <= the slot, r4d_ar_oneshot_fp8_ok). One handshake round instead of
+// two, (WS - 1) x 9 bytes a word pushed instead of 2 (WS - 1) / WS x 9: it pays where the round trip dominates (a few rows).
+template <int WS>
+__device__ __forceinline__ void r4d_ar_oneshot_fp8_body(
+    const int4* __restrict__ in4, R4DArWidePeers<int4, WS - 1> peers, const int4* __restrict__ my_base,
+    unsigned int* __restrict__ my_flags, int4* __restrict__ out4, unsigned int* __restrict__ seq_ctrs, int n_words,
+    int slot_stride16, int rank, int drain, int acq, int pub, long long* gate, unsigned int* gate_ctr) {
+  constexpr int NPEERS = WS - 1;
+  const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+  __shared__ unsigned int s_seq, s_slot;
+  const long long gate_word = r4d_ar_link_word(gate, (unsigned int)tid);
+  r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
+  const unsigned int v = 2u * s_seq;
+  const int parity = (int)s_slot;
+  const int w = (n_words + nb - 1) / nb;
+  const int w0 = b * w;
+  int w1 = w0 + w; if (w1 > n_words) w1 = n_words;
+  const size_t slot_b = (size_t)slot_stride16 * 16u;
+
+  unsigned char* pa[NPEERS];   // region A of my slot in every peer's scratch
+#pragma unroll
+  for (int p = 0; p < NPEERS; ++p)
+    pa[p] = reinterpret_cast<unsigned char*>(peers.scratch[p]) + ((size_t)parity * WS + rank) * slot_b;
+  const unsigned char* mb = reinterpret_cast<const unsigned char*>(my_base) + (size_t)parity * WS * slot_b;
+
+  // push: my block's words of the whole message, coded, into every peer
+  for (int k = w0 + tid; k < w1; k += nt) {
+    float x[8]; r4d_arf_bf16x8(in4[k], x);
+    int2 d; unsigned sc; r4d_arf_enc8(x, d, sc);
+#pragma unroll
+    for (int p = 0; p < NPEERS; ++p) {
+      reinterpret_cast<int2*>(pa[p])[k] = d;
+      pa[p][(size_t)8 * n_words + k] = (unsigned char)sc;
+    }
+  }
+  r4d_ar_handshake<WS>(peers, my_flags, b, rank, v, drain, acq, pub);
+  r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+
+  // fold: the two-shot owner's arithmetic on every word of my block's range
+  for (int k = w0 + tid; k < w1; k += nt) {
+    float acc[8];
+#pragma unroll
+    for (int l = 0; l < 8; ++l) acc[l] = 0.0f;
+#pragma unroll
+    for (int r = 0; r < WS; ++r) {
+      int2 d; unsigned sc;
+      if (r == rank) {
+        float x[8]; r4d_arf_bf16x8(in4[k], x);
+        r4d_arf_enc8(x, d, sc);
+      } else {
+        const unsigned char* ra = mb + (size_t)r * slot_b;
+        d = reinterpret_cast<const int2*>(ra)[k];
+        sc = ra[(size_t)8 * n_words + k];
+      }
+      float x[8]; r4d_arf_dec8(d, sc, x);
+#pragma unroll
+      for (int l = 0; l < 8; ++l) acc[l] += x[l];
+    }
+    int2 d; unsigned sc; r4d_arf_enc8(acc, d, sc);
+    float o[8]; r4d_arf_dec8(d, sc, o);
+    out4[k] = r4d_arf_to_bf16x8(o);
+  }
+}
 #endif  // R4D_ARF_BODY
 #endif  // device
