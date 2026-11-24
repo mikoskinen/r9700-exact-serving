@@ -52,7 +52,7 @@ const char* const kNames[kSwitches] = { "draft_adaptive", "gg_gemv", "aql_acq", 
                                         "bi_wide", "sp_serial", "hc_pinpf2", "resume_cold", "preempt_keep", "kvs_bi",
                                         "kvs_vic", "qsa_split", "sp_ple", "ar_fence", "sp_route", "rg_tail", "gnq8", "draft_dmask", "aql_chi", "exl3_drz", "draft_uni",
                                         "ar_lanethreads_s", "ar_laneblocks_s", "f8_pp", "hc_x_lb", "hc_b3x_e", "hc_b3x_p", "hc_b3x_d", "gdn_epd", "hc_rf", "mtp_dec", "kvs_flat", "kvs_fix", "sched_bi_srpt",
-                                        "sched_ahead_all", "sched_bi_ride", "role_split", "sched_bi_kpiece", "draft_vba", "vba_forms" };
+                                        "sched_ahead_all", "sched_bi_ride", "role_split", "sched_bi_kpiece", "draft_vba", "vba_forms", "chain_rows" };
 /* The Qwen line's switches' start variables (that line's kEnv, for its own switches), and its start-value rule: unset /
  * empty / 0 -> 0, a number > 1 as given, anything else 1 -- as the plugins read the same variables. */
 const char* const kEnvQ[kSwitches - kQwenFirst] = {
@@ -69,7 +69,7 @@ const char* const kEnvQ[kSwitches - kQwenFirst] = {
     "RADIANCE_FN4_DRAFT_UNI", "RADIANCE_FN4_AR_LANE_THREADS_S", "RADIANCE_FN4_AR_LANE_BLOCKS_S", "RADIANCE_FN4_F8_PP",
     "RADIANCE_FN4_HC_X_LB", "RADIANCE_FN4_HC_B3X_E", "RADIANCE_FN4_HC_B3X_P", "RADIANCE_FN4_HC_B3X_D",
     "RADIANCE_GDN_EPD", "RADIANCE_FN4_HC_RF", "RADIANCE_FN4_MTP_DEC", "RADIANCE_FN4_KVS_FLAT", "RADIANCE_FN4_KVS_FIX",
-    "RADIANCE_SCHED_BI_SRPT", "RADIANCE_SCHED_AHEAD_ALL", "RADIANCE_SCHED_BI_RIDE", "RADIANCE_FN4_ROLE_SPLIT", "RADIANCE_SCHED_BI_KPIECE", "RADIANCE_FN4_DRAFT_VBA", "RADIANCE_FN4_VBA_FORMS" };
+    "RADIANCE_SCHED_BI_SRPT", "RADIANCE_SCHED_AHEAD_ALL", "RADIANCE_SCHED_BI_RIDE", "RADIANCE_FN4_ROLE_SPLIT", "RADIANCE_SCHED_BI_KPIECE", "RADIANCE_FN4_DRAFT_VBA", "RADIANCE_FN4_VBA_FORMS", "RADIANCE_FN4_CHAIN_ROWS" };
 int env_val(const char* k) {
     const char* v = k ? std::getenv(k) : nullptr;
     if (!(v && *v && *v != '0')) return 0;
@@ -95,6 +95,7 @@ int qwen_hi(int i) {
          : i == kSchedBiKpiece ? 16     /* IDEAS lever KPC: up to k lone pieces in a row before BI5's decode turn */
          : i == kDraftVba ? 65536       /* IDEAS lever VBA: verify rows a step allocated by joint draft survival */
          : i == kVbaForms ? 1           /* IDEAS lever VBA: the plugins' alone forms for a step at two depths */
+         : i == kChainRows ? 31         /* IDEAS lever CRW: chained families past 32 rows (1 ar, 2 moe, 4 qk_norm_rope_gate, 8 hc write, 16 hc read) */
          : i == kMtpDec ? 31   /* levers MTD / MTE / W2K / W2N (Qwen loop rounds 45 / 47 / 49): the MTP draft passes' decode forms, bit 1 the EXL3 chain, bit 2 the bi_dec reads (the plugins), bit 4 mtp_enter's split-K form, bit 8 the w2a8 draft head at sk 4 / nt 0, bit 16 with 8: at sk 4 / nt 1 (libr4d) */
          : 1;   /* exl3_drz 4..7: DRZ's reading values (exl3r4d accepts 0, 1, 4..7; F43); rg_tail 0..4095: rows + 256 x lever
                     RGU's form (libr4d refuses a row field above 128 and KU code 3, Qwen loop round 36) */
@@ -1043,7 +1044,7 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                         "stage_full_pick, mhc_fuse, ix_lds, ix_ni, ds41_arcoded, sched_row_cap, ds41_mix_wv, ds41_gq, ds41_e2, "
                         "sched_cb_hold_ms, sched_cb_hold_k, exl3_x3d, ar_xpush, gg_gemv_m16, place_swap_lent, heat_min_gain_x100, "
                         "heat_hyst_x100, ds41_rfuse, ds41_mix_fin, route_copy_ov, ds41_wmk, ds41_moe1, sched_tail_grid, draft_dcap, draft_dcap_n, exl3_dng, ds41_f32dec, exl3_xr, sched_tail_inner, stage_lone, draft_cost_age, draft_short_blk, ds41_prefetch, ds41_attn_dec, ds41_sphc, ds41_sphc_attn, ds41_sphc_seg, pp_bg_room, pp_bg_join_ms, ds41_twin, ds41_tsk, draft_head_cut, pp_fol_reserve, pp_lead_seg, pp_seg_set, exl3_x3d_pf, pp_tband, pp_merge, pp_merge_ms, pp_rband, sched_srf, aql_hdp, epoch_bump) and the Qwen line's ("
-                        "no_route, gather_inv, hc_fusedown, hc_normwave, hc_writevec, hc_readv, ar_lanethreads, hc_upmix, ar_laneblocks, exl3_pfprep, exl3_mapshare, exl3_gd, moe_pair, exl3_dz, exl3_bi, exl3_dual, hc_bi, bi_seg, att_bi, arw_rows, hc_spprobe, hc_sp, mtp_flat, ar_sdma, bi_wide, sp_serial, hc_pinpf2, resume_cold, preempt_keep, kvs_bi, kvs_vic, qsa_split, sp_ple, ar_fence, sp_route, rg_tail, gnq8, draft_dmask, aql_chi, exl3_drz, draft_uni, ar_lanethreads_s, ar_laneblocks_s, f8_pp, hc_x_lb, hc_b3x_e, hc_b3x_p, hc_b3x_d, gdn_epd, hc_rf, mtp_dec, kvs_flat, kvs_fix, sched_bi_srpt, sched_ahead_all, sched_bi_ride, role_split, sched_bi_kpiece, draft_vba, vba_forms)";
+                        "no_route, gather_inv, hc_fusedown, hc_normwave, hc_writevec, hc_readv, ar_lanethreads, hc_upmix, ar_laneblocks, exl3_pfprep, exl3_mapshare, exl3_gd, moe_pair, exl3_dz, exl3_bi, exl3_dual, hc_bi, bi_seg, att_bi, arw_rows, hc_spprobe, hc_sp, mtp_flat, ar_sdma, bi_wide, sp_serial, hc_pinpf2, resume_cold, preempt_keep, kvs_bi, kvs_vic, qsa_split, sp_ple, ar_fence, sp_route, rg_tail, gnq8, draft_dmask, aql_chi, exl3_drz, draft_uni, ar_lanethreads_s, ar_laneblocks_s, f8_pp, hc_x_lb, hc_b3x_e, hc_b3x_p, hc_b3x_d, gdn_epd, hc_rf, mtp_dec, kvs_flat, kvs_fix, sched_bi_srpt, sched_ahead_all, sched_bi_ride, role_split, sched_bi_kpiece, draft_vba, vba_forms, chain_rows)";
         return false;
     }
     State& s = st();
