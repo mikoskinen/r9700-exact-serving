@@ -13432,6 +13432,7 @@ TEST(p81_merge_beside_todays_lane_levers_serves_one_process_tokens) {
     }
     struct Arm { const char* name; const char* cut; int merge; bool post; const char* wst; bool kvc = true; };
     long long merges_all = 0, moved_all = 0;
+    long long mlb2_merges = -1;   /* lever MLB: N 2's merges, below N 8's in the same run */
     for (const Arm a : { Arm{ "m1 wst 258", "1,3", 1, false, "258" }, Arm{ "m1 wsl 770", "1,3", 1, false, "770" },
                          Arm{ "m1 POST, wst 258", "0,2", 1, true, "258" }, Arm{ "control (no merge), wst 258", "1,3", 0, false, "258" }, Arm{ "m1 wst 258, no KV check", "1,3", 1, false, "258", false },
                          Arm{ "control, no KV check", "1,3", 0, false, "258", false },
@@ -13526,13 +13527,15 @@ TEST(p81_merge_beside_todays_lane_levers_serves_one_process_tokens) {
             CHECK_EQ(pm, a.merge);
             CHECK_EQ(mlb_n, a.merge >> 7);
             CHECK(llog.find("lever MLB (fn4 pp_merge + 128 x N, tp8 loop P81)") != std::string::npos || a.post);
-            if ((a.merge >> 7) < 4) {   /* never under the bound: four decoders */
-                CHECK(merges <= 0);
+            if ((a.merge >> 7) < 4) {   /* over the bound while the four decoders run: refused rounds; a merge only at the load's edges */
                 CHECK(mlb_over > 0);
+                mlb2_merges = std::max(0LL, merges);
                 continue;
             }
             CHECK(merges > 0);
             CHECK(moved_in > 0);
+            CHECK_EQ(mlb_over, 0LL);   /* the load (<= 8) never over N 8 */
+            if (!a.post && mlb2_merges >= 0) CHECK(merges > mlb2_merges);
             continue;
         }
         if (a.merge) {
