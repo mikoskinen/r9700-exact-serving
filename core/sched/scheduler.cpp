@@ -1203,7 +1203,11 @@ void Scheduler::trim_prefix_cache() {
     }
     if (short_by > 0) {
         pc_->note_evict_site(7);   /* tp8 loop P82: the free reserve's trim */
-        (void)pc_->trim(short_by);
+        const uint64_t t0 = hn_ns();
+        const int64_t got = pc_->trim(short_by);
+        adm_.trim_ms += (double)(hn_ns() - t0) / 1e6;
+        ++adm_.trim_n;
+        if (got > 0) adm_.trim_got += got;
         pc_->note_evict_site(0);
     }
 }
@@ -3549,15 +3553,18 @@ int64_t Scheduler::pc_evict(int site, int64_t n) {
     pc_->note_evict_site(site + 1);   /* tp8 loop P82: the accounting's ghosts name the site (off: nothing recorded) */
     struct SiteOff { IPrefixCache* p; ~SiteOff() { p->note_evict_site(0); } } site_off{ pc_ };
     if (!hn_on_) {   /* tp8 loop D88: the run's counts (admit_counts) whatever the note */
+        const uint64_t t0 = hn_ns();   /* tp8 loop P82: + the ms (admit_counts) */
         const int64_t got = pc_->evict(n);
         ++adm_.ev_n[site];
         if (got > 0) adm_.ev_got[site] += got;
+        adm_.ev_ms[site] += (double)(hn_ns() - t0) / 1e6;
         return got;
     }
     const uint64_t t0 = hn_ns();
     const int64_t got = pc_->evict(n);
     ++adm_.ev_n[site];
     if (got > 0) adm_.ev_got[site] += got;
+    adm_.ev_ms[site] += (double)(hn_ns() - t0) / 1e6;   /* tp8 loop P82 */
     ++hn_.ev_n[site];
     hn_.ev_ms[site] += (double)(hn_ns() - t0) / 1e6;
     if (got > 0) hn_.ev_got[site] += got;

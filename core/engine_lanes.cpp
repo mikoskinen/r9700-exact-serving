@@ -1052,11 +1052,24 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
     {   /* tp8 loop P82 (RADIANCE_PC_MISS=1; lever PCK, fn4 pc_keep): what the prefix cache lost to evictions, by cause, and its
          * snapshot store -- so ONE run says whether a long session's next turn missed for the store, the free reserve or the room */
         const std::string pm = pc_iface_ ? pc_iface_->pmr_summary() : std::string();
+        /* the scheduler side, summed over the lanes: the publish trims and every evict call by site (calls / entries / ms) */
+        Scheduler::AdmitCounts t;
+        for (int l = 0; l < lanes_.n(); ++l)
+            if (const Scheduler* ls = lanes_.lane(l)) {
+                const Scheduler::AdmitCounts c = ls->admit_counts();
+                t.trim_n += c.trim_n; t.trim_got += c.trim_got; t.trim_ms += c.trim_ms;
+                for (int k = 0; k < Scheduler::kEvSites; ++k) { t.ev_n[k] += c.ev_n[k]; t.ev_got[k] += c.ev_got[k]; t.ev_ms[k] += c.ev_ms[k]; }
+            }
+        static const char* const site[Scheduler::kEvSites] = { "prewait", "gate", "ensure", "overdue", "grow", "noa" };
+        std::string ev = fmt("publish trims %lld / %lld / %.0f ms", (long long)t.trim_n, (long long)t.trim_got, t.trim_ms);
+        for (int k = 0; k < Scheduler::kEvSites; ++k)
+            if (t.ev_n[k] > 0) ev += fmt(", %s %lld / %lld / %.0f ms", site[k], (long long)t.ev_n[k], (long long)t.ev_got[k], t.ev_ms[k]);
         if (!pm.empty() || fn4::pc_keep() != 0)
-            RAD_INFO("two-node pipeline: prefix cache (tp8 loop P82; fn4 pc_keep %d now = retention %s, free reserve %s): %s",
+            RAD_INFO("two-node pipeline: prefix cache (tp8 loop P82; fn4 pc_keep %d now = retention %s, free reserve %s): %s; evictions "
+                     "calls / entries / ms: %s",
                      fn4::pc_keep(), (const char* const[]){ "the start's", "geometric-backoff", "tip-only", "keep-all" }[fn4::pc_keep() % 4],
                      (const char* const[]){ "a quarter", "an eighth", "a sixteenth", "a thirty-second", "none" }[std::min(fn4::pc_keep() / 4, 4)],
-                     pm.empty() ? "the accounting is off (RADIANCE_PC_MISS=1 turns it on)" : pm.c_str());
+                     pm.empty() ? "the accounting is off (RADIANCE_PC_MISS=1 turns it on)" : pm.c_str(), ev.c_str());
     }
     {   /* tp8 loop D89 (lever DLH, fn4 draft_dcap_n + 200): each decode lane's head depth under draft_dcap_n's rows -- the cycles,
          * those whose head depth in force cut the window under the deepest stop (D7's choice, not a sequence's stop), those the

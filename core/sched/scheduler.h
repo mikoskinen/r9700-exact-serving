@@ -916,6 +916,10 @@ public:
         int64_t asked = 0, restores = 0, agr[3] = {};
         int64_t ev_n[kEvSites] = {}, ev_got[kEvSites] = {};
         double  restore_ms = 0;
+        /* tp8 loop P82: the ms every evict call took by site, and the publish trims (calls, entries, ms) */
+        double  ev_ms[kEvSites] = {};
+        int64_t trim_n = 0, trim_got = 0;
+        double  trim_ms = 0;
     };
     AdmitCounts admit_counts() const {
         AdmitCounts c = adm_;
