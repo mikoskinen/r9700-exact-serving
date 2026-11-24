@@ -1883,15 +1883,14 @@ int Ctx::run_pass(const RadBatch* b) {
     PassTape nt;
     if (!record_pass(b, key, &nt)) return RAD_OK;
     nt.used = ++tape_clock_;
-    if (tapes_.size() < tape_cap_) {
-        tapes_.push_back(std::move(nt));
-    } else {
-        PassTape* lru = &tapes_[0];
-        for (PassTape& x : tapes_) if (x.used < lru->used) lru = &x;
-        tape_drop(*lru);
-        *lru = std::move(nt);
-    }
+    /* tp8 loop D101: the cap read here, at every recording (fn4 tape_cap once set, else the start's, x the lanes) */
+    (void)tape_lru_put(tapes_, std::move(nt), tape_cap(), [this](PassTape& x) { tape_drop(x); });
     return RAD_OK;
+}
+
+size_t Ctx::tape_cap() const {   /* tp8 loop D99 / D101 */
+    const int v = fn4::tape_cap();
+    return (v >= 8 && v <= 1024 ? (size_t)v : tape_base_) * tape_lanes_;
 }
 
 int Ctx::run_step(const RadBatch* b) {

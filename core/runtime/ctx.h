@@ -630,10 +630,39 @@ private:
         const long v = e && *e ? std::atol(e) : 0;
         return v >= 8 && v <= 1024 ? (size_t)v : kTapes;
     }
-    size_t                   tape_cap_   = tape_base();
+    size_t                   tape_base_  = tape_base();   /* the start's cap a lane, read when the Ctx is made (D99) */
+    size_t                   tape_lanes_ = 1;
 public:
-    void set_tape_lanes(int lanes) { tape_cap_ = tape_base() * (size_t)(lanes > 1 ? lanes : 1); }
-    size_t tape_cap() const { return tape_cap_; }   /* tp8 loop D99 */
+    void set_tape_lanes(int lanes) { tape_lanes_ = (size_t)(lanes > 1 ? lanes : 1); }
+    /* tp8 loop D99 / D101: the cap in force = (fn4 tape_cap N a lane once set to 8 .. 1024, else the start's) x the lanes. Read at
+     * every recording, so a POSTed tape_cap takes effect at this rank's next recording. */
+    size_t tape_cap() const;
+    /* tp8 loop D101: the tape LRU's insert under `cap` (>= 1) -- while it holds more than cap (a lower fn4 tape_cap), the least
+     * recently used entry is dropped first (drop(entry), then erased); then nt is appended below cap, else it replaces the least
+     * recently used (the first of equal `used`, as before D101). Returns how many entries were dropped. A template so the host
+     * tests run it on plain entries (the host backend records no tape). */
+    template <class T, class Drop>
+    static size_t tape_lru_put(std::vector<T>& v, T&& nt, size_t cap, Drop&& drop) {
+        size_t dropped = 0;
+        if (cap < 1) cap = 1;
+        while (v.size() > cap) {
+            auto lru = v.begin();
+            for (auto it = v.begin(); it != v.end(); ++it) if (it->used < lru->used) lru = it;
+            drop(*lru);
+            v.erase(lru);
+            ++dropped;
+        }
+        if (v.size() < cap) {
+            v.push_back(std::move(nt));
+        } else {
+            T* lru = &v[0];
+            for (T& x : v) if (x.used < lru->used) lru = &x;
+            drop(*lru);
+            *lru = std::move(nt);
+            ++dropped;
+        }
+        return dropped;
+    }
 private:
     static constexpr int64_t kAuditPlays = 1024;
 

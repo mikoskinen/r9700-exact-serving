@@ -1909,9 +1909,10 @@ int Engine::pp_node_idle_open(std::unique_ptr<PpNodeIdle>* own) {
             RAD_INFO("two-node pipeline, %s node tapes (tp8 loop D99): rank 0's passes over %s: %lld played, %lld recorded (a decode "
                      "key's first sight or a pass the tape LRU pushed out: issued live and recorded again; %.2f %% of the keyed), %lld "
                      "audited, %lld issued live at a non-decode key's first sight, %lld unkeyed, %lld refused; tape cap %zu (RADIANCE_TAPE_CAP "
-                     "%s x the lanes)", node, what, (long long)pl, (long long)rc, keyed > 0 ? rc * 100.0 / (double)keyed : 0.0,
+                     "%s x the lanes); fn4 tape_cap %d (tp8 loop D101: N a lane once set, 0 = the start's)", node, what, (long long)pl,
+                     (long long)rc, keyed > 0 ? rc * 100.0 / (double)keyed : 0.0,
                      (long long)au, (long long)fi, (long long)un, (long long)rf, c->tape_cap(),
-                     std::getenv("RADIANCE_TAPE_CAP") ? std::getenv("RADIANCE_TAPE_CAP") : "unset = 24");
+                     std::getenv("RADIANCE_TAPE_CAP") ? std::getenv("RADIANCE_TAPE_CAP") : "unset = 24", fn4::tape_cap());
             if (!run) *last = n;
         };
     }

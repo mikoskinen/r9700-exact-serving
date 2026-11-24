@@ -789,7 +789,14 @@
  *                   prompt's chunk and a FIFO queue; the Qwen line's SRB took TTFT p50 9.18 -> 1.31 s in process. Only WHEN a chunk
  *                   runs changes: each chunk is bi_chunk_plan's from its own request's state (rule A). 0 = today. Unset: the
  *                   start's RADIANCE_SCHED_BI_SRPT (0 .. 600000).
- *   pp_wait_steal   scheduler, the two-node LEADER (tp8 loop P65, lever WST; 121 here, after pp_long_bg): D = 1 .. 8 -- a decode
+ *   tape_cap        core, BOTH nodes (tp8 loop D101, lever TCAP in process; 126 here, after sched_bi_srpt): N = 8 .. 1024 recorded
+ *                   passes a lane (x the node's lanes) in each rank's tape LRU instead of the start's (RADIANCE_TAPE_CAP, D99, or
+ *                   kTapes 24); 0 = the start's. Read at every recording: a lower cap drops the least recently used tapes first,
+ *                   a higher one keeps more. A play writes the recorded dispatches, so the cap moves no byte (rule A); the change
+ *                   bumps the epoch as every switch does (every pass records once more). Why (QUEUE D101): the env form needs a
+ *                   start of its own; the Qwen line's AgentX decode passes after a prefill piece were issued live (19 % of the
+ *                   wall, KEPT at 256), the pair's BEST re-records 7.9-10.7 % of the leader's keyed passes at c16 / c32.
+ *   pp_wait_steal  scheduler, the two-node LEADER (tp8 loop P65, lever WST; 121 here, after pp_long_bg): D = 1 .. 8 -- a decode
  *                   lane's plan first takes FRESH waiting requests (never planned, nothing looked up or held) from the other decode
  *                   lanes' queues while it has a free card for each and the two lanes' live counts (running + waiting) stay within D
  *                   of each other after the move; it admits them in this plan (M8 then lends a newcomer whole to a BG lane as before)
@@ -1116,7 +1123,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kRouteCopyOv, kDs41Wmk, kDs41Moe1, kSchedTailGrid, kDraftDcap, kDraftDcapN, kExl3Dng, kDs41F32Dec,
               kExl3Xr, kSchedTailInner, kStageLone, kDraftCostAge, kDraftShortBlk, kDs41Prefetch, kDs41AttnDec, kDs41Sphc,
               kDs41SphcAttn, kDs41SphcSeg, kPpBgRoom, kPpBgJoinMs, kDs41Twin, kDs41Tsk, kDraftHeadCut,
-              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kPpWaitSteal, kPpBgRestore, kPpSnapHead, kPcKeep, kSchedBiSrpt, kSwitches };
+              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kPpWaitSteal, kPpBgRestore, kPpSnapHead, kPcKeep, kSchedBiSrpt, kTapeCap, kSwitches };
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
  * runs (note_sched). */
 bool sched_switch(int i);
@@ -1334,6 +1341,9 @@ int  pc_keep();
 /* tp8 loop P87 (sched_bi_srpt, lever SRB on the pair): the switch once set, else RADIANCE_SCHED_BI_SRPT at start (0 = today); 1 the
  * fewest rows left first, N >= 2 + an N-ms age bound. Read at every plan of a scheduler that plans prompts. */
 int  sched_bi_srpt();
+/* tp8 loop D101 (tape_cap, lever TCAP in process): the switch once set, else 0; 0 = the start's cap (Ctx::tape_base:
+ * RADIANCE_TAPE_CAP 8 .. 1024 or kTapes, read when a Ctx is made), N = N recorded passes a lane. Read at every recording. */
+int  tape_cap();
 /* Lever TI: the plugin's source of a CONV group's window at a row inside a step (rad_ckpt_conv_src): for rank `rank`, the
  * device address of the step's mapped token ids (one i32 a row, in the batch's row order) and the window's ids `ctx`
  * (conv_width - 1). 1 when a plugin serves it, else 0. */
