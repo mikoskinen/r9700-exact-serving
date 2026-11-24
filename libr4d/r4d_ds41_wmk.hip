@@ -719,6 +719,17 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) { R4D_IKA_ENTRY
     constexpr int NX = KP * NM;                  /* 16-byte chunks a thread stages a slab */
     constexpr int XE = BM * kWmXP;
     constexpr int XGE = W::XG > 0 ? kWmS / W::XG * BM : 0;
+    /* Lever HSS (DRAFTER track 24.11.2026 round 195; AB bit 1024): HALF-SLAB staging. The one staging buffer is read as two halves,
+     * K 0..63 (steps J 0..3) and K 64..127 (J 4..7) of the slab, each with its group sums. A block barrier after step 3 (every wave
+     * done with half 0 of slab t) lets half 0 of slab t + 1 be stored at once and its loads for slab t + 2 issued, while the waves go
+     * on to half 1 of slab t; after step 7 the same for half 1. Half 0 of slab t + 1 was stored before that second barrier, so slab
+     * t + 1 starts without another: ONE barrier a half instead of barrier / store / barrier a slab, the stores behind the math.
+     * Chunks are re-mapped so a thread's chunks split evenly over the halves (flat chunk f = 256 i + tid: half f / (128 NX), row
+     * (f mod 128 NX) / 8, values 64 half + 8 (f mod 8)); for odd NX one chunk splits by waves 0-3 / 4-7 (wave-uniform). The same
+     * values in the same LDS places, the same reads, WMMAs and fmas in the same order: every output's bytes are the stock form's
+     * (rule A). PRO 0 only (the folds keep the stock staging); not with the AB ablations 1 / 2 / 4. */
+    constexpr bool HS = (AB & 1024) != 0;
+    static_assert(!HS || (PRO == 0 && (AB & 7) == 0), "gg_wk3_kernel: HSS is PRO 0 without the staging ablations");
     extern __shared__ __attribute__((aligned(16))) uint8_t gg_smem[];
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int kp = __builtin_amdgcn_readfirstlane(wave / NS), ns = __builtin_amdgcn_readfirstlane(wave % NS);
@@ -745,13 +756,24 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) { R4D_IKA_ENTRY
     /* chunk i = run (i / NM) at its slab, tile row (i % NM) * 16 + (tid >> 4), values 8 (tid & 15); a row past M stages the last */
     const uint16_t* xsrc[NX];
     int xdo[NX], xgo[NX];
+    int xhf[HS && NX % 2 != 0 ? NX : 1];   /* HSS, odd NX: chunk i's half (wave-uniform) */
 #pragma unroll
     for (int i = 0; i < NX; ++i) {
-        const int run = i / NM, row = (i % NM) * 16 + (tid >> 4), kc = (tid & 15) * 8;
+        int run = i / NM, row = (i % NM) * 16 + (tid >> 4), kc = (tid & 15) * 8;
+        if constexpr (HS) {   /* lever HSS: flat chunk f = 256 i + tid; half f / (128 NX), row (f mod 128 NX) / 8, values 64 half + 8 (f mod 8) */
+            const int f = 256 * i + tid, hf = f / (128 * NX), g = f - hf * (128 * NX), R = g >> 3;
+            run = R / BMr; row = R - run * BMr; kc = 64 * hf + (g & 7) * 8;
+            if constexpr (NX % 2 != 0) xhf[i] = hf;
+        }
         xsrc[i] = A.x[mi] + (long long)min(r0 + row, r1 - 1) * A.x_ld[mi] + kc + (long long)run * SW * kWmS;
         xdo[i] = (run * BMr + row) * kWmXP + kc;
-        xgo[i] = ((tid & 15) * 8 / (W::XG > 0 ? W::XG : 1)) * BM + run * BMr + row;
+        xgo[i] = (kc / (W::XG > 0 ? W::XG : 1)) * BM + run * BMr + row;
     }
+    /* lever HSS: chunk i stages into half hf (even NX: i < NX / 2 is half 0, at compile time) */
+    auto inhalf = [&](int i, int hf) -> bool {
+        if constexpr (NX % 2 == 0) return (i < NX / 2 ? 0 : 1) == hf;
+        else return xhf[HS && NX % 2 != 0 ? i : 0] == hf;
+    };
     r4d_u32x4 xr[NX];
     /* PRO 1: the norm scale of each live row (gg_wk_kernel's prologue over up to 16 NM rows); the gain's octets a run */
     __shared__ float s_ws[PRO == 1 ? 16 * NM : 1][8], s_sc[PRO == 1 ? 16 * NM : 1];
@@ -822,6 +844,29 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) { R4D_IKA_ENTRY
                     }
                 }
             }
+            *(r4d_u32x4*)(void*)(Xs + xdo[i]) = xr[i];
+            if constexpr (W::XG > 0) {
+                float sm = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) sm += bf16w_lo(xr[i][k]) + bf16w_hi(xr[i][k]);
+                sm += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(sm), 0xB1, 0xF, 0xF, false));
+                if constexpr (W::XG == 32)
+                    sm += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(sm), 0x4E, 0xF, 0xF, false));
+                Xg[xgo[i]] = W::XGK * sm;
+            }
+        }
+    };
+    /* lever HSS: one half's chunks -- loads of slab t / stores (+ the group sums: a group's 16 / 32 values sit in lanes f ^ 1 / f ^ 2
+     * of one row, as in the stock map) */
+    auto xload_h = [&](int hf, int t) {
+#pragma unroll
+        for (int i = 0; i < NX; ++i)
+            if (inhalf(i, hf)) xr[i] = *(gg_gu128)(const void*)(xsrc[i] + t * kWmS);
+    };
+    auto xstore_h = [&](int hf) {
+#pragma unroll
+        for (int i = 0; i < NX; ++i) {
+            if (!inhalf(i, hf)) continue;
             *(r4d_u32x4*)(void*)(Xs + xdo[i]) = xr[i];
             if constexpr (W::XG > 0) {
                 float sm = 0.0f;
@@ -1058,10 +1103,20 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) { R4D_IKA_ENTRY
                 for (int nt = 0; nt < NT; ++nt) W::template reload<J>(wr[nt], sn, h, rR[nt]);
             }
             __builtin_amdgcn_sched_barrier(0);
+            if constexpr (HS && J == 3) {   /* lever HSS: every wave done with half 0 of slab t -> half 0 of slab t + 1 in, slab t + 2's half-0 loads */
+                lds_barrier();
+                if (t + 1 < SW) xstore_h(0);
+                if (t + 2 < SW) xload_h(0, t + 2);
+                __builtin_amdgcn_sched_barrier(0);
+            }
         });
         }   /* AB 4 */
         /* the one buffer: every wave done reading slab t, then slab t + 1 in, then slab t + 2's loads */
-        if constexpr ((AB & 2) == 0) {
+        if constexpr (HS) {   /* lever HSS: the same for half 1; half 0 of slab t + 1 is in since before this barrier */
+            lds_barrier();
+            if (t + 1 < SW) xstore_h(1);
+            if (t + 2 < SW) xload_h(1, t + 2);
+        } else if constexpr ((AB & 2) == 0) {
             lds_barrier();
             xstore();
             lds_barrier();
@@ -1353,11 +1408,44 @@ int gg_launch_wk_t(RadStream s, int code, int kp, bool f32out, int pro, const Gg
 
 }  // namespace
 
+/* Lever HSS (DRAFTER track 24.11.2026 round 195): G2's half-slab staging (gg_wk3_kernel AB bit 1024) on the tile-interleaved weights
+ * (the served IL-B forms), no fold, at the G2 geometries the engine's ds41_wmk 19 serves at 17..48 rows: KP 4 / 1 at NM 3 / 2, NT 1,
+ * DP 1 (+ KP 1 NM 2 DP 2: q_b), and the q6_K head's f32 KP 1 (NM 3 NT 2 / NM 2 NT 1); any other geometry takes the stock IL instance.
+ * On by fn4 ds41_wmk + 100 (e.g. 119 = mode 19's codes + HSS; the value reads back as given), or at load by RADIANCE_DS41_HSS=1 /
+ * R4D_WK3_HSS=1 (bench) while no switch value has been set. The same bytes as the stock staging (rule A). */
+std::atomic<int> g_wk3_hss{-1};
+int r4d_gg_wk3_hss_get() {
+    int v = g_wk3_hss.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("RADIANCE_DS41_HSS");
+        if (!e) e = std::getenv("R4D_WK3_HSS");
+        int unread = -1;
+        const int want = e && e[0] == '1' && !e[1] ? 1 : 0;
+        if (g_wk3_hss.compare_exchange_strong(unread, want) && want)
+            std::fprintf(stderr, "radiance: libr4d: lever HSS (G2 half-slab staging on the tile-interleaved weights) on from load\n");
+        v = g_wk3_hss.load(std::memory_order_relaxed);
+    }
+    return v;
+}
+void r4d_gg_wk3_hss_set(int on) { g_wk3_hss.store(on ? 1 : 0, std::memory_order_relaxed); }
+
 /* G2's launch (code bit 21, M 17..48, no fold): NM = ceil(M / 16) row tiles in one block row, KP = P / 2 (a run owns <= 2 parts),
  * NT = 2 column tiles a wave at NM 2 where the partials fit 64 KiB (they reuse the staging), else 1 (NM 3; bit 22: always 1). */
 template <int T>
 static int gg_launch_wk3_t(RadStream s, int kp, int nmt, int nt, bool f32out, int pro, bool dp2, const GgWkArgs& A, dim3 grid,
-                           unsigned lds, int abo = -1, bool il = false) {   /* abo 0 (round 42 bench): the stock kernel whatever R4D_WK3_AB says */
+                           unsigned lds, int abo = -1, bool il = false, bool hs = false) {   /* abo 0 (round 42 bench): the stock kernel whatever R4D_WK3_AB says */
+    /* lever HSS (round 195): the half-slab instances of the IL-B forms (hs: il, no fold, the switch on) */
+    if (hs && il && !pro) {
+#define GG_WK3_HSI(KPV, NMV, NTV, DPV)                                                                                   \
+        if (kp == KPV && nmt == NMV && nt == NTV && (DPV == 2) == dp2 && !f32out)                                         \
+            return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, 0, DPV, 1408>), grid, dim3(256), lds, A);
+        GG_WK3_HSI(4, 3, 1, 1) GG_WK3_HSI(4, 2, 1, 1) GG_WK3_HSI(1, 3, 1, 1) GG_WK3_HSI(1, 2, 1, 1) GG_WK3_HSI(1, 2, 1, 2)
+#undef GG_WK3_HSI
+        if constexpr (T == GG_Q6_K) {
+            if (f32out && kp == 1 && nmt == 3 && nt == 2 && !dp2) return R4D_EMIT(s, (gg_wk3_kernel<T, 1, 3, 2, float, 0, 1, 1408>), grid, dim3(256), lds, A);
+            if (f32out && kp == 1 && nmt == 2 && nt == 1 && !dp2) return R4D_EMIT(s, (gg_wk3_kernel<T, 1, 2, 1, float, 0, 1, 1408>), grid, dim3(256), lds, A);
+        }
+    }
     /* levers Q6IL / Q8IL / Q5IL: as gg_launch_wk_t's il */
     if constexpr (T == GG_Q8_0) {   /* lever Q8IL (round 44): the stock q8_0 G2 sets on Wq8Il, bf16 only (the folds: PRO 2 at DP 1, the stock rule) */
         if (il) {
@@ -1638,10 +1726,11 @@ static int gg_wk3_run(RadStream s, int code, int ty, bool f32out, int nm, const 
         const unsigned long long z[5] = { ~0ull, 0ull, 0ull, 0ull, 0ull };
         (void)hipMemcpyToSymbol(HIP_SYMBOL(g_wk3_tl), z, sizeof z);
     }
+    const bool hs = il && !pro && r4d_gg_wk3_hss_get() > 0;   /* lever HSS (round 195) */
     switch (ty) {
-    case GG_Q8_0: rc = gg_launch_wk3_t<GG_Q8_0>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0); break;
-    case GG_Q6_K: rc = gg_launch_wk3_t<GG_Q6_K>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0); break;
-    default: rc = gg_launch_wk3_t<GG_Q5_K>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0); break;
+    case GG_Q8_0: rc = gg_launch_wk3_t<GG_Q8_0>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0, hs); break;
+    case GG_Q6_K: rc = gg_launch_wk3_t<GG_Q6_K>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0, hs); break;
+    default: rc = gg_launch_wk3_t<GG_Q5_K>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0, hs); break;
     }
     static const int ilchk = [] { const char* e = std::getenv("R4D_WK3_ILCHK"); return e && e[0] == '1' ? 1 : 0; }();
     if (!il && ilchk && (tlab & 384) && ty == GG_Q6_K && (!fo || tlab == 384) && rc != R4D_WK_DECLINE) {   /* round 42: the IL launch's bytes vs the stock kernel on the stored layout */
@@ -1676,9 +1765,9 @@ static int gg_wk3_run(RadStream s, int code, int ty, bool f32out, int nm, const 
         (void)hipDeviceSynchronize();
         (void)hipMemcpyFromSymbol(r, HIP_SYMBOL(g_wk3_tl), sizeof r);
         if (r[3])
-            std::fprintf(stderr, "WK3TL ty %d N %lld K %lld M %lld kp %d nmt %d nt %d dp %d ab %d blocks %llu span %.2f mean_block %.2f last_entry %.2f\n",
+            std::fprintf(stderr, "WK3TL ty %d N %lld K %lld M %lld kp %d nmt %d nt %d dp %d ab %d blocks %llu span %.2f mean_block %.2f last_entry %.2f hs %d\n",
                          ty, (long long)(nm == 2 ? Nv[0] + Nv[1] : Nv[0]), K, M, kp, nmt, nt, dp2 ? 2 : 1, tlab, r[3],
-                         (double)(r[1] - r[0]) / 100.0, (double)r[2] / (double)r[3] / 100.0, (double)(r[4] - r[0]) / 100.0);
+                         (double)(r[1] - r[0]) / 100.0, (double)r[2] / (double)r[3] / 100.0, (double)(r[4] - r[0]) / 100.0, hs ? 1 : 0);
     }
     return rc;
 }

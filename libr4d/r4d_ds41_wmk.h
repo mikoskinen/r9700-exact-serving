@@ -46,4 +46,9 @@ int r4d_gg_wk_run_il(RadStream s, int code, int ty, bool f32out, int nm, const u
 int r4d_gg_wkpf_run_il(RadStream s, int ty, bool f32out, const uint16_t* x, long long x_ld, int x_al, const uint8_t* w, void* y,
                        long long y_ld, long long M, long long N, long long K);
 
+/* Lever HSS (DRAFTER track 24.11.2026 round 195): G2's half-slab staging on the tile-interleaved weights (r4d_ds41_wmk.hip); set by
+ * fn4 ds41_wmk + 100 (r4d_ds41_ggml.hip), else RADIANCE_DS41_HSS=1 / R4D_WK3_HSS=1 at load. The same bytes (rule A). */
+int r4d_gg_wk3_hss_get();
+void r4d_gg_wk3_hss_set(int on);
+
 #endif  /* R4D_DS41_WMK_H */
