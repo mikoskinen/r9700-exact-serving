@@ -995,6 +995,20 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return pc_ ? pc_->egn_summary() : std::string();
     }
+    /* tp8 loop D110 (reads only): the prefix cache's host time on this lane's scheduler by call site -- a publish (a running
+     * prompt's chunk (D55b), its prompt done (D55), a close, a preemption) and a lookup (the admission's adopting one, the
+     * preempted wait's, the room gate's estimate, SRB's probe); each runs on the engine's step thread, which issues every lane's
+     * passes on a pipeline leader -- and insert_inc's whole publishes by cause (IPrefixCache::inc_summary) */
+    enum { kPchPubChunk = 0, kPchPubPrompt, kPchPubClose, kPchPubPreempt, kPchLkAdopt, kPchLkWait, kPchLkRoom, kPchLkProbe, kPchN };
+    struct PcHostCounts {
+        int64_t n[kPchN] = {};
+        double  ms[kPchN] = {}, max_ms[kPchN] = {};
+    };
+    PcHostCounts pc_host_counts() const { return pch_; }
+    std::string pc_inc_note() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return pc_ ? pc_->inc_summary() : std::string();
+    }
     /* tp8 loop D102 (RADIANCE_PREFIX_UNREST): the prefix cache's F72 / UNR3 line, as pc_egn_note */
     std::string pc_unrest_note() const {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1715,7 +1729,15 @@ private:
     /* Both snapshots resolve the same way; the two wrappers exist because the row types differ. */
     const Request* live_req(int32_t slot, uint64_t id) const;
     bool preempt_back();                                      /* true: the victim published its prefix */
-    bool publish_prefix(SchedReq& s, bool chunk = false);   /* chunk: D55b's publish of a running prompt (tp8 loop P61) */
+    bool publish_prefix(SchedReq& s, bool chunk = false, int site = kPchPubClose);   /* chunk: D55b's publish of a running prompt (tp8 loop P61); site: D110's */
+    mutable PcHostCounts pch_;   /* tp8 loop D110 (the room estimate's lookup runs in a const test) */
+    void pch_add(int site, uint64_t t0_ns) const {
+        const double ms = (double)(hn_now_ns() - t0_ns) / 1e6;
+        ++pch_.n[site];
+        pch_.ms[site] += ms;
+        if (ms > pch_.max_ms[site]) pch_.max_ms[site] = ms;
+    }
+    static uint64_t hn_now_ns();
     /* tp8 loop D55 (RADIANCE_SCHED_PUB_PROMPT=1, pub_prompt_): a request whose last prompt chunk just committed publishes its
      * computed prompt then, not only at its close; once a request (SchedReq::pub_prompt). */
     void publish_prompt_done(SchedReq& s);

@@ -20847,3 +20847,78 @@ TEST(d109_room_refusals_are_counted_by_cause_and_change_no_decision) {
                 (long long)(wa.n[1][Scheduler::kWhyFull] + wa.n[1][Scheduler::kWhyRests]));
     }
 }
+
+/* tp8 loop D110 (reads only): the scheduler counts the prefix cache's host time by call site -- RADIANCE_SCHED_PUB_PROMPT=2's
+ * chunk publishes, the prompt-done publish, the close's, the admission's adopting lookup -- and the plan / tokens do not change
+ * (the counts are taken around the same calls). */
+TEST(d110_the_prefix_cache_host_time_is_counted_by_site) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/128);
+    setenv("RADIANCE_SCHED_PUB_PROMPT", "2", 1);
+    CHECK_OK(f.start());
+    unsetenv("RADIANCE_SCHED_PUB_PROMPT");
+    for (int round = 0; round < 2; ++round) {
+        (void)f.submit(400, 8, 0, /*ignore_eos=*/true);
+        for (int k = 0; k < 40; ++k) {
+            if (!f.sch.step()) break;
+            f.commit_plain();
+        }
+        while (f.sch.step() != nullptr) f.commit_plain();
+    }
+    const Scheduler::PcHostCounts c = f.sch.pc_host_counts();
+    fprintf(stderr, "    d110: chunk %lld, prompt done %lld, close %lld, preempt %lld; adopting lookups %lld, preempted wait %lld, room %lld, "
+            "probe %lld\n", (long long)c.n[Scheduler::kPchPubChunk], (long long)c.n[Scheduler::kPchPubPrompt],
+            (long long)c.n[Scheduler::kPchPubClose], (long long)c.n[Scheduler::kPchPubPreempt], (long long)c.n[Scheduler::kPchLkAdopt],
+            (long long)c.n[Scheduler::kPchLkWait], (long long)c.n[Scheduler::kPchLkRoom], (long long)c.n[Scheduler::kPchLkProbe]);
+    CHECK_EQ(c.n[Scheduler::kPchPubChunk], 2 * 3);    /* 400 tokens in 128-token chunks: 3 before the last, 2 requests */
+    CHECK_EQ(c.n[Scheduler::kPchPubPrompt], 2);
+    CHECK_EQ(c.n[Scheduler::kPchPubClose], 2);
+    CHECK_EQ(c.n[Scheduler::kPchPubPreempt], 0);
+    CHECK(c.n[Scheduler::kPchLkAdopt] >= 2);
+    for (int k = 0; k < Scheduler::kPchN; ++k) CHECK(c.ms[k] >= 0.0 && c.max_ms[k] <= c.ms[k] + 1e-9);
+}
+
+/* tp8 loop D110 (lever PCE): the room gate's GEV ask and the free reserve's trim count the cache's OWN entry -- with 64-token
+ * entries (4 blocks of 16 a cached group) GEV asks a quarter of the entries the 16-token cache needs, in one call, and the prompt
+ * is seated the same; unset (the fake reports no entry) = today's ask. */
+TEST(d110_pce_the_room_gate_asks_in_the_cache_s_own_entries) {
+    struct Env { ~Env() { unsetenv("RADIANCE_SCHED_ADMIT_GATE"); } } env;
+    struct Out { int64_t evict_calls = 0, evicted = 0; int b_state = -1; };
+    auto run = [&](int64_t entry_tok, Out* o) {
+        setenv("RADIANCE_SCHED_ADMIT_GATE", "4", 1);
+        Fixture f;
+        f.build(/*blocks=*/2000, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/32768);
+        f.prog.meta.n_ctx_train = 32768;
+        f.cfg.max_seqs = 8;
+        f.cfg.prefill_room_gate = true;
+        CHECK_OK(f.start());
+        const uint64_t a = f.submit(320, 200, 5);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        f.pc.entry_tok = entry_tok;
+        f.pc.seed(1900 * 16);
+        f.pc.held = 1900 * 16;
+        f.pc.evict_grant = 1 << 20;
+        f.pc.evict_frees = true;
+        const uint64_t b = f.submit(16000, 16);
+        const int64_t ev0 = f.pc.evict_calls;
+        for (int k = 0; k < 2; ++k) {
+            REQUIRE(f.sch.step() != nullptr);
+            f.commit_plain();
+        }
+        o->evict_calls = f.pc.evict_calls - ev0;
+        o->evicted = f.pc.evicted;
+        o->b_state = f.sch.find(b) ? (int)f.sch.find(b)->state : -1;
+        (void)a;
+    };
+    Out u, p64;
+    run(0, &u);
+    run(64, &p64);
+    fprintf(stderr, "    GEV at the ceiling: 16-token entries %lld call(s) / %lld entries evicted / state %d; 64-token entries %lld / %lld / %d\n",
+            (long long)u.evict_calls, (long long)u.evicted, u.b_state, (long long)p64.evict_calls, (long long)p64.evicted, p64.b_state);
+    CHECK_EQ(u.b_state, (int)ReqState::Running);
+    CHECK_EQ(p64.b_state, (int)ReqState::Running);
+    CHECK_EQ(u.evict_calls, 1);
+    CHECK_EQ(p64.evict_calls, 1);
+    CHECK(p64.evicted * 4 >= u.evicted && p64.evicted * 4 < u.evicted + 4);   /* the same blocks, a quarter of the entries */
+}

@@ -4738,6 +4738,14 @@ int Engine::configure_kv() {
              * batch the leader hands out are the follower's too */
             int64_t hkt_copy = 0;
             if (pp_link_ && pp_kv_tier_) {
+                /* tp8 loop D110 (lever PCE): the pair's tier sizes a slot by the entry on both nodes, and the follower runs no
+                 * prefix cache of its own (its entry is the groups' lcm): not with RADIANCE_PREFIX_ENTRY_TOKENS until a case exists */
+                if (ranks_[0]->prefix.block_size() != ranks_[0]->prefix.entry_lcm()) {
+                    RAD_ERR("two-node pipeline: the host KV tier (RADIANCE_KV_TIER_PAIR=1, tp8 loop P85) with "
+                            "RADIANCE_PREFIX_ENTRY_TOKENS=%lld (tp8 loop D110, lever PCE) is not supported: start without one of them",
+                            (long long)ranks_[0]->prefix.block_size());
+                    return RAD_E_UNSUPPORTED;
+                }
                 int64_t slots = slot_bytes > 0 ? tc.host_cap_bytes / slot_bytes : 0;
                 hkt_copy = TierExec::sizes(entry_bytes, cfg_.max_ctx > 0 ? cfg_.max_ctx : meta_.n_ctx_train,
                                            ranks_[0]->prefix.block_size()).max_copy;
@@ -4753,6 +4761,12 @@ int Engine::configure_kv() {
                         "node; the other node's tier would copy into slots this one does not hold. Lower --prefix-cache-mib on "
                         "both nodes or start without RADIANCE_KV_TIER_PAIR", humanb(tc.host_cap_bytes).c_str());
                 return RAD_E_NOMEM;
+            }
+            if (T.host_on() && ranks_[0]->prefix.block_size() != ranks_[0]->prefix.entry_lcm()) {
+                /* tp8 loop D110 (lever PCE): the tier's copy staging is budgeted above at the groups' lcm entry */
+                RAD_ERR("kv tiers: a host tier (--prefix-cache-mib) with RADIANCE_PREFIX_ENTRY_TOKENS=%lld (tp8 loop D110, lever PCE) is "
+                        "not supported: start without one of them", (long long)ranks_[0]->prefix.block_size());
+                return RAD_E_UNSUPPORTED;
             }
             T.set_model(meta_.name && meta_.name[0] ? meta_.name : "(unnamed)");
             if (T.host_on()) {

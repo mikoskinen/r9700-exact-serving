@@ -17763,3 +17763,79 @@ TEST(d109_room_refusals_by_cause_through_the_pair_keep_one_process_tokens) {
             fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 30).c_str());
     }
 }
+
+/* tp8 loop D110 (reads only): D109's bed (D93's pool ceiling through the pair in BEST's shape, 4 lanes BG 2, W(1,3), the KV-copy
+ * check, gate 4) with the chunk publishes on (RADIANCE_SCHED_PUB_PROMPT=2, PCI's RADIANCE_SCHED_PUB_INC=1): every request = one process's tokens, both nodes exit 0,
+ * no E line, KV-copy 0 differ, and the lanes note's 'prefix cache on the step thread (tp8 loop D110' line names the chunk publishes,
+ * the closes and the adopting lookups with their ms, and insert_inc's line. */
+TEST(d110_the_prefix_cache_host_time_through_the_pair_keeps_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
+                                             "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
+    const char* cut = "1,3";
+    std::vector<std::string> env = cat(cat(kSplitEnv, { "RADIANCE_SCHED_LANE_ROOM=1", "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" }), kBest);
+    const std::vector<std::string> ex = { "--max-num-seqs", "8", "--max-model-len", "4096", "--pp-lanes", "4" };
+    auto pool_at = [&](int mib) -> long long {
+        Serving pr;
+        if (!pr.start(cut, ex, cat(env, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) }))) return -1;
+        const long long p = pool_in(pr.lead.output());
+        kill(pr.lead.child.pid, SIGTERM);
+        pr.lead.finish(60);
+        pr.fol.finish(30);
+        return p;
+    };
+    int lo = 64, hi = 512;
+    long long plo = pool_at(lo), phi = pool_at(hi);
+    REQUIRE(plo < kD88Lo && phi >= kD88Lo);
+    while (hi - lo > 1) {
+        const int m = (lo + hi) / 2;
+        const long long p = pool_at(m);
+        if (p >= kD88Lo) { hi = m; phi = p; } else { lo = m; plo = p; }
+    }
+    REQUIRE(phi < kD88Hi);
+    const D88Set set = d88_set(phi);
+    D88Run ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", { "--max-num-seqs", "8", "--max-model-len", "4096" }));
+        ref = d88_run(one.port, set);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    Serving pp;
+    REQUIRE(pp.start(cut, ex, cat(env, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(hi), "RADIANCE_SCHED_ADMIT_GATE=4",
+                                         "RADIANCE_SCHED_PUB_PROMPT=2", "RADIANCE_SCHED_PUB_INC=1" })));
+    const D88Run got = d88_run(pp.port, set);
+    kill(pp.lead.child.pid, SIGTERM);
+    CHECK_EQ(pp.lead.finish(60), 0);
+    CHECK_EQ(pp.fol.finish(30), 0);
+    const std::string llog = pp.lead.output(), flog = pp.fol.output();
+    REQUIRE_EQ(got.tok.size(), ref.tok.size());
+    int differ = 0, failed = 0;
+    for (size_t i = 0; i < ref.tok.size(); ++i) {
+        if (got.status[i] != 200 || got.tok[i].empty()) { ++failed; continue; }
+        if (got.tok[i] != ref.tok[i]) ++differ;
+    }
+    long long checks = -1, kdiff = -1;
+    if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+        if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+            (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+    const size_t elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
+    std::string line;
+    if (const size_t at = llog.rfind("prefix cache on the step thread (tp8 loop D110"); at != std::string::npos)
+        line = llog.substr(at, llog.find('\n', at) - at);
+    fprintf(stderr, "    D110: pool %lld tokens; %d of %zu differ, %d failed; KV-copy checks %lld, %lld differ; %zu E lines\n      %s\n", phi,
+            differ, ref.tok.size(), failed, checks, kdiff, elines, line.substr(0, 900).c_str());
+    CHECK_EQ(differ, 0);
+    CHECK_EQ(failed, 0);
+    CHECK_EQ(elines, (size_t)0);
+    CHECK(checks > 0);
+    CHECK_EQ(kdiff, 0LL);
+    CHECK(!line.empty());
+    CHECK(line.find("a close ") != std::string::npos);
+    CHECK(line.find("a running prompt's chunk (D55b) ") != std::string::npos);
+    CHECK(line.find("the admission's adopting lookup ") != std::string::npos);
+    CHECK(line.find("insert_inc (lever PCI): ") != std::string::npos);
+    if (differ || failed || elines)
+        fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 30).c_str());
+}

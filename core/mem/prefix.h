@@ -248,6 +248,8 @@ public:
     /* Tokens one entry covers: the lcm of the cached groups' block sizes. Hits, publishes and
      * checkpoint keys are whole entries. */
     int64_t block_size() const { return block_size_; }
+    /* tp8 loop D110 (lever PCE): the groups' lcm, the entry RADIANCE_PREFIX_ENTRY_TOKENS replaced (= block_size() unset) */
+    int64_t entry_lcm() const { return pce_lcm_ > 0 ? pce_lcm_ : block_size_; }
     int64_t checkpoint_interval() const { return interval_; }
     const std::vector<int32_t>& cached_groups() const { return groups_; }
     /* Whether the host tier can hold this cache's entries. False when a cached group streams: its
@@ -361,6 +363,13 @@ public:
     /* tp8 loop P61: publishes taken incrementally / whole by insert_inc, and the states held (tests, the scheduler's line) */
     int64_t inc_taken() const { return inc_n_; }
     int64_t inc_whole() const { return inc_whole_n_; }
+    /* tp8 loop D110 (reads only): why insert_inc went whole, by the FIRST failing condition of its incremental test, and the
+     * states the 256 bound dropped -- the leader's chunk publishes cost O(prompt) each when they go whole (lq321b: a cold 645k
+     * prompt's 302 chunk publishes 18.9 s on the host, a host bench of the same 0.5 s incremental) */
+    enum { kIncNoState = 0, kIncGen, kIncShorter, kIncChain, kIncHost, kIncMarkSize, kIncMoved, kIncWhyN };
+    int64_t inc_why(int k) const { return k >= 0 && k < kIncWhyN ? inc_why_[k] : 0; }
+    int64_t inc_bound_clears() const { return inc_bound_clears_; }
+    std::string inc_summary() const;
     size_t  inc_states() const { return inc_.size(); }
     /* tp8 loop P61: every entry as text, sorted by key (key, blocks, tokens, in_lru, pinned, children) -- the host tests'
      * whole-state compare of insert and insert_inc */
@@ -794,6 +803,9 @@ private:
     std::unordered_map<uint64_t, IncPub> inc_;
     uint64_t gen_ = 1;
     int64_t  inc_n_ = 0, inc_whole_n_ = 0;
+    int64_t  inc_why_[kIncWhyN] = {};   /* tp8 loop D110 */
+    int64_t  pce_lcm_ = 0;              /* tp8 loop D110 (lever PCE) */
+    int64_t  inc_bound_clears_ = 0;     /* tp8 loop D110 */
     int insert_impl(uint64_t session, const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
                     const std::vector<std::vector<int32_t>>& blocks, int64_t n_tokens, const std::string& label, IncPub* st);
     /* Clean entries a sequence was still reading at drop_clean's last pass, and the pool's

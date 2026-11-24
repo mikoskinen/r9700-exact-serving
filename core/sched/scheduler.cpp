@@ -31,6 +31,7 @@ static uint64_t hn_ns() {
     return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+uint64_t Scheduler::hn_now_ns() { return hn_ns(); }   /* tp8 loop D110 */
 
 /* Reclaiming KV from the prefix cache for a request: at most kEvictRounds rounds of
  * kEvictBlocks blocks each. Bounded, because an unbounded loop on the scheduler thread stalls the
@@ -436,6 +437,15 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
      * must use the resolved interval, never the raw flag, so chunks split in one place. */
     if (geo) geo_ = *geo;
     else RAD_TRY(chunk_geometry_resolve(prog, cfg, &geo_));
+    /* tp8 loop D110 (lever PCE): an entry past the groups' lcm must divide the chunk quantum, where every snapshot lands, or a
+     * snapshot would sit off the entry grid and never hit (PrefixCache::reserve_checkpoint refuses it) */
+    if (pc_ && cfg.prefix_cache && pc_->entry_tokens() > 0 && pc_->entry_tokens() > pc_->entry_lcm() && geo_.quantum > 0 &&
+        geo_.quantum % pc_->entry_tokens() != 0) {
+        RAD_ERR("scheduler: RADIANCE_PREFIX_ENTRY_TOKENS=%lld does not divide the chunk quantum %lld, where every snapshot lands: "
+                "start without it, or with a divisor of %lld that is a multiple of %lld (tp8 loop D110, lever PCE)",
+                (long long)pc_->entry_tokens(), (long long)geo_.quantum, (long long)geo_.quantum, (long long)pc_->entry_lcm());
+        return RAD_E_INVAL;
+    }
     /* lever DST: the flag and the shared budget the switches start from (fn4 sched_interleave / sched_mixed_tok) */
     fn4::sched_register((int)cfg.prefill_interleave, geo_.shared_tok, cfg.prefill_span > 1, geo_.quantum, cfg.max_tok);
     il_now_ = cfg.prefill_interleave;
@@ -1227,6 +1237,7 @@ void Scheduler::trim_prefix_cache() {
         const int64_t bs = kvgeom_.g[(size_t)g].block_size;
         if (bs > 0) entry = entry > 0 ? std::lcm(entry, bs) : bs;
     }
+    if (pc_->entry_tokens() > 0) entry = pc_->entry_tokens();   /* tp8 loop D110 (lever PCE): the cache's own entry (= the lcm unset) */
     /* tp8 loop P82 (lever PCK, fn4 pc_keep / 4): the reserve as a share of the pool -- a quarter (0, today), an eighth, a
      * sixteenth, a thirty-second, or none (4: entries go only when an admission or a growth needs the room, pc_evict) */
     static const int kResDiv[5] = { 4, 8, 16, 32, 0 };
@@ -1267,7 +1278,7 @@ void Scheduler::publish_prompt_done(SchedReq& s) {
     const bool pci = (fn4::sched_pub_inc() & 1) != 0;
     const int inc_before = s.pci_inc;
     const auto t0 = std::chrono::steady_clock::now();
-    const bool published = publish_prefix(s, /*chunk=*/pci);
+    const bool published = publish_prefix(s, /*chunk=*/pci, kPchPubPrompt);
     const double last_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (s.pci_n >= 1)   /* the chunk publishes before this one (a prompt of 2+ chunks), whichever lane is its home */
         RAD_INFO("prefix cache: request %llu's prompt of %zu tokens: %d chunk publishes (tp8 loop D55b) took %.1f ms on the host, the "
@@ -1290,7 +1301,7 @@ void Scheduler::publish_chunk_done(SchedReq& s) {
     if (!cfg_.prefix_cache || !pc_) return;   /* tp8 loop P61: nothing to publish (publish_prefix would refuse), nothing counted */
     if ((int64_t)s.req->n_computed >= (int64_t)s.req->prompt.size()) return;   /* the last chunk: publish_prompt_done */
     const auto t0 = std::chrono::steady_clock::now();   /* tp8 loop P61: the publish's host time, lever PCI's own quantity */
-    (void)publish_prefix(s, /*chunk=*/true);
+    (void)publish_prefix(s, /*chunk=*/true, kPchPubChunk);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ++s.pci_n;
     s.pci_ms += ms;
@@ -1370,7 +1381,12 @@ bool Scheduler::pub_holds(const SchedReq& s, bool walk) const {
     return true;
 }
 
-bool Scheduler::publish_prefix(SchedReq& s, bool chunk) {
+bool Scheduler::publish_prefix(SchedReq& s, bool chunk, int site) {
+    const uint64_t pch0 = hn_ns();   /* tp8 loop D110: the call's host time by site (reads only) */
+    struct PchEnd {
+        Scheduler* me; int site; uint64_t t0;
+        ~PchEnd() { if (site >= 0 && site < kPchN) me->pch_add(site, t0); }
+    } pch_end{ this, cfg_.prefix_cache && pc_ ? site : -1, pch0 };
     if (cfg_.prefix_cache && pc_ && kv_->has_sequence(s.req->id) &&
         s.req->n_computed > 0 && !kv_->has_runtime_window(s.req->id)) {
         /* R-SWA: a sequence with a runtime window is not published (KVManager::set_window). Its
@@ -2793,7 +2809,7 @@ bool Scheduler::preempt_back() {
      * is the tail of its token sequence, so it simply re-prefills prompt ++ output. What it computed
      * is published first: the recompute adopts it from the cache, and under pressure the cache gives
      * the blocks back (the newest entries last). */
-    const bool published = publish_prefix(s);
+    const bool published = publish_prefix(s, false, kPchPubPreempt);
     if (pc_) pc_->chunk_forget(r.id);   /* tp8 loop P61: its recompute's chunk publishes start over */
     prd_stash(s);   /* tp8 loop P57 (lever PRD): the output to replay in decode form (off / not eligible: nothing) */
     kv_->preempt(r.id);
@@ -3125,7 +3141,9 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t w
             cap.tokens = std::max<int64_t>(0, (int64_t)r.prompt.size() - draft_refill_);
             cap.max_give_back = 2 * draft_refill_;
         }
+        const uint64_t pch0 = hn_ns();   /* tp8 loop D110 */
         CacheHit h = pc_->lookup(r, &hit_blocks_, draft_refill_ > 0 ? &cap : nullptr);
+        pch_add(kPchLkAdopt, pch0);
         /* Lever G: a snapshot off the resume grid (another prompt's fine tail) is a resume point of THIS prompt only
          * where it leaves the prompt's last piece at least kTailMinPiece rows -- a cut option D could make in this
          * prompt's cold plan. Nearer its end the rows behind it would run in a piece of another form band than the
@@ -3590,7 +3608,9 @@ bool Scheduler::preempted_can_prefill(const SchedReq& s, bool all_lanes) const {
     const int64_t target = s.seq_len() + s.rp_left();
     /* What the recompute adopts from the cache (its own prefix, published at the preemption) needs
      * no new block. */
+    const uint64_t pch0 = hn_ns();   /* tp8 loop D110 */
     const int64_t hit = (cfg_.prefix_cache && pc_) ? pc_->lookup(r, nullptr, nullptr).n_attn_tokens : 0;
+    if (cfg_.prefix_cache && pc_) pch_add(kPchLkWait, pch0);
     /* tp8 loop D109: the hit this test counted, for room_why_note (a second lookup would touch the LRU and count stats again) */
     why_hit_id_ = r.id;
     why_hit_ = hit;
@@ -3650,6 +3670,7 @@ int64_t Scheduler::fresh_prefill_short_entries(const SchedReq& s) const {
         const int64_t bs = kvgeom_.g[(size_t)g].block_size;
         if (bs > 0) entry = entry > 0 ? std::lcm(entry, bs) : bs;
     }
+    if (pc_->entry_tokens() > 0) entry = pc_->entry_tokens();   /* tp8 loop D110 (lever PCE): the cache's own entry (= the lcm unset) */
     int64_t short_by = 0;
     for (size_t g = 0; g < kvgeom_.g.size(); ++g) {
         const KVGeom::G& gg = kvgeom_.g[g];
@@ -3912,7 +3933,9 @@ void Scheduler::room_why_note(const SchedReq& s, int64_t target, bool fresh) {
  * prefix cache holds (refcount one: IPrefixCache::held_tokens) count as room, as the gate's evict rounds could give them
  * back -- an over-count where they are this prompt's own resident blocks, which only lets a prompt on to today's gate. */
 bool Scheduler::fresh_prefill_room_early(const SchedReq& s) const {
+    const uint64_t pch0 = hn_ns();   /* tp8 loop D110 */
     const int64_t resident = cfg_.prefix_cache && pc_ ? pc_->lookup(*s.req, nullptr, nullptr).n_attn_tokens : 0;
+    if (cfg_.prefix_cache && pc_) pch_add(kPchLkRoom, pch0);
     return fresh_prefill_room_count(s, resident);
 }
 
@@ -4168,7 +4191,9 @@ void Scheduler::srb_choose(bool hold_prefill) {
             if (ws.srb_est < 0 && pc_ && cfg_.prefix_cache && probes < kSrbProbes) {
                 ++probes;
                 ++srb_n_[kSrbProbe];
+                const uint64_t pch0 = hn_ns();   /* tp8 loop D110 */
                 const int64_t hit = pc_->probe(*ws.req);
+                pch_add(kPchLkProbe, pch0);
                 ws.srb_est = hit >= 0 ? std::max<int64_t>(1, ws.seq_len() - hit) : ws.seq_len();
             }
             const int64_t est = ws.srb_est >= 0 ? ws.srb_est : ws.seq_len();
