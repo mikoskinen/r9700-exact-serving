@@ -14,6 +14,9 @@
 #include <hip/hip_runtime.h>
 #include "rad_abi.h"
 
+#include <atomic>
+#include <cstdlib>
+
 #if !defined(__HIP__)
 /* The host SIMT emulator (tests/r4d_emu) compiles some of these sources as C++: no engine record
  * ever reaches a launch there, so a chained form is its plain form. */
@@ -129,7 +132,23 @@ __device__ __forceinline__ void r4d_chain_done() {
  * the adaptive window, sampled: 32 against 64 rows 214/349/494/654/890 -> 218/355/494/662/893 tok/s
  * at 1/2/4/8/16 streams. */
 constexpr long long kR4dChainMaxRows = 32;
-inline bool r4d_chain_rows_ok(long long rows) { return rows <= kR4dChainMaxRows; }
+/* IDEAS track lever CRW (HYPERFLARE-IDEAS row 7 'chained launch chosen per kernel in layer context'; ~/gpu/ds41/tp8/ideas/STATE.md
+ * item 8): the 32-row rule lifted to kR4dChainWideRows for the families in a mask -- fn4 chain_rows / RADIANCE_FN4_CHAIN_ROWS,
+ * bits kChainFam*; 0 / unset = the rule above for every family (today). The same bodies either way (the same bytes); what moves
+ * is whether a wide decode step drops the barrier bit in front of them, which the measured stamps price per family (agx48, c32,
+ * a 128-row trunk pass: idle before hc_write 392 us, router 203 us, qk_norm_rope_gate 99 us of 3.93 ms idle in 50.26 ms). A
+ * family is chosen by its own A / B on the step's time (Hyperflare's per-kernel winners on layer time), not by this file. */
+constexpr long long kR4dChainWideRows = 128;
+enum { kChainFamAr = 1, kChainFamMoe = 2, kChainFamQkn = 4, kChainFamHcWrite = 8, kChainFamHcRead = 16 };
+inline std::atomic<int>& r4d_chain_rows_mask() {
+    static std::atomic<int> m{[] { const char* e = std::getenv("RADIANCE_FN4_CHAIN_ROWS");
+                                   const int v = e && *e ? std::atoi(e) : 0; return v < 0 || v > 31 ? 0 : v; }()};
+    return m;
+}
+inline bool r4d_chain_rows_ok(long long rows, int fam = 0) {
+    if (rows <= kR4dChainMaxRows) return true;
+    return fam != 0 && (r4d_chain_rows_mask().load(std::memory_order_relaxed) & fam) != 0 && rows <= kR4dChainWideRows;
+}
 
 /* A launcher that takes no RadArgs reads its row's `chain` here; the plugin
  * ABI entry sets it around the launch only, so a direct C call never chains. */

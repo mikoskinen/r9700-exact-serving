@@ -8750,7 +8750,8 @@ extern "C" int r4d_rad_hc_write(const RadArgs* a, RadStream stream) {
      * a wait and an add) where the row chains and the step holds at most kHcWriteChainRows rows. Past arw_rows the write
      * sits between two chained kernels (the two-shot all-reduce before it, the read after it); its plain form kept the
      * barrier bit on both sides (Qwen loop prof5 stamps: 96 + 85-94 ordered gaps a trunk pass at 32-128 rows). */
-    const bool ch = hc_write_chain() && r4d_geti_or(a, "chain", 0) != 0 && (long)rows <= kHcWriteChainRows;
+    const bool ch = hc_write_chain() && r4d_geti_or(a, "chain", 0) != 0 &&
+                    ((long)rows <= kHcWriteChainRows || r4d_chain_rows_ok(rows, kChainFamHcWrite));   /* IDEAS lever CRW: bit 8 */
     float eps = 0.0f;
     if (ss) {
         const double e = r4d_getf(a, "eps", -1.0);
@@ -9501,7 +9502,7 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
             const unsigned gxb = (unsigned)(n / ipf);
             const unsigned nbf_ = gxb;          /* one row group */
             /* The chained form (r4d_chain.h) where the row resolved with `chain`. */
-            const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(rows);
+            const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(rows, kChainFamHcRead);
 #define HC_FUSED_K(RG_, I8_, RPT_)                                                               \
             emit_rc = R4D_EMIT(s, (ch ? &r4dchain_hc_read_fused<RG_, I8_, RPT_, 4, 10>            \
                                       : &hc_read_fused_kernel<RG_, I8_, RPT_, 4, 10>),           \
@@ -10035,6 +10036,11 @@ extern "C" void r4d_fn4_fc_dump_if_on() { if (fc_on()) fc_dump(); }
 extern "C" int r4d_kv_fix_set(int on);
 extern "C" int r4d_fn4_switch_fn(const char* name, int value) {
     if (!name) return 0;
+    if (!std::strcmp(name, "chain_rows")) {   /* IDEAS lever CRW (r4d_chain.h): families chained up to kR4dChainWideRows */
+        if (value < 0 || value > 31) return -1;
+        r4d_chain_rows_mask().store(value, std::memory_order_relaxed);
+        return 1;
+    }
     if (!std::strcmp(name, "hc_fusedown")) { g_hc_fuse_down.store(value < 0 ? 0 : (value > 2 ? 2 : value), std::memory_order_relaxed); return 1; }
     if (!std::strcmp(name, "hc_normwave")) { g_hc_norm_wave.store(value < 0 ? 0 : value, std::memory_order_relaxed); return 1; }
     if (!std::strcmp(name, "hc_writevec")) { g_hc_write_vec.store(value < 0 ? 0 : value, std::memory_order_relaxed); return 1; }

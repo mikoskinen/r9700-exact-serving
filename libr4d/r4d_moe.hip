@@ -2952,7 +2952,7 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
     const int form = g_moe_prefill_form;
     /* The chained forms (r4d_chain.h) where the row resolved with `chain`, at decode heights. */
     const bool ch = r4d_geti_or(a, "chain", 0) != 0 &&
-                    r4d_chain_rows_ok(a_sorted ? (T + top_k - 1) / top_k : M);
+                    r4d_chain_rows_ok(a_sorted ? (T + top_k - 1) / top_k : M, kChainFamMoe);
     if ((form == 0 && r4d_moe_decode_band(T, n_expert)) || form == 2) {
         /* The decode grid is (tile, run) wide (the kernel's ES note); decode has one tile of rows,
          * which alone would give only N/64 workgroups. */
@@ -4057,7 +4057,7 @@ static int router_gemm_topk_scatter_body(const RadArgs* a, RadStream stream, con
     const long long rtiles = (M + 15) / 16;
     const dim3 grid((unsigned)(nrb + (wg ? 1 : 0)), (unsigned)((rtiles + g.mt - 1) / g.mt));
     /* The chained form (r4d_chain.h) where the row resolved with `chain`. */
-    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M, kChainFamMoe);
 
 #define R4D_RG_L(OWN, NWV)                                                                      \
     emit_rc = inv                                                                               \

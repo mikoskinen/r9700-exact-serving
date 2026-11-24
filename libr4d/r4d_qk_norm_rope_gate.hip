@@ -405,7 +405,7 @@ static int qk_body(const RadArgs* args, RadStream stream, const QkKvStore& kvs) 
   // One block per (token, head), 256 threads, one element per lane. The width is fixed at 256, not
   // fitted to the head count, so the sum of squares matches r4d_rmsnorm_bf16 (see the kernel).
   /* The chained form (r4d_chain.h) where the row resolved with `chain`. */
-  const bool ch = r4d_geti_or(args, "chain", 0) != 0 && r4d_chain_rows_ok(M);
+  const bool ch = r4d_geti_or(args, "chain", 0) != 0 && r4d_chain_rows_ok(M, kChainFamQkn);
 #define R4D_QKG_L(H) emit_rc = R4D_EMIT(stream, (ch ? &r4dchain_qk_norm_rope_gate<H, KVF> \
                                                     : &r4d_qk_norm_rope_gate_kernel<H, KVF>), \
     dim3((int)M, nh), dim3(256), 0, (const __hip_bfloat16*)r4d_p(qg), \

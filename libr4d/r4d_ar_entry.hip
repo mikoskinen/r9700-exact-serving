@@ -2257,7 +2257,7 @@ extern "C" int r4d_rad_ar_gather_hc_write(const RadArgs* a, RadStream s) {
         (long)sg_ld, (long)top_k, (long)sig, (long)(uintptr_t)s, nblocks, cfgv.nthreads,
         cfgv.drain, cfgv.acq, has_inv ? (long)(uintptr_t)a->scratch : 0L, early,
         early ? in->gate_ctr : 0L, in->my_stage,
-        r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M) ? 1L : 0L);
+        r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M, kChainFamAr) ? 1L : 0L);
     if (rc != 0) return RAD_E_SHAPE;
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
@@ -2297,7 +2297,7 @@ extern "C" int r4d_rad_ar_gather_hc_write_4rank(const RadArgs* a, RadStream s) {
             (long)in->rank, (long)(uintptr_t)s, nblocks, cfgv.nthreads, cfgv.drain, cfgv.acq,
             cfgv.pub, g.has_inv ? (long)(uintptr_t)a->scratch : 0L, early,
             early ? in->gate_ctr : 0L,
-            r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(g.M) ? 1L : 0L));
+            r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(g.M, kChainFamAr) ? 1L : 0L));
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
@@ -2487,7 +2487,7 @@ extern "C" int r4d_rad_ar_hc_write(const RadArgs* a, RadStream s) {
                         (long)M, (long)n, (long)hc, (long)irow, (long)hrow, (long)(uintptr_t)s,
                         nblocks, cfgv.nthreads, cfgv.drain, cfgv.acq, early,
                         early ? in->gate_ctr : 0L, in->my_stage,
-                        r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M) ? 1L : 0L));
+                        r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M, kChainFamAr) ? 1L : 0L));
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
@@ -2584,6 +2584,6 @@ extern "C" int r4d_rad_ar_hc_write_4rank(const RadArgs* a, RadStream s) {
                               (long)in->rank, (long)(uintptr_t)s, nblocks, cfgv.nthreads,
                               cfgv.drain, cfgv.acq, cfgv.pub, early,
                               early ? in->gate_ctr : 0L,
-                              r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(w.M) ? 1L : 0L));
+                              r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(w.M, kChainFamAr) ? 1L : 0L));
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
