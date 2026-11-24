@@ -3803,10 +3803,15 @@ TEST(pp_lead_seg_is_the_leaders_switch_form_and_stride) {
     CHECK(fn4::check("pp_lead_seg", 524288, &err));
     CHECK(fn4::check("pp_lead_seg", 2 + 32 + 1024 * 8 + 524288, &err));   /* the AgentX arm: decode first, stride 2, N 8 */
     CHECK(fn4::check("pp_lead_seg", 1048575 - 5, &err));
-    /* + 1048576 = LSO's pieces only (whole fresh prompts' BG steps whole); 2097152 refused */
+    /* + 1048576 = LSO's pieces only (whole fresh prompts' BG steps whole) */
     CHECK(fn4::check("pp_lead_seg", 2 + 32 + 1024 * 8 + 524288 + 1048576, &err));   /* the AgentX arm, pieces only */
     CHECK(fn4::check("pp_lead_seg", 2097151 - 5, &err));
-    CHECK(!fn4::check("pp_lead_seg", 2097152, &err));
+    /* tp8 loop D113: + 2097152 = lever DHA (a BG step's head held behind ready decode tails); 4194304 refused */
+    CHECK(fn4::check("pp_lead_seg", 2097152, &err));
+    CHECK(fn4::check("pp_lead_seg", 2 + 80 + 524288 + 1048576 + 2097152, &err));   /* LSO stride 5, pieces only + DHA */
+    CHECK(fn4::check("pp_lead_seg", 4194303 - 5, &err));
+    CHECK(!fn4::check("pp_lead_seg", 4194304, &err));
+    CHECK(err.find("+ 2097152 = a BG step planned while a decode lane's tail is ready holds its head until no such tail is left (lever DHA, tp8 loop D113)") != std::string::npos);
     CHECK(!fn4::check("pp_lead_seg", 3 + 524288, &err));
     CHECK(err.find("+ 524288 = a long prompt's pieces in segments too, in position order (lever LSO, tp8 loop D95)") != std::string::npos);
     CHECK(err.find("+ 1048576 = segments for those pieces only") != std::string::npos);
