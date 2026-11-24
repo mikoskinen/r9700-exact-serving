@@ -11950,6 +11950,18 @@ extern "C" int rad_kernel_chain(int i) {
         return on;
     }();
     if (f8w && std::strcmp(k->name, "gemm_i8a8_nt_m16_dec") == 0) return 1;
+    /* IDEAS lever CRW bit 5 (r4d_chain.h kChainGather; start env RADIANCE_FN4_CHAIN_ROWS with bit 5, unset = today): the MoE
+     * gather rows join the list, so their launch can take r4dchain_gather_wide (the same body) while the switch's bit 5 is on. */
+    static const bool crwg = [] {
+        const char* e = std::getenv("RADIANCE_FN4_CHAIN_ROWS");
+        const int v = e && *e ? std::atoi(e) : 0;
+        const bool on = v > 0 && v <= 255 && (v & 32) != 0;   /* r4d_chain.h kChainRowsMax / kChainGather (not included here) */
+        if (on)
+            std::fprintf(stderr, "radiance: libr4d: RADIANCE_FN4_CHAIN_ROWS=%d: moe_gather_bf16 / moe_gather_inv_bf16 join the "
+                                 "chained rows (r4dchain_gather_wide; IDEAS lever CRW)\n", v);
+        return on;
+    }();
+    if (crwg && (std::strcmp(k->name, "moe_gather_bf16") == 0 || std::strcmp(k->name, "moe_gather_inv_bf16") == 0)) return 1;
     return 0;
 }
 

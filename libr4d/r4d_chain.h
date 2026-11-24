@@ -139,15 +139,32 @@ constexpr long long kR4dChainMaxRows = 32;
  * a 128-row trunk pass: idle before hc_write 392 us, router 203 us, qk_norm_rope_gate 99 us of 3.93 ms idle in 50.26 ms). A
  * family is chosen by its own A / B on the step's time (Hyperflare's per-kernel winners on layer time), not by this file. */
 constexpr long long kR4dChainWideRows = 128;
-enum { kChainFamAr = 1, kChainFamMoe = 2, kChainFamQkn = 4, kChainFamHcWrite = 8, kChainFamHcRead = 16 };
+/* The mask: bits 0-4 the families lifted past 32 rows; bit 5 (kChainGather) the MoE gather's chained form (r4d_moe.hip
+ * r4dchain_gather_wide, new with CRW: today the gather has none) at <= 32 rows and in the lifted band -- its rows join the chained
+ * list only when the START env carries bit 5 (r4d_rows.cpp rad_kernel_chain), a POST then turns the form on / off; bits 6-7 the
+ * band's lower edge (0: 33, 1: 65, 2: 97, 3: 128 rows -- HWC's history: chained at 64 rows +0.8 %, at 128 rows -0.2 %). */
+enum { kChainFamAr = 1, kChainFamMoe = 2, kChainFamQkn = 4, kChainFamHcWrite = 8, kChainFamHcRead = 16, kChainGather = 32 };
+constexpr int kChainRowsMax = 255;
 inline std::atomic<int>& r4d_chain_rows_mask() {
     static std::atomic<int> m{[] { const char* e = std::getenv("RADIANCE_FN4_CHAIN_ROWS");
-                                   const int v = e && *e ? std::atoi(e) : 0; return v < 0 || v > 31 ? 0 : v; }()};
+                                   const int v = e && *e ? std::atoi(e) : 0; return v < 0 || v > kChainRowsMax ? 0 : v; }()};
     return m;
+}
+inline bool r4d_chain_band_ok(long long rows, int mask) {
+    const int code = (mask >> 6) & 3;
+    const long long lo = code == 3 ? kR4dChainWideRows : kR4dChainMaxRows + 1 + 32LL * code;
+    return rows >= lo && rows <= kR4dChainWideRows;
 }
 inline bool r4d_chain_rows_ok(long long rows, int fam = 0) {
     if (rows <= kR4dChainMaxRows) return true;
-    return fam != 0 && (r4d_chain_rows_mask().load(std::memory_order_relaxed) & fam) != 0 && rows <= kR4dChainWideRows;
+    if (fam == 0) return false;
+    const int m = r4d_chain_rows_mask().load(std::memory_order_relaxed);
+    return (m & fam) != 0 && r4d_chain_band_ok(rows, m);
+}
+/* The gather's twin: only under bit 5, at <= 32 rows or in the band. */
+inline bool r4d_chain_gather_ok(long long rows) {
+    const int m = r4d_chain_rows_mask().load(std::memory_order_relaxed);
+    return (m & kChainGather) != 0 && (rows <= kR4dChainMaxRows || r4d_chain_band_ok(rows, m));
 }
 
 /* A launcher that takes no RadArgs reads its row's `chain` here; the plugin
