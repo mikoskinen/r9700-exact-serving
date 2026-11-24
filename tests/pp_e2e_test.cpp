@@ -13521,3 +13521,101 @@ TEST(p81_merge_beside_todays_lane_levers_serves_one_process_tokens) {
     }
     fprintf(stderr, "    P81 over the three merge arms: %lld merges, %lld requests moved in\n", merges_all, moved_all);
 }
+
+/* tp8 loop P81 (PREFILL round 82), the drafted form: the merge in BEST's drafting form at low load -- the DSpark llama world (block 3,
+ * --draft-window adaptive) with lever DHD's head (RADIANCE_DRAFT_HEAD_CUT=1 + fn4 draft_head_cut 1) and the reference confidence gate
+ * (dspark_conf 1, the test confidence source), BEST's lane shape 4 lanes BG 2 W(1,3) with WST 258, LBG 2, RBG 1, SNH 1: four drafted
+ * decoders (the c4 cell's shape), then two ~500-token newcomers lent to the BG lanes beside them (the merged lane then carries the four
+ * drafted sequences and their DraftController moves with them) -- pp_merge 1 at start and the control. Every request's greedy tokens =
+ * the plain one-process run's (rule B: the merge moves only which lane verifies a sequence's drafts), drafts made and accepted, the
+ * merge arm merges and runs merged lane steps; the control never merges. */
+std::vector<Drafted> p81_drafted_set(int port) {
+    std::vector<std::future<Drafted>> f;
+    for (uint64_t s : { 8201, 8202, 8203, 8204 })
+        f.push_back(std::async(std::launch::async, [port, s] { return complete_drafted(port, prompt_ids(s, 20 + 6 * (s - 8201)), 120); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    for (uint64_t s : { 8271, 8272 }) {
+        f.push_back(std::async(std::launch::async, [port, s] { return complete_drafted(port, prompt_ids(s, 480 + 40 * (s - 8271)), 20); }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    }
+    std::vector<Drafted> out;
+    for (auto& x : f) out.push_back(x.get());
+    return out;
+}
+
+TEST(p81b_merge_in_bests_drafting_form_keeps_one_process_tokens) {
+    REQUIRE(worldds().ok);
+    std::vector<Drafted> plain;
+    {
+        Serving one;
+        one.model = worldds().llama_rad;
+        REQUIRE(one.start("", { "--num-speculative-tokens", "0", "--max-num-seqs", "8", "--max-num-batched-tokens", "1040" }));
+        plain = p81_drafted_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    for (const int merge : { 1, 0 }) {
+        std::vector<std::string> env = cat(kSplitEnv, { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
+                                                        "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                                                        "RADIANCE_PP_SEG_TEST_WAIT_MS=15", "RADIANCE_PP_WAIT_STEAL=258", "RADIANCE_PP_LONG_BG=2",
+                                                        "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_SNAP_HEAD=1", "RADIANCE_DRAFT_HEAD_CUT=1",
+                                                        "RADIANCE_DEBUG_DRAFT_CONF=1", "RADIANCE_FN4_DSPARK_CONF=1" });
+        if (merge) env.push_back("RADIANCE_PP_MERGE=" + std::to_string(merge));
+        Serving s;
+        s.model = worldds().llama_rad;
+        REQUIRE(s.start("1,3", { "--num-speculative-tokens", "3", "--draft-window", "adaptive", "--max-num-seqs", "8",
+                                 "--max-num-batched-tokens", "1040", "--pp-lanes", "4" }, env));
+        {
+            Call c;
+            std::string out;
+            const int st = c.send(s.port, "/admin/fn4", json{ { "draft_head_cut", 1 } }.dump()) ? c.read(&out) : -1;
+            if (st != 200) fprintf(stderr, "    POST draft_head_cut 1: %d %s\n", st, out.substr(0, 300).c_str());
+            CHECK_EQ(st, 200);
+        }
+        const std::vector<Drafted> got = p81_drafted_set(s.port);
+        kill(s.lead.child.pid, SIGTERM);
+        const int lrc = s.lead.finish(60), frc = s.fol.finish(30);
+        const std::string llog = s.lead.output(), flog = s.fol.output();
+        REQUIRE_EQ(got.size(), plain.size());
+        int differ = 0;
+        long long drafted = 0, accepted = 0;
+        for (size_t i = 0; i < plain.size(); ++i) {
+            CHECK(!got[i].tok.empty());
+            differ += got[i].tok != plain[i].tok;
+            drafted += got[i].drafted;
+            accepted += got[i].accepted;
+        }
+        long long merges = -1, drains = -1, splits = -1, steps_m = -1, tok_m = -1, rows_m = -1, steps_s = -1, moved_in = -1, moved_out = -1;
+        double drain_ms = 0, merged_s = 0, wall_s = 0;
+        int pm = -1;
+        if (const size_t at = llog.rfind("two-node pipeline: merge over the run (fn4 pp_merge="); at != std::string::npos) {
+            (void)std::sscanf(llog.c_str() + at, "two-node pipeline: merge over the run (fn4 pp_merge=%d, tp8 MERGE): %lld merges (%lld "
+                                                 "drains, %lf ms), %lld splits, merged %lf s of %lf s; decode lane steps merged %lld (%lld "
+                                                 "tokens, %lld rows) / split %lld", &pm, &merges, &drains, &drain_ms, &splits, &merged_s,
+                              &wall_s, &steps_m, &tok_m, &rows_m, &steps_s);
+            if (const size_t mi = llog.find("requests moved in ", at); mi != std::string::npos)
+                (void)std::sscanf(llog.c_str() + mi, "requests moved in %lld / out %lld", &moved_in, &moved_out);
+        }
+        const int elines = (int)count_of(llog, "\nE ") + (int)count_of(flog, "\nE ");
+        fprintf(stderr, "    P81b pp_merge %d, BEST's drafting form, 4 lanes BG 2 W(1,3): %d of %zu requests differ from the plain run; %lld drafted, "
+                        "%lld accepted; exit %d / %d; E lines %d; %lld merges, %lld splits, merged %.2f of %.2f s; lane steps merged %lld (%lld "
+                        "tokens, %lld rows) / split %lld; moved in %lld / out %lld\n", merge, differ, plain.size(), drafted, accepted, lrc, frc,
+                elines, merges, splits, merged_s, wall_s, steps_m, tok_m, rows_m, steps_s, moved_in, moved_out);
+        if (differ || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(lrc, 0);
+        CHECK_EQ(frc, 0);
+        CHECK_EQ(elines, 0);
+        CHECK(drafted > 0);
+        CHECK(accepted > 0);
+        CHECK(llog.find("RADIANCE_DRAFT_HEAD_CUT") != std::string::npos);
+        if (merge) {
+            CHECK_EQ(pm, merge);
+            CHECK(merges > 0);
+            CHECK(moved_in > 0);
+            CHECK(steps_m > 0);
+        } else {
+            CHECK(merges <= 0);
+        }
+    }
+}
