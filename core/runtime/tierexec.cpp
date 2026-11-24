@@ -219,6 +219,7 @@ void TierExec::release_device() {
     }
     if (ev_compute_) { rad_event_destroy(ev_compute_); ev_compute_ = nullptr; }
     if (ev_copy_)    { rad_event_destroy(ev_copy_);    ev_copy_ = nullptr; }
+    if (ev_copy0_)   { rad_event_destroy(ev_copy0_);   ev_copy0_ = nullptr; }   /* tp8 loop P85 */
     if (ev_restore_) { rad_event_destroy(ev_restore_); ev_restore_ = nullptr; }
 }
 
@@ -240,6 +241,7 @@ int TierExec::device_init() {
     bool ev = rad_event_create(&ev_compute_) == RAD_OK && rad_event_create(&ev_copy_) == RAD_OK &&
               rad_event_create(&ev_restore_) == RAD_OK;
     for (int i = 0; i < kRing && ev; ++i) ev = rad_event_create(&ring_ev_[i]) == RAD_OK;
+    if (ev && time_copies_) ev = rad_event_create(&ev_copy0_) == RAD_OK;   /* tp8 loop P85 */
     /* The verify scratch is a diagnostic's: without it the replicated groups go unchecked, and
      * the tiers run as they would without RADIANCE_DEBUG_TIER_VERIFY. */
     if (verify_rep_) {
@@ -460,6 +462,7 @@ int TierExec::enqueue_copy(std::vector<TierJob>& jobs, RadStream compute) {
     /* Stream-ordered after everything given to compute, including the step that wrote these. */
     TIER_TRY(rad_event_record(ev_compute_, compute), "ordering the copy after the step");
     TIER_TRY(rad_event_wait(stream_, ev_compute_), "ordering the copy after the step");
+    if (time_copies_ && ev_copy0_) TIER_TRY(rad_event_record(ev_copy0_, stream_), "timing the copy");   /* tp8 loop P85 */
 
     if (n > 0) {
         const int64_t ng = (int64_t)gi_.size();
@@ -504,6 +507,14 @@ int TierExec::copy_state() {
     const int q = rad_event_query(ev_copy_);
     if (q == 0) return 0;
     copy_out_ = false;
+    if (q > 0 && time_copies_ && ev_copy0_) {   /* tp8 loop P85 */
+        float ms = 0;
+        if (rad_event_elapsed_ms(ev_copy0_, ev_copy_, &ms) == RAD_OK && ms >= 0) {
+            ++st_.copy_timed;
+            st_.copy_ms_sum += ms;
+            st_.copy_ms_max = std::max(st_.copy_ms_max, (double)ms);
+        }
+    }
     if (q > 0 && verify_) {
         for (const VerifyNote& v : verify_pending_) {
             if (v.host_slot < 0) continue;

@@ -520,6 +520,7 @@ private:
     int  pp_tier_agree(int64_t* slots, int64_t* max_copy);
     int  pp_tier_send(bool restore, const std::vector<TierJob>& jobs, const std::vector<char>* ok);
     int  pp_tier_apply(const std::vector<uint8_t>& body, uint64_t seq);
+    void pp_tier_fence_line();
     /* tp8 loop D85 (RADIANCE_PP_KV_CHECK_ROLL=K, leader env, with RADIANCE_PP_KV_CHECK=N): each check covers one K-th of every
      * copied layer's held blocks, a cursor a layer (pp_kv_roll_cur_, by kv_copies' order) walking [0, held top), so the whole
      * pool is compared every K checks at a K-th of the cost; the frame names the range (form 1) and the follower CRCs that

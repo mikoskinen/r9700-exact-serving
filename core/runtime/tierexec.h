@@ -81,6 +81,9 @@ public:
     /* tp8 loop P85: makes `compute` wait for the last copy out to have landed, so no later pass on it can overwrite a block
      * before the copy read it (the follower node: the leader frees and reuses a block once its own ranks' copies landed). */
     int  fence_copy(RadStream compute);
+    /* tp8 loop P85: time each copy out on the transfer stream (from its start, past the compute wait, to its landing) -- on the
+     * follower node the bound of its compute stream's wait at fence_copy; read in copy_state (Stats::copy_*). Off = no event. */
+    void set_time_copies(bool on) { time_copies_ = on; }
     std::string report() const { return report_; }
 
     /* configure()'s sizes from one entry's bytes on this rank, the longest context and the block
@@ -145,6 +148,8 @@ public:
     struct Stats {
         int64_t passes = 0, jobs = 0, bytes_out = 0, bytes_in = 0;
         int64_t rep_checked = 0, rep_mismatch = 0;   /* verify_replicated's tallies */
+        int64_t copy_timed = 0;                       /* tp8 loop P85 (set_time_copies): copies out timed, their ms summed / max */
+        double  copy_ms_sum = 0, copy_ms_max = 0;
     };
     const Stats& stats() const { return st_; }
 
@@ -234,6 +239,8 @@ private:
     int       ring_next_ = 0;
     RadEvent  ev_compute_ = nullptr;  /* the compute stream, as a copy out found it */
     RadEvent  ev_copy_ = nullptr;     /* the last copy out, landed */
+    RadEvent  ev_copy0_ = nullptr;    /* tp8 loop P85: the last copy out's start on the transfer stream (time_copies_ only) */
+    bool      time_copies_ = false;
     RadEvent  ev_restore_ = nullptr;  /* the last restore, landed */
     bool      copy_out_ = false;
     /* Transfer stream. Each stream costs a hardware queue, and a fourth queue costs this card 65% of

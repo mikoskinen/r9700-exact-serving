@@ -14862,6 +14862,12 @@ TEST(p85_hkt_a_prefix_pushed_to_the_host_tier_comes_back_on_both_nodes_with_one_
         CHECK_EQ(elines, (size_t)0);
         CHECK(llog.find("RADIANCE_KV_TIER_PAIR=1 -- the prefix cache's host KV tier stays on") != std::string::npos);
         CHECK(flog.find("this follower's host KV tier runs the leader's copies") != std::string::npos);
+        long long timed = -1;   /* the follower's fence bound line: its write-back copies timed */
+        double fence_ms = -1;
+        if (const size_t at = flog.rfind("write-back copies timed "); at != std::string::npos)
+            (void)std::sscanf(flog.c_str() + at, "write-back copies timed %lld, %lf ms", &timed, &fence_ms);
+        fprintf(stderr, "      the follower's write-back copies timed %lld, %.1f ms summed (the fence's bound)\n", timed, fence_ms);
+        CHECK(timed > 0);
         CHECK(ls[0] > 0);
         CHECK(ls[2] > 0);
         CHECK(ls == fs);

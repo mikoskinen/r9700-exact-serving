@@ -4773,7 +4773,10 @@ int Engine::configure_kv() {
                 if (all && pp_link_ && pp_kv_tier_ && !pp_leader()) {
                     /* tp8 loop P85: the follower node runs the leader's copies only (pp_tier_apply): its ranks write the
                      * block ids the leader reserved, and nothing here plans, reports or drops */
-                    for (auto& r : ranks_) r->tierx.set_peer_ids(true);
+                    for (auto& r : ranks_) {
+                        r->tierx.set_peer_ids(true);
+                        r->tierx.set_time_copies(true);   /* the bound of the fence's wait, on the stop line */
+                    }
                     RAD_INFO("%s", ranks_[0]->tierx.report().c_str());
                     RAD_INFO("two-node pipeline: this follower's host KV tier runs the leader's copies on its own layers' "
                              "blocks (%lld slots, tp8 loop P85)", (long long)T.arena().capacity());

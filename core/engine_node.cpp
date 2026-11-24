@@ -1636,6 +1636,24 @@ int Engine::pp_tier_send(bool restore, const std::vector<TierJob>& jobs, const s
     return RAD_OK;
 }
 
+/* The follower at its stop: each rank's write-back copies timed on its transfer stream (start past the compute wait -> landed),
+ * the bound of its compute stream's wait at fence_copy (the lever's cost on this node); the last batch is read if landed. */
+void Engine::pp_tier_fence_line() {
+    int64_t n = 0;
+    double sum = 0, mx = 0;
+    for (auto& rk : ranks_) {
+        if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
+        (void)rk->tierx.copy_state();
+        const TierExec::Stats& t = rk->tierx.stats();
+        n = std::max(n, t.copy_timed);
+        sum = std::max(sum, t.copy_ms_sum);
+        mx = std::max(mx, t.copy_ms_max);
+    }
+    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    RAD_INFO("follower: host KV tier (lever HKT, tp8 loop P85): write-back copies timed %lld, %.1f ms summed on the slowest rank (max %.2f "
+             "ms a copy) = the bound of this node's compute wait at the copies' fence", (long long)n, sum, mx);
+}
+
 /* The follower, at the frame's receipt (in the leader's issue order, before every later frame's pass): the copy on each
  * of its ranks. A write-back reads only blocks the leader published (committed: their passes ran here before the leader
  * could plan it); the previous batch is landed first (one copy region a rank), and every later pass on the rank waits for
@@ -2708,6 +2726,7 @@ int Engine::follower_loop() {
                         RAD_INFO("follower: %lld checkpoint restore(s) and %lld save(s) mirrored from the leader's steps, %lld "
                                  "window block(s) in them (tp8 S6)", (long long)pp_ck_done_[0], (long long)pp_ck_done_[1],
                                  (long long)pp_ck_rows_);
+                    if (pp_kv_tier_) pp_tier_fence_line();   /* tp8 loop P85 */
                     if (pp_kv_tier_)   /* tp8 loop P85 */
                         RAD_INFO("follower: host KV tier (lever HKT, tp8 loop P85): %lld write-back batch(es) of %lld entries and "
                                  "%lld restore chain(s) of %lld entries run from the leader's frames", (long long)pp_tier_frames_[0],
@@ -2737,6 +2756,7 @@ int Engine::follower_loop() {
             if (pff) pff->stop();   /* tp8 loop P22 / P22b */
             RAD_INFO("follower: the leader stopped (%s) after %lld steps, during a pass's segments; this node stops too",
                      pp_link_->why().c_str(), (long long)steps);
+            if (pp_kv_tier_) pp_tier_fence_line();   /* tp8 loop P85 */
             if (pp_kv_tier_)   /* tp8 loop P85 */
                 RAD_INFO("follower: host KV tier (lever HKT, tp8 loop P85): %lld write-back batch(es) of %lld entries and %lld "
                          "restore chain(s) of %lld entries run from the leader's frames", (long long)pp_tier_frames_[0],
