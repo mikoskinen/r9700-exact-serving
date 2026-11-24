@@ -1405,9 +1405,38 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
              * rewrites its last message leaves one tip per turn that no later turn reaches, while
              * the anchor every turn resumes from is used each turn. */
             const Ckpt* victim = nullptr;
+            if (retain_order_ == 0) {
             for (const auto& kvp : ck_by_prefix_) {
                 if (handed(kvp.first) || reserved(kvp.first)) continue;
                 if (!victim || kvp.second.used < victim->used) victim = &kvp.second;
+            }
+            } else if (retain_order_ == 1) {
+                /* lever DER 1: the session whose newest use is oldest (its demand epoch), then its shallowest snapshot
+                 * that may go, its tip only when nothing shallower may */
+                std::unordered_map<uint64_t, uint64_t> demand;
+                for (const auto& kvp : ck_by_prefix_) {
+                    uint64_t& d = demand[kvp.second.session];
+                    d = std::max(d, kvp.second.used);
+                }
+                for (const auto& kvp : ck_by_prefix_) {
+                    if (handed(kvp.first) || reserved(kvp.first)) continue;
+                    const Ckpt& c = kvp.second;
+                    if (!victim) { victim = &c; continue; }
+                    const uint64_t dc = demand[c.session], dv = demand[victim->session];
+                    if (dc != dv) { if (dc < dv) victim = &c; continue; }
+                    if (c.session != victim->session) { if (c.session < victim->session) victim = &c; continue; }
+                    if (c.pos < victim->pos) victim = &c;
+                }
+            } else {
+                /* lever DER 2: the least recently used snapshot below its session's tip; a tip only when all left are */
+                const Ckpt* tip_victim = nullptr;
+                for (const auto& kvp : ck_by_prefix_) {
+                    if (handed(kvp.first) || reserved(kvp.first)) continue;
+                    const Ckpt& c = kvp.second;
+                    const Ckpt*& v = is_tip(c) ? tip_victim : victim;
+                    if (!v || c.used < v->used) v = &c;
+                }
+                if (!victim) victim = tip_victim;
             }
             if (!victim) {
                 ++stats_.ckpt_refused;
