@@ -26562,7 +26562,7 @@ static void kvres_bench(const Plugin& pl, int calls) {
     const int64_t S = envll("R4D_SELFTEST_KVRES_S", 82080), B = envll("R4D_SELFTEST_KVRES_B", 393216);
     const int64_t P = 513, BB = 2048;
     const std::vector<double> Ms = envlist("R4D_SELFTEST_KVRES_M", "5,20,64"), MISS = envlist("R4D_SELFTEST_KVRES_MISS", "0,0.02,0.05"),
-                              FL = envlist("R4D_SELFTEST_KVRES_FLAT", "0,1,2,3"),
+                              FL = envlist("R4D_SELFTEST_KVRES_FLAT", "0,1,2,3,4"),
                               FX = fix_set ? envlist("R4D_SELFTEST_KVRES_FIX", "0,1") : std::vector<double>{ 0.0 };
     int64_t Mmax = 1;
     for (double m : Ms) Mmax = std::max<int64_t>(Mmax, (int64_t)m);
@@ -26579,7 +26579,7 @@ static void kvres_bench(const Plugin& pl, int calls) {
     for (double fx : FX) {
     if (fix_set) fix_set((int)(fx + 0.5));   /* lever CRF (round 67): 2 = KVX + 4b rotations as one walk each */
     for (double fl : FL) {
-        flat_set((int)(fl + 0.5));   /* lever KVM (round 66): 2 = step 2 in its own launch on many workgroups; lever KVW (round 68): 3 = + step 7 in its own */
+        flat_set((int)(fl + 0.5));   /* lever KVM (round 66): 2 = step 2 in its own launch on many workgroups; lever KVW (round 68): 3 = + step 7 in its own; lever KVE (round 68): 4 = the lookup launch rewrites the hits */
         for (double mm : Ms) {
             const int64_t M = (int64_t)mm;
             for (double mf : MISS) {

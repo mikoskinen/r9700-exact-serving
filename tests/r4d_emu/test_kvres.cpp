@@ -659,13 +659,14 @@ int main() {
     int fails = 0;
     for (int vc = 0; vc < 2; ++vc)
     for (int fx = 0; fx < 3; ++fx)
-        for (int fl = 0; fl < 4; ++fl) {
+        for (int fl = 0; fl < 5; ++fl) {
             g_flat = fl;
             g_fix = fx;
             g_vic = vc;
             g_kvm_short = 0;
             std::printf("kvs_vic %d, kvs_flat %d (%s), kvs_fix %d (%s)\n", vc, fl,
-                        fl == 3 ? "lever KVW: KVM with step 7 in a launch of its own on the lookup launch's grid"
+                        fl == 4 ? "lever KVE: KVM with the lookup launch rewriting the entries that read a slot"
+                        : fl == 3 ? "lever KVW: KVM with step 7 in a launch of its own on the lookup launch's grid"
                         : fl == 2 ? "lever KVM: step 2 in a launch of its own on many workgroups, step 7 flat"
                         : fl ? "steps 2 / 7 over the flat entry space" : "the row loops",
                         fx, fx == 2 ? "lever CRF: KVX with each 4b rotation's list and halving in one walk"

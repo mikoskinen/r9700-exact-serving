@@ -989,6 +989,9 @@
  *                   own on the lookup launch's grid instead of the one workgroup's walk (59.4 of 63.2 in-kernel us at 128 rows /
  *                   0 % misses, R111 kit) at 32 rows or more (2's two launches below); RADIANCE_FN4_KVS_FLAT=3 at start sizes 2's
  *                   scratch; where 2 runs 1's form, so does 3
+ *                   + 4 (lever KVE, Qwen loop round 68): 2 with the lookup launch rewriting each entry whose lookup read a slot (a hit's
+ *                   slot cannot move during the call) and the one-workgroup step 7 only the others -- at a call with few misses one
+ *                   cache read an entry instead of the dependent sel -> cache / map -> sel chain; no third launch, no row floor
  *                                                                                                  RADIANCE_FN4_KVS_FLAT
  *   kvs_fix         libr4d (qfn-on-ds lever KVX, Qwen loop round 54, QUEUE Q105): kv_resolve's passes over EVERY ring slot cut to
  *                   one -- step 3b's free count also counts step 4b's unstamped slots and their largest heat (4b keeps its pass only
