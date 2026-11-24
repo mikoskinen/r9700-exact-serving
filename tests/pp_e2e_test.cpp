@@ -12177,7 +12177,14 @@ TEST(d91_heads_issued_before_their_frame_keep_one_process_tokens) {
         return b == std::string::npos ? -1 : std::atoll(log.c_str() + b + 19);
     };
     struct Arm { const char* name; int lanes; const char* cut; const char* env; bool best = false, kvc = false, gate = false, d80 = false,
-                 d79 = false, post = false; };
+                 d79 = false, post = false; int bnd = 0; };   /* bnd (tp8 loop D91b): 1 = heads over SAI's load bound expected, 2 = none */
+    auto sai_over = [](const std::string& log) -> long long {   /* D91b: the last SAI line's heads over the load bound, -1 = none */
+        const char* key = " heads shipped first over the load bound (lever SAI";
+        const size_t at = log.rfind(key);
+        if (at == std::string::npos) return -1;
+        const size_t b = log.rfind("; ", at);
+        return b == std::string::npos ? -1 : std::atoll(log.c_str() + b + 2);
+    };
     const Arm arms[] = {
         Arm{ "2 lanes W(1,3)", 2, "1,3", "4096" },
         Arm{ "3 lanes W(0,3)", 3, "0,3", "4096" },
@@ -12188,6 +12195,11 @@ TEST(d91_heads_issued_before_their_frame_keep_one_process_tokens) {
         Arm{ "2 lanes W(1,3), POST 4096 -> 0", 2, "1,3", nullptr, false, false, false, false, false, true },
         Arm{ "1 lane W(0,2)", 1, "0,2", "4096" },
         Arm{ "2 lanes W(1,3) unset", 2, "1,3", nullptr },
+        /* tp8 loop D91b (lever SAI's load bound, + 8192 x L): L 1 = SAI for the two prompts alone, the first head over it once the
+         * four at once decode; L 63 = never over it; BEST's shape at L 2 */
+        Arm{ "2 lanes W(1,3) + load bound 1", 2, "1,3", "12288", false, false, false, false, false, false, 1 },
+        Arm{ "2 lanes W(1,3) + load bound 63", 2, "1,3", "520192", false, false, false, false, false, false, 2 },
+        Arm{ "BEST's shape + load bound 2 + KV check 4", 4, "1,3", "20480", true, true, false, false, false, false, 1 },
     };
     for (const Arm& a : arms) {
         std::vector<std::string> env = kSplitEnv;
@@ -12213,6 +12225,10 @@ TEST(d91_heads_issued_before_their_frame_keep_one_process_tokens) {
             post(pp.port, 0, 200);
             again = drafted_set(pp.port);
             post(pp.port, 8192, 400);
+            post(pp.port, 8192 * 3, 400);         /* D91b: a load bound without the SAI bit */
+            post(pp.port, 4096 + 8192 * 64, 400);
+            post(pp.port, 4096 + 8192 * 2, 200);  /* ... and with it */
+            post(pp.port, 0, 200);
         } else {
             got = drafted_set(pp.port);
         }
@@ -12237,11 +12253,11 @@ TEST(d91_heads_issued_before_their_frame_keep_one_process_tokens) {
             const size_t b = llog.rfind("two-node pipeline: ", at);
             if (b != std::string::npos) n_post = std::atoll(llog.c_str() + b + 19);
         }
-        const long long n_sai = sai_heads(llog);
+        const long long n_sai = sai_heads(llog), n_over = sai_over(llog);
         const int elines = (int)count_of(llog, "\nE ") + (int)count_of(flog, "\nE ");
-        fprintf(stderr, "    D91 %s: %d of %zu prompts differ%s%d); %lld drafted, %lld accepted; SAI heads %lld; D80 heads %lld; KV checks "
-                        "equal %lld; E lines %d\n", a.name, differ, ref.size(), a.post ? " (after POST 0: " : " (", differ2,
-                drafted, accepted, n_sai, n_post, kv_ok, elines);
+        fprintf(stderr, "    D91 %s: %d of %zu prompts differ%s%d); %lld drafted, %lld accepted; SAI heads %lld (over the load bound %lld); D80 "
+                        "heads %lld; KV checks equal %lld; E lines %d\n", a.name, differ, ref.size(), a.post ? " (after POST 0: " : " (",
+                differ2, drafted, accepted, n_sai, n_over, n_post, kv_ok, elines);
         if (const size_t at = llog.rfind(" whole heads issued before their frame was sent"); at != std::string::npos) {
             const size_t b = llog.rfind("two-node pipeline: ", at), e = llog.find('\n', at);
             fprintf(stderr, "      %s\n", llog.substr(b, e == std::string::npos ? std::string::npos : e - b).c_str());
@@ -12260,6 +12276,9 @@ TEST(d91_heads_issued_before_their_frame_keep_one_process_tokens) {
             if (a.post) CHECK(llog.find("host_spin 0 now") != std::string::npos);   /* the run's end line, after POST 0 */
         }
         if (a.d80) CHECK(n_post > 0);
+        if (a.bnd == 1) CHECK(n_over > 0);    /* D91b: the four at once decoded over L */
+        if (a.bnd == 2) CHECK_EQ(n_over, 0LL);
+        if (a.bnd) CHECK(llog.find("L " + std::to_string(std::atoi(a.env) >> 13) + " now") != std::string::npos);
         if (a.kvc) {
             CHECK(kv_ok >= 4);
             CHECK(flog.find("NOT the owner's bytes") == std::string::npos);
