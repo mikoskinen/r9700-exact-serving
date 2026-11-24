@@ -1076,6 +1076,51 @@ TEST(a_replicated_kv_group_is_paged_and_never_zero) {
     }
 }
 
+/* KVRAM: rad_kv_group_host_backed marks a full group's bytes for the host mirror. Refused, by name, on a group that is not
+ * full (a state, a window), on a dense-read group (read over the whole history every step), on a handle that names no
+ * group, and after declare. */
+TEST(a_host_backed_kv_group_is_full_and_never_dense_read) {
+    NEED_PLUGIN(reg)
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        const rad_kvgroup g = decl_kv_full(b);
+        CHECK(!b.program().kv_groups[g].host_backed);
+        CHECK_OK(rad_kv_group_host_backed(&b, g));
+        CHECK(b.program().kv_groups[g].host_backed);
+    }
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        const rad_kvgroup g = decl_kv_full(b);
+        CHECK_OK(rad_kv_group_dense_read(&b, g));
+        CHECK_EQ(rad_kv_group_host_backed(&b, g), (int)RAD_E_INVAL);
+        CHECK(has(b.errors().back(), "kv group 'kv_full': host_backed on a group that is not a full group read by selection"));
+        CHECK(!b.program().kv_groups[g].host_backed);
+    }
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        RadKVGroupDecl ld{};
+        ld.kind = RAD_KV_LINEAR;
+        ld.dtype = RAD_F32;
+        ld.n_head_kv = 4;
+        ld.state_dim[0] = 16;
+        ld.state_dim[1] = 16;
+        const rad_kvgroup gl = b.decl_kv_group("gdn_state", &ld);
+        CHECK_EQ(rad_kv_group_host_backed(&b, gl), (int)RAD_E_INVAL);
+        CHECK_EQ(rad_kv_group_host_backed(&b, 7), (int)RAD_E_INVAL);
+        CHECK(has(b.errors().back(), "kv_group_host_backed: 7 is not a declared KV group"));
+    }
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        const rad_kvgroup g = decl_kv_full(b);
+        decl_t_attn(b);
+        CHECK_OK(b.bind_layer_kv(0, g));
+        CHECK_OK(b.bind_layer_kv(1, g));
+        REQUIRE_EQ(b.finish(), RAD_OK);
+        CHECK_EQ(rad_kv_group_host_backed(&b, g), (int)RAD_E_STATE);
+        CHECK(!b.program().kv_groups[g].host_backed);
+    }
+}
+
 /* ================================================================== names, notes, the C surface */
 
 /* decl_name_map keeps `src_index`: a set index survives and an unset one is -1, not slice 0. The
