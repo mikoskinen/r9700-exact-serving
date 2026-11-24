@@ -743,49 +743,61 @@ int64_t packed_served(const char* name, Fix f, int block, int kb, int k, int mut
     return bad;
 }
 
-/* (f) tp8 loop LC5 (a), lever MXU: ds_mx4_unpack8_fast against ds_mx4_unpack8 and against the exact value, EXHAUSTIVELY -- every
- * one of the 16 codes at each of a word's 8 nibbles (the other 7 nibbles another code each, so a nibble's bits are seen not to
- * leak) at every one of the 256 scale bytes. The domain that must match bit for bit: every value e2m1(c) 2^(e-127) a key can hold
- * -- e >= 1 (entry_store's scale floor) and a finite bf16 (the keys are rounded from finite bf16 values), plus the zero key's
- * codes 0 / 8 at e = 0; there both unpacks must give the exact value's bf16 (the f32's high half: at most two significant bits)
- * and each other's bits. Outside it (a value past bf16's range, or a nonzero code at e = 0) the two may differ: counted, printed. */
+/* (f) tp8 loop LC5 (a), lever MXU: ds_mx4_unpack8_fast against ds_mx4_unpack8 and against the exact value's bf16, EXHAUSTIVELY over
+ * the words a key can hold -- every one of the 16 codes at each of a word's 8 nibbles (the other 7 nibbles another code each, so a
+ * nibble's bits are seen not to leak into its neighbours) at every scale byte e 1 .. 254 where all 8 values e2m1(c) 2^(e-127) are
+ * finite bf16 (entry_store's rule writes e >= 1, the scale floor, and from finite bf16 values e <= 253 with no code above 4 at 253),
+ * plus the zero key's words (codes 0 / 8) at e 0: there both unpacks must give every value's exact bf16 (the f32's high half: at most
+ * two significant bits; 2^-127 the subnormal 0x0040). The rest -- e 255 (OCP E8M0's NaN byte: never stored), a value past bf16's
+ * range, a nonzero code at e 0 (ds_mx4_bf16's exponent wraps and spills into the pair's other half there) -- is counted, not held. */
 int64_t mxu_unpack_exhaustive() {
     const char* nm = "MXU unpack, 16 codes x 8 nibbles x 256 scales";
     static const float kMag[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
-    int64_t in = 0, out = 0, bad_fast = 0, bad_old = 0, out_diff = 0;
+    int64_t in = 0, words_in = 0, words_out = 0, out_diff = 0, bad_fast = 0, bad_old = 0;
+    auto check_word = [&](uint32_t w, uint32_t e) {
+        uint32_t o[4], f[4];
+        r4d_emu_mx4_unpack(w, e, o, f);
+        bool dom = e >= 1 && e <= 254;
+        for (int n = 0; n < 8 && dom; ++n) {
+            const uint32_t m = (w >> (4 * n)) & 7u;
+            dom = std::ldexp((double)kMag[m], (int)e - 127) <= 0x1.FEp127;
+        }
+        if (e == 0) {
+            dom = true;
+            for (int n = 0; n < 8; ++n) dom = dom && ((w >> (4 * n)) & 7u) == 0u;
+        }
+        if (!dom) {
+            ++words_out;
+            for (int k = 0; k < 4; ++k) out_diff += o[k] != f[k];
+            return;
+        }
+        ++words_in;
+        for (int n = 0; n < 8; ++n) {
+            const uint32_t cn = (w >> (4 * n)) & 15u, m = cn & 7u;
+            const uint32_t ov = (o[n / 2] >> (16 * (n & 1))) & 0xffffu, fv = (f[n / 2] >> (16 * (n & 1))) & 0xffffu;
+            float vf = e >= 1 ? std::ldexp(kMag[m], (int)e - 127) : 0.0f;   /* exact (the subnormal 2^-127 too) */
+            if (cn & 8u) vf = -vf;
+            uint32_t u;
+            std::memcpy(&u, &vf, 4);
+            ++in;
+            bad_fast += fv != (u >> 16);
+            bad_old += ov != (u >> 16);
+        }
+    };
     for (uint32_t e = 0; e < 256; ++e)
         for (uint32_t c = 0; c < 16; ++c)
             for (int pos = 0; pos < 8; ++pos) {
                 uint32_t w = 0;
                 for (int n = 0; n < 8; ++n) w |= (n == pos ? c : (c * 5u + 3u * (uint32_t)n + 1u) & 15u) << (4 * n);
-                uint32_t o[4], f[4];
-                r4d_emu_mx4_unpack(w, e, o, f);
-                for (int n = 0; n < 8; ++n) {
-                    const uint32_t cn = (w >> (4 * n)) & 15u, m = cn & 7u;
-                    const uint32_t ov = (o[n / 2] >> (16 * (n & 1))) & 0xffffu, fv = (f[n / 2] >> (16 * (n & 1))) & 0xffffu;
-                    const double v = std::ldexp((double)kMag[m], (int)e - 127);
-                    const bool dom = e >= 1 ? v <= 0x1.FEp127 : m == 0u;
-                    if (!dom) {
-                        ++out;
-                        out_diff += ov != fv;
-                        continue;
-                    }
-                    ++in;
-                    float vf = std::ldexp(kMag[m], (int)e - 127);   /* exact (a subnormal at 2^-127 too) */
-                    if (cn & 8u) vf = -vf;
-                    uint32_t u;
-                    std::memcpy(&u, &vf, 4);
-                    const uint32_t ref = u >> 16;
-                    bad_fast += fv != ref;
-                    bad_old += ov != ref;
-                }
+                check_word(w, e);
             }
+    for (uint32_t w : { 0x00000000u, 0x88888888u, 0x80808080u, 0x08080808u, 0x80000008u }) check_word(w, 0u);   /* the zero key's words */
     expect(bad_fast == 0, nm, "the branch-free unpack differs from the exact value's bf16", bad_fast, in);
     expect(bad_old == 0, nm, "ds_mx4_unpack8 differs from the exact value's bf16 (the reference unpack)", bad_old, in);
-    expect(in > 0 && out > 0, nm, "the domain split is empty on one side", in, out);
-    std::printf("%-48s %lld values in the keys' domain: fast %lld / old %lld differ from the exact bf16; outside it (past bf16's "
-                "range or a nonzero code at e 0) %lld values, %lld of them differ between the forms\n", nm, (long long)in,
-                (long long)bad_fast, (long long)bad_old, (long long)out, (long long)out_diff);
+    expect(words_in > 30000 && words_out > 0, nm, "the domain split (of 32,773 words)", words_in, words_out);
+    std::printf("%-48s %lld words / %lld values a key can hold: fast %lld / old %lld differ from the exact bf16; %lld words outside (e 255, "
+                "past bf16's range, nonzero codes at e 0): %lld of their pair words differ between the forms\n", nm, (long long)words_in,
+                (long long)in, (long long)bad_fast, (long long)bad_old, (long long)words_out, (long long)out_diff);
     return bad_fast + bad_old;
 }
 
