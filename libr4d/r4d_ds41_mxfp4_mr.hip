@@ -1190,6 +1190,164 @@ __global__ __launch_bounds__(kXmThreads) void xm_wt_kernel(MxMrArgs A) { R4D_IKA
     XM_TL_IDLE(AB);
 }
 
+/* xm_wr_kernel (DRAFTER track 24.11.2026 round 181, lever DRB): xm_wt_kernel's 128-row units (WN waves x one 16-row tile) handed
+ * to the blocks as ONE CONTIGUOUS RANGE each -- block b takes units [U b / G, U (b + 1) / G) of the call's U = segments x
+ * ceil(N / (16 WN)) units, an expert's segments in turn and a segment's units in row order -- instead of 512-row items
+ * round-robin. r181a (item timeline, xeon, real routing at 40 / 48 tokens = the 8 / 16-sequence lanes): xm_wt PD 9 TS 4's
+ * 290-330 items on its 160 resident blocks are 1.8-2.1 rounds, its blocks end 32-37 us apart (an item is 36-38 us) and the
+ * call reads 538-570 GB/s over its span vs the GLU gate_up's 625-655. Here a block streams ~U / G units in one run (the
+ * activations restaged only where its range crosses a segment, the loads PD blocks ahead across the units) and the blocks end
+ * within one unit of each other.
+ * Exactness (rule A): each output is xm_wt_kernel's -- its wave's 16-row tile, blocks in K order, a block's two WMMAs from 0,
+ * one fma of its scale, one rounding (zeros for a dead slot); the range only moves which block computes it and when.
+ * MEASURED NOT KEPT (r181b / r181d-f, pfs in process, real routing, PFSHASH = xm_wt's at 5 / 10 / 20 / 40 / 48 tokens): us a pass
+ * (3 calls) xm_wt -> this form 80.7 -> 87.8, 120.8 -> 134.0, 199.6 -> 206.4, 269.5 -> 273.3, 250.1 -> 259.5 (152-164 VGPRs: 9 waves
+ * a SIMD, 128 blocks; at 10 waves (waves_per_eu, 8-9 VGPRs spilled, grid 160) 279.6 / 266.2 at 40 / 48); xm_wt pinned to the same
+ * 128 blocks = its 160-block time (268.9 / 250.5): the call is not bound by its round tail. Kept as a bench form (pin h 2057 /
+ * RADIANCE_DS41_DRAFTER_DRB=1 / drafter_mx + 10000), off by default. */
+template <int PD, int IL = 0>
+__global__ __launch_bounds__(kXmThreads) void xm_wr_kernel(MxMrArgs A) { R4D_IKA_ENTRY();
+    using Q = Mx<MX_FP4>;
+    constexpr int MT = 16;
+    R4D_DYN_LDS(r4d_u32x4, xm_lds);
+    uint8_t* const smem = (uint8_t*)xm_lds;
+    __shared__ int s_n, s_items;
+    const int lane = (int)threadIdx.x & 31, wave = (int)threadIdx.x >> 5;
+    const int nl = lane & 15, h = lane >> 4;
+    const int WN = (int)blockDim.x >> 5;
+    __shared__ uint32_t xw_tab[256];
+    uint32_t* const tab = xw_tab;
+    for (int b = (int)threadIdx.x; b < 256; b += (int)blockDim.x)
+        tab[b] = xw_bf(kMxValues[b & 15]) | (xw_bf(kMxValues[b >> 4]) << 16);
+    const XmLive L = xm_live(smem, A);
+    xm_count<MT>(A, L, &s_n, &s_items);   /* A.RB = 16 WN: an item of the count is one unit, A.nrg the units of a segment */
+    __syncthreads();
+    const int nlive = s_n, nunits = s_items;
+    uint8_t* const xs = smem + A.x_off;
+    const int UK = A.UK, NU = A.nrg;
+    int it = (int)(((long long)nunits * (long long)blockIdx.x) / (long long)gridDim.x);
+    const int iend = (int)(((long long)nunits * ((long long)blockIdx.x + 1)) / (long long)gridDim.x);
+    while (it < iend) {
+        /* unit `it` -> its expert (the last live expert whose units start at or before it), segment (segment-major), unit */
+        int lo = 0, hi = nlive - 1;
+        while (lo < hi) {
+            const int mid = (lo + hi + 1) >> 1;
+            if (__builtin_amdgcn_readfirstlane(L.c[mid]) <= it) lo = mid;
+            else hi = mid - 1;
+        }
+        /* uniform across the block: kept in scalar registers (the VGPR budget of 10 waves a SIMD = xm_wt's 160 resident blocks) */
+        const int local = __builtin_amdgcn_readfirstlane(it - L.c[lo]);
+        const int seg = local / NU, u0 = local - seg * NU;
+        const int run = min(iend - it, NU - u0);
+        it += run;
+        const int e = __builtin_amdgcn_readfirstlane(L.e[lo]);
+        const int s0 = __builtin_amdgcn_readfirstlane(L.s[lo]), sr = __builtin_amdgcn_readfirstlane(L.r[lo]);
+        const int r0 = s0 + seg * MT;
+        const int mc = min(r0 + MT, s0 + sr) - r0;
+        const int n0 = u0 * 16 * WN;
+        const uint8_t* wb = A.wtab ? A.wtab[e] : A.w + (long long)e * A.w_es;
+        auto rowp = [&](int t) -> const uint8_t* {
+            if constexpr (IL != 0) return wb + (long long)(min(n0 + (t * WN + wave) * 16 + nl, A.N - 1) >> 4) * UK * kXmIlTile;
+            return wb + (long long)min(n0 + (t * WN + wave) * 16 + nl, A.N - 1) * A.w_ld;
+        };
+        /* the load cursor (unit tl of the run, block bl) and the first PD blocks in flight before the set-up's round trips */
+        int tl = 0, bl = 0;
+        const uint8_t* lrow = rowp(0);
+        r4d_u32x4 raw[PD];
+        auto load = [&](r4d_u32x4& rw) {
+            if (tl < run) {
+                if constexpr (IL != 0) {
+                    const uint8_t* tp = lrow + (long long)bl * kXmIlTile;
+                    const uint64_t v = *(mx_gu64)(const void*)(tp + 8 * lane);
+                    rw[0] = (uint32_t)v; rw[1] = (uint32_t)(v >> 32);
+                    rw[2] = *(mx_gu8)(const void*)(tp + 256 + nl);
+                } else {
+                const uintptr_t pa = ((uintptr_t)(lrow + (long long)bl * Q::BB) & ~(uintptr_t)3) + 4 * h;
+                const mx_gu32 g = (mx_gu32)(const void*)pa;
+                rw[0] = g[0]; rw[1] = g[1]; rw[2] = g[2]; rw[3] = g[3];
+                }
+                if (++bl == UK) { bl = 0; ++tl; lrow = rowp(tl); }
+            }
+        };
+#pragma unroll
+        for (int k = 0; k < PD; ++k) load(raw[k]);
+        const bool lv = lane < mc && mx_moe_tok(A.sorted, r0 + lane, A.top_k, A.a_sorted, A.AR) >= 0;
+        const uint32_t bal = __builtin_amdgcn_ballot_w32(lv);
+        const uint32_t lm = (bal >> (8 * h)) & 0xffu;
+        if (bal == 0u) {   /* a segment of dead slots only: zeros over the run's rows (its loads land in registers nobody reads) */
+            const int nr = run * 16 * WN;
+            for (int idx = (int)threadIdx.x; idx < mc * nr; idx += (int)blockDim.x) {
+                const int m = idx / nr, n = n0 + (idx - m * nr);
+                if (n < A.N) mx_put(A.y + (long long)(r0 + m) * A.y_ld + n, 0.0f);
+            }
+            continue;
+        }
+        lds_barrier();
+        xw_stage<1>(A, xs, r0, mc, 1, 0, UK);
+        lds_barrier();
+        xw_v8f acc;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+        int tc = 0, bc = 0;
+        const uint8_t* crow = rowp(0);
+        const xw_v8f z = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+        const int NB = run * UK;   /* a multiple of PD (the launch declines UK % PD != 0): no tail check in the loop */
+#pragma unroll 1
+        for (int j0 = 0; j0 < NB; j0 += PD) {
+#pragma unroll
+            for (int k = 0; k < PD; ++k) {
+                {
+                    const r4d_u32x4 w = raw[k];
+                    uint32_t q0, q1;
+                    float d;
+                    if constexpr (IL != 0) {
+                        q0 = w[0]; q1 = w[1];
+                        d = mx_e8m0_half(w[2]);
+                    } else {
+                    const int sA = (int)(((uintptr_t)crow + 17u * (uintptr_t)bc) & 3u);
+                    const int sh = (sA + 1) & 3;
+                    const bool s3 = sA == 3;
+                    q0 = __builtin_amdgcn_alignbyte(w[1], s3 ? w[1] : w[0], sh);
+                    q1 = __builtin_amdgcn_alignbyte(w[3], s3 ? w[3] : w[2], sh);
+                    const uint32_t e0 = (w[0] >> (8 * sA)) & 0xffu;
+                    const uint32_t e1 = (uint32_t)__builtin_amdgcn_permlanex16((int)e0, (int)e0, 0x76543210, 0xfedcba98, false, false);
+                    d = mx_e8m0_half(h ? e1 : e0);
+                    }
+                    load(raw[k]);
+                    r4d_u32x4 bw0, bw1;
+#pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        bw0[p] = tab[(q0 >> (8 * p)) & 0xffu];
+                        bw1[p] = tab[(q1 >> (8 * p)) & 0xffu];
+                    }
+                    const uint8_t* xb = xs + bc * 1024;
+                    const r4d_u32x4 a0 = *(const r4d_u32x4*)(xb + ((0 * 2 + h) * 16 + nl) * 16);
+                    const r4d_u32x4 a1 = *(const r4d_u32x4*)(xb + ((1 * 2 + h) * 16 + nl) * 16);
+                    xw_v8f P = xw_wmma(a0, bw0, z);
+                    P = xw_wmma(a1, bw1, P);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) acc[i] = __builtin_fmaf(d, P[i], acc[i]);
+                    if (++bc == UK) {
+                        const int n = n0 + (tc * WN + wave) * 16 + nl;
+                        if (n < A.N) {
+#pragma unroll
+                            for (int i = 0; i < 8; ++i) {
+                                const int m = 8 * h + i;
+                                if (m < mc) mx_put(A.y + (long long)(r0 + m) * A.y_ld + n, ((lm >> i) & 1u) ? acc[i] : 0.0f);
+                            }
+                        }
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+                        bc = 0;
+                        ++tc;
+                        crow = rowp(tc);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /* xm_wq_kernel (DRAFTER track 18.11.2026; tools/dbench/pat.cpp): the WMMA form with the weight rows read in long runs. A lane
  * half reads its row's half of a 16-block super-step (blocks 8 h .. 8 h + 7: 136 contiguous bytes), so a row is visited 272
  * bytes at a time instead of a 16-byte window a block (pat on the drafter's gate_up rows, 12 live experts: 583 vs 140 GB/s;
@@ -1845,12 +2003,25 @@ int g_xm_cap = kXmMaxTokens;              /* the forms' token bound (bench hook 
 char g_xm_last[160];
 int g_xm_wm_slab = 0;                     /* WMMA form: LDS bytes of a slab (0: 16 KiB; bench hook) */
 int g_xm_il = 0;                          /* lever WIL (bench hook r4d_mx_mr_il): the weights are in the IL layout */
+int env_drafter_drb() {
+    const char* v = std::getenv("RADIANCE_DS41_DRAFTER_DRB");
+    const int on = v && !std::strcmp(v, "1") ? 1 : 0;
+    if (v && *v && !on && std::strcmp(v, "0"))
+        std::fprintf(stderr, "radiance: libr4d: RADIANCE_DS41_DRAFTER_DRB=%s is not 0 / 1: the routed down's xm_wt form\n", v);
+    if (on)
+        std::fprintf(stderr, "radiance: libr4d: the routed down (K < 2048) takes lever DRB's range form (RADIANCE_DS41_DRAFTER_DRB=1, "
+                             "drafter_mx + 10000 in process: each block one contiguous range of 128-row units; the same bits)\n");
+    return on;
+}
+int g_xm_drb = env_drafter_drb();         /* lever DRB (round 181): xm_wr_kernel for the routed down */
 
 }  // namespace
 
 int r4d_mx_mr_on() { return g_xm_pin != 0 ? 1 : g_xm_on; }
 void r4d_mx_mr_set(int on) { g_xm_on = on >= 2 && on <= 7 ? on : (on ? 1 : 0); }
 int r4d_mx_mr_get() { return g_xm_on; }
+void r4d_mx_drb_set(int on) { g_xm_drb = on == 1 ? 1 : 0; }
+int r4d_mx_drb_get() { return g_xm_drb; }
 
 #ifdef R4D_GLU_DBG
 int g_glu_dbg = 0;
@@ -1919,7 +2090,9 @@ static int xm_wm_moe(RadStream s, const R4dMxMrCall& c, int WR, int NT, int PD, 
 
 /* The sequential-tile form's launch (lever DTS; drafter_mx 2's bytes): WN waves, TS 16-row tiles a wave in sequence, segments
  * of up to 16 rows, the whole K's activations in one slab (declines K above ~60 blocks). */
+static int xm_wr_moe(RadStream s, const R4dMxMrCall& c, int gridcap, int il);
 static int xm_wt_moe(RadStream s, const R4dMxMrCall& c, int PD, int TS, int WN, int gridcap, int il = g_xm_il) {
+    if (TS == 0 && PD == 9 && WN == 8) return xm_wr_moe(s, c, gridcap, il);   /* lever DRB (pin h 2057): the range form */
     if (!xm_has_t(PD, TS) || (WN != 1 && WN != 2 && WN != 4 && WN != 8)) return R4D_MX_MR_DECLINE;
     MxMrArgs A{};
     A.x = c.x; A.x_ld = c.x_ld; A.w = c.w; A.wtab = c.wtab; A.w_ld = c.w_ld; A.w_es = c.w_es;
@@ -1947,6 +2120,37 @@ static int xm_wt_moe(RadStream s, const R4dMxMrCall& c, int PD, int TS, int WN, 
         return xm_launch_til(s, PD, TS, A, (unsigned)grid, 32u * WN, (unsigned)lds);
     }
     return xm_launch_t(s, PD, TS, A, (unsigned)grid, 32u * WN, (unsigned)lds);
+}
+
+/* Lever DRB's launch (xm_wr_kernel, PD 9, 8 waves): xm_wt_moe's arguments with 128-row units (RB 128, nrg = units a segment)
+ * and the grid at the blocks the card holds at once (every block's range runs from the start; gridcap > 0 pins it). */
+static int xm_wr_moe(RadStream s, const R4dMxMrCall& c, int gridcap, int il) {
+    constexpr int WN = 8;
+    MxMrArgs A{};
+    A.x = c.x; A.x_ld = c.x_ld; A.w = c.w; A.wtab = c.wtab; A.w_ld = c.w_ld; A.w_es = c.w_es;
+    A.y = c.y; A.y_ld = c.y_ld; A.sorted = c.sorted; A.off = c.off;
+    A.T = c.T; A.N = c.N; A.K = c.K; A.n_expert = c.n_expert; A.top_k = c.top_k; A.a_sorted = c.a_sorted;
+    A.AR = c.AR; A.x_al = c.x_al;
+    A.UK = c.K / 32;
+    A.NS = A.UK;
+    A.SS = A.UK;
+    A.RB = WN * 16;
+    A.nrg = (c.N + A.RB - 1) / A.RB;
+    A.live_cap = c.n_expert < c.T ? c.n_expert : c.T;
+    A.live_off = kXwTab;
+    A.x_off = (int)(kXwTab + (4LL * A.live_cap * 4 + 15) / 16 * 16);
+    const long long lds = A.x_off + (long long)A.UK * 1024;
+    if (lds > 65536 || (il && c.N % 16) || A.UK % 9) return R4D_MX_MR_DECLINE;   /* the kernel's loop takes whole PD groups */
+    int nb = 0;
+    const hipError_t oc = il ? hipOccupancyMaxActiveBlocksPerMultiprocessor(&nb, xm_wr_kernel<9, 1>, 32 * WN, (size_t)lds)
+                             : hipOccupancyMaxActiveBlocksPerMultiprocessor(&nb, xm_wr_kernel<9, 0>, 32 * WN, (size_t)lds);
+    long long grid = gridcap > 0 ? gridcap : (oc == hipSuccess && nb > 0 ? (long long)nb * xm_cu_count() : 32LL * xm_cu_count());
+    const long long est = (long long)A.live_cap * A.nrg;   /* units when every live expert has one segment (more: more units) */
+    if (grid > est) grid = est;
+    if (grid < 1) grid = 1;
+    std::snprintf(g_xm_last, sizeof g_xm_last, "wmma-range%s PD9 WN8 RB128 (DRB) grid %lld lds %lld", il ? "-IL" : "", grid, lds);
+    if (il) return R4D_EMIT(s, (xm_wr_kernel<9, 1>), dim3((unsigned)grid), dim3(32u * WN), (unsigned)lds, A);
+    return R4D_EMIT(s, (xm_wr_kernel<9, 0>), dim3((unsigned)grid), dim3(32u * WN), (unsigned)lds, A);
 }
 
 /* The long-run WMMA form's launch (rule B): 8 waves of one 16-row tile, segments of up to 16 NT rows, super-steps of 16 blocks. */
@@ -2049,6 +2253,10 @@ int r4d_mx_mr_moe(RadStream s, const R4dMxMrCall& c) {
          * us a pass (-22..-25 %), pass 1,065-1,129 -> 982-1,031 (-7.8..-9.2 %) at 32 and 40 tokens; bytes IDENTICAL to mx 2. */
         /* drafter_mx 6 (round 28, lever XPG): 5's forms at the resident grid (xm_pg_grid) -- the same bytes. */
         if (g_xm_on >= 5 && c.K < 2048) {
+            if (g_xm_drb) {   /* lever DRB: the range form (the same bits) */
+                const int r = xm_wr_moe(s, c, 0, g_xm_il);
+                if (r != R4D_MX_MR_DECLINE) return r;
+            }
             const int t = xm_wt_moe(s, c, 9, 4, 8, 0);
             if (t != R4D_MX_MR_DECLINE) return t;
         }
@@ -2118,6 +2326,10 @@ int r4d_mx_mr_moe_il(RadStream s, const R4dMxMrCall& c) {
     if (c.tokens < 1 || c.tokens > kXmMaxTokens || c.T < 1 || c.N < 16 || c.N % 16 || c.K < 32 || c.K % 32 || c.n_expert < 1)
         return R4D_MX_MR_DECLINE;
     if (c.K < 2048) {
+        if (g_xm_drb) {   /* lever DRB: the range form (the same bits) */
+            const int r = xm_wr_moe(s, c, 0, 1);
+            if (r != R4D_MX_MR_DECLINE) return r;
+        }
         const int t = xm_wt_moe(s, c, 9, 4, 8, 0, 1);
         if (t != R4D_MX_MR_DECLINE) return t;
     }

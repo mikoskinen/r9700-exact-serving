@@ -45,5 +45,9 @@ int r4d_mx_mr_moe_il(RadStream s, const R4dMxMrCall& c);
 /* The runtime switch (drafter_mx): 0 off, 1 on. */
 void r4d_mx_mr_set(int on);
 int r4d_mx_mr_get();
+/* Lever DRB (DRAFTER round 181): the routed down (K < 2048) in xm_wr_kernel's range form -- drafter_mx + 10000 in process, or
+ * RADIANCE_DS41_DRAFTER_DRB=1 at load; 0 = xm_wt_kernel PD 9 TS 4 (today). The same output bits either way (rule A). */
+void r4d_mx_drb_set(int on);
+int r4d_mx_drb_get();
 
 #endif
