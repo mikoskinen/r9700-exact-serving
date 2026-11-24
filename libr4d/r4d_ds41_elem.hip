@@ -1270,7 +1270,7 @@ unsigned* ds_mix_ctr(RadStream s, const void* out) { return r4d_8a8_split_ctr(s,
 
 template <int HC>
 int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const MixOut& o, long rows,
-             void* scratch, int64_t scratch_bytes) {
+             void* scratch, int64_t scratch_bytes, bool fin_call = false) {
     constexpr int MIX = HC * (HC + 2);
     const long chunks = mix_chunks(o.width);
     const int64_t need = (int64_t)rows * chunks * (MIX + 1) * (int64_t)sizeof(float);
@@ -1287,7 +1287,9 @@ int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const Mi
         const long groups = (rows + RSel - 1) / RSel, gy = grid_rows(groups);
         /* lever FUSE-M: ds41_mix_fin 1 takes FIN at decode heights (rows <= kMixFinRows) where mix_wv's wide form is not
          * asked for */
-        const bool fin_sw = !ds_mix_fuse_on() && rows <= kMixFinRows && mix_fin_now() > 0 &&
+        /* lever MXA (DRAFTER track round 149): a call with param fin 1 takes the same FIN form at those heights whatever
+         * ds41_mix_fin says (the DSpark stage's attention mix issued unordered behind its all-reduce, one launch) */
+        const bool fin_sw = !ds_mix_fuse_on() && rows <= kMixFinRows && (mix_fin_now() > 0 || fin_call) &&
                             !(HC == 4 && rows <= 8 && mix_wv_now() % 1000 != 0);
         unsigned* const ctr = (ds_mix_fuse_on() || fin_sw) && gy <= (long)kDsMixCtr ? ds_mix_ctr(stream, o.pre) : nullptr;
 #define MIX_SPLIT(RS, TS)                                                                          \
@@ -1378,7 +1380,7 @@ bool mix_params(const RadArgs* a, long* n, long* hc, long* iters, float* eps, fl
            *heps >= 0;
 }
 
-int mhc_mix_body(const RadArgs* a, RadStream stream) {
+int mhc_mix_body(const RadArgs* a, RadStream stream, bool fc = false) {
     if (!a || a->n_t < 7) return RAD_E_INVAL;
     long n, hc, iters;
     float eps, heps;
@@ -1414,14 +1416,17 @@ int mhc_mix_body(const RadArgs* a, RadStream stream) {
     o.iters = (int)iters;
     o.eps = eps;
     o.heps = heps;
+    /* lever MXA: fc (op mhc_mix_fin) = the one-launch FIN form where mix_emit can take it (<= kMixFinRows rows, scratch, a
+     * counter block); mhc_mix = the switch's choice, as before */
+    if (fc && rows > kMixFinRows) return R4D_NO(RAD_E_SHAPE);
     switch (hc) {
-        case 2: return mix_emit<2>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes);
-        case 3: return mix_emit<3>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes);
-        case 4: return mix_emit<4>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes);
-        case 5: return mix_emit<5>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes);
-        case 6: return mix_emit<6>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes);
-        case 7: return mix_emit<7>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes);
-        case 8: return mix_emit<8>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes);
+        case 2: return mix_emit<2>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes, fc);
+        case 3: return mix_emit<3>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes, fc);
+        case 4: return mix_emit<4>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes, fc);
+        case 5: return mix_emit<5>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes, fc);
+        case 6: return mix_emit<6>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes, fc);
+        case 7: return mix_emit<7>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes, fc);
+        case 8: return mix_emit<8>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes, fc);
         default: return R4D_NO(RAD_E_SHAPE);
     }
 }
@@ -4541,6 +4546,9 @@ extern "C" void r4d_wq_pin(int v) { g_wq_pin.store(v, std::memory_order_relaxed)
 /* Lever QG8's bench pin (g_qg8_pin: -1 the rule, 0 the one-column kernel). */
 extern "C" void r4d_qg8_pin(int v) { g_qg8_pin.store(v, std::memory_order_relaxed); }
 extern "C" int r4d_rad_mhc_mix(const RadArgs* a, RadStream s) { return mhc_mix_body(a, s); }
+/* levers MXA (DRAFTER round 149) / MXG (round 172: the DSpark stage's ffn mix at <= 10 rows): the same op in its one-launch FIN
+ * form at <= kMixFinRows rows */
+extern "C" int r4d_rad_mhc_mix_fin(const RadArgs* a, RadStream s) { return mhc_mix_body(a, s, true); }
 extern "C" void r4d_ds41_mix_fuse_force(int on) { g_mix_fuse_force.store(on, std::memory_order_relaxed); }
 /* Lever 1U-MX (ds41-int11): the fn4 switch ds41_mix_wv (r4d_ds41_ggml.hip's rad_fn4_*) and its counters. */
 bool r4d_mix_wv_known(int v) { return mix_wv_known(v); }
