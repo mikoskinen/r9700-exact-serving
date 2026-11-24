@@ -591,6 +591,8 @@ public:
     int64_t checkpoint_bytes() const { return checkpoint_bytes_; }
     int64_t checkpoint_slots() const { return ck_store_ ? ck_store_->capacity() : 0; }
     int64_t free_checkpoint_slots() const { return ck_store_ ? ck_store_->free_slots() : 0; }
+    /* IDEAS lever SDT: the whole store (every rank's shard a slot), for the disk tier's copies */
+    HostArena* checkpoint_store() const { return ck_store_; }
     int  alloc_checkpoint(int32_t* slot_out);
     void free_checkpoint(int32_t slot);
     void* checkpoint_ptr(int32_t slot) const;

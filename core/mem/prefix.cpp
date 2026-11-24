@@ -314,7 +314,9 @@ PrefixCache::deepest_ckpt(const std::vector<BlockHash>& hs, int64_t limit,
     auto best = ck_by_prefix_.end();
     for (auto it = ck_by_prefix_.begin(); it != ck_by_prefix_.end(); ++it) {
         const Ckpt& c = it->second;
-        if (!c.valid || c.slot < 0 || c.pos <= 0 || c.pos > limit || c.pos % block_size_ != 0 ||
+        /* lever SDT: a disk-resident snapshot (no slot, its copy written) counts unless the caller asked for memory only */
+        const bool here = c.slot >= 0 || (disk_ && !sdt_mem_only_ && c.disk >= 0 && !c.writing);
+        if (!c.valid || !here || c.pos <= 0 || c.pos > limit || c.pos % block_size_ != 0 ||
             c.pos / block_size_ > (int64_t)hs.size())
             continue;
         /* fn4 resume_cold: only where this prompt's cold prefill starts a chunk (HitCap::resume_at) */
@@ -561,7 +563,28 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
         hit.n_linear_tokens = hit.n_attn_tokens;
         return hit;
     }
-    const auto best = deepest(hit.n_attn_tokens);
+    disk_poll();   /* lever SDT */
+    auto best = deepest(hit.n_attn_tokens);
+    /* lever SDT: the deepest snapshot is on disk -- read back into a slot where the read pays against the deepest in memory
+     * (CkDisk::pays: read time < half the prefill time of the tokens it saves), else the deepest in memory */
+    if (best != ck_by_prefix_.end() && best->second.slot < 0) {
+        sdt_mem_only_ = true;
+        const auto mem = deepest(hit.n_attn_tokens);
+        sdt_mem_only_ = false;
+        const int64_t mem_pos = mem == ck_by_prefix_.end() ? 0 : mem->second.pos;
+        const BlockHash bk = best->first;
+        bool got = false;
+        if (disk_->pays(best->second.pos - mem_pos, sdt_pf_))
+            got = const_cast<PrefixCache*>(this)->sdt_fetch(best->second, bk);
+        if (!got) {
+            ++stats_.sdt_declined;
+            sdt_mem_only_ = true;
+            best = deepest(hit.n_attn_tokens);   /* again: a fetch's eviction may have taken the memory one */
+            sdt_mem_only_ = false;
+        } else {
+            best = ck_by_prefix_.find(bk);
+        }
+    }
     if (best == ck_by_prefix_.end()) {
         ++stats_.ckpt_misses;
         return hit;
@@ -1366,7 +1389,20 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
                 (long long)pos, (long long)block_size_);
         return RAD_E_INVAL;
     }
+    disk_poll();
     auto existing = ck_by_prefix_.find(prefix);
+    /* lever SDT: a disk-resident record (no slot) is retired and reserved afresh; one whose slot is being written to disk
+     * refuses the re-reservation (its save would change the bytes under the writer) */
+    if (existing != ck_by_prefix_.end() && existing->second.slot < 0 && existing->second.disk >= 0) {
+        const uint64_t sess = existing->second.session;
+        retire_ckpt(existing);
+        unindex_ckpt(sess, prefix);
+        existing = ck_by_prefix_.end();
+    }
+    if (existing != ck_by_prefix_.end() && existing->second.writing) {
+        ++stats_.sdt_busy;
+        return RAD_E_FULL;
+    }
     if (existing != ck_by_prefix_.end()) {
         /* UNR3: another request computed this snapshot, and it (with its overlay) rests on that request's copies; a save
          * of this request's state into its slot would rest on this one's. The slot keeps its state (the same chain's). */
@@ -1391,72 +1427,14 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
 
     int32_t slot = -1;
     if (kv_->alloc_checkpoint(&slot) < 0) {
-        /* Run retention over every session. Iterate a copy of the keys: retain() erases sessions
-         * it empties. */
-        std::vector<uint64_t> sessions;
-        sessions.reserve(ck_by_session_.size());
-        for (const auto& s : ck_by_session_) sessions.push_back(s.first);
-        for (uint64_t s : sessions) retain(s);
-        if (kv_->alloc_checkpoint(&slot) < 0) {
-            /* Evict the least recently used snapshot, where a use is its reservation or a lookup
-             * resuming from it, and never one handed out or reserved this step (its admission
-             * restores from the slot ahead of the step; the save lands in it after). A tip gets
-             * no protection beyond its recency: sessions are request ids, and a client that
-             * rewrites its last message leaves one tip per turn that no later turn reaches, while
-             * the anchor every turn resumes from is used each turn. */
-            const Ckpt* victim = nullptr;
-            if (retain_order_ == 0) {
-            for (const auto& kvp : ck_by_prefix_) {
-                if (handed(kvp.first) || reserved(kvp.first)) continue;
-                if (!victim || kvp.second.used < victim->used) victim = &kvp.second;
-            }
-            } else if (retain_order_ == 1) {
-                /* lever DER 1: the session whose newest use is oldest (its demand epoch), then its shallowest snapshot
-                 * that may go, its tip only when nothing shallower may */
-                std::unordered_map<uint64_t, uint64_t> demand;
-                for (const auto& kvp : ck_by_prefix_) {
-                    uint64_t& d = demand[kvp.second.session];
-                    d = std::max(d, kvp.second.used);
-                }
-                for (const auto& kvp : ck_by_prefix_) {
-                    if (handed(kvp.first) || reserved(kvp.first)) continue;
-                    const Ckpt& c = kvp.second;
-                    if (!victim) { victim = &c; continue; }
-                    const uint64_t dc = demand[c.session], dv = demand[victim->session];
-                    if (dc != dv) { if (dc < dv) victim = &c; continue; }
-                    if (c.session != victim->session) { if (c.session < victim->session) victim = &c; continue; }
-                    if (c.pos < victim->pos) victim = &c;
-                }
-            } else {
-                /* lever DER 2: the least recently used snapshot below its session's tip; a tip only when all left are */
-                const Ckpt* tip_victim = nullptr;
-                for (const auto& kvp : ck_by_prefix_) {
-                    if (handed(kvp.first) || reserved(kvp.first)) continue;
-                    const Ckpt& c = kvp.second;
-                    const Ckpt*& v = is_tip(c) ? tip_victim : victim;
-                    if (!v || c.used < v->used) v = &c;
-                }
-                if (!victim) victim = tip_victim;
-            }
-            if (!victim) {
-                ++stats_.ckpt_refused;
-                RAD_DEBUG("prefix cache: no snapshot at %lld for session %llu: every one of the "
-                          "%lld slots was handed out this step or awaits its save", (long long)pos,
-                          (unsigned long long)session, (long long)ck_by_prefix_.size());
-                return RAD_E_FULL;
-            }
-            RAD_DEBUG("prefix cache: store full, snapshot at %lld of session %llu (%s) evicted "
-                      "as the least recently used, unused for %.1f s", (long long)victim->pos,
-                      (unsigned long long)victim->session,
-                      is_tip(*victim) ? "its tip" : "below its tip", idle_s(victim->used_ns));
-            const BlockHash vh = victim->prefix;
-            const uint64_t vs = victim->session;
-            retire_ckpt(ck_by_prefix_.find(vh));
-            ++stats_.ckpt_evictions;
-            ++stats_.ckpt_lru;
-            unindex_ckpt(vs, vh);
-            if (kv_->alloc_checkpoint(&slot) < 0) { ++stats_.ckpt_refused; return RAD_E_FULL; }
+        if (!evict_one_slot()) {
+            ++stats_.ckpt_refused;
+            RAD_DEBUG("prefix cache: no snapshot at %lld for session %llu: every one of the %lld slots was handed out "
+                      "this step, awaits its save or is being written", (long long)pos, (unsigned long long)session,
+                      (long long)ck_by_prefix_.size());
+            return RAD_E_FULL;
         }
+        if (kv_->alloc_checkpoint(&slot) < 0) { ++stats_.ckpt_refused; return RAD_E_FULL; }
     }
 
     Ckpt c;
@@ -1471,6 +1449,176 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
     reserved_.push_back(prefix);
     *slot_out = slot;
     return RAD_OK;
+}
+
+/* The full store's eviction (reserve_checkpoint; lever SDT's fetch too): retention over every session, then, if that freed no
+ * slot, one victim by the retain order. A snapshot holding no slot (disk-resident) or whose slot is being written (lever SDT)
+ * is no victim. A victim with its disk copy gives up its slot and keeps its record (lever SDT). True when a slot is free. */
+bool PrefixCache::evict_one_slot() {
+    {
+        /* Run retention over every session. Iterate a copy of the keys: retain() erases sessions
+         * it empties. */
+        std::vector<uint64_t> sessions;
+        sessions.reserve(ck_by_session_.size());
+        for (const auto& s : ck_by_session_) sessions.push_back(s.first);
+        for (uint64_t s : sessions) retain(s);
+        if (kv_->free_checkpoint_slots() > 0) return true;
+    }
+    /* Evict the least recently used snapshot, where a use is its reservation or a lookup
+     * resuming from it, and never one handed out or reserved this step (its admission
+     * restores from the slot ahead of the step; the save lands in it after). A tip gets
+     * no protection beyond its recency: sessions are request ids, and a client that
+     * rewrites its last message leaves one tip per turn that no later turn reaches, while
+     * the anchor every turn resumes from is used each turn. */
+    auto may_go = [&](const std::pair<const BlockHash, Ckpt>& kvp) {
+        return !handed(kvp.first) && !reserved(kvp.first) && kvp.second.slot >= 0 && !kvp.second.writing;
+    };
+    const Ckpt* victim = nullptr;
+    if (retain_order_ == 0) {
+        for (const auto& kvp : ck_by_prefix_) {
+            if (!may_go(kvp)) continue;
+            if (!victim || kvp.second.used < victim->used) victim = &kvp.second;
+        }
+    } else if (retain_order_ == 1) {
+        /* lever DER 1: the session whose newest use is oldest (its demand epoch), then its shallowest snapshot
+         * that may go, its tip only when nothing shallower may */
+        std::unordered_map<uint64_t, uint64_t> demand;
+        for (const auto& kvp : ck_by_prefix_) {
+            uint64_t& d = demand[kvp.second.session];
+            d = std::max(d, kvp.second.used);
+        }
+        for (const auto& kvp : ck_by_prefix_) {
+            if (!may_go(kvp)) continue;
+            const Ckpt& c = kvp.second;
+            if (!victim) { victim = &c; continue; }
+            const uint64_t dc = demand[c.session], dv = demand[victim->session];
+            if (dc != dv) { if (dc < dv) victim = &c; continue; }
+            if (c.session != victim->session) { if (c.session < victim->session) victim = &c; continue; }
+            if (c.pos < victim->pos) victim = &c;
+        }
+    } else {
+        /* lever DER 2: the least recently used snapshot below its session's tip; a tip only when all left are */
+        const Ckpt* tip_victim = nullptr;
+        for (const auto& kvp : ck_by_prefix_) {
+            if (!may_go(kvp)) continue;
+            const Ckpt& c = kvp.second;
+            const Ckpt*& v = is_tip(c) ? tip_victim : victim;
+            if (!v || c.used < v->used) v = &c;
+        }
+        if (!victim) victim = tip_victim;
+    }
+    if (!victim) return false;
+    RAD_DEBUG("prefix cache: store full, snapshot at %lld of session %llu (%s) evicted "
+              "as the least recently used, unused for %.1f s", (long long)victim->pos,
+              (unsigned long long)victim->session,
+              is_tip(*victim) ? "its tip" : "below its tip", idle_s(victim->used_ns));
+    const BlockHash vh = victim->prefix;
+    const uint64_t vs = victim->session;
+    ++stats_.ckpt_evictions;
+    ++stats_.ckpt_lru;
+    if (!sdt_spill(vh)) {
+        retire_ckpt(ck_by_prefix_.find(vh));
+        unindex_ckpt(vs, vh);
+    }
+    return kv_->free_checkpoint_slots() > 0;
+}
+
+/* ------------------------------------------------------------------ lever SDT (core/mem/ckdisk.h) */
+int PrefixCache::open_disk_tier(const std::string& path, int64_t cap_bytes, double prefill_tok_s) {
+    disk_.reset();
+    sdt_by_tag_.clear();
+    HostArena* a = kv_ ? kv_->checkpoint_store() : nullptr;
+    if (!a || !a->enabled() || !has_linear_) return RAD_E_UNSUPPORTED;
+    auto d = std::make_unique<CkDisk>();
+    const int st = d->open(path, cap_bytes, a->slot_bytes());
+    if (st != RAD_OK) return st;
+    disk_ = std::move(d);
+    if (prefill_tok_s > 0) sdt_pf_ = prefill_tok_s;
+    return RAD_OK;
+}
+
+void PrefixCache::disk_poll() const {
+    if (!disk_) return;
+    for (const CkDisk::Done& d : disk_->done()) {
+        auto t = sdt_by_tag_.find(d.tag);
+        auto it = t == sdt_by_tag_.end() ? ck_by_prefix_.end() : ck_by_prefix_.find(t->second);
+        if (it == ck_by_prefix_.end() || it->second.disk != d.ext || it->second.disk_tag != d.tag) {
+            /* its record went while it was written: the extent is nobody's */
+            if (d.ok) disk_->release(d.ext, d.tag);
+            if (t != sdt_by_tag_.end()) sdt_by_tag_.erase(t);
+            continue;
+        }
+        it->second.writing = false;
+        if (d.ok) {
+            if (++stats_.sdt_written % 256 == 1)
+                RAD_INFO("snapshot disk tier (lever SDT): %lld written, %lld spilled (slot given up, kept on disk), %lld read "
+                         "back, %lld declined by the rule, %lld lost to the ring, %lld re-reservations refused while writing",
+                         (long long)stats_.sdt_written, (long long)stats_.sdt_spilled, (long long)stats_.sdt_fetched,
+                         (long long)stats_.sdt_declined, (long long)stats_.sdt_lost, (long long)stats_.sdt_busy);
+        } else {
+            it->second.disk = -1;
+            sdt_by_tag_.erase(t);
+        }
+    }
+}
+
+void PrefixCache::sdt_write(Ckpt& c, const BlockHash& key) {
+    HostArena* a = kv_->checkpoint_store();
+    if (!disk_ || !a || c.slot < 0 || c.writing || c.disk >= 0 || c.overlay != 0) return;
+    const uint64_t tag = sdt_tag(key) ^ ((uint64_t)c.made << 1);
+    uint64_t old = 0;
+    const int32_t ext = disk_->claim(tag, &old);
+    if (ext < 0) return;
+    if (old != 0) {   /* the ring's oldest extent: its record loses its disk copy (a disk-only one goes) */
+        auto t = sdt_by_tag_.find(old);
+        if (t != sdt_by_tag_.end()) {
+            auto it = ck_by_prefix_.find(t->second);
+            sdt_by_tag_.erase(t);
+            if (it != ck_by_prefix_.end() && it->second.disk_tag == old) {
+                it->second.disk = -1;
+                if (it->second.slot < 0) {
+                    const uint64_t sess = it->second.session;
+                    const BlockHash h = it->first;
+                    retire_ckpt(it);
+                    unindex_ckpt(sess, h);
+                    ++stats_.sdt_lost;
+                }
+            }
+        }
+    }
+    c.disk = ext;
+    c.disk_tag = tag;
+    c.writing = true;
+    sdt_by_tag_[tag] = key;
+    disk_->write_async(ext, tag, a->at(c.slot));
+}
+
+bool PrefixCache::sdt_spill(const BlockHash& key) {
+    if (!disk_) return false;
+    auto it = ck_by_prefix_.find(key);
+    if (it == ck_by_prefix_.end() || it->second.disk < 0 || it->second.writing || it->second.slot < 0) return false;
+    if (tiers_) tiers_->release_snapshot(key);
+    kv_->free_checkpoint(it->second.slot);
+    it->second.slot = -1;
+    ++stats_.sdt_spilled;
+    return true;
+}
+
+bool PrefixCache::sdt_fetch(Ckpt& c, const BlockHash& key) {
+    HostArena* a = kv_->checkpoint_store();
+    if (!disk_ || !a || c.slot >= 0 || c.disk < 0 || c.writing) return false;
+    int32_t slot = -1;
+    if (kv_->alloc_checkpoint(&slot) < 0) {
+        if (!evict_one_slot() || kv_->alloc_checkpoint(&slot) < 0) return false;
+    }
+    if (!disk_->read(c.disk, c.disk_tag, a->at(slot))) {
+        kv_->free_checkpoint(slot);
+        return false;
+    }
+    c.slot = slot;
+    if (tiers_) tiers_->note_snapshot(key, slot, c.pos);
+    ++stats_.sdt_fetched;
+    return true;
 }
 
 void PrefixCache::commit_checkpoint(const BlockHash& prefix) {
@@ -1496,12 +1644,15 @@ void PrefixCache::commit_checkpoint(const BlockHash& prefix) {
     it->second.valid = true;
     /* Tell the tiers (for the session view) only now that the slot holds this state. */
     if (tiers_) tiers_->note_snapshot(prefix, it->second.slot, it->second.pos);
+    /* lever SDT: written through, behind the step (the slot stays busy until the write completes) */
+    if (disk_) { it->second.disk = -1; sdt_write(it->second, prefix); }
 }
 
 
 /* ------------------------------------------------------------------ the linear half of a session */
 
 void PrefixCache::begin_step() {
+    disk_poll();   /* lever SDT */
     handed_.clear();
     reserved_.clear();
     /* F72: snapshots found unrested while handed out or reserved: their step is over (read, or saved and committed). */
@@ -1547,6 +1698,11 @@ void PrefixCache::retire_ckpt(std::unordered_map<BlockHash, Ckpt, BlockHashHash>
     if (it == ck_by_prefix_.end()) return;
     /* The tiers record the slot for the session view and must stop naming it before it is reused. */
     if (tiers_) tiers_->release_snapshot(it->first);
+    /* lever SDT: a written extent goes back to the ring (one being written goes at its completion, disk_poll) */
+    if (disk_ && it->second.disk >= 0 && !it->second.writing) {
+        disk_->release(it->second.disk, it->second.disk_tag);
+        sdt_by_tag_.erase(it->second.disk_tag);
+    }
     if (it->second.slot >= 0) kv_->free_checkpoint(it->second.slot);
     unr3_detach(it->second, it->first);   /* UNR3: the last snapshot on an overlay releases its blocks */
     ck_by_prefix_.erase(it);

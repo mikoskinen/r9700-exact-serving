@@ -42,6 +42,7 @@
  */
 #pragma once
 #include "mem/kv.h"
+#include "mem/ckdisk.h"
 #include "rad_core.h"
 
 #include <algorithm>
@@ -289,6 +290,14 @@ public:
      * first: the least recently used snapshot that is NOT its session's tip; a tip only when every remaining one is. */
     void set_retain_order(int mode) { retain_order_ = mode < 0 || mode > 2 ? 0 : mode; }
     int  retain_order() const { return retain_order_; }
+    /* IDEAS track lever SDT (core/mem/ckdisk.h; ~/gpu/ds41/tp8/ideas/STATE.md item 9): a disk tier under the snapshot store
+     * (RADIANCE_CK_DISK=path:GiB[:prefill tok/s], the engine opens it on a one-node start). Committed snapshots are written
+     * through; a full store's victim with its disk copy keeps its record (disk-resident, no slot); a lookup whose deepest
+     * snapshot is disk-resident reads it back into a slot where the read pays (CkDisk::pays). Off = today. */
+    int  open_disk_tier(const std::string& path, int64_t cap_bytes, double prefill_tok_s);
+    CkDisk* disk_tier() { return disk_.get(); }
+    /* lever SDT: the writes that completed (the owner's thread; begin_step, reserve_checkpoint and lookup call it) */
+    void disk_poll() const;
     int  unrest_mode() const { return unrest_; }
     /* qfn-on-ds F81 lever UNR3 (Qwen loop round 55, QUEUE Q102; RADIANCE_PREFIX_UNREST=3): nothing is retired and nothing is
      * compared. Where the cache keeps another publisher's copy of an entry this request's own snapshots rest on, insert()
@@ -545,6 +554,10 @@ public:
         int64_t kow_unindexed = 0;   /* round 57: kept entries served from the own copy with no indexed entry there */
         /* round 65 PCW (fn4 pc_walk): chain entries an insert / lookup found once and kept for its later passes */
         int64_t walk_kept = 0;
+        /* lever SDT: snapshots written to disk, slots given up with the record kept on disk, disk-resident snapshots read
+         * back, reads the rule declined (or that failed), disk-only records lost to the ring, re-reservations refused while
+         * their slot was being written */
+        int64_t sdt_written = 0, sdt_spilled = 0, sdt_fetched = 0, sdt_declined = 0, sdt_lost = 0, sdt_busy = 0;
     };
     const Stats& stats() const { return stats_; }
 
@@ -595,6 +608,10 @@ private:
          * the request a reservation by another session hands it to at its commit, 0 = none */
         uint64_t  sealed = 0;
         uint64_t  next_owner = 0;
+        /* lever SDT: its disk extent (-1 none), being written (the slot must not be reused), its disk tag */
+        int32_t   disk = -1;
+        bool      writing = false;
+        uint64_t  disk_tag = 0;
     };
     /* KOW: what keep_own kept for a parked request -- chain entry indexes (ascending), their blocks entry-major in
      * entry_groups_ order (one reference each), the seal (`clock_` at the park) */
@@ -691,6 +708,16 @@ private:
     /* The deepest valid snapshot on the chain `hs` at or below `limit` tokens; end() if none.
      * Checkpoints sit on any block boundary (the interval or a prompt's tail), so this walks the
      * snapshots, a few hundred, rather than the chain's blocks. */
+    /* lever SDT */
+    std::unique_ptr<CkDisk> disk_;
+    double sdt_pf_ = 8000.0;
+    mutable bool sdt_mem_only_ = false;
+    mutable std::unordered_map<uint64_t, BlockHash> sdt_by_tag_;
+    static uint64_t sdt_tag(const BlockHash& h) { return (h.lo * 0x9E3779B97F4A7C15ull) ^ h.hi ^ 0x5d7e; }
+    void sdt_write(Ckpt& c, const BlockHash& key);
+    bool sdt_spill(const BlockHash& key);          /* a victim with its disk copy: the slot goes, the record stays */
+    bool sdt_fetch(Ckpt& c, const BlockHash& key); /* a disk-resident snapshot into a slot */
+    bool evict_one_slot();                          /* reserve_checkpoint's full-store eviction, for a fetch too */
     std::unordered_map<BlockHash, Ckpt, BlockHashHash>::iterator
     deepest_ckpt(const std::vector<BlockHash>& hs, int64_t limit,
                  const std::vector<int64_t>* at = nullptr,

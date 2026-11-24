@@ -9940,3 +9940,69 @@ TEST(ideas_der_a_full_store_gives_up_by_today_s_lru_by_conversation_demand_or_by
         CHECK_EQ(f.pc.stats().ckpt_lru, 1ll);
     }
 }
+
+/* IDEAS track lever SDT (PrefixCache::open_disk_tier, core/mem/ckdisk.h, RADIANCE_CK_DISK; ~/gpu/ds41/tp8/ideas/STATE.md item 9;
+ * HYPERFLARE-IDEAS row 12): a 2-slot keep-all store with a disk tier. A's snapshots at 64 (bytes 0x11) and 128 (0x22) are written
+ * through; a third reservation evicts 64 -> its slot goes, its record stays (disk-resident); a lookup that reaches only 64..127
+ * reads 64 back into a slot where the read pays (bytes 0x11 again, n_linear 64). NEGATIVE CONTROLS: no disk tier -> the same
+ * lookup misses (n_linear 0); the rule refusing (a prefill rate so high that no read pays) -> declined, n_linear 0. */
+TEST(ideas_sdt_a_spilled_snapshot_is_read_back_from_disk_where_the_read_pays) {
+    for (int arm = 0; arm < 3; ++arm) {   /* 0 disk tier, 1 none (negative control), 2 disk tier but the rule says no */
+        Fixture f;
+        CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/2));
+        f.pc.set_policy(std::make_unique<KeepAll>());
+        char tmpl[] = "/tmp/ideas-sdt-XXXXXX";
+        const int fd = mkstemp(tmpl);
+        REQUIRE(fd >= 0);
+        ::close(fd);
+        if (arm != 1) CHECK_OK(f.pc.open_disk_tier(tmpl, (int64_t)64 << 20, arm == 2 ? 1e15 : 1000.0));
+        HostArena* ar = f.kv.checkpoint_store();
+        REQUIRE(ar != nullptr);
+        const int64_t SB = ar->slot_bytes();
+        const auto a = tok_run(5151, 16 * 9);
+        publish(f, 1, a, 16 * 8);
+        const std::vector<BlockHash> hs = chain_of(a);
+        auto snap = [&](uint64_t sess, const BlockHash& h, int64_t pos, int fill) -> int32_t {
+            int32_t s = -1;
+            CHECK_OK(f.pc.reserve_checkpoint(sess, pos, h, &s));
+            CHECK(s >= 0);
+            if (s < 0) return -1;
+            std::memset(ar->at(s), fill, (size_t)SB);   /* the engine's save, in miniature */
+            f.pc.commit_checkpoint(h);
+            if (f.pc.disk_tier()) { f.pc.disk_tier()->flush(); f.pc.disk_poll(); }
+            return s;
+        };
+        snap(1, hs[3], 64, 0x11);
+        snap(1, hs[7], 128, 0x22);
+        if (arm != 1) CHECK_EQ(f.pc.stats().sdt_written, 2ll);
+        f.pc.begin_step();
+        REQUIRE_EQ(f.pc.lookup(a, {}).n_linear_tokens, 128);   /* 128 used again: 64 is the least recently used */
+        f.pc.begin_step();
+        BlockHash n1 = hs[3]; n1.lo ^= 0x77ull;
+        snap(9, n1, 64, 0x33);                                   /* evicts A's 64 */
+        const auto held = f.pc.checkpoints(1);
+        if (arm != 1) {
+            CHECK_EQ(f.pc.stats().sdt_spilled, 1ll);
+            CHECK(std::find(held.begin(), held.end(), 64) != held.end());   /* the record stays, on disk */
+        } else {
+            CHECK(std::find(held.begin(), held.end(), 64) == held.end());
+        }
+        f.pc.begin_step();
+        auto p = a;
+        for (int i = 70; i < (int)p.size(); ++i) p[(size_t)i] += 77777;   /* reaches 64 .. 79, not 128 */
+        const CacheHit h = f.pc.lookup(p, {});
+        if (arm == 0) {
+            CHECK_EQ(h.n_linear_tokens, 64);
+            REQUIRE(h.checkpoint_slot >= 0);
+            const unsigned char* b = (const unsigned char*)ar->at(h.checkpoint_slot);
+            bool same = true;
+            for (int64_t i = 0; i < SB; ++i) same = same && b[i] == 0x11;
+            CHECK(same);                                         /* the bytes written, read back */
+            CHECK_EQ(f.pc.stats().sdt_fetched, 1ll);
+        } else {
+            CHECK_EQ(h.n_linear_tokens, 0);
+            if (arm == 2) CHECK_EQ(f.pc.stats().sdt_declined, 1ll);
+        }
+        ::unlink(tmpl);
+    }
+}
