@@ -13445,6 +13445,142 @@ TEST(flashnext_pfh_moves_the_moe_tails_waits_and_keeps_every_lanes_ops_and_no_ra
     unsetenv("RADIANCE_FN4_GATHER_INV");
 }
 
+/* qfn-on-ds lever PFH bit 8 (MXA, Qwen loop round 70): in a two-piece hc_sp 2 step (4,096 rows = K 2) every delta-net layer
+ * after an SP layer takes piece 1's gather + codes right before its piece-1 in-projection (lane mark 12 recorded where the
+ * whole-lane wait stood; ArPieces::before) instead of before the block; at 8,192 rows (K 4: the delta net runs whole) nothing
+ * moves. At moe_pair 1 / 0 x ranks 0 / 3 x pf_hide 8 and 15 (with WLR / RSE / RFP) against pf_hide 0 (twice: control): no
+ * race; lane 1 = today's list; lane 0 a permutation of today's in which no flipped pair reaches a common element either
+ * writes; X layers move = X more mark waits and X fewer whole-lane waits than pf_hide 0's (without WLR), X > 0 at K 2, 0 at
+ * K 4. */
+TEST(flashnext_mxa_joins_the_delta_nets_piece_1_gather_at_its_in_projection_and_no_race) {
+    setenv("RADIANCE_FN4_SPHC", "1", 1);
+    setenv("RADIANCE_FN4_P2X", "1", 1);
+    setenv("RADIANCE_FN4_GATHER_INV", "1", 1);
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    struct Rec {
+        std::vector<std::string> lane[2];
+        std::vector<size_t> at0;
+        int marks = 0, whole10 = 0;
+        bool set = false;
+    };
+    auto sig = [](const RadBuilder& b, const RecIssue& i) {
+        const RecOp* o = b.op_of(i.op);
+        std::string t = (o ? o->op : "<null>") + " n" + std::to_string(i.n);
+        for (const RadOperand& d : i.opd)
+            t += " " + std::to_string((int)d.kind) + ":" + std::to_string(d.handle) + "@" + std::to_string(d.offset) + "x" +
+                 std::to_string(d.rows);
+        return t;
+    };
+    int moved_k2 = 0;
+    for (int64_t T : { (int64_t)4096, (int64_t)8192 })
+        for (int pair : { 1, 0 })
+            for (int rank = 0; rank < 4; rank += 3) {
+                Rec ref, ref15;
+                for (int pfh : { 0, 0, 8, 7, 15 }) {
+                    RadBuilder b;
+                    b.encs = { { "draft_head", u2_head() } };
+                    RadBuildCtx ctx = q4_ctx(rank, 4);
+                    ctx.max_tok = T;
+                    ctx.max_mixed_tok = 2048;
+                    REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, &meta, &ctx); }), RAD_OK);
+                    qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+                    REQUIRE(m.pipe_on);
+                    REQUIRE(m.sp_on);
+                    qwen4exp_fp8::fn4_sp_flag().store(2);
+                    qwen4exp_fp8::fn4_pair_flag().store(pair);
+                    qwen4exp_fp8::fn4_pfh_flag().store(pfh);
+                    const auto pf = kit(b, {}, { T }, T);
+                    const auto v = run_passes(b, qwen4exp_fp8::step, { pf.get() }, rank, 4);
+                    qwen4exp_fp8::fn4_pfh_flag().store(0);
+                    qwen4exp_fp8::fn4_pair_flag().store(0);
+                    qwen4exp_fp8::fn4_sp_flag().store(0);
+                    CHECK_PASSES(b, v);
+                    const RadCtx& c = *v[0];
+                    CHECK(c.step_fail.empty());
+                    CHECK_EQ(races(b, c), 0);
+                    Rec r;
+                    r.set = true;
+                    for (size_t x = 0; x < c.issues.size(); ++x) {
+                        const RecIssue& i = c.issues[x];
+                        r.lane[i.lane & 1].push_back(sig(b, i));
+                        if ((i.lane & 1) == 0) r.at0.push_back(x);
+                    }
+                    for (const RecJoin& j : c.joins) {
+                        r.marks += j.upto != SIZE_MAX;
+                        r.whole10 += j.from == 1 && j.to == 0 && j.upto == SIZE_MAX;
+                    }
+                    rad_dev_free(m.pipe_cu_h, RAD_MEM_HOST_PINNED);
+                    m.pipe_cu_h = nullptr;
+                    m.pipe_cu_tried = false;
+                    if (!ref.set) { ref = r; continue; }
+                    if (pfh == 7) { ref15 = r; continue; }   /* the base of pf_hide 15's mark count */
+                    CHECK(r.lane[1] == ref.lane[1]);   /* lane 1: today's ops in today's order */
+                    if (pfh == 0) {   /* control */
+                        CHECK(r.lane[0] == ref.lane[0]);
+                        CHECK_EQ(r.marks, ref.marks);
+                        CHECK_EQ(r.whole10, ref.whole10);
+                        continue;
+                    }
+                    /* lane 0: a permutation of the base's (pf_hide 0's; 7's for 15), and no flipped pair reaches a common element
+                     * either writes */
+                    const Rec& base = pfh == 15 ? ref15 : ref;
+                    std::vector<std::string> a = r.lane[0], bb = base.lane[0];
+                    std::sort(a.begin(), a.end());
+                    std::sort(bb.begin(), bb.end());
+                    REQUIRE(a == bb);
+                    const int X = r.marks - base.marks;
+                    CHECK_EQ(base.whole10 - r.whole10, X);   /* each a mark wait in place of a whole-lane wait */
+                    int flipped = 0, clash = 0;
+                    {
+                        std::map<std::string, std::vector<size_t>> pos;
+                        for (size_t x = 0; x < base.lane[0].size(); ++x) pos[base.lane[0][x]].push_back(x);
+                        std::map<std::string, size_t> seen;
+                        std::vector<size_t> was(r.lane[0].size());
+                        for (size_t x = 0; x < r.lane[0].size(); ++x) was[x] = pos[r.lane[0][x]][seen[r.lane[0][x]]++];
+                        auto writes = [](const RecOp* o, rad_buf h) {
+                            return !o || !o->uses_declared || std::find(o->writes.begin(), o->writes.end(), h) != o->writes.end();
+                        };
+                        for (size_t x = 0; x < was.size(); ++x)
+                            for (size_t y = x + 1; y < was.size(); ++y) {
+                                if (was[x] < was[y]) continue;
+                                ++flipped;
+                                const RecIssue& ix = c.issues[r.at0[x]];
+                                const RecIssue& iy = c.issues[r.at0[y]];
+                                const RecOp* ox = b.op_of(ix.op);
+                                const RecOp* oy = b.op_of(iy.op);
+                                bool meet = false;
+                                for (const RadOperand& p1 : ix.opd)
+                                    for (const RadOperand& q1 : iy.opd) {
+                                        rad_buf bp = 0, bq = 0;
+                                        int64_t pl = 0, ph = 0, ql = 0, qh = 0;
+                                        if (reach(b, p1, &bp, &pl, &ph) && reach(b, q1, &bq, &ql, &qh) && bp == bq && pl < qh && ql < ph &&
+                                            (writes(ox, bp) || writes(oy, bp)))
+                                            meet = true;
+                                    }
+                                clash += meet;
+                            }
+                        CHECK_EQ(clash, 0);
+                        if (T == 4096) {
+                            CHECK(X > 0);
+                            CHECK(flipped > 0);
+                            moved_k2 += X;
+                        } else {
+                            CHECK_EQ(X, 0);   /* K 4: the delta net runs whole; nothing moves */
+                            CHECK(r.lane[0] == base.lane[0]);
+                        }
+                    }
+                    fprintf(stderr, "    mxa: T %lld moe_pair %d rank %d pf_hide %d: delta-net layers moved %d, lane-0 pairs flipped %d "
+                                    "(%d reach a common element), mark waits %d (base %d), whole 1->0 joins %d (base %d)\n",
+                            (long long)T, pair, rank, pfh, X, flipped, clash, r.marks, base.marks, r.whole10, base.whole10);
+                }
+            }
+    CHECK(moved_k2 > 0);
+    unsetenv("RADIANCE_FN4_SPHC");
+    unsetenv("RADIANCE_FN4_P2X");
+    unsetenv("RADIANCE_FN4_GATHER_INV");
+}
+
 /* qfn-on-ds lever PSP (Qwen loop round 19): sp_route bit 512 lets a pipelined step's PARTIAL last piece take SP, so P2S pairs it
  * with the full piece before it. A 2,560-row step of one sequence = a 2,048-row piece + a 512-row partial one, at moe_pair 1
  * under hc_sp 2: at sp_route 0 (control) the partial piece keeps today's whole forms (two routed passes, 2,048 + 512 rows; no

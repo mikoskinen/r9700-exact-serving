@@ -104,7 +104,7 @@ int qwen_hi(int i) {
          : i == kSchedBiSrpt ? 600000   /* lever SRB (Qwen loop round 58): 1 on, N >= 2 on with an N-ms age bound */
          : i == kSchedBiRide ? 65536    /* lever TLR (Qwen loop round 60): the most rows a prompt's last piece rides BI5's decode turn with */
          : i == kAqlWaitk ? 2           /* lever WAITK in process (Qwen loop round 64): 0 off, 1 event waits, 2 + ride waits */
-         : i == kPfHide ? 7             /* lever PFH (Qwen loop round 69): bit 1 WLR, bit 2 RSE, bit 4 RFP */
+         : i == kPfHide ? 15            /* lever PFH (Qwen loop rounds 69 / 70): bit 1 WLR, bit 2 RSE, bit 4 RFP, bit 8 MXA */
          : i == kRoleSplit ? 7          /* IDEAS lever IRS: a MIXED pass's row-mixing ops per role, bits 1 MoE, 2 a|b, 4 PLE */
          : i == kSchedBiKpiece ? 16     /* IDEAS lever KPC: up to k lone pieces in a row before BI5's decode turn */
          : i == kDraftVba ? 65536       /* IDEAS lever VBA: verify rows a step allocated by joint draft survival */

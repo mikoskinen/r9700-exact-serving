@@ -274,6 +274,7 @@ struct Model {
     bool      nowait_noted = false;   /* PF probe NOWAIT (sp_route bit 256) said once */
     bool      psp_noted = false;      /* lever PSP (sp_route bit 512) said once */
     bool      gpf_noted = false;      /* lever GPF (sp_route bit 4096) said once */
+    bool      mxa_noted = false;      /* lever PFH bit 8 (MXA) said once */
     int       pair_noted = 0;   /* fn4 P2x: the mode last noted (taken), -1 refused noted; P2S: 1000 (mode + 1) + layers paired */
     /* Whether the deployment spans (RadBuildCtx::max_mixed_tok below a max_tok wider than a MoE
      * pass): a step wider than a pass is then one sequence, the connections read it a pass at a
@@ -2831,6 +2832,24 @@ static void mix_ar_piece(void* u, int64_t r0, int64_t n) {
     }
     rad_lane(s.c, 0);
 }
+/* qfn-on-ds lever PFH bit 8 (MXA, Qwen loop round 70; see fn4_pfh_flag): the next delta-net block's piece-1 input, held over
+ * from the layer before -- its gather's lane mark (kMxaMark, recorded where today's whole-lane wait stood) waited for and its
+ * codes issued right before the block's piece-1 in-projection (ArPieces::before). A wait on a mark not recorded joins the whole
+ * lane (Ctx::lane_join), today's wait. */
+static constexpr int kMxaMark = 12;   /* free at K 2: PF marks use 0..3 and 8..10, P2S / PFH 13..15 */
+struct MxaHold {
+    RadCtx*          c = nullptr;
+    const HyperConn* hc = nullptr;
+    int64_t          r0 = 0, rn = 0;
+    bool             pend = false, nowait = false;
+};
+static void mxa_before(void* u, int64_t p) {
+    MxaHold& h = *(MxaHold*)u;
+    if (p != 1 || !h.pend) return;
+    if (!h.nowait) rad_lane_join(h.c, 0x200 + kMxaMark, 0);
+    h.hc->codes(h.c, h.r0, h.rn);
+    h.pend = false;
+}
 
 /* The bounds a step wider than a pass is cut by, on the card: {0, pass, T}. The first two are the
  * window of the indexer's score plane (QsaIndexer::step, Config::plane_rows) and the delta net's
@@ -2895,13 +2914,19 @@ static std::atomic<int>& fn4_pair_flag() {
  *   bit 4 (RFP): under P2S, the LAST pair's first piece's router GEMM + top-k and (moe_pair 1 / 4) its shared arm right after
  *                its codes (MoeFP8::pair_route_first), beside the second piece's gather -- the MoE boundary's exposed gather
  *                (47 a pass, 16.1 ms, p50 343 us); the joint pass then issues piece 1's router / top-k only.
+ *   bit 8 (MXA, Qwen loop round 70): in a two-piece step (K 2) whose next layer is a delta net taking its piece path, the
+ *                next block's last piece's gather is waited for (lane mark 12, recorded where today's whole-lane wait
+ *                stood) and its codes issued right before that block's piece-1 in-projection (ArPieces::before), so piece
+ *                0's whole delta-net chain (in-projection, a|b, convolution, solve, scan, gated norm, out projection) runs
+ *                beside that gather -- the GDN boundary's exposed gather (34 a pass, 11.8 ms, p50 345 us). The attention
+ *                layers keep today's wait (their piece path reads every row's keys).
  * Issue order and lane-0 waits only: the same ops over the same operands; every reordered pair touches disjoint rows (the
  * race check of arch_test flashnext_pfh_...). */
 static std::atomic<int>& fn4_pfh_flag() {
     static std::atomic<int> f{[] {
         const char* v = std::getenv("RADIANCE_FN4_PF_HIDE");
         const int n = v && *v ? std::atoi(v) : 0;
-        return n >= 0 && n <= 7 ? n : 0;
+        return n >= 0 && n <= 15 ? n : 0;
     }()};
     return f;
 }
@@ -2970,7 +2995,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     auto rn = [&](int64_t p) { return T - p * R < R ? T - p * R : R; };
     /* fn4 P2x: the two pieces' routed experts in one pass (moe_pair 1 / 2), where the MoE was declared for it */
     const int pmode = fn4_pair_flag().load(std::memory_order_relaxed);
-    /* qfn-on-ds lever PFH (Qwen loop round 69, switch pf_hide): bit 1 WLR, bit 2 RSE (see fn4_pfh_flag) */
+    /* qfn-on-ds lever PFH (Qwen loop rounds 69 / 70, switch pf_hide): bit 1 WLR, bit 2 RSE, bit 4 RFP, bit 8 MXA (see fn4_pfh_flag) */
     const int pfh = fn4_pfh_flag().load(std::memory_order_relaxed);
     /* qfn-on-ds P2S: under hc_sp 2 the pairs ride the SP order (pair_sp, the branch below); the K = 2 form above keeps the
      * stock order (SP off) and takes only modes 1 / 2 when hc_sp is not 2 */
@@ -3172,6 +3197,8 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
             bt_rd(c, m, r0(p), rn(p), "rd_mix", (int)l0, false);
         }
     }
+    /* lever PFH bit 8 (MXA): a delta-net layer's piece-1 gather + codes held over from the layer before (mxa_before) */
+    MxaHold mxa;
     /* qfn-on-ds P2S note (F50): the layers that take the pairs in this step, and the first that does not with its reason */
     int p2s_n = 0;
     int64_t p2s_no = -1;
@@ -3222,6 +3249,12 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
          * the others beside the pieces' connections (ar_mix below), so the second lane takes piece 0's gather before
          * piece 1's and 2's mixer reductions instead of after them (the delta net hands every piece at its very end) */
         if (pmk_l && pford && !l.full) pc.max_hand = 1;
+        /* lever PFH bit 8 (MXA): the held piece-1 input joins right before the delta net's piece-1 in-projection; where this
+         * block does not take its piece path after all, here, before the block (today's place) */
+        if (mxa.pend) {
+            if (!l.full && l.gdn.takes_pieces(batch, &pc)) { pc.before = mxa_before; pc.before_u = &mxa; }
+            else mxa_before(&mxa, 1);
+        }
         if (l.full) { l.qsa.step(c, l.attn.w.h, batch, pcu); l.attn.step(c, batch, false, &pc); }
         else        l.gdn.step(c, batch, false, &pc, tipp);
         bt_blk(c, m, l, T, (int)li);   /* lane 0's buffers; lane 1 reduces only `x` */
@@ -3576,8 +3609,28 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
             if (wlr_now) waitm(13);
             for (int64_t p = 0; p + 1 < K; ++p)
                 if (sp_pm(p, spN)) nx->hc_mix.codes(c, r0(p), rn(p));
-            wait1();
-            if (sp_pm(K - 1, spN)) nx->hc_mix.codes(c, r0(K - 1), rn(K - 1));
+            /* lever PFH bit 8 (MXA): a two-piece step whose next layer (li + 1) is a delta net taking its piece path (the same
+             * ArPieces fields that layer builds) -- record the mark here instead of the whole-lane wait; the next layer's
+             * piece 1 waits for it and issues the codes (mxa_before), so piece 0's delta-net chain runs beside the gather */
+            const bool mxa_now = (pfh & 8) && K == 2 && !pp.on && lnx == li + 1 && !nx->full && sp_pm(K - 1, spN) && [&] {
+                ArPieces q{};
+                q.rows = R; q.done = mix_ar_piece; q.cu = gcu;
+                if (gpf) q.min_last = kBiNarrowRows;
+                return nx->gdn.takes_pieces(batch, &q);
+            }();
+            if (mxa_now) {
+                rad_lane_join(c, 1, 0x100 + kMxaMark);
+                mxa.c = c; mxa.hc = &nx->hc_mix; mxa.r0 = r0(K - 1); mxa.rn = rn(K - 1); mxa.nowait = nowait; mxa.pend = true;
+                if (!m.mxa_noted && g.rank == 0) {
+                    m.mxa_noted = true;
+                    fprintf(stderr, "radiance: qwen4exp: lever PFH bit 8 (MXA): a %lld-row step's delta-net layers join piece 1's gather + "
+                                    "codes right before its in-projection (lane mark %d), piece 0's chain beside the gather\n",
+                            (long long)T, kMxaMark);
+                }
+            } else {
+                wait1();
+                if (sp_pm(K - 1, spN)) nx->hc_mix.codes(c, r0(K - 1), rn(K - 1));
+            }
         } else if (spN && nx) {
             wait1();
             for (int64_t p = 0; p < K; ++p)
@@ -4409,8 +4462,8 @@ extern "C" int rad_fn4_switch(const char* name, int value) {
         qwen4exp_fp8::fn4_sdf_word().store(value ? rad::arch::kMoeSdfBit : 0, std::memory_order_relaxed);
         return 1;
     }
-    if (name && std::strcmp(name, "pf_hide") == 0) {   /* lever PFH (Qwen loop round 69): the MoE tail's waits moved (bits 1 / 2 / 4) */
-        if (value < 0 || value > 7) return -1;
+    if (name && std::strcmp(name, "pf_hide") == 0) {   /* lever PFH (Qwen loop rounds 69 / 70): the MoE tail's waits moved (bits 1 / 2 / 4), MXA (bit 8) */
+        if (value < 0 || value > 15) return -1;
         qwen4exp_fp8::fn4_pfh_flag().store(value, std::memory_order_relaxed);
         return 1;
     }

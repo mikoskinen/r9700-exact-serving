@@ -1050,11 +1050,13 @@
  *                   mark 14), not for the whole second lane, which also holds the next block's gather of the piece before;
  *                   bit 2 (RSE, under P2S): the last pair's first reduce-scatter goes out right after its piece's finish,
  *                   beside the second piece's finish; bit 4 (RFP, under P2S): the last pair's first piece's router GEMM + top-k
- *                   and shared arm right after its codes, beside the second piece's gather. Why (agx48's stamps, the AgentX
- *                   form's played 4,096-row pieces): 16.2, 17.3 and 16.1 ms of the 85.7 ms of collectives exposed a ~480-ms
- *                   pass sit at these three places. Issue order and lane-0 waits only: the same ops over the same operands
- *                   (arch_test flashnext_pfh_*: no race, lane 1's list = today's, lane 0's a reorder of disjoint ops).
- *                   0 today, 1..7 the bits                                                                 RADIANCE_FN4_PF_HIDE
+ *                   and shared arm right after its codes, beside the second piece's gather; bit 8 (MXA, round 70, K 2 steps):
+ *                   a delta-net layer's piece 1 gather + codes joined right before its piece-1 in-projection (lane mark 12,
+ *                   ArPieces::before), so piece 0's delta-net chain runs beside that gather. Why (agx48's stamps, the AgentX
+ *                   form's played 4,096-row pieces): 16.2, 17.3, 16.1 and 11.8 ms of the 85.7 ms of collectives exposed a
+ *                   ~480-ms pass sit at these four places. Issue order and lane-0 waits only: the same ops over the same
+ *                   operands (arch_test flashnext_pfh_*: no race, lane 1's list = today's, lane 0's a reorder of disjoint ops).
+ *                   0 today, 1..15 the bits                                                                RADIANCE_FN4_PF_HIDE
  *
  * Start-time only (not switches): RADIANCE_FN4_HC_SS=1 (qwen4exp declares the hc_write -> hc_read scale buffer),
  * RADIANCE_FN4_CHAIN=1 (qwen4exp's probe says chained launches pay, so the core turns them on at bring-up).

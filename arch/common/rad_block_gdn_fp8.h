@@ -454,6 +454,7 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             const int64_t r0 = p * pieces->rows;
             const int64_t n  = p == 0 ? pieces->rows : T - pieces->rows;
             const int32_t* cu = pieces->cu + p;
+            if (p > 0 && pieces->before) pieces->before(pieces->before_u, p);   /* lever PFH bit 8 (MXA): piece p's inputs */
             in.step(c, w.h, w.in.x, T, r0, n);
             RAD_ISSUE_N(c, op_ab, n, brow_slice(w.h.x, r0, n, g.n_embd), RAD_W(w_ab),
                         brow_slice(w.ab, r0, n, 2 * H));

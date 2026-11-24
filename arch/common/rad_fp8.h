@@ -363,6 +363,11 @@ struct ArPieces {
      * would differ from the same rows of a (2048, 2048, 11) step; above the band both launches are the tiled form. 0 =
      * today (any second piece). */
     int64_t min_last = 0;
+    /* qfn-on-ds lever PFH bit 8 (MXA, Qwen loop round 70): called by a block's piece path right before it issues piece p's
+     * first op (p >= 1), so the caller can join piece p's own inputs there (its gather and codes) instead of before the
+     * block. Null = nothing (today). */
+    void  (*before)(void* u, int64_t p) = nullptr;
+    void*   before_u = nullptr;
     bool cuts(int64_t T) const { return done && rows > 0 && T > rows; }
     bool last_ok(int64_t T) const { return T - rows > min_last; }
     void hand(int64_t r0, int64_t n) { if (handed >= max_hand) return; done(u, r0, n); ++handed; }
