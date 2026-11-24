@@ -173,6 +173,7 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
     entry_groups_.clear();
     map_.clear(); lru_.clear();
     ck_by_prefix_.clear(); ck_by_session_.clear();
+    overlays_.clear(); unrested_.clear();   /* tp8 loop D102 */
     ++gen_; inc_.clear();   /* tp8 loop P61 */
     {   /* tp8 loop D93 (lever FWS): RADIANCE_PC_WALK_SKIP=1 -- see set_walk_skip() */
         const char* w = std::getenv("RADIANCE_PC_WALK_SKIP");
@@ -306,6 +307,14 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
         report_ += "  later publisher's bytes win where no snapshot rests on the first copy: a cached "
                    "entry is replaced by a publisher whose own snapshots rest on its copy, so a hit "
                    "restores what its snapshot was computed from\n";
+    if (has_linear_ && unrest_ == 1)   /* tp8 loop D102 */
+        report_ += "  RADIANCE_PREFIX_UNREST=1 (tp8 loop D102, the Qwen line's F72 rule): a publisher's own snapshots deeper than an "
+                   "entry the cache keeps another publisher's copy of are retired\n";
+    if (has_linear_ && unrest_ == 3)
+        report_ += fmt("  RADIANCE_PREFIX_UNREST=3 (tp8 loop D102, the Qwen line's lever UNR3): where the cache keeps another "
+                       "publisher's copy of an entry a request's own snapshots rest on, the request's own copy stays beside it as an "
+                       "overlay of those snapshots and a hit resuming one of them adopts it; overlays capped at %d %% of the cached "
+                       "pool's entries\n", unr3_pct_);
     if (!demotable_) {
         /* Stated whether or not a host tier is configured. */
         report_ += "  a streamed group is cached, so no entry can be demoted to the host tier: a "
@@ -504,6 +513,18 @@ bool PrefixCache::egn_ok_walk(const Ckpt& c, const std::vector<BlockHash>& hs) c
     return true;
 }
 
+std::string PrefixCache::unrest_summary() const {   /* tp8 loop D102 */
+    const Stats& s = stats_;
+    return fmt("prefix cache F72 (tp8 loop D102, RADIANCE_PREFIX_UNREST=%d: %s): %lld snapshots retired by F72's rule; UNR3: %lld overlays "
+               "made (%lld entries), %lld entries live (%lld fresh, cap %lld), %lld snapshot attachments, %lld hits resumed over an "
+               "overlay taking %lld entries from it, %lld reservations refused at another request's snapshot, %lld snapshots retired by "
+               "the cap, %lld inserts sent to F72's rule",
+               unrest_, unrest_ == 3 ? "UNR3 overlays" : "F72's rule", (long long)s.unrested, (long long)s.unr3_overlays,
+               (long long)s.unr3_entries, (long long)s.unr3_live, (long long)s.unr3_fresh, (long long)unr3_cap(),
+               (long long)s.unr3_attached, (long long)s.unr3_resumed, (long long)s.unr3_substituted, (long long)s.unr3_refused,
+               (long long)s.unr3_capped, (long long)s.unr3_fallback);
+}
+
 std::string PrefixCache::egn_summary() const {
     const EgnCounts& e = egn_n_;
     return fmt("prefix cache exactness (tp8 loop D98, RADIANCE_PREFIX_EXACT=%d: %s): %lld lookups found their deepest snapshot over an "
@@ -656,6 +677,25 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
     }
     hit.n_linear_tokens = (int32_t)best->second.pos;
     hit.checkpoint_slot = best->second.slot;
+    /* tp8 loop D102 UNR3: the snapshot rests on its publisher's own copies of entries the cache keeps another copy of -- the hit
+     * adopts those (Scheduler::admit_one adopts up to the snapshot), so it attends the bytes its state was computed from */
+    if (best->second.overlay != 0 && blocks_out) {
+        const auto ov = overlays_.find(best->second.overlay);
+        if (ov != overlays_.end()) {
+            const size_t W = entry_groups_.size();
+            const int64_t upto = std::min<int64_t>(best->second.pos / block_size_, matched);
+            int64_t n = 0;
+            for (size_t i = 0; i < ov->second.at.size(); ++i) {
+                const int64_t b = ov->second.at[i];
+                if (b >= upto) break;                                      /* ascending */
+                for (size_t k = 0, g = 0; g < groups_.size(); ++g)
+                    for (int32_t j = 0; j < per_[g]; ++j, ++k)
+                        (*blocks_out)[g][(size_t)(b * per_[g] + j)] = ov->second.blocks[i * W + k];
+                ++n;
+            }
+            if (n > 0) { ++stats_.unr3_resumed; stats_.unr3_substituted += n; }
+        }
+    }
     best->second.used = best->second.resumed = ++clock_;
     best->second.used_ns = now;
     handed_.push_back(best->first);
@@ -774,6 +814,22 @@ int PrefixCache::insert_impl(uint64_t session,
         if (d != ck_by_prefix_.end()) under = d->second.pos / block_size_;
     }
     int64_t taken = 0;
+    /* tp8 loop D102 mode 1: the first entry below `under` whose cached copy is not this request's (pinned under another
+     * publisher's snapshot, or one republish() cannot move: a live reader, a copy out, off the card) -- this request's snapshots
+     * deeper on the chain were computed from ITS copy, so they go (retire_unrested below). Mode 3 (UNR3): how deep this
+     * request's own snapshots on the chain reach (committed or reserved: each rests on its copies below it), and the entries
+     * below that whose cached copy is not this request's. */
+    int64_t kept_b = -1, cover = 0;
+    std::vector<int64_t> ov_at;
+    if (unrest_ == 3 && has_linear_)
+        for (const auto& kvp : ck_by_prefix_) {
+            const Ckpt& c = kvp.second;
+            const int64_t p = c.pos;
+            if (c.owner != session || p <= 0 || p % block_size_ != 0 || p / block_size_ > n_full ||
+                hs[(size_t)(p / block_size_ - 1)] != kvp.first)
+                continue;
+            cover = std::max(cover, p / block_size_);
+        }
     /* One entry of the publish; RAD_E_STATE when a block could not be retained. */
     auto one = [&](int64_t b) -> int {
         const BlockHash& h = hs[(size_t)b];
@@ -790,10 +846,19 @@ int PrefixCache::insert_impl(uint64_t session,
          * a long prompt's first full chunk -- keeping that copy would resume this chain from
          * bytes its snapshots never saw. Such an entry takes this request's bytes (republish). */
         if (it != map_.end() && (it->second.in_lru || has_linear_)) {
-            if (b < under && !it->second.pinned && republish(h, it->second, blocks, b, now))
+            if (b < under && !it->second.pinned && republish(h, it->second, blocks, b, now)) {
                 ++taken;
-            else if (egn && b < under && b < f72_b && it->second.in_lru && !holds_own(it->second, blocks, b))
-                f72_b = b;   /* tp8 loop D98: this request's snapshots deeper were computed from its own copy */
+            } else {
+                if (egn && b < under && b < f72_b && it->second.in_lru && !holds_own(it->second, blocks, b))
+                    f72_b = b;   /* tp8 loop D98: this request's snapshots deeper were computed from its own copy */
+                /* tp8 loop D102: the cache keeps another copy of this entry */
+                const bool other = !(it->second.in_lru && holds_own(it->second, blocks, b));
+                if (unrest_ == 3) {
+                    if (b < cover && other) ov_at.push_back(b);   /* UNR3: kept below as this request's own copy beside it */
+                } else if (unrest_ && b < under && kept_b < 0 && other) {
+                    kept_b = b;                                   /* F72's rule */
+                }
+            }
             return RAD_OK;                                                 /* touched below */
         }
         if (it != map_.end()) {
@@ -849,6 +914,98 @@ int PrefixCache::insert_impl(uint64_t session,
     } else {
         for (int64_t b = n_full - 1; b >= from; --b) touch(hs[(size_t)b], now);
         for (size_t i = st->foreign.size(); i-- > 0;) touch(hs[(size_t)st->foreign[i]], now);
+    }
+    /* tp8 loop D102 UNR3: this request's own blocks of those entries become an overlay its snapshots past the first of them
+     * hold; a lookup resuming one of them hands these blocks (lookup). No snapshot to serve: nothing kept. Over the cap, or a
+     * block that cannot be retained: F72's rule from that entry (kept_b), as mode 1. */
+    if (!ov_at.empty()) {
+        const size_t W = entry_groups_.size();
+        std::vector<BlockHash> keys;
+        for (const auto& kvp : ck_by_prefix_) {
+            const Ckpt& c = kvp.second;
+            const int64_t p = c.pos;
+            if (c.owner != session || p <= ov_at.front() * block_size_ || p % block_size_ != 0 || p / block_size_ > n_full ||
+                hs[(size_t)(p / block_size_ - 1)] != kvp.first)
+                continue;
+            keys.push_back(kvp.first);
+        }
+        /* entries with a block only this request holds now: the overlay alone keeps them once it frees (the cap's unit) */
+        int64_t fresh = 0;
+        for (int64_t b : ov_at) {
+            bool f = false;
+            for (size_t g = 0; g < groups_.size() && !f; ++g)
+                for (int32_t j = 0; j < per_[g] && !f; ++j)
+                    f = kv_->block_refcount(groups_[g], blocks[g][(size_t)(b * per_[g] + j)]) <= 1;
+            fresh += f ? 1 : 0;
+        }
+        if (keys.empty()) {
+            /* no snapshot of this request rests on them */
+        } else if (!unr3_make_room(fresh, session)) {
+            kept_b = ov_at.front();
+            ++stats_.unr3_fallback;
+        } else {
+            Overlay o;
+            o.owner = session;
+            o.fresh = fresh;
+            o.at.reserve(ov_at.size());
+            o.blocks.reserve(ov_at.size() * W);
+            for (int64_t b : ov_at) {
+                std::vector<int32_t> mine;
+                if (!retain_entry(blocks, b, &mine)) { kept_b = b; ++stats_.unr3_fallback; break; }
+                o.at.push_back(b);
+                o.blocks.insert(o.blocks.end(), mine.begin(), mine.end());
+            }
+            if (!o.at.empty()) {
+                const uint64_t id = ++next_overlay_;
+                const int64_t n_at = (int64_t)o.at.size(), first = o.at.front();
+                ++stats_.unr3_overlays;
+                stats_.unr3_entries += n_at;
+                stats_.unr3_live += n_at;
+                stats_.unr3_fresh += o.fresh;
+                overlays_.emplace(id, std::move(o));
+                int64_t att = 0;
+                for (const BlockHash& k : keys) {
+                    auto c = ck_by_prefix_.find(k);
+                    if (c == ck_by_prefix_.end()) continue;
+                    /* past the retained run (a refused retain above): F72's rule retires it below */
+                    if (kept_b >= 0 && c->second.pos > kept_b * block_size_) continue;
+                    unr3_attach(c->second, k, id);
+                    ++att;
+                }
+                auto ov = overlays_.find(id);
+                if (ov != overlays_.end() && ov->second.held_by.empty()) {   /* nothing attached: give the blocks back */
+                    for (size_t i = 0; i < ov->second.blocks.size(); ++i)
+                        kv_->release_block(entry_groups_[i % W], ov->second.blocks[i]);
+                    stats_.unr3_live -= n_at;
+                    stats_.unr3_fresh -= ov->second.fresh;
+                    overlays_.erase(ov);
+                }
+                RAD_INFO("prefix cache: session %llu: %lld cached entries (the first at token %lld) keep another publisher's "
+                         "copy; this request's own copies stay beside them for %lld of its snapshots (tp8 loop D102 UNR3 overlay, "
+                         "%lld entries only it holds; the overlays hold %lld entries, %lld fresh, cap %lld; so far %lld hits resumed "
+                         "over an overlay taking %lld entries from it, %lld reservations refused, %lld snapshots capped, %lld "
+                         "inserts to F72's rule)",
+                         (unsigned long long)session, (long long)n_at, (long long)(first * block_size_), (long long)att,
+                         (long long)fresh, (long long)stats_.unr3_live, (long long)stats_.unr3_fresh, (long long)unr3_cap(),
+                         (long long)stats_.unr3_resumed, (long long)stats_.unr3_substituted, (long long)stats_.unr3_refused,
+                         (long long)stats_.unr3_capped, (long long)stats_.unr3_fallback);
+            }
+        }
+        if (kept_b >= 0)
+            RAD_INFO("prefix cache: session %llu: UNR3 overlay of %lld entries (%lld only it holds) not kept past token %lld "
+                     "(cap %lld entries, the overlays hold %lld fresh): F72's rule from there (tp8 loop D102)",
+                     (unsigned long long)session, (long long)ov_at.size(), (long long)fresh,
+                     (long long)(kept_b * block_size_), (long long)unr3_cap(), (long long)stats_.unr3_fresh);
+    }
+    /* tp8 loop D102 (mode 1, or UNR3's fallback): no snapshot of this request stays deeper than an entry the cache holds
+     * another copy of; nothing then rests on this request's copies past that entry, so they are not pinned below either. */
+    if (kept_b >= 0) {
+        const int64_t gone = retire_unrested(session, hs, kept_b);
+        RAD_INFO("prefix cache: session %llu: entry %lld (token %lld) keeps another publisher's bytes (a snapshot rests on "
+                 "them or a live sequence reads them); %lld of this request's snapshots deeper on the chain, computed from "
+                 "its own copy, retired (tp8 loop D102)", (unsigned long long)session, (long long)kept_b,
+                 (long long)(kept_b * block_size_), (long long)gone);
+        if (under > kept_b) under = kept_b;
     }
     /* The snapshot rests on what the cache now holds wherever that is this request's own copy
      * (published, adopted or taken over above); those bytes stay from here on. */
@@ -1483,6 +1640,14 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
     }
     auto existing = ck_by_prefix_.find(prefix);
     if (existing != ck_by_prefix_.end()) {
+        /* tp8 loop D102 UNR3: another request computed this snapshot, and it (with its overlay) rests on that request's copies;
+         * a save of this request's state into its slot would rest on this one's. The slot keeps its state (the same chain's). */
+        if (unrest_ == 3 && existing->second.owner != session) {
+            ++stats_.unr3_refused;
+            RAD_DEBUG("prefix cache: no snapshot at %lld for session %llu: request %llu's stays there (tp8 loop D102 UNR3)",
+                      (long long)pos, (unsigned long long)session, (unsigned long long)existing->second.owner);
+            return RAD_E_FULL;
+        }
         /* tp8 loop D98: the slot will hold this request's state (computed over its own path): it owns the snapshot from the commit
          * on, unsealed until its publish */
         if (exact_) existing->second.next_owner = existing->second.owner != session ? session : 0;
@@ -1558,6 +1723,13 @@ void PrefixCache::commit_checkpoint(const BlockHash& prefix) {
     reserved_.erase(std::remove(reserved_.begin(), reserved_.end(), prefix), reserved_.end());
     auto it = ck_by_prefix_.find(prefix);
     if (it == ck_by_prefix_.end()) return;
+    if (unrested(prefix)) {   /* tp8 loop D102 mode 1: its chain's bytes are another publisher's now */
+        unrested_.erase(std::remove(unrested_.begin(), unrested_.end(), prefix), unrested_.end());
+        const uint64_t sess = it->second.session;
+        retire_ckpt(it);
+        unindex_ckpt(sess, prefix);
+        return;
+    }
     /* One that lost its slot since the reservation holds nothing to serve. */
     if (it->second.slot < 0) return;
     if (it->second.next_owner != 0) {   /* tp8 loop D98: another request's state is in the slot now */
@@ -1579,7 +1751,129 @@ void PrefixCache::retire_ckpt(std::unordered_map<BlockHash, Ckpt, BlockHashHash>
     /* The tiers record the slot for the session view and must stop naming it before it is reused. */
     if (tiers_) tiers_->release_snapshot(it->first);
     if (it->second.slot >= 0) kv_->free_checkpoint(it->second.slot);
+    unr3_detach(it->second, it->first);   /* tp8 loop D102 UNR3: the last snapshot on an overlay releases its blocks */
     ck_by_prefix_.erase(it);
+}
+
+void PrefixCache::begin_step() {
+    handed_.clear();
+    reserved_.clear();
+    /* tp8 loop D102 mode 1: snapshots found unrested while handed out or reserved: their step is over (read, or saved and
+     * committed) */
+    for (const BlockHash& h : unrested_) {
+        auto it = ck_by_prefix_.find(h);
+        if (it == ck_by_prefix_.end()) continue;
+        if (handed(h)) continue;   /* tp8 loop P67: still pinned past this step (RBG); retired at a later begin_step */
+        const uint64_t sess = it->second.session;
+        retire_ckpt(it);
+        unindex_ckpt(sess, h);
+    }
+    unrested_.erase(std::remove_if(unrested_.begin(), unrested_.end(),
+                                   [&](const BlockHash& h) { return ck_by_prefix_.find(h) == ck_by_prefix_.end(); }),
+                    unrested_.end());
+}
+
+int64_t PrefixCache::retire_unrested(uint64_t owner, const std::vector<BlockHash>& hs, int64_t kept_b) {
+    std::vector<BlockHash> keys;
+    for (const auto& kvp : ck_by_prefix_) {
+        const Ckpt& c = kvp.second;
+        const int64_t p = c.pos;
+        if (c.owner != owner || p <= kept_b * block_size_ || p % block_size_ != 0 || p / block_size_ > (int64_t)hs.size() ||
+            hs[(size_t)(p / block_size_ - 1)] != kvp.first)
+            continue;
+        keys.push_back(kvp.first);
+    }
+    int64_t n = 0;
+    for (const BlockHash& k : keys) {
+        auto it = ck_by_prefix_.find(k);
+        if (it == ck_by_prefix_.end()) continue;
+        ++n;
+        ++stats_.unrested;
+        if (handed(k) || reserved(k)) {   /* in use this step: invalid now, retired when its step is over */
+            it->second.valid = false;
+            if (!unrested(k)) unrested_.push_back(k);
+            continue;
+        }
+        const uint64_t sess = it->second.session;   /* the index it is under now (take_over may have moved it) */
+        retire_ckpt(it);
+        unindex_ckpt(sess, k);
+    }
+    return n;
+}
+
+void PrefixCache::unr3_attach(Ckpt& c, const BlockHash& key, uint64_t id) {
+    if (c.overlay == id) return;
+    auto ov = overlays_.find(id);
+    if (ov == overlays_.end()) return;
+    unr3_detach(c, key);
+    c.overlay = id;
+    ov->second.held_by.push_back(key);
+    ++stats_.unr3_attached;
+}
+
+void PrefixCache::unr3_detach(Ckpt& c, const BlockHash& key) {
+    if (c.overlay == 0) return;
+    auto ov = overlays_.find(c.overlay);
+    c.overlay = 0;
+    if (ov == overlays_.end()) return;
+    Overlay& o = ov->second;
+    o.held_by.erase(std::remove(o.held_by.begin(), o.held_by.end(), key), o.held_by.end());
+    if (!o.held_by.empty()) return;
+    const size_t W = entry_groups_.size();
+    for (size_t i = 0; i < o.blocks.size(); ++i) kv_->release_block(entry_groups_[i % W], o.blocks[i]);
+    stats_.unr3_live -= (int64_t)o.at.size();
+    stats_.unr3_fresh -= o.fresh;
+    overlays_.erase(ov);
+}
+
+int64_t PrefixCache::unr3_cap() const {
+    if (!kv_ || groups_.empty() || unr3_pct_ <= 0) return 0;
+    int64_t entries = INT64_MAX;
+    for (size_t i = 0; i < groups_.size(); ++i)
+        entries = std::min<int64_t>(entries, kv_->total_blocks(groups_[i]) / std::max<int32_t>(per_[i], 1));
+    return entries == INT64_MAX ? 0 : entries * unr3_pct_ / 100;
+}
+
+bool PrefixCache::unr3_make_room(int64_t need, uint64_t keep_owner) {
+    if (need <= 0) return true;
+    const int64_t cap = unr3_cap();
+    if (need > cap) return false;
+    while (stats_.unr3_fresh + need > cap) {
+        /* the overlay whose snapshots were used longest ago, none of them handed out or awaiting its save this step; not this
+         * request's own (its snapshots take the new overlay) */
+        uint64_t victim = 0, oldest = UINT64_MAX;
+        for (const auto& kv : overlays_) {
+            const Overlay& o = kv.second;
+            if (o.owner == keep_owner || o.fresh <= 0) continue;
+            uint64_t last = 0;
+            bool busy = false;
+            for (const BlockHash& k : o.held_by) {
+                if (handed(k) || reserved(k)) { busy = true; break; }
+                const auto c = ck_by_prefix_.find(k);
+                if (c != ck_by_prefix_.end()) last = std::max(last, c->second.used);
+            }
+            if (!busy && last < oldest) { oldest = last; victim = kv.first; }
+        }
+        if (victim == 0) return false;
+        const std::vector<BlockHash> keys = overlays_.find(victim)->second.held_by;
+        for (const BlockHash& k : keys) {
+            auto c = ck_by_prefix_.find(k);
+            if (c == ck_by_prefix_.end()) continue;
+            const uint64_t sess = c->second.session;
+            retire_ckpt(c);
+            unindex_ckpt(sess, k);
+            ++stats_.unr3_capped;
+            ++stats_.ckpt_evictions;
+        }
+        /* a key no longer in the index would leave the overlay standing: drop it by hand */
+        auto left = overlays_.find(victim);
+        if (left != overlays_.end()) {
+            Ckpt none;
+            const std::vector<BlockHash> rest = left->second.held_by;
+            for (const BlockHash& k : rest) { none.overlay = victim; unr3_detach(none, k); }
+        }
+    }
+    return true;
 }
 
 /* tp8 loop P67 (lever RBG): the snapshot a lookup handed out from `slot`, kept past begin_step until unpin_snapshot. Its hand-out

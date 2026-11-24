@@ -262,6 +262,8 @@ struct IPrefixCache {
     virtual std::string walk_summary() const { return {}; }
     /* tp8 loop D98 (RADIANCE_PREFIX_EXACT): the exactness line (PrefixCache::egn_summary); empty = the bits are off */
     virtual std::string egn_summary() const { return {}; }
+    /* tp8 loop D102 (RADIANCE_PREFIX_UNREST): the F72 / UNR3 line (PrefixCache::unrest_summary); empty = the mode is off */
+    virtual std::string unrest_summary() const { return {}; }
     /* ckpt_evictions by reason, and reservations that found nothing to give up
      * (PrefixCache::Stats). */
     struct CkptCounts { int64_t retired = 0, lru = 0, refused = 0; };
@@ -598,6 +600,7 @@ struct PCBinding final : IPrefixCache {
         return m->walk_skip() || m->walk_counts().walks > 0 ? m->walk_summary() : std::string();
     }
     std::string egn_summary() const override { return m->exact() ? m->egn_summary() : std::string(); }   /* tp8 loop D98 */
+    std::string unrest_summary() const override { return m->unrest_mode() ? m->unrest_summary() : std::string(); }   /* D102 */
     int64_t ckpt_evictions() const override { return m->stats().ckpt_evictions; }
     CkptCounts ckpt_counts() const override {
         const auto& st = m->stats();

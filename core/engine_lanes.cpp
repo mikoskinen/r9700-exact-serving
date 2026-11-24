@@ -1099,6 +1099,9 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
         /* tp8 loop D98 (RADIANCE_PREFIX_EXACT): stale snapshots a lookup found / refused, retired, F72's case counted */
         const std::string es = l0 ? l0->pc_egn_note() : std::string();
         if (!es.empty()) RAD_INFO("two-node pipeline: %s", es.c_str());
+        /* tp8 loop D102 (RADIANCE_PREFIX_UNREST): F72's rule / UNR3's overlays */
+        const std::string us = l0 ? l0->pc_unrest_note() : std::string();
+        if (!us.empty()) RAD_INFO("two-node pipeline: %s", us.c_str());
     }
     {   /* tp8 loop D89 (lever DLH, fn4 draft_dcap_n + 200): each decode lane's head depth under draft_dcap_n's rows -- the cycles,
          * those whose head depth in force cut the window under the deepest stop (D7's choice, not a sequence's stop), those the

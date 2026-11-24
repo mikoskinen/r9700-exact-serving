@@ -46,6 +46,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <list>
 #include <memory>
 #include <string>
@@ -408,6 +409,8 @@ public:
     };
     EgnCounts egn_counts() const { return egn_n_; }
     std::string egn_summary() const;
+    /* tp8 loop D102 (RADIANCE_PREFIX_UNREST): the F72 / UNR3 counts as one line */
+    std::string unrest_summary() const;
     /* Give up every VRAM copy that costs nothing to drop: host copy landed and no running sequence
      * reading it. Used when the memory has a better use (the expert slab's loan). Entries still
      * shared are retried after a sequence frees blocks. Returns how many entries left VRAM. */
@@ -485,7 +488,22 @@ public:
      * read by its forward by now, and the ones it reserved have been saved into (the engine
      * issues the save before the next step is planned); until this call they keep their slots
      * against retention, reserve_checkpoint's eviction and expiry. */
-    void begin_step() { handed_.clear(); reserved_.clear(); }
+    void begin_step();
+    /* tp8 loop D102 (the Qwen line's F72 fix + lever UNR3, qfn-on-ds 847d5317 / 8f0a3711, ported; RADIANCE_PREFIX_UNREST at
+     * construction, tests: set_unrest_mode; unset / 0 = today word for word). insert() finds the entries below this request's own
+     * snapshots whose cached copy is ANOTHER publisher's (pinned under that publisher's snapshot, or one republish cannot move:
+     * a live reader, a copy out, off the card): this request's snapshots deeper on the chain were computed from ITS copy, and a
+     * hit resuming one of them would attend the other bytes (they round otherwise where the step shapes differ). Mode 1 = F72's
+     * rule: those snapshots are retired (stat unrested). Mode 3 = UNR3: nothing is retired; the request's own blocks of every
+     * such entry stay as an OVERLAY held by those snapshots (a KV reference each, released with the last snapshot: retire_ckpt);
+     * a lookup that resumes one of them hands the overlay's blocks for those entries (so the hit attends the bytes its state was
+     * computed from; on a two-node pipeline the follower reads its own layers' bytes at the same ids); a reservation at a
+     * snapshot another request computed is refused; the overlays together hold at most RADIANCE_PREFIX_UNREST3_PCT % (default
+     * 10) of the cached pool's entries -- past it the least recently used overlay's snapshots are retired, else mode 1's rule.
+     * The Qwen line's mode 2 (UNR2's byte compare) is not ported: 2 is taken as 1. */
+    void set_unrest_mode(int mode) { unrest_ = mode == 3 ? 3 : mode > 0 ? 1 : 0; }
+    int  unrest_mode() const { return unrest_; }
+    void set_unr3_pct(int pct) { unr3_pct_ = pct < 0 ? 0 : pct > 100 ? 100 : pct; }
     /* tp8 loop P67 (lever RBG, fn4 pp_bg_restore): keep the snapshot in `slot` -- one a lookup handed out to an admission whose
      * first chunk another lane's step carries (a two-node BG lane) -- against retention, eviction, expiry, clear and
      * release_session as a hand-out is kept, but past begin_step: until unpin_snapshot (the piece's commit). Counted: a slot pinned
@@ -566,6 +584,14 @@ public:
         /* Entries whose bytes a later publisher's took over (republish): no snapshot rested on
          * the first copy, and the publisher's snapshots rest on its own. */
         int64_t republished = 0;
+        /* tp8 loop D102 mode 1 (F72's rule): a publisher's own snapshots retired because an entry below them keeps another
+         * publisher's bytes. Mode 3 (UNR3): overlays made, entries put into them, entries the live overlays hold now (fresh:
+         * with a block only the overlay and its publisher held at the insert), snapshot attachments, lookups that resumed
+         * over an overlay and the entries they took from it, reservations refused at another request's snapshot, snapshots
+         * retired by the cap, inserts the cap sent to mode 1's rule. */
+        int64_t unrested = 0;
+        int64_t unr3_overlays = 0, unr3_entries = 0, unr3_live = 0, unr3_fresh = 0, unr3_attached = 0;
+        int64_t unr3_resumed = 0, unr3_substituted = 0, unr3_refused = 0, unr3_capped = 0, unr3_fallback = 0;
     };
     const Stats& stats() const { return stats_; }
 
@@ -600,6 +626,8 @@ private:
          * this stays); egn_clock_ at its owner's publish (every entry under it indexed by then; 0 = not sealed, not checked); the
          * request a re-reservation by another session hands it to at its commit (0 = none) */
         uint64_t  owner = 0, sealed = 0, next_owner = 0;
+        /* tp8 loop D102 UNR3: the overlay (overlays_ key) this snapshot rests on beside the cache's entries; 0 if none */
+        uint64_t  overlay = 0;
         int64_t   pos = 0;
         BlockHash prefix;
         int32_t   slot = -1;
@@ -751,6 +779,39 @@ private:
     bool reserved(const BlockHash& h) const {
         return std::find(reserved_.begin(), reserved_.end(), h) != reserved_.end();
     }
+    /* tp8 loop D102 (set_unrest_mode): 0 off, 1 F72's rule, 3 UNR3 */
+    int unrest_ = [] { const char* e = std::getenv("RADIANCE_PREFIX_UNREST");
+                       return !(e && *e && *e != '0') ? 0 : (e[0] == '3' && e[1] == 0) ? 3 : 1; }();
+    /* mode 1: snapshots insert() found unrested while handed out or reserved this step: invalid from then on, retired at
+     * their commit or at the next begin_step */
+    std::vector<BlockHash> unrested_;
+    bool unrested(const BlockHash& h) const {
+        return std::find(unrested_.begin(), unrested_.end(), h) != unrested_.end();
+    }
+    /* mode 1: retire the snapshots `owner` computed on chain `hs` deeper than entry `kept_b`, whichever session indexes
+     * them now; returns how many */
+    int64_t retire_unrested(uint64_t owner, const std::vector<BlockHash>& hs, int64_t kept_b);
+    /* mode 3: a publisher's own copies of entries the cache keeps another copy of. `at` = chain entry indexes, ascending;
+     * `blocks` = at.size() x entry_groups_.size() ids, entry-major in entry_groups_ order, each with one KV reference of
+     * the overlay's; `held_by` = the snapshots attached; `fresh` = entries with a block only the overlay and its publisher
+     * held at the insert (the memory it adds, the cap's unit). */
+    struct Overlay {
+        std::vector<int64_t> at;
+        std::vector<int32_t> blocks;
+        std::vector<BlockHash> held_by;
+        uint64_t owner = 0;
+        int64_t  fresh = 0;
+    };
+    std::unordered_map<uint64_t, Overlay> overlays_;
+    uint64_t next_overlay_ = 0;
+    int unr3_pct_ = [] { const char* e = std::getenv("RADIANCE_PREFIX_UNREST3_PCT");
+                         const int v = e && *e ? std::atoi(e) : 10; return v < 0 ? 0 : v > 100 ? 100 : v; }();
+    /* attach / detach one snapshot (the last detach releases the blocks); the cap's room in entries; retire the least
+     * recently used overlays' snapshots until `need` fresh entries fit (false if they cannot) */
+    void unr3_attach(Ckpt& c, const BlockHash& key, uint64_t id);
+    void unr3_detach(Ckpt& c, const BlockHash& key);
+    int64_t unr3_cap() const;
+    bool unr3_make_room(int64_t need, uint64_t keep_owner);
     mutable uint64_t clock_ = 0;
     std::unique_ptr<CheckpointPolicy> policy_;
     int64_t drafter_floor_ = 0;

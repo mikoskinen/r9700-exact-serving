@@ -978,6 +978,11 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return pc_ ? pc_->egn_summary() : std::string();
     }
+    /* tp8 loop D102 (RADIANCE_PREFIX_UNREST): the prefix cache's F72 / UNR3 line, as pc_egn_note */
+    std::string pc_unrest_note() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return pc_ ? pc_->unrest_summary() : std::string();
+    }
     /* tp8 loop D89 (lever DLH, fn4 draft_dcap_n + 200): the lane's draft controller, for lanes_note's line of its counts under
      * draft_dcap_n's rows (DraftController::lo_cycles .. lo_at, counted whatever the value). Read at the note's time on the
      * step thread, as admit_counts. */
