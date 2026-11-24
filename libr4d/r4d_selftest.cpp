@@ -33927,6 +33927,9 @@ struct WalkAgRank {
     bool w8 = false;                         /* lever W8S (DRAFTER round 145): the _w8 rows with succ's int8 codes + bf16 scales */
     std::vector<std::vector<int32_t>> tok;   /* per config, the W1P form's tokens (cross-rank check) */
     std::vector<double> ms_a, ms_b;          /* per config, median walk wall: the pair, W1P */
+    const RadKernelInfo* run = nullptr;      /* lever WRP (DRAFTER round 173): dspark_walk_run_ag_w8_4rank, the whole walk in one launch */
+    int64_t bad_run_tok = 0, bad_run_gath = 0, bad_run_keys = 0;
+    std::vector<double> ms_c;                /* per config, the WRP form's median walk wall */
     std::string first;
 };
 static void walk_ag_worker(WalkAgRank* t, const std::vector<std::pair<int64_t, int64_t>>* cfgs, int iters) {
@@ -34014,9 +34017,23 @@ static void walk_ag_worker(WalkAgRank* t, const std::vector<std::pair<int64_t, i
                 ts.push_back(T(d_sc, RAD_BF16, { V, 1 }));
             }
         };
-        /* one whole walk: form 0 = the pair (step + all_gather), 1 = W1P */
+        /* one whole walk: form 0 = the pair (step + all_gather), 1 = W1P, 2 = lever WRP (one launch: it zeroes the keys itself) */
         auto run = [&](int form) -> int {
             int rc = RAD_OK;
+            if (form == 2) {
+                hipMemsetAsync(d_k, 0x5A, (size_t)(Bmax * Smax * 4) * 4, st);   /* the op's own fill must clear this */
+                std::vector<RadTensor> ts = { T(d_lg, RAD_F32, { S * B, N }), T(d_anc, RAD_I32, { S * B }), T(d_w1, RAD_BF16, { V, R }),
+                                              T(d_w2, RAD_BF16, { V, R }), T(d_k, RAD_F32, { B * Smax, 4 }), T(d_t, RAD_I32, { S, B }),
+                                              T(d_g, RAD_F32, { B * Smax, 16 }), T(d_q8, RAD_I8, { V, R }), T(d_sc, RAD_BF16, { V, 1 }) };
+                std::vector<RadParam> ps = { PI("M", S), PI("steps", B), PI("rank", R), PI("n_vocab", V), PI("N", N), PI("vocab_off", voff),
+                                             PI("world", W), PI("anchor_stride", B), PI("wseqs", Smax), PS("dtype", "f32"),
+                                             PI("world_size", W), PI("numel", Smax * 4) };
+                RadArgs a;
+                std::memset(&a, 0, sizeof(a));
+                a.t = ts.data(); a.n_t = (int)ts.size(); a.p = ps.data(); a.n_p = (int)ps.size();
+                a.instance = t->inst_ag; a.rank = t->rank; a.world_size = W;
+                return t->run->launch(&a, (RadStream)st);
+            }
             hipMemsetAsync(d_k, 0, (size_t)(Bmax * Smax * 4) * 4, st);
             for (int64_t l = 0; l <= B && rc == RAD_OK; ++l) {
                 std::vector<RadTensor> ts;
@@ -34040,18 +34057,29 @@ static void walk_ag_worker(WalkAgRank* t, const std::vector<std::pair<int64_t, i
             }
             return rc;
         };
-        std::vector<int32_t> tk[2];
-        std::vector<uint32_t> gk[2];
-        for (int form = 0; form < 2; ++form) {
+        std::vector<int32_t> tk[3];
+        std::vector<uint32_t> gk[3], kk[3];
+        const int nforms = t->run && t->w8 ? 3 : 2;
+        for (int form = 0; form < nforms; ++form) {
             hipMemsetAsync(d_g, 0xA5, (size_t)(Bmax * Smax * 16) * 4, st);
             hipMemsetAsync(d_t, 0xFF, (size_t)(Smax * Bmax) * 4, st);
             const int rc = run(form);
-            if (rc != RAD_OK) { t->rc = rc; if (form == 1) ++t->refused; break; }
+            if (rc != RAD_OK) { t->rc = rc; if (form >= 1) ++t->refused; break; }
             st_stream_sync(st);
             tk[form].assign((size_t)(S * B), 0);
             st_memcpy(tk[form].data(), d_t, tk[form].size() * 4, hipMemcpyDeviceToHost);
             gk[form].assign((size_t)(B * Smax * 16), 0);
             st_memcpy(gk[form].data(), d_g, gk[form].size() * 4, hipMemcpyDeviceToHost);
+            kk[form].assign((size_t)(B * Smax * 4), 0);
+            st_memcpy(kk[form].data(), d_k, kk[form].size() * 4, hipMemcpyDeviceToHost);
+        }
+        if (t->rc == RAD_OK && nforms == 3) {   /* lever WRP vs the pair: tokens, gathered rows (padding included), the keys' u64s */
+            for (size_t i = 0; i < tk[0].size(); ++i) t->bad_run_tok += tk[0][i] != tk[2][i];
+            for (int64_t l = 0; l < B; ++l)
+                for (int64_t i = 0; i < S * 16; ++i) t->bad_run_gath += gk[0][(size_t)(l * Smax * 16 + i)] != gk[2][(size_t)(l * Smax * 16 + i)];
+            for (int64_t l = 0; l < B; ++l)   /* a slot's u64 key (words 0 / 1); words 2 / 3 are the ticket's padding (a grid count) */
+                for (int64_t s2 = 0; s2 < S; ++s2)
+                    for (int w2 = 0; w2 < 2; ++w2) t->bad_run_keys += kk[0][(size_t)((l * Smax + s2) * 4 + w2)] != kk[2][(size_t)((l * Smax + s2) * 4 + w2)];
         }
         if (t->rc != RAD_OK) { t->tok.push_back({}); t->ms_a.push_back(0); t->ms_b.push_back(0); continue; }
         for (size_t i = 0; i < tk[0].size(); ++i)
@@ -34075,22 +34103,24 @@ static void walk_ag_worker(WalkAgRank* t, const std::vector<std::pair<int64_t, i
         /* the walk's wall, the two forms alternated */
         hipEvent_t e0, e1;
         st_ev_create(&e0); st_ev_create(&e1);
-        std::vector<double> wa, wb;
+        std::vector<double> wa, wb, wc;
         for (int it = 0; it < iters + 2; ++it)
-            for (int form = 0; form < 2; ++form) {
+            for (int form = 0; form < nforms; ++form) {
                 st_ev_record(e0, st);
                 (void)run(form);
                 st_ev_record(e1, st);
                 st_ev_sync(e1);
                 float ms = 0.0f;
                 st_ev_elapsed(&ms, e0, e1);
-                if (it >= 2) (form ? wb : wa).push_back(ms);
+                if (it >= 2) (form == 2 ? wc : form ? wb : wa).push_back(ms);
             }
         st_ev_destroy(e0); st_ev_destroy(e1);
         std::sort(wa.begin(), wa.end());
         std::sort(wb.begin(), wb.end());
+        std::sort(wc.begin(), wc.end());
         t->ms_a.push_back(wa.empty() ? 0 : wa[wa.size() / 2]);
         t->ms_b.push_back(wb.empty() ? 0 : wb[wb.size() / 2]);
+        t->ms_c.push_back(wc.empty() ? 0 : wc[wc.size() / 2]);
     }
     hipFree(d_w1); hipFree(d_w2); hipFree(d_lg); hipFree(d_anc); hipFree(d_k); hipFree(d_g); hipFree(d_t);
     if (d_q8) hipFree(d_q8);
@@ -34123,9 +34153,13 @@ static void dspark_walk_ag_case(const Plugin& pl, const std::vector<int>& devs, 
     const int iters = std::getenv("R4D_W1P_ITERS") ? std::max(1, std::atoi(std::getenv("R4D_W1P_ITERS"))) : 20;
     std::vector<WalkAgRank> t(4);
     std::vector<std::thread> th;
+    /* lever WRP (DRAFTER round 173): the W8S case also runs the whole walk as dspark_walk_run_ag_w8_4rank where the row exists (with
+     * R4D_SELFTEST_ONE_CARD the four ranks' persistent grids must fit the card together: RADIANCE_DS41_WALK_RUN_GRID pins it) */
+    const RadKernelInfo* runr = w8 ? find(pl, "dspark_walk_run_ag_w8_4rank") : nullptr;
+    if (w8) std::printf("dspark_walk_run_ag_w8_4rank: %s\n", runr ? "row present: the whole walk in one launch is the third form" : "row absent (no third form)");
     for (int r = 0; r < 4; ++r) {
         t[(size_t)r].rank = r; t[(size_t)r].dev = d4[(size_t)r];
-        t[(size_t)r].ag = ag; t[(size_t)r].walk = walk; t[(size_t)r].gat = gat; t[(size_t)r].w8 = w8;
+        t[(size_t)r].ag = ag; t[(size_t)r].walk = walk; t[(size_t)r].gat = gat; t[(size_t)r].w8 = w8; t[(size_t)r].run = runr;
         th.emplace_back(walk_ag_worker, &t[(size_t)r], &cfgs, iters);
     }
     for (std::thread& x : th) x.join();
@@ -34158,6 +34192,20 @@ static void dspark_walk_ag_case(const Plugin& pl, const std::vector<int>& devs, 
             std::printf("  PERF  dspark_walk W1P%s S %lld block %lld: the pair %.1f us, W1P %.1f us a walk (%+.1f us, %+.1f us a gather; "
                         "median of %d, slowest rank)\n", w8 ? " (W8S rows)" : "", (long long)cfgs[k].first, (long long)cfgs[k].second, ma * 1e3, mb * 1e3,
                         (mb - ma) * 1e3, (mb - ma) * 1e3 / (double)cfgs[k].second, iters);
+        }
+        if (runr) {
+            int64_t rt = 0, rg = 0, rk = 0;
+            for (const WalkAgRank& a : t) { rt += a.bad_run_tok; rg += a.bad_run_gath; rk += a.bad_run_keys; }
+            ok("dspark_walk_run_ag_w8_4rank (lever WRP): every rank's tokens, every step's gathered plane (padding included) and keys = the "
+               "pair's (dspark_walk_step_w8_f32 + ar_gather_4rank), S 1 / 8 / 16 / 32, blocks 2 / 3 / 5",
+               rc_ok && rt == 0 && rg == 0 && rk == 0, fmt("%lld tokens, %lld gathered words, %lld key words differ", (long long)rt, (long long)rg,
+                                                           (long long)rk));
+            for (size_t k = 0; k < cfgs.size(); ++k) {
+                double mb = 0, mc = 0;
+                for (const WalkAgRank& a : t) { mb = std::max(mb, a.ms_b[k]); mc = std::max(mc, a.ms_c[k]); }
+                std::printf("  PERF  dspark_walk WRP (W8S) S %lld block %lld: W1P %.1f us, WRP %.1f us a walk (%+.1f us; median of %d, slowest "
+                            "rank)\n", (long long)cfgs[k].first, (long long)cfgs[k].second, mb * 1e3, mc * 1e3, (mc - mb) * 1e3, iters);
+            }
         }
     }
     for (WalkAgRank& a : t) {

@@ -1240,7 +1240,15 @@ extern "C" int r4d_ds41_walk_ag_launch(const RadArgs* a, RadStream stream, const
  * wave), clamped to the resident bound (occupancy x processors); bench hook r4d_walk_run_grid pins a smaller one (the keys do not
  * depend on it). */
 enum { WR_LOGITS = 0, WR_ANCHOR, WR_PRED, WR_SUCC, WR_KEYS, WR_TOKENS, WR_GATH, WR_SUCC8, WR_SSCALE };
-static int g_walk_run_grid = 0;
+/* RADIANCE_DS41_WALK_RUN_GRID=<blocks> at load pins the grid smaller (r4d_selftest's one-card four-rank check: four persistent grids
+ * must fit one card together); unset = the step launches' grid */
+static int walk_run_grid_env() {
+    const char* v = std::getenv("RADIANCE_DS41_WALK_RUN_GRID");
+    const int g = v && *v ? std::atoi(v) : 0;
+    if (g > 0) std::fprintf(stderr, "radiance: libr4d: dspark_walk_run's grid pinned to %d blocks (RADIANCE_DS41_WALK_RUN_GRID; the same keys)\n", g);
+    return g > 0 ? g : 0;
+}
+static int g_walk_run_grid = walk_run_grid_env();
 extern "C" void r4d_walk_run_grid(int g) { g_walk_run_grid = g > 0 ? g : 0; }
 extern "C" long long r4d_ds41_walk_run_errors(void) {
     unsigned long long v = 0;
