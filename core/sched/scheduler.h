@@ -200,6 +200,11 @@ struct SchedReq {
     bool     pub_prompt = false;
     /* tp8 loop D55b (RADIANCE_SCHED_PUB_HOLD_MS): an admission walk held it for a running sibling's head (counted once) */
     bool     pub_held = false;
+    /* tp8 loop P98 (lever PHL, fn4 sched_pub_inc + 4): past its D55b bound a fresh prompt keeps waiting for the running sibling
+     * computing its head while that sibling's committed end keeps moving (within RADIANCE_SCHED_PHL_MS, default the bound): the
+     * most the sibling had done when a walk last asked, when that moved (mono us), when the hold first went past the bound and when
+     * it last held past it (0: never) */
+    mutable int64_t phl_done = -1, phl_moved_us = 0, phl_past_us = 0, phl_last_us = 0;
     /* tp8 loop P61: its chunk publishes (D55b) -- how many, of them incremental (fn4 sched_pub_inc 1), their host ms and the longest */
     int32_t  pci_n = 0, pci_inc = 0;
     double   pci_ms = 0, pci_max = 0;
@@ -1739,6 +1744,9 @@ private:
     int64_t pub_hold_n_ = 0;
     bool    wst_said_ = false;   /* tp8 loop P65: lever WST's first take named once a lane */   /* admission walks that held a request (a request counts once a walk) */
     static constexpr int64_t kPubHoldMin = 256;
+    /* tp8 loop P98 (lever PHL): the window a sibling's committed end must have moved in for a hold past the D55b bound
+     * (RADIANCE_SCHED_PHL_MS; 0 / unset = pub_hold_us_) */
+    int64_t phl_window_us_ = 0;
     void publish_chunk_done(SchedReq& s);
     /* `walk`: also this admission walk's own admissions (took_: only valid inside the walk) */
     bool pub_holds(const SchedReq& s, bool walk = true) const;

@@ -17590,6 +17590,86 @@ TEST(p97e_hkt_with_an_inbound_kv_copy_under_preemption_keeps_the_copies_and_one_
  * E line. Control: =2 (a step's blocks never let go) -> blocks freed > 0 (the check sees reuse), the tokens still one process's. */
 TEST(p97f_hkt_in_flight_check_and_the_narrow_restore_fence_under_preemption) { p97e_bed(1); }
 
+/* tp8 loop P98 (lever PHL, fn4 sched_pub_inc + 4): D55b's siblings at the same moment (four prompts over one 500-byte head) with the
+ * hold's bound at 1 ms -- past it a held prompt computes the head itself (lq321b: two copies of a 645k prompt computed at once, three
+ * times in one AgentX start) -- and with PHL on (RADIANCE_SCHED_PUB_INC=4 at start, RADIANCE_SCHED_PHL_MS=5000): the hold goes on past the
+ * bound while the sibling's committed end moves, so the three wait and hit the head (attention-cached >= 3 x 448 tokens, as D55b's
+ * 5000-ms bound) and the lanes line names the wait. Every request = one process's tokens alone, both nodes exit 0, no E line, the
+ * KV copy 0 differ (3 lanes wrap-around and BEST's shape). The bound alone (control) prints its hits: a 1-ms hold computes the head
+ * up to four times. */
+TEST(p98_phl_siblings_wait_past_the_hold_bound_while_the_head_moves_and_serve_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
+                                             "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
+    const std::vector<std::string> seqs = { "--max-num-seqs", "8" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", seqs));
+        for (int k = 0; k < 4; ++k) {
+            json b = sibling_body(k);
+            b["n_predict"] = 32;
+            b.erase("stream");
+            const Reply r = ask(one.port, b);
+            ref.push_back(r.tok.size() == 1 ? r.tok[0] : std::vector<int32_t>{});
+            CHECK(!ref.back().empty());
+        }
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    struct Form { const char* name; std::vector<std::string> env; bool phl; };
+    const std::vector<Form> forms = {
+        { "=2 + hold 1 ms (the bound alone)", { "RADIANCE_SCHED_PUB_PROMPT=2", "RADIANCE_SCHED_PUB_HOLD_MS=1" }, false },
+        { "=2 + hold 1 ms + PHL", { "RADIANCE_SCHED_PUB_PROMPT=2", "RADIANCE_SCHED_PUB_HOLD_MS=1", "RADIANCE_SCHED_PUB_INC=4",
+                                    "RADIANCE_SCHED_PHL_MS=5000" }, true } };
+    struct Arm { const char* name; const char* cut; int lanes; bool best, kv; };
+    for (const Arm a : { Arm{ "one process", "", 0, false, false }, Arm{ "2 lanes", "0,2", 2, false, false },
+                         Arm{ "3 lanes, wrap-around", "1,3", 3, false, true }, Arm{ "BEST's shape 4 lanes BG 2", "1,3", 4, true, true } }) {
+        for (const Form& fm : forms) {
+            std::vector<std::string> env = a.lanes ? kSplitEnv : std::vector<std::string>{};
+            if (a.kv) env = cat(env, { "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" });
+            if (a.best) env = cat(env, kBest);
+            env = cat(env, fm.env);
+            Serving pp;
+            std::vector<std::string> ex = seqs;
+            if (a.lanes) ex = cat(ex, { "--pp-lanes", std::to_string(a.lanes) });
+            REQUIRE(pp.start(a.cut, ex, env));
+            const std::vector<std::vector<int32_t>> got = four_at_once(pp.port);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));   /* every lane's idle publish of its metrics */
+            const double hit = metric(get(pp.port, "/metrics"), "radiance:attn_cached_tokens_total");
+            kill(pp.lead.child.pid, SIGTERM);
+            CHECK_EQ(pp.lead.finish(60), 0);
+            if (a.lanes) CHECK_EQ(pp.fol.finish(30), 0);
+            const std::string llog = pp.lead.output(), flog = pp.fol.output();
+            int differ = 0;
+            for (size_t i = 0; i < got.size(); ++i) differ += got[i] != ref[i];
+            long long checks = -1, kdiff = -1;
+            if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+                if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                    (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+            const size_t elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
+            const size_t waited = count_of(llog, "(lever PHL): waited ");
+            const bool start_line = llog.find(fm.phl ? "lever PHL (fn4 sched_pub_inc + 4, tp8 loop P98; now ON)"
+                                                     : "lever PHL (fn4 sched_pub_inc + 4, tp8 loop P98; now off)") != std::string::npos;
+            fprintf(stderr, "    P98 %-28s %-34s: %d of 4 differ from one process alone; attention-cached prompt tokens %.0f; lanes lines with "
+                            "a PHL wait %zu; start line %s; KV-copy checks %lld, %lld differ; %zu E lines\n",
+                    a.name, fm.name, differ, hit, waited, start_line ? "yes" : "NO", checks, kdiff, elines);
+            CHECK_EQ(differ, 0);
+            CHECK_EQ(elines, (size_t)0);
+            CHECK(start_line);
+            if (a.kv) { CHECK(checks > 0); CHECK_EQ(kdiff, 0); }
+            if (fm.phl) {
+                CHECK(hit >= 3 * 448);
+                if (a.lanes) CHECK(waited >= 1);
+            } else {
+                CHECK_EQ(waited, (size_t)0);
+            }
+            if (differ || elines)
+                fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 30).c_str());
+        }
+    }
+}
+
 /* tp8 loop D109 (the room refusals' cause, reads only): D93's bed at the pool's ceiling (the long prompt L refused by the room gate
  * while the decoders hold the pool) through the pair in BEST's shape (4 lanes BG 2, W(1,3), the KV-copy check), gate 4 (GEV; AGR's
  * early count would refuse L before the gate), with the count (unset) and without (RADIANCE_SCHED_ROOM_WHY=0): every request = one

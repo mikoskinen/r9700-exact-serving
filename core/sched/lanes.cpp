@@ -2040,6 +2040,10 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
     if (s.lst.lba > 0) p70 += "; tp8 loop P86: admitted past a head refused for budget (lever LBA, fn4 pp_long_bg + 128 x k)";
     /* tp8 loop P87 (lever SRB, fn4 sched_bi_srpt): admitted as the rule's choice ahead of the queue's order / a running prefill, and the
      * plans it sat out for a prompt with fewer rows left */
+    /* tp8 loop P98 (lever PHL): how long it waited past the D55b bound for a sibling computing its head */
+    if (s.phl_past_us > 0)
+        p70 += fmt("; tp8 loop P98 (lever PHL): waited %.1f ms past the D55b bound while a sibling computing its head moved (to %lld rows)",
+                   (double)(s.phl_last_us - s.phl_past_us) / 1000.0, (long long)s.phl_done);
     if (s.lst.srb > 0 || s.lst.srb_out > 0)
         p70 += fmt("; tp8 loop P87 (lever SRB): %ssat out %d plan(s) for a prompt with fewer rows left",
                    s.lst.srb > 0 ? fmt("admitted ahead with %lld rows left%s, ", (long long)s.lst.srb_rest,
