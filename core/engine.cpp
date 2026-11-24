@@ -2730,6 +2730,7 @@ void Engine::tier_tick() {
             const auto lk = sched_.hold();
             lead.tiers.plan_writeback(P.max_copy, &P.copy);
         }
+        dbg_inf_writeback_check(P.copy);   /* tp8 loop P97 round 91b (RADIANCE_DEBUG_PP_INFLIGHT, debug; off: nothing) */
         if (!P.copy.empty()) {
             P.copy_st.assign(ranks_.size(), 0);
             for (size_t i = 0; i < ranks_.size(); ++i) {
@@ -2808,6 +2809,7 @@ bool Engine::flush_copies() {
         }
         if (!lead.tiers.writeback_waiting()) break;
         lead.tiers.plan_writeback(P.max_copy, &P.copy);
+        dbg_inf_writeback_check(P.copy);   /* tp8 loop P97 round 92 (RADIANCE_DEBUG_PP_INFLIGHT, debug; off: nothing) */
         if (P.copy.empty()) break;
         P.copy_st.assign(ranks_.size(), 0);
         for (size_t i = 0; i < ranks_.size(); ++i) {

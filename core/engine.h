@@ -541,6 +541,10 @@ private:
     void dbg_inf_record(int lane, const RadBatch* b);
     void dbg_inf_release(const RadBatch* b);
     void dbg_inf_restore_check(const std::vector<TierJob>& jobs, const std::vector<char>& ok);
+    /* tp8 loop P97 round 91b: a write-back batch rank 0 is about to gather (its jobs' block ids) -- the blocks a step in flight writes
+     * (F88 shape A: the leader's copy gathered before an in-flight piece's tail stored it) */
+    void dbg_inf_writeback_check(const std::vector<TierJob>& jobs);
+    int64_t dbg_inf_wb_ = 0;
     std::string dbg_inf_owner(int32_t gi, int32_t block);   /* under dbg_inf_mu_ */
     static void dbg_inf_free_cb(void* ctx, int32_t group, int32_t block, const char* site);
     FILE* pp_tj_ = nullptr;

@@ -3073,8 +3073,9 @@ int Engine::step_loop_lanes() {
         if (!by.empty()) by += ")";
         RAD_INFO("two-node pipeline: RADIANCE_DEBUG_PP_INFLIGHT=%d (tp8 loop P97): %lld lane steps tracked (up to %lld blocks a step); "
                  "%lld blocks went free while a step in flight writes them%s; %lld blocks a host-tier restore chain wrote while a step in "
-                 "flight writes them", dbg_inf_mode_, (long long)dbg_inf_steps_, (long long)dbg_inf_max_, (long long)dbg_inf_freed_,
-                 by.c_str(), (long long)dbg_inf_restored_);
+                 "flight writes them; %lld blocks a host-tier write-back gathered while a step in flight writes them", dbg_inf_mode_,
+                 (long long)dbg_inf_steps_, (long long)dbg_inf_max_, (long long)dbg_inf_freed_, by.c_str(), (long long)dbg_inf_restored_,
+                 (long long)dbg_inf_wb_);
     }
     return RAD_OK;
 }

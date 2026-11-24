@@ -1989,6 +1989,31 @@ void Engine::dbg_inf_free_cb(void* ctx, int32_t group, int32_t block, const char
     }
 }
 
+/* tp8 loop P97 round 91b: a write-back batch about to be gathered (rank 0's jobs, one block id a cached group): the blocks a step in
+ * flight writes -- its host copy would take them before that step's later stores (the leader's tail) land */
+void Engine::dbg_inf_writeback_check(const std::vector<TierJob>& jobs) {
+    if (dbg_inf_mode_ <= 0) return;
+    const std::vector<int32_t>& cg = ranks_[0]->prefix.entry_groups();
+    std::lock_guard<std::mutex> lk(dbg_inf_mu_);
+    for (const TierJob& j : jobs) {
+        if (j.blocks.size() != cg.size()) continue;
+        for (size_t k = 0; k < cg.size(); ++k) {
+            const int32_t g = cg[k], b = j.blocks[k];
+            if (g < 0 || (size_t)g >= dbg_inf_gi_.size() || b < 0) continue;
+            const int32_t gi = dbg_inf_gi_[(size_t)g];
+            if (gi < 0 || (size_t)b >= dbg_inf_cnt_[(size_t)gi].size() || dbg_inf_cnt_[(size_t)gi][(size_t)b] == 0) continue;
+            ++dbg_inf_wb_;
+            if (dbg_inf_logged_ < 16) {
+                ++dbg_inf_logged_;
+                const KVGroupPlan* p = ranks_[0]->kv.plan(g);
+                RAD_ERR("two-node pipeline: RADIANCE_DEBUG_PP_INFLIGHT (tp8 loop P97): a host-tier write-back gathers block %d of %s "
+                        "(host slot %d) while %s writes it", (int)b, p ? p->name.c_str() : "?", (int)j.host_slot,
+                        dbg_inf_owner(gi, b).c_str());
+            }
+        }
+    }
+}
+
 /* A restore chain rank 0 reserved (its jobs' block ids, one a cached group): the blocks a step in flight writes. */
 void Engine::dbg_inf_restore_check(const std::vector<TierJob>& jobs, const std::vector<char>& ok) {
     if (dbg_inf_mode_ <= 0) return;

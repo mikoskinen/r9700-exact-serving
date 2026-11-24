@@ -17510,7 +17510,7 @@ static void p97e_bed(int variant) {
             continue;
         }
         /* tp8 loop P97 round 91: the in-flight check's stop line (leader) and the fenced restores (rank 0 of each node) */
-        long long inf_mode = -1, inf_steps = -1, inf_max = -1, inf_freed = -1, inf_restored = -1;
+        long long inf_mode = -1, inf_steps = -1, inf_max = -1, inf_freed = -1, inf_restored = -1, inf_wb = -1;
         if (a.inflight) {
             const char* ih = "RADIANCE_DEBUG_PP_INFLIGHT=";
             for (size_t q = 0; (q = llog.find(ih, q)) != std::string::npos; ++q) {
@@ -17523,10 +17523,15 @@ static void p97e_bed(int variant) {
                     inf_freed = fr;
                     const size_t r = llog.find("; ", llog.find("went free", q) + 1);
                     if (r != std::string::npos) (void)std::sscanf(llog.c_str() + r, "; %lld blocks a host-tier restore", &inf_restored);
+                    if (const size_t w = llog.find("blocks a host-tier write-back gathered", q); w != std::string::npos) {
+                        const size_t w0 = llog.rfind("; ", w);
+                        if (w0 != std::string::npos) (void)std::sscanf(llog.c_str() + w0, "; %lld blocks a host-tier write-back", &inf_wb);
+                    }
                 }
             }
             fprintf(stderr, "      in-flight check =%d: %lld lane steps tracked (up to %lld blocks a step), %lld blocks freed while in flight, %lld "
-                            "restored over in-flight blocks\n", a.inflight, inf_steps, inf_max, inf_freed, inf_restored);
+                            "restored over in-flight blocks, %lld written back from in-flight blocks\n", a.inflight, inf_steps, inf_max, inf_freed,
+                    inf_restored, inf_wb);
         }
         long long fen_l = -1, fen_f = -1;
         if (a.fence) {
@@ -17550,6 +17555,7 @@ static void p97e_bed(int variant) {
             CHECK(inf_steps > 0);
             CHECK_EQ(inf_freed, 0LL);
             CHECK_EQ(inf_restored, 0LL);
+            CHECK_EQ(inf_wb, 0LL);   /* tp8 loop P97 round 91b */
         }
         if (a.fence) {
             CHECK(llog.find("RADIANCE_KV_TIER_RESTORE_FENCE=2") != std::string::npos);
