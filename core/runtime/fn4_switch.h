@@ -1008,6 +1008,15 @@
  *                   decode rows are their decode rows (a MIXED step; on a streamed form with lever RIDE, RADIANCE_FN4_KVS_RIDE=1,
  *                   the riders stay on the ring -- without it the step stages every sequence). Non-last pieces never ride (FINDINGS
  *                   DEV answer 10:30: RIDE beside non-last pieces is not exact yet). 0 today, N = rows        RADIANCE_SCHED_BI_RIDE
+ *   aql_waitk       core/device (Qwen loop round 64, lever WAITK in process = the DS line's tp8 loop W1s form of switch 106 in the
+ *                   Qwen range): 0 an event / ride wait is its barrier-AND alone; 1 an event wait still pending at enqueue gets the
+ *                   one-wave wait kernel (aql_blit.hip aql_wait_signal, an aside packet) ahead of its UNCHANGED barrier-AND; 2 = 1
+ *                   + ride waits. Read at every wait the AQL backend enqueues, a played tape's waits included (a_tape_play calls
+ *                   a_event_wait). Why (FINDINGS DEV note 15:xx 24.11., agx48's stamps): in a played 4,096-row prefill pass the
+ *                   compute queue waits ~20 us before an ordered dispatch whenever the second lane runs no kernel (its head =
+ *                   a pending barrier-AND) and 4-7 us while a lane-1 kernel runs, the same kernel pairs both ways. Start value
+ *                   = RADIANCE_AQL_WAITK by the backend's own parse (aql.h waitk_mode_of), so a start without a POST issues the
+ *                   packets it issued before. Scheduling only: no kernel's bytes change.                    RADIANCE_AQL_WAITK
  *
  * Start-time only (not switches): RADIANCE_FN4_HC_SS=1 (qwen4exp declares the hc_write -> hc_read scale buffer),
  * RADIANCE_FN4_CHAIN=1 (qwen4exp's probe says chained launches pay, so the core turns them on at bring-up).
@@ -1071,6 +1080,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kSchedBiSrpt,   /* qfn-on-ds lever SRB (Qwen loop round 58, Q113): the scheduler, BI5's lone step by fewest rows left */
               kSchedAheadAll, /* qfn-on-ds lever AHA (Qwen loop round 59, Q119): the scheduler, no step issued ahead that leaves a decoder out */
               kSchedBiRide,   /* qfn-on-ds lever TLR (Qwen loop round 60, Q120): the scheduler, a prompt's last piece rides BI5's decode turn */
+              kAqlWaitk,      /* Qwen loop round 64: core/device, lever WAITK in process (the wait kernel ahead of a pending barrier-AND) */
               kSwitches };
 static constexpr int kQwenFirst = kNoRoute;
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
@@ -1097,6 +1107,7 @@ int  draft_uni();                             /* Q33: one draft depth a step (ca
 int  sched_bi_srpt();                         /* lever SRB (round 58): 0 off, 1 fewest rows left first, N >= 2 + an N-ms age bound */
 int  sched_ahead_all();                       /* lever AHA (round 59): 1 = a step that would leave a decoder out is planned in full */
 int  sched_bi_ride();                         /* lever TLR (round 60): N > 0 = a prompt's last piece of at most N rows rides BI5's decode turn */
+int  aql_waitk();                             /* lever WAITK in process (round 64): 0 off, 1 event waits, 2 + ride waits; start = RADIANCE_AQL_WAITK */
 /* Whether switch i is one of the Qwen line's (kQwenFirst on). */
 inline bool qwen_switch(int i) { return i >= kQwenFirst && i < kSwitches; }
 /* Lever RCO (ds41-launch): the route_copy_ov switch once set, else RADIANCE_AQL_ROUTE_OV (1 = on) at start; read by

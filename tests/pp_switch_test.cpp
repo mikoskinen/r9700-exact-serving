@@ -14,6 +14,7 @@
 #include "rad_test.h"
 
 #include "runtime/fn4_switch.h"
+#include "device/aql.h"
 
 #include <cstring>
 #include <map>
@@ -322,6 +323,43 @@ TEST(qwen_switch_ranges_take_b3r_and_the_round_3_bi_forms) {
     CHECK(fn4::request("resume_cold", 0, &why));   /* the scheduler's: back to off for the cases after */
     int sw[fn4::kSwitches];
     (void)fn4::apply_pending(8, sw);
+}
+
+/* Qwen loop round 64: aql_waitk (lever WAITK in process) is the core's (the AQL backend reads it at every wait), 0..2, its value
+ * before any POST = RADIANCE_AQL_WAITK's (unset here: 0), and the backend's mode follows a POST and its undo; 3 and -1 are refused
+ * (negative control: a refused value leaves the mode as it was). */
+TEST(aql_waitk_is_the_cores_and_the_backends_wait_mode_follows_it) {
+    const int i = fn4::switch_index("aql_waitk");
+    REQUIRE(i == fn4::kAqlWaitk);
+    /* (no plugin is loaded here: a plugin switch's POST would be refused at apply, so the applied values below say it is the core's) */
+    CHECK_EQ(fn4::aql_waitk(), 0);
+    CHECK_EQ(rad::aql::waitk_mode_now(), 0);
+    std::string why;
+    int sw[fn4::kSwitches];
+    for (int v : { 1, 2, 0 }) {
+        why.clear();
+        CHECK(fn4::request("aql_waitk", v, &why));
+        CHECK(why.empty());
+        (void)fn4::apply_pending(20 + v, sw);
+        CHECK_EQ(fn4::aql_waitk(), v);
+        CHECK_EQ(fn4::value(i), v);
+        CHECK_EQ(rad::aql::waitk_mode_now(), v);
+    }
+    CHECK(fn4::request("aql_waitk", 1, &why));
+    (void)fn4::apply_pending(30, sw);
+    why.clear();
+    CHECK(!fn4::request("aql_waitk", 3, &why));
+    CHECK(why == "aql_waitk takes 0..2");
+    CHECK(!fn4::request("aql_waitk", -1, &why));
+    (void)fn4::apply_pending(31, sw);
+    CHECK_EQ(rad::aql::waitk_mode_now(), 1);    /* the refused values changed nothing */
+    rad::aql::waitk_set_for_test(0);            /* the test value still wins over the switch */
+    CHECK_EQ(rad::aql::waitk_mode_now(), 0);
+    rad::aql::waitk_set_for_test(-1);
+    CHECK_EQ(rad::aql::waitk_mode_now(), 1);
+    CHECK(fn4::request("aql_waitk", 0, &why));
+    (void)fn4::apply_pending(32, sw);
+    CHECK_EQ(rad::aql::waitk_mode_now(), 0);
 }
 
 }  /* namespace */

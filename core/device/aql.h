@@ -106,6 +106,9 @@ WaitkCounts waitk_counts();
 bool ride_reusable(void* token);
 /* tests/device_test.cpp: replaces RADIANCE_AQL_WAITK's start value for this process; -1 = the start value again. */
 void waitk_set_for_test(int mode);
+/* The mode the next wait runs at: the test value, else fn4 aql_waitk (Qwen loop round 64; it starts at RADIANCE_AQL_WAITK's value by
+ * waitk_mode_of's parse) -- 0 in a build without the AQL backend. */
+int waitk_mode_now();
 
 /* ------------------------------------------------------------------ lever IKA: which kernels a module names
  *
