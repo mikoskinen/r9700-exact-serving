@@ -443,8 +443,10 @@ __global__ __launch_bounds__(kKvmThreads) void kv_lookup_kernel(
  * both unstamped), and changes no other slot, so 4b's count = 3b's - s_placed and 4b's largest heat <= 3b's; 4b keeps its
  * pass when 3b saw a heat above 3 (a state no legal call writes: kv_heat_up saturates at 3); (2) 4b's CLOCK rotations list
  * their victims with kv_compact_win (above): the same victims in the same order, the walk stopping near the hand. The same
- * placement, maps, heats, counters and rewritten selection as Fix = false in every state. */
-template <bool Flat, bool Stamp = false, bool Fix = false, bool Pre = false>
+ * placement, maps, heats, counters and rewritten selection as Fix = false in every state.
+ * Lever CRF (Qwen loop round 67; Crf = true with Fix, kvs_fix 2): 4b's rotations through kv_rot_fused (above); an instance of its
+ * own, so the Fix / non-Fix instances compile as before the lever (the served kvs_fix 1 code unchanged). */
+template <bool Flat, bool Stamp = false, bool Fix = false, bool Pre = false, bool Crf = false>
 __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     int32_t* __restrict__ sel, const int32_t* __restrict__ nsel,
     int32_t* __restrict__ res, int32_t* __restrict__ slot_block,
@@ -460,10 +462,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     __shared__ int s_hpre, s_lkp;
     /* fn4 kvs_vic: step 4's hand-off to 4b */
     __shared__ int s_kc, s_hand, s_vovf, s_vser, s_vavail, s_vheat;
-    /* lever CRF (kvs_fix 2 = Fix + the launch's vic bit 2): a rotation's last victim position (kv_rot_fused) */
-    __shared__ int s_crf_lim;
-    const bool crf = Fix && (vic & 2) != 0;
-    (void)crf;
+    static_assert(!Crf || Fix, "lever CRF: kvs_fix 2 is kvs_fix 1's instance with 4b's rotations fused");
     __shared__ int s_cnt[kThreads], s_off[kThreads];
     /* The claim list, `cap` ids of dynamic LDS (kv_claim_cap), in LDS because the sort reads every
      * element from every thread; the placed miss list stays in the row's scratch. The entry cache
@@ -924,13 +923,14 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
                 int* const out = miss_slot + kc + got;
                 int n;
                 bool fused = false;
-                if constexpr (Fix) {
-                    /* lever CRF (kvs_fix 2): the list and this rotation's halving in one walk (kv_rot_fused) */
-                    if (crf) {
-                        n = kv_rot_fused<kCrfU>(hc, slots, out, want_n, tid, s_cnt, s_off, &s_crf_lim, slot_block, slot_state,
-                                                sst_ld, epoch, blocks);
-                        fused = true;
-                    } else
+                if constexpr (Crf) {
+                    /* lever CRF (kvs_fix 2): the list and this rotation's halving in one walk (kv_rot_fused); s_crf_lim = the
+                     * rotation's last victim position */
+                    __shared__ int s_crf_lim;
+                    n = kv_rot_fused<kCrfU>(hc, slots, out, want_n, tid, s_cnt, s_off, &s_crf_lim, slot_block, slot_state,
+                                            sst_ld, epoch, blocks);
+                    fused = true;
+                } else if constexpr (Fix) {
                     /* kvs_fix: the same list, stopping near the hand; the slot's three words loaded together */
                     n = kv_compact_win(hc, slots, out, want_n, tid, s_cnt, s_off, [&](int q) {
                         const int sq = slot_state[(size_t)q * sst_ld];
@@ -1182,9 +1182,9 @@ extern "C" int r4d_kv_stamp_set(int on) {
     return 1;
 }
 
-/* One instance of kv_resolve_kernel<Flat, Stamp, Fix, Pre> on the shim's operands. Pre (lever KVM): kv_lookup_kernel first, on
- * enough workgroups for kKvmU entries a thread, then the one-workgroup kernel without its LDS entry cache. */
-template <bool Flat, bool Stamp, bool Fix, bool Pre = false>
+/* One instance of kv_resolve_kernel<Flat, Stamp, Fix, Pre, Crf> on the shim's operands. Pre (lever KVM): kv_lookup_kernel first,
+ * on enough workgroups for kKvmU entries a thread, then the one-workgroup kernel without its LDS entry cache. */
+template <bool Flat, bool Stamp, bool Fix, bool Pre = false, bool Crf = false>
 static int kv_resolve_emit_t(long sel, long nsel, long res, long slot_block, long slot_state, long ctl, long host, long cache,
                              long miss_block, long miss_slot, int M, int blocks, int slots, int pitch, int bbytes, int sst_ld,
                              int cap, int ecache, int vic, RadStream stream) {
@@ -1199,7 +1199,7 @@ static int kv_resolve_emit_t(long sel, long nsel, long res, long slot_block, lon
         if (rc != RAD_OK) return rc;
         ecache = 0;
     }
-    return R4D_EMIT(stream, (kv_resolve_kernel<Flat, Stamp, Fix, Pre>), dim3(1), dim3(kThreads),
+    return R4D_EMIT(stream, (kv_resolve_kernel<Flat, Stamp, Fix, Pre, Crf>), dim3(1), dim3(kThreads),
                     (uint32_t)(cap + ecache) * sizeof(int),
                     (int32_t*)sel, (const int32_t*)nsel, (int32_t*)res, (int32_t*)slot_block,
                     (int32_t*)slot_state, (int32_t*)ctl, (const uint8_t*)host, (uint8_t*)cache,
@@ -1229,31 +1229,38 @@ static int r4d_kv_resolve_emit(long sel, long nsel, long res, long slot_block, l
      * a launch whose M * pitch passes them keeps the row loops (none does: max_tok x 513) */
     const bool fl = flat && entries + (long long)kThreads * kFlatU <= (long long)INT32_MAX;
     const bool stamp = g_kv_stamp.load(std::memory_order_relaxed) != 0;
-    /* fn4 kvs_fix (lever KVX): kv_resolve_kernel<.., .., true>; 2 (lever CRF) = the same instance with the launch's vic bit 2
-     * (4b's rotations as one walk each, kv_rot_fused) -- only where 4b runs at all (kvs_vic on) */
+    /* fn4 kvs_fix (lever KVX): kv_resolve_kernel<.., .., true>; 2 (lever CRF) = <.., .., true, .., true> (4b's rotations as one
+     * walk each, kv_rot_fused) -- only where 4b runs at all (kvs_vic on; elsewhere kvs_fix 1's instance, which 2 equals there) */
     const bool fx = fix != 0;
-    const int vk = vic ? (vic | (fix >= 2 ? 2 : 0)) : 0;
-#define KV_EMIT_(F, S, X) return kv_resolve_emit_t<F, S, X>(sel, nsel, res, slot_block, slot_state, ctl, host, cache, \
-                                                          miss_block, miss_slot, M, blocks, slots, pitch, bbytes, sst_ld, \
-                                                          cap, ecache, vk, stream)
-#define KV_EMIT_KVM_(S, X) return kv_resolve_emit_t<true, S, X, true>(sel, nsel, res, slot_block, slot_state, ctl, host, \
-                                                                      cache, miss_block, miss_slot, M, blocks, slots, pitch, \
-                                                                      bbytes, sst_ld, cap, ecache, vk, stream)
+    const bool cr = fix >= 2 && vic != 0;
+#define KV_EMIT_(F, S, X, C) return kv_resolve_emit_t<F, S, X, false, C>(sel, nsel, res, slot_block, slot_state, ctl, host, \
+                                                                       cache, miss_block, miss_slot, M, blocks, slots, pitch, \
+                                                                       bbytes, sst_ld, cap, ecache, vic, stream)
+#define KV_EMIT_KVM_(S, X, C) return kv_resolve_emit_t<true, S, X, true, C>(sel, nsel, res, slot_block, slot_state, ctl, host, \
+                                                                         cache, miss_block, miss_slot, M, blocks, slots, pitch, \
+                                                                         bbytes, sst_ld, cap, ecache, vic, stream)
     /* lever KVM (kvs_flat 2; the shim checked its rows and scratch): the lookup launch, then the one-workgroup kernel */
     if (kvm && fl) {
-        if (stamp) { if (fx) KV_EMIT_KVM_(true, true); KV_EMIT_KVM_(true, false); }
-        if (fx) KV_EMIT_KVM_(false, true);
-        KV_EMIT_KVM_(false, false);
+        if (stamp) {
+            if (cr) KV_EMIT_KVM_(true, true, true);
+            if (fx) KV_EMIT_KVM_(true, true, false);
+            KV_EMIT_KVM_(true, false, false);
+        }
+        if (cr) KV_EMIT_KVM_(false, true, true);
+        if (fx) KV_EMIT_KVM_(false, true, false);
+        KV_EMIT_KVM_(false, false, false);
     }
 #undef KV_EMIT_KVM_
     if (stamp) {
-        if (fx) { if (fl) KV_EMIT_(true, true, true); KV_EMIT_(false, true, true); }
-        if (fl) KV_EMIT_(true, true, false);
-        KV_EMIT_(false, true, false);
+        if (cr) { if (fl) KV_EMIT_(true, true, true, true); KV_EMIT_(false, true, true, true); }
+        if (fx) { if (fl) KV_EMIT_(true, true, true, false); KV_EMIT_(false, true, true, false); }
+        if (fl) KV_EMIT_(true, true, false, false);
+        KV_EMIT_(false, true, false, false);
     }
-    if (fx) { if (fl) KV_EMIT_(true, false, true); KV_EMIT_(false, false, true); }
-    if (fl) KV_EMIT_(true, false, false);
-    KV_EMIT_(false, false, false);
+    if (cr) { if (fl) KV_EMIT_(true, false, true, true); KV_EMIT_(false, false, true, true); }
+    if (fx) { if (fl) KV_EMIT_(true, false, true, false); KV_EMIT_(false, false, true, false); }
+    if (fl) KV_EMIT_(true, false, false, false);
+    KV_EMIT_(false, false, false, false);
 #undef KV_EMIT_
 }
 
