@@ -337,6 +337,7 @@ struct Model {
                                   * a connection with the bi_dec twin reads them in one launch) */
     int64_t     bi_td = 0;       /* this step's decode rows */
     int64_t     bi_qd = 1;       /* rows a decode sequence (1 + n_spec) */
+    std::vector<int64_t> bi_vcu;   /* IDEAS lever VBA: decode sequences' row starts (+ td) when their depths differ, else empty */
     std::vector<int64_t> bi_cut;
     /* qfn-on-ds lever HCP (Qwen loop round 23, sp_route bit 8192; bi_segments sets it a step): a prefill segment's
      * connection reads past the prompt's first interval at the K split of a FULL piece (HyperConn::op_read_sp), whatever
@@ -532,6 +533,9 @@ static void bi_segments(Model& m, const RadBatch* batch) {
     if (!m.bi_on && !seg) return;
     m.bi_td = td;
     m.bi_qd = sd > 0 && td % sd == 0 ? td / sd : 1;   /* a decode sequence's rows (1 + n_spec) */
+    m.bi_vcu.clear();
+    if (vba_uneven(batch, sd, td, nullptr))   /* lever VBA: the final read a sequence at a time at its own rows */
+        for (int64_t q = 0; q <= sd; ++q) m.bi_vcu.push_back(batch->cu_seqlens[q]);
     /* fn4 BI wide (bi_wide bit 1): the decode rows above the narrow band through the linears' gemm_nt_q_dec */
     if (seg && td > kBiNarrowRows && fn4_biwide(1)) bi_wide_rows() = td;
     m.bi_cut.push_back(0);
@@ -594,13 +598,34 @@ static bool bi_logits(RadCtx* c, const Model& m, const RadBatch* batch) {
     int64_t sd = 0, td = 0;
     batch_split(batch, &sd, &td);
     const int64_t qd = (int64_t)batch->n_spec + 1;
-    if (td < 0 || td > n || sd < 0 || td != sd * qd) return false;
-    if (n - td > batch->n_seq - sd) return false;  /* more rows than finishing prompts can give */
     const int64_t D = m.g.n_embd, V = m.g.n_vocab;
     auto one = [&](int64_t r0, int64_t k) {
         RAD_ISSUE_N(c, m.op_logits, k, brow_slice(m.b_hout, r0, k, D), RAD_W(m.w_lm_head),
                     brow_slice(m.b_logits, r0, k, V));
     };
+    /* IDEAS lever VBA: decode sequences at different depths -- each row at its sequence's alone class: a sequence of 3 or
+     * more rows is WMMA (a row's bytes do not depend on M: one launch a run of such sequences), one of 1 or 2 rows its own
+     * launch at M = its rows (the matvec class it takes alone) */
+    std::vector<int64_t> vq;
+    if (vba_uneven(batch, sd, td, &vq) && td <= n && n - td <= batch->n_seq - sd) {
+        int64_t r = 0;
+        for (int64_t s2 = 0; s2 < sd;) {
+            if (vq[(size_t)s2] >= 3) {
+                int64_t e2 = s2, rows = 0;
+                while (e2 < sd && vq[(size_t)e2] >= 3) rows += vq[(size_t)e2++];
+                one(r, rows);
+                r += rows;
+                s2 = e2;
+            } else {
+                one(r, vq[(size_t)s2]);
+                r += vq[(size_t)s2++];
+            }
+        }
+        for (int64_t rr = td; rr < n; ++rr) one(rr, 1);
+        return true;
+    }
+    if (td < 0 || td > n || sd < 0 || td != sd * qd) return false;
+    if (n - td > batch->n_seq - sd) return false;  /* more rows than finishing prompts can give */
     if (td > 0) {
         if (qd >= 3 || (bsm >= 3 && td >= 3)) one(0, td);
         else for (int64_t s = 0; s < sd; ++s) one(s * qd, qd);
@@ -629,6 +654,13 @@ static void bi_read_seg(RadCtx* c, const Model& m, const HyperConn& hcx, int64_t
     /* A connection without the inject gains (the final read: libr4d's form G wants them) takes the per-row kernels
      * below kDecMinRows (8) and the tiled form from 8: its decode rows go a sequence at a time (1 + n_spec rows, the
      * alone read; x02 12.11.: 'final' first-differing in 20 of 20 c4 probes with 8-row pieces). */
+    if (!hcx.c.inject && !m.bi_vcu.empty()) {   /* lever VBA: each sequence's rows (alone: its 1 + drafts), clipped to [a, b) */
+        for (size_t q = 0; q + 1 < m.bi_vcu.size(); ++q) {
+            const int64_t lo = std::max(a, m.bi_vcu[q]), hi = std::min(b, m.bi_vcu[q + 1]);
+            for (int64_t p = lo; p < hi; p += kBiDecRows - 1) hcx.read(c, T, p, std::min(kBiDecRows - 1, hi - p), ss);
+        }
+        return;
+    }
     const int64_t pc = hcx.c.inject ? kBiDecRows : std::max<int64_t>(1, std::min<int64_t>(m.bi_qd, kBiDecRows - 1));
     for (int64_t p = a; p < b; p += pc) hcx.read(c, T, p, std::min(pc, b - p), ss);
 }
@@ -4291,6 +4323,11 @@ extern "C" int rad_fn4_switch(const char* name, int value) {
     if (name && std::strcmp(name, "arw_rows") == 0) {   /* fn4 ARW: the fused exact write's row cap (0 = none) */
         if (value < 0 || value > 4096) return -1;
         rad::arch::fn4_arw_rows().store(value, std::memory_order_relaxed);
+        return 1;
+    }
+    if (name && std::strcmp(name, "vba_forms") == 0) {   /* IDEAS lever VBA (rad_arch.h fn4_vba_flag): uneven depths' alone forms */
+        if (value < 0 || value > 1) return -1;
+        rad::arch::fn4_vba_flag().store(value, std::memory_order_relaxed);
         return 1;
     }
     if (name && std::strcmp(name, "role_split") == 0) {   /* IDEAS lever IRS (rad_arch.h role_split_dt): bits 1 MoE, 2 a|b, 4 PLE */

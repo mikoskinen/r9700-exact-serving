@@ -1070,6 +1070,8 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kSchedBiRide,   /* qfn-on-ds lever TLR (Qwen loop round 60, Q120): the scheduler, a prompt's last piece rides BI5's decode turn */
               kRoleSplit,     /* IDEAS track lever IRS (ideas/STATE.md item 1): the plugins, a MIXED pass's row-mixing ops per role */
               kSchedBiKpiece, /* IDEAS track lever KPC (ideas/STATE.md item 6): the scheduler, up to k lone pieces before BI5's decode turn */
+              kDraftVba,      /* IDEAS track lever VBA (ideas/STATE.md item 5): the scheduler, P verify rows by joint survival */
+              kVbaForms,      /* IDEAS track lever VBA: the plugins, a step at two depths in each sequence's alone forms */
               kSwitches };
 static constexpr int kQwenFirst = kNoRoute;
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
@@ -1097,6 +1099,8 @@ int  sched_bi_srpt();                         /* lever SRB (round 58): 0 off, 1 
 int  sched_ahead_all();                       /* lever AHA (round 59): 1 = a step that would leave a decoder out is planned in full */
 int  sched_bi_ride();                         /* lever TLR (round 60): N > 0 = a prompt's last piece of at most N rows rides BI5's decode turn */
 int  sched_bi_kpiece();                       /* IDEAS lever KPC: k >= 2 = up to k lone pieces in a row before BI5's decode turn (0 / 1 = today) */
+int  draft_vba();                             /* IDEAS lever VBA: P > 0 = P verify rows a step allocated by joint draft survival (0 = today) */
+int  vba_forms();                             /* IDEAS lever VBA: 1 = the plugins serve a step at two depths in each sequence's alone forms */
 /* Whether switch i is one of the Qwen line's (kQwenFirst on). */
 inline bool qwen_switch(int i) { return i >= kQwenFirst && i < kSwitches; }
 /* Lever RCO (ds41-launch): the route_copy_ov switch once set, else RADIANCE_AQL_ROUTE_OV (1 = on) at start; read by

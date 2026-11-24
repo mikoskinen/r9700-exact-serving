@@ -131,6 +131,9 @@ struct SchedReq {
     /* The adaptive draft window's estimate (--draft-window adaptive, draft.h). Not reset by
      * drafter_reset(): it describes the text, which preemption does not change. */
     DraftAdapt adapt;
+    /* IDEAS lever VBA (fn4 draft_vba): this sequence's conditional acceptance by draft position (0 = not yet measured: the
+     * prior), fed by every verify of a head proposal whatever the window policy */
+    float      vba_a[RAD_SCHED_MAX_SPEC] = {};
     /* The proposal the step being planned carries came from prompt lookup (StepEntry::ngram). */
     bool       draft_ngram = false;
     /* Prompt lookup's index over prompt ++ output (ngram.h), built at the sequence's first lookup
@@ -1017,6 +1020,9 @@ private:
     bool          bi_lone_last_ = false;   /* fn4 BI chunking 5: the last step was a lone prefill step */
     int           bi_lone_run_ = 0;        /* IDEAS lever KPC: lone prefill steps in a row beside decoding sequences */
     int64_t       kpc_n_[2] = {};          /* IDEAS lever KPC: decode turns deferred (a lone piece instead), decode turns taken */
+    int64_t       vba_n_[3] = {};          /* IDEAS lever VBA: steps allocated, drafts cut, steps at two depths or more */
+    /* IDEAS lever VBA: the joint-survival allocation of a step's draft rows (cap_rows) and the estimate's update (commit) */
+    void          vba_observe(SchedReq& s, int32_t n_spec, int32_t accepted);
     /* qfn-on-ds lever SRB (fn4 sched_bi_srpt): the waiting prompt this BI5 lone step admits (-1: the queue's head, as
      * today), the counters (srb_counts), the clock (tests may set it) */
     int32_t       srb_wslot_ = -1;
@@ -1078,6 +1084,8 @@ public:
     int64_t tail_ride_count(int k) const { return k == 0 || k == 1 ? tlr_n_[k] : 0; }
     /* IDEAS lever KPC: 0 = BI5 decode turns deferred for a lone piece, 1 = turns taken under k >= 2 */
     int64_t kpiece_count(int i) const { return i >= 0 && i < 2 ? kpc_n_[i] : 0; }
+    /* IDEAS lever VBA: 0 = steps allocated, 1 = drafts cut, 2 = steps left at two depths or more */
+    int64_t vba_count(int i) const { return i >= 0 && i < 3 ? vba_n_[i] : 0; }
 private:
     IKVManager*   kv_ = nullptr;
 #ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK
