@@ -437,6 +437,35 @@ __global__ __launch_bounds__(kKvmThreads) void kv_lookup_kernel(
     if (tid == 0 && s_sum) atomicAdd(&ctl[kKvmCtlHits], s_sum);
 }
 
+/* fn4 kvs_flat 3 (lever KVW, Qwen loop round 68): KVM's step 7 -- the rewrite of every valid entry as the slot holding its block --
+ * in a launch of its own on kv_lookup_kernel's grid, after the one-workgroup kernel, instead of that kernel's one 1,024-thread
+ * workgroup walking M x pitch entries (a dependent sel -> entry cache / map -> sel chain each, 64 a thread at 128 rows: the R111
+ * kit's 'rewrite' phase 59.4 of the call's 63.2 in-kernel us at M 128 / 0 % misses, Xeon GPU2). Each entry is its own thread's
+ * (sel[e] read and written by one thread), every value it reads is final when the launch starts (the map after step 5, the
+ * entry cache the lookup launch wrote, nsel), so the selection it writes is the one-workgroup kernel's step 7 word for word:
+ * the cached slot of a hit, else the map's slot, else 0 (an overflowed claim, reverted to -1). */
+__global__ __launch_bounds__(kKvmThreads) void kv_rewrite_kernel(
+    int32_t* __restrict__ sel, const int32_t* __restrict__ nsel, const int32_t* __restrict__ res,
+    const int32_t* __restrict__ miss_slot, int M, int blocks, int slots, int pitch) {
+    const int tid = (int)threadIdx.x;
+    const int E = M * pitch;
+    const int32_t* const gent = kv_kvm_base(const_cast<int32_t*>(miss_slot), slots) + E;
+    for (int base = (int)blockIdx.x * (kKvmThreads * kKvmU) + tid; base < E;
+         base += (int)gridDim.x * (kKvmThreads * kKvmU)) {
+        int bb[kKvmU], sv[kKvmU];
+#pragma unroll
+        for (int u = 0; u < kKvmU; ++u) bb[u] = kv_flat_block(sel, nsel, base + u * kKvmThreads, E, pitch, blocks);
+#pragma unroll
+        for (int u = 0; u < kKvmU; ++u) sv[u] = bb[u] >= 0 ? gent[base + u * kKvmThreads] : -1;
+#pragma unroll
+        for (int u = 0; u < kKvmU; ++u)
+            if (bb[u] >= 0 && sv[u] < 0) sv[u] = res[bb[u]];
+#pragma unroll
+        for (int u = 0; u < kKvmU; ++u)
+            if (bb[u] >= 0) sel[base + u * kKvmThreads] = sv[u] >= 0 ? sv[u] : 0;
+    }
+}
+
 /* fn4 kvs_fix (Qwen loop round 54, QUEUE Q105, lever KVX; Fix = true): the passes a call with a miss makes over EVERY ring slot,
  * cut to one -- (1) step 3b's free count also counts the unstamped slots and their largest heat, which step 4b's check pass
  * re-read after step 4: step 4 (kvs_vic on, 4b to follow) only stamps the slots it places, one each (identity or a free slot,
@@ -446,7 +475,7 @@ __global__ __launch_bounds__(kKvmThreads) void kv_lookup_kernel(
  * placement, maps, heats, counters and rewritten selection as Fix = false in every state.
  * Lever CRF (Qwen loop round 67; Crf = true with Fix, kvs_fix 2): 4b's rotations through kv_rot_fused (above); an instance of its
  * own, so the Fix / non-Fix instances compile as before the lever (the served kvs_fix 1 code unchanged). */
-template <bool Flat, bool Stamp = false, bool Fix = false, bool Pre = false, bool Crf = false>
+template <bool Flat, bool Stamp = false, bool Fix = false, bool Pre = false, bool Crf = false, bool Kvw = false>
 __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     int32_t* __restrict__ sel, const int32_t* __restrict__ nsel,
     int32_t* __restrict__ res, int32_t* __restrict__ slot_block,
@@ -455,6 +484,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     int32_t* __restrict__ miss_block, int32_t* __restrict__ miss_slot,
     int M, int blocks, int slots, int pitch, int bbytes, int sst_ld, int cap, int ecache, int vic) {
     static_assert(!Pre || Flat, "lever KVM: the pre-looked-up form rewrites over the flat entry space");
+    static_assert(!Kvw || Pre, "lever KVW: the rewrite launch reads lever KVM's entry cache");
 
     __shared__ int s_epoch, s_lookups, s_nmiss, s_distinct, s_placed, s_overflow, s_claims, s_hits;
     __shared__ int s_free;
@@ -1090,6 +1120,9 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
 
     KV_STB(11);
     /* ---- 7. the rewrite: every valid entry becomes the slot holding its block ---- */
+    /* lever KVW (Kvw): kv_rewrite_kernel runs it, in a launch of its own after this one */
+    if constexpr (Kvw) {
+    } else
     if constexpr (Flat) {
         /* fn4 kvs_flat: the same rewrite over the flat entry space, kFlatU entries a thread in flight (each entry is its own
          * thread's: sel[e] is read and written by one thread, as below). */
@@ -1182,15 +1215,17 @@ extern "C" int r4d_kv_stamp_set(int on) {
     return 1;
 }
 
-/* One instance of kv_resolve_kernel<Flat, Stamp, Fix, Pre, Crf> on the shim's operands. Pre (lever KVM): kv_lookup_kernel first,
- * on enough workgroups for kKvmU entries a thread, then the one-workgroup kernel without its LDS entry cache. */
-template <bool Flat, bool Stamp, bool Fix, bool Pre = false, bool Crf = false>
+/* One instance of kv_resolve_kernel<Flat, Stamp, Fix, Pre, Crf, Kvw> on the shim's operands. Pre (lever KVM): kv_lookup_kernel
+ * first, on enough workgroups for kKvmU entries a thread, then the one-workgroup kernel without its LDS entry cache. Kvw (lever
+ * KVW, with Pre): then kv_rewrite_kernel on the lookup launch's grid (step 7). */
+template <bool Flat, bool Stamp, bool Fix, bool Pre = false, bool Crf = false, bool Kvw = false>
 static int kv_resolve_emit_t(long sel, long nsel, long res, long slot_block, long slot_state, long ctl, long host, long cache,
                              long miss_block, long miss_slot, int M, int blocks, int slots, int pitch, int bbytes, int sst_ld,
                              int cap, int ecache, int vic, RadStream stream) {
+    long long g = 1;
     if constexpr (Pre) {
         const long long E = (long long)M * pitch;
-        long long g = (E + (long long)kKvmThreads * kKvmU - 1) / ((long long)kKvmThreads * kKvmU);
+        g = (E + (long long)kKvmThreads * kKvmU - 1) / ((long long)kKvmThreads * kKvmU);
         if (g < 1) g = 1;
         if (g > 1024) g = 1024;
         const int rc = R4D_EMIT(stream, kv_lookup_kernel, dim3((unsigned)g), dim3(kKvmThreads), 0,
@@ -1199,18 +1234,25 @@ static int kv_resolve_emit_t(long sel, long nsel, long res, long slot_block, lon
         if (rc != RAD_OK) return rc;
         ecache = 0;
     }
-    return R4D_EMIT(stream, (kv_resolve_kernel<Flat, Stamp, Fix, Pre, Crf>), dim3(1), dim3(kThreads),
-                    (uint32_t)(cap + ecache) * sizeof(int),
-                    (int32_t*)sel, (const int32_t*)nsel, (int32_t*)res, (int32_t*)slot_block,
-                    (int32_t*)slot_state, (int32_t*)ctl, (const uint8_t*)host, (uint8_t*)cache,
-                    (int32_t*)miss_block, (int32_t*)miss_slot, M, blocks, slots, pitch,
-                    bbytes, sst_ld, cap, ecache, vic);
+    const int rc = R4D_EMIT(stream, (kv_resolve_kernel<Flat, Stamp, Fix, Pre, Crf, Kvw>), dim3(1), dim3(kThreads),
+                            (uint32_t)(cap + ecache) * sizeof(int),
+                            (int32_t*)sel, (const int32_t*)nsel, (int32_t*)res, (int32_t*)slot_block,
+                            (int32_t*)slot_state, (int32_t*)ctl, (const uint8_t*)host, (uint8_t*)cache,
+                            (int32_t*)miss_block, (int32_t*)miss_slot, M, blocks, slots, pitch,
+                            bbytes, sst_ld, cap, ecache, vic);
+    if constexpr (Kvw) {
+        if (rc != RAD_OK) return rc;
+        return R4D_EMIT(stream, kv_rewrite_kernel, dim3((unsigned)g), dim3(kKvmThreads), 0,
+                        (int32_t*)sel, (const int32_t*)nsel, (const int32_t*)res, (const int32_t*)miss_slot,
+                        M, blocks, slots, pitch);
+    }
+    return rc;
 }
 
 static int r4d_kv_resolve_emit(long sel, long nsel, long res, long slot_block, long slot_state,
                                long ctl, long host, long cache, long miss_block, long miss_slot,
                                int M, int blocks, int slots, int pitch, int bbytes, int sst_ld,
-                               int vic, int flat, int fix, bool kvm, RadStream stream) {
+                               int vic, int flat, int fix, bool kvm, bool kvw, RadStream stream) {
     if (!sel || !nsel || !res || !slot_block || !slot_state || !ctl || !host || !cache ||
         !miss_block || !miss_slot)
         return R4D_NO(RAD_E_INVAL);
@@ -1236,19 +1278,31 @@ static int r4d_kv_resolve_emit(long sel, long nsel, long res, long slot_block, l
 #define KV_EMIT_(F, S, X, C) return kv_resolve_emit_t<F, S, X, false, C>(sel, nsel, res, slot_block, slot_state, ctl, host, \
                                                                        cache, miss_block, miss_slot, M, blocks, slots, pitch, \
                                                                        bbytes, sst_ld, cap, ecache, vic, stream)
-#define KV_EMIT_KVM_(S, X, C) return kv_resolve_emit_t<true, S, X, true, C>(sel, nsel, res, slot_block, slot_state, ctl, host, \
-                                                                         cache, miss_block, miss_slot, M, blocks, slots, pitch, \
-                                                                         bbytes, sst_ld, cap, ecache, vic, stream)
-    /* lever KVM (kvs_flat 2; the shim checked its rows and scratch): the lookup launch, then the one-workgroup kernel */
+#define KV_EMIT_KVM_(S, X, C, W) return kv_resolve_emit_t<true, S, X, true, C, W>(sel, nsel, res, slot_block, slot_state, ctl, \
+                                                                               host, cache, miss_block, miss_slot, M, blocks, \
+                                                                               slots, pitch, bbytes, sst_ld, cap, ecache, vic, \
+                                                                               stream)
+    /* lever KVM (kvs_flat 2; the shim checked its rows and scratch): the lookup launch, then the one-workgroup kernel; lever KVW
+     * (kvs_flat 3 on KVM's launches): + the rewrite launch, the one-workgroup kernel without step 7 */
+    if (kvm && fl && kvw) {
+        if (stamp) {
+            if (cr) KV_EMIT_KVM_(true, true, true, true);
+            if (fx) KV_EMIT_KVM_(true, true, false, true);
+            KV_EMIT_KVM_(true, false, false, true);
+        }
+        if (cr) KV_EMIT_KVM_(false, true, true, true);
+        if (fx) KV_EMIT_KVM_(false, true, false, true);
+        KV_EMIT_KVM_(false, false, false, true);
+    }
     if (kvm && fl) {
         if (stamp) {
-            if (cr) KV_EMIT_KVM_(true, true, true);
-            if (fx) KV_EMIT_KVM_(true, true, false);
-            KV_EMIT_KVM_(true, false, false);
+            if (cr) KV_EMIT_KVM_(true, true, true, false);
+            if (fx) KV_EMIT_KVM_(true, true, false, false);
+            KV_EMIT_KVM_(true, false, false, false);
         }
-        if (cr) KV_EMIT_KVM_(false, true, true);
-        if (fx) KV_EMIT_KVM_(false, true, false);
-        KV_EMIT_KVM_(false, false, false);
+        if (cr) KV_EMIT_KVM_(false, true, true, false);
+        if (fx) KV_EMIT_KVM_(false, true, false, false);
+        KV_EMIT_KVM_(false, false, false, false);
     }
 #undef KV_EMIT_KVM_
     if (stamp) {
@@ -1305,23 +1359,26 @@ extern "C" int r4d_kv_vic_set(int on) {
 /* Lever KVM (Qwen loop round 66): 2 = kvs_flat 1's form with step 2 in a launch of its own on many workgroups
  * (kv_lookup_kernel), where the row scratch holds its claim list and entry cache -- r4d_rad_kv_resolve_scratch sizes them when
  * the value at declare is 2 (RADIANCE_FN4_KVS_FLAT=2, or the launch parameter) -- and the launch has kKvmMinRows..kKvmMaxRows
- * rows; elsewhere 2 runs kvs_flat 1's form. Env and launch values above 2 read as 2 (they read as 1 before round 66). */
+ * rows; elsewhere 2 runs kvs_flat 1's form. Env and launch values above 2 read as 2 (they read as 1 before round 66).
+ * Lever KVW (Qwen loop round 68): 3 = 2 with step 7 in a launch of its own on the lookup launch's grid (kv_rewrite_kernel); the same
+ * scratch as 2 (RADIANCE_FN4_KVS_FLAT=3 at declare sizes it too); where 2 runs kvs_flat 1's form, so does 3. Env and launch values
+ * above 3 read as 3 (they read as 2 before round 68). */
 static std::atomic<int> g_kv_flat{-1};
 static int kv_flat(const RadArgs* a) {
     int v = g_kv_flat.load(std::memory_order_relaxed);
     if (v < 0) {
         const char* e = std::getenv("RADIANCE_FN4_KVS_FLAT");
         const int x = (e && *e) ? std::atoi(e) : 0;
-        const int on = x <= 0 ? 0 : x >= 2 ? 2 : 1;
+        const int on = x <= 0 ? 0 : x >= 3 ? 3 : x;
         int want = -1;
         g_kv_flat.compare_exchange_strong(want, on, std::memory_order_relaxed);
         v = g_kv_flat.load(std::memory_order_relaxed);
     }
     const long long f = r4d_geti_or(a, "flat", v);
-    return f <= 0 ? 0 : f >= 2 ? 2 : 1;
+    return f <= 0 ? 0 : f >= 3 ? 3 : (int)f;
 }
 extern "C" int r4d_kv_flat_set(int on) {
-    if (on < 0 || on > 2) return -1;
+    if (on < 0 || on > 3) return -1;
     g_kv_flat.store(on, std::memory_order_relaxed);
     return 1;
 }
@@ -1420,13 +1477,13 @@ extern "C" int r4d_rad_kv_resolve(const RadArgs* a, RadStream stream) {
     int32_t* const miss_block = (int32_t*)a->scratch;
     int32_t* const miss_slot = (int32_t*)((char*)a->scratch + nlist * 4);
 
-    /* lever KVM (kvs_flat 2): its rows, and its claim list + entry cache (2 x M x pitch ids) in the scratch past the stamp
+    /* lever KVM (kvs_flat 2; lever KVW = 3 on the same launches): its rows, and its claim list + entry cache (2 x M x pitch ids) in the scratch past the stamp
      * area -- the address kv_kvm_base computes on the card from miss_slot */
     const int fl = kv_flat(a);
     bool kvm = false;
     /* `kvm_min`: a launch parameter only the host emulator's fixtures pass (their calls have a few rows) */
     const long long kmin = r4d_geti_or(a, "kvm_min", kKvmMinRows);
-    if (fl == 2 && M >= kmin && M <= kKvmMaxRows && M * pitch <= (long long)INT32_MAX / 4) {
+    if (fl >= 2 && M >= kmin && M <= kKvmMaxRows && M * pitch <= (long long)INT32_MAX / 4) {
         const uintptr_t st0 = ((uintptr_t)(miss_slot + 2LL * slots) + 7u) & ~(uintptr_t)7u;
         const uintptr_t end = st0 + 256 + (uintptr_t)(2LL * M * pitch * 4);
         kvm = end <= (uintptr_t)a->scratch + (uintptr_t)a->scratch_bytes;
@@ -1436,17 +1493,17 @@ extern "C" int r4d_rad_kv_resolve(const RadArgs* a, RadStream stream) {
                                r4d_addr(st), r4d_addr(ct), r4d_addr(ho), r4d_addr(ca),
                                (long)(uintptr_t)miss_block, (long)(uintptr_t)miss_slot,
                                (int)M, (int)blocks, (int)slots, (int)pitch, (int)bbytes,
-                               (int)st->stride[0], kv_vic(a), fl, kv_fix(a), kvm, stream);
+                               (int)st->stride[0], kv_vic(a), fl, kv_fix(a), kvm, kvm && fl == 3, stream);
 }
 
 /* `next_pow2(slots)` block ids (a wide launch sorts its claims here), then `slots` slots, then `slots` ids of victim
- * list (fn4 kvs_vic). Lever KVM (kvs_flat 2 at declare): + the stamp area (256 B, 8-aligned) and 2 x min(M, kKvmMaxRows) x
+ * list (fn4 kvs_vic). Lever KVM (kvs_flat 2 or 3 at declare): + the stamp area (256 B, 8-aligned) and 2 x min(M, kKvmMaxRows) x
  * sel_pitch ids for kv_lookup_kernel's claim list and entry cache; any other value: today's size. */
 extern "C" int64_t r4d_rad_kv_resolve_scratch(const RadArgs* a) {
     const long long slots = r4d_geti_or(a, "slots", 0);
     if (slots <= 0 || slots > INT32_MAX) return 0;
     const long long base = (kv_pow2ceil(slots) + 2LL * slots) * 4;   /* + fn4 kvs_vic's victim list */
-    if (kv_flat(a) != 2) return base;
+    if (kv_flat(a) < 2) return base;   /* lever KVM (2) and KVW (3): the same area */
     long long m = r4d_geti_or(a, "M", 0);
     const long long pitch = r4d_geti_or(a, "sel_pitch", 0);
     if (m > kKvmMaxRows) m = kKvmMaxRows;
