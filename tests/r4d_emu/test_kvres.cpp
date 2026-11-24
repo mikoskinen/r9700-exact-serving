@@ -36,6 +36,7 @@
 #include <vector>
 
 extern "C" int r4d_rad_kv_resolve(const RadArgs* a, RadStream stream);
+extern "C" int64_t r4d_rad_kv_resolve_scratch(const RadArgs* a);
 
 namespace {
 
@@ -212,10 +213,13 @@ void ref_resolve(Fix& f) {
  * slots. */
 int g_flat = 0;   /* fn4 kvs_flat (Qwen loop round 52): the launch parameter `flat` every fixture runs with */
 int g_fix = 0;    /* fn4 kvs_fix (Qwen loop round 54, lever KVX): the launch parameter `fix` every fixture runs with */
+int64_t g_kvm_need = 0;   /* lever KVM: the scratch the hook asked for at the last call (above today's at kvs_flat 2) */
+int g_kvm_short = 0;      /* lever KVM: kvs_flat 2 calls whose hook size had no KVM area */
 int dev_resolve(Fix& f) {
     int64_t nlist = 1;
     while (nlist < f.slots) nlist <<= 1;
-    /* nlist ids, `slots` slots, `slots` ids of kvs_vic's victim list (r4d_rad_kv_resolve_scratch) */
+    /* nlist ids, `slots` slots, `slots` ids of kvs_vic's victim list (r4d_rad_kv_resolve_scratch); lever KVM (kvs_flat 2,
+     * Qwen loop round 66): + the stamp area and 2 x M x pitch ids, the size the scratch hook gives with `flat` 2 */
     std::vector<int32_t> scratch((size_t)(nlist + 2 * f.slots), 0);
     RadTensor t[8] = { tens(f.sel.data(), RAD_I32, { f.M, f.pitch }),
                        tens(f.nsel.data(), RAD_I32, { f.M }),
@@ -225,7 +229,7 @@ int dev_resolve(Fix& f) {
                        tens(f.ctl.data(), RAD_I32, { 16 }),
                        tens(f.host.data(), RAD_U8, { f.blocks, f.bbytes }),
                        tens(f.pool.data(), RAD_U8, { f.slots, f.bbytes }) };
-    RadParam p[7]{};
+    RadParam p[8]{};
     p[0] = { "M", RAD_P_INT, f.M };
     p[1] = { "blocks", RAD_P_INT, f.blocks };
     p[2] = { "slots", RAD_P_INT, f.slots };
@@ -233,13 +237,19 @@ int dev_resolve(Fix& f) {
     p[4] = { "block_bytes", RAD_P_INT, f.bbytes };
     p[5] = { "flat", RAD_P_INT, g_flat };
     p[6] = { "fix", RAD_P_INT, g_fix };
+    p[7] = { "kvm_min", RAD_P_INT, 1 };   /* lever KVM at every fixture's row count (the shim's floor is 16 rows) */
     RadArgs a{};
     a.t = t;
     a.n_t = 8;
     a.p = p;
-    a.n_p = 7;
+    a.n_p = 8;
+    const int64_t need = r4d_rad_kv_resolve_scratch(&a);
+    if (need > (int64_t)scratch.size() * 4) scratch.assign((size_t)((need + 3) / 4) + 2, 0);
     a.scratch = scratch.data();
     a.scratch_bytes = (int64_t)scratch.size() * 4;
+    /* at kvs_flat 2 the hook must ask for more than today's (the KVM area): else the shim would run kvs_flat 1's form */
+    if (g_flat == 2 && need <= (nlist + 2 * f.slots) * 4) ++g_kvm_short;
+    g_kvm_need = need;
     return r4d_rad_kv_resolve(&a, nullptr);
 }
 
@@ -595,12 +605,16 @@ int run_all() {
 int main() {
     int fails = 0;
     for (int fx = 0; fx < 2; ++fx)
-        for (int fl = 0; fl < 2; ++fl) {
+        for (int fl = 0; fl < 3; ++fl) {
             g_flat = fl;
             g_fix = fx;
-            std::printf("kvs_flat %d (%s), kvs_fix %d (%s)\n", fl, fl ? "steps 2 / 7 over the flat entry space" : "the row loops",
+            std::printf("kvs_flat %d (%s), kvs_fix %d (%s)\n", fl,
+                        fl == 2 ? "lever KVM: step 2 in a launch of its own on many workgroups, step 7 flat"
+                        : fl ? "steps 2 / 7 over the flat entry space" : "the row loops",
                         fx, fx ? "lever KVX: one pass over the ring, windowed CLOCK lists" : "today's passes");
             fails += run_all();
+            if (fl == 2 && (g_kvm_need <= 0 || g_kvm_short)) {
+                std::printf("  FAIL lever KVM: %d call(s) whose scratch hook gave no KVM area\n", g_kvm_short); ++fails; }
         }
     return fails;
 }

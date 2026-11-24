@@ -981,6 +981,10 @@
  *                   every thread busy and 8 entries a thread in flight, instead of row by row (one entry a thread a row: at 64
  *                   rows x 513 half the threads idle and each walks 64 dependent load -> atomic chains); the same placement, maps,
  *                   counters and rewritten selection (libref's); 0 today
+ *                   + 2 (lever KVM, Qwen loop round 66, QUEUE Q137): step 2 in a launch of its own over the flat entry space on
+ *                   many workgroups (one CAS a block across the grid, one heat bump a slot), the one-workgroup kernel from step 3
+ *                   on, for launches of 16..128 rows whose scratch holds the claim list and entry cache -- RADIANCE_FN4_KVS_FLAT=2
+ *                   at start sizes it (else 2 runs 1's form); the same placement, maps, counters and selection
  *                                                                                                  RADIANCE_FN4_KVS_FLAT
  *   kvs_fix         libr4d (qfn-on-ds lever KVX, Qwen loop round 54, QUEUE Q105): kv_resolve's passes over EVERY ring slot cut to
  *                   one -- step 3b's free count also counts step 4b's unstamped slots and their largest heat (4b keeps its pass only

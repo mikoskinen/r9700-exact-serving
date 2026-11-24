@@ -26562,7 +26562,7 @@ static void kvres_bench(const Plugin& pl, int calls) {
     const int64_t S = envll("R4D_SELFTEST_KVRES_S", 82080), B = envll("R4D_SELFTEST_KVRES_B", 393216);
     const int64_t P = 513, BB = 2048;
     const std::vector<double> Ms = envlist("R4D_SELFTEST_KVRES_M", "5,20,64"), MISS = envlist("R4D_SELFTEST_KVRES_MISS", "0,0.02,0.05"),
-                              FL = envlist("R4D_SELFTEST_KVRES_FLAT", "0,1"),
+                              FL = envlist("R4D_SELFTEST_KVRES_FLAT", "0,1,2"),
                               FX = fix_set ? envlist("R4D_SELFTEST_KVRES_FIX", "0,1") : std::vector<double>{ 0.0 };
     int64_t Mmax = 1;
     for (double m : Ms) Mmax = std::max<int64_t>(Mmax, (int64_t)m);
@@ -26579,7 +26579,7 @@ static void kvres_bench(const Plugin& pl, int calls) {
     for (double fx : FX) {
     if (fix_set) fix_set(fx > 0.5 ? 1 : 0);
     for (double fl : FL) {
-        flat_set(fl > 0.5 ? 1 : 0);
+        flat_set((int)(fl + 0.5));   /* lever KVM (round 66): 2 = step 2 in its own launch on many workgroups */
         for (double mm : Ms) {
             const int64_t M = (int64_t)mm;
             for (double mf : MISS) {
@@ -26606,7 +26606,9 @@ static void kvres_bench(const Plugin& pl, int calls) {
                 const int64_t need = r->scratch ? r->scratch(&ad) : 0;
                 ad.scratch_bytes = need + 512;
                 ad.scratch = dalloc((size_t)ad.scratch_bytes);
-                const size_t st_off = (size_t)(((need + 7) / 8) * 8);   /* = kv_st_base: past the victim list, 8-aligned */
+                /* = kv_st_base: past the victim list, 8-aligned (lever KVM's area follows it at kvs_flat 2, so not from `need`) */
+                const int64_t need0 = [&] { int64_t p2 = 1; while (p2 < S) p2 <<= 1; return (p2 + 2 * S) * 4; }();
+                const size_t st_off = (size_t)(((need0 + 7) / 8) * 8);
                 std::vector<int32_t> sel((size_t)(M * P)), nsel((size_t)M, (int32_t)P);
                 std::vector<char> seen((size_t)B, 0);
                 hipEvent_t e0, e1;
@@ -26684,7 +26686,7 @@ static void kvres_bench(const Plugin& pl, int calls) {
                 std::string phs;
                 for (int j = 1; j < 14; ++j) phs += fmt(" %s %.1f", nm[j], p50(ph[(size_t)j]));
                 std::printf("KVRES fix %d flat %d M %lld miss %.3f: claims p50 %.0f placed %.0f | call us p50 stamped %.1f served %.1f | in-kernel %.1f |%s | state %016llx\n",
-                            fx > 0.5 ? 1 : 0, fl > 0.5 ? 1 : 0, (long long)M, mf, p50(nclaims), p50(nplaced), p50(ev_st), p50(ev_sv), p50(ph[0]), phs.c_str(),
+                            fx > 0.5 ? 1 : 0, (int)(fl + 0.5), (long long)M, mf, p50(nclaims), p50(nplaced), p50(ev_st), p50(ev_sv), p50(ph[0]), phs.c_str(),
                             (unsigned long long)hsh);
                 dfree_all();
                 if (bad) { (void)hipHostFree(host); return; }

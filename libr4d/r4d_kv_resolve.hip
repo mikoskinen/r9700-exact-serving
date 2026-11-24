@@ -276,6 +276,74 @@ __device__ __forceinline__ unsigned long long* kv_st_base(int32_t* miss_slot, in
     return (unsigned long long*)(((uintptr_t)(miss_slot + 2LL * slots) + 7u) & ~(uintptr_t)7u);
 }
 
+/* fn4 kvs_flat 2 (lever KVM, Qwen loop round 66, QUEUE Q137; RADIANCE_FN4_KVS_FLAT=2 at start sizes its scratch): step 2 -- the
+ * lookups, stamps, heat bumps and claims -- in a launch of its own over the flat entry space on many workgroups
+ * (kv_lookup_kernel), then the one-workgroup kernel from step 3 on (kv_resolve_kernel<true, .., .., true>) with step 7 over the
+ * flat entry space. Why (agx48's stamps, kvr2): at 64 rows x 513 the ONE 1,024-thread workgroup spends 59.0 us of a 208.9-us
+ * call in step 2 -- every entry a dependent selection -> map -> stamp / claim chain, 32 a thread -- and 21.5 us in step 7.
+ * Every outcome is the one-workgroup kernel's: the map is the set (one CAS wins a block across the grid), a slot's first
+ * stamper alone bumps its heat (atomicExch at device scope: one winner a slot a call, the only writer of that heat in step 2),
+ * the claim list is sorted in step 3 so the order of claims never reaches the placement, the claim and hit counts are the
+ * CAS winners and the first stampers, and the entry cache holds what each entry's lookup read (step 7 re-reads the map for
+ * an entry absent then, as kvs_flat 1). The counts go through ctl[14] (claims) and ctl[15] (hits), which no other part of the
+ * op uses and which the one-workgroup kernel reads and zeroes in step 1 (ctl ends as libref's). The claim list and the entry
+ * cache sit in the row scratch past the stamp area: `E` ids of claims, then `E` entry values, E = M * pitch (kv_kvm_base;
+ * the shim takes this form only when the scratch holds them and the launch has kKvmMinRows..kKvmMaxRows rows). */
+constexpr int kKvmThreads = 256, kKvmU = 4, kKvmMinRows = 16, kKvmMaxRows = 128, kKvmCtlClaims = 14, kKvmCtlHits = 15;
+__device__ __forceinline__ int32_t* kv_kvm_base(int32_t* miss_slot, int slots) {
+    return (int32_t*)((char*)kv_st_base(miss_slot, slots) + 256);
+}
+__global__ __launch_bounds__(kKvmThreads) void kv_lookup_kernel(
+    const int32_t* __restrict__ sel, const int32_t* __restrict__ nsel, int32_t* __restrict__ res,
+    int32_t* __restrict__ slot_state, int32_t* __restrict__ ctl, int32_t* __restrict__ miss_slot,
+    int M, int blocks, int slots, int pitch, int sst_ld, int cap) {
+    __shared__ int s_sum;
+    const int tid = (int)threadIdx.x;
+    if (tid == 0) s_sum = 0;
+    __syncthreads();
+    /* step 1's epoch, as the one-workgroup kernel computes it (it writes ctl[0] at its end) */
+    const int epoch = ctl[0] + 1;
+    const int E = M * pitch;
+    int32_t* const glist = kv_kvm_base(miss_slot, slots);
+    int32_t* const gent = glist + E;
+    int hits = 0;
+    for (int base = (int)blockIdx.x * (kKvmThreads * kKvmU) + tid; base < E;
+         base += (int)gridDim.x * (kKvmThreads * kKvmU)) {
+        int bb[kKvmU], ss[kKvmU], ox[kKvmU], oc[kKvmU];
+#pragma unroll
+        for (int u = 0; u < kKvmU; ++u) bb[u] = kv_flat_block(sel, nsel, base + u * kKvmThreads, E, pitch, blocks);
+#pragma unroll
+        for (int u = 0; u < kKvmU; ++u) ss[u] = bb[u] >= 0 ? res[bb[u]] : -3;
+#pragma unroll
+        for (int u = 0; u < kKvmU; ++u) {
+            ox[u] = epoch;
+            oc[u] = 0;
+            if (bb[u] < 0) continue;
+            const int s = ss[u];
+            gent[base + u * kKvmThreads] = s;
+            if (s >= 0 && s < slots) ox[u] = atomicExch(&slot_state[(size_t)s * sst_ld], epoch);
+            else if (s == -1) oc[u] = atomicCAS(&res[bb[u]], -1, -2);
+        }
+#pragma unroll
+        for (int u = 0; u < kKvmU; ++u) {
+            if (bb[u] < 0) continue;
+            const int s = ss[u];
+            if (s >= 0 && s < slots) {
+                if (ox[u] != epoch) {
+                    slot_state[(size_t)s * sst_ld + 1] = kv_heat_up(slot_state[(size_t)s * sst_ld + 1]);
+                    ++hits;
+                }
+            } else if (s == -1 && oc[u] == -1) {
+                const int k = atomicAdd(&ctl[kKvmCtlClaims], 1);
+                if (k < cap) glist[k] = bb[u];
+            }
+        }
+    }
+    if (hits) atomicAdd(&s_sum, hits);
+    __syncthreads();
+    if (tid == 0 && s_sum) atomicAdd(&ctl[kKvmCtlHits], s_sum);
+}
+
 /* fn4 kvs_fix (Qwen loop round 54, QUEUE Q105, lever KVX; Fix = true): the passes a call with a miss makes over EVERY ring slot,
  * cut to one -- (1) step 3b's free count also counts the unstamped slots and their largest heat, which step 4b's check pass
  * re-read after step 4: step 4 (kvs_vic on, 4b to follow) only stamps the slots it places, one each (identity or a free slot,
@@ -283,7 +351,7 @@ __device__ __forceinline__ unsigned long long* kv_st_base(int32_t* miss_slot, in
  * pass when 3b saw a heat above 3 (a state no legal call writes: kv_heat_up saturates at 3); (2) 4b's CLOCK rotations list
  * their victims with kv_compact_win (above): the same victims in the same order, the walk stopping near the hand. The same
  * placement, maps, heats, counters and rewritten selection as Fix = false in every state. */
-template <bool Flat, bool Stamp = false, bool Fix = false>
+template <bool Flat, bool Stamp = false, bool Fix = false, bool Pre = false>
 __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     int32_t* __restrict__ sel, const int32_t* __restrict__ nsel,
     int32_t* __restrict__ res, int32_t* __restrict__ slot_block,
@@ -291,9 +359,12 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     const uint8_t* __restrict__ host, uint8_t* __restrict__ cache,
     int32_t* __restrict__ miss_block, int32_t* __restrict__ miss_slot,
     int M, int blocks, int slots, int pitch, int bbytes, int sst_ld, int cap, int ecache, int vic) {
+    static_assert(!Pre || Flat, "lever KVM: the pre-looked-up form rewrites over the flat entry space");
 
     __shared__ int s_epoch, s_lookups, s_nmiss, s_distinct, s_placed, s_overflow, s_claims, s_hits;
     __shared__ int s_free;
+    /* lever KVM (Pre): the lookup launch's hit count */
+    __shared__ int s_hpre;
     /* fn4 kvs_vic: step 4's hand-off to 4b */
     __shared__ int s_kc, s_hand, s_vovf, s_vser, s_vavail, s_vheat;
     __shared__ int s_cnt[kThreads], s_off[kThreads];
@@ -326,6 +397,14 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
         ctl[2] = 0;
         /* kvs_fix: step 3b's pass sums 4b's unstamped count and largest heat here */
         if constexpr (Fix) { s_vavail = 0; s_vheat = 0; }
+        /* lever KVM: the lookup launch's claim and hit counts, zeroed for the next call (ctl ends as libref's) */
+        s_hpre = 0;
+        if constexpr (Pre) {
+            s_claims = ctl[kKvmCtlClaims];
+            s_hpre = ctl[kKvmCtlHits];
+            ctl[kKvmCtlClaims] = 0;
+            ctl[kKvmCtlHits] = 0;
+        }
     }
     __syncthreads();
     const int epoch = s_epoch;
@@ -333,6 +412,19 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
 
     /* ---- 2. one lookup per entry; the map is its own set ---- */
     int lookups = 0, hits = 0;
+    if constexpr (Pre) {
+        /* lever KVM: kv_lookup_kernel ran step 2; its claims (those under `cap`) go to the LDS list step 3 sorts */
+        const int32_t* const glist = kv_kvm_base(miss_slot, slots);
+        const int nl = s_claims < cap ? s_claims : cap;
+        for (int i = tid; i < nl; i += kThreads) s_list[i] = glist[i];
+        if (tid == 0)
+            for (int q = 0; q < M; ++q) {
+                int n = nsel[q];
+                if (n < 0) n = 0;
+                if (n > pitch) n = pitch;
+                lookups += n;
+            }
+    } else
     if constexpr (Flat) {
         /* fn4 kvs_flat (Qwen loop round 52): the same lookups over the flat entry space e = q * pitch + i, every thread
          * busy and kFlatU entries a thread in flight -- their selection loads, then their map loads, then their stamps /
@@ -423,7 +515,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     if (tid == 0) {
         int used = 0;
         for (int t = 0; t < 32; ++t) used += s_off[t];
-        s_hits = used;
+        s_hits = used + s_hpre;   /* lever KVM: the lookup launch's (0 otherwise) */
         s_lookups = lookups;
         s_distinct = s_claims;
     }
@@ -896,6 +988,8 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
         /* fn4 kvs_flat: the same rewrite over the flat entry space, kFlatU entries a thread in flight (each entry is its own
          * thread's: sel[e] is read and written by one thread, as below). */
         const int E = M * pitch;
+        /* lever KVM: the entry cache the lookup launch wrote (kv_kvm_base: past its claim list) */
+        const int32_t* const gent = Pre ? kv_kvm_base(miss_slot, slots) + E : nullptr;
         for (int base = tid; base < E; base += kThreads * kFlatU) {
             int bb[kFlatU], sv[kFlatU];
 #pragma unroll
@@ -904,7 +998,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
             for (int u = 0; u < kFlatU; ++u) {
                 sv[u] = -1;
                 if (bb[u] < 0) continue;
-                int s = ecache > 0 ? s_ent[base + u * kThreads] : -1;
+                int s = Pre ? gent[base + u * kThreads] : ecache > 0 ? s_ent[base + u * kThreads] : -1;
                 if (s < 0) s = res[bb[u]];
                 sv[u] = s;
             }
@@ -982,12 +1076,24 @@ extern "C" int r4d_kv_stamp_set(int on) {
     return 1;
 }
 
-/* One instance of kv_resolve_kernel<Flat, Stamp, Fix> on the shim's operands. */
-template <bool Flat, bool Stamp, bool Fix>
+/* One instance of kv_resolve_kernel<Flat, Stamp, Fix, Pre> on the shim's operands. Pre (lever KVM): kv_lookup_kernel first, on
+ * enough workgroups for kKvmU entries a thread, then the one-workgroup kernel without its LDS entry cache. */
+template <bool Flat, bool Stamp, bool Fix, bool Pre = false>
 static int kv_resolve_emit_t(long sel, long nsel, long res, long slot_block, long slot_state, long ctl, long host, long cache,
                              long miss_block, long miss_slot, int M, int blocks, int slots, int pitch, int bbytes, int sst_ld,
                              int cap, int ecache, int vic, RadStream stream) {
-    return R4D_EMIT(stream, (kv_resolve_kernel<Flat, Stamp, Fix>), dim3(1), dim3(kThreads),
+    if constexpr (Pre) {
+        const long long E = (long long)M * pitch;
+        long long g = (E + (long long)kKvmThreads * kKvmU - 1) / ((long long)kKvmThreads * kKvmU);
+        if (g < 1) g = 1;
+        if (g > 1024) g = 1024;
+        const int rc = R4D_EMIT(stream, kv_lookup_kernel, dim3((unsigned)g), dim3(kKvmThreads), 0,
+                                (const int32_t*)sel, (const int32_t*)nsel, (int32_t*)res, (int32_t*)slot_state,
+                                (int32_t*)ctl, (int32_t*)miss_slot, M, blocks, slots, pitch, sst_ld, cap);
+        if (rc != RAD_OK) return rc;
+        ecache = 0;
+    }
+    return R4D_EMIT(stream, (kv_resolve_kernel<Flat, Stamp, Fix, Pre>), dim3(1), dim3(kThreads),
                     (uint32_t)(cap + ecache) * sizeof(int),
                     (int32_t*)sel, (const int32_t*)nsel, (int32_t*)res, (int32_t*)slot_block,
                     (int32_t*)slot_state, (int32_t*)ctl, (const uint8_t*)host, (uint8_t*)cache,
@@ -998,7 +1104,7 @@ static int kv_resolve_emit_t(long sel, long nsel, long res, long slot_block, lon
 static int r4d_kv_resolve_emit(long sel, long nsel, long res, long slot_block, long slot_state,
                                long ctl, long host, long cache, long miss_block, long miss_slot,
                                int M, int blocks, int slots, int pitch, int bbytes, int sst_ld,
-                               int vic, int flat, int fix, RadStream stream) {
+                               int vic, int flat, int fix, bool kvm, RadStream stream) {
     if (!sel || !nsel || !res || !slot_block || !slot_state || !ctl || !host || !cache ||
         !miss_block || !miss_slot)
         return R4D_NO(RAD_E_INVAL);
@@ -1022,6 +1128,16 @@ static int r4d_kv_resolve_emit(long sel, long nsel, long res, long slot_block, l
 #define KV_EMIT_(F, S, X) return kv_resolve_emit_t<F, S, X>(sel, nsel, res, slot_block, slot_state, ctl, host, cache, \
                                                           miss_block, miss_slot, M, blocks, slots, pitch, bbytes, sst_ld, \
                                                           cap, ecache, vic, stream)
+#define KV_EMIT_KVM_(S, X) return kv_resolve_emit_t<true, S, X, true>(sel, nsel, res, slot_block, slot_state, ctl, host, \
+                                                                      cache, miss_block, miss_slot, M, blocks, slots, pitch, \
+                                                                      bbytes, sst_ld, cap, ecache, vic, stream)
+    /* lever KVM (kvs_flat 2; the shim checked its rows and scratch): the lookup launch, then the one-workgroup kernel */
+    if (kvm && fl) {
+        if (stamp) { if (fx) KV_EMIT_KVM_(true, true); KV_EMIT_KVM_(true, false); }
+        if (fx) KV_EMIT_KVM_(false, true);
+        KV_EMIT_KVM_(false, false);
+    }
+#undef KV_EMIT_KVM_
     if (stamp) {
         if (fx) { if (fl) KV_EMIT_(true, true, true); KV_EMIT_(false, true, true); }
         if (fl) KV_EMIT_(true, true, false);
@@ -1071,20 +1187,26 @@ extern "C" int r4d_kv_vic_set(int on) {
 /* fn4 kvs_flat (Qwen loop round 52, QUEUE Q101; RADIANCE_FN4_KVS_FLAT, rad_fn4_switch("kvs_flat")): 1 = steps 2 and 7 over
  * the flat entry space (kv_resolve_kernel<true>), 0 = today's row loops. The same placement, maps, counters and rewritten
  * selection either way (libref's). A launch parameter `flat` overrides it (the host emulator's tests). */
+/* Lever KVM (Qwen loop round 66): 2 = kvs_flat 1's form with step 2 in a launch of its own on many workgroups
+ * (kv_lookup_kernel), where the row scratch holds its claim list and entry cache -- r4d_rad_kv_resolve_scratch sizes them when
+ * the value at declare is 2 (RADIANCE_FN4_KVS_FLAT=2, or the launch parameter) -- and the launch has kKvmMinRows..kKvmMaxRows
+ * rows; elsewhere 2 runs kvs_flat 1's form. Env and launch values above 2 read as 2 (they read as 1 before round 66). */
 static std::atomic<int> g_kv_flat{-1};
 static int kv_flat(const RadArgs* a) {
     int v = g_kv_flat.load(std::memory_order_relaxed);
     if (v < 0) {
         const char* e = std::getenv("RADIANCE_FN4_KVS_FLAT");
-        const int on = (e && *e && std::atoi(e) > 0) ? 1 : 0;
+        const int x = (e && *e) ? std::atoi(e) : 0;
+        const int on = x <= 0 ? 0 : x >= 2 ? 2 : 1;
         int want = -1;
         g_kv_flat.compare_exchange_strong(want, on, std::memory_order_relaxed);
         v = g_kv_flat.load(std::memory_order_relaxed);
     }
-    return (int)r4d_geti_or(a, "flat", v) ? 1 : 0;
+    const long long f = r4d_geti_or(a, "flat", v);
+    return f <= 0 ? 0 : f >= 2 ? 2 : 1;
 }
 extern "C" int r4d_kv_flat_set(int on) {
-    if (on < 0 || on > 1) return -1;
+    if (on < 0 || on > 2) return -1;
     g_kv_flat.store(on, std::memory_order_relaxed);
     return 1;
 }
@@ -1180,17 +1302,36 @@ extern "C" int r4d_rad_kv_resolve(const RadArgs* a, RadStream stream) {
     int32_t* const miss_block = (int32_t*)a->scratch;
     int32_t* const miss_slot = (int32_t*)((char*)a->scratch + nlist * 4);
 
+    /* lever KVM (kvs_flat 2): its rows, and its claim list + entry cache (2 x M x pitch ids) in the scratch past the stamp
+     * area -- the address kv_kvm_base computes on the card from miss_slot */
+    const int fl = kv_flat(a);
+    bool kvm = false;
+    /* `kvm_min`: a launch parameter only the host emulator's fixtures pass (their calls have a few rows) */
+    const long long kmin = r4d_geti_or(a, "kvm_min", kKvmMinRows);
+    if (fl == 2 && M >= kmin && M <= kKvmMaxRows && M * pitch <= (long long)INT32_MAX / 4) {
+        const uintptr_t st0 = ((uintptr_t)(miss_slot + 2LL * slots) + 7u) & ~(uintptr_t)7u;
+        const uintptr_t end = st0 + 256 + (uintptr_t)(2LL * M * pitch * 4);
+        kvm = end <= (uintptr_t)a->scratch + (uintptr_t)a->scratch_bytes;
+    }
+
     return r4d_kv_resolve_emit(r4d_addr(se), r4d_addr(ns), r4d_addr(re), r4d_addr(sb),
                                r4d_addr(st), r4d_addr(ct), r4d_addr(ho), r4d_addr(ca),
                                (long)(uintptr_t)miss_block, (long)(uintptr_t)miss_slot,
                                (int)M, (int)blocks, (int)slots, (int)pitch, (int)bbytes,
-                               (int)st->stride[0], kv_vic(a), kv_flat(a), kv_fix(a), stream);
+                               (int)st->stride[0], kv_vic(a), fl, kv_fix(a), kvm, stream);
 }
 
 /* `next_pow2(slots)` block ids (a wide launch sorts its claims here), then `slots` slots, then `slots` ids of victim
- * list (fn4 kvs_vic). */
+ * list (fn4 kvs_vic). Lever KVM (kvs_flat 2 at declare): + the stamp area (256 B, 8-aligned) and 2 x min(M, kKvmMaxRows) x
+ * sel_pitch ids for kv_lookup_kernel's claim list and entry cache; any other value: today's size. */
 extern "C" int64_t r4d_rad_kv_resolve_scratch(const RadArgs* a) {
     const long long slots = r4d_geti_or(a, "slots", 0);
     if (slots <= 0 || slots > INT32_MAX) return 0;
-    return (kv_pow2ceil(slots) + 2LL * slots) * 4;   /* + fn4 kvs_vic's victim list */
+    const long long base = (kv_pow2ceil(slots) + 2LL * slots) * 4;   /* + fn4 kvs_vic's victim list */
+    if (kv_flat(a) != 2) return base;
+    long long m = r4d_geti_or(a, "M", 0);
+    const long long pitch = r4d_geti_or(a, "sel_pitch", 0);
+    if (m > kKvmMaxRows) m = kKvmMaxRows;
+    if (m < r4d_geti_or(a, "kvm_min", kKvmMinRows) || pitch <= 0 || m * pitch > (long long)INT32_MAX / 4) return base;
+    return ((base + 7) / 8) * 8 + 256 + 2LL * m * pitch * 4;
 }
