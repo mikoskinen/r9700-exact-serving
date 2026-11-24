@@ -287,6 +287,18 @@ int Engine::lanes_init(const std::vector<BatchBuilder::RankIO>& rio) {
             RAD_WARN("lanes: RADIANCE_PP_SNAP_HEAD=1 (tp8 loop P70) at h = 0: the head writes no state, no snapshot holds its sequence; "
                      "nothing to save by part");
     }
+    /* tp8 loop P92 (the IDEAS track's lever DER on the pair, COORD 14:43): RADIANCE_PC_RETAIN (read where the prefix cache is made,
+     * PrefixCache::retain_order_) picks the full snapshot store's victim on the LEADER; the follower's store writes the slot ids the
+     * leader hands it, so the order is the leader's alone -- named once at start so a card row can tell the arm from its log */
+    if (n_lanes_ > 1)
+        if (const char* rv = std::getenv("RADIANCE_PC_RETAIN"); rv && *rv) {
+            const int v = std::atoi(rv);
+            if (v >= 1 && v <= 2)
+                RAD_INFO("lanes: prefix cache (tp8 loop P92, IDEAS lever DER): RADIANCE_PC_RETAIN=%d -- a full snapshot store gives up %s; "
+                         "the leader's cache picks the victim, the follower's store follows its slot ids", v,
+                         v == 1 ? "the snapshots of the session whose newest use is oldest first, the shallowest first and its tip last"
+                                : "the least recently used snapshot that is not its session's tip first, a tip only when every one left is");
+        }
     /* tp8 loop P82 (RADIANCE_PC_MISS / lever PCK): the start values, named once */
     if (n_lanes_ > 1 && (std::getenv("RADIANCE_PC_MISS") || std::getenv("RADIANCE_PC_KEEP")))
         RAD_INFO("lanes: prefix cache (tp8 loop P82): miss accounting %s (RADIANCE_PC_MISS), fn4 pc_keep %d at start (RADIANCE_PC_KEEP; "
