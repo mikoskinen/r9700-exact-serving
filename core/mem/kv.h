@@ -295,6 +295,8 @@ public:
     /* Host-backed blocks whose last reference went (drop_block) since the last take: the residency
      * manager clears their slots before an id is read again. Rank 0's manager only. */
     std::vector<int32_t>& kvram_freed(int32_t group);
+    /* Only the manager whose frees a residency plan drains records them (rank 0 of the leader / one process). */
+    void    kvram_track_frees(bool on) { kvram_track_ = on; }
 
     /* ---- KV streaming: KVStreamStore's state and lifecycle under the manager's names, so callers
      * need not include kvstream/mirror.h, which documents each. */
@@ -772,6 +774,7 @@ private:
     int64_t   ckpts_ = 0;      /* --checkpoint-slots, kept for the warning on a model with none */
     int64_t   tokens_cap_ = 0; /* cap_paged_tokens(): the least any rank can carve; 0 is none */
     int64_t   kvram_slot_tokens_ = 0;   /* cap_kvram_slots() */
+    bool      kvram_track_ = false;     /* kvram_track_frees() */
     std::vector<std::vector<int32_t>> kvram_freed_;   /* per group: see kvram_freed() */
     /* KV streaming's state by group handle (kvstream/mirror.h); empty when nothing streams. */
     KVStreamStore stream_;

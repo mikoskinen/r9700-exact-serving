@@ -58,7 +58,7 @@ class KvramResidency {
 public:
     /* From rank 0's manager after the carve. False (and nothing done later) when no group is
      * host-backed there. */
-    bool configure(const KVManager& kv0);
+    bool configure(KVManager& kv0);
     bool on() const { return !g_.empty(); }
 
     /* The step's records, appended to `out` (one list a group that has any). Under the scheduler's

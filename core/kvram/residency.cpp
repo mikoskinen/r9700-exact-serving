@@ -8,7 +8,7 @@
 
 namespace rad {
 
-bool KvramResidency::configure(const KVManager& kv0) {
+bool KvramResidency::configure(KVManager& kv0) {
     g_.clear();
     seqs_.clear();
     idx_seq_.clear();
@@ -30,6 +30,7 @@ bool KvramResidency::configure(const KVManager& kv0) {
         st_.slots += p.n_slots;
         g_.push_back(std::move(g));
     }
+    kv0.kvram_track_frees(on());   /* its frees are drained here, each step */
     return on();
 }
 
@@ -266,11 +267,12 @@ int KvramResidency::plan_step(KVManager& kv0, const std::vector<KvramEntry>& ste
         for (size_t gi = 0; gi < g_.size(); ++gi) {
             const std::vector<int32_t>& t = kv0.block_table(step[i].seq, g_[gi].g);
             const int64_t n = (int64_t)t.size();
-            int64_t wm = s.wm_epoch[gi] == g_[gi].demote_epoch ? std::min<int64_t>(s.wm[gi], n) : 0;
-            if (n > wm && (n - wm >= k.tail_blocks || wm == 0)) {
+            /* a decode sequence's own watermark (an eviction of it resets it; a table that shrank -- a rollback,
+             * a preemption -- clamps it): never the group's epoch, which would re-walk every long table after any
+             * eviction. A block it shares with an evicted owner is then read in place until its next prompt step. */
+            int64_t wm = std::min<int64_t>(s.wm[gi], n);
+            if (n > wm && (n - wm >= k.tail_blocks || wm == 0))
                 wm = promote_walk(gi, s, t, wm, false, false, &budget, keep, in_step, out);
-                s.wm_epoch[gi] = g_[gi].demote_epoch;
-            }
             s.wm[gi] = wm;
             /* the host-row share counts a sequence whose blocks are not all resident (the newest < tail ones aside) */
             if (n - wm >= k.tail_blocks || (wm == 0 && n > 0)) host = true;

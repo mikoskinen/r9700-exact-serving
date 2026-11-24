@@ -802,7 +802,7 @@ void KVManager::drop_block(int32_t g, int32_t b) {
     ++free_usable_[(size_t)g];
     note_held(g, b, -1);
     /* KVRAM: its slot (if any) is cleared by the residency manager before the id is read again */
-    if (plans_[(size_t)g].host_backed && (size_t)g < kvram_freed_.size()) kvram_freed_[(size_t)g].push_back(b);
+    if (kvram_track_ && plans_[(size_t)g].host_backed && (size_t)g < kvram_freed_.size()) kvram_freed_[(size_t)g].push_back(b);
 }
 
 void KVManager::add_ref(size_t g, int32_t b) {

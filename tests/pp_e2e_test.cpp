@@ -17259,7 +17259,7 @@ TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
     const std::vector<std::string> tcopy = { "RADIANCE_LLAMA_PP_TBAND=1", "RADIANCE_LLAMA_PP_TBAND_COPY=1", "RADIANCE_PP_READY_FIRST=1",
                                              "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" };
     const std::vector<std::string> base = cat(kSplitEnv, { "RADIANCE_KV_TIER_PAIR=1", "RADIANCE_TEST_HOST_DEVICE_ROWS=radtest_rows" });
-    const int mib = 96;
+    const int mib = 160;   /* P85's small pool was 2,032 tokens at 134 MiB; this one a little larger */
     /* the plain start's pool at this size: the KVRAM arms cap their token count there */
     long long n = -1;
     {

@@ -5799,6 +5799,31 @@ int Engine::kvram_configure() {
                 "needs one (libr4d on a card, libref on the host)");
         return RAD_E_UNSUPPORTED;
     }
+    /* Every library that could serve a KV reader or writer in this run's domain must honour the map: a row of one that
+     * does not would read a block id as a slot (another block's bytes). */
+    {
+        const int dom = device_is_host() ? RAD_DOMAIN_HOST : RAD_DOMAIN_DEVICE;
+        static const char* kOps[] = { "attn_sparse_sink", "attn_sparse_sink_rope_roundtrip", "attn_sparse_sink_dqr",
+                                      "attn_sparse_sink_unpacked", "attn_sparse_sink_rope_roundtrip_unpacked",
+                                      "attn_sparse_sink_gathered", "attn_sparse_sink_rope_roundtrip_gathered", "latent_gather",
+                                      "latent_unpack", "entry_store", "kv_store", "attn_paged", "attn_paged_sink",
+                                      "attn_paged_anchor_window", "attn_paged_tree" };
+        for (const char* op : kOps) {
+            const std::vector<const KernelRow*>* rows = rad_tools_registry().rows_for(op);
+            if (!rows) continue;
+            for (const KernelRow* r : *rows) {
+                if (!r || !r->info || !(r->info->domain & dom)) continue;
+                bool hooked = false;
+                for (auto& l : libs) hooked = hooked || l.first == r->plugin;
+                if (!hooked) {
+                    RAD_ERR("kvram: kernel library '%s' serves '%s' (row %s) and cannot read host-backed KV groups "
+                            "(no rad_kernel_kv_host_rows): leave it out of --kernels / RADIANCE_HOME, or KVRAM off",
+                            r->plugin.c_str(), op, r->info->name ? r->info->name : "?");
+                    return RAD_E_UNSUPPORTED;
+                }
+            }
+        }
+    }
     int64_t layers = 0, host = 0;
     std::string names;
     for (auto& [name, f] : libs) {
