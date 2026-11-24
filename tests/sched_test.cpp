@@ -20144,6 +20144,62 @@ TEST(guc_the_room_gate_asks_no_eviction_a_state_slot_short_cannot_use) {
     CHECK_EQ(c29.b_run_at, c13.b_run_at);
 }
 
+/* tp8 loop D108 lever GUC, the preempted arms: B (287 tokens, priority 0) is preempted for blocks beside A (priority 5), then C takes
+ * the last state slot (2 a state group); B is overdue at once (preempt_wait_ms 0) and its recompute is refused for a SLOT while the
+ * cache holds 10 cache-only blocks: 13 = the preempted wait's rounds give the whole cache back for nothing (B is not ahead of A / C,
+ * so no victim either) -- 29 asks no round there (GUC counts the wait / the overdue pass) and keeps the cache; once A ends (its slot
+ * free, only blocks short) both evict and admit B at the same step, the same plans. */
+TEST(guc_a_preempted_recompute_short_of_a_slot_asks_no_eviction) {
+    struct Env { ~Env() { unsetenv("RADIANCE_SCHED_ADMIT_GATE"); } } env;
+    struct Out { int64_t early_ev = 0, evicted = 0, guc_wait = 0, guc_over = 0; std::vector<int64_t> rows; int b_run_at = -1; };
+    auto run = [&](const char* mode, Out* o) {
+        setenv("RADIANCE_SCHED_ADMIT_GATE", mode, 1);
+        Fixture f;
+        f.build(/*blocks=*/26, /*states=*/2);
+        f.cfg.preempt_wait_ms = 0;
+        f.cfg.max_seqs = 3;
+        CHECK_OK(f.start());
+        const uint64_t b = f.submit(287, 64, /*priority=*/0);
+        const uint64_t a = f.submit(128, /*max_tokens=*/6, /*priority=*/5);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
+        CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
+        f.commit_plain();
+        const uint64_t c = f.submit(32, /*max_tokens=*/40, /*priority=*/5);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        CHECK_EQ((int)f.sch.find(c)->state, (int)ReqState::Running);
+        f.pc.evict_frees = true;
+        f.pc.evict_grant = 1 << 20;
+        f.pc.seed(160);                          /* 10 blocks only the cache holds */
+        for (int k = 0; k < 12; ++k) {
+            REQUIRE(f.sch.step() != nullptr);
+            o->rows.push_back((int64_t)f.sch.plan().e.size());
+            f.commit_plain();
+            const Request* rb = f.sch.find(b);
+            if (o->b_run_at < 0 && rb && rb->state == ReqState::Running) o->b_run_at = k;
+            if (k == 1) o->early_ev = f.pc.evicted;
+        }
+        o->evicted = f.pc.evicted;
+        o->guc_wait = f.sch.admit_counts().guc[1];
+        o->guc_over = f.sch.admit_counts().guc[2];
+    };
+    Out g13, g29;
+    run("13", &g13);
+    run("29", &g29);
+    fprintf(stderr, "    a slot-short recompute: 13 evicted %lld entries by its 2nd step (%lld in all), B runs at step %d; 29 %lld (%lld), "
+                    "GUC waits %lld / overdue passes %lld, B at %d\n", (long long)g13.early_ev, (long long)g13.evicted, g13.b_run_at,
+            (long long)g29.early_ev, (long long)g29.evicted, (long long)g29.guc_wait, (long long)g29.guc_over, g29.b_run_at);
+    CHECK_EQ(g13.early_ev, 10);                      /* today: the whole cache given back while a slot, not a block, was short */
+    CHECK_EQ(g29.early_ev, 0);                       /* GUC: kept */
+    CHECK(g29.guc_wait + g29.guc_over >= 1);
+    CHECK(g13.b_run_at >= 2);                        /* B waited for A's slot ... */
+    CHECK_EQ(g29.b_run_at, g13.b_run_at);            /* ... and runs at the same step in both */
+    CHECK(g29.rows == g13.rows);                     /* the same plans */
+}
+
 TEST(gev_the_room_gate_asks_the_cache_for_its_shortfall_in_one_call) {
     struct Env { ~Env() { unsetenv("RADIANCE_SCHED_ADMIT_GATE"); } } env;
     struct Out { int64_t evict_calls = 0, evicted = 0, plan_rows = 0; int b_state = -1; };
