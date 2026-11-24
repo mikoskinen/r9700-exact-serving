@@ -20691,7 +20691,7 @@ namespace {
 struct D109Out {
     std::vector<int64_t> rows;
     std::vector<int> states;
-    int64_t evict_calls = 0;
+    int64_t evict_calls = 0, lookups = 0;
     Scheduler::RoomWhyCounts w;
 };
 }  // namespace
@@ -20706,6 +20706,7 @@ TEST(d109_room_refusals_are_counted_by_cause_and_change_no_decision) {
             for (uint64_t id : ids) { const Request* r = f.sch.find(id); o->states.push_back(r ? (int)r->state : -1); }
         }
         o->evict_calls = f.pc.evict_calls;
+        o->lookups = (int64_t)f.pc.lookups;   /* the count asks the cache nothing (a lookup touches the LRU and counts stats) */
         o->w = f.sch.room_why_counts();
     };
     auto slot = [&](D109Out* o) {
@@ -20799,6 +20800,7 @@ TEST(d109_room_refusals_are_counted_by_cause_and_change_no_decision) {
         CHECK(on[a.name].rows == off[a.name].rows);
         CHECK(on[a.name].states == off[a.name].states);
         CHECK_EQ(on[a.name].evict_calls, off[a.name].evict_calls);
+        CHECK_EQ(on[a.name].lookups, off[a.name].lookups);
         int64_t n_off = 0;
         for (int k = 0; k < 2; ++k) for (int w = 0; w < Scheduler::kWhyN; ++w) n_off += off[a.name].w.n[k][w];
         CHECK_EQ(n_off, (int64_t)0);                 /* =0: nothing counted */

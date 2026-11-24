@@ -3561,6 +3561,9 @@ bool Scheduler::preempted_can_prefill(const SchedReq& s, bool all_lanes) const {
     /* What the recompute adopts from the cache (its own prefix, published at the preemption) needs
      * no new block. */
     const int64_t hit = (cfg_.prefix_cache && pc_) ? pc_->lookup(r, nullptr, nullptr).n_attn_tokens : 0;
+    /* tp8 loop D109: the hit this test counted, for room_why_note (a second lookup would touch the LRU and count stats again) */
+    why_hit_id_ = r.id;
+    why_hit_ = hit;
 
     for (size_t g = 0; g < kvgeom_.g.size(); ++g) {
         const KVGeom::G& gg = kvgeom_.g[g];
@@ -3813,8 +3816,9 @@ void Scheduler::room_why_note(const SchedReq& s, int64_t target, bool fresh) {
         ++why_.n[k][why];
         ++why_.g[k][why][g < 0 ? kWhyGroups - 1 : std::min(g, kWhyGroups - 1)];   /* -1 (none by itself): the last */
     };
-    /* the FULL groups, as the tests count them (the preempted one minus what its lookup would adopt) */
-    const int64_t hit = !fresh && cfg_.prefix_cache && pc_ ? pc_->lookup(r, nullptr, nullptr).n_attn_tokens : 0;
+    /* the FULL groups, as the tests count them (the preempted one minus the hit its own test's lookup found: no second lookup --
+     * PrefixCache::lookup touches the LRU and counts hit / EGN stats) */
+    const int64_t hit = !fresh && why_hit_id_ == r.id ? why_hit_ : 0;
     for (size_t g = 0; g < kvgeom_.g.size(); ++g) {
         const KVGeom::G& gg = kvgeom_.g[g];
         if (gg.kind != RAD_KV_FULL || !gg.paged || kv_->total_blocks((int32_t)g) <= 0 || gg.block_size <= 0) continue;

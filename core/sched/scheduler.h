@@ -1817,6 +1817,8 @@ private:
     void room_why_census(int g, const std::vector<const SchedReq*>& run);
     bool why_on_ = true;
     RoomWhyCounts why_;
+    mutable uint64_t why_hit_id_ = 0;   /* the request preempted_can_prefill last looked up, and its hit (tokens) */
+    mutable int64_t  why_hit_ = 0;
     /* qfn-on-ds Q103 lever GEV (RADIANCE_SCHED_ADMIT_GATE bit 4; FINDINGS F80; tp8 loop D92): the prefix-cache entries the room
      * gate is short for a fresh prompt (fresh_prefill_can_fit's full-group count past the available blocks), 0 when they fit */
     int64_t fresh_prefill_short_entries(const SchedReq& s) const;
