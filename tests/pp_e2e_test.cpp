@@ -1730,9 +1730,15 @@ TEST(p59_a_long_prompt_beside_decode_rows_names_its_mixed_steps_and_serves_one_p
         out[3] = complete(port, lone, 8);   /* alone first: no P59 part in its line */
         const double dec0 = metric(get(port, "/metrics"), "radiance:decode_tokens_total");
         auto f1 = std::async(std::launch::async, [&] { return complete(port, d1, 400); });
+        /* PREFILL round 81: the second decoder goes in once the first DECODES, so the router sees a live sequence on one decode
+         * lane and seats the second on the other (two at once could both take lane 0, then the long prompt went to the empty
+         * lane 1 with no decode row beside it: 'mixed >= 1' missed at 4 lanes BG 2 under host load ~20, tokens 0 differ) */
+        for (int k = 0; k < 200 && metric(get(port, "/metrics"), "radiance:decode_tokens_total") < dec0 + 2; ++k)
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const double dec1 = metric(get(port, "/metrics"), "radiance:decode_tokens_total");
         auto f2 = std::async(std::launch::async, [&] { return complete(port, d2, 400); });
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
-        for (int k = 0; k < 200 && metric(get(port, "/metrics"), "radiance:decode_tokens_total") < dec0 + 4; ++k)
+        for (int k = 0; k < 200 && metric(get(port, "/metrics"), "radiance:decode_tokens_total") < dec1 + 4; ++k)
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         out[2] = complete(port, lp, 24);
         out[0] = f1.get();
@@ -1816,10 +1822,13 @@ TEST(p59b_long_bg_lends_a_long_prompts_chunks_under_load_to_idle_bg_lanes_and_se
         out[3] = complete(port, lone, 8);
         const double dec0 = metric(get(port, "/metrics"), "radiance:decode_tokens_total");
         auto f1 = std::async(std::launch::async, [&] { return complete(port, d1, 400); });
+        for (int k = 0; k < 200 && metric(get(port, "/metrics"), "radiance:decode_tokens_total") < dec0 + 2; ++k)
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));   /* PREFILL round 81: as p59_a, one decoder a decode lane */
+        const double dec1 = metric(get(port, "/metrics"), "radiance:decode_tokens_total");
         auto f2 = std::async(std::launch::async, [&] { return complete(port, d2, 400); });
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
-        for (int k = 0; k < 200 && metric(get(port, "/metrics"), "radiance:decode_tokens_total") < dec0 + 4; ++k)
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));   /* PREFILL round 81: as p59_a (round 80) */
+        for (int k = 0; k < 200 && metric(get(port, "/metrics"), "radiance:decode_tokens_total") < dec1 + 4; ++k)
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
         out[2] = complete(port, lp, 24);
         out[4] = complete(port, hit, 24);
         out[0] = f1.get();
