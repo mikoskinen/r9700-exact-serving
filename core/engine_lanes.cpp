@@ -1114,11 +1114,13 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
         int64_t tot = 0;
         for (int k = 0; k < 2; ++k) for (int w = 0; w < Scheduler::kWhyN; ++w) tot += t.n[k][w];
         if (l0 && l0->room_why_on() && tot > 0) {
+            /* each cause names itself whole (a reader -- kit/d109read.py -- splits the line on '; ' outside parentheses) */
             static const char* const why[Scheduler::kWhyN] = {
-                "a full group short beside the runners' whole rests (D56; the request and the runners' next blocks alone fit)",
-                "a full group short without them", "its own growth refused by a window's blocks", "by a state slot",
-                "by a full group", "a runner's next token refused by a window's blocks", "by a state slot", "by a full group",
-                "none (the tests passed when read again)" };
+                "a full group short beside the runners' whole rests (D56: the request and the runners' next blocks alone fit)",
+                "a full group short without them", "its own growth refused by a window's blocks",
+                "its own growth refused by a state slot", "its own growth refused by a full group",
+                "a runner's next token refused by a window's blocks", "a runner's next token refused by a state slot",
+                "a runner's next token refused by a full group", "none (the tests passed when read again)" };
             auto part = [&](int k) {
                 int64_t n = 0;
                 for (int w = 0; w < Scheduler::kWhyN; ++w) n += t.n[k][w];
