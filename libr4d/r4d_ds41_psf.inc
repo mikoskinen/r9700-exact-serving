@@ -8,11 +8,14 @@
  * [M, N], q = rope(h . wb^T) [M, Nb] (gemm_nt_ggml at K = N, then ds41_rope_rows over n_head x head_dim, in place). */
 static const RadParamSpec pDs41QWindow[] = { P_INT("M"), P_INT("N"), P_INT("N2"), P_INT("K"), P_INT("Nb"), P_STR("type"),
     P_STR("dtype"), P_F64("eps"), P_F64O("wadd"), P_F64O("mult"), P_INTO("n_head"), P_INTO("head_dim"), P_INTO("rot"), P_INTO("off"),
-    P_STRO("mode"), P_INTO("inverse") };
+    P_STRO("mode"), P_INTO("inverse"), P_F64O("kv_eps"), P_INTO("kv_rot"), P_INTO("kv_off"), P_INTO("block_size"), P_STRO("kv_dtype") };
 static const RadOperandSpec oDs41QWindow[] = {
     { "x", RAD_OPD_IN, 0 }, { "w", RAD_OPD_WEIGHT, 0 }, { "w2", RAD_OPD_WEIGHT, 0 }, { "g", RAD_OPD_WEIGHT, 0 },
     { "wb", RAD_OPD_WEIGHT, 0 }, { "cos_sin", RAD_OPD_IN, 1 }, { "positions", RAD_OPD_IN, 1 }, { "y", RAD_OPD_OUT, 0 },
     { "y2", RAD_OPD_OUT, 0 }, { "h", RAD_OPD_OUT, 0 }, { "q", RAD_OPD_OUT, 0 },
+    /* lever PSF W1k (round 170): the window key's fold over y2, all six or none */
+    { "kv_w", RAD_OPD_WEIGHT, 1 }, { "kv_y", RAD_OPD_OUT, 1 }, { "slot_mapping", RAD_OPD_IN, 1 }, { "kv_cache", RAD_OPD_INOUT, 1 },
+    { "kv_cos_sin", RAD_OPD_IN, 1 }, { "kv_positions", RAD_OPD_IN, 1 },
 };
 static const RadConstraint cDs41QWindow[] = {
     C_GE("M", 1), C_GE("N", 1), C_GE("N2", 1), C_GE("Nb", 1), C_GE("K", 256), C_DIV("K", 256), C_DIV("N", 128),
@@ -43,7 +46,9 @@ SCHEMA("ds41_q_window", pDs41QWindow, oDs41QWindow,
        "gemm_nt_ggml_pair (x, w, w2 -> y, y2; type, N, N2, K) then rmsnorm (y, g -> h; n = N, eps, wadd, mult) then gemm_nt_ggml "
        "(h, wb -> q; N = Nb, K = N) then, where cos_sin and positions are given, ds41_rope_rows (q, cos_sin, positions; n_head, "
        "head_dim, rot, off, mode, inverse) in place: y, y2, h and q as the three or four ops leave them. A DeepSeek-V4.1 attention's query chain with its window key's "
-       "projection (q_a + kv, q_a_norm, q_b, the query rope)."),
+       "projection (q_a + kv, q_a_norm, q_b, the query rope). Where kv_w, kv_y, slot_mapping, kv_cache, kv_cos_sin and kv_positions are "
+       "given, then rmsnorm_rope_roundtrip_kv_store (y2, kv_w -> kv_y, the cache rows; n = N2, kv_eps, one head of N2, kv_rot, kv_off, "
+       "gptj, inverse 0, blocks of 32 fp8_e4m3 / ue8m0, block_size, kv_dtype): the window key's fold."),
 SCHEMA("ds41_o_window", pDs41OWindow, oDs41OWindow,
        "rope_rows_roundtrip (o, cos_sin, positions; n_head, head_dim, rot, off, mode, inverse, block, format, scale) in place, then "
        "gemm_nt_ggml_pair (o's columns [0, K) and [K, 2K), w0, w1 -> oa's columns [0, N) and [N, N + N2); type, K) and gemm_nt_ggml "
