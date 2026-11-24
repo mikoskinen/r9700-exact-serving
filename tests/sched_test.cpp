@@ -7662,6 +7662,81 @@ TEST(a_bg_lanes_builder_carves_its_block_tables_for_its_rows_and_refuses_more) {
     }
 }
 
+/* tp8 loop F89 (TEST 18:15 / 18:25, START 2b lq317 / lq318 on cards: D104's RADIANCE_PP_BG_ROWS=8 / RADIANCE_PP_LANE_ROWS=4): the
+ * follower's carve guard (review F1, BatchBuilder::wire_in_carve) found a restaged table word's group by max_seqs rows a table while
+ * D47's builders carve bt_rows() rows (batch.cpp carve: bt_fix(g + 1) = bt_fix(g) + R x max_blocks, aligned), so below max_seqs the
+ * NEXT group's words were checked against the PREVIOUS group's block count: a valid step refused ('names id 1132 in KV group 1, past
+ * this node's 1132' / 'id 4057819 in KV group 5, past this node's 4056845' = ids of the group after it), the pair down. Here a leader
+ * and a follower builder at 2 rows (and at max_seqs, today's), the follower's wire limits = attn 100 blocks / swa 4,096, the step's
+ * attn ids < 100 and its swa ids 1,000+: the follower replays the leader's span (refused before the fix); a swa id AT its own limit is
+ * still refused (the guard holds, negative control); attn ids at their limit too. */
+TEST(f89_the_followers_carve_guard_reads_a_bg_rows_builders_tables_by_its_rows) {
+    Fixture f;
+    f.build(4096, 64, 512, 4096, /*windowed=*/true, /*linear=*/false);
+    REQUIRE_EQ(f.prog.kv_groups.size(), (size_t)2);
+    ChunkGeometry geo;
+    CHECK_OK(chunk_geometry_resolve(f.prog, f.cfg, &geo));
+    KVGeom kvg = KVGeom::of(f.prog.kv_groups);
+    std::vector<BatchBuilder::RankIO> rio;
+    rio.push_back({ 0, nullptr, &f.prog });
+    for (uint64_t id = 1; id <= 2; ++id) {
+        CHECK_OK(f.kv.add_sequence(id));
+        CHECK_OK(f.kv.ensure(id, 80));
+    }
+    auto remap = [&](int32_t swa_base) {
+        for (uint64_t id = 1; id <= 2; ++id) {
+            auto& q = f.kv.seqs[id];
+            for (size_t k = 0; k < q.blocks[0].size(); ++k) if (q.blocks[0][k] >= 0) q.blocks[0][k] = (int32_t)(10 * id + k);
+            for (size_t k = 0; k < q.blocks[1].size(); ++k) if (q.blocks[1][k] >= 0) q.blocks[1][k] = swa_base + (int32_t)(10 * id + k);
+        }
+    };
+    Request r;
+    r.prompt.assign(8, 1);
+    StepPlan p;
+    p.reset();
+    for (int i = 1; i <= 2; ++i) {
+        StepEntry e;
+        e.seq = (uint64_t)i;
+        e.card = i - 1;
+        e.req = &r;
+        e.n_tokens = 8;
+        e.ctx_len = 0;
+        e.is_prefill = true;
+        e.produces_token = true;
+        p.e.push_back(e);
+        p.n_tok += 8;
+    }
+    /* `g` >= 0: seq 2's table entry 1 of group g (a block this 8-token step does not write: only the id check sees it) = `id` */
+    auto replayed = [&](int64_t rows, int g, int32_t id) -> bool {
+        remap(1000);
+        if (g >= 0) {
+            if (f.kv.seqs[2].blocks[(size_t)g].size() < 2) return false;
+            f.kv.seqs[2].blocks[(size_t)g][1] = id;
+        }
+        BatchBuilder lead, fol;
+        lead.set_bt_rows(rows);
+        fol.set_bt_rows(rows);
+        if (lead.init(f.prog, f.cfg, geo, kvg, rio) < 0 || fol.init(f.prog, f.cfg, geo, kvg, rio) < 0) return false;
+        fol.set_wire_limits({ 100, 4096 }, { 100 * 16, 4096 * 16 });
+        bool ok = false;
+        if (lead.build(p, f.kv, 0) != nullptr) {
+            BatchBuilder::Wire w;
+            const char* span = nullptr;
+            if (lead.wire_last(&w, &span)) ok = fol.wire_replay(w, span, w.used, false) != nullptr;
+        }
+        lead.fini();
+        fol.fini();
+        return ok;
+    };
+    for (int64_t rows : { (int64_t)2, (int64_t)f.cfg.max_seqs }) {
+        CHECK(replayed(rows, -1, 0));      /* attn ids < 100, swa 1,000+: replayed (at 2 rows refused before the fix: 'id 1010 in KV group 0') */
+        CHECK(replayed(rows, 1, 4095));    /* the swa group's last block */
+        CHECK(!replayed(rows, 1, 4096));   /* one past it: refused (the guard holds) */
+        CHECK(replayed(rows, 0, 99));
+        CHECK(!replayed(rows, 0, 100));
+    }
+}
+
 /* tp8 loop D106 (lever NBT, RADIANCE_STEP_NULL_BT=1; DECODE round 96): KV handle 0 is the Builder's sentinel (rad_builder.cpp pushes
  * kv_groups[0] with decl{} = kind RAD_KV_FULL, no name, no layer, block_size 0), and KVGeom::of reads it as a paged FULL group of block 1,
  * so every step slab carved it a --max-model-len + 1-wide table a row (START 1: 4.0 MiB of each row's 16.0 MiB). Here a program with that
