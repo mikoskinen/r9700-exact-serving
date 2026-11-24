@@ -16409,10 +16409,10 @@ TEST(d113_dha_holds_bg_heads_behind_ready_decode_tails_and_keeps_one_process_tok
             if (const size_t b = flog.rfind("(", at); b != std::string::npos)
                 (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
         std::string line;
-        const std::string key = "lever DHA (pp_lead_seg + 2097152, tp8 loop D113) over the run: ";
+        const std::string key = "lever DHA (pp_lead_seg + 2097152, tp8 loop D113): ";
         if (const size_t at = llog.rfind(key); at != std::string::npos) {
             line = llog.substr(at, llog.find('\n', at) - at);
-            (void)std::sscanf(llog.c_str() + at + key.size(), "%lld steps' heads held behind a ready decode tail (BG steps and the "
+            (void)std::sscanf(llog.c_str() + at + key.size(), "%lld steps' heads held behind ready decode tails (BG steps and the "
                               "prompt-carrying steps planned behind them), %lld issued, %lld at the", &held, &issued, &bound);
             if (const size_t q = line.rfind(" decode-only heads went ahead"); q != std::string::npos)
                 if (const size_t b = line.rfind("; ", q); b != std::string::npos) ahead = std::atoll(line.c_str() + b + 2);

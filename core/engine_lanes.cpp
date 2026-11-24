@@ -1914,6 +1914,11 @@ int Engine::step_loop_lanes() {
                      "step's remaining head segments of one of their requests (%lld segments), %lld tail starts waited for an older "
                      "step of one of their requests; %lld BG steps of whole fresh prompts ran whole by + 1048576 (pieces only)", when,
                      (long long)lso_n, (long long)lso_nh, (long long)lso_fl, (long long)lso_fsegs, (long long)lso_tw, (long long)lso_fresh);
+        if (dha_seen || dha_held > 0)   /* tp8 loop D113: lever DHA's counts (cumulative; a cell = two lines' difference) */
+            RAD_INFO("two-node pipeline: lever DHA (pp_lead_seg + 2097152, tp8 loop D113)%s: %lld steps' heads held behind ready decode tails "
+                     "(BG steps and the prompt-carrying steps planned behind them), %lld issued, %lld at the %.0f-ms bound; held %.1f ms in "
+                     "all, the longest %.1f ms; %lld decode-only heads went ahead of a held one", when, (long long)dha_held,
+                     (long long)dha_issued, (long long)dha_bound_n, (double)dha_bound_ns / 1e6, dha_ms, dha_ms_max, (long long)dha_ahead);
     };
     /* the boundary ring is held while a pass's head or tail segments are in flight */
     auto lseg_ring_busy = [&](int ring) {
@@ -3139,12 +3144,6 @@ int Engine::step_loop_lanes() {
         RAD_INFO("two-node pipeline: %lld lane steps' tails went before an older long pass whose X2 had not landed, %lld "
                  "waits for a first X2 (RADIANCE_PP_READY_FIRST=1)", (long long)rf_taken, (long long)rf_waits);
     if (lseg) lseg_line("");
-    if (dha_seen || dha_held > 0)   /* tp8 loop D113 */
-        RAD_INFO("two-node pipeline: lever DHA (pp_lead_seg + 2097152, tp8 loop D113) over the run: %lld steps' heads held behind a ready decode "
-                 "tail (BG steps and the prompt-carrying steps planned behind them), %lld issued, %lld at the %.0f-ms bound; held %.1f ms on "
-                 "average, the longest %.1f ms; %lld decode-only heads went ahead of a held one", (long long)dha_held, (long long)dha_issued,
-                 (long long)dha_bound_n, (double)dha_bound_ns / 1e6, dha_issued ? dha_ms / (double)dha_issued : 0.0, dha_ms_max,
-                 (long long)dha_ahead);
     if (bgr_on) bgr_line(" over the run");   /* tp8 loop D32 */
     if (bgr_on && pp_tband_copy_) RAD_INFO("%s", tband_text(" over the run").c_str());   /* tp8 loop D50 */
     if (pp_t5_band_ + pp_t5_keep_ + pp_t5_fb_ > 0) RAD_INFO("%s", t5_text(" over the run").c_str());   /* tp8 loop D51 */
