@@ -2891,6 +2891,97 @@ TEST(d99_the_tape_cap_follows_rad_tape_cap) {
     unsetenv("RADIANCE_TAPE_CAP");
 }
 
+/* tp8 loop D101 (lever TCAP in process): fn4 tape_cap N (8 .. 1024) a lane once set replaces the start's cap (RADIANCE_TAPE_CAP or
+ * kTapes) at every read, x the lanes; 0 goes back to the start's; values outside are refused and change nothing. And the LRU's
+ * insert (Ctx::tape_lru_put, what run_pass calls at every recording; the host backend records no tape, so it is run here on plain
+ * entries): below the cap it appends, at the cap it replaces the least recently used (the first of equal stamps, as before D101),
+ * above it (a lower cap) it drops the least recently used first until the new entry fits -- the entries kept are always the
+ * most recently used ones, and every dropped entry is handed to drop() once. */
+TEST(d101_the_tape_cap_follows_fn4_tape_cap_and_the_lru_keeps_the_newest) {
+    std::string err;
+    int sw[rad::fn4::kSwitches];
+    const auto set = [&](int v) {
+        REQUIRE(rad::fn4::request("tape_cap", v, &err));
+        (void)rad::fn4::apply_pending(0, sw);
+    };
+    CHECK_EQ(rad::fn4::tape_cap(), 0);
+    setenv("RADIANCE_TAPE_CAP", "64", 1);
+    {
+        Fixture f;
+        f.ctx.set_tape_lanes(4);
+        CHECK_EQ(f.ctx.tape_cap(), (size_t)256);   /* the start's 64 x 4 */
+        set(256);
+        CHECK_EQ(rad::fn4::tape_cap(), 256);
+        CHECK_EQ(f.ctx.tape_cap(), (size_t)1024);
+        set(8);
+        CHECK_EQ(f.ctx.tape_cap(), (size_t)32);
+        for (int bad : { 1, 7, 1025, -1, 100000 }) {
+            CHECK(!rad::fn4::request("tape_cap", bad, &err));
+            CHECK(err.find("tape_cap takes 0") != std::string::npos);
+        }
+        CHECK_EQ(f.ctx.tape_cap(), (size_t)32);
+        set(0);
+        CHECK_EQ(rad::fn4::tape_cap(), 0);
+        CHECK_EQ(f.ctx.tape_cap(), (size_t)256);   /* back to the start's */
+    }
+    unsetenv("RADIANCE_TAPE_CAP");
+    {
+        Fixture f;   /* unset: kTapes 24 a lane; the switch applies over it the same way */
+        CHECK_EQ(f.ctx.tape_cap(), (size_t)24);
+        set(1024);
+        CHECK_EQ(f.ctx.tape_cap(), (size_t)1024);
+        f.ctx.set_tape_lanes(2);
+        CHECK_EQ(f.ctx.tape_cap(), (size_t)2048);
+        set(0);
+        CHECK_EQ(f.ctx.tape_cap(), (size_t)48);
+    }
+
+    struct E { uint64_t used; int id; };
+    std::vector<E> v;
+    std::vector<int> dropped;
+    const auto drop = [&](E& e) { dropped.push_back(e.id); };
+    uint64_t clock = 0;
+    int next = 0;
+    const auto put = [&](size_t cap) { E e{ ++clock, next++ }; return Ctx::tape_lru_put(v, std::move(e), cap, drop); };
+    for (int i = 0; i < 4; ++i) CHECK_EQ(put(4), (size_t)0);   /* ids 0..3, stamps 1..4 */
+    CHECK_EQ(v.size(), (size_t)4);
+    v[2].used = ++clock;                                       /* id 2 played: stamp 5 */
+    CHECK_EQ(put(4), (size_t)1);                               /* id 4 replaces the LRU = id 0 (stamp 1), in its place */
+    REQUIRE_EQ(dropped.size(), (size_t)1);
+    CHECK_EQ(dropped[0], 0);
+    CHECK_EQ(v[0].id, 4);
+    CHECK_EQ(v.size(), (size_t)4);
+    /* a lower cap (2): ids 1 (stamp 2) and 3 (stamp 4) go first, then the new one replaces the LRU of the two left */
+    dropped.clear();
+    CHECK_EQ(put(2), (size_t)3);
+    CHECK_EQ(v.size(), (size_t)2);
+    REQUIRE_EQ(dropped.size(), (size_t)3);
+    CHECK_EQ(dropped[0], 1);
+    CHECK_EQ(dropped[1], 3);
+    CHECK_EQ(dropped[2], 2);                                   /* stamp 5 < id 4's stamp 6 */
+    std::vector<int> ids;
+    for (const E& e : v) ids.push_back(e.id);
+    std::sort(ids.begin(), ids.end());
+    CHECK(ids == std::vector<int>({ 4, 5 }));                  /* the two newest */
+    /* a higher cap again: appends, nothing dropped */
+    dropped.clear();
+    for (int i = 0; i < 6; ++i) CHECK_EQ(put(8), (size_t)0);
+    CHECK_EQ(v.size(), (size_t)8);
+    CHECK(dropped.empty());
+    /* equal stamps: the first of them is the LRU (the loop's strict <, as before D101) */
+    for (E& e : v) e.used = 100;
+    dropped.clear();
+    const int first = v[0].id;
+    CHECK_EQ(put(8), (size_t)1);
+    REQUIRE_EQ(dropped.size(), (size_t)1);
+    CHECK_EQ(dropped[0], first);
+    /* cap 0 is taken as 1 (never an empty LRU after a put) */
+    dropped.clear();
+    CHECK_EQ(put(0), (size_t)8);
+    CHECK_EQ(v.size(), (size_t)1);
+    CHECK_EQ(v[0].id, next - 1);
+}
+
 namespace {
 /* A device op that copies operand 0 to operand 1 only after a chain of large copies on its stream: a slow middle link. */
 int k_late_copy(const RadArgs* a, RadStream s) {

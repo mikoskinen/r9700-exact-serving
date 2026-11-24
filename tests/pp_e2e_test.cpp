@@ -15721,3 +15721,89 @@ TEST(d99_the_tapes_line_names_rank_zeros_passes_and_the_cap_on_both_nodes) {
         }
     }
 }
+
+/* tp8 loop D101 (lever TCAP in process, fn4 tape_cap = core switch 126, BOTH nodes): D99's load at 2 lanes W(0,2) and W(1,3) with
+ * RADIANCE_TAPE_CAP=64, tape_cap POSTed every 40 ms while the request decodes (256, 8, 1024, 0 in turn; 7 refused by name), then
+ * 256 and a second request so the follower's last step carries it -- one process's tokens for both requests, both nodes exit 0
+ * with no E line, the leader's GET shows tape_cap 256 on both nodes (the follower takes the leader's request), and each node's
+ * run-end tapes line says 'tape cap 512 (RADIANCE_TAPE_CAP 64 x the lanes); fn4 tape_cap 256' (256 x 2 lanes; the start's 64 x 2
+ * = 128 before). On the host backend no pass records a tape, so this is the switch's path and the line; the LRU's own rule is
+ * runtime_test d101's. */
+TEST(d101_tape_cap_posted_in_flight_reaches_both_nodes_and_serves_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<int32_t> p = prompt_ids(979, 700), p2 = prompt_ids(983, 300);
+    std::vector<int32_t> ref, ref2;
+    {
+        Serving sv;
+        REQUIRE(sv.start("", { "--max-num-seqs", "6" }, {}));
+        ref = complete(sv.port, p, 32);
+        ref2 = complete(sv.port, p2, 16);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+    }
+    CHECK(!ref.empty());
+    CHECK(!ref2.empty());
+    for (const char* cut : { "0,2", "1,3" }) {
+        Serving sv;
+        REQUIRE(sv.start(cut, { "--max-num-seqs", "6", "--pp-lanes", "2" },
+                         cat(kSplitEnv, { "RADIANCE_PP_NODE_IDLE=1", "RADIANCE_TAPE_CAP=64" })));
+        std::atomic<bool> done{ false };
+        std::atomic<int> posts{ 0 }, bad{ 0 };
+        std::thread tog([&] {
+            const int vals[4] = { 256, 8, 1024, 0 };
+            for (int i = 0; !done.load(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                if (done.load()) break;
+                Call cl;
+                std::string out;
+                const int st = cl.send(sv.port, "/admin/fn4", json{ { "tape_cap", vals[i % 4] } }.dump()) ? cl.read(&out) : -1;
+                ++posts;
+                if (st != 200) {
+                    ++bad;
+                    fprintf(stderr, "    POST tape_cap %d: %d %s\n", vals[i % 4], st, out.substr(0, 300).c_str());
+                }
+            }
+        });
+        const std::vector<int32_t> got = complete(sv.port, p, 32);
+        done = true;
+        tog.join();
+        std::string out;
+        Call c7;
+        const int st7 = c7.send(sv.port, "/admin/fn4", json{ { "tape_cap", 7 } }.dump()) ? c7.read(&out) : -1;
+        CHECK_EQ(st7, 400);
+        CHECK(out.find("tape_cap takes 0") != std::string::npos);
+        Call c256;
+        const int st256 = c256.send(sv.port, "/admin/fn4", json{ { "tape_cap", 256 } }.dump()) ? c256.read(&out) : -1;
+        CHECK_EQ(st256, 200);
+        const std::vector<int32_t> got2 = complete(sv.port, p2, 16);   /* the steps that carry 256 to the follower */
+        int lv = -9, fv = -9;
+        Call g;
+        if (g.send(sv.port, "/admin/fn4", "") && g.read(&out) == 200) {
+            const json j = json::parse(out, nullptr, false);
+            if (j.is_object() && j.contains("switches")) lv = j["switches"].value("tape_cap", -9);
+            if (j.is_object() && j.contains("peer") && j["peer"].contains("switches")) fv = j["peer"]["switches"].value("tape_cap", -9);
+        }
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        fprintf(stderr, "    D101 W(%s): tape_cap POSTed %d times in flight (%d not 200); tokens %s / %s; GET leader %d follower %d\n", cut,
+                posts.load(), bad.load(), got == ref ? "identical" : "DIFFERENT", got2 == ref2 ? "identical" : "DIFFERENT", lv, fv);
+        CHECK(got == ref);
+        CHECK(got2 == ref2);
+        CHECK(posts.load() > 2);
+        CHECK_EQ(bad.load(), 0);
+        CHECK_EQ(lv, 256);
+        CHECK_EQ(fv, 256);
+        for (const auto& [log, who] : { std::pair<std::string, const char*>{ sv.lead.output(), "leader" },
+                                        std::pair<std::string, const char*>{ sv.fol.output(), "follower" } }) {
+            CHECK_EQ(log.find("\nE "), std::string::npos);
+            const std::string key = std::string("two-node pipeline, ") + who + " node tapes (tp8 loop D99): rank 0's passes over the run: ";
+            const size_t at = log.rfind(key);
+            CHECK(at != std::string::npos);
+            if (at == std::string::npos) continue;
+            const std::string line = log.substr(at, log.find('\n', at) - at);
+            fprintf(stderr, "    D101 W(%s) %s: %s\n", cut, who, line.c_str());
+            CHECK(line.find("tape cap 512 (RADIANCE_TAPE_CAP 64 x the lanes); fn4 tape_cap 256 (tp8 loop D101") != std::string::npos);
+        }
+    }
+}
