@@ -520,6 +520,10 @@ SchedMetrics LaneSet::observed_metrics() const {
         if (o.step > m.step) m.step = o.step;
     }
     if (m.draft_tokens > 0) m.draft_acceptance = (float)((double)m.draft_accepted / (double)m.draft_tokens);
+    /* tp8 loop P82 (COORD 05:06: lq308-agx l0's live prefix_hit 0.347 against the harness's 80.0 % cache read): the rates from the
+     * lanes' summed counts -- before, the lane-0 copy above kept lane 0's own ratio (the live line, /stats, the vLLM gauge) */
+    m.attn_hit_rate = m.prompt_tokens ? (float)((double)m.attn_cached_tokens / (double)m.prompt_tokens) : 0.0f;
+    m.linear_hit_rate = m.prompt_tokens ? (float)((double)m.linear_cached_tokens / (double)m.prompt_tokens) : 0.0f;
     return m;
 }
 

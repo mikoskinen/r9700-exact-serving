@@ -13735,6 +13735,12 @@ TEST(p82_prefix_miss_accounting_and_pc_keep_on_a_state_cut_serve_one_process_tok
         REQUIRE(sv.start("2,4", cat({ "--max-num-seqs", "6", "--pp-lanes", "4", "--checkpoint-slots", "6", "--checkpoint-policy",
                                       "keep-all" }, ck), env));
         const std::vector<std::vector<int32_t>> got = load(sv.port);
+        /* the aggregate hit rate (the live line's prefix_hit, the vLLM gauge) = the lanes' summed cached / prompt tokens, not one
+         * lane's own ratio (COORD 05:06) */
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));   /* every lane's idle publish of its metrics */
+        const std::string mt = get(sv.port, "/metrics");
+        const double gauge = metric(mt, "vllm:gpu_prefix_cache_hit_rate"), cached = metric(mt, "radiance:attn_cached_tokens_total"),
+                     prompt = metric(mt, "vllm:prompt_tokens_total");
         kill(sv.lead.child.pid, SIGTERM);
         CHECK_EQ(sv.lead.finish(60), 0);
         CHECK_EQ(sv.fol.finish(30), 0);
@@ -13745,6 +13751,11 @@ TEST(p82_prefix_miss_accounting_and_pc_keep_on_a_state_cut_serve_one_process_tok
             CHECK(!got[i].empty());
             if (ref[i] != got[i]) ++differ;
         }
+        fprintf(stderr, "    P82 pc_keep %2d: hit-rate gauge %.4f, cached / prompt tokens %.0f / %.0f = %.4f\n", arm.keep, gauge, cached, prompt,
+                prompt > 0 ? cached / prompt : -1.0);
+        CHECK(prompt > 0);
+        CHECK(cached > 0);
+        CHECK(std::fabs(gauge - cached / prompt) < 0.002);
         int now = -1;
         long long looked = -1, resumed = -1, lossy = -1, lost = -1;
         const size_t at = llog.rfind("two-node pipeline: prefix cache (tp8 loop P82; fn4 pc_keep ");
