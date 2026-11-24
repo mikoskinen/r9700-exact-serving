@@ -16098,6 +16098,150 @@ TEST(d104_d47_slab_rows_beneath_the_agentx_set_serve_one_process_tokens) {
     fprintf(stderr, "    D104 over the arms: the BG slabs turned away %lld lends, the lane rows %lld\n", bg_kept_all, lane_kept_all);
 }
 
+/* tp8 loop D106 (lever NBT, RADIANCE_STEP_NULL_BT=1 on BOTH nodes; DECODE round 96): KV handle 0 -- the Builder's sentinel, no layer --
+ * carved one block-table entry a row in every lane's step slab instead of --max-model-len + 1 (START 1: 4.0 MiB of each row's 16.0 MiB,
+ * 512 MiB a card over 4 lanes; sched_test d106 has the carve and the batch-level equality). Through the server: the one-process reference
+ * WITHOUT the env (the published program) and d95's load (two decoders, three long prompts of 7-11 chunks, four newcomers) on the
+ * six-layer llama, then with the env: one process; 1 lane W(1,3); 2 lanes W(0,2); 3 lanes BG 1 W(1,3); BEST's shape 4 lanes BG 2 W(2,4)
+ * beneath d104's AgentX set (LSO two rings + LBA 130 + RBG / SNH / WSL 770 / gate 13 / FWS / pc_keep 17, D47 rows BG 2 / lane + 2) with
+ * the KV copy + its check every trunk step. Claims: every request = the reference's tokens; both nodes exit 0, no E line; every lane's
+ * builder on both nodes names NBT in its 'step batch' line, and lane 0's block tables are smaller than the reference's by the sentinel's
+ * rows (8 x 4,097 x 4 B less 8 entries, to the line's two decimals); KV-copy 0 differ. */
+TEST(d106_nbt_null_handle_table_serves_one_process_tokens_at_every_lane_shape) {
+    REQUIRE(world().ok);
+    REQUIRE(world6().ok);
+    /* (0) KL recordings of the corpus (every scored position's log-probabilities and top tokens, byte for byte): one process WITHOUT
+     * the env = the published program; with the env: one process, W(1,3) one lane, W(2,4) two lanes, W(1,3) three lanes */
+    {
+        tiny::TempDir d("pp_d106");
+        World& w = world();
+        const std::string one = record_single(d / "single");
+        REQUIRE(!one.empty());
+        const std::vector<std::string> nbt = { "RADIANCE_STEP_NULL_BT=1" };
+        {
+            std::string log;
+            const std::string out = d / "single-nbt";
+            const int st = tiny::run(engine_argv(w.llama_rad, cat({ "--kld-record", out, "--kld-corpus", w.corpus }, shape())),
+                                     engine_env(nbt), &log, 240);
+            std::string why;
+            const bool same = st == 0 && same_recording(one, out, &why);
+            fprintf(stderr, "    D106 KL one process + NBT: %s%s (exit %d; NBT line %zu)\n", same ? "identical" : "DIFFERENT ", same ? "" : why.c_str(),
+                    st, count_of(log, "tp8 loop D106, lever NBT"));
+            CHECK(same);
+            CHECK(count_of(log, "tp8 loop D106, lever NBT") >= 1);
+        }
+        const std::vector<std::string> lanes3 = { "--max-num-seqs", "6", "--pp-lanes", "3" };
+        struct KArm { const char* cut; const std::vector<std::string>* lanes; const char* what; };
+        const std::vector<std::string> none;
+        for (const KArm& a : { KArm{ "1,3", &none, "one lane" }, KArm{ "2,4", &kLanes2, "two lanes" }, KArm{ "1,3", &lanes3, "three lanes" } }) {
+            const std::string out = d / (std::string("pp-") + a.cut + "-" + std::to_string(a.lanes->size()));
+            const PipeRun pr = record_pipeline(out, a.cut, nbt, *a.lanes, *a.lanes, nbt);
+            std::string why;
+            const bool same = pr.leader == 0 && pr.follower == 0 && same_recording(one, out, &why);
+            const size_t nl = count_of(pr.llog, "tp8 loop D106, lever NBT"), nf = count_of(pr.flog, "tp8 loop D106, lever NBT");
+            fprintf(stderr, "    D106 KL W(%s) %s + NBT on both nodes: %s%s (exits %d / %d; NBT lines %zu / %zu)\n", a.cut, a.what,
+                    same ? "identical" : "DIFFERENT ", same ? "" : why.c_str(), pr.leader, pr.follower, nl, nf);
+            if (!same) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(pr.llog).c_str(), tail(pr.flog).c_str());
+            CHECK(same);
+            CHECK(nl >= 1);
+            CHECK(nf >= 1);
+        }
+    }
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "256", "--max-model-len", "4096" };
+    const std::string kNbt = "; KV handle 0 (the builder's sentinel, no layer) has a block table of 1 entry a row, not 4097 "
+                             "(RADIANCE_STEP_NULL_BT=1, tp8 loop D106, lever NBT)";
+    /* the largest 'step batch: ... (X of it block tables)' in bytes (lane 0's: --max-num-seqs rows), from humanb's two decimals */
+    auto bt_bytes = [](const std::string& log) -> double {
+        double best = -1;
+        for (size_t at = log.find("step batch: "); at != std::string::npos; at = log.find("step batch: ", at + 1)) {
+            const size_t k = log.find(" of it block tables)", at), nl = log.find('\n', at);
+            if (k == std::string::npos || (nl != std::string::npos && k > nl)) continue;
+            const size_t b = log.rfind('(', k);
+            double v = -1;
+            char unit[8] = { 0 };
+            if (b == std::string::npos || std::sscanf(log.c_str() + b + 1, "%lf %7s", &v, unit) != 2) continue;
+            const std::string u = unit;
+            const double x = u == "B" ? v : u == "KiB" ? v * 1024 : u == "MiB" ? v * 1048576 : u == "GiB" ? v * 1073741824.0 : -1;
+            best = std::max(best, x);
+        }
+        return best;
+    };
+    std::vector<std::vector<int32_t>> ref;
+    double ref_bt = -1;
+    {
+        Serving one;
+        one.model = world6().llama_rad;
+        REQUIRE(one.start("", ext));
+        ref = d95_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+        const std::string log = one.lead.output();
+        ref_bt = bt_bytes(log);
+        CHECK(log.find("tp8 loop D106") == std::string::npos);   /* unset: no NBT text */
+    }
+    const double want = (double)((8 * 4097 * 4 + 255) / 256 * 256 - 256);   /* the sentinel's rows less one entry a row, aligned */
+    const std::vector<std::string> agx = { "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_SNAP_HEAD=1", "RADIANCE_PP_WAIT_STEAL=770",
+                                           "RADIANCE_SCHED_ADMIT_GATE=13", "RADIANCE_PC_WALK_SKIP=1", "RADIANCE_PC_KEEP=17", "RADIANCE_PC_MISS=1" };
+    struct Arm { const char* name; const char* cut; int lanes; int bg; bool agx; };
+    for (const Arm a : { Arm{ "one", "", 1, 0, false }, Arm{ "l1", "1,3", 1, 0, false }, Arm{ "l2", "0,2", 2, 0, false },
+                         Arm{ "l3", "1,3", 3, 1, false }, Arm{ "l4agx", "2,4", 4, 2, true } }) {
+        std::vector<std::string> env = { "RADIANCE_STEP_NULL_BT=1" };
+        std::vector<std::string> args = ext;
+        if (*a.cut) {
+            env = cat(env, kSplitEnv);
+            if (a.lanes > 1) args = cat(args, { "--pp-lanes", std::to_string(a.lanes) });
+            if (a.bg > 0) env.push_back("RADIANCE_PP_BG_LANE=" + std::to_string(a.bg));
+        }
+        if (a.agx) {
+            for (const char* v : { "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1",
+                                   "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_TEST_WAIT_MS=15", "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1",
+                                   "RADIANCE_PP_LONG_BG=130", "RADIANCE_PP_LEAD_SEG=1", "RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=15",
+                                   "RADIANCE_PP_LEAD_SEG_FORM=1572866", "RADIANCE_PP_LEAD_SEG_RINGS=2", "RADIANCE_PP_BG_ROWS=2", "RADIANCE_PP_LANE_ROWS=2" })
+                env.push_back(v);
+            env = cat(env, agx);
+        }
+        Serving sv;
+        sv.model = world6().llama_rad;
+        REQUIRE(sv.start(a.cut, args, env));
+        const std::vector<std::vector<int32_t>> got = d95_set(sv.port);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        const bool pair = *a.cut != 0;
+        if (pair) CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string llog = sv.lead.output(), flog = pair ? sv.fol.output() : std::string();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        const size_t nl = count_of(llog, kNbt), nf = pair ? count_of(flog, kNbt) : 0,
+                     elines = count_of(llog, "\nE ") + (pair ? count_of(flog, "\nE ") : 0);
+        const double bt = bt_bytes(llog), fbt = pair ? bt_bytes(flog) : -1;
+        long long checks = -1, kdiff = -1;
+        if (a.agx)
+            if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+                if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                    (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+        fprintf(stderr, "    D106 %s (W(%s), %d lane(s), BG %d%s): %d of %zu requests differ; NBT lines leader %zu / follower %zu; lane 0's block "
+                        "tables %.0f B vs the unset reference's %.0f B (%.0f less, want ~%.0f), follower %.0f B; KV-copy %lld checks, %lld differ; E %zu\n",
+                a.name, a.cut, a.lanes, a.bg, a.agx ? ", the AgentX set + D47 rows 2 / 2 + KV check" : "", differ, ref.size(), nl, nf, bt, ref_bt,
+                ref_bt - bt, want, fbt, checks, kdiff, elines);
+        if (differ || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(nl >= (size_t)a.lanes);   /* every lane's builder on the leader */
+        if (pair) CHECK(nf >= (size_t)a.lanes);
+        CHECK(bt > 0 && ref_bt > 0);
+        CHECK(std::fabs((ref_bt - bt) - want) <= 0.01 * want + 1024);   /* lane 0 keeps --max-num-seqs rows (D47: the MERGE target) */
+        if (pair) CHECK(std::fabs(fbt - bt) <= 1.0);
+        if (a.agx) {
+            CHECK(checks > 0);
+            CHECK_EQ(kdiff, 0LL);
+        }
+    }
+}
+
 /* tp8 loop P89 (PREFILL round 88): lever LBW (fn4 pp_long_bg + 64, built in P79b) BENEATH THE DS AgentX SET -- the card arm a1 + LBW
  * (pp_long_bg 1026 + 64 = 1090) next to START 1's a1 needs LBW's span pieces to keep one process's tokens beside LSO (pieces in leader
  * segments, pieces only, two rings), LBA (+ 128), SRB (sched_bi_srpt 20000 under BI 3), RBG 1, SNH 1, WSL 770, the room gate 13, FWS and
