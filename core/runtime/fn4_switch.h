@@ -343,6 +343,9 @@
  *                   Bit 1 (values 2 / 3, lever IXW): the decode band on the WMMA forms too. Bit 2 (values 4 .. 7, lever BFR,
  *                   tp8 loop P38): the WMMA forms' roundings as selects instead of a branch each -- the same bytes by
  *                   construction (ds_round_bf16_sel); RADIANCE_DS41_IX_LDS=N (1 .. 7) at load starts it at N.
+ *                   Bit 3 (values 8 .. 15, lever MXU, tp8 loop LC5 (a)): over MXFP4 index keys the WMMA forms unpack
+ *                   each key without a branch (e4m3 by a byte permute, v_cvt_pk_f32_fp8, an exact power-of-two
+ *                   multiply) -- the same bf16 keys, so the same bytes; bf16 keys move nothing. N up to 15 at load.
  *   ix_ni          libr4d (lever IX-NI) + deepseek41 (its count): 0 / 1 -- index_score writes no -inf past a row's reach
  *                   (index_topk reads a row only below its reach) and index_candidates reads a row only below its reach (a
  *                   -inf never moves a block maximum, so the same keep words). RADIANCE_DS41_IX_NI=1 starts it at 1.
