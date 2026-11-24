@@ -519,7 +519,7 @@ std::string PrefixCache::unrest_summary() const {   /* tp8 loop D102 */
                "made (%lld entries), %lld entries live (%lld fresh, cap %lld), %lld snapshot attachments, %lld hits resumed over an "
                "overlay taking %lld entries from it, %lld reservations refused at another request's snapshot, %lld snapshots retired by "
                "the cap, %lld inserts sent to F72's rule",
-               unrest_, unrest_ == 3 ? "UNR3 overlays" : unrest_ == 1 ? "F72's rule" : "off now (tp8 loop D103)", (long long)s.unrested,
+               unrest_, unrest_ == 3 ? "UNR3 overlays" : unrest_ == 1 ? "F72's rule" : "off now, tp8 loop D103", (long long)s.unrested,
                (long long)s.unr3_overlays,
                (long long)s.unr3_entries, (long long)s.unr3_live, (long long)s.unr3_fresh, (long long)unr3_cap(),
                (long long)s.unr3_attached, (long long)s.unr3_resumed, (long long)s.unr3_substituted, (long long)s.unr3_refused,
