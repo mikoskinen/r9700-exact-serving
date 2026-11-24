@@ -4665,6 +4665,27 @@ extern "C" int r4d_rad_rmsnorm_rope_roundtrip_kv_store(const RadArgs* a, RadStre
 }
 /* tp8 loop P32d: rope_rows_roundtrip's eight-columns-a-thread form (0 off, 1 on, -1 = RADIANCE_DS41_ROPE8) */
 extern "C" void r4d_rope8_pin(int v) { g_rope8_pin.store(v < 0 ? -1 : (v ? 1 : 0), std::memory_order_relaxed); }
+/* Lever PSF W1o (DRAFTER track round 170; r4d_ds41_psf.hip's ds41_o_window): what this unit's launches take, asked by the window
+ * so its phases are the chain's under every switch value (host only: no device code changes). r4d_ds41_rope8_take: > 0 where
+ * rope_rt_body takes rope_rt8_kernel for an operand that allows it (the pin, else RADIANCE_DS41_ROPE8). r4d_ds41_mix_form: the
+ * form mix_emit<HC> takes at `rows` with its scratch given -- 0 = the stock split (R 1 / TS kMixSteps at <= 8 rows, R 4 / TS 4 at
+ * 9 .. 24, R 8 / TS 4 above; no counters) then mix_finish_kernel; 1 = FIN (R4D_DS41_MIX_FUSE or ds41_mix_fin); 2 = 1U-MX's wide
+ * form; 3 = X8's hundreds 1 .. 5; 4 = MXS's LDS split (hundreds 6, the alignment asked by the caller: h_al16). */
+extern "C" int r4d_ds41_rope8_take(void) {
+    const int pin = g_rope8_pin.load(std::memory_order_relaxed);
+    return pin >= 0 ? pin : rope8_env();
+}
+extern "C" int r4d_ds41_mix_form(long rows, int hc, int h_al16) {
+    if (rows < 1 || hc < 2 || hc > 8) return -1;
+    const bool fin_sw = !ds_mix_fuse_on() && rows <= kMixFinRows && mix_fin_now() > 0 && !(hc == 4 && rows <= 8 && mix_wv_now() % 1000 != 0);
+    if (ds_mix_fuse_on() || fin_sw) return 1;   /* the counter form (or, with no counter block, the stock one: the window declines both) */
+    const int wv = hc == 4 && rows <= 8 ? mix_wv_now() % 100 : 0;
+    if (wv == 12 || wv == 16 || wv == 24) return 2;
+    const int xv = hc == 4 && rows > 8 && rows <= 64 ? mix_wv_now() % 1000 / 100 : 0;
+    if (xv >= 1 && xv <= 5) return 3;
+    if (xv == 6 && h_al16) return 4;
+    return 0;
+}
 extern "C" int r4d_rad_rope_rows_roundtrip(const RadArgs* a, RadStream s) {
     return rope_rt_body(a, s);
 }

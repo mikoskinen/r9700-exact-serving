@@ -26,4 +26,35 @@ extern "C" int r4d_shape_ds41_q_window(const RadParam* p, int n_p, int operand, 
     };
     R4D_PICK(l);
 }
+/* ds41_o_window (lever PSF W1o, DRAFTER round 170): o [M, nh x hd] in place, cos_sin [M, rot] (a rope_table plane), positions [M],
+ * the GGUF weights in their float logical forms (w0 [N, K], w1 [N2, K], wb [Nb, N + N2]), mhc_mix's (fn [hc (hc + 2), hc n], hc_scale
+ * [3], hc_base [hc (hc + 2)]), oa [M, N + N2], out [M, Nb], pre / post [M, hc], comb [M, hc x hc]. */
+extern "C" int r4d_shape_ds41_o_window(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const char* ty = r4d_pgets(p, n_p, "type");
+    const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"), N2 = pi(p, n_p, "N2"), K = pi(p, n_p, "K"), Nb = pi(p, n_p, "Nb");
+    const int64_t nh = pi(p, n_p, "n_head"), hd = pi(p, n_p, "head_dim"), rot = pi(p, n_p, "rot"), off = pi(p, n_p, "off", -1);
+    const int64_t n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    if (!ty || std::strcmp(ty, "q8_0_il16b") || M <= 0 || N <= 0 || N2 <= 0 || K <= 0 || Nb <= 0 || K % 32 || (N + N2) % 32 ||
+        nh * hd != 2 * K || rot < 2 || (rot & 1) || off < 0 || off + rot > hd || n <= 0 || hc < 2 || hc > 8)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, nh * hd),                             /* o, in place */
+        opd((uint32_t)RAD_F32, M, rot),                 /* cos_sin */
+        opd_idx(M, 0, M),                               /* positions */
+        opd((uint32_t)RAD_F32, N, K),                   /* w0 (o_a group 0), the logical form */
+        opd((uint32_t)RAD_F32, N2, K),                  /* w1 (o_a group 1) */
+        opd((uint32_t)RAD_F32, Nb, N + N2),             /* wb (o_b) */
+        opd(D, M, hc * n),                              /* h */
+        opd((uint32_t)RAD_F32, hc * (hc + 2), hc * n),  /* fn */
+        opd((uint32_t)RAD_F32, 3),                      /* hc_scale */
+        opd((uint32_t)RAD_F32, hc * (hc + 2)),          /* hc_base */
+        opd(D, M, N + N2),                              /* oa */
+        opd(D, M, Nb),                                  /* out */
+        opd((uint32_t)RAD_F32, M, hc),                  /* pre */
+        opd((uint32_t)RAD_F32, M, hc),                  /* post */
+        opd((uint32_t)RAD_F32, M, hc * hc),             /* comb */
+    };
+    R4D_PICK(l);
+}
 #endif

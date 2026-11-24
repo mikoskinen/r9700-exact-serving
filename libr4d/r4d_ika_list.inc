@@ -103,6 +103,7 @@
     "pcn_words_kernel",
     "post_collapse_norm_kernel",
     "post_collapse_norm_q8_kernel",   /* lever A8D fold (c), DRAFTER round 95: post_collapse_norm_kernel's entry (R4D_IKA_ENTRY first) */
+    "psf_owin_kernel",
     "psf_qwin_kernel",
     "quant_group8_kernel",
     "quant_group_kernel",

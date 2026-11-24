@@ -442,3 +442,337 @@ extern "C" int r4d_rad_ds41_q_window(const RadArgs* a, RadStream s) {
                      r4d_gg_wk_take_code(GG_Q8_0, Nb, N, M, 1));
     return psf_chain(a, s, M);
 }
+
+/* ======================================================================================================================== lever PSF W1o
+ * (DRAFTER track round 170; tp8 loop COORD 02:43 item (3), W1's second part; one-card oracle r167 = kit/psf psfo): op ds41_o_window =
+ * the DSpark stage's attention O SEGMENT as served under dspark_mhr's DOF + DML with lever 1U-GQ's output pair,
+ *   rope_rows_roundtrip (o in place; the rope_rt8 form)  ->  gemm_nt_ggml_pair (o's two column halves -> oa's two halves)
+ *   mhc_mix (h -> pre, post, comb: the stock split, then the finish)                     ->  gemm_nt_ggml (oa -> out)
+ * as ONE launch: G resident blocks x 256 threads, three phases between two agent-scope grid barriers (the true dependencies):
+ *   phase 1  the split's first s1 blocks, then rope_rt8's        (the split reads h only; the rope o)
+ *   phase 2  the o_a pair's blocks, then the split's rest         (o_a reads the roped o)
+ *   phase 3  o_b's blocks, then the finish's (a wave a row)       (o_b reads oa, the finish every split partial)
+ * s1 = the split blocks phase 2's spare blocks cannot take (the oracle's 'spread' form). Each phase runs the LIBRARY body over its
+ * library grid (r4d_ds41_psf_body.inc, generated from the library's own sources), the GEMM plans = the chain's (psf_plan above), the
+ * split's partition = mix_emit's at the height, so every output is the chain's byte for byte (rule A). The window takes the heights its
+ * oracle measured a gain at: <= 24 rows with the stock split body (R 1 at <= 8, R 4 above), 25..32 with lever MXS's LDS split body at
+ * R 8 (the same partials by mix_split_lds_kernel's note); 33 rows and up run the chain (r167e / f: no window form wins there yet).
+ * Measured (xeon GPU1, r167e / f, the served EPL lib, cold weights, the leader's AQL env, card span a stage): 61.24 -> 55.56 / 64.52 ->
+ * 57.36 / 66.84 -> 61.20 / 67.12 -> 61.52 us at 5 / 10 / 20 / 24 rows; 69.08 -> 65.76 / 69.80 -> 65.76 at 28 / 32. */
+extern "C" {
+int r4d_ds41_rope8_take(void);
+int r4d_ds41_mix_form(long rows, int hc, int h_al16);
+int r4d_rad_rope_rows_roundtrip(const RadArgs*, RadStream);
+int r4d_rad_mhc_mix(const RadArgs*, RadStream);
+}
+namespace {
+std::atomic<long long> g_psfo_win{ 0 }, g_psfo_chain{ 0 }, g_psfo_logged{ 0 };
+/* the kernel arguments, compact (the kernarg holds 480 B): GgWkArgs / FzRope / MixOut rebuilt in the kernel with the same values */
+struct PsfOG2 { const uint16_t* x[2]; const uint8_t* w[2]; void* y[2]; int x_ld, y_ld, w_ld, psb, N0, N1, gy0, M, K, P, S, SW, SP, PPW, pfm, pfl, gx, gy; };
+struct PsfOG1 { const uint16_t* x; const uint8_t* w; void* y; int x_ld, y_ld, w_ld, psb, N, gy0, M, K, P, S, SW, SP, PPW, pfm, pfl, gx, gy; };
+struct PsfORope { uint16_t* x; const float* cs; const int32_t* pos; int xp, n, rows, cp, cst, ps, tab, hd, half, off, pairs, gptj, fmt, sc, rgx, rgy; float sign; };
+struct PsfOSplit { const uint16_t* h; const float* fn; float* part; int hp, fp, width, chunks, sgy, rows; };
+struct PsfOMix { const float* scale; const float* base; float* pre; float* post; float* comb; int sst, bst, prp, prs, pop, pos, cp, cs, iters; float eps, heps; };
+struct PsfOArgs { PsfOG2 a; PsfOG1 b; PsfORope r; PsfOSplit s; PsfOMix m; unsigned* bar; int G, s1; };
+static_assert(sizeof(PsfOArgs) <= 480, "ds41_o_window: the kernel arguments must fit the AQL slot with the hidden arguments");
+
+__device__ __forceinline__ GgWkArgs psfo_g2(const PsfOG2& L) {
+    GgWkArgs A{};
+    A.x[0] = L.x[0]; A.x[1] = L.x[1]; A.x_ld[0] = L.x_ld; A.x_ld[1] = L.x_ld;
+    A.w[0] = L.w[0]; A.w[1] = L.w[1]; A.w_ld = L.w_ld; A.y[0] = L.y[0]; A.y[1] = L.y[1];
+    A.y_ld[0] = L.y_ld; A.y_ld[1] = L.y_ld; A.N[0] = L.N0; A.N[1] = L.N1; A.gy0 = L.gy0;
+    A.M = L.M; A.K = L.K; A.P = L.P; A.S = L.S; A.SW = L.SW; A.SP = L.SP; A.PPW = L.PPW; A.pfm = L.pfm; A.pfl = L.pfl;
+    A.psb = L.psb;
+    return A;
+}
+__device__ __forceinline__ GgWkArgs psfo_g1(const PsfOG1& L) {   /* psf_plan's nm 1 form: the second slot repeats the first */
+    GgWkArgs A{};
+    A.x[0] = L.x; A.x[1] = L.x; A.x_ld[0] = L.x_ld; A.x_ld[1] = L.x_ld;
+    A.w[0] = L.w; A.w[1] = L.w; A.w_ld = L.w_ld; A.y[0] = L.y; A.y[1] = L.y;
+    A.y_ld[0] = L.y_ld; A.y_ld[1] = L.y_ld; A.N[0] = L.N; A.N[1] = L.N; A.gy0 = L.gy0;
+    A.M = L.M; A.K = L.K; A.P = L.P; A.S = L.S; A.SW = L.SW; A.SP = L.SP; A.PPW = L.PPW; A.pfm = L.pfm; A.pfl = L.pfl;
+    A.psb = L.psb;
+    return A;
+}
+
+/* MR / MTS: the split's rows a group and column steps a load batch (mix_emit's partition at the height); ML: lever MXS's LDS body */
+template <class PA, class PB, int MR, int MTS, bool ML>
+__global__ __launch_bounds__(256) void psf_owin_kernel(PsfOArgs p) { R4D_IKA_ENTRY();
+    extern __shared__ __attribute__((aligned(16))) uint8_t psf_smem[];
+    const int G = p.G;
+    const PsfOSplit& sp = p.s;
+    const int ns = sp.chunks * sp.sgy, nr = p.r.rgx * p.r.rgy, s1 = p.s1, nf = (sp.rows + 7) / 8;
+    auto split_v = [&](int w) {
+        const PsfVb vb{ w % sp.chunks, w / sp.chunks };
+        if constexpr (ML) {
+            psfe::psf_mix_split_lds_body<4, MR, 8, MTS>(vb, (unsigned)sp.sgy, psf_smem, sp.h, (long)sp.hp, sp.fn, (long)sp.fp, sp.part,
+                                                        sp.width, sp.chunks, (long)sp.rows);
+            __syncthreads();   /* its staging rows are read until its last step: the next body's LDS writes wait */
+        } else {
+            psfe::psf_mix_split_body<4, MR, 8, MTS>(vb, (unsigned)sp.sgy, sp.h, (long)sp.hp, sp.fn, (long)sp.fp, sp.part, sp.width,
+                                                    sp.chunks, (long)sp.rows);
+        }
+    };
+    {   /* phase 1: the split's first s1 blocks, then rope_rt8's (o in place) */
+        const PsfORope& q = p.r;
+        r4d_ds41q::FzRope fr;
+        fr.cs = q.cs; fr.cp = q.cp; fr.cst = q.cst; fr.pos = q.pos; fr.ps = q.ps; fr.tab_rows = q.tab;
+        fr.hd = q.hd; fr.half = q.half; fr.off = q.off; fr.pairs = q.pairs; fr.gptj = q.gptj; fr.sign = q.sign;
+        for (int v = (int)blockIdx.x; v < s1 + nr; v += G) {
+            if (v < s1) split_v(v);
+            else {
+                const int w = v - s1;
+                psfe::psf_rope_rt8_body(PsfVb{ w % q.rgx, w / q.rgx }, (unsigned)q.rgy, q.x, (long)q.xp, q.n, (long)q.rows, fr, q.fmt, q.sc);
+            }
+        }
+    }
+    psf_gsync(p.bar, (unsigned)G);
+    {   /* phase 2: the o_a pair, then the split's rest */
+        const GgWkArgs A = psfo_g2(p.a);
+        const int na = p.a.gx * p.a.gy;
+        for (int v = (int)blockIdx.x; v < na + (ns - s1); v += G) {
+            if (v < na) { PA::run(A, PsfVb{ v % p.a.gx, v / p.a.gx }, psf_smem); __syncthreads(); }
+            else split_v(s1 + v - na);
+        }
+    }
+    psf_gsync(p.bar, 2u * (unsigned)G);
+    {   /* phase 3: o_b, then the finish (mix_finish_kernel's row, a wave a row: 8 rows a block) */
+        const GgWkArgs B = psfo_g1(p.b);
+        const PsfOMix& m = p.m;
+        psfe::MixOut mo;
+        mo.scale = m.scale; mo.sst = m.sst; mo.base = m.base; mo.bst = m.bst; mo.pre = m.pre; mo.prp = m.prp; mo.prs = m.prs;
+        mo.post = m.post; mo.pop = m.pop; mo.pos = m.pos; mo.comb = m.comb; mo.cp = m.cp; mo.cs = m.cs; mo.width = sp.width;
+        mo.iters = m.iters; mo.eps = m.eps; mo.heps = m.heps;
+        const int nb = p.b.gx * p.b.gy;
+        for (int v = (int)blockIdx.x; v < nb + nf; v += G) {
+            if (v < nb) { PB::run(B, PsfVb{ v % p.b.gx, v / p.b.gx }, psf_smem); __syncthreads(); }
+            else {
+                const long row = (long)(v - nb) * 8 + (long)(threadIdx.x >> 5);
+                if (row < (long)sp.rows) psfe::mix_finish_row<4>(sp.part, sp.chunks, mo, row, (int)(threadIdx.x & 31));
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {   /* self-reset: the block that leaves last zeroes both words for the next launch */
+        const unsigned e = __hip_atomic_fetch_add(p.bar + 1, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        if (e + 1u == (unsigned)G) {
+            __hip_atomic_store(p.bar, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(p.bar + 1, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+}
+
+bool psfo_int(long long v) { return v >= 0 && v <= 0x7fffffffLL; }
+bool psfo_g2_of(const PsfGL& L, PsfOG2* o) {
+    if (L.x_ld[0] != L.x_ld[1] || L.y_ld[0] != L.y_ld[1] || !psfo_int(L.x_ld[0]) || !psfo_int(L.y_ld[0]) || !psfo_int(L.w_ld) ||
+        !psfo_int(L.psb))
+        return false;
+    for (int i = 0; i < 2; ++i) { o->x[i] = L.x[i]; o->w[i] = L.w[i]; o->y[i] = L.y[i]; }
+    o->x_ld = (int)L.x_ld[0]; o->y_ld = (int)L.y_ld[0]; o->w_ld = (int)L.w_ld; o->psb = (int)L.psb; o->N0 = L.N[0]; o->N1 = L.N[1];
+    o->gy0 = L.gy0; o->M = L.M; o->K = L.K; o->P = L.P; o->S = L.S; o->SW = L.SW; o->SP = L.SP; o->PPW = L.PPW; o->pfm = L.pfm;
+    o->pfl = L.pfl; o->gx = L.gx; o->gy = L.gy;
+    return true;
+}
+bool psfo_g1_of(const PsfGL& L, PsfOG1* o) {
+    if (L.x[1] != L.x[0] || L.w[1] != L.w[0] || L.y[1] != L.y[0] || L.N[1] != L.N[0] || L.x_ld[0] != L.x_ld[1] ||
+        L.y_ld[0] != L.y_ld[1] || !psfo_int(L.x_ld[0]) || !psfo_int(L.y_ld[0]) || !psfo_int(L.w_ld) || !psfo_int(L.psb))
+        return false;
+    o->x = L.x[0]; o->w = L.w[0]; o->y = L.y[0]; o->x_ld = (int)L.x_ld[0]; o->y_ld = (int)L.y_ld[0]; o->w_ld = (int)L.w_ld;
+    o->psb = (int)L.psb; o->N = L.N[0]; o->gy0 = L.gy0; o->M = L.M; o->K = L.K; o->P = L.P; o->S = L.S; o->SW = L.SW; o->SP = L.SP;
+    o->PPW = L.PPW; o->pfm = L.pfm; o->pfl = L.pfl; o->gx = L.gx; o->gy = L.gy;
+    return true;
+}
+
+template <class PA, class PB, int MR, int MTS, bool ML>
+int psfo_go(RadStream s, PsfOArgs& q, unsigned lds) {
+    auto k = psf_owin_kernel<PA, PB, MR, MTS, ML>;
+    if (ML) lds = std::max(lds, (unsigned)(MR * psfe::kMixCols * 2));   /* the LDS split's staging rows */
+    static std::mutex mu;
+    static std::map<std::pair<int, unsigned>, int> caps;
+    int dev = 0;
+    (void)hipGetDevice(&dev);
+    int cap;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = caps.find({ dev, lds });
+        if (it == caps.end()) it = caps.emplace(std::make_pair(dev, lds), psf_cap(k, lds)).first;
+        cap = it->second;
+    }
+    if (cap < 1) return R4D_WK_DECLINE;
+    /* the spread: phase 2 takes the split blocks the o_a pair leaves of the resident blocks, phase 1 the rest */
+    const int na = q.a.gx * q.a.gy, nb = q.b.gx * q.b.gy, ns = q.s.chunks * q.s.sgy, nr = q.r.rgx * q.r.rgy, nf = (q.s.rows + 7) / 8;
+    q.s1 = std::max(0, ns - std::max(0, cap - na));
+    const int need = std::max(std::max(q.s1 + nr, na + (ns - q.s1)), nb + nf);
+    q.G = std::min(need, cap);
+    if (q.G < 1) return R4D_WK_DECLINE;
+    return R4D_EMIT(s, k, dim3((unsigned)q.G), dim3(256), lds, q);
+}
+/* this unit's instances: the plans lever WMK's mode 19 gives the DSpark o segment (r167a: o_a G1 KP 4 + o_b G1 KP 1 at <= 16 rows, o_a G1
+ * KP 2 + o_b G2 NT 1 KP 1 NM 2 at 17..32) x the split's partition (sv 0: R 1 TS kMixSteps; 1: R 4 TS 4; 2: MXS's LDS body R 8 TS 4) */
+int psfo_dispatch(RadStream s, const PsfPlan& pa, const PsfPlan& pb, int sv, PsfOArgs& q) {
+    const unsigned lds = std::max(pa.lds, pb.lds);
+    if (!pa.g2 && !pb.g2 && pa.kp == 4 && pb.kp == 1) {
+        if (sv == 0) return psfo_go<PhG1<4>, PhG1<1>, 1, psfe::kMixSteps, false>(s, q, lds);
+        if (sv == 1) return psfo_go<PhG1<4>, PhG1<1>, 4, 4, false>(s, q, lds);
+    }
+    if (!pa.g2 && pb.g2 && pa.kp == 2 && pb.kp == 1 && pb.nmt == 2 && pb.nt == 1) {
+        if (sv == 1) return psfo_go<PhG1<2>, PhG2<1, 2, 1>, 4, 4, false>(s, q, lds);
+        if (sv == 2) return psfo_go<PhG1<2>, PhG2<1, 2, 1>, 8, 4, true>(s, q, lds);
+    }
+    return R4D_WK_DECLINE;
+}
+
+/* ---- the chain itself (the five library launches: rope, pair, mix split + finish, o_b), the operands as r4d_rad_ds41_o_window names
+ * them; the pair's operands are o's / oa's column halves */
+RadTensor psfo_cols(const RadTensor& t, long long c0, long long n) {
+    RadTensor v = t;
+    v.data = (uint8_t*)t.data + c0 * (long long)t.stride[1] * (t.dtype == RAD_BF16 ? 2 : 4);
+    v.shape[1] = n;
+    return v;
+}
+int psfo_chain(const RadArgs* a, RadStream s, long long M) {
+    const char* ty = r4d_gets(a, "type");
+    const char* dt = r4d_gets(a, "dtype");
+    const long long N = r4d_geti_or(a, "N", 0), N2 = r4d_geti_or(a, "N2", 0), K = r4d_geti_or(a, "K", 0), Nb = r4d_geti_or(a, "Nb", 0);
+    auto sub = [&](const RadTensor* t, int n, const RadParam* p, int np) {
+        RadArgs b = *a;
+        b.t = t; b.n_t = n; b.p = p; b.n_p = np; b.scratch = nullptr; b.scratch_bytes = 0; b.instance = nullptr;
+        return b;
+    };
+    const RadTensor t0[] = { a->t[0], a->t[1], a->t[2] };
+    const RadParam p0[] = { pint("M", M), pint("n_head", r4d_geti_or(a, "n_head", 0)), pint("head_dim", r4d_geti_or(a, "head_dim", 0)),
+                            pint("rot", r4d_geti_or(a, "rot", 0)), pint("off", r4d_geti_or(a, "off", -1)), pstr("mode", r4d_gets(a, "mode")),
+                            pint("inverse", r4d_geti_or(a, "inverse", -1)), pint("block", r4d_geti_or(a, "block", 0)),
+                            pstr("format", r4d_gets(a, "format")), pstr("scale", r4d_gets(a, "scale")), pstr("dtype", dt) };
+    RadArgs b0 = sub(t0, 3, p0, 11);
+    int rc = r4d_rad_rope_rows_roundtrip(&b0, s);
+    if (rc != RAD_OK) return rc;
+    const RadTensor t1[] = { psfo_cols(a->t[0], 0, K), a->t[3], psfo_cols(a->t[0], K, K), a->t[4], psfo_cols(a->t[10], 0, N),
+                             psfo_cols(a->t[10], N, N2) };
+    const RadParam p1[] = { pint("M", M), pint("N", N), pint("N2", N2), pint("K", K), pstr("type", ty), pstr("dtype", dt) };
+    RadArgs b1 = sub(t1, 6, p1, 6);
+    if ((rc = r4d_rad_gemm_nt_ggml_pair(&b1, s)) != RAD_OK) return rc;
+    const RadTensor t2[] = { a->t[6], a->t[7], a->t[8], a->t[9], a->t[12], a->t[13], a->t[14] };
+    const RadParam p2[] = { pint("M", M), pint("n", r4d_geti_or(a, "n", 0)), pint("hc", r4d_geti_or(a, "hc", 0)),
+                            pint("iterations", r4d_geti_or(a, "iterations", 0)), pf64("eps", r4d_getf(a, "eps", 0.0)),
+                            pf64("hc_eps", r4d_getf(a, "hc_eps", 0.0)), pstr("dtype", dt) };
+    RadArgs b2 = sub(t2, 7, p2, 7);
+    b2.scratch = a->scratch; b2.scratch_bytes = a->scratch_bytes;
+    if ((rc = r4d_rad_mhc_mix(&b2, s)) != RAD_OK) return rc;
+    const RadTensor t3[] = { a->t[10], a->t[5], a->t[11] };
+    const RadParam p3[] = { pint("M", M), pint("N", Nb), pint("K", N + N2), pstr("type", ty), pstr("dtype", dt) };
+    RadArgs b3 = sub(t3, 3, p3, 5);
+    return r4d_rad_gemm_nt_ggml_tiled(&b3, s);
+}
+}  // namespace
+
+extern "C" long long r4d_ds41_psfo_windows(void) { return g_psfo_win.load(std::memory_order_relaxed); }
+extern "C" long long r4d_ds41_psfo_chains(void) { return g_psfo_chain.load(std::memory_order_relaxed); }
+extern "C" int r4d_rad_ds41_o_window_init(const RadParam* p, int n_p, int rank, int world, void** out) {
+    return r4d_rad_ds41_q_window_init(p, n_p, rank, world, out);   /* the same instance: the grid barrier's two words */
+}
+extern "C" void r4d_rad_ds41_o_window_fini(void* inst) { r4d_rad_ds41_q_window_fini(inst); }
+/* mhc_mix's scratch at the op's largest M: the split's partials, rows x chunks x (MIX + 1) f32 (r4d_rad_mhc_mix_scratch) */
+extern "C" int64_t r4d_rad_ds41_o_window_scratch(const RadArgs* a) {
+    const long long M = r4d_geti_or(a, "M", 0), n = r4d_geti_or(a, "n", 0), hc = r4d_geti_or(a, "hc", 0);
+    if (M < 1 || n < 1 || hc < 2 || hc > 8 || hc * n > (1LL << 30)) return 0;
+    return (int64_t)(M * ((hc * n + psfe::kMixCols - 1) / psfe::kMixCols) * (hc * (hc + 2) + 1) * (long long)sizeof(float));
+}
+
+/* Operands: [0] o (the attention output; roped in place)  [1] cos_sin  [2] positions  [3] w0, [4] w1 (o_a's two groups, over o's
+ *           column halves)  [5] wb (o_b)  [6] h (the streams)  [7] fn  [8] hc_scale  [9] hc_base  [10] oa (the pair's two halves;
+ *           o_b's input)  [11] out (o_b's)  [12] pre  [13] post  [14] comb */
+extern "C" int r4d_rad_ds41_o_window(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 15) return R4D_NO(RAD_E_INVAL);
+    for (int i = 0; i < 15; ++i)
+        if (!a->t[i].data) return R4D_NO(RAD_E_INVAL);
+    const RadTensor &o = a->t[0], &cs = a->t[1], &pos = a->t[2], &w0 = a->t[3], &w1 = a->t[4], &wb = a->t[5], &h = a->t[6];
+    const RadTensor &fn = a->t[7], &sc = a->t[8], &bs = a->t[9], &oa = a->t[10], &out = a->t[11], &pre = a->t[12], &post = a->t[13];
+    const RadTensor& comb = a->t[14];
+    const long long N = r4d_geti_or(a, "N", 0), N2 = r4d_geti_or(a, "N2", 0), K = r4d_geti_or(a, "K", 0), Nb = r4d_geti_or(a, "Nb", 0);
+    const long long nh = r4d_geti_or(a, "n_head", 0), hd = r4d_geti_or(a, "head_dim", 0), rot = r4d_geti_or(a, "rot", 0);
+    const long long off = r4d_geti_or(a, "off", -1), inv = r4d_geti_or(a, "inverse", -1), blk = r4d_geti_or(a, "block", 0);
+    const long long n = r4d_geti_or(a, "n", 0), hc = r4d_geti_or(a, "hc", 0), iters = r4d_geti_or(a, "iterations", 0);
+    if (o.rank != 2 || o.dtype != RAD_BF16 || o.shape[1] != 2 * K || nh * hd != 2 * K || N <= 0 || N2 <= 0 || K <= 0 || Nb <= 0)
+        return R4D_NO(RAD_E_SHAPE);
+    const long long M = o.shape[0];
+    const char* ty = r4d_gets(a, "type");
+    const char* mode = r4d_gets(a, "mode");
+    const char* fs = r4d_gets(a, "format");
+    const char* ss = r4d_gets(a, "scale");
+    const bool q8il = ty && !std::strcmp(ty, "q8_0_il16b");
+    const long long o_ld = psf_ld(&o, M, 2 * K), oa_ld = psf_ld(&oa, M, N + N2), out_ld = psf_ld(&out, M, Nb), h_ld = psf_ld(&h, M, hc * n);
+    const long long width = hc * n, mix = hc * (hc + 2), chunks = (width + psfe::kMixCols - 1) / psfe::kMixCols;
+    const int64_t need = (int64_t)M * chunks * (mix + 1) * (int64_t)sizeof(float);
+    /* the rope: rope_rt_body's rope_rt8 path (gptj lanes, blocks of 32, 16-byte rows; the pin / RADIANCE_DS41_ROPE8 on), fp8 / ue8m0 */
+    const bool rope_ok = mode && !std::strcmp(mode, "gptj") && (inv == 0 || inv == 1) && blk == 32 && fs && !std::strcmp(fs, "fp8_e4m3") &&
+                         ss && !std::strcmp(ss, "ue8m0") && rot >= 2 && !(rot & 1) && off >= 0 && !(off & 1) && off + rot <= hd &&
+                         !(hd & 1) && hd % 8 == 0 && (2 * K) % 8 == 0 && o_ld % 8 == 0 && o.stride[1] == 1 && ((uintptr_t)o.data & 15u) == 0 &&
+                         cs.dtype == RAD_F32 && cs.rank == 2 && cs.shape[1] == rot && pos.dtype == RAD_I32 && pos.rank == 1 &&
+                         pos.shape[0] == M && (M == 1 || pos.stride[0] == 1) && r4d_ds41_rope8_take() > 0;
+    /* the mix: hc 4, the stock two-launch form at this height, its scratch given; the window's heights 1..32 */
+    const bool mix_ok = hc == 4 && iters >= 1 && iters <= 256 && h.dtype == RAD_BF16 && h.rank == 2 && h.shape[1] == width &&
+                        h.stride[1] == 1 && fn.dtype == RAD_F32 && fn.rank == 2 && fn.shape[0] == mix && fn.shape[1] == width && fn.stride[1] == 1 &&
+                        sc.dtype == RAD_F32 && sc.rank == 1 && sc.shape[0] == 3 && bs.dtype == RAD_F32 && bs.rank == 1 && bs.shape[0] == mix &&
+                        pre.dtype == RAD_F32 && post.dtype == RAD_F32 && comb.dtype == RAD_F32 && pre.rank == 2 && post.rank == 2 &&
+                        comb.rank == 2 && h.shape[0] == M && pre.shape[0] == M && pre.shape[1] == hc && post.shape[0] == M &&
+                        post.shape[1] == hc && comb.shape[0] == M && comb.shape[1] == hc * hc && oa.rank == 2 && oa.shape[0] == M &&
+                        oa.shape[1] == N + N2 && oa.stride[1] == 1 && out.rank == 2 && out.shape[0] == M && out.shape[1] == Nb &&
+                        a->scratch && a->scratch_bytes >= need && M >= 1 && M <= 32 &&
+                        r4d_ds41_mix_form((long)M, 4, psf_al16(h.data, h_ld) ? 1 : 0) == 0;
+    bool win = q8il && rope_ok && mix_ok && w0.data != w1.data && psf_al16(o.data, o_ld) && psf_al16(oa.data, oa_ld) && N % 8 == 0 &&
+               K % 8 == 0 && w0.dtype == RAD_U8 && w1.dtype == RAD_U8 && wb.dtype == RAD_U8 && w0.rank == 2 && w1.rank == 2 && wb.rank == 2 &&
+               w0.shape[0] >= N && w1.shape[0] >= N2 && wb.shape[0] >= Nb && w0.shape[1] == K / 32 * 34 && w1.shape[1] == K / 32 * 34 &&
+               wb.shape[1] == (N + N2) / 32 * 34 && o_ld <= 0x7fffffff && h_ld <= 0x7fffffff;
+    PsfPlan pa{}, pb{};
+    if (win) {
+        const long long wl = K / 32 * 34, wbl = (N + N2) / 32 * 34;
+        const uint16_t* od = (const uint16_t*)o.data;
+        uint16_t* oad = (uint16_t*)oa.data;
+        const PsfG ga{ { od, od + K }, { o_ld, o_ld }, { w0.data, w1.data }, wl, { oad, oad + N }, { oa_ld, oa_ld }, { N, N2 }, 2, M, K };
+        const PsfG gb{ { oad, oad }, { oa_ld, oa_ld }, { wb.data, wb.data }, wbl, { out.data, out.data }, { out_ld, out_ld }, { Nb, Nb }, 1, M,
+                       N + N2 };
+        win = psf_plan(ga, &pa) == 0 && psf_plan(gb, &pb) == 0;
+    }
+    if (win) {
+        PsfOArgs q{};
+        win = psfo_g2_of(pa.L, &q.a) && psfo_g1_of(pb.L, &q.b);
+        /* rope_rt8 over o: gx8 x the rows (the library's grid; a row loops at any grid: the same bytes) */
+        PsfORope& r = q.r;
+        r.x = (uint16_t*)o.data; r.cs = (const float*)cs.data; r.pos = (const int32_t*)pos.data; r.xp = (int)o_ld; r.n = (int)(2 * K);
+        r.rows = (int)M; r.cp = (int)cs.stride[0]; r.cst = (int)cs.stride[1]; r.ps = 1; r.tab = (int)std::min<long long>(cs.shape[0], 0x7fffffff);
+        r.hd = (int)hd; r.half = (int)(rot / 2); r.off = (int)off; r.pairs = (int)(nh * (rot / 2)); r.gptj = 1; r.sign = inv ? -1.0f : 1.0f;
+        r.fmt = r4d_ds41q::kFp8; r.sc = r4d_ds41q::kUe8m0;
+        r.rgx = (int)((2 * K / 8 + 255) / 256);
+        r.rgy = (int)r4d_cliff_rows((uint32_t)std::min<long long>(M, 65535), (uint32_t)r.rgx, 8);
+        /* the split: mix_emit's partition at the height (R 1 TS kMixSteps at <= 8 rows, R 4 TS 4 at 9..24; MXS's LDS body R 8 above) */
+        const int sv = M <= 8 ? 0 : M <= 24 ? 1 : 2;
+        const int R = sv == 0 ? 1 : sv == 1 ? 4 : 8;
+        PsfOSplit& sp = q.s;
+        sp.h = (const uint16_t*)h.data; sp.fn = (const float*)fn.data; sp.part = (float*)a->scratch; sp.hp = (int)h_ld;
+        sp.fp = (int)fn.stride[0]; sp.width = (int)width; sp.chunks = (int)chunks; sp.sgy = (int)((M + R - 1) / R); sp.rows = (int)M;
+        if (sv == 2 && !psf_al16(h.data, h_ld)) win = false;   /* the LDS body's 16-byte row loads */
+        PsfOMix& mx = q.m;
+        mx.scale = (const float*)sc.data; mx.base = (const float*)bs.data; mx.pre = (float*)pre.data; mx.post = (float*)post.data;
+        mx.comb = (float*)comb.data; mx.sst = (int)sc.stride[0]; mx.bst = (int)bs.stride[0]; mx.prp = (int)pre.stride[0];
+        mx.prs = (int)pre.stride[1]; mx.pop = (int)post.stride[0]; mx.pos = (int)post.stride[1]; mx.cp = (int)comb.stride[0];
+        mx.cs = (int)comb.stride[1]; mx.iters = (int)iters; mx.eps = (float)r4d_getf(a, "eps", 0.0); mx.heps = (float)r4d_getf(a, "hc_eps", 0.0);
+        int dev = 0;
+        (void)hipGetDevice(&dev);
+        const PsfInst* in = (const PsfInst*)a->instance;
+        q.bar = in && in->dev == dev ? in->bar : psf_words(dev, true);
+        if (win && q.bar) {
+            const int rc = psfo_dispatch(s, pa, pb, sv, q);
+            if (rc != R4D_WK_DECLINE) {
+                if (rc == RAD_OK) g_psfo_win.fetch_add(1, std::memory_order_relaxed);
+                return rc;
+            }
+        }
+    }
+    g_psfo_chain.fetch_add(1, std::memory_order_relaxed);
+    if (q8il && M <= 32 && g_psfo_logged.fetch_add(1, std::memory_order_relaxed) < 8)
+        std::fprintf(stderr, "radiance: libr4d: lever PSF W1o: ds41_o_window at %lld rows runs its chain (rope8 %d, mix form %d, plans: o_a %s KP %d "
+                             "NM %d / o_b %s KP %d NM %d)\n", M, r4d_ds41_rope8_take(), r4d_ds41_mix_form((long)M, (int)hc, 1), pa.g2 ? "G2" : "G1",
+                     pa.kp, pa.nmt, pb.g2 ? "G2" : "G1", pb.kp, pb.nmt);
+    return psfo_chain(a, s, M);
+}

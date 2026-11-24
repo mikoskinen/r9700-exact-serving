@@ -23,6 +23,22 @@ int r4d_ds41_q_window_relayout(const RadParam* p, int n_p, int operand, const Ra
 int r4d_ds41_q_window_unrelayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
                                  const void* src, int64_t src_bytes, const RadTensor* planes, int n_planes);
 int r4d_fuse_ds41_q_window(const RadParam* p, int n_p, uint64_t present, int step, RadFuseStep* out);
+/* Lever PSF W1o (DRAFTER track round 170): ds41_o_window, the stage's attention O segment (rope_rows_roundtrip over o in place ->
+ * gemm_nt_ggml_pair over o's column halves into oa's -> gemm_nt_ggml oa -> out; mhc_mix h -> pre / post / comb beside them) as ONE
+ * launch. Its instance is ds41_q_window's (the barrier words); its scratch is mhc_mix's. */
+int  r4d_rad_ds41_o_window(const RadArgs*, RadStream);
+int  r4d_rad_ds41_o_window_init(const RadParam* p, int n_p, int rank, int world, void** out);
+void r4d_rad_ds41_o_window_fini(void* inst);
+int64_t r4d_rad_ds41_o_window_scratch(const RadArgs* a);
+int r4d_shape_ds41_o_window(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r4d_ds41_o_window_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                             const RadTensor* planes, int n_planes, RadLayout* out);
+int r4d_ds41_o_window_relayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                               const RadTensor* planes, int n_planes, void* dst, int64_t dst_bytes);
+int r4d_ds41_o_window_unrelayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                                 const void* src, int64_t src_bytes, const RadTensor* planes, int n_planes);
+long long r4d_ds41_psfo_windows(void);
+long long r4d_ds41_psfo_chains(void);
 /* Bench / check access: the window's form at a height (0 = the chain), its declines, and the barrier's bounded-wait reports. */
 long long r4d_ds41_psf_windows(void);
 long long r4d_ds41_psf_chains(void);
