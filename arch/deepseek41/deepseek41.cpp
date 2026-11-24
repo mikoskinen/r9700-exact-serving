@@ -6035,8 +6035,8 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
         /* lever PSF W1 (dspark_mhr + 8192): the q segment as one op, declared at the pair's point (its writes begin there in issue
          * order, so qr / kv_ / qrn / q's planned lives start no later than the chain's), beside the chain's ops; the same weights
          * (the window's layout hooks store each as gemm_nt_ggml does: one stored form); 0 where no library serves it */
-        if (L.qkv_pair && psf_env()) {
-            const char* ty = gq_type(m, L.wq_a, L.wkv);
+        if (psf_env()) {
+            const char* ty = L.qkv_pair ? gq_type(m, L.wq_a, L.wkv) : nullptr;
             const auto tb = m.wty.find(L.wq_b);
             if (ty && tb != m.wty.end() && !m.wsc.count(L.wq_b) && !std::strcmp(ty, tb->second)) {
                 std::vector<RadParam> qp = { RAD_RANGE("M", 1, Q), RAD_INT("N", c.q_lora), RAD_INT("N2", hd), RAD_INT("K", D),
@@ -6053,7 +6053,11 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
             if (g.rank == 0 && &L == &d.st.front())
                 fprintf(stderr, "radiance: deepseek41: lever PSF W1 (RADIANCE_DS41_DSPARK_PSF=1): the DSpark q segment's window %s "
                                 "(with the rope %s, without %s); fn4 dspark_mhr + 8192 issues it\n",
-                        L.q_win || L.q_win_nr ? "declared" : "NOT declared", L.q_win ? "yes" : "no", L.q_win_nr ? "yes" : "no");
+                        L.q_win || L.q_win_nr ? "declared"
+                        : !L.qkv_pair ? "NOT declared (no 1U-GQ pair here: RADIANCE_DS41_GQ / gemm_nt_ggml_pair unresolved; the chain runs)"
+                        : !ty ? "NOT declared (q_a / kv weights of different types; the chain runs)"
+                        : "NOT declared (q_b's type differs from the pair's or no kernel library here declares ds41_q_window; the chain runs)",
+                        L.q_win ? "yes" : "no", L.q_win_nr ? "yes" : "no");
         }
         L.q_an = rmsnorm(b, m, Q, L.q_norm, c.q_lora, d.qr, d.qrn);
         L.q_b = linear(b, m, Q, L.wq_b, HD, c.q_lora, d.qrn, d.q);
