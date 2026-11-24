@@ -283,6 +283,12 @@ public:
      * first entry whose copies differ (or that cannot be compared: off the card, no comparer installed). 1 = F72's rule
      * as written, 0 = off. Tests set it. */
     void set_unrest_mode(int mode) { unrest_ = mode < 0 ? 0 : mode > 3 ? 3 : mode; }
+    /* IDEAS track lever DER (HYPERFLARE-IDEAS row 10; ~/gpu/ds41/tp8/ideas/STATE.md item 3): the full store's victim order.
+     * 0 (RADIANCE_PC_RETAIN unset) = today: the least recently used snapshot, a tip like any other. 1 = CONVERSATION DEMAND
+     * first: the session whose newest use is oldest gives up its snapshots, the shallowest first and its tip last. 2 = ROLE
+     * first: the least recently used snapshot that is NOT its session's tip; a tip only when every remaining one is. */
+    void set_retain_order(int mode) { retain_order_ = mode < 0 || mode > 2 ? 0 : mode; }
+    int  retain_order() const { return retain_order_; }
     int  unrest_mode() const { return unrest_; }
     /* qfn-on-ds F81 lever UNR3 (Qwen loop round 55, QUEUE Q102; RADIANCE_PREFIX_UNREST=3): nothing is retired and nothing is
      * compared. Where the cache keeps another publisher's copy of an entry this request's own snapshots rest on, insert()
@@ -684,6 +690,8 @@ private:
     bool        has_linear_ = false;
     /* 0 off, 1 F72's rule, 2 F79's (compare the copies' bytes first), 3 UNR3 (keep the request's own copies as an overlay);
      * any other non-zero value is 1, as before */
+    int         retain_order_ = [] { const char* e = std::getenv("RADIANCE_PC_RETAIN");
+                                     const int v = e && *e ? std::atoi(e) : 0; return v < 0 || v > 2 ? 0 : v; }();
     int         unrest_ = [] { const char* e = std::getenv("RADIANCE_PREFIX_UNREST");
                                return !(e && *e && *e != '0') ? 0 : (e[0] == '2' && e[1] == 0) ? 2
                                     : (e[0] == '3' && e[1] == 0) ? 3 : 1; }();
