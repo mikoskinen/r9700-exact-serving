@@ -127,32 +127,33 @@ void rule() {
     set(0);
     bool today = true;
     for (int f : fams)
-        for (long long r : { 1LL, 16LL, 32LL, 33LL, 64LL, 128LL, 129LL })
+        for (long long r : { 1LL, 16LL, 32LL, 33LL, 64LL, 128LL, 160LL, 257LL })
             today = today && r4d_chain_rows_ok(r, f) == (r <= 32);
     for (long long r : { 1LL, 32LL, 33LL, 128LL }) today = today && !r4d_chain_gather_ok(r);
     check(today, "mask 0: every family chains at <= 32 rows only (today), the gather never");
     set(kChainFamHcWrite);
     check(r4d_chain_rows_ok(33, kChainFamHcWrite) && r4d_chain_rows_ok(128, kChainFamHcWrite) &&
-              !r4d_chain_rows_ok(129, kChainFamHcWrite) && !r4d_chain_rows_ok(33, kChainFamMoe) &&
+              r4d_chain_rows_ok(160, kChainFamHcWrite) && r4d_chain_rows_ok(256, kChainFamHcWrite) &&
+              !r4d_chain_rows_ok(257, kChainFamHcWrite) && !r4d_chain_rows_ok(33, kChainFamMoe) &&
               !r4d_chain_rows_ok(64, kChainFamAr) && r4d_chain_rows_ok(32, kChainFamMoe) && !r4d_chain_rows_ok(64, 0),
-          "mask 8: hc write lifted to 33..128 rows, the other families and family 0 keep the 32-row rule");
+          "mask 8: hc write lifted to 33..256 rows, the other families and family 0 keep the 32-row rule");
     set(kChainFamHcWrite | (1 << 6));
     check(!r4d_chain_rows_ok(33, kChainFamHcWrite) && !r4d_chain_rows_ok(64, kChainFamHcWrite) &&
               r4d_chain_rows_ok(65, kChainFamHcWrite) && r4d_chain_rows_ok(128, kChainFamHcWrite) &&
               r4d_chain_rows_ok(32, kChainFamHcWrite),
-          "mask 8 + band code 1: 33..64 rows plain, 65..128 chained, <= 32 as today");
+          "mask 8 + band code 1: 33..64 rows plain, 65..256 chained, <= 32 as today");
     set(kChainFamMoe | kChainFamQkn | (3 << 6));
-    check(!r4d_chain_rows_ok(127, kChainFamMoe) && r4d_chain_rows_ok(128, kChainFamMoe) &&
+    check(!r4d_chain_rows_ok(127, kChainFamMoe) && r4d_chain_rows_ok(128, kChainFamMoe) && r4d_chain_rows_ok(160, kChainFamMoe) &&
               r4d_chain_rows_ok(128, kChainFamQkn) && !r4d_chain_rows_ok(128, kChainFamHcWrite),
-          "mask 2|4 + band code 3: only 128 rows, only those families");
+          "mask 2|4 + band code 3: 128..256 rows only, only those families");
     set(kChainGather);
     check(r4d_chain_gather_ok(1) && r4d_chain_gather_ok(32) && r4d_chain_gather_ok(64) && r4d_chain_gather_ok(128) &&
-              !r4d_chain_gather_ok(129) && !r4d_chain_rows_ok(64, kChainFamMoe),
-          "mask 32: the gather's twin at <= 128 rows; no family lifted");
+              r4d_chain_gather_ok(256) && !r4d_chain_gather_ok(257) && !r4d_chain_rows_ok(64, kChainFamMoe),
+          "mask 32: the gather's twin at <= 256 rows; no family lifted");
     set(kChainGather | (2 << 6));
     check(r4d_chain_gather_ok(32) && !r4d_chain_gather_ok(33) && !r4d_chain_gather_ok(96) && r4d_chain_gather_ok(97) &&
-              r4d_chain_gather_ok(128),
-          "mask 32 + band code 2: the gather's twin at <= 32 and 97..128 rows");
+              r4d_chain_gather_ok(128) && r4d_chain_gather_ok(160),
+          "mask 32 + band code 2: the gather's twin at <= 32 and 97..256 rows");
     set(0);
 }
 
@@ -184,7 +185,7 @@ void gather() {
             std::vector<uint16_t> y4;
             std::string k4;
             run(d, 1, y4, k4);
-            check(plain(k4) && ndiff(y0, y4) == 0, "M 96, mask 32 + band code 2 (97..128): plain (negative control)", k4);
+            check(plain(k4) && ndiff(y0, y4) == 0, "M 96, mask 32 + band code 2 (97..256): plain (negative control)", k4);
         }
         if (M == 128) {   /* NEGATIVE CONTROL: one expert-output element changed -> the compare sees it */
             In e = d;
