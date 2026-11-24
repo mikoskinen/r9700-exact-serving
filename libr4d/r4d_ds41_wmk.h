@@ -51,5 +51,8 @@ int r4d_gg_wkpf_run_il(RadStream s, int ty, bool f32out, const uint16_t* x, long
  * RADIANCE_DS41_HSS / R4D_WK3_HSS = the mask at load. The same bytes (rule A). */
 int r4d_gg_wk3_hss_get();
 void r4d_gg_wk3_hss_set(int mask);
+/* lever CIF (DRAFTER round 196): q6_K's chain-init-free part order (RULE B), 0 / 1; fn4 ds41_wmk + 10000, or RADIANCE_DS41_CIF=1 at load */
+int r4d_gg_wk_cif_get();
+void r4d_gg_wk_cif_set(int on);
 
 #endif  /* R4D_DS41_WMK_H */

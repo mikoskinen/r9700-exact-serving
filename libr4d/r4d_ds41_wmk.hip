@@ -176,8 +176,9 @@ template <int T, int KP, bool WL, typename OT, int PRO = 0, int DP = 1, int AB =
 __global__ __launch_bounds__(256) void gg_wk_kernel(GgWkArgs A) { R4D_IKA_ENTRY();
     const Wk3Tl wtl;
     /* lever Q8IL (round 44): AB 256 on q8_0 = its tile-interleaved form (Wq8Il) */
-    using W = std::conditional_t<(AB & 256) != 0, std::conditional_t<T == GG_Q8_0, Wq8Il, std::conditional_t<T == GG_Q5_K, Wq5Il, Wq6Il2>>,
-                                 std::conditional_t<(AB & 128) != 0, Wq6Il, Wq<T>>>;   /* Q5IL (round 45): q5_K's */
+    using W0 = std::conditional_t<(AB & 256) != 0, std::conditional_t<T == GG_Q8_0, Wq8Il, std::conditional_t<T == GG_Q5_K, Wq5Il, Wq6Il2>>,
+                                  std::conditional_t<(AB & 128) != 0, Wq6Il, Wq<T>>>;   /* Q5IL (round 45): q5_K's */
+    using W = std::conditional_t<(AB & 512) != 0 && T == GG_Q6_K, Wq6Cif<W0>, W0>;   /* lever CIF (round 196): q6_K without the chain init */
     constexpr long long ILB = T == GG_Q8_0 ? kIl8 : T == GG_Q5_K ? kIl5 : kIl6;   /* bytes a tile-slab (IL-B) */
     using Pf = typename W::Pf;
     static_assert(W::TB == 0, "gg_wk_kernel: the table types are not built");
@@ -740,8 +741,9 @@ __device__ __forceinline__ void gg_hss_store(int hf, int tid, const r4d_u32x4* x
 template <int T, int KP, int NM, int NT, typename OT, int PRO = 0, int DP = 1, int AB = 0>   /* DP: as gg_wk_kernel's */
 __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) { R4D_IKA_ENTRY();
     const Wk3Tl wtl;
-    using W = std::conditional_t<(AB & 256) != 0, std::conditional_t<T == GG_Q8_0, Wq8Il, std::conditional_t<T == GG_Q5_K, Wq5Il, Wq6Il2>>,
-                                 std::conditional_t<(AB & 128) != 0, Wq6Il, Wq<T>>>;   /* round 42 bench: the tile-interleaved q6_K copies; Q8IL (round 44): q8_0's; Q5IL (round 45): q5_K's */
+    using W0 = std::conditional_t<(AB & 256) != 0, std::conditional_t<T == GG_Q8_0, Wq8Il, std::conditional_t<T == GG_Q5_K, Wq5Il, Wq6Il2>>,
+                                  std::conditional_t<(AB & 128) != 0, Wq6Il, Wq<T>>>;   /* round 42 bench: the tile-interleaved q6_K copies; Q8IL (round 44): q8_0's; Q5IL (round 45): q5_K's */
+    using W = std::conditional_t<(AB & 512) != 0 && T == GG_Q6_K, Wq6Cif<W0>, W0>;   /* lever CIF (round 196): q6_K without the chain init */
     constexpr long long ILB = T == GG_Q8_0 ? kIl8 : T == GG_Q5_K ? kIl5 : kIl6;
     using Pf = typename W::Pf;
     static_assert(W::TB == 0 && !W::PIPE || W::TB == 0, "gg_wk3_kernel: the table types are not built");
@@ -1233,10 +1235,12 @@ constexpr unsigned gg_wk_lds(int kp, int P, bool wl = false) {
     return (unsigned)(2 * 16 * kp * kWmXP * 2 + (Wq<T>::XG > 0 ? 2 * (kWmS / Wq<T>::XG) * 16 * kp * 4 : 0) +
                       (kp > 1 ? (P - P / kp) * (8 / kp) * 32 * 64 : 0));
 }
-template <int T>
+template <int T, int CI = 0>
 /* il (lever Q6IL, round 44): the weight is the stored tile-interleaved q6_K (type q6_K_il16b): only the IL-B instances (template AB
- * 384: Wq6Il2 + the tile pointers), never the native-row kernels; a geometry without one declines (the caller's IL fallback runs). */
+ * 384: Wq6Il2 + the tile pointers), never the native-row kernels; a geometry without one declines (the caller's IL fallback runs).
+ * CI (lever CIF, round 196): 512 = q6_K's chain-init-free instances (AB bit 512) of every served geometry, no bench ablation; 0 = today. */
 int gg_launch_wk_t(RadStream s, int code, int kp, bool f32out, int pro, const GgWkArgs& A, dim3 grid, int abo = -1, bool il = false) {
+    static_assert(CI == 0 || (CI == 512 && T == GG_Q6_K), "gg_launch_wk_t: CIF is q6_K's");
     /* (Q6IL / Q8IL / Q5IL: every type with a tile-interleaved form) */
     const bool wl = (code & 262144) != 0;
     const bool dp2 = (code & 8388608) != 0 && !wl;   /* bit 23: DP 2 (two slabs of raw words in flight; block staging only) */
@@ -1315,9 +1319,9 @@ int gg_launch_wk_t(RadStream s, int code, int kp, bool f32out, int pro, const Gg
         if (f32out) return R4D_WK_DECLINE;
         if constexpr (T == GG_Q6_K) {   /* round 43 bench: the folds on IL-B (R4D_WK3_AB 384) */
             static const int abf = [] { const char* e = std::getenv("R4D_WK3_AB"); return e ? std::atoi(e) : 0; }();
-            if (il || (abo >= 0 ? abo : abf) == 384) {
+            if (il || (!CI && (abo >= 0 ? abo : abf) == 384)) {
 #define GG_WK_FIL(KPV, WLV, PV, DPV)                                                                                \
-                if (kp == KPV && wl == WLV && pro == PV && dp2 == (DPV == 2)) return R4D_EMIT(s, (gg_wk_kernel<T, KPV, WLV, uint16_t, PV, DPV, 384>), grid, dim3(256), lds, A);
+                if (kp == KPV && wl == WLV && pro == PV && dp2 == (DPV == 2)) return R4D_EMIT(s, (gg_wk_kernel<T, KPV, WLV, uint16_t, PV, DPV, 384 | CI>), grid, dim3(256), lds, A);
                 GG_WK_FIL(1, false, 1, 1) GG_WK_FIL(2, false, 1, 1) GG_WK_FIL(1, true, 1, 1) GG_WK_FIL(2, true, 1, 1)
                 GG_WK_FIL(1, false, 2, 1) GG_WK_FIL(2, false, 2, 1) GG_WK_FIL(4, false, 2, 1) GG_WK_FIL(1, true, 2, 1) GG_WK_FIL(2, true, 2, 1)
                 GG_WK_FIL(4, true, 2, 1) GG_WK_FIL(1, false, 1, 2) GG_WK_FIL(2, false, 1, 2) GG_WK_FIL(1, false, 2, 2) GG_WK_FIL(2, false, 2, 2)
@@ -1327,9 +1331,9 @@ int gg_launch_wk_t(RadStream s, int code, int kp, bool f32out, int pro, const Gg
             }
         }
 #define GG_WK_F(KPV, WLV, PV)                                                                                     \
-        if (kp == KPV && wl == WLV && pro == PV) return R4D_EMIT(s, (gg_wk_kernel<T, KPV, WLV, uint16_t, PV>), grid, dim3(256), lds, A);
+        if (kp == KPV && wl == WLV && pro == PV) return R4D_EMIT(s, (gg_wk_kernel<T, KPV, WLV, uint16_t, PV, 1, CI>), grid, dim3(256), lds, A);
 #define GG_WK_F2(KPV, PV)                                                                                         \
-        if (kp == KPV && pro == PV) return R4D_EMIT(s, (gg_wk_kernel<T, KPV, false, uint16_t, PV, 2>), grid, dim3(256), lds, A);
+        if (kp == KPV && pro == PV) return R4D_EMIT(s, (gg_wk_kernel<T, KPV, false, uint16_t, PV, 2, CI>), grid, dim3(256), lds, A);
         if (dp2) {
             if constexpr (T != GG_Q8_0) { GG_WK_F2(1, 1) GG_WK_F2(2, 1) }
             if constexpr (T != GG_Q5_K) { GG_WK_F2(1, 2) GG_WK_F2(2, 2) GG_WK_F2(4, 2) }
@@ -1344,7 +1348,7 @@ int gg_launch_wk_t(RadStream s, int code, int kp, bool f32out, int pro, const Gg
     /* DRAFTER round 43 bench (env R4D_WK3_AB 128 IL-A / 384 IL-B, q6_K, no fold): G1 on the tile-interleaved copy (r4d_gg_wk_run swaps
      * the weight pointers); the forms the decode band serves: WL KP 1 / 2 / 4 / 8 (f32 + bf16), block staging KP 1 / 2 / 4 DP 1 bf16 + DP 2 */
     static const int ab0 = [] { const char* e = std::getenv("R4D_WK3_AB"); return e ? std::atoi(e) : 0; }();
-    const int ab = abo >= 0 ? abo : ab0;   /* round 43: the IL byte check's stock launch passes 0 */
+    const int ab = CI ? 0 : abo >= 0 ? abo : ab0;   /* round 43: the IL byte check's stock launch passes 0; CIF: no bench ablation */
     if constexpr (T == GG_Q6_K) {
         if ((il || ab == 128 || ab == 384) && !pro) {
 #define GG_WK_IL(ABV)                                                                                                            \
@@ -1376,12 +1380,12 @@ int gg_launch_wk_t(RadStream s, int code, int kp, bool f32out, int pro, const Gg
             if (kp == 2) return R4D_EMIT(s, (gg_wk_kernel<T, 2, false, uint16_t, 0, 1, ABV>), grid, dim3(256), lds, A);          \
             if (kp == 4) return R4D_EMIT(s, (gg_wk_kernel<T, 4, false, uint16_t, 0, 1, ABV>), grid, dim3(256), lds, A);          \
             return R4D_WK_DECLINE;
-            if (ab == 128 && !il) { GG_WK_IL(128) }
-            GG_WK_IL(384)
+            if constexpr (CI == 0) { if (ab == 128 && !il) { GG_WK_IL(128) } }
+            GG_WK_IL(384 | CI)
 #undef GG_WK_IL
         }
     }
-    if ((ab == 1 || ab == 3 || ab == 6) && !wl && !f32out) {
+    if constexpr (CI == 0) if ((ab == 1 || ab == 3 || ab == 6) && !wl && !f32out) {   /* bench ablations: not in the CIF set */
 #define GG_WK_AB(KPV, DPV)                                                                                          \
         if (kp == KPV && dp2 == (DPV == 2)) {                                                                       \
             if (ab == 1) return R4D_EMIT(s, (gg_wk_kernel<T, KPV, false, uint16_t, 0, DPV, 1>), grid, dim3(256), lds, A); \
@@ -1395,8 +1399,8 @@ int gg_launch_wk_t(RadStream s, int code, int kp, bool f32out, int pro, const Gg
     if (dp2) {
 #define GG_WK_X2(KPV)                                                                                         \
         if (kp == KPV) {                                                                                      \
-            if (f32out) return R4D_EMIT(s, (gg_wk_kernel<T, KPV, false, float, 0, 2>), grid, dim3(256), lds, A); \
-            return R4D_EMIT(s, (gg_wk_kernel<T, KPV, false, uint16_t, 0, 2>), grid, dim3(256), lds, A);          \
+            if (f32out) return R4D_EMIT(s, (gg_wk_kernel<T, KPV, false, float, 0, 2, CI>), grid, dim3(256), lds, A); \
+            return R4D_EMIT(s, (gg_wk_kernel<T, KPV, false, uint16_t, 0, 2, CI>), grid, dim3(256), lds, A);          \
         }
         GG_WK_X2(1) GG_WK_X2(2) GG_WK_X2(4)
 #undef GG_WK_X2
@@ -1404,8 +1408,8 @@ int gg_launch_wk_t(RadStream s, int code, int kp, bool f32out, int pro, const Gg
     }
 #define GG_WK_X(KPV, WLV)                                                                              \
     if (kp == KPV && wl == WLV) {                                                                      \
-        if (f32out) return R4D_EMIT(s, (gg_wk_kernel<T, KPV, WLV, float>), grid, dim3(256), lds, A);   \
-        return R4D_EMIT(s, (gg_wk_kernel<T, KPV, WLV, uint16_t>), grid, dim3(256), lds, A);            \
+        if (f32out) return R4D_EMIT(s, (gg_wk_kernel<T, KPV, WLV, float, 0, 1, CI>), grid, dim3(256), lds, A);   \
+        return R4D_EMIT(s, (gg_wk_kernel<T, KPV, WLV, uint16_t, 0, 1, CI>), grid, dim3(256), lds, A);            \
     }
     GG_WK_X(1, false)
     GG_WK_X(2, false)
@@ -1447,22 +1451,47 @@ int r4d_gg_wk3_hss_get() {
     return v;
 }
 void r4d_gg_wk3_hss_set(int mask) { g_wk3_hss.store(mask >= 0 && mask <= 15 ? mask : 0, std::memory_order_relaxed); }
+/* Lever CIF (DRAFTER track 25.11.2026 round 196; COORD 22:43: built as a switch, OFF by default): every q6_K part-order launch --
+ * G1 / G2 (gg_wk_kernel / gg_wk3_kernel, folds PRO 1 / 2, DP 2, the HSS staging, the f32 head) and the prefill rows (gg_pf_kernel's
+ * form 326 / the IL form) on native or tile-interleaved weights -- in the chain-init-free decode Wq6Cif (template AB bit 512, FI bit
+ * 32): the WMMA sees q6 - 32, every chain starts at +0.0f, no staged group sums. RULE B (a reference change: each 16-value group's
+ * f32 WMMA sum rounds another way); one part order at every row count under the switch (a row's bytes do not depend on M, the
+ * launch code, its tile or the weight layout). Set by fn4 ds41_wmk + 10000 (e.g. 10119 = mode 19 + HSS class 1 + CIF; reads back
+ * as given), or at load by RADIANCE_DS41_CIF=1 while no switch value has been set. Bench: R4D_CIF_PIN=0 / 1 overrides both. Unset /
+ * 0: today's instances and bytes. */
+std::atomic<int> g_wk_cif{-1};
+int r4d_gg_wk_cif_get() {
+    static const int pin = [] { const char* e = std::getenv("R4D_CIF_PIN"); return e && (e[0] == '0' || e[0] == '1') && !e[1] ? e[0] - '0' : -1; }();
+    if (pin >= 0) return pin;
+    int v = g_wk_cif.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("RADIANCE_DS41_CIF");
+        int unread = -1;
+        const int want = e && e[0] == '1' && !e[1] ? 1 : 0;
+        if (g_wk_cif.compare_exchange_strong(unread, want) && want)
+            std::fprintf(stderr, "radiance: libr4d: lever CIF (q6_K without the chain init, RULE B) on from load\n");
+        v = g_wk_cif.load(std::memory_order_relaxed);
+    }
+    return v;
+}
+void r4d_gg_wk_cif_set(int on) { g_wk_cif.store(on == 1 ? 1 : 0, std::memory_order_relaxed); }
 
 /* G2's launch (code bit 21, M 17..48, no fold): NM = ceil(M / 16) row tiles in one block row, KP = P / 2 (a run owns <= 2 parts),
  * NT = 2 column tiles a wave at NM 2 where the partials fit 64 KiB (they reuse the staging), else 1 (NM 3; bit 22: always 1). */
-template <int T>
+template <int T, int CI = 0>   /* CI 512 (lever CIF, round 196): q6_K's chain-init-free instances (AB bit 512), no bench ablation */
 static int gg_launch_wk3_t(RadStream s, int kp, int nmt, int nt, bool f32out, int pro, bool dp2, const GgWkArgs& A, dim3 grid,
                            unsigned lds, int abo = -1, bool il = false, bool hs = false) {   /* abo 0 (round 42 bench): the stock kernel whatever R4D_WK3_AB says */
+    static_assert(CI == 0 || (CI == 512 && T == GG_Q6_K), "gg_launch_wk3_t: CIF is q6_K's");
     /* lever HSS (round 195): the half-slab instances of the IL-B forms (hs: il, no fold, the switch on) */
     if (hs && il && !pro) {
 #define GG_WK3_HSI(KPV, NMV, NTV, DPV)                                                                                   \
         if (kp == KPV && nmt == NMV && nt == NTV && (DPV == 2) == dp2 && !f32out)                                         \
-            return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, 0, DPV, 1408>), grid, dim3(256), lds, A);
+            return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, 0, DPV, 1408 | CI>), grid, dim3(256), lds, A);
         GG_WK3_HSI(4, 3, 1, 1) GG_WK3_HSI(4, 2, 1, 1) GG_WK3_HSI(1, 3, 1, 1) GG_WK3_HSI(1, 2, 1, 1) GG_WK3_HSI(1, 2, 1, 2)
 #undef GG_WK3_HSI
         if constexpr (T == GG_Q6_K) {
-            if (f32out && kp == 1 && nmt == 3 && nt == 2 && !dp2) return R4D_EMIT(s, (gg_wk3_kernel<T, 1, 3, 2, float, 0, 1, 1408>), grid, dim3(256), lds, A);
-            if (f32out && kp == 1 && nmt == 2 && nt == 1 && !dp2) return R4D_EMIT(s, (gg_wk3_kernel<T, 1, 2, 1, float, 0, 1, 1408>), grid, dim3(256), lds, A);
+            if (f32out && kp == 1 && nmt == 3 && nt == 2 && !dp2) return R4D_EMIT(s, (gg_wk3_kernel<T, 1, 3, 2, float, 0, 1, 1408 | CI>), grid, dim3(256), lds, A);
+            if (f32out && kp == 1 && nmt == 2 && nt == 1 && !dp2) return R4D_EMIT(s, (gg_wk3_kernel<T, 1, 2, 1, float, 0, 1, 1408 | CI>), grid, dim3(256), lds, A);
         }
     }
     /* levers Q6IL / Q8IL / Q5IL: as gg_launch_wk_t's il */
@@ -1517,9 +1546,10 @@ static int gg_launch_wk3_t(RadStream s, int kp, int nmt, int nt, bool f32out, in
 
     /* DRAFTER round 30 bench ablation (env R4D_WK3_AB = 1..7, read once; outputs not the part order): the drafter's q8_0 G2 combos
      * (DP 1, bf16) and the head's q6_K (KP 1, f32; DP 2 at NM 2 NT 2, DP 1 at NM 3 NT 1) */
-    static const int ab = [] { const char* e = std::getenv("R4D_WK3_AB"); const int v = e ? std::atoi(e) : 0;
-                               if (v) std::fprintf(stderr, "libr4d: gg_wk3 ABLATION %d (bench only)\n", v); return v; }();
-    if (abo >= 0 || il ? false : (ab > 0 && ab < 512 && !pro)) {
+    static const int ab0 = [] { const char* e = std::getenv("R4D_WK3_AB"); const int v = e ? std::atoi(e) : 0;
+                                if (v) std::fprintf(stderr, "libr4d: gg_wk3 ABLATION %d (bench only)\n", v); return v; }();
+    const int ab = CI ? 0 : ab0;   /* lever CIF: no bench ablation */
+    if constexpr (CI == 0) if (abo >= 0 || il ? false : (ab > 0 && ab < 512 && !pro)) {
 #define GG_WK3_AB(KPV, NMV, NTV, OTV, DPV)                                                                                \
         if (kp == KPV && nmt == NMV && nt == NTV && (DPV == 2) == dp2 && f32out == std::is_same<OTV, float>::value) {     \
             switch (ab) {                                                                                                  \
@@ -1568,10 +1598,10 @@ static int gg_launch_wk3_t(RadStream s, int kp, int nmt, int nt, bool f32out, in
 #define GG_WK3_IL(KPV, NMV, NTV, DPV)                                                                                     \
             if (kp == KPV && nmt == NMV && nt == NTV && (DPV == 2) == dp2) {                                              \
                 if (f32out) {                                                                                             \
-                    if constexpr (KPV == 1) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, float, 0, DPV, 384>), grid, dim3(256), lds, A); \
+                    if constexpr (KPV == 1) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, float, 0, DPV, 384 | CI>), grid, dim3(256), lds, A); \
                     return R4D_WK_DECLINE;                                                                                \
                 }                                                                                                         \
-                return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, 0, DPV, 384>), grid, dim3(256), lds, A);    \
+                return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, 0, DPV, 384 | CI>), grid, dim3(256), lds, A);    \
             }
             GG_WK3_IL(1, 2, 2, 2) GG_WK3_IL(1, 3, 1, 2) GG_WK3_IL(1, 2, 1, 2)
             GG_WK3_IL(2, 2, 2, 2) GG_WK3_IL(2, 3, 1, 2) GG_WK3_IL(2, 2, 1, 2)
@@ -1587,10 +1617,10 @@ static int gg_launch_wk3_t(RadStream s, int kp, int nmt, int nt, bool f32out, in
 #define GG_WK3_X2(KPV, NMV, NTV)                                                                                         \
         if (kp == KPV && nmt == NMV && nt == NTV) {                                                                       \
             if (f32out) {                                                                                                 \
-                if constexpr (KPV == 4 || (KPV == 1 && T == GG_Q6_K)) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, float, 0, 2>), grid, dim3(256), lds, A); \
+                if constexpr (KPV == 4 || (KPV == 1 && T == GG_Q6_K)) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, float, 0, 2, CI>), grid, dim3(256), lds, A); \
                 return R4D_WK_DECLINE;                                                                                    \
             }                                                                                                             \
-            return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, 0, 2>), grid, dim3(256), lds, A);               \
+            return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, 0, 2, CI>), grid, dim3(256), lds, A);               \
         }
         GG_WK3_X2(1, 2, 2) GG_WK3_X2(1, 3, 1) GG_WK3_X2(1, 2, 1)
         GG_WK3_X2(2, 2, 2) GG_WK3_X2(2, 3, 1) GG_WK3_X2(2, 2, 1)
@@ -1603,7 +1633,7 @@ static int gg_launch_wk3_t(RadStream s, int kp, int nmt, int nt, bool f32out, in
         if constexpr (T == GG_Q6_K) {   /* round 43 bench: the folds on IL-B (R4D_WK3_AB 384) */
             if (il || (abo < 0 && ab == 384)) {
 #define GG_WK3_FIL(KPV, NMV, NTV, PV)                                                                                   \
-                if (kp == KPV && nmt == NMV && nt == NTV && pro == PV) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, PV, 1, 384>), grid, dim3(256), lds, A);   /* DP 1 whatever bit 23 says: the stock fold path's rule */
+                if (kp == KPV && nmt == NMV && nt == NTV && pro == PV) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, PV, 1, 384 | CI>), grid, dim3(256), lds, A);   /* DP 1 whatever bit 23 says: the stock fold path's rule */
                 GG_WK3_FIL(1, 2, 2, 1) GG_WK3_FIL(1, 3, 1, 1) GG_WK3_FIL(1, 2, 1, 1)
                 GG_WK3_FIL(1, 2, 2, 2) GG_WK3_FIL(1, 3, 1, 2) GG_WK3_FIL(1, 2, 1, 2)
                 GG_WK3_FIL(2, 2, 2, 2) GG_WK3_FIL(2, 3, 1, 2) GG_WK3_FIL(2, 2, 1, 2)
@@ -1612,7 +1642,7 @@ static int gg_launch_wk3_t(RadStream s, int kp, int nmt, int nt, bool f32out, in
             }
         }
 #define GG_WK3_F(KPV, NMV, NTV, PV)                                                                                     \
-        if (kp == KPV && nmt == NMV && nt == NTV && pro == PV) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, PV>), grid, dim3(256), lds, A);
+        if (kp == KPV && nmt == NMV && nt == NTV && pro == PV) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, PV, 1, CI>), grid, dim3(256), lds, A);
         if constexpr (T != GG_Q8_0) { GG_WK3_F(1, 2, 2, 1) GG_WK3_F(1, 3, 1, 1) GG_WK3_F(1, 2, 1, 1) }
         if constexpr (T != GG_Q5_K) {
             GG_WK3_F(1, 2, 2, 2) GG_WK3_F(1, 3, 1, 2) GG_WK3_F(1, 2, 1, 2)
@@ -1624,10 +1654,10 @@ static int gg_launch_wk3_t(RadStream s, int kp, int nmt, int nt, bool f32out, in
 #define GG_WK3_X(KPV, NMV, NTV)                                                                                       \
     if (kp == KPV && nmt == NMV && nt == NTV) {                                                                         \
         if (f32out) {   /* DRAFTER round 6 (bench): the head at KP 1 too (bit 24), q6_K only */                       \
-            if constexpr (KPV == 4 || (KPV == 1 && T == GG_Q6_K)) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, float>), grid, dim3(256), lds, A); \
+            if constexpr (KPV == 4 || (KPV == 1 && T == GG_Q6_K)) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, float, 0, 1, CI>), grid, dim3(256), lds, A); \
             return R4D_WK_DECLINE;                                                                                      \
         }                                                                                                               \
-        return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t>), grid, dim3(256), lds, A);                       \
+        return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, 0, 1, CI>), grid, dim3(256), lds, A);                       \
     }
     GG_WK3_X(1, 2, 2) GG_WK3_X(1, 3, 2) GG_WK3_X(1, 2, 1) GG_WK3_X(1, 3, 1)
     GG_WK3_X(1, 4, 1)   /* tp8 loop D22 (bit 25, 49..64 rows): four row tiles at KP 1 (the head's WHG form under ds41_wmk 5) */
@@ -1751,7 +1781,8 @@ static int gg_wk3_run(RadStream s, int code, int ty, bool f32out, int nm, const 
     const bool hs = hsm > 0 && (hsm & hcl) != 0;
     switch (ty) {
     case GG_Q8_0: rc = gg_launch_wk3_t<GG_Q8_0>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0, hs); break;
-    case GG_Q6_K: rc = gg_launch_wk3_t<GG_Q6_K>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0, hs); break;
+    case GG_Q6_K: rc = r4d_gg_wk_cif_get() > 0 ? gg_launch_wk3_t<GG_Q6_K, 512>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0, hs)   /* lever CIF */
+                                               : gg_launch_wk3_t<GG_Q6_K>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0, hs); break;
     default: rc = gg_launch_wk3_t<GG_Q5_K>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0, hs); break;
     }
     static const int ilchk = [] { const char* e = std::getenv("R4D_WK3_ILCHK"); return e && e[0] == '1' ? 1 : 0; }();
@@ -1869,7 +1900,8 @@ static int gg_wk_run(RadStream s, int code, int ty, bool f32out, int nm, const u
     int rc;
     switch (ty) {
     case GG_Q8_0: rc = gg_launch_wk_t<GG_Q8_0>(s, code, kp, f32out, pro, A, grid, -1, il != 0); break;
-    case GG_Q6_K: rc = gg_launch_wk_t<GG_Q6_K>(s, code, kp, f32out, pro, A, grid, -1, il != 0); break;
+    case GG_Q6_K: rc = r4d_gg_wk_cif_get() > 0 ? gg_launch_wk_t<GG_Q6_K, 512>(s, code, kp, f32out, pro, A, grid, -1, il != 0)   /* lever CIF */
+                                               : gg_launch_wk_t<GG_Q6_K>(s, code, kp, f32out, pro, A, grid, -1, il != 0); break;
     default: rc = gg_launch_wk_t<GG_Q5_K>(s, code, kp, f32out, pro, A, grid, -1, il != 0); break;
     }
     static const int ilchk1 = [] { const char* e = std::getenv("R4D_WK3_ILCHK"); return e && e[0] == '1' ? 1 : 0; }();
@@ -2445,6 +2477,15 @@ int r4d_gg_wkpf_run(RadStream s, int ty, bool f32out, const uint16_t* x, long lo
      * 62.9 -> 44.4 / 44.8 / 44.8) at a drafting lane's 10-32 sequences x 5 rows run one column tile a wave in 16 waves; the same bytes (every
      * W form computes the part order). Not under a bench pin. */
     if (!g_wkpf_follow && g_wkpf_default < 0 && ty == GG_Q8_0 && K >= 4096 && N <= 2048 && M >= 49 && M <= 160) form = pf_code(2, 1, 16, 0, 0);
+    if (ty == GG_Q6_K && r4d_gg_wk_cif_get() > 0) {   /* lever CIF (round 196): the q6_K table's form 326 (MT 3 NT 2 WN 8, folds interleaved) in
+                                                     * the chain-init-free decode, whatever the bench pins say (one form: the decode band's bytes) */
+        g_wkpf_last.store(pf_code(3, 2, 8, 1, 0) + 32000, std::memory_order_relaxed);
+        const dim3 grid((unsigned)((A.M + 47) / 48), (unsigned)((A.N + 255) / 256));   /* wkpf_launch_f's at MT 3 NT 2 WN 8 (no TS pin) */
+        if (grid.y > 65535u) return R4D_WK_DECLINE;
+        const unsigned lds = pf_lds<GG_Q6_K>(3);
+        if (f32out) return R4D_EMIT(s, (gg_pf_kernel<GG_Q6_K, 3, 2, 8, float, 0, 33>), grid, dim3(256), lds, A);
+        return R4D_EMIT(s, (gg_pf_kernel<GG_Q6_K, 3, 2, 8, uint16_t, 0, 33>), grid, dim3(256), lds, A);
+    }
     g_wkpf_last.store(form, std::memory_order_relaxed);
     switch (ty) {
     case GG_Q8_0: return wkpf_launch_t<GG_Q8_0>(s, form, f32out, A);
@@ -2479,10 +2520,15 @@ int r4d_gg_wkpf_run_il(RadStream s, int ty, bool f32out, const uint16_t* x, long
         if (form == 9411) return wq_launch_f<GG_Q5_K, 4, 1, 8, 16>(s, false, A);
         return wkpf_launch_f<GG_Q5_K, 3, 2, 8, 17>(s, false, A);
     }
-    g_wkpf_last.store(pf_code(3, 2, 8, 1, 0) + 16000, std::memory_order_relaxed);
+    const bool cif = r4d_gg_wk_cif_get() > 0;   /* lever CIF (round 196): FI 49 = 17 + 32, the chain-init-free decode */
+    g_wkpf_last.store(pf_code(3, 2, 8, 1, 0) + (cif ? 48000 : 16000), std::memory_order_relaxed);
     const dim3 grid((unsigned)((A.M + 47) / 48), (unsigned)((A.N + 255) / 256));
     if (grid.y > 65535u) return R4D_WK_DECLINE;
     const unsigned lds = pf_lds<GG_Q6_K>(3);
+    if (cif) {
+        if (f32out) return R4D_EMIT(s, (gg_pf_kernel<GG_Q6_K, 3, 2, 8, float, 0, 49>), grid, dim3(256), lds, A);
+        return R4D_EMIT(s, (gg_pf_kernel<GG_Q6_K, 3, 2, 8, uint16_t, 0, 49>), grid, dim3(256), lds, A);
+    }
     if (f32out) return R4D_EMIT(s, (gg_pf_kernel<GG_Q6_K, 3, 2, 8, float, 0, 17>), grid, dim3(256), lds, A);
     return R4D_EMIT(s, (gg_pf_kernel<GG_Q6_K, 3, 2, 8, uint16_t, 0, 17>), grid, dim3(256), lds, A);
 }

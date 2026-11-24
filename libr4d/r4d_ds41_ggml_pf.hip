@@ -69,7 +69,10 @@ namespace {
 template <int T, int MT, int NT, int WN, typename OT, int ABL, int FI>
 __global__ __launch_bounds__(WN * 32) void gg_pf_kernel(GgTiledArgs A) { R4D_IKA_ENTRY();
     constexpr bool IL = (FI & 16) != 0;
-    using W = std::conditional_t<IL, std::conditional_t<T == GG_Q8_0, Wq8Il, std::conditional_t<T == GG_Q5_K, Wq5Il, Wq6Il2>>, Wq<T>>;   /* Q8IL (round 44): q8_0's; Q5IL (round 45): q5_K's */
+    using W0 = std::conditional_t<IL, std::conditional_t<T == GG_Q8_0, Wq8Il, std::conditional_t<T == GG_Q5_K, Wq5Il, Wq6Il2>>, Wq<T>>;   /* Q8IL (round 44): q8_0's; Q5IL (round 45): q5_K's */
+    /* FI bit 5 (32, lever CIF, DRAFTER track 25.11.2026 round 196): q6_K without the chain init (Wq6Cif, RULE B) -- the decode band's
+     * CIF instances' bytes (one part order at every row count under the switch) */
+    using W = std::conditional_t<(FI & 32) != 0 && T == GG_Q6_K, Wq6Cif<W0>, W0>;
     constexpr long long ILB = T == GG_Q8_0 ? kIl8 : T == GG_Q5_K ? kIl5 : kIl6;
     using Pf = typename W::Pf;
     constexpr int NTH = WN * 32;
