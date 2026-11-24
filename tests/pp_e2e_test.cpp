@@ -15890,3 +15890,130 @@ TEST(d102_unr3_on_the_pair_keeps_one_process_tokens_over_a_shared_head) {
         }
     }
 }
+
+/* tp8 loop P89 (PREFILL round 88): lever LBW (fn4 pp_long_bg + 64, built in P79b) BENEATH THE DS AgentX SET -- the card arm a1 + LBW
+ * (pp_long_bg 1026 + 64 = 1090) next to START 1's a1 needs LBW's span pieces to keep one process's tokens beside LSO (pieces in leader
+ * segments, pieces only, two rings), LBA (+ 128), SRB (sched_bi_srpt 20000 under BI 3), RBG 1, SNH 1, WSL 770, the room gate 13, FWS and
+ * pc_keep 17 + the miss accounting -- none of which existed beside LBW when P79b was tested. P79b's span bed (the NGRAM world, CONV ids
+ * window = state, --max-num-batched-tokens 2112, --prefill-span 2, --checkpoint-interval 1024: a no-span piece <= 1,024 rows, a span piece
+ * 2,048 = DeepSeek's grid halved; --prefill-interleave 8) and load (two decoders, then four cold prompts of 3,000-4,200 tokens at once);
+ * arms at BEST's lane shape (4 lanes, BG lanes 2, follower segments, READY_FIRST): a1 (pp_long_bg 130 = LBG 2 + LBA 128) and a1w (194 =
+ * + LBW) at the wrap-around cuts W(1,3) and W(2,4) (LSO acts at W(2,4) only: a one-layer head has no segment boundary), and a1w at 3
+ * lanes BG 1 W(1,3) (193). Claims: every request = one process's tokens (one process, the same flags, no lever), both nodes exit 0 with
+ * no E line, LBA / SRB / LBW named at start (LSO at W(2,4), with piece steps in segments > 0), the run line counts LBG pieces > 0 in every
+ * arm and LBW span pieces > 0 over the LBW arms. */
+TEST(p89_lbw_span_pieces_beneath_the_agentx_set_serve_one_process_tokens) {
+    REQUIRE(worldng().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "2112", "--max-model-len", "8192",
+                                           "--prefill-span", "2", "--checkpoint-interval", "1024", "--prefill-interleave", "8" };
+    const std::vector<std::string> ngram = { "RADIANCE_LLAMA_TEST_NGRAM=0,2" };
+    const std::vector<int32_t> d1 = prompt_ids(8951, 40), d2 = prompt_ids(8952, 52);
+    std::vector<std::vector<int32_t>> burst;
+    for (int k = 0; k < 4; ++k) burst.push_back(prompt_ids(8960 + k, 3000 + 400 * k));
+    double wall_ms = 0;
+    auto load = [&](int port) {
+        std::vector<std::vector<int32_t>> out(2 + burst.size());
+        auto f1 = std::async(std::launch::async, [&] { return complete(port, d1, 200); });
+        auto f2 = std::async(std::launch::async, [&] { return complete(port, d2, 200); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<std::future<std::vector<int32_t>>> fb;
+        for (const auto& p : burst) fb.push_back(std::async(std::launch::async, [&, p] { return complete(port, p, 12); }));
+        for (size_t k = 0; k < fb.size(); ++k) out[2 + k] = fb[k].get();
+        wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        out[0] = f1.get();
+        out[1] = f2.get();
+        return out;
+    };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        one.model = worldng().llama_rad;
+        REQUIRE(one.start("", ext, ngram));
+        ref = load(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    const std::vector<std::string> agx = { "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_SNAP_HEAD=1", "RADIANCE_PP_WAIT_STEAL=770",
+                                           "RADIANCE_SCHED_ADMIT_GATE=13", "RADIANCE_PC_WALK_SKIP=1", "RADIANCE_PC_KEEP=17", "RADIANCE_PC_MISS=1",
+                                           "RADIANCE_SCHED_BI_CHUNK=3", "RADIANCE_SCHED_BI_SRPT=20000",
+                                           "RADIANCE_PP_LEAD_SEG=1", "RADIANCE_PP_LEAD_SEG_FORM=1572866", "RADIANCE_PP_LEAD_SEG_RINGS=2",
+                                           "RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=15" };
+    struct Arm { const char* name; int lanes; const char* cut; int bg; const char* lbg; };
+    long long lbw_all = 0;
+    for (const Arm arm : { Arm{ "a1", 4, "1,3", 2, "130" }, Arm{ "a1w", 4, "1,3", 2, "194" }, Arm{ "a1-24", 4, "2,4", 2, "130" },
+                           Arm{ "a1w24", 4, "2,4", 2, "194" }, Arm{ "a1w3", 3, "1,3", 1, "193" } }) {
+        std::vector<std::string> env = { "RADIANCE_LLAMA_TEST_NGRAM=0,2", "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                                         "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_SEG_AHEAD=0",
+                                         "RADIANCE_PP_BG_LANE=" + std::to_string(arm.bg), std::string("RADIANCE_PP_LONG_BG=") + arm.lbg };
+        env = cat(env, agx);
+        Serving sv;
+        sv.model = worldng().llama_rad;
+        REQUIRE(sv.start(arm.cut, cat(ext, { "--pp-lanes", std::to_string(arm.lanes) }), env));
+        const std::vector<std::vector<int32_t>> got = load(sv.port);
+        kill(sv.lead.child.pid, SIGTERM);
+        const int le = sv.lead.finish(60), fe = sv.fol.finish(30);
+        CHECK_EQ(le, 0);
+        CHECK_EQ(fe, 0);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long lbg = -1, lbw = -1, lbw_rows = 0, lbw_wide = 0, lso = -1, srb = -1;
+        if (const size_t q = llog.find("; lever LBG (fn4 pp_long_bg "); q != std::string::npos) {
+            int v = 0;
+            (void)std::sscanf(llog.c_str() + q, "; lever LBG (fn4 pp_long_bg %d now, tp8 loop P59b): %lld", &v, &lbg);
+        }
+        for (size_t q = llog.find("; LBW (+ 64, tp8 loop P79b): "); q != std::string::npos; q = llog.find("; LBW (+ 64, tp8 loop P79b): ", q + 1))
+            if (std::sscanf(llog.c_str() + q, "; LBW (+ 64, tp8 loop P79b): %lld of the pieces the span piece an idle engine plans (%lld rows, %lld",
+                            &lbw, &lbw_rows, &lbw_wide) == 3)
+                break;
+            else
+                lbw = -1;
+        const std::string lkey = "two-node pipeline: lever LSO (pp_lead_seg + 524288, tp8 loop D95)";
+        if (const size_t at = llog.rfind(lkey); at != std::string::npos)
+            if (const size_t b = llog.find(": ", at + lkey.size()); b != std::string::npos)
+                (void)std::sscanf(llog.c_str() + b, ": %lld steps carrying a piece", &lso);
+        if (const size_t q = llog.rfind("two-node pipeline: lever SRB (fn4 sched_bi_srpt "); q != std::string::npos) {
+            int v = 0;
+            (void)std::sscanf(llog.c_str() + q, "two-node pipeline: lever SRB (fn4 sched_bi_srpt %d now", &v);
+            srb = v;
+        }
+        const bool w = (std::atoi(arm.lbg) & 64) != 0;
+        int elines = 0;
+        for (const std::string* lg : { &llog, &flog })
+            for (size_t at = lg->find("\nE "); at != std::string::npos; at = lg->find("\nE ", at + 1)) ++elines;
+        fprintf(stderr, "    P89 %-5s (%d lanes W(%s), BG lanes %d, pp_long_bg %s + LSO 1572866 two rings + SRB 20000 BI 3 + RBG 1 SNH 1 WSL 770 "
+                        "gate 13 FWS pc_keep 17): %d of %zu requests differ from one process; the burst of %zu prompts in %.0f ms; LBG pieces "
+                        "%lld, LBW span pieces %lld (%lld rows, %lld wider than the 1,088 shared budget); LSO piece steps in segments %lld; "
+                        "SRB line %lld; exits %d / %d, E lines %d\n", arm.name, arm.lanes, arm.cut, arm.bg, arm.lbg, differ, ref.size(),
+                burst.size(), wall_ms, lbg, lbw, lbw_rows, lbw_wide, lso, srb, le, fe, elines);
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(elines, 0);
+        CHECK(lbg >= 1);
+        /* LSO needs leader segments: at W(1,3) the leader's head is one layer, no boundary, so the engine takes no leader segments
+         * (neither the pp_lead_seg start line nor LSO's); at W(2,4) -- and at BEST's W(10,32) -- LSO is on from the start */
+        const bool lseg = std::strcmp(arm.cut, "2,4") == 0;
+        CHECK_EQ(llog.find("pp_lead_seg + 524288 = lever LSO (tp8 loop D95): ON at start") != std::string::npos, lseg);
+        if (lseg) CHECK(lso > 0);
+        CHECK(llog.find("(tp8 loop P86, LBA): LBG's walk runs before the admission walk") != std::string::npos);
+        CHECK_EQ(srb, 20000LL);
+        if (w) {
+            CHECK(lbw >= 0);
+            CHECK(llog.find("+ 64 (tp8 loop P79b, LBW): an idle BG lane's piece is the span piece") != std::string::npos);
+            if (lbw > 0) { lbw_all += lbw; CHECK(lbw_rows > 1088 * lbw); }
+        } else {
+            CHECK(lbw < 0);
+        }
+        if (differ || lbg < 1 || elines) {
+            fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
+            for (size_t at = llog.find("I lanes: request "); at != std::string::npos; at = llog.find("I lanes: request ", at + 1))
+                fprintf(stderr, "    %s\n", llog.substr(at, std::min<size_t>(700, llog.find('\n', at) - at)).c_str());
+        }
+    }
+    fprintf(stderr, "    P89: LBW span pieces over the three LBW arms beneath the AgentX set: %lld\n", lbw_all);
+    CHECK(lbw_all > 0);
+}
