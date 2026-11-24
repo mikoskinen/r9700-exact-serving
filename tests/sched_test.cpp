@@ -18144,6 +18144,78 @@ TEST(d55_pub_prompt_publishes_at_the_last_chunk_and_d55b_holds_a_sibling_for_its
     CHECK(at < 299);
 }
 
+/* Qwen loop round 64 lever PUBL (RADIANCE_SCHED_PUB_PROMPT=3; QUEUE Q135): no publish at a non-last chunk's commit -- a running
+ * prompt's committed part goes into the cache only when an admission's lookup shares >= kPubHoldMin (256) tokens of it past what it
+ * last published, in that admission's plan (before the lookup), at the committed end mode 2 would have published then. A (400
+ * tokens, 128-token chunks) runs; B (A's first 300 tokens) or C (300 tokens A does not share) arrives after A's second chunk.
+ * Controls: mode 2 publishes A's part at every chunk (3 times), mode 1 never mid-prompt, mode 3 with a non-sharing newcomer never. */
+TEST(publ_pub_prompt_3_publishes_a_running_head_only_for_a_newcomer_that_shares_it) {
+    struct Out { int mid = 0, whole = 0, at_admit = 0; int64_t admit_pub = -1, a_done_at_admit = -1; };
+    auto run = [](const char* mode, int newcomer) {   /* newcomer 0: none, 1: B shares A's head, 2: C shares nothing */
+        Out o;
+        Fixture f;
+        f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/128);
+        setenv("RADIANCE_SCHED_PUB_PROMPT", mode, 1);
+        CHECK_OK(f.start());
+        unsetenv("RADIANCE_SCHED_PUB_PROMPT");
+        auto ra = f.request(400, 8);
+        ra->ignore_eos = true;
+        const uint64_t a = f.add(std::move(ra));
+        uint64_t b = 0;
+        bool b_seen = false;
+        for (int k = 0; k < 60; ++k) {
+            if (k == 2 && newcomer) {
+                auto rb = f.request(300, 8);
+                if (newcomer == 2) for (auto& t : rb->prompt) t += 50000;
+                rb->ignore_eos = true;
+                b = f.add(std::move(rb));
+            }
+            const Request* r = f.sch.find(a);
+            const int64_t a_done = r ? r->n_computed : -1;
+            const size_t before = f.pc.published.size();
+            if (!f.sch.step()) break;
+            bool b_in = false;   /* B's first plan = its admission */
+            for (const StepEntry& e : f.sch.plan().e) b_in = b_in || (b && e.seq == b && !b_seen);
+            b_seen = b_seen || b_in;
+            for (size_t i = before; i < f.pc.published.size(); ++i)
+                if (f.pc.published[i].seq == a) {   /* published in this plan: only the on-demand rule does that */
+                    ++o.at_admit;
+                    o.admit_pub = f.pc.published[i].n_tokens;
+                    o.a_done_at_admit = b_in ? a_done : -2;
+                }
+            const size_t c0 = f.pc.published.size();
+            f.commit_plain();
+            r = f.sch.find(a);
+            for (size_t i = c0; i < f.pc.published.size(); ++i)
+                if (f.pc.published[i].seq == a && r && r->state == ReqState::Running) {
+                    if (f.pc.published[i].n_tokens == 400) ++o.whole;
+                    else ++o.mid;
+                }
+        }
+        while (f.sch.step() != nullptr) f.commit_plain();
+        return o;
+    };
+    const Out m3 = run("3", 1), m3c = run("3", 2), m3n = run("3", 0), m2 = run("2", 1), m1 = run("1", 1);
+    fprintf(stderr, "    =3 + B (shares 300): %d chunk publish(es) of A at commit, %d whole; %d in an admission's plan, at %lld (A's committed "
+                    "end then %lld)\n", m3.mid, m3.whole, m3.at_admit, (long long)m3.admit_pub, (long long)m3.a_done_at_admit);
+    fprintf(stderr, "    =3 + C (shares nothing): %d / %d / %d; =3 alone: %d / %d / %d\n", m3c.mid, m3c.whole, m3c.at_admit, m3n.mid,
+            m3n.whole, m3n.at_admit);
+    fprintf(stderr, "    =2 + B: %d chunk publish(es) at commit, %d whole, %d in a plan; =1 + B: %d / %d / %d\n", m2.mid, m2.whole,
+            m2.at_admit, m1.mid, m1.whole, m1.at_admit);
+    CHECK_EQ(m3.mid, 0);
+    CHECK_EQ(m3.whole, 1);
+    CHECK_EQ(m3.at_admit, 1);                       /* once, in B's admission plan, at A's committed end then */
+    CHECK(m3.admit_pub >= 256 && m3.admit_pub < 400);
+    CHECK_EQ(m3.admit_pub, m3.a_done_at_admit);
+    CHECK_EQ(m3c.mid + m3c.at_admit, 0);            /* a newcomer that shares nothing publishes nothing */
+    CHECK_EQ(m3c.whole, 1);
+    CHECK_EQ(m3n.mid + m3n.at_admit, 0);
+    CHECK(m2.mid >= 3);                             /* control: mode 2 at every non-last chunk (B's admission splits A's budget) */
+    CHECK_EQ(m2.at_admit, 0);
+    CHECK_EQ(m1.mid + m1.at_admit, 0);              /* control: mode 1 only at the last chunk */
+    CHECK_EQ(m1.whole, 1);
+}
+
 /* qfn-on-ds Q92 lever AGR (RADIANCE_SCHED_ADMIT_GATE; FINDINGS F78, AgentX c32 agx3): at the pool's ceiling every waiting
  * fresh prompt was restored from the host tier and THEN refused at the prefill room gate, whose evict rounds dropped the
  * cache's blocks for a room that could not be made -- every waiting request, every step, nothing admitted. A runner holds

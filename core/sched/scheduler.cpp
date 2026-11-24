@@ -264,12 +264,17 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     pc_ = pc;
     {   /* tp8 loop D55: a prompt published at its last chunk's commit (publish_prompt_done); unset / 0 = at its close only */
         const char* e = std::getenv("RADIANCE_SCHED_PUB_PROMPT");
-        pub_mode_ = e && (!std::strcmp(e, "1") || !std::strcmp(e, "2")) ? std::atoi(e) : 0;
+        /* Qwen loop round 64: 3 = lever PUBL (mode 2's cache contents for every lookup, published on demand; pub_on_demand) */
+        pub_mode_ = e && (!std::strcmp(e, "1") || !std::strcmp(e, "2") || !std::strcmp(e, "3")) ? std::atoi(e) : 0;
         pub_prompt_ = pub_mode_ >= 1;
         if (pub_prompt_ && lane_ <= 0 && cfg.prefix_cache)
             RAD_INFO("scheduler: RADIANCE_SCHED_PUB_PROMPT=%d (tp8 loop D55) -- a prompt's computed blocks go into the prefix cache "
                      "when its last chunk commits%s, not only at its close: a prompt admitted after that (another lane's too) hits them",
-                     pub_mode_, pub_mode_ >= 2 ? " and at every prefill chunk's commit before it (D55b)" : "");
+                     pub_mode_, pub_mode_ == 2 ? " and at every prefill chunk's commit before it (D55b)"
+                              : pub_mode_ == 3 ? " and, before an admission's lookup, a running prompt's committed part that the newcomer "
+                                                 "shares past what it last published (lever PUBL: mode 2's contents for every lookup, no "
+                                                 "per-chunk publish; under lanes as mode 2)"
+                                               : "");
         /* tp8 loop D55b: the hold for a running sibling's head (a start env, ms; 0 / unset: none) */
         const char* h = std::getenv("RADIANCE_SCHED_PUB_HOLD_MS");
         const long long hm = h && *h ? std::atoll(h) : 0;
@@ -870,6 +875,7 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.srf_kv = false;      /* tp8 loop P44 */
     s.pub_prompt = false;  /* tp8 loop D55: a recycled slot's request has not published its prompt */
     s.pub_held = false;    /* tp8 loop D55b */
+    s.pub_end = 0;         /* Qwen loop round 64 lever PUBL */
     s.drafter_reset();
     /* A new request's text, so a new estimate. */
     s.adapt.depth = 0;
@@ -1121,7 +1127,38 @@ void Scheduler::publish_prompt_done(SchedReq& s) {
 void Scheduler::publish_chunk_done(SchedReq& s) {
     if (pub_mode_ < 2 || s.pub_prompt || !s.req || s.req->embed) return;
     if ((int64_t)s.req->n_computed >= (int64_t)s.req->prompt.size()) return;   /* the last chunk: publish_prompt_done */
+    if (publ_on()) { ++publ_skipped_; return; }   /* lever PUBL: published on demand (pub_on_demand) */
     (void)publish_prefix(s);
+}
+
+/* Qwen loop round 64 lever PUBL (RADIANCE_SCHED_PUB_PROMPT=3; QUEUE Q135): before `s`'s restore / lookup, each running prompt of
+ * this lane whose committed part shares >= kPubHoldMin tokens with `s`'s prompt past what it last published goes into the cache
+ * now -- what mode 2 published at that prompt's last commit (the same committed end, publish_prefix), at the one moment a lookup
+ * can use it. A prompt whose last chunk committed published already (pub_prompt); nothing else changes. */
+void Scheduler::pub_on_demand(const SchedReq& s) {
+    if (!s.req || s.req->embed) return;
+    const std::vector<int32_t>& p = s.req->prompt;
+    for (int32_t slot : running_) {
+        if (slot < 0 || (size_t)slot >= reqs_.size() || !reqs_[(size_t)slot]) continue;
+        SchedReq& o = *reqs_[(size_t)slot];
+        if (&o == &s || !o.req || o.req->embed || o.req->state != ReqState::Running || o.pub_prompt) continue;
+        const std::vector<int32_t>& q = o.req->prompt;
+        const int64_t done = std::min<int64_t>(o.req->n_computed, (int64_t)q.size());
+        if (done <= o.pub_end) continue;                                          /* nothing committed since its last publish */
+        const size_t n = std::min(p.size(), (size_t)done);
+        const int64_t common = (int64_t)(std::mismatch(p.begin(), p.begin() + (long)n, q.begin()).first - p.begin());
+        if (common < kPubHoldMin || common <= o.pub_end) continue;                /* nothing shared it has not published */
+        if (publish_prefix(o)) {
+            o.pub_end = o.req->n_computed;
+            ++publ_n_;
+            publ_tok_ += o.req->n_computed;
+            if (publ_n_ == 1 || publ_n_ % 500 == 0)
+                RAD_INFO("lever PUBL (RADIANCE_SCHED_PUB_PROMPT=3): %lld on-demand publish(es) of a running prompt's committed part "
+                         "(%lld tokens in all; this one request %llu at %lld, for request %llu sharing %lld); %lld chunk publish(es) "
+                         "not made", (long long)publ_n_, (long long)publ_tok_, (unsigned long long)o.req->id,
+                         (long long)o.req->n_computed, (unsigned long long)s.req->id, (long long)common, (long long)publ_skipped_);
+        }
+    }
 }
 
 /* tp8 loop D55b: does a RUNNING prompt (this lane's or another's: the lane schedulers share lane 0's mutex) share at least
@@ -2971,6 +3008,8 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t w
          * behind another conversation's last turn would come back cut and prefill the rest. Such
          * a restore waits one step, once, instead of being cut. */
         const bool whole_only = n_deferred_ > 0 && !s.restore_waited;
+        /* lever PUBL (Qwen loop round 64): a running prompt's committed head this one shares goes into the cache first */
+        if (publ_on()) pub_on_demand(s);
         const uint64_t hn_t0 = hn_on_ ? hn_ns() : 0;
         const RestoreResult rr = pc_->restore(r, whole_only);
         if (hn_on_) { ++hn_.restores; hn_.restore_ms += (double)(hn_ns() - hn_t0) / 1e6; }

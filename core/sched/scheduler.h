@@ -181,6 +181,8 @@ struct SchedReq {
     bool     pub_prompt = false;
     /* tp8 loop D55b (RADIANCE_SCHED_PUB_HOLD_MS): an admission walk held it for a running sibling's head (counted once) */
     bool     pub_held = false;
+    /* Qwen loop round 64 lever PUBL (RADIANCE_SCHED_PUB_PROMPT=3): the committed end its last on-demand publish covered */
+    int64_t  pub_end = 0;
     /* The first position of the next piece another lane must take from its inbox: pieces are taken
      * (and so issued) in position order, which LaneSet checks loudly (-1: none waiting). */
     int64_t  lent_next = -1;
@@ -1547,6 +1549,16 @@ private:
     static constexpr int64_t kPubHoldMin = 256;
     void publish_chunk_done(SchedReq& s);
     bool pub_holds(const SchedReq& s) const;
+    /* Qwen loop round 64 lever PUBL (RADIANCE_SCHED_PUB_PROMPT=3; QUEUE Q135): no publish at a non-last chunk's commit; instead,
+     * before an admission's restore / lookup, every running prompt of this lane whose committed part shares >= kPubHoldMin
+     * tokens with the newcomer's prompt past what it last published is published then (pub_on_demand). Why: PrefixCache::insert
+     * walks every 4-token entry from token 0, so mode 2's per-chunk publish costs ~0.2 ms per 1k of context at every piece
+     * with idle cards (agx55: 16.9 s of host commit on >= 2,048-row pieces over a 2-ms floor; agx23 at mode 1: 3.9 s). Every
+     * lookup that can use a running head finds what mode 2 would have published (the same committed end). Under lanes
+     * (n_lanes_ > 1) mode 3 publishes as mode 2. */
+    void pub_on_demand(const SchedReq& s);
+    bool publ_on() const { return pub_mode_ == 3 && !(lanes_ && n_lanes_ > 1); }
+    int64_t publ_n_ = 0, publ_tok_ = 0, publ_skipped_ = 0;
     /* A preempted request waits until the pool can hold its WHOLE remaining recompute, the rest
      * of every running prefill, and one block of headroom per runner. Admitting it against only
      * the next token steals the blocks a running prefill still needs and preempt_back() resets
