@@ -17239,3 +17239,93 @@ TEST(p97c_hkt_journal_check_classes_and_the_restore_fence) {
         (void)rmdir(dir.c_str());
     }
 }
+
+/* tp8 loop P97 (TEST lq320, STEP 1d): RADIANCE_DEBUG_TIER_VERIFY on the FOLLOWER node of lever HKT. Its jobs come from the leader's kTier
+ * frames, which carry no prefix key, so the round-trip sums (keyed by the entry's key) all shared the zero key and every restore was held
+ * against the last write-back's sum: lq320 printed 'the attention blocks for 0000... came back different' for all 60,099 restored
+ * entries with one constant 'out' sum while the KV-copy check and the answers were clean. The follower now keys a job by its host slot
+ * (the leader reuses a slot only after its entry left the tier). Bed: P97's (W(1,3) four-layer llama, 3 lanes, S6's outbound copy +
+ * the stand-in's inbound tail copy, the tier on at the small pool, the KV check every trunk step), RADIANCE_DEBUG_TIER_VERIFY=1 on both
+ * nodes: 0 of 10 differ from one process, restore chains > 0 on both, and NO 'came back different' line on either node. */
+TEST(p97d_hkt_tier_verify_on_the_follower_keys_its_round_trips_by_host_slot) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> tier_args = p85_tier_args();
+    REQUIRE(!tier_args.empty());
+    const std::vector<std::string> tcopy = { "RADIANCE_LLAMA_PP_TBAND=1", "RADIANCE_LLAMA_PP_TBAND_COPY=1", "RADIANCE_PP_READY_FIRST=1",
+                                             "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" };
+    const std::vector<std::string> base = cat(kSplitEnv, { "RADIANCE_KV_TIER_PAIR=1", "RADIANCE_TEST_HOST_DEVICE_ROWS=radtest_rows" });
+    const std::vector<std::string> ex3 = cat({ "--max-num-seqs", "6", "--pp-lanes", "3" }, tier_args);
+    constexpr long long kLo = 1800, kHi = 4000;
+    int mib = 0;
+    {
+        auto pool_at = [&](int m) -> long long {
+            Serving pr;
+            if (!pr.start("1,3", ex3, cat(cat(base, tcopy), { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(m) }))) {
+                kill(pr.lead.child.pid, SIGTERM);
+                pr.lead.finish(30);
+                pr.fol.finish(30);
+                return -1;
+            }
+            const long long p = pool_in(pr.lead.output());
+            kill(pr.lead.child.pid, SIGTERM);
+            pr.lead.finish(60);
+            pr.fol.finish(30);
+            return p;
+        };
+        int lo = 48, hi = 512;
+        REQUIRE(pool_at(lo) < kLo);
+        long long phi = pool_at(hi);
+        REQUIRE(phi >= kLo);
+        while (hi - lo > 1) {
+            const int m = (lo + hi) / 2;
+            const long long p = pool_at(m);
+            if (p >= kLo) { hi = m; phi = p; } else lo = m;
+        }
+        REQUIRE(phi < kHi);
+        mib = hi;
+    }
+    Serving pp;
+    REQUIRE(pp.start("1,3", ex3, cat(cat(base, tcopy), { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib), "RADIANCE_DEBUG_TIER_VERIFY=1" })));
+    const long long n = pool_in(pp.lead.output());
+    REQUIRE(n > 0);
+    const P85Set d = p85_set(n);
+    const P85Run got = p85_run(pp.port, d);
+    kill(pp.lead.child.pid, SIGTERM);
+    const int lrc = pp.lead.finish(60), frc = pp.fol.finish(30);
+    const std::string llog = pp.lead.output(), flog = pp.fol.output();
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", { "--max-num-seqs", "6" }));
+        ref = p85_run(one.port, d).tok;
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    int differ = 0;
+    REQUIRE_EQ(ref.size(), got.tok.size());
+    for (size_t i = 0; i < ref.size(); ++i) if (ref[i] != got.tok[i]) ++differ;
+    const std::array<long long, 4> ls = p85_line(llog, "host KV tier (lever HKT, tp8 loop P85): ");
+    const std::array<long long, 4> fs = p85_line(flog, "host KV tier (lever HKT, tp8 loop P85): ");
+    auto count = [](const std::string& lg, const char* what) {
+        size_t c = 0;
+        for (size_t at = 0; (at = lg.find(what, at)) != std::string::npos; ++at) ++c;
+        return c;
+    };
+    const size_t lb = count(llog, "came back different"), fb = count(flog, "came back different");
+    long long checks = -1, kdiff = -1;
+    if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+        if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+            (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+    fprintf(stderr, "    P97d: %d of %zu requests differ, F's hit %.0f tokens; restore chains %lld / %lld entries (leader), %lld / %lld (follower); "
+                    "'came back different' lines leader %zu, follower %zu; KV checks %lld, %lld differ; exits %d / %d\n",
+            differ, ref.size(), got.f_hit, ls[2], ls[3], fs[2], fs[3], lb, fb, checks, kdiff, lrc, frc);
+    if (fb || lb) fprintf(stderr, "    follower:\n%s\n", tail(flog, 12).c_str());
+    CHECK_EQ(lrc, 0);
+    CHECK_EQ(frc, 0);
+    CHECK_EQ(differ, 0);
+    CHECK(ls[2] > 0);
+    CHECK(ls == fs);
+    CHECK_EQ(kdiff, 0);
+    CHECK_EQ(lb, (size_t)0);
+    CHECK_EQ(fb, (size_t)0);
+}

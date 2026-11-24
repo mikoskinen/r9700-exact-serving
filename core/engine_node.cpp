@@ -1694,6 +1694,11 @@ int Engine::pp_tier_apply(const std::vector<uint8_t>& body, uint64_t seq) {
     for (TierJob& j : jobs) {
         j.kind = restore ? TierJob::Kind::ToDevice : TierJob::Kind::WriteBack;
         j.host_slot = *q++;
+        /* tp8 loop P97 (TEST lq320): the frame carries no prefix key, and RADIANCE_DEBUG_TIER_VERIFY keys this node's round-trip
+         * sums by it -- every job shared the zero key, so each restore was held against the LAST write-back's sum. The host slot
+         * names the entry here (the leader reuses a slot only after its entry left the tier): the key is the slot's. */
+        j.key.hi = 0x736c6f74ull;   /* "slot" */
+        j.key.lo = (uint64_t)(uint32_t)j.host_slot;
         j.blocks.assign(q, q + ng);
         q += ng;
     }
