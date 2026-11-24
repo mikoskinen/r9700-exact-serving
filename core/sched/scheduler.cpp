@@ -4124,16 +4124,28 @@ const RadBatch* Scheduler::step() {
                                     (int64_t)running_.size() < cfg_.max_seqs;
         /* qfn-on-ds lever SRB (fn4 sched_bi_srpt, Qwen loop round 58): the lone step's prompt by the fewest rows left, a
          * waiting one admitted ahead where its rows past the cache's hit are fewer (srb_choose); 0 = the FIFO choice above */
-        if (const int srb = fn4::sched_bi_srpt(); srb > 0 && !lanes_ && !(any_dec && bi_lone_last_) &&
+        /* IDEAS lever KPC (fn4 sched_bi_kpiece = k, ~/gpu/ds41/tp8/ideas/STATE.md item 6; HYPERFLARE-IDEAS row 5): up to k
+         * lone pieces in a row beside decoding sequences before their turn (0 / 1 = today: a turn after every lone piece).
+         * Every piece stays its alone step and the turn its decode rows: only the order of the steps moves (rule A). */
+        const int kpc = !lanes_ ? fn4::sched_bi_kpiece() : 0;
+        const bool more = bi_lone_slot >= 0 || admit_possible;
+        const bool turn = any_dec && bi_lone_last_ && (kpc <= 1 || bi_lone_run_ >= kpc || !more);
+        if (any_dec && bi_lone_last_ && !turn && ++kpc_n_[0] % 2000 == 1)
+            RAD_INFO("fn4 sched_bi_kpiece %d (IDEAS lever KPC): %lld decode turns deferred for a lone piece, %lld taken so far",
+                     kpc, (long long)kpc_n_[0], (long long)kpc_n_[1]);
+        if (const int srb = fn4::sched_bi_srpt(); srb > 0 && !lanes_ && !turn &&
                                                   (bi_lone_slot >= 0 || admit_possible))
             srb_choose(admit_possible, srb, bi_lone_slot);
-        if (any_dec && bi_lone_last_) {
+        if (turn) {
             hold_prefill = true;            /* the decode rows' turn: no prefill, no admission */
             bi_lone_slot = -1;
             bi_lone_last_ = false;
             bi5_turn = true;
+            bi_lone_run_ = 0;
+            if (kpc > 1) ++kpc_n_[1];
         } else if (bi_lone_slot >= 0 || admit_possible) {
             bi_lone_admit = bi_lone_slot < 0;
+            bi_lone_run_ = any_dec && bi_lone_last_ ? bi_lone_run_ + 1 : 1;
             bi_lone_last_ = any_dec;
             const Request* pr = bi_lone_slot >= 0 ? reqs_[(size_t)bi_lone_slot]->req.get()
                                                   : reqs_[(size_t)(srb_wslot_ >= 0 ? srb_wslot_ : waiting_[0])]->req.get();
@@ -4142,6 +4154,7 @@ const RadBatch* Scheduler::step() {
             budget = span_now_ ? cfg_.max_tok : geo_.shared_tok;
         } else {
             bi_lone_last_ = false;
+            bi_lone_run_ = 0;
         }
     }
     /* fn4 lever BI chunking 6: the request whose alone piece did not fit beside the last step's other work takes this

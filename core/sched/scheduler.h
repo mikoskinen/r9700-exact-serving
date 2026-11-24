@@ -1015,6 +1015,8 @@ private:
                                 bool share = false);
     /* qfn-on-ds: the Qwen line's (fn4-x3-pf) BI chunking 5 / 6, resume_cold and preempt_keep state */
     bool          bi_lone_last_ = false;   /* fn4 BI chunking 5: the last step was a lone prefill step */
+    int           bi_lone_run_ = 0;        /* IDEAS lever KPC: lone prefill steps in a row beside decoding sequences */
+    int64_t       kpc_n_[2] = {};          /* IDEAS lever KPC: decode turns deferred (a lone piece instead), decode turns taken */
     /* qfn-on-ds lever SRB (fn4 sched_bi_srpt): the waiting prompt this BI5 lone step admits (-1: the queue's head, as
      * today), the counters (srb_counts), the clock (tests may set it) */
     int32_t       srb_wslot_ = -1;
@@ -1074,6 +1076,8 @@ public:
     int64_t ahead_all_count() const { return aha_n_; }
     /* lever TLR: [0] last pieces that rode a BI5 decode turn, [1] last pieces a turn left to their lone step */
     int64_t tail_ride_count(int k) const { return k == 0 || k == 1 ? tlr_n_[k] : 0; }
+    /* IDEAS lever KPC: 0 = BI5 decode turns deferred for a lone piece, 1 = turns taken under k >= 2 */
+    int64_t kpiece_count(int i) const { return i >= 0 && i < 2 ? kpc_n_[i] : 0; }
 private:
     IKVManager*   kv_ = nullptr;
 #ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK

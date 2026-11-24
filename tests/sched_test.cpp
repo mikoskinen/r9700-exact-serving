@@ -18305,3 +18305,85 @@ TEST(gev_the_room_gate_asks_the_cache_for_its_shortfall_in_one_call) {
     CHECK_EQ(c4.evict_calls, 0);
     CHECK_EQ(c4.b_state, (int)ReqState::Running);
 }
+
+/* IDEAS track lever KPC (fn4 sched_bi_kpiece = k; ~/gpu/ds41/tp8/ideas/STATE.md item 6; HYPERFLARE-IDEAS row 5): under BI
+ * chunking 5 up to k lone pieces in a row beside a decoding sequence before its decode turn (0 / 1 = today: a turn after every
+ * lone piece). A decoder d and a 2,000-token prompt a (interval 256, budget 512: several lone pieces): every arm gives a the
+ * SAME pieces (position, rows, snapshot row) as alone, and the steps follow P D P D .. at k 0 and 1, P P P D .. at k 3 (at most
+ * 3 lone pieces between d's turns, and d gets a turn after every third); NEGATIVE CONTROL: k 2's sequence is not k 3's. */
+TEST(ideas_kpc_up_to_k_lone_pieces_before_bi5s_decode_turn_with_alone_pieces) {
+    std::string err;
+    int da[rad::fn4::kSwitches];
+    const int len = 2000;
+    auto fixture = [&](Fixture& f) {
+        f.build();
+        f.cfg.prefill_span = 2;
+        f.cfg.prefix_exact = true;
+        CHECK_OK(f.start());
+    };
+    auto pieces_alone = [&]() {
+        Fixture f;
+        fixture(f);
+        const uint64_t a = f.submit(len, 2);
+        std::vector<int32_t> pc;
+        for (int k = 0; k < 80 && f.sch.step(); ++k) {
+            for (const StepEntry& e : f.sch.plan().e)
+                if (e.seq == a && e.is_prefill) { pc.push_back(e.ctx_len); pc.push_back(e.n_tokens); pc.push_back(e.ckpt_tok); }
+            f.commit_plain();
+        }
+        return pc;
+    };
+    struct Out { std::vector<int32_t> got; std::string seq; int64_t deferred = 0, taken = 0; };
+    auto run = [&](int kpc) {
+        CHECK(rad::fn4::request("sched_bi_chunk", 5, &err));
+        CHECK(rad::fn4::request("sched_bi_kpiece", kpc, &err));
+        rad::fn4::apply_pending(0, da);
+        CHECK_EQ(rad::fn4::sched_bi_kpiece(), kpc);
+        Out o;
+        Fixture f;
+        fixture(f);
+        auto rd = f.request(100, 400);
+        for (int i = 0; i < 100; ++i) rd->prompt[(size_t)i] = 30000 + i;   /* no prefix shared with `a` */
+        rd->ignore_eos = true;
+        const uint64_t d = f.add(std::move(rd));
+        for (int k = 0; k < 3 && f.sch.step(); ++k) f.commit_plain();      /* d decodes */
+        const uint64_t a = f.submit(len, 2);
+        bool a_done = false;
+        for (int k = 0; k < 120 && f.sch.step() && !a_done; ++k) {
+            const StepPlan& p = f.sch.plan();
+            bool has_d = false, has_a = false;
+            for (const StepEntry& e : p.e) {
+                if (e.seq == d && !e.is_prefill) has_d = true;
+                if (e.seq == a && e.is_prefill) {
+                    has_a = true;
+                    o.got.push_back(e.ctx_len); o.got.push_back(e.n_tokens); o.got.push_back(e.ckpt_tok);
+                    if (e.ctx_len + e.n_tokens >= len) a_done = true;
+                }
+            }
+            CHECK(!(has_d && has_a));          /* BI5: never a piece beside d's row */
+            o.seq += has_a ? 'P' : has_d ? 'D' : '.';
+            f.commit_plain();
+        }
+        o.deferred = f.sch.kpiece_count(0);
+        o.taken = f.sch.kpiece_count(1);
+        CHECK(rad::fn4::request("sched_bi_kpiece", 0, &err));
+        CHECK(rad::fn4::request("sched_bi_chunk", 0, &err));
+        rad::fn4::apply_pending(1, da);
+        return o;
+    };
+    const std::vector<int32_t> ref = pieces_alone();
+    REQUIRE(ref.size() >= 12);                 /* four pieces or more */
+    const size_t np = ref.size() / 3;
+    auto max_run = [](const std::string& s) { int m = 0, r = 0; for (char c : s) { r = c == 'P' ? r + 1 : 0; m = std::max(m, r); } return m; };
+    const Out k0 = run(0), k1 = run(1), k2 = run(2), k3 = run(3);
+    for (const Out* o : { &k0, &k1, &k2, &k3 }) CHECK(o->got == ref);   /* alone's pieces in every arm */
+    CHECK(k0.seq == k1.seq);                   /* 0 and 1 = today */
+    CHECK_EQ(max_run(k1.seq), 1);              /* P D P D .. */
+    CHECK_EQ(k1.deferred, (int64_t)0);
+    CHECK_EQ(max_run(k3.seq), (int)std::min<size_t>(3, np));   /* P P P D .. */
+    CHECK(k3.deferred > 0);
+    CHECK(k3.seq.find("PPPP") == std::string::npos);
+    CHECK_EQ(max_run(k2.seq), 2);
+    CHECK(k2.seq != k3.seq);                   /* NEGATIVE CONTROL */
+    std::fprintf(stderr, "  ideas KPC: k1 %s | k2 %s | k3 %s (pieces %zu)\n", k1.seq.c_str(), k2.seq.c_str(), k3.seq.c_str(), np);
+}
