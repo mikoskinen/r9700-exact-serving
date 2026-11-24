@@ -14129,3 +14129,263 @@ TEST(p82_prefix_miss_accounting_and_pc_keep_on_a_state_cut_serve_one_process_tok
     fprintf(stderr, "    P82: %lld turns short under keep-all's six slots\n", lossy_keepall);
     CHECK(lossy_keepall > 0);
 }
+
+/* tp8 loop D95 (lever LSO, fn4 pp_lead_seg + 524288; DECODE round 91): a long prompt's PIECES (LBG's, RADIANCE_PP_LONG_BG=2, lent to the BG
+ * lanes while the home lane decodes) run their leader parts in segments, in position order. W(2,4) of the six-layer llama: the leader's head
+ * [0, 2) with LEAD_SEG=1's boundary 1 and its tail [4, 6) with boundary 5, the follower [2, 4) in one-layer segments; the KV copy on
+ * (RADIANCE_LLAMA_PP_KVCOPY: X1 carries layer h - 1's KV = deepseek41's source 8 at W(10,32), the layer F81 broke) and the KV-copy check at
+ * every trunk step; 4 lanes BG 2, FOL_ORDER 2, READY_FIRST; the leader's and the follower's segments paced 15 ms (the _TEST_WAIT_MS envs) so
+ * a later piece's head comes while an earlier piece is still in segments. Load: two decoders (form 2 segments only beside decode), then
+ * three long prompts of 7-11 chunks of 256 rows, staggered, and two whole newcomers. Arms: lsp (form 2, the guard keeps the pieces whole),
+ * lso (form 2 + 524288, one ring), lso2 (the same, two rings: two pieces in segments at once), ng2 (+ 65536, F81's unguarded form with two
+ * rings -- the negative control, printed, not required to differ: the host's timing may not land the reorder). Every request in lsp / lso /
+ * lso2 = one process's tokens, the KV copies byte-equal; LSO's run line counts its pieces in segments (> 0 in each LSO arm) and its two
+ * rules' acts (heads that flushed another step's head segments + tail starts held: > 0 over the two LSO arms). */
+static std::vector<std::vector<int32_t>> d95_set(int port) {
+    std::vector<std::vector<int32_t>> out(7);
+    const double dec0 = metric(get(port, "/metrics"), "radiance:decode_tokens_total");
+    auto f1 = std::async(std::launch::async, [port] { return complete(port, prompt_ids(9501, 40), 360); });
+    auto f2 = std::async(std::launch::async, [port] { return complete(port, prompt_ids(9502, 56), 360); });
+    for (int k = 0; k < 200 && metric(get(port, "/metrics"), "radiance:decode_tokens_total") < dec0 + 8; ++k)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::vector<std::future<std::vector<int32_t>>> f;
+    for (uint64_t s : { 9511, 9512, 9513 }) {   /* long prompts: 1,700 / 2,200 / 2,700 tokens = 7 / 9 / 11 chunks of 256 */
+        f.push_back(std::async(std::launch::async, [port, s] { return complete(port, prompt_ids(s, 1700 + 500 * (int)(s - 9511)), 16); }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    }
+    for (uint64_t s : { 9521, 9522 }) {         /* whole newcomers beside them */
+        f.push_back(std::async(std::launch::async, [port, s] { return complete(port, prompt_ids(s, 200 + 60 * (int)(s - 9521)), 12); }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    }
+    for (size_t i = 0; i < f.size(); ++i) out[2 + i] = f[i].get();
+    out[0] = f1.get();
+    out[1] = f2.get();
+    return out;
+}
+
+TEST(d95_lso_runs_long_prompt_pieces_in_leader_segments_in_position_order) {
+    REQUIRE(world6().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "256", "--max-model-len", "4096" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        one.model = world6().llama_rad;
+        REQUIRE(one.start("", ext));
+        ref = d95_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    /* wait: the leader's segment pacing in ms (40 in lso2w: a piece's tail segments outlast the next piece's body on the follower, so with
+     * two rings rule 2 is what holds the later tail); mut: RADIANCE_PP_LSO_TEST_RULES (1 / 2 = LSO without rule 1 / 2: mutants, printed) */
+    struct Arm { const char* name; const char* form; bool rings2; bool neg; int wait = 15; int mut = 0; };
+    long long acts_all = 0, held_all = 0;
+    for (const Arm a : { Arm{ "lsp", "2", false, false }, Arm{ "lso", "524290", false, false }, Arm{ "lso2", "524290", true, false },
+                         Arm{ "lso2w", "524290", true, false, 40 }, Arm{ "lsop", "1572866", true, false },
+                         Arm{ "ng2", "65538", true, true },
+                         Arm{ "m1", "524290", true, true, 15, 1 }, Arm{ "m2w", "524290", true, true, 40, 2 } }) {
+        std::vector<std::string> env = kSplitEnv;
+        for (const char* v : { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0",
+                               "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_TEST_WAIT_MS=15",
+                               "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1", "RADIANCE_PP_LONG_BG=2", "RADIANCE_PP_LEAD_SEG=1" })
+            env.push_back(v);
+        env.push_back("RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=" + std::to_string(a.wait));
+        env.push_back(std::string("RADIANCE_PP_LEAD_SEG_FORM=") + a.form);
+        if (a.rings2) env.push_back("RADIANCE_PP_LEAD_SEG_RINGS=2");
+        if (a.mut) env.push_back("RADIANCE_PP_LSO_TEST_RULES=" + std::to_string(a.mut));
+        std::vector<std::string> ex = ext;
+        ex.push_back("--pp-lanes");
+        ex.push_back("4");
+        Serving pp;
+        pp.model = world6().llama_rad;
+        REQUIRE(pp.start("2,4", ex, env));
+        const std::vector<std::vector<int32_t>> got = d95_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        CHECK_EQ(pp.lead.finish(60), 0);
+        CHECK_EQ(pp.fol.finish(30), 0);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long checks = -1, kdiff = -1;
+        if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+            if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+        const bool notowner = flog.find("NOT the owner's bytes") != std::string::npos;
+        long long pieces = 0;
+        for (size_t at = llog.find("lever LBG (fn4 pp_long_bg, tp8 loop P59b): "); at != std::string::npos;
+             at = llog.find("lever LBG (fn4 pp_long_bg, tp8 loop P59b): ", at + 1)) {
+            int n = 0;
+            if (std::sscanf(llog.c_str() + at, "lever LBG (fn4 pp_long_bg, tp8 loop P59b): %d piece(s)", &n) == 1) pieces += n;
+        }
+        long long steps = -1, parts = -1;
+        if (const size_t at = llog.rfind(" BG steps ran their leader parts in "); at != std::string::npos)
+            if (const size_t b = llog.rfind("two-node pipeline: ", at); b != std::string::npos)
+                (void)std::sscanf(llog.c_str() + b, "two-node pipeline: %lld BG steps ran their leader parts in %lld segments", &steps, &parts);
+        long long guard = -1;
+        const char* gkey = " steps ran their parts whole by the position-order guard";
+        if (const size_t at = llog.rfind(gkey); at != std::string::npos)
+            if (const size_t b = llog.rfind(", ", at); b != std::string::npos) guard = std::atoll(llog.c_str() + b + 2);
+        long long n = -1, nh = -1, fl = -1, fsegs = -1, tw = -1, fresh = -1;
+        const std::string lkey = "two-node pipeline: lever LSO (pp_lead_seg + 524288, tp8 loop D95)";
+        const bool lso_line = llog.find(lkey) != std::string::npos;
+        if (const size_t at = llog.rfind(lkey); at != std::string::npos)
+            if (const size_t b = llog.find(": ", at + lkey.size()); b != std::string::npos)
+                (void)std::sscanf(llog.c_str() + b, ": %lld steps carrying a piece of a longer prompt ran their leader parts in segments in "
+                                                    "position order (%lld of them their head), %lld heads first issued another step's "
+                                                    "remaining head segments of one of their requests (%lld segments), %lld tail starts",
+                                  &n, &nh, &fl, &fsegs, &tw);
+        if (const size_t at = llog.rfind(" BG steps of whole fresh prompts ran whole by + 1048576"); at != std::string::npos)
+            if (const size_t b = llog.rfind("; ", at); b != std::string::npos) fresh = std::atoll(llog.c_str() + b + 2);
+        const bool start_line = llog.find("pp_lead_seg + 524288 = lever LSO (tp8 loop D95): ON at start") != std::string::npos;
+        fprintf(stderr, "    %-5s (form %s%s, pacing %d ms%s): %d of %zu requests differ; KV-copy checks %lld, %lld differ%s; LBG pieces %lld; leader: "
+                        "%lld BG steps in %lld segments, the F81 guard kept %lld whole; LSO: %lld piece steps in segments (%lld heads), %lld heads "
+                        "flushed another's head segments (%lld segments), %lld tail starts held\n",
+                a.name, a.form, a.rings2 ? ", two rings" : "", a.wait, a.mut == 1 ? ", MUTANT no rule 1" : a.mut == 2 ? ", MUTANT no rule 2" : "",
+                differ, ref.size(), checks, kdiff, notowner ? " (NOT the owner's bytes)" : "", pieces, steps, parts, guard, n, nh, fl, fsegs, tw);
+        CHECK(pieces > 0);
+        CHECK(steps >= 0);
+        if (a.neg) {   /* F81's form / LSO's mutants: printed (the host's timing decides whether the reorder lands) */
+            CHECK_EQ(guard, 0LL);
+            if (a.mut) {
+                CHECK(lso_line);
+                if (a.mut == 1) CHECK_EQ(fl, 0LL);
+                if (a.mut == 2) CHECK_EQ(tw, 0LL);
+            } else {
+                CHECK(!lso_line);
+            }
+            continue;
+        }
+        CHECK_EQ(differ, 0);
+        CHECK(checks > 0);
+        CHECK_EQ(kdiff, 0LL);
+        CHECK(!notowner);
+        if (std::strcmp(a.name, "lsp") == 0) {
+            CHECK(guard > 0);      /* the pieces kept whole */
+            CHECK(!lso_line);
+            CHECK(!start_line);
+        } else {
+            CHECK(start_line);
+            CHECK(lso_line);
+            CHECK(n > 0);
+            CHECK(nh > 0);
+            CHECK(nh <= n);
+            CHECK(fsegs >= fl);
+            if (std::strcmp(a.name, "lsop") == 0) {   /* pieces only: every segmented BG step is LSO's, whole newcomers whole */
+                fprintf(stderr, "    lsop: %lld whole fresh BG steps kept whole by + 1048576\n", fresh);
+                CHECK_EQ(steps, n);
+                CHECK(fresh > 0);
+            } else {
+                CHECK_EQ(fresh, 0LL);
+            }
+            acts_all += std::max(0LL, fl) + std::max(0LL, tw);
+            held_all += std::max(0LL, tw);
+        }
+        if (differ || kdiff) fprintf(stderr, "    leader:\n%s\n", tail(llog, 40).c_str());
+    }
+    fprintf(stderr, "    LSO's order rules acted %lld times over the four LSO arms (%lld tail starts held by rule 2)\n", acts_all, held_all);
+    CHECK(acts_all > 0);
+}
+
+/* tp8 loop D95 (lever LSO) beside the admission levers BEST serves, on DECODE's H1 host family with STATE AT A CUT (P77's bed): Claude
+ * Code-shaped FOLLOW-UP TURNS whose rests run 3-5 chunks of 64 (LBG 2 lends them to the BG lanes as pieces while the home decodes; RBG
+ * 2 lends a hit's restore, SNH 1 saves a follow-up turn's snapshot by node part, WSH 258) at W(2,3) of the four-layer llama under
+ * RADIANCE_LLAMA_TEST_SWA=24 (window snapshots restored on both nodes; the leader's head [0, 2) holds LEAD_SEG=1's boundary 1), the KV
+ * copy checked every trunk step, the leader's segments paced 15 ms. Arms: the levers without LSO (pp_lead_seg 2: the guard keeps the
+ * pieces whole) and with it (524290): every request = one process's tokens with the prefix cache OFF, KV copies byte-equal; LSO's run
+ * line counts its pieces in segments (printed: how many arise is the load's timing) -- a piece carrying a snapshot restore or a snap_head
+ * entry stays whole by LSO's piece check / PREFILL's snap_head check, which read the planning lane's plan (c078a805's re-select). */
+TEST(d95b_lso_beside_rbg_snh_wsh_on_a_state_cut_serves_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> swa = { "RADIANCE_LLAMA_TEST_SWA=24" };
+    const std::vector<int32_t> head = prompt_ids(9531, 300);
+    auto plus = [&](int seed, int n) {
+        std::vector<int32_t> v = head;
+        for (int32_t x : prompt_ids(seed, n)) v.push_back(x);
+        return v;
+    };
+    const std::vector<int32_t> f1 = plus(9532, 200), f2 = plus(9533, 300), f3 = plus(9534, 150);
+    auto load = [&](int port) {
+        std::vector<std::vector<int32_t>> out(9);
+        out[0] = complete(port, head, 8);   /* primes the head's snapshots */
+        std::vector<std::future<void>> cl;
+        cl.push_back(std::async(std::launch::async, [&] { out[1] = complete(port, prompt_ids(9535, 90), 160); }));
+        cl.push_back(std::async(std::launch::async, [&] { out[2] = complete(port, prompt_ids(9536, 70), 160); }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        cl.push_back(std::async(std::launch::async, [&] { out[3] = complete(port, f1, 12); }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        cl.push_back(std::async(std::launch::async, [&] { out[4] = complete(port, prompt_ids(9537, 50), 10); }));
+        cl.push_back(std::async(std::launch::async, [&] { out[5] = complete(port, f2, 12); }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        cl.push_back(std::async(std::launch::async, [&] { out[6] = complete(port, prompt_ids(9538, 56), 10); }));
+        cl.push_back(std::async(std::launch::async, [&] { out[7] = complete(port, f3, 12); }));
+        cl.push_back(std::async(std::launch::async, [&] { out[8] = complete(port, plus(9539, 240), 12); }));
+        for (auto& f : cl) f.get();
+        return out;
+    };
+    const std::vector<std::string> ext = { "--max-num-seqs", "12", "--max-num-batched-tokens", "64", "--max-model-len", "1024",
+                                           "--checkpoint-interval", "64" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", cat(ext, { "--no-prefix-cache" }), swa));
+        ref = load(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    const std::vector<std::string> base_env = { "RADIANCE_LLAMA_TEST_SWA=24", "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_SEG_LAYERS=1",
+                                                "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_SEG_AHEAD=0",
+                                                "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_LLAMA_PP_KVCOPY=1",
+                                                "RADIANCE_PP_KV_CHECK=1", "RADIANCE_PP_BG_RESTORE=2", "RADIANCE_PP_LONG_BG=2",
+                                                "RADIANCE_PP_SNAP_HEAD=1", "RADIANCE_PP_WAIT_STEAL=258", "RADIANCE_PP_LEAD_SEG=1",
+                                                "RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=15" };
+    for (const char* form : { "2", "524290" }) {
+        Serving sv;
+        REQUIRE(sv.start("2,3", cat(ext, { "--pp-lanes", "4" }), cat(base_env, { std::string("RADIANCE_PP_LEAD_SEG_FORM=") + form })));
+        const std::vector<std::vector<int32_t>> got = load(sv.port);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long rs = -1, sa = -1, wb = -1;
+        if (const size_t at = flog.find("checkpoint restore(s) and "); at != std::string::npos)
+            if (const size_t ls = flog.rfind("follower: ", at); ls != std::string::npos)
+                std::sscanf(flog.c_str() + ls, "follower: %lld checkpoint restore(s) and %lld save(s) mirrored from the leader's steps, "
+                                               "%lld window", &rs, &sa, &wb);
+        long long checks = -1, kdiff = -1;
+        if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+            if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+        const bool kv_equal = flog.find("NOT the owner's bytes") == std::string::npos;
+        auto part = [&](const char* key) {   /* the last run-end line's part from `key` to its ';' */
+            const size_t at = llog.rfind(key);
+            if (at == std::string::npos) return std::string("(none)");
+            const size_t e = llog.find_first_of(";\n", at + 1);
+            return llog.substr(at, (e == std::string::npos ? llog.size() : e) - at);
+        };
+        long long guard = -1;
+        if (const size_t at = llog.rfind(" steps ran their parts whole by the position-order guard"); at != std::string::npos)
+            if (const size_t b = llog.rfind(", ", at); b != std::string::npos) guard = std::atoll(llog.c_str() + b + 2);
+        fprintf(stderr, "    W(2,3) 4 lanes BG 2, window 24, RBG 2 + LBG 2 + SNH 1 + WSH 258, pp_lead_seg %s: %d of %zu requests differ from one "
+                        "process (cache off); KV copy %s (%lld checks, %lld differ); the follower mirrored %lld restore(s), %lld save(s); guard "
+                        "kept %lld whole; %s | %s | %s\n", form, differ, ref.size(), kv_equal ? "byte-equal" : "DIFFERS", checks, kdiff, rs, sa,
+                guard, part("lever LSO (pp_lead_seg + 524288, tp8 loop D95): ").c_str(), part("lever RBG (fn4 pp_bg_restore").c_str(),
+                part("lever SNH (fn4 pp_snap_head").c_str());
+        if (differ || !kv_equal) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK(kv_equal);
+        CHECK(rs > 0);
+        CHECK(checks > 0);
+        CHECK_EQ(kdiff, 0LL);
+        CHECK(llog.find("tp8 loop P67, lever RBG") != std::string::npos);
+        if (std::strcmp(form, "524290") == 0) CHECK(llog.find("pp_lead_seg + 524288 = lever LSO (tp8 loop D95): ON at start") != std::string::npos);
+    }
+}

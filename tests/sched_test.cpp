@@ -3795,10 +3795,20 @@ TEST(pp_lead_seg_is_the_leaders_switch_form_and_stride) {
     CHECK(fn4::check("pp_lead_seg", 2 + 131072, &err));
     CHECK(fn4::check("pp_lead_seg", 2 + 8 + 80 + 512 + 1024 * 10 + 131072, &err));   /* START DC8's c8 arm: stride 5, SP, N 10 */
     CHECK(fn4::check("pp_lead_seg", 262143 - 5, &err));   /* every bit up to D64, form 2 */
-    /* tp8 loop D64b: + 262144 = with + 131072 the tail in segments too; 524288 refused */
+    /* tp8 loop D64b: + 262144 = with + 131072 the tail in segments too */
     CHECK(fn4::check("pp_lead_seg", 2 + 131072 + 262144, &err));
     CHECK(fn4::check("pp_lead_seg", 524287 - 5, &err));
-    CHECK(!fn4::check("pp_lead_seg", 524288, &err));
+    /* tp8 loop D95: + 524288 = lever LSO (a long prompt's pieces in segments, in position order); 1048576 refused, a bad form with it too */
+    CHECK(fn4::check("pp_lead_seg", 524288, &err));
+    CHECK(fn4::check("pp_lead_seg", 2 + 32 + 1024 * 8 + 524288, &err));   /* the AgentX arm: decode first, stride 2, N 8 */
+    CHECK(fn4::check("pp_lead_seg", 1048575 - 5, &err));
+    /* + 1048576 = LSO's pieces only (whole fresh prompts' BG steps whole); 2097152 refused */
+    CHECK(fn4::check("pp_lead_seg", 2 + 32 + 1024 * 8 + 524288 + 1048576, &err));   /* the AgentX arm, pieces only */
+    CHECK(fn4::check("pp_lead_seg", 2097151 - 5, &err));
+    CHECK(!fn4::check("pp_lead_seg", 2097152, &err));
+    CHECK(!fn4::check("pp_lead_seg", 3 + 524288, &err));
+    CHECK(err.find("+ 524288 = a long prompt's pieces in segments too, in position order (lever LSO, tp8 loop D95)") != std::string::npos);
+    CHECK(err.find("+ 1048576 = segments for those pieces only") != std::string::npos);
     CHECK(!fn4::check("pp_lead_seg", 3 + 131072, &err));
     CHECK(err.find("+ 131072 = a tail band BG step's head in these segments, its tail whole (tp8 loop D64)") != std::string::npos);
     CHECK(err.find("+ 262144 = with + 131072 its tail in segments too, from t - j") != std::string::npos);
