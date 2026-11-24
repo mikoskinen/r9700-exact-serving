@@ -174,6 +174,16 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
     map_.clear(); lru_.clear();
     ck_by_prefix_.clear(); ck_by_session_.clear();
     ++gen_; inc_.clear();   /* tp8 loop P61 */
+    {   /* tp8 loop D93 (lever FWS): RADIANCE_PC_WALK_SKIP=1 -- see set_walk_skip() */
+        const char* w = std::getenv("RADIANCE_PC_WALK_SKIP");
+        set_walk_skip(w && std::atoi(w) == 1);
+        walked_ns_ = 0;
+        fws_n_ = WalkCounts{};
+        if (fws_)
+            RAD_INFO("prefix cache: RADIANCE_PC_WALK_SKIP=1 (tp8 loop D93, lever FWS) -- a trim / evict walk that would find every listed "
+                     "entry still shared (no block fell to one holder since the last walk that visited them all) checks only the entries "
+                     "listed since; the same entries go in the same order as the walk's");
+    }
     /* set_policy() may override this afterwards. */
     policy_ = make_checkpoint_policy(cfg.checkpoint_policy, checkpoint_interval);
     policy_->set_floor(drafter_floor_);
@@ -681,6 +691,7 @@ int PrefixCache::insert_impl(uint64_t session,
             lru_.push_back(h);
             e.lru = std::prev(lru_.end());
             e.in_lru = true;
+            fws_note(h);   /* tp8 loop D93 */
             tiers_->rebound(h, e.blocks, now, b);
             return RAD_OK;
         }
@@ -694,6 +705,7 @@ int PrefixCache::insert_impl(uint64_t session,
         e.lru = std::prev(lru_.end());
         e.in_lru = true;
         map_.emplace(h, std::move(e));
+        fws_note(h);   /* tp8 loop D93 */
         if (b > 0) {
             auto p = map_.find(hs[(size_t)b - 1]);
             if (p != map_.end() && p->second.n_children < 255) ++p->second.n_children;
@@ -890,6 +902,7 @@ int PrefixCache::rebind(const BlockHash& key, const std::vector<int32_t>& blocks
      * No extra retain. */
     Entry& e = it->second;
     e.blocks = blocks;
+    fws_note(key);   /* tp8 loop D93: listed below, or a listed entry's blocks changed */
     for (size_t k = 0; k < entry_groups_.size(); ++k)
         kv_->cache_reserved_block(entry_groups_[k], blocks[k]);
     if (!e.in_lru) {
@@ -939,6 +952,7 @@ bool PrefixCache::republish(const BlockHash& h, Entry& e,
     }
     e.blocks = std::move(mine);
     e.used_ns = now_ns;
+    fws_note(h);   /* tp8 loop D93: listed, or a listed entry's blocks changed */
     /* A host copy of the old bytes is dropped and the new blocks are queued for their own. */
     if (tiers_ && demotable_) tiers_->rebound(h, e.blocks, now_ns, b);
     return true;
@@ -964,11 +978,15 @@ void PrefixCache::release_blocks(const Entry& e) {
 
 int64_t PrefixCache::evict_lru(int64_t n) {
     int64_t done = 0;
+    const bool fws = fws_on();   /* tp8 loop D93 (lever FWS) */
+    if (fws && fws_try(n, &done)) return done;
     /* One pass over the list as it was on entry. An entry a live sequence also holds is in use:
      * it moves to the back, stamped, so the list stays in clock order and the next call does not
      * walk the same shared run. */
     const uint64_t now = rad_mono_ns();
+    ++fws_n_.walks;
     for (int64_t seen = (int64_t)lru_.size(); done < n && seen > 0 && !lru_.empty(); --seen) {
+        ++fws_n_.visited;
         const BlockHash h = lru_.front();
         auto it = map_.find(h);
         if (it == map_.end()) { lru_.pop_front(); continue; }
@@ -996,6 +1014,8 @@ int64_t PrefixCache::evict_lru(int64_t n) {
         ++done;
         ++stats_.evictions;
     }
+    /* tp8 loop D93: short of n = every listed entry visited (the loop ends on seen or an empty list), each one left shared */
+    if (fws) { if (done < n) fws_record(now); else if (n > 0) fws_valid_ = false; }
     return done;
 }
 
@@ -1007,9 +1027,13 @@ int64_t PrefixCache::trim_sparing(int64_t n_entries,
     const bool keep = tiers_ && tiers_->host_on();
     const uint64_t now = rad_mono_ns();
     int64_t done = 0;
+    const bool fws = fws_on() && !spare;   /* tp8 loop D93 (lever FWS) */
+    if (fws && fws_try(n_entries, &done)) return done;
+    ++fws_n_.walks;
     auto it = lru_.begin();
     for (int64_t seen = (int64_t)lru_.size(); it != lru_.end() && done < n_entries && seen > 0;
          --seen) {
+        ++fws_n_.visited;
         const BlockHash h = *it;
         auto m = map_.find(h);
         if (m == map_.end()) { it = lru_.erase(it); continue; }
@@ -1039,7 +1063,66 @@ int64_t PrefixCache::trim_sparing(int64_t n_entries,
         }
         ++done;
     }
+    /* tp8 loop D93: as evict_lru's. A spared walk changes nothing the record says (it evicts only unshared entries) */
+    if (fws) { if (done < n_entries) fws_record(now); else if (n_entries > 0) fws_valid_ = false; }
     return done;
+}
+
+/* tp8 loop D93 (lever FWS): on, and no host tier that could make an entry droppable -- the tiers are attached with zero caps
+ * wherever nothing moves (engine_bringup: a pipeline node), and there droppable() is false for every entry, as without them */
+bool PrefixCache::fws_on() const { return fws_ && (!tiers_ || !tiers_->host_on()); }
+
+/* tp8 loop D93 (lever FWS). Every entry listed when fws_record ran was shared (that walk visited them all and evicted the rest).
+ * With one_holder_drops() unchanged no block fell to one holder since, so they are all shared still, wherever they moved; only
+ * the entries listed (or given other blocks) since can be evictable. A full walk now would splice each shared entry to the back
+ * -- a whole rotation, the order as it was -- and evict the unshared ones it meets, ending short of n when they are fewer than
+ * n: so with u < n unshared among the listed, evicting those u is the walk's result exactly (the pool's free lists are heaps by
+ * block id, the order of the releases leaves no trace), and the walk's stamps are walked_ns_ = now. u >= n: the walk would stop
+ * part way through its rotation; it walks for real. */
+bool PrefixCache::fws_try(int64_t n, int64_t* out) {
+    if (!fws_valid_ || !kv_ || kv_->one_holder_drops() != fws_drops_ || n <= 0) return false;
+    std::vector<BlockHash> ev;
+    std::unordered_set<BlockHash, BlockHashHash> seen;
+    for (const BlockHash& h : fws_fresh_) {
+        if (!seen.insert(h).second) continue;
+        ++fws_n_.listed_checked;
+        auto it = map_.find(h);
+        if (it == map_.end() || !it->second.in_lru || shared_with_live(it->second)) continue;
+        ev.push_back(h);
+        if ((int64_t)ev.size() >= n) return false;
+    }
+    for (const BlockHash& h : ev) {
+        auto it = map_.find(h);
+        Entry& e = it->second;
+        lru_.erase(e.lru);
+        e.in_lru = false;
+        release_blocks(e);
+        if (tiers_) tiers_->forget(h);   /* attached with no host room (a pipeline node): bookkeeping, as the walk's */
+        ghost_note(h, ev_site_);   /* tp8 loop P82's accounting, as the walks note an eviction (merge of D93 onto P82) */
+        map_.erase(it);
+        ++stats_.evictions;
+    }
+    fws_fresh_.clear();
+    walked_ns_ = rad_mono_ns();
+    fws_n_.listed_evicted += (int64_t)ev.size();
+    ++fws_n_.skips;
+    if (kv_->one_holder_drops() != fws_drops_) fws_valid_ = false;   /* not reachable: an unshared entry's blocks were at one */
+    *out = (int64_t)ev.size();
+    return true;
+}
+
+void PrefixCache::fws_record(uint64_t now_ns) {
+    fws_valid_ = kv_ != nullptr;
+    fws_drops_ = kv_ ? kv_->one_holder_drops() : 0;
+    fws_fresh_.clear();
+    walked_ns_ = now_ns;
+}
+
+std::string PrefixCache::walk_summary() const {
+    return fmt("prefix cache LRU walks (tp8 loop D93 lever FWS, RADIANCE_PC_WALK_SKIP=%d): %lld walks visited %lld entries; "
+               "%lld calls answered without a walk (%lld entries listed since checked, %lld of them evicted)",
+               fws_ ? 1 : 0, (long long)fws_n_.walks, (long long)fws_n_.visited, (long long)fws_n_.skips,
+               (long long)fws_n_.listed_checked, (long long)fws_n_.listed_evicted);
 }
 
 int64_t PrefixCache::drop_clean() {
@@ -1098,6 +1181,7 @@ void PrefixCache::clear() {
     map_.clear();
     lru_.clear();
     drop_wait_.clear();
+    fws_valid_ = false; fws_fresh_.clear();   /* tp8 loop D93 */
     /* STALESNAP (14.11.2026): the snapshots go with the entries they rest on. A snapshot kept
      * through a reset is still found by its chain key, and a later chain over the same tokens
      * resumes there on whatever rows it now holds: an earlier reply's decode rows, which round
@@ -1394,7 +1478,7 @@ int64_t PrefixCache::expire(uint64_t now_ns, uint64_t ttl_ns) {
         auto it = map_.find(h);
         if (it == map_.end()) { lru_.pop_front(); continue; }
         Entry& e = it->second;
-        if (e.used_ns >= cutoff) break;
+        if (entry_used(e) >= cutoff) break;   /* tp8 loop D93: the walks' stamp */
         if (shared_with_live(e)) ++gen_;   /* tp8 loop P61: a running prompt's entry; its next incremental publish goes whole */
         lru_.pop_front();
         e.in_lru = false;
@@ -1426,7 +1510,7 @@ int64_t PrefixCache::expire(uint64_t now_ns, uint64_t ttl_ns) {
         const Ckpt& c = kvp.second;
         if (!c.valid || handed(kvp.first) || reserved(kvp.first)) continue;
         auto e = map_.find(kvp.first);
-        const uint64_t used = std::max(c.used_ns, e == map_.end() ? 0 : e->second.used_ns);
+        const uint64_t used = std::max(c.used_ns, e == map_.end() ? 0 : entry_used(e->second));   /* tp8 loop D93 */
         if (used < cutoff) gone.push_back(kvp.first);
     }
     for (const BlockHash& h : gone) {

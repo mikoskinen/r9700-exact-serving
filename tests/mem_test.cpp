@@ -9273,3 +9273,168 @@ TEST(p63_the_prefix_hash_memo_gives_the_hash_from_block_zero) {
     std::printf("    p63: the same with 2-token entries (DeepSeek's): %.2f ms from block 0 (the last 4096-row chunk's 2 snapshots x reserve + commit "
                 "%.2f ms), %.2f ms with the memo (%.3f ms)\n", ms2[0], last_chunk[0], ms2[1], last_chunk[1]);
 }
+
+/* tp8 loop D93 (lever FWS, RADIANCE_PC_WALK_SKIP=1): the prefix cache skips a trim / evict walk that cannot free anything, and
+ * answers one where only entries listed since its last full walk can be free -- with the SAME result as the walk. Two caches
+ * driven alike, one skipping: after every step the LRU order, the size, the evictions, every call's return, the pool's free
+ * blocks and what an expiry under a TTL takes are equal; the skipping cache's walks visit far fewer entries. (Without the idle
+ * tiers an entry is listed by a publisher that holds its blocks, so the list answers 'shared' and its evict branch is a guard.) Mutations caught
+ * (by hand, round 90): fws_try ignoring one_holder_drops() -> a freed sequence's entries stay (the 'released' step differs);
+ * expire() reading e.used_ns instead of entry_used() -> the TTL step takes the shared entries the walk stamped. */
+static bool fws_publish(Fixture& f, uint64_t id, const std::vector<int32_t>& tokens, int64_t* evicted) {
+    CHECK_OK(f.kv.add_sequence(id));
+    while (f.kv.ensure(id, (int64_t)tokens.size()) < 0) {
+        const int64_t k = f.pc.evict_lru(3);
+        *evicted += k;
+        if (k <= 0) { f.kv.free_sequence(id); return false; }
+    }
+    std::vector<std::vector<int32_t>> bt;
+    for (int32_t g : f.pc.cached_groups()) bt.push_back(f.kv.block_table(id, g));
+    CHECK_OK(f.pc.insert(id, tokens, {}, bt, (int64_t)tokens.size()));
+    return true;
+}
+
+static void fws_same(Fixture& a, Fixture& b, const char* what, int step) {
+    const auto oa = a.pc.lru_order(), ob = b.pc.lru_order();
+    const bool same = oa == ob && a.pc.size() == b.pc.size() && a.pc.stats().evictions == b.pc.stats().evictions &&
+                      a.kv.free_blocks(G_FULL) == b.kv.free_blocks(G_FULL) && a.pc.stats().expired == b.pc.stats().expired;
+    if (!same)
+        std::printf("    fws: step %d (%s) differs: lru %zu / %zu, size %lld / %lld, evictions %lld / %lld, free %lld / %lld, expired %lld / %lld\n",
+                    step, what, oa.size(), ob.size(), (long long)a.pc.size(), (long long)b.pc.size(),
+                    (long long)a.pc.stats().evictions, (long long)b.pc.stats().evictions, (long long)a.kv.free_blocks(G_FULL),
+                    (long long)b.kv.free_blocks(G_FULL), (long long)a.pc.stats().expired, (long long)b.pc.stats().expired);
+    CHECK(same);
+}
+
+TEST(fws_the_cache_skips_a_walk_that_cannot_free_anything) {
+    for (int lin = 0; lin < 2; ++lin) {
+        Fixture a, b;
+        CHECK_OK(a.build(lin == 1));
+        CHECK_OK(b.build(lin == 1));
+        CHECK(!a.pc.walk_skip());
+        b.pc.set_walk_skip(true);
+        uint64_t rng = 0x9e3779b97f4a7c15ull ^ (uint64_t)lin;
+        auto rnd = [&](uint64_t m) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng % m; };
+        std::vector<uint64_t> live;
+        std::vector<std::vector<int32_t>> convs;
+        uint64_t next_id = 1;
+        int64_t ret_a = 0, ret_b = 0, futile_a = 0;
+        const uint64_t ttl = 1000000000ull * 3600;
+        /* 1. scripted: three conversations held by live sequences; every walk is futile until one is freed */
+        for (int c = 0; c < 3; ++c) {
+            convs.push_back(tok_run(1000 * (c + 1), 64));
+            int64_t ea = 0, eb = 0;
+            CHECK(fws_publish(a, next_id, convs.back(), &ea));
+            CHECK(fws_publish(b, next_id, convs.back(), &eb));
+            live.push_back(next_id++);
+        }
+        for (int k = 0; k < 20; ++k) {
+            CHECK_EQ(a.pc.evict_lru(4), 0ll);
+            CHECK_EQ(b.pc.evict_lru(4), 0ll);
+            CHECK_EQ(a.pc.trim(4), 0ll);
+            CHECK_EQ(b.pc.trim(4), 0ll);
+        }
+        fws_same(a, b, "futile", 0);
+        const int64_t va = a.pc.walk_counts().visited, vb = b.pc.walk_counts().visited;
+        CHECK_EQ(a.pc.walk_counts().walks, 40ll);
+        CHECK_EQ(b.pc.walk_counts().walks, 1ll);                  /* the first call's walk; the 39 after it skip */
+        CHECK_EQ(b.pc.walk_counts().skips, 39ll);
+        CHECK_EQ(va, 40ll * a.pc.size());
+        CHECK_EQ(vb, b.pc.size());
+        /* the walks' stamps: an expiry whose cutoff falls after the first walk keeps every entry in both (the off cache's walks
+         * stamped them; the skipping cache reads walked_ns_) */
+        const uint64_t t_mid = rad_mono_ns();
+        for (int k = 0; k < 2; ++k) { CHECK_EQ(a.pc.evict_lru(2), 0ll); CHECK_EQ(b.pc.evict_lru(2), 0ll); }
+        CHECK_EQ(a.pc.expire(t_mid + ttl, ttl), 0ll);
+        CHECK_EQ(b.pc.expire(t_mid + ttl, ttl), 0ll);
+        fws_same(a, b, "ttl after futile walks", 1);
+        /* a released conversation: its entries fall to the cache alone (one_holder_drops moves) -> the next call walks and frees */
+        a.kv.free_sequence(live[1]);
+        b.kv.free_sequence(live[1]);
+        live.erase(live.begin() + 1);
+        ret_a = a.pc.evict_lru(2);
+        ret_b = b.pc.evict_lru(2);
+        CHECK_EQ(ret_a, 2ll);
+        CHECK_EQ(ret_b, 2ll);
+        fws_same(a, b, "released", 2);
+        /* a conversation published by a sequence that is then freed: only listed entries can be free -> answered from the list */
+        convs.push_back(tok_run(9000, 32));
+        {
+            int64_t ea = 0, eb = 0;
+            CHECK(fws_publish(a, next_id, convs.back(), &ea));
+            CHECK(fws_publish(b, next_id, convs.back(), &eb));
+            CHECK_EQ(ea, eb);
+            live.push_back(next_id++);
+        }
+        while (a.pc.evict_lru(8) > 0) {}      /* the released conversation's rest */
+        while (b.pc.evict_lru(8) > 0) {}
+        fws_same(a, b, "drained", 3);
+        const int64_t sk = b.pc.walk_counts().skips;
+        CHECK_EQ(a.pc.evict_lru(8), 0ll);     /* the new one's sequence still holds it */
+        CHECK_EQ(b.pc.evict_lru(8), 0ll);
+        CHECK(b.pc.walk_counts().skips > sk);
+        /* 2. random: publish / free / lookup / evict / trim / expire, compared after every step */
+        std::vector<uint64_t> bounds{ rad_mono_ns() };
+        for (int step = 4; step < 1500; ++step) {
+            const uint64_t op = rnd(100);
+            const char* what = "";
+            if (op < 22) {
+                what = "publish";
+                std::vector<int32_t> t;
+                if (!convs.empty() && rnd(3) > 0) {
+                    t = convs[rnd(convs.size())];
+                    const int extra = 16 * (int)(1 + rnd(3));
+                    for (int i = 0; i < extra; ++i) t.push_back(50000 + (int32_t)(step * 64 + i));
+                } else {
+                    t = tok_run(100000 + step * 100, 16 * (int)(1 + rnd(4)));
+                }
+                if (t.size() > 160) t.resize(160);
+                int64_t ea = 0, eb = 0;
+                const bool pa = fws_publish(a, next_id, t, &ea), pb = fws_publish(b, next_id, t, &eb);
+                CHECK_EQ(pa, pb);
+                CHECK_EQ(ea, eb);
+                if (pa) { live.push_back(next_id); convs.push_back(t); }
+                ++next_id;
+            } else if (op < 40 && !live.empty()) {
+                what = "free";
+                const size_t i = rnd(live.size());
+                a.kv.free_sequence(live[i]);
+                b.kv.free_sequence(live[i]);
+                live.erase(live.begin() + (long)i);
+            } else if (op < 55 && !convs.empty()) {
+                what = "lookup";
+                const auto& t = convs[rnd(convs.size())];
+                CHECK_EQ(a.pc.lookup(t, {}).n_attn_tokens, b.pc.lookup(t, {}).n_attn_tokens);
+            } else if (op < 80) {
+                what = "evict";
+                const int64_t n = 1 + (int64_t)rnd(6);
+                ret_a = a.pc.evict_lru(n);
+                ret_b = b.pc.evict_lru(n);
+                CHECK_EQ(ret_a, ret_b);
+                if (ret_a == 0) ++futile_a;
+            } else if (op < 97) {
+                what = "trim";
+                const int64_t n = 1 + (int64_t)rnd(6);
+                ret_a = a.pc.trim(n);
+                ret_b = b.pc.trim(n);
+                CHECK_EQ(ret_a, ret_b);
+            } else {
+                /* the cutoff at a step boundary passed (both caches' stamps of one step lie on one side of it) */
+                what = "expire";
+                const uint64_t cut = bounds[bounds.size() - 1 - rnd(std::min<size_t>(bounds.size(), 40))];
+                CHECK_EQ(a.pc.expire(cut + ttl, ttl), b.pc.expire(cut + ttl, ttl));
+            }
+            fws_same(a, b, what, step);
+            bounds.push_back(rad_mono_ns());
+        }
+        const auto wa = a.pc.walk_counts(), wb = b.pc.walk_counts();
+        std::printf("    fws (%s): off %lld walks / %lld entries visited (%lld futile evict calls); FWS %lld walks / %lld visited, %lld calls answered "
+                    "without a walk (%lld listed entries checked, %lld evicted); %lld entries, %lld live sequences at the end\n",
+                    lin ? "with linear state" : "attention only", (long long)wa.walks, (long long)wa.visited, (long long)futile_a,
+                    (long long)wb.walks, (long long)wb.visited, (long long)wb.skips, (long long)wb.listed_checked,
+                    (long long)wb.listed_evicted, (long long)a.pc.size(), (long long)live.size());
+        CHECK(wb.visited < wa.visited);
+        CHECK(wb.skips > 0);
+        CHECK(wb.listed_checked > 0);   /* entries listed since a full walk were answered from the list (shared: a publisher holds them) */
+    }
+}

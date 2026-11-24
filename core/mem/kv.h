@@ -299,6 +299,12 @@ public:
      * refcount drops the prefix cache cannot see, so a change tells it a block it saw shared may
      * no longer be. */
     uint64_t seq_frees() const { return seq_frees_; }
+    /* tp8 loop D93 (lever FWS): refcount drops that left a block at ONE holder, over the manager's life (drop_block, every
+     * caller: a sequence's free or preemption, a window's sliding drop, a copy-on-write, a rollback, the cache's own release).
+     * An entry of the prefix cache that every walk found shared becomes evictable only through such a drop (its last block
+     * shared falls to the cache alone) or by being listed anew, so an unchanged count tells the cache that a walk would free
+     * nothing. */
+    uint64_t one_holder_drops() const { return one_holder_drops_; }
 
     /* Grow the sequence's mapping to cover `n_tokens` in every group. Unshares a shared partial
      * block first (copy-on-write) and appends the copy request to the pending list.
@@ -759,6 +765,7 @@ private:
     Pool*    pool_ = nullptr;
     int64_t  loan_ = 0;                     /* tokens lent from the top of every lendable group */
     uint64_t seq_frees_ = 0;
+    uint64_t one_holder_drops_ = 0;          /* tp8 loop D93: see one_holder_drops() */
     std::function<int(int64_t)> reclaim_;
     std::vector<int64_t>  live_;            /* per group: blocks the cache may hand out */
     std::vector<int64_t>  free_usable_;     /* per group: free ids below live_ */
