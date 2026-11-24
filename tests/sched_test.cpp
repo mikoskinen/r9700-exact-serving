@@ -19224,11 +19224,13 @@ TEST(host_spin_the_switch_takes_n_and_sites_and_starts_off) {
     const int sites[4] = { fn4::kSpinBarrier, fn4::kSpinDrafterEnd, fn4::kSpinFrame, fn4::kSpinNap };
     for (int s : sites) CHECK_EQ(fn4::host_spin_ns(s), (int64_t)0);
     std::string err;
-    for (int v : { 0, 1, 255, 256, 4095 }) CHECK(fn4::check("host_spin", v, &err));
-    for (int v : { -1, 4096, 100000 }) {
+    for (int v : { 0, 1, 255, 256, 4095, 4096, 8191 }) CHECK(fn4::check("host_spin", v, &err));   /* tp8 loop D91: + 4096 = lever SAI */
+    for (int v : { -1, 8192, 100000 }) {
         CHECK(!fn4::check("host_spin", v, &err));
         CHECK(err.find("host_spin takes N + 256 x M") != std::string::npos);
+        CHECK(err.find("lever SAI") != std::string::npos);
     }
+    CHECK(!fn4::ship_after_issue());
     CHECK(DstSwitches::set("host_spin", 20));
     CHECK_EQ(fn4::host_spin(), 20);
     CHECK(fn4::state_json().find("\"host_spin\": 20") != std::string::npos);
@@ -19262,8 +19264,18 @@ TEST(host_spin_the_switch_takes_n_and_sites_and_starts_off) {
     /* a change prints the old value's counts and zeroes them */
     CHECK(DstSwitches::set("host_spin", 0));
     CHECK(fn4::spin_line().empty());
-    CHECK(!DstSwitches::set("host_spin", 4096));
+    CHECK(!DstSwitches::set("host_spin", 8192));
     CHECK_EQ(fn4::host_spin(), 0);
+    /* tp8 loop D91 (lever SAI): + 4096 beside N / M, which read as before; 4096 alone spins nowhere */
+    CHECK(DstSwitches::set("host_spin", 4096 + 5 + 256 * fn4::kSpinFrame));
+    CHECK(fn4::ship_after_issue());
+    CHECK_EQ(fn4::host_spin_ns(fn4::kSpinFrame), (int64_t)500000);
+    CHECK_EQ(fn4::host_spin_ns(fn4::kSpinBarrier), (int64_t)0);
+    CHECK(DstSwitches::set("host_spin", 4096));
+    CHECK(fn4::ship_after_issue());
+    for (int s : sites) CHECK_EQ(fn4::host_spin_ns(s), (int64_t)0);
+    CHECK(DstSwitches::set("host_spin", 0));
+    CHECK(!fn4::ship_after_issue());
 }
 
 /* tp8 loop P60 (RADIANCE_PREFIX_RESET_TRIM=1, read at init): a reset drops the same entries, returns the same count and

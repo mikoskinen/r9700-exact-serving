@@ -620,6 +620,16 @@
  *                   order, step, byte or plan rule reads it (rule A). Read at every wait. Unset: the start's RADIANCE_HOST_SPIN
  *                   (the same values; anything else = 0). A follower switch (each node's own threads); one machine takes it too
  *                   (its rank barrier).
+ *                   + 4096 (tp8 loop D91, lever SAI, DECODE round 88; 4096 .. 8191 = any of the above + it): the two-node LEADER
+ *                   issues a whole lane head (Engine::lane_head) BEFORE it sends that step's frame -- the frame is made where
+ *                   it is today (pp_frame, the same bytes from the same state), the ranks are released, and only once they are
+ *                   back does the host send the drafter builds queued and the frame (the link's message order unchanged: the
+ *                   builds, then the frame; X1 may now leave before the frame, lever P27's order). Only when the host's sends
+ *                   happen moves, never a pass, a plan or a byte (rule A). Why: at c1 the leader host's path from the drafter's
+ *                   end to the next head is ~0.46 ms, ~0.31 of it these sends (lq268, D78's parts), while the follower waits
+ *                   ~3.4 ms a step on its card for X1 (lq301): the sends go where the follower has slack. Not where pp_ship owes
+ *                   a KV-copy check before the frame (one lane); M9 / P27's segmented heads keep their own ship. The follower
+ *                   takes the value and ignores the bit.
  *   pp_bg_split     engine, the two-node LEADER's lanes (tp8 loop D62, DECODE round 49; 112 here, after host_spin): how a BG newcomer
  *                   is lent (Scheduler::lane_split_bg) with two BG lanes or more (RADIANCE_PP_BG_LANE >= 2): 0 -- whole, to one BG
  *                   lane (today's program); 1 -- tp8 dev M8's RADIANCE_PP_BG_SPLIT=1: cut at the 512-grid point nearest its middle
@@ -1184,6 +1194,8 @@ int  aql_waitk();
 int  aql_ika();
 /* tp8 loop D61 (host_spin): the switch once set, else RADIANCE_HOST_SPIN at start (0 = every wait blocks at once, as before). */
 int  host_spin();
+/* tp8 loop D91 (lever SAI, host_spin + 4096): the two-node leader issues a whole lane head before it sends that step's frame. */
+bool ship_after_issue();
 /* tp8 loop W9 (aql_cik): the switch once set, else 1 where RADIANCE_AQL_CIK=1 / 2 at start (0 = off); read at every live issue and
  * played packet of a chain-capable kernel (rad::aql's dispatch / PlayRun::put, with lever CIK on). Lever CKW (DRAFTER round 108):
  * N >= 2 = CIK for dispatches of at most N work-items only (wider ones issue / play as IKA kernels). */

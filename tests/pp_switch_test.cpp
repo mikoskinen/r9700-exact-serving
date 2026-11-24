@@ -458,18 +458,39 @@ TEST(host_spin_follows_the_leaders_request_after_dspark_hs) {
     CHECK_EQ(fn4::host_spin(), 20 + 256);
     CHECK_EQ(fn4::host_spin_ns(fn4::kSpinBarrier), (int64_t)2000000);
     CHECK_EQ(fn4::host_spin_ns(fn4::kSpinFrame), (int64_t)0);
+    CHECK(!fn4::ship_after_issue());
     count[(size_t)i] = 2;
-    value[(size_t)i] = 4096;
+    value[(size_t)i] = 8192;   /* tp8 loop D91: 4096 .. 8191 are taken (lever SAI, + 4096), 8192 not */
     CHECK_EQ(fn4::follow(count.data(), value.data(), fn4::kSwitches, taken.data(), &skipped), 0);
     REQUIRE_EQ(skipped.size(), (size_t)1);
-    CHECK(skipped[0].find("host_spin=4096") != std::string::npos);
+    CHECK(skipped[0].find("host_spin=8192") != std::string::npos);
     CHECK(skipped[0].find("host_spin takes N + 256 x M") != std::string::npos);
+    CHECK(skipped[0].find("lever SAI") != std::string::npos);
+    /* tp8 loop D91: + 4096 = lever SAI beside the spin's N / M, which read as before */
     count[(size_t)i] = 3;
+    value[(size_t)i] = 4096 + 20 + 256 * fn4::kSpinBarrier;
+    skipped.clear();
+    CHECK_EQ(fn4::follow(count.data(), value.data(), fn4::kSwitches, taken.data(), &skipped), 1);
+    CHECK(skipped.empty());
+    (void)fn4::apply_pending(2, sw);
+    CHECK_EQ(fn4::host_spin(), 4096 + 20 + 256);
+    CHECK(fn4::ship_after_issue());
+    CHECK_EQ(fn4::host_spin_ns(fn4::kSpinBarrier), (int64_t)2000000);
+    CHECK_EQ(fn4::host_spin_ns(fn4::kSpinFrame), (int64_t)0);
+    count[(size_t)i] = 4;
+    value[(size_t)i] = 4096;
+    CHECK_EQ(fn4::follow(count.data(), value.data(), fn4::kSwitches, taken.data(), &skipped), 1);
+    (void)fn4::apply_pending(3, sw);
+    CHECK(fn4::ship_after_issue());
+    CHECK_EQ(fn4::host_spin_ns(fn4::kSpinBarrier), (int64_t)0);   /* N 0: every wait blocks at once */
+    CHECK_EQ(fn4::host_spin_ns(fn4::kSpinNap), (int64_t)0);
+    count[(size_t)i] = 5;
     value[(size_t)i] = 0;
     skipped.clear();
     CHECK_EQ(fn4::follow(count.data(), value.data(), fn4::kSwitches, taken.data(), &skipped), 1);
-    (void)fn4::apply_pending(2, sw);
+    (void)fn4::apply_pending(4, sw);
     CHECK_EQ(fn4::host_spin(), 0);
+    CHECK(!fn4::ship_after_issue());
 }
 
 /* tp8 loop D62: pp_bg_split (112, after host_spin) is the leader's lanes' (a scheduler switch, as pp_bg_room): a follower that

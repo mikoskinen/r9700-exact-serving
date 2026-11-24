@@ -1050,9 +1050,7 @@ int Engine::pp_ship(const RadBatch* b, bool run, int lane) {
     if (pph_rm_) pph_rm_[PostPhases::kRDraftQ] = rad_mono_ns();   /* tp8 loop D78: the drafter builds sent (a log mark only) */
     /* tp8 S6 (RADIANCE_PP_KV_CHECK=N): every N trunk steps, the copied KV layers' CRCs after the last
      * one, before this step's frame (the follower compares them after its own last step) */
-    if (run && pp_kv_check_every_ > 0 && pp_steps_shipped_ > 0 && pp_steps_shipped_ % pp_kv_check_every_ == 0 &&
-        n_lanes_ <= 1)
-        pp_kv_check_send();
+    if (pp_ship_kv_due(run)) pp_kv_check_send();
     std::vector<uint8_t> head;
     const char* span = nullptr;
     int64_t n = 0;
@@ -1072,6 +1070,62 @@ int Engine::pp_ship(const RadBatch* b, bool run, int lane) {
         pp_link_->note_released((uint64_t)pp_steps_shipped_);
     }
     return RAD_OK;
+}
+
+bool Engine::pp_ship_kv_due(bool run) const {
+    return run && pp_kv_check_every_ > 0 && pp_steps_shipped_ > 0 && pp_steps_shipped_ % pp_kv_check_every_ == 0 && n_lanes_ <= 1;
+}
+
+/* tp8 loop D91 (lever SAI, fn4 host_spin + 4096, the leader): pp_ship(b, true, lane) around a whole head's issue (lane_head). The
+ * frame is made here, where pp_ship makes it (the release's PSK plan, clears, checkpoint words and switch table: the same bytes);
+ * its span is the lane builder's last build, which nothing rewrites before this lane's next build. The drafter builds queued and
+ * the frame go out in pp_ship_after once the ranks are back, in pp_ship's order -- the host's ~0.3 ms of sends (lq268 c1: the
+ * builds 0.21, the frame 0.10 ms a head) then run while the leader's card runs the head and the follower waits on its card for
+ * X1 (~3.4 ms a c1 step, lq301), not between the drafter's end and the head. D78's marks: nothing sent on the head's path. */
+int Engine::pp_ship_make(const RadBatch* b, int lane) {
+    if (!pp_link_) return RAD_OK;
+    if (pp_sai_.on) return RAD_E_STATE;
+    if (pph_rm_) pph_rm_[PostPhases::kRDraftQ] = rad_mono_ns();   /* tp8 loop D78: no drafter build sent on the head's path */
+    const char* span = nullptr;
+    int64_t n = 0;
+    RAD_TRY(pp_frame(b, true, &pp_sai_.head, &span, &n, lane));
+    if (pph_rm_ && pph_) {   /* tp8 loop D78 */
+        pph_->rm_bytes += (int64_t)pp_sai_.head.size() + n;
+        pph_rm_[PostPhases::kRFrame] = rad_mono_ns();
+        pph_rm_[PostPhases::kRSend] = pph_rm_[PostPhases::kRFrame];   /* not sent on the head's path */
+    }
+    pp_sai_.span = span;
+    pp_sai_.span_n = n;
+    pp_sai_.step = b->step;
+    pp_sai_.on = true;
+    return RAD_OK;
+}
+
+int Engine::pp_ship_after() {
+    if (!pp_link_) return RAD_OK;
+    if (!pp_sai_.on) return RAD_E_STATE;
+    pp_sai_.on = false;
+    const uint64_t s0 = rad_mono_ns();
+    pp_sai_builds_ += (int64_t)pp_draft_q_.size();
+    RAD_TRY(pp_draft_flush());
+    const int st = pp_link_->send2(net::kStep, (uint64_t)pp_sai_.step, 1, pp_sai_.head.data(), (int64_t)pp_sai_.head.size(),
+                                   pp_sai_.span, pp_sai_.span_n);
+    pp_sai_.span = nullptr;
+    pp_sai_.span_n = 0;
+    if (st < 0) return st;
+    ++pp_builds_shipped_;
+    ++pp_steps_shipped_;
+    pp_link_->note_released((uint64_t)pp_steps_shipped_);
+    ++pp_sai_n_;
+    pp_sai_ms_ += (double)(rad_mono_ns() - s0) / 1e6;
+    return RAD_OK;
+}
+
+std::string Engine::pp_sai_text() const {
+    return fmt("%lld whole heads issued before their frame was sent (lever SAI, fn4 host_spin + 4096, tp8 loop D91; host_spin %d now): "
+               "the drafter builds + frame sent after the ranks' issue %.3f ms a head on average (%lld builds); %lld heads shipped first "
+               "(a KV-copy check owed before the frame)", (long long)pp_sai_n_, fn4::host_spin(),
+               pp_sai_n_ ? pp_sai_ms_ / (double)pp_sai_n_ : 0.0, (long long)pp_sai_builds_, (long long)pp_sai_kv_);
 }
 
 /* tp8 dev M9: pp_ship(b, true, lane) in two halves -- the drafter builds queued and the step's frame made now (at the step's

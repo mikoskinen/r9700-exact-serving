@@ -674,6 +674,20 @@ private:
     bool lseg_ship_ = false;
     int  pp_ship_hold(const RadBatch* b, int lane);
     int  pp_ship_release(int lane);
+    /* tp8 loop D91 (lever SAI, fn4 host_spin + 4096, the leader): pp_ship(b, true, lane) around a whole head's issue -- the frame
+     * made before the ranks are released (pp_ship_make: pp_frame where pp_ship calls it; the span stays in the lane builder's
+     * ring, which nothing writes before this lane's next build), the drafter builds queued and the frame sent once they are back
+     * (pp_ship_after), in pp_ship's message order. Counted: heads so issued, the ms the sends took after the issue (summed), the
+     * builds sent there, and heads that shipped first because pp_ship owed a KV-copy check before the frame. */
+    struct PpSai { bool on = false; int32_t step = 0; std::vector<uint8_t> head; const char* span = nullptr; int64_t span_n = 0; };
+    PpSai   pp_sai_;
+    int64_t pp_sai_n_ = 0, pp_sai_builds_ = 0, pp_sai_kv_ = 0;
+    double  pp_sai_ms_ = 0;
+    uint64_t pph_issued_ns_[RAD_PP_MAX_LANES] = {};   /* D60's issue mark of a lane's last head under SAI (0: the chain's close) */
+    bool pp_ship_kv_due(bool run) const;
+    int  pp_ship_make(const RadBatch* b, int lane);
+    int  pp_ship_after();
+    std::string pp_sai_text() const;
     bool tail_ahead_ = false;
     int64_t tail_ahead_n_ = 0;   /* model parts issued ahead */
     /* tp8 MERGE (fn4 pp_merge, the leader's; RADIANCE_PP_MERGE its start value; core/sched/lanes.h merge_into / split_from):
