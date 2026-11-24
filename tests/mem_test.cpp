@@ -9536,6 +9536,7 @@ TEST(d98_egn_a_snapshot_is_not_resumed_over_an_entry_erased_under_it_and_indexed
                 const std::vector<int32_t> got = d98_hit_blocks(f, prompt, &h);
                 REQUIRE(got.size() >= 20u);
                 CHECK_EQ(got[0], mine[0]);                            /* the cache's head is request 2's copy */
+                CHECK_EQ(f.pc.probe(prompt, {}), bits == 1 ? 64ll : 320ll);   /* lever SRB's estimate (P87) = the lookup's resume */
                 if (bits != 1) {
                     CHECK_EQ(h.n_linear_tokens, 320);                 /* request 1's state over request 2's bytes (the gap) */
                     CHECK_EQ(f.pc.egn_counts().retired, 0ll);

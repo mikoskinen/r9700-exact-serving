@@ -528,6 +528,9 @@ int64_t PrefixCache::probe(const std::vector<int32_t>& tokens, const std::vector
     if (!enabled_ || tokens.empty() || block_size_ <= 0) return 0;
     const int64_t n_full = (int64_t)tokens.size() / block_size_;
     const std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
+    /* tp8 loop D98: under EGN (bit 1) the estimate passes over the snapshots lookup() would refuse (born kept across a host trip) */
+    const bool refuse = (exact_ & 1) && has_linear_;
+    std::vector<uint64_t> pm;
     int64_t matched = 0;
     for (; matched < n_full; ++matched) {
         const auto it = map_.find(hs[(size_t)matched]);
@@ -535,10 +538,11 @@ int64_t PrefixCache::probe(const std::vector<int32_t>& tokens, const std::vector
         /* an entry the host tier holds counts as cached: the admission restores the chain before its lookup (restorable_from) */
         if (!it->second.in_lru && !(tiers_ && tiers_->resident_off_device(hs[(size_t)matched]))) break;
         if (!same_tokens(it->second, tokens.data() + matched * block_size_)) break;
+        if (refuse) pm.push_back(std::max(pm.empty() ? (uint64_t)0 : pm.back(), it->second.born));
     }
     if (matched * block_size_ >= (int64_t)tokens.size() && matched > 0) --matched;
     if (!has_linear_) return matched * block_size_;
-    const auto b = deepest_ckpt(hs, matched * block_size_);
+    const auto b = refuse ? deepest_ok(hs, matched * block_size_, pm) : deepest_ckpt(hs, matched * block_size_);
     return b == ck_by_prefix_.end() ? 0 : b->second.pos;
 }
 
