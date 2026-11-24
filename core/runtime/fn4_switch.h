@@ -1091,6 +1091,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kSchedBiKpiece, /* IDEAS track lever KPC (ideas/STATE.md item 6): the scheduler, up to k lone pieces before BI5's decode turn */
               kDraftVba,      /* IDEAS track lever VBA (ideas/STATE.md item 5): the scheduler, P verify rows by joint survival */
               kVbaForms,      /* IDEAS track lever VBA: the plugins, a step at two depths in each sequence's alone forms */
+              kChainRows,     /* IDEAS track lever CRW: libr4d, families chained past the 32-row rule (mask) */
               kSwitches };
 static constexpr int kQwenFirst = kNoRoute;
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
