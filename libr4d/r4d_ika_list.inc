@@ -39,6 +39,7 @@
     "ds41_index_topk_split2_kernel",
     "ds41_latent_gather_nv4_kernel",
     "ds41_latent_unpack_nv4_kernel",
+    "dspark_walk_run_kernel",
     "dspark_walk_step_kernel",
     "dspark_walk_w8_kernel",
     "dspark_walk_wm_add_kernel",

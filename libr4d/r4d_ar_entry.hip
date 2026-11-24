@@ -887,6 +887,39 @@ extern "C" int r4d_rad_dspark_walk_step_ag_4rank(const RadArgs* a, RadStream s) 
     return rc;
 }
 
+/* Lever WRP (DRAFTER track round 173): op dspark_walk_run_ag_w8 -- the W8S walk's scoring steps (each with W1P's gather tail) and
+ * the merge as ONE launch (r4d_ds41_walk.hip dspark_walk_run_kernel), on the walk's all_gather instance as W1P (the same key, so the
+ * all_gather, the W1P steps and this op share its counters, flags and slots) with W1P's gather settings (drain 3, acq 0, pub 1).
+ * Its grid barrier's two words: one set an instance (taken at the instance's first launch, kept for its life: a recorded launch keeps
+ * the pointer). */
+extern "C" int r4d_ds41_walk_run_launch(const RadArgs* a, RadStream stream, const long* ps, const long* pf, long my_scratch,
+                                        long my_flags, long seq_ctrs, long slot16, int rank, int drain, int acq, int pub, unsigned* bar);
+extern "C" unsigned* r4d_ds41_walk_run_words(int dev, int spare);
+static std::mutex g_wrp_mu;
+static std::vector<std::pair<const void*, unsigned*>> g_wrp_words;
+extern "C" int r4d_rad_dspark_walk_run_4rank(const RadArgs* a, RadStream s) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 4) return RAD_E_SHAPE;
+    unsigned* bar = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_wrp_mu);
+        for (auto& e : g_wrp_words) if (e.first == in) bar = e.second;
+        if (!bar) {
+            int dev = 0;
+            if (hipGetDevice(&dev) != hipSuccess) return RAD_E_DEVICE;
+            bar = r4d_ds41_walk_run_words(dev, 0);
+            if (!bar) return RAD_E_NOMEM;
+            g_wrp_words.push_back({ in, bar });
+        }
+    }
+    int rc = RAD_OK;
+    R4D_TRY("dspark_walk_run_4rank",
+        rc = r4d_ds41_walk_run_launch(a, s, in->peer_scratch, in->peer_flags, in->my_scratch, in->my_flags, in->my_seq,
+                                      in->slot16, in->rank, 3, 0, 1, bar));
+    return rc;
+}
+
 extern "C" int r4d_rad_ar_gather_8rank(const RadArgs* a, RadStream s) {
     const ArInst* in = nullptr;
     ArCall c;

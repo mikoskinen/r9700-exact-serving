@@ -35,7 +35,11 @@
 // (`form` 1, lever W1b): the block's rows come through LDS as whole 128-byte lines, the same chain a thread.
 #include <hip/hip_runtime.h>
 #include "r4d_ika.h"   // lever IKA (DRAFTER track round 50): R4D_IKA_ENTRY()
+#include <algorithm>
+#include <atomic>
 #include <climits>
+#include <map>
+#include <mutex>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -641,6 +645,230 @@ __global__ __launch_bounds__(kWalkThreads) __attribute__((amdgpu_waves_per_eu(7)
     }
     if constexpr (AG != 0) walk_ag_tail(ag, keys, kpitch, S);
 }
+
+/* Lever WRP (DRAFTER track 24.11.2026 round 173; lever PSF's W3, the walk half): op dspark_walk_run = the W8S WMMA walk's scoring
+ * steps 0 .. steps - 1 AND the last token's merge as ONE launch -- in place of the walk's key fill + `steps` dependent step launches
+ * (W1P: each with its gather tail) + the merge launch. The same G blocks run every step: an agent-scope grid barrier between two steps
+ * (PSF's psf_gsync: bounded, a wait past 2^24 polls is counted in g_walk_run_err and goes on -- never a hang), each step's body
+ * dspark_walk_w8_kernel's line for line (the WLT pins, the same 16 WMMAs in the same K order, an order-free max: the keys do not depend
+ * on G or on which block scores a tile), its gather tail W1P's (walk_run_tail = walk_ag_tail's ticket / seq take / push / handshake /
+ * placement on the step's own planes). Prologue: every step's key slots zeroed (the fill's bytes) + one barrier. The merge: at AG 1
+ * the last step's tail block, while it places each gathered row, takes the row's max key (the merge launch's umax over the ranks) and
+ * writes tokens[s][steps - 1]; at AG 0 (world 1: bench / selftest) the block that leaves last reads the last step's keys. The previous
+ * step's keys / gathered rows (written in this launch by other blocks) are read with agent-scope atomic loads behind the barrier. The
+ * barrier's two words are reset by the block that leaves last. Keys, gathered bytes (padding included) and tokens = the chain's, bit
+ * for bit (rule A); every block must be resident at once (the launch clamps G to the occupancy bound x the processors). */
+__device__ unsigned long long g_walk_run_err;
+struct WalkRunArgs {
+    const float* logits; long lpitch; const int* anchor; long astride;
+    const r4d_u16* pred; const int8_t* succ8; const void* sscale;
+    unsigned long long* keys; long kpitch, kplane;    /* u64 units: step l's slots at keys + l * kplane, a sequence's at + s * kpitch */
+    unsigned long long* gath; long gpitch, gplane;    /* AG 1: the gathered rows (u64 units), step l's at gath + l * gplane */
+    int* tokens; long tpitch;
+    unsigned* bar;                                    /* the grid barrier's two words (count, leavers) */
+    int S, steps, V, N, voff, world;
+};
+__device__ __forceinline__ void walk_run_gsync(unsigned* bar, unsigned target) {
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __hip_atomic_fetch_add(bar, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        unsigned n = 0;
+        while (__hip_atomic_load(bar, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < target) {
+            __builtin_amdgcn_s_sleep(0);
+            if (++n > (1u << 24)) { atomicAdd(&g_walk_run_err, 1ull); break; }
+        }
+    }
+    __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+}
+/* walk_ag_tail on step `keys` / `out` (gathered rows of this step, int4 units at g.dp16 a row); MERGE: the tail block also writes
+ * tokens[s][col] = the token of the row's max key (the merge launch's umax over the ranks' slots, the same u64s). */
+template <int MERGE>
+__device__ __forceinline__ void walk_run_tail(const WalkAg& g, int4* __restrict__ out, unsigned long long* __restrict__ keys, long kpitch,
+                                              int S, int* __restrict__ tokens, long tpitch, int col) {
+    __shared__ unsigned int s_last, s_seq, s_slot;
+    const int tid = threadIdx.x, nt = blockDim.x;
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) s_last = atomicAdd((unsigned int*)(keys + 1), 1u) == gridDim.x - 1u ? 1u : 0u;
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();
+    walk_ag_seq_take(g.seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
+    const unsigned int sq = s_seq;
+    const int parity = (int)s_slot;
+    int4* ps[3];
+#pragma unroll
+    for (int p = 0; p < 3; ++p) ps[p] = g.peers.scratch[p] + ((size_t)parity * 4 + g.rank) * (size_t)g.slot16;
+    for (int k = tid; k < S; k += nt) {
+        const unsigned long long kk = __hip_atomic_load(&keys[(long)k * kpitch], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const int4 v = make_int4((int)(unsigned)(kk & 0xffffffffull), (int)(unsigned)(kk >> 32), 0, 0);
+#pragma unroll
+        for (int p = 0; p < 3; ++p) ps[p][k] = v;
+    }
+    r4d_ar_handshake<4>(g.peers, g.my_flags, 0, g.rank, 2u * sq, g.drain, g.acq, g.pub);
+    for (int k = tid; k < S; k += nt) {
+        const unsigned long long kk = __hip_atomic_load(&keys[(long)k * kpitch], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const int4 v = make_int4((int)(unsigned)(kk & 0xffffffffull), (int)(unsigned)(kk >> 32), 0, 0);
+        unsigned long long km = 0ull;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int4 u = r == g.rank ? v : g.my_base[((size_t)parity * 4 + r) * (size_t)g.slot16 + k];
+            out[(long)k * g.dp16 + r] = u;
+            km = walk_umax(km, ((unsigned long long)(unsigned)u.y << 32) | (unsigned long long)(unsigned)u.x);
+        }
+        if constexpr (MERGE != 0) tokens[(long)k * tpitch + col] = walk_token(km);
+    }
+}
+template <int LE, int SBF, int AG>
+__global__ __launch_bounds__(kWalkThreads) __attribute__((amdgpu_waves_per_eu(7))) void dspark_walk_run_kernel(const WalkRunArgs A,
+                                                                                                              const WalkAg ag) {
+    R4D_IKA_ENTRY();
+    __shared__ int sprev[16];
+    __shared__ unsigned long long sbest[16 * kWalkWaves];
+    __shared__ unsigned s_out;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, nl = lane & 15, h = lane >> 4;
+    const int ntile = (A.N + 15) >> 4, S = A.S, steps = A.steps, V = A.V, N = A.N, voff = A.voff;
+    const long lpitch = A.lpitch, kpitch = A.kpitch;
+    const float* __restrict__ logits = A.logits;
+    const int8_t* __restrict__ succ8 = A.succ8;
+    const unsigned G = gridDim.x;
+    unsigned nb = 0;
+    {   /* the walk's fill: every step's 16-byte key slots (the ticket's padding word included) */
+        r4d_u32x4* kz = (r4d_u32x4*)A.keys;
+        const long slots = (long)steps * A.kplane / 2;
+        for (long i = (long)blockIdx.x * kWalkThreads + tid; i < slots; i += (long)G * kWalkThreads) kz[i] = r4d_u32x4{ 0u, 0u, 0u, 0u };
+    }
+    walk_run_gsync(A.bar, G * ++nb);
+#pragma unroll 1
+    for (int step = 0; step < steps; ++step) {
+        if (step > 0) walk_run_gsync(A.bar, G * ++nb);
+        unsigned long long* keys = A.keys + (long)step * A.kplane;
+        for (int g0 = 0; g0 < S; g0 += 16) {
+            const int ng = S - g0 < 16 ? S - g0 : 16;
+            if (tid < ng) {
+                const int s = g0 + tid;
+                int p;
+                if (step == 0) {
+                    p = A.anchor[(long)s * A.astride];
+                } else {
+                    unsigned long long k = 0ull;
+                    if constexpr (AG != 0) {
+                        const unsigned long long* pv = A.gath + (long)(step - 1) * A.gplane + (long)s * A.gpitch;
+                        for (int w = 0; w < A.world; ++w)
+                            k = walk_umax(k, __hip_atomic_load(&pv[2 * w], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+                    } else {
+                        k = __hip_atomic_load(&A.keys[(long)(step - 1) * A.kplane + (long)s * kpitch], __ATOMIC_RELAXED,
+                                              __HIP_MEMORY_SCOPE_AGENT);
+                    }
+                    p = walk_token(k);
+                    if (blockIdx.x == 0) A.tokens[(long)s * A.tpitch + step - 1] = p;
+                }
+                sprev[tid] = p;
+            }
+            __syncthreads();
+            r4d_u32x4 af[16];
+            {
+                const int p = nl < ng ? sprev[nl] : -1;
+                const bool ok = p >= 0 && p < V;
+                const r4d_u16* pr = A.pred + (long)(ok ? p : 0) * kWmR + 128 * h;
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    r4d_u32x4 z = { 0u, 0u, 0u, 0u };
+                    if (ok) z = *(const r4d_u32x4*)(pr + 8 * j);
+                    af[j] = z;
+                }
+            }
+            unsigned long long best[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) best[i] = 0ull;
+            for (int t = blockIdx.x * kWalkWaves + wave; t < ntile; t += gridDim.x * kWalkWaves) {
+                const int v = t * 16 + nl;
+                const bool vl = v < N;
+                const long row = (long)(voff + (vl ? v : 0));
+                float lg[8];
+                if constexpr (LE != 0) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int sl = 8 * h + i;
+                        lg[i] = (vl && sl < ng) ? logits[(long)((g0 + sl) * steps + step) * lpitch + v] : 0.0f;
+                    }
+                }
+                const int8_t* sr = succ8 + row * kWmR + 128 * h;
+                r4d_u32x4 qb[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) qb[j] = *(const r4d_u32x4*)(sr + 16 * j);
+                float scv = SBF ? __uint_as_float((uint32_t)((const r4d_u16*)A.sscale)[row] << 16) : ((const float*)A.sscale)[row];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) asm volatile("" : "+v"(qb[j]));   /* lever WLT's pins (dspark_walk_w8_kernel) */
+                asm volatile("" : "+v"(scv));
+                walk_v8f c = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const uint32_t w0 = qb[j >> 1][2 * (j & 1)], w1 = qb[j >> 1][2 * (j & 1) + 1];
+                    r4d_u32x4 b;
+                    b[0] = walk_pk_i8(w0, 0);
+                    b[1] = walk_pk_i8(w0, 2);
+                    b[2] = walk_pk_i8(w1, 0);
+                    b[3] = walk_pk_i8(w1, 2);
+                    c = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(__builtin_bit_cast(walk_v8bf, af[j]), __builtin_bit_cast(walk_v8bf, b), c);
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int sl = 8 * h + i;
+                    if (vl && sl < ng) {
+                        const float l = LE != 0 ? lg[i] : logits[(long)((g0 + sl) * steps + step) * lpitch + v];
+                        const float m = scv * c[i];
+                        const float sc = l + m;
+                        best[i] = walk_umax(best[i], walk_key(sc, voff + v));
+                    }
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                unsigned long long k = best[i];
+#pragma unroll
+                for (int o = 8; o > 0; o >>= 1) {
+                    const unsigned hi = __shfl_xor((unsigned)(k >> 32), o, 32);
+                    const unsigned lo = __shfl_xor((unsigned)(k & 0xffffffffull), o, 32);
+                    k = walk_umax(k, ((unsigned long long)hi << 32) | lo);
+                }
+                if (nl == 0) sbest[(8 * h + i) * kWalkWaves + wave] = k;
+            }
+            __syncthreads();
+            if (tid < ng) {
+                unsigned long long k = 0ull;
+                for (int w = 0; w < kWalkWaves; ++w) k = walk_umax(k, sbest[tid * kWalkWaves + w]);
+                if (k) atomicMax(&keys[(long)(g0 + tid) * kpitch], k);
+            }
+            __syncthreads();
+        }
+        if constexpr (AG != 0) {
+            int4* out = (int4*)(A.gath + (long)step * A.gplane);
+            if (step == steps - 1) walk_run_tail<1>(ag, out, keys, kpitch, S, A.tokens, A.tpitch, steps - 1);
+            else walk_run_tail<0>(ag, out, keys, kpitch, S, A.tokens, A.tpitch, 0);
+        }
+    }
+    /* leave: the last block out resets the barrier's words; at AG 0 it also writes the last token (the merge) */
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) s_out = __hip_atomic_fetch_add(A.bar + 1, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == G - 1u ? 1u : 0u;
+    __syncthreads();
+    if (!s_out) return;
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    if constexpr (AG == 0) {
+        const unsigned long long* lk = A.keys + (long)(steps - 1) * A.kplane;
+        for (int s = tid; s < S; s += kWalkThreads)
+            A.tokens[(long)s * A.tpitch + steps - 1] =
+                walk_token(__hip_atomic_load(&lk[(long)s * kpitch], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __hip_atomic_store(A.bar, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store(A.bar + 1, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+}
 /* W8S's codes: one wave a row of R = 256 bf16 (8 a lane): amax over the row (a wave max, order-free), scale = amax / 127 (f32,
  * 1 for an all-zero row), q = rint(x / scale) clamped to +-127 (x / scale correctly rounded: no fast-math). */
 __global__ __launch_bounds__(256) void dspark_succ_q8_kernel(const r4d_u16* __restrict__ succ, int8_t* __restrict__ q8,
@@ -1002,6 +1230,158 @@ extern "C" int r4d_ds41_walk_ag_launch(const RadArgs* a, RadStream stream, const
     g.acq = acq;
     g.pub = pub;
     return walk_step_launch(a, stream, &g);
+}
+
+/* Lever WRP (DRAFTER track round 173): op dspark_walk_run (dspark_walk_run_kernel's note). Operands in schema order: logits [M *
+ * steps, N] f32, anchor, pred / succ [n_vocab, 256] bf16 (succ for the shape only: the W8S form reads the codes), keys [steps * wseqs,
+ * 4] f32 (every step's slots: zeroed by the launch), tokens [M, steps] i32, gath [steps * wseqs, 4 * world] f32 (world 4: every step's
+ * gathered rows; world 1: unread), succ8 [n_vocab, 256] i8, sscale [n_vocab, 1] bf16 / f32. Served only in the W8S WMMA form
+ * (RADIANCE_DS41_WALK_WM=1, the W8S switch on, rank 256), else refused. The grid: the step launches' (RADIANCE_DS41_WALK_GEO's tiles a
+ * wave), clamped to the resident bound (occupancy x processors); bench hook r4d_walk_run_grid pins a smaller one (the keys do not
+ * depend on it). */
+enum { WR_LOGITS = 0, WR_ANCHOR, WR_PRED, WR_SUCC, WR_KEYS, WR_TOKENS, WR_GATH, WR_SUCC8, WR_SSCALE };
+static int g_walk_run_grid = 0;
+extern "C" void r4d_walk_run_grid(int g) { g_walk_run_grid = g > 0 ? g : 0; }
+extern "C" long long r4d_ds41_walk_run_errors(void) {
+    unsigned long long v = 0;
+    (void)hipMemcpyFromSymbol(&v, HIP_SYMBOL(g_walk_run_err), sizeof v);
+    return (long long)v;
+}
+static std::atomic<long long> g_walk_runs{0};
+extern "C" long long r4d_ds41_walk_runs(void) { return g_walk_runs.load(std::memory_order_relaxed); }
+/* the grid barrier's words: one 64-byte set an instance (r4d_ds41_walk_run_words(dev, false)); a call with none (a bench) takes the
+ * device's spare set (set 0) */
+static std::mutex g_walk_run_mu;
+static std::map<int, std::pair<unsigned*, int>> g_walk_run_blocks;
+extern "C" unsigned* r4d_ds41_walk_run_words(int dev, int spare) {
+    constexpr int kSets = 64, kStride = 16;
+    std::lock_guard<std::mutex> lk(g_walk_run_mu);
+    auto& b = g_walk_run_blocks[dev];
+    if (!b.first) {
+        void* q = nullptr;
+        if (hipMalloc(&q, (size_t)kSets * kStride * sizeof(unsigned)) != hipSuccess) return nullptr;
+        if (hipMemset(q, 0, (size_t)kSets * kStride * sizeof(unsigned)) != hipSuccess || hipDeviceSynchronize() != hipSuccess) {
+            (void)hipFree(q);
+            return nullptr;
+        }
+        b.first = (unsigned*)q;
+        b.second = 1;
+    }
+    if (spare) return b.first;
+    if (b.second >= kSets) return nullptr;
+    return b.first + (size_t)(b.second++) * kStride;
+}
+template <int LE, int SBF, int AG>
+static int walk_run_cap() {
+    static std::mutex mu;
+    static std::map<int, int> caps;
+    int dev = 0;
+    (void)hipGetDevice(&dev);
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = caps.find(dev);
+    if (it != caps.end()) return it->second;
+    int per = 0, mp = 0;
+    if (hipDeviceGetAttribute(&mp, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess) mp = 0;
+    if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, dspark_walk_run_kernel<LE, SBF, AG>, kWalkThreads, 0) != hipSuccess) per = 0;
+    return caps[dev] = per * mp;
+}
+static int walk_run_launch(const RadArgs* a, RadStream stream, WalkAg* ag, unsigned* bar) {
+    const RadTensor* logits = r4d_opt(a, WR_LOGITS);
+    const RadTensor* anchor = r4d_opt(a, WR_ANCHOR);
+    const RadTensor* pred = r4d_opt(a, WR_PRED);
+    const RadTensor* keys = r4d_opt(a, WR_KEYS);
+    const RadTensor* tokens = r4d_opt(a, WR_TOKENS);
+    const RadTensor* gath = r4d_opt(a, WR_GATH);
+    const RadTensor* s8 = a->n_t > WR_SSCALE ? r4d_opt(a, WR_SUCC8) : nullptr;
+    const RadTensor* ss = a->n_t > WR_SSCALE ? r4d_opt(a, WR_SSCALE) : nullptr;
+    if (!logits || !anchor || !pred || !keys || !tokens || !s8 || !ss || !bar || !logits->data || !keys->data || !s8->data || !ss->data)
+        return R4D_NO(RAD_E_INVAL);
+    if (!(g_walk_wm && (g_walk_w8 || g_walk_w8_sw))) return R4D_NO(RAD_E_UNSUPPORTED);   /* the W8S WMMA form only */
+    const long long steps = r4d_geti_or(a, "steps", 0), R = r4d_geti_or(a, "rank", 0), V = r4d_geti_or(a, "n_vocab", 0);
+    const long long N = r4d_geti_or(a, "N", 0), voff = r4d_geti_or(a, "vocab_off", 0), world = r4d_geti_or(a, "world", 1);
+    const long long astride = r4d_geti_or(a, "anchor_stride", 1), wseqs = r4d_geti_or(a, "wseqs", 0);
+    if (R != kWmR || steps < 1 || steps > 64 || V < 1 || V > INT_MAX - 1 || N < 1 || voff < 0 || voff + N > V || astride < 1)
+        return R4D_NO(RAD_E_INVAL);
+    if ((ag != nullptr) != (world == 4) || (!ag && world != 1)) return R4D_NO(RAD_E_INVAL);
+    if (tokens->dtype != RAD_I32 || tokens->rank != 2 || tokens->shape[1] < steps) return R4D_NO(RAD_E_SHAPE);
+    const long long S = tokens->shape[0], tpitch = r4d_row_pitch(tokens);
+    if (S < 1 || S > wseqs || S > INT_MAX / steps || tpitch < steps) return R4D_NO(RAD_E_SHAPE);
+    if (anchor->dtype != RAD_I32 || !r4d_contig(anchor) || r4d_numel(anchor) < (S - 1) * astride + 1) return R4D_NO(RAD_E_SHAPE);
+    if (pred->dtype != RAD_BF16 || !r4d_contig(pred) || r4d_numel(pred) < V * R) return R4D_NO(RAD_E_SHAPE);
+    if (s8->dtype != RAD_I8 || (ss->dtype != RAD_F32 && ss->dtype != RAD_BF16) || !r4d_contig(s8) || !r4d_contig(ss) ||
+        r4d_numel(s8) < (voff + N) * R || r4d_numel(ss) < voff + N || ((uintptr_t)s8->data & 15))
+        return R4D_NO(RAD_E_SHAPE);
+    const long long kp = wk_u64_plane(keys, steps * wseqs, 2);
+    if (kp < 0 || ((uintptr_t)keys->data & 15) || (kp & 1)) return R4D_NO(RAD_E_SHAPE);
+    long long lpitch = 0;
+    if (logits->dtype != RAD_F32 || logits->rank != 2 || logits->shape[0] < S * steps || logits->shape[1] < N ||
+        (lpitch = r4d_row_pitch(logits)) < N)
+        return R4D_NO(RAD_E_SHAPE);
+    WalkRunArgs A{};
+    A.logits = (const float*)logits->data; A.lpitch = (long)lpitch;
+    A.anchor = (const int*)anchor->data; A.astride = (long)astride;
+    A.pred = (const r4d_u16*)pred->data; A.succ8 = (const int8_t*)s8->data; A.sscale = ss->data;
+    A.keys = (unsigned long long*)keys->data; A.kpitch = (long)kp; A.kplane = (long)(wseqs * kp);
+    A.tokens = (int*)tokens->data; A.tpitch = (long)tpitch;
+    A.bar = bar;
+    A.S = (int)S; A.steps = (int)steps; A.V = (int)V; A.N = (int)N; A.voff = (int)voff; A.world = (int)world;
+    if (ag) {
+        if (!gath || !gath->data || ((uintptr_t)gath->data & 15)) return R4D_NO(RAD_E_SHAPE);
+        const long long gp = wk_u64_plane(gath, steps * wseqs, 2 * world);
+        if (gp < 0 || (gp & 1) || S > ag->slot16) return R4D_NO(RAD_E_SHAPE);
+        A.gath = (unsigned long long*)gath->data; A.gpitch = (long)gp; A.gplane = (long)(wseqs * gp);
+        ag->out = (int4*)gath->data;   /* unread by the run kernel's tails: each step places at its own plane */
+        ag->dp16 = (int)(gp / 2);
+    }
+    const int tpw = g_walk_geo_sw ? 4 : g_walk_tpw;
+    const int wle = g_walk_geo_sw ? g_walk_geo_sw - 1 : g_walk_le;
+    const int sbf = ss->dtype == RAD_BF16;
+    const unsigned wb = (unsigned)(((N + 15) / 16 + kWalkWaves * tpw - 1) / (kWalkWaves * tpw));
+#define WR_GO(le, sb, g) do {                                                                                                     \
+        const int cap = walk_run_cap<le, sb, g>();                                                                                \
+        unsigned G = g_walk_run_grid > 0 ? std::min(wb, (unsigned)g_walk_run_grid) : wb;                                          \
+        if (cap < 1) return R4D_NO(RAD_E_UNSUPPORTED);                                                                            \
+        if (G > (unsigned)cap) G = (unsigned)cap;                                                                                 \
+        hipLaunchKernelGGL((dspark_walk_run_kernel<le, sb, g>), dim3(G), dim3(kWalkThreads), 0, (hipStream_t)stream, A,          \
+                           ag ? *ag : WalkAg{});                                                                                  \
+    } while (0)
+    if (ag) {
+        if (wle && sbf) WR_GO(1, 1, 1); else if (wle) WR_GO(1, 0, 1); else if (sbf) WR_GO(0, 1, 1); else WR_GO(0, 0, 1);
+    } else {
+        if (wle && sbf) WR_GO(1, 1, 0); else if (wle) WR_GO(1, 0, 0); else if (sbf) WR_GO(0, 1, 0); else WR_GO(0, 0, 0);
+    }
+#undef WR_GO
+    g_walk_runs.fetch_add(1, std::memory_order_relaxed);
+    return R4D_RAW((int)hipGetLastError());
+}
+/* world 1 (a bench / r4d_selftest): the device's spare barrier words */
+extern "C" int r4d_ds41_walk_run1(const RadArgs* a, RadStream stream) {
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return R4D_NO(RAD_E_DEVICE);
+    return walk_run_launch(a, stream, nullptr, r4d_ds41_walk_run_words(dev, 1));
+}
+/* world 4 (op dspark_walk_run_ag_w8, its entry r4d_rad_dspark_walk_run_4rank in r4d_ar_entry.hip): W1P's peers as
+ * r4d_ds41_walk_ag_launch takes them, + the instance's barrier words */
+extern "C" int r4d_ds41_walk_run_launch(const RadArgs* a, RadStream stream, const long* ps, const long* pf, long my_scratch,
+                                        long my_flags, long seq_ctrs, long slot16, int rank, int drain, int acq, int pub, unsigned* bar) {
+    if (!ps || !pf || !my_scratch || !my_flags || !seq_ctrs || rank < 0 || rank > 3 || slot16 < 1 || slot16 > INT_MAX || !bar)
+        return R4D_NO(RAD_E_INVAL);
+    WalkAg g{};
+    for (int i = 0; i < 3; ++i) {
+        if (!ps[i] || !pf[i]) return R4D_NO(RAD_E_INVAL);
+        g.peers.scratch[i] = (int4*)ps[i];
+        g.peers.flags[i] = (unsigned int*)pf[i];
+        g.peers.rank[i] = i < rank ? i : i + 1;
+    }
+    g.my_base = (const int4*)my_scratch;
+    g.my_flags = (unsigned int*)my_flags;
+    g.seq_ctrs = (unsigned int*)seq_ctrs;
+    g.slot16 = (int)slot16;
+    g.rank = rank;
+    g.drain = drain;
+    g.acq = acq;
+    g.pub = pub;
+    return walk_run_launch(a, stream, &g, bar);
 }
 
 /* Lever WSP (DRAFTER track round 84): op dspark_walk_part, the WMMA form's step 0 in two parts (the kernels' note above).

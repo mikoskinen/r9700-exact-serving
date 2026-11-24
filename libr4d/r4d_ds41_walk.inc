@@ -71,6 +71,24 @@ static const RadConstraint cDs41WalkAg[] = {
     C_GE("M", 1), C_GE("steps", 1), C_GE("step", 0), C_EQ("rank", 256), C_GE("n_vocab", 1), C_GE("N", 0), C_GE("vocab_off", 0),
     C_EQ("world", 4), C_EQ("world_size", 4), C_GE("numel", 4), C_IN("dtype", "f32"), C_P2P,
 };
+/* lever WRP (DRAFTER track round 173): dspark_walk_run_ag_w8 = the W8S walk's scoring steps 0 .. steps - 1 (each with W1P's gather
+ * tail) and the last token's merge as ONE launch, over every step's planes (wseqs rows a step) */
+extern "C" int r4d_rad_dspark_walk_run_4rank(const RadArgs*, RadStream);   /* r4d_ar_entry.hip (declared here, not in
+                                                                             r4d_ds41_walk.h: every libr4d unit includes that) */
+extern "C" int r4d_shape_dspark_walk_run_ag_w8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);   /* r4d_ds41_walk_shapes.inc */
+static const RadParamSpec pDs41WalkRun[] = {
+    P_INT("M"), P_INT("steps"), P_INT("rank"), P_INT("n_vocab"), P_INT("N"), P_INT("vocab_off"), P_INT("world"),
+    P_INTO("anchor_stride"), P_INT("wseqs"), P_STR("dtype"), P_INT("world_size"), P_INT("numel"),
+};
+static const RadOperandSpec oDs41WalkRun[] = {
+    { "logits", RAD_OPD_IN, 0 },     { "anchor", RAD_OPD_IN, 0 },   { "pred", RAD_OPD_WEIGHT, 0 },
+    { "succ", RAD_OPD_WEIGHT, 0 },   { "keys", RAD_OPD_INOUT, 0 },  { "tokens", RAD_OPD_OUT, 0 },
+    { "gath", RAD_OPD_OUT, 0 },      { "succ8", RAD_OPD_WEIGHT, 0 }, { "sscale", RAD_OPD_WEIGHT, 0 },
+};
+static const RadConstraint cDs41WalkRun[] = {
+    C_GE("M", 1), C_GE("steps", 1), C_LE("steps", 64), C_EQ("rank", 256), C_GE("n_vocab", 1), C_GE("N", 1), C_GE("vocab_off", 0),
+    C_GE("wseqs", 1), C_EQ("world", 4), C_EQ("world_size", 4), C_GE("numel", 4), C_IN("dtype", "f32"), C_P2P,
+};
 static const RadConstraint cDs41WalkPart[] = {
     C_GE("M", 1), C_GE("part", 1), C_LE("part", 2), C_GE("steps", 1), C_GE("rank", 256), C_LE("rank", 256), C_GE("n_vocab", 1),
     C_GE("N", 1), C_GE("vocab_off", 0), C_IN("dtype", "f32"),
@@ -104,6 +122,12 @@ SCHEMA("dspark_walk_step_ag_w8", pDs41WalkAg, oDs41WalkAgW8,
        "[n_vocab, rank] i8 and their row scales [n_vocab, 1] bf16 as weights 8 / 9: while the walk's W8S switch is on "
        "(RADIANCE_DS41_WALK_W8=1 at load, or fn4 drafter_bf + 100) the scoring step is dspark_walk_step_w8's, then the same "
        "gather of its keys; otherwise dspark_walk_step_ag's bits."),
+SCHEMA("dspark_walk_run_ag_w8", pDs41WalkRun, oDs41WalkRun,
+       "lever WRP (DRAFTER round 173): a whole W8S walk in one launch -- the key fill of every step's slots (keys [steps * wseqs, 4] "
+       "f32, step l's at rows l * wseqs ..), dspark_walk_step_ag_w8's scoring step + gather for l = 0 .. steps - 1 (gath [steps * "
+       "wseqs, 4 * world_size] f32, step l's gathered rows at rows l * wseqs ..; step l > 0 reads step l - 1's) and dspark_walk_step's "
+       "merge (tokens[s][steps - 1]); tokens[s][l - 1] as each step writes it. W8S WMMA form only (RADIANCE_DS41_WALK_WM=1 and the W8S "
+       "switch on, rank 256; else refused). The same keys, gathered bytes and tokens as the fill + the steps + the merge."),
 SCHEMA("dspark_walk_part", pDs41WalkPart, oDs41WalkPart,
        "dspark_walk_step's step 0 in two parts (lever WSP), the WMMA form (rank 256) only: part 1 stores the products "
        "sum_r pred[anchor][r] * succ[vocab_off + j][r] of every sequence and shard column (the WMMA form's accumulator, f32) in "
@@ -159,6 +183,20 @@ SCHEMA("dspark_walk_part", pDs41WalkPart, oDs41WalkPart,
   ROW(cDs41WalkAg), NOTUNE,
   r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_dspark_walk_step_ag_4rank, nullptr, nullptr, nullptr,
   r4d_shape_dspark_walk_step_ag_w8 },
+{ "dspark_walk_run_ag_w8_4rank", "dspark_walk_run_ag_w8", "dflash",
+  "lever WRP: the W8S walk's steps as one persistent launch (dspark_walk_run_kernel): G resident blocks score every step's shard "
+  "tiles (dspark_walk_w8_kernel's body with lever WLT's pins), an agent-scope grid barrier between two steps, each step's last block "
+  "(a ticket in its first key slot's padding) runs W1P's four-rank gather tail; the prologue zeroes the keys, the last step's tail "
+  "block writes the merge",
+  "rank 256, RADIANCE_DS41_WALK_WM=1 and the W8S switch on, exactly 4 ranks, all peer-accessible, M <= wseqs, M <= the instance's "
+  "slot (numel / 4), keys [steps * wseqs, 4] / gath [steps * wseqs, 16] f32 16-byte rows, codes [n_vocab, 256] i8 16-byte aligned, "
+  "scales [n_vocab, 1] bf16 or f32; every block of the launch resident at once (G clamped to the occupancy bound)",
+  "i8 codes widened exactly to bf16, bf16 scale widened to f32, WMMA bf16 x bf16 -> f32, u64 keys (an order-free max: any grid, the "
+  "same keys); the gathers move bytes: keys, gath and tokens = the fill + dspark_walk_step_ag_w8 x steps + the merge's",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cDs41WalkRun), NOTUNE,
+  r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_dspark_walk_run_4rank, nullptr, nullptr, nullptr,
+  r4d_shape_dspark_walk_run_ag_w8 },
 { "dspark_walk_part_f32", "dspark_walk_part", "dflash",
   "lever WSP: the WMMA walk's step 0 split at its product -- part 1 (anchors' pred rows x the shard's succ rows, 16 WMMAs a "
   "16-column tile, acc stored f32) can run before the head; part 2 (a thread a column, logits + acc keyed, one atomicMax a "
