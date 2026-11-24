@@ -13434,7 +13434,11 @@ TEST(p81_merge_beside_todays_lane_levers_serves_one_process_tokens) {
     long long merges_all = 0, moved_all = 0;
     for (const Arm a : { Arm{ "m1 wst 258", "1,3", 1, false, "258" }, Arm{ "m1 wsl 770", "1,3", 1, false, "770" },
                          Arm{ "m1 POST, wst 258", "0,2", 1, true, "258" }, Arm{ "control (no merge), wst 258", "1,3", 0, false, "258" }, Arm{ "m1 wst 258, no KV check", "1,3", 1, false, "258", false },
-                         Arm{ "control, no KV check", "1,3", 0, false, "258", false } }) {
+                         Arm{ "control, no KV check", "1,3", 0, false, "258", false },
+                         /* tp8 loop P81 lever MLB (+ 128 x N): the four decoders keep the decode load at 4 or more, so N 2 never merges
+                          * (its rounds over the bound counted) and N 8 merges as 1 does */
+                         Arm{ "mlb N 2", "1,3", 1 + 128 * 2, false, "258" }, Arm{ "mlb N 8", "1,3", 1 + 128 * 8, false, "258" },
+                         Arm{ "mlb N 8 POST", "0,2", 1 + 128 * 8, true, "258" } }) {
         std::vector<std::string> env = kSplitEnv;
         for (const char* v : { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_LONG_BG=2", "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_SNAP_HEAD=1",
                                "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_TEST_WAIT_MS=15",
@@ -13457,6 +13461,14 @@ TEST(p81_merge_beside_todays_lane_levers_serves_one_process_tokens) {
             const int st = c.send(pp.port, "/admin/fn4", json{ { "pp_merge", a.merge } }.dump()) ? c.read(&out) : -1;
             CHECK_EQ(st, 200);
             if (st != 200) fprintf(stderr, "    POST pp_merge: %d %s\n", st, out.c_str());
+            if (a.merge >= 128)   /* lever MLB's refusals: a bound without bit 1 / 2, past N 63 */
+                for (int bad : { 128, 128 * 5 + 4, 127 + 128 * 63 + 1 }) {
+                    Call r;
+                    std::string o2;
+                    const int s2 = r.send(pp.port, "/admin/fn4", json{ { "pp_merge", bad } }.dump()) ? r.read(&o2) : -1;
+                    CHECK_EQ(s2, 400);
+                    CHECK(o2.find("lever MLB") != std::string::npos);
+                }
         }
         const std::vector<std::vector<int32_t>> got = p81_set(pp.port);
         kill(pp.lead.child.pid, SIGTERM);
@@ -13490,14 +13502,18 @@ TEST(p81_merge_beside_todays_lane_levers_serves_one_process_tokens) {
             int v = 0;
             (void)std::sscanf(llog.c_str() + at, "; lever LBG (fn4 pp_long_bg %d now, tp8 loop P59b): %lld", &v, &lbg);
         }
+        long long mlb_over = -1;   /* tp8 loop P81 lever MLB: the merge line's rounds over the bound */
+        int mlb_n = -1;
+        if (const size_t at = llog.rfind("; lever MLB (+ 128 x N, tp8 loop P81) bound "); at != std::string::npos)
+            (void)std::sscanf(llog.c_str() + at, "; lever MLB (+ 128 x N, tp8 loop P81) bound %d: %lld", &mlb_n, &mlb_over);
         const bool kv_equal = flog.find("NOT the owner's bytes") == std::string::npos;
         const int kv_n = (int)count_of(flog, "on both nodes (");
         const int elines = (int)count_of(llog, "\nE ") + (int)count_of(flog, "\nE ");
         fprintf(stderr, "    P81 %s, 4 lanes BG 2 W(%s): %d of %zu requests differ; KV copy %s (%d checks); E lines %d; pp_merge %d: %lld merges "
                         "(%lld drains, %.1f ms), %lld splits, merged %.2f of %.2f s; lane steps merged %lld (%lld tokens, %lld rows) / split "
-                        "%lld; moved in %lld / out %lld; WST takes %lld; LBG pieces %lld\n", a.name, a.cut, differ, ref.size(),
-                kv_equal ? "byte-equal" : "DIFFERS", kv_n, elines, pm, merges, drains, drain_ms, splits, merged_s, wall_s, steps_m, tok_m,
-                rows_m, steps_s, moved_in, moved_out, wst, lbg);
+                        "%lld; moved in %lld / out %lld; WST takes %lld; LBG pieces %lld; MLB bound %d, rounds over it %lld\n", a.name, a.cut, differ,
+                ref.size(), kv_equal ? "byte-equal" : "DIFFERS", kv_n, elines, pm, merges, drains, drain_ms, splits, merged_s, wall_s, steps_m,
+                tok_m, rows_m, steps_s, moved_in, moved_out, wst, lbg, mlb_n, mlb_over);
         if (differ || elines || !kv_equal)
             fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 30).c_str());
         CHECK_EQ(differ, 0);
@@ -13506,8 +13522,22 @@ TEST(p81_merge_beside_todays_lane_levers_serves_one_process_tokens) {
         CHECK(wst >= 0);   /* WST's run-end line: the lever is on in every arm */
         if (a.kvc && std::string(a.cut) == "1,3") CHECK(kv_n >= 4);   /* the copy was checked while lanes merged and split */
         CHECK(llog.find("RADIANCE_PP_LONG_BG=2 (tp8 loop P59b, lever LBG") != std::string::npos);
+        if (a.merge >= 128) {   /* tp8 loop P81 lever MLB */
+            CHECK_EQ(pm, a.merge);
+            CHECK_EQ(mlb_n, a.merge >> 7);
+            CHECK(llog.find("lever MLB (fn4 pp_merge + 128 x N, tp8 loop P81)") != std::string::npos || a.post);
+            if ((a.merge >> 7) < 4) {   /* never under the bound: four decoders */
+                CHECK(merges <= 0);
+                CHECK(mlb_over > 0);
+                continue;
+            }
+            CHECK(merges > 0);
+            CHECK(moved_in > 0);
+            continue;
+        }
         if (a.merge) {
             CHECK_EQ(pm, a.merge);
+            CHECK_EQ(mlb_n, 0);
             CHECK(merges > 0);
             CHECK(splits > 0);
             CHECK(steps_m > 0);

@@ -361,7 +361,12 @@ int Engine::lanes_init(const std::vector<BatchBuilder::RankIO>& rio) {
     /* tp8 MERGE: fn4 pp_merge starts at RADIANCE_PP_MERGE (0 unset), taken with two decode lanes or more */
     {
         int v = 0;
-        if (const char* pm = std::getenv("RADIANCE_PP_MERGE"); pm && *pm) v = std::max(0, std::min(127, std::atoi(pm)));
+        if (const char* pm = std::getenv("RADIANCE_PP_MERGE"); pm && *pm) v = std::max(0, std::min(127 + 128 * 63, std::atoi(pm)));
+        if (v >= 128 && !(v & 3)) {   /* tp8 loop P81 (lever MLB): a load bound needs bit 1 or 2 -- as fn4's check refuses it */
+            RAD_WARN("two-node pipeline: RADIANCE_PP_MERGE=%d: + 128 x N (lever MLB) bounds bit 1 or 2 by the decode load, and neither is "
+                     "set -- taken as %d", v, v & 127);
+            v &= 127;
+        }
         if (lanes_.decode_n() < 2) v = 0;
         pp_merge_.store(v, std::memory_order_relaxed);
         fn4::note_sched(fn4::kPpMerge, v);
@@ -372,6 +377,10 @@ int Engine::lanes_init(const std::vector<BatchBuilder::RankIO>& rio) {
                                        : "no merge",
                      (v & 8) ? "; no BG step's leader parts in segments (RADIANCE_PP_LEAD_SEG declared or not)"
                      : (v & 4) ? "; a BG step's leader parts in segments only with the merge on (with RADIANCE_PP_LEAD_SEG)" : "");
+        if (v >= 128)
+            RAD_INFO("two-node pipeline: lever MLB (fn4 pp_merge + 128 x N, tp8 loop P81): the merge acts only while the decode lanes' last "
+                     "steps decoded <= %d sequences (Scheduler::decoded_seqs over the lanes that are not parked); above it the lanes run "
+                     "split, as with pp_merge 0", v >> 7);
         int ms = 0;
         if (const char* m = std::getenv("RADIANCE_PP_MERGE_MS"); m && *m) ms = std::max(0, std::min(60000, std::atoi(m)));
         pp_merge_ms_.store(ms, std::memory_order_relaxed);
@@ -1937,6 +1946,7 @@ int Engine::step_loop_lanes() {
     uint64_t mg_bg_last = 0;   /* the last round with BG work (pp_merge_ms' clock) */
     int64_t mg_held_rounds = 0, mg_hyst_rounds = 0;
     int64_t mg_tails_first = 0;   /* bit 64: decode tails taken before a long pass whose X2 had landed */
+    int64_t mlb_over_rounds = 0;  /* tp8 loop P81 (lever MLB): rounds a merge was wanted but the decode load was over the bound */
     int mg_pm_last = pp_merge_.load(std::memory_order_relaxed);
     /* the line's period (RADIANCE_PP_MERGE_LINE_S, default 60 s); it prints at every pp_merge change too, so a switch arm's
      * window is the difference of the lines at its two ends */
@@ -1951,7 +1961,8 @@ int Engine::step_loop_lanes() {
                  "decode-commit gaps > 100 ms with a BG step in flight %lld (%.0f ms), BG steps committed %lld (%.1f ms a BG step); "
                  "requests moved in %lld / out %lld (+ %lld at later plans), free cards %lld, left behind: lent %lld, kept context rows "
                  "%lld, in a step %lld; held for the BG lanes %lld newcomers over %lld steps (%lld lent later, %lld home after the hold), "
-                 "rounds merged by a hold %lld / by pp_merge_ms=%d %lld; relay lane BG steps %lld; decode tails before a landed long pass %lld", when, pp_merge_.load(std::memory_order_relaxed), (long long)mg.merges,
+                 "rounds merged by a hold %lld / by pp_merge_ms=%d %lld; relay lane BG steps %lld; decode tails before a landed long pass %lld; lever MLB (+ 128 x N, tp8 loop P81) bound %d: %lld rounds "
+                 "wanting the merge with the decode load over it", when, pp_merge_.load(std::memory_order_relaxed), (long long)mg.merges,
                  (long long)mg.drains, mg.drain_ms, (long long)mg.splits, mg.merged_s, mg.wall_s, (long long)mg.steps_m,
                  (long long)mg.tok_m, (long long)mg.rows_m, (long long)mg.steps_s, (long long)mg.tok_s, (long long)mg.rows_s,
                  (long long)mg.tok_bg, mg.bg_s, r_bg, (long long)mg.tok_nobg, mg.nobg_s, r_no, r_no > 0 ? r_bg / r_no : 0.0,
@@ -1959,7 +1970,8 @@ int Engine::step_loop_lanes() {
                  (long long)mg.moved_in, (long long)mg.moved_out, (long long)mg.sweeps, (long long)mg.cards, (long long)mg.w_lent,
                  (long long)mg.w_ctx, (long long)mg.w_other, (long long)lanes_.counts().hold_reqs, (long long)lanes_.counts().hold_steps,
                  (long long)lanes_.counts().hold_lent, (long long)lanes_.counts().hold_home, (long long)mg_held_rounds,
-                 pp_merge_ms_.load(std::memory_order_relaxed), (long long)mg_hyst_rounds, (long long)mg.relay_steps, (long long)mg_tails_first);
+                 pp_merge_ms_.load(std::memory_order_relaxed), (long long)mg_hyst_rounds, (long long)mg.relay_steps, (long long)mg_tails_first,
+                 pp_merge_.load(std::memory_order_relaxed) >> 7, (long long)mlb_over_rounds);
     };
     while (!stopping_.load(std::memory_order_acquire)) {
         step_watch.progress();
@@ -2065,7 +2077,18 @@ int Engine::step_loop_lanes() {
             const uint64_t hyst = (uint64_t)pp_merge_ms_.load(std::memory_order_relaxed) * 1000000ull;
             const bool lingers = mg.on && !bg_busy && !held && hyst > 0 && mg_bg_last && now - mg_bg_last < hyst;
             if (lingers) ++mg_hyst_rounds;
-            const bool want = (pm & 2) || ((pm & 1) && (bg_busy || held || lingers));
+            /* tp8 loop P81 (lever MLB, + 128 x N): bits 1 / 2 act only while the decode lanes' last steps decoded <= N sequences
+             * (the lanes that are not parked: a parked lane's count is its last step's before the merge) */
+            const int mlb_n = pm >> 7;
+            bool mlb_over = false;
+            if (mlb_n > 0) {
+                int n = 0;
+                for (int q = 0; q < n_lanes_; ++q)
+                    if (!lanes_.is_bg(q) && !lanes_.parked(q)) n += sched_of(q).decoded_seqs();
+                mlb_over = n > mlb_n;
+                if (mlb_over && ((pm & 2) || bg_busy || held)) ++mlb_over_rounds;
+            }
+            const bool want = !mlb_over && ((pm & 2) || ((pm & 1) && (bg_busy || held || lingers)));
             bool dec_busy = false;   /* a decode lane has a step in flight */
             for (int l = 0; l < lanes_.decode_n(); ++l) dec_busy = dec_busy || busy[(size_t)l];
             if (want && !mg.on) {

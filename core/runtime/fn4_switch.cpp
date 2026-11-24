@@ -1444,12 +1444,17 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         }
         return true;
     }
-    if (i == kPpMerge) {   /* tp8 MERGE */
-        if (v < 0 || v > 127) {
+    if (i == kPpMerge) {   /* tp8 MERGE; + 128 x N = tp8 loop P81's load bound (lever MLB) */
+        if (v < 0 || v > 127 + 128 * 63) {
             if (err) *err = "pp_merge takes 0 (off) .. 127 (bits: 1 merge the decode lanes while a BG step is in flight, 2 merged always, "
                             "4 the BG steps' leader segments only with the merge on, 8 no BG leader segments at all, 16 hold a newcomer "
                             "the BG lanes have no room for while merged, 32 a parked decode lane takes whole newcomers while merged, "
-                            "64 decode tails before a long pass whose X2 landed)";
+                            "64 decode tails before a long pass whose X2 landed) + 128 x N, N 0 .. 63 (lever MLB, tp8 loop P81: bits 1 / 2 "
+                            "merge only while the decode lanes' last steps decoded <= N sequences; 0 = no bound)";
+            return false;
+        }
+        if (v >= 128 && !(v & 3)) {
+            if (err) *err = "pp_merge + 128 x N (lever MLB, tp8 loop P81) bounds bit 1 or 2 by the decode load: it needs one of them";
             return false;
         }
         return true;

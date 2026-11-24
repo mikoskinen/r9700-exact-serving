@@ -420,6 +420,10 @@
  *                   landed too (works with or without the merge bits). RADIANCE_PP_MERGE is its start value; taken only with two decode lanes or more
  *                   (else 0). The merged lane's occupancy rule (draft_occ) acts at once. Exact: only lane composition and the
  *                   drafting depth change (the build's composition invariance; depth moves only what a step verifies).
+ *                   + 128 x N (tp8 loop P81, lever MLB; N 1 .. 63, with bit 1 or 2): the merge acts only while the decode lanes' last
+ *                   steps decoded <= N sequences (Scheduler::decoded_seqs over the lanes that are not parked); above N the lanes run
+ *                   split as under 0 (merged lanes split back once no decode step is in flight) -- one value merges at c4 / c8 and
+ *                   leaves c16 / c32 split (lq187 mg1: c32 -6.0 %). The merge run line counts the rounds over the bound.
  *   pp_merge_ms     engine, the leader (tp8 MERGE; 96 here, 83 on ds41-pp-merge): the merge's hysteresis -- the lanes stay merged this many ms after the
  *                   last BG work ended (0 .. 60000; 0 = split at once); start value RADIANCE_PP_MERGE_MS. Exact (composition only).
  *   draft_cost_age  scheduler (DCA, ds41-drafter; 81 here, after stage_lone; sched/draft.h DraftController::cost_age): 0 off
