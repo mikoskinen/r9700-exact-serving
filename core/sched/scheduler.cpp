@@ -430,6 +430,15 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
      * must use the resolved interval, never the raw flag, so chunks split in one place. */
     if (geo) geo_ = *geo;
     else RAD_TRY(chunk_geometry_resolve(prog, cfg, &geo_));
+    /* tp8 loop D110 (lever PCE): an entry past the groups' lcm must divide the chunk quantum, where every snapshot lands, or a
+     * snapshot would sit off the entry grid and never hit (PrefixCache::reserve_checkpoint refuses it) */
+    if (pc_ && cfg.prefix_cache && pc_->entry_tokens() > 0 && pc_->entry_tokens() > pc_->entry_lcm() && geo_.quantum > 0 &&
+        geo_.quantum % pc_->entry_tokens() != 0) {
+        RAD_ERR("scheduler: RADIANCE_PREFIX_ENTRY_TOKENS=%lld does not divide the chunk quantum %lld, where every snapshot lands: "
+                "start without it, or with a divisor of %lld that is a multiple of %lld (tp8 loop D110, lever PCE)",
+                (long long)pc_->entry_tokens(), (long long)geo_.quantum, (long long)geo_.quantum, (long long)pc_->entry_lcm());
+        return RAD_E_INVAL;
+    }
     /* lever DST: the flag and the shared budget the switches start from (fn4 sched_interleave / sched_mixed_tok) */
     fn4::sched_register((int)cfg.prefill_interleave, geo_.shared_tok, cfg.prefill_span > 1, geo_.quantum, cfg.max_tok);
     il_now_ = cfg.prefill_interleave;

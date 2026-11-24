@@ -248,6 +248,8 @@ public:
     /* Tokens one entry covers: the lcm of the cached groups' block sizes. Hits, publishes and
      * checkpoint keys are whole entries. */
     int64_t block_size() const { return block_size_; }
+    /* tp8 loop D110 (lever PCE): the groups' lcm, the entry RADIANCE_PREFIX_ENTRY_TOKENS replaced (= block_size() unset) */
+    int64_t entry_lcm() const { return pce_lcm_ > 0 ? pce_lcm_ : block_size_; }
     int64_t checkpoint_interval() const { return interval_; }
     const std::vector<int32_t>& cached_groups() const { return groups_; }
     /* Whether the host tier can hold this cache's entries. False when a cached group streams: its
@@ -789,6 +791,7 @@ private:
     uint64_t gen_ = 1;
     int64_t  inc_n_ = 0, inc_whole_n_ = 0;
     int64_t  inc_why_[kIncWhyN] = {};   /* tp8 loop D110 */
+    int64_t  pce_lcm_ = 0;              /* tp8 loop D110 (lever PCE) */
     int64_t  inc_bound_clears_ = 0;     /* tp8 loop D110 */
     int insert_impl(uint64_t session, const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
                     const std::vector<std::vector<int32_t>>& blocks, int64_t n_tokens, const std::string& label, IncPub* st);

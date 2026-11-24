@@ -248,6 +248,27 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
         RAD_WARN("%s", report_.c_str());
         return RAD_OK;
     }
+    /* tp8 loop D110 (lever PCE, RADIANCE_PREFIX_ENTRY_TOKENS=N at start; unset = the lcm as today): an entry of N tokens, a
+     * multiple of the lcm. DeepSeek's lcm is 2 tokens, so a 645k-token conversation is 322k entries and every whole publish,
+     * lookup, touch and evict walks them one hash-map entry at a time on the step thread (lq321b: a cold 645k prompt's chunk
+     * publishes 18.9 s, a 700k follow-up's first publish 528 ms). A hit with linear state ends on a snapshot, and the scheduler
+     * places every snapshot on its chunk quantum (16 on DeepSeek), so N dividing the quantum keeps every snapshot on the entry
+     * grid: the same hits (Scheduler::init refuses an N that does not divide its quantum). Entries are N tokens of blocks:
+     * evictions and the free reserve move in N-token steps. */
+    pce_lcm_ = block_size_;
+    if (const char* e = std::getenv("RADIANCE_PREFIX_ENTRY_TOKENS"); e && *e) {
+        char* end = nullptr;
+        const long long v = std::strtoll(e, &end, 10);
+        if (end && !*end && v > block_size_ && v <= 4096 && v % block_size_ == 0) {
+            block_size_ = (int64_t)v;
+            RAD_INFO("prefix cache: RADIANCE_PREFIX_ENTRY_TOKENS=%lld (tp8 loop D110, lever PCE) -- %lld-token entries instead of the "
+                     "groups' lcm %lld: %lldx fewer entries to publish, look up, touch and evict", v, (long long)block_size_,
+                     (long long)pce_lcm_, (long long)(block_size_ / pce_lcm_));
+        } else if (!(end && !*end && v == block_size_)) {
+            RAD_WARN("prefix cache: RADIANCE_PREFIX_ENTRY_TOKENS=%s is not taken (a multiple of the groups' lcm %lld above it, at most "
+                     "4096): %lld-token entries as today (tp8 loop D110)", e, (long long)block_size_, (long long)block_size_);
+        }
+    }
     std::string skipped, split;
     for (const auto& p : kv->plans()) {
         if (!p.paged()) continue;

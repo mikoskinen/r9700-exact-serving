@@ -10593,3 +10593,107 @@ TEST(d110_insert_inc_counts_why_a_publish_went_whole) {
     std::printf("    d110: %s\n", line.c_str());
 }
 
+/* tp8 loop D110 (lever PCE, RADIANCE_PREFIX_ENTRY_TOKENS=16 at start): on DeepSeek's geometry (2-token lcm, a linear group) the
+ * 16-token entries give every lookup the SAME resume as the 2-token cache -- the same snapshot (position and state), so the same
+ * rows computed -- with snapshots where the scheduler puts them (every 2,048 rows and tails on the 16-token quantum) and follow-ups
+ * that extend or leave a cached prompt at any position; the attention hit is the 2-token one floored to 16 (it ends on a snapshot
+ * either way). Values off the lcm / above 4096 are refused (today's entry). */
+TEST(d110_pce_sixteen_token_entries_resume_where_two_token_entries_do) {
+    auto build = [](Fixture& g, const char* pce) {
+        if (pce) setenv("RADIANCE_PREFIX_ENTRY_TOKENS", pce, 1); else unsetenv("RADIANCE_PREFIX_ENTRY_TOKENS");
+        g.cfg.vram_kv_mib = 64;
+        g.cfg.checkpoint_interval = 2048;
+        g.cfg.checkpoint_slots = 64;
+        g.cfg.max_seqs = 64;
+        std::vector<KVGroupInfo> gs;
+        gs.push_back(null_group());
+        for (int k = 0; k < 2; ++k) {
+            KVGroupInfo x; x.name = k ? "full2" : "full"; x.decl.kind = RAD_KV_FULL; x.decl.dtype = RAD_BF16; x.decl.n_head_kv = 1;
+            x.decl.head_dim = 8; x.block_size = k ? 2 : 1; x.layers = { 2 * k, 2 * k + 1 }; gs.push_back(x);
+        }
+        { KVGroupInfo x; x.name = "gdn"; x.decl.kind = RAD_KV_LINEAR; x.decl.dtype = RAD_F32; x.decl.n_head_kv = 1;
+          x.decl.state_dim[0] = 4; x.decl.state_dim[1] = 4; x.layers = { 4 }; gs.push_back(x); }
+        const int rc = g.build_groups(gs);
+        unsetenv("RADIANCE_PREFIX_ENTRY_TOKENS");
+        return rc;
+    };
+    Fixture A, B, R1, R2;
+    REQUIRE_EQ(build(A, nullptr), RAD_OK);
+    REQUIRE_EQ(build(B, "16"), RAD_OK);
+    CHECK_EQ(A.pc.block_size(), 2);
+    CHECK_EQ(B.pc.block_size(), 16);
+    CHECK_EQ(B.pc.entry_lcm(), 2);
+    REQUIRE_EQ(build(R1, "17"), RAD_OK);     /* not a multiple of the lcm: today's */
+    CHECK_EQ(R1.pc.block_size(), 2);
+    REQUIRE_EQ(build(R2, "8192"), RAD_OK);   /* above 4096: today's */
+    CHECK_EQ(R2.pc.block_size(), 2);
+    const auto root = tok_run(1, 3000);
+    auto conv = [&](int32_t base, int64_t n) {   /* a conversation: the shared head, then its own text */
+        std::vector<int32_t> p(root.begin(), root.end());
+        const auto rest = tok_run(base, (int)(n - (int64_t)root.size()));
+        p.insert(p.end(), rest.begin(), rest.end());
+        return p;
+    };
+    auto key_at = [](const std::vector<int32_t>& t, int64_t pos, int64_t bs) {
+        BlockHash h;
+        for (int64_t b = 0; b < pos / bs; ++b) h = chain_block_hash(h, t.data() + b * bs, (int32_t)bs, nullptr, 0, b * bs);
+        return h;
+    };
+    /* publish a prompt with snapshots every 2048 and a tail one on the 16-token quantum (as plan_chunk places them) */
+    auto run = [&](Fixture& f, uint64_t id, const std::vector<int32_t>& t, int64_t tail) {
+        CHECK_OK(f.kv.add_sequence(id));
+        CHECK_OK(f.kv.ensure(id, (int64_t)t.size()));
+        const int64_t bs = f.pc.block_size();
+        std::vector<int64_t> at;
+        for (int64_t p = 2048; p < (int64_t)t.size(); p += 2048) at.push_back(p);
+        if (tail > 0) at.push_back(tail);
+        for (int64_t p : at) {
+            int32_t slot = -1;
+            const BlockHash h = key_at(t, p, bs);
+            if (f.pc.reserve_checkpoint(id, p, h, &slot) >= 0 && slot >= 0) f.pc.commit_checkpoint(h);
+        }
+        std::vector<std::vector<int32_t>> bt;
+        for (int32_t g : f.pc.cached_groups()) bt.push_back(f.kv.block_table(id, g));
+        CHECK_OK(f.pc.insert(id, t, {}, bt, (int64_t)t.size()));
+        f.kv.free_sequence(id);
+    };
+    const std::vector<std::pair<int32_t, int64_t>> convs = { { 100000, 9001 }, { 200000, 12345 }, { 300000, 5003 } };
+    uint64_t id = 10;
+    for (const auto& c : convs) {
+        const auto t = conv(c.first, c.second);
+        const int64_t tail = (c.second - 37) / 16 * 16;   /* a fine tail on the quantum, short of the end */
+        run(A, id, t, tail);
+        run(B, id, t, tail);
+        ++id;
+    }
+    int checked = 0, resumed = 0, deep = 0;
+    for (const auto& c : convs) {
+        const auto t = conv(c.first, c.second);
+        for (int64_t cut : { (int64_t)1, (int64_t)7, (int64_t)15, (int64_t)16, (int64_t)17, (int64_t)33, (int64_t)2047, (int64_t)2049 }) {
+            for (int extend = 0; extend < 2; ++extend) {
+                /* a follow-up: the prompt up to its end - cut, then (extend) new text; or the same plus more */
+                std::vector<int32_t> q(t.begin(), t.end() - (extend ? 0 : cut));
+                const auto more = tok_run(900000 + (int32_t)cut * 7, (int)(extend ? cut + 5 : 3));
+                q.insert(q.end(), more.begin(), more.end());
+                const CacheHit ha = A.pc.lookup(q, {});
+                const CacheHit hb = B.pc.lookup(q, {});
+                CHECK_EQ(ha.n_linear_tokens, hb.n_linear_tokens);
+                CHECK_EQ(ha.checkpoint_slot >= 0, hb.checkpoint_slot >= 0);
+                CHECK(hb.n_attn_tokens % 16 == 0);
+                CHECK(hb.n_attn_tokens <= ha.n_attn_tokens && ha.n_attn_tokens - hb.n_attn_tokens < 16);
+                CHECK(hb.n_attn_tokens >= hb.n_linear_tokens);
+                CHECK_EQ(ha.branch_at / 16 * 16, hb.branch_at / 16 * 16);
+                resumed += ha.n_linear_tokens > 0 ? 1 : 0;
+                deep += ha.n_linear_tokens > 2048 && ha.n_linear_tokens % 2048 != 0 ? 1 : 0;   /* at a fine tail */
+                ++checked;
+            }
+        }
+    }
+    CHECK_EQ(checked, 3 * 8 * 2);
+    CHECK(resumed >= 40);
+    CHECK(deep >= 6);
+    CHECK(A.pc.size() > 7 * B.pc.size());
+    std::printf("    d110 pce: %d follow-up lookups (%d resume at a snapshot, %d of them at a fine tail) resume at the same snapshot with "
+                "16-token entries (%lld entries) as with 2-token ones (%lld)\n", checked, resumed, deep, (long long)B.pc.size(),
+                (long long)A.pc.size());
+}
