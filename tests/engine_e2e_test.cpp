@@ -2569,18 +2569,26 @@ TEST(fac_reads_the_forced_table_and_spreads_a_budget_evenly) {
         CHECK_EQ(c.send(s.port, "GET", "/admin/fn4", "") ? c.read(&out) : -1, 200);
         CHECK_EQ(json::parse(out, nullptr, false)["switches"].value("dspark_conf", -9), 1000000320);
         for (int round = 0; round < 2; ++round) four(s.port, nullptr);
+        /* dspark_conf_rows 1: four in flight read no plane -> FAC re-spreads the rows' adaptive windows evenly */
+        int st = 0;
+        (void)post(s.port, "/admin/fn4", json{ { "dspark_conf_rows", 1 }, { "draft_adaptive", 1 } }, &st);
+        CHECK_EQ(st, 200);
+        for (int round = 0; round < 2; ++round) four(s.port, nullptr);
         CHECK_EQ(s.stop(), 0);
         const std::string log = s.output();
         const size_t at = log.find("lever FAC (dspark_conf + 1000000000, DRAFTER round 189) at the stop: ");
         CHECK(at != std::string::npos);
-        long long n = -1, b = -1, u = -1, w = -1;
+        long long n = -1, b = -1, u = -1, w = -1, np = -1, mv = -1, dr = -1;
         if (at != std::string::npos) {
             fprintf(stderr, "    %s\n", log.substr(at, log.find('\n', at) - at).c_str());
             CHECK_EQ(std::sscanf(log.c_str() + at + std::strlen("lever FAC (dspark_conf + 1000000000, DRAFTER round 189) at the stop: "),
                                  "%lld confidence cycles read the forced table's logits, %lld of them a budget, %lld budgets "
-                                 "with rows' counts more than one apart (on the drafter's own confidences %lld",
-                                 &n, &b, &u, &w), 4);
+                                 "with rows' counts more than one apart (on the drafter's own confidences %lld would have "
+                                 "been); %lld cycles without a plane re-spread their windows evenly, %lld rows moved, %lld drafts",
+                                 &n, &b, &u, &w, &np, &mv, &dr), 7);
         }
+        CHECK(np > 0);   /* the dspark_conf_rows 1 rounds */
+        CHECK(dr > 0);
         CHECK(n > 0);
         CHECK(b > 0);
         CHECK_EQ(u, 0LL);

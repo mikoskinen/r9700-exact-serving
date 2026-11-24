@@ -5446,6 +5446,14 @@ void Scheduler::draft_conf_begin() {
     if (++conf_gen_ == 0) conf_gen_ = 1;
 }
 
+void Scheduler::draft_windows(const uint64_t* ids, int n, int* w) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (int i = 0; i < n; ++i) {
+        auto it = by_id_.find(ids[i]);
+        w[i] = it == by_id_.end() || !reqs_[(size_t)it->second] ? -1 : draft_cap(*reqs_[(size_t)it->second]);
+    }
+}
+
 void Scheduler::set_draft_conf(uint64_t id, int n, bool replace) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = by_id_.find(id);

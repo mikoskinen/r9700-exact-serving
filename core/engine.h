@@ -1020,6 +1020,9 @@ private:
     std::vector<float> conf_facl_;
     std::vector<int>   conf_fac_k_;   /* the budget the plane's own logits would have set (counted only) */
     int64_t  conf_fac_n_ = 0, conf_fac_budget_ = 0, conf_fac_uneven_ = 0, conf_fac_plane_uneven_ = 0, conf_fac_noal_ = 0;
+    /* FAC's no-plane cycles (dspark_conf_rows above its bound): cycles re-spread, rows whose count moved, drafts */
+    int64_t  conf_fac_np_ = 0, conf_fac_np_moved_ = 0, conf_fac_np_drafts_ = 0;
+    std::vector<uint64_t> conf_fac_ids_;
     int  conf_gate();
     void dconf_commit(const StepPlan& plan, const StepOut& so, int step);
     int  issue_block_drafter(int step, StepOut& so);

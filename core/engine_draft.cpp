@@ -601,12 +601,14 @@ void Engine::fal_note(bool final_line) {
     RAD_INFO("RADIANCE_DRAFT_FORCE_AL (measurement only)%s: %lld verifies, AL %.4f, %lld cut below their draw by a stop "
              "token -- %s", final_line ? " at the stop" : "", (long long)n, n ? 1.0 + (double)a / (double)n : 0.0,
              (long long)fal_cut_, t.empty() ? "none drafted" : t.c_str());
-    if (conf_fac_n_)
+    if (conf_fac_n_ || conf_fac_np_)
         RAD_INFO("lever FAC (dspark_conf + %d, DRAFTER round 189)%s: %lld confidence cycles read the forced table's "
                  "logits, %lld of them a budget, %lld budgets with rows' counts more than one apart (on the drafter's "
-                 "own confidences %lld would have been)", (int)dconf::kFac, final_line ? " at the stop" : "",
+                 "own confidences %lld would have been); %lld cycles without a plane re-spread their windows evenly, "
+                 "%lld rows moved, %lld drafts", (int)dconf::kFac, final_line ? " at the stop" : "",
                  (long long)conf_fac_n_, (long long)conf_fac_budget_, (long long)conf_fac_uneven_,
-                 (long long)conf_fac_plane_uneven_);
+                 (long long)conf_fac_plane_uneven_, (long long)conf_fac_np_, (long long)conf_fac_np_moved_,
+                 (long long)conf_fac_np_drafts_);
 }
 
 /* One advance on every rank against the scheduler's latest build, over its first `rows` rows
@@ -1295,6 +1297,25 @@ int Engine::conf_gate() {
     if (conf_cut_done_) return RAD_OK;
     conf_cut_done_ = true;
     conf_cut_.assign((size_t)std::max(0, block_rows_), -1);
+    if (!conf_val_ && conf_fac_ && block_rows_ > 1) {
+        /* Lever FAC where no plane is read (dspark_conf_rows above its bound; draft_conf.h fac_spread): under the forced
+         * table the rows' adaptive windows -- per-request estimates of one and the same acceptance -- are re-spread
+         * evenly with the same sum, so the step verifies the same rows and the concave table pays more for them. */
+        if (conf_fac_ids_.size() < (size_t)block_rows_) conf_fac_ids_.resize((size_t)block_rows_);
+        if (conf_fac_k_.size() < (size_t)block_rows_) conf_fac_k_.resize((size_t)block_rows_);
+        if (conf_k_.size() < (size_t)block_rows_) conf_k_.resize((size_t)block_rows_);
+        for (int i = 0; i < block_rows_; ++i) conf_fac_ids_[(size_t)i] = block_row_[(size_t)i].seq;
+        lsched().draft_windows(conf_fac_ids_.data(), block_rows_, conf_fac_k_.data());
+        conf_fac_np_moved_ += dconf::fac_spread(conf_fac_k_.data(), block_rows_, conf_k_.data());
+        ++conf_fac_np_;
+        for (int i = 0; i < block_rows_; ++i) {
+            if (conf_k_[(size_t)i] < 0) continue;
+            conf_fac_np_drafts_ += conf_k_[(size_t)i];
+            conf_cut_[(size_t)i] = conf_k_[(size_t)i];
+            lsched().set_draft_conf(block_row_[(size_t)i].seq, conf_k_[(size_t)i], true);
+        }
+        return RAD_OK;
+    }
     if (!conf_val_ || block_rows_ <= 0) return RAD_OK;
     const dconf::Policy p = dconf::policy_of(conf_val_);
     if (p.cuts()) RAD_TRY(rad_event_sync(conf_ev_));
