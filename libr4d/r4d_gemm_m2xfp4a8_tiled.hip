@@ -332,6 +332,7 @@ extern "C" int r4d_rad_gemm_m2xfp4a8_tiled(const RadArgs* a, RadStream s) {
     int rc = gemm_ops(a, &g, 1, /*parts=*/1);
     if (rc != RAD_OK) return rc;
     if (g.N < 16 || g.N % 16) return R4D_NO(RAD_E_SHAPE);
+    if (g.y->dtype == RAD_F32) return R4D_NO(RAD_E_DTYPE);   /* f32 C is gemm_m2xfp4a8_decode's alone (lever HMX's M2 form) */
     if (!g.ascale) return R4D_NO(RAD_E_INVAL);
     /* The per-row reference exponent is required, as in r4d_rad_gemm_mxfp4a8_m64. */
     if (!g.bref) return R4D_NO(RAD_E_INVAL);
