@@ -168,6 +168,33 @@ struct Wq6Il : Wq<GG_Q6_K> {
         if constexpr (J == 7) r[13] = *(gg_gu32a2)(const void*)(b + 100);
     }
 };
+/* DRAFTER round 194 (bench, AB bit 512, RULE B -- a reference change, never served as is): q6_K with NO chain init. The WMMA sees
+ * q6 - 32 itself (a small integer, exact in bf16: the byte as the f32 128 + q6 by one v_perm, minus 160, the two high halves packed),
+ * every chain starts at +0.0f and nothing stages group sums (XG 0). The same products as Wq<GG_Q6_K>; each 16-value group's f32
+ * WMMA sum is rounded another way (no -160 sum x term inside it). */
+struct Wq6S : Wq<GG_Q6_K> {
+    static constexpr int XG = 0, CINIT = 0;
+    static constexpr float XGK = 0.0f;
+    template <int J>
+    __device__ static __forceinline__ r4d_u32x4 bfrag(const uint32_t* r, int, const Pf&, int) {
+        constexpr int Q = J >> 1, LH = J & 1;
+        constexpr int QL = 2 * (2 * (Q & 1) + LH), QH = 8 + 2 * LH;
+        r4d_u32x4 b;
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            const uint32_t qh = r[QH + w];
+            const uint32_t hs = Q < 2 ? qh << (4 - 2 * Q) : qh >> (2 * Q - 4);
+            const uint32_t u = ((r[QL + w] >> (4 * (Q >> 1))) & 0x0F0F0F0Fu) | (hs & 0x30303030u);
+            float f[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                f[i] = __uint_as_float(__builtin_amdgcn_perm(0x43434343u, u, 0x04000c0cu | ((uint32_t)i << 16))) - 160.0f;
+            b[2 * w] = gg_wm_pk(f[0], f[1]);
+            b[2 * w + 1] = gg_wm_pk(f[2], f[3]);
+        }
+        return b;
+    }
+};
 /* AB (DRAFTER round 35, BENCH ablation only, env R4D_WK3_AB as gg_wk3_kernel's; outputs NOT the part order under AB != 0): bit 1 no
  * weight loads in the K loop (the prologue's words reused), bit 2 no per-slab activation staging, bit 4 no math (the raw words folded). */
 /* Round 43 (bench, AB bits 128 / 256 as gg_wk3_kernel's): G1 on the q6_K tile-interleaved copies IL-A / IL-B (Wq6Il / Wq6Il2: the
@@ -176,8 +203,9 @@ template <int T, int KP, bool WL, typename OT, int PRO = 0, int DP = 1, int AB =
 __global__ __launch_bounds__(256) void gg_wk_kernel(GgWkArgs A) { R4D_IKA_ENTRY();
     const Wk3Tl wtl;
     /* lever Q8IL (round 44): AB 256 on q8_0 = its tile-interleaved form (Wq8Il) */
-    using W = std::conditional_t<(AB & 256) != 0, std::conditional_t<T == GG_Q8_0, Wq8Il, std::conditional_t<T == GG_Q5_K, Wq5Il, Wq6Il2>>,
-                                 std::conditional_t<(AB & 128) != 0, Wq6Il, Wq<T>>>;   /* Q5IL (round 45): q5_K's */
+    using W = std::conditional_t<(AB & 512) != 0 && T == GG_Q6_K, Wq6S,   /* round 194 bench: q6_K without the chain init (RULE B) */
+              std::conditional_t<(AB & 256) != 0, std::conditional_t<T == GG_Q8_0, Wq8Il, std::conditional_t<T == GG_Q5_K, Wq5Il, Wq6Il2>>,
+                                 std::conditional_t<(AB & 128) != 0, Wq6Il, Wq<T>>>>;   /* Q5IL (round 45): q5_K's */
     constexpr long long ILB = T == GG_Q8_0 ? kIl8 : T == GG_Q5_K ? kIl5 : kIl6;   /* bytes a tile-slab (IL-B) */
     using Pf = typename W::Pf;
     static_assert(W::TB == 0, "gg_wk_kernel: the table types are not built");
@@ -506,7 +534,7 @@ __global__ __launch_bounds__(256) void gg_wk_kernel(GgWkArgs A) { R4D_IKA_ENTRY(
             if constexpr (J % W::SPG == 0) {
                 gg_v8f c0 = (gg_v8f)(0.0f);
                 if constexpr (W::CINIT && W::PIPE) c0 = ci;
-                else if constexpr (W::CINIT) c0 = *(const gg_v8f*)(const void*)(xg + (J * 16 / W::XG) * BM);
+                else if constexpr (W::CINIT && (AB & 32) == 0) c0 = *(const gg_v8f*)(const void*)(xg + (J * 16 / W::XG) * BM);   /* AB 32 (round 194 bench): no C init */
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) P[nt] = gg_wmma(af[C], bf[C][nt], c0);
             } else {
@@ -708,8 +736,9 @@ __global__ __launch_bounds__(256) void gg_il6_flush_kernel(const uint4* p, long 
 template <int T, int KP, int NM, int NT, typename OT, int PRO = 0, int DP = 1, int AB = 0>   /* DP: as gg_wk_kernel's */
 __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) { R4D_IKA_ENTRY();
     const Wk3Tl wtl;
-    using W = std::conditional_t<(AB & 256) != 0, std::conditional_t<T == GG_Q8_0, Wq8Il, std::conditional_t<T == GG_Q5_K, Wq5Il, Wq6Il2>>,
-                                 std::conditional_t<(AB & 128) != 0, Wq6Il, Wq<T>>>;   /* round 42 bench: the tile-interleaved q6_K copies; Q8IL (round 44): q8_0's; Q5IL (round 45): q5_K's */
+    using W = std::conditional_t<(AB & 512) != 0 && T == GG_Q6_K, Wq6S,   /* round 194 bench: q6_K without the chain init (RULE B) */
+              std::conditional_t<(AB & 256) != 0, std::conditional_t<T == GG_Q8_0, Wq8Il, std::conditional_t<T == GG_Q5_K, Wq5Il, Wq6Il2>>,
+                                 std::conditional_t<(AB & 128) != 0, Wq6Il, Wq<T>>>>;   /* round 42 bench: the tile-interleaved q6_K copies; Q8IL (round 44): q8_0's; Q5IL (round 45): q5_K's */
     constexpr long long ILB = T == GG_Q8_0 ? kIl8 : T == GG_Q5_K ? kIl5 : kIl6;
     using Pf = typename W::Pf;
     static_assert(W::TB == 0 && !W::PIPE || W::TB == 0, "gg_wk3_kernel: the table types are not built");
@@ -1321,6 +1350,21 @@ int gg_launch_wk_t(RadStream s, int code, int kp, bool f32out, int pro, const Gg
         if constexpr (T == GG_Q6_K) { GG_WK_AB(1, 2) GG_WK_AB(2, 2) }
 #undef GG_WK_AB
     }
+    /* DRAFTER round 194 bench (q6_K, no fold, bf16, block staging, every KP / DP): AB 32 no C init (wrong bytes), 35 = 3 + 32 (math
+     * only); AB 512 the chain-init-free form (Wq6S: q6 - 32 in the WMMA, RULE B), 515 = 512 + 3 */
+    if constexpr (T == GG_Q6_K) {
+        if ((ab == 32 || ab == 35 || ab == 512 || ab == 515) && !wl && !f32out) {
+#define GG_WK_CI(KPV, DPV)                                                                                                  \
+            if (kp == KPV && dp2 == (DPV == 2)) {                                                                           \
+                if (ab == 32) return R4D_EMIT(s, (gg_wk_kernel<T, KPV, false, uint16_t, 0, DPV, 32>), grid, dim3(256), lds, A);   \
+                if (ab == 35) return R4D_EMIT(s, (gg_wk_kernel<T, KPV, false, uint16_t, 0, DPV, 35>), grid, dim3(256), lds, A);   \
+                if (ab == 512) return R4D_EMIT(s, (gg_wk_kernel<T, KPV, false, uint16_t, 0, DPV, 512>), grid, dim3(256), lds, A); \
+                return R4D_EMIT(s, (gg_wk_kernel<T, KPV, false, uint16_t, 0, DPV, 515>), grid, dim3(256), lds, A);               \
+            }
+            GG_WK_CI(1, 1) GG_WK_CI(2, 1) GG_WK_CI(4, 1) GG_WK_CI(1, 2) GG_WK_CI(2, 2) GG_WK_CI(4, 2)
+#undef GG_WK_CI
+        }
+    }
     if (dp2) {
 #define GG_WK_X2(KPV)                                                                                         \
         if (kp == KPV) {                                                                                      \
@@ -1412,7 +1456,7 @@ static int gg_launch_wk3_t(RadStream s, int kp, int nmt, int nt, bool f32out, in
      * (DP 1, bf16) and the head's q6_K (KP 1, f32; DP 2 at NM 2 NT 2, DP 1 at NM 3 NT 1) */
     static const int ab = [] { const char* e = std::getenv("R4D_WK3_AB"); const int v = e ? std::atoi(e) : 0;
                                if (v) std::fprintf(stderr, "libr4d: gg_wk3 ABLATION %d (bench only)\n", v); return v; }();
-    if (abo >= 0 || il ? false : (ab > 0 && ab < 512 && !pro)) {
+    if (abo >= 0 || il ? false : (ab > 0 && (ab < 512 || ab == 512 || ab == 515) && !pro)) {
 #define GG_WK3_AB(KPV, NMV, NTV, OTV, DPV)                                                                                \
         if (kp == KPV && nmt == NMV && nt == NTV && (DPV == 2) == dp2 && f32out == std::is_same<OTV, float>::value) {     \
             switch (ab) {                                                                                                  \
@@ -1442,6 +1486,9 @@ static int gg_launch_wk3_t(RadStream s, int kp, int nmt, int nt, bool f32out, in
             case 83: return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, OTV, 0, DPV, 83>), grid, dim3(256), lds, A);     \
             case 99: return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, OTV, 0, DPV, 99>), grid, dim3(256), lds, A);     \
             case 123: return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, OTV, 0, DPV, 123>), grid, dim3(256), lds, A);   \
+            case 35: return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, OTV, 0, DPV, 35>), grid, dim3(256), lds, A);     \
+            case 512: if constexpr (T == GG_Q6_K) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, OTV, 0, DPV, 512>), grid, dim3(256), lds, A); break; \
+            case 515: if constexpr (T == GG_Q6_K) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, OTV, 0, DPV, 515>), grid, dim3(256), lds, A); break; \
             case 128: if constexpr (T == GG_Q6_K) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, OTV, 0, DPV, 128>), grid, dim3(256), lds, A); break; \
             case 134: if constexpr (T == GG_Q6_K) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, OTV, 0, DPV, 134>), grid, dim3(256), lds, A); break; \
             case 384: if constexpr (T == GG_Q6_K) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, OTV, 0, DPV, 384>), grid, dim3(256), lds, A); break; \
