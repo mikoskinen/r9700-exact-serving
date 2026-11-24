@@ -1017,6 +1017,11 @@
  *                   a pending barrier-AND) and 4-7 us while a lane-1 kernel runs, the same kernel pairs both ways. Start value
  *                   = RADIANCE_AQL_WAITK by the backend's own parse (aql.h waitk_mode_of), so a start without a POST issues the
  *                   packets it issued before. Scheduling only: no kernel's bytes change.                    RADIANCE_AQL_WAITK
+ *   moe_sdf         the Qwen plugins (Qwen loop round 64, lever SDF = the DS line's tp8 loop D42 form): 1 issues every trunk
+ *                   layer's shared-arm down right behind the arm's quantiser, AHEAD of the routed down, at a pass of at most 256
+ *                   rows (MoeFP8::sdf_rows); 0 after the routed down. Why (agx48's stamps): the shared down plays ordered behind
+ *                   the routed down, 7.4 us p50 a layer, 0.37 ms of a 51.74-ms 32-sequence pass. Issue order only: the same ops
+ *                   over the same operands. 0 today, 1 on                                                    RADIANCE_FN4_MOE_SDF
  *
  * Start-time only (not switches): RADIANCE_FN4_HC_SS=1 (qwen4exp declares the hc_write -> hc_read scale buffer),
  * RADIANCE_FN4_CHAIN=1 (qwen4exp's probe says chained launches pay, so the core turns them on at bring-up).
@@ -1081,6 +1086,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kSchedAheadAll, /* qfn-on-ds lever AHA (Qwen loop round 59, Q119): the scheduler, no step issued ahead that leaves a decoder out */
               kSchedBiRide,   /* qfn-on-ds lever TLR (Qwen loop round 60, Q120): the scheduler, a prompt's last piece rides BI5's decode turn */
               kAqlWaitk,      /* Qwen loop round 64: core/device, lever WAITK in process (the wait kernel ahead of a pending barrier-AND) */
+              kMoeSdf,        /* Qwen loop round 64: the Qwen plugins, lever SDF (the shared down ahead of the routed down) */
               kSwitches };
 static constexpr int kQwenFirst = kNoRoute;
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it

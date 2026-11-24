@@ -599,6 +599,10 @@ struct MoeFP8 {
      * (kMoeSdfBit): the same ops over the same operands, only their queue order (the hazard marks order them). */
     const std::atomic<int>* shexp_lane = nullptr;
     bool shexp_lane_ok = false;
+    /* Qwen loop round 64 (lever SDF on the Qwen line): the most rows a pass may have for SDF (kMoeSdfBit) to move the shared
+     * down ahead of the routed down; 0 = kMoeShexpLaneRows (64, the DS line's band, as before). Qwen's decode passes reach 128
+     * rows at 32 sequences (160 at depth 4), so its plugin sets 256. Issue order only: the same ops over the same operands. */
+    int64_t sdf_rows = 0;
     /* Optional, set by the architecture with Config::shared_one_external: read at every pass, > 0 =
      * the caller filled the step's ones plane (the layer issues no fill), 0 = the layer fills its
      * pass's rows itself (op_sgate, declared either way). The gather reads the same ones. Null with
@@ -3102,7 +3106,7 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
         else if (sh_twin) sh_down_tw.step(c_, sff_tw, w.sout, T, r0, rows);   /* tp8 loop P30t */
         else sh_down.step(c_, w.sff, w.sout, T, r0, rows);
     };
-    const bool sdf = shared && !lane1 && (sl_w & kMoeSdfBit) && T <= kMoeShexpLaneRows;
+    const bool sdf = shared && !lane1 && (sl_w & kMoeSdfBit) && T <= (sdf_rows > 0 ? sdf_rows : kMoeShexpLaneRows);
     if (sdf) sh_down_issue();
     /* fn4 E10 fix (156, 10.11.): with the fused chain the down projection is already done -- before this, x3gd fell
      * through to the fp8 two-class branch and issued the EXL3 down handle with that branch's 9 operands (schema 11) */

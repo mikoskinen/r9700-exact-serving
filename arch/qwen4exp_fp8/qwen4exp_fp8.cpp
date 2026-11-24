@@ -116,6 +116,19 @@ static bool fn4_env_on(const char* k) {
     return v && *v && *v != '0';
 }
 
+/* Qwen loop round 64 (lever SDF on the Qwen line, the DS line's tp8 loop D42 form): switch "moe_sdf" 0 / 1 (start value
+ * RADIANCE_FN4_MOE_SDF) issues every trunk layer's shared-arm down projection right behind the arm's quantiser, AHEAD of the
+ * routed (EXL3) down, at a pass of at most kQwenSdfRows rows; 0 = after the routed down, as before. The word is MoeFP8's
+ * shexp_lane word: 0 or kMoeSdfBit, never a lane form (Qwen's int8 shared arm is not lane-safe: shexp_lane_ok false). Why
+ * (agx48's stamps, 145 played 32-sequence passes): the shared down plays ORDERED behind the routed down, 7.4 us p50 a layer
+ * end to end (its 4.0-us gap + ~3.2 us), 0.37 ms of a 51.74-ms pass; issued first it runs beside the routed down's start.
+ * The same ops over the same operands: the bytes cannot move. */
+static constexpr int64_t kQwenSdfRows = 256;
+std::atomic<int>& fn4_sdf_word() {
+    static std::atomic<int> w{ fn4_env_on("RADIANCE_FN4_MOE_SDF") ? rad::arch::kMoeSdfBit : 0 };
+    return w;
+}
+
 using namespace rad::arch;
 
 /* fn4 SP-serial (14.11.2026, Qwen's newcomer step): RADIANCE_FN4_SPSERIAL set at start declares the sequence-parallel gated
@@ -2138,6 +2151,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                         std::memory_order_relaxed);
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms, false, false, kArNone,
                                      lay.hc_ffn.op_ar_write != 0));
+        /* lever SDF (Qwen loop round 64): the shared down's issue point by switch "moe_sdf"; nothing is declared for it */
+        if (ms.shared) {
+            lay.mlp.shexp_lane = &fn4_sdf_word();
+            lay.mlp.sdf_rows = kQwenSdfRows;
+        }
         /* The write behind the block takes its gather where it can, declared after the block so
          * the buffers it reads are the block's outputs in declaration order. */
         {
@@ -4266,6 +4284,11 @@ extern "C" int rad_fn4_switch(const char* name, int value) {
         /* qfn-on-ds P2S: 3 (the pair order, each piece's own pass) needs no two-piece buffers; 1 / 2 / 4 run a joint pass */
         if (value && value != 3 && !qwen4exp_fp8::fn4_env_on("RADIANCE_FN4_P2X")) return -1;
         qwen4exp_fp8::fn4_pair_flag().store(value, std::memory_order_relaxed);
+        return 1;
+    }
+    if (name && std::strcmp(name, "moe_sdf") == 0) {   /* lever SDF (Qwen loop round 64): the shared down ahead of the routed down */
+        if (value < 0 || value > 1) return -1;
+        qwen4exp_fp8::fn4_sdf_word().store(value ? rad::arch::kMoeSdfBit : 0, std::memory_order_relaxed);
         return 1;
     }
     if (name && std::strcmp(name, "gnq8") == 0) {   /* qfn-on-ds lever GNQ8: the GDN prefill gated norm writes the codes (RADIANCE_FN4_GNQ8 declares) */

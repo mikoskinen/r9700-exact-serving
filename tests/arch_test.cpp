@@ -2729,6 +2729,98 @@ TEST(qsa_above_the_exact_bound_resolves_once_per_sparse_launch) {
     CHECK_EQ(attn, selects);
 }
 
+/* Qwen loop round 64 (lever SDF on the Qwen line, switch "moe_sdf"; rad_block_moe_fp8.h kMoeSdfBit + MoeFP8::sdf_rows): the
+ * plugin wires every trunk layer with a shared arm to its SDF word with a 256-row band; word 4 moves each layer's shared down
+ * issue in front of its routed down (and the protected experts behind it) and changes nothing else -- the same issues (op,
+ * n, lane, every operand), one issue moved a layer -- at a 4 x 5-row verify pass (20 rows) and a 32 x 4 pass (128 rows: the
+ * DS band's 64 would not take it); a 300-row prefill pass keeps today's list. Controls: word 0 = today's list; the decode
+ * lists really differ (the moved issue). */
+TEST(qwen4exp_sdf_moves_only_each_layers_shared_down_ahead_of_its_routed_down) {
+    RadModelMeta meta = qwen4exp_meta();
+    RadBuildCtx c = build_ctx(0, 1);
+    c.max_tok = 512; c.max_seqs = 32; c.max_spec = 4; c.max_ctx = 65536;
+    RadBuilder b;
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+    qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+    std::set<rad_op> dn_ops, sd_ops;
+    int wired = 0;
+    for (auto& lay : m.layers) {
+        if (!lay.mlp.sh_down.op) continue;
+        CHECK(lay.mlp.shexp_lane == &qwen4exp_fp8::fn4_sdf_word());
+        CHECK_EQ(lay.mlp.sdf_rows, (int64_t)256);
+        CHECK(!lay.mlp.shexp_lane_ok);   /* never a lane form: the int8 shared arm is not lane-safe */
+        if (lay.mlp.op_dn) dn_ops.insert(lay.mlp.op_dn);
+        sd_ops.insert(lay.mlp.sh_down.op);
+        ++wired;
+    }
+    REQUIRE(wired > 0);
+    REQUIRE(!dn_ops.empty());
+    auto same = [](const RecIssue& x, const RecIssue& y) {
+        if (x.op != y.op || x.n != y.n || x.lane != y.lane || x.opd.size() != y.opd.size()) return false;
+        for (size_t i = 0; i < x.opd.size(); ++i) {
+            const RadOperand &p = x.opd[i], &q = y.opd[i];
+            if (p.kind != q.kind || p.dtype != q.dtype || p.handle != q.handle || p.raw != q.raw || p.offset != q.offset ||
+                p.rows != q.rows || p.cols != q.cols)
+                return false;
+        }
+        return true;
+    };
+    auto same_list = [&](const std::vector<RecIssue>& x, const std::vector<RecIssue>& y) {
+        if (x.size() != y.size()) return false;
+        for (size_t i = 0; i < x.size(); ++i)
+            if (!same(x[i], y[i])) return false;
+        return true;
+    };
+    /* one kit a shape, reused by every run: a run's operands name its kit's arrays, so two kits never compare equal */
+    std::unique_ptr<Kit> k20 = kit(b, std::vector<int>(4, 5), {}), k128 = kit(b, std::vector<int>(32, 4), {}),
+                         k300 = kit(b, {}, { 300 });
+    auto run = [&](int word, std::unique_ptr<Kit>& k) {
+        qwen4exp_fp8::fn4_sdf_word().store(word);
+        RadCtx ctx;
+        ctx.b = &b;
+        ctx.batch = &k->b;
+        qwen4exp_fp8::step(&ctx, &k->b);
+        return ctx.issues;
+    };
+    /* today's list with each routed down (+ whatever follows it up to the layer's shared down) held back behind that shared down */
+    auto moved = [&](const std::vector<RecIssue>& a, int* n_moved) {
+        std::vector<RecIssue> out, held;
+        bool hold = false;
+        *n_moved = 0;
+        for (const RecIssue& x : a) {
+            if (!hold && dn_ops.count(x.op)) { hold = true; held.push_back(x); continue; }
+            if (hold && sd_ops.count(x.op)) {
+                out.push_back(x);
+                out.insert(out.end(), held.begin(), held.end());
+                held.clear();
+                hold = false;
+                ++*n_moved;
+                continue;
+            }
+            if (hold) held.push_back(x); else out.push_back(x);
+        }
+        out.insert(out.end(), held.begin(), held.end());
+        return out;
+    };
+    for (std::unique_ptr<Kit>* kp : { &k20, &k128 }) {
+        const std::vector<RecIssue> a = run(0, *kp), b4 = run(4, *kp), a0 = run(0, *kp);
+        CHECK(!a.empty());
+        CHECK(same_list(a0, a));
+        int n_moved = 0;
+        const std::vector<RecIssue> want = moved(a, &n_moved);
+        CHECK_EQ(n_moved, wired);
+        CHECK(same_list(b4, want));
+        CHECK(!same_list(b4, a));   /* control: the word did move them */
+    }
+    {   /* above the band: a 300-row prefill pass keeps today's list */
+        const std::vector<RecIssue> a = run(0, k300), b4 = run(4, k300);
+        CHECK(!a.empty());
+        CHECK(same_list(b4, a));
+    }
+    qwen4exp_fp8::fn4_sdf_word().store(0);
+}
+
+
 /* A step wider than the score plane selects in windows, and the gated sparse attention takes the
  * whole step in one launch. The resolve is the attention's, not the indexer's: exactly one per
  * launch, over exactly that launch's rows, after the layer's store. So a launch may span several
