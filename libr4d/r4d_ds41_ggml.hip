@@ -4269,6 +4269,18 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
                        y_ld, M, N, K, gt->il);
 }
 
+/* Lever PSF W1 (DRAFTER track round 168; r4d_ds41_psf.hip's ds41_q_window): the launch code a dense GGUF call of M rows, Ntot output
+ * columns (a pair's N + N2) and K takes in the part-order form -- the condition and the code gemm_nt_ggml_pair and gg_gemm_run use for
+ * a tile-interleaved (il) or native weight -- or 0 where they do not take that form. The window plans its GEMM phases from it, so its
+ * plan is the chain's under every switch value. */
+extern "C" int r4d_gg_wk_take_code(int ty, long long Ntot, long long K, long long M, int il) {
+    if (il) {
+        if (!(g_gg_wk || wmk_take(M) || (wmk_now() < 1 && M <= kGgDecodeRows))) return 0;
+    } else if (!(g_gg_wk || wmk_take(M))) {
+        return 0;
+    }
+    return g_gg_wk ? g_gg_wk : wmk_code(ty, Ntot, K, M, false, il != 0);
+}
 /* gg_gemm's launch once its operands are resolved (also the second launch of the K1 folds' unfused passes). */
 std::atomic<long long> g_il_declines{0};
 int il_decline(const char* op, long long N, long long K, long long M, int x_al) {

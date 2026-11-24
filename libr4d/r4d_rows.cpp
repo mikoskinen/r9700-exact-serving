@@ -24,6 +24,7 @@
 
 #include "r4d_plugin.h"
 #include "rad_abi_layout.h"
+#include "r4d_ds41_psf.h"   /* lever PSF W1 (DRAFTER round 168): ds41_q_window */
 
 #include <cstdlib>
 #include <cstring>
@@ -3257,6 +3258,7 @@ static const RadOperandSpec oQuantCols[] = {
 #include "r4d_ds41_elem.inc"
 #include "r4d_ds41_sparse.inc"
 #include "r4d_ds41_ggml.inc"
+#include "r4d_ds41_psf.inc"
 #include "r4d_ds41_mxfp4.inc"
 #include "r4d_ds41_walk.inc"
 #include "r4d_ds41_wsamp.inc"
@@ -3285,6 +3287,7 @@ static const RadOpSchema kSchemas[] = {
 #include "r4d_ds41_elem.inc"
 #include "r4d_ds41_sparse.inc"
 #include "r4d_ds41_ggml.inc"
+#include "r4d_ds41_psf.inc"
 #include "r4d_ds41_mxfp4.inc"
 #include "r4d_ds41_walk.inc"
 #include "r4d_ds41_wsamp.inc"
@@ -6345,6 +6348,7 @@ static const RadKernelInfo kKernels[] = {
 #include "r4d_ds41_elem.inc"
 #include "r4d_ds41_sparse.inc"
 #include "r4d_ds41_ggml.inc"
+#include "r4d_ds41_psf.inc"
 #include "r4d_ds41_mxfp4.inc"
 #include "r4d_ds41_walk.inc"
 #include "r4d_ds41_wsamp.inc"
