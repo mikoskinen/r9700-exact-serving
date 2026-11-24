@@ -352,15 +352,17 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     }
     {   /* qfn-on-ds Q92 (FINDINGS F78): lever AGR and the step-host note (scheduler.h agr_ / hn_on_) */
         const char* e = std::getenv("RADIANCE_SCHED_ADMIT_GATE");
-        agr_ = e && *e ? (std::atoi(e) & 7) : 0;
+        agr_ = e && *e ? (std::atoi(e) & 15) : 0;
         if (agr_ && lane_ <= 0)
-            RAD_INFO("scheduler: RADIANCE_SCHED_ADMIT_GATE=%d (qfn-on-ds Q92, F78)%s%s%s", agr_,
+            RAD_INFO("scheduler: RADIANCE_SCHED_ADMIT_GATE=%d (qfn-on-ds Q92, F78)%s%s%s%s", agr_,
                      (agr_ & 1) ? " -- a fresh prompt's room gate is asked BEFORE its restore (the cache's own blocks counted as "
                                   "room): one no eviction could seat now restores and evicts nothing" : "",
                      (agr_ & 2) ? "; a fresh prompt the room gate refuses ends the step's admission walk (first come, first "
                                   "seated)" : "",
                      (agr_ & 4) ? "; the room gate asks the prefix cache for the entries the prompt is short in one call "
-                                  "(qfn-on-ds Q103 lever GEV, F80; tp8 loop D92 on the pair), not 256 a round" : "");
+                                  "(qfn-on-ds Q103 lever GEV, F80; tp8 loop D92 on the pair), not 256 a round" : "",
+                     (agr_ & 8) ? "; a prompt the room gate refuses is asked no eviction where the free blocks plus those only the "
+                                  "prefix cache holds cannot seat it, its re-asks with a hit too (tp8 loop D94 lever GPB)" : "");
         hn_on_ = std::getenv("RADIANCE_LOG_STEP_HOST") != nullptr;
     }
     {   /* tp8 loop F71: the inbox rows count where a plan takes the step's max_tok room (lanes only; see scheduler.h). ON BY DEFAULT
@@ -3235,7 +3237,13 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t w
      * and then be preempted at the first decode step, wasting the entire prefill. */
     if (cfg_.prefill_room_gate && r.state != ReqState::Preempted && (int64_t)r.n_computed < (int64_t)r.prompt.size()) {
         int rounds = 0;
-        if (agr_ & 4) {
+        /* tp8 loop D94 lever GPB (bit 8): an eviction gives back only blocks the prefix cache alone holds; where even all of them
+         * beside the free ones cannot seat the prompt, the gate refuses below without an evict call -- the same refusal, none of
+         * the entries a futile or partial ask would walk or drop (F87: 2,404 such calls of 144 ms in lq308 l2; F78's class).
+         * A prompt the empty pool could never hold keeps today's path (ensure_from reports it). */
+        const bool gpb = (agr_ & 8) && kv_->can_ever_fit(s.seq_len() + 1) && !fresh_prefill_can_fit(s) && !fresh_prefill_could_fit(s);
+        if (gpb) ++gpb_n_;
+        else if (agr_ & 4) {
             /* qfn-on-ds Q103 lever GEV (bit 4; FINDINGS F80; tp8 loop D92 = COORD 05:06 on the pair's F87): ask for what the
              * prompt is SHORT, not 256 entries a round -- every call walks the LRU from its front past what cannot leave (and may
              * land the whole copy backlog), so 221 rounds of 256 cost 2.2 s where one ask walks once. A call that frees less
@@ -3564,6 +3572,39 @@ bool Scheduler::fresh_prefill_can_fit(const SchedReq& s) const {
     if (kv_->has_sequence(r.id) && !kv_->can_grow(r.id, target)) return false;
     for (const SchedReq* rp : run)
         if (rp->req && !kv_->can_grow(rp->req->id, rp->req->n_computed + 1)) return false;
+    return true;
+}
+
+/* tp8 loop D94 lever GPB: fresh_prefill_can_fit's count with the blocks only the prefix cache holds as room, group by group. An
+ * eviction releases the cache's reference on entries no live sequence shares, so it frees at most those blocks: false here means
+ * the gate's evictions could not seat the prompt now and it would be refused after them. Unknown counts (-1): no bound. */
+bool Scheduler::fresh_prefill_could_fit(const SchedReq& s) const {
+    const Request& r = *s.req;
+    std::vector<const SchedReq*> run;
+    room_runners(&run, fn4::sched_lane_room() > 0);
+    const int64_t target = s.seq_len() + 1;
+    for (size_t g = 0; g < kvgeom_.g.size(); ++g) {
+        const KVGeom::G& gg = kvgeom_.g[g];
+        if (gg.kind != RAD_KV_FULL || !gg.paged || kv_->total_blocks((int32_t)g) <= 0) continue;
+        const int64_t co = kv_->cache_only_blocks((int32_t)g);
+        if (co < 0) return true;
+        int64_t need = (target + gg.block_size - 1) / gg.block_size - (int64_t)kv_->block_table(r.id, (int32_t)g).size();
+        if (need < 0) need = 0;
+        for (const SchedReq* rp : run) {
+            const SchedReq& rs = *rp;
+            if (!rs.req) continue;
+            const Request& rr = *rs.req;
+            int64_t goal = rr.n_computed + 1;
+            if (rr.n_computed < (int64_t)rr.prompt.size())
+                goal = std::max(goal, (int64_t)rr.prompt.size());
+            const int64_t rows = (goal + gg.block_size - 1) / gg.block_size;
+            const int64_t held = (int64_t)kv_->block_table(rr.id, (int32_t)g).size();
+            if (rows > held) need += rows - held;
+            need += 1;
+        }
+        if (need > kv_->available_blocks((int32_t)g) + co) return false;
+    }
+    /* fresh_prefill_can_fit's can_grow checks are left to the gate: they count paged blocks an eviction may free */
     return true;
 }
 

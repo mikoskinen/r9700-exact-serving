@@ -9311,6 +9311,7 @@ TEST(fws_the_cache_skips_a_walk_that_cannot_free_anything) {
         Fixture a, b;
         CHECK_OK(a.build(lin == 1));
         CHECK_OK(b.build(lin == 1));
+        a.pc.set_walk_skip(false);   /* whatever RADIANCE_PC_WALK_SKIP says: the suite also runs with it set (every other case under FWS) */
         CHECK(!a.pc.walk_skip());
         b.pc.set_walk_skip(true);
         uint64_t rng = 0x9e3779b97f4a7c15ull ^ (uint64_t)lin;
