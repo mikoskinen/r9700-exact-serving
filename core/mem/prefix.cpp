@@ -749,11 +749,25 @@ int PrefixCache::insert_inc(uint64_t session,
                             int64_t n_tokens, const std::string& label) {
     if (!enabled_) return RAD_OK;
     /* bounded: a request that ends without its whole publish leaves a state; dropping them all only costs whole publishes */
-    if (inc_.size() > 256 && inc_.find(session) == inc_.end()) inc_.clear();
+    if (inc_.size() > 256 && inc_.find(session) == inc_.end()) { inc_.clear(); ++inc_bound_clears_; }   /* tp8 loop D110: counted */
     IncPub& st = inc_[session];
     const int rc = insert_impl(session, tokens, mm, blocks, n_tokens, label, &st);
     if (rc < 0) inc_.erase(session);
     return rc;
+}
+
+/* tp8 loop D110 */
+std::string PrefixCache::inc_summary() const {
+    if (inc_n_ + inc_whole_n_ == 0) return {};
+    static const char* const why[kIncWhyN] = { "no state (its first publish, or the state dropped)", "another generation (an erase it "
+                                                "cannot see)", "a shorter publish than the last", "the chain's length", "a host tier on",
+                                                "the mark's size", "the table moved under its last entry" };
+    std::string w;
+    for (int k = 0; k < kIncWhyN; ++k)
+        if (inc_why_[k] > 0) w += fmt("%s%s %lld", w.empty() ? "" : ", ", why[k], (long long)inc_why_[k]);
+    return fmt("insert_inc (lever PCI): %lld publishes taken incrementally, %lld whole (%s); states dropped by the 256 bound %lld "
+               "times, %zu held now", (long long)inc_n_, (long long)inc_whole_n_, w.empty() ? "none" : w.c_str(),
+               (long long)inc_bound_clears_, inc_.size());
 }
 
 int PrefixCache::insert_impl(uint64_t session,
@@ -779,6 +793,15 @@ int PrefixCache::insert_impl(uint64_t session,
         for (size_t k = 0, g = 0; inc && g < groups_.size(); ++g)
             for (int32_t j = 0; j < per_[g]; ++j, ++k)
                 if (blocks[g][(size_t)((st->w - 1) * per_[g] + j)] != st->mark[k]) { inc = false; break; }
+        if (!inc) ++inc_why_[kIncMoved];   /* tp8 loop D110 */
+    } else if (st) {   /* tp8 loop D110: the first condition that failed (reads only) */
+        const int why = !(st->w > 0) || st->session != session ? kIncNoState
+                        : st->gen != gen_                       ? kIncGen
+                        : !(st->w <= n_full)                    ? kIncShorter
+                        : (int64_t)st->hs.size() != st->w       ? kIncChain
+                        : (tiers_ && tiers_->host_on())         ? kIncHost
+                                                                : kIncMarkSize;
+        ++inc_why_[why];
     }
     std::vector<BlockHash> local;
     std::vector<BlockHash>& hs = st ? st->hs : local;

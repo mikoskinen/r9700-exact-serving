@@ -1094,6 +1094,42 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
                                        (long long)t.guc[0], (long long)t.guc[1], (long long)t.guc[2]).c_str() : "");
         }
     }
+    {   /* tp8 loop D110 (reads only): the prefix cache's host time on the lanes' schedulers by call site (the engine's step thread,
+         * which issues every lane's passes on a pipeline leader), and insert_inc's whole publishes by cause -- printed once the
+         * cache was called */
+        Scheduler::PcHostCounts t;
+        for (int l = 0; l < lanes_.n(); ++l)
+            if (const Scheduler* ls = lanes_.lane(l)) {
+                const Scheduler::PcHostCounts c = ls->pc_host_counts();
+                for (int k = 0; k < Scheduler::kPchN; ++k) {
+                    t.n[k] += c.n[k];
+                    t.ms[k] += c.ms[k];
+                    t.max_ms[k] = std::max(t.max_ms[k], c.max_ms[k]);
+                }
+            }
+        int64_t any = 0;
+        double all_ms = 0;
+        for (int k = 0; k < Scheduler::kPchN; ++k) { any += t.n[k]; all_ms += t.ms[k]; }
+        if (any > 0) {
+            static const char* const site[Scheduler::kPchN] = { "a running prompt's chunk (D55b)", "its prompt done (D55)", "a close",
+                                                                 "a preemption", "the admission's adopting lookup",
+                                                                 "the preempted wait's lookup", "the room gate's estimate (lookup)",
+                                                                 "SRB's probe" };
+            auto part = [&](int k0, int k1) {
+                std::string o;
+                for (int k = k0; k < k1; ++k)
+                    if (t.n[k] > 0)
+                        o += fmt("%s%s %lld in %.1f ms (longest %.1f)", o.empty() ? "" : ", ", site[k], (long long)t.n[k], t.ms[k],
+                                 t.max_ms[k]);
+                return o.empty() ? std::string("none") : o;
+            };
+            const Scheduler* l0 = lanes_.n() > 0 ? lanes_.lane(0) : nullptr;
+            const std::string inc = l0 ? l0->pc_inc_note() : std::string();
+            RAD_INFO("two-node pipeline: prefix cache on the step thread (tp8 loop D110; reads only): %.1f ms in all; publishes by "
+                     "site: %s; lookups by site: %s%s%s", all_ms, part(Scheduler::kPchPubChunk, Scheduler::kPchLkAdopt).c_str(),
+                     part(Scheduler::kPchLkAdopt, Scheduler::kPchN).c_str(), inc.empty() ? "" : "; ", inc.c_str());
+        }
+    }
     {   /* tp8 loop D109: the room gates' refusals by cause, summed over the lanes' schedulers (each counts its own walk's refusals),
          * and the newest census of a window / slot group a refusal named -- printed once anything was refused */
         Scheduler::RoomWhyCounts t;

@@ -10449,3 +10449,147 @@ TEST(d109_state_seqs_gives_the_stateful_groups_more_slots_than_max_seqs) {
                 (long long)ps->n_seq_states(), (long long)ps->n_states, (long long)pf->n_blocks);
     }
 }
+
+/* tp8 loop D110 (DECODE round 99): what a chunk publish and a close publish cost the leader host at the AgentX depths, on
+ * DeepSeek's geometry (2-token entries, a linear group for the snapshots, snapshots every 2,048 rows), with and without the
+ * idle tiers' bookkeeping attached (the pair's leader attaches them with zero caps: --prefix-cache-mib set, no host tier).
+ * Card M (lq321b-agx2r x1): a cold 645k prompt's 302 chunk publishes took 18.9 s on the host (the longest 219 ms); a 700k
+ * follow-up's first publish 528 ms. Timing only; the checks are the cache's sizes. */
+TEST(d110_publish_cost_at_agentx_depth) {
+    const char* big = std::getenv("RADIANCE_TEST_D110_TOKENS");
+    const int64_t kTok = big && *big ? std::atoll(big) : 131072;   /* the card case is 645,331; the default stays quick */
+    for (int with_tiers = 0; with_tiers < 2; ++with_tiers) {
+        Fixture g;
+        g.cfg.vram_kv_mib = 1024;
+        g.cfg.checkpoint_interval = 2048;
+        g.cfg.checkpoint_slots = 512;
+        g.cfg.max_seqs = 64;
+        std::vector<KVGroupInfo> gs;
+        gs.push_back(null_group());
+        for (int k = 0; k < 2; ++k) {
+            KVGroupInfo x; x.name = k ? "full2" : "full"; x.decl.kind = RAD_KV_FULL; x.decl.dtype = RAD_BF16; x.decl.n_head_kv = 1;
+            x.decl.head_dim = 8; x.block_size = 2; x.layers = { 2 * k, 2 * k + 1 }; gs.push_back(x);
+        }
+        { KVGroupInfo x; x.name = "gdn"; x.decl.kind = RAD_KV_LINEAR; x.decl.dtype = RAD_F32; x.decl.n_head_kv = 1;
+          x.decl.state_dim[0] = 4; x.decl.state_dim[1] = 4; x.layers = { 4 }; gs.push_back(x); }
+        REQUIRE_EQ(g.build_groups(gs), RAD_OK);
+        const int64_t bs = g.pc.block_size();   /* 2 = DeepSeek's lcm; RADIANCE_PREFIX_ENTRY_TOKENS (lever PCE) may set more */
+        REQUIRE(bs == 2 || std::getenv("RADIANCE_PREFIX_ENTRY_TOKENS"));
+        IdleTiers t;
+        if (with_tiers) {
+            CHECK_OK(t.configure(tier_config(0, 1024)));
+            g.pc.set_tiers(&t);
+        }
+        if (const char* m = std::getenv("RADIANCE_TEST_D110_MODES"); m && *m == '1') {   /* the AgentX starts' cache modes */
+            g.pc.set_exact(5);
+            g.pc.set_unrest_mode(3);
+            g.pc.set_walk_skip(true);
+        }
+        const char* ns = std::getenv("RADIANCE_TEST_D110_OTHERS");
+        const int n_others = ns && *ns ? std::atoi(ns) : 8;
+        const auto root = tok_run(1, 24576);   /* every Claude Code session's shared head */
+        auto prompt_of = [&](int32_t base, int64_t n) {
+            std::vector<int32_t> p(root.begin(), root.end());
+            const auto rest = tok_run(base, (int)(n - (int64_t)root.size()));
+            p.insert(p.end(), rest.begin(), rest.end());
+            return p;
+        };
+        for (int s = 0; s < n_others; ++s) {   /* other conversations in the cache, freed */
+            const auto p = prompt_of(100000 + s * 997, 65536);
+            publish(g, (uint64_t)(500 + s), p, (int64_t)p.size());
+            g.kv.free_sequence((uint64_t)(500 + s));
+        }
+        const auto P = prompt_of(7000000, kTok);
+        const uint64_t X = 9;
+        CHECK_OK(g.kv.add_sequence(X));
+        std::vector<double> ms;
+        double first = 0, sum = 0, mx = 0;
+        for (int64_t n = 2048; n <= kTok; n += 2048) {
+            CHECK_OK(g.kv.ensure(X, n));
+            {   /* the chunk's snapshot at its end, committed before its publish (the engine's order) */
+                BlockHash h;
+                BlockHash parent;
+                h = chain_block_hash(parent, P.data(), (int32_t)bs, nullptr, 0, 0);
+                for (int64_t b = 1; b < n / bs; ++b) h = chain_block_hash(h, P.data() + b * bs, (int32_t)bs, nullptr, 0, b * bs);
+                int32_t slot = -1;
+                if (g.pc.reserve_checkpoint(X, n, h, &slot) >= 0 && slot >= 0) g.pc.commit_checkpoint(h);
+            }
+            std::vector<std::vector<int32_t>> bt;
+            for (int32_t gr : g.pc.cached_groups()) bt.push_back(g.kv.block_table(X, gr));
+            const uint64_t t0 = rad_mono_ns();
+            CHECK_OK(g.pc.insert_inc(X, P, {}, bt, n));
+            const double d = (double)(rad_mono_ns() - t0) / 1e6;
+            if (n == 2048) first = d;
+            sum += d;
+            mx = std::max(mx, d);
+            ms.push_back(d);
+        }
+        std::vector<std::vector<int32_t>> bt;
+        for (int32_t gr : g.pc.cached_groups()) bt.push_back(g.kv.block_table(X, gr));
+        const uint64_t h0 = rad_mono_ns();
+        const auto chain = chain_of(P, (int)bs);     /* the close's chain alone (chain_all's hashing) */
+        const double chain_ms = (double)(rad_mono_ns() - h0) / 1e6;
+        CHECK_EQ((int64_t)chain.size(), kTok / bs);
+        const uint64_t l0 = rad_mono_ns();
+        const CacheHit lk = g.pc.lookup(P, {});      /* a follow-up's lookup of the whole prompt */
+        const double lookup_ms = (double)(rad_mono_ns() - l0) / 1e6;
+        CHECK(lk.n_attn_tokens > 0);
+        const uint64_t c0 = rad_mono_ns();
+        CHECK_OK(g.pc.insert(X, P, {}, bt, kTok));   /* the close: whole */
+        const double close_ms = (double)(rad_mono_ns() - c0) / 1e6;
+        std::printf("    d110: the %lld-token chain's hashing alone %.1f ms; a lookup of it %.1f ms\n", (long long)kTok, chain_ms, lookup_ms);
+        CHECK(g.pc.size() >= kTok / bs);
+        std::printf("    d110 (%s, %lld-token entries): a %lld-token prompt, %zu chunk publishes: %.1f ms in all, the first %.2f, the last %.2f, the "
+                    "longest %.2f ms; taken incrementally %lld, whole %lld; the close's whole publish %.1f ms; %lld entries\n",
+                    with_tiers ? "idle tiers attached, zero caps" : "no tiers", (long long)bs, (long long)kTok, ms.size(), sum, first,
+                    ms.empty() ? 0.0 : ms.back(), mx, (long long)g.pc.inc_taken(), (long long)g.pc.inc_whole(), close_ms,
+                    (long long)g.pc.size());
+        g.kv.free_sequence(X);
+    }
+}
+
+/* tp8 loop D110 (reads only): insert_inc counts why a publish went whole, by the first failing condition -- its first publish
+ * (no state), a publish shorter than the last, a table whose block under the last entry moved, the 256 bound dropping states --
+ * and the counts change nothing in what the cache holds (the same publishes through insert give the same entries). */
+TEST(d110_insert_inc_counts_why_a_publish_went_whole) {
+    Fixture A, B;
+    for (Fixture* f : { &A, &B }) {
+        f->cfg.vram_kv_mib = 8;
+        REQUIRE_EQ(f->build(/*with_linear=*/false, /*ckpt_slots=*/0), RAD_OK);
+    }
+    const auto P = tok_run(30000, 2048);
+    for (Fixture* f : { &A, &B }) CHECK_OK(f->kv.add_sequence(1));
+    auto table = [](Fixture& f, uint64_t id) {
+        std::vector<std::vector<int32_t>> bt;
+        for (int32_t g : f.pc.cached_groups()) bt.push_back(f.kv.block_table(id, g));
+        return bt;
+    };
+    for (int64_t n : { 256, 512, 768, 512, 1024 }) {   /* the 4th is shorter than the 3rd */
+        for (Fixture* f : { &A, &B }) CHECK_OK(f->kv.ensure(1, n));
+        CHECK_OK(A.pc.insert(1, P, {}, table(A, 1), n));
+        CHECK_OK(B.pc.insert_inc(1, P, {}, table(B, 1), n));
+        CHECK(A.pc.dump_entries() == B.pc.dump_entries());
+    }
+    CHECK_EQ(B.pc.inc_why(PrefixCache::kIncNoState), 1);
+    CHECK_EQ(B.pc.inc_why(PrefixCache::kIncShorter), 1);
+    CHECK_EQ(B.pc.inc_taken(), 3);   /* 512, 768 and 1024 (after the shorter one's whole publish) */
+    /* a table that moved under the last entry: another sequence's blocks for the same tokens */
+    CHECK_OK(B.kv.add_sequence(2));
+    CHECK_OK(B.kv.ensure(2, 1280));
+    CHECK_OK(B.pc.insert_inc(1, P, {}, table(B, 2), 1280));
+    CHECK_EQ(B.pc.inc_why(PrefixCache::kIncMoved), 1);
+    /* the bound: 257 other states, then a new session drops them all */
+    for (uint64_t id = 100; id < 100 + 258; ++id) {
+        const auto Q = tok_run((int32_t)(50000 + id * 64), 32);
+        CHECK_OK(B.kv.add_sequence(id));
+        CHECK_OK(B.kv.ensure(id, 32));
+        CHECK_OK(B.pc.insert_inc(id, Q, {}, table(B, id), 32));
+        B.kv.free_sequence(id);
+    }
+    CHECK(B.pc.inc_bound_clears() >= 1);
+    const std::string line = B.pc.inc_summary();
+    CHECK(line.find("the table moved under its last entry 1") != std::string::npos);
+    CHECK(line.find("a shorter publish than the last 1") != std::string::npos);
+    std::printf("    d110: %s\n", line.c_str());
+}
+

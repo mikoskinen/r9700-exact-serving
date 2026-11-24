@@ -20847,3 +20847,33 @@ TEST(d109_room_refusals_are_counted_by_cause_and_change_no_decision) {
                 (long long)(wa.n[1][Scheduler::kWhyFull] + wa.n[1][Scheduler::kWhyRests]));
     }
 }
+
+/* tp8 loop D110 (reads only): the scheduler counts the prefix cache's host time by call site -- RADIANCE_SCHED_PUB_PROMPT=2's
+ * chunk publishes, the prompt-done publish, the close's, the admission's adopting lookup -- and the plan / tokens do not change
+ * (the counts are taken around the same calls). */
+TEST(d110_the_prefix_cache_host_time_is_counted_by_site) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/128);
+    setenv("RADIANCE_SCHED_PUB_PROMPT", "2", 1);
+    CHECK_OK(f.start());
+    unsetenv("RADIANCE_SCHED_PUB_PROMPT");
+    for (int round = 0; round < 2; ++round) {
+        (void)f.submit(400, 8, 0, /*ignore_eos=*/true);
+        for (int k = 0; k < 40; ++k) {
+            if (!f.sch.step()) break;
+            f.commit_plain();
+        }
+        while (f.sch.step() != nullptr) f.commit_plain();
+    }
+    const Scheduler::PcHostCounts c = f.sch.pc_host_counts();
+    fprintf(stderr, "    d110: chunk %lld, prompt done %lld, close %lld, preempt %lld; adopting lookups %lld, preempted wait %lld, room %lld, "
+            "probe %lld\n", (long long)c.n[Scheduler::kPchPubChunk], (long long)c.n[Scheduler::kPchPubPrompt],
+            (long long)c.n[Scheduler::kPchPubClose], (long long)c.n[Scheduler::kPchPubPreempt], (long long)c.n[Scheduler::kPchLkAdopt],
+            (long long)c.n[Scheduler::kPchLkWait], (long long)c.n[Scheduler::kPchLkRoom], (long long)c.n[Scheduler::kPchLkProbe]);
+    CHECK_EQ(c.n[Scheduler::kPchPubChunk], 2 * 3);    /* 400 tokens in 128-token chunks: 3 before the last, 2 requests */
+    CHECK_EQ(c.n[Scheduler::kPchPubPrompt], 2);
+    CHECK_EQ(c.n[Scheduler::kPchPubClose], 2);
+    CHECK_EQ(c.n[Scheduler::kPchPubPreempt], 0);
+    CHECK(c.n[Scheduler::kPchLkAdopt] >= 2);
+    for (int k = 0; k < Scheduler::kPchN; ++k) CHECK(c.ms[k] >= 0.0 && c.max_ms[k] <= c.ms[k] + 1e-9);
+}
