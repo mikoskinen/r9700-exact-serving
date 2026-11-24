@@ -1457,6 +1457,19 @@ static int gg_launch_wk3_t(RadStream s, int kp, int nmt, int nt, bool f32out, in
     static const int ab = [] { const char* e = std::getenv("R4D_WK3_AB"); const int v = e ? std::atoi(e) : 0;
                                if (v) std::fprintf(stderr, "libr4d: gg_wk3 ABLATION %d (bench only)\n", v); return v; }();
     if (abo >= 0 || il ? false : (ab > 0 && (ab < 512 || ab == 512 || ab == 515) && !pro)) {
+        /* DRAFTER round 194 bench: the chain-init-free q6_K form (Wq6S, AB 512 / 515 = + math only) at G2 NM 2 (the 17..32-row band,
+         * KP 1 / 2 / 4, NT 1 / 2, DP 1, bf16), where one decoded weight word serves two row tiles */
+        if constexpr (T == GG_Q6_K) {
+            if ((ab == 512 || ab == 515) && !dp2 && !f32out) {
+#define GG_WK3_CI(KPV, NMV, NTV)                                                                                                 \
+                if (kp == KPV && nmt == NMV && nt == NTV) {                                                                      \
+                    if (ab == 512) return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, 0, 1, 512>), grid, dim3(256), lds, A); \
+                    return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, 0, 1, 515>), grid, dim3(256), lds, A);             \
+                }
+                GG_WK3_CI(4, 2, 1) GG_WK3_CI(4, 2, 2) GG_WK3_CI(2, 2, 1) GG_WK3_CI(2, 2, 2) GG_WK3_CI(1, 2, 1) GG_WK3_CI(1, 2, 2)
+#undef GG_WK3_CI
+            }
+        }
 #define GG_WK3_AB(KPV, NMV, NTV, OTV, DPV)                                                                                \
         if (kp == KPV && nmt == NMV && nt == NTV && (DPV == 2) == dp2 && f32out == std::is_same<OTV, float>::value) {     \
             switch (ab) {                                                                                                  \
