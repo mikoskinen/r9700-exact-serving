@@ -3201,6 +3201,34 @@ TEST(p82_pc_keep_retention_override_runs_geometric_backoff_on_a_keep_all_store) 
     }
 }
 
+/* tp8 loop P87 (lever SRB on the pair; the Qwen line's PrefixCache::probe): probe = the tokens the lookup would let the next turn skip
+ * (with window / linear state: the deepest snapshot on the hit), with no effect on the cache -- no lookup counted, nothing handed out, the
+ * same answer twice, the lookup after it the same resume point; a cold prompt probes 0; a prompt on the chain below every snapshot 0. */
+TEST(p87_probe_is_the_lookups_resume_point_without_its_effects) {
+    Fixture f;
+    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/4));
+    const auto a = tok_run(6161, 16 * 9);
+    publish(f, 1, a, 16 * 8);
+    const std::vector<BlockHash> hs = chain_of(a);
+    ckpt_at(f, 1, hs, 64);
+    ckpt_at(f, 1, hs, 128);
+    auto next = a;
+    for (int32_t x : tok_run(7171, 16)) next.push_back(x);   /* the next turn: 160 tokens */
+    const int64_t lookups = f.pc.stats().lookups;
+    const int64_t hits = f.pc.stats().ckpt_hits;
+    CHECK_EQ(f.pc.probe(next, {}), (int64_t)128);
+    CHECK_EQ(f.pc.probe(next, {}), (int64_t)128);
+    CHECK_EQ(f.pc.stats().lookups, lookups);      /* the probes counted nothing */
+    CHECK_EQ(f.pc.stats().ckpt_hits, hits);
+    std::vector<std::vector<int32_t>> blocks;
+    f.pc.begin_step();
+    const CacheHit h = f.pc.lookup(next, {}, &blocks, nullptr, 0);
+    CHECK_EQ(h.n_linear_tokens, 128);
+    CHECK_EQ(f.pc.stats().lookups, lookups + 1);
+    CHECK_EQ(f.pc.probe(tok_run(40000, 16 * 6), {}), (int64_t)0);   /* cold */
+    CHECK_EQ(f.pc.probe(std::vector<int32_t>(a.begin(), a.begin() + 60), {}), (int64_t)0);   /* on the chain, below the first snapshot */
+}
+
 /* tp8 loop P82 (RADIANCE_PC_MISS): a later turn whose snapshots a full store gave to other sessions -- its entries still cached --
  * resumes at 0 where it would have resumed at 128: counted once a request under 'a snapshot evicted from a full store'; off, nothing
  * is counted. */
@@ -5038,6 +5066,24 @@ TEST(dropping_a_clean_entry_gives_its_vram_back_and_keeps_it_restorable) {
     CHECK_EQ(x.f.pc.lookup(prompt, {}).n_attn_tokens, 0);
     CHECK_EQ(x.f.pc.restorable_from(prompt, {}).size(), 20u);
     CHECK_EQ(x.f.pc.drop_clean(), 0);               /* nothing left to drop */
+}
+
+/* tp8 loop P87 (lever SRB's probe under lever HKT): an entry the host tier holds counts for the probe as the restore path sees it --
+ * a chain dropped from VRAM probes 320 (lookup 0, restorable 20 entries), without its effects (no lookup counted). */
+TEST(p87_probe_counts_the_chain_the_host_tier_holds) {
+    TierFixture x;
+    CHECK_OK(x.build());
+    const auto prompt = tok_run(7600, 336);
+    publish(x.f, 1, prompt, 320);
+    x.f.kv.free_sequence(1);
+    CHECK_EQ(x.f.pc.probe(prompt, {}), (int64_t)320);   /* on the card */
+    CHECK_EQ(copy_now(x.t).size(), 20u);
+    CHECK_EQ(x.f.pc.drop_clean(), 20);
+    const int64_t lookups = x.f.pc.stats().lookups;
+    CHECK_EQ(x.f.pc.probe(prompt, {}), (int64_t)320);   /* off the card, on the host */
+    CHECK_EQ(x.f.pc.stats().lookups, lookups);
+    CHECK_EQ(x.f.pc.lookup(prompt, {}).n_attn_tokens, 0);
+    CHECK_EQ(x.f.pc.restorable_from(prompt, {}).size(), 20u);
 }
 
 TEST(a_recomputed_shared_prefix_keeps_its_original_host_copy_and_snapshot) {

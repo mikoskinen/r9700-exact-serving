@@ -308,6 +308,11 @@ public:
                     const std::vector<MMContentKey>& mm,
                     std::vector<std::vector<int32_t>>* blocks_out = nullptr,
                     const HitCap* cap = nullptr, uint64_t session = 0) const;
+    /* tp8 loop P87 (lever SRB on the pair; the Qwen line's PrefixCache::probe, qfn-on-ds a5eef820): the tokens a lookup of `tokens`
+     * would let a sequence skip now (the whole entries on the card or held by the host tier -- an admission restores those before its
+     * lookup --, backed off by one on a full hit; with window / recurrent state the deepest snapshot at or below) -- an ESTIMATE for the scheduler's prefill order: no LRU touch, no counter, no snapshot taken over,
+     * nothing handed out, no ghost walk. */
+    int64_t probe(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm) const;
 
     /* Publish the whole entries a sequence just filled. `blocks[i]` is the block table of
      * cached_groups()[i]. Takes a KV reference on every newly indexed block. */

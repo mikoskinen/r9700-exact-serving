@@ -1020,6 +1020,23 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
                      (long long)t[Scheduler::kSrfAlone], (long long)t[Scheduler::kSrfOut], (long long)t[Scheduler::kSrfHeld],
                      (long long)t[Scheduler::kSrfKv]);
     }
+    {   /* tp8 loop P87 (lever SRB, fn4 sched_bi_srpt): its counts summed over the lanes' schedulers */
+        int64_t t[Scheduler::kSrbN] = {}, one[Scheduler::kSrbN];
+        for (int l = 0; l < lanes_.n(); ++l)
+            if (const Scheduler* ls = lanes_.lane(l)) {
+                ls->srb_counts(one);
+                for (int k = 0; k < Scheduler::kSrbN; ++k) t[k] += one[k];
+            }
+        if (fn4::sched_bi_srpt() > 0 || t[Scheduler::kSrbSteps] > 0)
+            RAD_INFO("two-node pipeline: lever SRB (fn4 sched_bi_srpt %d now, tp8 loop P87: the step's prefill to the prompt with the "
+                     "fewest rows left%s): %lld decode-lane plans chose, %lld of them not today's choice (%lld waiting prompts admitted "
+                     "ahead of a running prefill), %lld by the age bound; %lld prefix probes; the choice admitted %lld, refused %lld; "
+                     "running prefills sat out %lld plans", fn4::sched_bi_srpt(),
+                     fn4::sched_bi_srpt() >= 2 ? fmt(", %d-ms age bound", fn4::sched_bi_srpt()).c_str() : "",
+                     (long long)t[Scheduler::kSrbSteps], (long long)t[Scheduler::kSrbAhead], (long long)t[Scheduler::kSrbAdmitAhead],
+                     (long long)t[Scheduler::kSrbAged], (long long)t[Scheduler::kSrbProbe], (long long)t[Scheduler::kSrbAdmitted],
+                     (long long)t[Scheduler::kSrbRefused], (long long)t[Scheduler::kSrbOut]);
+    }
     {   /* tp8 loop D88 (lever AGR, RADIANCE_SCHED_ADMIT_GATE): the admission walk's work over the run, summed over the lanes'
          * schedulers -- what F78's stall was made of (restores refused afterwards, the room gate's evictions) and AGR's own
          * counts; printed once a prompt was restored or evicted for, or with the switch on */

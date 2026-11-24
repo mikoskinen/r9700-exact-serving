@@ -23,6 +23,8 @@
 #ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK
 #include <functional>
 #endif
+#include <algorithm>    /* tp8 loop P87: srb_sits_out */
+#include <functional>   /* tp8 loop P87: srb_clock_ */
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -63,6 +65,13 @@ struct SchedReq {
      * the pool (it yielded / waited): until it plans a chunk again it chooses nobody, so the prompts sitting out for it may run
      * (they hold KV this one cannot take from another lane; a pipeline lane preempts only its own). */
     bool     srf_kv = false;
+    /* tp8 loop P87 (lever SRB on the pair, fn4 sched_bi_srpt): the rows this waiting prompt would prefill past the prefix cache's
+     * probe (-1: not probed yet; once a request), when the rule first saw it wait for its next chunk (0: not waiting by the rule's
+     * clock; a waiting one counts from its arrival) and when its admission as the rule's choice was last refused (0: never; not chosen
+     * again for kSrbRefuseUs) */
+    int64_t  srb_est = -1;
+    int64_t  srb_since_us = 0;
+    int64_t  srb_refused_us = 0;
 
     /* Wall clock, for the live request table; `arrival` is a counter and cannot measure time. */
     int64_t  arrived_us = 0;
@@ -210,6 +219,11 @@ struct SchedReq {
         int16_t lbt = 0, lbt_none = 0;
         int16_t lbw = 0;   /* tp8 loop P79b (lever LBW, + 64): of long_bg, the span pieces */
         int16_t lba = 0;   /* tp8 loop P86 (lever LBA, + 128 x k): 1 when an LBA ask past a head refused for budget admitted it */
+        /* tp8 loop P87 (lever SRB, fn4 sched_bi_srpt): plans it sat out for a prompt with fewer rows left; srb = 1 admitted as the
+         * rule's choice ahead of the queue's order or a running prefill, + 2 by the age bound; srb_rest = its rows past the probe then */
+        int32_t srb_out = 0;
+        int16_t srb = 0;
+        int64_t srb_rest = 0;
         /* tp8 loop P59 (a): of `home`, the chunks planned in a MIXED step beside its lane's decode sequences (their count and
          * rows summed over those steps), and the home chunks' rows (min / max / sum): a long prompt that arrives under load */
         int32_t mixed = 0, mixed_seqs = 0;
@@ -904,6 +918,16 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         for (int k = 0; k < kSrfN; ++k) out[k] = srf_n_[k];
     }
+    /* tp8 loop P87 (lever SRB on the pair, fn4 sched_bi_srpt): plans the rule chose in, of them a prompt other than today's plan's
+     * (acted), of those a waiting prompt admitted ahead of a running prefill, choices by the age bound, prefix probes, choices whose
+     * admission was refused, running prefills' sat-out plans, choices admitted. Takes the lock. */
+    enum { kSrbSteps, kSrbAhead, kSrbAdmitAhead, kSrbAged, kSrbProbe, kSrbRefused, kSrbOut, kSrbAdmitted, kSrbN };
+    void    srb_counts(int64_t out[kSrbN]) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (int k = 0; k < kSrbN; ++k) out[k] = srb_n_[k];
+    }
+    /* tests: the clock lever SRB's age bound and refusal pause read, in microseconds */
+    void    set_srb_clock(std::function<int64_t()> now_us) { srb_clock_ = std::move(now_us); }
 
     /* qfn-on-ds Q92 (FINDINGS F78; RADIANCE_LOG_STEP_HOST): the step thread's host time inside the LAST step() by phase,
      * filled only while the env is set (host_note_on); the engine prints it beside its own phases. `ev_*` by call site
@@ -1004,6 +1028,7 @@ private:
     uint64_t      srf_id_ = 0;
     bool          finished_beside_ = false;
     int64_t       srf_n_[kSrfN] = {};
+    int64_t       srb_n_[kSrbN] = {};   /* tp8 loop P87 */
     /* The prompt the rule chooses: the fewest rows left to plan, then the lowest id; `dec` = a decode row was seen (the rule
      * does not act). srf_scan adds this scheduler's running requests (`planning`: the one in step(), its running_ bumped past
      * lent rows and lane_out_ beside it; else another lane's, read under the lanes' lock). */
@@ -1028,6 +1053,31 @@ private:
     }
     /* whether running request `slot` (a prefill) sits this step out under the rule */
     bool    srf_sits_out(int32_t slot) const { return srf_on_ && slot != srf_slot_; }
+    /* tp8 loop P87 (lever SRB on the pair, fn4 sched_bi_srpt; the Qwen line's SRB under BI 5, qfn-on-ds a5eef820): the switch read at
+     * this plan; whether the rule acts in it (it chose a prompt other than today's plan would); the waiting request it admits ahead
+     * (-1: a running one was chosen, or none); the running prefills that sit this plan out (planned unchanged at the next) */
+    int                  srb_now_ = 0;
+    bool                 srb_on_ = false;
+    int32_t              srb_wslot_ = -1;
+    int64_t              srb_wrest_ = 0;      /* the waiting choice's rows left (its probe's rest) */
+    bool                 srb_waged_ = false;  /* the waiting choice came from the age bound */
+    std::vector<int32_t> srb_sit_;
+    int64_t              srb_logged_ = 0;
+    std::function<int64_t()> srb_clock_;   /* tests: the rule's clock in us (default: the monotonic clock arrivals are stamped by) */
+    static constexpr int     kSrbProbes = 2;          /* prefix probes a plan */
+    static constexpr int64_t kSrbRefuseUs = 200000;   /* a refused choice is not chosen again for 200 ms */
+    bool    srb_sits_out(int32_t slot) const {
+        return srb_on_ && std::find(srb_sit_.begin(), srb_sit_.end(), slot) != srb_sit_.end();
+    }
+    /* a waiting request ahead of the rule's waiting choice keeps its place this plan (a preempted one is never held: the rule does not
+     * choose a waiting prompt while one waits) */
+    bool    srb_holds(const SchedReq& w) const {
+        if (!srb_on_ || srb_wslot_ < 0 || !w.req || w.slot == srb_wslot_) return false;
+        return ahead_of(w.slot, srb_wslot_);
+    }
+    /* the rule's choice for this plan (step(), under the lock, after the hold / NOA / span decisions); sets srb_on_ / srb_wslot_ /
+     * srb_sit_ and the counts */
+    void    srb_choose(bool hold_prefill);
     /* sched_srf: the rule's choice for this step (step(), under the lock); sets srf_on_ / srf_slot_ / srf_away_ / srf_hold_ */
     void    srf_choose(bool after_finish);
     /* Lever BI's chunking (RADIANCE_SCHED_BI_CHUNK at start; 0 = today): a prefill chunk whose rows do not depend on what

@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <map>
+#include <tuple>
 #include <set>
 #include <cstdio>
 #include <chrono>
@@ -3755,7 +3756,7 @@ TEST(pp_lead_seg_is_the_leaders_switch_form_and_stride) {
     CHECK_EQ(fn4::switch_index("host_slack"), 114);      /* tp8 loop D63 (each node's own threads) */
     CHECK(fn4::sched_switch(fn4::kPpBgSplit));
     CHECK(!fn4::follower_switch(fn4::kPpBgSplit));
-    CHECK_EQ(i + 31, (int)fn4::kSwitches);
+    CHECK_EQ(i + 32, (int)fn4::kSwitches);
     CHECK(!fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
     std::string err;
@@ -3835,7 +3836,7 @@ TEST(exl3_x3d_pf_is_the_exl3r4d_plugins_switch_after_pp_seg_set) {
     REQUIRE(i == (int)fn4::kExl3X3dPf);
     CHECK_EQ(i, 96);
     CHECK_EQ(i, (int)fn4::kPpSegSet + 1);
-    CHECK_EQ(i + 29, (int)fn4::kSwitches);   /* tp8 loop D39: pp_tband (97) after it; tp8 MERGE: pp_merge 98 / pp_merge_ms 99; P41: pp_rband 100; P44: sched_srf 101; U1: aql_hdp 102; P47: ds41_csplit 103; D56: sched_lane_room 104; P46: pp_send_ash 105; W1s: aql_waitk 106; W3s: aql_ika 107 */
+    CHECK_EQ(i + 30, (int)fn4::kSwitches);   /* tp8 loop D39: pp_tband (97) after it; tp8 MERGE: pp_merge 98 / pp_merge_ms 99; P41: pp_rband 100; P44: sched_srf 101; U1: aql_hdp 102; P47: ds41_csplit 103; D56: sched_lane_room 104; P46: pp_send_ash 105; W1s: aql_waitk 106; W3s: aql_ika 107 */
     CHECK(std::string(fn4::switch_name(i)) == "exl3_x3d_pf");
     CHECK(!fn4::sched_switch(i));
     CHECK(fn4::follower_switch(i));
@@ -3853,7 +3854,7 @@ TEST(pp_tband_is_the_leaders_switch_after_exl3_x3d_pf) {
     REQUIRE(i == (int)fn4::kPpTband);
     CHECK_EQ(i, 97);
     CHECK_EQ(i, (int)fn4::kExl3X3dPf + 1);
-    CHECK_EQ(i + 28, (int)fn4::kSwitches);   /* tp8 MERGE: pp_merge 98 / pp_merge_ms 99 after it; tp8 loop P41: pp_rband 100; P44: sched_srf 101; U1: aql_hdp 102; P47: ds41_csplit 103; D56: sched_lane_room 104; P46: pp_send_ash 105; W1s: aql_waitk 106; W3s: aql_ika 107 */
+    CHECK_EQ(i + 29, (int)fn4::kSwitches);   /* tp8 MERGE: pp_merge 98 / pp_merge_ms 99 after it; tp8 loop P41: pp_rband 100; P44: sched_srf 101; U1: aql_hdp 102; P47: ds41_csplit 103; D56: sched_lane_room 104; P46: pp_send_ash 105; W1s: aql_waitk 106; W3s: aql_ika 107 */
     CHECK(std::string(fn4::switch_name(i)) == "pp_tband");
     CHECK(!fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -3964,7 +3965,7 @@ TEST(pp_seg_set_is_the_followers_switch_n_and_stride) {
     const int i = fn4::switch_index("pp_seg_set");
     REQUIRE(i == (int)fn4::kPpSegSet);
     CHECK_EQ(i, 95);
-    CHECK_EQ(i + 30, (int)fn4::kSwitches);   /* tp8 loop PX1: exl3_x3d_pf (96) after it; tp8 loop D39: pp_tband (97); tp8 MERGE: 98 / 99; P41: 100; P44: 101; U1: 102; P47: 103; D56: 104; P46: 105; W1s: 106; W3s: aql_ika 107 */
+    CHECK_EQ(i + 31, (int)fn4::kSwitches);   /* tp8 loop PX1: exl3_x3d_pf (96) after it; tp8 loop D39: pp_tband (97); tp8 MERGE: 98 / 99; P41: 100; P44: 101; U1: 102; P47: 103; D56: 104; P46: 105; W1s: 106; W3s: aql_ika 107 */
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
     CHECK(std::string(fn4::switch_name(i)) == "pp_seg_set");
@@ -12251,7 +12252,7 @@ TEST(noa_switch_check_and_report) {
     CHECK(!fn4::check("no_such_switch", 1, &err));
     CHECK(err.find("sched_noa, stage_short, stage_pick, place_hb, stage_full_min, stage_full_pick, mhc_fuse, ix_lds, ix_ni, "
                    "ds41_arcoded, sched_row_cap, ds41_mix_wv, ds41_gq, ds41_e2, sched_cb_hold_ms, sched_cb_hold_k, exl3_x3d, ar_xpush, "
-                   "gg_gemv_m16, place_swap_lent, heat_min_gain_x100, heat_hyst_x100, ds41_rfuse, ds41_mix_fin, route_copy_ov, ds41_wmk, ds41_moe1, sched_tail_grid, draft_dcap, draft_dcap_n, exl3_dng, ds41_f32dec, exl3_xr, sched_tail_inner, stage_lone, draft_cost_age, draft_short_blk, ds41_prefetch, ds41_attn_dec, ds41_sphc, ds41_sphc_attn, ds41_sphc_seg, pp_bg_room, pp_bg_join_ms, ds41_twin, ds41_tsk, draft_head_cut, pp_fol_reserve, pp_lead_seg, pp_seg_set, exl3_x3d_pf, pp_tband, pp_merge, pp_merge_ms, pp_rband, sched_srf, aql_hdp, ds41_csplit, sched_lane_room, pp_send_ash, aql_waitk, aql_ika, ds41_rr1, dspark_mhr, dspark_hs, host_spin, pp_bg_split, aql_cik, host_slack, pp_tband_bound, sample_narrow, exl3_x6w, pp_cold_bg, sched_pub_inc, pp_long_bg, pp_wait_steal, pp_bg_restore, pp_snap_head, pc_keep, epoch_bump)") !=
+                   "gg_gemv_m16, place_swap_lent, heat_min_gain_x100, heat_hyst_x100, ds41_rfuse, ds41_mix_fin, route_copy_ov, ds41_wmk, ds41_moe1, sched_tail_grid, draft_dcap, draft_dcap_n, exl3_dng, ds41_f32dec, exl3_xr, sched_tail_inner, stage_lone, draft_cost_age, draft_short_blk, ds41_prefetch, ds41_attn_dec, ds41_sphc, ds41_sphc_attn, ds41_sphc_seg, pp_bg_room, pp_bg_join_ms, ds41_twin, ds41_tsk, draft_head_cut, pp_fol_reserve, pp_lead_seg, pp_seg_set, exl3_x3d_pf, pp_tband, pp_merge, pp_merge_ms, pp_rband, sched_srf, aql_hdp, ds41_csplit, sched_lane_room, pp_send_ash, aql_waitk, aql_ika, ds41_rr1, dspark_mhr, dspark_hs, host_spin, pp_bg_split, aql_cik, host_slack, pp_tband_bound, sample_narrow, exl3_x6w, pp_cold_bg, sched_pub_inc, pp_long_bg, pp_wait_steal, pp_bg_restore, pp_snap_head, pc_keep, sched_bi_srpt, epoch_bump)") !=
           std::string::npos);   /* ds41-int8: SA / HB after NOA; ds41-int9: SP after HB; int12: X3D-F exl3_x3d; int13: XPUSH ar_xpush; int14c: A4 gg_gemv_m16, then SWL / L2 last */
     CHECK(DstSwitches::set("sched_noa", 2));
     CHECK_EQ(fn4::value(fn4::kSchedNoa), 2);
@@ -13223,7 +13224,7 @@ TEST(cbh_switch_check_and_report) {
     CHECK(!fn4::check("sched_cb_hold_k", 65, &err));
     CHECK(!fn4::check("no_such_switch", 1, &err));
     CHECK(err.find("sched_row_cap, ds41_mix_wv, ds41_gq, ds41_e2, sched_cb_hold_ms, sched_cb_hold_k, exl3_x3d, ar_xpush, gg_gemv_m16, "
-                   "place_swap_lent, heat_min_gain_x100, heat_hyst_x100, ds41_rfuse, ds41_mix_fin, route_copy_ov, ds41_wmk, ds41_moe1, sched_tail_grid, draft_dcap, draft_dcap_n, exl3_dng, ds41_f32dec, exl3_xr, sched_tail_inner, stage_lone, draft_cost_age, draft_short_blk, ds41_prefetch, ds41_attn_dec, ds41_sphc, ds41_sphc_attn, ds41_sphc_seg, pp_bg_room, pp_bg_join_ms, ds41_twin, ds41_tsk, draft_head_cut, pp_fol_reserve, pp_lead_seg, pp_seg_set, exl3_x3d_pf, pp_tband, pp_merge, pp_merge_ms, pp_rband, sched_srf, aql_hdp, ds41_csplit, sched_lane_room, pp_send_ash, aql_waitk, aql_ika, ds41_rr1, dspark_mhr, dspark_hs, host_spin, pp_bg_split, aql_cik, host_slack, pp_tband_bound, sample_narrow, exl3_x6w, pp_cold_bg, sched_pub_inc, pp_long_bg, pp_wait_steal, pp_bg_restore, pp_snap_head, pc_keep, epoch_bump)") != std::string::npos);
+                   "place_swap_lent, heat_min_gain_x100, heat_hyst_x100, ds41_rfuse, ds41_mix_fin, route_copy_ov, ds41_wmk, ds41_moe1, sched_tail_grid, draft_dcap, draft_dcap_n, exl3_dng, ds41_f32dec, exl3_xr, sched_tail_inner, stage_lone, draft_cost_age, draft_short_blk, ds41_prefetch, ds41_attn_dec, ds41_sphc, ds41_sphc_attn, ds41_sphc_seg, pp_bg_room, pp_bg_join_ms, ds41_twin, ds41_tsk, draft_head_cut, pp_fol_reserve, pp_lead_seg, pp_seg_set, exl3_x3d_pf, pp_tband, pp_merge, pp_merge_ms, pp_rband, sched_srf, aql_hdp, ds41_csplit, sched_lane_room, pp_send_ash, aql_waitk, aql_ika, ds41_rr1, dspark_mhr, dspark_hs, host_spin, pp_bg_split, aql_cik, host_slack, pp_tband_bound, sample_narrow, exl3_x6w, pp_cold_bg, sched_pub_inc, pp_long_bg, pp_wait_steal, pp_bg_restore, pp_snap_head, pc_keep, sched_bi_srpt, epoch_bump)") != std::string::npos);
     CHECK(DstSwitches::set("sched_cb_hold_ms", 250));
     CHECK(DstSwitches::set("sched_cb_hold_k", 3));
     CHECK_EQ(fn4::sched_cb_hold_ms(), 250);
@@ -13846,7 +13847,7 @@ TEST(ds41_csplit_is_a_follower_plugin_switch_after_aql_hdp) {
     REQUIRE(i == (int)fn4::kDs41Csplit);
     CHECK_EQ(i, (int)fn4::kAqlHdp + 1);
     CHECK_EQ(i, 103);
-    CHECK_EQ(i + 22, (int)fn4::kSwitches);   /* D56: sched_lane_room 104; P46: pp_send_ash 105; W1s: aql_waitk 106; W3s: aql_ika 107 */
+    CHECK_EQ(i + 23, (int)fn4::kSwitches);   /* D56: sched_lane_room 104; P46: pp_send_ash 105; W1s: aql_waitk 106; W3s: aql_ika 107 */
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
     CHECK(std::string(fn4::switch_name(i)) == "ds41_csplit");
@@ -13868,7 +13869,7 @@ TEST(dspark_mhr_and_dspark_hs_are_follower_plugin_switches_after_ds41_rr1) {
     CHECK_EQ(m, (int)fn4::kDs41Rr1 + 1);
     CHECK_EQ(m, 109);
     CHECK_EQ(h, 110);
-    CHECK_EQ(h + 15, (int)fn4::kSwitches);
+    CHECK_EQ(h + 16, (int)fn4::kSwitches);
     for (const int i : { m, h }) {
         CHECK(fn4::follower_switch(i));
         CHECK(!fn4::sched_switch(i));
@@ -19263,7 +19264,7 @@ TEST(sched_lane_room_the_switch_takes_0_1_and_starts_off) {
     CHECK_EQ(fn4::sched_lane_room(), 0);
     CHECK_EQ(fn4::switch_index("sched_lane_room"), (int)fn4::kSchedLaneRoom);
     CHECK_EQ((int)fn4::kSchedLaneRoom, (int)fn4::kDs41Csplit + 1);
-    CHECK_EQ((int)fn4::kSchedLaneRoom + 21, (int)fn4::kSwitches);   /* tp8 loop P46: pp_send_ash 105 after it; W1s: aql_waitk 106; W3s: aql_ika 107 */
+    CHECK_EQ((int)fn4::kSchedLaneRoom + 22, (int)fn4::kSwitches);   /* tp8 loop P46: pp_send_ash 105 after it; W1s: aql_waitk 106; W3s: aql_ika 107 */
     CHECK(!fn4::sched_switch(fn4::kSchedLaneRoom));
     CHECK(!fn4::follower_switch(fn4::kSchedLaneRoom));
     CHECK(fn4::state_json().find("\"sched_lane_room\": 0") != std::string::npos);
@@ -19282,7 +19283,7 @@ TEST(pp_send_ash_the_switch_takes_0_1_needs_its_env_and_follows) {
     REQUIRE(i == (int)fn4::kPpSendAsh);
     CHECK_EQ(i, 105);
     CHECK_EQ(i, (int)fn4::kSchedLaneRoom + 1);
-    CHECK_EQ(i + 20, (int)fn4::kSwitches);   /* tp8 loop W1s: aql_waitk 106 after it; W3s: aql_ika 107 */
+    CHECK_EQ(i + 21, (int)fn4::kSwitches);   /* tp8 loop W1s: aql_waitk 106 after it; W3s: aql_ika 107 */
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
     std::string err;
@@ -19307,7 +19308,7 @@ TEST(aql_waitk_the_switch_takes_0_1_2_and_reads_its_env_unset) {
     REQUIRE(i == (int)fn4::kAqlWaitk);
     CHECK_EQ(i, 106);
     CHECK_EQ(i, (int)fn4::kPpSendAsh + 1);
-    CHECK_EQ(i + 19, (int)fn4::kSwitches);   /* tp8 loop W3s: aql_ika 107 after it */
+    CHECK_EQ(i + 20, (int)fn4::kSwitches);   /* tp8 loop W3s: aql_ika 107 after it */
     CHECK(std::string(fn4::switch_name(i)) == "aql_waitk");
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -19341,7 +19342,7 @@ TEST(aql_cik_the_switch_takes_0_1_needs_its_env_and_follows) {
     REQUIRE(i == (int)fn4::kAqlCik);
     CHECK_EQ(i, 113);
     CHECK_EQ(i, (int)fn4::kPpBgSplit + 1);
-    CHECK_EQ(i + 12, (int)fn4::kSwitches);
+    CHECK_EQ(i + 13, (int)fn4::kSwitches);
     CHECK(std::string(fn4::switch_name(i)) == "aql_cik");
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -19379,7 +19380,7 @@ TEST(host_slack_the_switch_takes_0_to_1000_us_and_sets_each_threads_timer_slack)
     REQUIRE(i == (int)fn4::kHostSlack);
     CHECK_EQ(i, 114);
     CHECK_EQ(i, (int)fn4::kAqlCik + 1);
-    CHECK_EQ(i + 11, (int)fn4::kSwitches);
+    CHECK_EQ(i + 12, (int)fn4::kSwitches);
     CHECK(std::string(fn4::switch_name(i)) == "host_slack");
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -19463,7 +19464,7 @@ TEST(pp_tband_bound_the_switch_takes_w_plus_10000_h_and_follows) {
     REQUIRE(i == (int)fn4::kPpTbandBound);
     CHECK_EQ(i, 115);
     CHECK_EQ(i, (int)fn4::kHostSlack + 1);
-    CHECK_EQ(i + 10, (int)fn4::kSwitches);
+    CHECK_EQ(i + 11, (int)fn4::kSwitches);
     CHECK(std::string(fn4::switch_name(i)) == "pp_tband_bound");
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -19515,7 +19516,7 @@ TEST(aql_ika_the_switch_takes_0_1_needs_its_env_and_follows) {
     REQUIRE(i == (int)fn4::kAqlIka);
     CHECK_EQ(i, 107);
     CHECK_EQ(i, (int)fn4::kAqlWaitk + 1);
-    CHECK_EQ(i + 18, (int)fn4::kSwitches);
+    CHECK_EQ(i + 19, (int)fn4::kSwitches);
     CHECK(std::string(fn4::switch_name(i)) == "aql_ika");
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -19552,7 +19553,7 @@ TEST(host_spin_the_switch_takes_n_and_sites_and_starts_off) {
     REQUIRE(i == (int)fn4::kHostSpin);
     CHECK_EQ(i, 111);
     CHECK_EQ(i, (int)fn4::kDsparkHs + 1);
-    CHECK_EQ(i + 14, (int)fn4::kSwitches);
+    CHECK_EQ(i + 15, (int)fn4::kSwitches);
     CHECK(std::string(fn4::switch_name(i)) == "host_spin");
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -19876,4 +19877,322 @@ TEST(gev_the_room_gate_asks_the_cache_for_its_shortfall_in_one_call) {
     CHECK_EQ(cu.evict_calls, 0);
     CHECK_EQ(c4.evict_calls, 0);
     CHECK_EQ(c4.b_state, (int)ReqState::Running);
+}
+
+/* tp8 loop P87 (lever SRB on the pair, fn4 sched_bi_srpt = core switch 125, RADIANCE_SCHED_BI_SRPT its start value; the Qwen line's
+ * lever SRB under BI 5): one process on the DS geometry (interval 2048, MNBT 4160, span 2, --prefill-interleave 8), sched_bi_chunk 3,
+ * three decoders; a long prompt L (20,000) runs, then a mid M (5,000) and a short S (600) arrive after L's second chunk. CONTROL
+ * (0 = today): L's chunks first, M and S after L's last chunk. SRB 1: S and M are admitted while L's chunks sit out, both first tokens
+ * before L's; every prompt's chunks cover [0, n) in order once with each interior boundary on the 2,048 grid, and each prompt's chunk
+ * list is the control's (only WHEN a chunk runs changes: rule A). Age bound (N >= 2 ms, the test clock 10 ms a step): shorts that keep
+ * arriving hold L without it, not with it. Probe: a 30,000-token W whose probe leaves 200 rows is admitted ahead of L's next chunk; the
+ * same W with the cache unable to say (-1: its whole prompt) waits for L. */
+TEST(p87_srb_bi3_one_process_the_fewest_rows_left_first) {
+    DstSwitches restore;
+    struct Off { ~Off() { DstSwitches::set("sched_bi_srpt", 0); } } off;
+    auto distinct = [&](Fixture& f, int n, int max_tokens, int base) {
+        auto r = f.request(n, max_tokens);
+        for (int i = 0; i < n; ++i) r->prompt[(size_t)i] = base + i;
+        return r;
+    };
+    auto decoder = [&](Fixture& f, int k) {
+        auto r = distinct(f, 40 + 8 * k, 6000, 60000 + 100 * k);
+        r->ignore_eos = true;
+        return r;
+    };
+    struct Out {
+        std::map<uint64_t, std::vector<std::pair<int64_t, int64_t>>> ch;
+        std::map<uint64_t, int> first;
+        int64_t c[Scheduler::kSrbN] = {};
+        uint64_t l = 0, m = 0, s = 0;
+        int l_during = 0;   /* L's chunks between S's admission and M's first token */
+    };
+    auto run = [&](int srpt) -> Out {
+        CHECK(DstSwitches::set("sched_bi_chunk", 3));
+        CHECK(DstSwitches::set("sched_bi_srpt", srpt));
+        CHECK_EQ(fn4::sched_bi_srpt(), srpt);
+        Out o;
+        Fixture f;
+        dst_fixture(f, 8);
+        for (int k = 0; k < 3; ++k) CHECK(f.add(decoder(f, k)) != 0);
+        for (int k = 0; k < 4 && f.sch.step(); ++k) f.commit_plain();
+        o.l = f.add(distinct(f, 20000, 2, 1000));
+        CHECK(o.l != 0);
+        int lchunks = 0;
+        bool s_in = false;
+        for (int k = 0; k < 4000 && f.sch.step(); ++k) {
+            for (const StepEntry& e : f.sch.plan().e) {
+                if (!e.is_prefill || !(e.seq == o.l || e.seq == o.m || e.seq == o.s)) continue;
+                o.ch[e.seq].emplace_back(e.ctx_len, e.ctx_len + e.n_tokens);
+                if (e.seq == o.l) { ++lchunks; if (s_in && !o.first.count(o.m)) ++o.l_during; }
+                if (e.seq == o.s) s_in = true;
+                if (e.produces_token && !o.first.count(e.seq)) o.first[e.seq] = k;
+            }
+            f.commit_plain();
+            if (!o.m && lchunks == 2) {
+                o.m = f.add(distinct(f, 5000, 2, 22000));
+                o.s = f.add(distinct(f, 600, 2, 28000));
+                CHECK(o.m != 0);
+                CHECK(o.s != 0);
+            }
+            if (o.first.size() == 3) break;
+        }
+        f.sch.srb_counts(o.c);
+        return o;
+    };
+    const Out c0 = run(0), c1 = run(1);
+    for (const Out* o : { &c0, &c1 }) {
+        REQUIRE_EQ(o->first.size(), (size_t)3);
+        const std::vector<std::pair<uint64_t, int64_t>> lens = { { o->l, 20000 }, { o->m, 5000 }, { o->s, 600 } };
+        for (const auto& [id, n] : lens) {
+            const auto it = o->ch.find(id);
+            REQUIRE(it != o->ch.end());
+            int64_t at = 0;
+            for (const auto& x : it->second) {
+                CHECK_EQ(x.first, at);
+                at = x.second;
+            }
+            CHECK_EQ(at, n);
+        }
+    }
+    {
+        std::string l0;
+        for (const auto& x : c0.ch.at(c0.l)) l0 += " [" + std::to_string(x.first) + "," + std::to_string(x.second) + ")";
+        fprintf(stderr, "    P87 L's chunks (both arms):%s\n", l0.c_str());
+    }
+    /* the same chunks, prompt by prompt (rule A) */
+    CHECK(c0.ch.at(c0.l) == c1.ch.at(c1.l));
+    CHECK(c0.ch.at(c0.m) == c1.ch.at(c1.m));
+    CHECK(c0.ch.at(c0.s) == c1.ch.at(c1.s));
+    /* CONTROL: today the newcomers wait for L's whole prefill */
+    CHECK(c0.first.at(c0.s) > c0.first.at(c0.l));
+    CHECK(c0.first.at(c0.m) > c0.first.at(c0.l));
+    CHECK_EQ(c0.c[Scheduler::kSrbSteps], (int64_t)0);
+    /* SRB: S, then M, before L's first token; L sits plans out */
+    CHECK(c1.first.at(c1.s) < c1.first.at(c1.l));
+    CHECK(c1.first.at(c1.m) < c1.first.at(c1.l));
+    CHECK(c1.first.at(c1.s) <= c1.first.at(c1.m));
+    CHECK_EQ(c1.l_during, 0);
+    CHECK(c1.c[Scheduler::kSrbAdmitAhead] >= 1);
+    CHECK(c1.c[Scheduler::kSrbAdmitted] >= 1);
+    CHECK(c1.c[Scheduler::kSrbOut] >= 1);
+    CHECK_EQ(c1.c[Scheduler::kSrbRefused], (int64_t)0);
+    fprintf(stderr, "    P87 one process, DS geometry, BI 3, 3 decoders: first tokens L / M / S at steps %d / %d / %d (sched_bi_srpt 0) vs %d / %d / "
+                    "%d (1); SRB chose %lld plans, %lld not today's, %lld admitted ahead of a running prefill, L sat out %lld plans\n",
+            c0.first.at(c0.l), c0.first.at(c0.m), c0.first.at(c0.s), c1.first.at(c1.l), c1.first.at(c1.m), c1.first.at(c1.s),
+            (long long)c1.c[Scheduler::kSrbSteps], (long long)c1.c[Scheduler::kSrbAhead], (long long)c1.c[Scheduler::kSrbAdmitAhead],
+            (long long)c1.c[Scheduler::kSrbOut]);
+
+    /* Age bound: 600-token shorts keep arriving (the next as the last one's first token comes); without the bound L runs no chunk
+     * while they come, with a 40-ms bound (the test clock moves 10 ms a step) it does */
+    auto starve = [&](int srpt) -> std::pair<int, int64_t> {
+        CHECK(DstSwitches::set("sched_bi_chunk", 3));
+        CHECK(DstSwitches::set("sched_bi_srpt", srpt));
+        Fixture f;
+        dst_fixture(f, 8);
+        int64_t clk = 1000000;
+        f.sch.set_srb_clock([&clk] { return clk; });
+        for (int k = 0; k < 3; ++k) CHECK(f.add(decoder(f, k)) != 0);
+        for (int k = 0; k < 4 && f.sch.step(); ++k) { f.commit_plain(); clk += 10000; }
+        const uint64_t l = f.add(distinct(f, 20000, 2, 1000));
+        int lchunks = 0, shorts = 0, l_during = 0;
+        uint64_t cur = 0;
+        for (int k = 0; k < 600 && f.sch.step(); ++k) {
+            bool cur_done = false;
+            for (const StepEntry& e : f.sch.plan().e) {
+                if (e.seq == l && e.is_prefill) { ++lchunks; if (shorts > 0 && shorts < 10) ++l_during; }
+                if (cur && e.seq == cur && e.is_prefill && e.produces_token) cur_done = true;
+            }
+            f.commit_plain();
+            clk += 10000;
+            if (lchunks >= 1 && shorts < 10 && (cur == 0 || cur_done)) {
+                cur = f.add(distinct(f, 600, 2, 30000 + 700 * shorts));
+                CHECK(cur != 0);
+                ++shorts;
+            }
+        }
+        int64_t c[Scheduler::kSrbN] = {};
+        f.sch.srb_counts(c);
+        return std::make_pair(l_during, c[Scheduler::kSrbAged]);
+    };
+    const auto s1 = starve(1), s40 = starve(40);
+    CHECK_EQ(s1.first, 0);
+    CHECK_EQ(s1.second, (int64_t)0);
+    CHECK(s40.first >= 1);
+    CHECK(s40.second >= 1);
+    fprintf(stderr, "    P87 age bound: L's chunks while ten shorts arrived %d (sched_bi_srpt 1) vs %d (40: %lld choices by the bound)\n", s1.first,
+            s40.first, (long long)s40.second);
+
+    /* Probe: W (30,000 tokens) arrives after L's second chunk; its probe leaves 200 rows -> admitted ahead of L's next chunk; with the
+     * cache unable to say (-1) its whole prompt is more than L has left -> it waits for L */
+    auto probe_case = [&](int64_t rows) -> std::tuple<int, int, int64_t> {
+        CHECK(DstSwitches::set("sched_bi_chunk", 3));
+        CHECK(DstSwitches::set("sched_bi_srpt", 1));
+        Fixture f;
+        dst_fixture(f, 8);
+        f.pc.probe_rows = rows;
+        for (int k = 0; k < 3; ++k) CHECK(f.add(decoder(f, k)) != 0);
+        for (int k = 0; k < 4 && f.sch.step(); ++k) f.commit_plain();
+        const uint64_t l = f.add(distinct(f, 20000, 2, 1000));
+        int lchunks = 0, w_first = -1, l_last = -1;
+        bool l_done = false;
+        uint64_t w = 0;
+        for (int k = 0; k < 3000 && f.sch.step(); ++k) {
+            for (const StepEntry& e : f.sch.plan().e) {
+                if (e.seq == l && e.is_prefill) { ++lchunks; l_last = k; l_done = l_done || e.produces_token; }
+                if (w && e.seq == w && e.is_prefill && w_first < 0) w_first = k;
+            }
+            f.commit_plain();
+            if (!w && lchunks == 2) { w = f.add(distinct(f, 30000, 2, 33000)); CHECK(w != 0); }
+            if (w_first >= 0 && l_done) break;
+        }
+        const int64_t probes = f.pc.probes;
+        return std::make_tuple(w_first, l_last, probes);
+    };
+    const auto [hw, hl, hp] = probe_case(29800);
+    const auto [nw, nl, np] = probe_case(-1);
+    CHECK(hw >= 0 && hw < hl);    /* admitted while L still had chunks to run */
+    CHECK(nw >= nl);              /* at L's last chunk (beside it, in the room it leaves) or after */
+    CHECK(hp >= 1);
+    CHECK(np >= 1);
+    fprintf(stderr, "    P87 probe: W's first chunk at step %d with a 200-row rest by the probe (L's last chunk %d), %d without (L's last %d)\n",
+            (int)hw, (int)hl, (int)nw, (int)nl);
+}
+
+/* tp8 loop P87 (lever SRB on the pair's decode lanes): the LBA bed (DS geometry, BI 3, --prefill-interleave 8, three decoders on lane 0)
+ * with two long prompts (20,000 / 12,000), a mid one (5,000) and three short ones (600 / 420 / 900) queued in that order: at 4 lanes
+ * BG 2 (LBG 2, and LBG 2 + LBA 1,024 rows) and 3 lanes BG 1 (LBG 1), sched_bi_srpt 0 vs 1. Every prompt's chunks cover [0, n) in order
+ * once (the pieces LBG lends are on the interval grid as before), each short prompt is ONE piece [0, n), 0 failed / broken; with SRB the
+ * mid and short prompts' first tokens come after fewer commits summed than the same lanes without it, the lanes' schedulers count the
+ * rule's choices, and the prompts it admitted ahead say so on their lanes line ('; tp8 loop P87 (lever SRB): admitted ahead'). */
+TEST(p87_srb_on_the_decode_lanes_short_and_mid_prompts_first) {
+    struct Env { ~Env() { unsetenv("RADIANCE_PP_BG_LANE"); } } env;
+    struct Level { Log was = log_level(); Level() { log_set_level(Log::Info); } ~Level() { log_set_level(was); } } level;
+    struct Arm { int nl; int bg; int lbg; int srb; };
+    std::map<std::pair<int, int>, int64_t> off_sum;   /* (lanes, lbg) -> SRB 0's mid + short commits summed */
+    for (const Arm arm : { Arm{ 4, 2, 2, 0 }, Arm{ 4, 2, 2, 1 }, Arm{ 4, 2, 2 + 128 * 4, 0 }, Arm{ 4, 2, 2 + 128 * 4, 1 },
+                           Arm{ 3, 1, 1, 0 }, Arm{ 3, 1, 1, 1 } }) {
+        const int nl = arm.nl, lbg = arm.lbg;
+        setenv("RADIANCE_PP_BG_LANE", std::to_string(arm.bg).c_str(), 1);
+        DstSwitches restore;
+        struct Off { ~Off() { DstSwitches::set("pp_long_bg", 0); DstSwitches::set("sched_bi_srpt", 0); } } off;
+        Lanes L;
+        L.grid = 2048;
+        L.cfg.prefill_span = 2;
+        L.max_tok = 4160;
+        L.max_ctx = 60000;
+        L.stage_rows = 1024;
+        L.seqs = 12;
+        L.kv_blocks = 8192;
+        L.cfg.prefill_interleave = 8;
+        REQUIRE_EQ(L.start(nl), RAD_OK);
+        CHECK(DstSwitches::set("sched_bi_chunk", 3));
+        CHECK(DstSwitches::set("pp_long_bg", lbg));
+        CHECK(DstSwitches::set("sched_bi_srpt", arm.srb));
+        for (int k = 0; k < 3; ++k) REQUIRE(L.submit(0, 40 + 8 * k, 100000, 30000 + 1000 * k) != 0);
+        std::vector<int> rest0;
+        for (int j = 1; j < nl; ++j) rest0.push_back(j);
+        for (int k = 0; k < 6; ++k)
+            if (L.plan(0, rest0)) L.commit(0, 7);
+        const std::vector<int> lens = { 20000, 12000, 5000, 600, 420, 900 }, bases = { 1000, 21100, 33500, 40000, 41000, 42000 };
+        std::vector<uint64_t> ids;
+        std::map<uint64_t, std::vector<std::pair<int, int>>> got;
+        std::map<uint64_t, int64_t> first;
+        int failed = 0;
+        int64_t commits = 0;
+        std::vector<int> fifo;
+        std::vector<char> busy((size_t)nl, 0);
+        int next = 0;
+        const std::string log = stderr_of([&] {
+            for (size_t k = 0; k < lens.size(); ++k) {
+                ids.push_back(L.submit(0, lens[k], 2, bases[k]));
+                REQUIRE(ids.back() != 0);
+            }
+            for (int round = 0; round < 20000; ++round) {
+                if (first.size() == ids.size()) break;
+                for (uint64_t id : ids)
+                    if (!first.count(id) && (!L.req(0, id) || L.req(0, id)->state == ReqState::Failed)) ++failed;
+                if (failed) break;
+                std::vector<int> todo;
+                for (int k = 0; k < nl; ++k) todo.push_back((next + k) % nl);
+                for (size_t at = 0; at < todo.size(); ++at) {
+                    const int l = todo[at];
+                    if (busy[(size_t)l]) continue;
+                    std::vector<int> order, idle_after;
+                    for (int j = 1; j < nl; ++j)
+                        if (!busy[(size_t)((l + j) % nl)]) { order.push_back((l + j) % nl); idle_after.push_back((l + j) % nl); }
+                    for (int f : fifo) order.push_back(f);
+                    const RadBatch* bt = L.plan(l, order);
+                    if (!bt) continue;
+                    for (const StepEntry& e : L.at(l).plan().e)
+                        if (e.is_prefill && std::find(ids.begin(), ids.end(), e.seq) != ids.end()) {
+                            got[e.seq].emplace_back(e.ctx_len, e.ctx_len + e.n_tokens);
+                            if (e.produces_token && !first.count(e.seq)) first[e.seq] = commits + 1;
+                        }
+                    busy[(size_t)l] = 1;
+                    fifo.push_back(l);
+                    next = (l + 1) % nl;
+                    todo.insert(todo.begin() + (ptrdiff_t)at + 1, idle_after.begin(), idle_after.end());
+                }
+                if (fifo.empty()) break;
+                const int l = fifo.front();
+                fifo.erase(fifo.begin());
+                if (L.commit(l, 5) < 0) ++failed;
+                ++commits;
+                busy[(size_t)l] = 0;
+            }
+        });
+        CHECK_EQ(failed, 0);
+        CHECK(L.set.broken().empty());
+        if (ids.size() != lens.size()) fprintf(stderr, "%s\n", log.substr(log.size() > 3000 ? log.size() - 3000 : 0).c_str());
+        REQUIRE_EQ(ids.size(), lens.size());
+        int64_t small_sum = 0;
+        for (size_t k = 0; k < ids.size(); ++k) {
+            CHECK(first.count(ids[k]) == 1);
+            std::vector<std::pair<int, int>> c = got[ids[k]];
+            std::vector<std::pair<int, int>> sorted = c;
+            std::sort(sorted.begin(), sorted.end());
+            CHECK(sorted == c);
+            int at = 0;
+            for (const auto& x : sorted) {
+                CHECK_EQ(x.first, at);
+                at = x.second;
+            }
+            CHECK_EQ(at, lens[k]);
+            if (k >= 3) CHECK_EQ(c.size(), (size_t)1);   /* a short prompt: one piece, the one process's [0, n) */
+            if (k >= 2) small_sum += first[ids[k]];
+        }
+        int64_t t[Scheduler::kSrbN] = {}, one[Scheduler::kSrbN];
+        for (int l = 0; l < nl; ++l) {
+            L.at(l).srb_counts(one);
+            for (int k = 0; k < Scheduler::kSrbN; ++k) t[k] += one[k];
+        }
+        int named = 0;
+        for (size_t k = 0; k < ids.size(); ++k) {
+            const size_t a = log.find("lanes: request " + std::to_string(ids[k]) + "'s prompt");
+            if (a != std::string::npos && log.substr(a, log.find('\n', a) - a).find("; tp8 loop P87 (lever SRB): admitted ahead") != std::string::npos)
+                ++named;
+        }
+        if (arm.srb) {
+            CHECK(t[Scheduler::kSrbSteps] >= 1);
+            CHECK(t[Scheduler::kSrbAhead] >= 1);
+            CHECK(t[Scheduler::kSrbAdmitted] >= 1);
+            CHECK(named >= 1);
+            const auto key = std::make_pair(nl, lbg);
+            CHECK(off_sum.count(key) == 1);
+            if (off_sum.count(key)) CHECK(small_sum < off_sum[key]);
+        } else {
+            CHECK_EQ(t[Scheduler::kSrbSteps], (int64_t)0);
+            CHECK_EQ(named, 0);
+            CHECK(log.find("tp8 loop P87") == std::string::npos);   /* off: no line names it */
+            off_sum[std::make_pair(nl, lbg)] = small_sum;
+        }
+        fprintf(stderr, "    P87 DS geometry, BI 3, %d lanes BG %d, pp_long_bg %d, sched_bi_srpt %d: first tokens after L %lld / %lld, M %lld, S %lld / "
+                        "%lld / %lld commits (M + S summed %lld); SRB chose %lld, not today's %lld (%lld ahead of a running prefill), admitted %lld, "
+                        "refused %lld, sat out %lld; %lld commits\n", nl, arm.bg, lbg, arm.srb, (long long)first[ids[0]], (long long)first[ids[1]],
+                (long long)first[ids[2]], (long long)first[ids[3]], (long long)first[ids[4]], (long long)first[ids[5]], (long long)small_sum,
+                (long long)t[Scheduler::kSrbSteps], (long long)t[Scheduler::kSrbAhead], (long long)t[Scheduler::kSrbAdmitAhead],
+                (long long)t[Scheduler::kSrbAdmitted], (long long)t[Scheduler::kSrbRefused], (long long)t[Scheduler::kSrbOut],
+                (long long)commits);
+    }
 }

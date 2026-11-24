@@ -902,7 +902,7 @@ void Scheduler::lane_lbt_plan(bool hold_prefill) {
         if (!(r.n_computed < (int64_t)r.prompt.size() || r.n_computed + 1 < target)) continue;   /* decoding */
         if (r.embed || r.media || r.token_scores || r.n_draft != 0) continue;
         if (s.lent_hold || s.lent_pending > 0 || s.lent_tok || s.ckpt_src >= 0 || s.bypass_run) continue;
-        if (r.cr_end > r.n_computed || srf_sits_out(slot)) continue;
+        if (r.cr_end > r.n_computed || srf_sits_out(slot) || srb_sits_out(slot)) continue;
         bool in = false;
         for (const StepEntry& pe : plan_.e) in = in || (pe.home < 0 && pe.slot == slot);
         if (in) continue;
@@ -2038,6 +2038,13 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
                    (int)s.lst.hold_n);
     /* tp8 loop P86 (lever LBA): an LBA ask past a head refused for budget admitted it */
     if (s.lst.lba > 0) p70 += "; tp8 loop P86: admitted past a head refused for budget (lever LBA, fn4 pp_long_bg + 128 x k)";
+    /* tp8 loop P87 (lever SRB, fn4 sched_bi_srpt): admitted as the rule's choice ahead of the queue's order / a running prefill, and the
+     * plans it sat out for a prompt with fewer rows left */
+    if (s.lst.srb > 0 || s.lst.srb_out > 0)
+        p70 += fmt("; tp8 loop P87 (lever SRB): %ssat out %d plan(s) for a prompt with fewer rows left",
+                   s.lst.srb > 0 ? fmt("admitted ahead with %lld rows left%s, ", (long long)s.lst.srb_rest,
+                                       (s.lst.srb & 2) ? " by the age bound" : "").c_str() : "",
+                   (int)s.lst.srb_out);
     RAD_INFO("lanes: request %llu's prompt of %lld tokens: %d chunk(s) planned by its lane %d, %d lent to other lanes%s; "
              "%s; first chunk's plan to its first token %.1f ms; at the scheduler %.1f ms before that plan (admitted after %.1f "
              "ms; -1 = not stamped)%s%s%s%s%s%s", (unsigned long long)s.req->id,

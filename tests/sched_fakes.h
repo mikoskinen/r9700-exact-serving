@@ -533,6 +533,12 @@ struct FakePC : IPrefixCache {
         return whole_only && decline_whole ? RestoreResult::Declined : restore_result;
     }
 
+    /* tp8 loop P87 (lever SRB): what probe() answers (the tokens a lookup would let a request skip; -1 = the cache cannot say, the
+     * interface's default) and how often it was asked */
+    int64_t probe_rows = -1;
+    mutable int64_t probes = 0;
+    int64_t probe(const Request&) const override { ++probes; return probe_rows; }
+
     mutable int64_t lookups = 0;
     /* A cap (HitCap) as prefix.cpp applies one: attention ends at a block at or below it, the
      * linear state at the deepest checkpoint under that (checkpoints at multiples of `interval`,
