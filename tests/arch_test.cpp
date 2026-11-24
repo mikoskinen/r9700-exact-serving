@@ -15904,3 +15904,73 @@ TEST(ideas_a_riders_rows_take_the_same_ops_in_every_riding_pass_shape) {
     }
     abf.store(ab0); kbf.store(kb0); rsd.store(rs0); hcb.store(hc0); bsg.store(bs0); irs.store(irs0);
 }
+
+/* IDEAS track lever VBA (rad_arch.h vba_uneven; ~/gpu/ds41/tp8/ideas/STATE.md item 5): a decode step whose sequences verify at
+ * DIFFERENT depths ({4, 2, 3, 1} rows) on a streamed ring takes each sequence's alone forms under draft_vba > 0 -- the lm_head a
+ * launch per alone height class (a run of >= 3-row sequences one WMMA launch, a 1- or 2-row sequence its own: here 4 | 2 | 3 | 1),
+ * att_bi's per-sequence launches through the pinned law (split_rows) -- and today's forms with it off (NEGATIVE CONTROL: one
+ * logits launch of 10 rows, attention off the per-sequence path because DT != D x qd). A uniform step ({4, 4, 4}) is the same
+ * with the switch on and off. */
+TEST(ideas_vba_uneven_depths_take_each_sequences_alone_forms) {
+    auto& abf = rad::arch::fn4_attbi_flag();
+    auto& kbf = rad::arch::fn4_kvsbi_flag();
+    auto& hcb = qwen4exp_fp8::fn4_hcbi_flag();
+    auto& bsg = qwen4exp_fp8::fn4_biseg_flag();
+    auto& vba = rad::arch::fn4_vba_flag();
+    const int ab0 = abf.load(), kb0 = kbf.load(), hc0 = hcb.load(), bs0 = bsg.load(), vb0 = vba.load();
+    abf.store(6); kbf.store(3); hcb.store(5); bsg.store(3);
+    auto run = [&](const std::vector<int>& dq, int v, std::vector<int64_t>* logits, int* pinned, int* attn_other) {
+        vba.store(v);
+        RadModelMeta meta = qwen4exp_meta();
+        RadBuildCtx c = build_ctx(0, 1);
+        c.max_tok = 64; c.max_seqs = 6; c.max_spec = 3; c.max_ctx = 200000;
+        RadBuilder b;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+        int64_t blocks = 0, bbytes = 0, pitch = 0;
+        resolve_geom(b, &blocks, &bbytes, &pitch);
+        auto k = kit(b, dq, {});
+        StreamRig rig;
+        attach_stream(b, *k, rig, blocks, bbytes);
+        rig.st.slots = blocks / 4;
+        for (size_t gi = 0; gi < b.kv_groups.size(); ++gi) k->kv[gi].seqused_h = k->used.data();
+        k->b.positions_h = k->pos.data();
+        RadCtx ctx;
+        ctx.b = &b;
+        ctx.batch = &k->b;
+        qwen4exp_fp8::step(&ctx, &k->b);
+        CHECK(ctx.step_fail.empty());
+        logits->clear();
+        *pinned = 0; *attn_other = 0;
+        for (const RecIssue& is : ctx.issues) {
+            const RecOp* o = b.op_of(is.op);
+            if (!o) continue;
+            if (o->op == "logits_gemm") logits->push_back(is.n);
+            if (o->op == "attn_paged_gate_quant") {
+                bool pin = false;
+                for (const RecParam& p : o->p) if (p.key == "split_rows") pin = true;
+                if (pin) ++*pinned; else ++*attn_other;
+            }
+        }
+    };
+    std::vector<int64_t> lg;
+    int pin = 0, oth = 0;
+    run({ 4, 2, 3, 1 }, 1, &lg, &pin, &oth);
+    CHECK(lg == (std::vector<int64_t>{ 4, 2, 3, 1 }));
+    const int on_att = pin + oth;
+    std::fprintf(stderr, "  ideas VBA uneven on : logits launches %zu, attention launches %d (pinned %d)\n", lg.size(), on_att, pin);
+    run({ 4, 2, 3, 1 }, 0, &lg, &pin, &oth);                 /* NEGATIVE CONTROL: today */
+    CHECK(lg == (std::vector<int64_t>{ 10 }));
+    const int off_att = pin + oth;
+    std::fprintf(stderr, "  ideas VBA uneven off: logits launches %zu, attention launches %d (pinned %d)\n", lg.size(), off_att, pin);
+    /* on: att_bi's per-sequence launches (each sequence its own, as alone: 4 a layer); off: the step's joint launch (1 a layer) */
+    CHECK(off_att > 0);
+    CHECK_EQ(on_att, 4 * off_att);
+    std::vector<int64_t> lg_on, lg_off;
+    int p_on = 0, o_on = 0, p_off = 0, o_off = 0;
+    run({ 4, 4, 4 }, 1, &lg_on, &p_on, &o_on);               /* a uniform step: the same either way */
+    run({ 4, 4, 4 }, 0, &lg_off, &p_off, &o_off);
+    CHECK(lg_on == lg_off);
+    CHECK_EQ(p_on, p_off);
+    CHECK_EQ(o_on, o_off);
+    abf.store(ab0); kbf.store(kb0); hcb.store(hc0); bsg.store(bs0); vba.store(vb0);
+}

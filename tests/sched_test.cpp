@@ -18459,3 +18459,61 @@ TEST(ideas_kpc_up_to_k_lone_pieces_before_bi5s_decode_turn_with_alone_pieces) {
     CHECK(k2.seq != k3.seq);                   /* NEGATIVE CONTROL */
     std::fprintf(stderr, "  ideas KPC: k1 %s | k2 %s | k3 %s (pieces %zu)\n", k1.seq.c_str(), k2.seq.c_str(), k3.seq.c_str(), np);
 }
+
+/* IDEAS track lever VBA (fn4 draft_vba = P; ~/gpu/ds41/tp8/ideas/STATE.md item 5; HYPERFLARE-IDEAS row 6): a step's decode rows
+ * held to P, the draft rows going to the (sequence, position) pairs of the highest joint survival (the product of the sequence's
+ * conditional acceptances; prior 0.5), ties to the shallower position then plan order. Five sequences, each proposing 4:
+ * (a) fresh (no history) at P = 13 (8 drafts): the frontier gives 2 / 2 / 2 / 1 / 1 in plan order; (b) after 100 verifies where
+ * sequence i accepted { 4, 3, 2, 1, 0 } drafts, P = 13 again: the 8 drafts go to the best sequences first and the one that
+ * accepted nothing keeps 0; rows = 13 exactly; (c) NEGATIVE CONTROL draft_vba 0: every proposal whole (25 rows); (d) draft_uni
+ * 1 is not taken under VBA (depths differ in the step). */
+TEST(ideas_vba_a_fixed_verify_budget_goes_to_the_highest_joint_survival) {
+    for (int arm = 0; arm < 3; ++arm) {   /* 0 fresh, 1 with history, 2 off */
+        DstSwitches restore;
+        CHECK(DstSwitches::set("draft_dmask", 0));
+        CHECK(DstSwitches::set("draft_uni", 1));
+        CHECK(DstSwitches::set("draft_vba", 0));
+        Fixture f;
+        f.build(/*blocks=*/8192, /*states=*/96, /*max_tok=*/4160, /*max_ctx=*/60000);
+        f.cfg.n_spec = 4;
+        CHECK_OK(f.start());
+        (void)f.sch.set_draft_dcap(4);
+        std::vector<uint64_t> ids;
+        for (int i = 0; i < 5; ++i) ids.push_back(f.submit(100, 4000));
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(11);
+        int32_t draft[4] = { 21, 22, 23, 24 };
+        auto order = [&](uint64_t id) { return (int)(std::find(ids.begin(), ids.end(), id) - ids.begin()); };
+        if (arm == 1) {   /* history: sequence i accepts { 4, 3, 2, 1, 0 } of its 4 drafts, 100 verifies */
+            for (int k = 0; k < 100; ++k) {
+                for (uint64_t id : ids) CHECK_OK(f.sch.set_draft(id, draft, 4));
+                REQUIRE(f.sch.step() != nullptr);
+                CHECK_OK(f.commit(9, 0, [&](const StepEntry& e) { return std::min<int32_t>(e.n_spec, 4 - order(e.seq)); }));
+            }
+        }
+        CHECK(DstSwitches::set("draft_vba", arm == 2 ? 0 : 13));
+        for (uint64_t id : ids) CHECK_OK(f.sch.set_draft(id, draft, 4));
+        REQUIRE(f.sch.step() != nullptr);
+        std::vector<int> got(5, -1);
+        int64_t rows = 0;
+        for (const StepEntry& e : f.sch.plan().e) {
+            got[(size_t)order(e.seq)] = e.n_spec;
+            CHECK_EQ(e.n_tokens, 1 + e.n_spec);
+            rows += e.n_tokens;
+        }
+        std::fprintf(stderr, "  ideas VBA arm %d: drafts a sequence %d %d %d %d %d, rows %lld\n", arm, got[0], got[1], got[2], got[3],
+                     got[4], (long long)rows);
+        if (arm == 0) CHECK(got == (std::vector<int>{ 2, 2, 2, 1, 1 }));
+        if (arm == 1) {
+            CHECK_EQ(rows, (int64_t)13);
+            CHECK(got[0] >= got[1] && got[1] >= got[2] && got[2] >= got[3] && got[3] >= got[4]);
+            CHECK_EQ(got[4], 0);
+            CHECK(got[0] >= 3);
+            CHECK(f.sch.vba_count(0) >= 1);
+            CHECK(f.sch.vba_count(2) >= 1);   /* two depths or more in the step: draft_uni's cut not taken */
+        }
+        if (arm == 2) CHECK(got == (std::vector<int>{ 4, 4, 4, 4, 4 }));   /* NEGATIVE CONTROL: today */
+        CHECK(DstSwitches::set("draft_vba", 0));
+        CHECK(DstSwitches::set("draft_uni", 0));
+    }
+}

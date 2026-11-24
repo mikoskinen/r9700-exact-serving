@@ -1553,6 +1553,37 @@ inline int64_t role_split_dt(const RadBatch* b, int bit) {
     return dt > 0 && dt < b->n_tok ? dt : 0;
 }
 
+/* IDEAS track lever VBA (HYPERFLARE-IDEAS row 6 'a fixed verify-row budget allocated by joint survival'; ideas/STATE.md
+ * item 5): fn4 draft_vba / RADIANCE_FN4_DRAFT_VBA = P verify rows a step (the core allocates them over the decode sequences;
+ * 0 = today). The plugins' half, fn4 vba_forms (POST it to 1 BEFORE draft_vba; at start either variable sets it): a step whose
+ * decode sequences verify at DIFFERENT depths takes each sequence's alone forms
+ * (att_bi's per-sequence launches at its own q, the lm_head's alone height class, the final read a sequence at a time),
+ * which today hold only for one depth a step (draft_uni's cut). 0 = today. */
+inline std::atomic<int>& fn4_vba_flag() {
+    /* fn4 vba_forms (POST); at start RADIANCE_FN4_VBA_FORMS=1, or RADIANCE_FN4_DRAFT_VBA > 0 (the scheduler's half) turns it on too */
+    static std::atomic<int> f{[] { const char* e = std::getenv("RADIANCE_FN4_VBA_FORMS");
+                                   const char* d = std::getenv("RADIANCE_FN4_DRAFT_VBA");
+                                   const int v = (e && *e && std::atoi(e) > 0) || (d && *d && std::atoi(d) > 0) ? 1 : 0;
+                                   return v; }()};
+    return f;
+}
+/* lever VBA: the decode sequences' rows when they are UNEVEN (two depths or more) and VBA is on: q[s] = cu[s+1] - cu[s]
+ * for s < D; false (today's uniform paths) otherwise */
+inline bool vba_uneven(const RadBatch* b, int64_t D, int64_t DT, std::vector<int64_t>* q) {
+    if (fn4_vba_flag().load(std::memory_order_relaxed) <= 0 || !b || D <= 1 || !b->cu_seqlens) return false;
+    if (DT % D == 0) {
+        bool even = true;
+        for (int64_t s = 0; s < D && even; ++s) even = b->cu_seqlens[s + 1] - b->cu_seqlens[s] == DT / D;
+        if (even) return false;
+    }
+    if (b->cu_seqlens[0] != 0 || b->cu_seqlens[D] != DT) return false;
+    if (q) {
+        q->resize((size_t)D);
+        for (int64_t s = 0; s < D; ++s) (*q)[(size_t)s] = b->cu_seqlens[s + 1] - b->cu_seqlens[s];
+    }
+    return true;
+}
+
 /* The step batch's entry for one declared KV group (built once per step by the core, spec §8). */
 inline const RadKVGroupBatch* kv_batch(const RadBatch* b, rad_kvgroup group) {
     for (int i = 0; i < b->n_kv_groups; ++i)

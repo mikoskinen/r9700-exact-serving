@@ -996,15 +996,18 @@ inline void AttnGatedFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         !(pieces && pieces->cuts(T))) {
         int64_t D = 0, DT = 0;
         batch_split(batch, &D, &DT);
-        const int64_t qd = D > 0 ? DT / D : 0;
-        std::vector<int64_t> bq;
-        if ((D == 0 || DT == D * qd) && (!lone6 || (D == 1 && DT == T)) && attbi_rows(batch, kvb, D, DT, T, bq)) {
+        int64_t qd = D > 0 ? DT / D : 0;
+        std::vector<int64_t> bq, vq;
+        /* lever VBA (rad_arch.h vba_uneven): decode sequences at their own depths -- each takes its alone launches at its q */
+        const bool vbu = vba_uneven(batch, D, DT, &vq);
+        if (vbu) { qd = 0; for (int64_t x : vq) qd = std::max(qd, x); }
+        if ((D == 0 || DT == D * qd || vbu) && (!lone6 || (D == 1 && DT == T)) && attbi_rows(batch, kvb, D, DT, T, bq)) {
             const int64_t ns = batch->n_seq;
             std::vector<int64_t> r0(ns), nr(ns);
             std::vector<char> sp(ns);
             int64_t at = 0;
             for (int64_t s2 = 0; s2 < ns; ++s2) {
-                r0[s2] = at; nr[s2] = s2 < D ? qd : bq[(size_t)(s2 - D)]; at += nr[s2];
+                r0[s2] = at; nr[s2] = s2 < D ? (vbu ? vq[(size_t)s2] : qd) : bq[(size_t)(s2 - D)]; at += nr[s2];
                 /* att_bi 4: the path of the sequence's alone step (its bound, fn4_attbi_sparse); 1..3 its exact context */
                 sp[s2] = fn4_attbi_sparse(abf0, (int64_t)kvb->seqused_h[s2], nr[s2], qsa_exact_to, g.max_ctx);
                 /* kvs_bi bit 1: alone, a streamed decode sequence is ring-bound, hence sparse at every context */
@@ -1024,7 +1027,7 @@ inline void AttnGatedFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                 const int abf = abf0;
                 /* att_bi 6: the pinned law (kGqBiPin rows) at every verify depth 1 .. 1 + max_spec */
                 const bool pin6 = abf >= 6 && op_attn_gq_pin && qd > 0 && qd <= 1 + g.max_spec && qd <= kGqBiRows;
-                const bool one = pin6 || (abf >= 2 && op_attn_gq_bi &&
+                const bool one = pin6 || (!vbu && abf >= 2 && op_attn_gq_bi &&
                                           qd == gq_bi_qd && qd > 0 && qd <= kGqBiRows);
                 const rad_op op_one = pin6 ? op_attn_gq_pin : op_attn_gq_bi;
                 /* att_bi 3: a run of dense decode sequences in one op_attn_bi launch + one gate_quant (fn4_attbi_flag's note) */
@@ -1034,9 +1037,11 @@ inline void AttnGatedFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                 for (int64_t s2 = 0; s2 < ns; ++s2) {
                     const int64_t a0 = r0[s2], n = nr[s2];
                     if (oned && s2 < D && !sp[s2]) {
+                        /* lever VBA: a run of one depth (op_attn_bi's launch reads one q a sequence) */
+                        const int64_t qr = vbu ? nr[s2] : qd;
                         int64_t e2 = s2 + 1;
-                        while (e2 < D && !sp[e2]) ++e2;
-                        const int64_t k = e2 - s2, rows = k * qd;
+                        while (e2 < D && !sp[e2] && (!vbu || nr[e2] == qr)) ++e2;
+                        const int64_t k = e2 - s2, rows = k * qr;
                         if (k > bi_seqs) {   /* fn4 KVCAP C2: the run fits the partials op_attn_bi was declared for */
                             char why[320];
                             snprintf(why, sizeof why,
@@ -1046,7 +1051,7 @@ inline void AttnGatedFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                             rad_step_fail(c, why);
                             return;
                         }
-                        RAD_ISSUE_N(c, op_attn_bi, qd,
+                        RAD_ISSUE_N(c, op_attn_bi, qr,
                                     brow_slice(w.q, a0, rows, qw), kv_cache(kv, layer),
                                     praw2(table + s2 * pitch, RAD_I32, k, pitch), praw(used + s2, RAD_I32, k),
                                     RAD_NONE, RAD_NONE, RAD_NONE,
@@ -1060,8 +1065,9 @@ inline void AttnGatedFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                     }
                     if (one && s2 < D && sp[s2]) {
                         int64_t e2 = s2 + 1;
-                        while (e2 < D && sp[e2] && (e2 - s2 + 1) * qd <= kGqBiRows) ++e2;
-                        const int64_t rows = (e2 - s2) * qd;
+                        /* (rows counted per sequence: the same as (e2 - s2 + 1) x qd at one depth; lever VBA's depths each their own) */
+                        while (e2 < D && sp[e2] && r0[e2] + nr[e2] - a0 <= kGqBiRows) ++e2;
+                        const int64_t rows = r0[e2 - 1] + nr[e2 - 1] - a0;
                         if (ride) resolve_ring(a0, rows); else resolve_sel(a0, rows);
                         RAD_ISSUE_N(c, op_one, 1,
                                     brow_slice(w.q, a0, rows, qw), ride ? kv_cache_ring(kv, layer) : kv_cache(kv, layer),
