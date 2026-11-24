@@ -760,12 +760,16 @@ static void bfr_case(const Plugin& pl) {
  * rows), timed (us a launch, 10 iterations after a ramp). tp8 loop LC4: every cell twice, bf16 keys (BEST's) then MXFP4 keys
  * (RADIANCE_DS41_IDXKEY=mxfp4: the decode form unpacks each 16-entry tile a row; 80 instead of 256 bytes an entry). Byte checks: every dealt run's plane rows and selections = the one
  * run's rows. The info line is the price of D87's kernel side a layer and rank; the gather it adds (an all_gather of R x 512
- * words) is not timed here. */
+ * words) is not timed here. tp8 loop LC5 (a): every MXFP4 cell once more at ix_lds 14 (lever MXU: the branch-free unpack) on the
+ * same buffers -- byte check against ix_lds 6's plane, and its own time beside 6's (the 'ixd87 mxfp4 keys MXU' lines). */
 static void d87_case(const Plugin& pl) {
     IxHooks hk;
     if (!hk.get(pl)) { ok("ixd87 hooks", false, "rad_fn4_switch / r4d_i9b_mutate / an index row absent"); return; }
     if (hk.sw("ix_lds", 6) != 1) { ok("ixd87 switch", false, "ix_lds 6 not taken (a libr4d before lever BFR)"); return; }
     hk.sw("ix_ni", 0);
+    /* tp8 loop LC5 (a): lever MXU's arm runs where the library accepts ix_lds 14 (rad_fn4_switch stores an unknown value as 0) */
+    const auto accepts = (int (*)(const char*, int))dlsym(pl.h, "rad_fn4_accepts");
+    const bool mxu_ok = accepts && accepts("ix_lds", 14) == 1;
     g_rs = 0x5EED0087ull;
     const int64_t block = 8, topk = 512;
     struct Shape { const char* what; std::vector<int64_t> rows; };
@@ -879,6 +883,46 @@ static void d87_case(const Plugin& pl) {
                          (long long)ctx, kd.what, sh.what, (long long)Tn, u1, (long long)R, uR, 100.0 * (uR - u1) / u1, (long long)Tn,
                          tk1.second, (long long)R, tkR.second, tk1.second > 0 ? 100.0 * (tkR.second - tk1.second) / tk1.second : 0.0,
                          u1 + tk1.second, uR + tkR.second));
+                /* tp8 loop LC5 (a), lever MXU (fn4 ix_lds bit 3: 14 = BEST's 6 + the branch-free MXFP4 unpack): the same cell's
+                 * one run and every dealt run again on the SAME buffers -- every plane word = ix_lds 6's (the same bf16 keys, so the
+                 * same scores), timed the same way; a libr4d before MXU refuses 14 (one info line, no check). */
+                if (!kbf && !mxu_ok) {
+                    info(fmt("ixd87 mxfp4 keys MXU: ix_lds 14 not accepted (a libr4d before lever MXU) -- skipped"));
+                } else if (!kbf && hk.sw("ix_lds", 14) == 1) {
+                    st_memset(s1, 0x7F, (size_t)(Tn * c.C * 4));
+                    const int rm1 = run(hk.score, t1, p1);
+                    std::vector<int32_t> oneM = down<int32_t>(s1, (size_t)(Tn * c.C));
+                    long long dM = 0;
+                    for (size_t i = 0; i < oneM.size(); ++i) dM += oneM[i] != one[i];
+                    int rcm = RAD_OK;
+                    double uRM = 0.0;
+                    for (int64_t p = 0; p < n; ++p) {
+                        std::vector<RadTensor> tR;
+                        std::vector<RadParam> pR;
+                        dealt(p, &tR, &pR);
+                        st_memset(sR, 0x7F, (size_t)(R * c.C * 4));
+                        const int rc = run(hk.score, tR, pR);
+                        if (rc != RAD_OK) rcm = rc;
+                        const int64_t rows = std::min(R, Tn - p * R);
+                        std::vector<int32_t> pl = down<int32_t>(sR, (size_t)(R * c.C));
+                        for (int64_t m = 0; m < rows; ++m)
+                            for (int64_t j = 0; j < c.C; ++j) dM += pl[(size_t)(m * c.C + j)] != one[(size_t)((p * R + m) * c.C + j)];
+                        if (p == 0) {
+                            RadArgs a = args(tR, pR);
+                            uRM = st_time_us([&](int) { hk.score->launch(&a, nullptr); }, 10, nullptr);
+                        }
+                    }
+                    ok(fmt("ixd87 mxfp4 keys MXU ctx %lld %s, %s: ix_lds 14's one run and %lld dealt runs = ix_lds 6's plane words",
+                           (long long)ctx, kd.what, sh.what, (long long)n).c_str(),
+                       rm1 == RAD_OK && rcm == RAD_OK && dM == 0, fmt("rc %d / %d, differing plane words %lld", rm1, rcm, dM));
+                    RadArgs aM = args(t1, p1);
+                    const double u1M = st_time_us([&](int) { hk.score->launch(&aM, nullptr); }, 10, nullptr);
+                    info(fmt("ixd87 mxfp4 keys MXU ctx %lld %s, %s: index_score one run of %lld rows %.1f us (ix_lds 6 %.1f, %+.1f %%), "
+                             "a rank's %lld-row run %.1f us (ix_lds 6 %.1f, %+.1f %%); a rank's indexer %.1f -> %.1f us",
+                             (long long)ctx, kd.what, sh.what, (long long)Tn, u1M, u1, 100.0 * (u1M - u1) / u1, (long long)R, uRM, uR,
+                             uR > 0 ? 100.0 * (uRM - uR) / uR : 0.0, u1M + tk1.second, uRM + tkR.second));
+                    hk.sw("ix_lds", 6);
+                }
                 dfree_all();
             }
         }

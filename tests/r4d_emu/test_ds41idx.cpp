@@ -39,6 +39,7 @@ extern "C" int r4d_rad_ds41_index_topk(const RadArgs*, RadStream);
 extern "C" int64_t r4d_rad_ds41_index_topk_scratch(const RadArgs*);
 extern "C" int r4d_ds41_entry_store_mx4(const RadArgs*, RadStream);
 void r4d_ix_lds_set(int v);   /* libr4d's fn4 ix_lds (D87's case reads the scalar and BEST's WMMA decode forms) */
+extern "C" void r4d_emu_mx4_unpack(uint32_t w, uint32_t e, uint32_t* old4, uint32_t* fast4);   /* (f), host builds only */
 
 namespace {
 
@@ -650,8 +651,10 @@ int64_t short_deal(const char* name, const Fix& f, int block, int kb, int k, int
  * D87's short split (the step's rows dealt over `world` ranks through row_part, the parts joined as the all_gather lays them):
  * every bit of the candidate layer's score and of the restricted score, the keep words and every selection over the packed cache
  * equal the bf16 cache's one-run step, at worlds 1 (the one run), 2 and 4. mut 1 (a control that must FAIL): one live entry's
- * first scale byte one higher in the packed cache (its first 32 values doubled). Returns the differing words. */
-int64_t packed_served(const char* name, Fix f, int block, int kb, int k, int mut = 0, bool deal = true) {
+ * first scale byte one higher in the packed cache (its first 32 values doubled). Returns the differing words.
+ * tp8 loop LC5 (a): ixl = the packed side's ix_lds (14 = BEST's 6 + lever MXU's bit 3: the branch-free unpack); the bf16
+ * side stays at 6 (bit 3 moves nothing over bf16 keys), so 14 must give the same bits as 6 does. */
+int64_t packed_served(const char* name, Fix f, int block, int kb, int k, int mut = 0, bool deal = true, int ixl = 6) {
     fp4_roundtrip_keys(f);
     const int64_t M = f.M, C = f.C, KW = keep_words(C, block);
     std::vector<uint16_t> pk((size_t)(f.nblk * kMx4Slots), 0x7777);
@@ -667,6 +670,7 @@ int64_t packed_served(const char* name, Fix f, int block, int kb, int k, int mut
     /* the one-run step over a key cache (packed or bf16): the candidate score, the host's keep, the restricted score, topk */
     auto one_run = [&](const uint16_t* packed, std::vector<float>& s1, std::vector<float>& s2, std::vector<int32_t>& keep,
                        std::vector<int32_t>& sel) {
+        r4d_ix_lds_set(packed ? ixl : 6);
         expect(score(r4d_rad_ds41_index_score, f, true, M, 0, nullptr, 0, block, s1.data(), packed) == RAD_OK, name, "cand score");
         host_candidates(f, s1.data(), M, f.pos.data(), block, kb, keep.data());
         expect(score(r4d_rad_ds41_index_score, f, false, M, 0, keep.data(), M, block, s2.data(), packed) == RAD_OK, name,
@@ -679,6 +683,7 @@ int64_t packed_served(const char* name, Fix f, int block, int kb, int k, int mut
     std::vector<int32_t> bs((size_t)(M * k), 0x77777777), ms((size_t)(M * k), 0x66666666);
     one_run(nullptr, b1, b2, bk, bs);
     one_run(pk.data(), m1, m2, mk, ms);
+    r4d_ix_lds_set(ixl);   /* the dealt runs below read the packed cache */
     int64_t d1 = 0, dk = 0, dsel = 0, live = 0;
     for (int64_t i = 0; i < M * C; ++i) {
         d1 += (bits(b1[(size_t)i]) != bits(m1[(size_t)i])) + (bits(b2[(size_t)i]) != bits(m2[(size_t)i]));
@@ -691,8 +696,8 @@ int64_t packed_served(const char* name, Fix f, int block, int kb, int k, int mut
         expect(d1 == 0, name, "mxfp4 keys: one-run score bits differ from the bf16 cache's", d1, 2 * M * C);
         expect(dk == 0 && dsel == 0, name, "mxfp4 keys: one-run keep / selections differ", dk, dsel);
     }
-    std::printf("%-48s ix_lds 6 world 1: %lld rows x %lld, %lld live restricted scores; mxfp4 vs bf16 cache: %lld of %lld score "
-                "bits, %lld keep words, %lld of %lld entries differ%s\n", name, (long long)M, (long long)C, (long long)live,
+    std::printf("%-48s ix_lds %d world 1: %lld rows x %lld, %lld live restricted scores; mxfp4 vs bf16 cache: %lld of %lld score "
+                "bits, %lld keep words, %lld of %lld entries differ%s\n", name, ixl, (long long)M, (long long)C, (long long)live,
                 (long long)d1, (long long)(2 * M * C), (long long)dk, (long long)dsel, (long long)(M * k),
                 mut ? " (mutation: one scale byte)" : "");
     for (int world : { 2, 4 }) {
@@ -730,12 +735,58 @@ int64_t packed_served(const char* name, Fix f, int block, int kb, int k, int mut
             expect(ds == 0, name, "mxfp4 keys, dealt runs: score bits differ from the bf16 one-run step", ds, 2 * M * C);
             expect(dkw == 0 && de == 0, name, "mxfp4 keys, dealt runs: keep / selections differ from the bf16 one-run step", dkw, de);
         }
-        std::printf("%-48s ix_lds 6 world %d: %lld runs of %lld rows over the mxfp4 cache vs the bf16 one-run step: %lld score "
-                    "bits, %lld keep words, %lld of %lld entries differ%s\n", name, world, (long long)r0.n, (long long)r0.R,
+        std::printf("%-48s ix_lds %d world %d: %lld runs of %lld rows over the mxfp4 cache vs the bf16 one-run step: %lld score "
+                    "bits, %lld keep words, %lld of %lld entries differ%s\n", name, ixl, world, (long long)r0.n, (long long)r0.R,
                     (long long)ds, (long long)dkw, (long long)de, (long long)(M * k), mut ? " (mutation: one scale byte)" : "");
     }
     r4d_ix_lds_set(0);
     return bad;
+}
+
+/* (f) tp8 loop LC5 (a), lever MXU: ds_mx4_unpack8_fast against ds_mx4_unpack8 and against the exact value, EXHAUSTIVELY -- every
+ * one of the 16 codes at each of a word's 8 nibbles (the other 7 nibbles another code each, so a nibble's bits are seen not to
+ * leak) at every one of the 256 scale bytes. The domain that must match bit for bit: every value e2m1(c) 2^(e-127) a key can hold
+ * -- e >= 1 (entry_store's scale floor) and a finite bf16 (the keys are rounded from finite bf16 values), plus the zero key's
+ * codes 0 / 8 at e = 0; there both unpacks must give the exact value's bf16 (the f32's high half: at most two significant bits)
+ * and each other's bits. Outside it (a value past bf16's range, or a nonzero code at e = 0) the two may differ: counted, printed. */
+int64_t mxu_unpack_exhaustive() {
+    const char* nm = "MXU unpack, 16 codes x 8 nibbles x 256 scales";
+    static const float kMag[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
+    int64_t in = 0, out = 0, bad_fast = 0, bad_old = 0, out_diff = 0;
+    for (uint32_t e = 0; e < 256; ++e)
+        for (uint32_t c = 0; c < 16; ++c)
+            for (int pos = 0; pos < 8; ++pos) {
+                uint32_t w = 0;
+                for (int n = 0; n < 8; ++n) w |= (n == pos ? c : (c * 5u + 3u * (uint32_t)n + 1u) & 15u) << (4 * n);
+                uint32_t o[4], f[4];
+                r4d_emu_mx4_unpack(w, e, o, f);
+                for (int n = 0; n < 8; ++n) {
+                    const uint32_t cn = (w >> (4 * n)) & 15u, m = cn & 7u;
+                    const uint32_t ov = (o[n / 2] >> (16 * (n & 1))) & 0xffffu, fv = (f[n / 2] >> (16 * (n & 1))) & 0xffffu;
+                    const double v = std::ldexp((double)kMag[m], (int)e - 127);
+                    const bool dom = e >= 1 ? v <= 0x1.FEp127 : m == 0u;
+                    if (!dom) {
+                        ++out;
+                        out_diff += ov != fv;
+                        continue;
+                    }
+                    ++in;
+                    float vf = std::ldexp(kMag[m], (int)e - 127);   /* exact (a subnormal at 2^-127 too) */
+                    if (cn & 8u) vf = -vf;
+                    uint32_t u;
+                    std::memcpy(&u, &vf, 4);
+                    const uint32_t ref = u >> 16;
+                    bad_fast += fv != ref;
+                    bad_old += ov != ref;
+                }
+            }
+    expect(bad_fast == 0, nm, "the branch-free unpack differs from the exact value's bf16", bad_fast, in);
+    expect(bad_old == 0, nm, "ds_mx4_unpack8 differs from the exact value's bf16 (the reference unpack)", bad_old, in);
+    expect(in > 0 && out > 0, nm, "the domain split is empty on one side", in, out);
+    std::printf("%-48s %lld values in the keys' domain: fast %lld / old %lld differ from the exact bf16; outside it (past bf16's "
+                "range or a nonzero code at e 0) %lld values, %lld of them differ between the forms\n", nm, (long long)in,
+                (long long)bad_fast, (long long)bad_old, (long long)out, (long long)out_diff);
+    return bad_fast + bad_old;
 }
 
 /* (d) the deal's own rules, host arithmetic: today's switch values change nothing, the thresholds, the form guard, the
@@ -889,6 +940,27 @@ int main(int argc, char** argv) {
         const int64_t m = packed_served("mxfp4 served MUTATION (one scale byte)",
                                         make(41, 32, 1, { { 3, 4999 }, { 5, 4200 }, { 2, 3000 } }), 8, 64, 128, 1);
         expect(m > 0, "mxfp4 served mutation", "a scale byte one higher was not caught", m, 0);
+    }
+    {
+        /* (f) tp8 loop LC5 (a), lever MXU (ix_lds bit 3): the branch-free unpack exhaustively, then (e)'s served path at ix_lds 14
+         * (BEST's 6 + MXU) over the packed cache = the bf16 cache's bits -- the same shapes (D87's deal at worlds 2 / 4, keep, ratio
+         * 2, 16 heads = the HT 1 forms, a prefill-height step), a 7 (IX-LDSR2's bit beside, no keep: the LDS form takes the
+         * prefill-height run) and the mutation, which must differ under 14 too */
+        mxu_unpack_exhaustive();
+        packed_served("mxfp4 MXU, 10 decode rows, 3 sequences", make(41, 32, 1, { { 3, 4999 }, { 5, 4200 }, { 2, 3000 } }), 8, 64,
+                      128, 0, true, 14);
+        packed_served("mxfp4 MXU, 21 rows (a c8 lane)", make(42, 16, 1, { { 5, 4999 }, { 6, 4500 }, { 4, 4000 }, { 6, 3500 } }), 8,
+                      48, 96, 0, true, 14);
+        packed_served("mxfp4 MXU, 3 one-row sequences, ratio 2", make(43, 32, 2, { { 1, 4001 }, { 1, 3501 }, { 1, 2999 } }), 8, 40,
+                      64, 0, true, 14);
+        packed_served("mxfp4 MXU, 66 rows (WMMA prefill height)", make(44, 32, 1, { { 2, 3100 }, { 64, 4999 } }), 8, 64, 128, 0,
+                      false, 14);
+        packed_served("mxfp4 MXU + LDSR2, 66 rows", make(44, 32, 1, { { 2, 3100 }, { 64, 4999 } }), 8, 64, 128, 0, false, 15);
+        packed_served("mxfp4 MXU no BFR, 10 decode rows", make(41, 32, 1, { { 3, 4999 }, { 5, 4200 }, { 2, 3000 } }), 8, 64, 128,
+                      0, true, 10);
+        const int64_t m = packed_served("mxfp4 MXU MUTATION (one scale byte)",
+                                        make(41, 32, 1, { { 3, 4999 }, { 5, 4200 }, { 2, 3000 } }), 8, 64, 128, 1, true, 14);
+        expect(m > 0, "mxfp4 MXU mutation", "a scale byte one higher was not caught under ix_lds 14", m, 0);
     }
     if (longrun) {
         const Fix f = make(17, 16, 1, { { 49, 299999 } });
