@@ -6937,7 +6937,7 @@ bool ordered(const RadCtx& c, size_t a, size_t b) {
     const int la = c.issues[a].lane, lb = c.issues[b].lane;
     if (la == lb) return true;
     for (const RecJoin& j : c.joins)
-        if (j.from == la && j.to == lb && j.at > a && j.at <= b) return true;
+        if (j.from == la && j.to == lb && j.at > a && j.at <= b && a < j.upto) return true;   /* upto: a lane mark's reach */
     return false;
 }
 
@@ -13264,6 +13264,120 @@ TEST(flashnext_p2s_pairs_pieces_routed_experts_under_hc_sp_2) {
             }
             CHECK_EQ(inv_past, 0);
         }
+    unsetenv("RADIANCE_FN4_SPHC");
+    unsetenv("RADIANCE_FN4_P2X");
+    unsetenv("RADIANCE_FN4_GATHER_INV");
+}
+
+/* qfn-on-ds lever PFH (Qwen loop round 69; switch pf_hide): two waits of the hc_sp 2 order's MoE tail moved. Bit 1 (WLR): the last
+ * piece's ffn write waits on lane mark 14 (set right behind the last MoE reduce-scatter) instead of the whole second lane, which
+ * by then also holds the next block's gathers of the pieces before; bit 2 (RSE, P2S only): the last pair's first reduce-scatter
+ * goes out right after its piece's finish, beside the second piece's finish. At 4,096 rows (two pieces) and 8,192 rows (four)
+ * of one sequence, under P2S (moe_pair 1, the AgentX / hero form) and the plain hc_sp 2 order (moe_pair 0), at pf_hide 0..3:
+ * every operand fits (CHECK_PASSES), no step fails, NO RACE between the lanes (the fake models the runtime's lane marks: a wait
+ * on a mark orders only what the lane issued before it), and each lane issues today's ops in today's order (the same ops, the
+ * same operands): only the joins differ. Expected moves: WLR = one whole-lane wait a layer replaced by a mark wait (every layer
+ * in both orders); RSE = under P2S the last pair's first reduce-scatter issued before the second piece's MoE gather (every
+ * layer), nothing under moe_pair 0. Control: pf_hide 0 twice gives the same lists and joins. */
+TEST(flashnext_pfh_moves_the_moe_tails_waits_and_keeps_every_lanes_ops_and_no_race) {
+    setenv("RADIANCE_FN4_SPHC", "1", 1);
+    setenv("RADIANCE_FN4_P2X", "1", 1);
+    setenv("RADIANCE_FN4_GATHER_INV", "1", 1);
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    struct Rec { std::vector<std::string> lane[2]; std::vector<RecJoin> joins; int marks = 0, whole10 = 0, rse = 0, layers = 0; };
+    auto sig = [](const RadBuilder& b, const RecIssue& i) {
+        const RecOp* o = b.op_of(i.op);
+        std::string t = (o ? o->op : "<null>") + " n" + std::to_string(i.n);
+        for (const RadOperand& d : i.opd)
+            t += " " + std::to_string((int)d.kind) + ":" + std::to_string(d.handle) + "@" + std::to_string(d.offset) + "x" +
+                 std::to_string(d.rows);
+        return t;
+    };
+    for (int64_t T : { (int64_t)4096, (int64_t)8192 })
+        for (int pair : { 1, 0 })
+            for (int rank = 0; rank < 4; rank += 3) {
+                Rec ref;
+                for (int pfh : { 0, 0, 1, 2, 3 }) {
+                    RadBuilder b;
+                    b.encs = { { "draft_head", u2_head() } };
+                    RadBuildCtx ctx = q4_ctx(rank, 4);
+                    ctx.max_tok = T;
+                    ctx.max_mixed_tok = 2048;
+                    REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, &meta, &ctx); }), RAD_OK);
+                    qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+                    REQUIRE(m.pipe_on);
+                    REQUIRE(m.sp_on);
+                    qwen4exp_fp8::fn4_sp_flag().store(2);
+                    qwen4exp_fp8::fn4_pair_flag().store(pair);
+                    qwen4exp_fp8::fn4_pfh_flag().store(pfh);
+                    const auto pf = kit(b, {}, { T }, T);
+                    const auto v = run_passes(b, qwen4exp_fp8::step, { pf.get() }, rank, 4);
+                    qwen4exp_fp8::fn4_pfh_flag().store(0);
+                    qwen4exp_fp8::fn4_pair_flag().store(0);
+                    qwen4exp_fp8::fn4_sp_flag().store(0);
+                    CHECK_PASSES(b, v);
+                    const RadCtx& c = *v[0];
+                    CHECK(c.step_fail.empty());
+                    CHECK_EQ(races(b, c), 0);
+                    Rec r;
+                    r.joins = c.joins;
+                    const int64_t K = T / 2048, E = m.g.n_embd;
+                    int64_t last_rs_km2 = -1;   /* this layer's reduce-scatter of piece K - 2's rows */
+                    for (size_t x = 0; x < c.issues.size(); ++x) {
+                        const RecIssue& i = c.issues[x];
+                        r.lane[i.lane & 1].push_back(sig(b, i));
+                        const RecOp* o = b.op_of(i.op);
+                        if (!o) continue;
+                        if (o->op == "reduce_scatter_rows" && !i.opd.empty() && i.opd[0].offset == (K - 2) * 2048 * E)
+                            last_rs_km2 = (int64_t)x;
+                        /* piece K - 1's MoE gather: RSE puts piece K - 2's reduce-scatter before it */
+                        if (o->op.rfind("moe_gather", 0) == 0 && i.n == 2048 && i.opd.size() > 5 &&
+                            i.opd[5].offset == (K - 1) * 2048 * E) {
+                            ++r.layers;
+                            r.rse += last_rs_km2 >= 0;
+                            last_rs_km2 = -1;
+                        } else if (o->op.rfind("moe_gather", 0) == 0) {
+                            last_rs_km2 = -1;
+                        }
+                    }
+                    for (const RecJoin& j : c.joins) {
+                        r.marks += j.upto != SIZE_MAX;
+                        r.whole10 += j.from == 1 && j.to == 0 && j.upto == SIZE_MAX;
+                    }
+                    rad_dev_free(m.pipe_cu_h, RAD_MEM_HOST_PINNED);
+                    m.pipe_cu_h = nullptr;
+                    m.pipe_cu_tried = false;
+                    if (ref.layers == 0) { ref = r; continue; }   /* the first pf_hide 0 */
+                    CHECK_EQ(r.layers, ref.layers);
+                    CHECK(r.lane[0] == ref.lane[0]);   /* each lane: today's ops in today's order */
+                    CHECK(r.lane[1] == ref.lane[1]);
+                    const bool wlr = (pfh & 1) != 0, rse = (pfh & 2) && pair == 1;
+                    if (pfh == 0) {   /* control: the same joins */
+                        CHECK_EQ(r.joins.size(), ref.joins.size());
+                        CHECK_EQ(r.marks, ref.marks);
+                        CHECK_EQ(r.rse, ref.rse);
+                        continue;
+                    }
+                    CHECK_EQ(r.rse, rse ? r.layers : ref.rse);
+                    if (pair == 1) CHECK_EQ(ref.rse, 0);   /* (moe_pair 0 issues piece K - 2's before piece K - 1's pass today) */
+                    /* WLR: a mark wait in every layer whose writes issue the next block's reads (not the last layer's, nor the
+                     * one before the PLE's) */
+                    if (wlr) {   /* two mark waits a WLR layer (14: the last reduce-scatter; 13: the gathers but the last) */
+                        const int w = r.marks - ref.marks;
+                        CHECK_EQ(w % 2, 0);
+                        CHECK(w >= 2 * (r.layers - 2));
+                        CHECK(w <= 2 * r.layers);
+                        CHECK_EQ(ref.whole10 - r.whole10, w / 2);   /* each in place of one whole-lane wait */
+                    } else {
+                        CHECK_EQ(r.marks, ref.marks);
+                    }
+                    fprintf(stderr, "    pfh: T %lld moe_pair %d rank %d pf_hide %d: %d layers, mark waits %d (today %d), whole "
+                                    "1->0 joins %d (today %d), RSE layers %d\n",
+                            (long long)T, pair, rank, pfh, r.layers, r.marks, ref.marks, r.whole10, ref.whole10, r.rse);
+                }
+                CHECK(ref.layers > 0);
+            }
     unsetenv("RADIANCE_FN4_SPHC");
     unsetenv("RADIANCE_FN4_P2X");
     unsetenv("RADIANCE_FN4_GATHER_INV");

@@ -1045,6 +1045,14 @@
  *                   an admission lookup + SRB probe up to ~23 ms, with the cards idle under BI5. The same entries, blocks,
  *                   born / pinned / n_children values, LRU order and stats as 0 (mem_test pcw_*); host time only. Read at every
  *                   insert / lookup. 0 today, 1 on                                                                RADIANCE_PC_WALK
+ *   pf_hide         the Qwen plugin qwen4exp_fp8 (Qwen loop round 69, lever PFH): two waits of the pipelined prefill's hc_sp 2
+ *                   MoE tail moved. Bit 1 (WLR): the last piece's ffn write waits for the last MoE reduce-scatter alone (lane
+ *                   mark 14), not for the whole second lane, which also holds the next block's gather of the piece before;
+ *                   bit 2 (RSE, under P2S): the last pair's first reduce-scatter goes out right after its piece's finish,
+ *                   beside the second piece's finish. Why (agx48's stamps, the AgentX form's played 4,096-row pieces): 16.2 ms
+ *                   and 17.3 ms of the 85.7 ms of collectives exposed a ~480-ms pass sit at these two waits. Issue order and
+ *                   lane-0 waits only: the same ops over the same operands (arch_test flashnext_pfh_*: each lane's list =
+ *                   today's, no race). 0 today, 1 / 2 / 3 the bits                                        RADIANCE_FN4_PF_HIDE
  *
  * Start-time only (not switches): RADIANCE_FN4_HC_SS=1 (qwen4exp declares the hc_write -> hc_read scale buffer),
  * RADIANCE_FN4_CHAIN=1 (qwen4exp's probe says chained launches pay, so the core turns them on at bring-up).
@@ -1111,6 +1119,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kAqlWaitk,      /* Qwen loop round 64: core/device, lever WAITK in process (the wait kernel ahead of a pending barrier-AND) */
               kMoeSdf,        /* Qwen loop round 64: the Qwen plugins, lever SDF (the shared down ahead of the routed down) */
               kPcWalk,        /* Qwen loop round 65: core/mem, lever PCW (the prefix cache finds a chain entry once a call) */
+              kPfHide,        /* Qwen loop round 69: the Qwen plugin (qwen4exp_fp8), lever PFH (the hc_sp 2 MoE tail's two waits moved) */
               kSwitches };
 static constexpr int kQwenFirst = kNoRoute;
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it

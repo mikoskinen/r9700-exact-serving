@@ -2850,6 +2850,26 @@ static std::atomic<int>& fn4_pair_flag() {
     }()};
     return f;
 }
+/* qfn-on-ds lever PFH (Qwen loop round 69; switch "pf_hide", start value RADIANCE_FN4_PF_HIDE; 0 = today): two waits of the
+ * hc_sp 2 order's MoE tail moved, so the collectives they held run beside lane-0 work. Why (agx48's stamps, the AgentX form's
+ * played 4,096-row prefill passes = two 2,048-row pieces, P2S pairs; work/r69/agexp.py): of 85.7 ms of collectives exposed a
+ * pass (the compute queue idle under them), 16.2 ms are the next block's gather of piece K - 2 that piece K - 1's ffn write waits
+ * for (the writes' whole-lane wait at the last piece: it needs only its own MoE reduce-scatter), 17.3 ms the last pair's first
+ * MoE reduce-scatter, issued only after BOTH pieces' finish (the second finish could run beside it).
+ *   bit 1 (WLR): the last MoE reduce-scatter is marked (lane mark 14) and the writes wait for it alone at the last piece, so
+ *                that piece's ffn write and next read run beside the gather of the piece before it.
+ *   bit 2 (RSE): under P2S, the LAST pair's first reduce-scatter goes out right after its piece's finish (the whole-lane wait
+ *                the step issues before it, then mark 15 as today), beside the second piece's finish.
+ * Issue order and lane-0 waits only: the same ops over the same operands; every reordered pair touches disjoint rows (the
+ * race check of arch_test flashnext_pfh_...). */
+static std::atomic<int>& fn4_pfh_flag() {
+    static std::atomic<int> f{[] {
+        const char* v = std::getenv("RADIANCE_FN4_PF_HIDE");
+        const int n = v && *v ? std::atoi(v) : 0;
+        return n >= 0 && n <= 3 ? n : 0;
+    }()};
+    return f;
+}
 /* fn4 SP-hc SPEED PROBE (10.11.2026, measurement only -- WRONG OUTPUT): the sequence-parallel gated residual's compute
  * without its collectives' new form. With the flag on, every hc write / read between two blocks of a pipelined prefill
  * step runs on this rank's quarter of the piece's rows only (rows [r0 + rank q, r0 + (rank + 1) q), q = ceil(rn /
@@ -2915,6 +2935,8 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     auto rn = [&](int64_t p) { return T - p * R < R ? T - p * R : R; };
     /* fn4 P2x: the two pieces' routed experts in one pass (moe_pair 1 / 2), where the MoE was declared for it */
     const int pmode = fn4_pair_flag().load(std::memory_order_relaxed);
+    /* qfn-on-ds lever PFH (Qwen loop round 69, switch pf_hide): bit 1 WLR, bit 2 RSE (see fn4_pfh_flag) */
+    const int pfh = fn4_pfh_flag().load(std::memory_order_relaxed);
     /* qfn-on-ds P2S: under hc_sp 2 the pairs ride the SP order (pair_sp, the branch below); the K = 2 form above keeps the
      * stock order (SP off) and takes only modes 1 / 2 when hc_sp is not 2 */
     /* qfn-on-ds lever PSP (sp_route bit 512, below): also an odd piece count -- pairs (0, 1), (2, 3), .. and the last piece
@@ -3185,6 +3207,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         int64_t sp_pend = -1;   /* fn4 SP-hc: a piece whose MoE reduce-scatter is still to be issued */
         int64_t pp_lo = 0, pp_n = 0;   /* qfn-on-ds P2S: the last pass's pieces [pp_lo, pp_lo + pp_n) still to be reduce-scattered */
         bool pp_mark = false;          /* P2S: the writes wait for piece K - 2's reduce-scatter by mark 15 */
+        bool wlr_mark = false;         /* lever PFH bit 1 (WLR): the last piece's write waits for the last reduce-scatter by mark 14 */
         bool behind = pc.handed == 0;     /* lane 1 already behind the whole mixer */
         const bool pair_now = pair_on && l.mlp.pair_ok(T, R);
         if (pair_on && li == l0 && g.rank == 0 && m.pair_noted != (pair_now ? pmode : -1)) {
@@ -3265,6 +3288,20 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                     const int64_t P0 = r0(p - 1), PN = rn(p - 1) + rn(p);
                     l.mlp.pair_routed_at(c, T, P0, PN, R, pmode == 2);
                     l.mlp.pair_finish(c, T, P0, rn(p - 1), pmode != 2, P0, PN);
+                    if ((pfh & 2) && p == K - 1) {
+                        /* lever PFH bit 2 (RSE): the last pair's reduce-scatters as the block after the loop issues them (the
+                         * whole-lane wait, piece p - 1's, mark 15, piece p's), but piece p - 1's right after its finish, so it runs
+                         * beside piece p's finish; nothing is left for the block after the loop */
+                        wait1();
+                        on1(true, [&] { rs_p(p - 1); });
+                        mark1(15);
+                        pp_mark = true;
+                        l.mlp.pair_finish(c, T, r0(p), rn(p), pmode != 2, P0, PN);
+                        on1(true, [&] { rs_p(p); });
+                        if (pfh & 1) { mark1(14); wlr_mark = true; }
+                        pp_n = 0;
+                        continue;
+                    }
                     l.mlp.pair_finish(c, T, r0(p), rn(p), pmode != 2, P0, PN);
                 } else {
                     if (second) l.mlp.pass(c, T, r0(p - 1), rn(p - 1), false);
@@ -3402,7 +3439,13 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
             wait1();
             on1(true, [&] { l.mlp.issue_ar(c, r0(p), rn(p)); });
         }
-        if (sp_pend >= 0) { wait1(); const int64_t q = sp_pend; on1(true, [&] { rs_p(q); }); sp_pend = -1; }
+        if (sp_pend >= 0) {
+            wait1();
+            const int64_t q = sp_pend;
+            on1(true, [&] { rs_p(q); });
+            sp_pend = -1;
+            if ((pfh & 1) && spo && q == K - 1) { mark1(14); wlr_mark = true; }   /* lever PFH bit 1 (WLR; the hc_sp 2 order) */
+        }
         if (pp_n > 0) {   /* P2S: the last pass's reduce-scatters; with two, mark the first for the writes below */
             wait1();
             const int64_t q = pp_lo;
@@ -3412,6 +3455,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                 pp_mark = true;
                 on1(true, [&] { rs_p(q + 1); });
             }
+            if ((pfh & 1) && spo && q + pp_n == K) { mark1(14); wlr_mark = true; }   /* lever PFH bit 1 (WLR; the hc_sp 2 order) */
             pp_n = 0;
         }
         l.mlp.route_report(c);
@@ -3424,9 +3468,19 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         const bool cut = pp.on && m.pp_rank == 0 && lnx == m.pp_t;
         /* Qwen tp8 S6: the follower's segment ends at boundary s1 after this layer's writes (each rank its rows): the save */
         const bool seg_end = fol && pp.seg_out && lnx == pp.s1;
+        /* lever PFH bit 1 (WLR): only where these writes issue the next block's reads and gathers (lane 1 then holds, past the
+         * mark, only the gathers of the pieces before; a cut, a segment end and the PLE's layer join every write as today) */
+        const bool wlr_now = wlr_mark && nx && !ple_next && !cut && !seg_end;
         for (int64_t p = 0; p < K; ++p) {
             if (pp_mark && p == K - 2) { waitm(15); pp_mark = false; }   /* P2S: piece K - 2's reduce-scatter */
-            if (p == K - 1) wait1();
+            if (p == K - 1) {
+                if (wlr_now) {
+                    mark1(13);    /* WLR: lane 1 up to the gathers issued so far, for the codes below */
+                    waitm(14);    /* the last piece's reduce-scatter only, not those gathers */
+                } else {
+                    wait1();
+                }
+            }
             const bool ss_ffn = hw(l.hc_ffn, p);
             /* The projection of this piece, before the next layer reads it. */
             const bool projected = l.proj.step(c, batch, r0(p), rn(p));
@@ -3472,7 +3526,9 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         }
         /* fn4 SP-hc: the gathered inputs' codes on every row, before the next block reads them */
         if (spN && nx && spo && !ple_next) {
-            /* hc_sp 2: the writes' last-piece wait already joined every gather but the last piece's: their codes beside it */
+            /* hc_sp 2: the writes' last-piece wait already joined every gather but the last piece's: their codes beside it
+             * (lever PFH bit 1, WLR: that wait took the last reduce-scatter only; mark 13 = every gather but the last) */
+            if (wlr_now) waitm(13);
             for (int64_t p = 0; p + 1 < K; ++p)
                 if (sp_pm(p, spN)) nx->hc_mix.codes(c, r0(p), rn(p));
             wait1();
@@ -4289,6 +4345,11 @@ extern "C" int rad_fn4_switch(const char* name, int value) {
     if (name && std::strcmp(name, "moe_sdf") == 0) {   /* lever SDF (Qwen loop round 64): the shared down ahead of the routed down */
         if (value < 0 || value > 1) return -1;
         qwen4exp_fp8::fn4_sdf_word().store(value ? rad::arch::kMoeSdfBit : 0, std::memory_order_relaxed);
+        return 1;
+    }
+    if (name && std::strcmp(name, "pf_hide") == 0) {   /* lever PFH (Qwen loop round 69): the MoE tail's two waits moved */
+        if (value < 0 || value > 3) return -1;
+        qwen4exp_fp8::fn4_pfh_flag().store(value, std::memory_order_relaxed);
         return 1;
     }
     if (name && std::strcmp(name, "gnq8") == 0) {   /* qfn-on-ds lever GNQ8: the GDN prefill gated norm writes the codes (RADIANCE_FN4_GNQ8 declares) */

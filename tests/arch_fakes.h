@@ -80,8 +80,10 @@ struct RecIssue {
     int64_t                 n = 0;
     int                     lane = 0;   /* the lane it was issued on (rad_lane) */
 };
-/* A rad_lane_join: `to` behind everything `from` issued before issue number `at`. */
-struct RecJoin  { size_t at = 0; int from = 0, to = 0; };
+/* A rad_lane_join: `to` behind everything `from` issued before issue number `at` -- and, for a wait on a lane mark (the
+ * runtime's fn4 PF marks, rad_lane_join(c, 1, 0x100 + k) / (0x200 + k, 0)), only what `from` issued before the mark: issues
+ * numbered below `upto` (Qwen loop round 69; every other join has upto = SIZE_MAX). */
+struct RecJoin  { size_t at = 0; int from = 0, to = 0; size_t upto = SIZE_MAX; };
 
 }  /* namespace rad_fake */
 using namespace rad_fake;
@@ -171,6 +173,11 @@ struct RadCtx {
     std::string           step_fail;
     int                   lane = 0;     /* where the next issue goes */
     std::vector<RecJoin>  joins;
+    /* Lane marks as the runtime keeps them (Ctx::lane_join, fn4 PF marks): mark k recorded on lane mark_lane[k] at issue
+     * number mark_at[k]; a wait on it orders only what that lane issued before (one wait a recording). */
+    bool                  mark_on[16] = {};
+    int                   mark_lane[16] = {};
+    size_t                mark_at[16] = {};
     /* Device copies into a buffer (rad_memcpy_async to a rad_buf_ptr address): the buffer and the
      * issue number the copy came before. The step lint counts each as a write there. */
     std::vector<std::pair<size_t, rad_buf>> copies;
@@ -499,6 +506,26 @@ extern "C" int rad_lane(RadCtx* c, int lane) {
     return RAD_OK;
 }
 extern "C" int rad_lane_join(RadCtx* c, int from, int to) {
+    /* Qwen loop round 69: the runtime's lane marks (core/runtime/ctx.cpp Ctx::lane_join), so the race check sees what a wait
+     * on a mark orders; a recording adds no join, a wait one join whose `upto` is the mark's issue number. */
+    if (to >= 0x100 && to < 0x110) {
+        if (from < 0 || from > 1) return RAD_E_INVAL;
+        const int k = to - 0x100;
+        c->mark_on[k] = true;
+        c->mark_lane[k] = from;
+        c->mark_at[k] = c->issues.size();
+        return RAD_OK;
+    }
+    if (from >= 0x200 && from < 0x210) {
+        if (to < 0 || to > 1) return RAD_E_INVAL;
+        const int k = from - 0x200;
+        if (!c->mark_on[k] || c->mark_lane[k] == to) return rad_lane_join(c, to ^ 1, to);
+        c->mark_on[k] = false;
+        RecJoin j{ c->issues.size(), to ^ 1, to };
+        j.upto = c->mark_at[k];
+        c->joins.push_back(j);
+        return RAD_OK;
+    }
     if (from < 0 || from > 1 || to < 0 || to > 1) return RAD_E_INVAL;
     c->joins.push_back({ c->issues.size(), from, to });
     return RAD_OK;
