@@ -48,7 +48,9 @@ static void worker(Job* t) {
     for (int64_t T : t->trows) most = std::max(most, T);
     std::vector<RadParam> ps = { PI("world_size", 4), PI("numel", most * kW), PS("dtype", "bf16"), PI("exact", 1) };
     void* buf = nullptr;
-    if (st_set_device(t->dev) != hipSuccess) t->rc_init = RAD_E_DEVICE;
+    hipStream_t st = nullptr;   /* round 174: a non-blocking stream a rank (R4D_SELFTEST_ONE_CARD: the four ranks share a card) */
+    if (st_set_device(t->dev) != hipSuccess || hipStreamCreateWithFlags(&st, hipStreamNonBlocking) != hipSuccess)
+        t->rc_init = RAD_E_DEVICE;
     else t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, 4, &t->inst);
     if (t->rc_init == RAD_OK && hipMalloc(&buf, (size_t)most * kW * 2) != hipSuccess) t->rc_launch = RAD_E_NOMEM;
     std::vector<RadParam> lp = ps;
@@ -60,7 +62,7 @@ static void worker(Job* t) {
         a.t = ts; a.n_t = 1;
         a.p = lp.data(); a.n_p = (int)lp.size();
         a.instance = t->inst; a.rank = t->rank; a.world_size = 4;
-        return t->row->launch(&a, nullptr);
+        return t->row->launch(&a, (RadStream)st);
     };
     std::vector<uint16_t> h((size_t)most * kW), ref((size_t)most * kW);
     for (size_t k = 0; t->rc_init == RAD_OK && t->rc_launch == RAD_OK && k < t->rows.size(); ++k) {
@@ -69,7 +71,7 @@ static void worker(Job* t) {
         st_memcpy(buf, h.data(), (size_t)n * 2, hipMemcpyHostToDevice);
         const int rc = launch(T);
         if (rc != RAD_OK && rc != RAD_LINK_ENDED) { t->rc_launch = rc; break; }
-        st_stream_sync(nullptr);
+        st_stream_sync(st);
         st_memcpy(h.data(), buf, (size_t)n * 2, hipMemcpyDeviceToHost);
         int64_t bad = 0;
         uint64_t fnv = 1469598103934665603ull;
@@ -96,16 +98,17 @@ static void worker(Job* t) {
         for (int64_t i = 0; i < n; ++i) h[(size_t)i] = h_to_bf16(act(t->rank, i / kW, i % kW));
         st_memcpy(buf, h.data(), (size_t)n * 2, hipMemcpyHostToDevice);
         for (int w = 0; w < 5 && (t->rc_launch == RAD_OK || t->rc_launch == RAD_LINK_ENDED); ++w) t->rc_launch = launch(T);
-        st_stream_sync(nullptr);
+        st_stream_sync(st);
         const auto t0 = std::chrono::steady_clock::now();
         for (int it = 0; it < t->iters && (t->rc_launch == RAD_OK || t->rc_launch == RAD_LINK_ENDED); ++it) t->rc_launch = launch(T);
-        st_stream_sync(nullptr);
+        st_stream_sync(st);
         const auto t1 = std::chrono::steady_clock::now();
         if (t->rc_launch == RAD_LINK_ENDED) t->rc_launch = RAD_OK;
         t->us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count() / t->iters);
     }
     if (t->rc_launch == RAD_LINK_ENDED) t->rc_launch = RAD_OK;
     if (buf) st_free(buf);
+    if (st) hipStreamDestroy(st);
 }
 
 static bool run(const RadKernelInfo* row, const std::vector<int>& devs, int wire, int nb, int nt, const std::vector<int64_t>& rows,
@@ -130,21 +133,27 @@ static bool run(const RadKernelInfo* row, const std::vector<int>& devs, int wire
     return up;
 }
 
+static void aro_gather_case(const Plugin& pl, const std::vector<int>& d4);   /* lever ARO (round 174), below */
 static void arf_case(const Plugin& pl, const std::vector<int>& devs) {
     const char* name = "ar_fp8";
     const RadKernelInfo* row = find(pl, "ar_twoshot_4rank_exact");
     if (!row) { ok(name, false, "row ar_twoshot_4rank_exact absent"); return; }
-    if ((int)devs.size() < 4) { skip(name, "needs 4 gfx1201 cards"); return; }
-    if (!ar_peer_path_ok(devs, 4)) { skip(name, "no peer path between the cards (device.p2p)"); return; }
+    std::vector<int> d4;
+    if ((int)devs.size() >= 4 && ar_peer_path_ok(devs, 4)) d4.assign(devs.begin(), devs.begin() + 4);
+    else if (st_one_card() && !devs.empty()) {   /* round 174 */
+        std::printf("  ar_fp8: four ranks on device %d (R4D_SELFTEST_ONE_CARD): the bits are checked as on four cards; the times are "
+                    "not a board's (no link: the ranks' pushes are VRAM stores)\n", devs[0]);
+        d4.assign(4, devs[0]);
+    } else { skip(name, "needs 4 peer-connected gfx1201 cards, or R4D_SELFTEST_ONE_CARD=1"); return; }
     long (*calls)() = (long (*)())dlsym(pl.h, "rad_arf_calls");
     if (!calls) { ok("ar_fp8 hooks", false, "rad_arf_calls absent"); return; }
     const std::vector<int64_t> rows = { 1, 2, 8, 16, 24, 32, 40, 48, 64 };
     std::vector<Job> x, f;
     std::string wx, wf;
     const long c0 = calls();
-    const bool rx = run(row, devs, 0, 2, 1024, rows, {}, &x, &wx);
+    const bool rx = run(row, d4, 0, 2, 1024, rows, {}, &x, &wx);
     const long c1 = calls();
-    const bool rf = rx && run(row, devs, 1, 16, 256, rows, {}, &f, &wf);
+    const bool rf = rx && run(row, d4, 1, 16, 256, rows, {}, &f, &wf);
     const long c2 = calls();
     ok("ar_fp8: init (peer rendezvous) and launches, wire 0 then wire 1 (16 x 256)", rx && rf, rx ? wf : wx);
     if (!rx || !rf) return;
@@ -169,7 +178,7 @@ static void arf_case(const Plugin& pl, const std::vector<int>& devs) {
         std::vector<Job> f1;
         std::string w1;
         const long d0 = calls();
-        const bool ro = run(r1, devs, 1, 16, 256, rows, {}, &f1, &w1);
+        const bool ro = run(r1, d4, 1, 16, 256, rows, {}, &f1, &w1);
         const long d1 = calls();
         ok("ar_fp8: the one-shot row (ar_oneshot_4rank_exact) at wire 1: init and launches", ro, w1);
         if (ro) {
@@ -192,6 +201,60 @@ static void arf_case(const Plugin& pl, const std::vector<int>& devs) {
     } else {
         ok(name, false, "row ar_oneshot_4rank_exact absent");
     }
+    /* lever ARO (round 174): the fp8 wire's one-shot form under the in-process bound (r4d_arf_os_set = libr4d fn4 drafter_bf
+     * + 1000 x rows) = the host fold and the two-shot's bytes on every rank, at every size its slot takes */
+    {
+        void (*os_set)(int) = (void (*)(int))dlsym(pl.h, "r4d_arf_os_set");
+        int (*os_get)() = (int (*)())dlsym(pl.h, "r4d_arf_os_get");
+        long (*os_calls)() = (long (*)())dlsym(pl.h, "rad_arf_os_calls");
+        if (!os_set || !os_get || !os_calls) ok("ar_fp8 one-shot (lever ARO) hooks", false, "r4d_arf_os_set / _get / rad_arf_os_calls absent");
+        else {
+            const int keep = os_get();
+            os_set(64);
+            std::vector<Job> o;
+            std::string wo;
+            const long e0 = os_calls();
+            const bool ro = run(row, d4, 1, 8, 256, rows, {}, &o, &wo);
+            const long e1 = os_calls();
+            ok("ar_fp8 one-shot (lever ARO, bound 64 rows, 8 x 256): init and launches", ro, wo);
+            if (ro) {
+                int64_t taken = 0;
+                for (size_t k = 0; k < rows.size(); ++k) {
+                    int64_t bf = 0;
+                    int hf = 0, same = 0;
+                    for (int r = 0; r < 4; ++r) {
+                        bf += o[(size_t)r].bad[k];
+                        hf += o[(size_t)r].hash[k] != o[0].hash[k];
+                        same += o[(size_t)r].hash[k] == f[(size_t)r].hash[k];
+                    }
+                    ok(fmt("ar_fp8 one-shot (ARO) T %lld x 5120: == the fp8 wire's host fold on every rank, = the two-shot's bytes",
+                           (long long)rows[k]).c_str(), bf == 0 && hf == 0 && same == 4,
+                       fmt("%lld wrong, rank hashes differing %d, ranks equal to the two-shot %d of 4", (long long)bf, hf, same));
+                    taken += rows[k] <= 64;
+                }
+                std::printf("  info  ar_fp8 one-shot (ARO): %ld of %lld launches took the one-shot (the rest: the slot holds no "
+                            "whole coded message)\n", e1 - e0, (long long)(4 * taken));
+                ok("ar_fp8 one-shot (ARO) counter: the one-shot taken (> 0)", e1 - e0 > 0, fmt("%ld", e1 - e0));
+            }
+            /* times, both forms at the served grid (8 x 256), back to back in place; one card = no link (INFO only) */
+            const std::vector<int64_t> to = { 1, 2, 5, 8, 10, 16, 20, 24 };
+            for (int os : { 0, 64 }) {
+                os_set(os);
+                std::vector<Job> j;
+                std::string w;
+                if (!run(row, d4, 1, 8, 256, {}, to, &j, &w)) { std::printf("  info  ar_fp8 ARO timing not run: %s\n", w.c_str()); continue; }
+                std::printf("  info  ar_fp8 time 8 x 256, %s, %d launches, the slowest rank's mean:", os ? "ONE-SHOT (ARO)" : "two-shot",
+                            j[0].iters);
+                for (size_t k = 0; k < to.size(); ++k) {
+                    double u = 0.0;
+                    for (int r = 0; r < 4; ++r) if (j[(size_t)r].us.size() > k) u = std::max(u, j[(size_t)r].us[k]);
+                    std::printf("  T %lld %.1f us", (long long)to[k], u);
+                }
+                std::printf("\n");
+            }
+            os_set(keep);
+        }
+    }
     {
         double se = 0, sx = 0, mx = 0;
         const std::vector<uint16_t>&a = x[0].last, &b = f[0].last;
@@ -207,7 +270,7 @@ static void arf_case(const Plugin& pl, const std::vector<int>& devs) {
     for (const G& g : gs) {
         std::vector<Job> j;
         std::string w;
-        if (!run(row, devs, g.wire, g.nb, g.nt, {}, tr, &j, &w)) { std::printf("  info  ar_fp8 timing wire %d not run: %s\n", g.wire, w.c_str()); continue; }
+        if (!run(row, d4, g.wire, g.nb, g.nt, {}, tr, &j, &w)) { std::printf("  info  ar_fp8 timing wire %d not run: %s\n", g.wire, w.c_str()); continue; }
         std::printf("  info  ar_fp8 time, back to back in place, %d launches, the slowest rank's mean: %s", j[0].iters,
                     g.wire ? fmt("fp8 %d x %d", g.nb, g.nt).c_str() : "exact (served decode grid)");
         for (size_t k = 0; k < tr.size(); ++k) {
@@ -217,6 +280,218 @@ static void arf_case(const Plugin& pl, const std::vector<int>& devs) {
         }
         std::printf("\n");
     }
+    aro_gather_case(pl, d4);   /* lever ARO (round 174) */
+}
+
+
+/* lever ARO (round 174): the gather row at wire 1 through its own init and entry, one-shot vs two-shot, one card or four */
+struct GJob {
+    const RadKernelInfo* row = nullptr;
+    int rank = 0, dev = 0;
+    int64_t M = 0, n = kW, k = 3;
+    std::vector<uint16_t> ye, sh, sg;
+    std::vector<float> ewf;
+    std::vector<int32_t> sorted;
+    int reps = 0, rc_init = RAD_E_STATE, rc_launch = RAD_OK;
+    void* inst = nullptr;
+    std::vector<uint16_t> y_out;
+    double us = 0.0;
+};
+static void gjob_worker(GJob* t) {
+    hipStream_t st = nullptr;
+    if (st_set_device(t->dev) != hipSuccess || hipStreamCreateWithFlags(&st, hipStreamNonBlocking) != hipSuccess) {
+        t->rc_init = RAD_E_DEVICE; return;
+    }
+    const int64_t Tn = t->M * t->k;
+    std::vector<RadParam> ps = { PI("world_size", 4), PI("M", t->M), PI("n", t->n), PI("top_k", t->k), PS("dtype", "bf16"),
+                                 PS("act", "none"), PI("wire", 1), PI("wire_nb", 8), PI("wire_nt", 256) };
+    t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, 4, &t->inst);
+    if (t->rc_init != RAD_OK) { hipStreamDestroy(st); return; }
+    void *ye = nullptr, *ew = nullptr, *so = nullptr, *sh = nullptr, *sg = nullptr, *y = nullptr;
+    const size_t yb = (size_t)(t->M * t->n * 2);
+    const bool mem = hipMalloc(&y, yb) == hipSuccess && hipMalloc(&ye, (size_t)(Tn * t->n * 2)) == hipSuccess &&
+                     hipMalloc(&ew, (size_t)(Tn * 4)) == hipSuccess && hipMalloc(&so, (size_t)(Tn * 4)) == hipSuccess &&
+                     hipMalloc(&sh, yb) == hipSuccess && hipMalloc(&sg, (size_t)(t->M * 2)) == hipSuccess;
+    if (!mem) t->rc_launch = RAD_E_NOMEM;
+    else {
+        st_memcpy(ye, t->ye.data(), (size_t)(Tn * t->n * 2), hipMemcpyHostToDevice);
+        st_memcpy(ew, t->ewf.data(), (size_t)(Tn * 4), hipMemcpyHostToDevice);
+        st_memcpy(so, t->sorted.data(), (size_t)(Tn * 4), hipMemcpyHostToDevice);
+        st_memcpy(sh, t->sh.data(), yb, hipMemcpyHostToDevice);
+        st_memcpy(sg, t->sg.data(), (size_t)(t->M * 2), hipMemcpyHostToDevice);
+        std::vector<RadTensor> ts = { T(ye, RAD_BF16, { Tn, t->n }), T(ew, RAD_F32, { t->M, t->k }), T(so, RAD_I32, { Tn }),
+                                      T(sh, RAD_BF16, { t->M, t->n }), T(sg, RAD_BF16, { t->M, 1 }), T(y, RAD_BF16, { t->M, t->n }) };
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size(); a.p = ps.data(); a.n_p = (int)ps.size();
+        a.instance = t->inst; a.rank = t->rank; a.world_size = 4;
+        for (int li = 0; li < 2 && t->rc_launch == RAD_OK; ++li) {   /* two launches: both scratch parities */
+            hip_ck(hipMemsetAsync(y, 0x7f, yb, st), "hipMemsetAsync", __LINE__);   /* on the rank's stream: a null-stream memset races it */
+            const int rc = t->row->launch(&a, (RadStream)st);
+            st_stream_sync(st);
+            if (rc != RAD_OK && rc != RAD_LINK_ENDED) { t->rc_launch = rc; break; }
+            std::vector<uint16_t> o((size_t)(t->M * t->n));
+            st_memcpy(o.data(), y, yb, hipMemcpyDeviceToHost);
+            if (li == 0) t->y_out = o;
+            else if (o != t->y_out) t->rc_launch = RAD_E_STATE;   /* the two parities' launches must agree */
+        }
+        if (t->reps > 0 && t->rc_launch == RAD_OK) {
+            for (int w = 0; w < 5; ++w) t->row->launch(&a, (RadStream)st);
+            st_stream_sync(st);
+            const auto c0 = std::chrono::steady_clock::now();
+            for (int w = 0; w < t->reps; ++w) t->row->launch(&a, (RadStream)st);
+            st_stream_sync(st);
+            t->us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - c0).count() / t->reps;
+        }
+    }
+    for (void* q : { y, ye, ew, so, sh, sg }) if (q) st_free(q);
+    hipStreamDestroy(st);
+}
+/* one shape: four ranks' operands (fal2 round 143's generator), the launches, the host oracle; bad = words != oracle summed */
+static bool gjob_run(const RadKernelInfo* row, const std::vector<int>& d4, int64_t M, int64_t k, int reps, int64_t* bad_out,
+                     std::vector<std::vector<uint16_t>>* outs, double* us_out, std::string* why) {
+    const int64_t n = kW, T = M * k, E = 384, El = E / 4;
+    uint64_t rs = 0x9E3779B97F4A7C15ull ^ ((uint64_t)M * 1315423911ull) ^ ((uint64_t)n * 2654435761ull) ^ (uint64_t)k;
+    auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; };
+    std::vector<int32_t> ex((size_t)T, -1);
+    for (int64_t tok = 0; tok < M; ++tok)
+        for (int64_t j = 0; j < k; ++j) {
+            if (rnd() % 31 == 0) continue;
+            int32_t e = 0;
+            bool dup = true;
+            while (dup) {
+                e = (int32_t)(rnd() % (uint64_t)E);
+                dup = false;
+                for (int64_t q = 0; q < j; ++q) dup = dup || ex[(size_t)(tok * k + q)] == e;
+            }
+            ex[(size_t)(tok * k + j)] = e;
+        }
+    std::vector<float> ewf((size_t)T);
+    for (int64_t i = 0; i < T; ++i) ewf[(size_t)i] = (float)(rnd() % 100000 + 1) / 40000.0f;
+    std::vector<GJob> t(4);
+    std::vector<std::vector<int32_t>> inv(4, std::vector<int32_t>((size_t)T, -1));
+    std::vector<std::thread> th;
+    for (int r = 0; r < 4; ++r) {
+        GJob& x = t[(size_t)r];
+        x.row = row; x.rank = r; x.dev = d4[(size_t)r]; x.M = M; x.k = k; x.reps = reps;
+        x.sorted.assign((size_t)T, -1);
+        int64_t pos = 0;
+        for (int32_t e = (int32_t)(r * El); e < (int32_t)((r + 1) * El); ++e)
+            for (int64_t i = 0; i < T; ++i)
+                if (ex[(size_t)i] == e) x.sorted[(size_t)pos++] = (int32_t)i;
+        for (int64_t i = 0; i < pos; ++i) inv[(size_t)r][(size_t)x.sorted[(size_t)i]] = (int32_t)i;
+        uint64_t rr = 0xD1B54A32D192ED03ull ^ ((uint64_t)(r + 1) * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)M * 1315423911ull) ^
+                      ((uint64_t)n * 2654435761ull);
+        auto rn = [&]() { rr ^= rr << 13; rr ^= rr >> 7; rr ^= rr << 17; return rr; };
+        x.ye.resize((size_t)(T * n));
+        for (auto& v : x.ye) v = h_to_bf16(((int64_t)(rn() % 4001) - 2000) / 512.0f);
+        x.ewf = ewf;
+        x.sh.resize((size_t)(M * n));
+        x.sg.assign((size_t)M, h_to_bf16(1.0f));
+        for (auto& v : x.sh) v = h_to_bf16(((int64_t)(rn() % 4001) - 2000) / 256.0f);
+    }
+    for (int r = 0; r < 4; ++r) th.emplace_back(gjob_worker, &t[(size_t)r]);
+    for (std::thread& x : th) x.join();
+    bool up = true;
+    std::string rcs;
+    for (const GJob& x : t) {
+        up = up && x.rc_init == RAD_OK && x.rc_launch == RAD_OK && !x.y_out.empty();
+        rcs += std::to_string(x.rc_init) + "/" + std::to_string(x.rc_launch) + " ";
+    }
+    if (row->fini) for (GJob& x : t) if (x.inst) row->fini(x.inst);
+    if (!up) { *why = "init/launch rc " + rcs; return false; }
+    if (us_out) { double u = 0.0; for (const GJob& x : t) u = std::max(u, x.us); *us_out = u; }
+    std::vector<std::vector<uint16_t>> part(4, std::vector<uint16_t>((size_t)(M * n)));
+    for (int r = 0; r < 4; ++r) {
+        const GJob& x = t[(size_t)r];
+        for (int64_t tok = 0; tok < M; ++tok)
+            for (int64_t e = 0; e < n; ++e) {
+                float acc = 0.0f;
+                for (int64_t j = 0; j < k; ++j) {
+                    const int32_t idx = inv[(size_t)r][(size_t)(tok * k + j)];
+                    if (idx < 0) continue;
+                    acc = std::fmaf(x.ewf[(size_t)(tok * k + j)], h_bf16(x.ye[(size_t)(idx * n + e)]), acc);
+                }
+                uint16_t out = h_to_bf16(acc);
+                const uint16_t pr = h_to_bf16(h_bf16(x.sh[(size_t)(tok * n + e)]) * h_bf16(x.sg[(size_t)tok]));
+                out = h_to_bf16(h_bf16(pr) + h_bf16(out));
+                part[(size_t)r][(size_t)(tok * n + e)] = out;
+            }
+    }
+    int64_t bad = 0;
+    for (int64_t g = 0; g < M * n / 8; ++g) {
+        float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        for (int r = 0; r < 4; ++r) {
+            float v[8];
+            for (int l = 0; l < 8; ++l) v[l] = h_bf16(part[(size_t)r][(size_t)(g * 8 + l)]);
+            unsigned char c[8], sc; r4d_arf_sw_enc8(v, c, sc); r4d_arf_sw_dec8(c, sc, v);
+            for (int l = 0; l < 8; ++l) acc[l] += v[l];
+        }
+        unsigned char c[8], sc; r4d_arf_sw_enc8(acc, c, sc); r4d_arf_sw_dec8(c, sc, acc);
+        for (int l = 0; l < 8; ++l) {
+            const uint16_t want = h_to_bf16(acc[l]);
+            for (const GJob& x : t) bad += x.y_out[(size_t)(g * 8 + l)] != want;
+        }
+    }
+    *bad_out = bad;
+    if (outs) { outs->clear(); for (const GJob& x : t) outs->push_back(x.y_out); }
+    return true;
+}
+static void aro_gather_case(const Plugin& pl, const std::vector<int>& d4) {
+    const RadKernelInfo* row = find(pl, "moe_gather_all_reduce_4rank");
+    void (*os_set)(int) = (void (*)(int))dlsym(pl.h, "r4d_arf_os_set");
+    int (*os_get)() = (int (*)())dlsym(pl.h, "r4d_arf_os_get");
+    long (*os_calls)() = (long (*)())dlsym(pl.h, "rad_arf_os_calls");
+    if (!row || !os_set || !os_get || !os_calls) { ok("ar_fp8 ARO gather", false, "row moe_gather_all_reduce_4rank or the ARO hooks absent"); return; }
+    const int keep = os_get();
+    std::vector<std::pair<int64_t, int64_t>> shapes;
+    for (int64_t M : { 1, 2, 3, 5, 8, 10, 15, 16, 20, 24, 32, 48 }) shapes.push_back({ M, 3 });
+    for (int64_t M : { 1, 5, 16 }) shapes.push_back({ M, 6 });
+    int64_t nbad = 0, ndiff = 0;
+    long taken = 0;
+    std::string first;
+    for (const auto& sh : shapes) {
+        std::vector<std::vector<uint16_t>> o2, o1;
+        int64_t b2 = 0, b1 = 0;
+        std::string why;
+        os_set(0);
+        if (!gjob_run(row, d4, sh.first, sh.second, 0, &b2, &o2, nullptr, &why)) {
+            ok(fmt("ar_fp8 ARO gather M=%lld top_k %lld two-shot: init + launches", (long long)sh.first, (long long)sh.second).c_str(), false, why);
+            os_set(keep); return;
+        }
+        os_set(64);
+        const long c0 = os_calls();
+        if (!gjob_run(row, d4, sh.first, sh.second, 0, &b1, &o1, nullptr, &why)) {
+            ok(fmt("ar_fp8 ARO gather M=%lld top_k %lld one-shot: init + launches", (long long)sh.first, (long long)sh.second).c_str(), false, why);
+            os_set(keep); return;
+        }
+        taken += os_calls() - c0;
+        const bool same = o1 == o2;
+        if (b2 || b1 || !same) {
+            ++nbad; ndiff += !same;
+            if (first.empty()) first = fmt("M=%lld top_k %lld: two-shot %lld / one-shot %lld words != the host fold, outputs %s", (long long)sh.first,
+                                           (long long)sh.second, (long long)b2, (long long)b1, same ? "equal" : "DIFFER");
+        }
+    }
+    ok(fmt("ar_fp8 ARO gather row (moe_gather_all_reduce_4rank, wire 1, 8 x 256), %d shapes (top_k 3 at M 1..48, top_k 6 at M 1 / 5 / 16), "
+           "two launches each: one-shot (bound 64) and two-shot (bound 0) == the fp8 wire's host fold on every rank, = each other bit for bit",
+           (int)shapes.size()).c_str(), nbad == 0, fmt("%lld shapes bad (%lld with one-shot != two-shot); first %s", (long long)nbad, (long long)ndiff, first.c_str()));
+    std::printf("  info  ar_fp8 ARO gather: %ld one-shot launches (of %d: 2 a rank a shape where the slot holds the whole coded message)\n",
+                taken, (int)(shapes.size() * 8));
+    ok("ar_fp8 ARO gather counter: the one-shot taken (> 0)", taken > 0, fmt("%ld", taken));
+    for (int os : { 0, 64 }) {
+        os_set(os);
+        std::string line;
+        for (int64_t M : { 1, 5, 10, 16, 20, 24 }) {
+            int64_t bad = 0;
+            double us = 0.0;
+            std::string why;
+            if (!gjob_run(row, d4, M, 3, 200, &bad, nullptr, &us, &why)) { line += fmt("  M %lld not run (%s)", (long long)M, why.c_str()); continue; }
+            line += fmt("  M %lld %.1f us%s", (long long)M, us, bad ? " (BYTES WRONG)" : "");
+        }
+        std::printf("  info  ar_fp8 ARO gather time 8 x 256, %s, 200 back to back, the slowest rank's mean:%s\n", os ? "ONE-SHOT" : "two-shot", line.c_str());
+    }
+    os_set(keep);
 }
 
 }  // namespace arf
