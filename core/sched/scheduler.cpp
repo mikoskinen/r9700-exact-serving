@@ -368,6 +368,15 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                                    "blocks, a state slot (tp8 loop D108 lever GUC)" : "");
         hn_on_ = std::getenv("RADIANCE_LOG_STEP_HOST") != nullptr;
     }
+    {   /* tp8 loop D109: the room gates' refusals counted by cause (reads only); =0 = not counted */
+        const char* e = std::getenv("RADIANCE_SCHED_ROOM_WHY");
+        why_on_ = !(e && !std::strcmp(e, "0"));
+        if (why_on_ && lane_ <= 0 && cfg_.prefill_room_gate)
+            RAD_INFO("scheduler: the room gates' refusals are counted by cause (tp8 loop D109; reads only, no decision changes; "
+                     "RADIANCE_SCHED_ROOM_WHY=0 = not counted): a full group short beside the runners' whole rests / short alone, the "
+                     "request's own or a runner's growth refused by a window's blocks / a state slot, with a census of that group's "
+                     "holders -- the two-node pipeline's 'room refusals by cause' line");
+    }
     {   /* tp8 loop F71: the inbox rows count where a plan takes the step's max_tok room (lanes only; see scheduler.h). ON BY DEFAULT
          * since tp8 loop F83 (22.11., lq247b-d53, BEST S1P14F-STK12's start without the env): 21 prompts of 17.6k at once filled every
          * lane, so no BG lane took the newcomers as in lq187 / lq191 / lq192 -- lane 1 planned 4,096 rows of its own (option D's
@@ -2984,8 +2993,10 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t w
                 (void)kv_->release_idle_states();
         }
         if (!preempted_can_prefill(s)) {
-            if (!(pool_idle() && preempt_wait_overdue(s) && kv_->can_ever_fit(s.seq_len() + s.rp_left())))
+            if (!(pool_idle() && preempt_wait_overdue(s) && kv_->can_ever_fit(s.seq_len() + s.rp_left()))) {
+                room_why_note(s, s.seq_len() + s.rp_left(), false);   /* tp8 loop D109: why (reads only) */
                 return kAdmitWait;
+            }
         }
     }
 
@@ -3356,6 +3367,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t w
             if (!kv_->can_ever_fit(s.seq_len() + 1))
                 ;   /* fall through: ensure_from() reports the shortfall */
             else {
+                room_why_note(s, s.seq_len() + 1, true);   /* tp8 loop D109: why, as the test above saw it (reads only) */
                 /* lever PSK-CR: a replay's adopted blocks go back (its start may be 0, where a later attempt would
                  * look the hit up again over them) */
                 if (r.cr_end > 0) undo_hit(s);
@@ -3713,6 +3725,143 @@ bool Scheduler::evict_cannot_seat(const SchedReq& s, int64_t target, bool all_la
     for (const SchedReq* rp : run)
         if (rp->req && !kv_->can_grow_except(rp->req->id, rp->req->n_computed + 1, cached)) return true;
     return false;
+}
+
+/* tp8 loop D109: the KV group's name for the lines (the program's declare; "?" past it) */
+const char* Scheduler::kv_group_name(int g) const {
+    if (!prog_ || g < 0 || (size_t)g >= prog_->kv_groups.size()) return "?";
+    const std::string& n = prog_->kv_groups[(size_t)g].name;
+    return n.empty() ? "(none)" : n.c_str();
+}
+
+/* tp8 loop D109: the first group whose can_grow test alone refuses `id`'s growth to n (every other group skipped through
+ * can_grow_except); -1 when none does by itself */
+int Scheduler::room_why_group(uint64_t id, int64_t n) const {
+    const int G = (int)kvgeom_.g.size();
+    std::vector<int32_t> skip;
+    skip.reserve((size_t)G);
+    for (int g = 0; g < G; ++g) {
+        skip.clear();
+        for (int o = 0; o < G; ++o) if (o != g) skip.push_back(o);
+        if (!kv_->can_grow_except(id, n, skip)) return g;
+    }
+    return -1;
+}
+
+/* tp8 loop D109: who holds group g's slots (stateful) or blocks (a paged window): the runners every lane holds the pool for,
+ * the other requests the lanes know (waiting, preempted, held), the rest no lane's request holds. Reads only. */
+void Scheduler::room_why_census(int g, const std::vector<const SchedReq*>& run_all) {
+    if (g < 0 || g >= kWhyGroups || (size_t)g >= kvgeom_.g.size()) return;
+    RoomWhyCensus& c = why_.census[g];
+    const int64_t now = mono_us();
+    if (c.total >= 0 && now - c.at_us < 2000000) return;
+    const KVGeom::G& gg = kvgeom_.g[(size_t)g];
+    RoomWhyCensus n;
+    n.at_us = now;
+    if (gg.paged) {
+        n.total = kv_->total_blocks(g);
+        n.held = kv_->held_blocks(g);
+    } else {
+        int64_t fr = -1;
+        n.total = kv_->state_slots(g, &fr);
+        n.held = n.total >= 0 && fr >= 0 ? n.total - fr : 0;
+    }
+    auto holds = [&](uint64_t id) -> int64_t {
+        if (gg.paged) return (int64_t)kv_->block_table(id, g).size();
+        return kv_->state_slot(id, g) >= 0 ? 1 : 0;
+    };
+    std::vector<uint64_t> ids;
+    ids.reserve(run_all.size());
+    for (const SchedReq* rp : run_all)
+        if (rp && rp->req) { ids.push_back(rp->req->id); n.by_run += holds(rp->req->id); ++n.n_run; }
+    auto queued = [&](const Scheduler& L) {
+        for (const auto& up : L.reqs_) {
+            if (!up || !up->req) continue;
+            const uint64_t id = up->req->id;
+            if (std::find(ids.begin(), ids.end(), id) != ids.end()) continue;
+            ids.push_back(id);
+            if (!kv_->has_sequence(id)) continue;
+            n.by_queued += holds(id);
+            ++n.n_queued;
+        }
+    };
+    queued(*this);
+    if (lanes_ && n_lanes_ > 1)
+        for (int l = 0; l < lanes_->n(); ++l)
+            if (const Scheduler* o = lanes_->lane(l); o && o != this) queued(*o);
+    n.kv_seqs = kv_->sequences();
+    c = n;
+}
+
+/* tp8 loop D109: counts WHY `s` was sent back -- fresh_prefill_can_fit's (fresh) / preempted_can_prefill's tests again, in their
+ * order, stopping at the first that fails; `target` is the test's own (prompt + 1 / prompt + replay). Reads only. */
+void Scheduler::room_why_note(const SchedReq& s, int64_t target, bool fresh) {
+    if (!why_on_ || !s.req || !kv_) return;
+    const Request& r = *s.req;
+    const int k = fresh ? 0 : 1;
+    std::vector<const SchedReq*> run;
+    room_runners(&run, fn4::sched_lane_room() > 0);
+    auto count = [&](int why, int g) {
+        ++why_.n[k][why];
+        ++why_.g[k][why][g < 0 ? kWhyGroups - 1 : std::min(g, kWhyGroups - 1)];   /* -1 (none by itself): the last */
+    };
+    /* the FULL groups, as the tests count them (the preempted one minus what its lookup would adopt) */
+    const int64_t hit = !fresh && cfg_.prefix_cache && pc_ ? pc_->lookup(r, nullptr, nullptr).n_attn_tokens : 0;
+    for (size_t g = 0; g < kvgeom_.g.size(); ++g) {
+        const KVGeom::G& gg = kvgeom_.g[g];
+        if (gg.kind != RAD_KV_FULL || !gg.paged || kv_->total_blocks((int32_t)g) <= 0 || gg.block_size <= 0) continue;
+        int64_t own = (target + gg.block_size - 1) / gg.block_size - (int64_t)kv_->block_table(r.id, (int32_t)g).size() -
+                      hit / gg.block_size;
+        if (own < 0) own = 0;
+        int64_t rests = 0, ones = 0;
+        for (const SchedReq* rp : run) {
+            if (!rp->req) continue;
+            const Request& rr = *rp->req;
+            int64_t goal = rr.n_computed + 1;
+            if (rr.n_computed < (int64_t)rr.prompt.size()) goal = std::max(goal, (int64_t)rr.prompt.size());
+            const int64_t rows = (goal + gg.block_size - 1) / gg.block_size;
+            const int64_t held = (int64_t)kv_->block_table(rr.id, (int32_t)g).size();
+            if (rows > held) rests += rows - held;
+            ++ones;
+        }
+        const int64_t room = kv_->available_blocks((int32_t)g);
+        if (own + rests + ones > room) {
+            count(own + ones <= room ? kWhyRests : kWhyFull, (int)g);
+            why_.own_tok[k] += (double)own * gg.block_size;
+            why_.rest_tok[k] += (double)(rests + ones) * gg.block_size;
+            why_.room_tok[k] += (double)room * gg.block_size;
+            return;
+        }
+    }
+    auto kind_of = [&](int g, int win, int slot, int full) {
+        if (g < 0) return full;
+        const KVGeom::G& gg = kvgeom_.g[(size_t)g];
+        if (!gg.paged) return slot;
+        return gg.kind == RAD_KV_FULL ? full : win;
+    };
+    std::vector<const SchedReq*> all;
+    auto census_for = [&](int why, int g) {
+        if (why == kWhyOwnWin || why == kWhyOwnSlot || why == kWhyRunWin || why == kWhyRunSlot) {
+            if (all.empty()) room_runners(&all, true);
+            room_why_census(g, all);
+        }
+    };
+    if (kv_->has_sequence(r.id) && !kv_->can_grow(r.id, target)) {
+        const int g = room_why_group(r.id, target);
+        const int why = kind_of(g, kWhyOwnWin, kWhyOwnSlot, kWhyOwnFull);
+        count(why, g);
+        census_for(why, g);
+        return;
+    }
+    for (const SchedReq* rp : run)
+        if (rp->req && !kv_->can_grow(rp->req->id, rp->req->n_computed + 1)) {
+            const int g = room_why_group(rp->req->id, rp->req->n_computed + 1);
+            const int why = kind_of(g, kWhyRunWin, kWhyRunSlot, kWhyRunFull);
+            count(why, g);
+            census_for(why, g);
+            return;
+        }
+    count(kWhyNone, kWhyGroups - 1);
 }
 
 /* qfn-on-ds Q92 lever AGR (RADIANCE_SCHED_ADMIT_GATE bit 1): fresh_prefill_can_fit's count before anything is restored or

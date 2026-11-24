@@ -474,6 +474,9 @@ public:
     bool can_grow(uint64_t seq, int64_t n_tokens) const;
     /* tp8 loop D108 (lever GUC): can_grow over the groups not in `skip` only (IKVManager::can_grow_except) */
     bool can_grow_except(uint64_t seq, int64_t n_tokens, const std::vector<int32_t>& skip) const;
+    /* tp8 loop D109: a stateful group's logical slots and the free ones (-1 / -1 for a paged or unknown group); the sequences held */
+    int64_t state_slots(int32_t g, int64_t* free_out) const;
+    int64_t sequences() const { return (int64_t)seqs_.size(); }
     /* Drop every sequence's state slot and put back any slot neither free nor held. The
      * scheduler calls this only when nothing is running (IKVManager::release_idle_states). */
     int release_idle_states();

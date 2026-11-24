@@ -1094,6 +1094,66 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
                                        (long long)t.guc[0], (long long)t.guc[1], (long long)t.guc[2]).c_str() : "");
         }
     }
+    {   /* tp8 loop D109: the room gates' refusals by cause, summed over the lanes' schedulers (each counts its own walk's refusals),
+         * and the newest census of a window / slot group a refusal named -- printed once anything was refused */
+        Scheduler::RoomWhyCounts t;
+        const Scheduler* l0 = lanes_.n() > 0 ? lanes_.lane(0) : nullptr;
+        for (int l = 0; l < lanes_.n(); ++l)
+            if (const Scheduler* ls = lanes_.lane(l)) {
+                const Scheduler::RoomWhyCounts c = ls->room_why_counts();
+                for (int k = 0; k < 2; ++k) {
+                    for (int w = 0; w < Scheduler::kWhyN; ++w) {
+                        t.n[k][w] += c.n[k][w];
+                        for (int g = 0; g < Scheduler::kWhyGroups; ++g) t.g[k][w][g] += c.g[k][w][g];
+                    }
+                    t.own_tok[k] += c.own_tok[k]; t.rest_tok[k] += c.rest_tok[k]; t.room_tok[k] += c.room_tok[k];
+                }
+                for (int g = 0; g < Scheduler::kWhyGroups; ++g)
+                    if (c.census[g].total >= 0 && c.census[g].at_us > t.census[g].at_us) t.census[g] = c.census[g];
+            }
+        int64_t tot = 0;
+        for (int k = 0; k < 2; ++k) for (int w = 0; w < Scheduler::kWhyN; ++w) tot += t.n[k][w];
+        if (l0 && l0->room_why_on() && tot > 0) {
+            static const char* const why[Scheduler::kWhyN] = {
+                "a full group short beside the runners' whole rests (D56; the request and the runners' next blocks alone fit)",
+                "a full group short without them", "its own growth refused by a window's blocks", "by a state slot",
+                "by a full group", "a runner's next token refused by a window's blocks", "by a state slot", "by a full group",
+                "none (the tests passed when read again)" };
+            auto part = [&](int k) {
+                int64_t n = 0;
+                for (int w = 0; w < Scheduler::kWhyN; ++w) n += t.n[k][w];
+                std::string o = fmt("%lld", (long long)n);
+                for (int w = 0; w < Scheduler::kWhyN; ++w) {
+                    if (!t.n[k][w]) continue;
+                    std::string gs;
+                    for (int g = 0; g < Scheduler::kWhyGroups; ++g)
+                        if (t.g[k][w][g])
+                            gs += fmt("%s%s %lld", gs.empty() ? "" : ", ",
+                                      g == Scheduler::kWhyGroups - 1 ? "no group alone" : l0->kv_group_name(g), (long long)t.g[k][w][g]);
+                    o += fmt("; %s %lld (%s)", why[w], (long long)t.n[k][w], gs.c_str());
+                }
+                const int64_t nf = t.n[k][Scheduler::kWhyRests] + t.n[k][Scheduler::kWhyFull];
+                if (nf > 0)
+                    o += fmt("; at the full-group refusals the request's own need %.0f, the runners' rests + next blocks %.0f, the room "
+                             "%.0f tokens (means)", t.own_tok[k] / nf, t.rest_tok[k] / nf, t.room_tok[k] / nf);
+                return o;
+            };
+            std::string cen;
+            for (int g = 0; g < Scheduler::kWhyGroups; ++g) {
+                const Scheduler::RoomWhyCensus& c = t.census[g];
+                if (c.total < 0) continue;
+                cen += fmt("%s %s: %lld of %lld held -- %lld by the %lld runners, %lld by %lld queued requests with a sequence, %lld by "
+                           "no request a lane knows (the KV manager holds %lld sequences)",
+                           cen.empty() ? "" : ";", l0->kv_group_name(g), (long long)c.held, (long long)c.total, (long long)c.by_run,
+                           (long long)c.n_run, (long long)c.by_queued, (long long)c.n_queued,
+                           (long long)(c.held - c.by_run - c.by_queued), (long long)c.kv_seqs);
+            }
+            RAD_INFO("two-node pipeline: room refusals by cause (tp8 loop D109; reads only): fresh prompts sent back by the room gate %s | "
+                     "preempted recomputes sent back by their wait %s%s%s", part(0).c_str(), part(1).c_str(),
+                     cen.empty() ? "" : " | the newest census of a group a window / slot refusal named (in slots or blocks):",
+                     cen.c_str());
+        }
+    }
     {   /* tp8 loop P82 (RADIANCE_PC_MISS=1; lever PCK, fn4 pc_keep): what the prefix cache lost to evictions, by cause, and its
          * snapshot store -- so ONE run says whether a long session's next turn missed for the store, the free reserve or the room */
         const Scheduler* l0 = lanes_.n() > 0 ? lanes_.lane(0) : nullptr;

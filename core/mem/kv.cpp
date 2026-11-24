@@ -941,6 +941,17 @@ int64_t KVManager::free_states(int32_t g) const {
     return (g >= 0 && g < (int32_t)free_states_.size()) ? (int64_t)free_states_[(size_t)g].size() : 0;
 }
 
+/* tp8 loop D109: the logical slots of a stateful group (the free list holds logical slots) and the free ones */
+int64_t KVManager::state_slots(int32_t g, int64_t* free_out) const {
+    const KVGroupPlan* p = plan(g);
+    if (!p || !p->stateful()) {
+        if (free_out) *free_out = -1;
+        return -1;
+    }
+    if (free_out) *free_out = free_states(g);
+    return p->n_seq_states();
+}
+
 /* Counted by the objects a group hands out, not KVGroupPlan::pool_bytes, which may include
  * alignment rounding that nothing can be allocated from. */
 int64_t KVManager::pool_bytes(int32_t g) const {
