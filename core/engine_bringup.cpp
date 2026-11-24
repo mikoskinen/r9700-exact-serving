@@ -13,6 +13,7 @@ using IqrGpuRelayout = int (*)(const void*, void*, int64_t, int64_t, uint32_t, u
                                const void*, const void*, int64_t, void*);
 #include <dlfcn.h>
 #include "engine_hostmem.h"
+#include "kvram/kvram.h"
 #include "kld.h"
 #include "gen/driver.h"
 #include "gen/audio_driver.h"
@@ -4555,6 +4556,27 @@ int Engine::configure_kv() {
     /* The mirrors are checked once, before any rank pins one, against the host tiers still to be
      * pinned after them: the prefix cache's, the activation arenas and, when sized already, the
      * checkpoint store. */
+    /* KVRAM: the host mirrors (every rank's, the whole id space) checked before any is pinned, against the same host tiers still to
+     * come as the streamed mirrors' gate below */
+    if (kvram && least > 0) {
+        const int64_t tok = kvram_knobs().tokens_cap > 0 ? std::min<int64_t>(least, kvram_knobs().tokens_cap) : least;
+        int64_t need = 0;
+        for (auto& r : ranks_)
+            for (const KVGroupPlan& p : r->kv.plans())
+                if (p.paged() && p.host_backed && !p.zero && p.block_size > 0) need += (tok / p.block_size) * p.bytes_per_block;
+        const int64_t MiB = (int64_t)1 << 20;
+        int64_t still = cfg_.prefix_cache_mib * MiB;
+        for (auto& r : ranks_) still += arena_host_bytes(r->program);
+        std::string why;
+        if (!lockable_room(need, still, host_headroom_bytes(), false, &why)) {
+            RAD_ERR("kvram: the host mirrors of %lld tokens need %s of pinned host memory over %zu rank(s), and %s. Cap them with "
+                    "RADIANCE_KVRAM_TOKENS=N, or raise RADIANCE_KVRAM_SLOTS (more of the card for the latent, fewer tokens)",
+                    (long long)tok, humanb(need).c_str(), ranks_.size(), why.c_str());
+            return RAD_E_NOMEM;
+        }
+        RAD_INFO("kvram: %lld tokens a rank's id space; the host mirrors take %s pinned over %zu rank(s)", (long long)tok,
+                 humanb(need).c_str(), ranks_.size());
+    }
     KVStreamHostUse stream_host;
     for (auto& r : ranks_) kvstream_host_add(&stream_host, r->kv);
     if (stream_host.sum.host_bytes > 0) {

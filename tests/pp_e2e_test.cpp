@@ -17283,21 +17283,27 @@ TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
     }
     REQUIRE(!ref.empty());
     const std::vector<std::string> kv = { "RADIANCE_KVRAM=1", "RADIANCE_LLAMA_TEST_KVRAM=1", "RADIANCE_KVRAM_SLOT_TOKENS=256",
-                                          "RADIANCE_KVRAM_TOKENS=" + std::to_string(n), "RADIANCE_KVRAM_VERIFY=1",
-                                          "RADIANCE_KVRAM_TAIL=2" };
+                                          "RADIANCE_KVRAM_TOKENS=" + std::to_string(n), "RADIANCE_KVRAM_VERIFY=1" };
+    /* tails: promoted every 2 blocks (churn), or never with no decode promotions (every decode read of a block a prefill did not
+     * leave resident goes to the mirror in place -- and a stale map entry of a reused id stays stale: ctl 2 bites there) */
+    const std::vector<std::string> kTail2 = { "RADIANCE_KVRAM_TAIL=2" };
+    const std::vector<std::string> kNoDec = { "RADIANCE_KVRAM_TAIL=1000000", "RADIANCE_KVRAM_DEC_MB=0" };
     const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0",
                                              "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
-    struct Arm { const char* name; const char* cut; int lanes; bool tier, best, pub; int mut; };
+    struct Arm { const char* name; const char* cut; int lanes; bool tier, best, pub; int mut; bool nodec = false; };
     int caught[5] = { -1, -1, -1, -1, -1 };
+    long long evicted_all = 0;   /* evictions over the positive arms (one arm may have none: its timing) */
     for (const Arm a : { Arm{ "pair 3 lanes W(1,3), tier", "1,3", 3, true, false, false, 0 },
                          Arm{ "pair 3 lanes W(1,3), no tier", "1,3", 3, false, false, false, 0 },
                          Arm{ "pair 4 lanes BG 2 W(1,3), best set + D55b publish, tier", "1,3", 4, true, true, true, 0 },
                          Arm{ "one process, tier", "", 1, true, false, false, 0 },
+                         Arm{ "pair 3 lanes W(1,3), tier, decode reads in place (no tail / decode promotions)", "1,3", 3, true, false, false, 0, true },
+                         Arm{ "one process, decode reads in place", "", 1, true, false, false, 0, true },
                          Arm{ "ctl 1: a promotion's copy skipped", "1,3", 3, true, false, false, 1 },
-                         Arm{ "ctl 2: the clears of freed ids skipped", "1,3", 3, true, false, false, 2 },
+                         Arm{ "ctl 2: the clears of freed ids skipped (decode reads in place)", "1,3", 3, true, false, false, 2, true },
                          Arm{ "ctl 3: the writer skips the mirror", "1,3", 3, true, false, false, 3 },
                          Arm{ "follower ignores the leader's records (reads its mirror)", "1,3", 3, true, false, false, 4 } }) {
-        std::vector<std::string> env = cat(cat(base, a.cut[0] ? tcopy : std::vector<std::string>{}), kv);
+        std::vector<std::string> env = cat(cat(cat(base, a.cut[0] ? tcopy : std::vector<std::string>{}), kv), a.nodec ? kNoDec : kTail2);
         env.push_back("RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib));
         if (a.best) env = cat(env, kBest);
         if (a.pub) env = cat(env, { "RADIANCE_SCHED_PUB_PROMPT=2", "RADIANCE_SCHED_PUB_HOLD_MS=3000" });
@@ -17357,13 +17363,63 @@ TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
         CHECK(verify_ok > 0 || a.mut == 4);   /* mut 4: the follower's slots stay empty (its verify has nothing to compare) */
         CHECK(promoted > 0);
         CHECK(cleared > 0);
-        CHECK(evictions > 0);
+        CHECK(evictions >= 0);
+        evicted_all += evictions > 0 ? evictions : 0;
         if (a.cut[0]) {
             CHECK(checks > 0);
             CHECK_EQ(kdiff, 0);
         }
     }
+    /* ctl 2 needs a freed resident id to come back as a DECODE tail block (no promotion overwrites its stale map entry) while its
+     * old slot holds another block: one process without a prefix cache (a finished request's blocks are freed at once), no tail /
+     * decode promotions, then A (a long prompt, its blocks resident in the 16-slot cache) and B (a shorter prompt: the lowest free
+     * ids again, so A's prompt ids become B's decode tail while A's slots hold B's prompt) back to back. Plain, KVRAM, KVRAM ctl 2. */
+    {
+        const std::vector<int32_t> pa = prompt_ids(901, 300), pb = prompt_ids(902, 90);
+        auto seq_load = [&](const std::vector<std::string>& env, std::vector<std::vector<int32_t>>* out, std::string* log) {
+            Serving one;
+            if (!one.start("", { "--max-num-seqs", "4", "--no-prefix-cache" }, env)) return false;
+            out->push_back(complete_drafted(one.port, pa, 48).tok);
+            out->push_back(complete_drafted(one.port, pb, 200).tok);
+            kill(one.lead.child.pid, SIGTERM);
+            const bool ok = one.lead.finish(60) == 0;
+            *log = one.lead.output();
+            return ok;
+        };
+        std::vector<std::vector<int32_t>> plain, kvr, ctl;
+        std::string lp, lk, lc;
+        const std::vector<std::string> kv2 = cat(cat({ "RADIANCE_KVRAM=1", "RADIANCE_LLAMA_TEST_KVRAM=1", "RADIANCE_KVRAM_SLOT_TOKENS=256",
+                                                       "RADIANCE_KVRAM_VERIFY=1", "RADIANCE_KVRAM_TOKENS=" + std::to_string(n) }, kNoDec),
+                                                 { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) });
+        REQUIRE(seq_load({ "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) }, &plain, &lp));
+        REQUIRE(seq_load(kv2, &kvr, &lk));
+        const bool cstarted = seq_load(cat(kv2, { "RADIANCE_KVRAM_TEST_MUT=2" }), &ctl, &lc);
+        auto count = [](const std::string& lg, const char* s) { size_t n = 0; for (size_t at = 0; (at = lg.find(s, at)) != std::string::npos; ++at) ++n; return n; };
+        const bool same_k = plain == kvr, same_c = cstarted && plain == ctl;
+        const size_t vb_k = count(lk, "are NOT their mirror rows"), vb_c = count(lc, "are NOT their mirror rows");
+        fprintf(stderr, "    KVRAM one process, A (300-token prompt) then B (90-token prompt, 200 tokens) without a prefix cache, decode in place: "
+                        "KVRAM %s the plain tokens (verify differing %zu); ctl 2 (clears skipped) %s (verify differing %zu)\n",
+                same_k ? "=" : "DIFFERS FROM", vb_k, same_c ? "= the plain tokens" : "DIFFERS", vb_c);
+        CHECK(!plain.empty() && !plain[0].empty() && !plain[1].empty());
+        CHECK(same_k);
+        CHECK_EQ(vb_k, (size_t)0);
+        if (!same_c || vb_c > 0) caught[2] = 1;
+    }
     fprintf(stderr, "    KVRAM controls caught: copy skipped %d, clears skipped %d, writer skips the mirror %d\n", caught[1], caught[2],
             caught[3]);
     for (int k = 1; k <= 3; ++k) CHECK_EQ(caught[k], 1);
+    CHECK(evicted_all > 0);
+    /* the host gate: an uncapped id space whose mirrors the host cannot pin is refused by name at start, never a crash */
+    {
+        Serving big;
+        const bool st = big.start("", { "--max-num-seqs", "4" }, { "RADIANCE_KVRAM=1", "RADIANCE_LLAMA_TEST_KVRAM=1",
+                                                                  "RADIANCE_KVRAM_SLOT_TOKENS=256", "RADIANCE_HOST_VRAM_MIB=200000" });
+        const std::string lg = big.lead.output();
+        if (st) { kill(big.lead.child.pid, SIGTERM); big.lead.finish(60); }
+        else big.lead.finish(30);
+        const bool named = lg.find("kvram: the host mirrors of") != std::string::npos;
+        fprintf(stderr, "    KVRAM uncapped mirrors at a 200,000 MiB pool: %s\n", named ? "refused by name" : (st ? "STARTED" : "failed without the name"));
+        CHECK(!st);
+        CHECK(named);
+    }
 }
