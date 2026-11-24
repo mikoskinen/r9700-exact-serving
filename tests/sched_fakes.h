@@ -622,6 +622,11 @@ struct FakePC : IPrefixCache {
         return took;
     }
     bool evict_frees = false;    /* evict() returns the seeded blocks to the pool */
+    /* tp8 loop D103 (fn4 pc_unrest): the F72 mode the scheduler handed over at a reset, call by call */
+    int unrest = 0;
+    std::vector<int> unrest_sets;
+    void set_unrest(int m) override { unrest = m; unrest_sets.push_back(m); }
+    int  unrest_mode() const override { return unrest; }
     std::vector<uint64_t> holds, releases;
     void hold(const Request& r) override { holds.push_back(r.id); }
     void release(const Request& r) override { releases.push_back(r.id); }

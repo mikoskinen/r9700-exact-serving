@@ -262,8 +262,13 @@ struct IPrefixCache {
     virtual std::string walk_summary() const { return {}; }
     /* tp8 loop D98 (RADIANCE_PREFIX_EXACT): the exactness line (PrefixCache::egn_summary); empty = the bits are off */
     virtual std::string egn_summary() const { return {}; }
-    /* tp8 loop D102 (RADIANCE_PREFIX_UNREST): the F72 / UNR3 line (PrefixCache::unrest_summary); empty = the mode is off */
+    /* tp8 loop D102 (RADIANCE_PREFIX_UNREST): the F72 / UNR3 line (PrefixCache::unrest_summary); empty = the mode is off and
+     * never was (D103: once a mode ran, the line stays, with its counts) */
     virtual std::string unrest_summary() const { return {}; }
+    /* tp8 loop D103 (fn4 pc_unrest, lever UNR3 in process): the F72 mode from here (0 off, 1 F72's rule, 3 UNR3); the scheduler
+     * calls it right after reset() empties the cache */
+    virtual void set_unrest(int) {}
+    virtual int  unrest_mode() const { return 0; }
     /* ckpt_evictions by reason, and reservations that found nothing to give up
      * (PrefixCache::Stats). */
     struct CkptCounts { int64_t retired = 0, lru = 0, refused = 0; };
@@ -600,7 +605,9 @@ struct PCBinding final : IPrefixCache {
         return m->walk_skip() || m->walk_counts().walks > 0 ? m->walk_summary() : std::string();
     }
     std::string egn_summary() const override { return m->exact() ? m->egn_summary() : std::string(); }   /* tp8 loop D98 */
-    std::string unrest_summary() const override { return m->unrest_mode() ? m->unrest_summary() : std::string(); }   /* D102 */
+    std::string unrest_summary() const override { return m->unrest_seen() ? m->unrest_summary() : std::string(); }   /* D102 / D103 */
+    void set_unrest(int mode) override { m->set_unrest_mode(mode); }   /* tp8 loop D103 */
+    int  unrest_mode() const override { return m->unrest_mode(); }   /* tp8 loop D103 */
     int64_t ckpt_evictions() const override { return m->stats().ckpt_evictions; }
     CkptCounts ckpt_counts() const override {
         const auto& st = m->stats();

@@ -519,7 +519,8 @@ std::string PrefixCache::unrest_summary() const {   /* tp8 loop D102 */
                "made (%lld entries), %lld entries live (%lld fresh, cap %lld), %lld snapshot attachments, %lld hits resumed over an "
                "overlay taking %lld entries from it, %lld reservations refused at another request's snapshot, %lld snapshots retired by "
                "the cap, %lld inserts sent to F72's rule",
-               unrest_, unrest_ == 3 ? "UNR3 overlays" : "F72's rule", (long long)s.unrested, (long long)s.unr3_overlays,
+               unrest_, unrest_ == 3 ? "UNR3 overlays" : unrest_ == 1 ? "F72's rule" : "off now (tp8 loop D103)", (long long)s.unrested,
+               (long long)s.unr3_overlays,
                (long long)s.unr3_entries, (long long)s.unr3_live, (long long)s.unr3_fresh, (long long)unr3_cap(),
                (long long)s.unr3_attached, (long long)s.unr3_resumed, (long long)s.unr3_substituted, (long long)s.unr3_refused,
                (long long)s.unr3_capped, (long long)s.unr3_fallback);
@@ -1648,6 +1649,11 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
                       (long long)pos, (unsigned long long)session, (unsigned long long)existing->second.owner);
             return RAD_E_FULL;
         }
+        /* tp8 loop D103 (fn4 pc_unrest): an overlay left on this snapshot from a UNR3 run before a reset that kept it (handed out /
+         * reserved at that step) belongs to the request that computed it: another request's save into this slot leaves the slot
+         * resting on the cache's copies (mode 0 / 1's), so the overlay goes now. Never set unless a mode-3 run made one. */
+        if (unrest_ != 3 && existing->second.overlay != 0 && existing->second.owner != session)
+            unr3_detach(existing->second, prefix);
         /* tp8 loop D98: the slot will hold this request's state (computed over its own path): it owns the snapshot from the commit
          * on, unsealed until its publish */
         if (exact_) existing->second.next_owner = existing->second.owner != session ? session : 0;
