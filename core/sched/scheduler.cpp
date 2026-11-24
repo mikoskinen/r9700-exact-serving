@@ -1942,6 +1942,19 @@ void Scheduler::cap_seq_note(int64_t max_seqs) {
              cap_now_, cap_now_, (long long)max_seqs, cap_now_);
 }
 
+/* IDEAS lever VBA: a verify of n_spec head drafts that accepted `accepted` -- each evaluated position's conditional
+ * acceptance moves toward the outcome with a half-life of kVbaHalf verifies (prior 0.5 before its first) */
+void Scheduler::vba_observe(SchedReq& s, int32_t n_spec, int32_t accepted) {
+    constexpr double kVbaHalf = 32.0;
+    static const double alpha = 1.0 - std::pow(0.5, 1.0 / kVbaHalf);
+    const int32_t k = std::min<int32_t>(n_spec, RAD_SCHED_MAX_SPEC);
+    for (int32_t j = 0; j < k && j <= accepted; ++j) {   /* position j is evaluated only if every earlier one held */
+        const double x = j < accepted ? 1.0 : 0.0;
+        const double a = s.vba_a[j] > 0.0f ? (double)s.vba_a[j] : 0.5;
+        s.vba_a[j] = (float)std::max(1e-4, a + (x - a) * alpha);
+    }
+}
+
 int64_t Scheduler::cap_rows(StepPlan& p, bool ahead) {
     int64_t seqs = 0, drafts = 0;
     int32_t top = 0;
@@ -1990,7 +2003,59 @@ int64_t Scheduler::cap_rows(StepPlan& p, bool ahead) {
      * Qwen loop round 14 (QUEUE Q33, FINDINGS F42): the threshold still meets two depths in a step when a request reaches
      * --max-model-len (scheduler's spare = ctx_limit - 1 - n_computed caps its drafts: q 4 beside q 5 at <= 6 sequences,
      * lim2 2 of 8 passes differ) -- switch draft_uni 1 takes the same cut at every start. */
-    if (seqs > 1 && top > 0 && (fn4::draft_dmask() != 0 || fn4::draft_uni() != 0) && !draft_.adaptive()) {
+    /* IDEAS lever VBA (fn4 draft_vba = P): the step's decode entries verify P rows in all -- each keeps one, the P - seqs
+     * draft rows go to the (sequence, position) pairs of the highest JOINT survival (the product of the sequence's
+     * conditional acceptances up to that position; prior 0.5 a position), ties to the shallower position, then plan order
+     * -- the greedy causal frontier of Hyperflare's packed verification (HYPERFLARE-IDEAS row 6). Each entry is cut to its
+     * pairs (a prefix of its proposal, as every cap here cuts it); never deepened. Depths then differ inside a step, which
+     * the plugins serve in each sequence's alone forms under the same switch (rad_arch.h vba_uneven); draft_uni's
+     * one-depth cut is not taken under it. Drafting only: the verify emits the target's tokens (rule B). */
+    const int vba = fn4::draft_vba();
+    if (vba > 0 && seqs > 1 && top > 0 && !draft_.adaptive()) {
+        struct Pair { double v; int32_t d; int32_t e; };
+        std::vector<Pair> pr;
+        std::vector<StepEntry*> ents;
+        for (StepEntry& e : p.e) {
+            if (e.is_prefill) continue;
+            const int32_t ei = (int32_t)ents.size();
+            ents.push_back(&e);
+            const SchedReq* sq = e.slot >= 0 && (size_t)e.slot < reqs_.size() ? reqs_[(size_t)e.slot].get() : nullptr;
+            double v = 1.0;
+            for (int32_t d = 0; d < e.n_spec; ++d) {
+                const float a = sq && !e.ngram ? sq->vba_a[d] : 0.0f;
+                v *= a > 0.0f ? (double)a : 0.5;
+                pr.push_back(Pair{ v, d, ei });
+            }
+        }
+        const int64_t want = std::max<int64_t>(0, (int64_t)vba - seqs);
+        if ((int64_t)pr.size() > want) {
+            std::stable_sort(pr.begin(), pr.end(), [](const Pair& x, const Pair& y) {
+                return x.v != y.v ? x.v > y.v : x.d != y.d ? x.d < y.d : x.e < y.e;
+            });
+            std::vector<int32_t> keep(ents.size(), 0);
+            for (int64_t i = 0; i < want; ++i) keep[(size_t)pr[(size_t)i].e] = std::max(keep[(size_t)pr[(size_t)i].e],
+                                                                                         pr[(size_t)i].d + 1);
+            const int64_t before = cut;
+            int32_t lo = INT32_MAX, hi = 0;
+            for (size_t i = 0; i < ents.size(); ++i) {
+                if (keep[i] < ents[i]->n_spec) trim(*ents[i], keep[i]);
+                lo = std::min(lo, ents[i]->n_spec);
+                hi = std::max(hi, ents[i]->n_spec);
+            }
+            p.n_tok -= cut - before;
+            rows -= cut - before;
+            drafts -= cut - before;
+            top = hi;
+            p.n_spec = hi;
+            ++vba_n_[0];
+            vba_n_[1] += cut - before;
+            if (lo != hi) ++vba_n_[2];
+            if (vba_n_[0] % 4096 == 1)
+                RAD_INFO("fn4 draft_vba %d (IDEAS lever VBA): %lld steps allocated, %lld drafts cut, %lld steps at two depths "
+                         "or more", vba, (long long)vba_n_[0], (long long)vba_n_[1], (long long)vba_n_[2]);
+        }
+    }
+    if (seqs > 1 && top > 0 && (fn4::draft_dmask() != 0 || fn4::draft_uni() != 0) && !draft_.adaptive() && vba <= 0) {
         int32_t lo = top;
         for (const StepEntry& e : p.e)
             if (!e.is_prefill) lo = std::min(lo, e.n_spec);
@@ -5675,6 +5740,7 @@ int Scheduler::commit(StepResult& res) {
 
             if (e.n_spec > 0) {
                 draft_.observe(e.n_spec, a);
+                if (!e.ngram) vba_observe(s, e.n_spec, a);   /* IDEAS lever VBA's estimate (harmless off) */
                 if (e.ngram) { acc_look_d_ += e.n_spec; acc_look_a_ += a; }
                 else         { acc_head_d_ += e.n_spec; acc_head_a_ += a; }
                 /* And this sequence's own estimate under the adaptive window, only when the head
