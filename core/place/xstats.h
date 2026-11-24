@@ -221,4 +221,28 @@ private:
  * missing or unreadable file and RAD_E_INVAL on one that is not this format. */
 int xs_profile_load(const std::string& path, std::vector<RadFileProfile>* out, int32_t* n_trunk);
 
+/* Lever DCH (tp8 DRAFTER track round 186): RADIANCE_DRAFT_COLD=FILE, a radiance-expert-stats/1 file, names a draft
+ * head's COLD routed experts -- each (layer, expert) past the file's n_trunk_layers whose `draft` count is at most
+ * RADIANCE_DRAFT_COLD_MAX (an integer, default 0 = never selected in the file's run), in a layer the file saw
+ * selections in. The planner pins exactly those units in the pinned host pool, read in place at the DeviceZeroCopy
+ * site as --draft-expert-placement host pins all of them (Planner::pin_draft_experts), and the bringup takes their
+ * bytes off the card's expert plane, so the KV cache gets them. Exact: the same stored bytes (the relayout pool
+ * writes a host slot's stored form as it writes a VRAM one), the same kernels; a cold unit's pick reads its bytes
+ * over the link. Unset = nothing (on = false); a file that cannot be read or is not that format is refused at
+ * start (bad = true). Read once a process. */
+struct DraftCold {
+    bool        on = false;
+    bool        bad = false;
+    std::string path;
+    int64_t     max_count = 0;
+    int32_t     n_trunk = -1;
+    int64_t     n_cold = 0;
+    std::vector<std::vector<uint8_t>> cold;   /* [absolute layer][expert]: 1 = cold */
+    bool is(int32_t layer, int32_t expert) const {
+        return on && layer >= 0 && expert >= 0 && (size_t)layer < cold.size() &&
+               (size_t)expert < cold[(size_t)layer].size() && cold[(size_t)layer][(size_t)expert] != 0;
+    }
+};
+const DraftCold& draft_cold();
+
 }  /* namespace rad */

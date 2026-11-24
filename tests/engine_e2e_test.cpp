@@ -2538,6 +2538,81 @@ TEST(force_al_sets_the_acceptance_length_and_the_card_agrees_with_the_host) {
     }
 }
 
+/* Lever FAC (DRAFTER round 189; core/sched/draft_conf.h): dspark_conf + 10^9 under RADIANCE_DRAFT_FORCE_AL reads the
+ * forced table's logits in place of the plane's (here the hashed test source, which differs row by row): with four
+ * sequences in flight every budget cycle (VLV form 2, 2.0 drafts a row) spreads its drafts evenly (the stop line counts
+ * 0 budgets with rows more than one apart); the switch shows the value as set. Without FORCE_AL the same value warns
+ * once and runs its base value, the greedy text the plain run's. */
+TEST(fac_reads_the_forced_table_and_spreads_a_budget_evenly) {
+    REQUIRE(world().ok);
+    std::vector<std::vector<int32_t>> prompts;
+    for (uint64_t i = 0; i < 4; ++i) prompts.push_back(prompt_ids(411 + i, 70 + 19 * i));
+    auto four = [&](int port, std::vector<std::vector<int32_t>>* out) {
+        Call calls[4];
+        for (int i = 0; i < 4; ++i)
+            REQUIRE(calls[i].send(port, "POST", "/completion", completion(prompts[(size_t)i], 96).dump()));
+        for (int i = 0; i < 4; ++i) {
+            std::string body;
+            CHECK_EQ(calls[i].read(&body), 200);
+            const std::vector<int32_t> t = tokens_of(json::parse(body, nullptr, false));
+            CHECK_EQ(t.size(), (size_t)96);
+            if (out) out->push_back(t);
+        }
+    };
+    {
+        Server s;
+        REQUIRE(s.start(world().g31_df2, { "--num-speculative-tokens", "7", "--no-prefix-cache", "--max-num-seqs", "4" },
+                        { "RADIANCE_DEBUG_DRAFT_CONF=1", "RADIANCE_FN4_DSPARK_CONF=1000000320",
+                          "RADIANCE_DRAFT_FORCE_AL=1:1.81,2:2.43,3:2.90,4:3.26,5:3.51,6:3.70,7:3.85" }));
+        Call c;
+        std::string out;
+        CHECK_EQ(c.send(s.port, "GET", "/admin/fn4", "") ? c.read(&out) : -1, 200);
+        CHECK_EQ(json::parse(out, nullptr, false)["switches"].value("dspark_conf", -9), 1000000320);
+        for (int round = 0; round < 2; ++round) four(s.port, nullptr);
+        /* dspark_conf_rows 1: four in flight read no plane -> FAC re-spreads the rows' adaptive windows evenly */
+        int st = 0;
+        (void)post(s.port, "/admin/fn4", json{ { "dspark_conf_rows", 1 }, { "draft_adaptive", 1 } }, &st);
+        CHECK_EQ(st, 200);
+        for (int round = 0; round < 2; ++round) four(s.port, nullptr);
+        CHECK_EQ(s.stop(), 0);
+        const std::string log = s.output();
+        const size_t at = log.find("lever FAC (dspark_conf + 1000000000, DRAFTER round 189) at the stop: ");
+        CHECK(at != std::string::npos);
+        long long n = -1, b = -1, u = -1, w = -1, np = -1, mv = -1, dr = -1;
+        if (at != std::string::npos) {
+            fprintf(stderr, "    %s\n", log.substr(at, log.find('\n', at) - at).c_str());
+            CHECK_EQ(std::sscanf(log.c_str() + at + std::strlen("lever FAC (dspark_conf + 1000000000, DRAFTER round 189) at the stop: "),
+                                 "%lld confidence cycles read the forced table's logits, %lld of them a budget, %lld budgets "
+                                 "with rows' counts more than one apart (on the drafter's own confidences %lld would have "
+                                 "been); %lld cycles without a plane re-spread their windows evenly, %lld rows moved, %lld drafts",
+                                 &n, &b, &u, &w, &np, &mv, &dr), 7);
+        }
+        CHECK(np > 0);   /* the dspark_conf_rows 1 rounds */
+        CHECK(dr > 0);
+        CHECK(n > 0);
+        CHECK(b > 0);
+        CHECK_EQ(u, 0LL);
+        CHECK(w > 0);   /* the hashed plane alone would have spread unevenly: FAC changed the counts */
+        CHECK(!has(log, "the card accepted"));
+    }
+    {
+        /* no FORCE_AL: the base value (320) runs; the plain greedy text */
+        std::vector<std::vector<int32_t>> plain, fac;
+        Server p;
+        REQUIRE(p.start(world().g31_df2, { "--num-speculative-tokens", "0", "--no-prefix-cache" }));
+        for (const auto& q : prompts) plain.push_back(tokens_of(post(p.port, "/completion", completion(q, 96))));
+        CHECK_EQ(p.stop(), 0);
+        Server s;
+        REQUIRE(s.start(world().g31_df2, { "--num-speculative-tokens", "7", "--no-prefix-cache", "--max-num-seqs", "4" },
+                        { "RADIANCE_DEBUG_DRAFT_CONF=1", "RADIANCE_FN4_DSPARK_CONF=1000000320" }));
+        four(s.port, &fac);
+        CHECK_EQ(s.stop(), 0);
+        CHECK(fac == plain);
+        CHECK(has(s.output(), "dspark_conf 320 + 1000000000 (lever FAC) without RADIANCE_DRAFT_FORCE_AL"));
+        CHECK(!has(s.output(), "lever FAC (dspark_conf + 1000000000"));
+    }
+}
+
 /* ds41-acc's confidence gate (dspark_conf; core/sched/draft_conf.h) on DFlash2's block head, with
  * the test source of logits (RADIANCE_DEBUG_DRAFT_CONF: a hashed logit a proposal, so the gate cuts
  * some sequences to nothing, some to a prefix, some not at all): the gate waits for the query pass

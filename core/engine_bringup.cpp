@@ -2599,6 +2599,33 @@ int Engine::plan() {
                          "the card places only the trunk's experts",
                          humanb(draft_max).c_str(), (long long)add);
             }
+        } else if (draft_cold().bad) {
+            return RAD_E_INVAL;   /* lever DCH: RADIANCE_DRAFT_COLD named a file it could not use (logged) */
+        } else if (draft_cold().on) {
+            /* Lever DCH: only the drafter's cold units (xstats.h DraftCold) are pinned in the host pool
+             * (Planner::pin_draft_experts); the pool grows by them and the card's expert plane loses them,
+             * the rest of the drafter staying in it, as above for all of them. */
+            const int64_t MiB = (int64_t)1 << 20;
+            int64_t cold_max = 0;
+            for (const WeightFootprint& wf : wfs) cold_max = std::max(cold_max, wf.draft_cold);
+            if (cold_max > 0) {
+                const int64_t add = align_up(cold_max, MiB) / MiB;
+                cfg_.host_pool_mib += add;
+                for (size_t i = 0; i < facts.size(); ++i) {
+                    if (wfs[i].draft_cold <= 0) continue;
+                    int64_t room = cfg_.host_pool_mib * MiB;
+                    if (cfg_.weights_disk_tier)
+                        room -= file_stage_reserve(wfs[i].layer_unit_max, wfs[i].routed);
+                    WeightFootprint t = wfs[i];
+                    t.draft_experts = wfs[i].draft_cold;   /* the part out of the card's plane */
+                    facts[i].expert_floor = expert_vram_floor_draft_hosted(
+                        t, std::max<int64_t>(room - align_up(wfs[i].draft_cold, MiB), 0));
+                    facts[i].experts = std::max<int64_t>(wfs[i].experts - wfs[i].draft_cold, 0);
+                }
+                RAD_INFO("placement: RADIANCE_DRAFT_COLD (lever DCH) pins %s of cold drafter experts a rank in the "
+                         "host pool; --host-pool-mib grows by %lld to hold them, and the card places the trunk's "
+                         "experts and the drafter's other ones", humanb(cold_max).c_str(), (long long)add);
+            }
         }
         /* The n-gram table was counted off the card; on it, every rank holds the whole table. */
         if (cfg_.ngram_resolved == TablePlacement::Vram)

@@ -8,9 +8,12 @@
 #include <chrono>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <mutex>
 #include <set>
+#include <string>
 #include <unistd.h>
 
 namespace rad {
@@ -559,6 +562,92 @@ int xs_profile_load(const std::string& path, std::vector<RadFileProfile>* out, i
         RAD_INFO("--expert-profile: %lld decode-hot entries over %zu layers from %s",
                  (long long)kept, rows.size(), path.c_str());
     return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ lever DCH (RADIANCE_DRAFT_COLD) */
+
+static DraftCold draft_cold_load() {
+    DraftCold d;
+    const char* p = std::getenv("RADIANCE_DRAFT_COLD");
+    if (!p || !*p) return d;
+    d.path = p;
+    if (const char* m = std::getenv("RADIANCE_DRAFT_COLD_MAX")) {
+        char* end = nullptr;
+        const long long v = std::strtoll(m, &end, 10);
+        if (!*m || end == m || *end || v < 0) {
+            RAD_ERR("RADIANCE_DRAFT_COLD_MAX=%s is not a count >= 0", m);
+            d.bad = true;
+            return d;
+        }
+        d.max_count = v;
+    }
+    FILE* f = std::fopen(p, "r");
+    if (!f) {
+        RAD_ERR("RADIANCE_DRAFT_COLD: cannot read %s: %s", p, std::strerror(errno));
+        d.bad = true;
+        return d;
+    }
+    std::string text;
+    char buf[1 << 16];
+    while (const size_t n = std::fread(buf, 1, sizeof buf, f)) text.append(buf, n);
+    std::fclose(f);
+    nlohmann::json j;
+    try { j = nlohmann::json::parse(text); }
+    catch (const nlohmann::json::exception& e) {
+        RAD_ERR("RADIANCE_DRAFT_COLD: %s is not JSON: %s", p, e.what());
+        d.bad = true;
+        return d;
+    }
+    if (!j.is_object() || j.value("format", "") != "radiance-expert-stats/1" ||
+        !j.contains("counts") || !j["counts"].contains("draft") || !j["counts"]["draft"].is_array() ||
+        !j.contains("n_trunk_layers") || !j["n_trunk_layers"].is_number_integer()) {
+        RAD_ERR("RADIANCE_DRAFT_COLD: %s is not a radiance-expert-stats/1 file with draft counts", p);
+        d.bad = true;
+        return d;
+    }
+    d.n_trunk = j["n_trunk_layers"].get<int32_t>();
+    const auto& rows = j["counts"]["draft"];
+    d.cold.assign(rows.size(), {});
+    std::string per;
+    for (size_t l = 0; l < rows.size(); ++l) {
+        if ((int64_t)l < d.n_trunk || !rows[l].is_array() || rows[l].empty()) continue;
+        uint64_t sum = 0;
+        for (const auto& c : rows[l])
+            if (c.is_number_unsigned() || c.is_number_integer()) sum += c.get<uint64_t>();
+        if (sum == 0) continue;   /* no selections seen in this layer: no evidence, nothing cold */
+        auto& row = d.cold[l];
+        row.assign(rows[l].size(), 0);
+        int64_t n = 0;
+        for (size_t e = 0; e < rows[l].size(); ++e) {
+            const auto& c = rows[l][e];
+            if (!(c.is_number_unsigned() || c.is_number_integer())) continue;
+            if ((int64_t)c.get<uint64_t>() <= d.max_count) { row[e] = 1; ++n; }
+        }
+        d.n_cold += n;
+        per += (per.empty() ? "" : ", ") + std::to_string(l) + ": " + std::to_string(n) + " of " +
+               std::to_string(rows[l].size()) + " (" + std::to_string((unsigned long long)sum) + " picks)";
+    }
+    d.on = true;
+    RAD_INFO("RADIANCE_DRAFT_COLD (lever DCH): %lld draft-head experts with <= %lld selections in %s -- layer %s",
+             (long long)d.n_cold, (long long)d.max_count, p, per.empty() ? "none" : per.c_str());
+    return d;
+}
+
+/* Read once a process in serving (the env does not change); re-read when RADIANCE_DRAFT_COLD / _MAX change, which
+ * only a test does. */
+const DraftCold& draft_cold() {
+    static std::mutex mu;
+    static DraftCold d;
+    static std::string key = std::string(1, '\x01');
+    const char* p = std::getenv("RADIANCE_DRAFT_COLD");
+    const char* m = std::getenv("RADIANCE_DRAFT_COLD_MAX");
+    std::string k = std::string(p ? p : "") + '\n' + (m ? m : "");
+    std::lock_guard<std::mutex> g(mu);
+    if (k != key) {
+        d = draft_cold_load();
+        key = k;
+    }
+    return d;
 }
 
 }  /* namespace rad */
