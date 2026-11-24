@@ -88,13 +88,16 @@ static const RadOpSchema kSchemas[] = {
     { "gather_rows", kP, NELEM(kP), kGather, NELEM(kGather), "y[i,:] = x[idx[i],:]" },
     { "scatter_rows", kP, NELEM(kP), kScatter, NELEM(kScatter), "x[idx[i],:] = v[i,:]" },
 };
+/* tp8 loop P85: u8 only -- a pipeline host test (tests/pp_e2e_test.cpp) loads this beside libref in a serving process
+ * (RADIANCE_TEST_HOST_DEVICE_ROWS), where the model's own bf16 / f32 gather_rows must never select it */
+static const RadConstraint kU8[] = { { "dtype", RAD_C_IN, 0, "u8" } };
 static const RadKernelInfo kKernels[] = {
     { .name = "t_rows_gather", .op = "gather_rows", .family = "elem",
       .computes = "byte rows, on the host backend's memory", .shape = "any", .dtypes = "u8",
-      .domain = RAD_DOMAIN_DEVICE, .priority = 0, .launch = t_gather },
+      .domain = RAD_DOMAIN_DEVICE, .priority = 0, .constraints = kU8, .n_constraints = 1, .launch = t_gather },
     { .name = "t_rows_scatter", .op = "scatter_rows", .family = "elem",
       .computes = "byte rows, on the host backend's memory", .shape = "any", .dtypes = "u8",
-      .domain = RAD_DOMAIN_DEVICE, .priority = 0, .launch = t_scatter },
+      .domain = RAD_DOMAIN_DEVICE, .priority = 0, .constraints = kU8, .n_constraints = 1, .launch = t_scatter },
 };
 static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL, "radtest_rows", "0.1",

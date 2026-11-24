@@ -432,8 +432,16 @@ int Registry::commit_(Staged& s, int order) {
         /* The code range decides only the per-card test: on the host backend the rows go even when
          * this dlopen registered no fat binary (no HIP in the build, or the library already
          * mapped by another registry). */
+        /* tp8 loop P85 (a host test only): RADIANCE_TEST_HOST_DEVICE_ROWS=<plugin> keeps that plugin's device rows on the host
+         * backend -- the KV tier transfer test plugin (radtest_rows: byte rows on the host backend's memory, in stream order),
+         * so a pipeline's host tier can run in tests/pp_e2e_test.cpp; a card is never the host backend */
+        const char* keep_rows = std::getenv("RADIANCE_TEST_HOST_DEVICE_ROWS");
+        const bool test_keep = no_device_code_ && n_device > 0 && keep_rows && p.name == keep_rows;
+        if (test_keep)
+            RAD_WARN("kernel plugin '%s': RADIANCE_TEST_HOST_DEVICE_ROWS keeps its %d device kernel(s) on the host backend (a test)",
+                     p.name.c_str(), n_device);
         const bool no_code_here =
-            n_device > 0 &&
+            n_device > 0 && !test_keep &&
             (no_device_code_ ||
              (s.code_to > s.code_from &&
               rad::dev_code_runs(s.code_from, s.code_to, code_device_, &why) == 0));

@@ -74,6 +74,13 @@ public:
                            const std::vector<int32_t>& groups, SlotLayout* out);
     void close();
     bool enabled() const { return enabled_; }
+    /* tp8 loop P85 (lever HKT, the host KV tier on a two-node pipeline): on the follower node the block ids come from the
+     * leader node's frames (its rank 0 chose and reserved them), so this node's rank 0 -- the leader of its own ranks for the
+     * replicated window -- reserves and releases none in a restore. */
+    void set_peer_ids(bool on) { peer_ids_ = on; }
+    /* tp8 loop P85: makes `compute` wait for the last copy out to have landed, so no later pass on it can overwrite a block
+     * before the copy read it (the follower node: the leader frees and reuses a block once its own ranks' copies landed). */
+    int  fence_copy(RadStream compute);
     std::string report() const { return report_; }
 
     /* configure()'s sizes from one entry's bytes on this rank, the longest context and the block
@@ -187,6 +194,7 @@ private:
 
     bool      enabled_ = false;
     bool      leader_ = false;   /* this rank chooses block ids; the others follow */
+    bool      peer_ids_ = false; /* tp8 loop P85: the ids come from the other node's leader (set_peer_ids) */
     bool      warned_ = false;
     /* Separate from `warned_`: an unaddressable id is a broken invariant, not a transfer failure.
      * Logged once, since the pass retries the refusal every tick. */

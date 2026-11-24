@@ -336,7 +336,21 @@ int Engine::pp_check() {
         RAD_INFO("two-node pipeline: RADIANCE_PP_PREFIX_CACHE=0: prefix caching off on this node (tp8 S4's rule), the "
                  "prefill chunks planned as the cache's");
     }
-    if (cfg_.prefix_cache_mib > 0) {
+    /* tp8 loop P85 (lever HKT): RADIANCE_KV_TIER_PAIR=1 (both nodes: the rendezvous compares it) keeps the host KV tier; its
+     * copies cross as kTier frames (pp_tier_send / pp_tier_apply). Unset = the tier off, as before. */
+    const char* hkt = std::getenv("RADIANCE_KV_TIER_PAIR");
+    pp_kv_tier_ = hkt && !std::strcmp(hkt, "1") && cfg_.prefix_cache && cfg_.prefix_cache_mib > 0;
+    if (hkt && !std::strcmp(hkt, "1") && !pp_kv_tier_)
+        RAD_WARN("two-node pipeline: RADIANCE_KV_TIER_PAIR=1 is not taken: it needs the prefix cache on and --prefix-cache-mib "
+                 "> 0 (tp8 loop P85)");
+    if (pp_kv_tier_) {
+        decide("--prefix-cache-mib", "the prefix cache's host KV tier on (RADIANCE_KV_TIER_PAIR=1)",
+               "a two-node pipeline node with lever HKT (tp8 loop P85): the leader's tier copies cross as kTier frames in "
+               "their issue order and the follower runs them on its own ranks; both nodes pin the same slot count");
+        RAD_INFO("two-node pipeline: RADIANCE_KV_TIER_PAIR=1 -- the prefix cache's host KV tier stays on (--prefix-cache-mib "
+                 "%lld): the leader plans it as one machine does, every copy its ranks issue crosses in issue order and the "
+                 "follower runs it on its own layers' blocks (tp8 loop P85, lever HKT)", (long long)cfg_.prefix_cache_mib);
+    } else if (cfg_.prefix_cache_mib > 0) {
         cfg_.prefix_cache_mib = 0;
         decide("--prefix-cache-mib 0", "the prefix cache's host KV tier off",
                "a two-node pipeline node (tp8 S6): the tier's block copies are not carried to the "
@@ -1437,6 +1451,10 @@ void Engine::pp_close(const char* why) {
     pp_link_->close(why);
     RAD_INFO("two-node pipeline: link closed (%s); %lld steps and %lld builds shipped", why,
              (long long)pp_steps_shipped_, (long long)pp_builds_shipped_);
+    if (pp_kv_tier_ && pp_leader())   /* tp8 loop P85 */
+        RAD_INFO("two-node pipeline: host KV tier (lever HKT, tp8 loop P85): %lld write-back batch(es) of %lld entries and %lld "
+                 "restore chain(s) of %lld entries sent to the follower", (long long)pp_tier_frames_[0],
+                 (long long)pp_tier_jobs_[0], (long long)pp_tier_frames_[1], (long long)pp_tier_jobs_[1]);
 }
 
 /* ================================================================== tp8 S6: checkpoints, the KV-copy check */
@@ -1547,6 +1565,145 @@ int Engine::pp_ck_apply(const int32_t* q, int32_t n, bool save) {
         i += H + ns + nw;
     }
     return i == n ? RAD_OK : RAD_E_STATE;
+}
+
+/* ================================================================== tp8 loop P85: the host KV tier on the pair (lever HKT) */
+/* Both nodes, before the tier is pinned: each its slot count (--prefix-cache-mib over its own slot bytes: its own layers'
+ * shards) and copy batch (TierExec::sizes over its own entry); both take the least, so a slot id and a batch the leader hands
+ * out are this node's too. */
+int Engine::pp_tier_agree(int64_t* slots, int64_t* max_copy) {
+    if (!pp_link_) return RAD_OK;
+    net::Facts f, theirs;
+    f.add("tier slots", std::to_string(*slots));
+    f.add("tier copy", std::to_string(*max_copy));
+    std::string err;
+    if (net::exchange(*pp_link_, net::kTierCap, f, &theirs, pp_link_->opts().connect_ms, &err) < 0) {
+        RAD_ERR("two-node pipeline: the host KV tier's sizes were not exchanged (tp8 loop P85): %s", err.c_str());
+        return RAD_E_IO;
+    }
+    auto num = [&](const char* k) -> long long {
+        const std::string* t = theirs.find(k);
+        char* end = nullptr;
+        const long long v = t ? std::strtoll(t->c_str(), &end, 10) : -1;
+        return t && end && !*end ? v : -1;
+    };
+    const long long ps = num("tier slots"), pc = num("tier copy");
+    if (ps <= 0 || pc <= 0 || *slots <= 0 || *max_copy <= 0) {
+        pp_link_->fail("the host KV tier's sizes do not agree");
+        RAD_ERR("two-node pipeline: the host KV tier (RADIANCE_KV_TIER_PAIR=1, tp8 loop P85): this node %lld slots / %lld "
+                "entries a copy, the %s %lld / %lld -- both need a host tier (--prefix-cache-mib on both nodes)",
+                (long long)*slots, (long long)*max_copy, pp_leader() ? "follower" : "leader", ps, pc);
+        return RAD_E_STATE;
+    }
+    const int64_t mine = *slots, mc = *max_copy;
+    *slots = std::min<int64_t>(mine, (int64_t)ps);
+    *max_copy = std::min<int64_t>(mc, (int64_t)pc);
+    RAD_INFO("two-node pipeline: the host KV tier holds %lld slots on both nodes (this node's --prefix-cache-mib gives %lld, the "
+             "%s's %lld), copies of up to %lld entries (tp8 loop P85, lever HKT)", (long long)*slots, (long long)mine,
+             pp_leader() ? "follower" : "leader", ps, (long long)*max_copy);
+    return RAD_OK;
+}
+
+/* The leader: a copy its ranks just issued -- a write-back batch (restore false) or a restore chain -- as one kTier frame:
+ * [restore, jobs, groups, then per job its host slot and one block id a cached group], the jobs that carry blocks only (a
+ * restore chain past rank 0's reservation cut carries none). Sent in issue order, before any step frame planned after it. */
+int Engine::pp_tier_send(bool restore, const std::vector<TierJob>& jobs, const std::vector<char>* ok) {
+    if (!pp_link_ || !pp_kv_tier_ || !pp_leader()) return RAD_OK;
+    const size_t ng = ranks_[0]->prefix.entry_groups().size();
+    std::vector<int32_t> w(3, 0);
+    w[0] = restore ? 1 : 0;
+    w[2] = (int32_t)ng;
+    int32_t n = 0;
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        const TierJob& j = jobs[i];
+        if (j.blocks.size() != ng || j.host_slot < 0 || (ok && (i >= ok->size() || !(*ok)[i]))) continue;
+        w.push_back(j.host_slot);
+        w.insert(w.end(), j.blocks.begin(), j.blocks.end());
+        ++n;
+    }
+    if (n == 0) return RAD_OK;
+    w[1] = n;
+    const int k = restore ? 1 : 0;
+    const int st = pp_link_->send(net::kTier, (uint64_t)(pp_tier_frames_[0] + pp_tier_frames_[1]), (uint64_t)k, w.data(),
+                                  (int64_t)(w.size() * sizeof(int32_t)));
+    if (st < 0) {
+        RAD_ERR("two-node pipeline: a host KV tier %s of %d entries could not be sent to the follower: %s (tp8 loop P85)",
+                restore ? "restore" : "write-back", (int)n, pp_link_->why().c_str());
+        return st;
+    }
+    ++pp_tier_frames_[k];
+    pp_tier_jobs_[k] += n;
+    return RAD_OK;
+}
+
+/* The follower, at the frame's receipt (in the leader's issue order, before every later frame's pass): the copy on each
+ * of its ranks. A write-back reads only blocks the leader published (committed: their passes ran here before the leader
+ * could plan it); the previous batch is landed first (one copy region a rank), and every later pass on the rank waits for
+ * this one, since the leader frees and reuses a block once its own ranks' copies landed. A restore writes the ids the
+ * leader reserved and makes the rank's stream wait for it, as on the leader. */
+int Engine::pp_tier_apply(const std::vector<uint8_t>& body, uint64_t seq) {
+    const size_t nw = body.size() / sizeof(int32_t);
+    std::vector<int32_t> w(nw);
+    if (nw) std::memcpy(w.data(), body.data(), nw * sizeof(int32_t));
+    const size_t ng = ranks_[0]->prefix.entry_groups().size();
+    if (!pp_kv_tier_ || !ranks_[0]->tierx.enabled()) {
+        RAD_ERR("follower: a host KV tier frame %llu arrived, but this node's tier is off (RADIANCE_KV_TIER_PAIR=1 and "
+                "--prefix-cache-mib on both nodes; tp8 loop P85)", (unsigned long long)seq);
+        return RAD_E_STATE;
+    }
+    if (nw < 3 || w[2] != (int32_t)ng || w[1] < 0 || nw != 3 + (size_t)w[1] * (1 + ng)) {
+        RAD_ERR("follower: host KV tier frame %llu is damaged (%zu words, %d entries of %d groups; this node's entry has %zu)",
+                (unsigned long long)seq, nw, nw >= 3 ? (int)w[1] : -1, nw >= 3 ? (int)w[2] : -1, ng);
+        return RAD_E_STATE;
+    }
+    const bool restore = w[0] != 0;
+    /* RADIANCE_PP_TEST_TIER_SKIP=1 (this node, a test's negative control): the restores are dropped, so the follower's blocks
+     * keep what was there -- the host case must then see other tokens */
+    static const bool skip = [] { const char* v = std::getenv("RADIANCE_PP_TEST_TIER_SKIP"); return v && !std::strcmp(v, "1"); }();
+    if (skip && restore) {
+        ++pp_tier_frames_[1];
+        pp_tier_jobs_[1] += w[1];
+        return RAD_OK;
+    }
+    std::vector<TierJob> jobs((size_t)w[1]);
+    const int32_t* q = w.data() + 3;
+    for (TierJob& j : jobs) {
+        j.kind = restore ? TierJob::Kind::ToDevice : TierJob::Kind::WriteBack;
+        j.host_slot = *q++;
+        j.blocks.assign(q, q + ng);
+        q += ng;
+    }
+    int st = RAD_OK;
+    for (auto& rk : ranks_) {
+        if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
+        RadStream s = rk->ctx.stream();
+        if (!restore) {
+            int cs = rk->tierx.copy_state();
+            if (cs == 0) cs = rk->tierx.wait_copy();
+            if (cs < 0) { st = cs; RAD_ERR("follower: rank %d's previous host KV tier copy failed", rk->index); break; }
+            if ((st = rk->tierx.issue_copy(jobs, s)) < 0 || (st = rk->tierx.fence_copy(s)) < 0) {
+                RAD_ERR("follower: rank %d could not copy %zu host KV tier entries out: %s", rk->index, jobs.size(),
+                        rad_strerror(st));
+                break;
+            }
+        } else {
+            std::vector<char> ok;
+            st = rk->tierx.issue_restore(jobs, s, &ok);
+            size_t good = 0;
+            while (good < ok.size() && ok[good]) ++good;
+            if (st < 0 || good != jobs.size()) {
+                RAD_ERR("follower: rank %d restored %zu of %zu host KV tier entries: %s", rk->index, good, jobs.size(),
+                        rad_strerror(st < 0 ? st : RAD_E_STATE));
+                st = st < 0 ? st : RAD_E_STATE;
+                break;
+            }
+        }
+    }
+    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    if (st < 0) return st;
+    ++pp_tier_frames_[restore ? 1 : 0];
+    pp_tier_jobs_[restore ? 1 : 0] += (int64_t)jobs.size();
+    return RAD_OK;
 }
 
 /* CRC-32C of a copied layer's blocks [first, first + count) on rank 0 (its stream drained first); today's check passes
@@ -2061,6 +2218,13 @@ int Engine::follower_loop() {
             if (pp_kv_check_recv(m.body, m.h.seq, m.h.aux) < 0) return fail_loop(RAD_E_STATE);
             return RAD_OK;
         }
+        if (m.h.kind == net::kTier) {   /* tp8 loop P85 (lever HKT): the leader's host KV tier copy, run here at receipt */
+            if (const int ts = pp_tier_apply(m.body, m.h.seq); ts < 0) {
+                pp_link_->fail(fmt("the follower could not run host KV tier frame %llu", (unsigned long long)m.h.seq));
+                return fail_loop(ts);
+            }
+            return RAD_OK;
+        }
         pp_link_->fail(fmt("the follower got a %s frame while serving", net::frame_name(m.h.kind)));
         return fail_loop(RAD_E_IO);
     };
@@ -2544,6 +2708,10 @@ int Engine::follower_loop() {
                         RAD_INFO("follower: %lld checkpoint restore(s) and %lld save(s) mirrored from the leader's steps, %lld "
                                  "window block(s) in them (tp8 S6)", (long long)pp_ck_done_[0], (long long)pp_ck_done_[1],
                                  (long long)pp_ck_rows_);
+                    if (pp_kv_tier_)   /* tp8 loop P85 */
+                        RAD_INFO("follower: host KV tier (lever HKT, tp8 loop P85): %lld write-back batch(es) of %lld entries and "
+                                 "%lld restore chain(s) of %lld entries run from the leader's frames", (long long)pp_tier_frames_[0],
+                                 (long long)pp_tier_jobs_[0], (long long)pp_tier_frames_[1], (long long)pp_tier_jobs_[1]);
                     if (fol_order && !segs.empty())
                         RAD_INFO("follower: frame order over the run (RADIANCE_PP_FOL_ORDER=%d, tp8 loop D15): %lld decode "
                                  "frames waited between segments for their X1, %lld went before an older waiting frame, %lld "
@@ -2569,6 +2737,10 @@ int Engine::follower_loop() {
             if (pff) pff->stop();   /* tp8 loop P22 / P22b */
             RAD_INFO("follower: the leader stopped (%s) after %lld steps, during a pass's segments; this node stops too",
                      pp_link_->why().c_str(), (long long)steps);
+            if (pp_kv_tier_)   /* tp8 loop P85 */
+                RAD_INFO("follower: host KV tier (lever HKT, tp8 loop P85): %lld write-back batch(es) of %lld entries and %lld "
+                         "restore chain(s) of %lld entries run from the leader's frames", (long long)pp_tier_frames_[0],
+                         (long long)pp_tier_jobs_[0], (long long)pp_tier_frames_[1], (long long)pp_tier_jobs_[1]);
             reserve_line("over the run");
             loop_status_.store(RAD_OK, std::memory_order_release);
             stopping_.store(true, std::memory_order_release);

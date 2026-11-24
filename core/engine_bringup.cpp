@@ -4678,10 +4678,27 @@ int Engine::configure_kv() {
             tc.ckpt_bytes      = ck_slot_bytes;
             tc.ckpt_slots      = ck_store_.capacity();
             tc.block_tokens    = ranks_[0]->prefix.block_size();
+            /* tp8 loop P85 (lever HKT): on a pipeline node both nodes pin the same slot count (the least of their
+             * --prefix-cache-mib over their own slot bytes) and copy in the same batches (the least), so a slot id and a
+             * batch the leader hands out are the follower's too */
+            int64_t hkt_copy = 0;
+            if (pp_link_ && pp_kv_tier_) {
+                int64_t slots = slot_bytes > 0 ? tc.host_cap_bytes / slot_bytes : 0;
+                hkt_copy = TierExec::sizes(entry_bytes, cfg_.max_ctx > 0 ? cfg_.max_ctx : meta_.n_ctx_train,
+                                           ranks_[0]->prefix.block_size()).max_copy;
+                RAD_TRY(pp_tier_agree(&slots, &hkt_copy));
+                tc.host_cap_bytes = slots * slot_bytes;
+            }
 
             /* Policy on rank 0 (a session is not sharded); every rank moves its own shard. */
             IdleTiers& T = ranks_[0]->tiers;
             RAD_TRY(T.configure(tc));
+            if (pp_link_ && pp_kv_tier_ && !T.host_on()) {
+                RAD_ERR("two-node pipeline: the host KV tier (RADIANCE_KV_TIER_PAIR=1, tp8 loop P85) could not pin %s on this "
+                        "node; the other node's tier would copy into slots this one does not hold. Lower --prefix-cache-mib on "
+                        "both nodes or start without RADIANCE_KV_TIER_PAIR", humanb(tc.host_cap_bytes).c_str());
+                return RAD_E_NOMEM;
+            }
             T.set_model(meta_.name && meta_.name[0] ? meta_.name : "(unnamed)");
             if (T.host_on()) {
                 /* A conversation longer than the tier keeps only its start on the host; the rest
@@ -4726,7 +4743,9 @@ int Engine::configure_kv() {
                     entry_bytes, cfg_.max_ctx > 0 ? cfg_.max_ctx : meta_.n_ctx_train,
                     ranks_[0]->prefix.block_size());
                 const int max_batch = tz.max_batch;
-                const int64_t max_copy = tz.max_copy, max_chain = tz.max_chain;
+                /* tp8 loop P85: the agreed copy batch on a pipeline node (<= this node's own) */
+                const int64_t max_copy = hkt_copy > 0 ? std::min<int64_t>(hkt_copy, tz.max_copy) : tz.max_copy,
+                              max_chain = tz.max_chain;
                 bool all = true;
                 for (auto& r : ranks_) {
                     /* Configure on the rank's own device (rad_dev_alloc uses the current one; a
@@ -4746,7 +4765,19 @@ int Engine::configure_kv() {
                     }
                 }
                 RAD_TRY(rad_dev_set(ranks_[0]->device));
-                if (!all) {
+                if (!all && pp_link_ && pp_kv_tier_) {
+                    RAD_ERR("two-node pipeline: the host KV tier (RADIANCE_KV_TIER_PAIR=1, tp8 loop P85) has no transfer on "
+                            "this node's ranks; start both nodes without RADIANCE_KV_TIER_PAIR");
+                    return RAD_E_UNSUPPORTED;
+                }
+                if (all && pp_link_ && pp_kv_tier_ && !pp_leader()) {
+                    /* tp8 loop P85: the follower node runs the leader's copies only (pp_tier_apply): its ranks write the
+                     * block ids the leader reserved, and nothing here plans, reports or drops */
+                    for (auto& r : ranks_) r->tierx.set_peer_ids(true);
+                    RAD_INFO("%s", ranks_[0]->tierx.report().c_str());
+                    RAD_INFO("two-node pipeline: this follower's host KV tier runs the leader's copies on its own layers' "
+                             "blocks (%lld slots, tp8 loop P85)", (long long)T.arena().capacity());
+                } else if (!all) {
                     /* The mover is off but the bookkeeping stays: close() forgets the entry and
                      * snapshot sizes that session sizes are computed from, so re-configure with
                      * zero caps. */

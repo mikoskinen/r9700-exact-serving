@@ -2737,6 +2737,10 @@ void Engine::tier_tick() {
                 if (st < 0) P.copy_st[i] = st;
             }
             if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
+            /* tp8 loop P85 (lever HKT): the follower node's part, in issue order (nothing without the lever); not a batch a
+             * rank here refused at issue -- it fails whole and its slots go back, so the follower has nothing to copy */
+            if (std::none_of(P.copy_st.begin(), P.copy_st.end(), [](int v) { return v < 0; }))
+                (void)pp_tier_send(false, P.copy, nullptr);
         }
     }
 
@@ -2811,6 +2815,9 @@ bool Engine::flush_copies() {
             if (st < 0) P.copy_st[i] = st;
         }
         if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
+        /* tp8 loop P85 (lever HKT): as in tier_tick, not a batch a rank here refused at issue */
+        if (std::none_of(P.copy_st.begin(), P.copy_st.end(), [](int v) { return v < 0; }))
+            (void)pp_tier_send(false, P.copy, nullptr);
     }
     return landed;
 }
@@ -2977,7 +2984,8 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
      * Every rank restores its own shard. Rank 0's TierExec holds the policy: it allocates the
      * blocks and reports the job, and the others follow into the same block ids. A failure only
      * shortens the prefix, so no error is returned. */
-    if (ranks_[0]->tierx.enabled()) {
+    /* tp8 loop P85: not on a pipeline's follower node, which plans nothing (its tier runs the leader's copies) */
+    if (ranks_[0]->tierx.enabled() && !(pp_link_ && !pp_leader())) {
         auto* b = static_cast<PCBinding<PrefixCache>*>(pc_iface_.get());
         /* Called inside Scheduler::step() under its lock, which makes touching the cache and rank
          * 0's manager safe; nothing here may call back into the scheduler. */
@@ -3012,6 +3020,8 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
             }
             /* Back to rank 0's device: the admission continues by growing rank 0's pool. */
             if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+            /* tp8 loop P85 (lever HKT): the chain rank 0 reserved, to the follower node before the step that reads it */
+            (void)pp_tier_send(true, jobs, nullptr);
             ranks_[0]->tierx.report_pass(jobs, ok, rad_mono_ns());
             /* Rebind every entry that came back, not only the leading run: the tiers already
              * marked each resident at its new blocks. A job's blocks are one per entry slot. */

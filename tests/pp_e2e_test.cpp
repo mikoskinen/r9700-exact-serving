@@ -14753,3 +14753,230 @@ TEST(d96b_lso_and_lba_switched_while_pieces_are_in_flight_serve_one_process_toke
     CHECK_EQ(bad.load(), 0);
     CHECK(n > 0);
 }
+
+/* tp8 loop P85 (lever HKT, RADIANCE_KV_TIER_PAIR=1 on both nodes + --prefix-cache-mib): the prefix cache's host KV tier on the
+ * pair. A session S is answered and cached (its finished conversation copied to the host tier at once, the follower's layers by
+ * the leader's kTier frames), unrelated fillers then push it out of VRAM (the pool's own size, the arm's start report), and S's
+ * follow-up F comes back from the host tier: a restore chain the leader reserved, run on both nodes before F's step. Then three
+ * at once (another follow-up of S, a filler, a new session). Arms: 2 lanes W(0,2); 3 lanes W(1,3) (wrap-around) with the llama KV
+ * copy checked; BEST's shape 4 lanes BG 2 at W(1,3). Every token = one process's (default pool, no tier: a host-tier hit is the
+ * cold run's bytes, rule A), both nodes exit 0, no E line, the follower ran every frame the leader sent (write-backs and restore
+ * chains, counted on both stop lines), F hit its prefix (attention-cached tokens), the KV copy byte-equal. Negative control
+ * (RADIANCE_PP_TEST_TIER_SKIP=1 on the follower: it drops the restores): F's tokens differ. */
+namespace {
+struct P85Set { std::vector<int32_t> s, f, g, t; std::vector<std::vector<int32_t>> fill; };
+P85Set p85_set(long long n) {
+    P85Set d;
+    d.s = prompt_ids(851, (size_t)std::min<long long>(900, (long long)(0.22 * (double)n)));
+    d.f = d.s;
+    for (int32_t x : prompt_ids(852, 40)) d.f.push_back(x);
+    d.g = d.s;
+    for (int32_t x : prompt_ids(853, 30)) d.g.push_back(x);
+    d.t = prompt_ids(854, 200);
+    const size_t fl = (size_t)std::min<long long>(950, (long long)(0.34 * (double)n));
+    long long put = (long long)d.s.size();
+    for (uint64_t k = 0; put < (long long)(1.6 * (double)n) && k < 64; ++k) {
+        d.fill.push_back(prompt_ids(860 + k, fl));
+        put += (long long)fl;
+    }
+    return d;
+}
+/* The host backend has no device-domain byte-row gather / scatter (libref's are host-domain), so the tier's transfer would be
+ * off: a home beside the build's with the KV tier transfer test plugin (core/plugin/testplugin/tierrows.cc, radtest_rows: u8 rows
+ * only, in stream order) as a kernel library, named after libref -- what mem_test's transfer case loads by path. */
+std::vector<std::string> p85_tier_args() {
+    static tiny::TempDir d("pp_p85_home");
+    static const bool made = [] {
+        const std::string k = d / "kernels";
+        return d.ok() && ::mkdir(k.c_str(), 0755) == 0 &&
+               ::symlink((std::string(RAD_E2E_HOME) + "/testrows/radtest_rows.so").c_str(), (k + "/radtest_rows.so").c_str()) == 0;
+    }();
+    if (!made) return {};
+    return { "--prefix-cache-mib", "64", "--radiance-home", d.path + ":" + RAD_E2E_HOME, "--kernels", "libref:radtest_rows" };
+}
+struct P85Run { std::vector<std::vector<int32_t>> tok; double f_hit = -1; };
+P85Run p85_run(int port, const P85Set& d) {
+    P85Run out;
+    out.tok.push_back(complete(port, d.s, 8));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));   /* the tier's tick copies S out (idle) */
+    for (const auto& p : d.fill) out.tok.push_back(complete(port, p, 4));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const double m0 = metric(get(port, "/metrics"), "radiance:attn_cached_tokens_total");
+    out.tok.push_back(complete(port, d.f, 12));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));   /* every lane's idle publish of its metrics */
+    out.f_hit = metric(get(port, "/metrics"), "radiance:attn_cached_tokens_total") - m0;
+    std::vector<std::future<std::vector<int32_t>>> f;
+    for (const std::vector<int32_t>* p : { &d.g, &d.fill.front(), &d.t })
+        f.push_back(std::async(std::launch::async, [port, p] { return complete(port, *p, 10); }));
+    for (auto& x : f) out.tok.push_back(x.get());
+    return out;
+}
+/* "<head>A write-back batch(es) of B entries and C restore chain(s) of D entries" on a stop line, {-1..} when absent */
+std::array<long long, 4> p85_line(const std::string& log, const char* head) {
+    std::array<long long, 4> v = { -1, -1, -1, -1 };
+    const size_t at = log.rfind(head);
+    if (at != std::string::npos)
+        (void)std::sscanf(log.c_str() + at + std::strlen(head), "%lld write-back batch(es) of %lld entries and %lld restore chain(s) of "
+                                                                "%lld entries", &v[0], &v[1], &v[2], &v[3]);
+    return v;
+}
+}  /* namespace */
+
+TEST(p85_hkt_a_prefix_pushed_to_the_host_tier_comes_back_on_both_nodes_with_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> tier_args = p85_tier_args();
+    REQUIRE(!tier_args.empty());
+    std::vector<std::string> kvc = cat(kSplitEnv, { "RADIANCE_KV_TIER_PAIR=1", "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1",
+                                                    "RADIANCE_TEST_HOST_DEVICE_ROWS=radtest_rows" });
+    /* the small pool: the smallest device size whose pair pool at W(1,3), 3 lanes, the KV copy and the tier on, is >= kLo */
+    constexpr long long kLo = 1800, kHi = 4000;
+    const std::vector<std::string> ex3 = cat({ "--max-num-seqs", "6", "--pp-lanes", "3" }, tier_args);
+    int mib = 0;
+    {
+        auto pool_at = [&](int m) -> long long {
+            Serving pr;
+            if (!pr.start("1,3", ex3, cat(kvc, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(m) }))) {
+                auto ew = [](const std::string& lg) {   /* the E / W lines and the tier's */
+                    std::string o;
+                    for (size_t at = 0; at < lg.size();) {
+                        size_t e = lg.find('\n', at);
+                        if (e == std::string::npos) e = lg.size();
+                        const std::string ln = lg.substr(at, e - at);
+                        if (ln.rfind("E ", 0) == 0 || (ln.rfind("W ", 0) == 0 && ln.find("reference-kernels") == std::string::npos) ||
+                            ln.find("tier") != std::string::npos || ln.find("radtest") != std::string::npos ||
+                            ln.find("kernel lib") != std::string::npos)
+                            o += ln.substr(0, 400) + "\n";
+                        at = e + 1;
+                    }
+                    return o;
+                };
+                fprintf(stderr, "    P85: no start at %d MiB:\n    leader:\n%s\n    follower:\n%s\n", m, ew(pr.lead.output()).c_str(),
+                        ew(pr.fol.output()).c_str());
+                kill(pr.lead.child.pid, SIGTERM);
+                pr.lead.finish(30);
+                pr.fol.finish(30);
+                return -1;
+            }
+            const long long p = pool_in(pr.lead.output());
+            kill(pr.lead.child.pid, SIGTERM);
+            pr.lead.finish(60);
+            pr.fol.finish(30);
+            return p;
+        };
+        int lo = 48, hi = 512;
+        const long long plo = pool_at(lo), phi0 = pool_at(hi);
+        if (!(plo < kLo && phi0 >= kLo))
+            fprintf(stderr, "    P85: pools %lld / %lld tokens at %d / %d MiB do not bracket %lld\n", plo, phi0, lo, hi, kLo);
+        REQUIRE(plo < kLo && phi0 >= kLo);
+        long long phi = phi0;
+        while (hi - lo > 1) {
+            const int m = (lo + hi) / 2;
+            const long long p = pool_at(m);
+            if (p >= kLo) { hi = m; phi = p; } else lo = m;
+        }
+        fprintf(stderr, "    P85: the small pool %lld tokens at %d MiB (W(1,3), 3 lanes, KV copy, tier on)\n", phi, hi);
+        REQUIRE(phi < kHi);
+        mib = hi;
+    }
+    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
+                                             "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
+    /* swa: P77's state cut -- the llama under RADIANCE_LLAMA_TEST_SWA=24 (odd layers windowed: window snapshots at every 64-row
+     * chunk end, a hit restores them on BOTH nodes beside the tier's restore of the even layers' blocks; no KV copy there) */
+    struct Arm { const char* name; const char* cut; int lanes; bool kvcopy, best, skip, swa = false; };
+    long long restores_all = 0, swa_ck = -1;
+    int ctl_differ = -1;
+    for (const Arm a : { Arm{ "2 lanes W(0,2)", "0,2", 2, false, false, false },
+                         Arm{ "3 lanes W(1,3), KV copy", "1,3", 3, true, false, false },
+                         Arm{ "4 lanes BG 2 W(1,3), KV copy", "1,3", 4, true, true, false },
+                         Arm{ "3 lanes W(1,3), window 24 (snapshots)", "1,3", 3, false, false, false, true },
+                         Arm{ "4 lanes BG 2 W(1,3), window 24 (snapshots)", "1,3", 4, false, true, false, true },
+                         Arm{ "3 lanes W(1,3), the follower drops the restores (ctl)", "1,3", 3, true, false, true } }) {
+        std::vector<std::string> env = cat(kSplitEnv, { "RADIANCE_KV_TIER_PAIR=1", "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib),
+                                                        "RADIANCE_TEST_HOST_DEVICE_ROWS=radtest_rows" });
+        if (a.kvcopy) env = cat(env, { "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" });
+        if (a.best) env = cat(env, kBest);
+        if (a.swa) env.push_back("RADIANCE_LLAMA_TEST_SWA=24");
+        const std::vector<std::string> ck = a.swa ? std::vector<std::string>{ "--checkpoint-interval", "64" } : std::vector<std::string>{};
+        const std::vector<std::string> ex = cat(cat({ "--max-num-seqs", a.lanes >= 4 ? "8" : "6", "--pp-lanes", std::to_string(a.lanes) },
+                                                    tier_args), ck);
+        Serving pp;
+        if (a.skip) pp.fenv_more = { "RADIANCE_PP_TEST_TIER_SKIP=1" };
+        REQUIRE(pp.start(a.cut, ex, env));
+        const long long n = pool_in(pp.lead.output());
+        REQUIRE(n > 0);
+        const P85Set d = p85_set(n);
+        const P85Run got = p85_run(pp.port, d);
+        kill(pp.lead.child.pid, SIGTERM);
+        const int lrc = pp.lead.finish(60), frc = pp.fol.finish(30);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        std::vector<std::vector<int32_t>> ref;
+        {
+            Serving one;
+            REQUIRE(one.start("", cat({ "--max-num-seqs", "6" }, ck),
+                              a.swa ? std::vector<std::string>{ "RADIANCE_LLAMA_TEST_SWA=24" } : std::vector<std::string>{}));
+            ref = p85_run(one.port, d).tok;
+            kill(one.lead.child.pid, SIGTERM);
+            CHECK_EQ(one.lead.finish(60), 0);
+        }
+        int differ = 0;
+        REQUIRE_EQ(ref.size(), got.tok.size());
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!ref[i].empty());
+            if (ref[i] != got.tok[i]) ++differ;
+        }
+        const size_t fi = 1 + d.fill.size();   /* F's place */
+        const bool f_same = ref[fi] == got.tok[fi];
+        const std::array<long long, 4> ls = p85_line(llog, "host KV tier (lever HKT, tp8 loop P85): ");
+        const std::array<long long, 4> fs = p85_line(flog, "host KV tier (lever HKT, tp8 loop P85): ");
+        long long checks = -1, kdiff = -1;
+        if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+            if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+        const bool kv_equal = flog.find("NOT the owner's bytes") == std::string::npos;
+        size_t elines = 0;
+        for (const std::string* lg : { &llog, &flog })
+            for (size_t at = 0; (at = lg->find("\nE ", at)) != std::string::npos; ++at) ++elines;
+        fprintf(stderr, "    %s, pool %lld tokens, S %zu + %zu fillers of %zu: %d of %zu requests differ from one process (F %s), F's "
+                        "hit %.0f tokens; leader sent %lld write-back(s) / %lld entries, %lld restore(s) / %lld entries; follower ran "
+                        "%lld / %lld, %lld / %lld; KV copy %s (%lld checks, %lld differ); exits %d / %d, E lines %zu\n",
+                a.name, n, d.s.size(), d.fill.size(), d.fill.front().size(), differ, ref.size(), f_same ? "same" : "DIFFERS",
+                got.f_hit, ls[0], ls[1], ls[2], ls[3], fs[0], fs[1], fs[2], fs[3], kv_equal ? "byte-equal" : "DIFFERS", checks, kdiff,
+                lrc, frc, elines);
+        if (a.skip) {
+            ctl_differ = f_same ? 0 : 1;
+            continue;
+        }
+        if (differ || lrc || frc || elines)
+            fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(lrc, 0);
+        CHECK_EQ(frc, 0);
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(llog.find("RADIANCE_KV_TIER_PAIR=1 -- the prefix cache's host KV tier stays on") != std::string::npos);
+        CHECK(flog.find("this follower's host KV tier runs the leader's copies") != std::string::npos);
+        CHECK(ls[0] > 0);
+        CHECK(ls[2] > 0);
+        CHECK(ls == fs);
+        CHECK(got.f_hit >= (double)d.s.size() / 2);
+        if (a.kvcopy) {
+            CHECK(kv_equal);
+            CHECK(checks > 0);
+            CHECK_EQ(kdiff, 0);
+        }
+        if (a.swa) {   /* the window snapshots the hits restored, mirrored on the follower */
+            long long rs = -1, sa = -1, wb = -1;
+            if (const size_t at = flog.find("checkpoint restore(s) and "); at != std::string::npos)
+                if (const size_t l0 = flog.rfind("follower: ", at); l0 != std::string::npos)
+                    std::sscanf(flog.c_str() + l0, "follower: %lld checkpoint restore(s) and %lld save(s) mirrored from the leader's steps, "
+                                                   "%lld window", &rs, &sa, &wb);
+            fprintf(stderr, "      window 24: the follower mirrored %lld snapshot restore(s), %lld save(s)\n", rs, sa);
+            CHECK(rs > 0);
+            swa_ck = std::max(swa_ck, rs);
+        }
+        restores_all += ls[2] > 0 ? ls[2] : 0;
+    }
+    fprintf(stderr, "    P85: %lld restore chain(s) over the arms; the control's F %s\n", restores_all,
+            ctl_differ > 0 ? "DIFFERS (the test sees a follower that drops the restores)" : "is the same (a weak bed)");
+    CHECK(restores_all > 0);
+    CHECK_EQ(ctl_differ, 1);
+}
