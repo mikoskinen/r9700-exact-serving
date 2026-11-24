@@ -7662,6 +7662,81 @@ TEST(a_bg_lanes_builder_carves_its_block_tables_for_its_rows_and_refuses_more) {
     }
 }
 
+/* tp8 loop F89 (TEST 18:15 / 18:25, START 2b lq317 / lq318 on cards: D104's RADIANCE_PP_BG_ROWS=8 / RADIANCE_PP_LANE_ROWS=4): the
+ * follower's carve guard (review F1, BatchBuilder::wire_in_carve) found a restaged table word's group by max_seqs rows a table while
+ * D47's builders carve bt_rows() rows (batch.cpp carve: bt_fix(g + 1) = bt_fix(g) + R x max_blocks, aligned), so below max_seqs the
+ * NEXT group's words were checked against the PREVIOUS group's block count: a valid step refused ('names id 1132 in KV group 1, past
+ * this node's 1132' / 'id 4057819 in KV group 5, past this node's 4056845' = ids of the group after it), the pair down. Here a leader
+ * and a follower builder at 2 rows (and at max_seqs, today's), the follower's wire limits = attn 100 blocks / swa 4,096, the step's
+ * attn ids < 100 and its swa ids 1,000+: the follower replays the leader's span (refused before the fix); a swa id AT its own limit is
+ * still refused (the guard holds, negative control); attn ids at their limit too. */
+TEST(f89_the_followers_carve_guard_reads_a_bg_rows_builders_tables_by_its_rows) {
+    Fixture f;
+    f.build(4096, 64, 512, 4096, /*windowed=*/true, /*linear=*/false);
+    REQUIRE_EQ(f.prog.kv_groups.size(), (size_t)2);
+    ChunkGeometry geo;
+    CHECK_OK(chunk_geometry_resolve(f.prog, f.cfg, &geo));
+    KVGeom kvg = KVGeom::of(f.prog.kv_groups);
+    std::vector<BatchBuilder::RankIO> rio;
+    rio.push_back({ 0, nullptr, &f.prog });
+    for (uint64_t id = 1; id <= 2; ++id) {
+        CHECK_OK(f.kv.add_sequence(id));
+        CHECK_OK(f.kv.ensure(id, 80));
+    }
+    auto remap = [&](int32_t swa_base) {
+        for (uint64_t id = 1; id <= 2; ++id) {
+            auto& q = f.kv.seqs[id];
+            for (size_t k = 0; k < q.blocks[0].size(); ++k) if (q.blocks[0][k] >= 0) q.blocks[0][k] = (int32_t)(10 * id + k);
+            for (size_t k = 0; k < q.blocks[1].size(); ++k) if (q.blocks[1][k] >= 0) q.blocks[1][k] = swa_base + (int32_t)(10 * id + k);
+        }
+    };
+    Request r;
+    r.prompt.assign(8, 1);
+    StepPlan p;
+    p.reset();
+    for (int i = 1; i <= 2; ++i) {
+        StepEntry e;
+        e.seq = (uint64_t)i;
+        e.card = i - 1;
+        e.req = &r;
+        e.n_tokens = 8;
+        e.ctx_len = 0;
+        e.is_prefill = true;
+        e.produces_token = true;
+        p.e.push_back(e);
+        p.n_tok += 8;
+    }
+    /* `g` >= 0: seq 2's table entry 1 of group g (a block this 8-token step does not write: only the id check sees it) = `id` */
+    auto replayed = [&](int64_t rows, int g, int32_t id) -> bool {
+        remap(1000);
+        if (g >= 0) {
+            if (f.kv.seqs[2].blocks[(size_t)g].size() < 2) return false;
+            f.kv.seqs[2].blocks[(size_t)g][1] = id;
+        }
+        BatchBuilder lead, fol;
+        lead.set_bt_rows(rows);
+        fol.set_bt_rows(rows);
+        if (lead.init(f.prog, f.cfg, geo, kvg, rio) < 0 || fol.init(f.prog, f.cfg, geo, kvg, rio) < 0) return false;
+        fol.set_wire_limits({ 100, 4096 }, { 100 * 16, 4096 * 16 });
+        bool ok = false;
+        if (lead.build(p, f.kv, 0) != nullptr) {
+            BatchBuilder::Wire w;
+            const char* span = nullptr;
+            if (lead.wire_last(&w, &span)) ok = fol.wire_replay(w, span, w.used, false) != nullptr;
+        }
+        lead.fini();
+        fol.fini();
+        return ok;
+    };
+    for (int64_t rows : { (int64_t)2, (int64_t)f.cfg.max_seqs }) {
+        CHECK(replayed(rows, -1, 0));      /* attn ids < 100, swa 1,000+: replayed (at 2 rows refused before the fix: 'id 1010 in KV group 0') */
+        CHECK(replayed(rows, 1, 4095));    /* the swa group's last block */
+        CHECK(!replayed(rows, 1, 4096));   /* one past it: refused (the guard holds) */
+        CHECK(replayed(rows, 0, 99));
+        CHECK(!replayed(rows, 0, 100));
+    }
+}
+
 /* tp8 loop D106 (lever NBT, RADIANCE_STEP_NULL_BT=1; DECODE round 96): KV handle 0 is the Builder's sentinel (rad_builder.cpp pushes
  * kv_groups[0] with decl{} = kind RAD_KV_FULL, no name, no layer, block_size 0), and KVGeom::of reads it as a paged FULL group of block 1,
  * so every step slab carved it a --max-model-len + 1-wide table a row (START 1: 4.0 MiB of each row's 16.0 MiB). Here a program with that
@@ -19997,6 +20072,132 @@ TEST(gpb_the_room_gate_asks_no_eviction_that_could_not_seat_the_prompt) {
     CHECK_EQ(g13big.gpb, 0);
     CHECK_EQ(g13unk.evict_calls, g5.evict_calls);    /* not known: as today */
     CHECK_EQ(g13unk.gpb, 0);
+}
+
+/* tp8 loop D108 lever GUC (RADIANCE_SCHED_ADMIT_GATE bit 16): TEST's lq319 (START 2b without D104 / NBT, live leader log): plans of
+ * 'gate 512/512/313.59 ms' .. 'gate 2560/2560' = every asked prompt's 256 rounds of ONE entry (GEV asks max(short, 1); short = 0: the
+ * full groups fit) while the gate stays shut -- a group no eviction frees (DS: kv_engram_tokens 32 conv slots, kv_comp_tail_r2 64
+ * linear slots, the two windows) refuses. Here the fixture's state groups have 2 slots, two decoders hold them, the cache holds 100
+ * cache-only blocks it gives back, and a 320-token prompt B (blocks fit) waits for a slot: 13 (GEV) asks one-entry evictions until the
+ * cache is empty (103 calls, all 100 entries dropped for nothing); 29 (+ GUC) asks none and counts it; B waits, then runs at the same
+ * step once a decoder ends (step 3 in both), the same plans.
+ * Control: a block shortfall (no state slot short) is asked as 13 asks it. */
+TEST(guc_the_room_gate_asks_no_eviction_a_state_slot_short_cannot_use) {
+    struct Env { ~Env() { unsetenv("RADIANCE_SCHED_ADMIT_GATE"); } } env;
+    struct Out { int64_t evict_calls = 0, evicted = 0, guc = 0; std::vector<int64_t> rows; int b_state = -1, b_run_at = -1; };
+    auto run = [&](const char* mode, int states, int b_tokens, Out* o) {
+        setenv("RADIANCE_SCHED_ADMIT_GATE", mode, 1);
+        Fixture f;
+        f.build(/*blocks=*/600, /*states=*/states, /*max_tok=*/512, /*max_ctx=*/32768);
+        f.prog.meta.n_ctx_train = 32768;
+        f.cfg.max_seqs = 8;
+        f.cfg.prefill_room_gate = true;
+        CHECK_OK(f.start());
+        const uint64_t a1 = f.submit(64, /*max_tokens=*/4, /*priority=*/5);
+        const uint64_t a2 = f.submit(64, /*max_tokens=*/200, /*priority=*/5);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        CHECK_EQ((int)f.sch.find(a1)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(a2)->state, (int)ReqState::Running);
+        f.pc.seed(100 * 16);                        /* 100 blocks only the cache holds, given back on eviction */
+        f.pc.held = 100 * 16;
+        f.pc.evict_grant = 1 << 20;
+        f.pc.evict_frees = true;
+        const uint64_t b = f.submit(b_tokens, 8);
+        const int64_t ev0 = f.pc.evict_calls, ed0 = f.pc.evicted;
+        for (int k = 0; k < 8; ++k) {
+            REQUIRE(f.sch.step() != nullptr);
+            o->rows.push_back((int64_t)f.sch.plan().e.size());
+            f.commit_plain();
+            const Request* sb = f.sch.find(b);
+            if (o->b_run_at < 0 && sb && sb->state == ReqState::Running) o->b_run_at = k;
+        }
+        o->evict_calls = f.pc.evict_calls - ev0;
+        o->evicted = f.pc.evicted - ed0;
+        o->guc = f.sch.admit_counts().guc[0];
+        o->b_state = f.sch.find(b) ? (int)f.sch.find(b)->state : -1;
+    };
+    Out g13, g29, c13, c29;
+    run("13", 2, 320, &g13);
+    run("29", 2, 320, &g29);
+    fprintf(stderr, "    a state slot short: 13 %lld evict calls / %lld entries, B runs at step %d; 29 %lld / %lld, GUC %lld, B at %d\n",
+            (long long)g13.evict_calls, (long long)g13.evicted, g13.b_run_at, (long long)g29.evict_calls, (long long)g29.evicted,
+            (long long)g29.guc, g29.b_run_at);
+    CHECK(g13.evict_calls > 100);                    /* today: one-entry rounds (up to 256 an attempt) while the gate stays shut ... */
+    CHECK_EQ(g13.evicted, 100);                      /* ... the whole cache (100 entries) dropped for nothing */
+    CHECK_EQ(g29.evict_calls, 0);                    /* none asked */
+    CHECK_EQ(g29.evicted, 0);
+    CHECK(g29.guc >= 1);
+    CHECK(g13.b_run_at >= 1);                        /* B waited for a decoder's slot ... */
+    CHECK_EQ(g29.b_run_at, g13.b_run_at);            /* ... and runs at the same step */
+    CHECK(g29.rows == g13.rows);                     /* the same plans */
+    /* control: slots to spare, B short of BLOCKS (a 9,000-token prompt beside 100 cached of 600): the gate's eviction as 13's */
+    run("13", 8, 9000, &c13);
+    run("29", 8, 9000, &c29);
+    fprintf(stderr, "    blocks short: 13 %lld evict calls / %lld entries; 29 %lld / %lld, GUC %lld\n", (long long)c13.evict_calls,
+            (long long)c13.evicted, (long long)c29.evict_calls, (long long)c29.evicted, (long long)c29.guc);
+    CHECK(c13.evict_calls >= 1);
+    CHECK_EQ(c29.evict_calls, c13.evict_calls);
+    CHECK_EQ(c29.evicted, c13.evicted);
+    CHECK_EQ(c29.guc, 0);
+    CHECK(c29.rows == c13.rows);
+    CHECK_EQ(c29.b_run_at, c13.b_run_at);
+}
+
+/* tp8 loop D108 lever GUC, the preempted arms: B (287 tokens, priority 0) is preempted for blocks beside A (priority 5), then C takes
+ * the last state slot (2 a state group); B is overdue at once (preempt_wait_ms 0) and its recompute is refused for a SLOT while the
+ * cache holds 10 cache-only blocks: 13 = the preempted wait's rounds give the whole cache back for nothing (B is not ahead of A / C,
+ * so no victim either) -- 29 asks no round there (GUC counts the wait / the overdue pass) and keeps the cache; once A ends (its slot
+ * free, only blocks short) both evict and admit B at the same step, the same plans. */
+TEST(guc_a_preempted_recompute_short_of_a_slot_asks_no_eviction) {
+    struct Env { ~Env() { unsetenv("RADIANCE_SCHED_ADMIT_GATE"); } } env;
+    struct Out { int64_t early_ev = 0, evicted = 0, guc_wait = 0, guc_over = 0; std::vector<int64_t> rows; int b_run_at = -1; };
+    auto run = [&](const char* mode, Out* o) {
+        setenv("RADIANCE_SCHED_ADMIT_GATE", mode, 1);
+        Fixture f;
+        f.build(/*blocks=*/26, /*states=*/2);
+        f.cfg.preempt_wait_ms = 0;
+        f.cfg.max_seqs = 3;
+        CHECK_OK(f.start());
+        const uint64_t b = f.submit(287, 64, /*priority=*/0);
+        const uint64_t a = f.submit(128, /*max_tokens=*/6, /*priority=*/5);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
+        CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
+        f.commit_plain();
+        const uint64_t c = f.submit(32, /*max_tokens=*/40, /*priority=*/5);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        CHECK_EQ((int)f.sch.find(c)->state, (int)ReqState::Running);
+        f.pc.evict_frees = true;
+        f.pc.evict_grant = 1 << 20;
+        f.pc.seed(160);                          /* 10 blocks only the cache holds */
+        for (int k = 0; k < 12; ++k) {
+            REQUIRE(f.sch.step() != nullptr);
+            o->rows.push_back((int64_t)f.sch.plan().e.size());
+            f.commit_plain();
+            const Request* rb = f.sch.find(b);
+            if (o->b_run_at < 0 && rb && rb->state == ReqState::Running) o->b_run_at = k;
+            if (k == 1) o->early_ev = f.pc.evicted;
+        }
+        o->evicted = f.pc.evicted;
+        o->guc_wait = f.sch.admit_counts().guc[1];
+        o->guc_over = f.sch.admit_counts().guc[2];
+    };
+    Out g13, g29;
+    run("13", &g13);
+    run("29", &g29);
+    fprintf(stderr, "    a slot-short recompute: 13 evicted %lld entries by its 2nd step (%lld in all), B runs at step %d; 29 %lld (%lld), "
+                    "GUC waits %lld / overdue passes %lld, B at %d\n", (long long)g13.early_ev, (long long)g13.evicted, g13.b_run_at,
+            (long long)g29.early_ev, (long long)g29.evicted, (long long)g29.guc_wait, (long long)g29.guc_over, g29.b_run_at);
+    CHECK_EQ(g13.early_ev, 10);                      /* today: the whole cache given back while a slot, not a block, was short */
+    CHECK_EQ(g29.early_ev, 0);                       /* GUC: kept */
+    CHECK(g29.guc_wait + g29.guc_over >= 1);
+    CHECK(g13.b_run_at >= 2);                        /* B waited for A's slot ... */
+    CHECK_EQ(g29.b_run_at, g13.b_run_at);            /* ... and runs at the same step in both */
+    CHECK(g29.rows == g13.rows);                     /* the same plans */
 }
 
 TEST(gev_the_room_gate_asks_the_cache_for_its_shortfall_in_one_call) {

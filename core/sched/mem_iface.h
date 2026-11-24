@@ -88,6 +88,13 @@ struct IKVManager {
     /* Whether `seq` can be grown to `n_tokens` without taking blocks from another sequence.
      * A sequence the manager does not know is not a refusal: the caller adds it first. */
     virtual bool can_grow(uint64_t seq, int64_t n_tokens) const = 0;
+    /* tp8 loop D108 (lever GUC, RADIANCE_SCHED_ADMIT_GATE bit 16): can_grow over every group NOT in `groups` (the scheduler passes
+     * the prefix cache's cached groups): false = a group no eviction frees (a window's blocks, a state slot) refuses the growth.
+     * Not known here: true (no bound is drawn from it). */
+    virtual bool can_grow_except(uint64_t seq, int64_t n_tokens, const std::vector<int32_t>& groups) const {
+        (void)seq; (void)n_tokens; (void)groups;
+        return true;
+    }
     /* Return state slots no running sequence holds, and any slot neither free nor held.
      * The caller guarantees nothing is running. A slot held by a zeroed or forgotten sequence
      * would otherwise keep an overdue preempted prefill waiting forever (spec §17). Returns
@@ -391,6 +398,9 @@ struct KVBinding final : IKVManager {
     int  preempt(uint64_t s) override               { return m->preempt(s); }
     bool can_ever_fit(int64_t n) const override     { return m->can_ever_fit(n); }
     bool can_grow(uint64_t s, int64_t n) const override { return m->can_grow(s, n); }
+    bool can_grow_except(uint64_t s, int64_t n, const std::vector<int32_t>& g) const override {   /* tp8 loop D108 */
+        return m->can_grow_except(s, n, g);
+    }
     int  release_idle_states() override                 { return m->release_idle_states(); }
     const std::vector<int32_t>& block_table(uint64_t s, int32_t g) const override {
         return m->block_table(s, g);

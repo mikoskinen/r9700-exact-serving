@@ -1073,6 +1073,7 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
                 t.restore_ms += c.restore_ms;
                 for (int k = 0; k < 3; ++k) t.agr[k] += c.agr[k];
                 t.gpb += c.gpb;   /* tp8 loop D94 */
+                for (int k = 0; k < 3; ++k) t.guc[k] += c.guc[k];   /* tp8 loop D108 */
                 for (int k = 0; k < Scheduler::kEvSites; ++k) { t.ev_n[k] += c.ev_n[k]; t.ev_got[k] += c.ev_got[k]; }
             }
         int64_t evn = 0;
@@ -1085,9 +1086,12 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
             RAD_INFO("two-node pipeline: admission (tp8 loop D88): %lld requests asked by the lanes' walks, %lld prefix-tier restore calls "
                      "(%.1f ms; a pipeline node has no host tier: no copy), prefix-cache evict calls/entries by site:%s; lever AGR (RADIANCE_SCHED_ADMIT_GATE=%d): %lld fresh prompts "
                      "refused before a restore, %lld walks ended at a refused fresh prompt, %lld let on to the room gate; lever GPB (bit 8, "
-                     "tp8 loop D94): %lld room-gate refusals asked no eviction",
+                     "tp8 loop D94): %lld room-gate refusals asked no eviction%s",
                      (long long)t.asked, (long long)t.restores, t.restore_ms, ev.empty() ? " none" : ev.c_str(), gate,
-                     (long long)t.agr[0], (long long)t.agr[1], (long long)t.agr[2], (long long)t.gpb);
+                     (long long)t.agr[0], (long long)t.agr[1], (long long)t.agr[2], (long long)t.gpb,
+                     (gate & 16) ? fmt("; lever GUC (bit 16, tp8 loop D108): %lld room-gate refusals, %lld preempted waits, %lld overdue "
+                                       "loops asked no eviction (a window's blocks / a state slot short, which no eviction frees)",
+                                       (long long)t.guc[0], (long long)t.guc[1], (long long)t.guc[2]).c_str() : "");
         }
     }
     {   /* tp8 loop P82 (RADIANCE_PC_MISS=1; lever PCK, fn4 pc_keep): what the prefix cache lost to evictions, by cause, and its

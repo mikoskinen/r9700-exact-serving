@@ -352,9 +352,9 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     }
     {   /* qfn-on-ds Q92 (FINDINGS F78): lever AGR and the step-host note (scheduler.h agr_ / hn_on_) */
         const char* e = std::getenv("RADIANCE_SCHED_ADMIT_GATE");
-        agr_ = e && *e ? (std::atoi(e) & 15) : 0;
+        agr_ = e && *e ? (std::atoi(e) & 31) : 0;   /* tp8 loop D108: bit 16 (lever GUC) */
         if (agr_ && lane_ <= 0)
-            RAD_INFO("scheduler: RADIANCE_SCHED_ADMIT_GATE=%d (qfn-on-ds Q92, F78)%s%s%s%s", agr_,
+            RAD_INFO("scheduler: RADIANCE_SCHED_ADMIT_GATE=%d (qfn-on-ds Q92, F78)%s%s%s%s%s", agr_,
                      (agr_ & 1) ? " -- a fresh prompt's room gate is asked BEFORE its restore (the cache's own blocks counted as "
                                   "room): one no eviction could seat now restores and evicts nothing" : "",
                      (agr_ & 2) ? "; a fresh prompt the room gate refuses ends the step's admission walk (first come, first "
@@ -362,7 +362,10 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                      (agr_ & 4) ? "; the room gate asks the prefix cache for the entries the prompt is short in one call "
                                   "(qfn-on-ds Q103 lever GEV, F80; tp8 loop D92 on the pair), not 256 a round" : "",
                      (agr_ & 8) ? "; a prompt the room gate refuses is asked no eviction where the free blocks plus those only the "
-                                  "prefix cache holds cannot seat it, its re-asks with a hit too (tp8 loop D94 lever GPB)" : "");
+                                  "prefix cache holds cannot seat it, its re-asks with a hit too (tp8 loop D94 lever GPB)" : "",
+                     (agr_ & 16) ? "; no eviction is asked for a prompt (the room gate) or a preempted recompute (its wait, an overdue "
+                                   "one) whose own growth or a runner's next token is refused by a group no eviction frees -- a window's "
+                                   "blocks, a state slot (tp8 loop D108 lever GUC)" : "");
         hn_on_ = std::getenv("RADIANCE_LOG_STEP_HOST") != nullptr;
     }
     {   /* tp8 loop F71: the inbox rows count where a plan takes the step's max_tok room (lanes only; see scheduler.h). ON BY DEFAULT
@@ -2962,6 +2965,13 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t w
     if (r.state == ReqState::Preempted) {
         if (preempt_wait_overdue(s)) {
             int rounds = 0;
+            /* tp8 loop D108 lever GUC (bit 16): no rounds where a group no eviction frees refuses the recompute (the test below
+             * stays false whatever they free) */
+            if ((agr_ & 16) && cfg_.prefix_cache && pc_ && !preempted_can_prefill(s) &&
+                evict_cannot_seat(s, s.seq_len() + s.rp_left(), fn4::sched_lane_room() > 0)) {
+                rounds = kEvictRounds;
+                ++guc_n_[1];
+            }
             while (!preempted_can_prefill(s) && rounds < kEvictRounds &&
                    cfg_.prefix_cache && pc_ && pc_evict(kEvPreWait, kEvictBlocks) > 0)
                 ++rounds;
@@ -3316,7 +3326,11 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t w
          * the entries a futile or partial ask would walk or drop (F87: 2,404 such calls of 144 ms in lq308 l2; F78's class).
          * A prompt the empty pool could never hold keeps today's path (ensure_from reports it). */
         const bool gpb = (agr_ & 8) && kv_->can_ever_fit(s.seq_len() + 1) && !fresh_prefill_can_fit(s) && !fresh_prefill_could_fit(s);
+        /* tp8 loop D108 lever GUC (bit 16): a group no eviction frees refuses it -> the same refusal below, no entry dropped */
+        const bool guc = !gpb && (agr_ & 16) && cfg_.prefix_cache && pc_ && !fresh_prefill_can_fit(s) &&
+                         evict_cannot_seat(s, s.seq_len() + 1, fn4::sched_lane_room() > 0);
         if (gpb) ++gpb_n_;
+        else if (guc) ++guc_n_[0];
         else if (agr_ & 4) {
             /* qfn-on-ds Q103 lever GEV (bit 4; FINDINGS F80; tp8 loop D92 = COORD 05:06 on the pair's F87): ask for what the
              * prompt is SHORT, not 256 entries a round -- every call walks the LRU from its front past what cannot leave (and may
@@ -3683,6 +3697,22 @@ bool Scheduler::fresh_prefill_could_fit(const SchedReq& s) const {
     }
     /* fresh_prefill_can_fit's can_grow checks are left to the gate: they count paged blocks an eviction may free */
     return true;
+}
+
+/* tp8 loop D108 lever GUC (RADIANCE_SCHED_ADMIT_GATE bit 16): whether a group no eviction frees refuses `s`'s growth to `target`
+ * or a runner's next token -- the can_grow tests of fresh_prefill_can_fit / preempted_can_prefill over every group but the prefix
+ * cache's cached ones (a window's blocks, a state slot). True: those tests stay false whatever the cache gives back, so an evict
+ * call there frees entries for nothing (lq319: the room gate's 256 rounds of ONE entry a prompt, 'gate 512/512/313.59 ms'). */
+bool Scheduler::evict_cannot_seat(const SchedReq& s, int64_t target, bool all_lanes) const {
+    if (!pc_ || !s.req) return false;
+    const std::vector<int32_t>& cached = pc_->cached_groups();
+    const Request& r = *s.req;
+    if (kv_->has_sequence(r.id) && !kv_->can_grow_except(r.id, target, cached)) return true;
+    std::vector<const SchedReq*> run;
+    room_runners(&run, all_lanes);
+    for (const SchedReq* rp : run)
+        if (rp->req && !kv_->can_grow_except(rp->req->id, rp->req->n_computed + 1, cached)) return true;
+    return false;
 }
 
 /* qfn-on-ds Q92 lever AGR (RADIANCE_SCHED_ADMIT_GATE bit 1): fresh_prefill_can_fit's count before anything is restored or
@@ -4124,7 +4154,22 @@ const RadBatch* Scheduler::step() {
                 if (preempted_can_prefill(s, false)) { fit = true; break; }
             }
             if (fit) break;
-            if (evict_rounds < kEvictRounds && pc_ && cfg_.prefix_cache &&
+            /* tp8 loop D108 lever GUC (bit 16): no round while every overdue waiter is refused by a group no eviction frees --
+             * this pass goes on to what the loop does when its rounds free nothing (the idle reclaim / a victim); the next pass
+             * asks again (a victim's slot may leave only the cache's groups short) */
+            bool guc_skip = false;
+            if ((agr_ & 16) && evict_rounds < kEvictRounds && pc_ && cfg_.prefix_cache) {
+                bool any = false, all_stuck = true;
+                for (int32_t slot : waiting_) {
+                    SchedReq& w = *reqs_[(size_t)slot];
+                    if (!w.req || w.req->state != ReqState::Preempted || !preempt_wait_overdue(w)) continue;
+                    any = true;
+                    if (!evict_cannot_seat(w, w.seq_len() + w.rp_left(), false)) { all_stuck = false; break; }
+                }
+                guc_skip = any && all_stuck;
+                if (guc_skip) ++guc_n_[2];
+            }
+            if (!guc_skip && evict_rounds < kEvictRounds && pc_ && cfg_.prefix_cache &&
                 pc_evict(kEvOverdue, kEvictBlocks) > 0) {
                 ++evict_rounds;
                 continue;

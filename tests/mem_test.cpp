@@ -9753,6 +9753,312 @@ TEST(fws_the_cache_skips_a_walk_that_cannot_free_anything) {
     }
 }
 
+/* tp8 loop P96 (lever FWT, RADIANCE_PC_WALK_SKIP=2): FWS (D93) kept with a LIVE host tier (TEST F88's START 2a: lever HKT on, FWS
+ * off by fws_on, 4,275 walks over 1,463,304,099 entries, 0 answered without a walk). Two tiered caches driven alike through the
+ * engine's paths -- the binding's evict (trim -> land the copies -> trim -> evict_lru), trim / evict_lru alone, write-backs planned
+ * and left IN FLIGHT for some steps (trim leaves such an unshared entry in place), landed, drop_clean, a restore through the
+ * binding's restore_plan + rebind, lookups, frees, expiry -- one off (mode 0) and one FWT (mode 2): after every step the LRU
+ * order, size, evictions, drops, the pool's free blocks, the tier's counts, its host list in order and the write-back jobs in
+ * flight are equal, and the FWT cache's walks visit fewer entries. Mode 1 under the same tier never skips (fws_on: today). */
+struct FwtSide {
+    TierFixture x;
+    std::unique_ptr<PCBinding<PrefixCache>> b;
+    std::vector<TierJob> pending;   /* write-backs planned and not reported: copies in flight */
+    int64_t lands = 0;
+    int build(int mode) {
+        int s = x.build(/*with_linear=*/false);
+        if (s < 0) return s;
+        x.f.pc.set_walk_skip_mode(mode);
+        b = std::make_unique<PCBinding<PrefixCache>>(&x.f.pc);
+        /* the engine's flush_copies: the copies out land, then every waiting one is planned and lands */
+        b->flush_fn = [this]() {
+            bool any = !pending.empty();
+            for (TierJob& j : pending) x.t.report(j, true);
+            pending.clear();
+            any = !copy_now(x.t).empty() || any;
+            ++lands;
+            return any;
+        };
+        return RAD_OK;
+    }
+    std::vector<BlockHash> host_order() const {
+        std::vector<BlockHash> v;
+        x.t.expired(~0ull, (size_t)-1, &v);
+        return v;
+    }
+};
+
+static bool fwt_publish(FwtSide& s, uint64_t id, const std::vector<int32_t>& tokens, int64_t* evicted) {
+    CHECK_OK(s.x.f.kv.add_sequence(id));
+    while (s.x.f.kv.ensure(id, (int64_t)tokens.size()) < 0) {
+        const int64_t k = s.b->evict(3);
+        *evicted += k;
+        if (k <= 0) { s.x.f.kv.free_sequence(id); return false; }
+    }
+    std::vector<std::vector<int32_t>> bt;
+    for (int32_t g : s.x.f.pc.cached_groups()) bt.push_back(s.x.f.kv.block_table(id, g));
+    CHECK_OK(s.x.f.pc.insert(id, tokens, {}, bt, (int64_t)tokens.size()));
+    return true;
+}
+
+static void fwt_same(FwtSide& a, FwtSide& b, const char* what, int step) {
+    const PrefixCache &pa = a.x.f.pc, &pb = b.x.f.pc;
+    const auto ta = a.x.t.stats(), tb = b.x.t.stats();
+    std::vector<BlockHash> ja, jb;
+    for (const TierJob& j : a.pending) ja.push_back(j.key);
+    for (const TierJob& j : b.pending) jb.push_back(j.key);
+    const bool same = pa.lru_order() == pb.lru_order() && pa.size() == pb.size() && pa.stats().evictions == pb.stats().evictions &&
+                      pa.stats().drops == pb.stats().drops && pa.stats().expired == pb.stats().expired &&
+                      a.x.f.kv.free_blocks(G_FULL) == b.x.f.kv.free_blocks(G_FULL) && ta.to_host == tb.to_host &&
+                      ta.dropped == tb.dropped && ta.promoted == tb.promoted &&
+                      a.x.t.arena().used_slots() == b.x.t.arena().used_slots() && a.host_order() == b.host_order() && ja == jb;
+    if (!same)
+        std::printf("    fwt: step %d (%s) differs: lru %zu / %zu (order %s), size %lld / %lld, evictions %lld / %lld, drops %lld / %lld, "
+                    "free %lld / %lld, tier dropped %lld / %lld, host order %s, jobs out %s\n",
+                    step, what, pa.lru_order().size(), pb.lru_order().size(), pa.lru_order() == pb.lru_order() ? "same" : "DIFFERS",
+                    (long long)pa.size(), (long long)pb.size(), (long long)pa.stats().evictions, (long long)pb.stats().evictions,
+                    (long long)pa.stats().drops, (long long)pb.stats().drops, (long long)a.x.f.kv.free_blocks(G_FULL),
+                    (long long)b.x.f.kv.free_blocks(G_FULL), (long long)ta.dropped, (long long)tb.dropped,
+                    a.host_order() == b.host_order() ? "same" : "DIFFERS", ja == jb ? "same" : "DIFFER");
+    CHECK(same);
+}
+
+TEST(p96_fwt_the_tiered_cache_skips_a_walk_with_the_walks_result) {
+    int64_t tier_drops = 0;
+    /* 0. mode 1 under a live tier: today (FWS off there), every call walks */
+    {
+        FwtSide m1;
+        CHECK_OK(m1.build(1));
+        CHECK_EQ(m1.x.f.pc.walk_skip_mode(), 1);
+        int64_t e = 0;
+        CHECK(fwt_publish(m1, 1, tok_run(1000, 64), &e));
+        for (int k = 0; k < 5; ++k) CHECK_EQ(m1.x.f.pc.evict_lru(4), 0ll);
+        CHECK_EQ(m1.x.f.pc.walk_counts().walks, 5ll);
+        CHECK_EQ(m1.x.f.pc.walk_counts().skips, 0ll);
+        m1.x.f.kv.free_sequence(1);
+    }
+    for (uint64_t seed : { 0x2545f4914f6cdd1dull, 0x9e3779b97f4a7c15ull, 0xd1b54a32d192ed03ull }) {
+    FwtSide a, b;
+    CHECK_OK(a.build(0));
+    CHECK_OK(b.build(2));
+    CHECK_EQ(a.x.f.pc.walk_skip_mode(), 0);
+    CHECK_EQ(b.x.f.pc.walk_skip_mode(), 2);
+    CHECK(b.x.f.pc.walk_skip());
+    uint64_t rng = seed;
+    auto rnd = [&](uint64_t m) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng % m; };
+    std::vector<uint64_t> live;
+    std::vector<std::vector<int32_t>> convs;
+    uint64_t next_id = 1;
+    const uint64_t ttl = 1000000000ull * 3600;
+    /* 1. scripted: three conversations held by live sequences, their copies landed; every evict call through the binding is
+     * futile -- the off cache walks it (trim, land, trim, evict_lru), FWT answers all but the first from the record */
+    for (int c = 0; c < 3; ++c) {
+        convs.push_back(tok_run(1000 * (c + 1), 64));
+        int64_t ea = 0, eb = 0;
+        CHECK(fwt_publish(a, next_id, convs.back(), &ea));
+        CHECK(fwt_publish(b, next_id, convs.back(), &eb));
+        live.push_back(next_id++);
+    }
+    CHECK_EQ(copy_now(a.x.t).size(), 12u);
+    CHECK_EQ(copy_now(b.x.t).size(), 12u);
+    const int64_t w0a = a.x.f.pc.walk_counts().walks, w0b = b.x.f.pc.walk_counts().walks;
+    for (int k = 0; k < 10; ++k) {
+        CHECK_EQ(a.b->evict(4), 0ll);
+        CHECK_EQ(b.b->evict(4), 0ll);
+    }
+    fwt_same(a, b, "futile", 0);
+    CHECK_EQ(a.x.f.pc.walk_counts().walks - w0a, 20ll);   /* trim + evict_lru a call (nothing to land) */
+    CHECK_EQ(b.x.f.pc.walk_counts().walks - w0b, 1ll);    /* the first call's trim; its evict_lru and the 18 after skip */
+    CHECK_EQ(b.x.f.pc.walk_counts().skips, 19ll);
+    /* 2. a finished conversation whose copies are still IN FLIGHT: trim leaves them in place (and records nothing), the binding
+     * lands them and drops them to the host -- both caches the same, nothing erased */
+    a.x.f.kv.free_sequence(live[2]);
+    b.x.f.kv.free_sequence(live[2]);
+    live.erase(live.begin() + 2);
+    convs.push_back(tok_run(7000, 48));
+    {
+        int64_t ea = 0, eb = 0;
+        CHECK(fwt_publish(a, next_id, convs.back(), &ea));
+        CHECK(fwt_publish(b, next_id, convs.back(), &eb));
+        a.x.f.kv.free_sequence(next_id);
+        b.x.f.kv.free_sequence(next_id);
+        ++next_id;
+    }
+    a.x.t.plan_writeback(1 << 20, &a.pending);
+    b.x.t.plan_writeback(1 << 20, &b.pending);
+    CHECK_EQ(a.pending.size(), 3u);
+    CHECK_EQ(a.x.f.pc.trim(2), 2ll);                      /* conversation 3's landed copies go to the host */
+    CHECK_EQ(b.x.f.pc.trim(2), 2ll);
+    fwt_same(a, b, "trim past copies in flight", 1);
+    CHECK_EQ(a.x.f.pc.trim(8), 2ll);                      /* the rest of conversation 3; the new one's copies are out */
+    CHECK_EQ(b.x.f.pc.trim(8), 2ll);
+    fwt_same(a, b, "trim short, copies in flight", 2);
+    CHECK_EQ(a.x.f.pc.trim(8), 0ll);
+    CHECK_EQ(b.x.f.pc.trim(8), 0ll);
+    fwt_same(a, b, "trim, copies still in flight", 3);
+    CHECK_EQ(a.b->evict(8), 3ll);                          /* lands them, drops all three */
+    CHECK_EQ(b.b->evict(8), 3ll);
+    fwt_same(a, b, "evict lands and drops", 4);
+    CHECK_EQ(a.x.f.pc.stats().evictions, 0ll);
+    CHECK_EQ(b.x.f.pc.stats().evictions, 0ll);
+    /* 2b. FWT's guard with a VALID record: an entry listed since with its tier record still moving (forced: rebind before the
+     * promotion reports -- the engine reports first, so this state is the guard's, not the engine's) -> the trim is left to a real
+     * walk, which leaves it in place as the off cache's does; once it lands both drop it */
+    CHECK_EQ(a.b->evict(4), 0ll);                          /* futile: FWT records */
+    CHECK_EQ(b.b->evict(4), 0ll);
+    const int64_t sk0 = b.x.f.pc.walk_counts().skips;
+    {
+        const BlockHash k0 = chain_of(convs.back())[0];
+        TierJob ja, jb;
+        CHECK(a.x.t.plan_promote(k0, &ja));
+        CHECK(b.x.t.plan_promote(k0, &jb));
+        std::vector<int32_t> ia, ib;
+        CHECK_EQ(a.x.f.kv.reserve_blocks(G_FULL, 1, &ia), 1ll);
+        CHECK_EQ(b.x.f.kv.reserve_blocks(G_FULL, 1, &ib), 1ll);
+        CHECK(ia == ib);
+        CHECK_OK(a.x.f.pc.rebind(k0, ia));
+        CHECK_OK(b.x.f.pc.rebind(k0, ib));
+        CHECK(!b.x.t.droppable(k0));
+        const int64_t in0 = b.x.f.pc.walk_counts().inflight, w0 = b.x.f.pc.walk_counts().walks;
+        CHECK_EQ(a.x.f.pc.trim(4), 0ll);
+        CHECK_EQ(b.x.f.pc.trim(4), 0ll);
+        CHECK_EQ(b.x.f.pc.walk_counts().inflight, in0 + 1);
+        CHECK_EQ(b.x.f.pc.walk_counts().walks, w0 + 1);   /* the real walk */
+        fwt_same(a, b, "trim, a restore still moving", 5);
+        ja.started = jb.started = true;
+        ja.blocks = ia;
+        jb.blocks = ib;
+        a.x.t.report(ja, true, rad_mono_ns());
+        b.x.t.report(jb, true, rad_mono_ns());
+        CHECK(b.x.t.droppable(k0));
+        CHECK_EQ(a.x.f.pc.trim(4), 1ll);
+        CHECK_EQ(b.x.f.pc.trim(4), 1ll);
+        fwt_same(a, b, "trim, the restore landed", 6);
+    }
+    /* 2c. a whole chain restored while the record holds (the engine's order: the promotion reports, then rebind): evict_lru is
+     * answered from the record and drops the three landed entries to the host tier as the walk does (none erased) */
+    {
+        RestoreResult r1 = RestoreResult::Cut, r2 = RestoreResult::Cut;
+        std::vector<int32_t> next_turn = convs.back();
+        const auto more = tok_run(7700, 16);
+        next_turn.insert(next_turn.end(), more.begin(), more.end());
+        CHECK_EQ(engine_restore(a.x, *a.b, turn(next_id, next_turn, {}), &r1), 3ll);
+        CHECK_EQ(engine_restore(b.x, *b.b, turn(next_id, next_turn, {}), &r2), 3ll);
+        CHECK(r1 == RestoreResult::Whole && r2 == RestoreResult::Whole);
+        fwt_same(a, b, "a chain restored", 7);
+        const auto c0 = b.x.f.pc.walk_counts();
+        const int64_t ev0 = b.x.f.pc.stats().evictions, dr0 = b.x.f.pc.stats().drops;
+        CHECK_EQ(a.x.f.pc.evict_lru(8), 3ll);
+        CHECK_EQ(b.x.f.pc.evict_lru(8), 3ll);
+        CHECK_EQ(b.x.f.pc.walk_counts().skips, c0.skips + 1);
+        CHECK_EQ(b.x.f.pc.walk_counts().tier_drops, c0.tier_drops + 3);
+        CHECK_EQ(b.x.f.pc.stats().evictions, ev0);
+        CHECK_EQ(b.x.f.pc.stats().drops, dr0 + 3);
+        fwt_same(a, b, "evict_lru answered from the record", 8);
+    }
+    CHECK(b.x.f.pc.walk_counts().skips >= sk0);
+    /* 3. random */
+    std::vector<uint64_t> bounds{ rad_mono_ns() };
+    int64_t futile_a = 0;
+    for (int step = 9; step < 2500; ++step) {
+        const uint64_t op = rnd(100);
+        const char* what = "";
+        int64_t ra = 0, rb = 0;
+        if (op < 20) {
+            what = "publish";
+            std::vector<int32_t> t;
+            if (!convs.empty() && rnd(3) > 0) {
+                t = convs[rnd(convs.size())];
+                const int extra = 16 * (int)(1 + rnd(3));
+                for (int i = 0; i < extra; ++i) t.push_back(50000 + (int32_t)(step * 64 + i));
+            } else {
+                t = tok_run(100000 + step * 100, 16 * (int)(1 + rnd(4)));
+            }
+            if (t.size() > 160) t.resize(160);
+            int64_t ea = 0, eb = 0;
+            const bool pa = fwt_publish(a, next_id, t, &ea), pb = fwt_publish(b, next_id, t, &eb);
+            CHECK_EQ(pa, pb);
+            CHECK_EQ(ea, eb);
+            if (pa) { live.push_back(next_id); convs.push_back(t); }
+            ++next_id;
+        } else if (op < 34 && !live.empty()) {
+            what = "free";
+            const size_t i = rnd(live.size());
+            a.x.f.kv.free_sequence(live[i]);
+            b.x.f.kv.free_sequence(live[i]);
+            live.erase(live.begin() + (long)i);
+        } else if (op < 42 && !convs.empty()) {
+            what = "lookup";
+            const auto& t = convs[rnd(convs.size())];
+            CHECK_EQ(a.x.f.pc.lookup(t, {}).n_attn_tokens, b.x.f.pc.lookup(t, {}).n_attn_tokens);
+        } else if (op < 56) {
+            what = "binding evict";
+            const int64_t n = 1 + (int64_t)rnd(rnd(2) ? 6 : 24);   /* past a restored chain's length too (u < n: answered) */
+            ra = a.b->evict(n);
+            rb = b.b->evict(n);
+            CHECK_EQ(ra, rb);
+            if (ra == 0) ++futile_a;
+        } else if (op < 64) {
+            what = "trim";
+            const int64_t n = 1 + (int64_t)rnd(rnd(2) ? 6 : 24);
+            ra = a.x.f.pc.trim(n);
+            rb = b.x.f.pc.trim(n);
+            CHECK_EQ(ra, rb);
+        } else if (op < 71) {
+            what = "evict_lru";
+            const int64_t n = 1 + (int64_t)rnd(rnd(2) ? 6 : 24);
+            ra = a.x.f.pc.evict_lru(n);
+            rb = b.x.f.pc.evict_lru(n);
+            CHECK_EQ(ra, rb);
+        } else if (op < 80) {
+            what = "copies out";
+            const int64_t k = 1 + (int64_t)rnd(4);
+            a.x.t.plan_writeback(k, &a.pending);
+            b.x.t.plan_writeback(k, &b.pending);
+        } else if (op < 86) {
+            what = "copies land";
+            for (TierJob& j : a.pending) a.x.t.report(j, true);
+            for (TierJob& j : b.pending) b.x.t.report(j, true);
+            a.pending.clear();
+            b.pending.clear();
+        } else if (op < 89) {
+            what = "copy now";
+            CHECK_EQ(copy_now(a.x.t).size(), copy_now(b.x.t).size());
+        } else if (op < 93) {
+            what = "drop_clean";
+            CHECK_EQ(a.x.f.pc.drop_clean(), b.x.f.pc.drop_clean());
+        } else if (op < 97 && !convs.empty()) {
+            what = "restore";
+            const auto& t = convs[rnd(convs.size())];
+            RestoreResult r1 = RestoreResult::Whole, r2 = RestoreResult::Whole;
+            CHECK_EQ(engine_restore(a.x, *a.b, turn(next_id, t, {}), &r1), engine_restore(b.x, *b.b, turn(next_id, t, {}), &r2));
+            CHECK(r1 == r2);
+        } else {
+            what = "expire";
+            const uint64_t cut = bounds[bounds.size() - 1 - rnd(std::min<size_t>(bounds.size(), 40))];
+            CHECK_EQ(a.x.f.pc.expire(cut + ttl, ttl), b.x.f.pc.expire(cut + ttl, ttl));
+        }
+        fwt_same(a, b, what, step);
+        bounds.push_back(rad_mono_ns());
+    }
+    const auto wa = a.x.f.pc.walk_counts(), wb = b.x.f.pc.walk_counts();
+    std::printf("    p96 fwt: off %lld walks / %lld entries visited (%lld futile binding evicts); FWT %lld walks / %lld visited, %lld calls "
+                "answered without a walk (%lld listed entries checked, %lld evicted, %lld of them to the host tier), %lld left to a trim "
+                "walk for a copy in flight; %lld entries (%lld on the card), %lld drops, %lld evictions, %lld live sequences at the end\n",
+                (long long)wa.walks, (long long)wa.visited, (long long)futile_a, (long long)wb.walks, (long long)wb.visited,
+                (long long)wb.skips, (long long)wb.listed_checked, (long long)wb.listed_evicted, (long long)wb.tier_drops,
+                (long long)wb.inflight, (long long)b.x.f.pc.size(), (long long)b.x.f.pc.resident(), (long long)b.x.f.pc.stats().drops,
+                (long long)b.x.f.pc.stats().evictions, (long long)live.size());
+    CHECK(wb.visited < wa.visited);
+    CHECK(wb.skips > 0);
+    tier_drops += wb.tier_drops;
+    CHECK(b.x.f.pc.walk_summary().find("lever FWT (tp8 loop P96, with the host tier on)") != std::string::npos);
+    CHECK(a.x.f.pc.walk_summary().find("FWT") == std::string::npos);
+    for (uint64_t id : live) { a.x.f.kv.free_sequence(id); b.x.f.kv.free_sequence(id); }
+    }
+    CHECK(tier_drops > 0);   /* over the seeds, the record answered calls that dropped to the host tier */
+}
+
 /* Every chain entry's block ids as a hit hands them (one cached group here). */
 static std::vector<int32_t> d98_hit_blocks(Fixture& f, const std::vector<int32_t>& prompt, CacheHit* h) {
     std::vector<std::vector<int32_t>> hit;

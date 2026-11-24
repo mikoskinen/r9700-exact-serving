@@ -177,13 +177,20 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
     ++gen_; inc_.clear();   /* tp8 loop P61 */
     {   /* tp8 loop D93 (lever FWS): RADIANCE_PC_WALK_SKIP=1 -- see set_walk_skip() */
         const char* w = std::getenv("RADIANCE_PC_WALK_SKIP");
-        set_walk_skip(w && std::atoi(w) == 1);
+        const int wm = w ? std::atoi(w) : 0;   /* tp8 loop P96: 2 = lever FWT (FWS with a live host tier) */
+        set_walk_skip_mode(wm == 1 || wm == 2 ? wm : 0);
         walked_ns_ = 0;
         fws_n_ = WalkCounts{};
-        if (fws_)
+        if (fws_ && !fwt_)
             RAD_INFO("prefix cache: RADIANCE_PC_WALK_SKIP=1 (tp8 loop D93, lever FWS) -- a trim / evict walk that would find every listed "
                      "entry still shared (no block fell to one holder since the last walk that visited them all) checks only the entries "
                      "listed since; the same entries go in the same order as the walk's");
+        if (fwt_)
+            RAD_INFO("prefix cache: RADIANCE_PC_WALK_SKIP=2 (tp8 loop P96, lever FWT = D93's FWS kept with a live host tier) -- a trim / "
+                     "evict walk that would find every listed entry still shared (no block fell to one holder since the last walk that "
+                     "visited them all and left no unshared entry in place for a host copy in flight) checks only the entries listed since "
+                     "and evicts them as that walk would (trim: to the host tier, a copy in flight -> a real walk; evict: to the host if "
+                     "landed, else erased), in the list's order");
     }
     {   /* tp8 loop D98: RADIANCE_PREFIX_EXACT -- see set_exact() */
         const char* e = std::getenv("RADIANCE_PREFIX_EXACT");
@@ -543,6 +550,7 @@ void PrefixCache::touch(const BlockHash& h, uint64_t now_ns) const {
     if (it == map_.end() || !it->second.in_lru) return;
     lru_.splice(lru_.end(), lru_, it->second.lru);
     it->second.used_ns = now_ns;
+    lru_back(it->second);   /* tp8 loop P96 */
 }
 
 /* tp8 loop P87: lookup's walk without its effects (prefix.h) */
@@ -877,6 +885,7 @@ int PrefixCache::insert_impl(uint64_t session,
             lru_.push_back(h);
             e.lru = std::prev(lru_.end());
             e.in_lru = true;
+            lru_back(e);   /* tp8 loop P96 */
             fws_note(h);   /* tp8 loop D93 */
             tiers_->rebound(h, e.blocks, now, b);
             return RAD_OK;
@@ -891,6 +900,7 @@ int PrefixCache::insert_impl(uint64_t session,
         lru_.push_back(h);
         e.lru = std::prev(lru_.end());
         e.in_lru = true;
+        lru_back(e);   /* tp8 loop P96 */
         map_.emplace(h, std::move(e));
         fws_note(h);   /* tp8 loop D93 */
         if (b > 0) {
@@ -1240,6 +1250,7 @@ int PrefixCache::rebind(const BlockHash& key, const std::vector<int32_t>& blocks
         lru_.push_back(key);
         e.lru = std::prev(lru_.end());
         e.in_lru = true;
+        lru_back(e);   /* tp8 loop P96 */
     }
     return RAD_OK;
 }
@@ -1278,6 +1289,7 @@ bool PrefixCache::republish(const BlockHash& h, Entry& e,
         lru_.push_back(h);
         e.lru = std::prev(lru_.end());
         e.in_lru = true;
+        lru_back(e);   /* tp8 loop P96 */
     }
     e.blocks = std::move(mine);
     if (exact_) { egn_reborn(); e.born = egn_rebirth_; }   /* tp8 loop D98: the publisher's bytes from here */
@@ -1309,7 +1321,7 @@ void PrefixCache::release_blocks(const Entry& e) {
 int64_t PrefixCache::evict_lru(int64_t n) {
     int64_t done = 0;
     const bool fws = fws_on();   /* tp8 loop D93 (lever FWS) */
-    if (fws && fws_try(n, &done)) return done;
+    if (fws && fws_try(n, &done, false)) return done;
     /* One pass over the list as it was on entry. An entry a live sequence also holds is in use:
      * it moves to the back, stamped, so the list stays in clock order and the next call does not
      * walk the same shared run. */
@@ -1324,6 +1336,7 @@ int64_t PrefixCache::evict_lru(int64_t n) {
         if (shared_with_live(e)) {
             lru_.splice(lru_.end(), lru_, lru_.begin());
             e.used_ns = now;
+            lru_back(e);   /* tp8 loop P96 */
             continue;
         }
         lru_.pop_front();
@@ -1359,7 +1372,8 @@ int64_t PrefixCache::trim_sparing(int64_t n_entries,
     const uint64_t now = rad_mono_ns();
     int64_t done = 0;
     const bool fws = fws_on() && !spare;   /* tp8 loop D93 (lever FWS) */
-    if (fws && fws_try(n_entries, &done)) return done;
+    if (fws && fws_try(n_entries, &done, true)) return done;
+    bool left_inflight = false;   /* tp8 loop P96: an unshared entry left in place for its host copy -> this walk records nothing */
     ++fws_n_.walks;
     auto it = lru_.begin();
     for (int64_t seen = (int64_t)lru_.size(); it != lru_.end() && done < n_entries && seen > 0;
@@ -1375,11 +1389,12 @@ int64_t PrefixCache::trim_sparing(int64_t n_entries,
             auto next = std::next(it);
             lru_.splice(lru_.end(), lru_, it);
             e.used_ns = now;
+            lru_back(e);   /* tp8 loop P96 */
             it = next;
             continue;
         }
         /* Skip an entry whose copy is still in flight; one the tier cannot hold never gets a copy. */
-        if (keep && demotable_ && !tiers_->droppable(h)) { ++it; continue; }
+        if (keep && demotable_ && !tiers_->droppable(h)) { left_inflight = true; ++it; continue; }
         it = lru_.erase(it);
         e.in_lru = false;
         release_blocks(e);
@@ -1395,14 +1410,15 @@ int64_t PrefixCache::trim_sparing(int64_t n_entries,
         }
         ++done;
     }
-    /* tp8 loop D93: as evict_lru's. A spared walk changes nothing the record says (it evicts only unshared entries) */
-    if (fws) { if (done < n_entries) fws_record(now); else if (n_entries > 0) fws_valid_ = false; }
+    /* tp8 loop D93: as evict_lru's. A spared walk changes nothing the record says (it evicts only unshared entries).
+     * tp8 loop P96: a walk that left an unshared entry in place (its host copy in flight) proves nothing about the list */
+    if (fws) { if (done < n_entries && !left_inflight) fws_record(now); else if (n_entries > 0) fws_valid_ = false; }
     return done;
 }
 
 /* tp8 loop D93 (lever FWS): on, and no host tier that could make an entry droppable -- the tiers are attached with zero caps
  * wherever nothing moves (engine_bringup: a pipeline node), and there droppable() is false for every entry, as without them */
-bool PrefixCache::fws_on() const { return fws_ && (!tiers_ || !tiers_->host_on()); }
+bool PrefixCache::fws_on() const { return fws_ && (fwt_ || !tiers_ || !tiers_->host_on()); }   /* tp8 loop P96: fwt_ = with the tier */
 
 /* tp8 loop D93 (lever FWS). Every entry listed when fws_record ran was shared (that walk visited them all and evicted the rest).
  * With one_holder_drops() unchanged no block fell to one holder since, so they are all shared still, wherever they moved; only
@@ -1411,8 +1427,11 @@ bool PrefixCache::fws_on() const { return fws_ && (!tiers_ || !tiers_->host_on()
  * n: so with u < n unshared among the listed, evicting those u is the walk's result exactly (the pool's free lists are heaps by
  * block id, the order of the releases leaves no trace), and the walk's stamps are walked_ns_ = now. u >= n: the walk would stop
  * part way through its rotation; it walks for real. */
-bool PrefixCache::fws_try(int64_t n, int64_t* out) {
+bool PrefixCache::fws_try(int64_t n, int64_t* out, bool trim_walk) {
     if (!fws_valid_ || !kv_ || kv_->one_holder_drops() != fws_drops_ || n <= 0) return false;
+    /* tp8 loop P96 (lever FWT): a live host tier (reached only under set_walk_skip_mode 2, fws_on) -> each candidate takes the
+     * calling walk's branch; without one (mode 1) every branch below is today's (droppable() is false where nothing was copied) */
+    const bool keep = tiers_ && tiers_->host_on();
     std::vector<BlockHash> ev;
     std::unordered_set<BlockHash, BlockHashHash> seen;
     for (const BlockHash& h : fws_fresh_) {
@@ -1420,16 +1439,32 @@ bool PrefixCache::fws_try(int64_t n, int64_t* out) {
         ++fws_n_.listed_checked;
         auto it = map_.find(h);
         if (it == map_.end() || !it->second.in_lru || shared_with_live(it->second)) continue;
+        /* tp8 loop P96: trim leaves an unshared entry whose host copy is in flight where it is -- a real walk does that */
+        if (trim_walk && keep && demotable_ && !tiers_->droppable(h)) { ++fws_n_.inflight; return false; }
         ev.push_back(h);
         if ((int64_t)ev.size() >= n) return false;
     }
+    /* tp8 loop P96: in the order the walk meets them (the list is in lru_seq order); mode 1 keeps D93's order (no trace there) */
+    if (fwt_ && ev.size() > 1)
+        std::sort(ev.begin(), ev.end(), [this](const BlockHash& a, const BlockHash& b) {
+            return map_.find(a)->second.lru_seq < map_.find(b)->second.lru_seq;
+        });
     for (const BlockHash& h : ev) {
         auto it = map_.find(h);
         Entry& e = it->second;
         lru_.erase(e.lru);
         e.in_lru = false;
         release_blocks(e);
-        if (tiers_) tiers_->forget(h);   /* attached with no host room (a pipeline node): bookkeeping, as the walk's */
+        if (tiers_) {
+            /* tp8 loop P96: trim drops what it takes (in flight was refused above); evict_lru drops a landed copy, erases the rest */
+            if (trim_walk ? (keep && demotable_) : tiers_->droppable(h)) {
+                tiers_->drop_commit(h);
+                ++stats_.drops;
+                ++fws_n_.tier_drops;
+                continue;
+            }
+            tiers_->forget(h);   /* attached with no host room (a pipeline node): bookkeeping, as the walk's */
+        }
         ghost_note(h, ev_site_);   /* tp8 loop P82's accounting, as the walks note an eviction (merge of D93 onto P82) */
         map_.erase(it);
         egn_reborn();   /* tp8 loop D98 */
@@ -1452,10 +1487,15 @@ void PrefixCache::fws_record(uint64_t now_ns) {
 }
 
 std::string PrefixCache::walk_summary() const {
-    return fmt("prefix cache LRU walks (tp8 loop D93 lever FWS, RADIANCE_PC_WALK_SKIP=%d): %lld walks visited %lld entries; "
-               "%lld calls answered without a walk (%lld entries listed since checked, %lld of them evicted)",
-               fws_ ? 1 : 0, (long long)fws_n_.walks, (long long)fws_n_.visited, (long long)fws_n_.skips,
-               (long long)fws_n_.listed_checked, (long long)fws_n_.listed_evicted);
+    std::string s = fmt("prefix cache LRU walks (tp8 loop D93 lever FWS, RADIANCE_PC_WALK_SKIP=%d): %lld walks visited %lld entries; "
+                        "%lld calls answered without a walk (%lld entries listed since checked, %lld of them evicted)",
+                        walk_skip_mode(), (long long)fws_n_.walks, (long long)fws_n_.visited, (long long)fws_n_.skips,
+                        (long long)fws_n_.listed_checked, (long long)fws_n_.listed_evicted);
+    if (fwt_)   /* tp8 loop P96 */
+        s += fmt("; lever FWT (tp8 loop P96, with the host tier %s): %lld of those evictions dropped to the host tier, %lld calls left "
+                 "to a trim walk for a host copy in flight", tiers_ && tiers_->host_on() ? "on" : "off",
+                 (long long)fws_n_.tier_drops, (long long)fws_n_.inflight);
+    return s;
 }
 
 int64_t PrefixCache::drop_clean() {

@@ -1039,6 +1039,39 @@ bool KVManager::can_grow(uint64_t id, int64_t n_tokens) const {
     return true;
 }
 
+/* tp8 loop D108 (lever GUC): can_grow's test, group by group, over the groups not in `skip` (the scheduler passes the prefix
+ * cache's cached groups: false here = a window's blocks or a state slot refuse the growth, which no cache eviction frees).
+ * can_grow itself is untouched. */
+bool KVManager::can_grow_except(uint64_t id, int64_t n_tokens, const std::vector<int32_t>& skip) const {
+    const Seq* s = find(id);
+    if (!s) return false;
+    if (n_tokens <= s->n_tokens) return true;
+    for (size_t g = 0; g < plans_.size(); ++g) {
+        if (std::find(skip.begin(), skip.end(), (int32_t)g) != skip.end()) continue;
+        const auto& p = plans_[g];
+        if (p.paged()) {
+            const int64_t first = s->first_block_pos[g] / p.block_size;
+            int64_t want  = ceil_div(n_tokens, p.block_size) - first;
+            if (p.kind == RAD_KV_WINDOW) {
+                if (s->win[g].set) want = window_table_len(p, s->win[g], n_tokens) - first;
+                else               want = std::min(want, window_seq_cap(p));
+            }
+            int64_t need = want - (int64_t)s->blocks[g].size();
+            if (need < 0) need = 0;
+            if (s->n_tokens > 0 && s->n_tokens % p.block_size != 0) {
+                const int64_t bi = s->n_tokens / p.block_size - first;
+                if (bi >= 0 && bi < (int64_t)s->blocks[g].size() &&
+                    refcount_[g][(size_t)s->blocks[g][(size_t)bi]] > 1)
+                    ++need;
+            }
+            if (need > available_blocks((int32_t)g)) return false;
+        } else if (p.stateful() && s->state[g] < 0) {
+            if (free_states_[g].empty()) return false;
+        }
+    }
+    return true;
+}
+
 /* Nothing is running. A preempted sequence has already dropped its slot (preempt); a slot still
  * held, or missing from both the free list and every sequence, is what keeps can_grow false on
  * an empty pool. Put every slot back. */

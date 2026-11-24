@@ -138,9 +138,12 @@ bool BatchBuilder::wire_in_carve(const Wire& w, const char* base) const {
         const int64_t w0 = (c.dst - s.bt_base) / (int64_t)sizeof(int32_t);
         const int64_t n = c.bytes / (int64_t)sizeof(int32_t);
         size_t gi = 0;
+        /* tp8 loop F89: a group's table is carved for bt_rows() rows (D47's RADIANCE_PP_BG_ROWS / LANE_ROWS below max_seqs; carve()),
+         * so its words end there -- by max_seqs rows the next group's ids were checked against this group's count (a valid step refused) */
+        const int64_t R = bt_rows();
         for (int64_t k = 0; k < n; ++k) {
             const int64_t word = w0 + k;
-            while (gi < G && word >= s.groups[gi].bt_fix + max_seqs_ * s.groups[gi].max_blocks) ++gi;
+            while (gi < G && word >= s.groups[gi].bt_fix + R * s.groups[gi].max_blocks) ++gi;
             if (gi >= G) break;
             if (word < s.groups[gi].bt_fix) continue;   /* the alignment between two groups' tables */
             const int64_t il = lim(wire_id_lim_, gi);
