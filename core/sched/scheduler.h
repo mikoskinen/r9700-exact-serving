@@ -924,6 +924,7 @@ public:
      * note's time on the step thread, as srf_counts. */
     struct AdmitCounts {
         int64_t asked = 0, restores = 0, agr[3] = {};
+        int64_t gpb = 0;   /* tp8 loop D94: room-gate refusals asked no eviction (lever GPB) */
         int64_t ev_n[kEvSites] = {}, ev_got[kEvSites] = {};
         double  restore_ms = 0;
         /* tp8 loop P82: the ms every evict call took by site, and the publish trims (calls, entries, ms) */
@@ -934,6 +935,7 @@ public:
     AdmitCounts admit_counts() const {
         AdmitCounts c = adm_;
         for (int k = 0; k < 3; ++k) c.agr[k] = agr_n_[k];
+        c.gpb = gpb_n_;
         return c;
     }
     int admit_gate() const { return agr_; }
@@ -1664,6 +1666,12 @@ private:
      * blocks only the prefix cache holds counted as room (what the gate's evict rounds could give back) and the prompt's
      * blocks the pool already holds as its own: false only where no eviction could make room now. */
     bool fresh_prefill_room_early(const SchedReq& s) const;
+    /* tp8 loop D94 lever GPB (RADIANCE_SCHED_ADMIT_GATE bit 8): fresh_prefill_can_fit with every block only the prefix cache holds
+     * counted as room, per group (IKVManager::cache_only_blocks) -- false = no eviction could seat the prompt now, so the room
+     * gate is asked no eviction for it (a waiting prompt with a hit re-asks there every walk; AGR's early count sees fresh
+     * prompts only, n_computed 0); gpb_n_ counts those refusals */
+    bool fresh_prefill_could_fit(const SchedReq& s) const;
+    int64_t gpb_n_ = 0;
     /* qfn-on-ds Q103 lever GEV (RADIANCE_SCHED_ADMIT_GATE bit 4; FINDINGS F80; tp8 loop D92): the prefix-cache entries the room
      * gate is short for a fresh prompt (fresh_prefill_can_fit's full-group count past the available blocks), 0 when they fit */
     int64_t fresh_prefill_short_entries(const SchedReq& s) const;

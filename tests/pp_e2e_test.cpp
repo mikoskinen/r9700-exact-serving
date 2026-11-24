@@ -13373,6 +13373,120 @@ TEST(d93_fws_at_the_pools_ceiling_keeps_one_process_tokens) {
     }
 }
 
+/* tp8 loop D94 (lever GPB, RADIANCE_SCHED_ADMIT_GATE bit 8): D88's bed reshaped (S 0.4 N, decoders 3 x 0.08 N + 0.08 N, F' = S + 40 +
+ * 0.3 N, L 0.7 N): beside the decoders neither L nor F' fits. F' has a hit (S, cached), so after its first ask it holds S's blocks with n_computed = the hit,
+ * and AGR's early count (fresh prompts, n_computed 0) never sees its re-asks: at 5 (AGR 1 + GEV, the AgentX form) every walk asks the
+ * room gate an eviction for F' that frees nothing (F87). At 13 (+ GPB) the gate refuses F' without the call where the free blocks plus
+ * those only the cache holds cannot seat it. Arms: 2 lanes W(0,2) and BEST's shape 4 lanes BG 2 + the KV-copy check; forms 5 / 13 /
+ * 13 + FWS. Every request = one process's tokens on the default pool, all answered, KV-copy 0 differ, no E line; 13: the start line
+ * and the run line's GPB count present (re-asks are timing-dependent here; sched_test gpb holds the mechanism). */
+TEST(d94_gpb_refuses_a_hit_prompts_reasks_without_an_eviction) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
+                                             "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
+    struct Arm { const char* name; const char* cut; int lanes; bool best, kv; };
+    std::map<long long, D88Run> refs;
+    for (const Arm& a : { Arm{ "2 lanes W(0,2)", "0,2", 2, false, false }, Arm{ "BEST's shape 4 lanes BG 2", "1,3", 4, true, true } }) {
+        std::vector<std::string> env = cat(kSplitEnv, { "RADIANCE_SCHED_LANE_ROOM=1" });
+        if (a.kv) env = cat(env, { "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" });
+        if (a.best) env = cat(env, kBest);
+        const std::vector<std::string> ex = { "--max-num-seqs", "8", "--max-model-len", "4096", "--pp-lanes", std::to_string(a.lanes) };
+        auto pool_at = [&](int mib) -> long long {
+            Serving pr;
+            if (!pr.start(a.cut, ex, cat(env, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) }))) return -1;
+            const long long p = pool_in(pr.lead.output());
+            kill(pr.lead.child.pid, SIGTERM);
+            pr.lead.finish(60);
+            pr.fol.finish(30);
+            return p;
+        };
+        int lo = 64, hi = 512;
+        long long plo = pool_at(lo), phi = pool_at(hi);
+        REQUIRE(plo < kD88Lo && phi >= kD88Lo);
+        while (hi - lo > 1) {
+            const int m = (lo + hi) / 2;
+            const long long p = pool_at(m);
+            if (p >= kD88Lo) { hi = m; phi = p; } else { lo = m; plo = p; }
+        }
+        REQUIRE(phi < kD88Hi);
+        /* S 0.4 N (cached, its blocks the cache's alone once it ends), three decoders of 0.08 N + 0.08 N, F' = S + 40 + 0.3 N, L 0.7 N:
+         * F''s first ask passes AGR's early count (S's blocks count as room AND as its own: free + 0.4 N >= 0.3 N + the decoders' rest)
+         * and adopts S; the gate then finds no room (free < 0.3 N + the rest, nothing else evictable) -- so F' waits holding S with
+         * n_computed = S, and its re-asks skip AGR. L is refused by AGR's early count throughout. */
+        D88Set set;
+        set.s = prompt_ids(881, (size_t)(0.4 * (double)phi));
+        set.f = set.s;
+        for (int32_t t : prompt_ids(882, 40)) set.f.push_back(t);
+        for (int32_t t : prompt_ids(889, (size_t)(0.3 * (double)phi))) set.f.push_back(t);
+        for (uint64_t k = 0; k < 3; ++k) set.dec.push_back(prompt_ids(883 + k, (size_t)(0.08 * (double)phi)));
+        set.dec_n = (int)(0.08 * (double)phi);
+        set.l = prompt_ids(887, (size_t)(0.7 * (double)phi));
+        if (!refs.count(phi)) {
+            Serving one;
+            REQUIRE(one.start("", { "--max-num-seqs", "8", "--max-model-len", "4096" }));
+            refs[phi] = d88_run(one.port, set);
+            kill(one.lead.child.pid, SIGTERM);
+            CHECK_EQ(one.lead.finish(60), 0);
+        }
+        const D88Run& ref = refs[phi];
+        for (size_t i = 0; i < ref.tok.size(); ++i) { CHECK_EQ(ref.status[i], 200); CHECK(!ref.tok[i].empty()); }
+        long long gate5 = -1;
+        for (const auto& fm : std::vector<std::pair<const char*, bool>>{ { "5", false }, { "13", false }, { "13", true } }) {
+            std::vector<std::string> fenv = cat(env, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(hi), "RADIANCE_LOG_STEP_HOST=0",
+                                                       std::string("RADIANCE_SCHED_ADMIT_GATE=") + fm.first });
+            if (fm.second) fenv.push_back("RADIANCE_PC_WALK_SKIP=1");
+            Serving pp;
+            REQUIRE(pp.start(a.cut, ex, fenv));
+            const D88Run got = d88_run(pp.port, set);
+            kill(pp.lead.child.pid, SIGTERM);
+            CHECK_EQ(pp.lead.finish(60), 0);
+            CHECK_EQ(pp.fol.finish(30), 0);
+            const std::string llog = pp.lead.output(), flog = pp.fol.output();
+            REQUIRE_EQ(got.tok.size(), ref.tok.size());
+            int differ = 0, failed = 0;
+            for (size_t i = 0; i < ref.tok.size(); ++i) {
+                if (got.status[i] != 200 || got.tok[i].empty()) { ++failed; continue; }
+                if (got.tok[i] != ref.tok[i]) ++differ;
+            }
+            long long checks = -1, kdiff = -1;
+            if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+                if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                    (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+            const size_t elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
+            long long gate_ev = 0, gpb = -1;
+            const long long refused = d88_after(llog, " fresh prompts refused before a restore");
+            if (const size_t at = llog.rfind("admission (tp8 loop D88)"); at != std::string::npos) {
+                const size_t g = llog.find(" gate ", at), e = llog.find('\n', at);
+                gate_ev = g != std::string::npos && g < e ? std::atoll(llog.c_str() + g + 6) : 0;
+                gpb = d88_after(llog, " room-gate refusals asked no eviction");
+            }
+            const bool start_line = llog.find("lever GPB") != std::string::npos;
+            fprintf(stderr, "    D94 %-26s gate %-2s%s: pool %lld tokens, F' %zu tokens (S %zu), L %zu; %d of %zu differ, %d failed; AGR refused %lld; "
+                            "gate evict calls %lld; GPB refusals %lld; KV-copy checks %lld, %lld differ; %zu E lines\n",
+                    a.name, fm.first, fm.second ? " + FWS" : "", phi, set.f.size(), set.s.size(), set.l.size(), differ, ref.tok.size(), failed,
+                    refused, gate_ev, gpb, checks, kdiff, elines);
+            CHECK_EQ(differ, 0);
+            CHECK_EQ(failed, 0);
+            CHECK_EQ(elines, (size_t)0);
+            if (a.kv) { CHECK(checks > 0); CHECK_EQ(kdiff, 0); }
+            /* The re-ask stretch depends on the host's timing (the decoders' pace against F''s arrival): on the workstation at load
+             * ~15 F' was refused by AGR's early count at its first ask in every form (gate evict calls 2), so this case holds the
+             * tokens and the counts' presence; GPB's own quantity is sched_test gpb's (the same gate code, a fake pool) */
+            if (!std::strcmp(fm.first, "5")) {
+                gate5 = gate_ev;
+                CHECK(!start_line);
+                CHECK_EQ(gpb, 0LL);
+            } else {
+                CHECK(start_line);
+                CHECK(gpb >= 0);                    /* the run line names GPB's count */
+                if (gpb > 0) CHECK(gate_ev <= gate5);
+            }
+            if (differ || failed || elines)
+                fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 30).c_str());
+        }
+    }
+}
+
 /* tp8 loop D91 (lever SAI, fn4 host_spin + 4096, the leader): a whole lane head is issued BEFORE its step's frame is sent -- the frame
  * made where pp_ship makes it, the drafter builds queued + the frame sent once the ranks are back (the link's order unchanged; on
  * the host backend the head runs at issue, so X1 is out before the frame in every SAI step: lever P27's order, the worst case).

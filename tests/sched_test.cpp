@@ -19610,6 +19610,61 @@ TEST(agr_a_prompt_no_eviction_can_seat_is_neither_restored_nor_evicted_for) {
  * 16,000-token prompt needs 1,001 + the runner's headroom: unset = ceil(short / 256) calls of 256 (and up to 255 entries more
  * than it needs), bit 4 = one call of exactly the shortfall; the prompt admitted in both, the same steps planned. Control: a
  * prompt that fits asks nothing in either mode. */
+/* tp8 loop D94 lever GPB (RADIANCE_SCHED_ADMIT_GATE bit 8): the room gate asks no eviction for a prompt that the free blocks plus
+ * those only the prefix cache holds cannot seat -- the GEV case's ceiling with the cache's blocks still held by a running sequence
+ * (cache-only 0): 5 asks the cache every attempt (it frees nothing), 13 asks nothing and counts the refusal; the same plans, the
+ * same request states. With the cache-only count large enough to seat it, 13 asks as 5 (no refusal); unknown (-1): as 5. */
+TEST(gpb_the_room_gate_asks_no_eviction_that_could_not_seat_the_prompt) {
+    struct Env { ~Env() { unsetenv("RADIANCE_SCHED_ADMIT_GATE"); } } env;
+    struct Out { int64_t evict_calls = 0, plan_rows = 0, gpb = 0; int b_state = -1; };
+    auto run = [&](const char* mode, int64_t cache_only, Out* o) {
+        setenv("RADIANCE_SCHED_ADMIT_GATE", mode, 1);
+        Fixture f;
+        f.build(/*blocks=*/2000, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/32768);
+        f.prog.meta.n_ctx_train = 32768;
+        f.cfg.max_seqs = 8;
+        f.cfg.prefill_room_gate = true;
+        CHECK_OK(f.start());
+        const uint64_t a = f.submit(320, /*max_tokens=*/200, /*priority=*/5);
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
+        f.commit_plain();
+        f.pc.seed(1900 * 16);
+        f.pc.held = 1900 * 16;
+        f.pc.evict_grant = 0;                       /* the cache can give nothing back: a live sequence shares it */
+        f.kv.cache_only = cache_only;
+        const uint64_t b = f.submit(16000, 16);
+        const int64_t ev0 = f.pc.evict_calls;
+        for (int k = 0; k < 3; ++k) {
+            REQUIRE(f.sch.step() != nullptr);
+            o->plan_rows += (int64_t)f.sch.plan().e.size();
+            f.commit_plain();
+        }
+        o->evict_calls = f.pc.evict_calls - ev0;
+        o->gpb = f.sch.admit_counts().gpb;
+        o->b_state = f.sch.find(b) ? (int)f.sch.find(b)->state : -1;
+    };
+    Out g5, g13, g13big, g13unk;
+    run("5", 0, &g5);
+    run("13", 0, &g13);
+    run("13", 1900, &g13big);
+    run("13", -1, &g13unk);
+    fprintf(stderr, "    16,000-token prompt at the ceiling, nothing evictable: 5 %lld evict calls / gpb %lld / state %d; 13 %lld / %lld / %d; "
+                    "13 with 1,900 cache-only blocks %lld / %lld / %d; 13 unknown %lld / %lld / %d\n", (long long)g5.evict_calls,
+            (long long)g5.gpb, g5.b_state, (long long)g13.evict_calls, (long long)g13.gpb, g13.b_state, (long long)g13big.evict_calls,
+            (long long)g13big.gpb, g13big.b_state, (long long)g13unk.evict_calls, (long long)g13unk.gpb, g13unk.b_state);
+    CHECK(g5.evict_calls >= 3);                      /* one futile ask every attempt */
+    CHECK_EQ(g5.gpb, 0);
+    CHECK_EQ(g13.evict_calls, 0);                    /* none asked */
+    CHECK(g13.gpb >= 3);
+    CHECK_EQ(g13.b_state, g5.b_state);               /* the same refusal */
+    CHECK_EQ(g13.plan_rows, g5.plan_rows);           /* the same steps planned */
+    CHECK_EQ(g13big.evict_calls, g5.evict_calls);    /* room the cache could give: asked as today */
+    CHECK_EQ(g13big.gpb, 0);
+    CHECK_EQ(g13unk.evict_calls, g5.evict_calls);    /* not known: as today */
+    CHECK_EQ(g13unk.gpb, 0);
+}
+
 TEST(gev_the_room_gate_asks_the_cache_for_its_shortfall_in_one_call) {
     struct Env { ~Env() { unsetenv("RADIANCE_SCHED_ADMIT_GATE"); } } env;
     struct Out { int64_t evict_calls = 0, evicted = 0, plan_rows = 0; int b_state = -1; };
