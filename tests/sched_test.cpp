@@ -20811,6 +20811,7 @@ TEST(d109_room_refusals_are_counted_by_cause_and_change_no_decision) {
     CHECK_EQ(s.census[1].held, (int64_t)2);
     CHECK_EQ(s.census[1].by_run, (int64_t)2);
     CHECK_EQ(s.census[1].by_queued, (int64_t)0);
+    CHECK_EQ(s.census[1].by_closed, (int64_t)0);
     CHECK(s.census[1].kv_seqs >= 3);                  /* A1, A2 and the waiting B (admit_one adds its sequence first) */
     const Scheduler::RoomWhyCounts& fu = on["full"].w;
     CHECK(fu.n[0][Scheduler::kWhyFull] >= 1);

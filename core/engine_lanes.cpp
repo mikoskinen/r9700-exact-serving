@@ -1142,11 +1142,11 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
             for (int g = 0; g < Scheduler::kWhyGroups; ++g) {
                 const Scheduler::RoomWhyCensus& c = t.census[g];
                 if (c.total < 0) continue;
-                cen += fmt("%s %s: %lld of %lld held -- %lld by the %lld runners, %lld by %lld queued requests with a sequence, %lld by "
-                           "no request a lane knows (the KV manager holds %lld sequences)",
+                cen += fmt("%s %s: %lld of %lld held -- %lld by the %lld runners, %lld by %lld waiting requests with a sequence, %lld by "
+                           "%lld closed ones whose free is deferred, %lld by no request a lane knows (the KV manager holds %lld sequences)",
                            cen.empty() ? "" : ";", l0->kv_group_name(g), (long long)c.held, (long long)c.total, (long long)c.by_run,
-                           (long long)c.n_run, (long long)c.by_queued, (long long)c.n_queued,
-                           (long long)(c.held - c.by_run - c.by_queued), (long long)c.kv_seqs);
+                           (long long)c.n_run, (long long)c.by_queued, (long long)c.n_queued, (long long)c.by_closed, (long long)c.n_closed,
+                           (long long)(c.held - c.by_run - c.by_queued - c.by_closed), (long long)c.kv_seqs);
             }
             RAD_INFO("two-node pipeline: room refusals by cause (tp8 loop D109; reads only): fresh prompts sent back by the room gate %s | "
                      "preempted recomputes sent back by their wait %s%s%s", part(0).c_str(), part(1).c_str(),

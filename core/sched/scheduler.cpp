@@ -3749,7 +3749,8 @@ int Scheduler::room_why_group(uint64_t id, int64_t n) const {
 }
 
 /* tp8 loop D109: who holds group g's slots (stateful) or blocks (a paged window): the runners every lane holds the pool for,
- * the other requests the lanes know (waiting, preempted, held), the rest no lane's request holds. Reads only. */
+ * the other requests the lanes know -- waiting (waiting, preempted, held) or closed with their free deferred (pending_free /
+ * reap_pending: a step issued ahead or the drafter's snapshot still names them) --, the rest no lane's request holds. Reads only. */
 void Scheduler::room_why_census(int g, const std::vector<const SchedReq*>& run_all) {
     if (g < 0 || g >= kWhyGroups || (size_t)g >= kvgeom_.g.size()) return;
     RoomWhyCensus& c = why_.census[g];
@@ -3781,8 +3782,15 @@ void Scheduler::room_why_census(int g, const std::vector<const SchedReq*>& run_a
             if (std::find(ids.begin(), ids.end(), id) != ids.end()) continue;
             ids.push_back(id);
             if (!kv_->has_sequence(id)) continue;
-            n.by_queued += holds(id);
-            ++n.n_queued;
+            const ReqState st = up->req->state;
+            if (up->pending_free || up->reap_pending || st == ReqState::Finished || st == ReqState::Failed ||
+                st == ReqState::Cancelled) {
+                n.by_closed += holds(id);
+                ++n.n_closed;
+            } else {
+                n.by_queued += holds(id);
+                ++n.n_queued;
+            }
         }
     };
     queued(*this);

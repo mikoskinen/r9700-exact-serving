@@ -1794,8 +1794,9 @@ public:
         int64_t total = -1;        /* the group's slots (stateful) or blocks (paged window); -1 = no census yet */
         int64_t held = 0;          /* of them held */
         int64_t by_run = 0;        /* held by the runners every lane holds the pool for (room_runners, all lanes) */
-        int64_t by_queued = 0;     /* held by requests a lane knows that do not run (waiting, preempted, held) */
-        int64_t n_run = 0, n_queued = 0;
+        int64_t by_queued = 0;     /* held by requests a lane knows that wait (waiting, preempted, held) */
+        int64_t by_closed = 0;     /* held by requests a lane closed whose free is deferred (pending_free / reap_pending, terminal) */
+        int64_t n_run = 0, n_queued = 0, n_closed = 0;
         int64_t kv_seqs = -1;      /* sequences the KV manager holds (-1: not known) */
         int64_t at_us = 0;
     };
