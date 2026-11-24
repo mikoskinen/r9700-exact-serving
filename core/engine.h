@@ -507,6 +507,13 @@ private:
     int  pp_kv_crc(int32_t group, int32_t slot, int64_t first, int64_t count, uint32_t* crc, int64_t* bytes);
     int  pp_kv_check_every_ = 0;
     int64_t pp_kv_checks_ = 0, pp_kv_bad_ = 0;
+    /* tp8 loop P97 (RADIANCE_PP_KV_CHECK_DUMP_KEEP=N beside RADIANCE_PP_KV_CHECK_DUMP=dir, debug): each (group, slot)'s last N dump
+     * files kept, older ones removed; the follower also keeps the files of its LATEST differing check of each (group, slot)
+     * (pp_kv_dump_held_). Unset: every dump file stays, as before. */
+    int pp_kv_dump_keep_ = -1;   /* -1 unread, 0 off */
+    std::map<std::pair<int32_t, int32_t>, std::vector<std::string>> pp_kv_dump_ring_;
+    std::map<std::pair<int32_t, int32_t>, std::string> pp_kv_dump_held_;
+    std::string pp_kv_dump_last_;   /* the file the last pp_kv_crc wrote ("" none) */
     /* tp8 loop H1: the leader's checkpoint restores [0] / saves [1] this follower mirrored (pp_ck_apply) and their window rows,
      * named in its stop line */
     int64_t pp_ck_done_[2] = { 0, 0 }, pp_ck_rows_ = 0;

@@ -29,6 +29,8 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <dirent.h>   /* tp8 loop P97: p97b lists the KV-check dump files */
+#include <unistd.h>
 
 #include <cerrno>
 #include <cmath>
@@ -16794,4 +16796,82 @@ TEST(p97_hkt_with_an_inbound_kv_copy_restores_the_leaders_copy_with_the_owners_b
     }
     fprintf(stderr, "    P97: the control (no inbound store) %s\n", ctl_named > 0 ? "is caught (the check / tokens see a stale inbound copy)" : "is NOT caught (a weak bed)");
     CHECK_EQ(ctl_named, 1);
+}
+
+/* tp8 loop P97 (debug aid for TEST F88): RADIANCE_PP_KV_CHECK_DUMP=dir + RADIANCE_PP_KV_CHECK_DUMP_KEEP=N -- each copied layer's last N
+ * KV-check dump files stay on each node, older ones are removed, and the follower also keeps its LATEST differing check's file of
+ * that layer, so an AgentX-length start can dump at a bounded size and still hold a mismatch's bytes on both nodes (kit/kvdumpdiff.py
+ * pairs them). Bed: W(1,3) of the four-layer llama, 3 lanes, S6's outbound copy + the stand-in's inbound tail copy, the KV check every
+ * trunk step; the leader's inbound store left out (RADIANCE_PP_TEST_TCOPY_SKIP=1) so layer 2's checks differ. Arms: no KEEP (every
+ * check's file stays, as before: one a check a copied layer) and KEEP 2 (each node <= 2 a layer + the follower's held one; the held
+ * file is the latest differing check's). */
+TEST(p97b_kv_check_dump_keep_holds_a_bounded_ring_and_the_latest_mismatch) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "700", "--max-model-len", "2048", "--pp-lanes", "3" };
+    auto files = [](const std::string& dir, const char* role) {
+        std::map<std::string, std::vector<long long>> by;   /* "g<G>-s<S>" -> check numbers */
+        if (DIR* d = opendir(dir.c_str())) {
+            while (dirent* e = readdir(d)) {
+                const std::string n = e->d_name, pre = std::string("kvcheck-") + role + "-";
+                if (n.rfind(pre, 0) != 0) continue;
+                const size_t dash = n.rfind('-'), dot = n.rfind(".bin");
+                if (dash == std::string::npos || dot == std::string::npos || dot < dash) continue;
+                by[n.substr(pre.size(), dash - pre.size())].push_back(std::atoll(n.substr(dash + 1, dot - dash - 1).c_str()));
+            }
+            closedir(d);
+        }
+        for (auto& kv : by) std::sort(kv.second.begin(), kv.second.end());
+        return by;
+    };
+    for (const int keep : { 0, 2 }) {
+        char tmpl[] = "/tmp/pp_e2e_p97b_XXXXXX";
+        REQUIRE(mkdtemp(tmpl) != nullptr);
+        const std::string dir = tmpl;
+        std::vector<std::string> env = kSplitEnv;
+        for (const char* v : { "RADIANCE_LLAMA_PP_TBAND=1", "RADIANCE_LLAMA_PP_TBAND_COPY=1", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_LLAMA_PP_KVCOPY=1",
+                               "RADIANCE_PP_KV_CHECK=1", "RADIANCE_PP_TEST_TCOPY_SKIP=1" })
+            env.push_back(v);
+        env.push_back("RADIANCE_PP_KV_CHECK_DUMP=" + dir);
+        if (keep) env.push_back("RADIANCE_PP_KV_CHECK_DUMP_KEEP=" + std::to_string(keep));
+        Serving pp;
+        REQUIRE(pp.start("1,3", ext, env));
+        (void)split_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        const int lrc = pp.lead.finish(60), frc = pp.fol.finish(30);
+        const std::string flog = pp.fol.output(), llog = pp.lead.output();
+        long long checks = -1, bad = -1;
+        if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+            if (const size_t b = flog.rfind("(", at); b != std::string::npos) (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &bad);
+        const auto lf = files(dir, "leader"), ff = files(dir, "follower");
+        size_t ln = 0, fn = 0;
+        for (const auto& kv : lf) ln += kv.second.size();
+        for (const auto& kv : ff) fn += kv.second.size();
+        fprintf(stderr, "    p97b KEEP %d: exits %d / %d, follower checks %lld, %lld differ; dump files leader %zu in %zu layer(s), follower %zu in %zu\n",
+                keep, lrc, frc, checks, bad, ln, lf.size(), fn, ff.size());
+        CHECK_EQ(lrc, 0);
+        CHECK_EQ(frc, 0);
+        CHECK(checks > 4);
+        CHECK(bad > 0);                       /* the control's inbound copy differs */
+        CHECK_EQ(lf.size(), (size_t)2);       /* two copied layers: S6's and the tail copy */
+        CHECK_EQ(ff.size(), (size_t)2);
+        if (!keep) {
+            CHECK_EQ((long long)fn, checks);  /* every check's file, as before the knob */
+        } else {
+            CHECK(llog.find("RADIANCE_PP_KV_CHECK_DUMP_KEEP=2") != std::string::npos);
+            for (const auto& kv : lf) CHECK_EQ(kv.second.size(), (size_t)keep);
+            /* the follower: the ring's 2 + at most one held file of the layer whose checks differ; the held one is its latest
+             * differing check, i.e. among the files the ring keeps or the one before them */
+            size_t held = 0;
+            for (const auto& kv : ff) {
+                CHECK(kv.second.size() <= (size_t)keep + 1);
+                held += kv.second.size() > (size_t)keep ? 1 : 0;
+            }
+            fprintf(stderr, "      follower layers with a held file beyond the ring: %zu\n", held);
+        }
+        /* remove the bed's files */
+        for (const char* role : { "leader", "follower" })
+            for (const auto& kv : files(dir, role))
+                for (long long k : kv.second) (void)std::remove((dir + "/kvcheck-" + role + "-" + kv.first + "-" + std::to_string(k) + ".bin").c_str());
+        (void)rmdir(dir.c_str());
+    }
 }

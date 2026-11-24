@@ -1741,8 +1741,12 @@ int Engine::pp_kv_crc(int32_t group, int32_t slot, int64_t first, int64_t count,
     /* RADIANCE_PP_KV_CHECK_DUMP=dir: each node also writes the bytes it hashed (debug of the debug) */
     const char* dd = std::getenv("RADIANCE_PP_KV_CHECK_DUMP");
     FILE* df = nullptr;
-    if (dd && *dd) df = std::fopen(fmt("%s/kvcheck-%s-g%d-s%d-%lld.bin", dd, role(cfg_.pp_rank), (int)group, (int)slot,
-                                       (long long)pp_kv_checks_).c_str(), "wb");
+    std::string dpath;
+    pp_kv_dump_last_.clear();
+    if (dd && *dd) {
+        dpath = fmt("%s/kvcheck-%s-g%d-s%d-%lld.bin", dd, role(cfg_.pp_rank), (int)group, (int)slot, (long long)pp_kv_checks_);
+        df = std::fopen(dpath.c_str(), "wb");
+    }
     for (int64_t off = 0; off < *bytes; off += (int64_t)buf.size()) {
         const int64_t k = std::min<int64_t>((int64_t)buf.size(), *bytes - off);
         if (rad_memcpy_async(buf.data(), base + off, k, s) < 0 || rad_stream_sync(s) < 0) {
@@ -1754,6 +1758,27 @@ int Engine::pp_kv_crc(int32_t group, int32_t slot, int64_t first, int64_t count,
     }
     if (df) std::fclose(df);
     *crc = c;
+    if (df) {   /* tp8 loop P97: RADIANCE_PP_KV_CHECK_DUMP_KEEP=N -- this (group, slot)'s last N files stay, the held one too */
+        pp_kv_dump_last_ = dpath;
+        if (pp_kv_dump_keep_ < 0) {
+            const char* k = std::getenv("RADIANCE_PP_KV_CHECK_DUMP_KEEP");
+            pp_kv_dump_keep_ = k && *k && std::atoi(k) > 0 ? std::atoi(k) : 0;
+            if (pp_kv_dump_keep_ > 0)
+                RAD_INFO("two-node pipeline: RADIANCE_PP_KV_CHECK_DUMP_KEEP=%d (tp8 loop P97): each copied layer's last %d KV-check "
+                         "dump files stay in %s%s", pp_kv_dump_keep_, pp_kv_dump_keep_, dd,
+                         pp_follower() ? ", and this follower's latest differing check's" : "");
+        }
+        if (pp_kv_dump_keep_ > 0) {
+            const auto key = std::make_pair(group, slot);
+            std::vector<std::string>& ring = pp_kv_dump_ring_[key];
+            ring.push_back(dpath);
+            while ((int)ring.size() > pp_kv_dump_keep_) {
+                const auto h = pp_kv_dump_held_.find(key);
+                if (h == pp_kv_dump_held_.end() || h->second != ring.front()) (void)std::remove(ring.front().c_str());
+                ring.erase(ring.begin());
+            }
+        }
+    }
     return RAD_OK;
 }
 
@@ -1843,6 +1868,15 @@ int Engine::pp_kv_check_recv(const std::vector<uint8_t>& body, uint64_t step, ui
                      what.c_str(), humanb(bytes).c_str(), crc, (long long)pp_kv_checks_, (long long)pp_kv_bad_);
         } else {
             ++pp_kv_bad_;
+            if (pp_kv_dump_keep_ > 0 && !pp_kv_dump_last_.empty()) {   /* tp8 loop P97: keep this check's file, drop the one held before */
+                const auto key = std::make_pair(grp, slot);
+                const auto h = pp_kv_dump_held_.find(key);
+                if (h != pp_kv_dump_held_.end() && h->second != pp_kv_dump_last_) {
+                    const std::vector<std::string>& ring = pp_kv_dump_ring_[key];
+                    if (std::find(ring.begin(), ring.end(), h->second) == ring.end()) (void)std::remove(h->second.c_str());
+                }
+                pp_kv_dump_held_[key] = pp_kv_dump_last_;
+            }
             RAD_ERR("follower: KV-copy check after trunk step %llu: %s layer %d, %s: the leader's CRC-32C %08x "
                     "(%lld bytes), this node's %08x (%lld bytes) -- the copy is NOT the owner's bytes (%lld checks, %lld "
                     "differ)", (unsigned long long)step, p->name.c_str(), (int)layer, what.c_str(), (unsigned)lcrc,
