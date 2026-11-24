@@ -53,6 +53,45 @@
 extern __shared__ __align__(16) unsigned char r4d_ds41_sparse_dyn[];
 #endif
 
+/* ================================================================== KVRAM: host-backed KV groups (24.11.2026)
+ * The engine names every host-backed group's layer once it is carved (rad_kernel_kv_host_rows, rad_abi.h): the slot
+ * pool's base for that layer (what a RAD_KV operand of the layer resolves to), the group's residency map and the
+ * layer's host mirror rows. A launch whose compressed cache is such a base reads block b through the map (r4d_kvhb_find
+ * in attn_setup / lat_setup: DsAttnArgs::cres / chost) and entry_store writes both copies. Unnamed bases: as before. */
+struct R4dKvHb {
+    const void* slots;
+    const int32_t* res;
+    const unsigned char* host;
+    long n_blocks, row;
+};
+static R4dKvHb g_kvhb[512];
+static int g_kvhb_n = 0;
+static std::mutex g_kvhb_mu;
+static const R4dKvHb* r4d_kvhb_find(const void* slots) {
+    const int n = __atomic_load_n(&g_kvhb_n, __ATOMIC_ACQUIRE);
+    for (int i = 0; slots && i < n; ++i)
+        if (g_kvhb[i].slots == slots) return &g_kvhb[i];
+    return nullptr;
+}
+extern "C" int rad_kernel_kv_host_rows(const void* slots, const int32_t* res, const void* host, int64_t n_blocks,
+                                       int64_t row) {
+    std::lock_guard<std::mutex> lk(g_kvhb_mu);
+    if (!slots) {   /* clear the table (a new carve) */
+        __atomic_store_n(&g_kvhb_n, 0, __ATOMIC_RELEASE);
+        return 0;
+    }
+    if (!res || !host || n_blocks <= 0 || row <= 0) return -1;
+    for (int i = 0; i < g_kvhb_n; ++i)
+        if (g_kvhb[i].slots == slots) {
+            g_kvhb[i] = R4dKvHb{ slots, res, (const unsigned char*)host, (long)n_blocks, (long)row };
+            return 0;
+        }
+    if (g_kvhb_n >= (int)(sizeof g_kvhb / sizeof g_kvhb[0])) return -1;
+    g_kvhb[g_kvhb_n] = R4dKvHb{ slots, res, (const unsigned char*)host, (long)n_blocks, (long)row };
+    __atomic_store_n(&g_kvhb_n, g_kvhb_n + 1, __ATOMIC_RELEASE);
+    return 0;
+}
+
 namespace {
 
 constexpr float kDsInf = __builtin_huge_valf();
@@ -1038,9 +1077,24 @@ struct DsAttnArgs {
      * in the cache. Null: the cache (every other launch and kernel). */
     const uint16_t* cg;
     long cgr;
+    /* KVRAM (rad_kv_group_host_backed; r4d_kvhb below): non-null when the compressed cache is a slot pool of a
+     * host-backed group -- block blk is cres[blk]'s slot of cc when >= 0, else its row of the host mirror chost (the
+     * same row layout, addressed by block id); ncblk is then the id space. */
+    const int* cres;
+    const unsigned char* chost;
 };
 
 constexpr int kDsAttnD = 512;
+
+/* The compressed entry of selection c in block blk: the cache row as before, or under KVRAM the slot's row / the
+ * mirror row in place (the same bytes either way: the writer keeps both, the engine copies before it maps). */
+__device__ __forceinline__ const uint16_t* ds_centry(const DsAttnArgs& a, long blk, long c) {
+    const long off = (c * a.ratio) % a.cbs;
+    if (!a.cres) return a.cc + (blk * a.cbs + off) * (long)a.cslot;
+    const int sl = a.cres[blk];
+    return sl >= 0 ? a.cc + ((long)sl * a.cbs + off) * (long)a.cslot
+                   : (const uint16_t*)(a.chost + (blk * a.cbs + off) * (long)a.cslot * 2);
+}
 
 /* ---- the fp8 window slot (window_format fp8_e4m3, lever KVWIN; r4d_ds41_qrt.h ds_w8_*): a window key is 512
  * e4m3 codes (value d at byte d), then 16 scale bytes (block d / 32 at byte 512 + d / 32): 528 bytes, 264 bf16
@@ -1182,7 +1236,7 @@ __global__ __launch_bounds__(256) void ds41_attn_sparse_sink_kernel(DsAttnArgs a
                 if (c >= 0 && (c * a.ratio) / a.cbs < a.ncbt) {
                     const long blk = a.cbt[(long)s * a.cbtr + ((c * a.ratio) / a.cbs) * a.cbtc];
                     if (blk >= 0 && blk < a.ncblk)
-                        ptr = a.cc + (blk * a.cbs + (c * a.ratio) % a.cbs) * (long)a.cslot;
+                        ptr = ds_centry(a, blk, c);
                 }
             }
             kp[k] = ptr;
@@ -2048,8 +2102,7 @@ __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgsT<ORT> a) {
                 if (c >= 0 && (c * a.ratio) / a.cbs < a.ncbt) {
                     const long blk = a.cbt[(long)s * a.cbtr + ((c * a.ratio) / a.cbs) * a.cbtc];
                     if (blk >= 0 && blk < a.ncblk)
-                        ptr = a.cg ? a.cg + (m * a.cgr + (long)(k - a.win) * D)
-                                   : a.cc + (blk * a.cbs + (c * a.ratio) % a.cbs) * (long)a.cslot;
+                        ptr = a.cg ? a.cg + (m * a.cgr + (long)(k - a.win) * D) : ds_centry(a, blk, c);
                 }
             }
             kp[k] = ptr;
@@ -2436,7 +2489,7 @@ __global__ __launch_bounds__(256) void ds41_latent_gather_nv4_kernel(DsAttnArgs 
     }
     const long blk = a.cbt[(long)s * a.cbtr + ((c * a.ratio) / a.cbs) * a.cbtc];
     if (blk < 0 || blk >= a.ncblk) return;
-    const unsigned char* e = (const unsigned char*)(a.cc + (blk * a.cbs + (c * a.ratio) % a.cbs) * (long)a.cslot);
+    const unsigned char* e = (const unsigned char*)ds_centry(a, blk, c);
     const uint2 w = *(const uint2*)(e + 8 * lane);
     const float sh = ds_e4m3_half(e[kDsAttnD / 2 + lane]);
     uint4* o = (uint4*)(out + m * rs + (long)j * kDsAttnD + 16 * lane);
@@ -2477,7 +2530,7 @@ __global__ __launch_bounds__(256) void ds41_latent_unpack_nv4_kernel(DsAttnArgsU
         const long c = slo[lo] + (e - soff[lo]);
         const long blk = a.cbt[(long)lo * a.cbtr + ((c * a.ratio) / a.cbs) * a.cbtc];
         if (blk < 0 || blk >= a.ncblk) continue;
-        const unsigned char* src = (const unsigned char*)(a.cc + (blk * a.cbs + (c * a.ratio) % a.cbs) * (long)a.cslot);
+        const unsigned char* src = (const unsigned char*)ds_centry(a, blk, c);
         const uint2 w = *(const uint2*)(src + 8 * lane);
         const float sh = ds_e4m3_half(src[kDsAttnD / 2 + lane]);
         uint4* o = (uint4*)(a.lu + e * (long)kDsAttnD + 16 * lane);
@@ -2649,7 +2702,7 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(
                 if (c >= 0 && (c * a.ratio) / a.cbs < a.ncbt) {
                     const long blk = a.cbt[(long)s * a.cbtr + ((c * a.ratio) / a.cbs) * a.cbtc];
                     if (blk >= 0 && blk < a.ncblk) {
-                        ptr = a.cc + (blk * a.cbs + (c * a.ratio) % a.cbs) * (long)a.cslot;
+                        ptr = ds_centry(a, blk, c);
                         if constexpr (UX)
                             if (c >= ulo && c < uhi) uptr = a.lu + (uoff + c - ulo) * (long)D;
                     }
@@ -3056,7 +3109,7 @@ __global__ __launch_bounds__(128) void ds41_attn_tsk_kernel(DsAttnArgs a, float 
                             ptr = GA ? (map ? a.cg + (long)(map[m * (a.nk - a.win) + (k - a.win)] >> 16) * a.cgr +
                                                   (long)(map[m * (a.nk - a.win) + (k - a.win)] & 0xffff) * D   /* lever TDD */
                                             : a.cg + m * a.cgr + (long)(k - a.win) * D)
-                                     : a.cc + (blk * a.cbs + (c * a.ratio) % a.cbs) * (long)a.cslot;
+                                     : ds_centry(a, blk, c);
                     }
                 }
                 if (k < ke) kp[k - kb] = ptr ? ptr : kDsZeroKey;
@@ -3616,9 +3669,13 @@ __global__ __launch_bounds__(1024) void ds41_entry_store_mx4_kernel(const uint16
  * first that is an e4m3 value and gives every value of the block back bit for bit (ds_nv4_bf16 of
  * its code); none (a block quant_roundtrip did not produce) -> the rule's fp8(max(amax, 6 x 2^-9) /
  * 6), lossy. Then the codes (e2m1 of v / scale), two a byte, the scale bytes, the zero pad. */
+/* KVRAM: `res` non-null -- `cache` is a host-backed group's slot pool and `host` its mirror rows: the entry is written to
+ * the mirror row of block pg always and to slot res[pg] when the block is resident (the same bytes); `blocks` is the
+ * id space. */
 __global__ __launch_bounds__(1024) void ds41_entry_store_nv4_kernel(const uint16_t* x, long xp, const int32_t* page,
                                                                     long pgs, unsigned char* cache, long blocks,
-                                                                    int n, long W) { R4D_IKA_ENTRY();
+                                                                    int n, long W, const int32_t* res = nullptr,
+                                                                    unsigned char* host = nullptr) { R4D_IKA_ENTRY();
     const int lane = threadIdx.x & 31, i = threadIdx.x, blk = i >> 4;
     const int bytes = ds_nv4_bytes(n);
     const unsigned half = (lane & 16) ? 0xffff0000u : 0x0000ffffu;
@@ -3651,9 +3708,22 @@ __global__ __launch_bounds__(1024) void ds41_entry_store_nv4_kernel(const uint16
         const uint32_t c = ds_e2m1_code(q != q ? q : (q > 6.0f ? 6.0f : (q < -6.0f ? -6.0f : q)));
         const uint32_t co = (uint32_t)__shfl_xor((int)c, 1);
         unsigned char* e = cache + pg * (long)bytes;
-        if (!(lane & 1)) e[i / 2] = (unsigned char)(c | (co << 4));
-        if ((lane & 15) == 0) e[n / 2 + blk] = (unsigned char)sb;
-        if (i < bytes - n / 2 - n / 16) e[n / 2 + n / 16 + i] = 0;
+        unsigned char* e2 = nullptr;
+        if (res) {   /* KVRAM: the mirror always, the slot when resident */
+            const int sl = res[pg];
+            e = sl >= 0 ? cache + (long)sl * (long)bytes : nullptr;
+            e2 = host + pg * (long)bytes;
+        }
+        if (e) {
+            if (!(lane & 1)) e[i / 2] = (unsigned char)(c | (co << 4));
+            if ((lane & 15) == 0) e[n / 2 + blk] = (unsigned char)sb;
+            if (i < bytes - n / 2 - n / 16) e[n / 2 + n / 16 + i] = 0;
+        }
+        if (e2) {
+            if (!(lane & 1)) e2[i / 2] = (unsigned char)(c | (co << 4));
+            if ((lane & 15) == 0) e2[n / 2 + blk] = (unsigned char)sb;
+            if (i < bytes - n / 2 - n / 16) e2[n / 2 + n / 16 + i] = 0;
+        }
     }
 }
 
@@ -4379,6 +4449,11 @@ int attn_setup(const RadArgs* a, DsAttnArgs* res) {
     s.cbtr = comp ? (long)cbt->stride[0] : 0;
     s.cbtc = comp ? (long)cbt->stride[1] : 0;
     s.ncblk = comp ? (long)cc->shape[0] : 0;
+    if (const R4dKvHb* hb = comp ? r4d_kvhb_find(cc->data) : nullptr) {   /* KVRAM */
+        s.cres = hb->res;
+        s.chost = hb->host;
+        s.ncblk = hb->n_blocks;
+    }
     s.selr = comp ? (long)sel->stride[0] : 0;
     s.selc = comp ? (long)sel->stride[1] : 0;
     s.wus = wus;
@@ -4844,6 +4919,11 @@ int lat_setup(const RadArgs* a, const RadTensor& cc, const RadTensor& cbt, const
     s.cbtr = (long)cbt.stride[0];
     s.cbtc = (long)cbt.stride[1];
     s.ncblk = (long)cc.shape[0];
+    if (const R4dKvHb* hb = r4d_kvhb_find(cc.data)) {   /* KVRAM */
+        s.cres = hb->res;
+        s.chost = hb->host;
+        s.ncblk = hb->n_blocks;
+    }
     s.cs = cs;
     s.ncbt = (int)cbt.shape[1];
     s.cbs = (int)cc.shape[2];
@@ -4948,9 +5028,15 @@ extern "C" int r4d_ds41_entry_store_nv4(const RadArgs* a, RadStream stream) {
     const long W = x.shape[0], pgs = lin_stride(page);
     if (pgs < 0) return R4D_NO(RAD_E_SHAPE);
     const unsigned g = (unsigned)(W < 65535 ? W : 65535);
+    if (const R4dKvHb* hb = r4d_kvhb_find(cache.data)) {   /* KVRAM: both copies */
+        if (hb->row != (long)ds_nv4_bytes((int)n)) return R4D_NO(RAD_E_SHAPE);   /* one entry a block */
+        return R4D_EMIT(stream, ds41_entry_store_nv4_kernel, dim3(g), dim3((unsigned)n), 0u, (const uint16_t*)x.data,
+                        (long)x.stride[0], (const int32_t*)page.data, pgs, (unsigned char*)cache.data, hb->n_blocks, (int)n,
+                        W, hb->res, (unsigned char*)hb->host);
+    }
     return R4D_EMIT(stream, ds41_entry_store_nv4_kernel, dim3(g), dim3((unsigned)n), 0u, (const uint16_t*)x.data,
                     (long)x.stride[0], (const int32_t*)page.data, pgs, (unsigned char*)cache.data,
-                    (long)cache.shape[0], (int)n, W);
+                    (long)cache.shape[0], (int)n, W, (const int32_t*)nullptr, (unsigned char*)nullptr);
 }
 
 extern "C" int r4d_rad_ds41_index_score(const RadArgs* a, RadStream stream) {
