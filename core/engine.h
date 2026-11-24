@@ -48,6 +48,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace rad {
 
@@ -543,8 +544,27 @@ private:
     void dbg_inf_restore_check(const std::vector<TierJob>& jobs, const std::vector<char>& ok);
     /* tp8 loop P97 round 91b: a write-back batch rank 0 is about to gather (its jobs' block ids) -- the blocks a step in flight writes
      * (F88 shape A: the leader's copy gathered before an in-flight piece's tail stored it) */
-    void dbg_inf_writeback_check(const std::vector<TierJob>& jobs);
+    /* tp8 loop P97 round 92 (RADIANCE_KV_TIER_WB_DEFER=1 / 2, leader): with `deferred`, the jobs whose blocks a step in flight writes
+     * (=2: every entry's first write-back, the host control) move there instead of being counted -- the caller reports them back
+     * unmoved, so the tier plans them again at a later tick */
+    void dbg_inf_writeback_check(std::vector<TierJob>& jobs, std::vector<TierJob>* deferred = nullptr);
     int64_t dbg_inf_wb_ = 0;
+    int     dbg_inf_defer_ = 0;            /* RADIANCE_KV_TIER_WB_DEFER (0 off, 1 on, 2 the host control) */
+    int64_t dbg_inf_deferred_ = 0, dbg_inf_defer_ticks_ = 0;
+    std::unordered_set<uint64_t> dbg_inf_ctl_;   /* =2: the entries deferred once */
+    /* `locked`: the caller holds the scheduler's lock (flush_copies runs under it, as the prefix cache's flush_fn) */
+    void dbg_inf_defer_report(std::vector<TierJob>& deferred, bool locked = false);
+    /* tp8 loop P97 round 92 (debug, with the check on): the blocks of the write-back batch issued and not yet landed -- a lane step whose
+     * write set holds one is counted at its head (W2: a later pass writes what the unfenced leader gather may still read) */
+    std::vector<std::vector<uint16_t>> dbg_inf_wbp_;
+    int64_t dbg_inf_wb2_ = 0;
+    void dbg_inf_wb_landed(const std::vector<TierJob>& jobs);
+    /* tp8 loop P97 round 92 (RADIANCE_KV_TIER_WB_FENCE=1, the node that plans write-backs; a switch, unset = today): every rank's compute
+     * stream waits for its write-back gather as the follower's does (TierExec::fence_copy), so no later pass writes a block before the
+     * gather read it; and the pending-block marks for the check */
+    int     wb_fence_ = -1;   /* -1 unread, 0 off, 1 on */
+    int64_t wb_fenced_ = 0;
+    void wb_fence_issued(const std::vector<TierJob>& jobs, const std::vector<int>& st);
     std::string dbg_inf_owner(int32_t gi, int32_t block);   /* under dbg_inf_mu_ */
     static void dbg_inf_free_cb(void* ctx, int32_t group, int32_t block, const char* site);
     FILE* pp_tj_ = nullptr;

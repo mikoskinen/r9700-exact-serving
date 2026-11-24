@@ -254,7 +254,11 @@ bool node_own_env(const std::string& k) {
                                      "RADIANCE_DEBUG_HANG_STEP", "RADIANCE_RPF", "RADIANCE_SCHED_PREEMPT_REPLAY",
                                      "RADIANCE_PREFIX_RESET_TRIM",
                                      /* tp8 loop P97 round 91: the leader's debug of its own scheduler's frees (no byte changes) */
-                                     "RADIANCE_DEBUG_PP_INFLIGHT" };
+                                     "RADIANCE_DEBUG_PP_INFLIGHT",
+                                     /* tp8 loop P97 round 92: the leader's write-back planning (which tick an entry is copied) */
+                                     "RADIANCE_KV_TIER_WB_DEFER",
+                                     /* tp8 loop P97 round 92: the planning node's write-back fence (the follower's frames fence already) */
+                                     "RADIANCE_KV_TIER_WB_FENCE" };
     for (const char* o : own_key)
         if (k == o) return true;
     return false;
@@ -1875,6 +1879,21 @@ void Engine::dbg_inf_init() {
     if (dbg_inf_mode_ >= 0) return;
     dbg_inf_mode_ = 0;
     const char* v = std::getenv("RADIANCE_DEBUG_PP_INFLIGHT");
+    /* tp8 loop P97 round 92 (RADIANCE_KV_TIER_WB_DEFER=1, the leader; a switch, unset = today): a write-back batch's entry whose
+     * blocks a lane step in flight writes is not gathered now -- reported back unmoved, so the tier plans it again at a later tick
+     * (F88 shape A). It needs the in-flight write sets, so it turns the tracking on (=1 of the debug when that is unset); =2 is its
+     * host control: every entry's first write-back is deferred once whatever is in flight. */
+    if (const char* d = std::getenv("RADIANCE_KV_TIER_WB_DEFER"); d && *d && std::strcmp(d, "0") != 0) {
+        if (std::strcmp(d, "1") != 0 && std::strcmp(d, "2") != 0) {
+            RAD_WARN("two-node pipeline: RADIANCE_KV_TIER_WB_DEFER=%s: only 1, or 2 (the host control) -- off (tp8 loop P97)", d);
+        } else if (!pp_link_ || !pp_leader() || !pp_kv_tier_) {
+            RAD_WARN("two-node pipeline: RADIANCE_KV_TIER_WB_DEFER=%s is the leader's, with the pair's host KV tier (lever HKT) -- off "
+                     "here (tp8 loop P97)", d);
+        } else {
+            dbg_inf_defer_ = d[0] - '0';
+            if (!v || !*v || !std::strcmp(v, "0")) v = "1";
+        }
+    }
     if (!v || !*v || !std::strcmp(v, "0")) return;
     if (std::strcmp(v, "1") != 0 && std::strcmp(v, "2") != 0) {
         RAD_WARN("two-node pipeline: RADIANCE_DEBUG_PP_INFLIGHT=%s: only 1, or 2 (the control) -- off (tp8 loop P97)", v);
@@ -1901,6 +1920,15 @@ void Engine::dbg_inf_init() {
         return;
     }
     dbg_inf_mode_ = v[0] - '0';
+    if (dbg_inf_mode_ == 2 && dbg_inf_defer_ > 0) {   /* the debug's control keeps every count: nothing would ever be gathered */
+        RAD_WARN("two-node pipeline: RADIANCE_KV_TIER_WB_DEFER=%d beside RADIANCE_DEBUG_PP_INFLIGHT=2 (the control): the deferral is "
+                 "off (tp8 loop P97)", dbg_inf_defer_);
+        dbg_inf_defer_ = 0;
+    }
+    if (dbg_inf_defer_ > 0)
+        RAD_INFO("two-node pipeline: RADIANCE_KV_TIER_WB_DEFER=%d (tp8 loop P97 round 92)%s: a write-back batch's entry whose blocks a "
+                 "lane step in flight writes is deferred to a later tick (reported back unmoved) instead of gathered now", dbg_inf_defer_,
+                 dbg_inf_defer_ == 2 ? " -- THE HOST CONTROL: every entry's first write-back is deferred once" : "");
     kv.set_free_hook(&Engine::dbg_inf_free_cb, this);
     RAD_INFO("two-node pipeline: RADIANCE_DEBUG_PP_INFLIGHT=%d (tp8 loop P97, debug)%s: the blocks of %s that each lane step in "
              "flight writes are held from its head to its collect; the stop line counts blocks freed, and blocks a host-tier restore "
@@ -1939,6 +1967,16 @@ void Engine::dbg_inf_record(int lane, const RadBatch* b) {
     for (const auto& x : w) {
         uint16_t& c = dbg_inf_cnt_[(size_t)x.first][(size_t)x.second];
         if (c < 65535) ++c;
+        /* tp8 loop P97 round 92 (W2): a block whose write-back gather is issued and not landed */
+        if (!dbg_inf_wbp_.empty() && dbg_inf_wbp_[(size_t)x.first][(size_t)x.second] > 0) {
+            ++dbg_inf_wb2_;
+            if (dbg_inf_logged_ < 16) {
+                ++dbg_inf_logged_;
+                const KVGroupPlan* p = ranks_[0]->kv.plan(dbg_inf_g_[(size_t)x.first]);
+                RAD_ERR("two-node pipeline: RADIANCE_DEBUG_PP_INFLIGHT (tp8 loop P97): %s writes block %d of %s while its host-tier "
+                        "write-back gather is not landed", who.c_str(), (int)x.second, p ? p->name.c_str() : "?");
+            }
+        }
     }
     ++dbg_inf_steps_;
     dbg_inf_max_ = std::max<int64_t>(dbg_inf_max_, (int64_t)w.size());
@@ -1991,17 +2029,27 @@ void Engine::dbg_inf_free_cb(void* ctx, int32_t group, int32_t block, const char
 
 /* tp8 loop P97 round 91b: a write-back batch about to be gathered (rank 0's jobs, one block id a cached group): the blocks a step in
  * flight writes -- its host copy would take them before that step's later stores (the leader's tail) land */
-void Engine::dbg_inf_writeback_check(const std::vector<TierJob>& jobs) {
+void Engine::dbg_inf_writeback_check(std::vector<TierJob>& jobs, std::vector<TierJob>* deferred) {
     if (dbg_inf_mode_ <= 0) return;
     const std::vector<int32_t>& cg = ranks_[0]->prefix.entry_groups();
     std::lock_guard<std::mutex> lk(dbg_inf_mu_);
-    for (const TierJob& j : jobs) {
+    std::vector<char> out(jobs.size(), 0);   /* tp8 loop P97 round 92 (RADIANCE_KV_TIER_WB_DEFER): this entry waits for a later tick */
+    for (size_t ji = 0; ji < jobs.size(); ++ji) {
+        const TierJob& j = jobs[ji];
         if (j.blocks.size() != cg.size()) continue;
+        if (dbg_inf_defer_ == 2 && deferred && dbg_inf_ctl_.insert(j.key.lo ^ (j.key.hi * 0x9e3779b97f4a7c15ull)).second) {
+            out[ji] = 1;   /* the host control: the first write-back of every entry is deferred once */
+            continue;
+        }
         for (size_t k = 0; k < cg.size(); ++k) {
             const int32_t g = cg[k], b = j.blocks[k];
             if (g < 0 || (size_t)g >= dbg_inf_gi_.size() || b < 0) continue;
             const int32_t gi = dbg_inf_gi_[(size_t)g];
             if (gi < 0 || (size_t)b >= dbg_inf_cnt_[(size_t)gi].size() || dbg_inf_cnt_[(size_t)gi][(size_t)b] == 0) continue;
+            if (dbg_inf_defer_ > 0 && deferred) {   /* not gathered now: no E line, the stop line counts the deferrals */
+                out[ji] = 1;
+                break;
+            }
             ++dbg_inf_wb_;
             if (dbg_inf_logged_ < 16) {
                 ++dbg_inf_logged_;
@@ -2012,6 +2060,90 @@ void Engine::dbg_inf_writeback_check(const std::vector<TierJob>& jobs) {
             }
         }
     }
+    if (!deferred) return;
+    size_t keep = 0;
+    for (size_t ji = 0; ji < jobs.size(); ++ji) {
+        if (out[ji]) {
+            ++dbg_inf_deferred_;
+            deferred->push_back(std::move(jobs[ji]));
+        } else {
+            if (keep != ji) jobs[keep] = std::move(jobs[ji]);
+            ++keep;
+        }
+    }
+    jobs.resize(keep);
+}
+
+/* tp8 loop P97 round 92: a write-back batch issued (the copy_st of each rank: < 0 refused at issue) -- RADIANCE_KV_TIER_WB_FENCE=1 makes
+ * every rank's compute stream wait for its gather (the follower's frames do so already: pp_tier_apply); with the in-flight check on,
+ * its blocks are marked pending until dbg_inf_wb_landed. */
+void Engine::wb_fence_issued(const std::vector<TierJob>& jobs, const std::vector<int>& st) {
+    if (wb_fence_ < 0) {
+        const char* v = std::getenv("RADIANCE_KV_TIER_WB_FENCE");
+        wb_fence_ = v && !std::strcmp(v, "1") ? 1 : 0;
+        if (v && *v && std::strcmp(v, "0") != 0 && std::strcmp(v, "1") != 0)
+            RAD_WARN("RADIANCE_KV_TIER_WB_FENCE=%s: only 1 or 0 -- off (tp8 loop P97)", v);
+        if (wb_fence_)
+            RAD_INFO("host KV tier: RADIANCE_KV_TIER_WB_FENCE=1 (tp8 loop P97 round 92): every rank's compute stream waits for its "
+                     "write-back gather (later passes cannot write a block before it is read), as the pair's follower does");
+    }
+    if (jobs.empty()) return;
+    if (wb_fence_ == 1 && std::none_of(st.begin(), st.end(), [](int v) { return v < 0; })) {
+        for (size_t i = 0; i < ranks_.size(); ++i) {
+            if (ranks_.size() > 1) (void)rad_dev_set(ranks_[i]->device);
+            (void)ranks_[i]->tierx.fence_copy(ranks_[i]->ctx.stream());
+        }
+        ++wb_fenced_;
+    }
+    if (dbg_inf_mode_ <= 0) return;
+    const std::vector<int32_t>& cg = ranks_[0]->prefix.entry_groups();
+    std::lock_guard<std::mutex> lk(dbg_inf_mu_);
+    if (dbg_inf_wbp_.empty())
+        for (const auto& c : dbg_inf_cnt_) dbg_inf_wbp_.emplace_back(c.size(), (uint16_t)0);
+    for (const TierJob& j : jobs) {
+        if (j.blocks.size() != cg.size()) continue;
+        for (size_t k = 0; k < cg.size(); ++k) {
+            const int32_t g = cg[k], b = j.blocks[k];
+            if (g < 0 || (size_t)g >= dbg_inf_gi_.size() || b < 0) continue;
+            const int32_t gi = dbg_inf_gi_[(size_t)g];
+            if (gi < 0 || (size_t)b >= dbg_inf_wbp_[(size_t)gi].size()) continue;
+            uint16_t& c = dbg_inf_wbp_[(size_t)gi][(size_t)b];
+            if (c < 65535) ++c;
+        }
+    }
+}
+
+void Engine::dbg_inf_wb_landed(const std::vector<TierJob>& jobs) {
+    /* =2 (the control) keeps the marks too: a later step writing a block once written back counts, so W2 is seen to fire */
+    if (dbg_inf_mode_ <= 0 || dbg_inf_mode_ == 2 || jobs.empty()) return;
+    const std::vector<int32_t>& cg = ranks_[0]->prefix.entry_groups();
+    std::lock_guard<std::mutex> lk(dbg_inf_mu_);
+    if (dbg_inf_wbp_.empty()) return;
+    for (const TierJob& j : jobs) {
+        if (j.blocks.size() != cg.size()) continue;
+        for (size_t k = 0; k < cg.size(); ++k) {
+            const int32_t g = cg[k], b = j.blocks[k];
+            if (g < 0 || (size_t)g >= dbg_inf_gi_.size() || b < 0) continue;
+            const int32_t gi = dbg_inf_gi_[(size_t)g];
+            if (gi < 0 || (size_t)b >= dbg_inf_wbp_[(size_t)gi].size()) continue;
+            uint16_t& c = dbg_inf_wbp_[(size_t)gi][(size_t)b];
+            if (c > 0) --c;
+        }
+    }
+}
+
+/* tp8 loop P97 round 92 (RADIANCE_KV_TIER_WB_DEFER): write-backs not gathered this tick go back to the tier unmoved (a failed copy:
+ * its slot freed, the entry queued for a copy again); nothing was issued for them on any rank or sent to the follower. */
+void Engine::dbg_inf_defer_report(std::vector<TierJob>& deferred, bool locked) {
+    if (deferred.empty()) return;
+    ++dbg_inf_defer_ticks_;
+    const std::vector<char> no(deferred.size(), 0);
+    if (locked) {   /* round 92 (p97g's first run hung here: flush_copies is called under the scheduler's lock) */
+        ranks_[0]->tierx.report_pass(deferred, no, rad_mono_ns());
+        return;
+    }
+    const auto lk = sched_.hold();
+    ranks_[0]->tierx.report_pass(deferred, no, rad_mono_ns());
 }
 
 /* A restore chain rank 0 reserved (its jobs' block ids, one a cached group): the blocks a step in flight writes. */
