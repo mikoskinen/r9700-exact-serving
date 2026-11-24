@@ -518,6 +518,14 @@
  *                   + 262144 (tp8 loop D64b, with + 131072): that step's TAIL in segments too -- the first from t - j (X2's receive at
  *                   the band layer), then at the declared tail boundaries (all above t), the last with the sampler; without it the
  *                   tail runs whole.
+ *                   + 524288 (tp8 loop D95, lever LSO): a BG step whose prompt entries are PIECES of longer prompts (context > 0 or not
+ *                   the prompt's last row; no snapshot restore, no cone replay, no snap_head entry) runs in segments too, beside the
+ *                   position-order guard, with two rules that keep the order it guarded: (1) before any head (whole or a first
+ *                   segment) of a step carrying one of its requests goes out, the step issues its remaining head segments; (2) its
+ *                   tail starts only after every older step in flight carrying one of its requests had its tail taken. Not with
+ *                   RADIANCE_PP_LEAD_SEG_SHIP=1 (P27); + 65536 (no guard) wins over it. Order of issue only (rule A). Why: the
+ *                   AgentX shape's LBG pieces (2,048 rows at 30-130k context) run their leader parts whole, so a decode step
+ *                   beside one takes p50 152 ms vs 24 ms (lq308 l2).
  *   pp_seg_set      engine, the two-node FOLLOWER (tp8 loop D33; 95 here, after pp_lead_seg): which of the follower's declared
  *                   segment boundaries (RADIANCE_PP_SEG_LAYERS, at most RADIANCE_PP_SEG_MAX - 1 of them) split a pass: n + 64 x s,
  *                   n 0 .. 31, s 0 .. 7 -- every s-th boundary inside W(h, t) (0 = 1: all), then the first n of those (0: all

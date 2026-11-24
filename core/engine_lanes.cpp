@@ -1372,6 +1372,11 @@ int Engine::step_loop_lanes() {
         int ring = 0;               /* tp8 loop D32: the plugin's boundary ring the step's segments use (its lane % rings) */
         int tband = 0;              /* tp8 loop D64: the step's tail band j (its tail starts at t - j), 0 none */
         int64_t ship_s0 = 0, ship_s1 = 0;   /* P27: frames shipped by then since the first segment / at the last one's issue */
+        /* tp8 loop D95 (lever LSO, pp_lead_seg + 524288): the step carries a piece of a longer prompt and runs in segments under
+         * LSO's two order rules (a later head of one of its requests flushes its head segments; its tail starts after every older
+         * step of one of its requests had its tail taken) */
+        bool lso = false;
+        bool lso_held = false;      /* tp8 loop D95: its tail start was held once by rule 2 (counted once) */
     };
     std::vector<LSeg> lsg((size_t)n_lanes_);
     std::vector<int32_t> lseg_hb, lseg_tb;
@@ -1466,7 +1471,8 @@ int Engine::step_loop_lanes() {
             /* tp8 loop D36: + 256 = no band passes; D40: + 8 = the tail whole, + 512 = SP in the head's segments */
             /* tp8 loop D49b: + 1024 x N = segments only while the decode lanes' last steps decoded <= N sequences */
             /* tp8 loop F81: + 65536 = no position-order guard; D64: + 131072 = a tail band BG step's head in segments */
-            if (x >= 0 && x <= 524287 && (x & 7) <= 2) lsp_start = x;
+            /* tp8 loop D95: + 524288 = lever LSO (a long prompt's pieces in segments, in position order) */
+            if (x >= 0 && x <= 1048575 && (x & 7) <= 2) lsp_start = x;
             else RAD_WARN("two-node pipeline: RADIANCE_PP_LEAD_SEG_FORM=%s is not taken: form + 8 x tail-whole + 16 x stride (+ 256, "
                           "+ 512, + 1024 x N, + 65536, + 131072, + 262144), form 0 / 1 / 2 (tp8 loop D32 / D40 / D49b / F81 / D64); 1 (M9 as built)", v);
         }
@@ -1483,6 +1489,13 @@ int Engine::step_loop_lanes() {
                  std::max(1, (lsp_start >> 4) & 15), (lsp_start & 8) ? ", tail whole" : "", (lsp_start & 512) ? ", SP word" : "",
                  ((lsp_start >> 10) & 63) ? fmt("; starts with N = %d", (lsp_start >> 10) & 63).c_str() : "",
                  (lsp_start & 131072) ? "; starts with tail band heads in segments (D64)" : "");
+        /* tp8 loop D95: lever LSO's own start line (the bit is read at each plan, so a later fn4 request turns it on too) */
+        RAD_INFO("two-node pipeline: pp_lead_seg + 524288 = lever LSO (tp8 loop D95)%s -- a BG step whose prompt entries are pieces of "
+                 "longer prompts (no snapshot restore, no cone replay) runs its leader parts in segments as a whole fresh prompt does, "
+                 "in position order: a later head of one of its requests first issues its remaining head segments, and its tail starts "
+                 "only after every older step in flight carrying one of its requests had its tail taken%s",
+                 (lsp_start & 524288) ? ": ON at start" : ": off at start",
+                 lseg_ship_ ? "; NOT with RADIANCE_PP_LEAD_SEG_SHIP=1 (P27's held frames): the guard keeps such steps whole" : "");
     }
     fn4::lead_seg_register(lseg);
     auto lsp_now = [&]() {
@@ -1504,6 +1517,19 @@ int Engine::step_loop_lanes() {
     int64_t lsp_pos = 0;                  /* tp8 loop F81: steps whose parts ran whole by the position-order guard */
     int64_t lsp_tbh = 0;                  /* tp8 loop D64: tail band BG steps whose head ran in segments (+ 131072) */
     int64_t lsp_tbt = 0;                  /* tp8 loop D64b: ... whose tail ran in segments from t - j (+ 262144) */
+    /* tp8 loop D95 (lever LSO, pp_lead_seg + 524288): steps carrying a piece of a longer prompt that the position-order guard let
+     * into segments under LSO's rules, of them their head in segments; heads that flushed another step's head segments first (and
+     * the segments so issued); tail starts held for an older step of one of their requests */
+    int64_t lso_n = 0, lso_nh = 0, lso_fl = 0, lso_fsegs = 0, lso_tw = 0;
+    /* tp8 loop D95: the requests of the prompt entries (StepEntry::seq) of each lane's step in flight, set at its head in the planning
+     * loop, cleared when its tail is taken -- what LSO's two rules compare (empty for a decode-only step) */
+    std::vector<std::vector<uint64_t>> lso_seqs((size_t)n_lanes_);
+    auto lso_shares = [](const std::vector<uint64_t>& a, const std::vector<uint64_t>& b) {
+        for (uint64_t x : a)
+            for (uint64_t y : b)
+                if (x == y) return true;
+        return false;
+    };
     /* tp8 loop D32 (RADIANCE_PP_LEAD_SEG_RINGS=2, the leader; its plugin reads the same env and declares a second ring): a BG
      * step's segments use ring lane % rings, so the two BG lanes of B2L (lanes 2 / 3) each segment while the other does */
     int lseg_rings = 1;
@@ -1698,6 +1724,12 @@ int Engine::step_loop_lanes() {
                      "ahead of them since their first segment, %lld of them after the last segment's issue", (long long)lship_n, when,
                      lship_n ? (double)lship_ns_sum / 1e6 / (double)lship_n : 0.0, (double)lship_ns_max / 1e6,
                      (long long)lship_ahead, (long long)lship_late);
+        if ((lsp_now() & 524288) || lso_n > 0)   /* tp8 loop D95 */
+            RAD_INFO("two-node pipeline: lever LSO (pp_lead_seg + 524288, tp8 loop D95)%s: %lld steps carrying a piece of a longer prompt "
+                     "ran their leader parts in segments in position order (%lld of them their head), %lld heads first issued another "
+                     "step's remaining head segments of one of their requests (%lld segments), %lld tail starts waited for an older "
+                     "step of one of their requests", when, (long long)lso_n, (long long)lso_nh, (long long)lso_fl,
+                     (long long)lso_fsegs, (long long)lso_tw);
     };
     /* the boundary ring is held while a pass's head or tail segments are in flight */
     auto lseg_ring_busy = [&](int ring) {
@@ -1872,6 +1904,43 @@ int Engine::step_loop_lanes() {
         for (int q = 0; q < n_lanes_; ++q)
             if (!lanes_.is_bg(q)) n += sched_of(q).decoded_seqs();
         return n;
+    };
+    /* tp8 loop D95 (lever LSO), rule 1: lane o's step (LSO's, in head segments) issues its remaining head segments now, back to back
+     * on the ranks' streams -- what a whole head issues, the pacing between them dropped -- so a later head of one of its requests
+     * runs after all of its layers [0, h) (F81: a later piece's head between an earlier piece's segments put layer 8's compressed-KV
+     * copy out of order). The segment calls are the adv loop's. */
+    auto lso_flush = [&](int o) -> int {
+        LSeg& s = lsg[(size_t)o];
+        while (s.st == kLsHead) {
+            const int s0 = s.parts[s.k].first, s1 = s.parts[s.k].second;
+            const bool last = s.k + 1 == s.parts.size();
+            if (const int rs = lane_head_seg(o, s.b, s0, s1, false, last, s.band, s.lflags); rs < 0) return rs;
+            if (s.lflags) ++lsp_spseg;   /* tp8 loop D40 */
+            ++lseg_parts;
+            ++lso_fsegs;
+            lseg_last_ns = rad_mono_ns();
+            if (last) {
+                s.st = kLsHeadDone;
+                s.parts.clear();
+                s.k = 0;
+            } else {
+                if (rad_event_record(lev(o, (int64_t)s.k), ranks_[0]->ctx.stream()) < 0) return RAD_E_DEVICE;
+                ++s.k;
+            }
+        }
+        return 0;
+    };
+    /* tp8 loop D95, rule 2: whether lane l's step (LSO's) may start its tail segments -- every older step in flight (fifo is oldest
+     * first; a step leaves it when its tail, or its last tail segment, is taken) carrying one of its requests has had its tail taken.
+     * A whole tail behind an older step in segments already waits (the pick's `passed`); this is the other order: two rings, or the
+     * adv loop's lane-index walk, could start a later piece's tail segments before an older piece's tail. */
+    auto lso_tail_free = [&](int l) {
+        if (!lsg[(size_t)l].lso) return true;
+        for (const auto& f : fifo) {
+            if (f.first == l) return true;
+            if (lso_shares(lso_seqs[(size_t)f.first], lso_seqs[(size_t)l])) return false;
+        }
+        return true;
     };
     /* ... and whether a step that is no BG step in segments may take its tail now (the pick below's rule for those) */
     auto decode_ready = [&]() {
@@ -2238,6 +2307,20 @@ int Engine::step_loop_lanes() {
             }
             if (!b) continue;
             if (t_on) phase_mark(PH_PLAN);
+            /* tp8 loop D95 (lever LSO): this step's requests (its prompt entries), and rule 1 -- before its head goes out (whole or a first
+             * segment), a step still in head segments under LSO that carries one of them issues the rest of its head */
+            {
+                std::vector<uint64_t>& qs = lso_seqs[(size_t)l];
+                qs.clear();
+                for (const StepEntry& e : lsched().plan().e)
+                    if (e.is_prefill) qs.push_back(e.seq);
+                if (!qs.empty())
+                    for (int o = 0; o < n_lanes_; ++o)
+                        if (o != l && lsg[(size_t)o].lso && lsg[(size_t)o].st == kLsHead && lso_shares(lso_seqs[(size_t)o], qs)) {
+                            ++lso_fl;
+                            if (const int rs = lso_flush(o); rs < 0) return fail_loop(rs);
+                        }
+            }
             if (pp_tband_copy_) {   /* tp8 loop D46: the stretch this step's head sees (D32 / D45's: a BG lane busy or holding a newcomer) */
                 bool bgb = false;
                 for (int q = 0; q < n_lanes_; ++q)
@@ -2292,9 +2375,20 @@ int Engine::step_loop_lanes() {
                     if (e.is_prefill && (e.ctx_len != 0 || !e.produces_token || e.ckpt_restore >= 0 || e.cr_replay)) return false;
                 return true;
             };
+            /* tp8 loop D95 (lever LSO, + 524288 beside the guard): a step whose prompt entries are pieces of longer prompts with no
+             * snapshot restore or cone replay runs in segments too, LSO's two rules keeping position order (not with P27's held
+             * frames, RADIANCE_PP_LEAD_SEG_SHIP=1: a held frame could go after a later piece's) */
+            bool lso_step = false;
             if (seg_step && pos_guard && !whole_fresh()) {
-                seg_step = false;
-                ++lsp_pos;
+                bool piece_ok = (lsv & 524288) && !lseg_ship_;
+                for (const StepEntry& e : lsched().plan().e)
+                    if (e.is_prefill && (e.ckpt_restore >= 0 || e.cr_replay)) piece_ok = false;
+                if (piece_ok) {
+                    lso_step = true;
+                } else {
+                    seg_step = false;
+                    ++lsp_pos;
+                }
             }
             if (lseg && lform != 0 && lseg_mixed && !seg_step && !load_whole && !(pm & 8) && (lform == 1 || !lanes_.is_bg(l)) &&
                 b->n_tok >= rf_rows && b->phase == RAD_PHASE_MIXED && (!pos_guard || whole_fresh())) {
@@ -2322,6 +2416,7 @@ int Engine::step_loop_lanes() {
                 s.lflags = llflags;
                 s.ring = l % lseg_rings;
                 s.band = std::max(0, sband);   /* tp8 loop D36 */
+                s.lso = lso_step;              /* tp8 loop D95 */
                 const std::vector<int32_t> hb = lsp_kept(lseg_hb, lstride);
                 if (!hb.empty() && !lseg_ring_busy(s.ring) && !lseg_tail_waits(s.ring)) {
                     if (lseg_rings > 1 && lseg_ring_busy(1 - s.ring)) ++lsp_both;
@@ -2333,6 +2428,7 @@ int Engine::step_loop_lanes() {
                         return fail_loop(hs);
                     if (s.lflags) ++lsp_spseg;   /* tp8 loop D40 */
                     if (stband > 0) ++lsp_tbh;   /* tp8 loop D64 */
+                    if (s.lso) ++lso_nh;         /* tp8 loop D95 */
                     if (rad_event_record(lev(l, 0), ranks_[0]->ctx.stream()) < 0) return fail_loop(RAD_E_DEVICE);
                     s.ship_s0 = pp_steps_shipped_;   /* tp8 loop P27 */
                     s.k = 1;
@@ -2346,6 +2442,7 @@ int Engine::step_loop_lanes() {
                 }
                 ++lseg_steps;
                 if (s.mixed) ++lseg_msteps;
+                if (s.lso) ++lso_n;   /* tp8 loop D95 */
             } else {
                 pp_band_pre_ = sband;   /* tp8 loop D36: the band decided above (-1: lane_head decides) */
                 if (const int hs = lane_head(l, b); hs < 0) return fail_loop(hs);
@@ -2456,6 +2553,11 @@ int Engine::step_loop_lanes() {
                     s.st = kLsHeadDone;
                     ++adv;
                 } else if (s.st == kLsHeadDone && !s.whole_tail && x2_landed(l) && !lseg_ring_busy(s.ring)) {
+                    if (!lso_tail_free(l)) {   /* tp8 loop D95 (LSO rule 2): an older step of one of its requests has its tail to take */
+                        if (!s.lso_held) ++lso_tw;
+                        s.lso_held = true;
+                        continue;
+                    }
                     if (s.form == 2 && !decode_live()) {   /* tp8 loop D32: no decode lane busy -> the tail whole */
                         s.whole_tail = true;
                         ++lsp_wtail;
@@ -2538,6 +2640,7 @@ int Engine::step_loop_lanes() {
         if (two_in_flight) ++rounds_two;
         const auto [lane, b] = fifo[pick];
         fifo.erase(fifo.begin() + (ptrdiff_t)pick);
+        lso_seqs[(size_t)lane].clear();   /* tp8 loop D95: its tail taken (a step issued ahead below carries decode rows only) */
         /* tp8 dev M9: a BG step's last tail segment goes out with its sampler (lane_tail_issue reads tail_seg0_) */
         tail_seg0_ = lseg_last ? lsg[(size_t)lane].parts.back().first : 0;
         if (lsg[(size_t)lane].st != kLsNone) lsg[(size_t)lane] = LSeg{};
