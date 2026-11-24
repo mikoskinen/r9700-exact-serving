@@ -491,6 +491,51 @@ static void aro_gather_case(const Plugin& pl, const std::vector<int>& d4) {
         }
         std::printf("  info  ar_fp8 ARO gather time 8 x 256, %s, 200 back to back, the slowest rank's mean:%s\n", os ? "ONE-SHOT" : "two-shot", line.c_str());
     }
+    /* round 186 (ARO's split bound, COORD 17:43 (2)): plain bound 8, gather bound 16 = drafter_bf + 8000 + 1600000: the gather takes
+     * the one-shot at M <= 16 (and the two-shot above), the same bytes as bound 0; the fn4 word round-trips */
+    void (*osg_set)(int) = (void (*)(int))dlsym(pl.h, "r4d_arf_osg_set");
+    int (*osg_get)() = (int (*)())dlsym(pl.h, "r4d_arf_osg_get");
+    if (!osg_set || !osg_get) { ok("ar_fp8 ARO split bound hooks", false, "r4d_arf_osg_set / _get absent"); os_set(keep); return; }
+    const int keepg = osg_get();
+    int64_t sbad = 0;
+    std::string sfirst, staken;
+    for (int64_t M : { 5, 8, 10, 16, 20 }) {
+        std::vector<std::vector<uint16_t>> o2, o1;
+        int64_t b2 = 0, b1 = 0;
+        std::string why;
+        os_set(0); osg_set(0);
+        if (!gjob_run(row, d4, M, 3, 0, &b2, &o2, nullptr, &why)) { ok("ar_fp8 ARO split bound: two-shot launches", false, why); break; }
+        os_set(8); osg_set(16);
+        const long c0 = os_calls();
+        if (!gjob_run(row, d4, M, 3, 0, &b1, &o1, nullptr, &why)) { ok("ar_fp8 ARO split bound: launches", false, why); break; }
+        const long n1 = os_calls() - c0;
+        staken += fmt(" M %lld: %ld", (long long)M, n1);
+        const bool want = M <= 16;
+        if (b2 || b1 || o1 != o2 || (want ? n1 <= 0 : n1 != 0)) {
+            ++sbad;
+            if (sfirst.empty()) sfirst = fmt("M=%lld: one-shot launches %ld (want %s), bytes %s", (long long)M, n1, want ? "> 0" : "0", o1 == o2 ? "equal" : "DIFFER");
+        }
+    }
+    std::printf("  info  ar_fp8 ARO split bound (plain 8, gather 16): one-shot gather launches by M:%s\n", staken.c_str());
+    ok("ar_fp8 ARO split bound (plain 8 / gather 16): the gather's one-shot exactly at M <= 16, = the two-shot's bytes", sbad == 0, sfirst);
+    /* the fn4 word: drafter_bf 1608120 = pf 0, walk 2 / 1, plain 8, gather 16; read back whole; 64 / 65 at the gather digit */
+    int (*fa)(const char*, int) = (int (*)(const char*, int))dlsym(pl.h, "rad_fn4_accepts");
+    int (*fs)(const char*, int) = (int (*)(const char*, int))dlsym(pl.h, "rad_fn4_switch");
+    int (*fv)(const char*, int*) = (int (*)(const char*, int*))dlsym(pl.h, "rad_fn4_value");
+    if (fa && fs && fv) {
+        int before = 0;
+        fv("drafter_bf", &before);
+        int back = -1;
+        const bool set = fs("drafter_bf", 1608120) == 1 && fv("drafter_bf", &back) == 1;
+        const bool word = set && back == 1608120 && os_get() == 8 && osg_get() == 16;
+        const bool range = fa("drafter_bf", 6408120) == 1 && fa("drafter_bf", 6508120) == -1 && fa("drafter_bf", 1665120) == -1;
+        ok("ar_fp8 ARO split bound: fn4 drafter_bf 1608120 sets plain 8 / gather 16 and reads back; gather 64 accepted, 65 and plain 65 refused",
+           word && range, fmt("read back %d (plain %d gather %d), range %s", back, os_get(), osg_get(), range ? "ok" : "WRONG"));
+        fs("drafter_bf", before);
+    } else {
+        ok("ar_fp8 ARO split bound: fn4 hooks", false, "rad_fn4_accepts / _switch / _value absent");
+    }
+    osg_set(keepg);
     os_set(keep);
 }
 
