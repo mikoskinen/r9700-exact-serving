@@ -648,6 +648,9 @@ public:
      * runs, so a count never outlives its proposal. */
     void            draft_conf_begin();
     void            set_draft_conf(uint64_t id, int n, bool replace);
+    /* Lever FAC (DRAFTER round 189): w[i] = the window ids[i]'s proposal is capped by now (draft_cap: the adaptive
+     * window, or this cycle's count once set), -1 for an id this scheduler does not hold. */
+    void            draft_windows(const uint64_t* ids, int n, int* w);
     const RadBatch* step_next();
     const RadBatch* step_next_locked();
     /* tp8 loop D80 (RADIANCE_PP_POST_AHEAD=1, a pipeline leader's lane): step_next for the step that has JUST COMMITTED, while

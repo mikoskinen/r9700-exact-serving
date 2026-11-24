@@ -87,6 +87,10 @@ int fac_strip(int v, bool* fac);
 void fac_logits(const double* m, int steps, float* out);
 /* Rows' verify counts k[0 .. rows - 1]: whether they differ by at most one (the FAC spread, its self-check). */
 bool fac_even(const int* k, int rows);
+/* FAC where no plane is read (dspark_conf_rows above its bound): the rows' adaptive windows w[] (-1 = a row the
+ * scheduler does not hold, left alone) re-spread evenly with the same sum -- k[i] = floor(W / n) + (one more for the
+ * first W mod n held rows); returns how many held rows' counts differ from their window. Same rows a step. */
+int fac_spread(const int* w, int rows, int* k);
 
 class Tracker {
 public:

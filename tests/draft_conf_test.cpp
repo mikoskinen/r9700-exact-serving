@@ -477,4 +477,25 @@ TEST(fac_logits_spread_a_budget_evenly) {
     CHECK(!dconf::fac_even(u, 3));
 }
 
+/* Lever FAC where no plane is read: the rows' adaptive windows re-spread evenly with the same sum (earlier rows take
+ * the remainder); a row the scheduler does not hold (-1) is left alone. */
+TEST(fac_spread_keeps_the_sum_of_the_windows) {
+    int k[5];
+    const int w[5] = { 5, 1, 4, 2, 3 };   /* 15 over 5 */
+    CHECK_EQ(dconf::fac_spread(w, 5, k), 4);
+    CHECK(k[0] == 3 && k[1] == 3 && k[2] == 3 && k[3] == 3 && k[4] == 3);
+    const int v[4] = { 5, 5, 0, 3 };      /* 13 over 4 -> 4 3 3 3: the last row keeps its 3 */
+    CHECK_EQ(dconf::fac_spread(v, 4, k), 3);
+    CHECK(k[0] == 4 && k[1] == 3 && k[2] == 3 && k[3] == 3);
+    const int x[4] = { 3, -1, 5, 1 };     /* 9 over the 3 held -> 3 _ 3 3 */
+    CHECK_EQ(dconf::fac_spread(x, 4, k), 2);
+    CHECK(k[0] == 3 && k[1] == -1 && k[2] == 3 && k[3] == 3);
+    const int y[3] = { 2, 2, 3 };         /* already even: 7 -> 3 2 2, two rows move but the sum stays */
+    CHECK_EQ(dconf::fac_spread(y, 3, k), 2);
+    CHECK(k[0] + k[1] + k[2] == 7 && dconf::fac_even(k, 3));
+    const int z[2] = { -1, -1 };
+    CHECK_EQ(dconf::fac_spread(z, 2, k), 0);
+    CHECK(k[0] == -1 && k[1] == -1);
+}
+
 RAD_TEST_MAIN()

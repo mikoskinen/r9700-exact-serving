@@ -133,6 +133,21 @@ bool fac_even(const int* k, int rows) {
     return hi - lo <= 1;
 }
 
+int fac_spread(const int* w, int rows, int* k) {
+    int64_t sum = 0;
+    int n = 0;
+    for (int i = 0; i < rows; ++i)
+        if (w[i] >= 0) { sum += w[i]; ++n; }
+    int moved = 0, j = 0;
+    for (int i = 0; i < rows; ++i) {
+        if (w[i] < 0) { k[i] = -1; continue; }
+        k[i] = (int)(sum / n) + (j < (int)(sum % n) ? 1 : 0);
+        ++j;
+        moved += k[i] != w[i];
+    }
+    return moved;
+}
+
 static int decile(float logit) {
     const double s = 1.0 / (1.0 + std::exp(-(double)logit));
     int d = (int)(s * 10.0);
