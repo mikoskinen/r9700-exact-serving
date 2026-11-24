@@ -404,4 +404,77 @@ TEST(load_split_two_tiers) {
     CHECK(hi);
 }
 
+/* Lever FAC (DRAFTER round 189): a cutting value + 10^9 is accepted and stripped to the base value; 0 / 2 + 10^9 and
+ * 10^9 + an unknown value are refused. */
+TEST(fac_values_strip_to_their_base) {
+    for (int v : { 1, 50, 150, 320, 6330, 122006330 }) {
+        CHECK(fn4::dspark_conf_value_ok(dconf::kFac + v));
+        bool fac = false;
+        CHECK_EQ(dconf::fac_strip(dconf::kFac + v, &fac), v);
+        CHECK(fac);
+        CHECK_EQ(dconf::fac_strip(v, &fac), v);
+        CHECK(!fac);
+    }
+    for (int v : { 0, 2, 3, 400, 999999 }) CHECK(!fn4::dspark_conf_value_ok(dconf::kFac + v));
+    CHECK_EQ(dconf::fac_strip(0, nullptr), 0);
+    /* the stripped VLH2 value resolves as the plain one */
+    CHECK_EQ(dconf::effective(dconf::fac_strip(dconf::kFac + 122006330, nullptr), 16, nullptr), 320);
+}
+
+/* Lever FAC: the forced table's logits are the same on every row, so the budget takes whole positions in turn (the
+ * even spread a concave table pays most for) and the gate keeps every position whose conditional clears it. Table =
+ * the DS golden curve the AgentX starts force (1:1.81, 2:2.43, 3:2.90, 4:3.26, 5:3.51). */
+TEST(fac_logits_spread_a_budget_evenly) {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const double m[6] = { 0.0, 0.81, 1.43, 1.90, 2.26, 2.51 };
+    float l[5];
+    dconf::fac_logits(m, 5, l);
+    /* the cumulative key along a row = the gain of that draft: .81 .62 .47 .36 .25 */
+    double cum = 1.0;
+    const double g[5] = { 0.81, 0.62, 0.47, 0.36, 0.25 };
+    for (int j = 0; j < 5; ++j) {
+        cum *= 1.0 / (1.0 + std::exp(-(double)l[j]));
+        CHECK(std::fabs(cum - g[j]) < 1e-6);
+    }
+    /* 4 rows x 5 positions, pitch 5 */
+    std::vector<float> a(20);
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 5; ++j) a[(size_t)(i * 5 + j)] = l[j];
+    int k[4];
+    double pn[4];
+    CHECK_EQ(dconf::budget_counts(a.data(), 4, 5, 5, 8, k, pn), 8);
+    CHECK(k[0] == 2 && k[1] == 2 && k[2] == 2 && k[3] == 2);
+    CHECK(dconf::fac_even(k, 4));
+    CHECK_EQ(dconf::budget_counts(a.data(), 4, 5, 5, 10, k, pn), 10);
+    CHECK(k[0] == 3 && k[1] == 3 && k[2] == 2 && k[3] == 2);   /* the earlier rows take the odd drafts */
+    CHECK(dconf::fac_even(k, 4));
+    CHECK_EQ(dconf::budget_counts(a.data(), 4, 5, 5, 30, k, pn), 20);
+    CHECK(k[0] == 5 && k[1] == 5 && k[2] == 5 && k[3] == 5);
+    /* a row with fewer candidates (NaN at its 2nd position) keeps 1; the rest spread over the others */
+    a[(size_t)(1 * 5 + 1)] = nan;
+    CHECK_EQ(dconf::budget_counts(a.data(), 4, 5, 5, 10, k, pn), 10);
+    CHECK(k[1] == 1 && k[0] + k[2] + k[3] == 9 && k[0] == 3 && k[2] == 3 && k[3] == 3);
+    /* the gate: conditionals .81 .765 .758 .766 .694 -> 0.5 keeps all five, 0.75 the first four, 0.8 the first */
+    CHECK_EQ(dconf::prefix_len(l, 5, dconf::policy_of(1)), 5);
+    CHECK_EQ(dconf::prefix_len(l, 5, dconf::policy_of(75)), 4);
+    CHECK_EQ(dconf::prefix_len(l, 5, dconf::policy_of(80)), 1);
+    /* a table that is not concave keeps the key flat (positions still in turn); one that stops growing ranks last */
+    const double f[4] = { 0.0, 0.5, 1.2, 1.2 };
+    float lf[3];
+    dconf::fac_logits(f, 3, lf);
+    CHECK(lf[1] > 10.0f);    /* g 0.7 >= g 0.5: sigmoid held just under 1 */
+    CHECK(lf[2] < -10.0f);   /* g 0: held just above 0 */
+    std::vector<float> b(6);
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 3; ++j) b[(size_t)(i * 3 + j)] = lf[j];
+    int k2[2];
+    double pn2[2];
+    CHECK_EQ(dconf::budget_counts(b.data(), 2, 3, 3, 4, k2, pn2), 4);
+    CHECK(k2[0] == 2 && k2[1] == 2);
+    CHECK_EQ(dconf::budget_counts(b.data(), 2, 3, 3, 5, k2, pn2), 5);
+    CHECK(k2[0] == 3 && k2[1] == 2);
+    const int u[3] = { 1, 3, 2 };
+    CHECK(!dconf::fac_even(u, 3));
+}
+
 RAD_TEST_MAIN()
