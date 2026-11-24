@@ -14980,3 +14980,156 @@ TEST(p85_hkt_a_prefix_pushed_to_the_host_tier_comes_back_on_both_nodes_with_one_
     CHECK(restores_all > 0);
     CHECK_EQ(ctl_differ, 1);
 }
+
+/* tp8 loop D97 (DECODE round 92): lever HKT (P85, the host KV tier on the pair) BENEATH the DS AgentX lanes' set D96 ran -- LSO
+ * (1572866: pieces only, two rings), LBG 2 + LBA 256 (130), RBG 1, SNH 1, WSL 770, the room gate 13, FWS, pc_keep 17 + the miss
+ * accounting -- with the KV copy + its check every trunk step: P85's load (S answered and written back to the host tier, fillers that
+ * push it out of a small pool, S's follow-up F restored from the tier, then three at once) with a DECODER running beside the fillers
+ * and F, and 128-token chunks, so the fillers' chunks go as LBG's pieces (LSO's segments) and F's restore chain arrives while pieces
+ * are in segments on both nodes. W(2,4) of the six-layer llama (the leader's head [0, 2) with LEAD_SEG=1's boundary 1), 4 lanes BG 2,
+ * segments paced 15 ms; the pool bisected (RADIANCE_HOST_VRAM_MIB) to the smallest >= 1,800 tokens of this form. Claims: every request
+ * = one process's tokens (default pool, no tier), both nodes exit 0 with no E line, the follower ran every tier frame the leader
+ * sent (stop lines equal, write-backs and restores > 0), F hit its prefix, the KV copy 0 differ. */
+TEST(d97_hkt_beneath_the_agentx_lanes_set_serves_one_process_tokens) {
+    REQUIRE(world6().ok);
+    const std::vector<std::string> tier_args = p85_tier_args();
+    REQUIRE(!tier_args.empty());
+    const std::vector<std::string> base = cat(kSplitEnv, {
+        "RADIANCE_KV_TIER_PAIR=1", "RADIANCE_TEST_HOST_DEVICE_ROWS=radtest_rows", "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1",
+        "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1",
+        "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_TEST_WAIT_MS=15", "RADIANCE_PP_LEAD_SEG=1", "RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=15",
+        "RADIANCE_PP_LEAD_SEG_FORM=1572866", "RADIANCE_PP_LEAD_SEG_RINGS=2", "RADIANCE_PP_LONG_BG=130", "RADIANCE_PP_BG_RESTORE=1",
+        "RADIANCE_PP_SNAP_HEAD=1", "RADIANCE_PP_WAIT_STEAL=770", "RADIANCE_SCHED_ADMIT_GATE=13", "RADIANCE_PC_WALK_SKIP=1",
+        "RADIANCE_PC_KEEP=17", "RADIANCE_PC_MISS=1" });
+    const std::vector<std::string> ex = cat({ "--max-num-seqs", "8", "--pp-lanes", "4", "--max-num-batched-tokens", "128" }, tier_args);
+    constexpr long long kLo = 1800, kHi = 4000;
+    int mib = 0;
+    {
+        auto pool_at = [&](int m) -> long long {
+            Serving pr;
+            pr.model = world6().llama_rad;
+            if (!pr.start("2,4", ex, cat(base, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(m) }))) {
+                kill(pr.lead.child.pid, SIGTERM);
+                pr.lead.finish(30);
+                pr.fol.finish(30);
+                return -1;
+            }
+            const long long p = pool_in(pr.lead.output());
+            kill(pr.lead.child.pid, SIGTERM);
+            pr.lead.finish(60);
+            pr.fol.finish(30);
+            return p;
+        };
+        int lo = 48, hi = 768;
+        const long long plo = pool_at(lo), phi0 = pool_at(hi);
+        if (!(plo < kLo && phi0 >= kLo))
+            fprintf(stderr, "    D97: pools %lld / %lld tokens at %d / %d MiB do not bracket %lld\n", plo, phi0, lo, hi, kLo);
+        REQUIRE(plo < kLo && phi0 >= kLo);
+        long long phi = phi0;
+        while (hi - lo > 1) {
+            const int m = (lo + hi) / 2;
+            const long long p = pool_at(m);
+            if (p >= kLo) { hi = m; phi = p; } else lo = m;
+        }
+        fprintf(stderr, "    D97: the small pool %lld tokens at %d MiB (W(2,4) six-layer llama, 4 lanes BG 2, KV copy, tier on)\n", phi, hi);
+        REQUIRE(phi < kHi);
+        mib = hi;
+    }
+    /* P85's run with a decoder D beside the fillers and F: [S, fillers..., F, G, filler 0, T, D] */
+    auto run = [](int port, const P85Set& d, double* f_hit) {
+        std::vector<std::vector<int32_t>> tok;
+        tok.push_back(complete(port, d.s, 8));
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));   /* the tier's tick copies S out (idle) */
+        const double dec0 = metric(get(port, "/metrics"), "radiance:decode_tokens_total");
+        auto dd = std::async(std::launch::async, [port] { return complete(port, prompt_ids(9701, 40), 400); });
+        for (int k = 0; k < 200 && metric(get(port, "/metrics"), "radiance:decode_tokens_total") < dec0 + 8; ++k)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        for (const auto& p : d.fill) tok.push_back(complete(port, p, 4));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        const double m0 = metric(get(port, "/metrics"), "radiance:attn_cached_tokens_total");
+        tok.push_back(complete(port, d.f, 12));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        *f_hit = metric(get(port, "/metrics"), "radiance:attn_cached_tokens_total") - m0;
+        std::vector<std::future<std::vector<int32_t>>> f;
+        for (const std::vector<int32_t>* p : { &d.g, &d.fill.front(), &d.t })
+            f.push_back(std::async(std::launch::async, [port, p] { return complete(port, *p, 10); }));
+        for (auto& x : f) tok.push_back(x.get());
+        tok.push_back(dd.get());
+        return tok;
+    };
+    Serving pp;
+    pp.model = world6().llama_rad;
+    REQUIRE(pp.start("2,4", ex, cat(base, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) })));
+    const long long n = pool_in(pp.lead.output());
+    REQUIRE(n > 0);
+    const P85Set d = p85_set(n);
+    double f_hit = -1;
+    const std::vector<std::vector<int32_t>> got = run(pp.port, d, &f_hit);
+    kill(pp.lead.child.pid, SIGTERM);
+    const int lrc = pp.lead.finish(60), frc = pp.fol.finish(30);
+    const std::string llog = pp.lead.output(), flog = pp.fol.output();
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        one.model = world6().llama_rad;
+        REQUIRE(one.start("", { "--max-num-seqs", "8", "--max-num-batched-tokens", "128" }));
+        double fh = -1;
+        ref = run(one.port, d, &fh);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    REQUIRE_EQ(ref.size(), got.size());
+    int differ = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        CHECK(!ref[i].empty());
+        if (ref[i] != got[i]) ++differ;
+    }
+    const std::array<long long, 4> ls = p85_line(llog, "host KV tier (lever HKT, tp8 loop P85): ");
+    const std::array<long long, 4> fs = p85_line(flog, "host KV tier (lever HKT, tp8 loop P85): ");
+    long long checks = -1, kdiff = -1;
+    if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+        if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+            (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+    const bool kv_equal = flog.find("NOT the owner's bytes") == std::string::npos;
+    size_t elines = 0;
+    for (const std::string* lg : { &llog, &flog })
+        for (size_t at = 0; (at = lg->find("\nE ", at)) != std::string::npos; ++at) ++elines;
+    long long pieces = 0;
+    for (size_t at = llog.find("lever LBG (fn4 pp_long_bg, tp8 loop P59b): "); at != std::string::npos;
+         at = llog.find("lever LBG (fn4 pp_long_bg, tp8 loop P59b): ", at + 1)) {
+        int k = 0;
+        if (std::sscanf(llog.c_str() + at, "lever LBG (fn4 pp_long_bg, tp8 loop P59b): %d piece(s)", &k) == 1) pieces += k;
+    }
+    long long lso = -1, fl = -1;
+    {
+        const std::string lkey = "two-node pipeline: lever LSO (pp_lead_seg + 524288, tp8 loop D95)";
+        long long nh = -1, fsegs = -1;
+        if (const size_t at = llog.rfind(lkey); at != std::string::npos)
+            if (const size_t b = llog.find(": ", at + lkey.size()); b != std::string::npos)
+                (void)std::sscanf(llog.c_str() + b, ": %lld steps carrying a piece of a longer prompt ran their leader parts in segments in "
+                                                    "position order (%lld of them their head), %lld heads first issued another step's "
+                                                    "remaining head segments of one of their requests (%lld segments)", &lso, &nh, &fl, &fsegs);
+    }
+    fprintf(stderr, "    D97 W(2,4) 4 lanes BG 2 + the AgentX lanes set + HKT, pool %lld tokens, S %zu + %zu fillers of %zu + a decoder: %d of %zu "
+                    "requests differ from one process (F %s), F's hit %.0f tokens; leader sent %lld write-back(s) / %lld entries, %lld "
+                    "restore(s) / %lld entries; follower ran %lld / %lld, %lld / %lld; KV copy %s (%lld checks, %lld differ); LBG pieces %lld, "
+                    "LSO piece steps in segments %lld, flushes %lld; exits %d / %d, E lines %zu\n",
+            n, d.s.size(), d.fill.size(), d.fill.front().size(), differ, ref.size(),
+            ref[1 + d.fill.size()] == got[1 + d.fill.size()] ? "same" : "DIFFERS", f_hit, ls[0], ls[1], ls[2], ls[3], fs[0], fs[1], fs[2],
+            fs[3], kv_equal ? "byte-equal" : "DIFFERS", checks, kdiff, pieces, lso, fl, lrc, frc, elines);
+    if (differ || lrc || frc || elines || kdiff)
+        fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
+    CHECK_EQ(lrc, 0);
+    CHECK_EQ(frc, 0);
+    CHECK_EQ(differ, 0);
+    CHECK_EQ(elines, (size_t)0);
+    CHECK(ls[0] > 0);
+    CHECK(ls[2] > 0);
+    CHECK(ls == fs);
+    CHECK(f_hit >= (double)d.s.size() / 2);
+    CHECK(kv_equal);
+    CHECK(checks > 0);
+    CHECK_EQ(kdiff, 0LL);
+    CHECK(llog.find("pp_lead_seg + 524288 = lever LSO (tp8 loop D95): ON at start") != std::string::npos);
+    CHECK(llog.find("(tp8 loop P86, LBA): LBG's walk runs before the admission walk") != std::string::npos);
+}
