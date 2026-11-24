@@ -17176,6 +17176,188 @@ TEST(lanes_p68_a_newcomers_lanes_line_names_why_its_lanes_plans_did_not_admit_it
     }
 }
 
+/* tp8 loop P84 (log only): a waiting request's lanes line says how much room its lane's 'behind a refused request' and 'a prefill hold'
+ * plans had for its rest (its uncached rows at admission), so ONE card run bounds a bypass (lever DST on a held plan, a walk past a
+ * refused head). The P68 bed (4 lanes BG 2, M8 lends each newcomer whole): (a) BEHIND: lane 0's two cards held by decoders, two
+ * newcomers -- the first refused for no free card, the second filed behind it; (b) HOLD: --prefill-interleave 8 beside a 700-token
+ * prompt's MIXED chunks, then a newcomer. Checked on the second / the newcomer: its rest = its prompt (24 tokens, nothing cached), the
+ * P84 counts = P68's ('behind a refused request' / 'a prefill hold'), the head's whys sum to the behind plans and name the card, the
+ * room for its rest: the plans' budget (the fixture's 64 less the decode rows) is in the [32, 64) bucket, which surely holds 24 rows
+ * (lower bound 32 >= 24): every plan counted (and 'up to' the same), the first such plan's ms >= 0; a 40-row rest (bucket lower 32 < 40):
+ * 0 surely, every plan 'up to'. The tokens come as without the line (log only). */
+TEST(lanes_p84_a_waiting_requests_line_sizes_the_room_its_plans_had_for_its_rest) {
+    struct Env {
+        ~Env() { unsetenv("RADIANCE_PP_BG_LANE"); }
+    } env;
+    struct Level {
+        Log was = log_level();
+        Level() { log_set_level(Log::Info); }
+        ~Level() { log_set_level(was); }
+    } level;
+    auto num_after = [](const std::string& line, const std::string& key) -> long long {
+        const size_t p = line.find(key);
+        return p == std::string::npos ? -999 : std::atoll(line.c_str() + p + key.size());
+    };
+    auto count_of = [](const std::string& line, const std::string& why) -> int {
+        const std::string tag = "; tp8 loop P68: its lane's plans that did not admit it: ";
+        const size_t t = line.find(tag);
+        if (t == std::string::npos) return -1;
+        std::string w = line.substr(t + tag.size());
+        if (const size_t e = w.find(';'); e != std::string::npos) w = w.substr(0, e);
+        const size_t p = w.find(why + " ");
+        return p == std::string::npos ? 0 : std::atoi(w.c_str() + p + why.size() + 1);
+    };
+    for (const char* arm : { "behind", "hold" }) {
+        for (const int rest : { 24, 40 }) {
+            const bool behind = std::string(arm) == "behind";
+            setenv("RADIANCE_PP_BG_LANE", "2", 1);
+            Lanes L;
+            if (behind) {
+                L.seqs = 4;
+            } else {
+                L.win = 16;
+                L.seqs = 8;
+                L.cfg.prefill_interleave = 8;
+            }
+            REQUIRE_EQ(L.start(4), RAD_OK);
+            auto others = [&](int l) {
+                std::vector<int> o;
+                for (int j = 1; j < 4; ++j) o.push_back((l + j) % 4);
+                return o;
+            };
+            auto round = [&]() {
+                std::vector<int> fl;
+                for (int l = 0; l < 4; ++l)
+                    if (L.plan(l, others(l))) fl.push_back(l);
+                for (int l : fl) CHECK(L.commit(l, 7) >= 0);
+            };
+            std::vector<uint64_t> dec;
+            const int n_dec = behind ? 2 : 3;
+            for (int k = 0; k < n_dec; ++k) dec.push_back(L.submit(0, 24 + 8 * k, behind ? 10 + k : 100000, 21000 + 1000 * k));
+            for (uint64_t d : dec) REQUIRE(d != 0);
+            for (int k = 0; k < 4; ++k) round();
+            uint64_t n = 0, first = 0;
+            const std::string log = stderr_of([&] {
+                if (behind) {   /* the head: refused for no free card while lane 0's decoders hold both */
+                    first = L.submit(0, 24, 2, 35000);
+                    REQUIRE(first != 0);
+                } else {        /* the long prompt beside the decoders: MIXED chunks, the hold between them */
+                    const uint64_t lp = L.submit(0, 700, 2, 30000);
+                    REQUIRE(lp != 0);
+                    for (int k = 0; k < 3; ++k) round();
+                }
+                n = L.submit(0, rest, 2, 40000);
+                REQUIRE(n != 0);
+                for (int k = 0; k < 200 && L.req(0, n) && L.req(0, n)->output.empty(); ++k) round();
+            });
+            const Request* q = L.req(0, n);
+            CHECK(q == nullptr || !q->output.empty() || q->state == ReqState::Finished);
+            CHECK(L.set.broken().empty());
+            const std::string key = "lanes: request " + std::to_string(n) + "'s prompt";
+            const size_t at = log.find(key);
+            CHECK(at != std::string::npos);
+            const std::string line = at == std::string::npos ? std::string() : log.substr(at, log.find('\n', at) - at);
+            CHECK(line.find("; tp8 loop P84: its rest ") != std::string::npos);
+            CHECK_EQ(num_after(line, "; tp8 loop P84: its rest "), (long long)rest);
+            const long long beh = num_after(line, "rows; behind a refused request ");
+            const long long hold = num_after(line, "; a prefill hold ");
+            const int beh68 = count_of(line, "behind a refused request"), hold68 = count_of(line, "a prefill hold (--prefill-interleave)");
+            CHECK_EQ(beh, (long long)beh68);
+            CHECK_EQ(hold, (long long)hold68);
+            const long long hcard = num_after(line, "(the head refused for no free card ");
+            const long long hb0 = num_after(line, ", no budget with nothing admitted ");
+            const long long hb1 = num_after(line, ", no budget after an admission ");
+            const long long hr = num_after(line, ", a restore's wait ");
+            const long long hp = num_after(line, ", the pool ");
+            const long long ho = num_after(line, ", other ");
+            CHECK_EQ(hcard + hb0 + hb1 + hr + hp + ho, beh);
+            const long long fit = behind ? num_after(line, "room for its rest where the walk stopped in ")
+                                         : num_after(line, "plan(s), room for its rest in ");
+            const size_t up_at = behind ? line.find("room for its rest where the walk stopped in ") : line.find("plan(s), room for its rest in ");
+            const long long upto = up_at == std::string::npos ? -999 : num_after(line.substr(up_at), " (up to ");
+            const long long firstms = up_at == std::string::npos ? -999 : num_after(line.substr(up_at), "the first after ");
+            if (behind) {
+                CHECK(beh >= 1);
+                CHECK_EQ(hcard, beh);   /* the head waited for a card */
+                const long long lent = num_after(line, "with the rows the plan then lent from home in ");
+                CHECK_EQ(lent, fit);    /* nothing of lane 0's own step lent (decode rows only) */
+            } else {
+                CHECK(hold >= 1);
+            }
+            CHECK_EQ(upto, behind ? beh : hold);   /* the room's bucket [32, 64) may hold either rest */
+            if (rest == 24) {
+                CHECK_EQ(fit, behind ? beh : hold);   /* lower bound 32 >= 24 */
+                CHECK(firstms >= 0);
+            } else {
+                CHECK_EQ(fit, 0LL);                    /* lower bound 32 < 40 */
+                CHECK_EQ(firstms, -1LL);
+            }
+            for (uint64_t d : dec) {
+                const Request* r = L.req(0, d);
+                CHECK(r == nullptr || r->state == ReqState::Finished || (r->state == ReqState::Running && !r->output.empty()));
+            }
+            fprintf(stderr, "    %s rest %d: %s\n", arm, rest, line.substr(line.find("; tp8 loop P84")).c_str());
+        }
+    }
+}
+
+
+/* tp8 loop P84 (log only), the AgentX shape's head: lever BI's whole chunks (fn4 sched_bi_chunk 3, the served value) on a 32-row grid at
+ * the fixture's 64-row budget, three decoders on lane 0, a running 700-token prompt (its 32-row chunks beside them), a second 700-token
+ * prompt (the head: its whole chunk does not fit what the running one leaves) and a 24-token newcomer behind it. The newcomer's line: its
+ * P68 'behind a refused request' plans = P84's, every one with the head refused for 'no budget with nothing admitted', the room where
+ * the walk stopped (64 - 3 decode rows - a 32-row chunk = 29 rows: the [16, 32) bucket, which may hold 24 rows but surely only 16) in 0
+ * plans surely, in all of them 'up to', the first such plan -1 ms; nothing lent from home (LBG off): the +lent column the same; every
+ * prompt's tokens come. */
+TEST(lanes_p84_b_a_newcomer_behind_a_whole_chunk_head_refused_for_budget) {
+    struct Env { ~Env() { unsetenv("RADIANCE_PP_BG_LANE"); } } env;
+    struct Level { Log was = log_level(); Level() { log_set_level(Log::Info); } ~Level() { log_set_level(was); } } level;
+    setenv("RADIANCE_PP_BG_LANE", "2", 1);
+    DstSwitches restore;
+    CHECK(DstSwitches::set("sched_bi_chunk", 3));
+    Lanes L;
+    L.grid = 32;
+    L.seqs = 16;
+    REQUIRE_EQ(L.start(4), RAD_OK);
+    auto others = [&](int l) { std::vector<int> o; for (int j = 1; j < 4; ++j) o.push_back((l + j) % 4); return o; };
+    auto round = [&]() { std::vector<int> fl; for (int l = 0; l < 4; ++l) if (L.plan(l, others(l))) fl.push_back(l); for (int l : fl) CHECK(L.commit(l, 7) >= 0); };
+    for (int k = 0; k < 3; ++k) REQUIRE(L.submit(0, 24 + 8 * k, 100000, 21000 + 1000 * k) != 0);
+    for (int k = 0; k < 4; ++k) round();
+    uint64_t lp = 0, h = 0, n = 0;
+    const std::string log = stderr_of([&] {
+        lp = L.submit(0, 700, 2, 30000);
+        REQUIRE(lp != 0);
+        round();
+        h = L.submit(0, 700, 2, 33000);
+        n = L.submit(0, 24, 2, 40000);
+        REQUIRE(h != 0);
+        REQUIRE(n != 0);
+        for (int k = 0; k < 300 && L.req(0, n) && L.req(0, n)->output.empty(); ++k) round();
+    });
+    const Request* q = L.req(0, n);
+    CHECK(q == nullptr || !q->output.empty() || q->state == ReqState::Finished);
+    CHECK(L.set.broken().empty());
+    const size_t at = log.find("lanes: request " + std::to_string(n) + "'s prompt");
+    CHECK(at != std::string::npos);
+    const std::string line = at == std::string::npos ? std::string() : log.substr(at, log.find('\n', at) - at);
+    auto num_after = [&](const std::string& key) -> long long {
+        const size_t p = line.find(key);
+        return p == std::string::npos ? -999 : std::atoll(line.c_str() + p + key.size());
+    };
+    const long long beh68 = num_after("behind a refused request ");   /* P68's part comes first in the line */
+    CHECK(beh68 >= 1);
+    CHECK_EQ(num_after("; tp8 loop P84: its rest "), 24LL);
+    CHECK_EQ(num_after("rows; behind a refused request "), beh68);
+    CHECK_EQ(num_after(", no budget with nothing admitted "), beh68);
+    CHECK_EQ(num_after("(the head refused for no free card "), 0LL);
+    CHECK_EQ(num_after("room for its rest where the walk stopped in "), 0LL);
+    CHECK_EQ(num_after("where the walk stopped in 0 (up to "), beh68);
+    CHECK_EQ(num_after("with the rows the plan then lent from home in "), 0LL);
+    CHECK_EQ(num_after("lent from home in 0 (up to "), beh68);
+    CHECK(line.find("the first after -1 ms, with the rows") != std::string::npos);
+    fprintf(stderr, "    budget head: %s\n", line.substr(line.find("; tp8 loop P68")).c_str());
+}
+
 /* tp8 loop P59b (lever LBG, RADIANCE_PP_LONG_BG_HOLD_MS): TWO long prompts on one decode lane beside its decoders (DS geometry, 4 lanes
  * with two BG lanes, --prefill-interleave 8). At pp_long_bg N the first prompt's pieces fill the idle BG lanes; the second finds none and,
  * with nothing of it in flight, is held for up to H ms (default 5000) instead of running a MIXED chunk at home -- whose interleave hold

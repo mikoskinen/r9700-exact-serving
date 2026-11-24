@@ -2871,6 +2871,60 @@ void Scheduler::adm_note(SchedReq& s, int why) {
         return;
     s.lst.adm_tag = adm_walk_;
     if (s.lst.adm_why[why] < INT16_MAX) ++s.lst.adm_why[why];
+    /* tp8 loop P84: the room this plan had for a short whole rest (counted once a plan, as the why) */
+    if (why == kAwBehind) {
+        p84_file(s, kP84Behind, p84_beh_room_);
+        if (s.lst.p84_head[p84_head_] < INT16_MAX) ++s.lst.p84_head[p84_head_];
+        p84_beh_.push_back(s.slot);
+    } else if (why == kAwHold) {
+        p84_file(s, kP84Hold, p84_room_);
+    }
+}
+
+/* tp8 loop P84 (log only) */
+int Scheduler::p84_bucket(int64_t room) {
+    int b = 0;
+    while (b < kP84Buckets - 1 && room >= p84_lower(b + 1)) ++b;
+    return b;
+}
+void Scheduler::p84_file(SchedReq& s, int kind, int64_t room) {
+    const int b = p84_bucket(room);
+    if (s.lst.p84_n[kind][b] < INT16_MAX) ++s.lst.p84_n[kind][b];
+    if (s.arrived_us > 0) {
+        const int32_t ms = (int32_t)std::min<int64_t>(INT32_MAX - 1, std::max<int64_t>(0, (mono_us() - s.arrived_us) / 1000)) + 1;
+        for (int k = 0; k <= b; ++k)
+            if (!s.lst.p84_first_ms[kind][k]) s.lst.p84_first_ms[kind][k] = ms;
+    }
+}
+/* For a rest of R rows: the plans whose room surely held it (their bucket's lower bound >= R), the plans whose room may have (the
+ * bucket holding R and above), and the first plan that surely did (ms after its arrival; -1: none) */
+std::string Scheduler::p84_part(const SchedReq& s) {
+    int64_t any = 0;
+    for (int k = 0; k < 3; ++k)
+        for (int b = 0; b < kP84Buckets; ++b) any += s.lst.p84_n[k][b];
+    if (any == 0 || s.lst.p84_rest < 0) return std::string();
+    const int64_t R = s.lst.p84_rest;
+    int kc = 0;   /* the first bucket whose lower bound >= R (kP84Buckets: none) */
+    while (kc < kP84Buckets && p84_lower(kc) < R) ++kc;
+    const int kl = p84_bucket(R);   /* the bucket holding R */
+    auto fit = [&](int kind, int from) {
+        int64_t n = 0;
+        for (int b = from; b < kP84Buckets; ++b) n += s.lst.p84_n[kind][b];
+        return n;
+    };
+    auto plans = [&](int kind) { return fit(kind, 0); };
+    auto first = [&](int kind) { return kc < kP84Buckets && s.lst.p84_first_ms[kind][kc] ? (long long)s.lst.p84_first_ms[kind][kc] - 1 : -1LL; };
+    const int16_t* h = s.lst.p84_head;
+    return fmt("; tp8 loop P84: its rest %lld rows; behind a refused request %lld plan(s) (the head refused for no free card %d, no budget "
+               "with nothing admitted %d, no budget after an admission %d, a restore's wait %d, the pool %d, other %d), room for its rest "
+               "where the walk stopped in %lld (up to %lld), the first after %lld ms, with the rows the plan then lent from home in %lld "
+               "(up to %lld), the first after %lld ms; a prefill hold %lld plan(s), room for its rest in %lld (up to %lld), the first "
+               "after %lld ms",
+               (long long)R, (long long)plans(kP84Behind), (int)h[kP84HeadCard], (int)h[kP84HeadBudget], (int)h[kP84HeadBudgetAdm],
+               (int)h[kP84HeadRestore], (int)h[kP84HeadPool], (int)h[kP84HeadOther], (long long)fit(kP84Behind, kc),
+               (long long)fit(kP84Behind, kl), first(kP84Behind), (long long)fit(kP84BehindLent, kc), (long long)fit(kP84BehindLent, kl),
+               first(kP84BehindLent), (long long)plans(kP84Hold), (long long)fit(kP84Hold, kc), (long long)fit(kP84Hold, kl),
+               first(kP84Hold));
 }
 
 int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t whole_max) {
@@ -3398,6 +3452,9 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t w
 
     if (s.card < 0) { s.card = free_cards_.back(); free_cards_.pop_back(); }
     r.state = ReqState::Running;
+    /* tp8 loop P84 (log only): its uncached rest at its first admission, the rows a bypass would have had to seat */
+    if (!s.admitted_us && s.lst.p84_rest < 0)
+        s.lst.p84_rest = (int32_t)std::min<int64_t>(INT32_MAX, std::max<int64_t>(0, target - (int64_t)r.n_computed));
     if (!s.admitted_us) s.admitted_us = mono_us();   /* first admission; a re-admit after
                                                      * preemption keeps the original stamp */
     s.preempted_us = 0;
@@ -4456,6 +4513,11 @@ const RadBatch* Scheduler::step() {
     const bool aw_on = lanes_ && n_lanes_ > 1 && !lanes_->is_bg(lane_);
     if (aw_on) ++adm_walk_;
     int aw_end = -1;   /* why the walk stopped short of the queue's end (AdmWhy), -1: it reached the end or did not run */
+    /* tp8 loop P84 (log only): the room a held plan / a walk's refused head leaves for a short whole rest */
+    p84_room_ = budget;
+    p84_beh_room_ = budget;
+    p84_head_ = kP84HeadOther;
+    p84_beh_.clear();
     /* lever CBH (fn4 sched_cb_hold_ms): on a step that would ask the queue, a co-batch hold may keep it from asking (cbh_decide);
      * once it ends the walk below runs as without the switch. Off with no hold standing: not entered. */
     bool cb_held = false;
@@ -4481,6 +4543,7 @@ const RadBatch* Scheduler::step() {
             if (cfg_.prefill_span > 1 && span_now_ && !plan_.e.empty()) { aw_end = kAwOther; break; }
             int32_t slot = waiting_[at];
             SchedReq& s = *reqs_[(size_t)slot];
+            p84_room_ = budget;   /* tp8 loop P84: the room the bypass's refusals below are filed under */
             /* lever DST: on a held step only a fresh request not turned away before is asked */
             if (bypass && (s.bypass_no || !s.req || s.req->embed || s.req->media ||
                            s.req->state == ReqState::Preempted)) { adm_note(s, kAwHold); ++at; continue; }
@@ -4538,13 +4601,20 @@ const RadBatch* Scheduler::step() {
              * waited. */
             if (as == kAdmitWait) {
                 adm_note(s, kAwKv);   /* tp8 loop P68 */
-                if (s.req->state == ReqState::Preempted && preempt_wait_overdue(s)) { aw_end = kAwBehind; break; }
+                if (s.req->state == ReqState::Preempted && preempt_wait_overdue(s)) {
+                    aw_end = kAwBehind;
+                    p84_beh_room_ = budget;   /* tp8 loop P84 */
+                    p84_head_ = kP84HeadPool;
+                    break;
+                }
                 /* qfn-on-ds Q92 lever AGR bit 2: a FRESH prompt's kAdmitWait is the room gate's (admit_one); the room the
                  * pool lacks for it is not asked again for every request behind it, and none of them takes the room it
                  * waits for (first come, first seated, as vLLM's waiting queue) */
                 if ((agr_ & 2) && s.req->state != ReqState::Preempted) {
                     ++agr_n_[1];
                     aw_end = kAwBehind;   /* tp8 loop P68: the ones behind it wait behind a refused request */
+                    p84_beh_room_ = budget;   /* tp8 loop P84 */
+                    p84_head_ = kP84HeadPool;
                     break;
                 }
                 ++at;
@@ -4571,6 +4641,12 @@ const RadBatch* Scheduler::step() {
             if (as < 0) {                          /* head of line: do not admit behind it */
                 adm_note(s, as == RAD_E_FULL ? (aw_nocard ? kAwCard : kAwBudget) : kAwOther);   /* tp8 loop P68 */
                 aw_end = kAwBehind;
+                /* tp8 loop P84: the budget it left the ones behind it, and why it was refused */
+                p84_beh_room_ = budget;
+                p84_head_ = as != RAD_E_FULL ? kP84HeadOther
+                          : aw_nocard || (s.card < 0 && free_cards_.empty()) ? kP84HeadCard
+                          : admit_next_step_ ? kP84HeadRestore
+                          : took_.empty() ? kP84HeadBudget : kP84HeadBudgetAdm;
                 break;
             }
             if (admit_full_ > s.sched_tokens && capped_at < 0) {
@@ -4726,7 +4802,22 @@ const RadBatch* Scheduler::step() {
         if (held_prefill_ > 0) ++m_.steps_held;
     }
     /* tp8 S5: this lane's chunks cut into one piece a lane (lanes.cpp), after the interleave read them whole */
-    if (lanes_) lane_split_own();
+    if (lanes_) {
+        /* tp8 loop P84 (log only): the rows lane_split_own takes out of this lane's own step (lent whole / in pieces), added to the
+         * room the walk's refused head left the requests filed behind it */
+        int64_t own0 = 0;
+        if (!p84_beh_.empty())
+            for (const StepEntry& e : plan_.e) own0 += e.home < 0 ? e.n_tokens : 0;
+        lane_split_own();
+        if (!p84_beh_.empty()) {
+            int64_t own1 = 0;
+            for (const StepEntry& e : plan_.e) own1 += e.home < 0 ? e.n_tokens : 0;
+            const int64_t room = p84_beh_room_ + std::max<int64_t>(0, own0 - own1);
+            for (int32_t slot : p84_beh_)
+                if (slot >= 0 && (size_t)slot < reqs_.size() && reqs_[(size_t)slot]) p84_file(*reqs_[(size_t)slot], kP84BehindLent, room);
+            p84_beh_.clear();
+        }
+    }
     /* tp8 loop P77 (lever RBH): a held restore that runs home in this step (the hold's bound ran out, or no lending walk took it) restores
      * from its pinned slot here; the pin goes at this lane's next plan (lane_plan_begin: this step has committed by then) */
     if (lanes_)

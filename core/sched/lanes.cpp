@@ -1945,6 +1945,7 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
             }
         if (const int un = (int)s.lst.adm_plans - 1 - named; un > 0) p68 += fmt("%sunattributed %d", p68.empty() ? "" : ", ", un);
         p68 = fmt("; tp8 loop P68: its lane's plans that did not admit it: %s", p68.empty() ? "none" : p68.c_str());
+        p68 += p84_part(s);   /* tp8 loop P84: the room those plans had for its rest (log only) */
     }
     const std::string p65 =
         s.arrived_us > 0 && s.lst.adm_home_us > 0

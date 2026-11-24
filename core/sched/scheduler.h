@@ -241,6 +241,16 @@ struct SchedReq {
          * Scheduler::AdmWhy (adm_why_name); adm_tag = the admission walk of that lane that counted it last (one count a plan) */
         int16_t adm_why[10] = {};
         uint32_t adm_tag = 0;
+        /* tp8 loop P84 (log only): the room its lane's plans had for a short whole rest while it waited, so ONE run sizes a bypass
+         * (lever DST on a held plan, a walk past a refused head) -- by kind (Scheduler::kP84Behind: the budget left where the walk
+         * stopped at a refused head; kP84BehindLent: that + the rows the plan then lent from home (M8 / LBG / M5b); kP84Hold: a prefill
+         * hold's plan, its budget at the admission point), the plans by room (Scheduler::p84_bucket: < 16 rows, then powers of two up to
+         * >= 4096) and the first plan whose room reached each bucket (ms after its arrival + 1; 0: none); the 'behind' plans by why the
+         * head was refused (Scheduler::kP84Head*); its uncached rest at its first admission (-1: not admitted yet) */
+        int16_t p84_n[3][10] = {};
+        int32_t p84_first_ms[3][10] = {};
+        int16_t p84_head[6] = {};
+        int32_t p84_rest = -1;
     } lst;
     /* tp8 dev D11 (RADIANCE_PP_BG_HOLD_MS): when this newcomer was first held out of its home's MIXED step for the BG lanes'
      * room (mono us; 0: not held). Cleared when it is lent to a BG lane or runs at home. */
@@ -1684,6 +1694,22 @@ private:
     static const char* adm_why_name(int k);
     uint32_t adm_walk_ = 0;   /* this lane's admission walks (tp8 loop P68), the tag a request carries once a walk counted it */
     void adm_note(SchedReq& s, int why);
+    /* tp8 loop P84 (log only): the room a plan had for a waiting request's short whole rest, filed by adm_note on its 'behind a
+     * refused request' / 'a prefill hold' plans (SchedReq::LaneStats::p84_*); the lanes line compares it with the rest at admission */
+public:
+    enum { kP84Behind = 0, kP84BehindLent = 1, kP84Hold = 2 };
+    enum { kP84HeadCard = 0, kP84HeadBudget, kP84HeadBudgetAdm, kP84HeadRestore, kP84HeadPool, kP84HeadOther, kP84HeadN };
+    static constexpr int kP84Buckets = 10;
+    static int p84_bucket(int64_t room);                 /* 0: < 16 rows; b in 1..9: >= 16 << (b - 1) (9: >= 4096) */
+    static int64_t p84_lower(int b) { return b <= 0 ? 0 : (int64_t)16 << (b - 1); }
+    /* the lanes line's P84 part for s (empty when it waited through no such plan and has no rest yet) */
+    static std::string p84_part(const SchedReq& s);
+private:
+    void p84_file(SchedReq& s, int kind, int64_t room);
+    int64_t p84_room_ = 0;            /* the room adm_note files a 'behind' / 'hold' plan under (the walk's budget) */
+    int64_t p84_beh_room_ = 0;        /* the budget left where this plan's walk stopped at a refused head */
+    int     p84_head_ = kP84HeadOther;   /* why that head was refused */
+    std::vector<int32_t> p84_beh_;    /* the slots this plan filed behind it: kP84BehindLent once lane_split_own has run */
     /* The queue positions one step's admission took, kept to reuse the allocation. */
     std::vector<size_t> took_;
     /* A step's prefill entries while step() moves its decode entries first; reserved at init,
