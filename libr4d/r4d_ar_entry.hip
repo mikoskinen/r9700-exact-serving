@@ -727,6 +727,23 @@ void r4d_ar_gather_oneshot_4rank_fp8(long peer_scratch0, long peer_scratch1, lon
                                      long nthreads, long drain, long acq, long pub, long gate,
                                      long gate_ctr);
 extern "C" void r4d_arf_os_set(int rows) { g_arf_os.store(rows >= 0 && rows <= 64 ? rows : 0, std::memory_order_relaxed); }
+/* Lever ARO's split bound (DRAFTER round 186; COORD 17:43 (2)): the MoE gather all-reduces' own one-shot bound G (rows), 0 = the
+ * plain bound above for them too (today). STEP 0 lq311-arfp8's board: the plain one-shot loses from T 10, the gather one-shot wins
+ * to M 16 -> drafter_bf + 1000 x 8 + 100000 x 16. In process: libr4d fn4 drafter_bf + 100000 x G (0 .. 64); R4D_ARF_OSG at load. */
+static std::atomic<int> g_arf_osg{-1};
+extern "C" int r4d_arf_osg_get() {
+    int v = g_arf_osg.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("R4D_ARF_OSG");
+        v = e && *e ? std::atoi(e) : 0;
+        if (v < 0 || v > 64) v = 0;
+        int want = -1;
+        g_arf_osg.compare_exchange_strong(want, v, std::memory_order_relaxed);
+        v = g_arf_osg.load(std::memory_order_relaxed);
+    }
+    return v;
+}
+extern "C" void r4d_arf_osg_set(int rows) { g_arf_osg.store(rows >= 0 && rows <= 64 ? rows : 0, std::memory_order_relaxed); }
 extern "C" long rad_arf_os_calls() { return g_arf_os_calls.load(std::memory_order_relaxed); }
 /* the fp8 wire's launch, one-shot under the bound, else the two-shot (both counted by rad_arf_calls) */
 static void arf_launch(const RadArgs* a, const ArInst* in, long inp, long out, long numel, long stream, long drain,
@@ -2202,8 +2219,9 @@ extern "C" int r4d_rad_moe_gather_ar_4rank(const RadArgs* a, RadStream s) {
         int fnb = (int)r4d_geti_or(a, "wire_nb", 16);
         if (fnb > in->max_blocks) fnb = in->max_blocks;
         g_arf_calls.fetch_add(1, std::memory_order_relaxed);
-        /* lever ARO (round 174): the one-shot gather under the bound, the two-shot gather's bytes */
-        const int os = r4d_arf_os_get();
+        /* lever ARO (round 174): the one-shot gather under the bound, the two-shot gather's bytes; round 186: its own bound G if set */
+        const int osg = r4d_arf_osg_get();
+        const int os = osg > 0 ? osg : r4d_arf_os_get();
         if (os > 0 && (long)M * n <= (long)os * 5120 && r4d_ar_gather_oneshot_fp8_ok((long)M, (long)n, (long)top_k, in->slot16)) {
             g_arf_os_calls.fetch_add(1, std::memory_order_relaxed);
             R4D_TRY("moe_gather_ar_4rank (one-shot, fp8 wire)",
