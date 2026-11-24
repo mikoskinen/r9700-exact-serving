@@ -16354,6 +16354,96 @@ TEST(d111_lso_without_the_load_rule_segments_pieces_beside_busy_decode_lanes_and
     CHECK(seg_parts[2] > seg_steps[2]);
 }
 
+/* tp8 loop D113 (lever DHA, fn4 pp_lead_seg + 2097152; DECODE round 100): a BG step of >= RADIANCE_PP_SEG_ROWS rows planned while a decode
+ * lane's tail is ready HOLDS its head until no such tail is left (at most RADIANCE_PP_DHA_BOUND_MS), every prompt-carrying step planned
+ * behind it held behind it in plan order, decode-only heads going at once. d111's bed (W(2,4) six-layer llama, the KV copy + its check every
+ * trunk step, 4 lanes BG 2, segments paced 15 ms, one ring, today's AgentX set) with DHA beside whole leader parts (2097152 = form 0) and
+ * beside LSO's card form (1572866 + 2097152), and with a 1-ms bound (every hold ends at the bound: the held heads go in plan order whatever
+ * the decode lanes do). Claims: every request = one process's tokens, KV-copy 0 differ, no E line, both nodes exit 0; DHA's start line ON
+ * and its run line: heads held > 0, every held head issued. */
+TEST(d113_dha_holds_bg_heads_behind_ready_decode_tails_and_keeps_one_process_tokens) {
+    REQUIRE(world6().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "256", "--max-model-len", "4096" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        one.model = world6().llama_rad;
+        REQUIRE(one.start("", ext));
+        ref = d95_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    const std::vector<std::string> agx = { "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_SNAP_HEAD=1", "RADIANCE_PP_WAIT_STEAL=770",
+                                           "RADIANCE_SCHED_ADMIT_GATE=29", "RADIANCE_PC_WALK_SKIP=1", "RADIANCE_PC_KEEP=17", "RADIANCE_PC_MISS=1",
+                                           "RADIANCE_PREFIX_EXACT=5", "RADIANCE_SCHED_BI_SRPT=20000", "RADIANCE_SCHED_SRB_SEAT=1",
+                                           "RADIANCE_STEP_NULL_BT=1", "RADIANCE_PP_BG_ROWS=2", "RADIANCE_PP_LANE_ROWS=2",
+                                           "RADIANCE_PREFIX_UNREST=3", "RADIANCE_TAPE_CAP=256" };
+    struct Arm { const char* name; int form; int bound_ms; };
+    long long held_all = 0;
+    for (const Arm a : { Arm{ "dha", 2097152, 0 }, Arm{ "lso+dha", 1572866 + 2097152, 0 }, Arm{ "dha-1ms", 2097152, 1 } }) {
+        std::vector<std::string> env = kSplitEnv;
+        for (const char* v : { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0",
+                               "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_TEST_WAIT_MS=15",
+                               "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1", "RADIANCE_PP_LONG_BG=130", "RADIANCE_PP_LEAD_SEG=1",
+                               "RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=15" })
+            env.push_back(v);
+        env.push_back("RADIANCE_PP_LEAD_SEG_FORM=" + std::to_string(a.form));
+        if (a.bound_ms > 0) env.push_back("RADIANCE_PP_DHA_BOUND_MS=" + std::to_string(a.bound_ms));
+        env = cat(env, agx);
+        Serving pp;
+        pp.model = world6().llama_rad;
+        REQUIRE(pp.start("2,4", cat(ext, { "--pp-lanes", "4" }), env));
+        const std::vector<std::vector<int32_t>> got = d95_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        CHECK_EQ(pp.lead.finish(60), 0);
+        CHECK_EQ(pp.fol.finish(30), 0);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long checks = -1, kdiff = -1, held = -1, issued = -1, bound = -1, ahead = -1, n = -1;
+        if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+            if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+        std::string line;
+        const std::string key = "lever DHA (pp_lead_seg + 2097152, tp8 loop D113) over the run: ";
+        if (const size_t at = llog.rfind(key); at != std::string::npos) {
+            line = llog.substr(at, llog.find('\n', at) - at);
+            (void)std::sscanf(llog.c_str() + at + key.size(), "%lld steps' heads held behind a ready decode tail (BG steps and the "
+                              "prompt-carrying steps planned behind them), %lld issued, %lld at the", &held, &issued, &bound);
+            if (const size_t q = line.rfind(" decode-only heads went ahead"); q != std::string::npos)
+                if (const size_t b = line.rfind("; ", q); b != std::string::npos) ahead = std::atoll(line.c_str() + b + 2);
+        }
+        const std::string lkey = "two-node pipeline: lever LSO (pp_lead_seg + 524288, tp8 loop D95)";
+        if (const size_t at = llog.rfind(lkey); at != std::string::npos)
+            if (const size_t b = llog.find(": ", at + lkey.size()); b != std::string::npos)
+                (void)std::sscanf(llog.c_str() + b, ": %lld steps carrying a piece", &n);
+        const size_t elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
+        const bool start_on = llog.find("pp_lead_seg + 2097152 = lever DHA (tp8 loop D113): ON at start") != std::string::npos;
+        fprintf(stderr, "    D113 %-7s (pp_lead_seg %d%s): %d of %zu requests differ; KV-copy checks %lld, %lld differ; E %zu; LSO piece steps in "
+                        "segments %lld; DHA: held %lld, issued %lld, at the bound %lld, decode heads ahead %lld\n      %s\n",
+                a.name, a.form, a.bound_ms ? ", bound 1 ms" : "", differ, ref.size(), checks, kdiff, elines, n, held, issued, bound, ahead,
+                line.substr(0, 400).c_str());
+        if (differ || kdiff || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK(checks > 0);
+        CHECK_EQ(kdiff, 0LL);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(start_on);
+        CHECK(!line.empty());
+        CHECK(held >= 0);
+        CHECK_EQ(issued, held);   /* every held head went out */
+        if (a.bound_ms) CHECK(bound <= held);
+        if (a.form & 524288) CHECK(n > 0);
+        held_all += std::max(0LL, held);
+    }
+    fprintf(stderr, "    D113: heads held over the arms %lld\n", held_all);
+    CHECK(held_all > 0);
+}
+
 /* tp8 loop D106 (lever NBT, RADIANCE_STEP_NULL_BT=1 on BOTH nodes; DECODE round 96): KV handle 0 -- the Builder's sentinel, no layer --
  * carved one block-table entry a row in every lane's step slab instead of --max-model-len + 1 (START 1: 4.0 MiB of each row's 16.0 MiB,
  * 512 MiB a card over 4 lanes; sched_test d106 has the carve and the batch-level equality). Through the server: the one-process reference
