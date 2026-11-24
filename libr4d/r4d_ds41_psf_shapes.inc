@@ -7,6 +7,9 @@ extern "C" int r4d_shape_ds41_q_window(const RadParam* p, int n_p, int operand, 
     const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"), N2 = pi(p, n_p, "N2"), K = pi(p, n_p, "K"), Nb = pi(p, n_p, "Nb");
     const int64_t nh = pi(p, n_p, "n_head"), hd = pi(p, n_p, "head_dim"), rot = pi(p, n_p, "rot"), off = pi(p, n_p, "off", -1);
     const bool rope = rot > 0;   /* the rope's parameters given: cos_sin and positions are operands */
+    const int64_t bs = pi(p, n_p, "block_size"), krot = pi(p, n_p, "kv_rot"), koff = pi(p, n_p, "kv_off", -1);
+    const int64_t nb = bs > 0 ? (M + bs - 1) / bs + 2 : 0;
+    if (bs > 0 && (krot < 2 || (krot & 1) || koff < 0 || koff + krot > N2)) return RAD_E_UNSUPPORTED;
     if (!ty || std::strcmp(ty, "q8_0_il16b") || M <= 0 || N <= 0 || N2 <= 0 || K <= 0 || Nb <= 0 || K % 32 || N % 32 ||
         (rope && (nh * hd != Nb || rot < 2 || (rot & 1) || off < 0 || off + rot > hd)))
         return RAD_E_UNSUPPORTED;
@@ -23,6 +26,13 @@ extern "C" int r4d_shape_ds41_q_window(const RadParam* p, int n_p, int operand, 
         opd(D, M, N2),                      /* y2 */
         opd(D, M, N),                       /* h */
         opd(D, M, Nb),                      /* q */
+        /* lever PSF W1k (round 170): the window key's fold, where block_size is given */
+        bs > 0 ? opd((uint32_t)RAD_F32, N2) : opd_none(),                      /* kv_w */
+        bs > 0 ? opd(D, M, N2) : opd_none(),                                    /* kv_y */
+        bs > 0 ? opd_idx(M, 0, nb * bs, -1, RAD_OPD_F_IDX_UNIQUE) : opd_none(), /* slot_mapping */
+        bs > 0 ? opd(dt_act(p, n_p, "kv_dtype"), nb, 1, bs, N2) : opd_none(),  /* kv_cache */
+        bs > 0 ? opd((uint32_t)RAD_F32, M, krot) : opd_none(),                  /* kv_cos_sin */
+        bs > 0 ? opd_idx(M, 0, M) : opd_none(),                                 /* kv_positions */
     };
     R4D_PICK(l);
 }

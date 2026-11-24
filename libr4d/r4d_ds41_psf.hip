@@ -49,10 +49,11 @@ int r4d_rad_gemm_nt_ggml_pair(const RadArgs*, RadStream);
 int r4d_rad_gemm_nt_ggml_tiled(const RadArgs*, RadStream);
 int r4d_rad_rmsnorm(const RadArgs*, RadStream);
 int r4d_rad_ds41_rope_rows(const RadArgs*, RadStream);
+int r4d_rad_rmsnorm_rope_roundtrip_kv_store(const RadArgs*, RadStream);
 }
 
 namespace {
-std::atomic<long long> g_psf_win{ 0 }, g_psf_chain{ 0 }, g_psf_logged{ 0 };
+std::atomic<long long> g_psf_win{ 0 }, g_psf_chain{ 0 }, g_psf_logged{ 0 }, g_psf_kvwin{ 0 }, g_psf_kvsep{ 0 };
 __device__ unsigned long long g_psf_err;
 
 /* A GEMM phase's arguments: GgWkArgs's fields at PRO 0 (the fold's fields are zero there; the window rebuilds the struct) */
@@ -78,7 +79,12 @@ struct PhG2 { static __device__ __forceinline__ void run(const GgWkArgs& A, PsfV
 
 struct PsfNormL { const uint16_t* x; const float* g; uint16_t* y; float eps, wadd, mult; uint32_t n, x_ld, y_ld, M; };
 struct PsfRopeL { uint16_t* x; const float* cs; const int32_t* pos; long xp, cp, cst, ps, M, tab_rows; int hd, half, off, pairs, gptj; float sign; unsigned gx, gy; };
-struct PsfQArgs { PsfGL a, c; PsfNormL nb; PsfRopeL rp; unsigned* bar; int G; };
+/* lever PSF W1k (round 170): the window key's fold (rmsnorm_rope_roundtrip_kv_store over the pair's N2 columns, one head, bf16 cache) */
+struct PsfKvL { const uint16_t* x; const float* w; uint16_t* y; const float* cs; const int32_t* pos; const int32_t* slot; uint16_t* kv;
+                uint32_t x_ld, y_ld, n, bs, n_blocks; float eps; int cp, cst, tab, half, off; };
+/* the q rope (ROPE) and the kv fold (KVV) share the slot: one or the other in a window */
+union PsfQX { PsfRopeL rp; PsfKvL kv; };
+struct PsfQArgs { PsfGL a, c; PsfNormL nb; PsfQX u; unsigned* bar; int G; };
 static_assert(sizeof(PsfQArgs) <= 480, "ds41_q_window: the kernel arguments must fit the AQL slot with the hidden arguments");
 
 /* the grid barrier (agent scope), bounded: a wait past 2^24 polls records an error and goes on (never a hang) */
@@ -97,9 +103,13 @@ __device__ __forceinline__ void psf_gsync(unsigned* bar, unsigned target) {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
 }
 
-/* ROPE false: the window ends with q_b (the stage's rope runs elsewhere: lever DQR folds it into the attention) */
-template <class PA, class PC, bool ROPE>
+/* ROPE false: the window ends with q_b (the stage's rope runs elsewhere: lever DQR folds it into the attention).
+ * KVV > 0 (lever PSF W1k, round 170; not with ROPE): phase 2 also runs the window key's fold over the pair's kv_ rows -- the library's
+ * norm_rope_rt_kernel body for a row it launches at KVV threads (r4d_act_threads), run by 256 (psf_norm_rope_rt_body: its sum formed
+ * at KVV virtual threads), a row a block after the q norm's rows */
+template <class PA, class PC, bool ROPE, uint32_t KVV = 0>
 __global__ __launch_bounds__(256) void psf_qwin_kernel(PsfQArgs p) { R4D_IKA_ENTRY();
+    static_assert(!(ROPE && KVV), "the q rope and the kv fold share the argument slot");
     extern __shared__ __attribute__((aligned(16))) uint8_t psf_smem[];
     const int G = p.G;
     {   /* phase 1: q_a + kv (the pair's library grid) */
@@ -108,10 +118,24 @@ __global__ __launch_bounds__(256) void psf_qwin_kernel(PsfQArgs p) { R4D_IKA_ENT
         for (int v = (int)blockIdx.x; v < na; v += G) { PA::run(A, PsfVb{ v % p.a.gx, v / p.a.gx }, psf_smem); __syncthreads(); }
     }
     psf_gsync(p.bar, (unsigned)G);
-    /* phase 2: rmsnorm of q_a's columns, a row a block (rmsnorm_kernel's row body at 256 threads: its bytes at every width) */
-    for (uint32_t r = blockIdx.x; r < p.nb.M; r += (uint32_t)G) {
-        psfn::psf_rmsnorm_body<true, 256u, uint16_t>(r, p.nb.x, p.nb.g, p.nb.y, p.nb.n, p.nb.eps, p.nb.wadd, p.nb.mult, p.nb.x_ld,
-                                                      p.nb.y_ld, p.nb.M);
+    /* phase 2: rmsnorm of q_a's columns, a row a block (rmsnorm_kernel's row body at 256 threads: its bytes at every width); KVV: then
+     * the kv fold's rows */
+    const uint32_t n2 = KVV ? 2u * p.nb.M : p.nb.M;
+    for (uint32_t r = blockIdx.x; r < n2; r += (uint32_t)G) {
+        if (r < p.nb.M) {
+            psfn::psf_rmsnorm_body<true, 256u, uint16_t>(r, p.nb.x, p.nb.g, p.nb.y, p.nb.n, p.nb.eps, p.nb.wadd, p.nb.mult, p.nb.x_ld,
+                                                          p.nb.y_ld, p.nb.M);
+        } else if constexpr (KVV > 0) {
+            const PsfKvL& k = p.u.kv;
+            r4d_ds41q::FzRope fr;
+            fr.cs = k.cs; fr.cp = k.cp; fr.cst = k.cst; fr.pos = k.pos; fr.ps = 1; fr.tab_rows = k.tab;
+            fr.hd = (int)k.n; fr.half = k.half; fr.off = k.off; fr.pairs = k.half; fr.gptj = 1; fr.sign = 1.0f;
+            psfe::FzKv kv;
+            kv.slot = k.slot; kv.kv = k.kv; kv.bs = k.bs; kv.n_blocks = k.n_blocks; kv.slotb = 0;
+            psfe::psf_norm_rope_rt_body<true, 256u, KVV, true, false>(r - p.nb.M, (uint16_t*)psf_smem, k.x, k.x_ld, (const void*)k.w, k.y,
+                                                                    k.y_ld, k.n, k.eps, 0.0f, 1.0f, p.nb.M, fr, 32, r4d_ds41q::kFp8,
+                                                                    r4d_ds41q::kUe8m0, kv);
+        }
         __syncthreads();
     }
     psf_gsync(p.bar, 2u * (unsigned)G);
@@ -123,7 +147,7 @@ __global__ __launch_bounds__(256) void psf_qwin_kernel(PsfQArgs p) { R4D_IKA_ENT
     if constexpr (ROPE) {
     psf_gsync(p.bar, 3u * (unsigned)G);
     {   /* phase 4: the rope over q_b's output, in place (rope_rows_kernel's body: rows looped over the grid's y) */
-        const PsfRopeL& r = p.rp;
+        const PsfRopeL& r = p.u.rp;
         const int nr = (int)(r.gx * r.gy);
         for (int v = (int)blockIdx.x; v < nr; v += G)
             psfn::psf_rope_rows_body(PsfVb{ v % (int)r.gx, v / (int)r.gx }, r.gy, r.x, r.xp, r.cs, r.cp, r.cst, r.pos, r.ps, r.M,
@@ -263,9 +287,10 @@ int psf_cap(K k, unsigned lds) {
     return std::min(per * mp, 64);
 }
 
-template <class PA, class PC, bool ROPE>
+template <class PA, class PC, bool ROPE, uint32_t KVV = 0>
 int psf_go(RadStream s, PsfQArgs& q, unsigned lds) {
-    auto k = psf_qwin_kernel<PA, PC, ROPE>;
+    auto k = psf_qwin_kernel<PA, PC, ROPE, KVV>;
+    if (KVV) lds = std::max(lds, q.u.kv.n * 2u);   /* the fold's row in LDS (norm_rope_rt_kernel's dynamic n bf16) */
     static std::mutex mu;
     static std::map<std::pair<int, unsigned>, int> caps;
     int dev = 0;
@@ -277,7 +302,7 @@ int psf_go(RadStream s, PsfQArgs& q, unsigned lds) {
         if (it == caps.end()) it = caps.emplace(std::make_pair(dev, lds), psf_cap(k, lds)).first;
         cap = it->second;
     }
-    const int need = std::max(std::max(q.a.gx * q.a.gy, q.c.gx * q.c.gy), std::max((int)q.nb.M, ROPE ? (int)(q.rp.gx * q.rp.gy) : 0));
+    const int need = std::max(std::max(q.a.gx * q.a.gy, q.c.gx * q.c.gy), std::max((int)q.nb.M * (KVV ? 2 : 1), ROPE ? (int)(q.u.rp.gx * q.u.rp.gy) : 0));
     q.G = std::min(need, cap);
     if (q.G < 1) return R4D_WK_DECLINE;
     return R4D_EMIT(s, k, dim3((unsigned)q.G), dim3(256), lds, q);
@@ -299,6 +324,17 @@ int psf_dispatch_r(RadStream s, const PsfPlan& pa, const PsfPlan& pc, PsfQArgs& 
         if (pa.nmt == 3 && pa.kp == 4 && pc.kp == 1) return psf_go<PhG2<4, 3, 1>, PhG2<1, 3, 1>, R>(s, q, lds);
         if (pa.nmt == 2 && pa.kp == 1 && pc.kp == 1) return psf_go<PhG2<1, 2, 1>, PhG2<1, 2, 1>, R>(s, q, lds);
         if (pa.nmt == 3 && pa.kp == 1 && pc.kp == 1) return psf_go<PhG2<1, 3, 1>, PhG2<1, 3, 1>, R>(s, q, lds);
+    }
+    return R4D_WK_DECLINE;
+}
+/* lever PSF W1k: the kv fold's instances = the served q plans (r166a) at the fold's library width there (r4d_act_threads(M, 512):
+ * 1024 at <= 32 rows, 512 at 33..72) */
+int psf_dispatch_kv(RadStream s, const PsfPlan& pa, const PsfPlan& pc, PsfQArgs& q, int vthr) {
+    const unsigned lds = std::max(pa.lds, pc.lds);
+    if (!pa.g2 && !pc.g2 && pa.kp == 4 && pc.kp == 1 && vthr == 1024) return psf_go<PhG1<4>, PhG1<1>, false, 1024>(s, q, lds);
+    if (pa.g2 && pc.g2 && pa.nmt == pc.nmt && pa.nt == 1 && pc.nt == 1 && pa.kp == 4 && pc.kp == 1) {
+        if (pa.nmt == 2 && vthr == 1024) return psf_go<PhG2<4, 2, 1>, PhG2<1, 2, 1>, false, 1024>(s, q, lds);
+        if (pa.nmt == 3 && vthr == 512) return psf_go<PhG2<4, 3, 1>, PhG2<1, 3, 1>, false, 512>(s, q, lds);
     }
     return R4D_WK_DECLINE;
 }
@@ -344,12 +380,28 @@ int psf_chain(const RadArgs* a, RadStream s, long long M) {
     RadArgs b3 = sub(t3, 3, p3, 8);
     return r4d_rad_ds41_rope_rows(&b3, s);
 }
+/* lever PSF W1k: the window key's fold as the library's own launch (operands [8] y2 = kv_, [11] kv gain, [12] kvn, [15] / [16] its rope
+ * table / positions, [13] slot mapping, [14] the cache; params kv_eps, kv_rot, kv_off, block_size, kv_dtype) */
+int psf_kv_chain(const RadArgs* a, RadStream s, long long M) {
+    const long long N2 = r4d_geti_or(a, "N2", 0);
+    RadArgs b = *a;
+    const RadTensor t[] = { a->t[8], a->t[11], a->t[12], a->t[15], a->t[16], a->t[13], a->t[14] };
+    const RadParam p[] = { pint("M", M), pint("n", N2), pf64("eps", r4d_getf(a, "kv_eps", 1e-6)), pint("n_head", 1), pint("head_dim", N2),
+                           pint("rot", r4d_geti_or(a, "kv_rot", 0)), pint("off", r4d_geti_or(a, "kv_off", -1)), pstr("mode", "gptj"),
+                           pint("inverse", 0), pint("block", 32), pstr("format", "fp8_e4m3"), pstr("scale", "ue8m0"),
+                           pstr("dtype", r4d_gets(a, "dtype")), pint("block_size", r4d_geti_or(a, "block_size", 0)),
+                           pstr("kv_dtype", r4d_gets(a, "kv_dtype")) };
+    b.t = t; b.n_t = 7; b.p = p; b.n_p = 15; b.scratch = nullptr; b.scratch_bytes = 0; b.instance = nullptr;
+    return r4d_rad_rmsnorm_rope_roundtrip_kv_store(&b, s);
+}
 long long psf_ld(const RadTensor* t, long long M, long long n) { return M > 1 ? (long long)t->stride[0] : n; }
 bool psf_al16(const void* p, long long ld) { return ((uintptr_t)p & 15u) == 0 && (ld & 7) == 0; }
 }  // namespace
 
 extern "C" long long r4d_ds41_psf_windows(void) { return g_psf_win.load(std::memory_order_relaxed); }
 extern "C" long long r4d_ds41_psf_chains(void) { return g_psf_chain.load(std::memory_order_relaxed); }
+extern "C" long long r4d_ds41_psf_kv_windows(void) { return g_psf_kvwin.load(std::memory_order_relaxed); }
+extern "C" long long r4d_ds41_psf_kv_separate(void) { return g_psf_kvsep.load(std::memory_order_relaxed); }
 extern "C" long long r4d_ds41_psf_errors(void) {
     unsigned long long v = 0;
     (void)hipMemcpyFromSymbol(&v, HIP_SYMBOL(g_psf_err), sizeof v);
@@ -369,11 +421,19 @@ extern "C" int r4d_rad_ds41_q_window_init(const RadParam*, int, int, int, void**
 extern "C" void r4d_rad_ds41_q_window_fini(void* inst) { delete (PsfInst*)inst; }
 
 /* Operands: [0] x  [1] w (q_a)  [2] w2 (kv)  [3] g (q_a's norm gain, f32)  [4] wb (q_b)  [5] cs  [6] pos (both optional)
- *           [7] y (q_a's output)  [8] y2 (kv's)  [9] h (the norm's)  [10] q (q_b's, roped in place) */
+ *           [7] y (q_a's output)  [8] y2 (kv's)  [9] h (the norm's)  [10] q (q_b's, roped in place)
+ *           lever PSF W1k (round 170), all optional, together: [11] kv_w (the window key's norm gain)  [12] kv_y (the fold's output)
+ *           [13] slot_mapping  [14] kv_cache [n_blocks, 1, block_size, N2]  [15] kv_cos_sin  [16] kv_positions -- the fold
+ *           rmsnorm_rope_roundtrip_kv_store (y2 -> kv_y + the cache rows; kv_eps, kv_rot, kv_off, block_size, kv_dtype) after the chain */
 extern "C" int r4d_rad_ds41_q_window(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < 11) return R4D_NO(RAD_E_INVAL);
     for (int i = 0; i < 11; ++i)
         if (!a->t[i].data && i != 5 && i != 6) return R4D_NO(RAD_E_INVAL);
+    /* lever PSF W1k: the window key's fold where its operands are given (all six or none) */
+    const bool kvf = a->n_t >= 17 && a->t[11].data != nullptr;
+    if (kvf)
+        for (int i = 12; i < 17; ++i)
+            if (!a->t[i].data) return R4D_NO(RAD_E_INVAL);
     /* cos_sin + positions present: the q rope is the fourth phase; both absent: the window ends with q_b */
     const bool rope = a->t[5].data != nullptr;
     if (rope != (a->t[6].data != nullptr)) return R4D_NO(RAD_E_INVAL);
@@ -407,6 +467,24 @@ extern "C" int r4d_rad_ds41_q_window(const RadArgs* a, RadStream s) {
         const PsfG gc{ { h.data, h.data }, { h_ld, h_ld }, { wb.data, wb.data }, wbl, { q.data, q.data }, { q_ld, q_ld }, { Nb, Nb }, 1, M, N };
         win = psf_plan(ga, &pa) == 0 && psf_plan(gc, &pc) == 0;
     }
+    /* the fold in the window: bf16 cache, f32 gain, one head of N2 (rot / off even), contiguous slots / positions, no q rope (the
+     * two share the argument slot), a width the fold's instances have (r4d_act_threads(M, N2) 1024 / 512) */
+    int kvthr = 0;
+    if (win && kvf && !rope) {
+        const RadTensor &kw = a->t[11], &ky = a->t[12], &sl = a->t[13], &kc = a->t[14], &kcs = a->t[15], &kpos = a->t[16];
+        const long long krot = r4d_geti_or(a, "kv_rot", 0), koff = r4d_geti_or(a, "kv_off", -1), kbs = r4d_geti_or(a, "block_size", 0);
+        const char* kd = r4d_gets(a, "kv_dtype");
+        const long long ky_ld = psf_ld(&ky, M, N2);
+        const bool ok = kd && !std::strcmp(kd, "bf16") && kw.dtype == RAD_F32 && rad_tensor_numel(&kw) >= N2 && ky.dtype == RAD_BF16 &&
+                        ky.rank == 2 && ky.shape[0] == M && ky.shape[1] == N2 && (M == 1 || ky.stride[1] == 1) && sl.dtype == RAD_I32 &&
+                        rad_tensor_numel(&sl) == M && (sl.rank != 1 || M == 1 || sl.stride[0] == 1) && kc.dtype == RAD_BF16 && kc.rank == 4 &&
+                        kc.shape[1] == 1 && kc.shape[2] == kbs && kc.shape[3] == N2 && kc.shape[0] >= 1 && kbs >= 1 &&
+                        kcs.dtype == RAD_F32 && kcs.rank == 2 && kcs.shape[1] == krot && kpos.dtype == RAD_I32 && kpos.rank == 1 &&
+                        kpos.shape[0] == M && (M == 1 || kpos.stride[0] == 1) && krot >= 2 && !(krot & 1) && koff >= 0 && !(koff & 1) &&
+                        koff + krot <= N2 && N2 % 32 == 0 && N2 <= 2048 && y2_ld <= 0x7fffffff && ky_ld <= 0x7fffffff &&
+                        kc.shape[0] <= 0xffffffffLL && kcs.shape[0] <= 0x7fffffff && kcs.stride[0] <= 0x7fffffff;
+        if (ok) kvthr = r4d_act_threads((int)M, (int)N2);
+    }
     if (win) {
         PsfQArgs qa{};
         qa.a = pa.L; qa.c = pc.L;
@@ -421,15 +499,36 @@ extern "C" int r4d_rad_ds41_q_window(const RadArgs* a, RadStream s) {
         r.gx = (unsigned)((r.pairs + 255) / 256);
         r.gy = r4d_cliff_rows((uint32_t)std::min<long long>(M, 65535), r.gx, 8);
         }
-        qa.rp = r;
+        if (kvthr) {
+            const RadTensor &kw = a->t[11], &ky = a->t[12], &sl = a->t[13], &kc = a->t[14], &kcs = a->t[15], &kpos = a->t[16];
+            PsfKvL& k = qa.u.kv;
+            k.x = (const uint16_t*)y2.data; k.w = (const float*)kw.data; k.y = (uint16_t*)ky.data; k.cs = (const float*)kcs.data;
+            k.pos = (const int32_t*)kpos.data; k.slot = (const int32_t*)sl.data; k.kv = (uint16_t*)kc.data; k.x_ld = (uint32_t)y2_ld;
+            k.y_ld = (uint32_t)(M > 1 ? ky.stride[0] : N2); k.n = (uint32_t)N2; k.bs = (uint32_t)r4d_geti_or(a, "block_size", 0);
+            k.n_blocks = (uint32_t)kc.shape[0]; k.eps = (float)r4d_getf(a, "kv_eps", 1e-6); k.cp = (int)kcs.stride[0];
+            k.cst = (int)kcs.stride[1]; k.tab = (int)kcs.shape[0]; k.half = (int)(r4d_geti_or(a, "kv_rot", 0) / 2);
+            k.off = (int)r4d_geti_or(a, "kv_off", -1);
+        } else {
+            qa.u.rp = r;
+        }
         int dev = 0;
         (void)hipGetDevice(&dev);
         const PsfInst* in = (const PsfInst*)a->instance;
         qa.bar = in && in->dev == dev ? in->bar : psf_words(dev, true);
         if (qa.bar) {
-            const int rc = psf_dispatch(s, pa, pc, qa, rope);
+            int rc = kvthr ? psf_dispatch_kv(s, pa, pc, qa, kvthr) : R4D_WK_DECLINE;
+            const bool kvin = rc != R4D_WK_DECLINE;
+            if (!kvin) {
+                if (kvthr) qa.u.rp = r;   /* the fold is not this instance's: the window alone, the fold's own launch after it */
+                rc = psf_dispatch(s, pa, pc, qa, rope);
+            }
             if (rc != R4D_WK_DECLINE) {
                 if (rc == RAD_OK) g_psf_win.fetch_add(1, std::memory_order_relaxed);
+                if (rc == RAD_OK && kvin) g_psf_kvwin.fetch_add(1, std::memory_order_relaxed);
+                if (rc == RAD_OK && kvf && !kvin) {
+                    g_psf_kvsep.fetch_add(1, std::memory_order_relaxed);
+                    rc = psf_kv_chain(a, s, M);
+                }
                 return rc;
             }
         }
@@ -440,7 +539,10 @@ extern "C" int r4d_rad_ds41_q_window(const RadArgs* a, RadStream s) {
                              "plans: pair %s KP %d NM %d / q_b %s KP %d NM %d; codes %d / %d)\n", M, pa.g2 ? "G2" : "G1", pa.kp, pa.nmt,
                      pc.g2 ? "G2" : "G1", pc.kp, pc.nmt, r4d_gg_wk_take_code(GG_Q8_0, N + N2, K, M, 1),
                      r4d_gg_wk_take_code(GG_Q8_0, Nb, N, M, 1));
-    return psf_chain(a, s, M);
+    const int rc = psf_chain(a, s, M);
+    if (rc != RAD_OK || !kvf) return rc;
+    g_psf_kvsep.fetch_add(1, std::memory_order_relaxed);
+    return psf_kv_chain(a, s, M);
 }
 
 /* ======================================================================================================================== lever PSF W1o
