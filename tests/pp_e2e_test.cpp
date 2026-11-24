@@ -14996,7 +14996,8 @@ TEST(p85_hkt_a_prefix_pushed_to_the_host_tier_comes_back_on_both_nodes_with_one_
  * segments paced 15 ms; the pool bisected (RADIANCE_HOST_VRAM_MIB) to the smallest >= 1,800 tokens of this form. Claims: every request
  * = one process's tokens (default pool, no tier), both nodes exit 0 with no E line, the follower ran every tier frame the leader
  * sent (stop lines equal, write-backs and restores > 0), F hit its prefix, the KV copy 0 differ. */
-TEST(d97_hkt_beneath_the_agentx_lanes_set_serves_one_process_tokens) {
+/* the bed, with the start's RADIANCE_PC_WALK_SKIP = walk_skip (1 = D97 as built; 2 = tp8 loop P96's lever FWT under the tier) */
+static void d97_bed(int walk_skip) {
     REQUIRE(world6().ok);
     const std::vector<std::string> tier_args = p85_tier_args();
     REQUIRE(!tier_args.empty());
@@ -15005,7 +15006,7 @@ TEST(d97_hkt_beneath_the_agentx_lanes_set_serves_one_process_tokens) {
         "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1",
         "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_TEST_WAIT_MS=15", "RADIANCE_PP_LEAD_SEG=1", "RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=15",
         "RADIANCE_PP_LEAD_SEG_FORM=1572866", "RADIANCE_PP_LEAD_SEG_RINGS=2", "RADIANCE_PP_LONG_BG=130", "RADIANCE_PP_BG_RESTORE=1",
-        "RADIANCE_PP_SNAP_HEAD=1", "RADIANCE_PP_WAIT_STEAL=770", "RADIANCE_SCHED_ADMIT_GATE=13", "RADIANCE_PC_WALK_SKIP=1",
+        "RADIANCE_PP_SNAP_HEAD=1", "RADIANCE_PP_WAIT_STEAL=770", "RADIANCE_SCHED_ADMIT_GATE=13", "RADIANCE_PC_WALK_SKIP=" + std::to_string(walk_skip),
         "RADIANCE_PC_KEEP=17", "RADIANCE_PC_MISS=1" });
     const std::vector<std::string> ex = cat({ "--max-num-seqs", "8", "--pp-lanes", "4", "--max-num-batched-tokens", "128" }, tier_args);
     constexpr long long kLo = 1800, kHi = 4000;
@@ -15116,11 +15117,11 @@ TEST(d97_hkt_beneath_the_agentx_lanes_set_serves_one_process_tokens) {
                                                     "position order (%lld of them their head), %lld heads first issued another step's "
                                                     "remaining head segments of one of their requests (%lld segments)", &lso, &nh, &fl, &fsegs);
     }
-    fprintf(stderr, "    D97 W(2,4) 4 lanes BG 2 + the AgentX lanes set + HKT, pool %lld tokens, S %zu + %zu fillers of %zu + a decoder: %d of %zu "
+    fprintf(stderr, "    D97 (walk skip %d) W(2,4) 4 lanes BG 2 + the AgentX lanes set + HKT, pool %lld tokens, S %zu + %zu fillers of %zu + a decoder: %d of %zu "
                     "requests differ from one process (F %s), F's hit %.0f tokens; leader sent %lld write-back(s) / %lld entries, %lld "
                     "restore(s) / %lld entries; follower ran %lld / %lld, %lld / %lld; KV copy %s (%lld checks, %lld differ); LBG pieces %lld, "
                     "LSO piece steps in segments %lld, flushes %lld; exits %d / %d, E lines %zu\n",
-            n, d.s.size(), d.fill.size(), d.fill.front().size(), differ, ref.size(),
+            walk_skip, n, d.s.size(), d.fill.size(), d.fill.front().size(), differ, ref.size(),
             ref[1 + d.fill.size()] == got[1 + d.fill.size()] ? "same" : "DIFFERS", f_hit, ls[0], ls[1], ls[2], ls[3], fs[0], fs[1], fs[2],
             fs[3], kv_equal ? "byte-equal" : "DIFFERS", checks, kdiff, pieces, lso, fl, lrc, frc, elines);
     if (differ || lrc || frc || elines || kdiff)
@@ -15138,6 +15139,146 @@ TEST(d97_hkt_beneath_the_agentx_lanes_set_serves_one_process_tokens) {
     CHECK_EQ(kdiff, 0LL);
     CHECK(llog.find("pp_lead_seg + 524288 = lever LSO (tp8 loop D95): ON at start") != std::string::npos);
     CHECK(llog.find("(tp8 loop P86, LBA): LBG's walk runs before the admission walk") != std::string::npos);
+    /* tp8 loop P96: the LRU walks' run line names the mode; under FWT with the tier on it says so and counts its answers */
+    long long mode = -1, walks = -1, visited = -1, skips = -1, tdrops = -1, inflight = -1;
+    if (const size_t at = llog.rfind("RADIANCE_PC_WALK_SKIP="); at != std::string::npos)
+        (void)std::sscanf(llog.c_str() + at, "RADIANCE_PC_WALK_SKIP=%lld): %lld walks visited %lld entries; %lld calls", &mode, &walks,
+                          &visited, &skips);
+    if (const size_t at = llog.rfind("lever FWT (tp8 loop P96, with the host tier on): "); at != std::string::npos)
+        (void)std::sscanf(llog.c_str() + at, "lever FWT (tp8 loop P96, with the host tier on): %lld of those evictions dropped to the host "
+                                             "tier, %lld calls left", &tdrops, &inflight);
+    fprintf(stderr, "      LRU walks (RADIANCE_PC_WALK_SKIP=%lld): %lld walks visiting %lld entries, %lld calls answered without a walk; FWT: %lld "
+                    "dropped to the host tier from the record, %lld calls left to a trim walk for a copy in flight\n", mode, walks, visited,
+            skips, tdrops, inflight);
+    CHECK_EQ(mode, (long long)walk_skip);
+    CHECK(walks > 0);
+    if (walk_skip == 1) CHECK_EQ(skips, 0LL);   /* FWS is off wherever the tier is on (fws_on): today */
+    if (walk_skip == 2) {
+        CHECK(llog.find("RADIANCE_PC_WALK_SKIP=2 (tp8 loop P96, lever FWT") != std::string::npos);
+        CHECK(tdrops >= 0);   /* the FWT part of the run line, with the tier on */
+    }
+}
+TEST(d97_hkt_beneath_the_agentx_lanes_set_serves_one_process_tokens) { d97_bed(1); }
+/* tp8 loop P96 (lever FWT, RADIANCE_PC_WALK_SKIP=2): D97's bed (HKT beneath the AgentX lanes' set, the KV copy + its check every
+ * trunk step) with FWS kept under the live host tier: the same claims (one process's tokens, both nodes exit 0, no E line, tier frames
+ * equal, F's hit, KV copy 0 differ) + the FWT start line and run line. */
+TEST(p96_fwt_hkt_beneath_the_agentx_lanes_set_serves_one_process_tokens) { d97_bed(2); }
+
+/* tp8 loop P96 (lever FWT): D93's bed AT THE POOL'S CEILING (D88's load: the long prompt L asks the room gate again at every walk while
+ * the decoders hold the pool -- F87's futile calls) WITH THE HOST TIER ON (HKT on the pair: RADIANCE_KV_TIER_PAIR=1, --prefix-cache-mib),
+ * START 2a's form (F88: 0 calls answered without a walk, FWS off under the tier). Arms: 2 lanes W(0,2) gate 4 + mode 1 (the control =
+ * today under the tier: no call answered without a walk) and gate 4 + mode 2 (FWT); BEST's shape 4 lanes BG 2 W(1,3) + the KV-copy
+ * check with gate 13 + mode 2 (the AgentX gate). Every request = one process's tokens on the default pool, all answered, both nodes
+ * exit 0, no E line, KV-copy 0 differ, the tier frames equal on both nodes; FWT: calls answered without a walk > 0. */
+TEST(p96_fwt_at_the_pools_ceiling_with_the_host_tier_keeps_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> tier_args = p85_tier_args();
+    REQUIRE(!tier_args.empty());
+    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
+                                             "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
+    struct Arm { const char* name; const char* cut; int lanes; bool best, kv; std::vector<std::pair<const char*, int>> forms; };
+    std::map<long long, D88Run> refs;
+    long long fwt_skips = 0;
+    for (const Arm& a : { Arm{ "2 lanes W(0,2) + tier", "0,2", 2, false, false, { { "4", 1 }, { "4", 2 } } },
+                          Arm{ "BEST's shape 4 lanes + tier", "1,3", 4, true, true, { { "13", 2 } } } }) {
+        std::vector<std::string> env = cat(kSplitEnv, { "RADIANCE_SCHED_LANE_ROOM=1", "RADIANCE_KV_TIER_PAIR=1",
+                                                        "RADIANCE_TEST_HOST_DEVICE_ROWS=radtest_rows" });
+        if (a.kv) env = cat(env, { "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" });
+        if (a.best) env = cat(env, kBest);
+        const std::vector<std::string> ex = cat({ "--max-num-seqs", "8", "--max-model-len", "4096", "--pp-lanes", std::to_string(a.lanes) },
+                                                tier_args);
+        auto pool_at = [&](int mib) -> long long {
+            Serving pr;
+            if (!pr.start(a.cut, ex, cat(env, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) }))) {
+                kill(pr.lead.child.pid, SIGTERM);
+                pr.lead.finish(30);
+                pr.fol.finish(30);
+                return -1;
+            }
+            const long long p = pool_in(pr.lead.output());
+            kill(pr.lead.child.pid, SIGTERM);
+            pr.lead.finish(60);
+            pr.fol.finish(30);
+            return p;
+        };
+        int lo = 64, hi = 512;
+        long long plo = pool_at(lo), phi = pool_at(hi);
+        if (!(plo < kD88Lo && phi >= kD88Lo)) fprintf(stderr, "    P96: pools %lld / %lld at %d / %d MiB do not bracket %lld\n", plo, phi, lo, hi, kD88Lo);
+        REQUIRE(plo < kD88Lo && phi >= kD88Lo);
+        while (hi - lo > 1) {
+            const int m = (lo + hi) / 2;
+            const long long p = pool_at(m);
+            if (p >= kD88Lo) { hi = m; phi = p; } else { lo = m; plo = p; }
+        }
+        REQUIRE(phi < kD88Hi);
+        const D88Set set = d88_set(phi);
+        if (!refs.count(phi)) {
+            Serving one;
+            REQUIRE(one.start("", { "--max-num-seqs", "8", "--max-model-len", "4096" }));
+            refs[phi] = d88_run(one.port, set);
+            kill(one.lead.child.pid, SIGTERM);
+            CHECK_EQ(one.lead.finish(60), 0);
+        }
+        const D88Run& ref = refs[phi];
+        for (const auto& fm : a.forms) {
+            const std::vector<std::string> fenv = cat(env, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(hi), "RADIANCE_LOG_STEP_HOST=0",
+                                                             std::string("RADIANCE_SCHED_ADMIT_GATE=") + fm.first,
+                                                             "RADIANCE_PC_WALK_SKIP=" + std::to_string(fm.second) });
+            Serving pp;
+            REQUIRE(pp.start(a.cut, ex, fenv));
+            const D88Run got = d88_run(pp.port, set);
+            kill(pp.lead.child.pid, SIGTERM);
+            const int lrc = pp.lead.finish(60), frc = pp.fol.finish(30);
+            const std::string llog = pp.lead.output(), flog = pp.fol.output();
+            REQUIRE_EQ(got.tok.size(), ref.tok.size());
+            int differ = 0, failed = 0;
+            for (size_t i = 0; i < ref.tok.size(); ++i) {
+                if (got.status[i] != 200 || got.tok[i].empty()) { ++failed; continue; }
+                if (got.tok[i] != ref.tok[i]) ++differ;
+            }
+            long long checks = -1, kdiff = -1;
+            if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+                if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                    (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+            const size_t elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
+            long long gate_ev = -1, mode = -1, walks = -1, visited = -1, skips = -1, tdrops = -1, inflight = -1;
+            if (const size_t at = llog.rfind("admission (tp8 loop D88)"); at != std::string::npos) {
+                const size_t g = llog.find(" gate ", at), e = llog.find('\n', at);
+                gate_ev = g != std::string::npos && g < e ? std::atoll(llog.c_str() + g + 6) : 0;
+            }
+            if (const size_t at = llog.rfind("RADIANCE_PC_WALK_SKIP="); at != std::string::npos)
+                (void)std::sscanf(llog.c_str() + at, "RADIANCE_PC_WALK_SKIP=%lld): %lld walks visited %lld entries; %lld calls", &mode, &walks,
+                                  &visited, &skips);
+            if (const size_t at = llog.rfind("lever FWT (tp8 loop P96, with the host tier on): "); at != std::string::npos)
+                (void)std::sscanf(llog.c_str() + at, "lever FWT (tp8 loop P96, with the host tier on): %lld of those evictions dropped to "
+                                                     "the host tier, %lld calls left", &tdrops, &inflight);
+            const std::array<long long, 4> ls = p85_line(llog, "host KV tier (lever HKT, tp8 loop P85): ");
+            const std::array<long long, 4> fs = p85_line(flog, "host KV tier (lever HKT, tp8 loop P85): ");
+            fprintf(stderr, "    P96 %-28s gate %-2s walk skip %d: pool %lld tokens; %d of %zu differ, %d failed; gate evict calls %lld; LRU walks "
+                            "%lld visiting %lld entries, %lld calls answered without a walk (FWT: %lld dropped to the host tier from the "
+                            "record, %lld left to a walk for a copy in flight); tier write-backs %lld / %lld, restores %lld / %lld (follower "
+                            "%lld / %lld); KV-copy checks %lld, %lld differ; exits %d / %d, %zu E lines\n",
+                    a.name, fm.first, fm.second, phi, differ, ref.tok.size(), failed, gate_ev, walks, visited, skips, tdrops, inflight,
+                    ls[0], ls[1], ls[2], ls[3], fs[0], fs[2], checks, kdiff, lrc, frc, elines);
+            CHECK_EQ(differ, 0);
+            CHECK_EQ(failed, 0);
+            CHECK_EQ(elines, (size_t)0);
+            CHECK_EQ(lrc, 0);
+            CHECK_EQ(frc, 0);
+            CHECK(ls == fs);
+            if (a.kv) { CHECK(checks > 0); CHECK_EQ(kdiff, 0); }
+            CHECK_EQ(mode, (long long)fm.second);
+            if (fm.second == 1) CHECK_EQ(skips, 0LL);   /* today under the tier */
+            if (fm.second == 2) {
+                CHECK(llog.find("RADIANCE_PC_WALK_SKIP=2 (tp8 loop P96, lever FWT") != std::string::npos);
+                CHECK(tdrops >= 0);
+                fwt_skips += skips;
+            }
+            if (differ || failed || elines || lrc || frc)
+                fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 30).c_str());
+        }
+    }
+    CHECK(fwt_skips > 0);   /* FWT answered calls without a walk under the tier */
 }
 
 /* tp8 loop P87 (lever SRB on the pair, fn4 sched_bi_srpt = core switch 125, RADIANCE_SCHED_BI_SRPT its start value): P86's state-cut bed
