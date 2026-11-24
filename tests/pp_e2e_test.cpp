@@ -15814,7 +15814,8 @@ TEST(d101_tape_cap_posted_in_flight_reaches_both_nodes_and_serves_one_process_to
  * (RADIANCE_LLAMA_TEST_SWA=24, --checkpoint-interval 64): every reply = one process's tokens in every arm; mode 0 (control):
  * no D102 line; mode 3 at 2 lanes W(0,2) and at BEST's shape (4 lanes BG 2 W(2,4)): the start report names UNR3, the second
  * publisher keeps its own head as an overlay of its snapshots (an overlay line, no retire line), and the lanes note's F72 line
- * counts the overlay; mode 1 at 2 lanes: the second publisher's snapshots over the shared head are retired (a retire line).
+ * counts the overlay; mode 1 at 2 lanes: the second publisher's snapshots over the shared head are retired (a retire line);
+ * mode 3 beside D98's EGN (RADIANCE_PREFIX_EXACT=1) at BEST's shape: the same.
  * The host backend's rows are one byte pattern whatever the step shape, so here the copies never differ: this is the
  * mechanism on the pair (the follower reads its layers at the overlay's block ids), mem_test d102_f81 is the block-level rule. */
 TEST(d102_unr3_on_the_pair_keeps_one_process_tokens_over_a_shared_head) {
@@ -15839,11 +15840,13 @@ TEST(d102_unr3_on_the_pair_keeps_one_process_tokens_over_a_shared_head) {
     const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
                                              "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
                                              "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_LONG_BG=2" };
-    struct Arm { const char* name; const char* cut; int lanes; int mode; bool best; };
+    struct Arm { const char* name; const char* cut; int lanes; int mode; bool best; int exact = 0; };
     for (const Arm m : { Arm{ "2 lanes W(0,2)", "0,2", 2, 0, false }, Arm{ "2 lanes W(0,2)", "0,2", 2, 3, false },
-                         Arm{ "4 lanes BG 2 W(2,4)", "2,4", 4, 3, true }, Arm{ "2 lanes W(0,2)", "0,2", 2, 1, false } }) {
+                         Arm{ "4 lanes BG 2 W(2,4)", "2,4", 4, 3, true }, Arm{ "2 lanes W(0,2)", "0,2", 2, 1, false },
+                         Arm{ "4 lanes BG 2 W(2,4) + EGN", "2,4", 4, 3, true, 1 } }) {
         std::vector<std::string> env = cat(cat(kSplitEnv, swa), { "RADIANCE_PP_NODE_IDLE=1" });
         if (m.mode) env.push_back("RADIANCE_PREFIX_UNREST=" + std::to_string(m.mode));
+        if (m.exact) env.push_back("RADIANCE_PREFIX_EXACT=" + std::to_string(m.exact));   /* D98's EGN beside UNR3 */
         if (m.best) env = cat(env, kBest);
         Serving sv;
         REQUIRE(sv.start(m.cut, cat({ "--max-num-seqs", "6", "--pp-lanes", std::to_string(m.lanes) }, ck), env));
