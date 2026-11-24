@@ -1894,6 +1894,27 @@ int Engine::pp_node_idle_open(std::unique_ptr<PpNodeIdle>* own) {
             RAD_WARN("RADIANCE_PP_NODE_IDLE_PARTS=%s is not 1 or 0: the parts by kind are not kept", pv);
     }
     ni.arm();
+    {   /* tp8 loop D99: beside each node-idle line, rank 0's passes over the same window by how they ran (Ctx::pass_counts): played
+         * from a tape, recorded (a decode key's first sight or a pass the tape LRU pushed out: issued live and recorded again),
+         * audited, issued live at a non-decode key's first sight, unkeyed / refused; and the tape cap (RADIANCE_TAPE_CAP x lanes) */
+        const Ctx* c = &ranks_[0]->ctx;
+        auto last = std::make_shared<Ctx::PassCounts>(c->pass_counts());
+        auto first = std::make_shared<Ctx::PassCounts>(*last);
+        const char* node = ni.node;
+        ni.tapes = [c, last, first, node](const char* what, bool run) {
+            const Ctx::PassCounts n = c->pass_counts(), &b = run ? *first : *last;
+            const int64_t pl = n.played - b.played, rc = n.recorded - b.recorded, au = n.audited - b.audited;
+            const int64_t fi = n.issued_first - b.issued_first, un = n.issued_unkeyed - b.issued_unkeyed, rf = n.issued_refused - b.issued_refused;
+            const int64_t keyed = pl + rc + au;
+            RAD_INFO("two-node pipeline, %s node tapes (tp8 loop D99): rank 0's passes over %s: %lld played, %lld recorded (a decode "
+                     "key's first sight or a pass the tape LRU pushed out: issued live and recorded again; %.2f %% of the keyed), %lld "
+                     "audited, %lld issued live at a non-decode key's first sight, %lld unkeyed, %lld refused; tape cap %zu (RADIANCE_TAPE_CAP "
+                     "%s x the lanes)", node, what, (long long)pl, (long long)rc, keyed > 0 ? rc * 100.0 / (double)keyed : 0.0,
+                     (long long)au, (long long)fi, (long long)un, (long long)rf, c->tape_cap(),
+                     std::getenv("RADIANCE_TAPE_CAP") ? std::getenv("RADIANCE_TAPE_CAP") : "unset = 24");
+            if (!run) *last = n;
+        };
+    }
     pp_ni_ = own->get();
     RAD_INFO("two-node pipeline: RADIANCE_PP_NODE_IDLE=1 -- rank 0's card time in parts, between parts and waiting on the "
              "card for the %s's %s (%zu ring(s)), a line a minute and the run's at stop (tp8 dev D8)",

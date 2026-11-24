@@ -49,6 +49,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -117,6 +118,8 @@ struct PpNodeIdle {
         return (int)std::lround(std::min(1000.0, std::max(0.0, wk * 1000.0 / cov)));
     }
     const char* node = "";                /* "leader" / "follower" */
+    /* tp8 loop D99: rank 0's passes by how they ran over the same window (Engine::pp_node_idle_open installs it); run = the run's */
+    std::function<void(const char* what, bool run)> tapes;
     const char* crossing = "";            /* what rank 0 receives: "X2" / "X1" */
     RadStream s = nullptr;
     std::vector<RadPpRing*> rings;        /* this node's receive rings, every lane's */
@@ -365,6 +368,7 @@ struct PpNodeIdle {
         const std::string what = period_s == 60 ? std::string("the last minute") : "the last " + std::to_string(period_s) + " s";
         note(win, what.c_str());
         parts_note(win, what.c_str());   /* tp8 loop D68 */
+        if (tapes) tapes(what.c_str(), false);   /* tp8 loop D99 */
         vram_sample(true);
         vram_note(wmin, what.c_str());
         std::fill(wmin.begin(), wmin.end(), (int64_t)-1);
@@ -374,6 +378,7 @@ struct PpNodeIdle {
         drain();
         note(run, "the run");
         parts_note(run, "the run");   /* tp8 loop D68 */
+        if (tapes) tapes("the run", true);   /* tp8 loop D99 */
         vram_sample(true);
         vram_note(rmin, "the run");
     }

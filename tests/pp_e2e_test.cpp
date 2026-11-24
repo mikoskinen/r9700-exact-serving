@@ -15670,3 +15670,54 @@ TEST(d98_egn_under_eviction_keeps_one_process_tokens) {
         else { CHECK(retired > 0); CHECK(ret_lines > 0); CHECK_EQ(refused, stale); }
     }
 }
+
+/* tp8 loop D99 (the tape line beside the node-idle lines; RADIANCE_TAPE_CAP = the Qwen line's lever TCAP): the node-idle case's
+ * load (a cold 700-id prompt and 32 tokens) at 2 lanes W(0,2) with the cap unset and W(1,3) with RADIANCE_TAPE_CAP=64 -- one
+ * process's tokens, and each node prints 'two-node pipeline, <node> node tapes (tp8 loop D99): rank 0's passes over the run: P
+ * played, R recorded (...), ...; tape cap C (RADIANCE_TAPE_CAP ... x the lanes)' at stop with C = 24 x 2 / 64 x 2 and the counts
+ * read (played + recorded + audited + first + unkeyed > 0: every pass is counted somewhere). */
+TEST(d99_the_tapes_line_names_rank_zeros_passes_and_the_cap_on_both_nodes) {
+    REQUIRE(world().ok);
+    const std::vector<int32_t> p = prompt_ids(979, 700);
+    std::vector<int32_t> ref;
+    {
+        Serving sv;
+        REQUIRE(sv.start("", { "--max-num-seqs", "6" }, {}));
+        ref = complete(sv.port, p, 32);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+    }
+    CHECK(!ref.empty());
+    struct Arm { const char* cut; const char* cap; size_t want; };
+    for (const Arm a : { Arm{ "0,2", nullptr, 48 }, Arm{ "1,3", "64", 128 } }) {
+        std::vector<std::string> env = cat(kSplitEnv, { "RADIANCE_PP_NODE_IDLE=1" });
+        if (a.cap) env.push_back(std::string("RADIANCE_TAPE_CAP=") + a.cap);
+        Serving sv;
+        REQUIRE(sv.start(a.cut, { "--max-num-seqs", "6", "--pp-lanes", "2" }, env));
+        const std::vector<int32_t> got = complete(sv.port, p, 32);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        CHECK(got == ref);
+        for (const auto& [log, who] : { std::pair<std::string, const char*>{ sv.lead.output(), "leader" },
+                                        std::pair<std::string, const char*>{ sv.fol.output(), "follower" } }) {
+            const std::string key = std::string("two-node pipeline, ") + who + " node tapes (tp8 loop D99): rank 0's passes over the run: ";
+            const size_t at = log.find(key);
+            CHECK(at != std::string::npos);
+            if (at == std::string::npos) continue;
+            const std::string line = log.substr(at, log.find('\n', at) - at);
+            long long pl = -1, rc = -1, au = -1, fi = -1, un = -1, rf = -1;
+            double pct = -1;
+            size_t cap = 0;
+            const int n = std::sscanf(line.c_str() + key.size(), "%lld played, %lld recorded (a decode key's first sight or a pass the tape "
+                                      "LRU pushed out: issued live and recorded again; %lf %% of the keyed), %lld audited, %lld issued "
+                                      "live at a non-decode key's first sight, %lld unkeyed, %lld refused; tape cap %zu",
+                                      &pl, &rc, &pct, &au, &fi, &un, &rf, &cap);
+            fprintf(stderr, "    D99 W(%s) %s: tokens %s; %s\n", a.cut, who, got == ref ? "identical" : "DIFFERENT", line.c_str());
+            CHECK_EQ(n, 8);
+            CHECK_EQ(cap, a.want);
+            CHECK(pl + rc + au + fi + un + rf > 0);
+            CHECK(line.find(a.cap ? "(RADIANCE_TAPE_CAP 64 x the lanes)" : "(RADIANCE_TAPE_CAP unset = 24 x the lanes)") != std::string::npos);
+        }
+    }
+}

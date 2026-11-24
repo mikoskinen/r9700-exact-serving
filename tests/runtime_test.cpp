@@ -2872,6 +2872,25 @@ TEST(a_lane_built_mid_step_starts_behind_lane_zero) {
     CHECK_EQ(dev_get(f, f.ctx.buf_ptr(y)), 4242);
 }
 
+/* tp8 loop D99 (the Qwen line's lever TCAP, qfn-on-ds 03c01c09, on the pair): RADIANCE_TAPE_CAP=N keeps N recorded passes a lane
+ * (8..1024), read when the Ctx is made; unset, out of range or not a number = kTapes (24); a lane set multiplies it as before (a
+ * two-node pipeline node: x its lanes). */
+TEST(d99_the_tape_cap_follows_rad_tape_cap) {
+    struct C { const char* v; size_t want; };
+    for (const C c : { C{ nullptr, 24 }, C{ "8", 8 }, C{ "256", 256 }, C{ "1024", 1024 }, C{ "7", 24 }, C{ "2000", 24 },
+                       C{ "abc", 24 }, C{ "", 24 } }) {
+        if (c.v) setenv("RADIANCE_TAPE_CAP", c.v, 1);
+        else unsetenv("RADIANCE_TAPE_CAP");
+        Fixture f;
+        CHECK_EQ(f.ctx.tape_cap(), c.want);
+        f.ctx.set_tape_lanes(4);
+        CHECK_EQ(f.ctx.tape_cap(), 4 * c.want);
+        f.ctx.set_tape_lanes(1);
+        CHECK_EQ(f.ctx.tape_cap(), c.want);
+    }
+    unsetenv("RADIANCE_TAPE_CAP");
+}
+
 namespace {
 /* A device op that copies operand 0 to operand 1 only after a chain of large copies on its stream: a slow middle link. */
 int k_late_copy(const RadArgs* a, RadStream s) {
