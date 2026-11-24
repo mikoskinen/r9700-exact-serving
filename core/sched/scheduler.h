@@ -72,6 +72,10 @@ struct SchedReq {
     int64_t  srb_est = -1;
     int64_t  srb_since_us = 0;
     int64_t  srb_refused_us = 0;
+    /* tp8 loop P94 (RADIANCE_SCHED_SRB_SEAT=1): the scheduler's KV free epoch + 1 when this waiting prompt was last found unseatable
+     * (the room gate's count, or admit_one's kAdmitWait); 0 = none. The rule skips it until a sequence frees its KV (the epoch moves) or
+     * kSrbSeatMaxUs pass. */
+    uint64_t srb_seat_epoch = 0;
 
     /* Wall clock, for the live request table; `arrival` is a counter and cannot measure time. */
     int64_t  arrived_us = 0;
@@ -921,7 +925,7 @@ public:
     /* tp8 loop P87 (lever SRB on the pair, fn4 sched_bi_srpt): plans the rule chose in, of them a prompt other than today's plan's
      * (acted), of those a waiting prompt admitted ahead of a running prefill, choices by the age bound, prefix probes, choices whose
      * admission was refused, running prefills' sat-out plans, choices admitted. Takes the lock. */
-    enum { kSrbSteps, kSrbAhead, kSrbAdmitAhead, kSrbAged, kSrbProbe, kSrbRefused, kSrbOut, kSrbAdmitted, kSrbN };
+    enum { kSrbSteps, kSrbAhead, kSrbAdmitAhead, kSrbAged, kSrbProbe, kSrbRefused, kSrbOut, kSrbAdmitted, kSrbSeat, kSrbN };
     void    srb_counts(int64_t out[kSrbN]) const {
         std::lock_guard<std::mutex> lk(mu_);
         for (int k = 0; k < kSrbN; ++k) out[k] = srb_n_[k];
@@ -1071,6 +1075,22 @@ private:
     std::function<int64_t()> srb_clock_;   /* tests: the rule's clock in us (default: the monotonic clock arrivals are stamped by) */
     static constexpr int     kSrbProbes = 2;          /* prefix probes a plan */
     static constexpr int64_t kSrbRefuseUs = 200000;   /* a refused choice is not chosen again for 200 ms */
+    /* tp8 loop P94 (lever SRB's seat valve, RADIANCE_SCHED_SRB_SEAT=1 at start; unset = today): START 1 lq312-agx65's a1 warm-up -- 1,013
+     * waiting choices (1,234 of 1,707 by the 20 s age bound), 1,005 refused at admission, running prefills sat out 15,680 plans, one
+     * decode lane at 10-15 prefill steps a minute beside the other's ~100 for three minutes: a waiting choice the pool cannot seat now
+     * makes every running prefill of the lane sit the plan out, and 200 ms later the next aged one is chosen. With the valve a waiting
+     * candidate the room gate's early count refuses (when that gate is on: admit_one's first test, RADIANCE_SCHED_ADMIT_GATE bit 1) is
+     * not chosen -- the plan chooses again without it -- and it, or a choice admit_one refused with kAdmitWait, is skipped until a
+     * sequence of this scheduler frees its KV or kSrbSeatMaxUs pass. Only WHEN a chunk runs changes (rule A). */
+    bool                     srb_seat_ = [] { const char* e = std::getenv("RADIANCE_SCHED_SRB_SEAT"); return e && e[0] == '1' && !e[1]; }();
+    uint64_t                 kv_free_epoch_ = 0;     /* tp8 loop P94: sequences that freed their KV here (free_kv) */
+    static constexpr int64_t kSrbSeatMaxUs = 5000000;
+    bool    srb_seatable(const SchedReq& w) const;
+public:
+    /* tp8 loop P94: tests turn the valve on / off (the env is read when the scheduler is made) */
+    void    set_srb_seat(bool on) { srb_seat_ = on; }
+    bool    srb_seat() const { return srb_seat_; }
+private:
     bool    srb_sits_out(int32_t slot) const {
         return srb_on_ && std::find(srb_sit_.begin(), srb_sit_.end(), slot) != srb_sit_.end();
     }
@@ -1740,6 +1760,7 @@ private:
      * blocks only the prefix cache holds counted as room (what the gate's evict rounds could give back) and the prompt's
      * blocks the pool already holds as its own: false only where no eviction could make room now. */
     bool fresh_prefill_room_early(const SchedReq& s) const;
+    bool fresh_prefill_room_count(const SchedReq& s, int64_t resident) const;   /* tp8 loop P94: its count, resident given */
     /* tp8 loop D94 lever GPB (RADIANCE_SCHED_ADMIT_GATE bit 8): fresh_prefill_can_fit with every block only the prefix cache holds
      * counted as room, per group (IKVManager::cache_only_blocks) -- false = no eviction could seat the prompt now, so the room
      * gate is asked no eviction for it (a waiting prompt with a hit re-asks there every walk; AGR's early count sees fresh

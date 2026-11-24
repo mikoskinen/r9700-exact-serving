@@ -962,6 +962,7 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.srb_est = -1;        /* tp8 loop P87 (the Qwen line's c6199839: a recycled slot starts with no estimate) */
     s.srb_since_us = 0;
     s.srb_refused_us = 0;
+    s.srb_seat_epoch = 0;   /* tp8 loop P94 */
     s.pub_prompt = false;  /* tp8 loop D55: a recycled slot's request has not published its prompt */
     s.rp_toks.clear();     /* tp8 loop P57 (lever PRD): a recycled slot replays nothing */
     s.rp_at = 0;
@@ -1518,6 +1519,7 @@ void Scheduler::release_locked(SchedReq& s) {
 
 void Scheduler::free_kv(SchedReq& s) {
     kv_->free_sequence(s.req->id);
+    ++kv_free_epoch_;   /* tp8 loop P94: room may have come back for a waiting prompt lever SRB's seat valve set aside */
     drop_card(s);
 }
 
@@ -3676,13 +3678,16 @@ bool Scheduler::fresh_prefill_could_fit(const SchedReq& s) const {
  * prefix cache holds (refcount one: IPrefixCache::held_tokens) count as room, as the gate's evict rounds could give them
  * back -- an over-count where they are this prompt's own resident blocks, which only lets a prompt on to today's gate. */
 bool Scheduler::fresh_prefill_room_early(const SchedReq& s) const {
+    const int64_t resident = cfg_.prefix_cache && pc_ ? pc_->lookup(*s.req, nullptr, nullptr).n_attn_tokens : 0;
+    return fresh_prefill_room_count(s, resident);
+}
+
+/* the count itself, with the prompt's resident tokens given (tp8 loop P94: lever SRB's seat valve passes its probe's, which walks
+ * the cache without a lookup's effects) */
+bool Scheduler::fresh_prefill_room_count(const SchedReq& s, int64_t resident) const {
     const Request& r = *s.req;
     const int64_t target = s.seq_len() + 1;             /* prompt + one decode token */
-    int64_t resident = 0, lendable = 0;
-    if (cfg_.prefix_cache && pc_) {
-        resident = pc_->lookup(r, nullptr, nullptr).n_attn_tokens;
-        lendable = std::max<int64_t>(0, pc_->held_tokens());
-    }
+    const int64_t lendable = cfg_.prefix_cache && pc_ ? std::max<int64_t>(0, pc_->held_tokens()) : 0;
     /* tp8 loop D88 (the pair): the same runners as fresh_prefill_can_fit's count -- every lane's under fn4 sched_lane_room 1
      * (D56: the lanes share one pool), this lane's at 0 -- so the early count refuses only where the gate after its evict
      * rounds would refuse too */
@@ -3880,6 +3885,11 @@ void Scheduler::srb_choose(bool hold_prefill) {
     const int64_t now = srb_clock_ ? srb_clock_() : mono_us();
     const int64_t age_us = v >= 2 ? (int64_t)v * 1000 : 0;
     struct Pick { int32_t slot = -1; bool waiting = false; int64_t left = 0, since = 0; uint64_t id = 0; };
+    int probes = 0;
+    /* tp8 loop P94 (RADIANCE_SCHED_SRB_SEAT=1): a waiting choice the room gate's early count cannot seat now is set aside and the plan
+     * chooses again without it (at most kSeatRounds choices a plan; after that, today's plan). Unset: one round, today's rule. */
+    constexpr int kSeatRounds = 3;
+    for (int round = 0;; ++round) {
     Pick best, aged;
     auto consider = [&](int32_t slot, bool w, int64_t left, int64_t since, uint64_t id) {
         if (age_us > 0 && now - since >= age_us &&
@@ -3913,13 +3923,14 @@ void Scheduler::srb_choose(bool hold_prefill) {
             if (x.req && x.req->state == ReqState::Preempted) { w_ok = false; break; }
         }
     if (w_ok) {
-        int probes = 0;
         for (int32_t w : waiting_) {
             SchedReq& ws = *reqs_[(size_t)w];
             if (!ws.req || ws.req->media || ws.req->embed || ws.req->token_scores) continue;
             if (ctx_limit_ > 0 && ws.seq_len() >= ctx_limit_) continue;
             if (pub_hold_us_ > 0 && pub_holds(ws, false)) continue;   /* the D55b hold keeps it out: it cannot be admitted now */
             if (ws.srb_refused_us != 0 && now - ws.srb_refused_us < kSrbRefuseUs) continue;
+            /* tp8 loop P94: set aside as unseatable until a sequence here frees its KV (or kSrbSeatMaxUs) */
+            if (srb_seat_ && ws.srb_seat_epoch == kv_free_epoch_ + 1 && now - ws.srb_refused_us < kSrbSeatMaxUs) continue;
             if (ws.srb_est < 0 && pc_ && cfg_.prefix_cache && probes < kSrbProbes) {
                 ++probes;
                 ++srb_n_[kSrbProbe];
@@ -3931,8 +3942,16 @@ void Scheduler::srb_choose(bool hold_prefill) {
             consider(w, true, est, ws.srb_since_us, ws.req->id);
         }
     }
-    const Pick& p = aged.slot >= 0 ? aged : best;
+    const Pick p = aged.slot >= 0 ? aged : best;
     if (p.slot < 0) return;
+    if (srb_seat_ && p.waiting && !srb_seatable(*reqs_[(size_t)p.slot])) {   /* tp8 loop P94: the pool cannot seat it now */
+        SchedReq& ws = *reqs_[(size_t)p.slot];
+        ws.srb_refused_us = now;
+        ws.srb_seat_epoch = kv_free_epoch_ + 1;
+        ++srb_n_[kSrbSeat];
+        if (round + 1 < kSeatRounds) continue;
+        return;   /* today's plan */
+    }
     ++srb_n_[kSrbSteps];
     if (aged.slot >= 0) ++srb_n_[kSrbAged];
     reqs_[(size_t)p.slot]->srb_since_us = 0;   /* it runs now: its wait starts again after */
@@ -3972,7 +3991,26 @@ void Scheduler::srb_choose(bool hold_prefill) {
                  (long long)srb_n_[kSrbSteps], (long long)srb_n_[kSrbAhead], (long long)srb_n_[kSrbAdmitAhead],
                  (long long)srb_n_[kSrbAged], (long long)srb_n_[kSrbProbe], (long long)srb_n_[kSrbRefused],
                  (long long)srb_n_[kSrbAdmitted], (long long)srb_n_[kSrbOut]);
+        if (srb_seat_)
+            RAD_INFO("scheduler%s: lever SRB's seat valve (RADIANCE_SCHED_SRB_SEAT=1, tp8 loop P94): %lld waiting choices set aside for "
+                     "want of room (the room gate's early count), KV free epoch %llu", lanes_ ? fmt(" (lane %d)", lane_).c_str() : "",
+                     (long long)srb_n_[kSrbSeat], (unsigned long long)kv_free_epoch_);
     }
+    return;
+    }   /* tp8 loop P94: the seat rounds */
+}
+
+/* tp8 loop P94: admit_one's first test for a fresh prompt (qfn-on-ds Q92 lever AGR, RADIANCE_SCHED_ADMIT_GATE bit 1): false where it
+ * would refuse it now (kAdmitWait); true where that test is off or does not apply (the later gate still decides at admission) */
+bool Scheduler::srb_seatable(const SchedReq& w) const {
+    if (!w.req) return true;
+    const Request& r = *w.req;
+    if (!(agr_ & 1) || !cfg_.prefill_room_gate || !cfg_.prefix_cache || r.n_computed != 0 || r.state == ReqState::Preempted) return true;
+    if (!kv_->can_ever_fit(w.seq_len() + 1)) return true;
+    /* the probe's resume point (srb_est = rows past it); unprobed: nothing resident (counts more room than the lookup would: the
+     * valve sets aside more, never less, so the rule falls back toward today's plan) */
+    const int64_t resident = w.srb_est >= 0 ? std::max<int64_t>(0, w.seq_len() - w.srb_est) : 0;
+    return fresh_prefill_room_count(w, resident);
 }
 
 /* ------------------------------------------------------------------ the step */
@@ -4790,6 +4828,7 @@ const RadBatch* Scheduler::step() {
                 } else {
                     s.srb_refused_us = srb_clock_ ? srb_clock_() : mono_us();
                     ++srb_n_[kSrbRefused];
+                    if (srb_seat_ && as == kAdmitWait) s.srb_seat_epoch = kv_free_epoch_ + 1;   /* tp8 loop P94: until room comes back */
                 }
             }
             /* lever DST: a request the bypass does not take keeps its place for the next ordinary admission, and the

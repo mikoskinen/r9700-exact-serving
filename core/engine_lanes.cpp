@@ -299,6 +299,12 @@ int Engine::lanes_init(const std::vector<BatchBuilder::RankIO>& rio) {
                          v == 1 ? "the snapshots of the session whose newest use is oldest first, the shallowest first and its tip last"
                                 : "the least recently used snapshot that is not its session's tip first, a tip only when every one left is");
         }
+    /* tp8 loop P94 (lever SRB's seat valve): named once at start */
+    if (n_lanes_ > 1)
+        if (const char* sv = std::getenv("RADIANCE_SCHED_SRB_SEAT"); sv && sv[0] == '1' && !sv[1])
+            RAD_INFO("lanes: lever SRB's seat valve (RADIANCE_SCHED_SRB_SEAT=1, tp8 loop P94): a waiting prompt the room gate's early count "
+                     "cannot seat now is not the rule's choice (the plan chooses again without it), and it or one admission refused for "
+                     "room is set aside until a sequence of its lane frees its KV or 5 s pass; acts under fn4 sched_bi_srpt > 0 only");
     /* tp8 loop P82 (RADIANCE_PC_MISS / lever PCK): the start values, named once */
     if (n_lanes_ > 1 && (std::getenv("RADIANCE_PC_MISS") || std::getenv("RADIANCE_PC_KEEP")))
         RAD_INFO("lanes: prefix cache (tp8 loop P82): miss accounting %s (RADIANCE_PC_MISS), fn4 pc_keep %d at start (RADIANCE_PC_KEEP; "
@@ -1043,11 +1049,15 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
             RAD_INFO("two-node pipeline: lever SRB (fn4 sched_bi_srpt %d now, tp8 loop P87: the step's prefill to the prompt with the "
                      "fewest rows left%s): %lld decode-lane plans chose, %lld of them not today's choice (%lld waiting prompts admitted "
                      "ahead of a running prefill), %lld by the age bound; %lld prefix probes; the choice admitted %lld, refused %lld; "
-                     "running prefills sat out %lld plans", fn4::sched_bi_srpt(),
+                     "running prefills sat out %lld plans%s", fn4::sched_bi_srpt(),
                      fn4::sched_bi_srpt() >= 2 ? fmt(", %d-ms age bound", fn4::sched_bi_srpt()).c_str() : "",
                      (long long)t[Scheduler::kSrbSteps], (long long)t[Scheduler::kSrbAhead], (long long)t[Scheduler::kSrbAdmitAhead],
                      (long long)t[Scheduler::kSrbAged], (long long)t[Scheduler::kSrbProbe], (long long)t[Scheduler::kSrbAdmitted],
-                     (long long)t[Scheduler::kSrbRefused], (long long)t[Scheduler::kSrbOut]);
+                     (long long)t[Scheduler::kSrbRefused], (long long)t[Scheduler::kSrbOut],
+                     /* tp8 loop P94: the seat valve's count, only when it is on (the line's text is today's otherwise) */
+                     lanes_.lane(0) && lanes_.lane(0)->srb_seat()
+                         ? fmt("; seat valve (RADIANCE_SCHED_SRB_SEAT=1, tp8 loop P94): %lld waiting choices set aside for want of room",
+                               (long long)t[Scheduler::kSrbSeat]).c_str() : "");
     }
     {   /* tp8 loop D88 (lever AGR, RADIANCE_SCHED_ADMIT_GATE): the admission walk's work over the run, summed over the lanes'
          * schedulers -- what F78's stall was made of (restores refused afterwards, the room gate's evictions) and AGR's own

@@ -16224,3 +16224,101 @@ TEST(p93_srf_beneath_the_agentx_set_serves_one_process_tokens) {
     fprintf(stderr, "    P93: SRF plans under the rule over the four SRF arms beneath the AgentX set: %lld\n", srf_all);
     CHECK(srf_all > 0);
 }
+
+/* tp8 loop P94 (PREFILL round 88): lever SRB's seat valve (RADIANCE_SCHED_SRB_SEAT=1, the leader's decode-lane schedulers) beneath the DS
+ * AgentX set -- P93's bed and load (the NGRAM world's span bed; four cold prompts at once, then two decoders and two more prompts) with
+ * SRB 20000 under BI 3, the room gate 13 (AGR's early count on), LBG 2 + LBA, LSO, RBG 1, SNH 1, WSL 770, FWS, pc_keep 17 + the miss
+ * accounting: valve off / on at 4 lanes BG 2 W(1,3) and W(2,4), on at 3 lanes BG 1 W(1,3). Claims: every request = one process's tokens,
+ * both nodes exit 0 with no E line, the leader names the valve at start iff it is on and the lanes note's SRB line carries its count
+ * iff on. The valve's own rule (an unseatable aged waiting prompt set aside, the running prefill planned as without SRB's choice) is
+ * sched_test p94's. */
+TEST(p94_srb_seat_valve_beneath_the_agentx_set_serves_one_process_tokens) {
+    REQUIRE(worldng().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "2112", "--max-model-len", "8192",
+                                           "--prefill-span", "2", "--checkpoint-interval", "1024", "--prefill-interleave", "8" };
+    const std::vector<std::string> ngram = { "RADIANCE_LLAMA_TEST_NGRAM=0,2" };
+    std::vector<std::vector<int32_t>> burst, late;
+    for (int k = 0; k < 4; ++k) burst.push_back(prompt_ids(9460 + k, 3000 + 400 * k));
+    for (int k = 0; k < 2; ++k) late.push_back(prompt_ids(9470 + k, 2600 + 500 * k));
+    const std::vector<int32_t> d1 = prompt_ids(9451, 40), d2 = prompt_ids(9452, 52);
+    auto load = [&](int port) {
+        std::vector<std::vector<int32_t>> out;
+        std::vector<std::future<std::vector<int32_t>>> fb;
+        for (const auto& p : burst) {
+            fb.push_back(std::async(std::launch::async, [&, p] { return complete(port, p, 12); }));
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        for (auto& x : fb) out.push_back(x.get());
+        auto f1 = std::async(std::launch::async, [&] { return complete(port, d1, 160); });
+        auto f2 = std::async(std::launch::async, [&] { return complete(port, d2, 160); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        std::vector<std::future<std::vector<int32_t>>> fl;
+        for (const auto& p : late) fl.push_back(std::async(std::launch::async, [&, p] { return complete(port, p, 12); }));
+        for (auto& x : fl) out.push_back(x.get());
+        out.push_back(f1.get());
+        out.push_back(f2.get());
+        return out;
+    };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        one.model = worldng().llama_rad;
+        REQUIRE(one.start("", ext, ngram));
+        ref = load(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    REQUIRE_EQ(ref.size(), (size_t)8);
+    const std::vector<std::string> agx = { "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_SNAP_HEAD=1", "RADIANCE_PP_WAIT_STEAL=770",
+                                           "RADIANCE_SCHED_ADMIT_GATE=13", "RADIANCE_PC_WALK_SKIP=1", "RADIANCE_PC_KEEP=17", "RADIANCE_PC_MISS=1",
+                                           "RADIANCE_SCHED_BI_CHUNK=3", "RADIANCE_SCHED_BI_SRPT=20000",
+                                           "RADIANCE_PP_LEAD_SEG=1", "RADIANCE_PP_LEAD_SEG_FORM=1572866", "RADIANCE_PP_LEAD_SEG_RINGS=2",
+                                           "RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=15" };
+    struct Arm { const char* name; int lanes; const char* cut; int bg; const char* lbg; bool valve; };
+    for (const Arm arm : { Arm{ "v0", 4, "1,3", 2, "130", false }, Arm{ "v1", 4, "1,3", 2, "130", true },
+                           Arm{ "v0-24", 4, "2,4", 2, "130", false }, Arm{ "v1-24", 4, "2,4", 2, "130", true },
+                           Arm{ "v1-3", 3, "1,3", 1, "193", true } }) {
+        std::vector<std::string> env = { "RADIANCE_LLAMA_TEST_NGRAM=0,2", "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                                         "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SPAN_SHORT=24576",
+                                         "RADIANCE_PP_BG_LANE=" + std::to_string(arm.bg), std::string("RADIANCE_PP_LONG_BG=") + arm.lbg };
+        if (arm.valve) env.push_back("RADIANCE_SCHED_SRB_SEAT=1");
+        env = cat(env, agx);
+        Serving sv;
+        sv.model = worldng().llama_rad;
+        REQUIRE(sv.start(arm.cut, cat(ext, { "--pp-lanes", std::to_string(arm.lanes) }), env));
+        const std::vector<std::vector<int32_t>> got = load(sv.port);
+        kill(sv.lead.child.pid, SIGTERM);
+        const int le = sv.lead.finish(60), fe = sv.fol.finish(30);
+        CHECK_EQ(le, 0);
+        CHECK_EQ(fe, 0);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        int elines = 0;
+        for (const std::string* lg : { &llog, &flog })
+            for (size_t at = lg->find("\nE "); at != std::string::npos; at = lg->find("\nE ", at + 1)) ++elines;
+        const bool start_line = llog.find("lanes: lever SRB's seat valve (RADIANCE_SCHED_SRB_SEAT=1, tp8 loop P94)") != std::string::npos;
+        long long seat = -1;
+        if (const size_t q = llog.rfind("; seat valve (RADIANCE_SCHED_SRB_SEAT=1, tp8 loop P94): "); q != std::string::npos)
+            (void)std::sscanf(llog.c_str() + q, "; seat valve (RADIANCE_SCHED_SRB_SEAT=1, tp8 loop P94): %lld", &seat);
+        long long refused = -1, sat = -1;
+        if (const size_t q = llog.rfind("two-node pipeline: lever SRB (fn4 sched_bi_srpt "); q != std::string::npos) {
+            const std::string ln = llog.substr(q, llog.find('\n', q) - q);
+            if (const size_t r = ln.find(", refused "); r != std::string::npos) refused = std::atoll(ln.c_str() + r + 10);
+            if (const size_t r = ln.find("sat out "); r != std::string::npos) sat = std::atoll(ln.c_str() + r + 8);
+        }
+        fprintf(stderr, "    P94 %-5s (%d lanes W(%s), BG lanes %d, pp_long_bg %s + LSO + SRB 20000 BI 3 + gate 13 + RBG / SNH / WSL / FWS / pc_keep 17), "
+                        "seat valve %s: %d of %zu requests differ from one process; SRB refused %lld, running prefills sat out %lld; valve set aside "
+                        "%lld; start line %s; exits %d / %d, E lines %d\n", arm.name, arm.lanes, arm.cut, arm.bg, arm.lbg, arm.valve ? "on" : "off",
+                differ, ref.size(), refused, sat, seat, start_line ? "yes" : "no", le, fe, elines);
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(elines, 0);
+        CHECK_EQ(start_line, arm.valve);
+        CHECK_EQ(seat >= 0, arm.valve);
+        if (differ || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
+    }
+}

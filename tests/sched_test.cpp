@@ -20196,3 +20196,103 @@ TEST(p87_srb_on_the_decode_lanes_short_and_mid_prompts_first) {
                 (long long)commits);
     }
 }
+
+/* tp8 loop P94 (lever SRB's seat valve, RADIANCE_SCHED_SRB_SEAT=1): START 1 lq312-agx65's a1 warm-up -- SRB's waiting choices refused at
+ * admission 1,005 of 1,013 times (1,234 of 1,707 choices by the 20 s age bound) while the lane's running prefills sat out 15,680 plans,
+ * one decode lane at 10-15 prefill steps a minute beside the other's ~100. One process, DS geometry (interval 2048, MNBT 4160, span 2,
+ * --prefill-interleave 8), BI 3, the room gate with AGR's early count (RADIANCE_SCHED_ADMIT_GATE=1), a 48,000-token pool, three
+ * decoders; L (20,000) runs, W (30,000) arrives after L's second chunk and cannot be seated beside L until L frees its KV. Arms: c0
+ * (sched_bi_srpt 0), a40 (40-ms age bound, the test clock 10 ms a step: W turns aged, is chosen, refused, L sits the plan out -- today),
+ * a40v (+ the valve). Claims: every prompt's chunk list is c0's (rule A); W runs after L in all three; a40 refuses W >= 2 times with L
+ * sitting plans out and L's first token later than c0's; a40v sets W aside (>= 1), refuses none, L sits nothing out and its first
+ * token is c0's step. */
+TEST(p94_srb_seat_valve_keeps_the_running_prefill_going_beside_an_unseatable_aged_prompt) {
+    DstSwitches restore;
+    struct Off { ~Off() { DstSwitches::set("sched_bi_srpt", 0); unsetenv("RADIANCE_SCHED_ADMIT_GATE"); } } off;
+    auto distinct = [&](Fixture& f, int n, int max_tokens, int base) {
+        auto r = f.request(n, max_tokens);
+        for (int i = 0; i < n; ++i) r->prompt[(size_t)i] = base + i;
+        return r;
+    };
+    struct Out {
+        std::map<uint64_t, std::vector<std::pair<int64_t, int64_t>>> ch;
+        std::map<uint64_t, int> first;
+        int64_t c[Scheduler::kSrbN] = {};
+        uint64_t l = 0, w = 0;
+    };
+    auto run = [&](int srpt, bool valve) -> Out {
+        setenv("RADIANCE_SCHED_ADMIT_GATE", "1", 1);
+        CHECK(DstSwitches::set("sched_bi_chunk", 3));
+        CHECK(DstSwitches::set("sched_bi_srpt", srpt));
+        Out o;
+        Fixture f;
+        f.build(/*blocks=*/3000, /*states=*/64, /*max_tok=*/4160, /*max_ctx=*/60000);   /* 3,000 x 16 = 48,000 tokens */
+        f.cfg.checkpoint_interval = 2048;
+        f.cfg.prefill_span = 2;
+        f.cfg.prefill_interleave = 8;
+        f.cfg.prefill_room_gate = true;
+        CHECK_OK(f.start());
+        f.sch.set_stage_rows(1024);
+        f.sch.set_srb_seat(valve);
+        int64_t clk = 1000000;
+        f.sch.set_srb_clock([&clk] { return clk; });
+        for (int k = 0; k < 3; ++k) {
+            auto r = distinct(f, 40 + 8 * k, 6000, 60000 + 100 * k);
+            r->ignore_eos = true;
+            CHECK(f.add(std::move(r)) != 0);
+        }
+        for (int k = 0; k < 4 && f.sch.step(); ++k) { f.commit_plain(); clk += 10000; }
+        o.l = f.add(distinct(f, 20000, 2, 1000));
+        CHECK(o.l != 0);
+        int lchunks = 0;
+        for (int k = 0; k < 4000 && f.sch.step(); ++k) {
+            for (const StepEntry& e : f.sch.plan().e) {
+                if (!e.is_prefill || !(e.seq == o.l || e.seq == o.w)) continue;
+                o.ch[e.seq].emplace_back(e.ctx_len, e.ctx_len + e.n_tokens);
+                if (e.seq == o.l) ++lchunks;
+                if (e.produces_token && !o.first.count(e.seq)) o.first[e.seq] = k;
+            }
+            f.commit_plain();
+            clk += 10000;
+            if (!o.w && lchunks == 2) {
+                o.w = f.add(distinct(f, 30000, 2, 22000));
+                CHECK(o.w != 0);
+            }
+            if (o.first.size() == 2) break;
+        }
+        f.sch.srb_counts(o.c);
+        return o;
+    };
+    const Out c0 = run(0, false), a40 = run(40, false), a40v = run(40, true);
+    for (const Out* o : { &c0, &a40, &a40v }) {
+        REQUIRE_EQ(o->first.size(), (size_t)2);
+        for (const auto& [id, n] : std::vector<std::pair<uint64_t, int64_t>>{ { o->l, 20000 }, { o->w, 30000 } }) {
+            const auto it = o->ch.find(id);
+            REQUIRE(it != o->ch.end());
+            int64_t at = 0;
+            for (const auto& x : it->second) { CHECK_EQ(x.first, at); at = x.second; }
+            CHECK_EQ(at, n);
+        }
+        CHECK(o->first.at(o->w) > o->first.at(o->l));   /* W runs after L freed its KV */
+    }
+    CHECK(c0.ch.at(c0.l) == a40.ch.at(a40.l));
+    CHECK(c0.ch.at(c0.l) == a40v.ch.at(a40v.l));
+    CHECK(c0.ch.at(c0.w) == a40.ch.at(a40.w));
+    CHECK(c0.ch.at(c0.w) == a40v.ch.at(a40v.w));
+    /* today's SRB: W aged, chosen, refused; L sat plans out and its first token came later */
+    CHECK(a40.c[Scheduler::kSrbRefused] >= 2);
+    CHECK(a40.c[Scheduler::kSrbOut] >= 2);
+    CHECK(a40.first.at(a40.l) > c0.first.at(c0.l));
+    CHECK_EQ(a40.c[Scheduler::kSrbSeat], (int64_t)0);
+    /* the valve: W set aside, never refused, L planned as c0 */
+    CHECK(a40v.c[Scheduler::kSrbSeat] >= 1);
+    CHECK_EQ(a40v.c[Scheduler::kSrbRefused], (int64_t)0);
+    CHECK_EQ(a40v.c[Scheduler::kSrbOut], (int64_t)0);
+    CHECK_EQ(a40v.first.at(a40v.l), c0.first.at(c0.l));
+    fprintf(stderr, "    P94 one process, DS geometry, BI 3, room gate (AGR early count), 48,000-token pool, 3 decoders: first tokens L / W at steps "
+                    "%d / %d (sched_bi_srpt 0), %d / %d (40 ms: %lld refused, L sat out %lld plans), %d / %d (40 ms + seat valve: %lld set "
+                    "aside, %lld refused, L sat out %lld)\n",
+            c0.first.at(c0.l), c0.first.at(c0.w), a40.first.at(a40.l), a40.first.at(a40.w), (long long)a40.c[Scheduler::kSrbRefused],
+            (long long)a40.c[Scheduler::kSrbOut], a40v.first.at(a40v.l), a40v.first.at(a40v.w), (long long)a40v.c[Scheduler::kSrbSeat],
+            (long long)a40v.c[Scheduler::kSrbRefused], (long long)a40v.c[Scheduler::kSrbOut]);
+}
