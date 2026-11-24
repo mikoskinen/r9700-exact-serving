@@ -24,6 +24,11 @@
 // arrival counters are this row's own, one block per output buffer (m2d_out_ctr), zero at entry
 // and reset by the reducer, as mxd_out_ctr is for the mxfp4 row; so the row is concurrent
 // (rad_kernel_concurrent) on the same terms. A scratch shorter than the split needs is refused.
+//
+// An f32 output (lever HMX's M2 form, DRAFTER round 180: the DSpark head's logits, which the walk reads as f32): the same float
+// the bf16 store rounds, stored unrounded, at M <= 64 on the per-(row, 128) activation grid, and always UNSPLIT (KS 1 whatever
+// the rule or the tunables say): no split partial, so a row's value is its own chain at every M (batch-invariant by
+// construction) and the bf16 output's bits are the f32 output rounded to nearest even wherever the bf16 launch is unsplit too.
 #include "r4d.h"
 #include "r4d_gemm_args.h"
 #include "r4d_common.h"
@@ -84,11 +89,18 @@ static __device__ __forceinline__ void m2d_rescale(v8f (&acc)[DTM], const float*
 // The split's result: written to C when the accumulator covers all of K, else as an fp32 partial
 // that the last block to arrive on this column block sums. `kb_end` is the block the split's last
 // slab ends in (ABLK: the scale the accumulators are carried in).
-template <int DTM, int DKS, bool ABLK>
+// One output element: bf16 (uint16_t, rounded as f32_to_bf16) or f32 (the same float, unrounded).
+template <typename CT>
+static __device__ __forceinline__ void m2d_put(CT* __restrict__ C, size_t i, float v) {
+  if constexpr (sizeof(CT) == 4) C[i] = v;
+  else C[i] = f32_to_bf16(v);
+}
+
+template <int DTM, int DKS, bool ABLK, typename CT = uint16_t>
 static __device__ __forceinline__ void m2d_epilogue(
     const v8f (&acc)[DTM], const float* __restrict__ As, int as_rs,
     const unsigned char* __restrict__ Wref, float* __restrict__ P, unsigned* __restrict__ cnt,
-    uint16_t* __restrict__ C, int M, int N, int ldc, int n0, int wave, int col, int kb8,
+    CT* __restrict__ C, int M, int N, int ldc, int n0, int wave, int col, int kb8,
     int ks, int kb_end, unsigned* s_last, float* sR) {
   constexpr int NTHR = R4D_M2D_DWN * 32, BND = R4D_M2D_DWN * 16;
   constexpr int ROWS = R4D_M2D_MTILE * DTM;
@@ -119,12 +131,19 @@ static __device__ __forceinline__ void m2d_epilogue(
 #pragma unroll
           for (int e = 0; e < 8; ++e)
             v[e] = ABLK ? acc[i][e] * sc[i] * rf[e] : acc[i][e] * rf[e] * sc[i];
-          m2d_u4 o;
-          o.x = bf16x2_rne_nan(v[0], v[1]);
-          o.y = bf16x2_rne_nan(v[2], v[3]);
-          o.z = bf16x2_rne_nan(v[4], v[5]);
-          o.w = bf16x2_rne_nan(v[6], v[7]);
-          *(m2d_u4*)(C + (size_t)m * ldc + nb) = o;
+          if constexpr (sizeof(CT) == 4) {
+            // the f32 output: the eight floats the bf16 pairs below round, as two 16-byte stores
+            m2d_f4* dst = (m2d_f4*)(C + (size_t)m * ldc + nb);
+            dst[0] = m2d_f4{v[0], v[1], v[2], v[3]};
+            dst[1] = m2d_f4{v[4], v[5], v[6], v[7]};
+          } else {
+            m2d_u4 o;
+            o.x = bf16x2_rne_nan(v[0], v[1]);
+            o.y = bf16x2_rne_nan(v[2], v[3]);
+            o.z = bf16x2_rne_nan(v[4], v[5]);
+            o.w = bf16x2_rne_nan(v[6], v[7]);
+            *(m2d_u4*)(C + (size_t)m * ldc + nb) = o;
+          }
         }
       }
     }
@@ -164,7 +183,7 @@ static __device__ __forceinline__ void m2d_epilogue(
       float sum = 0.f;
 #pragma unroll
       for (int k = 0; k < DKS; ++k) sum += P[((size_t)k * M + m) * N + nn];
-      C[(size_t)m * ldc + nn] = f32_to_bf16(sum * rf * (ABLK ? 1.f : As[(size_t)m * as_rs]));
+      m2d_put<CT>(C, (size_t)m * ldc + nn, sum * rf * (ABLK ? 1.f : As[(size_t)m * as_rs]));
     }
   }
 }
@@ -183,13 +202,13 @@ constexpr int m2d_waves(int dbk, int dtm, bool ablk) {
        : 6;
 }
 
-template <int DBK, int DKS, int DTM, bool NT, bool ABLK>
+template <int DBK, int DKS, int DTM, bool NT, bool ABLK, typename CT = uint16_t>
 __global__ __launch_bounds__(R4D_M2D_DWN * 32) R4D_WAVES(m2d_waves(DBK, DTM, ABLK))
 void r4d_gemm_m2xfp4a8_decode_kernel(
     const unsigned char* __restrict__ A, const float* __restrict__ As,
     const unsigned char* __restrict__ W, const unsigned char* __restrict__ Ws,
     const unsigned char* __restrict__ Wm, const unsigned char* __restrict__ Wref,
-    float* __restrict__ P, unsigned* __restrict__ cnt, uint16_t* __restrict__ C,
+    float* __restrict__ P, unsigned* __restrict__ cnt, CT* __restrict__ C,
     int M, int K, int N, int as_rs, int lda, int ldws, int ldc) {
   constexpr int DWN = R4D_M2D_DWN, BND = DWN * 16, NTHR = DWN * 32;
   constexpr int ROWS = R4D_M2D_MTILE * DTM;
@@ -296,8 +315,8 @@ void r4d_gemm_m2xfp4a8_decode_kernel(
     __syncthreads();
   }
   const int kb_end = s_hi > s_lo ? (k_hi - 1) >> 7 : 0;
-  m2d_epilogue<DTM, DKS, ABLK>(acc, As, as_rs, Wref, P, cnt, C, M, N, ldc, n0, wave, col, kb8, ks,
-                               kb_end, &s_last, sR);
+  m2d_epilogue<DTM, DKS, ABLK, CT>(acc, As, as_rs, Wref, P, cnt, C, M, N, ldc, n0, wave, col, kb8, ks,
+                                   kb_end, &s_last, sR);
 }
 
 // The one-fragment form (M <= 16), every single-sequence verify step. Same tile, fold and split as
@@ -305,13 +324,13 @@ void r4d_gemm_m2xfp4a8_decode_kernel(
 // this slab computes, keeping loads in flight across barriers; a thread takes four adjacent slots
 // (one 16 B load); and each row's reference exponent is read once. Bit-identical to the kernel
 // above.
-template <int DBK, int DKS, bool NT, bool ABLK>
+template <int DBK, int DKS, bool NT, bool ABLK, typename CT = uint16_t>
 __global__ __launch_bounds__(R4D_M2D_DWN * 32) R4D_WAVES(DBK == 64 ? 16 : 12)
 void r4d_gemm_m2xfp4a8_decode1_kernel(
     const unsigned char* __restrict__ A, const float* __restrict__ As,
     const unsigned char* __restrict__ W, const unsigned char* __restrict__ Ws,
     const unsigned char* __restrict__ Wm, const unsigned char* __restrict__ Wref,
-    float* __restrict__ P, unsigned* __restrict__ cnt, uint16_t* __restrict__ C,
+    float* __restrict__ P, unsigned* __restrict__ cnt, CT* __restrict__ C,
     int M, int K, int N, int as_rs, int lda, int ldws, int ldc) {
   constexpr int DTM = 1, VEC = 4;
   constexpr int DWN = R4D_M2D_DWN, BND = DWN * 16, NTHR = DWN * 32;
@@ -452,8 +471,8 @@ void r4d_gemm_m2xfp4a8_decode1_kernel(
     __syncthreads();
   }
   const int kb_end = s_hi > s_lo ? (k_hi - 1) >> 7 : 0;
-  m2d_epilogue<DTM, DKS, ABLK>(acc, As, as_rs, Wref, P, cnt, C, M, N, ldc, n0, wave, col, kb8, ks,
-                               kb_end, &s_last, sR);
+  m2d_epilogue<DTM, DKS, ABLK, CT>(acc, As, as_rs, Wref, P, cnt, C, M, N, ldc, n0, wave, col, kb8, ks,
+                                   kb_end, &s_last, sR);
 }
 
 namespace {
@@ -527,9 +546,12 @@ long m2d_partial_bytes(int M, int N, int ks) {
   return ks > 1 ? (long)ks * M * N * (long)sizeof(float) : 0;
 }
 
+// M2D_F32_MAX_M: the f32 output's row bound (four 16-row fragments; lever HMX's head is <= 64 rows).
+constexpr int M2D_F32_MAX_M = 64;
+
 void m2d_launch(long a, long ascale, long wq, long ws, long wm, long wref, long c, int M, int K,
                 int N, int KS, int BK, int NT, int as_group, int as_rs, long stream, long scratch,
-                long scratch_bytes, int lda, int ldws, int ldc) {
+                long scratch_bytes, int lda, int ldws, int ldc, bool cf32 = false) {
   // A caller reading windows of larger planes passes their row pitches; 0 means the plane's own
   // width, as r4d_gemm_mxfp4a8_nt_m64's launcher spells it.
   if (!lda) lda = K;
@@ -544,7 +566,11 @@ void m2d_launch(long a, long ascale, long wq, long ws, long wm, long wref, long 
   if (as_group != 0 && as_group != 128)
     throw std::runtime_error("r4d gemm_m2xfp4a8_decode: the activation scale is per row or per "
                              "128 of K");
-  const M2dPlan pl = m2d_plan(M, K, N, KS, BK, NT);
+  if (cf32 && (M > M2D_F32_MAX_M || as_group != 128))
+    throw std::runtime_error("r4d gemm_m2xfp4a8_decode: an f32 output takes M <= 64 on the per-(row, 128) "
+                             "activation scale grid");
+  // the f32 output runs unsplit at every M (see the header): KS 1 whatever the rule or the tunables say
+  const M2dPlan pl = m2d_plan(M, K, N, cf32 ? 1 : KS, BK, NT);
   const int ks = pl.ks, bk = pl.bk;
   if (ks != 1 && ks != 2 && ks != 4 && ks != 8 && ks != 16)
     throw std::runtime_error("r4d gemm_m2xfp4a8_decode: KS must be 1, 2, 4, 8 or 16");
@@ -568,6 +594,29 @@ void m2d_launch(long a, long ascale, long wq, long ws, long wm, long wref, long 
   auto Mp = (const unsigned char*)wm;
   auto Rp = (const unsigned char*)wref;
   auto Cp = (uint16_t*)c;
+  if (cf32) {
+    // ks is 1 here (m2d_plan's KS 1; its K % slab fix-up doubles only a split of 2) and ablk holds
+    if (ks != 1) throw std::runtime_error("r4d gemm_m2xfp4a8_decode: the f32 output's launch is split");
+    auto Cf = (float*)c;
+#define M2F_L(BK_, TM_, NT_)                                                                   \
+  hipLaunchKernelGGL((r4d_gemm_m2xfp4a8_decode_kernel<BK_, 1, TM_, NT_, true, float>), grid,  \
+                     block, 0, st, Ap, Sp, Wp, Zp, Mp, Rp, P, cnt, Cf, M, K, N, as_rs, lda,    \
+                     ldws, ldc)
+#define M2F_L1(BK_, NT_)                                                                       \
+  hipLaunchKernelGGL((r4d_gemm_m2xfp4a8_decode1_kernel<BK_, 1, NT_, true, float>), grid,      \
+                     block, 0, st, Ap, Sp, Wp, Zp, Mp, Rp, P, cnt, Cf, M, K, N, as_rs, lda,    \
+                     ldws, ldc)
+#define M2F_TM(BK_, NT_)                                                                       \
+  { switch (tm) { case 1: M2F_L1(BK_, NT_); break; case 2: M2F_L(BK_, 2, NT_); break;        \
+                  case 3: M2F_L(BK_, 3, NT_); break; default: M2F_L(BK_, 4, NT_); break; } }
+#define M2F_NT(BK_) { if (nt) M2F_TM(BK_, true) else M2F_TM(BK_, false) }
+    if (bk == 64) M2F_NT(64) else M2F_NT(128)
+#undef M2F_NT
+#undef M2F_TM
+#undef M2F_L1
+#undef M2F_L
+    return;
+  }
 #define M2D_L(BK_, KS_, TM_, NT_, AB_)                                                         \
   hipLaunchKernelGGL((r4d_gemm_m2xfp4a8_decode_kernel<BK_, KS_, TM_, NT_, AB_>), grid, block, 0,  \
                      st, Ap, Sp, Wp, Zp, Mp, Rp, P, cnt, Cp, M, K, N, as_rs, lda, ldws, ldc)
@@ -631,6 +680,11 @@ extern "C" int r4d_rad_gemm_m2xfp4a8_decode(const RadArgs* a, RadStream s) {
     int as_group = 0, as_rs = 1;
     rc = mx_ascale_grid(g, &as_group, &as_rs, mp.n);
     if (rc != RAD_OK) return rc;
+    /* lever HMX's M2 form (DRAFTER round 180): an f32 output (the DSpark head's logits) at M <= 64 on the (row, 128) grid,
+     * unsplit (the header); bf16 otherwise, as before */
+    const bool cf32 = g.y->dtype == RAD_F32;
+    if (!cf32 && g.y->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    if (cf32 && (g.M > M2D_F32_MAX_M || as_group != 128)) return R4D_NO(RAD_E_DTYPE);
     R4dMxDecCfg t;
     r4d_cfg_mxfp4_decode(a, &t);
     const long long kb = (g.K + 127) / 128;
@@ -644,10 +698,10 @@ extern "C" int r4d_rad_gemm_m2xfp4a8_decode(const RadArgs* a, RadStream s) {
             m2d_launch(r4d_addr(g.a) + p * g.K, r4d_addr(g.ascale) + (long)(p * kb * 4),
                        r4d_addr(g.b) + n0 * g.K / 2, r4d_addr(g.bscale) + n0,
                        r4d_addr(g.b) + meta0 + n0, r4d_addr(g.bref) + n0,
-                       r4d_addr(g.y) + n0 * 2,
+                       r4d_addr(g.y) + n0 * (cf32 ? 4 : 2),
                        (int)g.M, (int)g.K, (int)np, t.ks, t.bk, t.nt, as_group, as_rs,
                        (long)(uintptr_t)s, (long)(uintptr_t)a->scratch, (long)a->scratch_bytes,
-                       (int)(mp.lda ? mp.lda : g.K), (int)g.N, (int)g.N));
+                       (int)(mp.lda ? mp.lda : g.K), (int)g.N, (int)g.N, cf32));
     }
     return RAD_OK;
 }

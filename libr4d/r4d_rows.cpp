@@ -9363,7 +9363,8 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   "stored weight's tail; the split partial in the op's scratch",
   "e4m3 A with an f32 scale per row or per (row, 128), e2m1 W with an E8M0 scale per 32 K (bias "
   "folded) and a two-bit multiplier per 8 K folded into the element against a per-row reference, "
-  "bf16 C, fp32 accumulate",
+  "bf16 C (or f32 C at M <= 64 on the (row, 128) grid, unsplit: the same value unrounded), fp32 "
+  "accumulate",
   RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_MXDEC,
   ROW(cGemmM2xfp4A8Decode), ROW(tGemmMxfp4Decode), nullptr,
   nullptr, nullptr, r4d_rad_gemm_m2xfp4a8_decode, r4d_rad_gemm_m2xfp4a8_decode_scratch,

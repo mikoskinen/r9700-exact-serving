@@ -17918,6 +17918,70 @@ static void mx_perf(const Plugin& pl, int64_t N, int64_t K, int64_t M, int iters
             absent(ts[5]);
             std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K), PI("group", 32), PS("dtype", "m2xfp4") };
             perf_row(pl, row, ts, ps, d_w, wq.size(), copies, (double)(wq.size() + ws.size()), iters);
+            /* lever HMX's M2 form (DRAFTER round 180), R4D_MXD_F32=1: the decode row's f32 output (the DSpark head's logits) on
+             * the same operands -- every value's round-to-nearest-even bf16 = the bf16 output's bits (both unsplit at this
+             * shape); rows 0 .. m - 1 of an m-row launch = the M-row launch's (m = 1 .. M - 1); the tiled row refuses f32; then
+             * the f32 time beside the bf16 row's above. */
+            if (std::getenv("R4D_MXD_F32") && K % 128 == 0 && M <= 64) {
+                void* d_y32 = dalloc((size_t)(M * N * 4));
+                if (!d_y32) { std::printf("  m2 f32: hipMalloc failed\n"); continue; }
+                auto run = [&](int64_t m, bool f32) -> int {
+                    std::vector<RadTensor> t = ts;
+                    t[0] = T(d_a, RAD_F8E4M3, { m, K });
+                    t[1] = T(d_s, RAD_F32, { m, nkb });
+                    t[4] = f32 ? T(d_y32, RAD_F32, { m, N }) : T(d_y, RAD_BF16, { m, N });
+                    std::vector<RadParam> q = { PI("M", m), PI("N", N), PI("K", K), PI("group", 32), PS("dtype", "m2xfp4") };
+                    RadArgs a;
+                    std::memset(&a, 0, sizeof(a));
+                    a.t = t.data(); a.n_t = (int)t.size();
+                    a.p = q.data(); a.n_p = (int)q.size();
+                    a.world_size = 1;
+                    void* scr = nullptr;
+                    if (r->scratch) {
+                        const int64_t need = r->scratch(&a);
+                        if (need > 0) { scr = dalloc((size_t)need); a.scratch = scr; a.scratch_bytes = need; }
+                    }
+                    const int rc = r->launch(&a, nullptr);
+                    return rc != RAD_OK ? rc : (st_stream_sync(nullptr) == hipSuccess ? RAD_OK : -1);
+                };
+                if (!std::strcmp(row, "gemm_m2xfp4a8_tiled")) {
+                    const int rc = run(M, true);
+                    ok("HMX M2 f32 output: the tiled row refuses it", rc != RAD_OK, "rc " + std::to_string(rc));
+                    continue;
+                }
+                std::vector<uint16_t> yb((size_t)(M * N));
+                std::vector<float> yf((size_t)(M * N)), ym((size_t)(M * N));
+                int rc = run(M, false);
+                if (rc == RAD_OK) { st_memcpy(yb.data(), d_y, yb.size() * 2, hipMemcpyDeviceToHost); rc = run(M, true); }
+                if (rc != RAD_OK) { ok("HMX M2 f32 output: launches", false, "rc " + std::to_string(rc)); continue; }
+                st_memcpy(yf.data(), d_y32, yf.size() * 4, hipMemcpyDeviceToHost);
+                int64_t bad = 0, nz = 0;
+                for (size_t i = 0; i < yf.size(); ++i) { bad += h_to_bf16(yf[i]) != yb[i]; nz += yf[i] != 0.f; }
+                char nm[192];
+                std::snprintf(nm, sizeof nm, "HMX M2 f32 C rounds to the bf16 C, N=%lld K=%lld M=%lld (%lld values, %lld non-zero)",
+                              (long long)N, (long long)K, (long long)M, (long long)yf.size(), (long long)nz);
+                ok(nm, bad == 0, std::to_string(bad) + " differ");
+                int64_t mbad = 0, mrun = 0;
+                for (int64_t m = 1; m < M; ++m) {
+                    if (run(m, true) != RAD_OK) { ++mbad; continue; }
+                    ++mrun;
+                    st_memcpy(ym.data(), d_y32, (size_t)(m * N) * 4, hipMemcpyDeviceToHost);
+                    mbad += std::memcmp(ym.data(), yf.data(), (size_t)(m * N) * 4) != 0;
+                }
+                std::snprintf(nm, sizeof nm, "HMX M2 f32 C: rows of an m-row launch = the %lld-row launch's, m = 1..%lld (%lld launches)",
+                              (long long)M, (long long)(M - 1), (long long)mrun);
+                ok(nm, mbad == 0, std::to_string(mbad) + " launches differ");
+                /* the same launch twice: deterministic */
+                if (run(M, true) == RAD_OK) {
+                    st_memcpy(ym.data(), d_y32, ym.size() * 4, hipMemcpyDeviceToHost);
+                    ok("HMX M2 f32 C: a repeated launch is bit-identical", std::memcmp(ym.data(), yf.data(), ym.size() * 4) == 0, "differs");
+                }
+                std::vector<RadTensor> t32 = ts;
+                t32[4] = T(d_y32, RAD_F32, { M, N });
+                char lb[48];
+                std::snprintf(lb, sizeof lb, "%s f32", row);
+                perf_row(pl, row, t32, ps, d_w, wq.size(), copies, (double)(wq.size() + ws.size()), iters, 2, lb);
+            }
         }
     }
 }
