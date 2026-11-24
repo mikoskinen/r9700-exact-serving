@@ -18445,3 +18445,73 @@ TEST(ideas_vba_a_fixed_verify_budget_goes_to_the_highest_joint_survival) {
         CHECK(DstSwitches::set("draft_uni", 0));
     }
 }
+
+/* IDEAS track lever XCH (xhist.h, RADIANCE_DRAFT_XHIST; ~/gpu/ds41/tp8/ideas/STATE.md item 8; HYPERFLARE-IDEAS row 13): beside a
+ * head drafting chains, the draft hybrid consults a ring of other requests' VALIDATED outputs when the request's own lookup has
+ * no long match. A decodes a run S of 40 fresh tokens; B's prompt ends with S's first 10 and B emits S[10]: B's own text has no
+ * earlier occurrence, so with the ring B verifies S's continuation (S[11..14], the whole window, ngram); NEGATIVE CONTROL: no ring
+ * -> the head's proposal. */
+TEST(ideas_xch_the_hybrid_copies_another_requests_validated_output) {
+    for (int arm = 0; arm < 2; ++arm) {   /* 0 ring on, 1 off */
+        if (arm == 0) setenv("RADIANCE_DRAFT_XHIST", "4096", 1); else unsetenv("RADIANCE_DRAFT_XHIST");
+        Fixture f;
+        adaptive_fixture(f, 4);
+        f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        CHECK_OK(f.start());
+        unsetenv("RADIANCE_DRAFT_XHIST");
+        CHECK_EQ(f.sch.set_draft_hybrid(1), 1);
+        CHECK_EQ(f.sch.set_draft_hybrid_match(8), 8);
+        CHECK_EQ(f.sch.decoded_history().on(), arm == 0);
+        std::vector<int32_t> S;
+        for (int i = 0; i < 40; ++i) S.push_back(50000 + 7 * i);
+        const uint64_t a = f.submit(64, 400);                 /* prompt 1000 + i: nothing of S */
+        uint64_t b = 0;
+        int ai = 0, bi = 10;
+        auto commit_next = [&]() {
+            const StepPlan& p = f.sch.plan();
+            std::vector<int32_t> acc(p.e.size(), 0), t(p.e.size(), 0);
+            std::vector<uint8_t> e(p.e.size(), 0);
+            for (size_t i = 0; i < p.e.size(); ++i) {
+                if (p.e[i].seq == a) t[i] = p.e[i].produces_token ? S[(size_t)std::min(ai++, 39)] : 0;
+                else t[i] = p.e[i].produces_token ? S[(size_t)std::min(bi++, 39)] : 0;
+            }
+            Scheduler::StepResult res;
+            res.n_seq = (int)p.e.size();
+            res.n_accepted = acc.data();
+            res.token = t.data();
+            res.eos = e.data();
+            CHECK_OK(f.sch.commit(res));
+        };
+        for (int k = 0; k < 60 && ai < 40; ++k) { REQUIRE(f.sch.step() != nullptr); commit_next(); }
+        REQUIRE(ai >= 40);
+        if (arm == 0) CHECK(f.sch.decoded_history().runs >= 1);
+        auto rq = std::make_unique<Request>();
+        rq->id = f.next_id++;
+        rq->max_tokens = 400;
+        for (int i = 0; i < 90; ++i) rq->prompt.push_back(20000 + i);
+        for (int i = 0; i < 10; ++i) rq->prompt.push_back(S[(size_t)i]);
+        b = rq->id;
+        CHECK_OK(f.sch.add(std::move(rq)));
+        for (int k = 0; k < 20 && f.sch.find(b)->output.empty(); ++k) { REQUIRE(f.sch.step() != nullptr); commit_next(); }
+        REQUIRE(!f.sch.find(b)->output.empty());
+        CHECK_EQ(f.sch.find(b)->output[0], S[10]);
+        int32_t head[4] = { 21, 22, 23, 24 };
+        CHECK_OK(f.sch.set_draft(b, head, 4));
+        CHECK_OK(f.sch.set_draft(a, head, 4));
+        REQUIRE(f.sch.step() != nullptr);
+        const StepEntry* eb = nullptr;
+        for (const StepEntry& e : f.sch.plan().e) if (e.seq == b) eb = &e;
+        REQUIRE(eb != nullptr);
+        if (arm == 0) {
+            CHECK(eb->ngram);
+            CHECK_EQ(eb->n_spec, 4);
+            CHECK_EQ(eb->draft[0], S[11]);
+            CHECK_EQ(eb->draft[3], S[14]);
+            CHECK(f.sch.xh_used() >= 1);
+        } else {
+            CHECK(!eb->ngram);                               /* NEGATIVE CONTROL: the head's */
+            CHECK_EQ(eb->draft[0], 21);
+        }
+        commit_next();
+    }
+}

@@ -612,6 +612,11 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
         dp.borrow = env_int("RADIANCE_DRAFT_LEND_BORROW", 0, 1, 0) == 1;
         hybrid_ = env_int("RADIANCE_DRAFT_HYBRID", 0, 1, 0) == 1;
         hybrid_match_ = env_int("RADIANCE_DRAFT_HYBRID_MATCH", 1, 256, LookupGate::kLongMatch);
+        /* IDEAS lever XCH: the cross-request history's ring (tokens; 0 = none), consulted only by the hybrid */
+        xh_.configure(env_int("RADIANCE_DRAFT_XHIST", 0, 1 << 24, 0));
+        if (xh_.on())
+            RAD_INFO("draft hybrid (IDEAS lever XCH): a ring of %d validated output tokens across requests, 8- / 4-gram index, "
+                     "consulted where a request's own lookup has no long match", env_int("RADIANCE_DRAFT_XHIST", 0, 1 << 24, 0));
         if (dp.depth0 && !dp.adapt)
             RAD_INFO("RADIANCE_DRAFT_DEPTH0=1: depth 0 acts only under the adaptive window, which "
                      "is off (--draft-window)");
@@ -1192,6 +1197,7 @@ bool Scheduler::publish_prefix(SchedReq& s) {
 void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool defer_free,
                               bool publish, int status, const char* why) {
     ++step_finished_;
+    if (xh_.on()) xh_flush(s, true);   /* IDEAS lever XCH: the rest of its output into the cross-request history */
     /* Publish before freeing: this is the only moment the whole prefix is both computed and still
      * owned. insert() takes its own KV references, so the blocks survive the free below. Cancelled
      * and failed requests are published too; their prompts were computed, and a client that hangs
@@ -1552,7 +1558,37 @@ int Scheduler::lookup_into(SchedReq& s, int depth, int32_t* out, int* match, int
     const int n = s.ngram_ix.propose(seq, cfg_.spec_ngram_min, cfg_.spec_ngram_max, depth, out, &m,
                                      match_cap);
     *match = n > 0 && m > 0 ? m : 0;
+    /* IDEAS lever XCH: no long match in the request's own text -- the latest one in other requests' validated outputs, the
+     * whole window or nothing (a longer verified match than the own one wins) */
+    if (xh_.on() && *match < match_cap) {
+        std::vector<int32_t> tail;
+        const int64_t L = std::min<int64_t>(seq.size(), 256);
+        tail.reserve((size_t)L);
+        for (int64_t i = seq.size() - L; i < seq.size(); ++i) tail.push_back(seq[i]);
+        int32_t xo[RAD_SCHED_MAX_SPEC];
+        int xm = 0;
+        const int xn = xh_.propose(tail.data(), L, depth, xo, &xm, match_cap);
+        if (xn == depth && xm > *match) {
+            for (int d = 0; d < depth; ++d) out[d] = xo[d];
+            *match = xm;
+            ++const_cast<Scheduler*>(this)->xh_used_;
+            return depth;
+        }
+    }
     return n;
+}
+
+/* IDEAS lever XCH: a request's new output into the cross-request history as one run (with up to 7 of its earlier tokens as
+ * context), every 32 tokens and at its end */
+void Scheduler::xh_flush(SchedReq& s, bool final) {
+    if (!s.req) return;
+    const Request& r = *s.req;
+    const int64_t n = (int64_t)r.output.size();
+    if (n - s.xh_done < (final ? 1 : 32)) return;
+    const int64_t ctx = std::min<int64_t>(7, s.xh_done);
+    const int64_t from = s.xh_done - ctx;
+    xh_.append(r.output.data() + from, n - from, ctx);
+    s.xh_done = n;
 }
 
 int Scheduler::debug_oracle_ids(int64_t n, int depth, int32_t* out) const {
@@ -5772,6 +5808,7 @@ int Scheduler::commit(StepResult& res) {
                                   : "no end-of-generation id among the drafts");
         }
         committed_.push_back({e.seq, (uint64_t)r.output.size(), r.state == ReqState::Running});
+        if (xh_.on()) xh_flush(s, false);   /* IDEAS lever XCH */
     }
 
     m_.prefill_tokens += step_prefill_tok_;
