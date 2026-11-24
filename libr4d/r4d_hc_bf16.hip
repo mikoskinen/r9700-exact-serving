@@ -10037,7 +10037,7 @@ extern "C" int r4d_kv_fix_set(int on);
 extern "C" int r4d_fn4_switch_fn(const char* name, int value) {
     if (!name) return 0;
     if (!std::strcmp(name, "chain_rows")) {   /* IDEAS lever CRW (r4d_chain.h): families chained up to kR4dChainWideRows */
-        if (value < 0 || value > 31) return -1;
+        if (value < 0 || value > kChainRowsMax) return -1;
         r4d_chain_rows_mask().store(value, std::memory_order_relaxed);
         return 1;
     }

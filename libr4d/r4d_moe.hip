@@ -2202,13 +2202,15 @@ static_assert(kGatherWideSlots <= kWave, "slot j is read off lane j");
 /* VAR (tp8 loop P35): the grid -- 0 tokens on x, column groups on y (the form as it was); 1 column groups on x, tokens on y (a
  * token group's whole rows run in consecutive workgroups); 2 one workgroup a token group, each wave walking its token's column
  * groups in order. Every column's arithmetic is the same in all three: the same bytes. */
-template <uint32_t NW, bool F32 = false, uint32_t VAR = 0>
-__global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
+/* IDEAS lever CRW (r4d_chain.h kChainGather): the body in a __device__ function, so the chained twin's every block reaches
+ * r4d_chain_done after a wave leaves early; the plain kernel is the same code it was. */
+template <uint32_t NW, bool F32, uint32_t VAR>
+__device__ __forceinline__ void gather_wide_body(
     const uint16_t* __restrict__ ye, const void* __restrict__ ew,
     const int32_t* __restrict__ inv, uint16_t* __restrict__ y,
     uint32_t M, uint32_t n, uint32_t top_k, uint32_t ye_ld, uint32_t ew_ld, uint32_t y_ld,
     const uint16_t* __restrict__ sh, const uint16_t* __restrict__ sg,
-    uint32_t sh_ld, uint32_t sg_ld, int sig) { R4D_IKA_ENTRY();
+    uint32_t sh_ld, uint32_t sg_ld, int sig) {
     const uint32_t lane = threadIdx.x % kWave;
     const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(threadIdx.x / kWave));
     const uint32_t t = (VAR == 1 ? blockIdx.y : blockIdx.x) * NW + wave;
@@ -2296,6 +2298,26 @@ __global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
     }
     *(uint4*)(y + (size_t)t * y_ld + c) = make_uint4(o[0], o[1], o[2], o[3]);
     }   /* the column groups (one for VAR 0 / 1) */
+}
+template <uint32_t NW, bool F32 = false, uint32_t VAR = 0>
+__global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
+    const uint16_t* __restrict__ ye, const void* __restrict__ ew,
+    const int32_t* __restrict__ inv, uint16_t* __restrict__ y,
+    uint32_t M, uint32_t n, uint32_t top_k, uint32_t ye_ld, uint32_t ew_ld, uint32_t y_ld,
+    const uint16_t* __restrict__ sh, const uint16_t* __restrict__ sg,
+    uint32_t sh_ld, uint32_t sg_ld, int sig) { R4D_IKA_ENTRY();
+    gather_wide_body<NW, F32, VAR>(ye, ew, inv, y, M, n, top_k, ye_ld, ew_ld, y_ld, sh, sg, sh_ld, sg_ld, sig);
+}
+template <uint32_t NW, bool F32 = false, uint32_t VAR = 0>
+__global__ __launch_bounds__(NW * kWave) void r4dchain_gather_wide(
+    const uint16_t* __restrict__ ye, const void* __restrict__ ew,
+    const int32_t* __restrict__ inv, uint16_t* __restrict__ y,
+    uint32_t M, uint32_t n, uint32_t top_k, uint32_t ye_ld, uint32_t ew_ld, uint32_t y_ld,
+    const uint16_t* __restrict__ sh, const uint16_t* __restrict__ sg,
+    uint32_t sh_ld, uint32_t sg_ld, int sig) {
+    r4d_chain_wait();
+    gather_wide_body<NW, F32, VAR>(ye, ew, inv, y, M, n, top_k, ye_ld, ew_ld, y_ld, sh, sg, sh_ld, sg_ld, sig);
+    r4d_chain_done();
 }
 
 /* ================================================================== scale_rows
@@ -3354,14 +3376,21 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
             R4D_MOE_CHK();
             return RAD_OK;
         }
-        hipLaunchKernelGGL((gather_wide_kernel<NW>), dim3((unsigned)((M + NW - 1) / NW), gw),
-                           dim3(NW * kWave), 0, (hipStream_t)s,
-                           (const uint16_t*)ye->data, (const void*)ew->data, inv,
-                           (uint16_t*)Y->data, (uint32_t)M, (uint32_t)n, (uint32_t)top_k,
-                           (uint32_t)ye_ld, (uint32_t)ew_ld, (uint32_t)y_ld,
-                           sh ? (const uint16_t*)sh->data : nullptr,
-                           sh ? (const uint16_t*)sg->data : nullptr,
-                           (uint32_t)sh_ld, (uint32_t)sg_ld, sig);
+        /* IDEAS lever CRW bit 5: the chained twin where the row carries `chain` (its rows join the list only under the start
+         * env's bit 5) and the mask's band takes M; unset = the plain kernel as before. */
+        const bool gch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_gather_ok(M);
+#define R4D_GWN_LAUNCH(K)                                                                                              \
+        hipLaunchKernelGGL((K<NW>), dim3((unsigned)((M + NW - 1) / NW), gw),                                           \
+                           dim3(NW * kWave), 0, (hipStream_t)s,                                                        \
+                           (const uint16_t*)ye->data, (const void*)ew->data, inv,                                      \
+                           (uint16_t*)Y->data, (uint32_t)M, (uint32_t)n, (uint32_t)top_k,                              \
+                           (uint32_t)ye_ld, (uint32_t)ew_ld, (uint32_t)y_ld,                                           \
+                           sh ? (const uint16_t*)sh->data : nullptr,                                                   \
+                           sh ? (const uint16_t*)sg->data : nullptr,                                                   \
+                           (uint32_t)sh_ld, (uint32_t)sg_ld, sig)
+        if (gch) R4D_GWN_LAUNCH(r4dchain_gather_wide);
+        else R4D_GWN_LAUNCH(gather_wide_kernel);
+#undef R4D_GWN_LAUNCH
         R4D_MOE_CHK();
         return RAD_OK;
     }
