@@ -957,6 +957,11 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
                      (long long)t.agr[0], (long long)t.agr[1], (long long)t.agr[2]);
         }
     }
+    {   /* tp8 loop D93 (lever FWS): the prefix cache's LRU walks -- how many, the entries they visited, the calls answered without
+         * one (F87: a futile gate call = two walks over every entry a live sequence shares, ~144 ms each at c32 AgentX) */
+        const std::string ws = pc_iface_ ? pc_iface_->walk_summary() : std::string();
+        if (!ws.empty()) RAD_INFO("two-node pipeline: %s", ws.c_str());
+    }
     {   /* tp8 loop D89 (lever DLH, fn4 draft_dcap_n + 200): each decode lane's head depth under draft_dcap_n's rows -- the cycles,
          * those whose head depth in force cut the window under the deepest stop (D7's choice, not a sequence's stop), those the
          * hold set, and the cycles by head depth; printed where a lane ran the adaptive window under those rows */

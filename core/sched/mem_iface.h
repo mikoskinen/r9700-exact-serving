@@ -241,6 +241,8 @@ struct IPrefixCache {
      * falls. */
     virtual int64_t evictions() const = 0;
     virtual int64_t ckpt_evictions() const = 0;
+    /* tp8 loop D93 (lever FWS, RADIANCE_PC_WALK_SKIP=1): the LRU walks' line (PrefixCache::walk_summary); empty = nothing to say */
+    virtual std::string walk_summary() const { return {}; }
     /* ckpt_evictions by reason, and reservations that found nothing to give up
      * (PrefixCache::Stats). */
     struct CkptCounts { int64_t retired = 0, lru = 0, refused = 0; };
@@ -563,6 +565,9 @@ struct PCBinding final : IPrefixCache {
         return n;
     }
     int64_t evictions() const override { return m->stats().evictions; }
+    std::string walk_summary() const override {   /* tp8 loop D93 */
+        return m->walk_skip() || m->walk_counts().walks > 0 ? m->walk_summary() : std::string();
+    }
     int64_t ckpt_evictions() const override { return m->stats().ckpt_evictions; }
     CkptCounts ckpt_counts() const override {
         const auto& st = m->stats();

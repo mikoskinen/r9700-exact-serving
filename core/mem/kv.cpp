@@ -744,7 +744,10 @@ void KVManager::drop_block(int32_t g, int32_t b) {
         if (rc == 2) ++cache_only_[(size_t)g];
         else if (rc == 1) { --cache_only_[(size_t)g]; cached_[(size_t)g][(size_t)b] = 0; }
     }
-    if (--rc != 0) return;
+    if (--rc != 0) {
+        if (rc == 1) ++one_holder_drops_;   /* tp8 loop D93 (lever FWS) */
+        return;
+    }
     auto& fl = free_blocks_[(size_t)g];
     fl.push_back(b);
     std::push_heap(fl.begin(), fl.end(), std::greater<int32_t>());
