@@ -103,6 +103,7 @@
     "pcn_vec_rd_kernel",
     "pcn_words_kernel",
     "post_collapse_norm_kernel",
+    "psf_owin_kernel",
     "psf_qwin_kernel",
     "quant_group8_kernel",
     "quant_group_kernel",
