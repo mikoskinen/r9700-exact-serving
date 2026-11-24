@@ -12339,7 +12339,8 @@ TEST(d94_gpb_refuses_a_hit_prompts_reasks_without_an_eviction) {
                 gate_ev = g != std::string::npos && g < e ? std::atoll(llog.c_str() + g + 6) : 0;
                 gpb = d88_after(llog, " room-gate refusals asked no eviction");
             }
-            const bool start_line = llog.find("lever GPB") != std::string::npos;
+            /* the start line's own words (the D88 run line names 'lever GPB' in every form) */
+            const bool start_line = llog.find("its re-asks with a hit too (tp8 loop D94 lever GPB)") != std::string::npos;
             fprintf(stderr, "    D94 %-26s gate %-2s%s: pool %lld tokens, F' %zu tokens (S %zu), L %zu; %d of %zu differ, %d failed; AGR refused %lld; "
                             "gate evict calls %lld; GPB refusals %lld; KV-copy checks %lld, %lld differ; %zu E lines\n",
                     a.name, fm.first, fm.second ? " + FWS" : "", phi, set.f.size(), set.s.size(), set.l.size(), differ, ref.tok.size(), failed,
