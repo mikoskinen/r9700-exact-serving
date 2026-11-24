@@ -26577,7 +26577,7 @@ static void kvres_bench(const Plugin& pl, int calls) {
     std::memset(host, 0x5a, (size_t)(B * BB));
     vic_set(1);
     for (double fx : FX) {
-    if (fix_set) fix_set(fx > 0.5 ? 1 : 0);
+    if (fix_set) fix_set((int)(fx + 0.5));   /* lever CRF (round 67): 2 = KVX + 4b rotations as one walk each */
     for (double fl : FL) {
         flat_set((int)(fl + 0.5));   /* lever KVM (round 66): 2 = step 2 in its own launch on many workgroups */
         for (double mm : Ms) {
@@ -26686,7 +26686,7 @@ static void kvres_bench(const Plugin& pl, int calls) {
                 std::string phs;
                 for (int j = 1; j < 14; ++j) phs += fmt(" %s %.1f", nm[j], p50(ph[(size_t)j]));
                 std::printf("KVRES fix %d flat %d M %lld miss %.3f: claims p50 %.0f placed %.0f | call us p50 stamped %.1f served %.1f | in-kernel %.1f |%s | state %016llx\n",
-                            fx > 0.5 ? 1 : 0, (int)(fl + 0.5), (long long)M, mf, p50(nclaims), p50(nplaced), p50(ev_st), p50(ev_sv), p50(ph[0]), phs.c_str(),
+                            (int)(fx + 0.5), (int)(fl + 0.5), (long long)M, mf, p50(nclaims), p50(nplaced), p50(ev_st), p50(ev_sv), p50(ph[0]), phs.c_str(),
                             (unsigned long long)hsh);
                 dfree_all();
                 if (bad) { (void)hipHostFree(host); return; }

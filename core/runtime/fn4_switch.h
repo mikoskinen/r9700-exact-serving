@@ -990,6 +990,10 @@
  *                   one -- step 3b's free count also counts step 4b's unstamped slots and their largest heat (4b keeps its pass only
  *                   after a heat above 3), and 4b's CLOCK rotations list their victims in coalesced windows from the hand, stopping
  *                   at the window that holds the last one; the same placement, maps, heats, counters and rewritten selection; 0 today
+ *                   + 2 (lever CRF, Qwen loop round 67): 1 with each 4b CLOCK rotation's victim list AND its heat halving in ONE walk
+ *                   of 8,192-slot windows (kv_rot_fused: a slot's halving at its own visit, stopping at the rotation's last victim;
+ *                   the window counts summed by one wave's shuffle scan) instead of the list's walk then a second sweep over its
+ *                   reach; acts where 4b runs (kvs_vic 1); the same placement, maps, heats, counters and selection
  *                                                                                                  RADIANCE_FN4_KVS_FIX
  *   sched_bi_srpt   scheduler (qfn-on-ds lever SRB, Qwen loop round 58, QUEUE Q113): under sched_bi_chunk 5 the lone prefill step
  *                   goes to the prompt with the FEWEST ROWS LEFT -- among the running prefills (rows to its prompt's end) and, where

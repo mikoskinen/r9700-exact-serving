@@ -240,6 +240,99 @@ __device__ __forceinline__ int kv_compact_win(int h0, int slots, int* out, int c
     return total;
 }
 
+/* lever CRF (fn4 kvs_fix 2, Qwen loop round 67; kvr2: 4b's rotations + re-point 52.6 us of a 208.9-us call at M 64 / 2 % misses,
+ * the call's largest phase after lever KVM's lookups): ONE 4b CLOCK rotation as one walk -- kv_compact_win's victim list and the
+ * rotation's heat halving in the same visit of each slot, instead of the list's walk and then a second sweep over its reach.
+ * A slot at rotated position r is LIVE when not stamped this call; a live slot is TAKEN (pred) when it holds no block of the id
+ * space or its heat is 0, else it is WARM -- exactly the slots the sweep halves (`old` in [0, blocks), heat > 0, not stamped).
+ * The sweep's reach is every position before the rotation's last victim (lim, the cap-th taken slot's r) or the whole ring when
+ * fewer than `cap` are taken: so every warm slot of a window walked BEFORE the window that reaches cap is halved, and in that
+ * window the warm slots with r < lim. Each slot is visited once a rotation and nothing else writes a heat during it, so the
+ * halved value is the sweep's (kv_heat_down of the heat it would re-read); the taken list, its order, the return value and the
+ * walk's stop are kv_compact_win's. U windows of kThreads slots a walk step (U = kCrfU: more loads in flight, fewer barriers;
+ * the over-read past the cap is reads only), the window's (u, wave) counts summed by ONE wave's scan (a lane U consecutive
+ * counts, a 5-step shuffle scan) instead of thread t summing the t counts before it. s_lim: one shared int (the last victim's
+ * r, written by the one thread that holds it). Callers stamp the victims after it returns, as with kv_compact_win. */
+constexpr int kCrfU = 8;
+template <int U>
+__device__ __forceinline__ int kv_rot_fused(int h0, int slots, int* out, int cap, int tid, int* s_cnt, int* s_off, int* s_lim,
+                                            const int32_t* __restrict__ slot_block, int32_t* __restrict__ slot_state,
+                                            int sst_ld, int epoch, int blocks) {
+    constexpr int NW = kThreads / 32;
+    constexpr int NC = U * NW;   /* counts a window, index u * NW + wave = r ascending */
+    constexpr int PL = NC / 32;  /* counts a lane of the scanning wave */
+    static_assert(kThreads % 32 == 0 && NC % 32 == 0 && NC + 1 <= kThreads, "kv_rot_fused: the window's counts fit s_cnt / s_off");
+    const int lane = tid & 31, wv = tid >> 5;
+    int total = 0;
+    for (int base = 0; base < slots; base += kThreads * U) {
+        bool take[U], warm[U];
+        int qq[U], hh[U];
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const int r = base + u * kThreads + tid;
+            int q = h0 + r;
+            if (q >= slots) q -= slots;
+            qq[u] = q;
+            take[u] = false;
+            warm[u] = false;
+            hh[u] = 0;
+            if (r < slots) {
+                const int sq = slot_state[(size_t)q * sst_ld];
+                const int old = slot_block[q];
+                const int hq = slot_state[(size_t)q * sst_ld + 1];
+                const bool live = sq != epoch;
+                const bool hot = old >= 0 && old < blocks && hq > 0;
+                take[u] = live && !hot;
+                warm[u] = live && hot;
+                hh[u] = hq;
+            }
+        }
+        unsigned bal[U];
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            bal[u] = (unsigned)__builtin_amdgcn_ballot_w32(take[u]);
+            if (lane == 0) s_cnt[u * NW + wv] = __builtin_popcount(bal[u]);
+        }
+        __syncthreads();
+        if (tid < 32) {
+            int v[PL];
+            int s = 0;
+#pragma unroll
+            for (int j = 0; j < PL; ++j) { v[j] = s_cnt[lane * PL + j]; s += v[j]; }
+            int x = s;   /* inclusive scan of the lanes' sums */
+#pragma unroll
+            for (int d = 1; d < 32; d <<= 1) {
+                const int t = __shfl(x, lane >= d ? lane - d : lane, 32);
+                if (lane >= d) x += t;
+            }
+            int e = x - s;
+#pragma unroll
+            for (int j = 0; j < PL; ++j) { s_off[lane * PL + j] = e; e += v[j]; }
+            if (lane == 31) s_off[NC] = x;
+        }
+        __syncthreads();
+        const int wt = s_off[NC];
+        const bool last = total + wt >= cap;   /* the window that holds the cap-th taken slot (total < cap here) */
+#pragma unroll
+        for (int u = 0; u < U; ++u)
+            if (take[u]) {
+                const int pos = total + s_off[u * NW + wv] + __builtin_popcount(bal[u] & ((1u << lane) - 1u));
+                if (pos < cap) out[pos] = qq[u];
+                if (pos == cap - 1) *s_lim = base + u * kThreads + tid;
+            }
+        if (last) __syncthreads();   /* uniform: every thread reads the same total and wt */
+        const int lim = last ? *s_lim : slots;
+#pragma unroll
+        for (int u = 0; u < U; ++u)
+            if (warm[u] && base + u * kThreads + tid < lim)
+                slot_state[(size_t)qq[u] * sst_ld + 1] = kv_heat_down(hh[u]);
+        total += wt;
+        __syncthreads();   /* the next window rewrites s_cnt / s_off; out[] and the halved heats seen by every thread */
+        if (total >= cap) break;
+    }
+    return total;
+}
+
 /* fn4 kvs_flat (Qwen loop round 52, QUEUE Q101; rad_fn4_switch("kvs_flat"), RADIANCE_FN4_KVS_FLAT at start; 0 = today):
  * steps 2 and 7 over the flat entry space, kFlatU entries a thread in flight. The entry's block, or -1 when the entry is
  * past the launch, past its row's nsel, or names no block of the id space (the row loop's `continue`s). */
@@ -367,6 +460,10 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     __shared__ int s_hpre, s_lkp;
     /* fn4 kvs_vic: step 4's hand-off to 4b */
     __shared__ int s_kc, s_hand, s_vovf, s_vser, s_vavail, s_vheat;
+    /* lever CRF (kvs_fix 2 = Fix + the launch's vic bit 2): a rotation's last victim position (kv_rot_fused) */
+    __shared__ int s_crf_lim;
+    const bool crf = Fix && (vic & 2) != 0;
+    (void)crf;
     __shared__ int s_cnt[kThreads], s_off[kThreads];
     /* The claim list, `cap` ids of dynamic LDS (kv_claim_cap), in LDS because the sort reads every
      * element from every thread; the placed miss list stays in the row's scratch. The entry cache
@@ -826,7 +923,14 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
                 const int want_n = nc - got;
                 int* const out = miss_slot + kc + got;
                 int n;
+                bool fused = false;
                 if constexpr (Fix) {
+                    /* lever CRF (kvs_fix 2): the list and this rotation's halving in one walk (kv_rot_fused) */
+                    if (crf) {
+                        n = kv_rot_fused<kCrfU>(hc, slots, out, want_n, tid, s_cnt, s_off, &s_crf_lim, slot_block, slot_state,
+                                                sst_ld, epoch, blocks);
+                        fused = true;
+                    } else
                     /* kvs_fix: the same list, stopping near the hand; the slot's three words loaded together */
                     n = kv_compact_win(hc, slots, out, want_n, tid, s_cnt, s_off, [&](int q) {
                         const int sq = slot_state[(size_t)q * sst_ld];
@@ -842,7 +946,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
                 });
                 const int take = n < want_n ? n : want_n;
                 /* the sweep's reach this rotation: all of it, or up to (not including) its last victim */
-                const int lim = n >= want_n ? (out[take - 1] - hc + slots) % slots : slots;
+                const int lim = fused ? 0 : n >= want_n ? (out[take - 1] - hc + slots) % slots : slots;   /* CRF: halved in its walk */
                 for (int r = tid; r < lim; r += kThreads) {
                     int q = hc + r;
                     if (q >= slots) q -= slots;
@@ -1125,14 +1229,16 @@ static int r4d_kv_resolve_emit(long sel, long nsel, long res, long slot_block, l
      * a launch whose M * pitch passes them keeps the row loops (none does: max_tok x 513) */
     const bool fl = flat && entries + (long long)kThreads * kFlatU <= (long long)INT32_MAX;
     const bool stamp = g_kv_stamp.load(std::memory_order_relaxed) != 0;
-    /* fn4 kvs_fix (lever KVX): kv_resolve_kernel<.., .., true> */
+    /* fn4 kvs_fix (lever KVX): kv_resolve_kernel<.., .., true>; 2 (lever CRF) = the same instance with the launch's vic bit 2
+     * (4b's rotations as one walk each, kv_rot_fused) -- only where 4b runs at all (kvs_vic on) */
     const bool fx = fix != 0;
+    const int vk = vic ? (vic | (fix >= 2 ? 2 : 0)) : 0;
 #define KV_EMIT_(F, S, X) return kv_resolve_emit_t<F, S, X>(sel, nsel, res, slot_block, slot_state, ctl, host, cache, \
                                                           miss_block, miss_slot, M, blocks, slots, pitch, bbytes, sst_ld, \
-                                                          cap, ecache, vic, stream)
+                                                          cap, ecache, vk, stream)
 #define KV_EMIT_KVM_(S, X) return kv_resolve_emit_t<true, S, X, true>(sel, nsel, res, slot_block, slot_state, ctl, host, \
                                                                       cache, miss_block, miss_slot, M, blocks, slots, pitch, \
-                                                                      bbytes, sst_ld, cap, ecache, vic, stream)
+                                                                      bbytes, sst_ld, cap, ecache, vk, stream)
     /* lever KVM (kvs_flat 2; the shim checked its rows and scratch): the lookup launch, then the one-workgroup kernel */
     if (kvm && fl) {
         if (stamp) { if (fx) KV_EMIT_KVM_(true, true); KV_EMIT_KVM_(true, false); }
@@ -1216,21 +1322,24 @@ extern "C" int r4d_kv_flat_set(int on) {
 /* fn4 kvs_fix (Qwen loop round 54, QUEUE Q105, lever KVX; RADIANCE_FN4_KVS_FIX, rad_fn4_switch("kvs_fix")): 1 = the passes over
  * every ring slot cut to one (kv_resolve_kernel<.., .., true>: 3b's pass also counts 4b's unstamped slots and largest heat; 4b's
  * CLOCK rotations stop near the hand), 0 = today. The same placement, maps, counters and rewritten selection either way. A launch
- * parameter `fix` overrides it (the host emulator's tests). */
+ * parameter `fix` overrides it (the host emulator's tests). Lever CRF (Qwen loop round 67): 2 = 1 with each 4b rotation's list
+ * and heat halving in one walk (kv_rot_fused); env and launch values above 2 read as 2 (they read as 1 before round 67). */
 static std::atomic<int> g_kv_fix{-1};
 static int kv_fix(const RadArgs* a) {
     int v = g_kv_fix.load(std::memory_order_relaxed);
     if (v < 0) {
         const char* e = std::getenv("RADIANCE_FN4_KVS_FIX");
-        const int on = (e && *e && std::atoi(e) > 0) ? 1 : 0;
+        const int x = (e && *e) ? std::atoi(e) : 0;
+        const int on = x <= 0 ? 0 : x >= 2 ? 2 : 1;
         int want = -1;
         g_kv_fix.compare_exchange_strong(want, on, std::memory_order_relaxed);
         v = g_kv_fix.load(std::memory_order_relaxed);
     }
-    return (int)r4d_geti_or(a, "fix", v) ? 1 : 0;
+    const long long f = r4d_geti_or(a, "fix", v);
+    return f <= 0 ? 0 : f >= 2 ? 2 : 1;
 }
 extern "C" int r4d_kv_fix_set(int on) {
-    if (on < 0 || on > 1) return -1;
+    if (on < 0 || on > 2) return -1;
     g_kv_fix.store(on, std::memory_order_relaxed);
     return 1;
 }

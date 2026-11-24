@@ -213,6 +213,9 @@ void ref_resolve(Fix& f) {
  * slots. */
 int g_flat = 0;   /* fn4 kvs_flat (Qwen loop round 52): the launch parameter `flat` every fixture runs with */
 int g_fix = 0;    /* fn4 kvs_fix (Qwen loop round 54, lever KVX): the launch parameter `fix` every fixture runs with */
+/* fn4 kvs_vic (Qwen loop round 67): the launch parameter `vic` every fixture runs with -- 1 = the served AgentX form's 4a / 4b
+ * victim lists (RADIANCE_FN4_KVS_VIC=1), where levers KVX's windowed lists and CRF's fused walk act; 0 = the serial scan */
+int g_vic = 0;
 int64_t g_kvm_need = 0;   /* lever KVM: the scratch the hook asked for at the last call (above today's at kvs_flat 2) */
 int g_kvm_short = 0;      /* lever KVM: kvs_flat 2 calls whose hook size had no KVM area */
 int dev_resolve(Fix& f) {
@@ -229,7 +232,7 @@ int dev_resolve(Fix& f) {
                        tens(f.ctl.data(), RAD_I32, { 16 }),
                        tens(f.host.data(), RAD_U8, { f.blocks, f.bbytes }),
                        tens(f.pool.data(), RAD_U8, { f.slots, f.bbytes }) };
-    RadParam p[8]{};
+    RadParam p[9]{};
     p[0] = { "M", RAD_P_INT, f.M };
     p[1] = { "blocks", RAD_P_INT, f.blocks };
     p[2] = { "slots", RAD_P_INT, f.slots };
@@ -238,11 +241,12 @@ int dev_resolve(Fix& f) {
     p[5] = { "flat", RAD_P_INT, g_flat };
     p[6] = { "fix", RAD_P_INT, g_fix };
     p[7] = { "kvm_min", RAD_P_INT, 1 };   /* lever KVM at every fixture's row count (the shim's floor is 16 rows) */
+    p[8] = { "vic", RAD_P_INT, g_vic };
     RadArgs a{};
     a.t = t;
     a.n_t = 8;
     a.p = p;
-    a.n_p = 8;
+    a.n_p = 9;
     const int64_t need = r4d_rad_kv_resolve_scratch(&a);
     if (need > (int64_t)scratch.size() * 4) scratch.assign((size_t)((need + 3) / 4) + 2, 0);
     a.scratch = scratch.data();
@@ -596,6 +600,54 @@ int run_all() {
         f.nsel = { 4 };
         fails += check("KVX: a heat above 3 keeps 4b's check pass", f);
     }
+    /* lever CRF (round 67, kvs_fix 2: each 4b rotation's list and halving in ONE walk of 8,192-slot windows): where the walk
+     * stops, the halving must stop at the last victim -- not at the window's end. */
+    ++cases;
+    {
+        /* a 20,000-slot full ring at heat 2, cold slots at rotated positions 100, 5,000, 9,000 and 12,345 from the hand, three
+         * misses: rotation 1 takes the first three; every warm slot before r 9,000 (2 -> 1) is halved, none after it -- also not
+         * the ones in the same 8,192..16,383 window after it, nor the fourth cold slot. */
+        Fix f;
+        f.shape(1, 40000, 20000, 8, 8);
+        for (int64_t s = 0; s < 20000; ++s) { f.resident(s, s); f.sst[(size_t)(2 * s + 1)] = 2; }
+        f.ctl[1] = 777;
+        for (int64_t r : { 100, 5000, 9000, 12345 }) f.sst[(size_t)(2 * ((777 + r) % 20000) + 1)] = 0;
+        f.ctl[0] = 11;
+        f.sel = { 30001, 30002, 30003, 4, 5, 6, 7, 8 };
+        f.nsel = { 8 };
+        fails += check("CRF: the last victim inside a window, warm after it kept", f);
+    }
+    ++cases;
+    {
+        /* the last victim on a window's last slot (r 8,191) and the next window's first (r 8,192) cold too: the walk stops
+         * after the first window; the hand wraps (it sits 50 slots before the ring's end) */
+        Fix f;
+        f.shape(1, 40000, 20000, 8, 8);
+        for (int64_t s = 0; s < 20000; ++s) { f.resident(s, s); f.sst[(size_t)(2 * s + 1)] = 1 + (int32_t)(s % 3); }
+        f.ctl[1] = 19950;
+        for (int64_t r : { 7, 30, 8191, 8192, 8193 }) f.sst[(size_t)(2 * ((19950 + r) % 20000) + 1)] = 0;
+        f.ctl[0] = 3;
+        f.sel = { 30001, 30002, 30003, 2, 19960 };
+        f.nsel = { 5 };
+        fails += check("CRF: the last victim on a window's last slot, wrapped hand", f);
+    }
+    ++cases;
+    {
+        /* more misses than cold slots: rotation 1 takes the three cold ones and halves the whole ring (3 -> 1, 1 -> 0);
+         * rotation 2 takes the former 1s at rotated 3,000, 4,000, ... from the hand, its 8th (r 10,000) in its SECOND window,
+         * where its halving stops (a slot naming no block of the id space at heat > 0 is a state libref reads otherwise:
+         * no legal call writes one, so no fixture holds one) */
+        Fix f;
+        f.shape(1, 40000, 20000, 16, 8);
+        for (int64_t s = 0; s < 20000; ++s) { f.resident(s, s); f.sst[(size_t)(2 * s + 1)] = 3; }
+        f.ctl[1] = 4321;
+        for (int64_t k = 0; k < 10; ++k) f.sst[(size_t)(2 * ((4321 + 3000 + 1000 * k) % 20000) + 1)] = 1;
+        for (int64_t r : { 2, 11500, 19998 }) f.sst[(size_t)(2 * ((4321 + r) % 20000) + 1)] = 0;
+        f.ctl[0] = 21;
+        f.sel = { 30001, 30002, 30003, 30004, 30005, 30006, 30007, 30008, 30009, 30010, 30011, 1, 2, 3 };
+        f.nsel = { 14 };
+        fails += check("CRF: two rotations, the second stopping in its 2nd window", f);
+    }
     std::printf("%d of %d fixtures match libref\n", cases - fails, cases);
     return fails ? 1 : 0;
 }
@@ -604,14 +656,17 @@ int run_all() {
 
 int main() {
     int fails = 0;
-    for (int fx = 0; fx < 2; ++fx)
+    for (int vc = 0; vc < 2; ++vc)
+    for (int fx = 0; fx < 3; ++fx)
         for (int fl = 0; fl < 3; ++fl) {
             g_flat = fl;
             g_fix = fx;
-            std::printf("kvs_flat %d (%s), kvs_fix %d (%s)\n", fl,
+            g_vic = vc;
+            std::printf("kvs_vic %d, kvs_flat %d (%s), kvs_fix %d (%s)\n", vc, fl,
                         fl == 2 ? "lever KVM: step 2 in a launch of its own on many workgroups, step 7 flat"
                         : fl ? "steps 2 / 7 over the flat entry space" : "the row loops",
-                        fx, fx ? "lever KVX: one pass over the ring, windowed CLOCK lists" : "today's passes");
+                        fx, fx == 2 ? "lever CRF: KVX with each 4b rotation's list and halving in one walk"
+                        : fx ? "lever KVX: one pass over the ring, windowed CLOCK lists" : "today's passes");
             fails += run_all();
             if (fl == 2 && (g_kvm_need <= 0 || g_kvm_short)) {
                 std::printf("  FAIL lever KVM: %d call(s) whose scratch hook gave no KVM area\n", g_kvm_short); ++fails; }
