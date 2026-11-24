@@ -14,6 +14,7 @@
 #pragma once
 #include "batch.h"
 #include "draft.h"
+#include "xhist.h"
 #include "lookup.h"
 #include "metrics.h"
 #include "ngram.h"
@@ -134,6 +135,8 @@ struct SchedReq {
     /* IDEAS lever VBA (fn4 draft_vba): this sequence's conditional acceptance by draft position (0 = not yet measured: the
      * prior), fed by every verify of a head proposal whatever the window policy */
     float      vba_a[RAD_SCHED_MAX_SPEC] = {};
+    /* IDEAS lever XCH: this request's output tokens already in the cross-request history (DecodedHistory) */
+    int64_t    xh_done = 0;
     /* The proposal the step being planned carries came from prompt lookup (StepEntry::ngram). */
     bool       draft_ngram = false;
     /* Prompt lookup's index over prompt ++ output (ngram.h), built at the sequence's first lookup
@@ -1023,6 +1026,15 @@ private:
     int           bi_lone_run_ = 0;        /* IDEAS lever KPC: lone prefill steps in a row beside decoding sequences */
     int64_t       kpc_n_[2] = {};          /* IDEAS lever KPC: decode turns deferred (a lone piece instead), decode turns taken */
     int64_t       vba_n_[3] = {};          /* IDEAS lever VBA: steps allocated, drafts cut, steps at two depths or more */
+    /* IDEAS lever XCH (xhist.h; RADIANCE_DRAFT_XHIST = ring tokens at start, 0 = none): validated outputs across requests for
+     * the draft hybrid's lookup; xh_flush moves a request's new output in (runs of >= 32, the rest when it ends) */
+    DecodedHistory xh_;
+    int64_t       xh_used_ = 0;              /* hybrid proposals taken from the cross-request history */
+    void          xh_flush(SchedReq& s, bool final);
+public:
+    const DecodedHistory& decoded_history() const { return xh_; }
+    int64_t       xh_used() const { return xh_used_; }
+private:
     /* IDEAS lever VBA: the joint-survival allocation of a step's draft rows (cap_rows) and the estimate's update (commit) */
     void          vba_observe(SchedReq& s, int32_t n_spec, int32_t accepted);
     /* qfn-on-ds lever SRB (fn4 sched_bi_srpt): the waiting prompt this BI5 lone step admits (-1: the queue's head, as
