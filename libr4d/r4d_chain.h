@@ -138,7 +138,7 @@ constexpr long long kR4dChainMaxRows = 32;
  * is whether a wide decode step drops the barrier bit in front of them, which the measured stamps price per family (agx48, c32,
  * a 128-row trunk pass: idle before hc_write 392 us, router 203 us, qk_norm_rope_gate 99 us of 3.93 ms idle in 50.26 ms). A
  * family is chosen by its own A / B on the step's time (Hyperflare's per-kernel winners on layer time), not by this file. */
-constexpr long long kR4dChainWideRows = 128;
+constexpr long long kR4dChainWideRows = 256;   /* Qwen's decode passes: 128 rows at 32 sequences, 160 at depth 4 (SDF's kQwenSdfRows) */
 /* The mask: bits 0-4 the families lifted past 32 rows; bit 5 (kChainGather) the MoE gather's chained form (r4d_moe.hip
  * r4dchain_gather_wide, new with CRW: today the gather has none) at <= 32 rows and in the lifted band -- its rows join the chained
  * list only when the START env carries bit 5 (r4d_rows.cpp rad_kernel_chain), a POST then turns the form on / off; bits 6-7 the
@@ -152,11 +152,11 @@ inline std::atomic<int>& r4d_chain_rows_mask() {
 }
 inline bool r4d_chain_band_ok(long long rows, int mask) {
     const int code = (mask >> 6) & 3;
-    const long long lo = code == 3 ? kR4dChainWideRows : kR4dChainMaxRows + 1 + 32LL * code;
+    const long long lo = code == 3 ? 128 : kR4dChainMaxRows + 1 + 32LL * code;
     return rows >= lo && rows <= kR4dChainWideRows;
 }
 inline bool r4d_chain_rows_ok(long long rows, int fam = 0) {
-    if (rows <= kR4dChainMaxRows) return true;
+    if (rows <= kR4dChainMaxRows) return true;   /* today's rule; a lifted family chains up to kR4dChainWideRows */
     if (fam == 0) return false;
     const int m = r4d_chain_rows_mask().load(std::memory_order_relaxed);
     return (m & fam) != 0 && r4d_chain_band_ok(rows, m);
