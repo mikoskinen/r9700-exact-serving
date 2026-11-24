@@ -701,6 +701,38 @@ __global__ __launch_bounds__(256) void gg_il6_flush_kernel(const uint4* p, long 
     for (long long i = (long long)blockIdx.x * 256 + threadIdx.x; i < n; i += (long long)gridDim.x * 256) { const uint4 v = p[i]; a ^= v.x ^ v.y ^ v.z ^ v.w; }
     if (a == 0x9e3779b9u) o[0] = a;
 }
+/* Lever HSS (DRAFTER track 24.11.2026 round 195): one slab half's staged chunks of gg_wk3_kernel's half-slab map -- chunk i (flat
+ * f = 256 i + tid) stages into half f / (128 NX) (even NX: i < NX / 2 is half 0); the store writes the chunk and its group sums (a
+ * group's 16 / 32 values sit in lanes f ^ 1 / f ^ 2 of one row, as in the stock map), the load fetches slab t's chunk. Helpers of
+ * their own so the stock instances' source is unchanged. */
+template <int NX>
+__device__ __forceinline__ bool gg_hss_in(int i, int hf, int tid) {
+    if constexpr (NX % 2 == 0) return (i < NX / 2 ? 0 : 1) == hf;
+    else return (256 * i + tid) / (128 * NX) == hf;
+}
+template <int NX>
+__device__ __forceinline__ void gg_hss_load(int hf, int t, int tid, r4d_u32x4* xr, const uint16_t* const* xsrc) {
+#pragma unroll
+    for (int i = 0; i < NX; ++i)
+        if (gg_hss_in<NX>(i, hf, tid)) xr[i] = *(gg_gu128)(const void*)(xsrc[i] + t * kWmS);
+}
+template <int NX, typename W>
+__device__ __forceinline__ void gg_hss_store(int hf, int tid, const r4d_u32x4* xr, const int* xdo, const int* xgo, uint16_t* Xs, float* Xg) {
+#pragma unroll
+    for (int i = 0; i < NX; ++i) {
+        if (!gg_hss_in<NX>(i, hf, tid)) continue;
+        *(r4d_u32x4*)(void*)(Xs + xdo[i]) = xr[i];
+        if constexpr (W::XG > 0) {
+            float sm = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) sm += bf16w_lo(xr[i][k]) + bf16w_hi(xr[i][k]);
+            sm += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(sm), 0xB1, 0xF, 0xF, false));
+            if constexpr (W::XG == 32)
+                sm += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(sm), 0x4E, 0xF, 0xF, false));
+            Xg[xgo[i]] = W::XGK * sm;
+        }
+    }
+}
 /* AB (DRAFTER track 20.11.2026 round 30, BENCH ablation only, env R4D_WK3_AB; outputs are NOT the part order under AB != 0): which
  * part of a slab costs the call -- bit 1 no weight loads in the K loop (the prologue's words reused), bit 2 no per-slab activation
  * staging (the two block barriers, the LDS store and the next slab's global load: slab 0's staging reused), bit 4 no math (no A
@@ -756,13 +788,11 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) { R4D_IKA_ENTRY
     /* chunk i = run (i / NM) at its slab, tile row (i % NM) * 16 + (tid >> 4), values 8 (tid & 15); a row past M stages the last */
     const uint16_t* xsrc[NX];
     int xdo[NX], xgo[NX];
-    int xhf[HS && NX % 2 != 0 ? NX : 1];   /* HSS, odd NX: chunk i's half (wave-uniform) */
     if constexpr (HS) {
 #pragma unroll
         for (int i = 0; i < NX; ++i) {   /* lever HSS: flat chunk f = 256 i + tid; half f / (128 NX), row (f mod 128 NX) / 8, values 64 half + 8 (f mod 8) */
             const int f = 256 * i + tid, hf = f / (128 * NX), g = f - hf * (128 * NX), R = g >> 3;
             const int run = R / BMr, row = R - run * BMr, kc = 64 * hf + (g & 7) * 8;
-            if constexpr (NX % 2 != 0) xhf[i] = hf;
             xsrc[i] = A.x[mi] + (long long)min(r0 + row, r1 - 1) * A.x_ld[mi] + kc + (long long)run * SW * kWmS;
             xdo[i] = (run * BMr + row) * kWmXP + kc;
             xgo[i] = (kc / (W::XG > 0 ? W::XG : 1)) * BM + run * BMr + row;
@@ -776,11 +806,6 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) { R4D_IKA_ENTRY
         xgo[i] = ((tid & 15) * 8 / (W::XG > 0 ? W::XG : 1)) * BM + run * BMr + row;
     }
     }
-    /* lever HSS: chunk i stages into half hf (even NX: i < NX / 2 is half 0, at compile time) */
-    auto inhalf = [&](int i, int hf) -> bool {
-        if constexpr (NX % 2 == 0) return (i < NX / 2 ? 0 : 1) == hf;
-        else return xhf[HS && NX % 2 != 0 ? i : 0] == hf;
-    };
     r4d_u32x4 xr[NX];
     /* PRO 1: the norm scale of each live row (gg_wk_kernel's prologue over up to 16 NM rows); the gain's octets a run */
     __shared__ float s_ws[PRO == 1 ? 16 * NM : 1][8], s_sc[PRO == 1 ? 16 * NM : 1];
@@ -851,29 +876,6 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) { R4D_IKA_ENTRY
                     }
                 }
             }
-            *(r4d_u32x4*)(void*)(Xs + xdo[i]) = xr[i];
-            if constexpr (W::XG > 0) {
-                float sm = 0.0f;
-#pragma unroll
-                for (int k = 0; k < 4; ++k) sm += bf16w_lo(xr[i][k]) + bf16w_hi(xr[i][k]);
-                sm += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(sm), 0xB1, 0xF, 0xF, false));
-                if constexpr (W::XG == 32)
-                    sm += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(sm), 0x4E, 0xF, 0xF, false));
-                Xg[xgo[i]] = W::XGK * sm;
-            }
-        }
-    };
-    /* lever HSS: one half's chunks -- loads of slab t / stores (+ the group sums: a group's 16 / 32 values sit in lanes f ^ 1 / f ^ 2
-     * of one row, as in the stock map) */
-    auto xload_h = [&](int hf, int t) {
-#pragma unroll
-        for (int i = 0; i < NX; ++i)
-            if (inhalf(i, hf)) xr[i] = *(gg_gu128)(const void*)(xsrc[i] + t * kWmS);
-    };
-    auto xstore_h = [&](int hf) {
-#pragma unroll
-        for (int i = 0; i < NX; ++i) {
-            if (!inhalf(i, hf)) continue;
             *(r4d_u32x4*)(void*)(Xs + xdo[i]) = xr[i];
             if constexpr (W::XG > 0) {
                 float sm = 0.0f;
@@ -1117,10 +1119,10 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) { R4D_IKA_ENTRY
                  * barrier every wave has also stored its half 1 of slab t (after the previous slab's step-7 barrier), so step 4's A
                  * fragment is read here, not a step ahead (r195a: read before it, a fast wave raced a slow wave's half-1 store) */
                 lds_barrier();
-                if (t + 1 < SW) xstore_h(0);
+                if (t + 1 < SW) gg_hss_store<NX, W>(0, tid, xr, xdo, xgo, Xs, Xg);
 #pragma unroll
                 for (int mt = 0; mt < NM; ++mt) af[C ^ 1][mt] = *(const r4d_u32x4*)(const void*)(xa + mt * 16 * kWmXP + W::xoff(J + 1, h));
-                if (t + 2 < SW) xload_h(0, t + 2);
+                if (t + 2 < SW) gg_hss_load<NX>(0, t + 2, tid, xr, xsrc);
                 __builtin_amdgcn_sched_barrier(0);
             }
         });
@@ -1128,8 +1130,8 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) { R4D_IKA_ENTRY
         /* the one buffer: every wave done reading slab t, then slab t + 1 in, then slab t + 2's loads */
         if constexpr (HS) {   /* lever HSS: the same for half 1; half 0 of slab t + 1 is in since before this barrier */
             lds_barrier();
-            if (t + 1 < SW) xstore_h(1);
-            if (t + 2 < SW) xload_h(1, t + 2);
+            if (t + 1 < SW) gg_hss_store<NX, W>(1, tid, xr, xdo, xgo, Xs, Xg);
+            if (t + 2 < SW) gg_hss_load<NX>(1, t + 2, tid, xr, xsrc);
         } else if constexpr ((AB & 2) == 0) {
             lds_barrier();
             xstore();
