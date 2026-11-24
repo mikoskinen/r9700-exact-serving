@@ -15807,3 +15807,86 @@ TEST(d101_tape_cap_posted_in_flight_reaches_both_nodes_and_serves_one_process_to
         }
     }
 }
+
+/* tp8 loop D102 (the Qwen line's F72 rule + lever UNR3 on the pair's prefix cache, RADIANCE_PREFIX_UNREST on the leader): the
+ * Qwen F79 / F81 load through the pair -- two prompts with a shared 200-token head sent at once (each computes its own copy;
+ * the first to publish pins it under its snapshots), then each re-sent twice -- on the llama with window snapshots
+ * (RADIANCE_LLAMA_TEST_SWA=24, --checkpoint-interval 64): every reply = one process's tokens in every arm; mode 0 (control):
+ * no D102 line; mode 3 at 2 lanes W(0,2) and at BEST's shape (4 lanes BG 2 W(2,4)): the start report names UNR3, the second
+ * publisher keeps its own head as an overlay of its snapshots (an overlay line, no retire line), and the lanes note's F72 line
+ * counts the overlay; mode 1 at 2 lanes: the second publisher's snapshots over the shared head are retired (a retire line).
+ * The host backend's rows are one byte pattern whatever the step shape, so here the copies never differ: this is the
+ * mechanism on the pair (the follower reads its layers at the overlay's block ids), mem_test d102_f81 is the block-level rule. */
+TEST(d102_unr3_on_the_pair_keeps_one_process_tokens_over_a_shared_head) {
+    REQUIRE(world().ok);
+    const std::vector<int32_t> head = prompt_ids(11, 200);
+    std::vector<int32_t> a = head, b = head;
+    for (int32_t t : prompt_ids(12, 150)) a.push_back(t);
+    for (int32_t t : prompt_ids(13, 170)) b.push_back(t);
+    const std::vector<std::string> swa = { "RADIANCE_LLAMA_TEST_SWA=24" };
+    const std::vector<std::string> ck = { "--checkpoint-interval", "64" };
+    std::vector<int32_t> ra, rb;
+    {
+        Serving one;
+        REQUIRE(one.start("", cat({ "--max-num-seqs", "6" }, ck), swa));
+        ra = complete(one.port, a, 24);
+        rb = complete(one.port, b, 24);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    CHECK(!ra.empty());
+    CHECK(!rb.empty());
+    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
+                                             "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                                             "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_LONG_BG=2" };
+    struct Arm { const char* name; const char* cut; int lanes; int mode; bool best; };
+    for (const Arm m : { Arm{ "2 lanes W(0,2)", "0,2", 2, 0, false }, Arm{ "2 lanes W(0,2)", "0,2", 2, 3, false },
+                         Arm{ "4 lanes BG 2 W(2,4)", "2,4", 4, 3, true }, Arm{ "2 lanes W(0,2)", "0,2", 2, 1, false } }) {
+        std::vector<std::string> env = cat(cat(kSplitEnv, swa), { "RADIANCE_PP_NODE_IDLE=1" });
+        if (m.mode) env.push_back("RADIANCE_PREFIX_UNREST=" + std::to_string(m.mode));
+        if (m.best) env = cat(env, kBest);
+        Serving sv;
+        REQUIRE(sv.start(m.cut, cat({ "--max-num-seqs", "6", "--pp-lanes", std::to_string(m.lanes) }, ck), env));
+        std::vector<int32_t> ga, gb;
+        {
+            auto fa = std::async(std::launch::async, [&] { return complete(sv.port, a, 24); });
+            auto fb = std::async(std::launch::async, [&] { return complete(sv.port, b, 24); });
+            ga = fa.get();
+            gb = fb.get();
+        }
+        const std::vector<int32_t> ga2 = complete(sv.port, a, 24), gb2 = complete(sv.port, b, 24);
+        const std::vector<int32_t> ga3 = complete(sv.port, a, 24), gb3 = complete(sv.port, b, 24);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        int differ = 0;
+        differ += (ga == ra ? 0 : 1) + (ga2 == ra ? 0 : 1) + (ga3 == ra ? 0 : 1);
+        differ += (gb == rb ? 0 : 1) + (gb2 == rb ? 0 : 1) + (gb3 == rb ? 0 : 1);
+        const size_t ov = count_of(llog, "this request's own copies stay beside them"),
+                     retired = count_of(llog, "computed from its own copy, retired (tp8 loop D102)"),
+                     elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
+        std::string note = "-";
+        if (const size_t at = llog.rfind("prefix cache F72 (tp8 loop D102"); at != std::string::npos)
+            note = llog.substr(at, llog.find('\n', at) - at);
+        fprintf(stderr, "    D102 %s mode %d: %d of 6 replies differ from one process; overlay lines %zu, retire lines %zu, E %zu\n      %s\n",
+                m.name, m.mode, differ, ov, retired, elines, note.c_str());
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(elines, (size_t)0);
+        if (m.mode == 0) {
+            CHECK_EQ(ov, (size_t)0);
+            CHECK_EQ(retired, (size_t)0);
+            CHECK_EQ(note, std::string("-"));
+        } else if (m.mode == 3) {
+            CHECK(llog.find("RADIANCE_PREFIX_UNREST=3 (tp8 loop D102, the Qwen line's lever UNR3)") != std::string::npos);
+            CHECK(ov >= 1);
+            CHECK_EQ(retired, (size_t)0);
+            long long ovs = -1;
+            if (const size_t q = note.find("UNR3: "); q != std::string::npos) (void)std::sscanf(note.c_str() + q, "UNR3: %lld overlays", &ovs);
+            CHECK(ovs >= 1);
+        } else {
+            CHECK_EQ(ov, (size_t)0);
+            CHECK(retired >= 1);
+        }
+    }
+}
