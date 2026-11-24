@@ -19225,10 +19225,14 @@ TEST(host_spin_the_switch_takes_n_and_sites_and_starts_off) {
     for (int s : sites) CHECK_EQ(fn4::host_spin_ns(s), (int64_t)0);
     std::string err;
     for (int v : { 0, 1, 255, 256, 4095, 4096, 8191 }) CHECK(fn4::check("host_spin", v, &err));   /* tp8 loop D91: + 4096 = lever SAI */
-    for (int v : { -1, 8192, 100000 }) {
+    /* tp8 loop D91b (lever SAI's load bound): + 8192 x L, L 1 .. 63, only with + 4096 */
+    for (int v : { 4096 + 8192, 8191 + 8192 * 63, 4096 + 8192 * 7, 4096 + 20 + 256 * fn4::kSpinBarrier + 8192 * 4 })
+        CHECK(fn4::check("host_spin", v, &err));
+    for (int v : { -1, 8192, 100000, 8192 * 7, 8191 + 8192 * 64, 4095 + 8192 * 2 }) {
         CHECK(!fn4::check("host_spin", v, &err));
         CHECK(err.find("host_spin takes N + 256 x M") != std::string::npos);
         CHECK(err.find("lever SAI") != std::string::npos);
+        CHECK(err.find("load bound") != std::string::npos);
     }
     CHECK(!fn4::ship_after_issue());
     CHECK(DstSwitches::set("host_spin", 20));
@@ -19276,6 +19280,19 @@ TEST(host_spin_the_switch_takes_n_and_sites_and_starts_off) {
     for (int s : sites) CHECK_EQ(fn4::host_spin_ns(s), (int64_t)0);
     CHECK(DstSwitches::set("host_spin", 0));
     CHECK(!fn4::ship_after_issue());
+    /* tp8 loop D91b: the bound reads L; N / M as before; no bound without the SAI bit (refused, above) or at L 0 */
+    CHECK_EQ(fn4::ship_after_bound(), 0);
+    CHECK(DstSwitches::set("host_spin", 4096 + 8192 * 7));
+    CHECK(fn4::ship_after_issue());
+    CHECK_EQ(fn4::ship_after_bound(), 7);
+    for (int s : sites) CHECK_EQ(fn4::host_spin_ns(s), (int64_t)0);
+    CHECK(DstSwitches::set("host_spin", 4096 + 5 + 256 * fn4::kSpinFrame + 8192 * 63));
+    CHECK_EQ(fn4::ship_after_bound(), 63);
+    CHECK_EQ(fn4::host_spin_ns(fn4::kSpinFrame), (int64_t)500000);
+    CHECK(!DstSwitches::set("host_spin", 8192 * 3));
+    CHECK_EQ(fn4::ship_after_bound(), 63);   /* a refused value leaves the switch as it was */
+    CHECK(DstSwitches::set("host_spin", 0));
+    CHECK_EQ(fn4::ship_after_bound(), 0);
 }
 
 /* tp8 loop P60 (RADIANCE_PREFIX_RESET_TRIM=1, read at init): a reset drops the same entries, returns the same count and

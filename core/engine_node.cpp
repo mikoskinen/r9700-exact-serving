@@ -1124,8 +1124,24 @@ int Engine::pp_ship_after() {
 std::string Engine::pp_sai_text() const {
     return fmt("%lld whole heads issued before their frame was sent (lever SAI, fn4 host_spin + 4096, tp8 loop D91; host_spin %d now): "
                "the drafter builds + frame sent after the ranks' issue %.3f ms a head on average (%lld builds); %lld heads shipped first "
-               "(a KV-copy check owed before the frame)", (long long)pp_sai_n_, fn4::host_spin(),
-               pp_sai_n_ ? pp_sai_ms_ / (double)pp_sai_n_ : 0.0, (long long)pp_sai_builds_, (long long)pp_sai_kv_);
+               "(a KV-copy check owed before the frame); %lld heads shipped first over the load bound (lever SAI's + 8192 x L, tp8 loop "
+               "D91b; L %d now)", (long long)pp_sai_n_, fn4::host_spin(),
+               pp_sai_n_ ? pp_sai_ms_ / (double)pp_sai_n_ : 0.0, (long long)pp_sai_builds_, (long long)pp_sai_kv_,
+               (long long)pp_sai_over_, fn4::ship_after_bound());
+}
+
+/* tp8 loop D91b (lever SAI's load bound, fn4 host_spin + 8192 x L with + 4096): SAI acts on a head only while the decode lanes' last
+ * steps decoded <= L sequences in all (Scheduler::decoded_seqs over the lanes that are not BG -- lever MLB's / D49b's load); above
+ * it the head ships first, as without SAI, counted. L 0: no bound. Timing only (rule A, as SAI). */
+bool Engine::pp_sai_load_ok() {
+    const int L = fn4::ship_after_bound();
+    if (L <= 0) return true;
+    int64_t dec = 0;
+    for (int q = 0; q < n_lanes_; ++q)
+        if (!lanes_.is_bg(q)) dec += sched_of(q).decoded_seqs();
+    if (dec <= L) return true;
+    ++pp_sai_over_;
+    return false;
 }
 
 /* tp8 dev M9: pp_ship(b, true, lane) in two halves -- the drafter builds queued and the step's frame made now (at the step's
