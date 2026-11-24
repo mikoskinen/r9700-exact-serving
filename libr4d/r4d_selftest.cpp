@@ -17863,6 +17863,63 @@ static void mx_perf(const Plugin& pl, int64_t N, int64_t K, int64_t M, int iters
                              d_w, wq.size(), copies, (double)(wq.size() + ws.size()), iters);
         }
     }
+    /* R4D_MXD_M2=1 (DRAFTER round 179, lever HMX's fallback priced): the M2XFP4 rows at the same shape -- the weight blob
+     * holds codes + meta (m2xfp4a8_numeric's planes: mxfp4_fill's codes / exponents, the meta full range), streamed from
+     * DRAM as rotated copies, on the same per-(row, 128) activation grid. Timing only. */
+    if (std::getenv("R4D_MXD_M2")) {
+        for (const char* row : { "gemm_m2xfp4a8_decode", "gemm_m2xfp4a8_tiled" }) {
+            dfree_all();
+            const RadKernelInfo* r = find(pl, row);
+            if (!r || !r->layout || !r->relayout) { std::printf("  %-22s row or hooks absent\n", row); continue; }
+            Planes p;
+            rad_enc_clear(&p.enc);
+            rad_enc_copy_str(p.enc.scheme, "m2xfp4");
+            rad_enc_add_plane(&p.enc, "codes", RAD_FP4E2M1, 1, 1);
+            rad_enc_add_plane(&p.enc, "scale", RAD_E8M0, 1, 32);
+            rad_enc_add_plane(&p.enc, "meta", RAD_U8, 1, 32);
+            p.size(N, K);
+            const int ic = p.find("codes"), is = p.find("scale"), im = p.find("meta");
+            mxfp4_fill(p, ic, is, N, K, 0x71u, true);
+            for (int64_t i = 0; i < (int64_t)p.data[(size_t)im].size(); ++i)
+                p.data[(size_t)im][(size_t)i] = (uint8_t)st_mix32((uint32_t)i ^ 0x4d2eu);
+            std::vector<RadParam> lp = { PI("N", N), PI("K", K), PI("group", 32) };
+            std::vector<uint8_t> wq, ws, wr;
+            if (stored(r, lp, 2, p, { "codes", "meta" }, &wq) != RAD_OK || stored(r, lp, 3, p, { "scale" }, &ws) != RAD_OK ||
+                stored(r, lp, 6, p, { "scale" }, &wr) != RAD_OK) {
+                std::printf("  %-22s relayout refused\n", row);
+                continue;
+            }
+            const int64_t nkb = (K + 127) / 128;
+            std::vector<uint8_t> ha((size_t)(M * K));
+            std::vector<float> as((size_t)(M * nkb));
+            for (int64_t i = 0; i < M; ++i) {
+                for (int64_t c = 0; c < nkb; ++c) as[(size_t)(i * nkb + c)] = 0.002f * (float)(1 + (i + c) % 97);
+                for (int64_t k = 0; k < K; ++k) rad_store_f32(ha.data(), RAD_F8E4M3, i * K + k, mxfp4_act(i, k, 0x3cu));
+            }
+            const int copies = (int)std::max<int64_t>(2, (256ll << 20) / (int64_t)wq.size() + 1);
+            void* d_a = dalloc(ha.size());
+            void* d_s = dalloc(as.size() * 4);
+            void* d_w = dalloc(wq.size() * (size_t)copies);
+            void* d_e = dalloc(ws.size());
+            void* d_r = dalloc(wr.size());
+            void* d_y = dalloc((size_t)(M * N * 2));
+            if (!d_a || !d_s || !d_w || !d_e || !d_r || !d_y) { std::printf("  %-22s hipMalloc failed\n", row); continue; }
+            st_memcpy(d_a, ha.data(), ha.size(), hipMemcpyHostToDevice);
+            st_memcpy(d_s, as.data(), as.size() * 4, hipMemcpyHostToDevice);
+            for (int c = 0; c < copies; ++c)
+                st_memcpy((uint8_t*)d_w + (size_t)c * wq.size(), wq.data(), wq.size(), hipMemcpyHostToDevice);
+            st_memcpy(d_e, ws.data(), ws.size(), hipMemcpyHostToDevice);
+            st_memcpy(d_r, wr.data(), wr.size(), hipMemcpyHostToDevice);
+            std::vector<RadTensor> ts = {
+                T(d_a, RAD_F8E4M3, { M, K }), T(d_s, RAD_F32, { M, nkb }),
+                T(d_w, RAD_U8, { (int64_t)wq.size() }), T(d_e, RAD_U8, { (int64_t)ws.size() }),
+                T(d_y, RAD_BF16, { M, N }), T(nullptr, RAD_F32, { 1 }), T(d_r, RAD_U8, { (int64_t)wr.size() }),
+            };
+            absent(ts[5]);
+            std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K), PI("group", 32), PS("dtype", "m2xfp4") };
+            perf_row(pl, row, ts, ps, d_w, wq.size(), copies, (double)(wq.size() + ws.size()), iters);
+        }
+    }
 }
 
 
