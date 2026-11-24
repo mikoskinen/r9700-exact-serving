@@ -7662,6 +7662,141 @@ TEST(a_bg_lanes_builder_carves_its_block_tables_for_its_rows_and_refuses_more) {
     }
 }
 
+/* tp8 loop D106 (lever NBT, RADIANCE_STEP_NULL_BT=1; DECODE round 96): KV handle 0 is the Builder's sentinel (rad_builder.cpp pushes
+ * kv_groups[0] with decl{} = kind RAD_KV_FULL, no name, no layer, block_size 0), and KVGeom::of reads it as a paged FULL group of block 1,
+ * so every step slab carved it a --max-model-len + 1-wide table a row (START 1: 4.0 MiB of each row's 16.0 MiB). Here a program with that
+ * sentinel in front of the fixture's groups (FULL attn block 16 + a SWA window group): (1) device_bytes() with the env is smaller by exactly
+ * the sentinel's rows less one entry a row, at --max-num-seqs and at D47's 2 rows; env values other than "1" are today's carve; a program
+ * whose handle 0 is a real group (the plain fixture's named 'attn') is untouched (the negative control of the sentinel test); (2) the
+ * builder's layout hash moves (a follower without the env refuses the leader's wire); (3) two schedulers over two identical fakes, one
+ * with the env, run the same requests (prefill, a MIXED step, decode steps, a late newcomer): every step's batch is equal for the real
+ * groups -- pitch, max_blocks, block size, every row's table entries, slots and used -- and handle 0's pitch / max_blocks are 1 under the
+ * env (today: the step's pitch). */
+TEST(d106_nbt_carves_the_null_handles_block_table_one_entry_a_row) {
+    struct Env { ~Env() { unsetenv("RADIANCE_STEP_NULL_BT"); } } env;
+    unsetenv("RADIANCE_STEP_NULL_BT");
+    auto sentinel_fixture = [](Fixture& f) {
+        f.build(4096, 64, 512, 4096, /*windowed=*/true, /*linear=*/false);
+        f.prog.kv_groups.insert(f.prog.kv_groups.begin(), KVGroupInfo{});   /* the Builder's handle 0 */
+        f.kv.setup(f.prog.kv_groups, f.cfg.max_ctx, 4096, 64);
+        f.pc.groups.clear();
+        for (size_t i = 1; i < f.prog.kv_groups.size(); ++i)
+            if (f.kv.geom.g[i].paged) f.pc.groups.push_back((int32_t)i);
+    };
+    auto geom = [](Fixture& f) {
+        KVGeom kvg = KVGeom::of(f.prog.kv_groups);
+        for (size_t i = 0; i < kvg.g.size(); ++i) {
+            const int64_t w = f.kv.state_index_width((int32_t)i);
+            if (w > 0) kvg.g[i].sidx_width = w;
+        }
+        return kvg;
+    };
+    auto align = [](int64_t b) { return (b + 255) / 256 * 256; };
+    {
+        Fixture f;
+        sentinel_fixture(f);
+        const KVGeom kvg = geom(f);
+        REQUIRE(kvg.g.size() == 3);
+        CHECK(kvg.g[0].paged);
+        CHECK_EQ(kvg.g[0].block_size, (int64_t)1);   /* today's reading of the sentinel */
+        const int64_t S = f.cfg.max_seqs, row0 = (f.cfg.max_ctx + 1) * 4;
+        const int64_t off = BatchBuilder::device_bytes(f.prog, f.cfg, kvg), off2 = BatchBuilder::device_bytes(f.prog, f.cfg, kvg, 2);
+        for (const char* v : { "0", "2", "x", "", "11" }) {
+            setenv("RADIANCE_STEP_NULL_BT", v, 1);
+            CHECK_EQ(BatchBuilder::null_bt_env(), 0);
+            CHECK_EQ(BatchBuilder::device_bytes(f.prog, f.cfg, kvg), off);
+        }
+        setenv("RADIANCE_STEP_NULL_BT", "1", 1);
+        CHECK_EQ(BatchBuilder::null_bt_env(), 1);
+        const int64_t on = BatchBuilder::device_bytes(f.prog, f.cfg, kvg), on2 = BatchBuilder::device_bytes(f.prog, f.cfg, kvg, 2);
+        fprintf(stderr, "    D106 slab %lld -> %lld B at %lld rows (handle 0: %lld B a row), %lld -> %lld B at 2 rows\n", (long long)off,
+                (long long)on, (long long)S, (long long)row0, (long long)off2, (long long)on2);
+        CHECK_EQ(off - on, align(S * row0) - align(S * 4));
+        CHECK_EQ(off2 - on2, align(2 * row0) - align(2 * 4));
+        /* (2) the hash */
+        ChunkGeometry geo;
+        CHECK_OK(chunk_geometry_resolve(f.prog, f.cfg, &geo));
+        std::vector<BatchBuilder::RankIO> rio;
+        rio.push_back({ 0, nullptr, &f.prog });
+        BatchBuilder nb, ref;
+        CHECK_OK(nb.init(f.prog, f.cfg, geo, kvg, rio));
+        unsetenv("RADIANCE_STEP_NULL_BT");
+        CHECK_OK(ref.init(f.prog, f.cfg, geo, kvg, rio));
+        CHECK(nb.null_bt_carved());
+        CHECK(!ref.null_bt_carved());
+        CHECK(nb.layout_hash() != ref.layout_hash());
+        nb.fini();
+        ref.fini();
+    }
+    {   /* the negative control: handle 0 is a real (named, block 16) group -- the env changes nothing */
+        Fixture f;
+        f.build();
+        const KVGeom kvg = geom(f);
+        const int64_t off = BatchBuilder::device_bytes(f.prog, f.cfg, kvg);
+        setenv("RADIANCE_STEP_NULL_BT", "1", 1);
+        CHECK_EQ(BatchBuilder::device_bytes(f.prog, f.cfg, kvg), off);
+        unsetenv("RADIANCE_STEP_NULL_BT");
+    }
+    /* (3) the batches */
+    Fixture fa, fb;
+    sentinel_fixture(fa);
+    sentinel_fixture(fb);
+    CHECK_OK(fa.start());
+    setenv("RADIANCE_STEP_NULL_BT", "1", 1);
+    CHECK_OK(fb.start());
+    unsetenv("RADIANCE_STEP_NULL_BT");
+    int steps = 0, mixed = 0, cmp_rows = 0, bad = 0;
+    auto compare = [&](const RadBatch* a, const RadBatch* b) {
+        REQUIRE(a != nullptr && b != nullptr);
+        ++steps;
+        if (a->phase == RAD_PHASE_MIXED) ++mixed;
+        CHECK_EQ(a->n_seq, b->n_seq);
+        CHECK_EQ(a->n_tok, b->n_tok);
+        CHECK_EQ(a->n_kv_groups, b->n_kv_groups);
+        CHECK(a->kv[0].block_table_pitch >= 1024);   /* today: the step's pitch over a --max-model-len-wide table */
+        CHECK_EQ(b->kv[0].block_table_pitch, (int64_t)1);
+        CHECK_EQ(b->kv[0].max_blocks, (int64_t)1);
+        for (int g = 1; g < a->n_kv_groups; ++g) {
+            const RadKVGroupBatch &x = a->kv[g], &y = b->kv[g];
+            CHECK_EQ(x.block_table_pitch, y.block_table_pitch);
+            CHECK_EQ(x.max_blocks, y.max_blocks);
+            CHECK_EQ(x.block_size, y.block_size);
+            for (int64_t t = 0; t < a->n_tok; ++t)
+                if (x.slot_mapping[t] != y.slot_mapping[t]) ++bad;
+            for (int64_t i = 0; i < a->n_seq; ++i) {
+                if (x.seqused[i] != y.seqused[i]) ++bad;
+                for (int64_t j = 0; j < x.block_table_pitch; ++j)
+                    if (x.block_table[i * x.block_table_pitch + j] != y.block_table[i * y.block_table_pitch + j]) ++bad;
+                ++cmp_rows;
+            }
+        }
+    };
+    const uint64_t a1 = fa.submit(700, 24), b1 = fb.submit(700, 24);
+    CHECK(a1 && b1);
+    compare(fa.sch.step(), fb.sch.step());
+    fa.commit_plain(4242);
+    fb.commit_plain(4242);
+    const uint64_t a2 = fa.submit(300, 16), b2 = fb.submit(300, 16);
+    CHECK(a2 && b2);
+    for (int k = 0; k < 30; ++k) {
+        if (k == 12) {
+            CHECK(fa.submit(90, 8));
+            CHECK(fb.submit(90, 8));
+        }
+        const RadBatch* x = fa.sch.step();
+        const RadBatch* y = fb.sch.step();
+        CHECK_EQ(x == nullptr, y == nullptr);
+        if (!x || !y) break;
+        compare(x, y);
+        fa.commit_plain(4243 + k);
+        fb.commit_plain(4243 + k);
+    }
+    fprintf(stderr, "    D106 %d steps (%d MIXED) compared, %d rows a group, %d entries / slots / used differ\n", steps, mixed, cmp_rows, bad);
+    CHECK(steps >= 20);
+    CHECK(mixed >= 1);
+    CHECK_EQ(bad, 0);
+}
+
 /* A sequence that leaves a row and returns to it is restaged whole. Its change marks are taken
  * wherever it is written, so the old row's copy goes stale; restaging only later changes would
  * keep entries a rollback replaced earlier. The scheduler's own passes reorder rows, so this

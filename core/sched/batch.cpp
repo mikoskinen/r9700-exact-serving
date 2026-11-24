@@ -176,14 +176,27 @@ void BatchBuilder::carve(Set& s, char* h) {
     s.dev_bytes  = od;
 }
 
+int BatchBuilder::null_bt_env() {   /* tp8 loop D106 (lever NBT) */
+    const char* v = std::getenv("RADIANCE_STEP_NULL_BT");
+    return v && std::atoi(v) == 1 ? 1 : 0;
+}
+
 void BatchBuilder::size_set(Set& s, const std::vector<KVGroupInfo>& groups) {
     s.groups.resize(groups.size());
+    /* tp8 loop D106 (lever NBT): handle 0 is the builder's sentinel (no name, no layer, no kernel block size; KVManager plans
+     * it with kind -1 and no blocks), yet KVGeom::of reads its zeroed decl as a paged FULL group of block 1 -- a
+     * --max-model-len-wide table a row (4.0 MiB at 1M MML: a quarter of a DeepSeek slab's tables). Under
+     * RADIANCE_STEP_NULL_BT=1 it is carved one entry a row; build()'s pitch clamps to it (pitch 1: the row's one -1), so the
+     * real groups' carve offsets, pitches and staged payload move only by the smaller region ahead of them. A program
+     * whose handle 0 is a real group (named, bound, with a block size) is never touched. */
+    null_bt_ = null_bt_env() > 0 && !groups.empty() && groups[0].name.empty() && groups[0].layers.empty() && groups[0].block_size <= 0 &&
+               !kvgeom_.g.empty() && kvgeom_.g[0].paged;
     for (size_t gi = 0; gi < groups.size(); ++gi) {
         const KVGeom::G& e = kvgeom_.g[gi];
         s.groups[gi].g = (rad_kvgroup)gi;
         s.groups[gi].block_size = e.block_size;
         int64_t mb = 1;
-        if (e.paged) {
+        if (e.paged && !(gi == 0 && null_bt_)) {
             /* A window row holds the window behind the step's first query plus the step's own
              * tokens (KVManager::ensure keeps both), plus a verify row's speculative lookahead. */
             const int64_t wspan = e.window + max_tok_ + 2 * ((int64_t)std::max(cfg_.n_spec, 0) + 1);
@@ -370,12 +383,16 @@ int BatchBuilder::init(Program& prog, const Config& cfg, const ChunkGeometry& ge
     /* Report both the reservation and the block-table share of it: tables are carved for the
      * worst step, but a step uploads only the rows it filled. */
     RAD_INFO("step batch: %s pinned staging ring + %s device slab a rank (%s of it block "
-             "tables), %d KV group(s), %d derived buffer(s)%s",
+             "tables), %d KV group(s), %d derived buffer(s)%s%s",
              humanb(ring_.bytes).c_str(), humanb(set_.dev_bytes).c_str(),
              humanb(set_.dev_bytes - set_.bt_base).c_str(), (int)prog.kv_groups.size(),
              (int)derived_.size(),
              bt_rows() < max_seqs_ ? fmt("; block tables for %lld rows, not %lld (RADIANCE_PP_BG_ROWS / RADIANCE_PP_LANE_ROWS, "
-                                         "tp8 loop D47)", (long long)bt_rows(), (long long)max_seqs_).c_str() : "");
+                                         "tp8 loop D47)", (long long)bt_rows(), (long long)max_seqs_).c_str() : "",
+             null_bt_ ? fmt("; KV handle 0 (the builder's sentinel, no layer) has a block table of 1 entry a row, not %lld "
+                            "(RADIANCE_STEP_NULL_BT=1, tp8 loop D106, lever NBT)",
+                            (long long)((max_ctx_ + std::max<int64_t>(kvgeom_.g[0].block_size, 1) - 1) /
+                                        std::max<int64_t>(kvgeom_.g[0].block_size, 1) + 1)).c_str() : "");
     return RAD_OK;
 }
 

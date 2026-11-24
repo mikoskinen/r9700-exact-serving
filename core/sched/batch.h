@@ -148,6 +148,13 @@ public:
      * sequences by name. 0 (default) = --max-num-seqs, today's carve. Call before init(). */
     void set_bt_rows(int64_t rows) { bt_rows_ = rows > 0 ? rows : 0; }
     int64_t bt_rows() const { return bt_rows_ > 0 && bt_rows_ < max_seqs_ ? bt_rows_ : max_seqs_; }
+    /* tp8 loop D106 (lever NBT, RADIANCE_STEP_NULL_BT=1, read at every size_set: init() and device_bytes()): KV handle 0 --
+     * the builder's sentinel (rad_builder.cpp: kv_groups[0], decl{} = kind RAD_KV_FULL, no layer) -- gets a block table of
+     * ONE entry a row instead of --max-model-len + 1. KVManager gives it no blocks (its rows are all -1) and no kernel reads
+     * it (no layer binds handle 0; the advance's adv_slot answers -1 past the pitch), so only the carve, the pinned ring and
+     * the layout hash move. Unset (0): today's carve word for word. Both nodes of a pipeline must agree (the hash). */
+    static int null_bt_env();
+    bool null_bt_carved() const { return null_bt_; }
 
     /* Build the batch for this step. The returned pointer stays valid for the next kOut - 1
      * calls and is shared by pointer across rank threads (spec §1). Null on a device failure,
@@ -365,6 +372,7 @@ private:
 
     int64_t max_tok_ = 0, max_seqs_ = 0, max_ctx_ = 0;
     int64_t bt_rows_ = 0;   /* tp8 loop D47: the block tables' rows (0: max_seqs_); bt_rows() */
+    bool    null_bt_ = false;   /* tp8 loop D106: size_set carved handle 0's table one entry a row */
     /* Per KV group, 0 for a non-conv group. This and `h_convslot` only feed DeriveInput for the
      * `conv_state_index` derivation, which no plugin calls at present; conv kernels read
      * RadKVGroupBatch::state_index instead. Kept per group so the derivation is correct with more
