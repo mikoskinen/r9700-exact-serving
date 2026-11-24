@@ -15894,6 +15894,210 @@ TEST(d102_unr3_on_the_pair_keeps_one_process_tokens_over_a_shared_head) {
     }
 }
 
+/* tp8 loop D103 (fn4 pc_unrest = core switch 127, lever UNR3 in process, the leader's): D102's shared-head load through the pair
+ * started WITHOUT RADIANCE_PREFIX_UNREST, in three phases on one start, the AgentX arms' protocol between them (POST the switch, a
+ * step to apply it, POST /reset_prefix_cache): (A) unset = mode 0: no overlay; (B) pc_unrest 3 + reset: the leader names the
+ * change ('F72 mode 0 -> 3 from this reset on (fn4 pc_unrest 3'), the second publisher keeps its own head as an overlay, the
+ * lanes note's F72 line counts it and names the switch; (C) pc_unrest 0 + reset ('F72 mode 3 -> 0'): no overlay made after it.
+ * Every reply = one process's tokens in every phase, at 2 lanes W(0,2) and at BEST's shape (4 lanes BG 2 W(2,4)); both nodes exit
+ * 0 with no E line; the follower never takes the switch (the GET's peer block reads it unset = 0). */
+TEST(d103_pc_unrest_posted_with_a_reset_turns_unr3_on_and_off_in_one_start_with_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<int32_t> head = prompt_ids(11, 200);
+    std::vector<int32_t> a = head, b = head;
+    for (int32_t t : prompt_ids(12, 150)) a.push_back(t);
+    for (int32_t t : prompt_ids(13, 170)) b.push_back(t);
+    const std::vector<int32_t> tiny = prompt_ids(14, 9);
+    const std::vector<std::string> swa = { "RADIANCE_LLAMA_TEST_SWA=24" };
+    const std::vector<std::string> ck = { "--checkpoint-interval", "64" };
+    std::vector<int32_t> ra, rb, rt;
+    {
+        Serving one;
+        REQUIRE(one.start("", cat({ "--max-num-seqs", "6" }, ck), swa));
+        ra = complete(one.port, a, 24);
+        rb = complete(one.port, b, 24);
+        rt = complete(one.port, tiny, 2);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    CHECK(!ra.empty());
+    CHECK(!rb.empty());
+    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
+                                             "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                                             "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_LONG_BG=2" };
+    struct Arm { const char* name; const char* cut; int lanes; bool best; };
+    for (const Arm m : { Arm{ "2 lanes W(0,2)", "0,2", 2, false }, Arm{ "4 lanes BG 2 W(2,4)", "2,4", 4, true } }) {
+        std::vector<std::string> env = cat(cat(kSplitEnv, swa), { "RADIANCE_PP_NODE_IDLE=1" });
+        if (m.best) env = cat(env, kBest);
+        Serving sv;
+        REQUIRE(sv.start(m.cut, cat({ "--max-num-seqs", "6", "--pp-lanes", std::to_string(m.lanes) }, ck), env));
+        int differ = 0;
+        auto load = [&] {
+            std::vector<int32_t> ga, gb;
+            auto fa = std::async(std::launch::async, [&] { return complete(sv.port, a, 24); });
+            auto fb = std::async(std::launch::async, [&] { return complete(sv.port, b, 24); });
+            ga = fa.get();
+            gb = fb.get();
+            const std::vector<int32_t> ga2 = complete(sv.port, a, 24), gb2 = complete(sv.port, b, 24);
+            differ += (ga == ra ? 0 : 1) + (ga2 == ra ? 0 : 1) + (gb == rb ? 0 : 1) + (gb2 == rb ? 0 : 1);
+        };
+        auto overlays = [&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            return count_of(sv.lead.output(), "this request's own copies stay beside them");
+        };
+        int lv = -9, fv = -9;
+        auto arm = [&](int v) {   /* the agxds.sh protocol: POST, a step that applies it, read back, reset */
+            std::string out;
+            Call cp;
+            CHECK_EQ(cp.send(sv.port, "/admin/fn4", json{ { "pc_unrest", v } }.dump()) ? cp.read(&out) : -1, 200);
+            differ += complete(sv.port, tiny, 2) == rt ? 0 : 1;
+            Call g;
+            lv = fv = -9;
+            if (g.send(sv.port, "/admin/fn4", "") && g.read(&out) == 200) {
+                const json j = json::parse(out, nullptr, false);
+                if (j.is_object() && j.contains("switches")) lv = j["switches"].value("pc_unrest", -9);
+                if (j.is_object() && j.contains("peer") && j["peer"].contains("switches")) fv = j["peer"]["switches"].value("pc_unrest", -9);
+            }
+            CHECK_EQ(lv, v);
+            Call rs;
+            std::string rb2;
+            CHECK(rs.send(sv.port, "/reset_prefix_cache", "") && rs.read(&rb2) == 200);
+        };
+        load();                                  /* (A) unset = mode 0 */
+        const size_t ov_a = overlays();
+        arm(3);
+        load();                                  /* (B) UNR3 */
+        const size_t ov_b = overlays();
+        const int fv_b = fv;
+        arm(0);
+        load();                                  /* (C) off again */
+        const size_t ov_c = overlays();
+        {
+            Call bad;
+            std::string out;
+            CHECK_EQ(bad.send(sv.port, "/admin/fn4", json{ { "pc_unrest", 4 } }.dump()) ? bad.read(&out) : -1, 400);
+            CHECK(out.find("pc_unrest takes 0") != std::string::npos);
+        }
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        const size_t on = count_of(llog, "prefix cache: F72 mode 0 -> 3 from this reset on (fn4 pc_unrest 3, tp8 loop D103: UNR3 overlays)"),
+                     off = count_of(llog, "prefix cache: F72 mode 3 -> 0 from this reset on (fn4 pc_unrest 0, tp8 loop D103: off)"),
+                     retired = count_of(llog, "computed from its own copy, retired (tp8 loop D102)"),
+                     elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
+        std::string note = "-";
+        if (const size_t at = llog.rfind("prefix cache F72 (tp8 loop D102"); at != std::string::npos)
+            note = llog.substr(at, llog.find('\n', at) - at);
+        fprintf(stderr, "    D103 %s: %d of 15 replies differ from one process; overlay lines A %zu / B %zu / C %zu; mode lines on %zu off %zu; "
+                        "follower's pc_unrest %d; E %zu\n      %s\n", m.name, differ, ov_a, ov_b, ov_c, on, off, fv_b, elines, note.c_str());
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK_EQ(ov_a, (size_t)0);
+        CHECK(ov_b >= 1);
+        CHECK_EQ(ov_c, ov_b);
+        CHECK_EQ(on, (size_t)1);
+        CHECK_EQ(off, (size_t)1);
+        CHECK_EQ(retired, (size_t)0);
+        CHECK(fv_b != 3);                        /* the leader's alone */
+        CHECK(llog.find("RADIANCE_PREFIX_UNREST=3 (tp8 loop D102, the Qwen line's lever UNR3)") == std::string::npos);   /* not at start */
+        CHECK(note.find("; fn4 pc_unrest 0 (tp8 loop D103") != std::string::npos);
+        long long ovs = -1;
+        if (const size_t q = note.find("UNR3: "); q != std::string::npos) (void)std::sscanf(note.c_str() + q, "UNR3: %lld overlays", &ovs);
+        CHECK(ovs >= 1);
+    }
+}
+
+/* tp8 loop D104 (DECODE round 95): lever D47's step-slab rows (RADIANCE_PP_BG_ROWS / RADIANCE_PP_LANE_ROWS, 20.11., carded lq224 exact)
+ * BENEATH THE DS AgentX SET -- in START 1 (full set, 1M MML, 32 x 4 lanes) every lane's slab carves block tables for 32 x 1,048,576 =
+ * 'step staging 2.31 GiB' a card on the leader, which binds the KV pool (4.12 M tokens vs the full set's p50 5.98 M at 32 sessions),
+ * while its BG lanes carried <= 3 sequences a step and lane 1 <= 7 (lq312's lane lines). D47 predates LBG (P59b), WST (P65), RBG,
+ * SNH, LBA (P86), LSO (D95), SRB and the room gate: its caps refuse a lend by name (lane_split_bg / lane_long_bg / lane_split_own)
+ * and BatchBuilder::build refuses a plan past a lane's rows ('step plan of N sequences exceeds this lane's block tables', an E line).
+ * Here: d96's bed (a) -- LSO two rings + LBA (pp_long_bg 130) + RBG 1, SNH 1, WSL 770, gate 13, FWS, pc_keep 17, the miss accounting,
+ * 4 lanes BG 2 W(2,4), KV copy + check every step -- with D47 at tight rows (BG 1 / lane + 1 and BG 2 / lane + 2, --max-num-seqs 8: the
+ * card's 32 / 8 / 4 scaled) over d95's and d96's loads. Claims: every request = one process's tokens, KV-copy 0 differ, no E line and
+ * no 'exceeds this lane's block tables', both D47 start lines, the run lines count the lends the slabs turned away. */
+TEST(d104_d47_slab_rows_beneath_the_agentx_set_serve_one_process_tokens) {
+    REQUIRE(world6().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "256", "--max-model-len", "4096" };
+    using SetFn = std::vector<std::vector<int32_t>> (*)(int);
+    const SetFn sets[2] = { d95_set, d96_set };
+    std::vector<std::vector<int32_t>> refs[2];
+    for (int k = 0; k < 2; ++k) {
+        Serving one;
+        one.model = world6().llama_rad;
+        REQUIRE(one.start("", ext));
+        refs[k] = sets[k](one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    const std::vector<std::string> agx = { "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_SNAP_HEAD=1", "RADIANCE_PP_WAIT_STEAL=770",
+                                           "RADIANCE_SCHED_ADMIT_GATE=13", "RADIANCE_PC_WALK_SKIP=1", "RADIANCE_PC_KEEP=17", "RADIANCE_PC_MISS=1" };
+    struct Arm { int bg; int lane; int set; };
+    long long bg_kept_all = 0, lane_kept_all = 0;
+    for (const Arm a : { Arm{ 1, 1, 0 }, Arm{ 1, 1, 1 }, Arm{ 2, 2, 1 } }) {
+        const std::vector<std::vector<int32_t>>& ref = refs[a.set];
+        std::vector<std::string> env = kSplitEnv;
+        for (const char* v : { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0",
+                               "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_TEST_WAIT_MS=15",
+                               "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1", "RADIANCE_PP_LONG_BG=130", "RADIANCE_PP_LEAD_SEG=1",
+                               "RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=15", "RADIANCE_PP_LEAD_SEG_FORM=1572866", "RADIANCE_PP_LEAD_SEG_RINGS=2" })
+            env.push_back(v);
+        env = cat(env, agx);
+        env.push_back("RADIANCE_PP_BG_ROWS=" + std::to_string(a.bg));
+        env.push_back("RADIANCE_PP_LANE_ROWS=" + std::to_string(a.lane));
+        Serving pp;
+        pp.model = world6().llama_rad;
+        REQUIRE(pp.start("2,4", cat(ext, { "--pp-lanes", "4" }), env));
+        const std::vector<std::vector<int32_t>> got = sets[a.set](pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        CHECK_EQ(pp.lead.finish(60), 0);
+        CHECK_EQ(pp.fol.finish(30), 0);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long checks = -1, kdiff = -1, bg_kept = -1, lane_kept = -1, pieces = 0;
+        if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+            if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+        if (const size_t at = llog.rfind("-row slab turned away "); at != std::string::npos)
+            (void)std::sscanf(llog.c_str() + at, "-row slab turned away %lld lends", &bg_kept);
+        if (const size_t at = llog.rfind("tp8 loop D47b) turned away "); at != std::string::npos)
+            (void)std::sscanf(llog.c_str() + at, "tp8 loop D47b) turned away %lld lends", &lane_kept);
+        for (size_t at = llog.find("lever LBG (fn4 pp_long_bg, tp8 loop P59b): "); at != std::string::npos;
+             at = llog.find("lever LBG (fn4 pp_long_bg, tp8 loop P59b): ", at + 1)) {
+            int k = 0;
+            if (std::sscanf(llog.c_str() + at, "lever LBG (fn4 pp_long_bg, tp8 loop P59b): %d piece(s)", &k) == 1) pieces += k;
+        }
+        const size_t over = count_of(llog, "exceeds this lane's block tables") + count_of(flog, "exceeds this lane's block tables"),
+                     elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
+        const bool st_bg = llog.find("RADIANCE_PP_BG_ROWS=" + std::to_string(a.bg) + " (tp8 loop D47) -- the BG lanes' step slabs") != std::string::npos,
+                   st_ln = llog.find("RADIANCE_PP_LANE_ROWS=" + std::to_string(a.lane) + " (tp8 loop D47b) -- a decode lane's step slab") != std::string::npos;
+        fprintf(stderr, "    D104 %s BG_ROWS %d LANE_ROWS %d (d96's agx arm: LSO two rings + LBA 130 + RBG SNH WSL 770 gate 13 FWS pc_keep 17): %d of %zu "
+                        "requests differ; KV-copy checks %lld, %lld differ; LBG pieces %lld; lends turned away by the BG slab %lld, by lane rows %lld; "
+                        "plans past a slab %zu; E %zu; start lines %d / %d\n", a.set ? "d96_set" : "d95_set", a.bg, a.lane, differ, ref.size(),
+                checks, kdiff, pieces, bg_kept, lane_kept, over, elines, (int)st_bg, (int)st_ln);
+        if (differ || kdiff || over || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK(checks > 0);
+        CHECK_EQ(kdiff, 0LL);
+        CHECK_EQ(over, (size_t)0);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(st_bg);
+        CHECK(st_ln);
+        CHECK(bg_kept >= 0);
+        CHECK(lane_kept >= 0);
+        bg_kept_all += std::max(0LL, bg_kept);
+        lane_kept_all += std::max(0LL, lane_kept);
+    }
+    fprintf(stderr, "    D104 over the arms: the BG slabs turned away %lld lends, the lane rows %lld\n", bg_kept_all, lane_kept_all);
+}
+
 /* tp8 loop P89 (PREFILL round 88): lever LBW (fn4 pp_long_bg + 64, built in P79b) BENEATH THE DS AgentX SET -- the card arm a1 + LBW
  * (pp_long_bg 1026 + 64 = 1090) next to START 1's a1 needs LBW's span pieces to keep one process's tokens beside LSO (pieces in leader
  * segments, pieces only, two rings), LBA (+ 128), SRB (sched_bi_srpt 20000 under BI 3), RBG 1, SNH 1, WSL 770, the room gate 13, FWS and

@@ -603,6 +603,9 @@ public:
      * cache. Takes the step lock because the step path inserts into the map (live sequences hold
      * their own block references). See IScheduler::reset_prefix_cache. */
     int64_t  reset_prefix_cache();
+    /* tp8 loop D103 (fn4 pc_unrest): hands the switch's F72 mode to the prefix cache (reset_prefix_cache, after the drop; under
+     * mu_); unset = the start's, no change */
+    void     apply_pc_unrest();
     /* The end-of-generation ids the card's acceptance reads, for ends_every_request. Set once at
      * start; without them only max_tokens ends are predicted. */
     void     set_eog(std::vector<int32_t> ids);

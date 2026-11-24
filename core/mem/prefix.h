@@ -509,6 +509,9 @@ public:
      * The Qwen line's mode 2 (UNR2's byte compare) is not ported: 2 is taken as 1. */
     void set_unrest_mode(int mode) { unrest_ = mode == 3 ? 3 : mode > 0 ? 1 : 0; }
     int  unrest_mode() const { return unrest_; }
+    /* tp8 loop D103: a mode ran here at some point (it is on now, or its counts / overlays are left from an earlier mode) -- the
+     * F72 line stays once it was printed; never set = false (today's output) */
+    bool unrest_seen() const { return unrest_ != 0 || stats_.unrested > 0 || stats_.unr3_overlays > 0 || !overlays_.empty(); }
     void set_unr3_pct(int pct) { unr3_pct_ = pct < 0 ? 0 : pct > 100 ? 100 : pct; }
     /* tp8 loop P67 (lever RBG, fn4 pp_bg_restore): keep the snapshot in `slot` -- one a lookup handed out to an admission whose
      * first chunk another lane's step carries (a two-node BG lane) -- against retention, eviction, expiry, clear and

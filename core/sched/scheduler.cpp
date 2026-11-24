@@ -1123,6 +1123,18 @@ static server::Finish finish_of(ReqState st, const std::string& reason) {
  * published. So the trim asks only for the blocks it is short, and the cache gives only what
  * frees a block without losing a conversation (PrefixCache::trim). */
 
+/* tp8 loop D103 (fn4 pc_unrest, lever UNR3 in process): the prefix cache's F72 mode from here, taken right after a reset
+ * emptied it; called under mu_. Unset switch = RADIANCE_PREFIX_UNREST = the mode the cache was made with: no change, no line. */
+void Scheduler::apply_pc_unrest() {
+    const int want = fn4::pc_unrest();
+    const int mode = want == 3 ? 3 : want > 0 ? 1 : 0;
+    const int now = pc_->unrest_mode();
+    if (mode == now) return;
+    RAD_INFO("prefix cache: F72 mode %d -> %d from this reset on (fn4 pc_unrest %d, tp8 loop D103: %s)", now, mode, want,
+             mode == 3 ? "UNR3 overlays" : mode == 1 ? "F72's rule" : "off");
+    pc_->set_unrest(mode);
+}
+
 /* Drop every entry, in VRAM or not (IPrefixCache::reset): an eviction does not forget an entry
  * the idle tiers hold a copy of. */
 int64_t Scheduler::reset_prefix_cache() {
@@ -1131,6 +1143,7 @@ int64_t Scheduler::reset_prefix_cache() {
         std::lock_guard<std::mutex> lk(mu_);
         if (!pc_ || !cfg_.prefix_cache) return RAD_E_UNSUPPORTED;
         dropped = pc_->reset();
+        apply_pc_unrest();   /* tp8 loop D103 */
         if (!reset_trim_) {
             RAD_INFO("prefix cache: reset, %lld entries dropped", (long long)dropped);
             return dropped;

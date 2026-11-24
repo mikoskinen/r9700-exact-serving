@@ -5578,7 +5578,7 @@ TEST(the_drafters_lend_and_probe_back_off_switches_are_checked_and_reported) {
     CHECK_EQ((int)fn4::kExl3Dng, 76);
     CHECK_EQ((int)fn4::kDs41F32Dec, 77);   /* ds41-nst2: SPD-F after the night stack */
     CHECK_EQ((int)fn4::kExl3Xr, 78);   /* ds41-nst3: XR / SPC after night stack 2 */
-    CHECK_EQ((int)fn4::kSwitches, 127);   /* tp8 loop R67 (23.11.): the last was exl3_x6w (117); P58 (23.11.): pp_cold_bg 118; P61: sched_pub_inc 119; P59b: pp_long_bg 120; P65: pp_wait_steal 121; P67: pp_bg_restore 122; P70: pp_snap_head 123; P82: pc_keep 124; P87: sched_bi_srpt 125; D101: tape_cap 126 */
+    CHECK_EQ((int)fn4::kSwitches, 128);   /* tp8 loop R67 (23.11.): the last was exl3_x6w (117); P58 (23.11.): pp_cold_bg 118; P61: sched_pub_inc 119; P59b: pp_long_bg 120; P65: pp_wait_steal 121; P67: pp_bg_restore 122; P70: pp_snap_head 123; P82: pc_keep 124; P87: sched_bi_srpt 125; D101: tape_cap 126; D103: pc_unrest 127 */
     CHECK_EQ(fn4::switch_index("sched_tail_grid"), (int)fn4::kSchedTailGrid);
     CHECK_EQ(fn4::switch_index("ds41_wmk"), (int)fn4::kDs41Wmk);
     CHECK(!fn4::sched_switch(fn4::kDs41Wmk));

@@ -796,6 +796,14 @@
  *                   bumps the epoch as every switch does (every pass records once more). Why (QUEUE D101): the env form needs a
  *                   start of its own; the Qwen line's AgentX decode passes after a prefill piece were issued live (19 % of the
  *                   wall, KEPT at 256), the pair's BEST re-records 7.9-10.7 % of the leader's keyed passes at c16 / c32.
+ *   pc_unrest       scheduler + prefix cache, the two-node LEADER or one process (tp8 loop D103, lever UNR3 in process; 127 here,
+ *                   after tape_cap): the prefix cache's F72 mode (D102) -- 0 off (today), 1 F72's rule (a publisher's own snapshots
+ *                   deeper than an entry the cache keeps another publisher's copy of are retired), 3 UNR3 (its own copies stay as an
+ *                   overlay of those snapshots); 2 = 1, as RADIANCE_PREFIX_UNREST. Unset: the start's RADIANCE_PREFIX_UNREST. The cache
+ *                   TAKES the value at the next /reset_prefix_cache (Scheduler::reset_prefix_cache, after the drop), so a mode starts
+ *                   on an empty cache as a fresh start's would (the AgentX arms' protocol: POST, then reset). Moves no byte by itself
+ *                   (rule A: which snapshot a hit resumes, and over whose copy). Why (QUEUE D103): the env form needs an AgentX start of
+ *                   its own (20-75 min) for READY 14:44's room-cost A/B.
  *   pp_wait_steal  scheduler, the two-node LEADER (tp8 loop P65, lever WST; 121 here, after pp_long_bg): D = 1 .. 8 -- a decode
  *                   lane's plan first takes FRESH waiting requests (never planned, nothing looked up or held) from the other decode
  *                   lanes' queues while it has a free card for each and the two lanes' live counts (running + waiting) stay within D
@@ -1123,7 +1131,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kRouteCopyOv, kDs41Wmk, kDs41Moe1, kSchedTailGrid, kDraftDcap, kDraftDcapN, kExl3Dng, kDs41F32Dec,
               kExl3Xr, kSchedTailInner, kStageLone, kDraftCostAge, kDraftShortBlk, kDs41Prefetch, kDs41AttnDec, kDs41Sphc,
               kDs41SphcAttn, kDs41SphcSeg, kPpBgRoom, kPpBgJoinMs, kDs41Twin, kDs41Tsk, kDraftHeadCut,
-              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kPpWaitSteal, kPpBgRestore, kPpSnapHead, kPcKeep, kSchedBiSrpt, kTapeCap, kSwitches };
+              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kPpWaitSteal, kPpBgRestore, kPpSnapHead, kPcKeep, kSchedBiSrpt, kTapeCap, kPcUnrest, kSwitches };
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
  * runs (note_sched). */
 bool sched_switch(int i);
@@ -1344,6 +1352,9 @@ int  sched_bi_srpt();
 /* tp8 loop D101 (tape_cap, lever TCAP in process): the switch once set, else 0; 0 = the start's cap (Ctx::tape_base:
  * RADIANCE_TAPE_CAP 8 .. 1024 or kTapes, read when a Ctx is made), N = N recorded passes a lane. Read at every recording. */
 int  tape_cap();
+/* tp8 loop D103 (pc_unrest, lever UNR3 in process): the switch once set, else RADIANCE_PREFIX_UNREST at start (0 off, 1 F72's
+ * rule, 3 UNR3; 2 = 1). The scheduler hands it to the prefix cache at every /reset_prefix_cache (after the drop). */
+int  pc_unrest();
 /* Lever TI: the plugin's source of a CONV group's window at a row inside a step (rad_ckpt_conv_src): for rank `rank`, the
  * device address of the step's mapped token ids (one i32 a row, in the batch's row order) and the window's ids `ctx`
  * (conv_width - 1). 1 when a plugin serves it, else 0. */
