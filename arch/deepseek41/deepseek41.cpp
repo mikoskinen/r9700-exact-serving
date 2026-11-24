@@ -645,6 +645,7 @@ struct Dsp {
     rad_buf hmx_q = 0, hmx_qs = 0;
     rad_op hmx_qr = 0, hmx_qf = 0, hmx_g = 0;
     int64_t hmx_rows = 0;
+    bool hmx_m2 = false;   /* round 180: the twin is M2XFP4 (codes + meta through gemm_nt_q m2xfp4), not MXFP4 */
     /* lever SD, sampled drafting (--draft-coupling on; fn4 draft_sample, the engine's): the walk of W1 sampled, a
      * dspark_walk_sample_step a step + the last merge (libr4d r4d_ds41_wsamp.hip). The coupling planes the engine finds
      * by name -- draws [max_seqs, 8] u32 it stages, q_temp [max_seqs, 1] f32 it stages (the request's temperature x the
@@ -2750,7 +2751,12 @@ static std::atomic<long long> g_wrp_passes{0};   /* the first-pass line */
  * sequence's proposals do not depend on its pass's other rows; a pass above kHmxRows rows keeps the q6_K head (no served drafter
  * pass is that tall: 16 x 3 / 8 x 5 / 1 x 5). +87.9 MB a leader card beside the q6_K head (the trunk's head keeps it, rule A).
  * One card (r177c, rotated weight copies): us a call q6_K Q6IL -> MXFP4 gemv 232.0 -> 144.4 at 5 rows, 240.7 -> 146.3 at 16,
- * 254.2 -> 183.4 at 40, 279.4 -> 181.9 at 48 (+ the quantiser, ~3 us). Not on an attention-zero rank. */
+ * 254.2 -> 183.4 at 40, 279.4 -> 181.9 at 48 (+ the quantiser, ~3 us). Not on an attention-zero rank.
+ * Round 180, the M2 form: the same twin name may hold M2XFP4 instead (libquant m2xfp4: the MXFP4 planes + a meta byte a 32 of K,
+ * four 2-bit subgroup multipliers; rad-sidecar --quant 'output.weight=m2xfp4', twin rel error 0.081 vs MXFP4's 0.115 (r179)); the
+ * declare reads the twin's encoding and serves it through gemm_nt_q dtype m2xfp4 (libr4d gemm_m2xfp4a8_decode's f32 C: unsplit,
+ * a row's value its own at every M <= 64, r180a) -- the same switch, rule and bit; us a call (r180a, f32 C) 166.2 at 5 rows, 170.7 at
+ * 16, 198.6 at 40, 199.1 at 48. */
 static int hmx_env() {
     const char* q = std::getenv("RADIANCE_DS41_DSPARK_HMX");
     if (!q || !*q) return 0;
@@ -7104,11 +7110,14 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
         const char* why = nullptr;
         if (!m.head) why = "no head on this rank";
         else if (!weight_enc(b, tname, &te)) why = "the weight sidecar holds no 'output.weight#pf'";
-        else if (!linear_is_mxfp4(te)) why = "'output.weight#pf' is not fp4_e2m1*e8m0[1x32]";
+        else if (!linear_is_mxfp4(te) && !linear_is_m2xfp4(te))
+            why = "'output.weight#pf' is not fp4_e2m1*e8m0[1x32] (MXFP4) or m2xfp4 (M2XFP4)";
         else if (V % 16 || D % RAD_FP8_BLOCK) why = "the head shard is not whole 16-row tiles and 128-column blocks";
         else if (map_copy(b, tname, ckpt_name(tname)) != RAD_OK) why = "the twin's name could not be mapped";
+        const bool m2 = !why && linear_is_m2xfp4(te);   /* round 180: the meta plane rides the codes view, as LinearFP8's m2x */
         if (!why) {
-            d.hmx_w = decl_view(b, tname, nullptr, "codes", RAD_FP4E2M1, { V, D }, RAD_ACCESS_PER_TOKEN, shard, grp_model());
+            d.hmx_w = decl_view(b, tname, nullptr, m2 ? "codes,meta" : "codes", RAD_FP4E2M1, { V, D }, RAD_ACCESS_PER_TOKEN, shard,
+                                grp_model());
             d.hmx_s = decl_view(b, m.nm.f("%s.scale", tname), tname, "scale", RAD_E8M0, { V, D / RAD_MX_GROUP }, RAD_ACCESS_PER_TOKEN,
                                 shard, grp_model());
             d.hmx_r = decl_view(b, m.nm.f("%s.ref", tname), tname, "scale", RAD_E8M0, { V, D / RAD_MX_GROUP }, RAD_ACCESS_PER_TOKEN,
@@ -7130,25 +7139,29 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
             d.hmx_qr = op(b, "quant_act_fp8", qp, {}, { d.rows }, { d.hmx_q, d.hmx_qs });
             if (d.head_f) d.hmx_qf = op(b, "quant_act_fp8", qp, {}, { d.fin }, { d.hmx_q, d.hmx_qs });
             d.hmx_g = op(b, "gemm_nt_q", { RAD_RANGE("M", 1, HQ), RAD_INT("N", V), RAD_INT("K", D),
-                                           RAD_INT("group", (int64_t)RAD_MX_GROUP), RAD_STR("dtype", "mxfp4a8") },
+                                           RAD_INT("group", (int64_t)RAD_MX_GROUP), RAD_STR("dtype", m2 ? "m2xfp4" : "mxfp4a8") },
                          { d.hmx_w, d.hmx_s, d.hmx_r }, { d.hmx_q, d.hmx_qs }, { d.logits });
             if (!d.hmx_qr || !rad_op_resolved(b, d.hmx_qr) || (d.head_f && (!d.hmx_qf || !rad_op_resolved(b, d.hmx_qf))))
                 why = "quant_act_fp8 over the head rows does not resolve";
             else if (!d.hmx_g || !rad_op_resolved(b, d.hmx_g))
-                why = "gemm_nt_q mxfp4a8 at the head shard does not resolve";
+                why = m2 ? "gemm_nt_q m2xfp4 at the head shard does not resolve" : "gemm_nt_q mxfp4a8 at the head shard does not resolve";
         }
         if (why) {
             d.hmx_qr = d.hmx_qf = d.hmx_g = 0;
             d.hmx_rows = 0;
+            d.hmx_m2 = false;
         } else {
             d.hmx_rows = HQ;
+            d.hmx_m2 = m2;
         }
-        rad_note(b, "DSpark lever HMX (RADIANCE_DS41_DSPARK_HMX): %s%s", why ? "NOT declared: " : "declared", why ? why : "");
+        rad_note(b, "DSpark lever HMX (RADIANCE_DS41_DSPARK_HMX): %s%s%s", why ? "NOT declared: " : "declared", why ? why : "",
+                 !why && m2 ? " (M2XFP4 twin)" : "");
         if (ctx->rank == 0 && !ctx->shape_probe)
             fprintf(stderr, "radiance: deepseek41: DSpark lever HMX (RADIANCE_DS41_DSPARK_HMX=%s, fn4 dspark_mhr + 8388608, now %s) %s%s: the "
-                            "query pass's head over the MXFP4 twin '%s' (quant_act_fp8 + gemm_nt_q mxfp4a8, f32 logits) at <= %lld rows; "
+                            "query pass's head over the %s twin '%s' (quant_act_fp8 + gemm_nt_q %s, f32 logits) at <= %lld rows; "
                             "the q6_K head above\n", std::getenv("RADIANCE_DS41_DSPARK_HMX"), hmx_now() ? "on" : "off",
-                    why ? "NOT declared: " : "declared", why ? why : "", tname, (long long)HQ);
+                    why ? "NOT declared: " : "declared", why ? why : "", m2 ? "M2XFP4" : "MXFP4", tname, m2 ? "m2xfp4" : "mxfp4a8",
+                    (long long)HQ);
     }
     /* The candidates: this rank's top-R of its vocabulary shard, merged to the global top-R across
      * ranks (ties to the lower id, as an unsharded top-R). */
@@ -10768,9 +10781,9 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
         RAD_ISSUE_N(x, d.hmx_g, N, brows(d.hmx_q, N), brows(d.hmx_qs, N), RAD_W(d.hmx_w), RAD_W(d.hmx_s), brows(d.logits, N),
                     RAD_NONE, RAD_W(d.hmx_r));
         if (g.rank == 0 && g_hmx_passes.fetch_add(1, std::memory_order_relaxed) == 0)
-            fprintf(stderr, "radiance: deepseek41: lever HMX: first query pass issued with the head over the MXFP4 twin at %lld rows "
-                            "(%s; counted at issue: a recorded pass once)\n", (long long)N, src == d.fin ? "over the final rows" :
-                    "over the head rows");
+            fprintf(stderr, "radiance: deepseek41: lever HMX: first query pass issued with the head over the %s twin at %lld rows "
+                            "(%s; counted at issue: a recorded pass once)\n", d.hmx_m2 ? "M2XFP4" : "MXFP4", (long long)N,
+                    src == d.fin ? "over the final rows" : "over the head rows");
     };
     if (dpcb) {
         if (hmx && d.hmx_qf)
