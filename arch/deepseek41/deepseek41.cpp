@@ -4840,6 +4840,32 @@ static rad_kvgroup full_group(RadBuilder* b, Model& m, const char* fmt, int64_t 
     d.head_dim = n / r / 2;
     return rad_decl_kv_group(b, m.nm.f(fmt, (long long)r), &d);
 }
+/* KVRAM (24.11.2026, RADIANCE_KVRAM=1 on every node; core/kvram/kvram.h): the compressed latent groups are host-backed --
+ * every entry in a pinned host mirror, a slot cache on the card -- and every reader / writer of them (libr4d's latent_gather,
+ * latent_unpack, the attn_sparse_sink forms, entry_store nvfp4) addresses a block through the residency map. Only the
+ * packed latent (RADIANCE_DS41_LATENT=nvfp4: the forms that honour the map); the index keys (read over the whole history
+ * every step) and the windows stay on the card. Unset: nothing declared differently. */
+static bool kvram_env() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_KVRAM");
+        return e && (!std::strcmp(e, "1") || !std::strcmp(e, "on"));
+    }();
+    return on;
+}
+static rad_kvgroup comp_group(RadBuilder* b, Model& m, int64_t hd, int64_t r) {
+    const rad_kvgroup g = full_group(b, m, "kv_compressed_r%lld", latent_slots(m, hd), r);
+    if (g && kvram_env()) {
+        static std::atomic<int> said{0};
+        if (!m.lnv) {
+            if (!said.exchange(1))
+                fprintf(stderr, "radiance: deepseek41: RADIANCE_KVRAM=1 needs the packed latent (RADIANCE_DS41_LATENT=nvfp4): "
+                                "the latent stays on the card\n");
+        } else if (rad_kv_group_host_backed(b, g) != RAD_OK) {
+            return 0;
+        }
+    }
+    return g;
+}
 
 /* The routed FFN's checkpoint tensors at (absolute) layer `l`: a GGUF's stacks (ffn_gate_exps,
  * ffn_up_exps, ffn_down_exps, each [n_expert, ...]), or the release's experts one by one
@@ -5107,7 +5133,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             if (rad_kv_block_size(b, m.index[r]) != r) return RAD_E_INVAL;
             DS_TRY(rad_bind_layer_kv(b, l, m.index[r]));
             DS_TRY(rad_kv_group_zero(b, m.index[r]));
-            if (!m.comp.count(r) && !(m.comp[r] = full_group(b, m, "kv_compressed_r%lld", latent_slots(m, hd), r))) return RAD_E_INVAL;
+            if (!m.comp.count(r) && !(m.comp[r] = comp_group(b, m, hd, r))) return RAD_E_INVAL;
             L.l_st = entry_store(b, rows, hd, r, m.lat, m.page, m.lnv ? "nvfp4" : nullptr);
             if (rad_kv_block_size(b, m.comp[r]) != r) return RAD_E_INVAL;
             DS_TRY(rad_bind_layer_kv(b, l, m.comp[r]));
@@ -5248,7 +5274,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                 if (m.lr.on && L.l_rope && rw(b, L.l_rope, { m.bpos }, {}) == 0) return RAD_E_INVAL;
                 L.l_q = roundtrip(b, rows, hd, 16, "fp4_e2m1", "e4m3", m.lat);
             }
-            if (!m.comp.count(r) && !(m.comp[r] = full_group(b, m, "kv_compressed_r%lld", latent_slots(m, hd), r))) return RAD_E_INVAL;
+            if (!m.comp.count(r) && !(m.comp[r] = comp_group(b, m, hd, r))) return RAD_E_INVAL;
             L.l_st = entry_store(b, rows, hd, r, m.lat, m.page, m.lnv ? "nvfp4" : nullptr);
             if (rad_kv_block_size(b, m.comp[r]) != r) return RAD_E_INVAL;
             DS_TRY(rad_bind_layer_kv(b, l, m.comp[r]));
@@ -7969,7 +7995,7 @@ static int lr_copy_layer(RadBuilder* b, Model& m, Layer& L, int l) {
             DS_TRY(rad_bind_layer_kv(b, l, m.index[r]));
         }
         if (cp.latent) {
-            if (!m.comp.count(r) && !(m.comp[r] = full_group(b, m, "kv_compressed_r%lld", latent_slots(m, hd), r)))
+            if (!m.comp.count(r) && !(m.comp[r] = comp_group(b, m, hd, r)))
                 return RAD_E_INVAL;
             L.l_st = entry_store(b, rows, hd, r, m.lat, m.page, m.lnv ? "nvfp4" : nullptr);
             if (rad_kv_block_size(b, m.comp[r]) != r) return RAD_E_INVAL;
@@ -8030,7 +8056,7 @@ static int pp_copy_layer(RadBuilder* b, Model& m, Layer& L, int l) {
         DS_TRY(rad_kv_group_zero(b, m.index[r]));
         m.pp_zero_r.push_back(r);
     }
-    if (new_comp && !(m.comp[r] = full_group(b, m, "kv_compressed_r%lld", latent_slots(m, hd), r))) return RAD_E_INVAL;
+    if (new_comp && !(m.comp[r] = comp_group(b, m, hd, r))) return RAD_E_INVAL;
     if (new_comp) {
         L.l_st = entry_store(b, rows, hd, r, m.lat, m.page, m.lnv ? "nvfp4" : nullptr);   /* the block size; never issued */
         if (rad_kv_block_size(b, m.comp[r]) != r) return RAD_E_INVAL;
