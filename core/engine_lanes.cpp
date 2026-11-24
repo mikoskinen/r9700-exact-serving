@@ -492,7 +492,11 @@ void Engine::pph_close(int lane) {
         ++pph_->run_drop;
         return;
     }
-    const uint64_t now = rad_mono_ns();
+    uint64_t now = rad_mono_ns();
+    if (pph_issued_ns_[lane]) {   /* tp8 loop D91 (lever SAI): issued when the ranks were back, before the frame's sends */
+        now = std::min(now, pph_issued_ns_[lane]);
+        pph_issued_ns_[lane] = 0;
+    }
     /* a mark the path did not set (a step without a drafter wait, a plan the loop made before the collect) takes the one before */
     for (int k = 1; k < 8; ++k)
         if (t[k] < t[k - 1]) t[k] = t[k - 1];
@@ -785,6 +789,7 @@ int Engine::lane_head(int lane, const RadBatch* b) {
         pph_rm_ = pph_->rm;
     }
     lane_select(lane);
+    if (lane >= 0 && lane < RAD_PP_MAX_LANES) pph_issued_ns_[lane] = 0;   /* tp8 loop D91 */
     /* tp8 loop P7 (RADIANCE_PP_PF_TIMELINE=1): this chunk's head, bracketed on rank 0's stream */
     const StepEntry* pfe = pf_tl_ ? pf_entry(b, lsched().plan()) : nullptr;
     const uint64_t pf0 = pfe ? rad_mono_ns() : 0;
@@ -815,7 +820,10 @@ int Engine::lane_head(int lane, const RadBatch* b) {
     pp_ship_tband_ = tband;
     pp_ship_rband_ = rband;
     pp_ship_rkeys_ = rkeys;
-    const int ss = pp_ship(b, true, lane);
+    /* tp8 loop D91 (lever SAI, fn4 host_spin + 4096): the frame made now, sent once the ranks have issued the head (below) --
+     * not where pp_ship owes a KV-copy check before the frame (it ships first, as before) */
+    const bool sai = pp_link_ && fn4::ship_after_issue() && !(pp_ship_kv_due(true) && ++pp_sai_kv_ > 0);
+    const int ss = sai ? pp_ship_make(b, lane) : pp_ship(b, true, lane);
     pp_ship_band_ = 0;
     pp_ship_tband_ = 0;
     pp_ship_rband_ = 0;
@@ -861,6 +869,7 @@ int Engine::lane_head(int lane, const RadBatch* b) {
     hiss_t0_ = hiss_t1_ = 0;
     barrier_->arrive_and_wait();      /* release the ranks */
     barrier_->arrive_and_wait();      /* and wait for them */
+    if (sai && lane >= 0 && lane < RAD_PP_MAX_LANES) pph_issued_ns_[lane] = rad_mono_ns();   /* tp8 loop D91: D60's 'issued' */
     if (pp_ni_) pp_ni_->end();
     if (hiss_want_) {   /* tp8 loop D37: 'hiss' = rank 0's run_step entry .. return (the release is the 'head' stamp's t0) */
         hiss_want_ = false;
@@ -879,6 +888,13 @@ int Engine::lane_head(int lane, const RadBatch* b) {
         pp_stamp("head", lane, b->step, t0, x1 && x1->ready_ns ? x1->ready_ns : rad_mono_ns());
     }
     pp_set_pass(lane, RAD_PP_PART_WHOLE);
+    if (sai) {   /* tp8 loop D91: the drafter builds queued and the frame, now that the head is on the card (off D78's head path) */
+        uint64_t* const rm = pph_rm_;
+        pph_rm_ = nullptr;
+        const int as = pp_ship_after();
+        pph_rm_ = rm;
+        if (as < 0) return as;
+    }
     const int st = step_status_.load(std::memory_order_acquire);
     if (st < 0) RAD_ERR("lane %d step %d's head pass failed: %s -- the engine cannot continue", lane, b->step, rad_strerror(st));
     return st;
@@ -1098,6 +1114,7 @@ int Engine::step_loop_lanes() {
     enum { kIaKv, kIaBg, kIaInbox, kIaPhase, kIaDraft, kIaRow, kIaNext, kIaWhy };
     int64_t ia_why[kIaWhy] = {};
     uint64_t ia_line_ns = 0;
+    uint64_t sai_line_ns = 0;   /* tp8 loop D91: the SAI line's last (once a minute) */
     if (const char* v = std::getenv("RADIANCE_PP_ISSUE_AHEAD"); v && !std::strcmp(v, "1")) {
         const char* fe = std::getenv("RADIANCE_PP_FOLLOWER_EMBED");
         const bool fe_on = fe && !std::strcmp(fe, "1");
@@ -2513,6 +2530,15 @@ int Engine::step_loop_lanes() {
         gaps.host_tail(b, tt0, rad_mono_ns());
         gaps.tail(lane, b);
         if (++lane_steps == 1 || lane_steps % 4096 == 0) lanes_note(lane_steps, rounds_two);
+        /* tp8 loop D91 (lever SAI): its counts (run so far) once a minute while it is on or has acted, so a cell's window is the
+         * difference of two lines */
+        if (pp_sai_n_ > 0 || pp_sai_kv_ > 0) {
+            const uint64_t now = rad_mono_ns();
+            if (now - sai_line_ns >= 60000000000ull) {
+                RAD_INFO("two-node pipeline: %s over the run so far", pp_sai_text().c_str());
+                sai_line_ns = now;
+            }
+        }
         /* tp8 dev D10 round 2: the counts (run so far) once a minute, so a cell's window is the difference of two lines */
         if (ia) {
             const uint64_t now = rad_mono_ns();
@@ -2606,6 +2632,8 @@ int Engine::step_loop_lanes() {
     if (mg_seen && merge_ok) mg_line(" over the run");   /* tp8 MERGE */
     if (ia) ia_line(" over the run");
     if (post_ahead) post_line(" over the run");   /* tp8 loop D80 */
+    if (pp_sai_n_ > 0 || pp_sai_kv_ > 0 || fn4::ship_after_issue())
+        RAD_INFO("two-node pipeline: %s over the run", pp_sai_text().c_str());   /* tp8 loop D91 */
     short_block_line(" over the run");   /* tp8 loop D18 */
     return RAD_OK;
 }
