@@ -4129,17 +4129,33 @@ static int wmk_code20(int ty, long long Ntot, long long K, long long M) {
     if (ty == GG_Q8_0 && Ntot == 2048 && K == 4096 && lo) return 8459332;
     return 0;
 }
-/* Lever CIF (DRAFTER track 25.11.2026 round 196; r4d_ds41_wmk.hip g_wk_cif): under the switch the q6_K long-K dense at 17..32 rows takes G2
- * NT 1 (6362180: every row tile in one block, a weight word decoded once for both tiles) instead of G1's TDP / 70724 -- the chain-init-free
- * decode is ~0.3 us dearer a step and G1 decodes a word once a row tile (xeon r194b, native, cold, us a call at 24 / 32: CIF on G2 NM 2 NT 1
- * vs the served TDP pair 22.56 / 22.64 -> 20.80 / 20.76, gate_up 1536 21.52 / 21.56 -> 19.48 / 19.52, o_a 20.36 / 20.40 -> 19.28 / 19.36,
- * gate_up 1024 15.32 -> 13.88; CIF on G1 TDP +9.6 %). Every code computes the part order: the same bytes as every code under the
- * switch. Bench: R4D_CIF_TAB=0 keeps mode 19's codes under the switch. */
-static int wmk_code_cif(int ty, long long Ntot, long long K, long long M) {
-    constexpr int G2NT1 = kWmkCode | 2097152 | 4194304;   /* 6362180 */
-    if (ty != GG_Q6_K || M <= 16 || M > 32) return 0;
-    if ((K == 5120 && (Ntot == 1792 || Ntot == 1536 || Ntot == 1024)) || (K == 4096 && Ntot == 2048)) return G2NT1;
-    return 0;
+/* Lever CIF (DRAFTER track 25.11.2026 round 196; r4d_ds41_wmk.hip g_wk_cif / r4d_gg_wk_cif_for): the launch code each q6_K weight of K >= 1024
+ * takes under the switch at 17..64 rows (<= 16: G1, as every mode) -- the chain-init-free decode costs VALU a weight word and saves the
+ * chain inits' LDS reads, so it pays where one decoded word serves several row tiles (G2) and costs where G1 decodes it once a tile.
+ * xeon GPU1 r196c: every q6_K op row pinned to each code under CIF (IL, the served layout; chain of >= 256 MiB copies, cold, median of
+ * 10), us a call at 24 / 32 ; 40 / 48 ; 56 / 64 rows, the code taken here (served stock mode 19 beside, r196b):
+ *   q_b 8192 x 1280          6362180 20.5 / 20.8 ; 52499524 22.9 / 24.1 ; 52499524 28.9 / 28.8   (stock 22.6 / 22.9 ; 26.1 / 26.5 ; 31.4 / 31.6)
+ *   q_a + kv pair 1792 x 5120   6362180 20.0 / 20.1 ; 6362180 26.3 / 26.9 ; 98636868 33.2 / 33.7   (22.9 / 23.0 ; 33.1 / 33.5 ; 38.4 / 38.4)
+ *   o_a pair 2048 x 4096     6362180 18.8 / 19.0 ; 6362180 23.6 / 24.8 ; 98636868 29.0 / 29.2   (20.2 / 20.6 ; 30.1 / 30.4 ; 32.3 / 33.0)
+ *   o_b 5120 x 2048          23139396 22.2 / 22.4 ; 52499524 29.5 / 30.5 ; 90248260 35.5 / 35.4  (26.0 / 26.5 ; 29.5 / 29.6 ; 39.3 / 39.2)
+ *   shexp gate_up 1536 x 5120   6362180 19.4 / 19.4 ; 6362180 24.9 / 25.8 ; 73471044 29.2 / 29.5   (22.1 / 22.3 ; 33.1 / 33.3 ; 35.3 / 35.6)
+ *   shexp gate_up 1024 x 5120   6362180 13.6 / 14.2 ; 6362180 17.0 / 17.8 ; 73471044 21.6 / 21.6   (16.1 / 16.4 ; 21.9 / 21.9 ; 23.2 / 23.3)
+ *   engram_kv 6400 x 6144    23139396 61.9 / 62.6 ; 52499524 78.0 / 79.0 ; 52499524 96.1 / 97.2   (71.0 / 72.2 ; 101.0 / 102.3 ; 119.5 / 121.5)
+ *   engram part 1600 x 6144  6362180 21.5 / 21.9 ; 6362180 29.4 / 30.4 ; 98636868 37.5 / 37.8   (28.4 / 28.6 ; 42.7 / 43.0 ; 41.7 / 42.0)
+ *   the head 32320 x 5120 f32   23139396 239.2 / 243.7 ; 8459332 298.9 / 315.2 ; 52499524 419.0 / 404.8   (269.4 / 282.6 ; 325.1 / 326.2 ; 417.1 / 423.2)
+ * Every code computes the part order: the same bytes as every code under the switch (r196a: --wmgcheck under CIF over 14 codes, rows vs
+ * alone 135,212 / 0, WMKCROSS 11 / 0; --wmkroute under CIF 0 of 659 rows differ an op). Bench: R4D_CIF_TAB=0 keeps mode 19's codes. */
+static int wmk_code_cif(long long Ntot, long long K, long long M, bool head) {
+    constexpr int G2NT1 = 6362180, G2KP1NT1 = 23139396, G2X4 = 52499524, G1DP2 = 8459332, RNT1 = 73471044, RK1NT1 = 90248260,
+                  RK1N1D2 = 98636868;
+    if (M <= 16 || M > 64) return 0;
+    if (head) return M <= 32 ? G2KP1NT1 : M <= 48 ? G1DP2 : G2X4;
+    const bool qb = Ntot == 8192 && K == 1280, pair = Ntot == 1792 && K == 5120, oa = Ntot == 2048 && K == 4096,
+               ob = Ntot == 5120 && K == 2048, gu = Ntot == 1536 && K == 5120, gw = Ntot == 1024 && K == 5120,
+               ekv = Ntot == 6400 && K == 6144, ep = Ntot == 1600 && K == 6144;
+    if (M <= 32) return qb || pair || oa || gu || gw || ep ? G2NT1 : ob || ekv ? G2KP1NT1 : 0;
+    if (M <= 48) return pair || oa || gu || gw || ep ? G2NT1 : qb || ob || ekv ? G2X4 : 0;
+    return qb || ekv ? G2X4 : pair || oa || ep ? RK1N1D2 : ob ? RK1NT1 : gu || gw ? RNT1 : 0;
 }
 int wmk_code(int ty, long long Ntot, long long K, long long M, bool f32out, bool il = false) {
     int mode = g_wmk.load(std::memory_order_relaxed);
@@ -4150,8 +4166,8 @@ int wmk_code(int ty, long long Ntot, long long K, long long M, bool f32out, bool
         mode = 19;
     }
     static const bool cif_tab = [] { const char* e = std::getenv("R4D_CIF_TAB"); return !(e && e[0] == '0'); }();
-    if (cif_tab && mode >= 16 && !head && ty == GG_Q6_K && r4d_gg_wk_cif_get() > 0)   /* lever CIF (round 196) */
-        if (const int c = wmk_code_cif(ty, Ntot, K, M)) return c;
+    if (cif_tab && mode >= 16 && r4d_gg_wk_cif_for(ty, K))   /* lever CIF (round 196) */
+        if (const int c = wmk_code_cif(Ntot, K, M, head)) return c;
     const bool m2 = mode == 2 || mode >= 5;
     const bool dmx = mode >= 13 && mode <= 19;   /* 15 = 14's codes (lever FPP: fold a's prologue); 16 = 15 + DG2; 17 = 16 + G2R; 18 = 17 + HG2R; 19 = 18 + G2W */
     /* lever HG2R (DRAFTER track 20.11.2026 round 44, ds41_wmk 18): the head at 49..64 rows in G2R's two-block-row G2 at KP 1 NT 2 with DP 2

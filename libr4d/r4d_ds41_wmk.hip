@@ -1475,6 +1475,10 @@ int r4d_gg_wk_cif_get() {
     return v;
 }
 void r4d_gg_wk_cif_set(int on) { g_wk_cif.store(on == 1 ? 1 : 0, std::memory_order_relaxed); }
+/* Which weights take CIF (round 196, r196b / r196c on xeon GPU1, IL us a call): every q6_K weight of K >= 1024 -- the shared expert's down
+ * (fold e, K 768 / 512) keeps the stock decode (CIF +7..+13 % there at 1..48 rows: the decode is its cost, no chain init to save at that K).
+ * A weight's K never changes, so each weight runs ONE arithmetic at every row count either way (batch invariance holds per weight). */
+bool r4d_gg_wk_cif_for(int ty, long long K) { return ty == GG_Q6_K && K >= 1024 && r4d_gg_wk_cif_get() > 0; }
 
 /* G2's launch (code bit 21, M 17..48, no fold): NM = ceil(M / 16) row tiles in one block row, KP = P / 2 (a run owns <= 2 parts),
  * NT = 2 column tiles a wave at NM 2 where the partials fit 64 KiB (they reuse the staging), else 1 (NM 3; bit 22: always 1). */
@@ -1781,7 +1785,7 @@ static int gg_wk3_run(RadStream s, int code, int ty, bool f32out, int nm, const 
     const bool hs = hsm > 0 && (hsm & hcl) != 0;
     switch (ty) {
     case GG_Q8_0: rc = gg_launch_wk3_t<GG_Q8_0>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0, hs); break;
-    case GG_Q6_K: rc = r4d_gg_wk_cif_get() > 0 ? gg_launch_wk3_t<GG_Q6_K, 512>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0, hs)   /* lever CIF */
+    case GG_Q6_K: rc = r4d_gg_wk_cif_for(ty, K) ? gg_launch_wk3_t<GG_Q6_K, 512>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0, hs)   /* lever CIF */
                                                : gg_launch_wk3_t<GG_Q6_K>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0, hs); break;
     default: rc = gg_launch_wk3_t<GG_Q5_K>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0, hs); break;
     }
@@ -1900,7 +1904,7 @@ static int gg_wk_run(RadStream s, int code, int ty, bool f32out, int nm, const u
     int rc;
     switch (ty) {
     case GG_Q8_0: rc = gg_launch_wk_t<GG_Q8_0>(s, code, kp, f32out, pro, A, grid, -1, il != 0); break;
-    case GG_Q6_K: rc = r4d_gg_wk_cif_get() > 0 ? gg_launch_wk_t<GG_Q6_K, 512>(s, code, kp, f32out, pro, A, grid, -1, il != 0)   /* lever CIF */
+    case GG_Q6_K: rc = r4d_gg_wk_cif_for(ty, K) ? gg_launch_wk_t<GG_Q6_K, 512>(s, code, kp, f32out, pro, A, grid, -1, il != 0)   /* lever CIF */
                                                : gg_launch_wk_t<GG_Q6_K>(s, code, kp, f32out, pro, A, grid, -1, il != 0); break;
     default: rc = gg_launch_wk_t<GG_Q5_K>(s, code, kp, f32out, pro, A, grid, -1, il != 0); break;
     }
@@ -2477,7 +2481,7 @@ int r4d_gg_wkpf_run(RadStream s, int ty, bool f32out, const uint16_t* x, long lo
      * 62.9 -> 44.4 / 44.8 / 44.8) at a drafting lane's 10-32 sequences x 5 rows run one column tile a wave in 16 waves; the same bytes (every
      * W form computes the part order). Not under a bench pin. */
     if (!g_wkpf_follow && g_wkpf_default < 0 && ty == GG_Q8_0 && K >= 4096 && N <= 2048 && M >= 49 && M <= 160) form = pf_code(2, 1, 16, 0, 0);
-    if (ty == GG_Q6_K && r4d_gg_wk_cif_get() > 0) {   /* lever CIF (round 196): the q6_K table's form 326 (MT 3 NT 2 WN 8, folds interleaved) in
+    if (r4d_gg_wk_cif_for(ty, K)) {   /* lever CIF (round 196): the q6_K table's form 326 (MT 3 NT 2 WN 8, folds interleaved) in
                                                      * the chain-init-free decode, whatever the bench pins say (one form: the decode band's bytes) */
         g_wkpf_last.store(pf_code(3, 2, 8, 1, 0) + 32000, std::memory_order_relaxed);
         const dim3 grid((unsigned)((A.M + 47) / 48), (unsigned)((A.N + 255) / 256));   /* wkpf_launch_f's at MT 3 NT 2 WN 8 (no TS pin) */
@@ -2520,7 +2524,7 @@ int r4d_gg_wkpf_run_il(RadStream s, int ty, bool f32out, const uint16_t* x, long
         if (form == 9411) return wq_launch_f<GG_Q5_K, 4, 1, 8, 16>(s, false, A);
         return wkpf_launch_f<GG_Q5_K, 3, 2, 8, 17>(s, false, A);
     }
-    const bool cif = r4d_gg_wk_cif_get() > 0;   /* lever CIF (round 196): FI 49 = 17 + 32, the chain-init-free decode */
+    const bool cif = r4d_gg_wk_cif_for(GG_Q6_K, K);   /* lever CIF (round 196): FI 49 = 17 + 32, the chain-init-free decode */
     g_wkpf_last.store(pf_code(3, 2, 8, 1, 0) + (cif ? 48000 : 16000), std::memory_order_relaxed);
     const dim3 grid((unsigned)((A.M + 47) / 48), (unsigned)((A.N + 255) / 256));
     if (grid.y > 65535u) return R4D_WK_DECLINE;
