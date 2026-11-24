@@ -14536,19 +14536,25 @@ TEST(p85_hkt_a_prefix_pushed_to_the_host_tier_comes_back_on_both_nodes_with_one_
     }
     const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
                                              "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
-    struct Arm { const char* name; const char* cut; int lanes; bool kvcopy, best, skip; };
-    long long restores_all = 0;
+    /* swa: P77's state cut -- the llama under RADIANCE_LLAMA_TEST_SWA=24 (odd layers windowed: window snapshots at every 64-row
+     * chunk end, a hit restores them on BOTH nodes beside the tier's restore of the even layers' blocks; no KV copy there) */
+    struct Arm { const char* name; const char* cut; int lanes; bool kvcopy, best, skip, swa = false; };
+    long long restores_all = 0, swa_ck = -1;
     int ctl_differ = -1;
     for (const Arm a : { Arm{ "2 lanes W(0,2)", "0,2", 2, false, false, false },
                          Arm{ "3 lanes W(1,3), KV copy", "1,3", 3, true, false, false },
                          Arm{ "4 lanes BG 2 W(1,3), KV copy", "1,3", 4, true, true, false },
+                         Arm{ "3 lanes W(1,3), window 24 (snapshots)", "1,3", 3, false, false, false, true },
+                         Arm{ "4 lanes BG 2 W(1,3), window 24 (snapshots)", "1,3", 4, false, true, false, true },
                          Arm{ "3 lanes W(1,3), the follower drops the restores (ctl)", "1,3", 3, true, false, true } }) {
         std::vector<std::string> env = cat(kSplitEnv, { "RADIANCE_KV_TIER_PAIR=1", "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib),
                                                         "RADIANCE_TEST_HOST_DEVICE_ROWS=radtest_rows" });
         if (a.kvcopy) env = cat(env, { "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" });
         if (a.best) env = cat(env, kBest);
-        const std::vector<std::string> ex = cat({ "--max-num-seqs", a.lanes >= 4 ? "8" : "6", "--pp-lanes", std::to_string(a.lanes) },
-                                                tier_args);
+        if (a.swa) env.push_back("RADIANCE_LLAMA_TEST_SWA=24");
+        const std::vector<std::string> ck = a.swa ? std::vector<std::string>{ "--checkpoint-interval", "64" } : std::vector<std::string>{};
+        const std::vector<std::string> ex = cat(cat({ "--max-num-seqs", a.lanes >= 4 ? "8" : "6", "--pp-lanes", std::to_string(a.lanes) },
+                                                    tier_args), ck);
         Serving pp;
         if (a.skip) pp.fenv_more = { "RADIANCE_PP_TEST_TIER_SKIP=1" };
         REQUIRE(pp.start(a.cut, ex, env));
@@ -14562,7 +14568,8 @@ TEST(p85_hkt_a_prefix_pushed_to_the_host_tier_comes_back_on_both_nodes_with_one_
         std::vector<std::vector<int32_t>> ref;
         {
             Serving one;
-            REQUIRE(one.start("", { "--max-num-seqs", "6" }));
+            REQUIRE(one.start("", cat({ "--max-num-seqs", "6" }, ck),
+                              a.swa ? std::vector<std::string>{ "RADIANCE_LLAMA_TEST_SWA=24" } : std::vector<std::string>{}));
             ref = p85_run(one.port, d).tok;
             kill(one.lead.child.pid, SIGTERM);
             CHECK_EQ(one.lead.finish(60), 0);
@@ -14611,6 +14618,16 @@ TEST(p85_hkt_a_prefix_pushed_to_the_host_tier_comes_back_on_both_nodes_with_one_
             CHECK(kv_equal);
             CHECK(checks > 0);
             CHECK_EQ(kdiff, 0);
+        }
+        if (a.swa) {   /* the window snapshots the hits restored, mirrored on the follower */
+            long long rs = -1, sa = -1, wb = -1;
+            if (const size_t at = flog.find("checkpoint restore(s) and "); at != std::string::npos)
+                if (const size_t l0 = flog.rfind("follower: ", at); l0 != std::string::npos)
+                    std::sscanf(flog.c_str() + l0, "follower: %lld checkpoint restore(s) and %lld save(s) mirrored from the leader's steps, "
+                                                   "%lld window", &rs, &sa, &wb);
+            fprintf(stderr, "      window 24: the follower mirrored %lld snapshot restore(s), %lld save(s)\n", rs, sa);
+            CHECK(rs > 0);
+            swa_ck = std::max(swa_ck, rs);
         }
         restores_all += ls[2] > 0 ? ls[2] : 0;
     }
