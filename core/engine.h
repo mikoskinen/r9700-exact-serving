@@ -510,6 +510,16 @@ private:
     /* tp8 loop H1: the leader's checkpoint restores [0] / saves [1] this follower mirrored (pp_ck_apply) and their window rows,
      * named in its stop line */
     int64_t pp_ck_done_[2] = { 0, 0 }, pp_ck_rows_ = 0;
+    /* tp8 loop P85 (lever HKT, RADIANCE_KV_TIER_PAIR=1 on both nodes with --prefix-cache-mib): the prefix cache's host KV tier
+     * on a pipeline node. The leader plans as on one machine; each copy its ranks issue (a write-back batch, a restore chain)
+     * crosses as a kTier frame in issue order (pp_tier_send) and the follower runs it on its own ranks at receipt
+     * (pp_tier_apply). pp_tier_agree: both nodes pin the same slot count (the least) and copy batch. Off = today (the tier off
+     * on a pipeline node). [0] write-back batches / [1] restore chains: frames, jobs (sent on the leader, run on the follower). */
+    bool pp_kv_tier_ = false;
+    int64_t pp_tier_frames_[2] = { 0, 0 }, pp_tier_jobs_[2] = { 0, 0 };
+    int  pp_tier_agree(int64_t* slots, int64_t* max_copy);
+    int  pp_tier_send(bool restore, const std::vector<TierJob>& jobs, const std::vector<char>* ok);
+    int  pp_tier_apply(const std::vector<uint8_t>& body, uint64_t seq);
     /* tp8 loop D85 (RADIANCE_PP_KV_CHECK_ROLL=K, leader env, with RADIANCE_PP_KV_CHECK=N): each check covers one K-th of every
      * copied layer's held blocks, a cursor a layer (pp_kv_roll_cur_, by kv_copies' order) walking [0, held top), so the whole
      * pool is compared every K checks at a K-th of the cost; the frame names the range (form 1) and the follower CRCs that

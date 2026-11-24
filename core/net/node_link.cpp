@@ -106,6 +106,8 @@ const char* frame_name(uint16_t k) {
         case kFn4Ans: return "fn4-answer";
         case kFn4State: return "fn4-state";
         case kKvCheck: return "kv-check";
+        case kTierCap: return "tier-cap";
+        case kTier: return "tier";
         default: return k >= kUser ? "user" : "unknown";
     }
 }

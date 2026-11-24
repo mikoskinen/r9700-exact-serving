@@ -526,6 +526,16 @@ int TierExec::wait_copy() {
     return copy_state();
 }
 
+int TierExec::fence_copy(RadStream compute) {
+    if (!copy_out_) return RAD_OK;
+    (void)rad_dev_set(device_);
+    /* The device wait; a host wait if the event cannot be enqueued. */
+    if (rad_event_wait(compute, ev_copy_) == RAD_OK) return RAD_OK;
+    const int st = rad_event_sync(ev_copy_);
+    if (st != RAD_OK) warn_once("waiting for the copy to host memory", st);
+    return st;
+}
+
 /* ------------------------------------------------------------------ restore */
 
 void TierExec::quiesce() {
@@ -548,8 +558,8 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
      *
      * The whole chain is reserved before anything moves, with one loan recall. If the pool runs
      * short the chain is cut there: a hit needs a contiguous prefix, so entries past a gap are
-     * useless. */
-    if (leader_) {
+     * useless. tp8 loop P85: on the follower node of a pipeline the ids are the leader node's (set_peer_ids). */
+    if (leader_ && !peer_ids_) {
         const int64_t n = (int64_t)jobs.size();
         std::vector<std::vector<int32_t>> ids(ng);
         int64_t m = n;
@@ -575,7 +585,7 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
 
     /* Followers find the chain by which jobs carry block ids, so every job past the cut releases
      * its ids and carries none; otherwise a follower would copy into blocks the cache does not own. */
-    if (leader_) {
+    if (leader_ && !peer_ids_) {
         for (size_t i = m; i < jobs.size(); ++i) {
             for (size_t k = 0; k < ng && k < jobs[i].blocks.size(); ++k)
                 if (jobs[i].blocks[k] >= 0) kv_->release_block(gi_[k].g, jobs[i].blocks[k]);
