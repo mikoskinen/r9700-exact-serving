@@ -1418,8 +1418,11 @@ int gg_launch_wk_t(RadStream s, int code, int kp, bool f32out, int pro, const Gg
 /* Lever HSS (DRAFTER track 24.11.2026 round 195): G2's half-slab staging (gg_wk3_kernel AB bit 1024) on the tile-interleaved weights
  * (the served IL-B forms), no fold, at the G2 geometries the engine's ds41_wmk 19 serves at 17..48 rows: KP 4 / 1 at NM 3 / 2, NT 1,
  * DP 1 (+ KP 1 NM 2 DP 2: q_b), and the q6_K head's f32 KP 1 (NM 3 NT 2 / NM 2 NT 1); any other geometry takes the stock IL instance.
- * On by fn4 ds41_wmk + 100 (e.g. 119 = mode 19's codes + HSS; the value reads back as given), or at load by RADIANCE_DS41_HSS=1 /
- * R4D_WK3_HSS=1 (bench) while no switch value has been set. The same bytes as the stock staging (rule A). */
+ * A MASK of call classes (r195a: the gain depends on the geometry): 1 = q5_K / q6_K at KP 4 (NM 3 / 2: the pairs, o_a), 2 = q5_K /
+ * q6_K at KP 1 NM 2 (o_b, engram_kv, q_b DP 2, the head at 17..32), 4 = q5_K / q6_K at KP 1 NM 3 (engram_kv, q_b, the head NT 2 at
+ * 33..48), 8 = every q8_0 form. Set by fn4 ds41_wmk + 100 x mask (e.g. 119 = mode 19's codes + class 1; reads back as given), or at
+ * load by RADIANCE_DS41_HSS / R4D_WK3_HSS = the mask (0..15) while no switch value has been set. The same bytes as the stock staging
+ * (rule A). */
 std::atomic<int> g_wk3_hss{-1};
 int r4d_gg_wk3_hss_get() {
     int v = g_wk3_hss.load(std::memory_order_relaxed);
@@ -1427,14 +1430,14 @@ int r4d_gg_wk3_hss_get() {
         const char* e = std::getenv("RADIANCE_DS41_HSS");
         if (!e) e = std::getenv("R4D_WK3_HSS");
         int unread = -1;
-        const int want = e && e[0] == '1' && !e[1] ? 1 : 0;
+        const int a = e ? std::atoi(e) : 0, want = a >= 0 && a <= 15 ? a : 0;
         if (g_wk3_hss.compare_exchange_strong(unread, want) && want)
-            std::fprintf(stderr, "radiance: libr4d: lever HSS (G2 half-slab staging on the tile-interleaved weights) on from load\n");
+            std::fprintf(stderr, "radiance: libr4d: lever HSS (G2 half-slab staging on the tile-interleaved weights) classes %d on from load\n", want);
         v = g_wk3_hss.load(std::memory_order_relaxed);
     }
     return v;
 }
-void r4d_gg_wk3_hss_set(int on) { g_wk3_hss.store(on ? 1 : 0, std::memory_order_relaxed); }
+void r4d_gg_wk3_hss_set(int mask) { g_wk3_hss.store(mask >= 0 && mask <= 15 ? mask : 0, std::memory_order_relaxed); }
 
 /* G2's launch (code bit 21, M 17..48, no fold): NM = ceil(M / 16) row tiles in one block row, KP = P / 2 (a run owns <= 2 parts),
  * NT = 2 column tiles a wave at NM 2 where the partials fit 64 KiB (they reuse the staging), else 1 (NM 3; bit 22: always 1). */
@@ -1733,7 +1736,10 @@ static int gg_wk3_run(RadStream s, int code, int ty, bool f32out, int nm, const 
         const unsigned long long z[5] = { ~0ull, 0ull, 0ull, 0ull, 0ull };
         (void)hipMemcpyToSymbol(HIP_SYMBOL(g_wk3_tl), z, sizeof z);
     }
-    const bool hs = il && !pro && r4d_gg_wk3_hss_get() > 0;   /* lever HSS (round 195) */
+    /* lever HSS (round 195): the call's class in the switch's mask (1 KP 4, 2 KP 1 NM 2, 4 KP 1 NM 3: q5_K / q6_K; 8 q8_0) */
+    const int hsm = il && !pro ? r4d_gg_wk3_hss_get() : 0;
+    const int hcl = ty == GG_Q8_0 ? 8 : kp == 4 ? 1 : kp == 1 && nmt == 2 ? 2 : kp == 1 && nmt == 3 ? 4 : 0;
+    const bool hs = hsm > 0 && (hsm & hcl) != 0;
     switch (ty) {
     case GG_Q8_0: rc = gg_launch_wk3_t<GG_Q8_0>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0, hs); break;
     case GG_Q6_K: rc = gg_launch_wk3_t<GG_Q6_K>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0, hs); break;
