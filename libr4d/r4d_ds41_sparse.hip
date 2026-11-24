@@ -213,6 +213,31 @@ __device__ __forceinline__ uint4 ds_mx4_unpack8(uint32_t w, uint32_t e) {
         o[t] = ds_mx4_bf16((w >> (8 * t)) & 15u, e) | (ds_mx4_bf16((w >> (8 * t + 4)) & 15u, e) << 16);
     return make_uint4(o[0], o[1], o[2], o[3]);
 }
+/* tp8 loop LC5 (a), lever MXU (DECODE round 89, fn4 ix_lds bit 3): ds_mx4_unpack8's bits without a branch or a select a
+ * value. ds_mx4_bf16's two early returns and its exponent arithmetic are ~10-14 VALU a value in the WMMA forms' tile loop
+ * (a lane unpacks 64 values a 16-entry tile, every row again), which is why a one-row index_score over MXFP4 keys ran 2.8x
+ * the bf16 cache's (tp8 loop lq303-prep ixd87, 64k ratio 1: 144.9 vs 51.4 us) although it reads 80 bytes an entry, not 256.
+ * Here a group of four codes becomes four OCP e4m3 bytes by one byte permute (the e2m1 magnitudes 0, 0.5, 1, 1.5, 2, 3, 4,
+ * 6 ARE e4m3 values: 0x00 0x30 0x38 0x3C 0x40 0x44 0x48 0x4C, the code's sign bit moved to bit 7), gfx12's
+ * v_cvt_pk_f32_fp8 makes their f32 (exact), one multiply by sc = 2^(e-127) scales them (exact: a power of two; 0.5 x 2^-126
+ * is f32's subnormal 0x00400000, kept -- denorm mode 3, as ds_e4m3_half), and the bf16 is the f32's high half (exact: at
+ * most two significant bits). About three instructions a value. The same bits as ds_mx4_unpack8(w, e) for every code at
+ * every e in 1 .. 254 whose value e2m1(c) 2^(e-127) is a finite bf16 -- every key entry_store's rule writes from finite
+ * bf16 values (e <= 253, and at 253 no code above 4); outside that (a value past bf16's range) this form gives the f32's
+ * infinity where ds_mx4_bf16 wraps its exponent. tests/r4d_emu ds41idx (f) checks all 16 codes x 256 scale bytes. */
+__device__ __forceinline__ float ds_mx4_scale(uint32_t e) { return __uint_as_float(e << 23); }
+__device__ __forceinline__ uint4 ds_mx4_unpack8_fast(uint32_t w, float sc) {
+    constexpr uint32_t kLo = 0x3C383000u, kHi = 0x4C484440u;   /* e4m3 of the magnitudes 0 .. 3 | 4 .. 7 */
+    const uint32_t fe = __builtin_amdgcn_perm(kHi, kLo, w & 0x07070707u) | ((w & 0x08080808u) << 4);   /* values 0, 2, 4, 6 */
+    const uint32_t fo = __builtin_amdgcn_perm(kHi, kLo, (w >> 4) & 0x07070707u) | (w & 0x80808080u);   /* values 1, 3, 5, 7 */
+    const auto e01 = __builtin_amdgcn_cvt_pk_f32_fp8((int)fe, false), e23 = __builtin_amdgcn_cvt_pk_f32_fp8((int)fe, true);
+    const auto o01 = __builtin_amdgcn_cvt_pk_f32_fp8((int)fo, false), o23 = __builtin_amdgcn_cvt_pk_f32_fp8((int)fo, true);
+    /* value 2t in the low half, 2t + 1 in the high half: the two products' high halves */
+    const auto pk = [sc](float lo, float hi) {
+        return (uint32_t)__builtin_amdgcn_perm(__float_as_uint(hi * sc), __float_as_uint(lo * sc), 0x07060302u);
+    };
+    return make_uint4(pk(e01[0], o01[0]), pk(e01[1], o01[1]), pk(e23[0], o23[0]), pk(e23[1], o23[1]));
+}
 /* ---- the packed compressed latent (attn_sparse_sink latent_format nvfp4, entry_store format nvfp4):
  * an n-value entry as n/2 bytes of e2m1 codes (value 2i in byte i's low nibble, 2i+1 in its high
  * nibble, bit 3 the sign), then n/16 OCP e4m3 scale bytes (a block of 16 values each), then zeros to
@@ -3264,7 +3289,8 @@ constexpr int kIwEB = 128;                           /* entries a workgroup */
 constexpr int kIwKeepEB = 1024;                      /* ... with keep */
 static_assert(kIwKeepEB == 1024, "the keep words of a span, one a lane, assume 1024-entry spans");
 
-template <int HT, bool KEEP, int BF = 0>   /* BF: ds_rbf's form (tp8 loop P38, lever BFR: 1 = every rounding as a select, the same bits) */
+template <int HT, bool KEEP, int BF = 0, bool MX = false>   /* BF: ds_rbf's form (tp8 loop P38, lever BFR: 1 = every rounding as a select, the same bits);
+                                                             MX: MXFP4 keys by ds_mx4_unpack8_fast (tp8 loop LC5 (a), lever MXU: the same bits) */
 __global__ __launch_bounds__(256) void ds41_index_score_wm_kernel(DsScoreArgs a) { R4D_IKA_ENTRY_X();
     constexpr int DM = 128, EB = KEEP ? kIwKeepEB : kIwEB;
     const int lane = threadIdx.x & 31, hf = lane >> 4;
@@ -3344,13 +3370,19 @@ __global__ __launch_bounds__(256) void ds41_index_score_wm_kernel(DsScoreArgs a)
             }
         }
         uint4 kb[8];
-        if (a.kmx) {   /* this lane's half: code bytes [32 hf, 32 hf + 32), scale bytes 2 hf, 2 hf + 1 */
+        if (MX || a.kmx) {   /* this lane's half: code bytes [32 hf, 32 hf + 32), scale bytes 2 hf, 2 hf + 1 */
             const unsigned char* pb = (const unsigned char*)(kp ? kp : kDsZeroKey);
             const uint4 c0 = *(const uint4*)(pb + 32 * hf), c1 = *(const uint4*)(pb + 32 * hf + 16);
             const uint32_t e0 = pb[64 + 2 * hf], e1 = pb[64 + 2 * hf + 1];
             const uint32_t cw[8] = { c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w };
+            if constexpr (MX) {   /* lever MXU: the same bf16 bits, ~3 VALU a value instead of ds_mx4_bf16's branches */
+                const float s0 = ds_mx4_scale(e0), s1 = ds_mx4_scale(e1);
 #pragma unroll
-            for (int i = 0; i < 8; ++i) kb[i] = ds_mx4_unpack8(cw[i], i < 4 ? e0 : e1);
+                for (int i = 0; i < 8; ++i) kb[i] = ds_mx4_unpack8_fast(cw[i], i < 4 ? s0 : s1);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) kb[i] = ds_mx4_unpack8(cw[i], i < 4 ? e0 : e1);
+            }
         } else {
             const uint16_t* pk = (kp ? kp : kDsZeroKey) + 64 * hf;
 #pragma unroll
@@ -3661,13 +3693,17 @@ int ix_env(const char* name) {
     return e && e[0] == '1' && !e[1] ? 1 : 0;
 }
 /* ix_lds's start value: RADIANCE_DS41_IX_LDS = 1 (as before), 2 or 3 (lever IXW below: bit 1), 4 .. 7 (lever BFR, tp8 loop
- * P38: bit 2); anything else 0. */
+ * P38: bit 2), 8 .. 15 (lever MXU, tp8 loop LC5 (a): bit 3); anything else 0. */
 int ix_lds_env() {
     const char* e = std::getenv("RADIANCE_DS41_IX_LDS");
-    return e && e[0] >= '1' && e[0] <= '7' && !e[1] ? e[0] - '0' : 0;
+    if (!e || !e[0]) return 0;
+    if (e[0] >= '1' && e[0] <= '9' && !e[1]) return e[0] - '0';
+    if (e[0] == '1' && e[1] >= '0' && e[1] <= '5' && !e[2]) return 10 + (e[1] - '0');
+    return 0;
 }
 std::atomic<int> g_ix_lds{-1}, g_ix_ni{-1}, g_ix_mut{0};
-std::atomic<long long> g_ix_lds_launch{0}, g_ix_lds_rows{0}, g_ix_ni_launch{0}, g_ix_ni_cand{0}, g_ix_bfr_launch{0};
+std::atomic<long long> g_ix_lds_launch{0}, g_ix_lds_rows{0}, g_ix_ni_launch{0}, g_ix_ni_cand{0}, g_ix_bfr_launch{0},
+    g_ix_mxu_launch{0};
 int ix_lds_on() {
     int v = g_ix_lds.load(std::memory_order_relaxed);
     if (v < 0) {
@@ -3803,8 +3839,20 @@ int index_score_body(const RadArgs* a, RadStream stream) {
          * same bits); mutation 6 (tests only, 32-head forms): an infinity rounded as a NaN. */
         const int bfr = (ixl & 4) ? (mut == 6 && H > 16 ? 2 : 1) : 0;
         if (bfr) g_ix_bfr_launch.fetch_add(1, std::memory_order_relaxed);
+        /* tp8 loop LC5 (a), lever MXU (ix_lds bit 3 = values 8-15): over MXFP4 keys the same forms with the branch-free unpack
+         * (ds_mx4_unpack8_fast: the same bf16 keys, so the same scores); bf16 keys and BFR's mutation 6 as without the bit. */
+        const bool mxu = s.kmx && (ixl & 8) && bfr != 2;
+        if (mxu) g_ix_mxu_launch.fetch_add(1, std::memory_order_relaxed);
         if (keep) {
             const dim3 grid((unsigned)((s.C + kIwKeepEB - 1) / kIwKeepEB), (unsigned)((s.M + 7) / 8));
+            if (mxu) {
+                if (H > 16) {
+                    if (bfr) return R4D_EMIT(stream, (ds41_index_score_wm_kernel<2, true, 1, true>), grid, dim3(256), 0u, s);
+                    return R4D_EMIT(stream, (ds41_index_score_wm_kernel<2, true, 0, true>), grid, dim3(256), 0u, s);
+                }
+                if (bfr) return R4D_EMIT(stream, (ds41_index_score_wm_kernel<1, true, 1, true>), grid, dim3(256), 0u, s);
+                return R4D_EMIT(stream, (ds41_index_score_wm_kernel<1, true, 0, true>), grid, dim3(256), 0u, s);
+            }
             if (H > 16) {
                 if (bfr == 2) return R4D_EMIT(stream, (ds41_index_score_wm_kernel<2, true, 2>), grid, dim3(256), 0u, s);
                 if (bfr) return R4D_EMIT(stream, (ds41_index_score_wm_kernel<2, true, 1>), grid, dim3(256), 0u, s);
@@ -3814,6 +3862,14 @@ int index_score_body(const RadArgs* a, RadStream stream) {
             return R4D_EMIT(stream, (ds41_index_score_wm_kernel<1, true>), grid, dim3(256), 0u, s);
         }
         const dim3 grid((unsigned)((s.C + kIwEB - 1) / kIwEB), (unsigned)((s.M + 7) / 8));
+        if (mxu) {
+            if (H > 16) {
+                if (bfr) return R4D_EMIT(stream, (ds41_index_score_wm_kernel<2, false, 1, true>), grid, dim3(256), 0u, s);
+                return R4D_EMIT(stream, (ds41_index_score_wm_kernel<2, false, 0, true>), grid, dim3(256), 0u, s);
+            }
+            if (bfr) return R4D_EMIT(stream, (ds41_index_score_wm_kernel<1, false, 1, true>), grid, dim3(256), 0u, s);
+            return R4D_EMIT(stream, (ds41_index_score_wm_kernel<1, false, 0, true>), grid, dim3(256), 0u, s);
+        }
         if (H > 16) {
             if (bfr == 2) return R4D_EMIT(stream, (ds41_index_score_wm_kernel<2, false, 2>), grid, dim3(256), 0u, s);
             if (bfr) return R4D_EMIT(stream, (ds41_index_score_wm_kernel<2, false, 1>), grid, dim3(256), 0u, s);
@@ -4904,12 +4960,22 @@ extern "C" int r4d_rad_ds41_index_score(const RadArgs* a, RadStream stream) {
  * selftest's mutation hook. */
 int r4d_ix_lds_get() { return ix_lds_on(); }
 int r4d_ix_ni_get() { return ix_ni_on(); }
-void r4d_ix_lds_set(int v) { g_ix_lds.store(v >= 0 && v <= 7 ? v : 0, std::memory_order_relaxed); }   /* bit 0 IX-LDSR2, bit 1 IXW, bit 2 BFR */
+void r4d_ix_lds_set(int v) { g_ix_lds.store(v >= 0 && v <= 15 ? v : 0, std::memory_order_relaxed); }   /* bit 0 IX-LDSR2, bit 1 IXW, bit 2 BFR, bit 3 MXU */
 void r4d_ix_ni_set(int v) { g_ix_ni.store(v ? 1 : 0, std::memory_order_relaxed); }
 extern "C" void r4d_ix_mutate(int which) { g_ix_mut.store(which, std::memory_order_relaxed); }
+#ifdef R4D_EMU_HOST
+/* tests/r4d_emu ds41idx (f), tp8 loop LC5 (a): one code word at one scale byte through ds_mx4_unpack8 (old4) and lever MXU's
+ * ds_mx4_unpack8_fast (fast4) -- the exhaustive check of the two unpacks (host builds only). */
+extern "C" void r4d_emu_mx4_unpack(uint32_t w, uint32_t e, uint32_t* old4, uint32_t* fast4) {
+    const uint4 o = ds_mx4_unpack8(w, e), f = ds_mx4_unpack8_fast(w, ds_mx4_scale(e));
+    old4[0] = o.x; old4[1] = o.y; old4[2] = o.z; old4[3] = o.w;
+    fast4[0] = f.x; fast4[1] = f.y; fast4[2] = f.z; fast4[3] = f.w;
+}
+#endif
 /* out[0] LDS-form launches, [1] their rows (the run rows each launch holds), [2] index_score launches under ix_ni, [3]
  * index_candidates launches under ix_ni; every rank's launches summed, cumulative. Returns how many it wrote (4); with
- * n >= 5 also [4] = WMMA-form launches under lever BFR (ix_lds bit 2, tp8 loop P38) and returns 5. */
+ * n >= 5 also [4] = WMMA-form launches under lever BFR (ix_lds bit 2, tp8 loop P38) and returns 5; with n >= 6 also [5] =
+ * WMMA-form launches over MXFP4 keys under lever MXU (ix_lds bit 3, tp8 loop LC5 (a)) and returns 6. */
 extern "C" int rad_ix_stats(long long* out, int n) {
     if (!out || n < 4) return 0;
     out[0] = g_ix_lds_launch.load(std::memory_order_relaxed);
@@ -4918,7 +4984,9 @@ extern "C" int rad_ix_stats(long long* out, int n) {
     out[3] = g_ix_ni_cand.load(std::memory_order_relaxed);
     if (n < 5) return 4;
     out[4] = g_ix_bfr_launch.load(std::memory_order_relaxed);
-    return 5;
+    if (n < 6) return 5;
+    out[5] = g_ix_mxu_launch.load(std::memory_order_relaxed);
+    return 6;
 }
 extern "C" int r4d_rad_ds41_index_candidates(const RadArgs* a, RadStream stream) {
     return index_candidates_body(a, stream);
