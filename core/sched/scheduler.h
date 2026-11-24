@@ -883,6 +883,12 @@ public:
         return c;
     }
     int admit_gate() const { return agr_; }
+    /* tp8 loop D93 (lever FWS): the prefix cache's LRU walks' line (IPrefixCache::walk_summary), read under the step lock -- the
+     * lanes' note runs on the engine thread while the lanes plan. Empty: nothing to say. */
+    std::string pc_walk_note() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return pc_ ? pc_->walk_summary() : std::string();
+    }
     /* tp8 loop D89 (lever DLH, fn4 draft_dcap_n + 200): the lane's draft controller, for lanes_note's line of its counts under
      * draft_dcap_n's rows (DraftController::lo_cycles .. lo_at, counted whatever the value). Read at the note's time on the
      * step thread, as admit_counts. */

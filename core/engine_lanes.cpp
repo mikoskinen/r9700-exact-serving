@@ -959,7 +959,8 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
     }
     {   /* tp8 loop D93 (lever FWS): the prefix cache's LRU walks -- how many, the entries they visited, the calls answered without
          * one (F87: a futile gate call = two walks over every entry a live sequence shares, ~144 ms each at c32 AgentX) */
-        const std::string ws = pc_iface_ ? pc_iface_->walk_summary() : std::string();
+        const Scheduler* l0 = lanes_.n() > 0 ? lanes_.lane(0) : nullptr;
+        const std::string ws = l0 ? l0->pc_walk_note() : std::string();   /* under the step lock: the lanes plan meanwhile */
         if (!ws.empty()) RAD_INFO("two-node pipeline: %s", ws.c_str());
     }
     {   /* tp8 loop D89 (lever DLH, fn4 draft_dcap_n + 200): each decode lane's head depth under draft_dcap_n's rows -- the cycles,
