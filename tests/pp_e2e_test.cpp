@@ -16268,10 +16268,12 @@ TEST(d111_lso_without_the_load_rule_segments_pieces_beside_busy_decode_lanes_and
                                            "RADIANCE_PREFIX_EXACT=5", "RADIANCE_SCHED_BI_SRPT=20000", "RADIANCE_SCHED_SRB_SEAT=1",
                                            "RADIANCE_STEP_NULL_BT=1", "RADIANCE_PP_BG_ROWS=2", "RADIANCE_PP_LANE_ROWS=2",
                                            "RADIANCE_PREFIX_UNREST=3", "RADIANCE_TAPE_CAP=256" };
-    struct Arm { const char* name; int form; };
-    long long load_whole[2] = { -1, -1 }, lso_n[2] = { -1, -1 };
+    /* s2: the card's stride on a deeper head -- W(4,5) puts the leader's head [0, 4) under LEAD_SEG=1's boundaries 1 / 2 / 3, stride 2
+     * keeps 2: a piece's head in two segments [0, 2) [2, 4) (the card's 1572946 = stride 5 over [0, 10) the same shape) */
+    struct Arm { const char* name; int form; const char* cut; };
+    long long load_whole[3] = { -1, -1, -1 }, lso_n[3] = { -1, -1, -1 }, seg_steps[3] = { -1, -1, -1 }, seg_parts[3] = { -1, -1, -1 };
     int k = 0;
-    for (const Arm a : { Arm{ "rule", 1572866 + 1024 }, Arm{ "card", 1572866 } }) {
+    for (const Arm a : { Arm{ "rule", 1572866 + 1024, "2,4" }, Arm{ "card", 1572866, "2,4" }, Arm{ "s2", 1572866 + 16 * 2, "4,5" } }) {
         std::vector<std::string> env = kSplitEnv;
         for (const char* v : { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0",
                                "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_TEST_WAIT_MS=15",
@@ -16282,7 +16284,7 @@ TEST(d111_lso_without_the_load_rule_segments_pieces_beside_busy_decode_lanes_and
         env = cat(env, agx);
         Serving pp;
         pp.model = world6().llama_rad;
-        REQUIRE(pp.start("2,4", cat(ext, { "--pp-lanes", "4" }), env));
+        REQUIRE(pp.start(a.cut, cat(ext, { "--pp-lanes", "4" }), env));
         const std::vector<std::vector<int32_t>> got = d95_set(pp.port);
         kill(pp.lead.child.pid, SIGTERM);
         CHECK_EQ(pp.lead.finish(60), 0);
@@ -16323,10 +16325,10 @@ TEST(d111_lso_without_the_load_rule_segments_pieces_beside_busy_decode_lanes_and
         const size_t elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
         const bool start_line = llog.find("pp_lead_seg + 524288 = lever LSO (tp8 loop D95): ON at start, pieces only") != std::string::npos,
                    nbt = llog.find("tp8 loop D106") != std::string::npos;
-        fprintf(stderr, "    D111 %-4s (pp_lead_seg %d, one ring, today's AgentX set): %d of %zu requests differ; KV-copy checks %lld, %lld differ; "
+        fprintf(stderr, "    D111 %-4s (pp_lead_seg %d, W(%s), one ring, today's AgentX set): %d of %zu requests differ; KV-copy checks %lld, %lld differ; "
                         "E %zu; LBG pieces %lld; leader: %lld BG steps in %lld segments, %lld whole by the decode load rule, %lld by the guard; "
                         "LSO: %lld piece steps in segments (%lld heads), %lld flushes (%lld segments), %lld tail starts held; NBT line %d\n",
-                a.name, a.form, differ, ref.size(), checks, kdiff, elines, pieces, steps, parts, load, guard, n, nh, fl, fsegs, tw, (int)nbt);
+                a.name, a.form, a.cut, differ, ref.size(), checks, kdiff, elines, pieces, steps, parts, load, guard, n, nh, fl, fsegs, tw, (int)nbt);
         if (differ || kdiff || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
         CHECK_EQ(differ, 0);
         CHECK(checks > 0);
@@ -16336,14 +16338,20 @@ TEST(d111_lso_without_the_load_rule_segments_pieces_beside_busy_decode_lanes_and
         CHECK(start_line);
         load_whole[k] = load;
         lso_n[k] = n;
+        seg_steps[k] = steps;
+        seg_parts[k] = parts;
         ++k;
     }
-    fprintf(stderr, "    D111: pieces kept whole by the load rule %lld (rule) vs %lld (card form); LSO piece steps in segments %lld vs %lld\n",
-            load_whole[0], load_whole[1], lso_n[0], lso_n[1]);
+    fprintf(stderr, "    D111: pieces kept whole by the load rule %lld (rule) vs %lld (card form) / %lld (s2); LSO piece steps in segments %lld vs %lld / "
+                    "%lld; s2: %lld BG steps in %lld segments\n",
+            load_whole[0], load_whole[1], load_whole[2], lso_n[0], lso_n[1], lso_n[2], seg_steps[2], seg_parts[2]);
     CHECK(load_whole[0] > 0);    /* + 1024 x 1 with two decoders busy: the pieces whole by the rule (the card's 1581090 at 26 sequences) */
     CHECK_EQ(load_whole[1], 0LL);
     CHECK(lso_n[1] > 0);         /* the card form: LSO's pieces in segments beside busy decode lanes */
     CHECK(lso_n[1] > lso_n[0]);
+    CHECK_EQ(load_whole[2], 0LL);
+    CHECK(lso_n[2] > 0);         /* the stride form: a piece's head in two segments */
+    CHECK(seg_parts[2] > seg_steps[2]);
 }
 
 /* tp8 loop D106 (lever NBT, RADIANCE_STEP_NULL_BT=1 on BOTH nodes; DECODE round 96): KV handle 0 -- the Builder's sentinel, no layer --
