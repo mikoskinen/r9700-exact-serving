@@ -305,6 +305,13 @@ public:
      * give them back. Tests set it. */
     void set_exact(int bits) { exact_ = bits < 0 ? 0 : bits & 3; }
     int  exact() const { return exact_; }
+    /* qfn-on-ds lever PCW (Qwen loop round 65; fn4 pc_walk, RADIANCE_PC_WALK, 0 = today): insert() and lookup() find each
+     * chain entry in the index once and keep its Entry for the rest of the call instead of a find in every pass (an insert
+     * at EXACT 3 with snapshots found each entry 5 times: EGN's born values, the walk, the LRU touch, the born values again,
+     * the pin pass; a lookup 3 times: the walk, the touch, the blocks it hands). Read at every call; the same entries,
+     * blocks, born / pinned / n_children values, LRU order and stats either way. Tests force it: 0 / 1, -1 = the switch. */
+    void set_walk_for_test(int v) { walk_test_ = v < 0 ? -1 : v > 0 ? 1 : 0; }
+    bool walk_on() const;
     /* KOW (exact bit 2): the request `req` is parked with the first `n_tokens` of `tokens` in whole blocks `blocks` (one
      * table per cached group, as insert). Keeps a reference on its own blocks of every whole entry the cache holds on the
      * card as another copy; returns how many entries, negative on a refusal (nothing kept). 0 and nothing kept with bit 2
@@ -530,6 +537,8 @@ public:
         int64_t egn_skipped = 0, egn_retired = 0, egn_reowned = 0;
         int64_t kow_parks = 0, kow_entries = 0, kow_substituted = 0, kow_stopped = 0;
         int64_t kow_unindexed = 0;   /* round 57: kept entries served from the own copy with no indexed entry there */
+        /* round 65 PCW (fn4 pc_walk): chain entries an insert / lookup found once and kept for its later passes */
+        int64_t walk_kept = 0;
     };
     const Stats& stats() const { return stats_; }
 
@@ -598,6 +607,16 @@ private:
     void egn_borns(const std::vector<BlockHash>& hs, int64_t n, std::vector<uint64_t>* born,
                    std::vector<uint64_t>* pm) const;
     mutable std::vector<uint64_t> egn_born_, egn_pm_;   /* lookup's scratch */
+    /* round 65 PCW: the forced mode (-1 = fn4 pc_walk), the kept Entry of each chain entry of the call in progress (nullptr:
+     * not indexed when found; an entry the call indexes is kept as it is made) -- valid while nothing erases from map_,
+     * which neither insert() nor lookup() does (an unordered_map keeps its elements' addresses across a rehash) -- and EGN's
+     * born values from them */
+    int walk_test_ = -1;
+    mutable std::vector<Entry*> walk_ep_;
+    void egn_borns_kept(const std::vector<Entry*>& ep, int64_t n, std::vector<uint64_t>* born,
+                        std::vector<uint64_t>* pm) const;
+    /* touch() of a kept entry: the same LRU move and stamp without the find */
+    void touch_kept(Entry* e, uint64_t now_ns) const;
     /* UNR3: a publisher's own copies of entries the cache keeps another copy of. `at` = chain entry indexes, ascending;
      * `blocks` = at.size() x entry_groups_.size() ids, entry-major in entry_groups_ order, each with one KV reference of
      * the overlay's; `held_by` = the snapshots attached (one reference each); `fresh` = entries with a block only the

@@ -9543,3 +9543,269 @@ TEST(lever_ti_a_patch_writes_the_conv_window_of_a_row_inside_the_step) {
     CHECK_OK(rad_stream_sync(st));
     rad_stream_destroy(st);
 }
+
+/* ================================================================== round 65 lever PCW (fn4 pc_walk) */
+/* Qwen loop round 65 (lever PCW): with the walk mode forced to 1, insert() and lookup() find each chain entry in the index
+ * once and keep its Entry for their later passes (EGN's born values before and after the walk, the walk, the LRU touch, the
+ * pin pass; the lookup's touch and the blocks it hands). The cache must end in today's state after every call: the same
+ * entries, LRU order, stats, snapshot hits and block ids. One script (published in pieces as PUB_PROMPT 2 does, a head two
+ * prompts share with snapshots on both, republish / F72 / UNR3 conflicts, hits handed and adopted, an eviction, a prompt
+ * cut short of a snapshot) runs on twin caches at walk 0 and 1 for every EXACT x UNREST mode; the dump of every
+ * observable after every step is compared. Negative controls: the same script with one more lookup changes the dump
+ * (the dump sees the LRU order and the stats), and walk 1 kept entries where walk 0 kept none (the path ran). */
+static std::string pcw_dump(Fixture& f, const char* step) {
+    std::string s = std::string(step) + ":";
+    for (const BlockHash& h : f.pc.lru_order()) s += " " + h.str().substr(0, 8);
+    const auto& t = f.pc.stats();
+    s += fmt(" | n %lld lk %lld bh %lld bm %lld ch %lld cm %lld ev %lld ce %lld rep %lld unr %lld u3o %lld u3e %lld u3l %lld u3f %lld "
+             "u3a %lld u3r %lld u3s %lld egs %lld egr %lld egw %lld\n",
+             (long long)f.pc.size(), (long long)t.lookups, (long long)t.block_hits, (long long)t.block_misses,
+             (long long)t.ckpt_hits, (long long)t.ckpt_misses, (long long)t.evictions, (long long)t.ckpt_evictions,
+             (long long)t.republished, (long long)t.unrested, (long long)t.unr3_overlays, (long long)t.unr3_entries,
+             (long long)t.unr3_live, (long long)t.unr3_fresh, (long long)t.unr3_attached, (long long)t.unr3_resumed,
+             (long long)t.unr3_substituted, (long long)t.egn_skipped, (long long)t.egn_retired, (long long)t.egn_reowned);
+    return s;
+}
+
+static std::string pcw_hit(Fixture& f, const std::vector<int32_t>& p, uint64_t session, const char* step,
+                           std::vector<int32_t>* adopt = nullptr) {
+    std::vector<std::vector<int32_t>> bo;
+    const CacheHit h = f.pc.lookup(p, {}, &bo, nullptr, session);
+    std::string s = fmt("%s hit attn %d lin %d slot %d branch %d given %d blocks", step, h.n_attn_tokens, h.n_linear_tokens,
+                        h.checkpoint_slot, h.branch_at, h.given_back);
+    for (const auto& g : bo) {
+        s += " [";
+        for (int32_t b : g) s += fmt(" %d", b);
+        s += " ]";
+    }
+    if (adopt && !bo.empty()) *adopt = bo[0];
+    return s + "\n" + pcw_dump(f, step);
+}
+
+/* Publish `p`'s first n tokens of sequence `id` (its blocks) in pieces of `piece` tokens, as PUB_PROMPT 2 does at every piece. */
+static void pcw_pieces(Fixture& f, uint64_t id, const std::vector<int32_t>& p, int64_t n, int64_t piece) {
+    std::vector<std::vector<int32_t>> bt;
+    for (int32_t g : f.pc.cached_groups()) bt.push_back(f.kv.block_table(id, g));
+    for (int64_t at = piece; ; at += piece) {
+        const int64_t upto = std::min(at, n);
+        CHECK_OK(f.pc.insert(id, p, {}, bt, upto));
+        if (upto >= n) break;
+    }
+}
+
+static std::string pcw_script(int walk, int exact, int unrest, bool extra, int64_t* kept) {
+    Fixture f;
+    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/16));
+    f.pc.set_walk_for_test(walk);
+    f.pc.set_exact(exact);
+    f.pc.set_unrest_mode(unrest);
+    std::string d;
+    const auto p1 = tok_run(7600, 336);
+    const auto k1 = chain_of(p1);
+    std::vector<int32_t> p2(p1.begin(), p1.begin() + 64);
+    const auto t2 = tok_run(9600, 288);
+    p2.insert(p2.end(), t2.begin(), t2.end());
+    const auto k2 = chain_of(p2);
+    /* request 1: its prompt in 96-token pieces with snapshots at 64 and 320 */
+    CHECK_OK(f.kv.add_sequence(1));
+    CHECK_OK(f.kv.ensure(1, (int64_t)p1.size()));
+    ckpt_at(f, 1, k1, 64);
+    pcw_pieces(f, 1, p1, 192, 96);
+    d += pcw_dump(f, "r1a");
+    ckpt_at(f, 1, k1, 320);
+    pcw_pieces(f, 1, p1, 336, 96);
+    d += pcw_dump(f, "r1b");
+    /* request 1 finished: only the cache holds its blocks, so whether its head is pinned decides request 2's republish */
+    f.kv.free_sequence(1);
+    /* request 2: the same 64-token head computed again (its own blocks) with snapshots at 32 and 336 */
+    CHECK_OK(f.kv.add_sequence(2));
+    CHECK_OK(f.kv.ensure(2, (int64_t)p2.size()));
+    ckpt_at(f, 2, k2, 32);
+    ckpt_at(f, 2, k2, 336);
+    pcw_pieces(f, 2, p2, 352, 128);
+    d += pcw_dump(f, "r2");
+    if (extra) d += pcw_hit(f, p1, 0, "x");
+    d += pcw_hit(f, p1, 0, "h1");
+    d += pcw_hit(f, p2, 0, "h2");
+    /* request 3 resumes request 1's hit, adopts what it hands, goes on 96 tokens with a snapshot and publishes twice */
+    f.pc.begin_step();
+    std::vector<int32_t> p3 = p1;
+    const auto t3 = tok_run(12000, 96);
+    p3.insert(p3.end(), t3.begin(), t3.end());
+    const auto k3 = chain_of(p3);
+    std::vector<int32_t> a3;
+    d += pcw_hit(f, p3, 3, "h3", &a3);
+    CHECK_OK(f.kv.add_sequence(3));
+    const int64_t adopt_tok = (int64_t)a3.size() * 16;
+    if (adopt_tok > 0) CHECK_OK(f.kv.adopt(3, G_FULL, a3, adopt_tok));
+    CHECK_OK(f.kv.ensure(3, (int64_t)p3.size()));
+    ckpt_at(f, 3, k3, 416);
+    pcw_pieces(f, 3, p3, 432, 48);
+    d += pcw_dump(f, "r3");
+    f.kv.free_sequence(2);
+    f.kv.free_sequence(3);
+    /* pressure: the oldest entries go; the chains hit what is left */
+    f.pc.begin_step();
+    d += fmt("evicted %lld\n", (long long)f.pc.evict_lru(23));   /* request 2's own entries + request 3's deepest five */
+    d += pcw_dump(f, "ev");
+    d += pcw_hit(f, p1, 0, "h4");
+    d += pcw_hit(f, p3, 0, "h5");
+    d += pcw_hit(f, p2, 0, "h6");
+    /* request 5 computes request 3's prompt again in its own blocks and publishes it over the evicted entries: EGN's born
+     * values before the walk see the holes under sealed snapshots, after it the entries indexed again */
+    CHECK_OK(f.kv.add_sequence(5));
+    CHECK_OK(f.kv.ensure(5, (int64_t)p3.size()));
+    pcw_pieces(f, 5, p3, 432, 144);
+    d += pcw_dump(f, "r5");
+    f.kv.free_sequence(5);
+    /* request 6 computes it a third time with its own snapshot at 416: what request 5's insert pinned decides its republish */
+    f.pc.begin_step();
+    CHECK_OK(f.kv.add_sequence(6));
+    CHECK_OK(f.kv.ensure(6, (int64_t)p3.size()));
+    {   /* refused under UNR3 while request 3's snapshot there lives (EGN retired it in request 5's insert): recorded */
+        int32_t s6 = -1;
+        const int r6s = f.pc.reserve_checkpoint(6, 416, k3[25], &s6);
+        if (r6s == RAD_OK && s6 >= 0) f.pc.commit_checkpoint(k3[25]);
+        d += fmt("r6 reserve %d slot %d\n", r6s, (int)s6);
+    }
+    pcw_pieces(f, 6, p3, 432, 216);
+    d += pcw_dump(f, "r6");
+    f.kv.free_sequence(6);
+    d += pcw_hit(f, p3, 0, "h8");
+    d += pcw_hit(f, p1, 0, "h9");
+    /* a prompt that departs from p2 inside its head: branch_at */
+    std::vector<int32_t> p4(p2.begin(), p2.begin() + 48);
+    const auto t4 = tok_run(15000, 40);
+    p4.insert(p4.end(), t4.begin(), t4.end());
+    d += pcw_hit(f, p4, 0, "h7");
+    *kept = f.pc.stats().walk_kept;
+    f.pc.begin_step();
+    f.pc.clear();
+    return d;
+}
+
+TEST(pcw_insert_and_lookup_end_in_todays_state_with_one_find_an_entry) {
+    int64_t cases = 0;
+    for (int exact : { 0, 1, 3 })
+        for (int unrest : { 0, 1, 2, 3 }) {
+            int64_t k0 = -1, k1 = -1, kx = -1;
+            const std::string a = pcw_script(0, exact, unrest, false, &k0);
+            const std::string b = pcw_script(1, exact, unrest, false, &k1);
+            if (std::getenv("PCW_DUMP") && exact == 3 && unrest == 3) std::fprintf(stderr, "%s", a.c_str());
+            if (a != b) {
+                /* the first differing line, for the log */
+                size_t i = 0;
+                while (i < a.size() && i < b.size() && a[i] == b[i]) ++i;
+                const size_t s = a.rfind('\n', i) == std::string::npos ? 0 : a.rfind('\n', i) + 1;
+                std::fprintf(stderr, "pcw exact %d unrest %d: walk 0 / 1 differ at\n  0: %s\n  1: %s\n", exact, unrest,
+                             a.substr(s, a.find('\n', i) - s).c_str(), b.substr(s, b.find('\n', i) - s).c_str());
+            }
+            CHECK(a == b);
+            CHECK_EQ(k0, 0ll);                       /* walk 0 kept nothing: today's finds */
+            CHECK(k1 > 100);                         /* walk 1 ran the kept path */
+            const std::string x = pcw_script(1, exact, unrest, true, &kx);
+            CHECK(x != b);                           /* negative control: one more lookup shows in the dump */
+            ++cases;
+        }
+    CHECK_EQ(cases, 12ll);
+}
+
+/* Round 65 PCW's size on the host (not a check; runs only with PCW_BENCH=1): the real PrefixCache at the AgentX scale --
+ * 4-token entries, ~1.7 M of them indexed (the 7,077,888-token ring's ceiling), EXACT 3 + UNREST 3 -- one 200k-token prompt
+ * published in 4,096-token pieces (PUB_PROMPT 2) and looked up, at walk 0 and 1. Prints ms a call and ns an entry. */
+TEST(pcw_bench_publish_and_lookup_at_the_agentx_scale) {
+    const char* on = std::getenv("PCW_BENCH");
+    if (!(on && *on == '1')) SKIP("PCW_BENCH=1 runs it (a size, not a check)");
+    const int64_t fill = std::getenv("PCW_FILL") ? std::atoll(std::getenv("PCW_FILL")) : 1700000;
+    const int64_t plen = 200704;
+    for (int walk : { 0, 1, 0, 1 }) {
+        Fixture f;
+        f.cfg.vram_kv_mib = 1024;
+        f.cfg.max_seqs = 64;
+        f.cfg.checkpoint_interval = 4096;
+        std::vector<KVGroupInfo> g;
+        g.push_back(null_group());
+        {
+            KVGroupInfo k;
+            k.name = "full";
+            k.decl.kind = RAD_KV_FULL;
+            k.decl.dtype = RAD_BF16;
+            k.decl.n_head_kv = 1;
+            k.decl.head_dim = 8;
+            k.block_size = 4;
+            k.layers = { 0 };
+            g.push_back(k);
+        }
+        {
+            KVGroupInfo k;
+            k.name = "gdn";
+            k.decl.kind = RAD_KV_LINEAR;
+            k.decl.dtype = RAD_F32;
+            k.decl.n_head_kv = 1;
+            k.decl.state_dim[0] = 4;
+            k.decl.state_dim[1] = 4;
+            k.layers = { 1 };
+            g.push_back(k);
+        }
+        f.cfg.checkpoint_slots = 128;
+        REQUIRE_EQ(f.build_groups(g), RAD_OK);
+        f.pc.set_walk_for_test(walk);
+        f.pc.set_exact(3);
+        f.pc.set_unrest_mode(3);
+        uint32_t rng = 12345;
+        auto next = [&] { rng = rng * 1664525u + 1013904223u; return (int32_t)(rng >> 8) % 150000; };
+        /* the target conversation first, then the others over it (its nodes cold and scattered, as in a long run) */
+        std::vector<int32_t> tgt((size_t)plen);
+        for (auto& t : tgt) t = next();
+        int64_t made = 0;
+        uint64_t id = 100;
+        while (made < fill) {
+            const int64_t len = 8000 + (int64_t)(next() % 120000);
+            std::vector<int32_t> p((size_t)len);
+            for (auto& t : p) t = next();
+            CHECK_OK(f.kv.add_sequence(id));
+            if (f.kv.ensure(id, len) < 0) { f.kv.free_sequence(id); break; }
+            std::vector<std::vector<int32_t>> bt;
+            for (int32_t gg : f.pc.cached_groups()) bt.push_back(f.kv.block_table(id, gg));
+            CHECK_OK(f.pc.insert(id, p, {}, bt, len));
+            f.kv.free_sequence(id);
+            made += len / 4;
+            ++id;
+        }
+        /* the target: published in 4,096-token pieces with a snapshot at every piece start, then looked up */
+        const auto keys = [&] { std::vector<BlockHash> hs; BlockHash par;
+                                for (int64_t b = 0; b < plen / 4; ++b) { par = chain_block_hash(par, tgt.data() + 4 * b, 4, nullptr, 0, 4 * b); hs.push_back(par); }
+                                return hs; }();
+        CHECK_OK(f.kv.add_sequence(1));
+        REQUIRE_EQ(f.kv.ensure(1, plen), RAD_OK);
+        std::vector<std::vector<int32_t>> bt;
+        for (int32_t gg : f.pc.cached_groups()) bt.push_back(f.kv.block_table(1, gg));
+        double ins_ms = 0, ins_last = 0;
+        int64_t walked = 0;
+        for (int64_t at = 4096; at <= plen; at += 4096) {
+            if (at - 4096 > 0 && ((at - 4096) / 4096) % 8 == 0) {
+                int32_t sl = -1;
+                if (f.pc.reserve_checkpoint(1, at - 4096, keys[(size_t)((at - 4096) / 4 - 1)], &sl) == RAD_OK && sl >= 0)
+                    f.pc.commit_checkpoint(keys[(size_t)((at - 4096) / 4 - 1)]);
+            }
+            const uint64_t t0 = rad_mono_ns();
+            CHECK_OK(f.pc.insert(1, tgt, {}, bt, at));
+            const double ms = (double)(rad_mono_ns() - t0) / 1e6;
+            ins_ms += ms;
+            ins_last = ms;
+            walked += at / 4;
+        }
+        f.kv.free_sequence(1);
+        f.pc.begin_step();
+        std::vector<std::vector<int32_t>> bo;
+        const uint64_t t1 = rad_mono_ns();
+        const CacheHit h = f.pc.lookup(tgt, {}, &bo, nullptr, 7);
+        const double lk_ms = (double)(rad_mono_ns() - t1) / 1e6;
+        std::fprintf(stderr, "PCW bench walk %d: %lld entries indexed; publish of %lld tokens in %lld pieces %.1f ms (%.0f ns an entry "
+                     "walked), the last piece %.2f ms; lookup %.2f ms (%.0f ns an entry, hit %d / lin %d)\n", walk,
+                     (long long)f.pc.size(), (long long)plen, (long long)(plen / 4096), ins_ms, ins_ms * 1e6 / (double)walked,
+                     ins_last, lk_ms, lk_ms * 1e6 / (double)(plen / 4), h.n_attn_tokens, h.n_linear_tokens);
+        f.pc.begin_step();
+        f.pc.clear();
+    }
+}

@@ -2,6 +2,7 @@
 #include "mem/prefix.h"
 
 #include "mem/kvtier.h"
+#include "runtime/fn4_switch.h"
 
 #include <algorithm>
 #include <cstring>
@@ -366,6 +367,28 @@ void PrefixCache::touch(const BlockHash& h, uint64_t now_ns) const {
     it->second.used_ns = now_ns;
 }
 
+/* ------------------------------------------------------------------ round 65 lever PCW (fn4 pc_walk) */
+bool PrefixCache::walk_on() const { return walk_test_ >= 0 ? walk_test_ > 0 : fn4::pc_walk() > 0; }
+
+void PrefixCache::touch_kept(Entry* e, uint64_t now_ns) const {
+    if (!e || !e->in_lru) return;
+    lru_.splice(lru_.end(), lru_, e->lru);
+    e->used_ns = now_ns;
+}
+
+void PrefixCache::egn_borns_kept(const std::vector<Entry*>& ep, int64_t n, std::vector<uint64_t>* born,
+                                 std::vector<uint64_t>* pm) const {
+    born->clear();
+    pm->clear();
+    uint64_t m = 0;
+    for (int64_t b = 0; b < n && b < (int64_t)ep.size(); ++b) {
+        const uint64_t v = ep[(size_t)b] ? ep[(size_t)b]->born : UINT64_MAX;
+        born->push_back(v);
+        m = std::max(m, v);
+        pm->push_back(m);
+    }
+}
+
 /* qfn-on-ds lever SRB (Qwen loop round 58): lookup's walk without its effects (prefix.h). */
 int64_t PrefixCache::probe(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm) const {
     if (!enabled_ || tokens.empty() || block_size_ <= 0) return 0;
@@ -406,10 +429,15 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
     std::vector<uint64_t>& pm = egn_pm_;
     born.clear();
     pm.clear();
+    /* round 65 PCW (fn4 pc_walk): the walk keeps each entry it finds (nullptr: not indexed) for the touch and the blocks */
+    const bool pw = walk_on();
+    std::vector<Entry*>& ep = walk_ep_;
+    ep.clear();
     int64_t matched = 0;
     bool departed = false;              /* the prompt goes on where nothing is cached */
     for (; matched < n_full; ++matched) {
         auto it = map_.find(hs[(size_t)matched]);
+        if (pw) ep.push_back(it == map_.end() ? nullptr : &it->second);
         /* round 57 KOW (bit 2): an entry the parked request keeps its own copy of serves from that copy whether or not the
          * other publisher's entry is still indexed -- evicted, demoted or replaced while the request was parked (engine_e2e
          * round57_kow_...: B's copy evicted after B closed left A's rejoin 0 of 176 tokens and A recomputed) */
@@ -477,11 +505,21 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
     const uint64_t now = rad_mono_ns();
     /* Deepest first, so the chain's first block is the most recent: under pressure a conversation
      * loses its end before its start, and what is left still hits. */
-    for (int64_t b = matched - 1; b >= 0; --b) touch(hs[(size_t)b], now);
+    if (pw) {
+        for (int64_t b = matched - 1; b >= 0; --b) touch_kept(ep[(size_t)b], now);
+        stats_.walk_kept += matched;
+    } else {
+        for (int64_t b = matched - 1; b >= 0; --b) touch(hs[(size_t)b], now);
+    }
     if (blocks_out)
         for (int64_t b = 0; b < matched; ++b) {
-            const auto f = map_.find(hs[(size_t)b]);
-            if (f == map_.end() || !f->second.in_lru) {
+            const Entry* fe = nullptr;
+            if (pw) fe = ep[(size_t)b];
+            else {
+                const auto f = map_.find(hs[(size_t)b]);
+                if (f != map_.end()) fe = &f->second;
+            }
+            if (!fe || !fe->in_lru) {
                 /* round 57 KOW: an unindexed entry inside the hit is a kept one (the walk above); its own copy */
                 const size_t W = entry_groups_.size();
                 const size_t i = (size_t)(std::lower_bound(kp->at.begin(), kp->at.end(), b) - kp->at.begin());
@@ -490,7 +528,7 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
                         (*blocks_out)[g].push_back(kp->blocks[i * W + k]);
                 continue;
             }
-            const Entry& e = f->second;
+            const Entry& e = *fe;
             for (size_t k = 0, g = 0; g < groups_.size(); ++g)
                 for (int32_t j = 0; j < per_[g]; ++j, ++k)
                     (*blocks_out)[g].push_back(e.blocks[k]);
@@ -596,7 +634,27 @@ int PrefixCache::insert(uint64_t session,
     /* round 56 EGN: not a snapshot resting on an entry indexed again since its owner published (it rests on nothing here) */
     const bool egn = (exact_ & 1) && has_linear_;
     std::vector<uint64_t> born, pm;
-    if (egn) egn_borns(hs, n_full, &born, &pm);
+    /* round 65 PCW (fn4 pc_walk): each chain entry found once here, its Entry kept for every pass below */
+    const bool pw = walk_on();
+    std::vector<Entry*>& ep = walk_ep_;
+    if (pw) {
+        ep.assign((size_t)n_full, nullptr);
+        for (int64_t b = 0; b < n_full; ++b) {
+            auto f = map_.find(hs[(size_t)b]);
+            if (f != map_.end()) ep[(size_t)b] = &f->second;
+        }
+        stats_.walk_kept += n_full;
+    }
+    /* the entry at chain index b: kept, or found as today */
+    auto entry_at = [&](int64_t b) -> Entry* {
+        if (pw) return ep[(size_t)b];
+        auto f = map_.find(hs[(size_t)b]);
+        return f == map_.end() ? nullptr : &f->second;
+    };
+    if (egn) {
+        if (pw) egn_borns_kept(ep, n_full, &born, &pm);
+        else egn_borns(hs, n_full, &born, &pm);
+    }
     if (has_linear_) {
         const auto d = egn ? deepest_ckpt(hs, n_full * block_size_, nullptr, &born, &pm) : deepest_ckpt(hs, n_full * block_size_);
         if (d != ck_by_prefix_.end()) under = d->second.pos / block_size_;
@@ -625,7 +683,7 @@ int PrefixCache::insert(uint64_t session,
         }
     for (int64_t b = 0; b < n_full; ++b) {
         const BlockHash& h = hs[(size_t)b];
-        auto it = map_.find(h);
+        Entry* const ent = entry_at(b);
         /* With snapshots (recurrent state or a sliding window) an existing entry keeps the bytes
          * it was published with, wherever it is held, once a snapshot rests on them (pinned): a
          * snapshot deeper in the chain was computed from them, and a recompute in another step
@@ -637,18 +695,18 @@ int PrefixCache::insert(uint64_t session,
          * prompt shares its first entry, and a short prompt's one chunk rounds it differently from
          * a long prompt's first full chunk -- keeping that copy would resume this chain from
          * bytes its snapshots never saw. Such an entry takes this request's bytes (republish). */
-        if (it != map_.end() && (it->second.in_lru || has_linear_)) {
-            if (b < under && !it->second.pinned && republish(h, it->second, blocks, b, now))
+        if (ent && (ent->in_lru || has_linear_)) {
+            if (b < under && !ent->pinned && republish(h, *ent, blocks, b, now))
                 ++taken;
             else if (unrest_ == 3) {
                 /* UNR3: every such entry, kept below as this request's own copy beside the cache's */
-                if (b < cover && !(it->second.in_lru && holds_own(it->second, blocks, b))) ov_at.push_back(b);
-            } else if (unrest_ && b < under && kept_b < 0 && !(it->second.in_lru && holds_own(it->second, blocks, b))) {
+                if (b < cover && !(ent->in_lru && holds_own(*ent, blocks, b))) ov_at.push_back(b);
+            } else if (unrest_ && b < under && kept_b < 0 && !(ent->in_lru && holds_own(*ent, blocks, b))) {
                 /* F79: under mode 2 a copy on the card is compared below; the first one that cannot be is F72's */
-                if (unrest_ == 2 && same_bytes_fn && it->second.in_lru &&
-                    it->second.blocks.size() == entry_groups_.size()) {
+                if (unrest_ == 2 && same_bytes_fn && ent->in_lru &&
+                    ent->blocks.size() == entry_groups_.size()) {
                     cmp_b.push_back(b);
-                    cmp_kept.insert(cmp_kept.end(), it->second.blocks.begin(), it->second.blocks.end());
+                    cmp_kept.insert(cmp_kept.end(), ent->blocks.begin(), ent->blocks.end());
                     for (size_t g = 0; g < groups_.size(); ++g)
                         for (int32_t j = 0; j < per_[g]; ++j) cmp_own.push_back(blocks[g][(size_t)(b * per_[g] + j)]);
                 } else {
@@ -657,7 +715,7 @@ int PrefixCache::insert(uint64_t session,
             }
             continue;                                                      /* touched below */
         }
-        if (it != map_.end()) {
+        if (ent) {
             /* Without snapshots, an off-device entry this request recomputed (a restore that did
              * not fit, or a chain cut short): its blocks become the entry's device copy and the
              * tier copy goes (IdleTiers::rebound). An entry with a promotion in flight is left
@@ -665,7 +723,7 @@ int PrefixCache::insert(uint64_t session,
             if (!tiers_ || !tiers_->resident_off_device(h)) continue;
             std::vector<int32_t> mine;
             if (!retain_entry(blocks, b, &mine)) return RAD_E_STATE;
-            Entry& e = it->second;
+            Entry& e = *ent;
             e.blocks = std::move(mine);
             if (exact_) e.born = ++clock_;                                             /* EGN: other bytes */
             e.used_ns = now;
@@ -685,14 +743,18 @@ int PrefixCache::insert(uint64_t session,
         lru_.push_back(h);
         e.lru = std::prev(lru_.end());
         e.in_lru = true;
-        map_.emplace(h, std::move(e));
+        const auto made = map_.emplace(h, std::move(e));
+        if (pw) ep[(size_t)b] = &made.first->second;                       /* PCW: kept as it is made */
         if (b > 0) {
-            auto p = map_.find(hs[(size_t)b - 1]);
-            if (p != map_.end() && p->second.n_children < 255) ++p->second.n_children;
+            Entry* const p = entry_at(b - 1);
+            if (p && p->n_children < 255) ++p->n_children;
         }
     }
     /* Deepest first, as in lookup: the first block ends most recent. */
-    for (int64_t b = n_full - 1; b >= 0; --b) touch(hs[(size_t)b], now);
+    if (pw)
+        for (int64_t b = n_full - 1; b >= 0; --b) touch_kept(ep[(size_t)b], now);
+    else
+        for (int64_t b = n_full - 1; b >= 0; --b) touch(hs[(size_t)b], now);
     /* F79: the kept copies on the card that hold this request's bytes are no conflict; the first that differs is kept_b
      * (it lies before any uncomparable one, where the walk stopped collecting). The equal ones are pinned: this request's
      * snapshots rest on bytes equal to them, so no later publisher may replace them (republish skips a pinned entry). */
@@ -818,7 +880,8 @@ int PrefixCache::insert(uint64_t session,
      * it rested there, indexed now by this request) is retired: its state saw other bytes */
     if (egn) {
         const uint64_t seal = ++clock_;
-        egn_borns(hs, n_full, &born, &pm);
+        if (pw) egn_borns_kept(ep, n_full, &born, &pm);   /* PCW: the walk kept every entry it found or made */
+        else egn_borns(hs, n_full, &born, &pm);
         std::vector<BlockHash> stale;
         for (auto& kvp : ck_by_prefix_) {
             Ckpt& c = kvp.second;
@@ -853,9 +916,9 @@ int PrefixCache::insert(uint64_t session,
     /* The snapshot rests on what the cache now holds wherever that is this request's own copy
      * (published, adopted or taken over above); those bytes stay from here on. */
     for (int64_t b = 0; b < under; ++b) {
-        auto it = map_.find(hs[(size_t)b]);
-        if (it == map_.end() || it->second.pinned || !it->second.in_lru) continue;
-        if (holds_own(it->second, blocks, b)) it->second.pinned = true;
+        Entry* const e = entry_at(b);
+        if (!e || e->pinned || !e->in_lru) continue;
+        if (holds_own(*e, blocks, b)) e->pinned = true;
     }
     if (taken > 0) {
         stats_.republished += taken;
@@ -873,9 +936,9 @@ int PrefixCache::insert(uint64_t session,
      * tiers would copy from blocks reassigned to another sequence. */
     if (tiers_ && demotable_) {
         for (int64_t b = 0; b < n_full; ++b) {
-            auto it = map_.find(hs[(size_t)b]);
-            if (it == map_.end()) continue;
-            tiers_->note_used(hs[(size_t)b], it->second.blocks, now, b);
+            Entry* const e = entry_at(b);
+            if (!e) continue;
+            tiers_->note_used(hs[(size_t)b], e->blocks, now, b);
         }
     }
     /* The session index names no blocks, so it is kept with or without a host copy. */

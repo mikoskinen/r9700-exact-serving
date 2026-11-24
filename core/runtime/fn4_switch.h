@@ -1022,6 +1022,14 @@
  *                   rows (MoeFP8::sdf_rows); 0 after the routed down. Why (agx48's stamps): the shared down plays ordered behind
  *                   the routed down, 7.4 us p50 a layer, 0.37 ms of a 51.74-ms 32-sequence pass. Issue order only: the same ops
  *                   over the same operands. 0 today, 1 on                                                    RADIANCE_FN4_MOE_SDF
+ *   pc_walk         core/mem (Qwen loop round 65, lever PCW): 1 = PrefixCache::insert and ::lookup find each chain entry in the
+ *                   index ONCE and keep its Entry for the rest of the call (the walk, the LRU touch, EGN's born values before and
+ *                   after the walk, the pin pass, the hit's blocks); 0 = today, a hash-map find in every one of those passes (an
+ *                   insert at EXACT 3 with snapshots finds each 4-token entry 5 times). Why (agx55's step-host lines, FINDINGS DEV
+ *                   note 16:27 + round 65): a publish costs 0.206 ms per 1k of context (0.82 us an entry; 45 ms at 192-224k),
+ *                   an admission lookup + SRB probe up to ~23 ms, with the cards idle under BI5. The same entries, blocks,
+ *                   born / pinned / n_children values, LRU order and stats as 0 (mem_test pcw_*); host time only. Read at every
+ *                   insert / lookup. 0 today, 1 on                                                                RADIANCE_PC_WALK
  *
  * Start-time only (not switches): RADIANCE_FN4_HC_SS=1 (qwen4exp declares the hc_write -> hc_read scale buffer),
  * RADIANCE_FN4_CHAIN=1 (qwen4exp's probe says chained launches pay, so the core turns them on at bring-up).
@@ -1087,6 +1095,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kSchedBiRide,   /* qfn-on-ds lever TLR (Qwen loop round 60, Q120): the scheduler, a prompt's last piece rides BI5's decode turn */
               kAqlWaitk,      /* Qwen loop round 64: core/device, lever WAITK in process (the wait kernel ahead of a pending barrier-AND) */
               kMoeSdf,        /* Qwen loop round 64: the Qwen plugins, lever SDF (the shared down ahead of the routed down) */
+              kPcWalk,        /* Qwen loop round 65: core/mem, lever PCW (the prefix cache finds a chain entry once a call) */
               kSwitches };
 static constexpr int kQwenFirst = kNoRoute;
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
@@ -1114,6 +1123,7 @@ int  sched_bi_srpt();                         /* lever SRB (round 58): 0 off, 1 
 int  sched_ahead_all();                       /* lever AHA (round 59): 1 = a step that would leave a decoder out is planned in full */
 int  sched_bi_ride();                         /* lever TLR (round 60): N > 0 = a prompt's last piece of at most N rows rides BI5's decode turn */
 int  aql_waitk();                             /* lever WAITK in process (round 64): 0 off, 1 event waits, 2 + ride waits; start = RADIANCE_AQL_WAITK */
+int  pc_walk();                               /* lever PCW (round 65): 1 = the prefix cache finds a chain entry once an insert / lookup */
 /* Whether switch i is one of the Qwen line's (kQwenFirst on). */
 inline bool qwen_switch(int i) { return i >= kQwenFirst && i < kSwitches; }
 /* Lever RCO (ds41-launch): the route_copy_ov switch once set, else RADIANCE_AQL_ROUTE_OV (1 = on) at start; read by
