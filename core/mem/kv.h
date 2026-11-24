@@ -733,6 +733,7 @@ private:
     BundleComparison bundling_;
     std::string report_;
     int64_t   max_seqs_ = 0;
+    int64_t   state_seqs_ = 0;   /* tp8 loop D109 (2): the stateful groups' logical slots (RADIANCE_KV_STATE_SEQS; max_seqs_ unset) */
     int64_t   max_ctx_ = 0;
     int64_t   max_tok_ = 0;      /* --max-num-batched-tokens; the buffer floor is one of these */
     int64_t   win_steps_ = 1;    /* tp8 prefill P0: window_steps(cfg) */
