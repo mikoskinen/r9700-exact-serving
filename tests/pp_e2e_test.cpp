@@ -12252,8 +12252,8 @@ TEST(d93_fws_at_the_pools_ceiling_keeps_one_process_tokens) {
     }
 }
 
-/* tp8 loop D94 (lever GPB, RADIANCE_SCHED_ADMIT_GATE bit 8): D88's bed with S's follow-up made LONG (F' = S + 0.6 N tokens): beside the
- * three decoders neither L nor F' fits. F' has a hit (S, cached), so after its first ask it holds S's blocks with n_computed = the hit,
+/* tp8 loop D94 (lever GPB, RADIANCE_SCHED_ADMIT_GATE bit 8): D88's bed reshaped (S 0.4 N, decoders 3 x 0.08 N + 0.08 N, F' = S + 40 +
+ * 0.3 N, L 0.7 N): beside the decoders neither L nor F' fits. F' has a hit (S, cached), so after its first ask it holds S's blocks with n_computed = the hit,
  * and AGR's early count (fresh prompts, n_computed 0) never sees its re-asks: at 5 (AGR 1 + GEV, the AgentX form) every walk asks the
  * room gate an eviction for F' that frees nothing (F87). At 13 (+ GPB) the gate refuses F' without the call where the free blocks plus
  * those only the cache holds cannot seat it. Arms: 2 lanes W(0,2) and BEST's shape 4 lanes BG 2 + the KV-copy check; forms 5 / 13 /
@@ -12288,8 +12288,18 @@ TEST(d94_gpb_refuses_a_hit_prompts_reasks_without_an_eviction) {
             if (p >= kD88Lo) { hi = m; phi = p; } else { lo = m; plo = p; }
         }
         REQUIRE(phi < kD88Hi);
-        D88Set set = d88_set(phi);
-        for (int32_t t : prompt_ids(889, (size_t)(0.6 * (double)phi))) set.f.push_back(t);   /* F' = S + 40 + 0.6 N tokens */
+        /* S 0.4 N (cached, its blocks the cache's alone once it ends), three decoders of 0.08 N + 0.08 N, F' = S + 40 + 0.3 N, L 0.7 N:
+         * F''s first ask passes AGR's early count (S's blocks count as room AND as its own: free + 0.4 N >= 0.3 N + the decoders' rest)
+         * and adopts S; the gate then finds no room (free < 0.3 N + the rest, nothing else evictable) -- so F' waits holding S with
+         * n_computed = S, and its re-asks skip AGR. L is refused by AGR's early count throughout. */
+        D88Set set;
+        set.s = prompt_ids(881, (size_t)(0.4 * (double)phi));
+        set.f = set.s;
+        for (int32_t t : prompt_ids(882, 40)) set.f.push_back(t);
+        for (int32_t t : prompt_ids(889, (size_t)(0.3 * (double)phi))) set.f.push_back(t);
+        for (uint64_t k = 0; k < 3; ++k) set.dec.push_back(prompt_ids(883 + k, (size_t)(0.08 * (double)phi)));
+        set.dec_n = (int)(0.08 * (double)phi);
+        set.l = prompt_ids(887, (size_t)(0.7 * (double)phi));
         if (!refs.count(phi)) {
             Serving one;
             REQUIRE(one.start("", { "--max-num-seqs", "8", "--max-model-len", "4096" }));
