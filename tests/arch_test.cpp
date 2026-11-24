@@ -15664,3 +15664,243 @@ TEST(krea2_rebalance_scales_each_tap_and_is_off_without_the_option) {
             }
         }
 }
+
+/* ======================================================================================================================
+ * IDEAS track (24.11.2026, ~/gpu/ds41/tp8/audit-1118/HYPERFLARE-IDEAS.md row 1 "mixed pass, state ops split by role";
+ * state ~/gpu/ds41/tp8/ideas/STATE.md item 1). A RIDER'S ROWS TAKE THE SAME OPS IN EVERY PASS SHAPE: the decode rows of a
+ * riding MIXED pass (lever RIDE: a staged pass whose stage holds the prefill sequences only, rad_kv_stage_layer 3) must see
+ * exactly what the same decode rows see in a decode-only ring pass -- every launch that covers only rider rows with the
+ * same op, dispatch count, operand views (token rows, column slice, KV view: ring = cols -1) and the same batch-field
+ * values (cu, num_accepted, slots, positions); a launch that spans riders AND prefill rows only for an op whose row's bytes
+ * do not depend on the other rows (kRowLocal below; a GEMM band, an hc read or an expert launch spanning both is a
+ * failure). Pieces: a whole-prompt first piece, a non-last piece with history, a last piece with history, two prefill
+ * sequences. Negative controls: fn4_ride_stagedst_flag 1 (DEV round 61's defect: the resolve's copy lands in the stage) and
+ * the BI cuts off (bi_seg 0 + hc_bi 0: the linears and hc reads span both roles) must both be DETECTED.
+ * ==================================================================================================================== */
+namespace ideas_rider {
+/* Joint launches (spanning rider AND prefill rows) allowed in a riding pass, by why a rider's bytes cannot depend on the
+ * prefill rows:
+ *  kRowLocal  -- the op's row r is a function of input row r (and the row's own batch fields / KV slot) by construction;
+ *  kKernelInv -- the op mixes rows in one launch (an M-banded GEMM, the router, the experts grouped by expert, the QSA
+ *                indexer's score / select / work plan): a rider's bytes are invariant only if the KERNEL keeps each row's
+ *                arithmetic independent of the launch's row count. That is a card property (the S9 BI set's identity under
+ *                load, TESTING.md 13.11. "QWEN BI BASE = S9"), so the host pins the SET: a new op in it (a linear that lost
+ *                its bi cut, an hc read made joint) fails this test until someone decides it is invariant.
+ *  kStageOnly -- writes the stage at identity (store_stage_identity), which no rider row reads. */
+static const std::set<std::string> kRowLocal = {
+    "add", "cast", "embed_lookup", "embed_lookup_q", "gather_rows", "hc_enter", "hc_write", "gated_quant_fp8", "moe_gather",
+    "ple_gate", "qk_norm_rope_gate", "qk_norm_rope_gate_kv_store_streamed", "qsa_tail_store", "kv_store_streamed",
+};
+static const std::set<std::string> kKernelInv = {
+    "gemm_nt", "router_gemm_topk_scatter", "moe_gemm_q", "qsa_score", "qsa_select", "qsa_work",
+};
+struct Ent { std::string op, sig; bool joint = false, stage_only = false; int64_t a = -1, b = -1; };
+static int64_t row_width(const RecBuf& rb) {
+    int64_t w = 1;
+    for (uint32_t i = 1; i < rb.d.rank && i < RAD_MAX_RANK; ++i) w *= rb.d.shape[i];
+    return w;
+}
+/* One pass's issues as entries; `mt` = the build's max_tok (a token-rowed buffer's dim 0), `dt` = the rider rows, `sg` = the
+ * streamed group's handle, `staged` = the pass is staged (then a streamed operand's active view is the STAGE, cols -1 the
+ * ring; on an unstaged ring pass the active view IS the ring). */
+static std::vector<Ent> trace(const RadBuilder& b, const RadCtx& c, int64_t mt, int64_t dt, int64_t T, uint32_t sg,
+                              bool staged) {
+    std::vector<Ent> out;
+    for (const RecIssue& is : c.issues) {
+        const RecOp* o = b.op_of(is.op);
+        if (!o) continue;
+        int64_t lo = INT64_MAX, hi = -1;
+        bool cu_prefill = false, stage_kv = false;
+        std::ostringstream s, kvs;
+        s << o->op << " n" << is.n;
+        for (const RadOperand& d : is.opd) {
+            switch (d.kind) {
+            case RAD_OPK_BUF: {
+                const RecBuf& rb = b.bufs[d.handle - 1];
+                const int64_t w = row_width(rb);
+                if (rb.d.rank >= 1 && rb.d.shape[0] == mt && w > 0) {
+                    const int64_t r0 = d.offset / w, rows = d.rows > 0 ? d.rows : T;
+                    lo = std::min(lo, r0); hi = std::max(hi, r0 + rows);
+                    s << " B" << d.handle << "[" << r0 << "+" << rows << " c" << d.offset % w << "/" << d.cols << "]";
+                } else {
+                    s << " b" << d.handle << "@" << d.offset << "/" << d.rows << "/" << d.cols;
+                }
+                break;
+            }
+            case RAD_OPK_KV: {
+                std::string v;
+                if (d.handle == sg) v = d.cols == -1 ? "ring" : (staged ? "stage" : "ring");
+                else v = "pool" + std::to_string(d.cols);
+                if (v == "stage") stage_kv = true;
+                s << " K" << d.handle << "@" << d.offset << " " << v;
+                kvs << " K" << d.handle << "@" << d.offset << " " << v;
+                break;
+            }
+            case RAD_OPK_WEIGHT: case RAD_OPK_WTAB: s << " W" << d.handle << "@" << d.offset; break;
+            case RAD_OPK_RAW: {
+                s << " R" << d.rows << "x" << d.cols;
+                /* an int32 batch field: its values (a rider launch's cu / num_accepted / slots / positions) */
+                if (d.raw && d.dtype == RAD_I32 && d.rows > 0 && d.rows <= 4096) {
+                    const int64_t n = d.rows * (d.cols > 0 ? d.cols : 1);
+                    const int32_t* p = (const int32_t*)d.raw;
+                    bool mono = n >= 2;
+                    for (int64_t i = 1; i < n && mono; ++i) mono = p[i] >= p[i - 1];
+                    /* a cu over the prefill sequences (cu + D): the launch reads rows from cu[0] = DT on only */
+                    if (mono && p[0] == dt) cu_prefill = true;
+                    s << "{";
+                    for (int64_t i = 0; i < n && i < 64; ++i) s << p[i] << ",";
+                    s << "}";
+                }
+                break;
+            }
+            default: s << " -"; break;
+            }
+        }
+        if (hi < 0) continue;                       /* no token rows: a prefetch, a weight-only op */
+        if (lo >= dt || cu_prefill) continue;       /* prefill rows only */
+        Ent e;
+        e.op = o->op; e.a = lo; e.b = hi;
+        e.joint = hi > dt;
+        e.stage_only = e.joint && stage_kv && o->op == "kv_store";
+        e.sig = e.joint ? o->op + " JOINT" + kvs.str() : s.str();
+        out.push_back(e);
+    }
+    return out;
+}
+struct Cmp { int rider_only = 0, missing = 0, extra = 0, joint_row_local = 0, joint_kernel_inv = 0, joint_bad = 0,
+             joint_count_bad = 0, stage_only = 0; std::string first; };
+/* a riding pass's rider entries against the decode-only reference, as multisets: every rider-only launch has its exact
+ * twin in the reference (and back), every joint launch is an allowed op whose reference count matches */
+/* `kinv` = the joint row-mixing ops allowed (kKernelInv, or a smaller set under lever IRS); ops in `by_rows` (lever IRS's
+ * MoE passes: issued over the step's T-row buffers at the rider rows) are matched by (op, launch rows) instead of the full
+ * operand signature */
+static std::string rows_key(const Ent& e) { return e.op + " [" + std::to_string(e.a) + "," + std::to_string(e.b) + ")"; }
+static Cmp compare(const std::vector<Ent>& ref, const std::vector<Ent>& ride,
+                   const std::set<std::string>& kinv = kKernelInv, const std::set<std::string>& by_rows = {}) {
+    Cmp r;
+    std::map<std::string, int> ref_sig, ride_sig, ref_op, joint_op;
+    for (const Ent& e : ride) {
+        if (e.stage_only) { ++r.stage_only; continue; }
+        if (!e.joint) { ++ride_sig[by_rows.count(e.op) ? rows_key(e) : e.sig]; ++r.rider_only; continue; }
+        ++joint_op[e.op];
+        if (kRowLocal.count(e.op)) ++r.joint_row_local;
+        else if (kinv.count(e.op)) ++r.joint_kernel_inv;
+        else { ++r.joint_bad; if (r.first.empty()) r.first = "joint launch over riders + prefill rows, op not allowed: " + e.op; }
+    }
+    for (const Ent& e : ref) {
+        ++ref_op[e.op];
+        if (!joint_op.count(e.op)) ++ref_sig[by_rows.count(e.op) ? rows_key(e) : e.sig];
+    }
+    for (const auto& [op, n] : joint_op)
+        if (ref_op[op] != n) {
+            ++r.joint_count_bad;
+            if (r.first.empty()) r.first = "joint op " + op + ": " + std::to_string(n) + " in the riding pass, " +
+                                           std::to_string(ref_op[op]) + " in the reference";
+        }
+    for (const auto& [sig, n] : ref_sig) {
+        const int m = ride_sig.count(sig) ? ride_sig[sig] : 0;
+        if (m < n) { r.missing += n - m; if (r.first.empty()) r.first = "reference launch missing in the riding pass: " + sig; }
+    }
+    for (const auto& [sig, n] : ride_sig) {
+        const int m = ref_sig.count(sig) ? ref_sig[sig] : 0;
+        if (n > m) { r.extra += n - m; if (r.first.empty()) r.first = "riding-pass rider launch with no reference twin: " + sig; }
+    }
+    return r;
+}
+}  /* namespace ideas_rider */
+
+TEST(ideas_a_riders_rows_take_the_same_ops_in_every_riding_pass_shape) {
+    using namespace ideas_rider;
+    auto& abf = rad::arch::fn4_attbi_flag();
+    auto& kbf = rad::arch::fn4_kvsbi_flag();
+    auto& rsd = rad::arch::fn4_ride_stagedst_flag();
+    auto& hcb = qwen4exp_fp8::fn4_hcbi_flag();
+    auto& bsg = qwen4exp_fp8::fn4_biseg_flag();
+    const int ab0 = abf.load(), kb0 = kbf.load(), rs0 = rsd.load(), hc0 = hcb.load(), bs0 = bsg.load();
+    struct Shape { const char* name; std::vector<int> pq; int32_t ctx; };
+    const std::vector<Shape> shapes = {
+        { "first piece of a whole prompt (no history)", { 24 }, 0 },
+        { "non-last piece with history", { 40 }, 5000 },
+        { "last piece with history", { 12 }, 2048 },
+        { "two prefill sequences", { 16, 8 }, 5000 },
+    };
+    /* arm 0 = the S9 cuts (hc_bi 5, bi_seg 3) + att_bi 6 + kvs_bi 3 + the stage-dst fix: every shape INVARIANT;
+     * arm 1 = stagedst 1 (negative control: a mismatch in every shape); arm 2 = BI cuts off (negative control: joint GEMMs) */
+    /* arm 3 = arm 0 + IDEAS lever IRS (role_split 7): the router, the experts and the gemm_nt projections leave the joint
+     * set -- every joint launch left is per row or the QSA indexer's; arm 4 = role_split 6 (the MoE bit off): the MoE ops
+     * stay joint and the arm-3 set must CATCH them (negative control of the lever's own claim) */
+    auto& irs = rad::arch::fn4_role_split_flag();
+    const int irs0 = irs.load();
+    const std::set<std::string> kinv_irs = { "qsa_score", "qsa_select", "qsa_work" };
+    const std::set<std::string> irs_rows = { "router_gemm_topk_scatter", "moe_gemm_q", "moe_gather", "gated_quant_fp8",
+                                             "gemm_nt", "gemm_nt_q", "add", "cast" };
+    for (int arm = 0; arm < 5; ++arm) {
+        abf.store(6); kbf.store(3);
+        rsd.store(arm == 1 ? 1 : 0);
+        hcb.store(arm == 2 ? 0 : 5);
+        bsg.store(arm == 2 ? 0 : 3);
+        irs.store(arm == 3 ? 7 : arm == 4 ? 6 : 0);
+        const std::vector<int> dq = { 4, 4, 4 };
+        const int64_t DT = 12;
+        auto build = [&](RadBuilder& b) {
+            RadModelMeta meta = qwen4exp_meta();
+            RadBuildCtx c = build_ctx(0, 1);
+            c.max_tok = 64; c.max_seqs = 6; c.max_spec = 3; c.max_ctx = 200000;
+            REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+        };
+        auto run = [&](RadBuilder& b, Kit& k, bool staged) {
+            int64_t blocks = 0, bbytes = 0, pitch = 0;
+            resolve_geom(b, &blocks, &bbytes, &pitch);
+            StreamRig* rig = new StreamRig();
+            attach_stream(b, k, *rig, blocks, bbytes);
+            rig->st.slots = blocks / 4;                              /* a ring smaller than the id space */
+            for (size_t gi = 0; gi < b.kv_groups.size(); ++gi) k.kv[gi].seqused_h = k.used.data();
+            k.b.positions_h = k.pos.data();
+            RadCtx ctx;
+            ctx.b = &b;
+            ctx.batch = &k.b;
+            ctx.stage_on = staged;
+            ctx.stage_ret = 3;
+            qwen4exp_fp8::step(&ctx, &k.b);
+            CHECK(ctx.step_fail.empty());
+            if (!ctx.step_fail.empty()) std::fprintf(stderr, "  step_fail: %s\n", ctx.step_fail.c_str());
+            uint32_t sg = 0;
+            for (size_t gi = 0; gi < b.kv_groups.size(); ++gi)
+                if (b.kv_groups[gi].name.find("kv_attn") != std::string::npos) sg = (uint32_t)(gi + 1);
+            auto t = trace(b, ctx, 64, DT, k.b.n_tok, sg, staged);
+            delete rig;
+            return t;
+        };
+        RadBuilder bref;
+        build(bref);
+        auto kref = kit(bref, dq, {});
+        const std::vector<Ent> ref = run(bref, *kref, false);
+        CHECK(ref.size() > 50);
+        int detected = 0;
+        for (const Shape& sh : shapes) {
+            RadBuilder b;
+            build(b);
+            auto k = kit(b, dq, sh.pq, sh.ctx);
+            const std::vector<Ent> ride = run(b, *k, true);
+            const Cmp r = arm >= 3 ? compare(ref, ride, kinv_irs, irs_rows) : compare(ref, ride);
+            if (const char* dd = std::getenv("IDEAS_DUMP")) {
+                if (arm == std::atoi(dd)) {
+                    std::fprintf(stderr, "---- ref\n");
+                    for (const Ent& e : ref) std::fprintf(stderr, "R %s\n", e.sig.c_str());
+                    std::fprintf(stderr, "---- ride %s\n", sh.name);
+                    for (const Ent& e : ride) std::fprintf(stderr, "M [%lld,%lld) %s\n", (long long)e.a, (long long)e.b, e.sig.c_str());
+                }
+            }
+            const bool inv = r.missing == 0 && r.extra == 0 && r.joint_bad == 0 && r.joint_count_bad == 0;
+            std::fprintf(stderr, "  ideas rider arm %d %-44s ref %zu ride %zu: rider-only %d (missing %d, extra %d), joint row-local "
+                                 "%d, joint kernel-invariant %d, joint other %d, joint counts off %d, stage-only %d -> %s\n",
+                         arm, sh.name, ref.size(), ride.size(), r.rider_only, r.missing, r.extra, r.joint_row_local,
+                         r.joint_kernel_inv, r.joint_bad, r.joint_count_bad, r.stage_only, inv ? "INVARIANT" : "DIFFERS");
+            if (!inv) std::fprintf(stderr, "    first: %s\n", r.first.c_str());
+            if (arm == 0 || arm == 3) CHECK(inv);
+            if (!inv) ++detected;
+        }
+        if (arm != 0 && arm != 3) CHECK_EQ(detected, (int)shapes.size());   /* each negative control caught in every shape */
+    }
+    abf.store(ab0); kbf.store(kb0); rsd.store(rs0); hcb.store(hc0); bsg.store(bs0); irs.store(irs0);
+}

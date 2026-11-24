@@ -479,8 +479,20 @@ inline void PleLayer::step(RadCtx* c_, const RadBatch* batch, const TipStage* ti
                 A > 0 ? brow_slice(b_ids, T, A, c.heads) : RAD_NONE);
 
     RAD_ISSUE_N(c_, op_embd,  T, brows(b_emb, T), brows(b_embd, T));
+    /* IDEAS lever IRS bit 4 (rad_arch.h role_split_dt): in a MIXED pass the key / value projections over the decode rows,
+     * then the prefill rows; 0 = one launch each over every row (today) */
+    if (const int64_t irs = role_split_dt(batch, 4)) {
+        for (int part = 0; part < 2; ++part) {
+            const int64_t r0 = part == 0 ? 0 : irs, n = part == 0 ? irs : T - irs;
+            RAD_ISSUE_N(c_, op_key,   n, brow_slice(b_embd, r0, n, c.embed_dim), RAD_W(w_key),
+                        brow_slice(b_k, r0, n, hn()));
+            RAD_ISSUE_N(c_, op_value, n, brow_slice(b_embd, r0, n, c.embed_dim), RAD_W(w_value),
+                        brow_slice(b_v, r0, n, g.n_embd));
+        }
+    } else {
     RAD_ISSUE_N(c_, op_key,   T, brows(b_embd, T), RAD_W(w_key),   brows(b_k, T));
     RAD_ISSUE_N(c_, op_value, T, brows(b_embd, T), RAD_W(w_value), brows(b_v, T));
+    }
 
     RAD_ISSUE_N(c_, op_gate, T,
                 brows(b_k, T), brows(w.h, T), brows(b_v, T),

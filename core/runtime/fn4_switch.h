@@ -1087,6 +1087,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kSchedBiRide,   /* qfn-on-ds lever TLR (Qwen loop round 60, Q120): the scheduler, a prompt's last piece rides BI5's decode turn */
               kAqlWaitk,      /* Qwen loop round 64: core/device, lever WAITK in process (the wait kernel ahead of a pending barrier-AND) */
               kMoeSdf,        /* Qwen loop round 64: the Qwen plugins, lever SDF (the shared down ahead of the routed down) */
+              kRoleSplit,     /* IDEAS track lever IRS (ideas/STATE.md item 1): the plugins, a MIXED pass's row-mixing ops per role */
               kSwitches };
 static constexpr int kQwenFirst = kNoRoute;
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
