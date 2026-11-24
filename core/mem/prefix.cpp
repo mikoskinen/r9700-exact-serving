@@ -474,7 +474,9 @@ int64_t PrefixCache::probe(const std::vector<int32_t>& tokens, const std::vector
     int64_t matched = 0;
     for (; matched < n_full; ++matched) {
         const auto it = map_.find(hs[(size_t)matched]);
-        if (it == map_.end() || !it->second.in_lru) break;
+        if (it == map_.end()) break;
+        /* an entry the host tier holds counts as cached: the admission restores the chain before its lookup (restorable_from) */
+        if (!it->second.in_lru && !(tiers_ && tiers_->resident_off_device(hs[(size_t)matched]))) break;
         if (!same_tokens(it->second, tokens.data() + matched * block_size_)) break;
     }
     if (matched * block_size_ >= (int64_t)tokens.size() && matched > 0) --matched;

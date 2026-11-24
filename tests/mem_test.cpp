@@ -5068,6 +5068,24 @@ TEST(dropping_a_clean_entry_gives_its_vram_back_and_keeps_it_restorable) {
     CHECK_EQ(x.f.pc.drop_clean(), 0);               /* nothing left to drop */
 }
 
+/* tp8 loop P87 (lever SRB's probe under lever HKT): an entry the host tier holds counts for the probe as the restore path sees it --
+ * a chain dropped from VRAM probes 320 (lookup 0, restorable 20 entries), without its effects (no lookup counted). */
+TEST(p87_probe_counts_the_chain_the_host_tier_holds) {
+    TierFixture x;
+    CHECK_OK(x.build());
+    const auto prompt = tok_run(7600, 336);
+    publish(x.f, 1, prompt, 320);
+    x.f.kv.free_sequence(1);
+    CHECK_EQ(x.f.pc.probe(prompt, {}), (int64_t)320);   /* on the card */
+    CHECK_EQ(copy_now(x.t).size(), 20u);
+    CHECK_EQ(x.f.pc.drop_clean(), 20);
+    const int64_t lookups = x.f.pc.stats().lookups;
+    CHECK_EQ(x.f.pc.probe(prompt, {}), (int64_t)320);   /* off the card, on the host */
+    CHECK_EQ(x.f.pc.stats().lookups, lookups);
+    CHECK_EQ(x.f.pc.lookup(prompt, {}).n_attn_tokens, 0);
+    CHECK_EQ(x.f.pc.restorable_from(prompt, {}).size(), 20u);
+}
+
 TEST(a_recomputed_shared_prefix_keeps_its_original_host_copy_and_snapshot) {
     /* A short request shares less than one checkpoint with an off-device conversation, so it
      * recomputes instead of adopting that prefix. Its different prefill shape can round the KV
