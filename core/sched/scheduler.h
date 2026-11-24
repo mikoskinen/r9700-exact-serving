@@ -931,6 +931,12 @@ public:
      * draft_dcap_n's rows (DraftController::lo_cycles .. lo_at, counted whatever the value). Read at the note's time on the
      * step thread, as admit_counts. */
     const DraftController& draft_ctl() const { return draft_; }
+    /* tp8 loop P82: the prefix cache's accounting line body (IPrefixCache::pmr_summary), read under the step lock -- the lanes'
+     * note runs on the engine thread while the lanes plan, and the summary walks the cache's snapshot index. Empty: off. */
+    std::string pc_note() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return pc_ ? pc_->pmr_summary() : std::string();
+    }
 
 private:
 #ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK

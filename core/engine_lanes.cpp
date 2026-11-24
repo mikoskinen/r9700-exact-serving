@@ -1051,7 +1051,8 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
     }
     {   /* tp8 loop P82 (RADIANCE_PC_MISS=1; lever PCK, fn4 pc_keep): what the prefix cache lost to evictions, by cause, and its
          * snapshot store -- so ONE run says whether a long session's next turn missed for the store, the free reserve or the room */
-        const std::string pm = pc_iface_ ? pc_iface_->pmr_summary() : std::string();
+        const Scheduler* l0 = lanes_.n() > 0 ? lanes_.lane(0) : nullptr;
+        const std::string pm = l0 ? l0->pc_note() : std::string();   /* under the step lock: the lanes plan meanwhile */
         /* the scheduler side, summed over the lanes: the publish trims and every evict call by site (calls / entries / ms) */
         Scheduler::AdmitCounts t;
         for (int l = 0; l < lanes_.n(); ++l)
