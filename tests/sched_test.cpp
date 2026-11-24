@@ -17180,11 +17180,12 @@ TEST(lanes_p68_a_newcomers_lanes_line_names_why_its_lanes_plans_did_not_admit_it
  * plans had for its rest (its uncached rows at admission), so ONE card run bounds a bypass (lever DST on a held plan, a walk past a
  * refused head). The P68 bed (4 lanes BG 2, M8 lends each newcomer whole): (a) BEHIND: lane 0's two cards held by decoders, two
  * newcomers -- the first refused for no free card, the second filed behind it; (b) HOLD: --prefill-interleave 8 beside a 700-token
- * prompt's MIXED chunks, then a newcomer. Checked on the second / the newcomer: its rest = its prompt (24 tokens, nothing cached), the
- * P84 counts = P68's ('behind a refused request' / 'a prefill hold'), the head's whys sum to the behind plans and name the card, the
- * room for its rest: the plans' budget (the fixture's 64 less the decode rows) is in the [32, 64) bucket, which surely holds 24 rows
- * (lower bound 32 >= 24): every plan counted (and 'up to' the same), the first such plan's ms >= 0; a 40-row rest (bucket lower 32 < 40):
- * 0 surely, every plan 'up to'. The tokens come as without the line (log only). */
+ * prompt's MIXED chunks (5 cards a decode lane: one free), then a newcomer. Checked on the second / the newcomer: its rest = its prompt
+ * (24 / 40 tokens, nothing cached), the P84 counts = P68's ('behind a refused request' / 'a prefill hold'), the head's whys sum to the
+ * behind plans. (a): the head waited for a card and the lane had none free, so no bypass could seat the second: room 0 in every behind
+ * plan (0 surely, 0 up to, first -1, the +lent column too). (b): the held plans' budget (the fixture's 64 less 3 decode rows) is in the
+ * [32, 64) bucket, which surely holds 24 rows (lower bound 32 >= 24): every plan counted, 'up to' the same, the first such plan's ms >= 0;
+ * a 40-row rest (lower 32 < 40): 0 surely, every plan 'up to'. The tokens come as without the line (log only). */
 TEST(lanes_p84_a_waiting_requests_line_sizes_the_room_its_plans_had_for_its_rest) {
     struct Env {
         ~Env() { unsetenv("RADIANCE_PP_BG_LANE"); }
@@ -17216,7 +17217,7 @@ TEST(lanes_p84_a_waiting_requests_line_sizes_the_room_its_plans_had_for_its_rest
                 L.seqs = 4;
             } else {
                 L.win = 16;
-                L.seqs = 8;
+                L.seqs = 10;   /* 5 cards a decode lane: one stays free beside the 3 decoders + the long prompt */
                 L.cfg.prefill_interleave = 8;
             }
             REQUIRE_EQ(L.start(4), RAD_OK);
@@ -17279,18 +17280,22 @@ TEST(lanes_p84_a_waiting_requests_line_sizes_the_room_its_plans_had_for_its_rest
             if (behind) {
                 CHECK(beh >= 1);
                 CHECK_EQ(hcard, beh);   /* the head waited for a card */
-                const long long lent = num_after(line, "with the rows the plan then lent from home in ");
-                CHECK_EQ(lent, fit);    /* nothing of lane 0's own step lent (decode rows only) */
+                /* no free card on the lane: no bypass could seat it -> room 0 in every behind plan, with or without the lent rows */
+                CHECK_EQ(fit, 0LL);
+                CHECK_EQ(upto, 0LL);
+                CHECK_EQ(firstms, -1LL);
+                CHECK_EQ(num_after(line, "with the rows the plan then lent from home in "), 0LL);
+                CHECK_EQ(num_after(line, "lent from home in 0 (up to "), 0LL);
             } else {
                 CHECK(hold >= 1);
-            }
-            CHECK_EQ(upto, behind ? beh : hold);   /* the room's bucket [32, 64) may hold either rest */
-            if (rest == 24) {
-                CHECK_EQ(fit, behind ? beh : hold);   /* lower bound 32 >= 24 */
-                CHECK(firstms >= 0);
-            } else {
-                CHECK_EQ(fit, 0LL);                    /* lower bound 32 < 40 */
-                CHECK_EQ(firstms, -1LL);
+                CHECK_EQ(upto, hold);   /* the room's bucket [32, 64) may hold either rest */
+                if (rest == 24) {
+                    CHECK_EQ(fit, hold);   /* lower bound 32 >= 24 */
+                    CHECK(firstms >= 0);
+                } else {
+                    CHECK_EQ(fit, 0LL);    /* lower bound 32 < 40 */
+                    CHECK_EQ(firstms, -1LL);
+                }
             }
             for (uint64_t d : dec) {
                 const Request* r = L.req(0, d);

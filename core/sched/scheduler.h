@@ -1715,7 +1715,8 @@ public:
 private:
     void p84_file(SchedReq& s, int kind, int64_t room);
     int64_t p84_room_ = 0;            /* the room adm_note files a 'behind' / 'hold' plan under (the walk's budget) */
-    int64_t p84_beh_room_ = 0;        /* the budget left where this plan's walk stopped at a refused head */
+    int64_t p84_beh_room_ = 0;        /* the budget left where this plan's walk stopped at a refused head (0: no free card) */
+    bool    p84_beh_card_ = true;     /* a free card at that stop (the +lent room needs one too) */
     int     p84_head_ = kP84HeadOther;   /* why that head was refused */
     std::vector<int32_t> p84_beh_;    /* the slots this plan filed behind it: kP84BehindLent once lane_split_own has run */
     /* The queue positions one step's admission took, kept to reuse the allocation. */

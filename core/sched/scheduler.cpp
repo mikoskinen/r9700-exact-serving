@@ -4554,9 +4554,11 @@ const RadBatch* Scheduler::step() {
     const bool aw_on = lanes_ && n_lanes_ > 1 && !lanes_->is_bg(lane_);
     if (aw_on) ++adm_walk_;
     int aw_end = -1;   /* why the walk stopped short of the queue's end (AdmWhy), -1: it reached the end or did not run */
-    /* tp8 loop P84 (log only): the room a held plan / a walk's refused head leaves for a short whole rest */
-    p84_room_ = budget;
-    p84_beh_room_ = budget;
+    /* tp8 loop P84 (log only): the room a held plan / a walk's refused head leaves for a short whole rest -- none where the lane has
+     * no free card (a fresh request needs one: no bypass could seat it) */
+    p84_room_ = free_cards_.empty() ? 0 : budget;
+    p84_beh_room_ = p84_room_;
+    p84_beh_card_ = !free_cards_.empty();
     p84_head_ = kP84HeadOther;
     p84_beh_.clear();
     /* lever CBH (fn4 sched_cb_hold_ms): on a step that would ask the queue, a co-batch hold may keep it from asking (cbh_decide);
@@ -4584,7 +4586,7 @@ const RadBatch* Scheduler::step() {
             if (cfg_.prefill_span > 1 && span_now_ && !plan_.e.empty()) { aw_end = kAwOther; break; }
             int32_t slot = waiting_[at];
             SchedReq& s = *reqs_[(size_t)slot];
-            p84_room_ = budget;   /* tp8 loop P84: the room the bypass's refusals below are filed under */
+            p84_room_ = free_cards_.empty() ? 0 : budget;   /* tp8 loop P84: the room the bypass's refusals below are filed under */
             /* lever DST: on a held step only a fresh request not turned away before is asked */
             if (bypass && (s.bypass_no || !s.req || s.req->embed || s.req->media ||
                            s.req->state == ReqState::Preempted)) { adm_note(s, kAwHold); ++at; continue; }
@@ -4644,7 +4646,7 @@ const RadBatch* Scheduler::step() {
                 adm_note(s, kAwKv);   /* tp8 loop P68 */
                 if (s.req->state == ReqState::Preempted && preempt_wait_overdue(s)) {
                     aw_end = kAwBehind;
-                    p84_beh_room_ = budget;   /* tp8 loop P84 */
+                    p84_beh_card_ = !free_cards_.empty(); p84_beh_room_ = p84_beh_card_ ? budget : 0;   /* tp8 loop P84 */
                     p84_head_ = kP84HeadPool;
                     break;
                 }
@@ -4654,7 +4656,7 @@ const RadBatch* Scheduler::step() {
                 if ((agr_ & 2) && s.req->state != ReqState::Preempted) {
                     ++agr_n_[1];
                     aw_end = kAwBehind;   /* tp8 loop P68: the ones behind it wait behind a refused request */
-                    p84_beh_room_ = budget;   /* tp8 loop P84 */
+                    p84_beh_card_ = !free_cards_.empty(); p84_beh_room_ = p84_beh_card_ ? budget : 0;   /* tp8 loop P84 */
                     p84_head_ = kP84HeadPool;
                     break;
                 }
@@ -4682,8 +4684,8 @@ const RadBatch* Scheduler::step() {
             if (as < 0) {                          /* head of line: do not admit behind it */
                 adm_note(s, as == RAD_E_FULL ? (aw_nocard ? kAwCard : kAwBudget) : kAwOther);   /* tp8 loop P68 */
                 aw_end = kAwBehind;
-                /* tp8 loop P84: the budget it left the ones behind it, and why it was refused */
-                p84_beh_room_ = budget;
+                /* tp8 loop P84: the budget it left the ones behind it (none without a free card), and why it was refused */
+                p84_beh_card_ = !free_cards_.empty(); p84_beh_room_ = p84_beh_card_ ? budget : 0;
                 p84_head_ = as != RAD_E_FULL ? kP84HeadOther
                           : aw_nocard || (s.card < 0 && free_cards_.empty()) ? kP84HeadCard
                           : admit_next_step_ ? kP84HeadRestore
@@ -4853,7 +4855,7 @@ const RadBatch* Scheduler::step() {
         if (!p84_beh_.empty()) {
             int64_t own1 = 0;
             for (const StepEntry& e : plan_.e) own1 += e.home < 0 ? e.n_tokens : 0;
-            const int64_t room = p84_beh_room_ + std::max<int64_t>(0, own0 - own1);
+            const int64_t room = p84_beh_card_ ? p84_beh_room_ + std::max<int64_t>(0, own0 - own1) : 0;
             for (int32_t slot : p84_beh_)
                 if (slot >= 0 && (size_t)slot < reqs_.size() && reqs_[(size_t)slot]) p84_file(*reqs_[(size_t)slot], kP84BehindLent, room);
             p84_beh_.clear();
