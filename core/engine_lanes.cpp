@@ -2321,12 +2321,16 @@ int Engine::step_loop_lanes() {
                 qs.clear();
                 for (const StepEntry& e : lsched().plan().e)
                     if (e.is_prefill) qs.push_back(e.seq);
+                bool flushed = false;
                 if (!qs.empty() && !(lso_mut & 1))
                     for (int o = 0; o < n_lanes_; ++o)
                         if (o != l && lsg[(size_t)o].lso && lsg[(size_t)o].st == kLsHead && lso_shares(lso_seqs[(size_t)o], qs)) {
                             ++lso_fl;
+                            flushed = true;
                             if (const int rs = lso_flush(o); rs < 0) return fail_loop(rs);
                         }
+                /* lane_head_seg selects its own lane: back to this one, whose plan the rest of this round reads (lsched()) */
+                if (flushed) lane_select(l);
             }
             if (pp_tband_copy_) {   /* tp8 loop D46: the stretch this step's head sees (D32 / D45's: a BG lane busy or holding a newcomer) */
                 bool bgb = false;
