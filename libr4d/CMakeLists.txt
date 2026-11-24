@@ -273,6 +273,29 @@ foreach(u ${R4D_UNITS})
   list(APPEND R4D_SRC "${src}")
 endforeach()
 
+# Lever PSF W1 (DRAFTER track round 168): ds41_q_window, the DSpark attention q segment as one launch. Its phases' bodies are
+# generated at build time from this directory's own r4d_ds41_wmk.hip / r4d_model_bf16.hip / r4d_ds41_elem.hip (r4d_ds41_psf_gen.py:
+# the library's lines verbatim, only the block index and the LDS pointer handed in), so the unit cannot drift from the kernels it
+# runs. Without a Python 3 interpreter the unit and its op are left out (the four ops it replaces stay as they are).
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+  set(R4D_PSF_INC "${CMAKE_CURRENT_BINARY_DIR}/r4d_ds41_psf_body.inc")
+  add_custom_command(OUTPUT "${R4D_PSF_INC}"
+    COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_psf_gen.py" "${CMAKE_CURRENT_SOURCE_DIR}" "${R4D_PSF_INC}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_psf_gen.py" "${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_wmk.hip"
+            "${CMAKE_CURRENT_SOURCE_DIR}/r4d_model_bf16.hip" "${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_elem.hip"
+    COMMENT "libr4d: lever PSF W1's phase bodies from the library's own sources"
+    VERBATIM)
+  # source properties, not the target's: no other unit's flags change (a target-wide define rebuilds every device unit)
+  set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_psf.hip" PROPERTIES OBJECT_DEPENDS "${R4D_PSF_INC}"
+                              INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}")
+  set_source_files_properties(r4d_rows.cpp r4d_shapes.cpp PROPERTIES COMPILE_DEFINITIONS R4D_HAVE_PSF=1)
+  list(APPEND R4D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_psf.hip")
+  set(R4D_HAVE_PSF 1)
+else()
+  message(STATUS "libr4d: no Python 3 interpreter -- lever PSF W1 (ds41_q_window) not built")
+endif()
+
 # The host sources are declaration only: the row table, weight layouts and relayouts, operand
 # descriptions and fusion claims. They are pure host C++ that includes neither r4d.h nor
 # hip_runtime.h, so these tables compile and can be inspected without ROCm.
