@@ -2432,7 +2432,9 @@ TEST(p77_follow_up_turns_with_rbg_rbh_snh_wsh_on_a_state_cut_serve_one_process_t
  * WST 258) at W(1,3), and LBA at 3 lanes BG 1 W(0,2) (129). Claims: every request = one process's tokens with the prefix cache OFF (an
  * admission LBA makes is admit_one's whole path: the piece one process plans; a restore it admits goes M8 / RBG / RBH as any newcomer:
  * rule A); the follower mirrors restores (> 0); the leader names LBA at start and its run-end line counts it (how many admissions
- * arise is the load's timing: printed; > 0 over the LBA arms required). */
+ * arise is the load's timing: printed; > 0 over the LBA arms required). The prompts LBA admitted are printed by size, '(restore)' for a
+ * follow-up turn's (round 85: 5-8 a run over the four arms, all fresh 50-56-token newcomers -- the follow-up turns, sent right behind
+ * the long head with rests of 56 / 52 rows, went in by the ordinary walk's share; a restore LBA admits takes admit_one's path as theirs). */
 TEST(p86_lba_admits_short_rests_past_a_long_head_and_serves_one_process_tokens) {
     REQUIRE(world().ok);
     const std::vector<std::string> swa = { "RADIANCE_LLAMA_TEST_SWA=24" };
@@ -2442,7 +2444,7 @@ TEST(p86_lba_admits_short_rests_past_a_long_head_and_serves_one_process_tokens) 
         for (int32_t x : prompt_ids(seed, n)) v.push_back(x);
         return v;
     };
-    const std::vector<int32_t> f1 = plus(861, 40), f2 = plus(862, 100), f3 = plus(863, 12);
+    const std::vector<int32_t> f1 = plus(861, 56), f2 = plus(862, 100), f3 = plus(863, 52);   /* rests past the 16-row share, one 64-row piece */
     auto load = [&](int port) {
         std::vector<std::vector<int32_t>> out(13);
         out[0] = complete(port, head, 8);   /* primes the head's snapshots */
@@ -2452,14 +2454,17 @@ TEST(p86_lba_admits_short_rests_past_a_long_head_and_serves_one_process_tokens) 
         std::this_thread::sleep_for(std::chrono::milliseconds(60));
         cl.push_back(std::async(std::launch::async, [&] { out[12] = complete(port, longp, 8); }));   /* the long head */
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        /* follow-up turns right behind the long head (hits restoring the primed head's snapshots: short rests LBA may admit), then
+         * newcomers that fill the BG lanes' inboxes, then the rest */
+        cl.push_back(std::async(std::launch::async, [&] { out[7] = complete(port, f3, 12); }));
+        cl.push_back(std::async(std::launch::async, [&] { out[3] = complete(port, f1, 12); }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
         for (int k = 0; k < 4; ++k)
             cl.push_back(std::async(std::launch::async, [&, k] { out[(size_t)(8 + k)] = complete(port, prompt_ids(866 + k, 48 + 2 * k), 8); }));
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        cl.push_back(std::async(std::launch::async, [&] { out[3] = complete(port, f1, 12); }));
         cl.push_back(std::async(std::launch::async, [&] { out[4] = complete(port, prompt_ids(870, 50), 10); }));
         cl.push_back(std::async(std::launch::async, [&] { out[5] = complete(port, f2, 12); }));
         cl.push_back(std::async(std::launch::async, [&] { out[6] = complete(port, prompt_ids(871, 56), 10); }));
-        cl.push_back(std::async(std::launch::async, [&] { out[7] = complete(port, f3, 12); }));
         for (auto& f : cl) f.get();
         return out;
     };
@@ -2474,7 +2479,7 @@ TEST(p86_lba_admits_short_rests_past_a_long_head_and_serves_one_process_tokens) 
         CHECK_EQ(one.lead.finish(60), 0);
     }
     struct Arm { const char* name; int lanes; const char* cut; int bg; std::vector<std::string> env; };
-    long long adm_all = 0;
+    long long adm_all = 0, lba_rst_all = 0;
     for (const Arm& a : { Arm{ "LBG 2 + RBG 1", 4, "1,3", 2, { "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_LONG_BG=2" } },
                           Arm{ "LBG 2 + LBA 256 + RBG 1", 4, "1,3", 2, { "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_LONG_BG=130" } },
                           Arm{ "LBG 2 + LBA 256 + RBG 2 + SNH 1 + WSH 258", 4, "1,3", 2,
@@ -2523,6 +2528,20 @@ TEST(p86_lba_admits_short_rests_past_a_long_head_and_serves_one_process_tokens) 
                         "admitted\n", a.cut, a.lanes, a.bg, a.name, differ, ref.size(), kv_equal ? "byte-equal" : "DIFFERS", rs, sa, lbg, plans,
                 rows, asks, adm);
         if (differ || !kv_equal) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
+        /* the prompts LBA admitted (their lanes lines' P86 part): size, and whether the line names a snapshot restore (a follow-up turn) */
+        std::string who;
+        int lba_restores = 0;
+        for (size_t at = llog.find("; tp8 loop P86: admitted past"); at != std::string::npos; at = llog.find("; tp8 loop P86: admitted past", at + 1)) {
+            const size_t b = llog.rfind("'s prompt of ", at);
+            const size_t ls = llog.rfind('\n', at);
+            const std::string line = llog.substr(ls == std::string::npos ? 0 : ls + 1, at - (ls == std::string::npos ? 0 : ls + 1));
+            const bool rst = line.find("for a snapshot restore") != std::string::npos && line.find("kept home beside decode rows for a snapshot restore, 0") == std::string::npos;
+            const bool lent_rst = line.find("lent to a BG lane with the restore") != std::string::npos;
+            if (rst || lent_rst) ++lba_restores;
+            if (b != std::string::npos) who += " " + std::to_string(std::atoi(llog.c_str() + b + 13)) + (rst || lent_rst ? "(restore)" : "");
+        }
+        fprintf(stderr, "      LBA admitted:%s\n", who.empty() ? " none" : who.c_str());
+        if (lba && lba_restores > 0) lba_rst_all += lba_restores;
         CHECK_EQ(differ, 0);
         CHECK(kv_equal);
         CHECK(rs > 0);
@@ -2536,7 +2555,7 @@ TEST(p86_lba_admits_short_rests_past_a_long_head_and_serves_one_process_tokens) 
             CHECK(llog.find("tp8 loop P86") == std::string::npos);   /* off: no line names it */
         }
     }
-    fprintf(stderr, "    LBA admissions over the four LBA arms: %lld\n", adm_all);
+    fprintf(stderr, "    LBA admissions over the four LBA arms: %lld (follow-up turns with a snapshot restore among them: %lld)\n", adm_all, lba_rst_all);
     CHECK(adm_all > 0);
 }
 
