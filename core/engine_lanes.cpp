@@ -902,7 +902,7 @@ int Engine::lane_head(int lane, const RadBatch* b) {
     pp_ship_rkeys_ = rkeys;
     /* tp8 loop D91 (lever SAI, fn4 host_spin + 4096): the frame made now, sent once the ranks have issued the head (below) --
      * not where pp_ship owes a KV-copy check before the frame (it ships first, as before) */
-    const bool sai = pp_link_ && fn4::ship_after_issue() && !(pp_ship_kv_due(true) && ++pp_sai_kv_ > 0);
+    const bool sai = pp_link_ && fn4::ship_after_issue() && pp_sai_load_ok() && !(pp_ship_kv_due(true) && ++pp_sai_kv_ > 0);
     const int ss = sai ? pp_ship_make(b, lane) : pp_ship(b, true, lane);
     pp_ship_band_ = 0;
     pp_ship_tband_ = 0;
@@ -2679,7 +2679,7 @@ int Engine::step_loop_lanes() {
         if (++lane_steps == 1 || lane_steps % 4096 == 0) lanes_note(lane_steps, rounds_two);
         /* tp8 loop D91 (lever SAI): its counts (run so far) once a minute while it is on or has acted, so a cell's window is the
          * difference of two lines */
-        if (pp_sai_n_ > 0 || pp_sai_kv_ > 0) {
+        if (pp_sai_n_ > 0 || pp_sai_kv_ > 0 || pp_sai_over_ > 0) {
             const uint64_t now = rad_mono_ns();
             if (now - sai_line_ns >= 60000000000ull) {
                 RAD_INFO("two-node pipeline: %s over the run so far", pp_sai_text().c_str());
@@ -2779,7 +2779,7 @@ int Engine::step_loop_lanes() {
     if (mg_seen && merge_ok) mg_line(" over the run");   /* tp8 MERGE */
     if (ia) ia_line(" over the run");
     if (post_ahead) post_line(" over the run");   /* tp8 loop D80 */
-    if (pp_sai_n_ > 0 || pp_sai_kv_ > 0 || fn4::ship_after_issue())
+    if (pp_sai_n_ > 0 || pp_sai_kv_ > 0 || pp_sai_over_ > 0 || fn4::ship_after_issue())
         RAD_INFO("two-node pipeline: %s over the run", pp_sai_text().c_str());   /* tp8 loop D91 */
     short_block_line(" over the run");   /* tp8 loop D18 */
     if (fal_.on) fal_note(true);   /* RADIANCE_DRAFT_FORCE_AL: the realized AL by depth at the stop */

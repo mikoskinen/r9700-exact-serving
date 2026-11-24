@@ -436,17 +436,19 @@ int env_host_slack() {
     return env;
 }
 
-/* tp8 loop D61: RADIANCE_HOST_SPIN=v at start, v = N + 256 x M (+ 4096: tp8 loop D91, lever SAI) as the switch takes (0 .. 8191);
- * unset / empty = 0; anything else is said once and means 0 (every wait blocks at once, as before). */
+/* tp8 loop D61: RADIANCE_HOST_SPIN=v at start, v = N + 256 x M (+ 4096: tp8 loop D91, lever SAI; + 8192 x L with it: tp8 loop D91b,
+ * SAI's load bound) as the switch takes (0 .. 8191, and 8192 .. 524287 with bit 4096); unset / empty = 0; anything else is said once and
+ * means 0 (every wait blocks at once, as before). */
 int env_host_spin() {
     static const int env = [] {
         const char* e = std::getenv("RADIANCE_HOST_SPIN");
         if (!e || !*e) return 0;
         char* end = nullptr;
         const long v = std::strtol(e, &end, 10);
-        if (!std::isdigit((unsigned char)e[0]) || (end && *end) || v < 0 || v > 8191) {
-            std::fprintf(stderr, "radiance: RADIANCE_HOST_SPIN=%s is not 0 .. 8191 (N + 256 x M + 4096 x S): every wait blocks at once and "
-                                 "every frame goes before its head's issue, as before (tp8 loop D61 / D91)\n", e);
+        if (!std::isdigit((unsigned char)e[0]) || (end && *end) || v < 0 || v > 524287 || (v > 8191 && !(v & 4096))) {
+            std::fprintf(stderr, "radiance: RADIANCE_HOST_SPIN=%s is not 0 .. 8191 (N + 256 x M + 4096 x S) or that with S 1 + 8192 x L, "
+                                 "L 1 .. 63: every wait blocks at once and every frame goes before its head's issue, as before (tp8 loop "
+                                 "D61 / D91 / D91b)\n", e);
             return 0;
         }
         return (int)v;
@@ -822,6 +824,10 @@ int host_spin() {
     return v >= 0 ? v : env_host_spin();
 }
 bool ship_after_issue() { return (host_spin() & 4096) != 0; }   /* tp8 loop D91 (lever SAI) */
+int ship_after_bound() {   /* tp8 loop D91b (lever SAI's load bound) */
+    const int v = host_spin();
+    return (v & 4096) ? (v >> 13) & 63 : 0;
+}
 int64_t host_spin_ns(int site) {
     const int v = host_spin();
     const int n = v & 255, m = (v >> 8) & 15;
@@ -2025,11 +2031,13 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kHostSpin) {          /* tp8 loop D61: read at every wait it names, on each node */
-        if (v < 0 || v > 8191) {
-            if (err) *err = "host_spin takes N + 256 x M + 4096 x S, N 0 .. 255 (spin up to N x 100 us before a wait blocks; 0 = every wait "
-                            "blocks at once, as before), M 0 .. 15 (the sites: 1 rank barrier, 2 the leader's drafter-end wait, 4 the "
-                            "follower's frame receive, 8 the loops' poll naps; 0 = every site; tp8 loop D61) and S 0 / 1 (1: the "
-                            "two-node leader issues a whole lane head before it sends that step's frame, lever SAI, tp8 loop D91)";
+        if (v < 0 || v > 524287 || (v > 8191 && !(v & 4096))) {
+            if (err) *err = "host_spin takes N + 256 x M + 4096 x S (+ 8192 x L with S 1), N 0 .. 255 (spin up to N x 100 us before a wait "
+                            "blocks; 0 = every wait blocks at once, as before), M 0 .. 15 (the sites: 1 rank barrier, 2 the leader's "
+                            "drafter-end wait, 4 the follower's frame receive, 8 the loops' poll naps; 0 = every site; tp8 loop D61), S 0 / "
+                            "1 (1: the two-node leader issues a whole lane head before it sends that step's frame, lever SAI, tp8 loop D91) "
+                            "and L 0 .. 63 (with S 1: SAI only while the decode lanes' last steps decoded <= L sequences, lever SAI's load "
+                            "bound, tp8 loop D91b)";
             return false;
         }
         return true;

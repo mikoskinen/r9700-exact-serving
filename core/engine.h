@@ -682,11 +682,13 @@ private:
     struct PpSai { bool on = false; int32_t step = 0; std::vector<uint8_t> head; const char* span = nullptr; int64_t span_n = 0; };
     PpSai   pp_sai_;
     int64_t pp_sai_n_ = 0, pp_sai_builds_ = 0, pp_sai_kv_ = 0;
+    int64_t pp_sai_over_ = 0;   /* tp8 loop D91b: heads shipped first with the decode load over SAI's bound L */
     double  pp_sai_ms_ = 0;
     uint64_t pph_issued_ns_[RAD_PP_MAX_LANES] = {};   /* D60's issue mark of a lane's last head under SAI (0: the chain's close) */
     bool pp_ship_kv_due(bool run) const;
     int  pp_ship_make(const RadBatch* b, int lane);
     int  pp_ship_after();
+    bool pp_sai_load_ok();   /* tp8 loop D91b: SAI's load bound (fn4 host_spin + 8192 x L) lets this head ship after its issue */
     std::string pp_sai_text() const;
     bool tail_ahead_ = false;
     int64_t tail_ahead_n_ = 0;   /* model parts issued ahead */
