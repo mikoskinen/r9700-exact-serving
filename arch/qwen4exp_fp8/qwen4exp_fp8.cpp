@@ -3487,6 +3487,19 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     if (pp.on && m.pp_rank == 1) pp_cross(c, m, pp, m.op_x2, RAD_PP_X2, T);
 }
 
+/* IDEAS lever IRS bit 1 (rad_arch.h role_split_dt): a MIXED pass's routed MoE as passes over the decode rows [0, DT), then
+ * the prefill rows [DT, T) (each in the block's own pass rows), so a decode row's router GEMM, expert launches and gather see
+ * the decode rows alone; `own_ar` as the caller's passes. False (the caller's one-run loop) when off or not a MIXED pass. */
+static bool mlp_passes_by_role(RadCtx* c, const MoeFP8& mlp, const RadBatch* batch, bool own_ar) {
+    const int64_t dt = role_split_dt(batch, 1);
+    if (dt <= 0) return false;
+    const int64_t T = batch->n_tok, R = mlp.c.rows > 0 ? mlp.c.rows : T;
+    for (int64_t r0 = 0; r0 < dt; r0 += R) mlp.pass(c, T, r0, std::min<int64_t>(R, dt - r0), own_ar);
+    for (int64_t r0 = dt; r0 < T; r0 += R) mlp.pass(c, T, r0, std::min<int64_t>(R, T - r0), own_ar);
+    mlp.route_report(c);
+    return true;
+}
+
 /* The trunk one stream at a time over the whole step: every step a span of 1 makes, and every
  * other where step_pipelined's conditions do not hold. */
 static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu, const PpPass& pp = PpPass{}) {
@@ -3563,7 +3576,7 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
                 if (l.mlp.issues_ar(T, n)) l.mlp.issue_ar(c, r0, n, false);
             }
             l.mlp.route_report(c);
-        } else
+        } else if (!mlp_passes_by_role(c, l.mlp, batch, true))   /* IDEAS lever IRS bit 1 */
         l.mlp.step(c, batch);
         bt_moe(c, m, T, (int)li);
         bt_pt(c, m, m.a_x.x, 0, T, l.hc_ffn.takes_ar(T) ? "moep" : "moe", (int)li);
@@ -3903,11 +3916,13 @@ static void step_serial_sp(RadCtx* c, const RadBatch* batch, Model& m, const int
             const bool ss_mix = l.hc_mix.write(c, T, 0, T);
             bt_pt(c, m, m.b_h, 0, T, "h_mix", (int)li);
             bi_read_pieces(c, m, l.hc_ffn, T, ss_mix);
-            if (!l2) l.mlp.step(c, batch);
+            if (!l2) { if (!mlp_passes_by_role(c, l.mlp, batch, true)) l.mlp.step(c, batch); }   /* IDEAS lever IRS bit 1 */
             else {
+                if (!mlp_passes_by_role(c, l.mlp, batch, false)) {
                 for (int64_t r0 = 0; r0 < T; r0 += l.mlp.c.rows)
                     l.mlp.pass(c, T, r0, std::min<int64_t>(l.mlp.c.rows, T - r0), false);
                 l.mlp.route_report(c);
+                }
                 ar_all();
             }
             bool ss = l.hc_ffn.write(c, T, 0, T);
@@ -3920,9 +3935,11 @@ static void step_serial_sp(RadCtx* c, const RadBatch* batch, Model& m, const int
         if (l.full) { l.qsa.step(c, l.attn.w.h, batch, pcu); l.attn.step(c, batch, false); }
         else        l.gdn.step(c, batch, false);
         conn(l.hc_mix, &l.hc_ffn, none, m.bt.on ? "h_mix" : nullptr, (int)li);
+        if (!mlp_passes_by_role(c, l.mlp, batch, false)) {   /* IDEAS lever IRS bit 1 */
         for (int64_t r0 = 0; r0 < T; r0 += l.mlp.c.rows)
             l.mlp.pass(c, T, r0, std::min<int64_t>(l.mlp.c.rows, T - r0), false);
         l.mlp.route_report(c);
+        }
         if (m.bt.on) { bt_moe(c, m, T, (int)li); bt_pt(c, m, m.a_x.x, 0, T, "moe_part", (int)li); }   /* routing, shared arm, partial */
         conn(l.hc_ffn, lnx >= 0 && !cut && !seg_end ? &m.layers[(size_t)lnx].hc_mix : nullptr,
              [&](const SpSer::Run& r) { return l.proj.step(c, batch, r.r0, r.n); }, m.bt.on ? "h_ffn" : nullptr, (int)li);
@@ -4274,6 +4291,11 @@ extern "C" int rad_fn4_switch(const char* name, int value) {
     if (name && std::strcmp(name, "arw_rows") == 0) {   /* fn4 ARW: the fused exact write's row cap (0 = none) */
         if (value < 0 || value > 4096) return -1;
         rad::arch::fn4_arw_rows().store(value, std::memory_order_relaxed);
+        return 1;
+    }
+    if (name && std::strcmp(name, "role_split") == 0) {   /* IDEAS lever IRS (rad_arch.h role_split_dt): bits 1 MoE, 2 a|b, 4 PLE */
+        if (value < 0 || value > 7) return -1;
+        rad::arch::fn4_role_split_flag().store(value, std::memory_order_relaxed);
         return 1;
     }
     if (name && std::strcmp(name, "kvs_bi") == 0) {   /* fn4 kvs_bi: KV streaming exact under load (bit 1 here, bit 2 the core's) */
