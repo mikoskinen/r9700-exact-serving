@@ -12052,7 +12052,9 @@ TEST(d88_agr_at_the_pools_ceiling_keeps_the_cache_and_one_process_tokens) {
         }
         const D88Run& ref = refs[phi];
         for (size_t i = 0; i < ref.tok.size(); ++i) { CHECK_EQ(ref.status[i], 200); CHECK(!ref.tok[i].empty()); }
-        for (const char* gate : { "", "1", "3" }) {
+        /* tp8 loop D92 (COORD 05:06, the pair's F87): + "4" = lever GEV alone (the room gate asks the cache for its shortfall in one
+         * call: L reaches the gate, which evicts as unset does but in one ask a round) and "7" = AGR 3 + GEV (BEST's AgentX form) */
+        for (const char* gate : { "", "1", "3", "4", "7" }) {
             std::vector<std::string> fenv = cat(env, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(hi) });
             if (*gate) fenv.push_back(std::string("RADIANCE_SCHED_ADMIT_GATE=") + gate);
             if (*gate) fenv.push_back("RADIANCE_LOG_STEP_HOST=0");   /* the counts' lines (one process: step-host's) */
@@ -12113,8 +12115,13 @@ TEST(d88_agr_at_the_pools_ceiling_keeps_the_cache_and_one_process_tokens) {
             CHECK_EQ(failed, 0);
             CHECK_EQ(elines, (size_t)0);
             if (a.kv) { CHECK(checks > 0); CHECK_EQ(kdiff, 0); }
-            if (!*gate) {
-                CHECK(got.f_hit < (double)s_blocks);   /* the F78 class: L's gate gave S's blocks back for nothing */
+            const int gbits = *gate ? std::atoi(gate) : 0;
+            if (gbits & 4) {   /* D92: GEV's start line on the leader */
+                CHECK(llog.find("lever GEV") != std::string::npos);
+                CHECK(hostl > 0);
+            }
+            if (!(gbits & 1)) {
+                CHECK(got.f_hit < (double)s_blocks);   /* the F78 class: L's gate gave S's blocks back for nothing (GEV alone too) */
                 if (a.lanes) CHECK(gate_ev > 0);
             } else {
                 CHECK(refused > 0);                    /* AGR counted L first */
@@ -12132,7 +12139,7 @@ TEST(d88_agr_at_the_pools_ceiling_keeps_the_cache_and_one_process_tokens) {
                     else
                         CHECK(got.f_hit >= (double)s_blocks);
                 }
-                if (!std::strcmp(gate, "3")) CHECK(stops > 0);
+                if (gbits & 2) CHECK(stops > 0);
             }
             if (differ || failed || elines)
                 fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 30).c_str());
