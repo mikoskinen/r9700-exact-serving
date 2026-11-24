@@ -7075,7 +7075,7 @@ TEST(d61_host_spin_on_the_drafted_pipeline_keeps_one_process_tokens) {
             post(pp.port, 20, 200);
             got = drafted_set(pp.port);
             post(pp.port, 0, 200);
-            post(pp.port, 4096, 400);
+            post(pp.port, 8192, 400);   /* tp8 loop D91: 4096 .. 8191 are lever SAI's (+ 4096) */
             const std::vector<Drafted> again = drafted_set(pp.port);
             int d2 = 0;
             for (size_t i = 0; i < ref.size() && i < again.size(); ++i) d2 += ref[i].tok != again[i].tok;
@@ -7151,7 +7151,7 @@ TEST(d61_host_spin_on_the_drafted_pipeline_keeps_one_process_tokens) {
             CHECK(llog.find("before that change, host_spin 20's waits: ") != std::string::npos);
         }
         if (a.env && !std::strcmp(a.env, "99999"))
-            CHECK(llog.find("RADIANCE_HOST_SPIN=99999 is not 0 .. 4095") != std::string::npos);
+            CHECK(llog.find("RADIANCE_HOST_SPIN=99999 is not 0 .. 8191") != std::string::npos);
     }
 }
 /* tp8 loop D63 (fn4 host_slack, both nodes; timing only): the DSpark-drafted pipeline with every covered poll sleep under a 1-us
@@ -12136,6 +12136,133 @@ TEST(d88_agr_at_the_pools_ceiling_keeps_the_cache_and_one_process_tokens) {
             }
             if (differ || failed || elines)
                 fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 30).c_str());
+        }
+    }
+}
+
+/* tp8 loop D91 (lever SAI, fn4 host_spin + 4096, the leader): a whole lane head is issued BEFORE its step's frame is sent -- the frame
+ * made where pp_ship makes it, the drafter builds queued + the frame sent once the ranks are back (the link's order unchanged; on
+ * the host backend the head runs at issue, so X1 is out before the frame in every SAI step: lever P27's order, the worst case).
+ * The DSpark-drafted pipeline serves one process's tokens at 2 lanes W(1,3), 3 lanes W(0,3), BEST's shape (4 lanes BG 2, READY_FIRST,
+ * FOL_ORDER 2, follower segments) with the KV-copy check every 4 trunk steps, BEST's drafting form at low load (lever DHD's head +
+ * the reference confidence gate), D80's issue-ahead (its heads issued in the drafter wait go through SAI too), D79's builds in the
+ * drafter wait, and in process (POST 4096 -> 0; 8192 refused); SAI's run line counts the heads. Unset / 1 lane: no SAI line. */
+TEST(d91_heads_issued_before_their_frame_keep_one_process_tokens) {
+    REQUIRE(worldds().ok);
+    const std::vector<std::string> spec = { "--num-speculative-tokens", "3" };
+    std::vector<Drafted> ref;
+    {
+        Serving one;
+        one.model = worldds().llama_rad;
+        REQUIRE(one.start("", cat(spec, { "--max-num-seqs", "6" })));
+        ref = drafted_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
+                                             "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
+    auto post = [](int port, int v, int want) {
+        std::string out;
+        Call c;
+        const int st = c.send(port, "/admin/fn4", json{ { "host_spin", v } }.dump()) ? c.read(&out) : -1;
+        CHECK_EQ(st, want);
+        if (want == 400) CHECK(out.find("lever SAI") != std::string::npos);
+        if (st != want) fprintf(stderr, "    POST host_spin %d: %d %s\n", v, st, out.c_str());
+    };
+    auto sai_heads = [](const std::string& log) -> long long {   /* the last SAI line's count, -1 = none */
+        const char* key = " whole heads issued before their frame was sent (lever SAI";
+        const size_t at = log.rfind(key);
+        if (at == std::string::npos) return -1;
+        const size_t b = log.rfind("two-node pipeline: ", at);
+        return b == std::string::npos ? -1 : std::atoll(log.c_str() + b + 19);
+    };
+    struct Arm { const char* name; int lanes; const char* cut; const char* env; bool best = false, kvc = false, gate = false, d80 = false,
+                 d79 = false, post = false; };
+    const Arm arms[] = {
+        Arm{ "2 lanes W(1,3)", 2, "1,3", "4096" },
+        Arm{ "3 lanes W(0,3)", 3, "0,3", "4096" },
+        Arm{ "BEST's shape + KV check 4", 4, "1,3", "4096", true, true },
+        Arm{ "BEST's shape + DHD + confidence gate", 4, "1,3", "4096", true, false, true },
+        Arm{ "BEST's shape + D80 issue-ahead + KV check 4", 4, "1,3", "4096", true, true, false, true },
+        Arm{ "2 lanes W(1,3) + D79 builds in the drafter wait + spin 20 at the barrier", 2, "1,3", "4372", false, false, false, false, true },
+        Arm{ "2 lanes W(1,3), POST 4096 -> 0", 2, "1,3", nullptr, false, false, false, false, false, true },
+        Arm{ "1 lane W(0,2)", 1, "0,2", "4096" },
+        Arm{ "2 lanes W(1,3) unset", 2, "1,3", nullptr },
+    };
+    for (const Arm& a : arms) {
+        std::vector<std::string> env = kSplitEnv;
+        if (a.env) env.push_back(std::string("RADIANCE_HOST_SPIN=") + a.env);
+        if (a.best) env = cat(env, kBest);
+        if (a.gate) env = cat(env, { "RADIANCE_DRAFT_HEAD_CUT=1", "RADIANCE_DEBUG_DRAFT_CONF=1", "RADIANCE_FN4_DSPARK_CONF=1" });
+        if (a.d80) env.push_back("RADIANCE_PP_ISSUE_AHEAD=1");
+        if (a.kvc) {   /* the stand-in copies its KV layers so the core's check has something to compare */
+            env.push_back("RADIANCE_LLAMA_PP_KVCOPY=1");
+            env.push_back("RADIANCE_PP_KV_CHECK=4");
+        }
+        Serving pp;
+        pp.model = worldds().llama_rad;
+        if (a.d80) pp.lenv_more.push_back("RADIANCE_PP_POST_AHEAD=1");
+        if (a.d79) pp.lenv_more.push_back("RADIANCE_PP_DRAFT_SHIP=1");
+        std::vector<std::string> ex = spec;
+        if (a.gate) ex = cat(ex, { "--draft-window", "adaptive" });
+        REQUIRE(pp.start(a.cut, cat(ex, lane_shape(a.lanes)), env));
+        std::vector<Drafted> got, again;
+        if (a.post) {
+            post(pp.port, 4096, 200);
+            got = drafted_set(pp.port);
+            post(pp.port, 0, 200);
+            again = drafted_set(pp.port);
+            post(pp.port, 8192, 400);
+        } else {
+            got = drafted_set(pp.port);
+        }
+        kill(pp.lead.child.pid, SIGTERM);
+        CHECK_EQ(pp.lead.finish(60), 0);
+        CHECK_EQ(pp.fol.finish(30), 0);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0, differ2 = 0;
+        long long drafted = 0, accepted = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].tok.empty());
+            if (ref[i].tok != got[i].tok) ++differ;
+            drafted += got[i].drafted;
+            accepted += got[i].accepted;
+            if (a.post && (i >= again.size() || ref[i].tok != again[i].tok)) ++differ2;
+        }
+        long long kv_ok = 0;
+        for (size_t at = 0; (at = flog.find("on both nodes (", at)) != std::string::npos; ++at) ++kv_ok;
+        long long n_post = -1;   /* D80's heads issued in the drafter wait */
+        if (const size_t at = llog.rfind(" lane steps' heads issued in their lane's drafter wait after the commit"); at != std::string::npos) {
+            const size_t b = llog.rfind("two-node pipeline: ", at);
+            if (b != std::string::npos) n_post = std::atoll(llog.c_str() + b + 19);
+        }
+        const long long n_sai = sai_heads(llog);
+        const int elines = (int)count_of(llog, "\nE ") + (int)count_of(flog, "\nE ");
+        fprintf(stderr, "    D91 %s: %d of %zu prompts differ%s%d); %lld drafted, %lld accepted; SAI heads %lld; D80 heads %lld; KV checks "
+                        "equal %lld; E lines %d\n", a.name, differ, ref.size(), a.post ? " (after POST 0: " : " (", differ2,
+                drafted, accepted, n_sai, n_post, kv_ok, elines);
+        if (const size_t at = llog.rfind(" whole heads issued before their frame was sent"); at != std::string::npos) {
+            const size_t b = llog.rfind("two-node pipeline: ", at), e = llog.find('\n', at);
+            fprintf(stderr, "      %s\n", llog.substr(b, e == std::string::npos ? std::string::npos : e - b).c_str());
+        }
+        if (differ || differ2 || elines)
+            fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(differ2, 0);
+        CHECK_EQ(elines, 0);
+        CHECK(drafted > accepted);
+        CHECK(accepted > 0);
+        if (a.lanes == 1 || (!a.env && !a.post)) {
+            CHECK_EQ(n_sai, -1);   /* one lane: the classic step loop ships as before; unset: no line */
+        } else {
+            CHECK(n_sai > 0);
+            if (a.post) CHECK(llog.find("host_spin 0 now") != std::string::npos);   /* the run's end line, after POST 0 */
+        }
+        if (a.d80) CHECK(n_post > 0);
+        if (a.kvc) {
+            CHECK(kv_ok >= 4);
+            CHECK(flog.find("NOT the owner's bytes") == std::string::npos);
         }
     }
 }
