@@ -7576,12 +7576,12 @@ TEST(fal_forced_acceptance_on_the_drafted_pipeline_is_drawn_on_the_leader_at_the
 
 /* tp8 loop D80c's load: two long drafted requests, then four newcomers 150 ms apart while they decode -- at BEST's shape each
  * newcomer lands on a decode lane that holds a decoding request, its prompt lent whole to a BG lane (M8), i.e. AWAY. */
-std::vector<Drafted> away_set(int port) {
+std::vector<Drafted> away_set(int port, int gap_ms = 150) {
     std::vector<std::future<Drafted>> f;
     for (uint64_t s : { 31, 32 })
         f.push_back(std::async(std::launch::async, [port, s] { return complete_drafted(port, prompt_ids(s, 50 + 7 * s), 72); }));
     for (uint64_t s : { 33, 34, 35, 36 }) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        std::this_thread::sleep_for(std::chrono::milliseconds(gap_ms));
         f.push_back(std::async(std::launch::async, [port, s] { return complete_drafted(port, prompt_ids(s, 90 + 5 * s), 20); }));
     }
     std::vector<Drafted> out;
@@ -7596,7 +7596,7 @@ std::vector<Drafted> away_set(int port) {
  * band (pp_tband 5, START DC8S's t5: the start D51 + D80 is next), and at 3 lanes BG 1 W(0,3); at 2 the run counts steps planned
  * beside an away newcomer (> 0: the case ran), at 1 the same load counts them declined as 'a newcomer away' (> 0) and plans none
  * so; a value other than 0 / 1 / 2 is refused by name. A run where no newcomer happened to be away at a commit is retried (up to 3
- * runs; timing on the host decides where the newcomers land). */
+ * runs, 8 in the KV-check arm, the newcomers spaced differently each run; timing on the host decides where they land). */
 TEST(d80c_post_ahead_beside_an_away_newcomer_keeps_one_process_tokens) {
     REQUIRE(worldds().ok);
     const std::vector<std::string> spec = { "--num-speculative-tokens", "3" };
@@ -7629,7 +7629,12 @@ TEST(d80c_post_ahead_beside_an_away_newcomer_keeps_one_process_tokens) {
             env.push_back("RADIANCE_PP_KV_CHECK=4");
         }
         const bool bad = !std::strcmp(a.val, "3");
-        for (int attempt = 0; attempt < (bad ? 1 : 3); ++attempt) {
+        /* tp8 loop PREFILL round 92: the KV-check + tail-band arm meets its scenario in ~1 run of 4 on the host (3 of 12 runs over
+         * rounds 90-92 at 1c405067 / 4871672a / DECODE's 09:19 set; 0 token / KV differences in any) -- up to 8 runs there, and every
+         * retry spaces the newcomers differently (the tokens are one process's whatever the arrival times) */
+        static constexpr int kGap[8] = { 150, 100, 200, 120, 180, 80, 250, 60 };
+        const int runs = bad ? 1 : (a.kvc ? 8 : 3);
+        for (int attempt = 0; attempt < runs; ++attempt) {
             Serving pp;
             pp.model = worldds().llama_rad;
             pp.lenv_more.push_back(std::string("RADIANCE_PP_POST_AHEAD=") + a.val);
@@ -7648,7 +7653,7 @@ TEST(d80c_post_ahead_beside_an_away_newcomer_keeps_one_process_tokens) {
                 break;
             }
             REQUIRE(up);
-            const std::vector<Drafted> got = away_set(pp.port);
+            const std::vector<Drafted> got = away_set(pp.port, kGap[attempt % 8]);
             kill(pp.lead.child.pid, SIGTERM);
             CHECK_EQ(pp.lead.finish(60), 0);
             CHECK_EQ(pp.fol.finish(30), 0);
@@ -7676,10 +7681,10 @@ TEST(d80c_post_ahead_beside_an_away_newcomer_keeps_one_process_tokens) {
                                     "%lld", &w[0], &w[1], &w[2], &w[3], &w[4], &w[5], &w[6], &w[7], &w[8]);
             long long kv_ok = 0;
             for (size_t at = 0; (at = flog.find("on both nodes (", at)) != std::string::npos; ++at) ++kv_ok;
-            fprintf(stderr, "    D80c POST_AHEAD=%s, %d lanes BG %d W(%s)%s%s (run %d): %d of %zu prompts differ; %lld accepted; heads issued in "
+            fprintf(stderr, "    D80c POST_AHEAD=%s, %d lanes BG %d W(%s)%s%s (run %d, newcomers %d ms apart): %d of %zu prompts differ; %lld accepted; heads issued in "
                             "the drafter wait %lld; declined: state %lld, waiting %lld, AWAY %lld (planned beside one %lld), other %lld, "
                             "entry %lld, replay %lld, KV %lld; KV checks equal %lld\n", a.val, a.lanes, a.bg, a.cut,
-                    a.kvc ? " + KV check 4" : "", a.tband ? " + tail band 5" : "", attempt + 1, differ, ref.size(), accepted, n_post,
+                    a.kvc ? " + KV check 4" : "", a.tband ? " + tail band 5" : "", attempt + 1, kGap[attempt % 8], differ, ref.size(), accepted, n_post,
                     w[0], w[1], w[2], w[3], w[4], w[6], w[7], w[8], kv_ok);
             if (differ) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
             CHECK_EQ(differ, 0);
@@ -7696,7 +7701,7 @@ TEST(d80c_post_ahead_beside_an_away_newcomer_keeps_one_process_tokens) {
             }
             /* the case ran: at 2 steps planned beside an away newcomer, at 1 declines counted as 'a newcomer away' */
             const bool ran = two ? w[3] > 0 : w[2] > 0;
-            if (ran || attempt == 2) {
+            if (ran || attempt == runs - 1) {
                 CHECK(ran);
                 break;
             }
