@@ -1086,6 +1086,7 @@ void Engine::block_shape(int* block, int* steps) {
 }
 
 /* tp8 loop D18: the short block's share of the query passes so far (only while one is served). */
+long long rad_r32c_read(int lane, int k);   /* R32C (core/sched/scheduler.cpp, round 195) */
 void Engine::short_block_line(const char* when) const {
     {   /* DRAFTER track round 129, probe FRSP (sched/scheduler.h frsp_rank_): the lanes' sums */
         int32_t m[4];
@@ -1100,6 +1101,16 @@ void Engine::short_block_line(const char* when) const {
                      "RADIANCE_DRAFT_FRS_PROBE", when, (long long)v[0], (long long)v[1], (long long)v[2], (long long)v[3],
                      t.c_str());
         }
+    }
+    for (int l = 0; l < n_lanes_; ++l) {   /* R32C (DRAFTER round 195, reads only): where a verify count leaves the gate's count, by lane */
+        long long c[12] = {};
+        for (int k = 0; k < 12; ++k) c[k] = rad_r32c_read(l, k);
+        if (c[9] > 0)
+            RAD_INFO("speculation%s: R32C lane %d: plan rows with this generation's count %lld held / %lld above it (+%lld drafts), "
+                     "an older generation's %lld (%lld above it), never one %lld; set_draft planned branch %lld (%lld past draft_cap), "
+                     "cut by draft_cap %lld; draft_conf_begin %lld, set_draft_conf %lld (%lld not this lane's)", when, l,
+                     (long long)c[0], (long long)c[1], (long long)c[2], (long long)c[3], (long long)c[4], (long long)c[5],
+                     (long long)c[6], (long long)c[7], (long long)c[8], (long long)c[9], (long long)c[10], (long long)c[11]);
     }
     if (head_cut_)   /* DRAFTER track round 11, lever DHD */
         RAD_INFO("speculation%s: lever DHD: %lld query passes at '%s''s own block ran its head on the first D rows of each "

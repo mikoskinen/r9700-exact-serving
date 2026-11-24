@@ -1,5 +1,6 @@
 /* scheduler.cpp -- one decision per step. See scheduler.h for the shape and spec §7.1 for why.
  */
+#include <atomic>
 #include "scheduler.h"
 #include "lanes.h"
 #include "mm/processor.h"
@@ -68,6 +69,15 @@ bool Scheduler::set_draft_adaptive(int v) {
                  "window", v);
     return draft_.adaptive();
 }
+
+/* R32C (DRAFTER track 24.11.2026 round 195, READS ONLY): where a verify count leaves the confidence gate's count, by lane:
+ * [0] plan rows with a current-generation count and n_draft <= it, [1] above it, [2] the drafts above it, [3] plan rows whose
+ * count is of an older generation (n_draft > 0), [4] of those, n_draft > their old count, [5] plan rows with no count ever,
+ * [6] set_draft's planned branch (a step issued ahead), [7] of those, draft_next > draft_cap, [8] set_draft's other branch cut
+ * by draft_cap, [9] draft_conf_begin calls, [10] set_draft_conf calls, [11] set_draft_conf for an id not in this scheduler.
+ * Counted under the scheduler's mu_ (a lane's own scheduler); read by rad_r32c_read (the engine's speculation line). */
+static std::atomic<long long> g_r32c[8][12];
+long long rad_r32c_read(int lane, int k) { return lane >= 0 && lane < 8 && k >= 0 && k < 12 ? g_r32c[lane][k].load(std::memory_order_relaxed) : 0; }
 
 int Scheduler::set_draft_depth0(int v) {
     std::lock_guard<std::mutex> lk(mu_);
@@ -1062,6 +1072,8 @@ int Scheduler::set_draft(uint64_t id, const int32_t* tokens, int n, const int32_
      * sequence and expect_draft() cut this one's count to its window, so a longer proposal is cut
      * to the planned count (the window may have moved at the commit since). */
     if (next_open_ && s.entry_next >= 0) {
+        ++g_r32c[lane_ & 7][6];   /* R32C (reads only) */
+        if (s.draft_next > draft_cap(s)) ++g_r32c[lane_ & 7][7];
         /* Lever CAP48: a step issued ahead the cap cut verifies draft_next of the drafter's proposal, its first ones. */
         if ((draft_.adaptive() || s.cap_cut_next) && n > s.draft_next) n = s.draft_next;
         if (n != s.draft_next) {
@@ -1085,7 +1097,7 @@ int Scheduler::set_draft(uint64_t id, const int32_t* tokens, int n, const int32_
     }
 
     int cap = draft_cap(s);
-    if (n > cap) n = cap;
+    if (n > cap) { n = cap; ++g_r32c[lane_ & 7][8]; }   /* R32C (reads only) */
     if (n > RAD_SCHED_MAX_SPEC) n = RAD_SCHED_MAX_SPEC;
     for (int i = 0; i < n; ++i) s.draft[i] = tokens[i];
     /* --debug-draft-oracle beside a head: the harness's ids replace the head's proposal, as many as
@@ -4557,6 +4569,14 @@ const RadBatch* Scheduler::step() {
             }
             if (!ngram && s.n_draft > cap) s.n_draft = cap;
             s.draft_ngram = ngram;
+            if (conf_gen_ != 0 && !ngram && s.n_draft > 0) {   /* R32C (reads only) */
+                if (s.conf_gen == conf_gen_ && s.conf_n >= 0) {
+                    if (s.n_draft > s.conf_n) { ++g_r32c[lane_ & 7][1]; g_r32c[lane_ & 7][2] += s.n_draft - s.conf_n; } else ++g_r32c[lane_ & 7][0];
+                } else if (s.conf_gen != 0) {
+                    ++g_r32c[lane_ & 7][3];
+                    if (s.n_draft > s.conf_n) ++g_r32c[lane_ & 7][4];
+                } else ++g_r32c[lane_ & 7][5];
+            }
             /* No verified position at or past the context end: nothing past ctx_limit_ - 1 has a
              * rotary row or block-table column. commit() finishes a sequence before it reaches
              * the limit, so the one token itself always fits. */
@@ -5444,6 +5464,7 @@ void Scheduler::expect_draft(uint64_t id, int n) {
 void Scheduler::draft_conf_begin() {
     std::lock_guard<std::mutex> lk(mu_);
     if (++conf_gen_ == 0) conf_gen_ = 1;
+    ++g_r32c[lane_ & 7][9];   /* R32C (reads only) */
 }
 
 void Scheduler::draft_windows(const uint64_t* ids, int n, int* w) {
@@ -5456,7 +5477,9 @@ void Scheduler::draft_windows(const uint64_t* ids, int n, int* w) {
 
 void Scheduler::set_draft_conf(uint64_t id, int n, bool replace) {
     std::lock_guard<std::mutex> lk(mu_);
+    ++g_r32c[lane_ & 7][10];   /* R32C (reads only) */
     auto it = by_id_.find(id);
+    if (it == by_id_.end()) ++g_r32c[lane_ & 7][11];
     if (it == by_id_.end() || conf_gen_ == 0) return;
     SchedReq& s = *reqs_[(size_t)it->second];
     s.conf_n   = n < 0 ? 0 : n;
