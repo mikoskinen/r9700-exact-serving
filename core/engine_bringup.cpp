@@ -4632,6 +4632,31 @@ int Engine::configure_kv() {
         LogRank lr(r->index);
         RAD_TRY(r->prefix.configure(cfg_, &r->kv, geo_.checkpoint_interval));
     }
+    /* IDEAS track lever SDT (core/mem/ckdisk.h; RADIANCE_CK_DISK=path:GiB[:prefill tok/s]): a disk tier under the snapshot
+     * store, on the scheduler's prefix cache (rank 0's: its slots hold every rank's shard). Not on a pipeline node (a
+     * follower's store mirrors the leader's slot ids). Unset = today. */
+    if (const char* cd = std::getenv("RADIANCE_CK_DISK"); cd && *cd && ck_store_.enabled() && !ranks_.empty()) {
+        const std::string spec = cd;
+        const size_t c1 = spec.find(':');
+        const size_t c2 = c1 == std::string::npos ? std::string::npos : spec.find(':', c1 + 1);
+        const std::string path = spec.substr(0, c1);
+        const double gib = c1 == std::string::npos ? 0.0 : std::atof(spec.substr(c1 + 1, c2 - c1 - 1).c_str());
+        const double tps = c2 == std::string::npos ? 0.0 : std::atof(spec.substr(c2 + 1).c_str());
+        if (pp_on()) {
+            RAD_WARN("RADIANCE_CK_DISK (lever SDT) is not taken on a pipeline node: no disk tier");
+        } else if (path.empty() || gib <= 0) {
+            RAD_WARN("RADIANCE_CK_DISK='%s' (lever SDT): want path:GiB[:prefill tok/s]; no disk tier", cd);
+        } else {
+            const int st = ranks_[0]->prefix.open_disk_tier(path, (int64_t)(gib * (double)((int64_t)1 << 30)), tps);
+            if (st != RAD_OK)
+                RAD_WARN("RADIANCE_CK_DISK (lever SDT): %s not opened (%s); no disk tier", path.c_str(), rad_strerror(st));
+            else
+                RAD_INFO("snapshot disk tier (lever SDT): %s, %lld snapshot(s) of %s (%.1f GiB), written through behind the "
+                         "steps, read back where the read beats half the prefill it saves (prefill %.0f tok/s)",
+                         path.c_str(), (long long)ranks_[0]->prefix.disk_tier()->extents(),
+                         humanb(ck_store_.slot_bytes()).c_str(), gib, tps > 0 ? tps : 8000.0);
+        }
+    }
 
     /* ---------------- the idle session tiers (spec §7.3) ---------------- */
     /* After the prefix cache, since the tiers are sized in cache entries and only the configured
