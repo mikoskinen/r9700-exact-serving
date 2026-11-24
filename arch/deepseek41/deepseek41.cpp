@@ -355,6 +355,8 @@ struct Layer {
     /* lever PSF W1o (DRAFTER track round 170; the DSpark query pass's stages): the o segment (o_f + the o_a pair + mix_a + o_b) as ONE
      * op (libr4d ds41_o_window); 0 where not declared */
     rad_op o_win = 0;
+    /* lever PSF W1k (DRAFTER track round 170): q_win_nr + the window key's fold (kv_fs) as ONE op (ds41_q_window with its kv operands) */
+    rad_op q_win_kv = 0;
     rad_op mix_a = 0, col_a = 0, norm_a = 0;
     /* lever CNL (DRAFTER track round 153; the DSpark query pass's first stage only): col_a + norm_a as ONE
      * mhc_collapse_rmsnorm_l256 (the norm in rmsnorm's own 256-lane partition: x and xn are the two ops' bytes at every M);
@@ -2514,6 +2516,17 @@ static bool psf_env() {
  * RADIANCE_DS41_DSPARK_PSFO=1 (an unset start declares the published program). One card (xeon r167e / f oracle): -5.6..-7.2 us a stage
  * at 5..24 rows, -3.3 / -4.0 at 28 / 32. */
 static bool psfo_now() { return (dmr_raw() & 16384) != 0; }
+/* Lever PSF W1k (DRAFTER track 24.11.2026 round 170; dspark_mhr + 32768): the window key's fold (kv_fs: rmsnorm_rope_roundtrip_kv_store
+ * over the pair's kv_ rows into kvn + the drafter's cache) as a co-phase of the q window's norm phase (libr4d ds41_q_window with its kv
+ * operands; the fold's body run by 256 threads with its sum formed at the library launch's width: rule A, the cache rows included).
+ * Declared only at the start env RADIANCE_DS41_DSPARK_PSFK=1 beside q_win_nr (DQR's form). One card (xeon r170i): -2.4..-2.6 us a stage
+ * at 5..32 rows, ~0 at 1 / 40 / 48. */
+static bool psfk_now() { return (dmr_raw() & 32768) != 0; }
+static std::atomic<long long> g_psfk_passes{0};
+static bool psfk_env() {
+    const char* e = std::getenv("RADIANCE_DS41_DSPARK_PSFK");
+    return e && e[0] == '1' && !e[1];
+}
 static std::atomic<long long> g_psfo_passes{0};   /* the first-pass line */
 static bool psfo_env() {
     const char* e = std::getenv("RADIANCE_DS41_DSPARK_PSFO");
@@ -3647,7 +3660,7 @@ extern "C" int rad_fn4_accepts(const char* name, int value) {
         return value == 0 || (value == 1 && g_sw_walk_ok.load(std::memory_order_relaxed)) ||
                (value == 2 && g_sw_walk2_ok.load(std::memory_order_relaxed)) ||
                (value == 3 && g_sw_walk_ok.load(std::memory_order_relaxed) && g_sw_walk3_ok.load(std::memory_order_relaxed)) ? 1 : -1;
-    if (!std::strcmp(name, "dspark_mhr")) return value >= 0 && value <= 2097151 && !(value & 32768) ? 1 : -1;   /* lever DMR (2: + fold c; 3: + pcn; 4: + DML; 5: + DOF; 6: + SDD; 7: + EMA; + 8: lever DPR; + 16: lever DPH; + 32: lever DQR; + 64: lever DKP; + 128: lever EMG; + 256: lever PFX; + 512: lever GSE; + 1024: lever DSF on GSE; + 2048: lever A8K; + 4096: lever SL2; + 65536: lever PWO; + 131072: lever CWK; + 262144: lever W1P; + 524288: lever DPC; + 1048576: lever CNL; + 8192: lever PSF W1; + 16384: lever PSF W1o; 32768 unused here) */
+    if (!std::strcmp(name, "dspark_mhr")) return value >= 0 && value <= 2097151 ? 1 : -1;   /* lever DMR (2: + fold c; 3: + pcn; 4: + DML; 5: + DOF; 6: + SDD; 7: + EMA; + 8: lever DPR; + 16: lever DPH; + 32: lever DQR; + 64: lever DKP; + 128: lever EMG; + 256: lever PFX; + 512: lever GSE; + 1024: lever DSF on GSE; + 2048: lever A8K; + 4096: lever SL2; + 65536: lever PWO; + 131072: lever CWK; + 262144: lever W1P; + 524288: lever DPC; + 1048576: lever CNL; + 8192: lever PSF W1; + 16384: lever PSF W1o; + 32768: lever PSF W1k) */
     if (!std::strcmp(name, "dspark_hs"))   /* lever DHS: refused at 1 only where a rank tried its declare and failed; a node
                                               * that never declared it (the pipeline's follower: no drafter) takes the value and
                                               * issues as before (rad_fn4_value reports what the issue reads: hs_now) */
@@ -6057,6 +6070,21 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
                 std::vector<RadParam> qp = { RAD_RANGE("M", 1, Q), RAD_INT("N", c.q_lora), RAD_INT("N2", hd), RAD_INT("K", D),
                                              RAD_INT("Nb", HD), RAD_STR("type", ty), RAD_STR("dtype", "bf16"), RAD_F64("eps", c.eps) };
                 L.q_win_nr = fused(b, "ds41_q_window", qp, { L.wq_a, L.wkv, L.q_norm, L.wq_b }, { d.xn }, { d.qr, d.kv_, d.qrn, d.q });
+                /* lever PSF W1k: q_win_nr + the window key's fold (kv_fs's parameters), declared here with it (kvn's planned life then starts
+                 * at the window's point, where its writes begin in issue order); issued only where kv_fs would be (kvfold) */
+                if (L.q_win_nr && psfk_env()) {
+                    std::vector<RadParam> kp = qp;
+                    kp.push_back(RAD_F64("kv_eps", c.eps));
+                    kp.push_back(RAD_INT("kv_rot", c.rope));
+                    kp.push_back(RAD_INT("kv_off", hd - c.rope));
+                    kp.push_back(RAD_INT("block_size", d.kv_bs));
+                    kp.push_back(RAD_STR("kv_dtype", m.w8d ? "fp8_e4m3" : "bf16"));
+                    L.q_win_kv = fused(b, "ds41_q_window", kp, { L.wq_a, L.wkv, L.q_norm, L.wq_b, L.kv_norm }, { d.xn, m.cs_a },
+                                       { d.qr, d.kv_, d.qrn, d.q, d.kvn });
+                    if (g.rank == 0 && &L == &d.st.front())
+                        fprintf(stderr, "radiance: deepseek41: lever PSF W1k (RADIANCE_DS41_DSPARK_PSFK=1): the q window with the window key's fold "
+                                        "%s; fn4 dspark_mhr + 32768 issues it beside lever DQR's attention\n", L.q_win_kv ? "declared" : "NOT declared");
+                }
                 qp.push_back(RAD_INT("n_head", g.n_head));
                 qp.push_back(RAD_INT("head_dim", hd));
                 qp.push_back(RAD_INT("rot", c.rope));
@@ -10299,12 +10327,21 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
             /* lever PSF W1 (dspark_mhr + 8192): the pair, q_an, q_b (and q_rope where DQR does not take it) as one op -- a function of the
              * switches and the declare alone, the same on every rank and every pass of a key */
             const rad_op qw = !a8 && gqp && psf_now() ? (aq ? L.q_win_nr : L.q_win) : 0;
+            /* lever PSF W1k (dspark_mhr + 32768): the window key's fold inside q_win_nr where kv_fs would be issued */
+            const bool qkv = qw && qw == L.q_win_nr && L.q_win_kv && kvfold && psfk_now();
             if (qw) {
                 if (pwo && si == 0) {   /* lever PWO (a): q_tab writes the rope table rows the window's rope reads: both ahead of it */
                     pwo_tab();
                     pwo_apos();
                 }
-                if (aq)
+                if (qkv) {
+                    RAD_ISSUE_N(x, L.q_win_kv, T, brows(d.xn, T), RAD_W(L.wq_a), RAD_W(L.wkv), RAD_W(L.q_norm), RAD_W(L.wq_b), RAD_NONE,
+                                RAD_NONE, brows(d.qr, T), brows(d.kv_, T), brows(d.qrn, T), brows(d.q, T), RAD_W(L.kv_norm), brows(d.kvn, T),
+                                praw(kb->slot_mapping, RAD_I32, T), kv_cache(d.kv, L.l), brows(m.cs_a, g.max_ctx), pos);
+                    if (g.rank == 0 && si == 0 && g_psfk_passes.fetch_add(1, std::memory_order_relaxed) == 0)
+                        fprintf(stderr, "radiance: deepseek41: lever PSF W1k: first query pass issued with each stage's q segment + the window "
+                                        "key's fold as one op at %lld rows (counted at issue: a recorded pass once)\n", (long long)T);
+                } else if (aq)
                     RAD_ISSUE_N(x, qw, T, brows(d.xn, T), RAD_W(L.wq_a), RAD_W(L.wkv), RAD_W(L.q_norm), RAD_W(L.wq_b), RAD_NONE, RAD_NONE,
                                 brows(d.qr, T), brows(d.kv_, T), brows(d.qrn, T), brows(d.q, T));
                 else
@@ -10326,8 +10363,9 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
             if (!aq && !qw) RAD_ISSUE_N(x, L.q_rope, T, brows(d.q, T), brows(m.cs_a, g.max_ctx), pos);
             if (!gqp && !a8) lin_issue(x, m, L.kv_g, T, brows(d.xn, T), L.wkv, brows(d.kv_, T));
             if (kvfold) {   /* lever DMR 2: kv_n + kv_rope + kv_q + kv_st as the trunk's fold c, one launch */
-                RAD_ISSUE_N(x, L.kv_fs, T, brows(d.kv_, T), RAD_W(L.kv_norm), brows(d.kvn, T), brows(m.cs_a, g.max_ctx), pos,
-                            praw(kb->slot_mapping, RAD_I32, T), kv_cache(d.kv, L.l));
+                if (!qkv)   /* lever PSF W1k: inside the q window */
+                    RAD_ISSUE_N(x, L.kv_fs, T, brows(d.kv_, T), RAD_W(L.kv_norm), brows(d.kvn, T), brows(m.cs_a, g.max_ctx), pos,
+                                praw(kb->slot_mapping, RAD_I32, T), kv_cache(d.kv, L.l));
             } else {
                 RAD_ISSUE_N(x, L.kv_n, T, brows(d.kv_, T), RAD_W(L.kv_norm), brows(d.kvn, T));
                 RAD_ISSUE_N(x, L.kv_rope, T, brows(d.kvn, T), brows(m.cs_a, g.max_ctx), pos);
