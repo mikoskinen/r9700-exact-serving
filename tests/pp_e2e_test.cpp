@@ -13387,3 +13387,137 @@ TEST(d91_heads_issued_before_their_frame_keep_one_process_tokens) {
         }
     }
 }
+
+/* tp8 loop P81 (PREFILL round 82): fn4 pp_merge 1 (the MERGE track's form 1: the decode lanes run as ONE lane while a BG lane has a step
+ * in flight or a newcomer in its inbox) BESIDE TODAY'S LANE LEVERS -- the merge's own cases (merged_decode_lanes_ / merge_holds_ /
+ * relay_lane_) predate WST (pp_wait_steal 258 / 770: off while merged, lanes.cpp wait_scan_locked), LBG (pp_long_bg 2: a merged lane's
+ * MIXED chunk of a two-chunk prompt lent to an idle BG lane), RBG 1 and SNH 1. A c4-shaped load: four clients in a closed loop (each a
+ * short prompt with a long decode, then a short follow-up), and beside them two waves of newcomers (~600-token prompts, one of 1,800 =
+ * two chunks at the 1,040 budget), at BEST's lane shape 4 lanes BG 2 W(1,3) with follower segments, READY_FIRST and the KV copy
+ * checked: env 1 with WST 258 (BEST's) and with 770 (WSL), POST 1 at W(0,2), and the control without the merge. Every request = one
+ * process's tokens, KV copies byte-equal, 0 E lines; the merge arms merge, split and move requests in / out; the control never merges. */
+std::vector<std::vector<int32_t>> p81_set(int port) {
+    std::vector<std::vector<int32_t>> out(12);
+    std::vector<std::future<void>> f;
+    for (int c = 0; c < 4; ++c)
+        f.push_back(std::async(std::launch::async, [&out, port, c] {
+            out[(size_t)(2 * c)] = complete(port, prompt_ids(8100 + (uint64_t)c, 12 + 4 * (size_t)c), 150 + 10 * c);
+            out[(size_t)(2 * c + 1)] = complete(port, prompt_ids(8110 + (uint64_t)c, 40 + 16 * (size_t)c), 30 + 4 * c);
+        }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    std::vector<std::future<std::vector<int32_t>>> g;
+    for (uint64_t s : { 8171, 8172 }) {
+        g.push_back(std::async(std::launch::async, [port, s] { return complete(port, prompt_ids(s, 600 + 40 * (s - 8171)), 40); }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    g.push_back(std::async(std::launch::async, [port] { return complete(port, prompt_ids(8181, 1800), 30); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    g.push_back(std::async(std::launch::async, [port] { return complete(port, prompt_ids(8182, 640), 40); }));
+    for (auto& x : f) x.get();
+    for (size_t k = 0; k < g.size(); ++k) out[8 + k] = g[k].get();
+    return out;
+}
+
+TEST(p81_merge_beside_todays_lane_levers_serves_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "1040", "--max-model-len", "2048" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", ext));
+        ref = p81_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    struct Arm { const char* name; const char* cut; int merge; bool post; const char* wst; bool kvc = true; };
+    long long merges_all = 0, moved_all = 0;
+    for (const Arm a : { Arm{ "m1 wst 258", "1,3", 1, false, "258" }, Arm{ "m1 wsl 770", "1,3", 1, false, "770" },
+                         Arm{ "m1 POST, wst 258", "0,2", 1, true, "258" }, Arm{ "control (no merge), wst 258", "1,3", 0, false, "258" }, Arm{ "m1 wst 258, no KV check", "1,3", 1, false, "258", false },
+                         Arm{ "control, no KV check", "1,3", 0, false, "258", false } }) {
+        std::vector<std::string> env = kSplitEnv;
+        for (const char* v : { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_LONG_BG=2", "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_SNAP_HEAD=1",
+                               "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_TEST_WAIT_MS=15",
+                               "RADIANCE_PP_READY_FIRST=1" })
+            env.push_back(v);
+        if (a.kvc) {
+            env.push_back("RADIANCE_LLAMA_PP_KVCOPY=1");
+            env.push_back("RADIANCE_PP_KV_CHECK=4");   /* every 4 trunk steps: a check due drains the lanes behind a BG step's tail, so at 1 no decode step (merged or not) runs while a BG step is in flight */
+        }
+        env.push_back(std::string("RADIANCE_PP_WAIT_STEAL=") + a.wst);
+        if (!a.post && a.merge) env.push_back("RADIANCE_PP_MERGE=" + std::to_string(a.merge));
+        std::vector<std::string> ex = ext;
+        ex.push_back("--pp-lanes");
+        ex.push_back("4");
+        Serving pp;
+        REQUIRE(pp.start(a.cut, ex, env));
+        if (a.post) {
+            Call c;
+            std::string out;
+            const int st = c.send(pp.port, "/admin/fn4", json{ { "pp_merge", a.merge } }.dump()) ? c.read(&out) : -1;
+            CHECK_EQ(st, 200);
+            if (st != 200) fprintf(stderr, "    POST pp_merge: %d %s\n", st, out.c_str());
+        }
+        const std::vector<std::vector<int32_t>> got = p81_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        CHECK_EQ(pp.lead.finish(60), 0);
+        CHECK_EQ(pp.fol.finish(30), 0);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long merges = -1, drains = -1, splits = -1, steps_m = -1, tok_m = -1, rows_m = -1, steps_s = -1, moved_in = -1, moved_out = -1;
+        double drain_ms = 0, merged_s = 0, wall_s = 0;
+        int pm = -1;
+        if (const size_t at = llog.rfind("two-node pipeline: merge over the run (fn4 pp_merge="); at != std::string::npos) {
+            (void)std::sscanf(llog.c_str() + at, "two-node pipeline: merge over the run (fn4 pp_merge=%d, tp8 MERGE): %lld merges (%lld "
+                                                 "drains, %lf ms), %lld splits, merged %lf s of %lf s; decode lane steps merged %lld (%lld "
+                                                 "tokens, %lld rows) / split %lld", &pm, &merges, &drains, &drain_ms, &splits, &merged_s,
+                              &wall_s, &steps_m, &tok_m, &rows_m, &steps_s);
+            if (const size_t mi = llog.find("requests moved in ", at); mi != std::string::npos)
+                (void)std::sscanf(llog.c_str() + mi, "requests moved in %lld / out %lld", &moved_in, &moved_out);
+        }
+        long long wst = -1;
+        if (const size_t at = llog.find("lever WST (fn4 pp_wait_steal "); at != std::string::npos) {
+            int d = 0;
+            (void)std::sscanf(llog.c_str() + at, "lever WST (fn4 pp_wait_steal %d now, tp8 loop P65): %lld", &d, &wst);
+        }
+        long long lbg = -1;
+        if (const size_t at = llog.rfind("; lever LBG (fn4 pp_long_bg "); at != std::string::npos) {
+            int v = 0;
+            (void)std::sscanf(llog.c_str() + at, "; lever LBG (fn4 pp_long_bg %d now, tp8 loop P59b): %lld", &v, &lbg);
+        }
+        const bool kv_equal = flog.find("NOT the owner's bytes") == std::string::npos;
+        const int kv_n = (int)count_of(flog, "on both nodes (");
+        const int elines = (int)count_of(llog, "\nE ") + (int)count_of(flog, "\nE ");
+        fprintf(stderr, "    P81 %s, 4 lanes BG 2 W(%s): %d of %zu requests differ; KV copy %s (%d checks); E lines %d; pp_merge %d: %lld merges "
+                        "(%lld drains, %.1f ms), %lld splits, merged %.2f of %.2f s; lane steps merged %lld (%lld tokens, %lld rows) / split "
+                        "%lld; moved in %lld / out %lld; WST takes %lld; LBG pieces %lld\n", a.name, a.cut, differ, ref.size(),
+                kv_equal ? "byte-equal" : "DIFFERS", kv_n, elines, pm, merges, drains, drain_ms, splits, merged_s, wall_s, steps_m, tok_m,
+                rows_m, steps_s, moved_in, moved_out, wst, lbg);
+        if (differ || elines || !kv_equal)
+            fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 30).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK(kv_equal);
+        CHECK_EQ(elines, 0);
+        CHECK(wst >= 0);   /* WST's run-end line: the lever is on in every arm */
+        if (a.kvc && std::string(a.cut) == "1,3") CHECK(kv_n >= 4);   /* the copy was checked while lanes merged and split */
+        CHECK(llog.find("RADIANCE_PP_LONG_BG=2 (tp8 loop P59b, lever LBG") != std::string::npos);
+        if (a.merge) {
+            CHECK_EQ(pm, a.merge);
+            CHECK(merges > 0);
+            CHECK(splits > 0);
+            CHECK(steps_m > 0);
+            CHECK(moved_in > 0);
+            CHECK(moved_out > 0);
+            if (merges > 0) merges_all += merges;
+            if (moved_in > 0) moved_all += moved_in;
+        } else {
+            CHECK(merges <= 0);
+        }
+    }
+    fprintf(stderr, "    P81 over the three merge arms: %lld merges, %lld requests moved in\n", merges_all, moved_all);
+}
