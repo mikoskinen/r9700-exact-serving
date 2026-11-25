@@ -186,6 +186,8 @@ struct RadCtx {
     bool                  stage_on = false;
     /* what rad_kv_stage_layer answers on a staged layer: 1 staged, 2 beside the ring (kvs_apart), 3 a riding pass (lever RIDE) */
     int                   stage_ret = 1;
+    /* lever KVSC: what rad_kv_stage_slots answers on a staged pass (null: not on the slot view) */
+    const int32_t*        stage_slots = nullptr;
     int                   stage_last = -1;
     std::vector<StageRec> stages;
     /* kv_stage_next: after which issue index the next layer's copy was handed over. */
@@ -552,6 +554,11 @@ extern "C" int rad_kv_stage_next(RadCtx* c, rad_kvgroup g, int layer) {
     if (!c || !c->stage_on) return 0;
     c->stages_next.push_back(StageRec{ c->issues.size(), layer });
     return 0;
+}
+/* Qwen build lane, lever KVSC: the slot view's translated flat slots, when a test sets them (null: the batch's own). */
+extern "C" const int32_t* rad_kv_stage_slots(RadCtx* c, rad_kvgroup g) {
+    (void)g;
+    return c && c->stage_on ? c->stage_slots : nullptr;
 }
 /* A block that refuses the batch records the reason for the tests. */
 extern "C" int rad_step_fail(RadCtx* c, const char* what) {

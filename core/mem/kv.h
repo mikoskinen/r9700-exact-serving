@@ -706,6 +706,12 @@ private:
 
     int  grab_block(int32_t g, int32_t* out);
     void drop_block(int32_t g, int32_t b);
+    /* Qwen build lane, lever KVSC: this manager hands out the ids every rank uses (rank 0's), so its frees reach the slot
+     * cache (kvstream/slotc.h). */
+    bool slot_hook_ = false;
+public:
+    void set_slot_hook(bool on) { slot_hook_ = on; }
+private:
     /* Increments a held block's refcount and keeps the cache-only count in step. */
     void add_ref(size_t g, int32_t b);
     int  grab_state(int32_t g, int32_t* out);

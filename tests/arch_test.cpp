@@ -2455,6 +2455,79 @@ TEST(a_staged_prefill_copies_each_layer_before_its_attention) {
     }
 }
 
+/* Qwen build lane, lever KVSC (core/kvstream/slotc.h): on the slot view the core hands the pass a block table of slots and
+ * rad_kv_stage_slots the pass's flat slots translated the same way. The identity store (kv_store after the streamed store)
+ * must take those translated slots -- it writes the pass's own tokens where its attention reads them -- while the streamed
+ * store keeps the batch's real slots (it addresses the host mirror and the ring by block id). Off the slot view
+ * (rad_kv_stage_slots null) both take the batch's slots: today's issue list operand for operand. Both reaches (sparse and
+ * dense), and a pass with the slot view must issue exactly the ops and launch shapes of the same pass without it. */
+TEST(a_slot_view_pass_stores_its_own_tokens_at_the_translated_slots_and_nothing_else_moves) {
+    for (int dense = 0; dense < 2; ++dense) {
+        RadModelMeta meta = qwen4exp_meta();
+        RadBuildCtx c = build_ctx(0, 1);
+        c.max_tok = 64; c.max_seqs = 4; c.max_spec = 3; c.max_ctx = 200000;
+        RadBuilder b;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+        int64_t blocks = 0, bbytes = 0, pitch = 0;
+        resolve_geom(b, &blocks, &bbytes, &pitch);
+        REQUIRE(blocks > 0);
+        auto run = [&](const int32_t* tslots, std::vector<RecIssue>* out, const int32_t** batch_slot) {
+            auto k = kit(b, {}, { 32 }, dense ? 100 : 5000);
+            StreamRig rig;
+            attach_stream(b, *k, rig, blocks, bbytes);
+            RadCtx ctx;
+            ctx.b = &b;
+            ctx.batch = &k->b;
+            ctx.stage_on = true;
+            ctx.stage_ret = 2;          /* staged beside the ring, as the slot view answers */
+            ctx.stage_slots = tslots;
+            qwen4exp_fp8::step(&ctx, &k->b);
+            *out = ctx.issues;
+            *batch_slot = nullptr;
+            for (size_t gi = 0; gi < b.kv_groups.size(); ++gi)
+                if (b.kv_groups[gi].name.find("kv_attn") != std::string::npos) *batch_slot = k->kv[gi].slot_mapping;
+            CHECK(ctx.step_fail.empty());
+        };
+        static int32_t translated[64];
+        std::vector<RecIssue> on, off;
+        const int32_t *bs_on = nullptr, *bs_off = nullptr;
+        run(translated, &on, &bs_on);
+        run(nullptr, &off, &bs_off);
+        REQUIRE(bs_on != nullptr);
+        REQUIRE_EQ(on.size(), off.size());
+        int identity = 0, streamed = 0;
+        for (size_t i = 0; i < on.size(); ++i) {
+            CHECK_EQ(on[i].op, off[i].op);
+            CHECK_EQ(on[i].n, off[i].n);
+            REQUIRE_EQ(on[i].opd.size(), off[i].opd.size());
+            const RecOp* o = b.op_of(on[i].op);
+            if (!o) continue;
+            if (o->op == "kv_store") {
+                ++identity;
+                CHECK_EQ(on[i].opd[2].kind, (int)RAD_OPK_RAW);
+                CHECK(on[i].opd[2].raw == (void*)translated);     /* on the slot view: the translated slots */
+                CHECK(off[i].opd[2].raw == (void*)bs_off);        /* off it: the batch's own, as today */
+            } else if (o->op == "kv_store_streamed" || o->op == "qk_norm_rope_gate_kv_store_streamed") {
+                ++streamed;
+                const int so = o->op == "kv_store_streamed" ? 2 : 10;
+                CHECK(on[i].opd[(size_t)so].raw == (void*)bs_on);  /* the mirror and the ring by block id */
+            }
+            /* every other operand of every op is the same (the table operand is the batch's either way: the core swaps
+             * the pointer in the batch itself) */
+            if (o->op != "kv_store")
+                for (size_t j = 0; j < on[i].opd.size(); ++j) {
+                    CHECK_EQ(on[i].opd[j].kind, off[i].opd[j].kind);
+                    CHECK_EQ(on[i].opd[j].handle, off[i].opd[j].handle);
+                    CHECK_EQ(on[i].opd[j].offset, off[i].opd[j].offset);
+                    CHECK_EQ(on[i].opd[j].rows, off[i].opd[j].rows);
+                    CHECK_EQ(on[i].opd[j].cols, off[i].opd[j].cols);
+                }
+        }
+        CHECK(identity > 0);
+        CHECK_EQ(identity, streamed);
+    }
+}
+
 /* Below `qsa_exact_to` a prefill takes the dense attention, which reads the block table and never
  * `sel`. The selection is still produced, but a resolve there would be read by nothing: work on the
  * step path whose only other effect is on the residency map's epoch, in a configuration the design

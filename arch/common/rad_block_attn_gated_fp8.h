@@ -758,7 +758,10 @@ inline int AttnGatedFP8::declare_out(RadBuilder* b, bool add_out) {
 }
 
 inline void AttnGatedFP8::store_stage_identity(RadCtx* c, const int32_t* slot, int64_t T) const {
-    RAD_ISSUE_N(c, op_kv_store, T, brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T),
+    /* Qwen build lane, lever KVSC: on the slot view the pass's own tokens go where its attention reads them -- the slots the
+     * core translated for this pass (rad_kv_stage_slots); null on every other pass: the batch's own slots, as before */
+    const int32_t* ss = rad_kv_stage_slots(c, kv);
+    RAD_ISSUE_N(c, op_kv_store, T, brows(w.k, T), brows(w.v, T), praw(ss ? ss : slot, RAD_I32, T),
                 kv_cache(kv, layer));
 }
 

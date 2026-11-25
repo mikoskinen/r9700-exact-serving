@@ -33,6 +33,16 @@ KVView kv_pass_view(int phase, int64_t n_tok, int64_t n_seq, int n_spec);
 /* Make `view` active; the stage falls back to the ring when the group has none. */
 void kv_binding_enter(KVPoolBinding& b, KVView view);
 
+/* Qwen build lane, lever KVSC (kvstream/slotc.h): lay the stage's allocation out as a slot cache -- `layers` bound layers of
+ * slot_n whole blocks at the stage's base, then this rank's translated block table ([max_rows, max_blocks] int32) and flat
+ * slots ([max_tok] int32), 256-byte aligned; the per-layer events stay null for the engine to make. slot_n = what is left of the stage's bytes
+ * after the arrays, in whole blocks of every layer. RAD_E_STATE when the group has no stage beside the ring. Nothing else
+ * changes: a pass takes the view only through kvstream_enter. */
+int kv_bind_slots(KVPoolBinding* b, int layers, int64_t block_bytes, int64_t max_rows, int64_t max_blocks,
+                  int64_t max_tok);
+/* The slot view active (kvstream_enter, for a pass whose batch names slot_table). */
+void kv_binding_enter_slots(KVPoolBinding& b);
+
 /* One rank's step view of a group's ring and mirror, copied into `out`; null when the group does
  * not stream. With `per_rank`, `src` is that rank's own manager's view: its maps live in that
  * rank's KV pool and its mirror is that rank's pinned allocation. Without (tests), `src` is rank

@@ -1,5 +1,6 @@
 /* kv.cpp -- see kv.h. */
 #include "mem/kv.h"
+#include "kvstream/slotc.h"
 
 #include "kvstream/carve.h"
 #include "kvstream/plan.h"
@@ -755,6 +756,9 @@ void KVManager::drop_block(int32_t g, int32_t b) {
     std::push_heap(fl.begin(), fl.end(), std::greater<int32_t>());
     ++free_usable_[(size_t)g];
     note_held(g, b, -1);
+    /* Qwen build lane, lever KVSC: the id authority's free drops the block's slot (a reused id holds other bytes) */
+    if (slot_hook_)
+        if (KVSlotCache* sc = kvslot()) sc->freed(g, b);
 }
 
 void KVManager::add_ref(size_t g, int32_t b) {

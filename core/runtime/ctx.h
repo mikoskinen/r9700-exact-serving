@@ -206,6 +206,19 @@ struct KVPoolBinding {
     std::vector<KVStageRun> stage_runs_full, stage_runs_ride;
     bool        has_ride_runs = false;
     bool        ride = false;
+    /* Qwen build lane, lever KVSC (RADIANCE_FN4_KVS_SLOT, core/kvstream/slotc.h): the stage's allocation as a slot cache --
+     * `slots` = every bound layer for `slot_n` whole blocks (layer i at stage base + i * slot_n * block bytes), and this
+     * rank's translated arrays past them. A pass whose batch names `slot_table` as the group's block table takes this view
+     * (kvstream_enter sets `slot_on`); its stores wait for the rank's promotion copies of the step (`slot_ev`, one a bound
+     * layer) instead of staging. Unset: has_slots false and nothing below is read. */
+    KVViewState slots;
+    bool        has_slots = false;
+    bool        slot_on = false;
+    int64_t     slot_n = 0;
+    int32_t*    slot_table = nullptr;    /* device: [rows, pitch] the build's block table with slots for ids */
+    int32_t*    slot_flat = nullptr;     /* device: [max_tok] the build's flat slots, translated (the identity store's) */
+    std::vector<RadEvent> slot_ev;       /* per bound layer: the last promotion list of that layer on this rank */
+    std::vector<uint8_t>  slot_ev_live;  /* per bound layer: a list was handed over since bring-up */
 };
 
 /* The KV stage's driver (kvstream/stage.cpp), declared here for Ctx::tape_kv_stage. */

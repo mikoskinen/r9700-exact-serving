@@ -46,6 +46,23 @@ inline bool kvstream_ride() {
     return on && kvstream_stage_apart();
 }
 
+/* Qwen build lane, lever KVSC (25.11.2026; RADIANCE_FN4_KVS_SLOT at start, a start-time knob since it re-purposes the stage's
+ * allocation; unset / 0 = today in every pass): the one-layer stage beside the ring (kvs_apart) becomes a SLOT CACHE -- the
+ * group's every layer for S whole blocks, filled from the mirror by block and kept across a prompt's pieces, so a staged
+ * prefill pass copies only the blocks it does not already hold (core/kvstream/slotc.h). 1 = the copies of a step ride the
+ * compute stream (start behind every pass before them); 2 = also promoted AHEAD (they start at once when every block they read
+ * and every slot they overwrite is behind a completed step, else as 1). Needs kvs_apart; refused by name otherwise. */
+inline std::atomic<int>& kvstream_slot_test() {   /* tests: 0 / 1 / 2 in place of the environment, -1 = the environment */
+    static std::atomic<int> v{-1};
+    return v;
+}
+inline int kvstream_slot_mode() {
+    if (const int t = kvstream_slot_test().load(std::memory_order_relaxed); t >= 0) return t;
+    static const int m = [] { const char* e = std::getenv("RADIANCE_FN4_KVS_SLOT");
+                              const int v = e && *e ? std::atoi(e) : 0; return v == 1 || v == 2 ? v : 0; }();
+    return m;
+}
+
 /* Bytes of the ring view: `slots` blocks, every layer. Inline so that a caller that only lays out a
  * view (kvstream/bind.cpp, linked by tests with weak device fakes) need not link KVManager. */
 inline int64_t kv_ring_bytes(const KVGroupPlan& p, int64_t slots) {

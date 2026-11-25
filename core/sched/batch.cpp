@@ -5,6 +5,7 @@
 #include "derive.h"
 #include "device/device.h"
 #include "kvstream/bind.h"
+#include "kvstream/slotc.h"
 
 #include <algorithm>
 #include <cassert>
@@ -1351,6 +1352,41 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         B.checkpoint_slot = n_ck ? on_rank(base, b0, s.d_ckslot) : nullptr;
         B.n_ahead = n_ahead;
     }
+    /* Qwen build lane, lever KVSC (kvstream/slotc.h): every build tells the slot cache what its pass may write; a staged
+     * build it takes on the slot view gets its block table in slots (each rank's own copy, uploaded behind the slab on the
+     * rank's stream, with the step's promotion copies), the slab's real table left for the advance kernels. */
+    if (KVSlotCache* sc = kvslot(); sc && sc->on() && sc->group() >= 0 && (size_t)sc->group() < s.groups.size()) {
+        const size_t gi = (size_t)sc->group();
+        KVSlotBuild sb;
+        sb.step = step;
+        sb.phase = plan.phase;
+        sb.n_tok = n_tok;
+        sb.n_seq = n_seq;
+        sb.n_spec = plan.n_spec;
+        sb.draft_pass = plan.draft_pass;
+        sb.n_seq_decode = plan.n_seq_decode;
+        sb.pitch = o.kv[0][gi].block_table_pitch;
+        sb.slot_h = s.groups[gi].h_slot;
+        sb.seqs.reserve(plan.e.size());
+        for (const StepEntry& e : plan.e) {
+            KVSlotSeq q;
+            q.seq = e.seq;
+            q.ctx = e.ctx_len;
+            q.n = e.n_tokens;
+            q.dev = e.dev;
+            q.more_prompt = e.is_prefill && !e.produces_token;
+            q.table = &kv.block_table(e.seq, (int32_t)gi);
+            sb.seqs.push_back(q);
+        }
+        const int sv = sc->on_build(sb);
+        if (sv < 0) {
+            RAD_ERR("step batch: the KV slot cache (lever KVSC) could not take step %d's build: %s", step, rad_strerror(sv));
+            return nullptr;
+        }
+        if (sv == 1)
+            for (size_t r = 0; r < ranks_.size(); ++r) o.kv[r][gi].block_table = sc->table_dev((int)r);
+    }
+
     /* Record the flight behind everything reading this span: the upload and the derivation
      * copies. */
     const int ev = ev_free_.back();

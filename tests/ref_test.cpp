@@ -27,6 +27,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <random>
 #include <deque>
 #include <string>
 #include <thread>
@@ -10043,6 +10045,119 @@ TEST(qsa_select_orders_above_then_ties_and_appends_the_partial_page) {
     CHECK_EQ(r.sel[2], -1LL); CHECK_EQ(r.sel[4], -1LL);
     CHECK_EQ(r.nsel[0], 2LL);
     CHECK_EQ(r.su[0], 1LL * 4 + 3 + 1);
+}
+
+/* Qwen build lane, lever KVSC (core/kvstream/slotc.h): a slot-view pass reads the same KV bytes at other addresses -- the
+ * pool holds block b at slot sigma(b) and every table names sigma(b) for b. The staged pass's ops that touch the pool through
+ * a table -- qsa_select (the page-id table the sparse attention reads), attn_paged per selected row (sparse) and over the
+ * block table (dense prefill), and the identity kv_store at translated flat slots -- must give bitwise the same results as
+ * at identity: selection by block INDEX (the page id is looked up, and only its sign is tested), attention by address. */
+TEST(a_translated_table_over_a_scrambled_pool_gives_today_s_bytes) {
+    std::mt19937 g(77);
+    const int64_t NB = 40, BS = 4, HD = 8, GQA = 2, NBL = 16, TOPK = 5, Q = 8;   /* 16 complete blocks of history */
+    /* identity: a table of 17 distinct ids (16 complete + the partial), a pool of NB blocks */
+    std::vector<int64_t> ids(NB);
+    for (int64_t i = 0; i < NB; ++i) ids[(size_t)i] = i;
+    std::shuffle(ids.begin(), ids.end(), g);
+    std::vector<int64_t> bt(ids.begin(), ids.begin() + NBL + 1);
+    std::vector<int64_t> sigma(NB);
+    for (int64_t i = 0; i < NB; ++i) sigma[(size_t)i] = i;
+    std::shuffle(sigma.begin(), sigma.end(), g);
+    std::vector<int64_t> bt2;
+    for (int64_t b : bt) bt2.push_back(sigma[(size_t)b]);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const int64_t W = 2 * HD;                      /* K | V a slot */
+    std::vector<float> pool((size_t)(NB * BS * W)), pool2((size_t)(NB * BS * W));
+    for (float& x : pool) x = nd(g);
+    for (int64_t b = 0; b < NB; ++b)
+        std::copy(pool.begin() + b * BS * W, pool.begin() + (b + 1) * BS * W, pool2.begin() + sigma[(size_t)b] * BS * W);
+    /* the identity store of Q tokens at positions 64..71 (blocks 16, 17 of the table: 17 more ids) */
+    std::vector<int64_t> bt_full = bt, bt2_full = bt2;
+    const int64_t extra = ids[(size_t)(NBL + 1)];
+    bt_full.push_back(extra); bt2_full.push_back(sigma[(size_t)extra]);
+    T k(RAD_F32, {Q, 1, HD}), v(RAD_F32, {Q, 1, HD});
+    std::vector<float> kk((size_t)(Q * HD)), vv((size_t)(Q * HD));
+    for (float& x : kk) x = nd(g);
+    for (float& x : vv) x = nd(g);
+    k.f(kk); v.f(vv);
+    std::vector<int64_t> sm, sm2;
+    for (int64_t t = 0; t < Q; ++t) {
+        const int64_t p = 64 + t;
+        sm.push_back(bt_full[(size_t)(p / BS)] * BS + p % BS);
+        sm2.push_back(bt2_full[(size_t)(p / BS)] * BS + p % BS);
+    }
+    T kv(RAD_F32, {NB, 1, BS, W}), kv2(RAD_F32, {NB, 1, BS, W});
+    kv.f(pool); kv2.f(pool2);
+    T s1(RAD_I32, {Q}); s1.n(sm);
+    T s2(RAD_I32, {Q}); s2.n(sm2);
+    A st1; st1.t(k).t(v).t(s1).t(kv).i("M", Q).i("head_dim", HD).i("n_head_kv", 1).i("block_size", BS).s("kv_dtype", "f32");
+    A st2; st2.t(k).t(v).t(s2).t(kv2).i("M", Q).i("head_dim", HD).i("n_head_kv", 1).i("block_size", BS).s("kv_dtype", "f32");
+    CHECK_OK(run("kv_store", st1));
+    CHECK_OK(run("kv_store", st2));
+    for (int64_t b = 0; b < NB; ++b)
+        for (int64_t j = 0; j < BS * W; ++j)
+            CHECK_EQ(kv.at(b * BS * W + j), kv2.at(sigma[(size_t)b] * BS * W + j));
+    /* qsa_select over the two tables: the translated selection, in the same order */
+    std::vector<float> score((size_t)(Q * NBL));
+    for (float& x : score) x = std::round(nd(g) * 4.f) / 4.f;   /* ties on purpose */
+    std::vector<int64_t> pos;
+    for (int64_t t = 0; t < Q; ++t) pos.push_back(64 + t);
+    std::vector<int64_t> bt_sel(bt_full.begin(), bt_full.end()), bt2_sel(bt2_full.begin(), bt2_full.end());
+    const Sel a = qsa_select_run(score, NBL, bt_sel, NBL, pos, TOPK, BS);
+    const Sel b = qsa_select_run(score, NBL, bt2_sel, NBL, pos, TOPK, BS);
+    REQUIRE_EQ(a.sel.size(), (size_t)(Q * (TOPK + 1)));
+    REQUIRE_EQ(b.sel.size(), a.sel.size());
+    for (size_t i = 0; i < a.sel.size(); ++i)
+        CHECK_EQ(b.sel[i], a.sel[i] < 0 ? -1LL : (long long)sigma[(size_t)a.sel[i]]);
+    CHECK(a.nsel == b.nsel);
+    CHECK(a.su == b.su);
+    /* the sparse attention, one row a query over its selection, and the dense prefill over the block table */
+    std::vector<float> qq((size_t)(Q * GQA * HD));
+    for (float& x : qq) x = nd(g);
+    T q(RAD_F32, {Q, GQA, HD}); q.f(qq);
+    for (int64_t m = 0; m < Q; ++m) {
+        T qm(RAD_F32, {1, GQA, HD});
+        qm.f(std::vector<float>(qq.begin() + m * GQA * HD, qq.begin() + (m + 1) * GQA * HD));
+        std::vector<int64_t> r1(a.sel.begin() + m * (TOPK + 1), a.sel.begin() + (m + 1) * (TOPK + 1));
+        std::vector<int64_t> r2(b.sel.begin() + m * (TOPK + 1), b.sel.begin() + (m + 1) * (TOPK + 1));
+        T t1(RAD_I32, {1, TOPK + 1}); t1.n(r1);
+        T t2(RAD_I32, {1, TOPK + 1}); t2.n(r2);
+        T u(RAD_I32, {1}); u.n({a.su[(size_t)m]});
+        T o1(RAD_F32, {1, GQA, HD}), o2(RAD_F32, {1, GQA, HD});
+        A x1; x1.t(qm).t(kv).t(t1).t(u).tnull().tnull().tnull().t(o1)
+              .i("q_len", 1).i("head_dim", HD).i("gqa", GQA).i("block_size", BS)
+              .i("causal", 1).i("window", 0).s("q_dtype", "f32").s("kv_dtype", "f32");
+        A x2; x2.t(qm).t(kv2).t(t2).t(u).tnull().tnull().tnull().t(o2)
+              .i("q_len", 1).i("head_dim", HD).i("gqa", GQA).i("block_size", BS)
+              .i("causal", 1).i("window", 0).s("q_dtype", "f32").s("kv_dtype", "f32");
+        CHECK_OK(run("attn_paged", x1));
+        CHECK_OK(run("attn_paged", x2));
+        for (int64_t j = 0; j < GQA * HD; ++j) { const float x = o1.at(j), y = o2.at(j); CHECK(std::memcmp(&x, &y, sizeof x) == 0); }
+    }
+    T tb1(RAD_I32, {1, (int64_t)bt_full.size()}); tb1.n(bt_full);
+    T tb2(RAD_I32, {1, (int64_t)bt2_full.size()}); tb2.n(bt2_full);
+    T u(RAD_I32, {1}); u.n({64 + Q});
+    T d1(RAD_F32, {Q, GQA, HD}), d2(RAD_F32, {Q, GQA, HD});
+    A y1; y1.t(q).t(kv).t(tb1).t(u).tnull().tnull().tnull().t(d1)
+          .i("q_len", Q).i("head_dim", HD).i("gqa", GQA).i("block_size", BS)
+          .i("causal", 1).i("window", 0).s("q_dtype", "f32").s("kv_dtype", "f32");
+    A y2; y2.t(q).t(kv2).t(tb2).t(u).tnull().tnull().tnull().t(d2)
+          .i("q_len", Q).i("head_dim", HD).i("gqa", GQA).i("block_size", BS)
+          .i("causal", 1).i("window", 0).s("q_dtype", "f32").s("kv_dtype", "f32");
+    CHECK_OK(run("attn_paged", y1));
+    CHECK_OK(run("attn_paged", y2));
+    int64_t same = 0;
+    for (int64_t j = 0; j < Q * GQA * HD; ++j) { const float x = d1.at(j), y = d2.at(j); same += std::memcmp(&x, &y, sizeof x) == 0; }
+    CHECK_EQ(same, Q * GQA * HD);
+    /* the control: the identity table over the scrambled pool reads other bytes */
+    T d3(RAD_F32, {Q, GQA, HD});
+    A y3; y3.t(q).t(kv2).t(tb1).t(u).tnull().tnull().tnull().t(d3)
+          .i("q_len", Q).i("head_dim", HD).i("gqa", GQA).i("block_size", BS)
+          .i("causal", 1).i("window", 0).s("q_dtype", "f32").s("kv_dtype", "f32");
+    CHECK_OK(run("attn_paged", y3));
+    int64_t diff = 0;
+    for (int64_t j = 0; j < Q * GQA * HD; ++j) { const float x = d1.at(j), y = d3.at(j); diff += std::memcmp(&x, &y, sizeof x) != 0; }
+    CHECK(diff > 0);
 }
 
 /* ================================================================== kv_resolve

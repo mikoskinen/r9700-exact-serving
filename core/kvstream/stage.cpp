@@ -64,6 +64,17 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
         if (!b->kv[i].stream) continue;
         KVPoolBinding* kb = c->kv_binding(b->kv[i].group);
         if (!kb || !kb->has_stage) continue;
+        /* Qwen build lane, lever KVSC (kvstream/slotc.h): a pass whose batch names this rank's slot table takes the slot
+         * view -- the cache holds its blocks, the build promoted the missing ones; nothing is staged and no map moves. A
+         * stage list an earlier pass left in flight lands first (it writes the same allocation). */
+        if (kb->has_slots && kb->slot_table && b->kv[i].block_table == kb->slot_table) {
+            stage_pipe_drain(c);
+            kb->slot_on = true;
+            kb->ride = false;
+            kv_binding_enter_slots(*kb);
+            continue;
+        }
+        kb->slot_on = false;
         const bool was_stage = kb->depth == 1;
         kv_binding_enter(*kb, kv_pass_view(b->phase, b->n_tok, b->n_seq, b->n_spec));
         /* lever RIDE: the trunk MIXED pass of a riding step stages the prefill sequences' ranges and its decode rows attend
@@ -368,6 +379,10 @@ int stage_issue_host(Ctx* c, int group, int layer, bool after) {
 static int kvstage_wait(Ctx* c, int group, const RadKVGroupBatch* kvb, int layer) {
     if (!c || !kvb || !kvb->stream) return 0;
     const KVPoolBinding* b = c->kv_binding(group);
+    if (b && b->slot_on) {   /* lever KVSC: the layer's promotion list, not a stage copy */
+        if (layer == g_last_layer) return 1;
+        return stage_issue_host(c, group, layer, false);
+    }
     if (!b || !b->has_stage || b->depth != 1) return 0;
     if (layer == g_last_layer) return 1;
     return stage_issue_host(c, group, layer, false);
@@ -379,7 +394,7 @@ static int kvstage_wait(Ctx* c, int group, const RadKVGroupBatch* kvb, int layer
 static int kvstage_next(Ctx* c, int group, int layer) {
     if (!c) return 0;
     const KVPoolBinding* b = c->kv_binding(group);
-    if (!b || !b->has_stage || b->depth != 1) return 0;
+    if (!b || b->slot_on || !b->has_stage || b->depth != 1) return 0;   /* lever KVSC: no next copy to start */
     return stage_issue_host(c, group, layer, true);
 }
 
@@ -392,6 +407,22 @@ int kvstage_run(Ctx* c, int group, int layer, bool after) {
             if ((int)b->kv[i].group == group) { kvb = &b->kv[i]; break; }
     if (!kvb || !kvb->stream) return 0;
     const KVPoolBinding* kb = c->kv_binding(group);
+    /* lever KVSC: before the layer's store, the stream waits for this rank's last promotion list of the layer (the build
+     * issued it behind every pass before this one, or ahead of them when nothing in flight touches what it moves); a list
+     * already landed costs one barrier that passes. Nothing to do after the attention. Re-run at every play (tape_kv_stage). */
+    if (kb && kb->slot_on) {
+        if (after) return 0;
+        const int64_t li = c->kv_layer_index(group, layer);
+        if (li >= 0 && (size_t)li < kb->slot_ev.size() && kb->slot_ev_live[(size_t)li] && kb->slot_ev[(size_t)li]) {
+            if (rad_event_wait(c->stream(), kb->slot_ev[(size_t)li]) < 0) {
+                rad_step_fail(c, "kv streaming: the compute stream could not wait for the slot cache's promotion copy of a "
+                                 "layer (lever KVSC); the layer's attention would read slots the copy has not filled");
+                return 1;
+            }
+        }
+        count_stage(c, layer, 0);
+        return 1;
+    }
     if (!kb || !kb->has_stage || kb->depth != 1) return 0;
 
     if (!after) {
@@ -495,6 +526,15 @@ extern "C" int rad_kv_stage_layer(RadCtx* c, rad_kvgroup group, const RadKVGroup
         if (b && b->stage_apart) return b->ride ? 3 : 2;
     }
     return r;
+}
+
+/* Qwen build lane, lever KVSC: the translated flat slots of the pass's build (this rank's copy), for the identity store of a
+ * pass on the slot view; null on every other pass (the identity store then takes the batch's own slots, as today). */
+extern "C" const int32_t* rad_kv_stage_slots(RadCtx* c, rad_kvgroup group) {
+    using namespace rad;
+    if (!c) return nullptr;
+    const KVPoolBinding* b = static_cast<Ctx*>(c)->kv_binding(group);
+    return b && b->slot_on ? b->slot_flat : nullptr;
 }
 
 extern "C" int rad_kv_stage_next(RadCtx* c, rad_kvgroup group, int layer) {

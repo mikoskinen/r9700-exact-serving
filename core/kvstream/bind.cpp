@@ -51,6 +51,42 @@ void kv_binding_enter(KVPoolBinding& b, KVView view) {
     b.shape[0]     = v.shape0;
 }
 
+int kv_bind_slots(KVPoolBinding* b, int layers, int64_t block_bytes, int64_t max_rows, int64_t max_blocks,
+                  int64_t max_tok) {
+    if (!b || !b->has_stage || !b->stage_apart || !b->pool_base || layers <= 0 || block_bytes <= 0 ||
+        max_rows <= 0 || max_blocks <= 0 || max_tok <= 0)
+        return RAD_E_STATE;
+    auto up = [](int64_t x) { return (x + 255) & ~(int64_t)255; };
+    const int64_t arrays = up(max_rows * max_blocks * (int64_t)sizeof(int32_t)) + up(max_tok * (int64_t)sizeof(int32_t));
+    const int64_t room = b->stage.bytes - arrays;
+    const int64_t n = room > 0 ? room / ((int64_t)layers * block_bytes) : 0;
+    if (n <= 0) return RAD_E_NOMEM;
+    b->slot_n = n;
+    b->slots.layer_stride = n * block_bytes;
+    b->slots.bytes        = (int64_t)layers * n * block_bytes;
+    b->slots.depth        = 0;
+    b->slots.shape0       = n;
+    b->slots.base_off     = b->stage.base_off;
+    char* const at = static_cast<char*>(b->pool_base) + b->stage.base_off + up(b->slots.bytes);
+    b->slot_table = reinterpret_cast<int32_t*>(at);
+    b->slot_flat  = reinterpret_cast<int32_t*>(at + up(max_rows * max_blocks * (int64_t)sizeof(int32_t)));
+    if (up(b->slots.bytes) + arrays > b->stage.bytes) return RAD_E_NOMEM;
+    /* the events are the engine's to make (kvslot_bringup): a layout caller links no device */
+    b->slot_ev.assign((size_t)layers, nullptr);
+    b->slot_ev_live.assign((size_t)layers, 0);
+    b->has_slots = true;
+    return RAD_OK;
+}
+
+void kv_binding_enter_slots(KVPoolBinding& b) {
+    if (!b.has_slots) return;
+    if (b.pool_base) b.base = static_cast<char*>(b.pool_base) + b.slots.base_off;
+    b.layer_stride = b.slots.layer_stride;
+    b.bytes        = b.slots.bytes;
+    b.depth        = b.slots.depth;
+    b.shape[0]     = b.slots.shape0;
+}
+
 namespace {
 template <typename T>
 T* on_rank(const void* base_r, const void* base_0, T* p0) {

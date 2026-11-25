@@ -35,6 +35,9 @@ using IqrGpuRelayout = int (*)(const void*, void*, int64_t, int64_t, uint32_t, u
 #include "runtime/arena.h"
 #include "runtime/fn4_switch.h"
 #include "runtime/kvbind.h"
+#include "kvstream/slotc.h"
+#include "kvstream/bind.h"
+#include "kvstream/plan.h"
 #include "runtime/xprefetch.h"
 #include "sample/gbnf.h"
 #include "sched/scheduler.h"
@@ -5141,6 +5144,60 @@ int Engine::start() {
     /* Runtime LoRA: the startup adapters, copied into their slots now that every rank's pools
      * have an address and before any step can read them. */
     RAD_TRY(lora_start());
+
+    /* Qwen build lane, lever KVSC (RADIANCE_FN4_KVS_SLOT, core/kvstream/slotc.h): the streamed group's stage beside the ring
+     * as a slot cache of whole blocks. Every rank's binding gets the view (the same S on every card), the engine one cache;
+     * rank 0's manager reports the frees (its ids are every rank's). Unset: nothing here runs. */
+    if (const int km = kvstream_slot_mode(); km > 0) {
+        static KVSlotCache s_cache;
+        const char* why = nullptr;
+        int32_t g = -1;
+        const KVGroupPlan* gp0 = nullptr;
+        for (const KVGroupPlan& p : ranks_[0]->kv.plans())
+            if (p.streamed()) { g = p.index; gp0 = &p; break; }
+        if (g < 0 || !gp0) why = "no KV group streams (--kv-resident)";
+        else if (!kvstream_stage_apart()) why = "the stage is not funded beside the ring (RADIANCE_FN4_KVS_APART=1)";
+        else if (pp_on()) why = "a two-node pipeline";
+        else if (LaneSet::bg1m2_env()) why = "a second lane's Ctx (RADIANCE_BG_LANE_1M=2)";
+        const int64_t bs = gp0 ? gp0->block_size : 0;
+        const int64_t max_ctx = cfg_.max_ctx > 0 ? cfg_.max_ctx : ranks_[0]->program.meta.n_ctx_train;
+        const int64_t max_blocks = bs > 0 ? (max_ctx + bs - 1) / bs + 1 : 0;
+        std::vector<KVSlotRankIO> io;
+        int layers = 0;
+        int64_t S = -1, bb = 0;
+        for (auto& r : ranks_) {
+            if (why) break;
+            RAD_TRY(rad_dev_set(r->device));
+            KVPoolBinding* kb = r->ctx.kv_binding(g);
+            const RadKVStream* m = r->kv.stream_view(g);
+            if (!kb || !m || m->block_bytes <= 0) { why = "a rank has no mirror for the group"; break; }
+            int nl = 0;
+            for (int32_t x : kb->layer_slot) nl += x >= 0 ? 1 : 0;
+            bb = m->block_bytes;
+            const int st = kv_bind_slots(kb, nl, bb, 4, max_blocks, cfg_.max_tok);
+            if (st < 0) { why = "the stage's allocation holds no slot cache (kv_bind_slots)"; break; }
+            for (RadEvent& e : kb->slot_ev)
+                if (rad_event_create_local(&e) < 0) return RAD_E_DEVICE;
+            if (S >= 0 && kb->slot_n != S) { why = "ranks disagree on the slot count"; break; }
+            S = kb->slot_n;
+            layers = nl;
+            io.push_back(KVSlotRankIO{ r->device, r->ctx.stream(), kb, m });
+        }
+        (void)rad_dev_set(ranks_[0]->device);
+        if (why) {
+            RAD_ERR("lever KVSC (RADIANCE_FN4_KVS_SLOT=%d) refused: %s", km, why);
+            return RAD_E_INVAL;
+        }
+        RAD_TRY(s_cache.configure(g, gp0->n_blocks, layers, bb, bs, S, 4, max_blocks, cfg_.max_tok, km, io));
+        ranks_[0]->kv.set_slot_hook(true);
+        kvslot_set(&s_cache);
+        RAD_INFO("lever KVSC (RADIANCE_FN4_KVS_SLOT=%d): group '%s' -- its stage beside the ring (%s a rank) holds %lld whole "
+                 "blocks of its %d layers (%lld tokens) as a slot cache kept across a prompt's pieces; a lone prefill step's passes "
+                 "read it in place, copying only blocks they do not hold%s; every other staged pass takes the one-layer stage "
+                 "and drops the cache", km, ranks_[0]->program.kv_groups[(size_t)g].name.c_str(),
+                 humanb(ranks_[0]->ctx.kv_binding(g)->stage.bytes).c_str(), (long long)S, layers, (long long)(S * bs),
+                 km == 2 ? " (promoted ahead of the pass when nothing in flight touches them)" : "");
+    }
 
     /* ---- the loan: the cache's idle blocks, lent to the expert slab in place -----------------
      *

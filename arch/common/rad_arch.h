@@ -1199,6 +1199,12 @@ inline KVStreamLayer kv_stream_layer(RadCtx* c, rad_kvgroup group, int layer,
  *                     once the last read of the aliased stage is behind it.
  *
  * Both of the first two are rad_kv_stage_layer, which stages a layer once per pass. */
+/* Qwen build lane, lever KVSC (core/kvstream/slotc.h; RADIANCE_FN4_KVS_SLOT): in a pass on a streamed group's SLOT view (the
+ * stage's allocation as a cache of whole blocks, the batch's block table naming slots), the pass's flat slots translated the
+ * same way, for the store that writes the pass's own tokens where its attention reads them (the identity store); null on
+ * every other pass, where that store takes RadKVGroupBatch::slot_mapping as before. Defined by the engine (core/kvstream/
+ * stage.cpp) beside rad_kv_stage_layer; declared here, not in abi/, so no kernel plugin rebuilds for it. */
+extern "C" const int32_t* rad_kv_stage_slots(RadCtx* c, rad_kvgroup group);
 inline bool kv_stage_layer(RadCtx* c, rad_kvgroup group, const RadKVGroupBatch* kvb, int layer) {
     return rad_kv_stage_layer(c, group, kvb, layer) != 0;
 }
