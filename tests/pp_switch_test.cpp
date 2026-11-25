@@ -295,7 +295,10 @@ TEST(qwen_switch_ranges_take_b3r_and_the_round_3_bi_forms) {
                        * POST at 0..1; lever QRD's bit 4; PFH / MXA's 15 */
                       R{ "kvs_flat", 4 }, R{ "kvs_fix", 2 }, R{ "qsa_split", 7 }, R{ "pf_hide", 15 },
                       /* Qwen loop round 74 lever DLT: D2 x 100 + N2, at most 9 x 100 + 64 (the form inside is sched_test's) */
-                      R{ "draft_dcap2", 964 } }) {
+                      R{ "draft_dcap2", 964 },
+                      /* Qwen loop round 88 (FINDINGS DEV DEFECT 00:58): lever MX2's sp_serial 3 / 4 were refused by POST at 0..2 since round 85
+                       * (the plugin took 0..4, the core did not: q6mx2's arms all read back 1); lever HPR's hc_plane 0..4 */
+                      R{ "sp_serial", 4 }, R{ "hc_plane", 4 } }) {
         const int i = fn4::switch_index(r.name);
         REQUIRE(i >= 0);
         fn4::requests(n0.data(), v0.data());
