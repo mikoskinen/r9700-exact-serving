@@ -18161,11 +18161,14 @@ TEST(p98_phl_siblings_wait_past_the_hold_bound_while_the_head_moves_and_serve_on
 /* tp8 loop P98b (PHL's total cap; DECODE NOTE 15:18 25.11.: lq333-stk arm tq held request 2886 84,248.5 ms past the D55b bound behind
  * a sibling that moved one chunk every < 3 s -- PHL's window restarts at every move, nothing capped the total). P98's bed (D55b's four
  * siblings at once over a 500-token head, the bound 1 ms, PHL on, its window 5,000 ms) with the sibling computing the head made slow:
- * each committed chunk but a prompt's last sleeps 150 ms (RADIANCE_SCHED_TEST_CHUNK_MS: the head's 8 chunks take >= 1.2 s and its
- * committed end moves every ~150 ms, so the window never ends a hold). Forms: (1) P98's uncapped form (RADIANCE_SCHED_PHL_ROWS_S=0):
+ * each committed chunk but a prompt's last sleeps 250 ms (RADIANCE_SCHED_TEST_CHUNK_MS: the head's 8 chunks take >= 2.0 s and its
+ * committed end moves every ~250 ms, so the window never ends a hold). Forms: (1) P98's uncapped form (RADIANCE_SCHED_PHL_ROWS_S=0):
  * the held siblings wait past the bound until the head is in the cache (a wait >= 400 ms on the lanes line) and hit it; (2) the default
  * cap (2,000 rows a second: max(1 ms, 500 rows / 2,000) = 250 ms from the arrival): every printed wait says the cap ended it and is
- * < 1,000 ms (a hold the cap ends at the bound's first walk prints none, as without PHL; >= 1 such line over the arms); (3) a cap above the head's time (100 rows a second: 5 s): as (1). Every request = one process's tokens for it alone,
+ * < 1,000 ms (a hold the cap ends at the bound's first walk prints none, as without PHL); (4) a cap of 1,000 ms (500 rows a second): the
+ * head takes >= 2.0 s and at 2 lanes the held sibling's lane walks every <= ~250 ms, so its wait is ended by the cap -- >= 1 line 'ended
+ * by the total cap at 1000.0 ms ... a 500-row head' there, every printed wait ended by it and < 1,750 ms in both arms (DECODE NOTE 17:13:
+ * the default form's line count was timing's, 1 failure in 7 runs; it is printed, not claimed); (3) a cap above the head's time (100 rows a second: 5 s): as (1). Every request = one process's tokens for it alone,
  * both nodes exit 0, no E line, the KV copy 0 differ (3 lanes on the wrap-around cut W(1,3); and 2 lanes W(0,2)). The A/B the cards run
  * is (2) against PHL off (sched_pub_inc 1); (1) is lq333-stk's arm tq. Host case = the defect's shape: a hold that a moving sibling
  * keeps alive for the head's whole compute, ended by the cap. The lanes line now prints for a held prompt whose rest is one home chunk. */
@@ -18188,10 +18191,12 @@ TEST(p98b_phl_total_cap_ends_a_wait_behind_a_slow_sibling_and_serves_one_process
         CHECK_EQ(one.lead.finish(60), 0);
     }
     const std::vector<std::string> base = { "RADIANCE_SCHED_PUB_PROMPT=2", "RADIANCE_SCHED_PUB_HOLD_MS=1", "RADIANCE_SCHED_PUB_INC=4",
-                                            "RADIANCE_SCHED_PHL_MS=5000", "RADIANCE_SCHED_TEST_CHUNK_MS=150" };
-    struct Form { const char* name; const char* rows; int kind; };   /* kind 1 uncapped, 2 the default cap, 3 a cap above the head */
+                                            "RADIANCE_SCHED_PHL_MS=5000", "RADIANCE_SCHED_TEST_CHUNK_MS=250" };
+    /* kind 1 uncapped, 2 the default cap, 3 a cap above the head, 4 a 1,000-ms cap the slow head always outlives */
+    struct Form { const char* name; const char* rows; int kind; };
     const std::vector<Form> forms = { { "P98's uncapped form (ROWS_S=0)", "RADIANCE_SCHED_PHL_ROWS_S=0", 1 },
                                       { "the default cap (2,000 rows/s)", "", 2 },
+                                      { "a 1,000-ms cap (500 rows/s)", "RADIANCE_SCHED_PHL_ROWS_S=500", 4 },
                                       { "a cap above the head (100 rows/s)", "RADIANCE_SCHED_PHL_ROWS_S=100", 3 } };
     struct Arm { const char* name; const char* cut; int lanes; bool kv; };
     size_t capped_lines = 0;
@@ -18222,25 +18227,39 @@ TEST(p98b_phl_total_cap_ends_a_wait_behind_a_slow_sibling_and_serves_one_process
                 wmax = std::max(wmax, std::atof(llog.c_str() + w + kW.size()));
             const size_t nwait = count_of(llog, kW);
             const size_t capped = count_of(llog, ", ended by the total cap at ");
-            const size_t cap_text = count_of(llog, ", ended by the total cap at 250.0 ms from its arrival (a 500-row head at 2000 rows a "
-                                                   "second; tp8 loop P98b)");
+            const size_t cap_text = count_of(llog, fm.kind == 4 ? ", ended by the total cap at 1000.0 ms from its arrival (a 500-row head at 500 "
+                                                                  "rows a second; tp8 loop P98b)"
+                                                                : ", ended by the total cap at 250.0 ms from its arrival (a 500-row head at 2000 "
+                                                                  "rows a second; tp8 loop P98b)");
             const bool start_line = llog.find(fm.kind == 1 ? "with no total cap (RADIANCE_SCHED_PHL_ROWS_S=0: P98's form)"
                                                            : (fm.kind == 2 ? "/ 2000 rows a second) from its arrival (tp8 loop P98b"
-                                                                           : "/ 100 rows a second) from its arrival (tp8 loop P98b")) !=
+                                                                           : fm.kind == 4 ? "/ 500 rows a second) from its arrival (tp8 loop P98b"
+                                                                                          : "/ 100 rows a second) from its arrival (tp8 loop P98b")) !=
                                     std::string::npos;
             fprintf(stderr, "    P98b %-22s %-34s: %d of 4 differ from one process alone; attention-cached prompt tokens %.0f; lanes lines "
-                            "with a PHL wait %zu (the longest %.1f ms), ended by the cap %zu (250 ms / 500 rows: %zu); start line %s; "
+                            "with a PHL wait %zu (the longest %.1f ms), ended by the cap %zu (its cap / 500 rows: %zu); start line %s; "
                             "KV-copy checks %lld, %lld differ; %zu E lines\n",
                     a.name, fm.name, differ, hit, nwait, wmax, capped, cap_text, start_line ? "yes" : "NO", checks, kdiff, elines);
             CHECK_EQ(differ, 0);
             CHECK_EQ(elines, (size_t)0);
             CHECK(start_line);
             if (a.kv) { CHECK(checks > 0); CHECK_EQ(kdiff, 0); }
-            if (fm.kind == 2) {   /* a hold the cap ends at the bound's first walk prints no line (as without PHL): >= 1 over the arms */
+            if (fm.kind == 2) {   /* a hold the cap ends at the bound's first walk prints no line (as without PHL) */
                 capped_lines += capped;
                 CHECK_EQ(capped, nwait);
                 CHECK_EQ(cap_text, capped);
                 CHECK(wmax < 1000.0);
+            } else if (fm.kind == 4) {   /* the head (>= 2.0 s) outlives the 1,000-ms cap: a printed wait is always ended by it; at 2 lanes
+                                          * the held sibling's lane walks every plan (1 line, ~1,200 ms, in 5 of 5 runs); at 3 lanes W(1,3) the
+                                          * lent pieces leave its lane no budget before the cap (0 lines in 5 of 5: no walk past the bound) */
+                CHECK_EQ(capped, nwait);
+                CHECK_EQ(cap_text, capped);
+                CHECK(wmax < 1750.0);
+                if (a.lanes == 2) {
+                    CHECK(nwait >= 1);
+                    CHECK(capped >= 1);
+                    CHECK(wmax >= 0);
+                }
             } else {
                 CHECK(nwait >= 1);
                 CHECK_EQ(capped, (size_t)0);
@@ -18258,8 +18277,7 @@ TEST(p98b_phl_total_cap_ends_a_wait_behind_a_slow_sibling_and_serves_one_process
             }
         }
     }
-    fprintf(stderr, "    P98b lanes lines ended by the default cap over the arms: %zu\n", capped_lines);
-    CHECK(capped_lines >= 1);
+    fprintf(stderr, "    P98b lanes lines ended by the default cap over the arms: %zu (printed, not claimed: timing's)\n", capped_lines);
 }
 
 /* KVRAM (24.11.2026, core/kvram/kvram.h): the stand-in's kv_attn host-backed (RADIANCE_LLAMA_TEST_KVRAM=1 + RADIANCE_KVRAM=1, both
