@@ -966,8 +966,16 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) { R4D_IKA_ENTRY
         }
         gg_for<8>([&](auto jc) {
             constexpr int J = decltype(jc)::value, C = J & 1;
+            /* lever H96 (DRAFTER round 221, AB 512 = LEAN, the five / six row-tile head forms): ONE A-fragment set -- step J's fragments read
+             * at step J instead of step J - 1's prefetch into the other set (NM x 4 VGPRs fewer); the same WMMA inputs and order */
+            constexpr int AFC = ((AB & 512) != 0 && !W::PIPE) ? 0 : C;
             if constexpr (!W::PIPE) {
-                if constexpr (J < 7) {
+                if constexpr ((AB & 512) != 0) {
+                    if constexpr (J > 0) {
+#pragma unroll
+                        for (int mt = 0; mt < NM; ++mt) af[0][mt] = *(const r4d_u32x4*)(const void*)(xa + mt * 16 * kWmXP + W::xoff(J, h));
+                    }
+                } else if constexpr (J < 7) {
 #pragma unroll
                     for (int mt = 0; mt < NM; ++mt) af[C ^ 1][mt] = *(const r4d_u32x4*)(const void*)(xa + mt * 16 * kWmXP + W::xoff(J + 1, h));
                 }
@@ -1006,10 +1014,10 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) { R4D_IKA_ENTRY
                     if constexpr (W::CINIT && W::PIPE) c0 = ci[mt];
                     else if constexpr (W::CINIT && (AB & 32) == 0) c0 = *(const gg_v8f*)(const void*)(xgl + (J * 16 / W::XG) * BM + mt * 16);   /* AB 32 (round 42): no C init */
 #pragma unroll
-                    for (int nt = 0; nt < NT; ++nt) P[mt][nt] = gg_wmma(af[C][mt], bf[C][nt], c0);
+                    for (int nt = 0; nt < NT; ++nt) P[mt][nt] = gg_wmma(af[AFC][mt], bf[C][nt], c0);
                 } else {
 #pragma unroll
-                    for (int nt = 0; nt < NT; ++nt) P[mt][nt] = gg_wmma(af[C][mt], bf[C][nt], P[mt][nt]);
+                    for (int nt = 0; nt < NT; ++nt) P[mt][nt] = gg_wmma(af[AFC][mt], bf[C][nt], P[mt][nt]);
                 }
             }
             if constexpr (W::CINIT && W::PIPE && J < 7 && (J + 1) % W::SPG == 0) {
@@ -1357,7 +1365,7 @@ int gg_launch_wk_t(RadStream s, int code, int kp, bool f32out, int pro, const Gg
  * NT = 2 column tiles a wave at NM 2 where the partials fit 64 KiB (they reuse the staging), else 1 (NM 3; bit 22: always 1). */
 template <int T>
 static int gg_launch_wk3_t(RadStream s, int kp, int nmt, int nt, bool f32out, int pro, bool dp2, const GgWkArgs& A, dim3 grid,
-                           unsigned lds, int abo = -1, bool il = false) {   /* abo 0 (round 42 bench): the stock kernel whatever R4D_WK3_AB says */
+                           unsigned lds, int abo = -1, bool il = false, bool lean = false) {   /* abo 0 (round 42 bench): the stock kernel whatever R4D_WK3_AB says */
     /* levers Q6IL / Q8IL / Q5IL: as gg_launch_wk_t's il */
     if constexpr (T == GG_Q8_0) {   /* lever Q8IL (round 44): the stock q8_0 G2 sets on Wq8Il, bf16 only (the folds: PRO 2 at DP 1, the stock rule) */
         if (il) {
@@ -1458,6 +1466,16 @@ static int gg_launch_wk3_t(RadStream s, int kp, int nmt, int nt, bool f32out, in
      * no fold; a geometry without an IL-B instance declines (never the stock kernel on the interleaved copy) */
     if constexpr (T == GG_Q6_K) {
         if ((il || (abo < 0 && ab == 384)) && !pro) {
+            /* lever H96 (DRAFTER round 221): the head (f32) at 65..96 rows in ONE block row of five / six row tiles at KP 1, NT 1, DP 1 (the
+             * weight decoded once a column group); lean (code bit 17) = the one-A-fragment-set form (AB 512) */
+            if (nmt >= 5) {
+                if (!f32out || kp != 1 || nt != 1 || dp2) return R4D_WK_DECLINE;
+                if (nmt == 5) return lean ? R4D_EMIT(s, (gg_wk3_kernel<T, 1, 5, 1, float, 0, 1, 896>), grid, dim3(256), lds, A)
+                                          : R4D_EMIT(s, (gg_wk3_kernel<T, 1, 5, 1, float, 0, 1, 384>), grid, dim3(256), lds, A);
+                if (nmt == 6) return lean ? R4D_EMIT(s, (gg_wk3_kernel<T, 1, 6, 1, float, 0, 1, 896>), grid, dim3(256), lds, A)
+                                          : R4D_EMIT(s, (gg_wk3_kernel<T, 1, 6, 1, float, 0, 1, 384>), grid, dim3(256), lds, A);
+                return R4D_WK_DECLINE;
+            }
 #define GG_WK3_IL(KPV, NMV, NTV, DPV)                                                                                     \
             if (kp == KPV && nmt == NMV && nt == NTV && (DPV == 2) == dp2) {                                              \
                 if (f32out) {                                                                                             \
@@ -1587,19 +1605,24 @@ static int gg_wk3_run(RadStream s, int code, int ty, bool f32out, int nm, const 
      * node: 72 / 96 rows) in the decode band's G2 instead of lever GPF's prefill form. Bit 20 wins over bit 26. The block rows of one
      * column group are dispatched next to each other (x fastest), as G2R's. A row's bytes: the part order, independent of its tile /
      * block row (the kernel stages the last live row past M and stores only live rows). */
-    const bool rt3 = (code & 1048576) != 0;
-    const bool rt2 = !rt3 && (code & 67108864) != 0;
+    /* DRAFTER track round 221 (lever H96): bits 20 AND 25 = ONE block row of ceil(M / 16) <= 6 row tiles at KP 1, NT 1 (the head's 65..96
+     * rows: its weight decoded once a column group, where bit 20's ceil(M / 48) block rows decode it again in each); bit 17 there = the
+     * lean A-fragment form. A row's bytes: the part order, as every code. */
+    const bool rt6 = (code & 1048576) != 0 && (code & 33554432) != 0;
+    const bool rt3 = !rt6 && (code & 1048576) != 0;
+    const bool rt2 = !rt6 && !rt3 && (code & 67108864) != 0;
+    const bool lean = rt6 && (code & 131072) != 0;
     const int nmt = rt3 ? (int)std::min<long long>(3, (M + 15) / 16) : rt2 ? (int)std::min<long long>(2, (M + 15) / 16) : (int)((M + 15) / 16);
     const unsigned gx = rt3 ? (unsigned)((M + 47) / 48) : rt2 ? (unsigned)((M + 31) / 32) : 1u;
     /* tp8 loop D22: four row tiles (49..64 rows, code bit 25) only at KP 1 (KP > 1 at four tiles stages past 64 KiB) */
-    if (nmt < 2 || nmt > ((code & 33554432) ? 4 : 3) || kp > 4 || (nmt == 4 && kp != 1) || gx > 3 || M > 96) return R4D_WK_DECLINE;
+    if (nmt < 2 || nmt > (rt6 ? 6 : (code & 33554432) ? 4 : 3) || kp > 4 || (nmt >= 4 && kp != 1) || gx > 3 || M > 96) return R4D_WK_DECLINE;
     const unsigned xg = Wq<GG_Q6_K>::XG > 0 ? (unsigned)(kWmS / 16 * 16 * nmt * kp * 4) : 0u;   /* the widest group sums (q6_K) */
     const unsigned stage = (unsigned)(kp * 16 * nmt * kWmXP * 2) + xg;
     auto parts_lds = [&](int nt) { return (unsigned)((kp - 1) * (P / kp) * (8 / kp) * 32 * nmt * nt * 8 * 4); };
     /* NT 2 at two row tiles; three tiles take NT 1 (NM 3 x NT 2 spills: 24-212 B of scratch in the 14.11. code object) -- except under
      * bit 28 (DRAFTER track 20.11.2026 round 31, lever HRS): NT 2 at three row tiles too (the instantiated <KP 1, NM 3, NT 2> form: 256
      * VGPRs + 3 spilled, 2 blocks a WGP; the head at 40 / 48 rows 321.3 / 322.2 -> 286.0 / 289.3 us card-timed, xeon r31d) */
-    int nt = (code & 4194304) || (nmt >= 3 && !(nmt == 3 && (code & 268435456))) ? 1 : 2;
+    int nt = rt6 || (code & 4194304) || (nmt >= 3 && !(nmt == 3 && (code & 268435456))) ? 1 : 2;
     if (nt == 2 && std::max(stage, parts_lds(2)) > 65536u) nt = 1;
     /* Lever HRS (round 31): bits 29 / 30 pad the block's dynamic LDS so FEWER blocks are resident at once (fewer weight rows in flight:
      * r30g gpat, the head's q6_K bytes slab-major over every row 483 GB/s, row group after row group 604): 29 alone 60 KiB (2 blocks a
@@ -1645,9 +1668,9 @@ static int gg_wk3_run(RadStream s, int code, int ty, bool f32out, int nm, const 
         (void)hipMemcpyToSymbol(HIP_SYMBOL(g_wk3_tl), z, sizeof z);
     }
     switch (ty) {
-    case GG_Q8_0: rc = gg_launch_wk3_t<GG_Q8_0>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0); break;
-    case GG_Q6_K: rc = gg_launch_wk3_t<GG_Q6_K>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0); break;
-    default: rc = gg_launch_wk3_t<GG_Q5_K>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0); break;
+    case GG_Q8_0: rc = gg_launch_wk3_t<GG_Q8_0>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0, lean); break;
+    case GG_Q6_K: rc = gg_launch_wk3_t<GG_Q6_K>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0, lean); break;
+    default: rc = gg_launch_wk3_t<GG_Q5_K>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0, lean); break;
     }
     static const int ilchk = [] { const char* e = std::getenv("R4D_WK3_ILCHK"); return e && e[0] == '1' ? 1 : 0; }();
     if (!il && ilchk && (tlab & 384) && ty == GG_Q6_K && (!fo || tlab == 384) && rc != R4D_WK_DECLINE) {   /* round 42: the IL launch's bytes vs the stock kernel on the stored layout */
