@@ -4156,15 +4156,23 @@ static int wmk_code19(int ty, long long Ntot, long long K, long long M) {
  * Native-row launches keep mode 19's codes (wmk_code's il false). Every code computes the part order (a row's bytes do not depend on the
  * launch code: --q6ilcheck at mode 20 = IL under these codes vs native under mode 19's, M 1..64 + the prefill rows; --wmgcheck over 595012 /
  * 2692164 / 8459332 / 23139396 (WMKCROSS)): the same bytes as every mode. */
+/* Lever G2XH (DRAFTER track 25.11.2026 round 199): mode 20 UNDER lever HSS class 1 (e.g. ds41_wmk 120 / 20120) keeps only G2X's q6_K entries
+ * that still beat the HSS-served codes, re-priced in process on START 4's lib (xeon GPU1 r199b, IL, 119 -> 120, us a call): q6_K q_b fold a
+ * 17..32 -4.7..-6.2 %, q_b plain -5.3..-7.2 %, engram part -10.4..-11.3 % (17..32) / -16.0..-16.8 % (33..48), shexp gate_up 1536 at 33..48
+ * -7.7..-10.8 %, o_a pair 17..32 -1.7..-3.2 %; DROPPED there: the o_a pair at 33..48 (HSS's G2 is faster: G1 595012 +0.5..+4.5 %), q5_K q_b
+ * (-0.6..-2.5 %) and the drafter's q8_0 o_a pair at 17..32 (8459332 = DP 2, not a PSF W1o instance: psf_plan declines, the drafter's o
+ * window would run the chain). Without HSS class 1, mode 20 is G2X as before. Every code computes the part order: the same bytes. */
 static int wmk_code20(int ty, long long Ntot, long long K, long long M) {
     if (M <= 16 || M > 48) return 0;
     const bool lo = M <= 32;
+    const bool hs1 = (r4d_gg_wk3_hss_get() & 1) != 0;   /* lever G2XH */
     if (ty == GG_Q6_K) {
         if (Ntot == 8192 && K == 1280 && lo) return 595012;
-        if (Ntot == 2048 && K == 4096) return 595012;
+        if (Ntot == 2048 && K == 4096 && (lo || !hs1)) return 595012;
         if (Ntot == 1600 && K == 6144) return 595012;
         if (Ntot == 1536 && K == 5120 && !lo) return 2692164;
     }
+    if (hs1) return 0;
     if (ty == GG_Q5_K && Ntot == 8192 && K == 1280 && lo) return 23139396;
     if (ty == GG_Q8_0 && Ntot == 2048 && K == 4096 && lo) return 8459332;
     return 0;
