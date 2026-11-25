@@ -38,6 +38,7 @@
     "ds41_index_topk_kernel",
     "ds41_index_topk_split1_kernel",
     "ds41_index_topk_split2_kernel",
+    "ds41_index_topk_tk2_kernel",
     "ds41_latent_gather_nv4_kernel",
     "ds41_latent_unpack_nv4_kernel",
     "dspark_walk_step_kernel",
