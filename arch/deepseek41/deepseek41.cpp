@@ -417,6 +417,18 @@ struct Layer {
      * Model::oa_g (as P30f's IQR groups) and o_b's twin quantises them a group at a time; a prompt segment issues the four
      * together (oa_fn / ob_fn), a decode row the GGUF ops over attn_o_lora as today */
     bool oa_tw = false;
+    /* tp8 loop P108 (lever RSA, RADIANCE_DS41_RSA=1): the OTHER ranks' shards of the attention's per-head linears at this node's
+     * encoder layers, for the row-sharded encoder attention (index = rank; this rank's entry stays empty: its own are wq_b / sinks
+     * / wo_a / wo_b above). The weights are sidecar slices '<name>@s<k>of<world><r|c>' (lever SLC) and the groups' own entries,
+     * each bound to its own op so it takes its kernel's layout; the twins as this rank's (P30t: all or none of o_a + o_b). */
+    struct RsaShard {
+        rad_weight wq_b = 0, sinks = 0, wo_b = 0;
+        std::vector<rad_weight> wo_a;
+        rad_op q_b = 0, attn = 0, o_b = 0;
+        std::vector<rad_op> o_a;
+        bool oa_tw = false;
+    };
+    std::vector<RsaShard> rsa;
     /* Lever K1's folds (k1_read_env), 0 where not declared: kv_fs = kv_f + kv_st
      * (rmsnorm_rope_roundtrip_kv_store), attn_rt = attn + o_f, or attn + o_rope + o_q
      * (attn_sparse_sink_rope_roundtrip). Issued for those when their switch is 1. */
@@ -833,6 +845,11 @@ struct Model {
     /* buffers */
     rad_buf h0 = 0, h1 = 0, xcol = 0, xn = 0, pre_a = 0, pre_f = 0, post = 0, comb = 0;
     rad_buf qr = 0, qrn = 0, q = 0, kv = 0, kvn = 0, o = 0, oa = 0, attn_out = 0;
+    /* tp8 loop P108 (lever RSA): the four partials' fold at a quarter's rows -- acc = 0; acc += widen(P_k) in rank order; one
+     * rounding (the exact reduce-scatter's per-element arithmetic, r4d_ar_sp_rows.hip) -- and the layers that hold the shards */
+    rad_buf rsa_acc = 0, rsa_tmp = 0;
+    rad_op rsa_fill = 0, rsa_widen = 0, rsa_add = 0, rsa_narrow = 0;
+    int rsa_layers = 0, rsa_lo = -1, rsa_hi = -1;
     rad_buf kvs = 0, stage = 0, page = 0, bpos = 0, nc = 0, pooled = 0, lat = 0, latn = 0,
             ik = 0, ikn = 0;
     rad_buf iq = 0, iw = 0, score = 0, keep = 0, sel = 0, cs_a = 0, cs_b = 0;
@@ -4666,6 +4683,17 @@ static bool rsap_env() {
     return on;
 }
 static std::atomic<long long> g_sp_rsap{0}, g_sp_rsap_qr{0}, g_sp_rsap_passes{0};
+/* tp8 loop P108 -- RADIANCE_DS41_RSA=1 (read at declare; with RADIANCE_DS41_SPHC, world > 1): the row-sharded encoder attention's
+ * DECLARE (lever RSA, build step 2a): at this node's layers l < n_layer / 2 every rank holds the other ranks' shards of q_b (+ its
+ * twin), the sinks, attention_output_a's groups and attention_output_b (+ the output twins), from a weight sidecar holding their
+ * SLICES (rad-sidecar --slice, lever SLC: 'blk.L.attn_q_b.weight@s<k>of4r', '...attn_sinks.weight@s<k>of4r',
+ * '...attn_output_b.weight@s<k>of4c' and the twins' '@s<k>of4r#pf' / '@s<k>of4c#pf'; the groups are their own entries), plus the
+ * partials' fold. Nothing issues them yet (the issue form is the next build step): a start with it pays their VRAM, answers
+ * unchanged. Unset = today's declare. */
+static bool rsa_env() {
+    static const bool on = [] { const char* e = std::getenv("RADIANCE_DS41_RSA"); return e && e[0] == '1' && !e[1]; }();
+    return on;
+}
 /* tp8 loop P25s (PREFILL round 17) -- the SP route's in-process switches, so ONE start serves both arms of an A / B (TESTQUEUE
  * 2b: the control beside RADIANCE_DS41_SPHC=1024 SPHC_ATTN=1 SPHC_SEG=3) on the same image, cards and load. Each only takes
  * away what the start's env declared, and its default is that env's (a start that sets none of them is today's):
@@ -5834,6 +5862,82 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             fprintf(stderr, "radiance: deepseek41: tp8 loop P30t: layer %d holds %d of the %zu output-projection twins (every "
                             "attention_output_a group + attention_output_b, or none%s): its output projections stay GGUF\n",
                     L.l, ntw, L.wo_a.size() + 1, oa_split(L) ? "; and its groups are IQR already" : "");
+        }
+        /* tp8 loop P108 (lever RSA, RADIANCE_DS41_RSA=1): the other ranks' shards at this node's encoder layer, each bound to its
+         * own op (its kernel's layout); the same forms as this rank's (q_b's twin beside it in linear(); o_a + o_b's twins all or
+         * none into Model::oa_g / linear_oab) */
+        if (rsa_env() && m.sphc > 0 && g.world > 1 && !m.zero && l < (int)c.n_layer / 2 && L.q_b && L.attn && L.o_b &&
+            !oa_split(L)) {
+            L.rsa.assign((size_t)g.world, Layer::RsaShard{});
+            for (int k = 0; k < g.world; ++k) {
+                if (k == (int)m.ar) continue;
+                Layer::RsaShard& sh = L.rsa[(size_t)k];
+                sh.wq_b = lw(b, m, nm.f("blk.%d.attn_q_b.weight@s%dof%dr", l, k, g.world), HD, c.q_lora, grp, RAD_SHARD_NONE);
+                if (!sh.wq_b) return RAD_E_INVAL;
+                sh.q_b = linear(b, m, T, sh.wq_b, HD, c.q_lora, m.qrn, m.q);
+                {   /* whole (wts() takes a span at world > 1) */
+                    const char* sn = nm.f("blk.%d.attn_sinks.weight@s%dof%dr", l, k, g.world);
+                    if (map_copy(b, sn, ckpt_name(sn)) != RAD_OK) return RAD_E_INVAL;
+                    sh.sinks = decl_w(b, sn, RAD_F32, { g.n_head }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
+                }
+                if (!sh.q_b || !sh.sinks) return RAD_E_INVAL;
+                sh.attn = op(b, "attn_sparse_sink", ap, { sh.sinks },
+                             r > 0 ? std::initializer_list<rad_buf>{ m.q, m.sel } : std::initializer_list<rad_buf>{ m.q },
+                             { m.o });
+                if (!sh.attn) return RAD_E_INVAL;
+                for (int j = 0; j < m.gr; ++j) {
+                    const int gi_ = (int)(k * m.gr + j);
+                    const char* n = nm.f("blk.%d.attn_output_a.g%d.weight", l, gi_);
+                    DS_TRY(map_rows(b, n, { { ckpt_name(nm.f("blk.%d.attn_output_a.weight", l)), (int)(gi_ * c.o_rank),
+                                                    c.o_rank } }));
+                    sh.wo_a.push_back(lw(b, m, n, c.o_rank, gd, grp, RAD_SHARD_NONE, 0, 0, true));
+                    if (!sh.wo_a.back() || m.wsc.count(sh.wo_a.back())) return RAD_E_INVAL;   /* an IQR group: not this form */
+                    sh.o_a.push_back(linear(b, m, T, sh.wo_a.back(), c.o_rank, gd, m.o, m.oa, false));
+                    if (!sh.o_a.back()) return RAD_E_INVAL;
+                }
+                sh.wo_b = lw(b, m, nm.f("blk.%d.attn_output_b.weight@s%dof%dc", l, k, g.world), D, ok, grp, RAD_SHARD_NONE);
+                if (!sh.wo_b) return RAD_E_INVAL;
+                sh.o_b = linear(b, m, T, sh.wo_b, D, ok, m.oa, m.attn_out, false);
+                if (!sh.o_b) return RAD_E_INVAL;
+                int stw = m.twin.count(sh.wo_b) ? 1 : 0;
+                for (const rad_weight w : sh.wo_a) stw += m.twin.count(w) ? 1 : 0;
+                if (stw == (int)sh.wo_a.size() + 1 && L.oa_tw) {   /* the twins as this rank's (both or neither) */
+                    for (int j = 0; j < m.gr; ++j) {
+                        const rad_op th = linear(b, m, T, m.twin.at(sh.wo_a[(size_t)j]), c.o_rank, gd, m.o, m.oa_g[(size_t)j], false);
+                        if (!th) return RAD_E_INVAL;
+                        m.twop[sh.o_a[(size_t)j]] = th;
+                        m.twcls[th] = kTwOab;
+                    }
+                    const rad_op thb = linear_oab(b, m, L, T, m.twin.at(sh.wo_b), D, ok, c.o_rank, m.oa, m.attn_out, &m.oa_g);
+                    if (!thb) return RAD_E_INVAL;
+                    m.twop[sh.o_b] = thb;
+                    m.twcls[thb] = kTwOab;
+                    sh.oa_tw = true;
+                } else if ((stw > 0 || L.oa_tw) && m.g.rank == 0) {
+                    fprintf(stderr, "radiance: deepseek41: tp8 loop P108 (RADIANCE_DS41_RSA): layer %d shard %d holds %d of the %zu "
+                                    "output twins while this rank's own %s: refused (the shards must take this rank's form)\n",
+                            l, k, stw, sh.wo_a.size() + 1, L.oa_tw ? "are twinned" : "are not");
+                    return RAD_E_INVAL;
+                }
+            }
+            if (!m.rsa_acc) {   /* the fold, once: over a quarter of the pass's rows */
+                const int64_t qr = (T + g.world - 1) / g.world;
+                m.rsa_acc = decl_b(b, "rsa_fold_acc", RAD_F32, { qr, D });
+                m.rsa_tmp = decl_b(b, "rsa_fold_tmp", RAD_F32, { qr, D });
+                if (!m.rsa_acc || !m.rsa_tmp) return RAD_E_INVAL;
+                m.rsa_fill = op(b, "fill", { RAD_RANGE("M", 1, qr), RAD_INT("n", D), RAD_STR("dtype", "f32"), RAD_F64("value", 0.0) },
+                                {}, {}, { m.rsa_acc });
+                m.rsa_widen = op(b, "cast", { RAD_RANGE("M", 1, qr), RAD_INT("n", D), RAD_STR("from", "bf16"), RAD_STR("to", "f32") },
+                                 {}, { m.attn_out }, { m.rsa_tmp });
+                m.rsa_add = op(b, "add", { RAD_RANGE("M", 1, qr), RAD_INT("n", D), RAD_STR("dtype", "f32") }, {},
+                               { m.rsa_acc, m.rsa_tmp }, { m.rsa_acc });
+                m.rsa_narrow = op(b, "cast", { RAD_RANGE("M", 1, qr), RAD_INT("n", D), RAD_STR("from", "f32"), RAD_STR("to", "bf16") },
+                                  {}, { m.rsa_acc }, { m.attn_out });
+                if (!m.rsa_fill || !m.rsa_widen || !m.rsa_add || !m.rsa_narrow) return RAD_E_INVAL;
+            }
+            ++m.rsa_layers;
+            if (m.rsa_lo < 0) m.rsa_lo = l;
+            m.rsa_hi = l;
         }
     }
     /* The heads' partial outputs (zeros on an attention-zero rank) summed over every rank. */
@@ -9653,6 +9757,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             "start's env, and lower only takes away what the env declared (this node issues P26 at %d, "
                             "segment SP at %d at most)\n",
                     (long long)m.sphc, sphc_attn_env(), sphc_seg_env(), m.sp_ag_qr ? (m.sp_ag_kvs ? (m.sp_ag_iw ? 3 : 2) : 1) : 0, m.sp_seg);
+        if (ctx->rank == 0 && rsa_env())   /* tp8 loop P108 (lever RSA) */
+            fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_RSA=1 (tp8 loop P108): %d encoder layers (%d..%d) of this node hold "
+                            "the other ranks' shards of q_b / the sinks / attention_output_a + _b (sidecar slices, lever SLC) and "
+                            "the partials' fold; declared only (nothing issues them: answers unchanged)\n",
+                    m.rsa_layers, m.rsa_lo, m.rsa_hi);
         if (ctx->rank == 0 && rsap_env())   /* tp8 loop P108 */
             fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_RSAP=1 (tp8 loop P108): the row-sharded encoder attention's "
                             "UPPER-BOUND PROBE -- fn4 ds41_sphc_attn + 16 (a pp rank 1 node's SP layers < %lld) / + 32 (pp rank "
