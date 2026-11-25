@@ -20072,3 +20072,91 @@ TEST(d128_log_steps_2_names_every_prompt_entry_of_a_mixed_lane_step) {
         if (v[0] == '2') CHECK(mixed_wide >= 1);        /* the bed has the case */
     }
 }
+
+/* tp8 loop D130 (DECODE round 113, COORD 00:43 26.11.: "why a segmented head stretches the whole piece"): lq337's LSO arms Ks5 / Ks2
+ * (pp_lead_seg 1572946 / 1572898) ran their pieces' leader heads in segments WITHOUT D40's SP word (+ 512), so every segmented head ran
+ * whole-row where the same piece's whole head runs the SP plan (the leader's SP passes an arm: K 2,624, Ks5 832, Ks2 896). D40's word
+ * (built 19.11. for LSP's fresh prompts, never beside LSO) on LSO's pieces: d111's bed (W(2,4) / W(4,5) six-layer llama, the KV copy +
+ * its check every trunk step, 4 lanes BG 2, segments paced 15 ms, one ring, today's AgentX set) with LSO's card form + 512 and its stride
+ * form + 512. Claims: every request = one process's tokens, KV-copy 0 differ, no E line, both nodes exit 0; LSO piece steps in segments
+ * > 0, head segments with the SP word > 0, and the llama stand-in (it fails any pass carrying the word that is not a leader HEAD
+ * segment) never fired on either node. Order of issue only (rule A); the word only picks the plugin's plan of the same head. */
+TEST(d130_lso_pieces_carry_the_sp_word_on_their_head_segments_and_keep_one_process_tokens) {
+    REQUIRE(world6().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "256", "--max-model-len", "4096" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        one.model = world6().llama_rad;
+        REQUIRE(one.start("", ext));
+        ref = d95_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    const std::vector<std::string> agx = { "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_SNAP_HEAD=1", "RADIANCE_PP_WAIT_STEAL=770",
+                                           "RADIANCE_SCHED_ADMIT_GATE=29", "RADIANCE_PC_WALK_SKIP=1", "RADIANCE_PC_KEEP=17", "RADIANCE_PC_MISS=1",
+                                           "RADIANCE_PREFIX_EXACT=5", "RADIANCE_SCHED_BI_SRPT=20000", "RADIANCE_SCHED_SRB_SEAT=1",
+                                           "RADIANCE_STEP_NULL_BT=1", "RADIANCE_PP_BG_ROWS=2", "RADIANCE_PP_LANE_ROWS=2",
+                                           "RADIANCE_PREFIX_UNREST=3", "RADIANCE_TAPE_CAP=256" };
+    struct Arm { const char* name; int form; const char* cut; };
+    long long spseg_all = 0, lso_all = 0;
+    for (const Arm a : { Arm{ "sp", 1572866 + 512, "2,4" }, Arm{ "s2sp", 1572866 + 16 * 2 + 512, "4,5" } }) {
+        std::vector<std::string> env = kSplitEnv;
+        for (const char* v : { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0",
+                               "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_TEST_WAIT_MS=15",
+                               "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1", "RADIANCE_PP_LONG_BG=130", "RADIANCE_PP_LEAD_SEG=1",
+                               "RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=15" })
+            env.push_back(v);
+        env.push_back("RADIANCE_PP_LEAD_SEG_FORM=" + std::to_string(a.form));
+        env = cat(env, agx);
+        Serving pp;
+        pp.model = world6().llama_rad;
+        REQUIRE(pp.start(a.cut, cat(ext, { "--pp-lanes", "4" }), env));
+        const std::vector<std::vector<int32_t>> got = d95_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        CHECK_EQ(pp.lead.finish(60), 0);
+        CHECK_EQ(pp.fol.finish(30), 0);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long checks = -1, kdiff = -1, steps = -1, parts = -1, n = -1, nh = -1, spseg = -1, tw8 = -1;
+        if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+            if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+        if (const size_t at = llog.rfind(" BG steps ran their leader parts in "); at != std::string::npos)
+            if (const size_t b = llog.rfind("two-node pipeline: ", at); b != std::string::npos)
+                (void)std::sscanf(llog.c_str() + b, "two-node pipeline: %lld BG steps ran their leader parts in %lld segments", &steps, &parts);
+        const char* key = " head segments carried the SP word (+ 512), ";
+        if (const size_t at = llog.rfind(key); at != std::string::npos)
+            if (const size_t b = llog.rfind("; ", at); b != std::string::npos)
+                (void)std::sscanf(llog.c_str() + b, "; %lld head segments carried the SP word (+ 512), %lld BG steps kept", &spseg, &tw8);
+        const std::string lkey = "two-node pipeline: lever LSO (pp_lead_seg + 524288, tp8 loop D95)";
+        if (const size_t at = llog.rfind(lkey); at != std::string::npos)
+            if (const size_t b = llog.find(": ", at + lkey.size()); b != std::string::npos)
+                (void)std::sscanf(llog.c_str() + b, ": %lld steps carrying a piece of a longer prompt ran their leader parts in segments in "
+                                                    "position order (%lld of them their head)", &n, &nh);
+        const size_t elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
+        const bool stand_in = llog.find("llama: the engine's SP word") != std::string::npos ||
+                              flog.find("llama: the engine's SP word") != std::string::npos;
+        fprintf(stderr, "    D130 %-4s (pp_lead_seg %d, W(%s), one ring, today's AgentX set): %d of %zu requests differ; KV-copy checks %lld, %lld differ; "
+                        "E %zu; leader: %lld BG steps in %lld segments, %lld head segments with the SP word; LSO: %lld piece steps in segments "
+                        "(%lld heads); stand-in refusal %d\n",
+                a.name, a.form, a.cut, differ, ref.size(), checks, kdiff, elines, steps, parts, spseg, n, nh, (int)stand_in);
+        if (differ || kdiff || elines || stand_in) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK(checks > 0);
+        CHECK_EQ(kdiff, 0LL);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(!stand_in);
+        CHECK(n > 0);
+        CHECK(spseg > 0);
+        CHECK(parts > steps);
+        spseg_all += std::max(0LL, spseg);
+        lso_all += std::max(0LL, n);
+    }
+    fprintf(stderr, "    D130: LSO piece steps in segments %lld, head segments with the SP word %lld (both arms)\n", lso_all, spseg_all);
+}
