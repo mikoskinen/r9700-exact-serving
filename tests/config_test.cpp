@@ -884,6 +884,10 @@ TEST(the_two_node_options_parse_and_default_to_one_machine) {
     CHECK_EQ(l.pp_lanes_now(), 1);
     CHECK_EQ(parse({ "--pp-nodes", "2", "--pp-lanes", "4" }, &l), RAD_OK);
     CHECK_EQ(l.pp_lanes_now(), 4);
+    CHECK_EQ(parse({ "--pp-nodes", "2", "--pp-lanes", "5" }, &l), RAD_OK);   /* tp8 loop D125 (lever MLN): RAD_PP_MAX_LANES 8 */
+    CHECK_EQ(l.pp_lanes_now(), 5);
+    CHECK_EQ(parse({ "--pp-nodes", "2", "--pp-lanes", "8" }, &l), RAD_OK);
+    CHECK_EQ(l.pp_lanes_now(), 8);
     Config l1;
     CHECK_EQ(parse({ "--pp-lanes", "3" }, &l1), RAD_OK);
     CHECK_EQ(l1.pp_lanes_now(), 1);   /* lanes without --pp-nodes 2: one machine, one lane */
@@ -910,7 +914,7 @@ TEST(the_two_node_options_parse_and_default_to_one_machine) {
     CHECK_EQ(parse({ "--pp-peer", ":29517" }, &x), RAD_E_INVAL);
     CHECK_EQ(parse({ "--node-link", "rdma" }, &x), RAD_E_INVAL);
     CHECK_EQ(parse({ "--pp-lanes", "0" }, &x), RAD_E_INVAL);
-    CHECK_EQ(parse({ "--pp-lanes", "5" }, &x), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--pp-lanes", "9" }, &x), RAD_E_INVAL);   /* tp8 loop D125: past RAD_PP_MAX_LANES 8 (was 5 past 4) */
 }
 
 TEST(the_state_cache_dtype_is_f32_or_f16) {
