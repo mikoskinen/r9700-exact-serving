@@ -360,9 +360,9 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     }
     {   /* qfn-on-ds Q92 (FINDINGS F78): lever AGR and the step-host note (scheduler.h agr_ / hn_on_) */
         const char* e = std::getenv("RADIANCE_SCHED_ADMIT_GATE");
-        agr_ = e && *e ? (std::atoi(e) & 31) : 0;   /* tp8 loop D108: bit 16 (lever GUC) */
+        agr_ = e && *e ? (std::atoi(e) & 63) : 0;   /* tp8 loop D108: bit 16 (lever GUC); D119: bit 32 (GUC at the grow / NOA sites) */
         if (agr_ && lane_ <= 0)
-            RAD_INFO("scheduler: RADIANCE_SCHED_ADMIT_GATE=%d (qfn-on-ds Q92, F78)%s%s%s%s%s", agr_,
+            RAD_INFO("scheduler: RADIANCE_SCHED_ADMIT_GATE=%d (qfn-on-ds Q92, F78)%s%s%s%s%s%s", agr_,
                      (agr_ & 1) ? " -- a fresh prompt's room gate is asked BEFORE its restore (the cache's own blocks counted as "
                                   "room): one no eviction could seat now restores and evicts nothing" : "",
                      (agr_ & 2) ? "; a fresh prompt the room gate refuses ends the step's admission walk (first come, first "
@@ -373,7 +373,10 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                                   "prefix cache holds cannot seat it, its re-asks with a hit too (tp8 loop D94 lever GPB)" : "",
                      (agr_ & 16) ? "; no eviction is asked for a prompt (the room gate) or a preempted recompute (its wait, an overdue "
                                    "one) whose own growth or a runner's next token is refused by a group no eviction frees -- a window's "
-                                   "blocks, a state slot (tp8 loop D108 lever GUC)" : "");
+                                   "blocks, a state slot (tp8 loop D108 lever GUC)" : "",
+                     (agr_ & 32) ? "; a running request's growth (its next chunk or token) and lever NOA's piece over the shared budget "
+                                   "ask no eviction where a group no eviction frees refuses that growth -- the same wait / yield / "
+                                   "preemption follows, the cached entries stay (tp8 loop D119, GUC at the grow and NOA sites)" : "");
         hn_on_ = std::getenv("RADIANCE_LOG_STEP_HOST") != nullptr;
     }
     {   /* tp8 loop D109: the room gates' refusals counted by cause (reads only); =0 = not counted */
@@ -4824,6 +4827,15 @@ const RadBatch* Scheduler::step() {
          * same refused ensure forever with the step lock held. Never set on one lane. */
         bool stays = false;
         while (kv_->ensure_from(r.id, r.n_computed + want, r.n_computed) < 0) {
+            /* tp8 loop D119 (RADIANCE_SCHED_ADMIT_GATE bit 32, GUC at the grow site): at the first refusal, a group no eviction
+             * frees (not one of the prefix cache's cached groups: a window's blocks, a state slot) refusing this growth by itself
+             * -> no rounds: they would drop up to kEvictRounds x kEvictBlocks cached entries for nothing (lq328-rel: 2 x 256 calls,
+             * 131,072 entries) and the same wait / yield / preemption below follows */
+            if (evict_rounds == 0 && (agr_ & 32) && pc_ && cfg_.prefix_cache && kv_->has_sequence(r.id) &&
+                !kv_->can_grow_except(r.id, r.n_computed + want, pc_->cached_groups())) {
+                evict_rounds = kEvictRounds;
+                ++guc_n_[3];
+            }
             /* The cache gives blocks back before a running request does: a cached prefix saves
              * work done once, a running request is work in flight. Nothing else releases the
              * cache's references, so this also keeps publishing from leaking. */
@@ -4975,6 +4987,15 @@ const RadBatch* Scheduler::step() {
             int rounds = 0;
             bool got = true;
             while (kv_->ensure_from(r.id, r.n_computed + want, r.n_computed) < 0) {
+                /* tp8 loop D119 (bit 32, GUC at NOA's site): an optional piece a group no eviction frees refuses waits without a
+                 * round (lq328-rel: 13 pieces x 256 rounds = 851,968 cached entries dropped for nothing, the sessions in a pause
+                 * then missed whole: 1007f04d t75 / 00ca01c4 t27 / 117ebe75 t23) */
+                if (rounds == 0 && (agr_ & 32) && pc_ && cfg_.prefix_cache && kv_->has_sequence(r.id) &&
+                    !kv_->can_grow_except(r.id, r.n_computed + want, pc_->cached_groups())) {
+                    ++guc_n_[4];
+                    got = false;
+                    break;
+                }
                 if (++rounds > kEvictRounds || !cfg_.prefix_cache || !pc_ || pc_evict(kEvNoa, kEvictBlocks) <= 0) {
                     got = false;
                     break;

@@ -971,7 +971,7 @@ public:
     struct AdmitCounts {
         int64_t asked = 0, restores = 0, agr[3] = {};
         int64_t gpb = 0;   /* tp8 loop D94: room-gate refusals asked no eviction (lever GPB) */
-        int64_t guc[3] = {};   /* tp8 loop D108: the gate / preempted waits / overdue loops asked no eviction (lever GUC) */
+        int64_t guc[5] = {};   /* tp8 loop D108: the gate / preempted waits / overdue loops asked no eviction (lever GUC); D119: [3] grow, [4] NOA */
         int64_t ev_n[kEvSites] = {}, ev_got[kEvSites] = {};
         double  restore_ms = 0;
         /* tp8 loop P82: the ms every evict call took by site, and the publish trims (calls, entries, ms) */
@@ -983,7 +983,7 @@ public:
         AdmitCounts c = adm_;
         for (int k = 0; k < 3; ++k) c.agr[k] = agr_n_[k];
         c.gpb = gpb_n_;
-        for (int k = 0; k < 3; ++k) c.guc[k] = guc_n_[k];   /* tp8 loop D108 */
+        for (int k = 0; k < 5; ++k) c.guc[k] = guc_n_[k];   /* tp8 loop D108 / D119 */
         return c;
     }
     int admit_gate() const { return agr_; }
@@ -1815,9 +1815,10 @@ private:
     int64_t gpb_n_ = 0;
     /* tp8 loop D108 lever GUC (RADIANCE_SCHED_ADMIT_GATE bit 16): whether a group no eviction frees (not one of the prefix cache's
      * cached groups: a window's blocks, a state slot) refuses `s`'s growth to `target` or a runner's next token; guc_n_ counts the
-     * room-gate refusals [0], the preempted waits [1] and the overdue loops [2] that asked no eviction for it */
+     * room-gate refusals [0], the preempted waits [1] and the overdue loops [2] that asked no eviction for it; tp8 loop D119
+     * (bit 32): a running request's growth refusals at the grow site [3] and lever NOA's pieces [4] that asked none */
     bool evict_cannot_seat(const SchedReq& s, int64_t target, bool all_lanes) const;
-    int64_t guc_n_[3] = {};
+    int64_t guc_n_[5] = {};
 public:
     /* tp8 loop D109: WHY the room gates refuse -- counted at every fresh prompt the room gate sends back (kAdmitWait after its evict
      * rounds) [0] and every preempted recompute its wait sends back [1], by the FIRST test that fails in fresh_prefill_can_fit's /
