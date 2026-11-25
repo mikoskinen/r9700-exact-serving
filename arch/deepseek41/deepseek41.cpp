@@ -2302,6 +2302,7 @@ static std::atomic<int> g_sw_gar{-1};          /* -1: the declared bound */
 /* tp8 loop P25s: the SP route's switches (ds41_sphc / ds41_sphc_attn / ds41_sphc_seg; below sphc_attn_env) */
 static std::atomic<int> g_sw_sphc{0}, g_sw_sphc_decl{0};
 static std::atomic<int> g_sw_spattn{-1}, g_sw_spattn_decl{0};
+static bool rsap_env();   /* tp8 loop P108: the RSAP probe's env (below sphc_attn_env) */
 static std::atomic<int> g_sw_spseg{-1}, g_sw_spseg_decl{0};
 static void sw_atomic_max(std::atomic<int>& a, int v) {
     int cur = a.load(std::memory_order_relaxed);
@@ -3933,8 +3934,9 @@ extern "C" int rad_fn4_accepts(const char* name, int value) {
                               value >= g_sw_sphc_decl.load(std::memory_order_relaxed) && value <= (1 << 24)) ? 1 : -1;
     /* the levels: 0 .. the env's (both nodes carry the same env; a node whose declare holds less -- the leader has no
      * segment passes -- takes the value and issues what it holds) */
-    if (!std::strcmp(name, "ds41_sphc_attn"))
-        return value >= 0 && value <= g_sw_spattn_decl.load(std::memory_order_relaxed) ? 1 : -1;
+    if (!std::strcmp(name, "ds41_sphc_attn"))   /* + 16 / + 32: tp8 loop P108's RSAP probe, only with RADIANCE_DS41_RSAP=1 */
+        return value >= 0 && (value & 15) <= g_sw_spattn_decl.load(std::memory_order_relaxed) && !(value & ~63) &&
+                       (!(value & 48) || (rsap_env() && g_sw_sphc_decl.load(std::memory_order_relaxed) > 0)) ? 1 : -1;
     if (!std::strcmp(name, "ds41_sphc_seg"))
         return value >= 0 && value <= g_sw_spseg_decl.load(std::memory_order_relaxed) ? 1 : -1;
     /* tp8 loop P30t: mask + 256 x rows, the mask a subset of RADIANCE_DS41_TWIN's classes (0: every row GGUF) */
@@ -4062,8 +4064,9 @@ extern "C" int rad_fn4_value(const char* name, int* applied) {
         return 1;
     }
     if (!std::strcmp(name, "ds41_sphc_attn")) {
-        const int d = g_sw_spattn_decl.load(std::memory_order_relaxed), v = g_sw_spattn.load(std::memory_order_relaxed);
-        *applied = v >= 0 && v < d ? v : d;
+        const int d = g_sw_spattn_decl.load(std::memory_order_relaxed), w = g_sw_spattn.load(std::memory_order_relaxed);
+        const int v = w >= 0 ? (w & 15) : -1;   /* tp8 loop P108: the level + the RSAP probe's bits as asked */
+        *applied = (v >= 0 && v < d ? v : d) + (rsap_env() && w > 0 ? (w & 48) : 0);
         return 1;
     }
     if (!std::strcmp(name, "ds41_sphc_seg")) {
@@ -4649,6 +4652,20 @@ static int sphc_attn_env() {
     return v;
 }
 static std::atomic<long long> g_sp_attn{0}, g_sp_comp{0}, g_sp_iw{0};
+/* tp8 loop P108 (PREFILL round 103) -- RADIANCE_DS41_RSAP=1 (read at declare; with RADIANCE_DS41_SPHC): the UPPER-BOUND PROBE of
+ * the row-sharded encoder attention (outside-1125-flare.md idea 2; LEAN rule 3: the prize removed artificially before the build).
+ * In that form each rank runs q_b / the attention / o_a / o_b over its quarter of an SP layer's rows on all four shards'
+ * weights (the same FLOPs a rank as today's 16 heads over every row), so the layer pays no attention reduce-scatter (r) and no
+ * gather of qr (P26's). The probe skips exactly those two collectives at the SP layers l < n_layer / 2 and keeps every other op
+ * as today: each rank's quarter of attn_out is then ITS OWN o_b partial, not the sum -> ANSWERS CHANGE (measurement only: the
+ * cold TTFT without r + qr's gather). In process: fn4 ds41_sphc_attn + 16 = the follower's SP encoder layers (a pipeline node
+ * of pp rank 1), + 32 = the leader's (pp rank 0) or a one-process node's; refused unless this env is set (0..15 as before:
+ * the level, which the bits leave as it is). Unset env / bits 0 = today's program and bytes. */
+static bool rsap_env() {
+    static const bool on = [] { const char* e = std::getenv("RADIANCE_DS41_RSAP"); return e && e[0] == '1' && !e[1]; }();
+    return on;
+}
+static std::atomic<long long> g_sp_rsap{0}, g_sp_rsap_qr{0}, g_sp_rsap_passes{0};
 /* tp8 loop P25s (PREFILL round 17) -- the SP route's in-process switches, so ONE start serves both arms of an A / B (TESTQUEUE
  * 2b: the control beside RADIANCE_DS41_SPHC=1024 SPHC_ATTN=1 SPHC_SEG=3) on the same image, cards and load. Each only takes
  * away what the start's env declared, and its default is that env's (a start that sets none of them is today's):
@@ -4666,8 +4683,15 @@ static int64_t sphc_now(const Model& m) {
     return m.sphc > 0 && v > m.sphc ? (int64_t)v : m.sphc;
 }
 static int spattn_now(const Model& m) {
-    const int d = m.sp_ag_qr ? (m.sp_ag_kvs ? (m.sp_ag_iw ? 3 : 2) : 1) : 0, v = g_sw_spattn.load(std::memory_order_relaxed);
+    const int d = m.sp_ag_qr ? (m.sp_ag_kvs ? (m.sp_ag_iw ? 3 : 2) : 1) : 0, w = g_sw_spattn.load(std::memory_order_relaxed);
+    const int v = w >= 0 ? (w & 15) : -1;   /* tp8 loop P108: the level only (bits 16 / 32 = the RSAP probe) */
     return v >= 0 && v < d ? v : d;
+}
+/* tp8 loop P108: the RSAP probe's node bits (16 = a pp rank 1 node's SP encoder layers, 32 = pp rank 0's / one process'),
+ * 0 unless RADIANCE_DS41_RSAP=1 and the switch asks */
+static int rsap_now() {
+    const int w = g_sw_spattn.load(std::memory_order_relaxed);
+    return rsap_env() && w > 0 ? (w & 48) : 0;
 }
 static int spseg_now(const Model& m) {
     const int v = g_sw_spseg.load(std::memory_order_relaxed);
@@ -9629,6 +9653,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             "start's env, and lower only takes away what the env declared (this node issues P26 at %d, "
                             "segment SP at %d at most)\n",
                     (long long)m.sphc, sphc_attn_env(), sphc_seg_env(), m.sp_ag_qr ? (m.sp_ag_kvs ? (m.sp_ag_iw ? 3 : 2) : 1) : 0, m.sp_seg);
+        if (ctx->rank == 0 && rsap_env())   /* tp8 loop P108 */
+            fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_RSAP=1 (tp8 loop P108): the row-sharded encoder attention's "
+                            "UPPER-BOUND PROBE -- fn4 ds41_sphc_attn + 16 (a pp rank 1 node's SP layers < %lld) / + 32 (pp rank "
+                            "0's or one process') leaves out their attention reduce-scatter and qr's gather: WRONG answers, "
+                            "measurement only (the bits unset = today's program)\n",
+                    (long long)(m.c.n_layer / 2));
     }
     /* tp8 loop P30t: the twins this declare holds, and what ds41_twin may take (the env's classes this node twinned) */
     if (twin_env() && !ctx->shape_probe) {
@@ -12920,6 +12950,10 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
      * so a boundary after an SP layer holds the streams sharded on both its sides */
     const int sp_seg = spseg_now(m);   /* tp8 loop P25s: the switch's level (<= the declare's) */
     const int sp_attn = spattn_now(m);
+    /* tp8 loop P108: the RSAP probe at this node (RADIANCE_DS41_RSAP=1 + ds41_sphc_attn's bit 16 on a pp rank 1 node, 32 on
+     * pp rank 0 / one process): its SP layers l < n_layer / 2 skip the attention reduce-scatter and qr's gather (WRONG answers) */
+    const int rsap_bits = rsap_now();
+    const bool rsap_node = rsap_bits && (rsap_bits & ((m.pp && m.pp_rank == 1) ? 16 : 32));
     const int64_t sp_thr = sphc_now(m);
     const bool sp_segp = sp_seg > 0 && t_seg && part == RAD_PP_PART_SEG && m.pp && m.pp_rank == 1;
     /* tp8 loop D40: a leader HEAD segment with the engine's SP word plans the whole head [0, h) (P25's rule on the leader) */
@@ -12949,6 +12983,7 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
     static thread_local std::vector<ds41sp::Layer> spl;
     spv.assign(m.layers.size(), 0);
     int sp_n = 0, sp_ga = 0, sp_lo = -1, sp_hi = -1, sp_en = 0, sp_at = 0, sp_ac = 0, sp_aw = 0;   /* sp_at / sp_ac / sp_aw: P26's / P26b's / P26c's layers */
+    int sp_rp = 0, sp_rq = 0;   /* tp8 loop P108: RSAP's layers without the reduce-scatter / without qr's gather */
     int sp_deep = 0;   /* tp8 loop P25c: SP layers past PSK's first */
     if (sp_pass) {
         spl.assign(m.layers.size(), ds41sp::Layer{});
@@ -12985,6 +13020,16 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
      * lq82 showed no line on either node) -- rank 0, the first and every 64th SP pass */
     const auto sp_report = [&] {
             if (!(sp_pass && rad_rank(x) == 0)) return;
+            if (sp_rp > 0 || sp_rq > 0) {   /* tp8 loop P108: the RSAP probe's own line (the first and every 64th probed pass) */
+                const long long pn = g_sp_rsap_passes.fetch_add(1, std::memory_order_relaxed) + 1;
+                const long long rp = g_sp_rsap.fetch_add(sp_rp, std::memory_order_relaxed) + sp_rp;
+                const long long rq = g_sp_rsap_qr.fetch_add(sp_rq, std::memory_order_relaxed) + sp_rq;
+                if (pn == 1 || pn % 64 == 0)
+                    fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_RSAP=1 (tp8 loop P108 upper-bound probe, WRONG answers): "
+                                    "%lld SP passes ran %lld encoder layer-passes without the attention reduce-scatter, %lld without "
+                                    "qr's gather; this one step %d, %lld rows, pp rank %d, %d / %d\n",
+                            pn, rp, rq, batch->step, (long long)T, m.pp ? m.pp_rank : 0, sp_rp, sp_rq);
+            }
             if (sp_lsegp) {   /* tp8 loop D40: a leader head segment -- its own line (the first and every 256th) */
                 const long long sn = g_sp_lseg_passes.fetch_add(1, std::memory_order_relaxed) + 1;
                 const long long sl = g_sp_lseg_layers.fetch_add(sp_n, std::memory_order_relaxed) + sp_n;
@@ -13297,6 +13342,7 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
         /* tp8 loop P20: this layer SP -- or, where an SP layer left the streams sharded and this one reads them, the streams
          * gathered first (not the split layer with no cone row: it reads only xn, gathered below) */
         const bool sp_l = spv[(size_t)(&L - m.layers.data())] != 0;
+        const bool rsap_l = sp_l && rsap_node && l < (int)c.n_layer / 2;   /* tp8 loop P108: the probe at this layer */
         if (h_sh && !sp_l && !(l20 && cut && cur->empty())) sp_gather_h();
         if (sp_l) {
             ++sp_n;
@@ -13483,7 +13529,10 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                             lin_issue(x, m, L.i_w, n, R(m.xn, r0, n), L.iproj, R(m.iw, r0, n));
                         });
                 });
-                RAD_ISSUE_N(x, m.sp_ag_qr, T * c.q_lora, brows(m.qr, T), RAD_NONE);
+                /* tp8 loop P108 (RSAP probe): qr's gather left out -- q_b still runs over every row (today's work), the rows
+                 * past this rank's quarter on stale qr; only the quarter's attention output is read below */
+                if (rsap_l) ++sp_rq;
+                else RAD_ISSUE_N(x, m.sp_ag_qr, T * c.q_lora, brows(m.qr, T), RAD_NONE);
                 RAD_ISSUE_N(x, m.sp_ag_kv, T * c.head_dim, brows(m.kv, T), RAD_NONE);
                 if (p26w) {
                     RAD_ISSUE_N(x, m.sp_ag_iw, T * c.ih, brows(m.iw, T), RAD_NONE);
@@ -14070,7 +14119,8 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
             if (rad_rank(x) == 0) g_pipe2_attn.fetch_add(1, std::memory_order_relaxed);
         } else if (L.ar_attn && sp_l) {
             /* tp8 loop P20: the all-reduce's first half -- this rank's quarter of the sum, the same fold */
-            RAD_ISSUE_N(x, m.sp_rs_a, T * D, brows(m.attn_out, T), RAD_NONE);
+            if (rsap_l) ++sp_rp;   /* tp8 loop P108 (RSAP probe): left out -- the quarter keeps this rank's own partial */
+            else RAD_ISSUE_N(x, m.sp_rs_a, T * D, brows(m.attn_out, T), RAD_NONE);
         } else if (L.ar_attn)
             whole([&](int64_t r0, int64_t n) { RAD_ISSUE_N(x, L.ar_attn, n * D, R(m.attn_out, r0, n), RAD_NONE); });
         pfl.sub2(l, ds41pfl::kGM);   /* tp8 loop P53: m = post / collapse / norm into the FFN input (+ the ffn mix) */
