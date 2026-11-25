@@ -3629,6 +3629,181 @@ __global__ __launch_bounds__(256) void ds41_index_score_lds_kernel(DsScoreArgs a
     }
 }
 
+/* ---- lever IX-LDSM (tp8 loop R94 / P95, PREFILL round 94; libr4d fn4 ix_lds bit 4 = values 16 .. 63, bit 5 = 64-entry spans):
+ * IX-LDSR2's LDS form rebuilt on the two levers the served WMMA forms carry, at the prefill heights without keep. A workgroup's
+ * span of keys is staged ONCE into LDS for its 16 rows (8 waves x 2 rows): MXFP4 keys unpacked by MXU's branch-free
+ * ds_mx4_unpack8_fast (the bf16 each wave's own unpack gives in ds41_index_score_wm_kernel<HT, false, 1, true>), bf16 keys
+ * copied as stored; every rounding is BFR's select (ds_rbf<1>). Per output the arithmetic of the WMMA form it stands in for
+ * (ix_lds 14 over MXFP4 keys, 6 over bf16 keys): the same q tiles and key tiles into the same 8-step WMMA chain a head tile,
+ * the same epilogue in head order, -inf where that form writes it (past the row's reach, an unmapped entry). A workgroup whose
+ * rows are of more than one sequence reads each row's keys a tile at a time, as the WMMA form does. Why (QUEUE R94 (a), lq316
+ * one card): the served MXFP4 form runs flat at 44.8 / 42.0 TFLOPS from 131k to 917k -- 842 instructions (578 VALU) a
+ * 16-entry tile, each wave unpacking every tile for its own row -- against 56.3 TFLOPS for the bf16 form while its keys sit in
+ * the last-level cache (415 instructions / 267 VALU a tile). EB: entries a workgroup (128 = LDSR2's 34.8 KB of LDS; 64 = 17.4
+ * KB, more workgroups a CU). REVK: the mutation control only (r4d_i9b_mutate 3 with bit 4: the chain reversed, NOT exact). */
+template <bool KMX>
+__device__ __forceinline__ void ds_iwm_load(const uint16_t* kp, int hf, uint4 (&kb)[8]) {
+    if constexpr (KMX) {   /* ds41_index_score_wm_kernel<.., MX = true>'s unpack of this lane's half, word for word */
+        const unsigned char* pb = (const unsigned char*)(kp ? kp : kDsZeroKey);
+        const uint4 c0 = *(const uint4*)(pb + 32 * hf), c1 = *(const uint4*)(pb + 32 * hf + 16);
+        const uint32_t e0 = pb[64 + 2 * hf], e1 = pb[64 + 2 * hf + 1];
+        const uint32_t cw[8] = { c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w };
+        const float s0 = ds_mx4_scale(e0), s1 = ds_mx4_scale(e1);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) kb[i] = ds_mx4_unpack8_fast(cw[i], i < 4 ? s0 : s1);
+    } else {               /* ... its bf16 keys' read */
+        const uint16_t* pk = (kp ? kp : kDsZeroKey) + 64 * hf;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) kb[i] = *(const uint4*)(pk + 8 * i);
+    }
+}
+
+/* lever IX-LDSM's tile loop over one row's span: UNI reads the staged keys (kl / kmap), else each tile's keys from the cache as the
+ * WMMA form does; the rest is ds41_index_score_wm_kernel<HT, false, 1, KMX>'s loop body, instruction for instruction in order. */
+template <int HT, bool KMX, bool REVK, bool UNI>
+__device__ __forceinline__ void ds_iwm_row(const DsScoreArgs& a, float* srow, long jb, long jend, long reach, long dead, int sr, int lane,
+                                           int hf, const uint4 (&qf)[HT][8], const float (&wh)[HT][8], const uint4* kl,
+                                           const unsigned char* kmap) {
+    constexpr int KP = kIwLdsPad;
+    for (long j0 = jb; j0 < jend; j0 += 16) {
+        if (j0 >= reach) {                           /* wave-uniform: the rest is past the row */
+            if (!a.ni)
+                for (long j = j0 + lane; j < jend; j += 32) srow[j * a.scs] = -kDsInf;
+            break;
+        }
+        const long j = j0 + (lane & 15);
+        bool live = j < jend && j < reach;
+        uint4 kb[8];
+        if constexpr (UNI) {
+            const int el = (int)(j0 - jb) + (lane & 15);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) kb[i] = kl[el * KP + 8 * hf + i];
+            live = live && kmap[el] != 0;
+        } else {
+            const uint16_t* kp = live ? ds_iw_key(a, sr, j) : nullptr;
+            ds_iwm_load<KMX>(kp, hf, kb);
+            live = live && kp != nullptr;
+        }
+        ds_v8f d[HT];
+#pragma unroll
+        for (int t = 0; t < HT; ++t) {
+            d[t] = (ds_v8f)(0.0f);
+#pragma unroll
+            for (int ii = 0; ii < 8; ++ii) {
+                const int i = REVK ? 7 - ii : ii;
+                d[t] = ds_wmma(qf[t][i], kb[i], d[t]);
+            }
+        }
+        /* heads 0-7 in lane L, 8-15 in L^16, then 16-23 back in L and 24-31 in L^16 */
+        float acc = 0.0f;
+#pragma unroll
+        for (int t = 0; t < HT; ++t) {
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                if (t + half > 0) acc = ds_xor16(acc);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const float dot = ds_rbf<1>(d[t][e]);
+                    acc = acc + ds_rbf<1>((dot < 0.0f ? 0.0f : dot) * wh[t][e]);
+                }
+            }
+        }
+        if (hf == 1 && j < jend && !(a.ni && j >= dead)) srow[j * a.scs] = live ? ds_rbf<1>(acc) : -kDsInf;
+    }
+}
+
+template <int HT, bool KMX, int EB, bool REVK>
+__global__ __launch_bounds__(256) void ds41_index_score_ldsm_kernel(DsScoreArgs a) { R4D_IKA_ENTRY();
+    constexpr int DM = 128, RPW = kIwLdsRows, KP = kIwLdsPad;
+    static_assert(EB % 16 == 0 && EB <= 128, "a span is whole 16-entry tiles, staged by one pass of 128 thread pairs");
+    __shared__ uint4 kl[EB * KP];
+    __shared__ unsigned char kmap[EB];
+    __shared__ long s_reach[8 * RPW];
+    __shared__ int s_seq[8 * RPW];
+    const int lane = threadIdx.x & 31, hf = lane >> 4;
+    const int wave = __builtin_amdgcn_readfirstlane((int)(threadIdx.x >> 5));
+    const long g0 = (long)blockIdx.y * 8 * RPW;
+    if (threadIdx.x < 8 * RPW) {
+        const long m = g0 + threadIdx.x;
+        const long rc = m < a.M && m < a.Mv ? ((long)a.pos[m * a.ps] + 1) / a.ratio : 0;
+        s_reach[threadIdx.x] = rc;
+        s_seq[threadIdx.x] = rc > 0 ? ds_seq_of_row(a.cu, a.cs, a.S, a.row0 + m) : -1;
+    }
+    __syncthreads();
+    long rwg = 0;
+    int s = -1;
+    bool uni = true;
+    for (int i = 0; i < 8 * RPW; ++i) {
+        rwg = s_reach[i] > rwg ? s_reach[i] : rwg;
+        if (s_seq[i] >= 0) {
+            if (s < 0) s = s_seq[i];
+            else if (s_seq[i] != s) uni = false;
+        }
+    }
+    uni = __builtin_amdgcn_readfirstlane((int)uni) != 0;   /* the same in every lane: a scalar branch below */
+    const long jb = (long)blockIdx.x * EB;
+    const long jend = jb + EB < (long)a.C ? jb + EB : (long)a.C;
+    const long mb = g0 + (long)wave * RPW;
+    if (jb >= rwg) {                                 /* workgroup-uniform: every row past this span */
+        if (!a.ni)
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                const long m = mb + r;
+                if (m >= a.M) continue;
+                float* srow = a.sc + m * a.sr;
+                for (long j = jb + lane; j < jend; j += 32) srow[j * a.scs] = -kDsInf;
+            }
+        return;
+    }
+    if (uni) {                                       /* workgroup-uniform: stage the span's keys, a thread pair a key */
+        const int e = (int)threadIdx.x >> 1, h2 = threadIdx.x & 1;
+        if (e < EB) {
+            const long j = jb + e;
+            const uint16_t* kp = j < jend && j < rwg ? ds_iw_key(a, s, j) : nullptr;
+            uint4 kb[8];
+            ds_iwm_load<KMX>(kp, h2, kb);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) kl[e * KP + 8 * h2 + i] = kb[i];
+            if (h2 == 0) kmap[e] = kp ? 1 : 0;
+        }
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (int r = 0; r < RPW; ++r) {
+        const long m = mb + r;
+        if (m >= a.M) continue;                      /* wave-uniform */
+        float* srow = a.sc + m * a.sr;
+        const long reach = s_reach[wave * RPW + r];
+        if (jb >= reach) {
+            if (!a.ni)
+                for (long j = jb + lane; j < jend; j += 32) srow[j * a.scs] = -kDsInf;
+            continue;
+        }
+        const long dead = a.ni == 2 ? reach - 1 : reach;
+        const int sr = uni ? s : ds_seq_of_row(a.cu, a.cs, a.S, a.row0 + m);
+        uint4 qf[HT][8];
+        float wh[HT][8];
+#pragma unroll
+        for (int t = 0; t < HT; ++t) {
+            const int h = t * 16 + (lane & 15);
+            const uint16_t* qp = a.q + m * a.qr + (long)(h < a.H ? h : 0) * DM + 64 * hf;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                qf[t][i] = *(const uint4*)(qp + 8 * i);
+                if (h >= a.H) qf[t][i] = make_uint4(0u, 0u, 0u, 0u);
+            }
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int hh = t * 16 + 8 * hf + e;
+                wh[t][e] = hh < a.H ? ds_rbf<1>(ds_bf(a.w[m * a.wr + (long)hh * a.wc]) * a.wscale) : 0.0f;
+            }
+        }
+        /* the tile loop in two instantiations, so the staged one carries no global-key path (uni is workgroup-uniform) */
+        if (uni) ds_iwm_row<HT, KMX, REVK, true>(a, srow, jb, jend, reach, dead, sr, lane, hf, qf, wh, kl, kmap);
+        else ds_iwm_row<HT, KMX, REVK, false>(a, srow, jb, jend, reach, dead, sr, lane, hf, qf, wh, kl, kmap);
+    }
+}
+
 /* ================================================================== entry_store, mxfp4 */
 /* entry_store's format mxfp4: one thread a value, a wave a 32-value block, a workgroup a row (n / 32
  * waves): the block's ue8m0 scale by quant_roundtrip's rule from its amax, the e2m1 codes of v /
@@ -3763,17 +3938,21 @@ int ix_env(const char* name) {
     return e && e[0] == '1' && !e[1] ? 1 : 0;
 }
 /* ix_lds's start value: RADIANCE_DS41_IX_LDS = 1 (as before), 2 or 3 (lever IXW below: bit 1), 4 .. 7 (lever BFR, tp8 loop
- * P38: bit 2), 8 .. 15 (lever MXU, tp8 loop LC5 (a): bit 3); anything else 0. */
+ * P38: bit 2), 8 .. 15 (lever MXU, tp8 loop LC5 (a): bit 3), 16 .. 63 (lever IX-LDSM, tp8 loop R94: bits 4 / 5); anything
+ * else 0 (a value of one or two decimal digits, as before for 0 .. 15). */
 int ix_lds_env() {
     const char* e = std::getenv("RADIANCE_DS41_IX_LDS");
     if (!e || !e[0]) return 0;
     if (e[0] >= '1' && e[0] <= '9' && !e[1]) return e[0] - '0';
-    if (e[0] == '1' && e[1] >= '0' && e[1] <= '5' && !e[2]) return 10 + (e[1] - '0');
+    if (e[0] >= '1' && e[0] <= '6' && e[1] >= '0' && e[1] <= '9' && !e[2]) {
+        const int v = 10 * (e[0] - '0') + (e[1] - '0');
+        return v <= 63 ? v : 0;
+    }
     return 0;
 }
 std::atomic<int> g_ix_lds{-1}, g_ix_ni{-1}, g_ix_mut{0};
 std::atomic<long long> g_ix_lds_launch{0}, g_ix_lds_rows{0}, g_ix_ni_launch{0}, g_ix_ni_cand{0}, g_ix_bfr_launch{0},
-    g_ix_mxu_launch{0};
+    g_ix_mxu_launch{0}, g_ix_ldsm_launch{0};
 int ix_lds_on() {
     int v = g_ix_lds.load(std::memory_order_relaxed);
     if (v < 0) {
@@ -3893,6 +4072,37 @@ int index_score_body(const RadArgs* a, RadStream stream) {
     const int ixl = ix_lds_on();
     if ((s.M > kWmRows || (ixl & 2)) && H <= 32 && s.qr % 8 == 0 && aligned(s.q, 16) &&
         (s.M + 7) / 8 <= 65535) {
+        /* lever IX-LDSM (ix_lds bit 4, tp8 loop R94): with BFR (bit 2) and, over MXFP4 keys, MXU (bit 3) set, the LDS form of the
+         * WMMA form those bits pick at the prefill heights without keep -- the same bits (ds41_index_score_ldsm_kernel); bit 5:
+         * 64-entry spans. It counts as an LDS-form launch (rad_ix_stats [0] / [1]) and in [6]. BFR's mutation 6 stays on the
+         * WMMA form; mutation 3 reverses its chain (tests only). */
+        if (!keep && (ixl & 16) && (ixl & 4) && (!s.kmx || (ixl & 8)) && mut != 6 && s.M > kWmRows &&
+            (s.M + 8 * kIwLdsRows - 1) / (8 * kIwLdsRows) <= 65535) {
+            g_ix_lds_launch.fetch_add(1, std::memory_order_relaxed);
+            g_ix_lds_rows.fetch_add(s.Mv, std::memory_order_relaxed);
+            g_ix_ldsm_launch.fetch_add(1, std::memory_order_relaxed);
+            const bool e64 = (ixl & 32) != 0;
+            const unsigned gy = (unsigned)((s.M + 8 * kIwLdsRows - 1) / (8 * kIwLdsRows));
+            const dim3 grid((unsigned)((s.C + (e64 ? 64 : kIwEB) - 1) / (e64 ? 64 : kIwEB)), gy);
+            if (mut == 3 && H > 16 && !e64) {
+                if (s.kmx) return R4D_EMIT(stream, (ds41_index_score_ldsm_kernel<2, true, kIwEB, true>), grid, dim3(256), 0u, s);
+                return R4D_EMIT(stream, (ds41_index_score_ldsm_kernel<2, false, kIwEB, true>), grid, dim3(256), 0u, s);
+            }
+            if (s.kmx) {
+                if (H > 16) {
+                    if (e64) return R4D_EMIT(stream, (ds41_index_score_ldsm_kernel<2, true, 64, false>), grid, dim3(256), 0u, s);
+                    return R4D_EMIT(stream, (ds41_index_score_ldsm_kernel<2, true, kIwEB, false>), grid, dim3(256), 0u, s);
+                }
+                if (e64) return R4D_EMIT(stream, (ds41_index_score_ldsm_kernel<1, true, 64, false>), grid, dim3(256), 0u, s);
+                return R4D_EMIT(stream, (ds41_index_score_ldsm_kernel<1, true, kIwEB, false>), grid, dim3(256), 0u, s);
+            }
+            if (H > 16) {
+                if (e64) return R4D_EMIT(stream, (ds41_index_score_ldsm_kernel<2, false, 64, false>), grid, dim3(256), 0u, s);
+                return R4D_EMIT(stream, (ds41_index_score_ldsm_kernel<2, false, kIwEB, false>), grid, dim3(256), 0u, s);
+            }
+            if (e64) return R4D_EMIT(stream, (ds41_index_score_ldsm_kernel<1, false, 64, false>), grid, dim3(256), 0u, s);
+            return R4D_EMIT(stream, (ds41_index_score_ldsm_kernel<1, false, kIwEB, false>), grid, dim3(256), 0u, s);
+        }
         /* lever IX-LDSR2 (ix_lds bit 0): the LDS form, without keep, over MXFP4 keys -- the same bits */
         if (!keep && s.kmx && (ixl & 1) && s.M > kWmRows && (s.M + 8 * kIwLdsRows - 1) / (8 * kIwLdsRows) <= 65535) {
             g_ix_lds_launch.fetch_add(1, std::memory_order_relaxed);
@@ -5046,7 +5256,7 @@ extern "C" int r4d_rad_ds41_index_score(const RadArgs* a, RadStream stream) {
  * selftest's mutation hook. */
 int r4d_ix_lds_get() { return ix_lds_on(); }
 int r4d_ix_ni_get() { return ix_ni_on(); }
-void r4d_ix_lds_set(int v) { g_ix_lds.store(v >= 0 && v <= 15 ? v : 0, std::memory_order_relaxed); }   /* bit 0 IX-LDSR2, bit 1 IXW, bit 2 BFR, bit 3 MXU */
+void r4d_ix_lds_set(int v) { g_ix_lds.store(v >= 0 && v <= 63 ? v : 0, std::memory_order_relaxed); }   /* bit 0 IX-LDSR2, bit 1 IXW, bit 2 BFR, bit 3 MXU, bit 4 IX-LDSM (bit 5 its 64-entry spans) */
 void r4d_ix_ni_set(int v) { g_ix_ni.store(v ? 1 : 0, std::memory_order_relaxed); }
 extern "C" void r4d_ix_mutate(int which) { g_ix_mut.store(which, std::memory_order_relaxed); }
 #ifdef R4D_EMU_HOST
@@ -5061,7 +5271,8 @@ extern "C" void r4d_emu_mx4_unpack(uint32_t w, uint32_t e, uint32_t* old4, uint3
 /* out[0] LDS-form launches, [1] their rows (the run rows each launch holds), [2] index_score launches under ix_ni, [3]
  * index_candidates launches under ix_ni; every rank's launches summed, cumulative. Returns how many it wrote (4); with
  * n >= 5 also [4] = WMMA-form launches under lever BFR (ix_lds bit 2, tp8 loop P38) and returns 5; with n >= 6 also [5] =
- * WMMA-form launches over MXFP4 keys under lever MXU (ix_lds bit 3, tp8 loop LC5 (a)) and returns 6. */
+ * WMMA-form launches over MXFP4 keys under lever MXU (ix_lds bit 3, tp8 loop LC5 (a)) and returns 6; with n >= 7 also [6] =
+ * launches of lever IX-LDSM's form (ix_lds bit 4, tp8 loop R94; also counted in [0] / [1]) and returns 7. */
 extern "C" int rad_ix_stats(long long* out, int n) {
     if (!out || n < 4) return 0;
     out[0] = g_ix_lds_launch.load(std::memory_order_relaxed);
@@ -5072,7 +5283,9 @@ extern "C" int rad_ix_stats(long long* out, int n) {
     out[4] = g_ix_bfr_launch.load(std::memory_order_relaxed);
     if (n < 6) return 5;
     out[5] = g_ix_mxu_launch.load(std::memory_order_relaxed);
-    return 6;
+    if (n < 7) return 6;
+    out[6] = g_ix_ldsm_launch.load(std::memory_order_relaxed);
+    return 7;
 }
 extern "C" int r4d_rad_ds41_index_candidates(const RadArgs* a, RadStream stream) {
     return index_candidates_body(a, stream);
