@@ -18558,3 +18558,113 @@ TEST(d115_phl_beneath_kvram_keeps_one_process_tokens) {
         }
     }
 }
+
+/* tp8 loop D116 (fn4 pc_entry = core switch 128, lever PCE in process, the leader's): d103's shared-head load through the pair started
+ * WITHOUT RADIANCE_PREFIX_ENTRY_TOKENS, four phases on one start with the AgentX arms' protocol between them (POST the switch, a step to
+ * apply it, read it back, POST /reset_prefix_cache): (A) unset: no entry line; (B) pc_entry 32: the stand-in's cache runs 16-token entries
+ * (its kv_attn block = its lcm), so 32 is either taken at the reset ('16-token entries -> 32 from this reset on') where the chunk
+ * quantum is a multiple of 32, or refused there with init's reason ('does not divide the chunk quantum') -- exactly one of the two;
+ * (C) pc_entry 16 and (D) 0 = the lcm: back to 16 (one 'taken' line after a (B) that took 32, else none). Every reply = one process's
+ * tokens in every phase, at 2 lanes W(0,2) and in BEST's shape (4 lanes BG 2 W(2,4)); both nodes exit 0, no E line; the follower never
+ * takes the switch; the lanes note's D110 line names the entry the cache runs once the switch was POSTed; 4097 is refused by name. */
+TEST(d116_pc_entry_posted_with_a_reset_changes_the_entry_in_one_start_with_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<int32_t> head = prompt_ids(11, 200);
+    std::vector<int32_t> a = head, b = head;
+    for (int32_t t : prompt_ids(12, 150)) a.push_back(t);
+    for (int32_t t : prompt_ids(13, 170)) b.push_back(t);
+    const std::vector<int32_t> tiny = prompt_ids(14, 9);
+    const std::vector<std::string> swa = { "RADIANCE_LLAMA_TEST_SWA=24" };
+    const std::vector<std::string> ck = { "--checkpoint-interval", "64" };
+    std::vector<int32_t> ra, rb, rt;
+    {
+        Serving one;
+        REQUIRE(one.start("", cat({ "--max-num-seqs", "6" }, ck), swa));
+        ra = complete(one.port, a, 24);
+        rb = complete(one.port, b, 24);
+        rt = complete(one.port, tiny, 2);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    CHECK(!ra.empty());
+    CHECK(!rb.empty());
+    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
+                                             "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                                             "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_LONG_BG=2" };
+    struct Arm { const char* name; const char* cut; int lanes; bool best; };
+    for (const Arm m : { Arm{ "2 lanes W(0,2)", "0,2", 2, false }, Arm{ "4 lanes BG 2 W(2,4)", "2,4", 4, true } }) {
+        std::vector<std::string> env = cat(cat(kSplitEnv, swa), { "RADIANCE_PP_NODE_IDLE=1", "RADIANCE_SCHED_PUB_PROMPT=2" });
+        if (m.best) env = cat(env, kBest);
+        Serving sv;
+        REQUIRE(sv.start(m.cut, cat({ "--max-num-seqs", "6", "--pp-lanes", std::to_string(m.lanes) }, ck), env));
+        int differ = 0;
+        auto load = [&] {
+            auto fa = std::async(std::launch::async, [&] { return complete(sv.port, a, 24); });
+            auto fb = std::async(std::launch::async, [&] { return complete(sv.port, b, 24); });
+            const std::vector<int32_t> ga = fa.get(), gb = fb.get();
+            const std::vector<int32_t> ga2 = complete(sv.port, a, 24), gb2 = complete(sv.port, b, 24);
+            differ += (ga == ra ? 0 : 1) + (ga2 == ra ? 0 : 1) + (gb == rb ? 0 : 1) + (gb2 == rb ? 0 : 1);
+        };
+        int lv = -9, fv = -9, fv_b = -9;
+        auto arm = [&](int v) {   /* the agxds.sh protocol: POST, a step that applies it, read back, reset */
+            std::string out;
+            Call cp;
+            CHECK_EQ(cp.send(sv.port, "/admin/fn4", json{ { "pc_entry", v } }.dump()) ? cp.read(&out) : -1, 200);
+            differ += complete(sv.port, tiny, 2) == rt ? 0 : 1;
+            Call g;
+            lv = fv = -9;
+            if (g.send(sv.port, "/admin/fn4", "") && g.read(&out) == 200) {
+                const json j = json::parse(out, nullptr, false);
+                if (j.is_object() && j.contains("switches")) lv = j["switches"].value("pc_entry", -9);
+                if (j.is_object() && j.contains("peer") && j["peer"].contains("switches")) fv = j["peer"]["switches"].value("pc_entry", -9);
+            }
+            CHECK_EQ(lv, v);
+            Call rs;
+            std::string rb2;
+            CHECK(rs.send(sv.port, "/reset_prefix_cache", "") && rs.read(&rb2) == 200);
+        };
+        load();                                  /* (A) unset */
+        const size_t lines_a = count_of(sv.lead.output(), "tp8 loop D116");
+        arm(32);
+        fv_b = fv;
+        load();                                  /* (B) 32: taken or refused by the quantum */
+        arm(16);
+        load();                                  /* (C) 16 = the lcm */
+        arm(0);
+        load();                                  /* (D) 0 = the lcm */
+        {
+            Call bad;
+            std::string out;
+            CHECK_EQ(bad.send(sv.port, "/admin/fn4", json{ { "pc_entry", 4097 } }.dump()) ? bad.read(&out) : -1, 400);
+            CHECK(out.find("pc_entry takes 0") != std::string::npos);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        const size_t took32 = count_of(llog, "prefix cache: 16-token entries -> 32 from this reset on (fn4 pc_entry 32, tp8 loop D116"),
+                     back16 = count_of(llog, "prefix cache: 32-token entries -> 16 from this reset on (fn4 pc_entry 16, tp8 loop D116"),
+                     refused32 = count_of(llog, "prefix cache: fn4 pc_entry 32 not taken at this reset (32 tokens does not divide the chunk quantum"),
+                     anyline = count_of(llog, "tp8 loop D116 = lever PCE in process") + count_of(llog, "not taken at this reset"),
+                     elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
+        long long quantum = -1;
+        if (const size_t q = llog.find("chunk geometry: quantum "); q != std::string::npos) quantum = std::atoll(llog.c_str() + q + 24);
+        std::string note = "-";
+        if (const size_t at = llog.rfind("prefix cache on the step thread (tp8 loop D110"); at != std::string::npos)
+            note = llog.substr(at, llog.find('\n', at) - at);
+        fprintf(stderr, "    D116 %s: %d of 19 replies differ from one process; quantum %lld; pc_entry 32 taken %zu / refused %zu, back to 16 %zu, "
+                        "lines before the first POST %zu; follower's pc_entry %d; E %zu\n      %s\n", m.name, differ, quantum, took32, refused32,
+                back16, lines_a, fv_b, elines, note.substr(0, 700).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK_EQ(lines_a, (size_t)0);
+        CHECK_EQ(took32 + refused32, (size_t)1);
+        CHECK_EQ(back16, took32);                /* 16 after a taken 32: back to the lcm once; (D) 0 = 16: no line */
+        CHECK_EQ(anyline, took32 + refused32 + back16);
+        CHECK(quantum > 0);
+        CHECK_EQ(took32 == 1, quantum > 0 && quantum % 32 == 0);
+        CHECK(fv_b != 32);                       /* the leader's alone */
+        CHECK(note.find("; 16-token entries now (fn4 pc_entry 0, tp8 loop D116)") != std::string::npos);
+    }
+}

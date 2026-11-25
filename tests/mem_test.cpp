@@ -10697,3 +10697,139 @@ TEST(d110_pce_sixteen_token_entries_resume_where_two_token_entries_do) {
                 "16-token entries (%lld entries) as with 2-token ones (%lld)\n", checked, resumed, deep, (long long)B.pc.size(),
                 (long long)A.pc.size());
 }
+
+/* tp8 loop D116 (fn4 pc_entry, lever PCE in process: PrefixCache::set_entry_tokens, the scheduler calls it after a reset's drop): on
+ * d110_pce's DeepSeek geometry (2-token lcm, a linear group, snapshots every 2,048 and fine tails on the 16-token quantum) a cache MADE at
+ * the lcm and switched to 16-token entries on an empty cache serves every follow-up lookup EXACTLY as a cache made with
+ * RADIANCE_PREFIX_ENTRY_TOKENS=16 at start (the same snapshot, attention hit and branch; the same entry count), and so (d110_pce) the
+ * same resume as the 2-token cache; switched back to 0 (the lcm) on an empty cache it serves exactly as the 2-token one again. Refused,
+ * the entry unchanged: a cache that still holds entries; 17 (not a multiple of the lcm), 8192 (above 4096), 4096 (does not divide
+ * the checkpoint interval 2048). */
+TEST(d116_pc_entry_switched_at_a_reset_serves_as_the_start_env_does) {
+    auto build = [](Fixture& g, const char* pce) {
+        if (pce) setenv("RADIANCE_PREFIX_ENTRY_TOKENS", pce, 1); else unsetenv("RADIANCE_PREFIX_ENTRY_TOKENS");
+        g.cfg.vram_kv_mib = 64;
+        g.cfg.checkpoint_interval = 2048;
+        g.cfg.checkpoint_slots = 64;
+        g.cfg.max_seqs = 64;
+        std::vector<KVGroupInfo> gs;
+        gs.push_back(null_group());
+        for (int k = 0; k < 2; ++k) {
+            KVGroupInfo x; x.name = k ? "full2" : "full"; x.decl.kind = RAD_KV_FULL; x.decl.dtype = RAD_BF16; x.decl.n_head_kv = 1;
+            x.decl.head_dim = 8; x.block_size = k ? 2 : 1; x.layers = { 2 * k, 2 * k + 1 }; gs.push_back(x);
+        }
+        { KVGroupInfo x; x.name = "gdn"; x.decl.kind = RAD_KV_LINEAR; x.decl.dtype = RAD_F32; x.decl.n_head_kv = 1;
+          x.decl.state_dim[0] = 4; x.decl.state_dim[1] = 4; x.layers = { 4 }; gs.push_back(x); }
+        const int rc = g.build_groups(gs);
+        unsetenv("RADIANCE_PREFIX_ENTRY_TOKENS");
+        return rc;
+    };
+    Fixture A, B, C;
+    REQUIRE_EQ(build(A, nullptr), RAD_OK);
+    REQUIRE_EQ(build(B, "16"), RAD_OK);
+    REQUIRE_EQ(build(C, nullptr), RAD_OK);
+    REQUIRE_EQ(C.pc.block_size(), 2);
+    REQUIRE_EQ(B.pc.block_size(), 16);
+    const auto root = tok_run(1, 3000);
+    auto conv = [&](int32_t base, int64_t n) {
+        std::vector<int32_t> p(root.begin(), root.end());
+        const auto rest = tok_run(base, (int)(n - (int64_t)root.size()));
+        p.insert(p.end(), rest.begin(), rest.end());
+        return p;
+    };
+    auto key_at = [](const std::vector<int32_t>& t, int64_t pos, int64_t bs) {
+        BlockHash h;
+        for (int64_t b = 0; b < pos / bs; ++b) h = chain_block_hash(h, t.data() + b * bs, (int32_t)bs, nullptr, 0, b * bs);
+        return h;
+    };
+    auto run = [&](Fixture& f, uint64_t id, const std::vector<int32_t>& t, int64_t tail) {
+        CHECK_OK(f.kv.add_sequence(id));
+        CHECK_OK(f.kv.ensure(id, (int64_t)t.size()));
+        const int64_t bs = f.pc.block_size();
+        std::vector<int64_t> at;
+        for (int64_t p = 2048; p < (int64_t)t.size(); p += 2048) at.push_back(p);
+        if (tail > 0) at.push_back(tail);
+        for (int64_t p : at) {
+            int32_t slot = -1;
+            const BlockHash h = key_at(t, p, bs);
+            if (f.pc.reserve_checkpoint(id, p, h, &slot) >= 0 && slot >= 0) f.pc.commit_checkpoint(h);
+        }
+        std::vector<std::vector<int32_t>> bt;
+        for (int32_t g : f.pc.cached_groups()) bt.push_back(f.kv.block_table(id, g));
+        CHECK_OK(f.pc.insert(id, t, {}, bt, (int64_t)t.size()));
+        f.kv.free_sequence(id);
+    };
+    const std::vector<std::pair<int32_t, int64_t>> convs = { { 100000, 9001 }, { 200000, 12345 }, { 300000, 5003 } };
+    auto publish_all = [&](Fixture& f) {
+        uint64_t id = 10;
+        for (const auto& c : convs) {
+            const auto t = conv(c.first, c.second);
+            run(f, id++, t, (c.second - 37) / 16 * 16);
+        }
+    };
+    /* the follow-ups of d110_pce; every field of the two caches' hits equal */
+    auto same_hits = [&](Fixture& x, Fixture& y, int* resumed) {
+        int checked = 0, differ = 0;
+        for (const auto& c : convs) {
+            const auto t = conv(c.first, c.second);
+            for (int64_t cut : { (int64_t)1, (int64_t)7, (int64_t)15, (int64_t)16, (int64_t)17, (int64_t)33, (int64_t)2047, (int64_t)2049 }) {
+                for (int extend = 0; extend < 2; ++extend) {
+                    std::vector<int32_t> q(t.begin(), t.end() - (extend ? 0 : cut));
+                    const auto more = tok_run(900000 + (int32_t)cut * 7, (int)(extend ? cut + 5 : 3));
+                    q.insert(q.end(), more.begin(), more.end());
+                    const CacheHit hx = x.pc.lookup(q, {});
+                    const CacheHit hy = y.pc.lookup(q, {});
+                    const bool same = hx.n_linear_tokens == hy.n_linear_tokens && hx.n_attn_tokens == hy.n_attn_tokens &&
+                                      (hx.checkpoint_slot >= 0) == (hy.checkpoint_slot >= 0) && hx.branch_at == hy.branch_at;
+                    differ += same ? 0 : 1;
+                    if (resumed) *resumed += hx.n_linear_tokens > 0 ? 1 : 0;
+                    ++checked;
+                }
+            }
+        }
+        CHECK_EQ(checked, 3 * 8 * 2);
+        return differ;
+    };
+    std::string why;
+    /* not on a cache that still holds entries: the entry stays, the reason names them */
+    {
+        const auto t = conv(convs[0].first, convs[0].second);
+        run(C, 5, t, 0);
+    }
+    REQUIRE(C.pc.size() > 0);
+    CHECK_EQ(C.pc.set_entry_tokens(16, &why), -1);
+    CHECK(why.find("not empty") != std::string::npos);
+    CHECK_EQ(C.pc.block_size(), 2);
+    /* a reset's drop (the step's hand-outs over first, as between two plans), then the switch */
+    C.pc.begin_step();
+    C.pc.clear();
+    CHECK_EQ(C.pc.size(), 0);
+    CHECK_EQ(C.pc.set_entry_tokens(16, &why), 1);
+    CHECK_EQ(C.pc.block_size(), 16);
+    CHECK_EQ(C.pc.entry_lcm(), 2);
+    CHECK_EQ(C.pc.set_entry_tokens(16, &why), 0);       /* already 16 */
+    for (int64_t bad : { (int64_t)17, (int64_t)8192, (int64_t)4096 }) {
+        why.clear();
+        CHECK_EQ(C.pc.set_entry_tokens(bad, &why), -1);
+        CHECK(!why.empty());
+        CHECK_EQ(C.pc.block_size(), 16);
+    }
+    publish_all(B);
+    publish_all(C);
+    int resumed = 0;
+    CHECK_EQ(same_hits(B, C, &resumed), 0);
+    CHECK(resumed >= 40);
+    CHECK_EQ(B.pc.size(), C.pc.size());
+    /* back to the lcm on an empty cache: the 2-token cache's hits again */
+    C.pc.begin_step();
+    C.pc.clear();
+    CHECK_EQ(C.pc.set_entry_tokens(0, &why), 1);
+    CHECK_EQ(C.pc.block_size(), 2);
+    publish_all(A);
+    publish_all(C);
+    CHECK_EQ(same_hits(A, C, nullptr), 0);
+    CHECK_EQ(A.pc.size(), C.pc.size());
+    std::printf("    d116 pc_entry: a 2-token cache switched to 16 at a reset = the start env's 16-token cache over 48 follow-up lookups (%d "
+                "resume at a snapshot; %lld entries both), and back to the lcm = the 2-token cache (%lld entries); refused on a full "
+                "cache and for 17 / 8192 / 4096\n", resumed, (long long)B.pc.size(), (long long)A.pc.size());
+}
