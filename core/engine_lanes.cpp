@@ -2985,7 +2985,8 @@ int Engine::step_loop_lanes() {
         if (two_in_flight) ++rounds_two;
         /* tp8 loop D120: a held head at its bound goes before this tail's collect (the host waits there for the card); while one is held
          * and this tail's X2 has not landed (the follower runs a long pass ahead of it), the host waits for X2 here in 20-us naps instead of
-         * in the collect, so the head goes at its bound (the bed: d113's 1-ms-bound arm held 150.6 ms in the collect without this) */
+         * in the collect, so the head goes at its bound (host bed: never taken -- 'at the bound while a tail was awaited' 0 in d113 / d117 /
+         * d120: the host backend's collect is synchronous compute after X2 lands, 4-189 ms with a head held; its card effect is unmeasured) */
         if (!dha_pend.empty() && dha_on && !dha_round_end && lsg[(size_t)fifo[pick].first].st == kLsNone) {
             while (!dha_pend.empty() && !x2_landed(fifo[pick].first)) {
                 if (const int rc = dha_release(2); rc < 0) return rc;
