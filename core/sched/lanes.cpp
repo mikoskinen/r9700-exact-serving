@@ -959,6 +959,10 @@ int64_t Scheduler::lane_lba_early(bool hold_prefill, int32_t* capped_at) {
     const int long_bg = fn4::long_bg_lanes(v);
     const bool lbn = fn4::long_bg_lbn(v);
     const bool rbg = fn4::pp_bg_restore() > 0;
+    /* tp8 loop D127 (lever LBL, fn4 pp_lbp + 4): under LBA the last chunk of a prompt whose LBG pieces are in flight takes this early walk
+     * too (lane_split_own's LBL branch, before the admission walk), so a held one leaves the plan's budget to the admissions as LBA's
+     * held chunks do */
+    const bool lbl = fn4::lbp_lbl(fn4::pp_lbp()) && long_bg > 0;
     bool any_dec = false;   /* lane_split_own's LBG walk runs in a MIXED plan only (decode rows beside) */
     for (const StepEntry& e : plan_.e) any_dec = any_dec || !e.is_prefill;
     if (!any_dec) return 0;
@@ -966,10 +970,22 @@ int64_t Scheduler::lane_lba_early(bool hold_prefill, int32_t* capped_at) {
     int64_t rows = 0, lent = 0, held = 0;
     for (size_t ei = 0; ei < plan_.e.size(); ++ei) {
         StepEntry& e = plan_.e[ei];
-        if (!(e.home < 0 && e.is_prefill && !e.produces_token && e.slot >= 0 && (size_t)e.slot < reqs_.size() &&
-              reqs_[(size_t)e.slot] && reqs_[(size_t)e.slot]->req && !e.cr_replay && e.n_spec == 0 && (e.ckpt_restore < 0 || rbg)))
+        const bool base = e.home < 0 && e.is_prefill && e.slot >= 0 && (size_t)e.slot < reqs_.size() && reqs_[(size_t)e.slot] &&
+                          reqs_[(size_t)e.slot]->req && !e.cr_replay && e.n_spec == 0;
+        const bool lbl_e = lbl && base && e.produces_token && e.ckpt_restore < 0 && reqs_[(size_t)e.slot]->lst.long_bg > 0 &&
+                           reqs_[(size_t)e.slot]->lent > 0;
+        if (!lbl_e && !(base && !e.produces_token && (e.ckpt_restore < 0 || rbg)))
             continue;
-        const int got = lane_long_bg(e, long_bg, lbn);
+        int got = lane_long_bg(e, long_bg, lbn);
+        if (lbl_e) {   /* as lane_split_own's LBL branch: lent, else held (pieces run) */
+            if (got == 1) {
+                lanes_->note_lbl_locked(LaneSet::kLblLent);
+                if (reqs_[(size_t)e.slot]->lent_tok) lanes_->note_lbl_locked(LaneSet::kLblTok);
+            } else {
+                lanes_->note_lbl_locked(LaneSet::kLblHeld);
+                got = 2;
+            }
+        }
         if (got <= 0) continue;
         out.push_back(ei);
         rows += e.n_tokens;
@@ -1042,6 +1058,9 @@ void Scheduler::lane_split_own() {
     /* tp8 loop P67 (lever RBG, fn4 pp_bg_restore 1): a follow-up turn's entry WITH its snapshot restore may go to a BG lane too (M8 whole,
      * LBG's first piece), the snapshot pinned until the piece commits */
     const bool rbg = bg && !lanes_->is_bg(lane_) && !lanes_->relay_bg(lane_) && fn4::pp_bg_restore() > 0;
+    /* tp8 loop D127 (lever LBL, fn4 pp_lbp + 4; QUEUE P102 (b)): this decode lane's LAST chunk of a prompt whose LBG pieces are in flight goes
+     * through LBG's walk too (below), never home beside the decode rows */
+    const bool lbl = long_bg > 0 && fn4::lbp_lbl(fn4::pp_lbp());
     bool long_out = false;
     for (size_t ei = 0; ei < plan_.e.size(); ++ei) {
         StepEntry& e = plan_.e[ei];
@@ -1071,6 +1090,35 @@ void Scheduler::lane_split_own() {
             bg_out.push_back(ei);
             long_out = true;
             continue;
+        }
+        /* tp8 loop D127 (lever LBL, fn4 pp_lbp + 4; QUEUE P102 (b), FINDINGS PREFILL NOTE 18:40 25.11.): the LAST chunk (a token-producing
+         * entry) of a prompt LBG has lent pieces of that are still in flight (s.lent > 0: lane_plan_begin bumped n_computed past them, so
+         * this plan cut the rest from there; a piece still in an inbox / the snapshot hold / a lent first-token piece keep the request out
+         * of the plan altogether). Today M8 refuses it while pieces run (lane_split_bg: s.lent > 0) and it runs HOME as a MIXED step beside
+         * this lane's decode rows (M lq333: 116-169 an arm, mean cycle ~730 ms vs ~77 ms decode). Under LBL it goes through LBG's walk
+         * (lane_long_bg: the one-process grid's pieces from its start, the first-token piece last, each with its own snapshot, to the idle
+         * BG lanes after the in-flight ones in position order); with none idle, or a refusal (KV / a BG slab's rows / a piece past the shared
+         * budget), it is HELD out of this step (LBG's 'wait = s.lent > 0') and planned again at the next plan -- bounded by its pieces in
+         * flight: once they commit (s.lent == 0) this branch no longer applies and M8's whole lend / home runs as today. A restore entry or
+         * a cone replay never reaches here (they are first chunks). Order and placement of the prompt's own grid pieces only (rule A). */
+        if (long_bg > 0 && e.home < 0 && e.is_prefill && e.produces_token && e.slot >= 0 && (size_t)e.slot < reqs_.size() &&
+            reqs_[(size_t)e.slot] && reqs_[(size_t)e.slot]->req && !e.cr_replay && e.n_spec == 0 && e.ckpt_restore < 0 &&
+            reqs_[(size_t)e.slot]->lst.long_bg > 0 && reqs_[(size_t)e.slot]->lent > 0) {
+            if (!lbl) {
+                lanes_->note_lbl_locked(LaneSet::kLblHome);   /* today's MIXED last chunk (the paths below run as before) */
+            } else {
+                SchedReq& q = *reqs_[(size_t)e.slot];
+                const int got = lane_long_bg(e, long_bg, lbn);
+                if (got == 1) {
+                    lanes_->note_lbl_locked(LaneSet::kLblLent);
+                    if (q.lent_tok) lanes_->note_lbl_locked(LaneSet::kLblTok);
+                    long_out = true;
+                } else {
+                    lanes_->note_lbl_locked(LaneSet::kLblHeld);   /* 2: LBG's hold; 0 (its early refusals) held the same: pieces run */
+                }
+                bg_out.push_back(ei);
+                continue;
+            }
         }
         /* tp8 prefill P0: every chunk a lane plans of its own prompts, counted for the prompt's line */
         if (e.home < 0 && e.is_prefill && e.slot >= 0 && (size_t)e.slot < reqs_.size() && reqs_[(size_t)e.slot] &&
@@ -1103,9 +1151,17 @@ void Scheduler::lane_split_own() {
             e.slot >= 0 && (size_t)e.slot < reqs_.size() && reqs_[(size_t)e.slot] && reqs_[(size_t)e.slot]->req &&
             !e.cr_replay && e.n_spec == 0 && (e.ckpt_slot < 0 || e.ckpt_tok >= 0)) {
             int bwhy = -1;
+            /* tp8 loop D127 (lever LBL's line, counted either way): the last chunk of an LBG prompt with nothing of it in flight (LBL's
+             * branch above takes the in-flight case) -- lent whole here, or kept home (no BG lane: LBL does not act there) */
+            const bool lbg_last = reqs_[(size_t)e.slot]->lst.long_bg > 0 && reqs_[(size_t)e.slot]->lent == 0;
             /* tp8 loop P77 (lever RBH): a restore no BG lane has room for now is held for one (fn4 pp_bg_restore 2) */
-            if (lane_split_bg(e, &bwhy) || lane_bg_hold(e, bwhy) || (bwhy == LaneSet::kBgRoom && lane_rbh_hold(e))) bg_out.push_back(ei);
-            else p67_kept();
+            if (lane_split_bg(e, &bwhy) || lane_bg_hold(e, bwhy) || (bwhy == LaneSet::kBgRoom && lane_rbh_hold(e))) {
+                bg_out.push_back(ei);
+                if (lbg_last) lanes_->note_lbl_locked(LaneSet::kLblM8);
+            } else {
+                p67_kept();
+                if (lbg_last) lanes_->note_lbl_locked(LaneSet::kLblIdleHome);
+            }
             continue;
         }
         p67_kept();

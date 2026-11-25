@@ -859,6 +859,14 @@
  *                   running LBG prompt of decode lane 0, 1, ..., so a 645k prompt took 71 % of an arm's BG rows and 20-26k cold rests
  *                   behind it waited 47-112 s, 'held 218 plans for a BG lane') = the same pull for the eligible LBG prompt with the
  *                   FEWEST rows left over every decode lane (SRB's order, sched_bi_srpt); ties: lane order, then running order.
+ *                   + 4 (tp8 loop D127, DECODE round 112 = QUEUE P102 (b), lever LBL; 4 / 5 / 6 = LBL alone / with LBP / with LBO): a
+ *                   decode lane's TOKEN-PRODUCING entry (the last chunk) of a prompt whose LBG pieces are in flight (s.lent > 0, or a
+ *                   piece still in a BG inbox, or LBG's snapshot hold) goes through LBG's walk (lane_long_bg) -- its pieces, the token
+ *                   piece last, lent to idle BG lanes on the one-process grid with their own snapshots -- and, when none is idle or a
+ *                   refusal stops the walk, is HELD out of the home's step (planned again at the next plan) instead of running home as
+ *                   a MIXED step beside the lane's decode rows (M lq333: 116-169 such last chunks an arm, 54.7-81.9 lane-s = 25-41 % of
+ *                   the decode lanes' MIXED excess). Nothing of it in flight: M8's whole lend / home as today. Needs pp_long_bg > 0.
+ *                   Order and placement of the prompt's own grid pieces only (rule A).
  *   pp_wait_steal  scheduler, the two-node LEADER (tp8 loop P65, lever WST; 121 here, after pp_long_bg): D = 1 .. 8 -- a decode
  *                   lane's plan first takes FRESH waiting requests (never planned, nothing looked up or held) from the other decode
  *                   lanes' queues while it has a free card for each and the two lanes' live counts (running + waiting) stay within D
@@ -1442,6 +1450,9 @@ int  pp_kvf();
 /* tp8 build lane (pp_lbp, lever LBP): the switch once set, else RADIANCE_PP_LBP at start (1 / 2 on, else 0; 2 = lever LBO's order). The
  * leader's lanes loop, read at every planning round. */
 int  pp_lbp();
+/* tp8 loop D127 (lever LBL = pp_lbp + 4): the pull's own form (0 / 1 LBP / 2 LBO) and whether LBL is on, from a pp_lbp value */
+inline int  lbp_pull_form(int v) { return v > 0 ? (v & 3) : 0; }
+inline bool lbp_lbl(int v) { return v > 0 && (v & 4) != 0; }
 /* Lever TI: the plugin's source of a CONV group's window at a row inside a step (rad_ckpt_conv_src): for rank `rank`, the
  * device address of the step's mapped token ids (one i32 a row, in the batch's row order) and the window's ids `ctx`
  * (conv_width - 1). 1 when a plugin serves it, else 0. */
