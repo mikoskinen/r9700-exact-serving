@@ -2211,7 +2211,13 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
     /* tp8 loop P59 (a): also a prompt of two or more home chunks beside decode rows (a long prompt under load). tp8 loop P98b:
      * also a prompt lever PHL held past the D55b bound -- its rest after the hit is often one home chunk, which printed nothing,
      * so its wait was on no line (PHL off: never set, the same lines as before) */
-    if (s.lst.lent == 0 && refused == 0 && s.lst.mixed < 2 && s.lst.long_held == 0 && s.lst.long_home == 0 && s.lst.lbt_none == 0 && s.lst.kept_restore == 0 &&
+    /* tp8 loop D128 (DECODE round 112, log only): RADIANCE_LOG_STEPS=2 also prints a prompt with ONE MIXED home chunk and nothing else (78 of
+     * lq337 K's 376 decode-lane MIXED steps matched no prompt line) */
+    static const bool one_mixed = [] {
+        const char* e = std::getenv("RADIANCE_LOG_STEPS");
+        return e && e[0] == '2' && !e[1];
+    }();
+    if (s.lst.lent == 0 && refused == 0 && s.lst.mixed < (one_mixed ? 1 : 2) && s.lst.long_held == 0 && s.lst.long_home == 0 && s.lst.lbt_none == 0 && s.lst.kept_restore == 0 &&
         s.lst.hold_ep_lent == 0 && s.lst.hold_ep_home == 0 && s.lst.hxp_rearm == 0 && s.lst.hxp_stood == 0 &&
         s.lst.kept_cr == 0 && s.lst.lent_restore == 0 && s.lst.snap_head == 0 && s.phl_past_us <= 0) { s.lst.t0_us = 0; return; }
     std::string why;

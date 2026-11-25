@@ -19848,7 +19848,8 @@ TEST(lbp_an_idle_bg_lane_pulls_the_next_lbg_piece_and_serves_one_process_tokens)
  * planned home), LBL alone at start / POSTed (pp_lbp 4), LBL + LBP at start (5), LBL + LBO POSTed (6),
  * lever MLN's third BG lane (5 lanes BG 3, LBG 3) with LBL + LBP (5) and LBL alone (4), and lever LBA's form of the kept set
  * (pp_long_bg 1026: LBG 2 + LBA's early walk, where LBL's last chunk takes the early walk before the admissions) as a control (LBP 1, test
- * line) and with LBL + LBP (5); every arm at W(2,3) (a wrap-around cut).
+ * line) and with LBL + LBP (5), and with PREFILL's HXP on top (pp_long_bg 5122, tp8 loop P107: LBL's hold is the in-flight wait, which HXP
+ * leaves alone); every arm at W(2,3) (a wrap-around cut).
  * Claims: one plain process's tokens for every request in every arm; KV copies byte-equal; no lane order break; exits 0; the LBL arms
  * never plan a last chunk home while pieces run (home 0) and, over them, lent + held >= 1; the control prints no LBL line without the test
  * env (unset = today's output). The KL recording at 4 lanes BG 2 W(1,3) with pp_lbp 5 + LBG 2 is one process's. Printed, not claimed
@@ -19913,7 +19914,8 @@ TEST(d127_lbl_the_last_chunk_of_a_prompt_with_lbg_pieces_in_flight_goes_to_a_bg_
                                     Arm{ "MLN 5 lanes BG 3, LBG 3, LBL + LBP (pp_lbp 5)", 5, 3, 5, false, false, true },
                                     Arm{ "MLN 5 lanes BG 3, LBG 3, LBL alone (pp_lbp 4)", 5, 3, 4, false, false, true },
                                     Arm{ "control LBA (pp_long_bg 1026 = the kept set's) + LBP 1 (test line)", 4, 2, 1, false, true, true, 1026 },
-                                    Arm{ "LBA (pp_long_bg 1026) + LBL + LBP (pp_lbp 5)", 4, 2, 5, false, false, true, 1026 } };
+                                    Arm{ "LBA (pp_long_bg 1026) + LBL + LBP (pp_lbp 5)", 4, 2, 5, false, false, true, 1026 },
+                                    Arm{ "LBA + HXP (pp_long_bg 5122, PREFILL's P107) + LBL + LBP (pp_lbp 5)", 4, 2, 5, false, false, true, 5122 } };
     long long acted = 0, home_ctl = 0;
     for (const Arm& arm : arms) {
         std::vector<std::string> env = base;
@@ -19992,5 +19994,81 @@ TEST(d127_lbl_the_last_chunk_of_a_prompt_with_lbg_pieces_in_flight_goes_to_a_bg_
         CHECK_EQ(pr.leader, 0);
         CHECK_EQ(pr.follower, 0);
         CHECK(same);
+    }
+}
+
+/* tp8 loop D128 (DECODE round 112, log only): RADIANCE_LOG_STEPS=2 also names every prompt entry of a lane step past the first 8 (beside
+ * >= 8 decode rows a MIXED step's prompt entries were never shown) and prints the lanes line of a prompt with ONE MIXED home chunk; 1 =
+ * today's lines. Twenty decoders over two lanes (W(1,3)), then two 300-token newcomers that ride MIXED steps beside ~10 decode rows a lane:
+ * tokens are one process's at LOG_STEPS 1 and 2; at 2 some MIXED lane step names an entry [i >= 8] with q > 16 rows (a prompt entry), at 1
+ * no lane step line names an entry past [7]. */
+TEST(d128_log_steps_2_names_every_prompt_entry_of_a_mixed_lane_step) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "24", "--max-num-batched-tokens", "1040", "--max-model-len", "2048" };
+    auto load = [&](int port) {
+        std::vector<std::future<std::vector<int32_t>>> f;
+        for (uint64_t k = 0; k < 20; ++k)
+            f.push_back(std::async(std::launch::async, [port, k] { return complete(port, prompt_ids(12800 + k, 12), 400); }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        for (uint64_t k = 0; k < 2; ++k) {
+            f.push_back(std::async(std::launch::async, [port, k] { return complete(port, prompt_ids(12900 + k, 300), 8); }));
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        std::vector<std::vector<int32_t>> out;
+        for (auto& x : f) out.push_back(x.get());
+        return out;
+    };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", ext));
+        ref = load(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    REQUIRE_EQ(ref.size(), 22u);
+    for (const char* v : { "1", "2" }) {
+        std::vector<std::string> env = kSplitEnv;
+        env.push_back(std::string("RADIANCE_LOG_STEPS=") + v);
+        Serving pp;
+        REQUIRE(pp.start("1,3", cat(ext, { "--pp-lanes", "2" }), env));
+        const std::vector<std::vector<int32_t>> got = load(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        const int lrc = pp.lead.finish(60), frc = pp.fol.finish(30);
+        const std::string llog = pp.lead.output();
+        int differ = 0;
+        for (size_t i = 0; i < ref.size() && i < got.size(); ++i) if (ref[i] != got[i]) ++differ;
+        if (got.size() != ref.size()) differ = 1 << 20;
+        long long past7 = 0, past7_prompt = 0, mixed_wide = 0, one_mixed_lines = 0;
+        /* every leader lane step line: "lane L step N KIND n_seq=S n_tok=T  [i] slot=s q=Q ctx=C ..." */
+        std::istringstream ls(llog);
+        for (std::string line; std::getline(ls, line);) {
+            const size_t at = line.find("I lane ");
+            if (at == std::string::npos || line.find(" step ", at) == std::string::npos) continue;
+            const size_t ns = line.find(" n_seq=", at);
+            if (ns == std::string::npos) continue;
+            if (line.find(" MIXED n_seq=", at) != std::string::npos && std::atoi(line.c_str() + ns + 7) > 8) ++mixed_wide;
+            for (size_t e = line.find("  [", ns); e != std::string::npos; e = line.find("  [", e + 3)) {
+                const int idx = std::atoi(line.c_str() + e + 3);
+                const size_t q = line.find(" q=", e);
+                if (idx < 8 || q == std::string::npos) continue;
+                ++past7;
+                if (std::atoi(line.c_str() + q + 3) > 16) ++past7_prompt;
+            }
+        }
+        for (size_t at = llog.find("lanes: request "); at != std::string::npos; at = llog.find("lanes: request ", at + 1)) {
+            const size_t e = llog.find('\n', at);
+            const std::string l = llog.substr(at, e == std::string::npos ? std::string::npos : e - at);
+            if (l.find("tp8 loop P59: 1 of its") != std::string::npos) ++one_mixed_lines;
+        }
+        fprintf(stderr, "    D128 RADIANCE_LOG_STEPS=%s: %d of %zu requests differ; MIXED lane steps with > 8 rows' sequences %lld; entries past [7] "
+                        "named %lld (prompt entries %lld); lanes lines of one-MIXED-chunk prompts %lld; exit %d / %d\n", v, differ, ref.size(),
+                mixed_wide, past7, past7_prompt, one_mixed_lines, lrc, frc);
+        CHECK_EQ(lrc, 0);
+        CHECK_EQ(frc, 0);
+        CHECK_EQ(differ, 0);
+        if (v[0] == '1') CHECK_EQ(past7, 0LL);   /* today's line: at most 8 entries */
+        else CHECK(past7_prompt >= 1 || mixed_wide == 0);   /* named whenever the bed had a wide MIXED step */
+        if (v[0] == '2') CHECK(mixed_wide >= 1);        /* the bed has the case */
     }
 }

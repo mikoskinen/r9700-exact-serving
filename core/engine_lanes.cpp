@@ -3621,6 +3621,13 @@ int Engine::lane_tail_issue(int lane, const RadBatch* b, StepOut& so, std::vecto
     };
 
     static const bool log_steps = std::getenv("RADIANCE_LOG_STEPS") != nullptr;
+    /* tp8 loop D128 (DECODE round 112, log only): RADIANCE_LOG_STEPS=2 also names every prompt entry past the first 8 (the prompt entries
+     * sit after a MIXED step's decode entries, so beside >= 8 decode rows they were never shown: 62 of lq337 K's 78 MIXED steps that
+     * match no prompt line), in the same '[i] slot= q= ctx=' form; 1 / any other value = today's line */
+    static const bool log_steps_all = [] {
+        const char* e = std::getenv("RADIANCE_LOG_STEPS");
+        return e && e[0] == '2' && !e[1];
+    }();
     if (log_steps) {
         std::string s = fmt("lane %d step %d %s n_seq=%lld n_tok=%lld", lane, b->step,
                             b->phase == RAD_PHASE_PREFILL ? "prefill" : b->phase == RAD_PHASE_DECODE ? "decode" : "MIXED",
@@ -3628,6 +3635,11 @@ int Engine::lane_tail_issue(int lane, const RadBatch* b, StepOut& so, std::vecto
         for (int i = 0; i < b->n_seq && i < 8; ++i)
             s += fmt("  [%d] slot=%d q=%d ctx=%d%s", i, plan.e[(size_t)i].slot, plan.e[(size_t)i].n_tokens,
                      plan.e[(size_t)i].ctx_len, plan.e[(size_t)i].home >= 0 ? fmt(" (lane %d's)", plan.e[(size_t)i].home).c_str() : "");
+        if (log_steps_all)
+            for (int i = 8; i < b->n_seq && (size_t)i < plan.e.size(); ++i)
+                if (plan.e[(size_t)i].is_prefill)
+                    s += fmt("  [%d] slot=%d q=%d ctx=%d%s", i, plan.e[(size_t)i].slot, plan.e[(size_t)i].n_tokens, plan.e[(size_t)i].ctx_len,
+                             plan.e[(size_t)i].home >= 0 ? fmt(" (lane %d's)", plan.e[(size_t)i].home).c_str() : "");
         RAD_INFO("%s", s.c_str());
     }
     if (t_on) phase_mark(PH_PRE);
