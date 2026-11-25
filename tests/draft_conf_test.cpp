@@ -790,7 +790,7 @@ TEST(vlp_table_follows_each_positions_acceptance) {
     CHECK_EQ(dconf::budget_counts_keys(keys, 2, 2, 2, k, pn), 2);
     CHECK(k[0] == 2 && k[1] == 0);
     const std::string j = t.json();
-    CHECK(j.find("\"vl\": {\"prior\": 32, \"half\": 6.554e+04, \"halvings\": 0, \"ver\": [2000, 2000]") != std::string::npos);
+    CHECK(j.find("\"vl\": {\"prior\": 32, \"half\": 65536, \"halvings\": 0, \"ver\": [2000, 2000]") != std::string::npos);
     /* the halving: 65,536 added positions -> every count x 0.5 (the table's rates unchanged, its weight halved) */
     for (int s = 0; s < 32000; ++s) {
         t.proposed(5000 + (uint64_t)s, 3, lg, 2, nullptr, 0, 0, -1);

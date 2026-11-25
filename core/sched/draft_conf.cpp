@@ -572,7 +572,7 @@ std::string Tracker::json() const {
                 if (vp_ver_[j][b] > 0.0) vdeep = j + 1;
         std::vector<double> tab((size_t)(vdeep * kJointBins) + 1);
         vlp_fill(vp_ver_, vp_hit_, vdeep, tab.data());
-        o += ", \"vl\": {\"prior\": " + std::to_string((int)kVlpPrior) + ", \"half\": " + fmt_num(kVlpHalf) +
+        o += ", \"vl\": {\"prior\": " + std::to_string((int)kVlpPrior) + ", \"half\": " + std::to_string((int64_t)kVlpHalf) +
              ", \"halvings\": " + std::to_string(vp_halvings_) + ", \"ver\": [";
         for (int j = 0; j < vdeep; ++j) {
             double v = 0.0;
