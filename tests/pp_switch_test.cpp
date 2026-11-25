@@ -770,6 +770,17 @@ TEST(pp_long_bg_is_the_leaders_alone_after_sched_pub_inc) {
     CHECK_EQ(fn4::long_bg_lba_rows(128), 0);   /* no lanes: refused, nothing */
     CHECK_EQ(fn4::long_bg_lanes(578), 2);      /* 2 + 64 + 4 x 128 */
     CHECK(fn4::long_bg_lbw(578) && !fn4::long_bg_lbt(578) && fn4::long_bg_lbt(594));
+    /* tp8 loop P107: + 4096 (HXP: a time hold's expiry stands for its plan) on any value N >= 1 -- 4098, 4226 (+ LBA k 1), 5122 (the
+     * AgentX arms' 1026 + 4096), 6264 (2168 + 4096: every bit); 4096 alone, 8194 and + 17 x 128 are refused; the other parts read as
+     * without it */
+    for (int v : { 4097, 4098, 4226, 5122, 6264 }) CHECK(fn4::check("pp_long_bg", v, &e));
+    for (int v : { 4096, 4096 + 16, 8194, 4096 + 2 + 17 * 128, 12290 }) CHECK(!fn4::check("pp_long_bg", v, &e));
+    CHECK(e.find("+ 4096 (HXP") != std::string::npos);
+    CHECK(fn4::long_bg_hxp(5122) && !fn4::long_bg_hxp(1026) && !fn4::long_bg_hxp(4096));
+    CHECK_EQ(fn4::long_bg_lanes(5122), 2);
+    CHECK_EQ(fn4::long_bg_lba_rows(5122), fn4::long_bg_lba_rows(1026));
+    CHECK_EQ(fn4::long_bg_lba_rows(4098), 0);
+    CHECK(fn4::long_bg_lbw(6264) && fn4::long_bg_lbt(6264) && fn4::long_bg_lbn(6264) && fn4::long_bg_lba_rows(6264) == 4096);
     CHECK(!fn4::check("pp_long_bg", 9, &e));
     CHECK(e.find("pp_long_bg takes 0") != std::string::npos);
     CHECK(!fn4::check("pp_long_bg", -1, &e));

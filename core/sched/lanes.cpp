@@ -105,8 +105,15 @@ void LaneSet::init(std::vector<Scheduler*> lanes) {
                                         "inbox), so the pieces stay no-span",
                      fn4::long_bg_lba_rows(fn4::pp_long_bg()) > 0
                          ? fmt("; + 128 x %d (tp8 loop P86, LBA): LBG's walk runs before the admission walk, and a walk stopped at a head "
-                               "refused for budget goes on for fresh whole rests of <= %d rows on the rows it took out", fn4::pp_long_bg() >> 7,
-                               fn4::long_bg_lba_rows(fn4::pp_long_bg())).c_str()
+                               "refused for budget goes on for fresh whole rests of <= %d rows on the rows it took out%s",
+                               (fn4::pp_long_bg() & ~4096) >> 7, fn4::long_bg_lba_rows(fn4::pp_long_bg()),
+                               fn4::long_bg_hxp(fn4::pp_long_bg())
+                                   ? "; + 4096 (tp8 loop P107, HXP): a time hold's expiry stands for the rest of its plan (LBA's second "
+                                     "walk runs the chunk home instead of opening a fresh window)"
+                                   : "").c_str()
+                     : fn4::long_bg_hxp(fn4::pp_long_bg())
+                         ? "; + 4096 (tp8 loop P107, HXP): a time hold's expiry stands for the rest of its plan (one walk a plan "
+                           "without LBA: nothing changes)"
                          : "");
         else
             RAD_WARN("lanes: RADIANCE_PP_LONG_BG=%d (tp8 loop P59b) without BG lanes (RADIANCE_PP_BG_LANE): nothing to lend to, a long "
@@ -1436,8 +1443,17 @@ int Scheduler::lane_long_bg(StepEntry& e, int n_bg, bool lbn, bool lbt) {
         if (lbt) return 3;
         /* tp8 loop P67: a restore entry is never held -- it runs home now, as without the lever; tp8 loop P77 (lever RBH, fn4
          * pp_bg_restore 2): held for an idle BG lane instead when nothing refused it (why < 0: none idle), its snapshot pinned */
+        /* tp8 loop P107 (HXP, pp_long_bg + 4096): a time hold whose bound ran out earlier in THIS plan (lever LBA's early walk, then
+         * lane_split_own's: two walks a plan) stays out -- the chunk runs home in this plan, counted once (at the expiry) */
+        const bool expired_here = s.long_exp_tag == plan_tag_;
+        const bool hxp = expired_here && fn4::long_bg_hxp(fn4::pp_long_bg());
         if (rst >= 0) {
-            if (why < 0 && lane_rbh_hold(e)) return 2;
+            if (why < 0 && !hxp && lane_rbh_hold(e)) return 2;
+            if (hxp && why < 0) {
+                ++s.lst.hxp_stood;
+                lanes_->note_hxp_locked(true);
+                return 0;
+            }
             s.long_hold_us = 0;
             ++s.lst.long_home;
             lanes_->note_long_home_locked();
@@ -1448,9 +1464,22 @@ int Scheduler::lane_long_bg(StepEntry& e, int n_bg, bool lbn, bool lbt) {
         bool wait = s.lent > 0;
         /* tp8 loop R79 (lever LBN, pp_long_bg + 32): no time hold -- with nothing of it in flight it runs home at once */
         if (!wait && why < 0 && lanes_->long_hold_ms() > 0 && !lbn) {
-            const int64_t now = mono_us();
-            if (s.long_hold_us <= 0) s.long_hold_us = now > 0 ? now : 1;
+            if (hxp) {   /* tp8 loop P107: the expiry stands */
+                ++s.lst.hxp_stood;
+                lanes_->note_hxp_locked(true);
+                return 0;
+            }
+            const int64_t now = std::max<int64_t>(mono_us(), 1);
+            if (s.long_hold_us <= 0) {
+                s.long_hold_us = now;
+                if (expired_here) {   /* tp8 loop P107: today's form re-arms the window its bound closed in this same plan */
+                    ++s.lst.hxp_rearm;
+                    lanes_->note_hxp_locked(false);
+                }
+            }
             wait = now - s.long_hold_us < lanes_->long_hold_ms() * 1000;
+            if (wait && s.long_ep_us <= 0) s.long_ep_us = now;   /* tp8 loop P107: an episode opens at its first hold */
+            if (!wait) s.long_exp_tag = plan_tag_;                /* tp8 loop P107: the bound ran out in this plan */
         }
         if (wait) {
             ++s.lst.long_held;
@@ -1463,6 +1492,7 @@ int Scheduler::lane_long_bg(StepEntry& e, int n_bg, bool lbn, bool lbt) {
         return 0;
     }
     s.long_hold_us = 0;
+    long_ep_end(s, /*lent=*/true);   /* tp8 loop P107 */
     s.lst.lent += (int32_t)undo.to.size();
     undo.rows = rows;
     undo.tok = tok;
@@ -1807,9 +1837,19 @@ bool Scheduler::lane_rbh_hold(StepEntry& e) {
         rbh_release(s);
         return false;
     }
-    if (s.long_hold_us <= 0) s.long_hold_us = now;
+    /* tp8 loop P107 (HXP, pp_long_bg + 4096): its bound ran out earlier in this plan -- it stays out (home now, as at the expiry) */
+    const bool expired_here = s.long_exp_tag == plan_tag_;
+    if (expired_here && fn4::long_bg_hxp(fn4::pp_long_bg())) return false;
+    if (s.long_hold_us <= 0) {
+        s.long_hold_us = now;
+        if (expired_here && ms > 0) {   /* tp8 loop P107: today's form re-arms the window its bound closed in this same plan */
+            ++s.lst.hxp_rearm;
+            lanes_->note_hxp_locked(false);
+        }
+    }
     if (ms <= 0 || now - s.long_hold_us >= ms * 1000) {   /* the bound ran out: home now, as at 1 (its pin: Scheduler::step's P77 loop) */
         s.long_hold_us = 0;
+        if (ms > 0) s.long_exp_tag = plan_tag_;   /* tp8 loop P107 */
         return false;
     }
     if (s.rbh_pin < 0) {
@@ -1821,6 +1861,7 @@ bool Scheduler::lane_rbh_hold(StepEntry& e) {
         lanes_->note_rbh_pin_locked(true);
     }
     s.ckpt_src = rst;   /* the next plan's entry restores (scheduler.cpp: e.ckpt_restore = s.ckpt_src) */
+    if (s.long_ep_us <= 0) s.long_ep_us = now;   /* tp8 loop P107: an episode opens at its first hold */
     ++s.lst.rbh_held;
     if (lanes_->note_rbh_held_locked())
         RAD_INFO("lanes: lever RBH (fn4 pp_bg_restore 2, tp8 loop P77): request %llu's restore entry [%d, %d) beside lane %d's decode rows "
@@ -1840,7 +1881,18 @@ void Scheduler::rbh_lent(SchedReq& s, int32_t rst) {
     if (s.rbh_pin < 0 || s.rbh_pin != rst) return;
     rbh_release(s);
     s.long_hold_us = 0;
+    long_ep_end(s, /*lent=*/true);   /* tp8 loop P107 */
     if (lanes_) lanes_->note_rbh_lent_locked();
+}
+
+/* tp8 loop P107 (scheduler.h). The lock is held. */
+void Scheduler::long_ep_end(SchedReq& s, bool lent) {
+    if (s.long_ep_us <= 0) return;
+    const int64_t us = std::max<int64_t>(0, mono_us() - s.long_ep_us);
+    s.long_ep_us = 0;
+    ++(lent ? s.lst.hold_ep_lent : s.lst.hold_ep_home);
+    s.lst.hold_ep_max_us = std::max(s.lst.hold_ep_max_us, us);
+    if (lanes_) lanes_->note_hold_ep_locked(lent, us, us > 2 * lanes_->long_hold_ms() * 1000);
 }
 
 /* tp8 dev M8: the entries lane_split_bg lent whole leave this lane's plan (prompt entries sit after the decode entries, so
@@ -2099,6 +2151,7 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
      * also a prompt lever PHL held past the D55b bound -- its rest after the hit is often one home chunk, which printed nothing,
      * so its wait was on no line (PHL off: never set, the same lines as before) */
     if (s.lst.lent == 0 && refused == 0 && s.lst.mixed < 2 && s.lst.long_held == 0 && s.lst.long_home == 0 && s.lst.lbt_none == 0 && s.lst.kept_restore == 0 &&
+        s.lst.hold_ep_lent == 0 && s.lst.hold_ep_home == 0 && s.lst.hxp_rearm == 0 && s.lst.hxp_stood == 0 &&
         s.lst.kept_cr == 0 && s.lst.lent_restore == 0 && s.lst.snap_head == 0 && s.phl_past_us <= 0) { s.lst.t0_us = 0; return; }
     std::string why;
     for (int k = 0; k < LaneSet::kWhyN; ++k)
@@ -2178,6 +2231,12 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
     if (s.lst.hold_n > 0)
         p70 += fmt("; tp8 loop P70: its sequence held %.1f ms for %d lent snapshot commit(s)", (double)s.lst.hold_us / 1000.0,
                    (int)s.lst.hold_n);
+    /* tp8 loop P107: its LBG / RBH time-hold episodes (first hold to lend / home), the longest, re-armed / stood expiries */
+    if (s.lst.hold_ep_lent || s.lst.hold_ep_home || s.lst.hxp_rearm || s.lst.hxp_stood)
+        p70 += fmt("; tp8 loop P107: %d time-hold episode(s) ended lent / %d home, the longest %.1f ms (bound %lld ms); %d hold(s) re-armed "
+                   "in the plan their bound ran out in, %d expiry(ies) stood for their plan (HXP, fn4 pp_long_bg + 4096)",
+                   (int)s.lst.hold_ep_lent, (int)s.lst.hold_ep_home, (double)s.lst.hold_ep_max_us / 1000.0,
+                   lanes_ ? (long long)lanes_->long_hold_ms() : -1LL, (int)s.lst.hxp_rearm, (int)s.lst.hxp_stood);
     /* tp8 loop P86 (lever LBA): an LBA ask past a head refused for budget admitted it */
     if (s.lst.lba > 0) p70 += "; tp8 loop P86: admitted past a head refused for budget (lever LBA, fn4 pp_long_bg + 128 x k)";
     /* tp8 loop P87 (lever SRB, fn4 sched_bi_srpt): admitted as the rule's choice ahead of the queue's order / a running prefill, and the
