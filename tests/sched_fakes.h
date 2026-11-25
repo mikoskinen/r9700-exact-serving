@@ -268,10 +268,15 @@ struct FakeKV : IKVManager {
         if (slide && n > it->second.n) recycle(id, it->second, it->second.n);
         return grow(id, n);
     }
+    /* tp8 loop D119 (tests only): group `refuse_group` refuses every growth of sequence `refuse_id` -- a window's blocks / a state
+     * slot no prefix-cache eviction frees (0 = none) */
+    uint64_t refuse_id = 0;
+    int32_t refuse_group = -1;
     int grow(uint64_t id, int64_t n) {
         auto it = seqs.find(id);
         if (it == seqs.end()) return RAD_E_NOTFOUND;
         Seq& q = it->second;
+        if (refuse_id && id == refuse_id && refuse_group >= 0 && n > q.n) return RAD_E_FULL;
         /* All or nothing, as KVManager: a partial grow would leave the sequence holding blocks it
          * cannot use, and the caller unable to tell whether preempting would help. A state slot
          * is checked here too, before any block is taken. */
@@ -359,6 +364,9 @@ struct FakeKV : IKVManager {
         if (it == seqs.end()) return false;
         const Seq& q = it->second;
         if (n <= q.n) return true;
+        /* tp8 loop D119: a test's non-cached group that refuses this sequence's growth (see grow) */
+        if (refuse_id && id == refuse_id && refuse_group >= 0 && std::find(skip.begin(), skip.end(), refuse_group) == skip.end())
+            return false;
         for (size_t i = 0; i < gs.size(); ++i) {
             if (std::find(skip.begin(), skip.end(), (int32_t)i) != skip.end()) continue;
             if (geom.g[i].paged) {

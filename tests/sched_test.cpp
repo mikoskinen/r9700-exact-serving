@@ -20261,6 +20261,142 @@ TEST(guc_a_preempted_recompute_short_of_a_slot_asks_no_eviction) {
     CHECK(g29.rows == g13.rows);                     /* the same plans */
 }
 
+/* tp8 loop D119 (RADIANCE_SCHED_ADMIT_GATE bit 32, GUC at the grow and NOA sites): lq328-rel (the release point) dropped 983,040
+ * cached entries in 15 bursts while the 645k pair prefilled -- grow 512 calls / 131,072 entries and lever NOA 3,328 / 851,968 = 2 and
+ * 13 attempts of all 256 rounds each, every one refused to the end (a window's blocks, which no eviction frees) -- and three sessions
+ * in a pause then missed whole (1007f04d t75, 00ca01c4 t27, 117ebe75 t23: +0.455 M prompt rows). Here a group the cache does not
+ * index (the fixture's gdn state group) refuses one request's growth while the cache holds 100 cache-only blocks:
+ * (a) the grow site -- a running 2,000-token prompt B beside decoders: 13 / 29 (GUC as built) evict at the grow site (the cache
+ * drained for nothing), 61 (+ 32) asks none, counts it, and B is preempted / waits exactly as under 29 (the same plans);
+ * (b) lever NOA's site -- a 4,419-token newcomer's later pieces beside a 40,000-token prompt (sched_noa 2, bi_chunk 3): its pieces
+ * refused -> 29 evicts at NOA's site, 61 asks none, the same plans. Control: no refusal -> 61 = 29 in evictions and plans. */
+TEST(d119_guc_bit32_asks_no_eviction_at_the_grow_and_noa_sites_where_a_group_no_eviction_frees_refuses) {
+    struct Env { ~Env() { unsetenv("RADIANCE_SCHED_ADMIT_GATE"); } } env;
+    struct Out { int64_t grow_n = 0, noa_n = 0, evicted = 0, guc_grow = 0, guc_noa = 0; std::vector<std::string> plans; int b_state = -1; };
+    auto plan_key = [](const Fixture& f) {
+        std::string k;
+        for (const StepEntry& e : f.sch.plan().e) k += std::to_string(e.seq) + ":" + std::to_string(e.ctx_len) + "+" + std::to_string(e.n_tokens) + " ";
+        return k;
+    };
+    /* (a) the grow site */
+    auto run_grow = [&](const char* mode, bool refuse, Out* o) {
+        setenv("RADIANCE_SCHED_ADMIT_GATE", mode, 1);
+        Fixture f;
+        f.build(/*blocks=*/600, /*states=*/8, /*max_tok=*/512, /*max_ctx=*/32768);
+        f.prog.meta.n_ctx_train = 32768;
+        f.cfg.max_seqs = 8;
+        CHECK_OK(f.start());
+        f.submit(64, /*max_tokens=*/200, /*priority=*/5);
+        f.submit(64, /*max_tokens=*/200, /*priority=*/5);
+        const uint64_t b = f.submit(2000, 8);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        f.pc.seed(100 * 16);
+        f.pc.held = 100 * 16;
+        f.pc.evict_grant = 1 << 20;
+        f.pc.evict_frees = true;
+        if (refuse) { f.kv.refuse_id = b; f.kv.refuse_group = 1; }   /* gdn: a state group, not one the cache indexes */
+        const Scheduler::AdmitCounts c0 = f.sch.admit_counts();
+        const int64_t ed0 = f.pc.evicted;
+        for (int k = 0; k < 6; ++k) {
+            REQUIRE(f.sch.step() != nullptr);
+            o->plans.push_back(plan_key(f));
+            f.commit_plain();
+        }
+        const Scheduler::AdmitCounts c1 = f.sch.admit_counts();
+        o->grow_n = c1.ev_n[Scheduler::kEvGrow] - c0.ev_n[Scheduler::kEvGrow];
+        o->noa_n = c1.ev_n[Scheduler::kEvNoa] - c0.ev_n[Scheduler::kEvNoa];
+        o->evicted = f.pc.evicted - ed0;
+        o->guc_grow = c1.guc[3];
+        o->b_state = f.sch.find(b) ? (int)f.sch.find(b)->state : -1;
+    };
+    Out g29, g61, c29, c61;
+    run_grow("29", true, &g29);
+    run_grow("61", true, &g61);
+    run_grow("29", false, &c29);
+    run_grow("61", false, &c61);
+    fprintf(stderr, "    D119 grow site, B's growth refused by a state group: 29 %lld grow evict calls / %lld entries, B state %d; 61 %lld / %lld, "
+                    "GUC grow %lld, B state %d; control 29 %lld / 61 %lld\n", (long long)g29.grow_n, (long long)g29.evicted, g29.b_state,
+            (long long)g61.grow_n, (long long)g61.evicted, (long long)g61.guc_grow, g61.b_state, (long long)c29.grow_n, (long long)c61.grow_n);
+    CHECK(g29.grow_n >= 1);                          /* today: rounds for nothing ... */
+    CHECK_EQ(g29.evicted, 100);                      /* ... the whole cache given back */
+    CHECK_EQ(g61.grow_n, 0);                         /* bit 32: none asked */
+    CHECK_EQ(g61.evicted, 0);
+    CHECK(g61.guc_grow >= 1);
+    CHECK_EQ(g29.guc_grow, 0);
+    CHECK_EQ(g61.b_state, g29.b_state);              /* the same outcome for B */
+    CHECK(g61.plans == g29.plans);                   /* the same plans */
+    CHECK_EQ(c61.grow_n, c29.grow_n);                /* control: nothing refused -> as 29 */
+    CHECK_EQ(c61.evicted, c29.evicted);
+    CHECK(c61.plans == c29.plans);
+    /* (b) lever NOA's site */
+    auto run_noa = [&](const char* mode, bool refuse, Out* o) {
+        setenv("RADIANCE_SCHED_ADMIT_GATE", mode, 1);
+        DstSwitches restore;
+        Fixture f;
+        f.build(8192, /*states=*/64, /*max_tok=*/4160, /*max_ctx=*/60000);
+        f.cfg.checkpoint_interval = 2048;
+        f.cfg.prefill_span = 2;
+        f.cfg.prefill_interleave = 8;
+        f.cfg.prefix_exact = true;
+        CHECK_OK(f.start());
+        f.sch.set_stage_rows(1024);
+        f.sch.set_span_min(16384);
+        CHECK(DstSwitches::set("sched_bi_chunk", 3));
+        CHECK(DstSwitches::set("sched_noa", 2));
+        for (int d = 0; d < 4; ++d) f.submit(100, 4000);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(11);
+        f.submit(40000, 2);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(11);
+        const uint64_t n = f.submit(4419, 4);
+        f.pc.seed(100 * 16);
+        f.pc.held = 100 * 16;
+        f.pc.evict_grant = 1 << 20;
+        f.pc.evict_frees = true;
+        const Scheduler::AdmitCounts c0 = f.sch.admit_counts();
+        const int64_t ed0 = f.pc.evicted;
+        bool armed = false;
+        for (int k = 0; k < 40; ++k) {
+            const Request* rn = f.sch.find(n);
+            if (refuse && !armed && rn && rn->state == ReqState::Running && rn->n_computed > 0) {   /* after its first piece */
+                f.kv.refuse_id = n;
+                f.kv.refuse_group = 1;
+                armed = true;
+            }
+            if (!f.sch.step()) break;
+            o->plans.push_back(plan_key(f));
+            f.commit_plain(11);
+        }
+        const Scheduler::AdmitCounts c1 = f.sch.admit_counts();
+        o->grow_n = c1.ev_n[Scheduler::kEvGrow] - c0.ev_n[Scheduler::kEvGrow];
+        o->noa_n = c1.ev_n[Scheduler::kEvNoa] - c0.ev_n[Scheduler::kEvNoa];
+        o->evicted = f.pc.evicted - ed0;
+        o->guc_grow = c1.guc[3];
+        o->guc_noa = c1.guc[4];
+    };
+    Out n29, n61, m29, m61;
+    run_noa("29", true, &n29);
+    run_noa("61", true, &n61);
+    run_noa("29", false, &m29);
+    run_noa("61", false, &m61);
+    fprintf(stderr, "    D119 NOA site, the 4,419-token newcomer's later pieces refused: 29 %lld NOA / %lld grow evict calls, %lld entries; 61 %lld / %lld, "
+                    "%lld, GUC noa %lld / grow %lld; control 29 %lld / 61 %lld NOA calls\n", (long long)n29.noa_n, (long long)n29.grow_n,
+            (long long)n29.evicted, (long long)n61.noa_n, (long long)n61.grow_n, (long long)n61.evicted, (long long)n61.guc_noa,
+            (long long)n61.guc_grow, (long long)m29.noa_n, (long long)m61.noa_n);
+    CHECK(n29.noa_n + n29.grow_n >= 1);              /* today: rounds at NOA's (and the grow) site for nothing */
+    CHECK(n29.evicted > 0);
+    CHECK_EQ(n61.noa_n, 0);                          /* bit 32: none at either site */
+    CHECK_EQ(n61.grow_n, 0);
+    CHECK_EQ(n61.evicted, 0);
+    CHECK(n61.guc_noa + n61.guc_grow >= 1);
+    CHECK(n61.plans == n29.plans);                   /* the same plans */
+    CHECK_EQ(m61.noa_n, m29.noa_n);                  /* control */
+    CHECK_EQ(m61.evicted, m29.evicted);
+    CHECK(m61.plans == m29.plans);
+}
+
 TEST(gev_the_room_gate_asks_the_cache_for_its_shortfall_in_one_call) {
     struct Env { ~Env() { unsetenv("RADIANCE_SCHED_ADMIT_GATE"); } } env;
     struct Out { int64_t evict_calls = 0, evicted = 0, plan_rows = 0; int b_state = -1; };

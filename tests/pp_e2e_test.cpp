@@ -13340,7 +13340,8 @@ TEST(d88_agr_at_the_pools_ceiling_keeps_the_cache_and_one_process_tokens) {
         for (size_t i = 0; i < ref.tok.size(); ++i) { CHECK_EQ(ref.status[i], 200); CHECK(!ref.tok[i].empty()); }
         /* tp8 loop D92 (COORD 05:06, the pair's F87): + "4" = lever GEV alone (the room gate asks the cache for its shortfall in one
          * call: L reaches the gate, which evicts as unset does but in one ask a round) and "7" = AGR 3 + GEV (BEST's AgentX form) */
-        for (const char* gate : { "", "1", "3", "4", "7" }) {
+        /* tp8 loop D119: + "29" (the release form's gate: AGR 13 + GUC) and "61" (+ bit 32: GUC at the grow and NOA sites) */
+        for (const char* gate : { "", "1", "3", "4", "7", "29", "61" }) {
             std::vector<std::string> fenv = cat(env, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(hi) });
             if (*gate) fenv.push_back(std::string("RADIANCE_SCHED_ADMIT_GATE=") + gate);
             if (*gate) fenv.push_back("RADIANCE_LOG_STEP_HOST=0");   /* the counts' lines (one process: step-host's) */
@@ -18863,3 +18864,122 @@ TEST(d117_pp_dha_holds_bg_heads_without_the_lso_ring_and_keeps_one_process_token
     CHECK(held_on > 0);
     CHECK(ahead_kv16 > 0);
 }
+
+/* tp8 loop D118 (zero code, DECODE round 104): fn4 pp_merge bit 64 (tp8 MERGE, "decode tails first": with RADIANCE_PP_READY_FIRST=1 a
+ * decode-only step whose X2 landed takes its tail before a long pass's even when that pass's X2 landed too; no merge bit = the lanes never
+ * merge) beneath the AgentX release form's set, alone and stacked with lever DHA without the ring (D117, fn4 pp_dha 1) -- the two order-of-
+ * issue levers on rank 0's stream, tails and heads. d113's bed through the server (six-layer llama, W(2,4) 4 lanes BG 2, the KV copy + its
+ * check every 16 steps, deferred, today's AgentX set, NO RADIANCE_PP_LEAD_SEG): t64 (pp_merge 64 POSTed), ht (pp_dha 1 + pp_merge 64
+ * POSTed), t64-env (RADIANCE_PP_MERGE=64 on both nodes, 3 lanes BG 1 W(1,3)) and the control. Claims: every request = one plain process's
+ * tokens; KV-copy checks > 0 with 0 differ; no E line; both nodes exit 0; the leader's merge line names pp_merge=64 where set and counts
+ * no merge (bit 64 alone never merges); 'decode tails before a landed long pass' > 0 over the t64 arms (the reordered path ran) and 0 in
+ * the control; DHA held > 0 in ht with every held head issued. */
+TEST(d118_decode_tails_first_beneath_the_release_form_alone_and_with_dha_keeps_one_process_tokens) {
+    REQUIRE(world6().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "256", "--max-model-len", "4096" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        one.model = world6().llama_rad;
+        REQUIRE(one.start("", ext));
+        ref = d95_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    REQUIRE(!ref.empty());
+    const std::vector<std::string> agx = { "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_SNAP_HEAD=1", "RADIANCE_PP_WAIT_STEAL=770",
+                                           "RADIANCE_SCHED_ADMIT_GATE=29", "RADIANCE_PC_WALK_SKIP=1", "RADIANCE_PC_KEEP=17", "RADIANCE_PC_MISS=1",
+                                           "RADIANCE_PREFIX_EXACT=5", "RADIANCE_SCHED_BI_SRPT=20000", "RADIANCE_SCHED_SRB_SEAT=1",
+                                           "RADIANCE_STEP_NULL_BT=1", "RADIANCE_PP_BG_ROWS=2", "RADIANCE_PP_LANE_ROWS=2",
+                                           "RADIANCE_PREFIX_UNREST=3", "RADIANCE_TAPE_CAP=256" };
+    /* post: the switches POSTed before the load (the AgentX arms' protocol); env: RADIANCE_PP_MERGE on both nodes */
+    struct Arm { const char* name; const char* cut; int lanes, bg; const char* post; int env_merge; int merge, dha; };
+    long long tf_on = 0, tf_ctl = -1, held_ht = 0;
+    for (const Arm a : { Arm{ "t64", "2,4", 4, 2, "{\"pp_merge\": 64}", 0, 64, 0 },
+                         Arm{ "ht", "2,4", 4, 2, "{\"pp_merge\": 64, \"pp_dha\": 1}", 0, 64, 1 },
+                         Arm{ "t64-env-l3", "1,3", 3, 1, nullptr, 64, 64, 0 },
+                         Arm{ "control", "2,4", 4, 2, nullptr, 0, 0, 0 } }) {
+        std::vector<std::string> env = kSplitEnv;
+        for (const char* v : { "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1",
+                               "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_TEST_WAIT_MS=15", "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_LONG_BG=130",
+                               "RADIANCE_PP_KV_CHECK=16", "RADIANCE_PP_KV_CHECK_DEFER=1", "RADIANCE_PP_MERGE_LINE_S=1" })
+            env.push_back(v);
+        env.push_back("RADIANCE_PP_BG_LANE=" + std::to_string(a.bg));
+        if (a.env_merge) env.push_back("RADIANCE_PP_MERGE=" + std::to_string(a.env_merge));
+        env = cat(env, agx);
+        Serving pp;
+        pp.model = world6().llama_rad;
+        REQUIRE(pp.start(a.cut, cat(ext, { "--pp-lanes", std::to_string(a.lanes) }), env));
+        int lv_m = -9, lv_d = -9;
+        if (a.post) {   /* POST, a step that applies it, read back */
+            std::string out;
+            Call cp;
+            CHECK_EQ(cp.send(pp.port, "/admin/fn4", a.post) ? cp.read(&out) : -1, 200);
+            (void)complete(pp.port, prompt_ids(14, 9), 2);
+            Call g;
+            if (g.send(pp.port, "/admin/fn4", "") && g.read(&out) == 200) {
+                const json j = json::parse(out, nullptr, false);
+                if (j.is_object() && j.contains("switches")) {
+                    lv_m = j["switches"].value("pp_merge", -9);
+                    lv_d = j["switches"].value("pp_dha", -9);
+                }
+            }
+            CHECK_EQ(lv_m, a.merge);
+            CHECK_EQ(lv_d, a.dha);
+        }
+        const std::vector<std::vector<int32_t>> got = d95_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        CHECK_EQ(pp.lead.finish(60), 0);
+        CHECK_EQ(pp.fol.finish(30), 0);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long checks = -1, kdiff = -1, merges = -1, tf = -1, held = -1, issued = -1;
+        if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+            if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+        std::string mline;
+        const std::string mkey = "two-node pipeline: merge over the run (fn4 pp_merge=";   /* the stop line */
+        if (const size_t at = llog.rfind(mkey); at != std::string::npos) {
+            mline = llog.substr(at, llog.find('\n', at) - at);
+            if (const size_t q = mline.find("tp8 MERGE): "); q != std::string::npos) merges = std::atoll(mline.c_str() + q + 12);
+            const std::string tk = "decode tails before a landed long pass ";
+            if (const size_t q = mline.find(tk); q != std::string::npos) tf = std::atoll(mline.c_str() + q + tk.size());
+        }
+        const bool merge_named = mline.find("fn4 pp_merge=" + std::to_string(a.merge) + ",") != std::string::npos;
+        const std::string dkey = "lever DHA (pp_lead_seg + 2097152, tp8 loop D113): ";
+        if (const size_t at = llog.rfind(dkey); at != std::string::npos)
+            (void)std::sscanf(llog.c_str() + at + dkey.size(), "%lld steps' heads held behind ready decode tails (BG steps and the "
+                              "prompt-carrying steps planned behind them), %lld issued", &held, &issued);
+        const size_t elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
+        fprintf(stderr, "    D118 %-10s W(%s) %d lanes BG %d (%s): %d of %zu requests differ; KV-copy checks %lld, %lld differ; E %zu; POST read back "
+                        "pp_merge %d / pp_dha %d; merge line pp_merge=%d named %d, merges %lld, decode tails before a landed long pass %lld; DHA held %lld, "
+                        "issued %lld\n", a.name, a.cut, a.lanes, a.bg, a.post ? a.post : a.env_merge ? "RADIANCE_PP_MERGE=64" : "control", differ,
+                ref.size(), checks, kdiff, elines, lv_m, lv_d, a.merge, (int)merge_named, merges, tf, held, issued);
+        if (differ || kdiff || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK(checks > 0);
+        CHECK_EQ(kdiff, 0LL);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(merge_named);
+        CHECK_EQ(merges, 0LL);   /* bit 64 alone never merges the lanes */
+        if (a.merge) tf_on += std::max(0LL, tf); else tf_ctl = tf;
+        if (a.dha) {
+            CHECK(held > 0);
+            CHECK_EQ(issued, held);
+            held_ht += std::max(0LL, held);
+        } else {
+            CHECK_EQ(held, -1LL);   /* no DHA line without the rule */
+        }
+    }
+    fprintf(stderr, "    D118: decode tails before a landed long pass over the bit-64 arms %lld (control %lld); DHA heads held in ht %lld\n", tf_on, tf_ctl,
+            held_ht);
+    CHECK(tf_on > 0);
+    CHECK_EQ(tf_ctl, 0LL);
+    CHECK(held_ht > 0);
+}
+
