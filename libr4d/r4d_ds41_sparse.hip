@@ -888,6 +888,196 @@ __global__ __launch_bounds__(kDsSelThreads) void ds41_index_topk_kernel(DsTopkAr
     }
 }
 
+/* ------------------------------------------------------------------ lever TK2 (tp8 loop P99)
+ * index_topk's one-block-a-row kernel over a row of more than kDsCacheUse keys reads the row FOUR times: three radix
+ * histograms (11 / 11 / 10 bits) and the emit walk (at 917k context, ratio 2: 1.88 GB a 1,024-row plane a pass, ~530 GB/s
+ * = DRAM-bound on one card, lq316). Under libr4d fn4 ix_lds bit 6 (64) it runs ds41_index_topk_tk2_kernel instead: after a
+ * histogram pass the keys whose top bits are at or above the K-th key's digit so far -- every taken key and the K-th
+ * key's bucket, counted exactly by that histogram as (K - need) + hist[digit] -- are compacted in index order (a block
+ * scan) into the LDS cache as (key, index) pairs when they fit kDsTk2Pairs; the remaining passes and the emit then run on
+ * those pairs. Compacted after pass 0 (11 bits): 2 plane reads; else after pass 1 (22 bits): 3; else today's 4 reads.
+ * The same selection, bit for bit (rule A): a key left out is below the K-th key's prefix, so it is below the K-th key
+ * (never taken, neither > T nor == T) and the passes after the compaction filter it out anyway ((key >> hi) == prefix);
+ * the pairs keep index order, so the emit's ranks (gt, then the lowest-indexed == T) and positions are the full walk's.
+ * A compaction whose count is not the histogram's (never, by the arithmetic above) is discarded: the row goes on from the
+ * plane as today. Rows of at most kDsCacheUse keys run exactly as the stock kernel's (the cache holds them). */
+constexpr int kDsTk2Pairs = kDsCache / 2;            /* (key, index) pairs in the cache: keys [0, 4096), indices after */
+
+/* The keys of `get` with key != 0 and (key >> shift) >= prefix, in index order, into cache[0, m) and their indices into
+ * cache[kDsTk2Pairs, kDsTk2Pairs + m); `want` = the count the histogram gave. Returns m == want, or ~0u (nothing usable:
+ * the count differed, or more than kDsTk2Pairs). Block-uniform. */
+template <class Get>
+__device__ uint32_t ds_tk2_compact(const Get& get, uint32_t n, int shift, uint32_t prefix, uint32_t want, uint32_t* cache,
+                                   DsSelShared* s, int mut) {
+    uint32_t base = 0u;
+    /* mut 7 = the selftest's / emulator's mutation control (NOT exact): the K-th key's bucket left out, the count check off */
+    const uint32_t lo = mut == 7 ? prefix + 1u : prefix;
+    for (uint32_t i0 = 0; i0 < n; i0 += kDsSelThreads) {
+        const uint32_t i = i0 + threadIdx.x;
+        const uint32_t key = i < n ? get(i) : 0u;
+        const uint32_t f = (key != 0u && (key >> shift) >= lo) ? 1u : 0u;
+        uint32_t tot;
+        const uint32_t ex = ds_block_excl_scan(f, s->ws, &tot);
+        if (f && base + ex < (uint32_t)kDsTk2Pairs) {
+            cache[base + ex] = key;
+            cache[kDsTk2Pairs + base + ex] = i;
+        }
+        base += tot;
+    }
+    __syncthreads();
+    if (mut == 7) return base <= (uint32_t)kDsTk2Pairs ? base : ~0u;
+    return base == want && base <= (uint32_t)kDsTk2Pairs ? base : ~0u;
+}
+
+/* ds_select's selection (s->prefix = T, s->need, s->all) with lever TK2's compaction. Returns the pairs' count m (the
+ * emit then walks cache[0, m) with indices cache[kDsTk2Pairs + c]), or ~0u when the keys stayed in `get` (no fit, or
+ * every candidate taken). *path (thread 0's report): 0 compacted at 11 bits, 1 at 22 bits, 2 no fit, 3 every candidate. */
+template <class Get>
+__device__ uint32_t ds_select_tk2(const Get& get, uint32_t n, uint32_t K, uint32_t* cache, DsSelShared* s, int* path,
+                                  int mut) {
+    const int t = threadIdx.x;
+    for (int i = t; i < 2048; i += kDsSelThreads) s->hist[i] = 0u;
+    if (t == 0) { s->need = K; s->prefix = 0u; s->all = 0u; }
+    __syncthreads();
+    {
+        uint32_t cur = ~0u, cnt = 0u;
+        for (uint32_t i = t; i < n; i += kDsSelThreads) {
+            const uint32_t key = get(i);
+            if (key) {
+                const uint32_t d = key >> 21;
+                if (d == cur) ++cnt;
+                else {
+                    if (cnt) atomicAdd(&s->hist[cur], cnt);
+                    cur = d;
+                    cnt = 1u;
+                }
+            }
+        }
+        if (cnt) atomicAdd(&s->hist[cur], cnt);
+    }
+    __syncthreads();
+    ds_find_digit(s, 2048);
+    if (s->total <= K) {                             /* every candidate is taken */
+        __syncthreads();
+        if (t == 0) s->all = 1u;
+        __syncthreads();
+        *path = 3;
+        return ~0u;
+    }
+    uint32_t prefix = s->digit;
+    uint32_t m = ~0u;
+    *path = 2;
+    {
+        const uint32_t ge = (K - s->need) + s->hist[s->digit];   /* keys with (key >> 21) >= prefix */
+        __syncthreads();
+        if (ge <= (uint32_t)kDsTk2Pairs) {
+            m = ds_tk2_compact(get, n, 21, prefix, ge, cache, s, mut);
+            if (m != ~0u) *path = 0;
+        }
+    }
+    for (int pass = 1; pass < 3; ++pass) {
+        const int shift = pass == 1 ? 10 : 0, nbits = pass == 1 ? 11 : 10, hi = shift + nbits;
+        const uint32_t mask = (1u << nbits) - 1u;
+        __syncthreads();
+        for (int i = t; i < 2048; i += kDsSelThreads) s->hist[i] = 0u;
+        __syncthreads();
+        uint32_t cur = ~0u, cnt = 0u;
+        const uint32_t nn = m != ~0u ? m : n;
+        for (uint32_t i = t; i < nn; i += kDsSelThreads) {
+            const uint32_t key = m != ~0u ? cache[i] : get(i);
+            if (key && (key >> hi) == prefix) {
+                const uint32_t d = (key >> shift) & mask;
+                if (d == cur) ++cnt;
+                else {
+                    if (cnt) atomicAdd(&s->hist[cur], cnt);
+                    cur = d;
+                    cnt = 1u;
+                }
+            }
+        }
+        if (cnt) atomicAdd(&s->hist[cur], cnt);
+        __syncthreads();
+        ds_find_digit(s, 1 << nbits);
+        prefix = (prefix << nbits) | s->digit;
+        if (pass == 1 && m == ~0u) {                 /* not compacted at 11 bits: at 22 */
+            const uint32_t ge = (K - s->need) + s->hist[s->digit];   /* keys with (key >> 10) >= prefix */
+            __syncthreads();
+            if (ge <= (uint32_t)kDsTk2Pairs) {
+                m = ds_tk2_compact(get, n, 10, prefix, ge, cache, s, mut);
+                if (m != ~0u) *path = 1;
+            }
+        }
+    }
+    __syncthreads();
+    if (t == 0) s->prefix = prefix;
+    __syncthreads();
+    return m;
+}
+
+/* One row's top-K into srow under lever TK2 (ds_topk_row's selection and output). */
+template <class Get>
+__device__ __forceinline__ int ds_topk_row_tk2(const Get& get, uint32_t n, uint32_t* cache, DsSelShared* s, int* srow,
+                                               long selc, int K, int mut) {
+    const auto fin = [&](uint32_t tot) {
+        for (long t = (long)tot + threadIdx.x; t < K; t += kDsSelThreads) srow[t * selc] = -1;
+    };
+    if (n <= (uint32_t)kDsCacheUse) {                /* the stock row: the cache holds it */
+        ds_topk_row(get, n, cache, s, srow, selc, K);
+        return 4;
+    }
+    int path = 2;
+    const uint32_t m = ds_select_tk2(get, n, (uint32_t)K, cache, s, &path, mut);
+    if (m != ~0u) {
+        const uint32_t* idx = cache + kDsTk2Pairs;
+        ds_emit(get, m, cache, s,
+                [&](uint32_t c, bool take, uint32_t out) { if (take) srow[(long)out * selc] = (int)get.pos(idx[c]); }, fin);
+    } else {
+        ds_emit(get, n, (const uint32_t*)nullptr, s,
+                [&](uint32_t i, bool take, uint32_t out) { if (take) srow[(long)out * selc] = (int)get.pos(i); }, fin);
+    }
+    __syncthreads();
+    return path;
+}
+
+/* Lever TK2's counters (RADIANCE_DS41_TK2_STATS=1 at load, a reading arm: index_topk_body prints them every 256th TK2
+ * launch with a blocking read): rows compacted at 11 bits / at 22 bits / not fitting / every candidate taken / rows of
+ * at most kDsCacheUse keys (stock), per device since the start. */
+__device__ unsigned long long g_tk2_rows[5];
+
+struct DsTopkTk2Args {
+    DsTopkArgs t;
+    int stats;
+    int mut;   /* 7: the mutation control in ds_tk2_compact (never set in production) */
+};
+
+__global__ __launch_bounds__(kDsSelThreads) void ds41_index_topk_tk2_kernel(DsTopkTk2Args x) { R4D_IKA_ENTRY();
+    __shared__ DsSelShared s;
+    __shared__ uint32_t cache[kDsCache];
+    __shared__ uint32_t list[kDsKeptMax];
+    const DsTopkArgs& a = x.t;
+    for (long m = blockIdx.x; m < a.M; m += gridDim.x) {
+        const uint32_t n = (uint32_t)ds_topk_reach(a, m);
+        const int* krow = a.keep ? a.keep + m * a.kr : nullptr;
+        int* srow = a.sel + m * a.selr;
+        int path = -1;
+        if (krow && a.kept) {                        /* the kept blocks only, when they fit the list */
+            const long nb = ((long)n + a.block - 1) / a.block;
+            const DsKeptScan<kDsSelThreads> ks = ds_kept_scan<kDsSelThreads>(krow, a.kcs, nb, s.ws);
+            if (ks.total <= (uint32_t)kDsKeptMax) {  /* block-uniform */
+                ds_kept_list<kDsSelThreads>(ks, krow, a.kcs, nb, 0u, ks.total, list);
+                __syncthreads();
+                const DsKeptKey get{ a.sc + m * a.sr, list, a.scs, (long)n, a.block, a.bshift };
+                path = ds_topk_row_tk2(get, ks.total * (uint32_t)a.block, cache, &s, srow, a.selc, a.K, x.mut);
+            }
+        }
+        if (path < 0) {
+            const DsTopkKey get{ a.sc + m * a.sr, krow, a.scs, a.kcs, 0, a.block, a.bshift };
+            path = ds_topk_row_tk2(get, n, cache, &s, srow, a.selc, a.K, x.mut);
+        }
+        if (x.stats && threadIdx.x == 0) atomicAdd(&g_tk2_rows[path], 1ull);
+    }
+}
+
 /* The decode form over long rows. Stage 1: each (chunk, row) keeps its chunk's exact top-K as
  * (key << 32 | position), in position order, and its count. A row's winner is among its chunk's
  * K best, so stage 2's top-K over the chunks in order (position order again) is the row's.
@@ -3940,21 +4130,23 @@ int ix_env(const char* name) {
     return e && e[0] == '1' && !e[1] ? 1 : 0;
 }
 /* ix_lds's start value: RADIANCE_DS41_IX_LDS = 1 (as before), 2 or 3 (lever IXW below: bit 1), 4 .. 7 (lever BFR, tp8 loop
- * P38: bit 2), 8 .. 15 (lever MXU, tp8 loop LC5 (a): bit 3), 16 .. 63 (lever IX-LDSM, tp8 loop R94: bits 4 / 5); anything
- * else 0 (a value of one or two decimal digits, as before for 0 .. 15). */
+ * P38: bit 2), 8 .. 15 (lever MXU, tp8 loop LC5 (a): bit 3), 16 .. 63 (lever IX-LDSM, tp8 loop R94: bits 4 / 5), 64 .. 127
+ * (lever TK2, tp8 loop P99: bit 6, index_topk); anything else 0 (a value of one to three decimal digits, as before for
+ * 0 .. 63). */
 int ix_lds_env() {
     const char* e = std::getenv("RADIANCE_DS41_IX_LDS");
     if (!e || !e[0]) return 0;
     if (e[0] >= '1' && e[0] <= '9' && !e[1]) return e[0] - '0';
-    if (e[0] >= '1' && e[0] <= '6' && e[1] >= '0' && e[1] <= '9' && !e[2]) {
-        const int v = 10 * (e[0] - '0') + (e[1] - '0');
-        return v <= 63 ? v : 0;
+    if (e[0] >= '1' && e[0] <= '9' && e[1] >= '0' && e[1] <= '9' && !e[2]) return 10 * (e[0] - '0') + (e[1] - '0');
+    if (e[0] == '1' && e[1] >= '0' && e[1] <= '2' && e[2] >= '0' && e[2] <= '9' && !e[3]) {
+        const int v = 100 + 10 * (e[1] - '0') + (e[2] - '0');
+        return v <= 127 ? v : 0;
     }
     return 0;
 }
 std::atomic<int> g_ix_lds{-1}, g_ix_ni{-1}, g_ix_mut{0};
 std::atomic<long long> g_ix_lds_launch{0}, g_ix_lds_rows{0}, g_ix_ni_launch{0}, g_ix_ni_cand{0}, g_ix_bfr_launch{0},
-    g_ix_mxu_launch{0}, g_ix_ldsm_launch{0};
+    g_ix_mxu_launch{0}, g_ix_ldsm_launch{0}, g_ix_tk2_launch{0};   /* tk2: lever TK2 (tp8 loop P99) */
 int ix_lds_on() {
     int v = g_ix_lds.load(std::memory_order_relaxed);
     if (v < 0) {
@@ -4225,6 +4417,35 @@ int index_candidates_body(const RadArgs* a, RadStream stream) {
     return R4D_EMIT(stream, ds41_index_candidates_kernel, dim3(g), dim3(kDsSelThreads), 0, c);
 }
 
+/* Lever TK2's counters (RADIANCE_DS41_TK2_STATS=1 at load; read once): per device, every 256th TK2 launch of the process a
+ * blocking symbol read of g_tk2_rows (cumulative; it does not wait for the rank's compute stream, so it can lag by the
+ * launches in flight) and one stderr line -- a reading arm, not a timing one. Not inside a graph capture, which a blocking
+ * copy would break. */
+std::atomic<int> g_tk2_count{0};                     /* rad_ix_tk2_count: count without the env, no report line */
+bool tk2_stats_env() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_DS41_TK2_STATS");
+        return e && e[0] == '1' && !e[1];
+    }();
+    return on;
+}
+void tk2_report(RadStream stream) {
+    static std::atomic<unsigned> launches{ 0 };
+    if (++launches % 256u) return;
+    hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing((hipStream_t)stream, &capture) != hipSuccess || capture != hipStreamCaptureStatusNone) return;
+    int device = 0;
+    if (hipGetDevice(&device) != hipSuccess) return;
+    unsigned long long v[5] = { 0, 0, 0, 0, 0 };
+    if (hipMemcpyFromSymbol(v, HIP_SYMBOL(g_tk2_rows), sizeof v, 0, hipMemcpyDeviceToHost) != hipSuccess) return;
+    const unsigned long long rows = v[0] + v[1] + v[2] + v[3] + v[4];
+    std::fprintf(stderr,
+                 "libr4d index_topk TK2 (tp8 loop P99, ix_lds bit 6) device %d: %llu rows since the start -- compacted at 11 bits "
+                 "%llu (2 plane reads), at 22 bits %llu (3), not fitting %u pairs %llu (4, as stock), every candidate taken %llu, "
+                 "<= %d keys (stock) %llu\n",
+                 device, rows, v[0], v[1], (unsigned)kDsTk2Pairs, v[2], v[3], kDsCacheUse, v[4]);
+}
+
 int index_topk_params(const RadArgs* a, long long* topk, long long* ratio) {
     *topk = r4d_geti_or(a, "topk", 0);
     *ratio = r4d_geti_or(a, "ratio", 0);
@@ -4294,6 +4515,19 @@ int index_topk_body(const RadArgs* a, RadStream stream) {
                         dim3(kDsSelThreads), 0, sp);
     }
     const unsigned g = (unsigned)(t.M < 65535 ? t.M : 65535);
+    /* lever TK2 (tp8 loop P99, ix_lds bit 6): rows past the cache's keys in fewer plane reads, the same selection; a plane
+     * no wider than the cache runs the stock kernel (every row would) */
+    if ((ix_lds_on() & 64) && t.C > kDsCacheUse) {
+        DsTopkTk2Args x{};
+        x.t = t;
+        const bool env = tk2_stats_env();
+        x.stats = env || g_tk2_count.load(std::memory_order_relaxed) ? 1 : 0;
+        x.mut = g_ix_mut.load(std::memory_order_relaxed) == 7 ? 7 : 0;
+        g_ix_tk2_launch.fetch_add(1, std::memory_order_relaxed);
+        const int rc = R4D_EMIT(stream, ds41_index_topk_tk2_kernel, dim3(g), dim3(kDsSelThreads), 0, x);
+        if (rc == RAD_OK && env) tk2_report(stream);
+        return rc;
+    }
     return R4D_EMIT(stream, ds41_index_topk_kernel, dim3(g), dim3(kDsSelThreads), 0, t);
 }
 
@@ -5262,7 +5496,7 @@ extern "C" int r4d_rad_ds41_index_score(const RadArgs* a, RadStream stream) {
  * selftest's mutation hook. */
 int r4d_ix_lds_get() { return ix_lds_on(); }
 int r4d_ix_ni_get() { return ix_ni_on(); }
-void r4d_ix_lds_set(int v) { g_ix_lds.store(v >= 0 && v <= 63 ? v : 0, std::memory_order_relaxed); }   /* bit 0 IX-LDSR2, bit 1 IXW, bit 2 BFR, bit 3 MXU, bit 4 IX-LDSM (bit 5 its 64-entry spans) */
+void r4d_ix_lds_set(int v) { g_ix_lds.store(v >= 0 && v <= 127 ? v : 0, std::memory_order_relaxed); }   /* bit 0 IX-LDSR2, bit 1 IXW, bit 2 BFR, bit 3 MXU, bit 4 IX-LDSM (bit 5 its 64-entry spans), bit 6 TK2 (index_topk, tp8 loop P99) */
 void r4d_ix_ni_set(int v) { g_ix_ni.store(v ? 1 : 0, std::memory_order_relaxed); }
 extern "C" void r4d_ix_mutate(int which) { g_ix_mut.store(which, std::memory_order_relaxed); }
 #ifdef R4D_EMU_HOST
@@ -5278,7 +5512,8 @@ extern "C" void r4d_emu_mx4_unpack(uint32_t w, uint32_t e, uint32_t* old4, uint3
  * index_candidates launches under ix_ni; every rank's launches summed, cumulative. Returns how many it wrote (4); with
  * n >= 5 also [4] = WMMA-form launches under lever BFR (ix_lds bit 2, tp8 loop P38) and returns 5; with n >= 6 also [5] =
  * WMMA-form launches over MXFP4 keys under lever MXU (ix_lds bit 3, tp8 loop LC5 (a)) and returns 6; with n >= 7 also [6] =
- * launches of lever IX-LDSM's form (ix_lds bit 4, tp8 loop R94; also counted in [0] / [1]) and returns 7. */
+ * launches of lever IX-LDSM's form (ix_lds bit 4, tp8 loop R94; also counted in [0] / [1]) and returns 7; with n >= 8 also [7] =
+ * index_topk launches of lever TK2's kernel (ix_lds bit 6, tp8 loop P99) and returns 8. */
 extern "C" int rad_ix_stats(long long* out, int n) {
     if (!out || n < 4) return 0;
     out[0] = g_ix_lds_launch.load(std::memory_order_relaxed);
@@ -5291,8 +5526,26 @@ extern "C" int rad_ix_stats(long long* out, int n) {
     out[5] = g_ix_mxu_launch.load(std::memory_order_relaxed);
     if (n < 7) return 6;
     out[6] = g_ix_ldsm_launch.load(std::memory_order_relaxed);
-    return 7;
+    if (n < 8) return 7;
+    out[7] = g_ix_tk2_launch.load(std::memory_order_relaxed);
+    return 8;
 }
+/* Lever TK2 (tp8 loop P99): the current device's row counters (counted only under RADIANCE_DS41_TK2_STATS=1 or after
+ * rad_ix_tk2_count(1)): out[0] rows compacted at 11 bits, [1] at 22 bits, [2] not fitting (4 plane reads, as stock), [3]
+ * every candidate taken, [4] rows of at most 8,192 keys (stock); a blocking read. reset != 0 zeroes them after the read.
+ * Returns how many it wrote (5), 0 on a short buffer or a failed read. */
+extern "C" int rad_ix_tk2_rows(unsigned long long* out, int n, int reset) {
+    if (!out || n < 5) return 0;
+    if (hipMemcpyFromSymbol(out, HIP_SYMBOL(g_tk2_rows), 5 * sizeof(unsigned long long), 0, hipMemcpyDeviceToHost) != hipSuccess)
+        return 0;
+    if (reset) {
+        const unsigned long long zero[5] = { 0, 0, 0, 0, 0 };
+        (void)hipMemcpyToSymbol(HIP_SYMBOL(g_tk2_rows), zero, sizeof zero, 0, hipMemcpyHostToDevice);
+    }
+    return 5;
+}
+/* Counting on (1) / back to the start env's (0) for the selftest and the emulator, which cannot set the env before load. */
+extern "C" void rad_ix_tk2_count(int on) { g_tk2_count.store(on ? 1 : 0, std::memory_order_relaxed); }
 extern "C" int r4d_rad_ds41_index_candidates(const RadArgs* a, RadStream stream) {
     return index_candidates_body(a, stream);
 }
