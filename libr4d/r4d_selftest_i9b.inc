@@ -1039,12 +1039,26 @@ static void deep_case(const Plugin& pl) {
                 us_bf = st_time_us([&](int) { hk.score->launch(&a0, nullptr); }, 5, nullptr);
                 /* tp8 loop P95 step 2 (PREFILL round 90, folded round 94): the served form's limiter by ablation (r4d_i9b_mutate 41 / 42 /
                  * 43 in libr4d: NOT exact, timed only) -- no epilogue, no key / block-table read, no WMMA */
+                /* DRAFTER round 213 (fix of the defect FINDINGS 07:37 / 08:05 name): the ablations write a SCRATCH plane, so s0 keeps
+                 * ix_lds 6's bytes for the IX-LDSM 22 / 54 checks and TK2's index_topk input below (before: mutation 43's plane) */
+                void* sab = dalloc(bytes);
+                if (!sab) { ok("ixdeep alloc", false, "hipMalloc failed"); dfree_all(); return; }
+                std::vector<RadTensor> tab = c.score_ts(sab, nullptr, 0);
+                RadArgs aab = args(tab, ps);
                 double ab[3] = { 0.0, 0.0, 0.0 };
                 for (int v = 0; v < 3; ++v) {
                     hk.mutate(41 + v);
-                    const int ra = run(hk.score, t0, ps);
-                    if (ra == RAD_OK) ab[v] = st_time_us([&](int) { hk.score->launch(&a0, nullptr); }, 5, nullptr);
+                    const int ra = run(hk.score, tab, ps);
+                    if (ra == RAD_OK) ab[v] = st_time_us([&](int) { hk.score->launch(&aab, nullptr); }, 5, nullptr);
                     hk.mutate(0);
+                }
+                {   /* s0 untouched by the ablations: one more ix_lds 6 run into the scratch plane = s0 (determinism of 6 itself) */
+                    st_memset(sab, 0x7F, bytes);
+                    const int rr = run(hk.score, tab, ps);
+                    const long long d6 = diff16(s0, sab, bytes);
+                    ok(fmt("ixdeep bf16 keys ctx %lld, %lld rows: ix_lds 6 run twice = the same plane (s0 kept past the ablations)",
+                           (long long)ctx, (long long)R).c_str(), rc == RAD_OK && rr == RAD_OK && d6 == 0,
+                       fmt("rc %d / %d, differing 16-bit words %lld", rc, rr, d6));
                 }
                 info(fmt("ixdeep ablations, bf16 keys ix_lds 6, ratio 2 ctx %lld, %lld rows (us; %% vs served %.1f): no epilogue %.1f (%+.1f %%), "
                          "no key / block-table read %.1f (%+.1f %%), no WMMA %.1f (%+.1f %%)",
