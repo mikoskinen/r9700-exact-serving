@@ -1392,6 +1392,7 @@ bool dspark_conf_value_ok(int v) {
     if (v >= 1000000000) return v - 1000000000 != 0 && v - 1000000000 != 2 && dspark_conf_value_ok(v - 1000000000);
     return v == 0 || v == 1 || v == 2 || v == 101 || (v >= 5 && v <= 95) || (v >= 105 && v <= 195) ||
            (v >= 300 && v <= 399) ||   /* lever VLV form 2 (DRAFTER round 117) */
+           (v >= 401 && v <= 499) ||   /* lever VF1 (DRAFTER round 223): the cumulative cut at (v - 400) / 100 */
            (v >= 2000 && v <= 64399 && v % 1000 >= 300 && v % 1000 <= 399) ||   /* lever VLH: 1000 x N + V (dconf::split_ok) */
            (v >= 30000000 && v / 10000000 <= 64 && (v / 1000) % 100 >= 2 && (v / 1000) % 100 < v / 10000000 &&
             v % 1000 >= 300 && v % 1000 <= 399);   /* lever VLH2: 10^7 x N2 + 10^5 x (V2 - 300) + 1000 x N1 + V1 (dconf::split_ok) */
@@ -2173,7 +2174,8 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                               "sigmoid >= 0.5), 5..95 (that rule at v/100), 101 or 105..195 (the rule capped by the "
                               "adaptive window, at (v-100)/100, 101 = 0.5), 300..399 (a fixed budget of (v-300)/10 "
                               "verified drafts a drafting sequence, given to the cycle's positions with the highest "
-                              "cumulative confidence), 1000 x N + V (N 2..64, V 300..399: the budget V at a cycle that "
+                              "cumulative confidence), 401..499 (lever VF1: verify the longest prefix whose cumulative confidence is at least "
+                              "(v-400)/100), 1000 x N + V (N 2..64, V 300..399: the budget V at a cycle that "
                               "decoded at least N sequences, the reference rule 1 below N under dspark_conf_rows), "
                               "10^7 x N2 + 10^5 x (V2 - 300) + 1000 x N1 + V1 (2 <= N1 < N2 <= 64, V1 / V2 300..399: "
                               "the budget V2 from N2 decoded sequences, V1 from N1, the reference rule 1 below N1) or 2 "

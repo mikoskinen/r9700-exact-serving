@@ -23,6 +23,10 @@ Policy policy_of(int v) {
         p.mode = 3;
         p.replace = true;
         p.budget10 = v - 300;
+    } else if (v >= 401 && v <= 499) {   /* lever VF1 (DRAFTER round 223): the cumulative cut at (v - 400) / 100 */
+        p.mode = 4;
+        p.replace = true;
+        p.thr = (v - 400) / 100.0;
     } else {
         return Policy{};
     }
@@ -75,6 +79,18 @@ int prefix_len(const float* logits, int n, const Policy& p) {
 }
 
 static double sig(float x) { return 1.0 / (1.0 + std::exp(-(double)x)); }
+
+int cum_prefix_len(const float* logits, int n, const Policy& p) {
+    int k = 0;
+    double P = 1.0;
+    /* the budget's key: P_j in double, a NaN logit fails the comparison and ends the prefix */
+    while (k < n) {
+        P *= sig(logits[k]);
+        if (!(P >= p.thr)) break;
+        ++k;
+    }
+    return k;
+}
 
 int budget_counts(const float* logits, int rows, int64_t pitch, int steps, int budget, int* k, double* pn) {
     /* pn[i]: P of row i's next candidate (position k[i]); -1 when the row has none left. */

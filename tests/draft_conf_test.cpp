@@ -73,6 +73,40 @@ TEST(prefix_is_the_longest_confident_run) {
     CHECK_EQ(dconf::prefix_len(b, 3, dconf::policy_of(1)), 1);    /* a NaN stops the prefix */
 }
 
+/* Lever VF1 (DRAFTER round 223): 401..499 = the longest prefix whose CUMULATIVE confidence clears (v - 400) / 100. */
+TEST(vf1_cuts_at_the_cumulative_confidence) {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    /* sigmoid .8808 .7311 .5 .2689 .9526 -> P .8808 .6439 .3220 .0866 .0825 */
+    const float a[5] = { 2.0f, 1.0f, 0.0f, -1.0f, 3.0f };
+    CHECK_EQ(dconf::policy_of(417).mode, 4);
+    CHECK(dconf::policy_of(417).cuts());
+    CHECK(dconf::policy_of(417).replace);
+    CHECK_EQ(dconf::policy_of(400).mode, 0);
+    CHECK_EQ(dconf::policy_of(500).mode, 0);
+    CHECK_EQ(dconf::cum_prefix_len(a, 5, dconf::policy_of(417)), 3);   /* .3220 >= .17 > .0866 */
+    CHECK_EQ(dconf::cum_prefix_len(a, 5, dconf::policy_of(450)), 2);   /* .6439 >= .5 > .3220 */
+    CHECK_EQ(dconf::cum_prefix_len(a, 5, dconf::policy_of(490)), 0);   /* .8808 < .9 */
+    CHECK_EQ(dconf::cum_prefix_len(a, 5, dconf::policy_of(408)), 5);   /* .0825 >= .08 */
+    CHECK_EQ(dconf::cum_prefix_len(a, 5, dconf::policy_of(409)), 3);   /* .0866 < .09 */
+    CHECK_EQ(dconf::cum_prefix_len(a, 2, dconf::policy_of(401)), 2);
+    CHECK_EQ(dconf::cum_prefix_len(a, 0, dconf::policy_of(401)), 0);
+    const float b[3] = { 4.0f, nan, 4.0f };
+    CHECK_EQ(dconf::cum_prefix_len(b, 3, dconf::policy_of(401)), 1);   /* a NaN ends the prefix */
+    /* the gate at the same threshold on the same logits differs: per-position .5 keeps 3, cumulative .5 keeps 2 */
+    CHECK_EQ(dconf::prefix_len(a, 5, dconf::policy_of(50)), 3);
+    /* one row's VF1 prefix = the budget form's share of that row at the budget = the count of P_j >= thr */
+    int k[1] = { -1 };
+    double pn[1];
+    for (int v : { 401, 408, 409, 417, 450, 490 }) {
+        const int n = dconf::cum_prefix_len(a, 5, dconf::policy_of(v));
+        CHECK_EQ(dconf::budget_counts(a, 1, 5, 5, n, k, pn), n);
+        CHECK_EQ(k[0], n);
+    }
+    for (int v : { 401, 417, 450, 499 }) CHECK(fn4::dspark_conf_value_ok(v));
+    for (int v : { 400, 500 }) CHECK(!fn4::dspark_conf_value_ok(v));   /* (native port: no lever VLR here, so no + 2 x 10^9 refusal case) */
+    CHECK(fn4::dspark_conf_value_ok(1000000417));   /* lever FAC's form of a cutting value */
+}
+
 /* Lever VLV form 2 (DRAFTER round 117): the budget goes to the highest cumulative confidences, as a
  * prefix of each row; ties to the earlier position, then the earlier row; a NaN ends its row. */
 TEST(budget_counts_take_the_highest_cumulative_confidence) {
