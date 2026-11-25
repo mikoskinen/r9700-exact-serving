@@ -819,6 +819,25 @@ namespace {
 constexpr const char kTwinSuffix[] = "#pf";
 constexpr size_t kTwinSuffixLen = sizeof kTwinSuffix - 1;
 
+/* tp8 loop P108 (lever SLC): a sidecar entry named '<base>@s<k>of<n><a>' (rad-sidecar --slice) stands beside the container's
+ * <base> as the k-th of n equal slices of its rows (a = 'r': shape[0]) or columns (a = 'c': shape[1]), any encoding (a twin
+ * of a slice is '<base>@s<k>of<n><a>#pf'), so an architecture can hold another rank's shard of a weight it declares sharded
+ * (a name is declared once) -- deepseek41's row-sharded encoder attention. True and the parts when `name` ends so. */
+bool slice_suffix(const std::string& name, std::string* base, int* k, int* n, char* axis) {
+    const size_t at = name.rfind("@s");
+    if (at == std::string::npos || at == 0) return false;
+    int kk = -1, nn = 0, used = 0;
+    char a = 0;
+    if (std::sscanf(name.c_str() + at, "@s%dof%d%c%n", &kk, &nn, &a, &used) != 3) return false;
+    if (at + (size_t)used != name.size() || (a != 'r' && a != 'c') || nn < 2 || nn > 64 || kk < 0 || kk >= nn) return false;
+    if (name.compare(at, std::string::npos, "@s" + std::to_string(kk) + "of" + std::to_string(nn) + a) != 0) return false;
+    *base = name.substr(0, at);
+    *k = kk;
+    *n = nn;
+    *axis = a;
+    return true;
+}
+
 /* A container is a file starting with the magic; anything else (a checkpoint directory, a
  * .safetensors, an index, a .gguf) is a checkpoint. A .rad path is always opened as a container,
  * so its reader reports what is wrong with it. */
@@ -885,7 +904,7 @@ int Engine::open_weight_sidecar() {
         RAD_ERR("RADIANCE_WEIGHT_SIDECAR=%s holds no entries", path);
         return RAD_E_FORMAT;
     }
-    int64_t bytes = 0, replaced = 0, twins = 0, twin_bytes = 0, twin_on_replaced = 0;
+    int64_t bytes = 0, replaced = 0, twins = 0, twin_bytes = 0, twin_on_replaced = 0, slices = 0, slice_bytes = 0;
     std::map<std::string, int> forms;
     for (int64_t i = 0; i < side->entry_count(); ++i) {
         const RadFileEntry& s = side->entry(i);
@@ -895,19 +914,33 @@ int Engine::open_weight_sidecar() {
          * nothing else holds the name), checked against <base>'s rank and shape. The container's <base> stays as it is. */
         const bool twin = name.size() > kTwinSuffixLen &&
                           name.compare(name.size() - kTwinSuffixLen, kTwinSuffixLen, kTwinSuffix) == 0;
-        const std::string base = twin ? name.substr(0, name.size() - kTwinSuffixLen) : name;
+        const std::string tbase = twin ? name.substr(0, name.size() - kTwinSuffixLen) : name;
+        /* tp8 loop P108 (lever SLC): a slice of <base> (or a twin of one) stands beside the container's <base> */
+        std::string base = tbase;
+        int sl_k = -1, sl_n = 0;
+        char sl_a = 0;
+        const bool slice = slice_suffix(tbase, &base, &sl_k, &sl_n, &sl_a);
         const RadFileEntry* m = file_->find(base);
         if (!m) {
             RAD_ERR("RADIANCE_WEIGHT_SIDECAR=%s: '%s' is not an entry of %s%s", path, base.c_str(), cfg_.model.c_str(),
-                    twin ? " (a twin '<name>#pf' stands beside a container entry of that name)" : "");
+                    slice ? " (a slice '<name>@s<k>of<n><r|c>' stands beside a container entry of that name)"
+                    : twin ? " (a twin '<name>#pf' stands beside a container entry of that name)" : "");
             return RAD_E_NOTFOUND;
         }
         /* DRAFTER round 96 (lever A8K): a twin may also stand beside a base this sidecar REPLACES (the DSpark kv: the DLW's q8_0
          * in the container base's place for the context pass, an int8 twin '<name>#pf' for the query pass). Each name resolves to
          * its own entry (sources(): the sidecar answers both), so nothing is served twice under one name; counted on the line. */
-        if (twin && side->find(base)) ++twin_on_replaced;
+        if (twin && !slice && side->find(base)) ++twin_on_replaced;
         bool same = s.rank == m->rank;
-        for (uint32_t k = 0; same && k < s.rank && k < RAD_MAX_RANK; ++k) same = s.shape[k] == m->shape[k];
+        const uint32_t sl_dim = sl_a == 'c' ? 1u : 0u;
+        if (slice && (s.rank <= sl_dim || s.rank > RAD_MAX_RANK)) same = false;
+        for (uint32_t k = 0; same && k < s.rank && k < RAD_MAX_RANK; ++k)
+            same = slice && k == sl_dim ? s.shape[k] > 0 && s.shape[k] * sl_n == m->shape[k] : s.shape[k] == m->shape[k];
+        if (!same && slice) {
+            RAD_ERR("RADIANCE_WEIGHT_SIDECAR=%s: '%s' is not the %d-th of %d equal %s slices of the container's rank-%u '%s'",
+                    path, name.c_str(), sl_k, sl_n, sl_a == 'c' ? "column" : "row", (unsigned)m->rank, base.c_str());
+            return RAD_E_SHAPE;
+        }
         if (!same) {
             RAD_ERR("RADIANCE_WEIGHT_SIDECAR=%s: '%s' is a rank-%u weight there and a rank-%u one of another "
                     "shape in the container; a sidecar re-encodes a weight, it does not reshape it", path,
@@ -927,6 +960,11 @@ int Engine::open_weight_sidecar() {
         char e[160];
         rad_enc_format(&side->encoding(s), e, sizeof e);
         ++forms[e];
+        if (slice) {   /* tp8 loop P108: beside its base, like a twin */
+            ++slices;
+            slice_bytes += (int64_t)s.bytes;
+            continue;
+        }
         if (twin) {
             ++twins;
             twin_bytes += (int64_t)s.bytes;
@@ -946,6 +984,9 @@ int Engine::open_weight_sidecar() {
                                                 (long long)twin_on_replaced).c_str() : "").c_str()
                    : "",
              path, fl.c_str());
+    if (slices)
+        RAD_INFO("weight sidecar: %lld slice(s) '<name>@s<k>of<n><r|c>' (a twin's too), %s BESIDE the container's entries "
+                 "(tp8 loop P108, lever SLC)", (long long)slices, humanb(slice_bytes).c_str());
     side_ = std::move(side);
     return RAD_OK;
 }

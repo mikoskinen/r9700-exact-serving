@@ -4709,6 +4709,147 @@ TEST(p30t_twin_sidecar_entries_stand_beside_the_container) {
     }
 }
 
+/* tp8 loop P108 (lever SLC): rad-sidecar --slice writes '<name>@s<k>of<n><r|c>' (a twin's '<base>@s<k>of<n><r|c>#pf') -- the
+ * k-th of n equal row / column slices of an entry, planes byte for byte at whole blocks -- and the engine serves each BESIDE
+ * the container's <name> (a rank may then hold another rank's shard of a weight it declares sharded: deepseek41's row-sharded
+ * encoder attention). Checked: the slices' planes put back together are the source's bytes (rows: one run each; columns:
+ * each plane row's two halves); llama asks for none, so its recording is llama.rad's; refused at write a cut inside a block,
+ * at open a slice of another size and a slice of no container entry. */
+TEST(p108_slice_sidecar_entries_stand_beside_the_container) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("e2e_slice");
+    REQUIRE(d.ok());
+    std::string slog, rlog;
+    const int st0 = tiny::run({ RAD_E2E_SIDECAR, w.llama_rad, "-o", d / "twin.rad", "--quant",
+                                "output.weight=rtn:codes=i8,group=128,scale=bf16,clamp=sym", "--twin", "output.*" },
+                              engine_env(), &slog);
+    if (st0 != 0) fprintf(stderr, "    rad-sidecar --twin exited %d:\n%s\n", st0, tail(slog).c_str());
+    REQUIRE_EQ(st0, 0);
+    const int st = tiny::run({ RAD_E2E_SIDECAR, w.llama_rad, "-o", d / "slc.rad", "--keep", d / "twin.rad", "--slice",
+                               "output.weight:r:2", "--slice", "output.weight#pf:r:2", "--slice", "blk.0.attn_qkv.weight:r:2",
+                               "--slice", "blk.0.attn_output.weight:c:2" },
+                             engine_env(), &slog);
+    if (st != 0) fprintf(stderr, "    rad-sidecar --slice exited %d:\n%s\n", st, tail(slog).c_str());
+    REQUIRE_EQ(st, 0);
+    CHECK(has(slog, "8 slice(s) '<name>@s<k>of<n><r|c>'"));
+    rad::RadFile f, tf, sf;
+    REQUIRE_EQ(f.open(w.llama_rad.c_str()), 0);
+    REQUIRE_EQ(tf.open((d / "twin.rad").c_str()), 0);
+    REQUIRE_EQ(sf.open((d / "slc.rad").c_str()), 0);
+    CHECK_EQ(sf.entry_count(), (int64_t)9);   /* the kept twin + 8 slices */
+    CHECK(sf.find("output.weight#pf") != nullptr);
+    CHECK_EQ(std::string(sf.get_s("sidecar.slice", "")),
+             std::string("output.weight:r:2,output.weight#pf:r:2,blk.0.attn_qkv.weight:r:2,blk.0.attn_output.weight:c:2"));
+    /* put back together: each plane of the source from its slices' planes */
+    const auto rejoin = [&](const rad::RadFile& src, const std::string& base, const std::vector<std::string>& parts, bool cols) {
+        const RadFileEntry* b = src.find(base);
+        if (!b) return std::string("no source ") + base;
+        std::vector<const RadFileEntry*> pe;
+        for (const std::string& n : parts) {
+            const RadFileEntry* e = sf.find(n);
+            if (!e) return "no slice " + n;
+            if (e->rank != b->rank) return "rank of " + n;
+            pe.push_back(e);
+        }
+        const RadEncoding& enc = src.encoding(*b);
+        for (int k = 0; k < enc.n_planes; ++k) {
+            const RadFilePlane& bp = src.plane(*b, k);
+            std::vector<uint8_t> got;
+            if (!cols) {
+                for (const RadFileEntry* e : pe) {
+                    const RadFilePlane& q = sf.plane(*e, k);
+                    got.insert(got.end(), sf.data(q), sf.data(q) + q.bytes);
+                }
+            } else {
+                int64_t R = 0, C = 0, pr = 0, pc = 0;
+                rad_enc_view(b->rank, b->shape, &R, &C);
+                rad_enc_plane_dims(&enc.plane[k], R, C, &pr, &pc);
+                for (int64_t r = 0; r < pr; ++r)
+                    for (const RadFileEntry* e : pe) {
+                        const RadFilePlane& q = sf.plane(*e, k);
+                        const int64_t sb = (int64_t)q.bytes / pr;
+                        got.insert(got.end(), sf.data(q) + r * sb, sf.data(q) + (r + 1) * sb);
+                    }
+            }
+            if (got.size() != bp.bytes || std::memcmp(got.data(), src.data(bp), got.size()) != 0)
+                return base + " plane " + std::to_string(k) + " differs";
+        }
+        return std::string();
+    };
+    CHECK_EQ(rejoin(f, "output.weight", { "output.weight@s0of2r", "output.weight@s1of2r" }, false), std::string());
+    CHECK_EQ(rejoin(f, "blk.0.attn_qkv.weight", { "blk.0.attn_qkv.weight@s0of2r", "blk.0.attn_qkv.weight@s1of2r" }, false),
+             std::string());
+    CHECK_EQ(rejoin(f, "blk.0.attn_output.weight", { "blk.0.attn_output.weight@s0of2c", "blk.0.attn_output.weight@s1of2c" }, true),
+             std::string());
+    CHECK_EQ(rejoin(tf, "output.weight#pf", { "output.weight@s0of2r#pf", "output.weight@s1of2r#pf" }, false), std::string());
+    {
+        const RadFileEntry* b = f.find("output.weight");
+        const RadFileEntry* e = sf.find("output.weight@s1of2r");
+        REQUIRE(b != nullptr && e != nullptr);
+        CHECK_EQ(e->shape[0] * 2, b->shape[0]);
+        CHECK_EQ(e->shape[1], b->shape[1]);
+        const RadFileEntry* t = sf.find("output.weight@s0of2r#pf");
+        REQUIRE(t != nullptr);
+        CHECK_EQ(t->shape[0] * 2, b->shape[0]);
+        CHECK_EQ(t->shape[1], b->shape[1]);
+        const RadFileEntry* o = f.find("blk.0.attn_output.weight");
+        const RadFileEntry* oc = sf.find("blk.0.attn_output.weight@s1of2c");
+        REQUIRE(o != nullptr && oc != nullptr);
+        CHECK_EQ(oc->shape[0], o->shape[0]);
+        CHECK_EQ(oc->shape[1] * 2, o->shape[1]);
+    }
+    /* a cut inside a 128 x 128 block is refused at write */
+    const int st2 = tiny::run({ RAD_E2E_SIDECAR, w.llama_rad, "-o", d / "bad.rad", "--slice", "blk.0.attn_output.weight:c:4" },
+                              engine_env(), &slog);
+    CHECK(st2 != 0);
+    CHECK(has(slog, "a column cut inside a block"));
+    /* served beside the container: llama asks for no slice, so its numbers are llama.rad's */
+    const std::string ref0 = w.reference(w.llama_rad, w.corpus_short, &rlog);
+    REQUIRE(!ref0.empty());
+    std::vector<std::string> a = { "--kld-record", d / "t1", "--kld-corpus", w.corpus_short, "--max-num-batched-tokens",
+                                   "512", "--max-num-seqs", "1" };
+    Ran t1 = radiance(w.llama_rad, a, { "RADIANCE_WEIGHT_SIDECAR=" + (d / "slc.rad") });
+    REQUIRE_RAN(t1);
+    CHECK(has(t1.log, "8 slice(s) '<name>@s<k>of<n><r|c>'"));
+    CHECK(has(t1.log, "1 twin(s) '<name>#pf'"));
+    {
+        std::string why;
+        const bool same = same_recording(ref0, d / "t1", &why);
+        if (!same) fprintf(stderr, "    a slice sidecar (unused by llama) vs llama.rad: %s\n", why.c_str());
+        CHECK(same);
+    }
+    /* refused at open: a slice of another size; a slice of no container entry */
+    const RadFileEntry* head = f.find("output.weight");
+    REQUIRE(head != nullptr);
+    auto handmade = [&](const std::string& path, const std::string& n, int64_t rows) {
+        rad::RadWriter wr;
+        if (wr.begin(path.c_str()) != 0) return false;
+        wr.set_arch(f.str(f.header().arch_id));
+        wr.meta_i("sidecar.container_bytes", f.size());
+        std::vector<uint8_t> zeros((size_t)(rows * head->shape[1] * 2), 0);
+        rad::RadWriter::Weight ww;
+        ww.name = n;
+        ww.enc = rad_enc_plain(RAD_BF16);
+        ww.rank = 2;
+        ww.shape[0] = rows;
+        ww.shape[1] = head->shape[1];
+        const void* pl[1] = { zeros.data() };
+        if (wr.add_weight(ww, pl) < 0) { wr.abort(); return false; }
+        return wr.finish() == 0;
+    };
+    REQUIRE(handmade(d / "size.rad", "output.weight@s0of2r", head->shape[0]));
+    a[1] = d / "t2";
+    Ran t2 = radiance(w.llama_rad, a, { "RADIANCE_WEIGHT_SIDECAR=" + (d / "size.rad") });
+    CHECK(t2.status != 0);
+    CHECK(has(t2.log, "is not the 0-th of 2 equal row slices"));
+    REQUIRE(handmade(d / "nobase.rad", "no.such.weight@s1of2r", head->shape[0] / 2));
+    a[1] = d / "t3";
+    Ran t3 = radiance(w.llama_rad, a, { "RADIANCE_WEIGHT_SIDECAR=" + (d / "nobase.rad") });
+    CHECK(t3.status != 0);
+    CHECK(has(t3.log, "'no.such.weight' is not an entry of"));
+}
+
 /* ================================================================== lever G: the tail grid (ds41-tailgrid) */
 /* fn4 sched_tail_grid (RADIANCE_SCHED_TAIL_GRID at start) on the tiny hybrid (gated delta net: linear state, its conv
  * state and attention; the reference kernels), in the DS line's geometry scaled by four: --checkpoint-interval 512,

@@ -66,6 +66,11 @@ void usage() {
         "                     TWIN the engine serves BESIDE the container's <name> (both resident) instead of in its\n"
         "                     place; an architecture that knows twins issues it for some rows (deepseek41: prompt rows,\n"
         "                     RADIANCE_DS41_TWIN). Repeatable, any match twins it; a name already ending '#pf' stays\n"
+        "      --slice GLOB:A:N  every CONTAINER entry, and every kept entry by its written name, that GLOB matches is also\n"
+        "                     written as N equal SLICES '<name>@s<k>of<N><A>' (a twin's '<base>@s<k>of<N><A>#pf'): rows of\n"
+        "                     shape[0] (A = r) or columns of shape[1] (A = c, rank 2), its planes byte for byte at whole\n"
+        "                     blocks; the engine serves each BESIDE the container's <name> (deepseek41: another rank's shard,\n"
+        "                     tp8 loop P108). Repeatable; made (quantised here) entries are not sliced\n"
         "  -v, --verbose\n"
         "  -h, --help\n"
         "\n"
@@ -81,6 +86,38 @@ std::string enc_text(const RadEncoding& e) {
     char b[200];
     rad_enc_format(&e, b, sizeof b);
     return b;
+}
+
+/* tp8 loop P108 (lever SLC): --slice GLOB:A:N */
+struct SliceSpec { std::string glob; char axis = 0; int n = 0; };
+bool parse_slice(const std::string& v, SliceSpec* o) {
+    const size_t b = v.rfind(':');
+    if (b == std::string::npos || b == 0) return false;
+    const size_t a = v.rfind(':', b - 1);
+    if (a == std::string::npos || a == 0 || b != a + 2) return false;
+    const std::string ns = v.substr(b + 1);
+    char* end = nullptr;
+    const long n = std::strtol(ns.c_str(), &end, 10);
+    if (ns.empty() || !end || *end || n < 2 || n > 64) return false;
+    const char ax = v[a + 1];
+    if (ax != 'r' && ax != 'c') return false;
+    o->glob = v.substr(0, a);
+    o->axis = ax;
+    o->n = (int)n;
+    return true;
+}
+int64_t want_bytes_of(const RadWriter& w, int64_t idx, int n_planes) {
+    int64_t b = 0;
+    for (int k = 0; k < n_planes; ++k) b += w.plane_bytes(idx, k);
+    return b;
+}
+/* '<base>@s<k>of<n><a>', before a twin's '#pf' */
+std::string slice_name(const std::string& n, int k, int of, char a) {
+    static const std::string kSfx = "#pf";
+    const std::string sfx = "@s" + std::to_string(k) + "of" + std::to_string(of) + std::string(1, a);
+    if (n.size() > kSfx.size() && n.compare(n.size() - kSfx.size(), kSfx.size(), kSfx) == 0)
+        return n.substr(0, n.size() - kSfx.size()) + sfx + kSfx;
+    return n + sfx;
 }
 
 struct Job {
@@ -114,6 +151,7 @@ int main(int argc, char** argv) {
     /* tp8 loop P30t: --twin GLOB -- the written name of a matching entry is '<name>#pf' (open_weight_sidecar serves it beside
      * the container's <name>); the source entry, the rule and the planes are the same */
     std::vector<std::string> twins;
+    std::vector<SliceSpec> slice_specs;   /* tp8 loop P108: --slice */
     const auto out_name = [&twins](const std::string& n) {
         static const std::string kSfx = "#pf";
         if (n.size() > kSfx.size() && n.compare(n.size() - kSfx.size(), kSfx.size(), kSfx) == 0) return n;
@@ -147,6 +185,15 @@ int main(int argc, char** argv) {
             keeps.back().only.push_back(g);
         }
         else if (a == "--twin") twins.push_back(next("--twin"));   /* tp8 loop P30t */
+        else if (a == "--slice") {   /* tp8 loop P108 */
+            SliceSpec sp;
+            const char* v = next("--slice");
+            if (!parse_slice(v, &sp)) {
+                std::fprintf(stderr, "rad-sidecar: --slice %s: want GLOB:A:N with A r or c and 2 <= N <= 64\n", v);
+                return 2;
+            }
+            slice_specs.push_back(sp);
+        }
         else if (a == "-v" || a == "--verbose") { verbose = true; log_set_level(Log::Debug); }
         else if (!a.empty() && a[0] == '-') {
             std::fprintf(stderr, "rad-sidecar: unrecognised argument '%s'. Try --help.\n", a.c_str());
@@ -154,7 +201,8 @@ int main(int argc, char** argv) {
         } else if (in.empty()) in = a;
         else { std::fprintf(stderr, "rad-sidecar: more than one input given\n"); return 2; }
     }
-    if (in.empty() || (out.empty() && !plan_only) || (recipe_files.empty() && quant_flags.empty() && keeps.empty())) {
+    if (in.empty() || (out.empty() && !plan_only) ||
+        (recipe_files.empty() && quant_flags.empty() && keeps.empty() && slice_specs.empty())) {
         usage();
         return 2;
     }
@@ -303,7 +351,51 @@ int main(int argc, char** argv) {
             kept.push_back({ &e, &kf, &ks.path });
         }
     }
-    if (jobs.empty() && kept.empty()) {
+    /* tp8 loop P108 (lever SLC): the slices -- of the container's entries and of the kept ones (by written name) GLOB matches */
+    struct SliceE { const RadFileEntry* e; RadFile* f; std::string name; int k; int n; char axis; int64_t idx; };
+    std::vector<SliceE> slices;
+    {
+        std::map<std::string, int> seen;
+        const auto add = [&](const RadFileEntry& e, RadFile& sf, const std::string& wname) -> bool {
+            for (const SliceSpec& sp : slice_specs) {
+                if (fnmatch(sp.glob.c_str(), wname.c_str(), 0) != 0) continue;
+                const uint32_t d = sp.axis == 'c' ? 1u : 0u;
+                if (e.expert >= 0 || e.rank < 1 || e.rank > RAD_MAX_RANK || e.rank <= d || (sp.axis == 'c' && e.rank != 2) ||
+                    e.shape[d] % sp.n) {
+                    RAD_ERR("--slice %s:%c:%d: '%s' (rank %u%s) has no %d equal %s slices", sp.glob.c_str(), sp.axis, sp.n,
+                            wname.c_str(), (unsigned)e.rank, e.expert >= 0 ? ", a routed expert's" : "", sp.n,
+                            sp.axis == 'c' ? "column" : "row");
+                    return false;
+                }
+                if (sf.encoding(e).transform[0]) {
+                    RAD_ERR("--slice: '%s' carries a transform (%s): a slice of its planes is not a slice of the weight",
+                            wname.c_str(), sf.encoding(e).transform);
+                    return false;
+                }
+                for (int k = 0; k < sp.n; ++k) {
+                    const std::string sn = slice_name(wname, k, sp.n, sp.axis);
+                    if (seen[sn]++) {
+                        RAD_ERR("--slice: '%s' would be written twice", sn.c_str());
+                        return false;
+                    }
+                    slices.push_back({ &e, &sf, sn, k, sp.n, sp.axis, -1 });
+                }
+                break;   /* the first matching spec slices it */
+            }
+            return true;
+        };
+        if (!slice_specs.empty()) {
+            for (int64_t i = 0; i < f.entry_count(); ++i)
+                if (!add(f.entry(i), f, f.str(f.entry(i).name))) return 2;
+            for (const KeptE& k : kept)
+                if (!add(*k.e, *k.f, out_name(k.f->str(k.e->name)))) return 2;
+            if (slices.empty()) {
+                RAD_ERR("--slice: no entry of %s or of the kept files is matched", in.c_str());
+                return 2;
+            }
+        }
+    }
+    if (jobs.empty() && kept.empty() && slices.empty()) {
         RAD_ERR("no entry of %s is matched by a rule its quantiser takes (%lld declined): nothing to write", in.c_str(),
                 (long long)declined);
         return 2;
@@ -331,6 +423,9 @@ int main(int argc, char** argv) {
                         basename_of(*k.path).c_str(), (long long)k.e->bytes);
             kb += (int64_t)k.e->bytes;
         }
+        for (const SliceE& sl : slices)
+            std::printf("%-52s %-24s slice %d of %d (%s) of %s\n", sl.name.c_str(), enc_text(sl.f->encoding(*sl.e)).c_str(), sl.k,
+                        sl.n, sl.axis == 'c' ? "columns" : "rows", sl.f->str(sl.e->name));
         std::printf("plan: %zu entries, %lld -> %lld bytes (%.3f); %lld declined; %zu kept (%lld bytes)\n", jobs.size(),
                     (long long)src_bytes, (long long)nb, src_bytes ? (double)nb / (double)src_bytes : 0.0,
                     (long long)declined, kept.size(), (long long)kb);
@@ -358,16 +453,32 @@ int main(int argc, char** argv) {
     w.meta_i("sidecar.container_entries", f.entry_count());
     w.meta_s("sidecar.container", basename_of(in));
     if (!kept.empty()) w.meta_s("sidecar.kept", kept_names);
+    if (!slice_specs.empty()) {   /* tp8 loop P108 */
+        std::string sg;
+        for (const SliceSpec& sp : slice_specs) sg += (sg.empty() ? "" : ",") + sp.glob + ":" + sp.axis + ":" + std::to_string(sp.n);
+        w.meta_s("sidecar.slice", sg);
+    }
     if (!twins.empty()) {   /* tp8 loop P30t */
         std::string tg;
         for (const std::string& g : twins) tg += (tg.empty() ? "" : ",") + g;
         w.meta_s("sidecar.twin", tg);
     }
     /* the jobs and the kept entries in one movement-unit order (model-level weights, then each layer's, by name) */
-    struct Item { int32_t layer; std::string name; Job* j; const KeptE* k; };
+    struct Item { int32_t layer; std::string name; Job* j; const KeptE* k; SliceE* sl; };
     std::vector<Item> items;
-    for (Job& j : jobs) items.push_back({ j.e->layer < 0 ? -1 : j.e->layer, out_name(j.name), &j, nullptr });
-    for (const KeptE& k : kept) items.push_back({ k.e->layer < 0 ? -1 : k.e->layer, out_name(k.f->str(k.e->name)), nullptr, &k });
+    for (Job& j : jobs) items.push_back({ j.e->layer < 0 ? -1 : j.e->layer, out_name(j.name), &j, nullptr, nullptr });
+    for (const KeptE& k : kept)
+        items.push_back({ k.e->layer < 0 ? -1 : k.e->layer, out_name(k.f->str(k.e->name)), nullptr, &k, nullptr });
+    for (SliceE& sl : slices) items.push_back({ sl.e->layer < 0 ? -1 : sl.e->layer, sl.name, nullptr, nullptr, &sl });   /* P108 */
+    {
+        std::map<std::string, int> names;
+        for (const Item& it : items)
+            if (names[it.name]++) {
+                RAD_ERR("'%s' would be written twice (made, kept or sliced)", it.name.c_str());
+                w.abort();
+                return 2;
+            }
+    }
     std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
         return std::tie(a.layer, a.name) < std::tie(b.layer, b.name);
     });
@@ -387,6 +498,22 @@ int main(int argc, char** argv) {
             ww.slot = 0;
             j.idx = w.add_weight(ww);
             if (j.idx < 0) { w.abort(); return 1; }
+            continue;
+        }
+        if (it.sl) {   /* tp8 loop P108: a slice -- the source's encoding and provenance, the sliced extent */
+            const RadFileEntry& e = *it.sl->e;
+            RadFile& sf = *it.sl->f;
+            ww.quantizer = sf.str(e.quantizer);
+            ww.options = sf.str(e.options);
+            ww.enc = sf.encoding(e);
+            ww.rank = e.rank;
+            for (uint32_t k = 0; k < RAD_MAX_RANK; ++k) ww.shape[k] = e.shape[k];
+            ww.shape[it.sl->axis == 'c' ? 1 : 0] /= it.sl->n;
+            ww.layer = e.layer;
+            ww.expert = -1;
+            ww.slot = e.slot;
+            it.sl->idx = w.add_weight(ww);
+            if (it.sl->idx < 0) { w.abort(); return 1; }
             continue;
         }
         const RadFileEntry& e = *it.k->e;
@@ -424,6 +551,61 @@ int main(int argc, char** argv) {
         }
         std::printf("  %-52s %-22s kept from %s, %11lld bytes\n", out_name(kf.str(e->name)).c_str(), enc_text(ke).c_str(),
                     basename_of(keep_path).c_str(), (long long)e->bytes);
+    }
+    /* tp8 loop P108 (lever SLC): the slices' planes, byte for byte -- a row slice is one run of each plane's rows, a column
+     * slice each plane row's run of whole elements; both must cut whole blocks on whole bytes, else refused */
+    int64_t slice_bytes = 0;
+    for (const SliceE& sl : slices) {
+        const RadFileEntry& e = *sl.e;
+        RadFile& sf = *sl.f;
+        const RadEncoding& se = sf.encoding(e);
+        int64_t R = 0, C = 0;
+        rad_enc_view(e.rank, e.shape, &R, &C);
+        /* the view axis cut: rows of the [R, C] view for 'r' at rank >= 2; its columns for 'c' and for a rank-1 entry */
+        const bool cols = sl.axis == 'c' || e.rank == 1;
+        const int64_t X = cols ? C : R, x0 = X / sl.n * sl.k, x1 = X / sl.n * (sl.k + 1);
+        std::vector<uint8_t> buf;
+        for (int k = 0; k < se.n_planes; ++k) {
+            const RadEncPlane& pl = se.plane[k];
+            const RadFilePlane& p = sf.plane(e, k);
+            const uint8_t* src = static_cast<const uint8_t*>(sf.data(p));
+            const int64_t want = w.plane_bytes(sl.idx, k);
+            int64_t pr = 0, pc = 0;
+            rad_enc_plane_dims(&pl, R, C, &pr, &pc);
+            const int64_t rb = rad_enc_row_bytes(pl.dtype, pc);
+            const char* why = nullptr;
+            buf.clear();
+            if (pl.kind == RAD_PLANE_TABLE) {
+                if ((int64_t)p.bytes != want) why = "a table plane of another size";
+                else buf.assign(src, src + p.bytes);
+            } else if (!cols) {
+                const int64_t b = pl.block[0] > 0 ? pl.block[0] : R;
+                if (x0 % b || x1 % b) why = "a row cut inside a block";
+                else if ((x1 - x0) / b * rb != want) why = "a row run of another size";
+                else buf.assign(src + x0 / b * rb, src + x1 / b * rb);
+            } else {
+                const int64_t b = pl.block[1] > 0 ? pl.block[1] : C;
+                const int64_t bits = (int64_t)rad_dtype_bits(pl.dtype);
+                const int64_t c0 = x0 / b, c1 = x1 / b;
+                const int64_t ob = c0 * bits / 8, sb = rad_enc_row_bytes(pl.dtype, c1 - c0);
+                if (x0 % b || x1 % b) why = "a column cut inside a block";
+                else if ((c0 * bits) % 8 || ((c1 - c0) * bits) % 8 || sb * 8 != (c1 - c0) * bits) why = "a column cut off a byte";
+                else if (pr * sb != want) why = "a column run of another size";
+                else {
+                    buf.resize((size_t)(pr * sb));
+                    for (int64_t r = 0; r < pr; ++r) std::memcpy(buf.data() + r * sb, src + r * rb + ob, (size_t)sb);
+                }
+            }
+            if (why) {
+                RAD_ERR("--slice: '%s' plane %d ('%s'): %s", sl.name.c_str(), k, pl.role, why);
+                w.abort();
+                return 1;
+            }
+            if (w.write_plane(sl.idx, k, 0, buf.data(), (int64_t)buf.size()) < 0) { w.abort(); return 1; }
+            slice_bytes += (int64_t)buf.size();
+        }
+        std::printf("  %-52s %-22s slice %d of %d (%s) of %s, %11lld bytes\n", sl.name.c_str(), enc_text(se).c_str(), sl.k, sl.n,
+                    cols ? "columns" : "rows", sf.str(e.name), (long long)want_bytes_of(w, sl.idx, se.n_planes));
     }
     for (Job& j : jobs) {
         const CompiledRule& c = *j.rule;
@@ -485,7 +667,10 @@ int main(int argc, char** argv) {
                 "%lld declined (left in the container)%s\n", out.c_str(), jobs.size(), basename_of(in).c_str(),
                 (long long)src_bytes, (long long)written, src_bytes ? (double)written / (double)src_bytes : 0.0, worst,
                 (long long)declined,
-                kept.empty() ? "" : fmt("; %zu entries kept from %s (%lld bytes of planes)", kept.size(), kept_names.c_str(),
-                                         (long long)kept_bytes).c_str());
+                (kept.empty() ? std::string() : fmt("; %zu entries kept from %s (%lld bytes of planes)", kept.size(),
+                                                     kept_names.c_str(), (long long)kept_bytes)).c_str());
+    if (!slices.empty())
+        std::printf("rad-sidecar: %zu slice(s) '<name>@s<k>of<n><r|c>' beside the container's entries, %lld bytes of planes "
+                    "(tp8 loop P108)\n", slices.size(), (long long)slice_bytes);
     return 0;
 }
