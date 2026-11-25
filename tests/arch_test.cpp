@@ -2071,6 +2071,59 @@ TEST(qwen4exp_pass_key_keys_decode_verify_and_draft_by_the_split_cap) {
     CHECK_EQ(qwen4exp_fp8::pass_key(&ctx, &batch, used), (uint64_t)0);
 }
 
+/* Qwen loop round 72, QUEUE Q152 (FINDINGS TEST note 04:05: lever VBA's answers beside load differed from alone, then an audit stopped
+ * the engine: 'draft pass 0 at 96 tokens issued differently from its recording'): a decode step whose sequences verify at different
+ * depths issues by each sequence's rows (att_bi's per-sequence launches, the lm_head's alone height classes, the final read), so its
+ * recording key must carry that pattern -- n_tok / n_seq do not (12 rows over 4 sequences is '3 a sequence' whatever the split). */
+TEST(ideas_vba_uneven_decode_steps_key_their_depth_pattern) {
+    auto& abf = rad::arch::fn4_attbi_flag();
+    auto& vba = rad::arch::fn4_vba_flag();
+    const int ab0 = abf.load(), vb0 = vba.load();
+    RadModelMeta meta = qwen4exp_meta();
+    RadBuildCtx build = build_ctx(0, 1);
+    build.max_tok = 64; build.max_seqs = 4; build.max_spec = 3; build.max_ctx = 65536;
+    RadBuilder graph;
+    REQUIRE_EQ(qwen4exp_fp8::declare(&graph, &meta, &build), RAD_OK);
+    rad_kvgroup kv_full = 0;
+    for (size_t i = 0; i < graph.kv_groups.size(); ++i)
+        if (graph.kv_groups[i].name.find("kv_attn") != std::string::npos) {
+            kv_full = (rad_kvgroup)(i + 1);
+            break;
+        }
+    REQUIRE(kv_full != 0);
+    int32_t su[4] = { 900, 1200, 30000, 400 };
+    RadCtx ctx{};
+    RadKVGroupBatch group{};
+    group.group = kv_full;
+    group.seqused_h = su;
+    RadBatch batch{};
+    batch.phase = RAD_PHASE_DECODE; batch.n_spec = 3;
+    batch.n_tok = 12; batch.n_seq = 4; batch.max_q_len = 4;
+    batch.max_ctx_len = 30000; batch.n_kv_groups = 1; batch.kv = &group;
+    int32_t used[1] = { 30000 };
+    const int32_t uni[5] = { 0, 3, 6, 9, 12 }, pa[5] = { 0, 4, 6, 9, 12 }, pb[5] = { 0, 2, 6, 9, 12 }, pc[5] = { 0, 4, 5, 9, 12 };
+    auto key = [&](const int32_t* cu) { batch.cu_seqlens = cu; return qwen4exp_fp8::pass_key(&ctx, &batch, used); };
+    for (int ab : { 0, 6, 7 }) {
+        abf.store(ab);
+        vba.store(0);   /* NEGATIVE CONTROL = the defect: every 12-row split of 4 sequences one key */
+        const uint64_t u0 = key(uni);
+        CHECK(u0 != 0);
+        CHECK_EQ(key(pa), u0);
+        CHECK_EQ(key(pb), u0);
+        vba.store(1);
+        CHECK_EQ(key(uni), u0);                    /* a uniform step keeps today's key word for word */
+        const uint64_t ka = key(pa), kb = key(pb), kc = key(pc);
+        CHECK(ka != 0); CHECK(kb != 0); CHECK(kc != 0);
+        CHECK(ka != u0); CHECK(kb != u0); CHECK(kc != u0);
+        CHECK(ka != kb); CHECK(ka != kc); CHECK(kb != kc);
+        CHECK_EQ(key(pa), ka);                     /* the same pattern, the same key */
+        CHECK_EQ(ka & 0xffull, u0 & 0xffull);      /* the split-cap level byte is kept */
+        std::fprintf(stderr, "  VBA pass key att_bi %d: uniform %016llx | 4,2,3,3 %016llx | 2,4,3,3 %016llx | 4,1,4,3 %016llx\n", ab,
+                     (unsigned long long)u0, (unsigned long long)ka, (unsigned long long)kb, (unsigned long long)kc);
+    }
+    abf.store(ab0); vba.store(vb0);
+}
+
 TEST(qwen4exp_yarn_reaches_attention_indexer_and_compressed_keys) {
     RadModelMeta meta = qwen4exp_meta();
     std::vector<const char*> keys(meta.kv_key, meta.kv_key + meta.n_kv);

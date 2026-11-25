@@ -4336,11 +4336,34 @@ uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
      * core's keyed bound for a plugin without the callback rounds the length up a bucket, which split
      * a short single-stream verify into several partials with a merge (x1 203 against 219 tok/s). */
     if (batch->phase != RAD_PHASE_PREFILL || batch->draft_pass != 0 || batch->n_spec > 0) {
+        /* IDEAS lever VBA (Qwen loop round 72, FINDINGS TEST note 04:05 / DEV answer 04:3x, QUEUE Q152): decode sequences at
+         * DIFFERENT depths issue by each one's rows (att_bi's per-sequence launches, the lm_head's alone height classes, the
+         * final read a sequence at a time), which n_tok / n_seq do not carry -- draft_vba 96 over 32 sequences is n_tok 96 =
+         * 32 x 3 at every split, so every such step took ONE key: the first sighting's depth pattern was played for every
+         * later pattern (answers beside load != alone, 10 / 20) until an audit stopped the engine ('issued differently from
+         * its recording': mvm_kernel against r4dchain_lm_wmma). The key now takes the pattern (each decode sequence's rows);
+         * a uniform step (vba_uneven false) keeps its key word for word. */
+        std::vector<int64_t> vq;
+        uint64_t vh = 0;
+        {
+            int64_t vD = 0, vDT = 0;
+            batch_split(batch, &vD, &vDT);
+            if (vba_uneven(batch, vD, vDT, &vq)) {
+                vh = 1469598103934665603ull;
+                for (int64_t x : vq) vh = (vh ^ (uint64_t)x) * 1099511628211ull;
+                vh = (vh ^ 0x7642a00000000000ull) * 1099511628211ull;
+            }
+        }
+        const auto vmix = [vh](uint64_t k) -> uint64_t {   /* the low byte (3 + cap / 2) stays; 0 stays 0 */
+            if (!vh || !k) return k;
+            const uint64_t k2 = k ^ (vh & ~0xffull);
+            return k2 ? k2 : k;
+        };
         if (!m.kv_full || !used_max_h || !batch->kv) return 0;
         int group = -1;
         for (int i = 0; i < batch->n_kv_groups; ++i)
             if (batch->kv[i].group == m.kv_full) { group = i; break; }
-        if (group < 0) return 2;  // no full-attention KV in this pass: nothing splits by length
+        if (group < 0) return vmix(2);  // no full-attention KV in this pass: nothing splits by length
         const int used = used_max_h[group];
         if (used <= 0) return 0;  // Missing host summary is not the same as an empty KV cache.
         constexpr int tile = 48;
@@ -4362,21 +4385,23 @@ uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
                 /* att_bi 4: the pattern by each sequence's alone bound (fn4_attbi_sparse), its rows the pass's uniform
                  * decode / verify rows; a pass whose rows do not split evenly is not recorded */
                 const int64_t rows = batch->n_tok % batch->n_seq == 0 ? batch->n_tok / batch->n_seq : 0;
-                if (abf >= 4 && rows <= 0) return 0;
+                /* lever VBA (round 72): an uneven step's sequences each at their own rows (vq), so it is keyed, not refused */
+                if (abf >= 4 && rows <= 0 && !vh) return 0;
                 uint64_t h = 1469598103934665603ull;
                 for (int64_t s = 0; s < batch->n_seq; ++s) {
+                    const int64_t rs = (vh && s < (int64_t)vq.size()) ? vq[(size_t)s] : rows;
                     /* att_bi 7 (lever DSP): a decode pass's sequences are sparse at every context (this branch holds decode,
                      * verify and draft passes; a draft pass keeps the step's path, att_bi does not touch it) */
                     const bool sp = (abf >= 7 && batch->draft_pass == 0 && batch->phase == RAD_PHASE_DECODE) ? true
-                                  : abf >= 4 ? rad::arch::fn4_attbi_sparse(abf, (int64_t)su[s], rows, ex, m.g.max_ctx)
+                                  : abf >= 4 ? rad::arch::fn4_attbi_sparse(abf, (int64_t)su[s], rs, ex, m.g.max_ctx)
                                              : (int64_t)su[s] > ex;
                     h = (h ^ (uint64_t)(sp ? 2 : 1)) * 1099511628211ull;
                 }
                 if (abf >= 4) h ^= 0x9e3779b97f4a7c15ull;   /* not a 1..3 pattern's key */
-                return (h & ~0xffull) | (uint64_t)(3 + cap);
+                return vmix((h & ~0xffull) | (uint64_t)(3 + cap));
             }
         }
-        return 3 + (uint64_t)cap;
+        return vmix(3 + (uint64_t)cap);
     }
 
     bool has_full_attention = false;
