@@ -744,7 +744,10 @@
  *                   sibling (any lane) is computing keeps waiting while that sibling's committed end moved within the last
  *                   RADIANCE_SCHED_PHL_MS (default the bound): two cold copies of one long prompt are computed once (lq321b: three
  *                   pairs of 645k prompts 1-7 s apart computed twice); the held prompt then hits the sibling's chunk publishes (D55b):
- *                   rule A. 0 = today (at the bound it computes the head itself). Read at every admission walk.
+ *                   rule A. 0 = today (at the bound it computes the head itself). Read at every admission walk. Total cap (tp8 loop
+ *                   P98b; lq333-stk arm tq held one prompt 84.2 s past the bound behind a sibling moving one chunk every < 3 s): the
+ *                   hold ends for good at max(bound, the shared head's rows / RADIANCE_SCHED_PHL_ROWS_S) from the arrival (default
+ *                   2,000 rows a second; 0 = P98's uncapped form); the lanes line names a wait the cap ended.
  *   pp_bg_restore   scheduler, the two-node LEADER (tp8 loop P67, lever RBG; 122 here, after pp_wait_steal): 1 -- a FOLLOW-UP TURN
  *                   under load (a prefix hit whose admission restores a snapshot: the Claude Code shape) beside its lane's decode rows
  *                   goes to a BG lane as a fresh newcomer does: its whole rest lent whole (M8) and, under pp_long_bg, the first

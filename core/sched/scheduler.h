@@ -205,6 +205,10 @@ struct SchedReq {
      * most the sibling had done when a walk last asked, when that moved (mono us), when the hold first went past the bound and when
      * it last held past it (0: never) */
     mutable int64_t phl_done = -1, phl_moved_us = 0, phl_past_us = 0, phl_last_us = 0;
+    /* tp8 loop P98b (PHL's total cap, DECODE NOTE 15:18 25.11.: one prompt held 84.2 s past the bound behind a slowly moving
+     * sibling): the hold ended by the cap (1; sticky), the cap it met (us from the arrival) and the shared head it was sized on */
+    mutable int32_t phl_why = 0;
+    mutable int64_t phl_cap_us = 0, phl_head = 0;
     /* tp8 loop P61: its chunk publishes (D55b) -- how many, of them incremental (fn4 sched_pub_inc 1), their host ms and the longest */
     int32_t  pci_n = 0, pci_inc = 0;
     double   pci_ms = 0, pci_max = 0;
@@ -1796,6 +1800,11 @@ private:
     /* tp8 loop P98 (lever PHL): the window a sibling's committed end must have moved in for a hold past the D55b bound
      * (RADIANCE_SCHED_PHL_MS; 0 / unset = pub_hold_us_) */
     int64_t phl_window_us_ = 0;
+    /* tp8 loop P98b (PHL's total cap): a hold past the bound ends at max(bound, the shared head's rows / phl_rows_s_ seconds) from
+     * the arrival -- the time the held prompt would need to compute that head itself at this rate (RADIANCE_SCHED_PHL_ROWS_S,
+     * default kPhlRowsS; 0 = P98's uncapped form) */
+    static constexpr int64_t kPhlRowsS = 2000;
+    int64_t phl_rows_s_ = kPhlRowsS;
     void publish_chunk_done(SchedReq& s);
     /* `walk`: also this admission walk's own admissions (took_: only valid inside the walk) */
     bool pub_holds(const SchedReq& s, bool walk = true) const;

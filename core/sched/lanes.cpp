@@ -2049,9 +2049,11 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
     if (!lanes_ || n_lanes_ <= 1 || !s.req || !s.lst.t0_us) return;
     int32_t refused = 0;
     for (int k = 0; k < LaneSet::kWhyN; ++k) refused += s.lst.why[k];
-    /* tp8 loop P59 (a): also a prompt of two or more home chunks beside decode rows (a long prompt under load) */
+    /* tp8 loop P59 (a): also a prompt of two or more home chunks beside decode rows (a long prompt under load). tp8 loop P98b:
+     * also a prompt lever PHL held past the D55b bound -- its rest after the hit is often one home chunk, which printed nothing,
+     * so its wait was on no line (PHL off: never set, the same lines as before) */
     if (s.lst.lent == 0 && refused == 0 && s.lst.mixed < 2 && s.lst.long_held == 0 && s.lst.long_home == 0 && s.lst.lbt_none == 0 && s.lst.kept_restore == 0 &&
-        s.lst.kept_cr == 0 && s.lst.lent_restore == 0 && s.lst.snap_head == 0) { s.lst.t0_us = 0; return; }
+        s.lst.kept_cr == 0 && s.lst.lent_restore == 0 && s.lst.snap_head == 0 && s.phl_past_us <= 0) { s.lst.t0_us = 0; return; }
     std::string why;
     for (int k = 0; k < LaneSet::kWhyN; ++k)
         if (s.lst.why[k]) why += fmt("%s%s %d", why.empty() ? "" : ", ", LaneSet::why_name(k), (int)s.lst.why[k]);
@@ -2138,6 +2140,10 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
     if (s.phl_past_us > 0)
         p70 += fmt("; tp8 loop P98 (lever PHL): waited %.1f ms past the D55b bound while a sibling computing its head moved (to %lld rows)",
                    (double)(s.phl_last_us - s.phl_past_us) / 1000.0, (long long)s.phl_done);
+    /* tp8 loop P98b: ended by PHL's total cap (after a wait past the bound; a cap at the bound itself is the bound's own end) */
+    if (s.phl_past_us > 0 && s.phl_why == 1)
+        p70 += fmt(", ended by the total cap at %.1f ms from its arrival (a %lld-row head at %lld rows a second; tp8 loop P98b)",
+                   (double)s.phl_cap_us / 1000.0, (long long)s.phl_head, (long long)phl_rows_s_);
     if (s.lst.srb > 0 || s.lst.srb_out > 0)
         p70 += fmt("; tp8 loop P87 (lever SRB): %ssat out %d plan(s) for a prompt with fewer rows left",
                    s.lst.srb > 0 ? fmt("admitted ahead with %lld rows left%s, ", (long long)s.lst.srb_rest,
