@@ -13100,8 +13100,9 @@ TEST(h1b_p70_snap_head_with_window_and_conv_state_at_a_cut_serves_one_process_to
  * follow-up turn's restore entry HELD for a BG lane (fn4 pp_bg_restore 2) on a host family with window state at a cut -- the H1 llama
  * (RADIANCE_LLAMA_TEST_SWA=24, --checkpoint-interval 64), six clients x three turns (420.. tokens + 90 new ids a turn: the BG lanes busy
  * with LBG pieces when a turn's restore is planned) and then the short-tail probes, against one process (cache on, same env): 4 lanes
- * BG 2 W(2,4) and W(1,3) at pp_bg_restore 2, W(2,4) at 1 (RBG, served). Every turn + probe (tokens + every probability) = one
- * process's; the RBH run-end line counts held plans (> 0 over the arms) and its pins taken = released at the end. */
+ * BG 2 W(2,4) and W(1,3) at pp_bg_restore 2, W(2,4) at 1 (RBG, served), and (PREFILL round 100) W(2,4) at 2 with lever LBP 1 / 2 (the kept
+ * set's pull). Every turn + probe (tokens + every probability) = one process's; the RBH run-end line counts held plans (> 0 over the arms)
+ * and its pins taken = released at the end; the LBP arms print the held plans a held restore and the run-home count beside pp_lbp 0. */
 TEST(h1_rbh_held_restores_with_window_state_at_a_cut_serve_one_process_tokens) {
     REQUIRE(world().ok);
     auto cnt = [](const std::string& s, const std::string& what) {
@@ -13166,15 +13167,20 @@ TEST(h1_rbh_held_restores_with_window_state_at_a_cut_serve_one_process_tokens) {
         kill(one.lead.child.pid, SIGTERM);
         CHECK_EQ(one.lead.finish(60), 0);
     }
-    struct Arm { int lanes; const char* cut; int bg; int snh; int hold_ms = 0; };   /* hold_ms: RADIANCE_PP_LONG_BG_HOLD_MS (0 = its default) */
+    /* hold_ms: RADIANCE_PP_LONG_BG_HOLD_MS (0 = its default); lbp: RADIANCE_PP_LBP (tp8 loop PREFILL round 100, QUEUE P105: lever LBP's pull
+     * refills an idle BG lane from a running LBG prompt and never asks for an RBH-held restore (lbp_check: s.ckpt_src >= 0), so on the kept
+     * set (pp_lbp 1) a held restore waits for a gap -- printed: held plans a held restore, then lent / home, beside the same arm at pp_lbp 0) */
+    struct Arm { int lanes; const char* cut; int bg; int snh; int hold_ms = 0; int lbp = 0; };
     long long held_all = 0;
-    for (const Arm arm : { Arm{ 4, "2,4", 2, 2 }, Arm{ 4, "1,3", 2, 2 }, Arm{ 4, "2,4", 2, 2, 1 }, Arm{ 4, "2,4", 2, 1 } }) {
+    for (const Arm arm : { Arm{ 4, "2,4", 2, 2 }, Arm{ 4, "1,3", 2, 2 }, Arm{ 4, "2,4", 2, 2, 1 }, Arm{ 4, "2,4", 2, 1 },
+                           Arm{ 4, "2,4", 2, 2, 0, 1 }, Arm{ 4, "2,4", 2, 2, 0, 2 } }) {
         std::vector<std::string> env = cat(swa, { "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
                                                   "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_SEG_AHEAD=0" });
         /* arm.snh here = pp_bg_restore: 2 = lever RBH, 1 = RBG (today's served value) */
         env = cat(env, { "RADIANCE_PP_BG_LANE=" + std::to_string(arm.bg), "RADIANCE_PP_BG_RESTORE=" + std::to_string(arm.snh),
                          "RADIANCE_PP_LONG_BG=2" });
         if (arm.hold_ms > 0) env.push_back("RADIANCE_PP_LONG_BG_HOLD_MS=" + std::to_string(arm.hold_ms));   /* the bound runs out: home */
+        if (arm.lbp > 0) env.push_back("RADIANCE_PP_LBP=" + std::to_string(arm.lbp));
         Serving sv;
         REQUIRE(sv.start(arm.cut, cat({ "--max-num-seqs", "6", "--pp-lanes", std::to_string(arm.lanes) }, ck), env));
         const std::vector<std::vector<int32_t>> got = load(sv.port);
@@ -13202,16 +13208,22 @@ TEST(h1_rbh_held_restores_with_window_state_at_a_cut_serve_one_process_tokens) {
         }
         const size_t elines = cnt(llog, "\nE ") + cnt(flog, "\nE ");
         const size_t rbh_lines = cnt(llog, "(lever RBH, tp8 loop P77)") + cnt(llog, "held N plan(s) for a BG lane first");
-        fprintf(stderr, "    H1 x RBH: %d lanes W(%s), BG lanes %d, pp_bg_restore %d, hold bound %d ms: %d of %zu turns + probes differ; RBH run-end: held %lld plans, "
-                        "then lent %lld / home %lld, pins %lld / released %lld; %zu lanes lines name a hold; the follower mirrored %lld "
-                        "restore(s), %lld save(s), %lld window block(s); %zu E lines\n", arm.lanes, arm.cut, arm.bg, arm.snh, arm.hold_ms, differ, ref.size(),
-                held, lent, home, pins, unpins, rbh_lines, rs, sa, wb, elines);
+        long long lbp_pulls = -1;
+        if (const size_t at = llog.rfind("lever LBP (fn4 pp_lbp "); at != std::string::npos)
+            if (const size_t e = llog.find("the engine's pulls ", at); e != std::string::npos)
+                (void)std::sscanf(llog.c_str() + e, "the engine's pulls %lld", &lbp_pulls);
+        fprintf(stderr, "    H1 x RBH: %d lanes W(%s), BG lanes %d, pp_bg_restore %d, hold bound %d ms, pp_lbp %d: %d of %zu turns + probes differ; RBH run-end: held %lld plans, "
+                        "then lent %lld / home %lld (%.1f plans a held restore), pins %lld / released %lld; %zu lanes lines name a hold; LBP's engine pulls %lld; "
+                        "the follower mirrored %lld restore(s), %lld save(s), %lld window block(s); %zu E lines\n", arm.lanes, arm.cut, arm.bg, arm.snh,
+                arm.hold_ms, arm.lbp, differ, ref.size(), held, lent, home, lent + home > 0 ? (double)held / (double)(lent + home) : 0.0, pins, unpins,
+                rbh_lines, lbp_pulls, rs, sa, wb, elines);
         if (differ || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 30).c_str());
         CHECK_EQ(differ, 0);
         CHECK_EQ(elines, (size_t)0);
         CHECK(rs > 0);
         CHECK(sa > 0);
         if (arm.snh == 2) { CHECK_EQ(pins, unpins); held_all += held > 0 ? held : 0; }
+        if (arm.lbp > 0) CHECK(llog.find("lever LBP (fn4 pp_lbp " + std::to_string(arm.lbp) + " now") != std::string::npos);
     }
     fprintf(stderr, "    H1 x RBH: %lld plans held a restore entry over the pp_bg_restore 2 arms\n", held_all);
     CHECK(held_all > 0);
