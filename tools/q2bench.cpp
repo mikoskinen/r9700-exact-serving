@@ -5,6 +5,7 @@
 //   q2bench --exl3 <exl3r4d.so> --r4d <libr4d.so> [--fn4x NAME=V ...] [--fn4r NAME=V ...] [--MA 1100] [--LA 22]
 //           [--MB 16,32] [--LB 22] [--experts 384] [--topk 6] [--hidden 5120] [--widths 640,512] [--bits 2] [--h-rot 1]
 //           [--pools 2] [--reps 3] [--warm-ms 600] [--dense 0|1] [--arms n16,h16,n32,h32,l16,x16] [--plan] [--check]
+//           [--keep K,... (round 81, M4: arms mKbR / pKbR)]
 //           [--dense-shapes N:K,...] [--dense-ar N] [--rows-only]   (Qwen loop round 9: another model's dense shapes, q6_K stand-ins, the
 //           first all-reduce after the first N of them; e.g. Qwen Flash-Next tp4 rank shapes 4096:2560,2560:1536,512:2560 / 2)
 //
@@ -39,6 +40,16 @@
 // --plan: host only (no HIP call): the configuration, launches a layer, bytes a card. --check: host only, the window / S
 // arithmetic on made-up timelines (serial, perfect overlap, time-sliced, passes straddling the window's ends).
 //
+// --keep K1,K2,... (Qwen loop round 81 = ultra30 REPORT.md section 7 step M4's first form, the two-lane HARD-MASK pair bench):
+// every card also gets, for each K, a stream on its first n_cu - K CUs (K rounded up to whole WGPs, the engine's
+// rad_stream_cu_keep / RADIANCE_BGL_CU_KEEP layout: hipExtStreamCreateWithCUMask, the first bits on) and one on the K CUs left
+// (the complementary bits). Arms: mK bR = A on the n_cu - K stream beside B R on qb (decode unmasked: the report's form);
+// pK bR = A on the n_cu - K stream beside B R on the K-CU stream (a hard partition both ways). Each rep also times A alone on
+// every n_cu - K stream and B alone on every K-CU stream (Q2M: the TIMING PROOF that the mask is in force -- a mask the runtime
+// drops reads x1.00 at every K -- and the alone prices of each side's share). Every arm prints k_p = A' / T_A, k_d = B' / T_B
+// (both against the FULL-card alone times) and phi = k_p (1 - 1/k_d) (REPORT section 4.4 route #10: ~30 needs phi <= 0.57-0.78);
+// OVCHECK compares A's outputs after A alone on each mask and after every mK / pK arm with A alone on the full card (rep 0).
+// GPU_MAX_HW_QUEUES must cover 4 + 2 x keeps streams a card (run-q2m.sh sets 16).
 // Limits: no attention core / indexer / router / norms (the dense GEMMs + experts + all-reduces are ~70-75 % of a pass's
 // op time on the stamps, F44 / F51 / X4); HIP streams stand in for the engine's AQL queues (the same KFD user queues; the
 // engine sets no priority today); rank 0's widths on every rank; synthetic routing (lognormal, perfmoe's draw).
@@ -157,7 +168,29 @@ struct Opt {
     float warm_ms = 600;
     bool dense = true, plan = false, rows_only = false;   // rows_only (Qwen loop round 9): the host row check, then exit
     std::vector<std::string> arms = { "n16", "h16", "n32", "h32", "l16", "x16" };
+    std::vector<int> keeps;   // --keep (round 81, M4): the CU counts left out of A's masked streams
 };
+
+// round 81 (M4): an arm's B row count and (mK bR / pK bR) the CUs kept from A; n / h / l / x arms keep 0
+int64_t arm_rows(const std::string& a) {
+    if (a[0] == 'm' || a[0] == 'p') {
+        const size_t b = a.find('b');
+        return b == std::string::npos ? -1 : std::atoll(a.c_str() + b + 1);
+    }
+    return std::atoll(a.c_str() + 1);
+}
+int arm_keep(const std::string& a) { return a[0] == 'm' || a[0] == 'p' ? std::atoi(a.c_str() + 1) : 0; }
+// round 81 (M4): K rounded up to whole WGPs (CU pairs, as rad_stream_cu_keep); A's mask = the first n_cu - K bits, the kept
+// side's = the rest; false when K leaves either side no WGP
+bool cu_masks(int ncu, int k, std::vector<uint32_t>& ma, std::vector<uint32_t>& mb) {
+    const int kk = (k + 1) & ~1;
+    if (ncu < 4 || kk < 2 || kk > ncu - 2) return false;
+    ma.assign((size_t)(ncu + 31) / 32, 0u);
+    mb.assign(ma.size(), 0u);
+    for (int i = 0; i < ncu; ++i) (i < ncu - kk ? ma : mb)[(size_t)i / 32] |= 1u << (i % 32);
+    return true;
+}
+double phi_of(double kp, double kd) { return kd > 0 ? kp * (1.0 - 1.0 / kd) : 0; }
 
 // The dense shapes a layer (rank 0 of TP4; tools: r4d_selftest ds_gg_perf's list), q6_K, in issue order; the attention
 // all-reduce goes after index 4 (attn_output_b).
@@ -227,6 +260,8 @@ struct RankOut {
     std::vector<double> ta;                          // [rep]
     std::map<int64_t, std::vector<double>> tb;       // [MB][rep]
     std::map<std::string, std::vector<ArmRes>> arm;  // [arm][rep]
+    std::map<int, std::vector<double>> tak;                       // round 81 (M4): [K][rep] A alone on n_cu - K CUs
+    std::map<int, std::map<int64_t, std::vector<double>>> tbk;    // round 81 (M4): [K][MB][rep] B alone on the K CUs
     std::string ovcheck, queues;
     size_t dev_bytes = 0;
 };
@@ -587,6 +622,29 @@ int host_check() {
         std::vector<double> s0 = { -5 }, s1 = { 5 };
         expect("a pass straddling A's start", window_passes(100, s0, s1, nullptr), 0.5);
     }
+    {   // round 81 (M4): the masks and phi
+        std::vector<uint32_t> ma, mb;
+        const bool ok16 = cu_masks(64, 16, ma, mb);
+        expect("keep 16 of 64: accepted", ok16, 1.0);
+        expect("keep 16 of 64: A's word 0 (CUs 0-31 on)", ma.size() == 2 ? ma[0] : 0, (double)0xffffffffu);
+        expect("keep 16 of 64: A's word 1 (CUs 32-47 on)", ma.size() == 2 ? ma[1] : 0, (double)0x0000ffffu);
+        expect("keep 16 of 64: kept word 0 (none)", mb.size() == 2 ? mb[0] : 1, 0.0);
+        expect("keep 16 of 64: kept word 1 (CUs 48-63)", mb.size() == 2 ? mb[1] : 0, (double)0xffff0000u);
+        int on_a = 0, on_b = 0, both = 0;
+        cu_masks(64, 7, ma, mb);   // 7 -> 8 (whole WGPs)
+        for (size_t i = 0; i < ma.size(); ++i) { on_a += __builtin_popcount(ma[i]); on_b += __builtin_popcount(mb[i]); both += __builtin_popcount(ma[i] & mb[i]); }
+        expect("keep 7 of 64 rounds to 8: A's CUs", on_a, 56.0);
+        expect("keep 7 of 64 rounds to 8: kept CUs", on_b, 8.0);
+        expect("keep 7 of 64: the two masks are disjoint", both, 0.0);
+        expect("keep 63 of 64 (A no WGP): refused", cu_masks(64, 63, ma, mb), 0.0);
+        expect("keep 0 (no kept WGP): refused", cu_masks(64, 0, ma, mb), 0.0);
+        expect("phi at q2q1's k_p 1.37 / k_d 2.73", phi_of(1.37, 2.73), 1.37 * (1.0 - 1.0 / 2.73));
+        expect("phi: decode not slowed (k_d 1) = 0", phi_of(1.5, 1.0), 0.0);
+        expect("arm m16b128: rows", (double)arm_rows("m16b128"), 128.0);
+        expect("arm m16b128: keep", arm_keep("m16b128"), 16.0);
+        expect("arm p32b64: rows / keep", (double)arm_rows("p32b64") * 100 + arm_keep("p32b64"), 6432.0);
+        expect("arm n128: rows / keep", (double)arm_rows("n128") * 100 + arm_keep("n128"), 12800.0);
+    }
     std::printf("CHECK %d failed\n", bad);
     return bad ? 1 : 0;
 }
@@ -609,6 +667,23 @@ void rank_main(Ctx* cp) {
     ck(hipStreamCreateWithPriority(&qb, hipStreamNonBlocking, 0), "stream qb", c.dev);
     ck(hipStreamCreateWithPriority(&qbh, hipStreamNonBlocking, greatest), "stream qbh", c.dev);
     if (c.rank == 0) std::printf("q2bench: stream priorities: least %d, greatest %d (qa / qb 0, qal %d, qbh %d)\n", least, greatest, least, greatest);
+    // round 81 (M4): per --keep K, A's stream on the first n_cu - K CUs and the kept side's on the other K
+    std::map<int, hipStream_t> qam, qbk;
+    if (!o.keeps.empty()) {
+        int ncu = 0;
+        ck(hipDeviceGetAttribute(&ncu, hipDeviceAttributeMultiprocessorCount, c.dev), "CU count", c.dev);
+        for (int k : o.keeps) {
+            std::vector<uint32_t> ma, mb;
+            if (!cu_masks(ncu, k, ma, mb)) die("--keep " + std::to_string(k) + " leaves a side no WGP on a " + std::to_string(ncu) + "-CU card");
+            ck(hipExtStreamCreateWithCUMask(&qam[k], (uint32_t)ma.size(), ma.data()), "stream qa masked (--keep)", c.dev);
+            ck(hipExtStreamCreateWithCUMask(&qbk[k], (uint32_t)mb.size(), mb.data()), "stream on the kept CUs (--keep)", c.dev);
+            if (c.rank == 0) {
+                std::string wa, wb;
+                for (size_t i = 0; i < ma.size(); ++i) { char x[16]; std::snprintf(x, sizeof x, "%s%08x", i ? " " : "", ma[i]); wa += x; std::snprintf(x, sizeof x, "%s%08x", i ? " " : "", mb[i]); wb += x; }
+                std::printf("q2bench: keep %d of %d CUs: A's stream mask [%s], the kept CUs' stream mask [%s]\n", k, ncu, wa.c_str(), wb.c_str());
+            }
+        }
+    }
     const int64_t nec[2] = { (o.E + 1) / 2, o.E / 2 };
     int64_t Rg[2], Cg[2], Rd[2], Cd[2];
     for (int k = 0; k < 2; ++k) { Rg[k] = 2 * o.widths[(size_t)k]; Cg[k] = o.hidden; Rd[k] = o.hidden; Cd[k] = o.widths[(size_t)k]; }
@@ -645,6 +720,8 @@ void rank_main(Ctx* cp) {
             for (auto& kv : B) { run_work(c, kv.second, qb); ck(hipStreamSynchronize(qb), "warm B", c.dev); }
             run_work(c, A, qal); ck(hipStreamSynchronize(qal), "warm A low", c.dev);
             for (auto& kv : B) { run_work(c, kv.second, qbh); ck(hipStreamSynchronize(qbh), "warm B high", c.dev); }
+            for (auto& q : qam) { run_work(c, A, q.second); ck(hipStreamSynchronize(q.second), "warm A masked", c.dev); }
+            for (auto& q : qbk) for (auto& kv : B) { run_work(c, kv.second, q.second); ck(hipStreamSynchronize(q.second), "warm B kept", c.dev); }
             // every rank must leave the loop after the same number of rounds: rank 0 decides
             static std::atomic<int> stop{ 0 };
             if (c.rank == 0 && std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() >= o.warm_ms) stop.store(1);
@@ -681,12 +758,40 @@ void rank_main(Ctx* cp) {
             for (int i = 0; i < 6; ++i) v.push_back(ms(ev[(size_t)i], ev[(size_t)i + 1]) * 1000.0);
             out.tb[kv.first].push_back(med(v));
         }
+        // round 81 (M4): A alone on each masked stream (the timing proof), B alone on each kept-CU stream (6 passes, the median)
+        for (int k : o.keeps) {
+            g_bar.wait(); beat("A alone masked");
+            ck(hipEventRecord(ev[0], qam.at(k)), "record", c.dev);
+            run_work(c, A, qam.at(k));
+            ck(hipEventRecord(ev[1], qam.at(k)), "record", c.dev);
+            ck(hipEventSynchronize(ev[1]), "sync", c.dev);
+            out.tak[k].push_back(ms(ev[0], ev[1]) * 1000.0);
+            if (rep == 0) {
+                std::vector<char> d, y;
+                snap(d, y);
+                out.ovcheck += std::string(out.ovcheck.empty() ? "" : "; ") + "A alone keep " + std::to_string(k) + ": " +
+                               (d == ref_d ? "dense y equal" : "dense y DIFFERS") + ", " + (y == ref_y ? "expert y equal" : "expert y DIFFERS");
+            }
+            for (auto& kv : B) {
+                g_bar.wait(); beat("B alone kept CUs");
+                hipStream_t q = qbk.at(k);
+                ck(hipEventRecord(ev[0], q), "record", c.dev);
+                for (int i = 0; i < 6; ++i) { run_work(c, kv.second, q); ck(hipEventRecord(ev[(size_t)i + 1], q), "record", c.dev); }
+                ck(hipEventSynchronize(ev[6]), "sync", c.dev);
+                std::vector<double> v;
+                for (int i = 0; i < 6; ++i) v.push_back(ms(ev[(size_t)i], ev[(size_t)i + 1]) * 1000.0);
+                out.tbk[k][kv.first].push_back(med(v));
+            }
+        }
         // the overlap arms
         for (const std::string& arm : o.arms) {
             const char kind = arm[0];
-            const int64_t m = std::atoll(arm.c_str() + 1);
+            const int64_t m = arm_rows(arm);
+            const int keep = arm_keep(arm);
             Work& Bw = B.at(m);
             hipStream_t sa = kind == 'l' || kind == 'x' ? qal : qa, sb = kind == 'h' || kind == 'x' ? qbh : qb;
+            if (kind == 'm' || kind == 'p') sa = qam.at(keep);   // round 81 (M4): A on n_cu - K CUs
+            if (kind == 'p') sb = qbk.at(keep);                    // ... and B on the K CUs (the hard partition)
             g_bar.wait();
             if (c.rank == 0) {
                 const double ta = out.ta.back(), tb = out.tb.at(m).back();
@@ -722,8 +827,14 @@ void rank_main(Ctx* cp) {
                 if (c.rank == 0) out.queues = kfd_queues();
                 std::vector<char> d, y;
                 snap(d, y);
-                out.ovcheck = (d == ref_d ? std::string("dense y equal") : std::string("dense y DIFFERS")) + ", " +
-                              (y == ref_y ? "expert y equal" : "expert y DIFFERS");
+                const std::string first = (d == ref_d ? std::string("dense y equal") : std::string("dense y DIFFERS")) + ", " +
+                                          (y == ref_y ? "expert y equal" : "expert y DIFFERS");
+                out.ovcheck = out.ovcheck.empty() ? first : first + "; " + out.ovcheck;
+            } else if (rep == 0 && (kind == 'm' || kind == 'p')) {   // round 81 (M4): every masked arm's A against A alone
+                std::vector<char> d, y;
+                snap(d, y);
+                out.ovcheck += "; arm " + arm + ": " + (d == ref_d ? "dense y equal" : "dense y DIFFERS") + ", " +
+                               (y == ref_y ? "expert y equal" : "expert y DIFFERS");
             }
             if (g_fail.load()) break;
         }
@@ -759,9 +870,18 @@ void print_plan(const Opt& o) {
         std::printf("PLAN B%lld: %lld rows x %d layers (band %s, all-reduce %s %lld elements, dense %s)\n", (long long)m, (long long)m, o.LB,
                     exl3_band(m), ar_row(m * o.hidden), (long long)(m * o.hidden),
                     m <= 16 ? "gemm_nt_ggml_qk256_gemv" : "gemm_nt_ggml_qk256_tiled");
-    for (const std::string& a : o.arms)
+    for (const std::string& a : o.arms) {
+        if (a[0] == 'm' || a[0] == 'p') {   // round 81 (M4)
+            std::printf("PLAN arm %s: A on the first n_cu - %d CUs, B%lld on %s\n", a.c_str(), arm_keep(a), (long long)arm_rows(a),
+                        a[0] == 'p' ? "the other CUs only (hard partition)" : "qb (normal, every CU)");
+            continue;
+        }
         std::printf("PLAN arm %s: A on %s, B%s on %s\n", a.c_str(), a[0] == 'l' || a[0] == 'x' ? "qal (lowest)" : "qa (normal)", a.c_str() + 1,
                     a[0] == 'h' || a[0] == 'x' ? "qbh (highest)" : "qb (normal)");
+    }
+    for (int k : o.keeps)
+        std::printf("PLAN keep %d: A alone on the first n_cu - %d CUs and every B alone on the other %d, each rep (the mask's timing proof)\n",
+                    k, k, (k + 1) & ~1);
 }
 
 }  // namespace
@@ -812,6 +932,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--dense-ar") { g_dense_ar = std::atoi(nx()); if (g_dense_ar < 0 || g_dense_ar > kNDense) die("--dense-ar is 0..the dense shapes"); }
         else if (a == "--arms") o.arms = list(nx());
+        else if (a == "--keep") { o.keeps.clear(); for (auto& s : list(nx())) o.keeps.push_back(std::atoi(s.c_str())); }   // round 81 (M4)
         else if (a == "--plan") o.plan = true;
         else if (a == "--rows-only") o.rows_only = true;
         else if (a == "--check") return host_check();
@@ -842,9 +963,15 @@ int main(int argc, char** argv) {
     if (o.widths[0] % 128 || o.widths[1] % 128 || o.widths[0] <= 0 || o.widths[1] <= 0) die("--widths are multiples of 128");
     if (o.MA <= 0 || o.LA <= 0 || o.LB <= 0 || o.pools < 1 || o.reps < 1 || o.topk < 1 || o.topk > o.E) die("sizes must be positive (topk <= experts)");
     if (o.hidden % 256) die("--hidden is a multiple of 256");
+    for (int k : o.keeps)
+        if (k < 1 || k > 254) die("--keep values are CU counts 1..254 (rounded up to whole WGPs; the card's own count is checked at start)");
     for (const std::string& a : o.arms) {
-        if (a.size() < 2 || (a[0] != 'n' && a[0] != 'h' && a[0] != 'l' && a[0] != 'x')) die("an arm is n|h|l|x followed by a B row count: " + a);
-        const int64_t m = std::atoll(a.c_str() + 1);
+        if (a.size() < 2 || (a[0] != 'n' && a[0] != 'h' && a[0] != 'l' && a[0] != 'x' && a[0] != 'm' && a[0] != 'p'))
+            die("an arm is n|h|l|x followed by a B row count, or m|p K b R (round 81: A on n_cu - K CUs, B R unmasked / on the K CUs): " + a);
+        if ((a[0] == 'm' || a[0] == 'p') && (a.find('b') == std::string::npos ||
+                                              std::find(o.keeps.begin(), o.keeps.end(), arm_keep(a)) == o.keeps.end()))
+            die("arm " + a + ": the form is mKbR / pKbR with K one of --keep");
+        const int64_t m = arm_rows(a);
         if (std::find(o.MB.begin(), o.MB.end(), m) == o.MB.end()) die("arm " + a + " names a B row count not in --MB");
     }
     for (int64_t m : o.MB) if (m <= 0 || m == o.MA) die("--MB rows must be positive and differ from --MA (one all-reduce set a row count)");
@@ -951,20 +1078,35 @@ int main(int argc, char** argv) {
         for (double x : r0.tb.at(m)) std::printf(" %.1f", x);
         std::printf(" ]\n");
     }
+    // round 81 (M4): the timing proof -- each side's alone time on its share of the card against the full card
+    for (int k : o.keeps) {
+        std::vector<double> ra;
+        for (size_t i = 0; i < r0.tak.at(k).size(); ++i) ra.push_back(r0.tak.at(k)[i] / r0.ta[i]);
+        std::printf("Q2M keep %d: A alone on n_cu - %d CUs median %.1f us = x%.3f of the full card [", k, (k + 1) & ~1, med(r0.tak.at(k)), med(ra));
+        for (double x : ra) std::printf(" %.3f", x);
+        std::printf(" ]");
+        for (int64_t m : o.MB) {
+            std::vector<double> rb;
+            for (size_t i = 0; i < r0.tbk.at(k).at(m).size(); ++i) rb.push_back(r0.tbk.at(k).at(m)[i] / r0.tb.at(m)[i]);
+            std::printf(" | B%lld alone on the %d kept CUs median %.1f us = x%.3f", (long long)m, (k + 1) & ~1, med(r0.tbk.at(k).at(m)), med(rb));
+        }
+        std::printf("\n");
+    }
     for (const std::string& arm : o.arms) {
         const auto& v = r0.arm.at(arm);
-        const int64_t m = std::atoll(arm.c_str() + 1);
-        std::vector<double> s, ax, bx, nb;
+        const int64_t m = arm_rows(arm);
+        std::vector<double> s, ax, bx, nb, ph;
         for (size_t i = 0; i < v.size(); ++i) {
             s.push_back(v[i].s);
             ax.push_back(v[i].a_us / r0.ta[i]);
             bx.push_back(v[i].b_us / r0.tb.at(m)[i]);
             nb.push_back(v[i].nb);
-            std::printf("Q2O %s rep %zu: A' %.1f us (x%.3f of alone %.1f), B passes inside A %.2f of %d issued, B' p50 %.1f us (x%.3f of alone %.1f), S %.3f\n",
-                        arm.c_str(), i, v[i].a_us, ax.back(), r0.ta[i], v[i].nb, v[i].npass, v[i].b_us, bx.back(), r0.tb.at(m)[i], v[i].s);
+            ph.push_back(phi_of(ax.back(), bx.back()));
+            std::printf("Q2O %s rep %zu: A' %.1f us (x%.3f of alone %.1f), B passes inside A %.2f of %d issued, B' p50 %.1f us (x%.3f of alone %.1f), S %.3f, phi %.3f\n",
+                        arm.c_str(), i, v[i].a_us, ax.back(), r0.ta[i], v[i].nb, v[i].npass, v[i].b_us, bx.back(), r0.tb.at(m)[i], v[i].s, ph.back());
         }
-        std::printf("Q2S %-4s S median %.3f [%.3f, %.3f] | A x%.3f | B pass x%.3f | B passes inside A %.2f\n", arm.c_str(), med(s),
-                    *std::min_element(s.begin(), s.end()), *std::max_element(s.begin(), s.end()), med(ax), med(bx), med(nb));
+        std::printf("Q2S %-4s S median %.3f [%.3f, %.3f] | A x%.3f | B pass x%.3f | B passes inside A %.2f | phi = k_p (1 - 1/k_d) median %.3f\n", arm.c_str(), med(s),
+                    *std::min_element(s.begin(), s.end()), *std::max_element(s.begin(), s.end()), med(ax), med(bx), med(nb), med(ph));
     }
     return 0;
 }
