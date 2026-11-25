@@ -528,6 +528,15 @@
  *                   beside one takes p50 152 ms vs 24 ms (lq308 l2).
  *                   + 1048576 (tp8 loop D95): segments for those pieces ONLY -- a BG step of whole fresh prompts runs its parts whole
  *                   (LSP's own segments off), so the bit's A/B moves the pieces alone (a c4 / c8 newcomer keeps BEST's whole parts).
+ *                   + 2097152 (tp8 loop D113, lever DHA): a BG step of >= RADIANCE_PP_SEG_ROWS rows planned while a decode lane's step in
+ *                   flight has its X2 landed (its tail is the next one taken) HOLDS its head -- the step stays planned, its head (whole or
+ *                   a first segment) goes out once each of those decode steps has had its tail taken (that lane's next head planned and
+ *                   issued at the round's top first), at most RADIANCE_PP_DHA_BOUND_MS (default 200) later --
+ *                   so the decode lanes' next heads reach rank 0's stream before it and their passes run on the follower while it runs
+ *                   here, instead of behind it (lq321b x1: one decode step a decode lane between two piece heads at every depth, a
+ *                   decode tail taken behind a 120-208 ms piece head holds the host in its collect). Every prompt-carrying step planned
+ *                   behind a held one is held behind it (plan order = issue order among them); decode-only steps go at once. Order of
+ *                   issue only (rule A, as ready-first's tails). Works with any form (0 = whole parts) beside RADIANCE_PP_LEAD_SEG=k.
  *   pp_seg_set      engine, the two-node FOLLOWER (tp8 loop D33; 95 here, after pp_lead_seg): which of the follower's declared
  *                   segment boundaries (RADIANCE_PP_SEG_LAYERS, at most RADIANCE_PP_SEG_MAX - 1 of them) split a pass: n + 64 x s,
  *                   n 0 .. 31, s 0 .. 7 -- every s-th boundary inside W(h, t) (0 = 1: all), then the first n of those (0: all

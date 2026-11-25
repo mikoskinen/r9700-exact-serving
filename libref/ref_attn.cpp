@@ -30,9 +30,44 @@
 #include "ref_ops.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <vector>
 
 using namespace ref;
+
+/* ------------------------------------------------------------------ KVRAM (host-backed KV groups, 24.11.2026)
+ * The engine names every host-backed group's layer (rad_kernel_kv_host_rows, rad_abi.h): a RAD_KV operand at `slots`
+ * is a slot cache whose block b lives at res[b]'s slot when >= 0, else at host + b * row (the mirror, always complete).
+ * kv_store writes both copies; attn_paged reads each block where the map says, by building the layer's logical pool
+ * (block id -> bytes) and running the plain form on it. RADIANCE_KVRAM_TEST_MUT=3: kv_store skips the mirror (a negative
+ * control for the host tests). */
+namespace {
+struct RefKvHb {
+    const void* slots;
+    const int32_t* res;
+    const unsigned char* host;
+    int64_t n_blocks, row;
+};
+std::vector<RefKvHb>& ref_kvhb() { static std::vector<RefKvHb> t; return t; }
+const RefKvHb* ref_kvhb_find(const void* slots) {
+    for (const RefKvHb& h : ref_kvhb()) if (slots && h.slots == slots) return &h;
+    return nullptr;
+}
+int ref_kvram_mut() {
+    static const int m = [] { const char* e = std::getenv("RADIANCE_KVRAM_TEST_MUT"); return e ? std::atoi(e) : 0; }();
+    return m;
+}
+}  // namespace
+extern "C" int rad_kernel_kv_host_rows(const void* slots, const int32_t* res, const void* host, int64_t n_blocks,
+                                       int64_t row) {
+    if (!slots) { ref_kvhb().clear(); return 0; }
+    if (!res || !host || n_blocks <= 0 || row <= 0) return -1;
+    for (RefKvHb& h : ref_kvhb())
+        if (h.slots == slots) { h = RefKvHb{ slots, res, (const unsigned char*)host, n_blocks, row }; return 0; }
+    ref_kvhb().push_back(RefKvHb{ slots, res, (const unsigned char*)host, n_blocks, row });
+    return 0;
+}
 
 namespace {
 
@@ -84,7 +119,29 @@ struct KvDyn  {
  * root, the block's first row). Inside the block such a row sees itself and its ancestors only,
  * and its window is measured from the block's first position plus its depth -- the position its
  * token has if its path is committed -- rather than from its row. */
+static int attn_paged_impl0(const RadArgs* a, const RadTensor* sinks, int oi, bool shared_anchor_window);
+/* KVRAM: a host-backed cache is read through its map -- the layer's logical pool built block by block (slot or mirror),
+ * then the plain form over it. */
 static int attn_paged_impl(const RadArgs* a, const RadTensor* sinks, int oi, bool shared_anchor_window) {
+    const RefKvHb* hb = a && a->n_t > 1 ? ref_kvhb_find(a->t[1].data) : nullptr;
+    if (!hb) return attn_paged_impl0(a, sinks, oi, shared_anchor_window);
+    const RadTensor& kv = a->t[1];
+    if (kv.rank != 4 || kv.stride[0] * (int64_t)rad_dtype_bytes(kv.dtype, 1) != hb->row) return RAD_E_SHAPE;
+    static thread_local std::vector<unsigned char> pool;
+    pool.resize((size_t)(hb->n_blocks * hb->row));
+    for (int64_t b = 0; b < hb->n_blocks; ++b) {
+        const int32_t s = hb->res[b];
+        const unsigned char* src = s >= 0 ? (const unsigned char*)kv.data + (int64_t)s * hb->row : hb->host + b * hb->row;
+        std::memcpy(pool.data() + b * hb->row, src, (size_t)hb->row);
+    }
+    std::vector<RadTensor> t(a->t, a->t + a->n_t);
+    t[1].data = pool.data();
+    t[1].shape[0] = hb->n_blocks;
+    RadArgs b2 = *a;
+    b2.t = t.data();
+    return attn_paged_impl0(&b2, sinks, oi, shared_anchor_window);
+}
+static int attn_paged_impl0(const RadArgs* a, const RadTensor* sinks, int oi, bool shared_anchor_window) {
     if (a->n_t < oi + 1) return RAD_E_INVAL;
     const RadTensor *q = &a->t[0], *kv = &a->t[1], *bt = &a->t[2], *su = &a->t[3], *o = &a->t[oi];
     const RadTensor* kdes = t_in(a, 4);
@@ -584,7 +641,44 @@ int ref_attn_na3d(const RadArgs* a, RadStream) {
  * projection's row stride (2560 vs 256 for 16 heads and 2 kv heads). Deriving the stride from the
  * shape would write every token after the first from the wrong rows, so `row_stride` reads the
  * operand. */
+static int ref_kv_store0(const RadArgs* a);
 int ref_kv_store(const RadArgs* a, RadStream) {
+    const RefKvHb* hb = a && a->n_t > 3 ? ref_kvhb_find(a->t[3].data) : nullptr;
+    if (!hb) return ref_kv_store0(a);
+    /* KVRAM: the mirror at the block ids (a full-depth view of it), then the slots of the resident blocks */
+    const RadTensor& kv = a->t[3];
+    const RadTensor& sm = a->t[2];
+    if (kv.rank != 4 || kv.stride[0] * (int64_t)rad_dtype_bytes(kv.dtype, 1) != hb->row || sm.dtype != RAD_I32) return RAD_E_SHAPE;
+    const int64_t bs = kv.shape[2];
+    std::vector<RadTensor> t(a->t, a->t + a->n_t);
+    RadArgs b2 = *a;
+    b2.t = t.data();
+    if (ref_kvram_mut() != 3) {
+        t[3].data = (void*)hb->host;
+        t[3].shape[0] = hb->n_blocks;
+        if (const int rc = ref_kv_store0(&b2); rc != RAD_OK) return rc;
+    }
+    const int64_t M = numel(&sm);
+    std::vector<int32_t> slot((size_t)M);
+    bool any = false;
+    for (int64_t i = 0; i < M; ++i) {
+        const int64_t s = ld_int(sm.dtype, sm.data, offlin(&sm, i));
+        int32_t o = -1;
+        if (s >= 0 && s / bs < hb->n_blocks) {
+            const int32_t r = hb->res[s / bs];
+            if (r >= 0) { o = (int32_t)(r * bs + s % bs); any = true; }
+        }
+        slot[(size_t)i] = o;
+    }
+    if (!any) return RAD_OK;
+    t[3] = kv;
+    t[2].data = slot.data();
+    t[2].rank = 1;
+    t[2].shape[0] = M;
+    t[2].stride[0] = 1;
+    return ref_kv_store0(&b2);
+}
+static int ref_kv_store0(const RadArgs* a) {
     if (!have(a, 4)) return RAD_E_INVAL;
     const RadTensor *k = &a->t[0], *v = &a->t[1], *sm = &a->t[2], *kv = &a->t[3];
 

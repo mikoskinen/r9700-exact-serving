@@ -16383,6 +16383,104 @@ TEST(d111_lso_without_the_load_rule_segments_pieces_beside_busy_decode_lanes_and
     CHECK(seg_parts[2] > seg_steps[2]);
 }
 
+/* tp8 loop D113 (lever DHA, fn4 pp_lead_seg + 2097152; DECODE round 100): a BG step of >= RADIANCE_PP_SEG_ROWS rows planned while a decode
+ * lane's tail is ready HOLDS its head until no such tail is left (at most RADIANCE_PP_DHA_BOUND_MS), every prompt-carrying step planned
+ * behind it held behind it in plan order, decode-only heads going at once. d111's bed (W(2,4) six-layer llama, the KV copy + its check every
+ * trunk step, 4 lanes BG 2, segments paced 15 ms, one ring, today's AgentX set) with DHA beside whole leader parts (2097152 = form 0) and
+ * beside LSO's card form (1572866 + 2097152), and with a 1-ms bound (every hold ends at the bound: the held heads go in plan order whatever
+ * the decode lanes do). Claims: every request = one process's tokens, KV-copy 0 differ, no E line, both nodes exit 0; DHA's start line ON
+ * and its run line: heads held > 0, every held head issued. */
+TEST(d113_dha_holds_bg_heads_behind_ready_decode_tails_and_keeps_one_process_tokens) {
+    REQUIRE(world6().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "256", "--max-model-len", "4096" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        one.model = world6().llama_rad;
+        REQUIRE(one.start("", ext));
+        ref = d95_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    const std::vector<std::string> agx = { "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_SNAP_HEAD=1", "RADIANCE_PP_WAIT_STEAL=770",
+                                           "RADIANCE_SCHED_ADMIT_GATE=29", "RADIANCE_PC_WALK_SKIP=1", "RADIANCE_PC_KEEP=17", "RADIANCE_PC_MISS=1",
+                                           "RADIANCE_PREFIX_EXACT=5", "RADIANCE_SCHED_BI_SRPT=20000", "RADIANCE_SCHED_SRB_SEAT=1",
+                                           "RADIANCE_STEP_NULL_BT=1", "RADIANCE_PP_BG_ROWS=2", "RADIANCE_PP_LANE_ROWS=2",
+                                           "RADIANCE_PREFIX_UNREST=3", "RADIANCE_TAPE_CAP=256" };
+    /* kv: the KV-copy check's period in trunk steps -- every step (1) makes a due check hold every plan while a head is held (the drain), so
+     * no decode head ever passes a held one; the kv16 arm (every 16 steps, deferred while prompt rows are in flight) lets the decode lanes
+     * plan and issue past held BG heads, the reorder DHA exists for */
+    struct Arm { const char* name; int form; int bound_ms; int kv; };
+    long long held_all = 0, ahead_all = 0;
+    for (const Arm a : { Arm{ "dha", 2097152, 0, 1 }, Arm{ "lso+dha", 1572866 + 2097152, 0, 1 }, Arm{ "dha-1ms", 2097152, 1, 1 },
+                         Arm{ "dha-kv16", 2097152, 0, 16 } }) {
+        std::vector<std::string> env = kSplitEnv;
+        for (const char* v : { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0",
+                               "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_TEST_WAIT_MS=15",
+                               "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_LONG_BG=130", "RADIANCE_PP_LEAD_SEG=1",
+                               "RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=15" })
+            env.push_back(v);
+        env.push_back("RADIANCE_PP_KV_CHECK=" + std::to_string(a.kv));
+        if (a.kv > 1) env.push_back("RADIANCE_PP_KV_CHECK_DEFER=1");
+        env.push_back("RADIANCE_PP_LEAD_SEG_FORM=" + std::to_string(a.form));
+        if (a.bound_ms > 0) env.push_back("RADIANCE_PP_DHA_BOUND_MS=" + std::to_string(a.bound_ms));
+        env = cat(env, agx);
+        Serving pp;
+        pp.model = world6().llama_rad;
+        REQUIRE(pp.start("2,4", cat(ext, { "--pp-lanes", "4" }), env));
+        const std::vector<std::vector<int32_t>> got = d95_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        CHECK_EQ(pp.lead.finish(60), 0);
+        CHECK_EQ(pp.fol.finish(30), 0);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long checks = -1, kdiff = -1, held = -1, issued = -1, bound = -1, ahead = -1, n = -1;
+        if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+            if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+        std::string line;
+        const std::string key = "lever DHA (pp_lead_seg + 2097152, tp8 loop D113): ";
+        if (const size_t at = llog.rfind(key); at != std::string::npos) {
+            line = llog.substr(at, llog.find('\n', at) - at);
+            (void)std::sscanf(llog.c_str() + at + key.size(), "%lld steps' heads held behind ready decode tails (BG steps and the "
+                              "prompt-carrying steps planned behind them), %lld issued, %lld at the", &held, &issued, &bound);
+            if (const size_t q = line.rfind(" decode-only heads went ahead"); q != std::string::npos)
+                if (const size_t b = line.rfind("; ", q); b != std::string::npos) ahead = std::atoll(line.c_str() + b + 2);
+        }
+        const std::string lkey = "two-node pipeline: lever LSO (pp_lead_seg + 524288, tp8 loop D95)";
+        if (const size_t at = llog.rfind(lkey); at != std::string::npos)
+            if (const size_t b = llog.find(": ", at + lkey.size()); b != std::string::npos)
+                (void)std::sscanf(llog.c_str() + b, ": %lld steps carrying a piece", &n);
+        const size_t elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
+        const bool start_on = llog.find("pp_lead_seg + 2097152 = lever DHA (tp8 loop D113): ON at start") != std::string::npos;
+        fprintf(stderr, "    D113 %-8s (pp_lead_seg %d%s, KV check every %d): %d of %zu requests differ; KV-copy checks %lld, %lld differ; E %zu; LSO piece steps in "
+                        "segments %lld; DHA: held %lld, issued %lld, at the bound %lld, decode heads ahead %lld\n      %s\n",
+                a.name, a.form, a.bound_ms ? ", bound 1 ms" : "", a.kv, differ, ref.size(), checks, kdiff, elines, n, held, issued, bound, ahead,
+                line.substr(0, 400).c_str());
+        if (differ || kdiff || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK(checks > 0);
+        CHECK_EQ(kdiff, 0LL);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(start_on);
+        CHECK(!line.empty());
+        CHECK(held >= 0);
+        CHECK_EQ(issued, held);   /* every held head went out */
+        if (a.bound_ms) CHECK(bound <= held);
+        if (a.form & 524288) CHECK(n > 0);
+        held_all += std::max(0LL, held);
+        if (a.kv > 1) ahead_all += std::max(0LL, ahead);
+    }
+    fprintf(stderr, "    D113: heads held over the arms %lld; decode-only heads ahead of a held one in the kv16 arm %lld\n", held_all, ahead_all);
+    CHECK(held_all > 0);
+    CHECK(ahead_all > 0);
+}
+
 /* tp8 loop D106 (lever NBT, RADIANCE_STEP_NULL_BT=1 on BOTH nodes; DECODE round 96): KV handle 0 -- the Builder's sentinel, no layer --
  * carved one block-table entry a row in every lane's step slab instead of --max-model-len + 1 (START 1: 4.0 MiB of each row's 16.0 MiB,
  * 512 MiB a card over 4 lanes; sched_test d106 has the carve and the batch-level equality). Through the server: the one-process reference
@@ -16954,6 +17052,170 @@ TEST(p94_srb_seat_valve_beneath_the_agentx_set_serves_one_process_tokens) {
         CHECK_EQ(seat >= 0, arm.valve);
         if (differ || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
     }
+}
+
+/* tp8 loop D109 (the room refusals' cause, reads only): D93's bed at the pool's ceiling (the long prompt L refused by the room gate
+ * while the decoders hold the pool) through the pair in BEST's shape (4 lanes BG 2, W(1,3), the KV-copy check), gate 4 (GEV; AGR's
+ * early count would refuse L before the gate), with the count (unset) and without (RADIANCE_SCHED_ROOM_WHY=0): every request = one
+ * process's tokens on the default pool, all answered, both nodes exit 0, no E line, KV-copy 0 differ; with the count the start line
+ * and the lanes note's 'room refusals by cause (tp8 loop D109' line -- its fresh prompts > 0, a full group named -- without it
+ * neither. */
+TEST(d109_room_refusals_by_cause_through_the_pair_keep_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
+                                             "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
+    const char* cut = "1,3";
+    std::vector<std::string> env = cat(cat(kSplitEnv, { "RADIANCE_SCHED_LANE_ROOM=1", "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" }), kBest);
+    const std::vector<std::string> ex = { "--max-num-seqs", "8", "--max-model-len", "4096", "--pp-lanes", "4" };
+    auto pool_at = [&](int mib) -> long long {
+        Serving pr;
+        if (!pr.start(cut, ex, cat(env, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) }))) return -1;
+        const long long p = pool_in(pr.lead.output());
+        kill(pr.lead.child.pid, SIGTERM);
+        pr.lead.finish(60);
+        pr.fol.finish(30);
+        return p;
+    };
+    int lo = 64, hi = 512;
+    long long plo = pool_at(lo), phi = pool_at(hi);
+    REQUIRE(plo < kD88Lo && phi >= kD88Lo);
+    while (hi - lo > 1) {
+        const int m = (lo + hi) / 2;
+        const long long p = pool_at(m);
+        if (p >= kD88Lo) { hi = m; phi = p; } else { lo = m; plo = p; }
+    }
+    REQUIRE(phi < kD88Hi);
+    const D88Set set = d88_set(phi);
+    D88Run ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", { "--max-num-seqs", "8", "--max-model-len", "4096" }));
+        ref = d88_run(one.port, set);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    for (const bool why : { true, false }) {
+        std::vector<std::string> fenv = cat(env, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(hi), "RADIANCE_SCHED_ADMIT_GATE=4" });
+        if (!why) fenv.push_back("RADIANCE_SCHED_ROOM_WHY=0");
+        Serving pp;
+        REQUIRE(pp.start(cut, ex, fenv));
+        const D88Run got = d88_run(pp.port, set);
+        kill(pp.lead.child.pid, SIGTERM);
+        CHECK_EQ(pp.lead.finish(60), 0);
+        CHECK_EQ(pp.fol.finish(30), 0);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        REQUIRE_EQ(got.tok.size(), ref.tok.size());
+        int differ = 0, failed = 0;
+        for (size_t i = 0; i < ref.tok.size(); ++i) {
+            if (got.status[i] != 200 || got.tok[i].empty()) { ++failed; continue; }
+            if (got.tok[i] != ref.tok[i]) ++differ;
+        }
+        long long checks = -1, kdiff = -1;
+        if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+            if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+        const size_t elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
+        long long fresh = -1;
+        std::string line;
+        if (const size_t at = llog.rfind("room refusals by cause (tp8 loop D109"); at != std::string::npos) {
+            line = llog.substr(at, llog.find('\n', at) - at);
+            if (const size_t f = line.find("sent back by the room gate "); f != std::string::npos) fresh = std::atoll(line.c_str() + f + 27);
+        }
+        const bool start_line = llog.find("refusals are counted by cause (tp8 loop D109") != std::string::npos;
+        fprintf(stderr, "    D109 count %s: pool %lld tokens; %d of %zu differ, %d failed; KV-copy checks %lld, %lld differ; %zu E lines; fresh "
+                        "refusals counted %lld\n      %s\n", why ? "on " : "off", phi, differ, ref.tok.size(), failed, checks, kdiff, elines,
+                fresh, line.substr(0, 600).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(failed, 0);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(checks > 0);
+        CHECK_EQ(kdiff, 0LL);
+        CHECK_EQ(start_line, why);
+        if (why) {
+            CHECK(fresh > 0);
+            CHECK(line.find("a full group short") != std::string::npos);
+        } else {
+            CHECK(line.empty());
+        }
+        if (differ || failed || elines)
+            fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 30).c_str());
+    }
+}
+
+/* tp8 loop D110 (reads only): D109's bed (D93's pool ceiling through the pair in BEST's shape, 4 lanes BG 2, W(1,3), the KV-copy
+ * check, gate 4) with the chunk publishes on (RADIANCE_SCHED_PUB_PROMPT=2, PCI's RADIANCE_SCHED_PUB_INC=1): every request = one process's tokens, both nodes exit 0,
+ * no E line, KV-copy 0 differ, and the lanes note's 'prefix cache on the step thread (tp8 loop D110' line names the chunk publishes,
+ * the closes and the adopting lookups with their ms, and insert_inc's line. */
+TEST(d110_the_prefix_cache_host_time_through_the_pair_keeps_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
+                                             "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
+    const char* cut = "1,3";
+    std::vector<std::string> env = cat(cat(kSplitEnv, { "RADIANCE_SCHED_LANE_ROOM=1", "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" }), kBest);
+    const std::vector<std::string> ex = { "--max-num-seqs", "8", "--max-model-len", "4096", "--pp-lanes", "4" };
+    auto pool_at = [&](int mib) -> long long {
+        Serving pr;
+        if (!pr.start(cut, ex, cat(env, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) }))) return -1;
+        const long long p = pool_in(pr.lead.output());
+        kill(pr.lead.child.pid, SIGTERM);
+        pr.lead.finish(60);
+        pr.fol.finish(30);
+        return p;
+    };
+    int lo = 64, hi = 512;
+    long long plo = pool_at(lo), phi = pool_at(hi);
+    REQUIRE(plo < kD88Lo && phi >= kD88Lo);
+    while (hi - lo > 1) {
+        const int m = (lo + hi) / 2;
+        const long long p = pool_at(m);
+        if (p >= kD88Lo) { hi = m; phi = p; } else { lo = m; plo = p; }
+    }
+    REQUIRE(phi < kD88Hi);
+    const D88Set set = d88_set(phi);
+    D88Run ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", { "--max-num-seqs", "8", "--max-model-len", "4096" }));
+        ref = d88_run(one.port, set);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    Serving pp;
+    REQUIRE(pp.start(cut, ex, cat(env, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(hi), "RADIANCE_SCHED_ADMIT_GATE=4",
+                                         "RADIANCE_SCHED_PUB_PROMPT=2", "RADIANCE_SCHED_PUB_INC=1" })));
+    const D88Run got = d88_run(pp.port, set);
+    kill(pp.lead.child.pid, SIGTERM);
+    CHECK_EQ(pp.lead.finish(60), 0);
+    CHECK_EQ(pp.fol.finish(30), 0);
+    const std::string llog = pp.lead.output(), flog = pp.fol.output();
+    REQUIRE_EQ(got.tok.size(), ref.tok.size());
+    int differ = 0, failed = 0;
+    for (size_t i = 0; i < ref.tok.size(); ++i) {
+        if (got.status[i] != 200 || got.tok[i].empty()) { ++failed; continue; }
+        if (got.tok[i] != ref.tok[i]) ++differ;
+    }
+    long long checks = -1, kdiff = -1;
+    if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+        if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+            (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+    const size_t elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
+    std::string line;
+    if (const size_t at = llog.rfind("prefix cache on the step thread (tp8 loop D110"); at != std::string::npos)
+        line = llog.substr(at, llog.find('\n', at) - at);
+    fprintf(stderr, "    D110: pool %lld tokens; %d of %zu differ, %d failed; KV-copy checks %lld, %lld differ; %zu E lines\n      %s\n", phi,
+            differ, ref.tok.size(), failed, checks, kdiff, elines, line.substr(0, 900).c_str());
+    CHECK_EQ(differ, 0);
+    CHECK_EQ(failed, 0);
+    CHECK_EQ(elines, (size_t)0);
+    CHECK(checks > 0);
+    CHECK_EQ(kdiff, 0LL);
+    CHECK(!line.empty());
+    CHECK(line.find("a close ") != std::string::npos);
+    CHECK(line.find("a running prompt's chunk (D55b) ") != std::string::npos);
+    CHECK(line.find("the admission's adopting lookup ") != std::string::npos);
+    CHECK(line.find("insert_inc (lever PCI): ") != std::string::npos);
+    if (differ || failed || elines)
+        fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 30).c_str());
 }
 
 /* tp8 loop P97 (PREFILL round 89; TEST F88): lever HKT (P85) with an INBOUND KV copy -- a layer the FOLLOWER owns whose cache the
@@ -17889,166 +18151,448 @@ TEST(p98_phl_siblings_wait_past_the_hold_bound_while_the_head_moves_and_serve_on
     }
 }
 
-/* tp8 loop D109 (the room refusals' cause, reads only): D93's bed at the pool's ceiling (the long prompt L refused by the room gate
- * while the decoders hold the pool) through the pair in BEST's shape (4 lanes BG 2, W(1,3), the KV-copy check), gate 4 (GEV; AGR's
- * early count would refuse L before the gate), with the count (unset) and without (RADIANCE_SCHED_ROOM_WHY=0): every request = one
- * process's tokens on the default pool, all answered, both nodes exit 0, no E line, KV-copy 0 differ; with the count the start line
- * and the lanes note's 'room refusals by cause (tp8 loop D109' line -- its fresh prompts > 0, a full group named -- without it
- * neither. */
-TEST(d109_room_refusals_by_cause_through_the_pair_keep_one_process_tokens) {
+/* KVRAM (24.11.2026, core/kvram/kvram.h): the stand-in's kv_attn host-backed (RADIANCE_LLAMA_TEST_KVRAM=1 + RADIANCE_KVRAM=1, both
+ * nodes) -- every block in a host mirror a rank, a slot cache of 256 tokens on the "card" (16 blocks: P85's load overflows it at once,
+ * so prefills evict, decodes read the mirror in place, freed ids are cleared and reused), the leader's residency records in the step
+ * frame (pp_ck_list kind 2), applied by the follower before its pass. P97's bed: W(1,3) of the four-layer llama, the outbound S6 copy
+ * + the inbound tail copy, the KV check every trunk step (it sums the mirror rows), RADIANCE_KVRAM_VERIFY=1 (every step, both nodes:
+ * every resident slot = its mirror rows), the token count capped at the plain start's pool (RADIANCE_KVRAM_TOKENS) so P85's load
+ * pushes the same prefixes out. Arms: 3 lanes with and without the host tier (HKT moves a host-backed group's rows from / to the
+ * mirror), 4 lanes BG 2 + the best set + D55b publish with the tier, and one process. Claims: one plain process's tokens, 0 E lines, KV
+ * checks > 0 with 0 differ, the kvram stop line with promotions, clears and evictions > 0, every verify clean. Negative controls (each
+ * must be caught: tokens differ, a verify E line, or a differing KV check): RADIANCE_KVRAM_TEST_MUT=1 (a promotion's copy skipped),
+ * 2 (the clears of freed ids skipped), 3 (libref's writer skips the mirror). And one robustness arm: 4 (the follower ignores the
+ * leader's records -- its slots stay empty and it reads its mirror, which the writer keeps complete) must still serve the tokens. */
+TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
     REQUIRE(world().ok);
-    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
-                                             "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
-    const char* cut = "1,3";
-    std::vector<std::string> env = cat(cat(kSplitEnv, { "RADIANCE_SCHED_LANE_ROOM=1", "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" }), kBest);
-    const std::vector<std::string> ex = { "--max-num-seqs", "8", "--max-model-len", "4096", "--pp-lanes", "4" };
-    auto pool_at = [&](int mib) -> long long {
+    const std::vector<std::string> tier_args = p85_tier_args();
+    REQUIRE(!tier_args.empty());
+    const std::vector<std::string> tcopy = { "RADIANCE_LLAMA_PP_TBAND=1", "RADIANCE_LLAMA_PP_TBAND_COPY=1", "RADIANCE_PP_READY_FIRST=1",
+                                             "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" };
+    const std::vector<std::string> base = cat(kSplitEnv, { "RADIANCE_KV_TIER_PAIR=1", "RADIANCE_TEST_HOST_DEVICE_ROWS=radtest_rows" });
+    const int mib = 160;   /* P85's small pool was 2,032 tokens at 134 MiB; this one a little larger */
+    /* the plain start's pool at this size: the KVRAM arms cap their token count there */
+    long long n = -1;
+    {
         Serving pr;
-        if (!pr.start(cut, ex, cat(env, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) }))) return -1;
-        const long long p = pool_in(pr.lead.output());
+        REQUIRE(pr.start("1,3", cat({ "--max-num-seqs", "6", "--pp-lanes", "3" }, tier_args),
+                         cat(cat(base, tcopy), { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) })));
+        n = pool_in(pr.lead.output());
         kill(pr.lead.child.pid, SIGTERM);
         pr.lead.finish(60);
         pr.fol.finish(30);
-        return p;
-    };
-    int lo = 64, hi = 512;
-    long long plo = pool_at(lo), phi = pool_at(hi);
-    REQUIRE(plo < kD88Lo && phi >= kD88Lo);
-    while (hi - lo > 1) {
-        const int m = (lo + hi) / 2;
-        const long long p = pool_at(m);
-        if (p >= kD88Lo) { hi = m; phi = p; } else { lo = m; plo = p; }
     }
-    REQUIRE(phi < kD88Hi);
-    const D88Set set = d88_set(phi);
-    D88Run ref;
+    REQUIRE(n > 0);
+    const P85Set d = p85_set(n);
+    std::vector<std::vector<int32_t>> ref;
     {
         Serving one;
-        REQUIRE(one.start("", { "--max-num-seqs", "8", "--max-model-len", "4096" }));
-        ref = d88_run(one.port, set);
+        REQUIRE(one.start("", { "--max-num-seqs", "6" }));
+        ref = p85_run(one.port, d).tok;
         kill(one.lead.child.pid, SIGTERM);
         CHECK_EQ(one.lead.finish(60), 0);
     }
-    for (const bool why : { true, false }) {
-        std::vector<std::string> fenv = cat(env, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(hi), "RADIANCE_SCHED_ADMIT_GATE=4" });
-        if (!why) fenv.push_back("RADIANCE_SCHED_ROOM_WHY=0");
-        Serving pp;
-        REQUIRE(pp.start(cut, ex, fenv));
-        const D88Run got = d88_run(pp.port, set);
-        kill(pp.lead.child.pid, SIGTERM);
-        CHECK_EQ(pp.lead.finish(60), 0);
-        CHECK_EQ(pp.fol.finish(30), 0);
-        const std::string llog = pp.lead.output(), flog = pp.fol.output();
-        REQUIRE_EQ(got.tok.size(), ref.tok.size());
-        int differ = 0, failed = 0;
-        for (size_t i = 0; i < ref.tok.size(); ++i) {
-            if (got.status[i] != 200 || got.tok[i].empty()) { ++failed; continue; }
-            if (got.tok[i] != ref.tok[i]) ++differ;
+    REQUIRE(!ref.empty());
+    const std::vector<std::string> kv = { "RADIANCE_KVRAM=1", "RADIANCE_LLAMA_TEST_KVRAM=1", "RADIANCE_KVRAM_SLOT_TOKENS=256",
+                                          "RADIANCE_KVRAM_TOKENS=" + std::to_string(n), "RADIANCE_KVRAM_VERIFY=1" };
+    /* tails: promoted every 2 blocks (churn), or never with no decode promotions (every decode read of a block a prefill did not
+     * leave resident goes to the mirror in place -- and a stale map entry of a reused id stays stale: ctl 2 bites there) */
+    const std::vector<std::string> kTail2 = { "RADIANCE_KVRAM_TAIL=2" };
+    const std::vector<std::string> kNoDec = { "RADIANCE_KVRAM_TAIL=1000000", "RADIANCE_KVRAM_DEC_MB=0" };
+    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0",
+                                             "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
+    struct Arm { const char* name; const char* cut; int lanes; bool tier, best, pub; int mut; bool nodec = false; };
+    int caught[5] = { -1, -1, -1, -1, -1 };
+    long long evicted_all = 0;   /* evictions over the positive arms (one arm may have none: its timing) */
+    for (const Arm a : { Arm{ "pair 3 lanes W(1,3), tier", "1,3", 3, true, false, false, 0 },
+                         Arm{ "pair 3 lanes W(1,3), no tier", "1,3", 3, false, false, false, 0 },
+                         Arm{ "pair 4 lanes BG 2 W(1,3), best set + D55b publish, tier", "1,3", 4, true, true, true, 0 },
+                         Arm{ "one process, tier", "", 1, true, false, false, 0 },
+                         Arm{ "pair 3 lanes W(1,3), tier, decode reads in place (no tail / decode promotions)", "1,3", 3, true, false, false, 0, true },
+                         Arm{ "one process, decode reads in place", "", 1, true, false, false, 0, true },
+                         Arm{ "ctl 1: a promotion's copy skipped", "1,3", 3, true, false, false, 1 },
+                         Arm{ "ctl 2: the clears of freed ids skipped (decode reads in place)", "1,3", 3, true, false, false, 2, true },
+                         Arm{ "ctl 3: the writer skips the mirror", "1,3", 3, true, false, false, 3 },
+                         Arm{ "follower ignores the leader's records (reads its mirror)", "1,3", 3, true, false, false, 4 } }) {
+        std::vector<std::string> env = cat(cat(cat(base, a.cut[0] ? tcopy : std::vector<std::string>{}), kv), a.nodec ? kNoDec : kTail2);
+        env.push_back("RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib));
+        if (a.best) env = cat(env, kBest);
+        if (a.pub) env = cat(env, { "RADIANCE_SCHED_PUB_PROMPT=2", "RADIANCE_SCHED_PUB_HOLD_MS=3000" });
+        if (a.mut) env.push_back("RADIANCE_KVRAM_TEST_MUT=" + std::to_string(a.mut));
+        std::vector<std::string> ex = { "--max-num-seqs", a.lanes >= 4 ? "8" : "6" };
+        if (a.cut[0]) ex = cat(ex, { "--pp-lanes", std::to_string(a.lanes) });
+        if (a.tier) ex = cat(ex, tier_args);
+        Serving sv;
+        const bool started = sv.start(a.cut, ex, env);
+        if (!started) {
+            fprintf(stderr, "    KVRAM %s: the start failed\n    leader:\n%s\n    follower:\n%s\n", a.name, tail(sv.lead.output(), 30).c_str(),
+                    tail(sv.fol.output(), 20).c_str());
+            if (a.mut) { caught[a.mut] = 1; continue; }
         }
+        REQUIRE(started);
+        const P85Run got = p85_run(sv.port, d);
+        kill(sv.lead.child.pid, SIGTERM);
+        const int lrc = sv.lead.finish(60), frc = a.cut[0] ? sv.fol.finish(30) : 0;
+        const std::string llog = sv.lead.output(), flog = a.cut[0] ? sv.fol.output() : std::string();
+        int differ = 0;
+        const bool same_n = ref.size() == got.tok.size();
+        for (size_t i = 0; same_n && i < ref.size(); ++i) if (ref[i] != got.tok[i]) ++differ;
+        if (!same_n) differ = 1 << 20;
+        long long checks = -1, kdiff = -1;
+        if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+            if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+        size_t elines = 0, verify_bad = 0, verify_ok = 0;
+        for (const std::string* lg : { &llog, &flog }) {
+            for (size_t at = 0; (at = lg->find("\nE ", at)) != std::string::npos; ++at) ++elines;
+            for (size_t at = 0; (at = lg->find("are NOT their mirror rows", at)) != std::string::npos; ++at) ++verify_bad;
+            for (size_t at = 0; (at = lg->find("every slot = its mirror rows", at)) != std::string::npos; ++at) ++verify_ok;
+        }
+        long long promoted = -1, cleared = -1, evictions = -1;
+        if (const size_t at = llog.rfind("kvram at the stop: "); at != std::string::npos) {
+            const std::string ln = llog.substr(at, llog.find('\n', at) - at);
+            if (const size_t p = ln.find("promoted "); p != std::string::npos) promoted = std::atoll(ln.c_str() + p + 9);
+            if (const size_t p = ln.find("cleared "); p != std::string::npos) cleared = std::atoll(ln.c_str() + p + 8);
+            if (const size_t p = ln.find("evictions "); p != std::string::npos) evictions = std::atoll(ln.c_str() + p + 10);
+        }
+        const bool on_line = llog.find("kvram: host-backed KV groups on (RADIANCE_KVRAM=1)") != std::string::npos;
+        fprintf(stderr, "    KVRAM %s, %lld tokens: %d of %zu requests differ from one plain process; KV checks %lld, %lld differ; verify "
+                        "%zu clean / %zu differing; promoted %lld, cleared %lld, evictions %lld; exits %d / %d, E lines %zu\n",
+                a.name, n, differ, ref.size(), checks, kdiff, verify_ok, verify_bad, promoted, cleared, evictions, lrc, frc, elines);
+        if (a.mut && a.mut < 4) {
+            caught[a.mut] = differ > 0 || verify_bad > 0 || kdiff > 0 || elines > 0 ? 1 : 0;
+            continue;
+        }
+        if (differ || lrc || frc || elines)
+            fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
+        CHECK(on_line);
+        CHECK_EQ(lrc, 0);
+        CHECK_EQ(frc, 0);
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK_EQ(verify_bad, (size_t)0);
+        CHECK(verify_ok > 0 || a.mut == 4);   /* mut 4: the follower's slots stay empty (its verify has nothing to compare) */
+        CHECK(promoted > 0);
+        CHECK(cleared > 0);
+        CHECK(evictions >= 0);
+        evicted_all += evictions > 0 ? evictions : 0;
+        if (a.cut[0]) {
+            CHECK(checks > 0);
+            CHECK_EQ(kdiff, 0);
+        }
+    }
+    /* ctl 2 needs a freed resident id to come back as a DECODE tail block (no promotion overwrites its stale map entry) while its
+     * old slot holds another block: one process without a prefix cache (a finished request's blocks are freed at once), no tail /
+     * decode promotions, then A (a long prompt, its blocks resident in the 16-slot cache) and B (a shorter prompt: the lowest free
+     * ids again, so A's prompt ids become B's decode tail while A's slots hold B's prompt) back to back. Plain, KVRAM, KVRAM ctl 2. */
+    {
+        const std::vector<int32_t> pa = prompt_ids(901, 300), pb = prompt_ids(902, 90);
+        auto seq_load = [&](const std::vector<std::string>& env, std::vector<std::vector<int32_t>>* out, std::string* log) {
+            Serving one;
+            if (!one.start("", { "--max-num-seqs", "4", "--no-prefix-cache" }, env)) return false;
+            out->push_back(complete_drafted(one.port, pa, 48).tok);
+            out->push_back(complete_drafted(one.port, pb, 200).tok);
+            kill(one.lead.child.pid, SIGTERM);
+            const bool ok = one.lead.finish(60) == 0;
+            *log = one.lead.output();
+            return ok;
+        };
+        std::vector<std::vector<int32_t>> plain, kvr, ctl;
+        std::string lp, lk, lc;
+        const std::vector<std::string> kv2 = cat(cat({ "RADIANCE_KVRAM=1", "RADIANCE_LLAMA_TEST_KVRAM=1", "RADIANCE_KVRAM_SLOT_TOKENS=256",
+                                                       "RADIANCE_KVRAM_VERIFY=1", "RADIANCE_KVRAM_TOKENS=" + std::to_string(n) }, kNoDec),
+                                                 { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) });
+        REQUIRE(seq_load({ "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) }, &plain, &lp));
+        REQUIRE(seq_load(kv2, &kvr, &lk));
+        const bool cstarted = seq_load(cat(kv2, { "RADIANCE_KVRAM_TEST_MUT=2" }), &ctl, &lc);
+        auto count = [](const std::string& lg, const char* s) { size_t n = 0; for (size_t at = 0; (at = lg.find(s, at)) != std::string::npos; ++at) ++n; return n; };
+        const bool same_k = plain == kvr, same_c = cstarted && plain == ctl;
+        const size_t vb_k = count(lk, "are NOT their mirror rows"), vb_c = count(lc, "are NOT their mirror rows");
+        fprintf(stderr, "    KVRAM one process, A (300-token prompt) then B (90-token prompt, 200 tokens) without a prefix cache, decode in place: "
+                        "KVRAM %s the plain tokens (verify differing %zu); ctl 2 (clears skipped) %s (verify differing %zu)\n",
+                same_k ? "=" : "DIFFERS FROM", vb_k, same_c ? "= the plain tokens" : "DIFFERS", vb_c);
+        CHECK(!plain.empty() && !plain[0].empty() && !plain[1].empty());
+        CHECK(same_k);
+        CHECK_EQ(vb_k, (size_t)0);
+        if (!same_c || vb_c > 0) caught[2] = 1;
+    }
+    fprintf(stderr, "    KVRAM controls caught: copy skipped %d, clears skipped %d, writer skips the mirror %d\n", caught[1], caught[2],
+            caught[3]);
+    for (int k = 1; k <= 3; ++k) CHECK_EQ(caught[k], 1);
+    CHECK(evicted_all > 0);
+    /* the host gate: an uncapped id space whose mirrors the host cannot pin is refused by name at start, never a crash */
+    {
+        Serving big;
+        const bool st = big.start("", { "--max-num-seqs", "4" }, { "RADIANCE_KVRAM=1", "RADIANCE_LLAMA_TEST_KVRAM=1",
+                                                                  "RADIANCE_KVRAM_SLOT_TOKENS=256", "RADIANCE_HOST_VRAM_MIB=200000" });
+        const std::string lg = big.lead.output();
+        if (st) { kill(big.lead.child.pid, SIGTERM); big.lead.finish(60); }
+        else big.lead.finish(30);
+        const bool named = lg.find("kvram: the host mirrors of") != std::string::npos;
+        fprintf(stderr, "    KVRAM uncapped mirrors at a 200,000 MiB pool: %s\n", named ? "refused by name" : (st ? "STARTED" : "failed without the name"));
+        CHECK(!st);
+        CHECK(named);
+    }
+}
+
+/* tp8 loop D114 (DECODE round 101): lever KVRAM FOLDED onto the DECODE tip -- the KVRAM track cut its branch at ds41-pp-dev 8a5f22f5, so
+ * nothing tested it beside what the tip added since: D104's slab rows + NBT, D109 / SSQ, D110 + PCE, D111 / LSO's card form, D113 (DHA:
+ * a held BG head takes its residency records when it goes, in issue order). The stand-in's kv_attn host-backed (RADIANCE_LLAMA_TEST_KVRAM=1
+ * + RADIANCE_KVRAM=1, both nodes), a 256-token slot cache on the "card" (prefills evict, decode rows read the mirror in place),
+ * RADIANCE_KVRAM_VERIFY=1 (every step, both nodes: every resident slot = its mirror rows).
+ * (0) KL recordings of the corpus (tokens, log-probabilities, top tokens, rows: byte for byte) vs ONE PLAIN PROCESS WITHOUT ANY ENV (the
+ *     published program): KVRAM one process, W(1,3) one lane, W(2,4) two lanes, W(1,3) three lanes (the wrap-around cut).
+ * (1) Through the server, d113's bed (six-layer llama, W(2,4) 4 lanes BG 2, segments paced 15 ms, the KV copy + its check, today's AgentX
+ *     set incl. NBT + D47 rows 2 / 2, the seat valve, UNR3, tape cap) + KVRAM: DHA (pp_lead_seg 2097152), LSO's card form + DHA, DHA with
+ *     the check every 16 steps (decode heads pass held BG heads); and 3 lanes BG 1 at the wrap-around cut W(1,3) with the AgentX set + PCE 16.
+ * Claims: identical recordings; every request = one plain process's tokens; KV-copy checks > 0 with 0 differ; no E line; both nodes exit 0;
+ * every verify clean (and some ran); the kvram stop line with promotions > 0; DHA's held heads all issued, > 0 over its arms. Negative
+ * controls, each caught: the KL one-process arm with libref's writer skipping the mirror (RADIANCE_KVRAM_TEST_MUT=3), the DHA arm with a
+ * promotion's copy skipped (MUT=1). */
+TEST(d114_kvram_folded_beneath_the_tips_levers_keeps_one_process_tokens_and_recordings) {
+    REQUIRE(world().ok);
+    REQUIRE(world6().ok);
+    auto verify_counts = [](const std::string& lg, size_t* ok, size_t* bad) {
+        *ok += count_of(lg, "every slot = its mirror rows");
+        *bad += count_of(lg, "are NOT their mirror rows");
+    };
+    {
+        tiny::TempDir d("pp_d114");
+        World& w = world();
+        const std::string one = record_single(d / "single");
+        REQUIRE(!one.empty());
+        const std::vector<std::string> kv = { "RADIANCE_KVRAM=1", "RADIANCE_LLAMA_TEST_KVRAM=1", "RADIANCE_KVRAM_SLOT_TOKENS=256",
+                                              "RADIANCE_KVRAM_TOKENS=4096", "RADIANCE_KVRAM_VERIFY=1", "RADIANCE_KVRAM_TAIL=2" };
+        {
+            std::string log;
+            const std::string out = d / "single-kvram";
+            const int st = tiny::run(engine_argv(w.llama_rad, cat({ "--kld-record", out, "--kld-corpus", w.corpus }, shape())),
+                                     engine_env(kv), &log, 240);
+            std::string why;
+            const bool same = st == 0 && same_recording(one, out, &why);
+            size_t ok = 0, bad = 0;
+            verify_counts(log, &ok, &bad);
+            const bool on = log.find("kvram: host-backed KV groups on (RADIANCE_KVRAM=1)") != std::string::npos;
+            fprintf(stderr, "    D114 KL one process + KVRAM: %s%s (exit %d; KVRAM line %d, verify %zu clean / %zu differing)\n", same ? "identical" : "DIFFERENT ",
+                    same ? "" : why.c_str(), st, (int)on, ok, bad);
+            if (!same) fprintf(stderr, "%s\n", tail(log, 30).c_str());
+            CHECK(same);
+            CHECK(on);
+            CHECK(ok > 0);
+            CHECK_EQ(bad, (size_t)0);
+        }
+        {   /* negative control: libref's writer skips the mirror (RADIANCE_KVRAM_TEST_MUT=3) -- the recording or a verify must show it */
+            std::string log;
+            const std::string out = d / "single-kvram-ctl3";
+            const int st = tiny::run(engine_argv(w.llama_rad, cat({ "--kld-record", out, "--kld-corpus", w.corpus }, shape())),
+                                     engine_env(cat(kv, { "RADIANCE_KVRAM_TEST_MUT=3" })), &log, 240);
+            std::string why;
+            const bool same = st == 0 && same_recording(one, out, &why);
+            size_t ok = 0, bad = 0;
+            verify_counts(log, &ok, &bad);
+            fprintf(stderr, "    D114 KL one process + KVRAM ctl 3 (the writer skips the mirror): %s (exit %d; verify %zu clean / %zu differing)\n",
+                    same && bad == 0 ? "NOT CAUGHT" : "caught", st, ok, bad);
+            CHECK(!same || bad > 0);
+        }
+        const std::vector<std::string> lanes3 = { "--max-num-seqs", "6", "--pp-lanes", "3" };
+        struct KArm { const char* cut; const std::vector<std::string>* lanes; const char* what; };
+        const std::vector<std::string> none;
+        for (const KArm& a : { KArm{ "1,3", &none, "one lane" }, KArm{ "2,4", &kLanes2, "two lanes" }, KArm{ "1,3", &lanes3, "three lanes" } }) {
+            const std::string out = d / (std::string("pp-kv-") + a.cut + "-" + std::to_string(a.lanes->size()));
+            const PipeRun pr = record_pipeline(out, a.cut, kv, *a.lanes, *a.lanes, kv);
+            std::string why;
+            const bool same = pr.leader == 0 && pr.follower == 0 && same_recording(one, out, &why);
+            size_t ok = 0, bad = 0;
+            verify_counts(pr.llog, &ok, &bad);
+            verify_counts(pr.flog, &ok, &bad);
+            const size_t el = count_of(pr.llog, "\nE ") + count_of(pr.flog, "\nE ");
+            fprintf(stderr, "    D114 KL W(%s) %s + KVRAM on both nodes: %s%s (exits %d / %d; verify %zu clean / %zu differing; E %zu)\n", a.cut, a.what,
+                    same ? "identical" : "DIFFERENT ", same ? "" : why.c_str(), pr.leader, pr.follower, ok, bad, el);
+            if (!same || bad || el) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(pr.llog).c_str(), tail(pr.flog).c_str());
+            CHECK(same);
+            CHECK(ok > 0);
+            CHECK_EQ(bad, (size_t)0);
+            CHECK_EQ(el, (size_t)0);
+        }
+    }
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "256", "--max-model-len", "4096" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        one.model = world6().llama_rad;
+        REQUIRE(one.start("", ext));
+        ref = d95_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    REQUIRE(!ref.empty());
+    const std::vector<std::string> agx = { "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_SNAP_HEAD=1", "RADIANCE_PP_WAIT_STEAL=770",
+                                           "RADIANCE_SCHED_ADMIT_GATE=29", "RADIANCE_PC_WALK_SKIP=1", "RADIANCE_PC_KEEP=17", "RADIANCE_PC_MISS=1",
+                                           "RADIANCE_PREFIX_EXACT=5", "RADIANCE_SCHED_BI_SRPT=20000", "RADIANCE_SCHED_SRB_SEAT=1",
+                                           "RADIANCE_STEP_NULL_BT=1", "RADIANCE_PP_BG_ROWS=2", "RADIANCE_PP_LANE_ROWS=2",
+                                           "RADIANCE_PREFIX_UNREST=3", "RADIANCE_TAPE_CAP=256" };
+    const std::vector<std::string> kv = { "RADIANCE_KVRAM=1", "RADIANCE_LLAMA_TEST_KVRAM=1", "RADIANCE_KVRAM_SLOT_TOKENS=256",
+                                          "RADIANCE_KVRAM_TOKENS=32768", "RADIANCE_KVRAM_VERIFY=1", "RADIANCE_KVRAM_TAIL=2" };
+    struct Arm { const char* name; const char* cut; int lanes, bg; int form; int kvc; bool pce; int mut = 0; };
+    long long held_all = 0, promoted_all = 0;
+    int caught = -1;
+    for (const Arm a : { Arm{ "dha", "2,4", 4, 2, 2097152, 1, false }, Arm{ "lso+dha", "2,4", 4, 2, 1572866 + 2097152, 1, false },
+                         Arm{ "dha-kv16", "2,4", 4, 2, 2097152, 16, false }, Arm{ "l3-pce", "1,3", 3, 1, 0, 1, true },
+                         Arm{ "dha-ctl1", "2,4", 4, 2, 2097152, 1, false, 1 } }) {
+        std::vector<std::string> env = kSplitEnv;
+        for (const char* v : { "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1",
+                               "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_TEST_WAIT_MS=15", "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_LONG_BG=130" })
+            env.push_back(v);
+        env.push_back("RADIANCE_PP_BG_LANE=" + std::to_string(a.bg));
+        env.push_back("RADIANCE_PP_KV_CHECK=" + std::to_string(a.kvc));
+        if (a.kvc > 1) env.push_back("RADIANCE_PP_KV_CHECK_DEFER=1");
+        if (a.form) {
+            env = cat(env, { "RADIANCE_PP_LEAD_SEG=1", "RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=15" });
+            env.push_back("RADIANCE_PP_LEAD_SEG_FORM=" + std::to_string(a.form));
+        }
+        if (a.pce) env.push_back("RADIANCE_PREFIX_ENTRY_TOKENS=16");
+        env = cat(cat(env, agx), kv);
+        if (a.mut) env.push_back("RADIANCE_KVRAM_TEST_MUT=" + std::to_string(a.mut));   /* negative control: a promotion's copy skipped */
+        Serving pp;
+        pp.model = world6().llama_rad;
+        const bool started = pp.start(a.cut, cat(ext, { "--pp-lanes", std::to_string(a.lanes) }), env);
+        if (!started) fprintf(stderr, "    D114 %s: the start failed\n    leader:\n%s\n    follower:\n%s\n", a.name, tail(pp.lead.output(), 30).c_str(),
+                              tail(pp.fol.output(), 20).c_str());
+        REQUIRE(started);
+        const std::vector<std::vector<int32_t>> got = d95_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        const int lrc = pp.lead.finish(60), frc = pp.fol.finish(30);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long checks = -1, kdiff = -1, held = -1, issued = -1, promoted = -1;
+        if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+            if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+        const std::string key = "lever DHA (pp_lead_seg + 2097152, tp8 loop D113): ";
+        if (const size_t at = llog.rfind(key); at != std::string::npos)
+            (void)std::sscanf(llog.c_str() + at + key.size(), "%lld steps' heads held behind ready decode tails (BG steps and the "
+                              "prompt-carrying steps planned behind them), %lld issued", &held, &issued);
+        if (const size_t at = llog.rfind("kvram at the stop: "); at != std::string::npos)
+            if (const size_t p = llog.find("promoted ", at); p != std::string::npos && p < llog.find('\n', at)) promoted = std::atoll(llog.c_str() + p + 9);
+        size_t ok = 0, bad = 0;
+        verify_counts(llog, &ok, &bad);
+        verify_counts(flog, &ok, &bad);
+        const size_t elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
+        const bool on = llog.find("kvram: host-backed KV groups on (RADIANCE_KVRAM=1)") != std::string::npos &&
+                        flog.find("kvram: host-backed KV groups on (RADIANCE_KVRAM=1)") != std::string::npos;
+        fprintf(stderr, "    D114 %-8s (W(%s), %d lanes BG %d, pp_lead_seg %d, KV check every %d%s, KVRAM 256-token slots): %d of %zu requests differ; "
+                        "KV-copy checks %lld, %lld differ; E %zu; exits %d / %d; verify %zu clean / %zu differing; promoted %lld; DHA held %lld, issued %lld\n",
+                a.name, a.cut, a.lanes, a.bg, a.form, a.kvc, a.pce ? ", PCE 16" : "", differ, ref.size(), checks, kdiff, elines, lrc, frc, ok, bad,
+                promoted, held, issued);
+        if (a.mut) {
+            caught = differ > 0 || bad > 0 || kdiff > 0 || elines > 0 ? 1 : 0;
+            fprintf(stderr, "    D114 ctl %d (a promotion's copy skipped) in d113's bed: %s\n", a.mut, caught ? "caught" : "NOT CAUGHT");
+            continue;
+        }
+        if (differ || kdiff || elines || bad || lrc || frc)
+            fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(lrc, 0);
+        CHECK_EQ(frc, 0);
+        CHECK(checks > 0);
+        CHECK_EQ(kdiff, 0LL);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(on);
+        CHECK(ok > 0);
+        CHECK_EQ(bad, (size_t)0);
+        CHECK(promoted > 0);
+        if (a.form & 2097152) {
+            CHECK(held >= 0);
+            CHECK_EQ(issued, held);
+            held_all += std::max(0LL, held);
+        }
+        promoted_all += std::max(0LL, promoted);
+    }
+    fprintf(stderr, "    D114: DHA heads held over its arms %lld; blocks promoted over the arms %lld; ctl 1 %s\n", held_all, promoted_all,
+            caught == 1 ? "caught" : "NOT CAUGHT");
+    CHECK(held_all > 0);
+    CHECK_EQ(caught, 1);
+}
+
+/* tp8 loop D115 (DECODE round 101): lever PHL (fn4 sched_pub_inc + 4, PREFILL P98) BENEATH lever KVRAM -- the merge of ds41-pp-dev-pf
+ * 0d20dec7 brought PHL onto the KVRAM fold, so the stacked arms after the release point (COORD 02:58 (4)) can run PHL with KVRAM on. P98's
+ * bed (four prompts over one 500-byte head at the same moment, the hold's bound at 1 ms) with the stand-in's kv_attn host-backed on both
+ * nodes (a 256-token slot cache: the head's 448 tokens never fit, so every prompt step reads part of its history from the mirror in place;
+ * RADIANCE_KVRAM_VERIFY=1), PHL off and on, at 3 lanes on the wrap-around cut W(1,3) and in BEST's shape (4 lanes BG 2) with the KV copy +
+ * its check. Claims: every request = one plain process's tokens alone, both nodes exit 0, no E line, KV-copy 0 differ, every verify clean;
+ * with PHL the three siblings hit the head (attention-cached >= 3 x 448) and the lanes line names the wait; without it no wait. */
+TEST(d115_phl_beneath_kvram_keeps_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
+                                             "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
+    const std::vector<std::string> kv = { "RADIANCE_KVRAM=1", "RADIANCE_LLAMA_TEST_KVRAM=1", "RADIANCE_KVRAM_SLOT_TOKENS=256",
+                                          "RADIANCE_KVRAM_TOKENS=32768", "RADIANCE_KVRAM_VERIFY=1", "RADIANCE_KVRAM_TAIL=2" };
+    const std::vector<std::string> seqs = { "--max-num-seqs", "8" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", seqs));
+        for (int k = 0; k < 4; ++k) {
+            json b = sibling_body(k);
+            b["n_predict"] = 32;
+            b.erase("stream");
+            const Reply r = ask(one.port, b);
+            ref.push_back(r.tok.size() == 1 ? r.tok[0] : std::vector<int32_t>{});
+            CHECK(!ref.back().empty());
+        }
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    struct Arm { const char* name; int lanes; bool best, phl; };
+    for (const Arm a : { Arm{ "3 lanes W(1,3)", 3, false, false }, Arm{ "3 lanes W(1,3)", 3, false, true },
+                         Arm{ "BEST's shape 4 lanes BG 2", 4, true, false }, Arm{ "BEST's shape 4 lanes BG 2", 4, true, true } }) {
+        std::vector<std::string> env = cat(cat(kSplitEnv, { "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1",
+                                                            "RADIANCE_SCHED_PUB_PROMPT=2", "RADIANCE_SCHED_PUB_HOLD_MS=1" }), kv);
+        if (a.best) env = cat(env, kBest);
+        if (a.phl) env = cat(env, { "RADIANCE_SCHED_PUB_INC=4", "RADIANCE_SCHED_PHL_MS=5000" });
+        Serving pp;
+        REQUIRE(pp.start("1,3", cat(seqs, { "--pp-lanes", std::to_string(a.lanes) }), env));
+        const std::vector<std::vector<int32_t>> got = four_at_once(pp.port);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));   /* every lane's idle publish of its metrics */
+        const double hit = metric(get(pp.port, "/metrics"), "radiance:attn_cached_tokens_total");
+        kill(pp.lead.child.pid, SIGTERM);
+        const int lrc = pp.lead.finish(60), frc = pp.fol.finish(30);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        int differ = 0;
+        for (size_t i = 0; i < got.size() && i < ref.size(); ++i) differ += got[i] != ref[i];
+        if (got.size() != ref.size()) differ = 1 << 20;
         long long checks = -1, kdiff = -1;
         if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
             if (const size_t b = flog.rfind("(", at); b != std::string::npos)
                 (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
         const size_t elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
-        long long fresh = -1;
-        std::string line;
-        if (const size_t at = llog.rfind("room refusals by cause (tp8 loop D109"); at != std::string::npos) {
-            line = llog.substr(at, llog.find('\n', at) - at);
-            if (const size_t f = line.find("sent back by the room gate "); f != std::string::npos) fresh = std::atoll(line.c_str() + f + 27);
-        }
-        const bool start_line = llog.find("refusals are counted by cause (tp8 loop D109") != std::string::npos;
-        fprintf(stderr, "    D109 count %s: pool %lld tokens; %d of %zu differ, %d failed; KV-copy checks %lld, %lld differ; %zu E lines; fresh "
-                        "refusals counted %lld\n      %s\n", why ? "on " : "off", phi, differ, ref.tok.size(), failed, checks, kdiff, elines,
-                fresh, line.substr(0, 600).c_str());
+        const size_t waited = count_of(llog, "(lever PHL): waited ");
+        const size_t vok = count_of(llog, "every slot = its mirror rows") + count_of(flog, "every slot = its mirror rows");
+        const size_t vbad = count_of(llog, "are NOT their mirror rows") + count_of(flog, "are NOT their mirror rows");
+        const bool on = llog.find("kvram: host-backed KV groups on (RADIANCE_KVRAM=1)") != std::string::npos;
+        fprintf(stderr, "    D115 %-26s PHL %-3s + KVRAM: %d of 4 differ from one plain process alone; attention-cached %.0f; PHL waits %zu; KV-copy "
+                        "checks %lld, %lld differ; verify %zu clean / %zu differing; E %zu; exits %d / %d\n",
+                a.name, a.phl ? "on" : "off", differ, hit, waited, checks, kdiff, vok, vbad, elines, lrc, frc);
+        if (differ || elines || vbad) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
         CHECK_EQ(differ, 0);
-        CHECK_EQ(failed, 0);
+        CHECK_EQ(lrc, 0);
+        CHECK_EQ(frc, 0);
         CHECK_EQ(elines, (size_t)0);
+        CHECK(on);
         CHECK(checks > 0);
         CHECK_EQ(kdiff, 0LL);
-        CHECK_EQ(start_line, why);
-        if (why) {
-            CHECK(fresh > 0);
-            CHECK(line.find("a full group short") != std::string::npos);
+        CHECK(vok > 0);
+        CHECK_EQ(vbad, (size_t)0);
+        if (a.phl) {
+            CHECK(hit >= 3 * 448);
+            CHECK(waited >= 1);
         } else {
-            CHECK(line.empty());
+            CHECK_EQ(waited, (size_t)0);
         }
-        if (differ || failed || elines)
-            fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 30).c_str());
     }
-}
-
-/* tp8 loop D110 (reads only): D109's bed (D93's pool ceiling through the pair in BEST's shape, 4 lanes BG 2, W(1,3), the KV-copy
- * check, gate 4) with the chunk publishes on (RADIANCE_SCHED_PUB_PROMPT=2, PCI's RADIANCE_SCHED_PUB_INC=1): every request = one process's tokens, both nodes exit 0,
- * no E line, KV-copy 0 differ, and the lanes note's 'prefix cache on the step thread (tp8 loop D110' line names the chunk publishes,
- * the closes and the adopting lookups with their ms, and insert_inc's line. */
-TEST(d110_the_prefix_cache_host_time_through_the_pair_keeps_one_process_tokens) {
-    REQUIRE(world().ok);
-    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
-                                             "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
-    const char* cut = "1,3";
-    std::vector<std::string> env = cat(cat(kSplitEnv, { "RADIANCE_SCHED_LANE_ROOM=1", "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" }), kBest);
-    const std::vector<std::string> ex = { "--max-num-seqs", "8", "--max-model-len", "4096", "--pp-lanes", "4" };
-    auto pool_at = [&](int mib) -> long long {
-        Serving pr;
-        if (!pr.start(cut, ex, cat(env, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) }))) return -1;
-        const long long p = pool_in(pr.lead.output());
-        kill(pr.lead.child.pid, SIGTERM);
-        pr.lead.finish(60);
-        pr.fol.finish(30);
-        return p;
-    };
-    int lo = 64, hi = 512;
-    long long plo = pool_at(lo), phi = pool_at(hi);
-    REQUIRE(plo < kD88Lo && phi >= kD88Lo);
-    while (hi - lo > 1) {
-        const int m = (lo + hi) / 2;
-        const long long p = pool_at(m);
-        if (p >= kD88Lo) { hi = m; phi = p; } else { lo = m; plo = p; }
-    }
-    REQUIRE(phi < kD88Hi);
-    const D88Set set = d88_set(phi);
-    D88Run ref;
-    {
-        Serving one;
-        REQUIRE(one.start("", { "--max-num-seqs", "8", "--max-model-len", "4096" }));
-        ref = d88_run(one.port, set);
-        kill(one.lead.child.pid, SIGTERM);
-        CHECK_EQ(one.lead.finish(60), 0);
-    }
-    Serving pp;
-    REQUIRE(pp.start(cut, ex, cat(env, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(hi), "RADIANCE_SCHED_ADMIT_GATE=4",
-                                         "RADIANCE_SCHED_PUB_PROMPT=2", "RADIANCE_SCHED_PUB_INC=1" })));
-    const D88Run got = d88_run(pp.port, set);
-    kill(pp.lead.child.pid, SIGTERM);
-    CHECK_EQ(pp.lead.finish(60), 0);
-    CHECK_EQ(pp.fol.finish(30), 0);
-    const std::string llog = pp.lead.output(), flog = pp.fol.output();
-    REQUIRE_EQ(got.tok.size(), ref.tok.size());
-    int differ = 0, failed = 0;
-    for (size_t i = 0; i < ref.tok.size(); ++i) {
-        if (got.status[i] != 200 || got.tok[i].empty()) { ++failed; continue; }
-        if (got.tok[i] != ref.tok[i]) ++differ;
-    }
-    long long checks = -1, kdiff = -1;
-    if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
-        if (const size_t b = flog.rfind("(", at); b != std::string::npos)
-            (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
-    const size_t elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
-    std::string line;
-    if (const size_t at = llog.rfind("prefix cache on the step thread (tp8 loop D110"); at != std::string::npos)
-        line = llog.substr(at, llog.find('\n', at) - at);
-    fprintf(stderr, "    D110: pool %lld tokens; %d of %zu differ, %d failed; KV-copy checks %lld, %lld differ; %zu E lines\n      %s\n", phi,
-            differ, ref.tok.size(), failed, checks, kdiff, elines, line.substr(0, 900).c_str());
-    CHECK_EQ(differ, 0);
-    CHECK_EQ(failed, 0);
-    CHECK_EQ(elines, (size_t)0);
-    CHECK(checks > 0);
-    CHECK_EQ(kdiff, 0LL);
-    CHECK(!line.empty());
-    CHECK(line.find("a close ") != std::string::npos);
-    CHECK(line.find("a running prompt's chunk (D55b) ") != std::string::npos);
-    CHECK(line.find("the admission's adopting lookup ") != std::string::npos);
-    CHECK(line.find("insert_inc (lever PCI): ") != std::string::npos);
-    if (differ || failed || elines)
-        fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 30).c_str());
 }

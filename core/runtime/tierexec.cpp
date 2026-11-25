@@ -40,6 +40,11 @@ int TierExec::configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
         gi.layer_stride = p->layer_stride();
         gi.n_blocks = p->pool_blocks();
         gi.base = p->base;
+        if (p->kvram()) {   /* KVRAM: a host-backed group's rows are its mirror's (always complete, by block id) */
+            gi.layer_stride = p->hb_host_stride;
+            gi.n_blocks = p->n_blocks;
+            gi.base = p->hb_host;
+        }
         gi.replicated = p->replicated;
         if (p->zero) {
             gi.zero = true;

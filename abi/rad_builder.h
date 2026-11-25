@@ -618,6 +618,17 @@ int rad_kv_group_replicated(RadBuilder* b, rad_kvgroup g);
  * Additive export. */
 int rad_kv_group_dense_read(RadBuilder* b, rad_kvgroup g);
 
+/* KVRAM (DeepSeek KV in host RAM, 24.11.2026): the group's bytes live in a pinned host mirror (every
+ * block, layer-major, block-id addressed, the same address on host and card) and the card keeps a
+ * slot pool that caches whole blocks, with a residency map (block -> slot, -1 = only in the mirror).
+ * Every kernel that reads or writes the group must honour that (rad_kernel_kv_host_rows in
+ * rad_plugin.h tells each kernel library the layout): a reader takes the slot when the map names
+ * one and the mirror row in place otherwise; a writer writes the mirror always and the slot when
+ * resident. The engine moves blocks between the two (kvram_apply) only between passes. Full
+ * groups only, never a zero or dense-read group. The engine takes it only when RADIANCE_KVRAM=1
+ * (both nodes of a pipeline); otherwise the declaration is ignored with one line. Additive export. */
+int rad_kv_group_host_backed(RadBuilder* b, rad_kvgroup g);
+
 #define RAD_BUFS(...)  ((const rad_buf[]){ __VA_ARGS__ }), \
                        (int)(sizeof((const rad_buf[]){ __VA_ARGS__ }) / sizeof(rad_buf))
 

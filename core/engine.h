@@ -28,6 +28,7 @@
 #include "diag/diag.h"
 #include "mem/hostarena.h"
 #include "runtime/ctx.h"   /* KVStageRun */
+#include "kvram/residency.h"   /* KVRAM: host-backed KV groups' residency (24.11.2026) */
 #include "sched/mem_iface.h"
 #include "sched/scheduler.h"
 #include "sched/lanes.h"   /* tp8 S5 */
@@ -502,6 +503,19 @@ private:
      * own state groups (the prefix cache's snapshots), and the KV-copy check (RADIANCE_PP_KV_CHECK). */
     int  pp_ck_list(std::vector<int32_t>* out, int lane = 0);
     int  pp_ck_apply(const int32_t* q, int32_t n, bool save);
+    /* ---- KVRAM (core/kvram): the leader's / one process's residency for the host-backed groups. kvram_step(lane)
+     * runs beside restore_checkpoints: plans the lane's step (rank 0's tables, under the scheduler's lock), issues the
+     * records on every rank's stream before the pass and keeps them for the lane's frame (pp_ck_list kind 2, which the
+     * follower applies before its pass: kvram_apply_words). No-op when no group is host-backed. */
+    int  kvram_step(int lane);
+    int  kvram_apply_lists(const std::vector<KvramList>& lists);
+    int  kvram_apply_words(const int32_t* q, int32_t n);
+    int  kvram_configure();   /* after the carve: mirrors, maps, the kernel libraries' table, the residency plan */
+    int  kvram_slot_agree(int64_t* tokens);   /* tp8 pair: both nodes the smaller slot cache (net kKvramCap) */
+    void kvram_verify(const char* when);
+    KvramResidency kvram_;
+    std::vector<int32_t> kvram_words_[RAD_PP_MAX_LANES];
+    int64_t kvram_steps_ = 0, kvram_bad_ = 0, kvram_verified_ = 0;
     void pp_kv_check_send();
     int  pp_kv_check_recv(const std::vector<uint8_t>& body, uint64_t step, uint64_t form = 0);
     /* CRC-32C of a copied layer's blocks [first, first + count) on rank 0 */

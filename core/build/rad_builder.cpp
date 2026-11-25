@@ -1029,6 +1029,23 @@ int Builder::kv_group_dense_read(rad_kvgroup h) {
     return RAD_OK;
 }
 
+/* KVRAM (rad_kv_group_host_backed): a full group's blocks in a host mirror, a slot pool on the card. */
+int Builder::kv_group_host_backed(rad_kvgroup h) {
+    if (finished_) { err(RAD_E_STATE, "kv_group_host_backed after declare finished"); return RAD_E_STATE; }
+    if (h == 0 || h >= prog_.kv_groups.size()) {
+        err(RAD_E_INVAL, "kv_group_host_backed: %u is not a declared KV group", (unsigned)h);
+        return RAD_E_INVAL;
+    }
+    const KVGroupInfo& gi = prog_.kv_groups[h];
+    if (gi.decl.kind != RAD_KV_FULL || gi.dense_read) {
+        err(RAD_E_INVAL, "kv group '%s': host_backed on a group that is not a full group read by selection "
+            "(a window, a state or a dense-read group stays on the card)", gi.name.c_str());
+        return RAD_E_INVAL;
+    }
+    prog_.kv_groups[h].host_backed = true;
+    return RAD_OK;
+}
+
 int Builder::kv_group_replicated(rad_kvgroup h) {
     if (finished_) {
         err(RAD_E_STATE, "kv_group_replicated after declare finished");
@@ -2900,6 +2917,11 @@ int rad_kv_group_dense_read(RadBuilder* b, rad_kvgroup g) {
 int rad_kv_group_replicated(RadBuilder* b, rad_kvgroup g) {
     if (!b) return RAD_E_INVAL;
     return B(b)->kv_group_replicated(g);
+}
+
+int rad_kv_group_host_backed(RadBuilder* b, rad_kvgroup g) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->kv_group_host_backed(g);
 }
 
 int rad_decl_name_map(RadBuilder* b, const RadNameMap* m) {
