@@ -2353,13 +2353,42 @@ RadTape a_tape_end(int keep) {
          * (RAD_CHAIN_KARG_OFF) past its own arguments. */
         hsa_amd_memory_pool_t pool = d.host_kargs ? G().host_fine : d.vram;
         hsa_agent_t peer = d.host_kargs ? d.agent : G().cpu;
-        if (hsa_amd_memory_pool_allocate(pool, t->karg_host.size() + kKargSlot, 0, &ka) !=
-                HSA_STATUS_SUCCESS ||
-            hsa_amd_agents_allow_access(1, &peer, nullptr, ka) != HSA_STATUS_SUCCESS) {
+        bool placed = hsa_amd_memory_pool_allocate(pool, t->karg_host.size() + kKargSlot, 0, &ka) ==
+                          HSA_STATUS_SUCCESS &&
+                      hsa_amd_agents_allow_access(1, &peer, nullptr, ka) == HSA_STATUS_SUCCESS;
+        /* Qwen loop round 72, lever TKH (RADIANCE_AQL_TAPE_KARG_HOST=1, QUEUE Q151): where VRAM has no room for a tape's
+         * argument block, the block goes to pinned host memory -- the form every card without a large BAR uses for all of
+         * them (Dev::host_kargs) -- instead of the pass being refused. Why (q4pf / q4r1, gpu02, the release twin, cold 64k):
+         * every 4,096-row piece key's SECOND sighting is recorded (Ctx::run_pass), its 1,505,328-byte block then fails
+         * here ('could not be placed in VRAM', 148 times a rank in q4pf), so that prompt pays the capture for nothing
+         * (interior step 495 / 506 ms vs 465-473 for the first and third sightings at aql_waitk 1) and the key is never
+         * played. The packets and their arguments are the same bytes; only where the block lives. Unset: as before. */
+        static const bool tkh = [] {
+            const char* v = std::getenv("RADIANCE_AQL_TAPE_KARG_HOST");
+            const bool on = v && std::atoi(v) > 0;
+            if (on) RAD_WARN("device: RADIANCE_AQL_TAPE_KARG_HOST=1 (lever TKH) -- a recorded pass whose argument block finds no "
+                             "room in VRAM keeps it in pinned host memory instead of being refused");
+            return on;
+        }();
+        bool in_host = d.host_kargs;
+        if (!placed && tkh && !d.host_kargs) {
+            if (ka) hsa_amd_memory_pool_free(ka);
+            ka = nullptr;
+            pool = G().host_fine;
+            peer = d.agent;
+            placed = hsa_amd_memory_pool_allocate(pool, t->karg_host.size() + kKargSlot, 0, &ka) == HSA_STATUS_SUCCESS &&
+                     hsa_amd_agents_allow_access(1, &peer, nullptr, ka) == HSA_STATUS_SUCCESS;
+            in_host = true;
+            static std::atomic<int> told{0};
+            if (placed && told.fetch_add(1, std::memory_order_relaxed) == 0)
+                RAD_WARN("device: lever TKH: a recorded pass's %zu bytes of kernel arguments found no room in VRAM; kept in "
+                         "pinned host memory (said once)", t->karg_host.size());
+        }
+        if (!placed) {
             if (ka) hsa_amd_memory_pool_free(ka);
             device_set_error("the pass cannot be recorded: %zu bytes of kernel arguments could "
                              "not be placed in %s", t->karg_host.size(),
-                             d.host_kargs ? "pinned host memory" : "VRAM");
+                             in_host ? "pinned host memory" : "VRAM");
             tape_free(t);
             return nullptr;
         }
