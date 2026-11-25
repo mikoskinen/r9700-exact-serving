@@ -18709,3 +18709,157 @@ TEST(d116_pc_entry_posted_with_a_reset_changes_the_entry_in_one_start_with_one_p
         CHECK(note.find("; 16-token entries now (fn4 pc_entry 0, tp8 loop D116)") != std::string::npos);
     }
 }
+
+/* tp8 loop D117 (fn4 pp_dha = core switch 129, lever DHA WITHOUT the LSO ring, the leader's; DECODE round 103): the rule of pp_lead_seg +
+ * 2097152 (D113: a BG step of >= RADIANCE_PP_SEG_ROWS rows planned while decode lanes' tails are ready holds its head until those tails
+ * were taken; the prompt-carrying steps planned behind it wait behind it) on a leader WITHOUT RADIANCE_PP_LEAD_SEG -- the AgentX release
+ * form's (LSO=0: no segment ring). (0) KL recordings of the corpus with RADIANCE_PP_DHA=1 on BOTH nodes vs one plain process: W(1,3) one
+ * lane, W(2,4) two lanes, W(1,3) three lanes (the wrap-around cut) -- both, because the rendezvous compares every fn4 value and an unset
+ * switch reports its start env (the follower never reads it: it plans nothing); the leader alone with the env = both refuse to start, named
+ * by the 'switches' fact (checked here: the start form's known limit). (1) d113's bed through the server (six-layer llama, W(2,4) 4 lanes BG 2,
+ * the KV copy + its check, today's AgentX set) with NO RADIANCE_PP_LEAD_SEG: the start env RADIANCE_PP_DHA=1 (check every step / every 16
+ * steps, deferred: decode heads pass held BG heads), the switch POSTed in a start without the env, 3 lanes BG 1 at W(1,3) with the env, and
+ * the control without either (no DHA line). Claims: identical recordings; every request = one plain process's tokens; KV-copy checks > 0
+ * with 0 differ; no E line; both nodes exit 0; no M9 segment line (no ring); pp_dha's start line ON / off as set; DHA's counts line where on,
+ * every held head issued, held > 0 over the on-arms and decode-only heads ahead of a held one > 0 in the kv16 arm; none in the control. */
+TEST(d117_pp_dha_holds_bg_heads_without_the_lso_ring_and_keeps_one_process_tokens) {
+    REQUIRE(world().ok);
+    REQUIRE(world6().ok);
+    {
+        tiny::TempDir d("pp_d117");
+        const std::string one = record_single(d / "single");
+        REQUIRE(!one.empty());
+        const std::vector<std::string> dha = { "RADIANCE_PP_DHA=1" };
+        const std::vector<std::string> lanes3 = { "--max-num-seqs", "6", "--pp-lanes", "3" };
+        struct KArm { const char* cut; const std::vector<std::string>* lanes; const char* what; };
+        const std::vector<std::string> none;
+        for (const KArm& a : { KArm{ "1,3", &none, "one lane" }, KArm{ "2,4", &kLanes2, "two lanes" }, KArm{ "1,3", &lanes3, "three lanes" } }) {
+            const std::string out = d / (std::string("pp-dha-") + a.cut + "-" + std::to_string(a.lanes->size()));
+            const PipeRun pr = record_pipeline(out, a.cut, dha, *a.lanes, *a.lanes, dha);
+            std::string why;
+            const bool same = pr.leader == 0 && pr.follower == 0 && same_recording(one, out, &why);
+            const size_t el = count_of(pr.llog, "\nE ") + count_of(pr.flog, "\nE ");
+            fprintf(stderr, "    D117 KL W(%s) %s + RADIANCE_PP_DHA=1 on both nodes: %s%s (exits %d / %d; E %zu)\n", a.cut, a.what,
+                    same ? "identical" : "DIFFERENT ", same ? "" : why.c_str(), pr.leader, pr.follower, el);
+            if (!same || el) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(pr.llog).c_str(), tail(pr.flog).c_str());
+            CHECK(same);
+            CHECK_EQ(el, (size_t)0);
+        }
+        {   /* the start env on the leader alone: the 'switches' fact differs (pp_dha=1 / 0) -> both nodes refuse, by name */
+            const PipeRun pr = record_pipeline(d / "pp-dha-lead-only", "1,3", {}, {}, {}, dha);
+            const bool named = pr.llog.find("the nodes differ: switches: ") != std::string::npos && pr.llog.find(",pp_dha=1'") != std::string::npos;
+            fprintf(stderr, "    D117 RADIANCE_PP_DHA=1 on the leader alone: exits %d / %d, refused by the switches fact naming pp_dha %d\n",
+                    pr.leader, pr.follower, (int)named);
+            CHECK(pr.leader != 0);
+            CHECK(pr.follower != 0);
+            CHECK(named);
+        }
+    }
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "256", "--max-model-len", "4096" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        one.model = world6().llama_rad;
+        REQUIRE(one.start("", ext));
+        ref = d95_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    REQUIRE(!ref.empty());
+    const std::vector<std::string> agx = { "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_SNAP_HEAD=1", "RADIANCE_PP_WAIT_STEAL=770",
+                                           "RADIANCE_SCHED_ADMIT_GATE=29", "RADIANCE_PC_WALK_SKIP=1", "RADIANCE_PC_KEEP=17", "RADIANCE_PC_MISS=1",
+                                           "RADIANCE_PREFIX_EXACT=5", "RADIANCE_SCHED_BI_SRPT=20000", "RADIANCE_SCHED_SRB_SEAT=1",
+                                           "RADIANCE_STEP_NULL_BT=1", "RADIANCE_PP_BG_ROWS=2", "RADIANCE_PP_LANE_ROWS=2",
+                                           "RADIANCE_PREFIX_UNREST=3", "RADIANCE_TAPE_CAP=256" };
+    /* how: 0 control (neither), 1 the start env, 2 the switch POSTed (start without the env) */
+    struct Arm { const char* name; const char* cut; int lanes, bg; int how; int kv; };
+    long long held_on = 0, ahead_kv16 = 0;
+    for (const Arm a : { Arm{ "env", "2,4", 4, 2, 1, 1 }, Arm{ "env-kv16", "2,4", 4, 2, 1, 16 }, Arm{ "post-kv16", "2,4", 4, 2, 2, 16 },
+                         Arm{ "l3-env", "1,3", 3, 1, 1, 16 }, Arm{ "off-kv16", "2,4", 4, 2, 0, 16 } }) {
+        std::vector<std::string> env = kSplitEnv;
+        for (const char* v : { "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1",
+                               "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_TEST_WAIT_MS=15", "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_LONG_BG=130" })
+            env.push_back(v);
+        env.push_back("RADIANCE_PP_BG_LANE=" + std::to_string(a.bg));
+        env.push_back("RADIANCE_PP_KV_CHECK=" + std::to_string(a.kv));
+        if (a.kv > 1) env.push_back("RADIANCE_PP_KV_CHECK_DEFER=1");
+        env = cat(env, agx);
+        Serving pp;
+        pp.model = world6().llama_rad;
+        if (a.how == 1) env.push_back("RADIANCE_PP_DHA=1");   /* both nodes (the rendezvous compares fn4 values; the follower never reads it) */
+        REQUIRE(pp.start(a.cut, cat(ext, { "--pp-lanes", std::to_string(a.lanes) }), env));
+        int lv = -9, fv = -9;
+        if (a.how == 2) {   /* the AgentX arms' protocol: POST, a step that applies it, read back */
+            std::string out;
+            Call cp;
+            CHECK_EQ(cp.send(pp.port, "/admin/fn4", json{ { "pp_dha", 1 } }.dump()) ? cp.read(&out) : -1, 200);
+            (void)complete(pp.port, prompt_ids(14, 9), 2);
+            Call g;
+            if (g.send(pp.port, "/admin/fn4", "") && g.read(&out) == 200) {
+                const json j = json::parse(out, nullptr, false);
+                if (j.is_object() && j.contains("switches")) lv = j["switches"].value("pp_dha", -9);
+                if (j.is_object() && j.contains("peer") && j["peer"].contains("switches")) fv = j["peer"]["switches"].value("pp_dha", -9);
+            }
+            CHECK_EQ(lv, 1);
+            CHECK_EQ(fv, -9);   /* not a follower switch: the peer block does not name it */
+            Call bad;
+            CHECK_EQ(bad.send(pp.port, "/admin/fn4", json{ { "pp_dha", 2 } }.dump()) ? bad.read(&out) : -1, 400);
+            CHECK(out.find("pp_dha takes 0 (today) or 1") != std::string::npos);
+        }
+        const std::vector<std::vector<int32_t>> got = d95_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        CHECK_EQ(pp.lead.finish(60), 0);
+        CHECK_EQ(pp.fol.finish(30), 0);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long checks = -1, kdiff = -1, held = -1, issued = -1, bound = -1, ahead = -1;
+        if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+            if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+        std::string line;
+        const std::string key = "lever DHA (pp_lead_seg + 2097152, tp8 loop D113): ";
+        if (const size_t at = llog.rfind(key); at != std::string::npos) {
+            line = llog.substr(at, llog.find('\n', at) - at);
+            (void)std::sscanf(llog.c_str() + at + key.size(), "%lld steps' heads held behind ready decode tails (BG steps and the "
+                              "prompt-carrying steps planned behind them), %lld issued, %lld at the", &held, &issued, &bound);
+            if (const size_t q = line.rfind(" decode-only heads went ahead"); q != std::string::npos)
+                if (const size_t b = line.rfind("; ", q); b != std::string::npos) ahead = std::atoll(line.c_str() + b + 2);
+        }
+        const size_t elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
+        const bool on_line = llog.find("fn4 pp_dha = lever DHA without the LSO ring (tp8 loop D117): ON at start (RADIANCE_PP_DHA=1)") != std::string::npos,
+                   off_line = llog.find("fn4 pp_dha = lever DHA without the LSO ring (tp8 loop D117): off at start") != std::string::npos,
+                   no_ring = llog.find("without RADIANCE_PP_LEAD_SEG (no segment ring on this node)") != std::string::npos,
+                   m9 = llog.find("(RADIANCE_PP_LEAD_SEG, tp8 dev M9)") != std::string::npos;
+        fprintf(stderr, "    D117 %-9s W(%s) %d lanes BG %d (%s, KV check every %d): %d of %zu requests differ; KV-copy checks %lld, %lld differ; E %zu; "
+                        "start line ON %d / off %d, no ring %d, M9 line %d; POST read back leader %d / follower %d; DHA: held %lld, issued %lld, at the "
+                        "bound %lld, decode heads ahead %lld\n      %s\n", a.name, a.cut, a.lanes, a.bg,
+                a.how == 1 ? "RADIANCE_PP_DHA=1" : a.how == 2 ? "pp_dha POSTed" : "control", a.kv, differ, ref.size(), checks, kdiff, elines,
+                (int)on_line, (int)off_line, (int)no_ring, (int)m9, lv, fv, held, issued, bound, ahead, line.substr(0, 400).c_str());
+        if (differ || kdiff || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK(checks > 0);
+        CHECK_EQ(kdiff, 0LL);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(no_ring);
+        CHECK(!m9);
+        CHECK_EQ(on_line, a.how == 1);
+        CHECK_EQ(off_line, a.how != 1);
+        if (a.how == 0) {
+            CHECK(line.empty());   /* the control: the rule never ran, no counts line */
+        } else {
+            CHECK(!line.empty());
+            CHECK(held >= 0);
+            CHECK_EQ(issued, held);   /* every held head went out */
+            held_on += std::max(0LL, held);
+            if (a.kv > 1 && a.bg == 2) ahead_kv16 += std::max(0LL, ahead);
+        }
+    }
+    fprintf(stderr, "    D117: heads held over the on-arms %lld; decode-only heads ahead of a held one in the kv16 arms %lld\n", held_on, ahead_kv16);
+    CHECK(held_on > 0);
+    CHECK(ahead_kv16 > 0);
+}
