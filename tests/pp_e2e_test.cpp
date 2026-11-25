@@ -4065,6 +4065,108 @@ TEST(bg_lane_newcomers_serve_one_process_tokens) {
     }
 }
 
+/* tp8 loop D125 (lever MLN: RAD_PP_MAX_LANES 4 -> 8, RADIANCE_PP_BG_LANE 1 .. 7): five to eight lanes -- a third decode lane or BG
+ * lane in flight, the pipeline's fill while every lane's part sits on the other node -- change only which rows share a step and
+ * when: every request's tokens are one process's (BG newcomers beside decoders at 5 lanes BG 2 W(0,2) and W(1,3) (the wrap-around
+ * cut), 6 lanes BG 3 and BG 2, 8 lanes BG 4; the lanes' greedy set at 5 and 8 lanes without BG lanes), and the KL recordings at 5
+ * lanes W(1,3) and 6 lanes W(2,4) are one process's. The leader names its lane count; the follower its BG lanes. */
+TEST(d125_five_to_eight_lanes_serve_and_record_what_one_process_does) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "1040", "--max-model-len", "2048" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", ext));
+        ref = split_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    REQUIRE(!ref.empty());
+    struct Arm { int lanes; const char* cut; int k; };
+    for (const Arm a : { Arm{ 5, "0,2", 2 }, Arm{ 5, "1,3", 2 }, Arm{ 6, "1,3", 3 }, Arm{ 6, "0,2", 2 }, Arm{ 8, "1,3", 4 } }) {
+        std::vector<std::string> env = kSplitEnv;
+        env.push_back("RADIANCE_PP_BG_LANE=" + std::to_string(a.k));
+        for (const char* v : { "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                               "RADIANCE_PP_SEG_TEST_WAIT_MS=15", "RADIANCE_PP_READY_FIRST=1" })
+            env.push_back(v);
+        Serving pp;
+        REQUIRE(pp.start(a.cut, cat(ext, { "--pp-lanes", std::to_string(a.lanes) }), env));
+        const std::vector<std::vector<int32_t>> got = split_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        const int lrc = pp.lead.finish(60), frc = pp.fol.finish(30);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!ref[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long bg = -1;
+        if (const size_t at = llog.rfind("(RADIANCE_PP_BG_LANE, tp8 dev M8): "); at != std::string::npos)
+            bg = std::atoll(llog.c_str() + at + std::strlen("(RADIANCE_PP_BG_LANE, tp8 dev M8): "));
+        const std::string bgname = "and every pass of the BG lane(s) " + std::to_string(a.lanes - a.k) + "-" + std::to_string(a.lanes - 1);
+        fprintf(stderr, "    D125 %d lanes, BG lanes %d, W(%s): %d of %zu requests differ; %lld newcomers to BG lanes; leader names %d "
+                        "lanes: %s; follower names BG lanes %d-%d: %s; exits %d / %d\n", a.lanes, a.k, a.cut, differ, ref.size(), bg,
+                a.lanes, llog.find(std::to_string(a.lanes) + " lanes, each a scheduler") != std::string::npos ? "yes" : "NO",
+                a.lanes - a.k, a.lanes - 1, flog.find(bgname) != std::string::npos ? "yes" : "NO", lrc, frc);
+        if (differ || lrc || frc) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(lrc, 0);
+        CHECK_EQ(frc, 0);
+        CHECK_EQ(differ, 0);
+        CHECK(llog.find(std::to_string(a.lanes) + " lanes, each a scheduler") != std::string::npos);
+        CHECK(llog.find("are background prefill lanes (RADIANCE_PP_BG_LANE=") != std::string::npos);
+        CHECK(flog.find(bgname) != std::string::npos);
+        CHECK(bg > 0);
+    }
+    /* the lanes' greedy set (no BG lanes) at 5 and 8 lanes, alone in turn and beside each other */
+    std::vector<std::vector<int32_t>> gref;
+    {
+        Serving one;
+        REQUIRE(one.start("", { "--max-num-seqs", "8" }));
+        gref = lane_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    for (const Arm a : { Arm{ 5, "1,3", 0 }, Arm{ 8, "0,2", 0 } }) {
+        Serving pp;
+        REQUIRE(pp.start(a.cut, { "--max-num-seqs", "8", "--pp-lanes", std::to_string(a.lanes) }, kSplitEnv));
+        const std::vector<std::vector<int32_t>> got = lane_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        const int lrc = pp.lead.finish(60), frc = pp.fol.finish(30);
+        const std::string llog = pp.lead.output();
+        REQUIRE_EQ(gref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < gref.size(); ++i) if (gref[i] != got[i]) ++differ;
+        const long long both = log_count(llog, "lane steps, ");
+        fprintf(stderr, "    D125 %d lanes W(%s), no BG lanes: %d of %zu prompts differ; lane steps with another lane in flight %lld; exits "
+                        "%d / %d\n", a.lanes, a.cut, differ, gref.size(), both, lrc, frc);
+        if (differ) fprintf(stderr, "    leader:\n%s\n", tail(llog, 30).c_str());
+        CHECK_EQ(lrc, 0);
+        CHECK_EQ(frc, 0);
+        CHECK_EQ(differ, 0);
+        CHECK(llog.find(std::to_string(a.lanes) + " lanes, each a scheduler") != std::string::npos);
+        CHECK(both > 0);
+    }
+    /* the KL recordings at 5 lanes W(1,3) and 6 lanes W(2,4) */
+    tiny::TempDir d("pp_d125_rec");
+    const std::string rec = record_single(d / "single", { "--max-num-seqs", "8" });
+    REQUIRE(!rec.empty());
+    for (const Arm a : { Arm{ 5, "1,3", 0 }, Arm{ 6, "2,4", 0 } }) {
+        const std::string out = d / ("pp-" + std::to_string(a.lanes) + "-" + a.cut);
+        const std::vector<std::string> shp = { "--max-num-seqs", "8", "--pp-lanes", std::to_string(a.lanes) };
+        const PipeRun pr = record_pipeline(out, a.cut, kSplitEnv, shp, shp, kSplitEnv);
+        std::string why;
+        const bool same = pr.leader == 0 && pr.follower == 0 && same_recording(rec, out, &why);
+        fprintf(stderr, "    D125 %d lanes W(%s): KL recording %s (exits %d / %d)\n", a.lanes, a.cut, same ? "identical" : why.c_str(),
+                pr.leader, pr.follower);
+        if (!same) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(pr.llog).c_str(), tail(pr.flog).c_str());
+        CHECK_EQ(pr.leader, 0);
+        CHECK_EQ(pr.follower, 0);
+        CHECK(same);
+        CHECK(pr.llog.find(std::to_string(a.lanes) + " lanes, each a scheduler") != std::string::npos);
+    }
+}
+
 /* tp8 loop D62 (fn4 pp_bg_split = core switch 112, the leader's lanes): RADIANCE_PP_BG_SPLIT in process, + 2 = cut a BG newcomer
  * only where both BG lanes are idle. Two BG lanes (RADIANCE_PP_BG_LANE=2) at 3 lanes W(0,2) and 4 lanes W(1,3) (the wrap-around
  * cut), one start each: split_set under pp_bg_split 2, then 1, then 0 (POST /admin/fn4) -- every request's tokens are one

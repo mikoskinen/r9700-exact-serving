@@ -63,8 +63,11 @@ enum { RAD_PP_X1 = 0, RAD_PP_X2 = 1, RAD_PP_N_RINGS = 2 };
  * sequence is bound to one for life and each lane has at most one step in flight, so the two nodes
  * work at once on different lanes. Every lane has its own pair of rings (X1, X2), so each ring keeps
  * the one-payload-in-flight invariant of a single lane. The core addresses a lane's ring as
- * ring index lane * RAD_PP_N_RINGS + crossing. */
-#define RAD_PP_MAX_LANES  4
+ * ring index lane * RAD_PP_N_RINGS + crossing.
+ * tp8 loop D125 (lever MLN, 25.11.2026): 8 (was 4) -- --pp-lanes 5 .. 8 put more independent lane steps in flight (a third
+ * decode lane or BG lane: the pipeline's fill while every lane's part sits on the other node); nothing a plugin sees is sized
+ * by it (RadPpInfo carries the issuing lane's rings only), so a start at <= 4 lanes runs the same program as before. */
+#define RAD_PP_MAX_LANES  8
 #define RAD_PP_MAX_RING_IX (RAD_PP_MAX_LANES * RAD_PP_N_RINGS)
 
 /* tp8 S5: which part of the leader's pass a step issues. A lane's step flows leader -> follower ->

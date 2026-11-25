@@ -132,7 +132,7 @@ int LaneSet::bg_env() {
     if (!v || !*v) return 0;
     char* end = nullptr;
     const long k = std::strtol(v, &end, 10);
-    return end && !*end && k > 0 && k <= 3 ? (int)k : 0;
+    return end && !*end && k > 0 && k <= 7 ? (int)k : 0;   /* tp8 loop D125: 1 .. 7 (RAD_PP_MAX_LANES 8 - 1; was 1 .. 3); < --pp-lanes */
 }
 
 int64_t LaneSet::bg_rows_env() {   /* tp8 loop D47 */

@@ -629,7 +629,7 @@ int config_parse(int argc, char** argv, Config* c) {
             c->pp_cut_h = h;
             c->pp_cut_t = t;
         }
-        else if (S("--pp-lanes"))              { if (!num(1, 4 /* RAD_PP_MAX_LANES */, &c->pp_lanes)) return RAD_E_INVAL; }
+        else if (S("--pp-lanes"))              { if (!num(1, 8 /* RAD_PP_MAX_LANES (abi/rad_pp.h; tp8 loop D125: was 4) */, &c->pp_lanes)) return RAD_E_INVAL; }
         else if (S("--node-link")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             if      (!std::strcmp(v, "tcp"))   c->node_link = 0;
