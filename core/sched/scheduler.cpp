@@ -1024,6 +1024,8 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.reap_pending = false;
     s.ckpt_src = -1;
     s.rbh_pin = -1;   /* tp8 loop P77 */
+    s.long_exp_tag = 0;   /* tp8 loop P107: a recycled slot keeps its struct -- no expiry mark, no open hold episode */
+    s.long_ep_us = 0;
     s.hit_attn = 0;
     s.hit_owed = false;
     /* Slots are reused: a request that inherited `restore_waited` would never wait for a deferred
