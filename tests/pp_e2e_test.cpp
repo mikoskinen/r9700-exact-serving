@@ -13340,7 +13340,8 @@ TEST(d88_agr_at_the_pools_ceiling_keeps_the_cache_and_one_process_tokens) {
         for (size_t i = 0; i < ref.tok.size(); ++i) { CHECK_EQ(ref.status[i], 200); CHECK(!ref.tok[i].empty()); }
         /* tp8 loop D92 (COORD 05:06, the pair's F87): + "4" = lever GEV alone (the room gate asks the cache for its shortfall in one
          * call: L reaches the gate, which evicts as unset does but in one ask a round) and "7" = AGR 3 + GEV (BEST's AgentX form) */
-        for (const char* gate : { "", "1", "3", "4", "7" }) {
+        /* tp8 loop D119: + "29" (the release form's gate: AGR 13 + GUC) and "61" (+ bit 32: GUC at the grow and NOA sites) */
+        for (const char* gate : { "", "1", "3", "4", "7", "29", "61" }) {
             std::vector<std::string> fenv = cat(env, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(hi) });
             if (*gate) fenv.push_back(std::string("RADIANCE_SCHED_ADMIT_GATE=") + gate);
             if (*gate) fenv.push_back("RADIANCE_LOG_STEP_HOST=0");   /* the counts' lines (one process: step-host's) */
