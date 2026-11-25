@@ -5641,22 +5641,58 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
  * stages, and get no drafter. The official checkpoint's own stages (mtp.*, fp8 / MXFP4) reach a GGUF
  * trunk as one more split shard in these names, re-spelled value for value (BF16 linears, Q8_0 experts)
  * by a graft outside the tree, so they arrive here as any GGUF weight does. */
+/* Lever DB7 (DRAFTER track round 223; flare-ultra report items 5 / 6, tp8 loop QUEUE DRF6): RADIANCE_DS41_DSPARK_BLOCK=B
+ * (2 .. 8) runs the query pass at B rows a sequence -- [anchor, noise x (B - 1)], B proposals -- in place of the block the
+ * checkpoint was trained at (dspark.block_size, 5). Every block-shaped op takes d.block (the attention's window + block
+ * keys and its positions' iota, the walks' and the confidence head's steps, the proposal pitch), so only the length
+ * moves; probe() states B as the drafter's depth, so --num-speculative-tokens auto (or B) asks for it. Past the trained
+ * length the extra positions are the drafter's guess, and its block attention is non-causal (every row reads every
+ * row's key), so the first five proposals move too: PROPOSALS ONLY (rule A), the trunk verifies and emits its own text.
+ * 8 = the coupling's rounds (RAD_MTP_COUPLE_MAX_ROUNDS). Unset, 0 or the checkpoint's own length: today's block.
+ * Returns the block to run, -1 for a value it refuses. */
+static int64_t dsp_block_env(int64_t blk) {
+    const char* e = std::getenv("RADIANCE_DS41_DSPARK_BLOCK");
+    if (!e || !*e || blk <= 0) return blk;
+    char* end = nullptr;
+    const long v = std::strtol(e, &end, 10);
+    if (end == e || *end) return -1;
+    if (v == 0) return blk;
+    return (v >= 2 && v <= RAD_MTP_COUPLE_MAX_ROUNDS) ? (int64_t)v : -1;
+}
 static int dsp_config(RadBuilder* b, Model& m, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     auto& d = m.dsp;
     const auto& c = m.c;
     const auto& g = m.g;
-    const int64_t ns = gi(meta, "nextn_predict_layers", 0), blk = gi(meta, "dspark.block_size", 0);
-    if (blk <= 0) return RAD_OK;
+    const int64_t ns = gi(meta, "nextn_predict_layers", 0), blk0 = gi(meta, "dspark.block_size", 0);
+    if (blk0 <= 0) return RAD_OK;
     if (ns <= 0) {
         rad_note(b, "the checkpoint names a DSpark drafter (dspark.block_size %lld) but carries none of its "
-                    "stages (no nextn_predict_layers): no drafter", (long long)blk);
+                    "stages (no nextn_predict_layers): no drafter", (long long)blk0);
         return RAD_OK;
     }
     if (!rad_ctx_draft_head(ctx)) return RAD_OK;   /* no speculation, or prompt lookup alone */
+    const int64_t blk = dsp_block_env(blk0);
+    if (blk < 0) {
+        fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_BLOCK=%s: the DSpark query pass's block takes 2 .. %d "
+                        "rows (lever DB7; 0 or unset: the checkpoint's own %lld)\n",
+                std::getenv("RADIANCE_DS41_DSPARK_BLOCK"), RAD_MTP_COUPLE_MAX_ROUNDS, (long long)blk0);
+        return RAD_E_INVAL;
+    }
+    if (blk != blk0) {
+        rad_note(b, "DSpark lever DB7 (RADIANCE_DS41_DSPARK_BLOCK=%lld): the query pass runs a block of %lld rows = %lld "
+                    "proposals (the checkpoint's own %lld; positions past it are untrained; proposals only)",
+                 (long long)blk, (long long)blk, (long long)blk, (long long)blk0);
+        if (ctx->rank == 0 && !ctx->shape_probe)
+            fprintf(stderr, "radiance: deepseek41: lever DB7 (RADIANCE_DS41_DSPARK_BLOCK=%lld): the DSpark query pass at %lld rows "
+                            "a sequence = %lld proposals (trained at %lld; proposals only, the trunk verifies)\n",
+                    (long long)blk, (long long)blk, (long long)blk, (long long)blk0);
+    }
     if (ctx->max_spec != blk) {
         fprintf(stderr, "radiance: deepseek41: the DSpark drafter proposes a whole block of %lld tokens "
-                        "(dspark.block_size, the length it was trained at) and this serve asks for %d; run "
-                        "--num-speculative-tokens %lld (or auto)\n", (long long)blk, ctx->max_spec, (long long)blk);
+                        "(%s) and this serve asks for %d; run "
+                        "--num-speculative-tokens %lld (or auto)\n", (long long)blk,
+                blk != blk0 ? "lever DB7's RADIANCE_DS41_DSPARK_BLOCK" : "dspark.block_size, the length it was trained at",
+                ctx->max_spec, (long long)blk);
         return RAD_E_UNSUPPORTED;
     }
     d.n_expert = gi(meta, "dspark.expert_count", c.n_expert);
@@ -14685,7 +14721,9 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     if (levels_ok()) out->shape_probe_ok = 1;   /* declare() writes scratch under shape_probe */
     /* A DSpark drafter proposes the block it was trained at, every row predicting (block = depth). */
-    const int64_t ns = gi(meta, "nextn_predict_layers", 0), blk = gi(meta, "dspark.block_size", 0);
+    /* lever DB7: RADIANCE_DS41_DSPARK_BLOCK's length when set (a refused value states the checkpoint's; dsp_config refuses it) */
+    const int64_t ns = gi(meta, "nextn_predict_layers", 0), blk0 = gi(meta, "dspark.block_size", 0);
+    const int64_t blk = dsp_block_env(blk0) > 0 ? dsp_block_env(blk0) : blk0;
     if (ns > 0 && blk > 0) {
         out->draft_depth = (int)blk;
         out->draft_depth_fixed = 1;
