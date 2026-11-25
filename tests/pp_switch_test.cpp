@@ -290,7 +290,10 @@ TEST(qwen_switch_ranges_take_b3r_and_the_round_3_bi_forms) {
     struct R { const char* name; int hi; };
     for (const R& r : { R{ "hc_readv", 262143 }, R{ "att_bi", 7 }, R{ "bi_seg", 3 }, R{ "sp_route", 65535 }, R{ "resume_cold", 3 },
                       R{ "ar_laneblocks_s", 24 }, R{ "ar_lanethreads_s", 1024 }, R{ "rg_tail", 4095 },
-                      R{ "f8_pp", 1 }, R{ "hc_x_lb", 3 }, R{ "hc_b3x_e", 1 }, R{ "hc_b3x_p", 4096 }, R{ "hc_b3x_d", 1 }, R{ "gdn_epd", 12 }, R{ "hc_rf", 4096 }, R{ "mtp_dec", 31 } }) {
+                      R{ "f8_pp", 1 }, R{ "hc_x_lb", 3 }, R{ "hc_b3x_e", 1 }, R{ "hc_b3x_p", 4096 }, R{ "hc_b3x_d", 1 }, R{ "gdn_epd", 12 }, R{ "hc_rf", 4096 }, R{ "mtp_dec", 31 },
+                      /* Qwen loop round 71 (FINDINGS TEST note 03:05): libr4d's kv_resolve forms (KVM 2 / KVW 3 / KVE 4, CRF 2) were refused by
+                       * POST at 0..1; lever QRD's bit 4; PFH / MXA's 15 */
+                      R{ "kvs_flat", 4 }, R{ "kvs_fix", 2 }, R{ "qsa_split", 7 }, R{ "pf_hide", 15 } }) {
         const int i = fn4::switch_index(r.name);
         REQUIRE(i >= 0);
         fn4::requests(n0.data(), v0.data());

@@ -105,6 +105,9 @@ int qwen_hi(int i) {
          : i == kSchedBiRide ? 65536    /* lever TLR (Qwen loop round 60): the most rows a prompt's last piece rides BI5's decode turn with */
          : i == kAqlWaitk ? 2           /* lever WAITK in process (Qwen loop round 64): 0 off, 1 event waits, 2 + ride waits */
          : i == kPfHide ? 15            /* lever PFH (Qwen loop rounds 69 / 70): bit 1 WLR, bit 2 RSE, bit 4 RFP, bit 8 MXA */
+         : i == kKvsFlat ? 4            /* levers KVF 1 / KVM 2 / KVW 3 / KVE 4 (Qwen loop rounds 52 / 66 / 68; libr4d r4d_kv_flat_set takes 0..4):
+                                         * 0..1 here until round 71 (FINDINGS TEST note 03:05: POST 2..4 refused, only the start env reached them) */
+         : i == kKvsFix ? 2             /* levers KVX 1 / CRF 2 (Qwen loop rounds 54 / 67; libr4d r4d_kv_fix_set takes 0..2): 0..1 until round 71 */
          : i == kRoleSplit ? 7          /* IDEAS lever IRS: a MIXED pass's row-mixing ops per role, bits 1 MoE, 2 a|b, 4 PLE */
          : i == kSchedBiKpiece ? 16     /* IDEAS lever KPC: up to k lone pieces in a row before BI5's decode turn */
          : i == kDraftVba ? 65536       /* IDEAS lever VBA: verify rows a step allocated by joint draft survival */
