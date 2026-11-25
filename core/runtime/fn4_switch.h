@@ -827,6 +827,15 @@
  *                   keeps its entry and says why in one line. Never POSTed: no call, no line (the program of before). Moves no byte by
  *                   itself (rule A: the same hits, D110's mem_test d110_pce). Why (QUEUE D116): the env form needs an AgentX start of its
  *                   own (START 2p, ~60-90 card min) with only a cross-start control; in process it is an arm of any AgentX start.
+ *   pp_dha          the two-node LEADER's lanes loop (tp8 loop D117, lever DHA without the LSO ring; 129 here, after pc_entry): 1 =
+ *                   lever DHA's hold rule (tp8 loop D113: a BG step of >= RADIANCE_PP_SEG_ROWS rows planned while decode lanes' tails
+ *                   are ready -- X2 landed, no BG segments, nothing lent -- holds its head until each of those tails was taken, at most
+ *                   RADIANCE_PP_DHA_BOUND_MS (200 ms); the prompt-carrying steps planned behind it wait behind it in plan order) WITH OR
+ *                   WITHOUT RADIANCE_PP_LEAD_SEG -- pp_lead_seg + 2097152 is the same rule but needs that env (the segment ring, 276.7
+ *                   MiB a leader card at the AgentX form), which the AgentX release form does not carry. 0 = today; unset = the start's
+ *                   RADIANCE_PP_DHA (1 = on, else 0) -- set on BOTH nodes: the rendezvous compares every switch's value (the follower
+ *                   never reads it), so the leader alone with the env refuses the start. Either switch turns the rule on (OR). Order of
+ *                   issue only (rule A, as D113).
  *   pp_wait_steal  scheduler, the two-node LEADER (tp8 loop P65, lever WST; 121 here, after pp_long_bg): D = 1 .. 8 -- a decode
  *                   lane's plan first takes FRESH waiting requests (never planned, nothing looked up or held) from the other decode
  *                   lanes' queues while it has a free card for each and the two lanes' live counts (running + waiting) stay within D
@@ -1158,7 +1167,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kRouteCopyOv, kDs41Wmk, kDs41Moe1, kSchedTailGrid, kDraftDcap, kDraftDcapN, kExl3Dng, kDs41F32Dec,
               kExl3Xr, kSchedTailInner, kStageLone, kDraftCostAge, kDraftShortBlk, kDs41Prefetch, kDs41AttnDec, kDs41Sphc,
               kDs41SphcAttn, kDs41SphcSeg, kPpBgRoom, kPpBgJoinMs, kDs41Twin, kDs41Tsk, kDraftHeadCut,
-              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kPpWaitSteal, kPpBgRestore, kPpSnapHead, kPcKeep, kSchedBiSrpt, kTapeCap, kPcUnrest, kPcEntry, kSwitches };
+              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kPpWaitSteal, kPpBgRestore, kPpSnapHead, kPcKeep, kSchedBiSrpt, kTapeCap, kPcUnrest, kPcEntry, kPpDha, kSwitches };
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
  * runs (note_sched). */
 bool sched_switch(int i);
@@ -1387,6 +1396,8 @@ int  pc_unrest();
  * prefix cache at a /reset_prefix_cache only then: never POSTed = the start's entry, no call). */
 int  pc_entry();
 bool pc_entry_set();
+/* tp8 loop D117 (pp_dha, lever DHA without the LSO ring): the switch once set, else RADIANCE_PP_DHA at start (1 on, else 0). */
+int  pp_dha();
 /* Lever TI: the plugin's source of a CONV group's window at a row inside a step (rad_ckpt_conv_src): for rank `rank`, the
  * device address of the step's mapped token ids (one i32 a row, in the batch's row order) and the window's ids `ctx`
  * (conv_width - 1). 1 when a plugin serves it, else 0. */

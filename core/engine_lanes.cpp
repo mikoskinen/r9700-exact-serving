@@ -1704,6 +1704,11 @@ int Engine::step_loop_lanes() {
                  "lanes' tails are ready (X2 landed) holds its head until each of those tails was taken (at most %.0f ms), so those lanes' next "
                  "heads go to rank 0's stream before it; the prompt-carrying steps planned behind it wait behind it, in plan order",
                  (lsp_start & 2097152) ? ": ON at start" : ": off at start", (long long)rf_rows, (double)dha_bound_ns / 1e6);
+    if (pp_link_ && lanes_.bg_lane() >= 0)   /* tp8 loop D117: the same rule without the LSO ring */
+        RAD_INFO("two-node pipeline: fn4 pp_dha = lever DHA without the LSO ring (tp8 loop D117)%s -- the rule of pp_lead_seg + 2097152 "
+                 "(BG steps of >= %lld rows, at most %.0f ms), %s; 0 = today",
+                 fn4::pp_dha() == 1 ? ": ON at start (RADIANCE_PP_DHA=1)" : ": off at start", (long long)rf_rows, (double)dha_bound_ns / 1e6,
+                 lseg ? "beside RADIANCE_PP_LEAD_SEG (either switch turns it on)" : "without RADIANCE_PP_LEAD_SEG (no segment ring on this node)");
     /* tp8 loop D95: the requests of the prompt entries (StepEntry::seq) of each lane's step in flight, set at its head in the planning
      * loop, cleared when its tail is taken -- what LSO's two rules compare (empty for a decode-only step) */
     std::vector<std::vector<uint64_t>> lso_seqs((size_t)n_lanes_);
@@ -1891,6 +1896,15 @@ int Engine::step_loop_lanes() {
                  (double)c.hold_us / 1000.0, (double)c.hold_max_us / 1000.0, (long long)c.bg,
                  (long long)c.bg_skip[LaneSet::kBgRoom]);
     };
+    /* tp8 loop D113: lever DHA's counts (cumulative; a cell = two lines' difference) -- the same text whichever switch turned the rule on
+     * (pp_lead_seg + 2097152 under RADIANCE_PP_LEAD_SEG, or fn4 pp_dha, tp8 loop D117), so kit/d111read.py reads either */
+    auto dha_line = [&](const char* when) {
+        if (dha_seen || dha_held > 0)
+            RAD_INFO("two-node pipeline: lever DHA (pp_lead_seg + 2097152, tp8 loop D113)%s: %lld steps' heads held behind ready decode tails "
+                     "(BG steps and the prompt-carrying steps planned behind them), %lld issued, %lld at the %.0f-ms bound; held %.1f ms in "
+                     "all, the longest %.1f ms; %lld decode-only heads went ahead of a held one", when, (long long)dha_held,
+                     (long long)dha_issued, (long long)dha_bound_n, (double)dha_bound_ns / 1e6, dha_ms, dha_ms_max, (long long)dha_ahead);
+    };
     auto lseg_line = [&](const char* when) {
         RAD_INFO("two-node pipeline: %lld BG steps ran their leader parts in %lld segments, %lld other lanes' tails while one "
                  "was in flight (%lld of them between two of its segments), %lld polls with nothing to issue "
@@ -1920,11 +1934,7 @@ int Engine::step_loop_lanes() {
                      "step's remaining head segments of one of their requests (%lld segments), %lld tail starts waited for an older "
                      "step of one of their requests; %lld BG steps of whole fresh prompts ran whole by + 1048576 (pieces only)", when,
                      (long long)lso_n, (long long)lso_nh, (long long)lso_fl, (long long)lso_fsegs, (long long)lso_tw, (long long)lso_fresh);
-        if (dha_seen || dha_held > 0)   /* tp8 loop D113: lever DHA's counts (cumulative; a cell = two lines' difference) */
-            RAD_INFO("two-node pipeline: lever DHA (pp_lead_seg + 2097152, tp8 loop D113)%s: %lld steps' heads held behind ready decode tails "
-                     "(BG steps and the prompt-carrying steps planned behind them), %lld issued, %lld at the %.0f-ms bound; held %.1f ms in "
-                     "all, the longest %.1f ms; %lld decode-only heads went ahead of a held one", when, (long long)dha_held,
-                     (long long)dha_issued, (long long)dha_bound_n, (double)dha_bound_ns / 1e6, dha_ms, dha_ms_max, (long long)dha_ahead);
+        dha_line(when);   /* tp8 loop D113 (+ D117: the same line when fn4 pp_dha turned the rule on without RADIANCE_PP_LEAD_SEG) */
     };
     /* the boundary ring is held while a pass's head or tail segments are in flight */
     auto lseg_ring_busy = [&](int ring) {
@@ -2469,7 +2479,8 @@ int Engine::step_loop_lanes() {
         auto parked = [&](int m) { return mg.on && m != 0 && m < lanes_.decode_n(); };
         /* bit 32: a parked lane plans only its inbox (a whole newcomer lent to it) and only while it holds nothing of its own */
         auto relay_ready = [&](int m) { return relay && parked(m) && lanes_.inbox_n(m) > 0 && lanes_.live(m) == 0; };
-        const bool dha_on = lseg && (lsp_now() & 2097152) != 0;   /* tp8 loop D113 (lever DHA) */
+        /* tp8 loop D113 (lever DHA): pp_lead_seg + 2097152 under RADIANCE_PP_LEAD_SEG, or (D117) fn4 pp_dha 1 with or without it */
+        const bool dha_on = (lseg && (lsp_now() & 2097152) != 0) || fn4::pp_dha() == 1;
         if (dha_on) dha_seen = true;
         /* tp8 loop D113 (lever DHA): a planned step's head goes out here -- at once (every step as before), or later for a BG step DHA
          * holds (pp_lead_seg + 2097152) together with every prompt-carrying step planned behind it, in their plan order. The body is the
@@ -3112,6 +3123,12 @@ int Engine::step_loop_lanes() {
                 lseg_line(" so far");
                 lseg_line_ns = now;
             }
+        } else if (dha_seen) {   /* tp8 loop D117: DHA by fn4 pp_dha without RADIANCE_PP_LEAD_SEG -- its counts at the same period */
+            const uint64_t now = rad_mono_ns();
+            if (now - lseg_line_ns >= bgr_every) {
+                dha_line(" so far");
+                lseg_line_ns = now;
+            }
         }
         if (lanes_.bg_hold_ms() > 0) {
             const uint64_t now = rad_mono_ns();
@@ -3152,6 +3169,7 @@ int Engine::step_loop_lanes() {
         RAD_INFO("two-node pipeline: %lld lane steps' tails went before an older long pass whose X2 had not landed, %lld "
                  "waits for a first X2 (RADIANCE_PP_READY_FIRST=1)", (long long)rf_taken, (long long)rf_waits);
     if (lseg) lseg_line("");
+    else dha_line("");   /* tp8 loop D117: DHA by fn4 pp_dha alone (prints only if it ever ran) */
     if (bgr_on) bgr_line(" over the run");   /* tp8 loop D32 */
     if (bgr_on && pp_tband_copy_) RAD_INFO("%s", tband_text(" over the run").c_str());   /* tp8 loop D50 */
     if (pp_t5_band_ + pp_t5_keep_ + pp_t5_fb_ > 0) RAD_INFO("%s", t5_text(" over the run").c_str());   /* tp8 loop D51 */
