@@ -614,8 +614,12 @@ static rad_buf fake_buf_of(const void* p, size_t n_bufs) {
 }
 /* Pinned host memory a plugin fills itself (qwen4exp_fp8's piece bounds, the calibration tap's
  * staging), as host memory; nothing else is handed out. */
+/* QUEUE Q167 (Qwen loop round 86): set, a RAD_MEM_DEVICE request is refused (a card with no free 2-MiB unit left after
+ * bring-up: M7 arm B's served 8,192-row form); pinned host memory is still handed out */
+static bool g_fake_refuse_device = false;
 extern "C" void* rad_dev_alloc(int64_t bytes, int kind) {
     /* qfn-on-ds lever TIP: qwen4exp_fp8's device copy of a snapshot row's bounds (16 bytes), as host memory too */
+    if (kind == RAD_MEM_DEVICE && g_fake_refuse_device) return nullptr;
     return (kind == RAD_MEM_HOST_PINNED || kind == RAD_MEM_DEVICE) && bytes > 0 ? std::calloc(1, (size_t)bytes) : nullptr;
 }
 extern "C" void  rad_dev_free(void* p, int kind) { if (kind == RAD_MEM_HOST_PINNED || kind == RAD_MEM_DEVICE) std::free(p); }

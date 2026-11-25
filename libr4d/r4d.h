@@ -793,7 +793,8 @@ int r4d_ar_lane_threads_set(int threads);
 /* fn4 RSF: the four-rank exact two-shot's first hop and SP's raw reduce-scatter pushes interleaved over the peers (0 / 1) */
 int r4d_ar_xpush_set(int on);
 /* fn4 PFF (qwen/prefill): the four-rank prefill collectives' cache maintenance form 0..7 (r4d_ar_entry.hip ar_fence);
- * 8 = lever FAS (qfn-on-ds round 15): the drain-1 fence at every four-rank size */
+ * 8 = lever FAS (qfn-on-ds round 15): the drain-1 fence at every four-rank size; + 16 x 1..4 = lever L2P (Qwen loop round 86):
+ * the SP rows' raw push words' store form (r4d_ar_wide.h r4d_ar_push16); -1 for a value outside that set */
 int r4d_ar_fence_set(int v);
 int r4d_kv_vic_set(int on);   /* fn4 kvs_vic: kv_resolve victims by compaction (1) or serially (0) */
 int r4d_kv_flat_set(int on);   /* fn4 kvs_flat: kv_resolve steps 2 / 7 over the flat entry space (1) or by rows (0) */

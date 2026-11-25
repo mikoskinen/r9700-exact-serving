@@ -550,6 +550,18 @@ static void cross_check(const Plugin& pl) {
             const int off = fence_set(0);
             ok("r4d_cfg_ar under ar_fence 8 (lever FAS): every four-rank message takes drain 1, other widths keep drain 3",
                on == 1 && all4 && others && off == 1 && drain(5376, 4, true) == 3 && fence_set(9) == -1);
+            /* lever L2P (Qwen loop round 86, Q170): ar_fence = form + 16 x push (push 1..4) -- the push field leaves the
+             * form's rule as it was (24 = FAS + push 1 still fences every four-rank size; 17 = form 1 keeps the rule), and a
+             * form nibble above 8 or a push above 4 is refused */
+            const int a24 = fence_set(24);
+            const bool fas24 = drain(5376, 4, true) == 1 && drain(1 << 22, 4, true) == 1;
+            const int a17 = fence_set(17);
+            const bool rule17 = drain(5376, 4, true) == 3 && drain(1 << 22, 4, true) == 1;
+            const bool range = fence_set(33) == 1 && fence_set(49) == 1 && fence_set(65) == 1 && fence_set(72) == 1 &&
+                               fence_set(25) == -1 && fence_set(81) == -1 && fence_set(-1) == -1 && fence_set(1 << 20) == -1;
+            const int off2 = fence_set(0);
+            ok("ar_fence push field (lever L2P): 17 / 24 / 33 / 49 / 65 / 72 taken, 25 / 81 / -1 refused, the form's rule unchanged",
+               a24 == 1 && fas24 && a17 == 1 && rule17 && range && off2 == 1 && drain(5376, 4, true) == 3);
         }
     }
     /* The OCP-MXFP4 rows by row count: the bands overlap, and the priority picks. */
@@ -36987,7 +36999,14 @@ static void ar8_perf_worker(Ar8Perf* t) {
     hipStream_t sb = nullptr;
     hipEvent_t gb0 = nullptr, gb1 = nullptr;
     void *ga = nullptr, *gw = nullptr, *gc = nullptr;
-    const int64_t GM = 2048, GN = 2560, GK = 2560;
+    int64_t GM = 2048, GN = 2560, GK = 2560;
+    /* lever L2P (Qwen loop round 86): R4D_SELFTEST_AR4_BESIDE_MNK=M,N,K sizes the GEMM beside (the co-run price is largest on
+     * small L2-sized launches: the router-size GEMM ran x5.3 beside an AG push in the engine, QFN-TP4-CORUN) */
+    if (const char* mnk = std::getenv("R4D_SELFTEST_AR4_BESIDE_MNK")) {
+        long long m = 0, nn = 0, k = 0;
+        if (std::sscanf(mnk, "%lld,%lld,%lld", &m, &nn, &k) == 3 && m > 0 && nn > 0 && k > 0 && m * k <= (1LL << 28) &&
+            nn * k <= (1LL << 28) && m * nn <= (1LL << 28)) { GM = m; GN = nn; GK = k; }
+    }
     std::vector<RadTensor> gts;
     std::vector<RadParam> gps = { PI("M", GM), PI("N", GN), PI("K", GK), PS("dtype", "bf16") };
     RadArgs ga_args;
@@ -37412,6 +37431,23 @@ static void ar4_perf(const Plugin& pl, const char* spec, int iters) {
         want.push_back({ "sp_ag_rows_4rank", 1, fmt("SP AG raw (lane) fence %d", f), 2, { PI("overlap", 1), PI("fence", f) } });
         want.push_back({ "ar_twoshot_4rank_exact_lane", -1, fmt("AR coded exact (lane) xpush fence %d", f), 1,
                          { PI("overlap", 1), PI("xpush", 1), PI("fence", f) } });
+    }
+    /* lever L2P (Qwen loop round 86, QUEUE Q170): R4D_SELFTEST_AR4_PUSH=list (e.g. 1,2,3,4) adds the SP rows' lane forms at
+     * fence form 1 with each push store form (launch `fence` 1 + 16 x push; r4d_ar_wide.h r4d_ar_push16): the push's own
+     * GB/s and, under R4D_SELFTEST_AR4_BESIDE (+ R4D_SELFTEST_AR4_BESIDE_MNK), the GEMM's us beside it -- read against the
+     * "fence 1" rows above (push 0, today's store). Unset: the list above unchanged. */
+    if (const char* pe = std::getenv("R4D_SELFTEST_AR4_PUSH")) {
+        for (const char* q = pe; *q;) {
+            const int pf = std::atoi(q);
+            if (pf >= 1 && pf <= 4) {
+                want.push_back({ "sp_rs_rows_4rank_ti8", 1, fmt("SP RS raw xpush (lane) fence 1 push %d", pf), 2,
+                                 { PI("overlap", 1), PI("xpush", 1), PI("fence", 1 + 16 * pf) } });
+                want.push_back({ "sp_ag_rows_4rank", 1, fmt("SP AG raw (lane) fence 1 push %d", pf), 2,
+                                 { PI("overlap", 1), PI("fence", 1 + 16 * pf) } });
+            }
+            while (*q && *q != ',') ++q;
+            if (*q == ',') ++q;
+        }
     }
     want.push_back({ "sp_rs_rows_4rank_ti8", 0, "SP RS ti8", 2, {} });
     want.push_back({ "sp_ag_rows_4rank", 0, "SP AG ti8", 2, {} });

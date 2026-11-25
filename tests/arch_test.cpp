@@ -13956,6 +13956,88 @@ TEST(flashnext_tip_stages_every_state_row_between_its_ops_two_launches) {
     unsetenv("RADIANCE_FN4_TIP");
 }
 
+/* QUEUE Q167 (Qwen loop round 86; FINDINGS DEV note 17:51: M7 arm B stopped at its first snapshot row, 'lever TIP: no pinned /
+ * device memory for the snapshot row's bounds'): under RADIANCE_FN4_TIP_DECL=1 the bounds live in the declared b_pipe_cu (16
+ * words, theirs [8, 13)), so a TIP step runs on a card that refuses every device allocation after bring-up, and it issues
+ * exactly what the lazy form issues with room (op, rows) and stages the same state rows. Negative control: TIP_DECL unset, the
+ * same refusing allocator fails the step with that line. b_pipe_cu's 16 words round to the same 256-byte unit as 4 / 6. */
+TEST(flashnext_tip_decl_bounds_need_no_device_allocation) {
+    setenv("RADIANCE_FN4_TIP", "1", 1);
+    setenv("RADIANCE_FN4_SPHC", "1", 1);
+    setenv("RADIANCE_FN4_P2X", "1", 1);
+    setenv("RADIANCE_FN4_GATHER_INV", "1", 1);
+    setenv("RADIANCE_FN4_SPSERIAL", "1", 1);
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    const int64_t T = 5120, row = (T - 1) / 2048 * 2048;
+    std::vector<std::pair<std::string, int64_t>> ref;
+    size_t ref_st = 0;
+    for (int arm : { 0, 1, 2 }) {   /* 0: lazy form, room (reference); 1: TIP_DECL, device refused; 2: lazy, device refused */
+        const int rank = 1;
+        if (arm == 1) setenv("RADIANCE_FN4_TIP_DECL", "1", 1);
+        else unsetenv("RADIANCE_FN4_TIP_DECL");
+        qwen4exp_fp8::TipRank& tr = qwen4exp_fp8::g_tipr[rank];
+        if (tr.cu_d) rad_dev_free(tr.cu_d, RAD_MEM_DEVICE);
+        if (tr.ring_h) rad_dev_free(tr.ring_h, RAD_MEM_HOST_PINNED);
+        tr = qwen4exp_fp8::TipRank{};
+        RadBuilder b;
+        b.encs = { { "draft_head", u2_head() } };
+        RadBuildCtx ctx = q4_ctx(rank, 4);
+        ctx.max_tok = 8192;
+        ctx.max_mixed_tok = 2048;
+        REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, &meta, &ctx); }), RAD_OK);
+        qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+        REQUIRE(m.pipe_on);
+        CHECK_EQ(m.tip_decl, arm == 1);
+        REQUIRE(m.b_pipe_cu != 0);
+        qwen4exp_fp8::fn4_sp_flag().store(2);
+        qwen4exp_fp8::fn4_pair_flag().store(1);
+        qwen4exp_fp8::fn4_sproute_flag().store(512);
+        tipt::st.clear();
+        g_fake_refuse_device = arm != 0;
+        CHECK_EQ(qwen4exp_fp8::tip_set(rank, row, &tipt::cb, nullptr), 1);
+        const auto pf = kit(b, {}, { (int)T }, 8192);
+        const auto v = run_passes(b, qwen4exp_fp8::step, { pf.get() }, rank, 4);
+        g_fake_refuse_device = false;
+        CHECK_EQ(qwen4exp_fp8::tip_set(rank, 0, nullptr, nullptr), 1);
+        qwen4exp_fp8::fn4_sproute_flag().store(0);
+        qwen4exp_fp8::fn4_pair_flag().store(0);
+        qwen4exp_fp8::fn4_sp_flag().store(0);
+        rad_dev_free(m.pipe_cu_h, RAD_MEM_HOST_PINNED);
+        m.pipe_cu_h = nullptr;
+        m.pipe_cu_tried = false;
+        const RadCtx& c = *v[0];
+        if (arm == 2) {                                   /* the negative control: today's lazy form on that card */
+            CHECK(!c.step_fail.empty());
+            CHECK(c.step_fail.find("no pinned / device memory") != std::string::npos);
+            CHECK(tipt::st.empty());
+            continue;
+        }
+        CHECK_PASSES(b, v);
+        CHECK(c.step_fail.empty());
+        auto opname = [&](size_t i) { const RecOp* o = b.op_of(c.issues[i].op); return o ? o->op : std::string("?"); };
+        std::vector<std::pair<std::string, int64_t>> got;
+        for (size_t i = 0; i < c.issues.size(); ++i) got.push_back({ opname(i), c.issues[i].n });
+        CHECK(!tipt::st.empty());
+        if (arm == 0) { ref = got; ref_st = tipt::st.size(); continue; }
+        CHECK(got == ref);                                /* the same issues, op for op */
+        CHECK_EQ(tipt::st.size(), ref_st);                /* the same state rows staged */
+        CHECK(tr.cu_d == nullptr);                        /* no device allocation was made */
+    }
+    {   /* the next TIP case starts from no lazy state (arm 1 left 'tried' with no device copy) */
+        qwen4exp_fp8::TipRank& tr = qwen4exp_fp8::g_tipr[1];
+        if (tr.cu_d) rad_dev_free(tr.cu_d, RAD_MEM_DEVICE);
+        if (tr.ring_h) rad_dev_free(tr.ring_h, RAD_MEM_HOST_PINNED);
+        tr = qwen4exp_fp8::TipRank{};
+    }
+    unsetenv("RADIANCE_FN4_TIP_DECL");
+    unsetenv("RADIANCE_FN4_SPSERIAL");
+    unsetenv("RADIANCE_FN4_SPHC");
+    unsetenv("RADIANCE_FN4_P2X");
+    unsetenv("RADIANCE_FN4_GATHER_INV");
+    unsetenv("RADIANCE_FN4_TIP");
+}
+
 /* qfn-on-ds lever TIF (Qwen loop round 23, sched_tail_inner 3): lever TIP's inside snapshot at a 64-aligned row INSIDE the step's
  * last piece (lever G's 256-grid tail), not only at a piece start. A two-piece step (2,048 + 512) splits piece 1's delta-net
  * state ops at the row (the piece path: conv / solve / scan over [2,048, row) then [row, T), the rows staged between them); a

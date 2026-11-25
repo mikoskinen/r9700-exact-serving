@@ -1146,12 +1146,16 @@ static int ar_xpush(const RadArgs* a, long long numel) {
  * acquire drops. A launch parameter `fence` overrides it (r4d_selftest's stress / contention arms). Only messages that
  * the drain-1 rule caught (drain 1 at >= 131072 elements) move. -1 until the environment is read. */
 static std::atomic<int> g_ar_fence{-1};
+/* lever L2P (Qwen loop round 86, QUEUE Q170): the value is FORM + 16 x PUSH -- form 0..8 as above, push 0..4 the SP rows'
+ * raw push words' store form (r4d_ar_wide.h r4d_ar_push16: 1 th:TH_STORE_NT, 2 scope:SCOPE_SYS, 3 NT + SYS, 4 BYPASS + SYS;
+ * 0 today's store). Push 0 = every value of before this lever, byte for byte. */
+static bool ar_fence_ok(int v) { return v >= 0 && (v & 15) <= 8 && (v >> 4) <= 4; }
 static int ar_fence(const RadArgs* a) {
     int v = g_ar_fence.load(std::memory_order_relaxed);
     if (v < 0) {
         const char* e = std::getenv("RADIANCE_FN4_AR_FENCE");
         int on = (e && *e) ? std::atoi(e) : 0;
-        if (on < 0 || on > 8) on = 0;
+        if (!ar_fence_ok(on)) on = 0;
         int want = -1;
         g_ar_fence.compare_exchange_strong(want, on, std::memory_order_relaxed);
         v = g_ar_fence.load(std::memory_order_relaxed);
@@ -1162,7 +1166,8 @@ static void ar_fence_apply(const RadArgs* a, ArCall* c, bool sys_push) {
     /* prefill messages only: from 1048576 elements (XPUSH's gate: above every decode / verify height -- Qwen's c32 verify
      * is 128 x 2560 = 327680, which the drain-1 rule also catches; d1 16.11.: fence 1 there +0.2..0.3 % a c32 step) */
     if (c->drain != 1 || c->numel < 1048576) return;
-    switch (ar_fence(a)) {
+    const int fv = ar_fence(a);
+    switch (fv & 15) {
         case 1: c->drain = 3; break;
         case 2: c->drain = 3; c->acq = 4; break;
         case 3: c->drain = 5; c->acq = 4; break;
@@ -1172,11 +1177,26 @@ static void ar_fence_apply(const RadArgs* a, ArCall* c, bool sys_push) {
         case 7: c->drain = 3; c->acq = 4 | 8; break;   /* form 2 + s_setprio 3 */
         default: break;
     }
+    /* lever L2P: the raw halves' push store form in acq bits 4-6 (only kernels whose pushes go through r4d_ar_push16 read
+     * it). Under drain 7 (forms 4 / 5: no writeback before the flag) a non-temporal store may still sit in this card's L2,
+     * so push 1 takes NT + SYS there. */
+    int pf = sys_push ? (fv >> 4) & 7 : 0;
+    if (pf == 1 && c->drain == 7) pf = 3;
+    if (pf > 0) {
+        c->acq |= pf << 4;
+        static std::atomic<int> said{0};
+        if (said.exchange(fv, std::memory_order_relaxed) != fv)
+            std::fprintf(stderr, "[r4d] lever L2P: ar_fence %d = form %d + push %d (%s) on the SP rows' raw RS / AG from "
+                                 "1048576 elements; first at %ld\n", fv, fv & 15, pf,
+                         pf == 1 ? "th:TH_STORE_NT" : pf == 2 ? "scope:SCOPE_SYS" : pf == 3 ? "th:TH_STORE_NT scope:SCOPE_SYS"
+                                                                     : "th:TH_STORE_BYPASS scope:SCOPE_SYS",
+                         c->numel);
+    }
 }
 /* lever FAS (ar_fence 8): r4d_cfg_ar takes the drain-1 rule at every four-rank size */
-extern "C" int r4d_ar_fence_every(const RadArgs* a) { return ar_fence(a) == 8 ? 1 : 0; }
+extern "C" int r4d_ar_fence_every(const RadArgs* a) { return (ar_fence(a) & 15) == 8 ? 1 : 0; }
 extern "C" int r4d_ar_fence_set(int v) {
-    if (v < 0 || v > 8) return -1;
+    if (!ar_fence_ok(v)) return -1;
     g_ar_fence.store(v, std::memory_order_relaxed);
     return 1;
 }

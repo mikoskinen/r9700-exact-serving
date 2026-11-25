@@ -84,9 +84,28 @@ __device__ __forceinline__ void r4d_ar_acquire(int acq) {
   } else if (acq == 4) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
   else if (acq != 2) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
 }
+/* lever L2P (Qwen loop round 86, QUEUE Q170: the push's co-run price, FINDINGS DEV note 19:44 + addendum 20:34): the push
+ * word's STORE FORM, from acq bits 4-6 (r4d_ar_entry.hip: ar_fence = fence form + 16 x push form; set only on the SP rows'
+ * raw reduce-scatter / all-gather at prefill sizes). 0 today's store (default cache policy; with drain 7 the two 64-bit
+ * system atomics below); 1 global_store_b128 th:TH_STORE_NT (__builtin_nontemporal_store); 2 global_store_b128
+ * scope:SCOPE_SYS; 3 th:TH_STORE_NT scope:SCOPE_SYS; 4 th:TH_STORE_BYPASS scope:SCOPE_SYS. The same 16 bytes to the same
+ * address in every form, in the same order; only where the line may sit in this card's L2 changes. The handshake after the
+ * pushes is the fence form's (unchanged), and every thread waits for its own stores first (r4d_ar_push_end). */
+typedef unsigned int r4d_ar_u32x4 __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ int r4d_ar_push_form(int acq) { return (acq >> 4) & 7; }
 // fn4 PFF: one 16-byte push word into a peer's slot. drain 7: as two relaxed system-scope 64-bit stores (global_store_b64
 // scope:SCOPE_SYS, written past this card's caches; r4d_ar_drain(7) then waits for them); otherwise the plain store.
-__device__ __forceinline__ void r4d_ar_push16(void* dst, const uint4& v, int drain) {
+__device__ __forceinline__ void r4d_ar_push16(void* dst, const uint4& v, int drain, int acq = 0) {
+  const int pf = r4d_ar_push_form(acq);
+  if (pf != 0) {   /* lever L2P */
+    r4d_ar_u32x4 w;
+    w.x = v.x; w.y = v.y; w.z = v.z; w.w = v.w;
+    if (pf == 1) __builtin_nontemporal_store(w, reinterpret_cast<r4d_ar_u32x4*>(dst));
+    else if (pf == 2) asm volatile("global_store_b128 %0, %1, off scope:SCOPE_SYS" :: "v"(dst), "v"(w) : "memory");
+    else if (pf == 3) asm volatile("global_store_b128 %0, %1, off th:TH_STORE_NT scope:SCOPE_SYS" :: "v"(dst), "v"(w) : "memory");
+    else asm volatile("global_store_b128 %0, %1, off th:TH_STORE_BYPASS scope:SCOPE_SYS" :: "v"(dst), "v"(w) : "memory");
+    return;
+  }
   if (drain == 7) {
     unsigned long long* d = reinterpret_cast<unsigned long long*>(dst);
     __hip_atomic_store(d, ((unsigned long long)v.y << 32) | v.x, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -94,6 +113,11 @@ __device__ __forceinline__ void r4d_ar_push16(void* dst, const uint4& v, int dra
   } else {
     *reinterpret_cast<uint4*>(dst) = v;
   }
+}
+/* lever L2P: after a thread's last push under a store form, wait for its stores (the compiler does not count inline-asm
+ * stores, so no fence it emits later may be trusted to; once a launch a thread). Form 0: nothing (today's code). */
+__device__ __forceinline__ void r4d_ar_push_end(int acq) {
+  if (r4d_ar_push_form(acq) != 0) asm volatile("s_wait_storecnt 0x0" ::: "memory");
 }
 
 // Publish `val` to every peer's flag word [b][rank], then wait until each of this block's own

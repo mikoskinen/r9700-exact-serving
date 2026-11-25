@@ -325,6 +325,9 @@ struct Model {
     rad_buf   b_pipe_cu = 0;
     int32_t*  pipe_cu_h = nullptr;
     bool      pipe_cu_tried = false;
+    /* QUEUE Q167 (Qwen loop round 86): RADIANCE_FN4_TIP_DECL=1 under lever TIP -- the snapshot row's device bounds live in
+     * b_pipe_cu's words 8..12 (tip_stage_for), declared with the step's other buffers, not in a lazy device allocation */
+    bool      tip_decl = false;
     /* lever QRD (Qwen loop round 71; arch/common/rad_qsa.h fn4_qrd_declared): the row numbers (iota) and this rank's bounds
      * less its first row (sub_i32 of the batch's cu), issued once a pass by qrd_prep; 0 unless RADIANCE_FN4_QRD declares */
     rad_op    op_qrd_iota = 0, op_qrd_sub = 0;
@@ -478,9 +481,11 @@ static bool tip_stage_for(RadCtx* c, const RadBatch* batch, const Model& m, TipS
     if (!t.tried) {
         t.tried = true;
         t.ring_h = (int32_t*)rad_dev_alloc(64 * 4 * sizeof(int32_t), RAD_MEM_HOST_PINNED);
-        t.cu_d = (int32_t*)rad_dev_alloc(8 * sizeof(int32_t), RAD_MEM_DEVICE);
+        if (!m.tip_decl) t.cu_d = (int32_t*)rad_dev_alloc(8 * sizeof(int32_t), RAD_MEM_DEVICE);
     }
-    if (!t.ring_h || !t.cu_d) {
+    /* Q167: the declared words (b_pipe_cu [8, 13)), this step's own buffer -- no allocation after bring-up */
+    int32_t* const cu_d = m.tip_decl ? (m.b_pipe_cu ? (int32_t*)rad_buf_ptr(c, m.b_pipe_cu) + 8 : nullptr) : t.cu_d;
+    if (!t.ring_h || !cu_d) {
         rad_step_fail(c, "qwen4exp: lever TIP: no pinned / device memory for the snapshot row's bounds");
         return false;
     }
@@ -491,15 +496,15 @@ static bool tip_stage_for(RadCtx* c, const RadBatch* batch, const Model& m, TipS
     h[2] = (int32_t)R;
     h[3] = (int32_t)t.row;
     const RadStream s = rad_stream(c);
-    if (rad_memcpy_async(t.cu_d, h, 2 * sizeof(int32_t), s) != RAD_OK ||
-        rad_memcpy_async(t.cu_d + 2, batch->cu_seqlens + 1, sizeof(int32_t), s) != RAD_OK ||
-        rad_memcpy_async(t.cu_d + 3, h + 2, 2 * sizeof(int32_t), s) != RAD_OK) {
+    if (rad_memcpy_async(cu_d, h, 2 * sizeof(int32_t), s) != RAD_OK ||
+        rad_memcpy_async(cu_d + 2, batch->cu_seqlens + 1, sizeof(int32_t), s) != RAD_OK ||
+        rad_memcpy_async(cu_d + 3, h + 2, 2 * sizeof(int32_t), s) != RAD_OK) {
         rad_step_fail(c, "qwen4exp: lever TIP: the snapshot row's bounds could not be uploaded");
         return false;
     }
     out->row = t.row;
-    out->cu = t.cu_d;
-    out->cu_in = t.cu_d + 3;
+    out->cu = cu_d;
+    out->cu_in = cu_d + 3;
     out->stage = t.stage;
     out->u = t.u;
     if (!t.noted && rk == 0) {
@@ -1657,8 +1662,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * fixed region under every transient, and one more alignment unit there moves every
      * activation by 256 bytes, which on Flash-Next at four ranks slows the MoE gather by 73 % and
      * a prefill by 3 %. Every step that reads it rewrites it (pipe_bounds). */
+    /* QUEUE Q167 (Qwen loop round 86; FINDINGS DEV note 17:51 + TEST note 17:56: M7 arm B, the served form at 8,192 rows / span
+     * 4, stopped at its first snapshot row -- TIP's lazy 32-byte device allocation found no free 2-MiB unit): under
+     * RADIANCE_FN4_TIP_DECL=1 (with RADIANCE_FN4_TIP) the buffer takes 16 words and TIP's bounds {0, row, T, R, row} sit at
+     * [8, 13). 16 words are 64 bytes: the same 256-byte unit as 4 / 6, so no buffer moves (the note below). Unset: today. */
+    /* the environment read here, not through fn4_tip_env()'s once-a-process cache (that stays the hooks' own: a declare before
+     * any TIP start must not fix it) */
+    m.tip_decl = m.span_on && fn4_env_on("RADIANCE_FN4_TIP_DECL") && fn4_env_on("RADIANCE_FN4_TIP");
     if (m.span_on)   /* lever QRS (RADIANCE_FN4_QRS=1): + {0, pass / 4} at [4, 5], a rank's quarter window (rad_qsa.h) */
-        m.b_pipe_cu = decl_b(b, nm.f("pipe_cu"), RAD_I32, {(fn4_qrs_declared() && g.world == 4) ? 6 : 4});
+        m.b_pipe_cu = decl_b(b, nm.f("pipe_cu"), RAD_I32, {m.tip_decl ? 16 : (fn4_qrs_declared() && g.world == 4) ? 6 : 4});
     /* Under a span every connection reads a step wider than a pass a pass at a time
      * (HyperConn::read_pieces, and the pipelined step's own reads), so the reads are declared no
      * wider than a pass and their scratch is sized for that band. */
