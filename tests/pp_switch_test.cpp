@@ -293,7 +293,9 @@ TEST(qwen_switch_ranges_take_b3r_and_the_round_3_bi_forms) {
                       R{ "f8_pp", 1 }, R{ "hc_x_lb", 3 }, R{ "hc_b3x_e", 1 }, R{ "hc_b3x_p", 4096 }, R{ "hc_b3x_d", 1 }, R{ "gdn_epd", 12 }, R{ "hc_rf", 4096 }, R{ "mtp_dec", 31 },
                       /* Qwen loop round 71 (FINDINGS TEST note 03:05): libr4d's kv_resolve forms (KVM 2 / KVW 3 / KVE 4, CRF 2) were refused by
                        * POST at 0..1; lever QRD's bit 4; PFH / MXA's 15 */
-                      R{ "kvs_flat", 4 }, R{ "kvs_fix", 2 }, R{ "qsa_split", 7 }, R{ "pf_hide", 15 } }) {
+                      R{ "kvs_flat", 4 }, R{ "kvs_fix", 2 }, R{ "qsa_split", 7 }, R{ "pf_hide", 15 },
+                      /* Qwen loop round 74 lever DLT: D2 x 100 + N2, at most 9 x 100 + 64 (the form inside is sched_test's) */
+                      R{ "draft_dcap2", 964 } }) {
         const int i = fn4::switch_index(r.name);
         REQUIRE(i >= 0);
         fn4::requests(n0.data(), v0.data());

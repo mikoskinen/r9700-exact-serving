@@ -1132,6 +1132,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kDraftVba,      /* IDEAS track lever VBA (ideas/STATE.md item 5): the scheduler, P verify rows by joint survival */
               kVbaForms,      /* IDEAS track lever VBA: the plugins, a step at two depths in each sequence's alone forms */
               kChainRows,     /* IDEAS track lever CRW: libr4d, families chained past the 32-row rule (mask) */
+              kDraftDcap2,    /* Qwen loop round 74 lever DLT: the scheduler, DLH's hold at a THIRD depth from more decode rows */
               kSwitches };
 static constexpr int kQwenFirst = kNoRoute;
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
@@ -1163,6 +1164,10 @@ int  pc_walk();                               /* lever PCW (round 65): 1 = the p
 int  sched_bi_kpiece();                       /* IDEAS lever KPC: k >= 2 = up to k lone pieces in a row before BI5's decode turn (0 / 1 = today) */
 int  draft_vba();                             /* IDEAS lever VBA: P > 0 = P verify rows a step allocated by joint draft survival (0 = today) */
 int  vba_forms();                             /* IDEAS lever VBA: 1 = the plugins serve a step at two depths in each sequence's alone forms */
+/* Qwen loop round 74 lever DLT (QUEUE Q157; RADIANCE_FN4_DRAFT_DCAP2, POST draft_dcap2): 0 = today; D2 x 100 + N2 (D2 1 .. 9, N2 1 .. 64) =
+ * under DLH's hold (fixed window, draft_dcap D + draft_dcap_n 100 + N) a cycle that opens with at least N2 decode rows drafts D2 where D2 is
+ * under the depth the hold gives it -- three depths by load (the configured one under N rows, D from N, D2 from N2), one depth a step */
+int  draft_dcap2();
 /* Whether switch i is one of the Qwen line's (kQwenFirst on). */
 inline bool qwen_switch(int i) { return i >= kQwenFirst && i < kSwitches; }
 /* Lever RCO (ds41-launch): the route_copy_ov switch once set, else RADIANCE_AQL_ROUTE_OV (1 = on) at start; read by

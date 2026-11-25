@@ -14070,6 +14070,84 @@ TEST(dlh_the_fixed_window_drafts_the_held_cap_from_its_decode_rows) {
     CHECK(DstSwitches::set("draft_dmask", 0));
 }
 
+/* Qwen loop round 74 lever DLT (fn4 draft_dcap2 = D2 x 100 + N2; QUEUE Q157 after Q155's arms, FINDINGS DEV ASK 05:19): DLH's hold
+ * with a THIRD depth from more decode rows -- --num-speculative-tokens 4, draft_dcap 3 + draft_dcap_n 100 + 3, draft_dcap2 205:
+ * 1-2 decoding sequences verify 4, 3-4 verify 3, 5 and more verify 2 (one depth a step). NEGATIVE CONTROLS: draft_dcap2 0 = DLH
+ * (3 from 3 rows at every load above); D2 not under the hold's depth (305) and no hold (draft_dcap_n 3) change nothing; with
+ * DLM's mask the third depth applies from N2 on top of the mask's depths. The switch refuses a form outside D2 1..9 / N2 1..64. */
+TEST(dlt_the_hold_drafts_a_third_depth_from_more_decode_rows) {
+    {
+        DraftController c;
+        DraftController::Params p;
+        p.max_depth = 4;
+        p.adapt_capable = true;
+        CHECK_OK(c.configure(p));
+        c.set_dcap(3);
+        c.set_dcap_n(103);
+        CHECK(c.fixed_hold_wanted());
+        for (int n = 0; n <= 40; ++n) {
+            c.fixed_cycle(n, 0, 205);
+            CHECK_EQ(c.next_depth(), n >= 5 ? 2 : n >= 3 ? 3 : 4);
+            CHECK_EQ(c.step_window(), n >= 5 ? 2 : n >= 3 ? 3 : 4);
+            c.fixed_cycle(n, 0, 0);                         /* negative control: DLH's two depths */
+            CHECK_EQ(c.next_depth(), n >= 3 ? 3 : 4);
+            c.fixed_cycle(n, 0, 305);                       /* D2 not under the hold's 3: nothing */
+            CHECK_EQ(c.next_depth(), n >= 3 ? 3 : 4);
+            c.fixed_cycle(n, 0, 124);                       /* depth 1 from 24 rows */
+            CHECK_EQ(c.next_depth(), n >= 24 ? 1 : n >= 3 ? 3 : 4);
+        }
+        CHECK_EQ(c.dcap2_cycles(), (int64_t)(36 + 17));     /* 205 at n 5..40, 124 at n 24..40 */
+        const int want55[9] = { 4, 4, 4, 4, 3, 2, 2, 2, 2 };   /* DLM's mask 55 (n = 0 .. 8) + 205 */
+        c.set_dcap_n(107);
+        for (int n = 0; n <= 8; ++n) {
+            c.fixed_cycle(n, 55, 205);
+            CHECK_EQ(c.next_depth(), want55[n]);
+        }
+        c.set_dcap_n(3);                                   /* no hold: the third depth does nothing */
+        CHECK(!c.fixed_hold_wanted());
+        c.fixed_cycle(32, 0, 205);
+        CHECK_EQ(c.next_depth(), 4);
+    }
+    {
+        DstSwitches restore;
+        CHECK(!DstSwitches::set("draft_dcap2", 65));       /* N2 65 */
+        CHECK(!DstSwitches::set("draft_dcap2", 1000));     /* past 964 */
+        CHECK(!DstSwitches::set("draft_dcap2", 100));      /* N2 0 */
+        CHECK(!DstSwitches::set("draft_dcap2", 12));       /* D2 0 */
+        CHECK(DstSwitches::set("draft_dcap2", 964));
+        CHECK_EQ(fn4::draft_dcap2(), 964);
+        CHECK(DstSwitches::set("draft_dcap2", 0));
+    }
+    struct Arm { int seqs, dcap2, want; };
+    for (const Arm a : { Arm{ 6, 205, 2 }, Arm{ 5, 205, 2 }, Arm{ 4, 205, 3 }, Arm{ 2, 205, 4 }, Arm{ 6, 0, 3 } }) {
+        DstSwitches restore;
+        CHECK(DstSwitches::set("draft_dcap2", a.dcap2));
+        Fixture f;
+        f.build(/*blocks=*/8192, /*states=*/96, /*max_tok=*/4160, /*max_ctx=*/60000);
+        f.cfg.n_spec = 4;
+        CHECK_OK(f.start());
+        (void)f.sch.set_draft_dcap(3);
+        (void)f.sch.set_draft_dcap_n(103);
+        std::vector<uint64_t> ids;
+        for (int i = 0; i < a.seqs; ++i) ids.push_back(f.submit(100, 4000));
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(11);
+        int32_t draft[4] = { 21, 22, 23, 24 };
+        for (int round = 0; round < 3; ++round) {
+            for (uint64_t id : ids) CHECK_OK(f.sch.set_draft(id, draft, 4));
+            REQUIRE(f.sch.step() != nullptr);
+            int64_t rows = 0;
+            for (const StepEntry& e : f.sch.plan().e) {
+                CHECK_EQ(e.n_spec, a.want);
+                rows += e.n_tokens;
+            }
+            CHECK_EQ(rows, (int64_t)a.seqs * (1 + a.want));
+            CHECK_OK(f.commit(9, 0, [](const StepEntry& e) { return e.n_spec; }));
+        }
+        CHECK(DstSwitches::set("draft_dcap2", 0));
+    }
+}
+
 /* Lever DLM, Qwen loop FINDINGS F24 (dlm1 / dlm2: `decode n_seq=5 n_tok=24`, a newcomer's first proposal of 3 drafted in its
  * lone prefill step's cycle at 4 sequences, beside four of 4 drafted at 5, planned in a cycle of 5 = depth 4): under the mask
  * one depth a step -- every decode entry cut to the shallowest proposal, on the full step and on the step issued ahead; the

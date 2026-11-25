@@ -233,12 +233,22 @@ public:
     /* lever DLM (Qwen loop round 7, COORD 05:36; fn4 draft_dmask): with `mask` non-zero the hold's threshold N gives way to the
      * mask -- k = 1 .. 30 decoding sequences draft the configured depth when bit k - 1 is set, else D (no row: the configured
      * depth; above 30: D). One depth a step by the count alone, as DLH; mask 0 = the threshold, word for word. */
-    void fixed_cycle(int n_rows, int mask = 0) {
+    /* Qwen loop round 74 lever DLT (fn4 draft_dcap2 = D2 x 100 + N2, 0 off): under the hold, a cycle of at least N2 decode rows
+     * drafts D2 where D2 is under the depth the hold (or the mask) gives it -- a third depth by load, one depth a step as DLH;
+     * D2 1 .. 9 and N2 1 .. 64 (another value: off, as fn4 refuses it). */
+    void fixed_cycle(int n_rows, int mask = 0, int dcap2 = 0) {
         const bool deep = mask ? (n_rows < 1 || (n_rows <= 30 && ((mask >> (n_rows - 1)) & 1)))
                                : n_rows < dcap_n_;
         fix_d_ = fixed_hold_wanted() && !deep ? dcap_d_ : 0;
+        const int d2 = dcap2 / 100, n2 = dcap2 % 100;
+        if (fixed_hold_wanted() && d2 >= 1 && d2 <= 9 && n2 >= 1 && n2 <= 64 && n_rows >= n2 &&
+            d2 < (fix_d_ > 0 ? fix_d_ : p_.max_depth)) {
+            fix_d_ = d2;
+            ++n_dhold2_;
+        }
         if (fix_d_ > 0) ++n_dhold_;
     }
+    int64_t dcap2_cycles() const { return n_dhold2_; }   /* DLT: cycles its third depth set */
 
     /* ---------------------------------------------------------- the adaptive policy */
     bool adaptive() const { return adapt_; }
@@ -556,6 +566,7 @@ private:
     int32_t dcap_n_ = kDcapN;
     int32_t dcap_free_ = 0;                       /* cycles since the cap last bounded a choice */
     int64_t n_dcap_ = 0, n_dcap_moves_ = 0;
+    int64_t n_dhold2_ = 0;   /* lever DLT */
     bool    dcap_hold_ = false;                   /* D20: draft_dcap_n 101 .. 164 */
     int64_t n_dhold_ = 0;
     int32_t fix_d_ = 0;                           /* DLH: the fixed window's held depth this cycle (0: the configured) */

@@ -5292,7 +5292,13 @@ void Scheduler::draft_cycle() {
                 if (r.n_computed < (int64_t)r.prompt.size() || r.n_computed + 1 < s.seq_len()) continue;
                 ++n_rows;
             }
-        draft_.fixed_cycle(n_rows, fn4::draft_dmask());   /* lever DLM: the mask of counts when set (0: DLH's threshold) */
+        /* lever DLM: the mask of counts when set (0: DLH's threshold); lever DLT (Qwen loop round 74): a third depth from more rows */
+        const int64_t d2_before = draft_.dcap2_cycles();
+        draft_.fixed_cycle(n_rows, fn4::draft_dmask(), fn4::draft_dcap2());
+        if (draft_.dcap2_cycles() > d2_before && (draft_.dcap2_cycles() == 1 || draft_.dcap2_cycles() % 4096 == 0))
+            RAD_INFO("fn4 draft_dcap2 %d (lever DLT): %lld cycles drafted depth %d from %d decode rows (this one: %d rows; DLH's hold "
+                     "depth %d from %d rows below it)", fn4::draft_dcap2(), (long long)draft_.dcap2_cycles(),
+                     fn4::draft_dcap2() / 100, fn4::draft_dcap2() % 100, n_rows, draft_.dcap(), draft_.dcap_n() - 100);
         return;
     }
     draft_.fixed_cycle(0);
