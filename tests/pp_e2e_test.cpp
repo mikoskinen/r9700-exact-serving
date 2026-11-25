@@ -16372,7 +16372,14 @@ TEST(d111_lso_without_the_load_rule_segments_pieces_beside_busy_decode_lanes_and
             if (const size_t c = llog.find("tp8 build lane)", at); c != std::string::npos)
                 if (const size_t d = llog.find(": ", c); d != std::string::npos)
                     (void)std::sscanf(llog.c_str() + d, ": %lld pulls lent %lld pieces (%lld rows)", &lp, &lpc, &lr);
-            fprintf(stderr, "    D111 %-4s LBP line: %lld pulls lent %lld pieces (%lld rows)\n", a.name, lp, lpc, lr);
+            /* DECODE round 110 (print only): the switch value in force and PREFILL's lever LBO's pulls (pp_lbp 2: fewest rows left first) */
+            int lv = -1;
+            (void)std::sscanf(llog.c_str() + at, "lever LBP (fn4 pp_lbp %d", &lv);
+            long long lbo = 0;
+            if (const size_t o = llog.find("pulls in lever LBO's order (", at); o != std::string::npos)
+                if (const size_t e = llog.find(") ", o); e != std::string::npos) lbo = std::atoll(llog.c_str() + e + 2);
+            fprintf(stderr, "    D111 %-4s LBP line: pp_lbp %d, %lld pulls lent %lld pieces (%lld rows), %lld of them in lever LBO's order\n", a.name, lv, lp,
+                    lpc, lr, lbo);
         }
         if (differ || kdiff || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
         CHECK_EQ(differ, 0);
