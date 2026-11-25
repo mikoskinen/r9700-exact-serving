@@ -2600,6 +2600,52 @@ static uint64_t test_prefill_geometry_key(RadCtx* c, const RadBatch* b, const in
     return rad_prefill_grid_key((int)b->max_q_len, bq, splits, kv_heads, (int)b->n_seq, threads);
 }
 
+/* Qwen loop round 73 (RADIANCE_LOG_PASS_CAUSE, QUEUE Q153): the cause log's pass_key form gives the same key, says why a
+ * key is 0, and its section hashes name the FIRST section two batches differ in (the reader's whole premise): a field of
+ * section s moves parts[s..5] and leaves parts[0..s-1] alone. */
+TEST(the_pass_cause_key_sections_name_the_first_differing_section) {
+    Fixture f;
+    f.add_buffer("x", RAD_BF16, 64, 4, 0);
+    rad_op op = loose_op(f);
+    attach_host_row(f, op, k_host_read, "cause_prefill");
+    CHECK_OK(f.start());
+    int32_t pos_a[4] = {}, pos_b[4] = {};
+    RadBatch b{};
+    b.phase = RAD_PHASE_PREFILL;
+    b.n_tok = 128; b.n_seq = 1; b.max_q_len = 128; b.max_ctx_len = 4096;
+    b.positions = pos_a;
+    uint64_t p0[rad::Ctx::kPassKeyParts], p1[rad::Ctx::kPassKeyParts];
+    int why = -1;
+    const uint64_t k0 = f.ctx.pass_key(&b, p0, &why);
+    CHECK(k0 != 0);
+    CHECK_EQ(k0, f.ctx.pass_key(&b));                       /* the same key with or without the out-params */
+    CHECK_EQ(why, (int)rad::Ctx::kPassWhyKeyed);
+    for (int i = 0; i < rad::Ctx::kPassKeyParts; ++i) CHECK(p0[i] != 0);
+    /* section 1 (pointers): parts[0] equal, parts[1..] differ */
+    b.positions = pos_b;
+    CHECK(f.ctx.pass_key(&b, p1, &why) != k0);
+    CHECK_EQ(p1[0], p0[0]);
+    for (int i = 1; i < rad::Ctx::kPassKeyParts; ++i) CHECK(p1[i] != p0[i]);
+    b.positions = pos_a;
+    /* section 0 (shape): the bound moves parts[0] (NEGATIVE CONTROL of the pointer case: there parts[0] held) */
+    b.max_ctx_len = 8192;
+    CHECK(f.ctx.pass_key(&b, p1, &why) != k0);
+    CHECK(p1[0] != p0[0]);
+    b.max_ctx_len = 4096;
+    CHECK_EQ(f.ctx.pass_key(&b, p1, &why), k0);
+    for (int i = 0; i < rad::Ctx::kPassKeyParts; ++i) CHECK_EQ(p1[i], p0[i]);
+    /* why: a generator pass and a pass with plugin words key to 0 and say so */
+    b.gen = 1;
+    CHECK_EQ(f.ctx.pass_key(&b, p1, &why), (uint64_t)0);
+    CHECK_EQ(why, (int)rad::Ctx::kPassWhyGen);
+    b.gen = 0; b.n_plugin_words = 2;
+    CHECK_EQ(f.ctx.pass_key(&b, p1, &why), (uint64_t)0);
+    CHECK_EQ(why, (int)rad::Ctx::kPassWhyWords);
+    b.n_plugin_words = 0; b.n_mm_rows = 1;
+    CHECK_EQ(f.ctx.pass_key(&b, nullptr, &why), (uint64_t)0);
+    CHECK_EQ(why, (int)rad::Ctx::kPassWhyEnc);
+}
+
 TEST(legacy_prefill_keying_only_fails_closed_for_dynamic_split_rows) {
     {
         Fixture f;

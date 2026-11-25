@@ -677,6 +677,30 @@ TEST(qwen35_a_prefill_span_changes_no_logit) {
     CHECK(log.find("prefill n_seq=1 n_tok=256") != std::string::npos);
 }
 
+/* qfn-on-ds (Qwen loop round 73, QUEUE Q153): RADIANCE_LOG_PASS_CAUSE=N logs, for rank 0's passes of >= N tokens and the first
+ * non-draft pass after a non-decode pass, what run_pass did (played / audited / recorded / first / refused / unkeyed:why) with
+ * the key's section hashes; it logs only and changes no logit. */
+TEST(qwen35_the_pass_cause_log_changes_no_logit_and_names_each_passes_cause) {
+    std::string log;
+    check_recording_matches(world().qwen35, world().corpus,
+                            { "--max-num-batched-tokens", "256", "--max-num-seqs", "1",
+                              "--checkpoint-interval", "64" },
+                            { "RADIANCE_LOG_PASS_CAUSE=64" }, &log);
+    CHECK(log.find("RADIANCE_LOG_PASS_CAUSE=64 (Qwen loop round 73)") != std::string::npos);
+    size_t n = 0, causes = 0;
+    for (size_t a = log.find("pass-cause step "); a != std::string::npos; a = log.find("pass-cause step ", a + 1)) {
+        ++n;
+        const size_t e = log.find('\n', a);
+        const std::string ln = log.substr(a, e == std::string::npos ? std::string::npos : e - a);
+        for (const char* c : {": played key", ": audited key", ": recorded key", ": first key", ": refused key", ": unkeyed:"})
+            if (ln.find(c) != std::string::npos) { ++causes; break; }
+        CHECK(ln.find(" parts ") != std::string::npos);
+        CHECK(ln.find(" bound ") != std::string::npos);
+    }
+    CHECK(n > 0);
+    CHECK_EQ(causes, n);
+}
+
 /* qfn-on-ds (Qwen loop round 18): RADIANCE_PF_TIMELINE=1 times a lone prefill's chunks with card-local events on rank 0's
  * stream (before / after each model pass, after the step's own sampler / snapshots / drafter) and prints one line a prompt at
  * its first token; it records events only and changes no logit. */

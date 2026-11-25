@@ -492,7 +492,15 @@ public:
 
     /* The key a pass over `b` is recorded and played under (see "recorded passes" below); 0 for a
      * pass that is never recorded. Public so tests can check that it reads every dependency. */
-    uint64_t    pass_key(const RadBatch* b) const;
+    uint64_t    pass_key(const RadBatch* b) const { return pass_key(b, nullptr, nullptr); }
+    /* Qwen loop round 73 (RADIANCE_LOG_PASS_CAUSE): the same key, and -- for the cause log only -- why it is 0 (`why`:
+     * kPassWhy* below) and the running hash at the end of each of its kPassKeyParts sections (`parts`: shape scalars,
+     * pointers, KV groups, the architecture's geometry, level + epochs, arena + lane / touch flags), so two sightings of
+     * one shape show the first section that differs. Either may be null; the key does not depend on them. */
+    static constexpr int kPassKeyParts = 6;
+    enum : int { kPassWhyKeyed = 0, kPassWhyEnc = 1, kPassWhyDynSplit = 2, kPassWhyWords = 3, kPassWhyGen = 4,
+                 kPassWhyPpLive = 5, kPassWhyArch = 6 };
+    uint64_t    pass_key(const RadBatch* b, uint64_t* parts, int* why) const;
 
 private:
     int  prepare();
@@ -706,6 +714,9 @@ private:
     void     tape_drop(PassTape& t);
     static bool tapes_agree(const PassTape& a, const PassTape& b, std::string* why);
     bool     tape_seen(uint64_t key);           /* true the second time a key is asked about */
+    /* Qwen loop round 73 (RADIANCE_LOG_PASS_CAUSE): one 'pass-cause' line (ctx.cpp run_pass) */
+    void     pass_cause_log(const RadBatch* b, const char* cause, uint64_t key, const uint64_t* parts);
+    bool     pcl_prev_nd_ = false;              /* the last non-draft pass was not a decode pass (cause log only) */
     /* A routed layer's report. `copy` false runs only the host bookkeeping, as a replay does; the
      * copy is in the tape. */
     int      route_report_impl(int layer, const RadRouting* r, bool copy);

@@ -1157,11 +1157,17 @@ static_assert(sizeof(void*) != 8 || sizeof(RadBatch) == 480,
 static_assert(sizeof(void*) != 8 || sizeof(RadKVGroupBatch) == 88,
               "RadKVGroupBatch changed: check that Ctx::pass_key reads every new field");
 
-uint64_t Ctx::pass_key(const RadBatch* b) const {
+uint64_t Ctx::pass_key(const RadBatch* b, uint64_t* parts, int* why) const {
+    /* Qwen loop round 73 (RADIANCE_LOG_PASS_CAUSE): `why` / `parts` are written for the cause log only; the key is
+     * the same with or without them. */
+    int why_dummy = 0;
+    int& w = why ? *why : why_dummy;
+    w = kPassWhyKeyed;
+    if (parts) for (int i = 0; i < kPassKeyParts; ++i) parts[i] = 0;
     /* Not recordable: encoder passes are shaped by their media, and passes carrying encoder rows
      * issue the scatter only when they have some (and the second attention over a run read both
      * ways, n_bidi, only on such a pass). */
-    if (b->enc || b->n_mm_rows > 0 || b->n_bidi > 0) return 0;
+    if (b->enc || b->n_mm_rows > 0 || b->n_bidi > 0) { w = kPassWhyEnc; return 0; }
     /* A plugin with no pass-key callback cannot key a launch that splits its KV by the live
      * context, so a prefill or mixed pass of a program holding such a launcher is not recorded.
      * Its decode, verify and draft passes are: their launches get the keyed context bound in
@@ -1169,19 +1175,21 @@ uint64_t Ctx::pass_key(const RadBatch* b) const {
     if (!arch_pass_key_ && (b->phase == RAD_PHASE_PREFILL || b->phase == RAD_PHASE_MIXED)) {
         for (const IssuePlan& ip : issue_table_)
             if (ip.row && ip.row->info &&
-                (ip.row->info->capabilities & RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT))
+                (ip.row->info->capabilities & RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT)) {
+                w = kPassWhyDynSplit;
                 return 0;
+            }
     }
     /* A pass carrying a request's words for the plugin is shaped by them (a head issues per
      * sequence from their counts), and such a step samples a prompt's first token, which is not
      * the repeating decode pass. */
-    if (b->n_plugin_words > 0) return 0;
+    if (b->n_plugin_words > 0) { w = kPassWhyWords; return 0; }
     /* A generator pass is shaped by what RadBatch::gen_b, agen_b, vgen_b or sgen_b carries, which
      * no key below reads. */
-    if (b->gen) return 0;
+    if (b->gen) { w = kPassWhyGen; return 0; }
     /* tp8 loop P10 (RADIANCE_PP_SEND_ASYNC): a pass this node's send ring may cross from a side stream (its payload's rows
      * are at most the pass's) is issued live, so no tape leaves the side stream's launches out */
-    if (const int64_t live = pp_live_rows(); live > 0 && b->n_tok >= live) return 0;
+    if (const int64_t live = pp_live_rows(); live > 0 && b->n_tok >= live) { w = kPassWhyPpLive; return 0; }
     uint64_t h = 0x9e3779b97f4a7c15ull;
     auto mix = [&](uint64_t v) {
         h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
@@ -1194,7 +1202,9 @@ uint64_t Ctx::pass_key(const RadBatch* b) const {
     mix((uint64_t)b->n_checkpoints);   mix((uint64_t)b->n_seq_decode);
     mix((uint64_t)b->n_tok_decode);    mix((uint64_t)b->max_q_len_decode);
     mix((uint64_t)b->max_q_len_prefill); mix((uint64_t)b->n_draft_out); mix((uint64_t)b->n_ahead);
-    mix((uint64_t)b->rope_mixed);      ptr(b->rope_pos);  mix((uint64_t)b->score_only);
+    mix((uint64_t)b->rope_mixed);
+    if (parts) parts[0] = h;   /* section 0: the shape scalars */
+    ptr(b->rope_pos);  mix((uint64_t)b->score_only);
     ptr(b->token_ids);  ptr(b->positions);  ptr(b->cu_seqlens);    ptr(b->seq_ids);
     ptr(b->out_ids);    ptr(b->q_lens);     ptr(b->ctx_lens);      ptr(b->num_accepted);
     ptr(b->spec_parent); ptr(b->checkpoint_tok); ptr(b->checkpoint_slot); ptr(b->draft_out_ids);
@@ -1205,6 +1215,7 @@ uint64_t Ctx::pass_key(const RadBatch* b) const {
     ptr(b->lora_slot);
     /* Zero issues no projection op (RadBatch::control_vector). */
     mix((uint64_t)b->control_vector);
+    if (parts) parts[1] = h;   /* section 1: the batch's pointers (+ score_only, control_vector) */
     for (int g = 0; g < b->n_kv_groups; ++g) {
         const RadKVGroupBatch& k = b->kv[g];
         mix((uint64_t)k.group);  ptr(k.slot_mapping); ptr(k.block_table);
@@ -1213,11 +1224,13 @@ uint64_t Ctx::pass_key(const RadBatch* b) const {
         /* A streamed group's view by the memory it names, never its address (kvstream_view_key). */
         mix(kvstream_view_key(k.stream));
     }
+    if (parts) parts[2] = h;   /* section 2: the KV groups */
     if (arch_pass_key_) {
         const uint64_t geometry = arch_pass_key_(const_cast<Ctx*>(this), b, b->kv_used_max_h);
-        if (!geometry) return 0;
+        if (!geometry) { w = kPassWhyArch; return 0; }
         mix(geometry);
     }
+    if (parts) parts[3] = h;   /* section 3: the architecture's geometry */
     mix((uint64_t)level_);
     /* fn4 (runtime/fn4_switch.h): a runtime switch change records new passes. Mixed here, after the
      * architecture's part, so it keys the passes of a plugin with no pass-key callback as well
@@ -1226,9 +1239,11 @@ uint64_t Ctx::pass_key(const RadBatch* b) const {
     if (const uint64_t fe = fn4::epoch()) mix(fe);
     mix(dense_epoch_);
     mix(domain_epoch_.load(std::memory_order_relaxed));
+    if (parts) parts[4] = h;   /* section 4: level + the fn4 / dense / domain epochs */
     ptr(arena_.base());
     mix((lane1_ ? 1u : 0u) | (host_touch_pending_[0] ? 2u : 0u) | (host_touch_pending_[1] ? 4u : 0u) |
         (scratch_open_[0] ? 8u : 0u) | (scratch_open_[1] ? 16u : 0u));
+    if (parts) parts[5] = h;   /* section 5: the arena + lane / host-touch / scratch flags (pp parts after it) */
     /* tp8 S5: a two-node pipeline leader issues a lane step's pass in two parts on one batch
      * (abi/rad_pp.h RAD_PP_PART_*): each part is its own recording. The whole pass (one machine, one
      * lane, the follower) mixes nothing: every key is the one this function gave before. */
@@ -1776,14 +1791,68 @@ int Ctx::play_pass(PassTape& t) {
 }
 
 /* Runs one pass: played from its tape, or issued live (and possibly recorded or audited). */
+/* Qwen loop round 73 (QUEUE Q153 / Q141's decode-after-a-piece read, RADIANCE_LOG_PASS_CAUSE=N): rank 0 logs one 'pass-cause'
+ * line for every pass of >= N tokens and for the first non-draft pass after a non-decode pass -- what run_pass did with it
+ * (played / audited / recorded / first sighting / refused / unkeyed and why) and the key's running hash at the end of each of
+ * its sections (Ctx::pass_key), so a reader names the section that makes two sightings of one shape two keys. Log only:
+ * the decision is the same with or without it. Unset or 0 = no line. */
+static int64_t pass_cause_rows() {
+    static const int64_t n = [] {
+        const char* e = std::getenv("RADIANCE_LOG_PASS_CAUSE");
+        const long long v = e && *e ? std::atoll(e) : 0;
+        if (v > 0)
+            RAD_INFO("RADIANCE_LOG_PASS_CAUSE=%lld (Qwen loop round 73): rank 0 logs a 'pass-cause' line for every pass of >= %lld "
+                     "tokens and for the first non-draft pass after a non-decode pass -- played / audited / recorded / first / "
+                     "refused / unkeyed:<why>, the key and its section hashes (shape / ptrs / kv / arch / epochs / flags); log only",
+                     v, v);
+        return (int64_t)(v > 0 ? v : 0);
+    }();
+    return n;
+}
+
+void Ctx::pass_cause_log(const RadBatch* b, const char* cause, uint64_t key, const uint64_t* parts) {
+    const uint64_t z[kPassKeyParts] = {};
+    const uint64_t* q = parts ? parts : z;
+    int64_t pitch = 0;
+    for (int g = 0; g < b->n_kv_groups; ++g)
+        if (b->kv[g].block_table_pitch > pitch) pitch = b->kv[g].block_table_pitch;
+    RAD_INFO("pass-cause step %d %s n_seq %lld n_tok %lld draft %d: %s key %016llx parts %08x/%08x/%08x/%08x/%08x/%08x "
+             "bound %lld pitch %lld ahead %lld ckpt %lld tapes %zu", b->step,
+             b->phase == RAD_PHASE_DECODE ? "decode" : b->phase == RAD_PHASE_PREFILL ? "prefill"
+                                                      : b->phase == RAD_PHASE_MIXED ? "mixed" : "other",
+             (long long)b->n_seq, (long long)b->n_tok, b->draft_pass, cause, (unsigned long long)key,
+             (unsigned)q[0], (unsigned)q[1], (unsigned)q[2], (unsigned)q[3], (unsigned)q[4], (unsigned)q[5],
+             (long long)b->max_ctx_len, (long long)pitch, (long long)b->n_ahead, (long long)b->n_checkpoints,
+             tapes_.size());
+}
+
 int Ctx::run_pass(const RadBatch* b) {
     const auto bump = [](std::atomic<int64_t>& c) { c.fetch_add(1, std::memory_order_relaxed); };
     scratch_cur_[0] = scratch_cur_[1] = 0;
+    /* RADIANCE_LOG_PASS_CAUSE (round 73): which passes log their cause; nothing below reads it but the log calls */
+    bool pcl = false;
+    if (const int64_t pcn = rank_ == 0 ? pass_cause_rows() : 0; pcn > 0) {
+        pcl = b->n_tok >= pcn || (pcl_prev_nd_ && b->phase == RAD_PHASE_DECODE && b->draft_pass == 0);
+        if (b->draft_pass == 0) pcl_prev_nd_ = b->phase != RAD_PHASE_DECODE;
+    }
+    uint64_t pk_parts[kPassKeyParts] = {};
+    int pk_why = kPassWhyKeyed;
     /* A pass the stager armed for is issued live: see runtime/stager.h. */
-    if (!tape_on_ || staging_) { bump(pc_unkeyed_); arch_step_(this, b); return RAD_OK; }
-    const uint64_t key = pass_key(b);
-    if (key == 0) { bump(pc_unkeyed_); arch_step_(this, b); return RAD_OK; }
+    if (!tape_on_ || staging_) {
+        if (pcl) pass_cause_log(b, !tape_on_ ? "unkeyed:tape-off" : "unkeyed:stager", 0, nullptr);
+        bump(pc_unkeyed_); arch_step_(this, b); return RAD_OK;
+    }
+    const uint64_t key = pcl ? pass_key(b, pk_parts, &pk_why) : pass_key(b);
+    if (key == 0) {
+        if (pcl) {
+            static const char* const kWhy[] = {"unkeyed:core", "unkeyed:enc", "unkeyed:dynsplit", "unkeyed:words",
+                                               "unkeyed:gen", "unkeyed:pp-live", "unkeyed:arch"};
+            pass_cause_log(b, kWhy[pk_why >= 0 && pk_why <= kPassWhyArch ? pk_why : 0], 0, pk_parts);
+        }
+        bump(pc_unkeyed_); arch_step_(this, b); return RAD_OK;
+    }
     if (std::find(tape_refused_.begin(), tape_refused_.end(), key) != tape_refused_.end()) {
+        if (pcl) pass_cause_log(b, "refused", key, pk_parts);
         bump(pc_refused_);
         arch_step_(this, b);
         return RAD_OK;
@@ -1792,6 +1861,7 @@ int Ctx::run_pass(const RadBatch* b) {
     for (PassTape& x : tapes_) if (x.key == key) { t = &x; break; }
 
     if (t && t->plays > 0 && t->plays % kAuditPlays != 0) {
+        if (pcl) pass_cause_log(b, "played", key, pk_parts);
         bump(pc_played_);
         pc_dispatched_.fetch_add(t->dispatches, std::memory_order_relaxed);
         pc_unordered_.fetch_add(t->unordered, std::memory_order_relaxed);
@@ -1800,6 +1870,7 @@ int Ctx::run_pass(const RadBatch* b) {
     }
 
     if (t) {
+        if (pcl) pass_cause_log(b, "audited", key, pk_parts);
         bump(pc_audited_);
         /* Audit: issue the pass live, recording it, and compare. Runs before the first play and
          * then every kAuditPlays plays. */
@@ -1828,11 +1899,13 @@ int Ctx::run_pass(const RadBatch* b) {
      * cost no recording and do not evict useful tapes. Decode passes recur every step until a
      * bound crosses its bucket, so they are recorded on first sight. */
     if (b->phase != RAD_PHASE_DECODE && !tape_seen(key)) {
+        if (pcl) pass_cause_log(b, "first", key, pk_parts);
         bump(pc_first_);
         arch_step_(this, b);
         return RAD_OK;
     }
 
+    if (pcl) pass_cause_log(b, "recorded", key, pk_parts);
     bump(pc_recorded_);
     PassTape nt;
     if (!record_pass(b, key, &nt)) return RAD_OK;
