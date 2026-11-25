@@ -13530,8 +13530,10 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                         });
                 });
                 /* tp8 loop P108 (RSAP probe): qr's gather left out -- q_b still runs over every row (today's work), the rows
-                 * past this rank's quarter on stale qr; only the quarter's attention output is read below */
-                if (rsap_l) ++sp_rq;
+                 * past this rank's quarter on stale qr; only the quarter's attention output is read below. Kept at an indexer
+                 * layer (P26c): the indexer's row split scores runs that need not be this rank's quarter (ds41_index_split.h),
+                 * and the real form keeps that gather unless the split is aligned to the quarters */
+                if (rsap_l && !L.i_score) ++sp_rq;
                 else RAD_ISSUE_N(x, m.sp_ag_qr, T * c.q_lora, brows(m.qr, T), RAD_NONE);
                 RAD_ISSUE_N(x, m.sp_ag_kv, T * c.head_dim, brows(m.kv, T), RAD_NONE);
                 if (p26w) {
