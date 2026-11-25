@@ -4107,21 +4107,43 @@ static int wmk_code20(int ty, long long Ntot, long long K, long long M) {
  * or G2R's two row tiles a block over three block rows (bit 26), per shape (wmk_code22). <= 64 rows: mode 19 exactly (the same codes,
  * the same fold rules). Every code computes the part order (a row's bytes do not depend on M, its tile place or the launch code:
  * --wmgcheck --wmk over these codes at 49..130-row launches, --q6ilcheck at mode 22): the same bytes as every mode (rule A). */
+/* The table (xeon GPU1 r220a, kit/r220/r220a.sh: --q6ilcheck perf on the tile-interleaved weights, chain >= 256 MiB cold, median of 10, each
+ * code its own process as the first timed mode; us a call at 72 / 80 / 96 rows, mode 19 (GPF's prefill form) -> the code taken):
+ *   q8_0 q_b 8192 x 1280 (fold a's GEMM past 48 rows)   42.6 / 43.7 / 46.2 -> kB96K1 37.0 / 39.1 / 40.7
+ *   q8_0 q_a + kv pair 1792 x 5120                      85.1 / 85.1 / 84.8 -> kB96K1 40.3 / 41.4 / 41.8
+ *   q8_0 o_a pair 2048 x 4096                           71.2 / 70.5 / 71.7 -> kB96K1 34.5 / 35.5 / 36.4
+ *   q8_0 o_b 5120 x 2048                                57.7 / 58.7 / 60.9 -> G2R KP 1 NT 2 (86578244, three block rows) 41.7 / 44.0 / 43.8
+ *   q8_0 shared gate_up 1024 x 5120                     43.3 / 42.9 / 43.7 -> kB96 27.3 / 27.2 / 27.5
+ *   q8_0 shared down 5120 x 512 (fold e's GEMM)         fold e's two launches 24.0 -> 19.5 us at 72 rows (kB96)
+ *   trunk q6_K / q5_K (MIXED / prefill pieces of 65..96 rows; kB96 as the SECOND mode timed in its process, which reads high -- the head
+ *   +80 us there, r220c): q_a + kv pair q6_K 128.1 -> 60.2, q5_K 113.3 -> 56.0; o_a pair q6_K 106.0 -> 52.2, q5_K 90.2 -> 48.7; q6_K shared
+ *   gate_up 1536 / 1024 64.5 / 64.1 -> 51.4 / 33.8; q6_K engram part 1600 x 6144 77.6 -> 70.4 (72 rows)
+ *   NOT taken (0 = GPF's prefill form): the head (32320 x 5120 f32: the best G2 code 288429124 588.8 / 582.9 / 595.2 vs GPF 541.8 / 554.5 /
+ *   587.5 -- each block row decodes the weight again), q6_K / q5_K q_b and o_b, q6_K engram_kv 6400 x 6144, q6_K shared down, every shape
+ *   not listed (unmeasured at 65..96 rows). */
 constexpr long long kWmkBand96 = 96;
 constexpr int kB96 = kWmkCode | 2097152 | 1048576;   /* 3216452: G2, three row tiles a block row, KP P / 2, NT by rule (1 at three tiles) */
-constexpr int kB96K1N2 = kB96 | 16777216 | 268435456;   /* 288429124: + KP 1 + NT 2 at three tiles (HRS's 48-row head form over two block rows) */
+constexpr int kB96K1 = kB96 | 16777216;              /* 19993668: + KP 1 */
+constexpr int kB96R = kWmkCode | 2097152 | 16777216 | 67108864 | 595012;   /* 86578244: G2R (two row tiles, three block rows) KP 1 NT by rule (2) */
 static int wmk_code22(int ty, long long Ntot, long long K, long long M, bool head) {
-    (void)ty; (void)Ntot; (void)K;
-    if (M <= kWmkBand5 || M > kWmkBand96) return 0;
-    if (head) return kB96K1N2;
-    return kB96;
+    if (M <= kWmkBand5 || M > kWmkBand96 || head) return 0;
+    const bool pair = (Ntot == 1792 && K == 5120) || (Ntot == 2048 && K == 4096);
+    if (ty == GG_Q8_0) {
+        if (pair || (Ntot == 8192 && K == 1280)) return kB96K1;
+        if (Ntot == 5120 && K == 2048) return kB96R;
+        if ((Ntot == 1024 && K == 5120) || (Ntot == 5120 && K == 512)) return kB96;
+        return 0;
+    }
+    if ((ty == GG_Q6_K || ty == GG_Q5_K) && pair) return kB96;
+    if (ty == GG_Q6_K && ((K == 5120 && (Ntot == 1536 || Ntot == 1024)) || (Ntot == 1600 && K == 6144))) return kB96;
+    return 0;
 }
 static inline int wmk_mode19(int v) { return v == 22 ? 19 : v; }   /* lever B96: mode 22's rules at <= 64 rows = 19's */
 int wmk_code(int ty, long long Ntot, long long K, long long M, bool f32out, bool il = false) {
     int mode = g_wmk.load(std::memory_order_relaxed);
     const bool head = f32out && Ntot >= 16384;
-    if (mode == 22) {   /* lever B96 (round 220): 65..96 rows, else mode 19 */
-        if (const int c = wmk_code22(ty, Ntot, K, M, head)) return c;
+    if (mode == 22) {   /* lever B96 (round 220): 65..96 rows by wmk_code22 (0: the caller's GPF prefill form, as mode 19 there), else mode 19 */
+        if (M > kWmkBand5) return wmk_code22(ty, Ntot, K, M, head);
         mode = 19;
     }
     if (mode == 20) {   /* lever G2X (round 48): the IL launches' 17..48-row codes, else mode 19 */
@@ -4327,11 +4349,11 @@ int gg_gemm_run(RadStream s, int ty, bool logits, const uint16_t* xd, long long 
     /* ds41-wmk: the bench pin (every M), else lever WMK (fn4 ds41_wmk 1, <= kGgDecodeRows rows): the part-order WMMA form */
     if (g_gg_wk || wmk_take(M)) {
         const long long Nv = N;
-        const int wk = r4d_gg_wk_run(s, g_gg_wk ? g_gg_wk : wmk_code(ty, N, K, M, logits), ty, logits, 1, &xd, &x_ld, &x_al, &wd, w_ld, &yd, &y_ld,
-                                 &Nv, M, K, nullptr);
+        const int wc = g_gg_wk ? g_gg_wk : wmk_code(ty, N, K, M, logits);   /* 0 (lever B96's 65..96 rows off its table): GPF's form below */
+        const int wk = wc ? r4d_gg_wk_run(s, wc, ty, logits, 1, &xd, &x_ld, &x_al, &wd, w_ld, &yd, &y_ld, &Nv, M, K, nullptr) : R4D_WK_DECLINE;
         if (!g_gg_wk) {
             if (wk != R4D_WK_DECLINE) wmk_count(M);
-            else wmk_decline(logits ? "logits_gemm_ggml" : "gemm_nt_ggml", ty, N, K, M, x_al);
+            else if (wc) wmk_decline(logits ? "logits_gemm_ggml" : "gemm_nt_ggml", ty, N, K, M, x_al);
         }
         if (wk != R4D_WK_DECLINE) return wk;
     }
