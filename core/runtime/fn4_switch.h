@@ -1109,7 +1109,12 @@
  *                   + 1000000000 = that policy reading, under RADIANCE_DRAFT_FORCE_AL (the AgentX measurement form),
  *                   the forced table's confidences in place of the drafter's (dconf::fac_logits: the same on every
  *                   row, so a budget spreads evenly; the gate keeps what the table's conditionals clear); without
- *                   FORCE_AL the base value runs (a warning once).
+ *                   FORCE_AL the base value runs (a warning once). Lever VLR (DRAFTER round 217): a budget value (300..399, VLH,
+ *                   VLH2) + 2000000000 = that budget with every row's keys x its sequence's running calibration ratio
+ *                   rho = (decayed taken drafts + 2) / (decayed sum of P_j over its verified positions + 2), decay 0.95 a
+ *                   verify, clamped to [0.6, 1.4] (dconf::Tracker::req_ratios); /stats draft_conf.conf.jreq counts the
+ *                   verified / taken / unverified positions by rho class x P_j twentieth at every confidence cycle (the
+ *                   instrument, whatever the value) and the VLR cycles' drafts moved. Exact as the budget it carries.
  *   dspark_alt      engine (ds41-acc, lever T1): 1 the drafter's alternative branches (rad_drafter_alternatives;
  *                   deepseek41 with RADIANCE_DS41_DSPARK_ALT) are computed and compared with the tokens the
  *                   target emits -- a shadow of a tree that branches at the first draft, counted under

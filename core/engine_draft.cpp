@@ -1170,7 +1170,9 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     if (conf_buf_ || conf_dbg_) {
         bool hi = false;
         const int dec = (int)lsched().decoded_seqs();
-        const int cv = dconf::effective(dconf::fac_strip(std::max(0, fn4::get(fn4::kDsparkConf)), nullptr), dec, &hi);
+        /* lever VLR (round 217): + kReq strips first (a VLR value is a budget value; never with FAC) */
+        const int cv = dconf::effective(
+            dconf::fac_strip(dconf::req_strip(std::max(0, fn4::get(fn4::kDsparkConf)), nullptr), nullptr), dec, &hi);
         const int cap = fn4::get(fn4::kDsparkConfRows);
         budget_cycle = cv > 0 && dconf::policy_of(cv).mode == 3 && (hi || !(cap > 0 && dec > cap));
     }
@@ -1250,6 +1252,10 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     /* Lever FAC (DRAFTER round 189): + dconf::kFac = the same policy on the forced table's logits (conf_gate), only
      * under RADIANCE_DRAFT_FORCE_AL; without it the base value runs (counted for the stop line). */
     {
+        /* Lever VLR (DRAFTER round 217): + dconf::kReq = a budget ranked by each sequence's running ratio x P_j */
+        bool req = false;
+        conf_val_ = dconf::req_strip(conf_val_, &req);
+        conf_req_ = req;
         bool fac = false;
         conf_val_ = dconf::fac_strip(conf_val_, &fac);
         conf_fac_ = fac && fal_.on;
@@ -1355,7 +1361,27 @@ int Engine::conf_gate() {
         if (conf_k_.size() < (size_t)block_rows_) conf_k_.resize((size_t)block_rows_);
         if (conf_pn_.size() < (size_t)block_rows_) conf_pn_.resize((size_t)block_rows_);
         const int budget = (int)((int64_t)block_rows_ * p.budget10 / 10);
-        dconf::budget_counts(conf_l, block_rows_, conf_pitch_, block_steps_, budget, conf_k_.data(), conf_pn_.data());
+        /* Lever VLR (DRAFTER round 217): each row's keys x its sequence's running ratio (draft_conf.h); what the plain
+         * order would have given is counted (drafts on other rows) for /stats draft_conf.conf.jreq */
+        const double* scale = nullptr;
+        if (conf_req_ && conf_l == conf_host_ && block_rows_ > 1) {
+            if (conf_req_ids_.size() < (size_t)block_rows_) conf_req_ids_.resize((size_t)block_rows_);
+            if (conf_req_scale_.size() < (size_t)block_rows_) conf_req_scale_.resize((size_t)block_rows_);
+            if (conf_req_k0_.size() < (size_t)block_rows_) conf_req_k0_.resize((size_t)block_rows_);
+            for (int i = 0; i < block_rows_; ++i) conf_req_ids_[(size_t)i] = block_row_[(size_t)i].seq;
+            dconf::tracker().req_ratios(conf_req_ids_.data(), block_rows_, conf_req_scale_.data());
+            scale = conf_req_scale_.data();
+            dconf::budget_counts(conf_l, block_rows_, conf_pitch_, block_steps_, budget, conf_req_k0_.data(),
+                                 conf_pn_.data());
+        }
+        dconf::budget_counts(conf_l, block_rows_, conf_pitch_, block_steps_, budget, conf_k_.data(), conf_pn_.data(),
+                             scale);
+        if (scale) {
+            int64_t moved = 0;
+            for (int i = 0; i < block_rows_; ++i)
+                if (conf_k_[(size_t)i] > conf_req_k0_[(size_t)i]) moved += conf_k_[(size_t)i] - conf_req_k0_[(size_t)i];
+            dconf::tracker().req_cycle(moved);
+        }
         if (conf_l != conf_host_) {
             /* the self-check, and what the drafter's own confidences would have spread (counted only) */
             ++conf_fac_budget_;

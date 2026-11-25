@@ -498,4 +498,192 @@ TEST(fac_spread_keeps_the_sum_of_the_windows) {
     CHECK(k[0] == -1 && k[1] == -1);
 }
 
+/* Lever VLR (DRAFTER round 217): a BUDGET value + 2 x 10^9 is accepted and strips to its base (before FAC's strip);
+ * a gate / observe value + 2 x 10^9 and VLR + FAC are refused. */
+TEST(vlr_values_strip_to_their_budget) {
+    for (int v : { 300, 320, 399, 6330, 12320, 122006330, 120506330 }) {
+        CHECK(fn4::dspark_conf_value_ok(dconf::kReq + v));
+        bool req = false, fac = true;
+        const int b = dconf::fac_strip(dconf::req_strip(dconf::kReq + v, &req), &fac);
+        CHECK_EQ(b, v);
+        CHECK(req);
+        CHECK(!fac);
+        CHECK_EQ(dconf::req_strip(v, &req), v);
+        CHECK(!req);
+    }
+    for (int v : { 0, 1, 2, 50, 101, 150, 400, 999999 }) CHECK(!fn4::dspark_conf_value_ok(dconf::kReq + v));
+    CHECK(!fn4::dspark_conf_value_ok(dconf::kReq + 100000000 + 320));   /* not a budget value */
+    /* the FAC values keep their meaning (below 2 x 10^9) */
+    CHECK(fn4::dspark_conf_value_ok(dconf::kFac + 122006330));
+    bool req = true;
+    CHECK_EQ(dconf::req_strip(dconf::kFac + 122006330, &req), (int)dconf::kFac + 122006330);
+    CHECK(!req);
+    /* the stripped VLH2 value resolves as the plain one: 2.0 a sequence from 12 decoded, 3.0 from 6 */
+    CHECK_EQ(dconf::effective(dconf::fac_strip(dconf::req_strip(dconf::kReq + 122006330, nullptr), nullptr), 16, nullptr), 320);
+    CHECK_EQ(dconf::effective(dconf::fac_strip(dconf::req_strip(dconf::kReq + 122006330, nullptr), nullptr), 8, nullptr), 330);
+    CHECK_EQ(dconf::req_bin(0.5), 0);
+    CHECK_EQ(dconf::req_bin(0.70), 1);
+    CHECK_EQ(dconf::req_bin(1.0), 5);
+    CHECK_EQ(dconf::req_bin(1.019), 5);
+    CHECK_EQ(dconf::req_bin(1.02), 6);
+    CHECK_EQ(dconf::req_bin(9.0), dconf::kReqBins - 1);
+}
+
+/* Lever VLR: budget_counts with per-row scales = a sort of every candidate by (P x scale desc, position, row); scale
+ * 1.0 everywhere = the plain order; each row's share stays a prefix (random planes as the plain test). */
+TEST(vlr_budget_counts_equal_the_scaled_sorted_candidates) {
+    uint64_t h = 0x9E3779B97F4A7C15ull;
+    auto rnd = [&]() { h ^= h << 13; h ^= h >> 7; h ^= h << 17; return h; };
+    int64_t planes = 0, moved = 0;
+    for (int trial = 0; trial < 3000; ++trial) {
+        const int rows = 1 + (int)(rnd() % 40), steps = 1 + (int)(rnd() % 6);
+        const int64_t pitch = steps + (int64_t)(rnd() % 3);
+        std::vector<float> L((size_t)(rows * pitch));
+        for (float& x : L) {
+            const uint64_t r = rnd() % 1000;
+            x = r < 5 ? std::numeric_limits<float>::quiet_NaN() : r < 15 ? 40.0f : (float)((int)(r % 61) - 30) / 6.0f;
+        }
+        std::vector<double> sc((size_t)rows), one((size_t)rows, 1.0);
+        for (double& s : sc) s = dconf::kReqLo + (dconf::kReqHi - dconf::kReqLo) * (double)(rnd() % 9) / 8.0;
+        struct E { double p; int pos, row; };
+        std::vector<E> all;
+        for (int i = 0; i < rows; ++i) {
+            double pj = 1.0;
+            for (int j = 0; j < steps; ++j) {
+                const float x = L[(size_t)(i * pitch + j)];
+                if (std::isnan(x)) break;
+                pj *= 1.0 / (1.0 + std::exp(-(double)x));
+                all.push_back({ pj * sc[(size_t)i], j, i });
+            }
+        }
+        std::sort(all.begin(), all.end(), [](const E& a, const E& b) {
+            if (a.p != b.p) return a.p > b.p;
+            if (a.pos != b.pos) return a.pos < b.pos;
+            return a.row < b.row;
+        });
+        const int budget = (int)(rnd() % (uint64_t)(rows * steps + 3));
+        std::vector<int> want((size_t)rows, 0), k((size_t)rows, -1), k0((size_t)rows, -1), k1((size_t)rows, -1);
+        std::vector<double> pn((size_t)rows);
+        for (int e = 0; e < budget && e < (int)all.size(); ++e) ++want[(size_t)all[(size_t)e].row];
+        const int got = dconf::budget_counts(L.data(), rows, pitch, steps, budget, k.data(), pn.data(), sc.data());
+        CHECK_EQ(got, std::min(budget, (int)all.size()));
+        bool same = true, prefix = true, plain = true;
+        for (int i = 0; i < rows; ++i) same = same && k[(size_t)i] == want[(size_t)i];
+        for (int e = 0; e < budget && e < (int)all.size(); ++e) prefix = prefix && all[(size_t)e].pos < k[(size_t)all[(size_t)e].row];
+        dconf::budget_counts(L.data(), rows, pitch, steps, budget, k0.data(), pn.data());
+        dconf::budget_counts(L.data(), rows, pitch, steps, budget, k1.data(), pn.data(), one.data());
+        for (int i = 0; i < rows; ++i) {
+            plain = plain && k0[(size_t)i] == k1[(size_t)i];
+            if (k[(size_t)i] > k0[(size_t)i]) moved += k[(size_t)i] - k0[(size_t)i];
+        }
+        CHECK(same);
+        CHECK(prefix);
+        CHECK(plain);
+        ++planes;
+    }
+    CHECK_EQ(planes, (int64_t)3000);
+    CHECK(moved > 0);   /* the scales do move drafts across rows */
+    /* a worked case: two rows, P 0.881 / 0.731 at position 0; budget 1 -> row 0 plain, row 1 when row 1's ratio is
+     * 1.25 and row 0's 0.9 (0.914 > 0.793) */
+    const float a[2] = { 2.0f, 1.0f };
+    int kk[2];
+    double pp[2];
+    const double s[2] = { 0.9, 1.25 };
+    CHECK_EQ(dconf::budget_counts(a, 2, 1, 1, 1, kk, pp), 1);
+    CHECK(kk[0] == 1 && kk[1] == 0);
+    CHECK_EQ(dconf::budget_counts(a, 2, 1, 1, 1, kk, pp, s), 1);
+    CHECK(kk[0] == 0 && kk[1] == 1);
+}
+
+/* Lever VLR's instrument and ratios: a sequence's rho = (decayed taken + 2) / (decayed sum of P_j on its verified
+ * positions + 2); its verifies are counted by its rho class BEFORE the verify; req_ratios clamps; an unknown sequence
+ * is 1.0; the json carries jreq. */
+TEST(vlr_tracker_ratio_and_instrument) {
+    dconf::Tracker t;
+    const float lg[2] = { 0.0f, 0.0f };   /* sigmoid 0.5 -> P 0.5 (10), 0.25 (5) */
+    const int32_t e[3] = { 7, 8, 9 };
+    double r[3];
+    const uint64_t ids[3] = { 1, 2, 99 };
+    t.proposed(1, 1, lg, 2, nullptr, 0, 0, -1);
+    t.verified(1, 2, 2, 2, e, 3);   /* both taken: class of rho (0 + 2) / (0 + 2) = 1.0 -> 5; then t 2, p 0.75 */
+    t.req_ratios(ids, 3, r);
+    CHECK_EQ(r[0], dconf::kReqHi);   /* 1.4545 clamps to 1.4 */
+    CHECK_EQ(r[1], 1.0);             /* no record */
+    CHECK_EQ(r[2], 1.0);
+    t.proposed(1, 3, lg, 2, nullptr, 0, 0, -1);
+    t.verified(1, 4, 1, 0, e, 1);   /* class of 1.4545 -> 10; 1 verified (not taken), 1 not verified */
+    /* rho now (0.95 x 2 + 2) / (0.95 x 0.75 + 0.5 + 2) = 3.9 / 3.2125 */
+    t.req_ratios(ids, 1, r);
+    CHECK(std::fabs(r[0] - 3.9 / 3.2125) < 1e-12);
+    /* a sequence the head over-promises: every draft refused, P 0.982 -> rho falls, clamps at 0.6 */
+    const float hi[1] = { 4.0f };
+    for (int s = 0; s < 40; ++s) {
+        t.proposed(2, 10 + 2 * s, hi, 1, nullptr, 0, 0, -1);
+        t.verified(2, 11 + 2 * s, 1, 0, e, 1);
+    }
+    t.req_ratios(ids, 2, r);
+    CHECK_EQ(r[1], dconf::kReqLo);
+    const std::string j = t.json();
+    CHECK(j.find("\"jreq\": {\"decay\": 0.95, \"prior\": 2, \"lo\": 0.6, \"hi\": 1.4, \"cycles\": 0, \"moved\": 0") !=
+          std::string::npos);
+    /* class 5 (rho 1.0): seq 1's first verify (twentieths 10, 5 taken) + seq 2's first (19, refused); class 10 (rho
+     * 1.45): seq 1's second (10 verified refused, 5 not verified); class 0: seq 2's other 39 (rho 0.67, 0.51, ...) */
+    std::string want = "[";
+    for (int cl = 0; cl < dconf::kReqBins; ++cl) {
+        want += cl ? ", [" : "[";
+        for (int b = 0; b < 20; ++b) {
+            long long v[3] = { 0, 0, 0 };
+            if (cl == 5 && (b == 10 || b == 5)) { v[0] = 1; v[1] = 1; }
+            if (cl == 5 && b == 19) v[0] = 1;
+            if (cl == 10 && b == 10) v[0] = 1;
+            if (cl == 10 && b == 5) v[2] = 1;
+            if (cl == 0 && b == 19) v[0] = 39;
+            want += (b ? ", [" : "[") + std::to_string(v[0]) + ", " + std::to_string(v[1]) + ", " + std::to_string(v[2]) + "]";
+        }
+        want += "]";
+    }
+    CHECK_EQ(after(j, "c"), want + "]");
+    t.req_cycle(3);
+    t.req_cycle(0);
+    CHECK(t.json().find("\"cycles\": 2, \"moved\": 3") != std::string::npos);
+    /* host time of a VLR budget cycle at served shapes (engine_draft conf_gate: req_ratios over the rows, the plain order
+     * counted, the scaled order, req_cycle) against the plain cycle alone; a tracker holding 64 sequences */
+    {
+        dconf::Tracker u;
+        for (uint64_t s = 1; s <= 64; ++s) {
+            u.proposed(s, 1, lg, 2, nullptr, 0, 0, -1);
+            u.verified(s, 2, 2, (int)(s % 3), e, 3);
+        }
+        uint64_t hh = 0x2545F4914F6CDD1Dull;
+        static const int shapes[3][2] = { { 16, 2 }, { 32, 2 }, { 8, 4 } };
+        for (const auto& sh : shapes) {
+            const int rows = sh[0], steps = sh[1];
+            std::vector<float> L((size_t)(rows * steps));
+            for (float& x : L) { hh ^= hh << 13; hh ^= hh >> 7; hh ^= hh << 17; x = (float)((int)(hh % 601) - 300) / 100.0f; }
+            std::vector<uint64_t> id((size_t)rows);
+            for (int i = 0; i < rows; ++i) id[(size_t)i] = 1 + (uint64_t)i * 2;
+            std::vector<int> k((size_t)rows), k0((size_t)rows);
+            std::vector<double> pn((size_t)rows), sc((size_t)rows);
+            const int reps = 20000;
+            int64_t sink = 0;
+            auto t0 = std::chrono::steady_clock::now();
+            for (int r = 0; r < reps; ++r) sink += dconf::budget_counts(L.data(), rows, steps, steps, rows * 2, k.data(), pn.data());
+            auto t1 = std::chrono::steady_clock::now();
+            for (int r = 0; r < reps; ++r) {
+                u.req_ratios(id.data(), rows, sc.data());
+                dconf::budget_counts(L.data(), rows, steps, steps, rows * 2, k0.data(), pn.data());
+                sink += dconf::budget_counts(L.data(), rows, steps, steps, rows * 2, k.data(), pn.data(), sc.data());
+                u.req_cycle(0);
+            }
+            auto t2 = std::chrono::steady_clock::now();
+            const double a = std::chrono::duration<double, std::nano>(t1 - t0).count() / reps;
+            const double b = std::chrono::duration<double, std::nano>(t2 - t1).count() / reps;
+            fprintf(stderr, "    VLR cycle %d rows x %d steps, budget %d: plain %.0f ns, VLR %.0f ns (+%.0f ns) (%lld)\n", rows,
+                    steps, rows * 2, a, b, b - a, (long long)sink);
+        }
+    }
+    /* the joint beside it is unchanged by the instrument: seq 1's positions as tracker_joint counts them */
+    CHECK_EQ(after(t.json(), "joint").substr(0, 2), std::string("[["));
+}
+
 RAD_TEST_MAIN()

@@ -1111,6 +1111,12 @@ private:
     /* FAC's no-plane cycles (dspark_conf_rows above its bound): cycles re-spread, rows whose count moved, drafts */
     int64_t  conf_fac_np_ = 0, conf_fac_np_moved_ = 0, conf_fac_np_drafts_ = 0;
     std::vector<uint64_t> conf_fac_ids_;
+    /* Lever VLR (DRAFTER round 217; draft_conf.h): this cycle's dspark_conf carried + dconf::kReq -> a budget cycle ranks
+     * by the rows' sequences' running ratios (conf_req_scale_); conf_req_k0_ = the plain order's counts (counted only) */
+    bool     conf_req_ = false;
+    std::vector<uint64_t> conf_req_ids_;
+    std::vector<double>   conf_req_scale_;
+    std::vector<int>      conf_req_k0_;
     int  conf_gate();
     void dconf_commit(const StepPlan& plan, const StepOut& so, int step);
     int  issue_block_drafter(int step, StepOut& so);

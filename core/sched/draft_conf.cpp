@@ -76,12 +76,19 @@ int prefix_len(const float* logits, int n, const Policy& p) {
 
 static double sig(float x) { return 1.0 / (1.0 + std::exp(-(double)x)); }
 
-int budget_counts(const float* logits, int rows, int64_t pitch, int steps, int budget, int* k, double* pn) {
-    /* pn[i]: P of row i's next candidate (position k[i]); -1 when the row has none left. */
+static std::string fmt_num(double v) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%.4g", v);
+    return b;
+}
+
+int budget_counts(const float* logits, int rows, int64_t pitch, int steps, int budget, int* k, double* pn,
+                  const double* scale) {
+    /* pn[i]: P of row i's next candidate (position k[i]) x scale[i] (lever VLR); -1 when the row has none left. */
     for (int i = 0; i < rows; ++i) {
         k[i] = 0;
         const float x = steps > 0 ? logits[(int64_t)i * pitch] : 0.0f;
-        pn[i] = steps > 0 && !std::isnan(x) ? sig(x) : -1.0;
+        pn[i] = steps > 0 && !std::isnan(x) ? sig(x) * (scale ? scale[i] : 1.0) : -1.0;
     }
     int taken = 0;
     while (taken < budget) {
@@ -101,6 +108,20 @@ int budget_counts(const float* logits, int rows, int64_t pitch, int steps, int b
         pn[best] = std::isnan(x) ? -1.0 : pn[best] * sig(x);
     }
     return taken;
+}
+
+int req_strip(int v, bool* req) {
+    const bool f = v >= (int)kReq;
+    if (req) *req = f;
+    return f ? v - (int)kReq : v;
+}
+
+const double kReqEdges[kReqBins - 1] = { 0.70, 0.80, 0.88, 0.94, 0.98, 1.02, 1.06, 1.12, 1.20, 1.35 };
+
+int req_bin(double rho) {
+    int b = 0;
+    while (b < kReqBins - 1 && rho >= kReqEdges[b]) ++b;
+    return b;
 }
 
 int fac_strip(int v, bool* fac) {
@@ -225,16 +246,31 @@ void Tracker::verified(uint64_t seq, int step, int drafted, int accepted, const 
     /* Joint (round 116): every proposed position by P_j -- verified ones (taken or not), then the
      * ones this verify did not carry. */
     if (r.has_logits) {
-        double pj = 1.0;
+        /* lever VLR's instrument (round 217): the same positions by the sequence's ratio class BEFORE this verify
+         * (what a VLR budget would have ranked it by), then this verify's drafts fold into the decayed sums */
+        const int rb = req_bin((r.rq_t + kReqPrior) / (r.rq_p + kReqPrior));
+        double pj = 1.0, sp = 0.0;
+        int nt = 0;
         for (int j = 0; j < r.n_logits; ++j) {
             pj *= 1.0 / (1.0 + std::exp(-(double)r.logits[j]));
             const int b = twentieth(pj);
             if (j < drafted) {
                 ++jver_[j][b];
-                if (j < accepted) ++jhit_[j][b];
+                ++rver_[rb][b];
+                sp += pj;
+                if (j < accepted) {
+                    ++jhit_[j][b];
+                    ++rhit_[rb][b];
+                    ++nt;
+                }
             } else {
                 ++jsup_[j][b];
+                ++rsup_[rb][b];
             }
+        }
+        if (drafted > 0) {
+            r.rq_t = kReqDecay * r.rq_t + (double)nt;
+            r.rq_p = kReqDecay * r.rq_p + sp;
         }
     }
     if (r.n_alt <= 0) return;
@@ -287,6 +323,22 @@ void Tracker::load_split(bool split, bool hi) {
     if (hi) ++ls_hi_;
 }
 
+void Tracker::req_ratios(const uint64_t* seqs, int n, double* out) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (int i = 0; i < n; ++i) {
+        auto it = recs_.find(seqs[i]);
+        double rho = 1.0;
+        if (it != recs_.end()) rho = (it->second.rq_t + kReqPrior) / (it->second.rq_p + kReqPrior);
+        out[i] = rho < kReqLo ? kReqLo : rho > kReqHi ? kReqHi : rho;
+    }
+}
+
+void Tracker::req_cycle(int64_t moved) {
+    std::lock_guard<std::mutex> lk(mu_);
+    ++req_cycles_;
+    req_moved_ += moved;
+}
+
 std::string Tracker::json() const {
     std::lock_guard<std::mutex> lk(mu_);
     std::string o = "{\"conf\": {\"rows_bounded\": " + std::to_string(lg_bounded_) + ", \"rows_gated\": " +
@@ -321,7 +373,21 @@ std::string Tracker::json() const {
                  std::to_string(jsup_[j][b]) + "]";
         o += "]";
     }
-    o += "]}, \"shadow\": {\"n_alt\": " + std::to_string(sh_n_alt_) + ", \"len\": " + std::to_string(sh_len_) +
+    /* lever VLR (round 217): jreq [ratio class][twentieth] = [verified, taken, proposed unverified], positions pooled */
+    o += "], \"jreq\": {\"decay\": " + fmt_num(kReqDecay) + ", \"prior\": " + fmt_num(kReqPrior) + ", \"lo\": " +
+         fmt_num(kReqLo) + ", \"hi\": " + fmt_num(kReqHi) + ", \"cycles\": " + std::to_string(req_cycles_) +
+         ", \"moved\": " + std::to_string(req_moved_) + ", \"edges\": [";
+    for (int e = 0; e < kReqBins - 1; ++e) o += (e ? ", " : "") + fmt_num(kReqEdges[e]);
+    o += "], \"c\": [";
+    for (int c = 0; c < kReqBins; ++c) {
+        o += c ? ", [" : "[";
+        for (int b = 0; b < kJointBins; ++b)
+            o += (b ? ", [" : "[") + std::to_string(rver_[c][b]) + ", " + std::to_string(rhit_[c][b]) + ", " +
+                 std::to_string(rsup_[c][b]) + "]";
+        o += "]";
+    }
+    o += "]}";
+    o += "}, \"shadow\": {\"n_alt\": " + std::to_string(sh_n_alt_) + ", \"len\": " + std::to_string(sh_len_) +
          ", \"verifies\": " + std::to_string(sh_verifies_) + ", \"chain_accepted\": " + std::to_string(sh_chain_acc_) +
          ", \"p1_miss\": " + std::to_string(sh_p1_miss_) + ", \"zero_draft\": " + std::to_string(sh_zero_) +
          ", \"alt_hit\": [";

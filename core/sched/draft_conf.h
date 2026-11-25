@@ -66,8 +66,27 @@ int prefix_len(const float* logits, int n, const Policy& p);
  * row. P_j never rises along a row, so each row's share is a prefix; a NaN logit ends its row's
  * candidates. k[i] = row i's verify count; returns their sum (min(budget, the candidates)). `pn` is
  * scratch of `rows` doubles. Equal to sorting every candidate by (P desc, position, row) and taking
- * the first `budget` (a merge of the rows, no allocation). */
-int budget_counts(const float* logits, int rows, int64_t pitch, int steps, int budget, int* k, double* pn);
+ * the first `budget` (a merge of the rows, no allocation).
+ * Lever VLR (DRAFTER round 217): `scale` (may be null = today's order) multiplies every key of row i by scale[i] > 0 --
+ * the row's keys keep their order along the row (each share still a prefix), only the order ACROSS rows moves. */
+int budget_counts(const float* logits, int rows, int64_t pitch, int steps, int budget, int* k, double* pn,
+                  const double* scale = nullptr);
+
+/* Lever VLR (DRAFTER round 217; outside-1125-flare idea 5b: per-request recalibration of the cumulative confidence):
+ * a BUDGET value (VLV form 2 300..399, VLH 1000 x N + V, VLH2 10^7 x N2 + ...) + kReq (2 x 10^9) ranks the budget's
+ * candidates by rho_s x P_j in place of P_j, where rho_s is the sequence's own running calibration ratio
+ * (Tracker::req_ratios: its decayed taken drafts + kReqPrior over its decayed sum of P_j on verified positions +
+ * kReqPrior, clamped to [kReqLo, kReqHi]; 1 for a sequence with no verify yet). A sequence whose drafts the head has
+ * under-promised gets more of the budget, one it over-promised less. Exclusive with FAC (+ 10^9: the sum does not fit).
+ * Exact, rule A: it moves only how many drafts a verify carries. */
+enum { kReq = 2000000000 };
+/* `v` without the VLR flag; `req` (may be null) says whether it was set. */
+int req_strip(int v, bool* req);
+constexpr double kReqDecay = 0.95, kReqPrior = 2.0, kReqLo = 0.6, kReqHi = 1.4;
+/* the instrument's ratio classes: kReqEdges[i] is the lower edge of class i + 1 (class 0 below the first) */
+enum { kReqBins = 11 };
+extern const double kReqEdges[kReqBins - 1];
+int req_bin(double rho);
 
 /* Lever FAC (DRAFTER round 189): a dspark_conf value + kFac (10^9) is the same policy reading, under
  * RADIANCE_DRAFT_FORCE_AL (sched/force_al.h, the AgentX measurement form), the FORCED TABLE's own confidences in place
@@ -110,6 +129,10 @@ public:
     void load_gate(bool bounded, bool gated);
     /* lever VLH: a cycle under a load-split value (`split`), and whether it ran the budget side (`hi`) */
     void load_split(bool split, bool hi);
+    /* lever VLR: rho of `n` sequences into out[] (clamped; 1 for a sequence with no record), and a budget cycle that
+     * ranked by it: `moved` drafts sit on other rows than the plain P_j order would have put them (counted only) */
+    void req_ratios(const uint64_t* seqs, int n, double* out) const;
+    void req_cycle(int64_t moved);
     std::string json() const;
 
 private:
@@ -122,6 +145,7 @@ private:
         bool has_logits = false;
         int32_t alt[kMaxAlt * kMaxLen] = {};
         std::vector<Open> open;
+        double rq_t = 0.0, rq_p = 0.0;   /* lever VLR: decayed taken drafts and sum of P_j over its verified positions */
     };
     void close(const Open& o);
 
@@ -134,6 +158,10 @@ private:
     int64_t cuts_ = 0, cut_hist_[kMaxLen + 1] = {}, cut_drafts_ = 0, cut_full_ = 0;
     int64_t lg_bounded_ = 0, lg_gated_ = 0;     /* dspark_conf_rows: cycles under a bound, cycles above it */
     int64_t ls_split_ = 0, ls_hi_ = 0;          /* lever VLH: cycles under a load-split value, cycles on its budget side */
+    /* lever VLR's instrument (always counted, as joint): [the sequence's ratio class at the verify][twentieth of P_j] --
+     * verified, taken, proposed not verified (positions pooled); and the cycles ranked by rho, drafts moved */
+    int64_t rver_[kReqBins][kJointBins] = {}, rhit_[kReqBins][kJointBins] = {}, rsup_[kReqBins][kJointBins] = {};
+    int64_t req_cycles_ = 0, req_moved_ = 0;
     /* shadow */
     int64_t sh_verifies_ = 0, sh_chain_acc_ = 0, sh_p1_miss_ = 0, sh_zero_ = 0;
     int64_t sh_hit_[kMaxAlt] = {};

@@ -1270,6 +1270,9 @@ void note_lend_engine(int64_t state, int64_t lends, int64_t reclaims, int64_t le
 bool dspark_conf_value_ok(int v) {
     /* lever FAC (DRAFTER round 189, core/sched/draft_conf.h): any cutting value + 10^9 = that policy on the forced
      * table's logits under RADIANCE_DRAFT_FORCE_AL */
+    /* lever VLR (DRAFTER round 217, core/sched/draft_conf.h): a BUDGET value (300..399, VLH, VLH2) + 2 x 10^9 = that budget
+     * ranked by each sequence's running calibration ratio x P_j (not with FAC: the sum does not fit) */
+    if (v >= 2000000000) return v - 2000000000 >= 300 && v - 2000000000 < 1000000000 && dspark_conf_value_ok(v - 2000000000);
     if (v >= 1000000000) return v - 1000000000 != 0 && v - 1000000000 != 2 && dspark_conf_value_ok(v - 1000000000);
     return v == 0 || v == 1 || v == 2 || v == 101 || (v >= 5 && v <= 95) || (v >= 105 && v <= 195) ||
            (v >= 300 && v <= 399) ||   /* lever VLV form 2 (DRAFTER round 117) */
@@ -2057,7 +2060,9 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                               "the budget V2 from N2 decoded sequences, V1 from N1, the reference rule 1 below N1) or 2 "
                               "(observe: count, cut nothing); any of them but 0 / 2 + 1000000000 (lever FAC: under "
                               "RADIANCE_DRAFT_FORCE_AL that policy reads the forced table's confidences -- a budget "
-                              "spread evenly, the gate keeping what the table's conditionals clear)"
+                              "spread evenly, the gate keeping what the table's conditionals clear); a budget value (300..399, the VLH or VLH2 "
+                              "forms) + 2000000000 (lever VLR: that budget ranked by each sequence's running calibration "
+                              "ratio x its cumulative confidence)"
                             : "dspark_alt takes 1 (the shadow tree's branches, measured) or 0 (off)";
             return false;
         }
