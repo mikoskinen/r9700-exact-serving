@@ -701,6 +701,31 @@ TEST(qwen35_the_pass_cause_log_changes_no_logit_and_names_each_passes_cause) {
     CHECK_EQ(causes, n);
 }
 
+/* Qwen build lane, lever NRP (RADIANCE_FN4_PF_NOREC=<rows>): a pass of at least that many rows is issued live every time --
+ * never recorded, audited or played -- and changes no logit; smaller passes (decode, verify) record and play as before. Read
+ * on the pass-cause log: every logged pass of >= 64 rows says unkeyed:norec, and passes are still played below it. */
+TEST(qwen35_no_recording_of_big_passes_changes_no_logit_and_issues_them_live) {
+    std::string log;
+    check_recording_matches(world().qwen35, world().corpus,
+                            { "--max-num-batched-tokens", "256", "--max-num-seqs", "1",
+                              "--checkpoint-interval", "64" },
+                            { "RADIANCE_FN4_PF_NOREC=64", "RADIANCE_LOG_PASS_CAUSE=64" }, &log);
+    size_t big = 0, norec = 0;
+    for (size_t a = log.find("pass-cause step "); a != std::string::npos; a = log.find("pass-cause step ", a + 1)) {
+        const size_t e = log.find('\n', a);
+        const std::string ln = log.substr(a, e == std::string::npos ? std::string::npos : e - a);
+        const size_t t = ln.find(" n_tok ");
+        if (t == std::string::npos) continue;
+        const long long n = std::atoll(ln.c_str() + t + 7);
+        if (n < 64) continue;
+        ++big;
+        if (ln.find(": unkeyed:norec") != std::string::npos) ++norec;
+        else std::fprintf(stderr, "  NRP missed: %s\n", ln.c_str());
+    }
+    CHECK(big > 0);
+    CHECK_EQ(norec, big);
+}
+
 /* qfn-on-ds (Qwen loop round 18): RADIANCE_PF_TIMELINE=1 times a lone prefill's chunks with card-local events on rank 0's
  * stream (before / after each model pass, after the step's own sampler / snapshots / drafter) and prints one line a prompt at
  * its first token; it records events only and changes no logit. */

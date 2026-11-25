@@ -1837,6 +1837,18 @@ int Ctx::run_pass(const RadBatch* b) {
     }
     uint64_t pk_parts[kPassKeyParts] = {};
     int pk_why = kPassWhyKeyed;
+    /* Qwen build lane, lever NRP (RADIANCE_FN4_PF_NOREC=<rows> at start; unset / 0 = today): a pass of at least that many
+     * rows (a prefill piece, a staged MIXED pass, a history pass over a piece; never a decode / verify / draft pass at any
+     * served load) is issued live every time -- never recorded, audited or played. On the served form a big piece's 2nd and
+     * 3rd sightings cost +30..+45 ms over live (the recording, the audit; FINDINGS DEV notes 04:22 / 09:28) and its 4th, the
+     * first play, was not faster than live on gpu02 at aql_waitk 1 (q4r1 471 vs 454 / 472 ms). The same kernels issue in the
+     * same order either way (the audit's premise), so the bytes are today's. */
+    static const int64_t nrp = [] { const char* e = std::getenv("RADIANCE_FN4_PF_NOREC");
+                                    const long long v = e && *e ? std::atoll(e) : 0; return v > 0 ? (int64_t)v : (int64_t)0; }();
+    if (nrp > 0 && b->n_tok >= nrp) {
+        if (pcl) pass_cause_log(b, "unkeyed:norec", 0, nullptr);
+        bump(pc_unkeyed_); arch_step_(this, b); return RAD_OK;
+    }
     /* A pass the stager armed for is issued live: see runtime/stager.h. */
     if (!tape_on_ || staging_) {
         if (pcl) pass_cause_log(b, !tape_on_ ? "unkeyed:tape-off" : "unkeyed:stager", 0, nullptr);
