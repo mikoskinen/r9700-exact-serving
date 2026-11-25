@@ -5881,8 +5881,11 @@ static const RadConstraint cGemmW4A8Tiled[] = {
  * 36864. Above the skinny row by priority, so it takes the decode band; the skinny row keeps the
  * wider N up to M = 64 (from M = 9: the gemv row below takes M <= 8 at any N, and gemv_wide
  * M <= 64 where K % 128 == 0), the tiled row everything else. */
+/* The dtype `mxfp4a8d` (lever HMX96, DRAFTER round 222) is mxfp4a8's weight and operands asked of this row ALONE: no
+ * other row lists it, so a ranged M resolves to the decode kernel in every band -- one sum order a row at every M <= 128
+ * (its f32 output runs unsplit), where mxfp4a8's bands hand 1..8 rows to gemv and 9..64 to gemv_wide. */
 static const RadConstraint cGemmMxfp4A8Decode[] = {
-    C_LE("M", 128), C_LE("N", 36864), C_DIV("K", 64), C_DIV("N", 16), C_IN("dtype", "mxfp4a8"),
+    C_LE("M", 128), C_LE("N", 36864), C_DIV("K", 64), C_DIV("N", 16), C_IN("dtype", "mxfp4a8 mxfp4a8d"),
 };
 /* r4d_gemm_mxfp4a8_gemv. Entry point: M <= 8, N % 16, K % 64, no N bound (no counters). Above the
  * decode row by priority, so one stream's decode (M = 1 + the draft depth) takes it, at any N; the
@@ -9310,11 +9313,13 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
 
 { "gemm_mxfp4a8_decode", "gemm_nt_q", "gemm",
   "the OCP-MXFP4 GEMM for the DECODE band: split-K across workgroups with a fused last-arriver "
-  "reduction, the weight unpacked through LDS, streaming weight loads",
+  "reduction, the weight unpacked through LDS, streaming weight loads; dtype mxfp4a8d asks for "
+  "this row at every M",
   "M <= 128; N a multiple of 16; K a multiple of 64; the skinny kernel's fragment-order weight, "
   "[K/32][N] E8M0 exponents and per-row reference exponent; the split partial in the op's scratch",
   "e4m3 A with an f32 scale per row or per (row, 128), e2m1 W with an E8M0 scale per 32 K folded "
-  "into the element against a per-row reference, bf16 C, fp32 accumulate",
+  "into the element against a per-row reference, bf16 C (or f32 C on the (row, 128) grid, unsplit: "
+  "the same value unrounded), fp32 accumulate",
   RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_MXDEC,
   ROW(cGemmMxfp4A8Decode), ROW(tGemmMxfp4Decode), nullptr,
   nullptr, nullptr, r4d_rad_gemm_mxfp4a8_decode, r4d_rad_gemm_mxfp4a8_decode_scratch,

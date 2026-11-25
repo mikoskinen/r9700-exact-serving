@@ -46,6 +46,15 @@
 // s_prev / s_next at each boundary (ratio computed once per row into LDS from scales loaded a
 // boundary early). Each split's partial is converted to absolute units before it is written,
 // since splits end in different blocks.
+//
+// An f32 output (lever HMX96, DRAFTER round 222: the DSpark head's logits past gemv_wide's 64 rows,
+// which row_topk and the walk read as f32): the same float the bf16 store rounds, stored unrounded,
+// on the per-(row, 128) activation grid at M <= 128, and always UNSPLIT (KS 1 whatever the rule or
+// the tunables say): no split partial, so a row's value is its own K chain at every M (the slab
+// width and the fragment count do not move it: the k-steps meet the accumulator in the same order),
+// and the bf16 output's bits are the f32 output rounded to nearest even wherever the bf16 launch is
+// unsplit too. The dtype `mxfp4a8d` names this row alone (cGemmMxfp4A8Decode), so a caller that
+// wants one form at every row count -- one sum order a row whatever the batch -- asks for it.
 #include "r4d.h"
 #include "r4d_gemm_args.h"
 #include "r4d_common.h"
@@ -105,11 +114,18 @@ static __device__ __forceinline__ void mxd_rescale(v8f (&acc)[DTM], const float*
 // The split's result: written to C when the accumulator covers all of K, else as an fp32 partial
 // that the last block to arrive on this column block sums. `kb_end` is the block the split's last
 // slab ends in (ABLK: the scale the accumulators are carried in).
-template <int DTM, int DKS, bool ABLK>
+// One output element: bf16 (rounded as (__hip_bfloat16) rounds) or f32 (the same float, unrounded).
+template <typename CT>
+static __device__ __forceinline__ void mxd_put(CT* __restrict__ C, size_t i, float v) {
+  if constexpr (sizeof(CT) == 4) C[i] = v;
+  else C[i] = (__hip_bfloat16)v;
+}
+
+template <int DTM, int DKS, bool ABLK, typename CT = __hip_bfloat16>
 static __device__ __forceinline__ void mxd_epilogue(
     const v8f (&acc)[DTM], const float* __restrict__ As, int as_rs,
     const unsigned char* __restrict__ Wref, float* __restrict__ P, unsigned* __restrict__ cnt,
-    __hip_bfloat16* __restrict__ C, int M, int N, int ldc, int n0, int wave, int col, int kb8,
+    CT* __restrict__ C, int M, int N, int ldc, int n0, int wave, int col, int kb8,
     int ks, int kb_end, unsigned* s_last, float* sR) {
   constexpr int NTHR = R4D_MXD_DWN * 32, BND = R4D_MXD_DWN * 16;
   constexpr int ROWS = R4D_MXD_MTILE * DTM;
@@ -140,12 +156,19 @@ static __device__ __forceinline__ void mxd_epilogue(
 #pragma unroll
           for (int e = 0; e < 8; ++e)
             v[e] = ABLK ? acc[i][e] * sc[i] * rf[e] : acc[i][e] * rf[e] * sc[i];
-          mxd_u4 o;
-          o.x = bf16x2_rne_nan(v[0], v[1]);
-          o.y = bf16x2_rne_nan(v[2], v[3]);
-          o.z = bf16x2_rne_nan(v[4], v[5]);
-          o.w = bf16x2_rne_nan(v[6], v[7]);
-          *(mxd_u4*)(C + (size_t)m * ldc + nb) = o;
+          if constexpr (sizeof(CT) == 4) {
+            // the f32 output: the eight floats the bf16 pairs below round, as two 16-byte stores
+            mxd_f4* dst = (mxd_f4*)(C + (size_t)m * ldc + nb);
+            dst[0] = mxd_f4{v[0], v[1], v[2], v[3]};
+            dst[1] = mxd_f4{v[4], v[5], v[6], v[7]};
+          } else {
+            mxd_u4 o;
+            o.x = bf16x2_rne_nan(v[0], v[1]);
+            o.y = bf16x2_rne_nan(v[2], v[3]);
+            o.z = bf16x2_rne_nan(v[4], v[5]);
+            o.w = bf16x2_rne_nan(v[6], v[7]);
+            *(mxd_u4*)(C + (size_t)m * ldc + nb) = o;
+          }
         }
       }
     }
@@ -185,7 +208,7 @@ static __device__ __forceinline__ void mxd_epilogue(
       float sum = 0.f;
 #pragma unroll
       for (int k = 0; k < DKS; ++k) sum += P[((size_t)k * M + m) * N + nn];
-      C[(size_t)m * ldc + nn] = (__hip_bfloat16)(sum * rf * (ABLK ? 1.f : As[(size_t)m * as_rs]));
+      mxd_put<CT>(C, (size_t)m * ldc + nn, sum * rf * (ABLK ? 1.f : As[(size_t)m * as_rs]));
     }
   }
 }
@@ -208,13 +231,13 @@ constexpr int mxd_waves(int dbk, int dtm, bool ablk) {
 // activation, shared by the eight tiles, goes through LDS, double-buffered so a slab takes one
 // barrier. The next slab's activation and weight are loaded while this slab computes. The fold,
 // k-step and slab order, scale carry and epilogue are the one-fragment form's (below).
-template <int DBK, int DKS, int DTM, bool NT, bool ABLK>
+template <int DBK, int DKS, int DTM, bool NT, bool ABLK, typename CT = __hip_bfloat16>
 __global__ __launch_bounds__(R4D_MXD_DWN * 32) R4D_WAVES(mxd_waves(DBK, DTM, ABLK))
 void r4d_gemm_mxfp4a8_decode_kernel(
     const unsigned char* __restrict__ A, const float* __restrict__ As,
     const unsigned char* __restrict__ W, const unsigned char* __restrict__ Ws,
     const unsigned char* __restrict__ Wref, float* __restrict__ P, unsigned* __restrict__ cnt,
-    __hip_bfloat16* __restrict__ C, int M, int K, int N, int as_rs, int lda, int ldws,
+    CT* __restrict__ C, int M, int K, int N, int as_rs, int lda, int ldws,
     int ldc) {
   constexpr int DWN = R4D_MXD_DWN, BND = DWN * 16, NTHR = DWN * 32;
   constexpr int ROWS = R4D_MXD_MTILE * DTM;
@@ -333,8 +356,8 @@ void r4d_gemm_mxfp4a8_decode_kernel(
     __syncthreads();
   }
   const int kb_end = s_hi > s_lo ? (k_hi - 1) >> 7 : 0;
-  mxd_epilogue<DTM, DKS, ABLK>(acc, As, as_rs, Wref, P, cnt, C, M, N, ldc, n0, wave, col, kb8, ks,
-                               kb_end, &s_last, sR[0]);
+  mxd_epilogue<DTM, DKS, ABLK, CT>(acc, As, as_rs, Wref, P, cnt, C, M, N, ldc, n0, wave, col, kb8, ks,
+                                   kb_end, &s_last, sR[0]);
 }
 
 // The one-fragment form (M <= 16), every single-sequence verify step. Same tile, fold and split as
@@ -342,13 +365,13 @@ void r4d_gemm_mxfp4a8_decode_kernel(
 // loaded into registers while this slab computes, keeping loads in flight across barriers; a thread
 // takes four adjacent slots (one 16 B load); and each row's reference exponent is read once.
 // Bit-identical to the kernel above.
-template <int DBK, int DKS, bool NT, bool ABLK>
+template <int DBK, int DKS, bool NT, bool ABLK, typename CT = __hip_bfloat16>
 __global__ __launch_bounds__(R4D_MXD_DWN * 32) R4D_WAVES(DBK == 64 ? 16 : 12)
 void r4d_gemm_mxfp4a8_decode1_kernel(
     const unsigned char* __restrict__ A, const float* __restrict__ As,
     const unsigned char* __restrict__ W, const unsigned char* __restrict__ Ws,
     const unsigned char* __restrict__ Wref, float* __restrict__ P, unsigned* __restrict__ cnt,
-    __hip_bfloat16* __restrict__ C, int M, int K, int N, int as_rs, int lda, int ldws,
+    CT* __restrict__ C, int M, int K, int N, int as_rs, int lda, int ldws,
     int ldc) {
   constexpr int DTM = 1, VEC = 4;
   constexpr int DWN = R4D_MXD_DWN, BND = DWN * 16, NTHR = DWN * 32;
@@ -481,8 +504,8 @@ void r4d_gemm_mxfp4a8_decode1_kernel(
     __syncthreads();
   }
   const int kb_end = s_hi > s_lo ? (k_hi - 1) >> 7 : 0;
-  mxd_epilogue<DTM, DKS, ABLK>(acc, As, as_rs, Wref, P, cnt, C, M, N, ldc, n0, wave, col, kb8, ks,
-                               kb_end, &s_last, sR);
+  mxd_epilogue<DTM, DKS, ABLK, CT>(acc, As, as_rs, Wref, P, cnt, C, M, N, ldc, n0, wave, col, kb8, ks,
+                                   kb_end, &s_last, sR);
 }
 
 namespace {
@@ -564,7 +587,7 @@ long mxd_partial_bytes(int M, int N, int ks) {
 
 void mxd_launch(long a, long ascale, long wq, long ws, long wref, long c, int M, int K, int N,
                 int KS, int BK, int NT, int as_group, int as_rs, long stream, long scratch,
-                long scratch_bytes, int lda, int ldws, int ldc) {
+                long scratch_bytes, int lda, int ldws, int ldc, bool cf32 = false) {
   if (M < 1 || M > R4D_MXD_MTILE * R4D_MXD_MAX_TM)
     throw std::runtime_error("r4d gemm_mxfp4a8_decode: M must be 1..128");
   if (N < 16 || N % 16 || N > R4D_MXD_MAX_N)
@@ -574,7 +597,11 @@ void mxd_launch(long a, long ascale, long wq, long ws, long wref, long c, int M,
   if (as_group != 0 && as_group != 128)
     throw std::runtime_error("r4d gemm_mxfp4a8_decode: the activation scale is per row or per "
                              "128 of K");
-  const MxdPlan pl = mxd_plan(M, K, N, KS, BK, NT);
+  if (cf32 && as_group != 128)
+    throw std::runtime_error("r4d gemm_mxfp4a8_decode: an f32 output takes the per-(row, 128) "
+                             "activation scale grid");
+  // the f32 output runs unsplit at every M (see the header): KS 1 whatever the rule or the tunables say
+  const MxdPlan pl = mxd_plan(M, K, N, cf32 ? 1 : KS, BK, NT);
   const int ks = pl.ks, bk = pl.bk;
   if (ks != 1 && ks != 2 && ks != 4 && ks != 8 && ks != 16)
     throw std::runtime_error("r4d gemm_mxfp4a8_decode: KS must be 1, 2, 4, 8 or 16");
@@ -597,6 +624,29 @@ void mxd_launch(long a, long ascale, long wq, long ws, long wref, long c, int M,
   auto Zp = (const unsigned char*)ws;
   auto Rp = (const unsigned char*)wref;
   auto Cp = (__hip_bfloat16*)c;
+  if (cf32) {
+    // ks is 1 here (mxd_plan's KS 1; its K % slab fix-up doubles only a split of 2) and ablk holds
+    if (ks != 1) throw std::runtime_error("r4d gemm_mxfp4a8_decode: the f32 output's launch is split");
+    auto Cf = (float*)c;
+#define MXF_L(BK_, TM_, NT_)                                                                     \
+  hipLaunchKernelGGL((r4d_gemm_mxfp4a8_decode_kernel<BK_, 1, TM_, NT_, true, float>), grid,     \
+                     block, 0, st, Ap, Sp, Wp, Zp, Rp, P, cnt, Cf, M, K, N, as_rs, lda, ldws, ldc)
+#define MXF_L1(BK_, NT_)                                                                         \
+  hipLaunchKernelGGL((r4d_gemm_mxfp4a8_decode1_kernel<BK_, 1, NT_, true, float>), grid, block,  \
+                     0, st, Ap, Sp, Wp, Zp, Rp, P, cnt, Cf, M, K, N, as_rs, lda, ldws, ldc)
+#define MXF_TM(BK_, NT_)                                                                         \
+  { switch (tm) { case 1: MXF_L1(BK_, NT_); break; case 2: MXF_L(BK_, 2, NT_); break;          \
+                  case 3: MXF_L(BK_, 3, NT_); break; case 4: MXF_L(BK_, 4, NT_); break;        \
+                  case 5: MXF_L(BK_, 5, NT_); break; case 6: MXF_L(BK_, 6, NT_); break;        \
+                  case 7: MXF_L(BK_, 7, NT_); break; default: MXF_L(BK_, 8, NT_); break; } }
+#define MXF_NT(BK_) { if (nt) MXF_TM(BK_, true) else MXF_TM(BK_, false) }
+    if (bk == 64) MXF_NT(64) else MXF_NT(128)
+#undef MXF_NT
+#undef MXF_TM
+#undef MXF_L1
+#undef MXF_L
+    return;
+  }
 #define MXD_L(BK_, KS_, TM_, NT_, AB_)                                                         \
   hipLaunchKernelGGL((r4d_gemm_mxfp4a8_decode_kernel<BK_, KS_, TM_, NT_, AB_>), grid, block, 0, \
                      st, Ap, Sp, Wp, Zp, Rp, P, cnt, Cp, M, K, N, as_rs, lda, ldws, ldc)
@@ -639,7 +689,6 @@ extern "C" int r4d_rad_gemm_mxfp4a8_decode(const RadArgs* a, RadStream s) {
     int rc = gemm_ops(a, &g, 1, /*parts=*/1);
     if (rc != RAD_OK) return rc;
     if (g.N < 16 || g.N % 16) return R4D_NO(RAD_E_SHAPE);
-    if (g.y->dtype == RAD_F32) return R4D_NO(RAD_E_DTYPE);   /* f32 C is gemm_mxfp4a8_gemv(_wide)'s alone (lever HMX) */
     if (!g.ascale || !g.bref) return R4D_NO(RAD_E_INVAL);
     MxParts mp;
     rc = mx_parts(a, &g, &mp);
@@ -649,6 +698,11 @@ extern "C" int r4d_rad_gemm_mxfp4a8_decode(const RadArgs* a, RadStream s) {
     int as_group = 0, as_rs = 1;
     rc = mx_ascale_grid(g, &as_group, &as_rs, mp.n);
     if (rc != RAD_OK) return rc;
+    /* lever HMX96 (DRAFTER round 222): an f32 output (the DSpark head's logits) on the (row, 128) grid, unsplit (the
+     * header); bf16 otherwise, as before */
+    const bool cf32 = g.y->dtype == RAD_F32;
+    if (!cf32 && g.y->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    if (cf32 && as_group != 128) return R4D_NO(RAD_E_DTYPE);
     R4dMxDecCfg t;
     r4d_cfg_mxfp4_decode(a, &t);
     const long long kb = (g.K + 127) / 128;
@@ -657,10 +711,10 @@ extern "C" int r4d_rad_gemm_mxfp4a8_decode(const RadArgs* a, RadStream s) {
         R4D_TRY("gemm_mxfp4a8_decode",
             mxd_launch(r4d_addr(g.a) + p * g.K, r4d_addr(g.ascale) + (long)(p * kb * 4),
                        r4d_addr(g.b) + n0 * g.K / 2, r4d_addr(g.bscale) + n0,
-                       r4d_addr(g.bref) + n0, r4d_addr(g.y) + n0 * 2,
+                       r4d_addr(g.bref) + n0, r4d_addr(g.y) + n0 * (cf32 ? 4 : 2),
                        (int)g.M, (int)g.K, (int)np, t.ks, t.bk, t.nt, as_group, as_rs,
                        (long)(uintptr_t)s, (long)(uintptr_t)a->scratch, (long)a->scratch_bytes,
-                       (int)(mp.lda ? mp.lda : g.K), (int)g.N, (int)g.N));
+                       (int)(mp.lda ? mp.lda : g.K), (int)g.N, (int)g.N, cf32));
     }
     return RAD_OK;
 }

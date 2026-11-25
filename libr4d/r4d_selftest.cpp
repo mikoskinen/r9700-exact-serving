@@ -17781,7 +17781,11 @@ static void mx_perf(const Plugin& pl, int64_t N, int64_t K, int64_t M, int iters
         /* lever HMX (DRAFTER round 178), R4D_MXD_F32=1: the gemv row's f32 output (the DSpark head's logits) on the same
          * operands -- every value's round-to-nearest-even bf16 = the bf16 output's bits; rows 0 .. m - 1 of an m-row launch
          * = the M-row launch's (m = 1 .. M) -- then its time beside the bf16 row's above. */
-        if (!std::strcmp(row, "gemm_mxfp4a8_gemv") && std::getenv("R4D_MXD_F32") && K % 128 == 0 && M <= 64) {
+        /* lever HMX96 (DRAFTER round 222): the same checks on the decode row's f32 output (always unsplit) at M <= 128, plus a
+         * repeat of the M-row launch -- the form dtype mxfp4a8d asks for at every row count. */
+        const bool dec32 = !std::strcmp(row, "gemm_mxfp4a8_decode") && M <= 128;
+        if ((dec32 || (!std::strcmp(row, "gemm_mxfp4a8_gemv") && M <= 64)) && std::getenv("R4D_MXD_F32") && K % 128 == 0) {
+            const char* tag = dec32 ? "HMX96 decode" : "HMX";
             void* d_y32 = dalloc((size_t)(M * N * 4));
             if (!d_y32) { std::printf("  f32: hipMalloc failed\n"); continue; }
             auto run = [&](int64_t m, bool f32) -> int {
@@ -17789,7 +17793,8 @@ static void mx_perf(const Plugin& pl, int64_t N, int64_t K, int64_t M, int iters
                 t[0] = T(d_a, RAD_F8E4M3, { m, K });
                 t[1] = T(d_s, RAD_F32, { m, nkb });
                 t[4] = f32 ? T(d_y32, RAD_F32, { m, N }) : T(d_y, RAD_BF16, { m, N });
-                std::vector<RadParam> q = { PI("M", m), PI("N", N), PI("K", K), PI("group", 32), PS("dtype", "mxfp4a8") };
+                std::vector<RadParam> q = { PI("M", m), PI("N", N), PI("K", K), PI("group", 32),
+                                            PS("dtype", dec32 ? "mxfp4a8d" : "mxfp4a8") };
                 RadArgs a;
                 std::memset(&a, 0, sizeof(a));
                 a.t = t.data(); a.n_t = (int)t.size();
@@ -17802,14 +17807,23 @@ static void mx_perf(const Plugin& pl, int64_t N, int64_t K, int64_t M, int iters
             std::vector<float> yf((size_t)(M * N)), ym((size_t)(M * N));
             int rc = run(M, false);
             if (rc == RAD_OK) { st_memcpy(yb.data(), d_y, yb.size() * 2, hipMemcpyDeviceToHost); rc = run(M, true); }
-            if (rc != RAD_OK) { ok("HMX f32 output: launches", false, "rc " + std::to_string(rc)); continue; }
+            if (rc != RAD_OK) { ok((std::string(tag) + " f32 output: launches").c_str(), false, "rc " + std::to_string(rc)); continue; }
             st_memcpy(yf.data(), d_y32, yf.size() * 4, hipMemcpyDeviceToHost);
             int64_t bad = 0, nz = 0;
             for (size_t i = 0; i < yf.size(); ++i) { bad += h_to_bf16(yf[i]) != yb[i]; nz += yf[i] != 0.f; }
-            char nm[160];
-            std::snprintf(nm, sizeof nm, "HMX f32 C rounds to the bf16 C, N=%lld K=%lld M=%lld (%lld values, %lld non-zero)",
-                          (long long)N, (long long)K, (long long)M, (long long)yf.size(), (long long)nz);
+            char nm[200];
+            std::snprintf(nm, sizeof nm, "%s f32 C rounds to the bf16 C, N=%lld K=%lld M=%lld (%lld values, %lld non-zero)",
+                          tag, (long long)N, (long long)K, (long long)M, (long long)yf.size(), (long long)nz);
             ok(nm, bad == 0, std::to_string(bad) + " differ");
+            if (dec32) {
+                int64_t rbad = 0;
+                if (run(M, true) == RAD_OK) {
+                    st_memcpy(ym.data(), d_y32, ym.size() * 4, hipMemcpyDeviceToHost);
+                    rbad = std::memcmp(ym.data(), yf.data(), ym.size() * 4) != 0;
+                } else rbad = 1;
+                std::snprintf(nm, sizeof nm, "%s f32 C: a repeat of the %lld-row launch is the same bits", tag, (long long)M);
+                ok(nm, rbad == 0, "repeat differs");
+            }
             int64_t mbad = 0, mrun = 0;
             for (int64_t m = 1; m < M; ++m) {
                 if (run(m, true) != RAD_OK) { ++mbad; continue; }
@@ -17817,8 +17831,8 @@ static void mx_perf(const Plugin& pl, int64_t N, int64_t K, int64_t M, int iters
                 st_memcpy(ym.data(), d_y32, (size_t)(m * N) * 4, hipMemcpyDeviceToHost);
                 mbad += std::memcmp(ym.data(), yf.data(), (size_t)(m * N) * 4) != 0;
             }
-            std::snprintf(nm, sizeof nm, "HMX f32 C: rows of an m-row launch = the %lld-row launch's, m = 1..%lld (%lld launches)",
-                          (long long)M, (long long)(M - 1), (long long)mrun);
+            std::snprintf(nm, sizeof nm, "%s f32 C: rows of an m-row launch = the %lld-row launch's, m = 1..%lld (%lld launches)",
+                          tag, (long long)M, (long long)(M - 1), (long long)mrun);
             ok(nm, mbad == 0, std::to_string(mbad) + " launches differ");
             std::vector<RadTensor> t32 = ts;
             t32[4] = T(d_y32, RAD_F32, { M, N });
