@@ -360,6 +360,13 @@ public:
     bool note_long_bg_locked(int64_t rows) { long_bg_rows_ += rows; return long_bg_n_++ == 0; }
     void note_long_held_locked() { ++long_held_; }
     void note_long_home_locked() { ++long_home_; }
+    /* tp8 loop D127 (lever LBL, fn4 pp_lbp + 4; QUEUE P102 (b)): a decode lane's LAST chunk (a token-producing entry) of a prompt whose LBG
+     * pieces are in flight -- under LBL its walk lent pieces (one count a plan; kLblTok: of them, the first-token piece) or it was held for
+     * a BG lane (one count a plan); kLblHome: planned home beside the lane's decode rows as today's MIXED last chunk (LBL off; counted
+     * either way, printed with LBL's line); with NOTHING of it in flight (M8's turn, either way): kLblM8 lent whole (M8 / its D11 hold),
+     * kLblIdleHome kept home beside decode rows (no BG lane had room: the case LBL leaves as today) */
+    enum { kLblLent, kLblTok, kLblHeld, kLblHome, kLblM8, kLblIdleHome, kLblN };
+    void note_lbl_locked(int k) { if (k >= 0 && k < kLblN) ++lbl_n_[k]; }
     /* tp8 loop R79 (lever LBT, fn4 pp_long_bg + 16): chunks a decode lane planned through its --prefill-interleave hold for the idle BG
      * lanes (one count a planned entry), of them the ones that lent >= 1 piece (their pieces / rows; also counted in LBG's), and the
      * ones dropped with nothing lent (a refusal, or another such entry took the idle lanes first) */
@@ -448,6 +455,7 @@ public:
         /* tp8 loop P77 (lever RBH): plans a restore entry was held for a BG lane, held restores later lent / run home, the hold's pins
          * taken / released (equal once nothing is held) */
         int64_t rbh_held = 0, rbh_lent = 0, rbh_home = 0, rbh_pins = 0, rbh_unpins = 0;
+        int64_t lbl[kLblN] = {};   /* tp8 loop D127 (lever LBL): note_lbl_locked's counts */
     };
     Counts counts() const {
         std::lock_guard<std::mutex> lk(*mu_);
@@ -515,6 +523,7 @@ public:
         c.rbh_home = rbh_home_;
         c.rbh_pins = rbh_pins_;
         c.rbh_unpins = rbh_unpins_;
+        for (int k = 0; k < kLblN; ++k) c.lbl[k] = lbl_n_[k];
         return c;
     }
     void note_lent_locked(int64_t rows, bool tok) { rows_ += rows; if (tok) ++tok_; }
@@ -548,6 +557,7 @@ private:
     int64_t wsl_bound_ = 0;                               /* tp8 loop P80 (lever WSL) */
     int64_t rbg_whole_ = 0, rbg_long_ = 0, rbg_done_ = 0, rbg_back_ = 0;   /* tp8 loop P67 (lever RBG) */
     int64_t rbh_held_ = 0, rbh_lent_ = 0, rbh_home_ = 0, rbh_pins_ = 0, rbh_unpins_ = 0;   /* tp8 loop P77 (lever RBH) */
+    int64_t lbl_n_[kLblN] = {};             /* tp8 loop D127 (lever LBL) */
     int64_t long_hold_ms_ = 5000;           /* RADIANCE_PP_LONG_BG_HOLD_MS (long_hold_ms, tp8 loop P59b) */
     bool    span_on_ = true;                /* RADIANCE_PP_SPAN (span_on) */
     int64_t span_tail_ = 0;                 /* RADIANCE_PP_SPAN_TAIL (span_tail) */

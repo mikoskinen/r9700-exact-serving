@@ -1336,6 +1336,20 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
                  "pool / a card", fn4::pp_long_bg(), fn4::long_bg_lba_rows(fn4::pp_long_bg()), (long long)c.lba_plans,
                  (long long)c.lba_rows, (long long)c.lba_lent, (long long)c.lba_held, (long long)c.lba_asked, (long long)c.lba_adm,
                  (long long)c.lba_rows_adm, (long long)c.lba_no, (long long)c.lba_room);
+    {   /* tp8 loop D127 (lever LBL, fn4 pp_lbp + 4): its line once on or once it acted; RADIANCE_PP_LBL_TEST_LINE=1 (host tests) prints it
+         * with LBL off too, so a control arm shows its last chunks planned home beside decode rows */
+        static const bool test_line = [] {
+            const char* e = std::getenv("RADIANCE_PP_LBL_TEST_LINE");
+            return e && e[0] == '1' && !e[1];
+        }();
+        if (fn4::lbp_lbl(fn4::pp_lbp()) || c.lbl[LaneSet::kLblLent] || c.lbl[LaneSet::kLblHeld] || test_line)
+            RAD_INFO("two-node pipeline: lever LBL (fn4 pp_lbp %d now, + 4 = on, tp8 loop D127): last chunks of prompts with LBG pieces in "
+                     "flight -- %lld plans lent them through LBG's walk (%lld of them the first-token piece), %lld plans held one for an "
+                     "idle BG lane, %lld planned home beside decode rows (a MIXED last chunk: LBL off); with nothing of it in flight "
+                     "(M8's turn, LBL or not): %lld lent whole, %lld kept home beside decode rows (no BG lane's room)", fn4::pp_lbp(),
+                     (long long)c.lbl[LaneSet::kLblLent], (long long)c.lbl[LaneSet::kLblTok], (long long)c.lbl[LaneSet::kLblHeld],
+                     (long long)c.lbl[LaneSet::kLblHome], (long long)c.lbl[LaneSet::kLblM8], (long long)c.lbl[LaneSet::kLblIdleHome]);
+    }
     if (fn4::pp_snap_head() > 0 || snap_head_saves_ > 0)   /* tp8 loop P70 */
         RAD_INFO("two-node pipeline: lever SNH (fn4 pp_snap_head %d now, tp8 loop P70): %lld follow-up turns' snapshots saved by node "
                  "part -- head-layer rows [0, %d) behind the head, the rest behind the tail -- so the chunk after each was lent before the "
@@ -2514,7 +2528,7 @@ int Engine::step_loop_lanes() {
         pp_relay_mask_ = 0;
         if (relay)
             for (int l = 1; l < lanes_.decode_n() && l < 32; ++l) pp_relay_mask_ |= 1u << l;
-        const int lbp_v = fn4::pp_lbp();   /* tp8 loop PREFILL round 97: 2 = lever LBO (SRB's order) */
+        const int lbp_v = fn4::lbp_pull_form(fn4::pp_lbp());   /* tp8 loop PREFILL round 97: 2 = lever LBO (SRB's order); D127: + 4 = LBL */
         const bool lbp_on = (lbp_v == 1 || lbp_v == 2) && lanes_.bg_lane() >= 0;   /* tp8 build lane LBP */
         if (lbp_on) lbp_seen = true;
         std::vector<int> todo;

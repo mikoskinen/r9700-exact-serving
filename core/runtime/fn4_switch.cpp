@@ -590,12 +590,12 @@ int env_pp_kvf() {
     return env;
 }
 
-/* tp8 build lane (lever LBP): RADIANCE_PP_LBP at start, 1 = on, 2 = on in SRB's order (tp8 loop PREFILL round 97, lever LBO); anything
- * else, or unset, is 0 = today. */
+/* tp8 build lane (lever LBP): RADIANCE_PP_LBP at start, 1 = on, 2 = on in SRB's order (tp8 loop PREFILL round 97, lever LBO); + 4 =
+ * lever LBL (tp8 loop D127: 4 / 5 / 6 = LBL alone / with LBP / with LBO); anything else, or unset, is 0 = today. */
 int env_pp_lbp() {
     static const int env = [] {
         const char* e = std::getenv("RADIANCE_PP_LBP");
-        return e && (e[0] == '1' || e[0] == '2') && e[1] == 0 ? e[0] - '0' : 0;
+        return e && (e[0] == '1' || e[0] == '2' || e[0] == '4' || e[0] == '5' || e[0] == '6') && e[1] == 0 ? e[0] - '0' : 0;
     }();
     return env;
 }
@@ -2321,11 +2321,13 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kPpLbp) {             /* tp8 build lane LBP: the leader's lanes loop, read at every planning round */
-        if (v < 0 || v > 2) {
+        if (v < 0 || v > 6 || v == 3) {
             if (err) *err = "pp_lbp takes 0 (today) or 1 (lever LBP, tp8 build lane: an idle BG lane about to plan first takes the next LBG "
                             "piece of a running prompt from its home decode lane, not at the home's next plan; needs pp_long_bg > 0) or 2 "
                             "(LBP in SRB's order: the running LBG prompt with the fewest rows left over the decode lanes first; tp8 loop "
-                            "PREFILL round 97, lever LBO)";
+                            "PREFILL round 97, lever LBO), each + 4 for lever LBL (tp8 loop D127: the last chunk of a prompt whose LBG "
+                            "pieces are in flight goes through LBG's walk -- lent to an idle BG lane or held -- never home beside decode "
+                            "rows): 4, 5 or 6";
             return false;
         }
         return true;
