@@ -17800,3 +17800,187 @@ TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
         CHECK(named);
     }
 }
+
+/* tp8 loop D114 (DECODE round 101): lever KVRAM FOLDED onto the DECODE tip -- the KVRAM track cut its branch at ds41-pp-dev 8a5f22f5, so
+ * nothing tested it beside what the tip added since: D104's slab rows + NBT, D109 / SSQ, D110 + PCE, D111 / LSO's card form, D113 (DHA:
+ * a held BG head takes its residency records when it goes, in issue order). The stand-in's kv_attn host-backed (RADIANCE_LLAMA_TEST_KVRAM=1
+ * + RADIANCE_KVRAM=1, both nodes), a 256-token slot cache on the "card" (prefills evict, decode rows read the mirror in place),
+ * RADIANCE_KVRAM_VERIFY=1 (every step, both nodes: every resident slot = its mirror rows).
+ * (0) KL recordings of the corpus (tokens, log-probabilities, top tokens, rows: byte for byte) vs ONE PLAIN PROCESS WITHOUT ANY ENV (the
+ *     published program): KVRAM one process, W(1,3) one lane, W(2,4) two lanes, W(1,3) three lanes (the wrap-around cut).
+ * (1) Through the server, d113's bed (six-layer llama, W(2,4) 4 lanes BG 2, segments paced 15 ms, the KV copy + its check, today's AgentX
+ *     set incl. NBT + D47 rows 2 / 2, the seat valve, UNR3, tape cap) + KVRAM: DHA (pp_lead_seg 2097152), LSO's card form + DHA, DHA with
+ *     the check every 16 steps (decode heads pass held BG heads); and 3 lanes BG 1 at the wrap-around cut W(1,3) with the AgentX set + PCE 16.
+ * Claims: identical recordings; every request = one plain process's tokens; KV-copy checks > 0 with 0 differ; no E line; both nodes exit 0;
+ * every verify clean (and some ran); the kvram stop line with promotions > 0; DHA's held heads all issued, > 0 over its arms. Negative
+ * controls, each caught: the KL one-process arm with libref's writer skipping the mirror (RADIANCE_KVRAM_TEST_MUT=3), the DHA arm with a
+ * promotion's copy skipped (MUT=1). */
+TEST(d114_kvram_folded_beneath_the_tips_levers_keeps_one_process_tokens_and_recordings) {
+    REQUIRE(world().ok);
+    REQUIRE(world6().ok);
+    auto verify_counts = [](const std::string& lg, size_t* ok, size_t* bad) {
+        *ok += count_of(lg, "every slot = its mirror rows");
+        *bad += count_of(lg, "are NOT their mirror rows");
+    };
+    {
+        tiny::TempDir d("pp_d114");
+        World& w = world();
+        const std::string one = record_single(d / "single");
+        REQUIRE(!one.empty());
+        const std::vector<std::string> kv = { "RADIANCE_KVRAM=1", "RADIANCE_LLAMA_TEST_KVRAM=1", "RADIANCE_KVRAM_SLOT_TOKENS=256",
+                                              "RADIANCE_KVRAM_TOKENS=4096", "RADIANCE_KVRAM_VERIFY=1", "RADIANCE_KVRAM_TAIL=2" };
+        {
+            std::string log;
+            const std::string out = d / "single-kvram";
+            const int st = tiny::run(engine_argv(w.llama_rad, cat({ "--kld-record", out, "--kld-corpus", w.corpus }, shape())),
+                                     engine_env(kv), &log, 240);
+            std::string why;
+            const bool same = st == 0 && same_recording(one, out, &why);
+            size_t ok = 0, bad = 0;
+            verify_counts(log, &ok, &bad);
+            const bool on = log.find("kvram: host-backed KV groups on (RADIANCE_KVRAM=1)") != std::string::npos;
+            fprintf(stderr, "    D114 KL one process + KVRAM: %s%s (exit %d; KVRAM line %d, verify %zu clean / %zu differing)\n", same ? "identical" : "DIFFERENT ",
+                    same ? "" : why.c_str(), st, (int)on, ok, bad);
+            if (!same) fprintf(stderr, "%s\n", tail(log, 30).c_str());
+            CHECK(same);
+            CHECK(on);
+            CHECK(ok > 0);
+            CHECK_EQ(bad, (size_t)0);
+        }
+        {   /* negative control: libref's writer skips the mirror (RADIANCE_KVRAM_TEST_MUT=3) -- the recording or a verify must show it */
+            std::string log;
+            const std::string out = d / "single-kvram-ctl3";
+            const int st = tiny::run(engine_argv(w.llama_rad, cat({ "--kld-record", out, "--kld-corpus", w.corpus }, shape())),
+                                     engine_env(cat(kv, { "RADIANCE_KVRAM_TEST_MUT=3" })), &log, 240);
+            std::string why;
+            const bool same = st == 0 && same_recording(one, out, &why);
+            size_t ok = 0, bad = 0;
+            verify_counts(log, &ok, &bad);
+            fprintf(stderr, "    D114 KL one process + KVRAM ctl 3 (the writer skips the mirror): %s (exit %d; verify %zu clean / %zu differing)\n",
+                    same && bad == 0 ? "NOT CAUGHT" : "caught", st, ok, bad);
+            CHECK(!same || bad > 0);
+        }
+        const std::vector<std::string> lanes3 = { "--max-num-seqs", "6", "--pp-lanes", "3" };
+        struct KArm { const char* cut; const std::vector<std::string>* lanes; const char* what; };
+        const std::vector<std::string> none;
+        for (const KArm& a : { KArm{ "1,3", &none, "one lane" }, KArm{ "2,4", &kLanes2, "two lanes" }, KArm{ "1,3", &lanes3, "three lanes" } }) {
+            const std::string out = d / (std::string("pp-kv-") + a.cut + "-" + std::to_string(a.lanes->size()));
+            const PipeRun pr = record_pipeline(out, a.cut, kv, *a.lanes, *a.lanes, kv);
+            std::string why;
+            const bool same = pr.leader == 0 && pr.follower == 0 && same_recording(one, out, &why);
+            size_t ok = 0, bad = 0;
+            verify_counts(pr.llog, &ok, &bad);
+            verify_counts(pr.flog, &ok, &bad);
+            const size_t el = count_of(pr.llog, "\nE ") + count_of(pr.flog, "\nE ");
+            fprintf(stderr, "    D114 KL W(%s) %s + KVRAM on both nodes: %s%s (exits %d / %d; verify %zu clean / %zu differing; E %zu)\n", a.cut, a.what,
+                    same ? "identical" : "DIFFERENT ", same ? "" : why.c_str(), pr.leader, pr.follower, ok, bad, el);
+            if (!same || bad || el) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(pr.llog).c_str(), tail(pr.flog).c_str());
+            CHECK(same);
+            CHECK(ok > 0);
+            CHECK_EQ(bad, (size_t)0);
+            CHECK_EQ(el, (size_t)0);
+        }
+    }
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "256", "--max-model-len", "4096" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        one.model = world6().llama_rad;
+        REQUIRE(one.start("", ext));
+        ref = d95_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    REQUIRE(!ref.empty());
+    const std::vector<std::string> agx = { "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_SNAP_HEAD=1", "RADIANCE_PP_WAIT_STEAL=770",
+                                           "RADIANCE_SCHED_ADMIT_GATE=29", "RADIANCE_PC_WALK_SKIP=1", "RADIANCE_PC_KEEP=17", "RADIANCE_PC_MISS=1",
+                                           "RADIANCE_PREFIX_EXACT=5", "RADIANCE_SCHED_BI_SRPT=20000", "RADIANCE_SCHED_SRB_SEAT=1",
+                                           "RADIANCE_STEP_NULL_BT=1", "RADIANCE_PP_BG_ROWS=2", "RADIANCE_PP_LANE_ROWS=2",
+                                           "RADIANCE_PREFIX_UNREST=3", "RADIANCE_TAPE_CAP=256" };
+    const std::vector<std::string> kv = { "RADIANCE_KVRAM=1", "RADIANCE_LLAMA_TEST_KVRAM=1", "RADIANCE_KVRAM_SLOT_TOKENS=256",
+                                          "RADIANCE_KVRAM_TOKENS=32768", "RADIANCE_KVRAM_VERIFY=1", "RADIANCE_KVRAM_TAIL=2" };
+    struct Arm { const char* name; const char* cut; int lanes, bg; int form; int kvc; bool pce; int mut = 0; };
+    long long held_all = 0, promoted_all = 0;
+    int caught = -1;
+    for (const Arm a : { Arm{ "dha", "2,4", 4, 2, 2097152, 1, false }, Arm{ "lso+dha", "2,4", 4, 2, 1572866 + 2097152, 1, false },
+                         Arm{ "dha-kv16", "2,4", 4, 2, 2097152, 16, false }, Arm{ "l3-pce", "1,3", 3, 1, 0, 1, true },
+                         Arm{ "dha-ctl1", "2,4", 4, 2, 2097152, 1, false, 1 } }) {
+        std::vector<std::string> env = kSplitEnv;
+        for (const char* v : { "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1",
+                               "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_TEST_WAIT_MS=15", "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_LONG_BG=130" })
+            env.push_back(v);
+        env.push_back("RADIANCE_PP_BG_LANE=" + std::to_string(a.bg));
+        env.push_back("RADIANCE_PP_KV_CHECK=" + std::to_string(a.kvc));
+        if (a.kvc > 1) env.push_back("RADIANCE_PP_KV_CHECK_DEFER=1");
+        if (a.form) {
+            env = cat(env, { "RADIANCE_PP_LEAD_SEG=1", "RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=15" });
+            env.push_back("RADIANCE_PP_LEAD_SEG_FORM=" + std::to_string(a.form));
+        }
+        if (a.pce) env.push_back("RADIANCE_PREFIX_ENTRY_TOKENS=16");
+        env = cat(cat(env, agx), kv);
+        if (a.mut) env.push_back("RADIANCE_KVRAM_TEST_MUT=" + std::to_string(a.mut));   /* negative control: a promotion's copy skipped */
+        Serving pp;
+        pp.model = world6().llama_rad;
+        const bool started = pp.start(a.cut, cat(ext, { "--pp-lanes", std::to_string(a.lanes) }), env);
+        if (!started) fprintf(stderr, "    D114 %s: the start failed\n    leader:\n%s\n    follower:\n%s\n", a.name, tail(pp.lead.output(), 30).c_str(),
+                              tail(pp.fol.output(), 20).c_str());
+        REQUIRE(started);
+        const std::vector<std::vector<int32_t>> got = d95_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        const int lrc = pp.lead.finish(60), frc = pp.fol.finish(30);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long checks = -1, kdiff = -1, held = -1, issued = -1, promoted = -1;
+        if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+            if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+        const std::string key = "lever DHA (pp_lead_seg + 2097152, tp8 loop D113): ";
+        if (const size_t at = llog.rfind(key); at != std::string::npos)
+            (void)std::sscanf(llog.c_str() + at + key.size(), "%lld steps' heads held behind ready decode tails (BG steps and the "
+                              "prompt-carrying steps planned behind them), %lld issued", &held, &issued);
+        if (const size_t at = llog.rfind("kvram at the stop: "); at != std::string::npos)
+            if (const size_t p = llog.find("promoted ", at); p != std::string::npos && p < llog.find('\n', at)) promoted = std::atoll(llog.c_str() + p + 9);
+        size_t ok = 0, bad = 0;
+        verify_counts(llog, &ok, &bad);
+        verify_counts(flog, &ok, &bad);
+        const size_t elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
+        const bool on = llog.find("kvram: host-backed KV groups on (RADIANCE_KVRAM=1)") != std::string::npos &&
+                        flog.find("kvram: host-backed KV groups on (RADIANCE_KVRAM=1)") != std::string::npos;
+        fprintf(stderr, "    D114 %-8s (W(%s), %d lanes BG %d, pp_lead_seg %d, KV check every %d%s, KVRAM 256-token slots): %d of %zu requests differ; "
+                        "KV-copy checks %lld, %lld differ; E %zu; exits %d / %d; verify %zu clean / %zu differing; promoted %lld; DHA held %lld, issued %lld\n",
+                a.name, a.cut, a.lanes, a.bg, a.form, a.kvc, a.pce ? ", PCE 16" : "", differ, ref.size(), checks, kdiff, elines, lrc, frc, ok, bad,
+                promoted, held, issued);
+        if (a.mut) {
+            caught = differ > 0 || bad > 0 || kdiff > 0 || elines > 0 ? 1 : 0;
+            fprintf(stderr, "    D114 ctl %d (a promotion's copy skipped) in d113's bed: %s\n", a.mut, caught ? "caught" : "NOT CAUGHT");
+            continue;
+        }
+        if (differ || kdiff || elines || bad || lrc || frc)
+            fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(lrc, 0);
+        CHECK_EQ(frc, 0);
+        CHECK(checks > 0);
+        CHECK_EQ(kdiff, 0LL);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(on);
+        CHECK(ok > 0);
+        CHECK_EQ(bad, (size_t)0);
+        CHECK(promoted > 0);
+        if (a.form & 2097152) {
+            CHECK(held >= 0);
+            CHECK_EQ(issued, held);
+            held_all += std::max(0LL, held);
+        }
+        promoted_all += std::max(0LL, promoted);
+    }
+    fprintf(stderr, "    D114: DHA heads held over its arms %lld; blocks promoted over the arms %lld; ctl 1 %s\n", held_all, promoted_all,
+            caught == 1 ? "caught" : "NOT CAUGHT");
+    CHECK(held_all > 0);
+    CHECK_EQ(caught, 1);
+}
