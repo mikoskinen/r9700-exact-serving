@@ -1475,6 +1475,8 @@ int Scheduler::lane_long_bg(StepEntry& e, int n_bg, bool lbn, bool lbt) {
                 if (expired_here) {   /* tp8 loop P107: today's form re-arms the window its bound closed in this same plan */
                     ++s.lst.hxp_rearm;
                     lanes_->note_hxp_locked(false);
+                } else {
+                    s.long_ep_us = 0;   /* tp8 loop P107: a fresh window outside an expiry's plan opens a new episode (a stale stamp dropped) */
                 }
             }
             wait = now - s.long_hold_us < lanes_->long_hold_ms() * 1000;
@@ -1792,6 +1794,7 @@ bool Scheduler::lane_split_bg(StepEntry& e, int* why) {
     }
     s.lent_tok = true;
     s.lent_next = e.ctx_len;
+    long_ep_end(s, /*lent=*/true);   /* tp8 loop P107: an LBG-held prompt's last rest lent whole (M8) ends its episode */
     /* at W(h > 0, t) a lent snapshot holds its sequence until its commit (lane_split_own's rule) -- it is held anyway (lent_tok) */
     if (lanes_->head_state() && pc.e.ckpt_slot >= 0) s.lent_hold = true;   /* no hold time: the whole rest, nothing after it (P70's line) */
     return true;
@@ -1845,6 +1848,8 @@ bool Scheduler::lane_rbh_hold(StepEntry& e) {
         if (expired_here && ms > 0) {   /* tp8 loop P107: today's form re-arms the window its bound closed in this same plan */
             ++s.lst.hxp_rearm;
             lanes_->note_hxp_locked(false);
+        } else {
+            s.long_ep_us = 0;   /* tp8 loop P107: a fresh window outside an expiry's plan opens a new episode (a stale stamp dropped) */
         }
     }
     if (ms <= 0 || now - s.long_hold_us >= ms * 1000) {   /* the bound ran out: home now, as at 1 (its pin: Scheduler::step's P77 loop) */
