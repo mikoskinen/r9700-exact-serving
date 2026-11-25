@@ -18983,3 +18983,152 @@ TEST(d118_decode_tails_first_beneath_the_release_form_alone_and_with_dha_keeps_o
     CHECK(held_ht > 0);
 }
 
+
+/* tp8 loop D120 (DECODE round 105; TEST note 09:12 25.11.: lq330 x1d's lever DHA held a head 1,438.2 ms under its 200-ms bound): DHA's release
+ * check ran only at a round's end, after every lane had planned, so a round whose plans walked the admission / ran eviction rounds (lq330 x1d:
+ * 102 plans of 0.25-1.80 s; the 1,438-ms hold = lane 0's 1,403.5-ms plan of grow evictions) held the head through all of them, and step 2's
+ * wait for a tail (ready-first's spin while the follower runs a long pass, then the collect) held it further (this bed without the fix: d113's
+ * 1-ms-bound arm 172.6 ms, the first d120 run 241.0 ms). Now the check also runs before each later plan of the round (a head goes there at
+ * the bound, or once each lane it waited for took its tail and planned again) and, at the bound alone, inside ready-first's spin and before
+ * a tail's collect. d117's bed through the server (six-layer llama, the KV copy + its check every 16 steps, deferred, today's AgentX set, no
+ * RADIANCE_PP_LEAD_SEG) with RADIANCE_PP_DHA=1, a 20-ms bound and RADIANCE_PP_DHA_TEST_PLAN_MS=60 (every lane plan made while a head is
+ * held sleeps 60 ms first: the slow plan without the cards): W(2,4) 4 lanes BG 2 and W(1,3) 3 lanes BG 1, and the control without DHA (the
+ * sleep never runs: no head is held). Claims: every request = one plain process's tokens; KV-copy checks > 0 with 0 differ; no E line;
+ * both nodes exit 0; where on: heads held > 0, every one issued, and no held head waited through more than ONE lane plan (the round-end-only
+ * check, RADIANCE_PP_DHA_ROUND_END=1 = the control arm slow-old, lets it wait through every later plan of its round: 1-2 in this bed, 3
+ * possible at 4 lanes). Wall ms is printed, not claimed: the bed's head issues / tail collects are SYNCHRONOUS on the host backend
+ * (131-230 ms with a 130-row BG head here; on the cards they are queue calls of ~1-20 ms). */
+TEST(d120_dha_bound_holds_before_every_later_plan_of_the_round_and_keeps_one_process_tokens) {
+    REQUIRE(world6().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "256", "--max-model-len", "4096" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        one.model = world6().llama_rad;
+        REQUIRE(one.start("", ext));
+        ref = d95_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    REQUIRE(!ref.empty());
+    const std::vector<std::string> agx = { "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_SNAP_HEAD=1", "RADIANCE_PP_WAIT_STEAL=770",
+                                           "RADIANCE_SCHED_ADMIT_GATE=61", "RADIANCE_PC_WALK_SKIP=1", "RADIANCE_PC_KEEP=17", "RADIANCE_PC_MISS=1",
+                                           "RADIANCE_PREFIX_EXACT=5", "RADIANCE_SCHED_BI_SRPT=20000", "RADIANCE_SCHED_SRB_SEAT=1",
+                                           "RADIANCE_STEP_NULL_BT=1", "RADIANCE_PP_BG_ROWS=2", "RADIANCE_PP_LANE_ROWS=2",
+                                           "RADIANCE_PREFIX_UNREST=3", "RADIANCE_TAPE_CAP=256" };
+    const int bound_ms = 20, plan_ms = 60;
+    struct Arm { const char* name; const char* cut; int lanes, bg; bool dha; bool old; };
+    long long held_on = 0, mid_on = 0, midb_on = 0, s2_on = 0;
+    int plans_max_old = -1;
+    int plans_max_on = -1;
+    double longest_on = 0;
+    for (const Arm a : { Arm{ "slow", "2,4", 4, 2, true, false }, Arm{ "slow-l3", "1,3", 3, 1, true, false },
+                         Arm{ "slow-old", "2,4", 4, 2, true, true }, Arm{ "control", "2,4", 4, 2, false, false } }) {
+        std::vector<std::string> env = kSplitEnv;
+        for (const char* v : { "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1",
+                               "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_TEST_WAIT_MS=15", "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_LONG_BG=130",
+                               "RADIANCE_PP_KV_CHECK=16", "RADIANCE_PP_KV_CHECK_DEFER=1" })
+            env.push_back(v);
+        env.push_back("RADIANCE_PP_BG_LANE=" + std::to_string(a.bg));
+        env.push_back("RADIANCE_PP_DHA_BOUND_MS=" + std::to_string(bound_ms));
+        env.push_back("RADIANCE_PP_DHA_TEST_PLAN_MS=" + std::to_string(plan_ms));
+        env.push_back("RADIANCE_PP_DHA_TRACE=1");
+        if (a.dha) env.push_back("RADIANCE_PP_DHA=1");   /* both nodes (the rendezvous compares fn4 values) */
+        if (a.old) env.push_back("RADIANCE_PP_DHA_ROUND_END=1");   /* the A/B control: D113 / D117's round-end release only */
+        env = cat(env, agx);
+        Serving pp;
+        pp.model = world6().llama_rad;
+        REQUIRE(pp.start(a.cut, cat(ext, { "--pp-lanes", std::to_string(a.lanes) }), env));
+        const std::vector<std::vector<int32_t>> got = d95_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        CHECK_EQ(pp.lead.finish(60), 0);
+        CHECK_EQ(pp.fol.finish(30), 0);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long checks = -1, kdiff = -1, held = -1, issued = -1, bound = -1, mid = -1, midb = -1, s2 = -1;
+        int plans_max = -1;
+        double longest = -1;
+        if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+            if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+        std::string line;
+        const std::string key = "lever DHA (pp_lead_seg + 2097152, tp8 loop D113): ";
+        if (const size_t at = llog.rfind(key); at != std::string::npos) {
+            line = llog.substr(at, llog.find('\n', at) - at);
+            (void)std::sscanf(line.c_str() + key.size(), "%lld steps' heads held behind ready decode tails (BG steps and the "
+                              "prompt-carrying steps planned behind them), %lld issued, %lld at the", &held, &issued, &bound);
+            if (const size_t q = line.find("the longest "); q != std::string::npos) longest = std::atof(line.c_str() + q + 12);
+            if (const size_t q = line.find("the most lane plans a held head waited through "); q != std::string::npos)
+                plans_max = std::atoi(line.c_str() + q + 47);
+            if (const size_t q = line.find("decode-only heads went ahead of a held one; "); q != std::string::npos)
+                (void)std::sscanf(line.c_str() + q + 44, "%lld released inside their round before a later lane's plan, %lld of them at the bound, "
+                                  "%lld at the bound while a tail", &mid, &midb, &s2);
+        }
+        const size_t elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
+        fprintf(stderr, "    D120 %-8s W(%s) %d lanes BG %d (%s, bound %d ms, plans %d ms while held): %d of %zu requests differ; KV-copy checks %lld, "
+                        "%lld differ; E %zu; DHA held %lld, issued %lld, at the bound %lld, released before a later plan %lld (%lld at the bound), in "
+                        "step 2 at the bound %lld, the longest %.1f ms\n", a.name, a.cut, a.lanes, a.bg, a.dha ? "RADIANCE_PP_DHA=1" : "control",
+                bound_ms, plan_ms, differ, ref.size(), checks, kdiff, elines, held, issued, bound, mid, midb, s2, longest);
+        if (!line.empty()) fprintf(stderr, "      %s\n", line.c_str());
+        {   /* the trace's holds past bound + one slow plan (none expected) */
+            size_t at = 0, n = 0, over = 0;
+            const std::string tk = "DHA trace (RADIANCE_PP_DHA_TRACE, tp8 loop D120): ";
+            std::vector<std::string> prev;
+            while ((at = llog.find(tk, at)) != std::string::npos) {
+                const std::string tl = llog.substr(at + tk.size(), llog.find('\n', at) - at - tk.size());
+                at += tk.size();
+                ++n;
+                const size_t h = tl.find(" held ");
+                if (h != std::string::npos && std::atof(tl.c_str() + h + 6) > (double)(bound_ms + plan_ms) && over++ < 6) {
+                    for (size_t k = prev.size() > 2 ? prev.size() - 2 : 0; k < prev.size(); ++k) fprintf(stderr, "        (before) %s\n", prev[k].c_str());
+                    fprintf(stderr, "      %s\n", tl.c_str());
+                }
+                prev.push_back(tl);
+            }
+            fprintf(stderr, "      trace: %zu releases, %zu held past %d ms\n", n, over, bound_ms + plan_ms);
+        }
+        if (differ || kdiff || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK(checks > 0);
+        CHECK_EQ(kdiff, 0LL);
+        CHECK_EQ(elines, (size_t)0);
+        if (a.old) {
+            CHECK(held > 0);
+            CHECK_EQ(issued, held);
+            CHECK_EQ(mid, 0LL);
+            CHECK_EQ(s2, 0LL);
+            plans_max_old = plans_max;
+        } else if (a.dha) {
+            CHECK(held > 0);
+            CHECK_EQ(issued, held);
+            CHECK(mid >= 0);
+            CHECK(s2 >= 0);
+            CHECK(longest >= 0);
+            /* a 60-ms plan starts only while the head is under its 20-ms bound: the next check releases it, so no head waits through two plans
+             * (the round-end-only check let it wait through every later plan of its round). Wall time also carries the bed's SYNCHRONOUS
+             * head issues / tail collects (the host backend computes in them: 131-230 ms here; on the cards they are queue calls), so the
+             * claim is on plans, not on ms. */
+            CHECK(plans_max >= 0);
+            CHECK(plans_max <= 1);
+            plans_max_on = std::max(plans_max_on, plans_max);
+            held_on += std::max(0LL, held);
+            mid_on += std::max(0LL, mid);
+            midb_on += std::max(0LL, midb);
+            s2_on += std::max(0LL, s2);
+            longest_on = std::max(longest_on, longest);
+        } else {
+            CHECK(line.empty());   /* no DHA line without the rule */
+        }
+    }
+    fprintf(stderr, "    D120: held %lld, released before a later plan %lld (%lld at the bound), in step 2 at the bound %lld, the longest %.1f ms, the most "
+                    "plans a held head waited through %d (<= 1; the round-end-only control %d)\n", held_on, mid_on, midb_on, s2_on, longest_on,
+            plans_max_on, plans_max_old);
+    CHECK(plans_max_old >= 1);   /* the control's heads wait through plans too; how many depends on the round (this bed: 1-2 in 2 runs) */
+    CHECK(held_on > 0);   /* releases before a later plan / in step 2 are printed, not claimed: whether a round has a later plan while a head
+                           * is under its bound depends on the round (0-2 a run in this bed) */
+}

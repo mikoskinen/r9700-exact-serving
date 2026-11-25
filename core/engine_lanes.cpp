@@ -1693,14 +1693,27 @@ int Engine::step_loop_lanes() {
     /* tp8 loop D113 (lever DHA, pp_lead_seg + 2097152): the planned steps whose heads wait, in plan order; the counts for its line */
     /* wait: the decode lanes' steps (lane, step) whose tails were ready when it was held -- it goes once each of them left the fifo (its
      * tail taken, the lane's next head issued at the round's top before this check); a step held only to keep plan order has none */
-    struct DhaPend { int l; const RadBatch* b; uint64_t p0, p1; std::vector<size_t> inbox0; uint64_t t; std::vector<std::pair<int, int>> wait; };
+    struct DhaPend { int l; const RadBatch* b; uint64_t p0, p1; std::vector<size_t> inbox0; uint64_t t; std::vector<std::pair<int, int>> wait;
+                     int rounds = 0, plans = 0; };   /* tp8 loop D120: the loop's rounds begun / the lane plans made while it was held */
     std::vector<DhaPend> dha_pend;
     int64_t dha_held = 0, dha_issued = 0, dha_bound_n = 0, dha_ahead = 0;
+    /* tp8 loop D120: heads released inside their round, before a later lane's plan (at the bound / once the lanes they waited for planned) */
+    int64_t dha_mid = 0, dha_mid_bound = 0, dha_s2 = 0;   /* dha_s2: at the bound while step 2 awaited a tail */
+    double dha_s2_ms_max = 0;   /* tp8 loop D120: the longest step-2 collect (tail, commit, drafter) made while a head was held */
+    int dha_plans_max = 0;      /* tp8 loop D120: the most lane plans a held head waited through */
     double dha_ms = 0, dha_ms_max = 0;
     bool dha_seen = false;
     uint64_t dha_bound_ns = 200ull * 1000000ull;   /* the longest a head waits (RADIANCE_PP_DHA_BOUND_MS, 1 .. 60000; host tests) */
     if (const char* v = std::getenv("RADIANCE_PP_DHA_BOUND_MS"); v && *v && std::atoi(v) > 0)
         dha_bound_ns = (uint64_t)std::min(60000, std::atoi(v)) * 1000000ull;
+    /* tp8 loop D120 (host tests only): every lane plan made while a head is held sleeps this long first -- a slow plan (the AgentX
+     * starts' admission walks / eviction rounds: lq330 x1d 0.26-1.80 s) without the cards */
+    uint64_t dha_test_plan_us = 0;
+    const bool dha_trace = std::getenv("RADIANCE_PP_DHA_TRACE") && std::atoi(std::getenv("RADIANCE_PP_DHA_TRACE")) > 0;   /* D120: a line a release */
+    /* tp8 loop D120: RADIANCE_PP_DHA_ROUND_END=1 = D113 / D117's release points only (the round's end): the A/B control */
+    const bool dha_round_end = std::getenv("RADIANCE_PP_DHA_ROUND_END") && std::atoi(std::getenv("RADIANCE_PP_DHA_ROUND_END")) > 0;
+    if (const char* v = std::getenv("RADIANCE_PP_DHA_TEST_PLAN_MS"); v && *v && std::atoi(v) > 0)
+        dha_test_plan_us = (uint64_t)std::min(10000, std::atoi(v)) * 1000ull;
     if (lseg)
         RAD_INFO("two-node pipeline: pp_lead_seg + 2097152 = lever DHA (tp8 loop D113)%s -- a BG step of >= %lld rows planned while decode "
                  "lanes' tails are ready (X2 landed) holds its head until each of those tails was taken (at most %.0f ms), so those lanes' next "
@@ -1904,8 +1917,11 @@ int Engine::step_loop_lanes() {
         if (dha_seen || dha_held > 0)
             RAD_INFO("two-node pipeline: lever DHA (pp_lead_seg + 2097152, tp8 loop D113)%s: %lld steps' heads held behind ready decode tails "
                      "(BG steps and the prompt-carrying steps planned behind them), %lld issued, %lld at the %.0f-ms bound; held %.1f ms in "
-                     "all, the longest %.1f ms; %lld decode-only heads went ahead of a held one", when, (long long)dha_held,
-                     (long long)dha_issued, (long long)dha_bound_n, (double)dha_bound_ns / 1e6, dha_ms, dha_ms_max, (long long)dha_ahead);
+                     "all, the longest %.1f ms; %lld decode-only heads went ahead of a held one; %lld released inside their round before a "
+                     "later lane's plan, %lld of them at the bound, %lld at the bound while a tail was awaited, the longest tail collect with "
+                     "a head held %.1f ms, the most lane plans a held head waited through %d (tp8 loop D120)", when,
+                     (long long)dha_held, (long long)dha_issued, (long long)dha_bound_n, (double)dha_bound_ns / 1e6, dha_ms, dha_ms_max,
+                     (long long)dha_ahead, (long long)dha_mid, (long long)dha_mid_bound, (long long)dha_s2, dha_s2_ms_max, dha_plans_max);
     };
     auto lseg_line = [&](const char* when) {
         RAD_INFO("two-node pipeline: %lld BG steps ran their leader parts in %lld segments, %lld other lanes' tails while one "
@@ -2318,6 +2334,7 @@ int Engine::step_loop_lanes() {
         }
         lora_epoch_.fetch_add(1, std::memory_order_acq_rel);
         phase_t_ = std::chrono::steady_clock::now();
+        for (DhaPend& d : dha_pend) ++d.rounds;   /* tp8 loop D120 */
         /* tp8 dev 1b: the oldest lane step's model part went ahead: its sampler and drafter now, before any other release
          * (a head's would change the arena level its sampler reads the logits at) */
         if (tail_ahead_ && !fifo.empty()) {
@@ -2651,6 +2668,53 @@ int Engine::step_loop_lanes() {
             dbg_inf_record(l, b);   /* tp8 loop P97 round 91 (debug) */
             return RAD_OK;
         };
+        /* tp8 loop D113 (lever DHA): the held heads go out in plan order once the decode steps each waits for left the fifo (or at the bound,
+         * or with the switch off); a head held only for plan order goes right after the one before it. tp8 loop D120 (TEST note 09:12 25.11.:
+         * lq330 x1d held a head 1,438 ms under a 200-ms bound): this check ran only at the round's end, after every lane's plan -- a round
+         * whose plans walked the admission / ran eviction rounds (lq330 x1d: 102 plans of 0.25-1.80 s; the 1,438-ms hold = lane 0's 1,403.5-ms
+         * plan of grow evictions) held the head through all of them. Now it also runs before each later plan of the round (`mid`): a head goes
+         * there at the bound, or once each lane it waited for took its tail AND planned again this round (or has its next step in flight) --
+         * the round-end rule's meaning (those lanes' next heads first), without the plans of the lanes after them. Order of issue only. */
+        std::vector<char> dha_planned((size_t)n_lanes_, 0);
+        /* mode: 0 the round's end (as D113), 1 before a later plan of the round, 2 while step 2 awaits a tail (the bound alone) */
+        auto dha_release = [&](int mode) -> int {
+            if (mode != 0 && dha_round_end) return RAD_OK;
+            while (!dha_pend.empty()) {
+                const uint64_t now = rad_mono_ns();
+                const bool at_bound = now - dha_pend.front().t >= dha_bound_ns;
+                if (dha_on && !at_bound) {
+                    if (mode == 2 || dha_waits(dha_pend.front().wait)) break;
+                    if (mode == 1) {   /* tp8 loop D120: the lanes it waited for have planned this round (or have a step in flight again) */
+                        bool all = true;
+                        for (const auto& w : dha_pend.front().wait)
+                            all = all && (dha_planned[(size_t)w.first] || busy[(size_t)w.first]);
+                        if (!all) break;
+                    }
+                }
+                const DhaPend d = dha_pend.front();
+                dha_pend.erase(dha_pend.begin());
+                const double ms = (double)(now - d.t) / 1e6;
+                dha_ms += ms;
+                dha_ms_max = std::max(dha_ms_max, ms);
+                dha_plans_max = std::max(dha_plans_max, d.plans);
+                if (at_bound) ++dha_bound_n;
+                if (mode == 1) {
+                    ++dha_mid;
+                    if (at_bound) ++dha_mid_bound;
+                } else if (mode == 2) {
+                    ++dha_s2;
+                }
+                ++dha_issued;
+                const uint64_t i0 = dha_trace ? rad_mono_ns() : 0;
+                if (const int rc = issue_head(d.l, d.b, d.p0, d.p1, d.inbox0); rc < 0) return rc;
+                if (dha_trace)
+                    RAD_INFO("two-node pipeline: DHA trace (RADIANCE_PP_DHA_TRACE, tp8 loop D120): lane %d step %lld held %.1f ms over %d round(s), "
+                             "released %s%s after %d lane plan(s); its head's issue took %.1f ms", d.l, (long long)d.b->step, ms, d.rounds,
+                             mode == 1 ? "before a later plan" : mode == 2 ? "in step 2" : "at the round's end", at_bound ? " at the bound" : "",
+                             d.plans, (double)(rad_mono_ns() - i0) / 1e6);
+            }
+            return RAD_OK;
+        };
         for (size_t at = 0; at < todo.size(); ++at) {
             const int l = todo[at];
             if (busy[(size_t)l]) continue;
@@ -2681,6 +2745,11 @@ int Engine::step_loop_lanes() {
                     if (!parked(f.first) || (relay && lane_relay[(size_t)f.first])) order.push_back(f.first);
                 lanes_.set_planners(std::move(order));
             }
+            /* tp8 loop D120: a held head at its bound, or whose lanes planned, goes before this plan (a plan may walk / evict for a second) */
+            if (!dha_pend.empty()) {
+                if (const int rc = dha_release(1); rc < 0) return rc;
+                if (!dha_pend.empty() && dha_test_plan_us) std::this_thread::sleep_for(std::chrono::microseconds(dha_test_plan_us));
+            }
             lane_select(l);
             /* tp8 dev M9b: the inboxes before this plan (a plan that lends grows one: then its step is not segmented) */
             std::vector<size_t> inbox0;
@@ -2689,6 +2758,8 @@ int Engine::step_loop_lanes() {
             const uint64_t p0 = rad_mono_ns();
             const RadBatch* b = lsched().step();
             const uint64_t p1 = rad_mono_ns();
+            dha_planned[(size_t)l] = 1;   /* tp8 loop D120 */
+            for (DhaPend& d : dha_pend) ++d.plans;
             if (pf_tl_) pf_tl_->plan_ms = (double)(p1 - p0) / 1e6;
             if (const std::string why = lanes_.broken(); !why.empty()) {
                 RAD_ERR("two-node pipeline: %s -- the engine stops", why.c_str());
@@ -2728,21 +2799,9 @@ int Engine::step_loop_lanes() {
             /* the idle lanes it may have lent to plan next, in its order */
             todo.insert(todo.begin() + (ptrdiff_t)at + 1, idle_after.begin(), idle_after.end());
         }
-        /* tp8 loop D113 (lever DHA): the held heads go out in plan order once the decode steps each waits for left the fifo (or at the bound,
-         * or with the switch off); a head held only for plan order goes right after the one before it */
-        while (!dha_pend.empty()) {
-            const uint64_t now = rad_mono_ns();
-            const bool at_bound = now - dha_pend.front().t >= dha_bound_ns;
-            if (dha_on && !at_bound && dha_waits(dha_pend.front().wait)) break;
-            const DhaPend d = dha_pend.front();
-            dha_pend.erase(dha_pend.begin());
-            const double ms = (double)(now - d.t) / 1e6;
-            dha_ms += ms;
-            dha_ms_max = std::max(dha_ms_max, ms);
-            if (at_bound) ++dha_bound_n;
-            ++dha_issued;
-            if (const int rc = issue_head(d.l, d.b, d.p0, d.p1, d.inbox0); rc < 0) return rc;
-        }
+        /* tp8 loop D113 (lever DHA): the round's end -- the held heads whose waited decode steps left the fifo (their lanes planned), at the
+         * bound, or with the switch off (D120: dha_release; it also runs before each plan above) */
+        if (const int rc = dha_release(0); rc < 0) return rc;
         mg.last_work = !fifo.empty();   /* tp8 MERGE: the next round's time counts only with work in flight */
         if (fifo.empty()) {
             mg.last_dec = 0;   /* tp8 MERGE: an idle pipeline is no decode stop */
@@ -2908,6 +2967,9 @@ int Engine::step_loop_lanes() {
              * as ready-first's: a decode step of its own sequences reads only committed KV. */
             bool waited = false;
             for (;;) {
+                /* tp8 loop D120: a held head at its bound goes while this waits (the follower may run a long pass for a second) */
+                if (!dha_pend.empty())
+                    if (const int rc = dha_release(2); rc < 0) return rc;
                 if (!(pm & 64) && x2_landed(fifo.front().first)) break;
                 for (size_t i = 1; i < fifo.size() && !pick; ++i)
                     if (x2_landed(fifo[i].first) && !carries_lent(fifo[i].first)) pick = i;
@@ -2921,6 +2983,20 @@ int Engine::step_loop_lanes() {
             if (pick) ++rf_taken;
         }
         if (two_in_flight) ++rounds_two;
+        /* tp8 loop D120: a held head at its bound goes before this tail's collect (the host waits there for the card); while one is held
+         * and this tail's X2 has not landed (the follower runs a long pass ahead of it), the host waits for X2 here in 20-us naps instead of
+         * in the collect, so the head goes at its bound (host bed: never taken -- 'at the bound while a tail was awaited' 0 in d113 / d117 /
+         * d120: the host backend's collect is synchronous compute after X2 lands, 4-189 ms with a head held; its card effect is unmeasured) */
+        if (!dha_pend.empty() && dha_on && !dha_round_end && lsg[(size_t)fifo[pick].first].st == kLsNone) {
+            while (!dha_pend.empty() && !x2_landed(fifo[pick].first)) {
+                if (const int rc = dha_release(2); rc < 0) return rc;
+                if (dha_pend.empty() || stopping_.load(std::memory_order_acquire) || (pp_link_ && !pp_link_->alive())) break;
+                fn4::nap_us(20);
+            }
+        }
+        if (!dha_pend.empty())
+            if (const int rc = dha_release(2); rc < 0) return rc;
+        const uint64_t dha_c0 = dha_pend.empty() ? 0 : rad_mono_ns();   /* tp8 loop D120: a collect made while a head is held */
         const auto [lane, b] = fifo[pick];
         fifo.erase(fifo.begin() + (ptrdiff_t)pick);
         lso_seqs[(size_t)lane].clear();   /* tp8 loop D95: its tail taken (a step issued ahead below carries decode rows only) */
@@ -3004,6 +3080,7 @@ int Engine::step_loop_lanes() {
         }
         tail_seg0_ = 0;
         busy[(size_t)lane] = nb ? 1 : 0;
+        if (dha_c0) dha_s2_ms_max = std::max(dha_s2_ms_max, (double)(rad_mono_ns() - dha_c0) / 1e6);   /* tp8 loop D120 */
         if (bgr_on) {   /* tp8 loop D32: the decode tokens this commit emitted, by the state at the commit (MERGE's relay lane = BG) */
             const uint64_t now = rad_mono_ns();
             if (lanes_.is_bg(lane) || lane_relay[(size_t)lane]) {
