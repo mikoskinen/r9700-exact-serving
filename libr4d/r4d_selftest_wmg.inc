@@ -1139,7 +1139,14 @@ static void q6il(const Plugin& pl, const char* tlist) {
         { "shexp_down_w512(fold e)", 4, 5120, 0, 512, false, 2048 }, { "engram_kv", 0, 6400, 0, 6144, false, 2048 },
         { "engram_kv_e2part", 0, 1600, 0, 6144, false, 2048 },  { "head", 1, 32320, 0, 5120, false, 256 },
         { "dspark_fc(main_proj)", 0, 5120, 0, 15360, false, 2048 }, { "dspark_fc_fcs_part", 0, 1280, 0, 15360, false, 2048 },
+        /* DRAFTER round 204 (lever GQ64): the pairs' two launches as served above the 1U-GQ band (deepseek41 gq_qkv_on / gq_oa_on
+         * n <= kBiBand): q_a and the latent kv alone, one attention_output_a group alone */
+        { "q_a", 0, 1280, 0, 5120, false, 2048 }, { "attn_kv", 0, 512, 0, 5120, false, 2048 },
+        { "attn_output_a g0", 0, 1024, 0, 4096, false, 2048 },
     };
+    /* R4D_Q6IL_SPLIT=1 (DRAFTER round 204, lever GQ64): each pair row's IL output against its two IL gemm_nt_ggml launches (the
+     * issue above the 1U-GQ band), byte for byte, at every checked M and mode */
+    const bool split_on = [] { const char* e = std::getenv("R4D_Q6IL_SPLIT"); return e && e[0] == '1'; }();
     const MrTy& ty = kMrTypes[q8 ? 2 : q5 ? 0 : 1];   /* q6_K, or q8_0 / q5_K under R4D_IL_TYPE */
     /* R4D_Q6IL_DECL=1: the IL weight handed at its DECLARED shape [N, K] (what the engine passes a relayouted weight), not [N, 106 K / 128] */
     const bool decl = [] { const char* e = std::getenv("R4D_Q6IL_DECL"); return e && e[0] == '1'; }();
@@ -1186,6 +1193,9 @@ static void q6il(const Plugin& pl, const char* tlist) {
         void* d_g = dalloc((size_t)K * 4);
         void* d_y = dalloc((size_t)RB * yrow);
         void* d_h = hrow ? dalloc((size_t)RB * hrow) : nullptr;
+        const RadKernelInfo* srow = split_on && op.kind == 2 ? find(pl, q8 ? "gemm_nt_ggml_qk32_tiled" : "gemm_nt_ggml_qk256_tiled") : nullptr;
+        void* d_ys = srow ? dalloc((size_t)RB * (size_t)std::max(N, N2) * 2) : nullptr;
+        if (split_on && op.kind == 2 && (!srow || !d_ys)) { std::printf("  Q6IL %s: split row / alloc\n", op.name); ++g_fail; continue; }
         if (!d_w || !d_wi || !d_x || !d_g || !d_y || (op.a2 && !d_x2) || (hrow && !d_h)) { std::printf("  Q6IL %s: alloc\n", op.name); ++g_fail; continue; }
         st_memcpy(d_w, hw.data(), hw.size(), hipMemcpyHostToDevice);
         if (N2) st_memcpy((uint8_t*)d_w + hw.size(), hw2.data(), hw2.size(), hipMemcpyHostToDevice);
@@ -1236,7 +1246,7 @@ static void q6il(const Plugin& pl, const char* tlist) {
             set_dec(h);
             h.sw("ds41_wmk", (int)mode);
             if (pinc) h.wk_pin(pinc);
-            long long cmp = 0, diff = 0, rc_bad = 0, ndecl = 0;
+            long long cmp = 0, diff = 0, rc_bad = 0, ndecl = 0, scmp = 0, sdiff = 0;
             std::string fails;
             for (int64_t M : Ms) {
                 if (M > RB) continue;
@@ -1250,14 +1260,35 @@ static void q6il(const Plugin& pl, const char* tlist) {
                 if (rn_ != RAD_OK || ri != RAD_OK) { ++rc_bad; if (fails.size() < 300) fails += fmt(" M=%lld rc %d/%d;", (long long)M, rn_, ri); continue; }
                 ++cmp;
                 if (on != oi) { ++diff; if (fails.size() < 300) fails += fmt(" M=%lld differ;", (long long)M); }
+                if (srow) {   /* lever GQ64: the pair's IL rows vs its two IL single launches */
+                    const int64_t Ns[2] = { N, N2 };
+                    for (int j = 0; j < 2; ++j) {
+                        void* xs = j == 1 && op.a2 ? d_x2 : d_x;
+                        void* ws = (uint8_t*)d_wi + (j ? hil.size() : 0);
+                        st_memset(d_ys, 0xff, (size_t)(M * Ns[j] * 2));
+                        const int rs = k1_launch(srow, { T(xs, RAD_BF16, { M, K }), T(ws, RAD_U8, { Ns[j], decl ? K : rbi }), T(d_ys, RAD_BF16, { M, Ns[j] }) },
+                                                 { PI("M", M), PI("N", Ns[j]), PI("K", K), PS("type", iln), PS("dtype", "bf16") });
+                        ++calls;
+                        if (rs != RAD_OK || st_stream_sync(nullptr) != hipSuccess) { ++rc_bad; if (fails.size() < 300) fails += fmt(" M=%lld single %d rc %d;", (long long)M, j, rs); continue; }
+                        std::vector<uint8_t> os((size_t)(M * Ns[j] * 2));
+                        st_memcpy(os.data(), d_ys, os.size(), hipMemcpyDeviceToHost);
+                        ++scmp;
+                        for (int64_t r = 0; r < M; ++r)
+                            if (std::memcmp(os.data() + (size_t)(r * Ns[j] * 2), oi.data() + (size_t)r * yrow + (size_t)(j ? N * 2 : 0), (size_t)(Ns[j] * 2))) {
+                                ++sdiff;
+                                if (fails.size() < 300) fails += fmt(" M=%lld pair != single %d (row %lld);", (long long)M, j, (long long)r);
+                                break;
+                            }
+                    }
+                }
             }
             if (pinc) h.wk_pin(0);
-            const bool kb = rt_bad || rc_bad || diff || ndecl;
+            const bool kb = rt_bad || rc_bad || diff || ndecl || sdiff;
             ++keys;
             if (kb) { ++bad_keys; ++g_fail; }
-            std::printf("Q6IL %s %s %lldx%lld%s mode %lld | pack inverse %s | calls compared %lld, IL != native %lld, rc bad %lld, WMK declines on IL %lld -> %s%s\n",
+            std::printf("Q6IL %s %s %lldx%lld%s mode %lld | pack inverse %s | calls compared %lld, IL != native %lld, rc bad %lld, WMK declines on IL %lld%s -> %s%s\n",
                         nan_, op.name, (long long)NY, (long long)K, op.kind == 1 ? " f32" : "", (long long)mode, rt_bad ? "NO" : "ok", cmp, diff, rc_bad, ndecl,
-                        kb ? "FAIL" : "ok", fails.c_str());
+                        srow ? fmt(", pair vs singles compared %lld, differ %lld", scmp, sdiff).c_str() : "", kb ? "FAIL" : "ok", fails.c_str());
             std::fflush(stdout);
         }
         if (perf_on) {   /* a chain of NC copies back to back, native / IL alternated, median of 10 */
