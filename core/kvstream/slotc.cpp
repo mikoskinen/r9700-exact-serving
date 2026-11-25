@@ -378,7 +378,11 @@ int KVSlotCache::issue(const KVSlotBuild& b, bool ahead) {
         uint8_t* const sbase = (uint8_t*)kb->pool_base + kb->slots.base_off;
         const bool dma = rad_xp_supported(ranks_[r].device) != 0;
         RadStream s = ranks_[r].stream;
-        if (!dma) {
+        /* form 1 needs the ride (the lists start behind every pass on the stream); a stream whose last ride is still waiting
+         * for its dispatch refuses another, and then this rank's copies go on the compute stream in order, as the stage's do */
+        void* mark = nullptr;
+        if (dma && !ahead && rad_ride(s, &mark) != RAD_OK) mark = nullptr;
+        if (!dma || (!ahead && !mark)) {
             /* a backend with no DMA queue: the copies on the compute stream, in order */
             for (int l = 0; l < L_; ++l)
                 for (const Run& x : runs) {
@@ -389,12 +393,16 @@ int KVSlotCache::issue(const KVSlotBuild& b, bool ahead) {
             continue;
         }
         uint32_t* word[64] = {};
-        if (L_ > (int)(sizeof word / sizeof word[0]) || L_ > kWtabPatch) return RAD_E_SHAPE;
-        void* mark = nullptr;
-        if (!ahead && rad_ride(s, &mark) != RAD_OK) mark = nullptr;
+        if (L_ > (int)(sizeof word / sizeof word[0]) || L_ > kWtabPatch) {
+            if (mark) rad_ride_release(mark, nullptr, 0);
+            return RAD_E_SHAPE;
+        }
         WtabPatch arm;
         for (int l = 0; l < L_; ++l) {
-            RAD_TRY(rad_event_dma(kb->slot_ev[(size_t)l], s, &word[l]));
+            if (const int rc = rad_event_dma(kb->slot_ev[(size_t)l], s, &word[l]); rc < 0) {
+                if (mark) rad_ride_release(mark, nullptr, 0);
+                return rc;
+            }
             if (ahead) {
                 /* a fresh signal no earlier wait names: armed from the host before its list exists */
                 *word[l] = 1u;
