@@ -4099,9 +4099,31 @@ static int wmk_code20(int ty, long long Ntot, long long K, long long M) {
     if (ty == GG_Q8_0 && Ntot == 2048 && K == 4096 && lo) return 8459332;
     return 0;
 }
+/* DRAFTER track 25.11.2026 round 220 (lever B96): mode 22 = 19 + the decode band's part-order launch to kWmkBand96 = 96 rows. Why: the
+ * one-node DSpark drafter runs its 3-row block (draft_short_blk 3) at 24 / 32 decoding sequences = 72 / 96 query rows, and every dense
+ * GGUF call past 64 rows fell to lever GPF's prefill form (r4d_gg_wkpf_run), x1.8-2.1 the 64-row time at 72 rows (xeon r219b, release
+ * libr4d 583d6c84, IL, us a call at 64 -> 72 rows: q6_K head 32320 x 5120 368 -> 542, q8_0 q_a + kv pair 40.6 -> 84.7, o_a pair 35.2 ->
+ * 71.1). 65..96 rows take G2 with three row tiles a block and ceil(M / 48) block rows (launch code bit 20, r4d_ds41_wmk.hip gg_wk3_run)
+ * or G2R's two row tiles a block over three block rows (bit 26), per shape (wmk_code22). <= 64 rows: mode 19 exactly (the same codes,
+ * the same fold rules). Every code computes the part order (a row's bytes do not depend on M, its tile place or the launch code:
+ * --wmgcheck --wmk over these codes at 49..130-row launches, --q6ilcheck at mode 22): the same bytes as every mode (rule A). */
+constexpr long long kWmkBand96 = 96;
+constexpr int kB96 = kWmkCode | 2097152 | 1048576;   /* 3216452: G2, three row tiles a block row, KP P / 2, NT by rule (1 at three tiles) */
+constexpr int kB96K1N2 = kB96 | 16777216 | 268435456;   /* 288429124: + KP 1 + NT 2 at three tiles (HRS's 48-row head form over two block rows) */
+static int wmk_code22(int ty, long long Ntot, long long K, long long M, bool head) {
+    (void)ty; (void)Ntot; (void)K;
+    if (M <= kWmkBand5 || M > kWmkBand96) return 0;
+    if (head) return kB96K1N2;
+    return kB96;
+}
+static inline int wmk_mode19(int v) { return v == 22 ? 19 : v; }   /* lever B96: mode 22's rules at <= 64 rows = 19's */
 int wmk_code(int ty, long long Ntot, long long K, long long M, bool f32out, bool il = false) {
     int mode = g_wmk.load(std::memory_order_relaxed);
     const bool head = f32out && Ntot >= 16384;
+    if (mode == 22) {   /* lever B96 (round 220): 65..96 rows, else mode 19 */
+        if (const int c = wmk_code22(ty, Ntot, K, M, head)) return c;
+        mode = 19;
+    }
     if (mode == 20) {   /* lever G2X (round 48): the IL launches' 17..48-row codes, else mode 19 */
         if (il && !head)
             if (const int c = wmk_code20(ty, Ntot, K, M)) return c;
@@ -4167,6 +4189,7 @@ int wmk_now() {
 /* the switch takes a call of M rows (the bench pin r4d_gg_wk_pin, when set, runs ahead of it at every M) */
 bool wmk_take(long long M) {
     const int v = wmk_now();
+    if (v == 22) return M <= kWmkBand96;   /* lever B96 */
     return v >= 1 && M <= ((v >= 5 && v <= 10) || (v >= 13 && v <= 20) ? kWmkBand5 : (long long)kGgDecodeRows);   /* modes 5-10, 13..15: the band to 64 rows (tp8 loop D22 / D25; DRAFTER r32 DMX, r33 FPP); 11 / 12: 48 as 2 */
 }
 void wmk_count(long long M) {
@@ -4687,7 +4710,7 @@ extern "C" int r4d_rad_rmsnorm_gemm_nt_ggml(const RadArgs* a, RadStream s) {
      * the G2 fold) 34.9 / 35.2 -> 33.5 / 33.7; q5_K 29.4 / 30.7 / 35.9 / 40.9 / 45.9 -> 28.0 / 28.1 / 28.3 / 28.3 / 28.4, 31.6 / 31.8
      * -> 31.4 / 31.6; at 40 / 48 rows the FPP G2 fold (three row tiles) 38.7-44.1 vs the two launches 34.4-37.3: not taken. Bench
      * pin: code bit 27 (134217728, no other meaning) asks pro 3 under r4d_gg_wk_pin. */
-    const int wmode = wmk_now();
+    const int wmode = wmk_mode19(wmk_now());   /* lever B96: 22's fold a = 19's (the fold forms stay at <= 48 rows) */
     const GgType* gti = gg_type(r4d_gets(a, "type"));
     const int il = gti ? gti->il : 0;   /* lever Q6IL: the IL fold forms, the IL GEMM in the tail; never lever D2's fold */
     const bool dmx_two = !g_gg_wk && M > (wmode >= 15 ? 32 : 16) && M <= kGgDecodeRows && (wmode >= 13 && wmode <= 20);
@@ -4997,7 +5020,7 @@ extern "C" int rad_fn4_accepts(const char* name, int value) {
     if (!name) return 0;
     if (!std::strcmp(name, "ds41_tsk")) return r4d_tsk_known(value) ? 1 : -1;
     if (!std::strcmp(name, "ds41_mix_fin")) return value == 0 || value == 1 ? 1 : -1;
-    if (!std::strcmp(name, "ds41_wmk")) return value >= 0 && value <= 20 ? 1 : -1;   /* 2 / 3: F7's in-process A/B codes; 4: 2 without WHG / DQ8; 5: 2 + the band to 64 rows (D22); 6 / 7: 5 + another 49..64-row code, 8: 5 + the per-shape 49..64-row table (D25), 9: 8 + the per-shape 33..48-row table (D27), 10: 9 without its two q_b entries (D34), 11: 2 + HDP + TDP (DRAFTER round 23), 12: 11 with HRS's head at 17..48 rows (DRAFTER round 31) , 13: 12 + the band to 64 rows + the per-shape 33..64-row codes (DRAFTER round 32, DMX) , 14: 13 + the plain q_b GEMM in G2 (DMX), 15: 14 with fold a one launch on lever FPP's prologue at 3..32 rows (DRAFTER round 33), 16: 15 + DG2's G2 forms for the trunk's dense at 17..48 rows (DRAFTER round 35), 17: 16 + G2R's two-block-row G2 at 49..64 rows (DRAFTER round 36), 18: 17 + the head at 49..64 rows in G2R + DP 2 (HG2R, DRAFTER round 44), 19: 18 + other G2R codes at 49..64 rows for q6_K q_b / engram part and q5_K o_a (G2W, DRAFTER round 45), 20: 19 + other codes at 17..48 rows for the launches on tile-interleaved weights (G2X, DRAFTER round 48) */
+    if (!std::strcmp(name, "ds41_wmk")) return (value >= 0 && value <= 20) || value == 22 ? 1 : -1;   /* 2 / 3: F7's in-process A/B codes; 4: 2 without WHG / DQ8; 5: 2 + the band to 64 rows (D22); 6 / 7: 5 + another 49..64-row code, 8: 5 + the per-shape 49..64-row table (D25), 9: 8 + the per-shape 33..48-row table (D27), 10: 9 without its two q_b entries (D34), 11: 2 + HDP + TDP (DRAFTER round 23), 12: 11 with HRS's head at 17..48 rows (DRAFTER round 31) , 13: 12 + the band to 64 rows + the per-shape 33..64-row codes (DRAFTER round 32, DMX) , 14: 13 + the plain q_b GEMM in G2 (DMX), 15: 14 with fold a one launch on lever FPP's prologue at 3..32 rows (DRAFTER round 33), 16: 15 + DG2's G2 forms for the trunk's dense at 17..48 rows (DRAFTER round 35), 17: 16 + G2R's two-block-row G2 at 49..64 rows (DRAFTER round 36), 18: 17 + the head at 49..64 rows in G2R + DP 2 (HG2R, DRAFTER round 44), 19: 18 + other G2R codes at 49..64 rows for q6_K q_b / engram part and q5_K o_a (G2W, DRAFTER round 45), 20: 19 + other codes at 17..48 rows for the launches on tile-interleaved weights (G2X, DRAFTER round 48), 22: 19 + the band to 96 rows (B96, DRAFTER round 220; 21 is another lineage's HR2: refused here) */
     if (!std::strcmp(name, "ds41_attn_dec")) return r4d_attn_dec_sw_known(value) ? 1 : -1;   /* tp8 loop D26: 0 the rule, N the decode attention's form N - 1 where the rule takes 4 at > 256 keys (r4d_ds41_sparse.hip says which N exist) */
     if (!std::strcmp(name, "gg_gemv_m16")) return value == 0 || value == 1 ? 1 : -1;
     if (!std::strcmp(name, "ds41_mix_wv")) return r4d_mix_wv_known(value) ? 1 : -1;
@@ -5026,7 +5049,7 @@ extern "C" int rad_fn4_switch(const char* name, int value) {
     if (!std::strcmp(name, "ds41_mix_wv")) { r4d_mix_wv_set(value); return 1; }
     if (!std::strcmp(name, "ds41_mix_fin")) { r4d_mix_fin_set(value); return 1; }
     if (!std::strcmp(name, "ds41_tsk")) { r4d_tsk_set(value); return 1; }
-    if (!std::strcmp(name, "ds41_wmk")) { g_wmk.store(value >= 1 && value <= 20 ? value : 0, std::memory_order_relaxed); return 1; }
+    if (!std::strcmp(name, "ds41_wmk")) { g_wmk.store((value >= 1 && value <= 20) || value == 22 ? value : 0, std::memory_order_relaxed); return 1; }
     if (!std::strcmp(name, "ds41_attn_dec")) return r4d_attn_dec_sw_set(value);
     if (!std::strcmp(name, "gg_gemv_m16")) { r4d_gg_mr_m16_set(value); return 1; }
     if (!std::strcmp(name, "drafter_mx")) { r4d_mx_mr_set(value % 100); r4d_dtk_set(value - value % 100); return 1; }

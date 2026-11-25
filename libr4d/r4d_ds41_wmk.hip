@@ -1582,11 +1582,17 @@ static int gg_wk3_run(RadStream s, int code, int ty, bool f32out, int nm, const 
      * fits LDS at 64 rows (NM 4 at KP 4 stages 69.6 KiB), and twice the waves a SIMD for G2's latency-bound math (r35 ISA: 3.5 waves a
      * SIMD at NM 3). The block rows of one column group are dispatched next to each other (x fastest): the second reads the weight
      * words the first pulled into L2. A row's bytes: the part order, independent of its tile / block row (--wmgcheck). */
-    const bool rt2 = (code & 67108864) != 0;
-    const int nmt = rt2 ? (int)std::min<long long>(2, (M + 15) / 16) : (int)((M + 15) / 16);
-    const unsigned gx = rt2 ? (unsigned)((M + 31) / 32) : 1u;
+    /* DRAFTER track round 220 (lever B96, ds41_wmk 22): bit 20 = THREE row tiles a block and ceil(M / 48) block rows (grid x), and
+     * G2R's bit 26 to 96 rows (three block rows): the 65..96-row calls (the DSpark drafter's 3-row block at 24 / 32 sequences on one
+     * node: 72 / 96 rows) in the decode band's G2 instead of lever GPF's prefill form. Bit 20 wins over bit 26. The block rows of one
+     * column group are dispatched next to each other (x fastest), as G2R's. A row's bytes: the part order, independent of its tile /
+     * block row (the kernel stages the last live row past M and stores only live rows). */
+    const bool rt3 = (code & 1048576) != 0;
+    const bool rt2 = !rt3 && (code & 67108864) != 0;
+    const int nmt = rt3 ? (int)std::min<long long>(3, (M + 15) / 16) : rt2 ? (int)std::min<long long>(2, (M + 15) / 16) : (int)((M + 15) / 16);
+    const unsigned gx = rt3 ? (unsigned)((M + 47) / 48) : rt2 ? (unsigned)((M + 31) / 32) : 1u;
     /* tp8 loop D22: four row tiles (49..64 rows, code bit 25) only at KP 1 (KP > 1 at four tiles stages past 64 KiB) */
-    if (nmt < 2 || nmt > ((code & 33554432) ? 4 : 3) || kp > 4 || (nmt == 4 && kp != 1) || gx > 2) return R4D_WK_DECLINE;
+    if (nmt < 2 || nmt > ((code & 33554432) ? 4 : 3) || kp > 4 || (nmt == 4 && kp != 1) || gx > 3 || M > 96) return R4D_WK_DECLINE;
     const unsigned xg = Wq<GG_Q6_K>::XG > 0 ? (unsigned)(kWmS / 16 * 16 * nmt * kp * 4) : 0u;   /* the widest group sums (q6_K) */
     const unsigned stage = (unsigned)(kp * 16 * nmt * kWmXP * 2) + xg;
     auto parts_lds = [&](int nt) { return (unsigned)((kp - 1) * (P / kp) * (8 / kp) * 32 * nmt * nt * 8 * 4); };
@@ -1694,7 +1700,7 @@ static int gg_wk_run(RadStream s, int code, int ty, bool f32out, int nm, const u
         if (!x_al[i]) return R4D_WK_DECLINE;
     /* bit 21: G2 (row tiles a block) at 17..48 rows, folds included; bit 25 (tp8 loop D22, ds41_wmk 5's head): G2 to 64 rows;
      * declined -> the rule below */
-    if ((code & 2097152) && M > 16 && M <= ((code & (33554432 | 67108864)) ? 64 : 48)) {   /* bit 26 (lever G2R): to 64 rows too */
+    if ((code & 2097152) && M > 16 && M <= ((code & (1048576 | 67108864)) ? 96 : (code & 33554432) ? 64 : 48)) {   /* bit 26 (lever G2R): to 64 rows too; bits 20 / 26 to 96 (lever B96) */
         const int g2 = gg_wk3_run(s, code, ty, f32out, nm, xd, x_ld, wd, w_ld, yd, y_ld, Nv, M, K, fo, il);
         if (g2 != R4D_WK_DECLINE) return g2;
     }

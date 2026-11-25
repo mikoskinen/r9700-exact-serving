@@ -344,7 +344,7 @@ static void check(const Plugin& pl, const char* tlist) {
     const int64_t R = 48, RB = 130;
     const std::vector<int64_t> Ms = { 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 23, 24, 25, 31, 32, 33, 40, 47, 48 };
     const int64_t wins[][2] = { { 1, 1 }, { 1, 16 }, { 5, 8 }, { 15, 2 }, { 16, 16 }, { 17, 16 }, { 7, 41 }, { 31, 17 }, { 33, 15 }, { 47, 1 }, { 40, 8 }, { 3, 45 } };
-    const int64_t bigs[] = { 49, 64, 96, 130 };
+    const int64_t bigs[] = { 49, 64, 65, 72, 80, 96, 130 };   /* DRAFTER r220 (lever B96): + 65 / 72 / 80 (partial block rows) */
     long long keys = 0, bad_keys = 0, launches = 0, rows_cmp = 0, rows_bad = 0;
     std::printf("WMG byte check: the WMMA form's row bytes at M 1 vs the same row inside M 2..48 (from row 0), inside windows at other "
                 "starts, and inside 49..130-row launches of permuted rows\n");
@@ -554,7 +554,7 @@ static void checkk(const Plugin& pl, const char* tlist) {
     const int64_t R = 48, RB = 130;
     const std::vector<int64_t> Ms = { 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 23, 24, 25, 31, 32, 33, 40, 47, 48 };
     const int64_t wins[][2] = { { 1, 1 }, { 1, 16 }, { 5, 8 }, { 15, 2 }, { 16, 16 }, { 17, 16 }, { 7, 41 }, { 31, 17 }, { 33, 15 }, { 47, 1 }, { 40, 8 }, { 3, 45 } };
-    const int64_t bigs[] = { 49, 64, 96, 130 };
+    const int64_t bigs[] = { 49, 64, 65, 72, 80, 96, 130 };   /* DRAFTER r220 (lever B96): + 65 / 72 / 80 (partial block rows) */
     long long keys = 0, bad_keys = 0, launches = 0, cmpc[3] = { 0, 0, 0 }, badc[3] = { 0, 0, 0 }, xkeys = 0, xbad = 0;
     std::printf("WMK byte check (gg_wk_kernel, codes"); for (int c : g_wk_codes) std::printf(" %d", c);
     std::printf("): a row's bytes at M 1 vs the same row inside M 2..48 (from row 0), windows at other starts, 49..130-row launches of permuted rows\n");
@@ -846,9 +846,9 @@ static void route(const Plugin& pl, const char* tlist) {
      * 64 rows: 49..64-row calls in gg_wk_kernel / the head's G2 at four row tiles instead of the GPF prefill form); default 1 */
     /* tp8 loop D25 step 2 (DECODE round 21): modes 6 / 7 (5 + another 49..64-row launch code) too, the band 64 as 5's */
     /* tp8 loop D27 (DECODE round 22): mode 9 (8 + the per-shape 33..48-row table) too */
-    const int rmode = [] { const char* e = std::getenv("R4D_WMKROUTE_MODE"); const int v = e ? std::atoi(e) : 1; return v >= 1 && v <= 20 ? v : 1; }();   /* DRAFTER r31: 11 / 12 too; r32: 13 / 14; r33: 15; r35: 16; r36: 17; r48: 19 / 20 (the cap was 18: a 19 ran mode 1) */
-    const int64_t band = rmode >= 5 ? 64 : 48;
-    const std::vector<int64_t> Ms = { 1, 2, 5, 8, 16, 17, 24, 33, 47, 48, 49, 56, 63, 64, 97, 130 };
+    const int rmode = [] { const char* e = std::getenv("R4D_WMKROUTE_MODE"); const int v = e ? std::atoi(e) : 1; return (v >= 1 && v <= 20) || v == 22 ? v : 1; }();   /* DRAFTER r31: 11 / 12 too; r32: 13 / 14; r33: 15; r35: 16; r36: 17; r48: 19 / 20 (the cap was 18: a 19 ran mode 1) */
+    const int64_t band = rmode == 22 ? 96 : rmode >= 5 ? 64 : 48;   /* DRAFTER r220: 22 (B96) to 96 rows */
+    const std::vector<int64_t> Ms = { 1, 2, 5, 8, 16, 17, 24, 33, 47, 48, 49, 56, 63, 64, 65, 72, 80, 96, 97, 130 };
     const int64_t R = 49, RB = 2048;   /* RB: the prefill-height check of gg_wq (stage 3) runs a 2048-row call */
     auto wkpf_last = (int (*)())dlsym(pl.h, "r4d_gg_wkpf_last");
     auto pf_pin = (void (*)(int))dlsym(pl.h, "r4d_gg_pf_pin");
