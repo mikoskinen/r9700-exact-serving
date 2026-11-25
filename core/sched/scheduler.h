@@ -151,6 +151,12 @@ struct SchedReq {
     float      vba_c[RAD_SCHED_MAX_SPEC] = {};
     int32_t    vba_cn = 0;
     uint64_t   vba_ce = 0;
+    /* lever VCF form 3: the PUBLISHED proposal's scores (set_draft copies vba_c when they are of the current epoch; the commit
+     * of its verify consumes them) and the running means of its evaluated positions' outcomes and predictions (half-life 32
+     * verifies), whose ratio rho_s recalibrates this sequence's scores */
+    float      vba_cp[RAD_SCHED_MAX_SPEC] = {};
+    int32_t    vba_cpn = 0;
+    double     vcf_x = 0.0, vcf_p = 0.0;
     /* IDEAS lever XCH: this request's output tokens already in the cross-request history (DecodedHistory) */
     int64_t    xh_done = 0;
     /* The proposal the step being planned carries came from prompt lookup (StepEntry::ngram). */
@@ -446,6 +452,8 @@ public:
      * else by the half-life acceptance. RAD_E_NOTFOUND for a request no longer held. */
     void     vba_conf_begin();
     int      set_vba_conf(uint64_t id, const float* p, int n);
+    /* lever VCF form 3: the sequence's calibration ratio rho_s (1 before any scored verify; tests) */
+    double   vcf_rho(uint64_t id);
 
     /* ---------------------------------------------------------- media the encoder owes
      * A request carrying media is admitted only once every item is encoded; until then it keeps

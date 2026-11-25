@@ -1177,7 +1177,8 @@ int  draft_dcap2();
  * round scores, rad_drafter_round_scores: the Qwen plugins under RADIANCE_FN4_DRAFT_CONF=1): VBA's joint survival from each proposal's
  * OWN probability under the drafter (the top-R softmax of its exact reranked scores, read back behind every round) in place of the
  * sequence's half-life acceptance. 0 = today (half-life); 1 = FRESH: the step issued ahead waits for the drafter's scores of the
- * proposal it verifies (one wait a step); 2 = LAGGED: no wait -- the scores of the proposal published last (one step older). */
+ * proposal it verifies (one wait a step); 2 = LAGGED: no wait -- the scores of the proposal published last (one step older); 3 = FRESH x
+ * rho_s: form 1's scores times the sequence's own calibration (its verified positions' outcomes over their scores, half-life 32). */
 int  draft_vconf();
 /* Whether switch i is one of the Qwen line's (kQwenFirst on). */
 inline bool qwen_switch(int i) { return i >= kQwenFirst && i < kSwitches; }

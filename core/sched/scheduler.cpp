@@ -961,6 +961,9 @@ int Scheduler::set_draft(uint64_t id, const int32_t* tokens, int n, const int32_
     if (it == by_id_.end()) return RAD_E_NOTFOUND;
     SchedReq& s = *reqs_[(size_t)it->second];
     if (n < 0) return RAD_E_INVAL;
+    /* Qwen loop round 87 lever VCF form 3: this proposal's scores, if the drafter's step that made it handed them over */
+    s.vba_cpn = vconf_epoch_ > 0 && s.vba_ce == vconf_epoch_ ? s.vba_cn : 0;
+    for (int32_t j = 0; j < s.vba_cpn; ++j) s.vba_cp[j] = s.vba_c[j];
     /* A tree's parents travel with its tokens; a prefix of a tree is a tree (every parent
      * precedes its child), so the caps below keep them valid. */
     s.draft_tree = parents != nullptr;
@@ -2008,6 +2011,23 @@ void Scheduler::vba_observe(SchedReq& s, int32_t n_spec, int32_t accepted) {
         const double a = s.vba_a[j] > 0.0f ? (double)s.vba_a[j] : 0.5;
         s.vba_a[j] = (float)std::max(1e-4, a + (x - a) * alpha);
     }
+    /* Qwen loop round 87 lever VCF form 3: the verified proposal's own scores against its outcome, position by evaluated position */
+    const int32_t kc = std::min<int32_t>(k, s.vba_cpn);
+    for (int32_t j = 0; j < kc && j <= accepted; ++j) {
+        s.vcf_x += ((j < accepted ? 1.0 : 0.0) - s.vcf_x) * alpha;
+        s.vcf_p += ((double)s.vba_cp[j] - s.vcf_p) * alpha;
+    }
+    s.vba_cpn = 0;
+}
+
+/* lever VCF form 3: rho_s = the sequence's evaluated outcomes over its scores' predictions (running means; a pseudo-count of
+ * 0.05 on both keeps it at ~1 before any scored verify) */
+static inline double vcf_rho_of(const SchedReq& s) { return (s.vcf_x + 0.05) / (s.vcf_p + 0.05); }
+
+double Scheduler::vcf_rho(uint64_t id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = by_id_.find(id);
+    return it == by_id_.end() ? 0.0 : vcf_rho_of(*reqs_[(size_t)it->second]);
 }
 
 void Scheduler::vba_conf_begin() {
@@ -2091,7 +2111,8 @@ int64_t Scheduler::cap_rows(StepPlan& p, bool ahead) {
         /* Qwen loop round 87 lever VCF (fn4 draft_vconf > 0): a head proposal whose drafter scores are of the current epoch
          * is valued by them -- each position's probability under the drafter, fresh for this proposal -- in place of the
          * sequence's half-life acceptance; a proposal without them (n-gram, no scores, an older epoch) as before */
-        const bool vcf = fn4::draft_vconf() > 0 && vconf_epoch_ > 0;
+        const int vcm = fn4::draft_vconf();
+        const bool vcf = vcm > 0 && vconf_epoch_ > 0;
         for (StepEntry& e : p.e) {
             if (e.is_prefill) continue;
             const int32_t ei = (int32_t)ents.size();
@@ -2100,8 +2121,10 @@ int64_t Scheduler::cap_rows(StepPlan& p, bool ahead) {
             const bool fresh = vcf && sq && !e.ngram && sq->vba_ce == vconf_epoch_ && sq->vba_cn >= e.n_spec;
             if (vcf && e.n_spec > 0) ++vba_n_[fresh ? 3 : 4];
             double v = 1.0;
+            /* form 3: the scores recalibrated by the sequence's own outcomes against them (rho_s x p, at most 1) */
+            const double rho = fresh && vcm == 3 ? vcf_rho_of(*sq) : 1.0;
             for (int32_t d = 0; d < e.n_spec; ++d) {
-                const float a = fresh ? sq->vba_c[d] : sq && !e.ngram ? sq->vba_a[d] : 0.0f;
+                const float a = fresh ? (float)std::min(1.0, rho * (double)sq->vba_c[d]) : sq && !e.ngram ? sq->vba_a[d] : 0.0f;
                 v *= a > 0.0f ? (double)a : 0.5;
                 pr.push_back(Pair{ v, d, ei });
             }
@@ -5828,6 +5851,7 @@ int Scheduler::commit(StepResult& res) {
             if (e.n_spec > 0) {
                 draft_.observe(e.n_spec, a);
                 if (!e.ngram) vba_observe(s, e.n_spec, a);   /* IDEAS lever VBA's estimate (harmless off) */
+                else s.vba_cpn = 0;                            /* lever VCF form 3: no head scores for a lookup proposal */
                 if (e.ngram) { acc_look_d_ += e.n_spec; acc_look_a_ += a; }
                 else         { acc_head_d_ += e.n_spec; acc_head_a_ += a; }
                 /* And this sequence's own estimate under the adaptive window, only when the head

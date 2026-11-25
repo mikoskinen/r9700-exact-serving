@@ -196,7 +196,8 @@ int Engine::step_state_init() {
         if (!sconf_host_) return RAD_E_NOMEM;
         RAD_TRY(rad_event_create_as(&sconf_ev_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
         RAD_INFO("lever VCF: drafter '%s' declares its round scores (%lld a drafting row); fn4 draft_vconf %d (0 half-life, 1 fresh "
-                 "scores behind a wait a step, 2 the last published proposal's) beside draft_vba %d (POST /admin/fn4)",
+                 "scores behind a wait a step, 2 the last published proposal's, 3 fresh x the sequence's calibration) beside draft_vba %d "
+                 "(POST /admin/fn4)",
                  drafter_.name, (long long)sconf_pitch_, fn4::draft_vconf(), fn4::draft_vba());
     }
 
@@ -869,14 +870,14 @@ void Engine::sconf_apply() {
 /* Qwen loop round 87 lever VCF under draft_vconf 1: before the step issued ahead is built, wait for this step's round scores
  * (behind its last draft round on rank 0), then hand them over -- the one wait a step the fresh form costs. */
 int Engine::sconf_gate() {
-    if (sconf_applied_ || sconf_mode_ != 1) return RAD_OK;
+    if (sconf_applied_ || (sconf_mode_ != 1 && sconf_mode_ != 3)) return RAD_OK;   /* the fresh forms (2 waits for nothing) */
     const auto t0 = std::chrono::steady_clock::now();
     RAD_TRY(rad_event_sync(sconf_ev_));
     sconf_wait_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ++sconf_n_[0];
     sconf_apply();
     if (sconf_n_[0] % 4096 == 1)
-        RAD_INFO("lever VCF (draft_vconf 1): %lld gates waited, %.3f ms a gate on average; %lld score sets handed over (%lld rows)",
+        RAD_INFO("lever VCF (draft_vconf 1 / 3): %lld gates waited, %.3f ms a gate on average; %lld score sets handed over (%lld rows)",
                  (long long)sconf_n_[0], sconf_wait_ms_ / (double)sconf_n_[0], (long long)sconf_n_[1], (long long)sconf_n_[2]);
     return RAD_OK;
 }

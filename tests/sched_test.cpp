@@ -18797,8 +18797,71 @@ TEST(qwen_round87_vcf_the_drafters_own_scores_steer_vbas_budget) {
         CHECK(DstSwitches::set("draft_vconf", 0));
     }
     std::string why;
-    CHECK(!fn4::request("draft_vconf", 3, &why));
-    CHECK(why == "draft_vconf takes 0..2");
+    CHECK(!fn4::request("draft_vconf", 4, &why));
+    CHECK(why == "draft_vconf takes 0..3");
+}
+
+/* Qwen loop round 87 lever VCF form 3 (draft_vconf 3 = fresh scores x rho_s): every proposal of five sequences scored 0.8 at every
+ * position; over 100 verifies sequence i accepts { 4, 3, 2, 1, 0 } of its 4, so its scores' calibration rho_s (evaluated outcomes
+ * over scores) falls with i -- the published proposal's scores are carried from set_draft to the commit of its verify. At P = 13:
+ * form 3 -> the drafts follow rho_s (sequence 0 deepest, sequence 4 none); NEGATIVE CONTROL form 1 (the same scores, no
+ * calibration) -> every pair ties and the frontier gives 2 2 2 1 1 in plan order; rho_s of a sequence never scored stays ~1. */
+TEST(qwen_round87_vcf_form3_recalibrates_each_sequences_scores_by_its_outcomes) {
+    for (int arm = 0; arm < 2; ++arm) {   /* 0 form 3, 1 form 1 (NEGATIVE CONTROL) */
+        DstSwitches restore;
+        CHECK(DstSwitches::set("draft_dmask", 0));
+        CHECK(DstSwitches::set("draft_vba", 0));
+        CHECK(DstSwitches::set("draft_vconf", 0));
+        Fixture f;
+        f.build(/*blocks=*/8192, /*states=*/96, /*max_tok=*/4160, /*max_ctx=*/60000);
+        f.cfg.n_spec = 4;
+        CHECK_OK(f.start());
+        (void)f.sch.set_draft_dcap(4);
+        std::vector<uint64_t> ids;
+        for (int i = 0; i < 5; ++i) ids.push_back(f.submit(100, 4000));
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(11);
+        CHECK(std::fabs(f.sch.vcf_rho(ids[0]) - 1.0) < 1e-9);   /* never scored */
+        int32_t draft[4] = { 21, 22, 23, 24 };
+        const float p8[4] = { 0.8f, 0.8f, 0.8f, 0.8f };
+        auto order = [&](uint64_t id) { return (int)(std::find(ids.begin(), ids.end(), id) - ids.begin()); };
+        auto score_and_publish = [&]() {
+            f.sch.vba_conf_begin();
+            for (uint64_t id : ids) CHECK_OK(f.sch.set_vba_conf(id, p8, 4));
+            for (uint64_t id : ids) CHECK_OK(f.sch.set_draft(id, draft, 4));
+        };
+        for (int k = 0; k < 100; ++k) {
+            score_and_publish();
+            REQUIRE(f.sch.step() != nullptr);
+            CHECK_OK(f.commit(9, 0, [&](const StepEntry& e) { return std::min<int32_t>(e.n_spec, 4 - order(e.seq)); }));
+        }
+        const double r0 = f.sch.vcf_rho(ids[0]), r4 = f.sch.vcf_rho(ids[4]);
+        CHECK(r0 > 1.15 && r0 < 1.30);   /* every position held: 1.05 / 0.85 */
+        CHECK(r4 < 0.10);                 /* the first position never held: 0.05 / 0.85 */
+        CHECK(f.sch.vcf_rho(ids[1]) > f.sch.vcf_rho(ids[2]) && f.sch.vcf_rho(ids[2]) > f.sch.vcf_rho(ids[3]));
+        CHECK(DstSwitches::set("draft_vba", 13));
+        CHECK(DstSwitches::set("draft_vconf", arm == 0 ? 3 : 1));
+        score_and_publish();
+        REQUIRE(f.sch.step() != nullptr);
+        std::vector<int> got(5, -1);
+        int64_t rows = 0;
+        for (const StepEntry& e : f.sch.plan().e) {
+            got[(size_t)order(e.seq)] = e.n_spec;
+            rows += e.n_tokens;
+        }
+        std::fprintf(stderr, "  round 87 VCF form %d: drafts a sequence %d %d %d %d %d, rows %lld; rho %.3f .. %.3f\n", arm == 0 ? 3 : 1,
+                     got[0], got[1], got[2], got[3], got[4], (long long)rows, r0, r4);
+        CHECK_EQ(rows, (int64_t)13);
+        if (arm == 0) {
+            CHECK(got[0] >= got[1] && got[1] >= got[2] && got[2] >= got[3] && got[3] >= got[4]);
+            CHECK(got[0] >= 3);
+            CHECK_EQ(got[4], 0);
+        } else {
+            CHECK(got == (std::vector<int>{ 2, 2, 2, 1, 1 }));   /* NEGATIVE CONTROL: the tie order */
+        }
+        CHECK(DstSwitches::set("draft_vba", 0));
+        CHECK(DstSwitches::set("draft_vconf", 0));
+    }
 }
 
 /* IDEAS track lever XCH (xhist.h, RADIANCE_DRAFT_XHIST; ~/gpu/ds41/tp8/ideas/STATE.md item 8; HYPERFLARE-IDEAS row 13): beside a
