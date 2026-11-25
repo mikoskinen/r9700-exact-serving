@@ -36,8 +36,31 @@ namespace arch {
 inline std::atomic<int>& fn4_qsasplit_flag() {
     static std::atomic<int> f{[] { const char* e = std::getenv("RADIANCE_FN4_QSA_SPLIT");
                                    const int v = e && *e ? std::atoi(e) : 0;
-                                   return v < 0 ? 0 : v > 3 ? 3 : v; }()};
+                                   return v < 0 ? 0 : v > 7 ? 7 : v; }()};
     return f;
+}
+/* qfn-on-ds lever QRD (Qwen loop round 71, QUEUE Q138; qsa_split bit 4, RADIANCE_FN4_QRD=1 at start declares it beside
+ * RADIANCE_FN4_QSA_SPLIT): a decode-height step's score and selection split across the four ranks BY ROWS instead of by block
+ * range. Rank r scores and selects rows [r q, r q + q) of the step, q = ceil(T / 16) x 4 (the gathers move whole 16-byte words),
+ * over each row's sequence's WHOLE history with today's qsa_score / qsa_select (no part lists, no merge), at those rows' query
+ * rows and positions and the step's bounds less r q (`qrd_cu` = sub_i32(cu, r q), made once a pass by the model before its first
+ * layer: a row brackets its own sequence, a sequence wholly before or after the slice brackets none), into staging rows; three
+ * all_gather ops place the four slices (rank-major = the step's row order) into every rank's sel / nsel / sequ rows [0, 4 q).
+ * The launches cover the rank's real rows only (min(q, T - r q)); the staging rows past them land past the step's rows, which
+ * nothing reads. A row's score and selection read only its query, its position and its sequence's block keys / table /
+ * complete-block count, and every qsa_select path gives the unsplit table (the split form's claim above), so the bytes are
+ * today's. Steps of 16..split_rows rows where every rank owns a row (3 q < T) from split_min live blocks take it while bit 4 is
+ * on (bit 1 serves the rest); host values only, the same on every rank and every QSA layer of a pass. 0 / unset = today word
+ * for word. */
+inline bool fn4_qrd_declared() {   /* read at declare only (not cached: a host test declares with and without it) */
+    const char* e = std::getenv("RADIANCE_FN4_QRD");
+    return e && *e && *e != '0';
+}
+/* the pass's QRD decision, per rank: set by the model once a pass after it issued that rank's bounds (qwen4exp_fp8.cpp
+ * qrd_prep), cleared at every step's start; the indexer takes the row split only when it is set */
+inline std::atomic<int>& fn4_qrd_now(int rank) {
+    static std::atomic<int> f[64];
+    return f[rank & 63];
 }
 /* qfn-on-ds PF probe QSP (Qwen loop round 27, lever QRS's bound; sp_route bit 16384 through the plugin's switch): a prefill
  * step's (more than 256 rows) score + select issued TWICE -- the second pair rewrites the score plane and the selection from
@@ -66,10 +89,10 @@ inline bool fn4_qrs_declared() {   /* read at declare only (not cached: a host t
     const char* e = std::getenv("RADIANCE_FN4_QRS");
     return e && *e && *e != '0';
 }
-inline int fn4_qsasplit_declared() {
-    static const int d = [] { const char* e = std::getenv("RADIANCE_FN4_QSA_SPLIT");
-                              return (e && *e && std::atoi(e) > 0) ? 3 : 0; }();
-    return d;
+inline int fn4_qsasplit_declared() {   /* read at declare and at a switch POST only; not cached (lever QRD's host test declares
+                                          * with and without it in one process) */
+    const char* e = std::getenv("RADIANCE_FN4_QSA_SPLIT");
+    return (e && *e && std::atoi(e) > 0) ? 3 : 0;
 }
 inline int64_t fn4_qsasplit_min() {
     static const int64_t v = [] { const char* e = std::getenv("RADIANCE_FN4_QSA_SPLIT_MIN");
@@ -125,6 +148,9 @@ struct QsaIndexer {
          * staging slots); 0 = not declared. The caller's `win_cu` then carries {0, qrs_rows} at [4, 5]. */
         int64_t     qrs_rows   = 0;
         int64_t     qrs_wins   = 0;
+        /* lever QRD (fn4_qrd_now, qsa_split bit 4): a rank's most rows of a split step (the staging height, a multiple of
+         * 4: ceil(split_rows / 16) x 4); 0 = not declared */
+        int64_t     qrd_rows   = 0;
     };
 
     /* `qk` is the whole projection (`heads` query heads, then one raw key head); `q` is the query
@@ -169,6 +195,9 @@ struct QsaIndexer {
         /* lever QRS: a rank's quarter of each window before the gather, one slot a window: [qrs_wins * qrs_rows, topk + 1]
          * and [qrs_wins * qrs_rows] i32 twice */
         rad_buf qrs_sel = 0, qrs_nsel = 0, qrs_sequ = 0;
+        /* lever QRD: a rank's rows before the gathers ([qrd_rows, topk + 1], [qrd_rows] i32 twice), its bounds less its
+         * first row ([max_seqs + 1], the model's qrd_prep) and the row numbers those come from ([4 qrd_rows], iota) */
+        rad_buf qrd_sel = 0, qrd_nsel = 0, qrd_sequ = 0, qrd_cu = 0, qrd_iota = 0;
     };
 
     Geom       g{};
@@ -188,6 +217,9 @@ struct QsaIndexer {
     /* lever QRS: the window's sel rows, and its nsel / sequ rows (one op, issued twice) */
     rad_op      op_qrs_gsel = 0, op_qrs_grow = 0;
     bool qrs_on() const { return op_qrs_gsel && op_qrs_grow && c.qrs_rows > 0 && c.qrs_wins > 0; }
+    /* lever QRD: the slices' sel rows, and their nsel / sequ rows (one op, issued twice) */
+    rad_op      op_qrd_gsel = 0, op_qrd_grow = 0;
+    bool qrd_on() const { return op_qrd_gsel && op_qrd_grow && c.qrd_rows > 0; }
 
     bool on() const { return op_rope != 0; }
 
@@ -204,7 +236,31 @@ struct QsaIndexer {
      * selection (see AttnGatedFP8::store_kv). */
     void store(RadCtx* c, const ActFP8& in, const RadBatch* batch) const;
     bool store_keys(RadCtx* c, const RadBatch* batch) const;
+    /* lever QRD: the score plane's live block columns of a step (step()'s bound), and whether a step takes the row split by
+     * the host values it reads (rows, the context bound, the switch); the model asks it once a pass (qrd_prep) */
+    static int64_t live_blocks(const Config& c, const RadBatch* batch);
+    static bool qrd_takes(const Config& c, const RadBatch* batch);
 };
+
+inline int64_t QsaIndexer::live_blocks(const Config& c, const RadBatch* batch) {
+    const int64_t reach = (int64_t)batch->max_ctx_len + batch->n_tok + batch->n_spec + c.ratio;
+    int64_t live = reach / c.ratio + 1;
+    if (live > c.max_blocks) live = c.max_blocks;
+    if (live < 1) live = 1;
+    return live;
+}
+
+inline bool QsaIndexer::qrd_takes(const Config& c, const RadBatch* batch) {
+    if (c.qrd_rows <= 0 || !c.split || c.ratio <= 0) return false;
+    if (!(fn4_qsasplit_flag().load(std::memory_order_relaxed) & 4)) return false;
+    const int64_t T = batch->n_tok;
+    const int64_t q = ((T + 15) / 16) * 4;
+    /* every rank owns at least one row (3 q < T: from 48 rows always, 25..31 and 37..47 too), so every gather's slice was
+     * written this pass */
+    if (T < 16 || T > c.split_rows || q > c.qrd_rows || 3 * q >= T) return false;
+    if (c.plane_rows > 0 && T > c.plane_rows) return false;
+    return live_blocks(c, batch) >= c.split_min;
+}
 
 inline int QsaIndexer::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                const Config& cfg, const Wire& wire, const ActFP8& in,
@@ -403,6 +459,27 @@ inline int QsaIndexer::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
         RAD_ARCH_TRY(rad_op_writes(b, op_select, st, 3));
     }
 
+    /* lever QRD: declared only when the start asked for it (the graph and buffers otherwise today's) */
+    if (c.qrd_rows > 0 && c.qrd_rows % 4 == 0 && c.emit_sel && g.world == 4 && c.split && c.split_rows > 0 &&
+        w.qrd_sel && w.qrd_nsel && w.qrd_sequ && w.qrd_cu) {
+        op_qrd_gsel = rw(b, RAD_OP(b, "all_gather",
+                            RAD_PARAMS(RAD_INT("world_size", g.world), RAD_INT("numel", c.qrd_rows * (c.topk + 1)),
+                                       RAD_STR("dtype", "f32")),
+                            RAD_NOWEIGHTS),
+                        {w.qrd_sel}, {w.sel});
+        op_qrd_grow = rw(b, RAD_OP(b, "all_gather",
+                            RAD_PARAMS(RAD_INT("world_size", g.world), RAD_INT("numel", c.qrd_rows),
+                                       RAD_STR("dtype", "f32")),
+                            RAD_NOWEIGHTS),
+                        {w.qrd_nsel, w.qrd_sequ}, {w.nsel, w.sequ});
+        if (!op_qrd_gsel || !op_qrd_grow) return RAD_E_INVAL;
+        /* the score and the select read the rank's bounds; the select writes the rank's staging rows */
+        RAD_ARCH_TRY(rad_op_reads(b, op_score, &w.qrd_cu, 1));
+        RAD_ARCH_TRY(rad_op_reads(b, op_select, &w.qrd_cu, 1));
+        const rad_buf st[3] = { w.qrd_sel, w.qrd_nsel, w.qrd_sequ };
+        RAD_ARCH_TRY(rad_op_writes(b, op_select, st, 3));
+    }
+
     /* When the attention group streams, the attention block resolves `sel` to ring slots after its
      * layer's store (AttnGatedFP8::step); prefill runs on the stage and never resolves. */
     return RAD_OK;
@@ -506,10 +583,7 @@ inline void QsaIndexer::step(RadCtx* c_, const ActFP8& in, const RadBatch* batch
      * (position + 1) / ratio complete blocks; positions are bounded by the host context bound plus
      * the step's tokens plus the draft window; the +1 keeps `n < nb` so the partial page `bt[n]`
      * is readable. */
-    const int64_t reach = (int64_t)batch->max_ctx_len + batch->n_tok + batch->n_spec + c.ratio;
-    int64_t live = reach / c.ratio + 1;
-    if (live > c.max_blocks) live = c.max_blocks;
-    if (live < 1) live = 1;
+    const int64_t live = live_blocks(c, batch);
 
     /* A step wider than the score plane is one sequence (Config::plane_rows), scored and selected
      * in windows of the plane's rows from the front, the last one ending at the step's end and
@@ -520,8 +594,36 @@ inline void QsaIndexer::step(RadCtx* c_, const ActFP8& in, const RadBatch* batch
      * bytes. */
     const int64_t PR = c.plane_rows > 0 ? c.plane_rows : T;
 
+    /* lever QRD (see fn4_qrd_declared): this rank's rows [base, base + mine) of the step over their sequences' whole histories,
+     * at the bounds less base (rank 0: the batch's own), then the four slices gathered rank-major into sel / nsel / sequ. The
+     * model made `qrd_cu` this pass (qrd_prep) only where qrd_takes holds; fn4_qrd_now says it did. */
+    if (qrd_on() && fn4_qrd_now(g.rank).load(std::memory_order_relaxed) && qrd_takes(c, batch)) {
+        const int64_t q = ((T + 15) / 16) * 4, base = g.rank * q;
+        const int64_t mine = T - base <= 0 ? 0 : (T - base < q ? T - base : q);
+        const int64_t lw = c.topk + 1;
+        const RadOperand qcu = base == 0 ? praw(batch->cu_seqlens, RAD_I32, S + 1) : brows(w.qrd_cu, S + 1);
+        if (mine > 0) {
+            RAD_ISSUE_N(c_, op_score, mine,
+                        brow_slice(w.q, base, mine, qw), kv_cache(kv_bk, layer),
+                        praw2(bkb->block_table, RAD_I32, S, bkb->block_table_pitch),
+                        qcu, brows(w.nc, S),
+                        bcol_at(w.score, 0, c.max_blocks, 0, live, mine));
+            RAD_ISSUE_N(c_, op_select, mine,
+                        bcol_at(w.score, 0, c.max_blocks, 0, live, mine),
+                        praw2(atb->block_table, RAD_I32, S, atb->block_table_pitch),
+                        brows(w.nc, S), praw(batch->positions + base, RAD_I32, mine),
+                        qcu,
+                        brow_slice(w.qrd_sel, 0, mine, lw), brow_slice(w.qrd_nsel, 0, mine, 1),
+                        brow_slice(w.qrd_sequ, 0, mine, 1));
+        }
+        RAD_ISSUE(c_, op_qrd_gsel, brow_slice(w.qrd_sel, 0, q, lw), brow_slice(w.sel, 0, 4 * q, lw));
+        RAD_ISSUE(c_, op_qrd_grow, brow_slice(w.qrd_nsel, 0, q, 1), brow_slice(w.nsel, 0, 4 * q, 1));
+        RAD_ISSUE(c_, op_qrd_grow, brow_slice(w.qrd_sequ, 0, q, 1), brow_slice(w.sequ, 0, 4 * q, 1));
+        return;
+    }
+
     /* fn4 qsa_split (see fn4_qsasplit_flag). Host values only: every rank takes the same path. */
-    const int sf = c.split ? (fn4_qsasplit_flag().load(std::memory_order_relaxed) & c.split) : 0;
+    const int sf = c.split ? (fn4_qsasplit_flag().load(std::memory_order_relaxed) & c.split & 3) : 0;
     if (sf && T <= c.split_rows && T <= PR && live >= c.split_min && op_selm) {
         const int64_t lw = 4 + 2 * c.topk;
         const RadOperand sco  = bcol_at(w.score, 0, c.max_blocks, 0, live, T);

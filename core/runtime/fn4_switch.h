@@ -887,7 +887,10 @@
  *                   placement (libref's); 0 today                                                    RADIANCE_FN4_KVS_VIC
  *   qsa_split       architecture (16.11.2026, qwen/QSA-SPLIT.md): the QSA indexer's score and selection split, a mask --
  *                   bit 1 across the ranks by block range (all_gather + exact merge), bit 2 in chunks on one card at any
- *                   decode height; the same table byte for byte; RADIANCE_FN4_QSA_SPLIT at start declares; 0 today
+ *                   decode height; the same table byte for byte; RADIANCE_FN4_QSA_SPLIT at start declares; 0 today;
+ *                   bit 4 = lever QRD (Qwen loop round 71): by ROWS across the ranks -- a rank scores + selects its quarter of
+ *                   a decode-height step's rows over whole histories, three all_gathers place the slices (the same table);
+ *                   RADIANCE_FN4_QRD=1 at start declares it
  *                                                                                                    RADIANCE_FN4_QSA_SPLIT
  *   sp_ple          qwen4exp (16.11.2026, qwen/SP-SERIAL-EXACT.md): a pipelined SP-hc step keeps the layers before the
  *                   PLE's replicated (their all-reduces, whole-row reads and writes), so the PLE reads the whole stream

@@ -323,6 +323,9 @@ struct Model {
     rad_buf   b_pipe_cu = 0;
     int32_t*  pipe_cu_h = nullptr;
     bool      pipe_cu_tried = false;
+    /* lever QRD (Qwen loop round 71; arch/common/rad_qsa.h fn4_qrd_declared): the row numbers (iota) and this rank's bounds
+     * less its first row (sub_i32 of the batch's cu), issued once a pass by qrd_prep; 0 unless RADIANCE_FN4_QRD declares */
+    rad_op    op_qrd_iota = 0, op_qrd_sub = 0;
 
     std::vector<Layer> layers;
 
@@ -1742,6 +1745,31 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 m.qsaw.qgath = decl_b(b, nm.f("qsa_gath"), RAD_I32, { rows, (int64_t)g.world * lw });
             }
             if (!m.qsaw.qlist || (g.world > 1 && (!m.qsaw.qpart || !m.qsaw.qgath))) return RAD_E_INVAL;
+            /* qfn-on-ds lever QRD (Qwen loop round 71, QUEUE Q138; rad_qsa.h fn4_qrd_declared): a rank's rows of a split step
+             * (at most ceil(rows / 16) x 4), its bounds and the row numbers they come from -- declared only when the start asks
+             * (RADIANCE_FN4_QRD=1 beside RADIANCE_FN4_QSA_SPLIT) at four ranks; qsa_split bit 4 turns it on in process. */
+            const int64_t qd = ((rows + 15) / 16) * 4;
+            if (fn4_qrd_declared() && g.world == 4 && 4 * qd <= g.max_tok && (qsa_rows >= 4 * qd)) {
+                m.qsaw.qrd_sel  = decl_b(b, nm.f("qsa_qrd_sel"),  RAD_I32, { qd, m.qsacfg.topk + 1 });
+                m.qsaw.qrd_nsel = decl_b(b, nm.f("qsa_qrd_nsel"), RAD_I32, { qd });
+                m.qsaw.qrd_sequ = decl_b(b, nm.f("qsa_qrd_sequ"), RAD_I32, { qd });
+                m.qsaw.qrd_cu   = decl_b(b, nm.f("qsa_qrd_cu"),   RAD_I32, { g.max_seqs + 1 });
+                m.qsaw.qrd_iota = decl_b(b, nm.f("qsa_qrd_iota"), RAD_I32, { 4 * qd });
+                if (!m.qsaw.qrd_sel || !m.qsaw.qrd_nsel || !m.qsaw.qrd_sequ || !m.qsaw.qrd_cu || !m.qsaw.qrd_iota)
+                    return RAD_E_INVAL;
+                m.op_qrd_iota = rw(b, RAD_OP(b, "iota",
+                                       RAD_PARAMS(RAD_RANGE("M", 1, 4 * qd), RAD_INT("start", 0), RAD_INT("step", 1)),
+                                       RAD_NOWEIGHTS),
+                                   {}, { m.qsaw.qrd_iota });
+                m.op_qrd_sub = rw(b, RAD_OP(b, "sub_i32", RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs + 1)), RAD_NOWEIGHTS),
+                                  { m.qsaw.qrd_iota }, { m.qsaw.qrd_cu });
+                if (!m.op_qrd_iota || !m.op_qrd_sub) return RAD_E_INVAL;
+                m.qsacfg.qrd_rows = qd;
+                if (g.rank == 0 && !ctx->shape_probe)
+                    fprintf(stderr, "radiance: qwen4exp: lever QRD declared (RADIANCE_FN4_QRD; qsa_split bit 4): a split step of "
+                                    "16..%lld rows scores and selects ceil(T / 16) x 4 rows a rank over whole histories and "
+                                    "gathers the slices (sel / nsel / sequ)\n", (long long)rows);
+            }
             if (g.rank == 0)
                 fprintf(stderr, "radiance: qwen4exp: fn4 qsa_split declared (start value %d): steps of <= %lld rows from %lld "
                                 "live blocks; lists %lld + %lld + %lld KiB a card\n",
@@ -2883,6 +2911,22 @@ static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
             return nullptr;   /* lever QRS's {0, q} (declared {6} under RADIANCE_FN4_QRS) */
     }
     return d;
+}
+
+/* qfn-on-ds lever QRD (Qwen loop round 71; arch/common/rad_qsa.h fn4_qrd_declared): a trunk pass that takes the QSA row split
+ * (QsaIndexer::qrd_takes on the model's config: host values only, the same on every rank and QSA layer) gets this rank's bounds
+ * less its first row once, before the first layer -- rank r > 0 writes the row numbers 0..r q (iota) and takes the batch's cu
+ * less row r q (sub_i32) into qsa_qrd_cu; rank 0 reads the batch's own cu. fn4_qrd_now then tells the layers' indexers. */
+static void qrd_prep(RadCtx* c, const RadBatch* batch, Model& m) {
+    if (!m.op_qrd_iota || !m.op_qrd_sub || !rad::arch::QsaIndexer::qrd_takes(m.qsacfg, batch)) return;
+    const int64_t T = batch->n_tok, S = batch->n_seq;
+    const int64_t q = ((T + 15) / 16) * 4, base = (int64_t)m.g.rank * q;
+    if (base > 0) {
+        RAD_ISSUE_N(c, m.op_qrd_iota, base + 1, brows(m.qsaw.qrd_iota, base + 1));
+        RAD_ISSUE_N(c, m.op_qrd_sub, S + 1, praw(batch->cu_seqlens, RAD_I32, S + 1),
+                    brow_slice(m.qsaw.qrd_iota, base, 1, 1), brows(m.qsaw.qrd_cu, S + 1));
+    }
+    rad::arch::fn4_qrd_now(m.g.rank).store(1, std::memory_order_relaxed);
 }
 
 /* fn4 P2x (declared with RADIANCE_FN4_P2X=1: the expert buffers two pieces tall): switch "moe_pair" 0 / 1 / 2 puts a
@@ -4139,6 +4183,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     Model& m = g_model[rad_rank(c)];
     const Geom& g = m.g;
     const int64_t T = batch->n_tok;
+    rad::arch::fn4_qrd_now(g.rank).store(0, std::memory_order_relaxed);   /* lever QRD: only a trunk pass's qrd_prep sets it */
 
     /* Qwen tp8 S3a / S3b / S3b-SP: a pipeline node runs its part through the step form one machine would (step_pipelined,
      * step_serial_sp, step_serial); no encoder pass, no drafter pass on the follower, no snapshot inside a step */
@@ -4203,6 +4248,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     for (const Layer& l : m.layers)
         if (lr_held(m, &l - m.layers.data())) l.mlp.set_qmax(batch->max_q_len);
     const int32_t* pcu = pipe_bounds(c, batch, m);
+    qrd_prep(c, batch, m);
     SpSer sp;
     if (g_tipr[rad_rank(c)].row > 0 && !pipelined(m, T)) {   /* lever TIP: only a pipelined step stages its rows */
         rad_step_fail(c, "qwen4exp: lever TIP: a snapshot inside a step that is not pipelined (one pass or less, or the "
@@ -4493,9 +4539,9 @@ extern "C" int rad_fn4_switch(const char* name, int value) {
         rad::arch::fn4_kvsbi_flag().store(value, std::memory_order_relaxed);
         return 1;
     }
-    if (name && std::strcmp(name, "qsa_split") == 0) {   /* fn4 qsa_split (rad_qsa.h; RADIANCE_FN4_QSA_SPLIT declares) */
-        if (value < 0 || value > 3) return -1;
-        if (value & ~rad::arch::fn4_qsasplit_declared()) return -1;
+    if (name && std::strcmp(name, "qsa_split") == 0) {   /* fn4 qsa_split (rad_qsa.h; RADIANCE_FN4_QSA_SPLIT declares; bit 4 = lever QRD, RADIANCE_FN4_QRD) */
+        if (value < 0 || value > 7) return -1;
+        if (value & ~(rad::arch::fn4_qsasplit_declared() | (rad::arch::fn4_qrd_declared() ? 4 : 0))) return -1;
         rad::arch::fn4_qsasplit_flag().store(value, std::memory_order_relaxed);
         return 1;
     }

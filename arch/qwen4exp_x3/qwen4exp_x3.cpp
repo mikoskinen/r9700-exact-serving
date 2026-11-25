@@ -105,9 +105,9 @@ extern "C" int rad_fn4_switch(const char* name, int value) {
         rad::arch::fn4_kvsbi_flag().store(value, std::memory_order_relaxed);
         return 1;
     }
-    if (std::strcmp(name, "qsa_split") == 0) {   /* fn4 qsa_split (rad_qsa.h; RADIANCE_FN4_QSA_SPLIT declares) */
-        if (value < 0 || value > 3) return -1;
-        if (value & ~rad::arch::fn4_qsasplit_declared()) return -1;
+    if (std::strcmp(name, "qsa_split") == 0) {   /* fn4 qsa_split (rad_qsa.h; RADIANCE_FN4_QSA_SPLIT declares; bit 4 = lever QRD, RADIANCE_FN4_QRD) */
+        if (value < 0 || value > 7) return -1;
+        if (value & ~(rad::arch::fn4_qsasplit_declared() | (rad::arch::fn4_qrd_declared() ? 4 : 0))) return -1;
         rad::arch::fn4_qsasplit_flag().store(value, std::memory_order_relaxed);
         return 1;
     }

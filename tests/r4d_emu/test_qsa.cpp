@@ -597,6 +597,45 @@ Fix as_signed(Fix f, float shift, bool flip = false) {
     return f;
 }
 
+/* qfn-on-ds lever QRD (Qwen loop round 71; arch/common/rad_qsa.h): rank `part` of `parts` selects rows [base, base + mine) of a
+ * step, base = part x ceil(M / parts), at those rows' scores and positions and the step's bounds LESS base -- the leading
+ * sequences' bounds negative, the trailing ones past the slice. The slice's launch must be the full launch's rows byte for byte:
+ * run() holds the kernels to the port on the slice, and qrd_ref_rows() holds the port on the slice to the port's rows of the
+ * whole step. */
+Fix fix_qrd(const Fix& full, int parts, int part) {
+    const int q = (full.M + parts - 1) / parts, base = part * q;
+    const int mine = std::max(0, std::min(q, full.M - base));
+    Fix f = full;
+    f.name = "qrd " + std::to_string(part) + " / " + std::to_string(parts) + " (rows " + std::to_string(base) + "+" +
+             std::to_string(mine) + ") of " + full.name;
+    f.M = mine;
+    f.sc.assign(full.sc.begin() + (size_t)base * full.s_ld, full.sc.begin() + (size_t)(base + mine) * full.s_ld);
+    f.pos.assign(full.pos.begin() + base, full.pos.begin() + base + mine);
+    for (auto& c : f.cu) c -= base;
+    return f;
+}
+
+int qrd_ref_rows(const Fix& full, int parts) {
+    std::vector<int32_t> we, wn, wsu;
+    ref_select(full, we, wn, wsu);
+    const int W = full.topk + 1, q = (full.M + parts - 1) / parts;
+    int bad = 0;
+    for (int part = 0; part < parts; ++part) {
+        const Fix f = fix_qrd(full, parts, part);
+        if (f.M <= 0) continue;
+        std::vector<int32_t> se, ns, su;
+        ref_select(f, se, ns, su);
+        const int base = part * q;
+        for (int m = 0; m < f.M; ++m) {
+            const bool same = std::equal(se.begin() + (size_t)m * W, se.begin() + (size_t)(m + 1) * W,
+                                         we.begin() + (size_t)(base + m) * W) &&
+                              ns[(size_t)m] == wn[(size_t)(base + m)] && su[(size_t)m] == wsu[(size_t)(base + m)];
+            if (!same) { std::printf("FAIL %s: row %d != the whole step's row %d\n", f.name.c_str(), m, base + m); ++bad; break; }
+        }
+    }
+    return bad;
+}
+
 }  // namespace
 
 /* No argument: the fixtures above and the branch check. `sweep N`: N fix_random fixtures, about
@@ -622,8 +661,26 @@ int main(int argc, char** argv) {
         fixtures.push_back([] { return as_signed(fix_wide_launch(), -1.0f, true); });
         for (int d = 5; d < 8; ++d) fixtures.push_back([d] { return fix_wide(d); });
         for (int i = 0; i < 150; ++i) fixtures.push_back([i] { return as_signed(fix_sweep(i), 0.0f); });
+        /* lever QRD: the row slices of a split-path step (3 seq x 4 rows: slices of 3 rows cross the sequences), of the
+         * decode fixture (one row a sequence) and of the two-chunk prefill fixture */
+        for (int part = 0; part < 4; ++part) {
+            fixtures.push_back([part] { return fix_qrd(fix_split(3, 4), 4, part); });
+            if (part < 3) fixtures.push_back([part] { return fix_qrd(fix_decode(), 4, part); });
+            fixtures.push_back([part] { return fix_qrd(fix_prefill(), 4, part); });
+        }
     }
     int fails = 0, launches = 0;
+    if (!sweep) {   /* lever QRD: the port's slices = the port's whole-step rows */
+        fails += qrd_ref_rows(fix_split(3, 4), 4);
+        fails += qrd_ref_rows(fix_decode(), 4);
+        fails += qrd_ref_rows(fix_prefill(), 4);
+        Fix bad = fix_qrd(fix_split(3, 4), 4, 2);   /* mutation control: the bounds one row off move a row's sequence */
+        for (auto& c : bad.cu) c += 1;
+        std::vector<int32_t> a, an, asu, b, bn, bsu;
+        ref_select(fix_qrd(fix_split(3, 4), 4, 2), a, an, asu);
+        ref_select(bad, b, bn, bsu);
+        if (a == b && an == bn && asu == bsu) { std::printf("FAIL qrd mutation control: the shifted bounds select the same\n"); ++fails; }
+    }
     for (auto& make : fixtures) {
         Fix f = make();
         for (Form form : { kSingle, kWide, kAuto }) { fails += run(f, form); ++launches; }

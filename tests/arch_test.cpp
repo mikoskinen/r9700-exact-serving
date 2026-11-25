@@ -14551,6 +14551,230 @@ TEST(flashnext_qrs_scores_a_quarter_window_a_rank_and_gathers_the_selections) {
     unsetenv("RADIANCE_FN4_GATHER_INV");
 }
 
+/* qfn-on-ds lever QRD (Qwen loop round 71, QUEUE Q138; qsa_split bit 4, RADIANCE_FN4_QRD=1 beside RADIANCE_FN4_QSA_SPLIT=1
+ * declares; arch/common/rad_qsa.h): a decode-height step's QSA score + selection split across the four ranks BY ROWS. Rank r
+ * issues each trunk QSA layer's qsa_score / qsa_select over its own rows [r q, r q + mine) (q = ceil(T / 16) x 4, mine =
+ * min(q, T - r q)) at those query rows and positions, over whole histories, with the bounds the model made once before the first
+ * layer (rank 0: the batch's own cu; rank r > 0: iota 0..r q then sub_i32(cu, row r q) into qsa_qrd_cu), into its staging rows;
+ * then three all_gather ops (x = q staging rows, y = 4 q rows of sel / nsel / sequ at row 0: rank-major = the step's row order).
+ * Checked on all four ranks for a uniform 12 x 4 decode step (48 rows), a mixed-depth 14-sequence step (52 rows, slices crossing
+ * sequences), a 37-row step (slices 12 / 12 / 12 / 1) and a 52-row MIXED step (10 decode sequences + a 12-row prefill piece):
+ * every row of the step owned once, the gathers pass libr4d's admission arithmetic (numel(y) = 4 numel(x), 16-byte words), one
+ * QRD layer a trunk full-attention layer, and every other issue is today's (qsa_split 1) in today's order. The bounds' meaning
+ * is checked on the host as the kernels use them: every row of a slice is bracketed by exactly the sequence its absolute row is
+ * in (qsa_select's per-row bracket) and qsa_score_mx's tile walk never meets an unbracketed row before the slice's end.
+ * Controls: bit 4 without RADIANCE_FN4_QRD = today; the declare alone (bit 1) = today; a 20-row step (3 q >= T) and a 12-row step
+ * keep today's issue; mutation controls: rank 0's slice for every rank fails the coverage, and the bounds less r q + 1 fail the
+ * bracket check. */
+TEST(flashnext_qrd_scores_a_quarter_of_the_decode_rows_a_rank_and_gathers_the_selections) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    struct Iss { std::string op; int64_t n; std::vector<RadOperand> a; int lane; };
+    struct Out { std::vector<Iss> list; const int32_t* pos = nullptr; const int32_t* cu = nullptr; std::vector<int32_t> cuv;
+                 rad_buf sel = 0, nsel = 0, sequ = 0, qsel = 0, qnsel = 0, qsequ = 0, qcu = 0, qiota = 0, q = 0, qpart = 0;
+                 int64_t lw = 0, qw = 0, qd = 0; int full = 0; bool fail = false; };
+    auto run = [&](const std::vector<int>& dq, const std::vector<int>& pq, int32_t pctx, int flag, bool qrd_decl,
+                   int rank) -> Out {
+        Out o;
+        setenv("RADIANCE_FN4_QSA_SPLIT", "1", 1);
+        if (qrd_decl) setenv("RADIANCE_FN4_QRD", "1", 1); else unsetenv("RADIANCE_FN4_QRD");
+        RadBuilder b;
+        b.encs = { { "draft_head", u2_head() } };
+        RadBuildCtx ctx = q4_ctx(rank, 4, 16);
+        const int drc = stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, &meta, &ctx); });
+        CHECK_EQ(drc, RAD_OK);
+        if (drc != RAD_OK) { o.fail = true; return o; }
+        qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+        o.sel = m.qsaw.sel; o.nsel = m.qsaw.nsel; o.sequ = m.qsaw.sequ; o.q = m.qsaw.q; o.qpart = m.qsaw.qpart;
+        o.qsel = m.qsaw.qrd_sel; o.qnsel = m.qsaw.qrd_nsel; o.qsequ = m.qsaw.qrd_sequ; o.qcu = m.qsaw.qrd_cu;
+        o.qiota = m.qsaw.qrd_iota; o.qd = m.qsacfg.qrd_rows;
+        o.lw = m.qsacfg.topk + 1;
+        o.qw = m.qsacfg.heads * m.qsacfg.head_dim;
+        for (const auto& l : m.layers) o.full += l.full ? 1 : 0;
+        rad::arch::fn4_qsasplit_flag().store(flag);
+        const auto k = kit(b, dq, pq, pctx);
+        k->b.positions_h = k->pos.data();
+        o.pos = k->b.positions;
+        o.cu = k->b.cu_seqlens;
+        o.cuv = k->cu;
+        const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() }, rank, 4);
+        rad::arch::fn4_qsasplit_flag().store(0);
+        CHECK_PASSES(b, v);
+        const RadCtx& c = *v[0];
+        o.fail = !c.step_fail.empty();
+        for (size_t i = 0; i < c.issues.size(); ++i) {
+            const RecOp* op = b.op_of(c.issues[i].op);
+            if (op) o.list.push_back({ op->op, c.issues[i].n, c.issues[i].opd, c.issues[i].lane });
+        }
+        unsetenv("RADIANCE_FN4_QRD");
+        unsetenv("RADIANCE_FN4_QSA_SPLIT");
+        return o;
+    };
+    /* the list without the QSA selection's own issues (today's split forms and QRD's) */
+    auto rest = [](const Out& o) {
+        std::vector<std::pair<std::string, int64_t>> l;
+        for (const Iss& i : o.list) {
+            if (i.op == "qsa_score" || i.op == "qsa_select" || i.op == "qsa_score_part" || i.op == "qsa_select_part" ||
+                i.op == "qsa_select_merge")
+                continue;
+            if (i.op == "all_gather" && !i.a.empty() &&
+                (i.a[0].handle == o.qsel || i.a[0].handle == o.qnsel || i.a[0].handle == o.qsequ ||
+                 (o.qpart && i.a[0].handle == o.qpart)))
+                continue;
+            if ((i.op == "iota" || i.op == "sub_i32") && !i.a.empty() &&
+                (i.a.back().handle == o.qiota || i.a.back().handle == o.qcu) && (o.qiota || o.qcu))
+                continue;
+            l.push_back({ i.op, i.n });
+        }
+        return l;
+    };
+    auto names = [](const Out& o) {
+        std::vector<std::pair<std::string, int64_t>> l;
+        for (const Iss& i : o.list) l.push_back({ i.op, i.n });
+        return l;
+    };
+    auto qrd_gathers = [](const Out& o) {
+        int g = 0;
+        for (const Iss& i : o.list)
+            if (i.op == "all_gather" && !i.a.empty() && o.qsel && (i.a[0].handle == o.qsel || i.a[0].handle == o.qnsel ||
+                                                                  i.a[0].handle == o.qsequ))
+                ++g;
+        return g;
+    };
+    /* the sequence a row of the bounds `cu` belongs to, as the kernels find it (the lowest i with cu[i] <= m < cu[i + 1]) */
+    auto bracket = [](const std::vector<int32_t>& cu, int64_t m) -> int {
+        for (size_t i = 0; i + 1 < cu.size(); ++i)
+            if (m >= cu[i] && m < cu[i + 1]) return (int)i;
+        return -1;
+    };
+    /* rows [0, mine) of a slice at `base` under the bounds less `sub`: each row's bracket = its absolute row's sequence, and
+     * qsa_score_mx's walk of each 16-row tile meets no unbracketed row before the slice's end */
+    auto bounds_ok = [&](const std::vector<int32_t>& cu, int64_t base, int64_t mine, int64_t sub) -> bool {
+        std::vector<int32_t> cs(cu);
+        for (int32_t& x : cs) x -= (int32_t)sub;
+        for (int64_t m = 0; m < mine; ++m)
+            if (bracket(cs, m) != bracket(cu, base + m) || bracket(cs, m) < 0) return false;
+        for (int64_t m0 = 0; m0 < mine; m0 += 16) {
+            const int64_t mlim = std::min<int64_t>(m0 + 16, mine);
+            for (int64_t m = m0; m < mlim;) {
+                const int s = bracket(cs, m);
+                if (s < 0) return false;
+                m = std::min<int64_t>(cs[(size_t)s + 1], mlim);
+            }
+        }
+        return true;
+    };
+    /* one rank's QRD issues: the prep, then per trunk QSA layer [score, select] over its rows and the three gathers */
+    auto check_rank = [&](const Out& o, int rank, int64_t T, int64_t S, int64_t* base_out, int64_t* mine_out) -> int {
+        const int64_t q = ((T + 15) / 16) * 4, base = rank * q;
+        const int64_t mine = T - base <= 0 ? 0 : std::min<int64_t>(q, T - base);
+        *base_out = base; *mine_out = mine;
+        int iota = 0, sub = 0, layers = 0;
+        size_t first_score = SIZE_MAX, prep_at = SIZE_MAX;
+        for (size_t i = 0; i < o.list.size(); ++i) {
+            const Iss& a = o.list[i];
+            if (a.op == "qsa_score" && first_score == SIZE_MAX) first_score = i;
+            if (a.op == "iota" && a.a.size() == 1 && a.a[0].handle == o.qiota) {
+                ++iota;
+                if (a.n != base + 1 || a.a[0].rows != base + 1 || a.lane != 0) return -1;
+            }
+            if (a.op == "sub_i32" && a.a.size() == 3 && a.a[2].handle == o.qcu) {
+                ++sub; prep_at = i;
+                if (a.n != S + 1 || (const int32_t*)a.a[0].raw != o.cu || a.a[0].rows != S + 1) return -2;
+                if (a.a[1].handle != o.qiota || a.a[1].offset != base || a.a[1].rows != 1 || a.a[2].rows != S + 1) return -3;
+            }
+        }
+        if (rank == 0 ? (iota != 0 || sub != 0) : (iota != 1 || sub != 1 || prep_at > first_score)) return -4;
+        for (size_t i = 0; i < o.list.size(); ++i) {
+            const Iss& g0 = o.list[i];
+            if (g0.op != "all_gather" || g0.a.size() != 2 || g0.a[0].handle != o.qsel) continue;
+            if (i + 2 >= o.list.size() || i < 2) return -5;
+            const Iss &g1 = o.list[i + 1], &g2 = o.list[i + 2], &sc = o.list[i - 2], &se = o.list[i - 1];
+            /* the gathers: x = the q staging rows, y = 4 q rows at row 0; numel(y) = 4 numel(x), 16-byte words */
+            if (g0.a[0].offset != 0 || g0.a[0].rows != q || g0.a[1].handle != o.sel || g0.a[1].offset != 0 ||
+                g0.a[1].rows != 4 * q || (q * o.lw * 4) % 16 || q > o.qd || g0.lane != 0)
+                return -6;
+            if (g1.op != "all_gather" || g1.a[0].handle != o.qnsel || g1.a[0].rows != q || g1.a[1].handle != o.nsel ||
+                g1.a[1].offset != 0 || g1.a[1].rows != 4 * q || (q * 4) % 16 || g1.lane != 0)
+                return -7;
+            if (g2.op != "all_gather" || g2.a[0].handle != o.qsequ || g2.a[0].rows != q || g2.a[1].handle != o.sequ ||
+                g2.a[1].offset != 0 || g2.a[1].rows != 4 * q || g2.lane != 0)
+                return -8;
+            /* the score + select over the rank's rows, at its bounds */
+            if (sc.op != "qsa_score" || sc.n != mine || sc.a[0].handle != o.q || sc.a[0].offset != base * o.qw ||
+                sc.a[0].rows != mine || sc.a[5].rows != mine)
+                return -9;
+            const bool cu_ok = rank == 0 ? ((const int32_t*)sc.a[3].raw == o.cu && sc.a[3].rows == S + 1)
+                                         : (sc.a[3].handle == o.qcu && sc.a[3].rows == S + 1 && sc.a[3].offset == 0);
+            if (!cu_ok) return -10;
+            if (se.op != "qsa_select" || se.n != mine || (const int32_t*)se.a[3].raw != o.pos + base || se.a[3].rows != mine)
+                return -11;
+            if (se.a[4].handle != sc.a[3].handle || se.a[4].raw != sc.a[3].raw || se.a[4].rows != S + 1) return -12;
+            if (se.a[5].handle != o.qsel || se.a[5].offset != 0 || se.a[5].rows != mine || se.a[6].handle != o.qnsel ||
+                se.a[6].rows != mine || se.a[7].handle != o.qsequ || se.a[7].rows != mine)
+                return -13;
+            ++layers;
+        }
+        return layers;
+    };
+    struct Shape { std::vector<int> dq, pq; int32_t pctx; };
+    const std::vector<Shape> shapes = {
+        { std::vector<int>(12, 4), {}, 0 },                                     /* 48 rows, uniform */
+        { { 4, 3, 4, 4, 3, 4, 4, 3, 4, 4, 4, 4, 4, 3 }, {}, 0 },              /* 52 rows, slices cross sequences */
+        { { 4, 4, 4, 4, 4, 4, 4, 4, 3, 2 }, {}, 0 },                          /* 37 rows: 12 / 12 / 12 / 1 */
+        { std::vector<int>(10, 4), { 12 }, 3000 },                             /* 52 rows MIXED */
+    };
+    for (const Shape& sh : shapes) {
+        int64_t T = 0;
+        for (int x : sh.dq) T += x;
+        for (int x : sh.pq) T += x;
+        const int64_t S = (int64_t)(sh.dq.size() + sh.pq.size());
+        std::vector<int> owned((size_t)T, 0), mutated((size_t)T, 0);
+        int64_t base0 = 0, mine0 = 0;
+        for (int rank = 0; rank < 4; ++rank) {
+            const Out today = run(sh.dq, sh.pq, sh.pctx, 1, false, rank);
+            const Out decl  = run(sh.dq, sh.pq, sh.pctx, 1, true, rank);    /* the declare alone */
+            const Out nd    = run(sh.dq, sh.pq, sh.pctx, 5, false, rank);   /* bit 4 without the declare */
+            const Out qr    = run(sh.dq, sh.pq, sh.pctx, 5, true, rank);
+            CHECK(!today.fail);
+            CHECK(!decl.fail);
+            CHECK(!nd.fail);
+            CHECK(!qr.fail);
+            CHECK(qr.qsel != 0 && qr.qcu != 0 && qr.qd == 16);
+            CHECK_EQ(nd.qsel, 0u);
+            CHECK(names(nd) == names(today));      /* inert without the declare */
+            CHECK(names(decl) == names(today));    /* the declare alone issues today's list */
+            CHECK(rest(qr) == rest(today));        /* every other issue: today's, in today's order */
+            CHECK(names(qr) != names(today));
+            int64_t base = 0, mine = 0;
+            const int layers = check_rank(qr, rank, T, S, &base, &mine);
+            CHECK_EQ(layers, qr.full);             /* one QRD layer a trunk full-attention layer */
+            CHECK_EQ(qrd_gathers(qr), 3 * qr.full);
+            CHECK(mine > 0);
+            CHECK(bounds_ok(qr.cuv, base, mine, base));
+            if (rank > 0) CHECK(!bounds_ok(qr.cuv, base, mine, base + 1));   /* mutation control: the bounds one row off */
+            for (int64_t r = base; r < base + mine; ++r) ++owned[(size_t)r];
+            if (rank == 0) { base0 = base; mine0 = mine; }
+            for (int64_t r = base0; r < base0 + mine0; ++r) ++mutated[(size_t)r];   /* rank 0's slice for every rank */
+        }
+        bool once = true, mut_once = true;
+        for (int h : owned) once = once && h == 1;
+        for (int h : mutated) mut_once = mut_once && h == 1;
+        CHECK(once);
+        CHECK(!mut_once);   /* mutation control */
+    }
+    {   /* a 20-row step (3 q >= T: rank 3 would own nothing) and a 12-row step: today's issue under bit 4 */
+        for (const std::vector<int>& dq : { std::vector<int>(5, 4), std::vector<int>(3, 4) }) {
+            const Out today = run(dq, {}, 0, 1, true, 3);
+            const Out qr = run(dq, {}, 0, 5, true, 3);
+            CHECK(!today.fail);
+            CHECK(!qr.fail);
+            CHECK(names(qr) == names(today));
+            CHECK_EQ(qrd_gathers(qr), 0);
+        }
+    }
+}
+
 /* Qwen tp8 step S1 (Qwen loop round 29, COORD 15:05, FINDINGS DEV note 15:28): arch/qwen4exp_fp8/qfn_layers.h -- a node's trunk-layer
  * ranges (RADIANCE_FN4_LAYERS / _MODE), host arithmetic only: the parse (merged adjacent ranges, every layer = the published engine,
  * malformed / overlapping / out-of-range refused), the leader (holds the last layer), a strict node's pair W(h, t) with the PLE layer
