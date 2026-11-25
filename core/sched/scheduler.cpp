@@ -15,6 +15,7 @@
 #include <cstring>
 #include <numeric>
 #include <string>
+#include <thread>
 
 namespace rad {
 
@@ -287,11 +288,17 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                          : "OFF: it needs RADIANCE_SCHED_PUB_PROMPT=1 or 2 (and the prefix cache)");
         /* tp8 loop P98 (lever PHL, fn4 sched_pub_inc + 4): the progress window of a hold past the bound */
         if (const char* w = std::getenv("RADIANCE_SCHED_PHL_MS"); w && *w && std::atoll(w) > 0) phl_window_us_ = std::atoll(w) * 1000;
+        /* tp8 loop P98b: the total cap's rate (rows a second; 0 = no cap, P98's form) */
+        if (const char* r = std::getenv("RADIANCE_SCHED_PHL_ROWS_S"); r && *r && std::atoll(r) >= 0) phl_rows_s_ = std::atoll(r);
         if (pub_hold_us_ > 0 && lane_ <= 0)
             RAD_INFO("scheduler: lever PHL (fn4 sched_pub_inc + 4, tp8 loop P98; now %s): past the D55b bound a held prompt keeps "
                      "waiting while the sibling computing its head moved its committed end within the last %lld ms "
-                     "(RADIANCE_SCHED_PHL_MS; default the bound)", (fn4::sched_pub_inc() & 4) ? "ON" : "off",
-                     (long long)((phl_window_us_ > 0 ? phl_window_us_ : pub_hold_us_) / 1000));
+                     "(RADIANCE_SCHED_PHL_MS; default the bound)%s", (fn4::sched_pub_inc() & 4) ? "ON" : "off",
+                     (long long)((phl_window_us_ > 0 ? phl_window_us_ : pub_hold_us_) / 1000),
+                     phl_rows_s_ > 0
+                         ? fmt(", at most max(the bound, its shared head's rows / %lld rows a second) from its arrival (tp8 loop "
+                               "P98b, RADIANCE_SCHED_PHL_ROWS_S)", (long long)phl_rows_s_).c_str()
+                         : ", with no total cap (RADIANCE_SCHED_PHL_ROWS_S=0: P98's form)");
         /* tp8 loop D57: the hold beside sched_srf 2 and the lanes' lent pieces (bits 1 / 2, default both; 0 = before D57) */
         const char* k = std::getenv("RADIANCE_SCHED_D57");
         d57_ = k && *k ? (std::atoi(k) & 3) : 3;
@@ -1001,6 +1008,8 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.pub_held = false;    /* tp8 loop D55b */
     s.phl_done = -1;       /* tp8 loop P98 */
     s.phl_moved_us = s.phl_past_us = s.phl_last_us = 0;
+    s.phl_why = 0;         /* tp8 loop P98b */
+    s.phl_cap_us = s.phl_head = 0;
     s.pci_n = s.pci_inc = 0;   /* tp8 loop P61 */
     s.pci_ms = s.pci_max = 0;
     s.drafter_reset();
@@ -1336,6 +1345,14 @@ void Scheduler::publish_chunk_done(SchedReq& s) {
     ++s.pci_n;
     s.pci_ms += ms;
     s.pci_max = std::max(s.pci_max, ms);
+    /* tp8 loop P98b (host tests only; read once): RADIANCE_SCHED_TEST_CHUNK_MS=N -- each committed prefill chunk but a prompt's last
+     * sleeps N ms after its publish, so a running prompt's committed end moves one chunk every >= N ms: the slowly moving sibling of
+     * DECODE NOTE 15:18 (25.11.) without the cards' load. Timing only. */
+    static const int64_t test_chunk_ms = [] {
+        const char* e = std::getenv("RADIANCE_SCHED_TEST_CHUNK_MS");
+        return e && *e ? std::max<int64_t>(0, std::atoll(e)) : (int64_t)0;
+    }();
+    if (test_chunk_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(test_chunk_ms));
 }
 
 /* tp8 loop D55b: does a RUNNING prompt (this lane's or another's: the lane schedulers share lane 0's mutex) share at least
@@ -1351,8 +1368,11 @@ bool Scheduler::pub_holds(const SchedReq& s, bool walk) const {
     if (s.arrived_us <= 0) return false;
     const bool past = now - s.arrived_us > pub_hold_us_;
     if (past && !phl) return false;
+    /* tp8 loop P98b: a hold PHL's total cap ended stays ended (the cap is a time from the arrival: it does not come back) */
+    if (past && s.phl_why) return false;
     const std::vector<int32_t>& p = s.req->prompt;
     int64_t best = -1;   /* tp8 loop P98: the holding sibling's committed end */
+    int64_t head = 0;    /* tp8 loop P98b: the head the holding sibling would give it (the rows its wait saves) */
     auto holds_on = [&](const SchedReq* o, int64_t bumped) {
         if (!o || o == &s || !o->req || o->req->embed || o->req->state != ReqState::Running) return false;
         const std::vector<int32_t>& q = o->req->prompt;
@@ -1365,8 +1385,10 @@ bool Scheduler::pub_holds(const SchedReq& s, bool walk) const {
         const size_t n = std::min(p.size(), q.size());
         const int64_t common = (int64_t)(std::mismatch(p.begin(), p.begin() + (long)n, q.begin()).first - p.begin());
         if (common < kPubHoldMin) return false;
-        if (pub_mode_ >= 2 && done >= std::min<int64_t>(common, (int64_t)p.size() - 1)) return false;
+        const int64_t shared = std::min<int64_t>(common, (int64_t)p.size() - 1);
+        if (pub_mode_ >= 2 && done >= shared) return false;
         best = std::max(best, done);
+        head = std::max(head, shared);
         return true;
     };
     auto scan = [&](const Scheduler& L) {
@@ -1406,6 +1428,21 @@ bool Scheduler::pub_holds(const SchedReq& s, bool walk) const {
         s.phl_moved_us = now;
     }
     if (now - s.phl_moved_us > (phl_window_us_ > 0 ? phl_window_us_ : pub_hold_us_)) return false;
+    /* tp8 loop P98b (PHL's total cap; DECODE NOTE 15:18 25.11., lq333-stk arm tq: request 2886 held 84,248.5 ms past the bound while
+     * its sibling moved one chunk every < 3 s): a hold past the bound ends -- for good -- at max(bound, the shared head's rows at
+     * phl_rows_s_ rows a second) from the arrival: no longer than computing that head itself would take at that rate. The prompt then
+     * goes to admission as at the bound and hits what the sibling has published so far (D55b's chunk publishes): rule A. A head
+     * under bound x rate rows ends at the bound's first walk (as without PHL: no wait past the bound, no lanes-line note) */
+    if (phl_rows_s_ > 0) {
+        const int64_t cap = std::max<int64_t>(pub_hold_us_, (int64_t)((double)head * 1e6 / (double)phl_rows_s_));
+        if (now - s.arrived_us > cap) {
+            s.phl_why = 1;
+            s.phl_cap_us = cap;
+            s.phl_head = head;
+            if (s.phl_past_us > 0) s.phl_last_us = now;
+            return false;
+        }
+    }
     if (s.phl_past_us <= 0) s.phl_past_us = now;
     s.phl_last_us = now;
     return true;

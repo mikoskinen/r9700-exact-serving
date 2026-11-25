@@ -19229,6 +19229,80 @@ TEST(d55_pub_prompt_publishes_at_the_last_chunk_and_d55b_holds_a_sibling_for_its
     CHECK(at < 299);
 }
 
+/* tp8 loop P98b (lever PHL's total cap; DECODE NOTE 15:18 25.11.: lq333-stk arm tq held a prompt 84,248.5 ms past the D55b bound behind a
+ * sibling that moved one chunk every < 3 s -- PHL's window restarts at every move). One process: A (2,000 tokens, 128-token chunks)
+ * runs its first chunk, then B (A's first 1,900 tokens: a 1,899-row head) arrives; every step takes >= 100 ms (the test sleeps: a
+ * slowly but steadily moving sibling, A's 16 chunks ~1.6 s); the D55b bound 20 ms, PHL on (fn4 sched_pub_inc 4), its window 1,000 ms
+ * (A moves every ~100 ms: the window never ends the hold). Forms: P98's uncapped form (RADIANCE_SCHED_PHL_ROWS_S=0) and a cap above A's
+ * head time (100 rows a second: 19 s) -> B is planned once A's computed end reaches its head (>= 1,899), as the window alone gives;
+ * the default cap (2,000 rows a second: 1,899 rows -> 949.5 ms from B's arrival) and a short one (19,000 rows a second: 99.9 ms) ->
+ * B is planned at the first step after its cap (not before it, within two steps of it) with A's end short of the head. Every form
+ * runs both to their last token; PHL off afterwards (the fn4 state is the process's). */
+TEST(p98b_phl_total_cap_ends_the_hold_behind_a_slow_sibling_at_its_rows_rate) {
+    struct PhlOff { ~PhlOff() { std::string e; if (fn4::request("sched_pub_inc", 0, &e)) { int sw[fn4::kSwitches]; (void)fn4::apply_pending(0, sw); } } } off;
+    std::string err;
+    REQUIRE(fn4::request("sched_pub_inc", 4, &err));
+    { int sw[fn4::kSwitches]; (void)fn4::apply_pending(0, sw); }
+    REQUIRE((fn4::sched_pub_inc() & 4) != 0);
+    struct Out { int64_t a_at = -1; double ms = -1; bool done = false; };
+    auto run = [](const char* rows_s) -> Out {
+        Out o;
+        Fixture f;
+        f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/128);
+        setenv("RADIANCE_SCHED_PUB_PROMPT", "2", 1);
+        setenv("RADIANCE_SCHED_PUB_HOLD_MS", "20", 1);
+        setenv("RADIANCE_SCHED_PHL_MS", "1000", 1);
+        if (rows_s) setenv("RADIANCE_SCHED_PHL_ROWS_S", rows_s, 1); else unsetenv("RADIANCE_SCHED_PHL_ROWS_S");
+        CHECK_OK(f.start());
+        unsetenv("RADIANCE_SCHED_PUB_PROMPT");
+        unsetenv("RADIANCE_SCHED_PUB_HOLD_MS");
+        unsetenv("RADIANCE_SCHED_PHL_MS");
+        unsetenv("RADIANCE_SCHED_PHL_ROWS_S");
+        const uint64_t a = f.submit(2000, 8, 0, true);
+        const bool a_ran = f.sch.step() != nullptr;   /* A's first chunk: A is running */
+        CHECK(a_ran);
+        if (!a_ran) return o;
+        f.commit_plain();
+        const auto t0 = std::chrono::steady_clock::now();   /* before B's arrival stamp: a plan time from t0 >= one from it */
+        const uint64_t b = f.submit(1900, 8, 0, true);   /* B's prompt = A's first 1,900 tokens */
+        for (int k = 0; k < 400; ++k) {
+            const Request* ra = f.sch.find(a);
+            const int64_t a_done = ra ? ra->n_computed : 2000;
+            if (!f.sch.step()) break;
+            bool b_in = false;
+            for (const StepEntry& e : f.sch.plan().e) b_in = b_in || e.seq == b;
+            if (b_in && o.a_at < 0) {
+                o.a_at = a_done;
+                o.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            }
+            f.commit_plain();
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        int guard = 0;
+        while (f.sch.step() != nullptr && ++guard < 400) f.commit_plain();
+        const Request* ra = f.sch.find(a);
+        const Request* rb = f.sch.find(b);
+        o.done = (!ra || ra->state == ReqState::Finished) && (!rb || rb->state == ReqState::Finished);
+        return o;
+    };
+    const Out un = run("0"), above = run("100"), def = run(nullptr), shrt = run("19000");
+    fprintf(stderr, "    P98b uncapped (ROWS_S=0): B planned at A's end %lld, %.0f ms after its arrival\n", (long long)un.a_at, un.ms);
+    fprintf(stderr, "    P98b cap above the head (100 rows/s = 18,990 ms): B planned at A's end %lld, %.0f ms\n", (long long)above.a_at, above.ms);
+    fprintf(stderr, "    P98b default cap (2,000 rows/s = 949.5 ms): B planned at A's end %lld, %.0f ms\n", (long long)def.a_at, def.ms);
+    fprintf(stderr, "    P98b short cap (19,000 rows/s = 99.9 ms): B planned at A's end %lld, %.0f ms\n", (long long)shrt.a_at, shrt.ms);
+    CHECK(un.a_at >= 1899);
+    CHECK(above.a_at >= 1899);
+    CHECK(def.a_at > 0 && def.a_at < 1899);
+    CHECK(def.ms >= 949.5 && def.ms < 949.5 + 450);
+    CHECK(shrt.a_at > 0 && shrt.a_at < def.a_at);
+    CHECK(shrt.ms >= 99.9 && shrt.ms < 99.9 + 450);
+    CHECK(un.ms > def.ms);
+    CHECK(un.done);
+    CHECK(above.done);
+    CHECK(def.done);
+    CHECK(shrt.done);
+}
+
 /* tp8 loop D57: sched_srf 2 (the fewest rows left first over the lanes; a WAITING prompt counts by its whole prompt) beside D55b's hold
  * (RADIANCE_SCHED_PUB_PROMPT=2 + RADIANCE_SCHED_PUB_HOLD_MS), nothing decoding -- the subagent burst from an idle engine. A (12,000
  * tokens, DeepSeek's grid) runs its first chunk, then B arrives (A's first 6,000 tokens: a shared head), in A's lane or another one.
