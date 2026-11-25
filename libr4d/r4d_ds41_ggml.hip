@@ -4947,7 +4947,9 @@ extern "C" void r4d_gg_gemv_pin(int rpw, int grid) {
  * workgroup, two rows a wave; the stock form's bits) -- + 2 (lever IXW, DRAFTER track round 21): the decode band (<= 48 rows)
  * in the prefill heights' WMMA forms too (rule B: a row's score the same at every pass height; RADIANCE_DS41_IX_LDS=2 / 3 at
  * load); + 4 lever BFR, + 8 lever MXU (tp8 loop LC5 (a): the WMMA forms' MXFP4 key unpack without a branch, the same bits;
- * RADIANCE_DS41_IX_LDS=8 .. 15 at load); "ix_ni" 0 / 1, no -inf past a row's reach in index_score's plane and
+ * RADIANCE_DS41_IX_LDS=8 .. 15 at load), + 16 lever IX-LDSM (tp8 loop R94: with + 4 (and + 8 over MXFP4 keys) the LDS form
+ * of those WMMA forms at the prefill heights without keep, the same bits; + 32 its 64-entry spans; RADIANCE_DS41_IX_LDS=16 ..
+ * 63 at load); "ix_ni" 0 / 1, no -inf past a row's reach in index_score's plane and
  * index_candidates reading below it only (the selection's bits). */
 int r4d_ix_lds_get();
 int r4d_ix_ni_get();
@@ -5000,7 +5002,7 @@ extern "C" int rad_fn4_accepts(const char* name, int value) {
     if (!std::strcmp(name, "ds41_attn_dec")) return r4d_attn_dec_sw_known(value) ? 1 : -1;   /* tp8 loop D26: 0 the rule, N the decode attention's form N - 1 where the rule takes 4 at > 256 keys (r4d_ds41_sparse.hip says which N exist) */
     if (!std::strcmp(name, "gg_gemv_m16")) return value == 0 || value == 1 ? 1 : -1;
     if (!std::strcmp(name, "ds41_mix_wv")) return r4d_mix_wv_known(value) ? 1 : -1;
-    if (!std::strcmp(name, "ix_lds")) return value >= 0 && value <= 15 ? 1 : -1;   /* bit 0 IX-LDSR2, bit 1 IXW (the decode band in the WMMA forms, rule B), bit 2 BFR (tp8 loop P38: the roundings as selects, the same bits), bit 3 MXU (tp8 loop LC5 (a): MXFP4 keys unpacked without a branch, the same bits) */
+    if (!std::strcmp(name, "ix_lds")) return value >= 0 && value <= 63 ? 1 : -1;   /* bit 0 IX-LDSR2, bit 1 IXW (the decode band in the WMMA forms, rule B), bit 2 BFR (tp8 loop P38: the roundings as selects, the same bits), bit 3 MXU (tp8 loop LC5 (a): MXFP4 keys unpacked without a branch, the same bits), bit 4 IX-LDSM (tp8 loop R94: with bits 2 (+ 3 over MXFP4 keys) the LDS form of those WMMA forms at the prefill heights, the same bits), bit 5 its 64-entry spans */
     if (!std::strcmp(name, "ix_ni")) return value == 0 || value == 1 ? 1 : -1;
     if (!std::strcmp(name, "ds41_arcoded")) return value >= 0 && value <= 1048576 ? 1 : -1;
     if (!std::strcmp(name, "ar_xpush")) return r4d_ar_dg_known(value) ? 1 : -1;   /* tp8 loop D86: X + 10 A + 1000 G + 100000 N + 1000000 T (r4d_ar_dg.h) */
