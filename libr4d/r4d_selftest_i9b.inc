@@ -929,10 +929,105 @@ static void d87_case(const Plugin& pl) {
     hk.sw("ix_lds", 0);
 }
 
+/* tp8 loop P95 (PREFILL round 89): --case ixdeep (only when named; INFO + byte checks, ~2-4 min) -- the indexer's PREFILL score PAST 128k
+ * on one card, the part of a cold / lost-prefix prompt's card time that grows with depth (FINDINGS / QUEUE P95: lq241b's leader i =
+ * 0.70 + 4.35 ms a 1k rows per 100k of depth). A run of R rows (256 = the served run of a 4,096-row chunk; 1,024 = a rank's quarter of
+ * it) ending at ctx 131,072 / 262,144 / 524,288 / 917,504, at the ratio-2 source layers' kind (2 / 8 / 14: ctx / 2 entries a row), no
+ * keep, timed (us a launch, 5 iterations after a ramp) in each served form: bf16 keys (BEST's index cache) at ix_lds 6 (IXW + BFR: the
+ * one-row-a-wave WMMA form); MXFP4 keys (RADIANCE_DS41_IDXKEY=mxfp4) at ix_lds 14 (+ MXU: each wave unpacks each tile for its own row),
+ * 15 (+ IX-LDSR2: a workgroup's 128 entries unpacked ONCE into LDS for its 16 rows) and 6 (the old unpack); with TFLOPS (2 x 32 x 128
+ * MAC a row-entry below reach) and index_topk (512) over the plane. Byte checks: 15's and 6's planes = 14's over the same MXFP4 keys
+ * (the forms' 'same bits' at depth). The numbers price QUEUE P95's forms; nothing here runs in a server. */
+static void deep_case(const Plugin& pl) {
+    IxHooks hk;
+    if (!hk.get(pl)) { ok("ixdeep hooks", false, "rad_fn4_switch / r4d_i9b_mutate / an index row absent"); return; }
+    const auto accepts = (int (*)(const char*, int))dlsym(pl.h, "rad_fn4_accepts");
+    const bool mxu_ok = accepts && accepts("ix_lds", 14) == 1 && accepts("ix_lds", 15) == 1;
+    if (hk.sw("ix_lds", 6) != 1) { ok("ixdeep switch", false, "ix_lds 6 not taken (a libr4d before lever BFR)"); return; }
+    hk.sw("ix_ni", 0);
+    g_rs = 0x5EED0095ull;
+    const int64_t ratio = 2, topk = 512;
+    for (const int64_t R : { (int64_t)256, (int64_t)1024 })
+        for (const int64_t ctx : { (int64_t)131072, (int64_t)262144, (int64_t)524288, (int64_t)917504 }) {
+            const std::vector<IxSeq> sq = { { R, ctx - R, ctx / ratio + 16 } };
+            double us_bf = 0.0, us14 = 0.0, us15 = 0.0, us6 = 0.0, us_tk = 0.0;
+            double flop = 0.0;
+            for (int64_t m = 0; m < R; ++m) flop += 2.0 * (double)kH * (double)kD * (double)((ctx - R + m + 1) / ratio);
+            auto tf = [&](double us) { return us > 0.0 ? flop / (us * 1e-6) / 1e12 : 0.0; };
+            /* bf16 keys, BEST's form */
+            {
+                IxCase c;
+                if (!c.build(R, ratio, sq, true, false)) { ok("ixdeep alloc", false, "hipMalloc failed"); dfree_all(); return; }
+                const size_t bytes = (size_t)(c.R * c.C * 4);
+                void* s0 = dalloc(bytes);
+                void* sel = dalloc((size_t)(R * topk * 4));
+                if (!s0 || !sel) { ok("ixdeep alloc", false, "hipMalloc failed"); dfree_all(); return; }
+                std::vector<RadTensor> t0 = c.score_ts(s0, nullptr, 0);
+                std::vector<RadParam> ps = c.score_ps(0);
+                hk.sw("ix_lds", 6);
+                const int rc = run(hk.score, t0, ps);
+                ok(fmt("ixdeep bf16 keys ix_lds 6 ctx %lld, %lld rows: index_score runs", (long long)ctx, (long long)R).c_str(),
+                   rc == RAD_OK, fmt("rc %d", rc));
+                RadArgs a0 = args(t0, ps);
+                us_bf = st_time_us([&](int) { hk.score->launch(&a0, nullptr); }, 5, nullptr);
+                std::vector<RadTensor> tt = { T(s0, RAD_F32, { R, c.C }), T(nullptr, RAD_I32, { R, 1 }), T(c.pos, RAD_I32, { R }),
+                                              T(sel, RAD_I32, { R, topk }) };
+                absent(tt[1]);
+                tt[0].stride[0] = c.C;
+                std::vector<RadParam> tp = { PI("M", R), PI("width", c.C), PI("topk", topk), PI("ratio", c.ratio) };
+                int64_t sb = 0;
+                void* scr = scratch_for(hk.topk, tt, tp, &sb);
+                RadArgs at = args(tt, tp);
+                at.scratch = scr;
+                at.scratch_bytes = sb;
+                const int rk = hk.topk->launch(&at, nullptr);
+                st_stream_sync(nullptr);
+                if (rk == RAD_OK) us_tk = st_time_us([&](int) { hk.topk->launch(&at, nullptr); }, 5, nullptr);
+                dfree_all();
+            }
+            /* MXFP4 keys: 14 (MXU), 15 (+ IX-LDSR2), 6 (the old unpack) on the same buffers */
+            if (mxu_ok) {
+                IxCase c;
+                if (!c.build(R, ratio, sq, false, false)) { ok("ixdeep alloc", false, "hipMalloc failed"); dfree_all(); return; }
+                const size_t bytes = (size_t)(c.R * c.C * 4);
+                void *s14 = dalloc(bytes), *sx = dalloc(bytes);
+                if (!s14 || !sx) { ok("ixdeep alloc", false, "hipMalloc failed"); dfree_all(); return; }
+                std::vector<RadTensor> t14 = c.score_ts(s14, nullptr, 0), tx = c.score_ts(sx, nullptr, 0);
+                std::vector<RadParam> ps = c.score_ps(0);
+                st_memset(s14, 0x7F, bytes);
+                hk.sw("ix_lds", 14);
+                const int r14 = run(hk.score, t14, ps);
+                RadArgs a14 = args(t14, ps), ax = args(tx, ps);
+                us14 = st_time_us([&](int) { hk.score->launch(&a14, nullptr); }, 5, nullptr);
+                for (const int v : { 15, 6 }) {
+                    st_memset(sx, 0x7F, bytes);
+                    hk.sw("ix_lds", v);
+                    const int rx = run(hk.score, tx, ps);
+                    const long long d = diff16(s14, sx, bytes);
+                    ok(fmt("ixdeep mxfp4 keys ctx %lld, %lld rows: ix_lds %d's plane = ix_lds 14's (the whole %lld x %lld plane)",
+                           (long long)ctx, (long long)R, v, (long long)c.R, (long long)c.C).c_str(),
+                       r14 == RAD_OK && rx == RAD_OK && d == 0, fmt("rc %d / %d, differing 16-bit words %lld", r14, rx, d));
+                    const double us = st_time_us([&](int) { hk.score->launch(&ax, nullptr); }, 5, nullptr);
+                    (v == 15 ? us15 : us6) = us;
+                }
+                dfree_all();
+            }
+            info(fmt("ixdeep ratio 2 ctx %lld, a run of %lld rows (%.0f GFLOP): bf16 keys ix_lds 6 %.1f us (%.1f TFLOPS); "
+                     "mxfp4 keys ix_lds 14 %.1f us (%.1f TFLOPS, %+.1f %% vs bf16), 15 %.1f us (%+.1f %% vs 14), 6 %.1f us (%+.1f %% vs 14); "
+                     "index_topk %lld over the bf16 plane %.1f us",
+                     (long long)ctx, (long long)R, flop / 1e9, us_bf, tf(us_bf), us14, tf(us14),
+                     us_bf > 0.0 && us14 > 0.0 ? 100.0 * (us14 - us_bf) / us_bf : 0.0, us15,
+                     us14 > 0.0 && us15 > 0.0 ? 100.0 * (us15 - us14) / us14 : 0.0, us6,
+                     us14 > 0.0 && us6 > 0.0 ? 100.0 * (us6 - us14) / us14 : 0.0, (long long)topk, us_tk));
+        }
+    hk.sw("ix_lds", 0);
+}
+
 }  // namespace i9b
 
 static void i9b_cases(const Plugin& pl) {
     if (g_case && sel("ixd87")) i9b::d87_case(pl);   /* tp8 loop D87: only when named (a timed price, ~1-2 min) */
+    if (g_case && sel("ixdeep")) i9b::deep_case(pl);   /* tp8 loop P95: only when named (the prefill score past 128k, ~2-4 min) */
     if (sel("ixw")) i9b::ixw_case(pl);
     if (sel("ixbfr")) i9b::bfr_case(pl);
     if (sel("mhc_pcn_mix") || sel("mhc_post_collapse_rmsnorm_mix_bf16")) i9b::m1_case(pl);

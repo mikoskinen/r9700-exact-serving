@@ -709,7 +709,9 @@ int Engine::pp_serve_setup() {
         for (const KVGroupPlan& p : kv.plans()) {
             f.add(fmt("kv group %d", p.index),
                   fmt("%s kind %d block %lld window_blocks %lld states %lld", p.name.c_str(), p.kind,
-                      (long long)p.block_size, (long long)p.window_blocks, (long long)p.n_states));
+                      (long long)p.block_size, (long long)p.window_blocks, (long long)p.n_states) +
+                      /* KVRAM: the leader's residency lists name slots: both nodes' slot caches are one size */
+                      (p.host_backed ? fmt(" kvram_slots %lld", (long long)p.n_slots) : std::string()));
             /* Review F1: each group's carve -- block (or state) count and whether this node holds it
              * -- checked below: an id the leader hands out must exist wherever the follower holds the
              * group (pp_kv_agree capped both before the carve, so the counts come out equal). */
@@ -888,6 +890,8 @@ int Engine::pp_serve_setup() {
                 (void)rad_memset_async((char*)p->base + (int64_t)c[1] * p->layer_stride(), 0, p->layer_stride(),
                                        rk->ctx.stream());
                 (void)rad_stream_sync(rk->ctx.stream());
+                if (p->kvram() && p->hb_host)   /* KVRAM: the copy layer's mirror rows too (what the check sums) */
+                    std::memset(p->hb_host + (int64_t)c[1] * p->hb_host_stride, 0, (size_t)p->hb_host_stride);
                 if (rk.get() == ranks_[0].get())
                     names += fmt("%s%s layer %d", names.empty() ? "" : ", ", p->name.c_str(), (int)c[2]);
             }
@@ -1455,6 +1459,9 @@ void Engine::pp_close(const char* why) {
         RAD_INFO("two-node pipeline: host KV tier (lever HKT, tp8 loop P85): %lld write-back batch(es) of %lld entries and %lld "
                  "restore chain(s) of %lld entries sent to the follower", (long long)pp_tier_frames_[0],
                  (long long)pp_tier_jobs_[0], (long long)pp_tier_frames_[1], (long long)pp_tier_jobs_[1]);
+    if (pp_kv_tier_ && ranks_[0]->tierx.stats().restore_fenced > 0)   /* tp8 loop P97 round 90 */
+        RAD_INFO("two-node pipeline: host KV tier: %lld restore(s) on rank 0 waited for its compute stream first "
+                 "(RADIANCE_KV_TIER_RESTORE_FENCE=1, tp8 loop P97)", (long long)ranks_[0]->tierx.stats().restore_fenced);
 }
 
 /* ================================================================== tp8 S6: checkpoints, the KV-copy check */
@@ -1465,6 +1472,12 @@ void Engine::pp_close(const char* why) {
  * groups are the leader's in the same order, so the ids address its own pools and checkpoint store. */
 int Engine::pp_ck_list(std::vector<int32_t>* out, int lane) {
     out->clear();
+    /* KVRAM: the lane's residency records (kvram_step, before this frame), first -- the follower applies them before
+     * its pass, like the restores (kind 2: [2, group, words, 0, 0, (block, slot) words]) */
+    if (lane >= 0 && lane < RAD_PP_MAX_LANES && !kvram_words_[lane].empty()) {
+        out->swap(kvram_words_[lane]);
+        kvram_words_[lane].clear();
+    }
     /* tp8 S5 + S6: the lane's plan (its scheduler's lock is lane 0's: one lock for every lane) */
     Scheduler& ls = sched_of(lane);
     const StepPlan& plan = ls.plan();
@@ -1519,6 +1532,11 @@ int Engine::pp_ck_apply(const int32_t* q, int32_t n, bool save) {
     while (i + H <= n) {
         const int32_t kind = q[i], ck = q[i + 1], ns = q[i + 2], nw = q[i + 3], first = q[i + 4];
         if (ns < 0 || nw < 0 || (int64_t)i + H + ns + nw > n) return RAD_E_STATE;
+        if (kind == 2) {   /* KVRAM: the leader's residency records, before the pass (never with the saves) */
+            if (!save) RAD_TRY(kvram_apply_words(q + i, H + ns + nw));
+            i += H + ns + nw;
+            continue;
+        }
         if ((kind == 1) == save) {
             /* tp8 F2: the slot ids are the leader's (its store hands them out and gives them back); this node's store
              * mirrors them, so a save takes the leader's id here (it is never handed out on this node) and a restore
@@ -1631,6 +1649,8 @@ int Engine::pp_tier_send(bool restore, const std::vector<TierJob>& jobs, const s
                 restore ? "restore" : "write-back", (int)n, pp_link_->why().c_str());
         return st;
     }
+    pp_tier_journal(restore ? 2 : 1, (int64_t)(pp_tier_frames_[0] + pp_tier_frames_[1]), pp_steps_shipped_, w.data(),
+                    (int64_t)w.size());   /* tp8 loop P97 round 90 (debug; unset: nothing) */
     ++pp_tier_frames_[k];
     pp_tier_jobs_[k] += n;
     return RAD_OK;
@@ -1675,6 +1695,7 @@ int Engine::pp_tier_apply(const std::vector<uint8_t>& body, uint64_t seq) {
         return RAD_E_STATE;
     }
     const bool restore = w[0] != 0;
+    pp_tier_journal(restore ? 2 : 1, (int64_t)seq, -1, w.data(), (int64_t)w.size());   /* tp8 loop P97 round 90 (debug) */
     /* RADIANCE_PP_TEST_TIER_SKIP=1 (this node, a test's negative control): the restores are dropped, so the follower's blocks
      * keep what was there -- the host case must then see other tokens */
     static const bool skip = [] { const char* v = std::getenv("RADIANCE_PP_TEST_TIER_SKIP"); return v && !std::strcmp(v, "1"); }();
@@ -1729,10 +1750,13 @@ int Engine::pp_tier_apply(const std::vector<uint8_t>& body, uint64_t seq) {
 int Engine::pp_kv_crc(int32_t group, int32_t slot, int64_t first, int64_t count, uint32_t* crc, int64_t* bytes) {
     const KVGroupPlan* p = ranks_[0]->kv.plan(group);
     if (!p || !p->base || p->zero || !p->paged() || slot < 0 || slot >= p->n_layers) return RAD_E_STATE;
-    const int64_t pool = p->pool_blocks();
+    /* KVRAM: a host-backed group's bytes are its mirror's (always complete; a slot equals its row) */
+    const bool hb = p->kvram() && p->hb_host;
+    const int64_t pool = hb ? p->n_blocks : p->pool_blocks();
     if (first < 0 || first > pool) return RAD_E_STATE;
     const int64_t per = p->layer_bytes_per_block(), nb = std::max<int64_t>(0, std::min<int64_t>(count, pool - first));
-    const char* base = (const char*)p->base + (int64_t)slot * p->layer_stride() + first * per;
+    const char* base = hb ? (const char*)p->hb_host + (int64_t)slot * p->hb_host_stride + first * per
+                          : (const char*)p->base + (int64_t)slot * p->layer_stride() + first * per;
     *bytes = nb * per;
     RadStream s = ranks_[0]->ctx.stream();
     if (rad_stream_sync(s) < 0) return RAD_E_DEVICE;
@@ -1741,11 +1765,17 @@ int Engine::pp_kv_crc(int32_t group, int32_t slot, int64_t first, int64_t count,
     /* RADIANCE_PP_KV_CHECK_DUMP=dir: each node also writes the bytes it hashed (debug of the debug) */
     const char* dd = std::getenv("RADIANCE_PP_KV_CHECK_DUMP");
     FILE* df = nullptr;
-    if (dd && *dd) df = std::fopen(fmt("%s/kvcheck-%s-g%d-s%d-%lld.bin", dd, role(cfg_.pp_rank), (int)group, (int)slot,
-                                       (long long)pp_kv_checks_).c_str(), "wb");
+    std::string dpath;
+    pp_kv_dump_last_.clear();
+    if (dd && *dd) {
+        dpath = fmt("%s/kvcheck-%s-g%d-s%d-%lld.bin", dd, role(cfg_.pp_rank), (int)group, (int)slot, (long long)pp_kv_checks_);
+        df = std::fopen(dpath.c_str(), "wb");
+    }
     for (int64_t off = 0; off < *bytes; off += (int64_t)buf.size()) {
         const int64_t k = std::min<int64_t>((int64_t)buf.size(), *bytes - off);
-        if (rad_memcpy_async(buf.data(), base + off, k, s) < 0 || rad_stream_sync(s) < 0) {
+        if (hb) {
+            std::memcpy(buf.data(), base + off, (size_t)k);   /* the stream drained above: its writes are in */
+        } else if (rad_memcpy_async(buf.data(), base + off, k, s) < 0 || rad_stream_sync(s) < 0) {
             if (df) std::fclose(df);
             return RAD_E_DEVICE;
         }
@@ -1754,7 +1784,102 @@ int Engine::pp_kv_crc(int32_t group, int32_t slot, int64_t first, int64_t count,
     }
     if (df) std::fclose(df);
     *crc = c;
+    if (df) {   /* tp8 loop P97: RADIANCE_PP_KV_CHECK_DUMP_KEEP=N -- this (group, slot)'s last N files stay, the held one too */
+        pp_kv_dump_last_ = dpath;
+        if (pp_kv_dump_keep_ < 0) {
+            const char* k = std::getenv("RADIANCE_PP_KV_CHECK_DUMP_KEEP");
+            pp_kv_dump_keep_ = k && *k && std::atoi(k) > 0 ? std::atoi(k) : 0;
+            if (pp_kv_dump_keep_ > 0)
+                RAD_INFO("two-node pipeline: RADIANCE_PP_KV_CHECK_DUMP_KEEP=%d (tp8 loop P97): each copied layer's last %d KV-check "
+                         "dump files stay in %s%s", pp_kv_dump_keep_, pp_kv_dump_keep_, dd,
+                         pp_follower() ? ", and this follower's latest differing check's" : "");
+        }
+        if (pp_kv_dump_keep_ > 0) {
+            const auto key = std::make_pair(group, slot);
+            std::vector<std::string>& ring = pp_kv_dump_ring_[key];
+            ring.push_back(dpath);
+            while ((int)ring.size() > pp_kv_dump_keep_) {
+                const auto h = pp_kv_dump_held_.find(key);
+                if (h == pp_kv_dump_held_.end() || h->second != ring.front()) {
+                    (void)std::remove(ring.front().c_str());
+                    /* tp8 loop P97 round 90: the leader's class map beside it (pp_kv_dump_ref; absent on the follower) */
+                    const std::string& f = ring.front();
+                    if (f.size() > 4) (void)std::remove((f.substr(0, f.size() - 4) + ".ref").c_str());
+                }
+                ring.erase(ring.begin());
+            }
+        }
+    }
     return RAD_OK;
+}
+
+/* tp8 loop P97 round 90 (debug): beside the leader's dump `bin` of blocks [first, first + count) of `group`, one byte a block -- its
+ * class on this node at the check: 0 free, 1 held by a sequence only, 2 held by the prefix cache only (an on-device entry or a UNR3
+ * overlay), 3 the cache's and a sequence's, 4 the cache names it at refcount 0 (an inconsistency) -- read under the scheduler's lock
+ * (rank 0's block manager and cache are the scheduler's). The dump itself is unchanged. */
+void Engine::pp_kv_dump_ref(int32_t group, int64_t first, int64_t count, const std::string& bin) {
+    const KVGroupPlan* gp = ranks_[0]->kv.plan(group);
+    if (gp) count = std::min<int64_t>(count, gp->pool_blocks() - first);
+    if (bin.size() <= 4 || count <= 0) return;
+    std::vector<uint8_t> cls((size_t)count, 0), cached((size_t)count, 0);
+    {
+        const auto lk = sched_.hold();
+        ranks_[0]->prefix.for_each_device_block(group, [&](int32_t id) {
+            if (id >= first && id < first + count) cached[(size_t)(id - first)] = 1;
+        });
+        for (int64_t i = 0; i < count; ++i) {
+            const int32_t rc = ranks_[0]->kv.block_refcount(group, (int32_t)(first + i));
+            const bool c = cached[(size_t)i] != 0;
+            cls[(size_t)i] = c && rc <= 0 ? 4 : (uint8_t)((c ? 2 : 0) | (rc - (c ? 1 : 0) > 0 ? 1 : 0));
+        }
+    }
+    const std::string path = bin.substr(0, bin.size() - 4) + ".ref";
+    if (FILE* f = std::fopen(path.c_str(), "wb")) {
+        (void)std::fwrite(cls.data(), 1, cls.size(), f);
+        std::fclose(f);
+    }
+}
+
+/* tp8 loop P97 round 90 (RADIANCE_PP_TIER_JOURNAL=path, debug): one record = int64 tag, seq, trunk step (the leader's steps shipped;
+ * the follower: the check's step, -1 on a tier frame), nw, then nw int32 words.
+ * Tags: 1 a write-back frame / 2 a restore frame (w = the kTier frame's words: [restore, jobs, groups, per job host slot + one
+ * block id a cached group]; the leader at send, the follower at its run); 3 a KV-copy check (w = per entry group, slot, layer,
+ * first, count as int32; the leader at send, the follower at its compare); 0 the header (w = the cached groups of an entry, in
+ * entry_groups order). Bounded by RADIANCE_PP_TIER_JOURNAL_MAX_MB (default 4096): past it the file stops, said once. */
+void Engine::pp_tier_journal(int64_t tag, int64_t seq, int64_t step, const int32_t* w, int64_t nw) {
+    if (pp_tj_state_ < 0) {
+        pp_tj_state_ = 0;
+        const char* p = std::getenv("RADIANCE_PP_TIER_JOURNAL");
+        if (p && *p && pp_link_) {
+            pp_tj_ = std::fopen(p, "ab");
+            if (pp_tj_) {
+                const char* m = std::getenv("RADIANCE_PP_TIER_JOURNAL_MAX_MB");
+                pp_tj_cap_ = (int64_t)(m && *m && std::atoll(m) > 0 ? std::atoll(m) : 4096) << 20;
+                pp_tj_state_ = 1;
+                RAD_INFO("two-node pipeline: RADIANCE_PP_TIER_JOURNAL=%s (tp8 loop P97, debug): this %s appends every host KV tier frame "
+                         "it %s and every KV-copy check it %s, up to %lld MiB", p, role(cfg_.pp_rank), pp_leader() ? "sends" : "runs",
+                         pp_leader() ? "sends" : "compares", (long long)(pp_tj_cap_ >> 20));
+                const std::vector<int32_t>& eg = ranks_[0]->prefix.entry_groups();
+                pp_tier_journal(0, 0, -1, eg.data(), (int64_t)eg.size());
+            } else {
+                RAD_WARN("two-node pipeline: RADIANCE_PP_TIER_JOURNAL=%s cannot be opened: no journal", p);
+            }
+        }
+    }
+    if (pp_tj_state_ != 1 || !pp_tj_) return;
+    const int64_t hdr[4] = { tag, seq, step, nw };
+    const int64_t add = (int64_t)sizeof hdr + nw * (int64_t)sizeof(int32_t);
+    if (pp_tj_bytes_ + add > pp_tj_cap_) {
+        pp_tj_state_ = 2;
+        std::fflush(pp_tj_);
+        RAD_WARN("two-node pipeline: RADIANCE_PP_TIER_JOURNAL is full (%lld MiB, RADIANCE_PP_TIER_JOURNAL_MAX_MB): no more records",
+                 (long long)(pp_tj_cap_ >> 20));
+        return;
+    }
+    (void)std::fwrite(hdr, sizeof hdr, 1, pp_tj_);
+    if (nw > 0) (void)std::fwrite(w, sizeof(int32_t), (size_t)nw, pp_tj_);
+    std::fflush(pp_tj_);
+    pp_tj_bytes_ += add;
 }
 
 /* The leader: [n, then per copied layer: group, layer, blocks, crc, bytes] after trunk step pp_steps_shipped_ (form 0:
@@ -1772,6 +1897,7 @@ void Engine::pp_kv_check_send() {
     if (K > 1 && pp_kv_roll_cur_.size() < regs.size()) pp_kv_roll_cur_.resize(regs.size(), 0);
     if (K > 1 && pp_kv_roll_pace_ && pp_kv_roll_top_.size() < regs.size()) pp_kv_roll_top_.resize(regs.size(), -1);
     std::vector<int64_t> body(1, 0);
+    std::vector<int32_t> tj;   /* tp8 loop P97 round 90: the journal's record of this check (group, slot, layer, first, count a layer) */
     for (size_t i = 0; i < regs.size(); ++i) {
         const auto& c = regs[i];
         const int64_t top = ranks_[0]->kv.held_top_blocks(c[0]);
@@ -1792,12 +1918,15 @@ void Engine::pp_kv_check_send() {
         uint32_t crc = 0;
         int64_t bytes = 0;
         if (pp_kv_crc(c[0], c[1], first, count, &crc, &bytes) < 0) continue;
+        if (!pp_kv_dump_last_.empty()) pp_kv_dump_ref(c[0], first, count, pp_kv_dump_last_);   /* tp8 loop P97 round 90 (debug) */
+        tj.insert(tj.end(), { c[0], c[1], c[2], (int32_t)first, (int32_t)count });
         if (K > 1) body.insert(body.end(), { (int64_t)c[0], (int64_t)c[2], first, count, top, (int64_t)crc, bytes });
         else body.insert(body.end(), { (int64_t)c[0], (int64_t)c[2], top, (int64_t)crc, bytes });
         ++body[0];
     }
     if (pp_link_->send(net::kKvCheck, (uint64_t)pp_steps_shipped_, K > 1 ? 1 : 0, body.data(), (int64_t)(body.size() * 8)) < 0)
         RAD_WARN("two-node pipeline: the KV-copy check after step %lld did not go out", (long long)pp_steps_shipped_);
+    pp_tier_journal(3, pp_kv_checks_, pp_steps_shipped_, tj.data(), (int64_t)tj.size());   /* seq = the leader's dump index */
     ++pp_kv_checks_;
 }
 
@@ -1815,6 +1944,21 @@ int Engine::pp_kv_check_recv(const std::vector<uint8_t>& body, uint64_t step, ui
     }
     const int64_t n = v[0];
     const size_t w = form == 1 ? 7 : 5;   /* the entry's words */
+    {   /* tp8 loop P97 round 90 (debug): seq = this follower's first dump index of the check */
+        std::vector<int32_t> tj;
+        for (int64_t k = 0; k < n && 1 + w * (size_t)k + (w - 1) < v.size(); ++k) {
+            const int64_t* e = &v[1 + w * (size_t)k];
+            int32_t sl = -1;
+            {
+                PpGlobal& g = pp_g();
+                std::lock_guard<std::mutex> lk(g.kv_mu);
+                for (const auto& c : g.kv_copies)
+                    if (c[0] == (int32_t)e[0] && c[2] == (int32_t)e[1]) sl = c[1];
+            }
+            tj.insert(tj.end(), { (int32_t)e[0], sl, (int32_t)e[1], (int32_t)(form == 1 ? e[2] : 0), (int32_t)(form == 1 ? e[3] : e[2]) });
+        }
+        pp_tier_journal(3, pp_kv_checks_, (int64_t)step, tj.data(), (int64_t)tj.size());
+    }
     for (int64_t k = 0; k < n && 1 + w * (size_t)k + (w - 1) < v.size(); ++k) {
         const int64_t* e = &v[1 + w * (size_t)k];
         const int32_t grp = (int32_t)e[0], layer = (int32_t)e[1];
@@ -1843,6 +1987,15 @@ int Engine::pp_kv_check_recv(const std::vector<uint8_t>& body, uint64_t step, ui
                      what.c_str(), humanb(bytes).c_str(), crc, (long long)pp_kv_checks_, (long long)pp_kv_bad_);
         } else {
             ++pp_kv_bad_;
+            if (pp_kv_dump_keep_ > 0 && !pp_kv_dump_last_.empty()) {   /* tp8 loop P97: keep this check's file, drop the one held before */
+                const auto key = std::make_pair(grp, slot);
+                const auto h = pp_kv_dump_held_.find(key);
+                if (h != pp_kv_dump_held_.end() && h->second != pp_kv_dump_last_) {
+                    const std::vector<std::string>& ring = pp_kv_dump_ring_[key];
+                    if (std::find(ring.begin(), ring.end(), h->second) == ring.end()) (void)std::remove(h->second.c_str());
+                }
+                pp_kv_dump_held_[key] = pp_kv_dump_last_;
+            }
             RAD_ERR("follower: KV-copy check after trunk step %llu: %s layer %d, %s: the leader's CRC-32C %08x "
                     "(%lld bytes), this node's %08x (%lld bytes) -- the copy is NOT the owner's bytes (%lld checks, %lld "
                     "differ)", (unsigned long long)step, p->name.c_str(), (int)layer, what.c_str(), (unsigned)lcrc,

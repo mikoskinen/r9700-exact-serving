@@ -13,6 +13,7 @@ using IqrGpuRelayout = int (*)(const void*, void*, int64_t, int64_t, uint32_t, u
                                const void*, const void*, int64_t, void*);
 #include <dlfcn.h>
 #include "engine_hostmem.h"
+#include "kvram/kvram.h"
 #include "kld.h"
 #include "gen/driver.h"
 #include "gen/audio_driver.h"
@@ -4531,10 +4532,39 @@ int Engine::configure_kv() {
         r->kv.set_drafter_window_snapshot(drafter_window_snap(r->program));
         RAD_TRY(r->kv.plan_groups(r->program.kv_groups, cfg_));
         if (i == 0) drafter_snap_ = r->kv.drafter_window_snapshot();
+    }
+    /* KVRAM (core/kvram): every rank (and both nodes of a pipeline) gives its host-backed groups the same slot
+     * cache, the least any can carve at the switch's share, before the paged split that spends the rest */
+    const bool kvram = !ranks_.empty() && ranks_[0]->kv.kvram_on();
+    if (kvram) {
+        if (stream.group >= 0) {
+            RAD_ERR("kvram: RADIANCE_KVRAM=1 and --kv-resident are two answers to one question; give one");
+            return RAD_E_INVAL;
+        }
+        int64_t slots = -1;
+        for (auto& r : ranks_) {
+            const int64_t w = r->kv.kvram_slot_want(r->pools.kv().avail());
+            if (w == KVManager::kUnboundedTokens) continue;
+            if (slots < 0 || w < slots) slots = w;
+        }
+        if (pp_link_) RAD_TRY(kvram_slot_agree(&slots));
+        if (slots <= 0) {
+            RAD_ERR("kvram: the slot cache comes out at %lld tokens; raise RADIANCE_KVRAM_SLOTS (or give "
+                    "RADIANCE_KVRAM_SLOT_TOKENS)", (long long)slots);
+            return RAD_E_NOMEM;
+        }
+        for (auto& r : ranks_) r->kv.cap_kvram_slots(slots);
+        RAD_INFO("kvram: host-backed KV groups on (RADIANCE_KVRAM=1): a slot cache of %lld tokens on the card a group, "
+                 "every block in a pinned host mirror a rank", (long long)slots);
+    }
+    for (size_t i = 0; i < ranks_.size(); ++i) {
+        auto& r = ranks_[i];
+        LogRank lr(r->index);
         const int64_t t = r->kv.paged_tokens(r->pools.kv().avail());
         /* A rank plan() re-sized for the common token count must page at least that count (same
-         * plan, same bytes); anything less is a broken invariant. */
-        if (rank_cfg_[i].vram_kv_mib < cfg_.vram_kv_mib && t < kv_planned_tokens_ &&
+         * plan, same bytes); anything less is a broken invariant. KVRAM: plan() sized the pool before the slot
+         * cache was agreed, so its count is not this one's. */
+        if (!kvram && rank_cfg_[i].vram_kv_mib < cfg_.vram_kv_mib && t < kv_planned_tokens_ &&
             !(i < kvp_trim_.size() && kvp_trim_[i] > 0)) {   /* lever KVP gave some back on purpose */
             RAD_ERR("kv: rank %d's KV pool was sized at %lld MiB to page the common %lld tokens "
                     "and pages %lld: the pool and the plan that sized it disagree", r->index,
@@ -4553,6 +4583,27 @@ int Engine::configure_kv() {
     /* The mirrors are checked once, before any rank pins one, against the host tiers still to be
      * pinned after them: the prefix cache's, the activation arenas and, when sized already, the
      * checkpoint store. */
+    /* KVRAM: the host mirrors (every rank's, the whole id space) checked before any is pinned, against the same host tiers still to
+     * come as the streamed mirrors' gate below */
+    if (kvram && least > 0) {
+        const int64_t tok = kvram_knobs().tokens_cap > 0 ? std::min<int64_t>(least, kvram_knobs().tokens_cap) : least;
+        int64_t need = 0;
+        for (auto& r : ranks_)
+            for (const KVGroupPlan& p : r->kv.plans())
+                if (p.paged() && p.host_backed && !p.zero && p.block_size > 0) need += (tok / p.block_size) * p.bytes_per_block;
+        const int64_t MiB = (int64_t)1 << 20;
+        int64_t still = cfg_.prefix_cache_mib * MiB;
+        for (auto& r : ranks_) still += arena_host_bytes(r->program);
+        std::string why;
+        if (!lockable_room(need, still, host_headroom_bytes(), false, &why)) {
+            RAD_ERR("kvram: the host mirrors of %lld tokens need %s of pinned host memory over %zu rank(s), and %s. Cap them with "
+                    "RADIANCE_KVRAM_TOKENS=N, or raise RADIANCE_KVRAM_SLOTS (more of the card for the latent, fewer tokens)",
+                    (long long)tok, humanb(need).c_str(), ranks_.size(), why.c_str());
+            return RAD_E_NOMEM;
+        }
+        RAD_INFO("kvram: %lld tokens a rank's id space; the host mirrors take %s pinned over %zu rank(s)", (long long)tok,
+                 humanb(need).c_str(), ranks_.size());
+    }
     KVStreamHostUse stream_host;
     for (auto& r : ranks_) kvstream_host_add(&stream_host, r->kv);
     if (stream_host.sum.host_bytes > 0) {
@@ -4586,6 +4637,16 @@ int Engine::configure_kv() {
             RAD_TRY(r->kv.alloc_stream(rad_device_allocator(), r->pools.kv()));
         RAD_TRY(r->kv.carve(r->pools.kv()));
         if (sc.groups > 0) RAD_TRY(kvstream_fill(r->kv));   /* the maps, after the elastic pool */
+        if (kvram) {   /* KVRAM: the host mirrors, this rank's records executor, its maps all -1 */
+            RAD_TRY(r->kv.alloc_kvram(rad_device_allocator()));
+            RAD_TRY(r->kvx.configure(r->kv, r->device));
+            RadStream st = nullptr;
+            int rc = rad_stream_create(&st, 0);
+            if (rc == RAD_OK) rc = r->kvx.init_maps(st);
+            if (rc == RAD_OK) rc = rad_stream_sync(st);
+            if (st) rad_stream_destroy(st);
+            RAD_TRY(rc);
+        }
         /* Without virtual memory management the cache cannot lend: everything still works, but
          * the expert slab never grows, which no counter shows, so log it once. */
         if (r->index == 0 && !r->pools.kv().elastic())
@@ -4594,6 +4655,7 @@ int Engine::configure_kv() {
                      "given the card first and the cache one full-length sequence.");
         if (cfg_.debug_placement) fputs(r->kv.report().c_str(), stderr);
     }
+    if (kvram) RAD_TRY(kvram_configure());
 
     /* ---------------- the linear-state snapshot store ---------------- */
     /* Pinned host memory, not VRAM: no kernel reads a snapshot; it is copied out after the step
@@ -5782,5 +5844,84 @@ int Engine::load_vocab() {
              humanb((int64_t)gi.bytes).c_str());
     return RAD_OK;
 }
+
+
+/* ================================================================== KVRAM (core/kvram) */
+int Engine::kvram_configure() {
+    /* Every kernel library that can read a host-backed group learns its layers: the slot pool's base a RAD_KV operand
+     * resolves to, the residency map and the mirror rows (rad_kernel_kv_host_rows). A run whose libraries cannot is
+     * refused: a reader that took a block id as a slot would read another block's bytes. */
+    using HostRowsFn = int (*)(const void*, const int32_t*, const void*, int64_t, int64_t);
+    std::vector<std::pair<std::string, HostRowsFn>> libs;
+    for (const Plugin& p : rad_tools_registry().plugins()) {
+        if (p.kind != RAD_PLUGIN_KERNEL || !p.handle) continue;
+        if (auto f = reinterpret_cast<HostRowsFn>(dlsym(p.handle, "rad_kernel_kv_host_rows"))) libs.emplace_back(p.name, f);
+    }
+    if (libs.empty()) {
+        RAD_ERR("kvram: no loaded kernel library reads host-backed KV groups (rad_kernel_kv_host_rows): RADIANCE_KVRAM=1 "
+                "needs one (libr4d on a card, libref on the host)");
+        return RAD_E_UNSUPPORTED;
+    }
+    /* Every library that could serve a KV reader or writer in this run's domain must honour the map: a row of one that
+     * does not would read a block id as a slot (another block's bytes). */
+    {
+        const int dom = device_is_host() ? RAD_DOMAIN_HOST : RAD_DOMAIN_DEVICE;
+        static const char* kOps[] = { "attn_sparse_sink", "attn_sparse_sink_rope_roundtrip", "attn_sparse_sink_dqr",
+                                      "attn_sparse_sink_unpacked", "attn_sparse_sink_rope_roundtrip_unpacked",
+                                      "attn_sparse_sink_gathered", "attn_sparse_sink_rope_roundtrip_gathered", "latent_gather",
+                                      "latent_unpack", "entry_store", "kv_store", "attn_paged", "attn_paged_sink",
+                                      "attn_paged_anchor_window", "attn_paged_tree" };
+        for (const char* op : kOps) {
+            const std::vector<const KernelRow*>* rows = rad_tools_registry().rows_for(op);
+            if (!rows) continue;
+            for (const KernelRow* r : *rows) {
+                if (!r || !r->info || !(r->info->domain & dom)) continue;
+                bool hooked = false;
+                for (auto& l : libs) hooked = hooked || l.first == r->plugin;
+                if (!hooked) {
+                    RAD_ERR("kvram: kernel library '%s' serves '%s' (row %s) and cannot read host-backed KV groups "
+                            "(no rad_kernel_kv_host_rows): leave it out of --kernels / RADIANCE_HOME, or KVRAM off",
+                            r->plugin.c_str(), op, r->info->name ? r->info->name : "?");
+                    return RAD_E_UNSUPPORTED;
+                }
+            }
+        }
+    }
+    int64_t layers = 0, host = 0;
+    std::string names;
+    for (auto& [name, f] : libs) {
+        names += (names.empty() ? "" : ", ") + name;
+        if (f(nullptr, nullptr, nullptr, 0, 0) != 0) return RAD_E_STATE;
+        for (auto& r : ranks_)
+            for (const KVGroupPlan& p : r->kv.plans()) {
+                if (!p.kvram() || !p.hb_host || !p.hb_res || !p.base) continue;
+                for (int64_t l = 0; l < p.n_layers; ++l)
+                    if (f((const char*)p.base + l * p.layer_stride(), p.hb_res, p.hb_host + l * p.hb_host_stride, p.n_blocks,
+                          p.layer_bytes_per_block()) != 0) {
+                        RAD_ERR("kvram: kernel library '%s' refused KV group '%s' layer %lld on rank %d (its table is full?)",
+                                name.c_str(), p.name.c_str(), (long long)l, r->index);
+                        return RAD_E_STATE;
+                    }
+            }
+    }
+    for (auto& r : ranks_)
+        for (const KVGroupPlan& p : r->kv.plans())
+            if (p.kvram()) {
+                layers += p.n_layers;
+                host += p.hb_host_bytes;
+            }
+    /* the residency plan: rank 0's tables are every rank's and both nodes'; the follower takes the leader's lists */
+    if (!pp_follower()) kvram_.configure(ranks_[0]->kv);
+    const KvramKnobs& k = kvram_knobs();
+    RAD_INFO("kvram: %lld host-backed layer stripes over %zu rank(s), %s of pinned host mirror (%s a rank), read by %s; "
+             "slot share %d %%%s, tail batches of %lld blocks, decode promotions %s a step%s%s",
+             (long long)layers, ranks_.size(), humanb(host).c_str(), humanb(ranks_.empty() ? 0 : host / (int64_t)ranks_.size()).c_str(),
+             names.c_str(), k.slot_pct, k.slot_tokens > 0 ? fmt(" (slot tokens %lld given)", (long long)k.slot_tokens).c_str() : "",
+             (long long)k.tail_blocks, humanb(k.dec_bytes).c_str(),
+             k.verify_every > 0 ? fmt(", verify every %lld steps", (long long)k.verify_every).c_str() : "",
+             k.test_mut ? fmt(", TEST MUTATION %d", k.test_mut).c_str() : "");
+    return RAD_OK;
+}
+
 
 }  /* namespace rad */

@@ -40,6 +40,11 @@ int TierExec::configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
         gi.layer_stride = p->layer_stride();
         gi.n_blocks = p->pool_blocks();
         gi.base = p->base;
+        if (p->kvram()) {   /* KVRAM: a host-backed group's rows are its mirror's (always complete, by block id) */
+            gi.layer_stride = p->hb_host_stride;
+            gi.n_blocks = p->n_blocks;
+            gi.base = p->hb_host;
+        }
         gi.replicated = p->replicated;
         if (p->zero) {
             gi.zero = true;
@@ -85,6 +90,10 @@ int TierExec::configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
 
     /* Nothing is built on the device here; see device_init(). */
     verify_ = std::getenv("RADIANCE_DEBUG_TIER_VERIFY") != nullptr;
+    {   /* tp8 loop P97 round 90 */
+        const char* f = std::getenv("RADIANCE_KV_TIER_RESTORE_FENCE");
+        fence_restore_ = f && !std::strcmp(f, "1");
+    }
     verify_rep_ = verify_ && !leader_ && rep_bytes_ > 0;
 
     /* A group whose blocks are shorter than an entry is listed once per block it holds there. */
@@ -106,6 +115,9 @@ int TierExec::configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
                   rep_bytes_ > 0 ? " of it replicated on every rank and held once a slot)" : "",
                   max_batch_);
     report_ = buf;
+    if (fence_restore_)
+        report_ += "; a restore first waits for everything the rank's compute stream was given (RADIANCE_KV_TIER_RESTORE_FENCE=1, "
+                   "tp8 loop P97)";
     enabled_ = true;
     return RAD_OK;
 }
@@ -615,6 +627,13 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
      * whatever was enqueued, success or not, because a failed job's blocks return to the pool and
      * must not be reused before the queued transfers into them. */
     for (size_t i = 0; i < m; ++i) jobs[i].started = true;
+    /* tp8 loop P97 round 90 (RADIANCE_KV_TIER_RESTORE_FENCE=1): ordered after every pass the compute stream was given, as a copy
+     * out is; the compute stream still waits for the restore below */
+    if (fence_restore_) {
+        TIER_TRY(rad_event_record(ev_compute_, compute), "ordering the restore after the compute stream");
+        TIER_TRY(rad_event_wait(stream_, ev_compute_), "ordering the restore after the compute stream");
+        ++st_.restore_fenced;
+    }
     const int ri = ring_next_;
     ring_next_ = (ring_next_ + 1) % kRing;
     int32_t* h = idx_host_ + ng * copy_idx_ + (int64_t)ri * (int64_t)ng * chain_idx_;

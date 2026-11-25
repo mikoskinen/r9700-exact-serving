@@ -108,6 +108,7 @@ const char* frame_name(uint16_t k) {
         case kKvCheck: return "kv-check";
         case kTierCap: return "tier-cap";
         case kTier: return "tier";
+        case kKvramCap: return "kvram-cap";
         default: return k >= kUser ? "user" : "unknown";
     }
 }

@@ -1,0 +1,341 @@
+/* residency.cpp -- see residency.h. */
+#include "kvram/residency.h"
+
+#include "mem/kv.h"
+#include "rad_internal.h"
+
+#include <algorithm>
+
+namespace rad {
+
+bool KvramResidency::configure(KVManager& kv0) {
+    g_.clear();
+    seqs_.clear();
+    idx_seq_.clear();
+    idx_free_.clear();
+    step_ = 0;
+    st_ = KvramStats{};
+    for (const KVGroupPlan& p : kv0.plans()) {
+        if (!p.paged() || !p.host_backed || p.n_blocks <= 0 || p.n_slots <= 0) continue;
+        G g;
+        g.g = p.index;
+        g.n_blocks = p.n_blocks;
+        g.n_slots = p.n_slots;
+        g.block_bytes = p.bytes_per_block;
+        g.slot_of.assign((size_t)p.n_blocks, -1);
+        g.blk_of.assign((size_t)p.n_slots, -1);
+        g.owner.assign((size_t)p.n_slots, kNone);
+        g.free.resize((size_t)p.n_slots);
+        for (int64_t s = 0; s < p.n_slots; ++s) g.free[(size_t)s] = (int32_t)(p.n_slots - 1 - s);   /* slot 0 first */
+        st_.slots += p.n_slots;
+        g_.push_back(std::move(g));
+    }
+    kv0.kvram_track_frees(on());   /* its frees are drained here, each step */
+    return on();
+}
+
+int32_t KvramResidency::seq_index(uint64_t seq) {
+    if (!idx_free_.empty()) {
+        const int32_t i = idx_free_.back();
+        idx_free_.pop_back();
+        idx_seq_[(size_t)i] = seq;
+        return i;
+    }
+    idx_seq_.push_back(seq);
+    return (int32_t)idx_seq_.size() - 1;
+}
+
+void KvramResidency::emit(std::vector<KvramList>* out, size_t gi, int32_t blk, int32_t slot) {
+    KvramList* L = nullptr;
+    for (KvramList& l : *out) if (l.g == g_[gi].g) { L = &l; break; }
+    if (!L) {
+        out->push_back(KvramList{});
+        L = &out->back();
+        L->g = g_[gi].g;
+    }
+    /* The device applies a list's clears before its promotions (exec.h), so a block cleared and promoted
+     * again in one step ends promoted. The other order never happens: a block promoted in a step is owned
+     * by a mandatory sequence (never a victim that step) or promoted after every eviction (step 5). */
+    L->rec.push_back(blk);
+    L->rec.push_back(slot);
+}
+
+/* A resident slot loses its block: the map entry is cleared by the step's records. */
+static inline void demote(std::vector<int32_t>& slot_of, std::vector<int32_t>& blk_of, std::vector<int32_t>& owner,
+                          int32_t s) {
+    const int32_t b = blk_of[(size_t)s];
+    if (b >= 0) slot_of[(size_t)b] = -1;
+    blk_of[(size_t)s] = -1;
+    owner[(size_t)s] = -1;
+}
+
+void KvramResidency::evict_seq(int32_t idx, std::vector<KvramList>* out) {
+    const uint64_t id = (size_t)idx < idx_seq_.size() ? idx_seq_[(size_t)idx] : 0;
+    auto it = seqs_.find(id);
+    if (it == seqs_.end()) return;
+    S& s = it->second;
+    for (size_t gi = 0; gi < g_.size(); ++gi) {
+        G& g = g_[gi];
+        bool any = false;
+        for (int32_t sl : s.owned[gi]) {
+            if (g.owner[(size_t)sl] != idx || g.blk_of[(size_t)sl] < 0) continue;
+            const int32_t b = g.blk_of[(size_t)sl];
+            demote(g.slot_of, g.blk_of, g.owner, sl);
+            g.owner[(size_t)sl] = kNone;
+            g.free.push_back(sl);
+            emit(out, gi, b, -1);
+            ++st_.cleared;
+            any = true;
+        }
+        s.owned[gi].clear();
+        s.wm[gi] = 0;
+        if (any) ++g.demote_epoch;
+    }
+    ++st_.evictions;
+}
+
+int32_t KvramResidency::take_slot(size_t gi, bool may_evict, const std::vector<char>& keep,
+                                  const std::vector<char>& in_step, std::vector<KvramList>* out) {
+    G& g = g_[gi];
+    for (;;) {
+        if (!g.free.empty()) {
+            const int32_t s = g.free.back();
+            g.free.pop_back();
+            return s;
+        }
+        while (!g.orphans.empty()) {
+            const int32_t s = g.orphans.front();
+            g.orphans.pop_front();
+            if (g.owner[(size_t)s] != kOrphan || g.blk_of[(size_t)s] < 0) continue;   /* taken over or freed since */
+            const int32_t b = g.blk_of[(size_t)s];
+            demote(g.slot_of, g.blk_of, g.owner, s);
+            g.owner[(size_t)s] = kNone;
+            emit(out, gi, b, -1);
+            ++st_.cleared;
+            ++g.demote_epoch;
+            return s;
+        }
+        if (!may_evict) return -1;
+        /* the victim: not a keep sequence, owning a slot in this group; not in the step first, then the least
+         * recently stepped */
+        int32_t best = -1;
+        bool best_in = true;
+        int64_t best_last = INT64_MAX;
+        for (auto& [id, s] : seqs_) {
+            (void)id;
+            if (s.idx < 0 || ((size_t)s.idx < keep.size() && keep[(size_t)s.idx])) continue;
+            bool owns = false;
+            for (int32_t sl : s.owned[gi])
+                if (g.owner[(size_t)sl] == s.idx) { owns = true; break; }
+            if (!owns) continue;
+            const bool ins = (size_t)s.idx < in_step.size() && in_step[(size_t)s.idx];
+            if (best < 0 || (best_in && !ins) || (ins == best_in && s.last < best_last)) {
+                best = s.idx;
+                best_in = ins;
+                best_last = s.last;
+            }
+        }
+        if (best < 0) return -1;
+        evict_seq(best, out);
+    }
+}
+
+int64_t KvramResidency::promote_walk(size_t gi, S& s, const std::vector<int32_t>& table, int64_t from, bool mandatory,
+                                     bool may_evict, int64_t* budget, const std::vector<char>& keep,
+                                     const std::vector<char>& in_step, std::vector<KvramList>* out) {
+    G& g = g_[gi];
+    const int64_t n = (int64_t)table.size();
+    for (int64_t i = from; i < n; ++i) {
+        const int32_t b = table[(size_t)i];
+        if (b < 0 || b >= g.n_blocks) continue;
+        int32_t sl = g.slot_of[(size_t)b];
+        if (sl >= 0) {
+            if (mandatory) {   /* a mandatory sequence takes over what it reads unless another mandatory one owns it */
+                const int32_t o = g.owner[(size_t)sl];
+                if (o != s.idx && (o < 0 || (size_t)o >= keep.size() || !keep[(size_t)o])) {
+                    g.owner[(size_t)sl] = s.idx;
+                    s.owned[gi].push_back(sl);
+                }
+            }
+            continue;
+        }
+        if (budget && *budget < g.block_bytes) return i;
+        sl = take_slot(gi, may_evict, keep, in_step, out);
+        if (sl < 0) {
+            if (mandatory) st_.mandatory_short += n - i;
+            return i;
+        }
+        g.slot_of[(size_t)b] = sl;
+        g.blk_of[(size_t)sl] = b;
+        g.owner[(size_t)sl] = s.idx;
+        s.owned[gi].push_back(sl);
+        emit(out, gi, b, sl);
+        ++st_.promoted;
+        st_.promoted_bytes += g.block_bytes;
+        if (budget) *budget -= g.block_bytes;
+    }
+    return n;
+}
+
+void KvramResidency::drop_seq(uint64_t seq, S& s) {
+    (void)seq;
+    for (size_t gi = 0; gi < g_.size(); ++gi) {
+        G& g = g_[gi];
+        for (int32_t sl : s.owned[gi]) {
+            if (g.owner[(size_t)sl] != s.idx || g.blk_of[(size_t)sl] < 0) continue;
+            g.owner[(size_t)sl] = kOrphan;
+            g.orphans.push_back(sl);
+            ++st_.orphaned;
+        }
+    }
+    if (s.idx >= 0) {
+        idx_seq_[(size_t)s.idx] = 0;
+        idx_free_.push_back(s.idx);
+    }
+}
+
+int KvramResidency::plan_step(KVManager& kv0, const std::vector<KvramEntry>& step, std::vector<KvramList>* out) {
+    if (!on()) return RAD_OK;
+    ++step_;
+    ++st_.steps;
+    const KvramKnobs& k = kvram_knobs();
+    /* 1. freed ids: their slots go back, their map entries are cleared before the id is read again */
+    for (size_t gi = 0; gi < g_.size(); ++gi) {
+        G& g = g_[gi];
+        std::vector<int32_t>& fr = kv0.kvram_freed(g.g);
+        for (const int32_t b : fr) {
+            ++st_.freed;
+            if (b < 0 || b >= g.n_blocks) continue;
+            const int32_t sl = g.slot_of[(size_t)b];
+            if (sl < 0) continue;
+            demote(g.slot_of, g.blk_of, g.owner, sl);
+            g.owner[(size_t)sl] = kNone;
+            g.free.push_back(sl);
+            if (k.test_mut != 2) emit(out, gi, b, -1);   /* mutation 2 (tests): the clear is skipped */
+            ++st_.cleared;
+        }
+        fr.clear();
+    }
+    /* 2. sequences that ended: their slots become orphans (the prefix cache may keep the blocks) */
+    for (auto it = seqs_.begin(); it != seqs_.end();) {
+        if (!kv0.has_sequence(it->first)) {
+            drop_seq(it->first, it->second);
+            it = seqs_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    /* 3. the step's sequences */
+    std::vector<S*> ss(step.size(), nullptr);
+    for (size_t i = 0; i < step.size(); ++i) {
+        if (!kv0.has_sequence(step[i].seq)) continue;
+        auto it = seqs_.find(step[i].seq);
+        if (it == seqs_.end()) {
+            S s;
+            s.idx = seq_index(step[i].seq);
+            s.wm.assign(g_.size(), 0);
+            s.wm_epoch.assign(g_.size(), 0);
+            s.owned.assign(g_.size(), {});
+            it = seqs_.emplace(step[i].seq, std::move(s)).first;
+        }
+        it->second.last = step_;
+        ss[i] = &it->second;
+    }
+    std::vector<char> keep(idx_seq_.size(), 0), in_step(idx_seq_.size(), 0);
+    for (size_t i = 0; i < step.size(); ++i) {
+        if (!ss[i]) continue;
+        in_step[(size_t)ss[i]->idx] = 1;
+        if (step[i].prompt) keep[(size_t)ss[i]->idx] = 1;
+    }
+    /* 4. mandatory: a sequence with prompt rows reads its whole history this pass, in place unless resident */
+    for (size_t i = 0; i < step.size(); ++i) {
+        if (!ss[i] || !step[i].prompt) continue;
+        S& s = *ss[i];
+        for (size_t gi = 0; gi < g_.size(); ++gi) {
+            const std::vector<int32_t>& t = kv0.block_table(step[i].seq, g_[gi].g);
+            int64_t from = s.wm_epoch[gi] == g_[gi].demote_epoch ? std::min<int64_t>(s.wm[gi], (int64_t)t.size()) : 0;
+            s.wm[gi] = promote_walk(gi, s, t, from, true, true, nullptr, keep, in_step, out);
+            s.wm_epoch[gi] = g_[gi].demote_epoch;
+        }
+    }
+    /* 5. the rest of the step: tails in batches, a non-resident sequence from free / orphaned slots, a budget a step */
+    int64_t budget = k.dec_bytes;
+    for (size_t i = 0; i < step.size(); ++i) {
+        if (!ss[i] || step[i].prompt) continue;
+        S& s = *ss[i];
+        bool host = false;
+        for (size_t gi = 0; gi < g_.size(); ++gi) {
+            const std::vector<int32_t>& t = kv0.block_table(step[i].seq, g_[gi].g);
+            const int64_t n = (int64_t)t.size();
+            /* a decode sequence's own watermark (an eviction of it resets it; a table that shrank -- a rollback,
+             * a preemption -- clamps it): never the group's epoch, which would re-walk every long table after any
+             * eviction. A block it shares with an evicted owner is then read in place until its next prompt step. */
+            int64_t wm = std::min<int64_t>(s.wm[gi], n);
+            if (n > wm && (n - wm >= k.tail_blocks || wm == 0))
+                wm = promote_walk(gi, s, t, wm, false, false, &budget, keep, in_step, out);
+            s.wm[gi] = wm;
+            /* the host-row share counts a sequence whose blocks are not all resident (the newest < tail ones aside) */
+            if (n - wm >= k.tail_blocks || (wm == 0 && n > 0)) host = true;
+        }
+        st_.dec_rows += step[i].rows;
+        if (host) st_.dec_rows_host += step[i].rows;
+    }
+    if (!out->empty()) ++st_.applies;
+    return RAD_OK;
+}
+
+int32_t KvramResidency::slot_of(int32_t g, int32_t b) const {
+    for (const G& x : g_)
+        if (x.g == g) return b >= 0 && b < x.n_blocks ? x.slot_of[(size_t)b] : -1;
+    return -1;
+}
+
+std::string KvramResidency::check() const {
+    for (const G& g : g_) {
+        int64_t resident = 0;
+        std::vector<char> seen((size_t)g.n_slots, 0);
+        for (int64_t b = 0; b < g.n_blocks; ++b) {
+            const int32_t s = g.slot_of[(size_t)b];
+            if (s < 0) continue;
+            if (s >= g.n_slots) return fmt("group %d: block %lld names slot %d of %lld", g.g, (long long)b, s, (long long)g.n_slots);
+            if (g.blk_of[(size_t)s] != b)
+                return fmt("group %d: block %lld names slot %d, which holds block %d", g.g, (long long)b, s, g.blk_of[(size_t)s]);
+            if (g.owner[(size_t)s] == kNone) return fmt("group %d: slot %d holds block %lld and has no owner", g.g, s, (long long)b);
+            ++resident;
+        }
+        for (const int32_t s : g.free) {
+            if (s < 0 || s >= g.n_slots) return fmt("group %d: free slot %d out of range", g.g, s);
+            if (seen[(size_t)s]) return fmt("group %d: slot %d is free twice", g.g, s);
+            seen[(size_t)s] = 1;
+            if (g.blk_of[(size_t)s] >= 0) return fmt("group %d: free slot %d holds block %d", g.g, s, g.blk_of[(size_t)s]);
+        }
+        int64_t held = 0;
+        for (int64_t s = 0; s < g.n_slots; ++s) {
+            if (g.blk_of[(size_t)s] >= 0) {
+                ++held;
+                if (g.slot_of[(size_t)g.blk_of[(size_t)s]] != (int32_t)s)
+                    return fmt("group %d: slot %lld holds block %d, whose map names %d", g.g, (long long)s,
+                               g.blk_of[(size_t)s], g.slot_of[(size_t)g.blk_of[(size_t)s]]);
+            } else if (!seen[(size_t)s]) {
+                return fmt("group %d: slot %lld holds nothing and is not free", g.g, (long long)s);
+            }
+        }
+        if (held != resident) return fmt("group %d: %lld resident blocks, %lld held slots", g.g, (long long)resident, (long long)held);
+    }
+    return std::string();
+}
+
+std::string KvramResidency::stats_text() const {
+    int64_t res = 0;
+    for (const G& g : g_) res += g.n_slots - (int64_t)g.free.size();
+    return fmt("%lld steps, %lld with records; promoted %lld blocks (%s a rank), cleared %lld, evictions %lld (sequences), "
+               "freed %lld, orphaned %lld; prompt blocks left in place %lld; decode rows %lld, of them %lld (%.1f %%) on "
+               "a sequence not wholly resident; slots %lld, held now %lld",
+               (long long)st_.steps, (long long)st_.applies, (long long)st_.promoted, humanb(st_.promoted_bytes).c_str(),
+               (long long)st_.cleared, (long long)st_.evictions, (long long)st_.freed, (long long)st_.orphaned,
+               (long long)st_.mandatory_short, (long long)st_.dec_rows, (long long)st_.dec_rows_host,
+               st_.dec_rows > 0 ? 100.0 * (double)st_.dec_rows_host / (double)st_.dec_rows : 0.0,
+               (long long)st_.slots, (long long)res);
+}
+
+}  /* namespace rad */

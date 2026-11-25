@@ -569,6 +569,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     fd.head_dim  = g.head_dim;
     m.kv_full = rad_decl_kv_group(b, nm.f("kv_attn"), &fd);
     g.kv_dtype = rad_dtype_name(fd.dtype);
+    /* KVRAM host stand-in (RADIANCE_LLAMA_TEST_KVRAM=1, tests only; unset = nothing declared differently): kv_attn is
+     * host-backed -- every block in the host mirror, a slot cache in the pool (core/kvram/kvram.h); libref's kv_store /
+     * attn_paged honour the map. The engine takes it under RADIANCE_KVRAM=1. */
+    if (const char* kr = std::getenv("RADIANCE_LLAMA_TEST_KVRAM"); kr && !std::strcmp(kr, "1") && m.kv_full &&
+        rad_kv_group_host_backed(b, m.kv_full) != RAD_OK)
+        return RAD_E_INVAL;
 
     /* tp8 loop H1: RADIANCE_LLAMA_TEST_SWA=W (a host test stand-in; unset = nothing declared, the declare as before) -- the odd
      * layers are sliding-window attention over the last W positions (attn_paged's causal `window`, gemma4's sliding class),

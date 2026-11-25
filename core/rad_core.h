@@ -323,6 +323,8 @@ struct KVGroupInfo {
      * it cannot stream and must hold every sequence's context while a sibling streams. */
     bool            dense_read = false;
     bool            replicated = false; /* rad_kv_group_replicated: the same bytes on every rank */
+    /* rad_kv_group_host_backed (KVRAM): a host mirror holds every block, the pool caches slots. */
+    bool            host_backed = false;
     /* Bound only at meta.n_layers and above: the drafter's own cache, which no trunk layer reads.
      * Set at declare (Builder::finish_kv_groups). */
     bool            drafter = false;

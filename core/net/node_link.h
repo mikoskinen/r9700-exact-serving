@@ -58,6 +58,7 @@ enum FrameKind : uint16_t {
     kKvCheck   = 14,  /* leader -> follower (debug, tp8 S6): the CRCs of the copied KV layers after step seq */
     kTierCap   = 15,  /* tp8 loop P85 (lever HKT): before the host KV tier is pinned, this node's slot count and copy batch */
     kTier      = 16,  /* tp8 loop P85 (lever HKT): leader -> follower, the host KV tier's copies in issue order (seq = batch) */
+    kKvramCap  = 17,  /* KVRAM: before the KV carve, the slot-cache tokens this node can give (both take the least) */
     kUser      = 32,  /* first kind a test may use */
 };
 

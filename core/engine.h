@@ -28,6 +28,7 @@
 #include "diag/diag.h"
 #include "mem/hostarena.h"
 #include "runtime/ctx.h"   /* KVStageRun */
+#include "kvram/residency.h"   /* KVRAM: host-backed KV groups' residency (24.11.2026) */
 #include "sched/mem_iface.h"
 #include "sched/scheduler.h"
 #include "sched/lanes.h"   /* tp8 S5 */
@@ -501,12 +502,43 @@ private:
      * own state groups (the prefix cache's snapshots), and the KV-copy check (RADIANCE_PP_KV_CHECK). */
     int  pp_ck_list(std::vector<int32_t>* out, int lane = 0);
     int  pp_ck_apply(const int32_t* q, int32_t n, bool save);
+    /* ---- KVRAM (core/kvram): the leader's / one process's residency for the host-backed groups. kvram_step(lane)
+     * runs beside restore_checkpoints: plans the lane's step (rank 0's tables, under the scheduler's lock), issues the
+     * records on every rank's stream before the pass and keeps them for the lane's frame (pp_ck_list kind 2, which the
+     * follower applies before its pass: kvram_apply_words). No-op when no group is host-backed. */
+    int  kvram_step(int lane);
+    int  kvram_apply_lists(const std::vector<KvramList>& lists);
+    int  kvram_apply_words(const int32_t* q, int32_t n);
+    int  kvram_configure();   /* after the carve: mirrors, maps, the kernel libraries' table, the residency plan */
+    int  kvram_slot_agree(int64_t* tokens);   /* tp8 pair: both nodes the smaller slot cache (net kKvramCap) */
+    void kvram_verify(const char* when);
+    KvramResidency kvram_;
+    std::vector<int32_t> kvram_words_[RAD_PP_MAX_LANES];
+    int64_t kvram_steps_ = 0, kvram_bad_ = 0, kvram_verified_ = 0;
     void pp_kv_check_send();
     int  pp_kv_check_recv(const std::vector<uint8_t>& body, uint64_t step, uint64_t form = 0);
     /* CRC-32C of a copied layer's blocks [first, first + count) on rank 0 */
     int  pp_kv_crc(int32_t group, int32_t slot, int64_t first, int64_t count, uint32_t* crc, int64_t* bytes);
     int  pp_kv_check_every_ = 0;
     int64_t pp_kv_checks_ = 0, pp_kv_bad_ = 0;
+    /* tp8 loop P97 (RADIANCE_PP_KV_CHECK_DUMP_KEEP=N beside RADIANCE_PP_KV_CHECK_DUMP=dir, debug): each (group, slot)'s last N dump
+     * files kept, older ones removed; the follower also keeps the files of its LATEST differing check of each (group, slot)
+     * (pp_kv_dump_held_). Unset: every dump file stays, as before. */
+    int pp_kv_dump_keep_ = -1;   /* -1 unread, 0 off */
+    std::map<std::pair<int32_t, int32_t>, std::vector<std::string>> pp_kv_dump_ring_;
+    std::map<std::pair<int32_t, int32_t>, std::string> pp_kv_dump_held_;
+    std::string pp_kv_dump_last_;   /* the file the last pp_kv_crc wrote ("" none) */
+    /* tp8 loop P97 round 90 (debug, beside RADIANCE_PP_KV_CHECK_DUMP on the leader): each dump file gets a sibling .ref -- one byte a
+     * block of the checked range, the block's class on the leader at the check (0 free, 1 held by a sequence only, 2 held by the
+     * prefix cache only, 3 the cache's and a sequence's) -- so a differing block is named free (a check artefact) or live */
+    void pp_kv_dump_ref(int32_t group, int64_t first, int64_t count, const std::string& bin);
+    /* tp8 loop P97 round 90 (RADIANCE_PP_TIER_JOURNAL=path, either node, debug): every kTier frame this node sends / runs and every
+     * KV-copy check it sends / compares, appended in order (kit/kvdumpdiff.py --journal reads it: which restore last wrote a
+     * differing block, which write-back last read it). Unset: no file. */
+    void pp_tier_journal(int64_t tag, int64_t seq, int64_t step, const int32_t* w, int64_t nw);
+    FILE* pp_tj_ = nullptr;
+    int   pp_tj_state_ = -1;   /* -1 unread, 0 off, 1 on, 2 full (RADIANCE_PP_TIER_JOURNAL_MAX_MB reached) */
+    int64_t pp_tj_bytes_ = 0, pp_tj_cap_ = 0;
     /* tp8 loop H1: the leader's checkpoint restores [0] / saves [1] this follower mirrored (pp_ck_apply) and their window rows,
      * named in its stop line */
     int64_t pp_ck_done_[2] = { 0, 0 }, pp_ck_rows_ = 0;
