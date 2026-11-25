@@ -19689,3 +19689,155 @@ TEST(lbp_an_idle_bg_lane_pulls_the_next_lbg_piece_and_serves_one_process_tokens)
     fprintf(stderr, "    LBO: pulls in LBO's order over its two arms %lld\n", lbo_all);
     CHECK(lbo_all >= 1);
 }
+
+/* tp8 loop D127 (lever LBL, fn4 pp_lbp + 4; QUEUE P102 (b)): the LAST chunk of a prompt whose LBG pieces are in flight goes through LBG's
+ * walk (lent to an idle BG lane on the one-process grid, the first-token piece last, or held for one while its pieces run) instead of
+ * running home as a MIXED step beside the decode rows. LBP's burst bed (5 long prompts of 520-680 tokens beside two decoders, 64-token
+ * steps, --prefill-interleave 8, 4 lanes BG 2, follower segments, READY_FIRST, the KV copy checked every trunk step,
+ * RADIANCE_PP_LBP_TEST_HOLD_MS=60) + the leader's head in segments with a 40-ms gap (RADIANCE_PP_LEAD_SEG=1, its TEST_WAIT_MS) under
+ * LBG 2; arms: the controls (LBG alone, LBG + LBP 1; RADIANCE_PP_LBL_TEST_LINE=1 prints LBL's line with the lever off: its last chunks
+ * planned home), LBL alone at start / POSTed (pp_lbp 4), LBL + LBP at start (5), LBL + LBO POSTed (6),
+ * and lever MLN's third BG lane (5 lanes BG 3, LBG 3) with LBL + LBP (5) and LBL alone (4); every arm at W(2,3) (a wrap-around cut).
+ * Claims: one plain process's tokens for every request in every arm; KV copies byte-equal; no lane order break; exits 0; the LBL arms
+ * never plan a last chunk home while pieces run (home 0) and, over them, lent + held >= 1; the control prints no LBL line without the test
+ * env (unset = today's output). The KL recording at 4 lanes BG 2 W(1,3) with pp_lbp 5 + LBG 2 is one process's. Printed, not claimed
+ * (timing): the test-line controls' last chunks planned home while pieces ran (the case the bed has: LBG + LBP 1 showed 3 / 1 / 1),
+ * which arm's walk lent a last chunk itself (an LBP pull lends it after a hold too), M8's whole lends / home last chunks with nothing in
+ * flight. */
+TEST(d127_lbl_the_last_chunk_of_a_prompt_with_lbg_pieces_in_flight_goes_to_a_bg_lane_and_serves_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "64", "--max-model-len", "2048",
+                                           "--prefill-interleave", "8" };
+    const std::vector<int32_t> d1 = prompt_ids(7901, 40), d2 = prompt_ids(7902, 52);
+    std::vector<std::vector<int32_t>> burst;
+    for (int k = 0; k < 5; ++k) burst.push_back(prompt_ids(7910 + k, 520 + 40 * k));
+    auto load = [&](int port) {
+        std::vector<std::vector<int32_t>> out(2 + burst.size());
+        auto f1 = std::async(std::launch::async, [&] { return complete(port, d1, 300); });
+        auto f2 = std::async(std::launch::async, [&] { return complete(port, d2, 300); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        std::vector<std::future<std::vector<int32_t>>> fb;
+        for (const auto& p : burst) fb.push_back(std::async(std::launch::async, [&, p] { return complete(port, p, 12); }));
+        for (size_t k = 0; k < fb.size(); ++k) out[2 + k] = fb[k].get();
+        out[0] = f1.get();
+        out[1] = f2.get();
+        return out;
+    };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", ext));
+        ref = load(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    REQUIRE_EQ(ref.size(), 2 + burst.size());
+    /* the LBL line (the last one in the log): "... -- %lld plans lent them ... (%lld of them the first-token piece), %lld plans held ...,
+     * %lld planned home ..." */
+    auto lbl_counts = [](const std::string& llog, long long* lent, long long* tok, long long* held, long long* home) {
+        *lent = *tok = *held = *home = -1;
+        const size_t at = llog.rfind("lever LBL (fn4 pp_lbp ");
+        if (at == std::string::npos) return false;
+        const size_t c = llog.find("in flight -- ", at);
+        if (c == std::string::npos) return false;
+        return std::sscanf(llog.c_str() + c, "in flight -- %lld plans lent them through LBG's walk (%lld of them the first-token piece), "
+                                             "%lld plans held one for an idle BG lane, %lld planned home", lent, tok, held, home) == 4;
+    };
+    /* RADIANCE_PP_LEAD_SEG=1 + RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=40 at W(2,3) (a wrap-around cut: the leader's head [0, 2) in two
+     * segments): a BG piece's head waits 40 ms at its gap; with RADIANCE_PP_LBP_TEST_HOLD_MS=60 (a decode lane plans >= 60 ms after its
+     * commit) the home decode lane plans the prompt's next (last) chunk while a piece of it is in flight -- the cards' order (a BG piece
+     * ~0.5 s, a decode lane plans every ~60-200 ms); without the hold this backend's home always planned after the pieces committed
+     * (measured: 0 such last chunks in the LBG-only control) */
+    const std::vector<std::string> base = { "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                                            "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1",
+                                            "RADIANCE_PP_SEG_TEST_WAIT_MS=15", "RADIANCE_PP_LEAD_SEG=1", "RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=40" };
+    struct Arm { const char* name; int lanes, bg, val; bool post, test_line, hold; };
+    const std::vector<Arm> arms = { Arm{ "control LBG 2 (LBL off, test line)", 4, 2, 0, false, true, true },
+                                    Arm{ "control LBG 2 (no test line)", 4, 2, 0, false, false, true },
+                                    Arm{ "control LBG 2 + LBP 1 (LBL off, test line)", 4, 2, 1, false, true, true },
+                                    Arm{ "LBL alone (pp_lbp 4) at start", 4, 2, 4, false, false, true },
+                                    Arm{ "LBL alone (pp_lbp 4) POSTed", 4, 2, 4, true, false, true },
+                                    Arm{ "LBL + LBP (pp_lbp 5) at start", 4, 2, 5, false, false, true },
+                                    Arm{ "LBL + LBO (pp_lbp 6) POSTed", 4, 2, 6, true, false, true },
+                                    Arm{ "MLN 5 lanes BG 3, LBG 3, LBL + LBP (pp_lbp 5)", 5, 3, 5, false, false, true },
+                                    Arm{ "MLN 5 lanes BG 3, LBG 3, LBL alone (pp_lbp 4)", 5, 3, 4, false, false, true } };
+    long long acted = 0, home_ctl = 0;
+    for (const Arm& arm : arms) {
+        std::vector<std::string> env = base;
+        env.push_back("RADIANCE_PP_BG_LANE=" + std::to_string(arm.bg));
+        env.push_back("RADIANCE_PP_LONG_BG=" + std::to_string(arm.bg));
+        if (!arm.post && arm.val > 0) env.push_back("RADIANCE_PP_LBP=" + std::to_string(arm.val));
+        if (arm.hold) env.push_back("RADIANCE_PP_LBP_TEST_HOLD_MS=60");
+        if (arm.test_line) env.push_back("RADIANCE_PP_LBL_TEST_LINE=1");
+        Serving sv;
+        REQUIRE(sv.start("2,3", cat(ext, { "--pp-lanes", std::to_string(arm.lanes) }), env));
+        if (arm.post) {
+            Call cl;
+            std::string out;
+            const int st = cl.send(sv.port, "/admin/fn4", json{ { "pp_lbp", arm.val } }.dump()) ? cl.read(&out) : -1;
+            CHECK_EQ(st, 200);
+            if (st != 200) fprintf(stderr, "    POST pp_lbp: %d %s\n", st, out.c_str());
+        }
+        const std::vector<std::vector<int32_t>> got = load(sv.port);
+        kill(sv.lead.child.pid, SIGTERM);
+        const int lrc = sv.lead.finish(60), frc = sv.fol.finish(30);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        int differ = 0, empty = 0;
+        for (size_t i = 0; i < ref.size() && i < got.size(); ++i) {
+            if (got[i].empty()) ++empty;
+            if (ref[i] != got[i]) ++differ;
+        }
+        if (got.size() != ref.size()) differ = 1 << 20;
+        const bool kv_equal = flog.find("NOT the owner's bytes") == std::string::npos;
+        const bool broken = llog.find("the pieces would run out of order") != std::string::npos;
+        long long lent = -1, tok = -1, held = -1, home = -1, m8 = -1, idle_home = -1;
+        const bool line = lbl_counts(llog, &lent, &tok, &held, &home);
+        if (const size_t at = llog.rfind("(M8's turn, LBL or not): "); line && at != std::string::npos)
+            (void)std::sscanf(llog.c_str() + at, "(M8's turn, LBL or not): %lld lent whole, %lld kept home", &m8, &idle_home);
+        fprintf(stderr, "    D127 %s: %d of %zu requests differ (%d empty); KV copy %s; order break %s; LBL line %s (lent %lld, first-token "
+                        "piece %lld, held %lld, home %lld; nothing in flight: M8 lent %lld, kept home %lld); exit %d / %d\n", arm.name, differ,
+                ref.size(), empty, kv_equal ? "byte-equal" : "DIFFERS", broken ? "YES" : "no", line ? "yes" : "no", lent, tok, held, home, m8,
+                idle_home, lrc, frc);
+        if (differ || lrc || frc || broken) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
+        if (const char* dd = std::getenv("RAD_E2E_D127_DUMP"); dd && *dd) {   /* debugging aid: the leader's log of every arm */
+            FILE* f = std::fopen((std::string(dd) + "/d127-" + std::to_string(&arm - arms.data()) + ".log").c_str(), "w");
+            if (f) { std::fputs(llog.c_str(), f); std::fclose(f); }
+        }
+        CHECK_EQ(lrc, 0);
+        CHECK_EQ(frc, 0);
+        CHECK_EQ(differ, 0);
+        CHECK(kv_equal);
+        CHECK(!broken);
+        if (arm.val < 4) {
+            if (arm.test_line) { CHECK(line); home_ctl += std::max(0LL, home); CHECK_EQ(lent, 0LL); CHECK_EQ(held, 0LL); }
+            else CHECK(!line);   /* LBL off, no test env: today's output */
+        } else {
+            CHECK(line);
+            CHECK_EQ(home, 0LL);   /* LBL on from before the load: never a last chunk home while its pieces run */
+            acted += std::max(0LL, lent) + std::max(0LL, held);
+        }
+    }
+    fprintf(stderr, "    D127: over the LBL arms lent + held %lld; the controls' last chunks planned home beside decode rows while pieces ran %lld\n",
+            acted, home_ctl);
+    CHECK(acted >= 1);   /* timing, over five arms: 4 / 6 / 6 in the first three runs (25.11.) */
+    /* the controls' count is printed, not claimed: one arm (LBG + LBP 1) shows the case, 3 / 1 / 1 in the first three runs */
+    /* the KL recording at 4 lanes BG 2 W(1,3) with LBL + LBP (pp_lbp 5) and LBG 2 */
+    tiny::TempDir d("pp_d127_rec");
+    const std::string rec = record_single(d / "single", { "--max-num-seqs", "8" });
+    REQUIRE(!rec.empty());
+    {
+        std::vector<std::string> env = kSplitEnv;
+        for (const char* v : { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_LONG_BG=2", "RADIANCE_PP_LBP=5" }) env.push_back(v);
+        const std::string out = d / "pp-lbl";
+        const std::vector<std::string> shp = { "--max-num-seqs", "8", "--pp-lanes", "4" };
+        const PipeRun pr = record_pipeline(out, "1,3", env, shp, shp, env);
+        std::string why;
+        const bool same = pr.leader == 0 && pr.follower == 0 && same_recording(rec, out, &why);
+        fprintf(stderr, "    D127 KL recording 4 lanes BG 2 W(1,3), LBG 2 + pp_lbp 5: %s (exits %d / %d)\n", same ? "identical" : why.c_str(),
+                pr.leader, pr.follower);
+        if (!same) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(pr.llog).c_str(), tail(pr.flog).c_str());
+        CHECK_EQ(pr.leader, 0);
+        CHECK_EQ(pr.follower, 0);
+        CHECK(same);
+    }
+}
