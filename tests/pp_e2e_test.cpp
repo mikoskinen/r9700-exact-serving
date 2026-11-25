@@ -18480,3 +18480,81 @@ TEST(d114_kvram_folded_beneath_the_tips_levers_keeps_one_process_tokens_and_reco
     CHECK(held_all > 0);
     CHECK_EQ(caught, 1);
 }
+
+/* tp8 loop D115 (DECODE round 101): lever PHL (fn4 sched_pub_inc + 4, PREFILL P98) BENEATH lever KVRAM -- the merge of ds41-pp-dev-pf
+ * 0d20dec7 brought PHL onto the KVRAM fold, so the stacked arms after the release point (COORD 02:58 (4)) can run PHL with KVRAM on. P98's
+ * bed (four prompts over one 500-byte head at the same moment, the hold's bound at 1 ms) with the stand-in's kv_attn host-backed on both
+ * nodes (a 256-token slot cache: the head's 448 tokens never fit, so every prompt step reads part of its history from the mirror in place;
+ * RADIANCE_KVRAM_VERIFY=1), PHL off and on, at 3 lanes on the wrap-around cut W(1,3) and in BEST's shape (4 lanes BG 2) with the KV copy +
+ * its check. Claims: every request = one plain process's tokens alone, both nodes exit 0, no E line, KV-copy 0 differ, every verify clean;
+ * with PHL the three siblings hit the head (attention-cached >= 3 x 448) and the lanes line names the wait; without it no wait. */
+TEST(d115_phl_beneath_kvram_keeps_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
+                                             "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
+    const std::vector<std::string> kv = { "RADIANCE_KVRAM=1", "RADIANCE_LLAMA_TEST_KVRAM=1", "RADIANCE_KVRAM_SLOT_TOKENS=256",
+                                          "RADIANCE_KVRAM_TOKENS=32768", "RADIANCE_KVRAM_VERIFY=1", "RADIANCE_KVRAM_TAIL=2" };
+    const std::vector<std::string> seqs = { "--max-num-seqs", "8" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", seqs));
+        for (int k = 0; k < 4; ++k) {
+            json b = sibling_body(k);
+            b["n_predict"] = 32;
+            b.erase("stream");
+            const Reply r = ask(one.port, b);
+            ref.push_back(r.tok.size() == 1 ? r.tok[0] : std::vector<int32_t>{});
+            CHECK(!ref.back().empty());
+        }
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    struct Arm { const char* name; int lanes; bool best, phl; };
+    for (const Arm a : { Arm{ "3 lanes W(1,3)", 3, false, false }, Arm{ "3 lanes W(1,3)", 3, false, true },
+                         Arm{ "BEST's shape 4 lanes BG 2", 4, true, false }, Arm{ "BEST's shape 4 lanes BG 2", 4, true, true } }) {
+        std::vector<std::string> env = cat(cat(kSplitEnv, { "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1",
+                                                            "RADIANCE_SCHED_PUB_PROMPT=2", "RADIANCE_SCHED_PUB_HOLD_MS=1" }), kv);
+        if (a.best) env = cat(env, kBest);
+        if (a.phl) env = cat(env, { "RADIANCE_SCHED_PUB_INC=4", "RADIANCE_SCHED_PHL_MS=5000" });
+        Serving pp;
+        REQUIRE(pp.start("1,3", cat(seqs, { "--pp-lanes", std::to_string(a.lanes) }), env));
+        const std::vector<std::vector<int32_t>> got = four_at_once(pp.port);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));   /* every lane's idle publish of its metrics */
+        const double hit = metric(get(pp.port, "/metrics"), "radiance:attn_cached_tokens_total");
+        kill(pp.lead.child.pid, SIGTERM);
+        const int lrc = pp.lead.finish(60), frc = pp.fol.finish(30);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        int differ = 0;
+        for (size_t i = 0; i < got.size() && i < ref.size(); ++i) differ += got[i] != ref[i];
+        if (got.size() != ref.size()) differ = 1 << 20;
+        long long checks = -1, kdiff = -1;
+        if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+            if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+        const size_t elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
+        const size_t waited = count_of(llog, "(lever PHL): waited ");
+        const size_t vok = count_of(llog, "every slot = its mirror rows") + count_of(flog, "every slot = its mirror rows");
+        const size_t vbad = count_of(llog, "are NOT their mirror rows") + count_of(flog, "are NOT their mirror rows");
+        const bool on = llog.find("kvram: host-backed KV groups on (RADIANCE_KVRAM=1)") != std::string::npos;
+        fprintf(stderr, "    D115 %-26s PHL %-3s + KVRAM: %d of 4 differ from one plain process alone; attention-cached %.0f; PHL waits %zu; KV-copy "
+                        "checks %lld, %lld differ; verify %zu clean / %zu differing; E %zu; exits %d / %d\n",
+                a.name, a.phl ? "on" : "off", differ, hit, waited, checks, kdiff, vok, vbad, elines, lrc, frc);
+        if (differ || elines || vbad) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(lrc, 0);
+        CHECK_EQ(frc, 0);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(on);
+        CHECK(checks > 0);
+        CHECK_EQ(kdiff, 0LL);
+        CHECK(vok > 0);
+        CHECK_EQ(vbad, (size_t)0);
+        if (a.phl) {
+            CHECK(hit >= 3 * 448);
+            CHECK(waited >= 1);
+        } else {
+            CHECK_EQ(waited, (size_t)0);
+        }
+    }
+}
