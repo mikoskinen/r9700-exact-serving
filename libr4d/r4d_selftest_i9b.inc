@@ -992,13 +992,19 @@ static void d87_case(const Plugin& pl) {
  * Round 94 (QUEUE R94 (a), lever IX-LDSM, ix_lds bit 4): + ctx 16,384 / 65,536, and the LDS form of the served WMMA forms --
  * MXFP4 keys at 30 / 62 (128- / 64-entry spans) against 14, bf16 keys at 22 / 54 against 6: each plane byte for byte against
  * its served form's (the whole plane, these keys hold no special values) and timed beside it. + P95 step 2's ablations of the served
- * bf16 form (round 90's WIP abf0da13, folded): no epilogue / no key + block-table read / no WMMA, timed only. */
+ * bf16 form (round 90's WIP abf0da13, folded): no epilogue / no key + block-table read / no WMMA, timed only.
+ * Round 95 (QUEUE P99, lever TK2, ix_lds bit 6): index_topk under 70 (= 6 + 64) over the same bf16-key plane, its selection
+ * byte for byte against 6's, timed beside it, with the kernel's row counters (which rows compacted at 11 / 22 bits). */
 static void deep_case(const Plugin& pl) {
     IxHooks hk;
     if (!hk.get(pl)) { ok("ixdeep hooks", false, "rad_fn4_switch / r4d_i9b_mutate / an index row absent"); return; }
     const auto accepts = (int (*)(const char*, int))dlsym(pl.h, "rad_fn4_accepts");
     const bool mxu_ok = accepts && accepts("ix_lds", 14) == 1 && accepts("ix_lds", 15) == 1;
     const bool ldsm_ok = accepts && accepts("ix_lds", 30) == 1 && accepts("ix_lds", 62) == 1;   /* tp8 loop R94 (lever IX-LDSM) */
+    /* tp8 loop P99 (lever TK2, ix_lds bit 6): index_topk's rows past 8,192 keys in 2 / 3 plane reads; its row counters */
+    const auto tk2_rows = (int (*)(unsigned long long*, int, int))dlsym(pl.h, "rad_ix_tk2_rows");
+    const auto tk2_count = (void (*)(int))dlsym(pl.h, "rad_ix_tk2_count");
+    const bool tk2_ok = accepts && accepts("ix_lds", 70) == 1 && tk2_rows && tk2_count;
     if (hk.sw("ix_lds", 6) != 1) { ok("ixdeep switch", false, "ix_lds 6 not taken (a libr4d before lever BFR)"); return; }
     hk.sw("ix_ni", 0);
     g_rs = 0x5EED0095ull;
@@ -1008,6 +1014,8 @@ static void deep_case(const Plugin& pl) {
             const std::vector<IxSeq> sq = { { R, ctx - R, ctx / ratio + 16 } };
             double us_bf = 0.0, us14 = 0.0, us15 = 0.0, us6 = 0.0, us_tk = 0.0;
             double us_b22 = 0.0, us_b54 = 0.0, us30 = 0.0, us62 = 0.0;   /* tp8 loop R94: lever IX-LDSM */
+            double us_tk2 = 0.0;                                           /* tp8 loop P99: lever TK2 */
+            unsigned long long tkp[5] = { 0, 0, 0, 0, 0 };
             double flop = 0.0;
             for (int64_t m = 0; m < R; ++m) flop += 2.0 * (double)kH * (double)kD * (double)((ctx - R + m + 1) / ratio);
             auto tf = [&](double us) { return us > 0.0 ? flop / (us * 1e-6) / 1e12 : 0.0; };
@@ -1070,6 +1078,31 @@ static void deep_case(const Plugin& pl) {
                 const int rk = hk.topk->launch(&at, nullptr);
                 st_stream_sync(nullptr);
                 if (rk == RAD_OK) us_tk = st_time_us([&](int) { hk.topk->launch(&at, nullptr); }, 5, nullptr);
+                if (tk2_ok) {   /* tp8 loop P99: lever TK2 (70 = 6 + 64) over the same plane, byte-checked against 6's selection */
+                    void* sel2 = dalloc((size_t)(R * topk * 4));
+                    if (sel2) {
+                        st_memset(sel2, 0x5A, (size_t)(R * topk * 4));
+                        std::vector<RadTensor> t2 = tt;
+                        t2[3] = T(sel2, RAD_I32, { R, topk });
+                        RadArgs a2 = args(t2, tp);
+                        a2.scratch = scr;
+                        a2.scratch_bytes = sb;
+                        hk.sw("ix_lds", 70);
+                        tk2_count(1);
+                        unsigned long long z[5];
+                        tk2_rows(z, 5, 1);
+                        const int r2 = hk.topk->launch(&a2, nullptr);
+                        st_stream_sync(nullptr);
+                        tk2_rows(tkp, 5, 1);
+                        tk2_count(0);
+                        const long long d = diff16(sel, sel2, (size_t)(R * topk * 4));
+                        ok(fmt("ixdeep TK2 ctx %lld, %lld rows: index_topk %lld under ix_lds 70 = under 6 (every selection word)",
+                               (long long)ctx, (long long)R, (long long)topk).c_str(),
+                           rk == RAD_OK && r2 == RAD_OK && d == 0, fmt("rc %d / %d, differing 16-bit words %lld", rk, r2, d));
+                        if (r2 == RAD_OK) us_tk2 = st_time_us([&](int) { hk.topk->launch(&a2, nullptr); }, 5, nullptr);
+                        hk.sw("ix_lds", 6);
+                    }
+                }
                 dfree_all();
             }
             /* MXFP4 keys: 14 (MXU), 15 (+ IX-LDSR2), 6 (the old unpack) on the same buffers */
@@ -1108,6 +1141,13 @@ static void deep_case(const Plugin& pl) {
                      us_bf > 0.0 && us14 > 0.0 ? 100.0 * (us14 - us_bf) / us_bf : 0.0, us15,
                      us14 > 0.0 && us15 > 0.0 ? 100.0 * (us15 - us14) / us14 : 0.0, us6,
                      us14 > 0.0 && us6 > 0.0 ? 100.0 * (us6 - us14) / us14 : 0.0, (long long)topk, us_tk));
+            if (tk2_ok)   /* tp8 loop P99: lever TK2, the price line (QUEUE P99); the paths are this synthetic plane's */
+                info(fmt("ixdeep TK2 ratio 2 ctx %lld, a run of %lld rows: index_topk %lld ix_lds 70 %.1f us (%+.1f %% vs 6's %.1f); rows "
+                         "compacted at 11 bits %llu (2 plane reads), at 22 bits %llu (3), not fitting %llu (4), every candidate %llu, "
+                         "<= 8,192 keys %llu (this selftest's random plane, not a served one)",
+                         (long long)ctx, (long long)R, (long long)topk, us_tk2,
+                         us_tk > 0.0 && us_tk2 > 0.0 ? 100.0 * (us_tk2 - us_tk) / us_tk : 0.0, us_tk, tkp[0], tkp[1], tkp[2], tkp[3],
+                         tkp[4]));
             if (ldsm_ok)   /* tp8 loop R94: lever IX-LDSM, the price line (QUEUE R94 (a)) */
                 info(fmt("ixdeep IX-LDSM ratio 2 ctx %lld, a run of %lld rows: mxfp4 keys ix_lds 30 %.1f us (%.1f TFLOPS, %+.1f %% vs 14's %.1f), "
                          "62 %.1f us (%.1f TFLOPS, %+.1f %% vs 14); bf16 keys ix_lds 22 %.1f us (%.1f TFLOPS, %+.1f %% vs 6's %.1f), 54 %.1f us "

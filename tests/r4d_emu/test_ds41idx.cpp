@@ -39,6 +39,9 @@ extern "C" int r4d_rad_ds41_index_topk(const RadArgs*, RadStream);
 extern "C" int64_t r4d_rad_ds41_index_topk_scratch(const RadArgs*);
 extern "C" int r4d_ds41_entry_store_mx4(const RadArgs*, RadStream);
 void r4d_ix_lds_set(int v);   /* libr4d's fn4 ix_lds (D87's case reads the scalar and BEST's WMMA decode forms) */
+extern "C" void r4d_ix_mutate(int which);                               /* (g): mutation 7 = lever TK2's control */
+extern "C" int rad_ix_tk2_rows(unsigned long long* out, int n, int reset);   /* (g): lever TK2's row counters */
+extern "C" void rad_ix_tk2_count(int on);
 extern "C" void r4d_emu_mx4_unpack(uint32_t w, uint32_t e, uint32_t* old4, uint32_t* fast4);   /* (f), host builds only */
 
 namespace {
@@ -859,10 +862,165 @@ void short_rules() {
                 "it must be, the form guard, the switch's fields\n", nm);
 }
 
+/* (g) tp8 loop P99, lever TK2 (libr4d fn4 ix_lds bit 6): index_topk's one-block-a-row kernel over rows past 8,192 keys
+ * compacts the keys at or above the K-th key's digit into LDS after the 11-bit histogram (2 plane reads) or the 22-bit one
+ * (3), else reads the plane 4 times as before. Each plane below: the selection under ix_lds 64 = under 0 (the stock kernel),
+ * byte for byte, = the host's (score desc, position asc, in position order, -1 after); the rows' paths by the kernel's own
+ * counters (compacted at 11 / 22 bits, not fitting, every candidate taken, <= 8,192 keys) = the plane's design; the split
+ * form (<= 16 rows with scratch) ignores the bit. Mutation 7 (the K-th key's bucket left out of the pairs) must differ. */
+struct Tk2Plane {
+    Fix f;                       /* C, ratio, pos only */
+    std::vector<float> sc;       /* [M, C] */
+};
+
+Tk2Plane tk2_plane(uint32_t seed, int M, int64_t C, int kind, const std::vector<int64_t>& reach) {
+    Tk2Plane p;
+    p.f.C = C;
+    p.f.ratio = 1;
+    p.f.M = M;
+    for (int m = 0; m < M; ++m) p.f.pos.push_back((int32_t)((m < (int)reach.size() ? reach[(size_t)m] : C) - 1));
+    p.sc.assign((size_t)(M * C), 0.f);
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> u01(1e-7f, 1.f);
+    for (int m = 0; m < M; ++m)
+        for (int64_t j = 0; j < C; ++j) {
+            float& v = p.sc[(size_t)(m * C + j)];
+            const float u = u01(rng);
+            switch (kind) {
+            case 0: v = -std::log(u) * 3.f; break;                       /* exponential tail: the K-th bucket small */
+            case 1: v = 96.f + 2.f * u; break;                           /* a narrow band: one 11-bit bucket, ~80 keys a 22-bit one */
+            case 2: v = (j % 61 == 7) ? 6.f + u : (j % 3 == 0 ? 5.f : 4.f * u); break;   /* ~6,560 keys exactly at the K-th value */
+            case 3: v = (j % 50 == 1) ? -std::log(u) : -INFINITY; break; /* 400 candidates of 20,000: every one taken */
+            case 4: v = -1.f - (-std::log(u)) * 3.f; break;              /* negative keys (the key's complemented half) */
+            case 5: {                                                     /* the exponential tail with special values */
+                v = -std::log(u) * 3.f;
+                const int r = (int)(j % 97);
+                if (r == 3) v = NAN;
+                else if (r == 5) v = -INFINITY;
+                else if (r == 11 && j % 5 == 0) v = INFINITY;
+                else if (r == 13) v = (j & 1) ? -0.0f : 0.0f;
+                else if (r == 17) v = -3.4028235e38f;
+                else if (r == 19) v = 1e-40f;
+                else if (r == 23) v = 25.f;                              /* ties above the K-th key */
+                break;
+            }
+            default: v = 0.f;
+            }
+        }
+    return p;
+}
+
+/* path counts want[5] (-1 = not checked); returns the selections that differ from the stock kernel's */
+int64_t tk2_case(const char* name, const Tk2Plane& p, const int32_t* keep, int block, int k, const std::vector<long long>& want,
+                 int mut = 0) {
+    const int64_t M = p.f.M;
+    std::vector<int32_t> s0((size_t)(M * k), 0x55555555), s1((size_t)(M * k), 0x33333333), sh((size_t)(M * k), 0x44444444);
+    r4d_ix_lds_set(0);
+    expect(topk(r4d_rad_ds41_index_topk, p.f, p.sc.data(), M, keep, p.f.pos.data(), block, k, false, s0.data()) == RAD_OK, name,
+           "index_topk ix_lds 0");
+    r4d_ix_lds_set(64);
+    rad_ix_tk2_count(1);
+    unsigned long long z[5], c[5] = { 0, 0, 0, 0, 0 };
+    rad_ix_tk2_rows(z, 5, 1);
+    if (mut) r4d_ix_mutate(mut);
+    expect(topk(r4d_rad_ds41_index_topk, p.f, p.sc.data(), M, keep, p.f.pos.data(), block, k, false, s1.data()) == RAD_OK, name,
+           "index_topk ix_lds 64");
+    r4d_ix_mutate(0);
+    expect(rad_ix_tk2_rows(c, 5, 1) == 5, name, "TK2's counters read");
+    rad_ix_tk2_count(0);
+    r4d_ix_lds_set(0);
+    int64_t d = 0;
+    for (int64_t i = 0; i < M * k; ++i) d += s0[(size_t)i] != s1[(size_t)i];
+    if (mut) {
+        std::printf("%-48s mutation %d: %lld of %lld selection words differ from the stock kernel's (must be > 0)\n", name, mut,
+                    (long long)d, (long long)(M * k));
+        return d;
+    }
+    host_topk(p.f, p.sc.data(), M, keep, p.f.pos.data(), block, k, sh.data());
+    int64_t dh = 0;
+    for (int64_t i = 0; i < M * k; ++i) dh += sh[(size_t)i] != s0[(size_t)i];
+    expect(d == 0, name, "TK2's selection differs from the stock kernel's", d, M * k);
+    expect(dh == 0, name, "the stock kernel's selection differs from the host's", dh, M * k);
+    int64_t bad = 0;
+    for (int i = 0; i < 5; ++i) bad += want[(size_t)i] >= 0 && (long long)c[i] != want[(size_t)i];
+    expect(bad == 0, name, "TK2's row paths differ from the plane's design", bad, 5);
+    std::printf("%-48s %lld rows x %lld, top %d%s: selection = stock = host (%lld words); rows compacted at 11 bits %llu, "
+                "at 22 bits %llu, not fitting %llu, every candidate taken %llu, <= 8,192 keys %llu\n",
+                name, (long long)M, (long long)p.f.C, k, keep ? " (keep)" : "", (long long)(M * k), c[0], c[1], c[2], c[3], c[4]);
+    return d + dh;
+}
+
+void tk2_cases() {
+    const int64_t C = 20000;
+    const int M = 5;
+    tk2_case("TK2 exponential tail", tk2_plane(91, M, C, 0, {}), nullptr, 1, 512, { M, 0, 0, 0, 0 });
+    tk2_case("TK2 narrow band (22 bits)", tk2_plane(92, M, C, 1, {}), nullptr, 1, 512, { 0, M, 0, 0, 0 });
+    tk2_case("TK2 ~6,560 ties at the K-th key (no fit)", tk2_plane(93, M, C, 2, {}), nullptr, 1, 512, { 0, 0, M, 0, 0 });
+    tk2_case("TK2 400 candidates (every one taken)", tk2_plane(94, M, C, 3, {}), nullptr, 1, 512, { 0, 0, 0, M, 0 });
+    tk2_case("TK2 negative keys", tk2_plane(95, M, C, 4, {}), nullptr, 1, 512, { M, 0, 0, 0, 0 });
+    tk2_case("TK2 special values", tk2_plane(96, M, C, 5, {}), nullptr, 1, 512, { M, 0, 0, 0, 0 });
+    /* rows of several reaches in one launch: <= 8,192 keys (the stock row), 8,193, a short and a full row */
+    tk2_case("TK2 reaches 5,000 / 8,192 / 8,193 / 12,000 / 20,000", tk2_plane(97, M, C, 0, { 5000, 8192, 8193, 12000, 20000 }),
+             nullptr, 1, 512, { 3, 0, 0, 0, 2 });
+    tk2_case("TK2 top 2048", tk2_plane(98, M, C, 0, {}), nullptr, 1, 2048, { M, 0, 0, 0, 0 });
+    tk2_case("TK2 top 64", tk2_plane(99, M, C, 4, {}), nullptr, 1, 64, { M, 0, 0, 0, 0 });
+    tk2_case("TK2 top 4,200 (> the pairs: no fit)", tk2_plane(100, M, C, 0, {}), nullptr, 1, 4200, { 0, 0, M, 0, 0 });
+    /* keep: the kept walk (block 8, 2,000 of 2,500 blocks = 16,000 entries) and, past the list (4,500 of 5,000 blocks of 4),
+     * the position walk through keep's bits */
+    {
+        const Tk2Plane p = tk2_plane(101, M, C, 0, {});
+        std::mt19937 rng(102);
+        for (const auto& kb : { std::pair<int, int>{ 8, 2000 }, std::pair<int, int>{ 4, 4500 } }) {
+            const int block = kb.first, nb = (int)((C + block - 1) / block), KW = (int)keep_words(C, block);
+            std::vector<int32_t> keep((size_t)(M * KW), 0);
+            for (int m = 0; m < M; ++m) {
+                std::vector<int> b((size_t)nb);
+                for (int i = 0; i < nb; ++i) b[(size_t)i] = i;
+                std::shuffle(b.begin(), b.end(), rng);
+                for (int i = 0; i < kb.second; ++i) keep[(size_t)(m * KW + b[(size_t)i] / 32)] |= (int32_t)(1u << (b[(size_t)i] % 32));
+            }
+            tk2_case(block == 8 ? "TK2 keep, kept walk (2,000 of 2,500 blocks)" : "TK2 keep, position walk (4,500 of 5,000)", p,
+                     keep.data(), block, 512, { M, 0, 0, 0, 0 });
+        }
+    }
+    /* the split form (<= 16 rows with scratch: 40,000 positions = 5 chunks) ignores the bit: the same selection, no TK2 row */
+    {
+        const Tk2Plane p = tk2_plane(103, 4, 40000, 0, {});
+        std::vector<int32_t> s0(4 * 512, 0x55555555), s1(4 * 512, 0x33333333);
+        r4d_ix_lds_set(0);
+        expect(topk(r4d_rad_ds41_index_topk, p.f, p.sc.data(), 4, nullptr, p.f.pos.data(), 1, 512, true, s0.data()) == RAD_OK,
+               "TK2 split form", "ix_lds 0");
+        r4d_ix_lds_set(64);
+        rad_ix_tk2_count(1);
+        unsigned long long z[5], c[5] = { 0, 0, 0, 0, 0 };
+        rad_ix_tk2_rows(z, 5, 1);
+        expect(topk(r4d_rad_ds41_index_topk, p.f, p.sc.data(), 4, nullptr, p.f.pos.data(), 1, 512, true, s1.data()) == RAD_OK,
+               "TK2 split form", "ix_lds 64");
+        rad_ix_tk2_rows(c, 5, 1);
+        rad_ix_tk2_count(0);
+        r4d_ix_lds_set(0);
+        int64_t d = 0;
+        for (size_t i = 0; i < s0.size(); ++i) d += s0[i] != s1[i];
+        expect(d == 0 && c[0] + c[1] + c[2] + c[3] + c[4] == 0, "TK2 split form", "the split form took the bit", d,
+               (long long)(c[0] + c[1] + c[2] + c[3] + c[4]));
+        std::printf("%-48s 4 rows x 40,000 with scratch: the split form's selection under 64 = under 0, 0 TK2 rows\n", "TK2 split form");
+    }
+    /* the mutation control: the K-th key's bucket left out (count check off) must change selections */
+    const int64_t m1 = tk2_case("TK2 MUTATION 7 (exponential tail)", tk2_plane(91, M, C, 0, {}), nullptr, 1, 512, {}, 7);
+    expect(m1 > 0, "TK2 mutation", "the K-th key's bucket left out was not caught (11 bits)", m1, 0);
+    const int64_t m2 = tk2_case("TK2 MUTATION 7 (narrow band, 22 bits)", tk2_plane(92, M, C, 1, {}), nullptr, 1, 512, {}, 7);
+    expect(m2 > 0, "TK2 mutation", "the K-th key's bucket left out was not caught (22 bits)", m2, 0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     const bool longrun = argc > 1 && !std::strcmp(argv[1], "--long");
+    if (argc > 1 && !std::strcmp(argv[1], "--tk2")) {   /* (g) alone (tp8 loop P99) */
+        tk2_cases();
+        std::printf("ds41 indexer (g) only: %d checks, %d failure(s)\n", g_check, g_fail);
+        return g_fail ? 1 : 0;
+    }
     const Ref ref = load_libref();
     if (!ref.score || !ref.cand || !ref.topk)
         std::printf("note: libref not loadable (set RADIANCE_HOME): its checks are skipped\n");
@@ -974,6 +1132,8 @@ int main(int argc, char** argv) {
                                         make(41, 32, 1, { { 3, 4999 }, { 5, 4200 }, { 2, 3000 } }), 8, 64, 128, 1, true, 14);
         expect(m > 0, "mxfp4 MXU mutation", "a scale byte one higher was not caught under ix_lds 14", m, 0);
     }
+    /* (g) tp8 loop P99, lever TK2 (ix_lds bit 6) */
+    tk2_cases();
     if (longrun) {
         const Fix f = make(17, 16, 1, { { 49, 299999 } });
         restriction("WMMA, 300k context (--long)", f, 8, 2048, 512, ref);
