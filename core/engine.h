@@ -1117,6 +1117,10 @@ private:
     std::vector<uint64_t> conf_req_ids_;
     std::vector<double>   conf_req_scale_;
     std::vector<int>      conf_req_k0_;
+    /* Levers VLP / VLX (DRAFTER round 218; draft_conf.h): fn4 dspark_vl as this cycle's plane was read (conf_vl_); the key
+     * plane (rows x steps), VLP's table (steps x 20) and the plain order's counts (counted only) */
+    int      conf_vl_ = 0;
+    std::vector<double>   conf_keys_, conf_cal_;
     int  conf_gate();
     void dconf_commit(const StepPlan& plan, const StepOut& so, int step);
     int  issue_block_drafter(int step, StepOut& so);

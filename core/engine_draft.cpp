@@ -1249,6 +1249,7 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
      * plugin issued them (the switches move only at a step release, after this). A gate records
      * the event the next verify's build waits on (conf_gate). */
     conf_val_ = conf_buf_ || conf_dbg_ ? std::max(0, fn4::get(fn4::kDsparkConf)) : 0;
+    conf_vl_ = conf_buf_ || conf_dbg_ ? fn4::dspark_vl() : 0;   /* levers VLP / VLX (DRAFTER round 218): read with the plane */
     /* Lever FAC (DRAFTER round 189): + dconf::kFac = the same policy on the forced table's logits (conf_gate), only
      * under RADIANCE_DRAFT_FORCE_AL; without it the base value runs (counted for the stop line). */
     {
@@ -1374,13 +1375,47 @@ int Engine::conf_gate() {
             dconf::budget_counts(conf_l, block_rows_, conf_pitch_, block_steps_, budget, conf_req_k0_.data(),
                                  conf_pn_.data());
         }
-        dconf::budget_counts(conf_l, block_rows_, conf_pitch_, block_steps_, budget, conf_k_.data(), conf_pn_.data(),
-                             scale);
-        if (scale) {
-            int64_t moved = 0;
-            for (int i = 0; i < block_rows_; ++i)
+        /* Levers VLP / VLX (DRAFTER round 218; draft_conf.h): the keys (VLP's calibrated c_j(P_j), x VLR's scale) and the
+         * budget (VLX's pooled threshold, capped at R - rows); the plain order's counts are counted (/stats ...conf.vl) */
+        const dconf::VlMode vm = dconf::vl_mode(conf_vl_);
+        if ((vm.vlp || vm.vlx) && conf_l == conf_host_ && block_steps_ > 0) {
+            const size_t nk = (size_t)block_rows_ * (size_t)block_steps_;
+            if (conf_keys_.size() < nk) conf_keys_.resize(nk);
+            if (conf_req_k0_.size() < (size_t)block_rows_) conf_req_k0_.resize((size_t)block_rows_);
+            if (!scale)
+                dconf::budget_counts(conf_l, block_rows_, conf_pitch_, block_steps_, budget, conf_req_k0_.data(),
+                                     conf_pn_.data());
+            const double* cal = nullptr;
+            if (vm.vlp) {
+                const size_t nc = (size_t)block_steps_ * (size_t)dconf::Tracker::kJointBins;
+                if (conf_cal_.size() < nc) conf_cal_.resize(nc);
+                dconf::tracker().vlp_table(block_steps_, conf_cal_.data());
+                cal = conf_cal_.data();
+            }
+            dconf::budget_keys(conf_l, block_rows_, conf_pitch_, block_steps_, scale, cal, conf_keys_.data());
+            int b = budget;
+            if (vm.vlx) {
+                const int cap = vm.rows_cap > 0 ? std::max(0, vm.rows_cap - block_rows_) : block_rows_ * block_steps_;
+                b = dconf::tracker().vlx_budget(conf_keys_.data(), block_rows_, block_steps_, p.budget10 / 10.0, cap, budget);
+            }
+            const int drafts = dconf::budget_counts_keys(conf_keys_.data(), block_rows_, block_steps_, b, conf_k_.data(),
+                                                         conf_pn_.data());
+            int64_t moved = 0, plain = 0;
+            for (int i = 0; i < block_rows_; ++i) {
+                plain += conf_req_k0_[(size_t)i];
                 if (conf_k_[(size_t)i] > conf_req_k0_[(size_t)i]) moved += conf_k_[(size_t)i] - conf_req_k0_[(size_t)i];
-            dconf::tracker().req_cycle(moved);
+            }
+            dconf::tracker().vl_cycle(vm.vlp, vm.vlx, moved, drafts, plain);
+            if (scale) dconf::tracker().req_cycle(moved);
+        } else {
+            dconf::budget_counts(conf_l, block_rows_, conf_pitch_, block_steps_, budget, conf_k_.data(), conf_pn_.data(),
+                                 scale);
+            if (scale) {
+                int64_t moved = 0;
+                for (int i = 0; i < block_rows_; ++i)
+                    if (conf_k_[(size_t)i] > conf_req_k0_[(size_t)i]) moved += conf_k_[(size_t)i] - conf_req_k0_[(size_t)i];
+                dconf::tracker().req_cycle(moved);
+            }
         }
         if (conf_l != conf_host_) {
             /* the self-check, and what the drafter's own confidences would have spread (counted only) */

@@ -2847,6 +2847,49 @@ TEST(the_confidence_gate_cuts_a_block_heads_chain_and_keeps_the_plain_text) {
         (void)post(s.port, "/admin/fn4", json{ { "dspark_conf", bad } }, &st);
         CHECK_EQ(st, 400);
     }
+    /* levers VLP / VLX (DRAFTER round 218): dspark_vl 1 (VLP alone, on the plain two tiers), then 1003 (VLP + VLX capped at 10
+     * drafting rows + drafts) on the VLR value -- four in flight keep the plain text; the cycles are counted (conf.vl); bad
+     * values refused */
+    for (const auto& arm : { std::pair<int, int>{ 83002320, 1 }, std::pair<int, int>{ 2000000000 + 83002320, 1003 } }) {
+        (void)post(s.port, "/admin/fn4", json{ { "dspark_conf", arm.first }, { "dspark_vl", arm.second } }, &st);
+        CHECK_EQ(st, 200);
+        const std::string what = "dspark_conf " + std::to_string(arm.first) + " + dspark_vl " + std::to_string(arm.second);
+        same((what + ", one sequence").c_str());
+        CHECK_EQ(fn4get()["switches"].value("dspark_vl", -9), arm.second);
+        const json v1 = stats()["draft_conf"]["conf"]["vl"];
+        for (int round = 0; round < 3; ++round) {
+            Call calls[4];
+            for (int i = 0; i < 4; ++i)
+                REQUIRE(calls[i].send(s.port, "POST", "/completion", completion(prompts[(size_t)i], 40).dump()));
+            for (int i = 0; i < 4; ++i) {
+                std::string body;
+                CHECK_EQ(calls[i].read(&body), 200);
+                const std::vector<int32_t> t = tokens_of(json::parse(body, nullptr, false));
+                if (t != plain[(size_t)i])
+                    fprintf(stderr, "    %s, four in flight, prompt %d\n    plain %s\n    vl    %s\n", what.c_str(), i,
+                            show(plain[(size_t)i]).c_str(), show(t).c_str());
+                CHECK(t == plain[(size_t)i]);
+            }
+        }
+        const json v2 = stats()["draft_conf"]["conf"]["vl"];
+        fprintf(stderr, "    %s: VLP cycles %lld -> %lld, VLX cycles %lld -> %lld (warm-up %lld, capped %lld, drafts %lld vs plain "
+                "%lld over %lld rows), drafts moved %lld -> %lld, VLP positions %s\n", what.c_str(),
+                (long long)v1.value("vlp_cycles", (int64_t)0), (long long)v2.value("vlp_cycles", (int64_t)0),
+                (long long)v1.value("vlx_cycles", (int64_t)0), (long long)v2.value("vlx_cycles", (int64_t)0),
+                (long long)v2["vlx"].value("warm", (int64_t)0), (long long)v2["vlx"].value("capped", (int64_t)0),
+                (long long)v2["vlx"].value("drafts", (int64_t)0), (long long)v2["vlx"].value("plain", (int64_t)0),
+                (long long)v2["vlx"].value("rows", (int64_t)0), (long long)v1.value("moved", (int64_t)0),
+                (long long)v2.value("moved", (int64_t)0), v2["ver"].dump().c_str());
+        CHECK(v2.value("vlp_cycles", (int64_t)0) > v1.value("vlp_cycles", (int64_t)0));
+        if (arm.second & 2) CHECK(v2.value("vlx_cycles", (int64_t)0) > v1.value("vlx_cycles", (int64_t)0));
+        else CHECK_EQ(v2.value("vlx_cycles", (int64_t)0), v1.value("vlx_cycles", (int64_t)0));
+    }
+    for (const int bad : { 4, 4801, 100, -1 }) {
+        (void)post(s.port, "/admin/fn4", json{ { "dspark_vl", bad } }, &st);
+        CHECK_EQ(st, 400);
+    }
+    (void)post(s.port, "/admin/fn4", json{ { "dspark_vl", 0 } }, &st);
+    CHECK_EQ(st, 200);
     (void)post(s.port, "/admin/fn4", json{ { "dspark_conf_rows", 65 } }, &st);
     CHECK_EQ(st, 400);
     (void)post(s.port, "/admin/fn4", json{ { "dspark_conf", 0 }, { "dspark_conf_rows", 0 } }, &st);

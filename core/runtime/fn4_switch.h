@@ -836,6 +836,20 @@
  *                   RADIANCE_PP_DHA (1 = on, else 0) -- set on BOTH nodes: the rendezvous compares every switch's value (the follower
  *                   never reads it), so the leader alone with the env refuses the start. Either switch turns the rule on (OR). Order of
  *                   issue only (rule A, as D113).
+ *   dspark_vl       engine, the LEADER's (DRAFTER round 218, levers VLP / VLX; outside-1125-flare idea 5b per position + 5c across
+ *                   lanes; 130 here, after pp_dha): how a BUDGET cycle (VLV form 2 / VLH / VLH2's budget side, with or without VLR)
+ *                   ranks and sizes its verified drafts. Value M + 100 x R: M = 0 today; 1 lever VLP -- every candidate's key is its
+ *                   position's CALIBRATED acceptance at its cumulative confidence, c_j(P_j) (dconf::Tracker::vlp_table: the leader's own
+ *                   running taken / verified counts by position x P_j twentieth, 32 pseudo-counts at the bin's midpoint, isotonic in
+ *                   P_j, halved every 65,536 verified positions; interpolated between midpoints), held non-increasing along a row (each
+ *                   row's share stays a prefix); 2 lever VLX -- the cycle's budget is not floor(rows x V) but the candidates whose key
+ *                   clears ONE threshold pooled over every lane's recent budget cycles (dconf::Tracker::vlx_budget: a decayed histogram
+ *                   of the keys, 0.99 a cycle, set so the pooled cycles verify V drafts a row on the mean, the shortfall fed back),
+ *                   capped at R - rows drafts when R > 0 (R = the verify's drafting rows + drafts a lane step may reach: 48 keeps a
+ *                   lane of 16 inside its 48-row tile; 0 = the block's own bound); the first 256 pooled rows run floor(rows x V);
+ *                   3 both. R only with M 2 / 3. A VLR value (dspark_conf + 2 x 10^9) scales the keys as before. Off a budget cycle
+ *                   nothing moves. /stats draft_conf.conf.vl: the VLP table, the cycles, drafts moved vs the plain order, VLX's
+ *                   drafts / rows / plain drafts / capped cycles. Exact, rule A: verify counts only (no proposal, no emitted token).
  *   pp_wait_steal  scheduler, the two-node LEADER (tp8 loop P65, lever WST; 121 here, after pp_long_bg): D = 1 .. 8 -- a decode
  *                   lane's plan first takes FRESH waiting requests (never planned, nothing looked up or held) from the other decode
  *                   lanes' queues while it has a free card for each and the two lanes' live counts (running + waiting) stay within D
@@ -1172,7 +1186,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kRouteCopyOv, kDs41Wmk, kDs41Moe1, kSchedTailGrid, kDraftDcap, kDraftDcapN, kExl3Dng, kDs41F32Dec,
               kExl3Xr, kSchedTailInner, kStageLone, kDraftCostAge, kDraftShortBlk, kDs41Prefetch, kDs41AttnDec, kDs41Sphc,
               kDs41SphcAttn, kDs41SphcSeg, kPpBgRoom, kPpBgJoinMs, kDs41Twin, kDs41Tsk, kDraftHeadCut,
-              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kPpWaitSteal, kPpBgRestore, kPpSnapHead, kPcKeep, kSchedBiSrpt, kTapeCap, kPcUnrest, kPcEntry, kPpDha, kSwitches };
+              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kPpWaitSteal, kPpBgRestore, kPpSnapHead, kPcKeep, kSchedBiSrpt, kTapeCap, kPcUnrest, kPcEntry, kPpDha, kDsparkVl, kSwitches };
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
  * runs (note_sched). */
 bool sched_switch(int i);
@@ -1403,6 +1417,7 @@ int  pc_entry();
 bool pc_entry_set();
 /* tp8 loop D117 (pp_dha, lever DHA without the LSO ring): the switch once set, else RADIANCE_PP_DHA at start (1 on, else 0). */
 int  pp_dha();
+int  dspark_vl();   /* DRAFTER round 218 (levers VLP / VLX): the value, unset = 0 */
 /* Lever TI: the plugin's source of a CONV group's window at a row inside a step (rad_ckpt_conv_src): for rank `rank`, the
  * device address of the step's mapped token ids (one i32 a row, in the batch's row order) and the window's ids `ctx`
  * (conv_width - 1). 1 when a plugin serves it, else 0. */

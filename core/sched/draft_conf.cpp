@@ -124,6 +124,106 @@ int req_bin(double rho) {
     return b;
 }
 
+VlMode vl_mode(int v) {
+    VlMode m;
+    if (v <= 0) return m;
+    m.vlp = (v % 100 & 1) != 0;
+    m.vlx = (v % 100 & 2) != 0;
+    m.rows_cap = m.vlx ? v / 100 : 0;
+    return m;
+}
+
+double cal_key(const double* tab, double p) {
+    if (!(p > 0.0)) return 0.0;
+    const double n = (double)Tracker::kJointBins, m0 = 0.5 / n, mz = (n - 0.5) / n;
+    double c;
+    if (p <= m0) {
+        c = tab[0] * p / m0;
+    } else if (p >= mz) {
+        c = tab[Tracker::kJointBins - 1];
+    } else {
+        int b = (int)(p * n - 0.5);
+        if (b > Tracker::kJointBins - 2) b = Tracker::kJointBins - 2;
+        const double t = p * n - 0.5 - (double)b;
+        c = tab[b] + t * (tab[b + 1] - tab[b]);
+    }
+    return c + kVlTie * p;
+}
+
+void budget_keys(const float* logits, int rows, int64_t pitch, int steps, const double* scale, const double* cal,
+                 double* keys) {
+    for (int i = 0; i < rows; ++i) {
+        double* kr = keys + (int64_t)i * steps;
+        double pj = 1.0;
+        bool live = true;
+        for (int j = 0; j < steps; ++j) {
+            const float x = logits[(int64_t)i * pitch + j];
+            if (!live || std::isnan(x)) {
+                live = false;
+                kr[j] = -1.0;
+                continue;
+            }
+            if (!cal) {
+                /* budget_counts' own products, in its order: sig(l_0) x scale, then x sig(l_j) */
+                kr[j] = j == 0 ? sig(x) * (scale ? scale[i] : 1.0) : kr[j - 1] * sig(x);
+            } else {
+                pj = j == 0 ? sig(x) : pj * sig(x);
+                const double c = cal_key(cal + (int64_t)j * Tracker::kJointBins, pj) * (scale ? scale[i] : 1.0);
+                kr[j] = j == 0 || c < kr[j - 1] ? c : kr[j - 1];
+            }
+        }
+    }
+}
+
+int budget_counts_keys(const double* keys, int rows, int steps, int budget, int* k, double* pn) {
+    for (int i = 0; i < rows; ++i) {
+        k[i] = 0;
+        pn[i] = steps > 0 && keys[(int64_t)i * steps] >= 0.0 ? keys[(int64_t)i * steps] : -1.0;
+    }
+    int taken = 0;
+    while (taken < budget) {
+        int best = -1;
+        for (int i = 0; i < rows; ++i) {
+            if (pn[i] < 0.0) continue;
+            if (best < 0 || pn[i] > pn[best] || (pn[i] == pn[best] && k[i] < k[best])) best = i;
+        }
+        if (best < 0) break;
+        ++taken;
+        const int j = ++k[best];
+        pn[best] = j >= steps || keys[(int64_t)best * steps + j] < 0.0 ? -1.0 : keys[(int64_t)best * steps + j];
+    }
+    return taken;
+}
+
+/* lever VLP: position j's table = (taken + prior x midpoint) / (verified + prior) by twentieth, pooled adjacent violators
+ * (weights verified + prior) so it never falls with P_j */
+static void vlp_fill(const double (*ver)[Tracker::kJointBins], const double (*hit)[Tracker::kJointBins], int steps,
+                     double* out) {
+    const int nb = Tracker::kJointBins;
+    for (int j = 0; j < steps; ++j) {
+        double y[Tracker::kJointBins], w[Tracker::kJointBins];
+        int len[Tracker::kJointBins], nblk = 0;
+        for (int b = 0; b < nb; ++b) {
+            const double mid = ((double)b + 0.5) / nb;
+            const double vv = j < Tracker::kMaxLen ? ver[j][b] : 0.0, hh = j < Tracker::kMaxLen ? hit[j][b] : 0.0;
+            y[nblk] = (hh + (double)kVlpPrior * mid) / (vv + (double)kVlpPrior);
+            w[nblk] = vv + (double)kVlpPrior;
+            len[nblk] = 1;
+            ++nblk;
+            while (nblk > 1 && y[nblk - 2] > y[nblk - 1]) {
+                const double ww = w[nblk - 2] + w[nblk - 1];
+                y[nblk - 2] = (y[nblk - 2] * w[nblk - 2] + y[nblk - 1] * w[nblk - 1]) / ww;
+                w[nblk - 2] = ww;
+                len[nblk - 2] += len[nblk - 1];
+                --nblk;
+            }
+        }
+        int b = 0;
+        for (int q = 0; q < nblk; ++q)
+            for (int r = 0; r < len[q]; ++r) out[(int64_t)j * nb + b++] = y[q];
+    }
+}
+
 int fac_strip(int v, bool* fac) {
     const bool f = v >= (int)kFac;
     if (fac) *fac = f;
@@ -257,10 +357,13 @@ void Tracker::verified(uint64_t seq, int step, int drafted, int accepted, const 
             if (j < drafted) {
                 ++jver_[j][b];
                 ++rver_[rb][b];
+                vp_ver_[j][b] += 1.0;   /* lever VLP's running counts (round 218) */
+                vp_add_ += 1.0;
                 sp += pj;
                 if (j < accepted) {
                     ++jhit_[j][b];
                     ++rhit_[rb][b];
+                    vp_hit_[j][b] += 1.0;
                     ++nt;
                 }
             } else {
@@ -271,6 +374,15 @@ void Tracker::verified(uint64_t seq, int step, int drafted, int accepted, const 
         if (drafted > 0) {
             r.rq_t = kReqDecay * r.rq_t + (double)nt;
             r.rq_p = kReqDecay * r.rq_p + sp;
+        }
+        if (vp_add_ >= kVlpHalf) {   /* lever VLP: the counts' memory -- halved every kVlpHalf verified positions */
+            for (int j = 0; j < kMaxLen; ++j)
+                for (int b = 0; b < kJointBins; ++b) {
+                    vp_ver_[j][b] *= 0.5;
+                    vp_hit_[j][b] *= 0.5;
+                }
+            vp_add_ = 0.0;
+            ++vp_halvings_;
         }
     }
     if (r.n_alt <= 0) return;
@@ -339,6 +451,71 @@ void Tracker::req_cycle(int64_t moved) {
     req_moved_ += moved;
 }
 
+void Tracker::vlp_table(int steps, double* out) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    vlp_fill(vp_ver_, vp_hit_, steps, out);
+}
+
+static int vx_bin(double key) {
+    int b = (int)(key / kVlxKeyMax * (double)kVlxBins);
+    return b < 0 ? 0 : b >= kVlxBins ? kVlxBins - 1 : b;
+}
+
+int Tracker::vlx_budget(const double* keys, int rows, int steps, double v, int cap, int plain) {
+    std::lock_guard<std::mutex> lk(mu_);
+    int budget;
+    double t = -1.0;
+    const int n = rows * steps;
+    if (vx_rows_ < kVlxWarm) {
+        budget = plain < cap ? plain : cap;
+        ++vx_warm_;
+    } else {
+        /* the pooled threshold: Bt drafts a row above it over the pooled cycles; Bt corrects the realised mean */
+        const double real = vx_trows_ > 0.0 ? vx_taken_ / vx_trows_ : v;
+        double bt = v + (v - real);
+        bt = bt < 0.0 ? 0.0 : bt > (double)steps ? (double)steps : bt;
+        const double q = bt * vx_rows_, w = kVlxKeyMax / (double)kVlxBins;
+        double cum = 0.0;
+        int b = kVlxBins - 1;
+        for (; b >= 0; --b) {
+            if (cum + vx_h_[b] >= q) break;
+            cum += vx_h_[b];
+        }
+        t = b < 0 ? 0.0 : ((double)b + 1.0 - (vx_h_[b] > 0.0 ? (q - cum) / vx_h_[b] : 0.0)) * w;
+        int c = 0;
+        for (int e = 0; e < n; ++e)
+            if (keys[e] >= 0.0 && keys[e] >= t) ++c;
+        budget = c < cap ? c : cap;
+        if (c > cap) ++vx_capped_;
+    }
+    vx_t_ = t;
+    for (int b = 0; b < kVlxBins; ++b) vx_h_[b] *= kVlxDecay;
+    vx_rows_ = kVlxDecay * vx_rows_ + (double)rows;
+    for (int e = 0; e < n; ++e)
+        if (keys[e] >= 0.0) vx_h_[vx_bin(keys[e])] += 1.0;
+    vx_taken_ = kVlxDecay * vx_taken_ + (double)budget;
+    vx_trows_ = kVlxDecay * vx_trows_ + (double)rows;
+    ++vx_cycles_;
+    vx_rows_sum_ += rows;
+    vx_drafts_sum_ += budget;
+    vx_plain_sum_ += plain;
+    return budget;
+}
+
+void Tracker::vl_cycle(bool vlp, bool vlx, int64_t moved, int64_t drafts, int64_t plain) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (vlp) ++vl_cycles_[0];
+    if (vlx) {
+        ++vl_cycles_[1];
+        int64_t d = drafts - plain;
+        d = d < -8 ? -8 : d > 8 ? 8 : d;
+        ++vx_dhist_[d + 8];
+    }
+    vl_moved_ += moved;
+    vl_drafts_ += drafts;
+    vl_plain_ += plain;
+}
+
 std::string Tracker::json() const {
     std::lock_guard<std::mutex> lk(mu_);
     std::string o = "{\"conf\": {\"rows_bounded\": " + std::to_string(lg_bounded_) + ", \"rows_gated\": " +
@@ -387,6 +564,38 @@ std::string Tracker::json() const {
         o += "]";
     }
     o += "]}";
+    /* levers VLP / VLX (round 218): the VLP table (positions with counts), the cycles that ran them, VLX's pool */
+    {
+        int vdeep = 0;
+        for (int j = 0; j < kMaxLen; ++j)
+            for (int b = 0; b < kJointBins; ++b)
+                if (vp_ver_[j][b] > 0.0) vdeep = j + 1;
+        std::vector<double> tab((size_t)(vdeep * kJointBins) + 1);
+        vlp_fill(vp_ver_, vp_hit_, vdeep, tab.data());
+        o += ", \"vl\": {\"prior\": " + std::to_string((int)kVlpPrior) + ", \"half\": " + fmt_num(kVlpHalf) +
+             ", \"halvings\": " + std::to_string(vp_halvings_) + ", \"ver\": [";
+        for (int j = 0; j < vdeep; ++j) {
+            double v = 0.0;
+            for (int b = 0; b < kJointBins; ++b) v += vp_ver_[j][b];
+            o += (j ? ", " : "") + fmt_num(v);
+        }
+        o += "], \"table\": [";
+        for (int j = 0; j < vdeep; ++j) {
+            o += j ? ", [" : "[";
+            for (int b = 0; b < kJointBins; ++b) o += (b ? ", " : "") + fmt_num(tab[(size_t)(j * kJointBins + b)]);
+            o += "]";
+        }
+        o += "], \"vlp_cycles\": " + std::to_string(vl_cycles_[0]) + ", \"vlx_cycles\": " + std::to_string(vl_cycles_[1]) +
+             ", \"moved\": " + std::to_string(vl_moved_) + ", \"drafts\": " + std::to_string(vl_drafts_) +
+             ", \"plain\": " + std::to_string(vl_plain_) + ", \"vlx\": {\"decay\": " + fmt_num(kVlxDecay) +
+             ", \"bins\": " + std::to_string((int)kVlxBins) + ", \"cycles\": " + std::to_string(vx_cycles_) +
+             ", \"warm\": " + std::to_string(vx_warm_) + ", \"capped\": " + std::to_string(vx_capped_) + ", \"rows\": " +
+             std::to_string(vx_rows_sum_) + ", \"drafts\": " + std::to_string(vx_drafts_sum_) + ", \"plain\": " +
+             std::to_string(vx_plain_sum_) + ", \"t_last\": " + fmt_num(vx_t_) + ", \"pooled_rows\": " + fmt_num(vx_rows_) +
+             ", \"dhist\": [";
+        for (int d = 0; d < 17; ++d) o += (d ? ", " : "") + std::to_string(vx_dhist_[d]);
+        o += "]}}";
+    }
     o += "}, \"shadow\": {\"n_alt\": " + std::to_string(sh_n_alt_) + ", \"len\": " + std::to_string(sh_len_) +
          ", \"verifies\": " + std::to_string(sh_verifies_) + ", \"chain_accepted\": " + std::to_string(sh_chain_acc_) +
          ", \"p1_miss\": " + std::to_string(sh_p1_miss_) + ", \"zero_draft\": " + std::to_string(sh_zero_) +

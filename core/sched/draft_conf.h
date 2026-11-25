@@ -88,6 +88,38 @@ enum { kReqBins = 11 };
 extern const double kReqEdges[kReqBins - 1];
 int req_bin(double rho);
 
+/* Levers VLP / VLX (DRAFTER round 218; outside-1125-flare idea 5b per POSITION, 5c ACROSS LANES): fn4 dspark_vl = M + 100 x R
+ * (core/runtime/fn4_switch.h). On a budget cycle:
+ *   VLP (M & 1)  each candidate's key is c_j(P_j), its position's CALIBRATED prefix acceptance at its cumulative confidence --
+ *                Tracker::vlp_table: the running taken / verified counts by position x twentieth of P_j (every verified
+ *                position, as the joint plane counts them), kVlpPrior pseudo-counts at the bin's midpoint, isotonic (pool
+ *                adjacent violators) in P_j, halved every kVlpHalf added positions -- interpolated between the midpoints
+ *                (cal_key); x the VLR scale where VLR is on; held non-increasing along the row (min with the previous key), so
+ *                each row's share stays a prefix. With no counts the table is the midpoints and c_j(P) = P (+ the tie term).
+ *   VLX (M & 2)  the cycle's budget is the number of its candidates whose key clears ONE threshold T pooled over every lane's
+ *                recent budget cycles (Tracker::vlx_budget: a histogram of kVlxBins over [0, kVlxKeyMax) of the cycles' keys and
+ *                their rows, both decayed kVlxDecay a cycle; T = where the pooled candidates above it are Bt drafts a row,
+ *                Bt = V + (V - the pooled cycles' realised drafts a row), clamped to [0, steps]), capped at R - rows when R > 0;
+ *                until kVlxWarm rows are pooled the cycle runs floor(rows x V) (capped the same way).
+ * keys[] = rows x steps, non-increasing along each row, -1 = no candidate from there on. */
+struct VlMode {
+    bool vlp = false, vlx = false;
+    int  rows_cap = 0;   /* VLX's R: drafting rows + drafts a lane step may reach, 0 = the block's own bound */
+};
+VlMode vl_mode(int v);
+enum { kVlpPrior = 32, kVlxBins = 1024 };
+constexpr double kVlpHalf = 65536.0, kVlxDecay = 0.99, kVlxKeyMax = 2.0, kVlxWarm = 256.0, kVlTie = 1e-9;
+/* c_j at cumulative confidence p from position j's 20-point table (non-decreasing): linear between the twentieths' midpoints,
+ * from (0, 0) to the first, flat past the last; + kVlTie x p so a flat stretch keeps the plain order. */
+double cal_key(const double* tab20, double p);
+/* the keys of a cycle's candidates: P_j (x scale[i]) as budget_counts multiplies them, or with `cal` (steps x 20, may be null)
+ * scale[i] x cal_key(cal + 20 j, P_j) held non-increasing along the row. A NaN logit ends its row's candidates. */
+void budget_keys(const float* logits, int rows, int64_t pitch, int steps, const double* scale, const double* cal,
+                 double* keys);
+/* budget_counts over a key plane (the same merge: the `budget` highest keys, ties to the earlier position, then the earlier
+ * row); budget_counts(logits, ..., scale) == budget_keys(logits, ..., scale, null) + this, count for count. */
+int budget_counts_keys(const double* keys, int rows, int steps, int budget, int* k, double* pn);
+
 /* Lever FAC (DRAFTER round 189): a dspark_conf value + kFac (10^9) is the same policy reading, under
  * RADIANCE_DRAFT_FORCE_AL (sched/force_al.h, the AgentX measurement form), the FORCED TABLE's own confidences in place
  * of the drafter's. A forced verify of d drafts accepts m_d = AL(d) - 1 on average whatever the confidences say, so a
@@ -133,6 +165,13 @@ public:
      * ranked by it: `moved` drafts sit on other rows than the plain P_j order would have put them (counted only) */
     void req_ratios(const uint64_t* seqs, int n, double* out) const;
     void req_cycle(int64_t moved);
+    /* lever VLP: position j's 20-point calibrated table for j < steps into out[20 j ..] */
+    void vlp_table(int steps, double* out) const;
+    /* lever VLX: this cycle's budget (drafts) from its keys (rows x steps), V drafts a row, the cap in drafts and the plain
+     * budget floor(rows x V); pools the cycle's keys and rows afterwards. */
+    int vlx_budget(const double* keys, int rows, int steps, double v, int cap, int plain);
+    /* levers VLP / VLX: a budget cycle that ran them -- drafts on other rows than the plain order, its drafts and the plain's */
+    void vl_cycle(bool vlp, bool vlx, int64_t moved, int64_t drafts, int64_t plain);
     std::string json() const;
 
 private:
@@ -162,6 +201,14 @@ private:
      * verified, taken, proposed not verified (positions pooled); and the cycles ranked by rho, drafts moved */
     int64_t rver_[kReqBins][kJointBins] = {}, rhit_[kReqBins][kJointBins] = {}, rsup_[kReqBins][kJointBins] = {};
     int64_t req_cycles_ = 0, req_moved_ = 0;
+    /* levers VLP / VLX (round 218): VLP's running counts [position][twentieth] (verified, taken; halved every kVlpHalf added),
+     * VLX's pooled key histogram + rows + realised drafts (decayed a cycle), and the cycles' counts */
+    double vp_ver_[kMaxLen][kJointBins] = {}, vp_hit_[kMaxLen][kJointBins] = {}, vp_add_ = 0.0;
+    int64_t vp_halvings_ = 0;
+    double vx_h_[kVlxBins] = {}, vx_rows_ = 0.0, vx_taken_ = 0.0, vx_trows_ = 0.0, vx_t_ = -1.0;
+    int64_t vl_cycles_[2] = {}, vl_moved_ = 0, vl_drafts_ = 0, vl_plain_ = 0;
+    int64_t vx_cycles_ = 0, vx_warm_ = 0, vx_capped_ = 0, vx_rows_sum_ = 0, vx_drafts_sum_ = 0, vx_plain_sum_ = 0;
+    int64_t vx_dhist_[17] = {};   /* this cycle's drafts - plain, clipped to [-8, 8] */
     /* shadow */
     int64_t sh_verifies_ = 0, sh_chain_acc_ = 0, sh_p1_miss_ = 0, sh_zero_ = 0;
     int64_t sh_hit_[kMaxAlt] = {};

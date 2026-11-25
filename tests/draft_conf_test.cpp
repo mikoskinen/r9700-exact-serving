@@ -686,4 +686,205 @@ TEST(vlr_tracker_ratio_and_instrument) {
     CHECK_EQ(after(t.json(), "joint").substr(0, 2), std::string("[["));
 }
 
+/* Levers VLP / VLX (DRAFTER round 218): dspark_vl = M + 100 x R reads as its parts. */
+TEST(vl_values_read_as_their_parts) {
+    CHECK(!dconf::vl_mode(0).vlp && !dconf::vl_mode(0).vlx);
+    CHECK(!dconf::vl_mode(-1).vlp);
+    CHECK(dconf::vl_mode(1).vlp && !dconf::vl_mode(1).vlx && dconf::vl_mode(1).rows_cap == 0);
+    CHECK(!dconf::vl_mode(2).vlp && dconf::vl_mode(2).vlx && dconf::vl_mode(2).rows_cap == 0);
+    CHECK(dconf::vl_mode(4803).vlp && dconf::vl_mode(4803).vlx && dconf::vl_mode(4803).rows_cap == 48);
+    CHECK(!dconf::vl_mode(3202).vlp && dconf::vl_mode(3202).rows_cap == 32);
+}
+
+/* budget_keys without a table = budget_counts' own products: budget_counts_keys over them gives budget_counts' counts on
+ * 3,000 random planes (NaN ends, scales or none); with the EMPTY tracker's table (the twentieths' midpoints) the order is
+ * the plain one too (c_j(P) = P + the tie term), and every key plane is non-increasing along its row. */
+TEST(vl_keys_equal_the_plain_merge) {
+    uint64_t h = 0x243F6A8885A308D3ull;
+    auto rnd = [&]() { h ^= h << 13; h ^= h >> 7; h ^= h << 17; return h; };
+    dconf::Tracker t0;
+    std::vector<double> mid(6 * 20);
+    t0.vlp_table(6, mid.data());
+    for (int b = 0; b < 20; ++b) CHECK(std::fabs(mid[(size_t)b] - (b + 0.5) / 20.0) < 1e-15);
+    int64_t planes = 0, diff_plain = 0, diff_mid = 0, rising = 0;
+    for (int trial = 0; trial < 3000; ++trial) {
+        const int rows = 1 + (int)(rnd() % 40), steps = 1 + (int)(rnd() % 6);
+        const int64_t pitch = steps + (int64_t)(rnd() % 3);
+        std::vector<float> L((size_t)(rows * pitch));
+        for (float& x : L) {
+            const uint64_t r = rnd() % 1000;
+            x = r < 5 ? std::numeric_limits<float>::quiet_NaN() : r < 15 ? 40.0f : (float)((int)(r % 61) - 30) / 6.0f;
+        }
+        std::vector<double> sc((size_t)rows);
+        for (double& v : sc) v = dconf::kReqLo + (dconf::kReqHi - dconf::kReqLo) * (double)(rnd() % 9) / 8.0;
+        const bool use_sc = trial % 2 == 1;
+        const int budget = (int)(rnd() % (uint64_t)(rows * steps + 3));
+        std::vector<int> k0((size_t)rows), k1((size_t)rows), k2((size_t)rows);
+        std::vector<double> pn((size_t)rows), keys((size_t)(rows * steps)), keym((size_t)(rows * steps));
+        const int g0 = dconf::budget_counts(L.data(), rows, pitch, steps, budget, k0.data(), pn.data(), use_sc ? sc.data() : nullptr);
+        dconf::budget_keys(L.data(), rows, pitch, steps, use_sc ? sc.data() : nullptr, nullptr, keys.data());
+        const int g1 = dconf::budget_counts_keys(keys.data(), rows, steps, budget, k1.data(), pn.data());
+        dconf::budget_keys(L.data(), rows, pitch, steps, use_sc ? sc.data() : nullptr, mid.data(), keym.data());
+        const int g2 = dconf::budget_counts_keys(keym.data(), rows, steps, budget, k2.data(), pn.data());
+        CHECK_EQ(g0, g1);
+        CHECK_EQ(g0, g2);
+        for (int i = 0; i < rows; ++i) {
+            diff_plain += k0[(size_t)i] != k1[(size_t)i];
+            diff_mid += k0[(size_t)i] != k2[(size_t)i];
+            for (int j = 1; j < steps; ++j) {
+                const double a = keym[(size_t)(i * steps + j - 1)], b = keym[(size_t)(i * steps + j)];
+                if (b >= 0.0 && b > a) ++rising;
+            }
+        }
+        ++planes;
+    }
+    CHECK_EQ(planes, (int64_t)3000);
+    CHECK_EQ(diff_plain, (int64_t)0);
+    /* the midpoints' table: the same order but where two products sit within a few ulps (the interpolation may merge them
+     * into a tie, broken by position then row) */
+    fprintf(stderr, "    VLP on the empty table: %lld of the planes' rows differ from the plain order\n", (long long)diff_mid);
+    CHECK(diff_mid * 1000 <= planes * 20);
+    CHECK_EQ(rising, (int64_t)0);
+    /* cal_key: the midpoints' table is the identity (+ the tie term); a table's flat stretch keeps the order by p */
+    CHECK(std::fabs(dconf::cal_key(mid.data(), 0.4) - 0.4 * (1.0 + dconf::kVlTie)) < 1e-12);
+    CHECK(std::fabs(dconf::cal_key(mid.data(), 0.01) - 0.01 * (1.0 + dconf::kVlTie)) < 1e-12);
+    CHECK(dconf::cal_key(mid.data(), 0.99) > dconf::cal_key(mid.data(), 0.98));
+    CHECK_EQ(dconf::cal_key(mid.data(), 0.0), 0.0);
+}
+
+/* Lever VLP: the table follows a position's own acceptance -- position 1 (the second draft) taken MORE often than its P_j
+ * says (the deep positions' pessimism, vlrecal.py: taken / sum P 1.11-1.19 at positions 4-5) lifts its table above the
+ * midpoints, position 0 taken LESS often lowers it; the table never falls along P_j (isotonic); a budget then moves a draft to
+ * the under-promised position; the counts halve every kVlpHalf verified positions; the json carries the table. */
+TEST(vlp_table_follows_each_positions_acceptance) {
+    dconf::Tracker t;
+    const int32_t e[3] = { 7, 8, 9 };
+    /* logits 0, 0: P_0 = 0.5 (twentieth 10), P_1 = 0.25 (twentieth 5). Seq s verifies both: position 0 taken 40 %, position 1
+     * taken whenever 0 was (100 % of those: 40 % of all) -> c_0(0.5) ~ 0.4 < 0.5, c_1(0.25) ~ 0.4 > 0.25 */
+    const float lg[2] = { 0.0f, 0.0f };
+    for (int s = 0; s < 2000; ++s) {
+        t.proposed(1 + (uint64_t)s, 1, lg, 2, nullptr, 0, 0, -1);
+        t.verified(1 + (uint64_t)s, 2, 2, s % 5 < 2 ? 2 : 0, e, 3);
+    }
+    std::vector<double> tab(2 * 20);
+    t.vlp_table(2, tab.data());
+    for (int j = 0; j < 2; ++j)
+        for (int b = 1; b < 20; ++b) CHECK(tab[(size_t)(j * 20 + b)] >= tab[(size_t)(j * 20 + b - 1)]);
+    /* at the twentieths' midpoints: position 0's twentieth 10 measured 0.40 (pooled with 8-9, isotonic), position 1's
+     * twentieth 5 measured 0.40 (pooled with 6-7) */
+    const double c0 = dconf::cal_key(tab.data(), 0.525), c1 = dconf::cal_key(tab.data() + 20, 0.275);
+    fprintf(stderr, "    VLP table: c_0(0.525) %.4f, c_1(0.275) %.4f\n", c0, c1);
+    CHECK(c0 < 0.45 && c0 > 0.35);
+    CHECK(c1 > 0.35 && c1 < 0.45);
+    /* a draft MOVES to the under-promised position: row A (2.0, -0.79) = P 0.881, 0.275; row B (-0.62, 0) = P 0.350, 0.175.
+     * Budget 2, plain: A's 0.881, then B's 0.350 over A's 0.275 -> {1, 1}; calibrated: A's c_1(0.275) ~ 0.397 over B's
+     * c_0(0.350) = 0.350 (position 0's table is the midpoints there) -> {2, 0} */
+    const float two[4] = { 2.0f, -0.79f, -0.62f, 0.0f };
+    int k[2];
+    double pn[2], keys[4];
+    CHECK_EQ(dconf::budget_counts(two, 2, 2, 2, 2, k, pn), 2);
+    CHECK(k[0] == 1 && k[1] == 1);
+    dconf::budget_keys(two, 2, 2, 2, nullptr, tab.data(), keys);
+    CHECK(keys[1] <= keys[0] && keys[3] <= keys[2]);
+    fprintf(stderr, "    VLP keys: A %.4f %.4f, B %.4f %.4f\n", keys[0], keys[1], keys[2], keys[3]);
+    CHECK_EQ(dconf::budget_counts_keys(keys, 2, 2, 2, k, pn), 2);
+    CHECK(k[0] == 2 && k[1] == 0);
+    const std::string j = t.json();
+    CHECK(j.find("\"vl\": {\"prior\": 32, \"half\": 6.554e+04, \"halvings\": 0, \"ver\": [2000, 2000]") != std::string::npos);
+    /* the halving: 65,536 added positions -> every count x 0.5 (the table's rates unchanged, its weight halved) */
+    for (int s = 0; s < 32000; ++s) {
+        t.proposed(5000 + (uint64_t)s, 3, lg, 2, nullptr, 0, 0, -1);
+        t.verified(5000 + (uint64_t)s, 4, 2, s % 5 < 2 ? 2 : 0, e, 3);
+    }
+    /* 4,000 + 2 x 30,768 = 65,536 added -> 32,768 halved to 16,384, then 1,232 more verifies -> 17,616 */
+    CHECK(t.json().find("\"halvings\": 1, \"ver\": [1.762e+04, 1.762e+04]") != std::string::npos);
+}
+
+/* Lever VLX: the pooled threshold -- the first kVlxWarm rows run the plain budget; then a cycle takes the candidates over ONE
+ * threshold pooled over the recent cycles, V drafts a row on the mean (the realised mean fed back), more where its keys are
+ * high, fewer where they are low; the cap holds; the json counts it. */
+TEST(vlx_pools_one_threshold_over_the_cycles) {
+    dconf::Tracker t;
+    uint64_t h = 0x13198A2E03707344ull;
+    auto rnd = [&]() { h ^= h << 13; h ^= h >> 7; h ^= h << 17; return h; };
+    const int rows = 8, steps = 5;
+    const double v = 3.0;
+    const int plain = (int)(rows * v);
+    std::vector<double> keys((size_t)(rows * steps));
+    int64_t warm = 0, drafts = 0, cycles = 0, over = 0, under = 0, capped_seen = 0, rows_sum = 0;
+    for (int c = 0; c < 4000; ++c) {
+        /* a cycle's level: some cycles confident (P_0 ~ 0.95), some not (~0.5); each row's keys fall along it */
+        const double lvl = c % 3 == 0 ? 0.95 : c % 3 == 1 ? 0.75 : 0.5;
+        for (int i = 0; i < rows; ++i) {
+            double p = lvl * (0.9 + 0.1 * (double)(rnd() % 100) / 100.0);
+            for (int j = 0; j < steps; ++j) {
+                keys[(size_t)(i * steps + j)] = p;
+                p *= lvl * (0.85 + 0.15 * (double)(rnd() % 100) / 100.0);
+            }
+        }
+        const int cap = c >= 3000 ? 28 : rows * steps;   /* the last 1,000 cycles: R = 36 rows -> 28 drafts */
+        const int b = t.vlx_budget(keys.data(), rows, steps, v, cap, plain);
+        CHECK(b <= cap);
+        if (c < 32) {   /* 8 rows a cycle: the first 32 cycles pool 256 rows (decayed: a few more) */
+            if (b == plain) ++warm;
+            continue;
+        }
+        if (c >= 500 && c < 3000) {
+            drafts += b;
+            rows_sum += rows;
+            ++cycles;
+            if (c % 3 == 0 && b > plain) ++over;
+            if (c % 3 == 2 && b < plain) ++under;
+        }
+        if (c >= 3000 && b == cap) ++capped_seen;
+    }
+    const double mean = (double)drafts / (double)rows_sum;
+    fprintf(stderr, "    VLX: warm-up cycles at the plain budget %lld of 32, mean %.3f drafts a row (V 3.0) over %lld cycles, "
+            "confident cycles over the plain %lld, weak under %lld, cap-bound %lld of 1000\n", (long long)warm, mean,
+            (long long)cycles, (long long)over, (long long)under, (long long)capped_seen);
+    CHECK_EQ(warm, (int64_t)32);
+    CHECK(std::fabs(mean - v) < 0.05 * v);
+    CHECK(over > 700);
+    CHECK(under > 700);
+    CHECK(capped_seen > 0);
+    const std::string j = t.json();
+    CHECK(j.find("\"vlx\": {\"decay\": 0.99, \"bins\": 1024, \"cycles\": 4000") != std::string::npos);
+    t.vl_cycle(true, true, 5, 30, 24);
+    t.vl_cycle(true, false, 1, 24, 24);
+    const std::string j2 = t.json();
+    CHECK(j2.find("\"vlp_cycles\": 2, \"vlx_cycles\": 1, \"moved\": 6, \"drafts\": 54, \"plain\": 48") != std::string::npos);
+    CHECK(j2.find("\"dhist\": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]") != std::string::npos);
+    /* host time of a VLP + VLX budget cycle at served shapes (engine_draft conf_gate: plain counts, the table, the keys, the
+     * pooled budget, the merge, vl_cycle) against the plain cycle alone */
+    {
+        uint64_t hh = 0x2545F4914F6CDD1Dull;
+        static const int shapes[3][2] = { { 16, 2 }, { 32, 2 }, { 8, 4 } };
+        for (const auto& sh : shapes) {
+            const int r = sh[0], st = sh[1];
+            std::vector<float> L((size_t)(r * st));
+            for (float& x : L) { hh ^= hh << 13; hh ^= hh >> 7; hh ^= hh << 17; x = (float)((int)(hh % 601) - 300) / 100.0f; }
+            std::vector<int> k((size_t)r), k0((size_t)r);
+            std::vector<double> pn((size_t)r), kk((size_t)(r * st)), cal((size_t)(st * 20));
+            const int reps = 20000;
+            int64_t sink = 0;
+            auto t0 = std::chrono::steady_clock::now();
+            for (int q = 0; q < reps; ++q) sink += dconf::budget_counts(L.data(), r, st, st, r * 2, k.data(), pn.data());
+            auto t1 = std::chrono::steady_clock::now();
+            for (int q = 0; q < reps; ++q) {
+                dconf::budget_counts(L.data(), r, st, st, r * 2, k0.data(), pn.data());
+                t.vlp_table(st, cal.data());
+                dconf::budget_keys(L.data(), r, st, st, nullptr, cal.data(), kk.data());
+                const int b = t.vlx_budget(kk.data(), r, st, 2.0, r * st, r * 2);
+                sink += dconf::budget_counts_keys(kk.data(), r, st, b, k.data(), pn.data());
+                t.vl_cycle(true, true, 0, b, r * 2);
+            }
+            auto t2 = std::chrono::steady_clock::now();
+            const double a = std::chrono::duration<double, std::nano>(t1 - t0).count() / reps;
+            const double b = std::chrono::duration<double, std::nano>(t2 - t1).count() / reps;
+            fprintf(stderr, "    VLP + VLX cycle %d rows x %d steps: plain %.0f ns, VLP + VLX %.0f ns (+%.0f ns) (%lld)\n", r, st,
+                    a, b, b - a, (long long)sink);
+        }
+    }
+}
+
 RAD_TEST_MAIN()
