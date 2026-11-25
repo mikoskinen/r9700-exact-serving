@@ -508,7 +508,8 @@ void bfr(const char* what, int64_t ratio, const std::vector<Seq>& sq, int64_t R,
  * sequence (the staged span) and of two (each row's own keys a tile at a time), padded rows, spans past every row's reach.
  * Mutation 3 with bit 4 (the LDS form's chain reversed, 128-entry spans) must differ -- on data without specials: there nearly
  * every row has an infinite weight, so its scores are +-inf / NaN whatever the chain's order. */
-void ldsm(const char* what, int64_t ratio, const std::vector<Seq>& sq, int64_t R, bool bf16keys, bool sp, int extra, bool mutation) {
+void ldsm(const char* what, int64_t ratio, const std::vector<Seq>& sq, int64_t R, bool bf16keys, bool sp, int extra, bool mutation,
+          int ni = 0) {
     Ix c;
     c.build(R, ratio, sq, bf16keys);
     if (sp) c.specials();
@@ -536,7 +537,7 @@ void ldsm(const char* what, int64_t ratio, const std::vector<Seq>& sq, int64_t R
         return r4d_rad_ds41_index_topk(&a, nullptr);
     };
     std::vector<float> s0 = poisoned((size_t)(c.R * c.C)), s1 = s0;
-    r4d_ix_ni_set(0);
+    r4d_ix_ni_set(ni);   /* ix_ni 1: nothing written past a row's reach in either form, so the poison must match too */
     r4d_ix_lds_set(base);
     const int rc0 = c.score(s0, nullptr, 0, 0);
     r4d_ix_lds_set(base | 16 | extra);
@@ -567,6 +568,7 @@ void ldsm(const char* what, int64_t ratio, const std::vector<Seq>& sq, int64_t R
         check(mo > 0, fmt("IX-LDSM mutation 3 (its chain reversed) caught, %s", what), "no difference", false);
     }
     r4d_ix_lds_set(0);
+    r4d_ix_ni_set(0);
 }
 
 }  // namespace
@@ -618,6 +620,10 @@ int main(int argc, char** argv) {
     ldsm("bf16 keys, ctx 3000, ratio 2, 64 rows, specials, 128-entry spans", 2, one(3000, 2, 64), 64, true, true, 0, false);
     ldsm("bf16 keys, two sequences in a 64-row run, 14 padded rows, 64-entry spans", 1, { { 25, 2500, 2600 }, { 25, 1100, 1200 } }, 64,
          true, false, 32, true);
+    ldsm("MXFP4 keys, ctx 3000, ratio 2, 64 rows, under ix_ni 1 (no -inf past a row's reach)", 2, one(3000, 2, 64), 64, false, false, 0,
+         false, 1);
+    ldsm("bf16 keys, two sequences in a 64-row run, 14 padded rows, under ix_ni 1, 64-entry spans", 1,
+         { { 25, 2500, 2600 }, { 25, 1100, 1200 } }, 64, true, false, 32, false, 1);
     if (!quick) {
         ldsm("MXFP4 keys, ctx 6000, ratio 2, 96 rows, specials, 64-entry spans", 2, one(6000, 2, 96), 96, false, true, 32, false);
         ldsm("MXFP4 keys, ctx 5000, ratio 1, 80 rows, 128-entry spans", 1, one(5000, 1, 80), 80, false, false, 0, false);
