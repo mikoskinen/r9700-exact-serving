@@ -3104,7 +3104,11 @@ __global__ __launch_bounds__(128) void ds41_attn_tsk_kernel(DsAttnArgs a, float 
         for (int t = 0; t < lt; ++t) {
             uint4 kt[8];
             if (nvt(t)) {
+#ifdef R4D_TSK_FU
+                ds_nv4_unpack64_fast(kr, kn);   /* round 205 bench probe: lever DKV-F's decoder (the same bf16 words) in TSK's packed form */
+#else
                 ds_nv4_unpack64(kr, kn);
+#endif
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const uint32_t w[4] = { kn[i].x, kn[i].y, kn[i].z, kn[i].w };

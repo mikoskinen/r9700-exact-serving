@@ -29,7 +29,7 @@ const void** r4d_dispatch_log = nullptr;
 int r4d_dispatch_cap = 0;
 int r4d_dispatch_n = 0;
 unsigned int* r4d_8a8_split_ctr(RadStream, const void*) { return nullptr; }
-int r4d_f32dec_rgs_form(int) { return 0; }
+__attribute__((weak)) int r4d_f32dec_rgs_form(int) { return 0; }   /* weak (round 205): the f32pf unit defines it in a units build */
 
 extern "C" int r4d_rad_ds41_attn_sparse_sink(const RadArgs* a, RadStream s);
 extern "C" int r4d_rad_ds41_attn_sparse_sink_rope_roundtrip(const RadArgs* a, RadStream s);
