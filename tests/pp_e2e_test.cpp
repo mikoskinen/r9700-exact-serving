@@ -19281,3 +19281,117 @@ TEST(kvf_a_threaded_kv_check_crc_keeps_every_value_and_the_tokens) {
         CHECK(bad > 0);
     }
 }
+
+/* tp8 build lane (lever LBP, fn4 pp_lbp 1 / RADIANCE_PP_LBP=1; item 2): an idle BG lane about to plan first takes the next LBG piece of a
+ * running prompt from its home decode lane (Scheduler::lbp_pull: lane_long_bg's walk from n_computed + the rows in flight), not at the
+ * home's next plan. P79's burst bed (5 long prompts of 520-680 tokens beside two decoders, 64-token steps, --prefill-interleave 8, BEST's
+ * lane shape: 4 lanes, BG 2, follower segments, READY_FIRST, W(1,3), the KV copy checked every trunk step) under LBG 2, and P59b's bed
+ * (a 700-token prompt + a prefix hit's cold rest beside two decoders): arms LBG alone (control), LBG + LBP at start, LBG + LBP POSTed
+ * before the load. Claims: one plain process's tokens for every request in every arm; KV copies byte-equal; no lane order break; the LBP
+ * line (on both LBP arms of the burst) counts pulls that lent pieces; the control prints no LBP line (unset = today's output). Negative
+ * control: RADIANCE_PP_LBP_TEST_MUT=1 (the pull forgets the rows in flight: its piece overlaps one) must be caught -- the lanes' order
+ * check stops the engine, or tokens / the KV copy differ. */
+TEST(lbp_an_idle_bg_lane_pulls_the_next_lbg_piece_and_serves_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "64", "--max-model-len", "2048",
+                                           "--prefill-interleave", "8" };
+    const std::vector<int32_t> d1 = prompt_ids(7901, 40), d2 = prompt_ids(7902, 52);
+    std::vector<std::vector<int32_t>> burst;
+    for (int k = 0; k < 5; ++k) burst.push_back(prompt_ids(7910 + k, 520 + 40 * k));
+    auto load = [&](int port) {
+        std::vector<std::vector<int32_t>> out(2 + burst.size());
+        auto f1 = std::async(std::launch::async, [&] { return complete(port, d1, 300); });
+        auto f2 = std::async(std::launch::async, [&] { return complete(port, d2, 300); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        std::vector<std::future<std::vector<int32_t>>> fb;
+        for (const auto& p : burst) fb.push_back(std::async(std::launch::async, [&, p] { return complete(port, p, 12); }));
+        for (size_t k = 0; k < fb.size(); ++k) out[2 + k] = fb[k].get();
+        out[0] = f1.get();
+        out[1] = f2.get();
+        return out;
+    };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", ext));
+        ref = load(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    REQUIRE_EQ(ref.size(), 2 + burst.size());
+    /* the LBP run line: "... %lld pulls lent %lld pieces (%lld rows) ..." (the last one in the log) */
+    auto lbp_counts = [](const std::string& llog, long long* pulls, long long* pieces, long long* rows) {
+        *pulls = *pieces = *rows = -1;
+        const size_t at = llog.rfind("lever LBP (fn4 pp_lbp ");
+        if (at == std::string::npos) return false;
+        const size_t q = llog.find("tp8 build lane)", at);
+        const size_t c = q == std::string::npos ? q : llog.find(": ", q);
+        if (c == std::string::npos) return false;
+        return std::sscanf(llog.c_str() + c, ": %lld pulls lent %lld pieces (%lld rows)", pulls, pieces, rows) == 3;
+    };
+    /* RADIANCE_PP_LBP_TEST_HOLD_MS=60: a decode lane plans >= 60 ms after its commit (the cards' order: the home's step in flight while a
+     * BG piece commits; this backend's decode steps end at once, so the home would always plan -- and lend -- first) */
+    const std::vector<std::string> base = { "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                                            "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1",
+                                            "RADIANCE_PP_LONG_BG=2", "RADIANCE_PP_LBP_TEST_HOLD_MS=60" };
+    struct Arm { const char* name; bool env, post; int mut; };
+    long long pulled_all = 0;
+    int mut_tries = 0;
+    /* the mutant's pulls are timing's (a pull while a piece is in flight is what it breaks): it runs again, at most 4 starts, until it pulled */
+    std::vector<Arm> arms = { Arm{ "LBG 2 (control)", false, false, 0 }, Arm{ "LBG 2 + LBP at start", true, false, 0 },
+                              Arm{ "LBG 2 + LBP POSTed", false, true, 0 }, Arm{ "LBP mutant (rows in flight forgotten)", true, false, 1 } };
+    for (size_t ai = 0; ai < arms.size(); ++ai) {
+        const Arm arm = arms[ai];
+        std::vector<std::string> env = base;
+        if (arm.env) env.push_back("RADIANCE_PP_LBP=1");
+        if (arm.mut) env.push_back("RADIANCE_PP_LBP_TEST_MUT=1");
+        Serving sv;
+        REQUIRE(sv.start("1,3", cat(ext, { "--pp-lanes", "4" }), env));
+        if (arm.post) {
+            Call cl;
+            std::string out;
+            const int st = cl.send(sv.port, "/admin/fn4", json{ { "pp_lbp", 1 } }.dump()) ? cl.read(&out) : -1;
+            CHECK_EQ(st, 200);
+            if (st != 200) fprintf(stderr, "    POST pp_lbp: %d %s\n", st, out.c_str());
+        }
+        const std::vector<std::vector<int32_t>> got = load(sv.port);
+        kill(sv.lead.child.pid, SIGTERM);
+        const int lrc = sv.lead.finish(60), frc = sv.fol.finish(30);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        int differ = 0, empty = 0;
+        for (size_t i = 0; i < ref.size() && i < got.size(); ++i) {
+            if (got[i].empty()) ++empty;
+            if (ref[i] != got[i]) ++differ;
+        }
+        if (got.size() != ref.size()) differ = 1 << 20;
+        const bool kv_equal = flog.find("NOT the owner's bytes") == std::string::npos;
+        const bool broken = llog.find("the pieces would run out of order") != std::string::npos;
+        long long pulls = -1, pieces = -1, rows = -1;
+        const bool line = lbp_counts(llog, &pulls, &pieces, &rows);
+        fprintf(stderr, "    LBP %s: %d of %zu requests differ (%d empty); KV copy %s; order break %s; LBP line %s (%lld pulls, %lld pieces, "
+                        "%lld rows); exit %d / %d\n", arm.name, differ, ref.size(), empty, kv_equal ? "byte-equal" : "DIFFERS",
+                broken ? "YES" : "no", line ? "yes" : "no", pulls, pieces, rows, lrc, frc);
+        if (arm.mut) {
+            ++mut_tries;
+            if (pieces <= 0 && !broken && differ == 0 && kv_equal && mut_tries < 4) {   /* it never pulled: run it again */
+                arms.push_back(arm);
+                continue;
+            }
+            CHECK(pieces > 0 || broken || differ > 0);
+            CHECK(broken || differ > 0 || !kv_equal);   /* the negative control is caught */
+            continue;
+        }
+        CHECK_EQ(lrc, 0);
+        CHECK_EQ(frc, 0);
+        CHECK_EQ(differ, 0);
+        CHECK(kv_equal);
+        CHECK(!broken);
+        if (!arm.env && !arm.post) {
+            CHECK(!line);   /* unset: no new line */
+        } else {
+            CHECK(line);
+            pulled_all += std::max(0LL, pieces);
+        }
+    }
+    CHECK(pulled_all >= 1);   /* the pulls lent pieces in the LBP arms (timing decides how many in each) */
+}

@@ -1473,6 +1473,100 @@ int Scheduler::lane_long_bg(StepEntry& e, int n_bg, bool lbn, bool lbt) {
     return 1;
 }
 
+/* tp8 build lane (lever LBP, fn4 pp_lbp 1; item 2 = FINDINGS PREFILL NOTE 09:05: the follower's X1 wait in BG stretches is 88 % the pieces'
+ * own receive spin). LBG lends a prompt's next pieces only at its home decode lane's plan (lane_split_own -> lane_long_bg), so a BG lane
+ * that committed a piece waits for the home's next plan -- up to a decode cycle beside BG (~200 ms) -- before the next piece's head goes to
+ * the leader's stream: the follower runs out of BG bodies and spins at the next piece's segment 0. Here the engine, about to plan an idle
+ * BG lane with an empty inbox, has each decode lane lend its running LBG prompt's next pieces at once: the same walk (lane_long_bg with
+ * lbt: nothing lent = nothing counted), from n_computed + the rows already lent (in flight), so the pieces are the one-process grid's
+ * and follow every piece of the prompt in position order (each earlier piece was taken by its BG lane: lent_pending 0, its head on the
+ * stream before this one's; the tails go oldest first). Not for a prompt whose own chunk rides this lane's step in flight (its rows are
+ * not in n_computed + lent until that commit), nor one LBG has not begun (admissions stay the home's), nor a held / restoring / cone-
+ * replay / sat-out one. The home's undo records (lane_lent_now_) are its own plan's and stay. Order of issue only (rule A). The lock is
+ * taken here (the engine thread, outside any plan). RADIANCE_PP_LBP_TEST_MUT=1 (host tests' negative control): from n_computed only,
+ * the rows in flight forgotten (the pieces then overlap: caught by the lanes' order check / the tokens). */
+int Scheduler::lbp_pull(int64_t* rows_out) {
+    if (rows_out) *rows_out = 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!lanes_ || n_lanes_ <= 1 || !lanes_->split_on() || lanes_->planners_locked().empty()) return 0;
+    if (lanes_->is_bg(lane_) || lanes_->relay_bg(lane_) || lanes_->parked(lane_)) return 0;
+    const int v = fn4::pp_long_bg();
+    const int n_bg = fn4::long_bg_lanes(v);
+    const bool lbn = fn4::long_bg_lbn(v);
+    const int b0 = lanes_->bg_lane();
+    if (n_bg <= 0 || b0 < 0) return 0;
+    bool idle = false;
+    for (int l : lanes_->planners_locked())
+        if (lanes_->is_bg(l) && l - b0 < n_bg && lanes_->bg_idle_locked(l)) idle = true;
+    if (!idle) return 0;
+    static const bool mut = [] {
+        const char* e = std::getenv("RADIANCE_PP_LBP_TEST_MUT");
+        return e && e[0] == '1' && !e[1];
+    }();
+    std::vector<LaneLent> keep;   /* the home's own plan's undo records stay as they were */
+    keep.swap(lane_lent_now_);
+    int got_pieces = 0;
+    int64_t got_rows = 0;
+    for (size_t k = 0; k < running_.size() && got_pieces == 0; ++k) {
+        const int32_t slot = running_[k];
+        if (slot < 0 || (size_t)slot >= reqs_.size() || !reqs_[(size_t)slot]) continue;
+        SchedReq& s = *reqs_[(size_t)slot];
+        if (!s.req || !s.running) continue;
+        Request& r = *s.req;
+        const int64_t target = s.seq_len();
+        const int64_t p = r.n_computed + (mut ? 0 : (int64_t)s.lent);
+        if (!(r.n_computed < (int64_t)r.prompt.size() || r.n_computed + 1 < target)) continue;   /* decoding (not asked) */
+        if (p >= target || !(p < (int64_t)r.prompt.size() || p + 1 < target)) { ++lbp_why_[1]; continue; }   /* every row lent */
+        if (s.lst.long_bg <= 0) { ++lbp_why_[0]; continue; }
+        if (r.embed || r.media || r.token_scores || r.n_draft != 0) { ++lbp_why_[3]; continue; }
+        if (s.lent_hold || s.lent_pending > 0 || s.lent_tok) { ++lbp_why_[2]; continue; }
+        if (s.ckpt_src >= 0 || s.bypass_run || r.cr_end > p || srf_sits_out(slot) || srb_sits_out(slot)) { ++lbp_why_[3]; continue; }
+        bool in = false;   /* its own chunk in this lane's step in flight (or the last plan's): its rows are not lent */
+        for (const StepEntry& pe : plan_.e) in = in || (pe.home < 0 && pe.slot == slot);
+        if (in) { ++lbp_why_[4]; continue; }
+        int64_t ck = -1;
+        const int64_t had = r.n_computed;
+        r.n_computed = p;   /* lane_long_bg reads the request at the planned position, as inside a plan (lane_plan_begin's bump) */
+        const int64_t want = lane_alone_chunk(s, r, target, p, &ck, /*no_span=*/true);
+        r.n_computed = had;
+        if (want <= 0) { ++lbp_why_[5]; continue; }
+        StepEntry e;
+        e.req = &r;
+        e.seq = r.id;
+        e.slot = slot;
+        e.card = s.card;
+        e.n_tokens = (int32_t)want;
+        e.ctx_len = (int32_t)p;
+        e.n_spec = 0;
+        e.n_accepted = 1;
+        e.conv_cursor = s.conv_cursor;
+        e.draft = s.draft;
+        e.n_draft = s.n_draft;
+        e.is_prefill = true;
+        e.cr_replay = false;
+        e.produces_token = p + want >= target;
+        e.ckpt_restore = -1;
+        const int64_t lent0 = s.lent;
+        /* lane_long_bg's keep floor ('the committed end, below which no piece in flight reads'): lane_bump_ is empty outside a plan */
+        if (lane_long_bg(e, n_bg, lbn, /*lbt=*/true) == 1) {
+            got_rows = (int64_t)s.lent - lent0;
+            got_pieces = std::max<int>(1, (int)(lane_lent_now_.empty() ? 1 : lane_lent_now_.back().to.size()));
+        } else {
+            ++lbp_why_[6];
+        }
+    }
+    lane_lent_now_.swap(keep);
+    if (got_pieces > 0) {
+        ++lbp_n_;
+        lbp_pieces_ += got_pieces;
+        lbp_rows_ += got_rows;
+    } else {
+        ++lbp_none_;
+    }
+    if (rows_out) *rows_out = got_rows;
+    return got_pieces;
+}
+
 /* tp8 dev M8: entry e (a newcomer's whole rest beside this lane's decoders) lent whole to a BG lane -- the first one in this
  * plan's planning order (idle ones first) with room; else e stays (today's MIXED step). True when lent: the caller takes e out of the
  * plan (lane_bg_drop). The piece is e itself -- the rows, the snapshot (lever TI's inner tail: committed by lane_piece_done) --

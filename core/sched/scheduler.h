@@ -987,6 +987,23 @@ public:
         return c;
     }
     int admit_gate() const { return agr_; }
+    /* tp8 build lane (lever LBP, fn4 pp_lbp 1; item 2): the engine loop, about to plan an idle BG lane with an empty inbox, asks this
+     * decode lane to lend NOW the next interval-grid pieces of a running prompt LBG is already lending in pieces (lst.long_bg > 0) -- the
+     * lend lane_split_own's LBG walk makes at this lane's next plan (lane_long_bg from n_computed + its rows in flight, to the idle BG
+     * lanes the planners name), made at the BG lane's commit instead of up to a decode cycle later. Not for a prompt whose chunk rides
+     * this lane's own step in flight, nor while a piece of it waits in an inbox, nor a held / restore / cone-replay / sat-out one. Takes
+     * the lock. Returns the pieces lent (0 none); *rows their rows. */
+    int lbp_pull(int64_t* rows);
+    /* tp8 build lane (lever LBP): the pulls that lent (calls / pieces / rows) and the calls that found nothing to lend */
+    int64_t lbp_n() const { return lbp_n_; }
+    int64_t lbp_pieces() const { return lbp_pieces_; }
+    int64_t lbp_rows() const { return lbp_rows_; }
+    int64_t lbp_none() const { return lbp_none_; }
+    /* why a running request was passed over by a pull (per request asked): 0 not an LBG prompt (no piece yet), 1 all rows lent or
+     * computed, 2 held / a piece waiting in an inbox / its first-token piece out, 3 a restore / bypass / replay / SRF-SRB sit-out /
+     * media, 4 its own chunk in this lane's step, 5 no piece (geometry), 6 lane_long_bg lent nothing (KV / room) */
+    static constexpr int kLbpWhyN = 7;
+    int64_t lbp_why(int k) const { return k >= 0 && k < kLbpWhyN ? lbp_why_[k] : 0; }
     /* tp8 loop D93 (lever FWS): the prefix cache's LRU walks' line (IPrefixCache::walk_summary), read under the step lock -- the
      * lanes' note runs on the engine thread while the lanes plan. Empty: nothing to say. */
     std::string pc_walk_note() const {
@@ -1595,6 +1612,8 @@ private:
      * dropped: never run home); their slots in lbt_slots_. The lock is held. */
     void    lane_lbt_plan(bool hold_prefill);
     std::vector<int32_t> lbt_slots_;
+    int64_t lbp_n_ = 0, lbp_pieces_ = 0, lbp_rows_ = 0, lbp_none_ = 0;   /* tp8 build lane (lever LBP): lbp_pull's counts */
+    int64_t lbp_why_[7] = {};
     /* tp8 loop P86 (lever LBA, fn4 pp_long_bg + 128 x k): on a decode lane's plan (not under its --prefill-interleave hold, decode rows
      * planned, a request waiting), LBG's walk over the running prompts' continuing chunks BEFORE the admission walk -- lane_long_bg as
      * lane_split_own runs it after the walk; a chunk lent (1) or held (2) leaves the plan here (lane_bg_drop) -- and the rows that left,

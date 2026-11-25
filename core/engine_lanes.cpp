@@ -2256,6 +2256,35 @@ int Engine::step_loop_lanes() {
     int next = 0;   /* the lane planned first on the next round */
     int64_t lane_steps = 0, rounds_two = 0;
     int64_t kv_check_at = 0;   /* tp8 S6: trunk steps shipped at the last KV-copy check */
+    /* tp8 build lane (lever LBP, fn4 pp_lbp): the engine's pulls that lent (per round the switch's value; the line once it was set) */
+    int64_t lbp_pulls = 0, lbp_rows_n = 0;
+    bool lbp_seen = false;
+    uint64_t lbp_line_ns = 0;
+    std::vector<int> planners_now;
+    /* host tests (RADIANCE_PP_LBP_TEST_HOLD_MS=N): a decode lane plans no sooner than N ms after its last commit -- the cards' order
+     * (a decode lane's step in flight ~30-230 ms while a BG piece commits) on a backend whose decode steps end at once */
+    uint64_t lbp_test_hold_ns = 0;
+    if (const char* v = std::getenv("RADIANCE_PP_LBP_TEST_HOLD_MS"); v && *v) lbp_test_hold_ns = (uint64_t)std::max(0, std::atoi(v)) * 1000000ull;
+    std::vector<uint64_t> lbp_commit_ns((size_t)n_lanes_, 0);
+    auto lbp_line = [&](const char* when) {
+        int64_t n = 0, pieces = 0, rows = 0, none = 0, why[Scheduler::kLbpWhyN] = {};
+        for (int d = 0; d < lanes_.decode_n() && d < n_lanes_; ++d) {
+            if (lanes_.is_bg(d)) continue;
+            const Scheduler& sd = sched_of(d);
+            n += sd.lbp_n();
+            pieces += sd.lbp_pieces();
+            rows += sd.lbp_rows();
+            none += sd.lbp_none();
+            for (int k = 0; k < Scheduler::kLbpWhyN; ++k) why[k] += sd.lbp_why(k);
+        }
+        RAD_INFO("two-node pipeline: lever LBP (fn4 pp_lbp %d now, tp8 build lane)%s: %lld pulls lent %lld pieces (%lld rows) of running LBG "
+                 "prompts to idle BG lanes at their plan instead of the home's next plan; %lld decode-lane asks found nothing to lend; the "
+                 "engine's pulls %lld (%lld rows); prompts passed over: no LBG piece yet %lld, every row lent %lld, held / a piece in an inbox / its first-token "
+                 "piece out %lld, a restore / replay / bypass / sit-out / media %lld, its own chunk in the home's step %lld, no piece %lld, "
+                 "the walk lent nothing (KV / room) %lld", fn4::pp_lbp(), when, (long long)n, (long long)pieces, (long long)rows,
+                 (long long)none, (long long)lbp_pulls, (long long)lbp_rows_n, (long long)why[0], (long long)why[1], (long long)why[2], (long long)why[3],
+                 (long long)why[4], (long long)why[5], (long long)why[6]);
+    };
     /* tp8 loop P37: the due check's deferral / drain with prompt rows in flight (the step it began at, -1 = none) + counts */
     int64_t kv_defer_from = -1, kv_drain_from = -1, kv_deferred = 0, kv_drained = 0;
     bool kv_draining = false;
@@ -2483,6 +2512,8 @@ int Engine::step_loop_lanes() {
         pp_relay_mask_ = 0;
         if (relay)
             for (int l = 1; l < lanes_.decode_n() && l < 32; ++l) pp_relay_mask_ |= 1u << l;
+        const bool lbp_on = fn4::pp_lbp() == 1 && lanes_.bg_lane() >= 0;   /* tp8 build lane LBP */
+        if (lbp_on) lbp_seen = true;
         std::vector<int> todo;
         if (!kv_hold) {
             for (int k = 0; k < n_lanes_; ++k) todo.push_back((next + k) % n_lanes_);
@@ -2719,6 +2750,8 @@ int Engine::step_loop_lanes() {
             const int l = todo[at];
             if (busy[(size_t)l]) continue;
             if ((parked(l) && !relay_ready(l)) || (l == 0 && hold0)) continue;
+            if (lbp_test_hold_ns && !lanes_.is_bg(l) && lbp_commit_ns[(size_t)l] && rad_mono_ns() - lbp_commit_ns[(size_t)l] < lbp_test_hold_ns)
+                continue;   /* tp8 build lane LBP's host bed only */
             if (decode_first && !held_once[(size_t)l] && lanes_.prefill_pending(l) && lanes_.inbox_n(l) == 0) {
                 bool decode_in_flight = false;
                 for (const auto& f : fifo) decode_in_flight = decode_in_flight || !lanes_.prefill_pending(f.first);
@@ -2743,7 +2776,24 @@ int Engine::step_loop_lanes() {
                 for (int m : relay_idle) { order.push_back(m); idle_after.push_back(m); }
                 for (const auto& f : fifo)
                     if (!parked(f.first) || (relay && lane_relay[(size_t)f.first])) order.push_back(f.first);
+                if (lbp_on) planners_now = order;   /* tp8 build lane LBP: restored after a pull */
                 lanes_.set_planners(std::move(order));
+            }
+            /* tp8 build lane (lever LBP, fn4 pp_lbp 1): an idle BG lane with an empty inbox about to plan -- each decode lane lends its
+             * running LBG prompt's next piece to it NOW (Scheduler::lbp_pull: the walk its next plan would make), so the piece's head goes
+             * out in this round, not after the home's next commit; one piece a pull, the decode lanes asked in order 0, 1, ... */
+            if (lbp_on && lanes_.is_bg(l) && lanes_.inbox_n(l) == 0 && !mg.on) {
+                lanes_.set_planners({ l });
+                for (int d = 0; d < lanes_.decode_n() && d < n_lanes_; ++d) {
+                    if (lanes_.is_bg(d)) continue;
+                    int64_t rr = 0;
+                    if (sched_of(d).lbp_pull(&rr) > 0) {
+                        ++lbp_pulls;
+                        lbp_rows_n += rr;
+                        break;
+                    }
+                }
+                lanes_.set_planners(planners_now);
             }
             /* tp8 loop D120: a held head at its bound, or whose lanes planned, goes before this plan (a plan may walk / evict for a second) */
             if (!dha_pend.empty()) {
@@ -3080,6 +3130,7 @@ int Engine::step_loop_lanes() {
         }
         tail_seg0_ = 0;
         busy[(size_t)lane] = nb ? 1 : 0;
+        if (lbp_test_hold_ns && (size_t)lane < lbp_commit_ns.size()) lbp_commit_ns[(size_t)lane] = rad_mono_ns();   /* LBP's host bed */
         if (dha_c0) dha_s2_ms_max = std::max(dha_s2_ms_max, (double)(rad_mono_ns() - dha_c0) / 1e6);   /* tp8 loop D120 */
         if (bgr_on) {   /* tp8 loop D32: the decode tokens this commit emitted, by the state at the commit (MERGE's relay lane = BG) */
             const uint64_t now = rad_mono_ns();
@@ -3196,6 +3247,14 @@ int Engine::step_loop_lanes() {
             }
         }
         /* tp8 dev M9: the counts (run so far) once a minute, as D10's */
+        if (lbp_seen) {   /* tp8 build lane LBP: its counts at the D32 line's period, once the switch was set */
+            const uint64_t now = rad_mono_ns();
+            if (!lbp_line_ns) lbp_line_ns = now;
+            if (now - lbp_line_ns >= bgr_every) {
+                lbp_line(" so far");
+                lbp_line_ns = now;
+            }
+        }
         if (lseg) {
             const uint64_t now = rad_mono_ns();
             if (now - lseg_line_ns >= bgr_every) {   /* tp8 loop D32: RADIANCE_PP_BGRATE_LINE_S's period (default 60 s, as before) */
@@ -3249,6 +3308,7 @@ int Engine::step_loop_lanes() {
                  "waits for a first X2 (RADIANCE_PP_READY_FIRST=1)", (long long)rf_taken, (long long)rf_waits);
     if (lseg) lseg_line("");
     else dha_line("");   /* tp8 loop D117: DHA by fn4 pp_dha alone (prints only if it ever ran) */
+    if (lbp_seen) lbp_line(" over the run");   /* tp8 build lane LBP */
     if (bgr_on) bgr_line(" over the run");   /* tp8 loop D32 */
     if (bgr_on && pp_tband_copy_) RAD_INFO("%s", tband_text(" over the run").c_str());   /* tp8 loop D50 */
     if (pp_t5_band_ + pp_t5_keep_ + pp_t5_fb_ > 0) RAD_INFO("%s", t5_text(" over the run").c_str());   /* tp8 loop D51 */
