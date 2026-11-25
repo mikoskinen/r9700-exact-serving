@@ -3712,7 +3712,8 @@ __device__ __forceinline__ void ds_iwm_row(const DsScoreArgs& a, float* srow, lo
     }
 }
 
-template <int HT, bool KMX, int EB, bool REVK>
+template <int HT, bool KMX, int EB, bool REVK, bool ONE>   /* ONE: the pass holds one sequence (S == 1): every workgroup stages,
+                                                             no per-row key path compiled (fewer VGPRs) */
 __global__ __launch_bounds__(256) void ds41_index_score_ldsm_kernel(DsScoreArgs a) { R4D_IKA_ENTRY();
     constexpr int DM = 128, RPW = kIwLdsRows, KP = kIwLdsPad;
     static_assert(EB % 16 == 0 && EB <= 128, "a span is whole 16-entry tiles, staged by one pass of 128 thread pairs");
@@ -3727,7 +3728,7 @@ __global__ __launch_bounds__(256) void ds41_index_score_ldsm_kernel(DsScoreArgs 
         const long m = g0 + threadIdx.x;
         const long rc = m < a.M && m < a.Mv ? ((long)a.pos[m * a.ps] + 1) / a.ratio : 0;
         s_reach[threadIdx.x] = rc;
-        s_seq[threadIdx.x] = rc > 0 ? ds_seq_of_row(a.cu, a.cs, a.S, a.row0 + m) : -1;
+        s_seq[threadIdx.x] = rc > 0 ? (ONE ? 0 : ds_seq_of_row(a.cu, a.cs, a.S, a.row0 + m)) : -1;
     }
     __syncthreads();
     long rwg = 0;
@@ -3740,7 +3741,7 @@ __global__ __launch_bounds__(256) void ds41_index_score_ldsm_kernel(DsScoreArgs 
             else if (s_seq[i] != s) uni = false;
         }
     }
-    uni = __builtin_amdgcn_readfirstlane((int)uni) != 0;   /* the same in every lane: a scalar branch below */
+    uni = ONE || __builtin_amdgcn_readfirstlane((int)uni) != 0;   /* the same in every lane: a scalar branch below */
     const long jb = (long)blockIdx.x * EB;
     const long jend = jb + EB < (long)a.C ? jb + EB : (long)a.C;
     const long mb = g0 + (long)wave * RPW;
@@ -3780,7 +3781,7 @@ __global__ __launch_bounds__(256) void ds41_index_score_ldsm_kernel(DsScoreArgs 
             continue;
         }
         const long dead = a.ni == 2 ? reach - 1 : reach;
-        const int sr = uni ? s : ds_seq_of_row(a.cu, a.cs, a.S, a.row0 + m);
+        const int sr = ONE || uni ? s : ds_seq_of_row(a.cu, a.cs, a.S, a.row0 + m);
         uint4 qf[HT][8];
         float wh[HT][8];
 #pragma unroll
@@ -3799,7 +3800,8 @@ __global__ __launch_bounds__(256) void ds41_index_score_ldsm_kernel(DsScoreArgs 
             }
         }
         /* the tile loop in two instantiations, so the staged one carries no global-key path (uni is workgroup-uniform) */
-        if (uni) ds_iwm_row<HT, KMX, REVK, true>(a, srow, jb, jend, reach, dead, sr, lane, hf, qf, wh, kl, kmap);
+        if constexpr (ONE) ds_iwm_row<HT, KMX, REVK, true>(a, srow, jb, jend, reach, dead, sr, lane, hf, qf, wh, kl, kmap);
+        else if (uni) ds_iwm_row<HT, KMX, REVK, true>(a, srow, jb, jend, reach, dead, sr, lane, hf, qf, wh, kl, kmap);
         else ds_iwm_row<HT, KMX, REVK, false>(a, srow, jb, jend, reach, dead, sr, lane, hf, qf, wh, kl, kmap);
     }
 }
@@ -4081,27 +4083,31 @@ int index_score_body(const RadArgs* a, RadStream stream) {
             g_ix_lds_launch.fetch_add(1, std::memory_order_relaxed);
             g_ix_lds_rows.fetch_add(s.Mv, std::memory_order_relaxed);
             g_ix_ldsm_launch.fetch_add(1, std::memory_order_relaxed);
-            const bool e64 = (ixl & 32) != 0;
+            const bool e64 = (ixl & 32) != 0, one = s.S == 1;   /* one: every row of the pass is of sequence 0 */
             const unsigned gy = (unsigned)((s.M + 8 * kIwLdsRows - 1) / (8 * kIwLdsRows));
             const dim3 grid((unsigned)((s.C + (e64 ? 64 : kIwEB) - 1) / (e64 ? 64 : kIwEB)), gy);
+#define R4D_LDSM(HT_, KMX_, EB_, REVK_)                                                                                      \
+    (one ? R4D_EMIT(stream, (ds41_index_score_ldsm_kernel<HT_, KMX_, EB_, REVK_, true>), grid, dim3(256), 0u, s)            \
+         : R4D_EMIT(stream, (ds41_index_score_ldsm_kernel<HT_, KMX_, EB_, REVK_, false>), grid, dim3(256), 0u, s))
             if (mut == 3 && H > 16 && !e64) {
-                if (s.kmx) return R4D_EMIT(stream, (ds41_index_score_ldsm_kernel<2, true, kIwEB, true>), grid, dim3(256), 0u, s);
-                return R4D_EMIT(stream, (ds41_index_score_ldsm_kernel<2, false, kIwEB, true>), grid, dim3(256), 0u, s);
+                if (s.kmx) return R4D_LDSM(2, true, kIwEB, true);
+                return R4D_LDSM(2, false, kIwEB, true);
             }
             if (s.kmx) {
                 if (H > 16) {
-                    if (e64) return R4D_EMIT(stream, (ds41_index_score_ldsm_kernel<2, true, 64, false>), grid, dim3(256), 0u, s);
-                    return R4D_EMIT(stream, (ds41_index_score_ldsm_kernel<2, true, kIwEB, false>), grid, dim3(256), 0u, s);
+                    if (e64) return R4D_LDSM(2, true, 64, false);
+                    return R4D_LDSM(2, true, kIwEB, false);
                 }
-                if (e64) return R4D_EMIT(stream, (ds41_index_score_ldsm_kernel<1, true, 64, false>), grid, dim3(256), 0u, s);
-                return R4D_EMIT(stream, (ds41_index_score_ldsm_kernel<1, true, kIwEB, false>), grid, dim3(256), 0u, s);
+                if (e64) return R4D_LDSM(1, true, 64, false);
+                return R4D_LDSM(1, true, kIwEB, false);
             }
             if (H > 16) {
-                if (e64) return R4D_EMIT(stream, (ds41_index_score_ldsm_kernel<2, false, 64, false>), grid, dim3(256), 0u, s);
-                return R4D_EMIT(stream, (ds41_index_score_ldsm_kernel<2, false, kIwEB, false>), grid, dim3(256), 0u, s);
+                if (e64) return R4D_LDSM(2, false, 64, false);
+                return R4D_LDSM(2, false, kIwEB, false);
             }
-            if (e64) return R4D_EMIT(stream, (ds41_index_score_ldsm_kernel<1, false, 64, false>), grid, dim3(256), 0u, s);
-            return R4D_EMIT(stream, (ds41_index_score_ldsm_kernel<1, false, kIwEB, false>), grid, dim3(256), 0u, s);
+            if (e64) return R4D_LDSM(1, false, 64, false);
+            return R4D_LDSM(1, false, kIwEB, false);
+#undef R4D_LDSM
         }
         /* lever IX-LDSR2 (ix_lds bit 0): the LDS form, without keep, over MXFP4 keys -- the same bits */
         if (!keep && s.kmx && (ixl & 1) && s.M > kWmRows && (s.M + 8 * kIwLdsRows - 1) / (8 * kIwLdsRows) <= 65535) {
