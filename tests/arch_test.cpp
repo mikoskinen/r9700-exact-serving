@@ -14551,6 +14551,94 @@ TEST(flashnext_qrs_scores_a_quarter_window_a_rank_and_gathers_the_selections) {
     unsetenv("RADIANCE_FN4_GATHER_INV");
 }
 
+#include <sys/wait.h>
+#include <unistd.h>
+
+/* Qwen loop round 71 (FINDINGS DEV note 02:44): the Qwen EXL3 container is served by qwen4exp_x3.so, which exported its own hand-kept
+ * switch table -- it lacked pf_hide / moe_sdf / role_split / vba_forms / gather_inv, so a POSTed pf_hide or moe_sdf moved only the
+ * unserving qwen4exp_fp8.so's flag (the core dlopens plugins RTLD_LOCAL; the core counted the switch applied). Both shipped plugins
+ * are loaded here as the engine loads them (RTLD_LOCAL, in a child process: the probe moves their flags) and asked every Qwen line
+ * switch name at values on both sides of each range: x3 must answer exactly as qwen4exp_fp8 for every name but its own three exl3_*
+ * (which qwen4exp_fp8 does not take), and take pf_hide / moe_sdf. Skipped (with a line) when the plugins are not built beside the
+ * test binary or under $RADIANCE_HOME. Negative control: the pre-fix x3 export (its own table) fails 'pf_hide' and 'moe_sdf'. */
+TEST(qwen_exl3_plugin_takes_every_switch_the_fp8_plugin_takes) {
+    std::string home;
+    if (const char* h = std::getenv("RADIANCE_HOME")) home = h;
+    else {
+        char exe[4096] = {};
+        const ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+        if (n > 0) { std::string e(exe, (size_t)n); home = e.substr(0, e.rfind('/')) + "/../radiance_home"; }
+    }
+    const std::string fp8 = home + "/architectures/qwen4exp_fp8.so", x3 = home + "/architectures/qwen4exp_x3.so";
+    if (access(fp8.c_str(), R_OK) != 0 || access(x3.c_str(), R_OK) != 0) {
+        std::printf("    skipped: %s / %s not built\n", fp8.c_str(), x3.c_str());
+        return;
+    }
+    static const char* const kNames[] = { "moe_pair", "moe_sdf", "pf_hide", "gnq8", "arw_rows", "vba_forms", "role_split", "kvs_bi",
+        "qsa_split", "att_bi", "bi_wide", "bi_seg", "hc_bi", "sp_serial", "hc_spprobe", "mtp_flat", "mtp_dec", "sp_ple", "sp_route",
+        "hc_sp", "gather_inv", "exl3_dual", "exl3_mapshare", "exl3_gd", "kvs_flat", "kvs_fix", "chain_rows", "aql_waitk",
+        "not_a_switch" };
+    static const int kVals[] = { -1, 0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 31, 32, 4096, 4097, 32768, 65535, 65536 };
+    int fd[2];
+    REQUIRE_EQ(pipe(fd), 0);
+    const pid_t pid = fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {   /* the child: load both, ask, write one line a name, exit */
+        close(fd[0]);
+        void* hf = dlopen(fp8.c_str(), RTLD_LAZY | RTLD_LOCAL);
+        void* hx = dlopen(x3.c_str(), RTLD_LAZY | RTLD_LOCAL);
+        using Sw = int (*)(const char*, int);
+        const Sw sf = hf ? (Sw)dlsym(hf, "rad_fn4_switch") : nullptr, sx = hx ? (Sw)dlsym(hx, "rad_fn4_switch") : nullptr;
+        std::string out;
+        if (!sf || !sx) out = std::string("LOADFAIL ") + (dlerror() ? dlerror() : "?") + "\n";
+        else
+            for (const char* nm : kNames) {
+                std::string a = std::string(nm) + " fp8", b = " x3";
+                for (int v : kVals) { a += " " + std::to_string(sf(nm, v)); b += " " + std::to_string(sx(nm, v)); }
+                sf(nm, 0); sx(nm, 0);
+                out += a + b + "\n";
+            }
+        if (write(fd[1], out.data(), out.size()) < 0) _exit(3);
+        close(fd[1]);
+        _exit(0);
+    }
+    close(fd[1]);
+    std::string got;
+    char buf[4096];
+    for (ssize_t n; (n = read(fd[0], buf, sizeof buf)) > 0;) got.append(buf, (size_t)n);
+    close(fd[0]);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    CHECK(got.find("LOADFAIL") == std::string::npos);
+    if (got.find("LOADFAIL") != std::string::npos) std::printf("    %s", got.c_str());
+    std::istringstream in(got);
+    std::string line;
+    int names = 0, own = 0;
+    bool pfh = false, sdf = false;
+    while (std::getline(in, line)) {
+        const size_t xs = line.find(" x3");
+        if (xs == std::string::npos) continue;
+        const std::string nm = line.substr(0, line.find(' '));
+        const std::string a = line.substr(line.find(" fp8") + 4, xs - line.find(" fp8") - 4), b = line.substr(xs + 3);
+        ++names;
+        if (nm.rfind("exl3_", 0) == 0) {   /* x3's own: qwen4exp_fp8 does not take them */
+            ++own;
+            CHECK(a.find(" 1") == std::string::npos);
+            CHECK(b.find(" 1") != std::string::npos);
+            continue;
+        }
+        if (a != b) std::printf("    %s: fp8%s | x3%s\n", nm.c_str(), a.c_str(), b.c_str());
+        CHECK(a == b);
+        if (nm == "pf_hide") pfh = b.find(" 1") != std::string::npos;
+        if (nm == "moe_sdf") sdf = b.find(" 1") != std::string::npos;
+    }
+    CHECK_EQ(names, (int)(sizeof kNames / sizeof kNames[0]));
+    CHECK_EQ(own, 3);
+    CHECK(pfh);
+    CHECK(sdf);
+}
+
 /* qfn-on-ds lever QRD (Qwen loop round 71, QUEUE Q138; qsa_split bit 4, RADIANCE_FN4_QRD=1 beside RADIANCE_FN4_QSA_SPLIT=1
  * declares; arch/common/rad_qsa.h): a decode-height step's QSA score + selection split across the four ranks BY ROWS. Rank r
  * issues each trunk QSA layer's qsa_score / qsa_select over its own rows [r q, r q + mine) (q = ceil(T / 16) x 4, mine =

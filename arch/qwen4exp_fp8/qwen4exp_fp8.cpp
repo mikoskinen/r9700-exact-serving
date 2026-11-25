@@ -4481,21 +4481,12 @@ int tip_free(int rank, int* groups, int max) {
     return n;
 }
 
-}  /* namespace qwen4exp_fp8 */
-
-#ifndef RAD_ARCH_NO_EXPORTS
-RAD_ARCH_PROBE(qwen4exp_fp8)
-RAD_ARCH_PLUGIN(qwen4exp_fp8, "qwen4exp", "", "0.1.0",
-                "Qwen4-Exp (Qwen3.8-Flash-Next): hybrid Gated DeltaNet / gated attention, a gated "
-                "residual four streams wide and 512 routed experts, from a dense bf16 checkpoint "
-                "quantised ahead of time by a recipe")
-/* fn4 runtime switch (the core's runtime/fn4_switch.h, between steps, every rank parked): "gather_inv"
- * picks MoeFP8's inverse twins when the blocks were declared switchable (RADIANCE_FN4_SWITCHABLE=1 at
- * start); refused (-1) otherwise. */
-/* qfn-on-ds: this plugin's switches are the Qwen line's, which the core checks by its own ranges and never asks a plugin
- * about; for every other name (the ds41 line's plugin switches, checked through rad_fn4_accepts) it is not the owner. */
-extern "C" int rad_fn4_accepts(const char*, int) { return 0; }
-extern "C" int rad_fn4_switch(const char* name, int value) {
+/* fn4 runtime switches of the Qwen line (the core's runtime/fn4_switch.h, between steps, every rank parked): ONE table for both
+ * keys -- qwen4exp_fp8's export and qwen4exp_x3's (which serves the EXL3 container and adds only its exl3_* names) both answer
+ * through it (Qwen loop round 71, FINDINGS DEV note 02:44: x3's own hand-kept copy lacked pf_hide / moe_sdf / role_split /
+ * vba_forms / gather_inv, so a POST of pf_hide or moe_sdf reached qwen4exp_fp8.so's flag, not the served model's: the plugins are
+ * loaded RTLD_LOCAL, and only rad::arch's inline statics are unified across them). 1 = taken, -1 = refused, 0 = not this line's. */
+int fn4_switch_impl(const char* name, int value) {
     if (name && std::strcmp(name, "moe_pair") == 0) {   /* fn4 P2x (step_pipelined; RADIANCE_FN4_P2X=1 declares) */
         if (value < 0 || value > 4) return -1;
         /* qfn-on-ds P2S: 3 (the pair order, each piece's own pass) needs no two-piece buffers; 1 / 2 / 4 run a joint pass */
@@ -4614,6 +4605,22 @@ extern "C" int rad_fn4_switch(const char* name, int value) {
     rad::arch::fn4_gather_inv_flag().store(value ? 1 : 0, std::memory_order_relaxed);
     return 1;
 }
+
+}  /* namespace qwen4exp_fp8 */
+
+#ifndef RAD_ARCH_NO_EXPORTS
+RAD_ARCH_PROBE(qwen4exp_fp8)
+RAD_ARCH_PLUGIN(qwen4exp_fp8, "qwen4exp", "", "0.1.0",
+                "Qwen4-Exp (Qwen3.8-Flash-Next): hybrid Gated DeltaNet / gated attention, a gated "
+                "residual four streams wide and 512 routed experts, from a dense bf16 checkpoint "
+                "quantised ahead of time by a recipe")
+/* fn4 runtime switch (the core's runtime/fn4_switch.h, between steps, every rank parked): "gather_inv"
+ * picks MoeFP8's inverse twins when the blocks were declared switchable (RADIANCE_FN4_SWITCHABLE=1 at
+ * start); refused (-1) otherwise. */
+/* qfn-on-ds: this plugin's switches are the Qwen line's, which the core checks by its own ranges and never asks a plugin
+ * about; for every other name (the ds41 line's plugin switches, checked through rad_fn4_accepts) it is not the owner. */
+extern "C" int rad_fn4_accepts(const char*, int) { return 0; }
+extern "C" int rad_fn4_switch(const char* name, int value) { return qwen4exp_fp8::fn4_switch_impl(name, value); }
 extern "C" uint64_t rad_arch_pass_key(RadCtx* c, const RadBatch* batch,
                                       const int32_t* used_max_h) {
     return qwen4exp_fp8::pass_key(c, batch, used_max_h);
