@@ -18748,7 +18748,7 @@ TEST(d117_pp_dha_holds_bg_heads_without_the_lso_ring_and_keeps_one_process_token
         }
         {   /* the start env on the leader alone: the 'switches' fact differs (pp_dha=1 / 0) -> both nodes refuse, by name */
             const PipeRun pr = record_pipeline(d / "pp-dha-lead-only", "1,3", {}, {}, {}, dha);
-            const bool named = pr.llog.find("the nodes differ: switches: ") != std::string::npos && pr.llog.find(",pp_dha=1'") != std::string::npos;
+            const bool named = pr.llog.find("the nodes differ: switches: ") != std::string::npos && (pr.llog.find(",pp_dha=1'") != std::string::npos || pr.llog.find(",pp_dha=1,") != std::string::npos);   /* tp8 build lane: switches after it */
             fprintf(stderr, "    D117 RADIANCE_PP_DHA=1 on the leader alone: exits %d / %d, refused by the switches fact naming pp_dha %d\n",
                     pr.leader, pr.follower, (int)named);
             CHECK(pr.leader != 0);
