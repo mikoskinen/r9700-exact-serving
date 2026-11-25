@@ -52,7 +52,7 @@ const char* const kNames[kSwitches] = { "draft_adaptive", "gg_gemv", "aql_acq", 
                                         "aql_waitk", "aql_ika", "ds41_rr1", "dspark_mhr", "dspark_hs",
                                         "host_spin", "pp_bg_split", "aql_cik", "host_slack",
                                         "pp_tband_bound", "sample_narrow", "exl3_x6w", "pp_cold_bg", "sched_pub_inc", "pp_long_bg",
-                                        "pp_wait_steal", "pp_bg_restore", "pp_snap_head", "pc_keep", "sched_bi_srpt", "tape_cap", "pc_unrest" };
+                                        "pp_wait_steal", "pp_bg_restore", "pp_snap_head", "pc_keep", "sched_bi_srpt", "tape_cap", "pc_unrest", "pc_entry" };
 /* Switches a plugin serves (the rest are the core's own). */
 bool plugin_switch(int i) {
     return i == kGgGemv || i == kDs41Argather || i == kDs41ShexpLane || i == kDs41KvFold || i == kDs41OFold ||
@@ -556,6 +556,19 @@ int env_pc_unrest() {
     return env;
 }
 
+/* tp8 loop D116 (lever PCE in process): RADIANCE_PREFIX_ENTRY_TOKENS at start as a number 0 .. 4096 (anything else, or unset, is 0 =
+ * the groups' lcm); the prefix cache itself takes it only as a multiple of the lcm above it (core/mem/prefix.cpp, D110). */
+int env_pc_entry() {
+    static const int env = [] {
+        const char* e = std::getenv("RADIANCE_PREFIX_ENTRY_TOKENS");
+        if (!e || !*e) return 0;
+        char* end = nullptr;
+        const long v = std::strtol(e, &end, 10);
+        return end && !*end && v >= 0 && v <= 4096 ? (int)v : 0;
+    }();
+    return env;
+}
+
 /* tp8 loop P87 (lever SRB on the pair, the Qwen line's switch): RADIANCE_SCHED_BI_SRPT=0 .. 600000 at start (anything else, or unset, is 0). */
 int env_sched_bi_srpt() {
     static const int env = [] {
@@ -680,6 +693,10 @@ int reported(State& s, int i) {
     if (i == kPcUnrest) {          /* tp8 loop D103: set, else RADIANCE_PREFIX_UNREST (0 = today) */
         const int v = s.val[i].load(std::memory_order_acquire);
         return v >= 0 ? v : env_pc_unrest();
+    }
+    if (i == kPcEntry) {           /* tp8 loop D116: set, else RADIANCE_PREFIX_ENTRY_TOKENS (0 = the groups' lcm, today) */
+        const int v = s.val[i].load(std::memory_order_acquire);
+        return v >= 0 ? v : env_pc_entry();
     }
     if (i == kPpWaitSteal) {      /* tp8 loop P65: set, else RADIANCE_PP_WAIT_STEAL (0 = off) */
         const int v = s.val[i].load(std::memory_order_acquire);
@@ -863,6 +880,11 @@ int pc_unrest() {   /* tp8 loop D103, lever UNR3 in process (taken by the prefix
     const int v = st().val[kPcUnrest].load(std::memory_order_acquire);
     return v >= 0 ? v : env_pc_unrest();
 }
+int pc_entry() {   /* tp8 loop D116, lever PCE in process (taken by the prefix cache at a reset) */
+    const int v = st().val[kPcEntry].load(std::memory_order_acquire);
+    return v >= 0 ? v : env_pc_entry();
+}
+bool pc_entry_set() { return st().val[kPcEntry].load(std::memory_order_acquire) >= 0; }   /* tp8 loop D116 */
 int pp_wait_steal() {   /* tp8 loop P65, lever WST */
     const int v = st().val[kPpWaitSteal].load(std::memory_order_acquire);
     return v >= 0 ? v : env_pp_wait_steal();
@@ -1488,7 +1510,7 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                         "ds41_psk_cr, ds41_engdd, sched_noa, stage_short, stage_pick, place_hb, stage_full_min, "
                         "stage_full_pick, mhc_fuse, ix_lds, ix_ni, ds41_arcoded, sched_row_cap, ds41_mix_wv, ds41_gq, ds41_e2, "
                         "sched_cb_hold_ms, sched_cb_hold_k, exl3_x3d, ar_xpush, gg_gemv_m16, place_swap_lent, heat_min_gain_x100, "
-                        "heat_hyst_x100, ds41_rfuse, ds41_mix_fin, route_copy_ov, ds41_wmk, ds41_moe1, sched_tail_grid, draft_dcap, draft_dcap_n, exl3_dng, ds41_f32dec, exl3_xr, sched_tail_inner, stage_lone, draft_cost_age, draft_short_blk, ds41_prefetch, ds41_attn_dec, ds41_sphc, ds41_sphc_attn, ds41_sphc_seg, pp_bg_room, pp_bg_join_ms, ds41_twin, ds41_tsk, draft_head_cut, pp_fol_reserve, pp_lead_seg, pp_seg_set, exl3_x3d_pf, pp_tband, pp_merge, pp_merge_ms, pp_rband, sched_srf, aql_hdp, ds41_csplit, sched_lane_room, pp_send_ash, aql_waitk, aql_ika, ds41_rr1, dspark_mhr, dspark_hs, host_spin, pp_bg_split, aql_cik, host_slack, pp_tband_bound, sample_narrow, exl3_x6w, pp_cold_bg, sched_pub_inc, pp_long_bg, pp_wait_steal, pp_bg_restore, pp_snap_head, pc_keep, sched_bi_srpt, tape_cap, pc_unrest, epoch_bump)";
+                        "heat_hyst_x100, ds41_rfuse, ds41_mix_fin, route_copy_ov, ds41_wmk, ds41_moe1, sched_tail_grid, draft_dcap, draft_dcap_n, exl3_dng, ds41_f32dec, exl3_xr, sched_tail_inner, stage_lone, draft_cost_age, draft_short_blk, ds41_prefetch, ds41_attn_dec, ds41_sphc, ds41_sphc_attn, ds41_sphc_seg, pp_bg_room, pp_bg_join_ms, ds41_twin, ds41_tsk, draft_head_cut, pp_fol_reserve, pp_lead_seg, pp_seg_set, exl3_x3d_pf, pp_tband, pp_merge, pp_merge_ms, pp_rband, sched_srf, aql_hdp, ds41_csplit, sched_lane_room, pp_send_ash, aql_waitk, aql_ika, ds41_rr1, dspark_mhr, dspark_hs, host_spin, pp_bg_split, aql_cik, host_slack, pp_tband_bound, sample_narrow, exl3_x6w, pp_cold_bg, sched_pub_inc, pp_long_bg, pp_wait_steal, pp_bg_restore, pp_snap_head, pc_keep, sched_bi_srpt, tape_cap, pc_unrest, pc_entry, epoch_bump)";
         return false;
     }
     State& s = st();
@@ -2234,6 +2256,15 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         }
         return true;
     }
+    if (i == kPcEntry) {           /* tp8 loop D116: the leader's scheduler, handed to the prefix cache at a reset */
+        if (v < 0 || v > 4096) {
+            if (err) *err = "pc_entry takes 0 (the groups' lcm, today) or N = 1 .. 4096 tokens an entry (lever PCE, tp8 loop D110 / D116: the "
+                            "prefix cache takes it at the next /reset_prefix_cache when N is a multiple of the lcm dividing the chunk "
+                            "quantum and the drop left the cache empty; else it keeps its entry and says why)";
+            return false;
+        }
+        return true;
+    }
     if (i == kPcKeep) {            /* tp8 loop P82: the scheduler + prefix cache, read at every publish trim / snapshot reservation */
         if (v < 0 || v > 19) {
             if (err) *err = "pc_keep takes P + 4 x R, 0 .. 19 (lever PCK, tp8 loop P82): P the snapshot retention (0 the start's "
@@ -2583,7 +2614,7 @@ bool apply_pending(int step, int* sched) {
             continue;
         }
         if (reported(s, i) == v) {
-            if (i == kAqlAcq || i == kAqlHdp || i == kRouteCopyOv || i == kSchedTailGrid || i == kSchedTailInner || i == kSchedSrf || i == kSchedLaneRoom || i == kPpColdBg || i == kSchedPubInc || i == kPpLongBg || i == kPpWaitSteal || i == kPpBgRestore || i == kPpSnapHead || i == kPcKeep || i == kSchedBiSrpt || i == kTapeCap || i == kPcUnrest || i == kPpSendAsh || i == kAqlWaitk || i == kAqlIka || i == kAqlCik || i == kHostSpin || i == kHostSlack || i == kSampleNarrow || i == kSchedBiChunk || i == kSchedInterleave || i == kSchedMixedTok || i == kSchedShortBypass ||
+            if (i == kAqlAcq || i == kAqlHdp || i == kRouteCopyOv || i == kSchedTailGrid || i == kSchedTailInner || i == kSchedSrf || i == kSchedLaneRoom || i == kPpColdBg || i == kSchedPubInc || i == kPpLongBg || i == kPpWaitSteal || i == kPpBgRestore || i == kPpSnapHead || i == kPcKeep || i == kSchedBiSrpt || i == kTapeCap || i == kPcUnrest || i == kPcEntry || i == kPpSendAsh || i == kAqlWaitk || i == kAqlIka || i == kAqlCik || i == kHostSpin || i == kHostSlack || i == kSampleNarrow || i == kSchedBiChunk || i == kSchedInterleave || i == kSchedMixedTok || i == kSchedShortBypass ||
                 i == kSchedBypassTotal || i == kSchedNoa || i == kStageShort || i == kStagePick || i == kPlaceHb ||
                 i == kStageFullMin || i == kStageFullPick || i == kSchedRowCap || i == kSchedCbHoldMs || i == kSchedCbHoldK ||
                 i == kStageLone || i == kDraftShortBlk)

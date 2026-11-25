@@ -1126,9 +1126,13 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
             };
             const Scheduler* l0 = lanes_.n() > 0 ? lanes_.lane(0) : nullptr;
             const std::string inc = l0 ? l0->pc_inc_note() : std::string();
+            /* tp8 loop D116: once fn4 pc_entry was POSTed, the entry the cache runs now (the counts above are the run's, over every entry) */
+            const std::string ent = fn4::pc_entry_set() ? fmt("; %lld-token entries now (fn4 pc_entry %d, tp8 loop D116)",
+                                                                (long long)(l0 ? l0->pc_entry_tokens() : 0), fn4::pc_entry())
+                                                         : std::string();
             RAD_INFO("two-node pipeline: prefix cache on the step thread (tp8 loop D110; reads only): %.1f ms in all; publishes by "
-                     "site: %s; lookups by site: %s%s%s", all_ms, part(Scheduler::kPchPubChunk, Scheduler::kPchLkAdopt).c_str(),
-                     part(Scheduler::kPchLkAdopt, Scheduler::kPchN).c_str(), inc.empty() ? "" : "; ", inc.c_str());
+                     "site: %s; lookups by site: %s%s%s%s", all_ms, part(Scheduler::kPchPubChunk, Scheduler::kPchLkAdopt).c_str(),
+                     part(Scheduler::kPchLkAdopt, Scheduler::kPchN).c_str(), inc.empty() ? "" : "; ", inc.c_str(), ent.c_str());
         }
     }
     {   /* tp8 loop D109: the room gates' refusals by cause, summed over the lanes' schedulers (each counts its own walk's refusals),

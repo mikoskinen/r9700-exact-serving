@@ -290,6 +290,9 @@ struct IPrefixCache {
      * calls it right after reset() empties the cache */
     virtual void set_unrest(int) {}
     virtual int  unrest_mode() const { return 0; }
+    /* tp8 loop D116 (fn4 pc_entry, lever PCE in process): the entry from here, `tokens` (<= 0: the groups' lcm); the scheduler calls it
+     * right after reset() empties the cache. 1 taken, 0 already that entry, -1 refused with `why` (PrefixCache::set_entry_tokens) */
+    virtual int set_entry_tokens(int64_t, std::string* why) { if (why) *why = "this cache has no entry to set"; return -1; }
     /* ckpt_evictions by reason, and reservations that found nothing to give up
      * (PrefixCache::Stats). */
     struct CkptCounts { int64_t retired = 0, lru = 0, refused = 0; };
@@ -637,6 +640,7 @@ struct PCBinding final : IPrefixCache {
     int64_t entry_lcm() const override { return m->entry_lcm(); }
     void set_unrest(int mode) override { m->set_unrest_mode(mode); }   /* tp8 loop D103 */
     int  unrest_mode() const override { return m->unrest_mode(); }   /* tp8 loop D103 */
+    int set_entry_tokens(int64_t tokens, std::string* why) override { return m->set_entry_tokens(tokens, why); }   /* tp8 loop D116 */
     int64_t ckpt_evictions() const override { return m->stats().ckpt_evictions; }
     CkptCounts ckpt_counts() const override {
         const auto& st = m->stats();

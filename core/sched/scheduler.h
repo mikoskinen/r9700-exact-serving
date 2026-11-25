@@ -611,6 +611,9 @@ public:
     /* tp8 loop D103 (fn4 pc_unrest): hands the switch's F72 mode to the prefix cache (reset_prefix_cache, after the drop; under
      * mu_); unset = the start's, no change */
     void     apply_pc_unrest();
+    /* tp8 loop D116 (fn4 pc_entry, lever PCE in process): hands the switch's entry to the prefix cache (reset_prefix_cache, after the
+     * drop; under mu_) when a request set the switch; never POSTed = the start's entry, no call */
+    void     apply_pc_entry();
     /* The end-of-generation ids the card's acceptance reads, for ends_every_request. Set once at
      * start; without them only max_tokens ends are predicted. */
     void     set_eog(std::vector<int32_t> ids);
@@ -1008,6 +1011,11 @@ public:
     std::string pc_inc_note() const {
         std::lock_guard<std::mutex> lk(mu_);
         return pc_ ? pc_->inc_summary() : std::string();
+    }
+    /* tp8 loop D116 (fn4 pc_entry): the prefix cache's entry in tokens now (a reset may change it), under the step lock; 0: no cache */
+    int64_t pc_entry_tokens() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return pc_ ? pc_->entry_tokens() : 0;
     }
     /* tp8 loop D102 (RADIANCE_PREFIX_UNREST): the prefix cache's F72 / UNR3 line, as pc_egn_note */
     std::string pc_unrest_note() const {

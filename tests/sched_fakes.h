@@ -639,8 +639,21 @@ struct FakePC : IPrefixCache {
     /* tp8 loop D110 (lever PCE): the entry the cache reports (0: none, the scheduler takes the groups' lcm); with evict_frees an
      * entry gives back entry_tok / 16 blocks of every cached group */
     int64_t entry_tok = 0;
+    int64_t entry_lcm_tok = 16;   /* tp8 loop D116: the lcm it reports beside an entry (16 as D110's cases) */
     int64_t entry_tokens() const override { return entry_tok; }
-    int64_t entry_lcm() const override { return entry_tok > 0 ? 16 : 0; }
+    int64_t entry_lcm() const override { return entry_tok > 0 ? entry_lcm_tok : 0; }
+    /* tp8 loop D116 (fn4 pc_entry): the entry the scheduler handed over at a reset, call by call; entry_rc -1 refuses (the entry stays) */
+    int entry_rc = 1;
+    std::vector<int64_t> entry_sets;
+    int set_entry_tokens(int64_t t, std::string* why) override {
+        entry_sets.push_back(t);
+        if (entry_rc < 0) {
+            if (why) *why = "FakePC refuses";
+            return -1;
+        }
+        entry_tok = t;
+        return 1;
+    }
     /* tp8 loop D103 (fn4 pc_unrest): the F72 mode the scheduler handed over at a reset, call by call */
     int unrest = 0;
     std::vector<int> unrest_sets;
