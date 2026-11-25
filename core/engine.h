@@ -834,6 +834,20 @@ private:
      * asked for, and the rounds that ran. */
     std::vector<Scheduler::SerialRow> serial_row_;
     int  serial_rounds_ = 0, serial_rows_ = 0, serial_done_ = 0;
+    /* Qwen loop round 87 lever VCF (fn4 draft_vconf; rad_drafter_round_scores): rank 0's round-score plane, copied behind every
+     * draft round into sconf_host_ ([round][max_seqs][pitch] f32) while the switch asks (sconf_mode_, latched at the drafter's
+     * issue); sconf_ev_ after the last copy. sconf_apply hands each drafting row's per-position probabilities to the scheduler
+     * once a step: in issue_ahead behind a wait for sconf_ev_ under 1 (sconf_gate), at finish_serial_drafter otherwise. */
+    rad_buf  sconf_buf_ = 0;
+    int64_t  sconf_pitch_ = 0;
+    float*   sconf_host_ = nullptr;
+    RadEvent sconf_ev_ = nullptr;
+    int      sconf_mode_ = 0, sconf_rows_ = 0, sconf_rounds_ = 0;
+    bool     sconf_applied_ = true;
+    int64_t  sconf_n_[3] = {};   /* gates waited, score sets handed over, rows */
+    double   sconf_wait_ms_ = 0.0;
+    int  sconf_gate();
+    void sconf_apply();
     /* The StepSlots and end-of-generation ids on every rank, and the pinned host copy of rank 0's
      * slots the step reads back (sched/advance.h). */
     int  step_state_init();

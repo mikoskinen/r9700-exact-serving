@@ -2374,6 +2374,38 @@ int Builder::drafter_confidence(rad_buf conf, int64_t pitch) {
     return RAD_OK;
 }
 
+/* Qwen loop round 87 lever VCF: a SERIAL drafter's round scores (rad_builder.h). Read by the engine behind each draft round,
+ * on rank 0, while fn4 draft_vconf asks for them; they change no proposal and no emitted token. */
+int Builder::drafter_round_scores(rad_buf vals, int64_t pitch) {
+    if (finished_) {
+        err(RAD_E_STATE, "drafter_round_scores after declare finished");
+        return RAD_E_STATE;
+    }
+    if (prog_.drafter.kind != RAD_DRAFT_SERIAL) {
+        err(RAD_E_STATE, "drafter_round_scores: %s. Round scores are a serial head's; declare them after rad_declare_drafter.",
+            prog_.drafter.kind == RAD_DRAFT_NONE ? "no drafter is declared" : "the declared drafter is a BLOCK drafter");
+        return RAD_E_STATE;
+    }
+    if (vals == RAD_NULL_HANDLE || (size_t)vals >= prog_.buffers.size()) {
+        err(RAD_E_INVAL, "drafter_round_scores '%s': buffer %u is not a declared buffer", prog_.drafter_name.c_str(),
+            (unsigned)vals);
+        return RAD_E_INVAL;
+    }
+    if (prog_.buffers[vals].decl.dtype != RAD_F32) {
+        err(RAD_E_DTYPE, "drafter_round_scores '%s': buffer '%s' is not f32", prog_.drafter_name.c_str(),
+            prog_.buffers[vals].name.c_str());
+        return RAD_E_DTYPE;
+    }
+    if (pitch < 1 || pitch > 64 || drafter_plane_numel(prog_, vals) < pitch * prog_.ctx.max_seqs) {
+        err(RAD_E_SHAPE, "drafter_round_scores '%s': buffer '%s' must hold %lld drafting rows of %lld scores (1 to 64)",
+            prog_.drafter_name.c_str(), prog_.buffers[vals].name.c_str(), (long long)prog_.ctx.max_seqs, (long long)pitch);
+        return RAD_E_SHAPE;
+    }
+    prog_.drafter_scores       = vals;
+    prog_.drafter_scores_pitch = pitch;
+    return RAD_OK;
+}
+
 int Builder::drafter_alternatives(rad_buf alt, int64_t n_alt, int64_t pitch) {
     if (finished_) {
         err(RAD_E_STATE, "drafter_alternatives after declare finished");
@@ -2985,6 +3017,11 @@ int rad_drafter_confidence(RadBuilder* b, rad_buf conf, int64_t pitch) {
 int rad_drafter_alternatives(RadBuilder* b, rad_buf alt, int64_t n_alt, int64_t pitch) {
     if (!b) return RAD_E_INVAL;
     return B(b)->drafter_alternatives(alt, n_alt, pitch);
+}
+
+int rad_drafter_round_scores(RadBuilder* b, rad_buf vals, int64_t pitch) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->drafter_round_scores(vals, pitch);
 }
 
 int rad_declare_encoder(RadBuilder* b, const RadEncoderDecl* d) {

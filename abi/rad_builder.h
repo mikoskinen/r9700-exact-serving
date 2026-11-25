@@ -898,6 +898,15 @@ int rad_drafter_confidence(RadBuilder* b, rad_buf conf, int64_t pitch);
  * rad_declare_drafter. Additive export; RAD_ABI_VERSION does not move. */
 int rad_drafter_alternatives(RadBuilder* b, rad_buf alt, int64_t n_alt, int64_t pitch);
 
+/* A SERIAL drafter's round scores (Qwen loop round 87, lever VCF): an f32 buffer of at least [max_seqs, pitch] whose row i holds,
+ * once a draft round has run, the scores of that round's candidates for its i-th drafting row -- column 0 the round's proposal
+ * (the token the next round embeds), the others the head's other candidates (the Qwen MTP head: the exact reranked top-R
+ * logits). The engine copies the first rows from rank 0 behind every round while its `draft_vconf` switch asks for them and
+ * hands each position's probability (the softmax over the row) to the verify-row allocation (fn4 draft_vba); it changes how many
+ * drafts a verify carries, never a proposal or an emitted token. Called once, after rad_declare_drafter. Additive export;
+ * RAD_ABI_VERSION does not move. */
+int rad_drafter_round_scores(RadBuilder* b, rad_buf vals, int64_t pitch);
+
 /* ================================================================== the encoder */
 /* A media encoder the plugin runs on an encoder pass (RadBatch::enc). The core drives the pass and
  * reads its result, so the plugin declares it. A plugin that declares none serves text only, and

@@ -1379,6 +1379,52 @@ TEST(a_block_drafters_short_block_is_shorter_and_still_proposes) {
     }
 }
 
+/* Qwen loop round 87 lever VCF: rad_drafter_round_scores names a SERIAL head's per-round candidate scores (f32, a pitch of 1..64
+ * over max_seqs drafting rows); refused before a drafter, for a block drafter, for a non-f32 buffer, for a plane too short or a
+ * pitch out of range -- each refusal leaves the program without scores. */
+TEST(a_serial_drafter_declares_its_round_scores) {
+    Registry reg;
+    const RadBuildCtx cx = make_ctx();
+    auto buf = [&](Builder& b, uint32_t dt, int64_t rows, int64_t cols, const char* name) {
+        RadBufDecl bd{};
+        bd.dtype = dt; bd.rank = 2; bd.shape[0] = rows; bd.shape[1] = cols;
+        return rad_decl_buffer(&b, name, &bd);
+    };
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        const rad_buf v = buf(b, RAD_F32, cx.max_seqs, 8, "dval");
+        CHECK_EQ(rad_drafter_round_scores(&b, v, 8), RAD_E_STATE);   /* nothing declared */
+    }
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        RadBufDecl pd{};
+        pd.dtype = RAD_I32; pd.rank = 2; pd.shape[0] = 256; pd.shape[1] = 4;
+        const rad_buf prop = rad_decl_buffer(&b, "prop", &pd);
+        const rad_buf v = buf(b, RAD_F32, cx.max_seqs, 8, "dval");
+        RadDrafterDecl d{};
+        d.kind = RAD_DRAFT_BLOCK; d.name = "df"; d.depth = 4; d.mask_token = 5; d.proposal = prop; d.proposal_pitch = 4;
+        CHECK_OK(rad_declare_drafter(&b, &d));
+        CHECK_EQ(rad_drafter_round_scores(&b, v, 8), RAD_E_STATE);   /* a block drafter */
+        CHECK_EQ((int)b.program().drafter_scores, 0);
+    }
+    Builder b(reg, make_meta(), make_ctx());
+    const rad_buf vi = buf(b, RAD_I32, cx.max_seqs, 8, "dval_i");
+    const rad_buf vs = buf(b, RAD_F32, cx.max_seqs - 1, 8, "dval_s");
+    const rad_buf v = buf(b, RAD_F32, cx.max_seqs, 8, "dval");
+    RadDrafterDecl d{};
+    d.kind = RAD_DRAFT_SERIAL; d.name = "mtp"; d.depth = 3;
+    CHECK_OK(rad_declare_drafter(&b, &d));
+    CHECK_EQ(rad_drafter_round_scores(&b, vi, 8), RAD_E_DTYPE);
+    CHECK_EQ(rad_drafter_round_scores(&b, vs, 8), RAD_E_SHAPE);   /* fewer rows than max_seqs */
+    CHECK_EQ(rad_drafter_round_scores(&b, v, 0), RAD_E_SHAPE);
+    CHECK_EQ(rad_drafter_round_scores(&b, v, 65), RAD_E_SHAPE);
+    CHECK_EQ(rad_drafter_round_scores(&b, 0, 8), RAD_E_INVAL);
+    CHECK_EQ((int)b.program().drafter_scores, 0);
+    CHECK_OK(rad_drafter_round_scores(&b, v, 8));
+    CHECK_EQ((int)b.program().drafter_scores, (int)v);
+    CHECK_EQ(b.program().drafter_scores_pitch, (int64_t)8);
+}
+
 /* tp8 loop D19: a block drafter may declare several short blocks, one call a length (DSpark at 1 and 3 rows of its 5,
  * every row proposing: block = depth); the first stays drafter_short_block (one call is served as before), the list holds
  * each once, and a refused length leaves it as it was. */

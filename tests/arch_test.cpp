@@ -16893,8 +16893,15 @@ TEST(ideas_vba_uneven_depths_take_each_sequences_alone_forms) {
     };
     std::vector<int64_t> lg;
     int pin = 0, oth = 0;
+    /* Qwen loop round 87: under bi_seg 3 every decode row keeps its alone step's WMMA class (alone a sequence verifies at the
+     * published depth, q 4; VBA never cuts a lone sequence) -- one launch of the 10 decode rows; under bi_seg 2 a launch per
+     * height class (a run of >= 3-row sequences one WMMA launch, a 1- or 2-row sequence its own) as the IDEAS form had it */
+    bsg.store(2);
     run({ 4, 2, 3, 1 }, 1, &lg, &pin, &oth);
     CHECK(lg == (std::vector<int64_t>{ 4, 2, 3, 1 }));
+    bsg.store(3);
+    run({ 4, 2, 3, 1 }, 1, &lg, &pin, &oth);
+    CHECK(lg == (std::vector<int64_t>{ 10 }));
     const int on_att = pin + oth;
     std::fprintf(stderr, "  ideas VBA uneven on : logits launches %zu, attention launches %d (pinned %d)\n", lg.size(), on_att, pin);
     run({ 4, 2, 3, 1 }, 0, &lg, &pin, &oth);                 /* NEGATIVE CONTROL: today */

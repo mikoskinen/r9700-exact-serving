@@ -452,6 +452,10 @@ public:
     rad_buf        drafter_alt = 0;
     int64_t        drafter_n_alt = 0;
     int64_t        drafter_alt_pitch = 0;
+    /* A serial drafter's round scores (rad_drafter_round_scores; Qwen loop round 87 lever VCF), f32 at `drafter_scores_pitch` a
+     * drafting row, column 0 the round's proposal. 0 for a drafter that declared none. */
+    rad_buf        drafter_scores = 0;
+    int64_t        drafter_scores_pitch = 0;
 
     /* The declared media encoder (rad_declare_encoder). `modalities == 0` when none: every
      * text-only program, and every deployment with RadBuildCtx::max_enc_patches 0.

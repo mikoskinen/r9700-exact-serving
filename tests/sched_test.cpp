@@ -14,6 +14,8 @@
 #include "server/sink.h"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <map>
 #include <cstdio>
 #include <chrono>
@@ -18714,6 +18716,89 @@ TEST(ideas_vba_a_fixed_verify_budget_goes_to_the_highest_joint_survival) {
         CHECK(DstSwitches::set("draft_vba", 0));
         CHECK(DstSwitches::set("draft_uni", 0));
     }
+}
+
+/* Qwen loop round 87 lever VCF (fn4 draft_vconf beside draft_vba; FLARE idea 5's Qwen form): VBA's joint survival from each
+ * proposal's OWN probability under the drafter (Scheduler::set_vba_conf, a new epoch a drafter step) in place of the sequence's
+ * half-life acceptance. Five sequences proposing 4 after 100 verifies where sequence i accepted { 4, 3, 2, 1, 0 } (the half-life
+ * puts sequence 0 first), then fresh scores that say the opposite (sequence i's positions at { 0.05, 0.2, 0.5, 0.8, 0.95 }),
+ * P = 13 (8 drafts): (a) draft_vconf 1 -> the drafts follow the scores: sequence 4 deepest, sequence 0 none; rows 13 exactly;
+ * (b) NEGATIVE CONTROL draft_vconf 0 -> the half-life's order (sequence 0 deepest, sequence 4 none); (c) the scores of an OLDER
+ * epoch (vba_conf_begin after they were set) are not used -> the half-life's order; (d) vcf_prob = the softmax at column 0. */
+TEST(qwen_round87_vcf_the_drafters_own_scores_steer_vbas_budget) {
+    {   /* (d) */
+        const float inf = std::numeric_limits<float>::infinity();
+        const float a[8] = { 2.0f, 1.0f, 0.0f, -inf, -inf, -inf, -inf, -inf };
+        CHECK(std::fabs(vcf_prob(a, 8) - (float)(1.0 / (1.0 + std::exp(-1.0) + std::exp(-2.0)))) < 1e-6f);
+        const float e[8] = { 3, 3, 3, 3, 3, 3, 3, 3 };
+        CHECK(std::fabs(vcf_prob(e, 8) - 0.125f) < 1e-7f);
+        const float n[2] = { std::numeric_limits<float>::quiet_NaN(), 1.0f };
+        CHECK_EQ(vcf_prob(n, 2), 0.5f);
+        CHECK_EQ(vcf_prob(a, 1), 1.0f);
+    }
+    for (int arm = 0; arm < 3; ++arm) {   /* 0 fresh scores, 1 switch off (NEGATIVE CONTROL), 2 stale epoch */
+        DstSwitches restore;
+        CHECK(DstSwitches::set("draft_dmask", 0));
+        CHECK(DstSwitches::set("draft_vba", 0));
+        CHECK(DstSwitches::set("draft_vconf", 0));
+        Fixture f;
+        f.build(/*blocks=*/8192, /*states=*/96, /*max_tok=*/4160, /*max_ctx=*/60000);
+        f.cfg.n_spec = 4;
+        CHECK_OK(f.start());
+        (void)f.sch.set_draft_dcap(4);
+        std::vector<uint64_t> ids;
+        for (int i = 0; i < 5; ++i) ids.push_back(f.submit(100, 4000));
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(11);
+        int32_t draft[4] = { 21, 22, 23, 24 };
+        auto order = [&](uint64_t id) { return (int)(std::find(ids.begin(), ids.end(), id) - ids.begin()); };
+        for (int k = 0; k < 100; ++k) {
+            for (uint64_t id : ids) CHECK_OK(f.sch.set_draft(id, draft, 4));
+            REQUIRE(f.sch.step() != nullptr);
+            CHECK_OK(f.commit(9, 0, [&](const StepEntry& e) { return std::min<int32_t>(e.n_spec, 4 - order(e.seq)); }));
+        }
+        CHECK(DstSwitches::set("draft_vba", 13));
+        CHECK(DstSwitches::set("draft_vconf", arm == 1 ? 0 : 1));
+        for (uint64_t id : ids) CHECK_OK(f.sch.set_draft(id, draft, 4));
+        f.sch.vba_conf_begin();
+        const float lvl[5] = { 0.05f, 0.2f, 0.5f, 0.8f, 0.95f };
+        for (int i = 0; i < 5; ++i) {
+            const float p[4] = { lvl[i], lvl[i], lvl[i], lvl[i] };
+            CHECK_OK(f.sch.set_vba_conf(ids[(size_t)i], p, 4));
+        }
+        CHECK_EQ(f.sch.set_vba_conf(987654321ull, lvl, 4), RAD_E_NOTFOUND);
+        if (arm == 2) f.sch.vba_conf_begin();   /* the scores above are now of an older epoch */
+        const int64_t fresh0 = f.sch.vba_count(3), half0 = f.sch.vba_count(4);
+        REQUIRE(f.sch.step() != nullptr);
+        std::vector<int> got(5, -1);
+        int64_t rows = 0;
+        for (const StepEntry& e : f.sch.plan().e) {
+            got[(size_t)order(e.seq)] = e.n_spec;
+            rows += e.n_tokens;
+        }
+        std::fprintf(stderr, "  round 87 VCF arm %d: drafts a sequence %d %d %d %d %d, rows %lld; entries by scores %lld, by half-life %lld\n",
+                     arm, got[0], got[1], got[2], got[3], got[4], (long long)rows, (long long)(f.sch.vba_count(3) - fresh0),
+                     (long long)(f.sch.vba_count(4) - half0));
+        CHECK_EQ(rows, (int64_t)13);
+        if (arm == 0) {
+            CHECK(got[4] >= got[3] && got[3] >= got[2] && got[2] >= got[1] && got[1] >= got[0]);
+            CHECK_EQ(got[0], 0);
+            CHECK(got[4] >= 3);
+            CHECK_EQ(f.sch.vba_count(3) - fresh0, (int64_t)5);
+            CHECK_EQ(f.sch.vba_count(4) - half0, (int64_t)0);
+        } else {   /* the half-life's order: sequence 0 deepest */
+            CHECK(got[0] >= got[1] && got[1] >= got[2] && got[2] >= got[3] && got[3] >= got[4]);
+            CHECK_EQ(got[4], 0);
+            CHECK(got[0] >= 3);
+            CHECK_EQ(f.sch.vba_count(3) - fresh0, (int64_t)0);
+            CHECK_EQ(f.sch.vba_count(4) - half0, arm == 2 ? (int64_t)5 : (int64_t)0);
+        }
+        CHECK(DstSwitches::set("draft_vba", 0));
+        CHECK(DstSwitches::set("draft_vconf", 0));
+    }
+    std::string why;
+    CHECK(!fn4::request("draft_vconf", 3, &why));
+    CHECK(why == "draft_vconf takes 0..2");
 }
 
 /* IDEAS track lever XCH (xhist.h, RADIANCE_DRAFT_XHIST; ~/gpu/ds41/tp8/ideas/STATE.md item 8; HYPERFLARE-IDEAS row 13): beside a

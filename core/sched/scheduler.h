@@ -20,6 +20,7 @@
 #include "ngram.h"
 
 #include <chrono>
+#include <cmath>
 #include <climits>
 #ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK
 #include <functional>
@@ -29,6 +30,16 @@
 #include <unordered_map>
 
 namespace rad {
+
+/* Qwen loop round 87 lever VCF: a draft position's probability under the drafter from its round's scores v[0 .. pitch) (column 0
+ * the proposal's): the softmax at column 0 over the row's finite scores; 0.5 (VBA's prior) where column 0 is not finite. */
+inline float vcf_prob(const float* v, int64_t pitch) {
+    if (!v || pitch < 1 || !std::isfinite(v[0])) return 0.5f;
+    double z = 0.0;
+    for (int64_t c = 0; c < pitch; ++c)
+        if (std::isfinite(v[c])) z += std::exp((double)v[c] - (double)v[0]);
+    return z >= 1.0 ? (float)(1.0 / z) : 0.5f;
+}
 
 /* The scheduler's own per-request state. Request (rad_core.h) is shared across components and
  * frozen; state only the scheduler needs lives here. */
@@ -135,6 +146,11 @@ struct SchedReq {
     /* IDEAS lever VBA (fn4 draft_vba): this sequence's conditional acceptance by draft position (0 = not yet measured: the
      * prior), fed by every verify of a head proposal whatever the window policy */
     float      vba_a[RAD_SCHED_MAX_SPEC] = {};
+    /* Qwen loop round 87 lever VCF (fn4 draft_vconf): the drafter's OWN probability of each proposal position of the proposal
+     * published last (Scheduler::set_vba_conf), valid while vba_ce is the scheduler's vconf epoch; vba_cn positions */
+    float      vba_c[RAD_SCHED_MAX_SPEC] = {};
+    int32_t    vba_cn = 0;
+    uint64_t   vba_ce = 0;
     /* IDEAS lever XCH: this request's output tokens already in the cross-request history (DecodedHistory) */
     int64_t    xh_done = 0;
     /* The proposal the step being planned carries came from prompt lookup (StepEntry::ngram). */
@@ -424,6 +440,12 @@ public:
      * (draft_cap): the controller's depth, or what the adaptive policy gives the sequence. */
     /* `parents`: a tree drafter's (rad_drafter_tree), node j + 1's parent node, null for a chain. */
     int      set_draft(uint64_t id, const int32_t* tokens, int n, const int32_t* parents = nullptr);
+    /* Qwen loop round 87 lever VCF (fn4 draft_vconf > 0 beside draft_vba > 0): a drafter's step of scores begins (every score set
+     * before is stale from here), then each drafting sequence's per-position probabilities p[0 .. n) of the proposal it just made
+     * (position j's given positions < j). cap_rows' VBA frontier values a decode entry by them while they are of the current epoch,
+     * else by the half-life acceptance. RAD_E_NOTFOUND for a request no longer held. */
+    void     vba_conf_begin();
+    int      set_vba_conf(uint64_t id, const float* p, int n);
 
     /* ---------------------------------------------------------- media the encoder owes
      * A request carrying media is admitted only once every item is encoded; until then it keeps
@@ -1025,7 +1047,9 @@ private:
     bool          bi_lone_last_ = false;   /* fn4 BI chunking 5: the last step was a lone prefill step */
     int           bi_lone_run_ = 0;        /* IDEAS lever KPC: lone prefill steps in a row beside decoding sequences */
     int64_t       kpc_n_[2] = {};          /* IDEAS lever KPC: decode turns deferred (a lone piece instead), decode turns taken */
-    int64_t       vba_n_[3] = {};          /* IDEAS lever VBA: steps allocated, drafts cut, steps at two depths or more */
+    int64_t       vba_n_[5] = {};          /* IDEAS lever VBA: steps allocated, drafts cut, steps at two depths or more;
+                                            * lever VCF: decode entries valued by the drafter's scores, by the half-life */
+    uint64_t      vconf_epoch_ = 0;        /* lever VCF: bumped once a drafter's scores are handed over (vba_conf_begin) */
     /* IDEAS lever XCH (xhist.h; RADIANCE_DRAFT_XHIST = ring tokens at start, 0 = none): validated outputs across requests for
      * the draft hybrid's lookup; xh_flush moves a request's new output in (runs of >= 32, the rest when it ends) */
     DecodedHistory xh_;
@@ -1101,7 +1125,7 @@ public:
     /* IDEAS lever KPC: 0 = BI5 decode turns deferred for a lone piece, 1 = turns taken under k >= 2 */
     int64_t kpiece_count(int i) const { return i >= 0 && i < 2 ? kpc_n_[i] : 0; }
     /* IDEAS lever VBA: 0 = steps allocated, 1 = drafts cut, 2 = steps left at two depths or more */
-    int64_t vba_count(int i) const { return i >= 0 && i < 3 ? vba_n_[i] : 0; }
+    int64_t vba_count(int i) const { return i >= 0 && i < 5 ? vba_n_[i] : 0; }
 private:
     IKVManager*   kv_ = nullptr;
 #ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK

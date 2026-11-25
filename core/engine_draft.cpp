@@ -190,6 +190,16 @@ int Engine::step_state_init() {
         fn4::dspark_register(false, false, 0, 0);
     }
 
+    /* Qwen loop round 87 lever VCF: the serial drafter's round scores, pinned, [round][max_seqs][pitch] */
+    if (sconf_buf_ && sconf_pitch_ > 0) {
+        sconf_host_ = static_cast<float*>(rad_dev_alloc((int64_t)drafter_.depth * n_slot * sconf_pitch_ * 4, RAD_MEM_HOST_PINNED));
+        if (!sconf_host_) return RAD_E_NOMEM;
+        RAD_TRY(rad_event_create_as(&sconf_ev_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+        RAD_INFO("lever VCF: drafter '%s' declares its round scores (%lld a drafting row); fn4 draft_vconf %d (0 half-life, 1 fresh "
+                 "scores behind a wait a step, 2 the last published proposal's) beside draft_vba %d (POST /admin/fn4)",
+                 drafter_.name, (long long)sconf_pitch_, fn4::draft_vconf(), fn4::draft_vba());
+    }
+
     RAD_TRY(rad_event_create_as(&step_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
     RAD_TRY(rad_event_create_as(&tok_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
     return RAD_OK;
@@ -219,6 +229,10 @@ void Engine::step_state_fini() {
     alt_host_ = nullptr;
     if (conf_ev_) rad_event_destroy(conf_ev_);
     conf_ev_ = nullptr;
+    if (sconf_host_) rad_dev_free(sconf_host_, RAD_MEM_HOST_PINNED);
+    sconf_host_ = nullptr;
+    if (sconf_ev_) rad_event_destroy(sconf_ev_);
+    sconf_ev_ = nullptr;
     ctxskip_fini();
 }
 
@@ -700,6 +714,11 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
     serial_rounds_ = 0;
     serial_rows_   = 0;
     serial_done_   = 0;
+    /* lever VCF: this step's scores are copied while draft_vconf asks and VBA allocates (latched for the step) */
+    sconf_mode_    = sconf_host_ && fn4::draft_vba() > 0 ? std::max(0, fn4::draft_vconf()) : 0;
+    sconf_rows_    = 0;
+    sconf_rounds_  = 0;
+    sconf_applied_ = true;
     fal_arm((uint32_t)step, so);   /* RADIANCE_DRAFT_FORCE_AL's draw key for this step's ADV_ACCEPT and collect */
     /* A step issued ahead continues from the card's acceptance, so run it even without drafts. */
     if (!serial_drafting()) {
@@ -783,6 +802,20 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
         }
         if (rd > 0) serial_done_ = rd;
         else if (drafted > 0) serial_done_ = 1;
+        /* lever VCF: this round's scores of the drafting rows, rank 0's, behind its pass on the same stream (the next round
+         * overwrites them) */
+        if (sconf_mode_ > 0 && n > 0 && (rd > 0 || drafted > 0)) {
+            const int round = rd > 0 ? rd : 1;
+            const int rows = std::min(n, rd > 0 ? n : drafted);
+            Rank& r0 = *ranks_[0];
+            const void* src = r0.cx().buf_ptr(sconf_buf_);
+            if (!src || round > (int)drafter_.depth) return RAD_E_STATE;
+            const int64_t n_slot = cfg_.max_seqs > 0 ? cfg_.max_seqs : 1;
+            RAD_TRY(rad_memcpy_async(sconf_host_ + (int64_t)(round - 1) * n_slot * sconf_pitch_, src,
+                                     (int64_t)rows * sconf_pitch_ * 4, r0.cx().stream()));
+            sconf_rows_   = round == 1 ? rows : std::min(sconf_rows_, rows);
+            sconf_rounds_ = round;
+        }
     }
     if (serial_done_ <= 0 || n <= 0) return RAD_OK;
 
@@ -802,6 +835,49 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
     }
     RAD_TRY(rad_memcpy_async(slots_host_, r0.step_slots,
                              (int64_t)cfg_.max_seqs * (int64_t)sizeof(StepSlot), r0.cx().stream()));
+    /* lever VCF: the scores' end, which sconf_gate waits for before the step issued ahead is built */
+    if (sconf_mode_ > 0 && sconf_rounds_ > 0 && sconf_rows_ > 0) {
+        RAD_TRY(rad_event_record(sconf_ev_, r0.cx().stream()));
+        sconf_applied_ = false;
+    }
+    return RAD_OK;
+}
+
+/* Qwen loop round 87 lever VCF: each drafting row's per-position probability under the drafter -- the softmax of its round's
+ * scores at column 0 (the proposal), over the row's finite scores -- handed to the scheduler once a step under a new epoch, so
+ * the allocation of the verify that carries this proposal values it by them (Scheduler::cap_rows). The rows are the drafting
+ * rows in serial_row_'s order, as the rounds' advances read the proposal. */
+void Engine::sconf_apply() {
+    if (sconf_applied_) return;
+    sconf_applied_ = true;
+    const int64_t n_slot = cfg_.max_seqs > 0 ? cfg_.max_seqs : 1;
+    const int rows = std::min(sconf_rows_, serial_rows_), rounds = std::min(sconf_rounds_, serial_done_);
+    if (rows <= 0 || rounds <= 0) return;
+    lsched().vba_conf_begin();
+    float p[RAD_SCHED_MAX_SPEC];
+    for (int i = 0; i < rows; ++i) {
+        const int k = std::min(rounds, (int)RAD_SCHED_MAX_SPEC);
+        for (int r = 0; r < k; ++r) {
+            p[r] = vcf_prob(sconf_host_ + (int64_t)r * n_slot * sconf_pitch_ + (int64_t)i * sconf_pitch_, sconf_pitch_);
+        }
+        (void)lsched().set_vba_conf(serial_row_[(size_t)i].seq, p, k);
+    }
+    ++sconf_n_[1];
+    sconf_n_[2] += rows;
+}
+
+/* Qwen loop round 87 lever VCF under draft_vconf 1: before the step issued ahead is built, wait for this step's round scores
+ * (behind its last draft round on rank 0), then hand them over -- the one wait a step the fresh form costs. */
+int Engine::sconf_gate() {
+    if (sconf_applied_ || sconf_mode_ != 1) return RAD_OK;
+    const auto t0 = std::chrono::steady_clock::now();
+    RAD_TRY(rad_event_sync(sconf_ev_));
+    sconf_wait_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    ++sconf_n_[0];
+    sconf_apply();
+    if (sconf_n_[0] % 4096 == 1)
+        RAD_INFO("lever VCF (draft_vconf 1): %lld gates waited, %.3f ms a gate on average; %lld score sets handed over (%lld rows)",
+                 (long long)sconf_n_[0], sconf_wait_ms_ / (double)sconf_n_[0], (long long)sconf_n_[1], (long long)sconf_n_[2]);
     return RAD_OK;
 }
 
@@ -827,6 +903,8 @@ int Engine::finish_serial_drafter(const StepOut& so) {
     }
     lsched().serial_end(serial_done_);
     if (serial_done_ <= 0 || serial_rows_ <= 0) return RAD_OK;
+    /* lever VCF: the scores, where no step issued ahead took them (they landed with the slots) */
+    sconf_apply();
 
     Rank& r0 = *ranks_[0];
     const int rounds = serial_rounds_, done = serial_done_;

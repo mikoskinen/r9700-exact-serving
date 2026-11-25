@@ -2010,6 +2010,24 @@ void Scheduler::vba_observe(SchedReq& s, int32_t n_spec, int32_t accepted) {
     }
 }
 
+void Scheduler::vba_conf_begin() {
+    std::lock_guard<std::mutex> lk(mu_);
+    ++vconf_epoch_;
+}
+
+int Scheduler::set_vba_conf(uint64_t id, const float* p, int n) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = by_id_.find(id);
+    if (it == by_id_.end()) return RAD_E_NOTFOUND;
+    if (n < 0 || (n > 0 && !p)) return RAD_E_INVAL;
+    SchedReq& s = *reqs_[(size_t)it->second];
+    const int k = std::min<int>(n, RAD_SCHED_MAX_SPEC);
+    for (int j = 0; j < k; ++j) s.vba_c[j] = std::isfinite(p[j]) ? std::min(1.0f, std::max(1e-4f, p[j])) : 0.5f;
+    s.vba_cn = k;
+    s.vba_ce = vconf_epoch_;
+    return RAD_OK;
+}
+
 int64_t Scheduler::cap_rows(StepPlan& p, bool ahead) {
     int64_t seqs = 0, drafts = 0;
     int32_t top = 0;
@@ -2070,14 +2088,20 @@ int64_t Scheduler::cap_rows(StepPlan& p, bool ahead) {
         struct Pair { double v; int32_t d; int32_t e; };
         std::vector<Pair> pr;
         std::vector<StepEntry*> ents;
+        /* Qwen loop round 87 lever VCF (fn4 draft_vconf > 0): a head proposal whose drafter scores are of the current epoch
+         * is valued by them -- each position's probability under the drafter, fresh for this proposal -- in place of the
+         * sequence's half-life acceptance; a proposal without them (n-gram, no scores, an older epoch) as before */
+        const bool vcf = fn4::draft_vconf() > 0 && vconf_epoch_ > 0;
         for (StepEntry& e : p.e) {
             if (e.is_prefill) continue;
             const int32_t ei = (int32_t)ents.size();
             ents.push_back(&e);
             const SchedReq* sq = e.slot >= 0 && (size_t)e.slot < reqs_.size() ? reqs_[(size_t)e.slot].get() : nullptr;
+            const bool fresh = vcf && sq && !e.ngram && sq->vba_ce == vconf_epoch_ && sq->vba_cn >= e.n_spec;
+            if (vcf && e.n_spec > 0) ++vba_n_[fresh ? 3 : 4];
             double v = 1.0;
             for (int32_t d = 0; d < e.n_spec; ++d) {
-                const float a = sq && !e.ngram ? sq->vba_a[d] : 0.0f;
+                const float a = fresh ? sq->vba_c[d] : sq && !e.ngram ? sq->vba_a[d] : 0.0f;
                 v *= a > 0.0f ? (double)a : 0.5;
                 pr.push_back(Pair{ v, d, ei });
             }
@@ -2107,7 +2131,9 @@ int64_t Scheduler::cap_rows(StepPlan& p, bool ahead) {
             if (lo != hi) ++vba_n_[2];
             if (vba_n_[0] % 4096 == 1)
                 RAD_INFO("fn4 draft_vba %d (IDEAS lever VBA): %lld steps allocated, %lld drafts cut, %lld steps at two depths "
-                         "or more", vba, (long long)vba_n_[0], (long long)vba_n_[1], (long long)vba_n_[2]);
+                         "or more; draft_vconf %d (lever VCF): %lld decode entries valued by the drafter's scores, %lld by the "
+                         "half-life", vba, (long long)vba_n_[0], (long long)vba_n_[1], (long long)vba_n_[2], fn4::draft_vconf(),
+                         (long long)vba_n_[3], (long long)vba_n_[4]);
         }
     }
     if (seqs > 1 && top > 0 && (fn4::draft_dmask() != 0 || fn4::draft_uni() != 0) && !draft_.adaptive() && vba <= 0) {

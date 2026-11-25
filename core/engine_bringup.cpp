@@ -1784,6 +1784,9 @@ int Engine::declare() {
                      "(a test of the dspark_conf gate's path, not a confidence head)", drafter_.name);
         }
     }
+    /* Qwen loop round 87 lever VCF: a serial drafter's round scores (rad_drafter_round_scores), read on rank 0 (step_state_init) */
+    sconf_buf_   = drafter_.kind == RAD_DRAFT_SERIAL && drafter_.depth > 0 ? p0.drafter_scores : 0;
+    sconf_pitch_ = sconf_buf_ ? p0.drafter_scores_pitch : 0;
     /* --draft-short-from auto: a chain keeps its own block, a tree runs its short block from two
      * decoding sequences on. Its nodes are verify rows every drafting sequence pays for, which a
      * wide tree's extra nodes repay at one sequence and not at many. */

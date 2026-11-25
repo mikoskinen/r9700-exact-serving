@@ -1257,6 +1257,8 @@ int Engine::issue_ahead(const RadBatch** out) {
     }
     for (int i = 0; i < serial_rows_ && serial_done_ > 0; ++i)
         sched_.expect_draft(serial_row_[(size_t)i].seq, serial_done_);
+    /* Qwen loop round 87 lever VCF (draft_vconf 1): the step built next values its verify rows by this step's round scores */
+    if (serial_rows_ > 0 && serial_done_ > 0) RAD_TRY(sconf_gate());
     /* ds41-acc: a confidence gate waits for the query pass here, so the step built next verifies
      * each row's confident prefix (conf_gate); without one nothing waits. */
     if (block_rows_ > 0) RAD_TRY(conf_gate());

@@ -108,6 +108,10 @@
 #include <chrono>
 #include <thread>
 
+/* Qwen loop round 87 lever VCF: the core's serial-drafter round scores (abi/rad_builder.h); weak, so a core built before it
+ * loads this plugin (the scores are then not declared) */
+extern "C" int rad_drafter_round_scores(RadBuilder* b, rad_buf vals, int64_t pitch) __attribute__((weak));
+
 namespace qwen4exp_fp8 {
 
 /* fn4 (9.11.2026): an environment switch set and not 0. */
@@ -632,6 +636,15 @@ static bool bi_logits(RadCtx* c, const Model& m, const RadBatch* batch) {
      * launch at M = its rows (the matvec class it takes alone) */
     std::vector<int64_t> vq;
     if (vba_uneven(batch, sd, td, &vq) && td <= n && n - td <= batch->n_seq - sd) {
+        /* Qwen loop round 87 (lever VBA's rule-B form, LEVERS QFN-TP4-VBAKEY 'open behind it'): under bi_seg 3 a decode row's
+         * alone class is its alone step's at the published depth (q 4: WMMA), and VBA never cuts a lone sequence -- so a
+         * sequence VBA cut to 1 or 2 rows keeps the WMMA class: the decode rows in ONE launch when they are 3 or more (a row's
+         * bytes do not depend on M within WMMA), as bi_seg 3's uniform rule below. bi_seg 2: a launch per height class as before. */
+        if (bsm >= 3 && td >= 3) {
+            one(0, td);
+            for (int64_t rr = td; rr < n; ++rr) one(rr, 1);
+            return true;
+        }
         int64_t r = 0;
         for (int64_t s2 = 0; s2 < sd;) {
             if (vq[(size_t)s2] >= 3) {
@@ -2686,6 +2699,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         dd.proposal_pitch = kDraftTopR;   /* the pick is column 0; see kDraftTopR */
         dd.mask_token     = -1;
         RAD_ARCH_TRY(rad_declare_drafter(b, &dd));
+        /* Qwen loop round 87 lever VCF (RADIANCE_FN4_DRAFT_CONF=1 at start; the engine's fn4 draft_vconf reads them): the
+         * round's candidate scores -- `mtp_dval`, column 0 the proposal's (the exact reranked top-R logits, or the 2-bit head's
+         * where no rerank runs) -- as the serial drafter's round scores. Unset: nothing declared (the declares as before). */
+        if (fn4_env_on("RADIANCE_FN4_DRAFT_CONF") && m.b_mtp_dval) {
+            if (!rad_drafter_round_scores)
+                rad_note(b, "RADIANCE_FN4_DRAFT_CONF: this core has no rad_drafter_round_scores (lever VCF): not declared");
+            else
+                RAD_ARCH_TRY(rad_drafter_round_scores(b, m.b_mtp_dval, kDraftTopR));
+        }
         rad_note(b, "MTP head: one gated-attention layer with 512 routed experts over the wide "
                     "stream, %d serial draft round(s)", ctx->max_spec);
     } else if (nextn > 0) {

@@ -1137,6 +1137,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kVbaForms,      /* IDEAS track lever VBA: the plugins, a step at two depths in each sequence's alone forms */
               kChainRows,     /* IDEAS track lever CRW: libr4d, families chained past the 32-row rule (mask) */
               kDraftDcap2,    /* Qwen loop round 74 lever DLT: the scheduler, DLH's hold at a THIRD depth from more decode rows */
+              kDraftVconf,    /* Qwen loop round 87 lever VCF: the engine + scheduler, VBA's survival from the MTP head's own per-step scores */
               kSwitches };
 static constexpr int kQwenFirst = kNoRoute;
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
@@ -1172,6 +1173,12 @@ int  vba_forms();                             /* IDEAS lever VBA: 1 = the plugin
  * under DLH's hold (fixed window, draft_dcap D + draft_dcap_n 100 + N) a cycle that opens with at least N2 decode rows drafts D2 where D2 is
  * under the depth the hold gives it -- three depths by load (the configured one under N rows, D from N, D2 from N2), one depth a step */
 int  draft_dcap2();
+/* Qwen loop round 87 lever VCF (RADIANCE_FN4_DRAFT_VCONF, POST draft_vconf; needs draft_vba > 0 and a serial drafter that declares its
+ * round scores, rad_drafter_round_scores: the Qwen plugins under RADIANCE_FN4_DRAFT_CONF=1): VBA's joint survival from each proposal's
+ * OWN probability under the drafter (the top-R softmax of its exact reranked scores, read back behind every round) in place of the
+ * sequence's half-life acceptance. 0 = today (half-life); 1 = FRESH: the step issued ahead waits for the drafter's scores of the
+ * proposal it verifies (one wait a step); 2 = LAGGED: no wait -- the scores of the proposal published last (one step older). */
+int  draft_vconf();
 /* Whether switch i is one of the Qwen line's (kQwenFirst on). */
 inline bool qwen_switch(int i) { return i >= kQwenFirst && i < kSwitches; }
 /* Lever RCO (ds41-launch): the route_copy_ov switch once set, else RADIANCE_AQL_ROUTE_OV (1 = on) at start; read by
