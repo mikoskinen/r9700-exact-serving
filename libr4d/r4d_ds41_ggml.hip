@@ -4172,15 +4172,6 @@ static int wmk_code20(int ty, long long Ntot, long long K, long long M) {
         if (Ntot == 1600 && K == 6144) return 595012;
         if (Ntot == 1536 && K == 5120 && !lo) return 2692164;
     }
-    /* lever G2XQ5 (DRAFTER track 25.11.2026 round 200, under G2XH's scope): the trunk's q5_K o_b 5120 x 2048 at 33..48 rows runs mode 19's
-     * G1 KP 1 rule (70724; lq310 stamps: 32.3 us a call, follower 5 calls a 33..48 lane step, leader 1.76) while q6_K's o_b runs ~25-29 us;
-     * xeon r200a pin screen (IL, mode 119, one process a pin) us a call at 33 / 40 / 48 rows 33.1 / 34.4 / 34.9 -> 60888132 30.4 / 31.5 /
-     * 32.4, 52499524 30.8 / 31.9 / 32.9, 23139396 31.2 / 32.4 / 32.6. Bench only: R4D_G2XQ5=<code> swaps the code (0 = off). The same
-     * bytes: every launch code computes the part order. */
-    if (hs1 && ty == GG_Q5_K && Ntot == 5120 && K == 2048 && !lo) {
-        static const int q5c = [] { const char* e = std::getenv("R4D_G2XQ5"); return e ? std::atoi(e) : 60888132; }();
-        if (q5c > 0) return q5c;
-    }
     if (hs1) return 0;
     if (ty == GG_Q5_K && Ntot == 8192 && K == 1280 && lo) return 23139396;
     if (ty == GG_Q8_0 && Ntot == 2048 && K == 4096 && lo) return 8459332;
