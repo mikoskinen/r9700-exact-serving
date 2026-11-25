@@ -811,7 +811,7 @@ TEST(vlx_pools_one_threshold_over_the_cycles) {
     const double v = 3.0;
     const int plain = (int)(rows * v);
     std::vector<double> keys((size_t)(rows * steps));
-    int64_t warm = 0, drafts = 0, cycles = 0, over = 0, under = 0, capped_seen = 0, rows_sum = 0;
+    int64_t warm = 0, drafts = 0, cycles = 0, over = 0, under = 0, capped_seen = 0, rows_sum = 0, cdrafts = 0, crows = 0;
     for (int c = 0; c < 4000; ++c) {
         /* a cycle's level: some cycles confident (P_0 ~ 0.95), some not (~0.5); each row's keys fall along it */
         const double lvl = c % 3 == 0 ? 0.95 : c % 3 == 1 ? 0.75 : 0.5;
@@ -837,16 +837,19 @@ TEST(vlx_pools_one_threshold_over_the_cycles) {
             if (c % 3 == 2 && b < plain) ++under;
         }
         if (c >= 3000 && b == cap) ++capped_seen;
+        if (c >= 3300) { cdrafts += b; crows += rows; }
     }
-    const double mean = (double)drafts / (double)rows_sum;
+    const double mean = (double)drafts / (double)rows_sum, cmean = (double)cdrafts / (double)crows;
     fprintf(stderr, "    VLX: warm-up cycles at the plain budget %lld of 32, mean %.3f drafts a row (V 3.0) over %lld cycles, "
-            "confident cycles over the plain %lld, weak under %lld, cap-bound %lld of 1000\n", (long long)warm, mean,
-            (long long)cycles, (long long)over, (long long)under, (long long)capped_seen);
+            "confident cycles over the plain %lld, weak under %lld, cap-bound %lld of 1000, mean under the cap %.3f\n", (long long)warm,
+            mean, (long long)cycles, (long long)over, (long long)under, (long long)capped_seen, cmean);
     CHECK_EQ(warm, (int64_t)32);
     CHECK(std::fabs(mean - v) < 0.05 * v);
     CHECK(over > 700);
     CHECK(under > 700);
     CHECK(capped_seen > 0);
+    /* the integral keeps V on the mean where the cap binds (a proportional feedback left 2.17 at V 2.5 under a 24-draft cap) */
+    CHECK(std::fabs(cmean - v) < 0.03 * v);
     const std::string j = t.json();
     CHECK(j.find("\"vlx\": {\"decay\": 0.99, \"bins\": 1024, \"cycles\": 4000") != std::string::npos);
     t.vl_cycle(true, true, 5, 30, 24);

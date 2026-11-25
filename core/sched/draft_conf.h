@@ -99,7 +99,8 @@ int req_bin(double rho);
  *   VLX (M & 2)  the cycle's budget is the number of its candidates whose key clears ONE threshold T pooled over every lane's
  *                recent budget cycles (Tracker::vlx_budget: a histogram of kVlxBins over [0, kVlxKeyMax) of the cycles' keys and
  *                their rows, both decayed kVlxDecay a cycle; T = where the pooled candidates above it are Bt drafts a row,
- *                Bt = V + (V - the pooled cycles' realised drafts a row), clamped to [0, steps]), capped at R - rows when R > 0;
+ *                Bt = V + I clamped to [0, steps], I += kVlxGain x (V - the cycle's drafts a row) after each pooled cycle, so the
+ *                realised mean is V also where the cap binds), capped at R - rows when R > 0;
  *                until kVlxWarm rows are pooled the cycle runs floor(rows x V) (capped the same way).
  * keys[] = rows x steps, non-increasing along each row, -1 = no candidate from there on. */
 struct VlMode {
@@ -108,7 +109,7 @@ struct VlMode {
 };
 VlMode vl_mode(int v);
 enum { kVlpPrior = 32, kVlxBins = 1024 };
-constexpr double kVlpHalf = 65536.0, kVlxDecay = 0.99, kVlxKeyMax = 2.0, kVlxWarm = 256.0, kVlTie = 1e-9;
+constexpr double kVlpHalf = 65536.0, kVlxDecay = 0.99, kVlxKeyMax = 2.0, kVlxWarm = 256.0, kVlTie = 1e-9, kVlxGain = 0.02;
 /* c_j at cumulative confidence p from position j's 20-point table (non-decreasing): linear between the twentieths' midpoints,
  * from (0, 0) to the first, flat past the last; + kVlTie x p so a flat stretch keeps the plain order. */
 double cal_key(const double* tab20, double p);
@@ -205,7 +206,7 @@ private:
      * VLX's pooled key histogram + rows + realised drafts (decayed a cycle), and the cycles' counts */
     double vp_ver_[kMaxLen][kJointBins] = {}, vp_hit_[kMaxLen][kJointBins] = {}, vp_add_ = 0.0;
     int64_t vp_halvings_ = 0;
-    double vx_h_[kVlxBins] = {}, vx_rows_ = 0.0, vx_taken_ = 0.0, vx_trows_ = 0.0, vx_t_ = -1.0;
+    double vx_h_[kVlxBins] = {}, vx_rows_ = 0.0, vx_i_ = 0.0, vx_t_ = -1.0;
     int64_t vl_cycles_[2] = {}, vl_moved_ = 0, vl_drafts_ = 0, vl_plain_ = 0;
     int64_t vx_cycles_ = 0, vx_warm_ = 0, vx_capped_ = 0, vx_rows_sum_ = 0, vx_drafts_sum_ = 0, vx_plain_sum_ = 0;
     int64_t vx_dhist_[17] = {};   /* this cycle's drafts - plain, clipped to [-8, 8] */

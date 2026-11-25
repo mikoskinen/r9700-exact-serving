@@ -470,9 +470,9 @@ int Tracker::vlx_budget(const double* keys, int rows, int steps, double v, int c
         budget = plain < cap ? plain : cap;
         ++vx_warm_;
     } else {
-        /* the pooled threshold: Bt drafts a row above it over the pooled cycles; Bt corrects the realised mean */
-        const double real = vx_trows_ > 0.0 ? vx_taken_ / vx_trows_ : v;
-        double bt = v + (v - real);
+        /* the pooled threshold: Bt drafts a row above it over the pooled cycles; Bt = V + the integral of V - each cycle's
+         * drafts a row (a cap that binds in some cycles leaves the pooled count above what they take: the integral closes it) */
+        double bt = v + vx_i_;
         bt = bt < 0.0 ? 0.0 : bt > (double)steps ? (double)steps : bt;
         const double q = bt * vx_rows_, w = kVlxKeyMax / (double)kVlxBins;
         double cum = 0.0;
@@ -487,14 +487,14 @@ int Tracker::vlx_budget(const double* keys, int rows, int steps, double v, int c
             if (keys[e] >= 0.0 && keys[e] >= t) ++c;
         budget = c < cap ? c : cap;
         if (c > cap) ++vx_capped_;
+        vx_i_ += kVlxGain * (v - (double)budget / (double)(rows > 0 ? rows : 1));
+        vx_i_ = vx_i_ < -v ? -v : vx_i_ > (double)steps ? (double)steps : vx_i_;
     }
     vx_t_ = t;
     for (int b = 0; b < kVlxBins; ++b) vx_h_[b] *= kVlxDecay;
     vx_rows_ = kVlxDecay * vx_rows_ + (double)rows;
     for (int e = 0; e < n; ++e)
         if (keys[e] >= 0.0) vx_h_[vx_bin(keys[e])] += 1.0;
-    vx_taken_ = kVlxDecay * vx_taken_ + (double)budget;
-    vx_trows_ = kVlxDecay * vx_trows_ + (double)rows;
     ++vx_cycles_;
     vx_rows_sum_ += rows;
     vx_drafts_sum_ += budget;
@@ -591,7 +591,7 @@ std::string Tracker::json() const {
              ", \"bins\": " + std::to_string((int)kVlxBins) + ", \"cycles\": " + std::to_string(vx_cycles_) +
              ", \"warm\": " + std::to_string(vx_warm_) + ", \"capped\": " + std::to_string(vx_capped_) + ", \"rows\": " +
              std::to_string(vx_rows_sum_) + ", \"drafts\": " + std::to_string(vx_drafts_sum_) + ", \"plain\": " +
-             std::to_string(vx_plain_sum_) + ", \"t_last\": " + fmt_num(vx_t_) + ", \"pooled_rows\": " + fmt_num(vx_rows_) +
+             std::to_string(vx_plain_sum_) + ", \"t_last\": " + fmt_num(vx_t_) + ", \"bias\": " + fmt_num(vx_i_) + ", \"pooled_rows\": " + fmt_num(vx_rows_) +
              ", \"dhist\": [";
         for (int d = 0; d < 17; ++d) o += (d ? ", " : "") + std::to_string(vx_dhist_[d]);
         o += "]}}";

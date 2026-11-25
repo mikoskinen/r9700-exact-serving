@@ -844,7 +844,7 @@
  *                   P_j, halved every 65,536 verified positions; interpolated between midpoints), held non-increasing along a row (each
  *                   row's share stays a prefix); 2 lever VLX -- the cycle's budget is not floor(rows x V) but the candidates whose key
  *                   clears ONE threshold pooled over every lane's recent budget cycles (dconf::Tracker::vlx_budget: a decayed histogram
- *                   of the keys, 0.99 a cycle, set so the pooled cycles verify V drafts a row on the mean, the shortfall fed back),
+ *                   of the keys, 0.99 a cycle, set so the pooled cycles verify V drafts a row on the mean, the shortfall integrated),
  *                   capped at R - rows drafts when R > 0 (R = the verify's drafting rows + drafts a lane step may reach: 48 keeps a
  *                   lane of 16 inside its 48-row tile; 0 = the block's own bound); the first 256 pooled rows run floor(rows x V);
  *                   3 both. R only with M 2 / 3. A VLR value (dspark_conf + 2 x 10^9) scales the keys as before. Off a budget cycle
