@@ -3893,6 +3893,7 @@ extern "C" void r4d_gg_wmk_hrs(int on) { g_wmk_hrs = on ? 1 : 0; }
  * 17 / 24 / 32 rows 272.5 / 281.5 / 288.6 -> 246.3 / 251.0 / 256.1 (-9.6 / -10.8 / -11.3 %); 33 / 40 / 48 rows 307.2 / 315.8 / 322.6 ->
  * 300.1 / 309.1 / 315.9 (-2.1..-2.3 %: under 3 %, not taken); 16 rows +1.9 % (not taken). Logits byte-identical to the served rule's
  * at every row count (rule A: form 326 computes the part order, as every decode-band code -- --wmkroute's prefill rows = the row alone).
+ * Round 197 r197d / r197e: also 8..16 rows in form 126 (MT 1 NT 2 WN 8) -2.9..-3.8 % (hpf_form below).
  * Switch: fn4 ds41_wmk + 20000 (e.g. 20019; with CIF 30019; reads back as given) or RADIANCE_DS41_HPF=1 at load while no switch value has
  * been set. Unset / 0: today's launches. */
 std::atomic<int> g_wk_hpf{-1};
@@ -3910,11 +3911,16 @@ int r4d_gg_hpf_get() {
 }
 void r4d_gg_hpf_set(int on) { g_wk_hpf.store(on == 1 ? 1 : 0, std::memory_order_relaxed); }
 /* The head's IL prefill form by rows under HPF (0 = not taken: the served decode codes); bench R4D_HPF_FORM=<form> takes that form at every
- * row count 1..64 (r197d's price list). */
+ * row count 1..64. xeon GPU1 r197d / r197e (pfh --il 1 --batch 20, in process A B B A x 2 a form, us a head call, served rule -> form):
+ *   126 (MT 1 NT 2 WN 8)   1 / 2 / 4 / 5 / 6 rows -1.0 / -1.4 / -1.9 / -2.6 / -2.7 % (not taken, < 3 %); 8 / 12 / 16 rows 241.9 / 246.0 / 246.6 ->
+ *                          235.0 / 236.5 / 237.6 (-2.9 / -3.8 / -3.7 %, two passes within 0.1 %) -> taken at 8..16; 17..32 ~0, 33..48 +25 %
+ *   326 (MT 3 NT 2 WN 8)   17 / 24 / 32 rows -9.5 / -11.5 / -10.4 % -> taken at 17..32; <= 16 +1.6..+2.5 %, 33..48 -2.0..-2.3 % (not taken)
+ *   226 / 316 / 216 / 325 / 315: no row count where they beat 126 / 326 (226 17..32 -3.8..-11.1 %, 316 <= 16 -0.3..-3.1 %), 33..48 +7..+42 %.
+ * Every form the same bytes (logits identical in every play). */
 static int hpf_form(long long M) {
     static const int pin = [] { const char* e = std::getenv("R4D_HPF_FORM"); return e ? std::atoi(e) : 0; }();
     if (pin > 0) return M >= 1 && M <= 64 ? pin : 0;
-    return M > 16 && M <= 32 ? 326 : 0;
+    return M >= 8 && M <= 16 ? 126 : M > 16 && M <= 32 ? 326 : 0;
 }
 static int hpf_takes(bool f32out, long long N, long long M) { return f32out && N >= 16384 && r4d_gg_hpf_get() > 0 ? hpf_form(M) : 0; }
 constexpr int kWmkHrs32 = kWmkCode | 2097152 | 4194304 | 16777216 | 536870912;   /* 560010308 */
