@@ -18306,7 +18306,9 @@ TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
  *     published program): KVRAM one process, W(1,3) one lane, W(2,4) two lanes, W(1,3) three lanes (the wrap-around cut).
  * (1) Through the server, d113's bed (six-layer llama, W(2,4) 4 lanes BG 2, segments paced 15 ms, the KV copy + its check, today's AgentX
  *     set incl. NBT + D47 rows 2 / 2, the seat valve, UNR3, tape cap) + KVRAM: DHA (pp_lead_seg 2097152), LSO's card form + DHA, DHA with
- *     the check every 16 steps (decode heads pass held BG heads); and 3 lanes BG 1 at the wrap-around cut W(1,3) with the AgentX set + PCE 16.
+ *     the check every 16 steps (decode heads pass held BG heads); and 3 lanes BG 1 at the wrap-around cut W(1,3) with the AgentX set +
+ *     RADIANCE_PREFIX_ENTRY_TOKENS=16 (tp8 loop D116, R: the stand-in's cache entry = its kv_attn block = 16 = that env, so PCE is NOT taken
+ *     here -- the arm runs today's entry; PCE's own host evidence is mem_test d110_pce / d116; the line below says which it ran).
  * Claims: identical recordings; every request = one plain process's tokens; KV-copy checks > 0 with 0 differ; no E line; both nodes exit 0;
  * every verify clean (and some ran); the kvram stop line with promotions > 0; DHA's held heads all issued, > 0 over its arms. Negative
  * controls, each caught: the KL one-process arm with libref's writer skipping the mirror (RADIANCE_KVRAM_TEST_MUT=3), the DHA arm with a
@@ -18449,7 +18451,8 @@ TEST(d114_kvram_folded_beneath_the_tips_levers_keeps_one_process_tokens_and_reco
                         flog.find("kvram: host-backed KV groups on (RADIANCE_KVRAM=1)") != std::string::npos;
         fprintf(stderr, "    D114 %-8s (W(%s), %d lanes BG %d, pp_lead_seg %d, KV check every %d%s, KVRAM 256-token slots): %d of %zu requests differ; "
                         "KV-copy checks %lld, %lld differ; E %zu; exits %d / %d; verify %zu clean / %zu differing; promoted %lld; DHA held %lld, issued %lld\n",
-                a.name, a.cut, a.lanes, a.bg, a.form, a.kvc, a.pce ? ", PCE 16" : "", differ, ref.size(), checks, kdiff, elines, lrc, frc, ok, bad,
+                a.name, a.cut, a.lanes, a.bg, a.form, a.kvc,
+                a.pce ? (llog.find("-- 16-token entries instead of the groups' lcm") != std::string::npos ? ", PCE 16 taken" : ", PCE 16 env (not taken: the stand-in's lcm is 16)") : "", differ, ref.size(), checks, kdiff, elines, lrc, frc, ok, bad,
                 promoted, held, issued);
         if (a.mut) {
             caught = differ > 0 || bad > 0 || kdiff > 0 || elines > 0 ? 1 : 0;
