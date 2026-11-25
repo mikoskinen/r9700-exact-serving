@@ -92,7 +92,9 @@ int TierExec::configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
     verify_ = std::getenv("RADIANCE_DEBUG_TIER_VERIFY") != nullptr;
     {   /* tp8 loop P97 round 90 */
         const char* f = std::getenv("RADIANCE_KV_TIER_RESTORE_FENCE");
-        fence_restore_ = f && !std::strcmp(f, "1");
+        /* tp8 loop P97 round 91: 2 = the narrow form (the host copy into staging overlaps the compute stream; the scatter into the
+         * pool waits for it) */
+        fence_restore_ = f && !std::strcmp(f, "1") ? 1 : f && !std::strcmp(f, "2") ? 2 : 0;
     }
     verify_rep_ = verify_ && !leader_ && rep_bytes_ > 0;
 
@@ -115,9 +117,12 @@ int TierExec::configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
                   rep_bytes_ > 0 ? " of it replicated on every rank and held once a slot)" : "",
                   max_batch_);
     report_ = buf;
-    if (fence_restore_)
+    if (fence_restore_ == 1)
         report_ += "; a restore first waits for everything the rank's compute stream was given (RADIANCE_KV_TIER_RESTORE_FENCE=1, "
                    "tp8 loop P97)";
+    else if (fence_restore_ == 2)
+        report_ += "; a restore's scatter into the pool waits for everything the rank's compute stream was given at its issue, its "
+                   "host copy into staging does not (RADIANCE_KV_TIER_RESTORE_FENCE=2, tp8 loop P97)";
     enabled_ = true;
     return RAD_OK;
 }
@@ -631,9 +636,14 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
      * out is; the compute stream still waits for the restore below */
     if (fence_restore_) {
         TIER_TRY(rad_event_record(ev_compute_, compute), "ordering the restore after the compute stream");
-        TIER_TRY(rad_event_wait(stream_, ev_compute_), "ordering the restore after the compute stream");
-        ++st_.restore_fenced;
+        if (fence_restore_ == 1) {
+            TIER_TRY(rad_event_wait(stream_, ev_compute_), "ordering the restore after the compute stream");
+            ++st_.restore_fenced;
+        }
     }
+    /* tp8 loop P97 round 91 (=2): the first scatter waits for the compute stream as the restore found it; the host copy before it
+     * does not (staging is the tier's own) */
+    bool scatter_fenced = fence_restore_ != 2;
     const int ri = ring_next_;
     ring_next_ = (ring_next_ + 1) % kRing;
     int32_t* h = idx_host_ + ng * copy_idx_ + (int64_t)ri * (int64_t)ng * chain_idx_;
@@ -652,6 +662,11 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
         for (int64_t b = 0; b < c && st == RAD_OK; b += max_batch_) {
             const int64_t cc = std::min<int64_t>(max_batch_, c - b);
             if ((st = copy_runs(order_, s + (size_t)b, cc, /*out=*/false)) != RAD_OK) break;
+            if (!scatter_fenced) {
+                scatter_fenced = true;
+                if ((st = rad_event_wait(stream_, ev_compute_)) != RAD_OK) break;
+                ++st_.restore_fenced;
+            }
             for (size_t gidx = 0; gidx < ng && st == RAD_OK; ++gidx)
                 for (int64_t l = 0; l < gi_[gidx].n_layers && st == RAD_OK && !gi_[gidx].zero; ++l)
                     st = run_rows(gi_[gidx].scatter, /*scatter=*/true, gi_[gidx], l, stage_,

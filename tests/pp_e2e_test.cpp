@@ -56,6 +56,14 @@ std::vector<std::string> engine_env(const std::vector<std::string>& more = {}) {
                                    std::string("RADIANCE_HOME=") + RAD_E2E_HOME,
                                    "RADIANCE_PP_CONNECT_MS=60000", "RADIANCE_PP_DEAD_MS=2000" };
     e.insert(e.end(), more.begin(), more.end());
+    /* tp8 loop P97 round 91 (a sweep knob, tests only): RAD_E2E_ENGINE_ENV="K=V K2=V2" is appended to every engine's env (both nodes), e.g.
+     * RADIANCE_DEBUG_PP_INFLIGHT=1 over every pair bed; unset = as before */
+    if (const char* x = std::getenv("RAD_E2E_ENGINE_ENV"); x && *x) {
+        std::string w;
+        for (const char* c = x;; ++c) {
+            if (*c == ' ' || !*c) { if (!w.empty()) e.push_back(w); w.clear(); if (!*c) break; } else w += *c;
+        }
+    }
     return e;
 }
 
@@ -143,6 +151,20 @@ struct Proc {
     ~Proc() {
         if (child.pid > 0) kill(child.pid, SIGKILL);
         if (drain.joinable()) drain.join();
+        /* tp8 loop P97 round 91 (a sweep knob, tests only): RAD_E2E_GREP=text + RAD_E2E_GREP_OUT=file -- each engine's lines holding the
+         * text are appended to the file under the case's name (a sweep's counts from beds that pass); unset = nothing */
+        const char* g = std::getenv("RAD_E2E_GREP");
+        const char* o = std::getenv("RAD_E2E_GREP_OUT");
+        if (g && *g && o && *o && !log.empty())
+            if (FILE* f = std::fopen(o, "a")) {
+                for (size_t at = 0; (at = log.find(g, at)) != std::string::npos;) {
+                    const size_t l0 = log.rfind('\n', at), l1 = log.find('\n', at);
+                    const size_t b = l0 == std::string::npos ? 0 : l0 + 1, e = l1 == std::string::npos ? log.size() : l1;
+                    std::fprintf(f, "%s\t%.*s\n", ::radtest::current(), (int)(e - b), log.c_str() + b);
+                    at = e;
+                }
+                std::fclose(f);
+            }
     }
 };
 
@@ -7554,12 +7576,12 @@ TEST(fal_forced_acceptance_on_the_drafted_pipeline_is_drawn_on_the_leader_at_the
 
 /* tp8 loop D80c's load: two long drafted requests, then four newcomers 150 ms apart while they decode -- at BEST's shape each
  * newcomer lands on a decode lane that holds a decoding request, its prompt lent whole to a BG lane (M8), i.e. AWAY. */
-std::vector<Drafted> away_set(int port) {
+std::vector<Drafted> away_set(int port, int gap_ms = 150) {
     std::vector<std::future<Drafted>> f;
     for (uint64_t s : { 31, 32 })
         f.push_back(std::async(std::launch::async, [port, s] { return complete_drafted(port, prompt_ids(s, 50 + 7 * s), 72); }));
     for (uint64_t s : { 33, 34, 35, 36 }) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        std::this_thread::sleep_for(std::chrono::milliseconds(gap_ms));
         f.push_back(std::async(std::launch::async, [port, s] { return complete_drafted(port, prompt_ids(s, 90 + 5 * s), 20); }));
     }
     std::vector<Drafted> out;
@@ -7574,7 +7596,7 @@ std::vector<Drafted> away_set(int port) {
  * band (pp_tband 5, START DC8S's t5: the start D51 + D80 is next), and at 3 lanes BG 1 W(0,3); at 2 the run counts steps planned
  * beside an away newcomer (> 0: the case ran), at 1 the same load counts them declined as 'a newcomer away' (> 0) and plans none
  * so; a value other than 0 / 1 / 2 is refused by name. A run where no newcomer happened to be away at a commit is retried (up to 3
- * runs; timing on the host decides where the newcomers land). */
+ * runs, 8 in the KV-check arm, the newcomers spaced differently each run; timing on the host decides where they land). */
 TEST(d80c_post_ahead_beside_an_away_newcomer_keeps_one_process_tokens) {
     REQUIRE(worldds().ok);
     const std::vector<std::string> spec = { "--num-speculative-tokens", "3" };
@@ -7607,7 +7629,12 @@ TEST(d80c_post_ahead_beside_an_away_newcomer_keeps_one_process_tokens) {
             env.push_back("RADIANCE_PP_KV_CHECK=4");
         }
         const bool bad = !std::strcmp(a.val, "3");
-        for (int attempt = 0; attempt < (bad ? 1 : 3); ++attempt) {
+        /* tp8 loop PREFILL round 92: the KV-check + tail-band arm meets its scenario in ~1 run of 4 on the host (3 of 12 runs over
+         * rounds 90-92 at 1c405067 / 4871672a / DECODE's 09:19 set; 0 token / KV differences in any) -- up to 8 runs there, and every
+         * retry spaces the newcomers differently (the tokens are one process's whatever the arrival times) */
+        static constexpr int kGap[8] = { 150, 100, 200, 120, 180, 80, 250, 60 };
+        const int runs = bad ? 1 : (a.kvc ? 8 : 3);
+        for (int attempt = 0; attempt < runs; ++attempt) {
             Serving pp;
             pp.model = worldds().llama_rad;
             pp.lenv_more.push_back(std::string("RADIANCE_PP_POST_AHEAD=") + a.val);
@@ -7626,7 +7653,7 @@ TEST(d80c_post_ahead_beside_an_away_newcomer_keeps_one_process_tokens) {
                 break;
             }
             REQUIRE(up);
-            const std::vector<Drafted> got = away_set(pp.port);
+            const std::vector<Drafted> got = away_set(pp.port, kGap[attempt % 8]);
             kill(pp.lead.child.pid, SIGTERM);
             CHECK_EQ(pp.lead.finish(60), 0);
             CHECK_EQ(pp.fol.finish(30), 0);
@@ -7654,10 +7681,10 @@ TEST(d80c_post_ahead_beside_an_away_newcomer_keeps_one_process_tokens) {
                                     "%lld", &w[0], &w[1], &w[2], &w[3], &w[4], &w[5], &w[6], &w[7], &w[8]);
             long long kv_ok = 0;
             for (size_t at = 0; (at = flog.find("on both nodes (", at)) != std::string::npos; ++at) ++kv_ok;
-            fprintf(stderr, "    D80c POST_AHEAD=%s, %d lanes BG %d W(%s)%s%s (run %d): %d of %zu prompts differ; %lld accepted; heads issued in "
+            fprintf(stderr, "    D80c POST_AHEAD=%s, %d lanes BG %d W(%s)%s%s (run %d, newcomers %d ms apart): %d of %zu prompts differ; %lld accepted; heads issued in "
                             "the drafter wait %lld; declined: state %lld, waiting %lld, AWAY %lld (planned beside one %lld), other %lld, "
                             "entry %lld, replay %lld, KV %lld; KV checks equal %lld\n", a.val, a.lanes, a.bg, a.cut,
-                    a.kvc ? " + KV check 4" : "", a.tband ? " + tail band 5" : "", attempt + 1, differ, ref.size(), accepted, n_post,
+                    a.kvc ? " + KV check 4" : "", a.tband ? " + tail band 5" : "", attempt + 1, kGap[attempt % 8], differ, ref.size(), accepted, n_post,
                     w[0], w[1], w[2], w[3], w[4], w[6], w[7], w[8], kv_ok);
             if (differ) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
             CHECK_EQ(differ, 0);
@@ -7674,7 +7701,7 @@ TEST(d80c_post_ahead_beside_an_away_newcomer_keeps_one_process_tokens) {
             }
             /* the case ran: at 2 steps planned beside an away newcomer, at 1 declines counted as 'a newcomer away' */
             const bool ran = two ? w[3] > 0 : w[2] > 0;
-            if (ran || attempt == 2) {
+            if (ran || attempt == runs - 1) {
                 CHECK(ran);
                 break;
             }
@@ -17614,6 +17641,475 @@ TEST(p97c_hkt_journal_check_classes_and_the_restore_fence) {
             for (const std::string& nm : names) (void)std::remove(nm.c_str());
         }
         (void)rmdir(dir.c_str());
+    }
+}
+
+/* tp8 loop P97 (TEST lq320, STEP 1d): RADIANCE_DEBUG_TIER_VERIFY on the FOLLOWER node of lever HKT. Its jobs come from the leader's kTier
+ * frames, which carry no prefix key, so the round-trip sums (keyed by the entry's key) all shared the zero key and every restore was held
+ * against the last write-back's sum: lq320 printed 'the attention blocks for 0000... came back different' for all 60,099 restored
+ * entries with one constant 'out' sum while the KV-copy check and the answers were clean. The follower now keys a job by its host slot
+ * (the leader reuses a slot only after its entry left the tier). Bed: P97's (W(1,3) four-layer llama, 3 lanes, S6's outbound copy +
+ * the stand-in's inbound tail copy, the tier on at the small pool, the KV check every trunk step), RADIANCE_DEBUG_TIER_VERIFY=1 on both
+ * nodes: 0 of 10 differ from one process, restore chains > 0 on both, and NO 'came back different' line on either node. */
+TEST(p97d_hkt_tier_verify_on_the_follower_keys_its_round_trips_by_host_slot) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> tier_args = p85_tier_args();
+    REQUIRE(!tier_args.empty());
+    const std::vector<std::string> tcopy = { "RADIANCE_LLAMA_PP_TBAND=1", "RADIANCE_LLAMA_PP_TBAND_COPY=1", "RADIANCE_PP_READY_FIRST=1",
+                                             "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" };
+    const std::vector<std::string> base = cat(kSplitEnv, { "RADIANCE_KV_TIER_PAIR=1", "RADIANCE_TEST_HOST_DEVICE_ROWS=radtest_rows" });
+    const std::vector<std::string> ex3 = cat({ "--max-num-seqs", "6", "--pp-lanes", "3" }, tier_args);
+    constexpr long long kLo = 1800, kHi = 4000;
+    int mib = 0;
+    {
+        auto pool_at = [&](int m) -> long long {
+            Serving pr;
+            if (!pr.start("1,3", ex3, cat(cat(base, tcopy), { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(m) }))) {
+                kill(pr.lead.child.pid, SIGTERM);
+                pr.lead.finish(30);
+                pr.fol.finish(30);
+                return -1;
+            }
+            const long long p = pool_in(pr.lead.output());
+            kill(pr.lead.child.pid, SIGTERM);
+            pr.lead.finish(60);
+            pr.fol.finish(30);
+            return p;
+        };
+        int lo = 48, hi = 512;
+        REQUIRE(pool_at(lo) < kLo);
+        long long phi = pool_at(hi);
+        REQUIRE(phi >= kLo);
+        while (hi - lo > 1) {
+            const int m = (lo + hi) / 2;
+            const long long p = pool_at(m);
+            if (p >= kLo) { hi = m; phi = p; } else lo = m;
+        }
+        REQUIRE(phi < kHi);
+        mib = hi;
+    }
+    Serving pp;
+    REQUIRE(pp.start("1,3", ex3, cat(cat(base, tcopy), { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib), "RADIANCE_DEBUG_TIER_VERIFY=1" })));
+    const long long n = pool_in(pp.lead.output());
+    REQUIRE(n > 0);
+    const P85Set d = p85_set(n);
+    const P85Run got = p85_run(pp.port, d);
+    kill(pp.lead.child.pid, SIGTERM);
+    const int lrc = pp.lead.finish(60), frc = pp.fol.finish(30);
+    const std::string llog = pp.lead.output(), flog = pp.fol.output();
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", { "--max-num-seqs", "6" }));
+        ref = p85_run(one.port, d).tok;
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    int differ = 0;
+    REQUIRE_EQ(ref.size(), got.tok.size());
+    for (size_t i = 0; i < ref.size(); ++i) if (ref[i] != got.tok[i]) ++differ;
+    const std::array<long long, 4> ls = p85_line(llog, "host KV tier (lever HKT, tp8 loop P85): ");
+    const std::array<long long, 4> fs = p85_line(flog, "host KV tier (lever HKT, tp8 loop P85): ");
+    auto count = [](const std::string& lg, const char* what) {
+        size_t c = 0;
+        for (size_t at = 0; (at = lg.find(what, at)) != std::string::npos; ++at) ++c;
+        return c;
+    };
+    const size_t lb = count(llog, "came back different"), fb = count(flog, "came back different");
+    long long checks = -1, kdiff = -1;
+    if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+        if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+            (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+    fprintf(stderr, "    P97d: %d of %zu requests differ, F's hit %.0f tokens; restore chains %lld / %lld entries (leader), %lld / %lld (follower); "
+                    "'came back different' lines leader %zu, follower %zu; KV checks %lld, %lld differ; exits %d / %d\n",
+            differ, ref.size(), got.f_hit, ls[2], ls[3], fs[2], fs[3], lb, fb, checks, kdiff, lrc, frc);
+    if (fb || lb) fprintf(stderr, "    follower:\n%s\n", tail(flog, 12).c_str());
+    CHECK_EQ(lrc, 0);
+    CHECK_EQ(frc, 0);
+    CHECK_EQ(differ, 0);
+    CHECK(ls[2] > 0);
+    CHECK(ls == fs);
+    CHECK_EQ(kdiff, 0);
+    CHECK_EQ(lb, (size_t)0);
+    CHECK_EQ(fb, (size_t)0);
+}
+
+/* tp8 loop P97 (PREFILL round 91; TEST F88): lever HKT with the inbound KV copy UNDER PREEMPTION. F88's first differing slice came
+ * 72 s after START 2a's first preemption by recompute (lever PRD, on by default), and lq319 (PRD, no HKT) preempted 28 times with
+ * 0 differ; P85 / P97's beds never preempt (their loads fit the pool). Here P97's form (W(1,3) of the four-layer llama, the inbound
+ * tail copy + S6's outbound copy, the tier on at P97's small pool, the KV check every trunk step) carries P85's load (S answered and
+ * written back, fillers that push it out) and then, at once, eight long decoders that overrun the pool (D53's preempt_set shape:
+ * prompts 80-185, outputs 300-335) beside S's follow-ups F and G (host-tier hits whose restore chains land while the decoders preempt
+ * and replay), then H (F's follow-up, a hit again) alone. Arms: 3 lanes; 4 lanes BG 2 + the best set; both with D55b's per-chunk
+ * publish (the AgentX starts' RADIANCE_SCHED_PUB_PROMPT=2). Claims: every request = one process's tokens (default pool, no tier, no
+ * preemption), preemptions > 0 and the PRD replay lines, restore chains > 0 and equal on both nodes, both exit 0, no E line, the KV
+ * copies 0 differ. Control: the leader's inbound store left out (RADIANCE_PP_TEST_TCOPY_SKIP=1) -> the check names the inbound layer. */
+/* the bed; variant 0 = P97e's arms, 1 = P97f's (RADIANCE_DEBUG_PP_INFLIGHT + the narrow restore fence) */
+static void p97e_bed(int variant) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> tier_args = p85_tier_args();
+    REQUIRE(!tier_args.empty());
+    const std::vector<std::string> tcopy = { "RADIANCE_LLAMA_PP_TBAND=1", "RADIANCE_LLAMA_PP_TBAND_COPY=1", "RADIANCE_PP_READY_FIRST=1",
+                                             "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" };
+    const std::vector<std::string> base = cat(kSplitEnv, { "RADIANCE_KV_TIER_PAIR=1", "RADIANCE_TEST_HOST_DEVICE_ROWS=radtest_rows",
+                                                           "RADIANCE_SCHED_PREEMPT_REPLAY=1", "RADIANCE_SCHED_PREEMPT_LOG=1",
+                                                           "RADIANCE_SCHED_PUB_PROMPT=2", "RADIANCE_SCHED_PUB_HOLD_MS=3000" });
+    const std::vector<std::string> ex3 = cat({ "--max-num-seqs", "8", "--pp-lanes", "3" }, tier_args);
+    constexpr long long kLo = 1800, kHi = 4000;
+    int mib = 0;
+    {   /* P97's small pool at this form */
+        auto pool_at = [&](int m) -> long long {
+            Serving pr;
+            if (!pr.start("1,3", ex3, cat(cat(base, tcopy), { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(m) }))) {
+                kill(pr.lead.child.pid, SIGTERM);
+                pr.lead.finish(30);
+                pr.fol.finish(30);
+                return -1;
+            }
+            const long long p = pool_in(pr.lead.output());
+            kill(pr.lead.child.pid, SIGTERM);
+            pr.lead.finish(60);
+            pr.fol.finish(30);
+            return p;
+        };
+        int lo = 48, hi = 512;
+        REQUIRE(pool_at(lo) < kLo);
+        long long phi = pool_at(hi);
+        REQUIRE(phi >= kLo);
+        while (hi - lo > 1) {
+            const int m = (lo + hi) / 2;
+            const long long p = pool_at(m);
+            if (p >= kLo) { hi = m; phi = p; } else lo = m;
+        }
+        fprintf(stderr, "    P97e: the small pool %lld tokens at %d MiB\n", phi, hi);
+        REQUIRE(phi < kHi);
+        mib = hi;
+    }
+    /* [S, fillers..., the eight decoders, F, G, H] */
+    auto run = [](int port, const P85Set& d) {
+        std::vector<std::vector<int32_t>> tok;
+        tok.push_back(complete(port, d.s, 8));
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));   /* the tier's tick copies S out (idle) */
+        for (const auto& p : d.fill) tok.push_back(complete(port, p, 4));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        const double dec0 = metric(get(port, "/metrics"), "radiance:decode_tokens_total");
+        std::vector<std::future<std::vector<int32_t>>> dec;
+        for (uint64_t k = 0; k < 8; ++k)
+            dec.push_back(std::async(std::launch::async, [port, k] { return complete(port, prompt_ids(9731 + k, 80 + 15 * k), 300 + 5 * (int)k); }));
+        for (int k = 0; k < 300 && metric(get(port, "/metrics"), "radiance:decode_tokens_total") < dec0 + 400; ++k)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        auto ff = std::async(std::launch::async, [port, &d] { return complete(port, d.f, 12); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        auto fg = std::async(std::launch::async, [port, &d] { return complete(port, d.g, 10); });
+        for (auto& x : dec) tok.push_back(x.get());
+        std::vector<int32_t> fo = ff.get();
+        tok.push_back(fo);
+        tok.push_back(fg.get());
+        std::vector<int32_t> h = d.f;
+        h.insert(h.end(), fo.begin(), fo.end());
+        for (int32_t x : prompt_ids(9741, 50)) h.push_back(x);
+        tok.push_back(complete(port, h, 10));
+        return tok;
+    };
+    struct Arm { const char* name; int lanes; bool best, skip; int inflight = 0, fence = 0, defer = 0, wbfence = 0; };
+    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0",
+                                             "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
+    std::vector<std::vector<int32_t>> ref;
+    long long n_ref = -1;
+    int ctl_named = -1;
+    long long pre_all = 0, restores_all = 0;
+    const std::vector<Arm> arms = variant == 0
+        ? std::vector<Arm>{ Arm{ "3 lanes W(1,3), both copies, D55b publish, PRD", 3, false, false },
+                            Arm{ "4 lanes BG 2 W(1,3), both copies, best set, D55b publish, PRD", 4, true, false },
+                            Arm{ "3 lanes W(1,3), the leader's inbound store left out (ctl)", 3, false, true } }
+        : variant == 1
+        ? std::vector<Arm>{ Arm{ "3 lanes W(1,3), PRD + D55b, in-flight check, restore fence 2", 3, false, false, 1, 2 },
+                            Arm{ "4 lanes BG 2 W(1,3), best set, PRD + D55b, in-flight check", 4, true, false, 1, 0 },
+                            Arm{ "3 lanes W(1,3), PRD + D55b, the in-flight check's control (=2)", 3, false, false, 2, 0 } }
+        /* tp8 loop P97 round 92 (p97g): RADIANCE_KV_TIER_WB_DEFER on the leader -- =1 (the tracking on with the debug unset), =2 its host
+         * control (every entry's first write-back deferred once: the re-queue path runs on every entry) */
+        : std::vector<Arm>{ Arm{ "3 lanes W(1,3), PRD + D55b, write-back deferral =1", 3, false, false, 0, 0, 1 },
+                            Arm{ "4 lanes BG 2 W(1,3), best set, PRD + D55b, write-back deferral =2 (every entry once)", 4, true, false, 0, 0, 2 },
+                            Arm{ "3 lanes W(1,3), PRD + D55b, in-flight check + deferral =2 + restore fence 2 + write-back fence", 3, false, false,
+                                 1, 2, 2, 1 },
+                            Arm{ "4 lanes BG 2 W(1,3), best set, PRD + D55b, in-flight check + write-back fence", 4, true, false, 1, 0, 0, 1 } };
+    long long defer_ctl = -1;
+    long long inf_ctl_freed = -1, inf_ctl_restored = -1, inf_ctl_wb2 = -1;
+    for (const Arm& a : arms) {
+        std::vector<std::string> env = cat(cat(base, tcopy), { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) });
+        if (a.best) env = cat(env, kBest);
+        if (a.skip) env.push_back("RADIANCE_PP_TEST_TCOPY_SKIP=1");
+        if (a.fence) env.push_back("RADIANCE_KV_TIER_RESTORE_FENCE=" + std::to_string(a.fence));
+        const std::vector<std::string> ex = cat({ "--max-num-seqs", "8", "--pp-lanes", std::to_string(a.lanes) }, tier_args);
+        Serving pp;
+        if (a.inflight) pp.lenv_more = { "RADIANCE_DEBUG_PP_INFLIGHT=" + std::to_string(a.inflight) };
+        if (a.defer) pp.lenv_more.push_back("RADIANCE_KV_TIER_WB_DEFER=" + std::to_string(a.defer));   /* tp8 loop P97 round 92 */
+        if (a.wbfence) pp.lenv_more.push_back("RADIANCE_KV_TIER_WB_FENCE=1");                         /* tp8 loop P97 round 92 */
+        REQUIRE(pp.start("1,3", ex, env));
+        const long long n = pool_in(pp.lead.output());
+        REQUIRE(n > 0);
+        if (n_ref < 0) n_ref = n;
+        const P85Set d = p85_set(n_ref);   /* one set for every arm (the 4-lane pool may differ a little) */
+        const std::vector<std::vector<int32_t>> got = run(pp.port, d);
+        const double pre = metric(get(pp.port, "/metrics"), "vllm:num_preemptions_total");
+        kill(pp.lead.child.pid, SIGTERM);
+        const int lrc = pp.lead.finish(60), frc = pp.fol.finish(30);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        if (ref.empty()) {
+            Serving one;
+            REQUIRE(one.start("", { "--max-num-seqs", "8" }));
+            ref = run(one.port, d);
+            const double pre1 = metric(get(one.port, "/metrics"), "vllm:num_preemptions_total");
+            kill(one.lead.child.pid, SIGTERM);
+            CHECK_EQ(one.lead.finish(60), 0);
+            CHECK_EQ(pre1, 0.0);
+        }
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        std::string at;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!ref[i].empty());
+            if (ref[i] == got[i]) continue;
+            ++differ;
+            size_t j = 0;
+            while (j < ref[i].size() && j < got[i].size() && ref[i][j] == got[i][j]) ++j;
+            at += " r" + std::to_string(i) + "@" + std::to_string(j);
+        }
+        const std::array<long long, 4> ls = p85_line(llog, "host KV tier (lever HKT, tp8 loop P85): ");
+        const std::array<long long, 4> fs = p85_line(flog, "host KV tier (lever HKT, tp8 loop P85): ");
+        long long checks = -1, kdiff = -1;
+        if (const size_t q = flog.rfind(" checks, "); q != std::string::npos)
+            if (const size_t b = flog.rfind("(", q); b != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+        int named_in = 0, named_out = 0;
+        for (size_t q = 0; (q = flog.find("NOT the owner's bytes", q)) != std::string::npos; ++q) {
+            const size_t l0 = flog.rfind('\n', q);
+            const std::string ln = flog.substr(l0 == std::string::npos ? 0 : l0 + 1, q - (l0 == std::string::npos ? 0 : l0 + 1));
+            if (ln.find(" layer 2,") != std::string::npos) ++named_in;
+            else ++named_out;
+        }
+        auto count = [&](const char* t) { long long k = 0; for (size_t q = llog.find(t); q != std::string::npos; q = llog.find(t, q + 1)) ++k; return k; };
+        const long long kept = count("its output replays in decode form"), replayed = count(" output tokens in decode form: ");
+        size_t elines = 0;
+        for (const std::string* lg : { &llog, &flog })
+            for (size_t q = 0; (q = lg->find("\nE ", q)) != std::string::npos; ++q) ++elines;
+        fprintf(stderr, "    %s, pool %lld tokens: %d of %zu requests differ from one process%s; %.0f preemption(s), PRD lines %lld kept / %lld "
+                        "replayed; leader sent %lld write-back(s) / %lld entries, %lld restore(s) / %lld entries; follower ran %lld / %lld, "
+                        "%lld / %lld; KV copy checks %lld, %lld differ (inbound layer 2: %d, outbound: %d); exits %d / %d, E lines %zu\n",
+                a.name, n, differ, ref.size(), at.c_str(), pre, kept, replayed, ls[0], ls[1], ls[2], ls[3], fs[0], fs[1], fs[2], fs[3],
+                checks, kdiff, named_in, named_out, lrc, frc, elines);
+        if (a.skip) {
+            ctl_named = named_in > 0 || differ > 0 ? 1 : 0;
+            continue;
+        }
+        /* tp8 loop P97 round 91: the in-flight check's stop line (leader) and the fenced restores (rank 0 of each node) */
+        long long inf_mode = -1, inf_steps = -1, inf_max = -1, inf_freed = -1, inf_restored = -1, inf_wb = -1, inf_wb2 = -1;
+        if (a.inflight) {
+            const char* ih = "RADIANCE_DEBUG_PP_INFLIGHT=";
+            for (size_t q = 0; (q = llog.find(ih, q)) != std::string::npos; ++q) {
+                long long m = -1, st = -1, mx = -1, fr = -1;
+                if (std::sscanf(llog.c_str() + q + std::strlen(ih), "%lld (tp8 loop P97): %lld lane steps tracked (up to %lld blocks a step); "
+                                                                    "%lld blocks went free", &m, &st, &mx, &fr) == 4) {
+                    inf_mode = m;
+                    inf_steps = st;
+                    inf_max = mx;
+                    inf_freed = fr;
+                    const size_t r = llog.find("; ", llog.find("went free", q) + 1);
+                    if (r != std::string::npos) (void)std::sscanf(llog.c_str() + r, "; %lld blocks a host-tier restore", &inf_restored);
+                    if (const size_t w = llog.find("blocks a host-tier write-back gathered", q); w != std::string::npos) {
+                        const size_t w0 = llog.rfind("; ", w);
+                        if (w0 != std::string::npos) (void)std::sscanf(llog.c_str() + w0, "; %lld blocks a host-tier write-back", &inf_wb);
+                    }
+                }
+            }
+            const char* w2h = "(tp8 loop P97 round 92): ";
+            for (size_t q = 0; (q = llog.find(w2h, q)) != std::string::npos; ++q)
+                if (llog.compare(q + std::strlen(w2h), 1, "a") != 0 && llog.compare(q + std::strlen(w2h), 5, "every") != 0)
+                    (void)std::sscanf(llog.c_str() + q + std::strlen(w2h), "%lld blocks a lane step wrote while their host-tier", &inf_wb2);
+            fprintf(stderr, "      in-flight check =%d: %lld lane steps tracked (up to %lld blocks a step), %lld blocks freed while in flight, %lld "
+                            "restored over in-flight blocks, %lld written back from in-flight blocks, %lld written while their write-back was "
+                            "pending\n", a.inflight, inf_steps, inf_max, inf_freed, inf_restored, inf_wb, inf_wb2);
+        }
+        long long fen_l = -1, fen_f = -1;
+        if (a.fence) {
+            const char* fh = "host KV tier: ";
+            for (const auto& pr : { std::make_pair(&llog, &fen_l), std::make_pair(&flog, &fen_f) })
+                for (size_t q = 0; (q = pr.first->find(fh, q)) != std::string::npos; ++q)
+                    (void)std::sscanf(pr.first->c_str() + q + std::strlen(fh), "%lld restore(s) on rank 0 waited", pr.second);
+            fprintf(stderr, "      restore fence =%d: rank 0 fenced leader %lld, follower %lld (chains %lld)\n", a.fence, fen_l, fen_f, ls[2]);
+        }
+        static const std::string kInfE = "two-node pipeline: RADIANCE_DEBUG_PP_INFLIGHT (tp8 loop P97): ";
+        if (a.inflight == 2) {   /* the control: every reuse of a block once written counts; the tokens / copies stay right */
+            inf_ctl_freed = inf_freed;
+            inf_ctl_restored = inf_restored;
+            inf_ctl_wb2 = inf_wb2;   /* tp8 loop P97 round 92: the control keeps the pending marks too */
+            elines = 0;          /* its E lines are the check's own hits */
+            for (const std::string* lg : { &llog, &flog })
+                for (size_t q = 0; (q = lg->find("\nE ", q)) != std::string::npos; ++q)
+                    if (lg->compare(q + 3, kInfE.size(), kInfE) != 0) ++elines;
+        }
+        if (a.inflight == 1) {
+            CHECK_EQ(inf_mode, 1LL);
+            CHECK(inf_steps > 0);
+            CHECK_EQ(inf_freed, 0LL);
+            CHECK_EQ(inf_restored, 0LL);
+            CHECK_EQ(inf_wb, 0LL);   /* tp8 loop P97 round 91b */
+            if (variant >= 1) CHECK_EQ(inf_wb2, 0LL);   /* tp8 loop P97 round 92 (W2) */
+        }
+        if (a.fence) {
+            CHECK(llog.find("RADIANCE_KV_TIER_RESTORE_FENCE=2") != std::string::npos);
+            CHECK_EQ(fen_l, ls[2]);
+            CHECK_EQ(fen_f, fs[2]);
+        }
+        if (a.defer) {   /* tp8 loop P97 round 92: the deferral's stop line (leader) */
+            long long dm = -1, dn = -1, dt = -1;
+            const char* dh = "RADIANCE_KV_TIER_WB_DEFER=";
+            for (size_t q = 0; (q = llog.find(dh, q)) != std::string::npos; ++q)
+                if (std::sscanf(llog.c_str() + q + std::strlen(dh), "%lld (tp8 loop P97): %lld write-back entr", &dm, &dn) == 2) {
+                    const size_t t = llog.find(" deferred to a later tick in ", q);
+                    if (t != std::string::npos) (void)std::sscanf(llog.c_str() + t, " deferred to a later tick in %lld tick", &dt);
+                }
+            fprintf(stderr, "      write-back deferral =%d: %lld entries deferred in %lld ticks; write-backs sent %lld / %lld entries\n", a.defer,
+                    dn, dt, ls[0], ls[1]);
+            CHECK_EQ(dm, (long long)a.defer);
+            CHECK(dn >= 0);
+            if (a.defer == 2) {
+                CHECK(dn > 0);      /* every entry's first write-back went back once */
+                CHECK(dt > 0);
+                defer_ctl = std::max(defer_ctl, dn);
+            }
+            CHECK(ls[0] > 0);       /* and the entries were still copied out at a later tick */
+        }
+        if (a.wbfence) {   /* tp8 loop P97 round 92: the leader's write-back fence */
+            long long nf = -1;
+            const char* fh2 = "RADIANCE_KV_TIER_WB_FENCE=1 (tp8 loop P97): ";
+            if (const size_t q = llog.rfind(fh2); q != std::string::npos)
+                (void)std::sscanf(llog.c_str() + q + std::strlen(fh2), "%lld write-back batch", &nf);
+            fprintf(stderr, "      write-back fence: %lld batches fenced of %lld sent\n", nf, ls[0]);
+            CHECK(nf > 0);
+            CHECK(nf <= ls[0]);
+        }
+        if (differ || lrc || frc || elines || kdiff)
+            fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
+        pre_all += (long long)pre;
+        restores_all += std::max(0LL, ls[2]);
+        CHECK_EQ(lrc, 0);
+        CHECK_EQ(frc, 0);
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(pre > 0);
+        CHECK(kept > 0);
+        CHECK(ls[2] > 0);
+        CHECK(ls == fs);
+        CHECK(checks > 0);
+        CHECK_EQ(kdiff, 0);
+    }
+    if (variant == 0) {
+        fprintf(stderr, "    P97e: %lld preemption(s) and %lld restore chain(s) over the arms; the control (no inbound store) %s\n", pre_all,
+                restores_all, ctl_named > 0 ? "is caught" : "is NOT caught (a weak bed)");
+        CHECK_EQ(ctl_named, 1);
+    } else if (variant == 2) {
+        fprintf(stderr, "    P97g: %lld preemption(s) and %lld restore chain(s) over the arms; the deferral's host control deferred %lld entries\n",
+                pre_all, restores_all, defer_ctl);
+        CHECK(defer_ctl > 0);
+    } else {
+        fprintf(stderr, "    P97f: %lld preemption(s) and %lld restore chain(s) over the arms; the in-flight check's control (=2): %lld blocks "
+                        "freed, %lld restored over blocks a step once wrote (%s)\n", pre_all, restores_all, inf_ctl_freed, inf_ctl_restored,
+                inf_ctl_freed > 0 ? "the check sees reuse" : "the check sees NOTHING (a weak check)");
+        fprintf(stderr, "    P97f: the control's W2 (blocks a step wrote after a write-back of them, marks kept): %lld\n", inf_ctl_wb2);
+        CHECK(inf_ctl_freed > 0);
+        CHECK(inf_ctl_wb2 > 0);   /* tp8 loop P97 round 92 */
+    }
+}
+TEST(p97e_hkt_with_an_inbound_kv_copy_under_preemption_keeps_the_copies_and_one_process_tokens) { p97e_bed(0); }
+/* tp8 loop P97 round 91: P97e's bed with RADIANCE_DEBUG_PP_INFLIGHT=1 on the leader (each lane step's write set in the prefix cache's
+ * groups held from its head to its collect; the stop line counts blocks freed / restored over while a step in flight writes them:
+ * 0 / 0 here) -- at 3 lanes also RADIANCE_KV_TIER_RESTORE_FENCE=2 on both nodes (the narrow fence: only the restore's scatter waits for
+ * the compute stream; every chain fenced on rank 0 of each node); the tokens = one process's, the KV copies 0 differ, both exit 0, no
+ * E line. Control: =2 (a step's blocks never let go) -> blocks freed > 0 (the check sees reuse), the tokens still one process's. */
+TEST(p97f_hkt_in_flight_check_and_the_narrow_restore_fence_under_preemption) { p97e_bed(1); }
+/* tp8 loop P97 round 92: P97e's bed with RADIANCE_KV_TIER_WB_DEFER on the leader (a write-back entry whose blocks a lane step in flight
+ * writes waits for a later tick; =2 the host control: every entry's first write-back is deferred once, so the re-queue runs on all of
+ * them) -- the tokens = one process's, the KV copies 0 differ, both exit 0, no E line, the entries still reach the host tier. */
+TEST(p97g_hkt_write_back_deferral_keeps_the_copies_and_one_process_tokens) { p97e_bed(2); }
+
+/* tp8 loop P98 (lever PHL, fn4 sched_pub_inc + 4): D55b's siblings at the same moment (four prompts over one 500-byte head) with the
+ * hold's bound at 1 ms -- past it a held prompt computes the head itself (lq321b: two copies of a 645k prompt computed at once, three
+ * times in one AgentX start) -- and with PHL on (RADIANCE_SCHED_PUB_INC=4 at start, RADIANCE_SCHED_PHL_MS=5000): the hold goes on past the
+ * bound while the sibling's committed end moves, so the three wait and hit the head (attention-cached >= 3 x 448 tokens, as D55b's
+ * 5000-ms bound) and the lanes line names the wait. Every request = one process's tokens alone, both nodes exit 0, no E line, the
+ * KV copy 0 differ (3 lanes wrap-around and BEST's shape). The bound alone (control) prints its hits: a 1-ms hold computes the head
+ * up to four times. */
+TEST(p98_phl_siblings_wait_past_the_hold_bound_while_the_head_moves_and_serve_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
+                                             "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
+    const std::vector<std::string> seqs = { "--max-num-seqs", "8" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", seqs));
+        for (int k = 0; k < 4; ++k) {
+            json b = sibling_body(k);
+            b["n_predict"] = 32;
+            b.erase("stream");
+            const Reply r = ask(one.port, b);
+            ref.push_back(r.tok.size() == 1 ? r.tok[0] : std::vector<int32_t>{});
+            CHECK(!ref.back().empty());
+        }
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    struct Form { const char* name; std::vector<std::string> env; bool phl; };
+    const std::vector<Form> forms = {
+        { "=2 + hold 1 ms (the bound alone)", { "RADIANCE_SCHED_PUB_PROMPT=2", "RADIANCE_SCHED_PUB_HOLD_MS=1" }, false },
+        { "=2 + hold 1 ms + PHL", { "RADIANCE_SCHED_PUB_PROMPT=2", "RADIANCE_SCHED_PUB_HOLD_MS=1", "RADIANCE_SCHED_PUB_INC=4",
+                                    "RADIANCE_SCHED_PHL_MS=5000" }, true } };
+    struct Arm { const char* name; const char* cut; int lanes; bool best, kv; };
+    for (const Arm a : { Arm{ "one process", "", 0, false, false }, Arm{ "2 lanes", "0,2", 2, false, false },
+                         Arm{ "3 lanes, wrap-around", "1,3", 3, false, true }, Arm{ "BEST's shape 4 lanes BG 2", "1,3", 4, true, true } }) {
+        for (const Form& fm : forms) {
+            std::vector<std::string> env = a.lanes ? kSplitEnv : std::vector<std::string>{};
+            if (a.kv) env = cat(env, { "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" });
+            if (a.best) env = cat(env, kBest);
+            env = cat(env, fm.env);
+            Serving pp;
+            std::vector<std::string> ex = seqs;
+            if (a.lanes) ex = cat(ex, { "--pp-lanes", std::to_string(a.lanes) });
+            REQUIRE(pp.start(a.cut, ex, env));
+            const std::vector<std::vector<int32_t>> got = four_at_once(pp.port);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));   /* every lane's idle publish of its metrics */
+            const double hit = metric(get(pp.port, "/metrics"), "radiance:attn_cached_tokens_total");
+            kill(pp.lead.child.pid, SIGTERM);
+            CHECK_EQ(pp.lead.finish(60), 0);
+            if (a.lanes) CHECK_EQ(pp.fol.finish(30), 0);
+            const std::string llog = pp.lead.output(), flog = pp.fol.output();
+            int differ = 0;
+            for (size_t i = 0; i < got.size(); ++i) differ += got[i] != ref[i];
+            long long checks = -1, kdiff = -1;
+            if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+                if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                    (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+            const size_t elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
+            const size_t waited = count_of(llog, "(lever PHL): waited ");
+            const bool start_line = llog.find(fm.phl ? "lever PHL (fn4 sched_pub_inc + 4, tp8 loop P98; now ON)"
+                                                     : "lever PHL (fn4 sched_pub_inc + 4, tp8 loop P98; now off)") != std::string::npos;
+            fprintf(stderr, "    P98 %-28s %-34s: %d of 4 differ from one process alone; attention-cached prompt tokens %.0f; lanes lines with "
+                            "a PHL wait %zu; start line %s; KV-copy checks %lld, %lld differ; %zu E lines\n",
+                    a.name, fm.name, differ, hit, waited, start_line ? "yes" : "NO", checks, kdiff, elines);
+            CHECK_EQ(differ, 0);
+            CHECK_EQ(elines, (size_t)0);
+            CHECK(start_line);
+            if (a.kv) { CHECK(checks > 0); CHECK_EQ(kdiff, 0); }
+            if (fm.phl) {
+                CHECK(hit >= 3 * 448);
+                if (a.lanes) CHECK(waited >= 1);
+            } else {
+                CHECK_EQ(waited, (size_t)0);
+            }
+            if (differ || elines)
+                fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 30).c_str());
+        }
     }
 }
 

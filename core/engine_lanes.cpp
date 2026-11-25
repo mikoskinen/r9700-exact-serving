@@ -1345,6 +1345,7 @@ int Engine::step_loop_lanes() {
     /* As step_loop for a pipeline node: no step issued ahead (see the head comment). */
     pipelining_ = false;
     early_ids_ = !cfg_.kld() && !embedding_;
+    dbg_inf_init();   /* tp8 loop P97 round 91 (RADIANCE_DEBUG_PP_INFLIGHT, debug; unset: nothing) */
     if (tree_) {
         RAD_ERR("speculation: drafter '%s' proposes trees, which are verified only on steps issued ahead; a "
                 "two-node pipeline issues none", drafter_.name);
@@ -2630,6 +2631,7 @@ int Engine::step_loop_lanes() {
             busy[(size_t)l] = 1;
             held_once[(size_t)l] = 0;
             fifo.emplace_back(l, b);
+            dbg_inf_record(l, b);   /* tp8 loop P97 round 91 (debug) */
             return RAD_OK;
         };
         for (size_t at = 0; at < todo.size(); ++at) {
@@ -2957,6 +2959,7 @@ int Engine::step_loop_lanes() {
                 lsched().promote_next();
                 gaps.head(false, lane_steps);
                 fifo.emplace_back(lane, nb);
+                dbg_inf_record(lane, nb);   /* tp8 loop P97 round 91 (debug) */
                 if (!post) ++ia_n;
             }
         } else if (!tail_ahead_) {
@@ -3186,6 +3189,28 @@ int Engine::step_loop_lanes() {
         RAD_INFO("two-node pipeline: %s over the run", pp_sai_text().c_str());   /* tp8 loop D91 */
     short_block_line(" over the run");   /* tp8 loop D18 */
     if (fal_.on) fal_note(true);   /* RADIANCE_DRAFT_FORCE_AL: the realized AL by depth at the stop */
+    if (dbg_inf_mode_ > 0) {   /* tp8 loop P97 round 91 (debug) */
+        std::lock_guard<std::mutex> lk(dbg_inf_mu_);
+        std::string by;
+        for (const auto& [site, n] : dbg_inf_sites_) by += fmt("%s%s %lld", by.empty() ? " (KVManager::" : ", ", site.c_str(), (long long)n);
+        if (!by.empty()) by += ")";
+        RAD_INFO("two-node pipeline: RADIANCE_DEBUG_PP_INFLIGHT=%d (tp8 loop P97): %lld lane steps tracked (up to %lld blocks a step); "
+                 "%lld blocks went free while a step in flight writes them%s; %lld blocks a host-tier restore chain wrote while a step in "
+                 "flight writes them; %lld blocks a host-tier write-back gathered while a step in flight writes them", dbg_inf_mode_,
+                 (long long)dbg_inf_steps_, (long long)dbg_inf_max_, (long long)dbg_inf_freed_, by.c_str(), (long long)dbg_inf_restored_,
+                 (long long)dbg_inf_wb_);
+        RAD_INFO("two-node pipeline: RADIANCE_DEBUG_PP_INFLIGHT=%d (tp8 loop P97 round 92): %lld blocks a lane step wrote while their "
+                 "host-tier write-back gather was not landed (W2)", dbg_inf_mode_, (long long)dbg_inf_wb2_);
+        if (dbg_inf_defer_ > 0)   /* tp8 loop P97 round 92 */
+            RAD_INFO("two-node pipeline: RADIANCE_KV_TIER_WB_DEFER=%d (tp8 loop P97): %lld write-back entr%s deferred to a later tick in "
+                     "%lld tick(s) (a step in flight wrote their blocks%s)", dbg_inf_defer_, (long long)dbg_inf_deferred_,
+                     dbg_inf_deferred_ == 1 ? "y" : "ies", (long long)dbg_inf_defer_ticks_,
+                     dbg_inf_defer_ == 2 ? ", or the host control's first write-back of each entry" : "");
+    }
+    if (wb_fence_ == 1) {   /* tp8 loop P97 round 92 */
+        RAD_INFO("host KV tier: RADIANCE_KV_TIER_WB_FENCE=1 (tp8 loop P97): %lld write-back batch(es) fenced on every rank's compute "
+                 "stream", (long long)wb_fenced_);
+    }
     return RAD_OK;
 }
 
@@ -3499,6 +3524,7 @@ int Engine::lane_tail_finish(int lane, const RadBatch* b, StepOut& so, bool t_on
     int st = embedding_ ? collect_pooled(b, so) : collect_step(b, so);
     if (t_on) phase_mark(PH_COLLECT);
     if (st < 0) return st;
+    dbg_inf_release(b);   /* tp8 loop P97 round 91 (debug): its writes are done on both nodes; the commit below may free */
     if (pp_link_ && b->phase == RAD_PHASE_DECODE && lane >= 0 && lane < RAD_PP_MAX_LANES) {
         const uint64_t now = rad_mono_ns();
         dch_wait_ms_ += (double)(now - dcw0) / 1e6;

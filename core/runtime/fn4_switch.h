@@ -740,6 +740,11 @@
  *                   every 2,048 rows on DeepSeek) extends the request's PROMPT chain from its memo instead of hashing from block 0
  *                   (host: 72.7 -> 1.2 ms over a 128k prompt, 4.43 -> 0.04 ms in its last chunk); the same keys (rule A). 1 = PCI
  *                   alone (READY 04:58), 2 = the memo alone, 3 = both.
+ *                   Bit 4 (tp8 loop P98, lever PHL): past RADIANCE_SCHED_PUB_HOLD_MS's bound a fresh prompt whose head a RUNNING
+ *                   sibling (any lane) is computing keeps waiting while that sibling's committed end moved within the last
+ *                   RADIANCE_SCHED_PHL_MS (default the bound): two cold copies of one long prompt are computed once (lq321b: three
+ *                   pairs of 645k prompts 1-7 s apart computed twice); the held prompt then hits the sibling's chunk publishes (D55b):
+ *                   rule A. 0 = today (at the bound it computes the head itself). Read at every admission walk.
  *   pp_bg_restore   scheduler, the two-node LEADER (tp8 loop P67, lever RBG; 122 here, after pp_wait_steal): 1 -- a FOLLOW-UP TURN
  *                   under load (a prefix hit whose admission restores a snapshot: the Claude Code shape) beside its lane's decode rows
  *                   goes to a BG lane as a fresh newcomer does: its whole rest lent whole (M8) and, under pp_long_bg, the first

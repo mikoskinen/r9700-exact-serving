@@ -285,6 +285,13 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                          ? fmt("a fresh prompt that shares >= %lld tokens with a running prompt (any lane) that has not computed and "
                                "published that head waits for it, at most %lld ms from its arrival", (long long)kPubHoldMin, hm).c_str()
                          : "OFF: it needs RADIANCE_SCHED_PUB_PROMPT=1 or 2 (and the prefix cache)");
+        /* tp8 loop P98 (lever PHL, fn4 sched_pub_inc + 4): the progress window of a hold past the bound */
+        if (const char* w = std::getenv("RADIANCE_SCHED_PHL_MS"); w && *w && std::atoll(w) > 0) phl_window_us_ = std::atoll(w) * 1000;
+        if (pub_hold_us_ > 0 && lane_ <= 0)
+            RAD_INFO("scheduler: lever PHL (fn4 sched_pub_inc + 4, tp8 loop P98; now %s): past the D55b bound a held prompt keeps "
+                     "waiting while the sibling computing its head moved its committed end within the last %lld ms "
+                     "(RADIANCE_SCHED_PHL_MS; default the bound)", (fn4::sched_pub_inc() & 4) ? "ON" : "off",
+                     (long long)((phl_window_us_ > 0 ? phl_window_us_ : pub_hold_us_) / 1000));
         /* tp8 loop D57: the hold beside sched_srf 2 and the lanes' lent pieces (bits 1 / 2, default both; 0 = before D57) */
         const char* k = std::getenv("RADIANCE_SCHED_D57");
         d57_ = k && *k ? (std::atoi(k) & 3) : 3;
@@ -989,6 +996,8 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.rp_toks.clear();     /* tp8 loop P57 (lever PRD): a recycled slot replays nothing */
     s.rp_at = 0;
     s.pub_held = false;    /* tp8 loop D55b */
+    s.phl_done = -1;       /* tp8 loop P98 */
+    s.phl_moved_us = s.phl_past_us = s.phl_last_us = 0;
     s.pci_n = s.pci_inc = 0;   /* tp8 loop P61 */
     s.pci_ms = s.pci_max = 0;
     s.drafter_reset();
@@ -1306,8 +1315,14 @@ bool Scheduler::pub_holds(const SchedReq& s, bool walk) const {
     if (pub_hold_us_ <= 0 || !s.req || s.req->embed || s.req->media || s.req->n_computed != 0 ||
         s.req->state == ReqState::Preempted)
         return false;
-    if (s.arrived_us <= 0 || mono_us() - s.arrived_us > pub_hold_us_) return false;
+    const int64_t now = mono_us();
+    /* tp8 loop P98 (lever PHL, fn4 sched_pub_inc + 4): past the bound the hold goes on while the sibling's committed end moves */
+    const bool phl = (fn4::sched_pub_inc() & 4) != 0;
+    if (s.arrived_us <= 0) return false;
+    const bool past = now - s.arrived_us > pub_hold_us_;
+    if (past && !phl) return false;
     const std::vector<int32_t>& p = s.req->prompt;
+    int64_t best = -1;   /* tp8 loop P98: the holding sibling's committed end */
     auto holds_on = [&](const SchedReq* o, int64_t bumped) {
         if (!o || o == &s || !o->req || o->req->embed || o->req->state != ReqState::Running) return false;
         const std::vector<int32_t>& q = o->req->prompt;
@@ -1321,6 +1336,7 @@ bool Scheduler::pub_holds(const SchedReq& s, bool walk) const {
         const int64_t common = (int64_t)(std::mismatch(p.begin(), p.begin() + (long)n, q.begin()).first - p.begin());
         if (common < kPubHoldMin) return false;
         if (pub_mode_ >= 2 && done >= std::min<int64_t>(common, (int64_t)p.size() - 1)) return false;
+        best = std::max(best, done);
         return true;
     };
     auto scan = [&](const Scheduler& L) {
@@ -1339,16 +1355,30 @@ bool Scheduler::pub_holds(const SchedReq& s, bool walk) const {
                 if (holds_on(at(slot), 0)) return true;
         return false;
     };
+    bool held = false;
     /* this walk's own admissions join running_ only after the walk (took_): a sibling admitted just before is running too */
     if (walk)
         for (size_t i : took_)
-            if (i < waiting_.size() && holds_on(reqs_[(size_t)waiting_[i]].get(), 0)) return true;
-    if (lanes_ && n_lanes_ > 1) {
-        for (int l = 0; l < n_lanes_; ++l)
-            if (const Scheduler* L = lanes_->lane(l); L && scan(*L)) return true;
-        return false;
+            if (i < waiting_.size() && holds_on(reqs_[(size_t)waiting_[i]].get(), 0)) { held = true; break; }
+    if (!held) {
+        if (lanes_ && n_lanes_ > 1) {
+            for (int l = 0; l < n_lanes_ && !held; ++l)
+                if (const Scheduler* L = lanes_->lane(l); L && scan(*L)) held = true;
+        } else {
+            held = scan(*this);
+        }
     }
-    return scan(*this);
+    if (!held || !past) return held;
+    /* tp8 loop P98 (lever PHL): past the bound -- on while the sibling's committed end moved within the window (a sibling that
+     * stalls a whole window lets the prompt compute its head itself, as at the bound before) */
+    if (best > s.phl_done || s.phl_moved_us <= 0) {
+        s.phl_done = std::max(s.phl_done, best);
+        s.phl_moved_us = now;
+    }
+    if (now - s.phl_moved_us > (phl_window_us_ > 0 ? phl_window_us_ : pub_hold_us_)) return false;
+    if (s.phl_past_us <= 0) s.phl_past_us = now;
+    s.phl_last_us = now;
+    return true;
 }
 
 bool Scheduler::publish_prefix(SchedReq& s, bool chunk, int site) {

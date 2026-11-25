@@ -245,7 +245,7 @@ private:
     /* tp8 loop P97 round 90 (RADIANCE_KV_TIER_RESTORE_FENCE=1, either node): a restore's transfer first waits for everything the
      * rank's compute stream had been given (as a copy out does), so no pass issued before it can touch a block it writes, at
      * the cost of the restore's overlap with those passes. Unset: today's restore (it waits for nothing on compute). */
-    bool      fence_restore_ = false;
+    int       fence_restore_ = 0;   /* tp8 loop P97 round 91: 2 = only the scatter waits (the host copy overlaps) */
     RadEvent  ev_restore_ = nullptr;  /* the last restore, landed */
     bool      copy_out_ = false;
     /* Transfer stream. Each stream costs a hardware queue, and a fourth queue costs this card 65% of
