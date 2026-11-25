@@ -773,15 +773,31 @@ static void d87_case(const Plugin& pl) {
     g_rs = 0x5EED0087ull;
     const int64_t block = 8, topk = 512;
     struct Shape { const char* what; std::vector<int64_t> rows; };
-    const Shape shapes[] = { { "c1 (1 x 3)", { 3 } }, { "c8 lane (5 / 6 / 4 / 6)", { 5, 6, 4, 6 } },
+    /* tp8 loop D112 (DECODE round 102; R4D_IXD87_DEEP=1, unset = the cells above as before): the AgentX / Claude Code decode shapes at
+     * its depths -- a lane of 13 sequences x 4 verify rows and of 16 x 3, every sequence at ~256k / 512k / 896k context, MXFP4 keys only
+     * (RADIANCE_DS41_IDXKEY=mxfp4: ix_lds 6's unpack as the byte reference, then 14 = the AgentX starts' MXU) and, where the library
+     * takes it, ix_lds 30 (PREFILL's lever IX-LDSM: a workgroup's keys staged once in LDS for its rows) on the same buffers, byte-checked
+     * against 6's plane: what the decode indexer costs a rank and a layer at the depth term D112 measured (7-11 ms of a 45-52 ms clean
+     * lane step at 8-13 M row-tokens), and whether IX-LDSM moves it at decode heights. */
+    const char* deep_env = std::getenv("R4D_IXD87_DEEP");
+    const bool deep = deep_env && *deep_env && *deep_env != '0';
+    const bool ldsm_ok = deep && accepts && accepts("ix_lds", 30) == 1;
+    if (deep) info(fmt("ixd87 deep (R4D_IXD87_DEEP, tp8 loop D112): AgentX shapes at 256k / 512k / 896k, MXFP4 keys; IX-LDSM (ix_lds 30) %s",
+                       ldsm_ok ? "taken by this library" : "not taken by this library: its arm is skipped"));
+    const Shape shapes_now[] = { { "c1 (1 x 3)", { 3 } }, { "c8 lane (5 / 6 / 4 / 6)", { 5, 6, 4, 6 } },
                              { "c16 lane (8 x 4)", { 4, 4, 4, 4, 4, 4, 4, 4 } },
                              { "c32 lane (16 seqs, 44 rows)", { 3, 3, 2, 3, 3, 2, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3 } } };
     struct Kind { const char* what; int64_t ratio; bool keep; };
     const Kind kinds[] = { { "ratio 2", 2, false }, { "ratio 1", 1, false }, { "ratio 1 + keep", 1, true } };
     /* tp8 loop LC4 (DECODE round 85): the same shapes over MXFP4 keys (deepseek41 RADIANCE_DS41_IDXKEY=mxfp4, 80 bytes an entry)
      * after the bf16 ones (BEST's, 256 bytes): the decode form's unpack cost against its key bytes at D87's run heights */
-    for (const bool kbf : { true, false })
-    for (int64_t ctx : { (int64_t)16384, (int64_t)65536, (int64_t)131072 })
+    const Shape shapes_deep[] = { { "AgentX lane (13 x 4)", std::vector<int64_t>(13, 4) }, { "AgentX lane (16 x 3)", std::vector<int64_t>(16, 3) } };
+    const std::vector<Shape> shapes = deep ? std::vector<Shape>(std::begin(shapes_deep), std::end(shapes_deep))
+                                           : std::vector<Shape>(std::begin(shapes_now), std::end(shapes_now));
+    const std::vector<bool> kforms = deep ? std::vector<bool>{ false } : std::vector<bool>{ true, false };
+    const std::vector<int64_t> ctxs = deep ? std::vector<int64_t>{ 262144, 524288, 917504 } : std::vector<int64_t>{ 16384, 65536, 131072 };
+    for (const bool kbf : kforms)
+    for (int64_t ctx : ctxs)
         for (const Kind& kd : kinds) {
             if (kd.keep && ctx < 32768) continue;   /* deepseek41 restricts the reindex layers from 32,768 positions */
             const char* kn = kbf ? "bf16 keys" : "mxfp4 keys";
@@ -921,6 +937,41 @@ static void d87_case(const Plugin& pl) {
                              "a rank's %lld-row run %.1f us (ix_lds 6 %.1f, %+.1f %%); a rank's indexer %.1f -> %.1f us",
                              (long long)ctx, kd.what, sh.what, (long long)Tn, u1M, u1, 100.0 * (u1M - u1) / u1, (long long)R, uRM, uR,
                              uR > 0 ? 100.0 * (uRM - uR) / uR : 0.0, u1M + tk1.second, uRM + tkR.second));
+                    /* tp8 loop D112: IX-LDSM at the AgentX decode shapes (deep only, where the library takes 30): the same one run and
+                     * dealt runs, byte-checked against ix_lds 6's plane, timed beside 14's */
+                    if (ldsm_ok && hk.sw("ix_lds", 30) == 1) {
+                        st_memset(s1, 0x7F, (size_t)(Tn * c.C * 4));
+                        const int rl1 = run(hk.score, t1, p1);
+                        std::vector<int32_t> oneL = down<int32_t>(s1, (size_t)(Tn * c.C));
+                        long long dL = 0;
+                        for (size_t i = 0; i < oneL.size(); ++i) dL += oneL[i] != one[i];
+                        int rcl = RAD_OK;
+                        double uRL = 0.0;
+                        for (int64_t p = 0; p < n; ++p) {
+                            std::vector<RadTensor> tR;
+                            std::vector<RadParam> pR;
+                            dealt(p, &tR, &pR);
+                            st_memset(sR, 0x7F, (size_t)(R * c.C * 4));
+                            const int rc = run(hk.score, tR, pR);
+                            if (rc != RAD_OK) rcl = rc;
+                            const int64_t rows = std::min(R, Tn - p * R);
+                            std::vector<int32_t> pl = down<int32_t>(sR, (size_t)(R * c.C));
+                            for (int64_t m = 0; m < rows; ++m)
+                                for (int64_t j = 0; j < c.C; ++j) dL += pl[(size_t)(m * c.C + j)] != one[(size_t)((p * R + m) * c.C + j)];
+                            if (p == 0) {
+                                RadArgs a = args(tR, pR);
+                                uRL = st_time_us([&](int) { hk.score->launch(&a, nullptr); }, 10, nullptr);
+                            }
+                        }
+                        ok(fmt("ixd87 deep mxfp4 keys IX-LDSM ctx %lld %s, %s: ix_lds 30's one run and %lld dealt runs = ix_lds 6's plane words",
+                               (long long)ctx, kd.what, sh.what, (long long)n).c_str(),
+                           rl1 == RAD_OK && rcl == RAD_OK && dL == 0, fmt("rc %d / %d, differing plane words %lld", rl1, rcl, dL));
+                        RadArgs aL = args(t1, p1);
+                        const double u1L = st_time_us([&](int) { hk.score->launch(&aL, nullptr); }, 10, nullptr);
+                        info(fmt("ixd87 deep mxfp4 keys IX-LDSM ctx %lld %s, %s: index_score one run of %lld rows %.1f us (MXU 14 %.1f, %+.1f %%), "
+                                 "a rank's %lld-row run %.1f us (MXU 14 %.1f, %+.1f %%)", (long long)ctx, kd.what, sh.what, (long long)Tn, u1L,
+                                 u1M, u1M > 0 ? 100.0 * (u1L - u1M) / u1M : 0.0, (long long)R, uRL, uRM, uRM > 0 ? 100.0 * (uRL - uRM) / uRM : 0.0));
+                    }
                     hk.sw("ix_lds", 6);
                 }
                 dfree_all();
