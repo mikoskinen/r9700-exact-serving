@@ -1885,12 +1885,17 @@ int Ctx::run_step(const RadBatch* b) {
         ph_t_[2] = ph_t_[3] = ph_t_[4] = 0;
         ph_sg_ns_ += ph_stager_ns_ - ph_entry_ns_;   /* tp8 loop D41b */
     }
+    /* Qwen loop round 72 (RADIANCE_AQL_STAMP_LIVE): rank 0's step window -- the dispatches it ISSUES on card 0 from here to
+     * the pass's end (the stage entry's and a live pass's; a played pass's are RADIANCE_AQL_STAMP's) get timestamps; a no-op
+     * unset */
+    if (rank_ == 0) rad_dev_stamp_live(1, (int)b->phase, (int)b->n_seq, (int)b->n_tok);
     kvstream_enter(this, b);
     if (ph_on_) ph_t_[5] = ph_now();
     {
         const int rc = run_pass(b);
         if (rc < 0 && step_status_ >= 0) step_status_ = rc;
     }
+    if (rank_ == 0) rad_dev_stamp_live(0, 0, 0, 0);
     if (ph_on_) ph_t_[6] = ph_now();
 
     /* Always join lane 1 back into lane 0 before the step ends: the engine syncs only the

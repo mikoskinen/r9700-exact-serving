@@ -83,6 +83,14 @@ int aql_vmem_device_of(const void* addr, int* dev);
 
 namespace {
 void stamp_hold(hsa_signal_t h, bool on);
+/* Qwen loop round 72 (RADIANCE_AQL_STAMP_LIVE): the issuing side's hooks for aql::dispatch, defined with the stamps. */
+bool         live_on(int ord);
+hsa_signal_t live_sig_take();
+void         live_sig_spare(hsa_signal_t h);
+void         live_note(hsa_signal_t h, bool own, uint32_t queue, uint64_t kernel, bool ordered, bool chained,
+                       uint64_t issue_ns);
+void         live_miss();
+uint64_t     live_sys_ns();
 }
 
 namespace aql {
@@ -1329,10 +1337,22 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     put(Hidden::GridDims, 3);
     put(Hidden::DynamicLds, shm);
 
+    /* Qwen loop round 72 (RADIANCE_AQL_STAMP_LIVE): a stamp signal for a dispatch card 0's thread issues in a stamped window */
+    const bool lst = live_on(s->ord);
+    hsa_signal_t lsig{};
+    if (lst) {
+        lsig = live_sig_take();
+        if (!lsig.handle) live_miss();
+    }
+
     s->lock();
     uint64_t idx = 0;
     const int rc = reserve(s, &idx);
-    if (rc < 0) { s->unlock(); return rc; }
+    if (rc < 0) {
+        s->unlock();
+        if (lsig.handle) live_sig_spare(lsig);
+        return rc;
+    }
     char* slot = s->karg + (size_t)(idx & s->mask) * kKargSlot;
     std::memcpy(slot, ka, n);
     auto* p = static_cast<hsa_kernel_dispatch_packet_t*>(s->q->base_address) + (idx & s->mask);
@@ -1374,11 +1394,28 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     /* Behind another chained kernel a chained one waits in its prologue; a completion signal keeps
      * the bit, since its completion must cover everything before it. */
     const bool keep = !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle);
+    /* Qwen loop round 72: the stamp after the barrier bit is decided (as unstamped); a dispatch that carries a ride is stamped
+     * from it (held out of the pool until its times are read), else from the window's signal. Before the header. */
+    hsa_signal_t lh{};
+    bool lown = false;
+    if (lst) {
+        if (p->completion_signal.handle) {
+            lh = p->completion_signal;
+            stamp_hold(lh, true);
+            if (lsig.handle) live_sig_spare(lsig);
+        } else if (lsig.handle) {
+            p->completion_signal = lsig;
+            lh = lsig;
+            lown = true;
+        }
+    }
+    const uint64_t lns = lh.handle ? live_sys_ns() : 0;
     publish(s, idx, header(HSA_PACKET_TYPE_KERNEL_DISPATCH, acq, rel, keep), setup);
     if (chain) s->chain_issued += blocks_of(p);
     s->prev_chained = chain;
     s->plain_inflight = keep ? !chain : s->plain_inflight || !chain;
     s->unlock();
+    if (lh.handle) live_note(lh, lown, s->id, k->object, keep, chain, lns);
     return RAD_OK;
 }
 
@@ -2405,11 +2442,42 @@ struct StampRow {
     int8_t   acq = -1;              /* Qwen loop round 62: PlayStamp's acquire / release scope and system-acquire reason */
     int8_t   rel = -1;
     char     why = '-';
+    bool     live = false;          /* Qwen loop round 72 (RADIANCE_AQL_STAMP_LIVE): an issued (not played) dispatch */
+    uint64_t issue_ns = 0;          /* ... and when the host published it (system timestamp domain, ns) */
 };
+
+/* Qwen loop round 72 (RADIANCE_AQL_STAMP_LIVE=N, QUEUE Q150): the passes card 0's rank thread ISSUES (not played from a tape:
+ * a MIXED pass -- pass_key 0 --, a staged / first-sighting / recording pass, the AgentX form's > 2,048-row prefill pieces, the
+ * decode after a non-last piece) had no device timeline: RADIANCE_AQL_STAMP times played passes only. Under STAMP_LIVE every
+ * Nth step window of card 0's rank thread (Ctx::run_step on rank 0, rad_dev_stamp_live) gives each dispatch it issues on card
+ * 0 a completion signal from the stamps' pool (or the ride the dispatch already carries) and notes the host time of its
+ * publish; the lines go to <STAMP_OUT>.live.csv (pass,seq,queue,kernel,ordered,chained,issue_ns,start_ns,end_ns) and one line a
+ * window to <STAMP_OUT>.passes.csv (pass,phase,n_seq,n_tok,begin_ns,end_ns,stamped,unstamped: the window's host begin / end
+ * and how many of its issued dispatches carry a stamp; a played pass's window has 0). Times are the system timestamp domain
+ * of the dispatch times, so issue -> start is the card's lag behind the host. Live pass ids start at kLivePassBase. Nothing
+ * else changes: the barrier bit and the chain are decided as without the signal. Timing only; unset = no signal, no line. */
+constexpr uint64_t kLivePassBase = 1ull << 40;
+struct LiveStamp {
+    bool         on = false;
+    uint64_t     pass = 0;
+    int          seq = 0;
+    int          unstamped = 0;
+    uint64_t     t0 = 0;
+    int          phase = 0, n_seq = 0, n_tok = 0;
+    hsa_signal_t spare{};           /* a pool signal taken for a dispatch that turned out to carry a ride */
+};
+thread_local LiveStamp t_live;
 
 struct Stamps {
     std::mutex   mu;
     int          every = 0;
+    int          live = 0;           /* Qwen loop round 72: RADIANCE_AQL_STAMP_LIVE (every Nth step window of card 0's thread) */
+    uint64_t     live_windows = 0;
+    std::string  lpath, ppath;       /* <STAMP_OUT>.live.csv / .passes.csv */
+    FILE*        lout = nullptr;     /* the drain thread's (or, without it, under mu) as `out` */
+    bool         lout_failed = false;
+    FILE*        pout = nullptr;     /* under mu, written by the issuing threads at a window's end */
+    bool         pout_failed = false;
     /* Qwen loop round 62 (RADIANCE_AQL_STAMP_SCOPE=1): three more columns at the end of every line -- acq, rel (the packet's
      * acquire / release fence scope as played: 0 none, 1 agent, 2 system) and why (a system acquire's reason: f the record's
      * own system fence, l a lap of half the queue, e a host epoch = a host wait or host write since the stream's last system
@@ -2444,9 +2512,19 @@ Stamps& stamps() {
         x->every = n ? std::max(0, std::atoi(n)) : 0;
         const char* o = std::getenv("RADIANCE_AQL_STAMP_OUT");
         x->path = o && *o ? std::string(o) : fmt("/tmp/radiance-stamps-%d.csv", (int)getpid());
-        if (x->every) {
-            RAD_WARN("device: RADIANCE_AQL_STAMP times every dispatch of one pass in %d on card 0, "
-                     "into %s", x->every, x->path.c_str());
+        const char* lv = std::getenv("RADIANCE_AQL_STAMP_LIVE");   /* Qwen loop round 72 */
+        x->live = lv ? std::max(0, std::atoi(lv)) : 0;
+        if (x->live) {
+            x->lpath = x->path + ".live.csv";
+            x->ppath = x->path + ".passes.csv";
+            RAD_WARN("device: RADIANCE_AQL_STAMP_LIVE=%d (Qwen loop round 72) -- every dispatch card 0's rank thread ISSUES in one "
+                     "step window in %d is stamped, into %s; the windows into %s", x->live, x->live, x->lpath.c_str(),
+                     x->ppath.c_str());
+        }
+        if (x->every || x->live) {
+            if (x->every)
+                RAD_WARN("device: RADIANCE_AQL_STAMP times every dispatch of one pass in %d on card 0, "
+                         "into %s", x->every, x->path.c_str());
             const char* sc = std::getenv("RADIANCE_AQL_STAMP_SCOPE");   /* Qwen loop round 62: before the drain thread */
             x->scope = sc && std::atoi(sc) > 0;
             if (x->scope)
@@ -2515,10 +2593,47 @@ uint64_t stamps_ns(uint64_t t) {
     return (uint64_t)((unsigned __int128)t * 1000000000u / G().ts_freq);
 }
 
+/* Qwen loop round 72 (RADIANCE_AQL_STAMP_LIVE): the issued dispatches' file, opened as `out` is. */
+bool stamps_lfile(Stamps& st) {
+    if (st.lout) return true;
+    if (st.lout_failed) return false;
+    st.lout = std::fopen(st.lpath.c_str(), "a");
+    if (!st.lout) {
+        st.lout_failed = true;
+        RAD_WARN("device: RADIANCE_AQL_STAMP_LIVE: %s cannot be opened (%s); the times are dropped",
+                 st.lpath.c_str(), std::strerror(errno));
+        return false;
+    }
+    std::fseek(st.lout, 0, SEEK_END);
+    if (std::ftell(st.lout) == 0)
+        std::fputs("pass,seq,queue,kernel,ordered,chained,issue_ns,start_ns,end_ns\n", st.lout);
+    return true;
+}
+
+/* One finished row's line: a played dispatch's into `out` (the format as before), an issued one's (round 72) into `lout`.
+ * 1 = written to `out`, 2 = to `lout`, 0 = no file. */
+int stamps_write(Stamps& st, const StampRow& w, bool timed, const hsa_amd_profiling_dispatch_time_t& t) {
+    if (w.live) {
+        if (!stamps_lfile(st)) return 0;
+        std::fprintf(st.lout, "%" PRIu64 ",%d,%u,%s,%d,%d,%" PRIu64 ",", w.pass, w.seq, w.queue,
+                     stamps_kernel(st, w.kernel).c_str(), (int)w.ordered, (int)w.chained, w.issue_ns);
+        if (timed) std::fprintf(st.lout, "%" PRIu64 ",%" PRIu64 "\n", stamps_ns(t.start), stamps_ns(t.end));
+        else std::fputs(",\n", st.lout);
+        return 2;
+    }
+    if (!stamps_file(st)) return 0;
+    std::fprintf(st.out, "%" PRIu64 ",%d,%u,%s,%d,%d,", w.pass, w.seq, w.queue,
+                 stamps_kernel(st, w.kernel).c_str(), (int)w.ordered, (int)w.chained);
+    if (timed) std::fprintf(st.out, "%" PRIu64 ",%" PRIu64, stamps_ns(t.start), stamps_ns(t.end));
+    else std::fputc(',', st.out);
+    stamps_line_end(st, w);
+    return 1;
+}
+
 /* With st.mu held. Rows are read in issue order, so one still running holds back the rows after
  * it, which a later call reads. */
 void stamps_read(Stamps& st, bool wait) {
-    bool wrote = false;
+    bool wrote = false, lwrote = false;
     while (!st.rows.empty()) {
         const StampRow w = st.rows.front();
         if (hsa_signal_load_scacquire(w.h) != 0 &&
@@ -2532,15 +2647,12 @@ void stamps_read(Stamps& st, bool wait) {
         if (w.own) st.free.push_back(w.h);
         else stamp_hold(w.h, false);
         st.rows.pop_front();
-        if (!stamps_file(st)) continue;
-        std::fprintf(st.out, "%" PRIu64 ",%d,%u,%s,%d,%d,", w.pass, w.seq, w.queue,
-                     stamps_kernel(st, w.kernel).c_str(), (int)w.ordered, (int)w.chained);
-        if (timed) std::fprintf(st.out, "%" PRIu64 ",%" PRIu64, stamps_ns(t.start), stamps_ns(t.end));
-        else std::fputc(',', st.out);
-        stamps_line_end(st, w);
-        wrote = true;
+        const int f = stamps_write(st, w, timed, t);
+        wrote = wrote || f == 1;
+        lwrote = lwrote || f == 2;
     }
     if (wrote) std::fflush(st.out);
+    if (lwrote) std::fflush(st.lout);
 }
 
 /* tp8 loop D43 (RADIANCE_AQL_STAMP_DRAIN=1): stamps_read's work on a thread of its own, every ~0.5 ms. Why (loop FINDINGS
@@ -2569,17 +2681,14 @@ void stamps_drain_loop(Stamps* sp) {
             continue;
         }
         /* Out of the pool until handed back below, so no play can reuse a signal before its times are read. */
-        const bool file = stamps_file(st);
+        bool wrote = false, lwrote = false;
         for (const StampRow& w : got) {
             hsa_amd_profiling_dispatch_time_t t{};
             const bool timed = hsa_amd_profiling_get_dispatch_time(G().dev[0].agent, w.h, &t) ==
                                HSA_STATUS_SUCCESS;
-            if (!file) continue;
-            std::fprintf(st.out, "%" PRIu64 ",%d,%u,%s,%d,%d,", w.pass, w.seq, w.queue,
-                         stamps_kernel(st, w.kernel).c_str(), (int)w.ordered, (int)w.chained);
-            if (timed) std::fprintf(st.out, "%" PRIu64 ",%" PRIu64, stamps_ns(t.start), stamps_ns(t.end));
-            else std::fputc(',', st.out);
-            stamps_line_end(st, w);
+            const int f = stamps_write(st, w, timed, t);   /* Qwen loop round 72: played -> out, issued -> lout */
+            wrote = wrote || f == 1;
+            lwrote = lwrote || f == 2;
         }
         {
             std::lock_guard<std::mutex> lk(st.mu);
@@ -2588,7 +2697,8 @@ void stamps_drain_loop(Stamps* sp) {
         }
         for (const StampRow& w : got)
             if (!w.own) stamp_hold(w.h, false);
-        if (file) std::fflush(st.out);
+        if (wrote) std::fflush(st.out);
+        if (lwrote) std::fflush(st.lout);
     }
 }
 
@@ -2603,6 +2713,112 @@ void stamps_at_exit() {
     if (st.out) std::fclose(st.out);
     st.out = nullptr;
     st.out_failed = true;
+    if (st.lout) std::fclose(st.lout);   /* Qwen loop round 72 */
+    st.lout = nullptr;
+    st.lout_failed = true;
+    if (st.pout) std::fclose(st.pout);
+    st.pout = nullptr;
+    st.pout_failed = true;
+}
+
+/* ---- Qwen loop round 72 (RADIANCE_AQL_STAMP_LIVE): the issuing side. */
+uint64_t live_sys_ns() {
+    uint64_t t = 0;
+    hsa_system_get_info(HSA_SYSTEM_INFO_TIMESTAMP, &t);
+    return stamps_ns(t);
+}
+
+bool live_on(int ord) { return t_live.on && ord == 0; }
+void live_sig_spare(hsa_signal_t h) { t_live.spare = h; }   /* already set to 1; the next issued dispatch takes it */
+void live_miss() { ++t_live.unstamped; }
+
+/* A pool signal set to 1 for an issued dispatch of a stamped window (the thread's spare first); handle 0 when the pool is
+ * spent (the window is then stamped in part, said once). */
+hsa_signal_t live_sig_take() {
+    if (t_live.spare.handle) {
+        const hsa_signal_t h = t_live.spare;
+        t_live.spare.handle = 0;
+        return h;
+    }
+    Stamps& st = stamps();
+    hsa_signal_t h{};
+    {
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (!st.free.empty()) {
+            h = st.free.back();
+            st.free.pop_back();
+        } else if (st.made < kStampSignals &&
+                   hsa_amd_signal_create(1, 0, nullptr, HSA_AMD_SIGNAL_AMD_GPU_ONLY, &h) == HSA_STATUS_SUCCESS) {
+            ++st.made;
+        } else if (!st.full_told) {
+            st.full_told = true;
+            RAD_WARN("device: RADIANCE_AQL_STAMP_LIVE: %zu signals are in flight; a window that finds them so is stamped in "
+                     "part", st.made);
+        }
+    }
+    if (h.handle) hsa_signal_silent_store_relaxed(h, 1);
+    return h;
+}
+
+/* The row of an issued dispatch whose packet carries `h` (`own`: a pool signal, else a ride's, held until read). */
+void live_note(hsa_signal_t h, bool own, uint32_t queue, uint64_t kernel, bool ordered, bool chained, uint64_t issue_ns) {
+    StampRow w;
+    w.h = h;
+    w.own = own;
+    w.ordered = ordered;
+    w.chained = chained;
+    w.queue = queue;
+    w.seq = t_live.seq++;
+    w.pass = t_live.pass;
+    w.kernel = kernel;
+    w.live = true;
+    w.issue_ns = issue_ns;
+    Stamps& st = stamps();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.rows.push_back(w);
+}
+
+/* rad_dev_stamp_live: a step window of the calling thread opens (begin 1: phase / n_seq / n_tok of its batch) or closes
+ * (begin 0: its line in the passes file). Every Nth window is stamped. */
+void a_stamp_live(int begin, int phase, int n_seq, int n_tok) {
+    Stamps& st = stamps();
+    if (!st.live) return;
+    if (begin) {
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (!st.drain_th) stamps_read(st, false);
+        const hsa_signal_t spare = t_live.spare;
+        t_live = LiveStamp{};
+        t_live.spare = spare;
+        if (++st.live_windows % (uint64_t)st.live != 0) return;
+        t_live.on = true;
+        t_live.pass = kLivePassBase + st.live_windows;
+        t_live.t0 = live_sys_ns();
+        t_live.phase = phase;
+        t_live.n_seq = n_seq;
+        t_live.n_tok = n_tok;
+        return;
+    }
+    if (!t_live.on) return;
+    t_live.on = false;
+    const uint64_t t1 = live_sys_ns();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (!st.pout && !st.pout_failed) {
+        st.pout = std::fopen(st.ppath.c_str(), "a");
+        if (!st.pout) {
+            st.pout_failed = true;
+            RAD_WARN("device: RADIANCE_AQL_STAMP_LIVE: %s cannot be opened (%s); the windows are dropped",
+                     st.ppath.c_str(), std::strerror(errno));
+        } else {
+            std::fseek(st.pout, 0, SEEK_END);
+            if (std::ftell(st.pout) == 0)
+                std::fputs("pass,phase,n_seq,n_tok,begin_ns,end_ns,stamped,unstamped\n", st.pout);
+        }
+    }
+    if (st.pout) {
+        std::fprintf(st.pout, "%" PRIu64 ",%d,%d,%d,%" PRIu64 ",%" PRIu64 ",%d,%d\n", t_live.pass, t_live.phase,
+                     t_live.n_seq, t_live.n_tok, t_live.t0, t1, t_live.seq, t_live.unstamped);
+        std::fflush(st.pout);
+    }
 }
 
 /* The stamping of one play: a signal for each of its dispatches, taken up front so the play
@@ -4662,6 +4878,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.event_query = a_event_query;
         g_aql.event_sync = a_event_sync;
         g_aql.host_wrote = a_host_wrote;
+        g_aql.stamp_live = a_stamp_live;   /* Qwen loop round 72 (RADIANCE_AQL_STAMP_LIVE) */
         g_aql.event_elapsed_ms = a_event_elapsed_ms;
         g_aql.memcpy_async = a_memcpy_async;
         g_aql.memcpy_2d_async = a_memcpy_2d_async;

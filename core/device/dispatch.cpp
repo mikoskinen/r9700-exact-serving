@@ -630,6 +630,9 @@ int  rad_event_sync(RadEvent e) {
     return dev()->event_sync(e);
 }
 void rad_dev_host_wrote(void)                     { dev()->host_wrote(); }
+void rad_dev_stamp_live(int begin, int phase, int n_seq, int n_tok) {   /* Qwen loop round 72 */
+    if (const auto f = dev()->stamp_live) f(begin, phase, n_seq, n_tok);
+}
 
 /* Whether launches chain, from the engine (rad_dev_chain_infer), and the answer once taken. Only
  * where the backend chains: the AQL backend writes the record a chained form reads, while a HIP

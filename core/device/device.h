@@ -36,6 +36,10 @@ extern "C" int rad_event_create_as(RadEvent* out, unsigned flags);
 /* The host has just written memory that a kernel issued after this call reads, with no host wait
  * in between (e.g. a host-site op's output read over the link by the next device op). */
 extern "C" void rad_dev_host_wrote(void);
+/* Qwen loop round 72 (RADIANCE_AQL_STAMP_LIVE=N on the AQL backend): a step window of the calling thread opens (begin 1, with
+ * its batch's phase / n_seq / n_tok) or closes (begin 0); in every Nth window each dispatch the thread issues on card 0 (not
+ * played from a tape) is timestamped. A no-op elsewhere and unset. */
+extern "C" void rad_dev_stamp_live(int begin, int phase, int n_seq, int n_tok);
 /* Chained launches: chainable rows run their chained forms (RadKernelChainFn), and the backend
  * lets a chained kernel (named r4dchain*) wait in its prologue instead of behind the barrier bit.
  * Only on the AQL backend, whose queues keep the completion counter, and only where the model's
@@ -379,6 +383,9 @@ struct DeviceBackend {
     /* qfn-on-ds F65: see rad_stream_cu_keep (last, so the positional initializers leave it null). Null on a backend without
      * CU masks. */
     int     (*stream_cu_keep)(RadStream s, int keep_cus, int* out_cus);
+    /* Qwen loop round 72: see rad_dev_stamp_live (last, so the positional initializers leave it null). Null on a backend
+     * without dispatch timestamps. */
+    void    (*stamp_live)(int begin, int phase, int n_seq, int n_tok);
 };
 
 
