@@ -3909,7 +3909,14 @@ int r4d_gg_hpf_get() {
     return v;
 }
 void r4d_gg_hpf_set(int on) { g_wk_hpf.store(on == 1 ? 1 : 0, std::memory_order_relaxed); }
-static bool hpf_takes(bool f32out, long long N, long long M) { return f32out && N >= 16384 && M > 16 && M <= 32 && r4d_gg_hpf_get() > 0; }
+/* The head's IL prefill form by rows under HPF (0 = not taken: the served decode codes); bench R4D_HPF_FORM=<form> takes that form at every
+ * row count 1..64 (r197d's price list). */
+static int hpf_form(long long M) {
+    static const int pin = [] { const char* e = std::getenv("R4D_HPF_FORM"); return e ? std::atoi(e) : 0; }();
+    if (pin > 0) return M >= 1 && M <= 64 ? pin : 0;
+    return M > 16 && M <= 32 ? 326 : 0;
+}
+static int hpf_takes(bool f32out, long long N, long long M) { return f32out && N >= 16384 && r4d_gg_hpf_get() > 0 ? hpf_form(M) : 0; }
 constexpr int kWmkHrs32 = kWmkCode | 2097152 | 4194304 | 16777216 | 536870912;   /* 560010308 */
 constexpr int kWmkHrs48 = kWmkCode | 2097152 | 16777216 | 268435456;             /* 287380548 */
 static int wmk_tdp(int ty, long long Ntot, long long K, long long M) {
@@ -4370,8 +4377,8 @@ int gg_gemm_run(RadStream s, int ty, bool logits, const uint16_t* xd, long long 
      * instance the IL prefill form; no other kernel reads the layout, so nothing falls to the native-row paths below. Under
      * ds41_wmk >= 1 every output is the native weight's bytes (both run the part order in the same form at every M). */
     if (il) {
-        if (!g_gg_wk && wmk_take(M) && hpf_takes(logits, N, M)) {   /* lever HPF (round 197): the head at 17..32 rows in form 326 */
-            const int wp = r4d_gg_wkpf_run_il(s, ty, logits, xd, x_ld, x_al, wd, yd, y_ld, M, N, K);
+        if (const int hf = !g_gg_wk && wmk_take(M) && ty == GG_Q6_K ? hpf_takes(logits, N, M) : 0) {   /* lever HPF (round 197): the head in its IL prefill form */
+            const int wp = r4d_gg_wkpf_run_il_head(s, hf, xd, x_ld, x_al, wd, yd, y_ld, M, N, K);
             if (wp != R4D_WK_DECLINE) {
                 wmk_count(M);
                 return wp;
