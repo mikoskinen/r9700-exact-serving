@@ -250,6 +250,12 @@ public:
     int64_t block_size() const { return block_size_; }
     /* tp8 loop D110 (lever PCE): the groups' lcm, the entry RADIANCE_PREFIX_ENTRY_TOKENS replaced (= block_size() unset) */
     int64_t entry_lcm() const { return pce_lcm_ > 0 ? pce_lcm_ : block_size_; }
+    /* tp8 loop D116 (fn4 pc_entry, lever PCE in process): the entry from here, `tokens` (<= 0: the groups' lcm) -- taken only on an
+     * EMPTY cache (right after a reset's drop: no entry, no incremental publish state, no snapshot, no overlay, no hold) without a
+     * host tier, for a multiple of the lcm <= 4096 that divides the checkpoint interval (with linear state). 1 = taken, 0 = already
+     * that entry, -1 = refused with `why` (the entry stays). Rebuilds what configure() derived from the entry (per_, entry_groups_)
+     * and starts a new generation, as a reset does. */
+    int set_entry_tokens(int64_t tokens, std::string* why);
     int64_t checkpoint_interval() const { return interval_; }
     const std::vector<int32_t>& cached_groups() const { return groups_; }
     /* Whether the host tier can hold this cache's entries. False when a cached group streams: its

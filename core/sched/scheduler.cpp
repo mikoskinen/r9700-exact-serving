@@ -1166,6 +1166,32 @@ void Scheduler::apply_pc_unrest() {
     pc_->set_unrest(mode);
 }
 
+/* tp8 loop D116 (fn4 pc_entry, lever PCE in process): the prefix cache's entry from here, taken right after a reset emptied it; called
+ * under mu_. Only once a request set the switch (fn4::pc_entry_set): never POSTed = RADIANCE_PREFIX_ENTRY_TOKENS = the entry the cache
+ * was made with, no call, no line. Init's rule (D110) first -- an entry past the lcm divides the chunk quantum, where every snapshot
+ * lands -- then the cache's own (empty, no host tier, a multiple of the lcm). Taken or not, one line says so; refused, the entry stays. */
+void Scheduler::apply_pc_entry() {
+    if (!fn4::pc_entry_set()) return;
+    const int want = fn4::pc_entry();
+    const int64_t lcm = pc_->entry_lcm(), now = pc_->entry_tokens();
+    if (lcm <= 0 || now <= 0) return;
+    const int64_t target = want > 0 ? (int64_t)want : lcm;
+    if (target == now) return;
+    std::string why;
+    int r = -1;
+    if (target > lcm && geo_.quantum > 0 && geo_.quantum % target != 0)
+        why = fmt("%lld tokens does not divide the chunk quantum %lld, where every snapshot lands", (long long)target,
+                  (long long)geo_.quantum);
+    else
+        r = pc_->set_entry_tokens(target, &why);
+    if (r > 0)
+        RAD_INFO("prefix cache: %lld-token entries -> %lld from this reset on (fn4 pc_entry %d, tp8 loop D116 = lever PCE in process; the "
+                 "groups' lcm %lld)", (long long)now, (long long)target, want, (long long)lcm);
+    else if (r < 0)
+        RAD_WARN("prefix cache: fn4 pc_entry %d not taken at this reset (%s): %lld-token entries as before (tp8 loop D116)", want,
+                 why.c_str(), (long long)now);
+}
+
 /* Drop every entry, in VRAM or not (IPrefixCache::reset): an eviction does not forget an entry
  * the idle tiers hold a copy of. */
 int64_t Scheduler::reset_prefix_cache() {
@@ -1175,6 +1201,7 @@ int64_t Scheduler::reset_prefix_cache() {
         if (!pc_ || !cfg_.prefix_cache) return RAD_E_UNSUPPORTED;
         dropped = pc_->reset();
         apply_pc_unrest();   /* tp8 loop D103 */
+        apply_pc_entry();    /* tp8 loop D116 */
         if (!reset_trim_) {
             RAD_INFO("prefix cache: reset, %lld entries dropped", (long long)dropped);
             return dropped;

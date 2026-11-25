@@ -1618,6 +1618,37 @@ void PrefixCache::clear() {
     }
 }
 
+/* tp8 loop D116 (fn4 pc_entry, lever PCE in process; prefix.h) */
+int PrefixCache::set_entry_tokens(int64_t tokens, std::string* why) {
+    auto no = [&](std::string w) { if (why) *why = std::move(w); return -1; };
+    if (!enabled_ || groups_.empty() || block_size_ <= 0 || !kv_) return no("the prefix cache is off");
+    const int64_t lcm = entry_lcm();
+    const int64_t want = tokens > 0 ? tokens : lcm;
+    if (want == block_size_) return 0;
+    if (want % lcm != 0 || want > 4096)
+        return no(fmt("%lld tokens is not a multiple of the groups' lcm %lld at most 4096", (long long)want, (long long)lcm));
+    if (has_linear_ && interval_ % want != 0)
+        return no(fmt("%lld tokens does not divide the checkpoint interval %lld", (long long)want, (long long)interval_));
+    if (tiers_ && tiers_->host_on()) return no("a host tier is on (its slots are sized by the start's entry)");
+    if (!map_.empty() || !inc_.empty() || !ck_by_prefix_.empty() || !overlays_.empty() || !holds_.empty() || !drop_wait_.empty())
+        return no(fmt("the cache is not empty after the drop (%zu entries, %zu incremental states, %zu snapshots handed out / reserved, "
+                      "%zu overlays, %zu holds)", map_.size(), inc_.size(), ck_by_prefix_.size(), overlays_.size(), holds_.size()));
+    std::vector<int32_t> per, eg;
+    for (int32_t g : groups_) {
+        const KVGroupPlan* p = kv_->plan(g);
+        if (!p || p->block_size <= 0 || want % p->block_size != 0)
+            return no(fmt("group %d's block does not divide %lld tokens", (int)g, (long long)want));
+        per.push_back((int32_t)(want / p->block_size));
+        for (int64_t k = 0; k < want / p->block_size; ++k) eg.push_back(g);
+    }
+    block_size_ = want;
+    per_ = std::move(per);
+    entry_groups_ = std::move(eg);
+    ++gen_;   /* as a reset: an incremental state of an older generation is never resumed */
+    fws_valid_ = false; fws_fresh_.clear();
+    return 1;
+}
+
 std::vector<std::string> PrefixCache::dump_entries() const {   /* tp8 loop P61 */
     std::vector<std::string> out;
     out.reserve(map_.size());
