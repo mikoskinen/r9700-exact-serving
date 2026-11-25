@@ -836,6 +836,15 @@
  *                   RADIANCE_PP_DHA (1 = on, else 0) -- set on BOTH nodes: the rendezvous compares every switch's value (the follower
  *                   never reads it), so the leader alone with the env refuses the start. Either switch turns the rule on (OR). Order of
  *                   issue only (rule A, as D113).
+ *   pp_kvf          core, BOTH nodes (tp8 build lane, lever KVF; 130 here, after pp_dha): N = 2 .. 64 -- the KV-copy check's
+ *                   CRC-32C (RADIANCE_PP_KV_CHECK; Engine::pp_kv_crc, on each node's step thread while the pipeline is drained) over N
+ *                   threads, parts of >= 4 MiB combined in order (net::crc32c_par / crc32c_combine: the same value for every byte),
+ *                   a host-backed group's bytes read in place in its pinned mirror and a card group's through two pinned 64-MiB
+ *                   staging buffers in turn (the next part's copy beside this part's CRC) instead of one pageable 64-MiB vector
+ *                   copied and hashed serially (M lq331 x1 / x1p: ~1-2 GiB/s, ~180-200 ms a check on each node, ~120 s of the
+ *                   pair's 1,880-s arm stalled). 0 = today's serial form; unset = the start's RADIANCE_PP_KV_CHECK_THREADS (0 if
+ *                   unset). Set on BOTH nodes (each node hashes its own copy; the follower takes the leader's request); the values
+ *                   compared are the same, so no byte moves (rule A); RADIANCE_PP_KV_CHECK_DUMP keeps the serial form.
  *   pp_wait_steal  scheduler, the two-node LEADER (tp8 loop P65, lever WST; 121 here, after pp_long_bg): D = 1 .. 8 -- a decode
  *                   lane's plan first takes FRESH waiting requests (never planned, nothing looked up or held) from the other decode
  *                   lanes' queues while it has a free card for each and the two lanes' live counts (running + waiting) stay within D
@@ -1167,7 +1176,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kRouteCopyOv, kDs41Wmk, kDs41Moe1, kSchedTailGrid, kDraftDcap, kDraftDcapN, kExl3Dng, kDs41F32Dec,
               kExl3Xr, kSchedTailInner, kStageLone, kDraftCostAge, kDraftShortBlk, kDs41Prefetch, kDs41AttnDec, kDs41Sphc,
               kDs41SphcAttn, kDs41SphcSeg, kPpBgRoom, kPpBgJoinMs, kDs41Twin, kDs41Tsk, kDraftHeadCut,
-              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kPpWaitSteal, kPpBgRestore, kPpSnapHead, kPcKeep, kSchedBiSrpt, kTapeCap, kPcUnrest, kPcEntry, kPpDha, kSwitches };
+              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kPpWaitSteal, kPpBgRestore, kPpSnapHead, kPcKeep, kSchedBiSrpt, kTapeCap, kPcUnrest, kPcEntry, kPpDha, kPpKvf, kSwitches };
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
  * runs (note_sched). */
 bool sched_switch(int i);
@@ -1398,6 +1407,9 @@ int  pc_entry();
 bool pc_entry_set();
 /* tp8 loop D117 (pp_dha, lever DHA without the LSO ring): the switch once set, else RADIANCE_PP_DHA at start (1 on, else 0). */
 int  pp_dha();
+/* tp8 build lane (pp_kvf, lever KVF): the switch once set, else RADIANCE_PP_KV_CHECK_THREADS at start (2 .. 64 threads; anything
+ * else, or unset, is 0 = today's serial CRC). Each node's own, read at every KV-copy check's CRC (Engine::pp_kv_crc). */
+int  pp_kvf();
 /* Lever TI: the plugin's source of a CONV group's window at a row inside a step (rad_ckpt_conv_src): for rank `rank`, the
  * device address of the step's mapped token ids (one i32 a row, in the batch's row order) and the window's ids `ctx`
  * (conv_width - 1). 1 when a plugin serves it, else 0. */

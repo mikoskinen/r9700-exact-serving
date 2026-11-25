@@ -99,6 +99,35 @@ TEST(crc32c_has_its_check_value_and_both_forms_agree) {
         CHECK_EQ(crc32c(v.data() + cut, v.size() - cut, crc32c(v.data(), cut)), whole);
 }
 
+/* tp8 build lane (lever KVF): the combine and the threaded CRC equal the serial CRC-32C over every split / thread count,
+ * from any seed; the test-only drop (the negative control the pp_e2e kvf case uses) differs. */
+TEST(crc32c_combine_and_threaded_crc_equal_the_serial_value) {
+    std::vector<uint8_t> v(70001);
+    fill(v, 11);
+    const uint32_t whole = crc32c(v.data(), v.size());
+    for (size_t cut : { (size_t)0, (size_t)1, (size_t)63, (size_t)64, (size_t)4097, v.size() - 1, v.size() })
+        CHECK_EQ(crc32c_combine(crc32c(v.data(), cut), crc32c(v.data() + cut, v.size() - cut, 0), v.size() - cut), whole);
+    /* seeded: crc32c(A || B, c) */
+    for (uint32_t seed : { 0u, 1u, 0xDEADBEEFu })
+        CHECK_EQ(crc32c_combine(crc32c(v.data(), 1000, seed), crc32c(v.data() + 1000, v.size() - 1000, 0), v.size() - 1000),
+                 crc32c(v.data(), v.size(), seed));
+    CHECK_EQ(crc32c_combine(0x12345678u, 0u, 0), 0x12345678u);
+    /* threaded: sizes around the 4-MiB part floor and 64-byte boundaries, 1 .. 16 threads, seeds */
+    std::vector<uint8_t> big(((size_t)37 << 20) + 13);
+    fill(big, 3);
+    int n = 0, drop_differs = 0;
+    for (size_t sz : { (size_t)0, (size_t)5, (size_t)(4 << 20) - 1, (size_t)(4 << 20), (size_t)(8 << 20) + 65, (size_t)(17 << 20) + 1,
+                       big.size() })
+        for (int t : { 1, 2, 3, 8, 16 })
+            for (uint32_t seed : { 0u, 0x9E3779B9u }) {
+                const uint32_t ser = crc32c(big.data(), sz, seed);
+                CHECK_EQ(crc32c_par(big.data(), sz, t, seed), ser);
+                if (crc32c_par(big.data(), sz, t, seed, 1) != ser) ++drop_differs;
+                ++n;
+            }
+    CHECK_EQ(drop_differs, n);   /* every negative control differs */
+}
+
 /* ------------------------------------------------------------------ frames */
 TEST(a_control_frame_round_trips_before_and_after_start) {
     Pair p = socket_pair(fast_opts());

@@ -294,6 +294,7 @@ Engine::~Engine() {
     /* tp8 loop D63: host_slack's sleeps since its last change (nothing while it was never above 0) */
     if (const std::string sl = fn4::slack_line(); !sl.empty()) RAD_INFO("%s, since the last change of host_slack (tp8 loop D63)", sl.c_str());
     if (stream_ctl_p_) rad_dev_free(stream_ctl_p_, RAD_MEM_HOST_PINNED);
+    for (void*& p : kvf_stage_.buf) if (p) { rad_dev_free(p, RAD_MEM_HOST_PINNED); p = nullptr; }   /* tp8 build lane KVF */
     for (float* p : kld_host_) if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
     if (pooled_host_) rad_dev_free(pooled_host_, RAD_MEM_HOST_PINNED);
     for (auto& r : ranks_) if (r->score_host) rad_dev_free(r->score_host, RAD_MEM_HOST_PINNED);
