@@ -3348,7 +3348,7 @@ static void i11_read_env() {
                 fprintf(stderr, "radiance: deepseek41: %s=%s is not 0 .. %d (or on / off): not declared\n", name, e, maxv);
         }
     };
-    rd("RADIANCE_DS41_GQ", 3, g_sw_gq_env, g_sw_gq);
+    rd("RADIANCE_DS41_GQ", 7, g_sw_gq_env, g_sw_gq);   /* lever GQ64 (round 204): bit 2 too */
     rd("RADIANCE_DS41_E2", 1, g_sw_e2_env, g_sw_e2);
 }
 static bool gq_declared() { return g_sw_gq_env.load(std::memory_order_relaxed) >= 0; }
@@ -3803,7 +3803,7 @@ extern "C" int rad_fn4_accepts(const char* name, int value) {
         return value == 0 || (value >= 1 && value <= 1048576 && g_sw_mhc_ok.load(std::memory_order_relaxed)) ? 1 : -1;
     if (!std::strcmp(name, "ix_ni")) return value == 0 || value == 1 ? 1 : -1;   /* lever IX-NI: counted here, libr4d's */
     if (!std::strcmp(name, "ds41_gq"))   /* lever 1U-GQ */
-        return value == 0 || (value >= 1 && value <= 3 && g_sw_gq_ok.load(std::memory_order_relaxed)) ? 1 : -1;
+        return value == 0 || (value >= 1 && value <= 7 && g_sw_gq_ok.load(std::memory_order_relaxed)) ? 1 : -1;   /* bit 2: lever GQ64 */
     if (!std::strcmp(name, "ds41_e2"))   /* lever 1U-E2 (bit 0) + lever FCS (bit 1) + lever EGL (bit 2): each bit needs its declare */
         return value >= 0 && value <= 63 && (!(value & 1) || g_sw_e2_ok.load(std::memory_order_relaxed)) &&
                        (!(value & 32) || g_cp64_ok.load(std::memory_order_relaxed)) &&   /* lever CP64 (bit 5) */
@@ -4614,16 +4614,37 @@ static void gq_oa(RadBuilder* b, Model& m, Layer& L, int64_t rows, int64_t gd, r
  * else the caller issues the two ops. gq_oa_on the same for the output groups (bit 1). */
 static bool gq_qkv_on(const Layer& L, int64_t n) { return L.qkv_pair && n >= 1 && n <= kBiBand && (gq_now() & 1); }
 static bool gq_oa_on(const Layer& L, int64_t n) { return L.oa_pair && n >= 1 && n <= kBiBand && (gq_now() & 2); }
+/* Lever GQ64 (DRAFTER track 25.11.2026 round 204, item (b): the 48 -> 64-row lane step): fn4 ds41_gq bit 2 (values 4..7) = the
+ * TRUNK's pairs (step_bi: q_a + kv_g under bit 0, the two attention_output_a groups under bit 1) also at 49..64 rows, where
+ * the 1U-GQ band above left them to their two launches each (a depth-3 lane step at lanes of 16 = 16 x 4 rows; libr4d's
+ * gemm_nt_ggml_pair runs ONE part-order launch up to kWmkBand5 = 64 rows under ds41_wmk 5..10 / 13..20 (wmk_take), the two
+ * gemm_nt_ggml launches otherwise). Exact (rule A): under lever WMK every dense GGUF GEMM is one part order at every row count,
+ * so the pair's rows = its two launches' rows byte for byte (r4d_selftest --q6ilcheck R4D_Q6IL_SPLIT=1). The pairs are already
+ * declared to the step's max_tok; the drafter's query pass (dsp_query) keeps kBiBand. Bit 2 off (or unset) = today's issue. */
+static int64_t gq_band_trunk() { return (gq_now() & 4) ? 64 : kBiBand; }
+static bool gq_qkv_on_t(const Layer& L, int64_t n) { return L.qkv_pair && n >= 1 && n <= gq_band_trunk() && (gq_now() & 1); }
+static bool gq_oa_on_t(const Layer& L, int64_t n) { return L.oa_pair && n >= 1 && n <= gq_band_trunk() && (gq_now() & 2); }
+static std::atomic<long long> g_gq64_qkv{0}, g_gq64_oa{0};   /* lever GQ64, rank 0: pairs issued above kBiBand rows */
 static void gq_qkv_issue(RadCtx* x, const Model& m, const Layer& L, int64_t n, RadOperand xn, RadOperand qr,
                          RadOperand kv) {
     RAD_ISSUE_N(x, L.qkv_pair, n, xn, RAD_W(L.wq_a), RAD_NONE, RAD_W(L.wkv), qr, kv);
-    if (m.g.rank == 0) g_gq_qkv.fetch_add(1, std::memory_order_relaxed);
+    if (m.g.rank == 0) {
+        g_gq_qkv.fetch_add(1, std::memory_order_relaxed);
+        if (n > kBiBand && g_gq64_qkv.fetch_add(1, std::memory_order_relaxed) == 0)
+            fprintf(stderr, "radiance: deepseek41: lever GQ64: the first q_a + kv pair above %lld rows (%lld rows)\n",
+                    (long long)kBiBand, (long long)n);
+    }
 }
 /* ... and the two attention_output_a groups (o's column halves -> oa's) under bit 1 */
 static void gq_oa_issue(RadCtx* x, const Model& m, const Layer& L, int64_t n, RadOperand o0, RadOperand o1,
                         RadOperand y0, RadOperand y1) {
     RAD_ISSUE_N(x, L.oa_pair, n, o0, RAD_W(L.wo_a[0]), o1, RAD_W(L.wo_a[1]), y0, y1);
-    if (m.g.rank == 0) g_gq_oa.fetch_add(1, std::memory_order_relaxed);
+    if (m.g.rank == 0) {
+        g_gq_oa.fetch_add(1, std::memory_order_relaxed);
+        if (n > kBiBand && g_gq64_oa.fetch_add(1, std::memory_order_relaxed) == 0)
+            fprintf(stderr, "radiance: deepseek41: lever GQ64: the first attention_output_a pair above %lld rows (%lld rows)\n",
+                    (long long)kBiBand, (long long)n);
+    }
 }
 
 /* Lever 1U-E2 (ds41-int11): a GGUF weight row's stored bytes (gemm_nt_ggml's native blocks: the row step of a row view);
@@ -13263,13 +13284,13 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                 const bool qkv_gg = gguf_dense(m, L.wq_a) && gguf_dense(m, L.wkv);
                 if (!p26) {   /* tp8 loop P26: issued over the quarter above */
                 dense(qkv_gg, true, [&](int64_t r0, int64_t n) {   /* lever 1U-GQ: q_a + kv_g as one launch where the switch takes them */
-                    if (!tw_take(m, L.q_a) && gq_qkv_on(L, n))   /* tp8 loop P30t: a twin prompt segment: the twins */
+                    if (!tw_take(m, L.q_a) && gq_qkv_on_t(L, n))   /* tp8 loop P30t: a twin prompt segment: the twins */
                         gq_qkv_issue(x, m, L, n, R(m.xn, r0, n), R(m.qr, r0, n), R(m.kv, r0, n));
                     else if (qp)
                         lin_issue(x, m, L.q_a, n, R(m.xn, r0, n), L.wq_a, R(m.qr, r0, n));
                 });
                 dense(qkv_gg, true, [&](int64_t r0, int64_t n) {
-                    if (tw_take(m, L.q_a) || !gq_qkv_on(L, n)) lin_issue(x, m, L.kv_g, n, R(m.xn, r0, n), L.wkv, R(m.kv, r0, n));
+                    if (tw_take(m, L.q_a) || !gq_qkv_on_t(L, n)) lin_issue(x, m, L.kv_g, n, R(m.xn, r0, n), L.wkv, R(m.kv, r0, n));
                 });
                 }
                 if (L.i_score && qp && !p26w)   /* tp8 loop P26c: issued over the quarter above */
@@ -13345,7 +13366,7 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                 if (cheap) break;
                 const int64_t r0 = s.r0, n = s.n;
                 const TwinScope tws(!s.dec, n);   /* tp8 loop P30t */
-                if (!tw_take(m, L.q_a) && gq_qkv_on(L, n)) {   /* lever 1U-GQ */
+                if (!tw_take(m, L.q_a) && gq_qkv_on_t(L, n)) {   /* lever 1U-GQ */
                     gq_qkv_issue(x, m, L, n, R(m.xn, r0, n), R(m.qr, r0, n), R(m.kv, r0, n));
                 } else {
                     if (!kvo) lin_issue(x, m, L.q_a, n, R(m.xn, r0, n), L.wq_a, R(m.qr, r0, n));   /* tp8 loop D39c: kv only */
@@ -13664,7 +13685,7 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                                   R(m.oa_g[(size_t)j], r0, n));
                     return;
                 }
-                if (gq_oa_on(L, n)) {   /* lever 1U-GQ: the two groups as one launch */
+                if (gq_oa_on_t(L, n)) {   /* lever 1U-GQ: the two groups as one launch */
                     gq_oa_issue(x, m, L, n, C(m.o, 0, gd, r0, n), C(m.o, gd, gd, r0, n), C(m.oa, 0, c.o_rank, r0, n),
                                 C(m.oa, c.o_rank, c.o_rank, r0, n));
                     return;
