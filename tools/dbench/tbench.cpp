@@ -81,6 +81,7 @@ __global__ void tb_flush_read(const uint4* __restrict__ p, size_t n, uint4* __re
 }
 int main(int argc, char** argv) {
     int S = 16, bpr = 3, ctx = 8192, ratio = 4, topk = 512, iters = 200, coldmb = 0, pieces = 1, K = 10, decpins = 0, timing = 1, fast = 0, coldr = 0;
+    int band = 0;   /* round 205: the ops' int "band" (D25 step 3 = RADIANCE_DS41_DKV_GPIECE=2 declares 64); 0 = not declared (kWmRows) */
     for (int i = 1; i < argc; ++i) {
         std::string k = argv[i];
         auto nx = [&]() { return i + 1 < argc ? argv[++i] : (char*)"0"; };
@@ -93,6 +94,7 @@ int main(int argc, char** argv) {
         else if (k == "--cold") coldmb = std::atoi(nx());
         else if (k == "--coldr") { coldmb = std::atoi(nx()); coldr = 1; }   /* round 38: the flush READS coldmb MiB instead of a memset */
         else if (k == "--pieces") pieces = std::atoi(nx());
+        else if (k == "--band") band = std::atoi(nx());
         else if (k == "--k") K = std::atoi(nx());
         else if (k == "--no-timing") timing = 0;
         else if (k == "--decpins") decpins = 1;
@@ -108,8 +110,8 @@ int main(int argc, char** argv) {
     /* round 38: a context with fewer compressed entries than topk (the mb load's ~1.1-1.6k tokens): every row selects all of its reachable
      * entries in position order, -1 after (index_topk's output when reach <= K) */
     const bool allsel = ncomp < topk;
-    std::printf("tbench: rows %d (%d sequences x %d), heads %d x %d, window %d, ratio %d, topk %d, ctx %d (%d compressed entries a sequence), iters %d, cold %d MiB, pieces %d\n",
-                M, S, bpr, H, D, win, ratio, topk, ctx, ncomp, iters, coldmb, pieces);
+    std::printf("tbench: rows %d (%d sequences x %d), heads %d x %d, window %d, ratio %d, topk %d, ctx %d (%d compressed entries a sequence), iters %d, cold %d MiB, pieces %d, band %d\n",
+                M, S, bpr, H, D, win, ratio, topk, ctx, ncomp, iters, coldmb, pieces, band);
     std::vector<uint16_t> hq((size_t)M * HD), hc((size_t)nblk * bs * D);
     for (auto& v : hq) v = h_to_bf16(frand());
     for (auto& v : hc) v = h_to_bf16(frand());
@@ -195,8 +197,10 @@ int main(int argc, char** argv) {
         void* d; CK(hipMalloc(&d, c.size() * 4)); CK(hipMemcpy(d, c.data(), c.size() * 4, hipMemcpyHostToDevice)); pcu.push_back(d); return d;
     };
     auto ap = [&](int m) {
-        return std::vector<RadParam>{ PI("M", m), PI("heads", H), PI("dim", D), PI("window", win), PI("ratio", ratio), PI("topk", topk),
-                                      PF("scale", 1.0 / std::sqrt((double)D)), PS("dtype", "bf16"), PS("latent_format", "nvfp4") };
+        std::vector<RadParam> p{ PI("M", m), PI("heads", H), PI("dim", D), PI("window", win), PI("ratio", ratio), PI("topk", topk),
+                                 PF("scale", 1.0 / std::sqrt((double)D)), PS("dtype", "bf16"), PS("latent_format", "nvfp4") };
+        if (band > 0) p.push_back(PI("band", band));
+        return p;
     };
     auto ortp = [&](std::vector<RadParam> p) {
         for (auto q : { PI("rot", ROT), PI("off", OFF), PI("inverse", 1), PI("block", 32) }) p.push_back(q);
