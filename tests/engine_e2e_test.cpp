@@ -2812,6 +2812,41 @@ TEST(the_confidence_gate_cuts_a_block_heads_chain_and_keeps_the_plain_text) {
         (void)post(s.port, "/admin/fn4", json{ { "dspark_conf", bad } }, &st);
         CHECK_EQ(st, 400);
     }
+    /* lever VLR (DRAFTER round 217): the two-tier value + 2 x 10^9 -- the same budgets ranked by each sequence's running
+     * calibration ratio x P_j: four in flight keep the plain text, the VLR cycles are counted (jreq.cycles), and the
+     * instrument counted every confidence cycle's verifies (jreq.c) */
+    (void)post(s.port, "/admin/fn4", json{ { "dspark_conf", 2000000000 + 83002320 } }, &st);
+    CHECK_EQ(st, 200);
+    same("dspark_conf 2083002320 (VLR on two tiers), one sequence");
+    CHECK_EQ(fn4get()["switches"].value("dspark_conf", -9), 2000000000 + 83002320);   /* moved at the step release */
+    const json q1 = stats()["draft_conf"]["conf"]["jreq"];
+    {
+        Call calls[4];
+        for (int i = 0; i < 4; ++i)
+            REQUIRE(calls[i].send(s.port, "POST", "/completion", completion(prompts[(size_t)i], 40).dump()));
+        for (int i = 0; i < 4; ++i) {
+            std::string body;
+            CHECK_EQ(calls[i].read(&body), 200);
+            const std::vector<int32_t> t = tokens_of(json::parse(body, nullptr, false));
+            if (t != plain[(size_t)i])
+                fprintf(stderr, "    VLR 2083002320, four in flight, prompt %d\n    plain %s\n    vlr   %s\n", i,
+                        show(plain[(size_t)i]).c_str(), show(t).c_str());
+            CHECK(t == plain[(size_t)i]);
+        }
+    }
+    const json q2 = stats()["draft_conf"]["conf"]["jreq"];
+    int64_t rv = 0;
+    for (const auto& cl : q2["c"])
+        for (const auto& cell : cl) rv += cell[0].get<int64_t>();
+    fprintf(stderr, "    VLR: cycles %lld -> %lld, drafts moved %lld -> %lld, instrument verified positions %lld\n",
+            (long long)q1.value("cycles", (int64_t)0), (long long)q2.value("cycles", (int64_t)0),
+            (long long)q1.value("moved", (int64_t)0), (long long)q2.value("moved", (int64_t)0), (long long)rv);
+    CHECK(q2.value("cycles", (int64_t)0) > q1.value("cycles", (int64_t)0));
+    CHECK(rv > 0);
+    for (const int bad : { 2000000000 + 1, 2000000000 + 2, 2000000000 + 150, 2000000000 + 400 }) {
+        (void)post(s.port, "/admin/fn4", json{ { "dspark_conf", bad } }, &st);
+        CHECK_EQ(st, 400);
+    }
     (void)post(s.port, "/admin/fn4", json{ { "dspark_conf_rows", 65 } }, &st);
     CHECK_EQ(st, 400);
     (void)post(s.port, "/admin/fn4", json{ { "dspark_conf", 0 }, { "dspark_conf_rows", 0 } }, &st);
