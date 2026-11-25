@@ -16365,6 +16365,15 @@ TEST(d111_lso_without_the_load_rule_segments_pieces_beside_busy_decode_lanes_and
                         "E %zu; LBG pieces %lld; leader: %lld BG steps in %lld segments, %lld whole by the decode load rule, %lld by the guard; "
                         "LSO: %lld piece steps in segments (%lld heads), %lld flushes (%lld segments), %lld tail starts held; NBT line %d\n",
                 a.name, a.form, a.cut, differ, ref.size(), checks, kdiff, elines, pieces, steps, parts, load, guard, n, nh, fl, fsegs, tw, (int)nbt);
+        /* DECODE round 108 (print only): with RAD_E2E_ENGINE_ENV="RADIANCE_PP_MERGE=64 RADIANCE_PP_LBP=1 RADIANCE_PP_LBP_TEST_HOLD_MS=60" this
+         * bed is LSO + tails first + the build lane's LBP (the stack's next start); the LBP run line's pulls say LBP took part */
+        if (const size_t at = llog.rfind("lever LBP (fn4 pp_lbp "); at != std::string::npos) {
+            long long lp = -1, lpc = -1, lr = -1;
+            if (const size_t c = llog.find("tp8 build lane)", at); c != std::string::npos)
+                if (const size_t d = llog.find(": ", c); d != std::string::npos)
+                    (void)std::sscanf(llog.c_str() + d, ": %lld pulls lent %lld pieces (%lld rows)", &lp, &lpc, &lr);
+            fprintf(stderr, "    D111 %-4s LBP line: %lld pulls lent %lld pieces (%lld rows)\n", a.name, lp, lpc, lr);
+        }
         if (differ || kdiff || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
         CHECK_EQ(differ, 0);
         CHECK(checks > 0);
