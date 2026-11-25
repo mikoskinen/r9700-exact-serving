@@ -541,6 +541,18 @@ int TierExec::copy_state() {
     return q > 0 ? 1 : q;
 }
 
+bool TierExec::copy_in_flight() {
+    if (!copy_out_ || !ev_copy_) return false;
+    (void)rad_dev_set(device_);
+    return rad_event_query(ev_copy_) == 0;
+}
+
+void TierExec::copy_sync() {
+    if (!copy_out_ || !ev_copy_) return;
+    (void)rad_dev_set(device_);
+    (void)rad_event_sync(ev_copy_);
+}
+
 int TierExec::wait_copy() {
     if (!copy_out_) return 1;
     (void)rad_dev_set(device_);

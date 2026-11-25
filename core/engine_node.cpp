@@ -1663,6 +1663,16 @@ void Engine::pp_tier_fence_line() {
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
     RAD_INFO("follower: host KV tier (lever HKT, tp8 loop P85): write-back copies timed %lld, %.1f ms summed on the slowest rank (max %.2f "
              "ms a copy) = the bound of this node's compute wait at the copies' fence", (long long)n, sum, mx);
+    /* tp8 loop P97 round 93: H (pp_tier_apply) */
+    const bool rep = ranks_.size() > 1 && ranks_[0]->tierx.rep_bytes() > 0;
+    RAD_INFO("follower: host KV tier (tp8 loop P97 round 93, RADIANCE_PP_TIER_REP_WAIT=%d): %lld of %lld restored entries read a slot "
+             "whose rank-0 write-back gather had not landed (H; %lld restore frame(s)), %lld wait(s) for it, %.1f ms waited -- %s",
+             pp_tier_rep_wait_ < 0 ? 0 : pp_tier_rep_wait_, (long long)pp_tier_hz_jobs_, (long long)pp_tier_rep_jobs_,
+             (long long)pp_tier_hz_frames_, (long long)pp_tier_hz_waits_, pp_tier_hz_ms_,
+             rep ? fmt("the slot's replicated window (%lld B, written by rank 0, read back by all %zu ranks)",
+                       (long long)ranks_[0]->tierx.rep_bytes(), ranks_.size()).c_str()
+                 : pp_tier_rep_wait_ == 2 ? "the host control (one rank or no replicated window here)"
+                                          : "no replicated window read by another rank here: nothing to count");
 }
 
 /* The follower, at the frame's receipt (in the leader's issue order, before every later frame's pass): the copy on each
@@ -1708,6 +1718,45 @@ int Engine::pp_tier_apply(const std::vector<uint8_t>& body, uint64_t seq) {
         j.blocks.assign(q, q + ng);
         q += ng;
     }
+    /* tp8 loop P97 round 93 (lever HKT beside lever KVR): every rank's restore reads the slot's replicated window, which rank 0's
+     * write-back alone writes; a rank orders its restore only behind its own copies. H = restore jobs of a slot whose rank-0 gather
+     * (the last write-back frame) has not landed; RADIANCE_PP_TIER_REP_WAIT=1 waits for it first, =2 is the host control. */
+    if (pp_tier_rep_wait_ < 0) {
+        pp_tier_rep_wait_ = 0;
+        if (const char* v = std::getenv("RADIANCE_PP_TIER_REP_WAIT"); v && *v && std::strcmp(v, "0") != 0) {
+            if (!std::strcmp(v, "1") || !std::strcmp(v, "2")) {
+                pp_tier_rep_wait_ = v[0] - '0';
+                RAD_INFO("follower: RADIANCE_PP_TIER_REP_WAIT=%d (tp8 loop P97 round 93): %s", pp_tier_rep_wait_,
+                         pp_tier_rep_wait_ == 1 ? "a restore frame naming a slot whose rank-0 write-back gather has not landed waits for "
+                                                  "it first (every rank reads the slot's replicated window back)"
+                                                : "THE HOST CONTROL: every restore of a slot of the last write-back frame counts, landed "
+                                                  "or not (no wait)");
+            } else {
+                RAD_WARN("follower: RADIANCE_PP_TIER_REP_WAIT=%s: only 1, or 2 (the host control) -- off (tp8 loop P97)", v);
+            }
+        }
+    }
+    const bool rep_hz = (ranks_.size() > 1 && ranks_[0]->tierx.rep_bytes() > 0) || pp_tier_rep_wait_ == 2;
+    if (restore && rep_hz) {
+        pp_tier_rep_jobs_ += (int64_t)jobs.size();
+        if (!pp_tier_wb_last_.empty()) {
+            const bool out = ranks_[0]->tierx.copy_in_flight();   /* sets rank 0's device */
+            int64_t n = 0;
+            if (out || pp_tier_rep_wait_ == 2)
+                for (const TierJob& j : jobs) n += pp_tier_wb_last_.count(j.host_slot) ? 1 : 0;
+            if (n > 0) {
+                pp_tier_hz_jobs_ += n;
+                ++pp_tier_hz_frames_;
+                if (out && pp_tier_rep_wait_ == 1) {
+                    const uint64_t t0 = rad_mono_ns();
+                    ranks_[0]->tierx.copy_sync();   /* its answer (and any error) stays for the next write-back's copy_state */
+                    pp_tier_hz_ms_ += (double)(rad_mono_ns() - t0) / 1e6;
+                    ++pp_tier_hz_waits_;
+                }
+            }
+            if (!out && pp_tier_rep_wait_ != 2) pp_tier_wb_last_.clear();
+        }
+    }
     int st = RAD_OK;
     for (auto& rk : ranks_) {
         if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
@@ -1736,6 +1785,10 @@ int Engine::pp_tier_apply(const std::vector<uint8_t>& body, uint64_t seq) {
     }
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
     if (st < 0) return st;
+    if (!restore && rep_hz) {   /* tp8 loop P97 round 93: the slots rank 0's gather now writes (one batch out a rank) */
+        if (pp_tier_rep_wait_ != 2) pp_tier_wb_last_.clear();   /* the control keeps every slot ever written back */
+        for (const TierJob& j : jobs) pp_tier_wb_last_.insert(j.host_slot);
+    }
     ++pp_tier_frames_[restore ? 1 : 0];
     pp_tier_jobs_[restore ? 1 : 0] += (int64_t)jobs.size();
     return RAD_OK;

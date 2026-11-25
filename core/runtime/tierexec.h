@@ -108,6 +108,14 @@ public:
     /* 1 when nothing is out or the last batch has landed, 0 while it is in flight, negative when
      * the transfer stream reported an error. Taking the answer clears it. */
     int  copy_state();
+    /* tp8 loop P97 round 93: whether the last copy out is still in flight, without taking the answer (copy_state's report and
+     * error stay for its next call); false when nothing is out, landed, or the query failed. */
+    bool copy_in_flight();
+    /* ... and a host wait for it to land, the answer again left for copy_state */
+    void copy_sync();
+    /* tp8 loop P97 round 93: the slot's replicated window (rad_kv_group_replicated groups), written by the leader rank alone
+     * and read back by every rank's restore; 0 when there is none */
+    int64_t rep_bytes() const { return rep_bytes_; }
     /* copy_state after waiting for the batch to land, for a caller that needs the host copy
      * first (an eviction that would otherwise lose the entry). */
     int  wait_copy();
