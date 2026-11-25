@@ -1355,8 +1355,8 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     /* Qwen build lane, lever KVSC (kvstream/slotc.h): every build tells the slot cache what its pass may write; a staged
      * build it takes on the slot view gets its block table in slots (each rank's own copy, uploaded behind the slab on the
      * rank's stream, with the step's promotion copies), the slab's real table left for the advance kernels. */
-    if (KVSlotCache* sc = kvslot(); sc && sc->on() && sc->group() >= 0 && (size_t)sc->group() < s.groups.size()) {
-        const size_t gi = (size_t)sc->group();
+    if (const KVSlotHooks& sc = kvslot_hooks(); sc.on_build && sc.group >= 0 && (size_t)sc.group < s.groups.size()) {
+        const size_t gi = (size_t)sc.group;
         KVSlotBuild sb;
         sb.step = step;
         sb.phase = plan.phase;
@@ -1378,13 +1378,13 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
             q.table = &kv.block_table(e.seq, (int32_t)gi);
             sb.seqs.push_back(q);
         }
-        const int sv = sc->on_build(sb);
+        const int sv = sc.on_build(sc.self, sb);
         if (sv < 0) {
             RAD_ERR("step batch: the KV slot cache (lever KVSC) could not take step %d's build: %s", step, rad_strerror(sv));
             return nullptr;
         }
         if (sv == 1)
-            for (size_t r = 0; r < ranks_.size(); ++r) o.kv[r][gi].block_table = sc->table_dev((int)r);
+            for (size_t r = 0; r < ranks_.size(); ++r) o.kv[r][gi].block_table = sc.table_dev(sc.self, (int)r);
     }
 
     /* Record the flight behind everything reading this span: the upload and the derivation

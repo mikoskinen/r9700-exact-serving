@@ -167,8 +167,23 @@ private:
     int32_t lo_of(uint64_t seq, int32_t ctx, bool dev, int step);
 };
 
-/* The engine's one instance (null when the lever is off); the KV manager's free hook and the batch builder reach it here. */
+/* The engine's one instance (null when the lever is off). */
 KVSlotCache* kvslot();
 void         kvslot_set(KVSlotCache* c);
+
+/* What the batch builder and the KV manager call, as plain function pointers set by kvslot_set: they reach the cache without
+ * linking it (a test binary linking the scheduler but not the cache keeps its weak device fakes: tests/CMakeLists.txt,
+ * RAD_TEST_CORE). All null while the lever is off. */
+struct KVSlotHooks {
+    void*    self = nullptr;
+    int      group = -1;
+    int      (*on_build)(void* self, const KVSlotBuild& b) = nullptr;
+    void     (*freed)(void* self, int32_t group, int32_t block) = nullptr;
+    int32_t* (*table_dev)(void* self, int rank) = nullptr;
+};
+inline KVSlotHooks& kvslot_hooks() {
+    static KVSlotHooks h;
+    return h;
+}
 
 }  /* namespace rad */

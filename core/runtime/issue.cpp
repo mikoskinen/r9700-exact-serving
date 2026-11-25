@@ -922,7 +922,8 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
             /* fn4 kvs_apart: `cols` -1 names the RING view of a streamed group whatever view the pass is on (a staged
              * pass's streamed store keeps the ring current while the stage, funded beside it, takes the pass's reads).
              * Only a stage funded apart has a ring to name during a staged pass; otherwise the active view as always. */
-            const bool ring_view = o.cols == -1 && b.has_stage && b.stage_apart && b.pool_base && b.depth == 1;
+            /* Qwen build lane, lever KVSC: on the slot view (the stage's allocation as a slot cache, depth 0) as on the stage */
+            const bool ring_view = o.cols == -1 && b.has_stage && b.stage_apart && b.pool_base && (b.depth == 1 || b.slot_on);
             void* const   vbase   = ring_view ? static_cast<char*>(b.pool_base) + b.ring.base_off : b.base;
             const int64_t vstride = ring_view ? b.ring.layer_stride : b.layer_stride;
             const int64_t vbytes  = ring_view ? b.ring.bytes : b.bytes;

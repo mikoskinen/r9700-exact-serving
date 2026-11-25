@@ -29,7 +29,17 @@ std::vector<StageBuf> g_stage;
 }  /* namespace */
 
 KVSlotCache* kvslot() { return g_cache; }
-void kvslot_set(KVSlotCache* c) { g_cache = c; }
+void kvslot_set(KVSlotCache* c) {
+    g_cache = c;
+    KVSlotHooks& h = kvslot_hooks();
+    h = KVSlotHooks{};
+    if (!c) return;
+    h.self = c;
+    h.group = c->group();
+    h.on_build  = [](void* s, const KVSlotBuild& b) { return static_cast<KVSlotCache*>(s)->on_build(b); };
+    h.freed     = [](void* s, int32_t g, int32_t blk) { static_cast<KVSlotCache*>(s)->freed(g, blk); };
+    h.table_dev = [](void* s, int r) { return static_cast<KVSlotCache*>(s)->table_dev(r); };
+}
 
 std::atomic<int>& KVSlotCache::test_mutation() {
     static std::atomic<int> m{0};

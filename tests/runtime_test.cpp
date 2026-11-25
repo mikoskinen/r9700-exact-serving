@@ -2118,6 +2118,58 @@ TEST(ride_takes_only_a_trunk_mixed_step_with_one_streamed_group) {
     CHECK_EQ((int)all.size(), 3);
 }
 
+/* Qwen build lane, lever KVSC (core/kvstream/slotc.h): on the SLOT view a group's operand names layer l at the stage's base
+ * + l x S block-layers with S slots as its block extent, and a RING operand (`cols` -1, the streamed store's) still names the
+ * ring beside it -- the slot view is a staged pass's, so its store keeps the ring current. Without this the streamed store of a
+ * slot-view pass would write ring slots' bytes into the cache. Off the slot view the ring operand is the active view as before. */
+alignas(64) uint8_t g_slot_pool[2 * 8 * 128 + 16 * 128];
+TEST(a_slot_view_pass_names_the_slots_and_its_ring_operand_still_the_ring) {
+    const int64_t heads = 2, block = 4, hd = 4;
+    const int64_t lbpb = heads * block * 2 * hd;          /* 128 bytes: one block of one layer */
+    const int64_t ring_slots = 8, n_layers = 2, ctx_blocks = 16;
+    rad::KVPoolBinding b;
+    b.pool_base = g_slot_pool;
+    b.dtype = RAD_F8E4M3;
+    b.rank = 4;
+    b.shape[1] = heads; b.shape[2] = block; b.shape[3] = 2 * hd;
+    b.layer_slot = { 0, 1 };
+    b.ring.layer_stride = ring_slots * lbpb; b.ring.bytes = n_layers * ring_slots * lbpb; b.ring.shape0 = ring_slots;
+    b.has_stage = true; b.stage_apart = true;
+    b.stage.layer_stride = ctx_blocks * lbpb; b.stage.bytes = ctx_blocks * lbpb; b.stage.depth = 1; b.stage.shape0 = ctx_blocks;
+    b.stage.base_off = b.ring.bytes;
+    /* the slot view by hand (kv_bind_slots' layout without its arrays): 2 layers x 6 slots inside the stage's 16 blocks */
+    b.has_slots = true; b.slot_n = 6;
+    b.slots.layer_stride = 6 * lbpb; b.slots.bytes = n_layers * 6 * lbpb; b.slots.depth = 0; b.slots.shape0 = 6;
+    b.slots.base_off = b.stage.base_off;
+    rad::kv_binding_enter_slots(b);
+    b.slot_on = true;
+    Fixture f;
+    f.kv.assign(2, rad::KVPoolBinding{});
+    f.kv[1] = b;
+    rad_op op = loose_op(f, "attn_paged");
+    CHECK_OK(f.start());
+    RadOperand ring1 = RAD_KV(1, 1); ring1.cols = -1;
+    CHECK_OK(issue_once(f, 0, op, { RAD_KV(1, 0), RAD_KV(1, 1), ring1 }));
+    REQUIRE_EQ(g_rec.size(), (size_t)1);
+    REQUIRE_EQ(g_rec[0].n_t, 3);
+    CHECK(g_rec[0].t[0].data == (void*)(g_slot_pool + b.ring.bytes));
+    CHECK(g_rec[0].t[1].data == (void*)(g_slot_pool + b.ring.bytes + 6 * lbpb));
+    CHECK_EQ(g_rec[0].t[0].shape[0], 6);
+    CHECK(g_rec[0].t[2].data == (void*)(g_slot_pool + ring_slots * lbpb));   /* the ring's layer 1 */
+    CHECK_EQ(g_rec[0].t[2].shape[0], ring_slots);
+    /* the negative control: the same binding with slot_on false and the slot view's numbers active (a slot view the core
+     * forgot to flag) resolves the ring operand into the cache -- the defect this case pins */
+    Fixture g;
+    g.kv.assign(2, rad::KVPoolBinding{});
+    g.kv[1] = b;
+    g.kv[1].slot_on = false;
+    rad_op op_g = loose_op(g, "attn_paged");
+    CHECK_OK(g.start());
+    CHECK_OK(issue_once(g, 0, op_g, { ring1 }));
+    REQUIRE_EQ(g_rec.size(), (size_t)1);
+    CHECK(g_rec[0].t[0].data == (void*)(g_slot_pool + b.ring.bytes + 6 * lbpb));   /* not the ring */
+}
+
 TEST(a_streamed_groups_layers_may_all_alias_one_pool_slot) {
     const int64_t n_blocks = 8, heads = 2, block = 4, hd = 4;
     const int64_t lbpb = heads * block * 2 * hd;   /* one block of ONE layer */
