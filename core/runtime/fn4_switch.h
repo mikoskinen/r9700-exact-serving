@@ -936,6 +936,15 @@
  *                   chunk at home). Why (QUEUE P86, lq308-agx l2 leader log read-only): under BI a waiting prompt's head is refused for
  *                   the budget the running prompt's chunk took although LBG then lends or holds that chunk out of the step -- long
  *                   prompts waited 110.8 s mean at the scheduler with 37,675 of their plans 'behind a refused request'. Rule A.
+ *                   + 4096 (tp8 loop P107, HXP: a time hold's expiry stands for its plan) on any of them: under LBA, lane_long_bg runs
+ *                   twice a plan over a running prompt's chunk (the early walk, then lane_split_own's), and a time hold whose bound ran
+ *                   out in the first call (RADIANCE_PP_LONG_BG_HOLD_MS from its first hold: LBG's for a chunk with nothing in flight,
+ *                   lever RBH's for a held restore entry, fn4 pp_bg_restore 2) was opened again by the second -- a fresh window every
+ *                   plan, so neither hold ended while no BG lane was idle (FINDINGS F91 / PREFILL ANSWER 23:01 25.11.: lq337 rbh's
+ *                   request 1195 held 136.6 s against 5,000 ms, 18 expiries re-armed). With + 4096 the expiry stands for the rest
+ *                   of the plan it fell in: the chunk runs home in that plan (today's MIXED chunk), as one walk a plan does without
+ *                   LBA. Timing only (rule A: a held chunk is the same rows later). The run-end line 'tp8 loop P107' counts the hold
+ *                   episodes (first hold to lend / home), the longest, the re-armed and the stood expiries in either form.
  *   pp_cold_bg     scheduler, the two-node LEADER (tp8 loop P58, lever CDP; 118 here, after exl3_x6w): N = 1 .. 8 -- a LONE cold
  *                   prompt (its home lane plans a step of prompt rows only and no other lane runs a sequence of its own) lends its
  *                   chunks to the first N BG lanes too where one has an empty inbox, not only to the decode lanes: up to decode
@@ -1391,14 +1400,20 @@ int  sched_pub_inc();
 int  pp_long_bg();
 /* tp8 loop R79: pp_long_bg's value = N (1 .. 8 BG lanes) + 16 (LBT: through its lane's --prefill-interleave hold) + 32 (LBN: no time
  * hold) + 64 (tp8 loop P79b, LBW: span pieces on idle BG lanes) + 128 x k (tp8 loop P86, LBA: k = 1 .. 16, short whole rests of <= 256 x k
- * rows admitted past a head refused for budget on the rows LBG takes out of the plan), or 0. The lanes, LBT, LBN, LBW, LBA of a value. */
-inline bool pp_long_bg_ok(int v) { return v == 0 || ((v & 15) >= 1 && (v & 15) <= 8 && v >= 0 && (v >> 7) <= 16); }
+ * rows admitted past a head refused for budget on the rows LBG takes out of the plan) + 4096 (tp8 loop P107, HXP: a time hold's expiry
+ * stands for the rest of its plan), or 0. The lanes, LBT, LBN, LBW, LBA, HXP of a value. */
+inline bool pp_long_bg_ok(int v) {
+    const int u = v & ~4096;   /* tp8 loop P107: + 4096 (HXP) on any N */
+    return v == 0 || ((u & 15) >= 1 && (u & 15) <= 8 && v >= 0 && (u >> 7) <= 16);
+}
 inline int  long_bg_lanes(int v) { return pp_long_bg_ok(v) ? (v & 15) : 0; }
 inline bool long_bg_lbt(int v) { return long_bg_lanes(v) > 0 && (v & 16) != 0; }
 inline bool long_bg_lbn(int v) { return long_bg_lanes(v) > 0 && (v & 32) != 0; }
 inline bool long_bg_lbw(int v) { return long_bg_lanes(v) > 0 && (v & 64) != 0; }
 /* tp8 loop P86 (LBA): the longest whole rest the admission walk takes past a head refused for budget (256 x k rows; 0: off) */
-inline int  long_bg_lba_rows(int v) { return long_bg_lanes(v) > 0 ? 256 * (v >> 7) : 0; }
+inline int  long_bg_lba_rows(int v) { return long_bg_lanes(v) > 0 ? 256 * ((v & ~4096) >> 7) : 0; }
+/* tp8 loop P107 (HXP, + 4096): a time hold's expiry (LBG's RADIANCE_PP_LONG_BG_HOLD_MS, RBH's) stands for the rest of its plan */
+inline bool long_bg_hxp(int v) { return long_bg_lanes(v) > 0 && (v & 4096) != 0; }
 /* tp8 loop P65 (pp_wait_steal, lever WST): the switch once set, else RADIANCE_PP_WAIT_STEAL at start (0 = off, D = the lanes' live
  * count bound); read at every plan of a decode lane. */
 int  pp_wait_steal();

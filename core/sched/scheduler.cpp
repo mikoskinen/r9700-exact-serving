@@ -4343,6 +4343,7 @@ bool Scheduler::srb_seatable(const SchedReq& w) const {
 const RadBatch* Scheduler::step() {
     const uint64_t hn_t0 = hn_on_ ? hn_ns() : 0;   /* qfn-on-ds Q92: the step-host note (RADIANCE_LOG_STEP_HOST) */
     std::lock_guard<std::mutex> lk(mu_);
+    ++plan_tag_;   /* tp8 loop P107: this plan's tag (SchedReq::long_exp_tag) */
     if (hn_on_) {
         hn_ = HostNote{};
         hn_.lock_ms = (double)(hn_ns() - hn_t0) / 1e6;
@@ -5503,6 +5504,12 @@ const RadBatch* Scheduler::step() {
             p84_beh_.clear();
         }
     }
+    /* tp8 loop P107: a prompt whose time-hold episode is open and whose chunk runs home in this step -- the episode ends (home) */
+    if (lanes_)
+        for (const StepEntry& e : plan_.e)
+            if (e.home < 0 && e.is_prefill && e.slot >= 0 && (size_t)e.slot < reqs_.size() && reqs_[(size_t)e.slot] &&
+                reqs_[(size_t)e.slot]->long_ep_us > 0)
+                long_ep_end(*reqs_[(size_t)e.slot], /*lent=*/false);
     /* tp8 loop P77 (lever RBH): a held restore that runs home in this step (the hold's bound ran out, or no lending walk took it) restores
      * from its pinned slot here; the pin goes at this lane's next plan (lane_plan_begin: this step has committed by then) */
     if (lanes_)

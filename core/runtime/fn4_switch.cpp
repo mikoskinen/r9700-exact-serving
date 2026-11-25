@@ -479,7 +479,8 @@ int env_pp_long_bg() {
         if (end && !*end && pp_long_bg_ok((int)v)) return (int)v;
         std::fprintf(stderr, "radiance: RADIANCE_PP_LONG_BG=%s is not 0 .. 8 (the BG lanes a long prompt under load may use) or N + 16 / "
                              "+ 32 / + 48 with N 1 .. 8 (tp8 loop R79: through the hold / no time hold), + 64 on any (tp8 loop P79b: span "
-                             "pieces on idle BG lanes), + 128 x k with k 1 .. 16 on any (tp8 loop P86: LBA): 0 (tp8 loop P59b)\n", e);
+                             "pieces on idle BG lanes), + 128 x k with k 1 .. 16 on any (tp8 loop P86: LBA), + 4096 on any (tp8 loop P107: HXP): 0 "
+                             "(tp8 loop P59b)\n", e);
         return 0;
     }();
     return env;
@@ -2397,7 +2398,8 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                             "the idle BG lanes only) and / or + 32 (LBN: no time hold -- with no idle BG lane and nothing of it in flight "
                             "the chunk runs home at once; tp8 loop R79) and / or + 64 (LBW: an idle BG lane's piece is the span piece an "
                             "idle engine plans there; tp8 loop P79b) and / or + 128 x k, k = 1 .. 16 (LBA: a walk stopped at a head refused "
-                            "for budget goes on for fresh whole rests of <= 256 x k rows on the rows LBG takes out of the plan; tp8 loop P86)";
+                            "for budget goes on for fresh whole rests of <= 256 x k rows on the rows LBG takes out of the plan; tp8 loop P86) and / or "
+                            "+ 4096 (HXP: a time hold's expiry stands for the rest of its plan; tp8 loop P107)";
             return false;
         }
         return true;

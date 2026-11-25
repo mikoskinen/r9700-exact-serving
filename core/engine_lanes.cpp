@@ -1350,6 +1350,16 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
                      (long long)c.lbl[LaneSet::kLblLent], (long long)c.lbl[LaneSet::kLblTok], (long long)c.lbl[LaneSet::kLblHeld],
                      (long long)c.lbl[LaneSet::kLblHome], (long long)c.lbl[LaneSet::kLblM8], (long long)c.lbl[LaneSet::kLblIdleHome]);
     }
+    /* tp8 loop P107: LBG / RBH time-hold episodes (first hold to lend / home), the longest, those past twice the bound; holds re-armed
+     * in the plan their bound ran out in (lever LBA's second walk: today's form) and expiries that stood (HXP, pp_long_bg + 4096) */
+    if (fn4::long_bg_hxp(fn4::pp_long_bg()) || c.hold_ep_lent || c.hold_ep_home || c.hxp_rearm || c.hxp_stood)
+        RAD_INFO("two-node pipeline: tp8 loop P107 (fn4 pp_long_bg %d now, HXP %s; bound %lld ms): %lld time-hold episodes (LBG / RBH, "
+                 "first hold to lend / home) ended lent %lld / home %lld, mean %.1f ms, the longest %.1f ms, %lld longer than twice the "
+                 "bound; %lld holds re-armed in the plan their bound ran out in, %lld expiries stood for their plan",
+                 fn4::pp_long_bg(), fn4::long_bg_hxp(fn4::pp_long_bg()) ? "on" : "off", (long long)lanes_.long_hold_ms(),
+                 (long long)(c.hold_ep_lent + c.hold_ep_home), (long long)c.hold_ep_lent, (long long)c.hold_ep_home,
+                 c.hold_ep_lent + c.hold_ep_home > 0 ? (double)c.hold_ep_us / 1000.0 / (double)(c.hold_ep_lent + c.hold_ep_home) : 0.0,
+                 (double)c.hold_ep_max_us / 1000.0, (long long)c.hold_ep_past, (long long)c.hxp_rearm, (long long)c.hxp_stood);
     if (fn4::pp_snap_head() > 0 || snap_head_saves_ > 0)   /* tp8 loop P70 */
         RAD_INFO("two-node pipeline: lever SNH (fn4 pp_snap_head %d now, tp8 loop P70): %lld follow-up turns' snapshots saved by node "
                  "part -- head-layer rows [0, %d) behind the head, the rest behind the tail -- so the chunk after each was lent before the "

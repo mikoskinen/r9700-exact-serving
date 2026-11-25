@@ -258,6 +258,11 @@ struct SchedReq {
         bool    adm_asked = false;
         /* tp8 loop P77 (lever RBH, fn4 pp_bg_restore 2): the plans its restore entry was held out of for a BG lane */
         int16_t rbh_held = 0;
+        /* tp8 loop P107: its time-hold episodes (LBG / RBH, first hold to lend / home) ended lent / home and the longest (us); the
+         * holds re-armed in the plan their bound ran out in (lever LBA's second walk: today's form) and the expiries that stood for
+         * their plan (HXP, pp_long_bg + 4096) */
+        int16_t hold_ep_lent = 0, hold_ep_home = 0, hxp_rearm = 0, hxp_stood = 0;
+        int64_t hold_ep_max_us = 0;
         /* tp8 loop P67: its chunks beside decode rows kept home (never lent to a BG lane) for a snapshot restore / a cone replay */
         int16_t kept_restore = 0, kept_cr = 0;
         /* tp8 loop P67 (lever RBG, fn4 pp_bg_restore 1): its chunks lent to a BG lane WITH the snapshot restore (M8 whole / LBG first piece) */
@@ -289,6 +294,11 @@ struct SchedReq {
     /* tp8 loop P59b (lever LBG, RADIANCE_PP_LONG_BG_HOLD_MS): when this prompt's chunk was first held out of its home's MIXED step for
      * an idle BG lane with nothing of it in flight (mono us; 0: not held). Cleared when a piece of it is lent or the chunk runs at home. */
     int64_t  long_hold_us = 0;
+    /* tp8 loop P107: the plan (Scheduler::plan_tag_ of its lane) in which its time hold's bound last ran out (0: never) -- with
+     * pp_long_bg + 4096 (HXP) the expiry stands for that plan's later LBG walk; and when its open time-hold episode began (mono us;
+     * 0: none) -- the first hold, NOT restarted by a re-armed window, ended by a lend or by its chunk running home (long_ep_end) */
+    uint64_t long_exp_tag = 0;
+    int64_t  long_ep_us = 0;
     /* tp8 loop P77 (lever RBH, fn4 pp_bg_restore 2): the snapshot slot its HELD restore entry pinned (-1: none) -- taken once at its first
      * hold, released when the re-planned entry is lent (the lend pins its own), runs home (rbh_unpin_: at this lane's next plan) or the
      * request leaves (Scheduler::rbh_release) */
@@ -1606,6 +1616,12 @@ private:
     /* tp8 loop P77: an entry restoring from slot `rst` was lent (its piece pinned the slot itself): the hold's pin, if this request held
      * one, is released and counted lent */
     void    rbh_lent(SchedReq& s, int32_t rst);
+    /* tp8 loop P107: a time-hold episode of `s` (LBG's time hold or RBH's, from its first hold, not restarted by a re-arm) ended now --
+     * its chunk lent (true) or run home in this plan (false); counted on its lanes line and LaneSet's P107 counts. Nothing open: nothing. */
+    void    long_ep_end(SchedReq& s, bool lent);
+    /* tp8 loop P107: this lane's plans (Scheduler::step bumps it first), the tag a time hold's expiry leaves on its request
+     * (SchedReq::long_exp_tag) so a second LBG walk of the same plan (lever LBA's early walk, then lane_split_own's) sees it */
+    uint64_t plan_tag_ = 0;
     void    lane_bg_drop(const std::vector<size_t>& at);
     /* The chunk an idle engine (one process, this prompt alone) plans from position `n` of `r`, and the snapshot its
      * end takes (as bi_chunk_plan's alone piece; lever PSK design 2's targets applied): the one-process grid */
