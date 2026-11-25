@@ -17811,7 +17811,7 @@ static void p97e_bed(int variant) {
         tok.push_back(complete(port, h, 10));
         return tok;
     };
-    struct Arm { const char* name; int lanes; bool best, skip; int inflight = 0, fence = 0, defer = 0, wbfence = 0; };
+    struct Arm { const char* name; int lanes; bool best, skip; int inflight = 0, fence = 0, defer = 0, wbfence = 0, repwait = 0; };
     const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0",
                                              "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
     std::vector<std::vector<int32_t>> ref;
@@ -17822,6 +17822,13 @@ static void p97e_bed(int variant) {
         ? std::vector<Arm>{ Arm{ "3 lanes W(1,3), both copies, D55b publish, PRD", 3, false, false },
                             Arm{ "4 lanes BG 2 W(1,3), both copies, best set, D55b publish, PRD", 4, true, false },
                             Arm{ "3 lanes W(1,3), the leader's inbound store left out (ctl)", 3, false, true } }
+        /* tp8 loop P97 round 93 (p97h): the follower's count of restores reading a slot whose rank-0 write-back gather has not landed
+         * (H) -- =2 its host control (every restore of a slot once written back counts: H = the restored entries), =1 the wait form
+         * (one rank a node here: nothing to count, the tokens stay one process's) */
+        : variant == 3
+        ? std::vector<Arm>{ Arm{ "3 lanes W(1,3), PRD + D55b, the follower's REP_WAIT host control (=2)", 3, false, false, 0, 0, 0, 0, 2 },
+                            Arm{ "4 lanes BG 2 W(1,3), best set, PRD + D55b, the follower's REP_WAIT=1 + the leader's write-back fence", 4,
+                                 true, false, 0, 0, 0, 1, 1 } }
         : variant == 1
         ? std::vector<Arm>{ Arm{ "3 lanes W(1,3), PRD + D55b, in-flight check, restore fence 2", 3, false, false, 1, 2 },
                             Arm{ "4 lanes BG 2 W(1,3), best set, PRD + D55b, in-flight check", 4, true, false, 1, 0 },
@@ -17833,7 +17840,7 @@ static void p97e_bed(int variant) {
                             Arm{ "3 lanes W(1,3), PRD + D55b, in-flight check + deferral =2 + restore fence 2 + write-back fence", 3, false, false,
                                  1, 2, 2, 1 },
                             Arm{ "4 lanes BG 2 W(1,3), best set, PRD + D55b, in-flight check + write-back fence", 4, true, false, 1, 0, 0, 1 } };
-    long long defer_ctl = -1;
+    long long defer_ctl = -1, rep_ctl = -1;
     long long inf_ctl_freed = -1, inf_ctl_restored = -1, inf_ctl_wb2 = -1;
     for (const Arm& a : arms) {
         std::vector<std::string> env = cat(cat(base, tcopy), { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) });
@@ -17845,6 +17852,7 @@ static void p97e_bed(int variant) {
         if (a.inflight) pp.lenv_more = { "RADIANCE_DEBUG_PP_INFLIGHT=" + std::to_string(a.inflight) };
         if (a.defer) pp.lenv_more.push_back("RADIANCE_KV_TIER_WB_DEFER=" + std::to_string(a.defer));   /* tp8 loop P97 round 92 */
         if (a.wbfence) pp.lenv_more.push_back("RADIANCE_KV_TIER_WB_FENCE=1");                         /* tp8 loop P97 round 92 */
+        if (a.repwait) pp.fenv_more.push_back("RADIANCE_PP_TIER_REP_WAIT=" + std::to_string(a.repwait));   /* tp8 loop P97 round 93 */
         REQUIRE(pp.start("1,3", ex, env));
         const long long n = pool_in(pp.lead.output());
         REQUIRE(n > 0);
@@ -17989,6 +17997,26 @@ static void p97e_bed(int variant) {
             CHECK(nf > 0);
             CHECK(nf <= ls[0]);
         }
+        {   /* tp8 loop P97 round 93: the follower's H line (printed by every HKT follower at its stop) */
+            long long hm = -1, hj = -1, hr = -1, hf = -1, hw = -1;
+            const char* hh = "host KV tier (tp8 loop P97 round 93, RADIANCE_PP_TIER_REP_WAIT=";
+            if (const size_t q = flog.rfind(hh); q != std::string::npos)
+                (void)std::sscanf(flog.c_str() + q + std::strlen(hh), "%lld): %lld of %lld restored entries read a slot whose rank-0 "
+                                  "write-back gather had not landed (H; %lld restore frame(s)), %lld wait", &hm, &hj, &hr, &hf, &hw);
+            if (variant == 3)
+                fprintf(stderr, "      follower H line: REP_WAIT=%lld, H %lld of %lld restored entries in %lld frame(s), %lld wait(s); restore "
+                                "entries run %lld\n", hm, hj, hr, hf, hw, fs[3]);
+            CHECK_EQ(hm, (long long)a.repwait);   /* the line is there at every HKT follower's stop */
+            if (a.repwait == 2) {                 /* the control: every restored slot was once written back */
+                CHECK(hj > 0);
+                CHECK_EQ(hj, fs[3]);
+                CHECK_EQ(hr, fs[3]);
+                rep_ctl = hj;
+            } else {
+                CHECK_EQ(hj, 0LL);                /* one rank a node: no replicated window another rank reads */
+                CHECK_EQ(hw, 0LL);
+            }
+        }
         if (differ || lrc || frc || elines || kdiff)
             fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
         pre_all += (long long)pre;
@@ -18008,6 +18036,10 @@ static void p97e_bed(int variant) {
         fprintf(stderr, "    P97e: %lld preemption(s) and %lld restore chain(s) over the arms; the control (no inbound store) %s\n", pre_all,
                 restores_all, ctl_named > 0 ? "is caught" : "is NOT caught (a weak bed)");
         CHECK_EQ(ctl_named, 1);
+    } else if (variant == 3) {
+        fprintf(stderr, "    P97h: %lld preemption(s) and %lld restore chain(s) over the arms; the follower's REP_WAIT control counted %lld restored "
+                        "entries\n", pre_all, restores_all, rep_ctl);
+        CHECK(rep_ctl > 0);
     } else if (variant == 2) {
         fprintf(stderr, "    P97g: %lld preemption(s) and %lld restore chain(s) over the arms; the deferral's host control deferred %lld entries\n",
                 pre_all, restores_all, defer_ctl);
@@ -18032,6 +18064,12 @@ TEST(p97f_hkt_in_flight_check_and_the_narrow_restore_fence_under_preemption) { p
  * writes waits for a later tick; =2 the host control: every entry's first write-back is deferred once, so the re-queue runs on all of
  * them) -- the tokens = one process's, the KV copies 0 differ, both exit 0, no E line, the entries still reach the host tier. */
 TEST(p97g_hkt_write_back_deferral_keeps_the_copies_and_one_process_tokens) { p97e_bed(2); }
+/* tp8 loop P97 round 93: P97e's bed with the follower's RADIANCE_PP_TIER_REP_WAIT (under lever KVR every rank restores a slot's
+ * replicated window, which only rank 0's write-back writes, and a rank orders its restore behind its own copies only: H counts a
+ * restore of a slot whose rank-0 gather has not landed, =1 waits for it). =2, the host control, counts every restore of a slot once
+ * written back (H = the restored entries > 0); =1 at 4 lanes BG 2 with the leader's write-back fence: H = 0 (one rank a node), the
+ * tokens = one process's, the KV copies 0 differ, both exit 0, no E line. The card's TP4 follower is where H can be > 0. */
+TEST(p97h_hkt_follower_rep_window_count_and_wait_keep_one_process_tokens) { p97e_bed(3); }
 
 /* tp8 loop P98 (lever PHL, fn4 sched_pub_inc + 4): D55b's siblings at the same moment (four prompts over one 500-byte head) with the
  * hold's bound at 1 ms -- past it a held prompt computes the head itself (lq321b: two copies of a 645k prompt computed at once, three

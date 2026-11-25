@@ -33,6 +33,7 @@
     "ds41_index_score_kept_kernel",
     "ds41_index_score_kernel",
     "ds41_index_score_lds_kernel",
+    "ds41_index_score_ldsm_kernel",
     "ds41_index_score_wm_kernel",
     "ds41_index_topk_kernel",
     "ds41_index_topk_split1_kernel",

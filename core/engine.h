@@ -598,6 +598,17 @@ private:
     int  pp_tier_send(bool restore, const std::vector<TierJob>& jobs, const std::vector<char>* ok);
     int  pp_tier_apply(const std::vector<uint8_t>& body, uint64_t seq);
     void pp_tier_fence_line();
+    /* tp8 loop P97 round 93 (the follower; lever HKT beside lever KVR): a slot's replicated window is written by rank 0's write-back
+     * alone and read back by EVERY rank's restore, while each rank orders a restore only behind its own copies -- so ranks 1.. may
+     * read a slot whose rank-0 gather has not landed (the leader reports a batch once its own ranks landed, then may drop and
+     * restore the entry). pp_tier_wb_last_: the slots of the last write-back frame (rank 0 holds at most one batch out).
+     * RADIANCE_PP_TIER_REP_WAIT (this node): unset / 0 = today, the hazard only counted (H, the stop line); 1 = such a restore
+     * frame first waits for rank 0's copy to land; 2 = the host control: every restore of a slot of the last write-back frame
+     * counts, landed or not, on any rank count (no wait). */
+    std::unordered_set<int32_t> pp_tier_wb_last_;
+    int     pp_tier_rep_wait_ = -1;
+    int64_t pp_tier_hz_jobs_ = 0, pp_tier_hz_frames_ = 0, pp_tier_hz_waits_ = 0, pp_tier_rep_jobs_ = 0;
+    double  pp_tier_hz_ms_ = 0;
     /* tp8 loop D85 (RADIANCE_PP_KV_CHECK_ROLL=K, leader env, with RADIANCE_PP_KV_CHECK=N): each check covers one K-th of every
      * copied layer's held blocks, a cursor a layer (pp_kv_roll_cur_, by kv_copies' order) walking [0, held top), so the whole
      * pool is compared every K checks at a K-th of the cost; the frame names the range (form 1) and the follower CRCs that

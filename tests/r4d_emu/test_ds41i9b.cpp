@@ -17,6 +17,10 @@
  *          whole plane, bf16 and MXFP4 keys, with keep, the decode band on the WMMA form (IXW), with special values (overflowing
  *          dots, NaN payloads, +-inf / zero weights). Mutation 6 (an infinity rounded as a NaN) must differ.
  *
+ *   IX-LDSM (tp8 loop R94) index_score under ix_lds 30 / 62 against 14 (MXFP4 keys) and 22 / 54 against 6 (bf16 keys): the LDS form
+ *          of the served WMMA forms (128- / 64-entry spans), BFR's comparison rule, index_topk's selections; one / two sequences,
+ *          padded rows, half a last workgroup. Mutation 3 with bit 4 (its chain reversed) must differ.
+ *
  *   r4d_emu_ds41i9b [quick] */
 #include "rad_abi.h"
 #include "rad_plugin.h"
@@ -497,6 +501,76 @@ void bfr(const char* what, int64_t ratio, const std::vector<Seq>& sq, int64_t R,
     r4d_ix_lds_set(0);
 }
 
+/* tp8 loop R94 (lever IX-LDSM, ix_lds bit 4; bit 5 = 64-entry spans): the LDS form of the served WMMA forms at the prefill heights
+ * without keep, against those forms -- ix_lds 14 (BFR + MXU over MXFP4 keys) / 6 (BFR over bf16 keys) -> + 16 / + 48: the whole
+ * plane incl. -inf past each row's reach and at unmapped entries, every non-NaN score byte for byte (a NaN a NaN in both, BFR's
+ * rule: which NaN is the compiler's operand order per instantiation), and index_topk's selections over both planes. Runs of one
+ * sequence (the staged span) and of two (each row's own keys a tile at a time), padded rows, spans past every row's reach.
+ * Mutation 3 with bit 4 (the LDS form's chain reversed, 128-entry spans) must differ -- on data without specials: there nearly
+ * every row has an infinite weight, so its scores are +-inf / NaN whatever the chain's order. */
+void ldsm(const char* what, int64_t ratio, const std::vector<Seq>& sq, int64_t R, bool bf16keys, bool sp, int extra, bool mutation,
+          int ni = 0) {
+    Ix c;
+    c.build(R, ratio, sq, bf16keys);
+    if (sp) c.specials();
+    const int base = bf16keys ? 6 : 14;
+    const int64_t rows = std::min(c.T, c.R), topk = 64;
+    auto cmp = [](const std::vector<float>& a, const std::vector<float>& b, long long* other, long long* nanpay) {
+        *other = *nanpay = 0;
+        for (size_t i = 0; i < a.size(); ++i)
+            if (std::memcmp(&a[i], &b[i], 4)) {
+                if (std::isnan(a[i]) && std::isnan(b[i])) ++*nanpay;
+                else ++*other;
+            }
+    };
+    auto topk_on = [&](std::vector<float>& sc, std::vector<int32_t>& sel) {
+        sel.assign((size_t)(rows * topk), -9);
+        std::vector<RadTensor> t = { tens(sc.data(), RAD_F32, { rows, c.C }), tens(nullptr, RAD_I32, { rows, 1 }),
+                                     tens(c.pos.data(), RAD_I32, { rows }), tens(sel.data(), RAD_I32, { rows, topk }) };
+        t[1].data = nullptr;
+        t[1].rank = 0;
+        std::vector<RadParam> p = { pint("M", rows), pint("width", c.C), pint("topk", topk), pint("ratio", c.ratio) };
+        RadArgs a = args(t, p);
+        std::vector<uint8_t> scr((size_t)r4d_rad_ds41_index_topk_scratch(&a) + 64);
+        a.scratch = scr.data();
+        a.scratch_bytes = (int64_t)scr.size() - 64;
+        return r4d_rad_ds41_index_topk(&a, nullptr);
+    };
+    std::vector<float> s0 = poisoned((size_t)(c.R * c.C)), s1 = s0;
+    r4d_ix_ni_set(ni);   /* ix_ni 1: nothing written past a row's reach in either form, so the poison must match too */
+    r4d_ix_lds_set(base);
+    const int rc0 = c.score(s0, nullptr, 0, 0);
+    r4d_ix_lds_set(base | 16 | extra);
+    const int rc1 = c.score(s1, nullptr, 0, 0);
+    long long other = 0, nanpay = 0, ninf = 0, nans = 0;
+    cmp(s0, s1, &other, &nanpay);
+    for (float v : s0) {
+        ninf += v == -__builtin_huge_valf();
+        nans += std::isnan(v);
+    }
+    check(rc0 == RAD_OK && rc1 == RAD_OK && other == 0 && (sp || nanpay == 0),
+          fmt("IX-LDSM index_score ix_lds %d vs %d: every non-NaN score byte for byte%s, %s", base | 16 | extra, base,
+              sp ? " (a NaN a NaN in both)" : " (the whole plane byte for byte)", what),
+          fmt("rc %d %d, differing %lld; NaN scores of another payload / sign %lld (-inf words %lld, NaN %lld)", rc0, rc1, other,
+              nanpay, ninf, nans));
+    std::vector<int32_t> e0, e1;
+    const int t0 = topk_on(s0, e0), t1 = topk_on(s1, e1);
+    check(t0 == RAD_OK && t1 == RAD_OK && ndiff(e0, e1) == 0, fmt("IX-LDSM index_topk's selections byte for byte over both planes, %s", what),
+          fmt("rc %d %d, differing %lld", t0, t1, ndiff(e0, e1)));
+    if (mutation) {
+        std::vector<float> s2 = poisoned((size_t)(c.R * c.C));
+        r4d_ix_lds_set(base | 16);
+        r4d_i9b_mutate(3);
+        c.score(s2, nullptr, 0, 0);
+        r4d_i9b_mutate(0);
+        long long mo = 0, mn = 0;
+        cmp(s0, s2, &mo, &mn);
+        check(mo > 0, fmt("IX-LDSM mutation 3 (its chain reversed) caught, %s", what), "no difference", false);
+    }
+    r4d_ix_lds_set(0);
+    r4d_ix_ni_set(0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -534,6 +608,26 @@ int main(int argc, char** argv) {
         bfr("the decode band WITH keep (IXW), 8 rows, bf16 keys, specials", 1, d8, 8, true, true, true, 2, false);
     }
     if (!quick) bfr("bf16 keys, ctx 6000, ratio 2, 96 rows, specials", 2, one(6000, 2, 96), 96, true, false, true, 2, true);
+    /* tp8 loop R94 (lever IX-LDSM) */
+    ldsm("MXFP4 keys, ctx 2048, ratio 1, 64 rows, specials, 128-entry spans", 1, one(2048, 1, 64), 64, false, true, 0, false);
+    ldsm("MXFP4 keys, ctx 3000, ratio 2, 64 rows, 64-entry spans", 2, one(3000, 2, 64), 64, false, false, 32, true);
+    ldsm("MXFP4 keys, ctx 3000, ratio 2, a run of 72 rows (half a last workgroup), 128-entry spans", 2, one(3000, 2, 72), 72, false,
+         false, 0, false);
+    ldsm("MXFP4 keys, a run of 50 rows padded to 64, ratio 2, specials, 64-entry spans", 2, { { 50, 2000, 1100 } }, 64, false, true, 32,
+         false);
+    ldsm("MXFP4 keys, two sequences in a 64-row run (rows 0-24 at ~2.5k, 25-49 at ~1.1k), 14 padded rows, specials", 1,
+         { { 25, 2500, 2600 }, { 25, 1100, 1200 } }, 64, false, true, 0, false);
+    ldsm("bf16 keys, ctx 3000, ratio 2, 64 rows, specials, 128-entry spans", 2, one(3000, 2, 64), 64, true, true, 0, false);
+    ldsm("bf16 keys, two sequences in a 64-row run, 14 padded rows, 64-entry spans", 1, { { 25, 2500, 2600 }, { 25, 1100, 1200 } }, 64,
+         true, false, 32, true);
+    ldsm("MXFP4 keys, ctx 3000, ratio 2, 64 rows, under ix_ni 1 (no -inf past a row's reach)", 2, one(3000, 2, 64), 64, false, false, 0,
+         false, 1);
+    ldsm("bf16 keys, two sequences in a 64-row run, 14 padded rows, under ix_ni 1, 64-entry spans", 1,
+         { { 25, 2500, 2600 }, { 25, 1100, 1200 } }, 64, true, false, 32, false, 1);
+    if (!quick) {
+        ldsm("MXFP4 keys, ctx 6000, ratio 2, 96 rows, specials, 64-entry spans", 2, one(6000, 2, 96), 96, false, true, 32, false);
+        ldsm("MXFP4 keys, ctx 5000, ratio 1, 80 rows, 128-entry spans", 1, one(5000, 1, 80), 80, false, false, 0, false);
+    }
     std::printf("%s: %d cases, %d failures\n", g_fail ? "FAIL" : "PASS", g_cases, g_fail);
     return g_fail ? 1 : 0;
 }
