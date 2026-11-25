@@ -14367,6 +14367,113 @@ TEST(flashnext_lsk_sp_serial_collectives_declare_lane_kind_1_and_pipelined_do_no
     unsetenv("RADIANCE_FN4_GATHER_INV");
 }
 
+/* qfn-on-ds lever MX2 (Qwen loop round 85; sp_serial 3 / 4): a MIXED step of 4 x 4 decode rows + a 600-row chunk (616 rows):
+ * sp_serial 2's fixed middle (308: rank 0 holds 16 decode + 61 prefill rows, a sliver) refuses its halves -> one run (the
+ * negative control); 3 finds the split nearest the middle where both runs shard (324 + 292: rank 0's prefill part 65 rows,
+ * run 1's parts 73) and runs two, every connection's rows collectives doubled; 4 issues 3's ops and nothing else (its NOWAIT
+ * only moves lane joins). A
+ * MIXED step whose middle shards (16 + 1,000) takes the middle under 3 = 2's ops word for word; a lone 1,000-row chunk keeps one
+ * run under 3 / 4 = 1's ops word for word. */
+TEST(flashnext_mx2_sp_serial_3_runs_a_mixed_step_in_two_and_a_lone_chunk_in_one) {
+    setenv("RADIANCE_FN4_SPHC", "1", 1);
+    setenv("RADIANCE_FN4_P2X", "1", 1);
+    setenv("RADIANCE_FN4_GATHER_INV", "1", 1);
+    setenv("RADIANCE_FN4_SPSERIAL", "1", 1);
+    setenv("RADIANCE_FN4_SPSER_LANE", "1", 1);
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    struct Out { std::vector<std::pair<std::string, int64_t>> list; int rs = 0, spser = 0; int64_t run0 = 0; bool fail = true; };
+    auto run = [&](const std::vector<int>& dq, int pq, int32_t ctx0, int mode, int rank) -> Out {
+        Out o;
+        RadBuilder b;
+        b.encs = { { "draft_head", u2_head() } };
+        RadBuildCtx ctx = q4_ctx(rank, 4);
+        ctx.max_tok = 8192;
+        ctx.max_mixed_tok = 2048;
+        const int drc = stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, &meta, &ctx); });
+        CHECK_EQ(drc, RAD_OK);
+        if (drc != RAD_OK) return o;
+        qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+        CHECK(m.spser_ok);
+        CHECK(m.pipe_on);
+        qwen4exp_fp8::fn4_sp_flag().store(2);
+        qwen4exp_fp8::fn4_pair_flag().store(1);
+        qwen4exp_fp8::fn4_hcbi_flag().store(5);
+        qwen4exp_fp8::fn4_spser_flag().store(mode);
+        qwen4exp_fp8::fn4_sproute_flag().store(512);
+        const auto pf = kit(b, dq, { pq }, ctx0);
+        pf->b.positions_h = pf->pos.data();
+        m.spser_noted = 0;
+        qwen4exp_fp8::SpSer sp;
+        qwen4exp_fp8::bi_segments(m, &pf->b);
+        if (qwen4exp_fp8::spser_plan(m, &pf->b, sp)) o.run0 = sp.nrun == 2 ? sp.run[0].n : 0;
+        const auto v = run_passes(b, qwen4exp_fp8::step, { pf.get() }, rank, 4);
+        qwen4exp_fp8::fn4_sproute_flag().store(0);
+        qwen4exp_fp8::fn4_spser_flag().store(0);
+        qwen4exp_fp8::fn4_hcbi_flag().store(0);
+        qwen4exp_fp8::fn4_pair_flag().store(0);
+        qwen4exp_fp8::fn4_sp_flag().store(0);
+        rad_dev_free(m.pipe_cu_h, RAD_MEM_HOST_PINNED);
+        m.pipe_cu_h = nullptr;
+        m.pipe_cu_tried = false;
+        CHECK_PASSES(b, v);
+        const RadCtx& c = *v[0];
+        o.fail = !c.step_fail.empty();
+        o.spser = m.spser_noted;
+        for (const RecIssue& i : c.issues) {
+            const RecOp* op = b.op_of(i.op);
+            if (!op) continue;
+            o.list.push_back({ op->op, i.n });
+            if (op->op == "reduce_scatter_rows") ++o.rs;
+        }
+        return o;
+    };
+    const std::vector<int> d4(4, 4);
+    for (int rank = 0; rank < 4; ++rank) {
+        /* the MIXED step sp_serial 2 refuses */
+        const Out one = run(d4, 600, 4096, 1, rank), two = run(d4, 600, 4096, 2, rank);
+        const Out mx = run(d4, 600, 4096, 3, rank), nw = run(d4, 600, 4096, 4, rank);
+        CHECK(!one.fail); CHECK(!two.fail); CHECK(!mx.fail); CHECK(!nw.fail);
+        CHECK_EQ(one.spser, 1);
+        CHECK_EQ(two.spser, 1);              /* negative control: today's halves refuse this step */
+        CHECK(two.list == one.list);
+        CHECK_EQ(two.run0, 0);
+        CHECK_EQ(mx.spser, 2);
+        CHECK_EQ(mx.run0, 324);
+        CHECK(one.rs > 0);
+        CHECK(mx.rs >= 2 * one.rs);   /* each connection's twice (+ the layers before the PLE's: reduce-scatter + gather) */
+        CHECK_EQ(nw.spser, 2);
+        CHECK(nw.list == mx.list);
+        /* a MIXED step whose middle shards: 3 = 2 word for word */
+        const Out two2 = run(d4, 1000, 4096, 2, rank), mx2 = run(d4, 1000, 4096, 3, rank);
+        CHECK_EQ(two2.spser, 2);
+        CHECK_EQ(mx2.spser, 2);
+        CHECK_EQ(mx2.run0, two2.run0);
+        CHECK(mx2.list == two2.list);
+        /* a lone chunk: 3 / 4 keep one run = 1 word for word (2 halves it) */
+        const Out l1 = run({}, 1000, 14080, 1, rank), l2 = run({}, 1000, 14080, 2, rank);
+        const Out l3 = run({}, 1000, 14080, 3, rank), l4 = run({}, 1000, 14080, 4, rank);
+        CHECK_EQ(l1.spser, 1);
+        CHECK_EQ(l2.spser, 2);
+        CHECK_EQ(l3.spser, 1);
+        CHECK_EQ(l4.spser, 1);
+        CHECK(l3.list == l1.list);
+        CHECK(l4.list == l1.list);
+    }
+    /* the switch: 0..4 accepted, 5 refused */
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_serial", 3), 1);
+    CHECK_EQ(qwen4exp_fp8::fn4_spser_flag().load(), 3);
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_serial", 4), 1);
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_serial", 5), -1);
+    CHECK_EQ(qwen4exp_fp8::fn4_spser_flag().load(), 4);
+    qwen4exp_fp8::fn4_spser_flag().store(0);
+    unsetenv("RADIANCE_FN4_SPSER_LANE");
+    unsetenv("RADIANCE_FN4_SPSERIAL");
+    unsetenv("RADIANCE_FN4_SPHC");
+    unsetenv("RADIANCE_FN4_P2X");
+    unsetenv("RADIANCE_FN4_GATHER_INV");
+}
+
 /* qfn-on-ds PF probe QSP (Qwen loop round 27; sp_route bit 16384, lever QRS's bound): a prefill step of more than 256 rows issues
  * every qsa_score / qsa_select pair twice, back to back with the same operands (the second rewrites the same bytes), and nothing
  * else changes; a step of <= 256 rows (a MIXED step of 4 x 4 decode rows + a 200-row chunk) is unchanged. Pipelined 2,048 + 1,792

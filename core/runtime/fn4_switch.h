@@ -855,7 +855,11 @@
  *                   reduce-scatter, the write and read on this rank's quarter of the rows (a prefill segment's part with the
  *                   segment's K split pinned), the all-gather and the codes on every row; the same bytes; needs
  *                   RADIANCE_FN4_SPSERIAL set at start (declares; its value the start value); 2 the step in two halves,
- *                   one half's collectives on the second lane beside the other half's write and read; 0 today
+ *                   one half's collectives on the second lane beside the other half's write and read; 3 (qfn-on-ds
+ *                   lever MX2, Qwen loop round 85): two runs for a MIXED step only, split nearest the middle where both
+ *                   shard (2's fixed middle refuses most MIXED steps), a lone step one run; the same bytes; 4 = 3 +
+ *                   its bound, the PF probe NOWAIT on the two-run steps (lane 0 never waits for lane 1: WRONG BYTES,
+ *                   timing only); 0 today
  *                                                                                                 RADIANCE_FN4_SPSERIAL
  *
  *   hc_pinpf2       libr4d (rad_fn4_switch): fn4 SP-serial (14.11.2026) -- a read whose K split is pinned to a taller height

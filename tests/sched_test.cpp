@@ -12979,6 +12979,52 @@ TEST(bi_chunk_d_progresses_with_more_decode_rows_than_the_slack) {
 }
 
 
+/* qfn-on-ds Q165 (Qwen loop round 85; RADIANCE_SCHED_BI_D_STRICT=1): the case above -- 80 decoding sequences ahead of a 3,000-token
+ * prompt under option D, more decode rows than the slack -- never plans a step of more than one sequence wider than the shared
+ * budget (the plugin's max_mixed_tok: Flash-Next's QSA refuses it and the engine stops); the prompt takes its pieces in lone
+ * steps instead (option 6's lone step) and still finishes, every piece on D's grid / alone's ends. Negative control: unset =
+ * today's fallback plans such a step. */
+TEST(q165_bi_chunk_d_strict_never_plans_a_mixed_step_wider_than_the_shared_budget) {
+    for (int strict = 0; strict < 2; ++strict) {
+        if (strict) setenv("RADIANCE_SCHED_BI_D_STRICT", "1", 1); else unsetenv("RADIANCE_SCHED_BI_D_STRICT");
+        Fixture f;
+        f.build(/*blocks=*/8192, /*states=*/160, /*max_tok=*/576);
+        f.cfg.prefill_span = 2;
+        f.cfg.prefix_exact = true;
+        f.cfg.max_seqs = 128;
+        CHECK_OK(f.start());
+        const int64_t shared = f.sch.geometry().shared_tok;
+        BiChunk on(3);
+        for (int i = 0; i < 80; ++i) CHECK(f.submit(4, 4000, 0, true) != 0);
+        for (int k = 0; k < 4; ++k) { CHECK(f.sch.step() != nullptr); f.commit_plain(); }
+        const int64_t L = 3000;
+        const uint64_t a = f.submit((int)L, 2, 0, true);
+        std::vector<std::pair<int64_t, int64_t>> pc;
+        int64_t at = 0;
+        int wide = 0, lone = 0;
+        for (int k = 0; k < 200 && at < L; ++k) {
+            if (!f.sch.step()) break;
+            int64_t rows = 0;
+            bool mine = false;
+            for (const StepEntry& e : f.sch.plan().e) {
+                rows += e.n_tokens;
+                if (e.seq == a && e.is_prefill) { pc.emplace_back(at, e.n_tokens); at += e.n_tokens; mine = true; }
+            }
+            if (f.sch.plan().e.size() > 1 && rows > shared) ++wide;
+            if (mine && f.sch.plan().e.size() == 1) ++lone;
+            f.commit_plain();
+        }
+        bi_check_d(pc, L);
+        if (strict) {
+            CHECK_EQ(wide, 0);
+            CHECK(lone > 0);
+        } else {
+            CHECK(wide > 0);   /* negative control: today's fallback goes over the budget beside the decode rows */
+        }
+    }
+    unsetenv("RADIANCE_SCHED_BI_D_STRICT");
+}
+
 /* ================================================== lever NOA (ds41-noa): a prefill's piece over the shared budget
  * fn4 sched_noa 1 / 2 under sched_bi_chunk 3 / 4: a prefill D turns away because another prefill already holds the step's
  * shared budget takes D's piece (alone's whole, else its largest grid cut >= 128 rows a side) at the step's max_tok room;

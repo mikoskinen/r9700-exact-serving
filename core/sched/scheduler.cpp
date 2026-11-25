@@ -1710,6 +1710,17 @@ static int64_t bi_grid_env() {
     return g >= 128 && g % 32 == 0 ? g : 1024;
 }
 
+/* qfn-on-ds Q165 (Qwen loop round 85, FINDINGS TEST note 17:55 / DEV answer 17:46): RADIANCE_SCHED_BI_D_STRICT=1 at start -- under
+ * sched_bi_chunk 3 / 4 a step that carries other sequences is never planned wider than the shared budget (the engine's contract
+ * with the plugin, RadBuildCtx::max_mixed_tok; Flash-Next's QSA refuses such a step, arch/common/rad_qsa.h:672-676, and the
+ * engine stops). Where option D's 'nothing fits' fallback would take its piece over the budget beside planned rows, the request
+ * takes the next step alone instead (option 6's lone step, bi6_wait_; the decode rows' turn after it as 6 gives it). Unset =
+ * today (the DS line's plugin serves the wide mixed step: tp8 F71's form). */
+static bool bi_d_strict_env() {   /* read where it acts (a test sets it per case) */
+    const char* v = std::getenv("RADIANCE_SCHED_BI_D_STRICT");
+    return v && *v && *v != '0';
+}
+
 /* Lever DST, sched_mixed_tok under sched_bi_chunk 3 / 4: the largest divisor of the checkpoint interval reached by halving,
  * a multiple of the quantum and at least kBiMinPiece rows, that leaves kDstDecodeRoom rows of the shared budget in force to
  * decode rows (2112 / 1088 / 576 -> 2048 / 1024 / 512 at an interval of 2048); 0 while the budget is the geometry's own
@@ -1858,6 +1869,11 @@ int64_t Scheduler::bi_chunk_plan(SchedReq& s, const Request& r, int64_t target, 
         for (int64_t e = (n / G + 1) * G; e < pe; e += G)
             if (e - n >= kBiMinPiece && pe - e >= kBiMinPiece) { emin = e; break; }
     if (emin - n > cfg_.max_tok - room_taken()) return 0;   /* tp8 loop F71: the inbox rows set aside count when set */
+    /* Q165 (RADIANCE_SCHED_BI_D_STRICT): over the shared budget only alone in the step; beside planned rows the lone step */
+    if (bi_d_strict_env() && !plan_.e.empty() && room_taken() + (emin - n) > geo_.shared_tok) {
+        if (!bi6_wait_) bi6_wait_ = r.id;
+        return 0;
+    }
     if (emin == pe) return whole();
     s.bi_beg = pb;
     s.bi_end = pe;
@@ -1866,6 +1882,9 @@ int64_t Scheduler::bi_chunk_plan(SchedReq& s, const Request& r, int64_t target, 
 }
 
 int64_t Scheduler::lane_decode_room() const { return kDstDecodeRoom; }
+
+/* Q165: option D (3 / 4) under RADIANCE_SCHED_BI_D_STRICT uses option 6's lone-step machinery (bi6_wait_ / bi6_lone_last_) */
+bool Scheduler::bi6_open() const { return (bi_chunk_ == 3 || bi_chunk_ == 4) && bi_d_strict_env(); }
 
 int64_t Scheduler::lane_d_piece(const SchedReq& s, int64_t p, int64_t* ckpt) const {
     if (ckpt) *ckpt = -1;
@@ -4301,7 +4320,7 @@ const RadBatch* Scheduler::step() {
      * step alone (its alone step: the span where it would span alone, nothing beside it), unless the last step was such
      * a lone step beside decoding sequences -- then their rows go first and it waits one more step. */
     bool bi6_lone = false;
-    if (bi_chunk_ == 6) {
+    if (bi_chunk_ == 6 || bi6_open()) {   /* Q165: option D's strict form takes the same lone step */
         bool any_dec = false;
         for (int32_t sl : running_) {
             const SchedReq& q = *reqs_[(size_t)sl];
@@ -5438,7 +5457,7 @@ const RadBatch* Scheduler::step_next_locked() {
     /* fn4 BI chunking 6: a lone step holds one request and leaves every other running sequence out; a step issued
      * ahead of it would carry on with that one alone (F2 15.11.: 150-170 single-sequence steps after each lone step at
      * 32 requests). A request waiting for its lone step needs the full step too. */
-    if (bi_chunk_ == 6 && (bi6_plan_lone_ || bi6_wait_)) return nullptr;
+    if ((bi_chunk_ == 6 || bi6_open()) && (bi6_plan_lone_ || bi6_wait_)) return nullptr;
     /* Before the loop below, which reserves the next step's KV. */
     if (ends_every_request()) return nullptr;
     /* qfn-on-ds lever AHA (fn4 sched_ahead_all, Qwen loop round 59, QUEUE Q119): the step issued ahead carries the in-flight

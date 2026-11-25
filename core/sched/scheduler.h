@@ -1056,6 +1056,8 @@ private:
     /* fn4 BI chunking 6: the current plan is a lone step (other running sequences left out of it); no step is issued
      * ahead of it (step_next would carry on with the lone sequence only), nor while a request waits for its lone step */
     bool          bi6_plan_lone_ = false;
+    /* Q165 (Qwen loop round 85): option D (3 / 4) under RADIANCE_SCHED_BI_D_STRICT takes option 6's lone step */
+    bool          bi6_open() const;
     /* qfn-on-ds Q18 (Qwen loop round 4, FINDINGS F11): RADIANCE_SCHED_BI_ONE_PF=1 -- under BI chunking 6 a step carries at
      * most ONE prefill sequence: a second prompt's piece (a running prefill or an admission) waits for the next step, so
      * every prefill piece runs alone or beside decode rows only. bi_pf_full(): the plan being built already holds one. */

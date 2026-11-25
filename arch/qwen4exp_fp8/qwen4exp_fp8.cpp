@@ -138,7 +138,8 @@ using namespace rad::arch;
 static bool fn4_spser_env() { return fn4_env_on("RADIANCE_FN4_SPSERIAL"); }
 static std::atomic<int>& fn4_spser_flag() {
     static std::atomic<int> f{[] { const char* e = std::getenv("RADIANCE_FN4_SPSERIAL");
-                                   const int v = e && *e ? std::atoi(e) : 0; return v >= 2 ? 2 : v > 0 ? 1 : 0; }()};
+                                   const int v = e && *e ? std::atoi(e) : 0;
+                                   return v == 4 ? 4 : v == 3 ? 3 : v >= 2 ? 2 : v > 0 ? 1 : 0; }()};   /* 3 / 4: lever MX2 */
     return f;
 }
 
@@ -310,6 +311,7 @@ struct Model {
     bool      spser_ok = false;
     int64_t   spser_rows = 0;
     int       spser_noted = 0;
+    bool      mx2_noted = false;   /* lever MX2 (sp_serial 3 / 4): a MIXED step's two runs said once */
     /* qfn-on-ds lever LSK (Qwen loop round 27, QUEUE Q51; RADIANCE_FN4_SPSER_LANE=1 at start): SP-serial's OWN three
      * collectives, sp_rs / sp_ag / sp_agh's twins with lane_kind 1 -- libr4d launches them with the lane form's second pair
      * (switches ar_laneblocks_s / ar_lanethreads_s), so MIXED / serial steps and lone pipelined prefill can run different
@@ -3843,6 +3845,7 @@ struct SpSer {
     struct Run { int64_t r0 = 0, n = 0, lo = 0, hi = 0; std::vector<Part> mine; };
     int  nrun = 0;      /* 1: the step as one run (sp_serial 1); 2: two halves, pipelined on the second lane (sp_serial 2) */
     Run  run[2];
+    bool probe = false; /* lever MX2's bound (sp_serial 4): lane 0 never waits for lane 1 (wrong bytes, timing only) */
 };
 /* The parts of run [r0, r0 + n) on every rank: false (the caller keeps step_serial, or one run) when a rank would have no rows
  * or a prefill segment's part on any rank is neither whole nor more than 64 rows (or past the pinned twins). Decided alike on
@@ -3894,14 +3897,30 @@ static bool spser_plan(const Model& m, const RadBatch* batch, SpSer& sp) {
         if (!(l.full ? l.attn.issues_ar(T) : l.gdn.issues_ar(T))) return false;
         if (!l.mlp.issues_ar(T, std::min<int64_t>(T, l.mlp.c.rows))) return false;
     }
-    /* sp_serial 2: two halves (the first a multiple of 4 rows, at least half), when both shard; else one run */
-    if (mode == 2 && m.pipe_on) {
-        bool pf0 = false, pf1 = false;
-        const int64_t T1 = ((T / 2 + 3) / 4) * 4;
-        if (T1 < T && spser_run(m, 0, T1, sp.run[0], &pf0) && spser_run(m, T1, T - T1, sp.run[1], &pf1) && (pf0 || pf1)) {
-            sp.nrun = 2;
-            return true;
-        }
+    /* sp_serial 2: two halves (the first a multiple of 4 rows, at least half), when both shard; else one run.
+     * qfn-on-ds lever MX2 (Qwen loop round 85, owner 20:48 25.11.; sp_serial 3 / 4): only a MIXED step (decode rows first,
+     * then prefill rows: 0 < bi_td < T) takes two runs, split at the multiple of 4 nearest the middle (within [T / 4, 3T / 4])
+     * where both runs shard by spser_run's rule; a lone prefill step keeps one run (sp_serial 2's halves cost a lone
+     * 512-2,047-row piece +25..+32 ms, q5sps / q5sps2). sp_serial 2's fixed middle refuses most MIXED steps: the rank on the
+     * decode / prefill boundary holds a prefill sliver of <= 64 rows (q5sps2's log: 'one run; first at 1137 rows' after
+     * POST sp_serial 2), so its MIXED read was today's form. The same ops on the same rows as sp_serial 2's halves (each part
+     * read whole or through the K-pinned twin, the rows collectives fold each element over the ranks in one order whatever
+     * the shard): a step's bytes do not depend on where its runs split. sp_serial 4 = 3 + the PF probe NOWAIT on the two-run
+     * steps (step_serial_sp: lane 0 never waits for lane 1; WRONG BYTES, timing only = the bound of hiding the collectives). */
+    const bool mx2 = (mode == 3 || mode == 4) && m.bi_td > 0 && m.bi_td < T;
+    if ((mode == 2 || mx2) && m.pipe_on) {
+        const int64_t mid = ((T / 2 + 3) / 4) * 4, reach = mx2 ? T / 4 : 0;
+        for (int64_t d = 0; d <= reach; d += 4)
+            for (int s = 0; s < (d > 0 ? 2 : 1); ++s) {
+                const int64_t T1 = s ? mid - d : mid + d;
+                if (T1 <= 0 || T1 >= T) continue;
+                bool pf0 = false, pf1 = false;
+                if (spser_run(m, 0, T1, sp.run[0], &pf0) && spser_run(m, T1, T - T1, sp.run[1], &pf1) && (pf0 || pf1)) {
+                    sp.nrun = 2;
+                    sp.probe = mx2 && mode == 4;
+                    return true;
+                }
+            }
     }
     bool pf = false;
     if (!spser_run(m, 0, T, sp.run[0], &pf) || !pf) return false;
@@ -3926,6 +3945,15 @@ static void step_serial_sp(RadCtx* c, const RadBatch* batch, Model& m, const int
                     sp.nrun == 2 ? "two halves, collectives on the second lane" : "one run", (long long)T, sp.run[0].mine.size());
     }
     const bool l2 = sp.nrun == 2;   /* sp_serial 2: every collective of the step on the second lane (Ctx::lane1_'s rule) */
+    /* lever MX2's bound (sp_serial 4, WRONG BYTES): lane 0 never waits for lane 1 inside the step; lane 1 still orders every
+     * collective behind the lane-0 point it reads (on1's join 0 -> 1), and the step ends with one join 1 -> 0 */
+    const bool nw = l2 && sp.probe && !pp.on;
+    if (l2 && !m.mx2_noted && m.bi_td > 0 && g.rank == 0) {   /* said once */
+        m.mx2_noted = true;
+        fprintf(stderr, "radiance: qwen4exp: lever MX2 (sp_serial %s): a MIXED step in two runs, first %lld + %lld rows (%lld "
+                        "decode rows)%s\n", nw ? "4" : "3 or 2", (long long)sp.run[0].n, (long long)sp.run[1].n, (long long)m.bi_td,
+                nw ? " -- PF PROBE NOWAIT: lane 0 never waits for lane 1, wrong bytes, timing only" : "");
+    }
     auto on1 = [&](bool behind0, auto&& issue) {
         if (!l2) { issue(); return; }
         rad_lane(c, 1);
@@ -3933,7 +3961,7 @@ static void step_serial_sp(RadCtx* c, const RadBatch* batch, Model& m, const int
         issue();
         rad_lane(c, 0);
     };
-    auto wait1 = [&] { if (l2) rad_lane_join(c, 1, 0); };
+    auto wait1 = [&] { if (l2 && !nw) rad_lane_join(c, 1, 0); };
     if (spdiag() & 1) {   /* diagnostic: both lanes drained on the host before the step */
         rad_lane(c, 1); rad_stream_sync(rad_stream(c)); rad_lane(c, 0); rad_stream_sync(rad_stream(c));
     }
@@ -4175,6 +4203,7 @@ static void step_serial_sp(RadCtx* c, const RadBatch* batch, Model& m, const int
     }
     /* the output mixer and the MTP head read every row of the wide stream (Qwen tp8 S3b-SP: the follower's X2 too) */
     gather_h();
+    if (nw) rad_lane_join(c, 1, 0);   /* lever MX2's bound: the step's one wait for lane 1, so no collective outlives it */
     bt_pt(c, m, m.b_h, 0, T, "h_end", -1);   /* the gathered wide stream (BI tracer under RADIANCE_FN4_BITRACE_SP) */
     if (pp.on && m.pp_rank == 1) pp_cross(c, m, pp, m.op_x2, RAD_PP_X2, T);
 }
@@ -4582,8 +4611,9 @@ int fn4_switch_impl(const char* name, int value) {
         qwen4exp_fp8::fn4_hcbi_flag().store(value, std::memory_order_relaxed);
         return 1;
     }
-    if (name && std::strcmp(name, "sp_serial") == 0) {   /* fn4 SP-serial (RADIANCE_FN4_SPSERIAL declares; 2 two halves on the second lane) */
-        if (value < 0 || value > 2) return -1;
+    if (name && std::strcmp(name, "sp_serial") == 0) {   /* fn4 SP-serial (RADIANCE_FN4_SPSERIAL declares; 2 two halves on the second lane;
+                                                          * 3 lever MX2: two runs for a MIXED step only; 4 = 3 + its NOWAIT bound) */
+        if (value < 0 || value > 4) return -1;
         if (value && !qwen4exp_fp8::fn4_spser_env()) return -1;
         qwen4exp_fp8::fn4_spser_flag().store(value, std::memory_order_relaxed);
         return 1;
