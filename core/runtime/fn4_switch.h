@@ -853,8 +853,12 @@
  *                   piece to it (Scheduler::lbp_pull: lane_long_bg's walk from n_computed + the rows in flight, the lend the home's next
  *                   plan would make), so the piece's head goes out at the BG lane's commit, not up to a decode cycle later (FINDINGS
  *                   PREFILL NOTE 09:05: the follower's receive spin at a piece's segment 0 = 88 % of its X1 wait in BG stretches).
- *                   Needs pp_long_bg > 0 (LBG). 0 = today; unset = the start's RADIANCE_PP_LBP (1 = on, else 0) -- set on BOTH nodes
- *                   (the rendezvous compares every switch's value; the follower never reads it). Order of issue only (rule A).
+ *                   Needs pp_long_bg > 0 (LBG). 0 = today; unset = the start's RADIANCE_PP_LBP (1 / 2 = on, else 0) -- set on BOTH
+ *                   nodes (the rendezvous compares every switch's value; the follower never reads it). Order of issue only (rule A).
+ *                   2 (tp8 loop PREFILL round 97, lever LBO; FINDINGS PREFILL NOTE 16:24 25.11.: at 1 the pull goes to the FIRST
+ *                   running LBG prompt of decode lane 0, 1, ..., so a 645k prompt took 71 % of an arm's BG rows and 20-26k cold rests
+ *                   behind it waited 47-112 s, 'held 218 plans for a BG lane') = the same pull for the eligible LBG prompt with the
+ *                   FEWEST rows left over every decode lane (SRB's order, sched_bi_srpt); ties: lane order, then running order.
  *   pp_wait_steal  scheduler, the two-node LEADER (tp8 loop P65, lever WST; 121 here, after pp_long_bg): D = 1 .. 8 -- a decode
  *                   lane's plan first takes FRESH waiting requests (never planned, nothing looked up or held) from the other decode
  *                   lanes' queues while it has a free card for each and the two lanes' live counts (running + waiting) stay within D
@@ -1420,8 +1424,8 @@ int  pp_dha();
 /* tp8 build lane (pp_kvf, lever KVF): the switch once set, else RADIANCE_PP_KV_CHECK_THREADS at start (2 .. 64 threads; anything
  * else, or unset, is 0 = today's serial CRC). Each node's own, read at every KV-copy check's CRC (Engine::pp_kv_crc). */
 int  pp_kvf();
-/* tp8 build lane (pp_lbp, lever LBP): the switch once set, else RADIANCE_PP_LBP at start (1 on, else 0). The leader's lanes loop, read at
- * every planning round. */
+/* tp8 build lane (pp_lbp, lever LBP): the switch once set, else RADIANCE_PP_LBP at start (1 / 2 on, else 0; 2 = lever LBO's order). The
+ * leader's lanes loop, read at every planning round. */
 int  pp_lbp();
 /* Lever TI: the plugin's source of a CONV group's window at a row inside a step (rad_ckpt_conv_src): for rank `rank`, the
  * device address of the step's mapped token ids (one i32 a row, in the batch's row order) and the window's ids `ctx`

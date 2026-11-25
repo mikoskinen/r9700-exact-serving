@@ -1152,8 +1152,8 @@ TEST(pp_kvf_follows_the_leaders_request_after_pp_dha) {
 }
 
 /* tp8 build lane (lever LBP in process): pp_lbp is switch 131, after pp_kvf, the last; the leader's alone (its lanes loop pulls the next LBG
- * piece; the follower plans nothing: not a follower switch, not handed over, not a scheduler-owned switch); 0 and 1 are taken, 2 and -1 are
- * refused by name; unset it is the start's RADIANCE_PP_LBP (unset here: 0); the leader's request path sets it, 0 clears it. */
+ * piece; the follower plans nothing: not a follower switch, not handed over, not a scheduler-owned switch); 0, 1 and 2 (lever LBO, PREFILL
+ * round 97) are taken, 3 and -1 are refused by name; unset it is the start's RADIANCE_PP_LBP (unset here: 0); the leader's request path sets it, 0 clears it. */
 TEST(pp_lbp_is_the_leaders_alone_after_pp_kvf) {
     const int i = fn4::switch_index("pp_lbp");
     REQUIRE(i == (int)fn4::kPpLbp);
@@ -1165,8 +1165,8 @@ TEST(pp_lbp_is_the_leaders_alone_after_pp_kvf) {
     CHECK(!fn4::sched_switch(i));
     REQUIRE(std::getenv("RADIANCE_PP_LBP") == nullptr);
     std::string e;
-    for (int v : { 0, 1 }) CHECK(fn4::check("pp_lbp", v, &e));
-    for (int v : { 2, -1 }) {
+    for (int v : { 0, 1, 2 }) CHECK(fn4::check("pp_lbp", v, &e));
+    for (int v : { 3, -1 }) {
         CHECK(!fn4::check("pp_lbp", v, &e));
         CHECK(e.find("pp_lbp takes 0 (today) or 1") != std::string::npos);
     }
@@ -1188,9 +1188,12 @@ TEST(pp_lbp_is_the_leaders_alone_after_pp_kvf) {
     (void)fn4::apply_pending(1, sw);
     CHECK_EQ(fn4::pp_lbp(), 1);
     CHECK(fn4::state_json().find("\"pp_lbp\": 1") != std::string::npos);
-    CHECK(!fn4::request("pp_lbp", 2, &why));
-    CHECK(fn4::request("pp_lbp", 0, &why));
+    CHECK(fn4::request("pp_lbp", 2, &why));   /* lever LBO (PREFILL round 97): LBP in SRB's order */
     (void)fn4::apply_pending(2, sw);
+    CHECK_EQ(fn4::pp_lbp(), 2);
+    CHECK(!fn4::request("pp_lbp", 3, &why));
+    CHECK(fn4::request("pp_lbp", 0, &why));
+    (void)fn4::apply_pending(3, sw);
     CHECK_EQ(fn4::pp_lbp(), 0);
 }
 

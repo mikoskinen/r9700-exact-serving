@@ -996,8 +996,14 @@ public:
      * lend lane_split_own's LBG walk makes at this lane's next plan (lane_long_bg from n_computed + its rows in flight, to the idle BG
      * lanes the planners name), made at the BG lane's commit instead of up to a decode cycle later. Not for a prompt whose chunk rides
      * this lane's own step in flight, nor while a piece of it waits in an inbox, nor a held / restore / cone-replay / sat-out one. Takes
-     * the lock. Returns the pieces lent (0 none); *rows their rows. */
-    int lbp_pull(int64_t* rows);
+     * the lock. Returns the pieces lent (0 none); *rows their rows. `srb_order` (tp8 loop PREFILL round 97, lever LBO, fn4 pp_lbp 2): the
+     * prompts asked fewest rows left first (ties: running order), not running order. */
+    int lbp_pull(int64_t* rows, bool srb_order = false);
+    /* tp8 loop PREFILL round 97 (lever LBO): the fewest rows left of the prompts a pull may lend from in this decode lane (-1: none); the
+     * lock; counts nothing. lbp_check: one running slot's answer under mu_ (-1 lendable: *p its first row, *left its rows left; -2
+     * decoding; else the lbp_why index). */
+    int64_t lbp_least_left();
+    int lbp_check(int32_t slot, bool mut, int64_t* p, int64_t* left) const;
     /* tp8 build lane (lever LBP): the pulls that lent (calls / pieces / rows) and the calls that found nothing to lend */
     int64_t lbp_n() const { return lbp_n_; }
     int64_t lbp_pieces() const { return lbp_pieces_; }
