@@ -3375,6 +3375,31 @@ static bool fcs_declared() {
     return g_fcs_env.load(std::memory_order_relaxed) == 1;
 }
 static bool fcs_now() { return g_fcs_ok.load(std::memory_order_relaxed) && (g_sw_e2.load(std::memory_order_relaxed) & 2); }
+/* Lever CP64 (DRAFTER track 25.11.2026 round 202, item (b): the 48 -> 64-row lane step): the two column-part levers (1U-E2's Engram
+ * kv part + all_gather, FCS's DSpark context-pass main_proj part + all_gather) declared to kCp64Rows = 64 rows instead of the
+ * decode band's kBiBand = 48, so a 49..64-row pass (depth 3 at lanes of 16: 16 x 4 trunk rows; the context pass runs one row
+ * per trunk row) issues this rank's part + the gather where it ran the WHOLE replicated GEMM on every rank. xeon GPU1 r202c
+ * (IL = served, ds41_wmk 19, chain cold, us a call at 64 rows): main_proj whole 210.5 vs the 1280-column part 99.0 (part at 48
+ * rows 54.7); the Engram kv whole 6400 x 6144 q6_K 115.1 vs the e2 part 42.5 (r202b). Exact (rule A): each output keeps
+ * gemm_nt_ggml's per-output sequence (r202d WMGSLICE: 4 row-view parts vs the whole call 0 differ at 48 / 49 / 56 / 64 rows under
+ * three launch codes), the gather only copies. Declared by RADIANCE_DS41_CP64=1 (the parts' ops / buffers to 64 rows; unset:
+ * today's declares), taken in process by fn4 ds41_e2 BIT 5 (values 32..63; off: the parts at <= 48 rows as before). Lever EGL
+ * keeps its 48-row buffers (its issue stops at kBiBand). */
+static constexpr int64_t kCp64Rows = 64;
+static std::atomic<int> g_cp64_env{-2}, g_cp64_ok{0}, g_cp64_noted{0};
+static std::atomic<long long> g_cp64_e2{0}, g_cp64_fc{0};
+static bool cp64_declared() {
+    if (g_cp64_env.load(std::memory_order_relaxed) == -2) {
+        const char* e = std::getenv("RADIANCE_DS41_CP64");
+        int unread = -2;
+        g_cp64_env.compare_exchange_strong(unread, e && (!std::strcmp(e, "1") || !std::strcmp(e, "on")) ? 1 : -1);
+    }
+    return g_cp64_env.load(std::memory_order_relaxed) == 1;
+}
+static int64_t cp64_decl_rows(int64_t T) { return std::min<int64_t>(T, cp64_declared() ? kCp64Rows : kBiBand); }
+static bool cp64_now() { return g_cp64_ok.load(std::memory_order_relaxed) && (g_sw_e2.load(std::memory_order_relaxed) & 32); }
+/* the rows a declared part serves now: all of them under bit 5, else the decode band's */
+static int64_t cp64_cap(int64_t declared) { return cp64_now() ? declared : std::min<int64_t>(declared, kBiBand); }
 /* Lever EGL (DRAFTER track 22.11.2026 round 82): an Engram layer's lookup + copy + 1U-E2 part GEMM on lane 1 from a decode
  * pass's head (egl_head; why and the form there). Declared by RADIANCE_DS41_EGL=1 (start value on; with RADIANCE_DS41_E2=1:
  * it needs E2's part form), switched in process by fn4 ds41_e2 BIT 2 (values 4..7; bit 0 stays E2's split, bit 1 FCS); BIT 3
@@ -3780,7 +3805,8 @@ extern "C" int rad_fn4_accepts(const char* name, int value) {
     if (!std::strcmp(name, "ds41_gq"))   /* lever 1U-GQ */
         return value == 0 || (value >= 1 && value <= 3 && g_sw_gq_ok.load(std::memory_order_relaxed)) ? 1 : -1;
     if (!std::strcmp(name, "ds41_e2"))   /* lever 1U-E2 (bit 0) + lever FCS (bit 1) + lever EGL (bit 2): each bit needs its declare */
-        return value >= 0 && value <= 31 && (!(value & 1) || g_sw_e2_ok.load(std::memory_order_relaxed)) &&
+        return value >= 0 && value <= 63 && (!(value & 1) || g_sw_e2_ok.load(std::memory_order_relaxed)) &&
+                       (!(value & 32) || g_cp64_ok.load(std::memory_order_relaxed)) &&   /* lever CP64 (bit 5) */
                        (!(value & 2) || g_fcs_ok.load(std::memory_order_relaxed)) &&
                        (!(value & 12) || egl_declared()) &&   /* EGL (bit 2; bit 3: its token-id ops stay on lane 0): a node
                                                                  * with no Engram layer takes it and issues as before */
@@ -3904,9 +3930,9 @@ extern "C" int rad_fn4_value(const char* name, int* applied) {
         *applied = gq_now();
         return 1;
     }
-    if (!std::strcmp(name, "ds41_e2")) {   /* bit 0 E2, bit 1 FCS, bit 2 EGL, bit 3 EGL's token-id ops on lane 0, bit 4 TEG: what the issue reads */
+    if (!std::strcmp(name, "ds41_e2")) {   /* bit 0 E2, bit 1 FCS, bit 2 EGL, bit 3 EGL's token-id ops on lane 0, bit 4 TEG, bit 5 CP64: what the issue reads */
         *applied = (e2_now() ? 1 : 0) | (fcs_now() ? 2 : 0) | (egl_now() ? 4 | (g_sw_e2.load(std::memory_order_relaxed) & 8) : 0) |
-                   (teg_now() ? 16 : 0);
+                   (teg_now() ? 16 : 0) | (cp64_now() ? 32 : 0);
         return 1;
     }
     if (!std::strcmp(name, "ds41_moe1")) {   /* what the issue reads: 0 where nothing was declared */
@@ -4629,7 +4655,7 @@ static int e2_layer(RadBuilder* b, Model& m, Layer& L, int64_t T, int64_t n, int
     if (ty == m.wty.end() || m.wsc.count(L.e_kv) || n % g.world || ((n / g.world) * 2) % 16) return RAD_OK;
     if ((!std::strcmp(ty->second, "q6_K_il16b") || !std::strcmp(ty->second, "q8_0_il16b") || !std::strcmp(ty->second, "q5_K_il16b")) && (n / g.world) % 16)
         return RAD_OK;   /* Q6IL / Q8IL / Q5IL: whole 16-row tiles */
-    const int64_t P = n / g.world, R = std::min<int64_t>(T, kBiBand), rb = ggml_row_bytes(ty->second, k);
+    const int64_t P = n / g.world, R = cp64_decl_rows(T), rb = ggml_row_bytes(ty->second, k);   /* lever CP64: 64 rows */
     if (rb <= 0) return RAD_OK;
     if (!m.ekv_p) {
         m.ekv_p = decl_b(b, m.nm.f("engram_kv_part"), RAD_BF16, { R, P });
@@ -4637,6 +4663,7 @@ static int e2_layer(RadBuilder* b, Model& m, Layer& L, int64_t T, int64_t n, int
         m.e2_rows = R;
         m.e2_part = P;
         m.e2_rb = rb;
+        if (R > kBiBand) g_cp64_ok.store(1, std::memory_order_relaxed);   /* lever CP64: bit 5 accepted */
     }
     if (m.e2_part != P || m.e2_rb != rb) return RAD_OK;   /* one part shape for the model's Engram layers */
     const rad_op gp = op(b, "gemm_nt_ggml",
@@ -4659,7 +4686,7 @@ static int e2_layer(RadBuilder* b, Model& m, Layer& L, int64_t T, int64_t n, int
  * each output keeps gemm_nt_ggml's per-output sequence (the band's forms give a row the same bytes at any N), and the
  * gather moves the parts' bytes into their columns. */
 static void e2_gemm(RadCtx* x, Model& m, const Layer& L, int64_t n, RadOperand a, RadOperand y) {
-    if (L.e_gemm_p && L.e_gath && n >= 1 && n <= m.e2_rows && e2_now() && !tw_take(m, L.e_gemm)) {   /* P30t: the twin */
+    if (L.e_gemm_p && L.e_gath && n >= 1 && n <= cp64_cap(m.e2_rows) && e2_now() && !tw_take(m, L.e_gemm)) {   /* P30t: the twin; CP64 */
         RadOperand w = RAD_W(L.e_kv);
         w.offset = (int64_t)m.g.rank * m.e2_part * m.e2_rb;   /* u8 elements of the stored rows = bytes */
         w.rows = m.e2_part;
@@ -4668,6 +4695,9 @@ static void e2_gemm(RadCtx* x, Model& m, const Layer& L, int64_t n, RadOperand a
         if (m.g.rank == 0) {
             g_e2_splits.fetch_add(1, std::memory_order_relaxed);
             g_e2_rows.fetch_add(n, std::memory_order_relaxed);
+            if (n > kBiBand && g_cp64_e2.fetch_add(1, std::memory_order_relaxed) == 0)
+                fprintf(stderr, "radiance: deepseek41: lever CP64: the first Engram kv GEMV above %lld rows split (%lld rows)\n",
+                        (long long)kBiBand, (long long)n);
         }
         return;
     }
@@ -5037,7 +5067,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         if (e2_declared() && g.world > 1) DS_TRY(e2_layer(b, m, L, T, (c.hc + 1) * D, H * c.ple_dim));
         /* Lever EGL: this layer's own rows for its lane-1 chain (egl_head), at E2's decode-band rows */
         if (egl_declared() && L.e_gemm_p && L.e_gath && m.e2_rows > 0 && m.e2_part > 0) {
-            const int64_t R = m.e2_rows;
+            const int64_t R = std::min<int64_t>(m.e2_rows, kBiBand);   /* lever CP64: EGL's issue stops at kBiBand */
             L.egl_emb = decl_b(b, nm.f("blk.%d.egl_rows", l), RAD_BF16, { R, H * c.ple_dim }, RAD_BUF_PERSIST, RAD_DOMAIN_HOST);
             L.egl_embd = decl_b(b, nm.f("blk.%d.egl_rows_dev", l), RAD_BF16, { R, H * c.ple_dim }, RAD_BUF_PERSIST);
             L.egl_kvp = decl_b(b, nm.f("blk.%d.egl_kv_part", l), RAD_BF16, { R, m.e2_part }, RAD_BUF_PERSIST);
@@ -6718,7 +6748,7 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
         const auto fty = m.wty.find(d.fc);
         if (fcs_declared() && d.c_fc && g.world > 1 && m.aw == g.world && fty != m.wty.end() && !m.wsc.count(d.fc) &&
             D % g.world == 0 && ((D / g.world) * 2) % 16 == 0) {
-            const int64_t P = D / g.world, R = std::min<int64_t>(T, kBiBand), rb = ggml_row_bytes(fty->second, nt * D);
+            const int64_t P = D / g.world, R = cp64_decl_rows(T), rb = ggml_row_bytes(fty->second, nt * D);   /* lever CP64: 64 rows */
             if (rb > 0) {
                 d.cpart = decl_b(b, nm.f("dspark_ctx_part"), RAD_BF16, { R, P });
                 if (!d.cpart) return RAD_E_INVAL;
@@ -6735,6 +6765,7 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                     d.fc_part = P;
                     d.fc_rb = rb;
                     d.fc_rows = R;
+                    if (R > kBiBand && !ctx->shape_probe) g_cp64_ok.store(1, std::memory_order_relaxed);   /* lever CP64 */
                 }
             }
             if (!ctx->shape_probe) {
@@ -9956,6 +9987,12 @@ static void i11_declare(Model& m, const RadBuildCtx* ctx) {
                         "weight (%lld bytes a row), then all_gather (row %lld), at <= %lld rows\n",
                 e2_now() ? 1 : 0, e2 > 0 ? "declared" : "not declared", e2, eng, (long long)m.e2_part,
                 (long long)(m.e2_part * m.g.world), (long long)m.e2_rb, (long long)m.e2_part, (long long)m.e2_rows);
+    if (cp64_declared())
+        fprintf(stderr, "radiance: deepseek41: lever CP64 (RADIANCE_DS41_CP64, fn4 ds41_e2 bit 5, now %d) %s: the column parts "
+                        "of 1U-E2 (the Engram kv, <= %lld rows) and FCS (the DSpark context pass's main_proj) declared to %lld "
+                        "rows; bit 5 off = the parts at <= %lld rows as before\n",
+                cp64_now() ? 1 : 0, g_cp64_ok.load(std::memory_order_relaxed) ? "declared" : "not declared (no part above 48 rows)",
+                (long long)m.e2_rows, (long long)kCp64Rows, (long long)kBiBand);
 }
 
 /* Lever KVR (ds41-kvr, 12.11.2026): RADIANCE_DS41_KV_REPLICATED=1 declares the prefix-cached groups -- kv_index_r* and
@@ -10215,7 +10252,7 @@ static void dsp_context(RadCtx* x, Model& m, const RadBatch* batch) {
         }
     }
     RAD_ISSUE_N(x, d.c_tab, T, pos, brows(m.cs_a, g.max_ctx));
-    if (d.c_fcp && d.c_fcg && T >= 1 && T <= d.fc_rows && fcs_now()) {   /* lever FCS: this rank's part + the gather */
+    if (d.c_fcp && d.c_fcg && T >= 1 && T <= cp64_cap(d.fc_rows) && fcs_now()) {   /* lever FCS: this rank's part + the gather; CP64 */
         RadOperand w = RAD_W(d.fc);
         w.offset = (int64_t)m.g.rank * d.fc_part * d.fc_rb;   /* u8 elements of the stored rows = bytes */
         w.rows = d.fc_part;
@@ -10224,6 +10261,9 @@ static void dsp_context(RadCtx* x, Model& m, const RadBatch* batch) {
         if (rad_rank(x) == 0) {
             const long long np = g_fcs_passes.fetch_add(1, std::memory_order_relaxed) + 1;
             const long long nr = g_fcs_rows.fetch_add(T, std::memory_order_relaxed) + T;
+            if (T > kBiBand && g_cp64_fc.fetch_add(1, std::memory_order_relaxed) == 0)
+                fprintf(stderr, "radiance: deepseek41: lever CP64: the first context pass above %lld rows split (%lld rows)\n",
+                        (long long)kBiBand, (long long)T);
             if (np == 1 || np % 65536 == 0)
                 fprintf(stderr, "radiance: deepseek41: lever FCS: %lld context passes split, %lld rows (this pass %lld rows)\n", np, nr,
                         (long long)T);
