@@ -3676,6 +3676,60 @@ __device__ __forceinline__ void ds_iwm_load(const uint16_t* kp, int hf, uint4 (&
     }
 }
 
+/* lever IX-LDSM's tile loop over one row's span: UNI reads the staged keys (kl / kmap), else each tile's keys from the cache as the
+ * WMMA form does; the rest is ds41_index_score_wm_kernel<HT, false, 1, KMX>'s loop body, instruction for instruction in order. */
+template <int HT, bool KMX, bool REVK, bool UNI>
+__device__ __forceinline__ void ds_iwm_row(const DsScoreArgs& a, float* srow, long jb, long jend, long reach, long dead, int sr, int lane,
+                                           int hf, const uint4 (&qf)[HT][8], const float (&wh)[HT][8], const uint4* kl,
+                                           const unsigned char* kmap) {
+    constexpr int KP = kIwLdsPad;
+    for (long j0 = jb; j0 < jend; j0 += 16) {
+        if (j0 >= reach) {                           /* wave-uniform: the rest is past the row */
+            if (!a.ni)
+                for (long j = j0 + lane; j < jend; j += 32) srow[j * a.scs] = -kDsInf;
+            break;
+        }
+        const long j = j0 + (lane & 15);
+        bool live = j < jend && j < reach;
+        uint4 kb[8];
+        if constexpr (UNI) {
+            const int el = (int)(j0 - jb) + (lane & 15);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) kb[i] = kl[el * KP + 8 * hf + i];
+            live = live && kmap[el] != 0;
+        } else {
+            const uint16_t* kp = live ? ds_iw_key(a, sr, j) : nullptr;
+            ds_iwm_load<KMX>(kp, hf, kb);
+            live = live && kp != nullptr;
+        }
+        ds_v8f d[HT];
+#pragma unroll
+        for (int t = 0; t < HT; ++t) {
+            d[t] = (ds_v8f)(0.0f);
+#pragma unroll
+            for (int ii = 0; ii < 8; ++ii) {
+                const int i = REVK ? 7 - ii : ii;
+                d[t] = ds_wmma(qf[t][i], kb[i], d[t]);
+            }
+        }
+        /* heads 0-7 in lane L, 8-15 in L^16, then 16-23 back in L and 24-31 in L^16 */
+        float acc = 0.0f;
+#pragma unroll
+        for (int t = 0; t < HT; ++t) {
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                if (t + half > 0) acc = ds_xor16(acc);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const float dot = ds_rbf<1>(d[t][e]);
+                    acc = acc + ds_rbf<1>((dot < 0.0f ? 0.0f : dot) * wh[t][e]);
+                }
+            }
+        }
+        if (hf == 1 && j < jend && !(a.ni && j >= dead)) srow[j * a.scs] = live ? ds_rbf<1>(acc) : -kDsInf;
+    }
+}
+
 template <int HT, bool KMX, int EB, bool REVK>
 __global__ __launch_bounds__(256) void ds41_index_score_ldsm_kernel(DsScoreArgs a) { R4D_IKA_ENTRY();
     constexpr int DM = 128, RPW = kIwLdsRows, KP = kIwLdsPad;
@@ -3704,6 +3758,7 @@ __global__ __launch_bounds__(256) void ds41_index_score_ldsm_kernel(DsScoreArgs 
             else if (s_seq[i] != s) uni = false;
         }
     }
+    uni = __builtin_amdgcn_readfirstlane((int)uni) != 0;   /* the same in every lane: a scalar branch below */
     const long jb = (long)blockIdx.x * EB;
     const long jend = jb + EB < (long)a.C ? jb + EB : (long)a.C;
     const long mb = g0 + (long)wave * RPW;
@@ -3761,51 +3816,9 @@ __global__ __launch_bounds__(256) void ds41_index_score_ldsm_kernel(DsScoreArgs 
                 wh[t][e] = hh < a.H ? ds_rbf<1>(ds_bf(a.w[m * a.wr + (long)hh * a.wc]) * a.wscale) : 0.0f;
             }
         }
-        for (long j0 = jb; j0 < jend; j0 += 16) {
-            if (j0 >= reach) {                       /* wave-uniform: the rest is past the row */
-                if (!a.ni)
-                    for (long j = j0 + lane; j < jend; j += 32) srow[j * a.scs] = -kDsInf;
-                break;
-            }
-            const int el = (int)(j0 - jb) + (lane & 15);
-            const long j = j0 + (lane & 15);
-            bool live = j < jend && j < reach;
-            uint4 kb[8];
-            if (uni) {
-#pragma unroll
-                for (int i = 0; i < 8; ++i) kb[i] = kl[el * KP + 8 * hf + i];
-                live = live && kmap[el] != 0;
-            } else {
-                const uint16_t* kp = live ? ds_iw_key(a, sr, j) : nullptr;
-                ds_iwm_load<KMX>(kp, hf, kb);
-                live = live && kp != nullptr;
-            }
-            ds_v8f d[HT];
-#pragma unroll
-            for (int t = 0; t < HT; ++t) {
-                d[t] = (ds_v8f)(0.0f);
-#pragma unroll
-                for (int ii = 0; ii < 8; ++ii) {
-                    const int i = REVK ? 7 - ii : ii;
-                    d[t] = ds_wmma(qf[t][i], kb[i], d[t]);
-                }
-            }
-            /* heads 0-7 in lane L, 8-15 in L^16, then 16-23 back in L and 24-31 in L^16 */
-            float acc = 0.0f;
-#pragma unroll
-            for (int t = 0; t < HT; ++t) {
-#pragma unroll
-                for (int half = 0; half < 2; ++half) {
-                    if (t + half > 0) acc = ds_xor16(acc);
-#pragma unroll
-                    for (int e = 0; e < 8; ++e) {
-                        const float dot = ds_rbf<1>(d[t][e]);
-                        acc = acc + ds_rbf<1>((dot < 0.0f ? 0.0f : dot) * wh[t][e]);
-                    }
-                }
-            }
-            if (hf == 1 && j < jend && !(a.ni && j >= dead)) srow[j * a.scs] = live ? ds_rbf<1>(acc) : -kDsInf;
-        }
+        /* the tile loop in two instantiations, so the staged one carries no global-key path (uni is workgroup-uniform) */
+        if (uni) ds_iwm_row<HT, KMX, REVK, true>(a, srow, jb, jend, reach, dead, sr, lane, hf, qf, wh, kl, kmap);
+        else ds_iwm_row<HT, KMX, REVK, false>(a, srow, jb, jend, reach, dead, sr, lane, hf, qf, wh, kl, kmap);
     }
 }
 
