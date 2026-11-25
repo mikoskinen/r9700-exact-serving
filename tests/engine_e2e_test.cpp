@@ -2252,6 +2252,51 @@ TEST(a_prompt_resumed_from_the_prefix_cache_returns_what_a_cold_run_does) {
     CHECK_EQ(s.stop(), 0);
 }
 
+/* Qwen loop round 74, QUEUE Q156 (lever SDT's write-back form, RADIANCE_CK_DISK_WB; FINDINGS DEV answer 06:01: write-through into a ring
+ * smaller than the store serves nothing): the tiny Qwen3.5 with a 6-slot keep-all store and snapshots every 64 tokens; one 270-token
+ * conversation, then three others whose snapshots push the first one's out of RAM. With the write-back tier they go to the ring, and a
+ * prompt over the first conversation's 200-token head resumes at a snapshot READ BACK from disk and returns what a cold run does (tokens
+ * and probabilities). NEGATIVE CONTROL: the same sequence without the tier -- the head's snapshots are gone, the hit is cut (fewer
+ * cached tokens) and the answer is still the cold run's. */
+TEST(sdt_wb_a_prompt_resumed_from_a_snapshot_read_back_from_disk_returns_what_a_cold_run_does) {
+    REQUIRE(world().ok);
+    const std::vector<int32_t> head = prompt_ids(7, 200);
+    std::vector<int32_t> a = head, b = head;
+    for (int32_t t : prompt_ids(8, 70)) a.push_back(t);
+    for (int32_t t : prompt_ids(9, 90)) b.push_back(t);
+    json cold;
+    {
+        Server s;
+        REQUIRE(s.start(world().qwen35, kPlain));
+        cold = post(s.port, "/completion", completion(b, 24, 0.0, 0, 3));
+        CHECK_EQ(s.stop(), 0);
+    }
+    REQUIRE(cold.contains("completion_probabilities"));
+    const std::string ring = "/tmp/sdtwb-e2e-" + std::to_string((long)::getpid()) + ".bin";
+    int64_t cached[2] = { -1, -1 };
+    for (int arm = 0; arm < 2; ++arm) {   /* 0 the write-back tier (low-water mark 2), 1 no tier */
+        std::vector<std::string> env;
+        if (arm == 0) env = { "RADIANCE_CK_DISK=" + ring + ":0.01", "RADIANCE_CK_DISK_WB=2" };
+        Server s;
+        REQUIRE(s.start(world().qwen35, { "--num-speculative-tokens", "0", "--checkpoint-interval", "64", "--checkpoint-slots", "6",
+                                          "--checkpoint-policy", "keep-all", "--max-num-seqs", "2" }, env));
+        (void)post(s.port, "/completion", completion(a, 24, 0.0, 0, 3));
+        for (int k = 0; k < 3; ++k) (void)post(s.port, "/completion", completion(prompt_ids(20 + (uint64_t)k, 270), 24, 0.0, 0, 3));
+        const json r = post(s.port, "/completion", completion(b, 24, 0.0, 0, 3));
+        cached[arm] = timing(r, "cache_n");
+        CHECK(tokens_of(r) == tokens_of(cold));
+        CHECK(r["completion_probabilities"] == cold["completion_probabilities"]);
+        CHECK_EQ(s.stop(), 0);
+        if (arm == 0) CHECK(has(s.log, "snapshot disk tier (lever SDT, write-back, Q156)"));
+        if (arm == 0 && !(cached[0] >= 64 && cached[0] <= 200))
+            fprintf(stderr, "    write-back arm cached %lld; log tail:\n%s\n", (long long)cached[0], tail(s.log, 30).c_str());
+    }
+    ::unlink(ring.c_str());
+    CHECK(cached[0] >= 64);
+    CHECK(cached[0] <= 200);
+    CHECK(cached[1] < cached[0]);   /* without the tier the head's snapshot is gone */
+}
+
 /* What a -v server's block drafter proposed ("drafter 'dflash2': sequence N proposes t1 .. tk"),
  * by request in the order they were sent: the server numbers requests consecutively, and the
  * first one proposes in every case below. Read after stop(), so every line is in. */
