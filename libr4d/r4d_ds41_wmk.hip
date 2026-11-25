@@ -2536,6 +2536,36 @@ int r4d_gg_wkpf_run_il(RadStream s, int ty, bool f32out, const uint16_t* x, long
     if (f32out) return R4D_EMIT(s, (gg_pf_kernel<GG_Q6_K, 3, 2, 8, float, 0, 17>), grid, dim3(256), lds, A);
     return R4D_EMIT(s, (gg_pf_kernel<GG_Q6_K, 3, 2, 8, uint16_t, 0, 17>), grid, dim3(256), lds, A);
 }
+/* Lever HPF (round 197): the IL q6_K head (f32 out) in another IL prefill geometry -- MT 16-row tiles a block (the kernel runs the live
+ * tiles only), NT column tiles a wave, WN waves; FI 17 (folds interleaved + IL) as form 326. r197d prices them against 326 and the served
+ * decode codes at 1..64 rows (the head's 32320 x 5120 rank shard). */
+template <int MT, int NT, int WN>
+static int wkpf_il_head_f(RadStream s, const GgTiledArgs& A) {
+    const dim3 grid((unsigned)((A.M + 16 * MT - 1) / (16 * MT)), (unsigned)((A.N + 16 * NT * WN - 1) / (16 * NT * WN)));
+    if (grid.y > 65535u) return R4D_WK_DECLINE;
+    g_wkpf_last.store(pf_code(MT, NT, WN, 1, 0) + 16000, std::memory_order_relaxed);
+    return R4D_EMIT(s, (gg_pf_kernel<GG_Q6_K, MT, NT, WN, float, 0, 17>), grid, dim3(32 * WN), pf_lds<GG_Q6_K>(MT), A);
+}
+int r4d_gg_wkpf_run_il_head(RadStream s, int form, const uint16_t* x, long long x_ld, int x_al, const uint8_t* w, void* y, long long y_ld,
+                            long long M, long long N, long long K) {
+    if (form == 326 || r4d_gg_wk_cif_for(GG_Q6_K, K)) return r4d_gg_wkpf_run_il(s, GG_Q6_K, true, x, x_ld, x_al, w, y, y_ld, M, N, K);
+    if (!x_al || K % (2 * kWmS) || M < 1 || M > 0x7fffffff || N > 0x7fffffff || N % 16) return R4D_WK_DECLINE;
+    GgTiledArgs A{};
+    A.x = x; A.x_ld = x_ld;
+    A.w = w; A.wtab = nullptr; A.w_ld = K / kWmS * kIl6R; A.w_es = 0;
+    A.y = y; A.y_ld = y_ld;
+    A.M = (int)M; A.N = (int)N; A.K = (int)K;
+    A.x_al = 1; A.tab_bytes = 0;
+    switch (form) {
+    case 226: return wkpf_il_head_f<2, 2, 8>(s, A);
+    case 126: return wkpf_il_head_f<1, 2, 8>(s, A);
+    case 316: return wkpf_il_head_f<3, 1, 8>(s, A);
+    case 216: return wkpf_il_head_f<2, 1, 8>(s, A);
+    case 325: return wkpf_il_head_f<3, 2, 4>(s, A);
+    case 315: return wkpf_il_head_f<3, 1, 4>(s, A);
+    default: return R4D_WK_DECLINE;
+    }
+}
 extern "C" int r4d_gg_wkpf_last() { return g_wkpf_last.load(std::memory_order_relaxed); }
 extern "C" void r4d_gg_wkpf_ts(int v) { g_wkpf_ts = v == 1 || v == 2 ? v : 0; }
 extern "C" void r4d_gg_wkpf_follow(int on) { g_wkpf_follow = on ? 1 : 0; }

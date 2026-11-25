@@ -45,6 +45,11 @@ int r4d_gg_wk_run_il(RadStream s, int code, int ty, bool f32out, int nm, const u
                      long long K, const GgWkFold* fo);
 int r4d_gg_wkpf_run_il(RadStream s, int ty, bool f32out, const uint16_t* x, long long x_ld, int x_al, const uint8_t* w, void* y,
                        long long y_ld, long long M, long long N, long long K);
+/* Lever HPF (DRAFTER track 25.11.2026 round 197): the tile-interleaved q6_K HEAD (f32 out) in the IL prefill form `form` = 100 MT + 10 NT +
+ * WN / 4 + 4 (folds interleaved; 326 = r4d_gg_wkpf_run_il's form, 226 / 126 / 316 / 216 / 325 / 315 the others built here); under lever CIF
+ * the form is 326 (its only CIF instance). Every form computes the part order: the same bytes. */
+int r4d_gg_wkpf_run_il_head(RadStream s, int form, const uint16_t* x, long long x_ld, int x_al, const uint8_t* w, void* y, long long y_ld,
+                            long long M, long long N, long long K);
 
 /* Lever HSS (DRAFTER track 24.11.2026 round 195): G2's half-slab staging on the tile-interleaved weights (r4d_ds41_wmk.hip); set by
  * fn4 ds41_wmk + 100 x mask (r4d_ds41_ggml.hip; mask: 1 q5_K / q6_K KP 4, 2 KP 1 NM 2, 4 KP 1 NM 3, 8 q8_0), else
