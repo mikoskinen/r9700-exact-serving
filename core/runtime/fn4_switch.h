@@ -866,6 +866,12 @@
  *                   (SP's part reads) takes the PF2 form below 512 rows too, where its band holds the planes; the same bytes
  *                   (PF2 = the wide form at one split); 0 today                                   RADIANCE_FN4_HC_PINPF2
  *
+ *   hc_plane        libr4d (rad_fn4_switch; Qwen loop round 88 lever HPR, QUEUE Q177): N 1..4 = PF2's decoded weight planes
+ *                   (the prologue's mix_down fragment plane + mix_up bf16, the weights' bytes alone under hc_readv bit 3)
+ *                   kept in N slots a (device, stream) of libr4d's own memory, keyed by the weights: a read whose planes a
+ *                   slot holds skips the decode (a pipelined step reads each connection once a piece: at span 2 every
+ *                   plane twice in a row); never while a tape is captured; the same bytes; 0 today RADIANCE_FN4_HC_PLANE
+ *
  *   resume_cold     core scheduler (15.11.2026, qwen/EXACT-PRESSURE.md): a prefix hit answers as a cold run -- 1: the hit
  *                   resumes only at a snapshot where this prompt's idle cold prefill starts a chunk (Scheduler::cold_starts:
  *                   its own pieces from 0 with the alone span, keep_at 0), the deepest such at or below the hit
@@ -1138,6 +1144,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kChainRows,     /* IDEAS track lever CRW: libr4d, families chained past the 32-row rule (mask) */
               kDraftDcap2,    /* Qwen loop round 74 lever DLT: the scheduler, DLH's hold at a THIRD depth from more decode rows */
               kDraftVconf,    /* Qwen loop round 87 lever VCF: the engine + scheduler, VBA's survival from the MTP head's own per-step scores */
+              kHcPlane,       /* Qwen loop round 88 lever HPR: libr4d, PF2's decoded weight planes kept in N slots (0 = today) */
               kSwitches };
 static constexpr int kQwenFirst = kNoRoute;
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it

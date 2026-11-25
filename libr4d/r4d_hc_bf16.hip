@@ -64,6 +64,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <dlfcn.h>   // Qwen loop round 88 lever HPR: the core's rad_tape_capturing (dlsym RTLD_DEFAULT)
 #include "r4d.h"
 #include "r4d_emit.h"
 #include "r4d_chain.h"
@@ -8580,6 +8581,118 @@ static inline long long hc_u_rows(long long M, long long lr, long long hc) {
     return (M >= kPf2MinRows && pf2 > M) ? pf2 : M;
 }
 
+/* Qwen loop round 88, lever HPR (fn4 hc_plane, RADIANCE_FN4_HC_PLANE at start; QUEUE Q177): PF2's weight planes kept.
+ * The prologue (hc_pf2_prep_kernel) decodes a connection's mix_down (+ inject weights) into the WMMA fragment plane and
+ * mix_up E4M3 -> bf16; on the served stack (hc_readv bit 3: the norm scales are already in `scale`) it does nothing else,
+ * so its output depends on the WEIGHTS ALONE. A pipelined step reads every connection once a piece (step_pipelined: the
+ * pre-mixer connection for p = 0 .. K - 1 back to back, the pre-MoE one piece by piece beside the MoE), so at span 2 each
+ * plane is decoded twice in a row (q5co: 194 prologues a 4,096-row piece, 97 connections; 116 us p50 each beside the
+ * pushes). N > 0 keeps the last N decoded planes in device slots of this (device, stream) -- libr4d's own memory, one
+ * hipMalloc of N x the plane at the first PF2 read -- keyed by the weights (mix_down / mix_up / inject_w pointers, their
+ * pitches, HN, lowrank, the fold, the dtype): a read whose planes a slot holds skips the decode (the prologue keeps only
+ * its norm-scale blocks, if any) and its down product / up-mix read the slot; a miss decodes into the least recently
+ * used slot. The slot bytes are the bytes the prologue writes into `u` today (the same kernel on the same weights), so
+ * every output byte is today's. Ordering: hc_* rows are stream-ordered (rad_kernel_concurrent excludes them), live
+ * dispatches keep the barrier bit, so a slot's decode precedes its readers and its next decode follows them. Tapes: the
+ * lever engages only while no tape is being captured (the core's rad_tape_capturing): a recorded pass decodes into `u`
+ * as today and its play touches no slot, so a slot's tag never goes stale (weights do not move after load). 0 = today;
+ * -1 until the environment is read. */
+static std::atomic<int> g_hc_plane{-1};
+static int hc_plane() {
+    int v = g_hc_plane.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("RADIANCE_FN4_HC_PLANE");
+        int on = (e && *e) ? std::atoi(e) : 0;
+        if (on < 0) on = 0;
+        if (on > 4) on = 4;
+        int want = -1;
+        g_hc_plane.compare_exchange_strong(want, on, std::memory_order_relaxed);
+        v = g_hc_plane.load(std::memory_order_relaxed);
+    }
+    return v;
+}
+struct HprKey {
+    const void* down; const void* up; const void* injw;
+    long dld, uld, HN, lr, ncol; bool f8;
+    bool operator==(const HprKey& o) const {
+        return down == o.down && up == o.up && injw == o.injw && dld == o.dld && uld == o.uld && HN == o.HN &&
+               lr == o.lr && ncol == o.ncol && f8 == o.f8;
+    }
+};
+struct HprSet {
+    int dev = -1; RadStream s = nullptr;
+    unsigned char* base = nullptr; long long slot_bytes = 0; int nslots = 0;
+    HprKey key[4]; bool valid[4] = { false, false, false, false }; unsigned long long used[4] = { 0, 0, 0, 0 };
+    unsigned long long tick = 0;
+};
+static std::mutex g_hpr_mu;
+static HprSet g_hpr_sets[32];
+static int g_hpr_nsets = 0;
+static std::atomic<long long> g_hpr_hits{0}, g_hpr_decodes{0}, g_hpr_capture{0}, g_hpr_nomem{0};
+static std::atomic<int> g_hpr_untaped{0};   /* r4d_selftest: no tapes in this process */
+static bool hpr_capturing() {
+    using CapFn = int (*)(void);
+    static CapFn cap = [] { return (CapFn)dlsym(RTLD_DEFAULT, "rad_tape_capturing"); }();
+    if (cap) return cap() != 0;
+    return g_hpr_untaped.load(std::memory_order_relaxed) == 0;   /* no tape query: only where no pass is recorded */
+}
+/* The slot for these weights on (this device, `s`): returns it and sets *hit when it already holds their planes; nullptr
+ * (today's `u`) when the lever is off, a tape is open, the memory is not there or the planes do not fit a slot. */
+static unsigned char* hpr_take(RadStream s, const HprKey& k, long long need, bool* hit) {
+    *hit = false;
+    const int ns = hc_plane();
+    if (ns <= 0) return nullptr;
+    if (hpr_capturing()) { g_hpr_capture.fetch_add(1, std::memory_order_relaxed); return nullptr; }
+    int dev = -1;
+    if (hipGetDevice(&dev) != hipSuccess) return nullptr;
+    std::lock_guard<std::mutex> lk(g_hpr_mu);
+    HprSet* st = nullptr;
+    for (int i = 0; i < g_hpr_nsets; ++i)
+        if (g_hpr_sets[i].dev == dev && g_hpr_sets[i].s == s) { st = &g_hpr_sets[i]; break; }
+    if (!st) {
+        if (g_hpr_nsets >= (int)(sizeof(g_hpr_sets) / sizeof(g_hpr_sets[0]))) return nullptr;
+        st = &g_hpr_sets[g_hpr_nsets++];
+        st->dev = dev; st->s = s;
+    }
+    if (!st->base) {
+        if (st->slot_bytes < 0) return nullptr;   /* refused once: no retry */
+        const long long sb = (need + 255) / 256 * 256;
+        void* p = nullptr;
+        /* the slots the switch asks for at the first PF2 read (a later larger value uses these) */
+        if (hipMalloc(&p, (size_t)(sb * ns)) != hipSuccess || !p) {
+            (void)hipGetLastError();
+            st->slot_bytes = -1;
+            g_hpr_nomem.fetch_add(1, std::memory_order_relaxed);
+            std::fprintf(stderr, "radiance: libr4d: lever HPR (hc_plane %d): no device memory for %d x %lld bytes of plane slots on "
+                                 "device %d: PF2 reads decode into `u` as today\n", ns, ns, sb, dev);
+            return nullptr;
+        }
+        st->base = (unsigned char*)p; st->slot_bytes = sb; st->nslots = ns;
+        static std::atomic<int> said{0};
+        if (said.exchange(1) == 0)
+            std::fprintf(stderr, "radiance: libr4d: lever HPR (hc_plane %d): PF2's weight planes kept in %d slots of %lld bytes "
+                                 "a (device, stream), allocated at the first PF2 read; a read whose planes a slot holds skips the "
+                                 "decode (the same bytes)\n", ns, ns, sb);
+    }
+    if (need > st->slot_bytes) return nullptr;
+    const int use = ns < st->nslots ? ns : st->nslots;
+    ++st->tick;
+    for (int i = 0; i < use; ++i)
+        if (st->valid[i] && st->key[i] == k) {
+            st->used[i] = st->tick; *hit = true;
+            g_hpr_hits.fetch_add(1, std::memory_order_relaxed);
+            return st->base + (long long)i * st->slot_bytes;
+        }
+    int v = 0;
+    for (int i = 0; i < use; ++i) {
+        if (!st->valid[i]) { v = i; break; }
+        if (st->used[i] < st->used[v]) v = i;
+    }
+    st->key[v] = k; st->valid[v] = true; st->used[v] = st->tick;
+    g_hpr_decodes.fetch_add(1, std::memory_order_relaxed);
+    return st->base + (long long)v * st->slot_bytes;
+}
+
 /* The PF2 form: prologue, down product, reduce, up product and mix, codes. `wsp` is the plane
  * space (the `u` buffer); the caller has checked it holds pf2_plane_bytes() and that hc is 4.
  * Returns a RAD code. */
@@ -8594,6 +8707,11 @@ static int hc_pf2_launch(bool f8, bool i8, const unsigned short* h, const float*
                          bool zsplit = false) {
     const long HN  = (long)hc * n;
     const long ntt = (ncol + 15) / 16;                        /* plane n-tiles */
+    /* lever HPR: a kept plane of these weights, or the slot to decode them into (nullptr: `u` as today) */
+    bool hpr_hit = false;
+    if (unsigned char* sl = hpr_take(s, HprKey{ down, up, injw, dld, uld, HN, lr, ncol, f8 },
+                                     pf2_plane_bytes(HN, lr, ntt, f8), &hpr_hit))
+        wsp = sl;
     uint4* const          plane = (uint4*)wsp;
     unsigned short* const udec  = f8 ? (unsigned short*)(wsp + ntt * 16 * HN * 2) : nullptr;
     const unsigned short* ubf   = f8 ? udec : (const unsigned short*)up;
@@ -8602,6 +8720,7 @@ static int hc_pf2_launch(bool f8, bool i8, const unsigned short* h, const float*
     const long work = ntt * (HN / 16) * kWave + (udec ? HN * (lr / 8) : 0);
     long ndec = (work + kThreads - 1) / kThreads;
     if (ndec > 512) ndec = 512;
+    if (hpr_hit) ndec = 0;   /* lever HPR: the slot holds these planes -- only the norm-scale blocks (if any) run */
     const int stg = g_hc_pf2_stages.load(std::memory_order_relaxed);
     const bool r32 = (hc_readv() & 2) != 0;
     /* fn4 hc_readv bit 2: the norm scales in the down product (whole-stream K chunks only); the prologue then
@@ -8609,7 +8728,7 @@ static int hc_pf2_launch(bool f8, bool i8, const unsigned short* h, const float*
      * stored them), so neither computes them and the prologue decodes the planes alone. */
     const bool fsc = !sc_ready && (hc_readv() & 4) != 0 && kc % n == 0;
     const long nnb_p = (fsc || sc_ready) ? 0 : nnb;
-    if (stg & 1)
+    if ((stg & 1) && nnb_p + ndec > 0)   /* lever HPR: a kept plane under sc_ready / fsc launches no prologue */
     hipLaunchKernelGGL(hc_pf2_prep_kernel, dim3((unsigned)(nnb_p + ndec)), dim3(kThreads), 0,
                        (hipStream_t)s, h, scale, rows, n, hc, hrow, eps, nnb_p, down, dld, f8, injw,
                        (const unsigned char*)up, uld, plane, udec, lr, ncol, ntt);
@@ -9975,6 +10094,39 @@ extern "C" void r4d_hc_mix_ctr_release() {
 extern "C" void r4d_hc_read_pinpf2(int on) { g_hc_pinpf2.store(on > 0 ? 1 : 0, std::memory_order_relaxed); }
 extern "C" void r4d_hc_upmix(int v) { g_hc_upmix.store((v < 0 || v > 15 || (v & 7) > 5) ? 0 : v, std::memory_order_relaxed); }
 extern "C" void r4d_hc_pf2_stages(int m) { g_hc_pf2_stages.store(m <= 0 ? 31 : (m & 31), std::memory_order_relaxed); }
+/* Qwen loop round 88 lever HPR (test hooks, r4d_selftest --hcplane): r4d_hc_plane_set(N) slots (0 off, 1..4), as fn4 hc_plane;
+ * r4d_hc_plane_untaped(1): this process records no tape (the selftest has no rad_tape_capturing), so the lever may engage;
+ * r4d_hc_plane_reset(poison): every slot's tag dropped (poison 0), or (poison 1, the NEGATIVE CONTROL) every kept slot's bytes
+ * overwritten with 0x3c while its tag stays -- a hit must then read the poison; r4d_hc_plane_stats(out[4]): hits, decodes,
+ * reads a tape kept on `u`, slot allocations refused. Device idle only (reset / poison synchronise the device). */
+extern "C" void r4d_hc_plane_set(int n) { g_hc_plane.store(n < 0 ? 0 : (n > 4 ? 4 : n), std::memory_order_relaxed); }
+extern "C" void r4d_hc_plane_untaped(int on) { g_hpr_untaped.store(on ? 1 : 0, std::memory_order_relaxed); }
+extern "C" void r4d_hc_plane_reset(int poison) {
+    std::lock_guard<std::mutex> lk(g_hpr_mu);
+    int cur = -1;
+    (void)hipGetDevice(&cur);
+    for (int i = 0; i < g_hpr_nsets; ++i) {
+        HprSet& st = g_hpr_sets[i];
+        if (!st.base) continue;
+        if (poison) {
+            (void)hipSetDevice(st.dev);
+            (void)hipDeviceSynchronize();
+            for (int k = 0; k < st.nslots; ++k)
+                if (st.valid[k]) (void)hipMemset(st.base + (long long)k * st.slot_bytes, 0x3c, (size_t)st.slot_bytes);
+            (void)hipDeviceSynchronize();
+        } else {
+            for (int k = 0; k < 4; ++k) { st.valid[k] = false; st.used[k] = 0; }
+        }
+    }
+    if (cur >= 0) (void)hipSetDevice(cur);
+}
+extern "C" void r4d_hc_plane_stats(long long* out) {
+    if (!out) return;
+    out[0] = g_hpr_hits.load(std::memory_order_relaxed);
+    out[1] = g_hpr_decodes.load(std::memory_order_relaxed);
+    out[2] = g_hpr_capture.load(std::memory_order_relaxed);
+    out[3] = g_hpr_nomem.load(std::memory_order_relaxed);
+}
 /* qfn-on-ds Q17 (bench only): the per-block phase timeline (g_hc_tlp's note). r4d_hc_tl(1) on, r4d_hc_tl_reset() zeroes the
  * records before a launch, r4d_hc_tl_read(out, region, max) copies min(max, 2048) records of 8 words of a region (0 A', 1 B3)
  * after it; a block that did not run reads 0. */
@@ -10141,6 +10293,15 @@ extern "C" int r4d_fn4_switch_fn(const char* name, int value) {
     if (!std::strcmp(name, "hc_pinpf2")) {   /* fn4 SP-serial: pinned parts below kPf2MinRows through PF2 */
         if (value < 0 || value > 1) return -1;
         g_hc_pinpf2.store(value, std::memory_order_relaxed);
+        return 1;
+    }
+    if (!std::strcmp(name, "hc_plane")) {   /* Qwen loop round 88 lever HPR: PF2's weight planes kept in N slots (0 = today) */
+        if (value < 0 || value > 4) return -1;
+        g_hc_plane.store(value, std::memory_order_relaxed);
+        static std::atomic<int> said{0};
+        if (value > 0 && said.exchange(1) == 0)
+            std::fprintf(stderr, "radiance: libr4d: lever HPR (hc_plane %d): PF2 reads keep their weight planes in %d slots a "
+                                 "(device, stream) outside a tape; a kept plane's decode is skipped (the same bytes)\n", value, value);
         return 1;
     }
     if (!std::strcmp(name, "hc_upmix")) {

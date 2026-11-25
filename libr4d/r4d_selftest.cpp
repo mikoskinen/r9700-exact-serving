@@ -183,6 +183,10 @@ struct Plugin {
     void (*hrf_hc)(int) = nullptr;         /* optional (qfn-on-ds lever HRF, round 44: r4d_hc_rf, the row floor; 0 off) */
     void (*upmix_hc)(int) = nullptr;       /* optional (fn4 hc_upmix) */
     void (*pinpf2_hc)(int) = nullptr;      /* optional (fn4 SP-serial hc_pinpf2) */
+    void (*plane_set_hc)(int) = nullptr;   /* optional (Qwen loop round 88 lever HPR: r4d_hc_plane_*) */
+    void (*plane_untaped_hc)(int) = nullptr;
+    void (*plane_reset_hc)(int) = nullptr;
+    void (*plane_stats_hc)(long long*) = nullptr;
     void (*release_hc_ctr)() = nullptr;     /* optional (fn4): free the mix-counter slots */
     void (*pin_qsel)(int) = nullptr;
     void (*pin_mla)(int) = nullptr;
@@ -280,6 +284,10 @@ static bool load(Plugin* pl, const char* path) {
     pl->hrf_hc = (void (*)(int))dlsym(pl->h, "r4d_hc_rf");
     pl->upmix_hc = (void (*)(int))dlsym(pl->h, "r4d_hc_upmix");
     pl->pinpf2_hc = (void (*)(int))dlsym(pl->h, "r4d_hc_read_pinpf2");
+    pl->plane_set_hc = (void (*)(int))dlsym(pl->h, "r4d_hc_plane_set");
+    pl->plane_untaped_hc = (void (*)(int))dlsym(pl->h, "r4d_hc_plane_untaped");
+    pl->plane_reset_hc = (void (*)(int))dlsym(pl->h, "r4d_hc_plane_reset");
+    pl->plane_stats_hc = (void (*)(long long*))dlsym(pl->h, "r4d_hc_plane_stats");
     pl->release_hc_ctr = (void (*)())dlsym(pl->h, "r4d_hc_mix_ctr_release");
     okall &= sym(pl->h, "r4d_qsa_select_pin_form", &pl->pin_qsel);
     okall &= sym(pl->h, "r4d_mla_matrix_pin_form", &pl->pin_mla);
@@ -26096,6 +26104,153 @@ static void hc_spq_check(const Plugin& pl, int mask) {
     (void)hipStreamDestroy(hs);
 }
 
+/* Qwen loop round 88 lever HPR (--hcplane): PF2's weight planes kept in slots (fn4 hc_plane). hc_read_e4m3 at Qwen3.8-Flash-Next's
+ * shape (n 2560, hc 4, lowrank 320, M band 2048) at 1,024 rows (the PF2 form) over THREE weight sets in the engine's order
+ * (each connection read twice in a row, then another): W0 W0 W1 W1 W0 W0 W2 W2 W1. Reference = the lever off; then 4 / 2 / 1
+ * slots from empty tags: every output byte (x, inj, int8 codes + scales, rotated codes + scales) of every read = the
+ * reference's, and the hit / decode counts = the LRU's (1 slot: 4 / 5, 2 slots: 5 / 4, 4 slots: 6 / 3). Two arms: the served
+ * form (hc_readv 363 + the write's norm scales `ss`: the prologue decodes the planes alone, so a hit launches none) and
+ * hc_readv 331 without `ss` (the prologue keeps its scale blocks on a hit). NEGATIVE CONTROL: every kept slot poisoned with
+ * its tag kept -> the next hit must differ from the reference (the hit reads the slot); tags dropped -> the read decodes
+ * again and equals it. */
+static void hc_plane_check(const Plugin& pl) {
+    const RadKernelInfo* r = find(pl, "hc_read_e4m3");
+    if (!r || !pl.readv_hc || !pl.norm_hc_wave || !pl.upmix_hc || !pl.plane_set_hc || !pl.plane_reset_hc || !pl.plane_stats_hc ||
+        !pl.plane_untaped_hc) { skip("HPR plane slots", "row absent or no r4d_hc_plane_* hooks"); return; }
+    const int64_t n = 2560, hc = 4, lr = 320, HN = hc * n, grp = 128, nkb = n / grp, MB = 2048, H = 1024;
+    const int64_t dld = r4d_hc8::row_bytes(HN, r4d_hc8::down_group(HN));
+    const int64_t uld = r4d_hc8::row_bytes(lr, r4d_hc8::up_group(lr));
+    uint64_t rs = 0x2545F4914F6CDD1Dull;
+    auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; };
+    std::vector<uint16_t> hh((size_t)(H * HN));
+    for (auto& v : hh) v = h_to_bf16((float)((int)(rnd() % 2001) - 1000) / 400.0f);
+    std::vector<float> wg((size_t)HN);
+    for (auto& v : wg) v = (float)((int)(rnd() % 201) - 100) / 1000.0f;
+    auto plane = [&](int64_t rows, int64_t K, int64_t G, int64_t ld) {
+        std::vector<uint8_t> b((size_t)(rows * ld), 0);
+        for (int64_t r0 = 0; r0 < rows; ++r0) {
+            uint8_t* row = b.data() + r0 * ld;
+            for (int64_t k = 0; k < K; ++k) row[k] = (uint8_t)(8 + rnd() % 111) | ((rnd() & 1) ? 0x80u : 0u);
+            float* sc = (float*)(row + K);
+            for (int64_t g = 0; g < K / G; ++g) sc[g] = 0.002f + 0.004f * (float)(rnd() % 1000) / 1000.0f;
+        }
+        return b;
+    };
+    void *d_dn[3], *d_up[3], *d_iw[3];
+    for (int s = 0; s < 3; ++s) {
+        std::vector<uint8_t> down = plane(lr, HN, r4d_hc8::down_group(HN), dld);
+        std::vector<uint8_t> up   = plane(HN, lr, r4d_hc8::up_group(lr), uld);
+        std::vector<uint16_t> injw((size_t)(hc * HN));
+        for (auto& v : injw) v = h_to_bf16((float)((int)(rnd() % 201) - 100) / 50000.0f);
+        d_dn[s] = dalloc(down.size()); d_up[s] = dalloc(up.size()); d_iw[s] = dalloc(injw.size() * 2);
+        if (!d_dn[s] || !d_up[s] || !d_iw[s]) { ok("HPR plane slots", false, "hipMalloc failed"); return; }
+        st_memcpy(d_dn[s], down.data(), down.size(), hipMemcpyHostToDevice);
+        st_memcpy(d_up[s], up.data(), up.size(), hipMemcpyHostToDevice);
+        st_memcpy(d_iw[s], injw.data(), injw.size() * 2, hipMemcpyHostToDevice);
+    }
+    std::vector<float> ssv((size_t)(H * 8));
+    for (auto& v : ssv) v = 0.25f + (float)(rnd() % 1000) / 1000.0f;
+    const size_t xb = (size_t)(H * n * 2), ib = (size_t)(H * hc * 2), qb = (size_t)(H * n), sb = (size_t)(H * nkb * 4);
+    void* d_h = dalloc(hh.size() * 2);  void* d_w = dalloc(wg.size() * 4); void* d_ss = dalloc(ssv.size() * 4);
+    void *ox = dalloc(xb), *oi = dalloc(ib), *oq = dalloc(qb), *oqs = dalloc(sb), *orq = dalloc(qb), *ors = dalloc(sb);
+    if (!d_h || !d_w || !d_ss || !ox || !oi || !oq || !oqs || !orq || !ors) { ok("HPR plane slots", false, "hipMalloc failed"); return; }
+    st_memcpy(d_h, hh.data(), hh.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_w, wg.data(), wg.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_ss, ssv.data(), ssv.size() * 4, hipMemcpyHostToDevice);
+    hipStream_t hs = nullptr;
+    if (hipStreamCreate(&hs) != hipSuccess) { ok("HPR plane slots", false, "stream"); return; }
+    void* scr = nullptr; int64_t scr_b = 0;
+    /* one read of weight set `ws`; its outputs as one host vector */
+    auto read = [&](int ws, bool ss, std::vector<uint8_t>* out) {
+        for (auto [p, b] : { std::pair<void*, size_t>{ ox, xb }, { oi, ib }, { oq, qb }, { oqs, sb }, { orq, qb }, { ors, sb } })
+            st_memset(p, 0xa5, b);
+        std::vector<RadTensor> ts = {
+            T(d_h, RAD_BF16, { H, HN }),            T(d_w, RAD_F32, { HN }),
+            T(d_dn[ws], RAD_F8E4M3, { lr, HN }),    T(d_up[ws], RAD_F8E4M3, { HN, lr }),
+            T(d_iw[ws], RAD_BF16, { hc, HN }),      T(ox, RAD_BF16, { H, n }),
+            T(oi, RAD_BF16, { H, hc }),             T(oq, RAD_I8, { H, n }),
+            T(oqs, RAD_F32, { H, nkb }),            T(orq, RAD_F8E4M3, { H, n }),
+            T(ors, RAD_F32, { H, nkb }),
+        };
+        if (ss) ts.push_back(T(d_ss, RAD_F32, { H, 8 }));
+        std::vector<RadParam> ps = {
+            PI("M", MB), PI("n", n), PI("hc", hc), PI("lowrank", lr), PF("eps", 1e-6),
+            PS("dtype", "bf16"), PF("wadd", 1.0), PI("inject", 1), PI("group", grp),
+            PI("rotate", 1), PS("mix", "e4m3"),
+        };
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ps.data(); a.n_p = (int)ps.size();
+        if (r->scratch) {
+            const int64_t need = r->scratch(&a);
+            if (need > scr_b) { scr = dalloc((size_t)need); scr_b = scr ? need : 0; }
+            a.scratch = scr; a.scratch_bytes = scr_b;
+            if (scr) st_memset(scr, 0x5a, (size_t)scr_b);   /* `u` holds no plane a hit could borrow by accident */
+        }
+        if (r->launch(&a, (RadStream)hs) != RAD_OK || st_stream_sync(hs) != hipSuccess) return false;
+        out->clear();
+        for (auto [p, b] : { std::pair<void*, size_t>{ ox, xb }, { oi, ib }, { oq, qb }, { oqs, sb }, { orq, qb }, { ors, sb } }) {
+            const size_t o0 = out->size();
+            out->resize(o0 + b);
+            st_memcpy(out->data() + o0, p, b, hipMemcpyDeviceToHost);
+        }
+        return true;
+    };
+    static const int kSeq[] = { 0, 0, 1, 1, 0, 0, 2, 2, 1 };
+    constexpr int kN = (int)(sizeof(kSeq) / sizeof(kSeq[0]));
+    pl.plane_untaped_hc(1);
+    for (int arm = 0; arm < 2; ++arm) {
+        const bool ss = arm == 0;
+        pl.readv_hc(ss ? 363 : 331); pl.norm_hc_wave(1); pl.upmix_hc(5);
+        pl.plane_set_hc(0);
+        std::vector<std::vector<uint8_t>> ref(kN);
+        bool okr = true;
+        for (int i = 0; i < kN; ++i) okr = okr && read(kSeq[i], ss, &ref[(size_t)i]);
+        if (!okr) { ok(fmt("HPR plane slots, arm %d", arm).c_str(), false, "reference launch refused"); continue; }
+        size_t refdiff = 0;   /* the weight sets give different outputs (else the comparison could not see a wrong slot) */
+        for (size_t b = 0; b < ref[0].size(); ++b) refdiff += ref[0][b] != ref[2][b];
+        for (int slots : { 4, 2, 1 }) {   /* 4 first: the slots are allocated at the first read the lever takes */
+            pl.plane_reset_hc(0);
+            pl.plane_set_hc(slots);
+            long long s0[4] = {}, s1[4] = {};
+            pl.plane_stats_hc(s0);
+            int same = 0; std::string bad; std::vector<uint8_t> got;
+            for (int i = 0; i < kN; ++i) {
+                if (!read(kSeq[i], ss, &got)) { bad += fmt(" read %d refused", i); continue; }
+                size_t d = 0;
+                for (size_t b = 0; b < got.size(); ++b) d += got[b] != ref[(size_t)i][b];
+                if (d == 0) ++same; else bad += fmt(" read %d (W%d): %zu bytes", i, kSeq[i], d);
+            }
+            pl.plane_stats_hc(s1);
+            const long long hits = s1[0] - s0[0], decs = s1[1] - s0[1];
+            const long long eh = slots == 1 ? 4 : slots == 2 ? 5 : 6, ed = kN - eh;
+            std::printf("HCPLANE arm %s, %d slot%s: %d / %d reads every output byte = the lever off%s; hits %lld decodes %lld "
+                        "(LRU: %lld / %lld); the weight sets' outputs differ in %zu bytes\n",
+                        ss ? "served (hc_readv 363 + ss)" : "hc_readv 331, no ss", slots, slots > 1 ? "s" : "", same, kN,
+                        bad.empty() ? "" : (" -- differ:" + bad).c_str(), hits, decs, eh, ed, refdiff);
+            ok(fmt("HPR plane slots, arm %d, %d slots", arm, slots).c_str(), same == kN && hits == eh && decs == ed && refdiff > 0, bad);
+        }
+        /* NEGATIVE CONTROL: W1 decoded into a slot from empty tags, poisoned with its tag kept, then read (a hit) */
+        pl.plane_set_hc(2);
+        pl.plane_reset_hc(0);
+        std::vector<uint8_t> g1, g2, g3;
+        bool okc = read(1, ss, &g1);   /* decode W1 into a slot */
+        pl.plane_reset_hc(1);           /* poison it, tag kept */
+        okc = okc && read(1, ss, &g2);  /* a hit: must read the poison */
+        pl.plane_reset_hc(0);           /* tags dropped */
+        okc = okc && read(1, ss, &g3);  /* decodes again */
+        size_t d1 = 0, d2 = 0, d3 = 0;
+        for (size_t b = 0; okc && b < g1.size(); ++b) { d1 += g1[b] != ref[2][b]; d2 += g2[b] != ref[2][b]; d3 += g3[b] != ref[2][b]; }
+        std::printf("HCPLANE arm %s control: decode %zu bytes off the reference, poisoned slot's hit %zu bytes off (must be > 0), "
+                    "after the tags dropped %zu bytes off\n", ss ? "served" : "331", d1, d2, d3);
+        ok(fmt("HPR plane slots, arm %d, negative control", arm).c_str(), okc && d1 == 0 && d2 > 0 && d3 == 0, "");
+    }
+    pl.plane_set_hc(0); pl.plane_reset_hc(0); pl.plane_untaped_hc(0);
+    pl.readv_hc(0); pl.norm_hc_wave(0); pl.upmix_hc(0);
+    (void)hipStreamDestroy(hs);
+}
+
 /* fn4 hc_readv bit 3 (W1b): a write and the read after it at Qwen3.8-Flash-Next's shape, the pair as the trunk
  * issues it -- hc_write_bf16 (y, inj, h, ss; eps) then hc_read_e4m3 (..., ss) -- on device buffers the case and
  * the timing share. `ss` is [M][8] f32. */
@@ -44775,6 +44930,7 @@ int main(int argc, char** argv) {
     int hcw_it = 50;
     long long hcv_m = 0;
     int spq = 0;   /* fn4 SP-serial --spqcheck */
+    int hcplane = 0;   /* Qwen loop round 88 lever HPR --hcplane */
     int hcv_it = 50;
     long long hcs_m = 0;
     int hcs_it = 50;
@@ -45241,6 +45397,8 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { usage(); return 2; }
             hcu_m = std::strtoll(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) hcu_it = (int)std::strtol(argv[++i], nullptr, 0);
+        } else if (!std::strcmp(argv[i], "--hcplane")) {
+            hcplane = 1;
         } else if (!std::strcmp(argv[i], "--spqcheck")) {
             /* fn4 SP-serial: a prefill segment's parts read with the K split pinned vs the segment read whole */
             spq = 7;
@@ -45397,6 +45555,16 @@ int main(int argc, char** argv) {
         skip("gated residual read timing (hc_upmix)", "built without HIP");
 #endif
         return 0;
+    }
+    if (hcplane) {
+        if (!load(&pl, path)) return 1;
+#ifdef RAD_HAVE_HIP
+        hc_plane_check(pl);
+        dfree_all();
+#else
+        skip("HPR plane slots", "built without HIP");
+#endif
+        return g_fail ? 1 : 0;
     }
     if (spq) {
         if (!load(&pl, path)) return 1;

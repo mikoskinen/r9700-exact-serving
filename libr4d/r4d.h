@@ -779,6 +779,15 @@ void r4d_hc_readv(int v);
 // Measurement hook: the PF2 launches that run (1 prologue, 2 down, 4 reduce, 8 up-mix, 16 codes);
 // anything but 31 leaves the outputs incomplete. r4d_selftest --perfhcv times cumulative masks.
 void r4d_hc_pf2_stages(int mask);
+// Qwen loop round 88 lever HPR (fn4 hc_plane, RADIANCE_FN4_HC_PLANE): PF2's decoded weight planes kept in N slots a (device,
+// stream), keyed by the weights; a read whose planes a slot holds skips the decode (the same bytes); never while a tape is
+// captured. Test hooks (r4d_selftest --hcplane): the slot count (0 off, 1..4); 1 = no tape in this process (the selftest);
+// drop every tag (0) or poison every kept slot's bytes keeping its tag (1, the negative control); hits / decodes / reads a
+// tape kept on `u` / refused allocations.
+void r4d_hc_plane_set(int n);
+void r4d_hc_plane_untaped(int on);
+void r4d_hc_plane_reset(int poison);
+void r4d_hc_plane_stats(long long* out);
 // Test hook (fn4 hc_upmix): the up-mix's tile, same bytes -- value & 7 PF2's form (0 stock, 1-4 the
 // hc_up_mix_pf3_kernel variants), bit 3 the 33-64-row decode up-mix at the 64-row tile pipelined (with
 // hc_readv bit 0); overrides RADIANCE_FN4_HC_UPMIX. r4d_selftest compares their bytes.
