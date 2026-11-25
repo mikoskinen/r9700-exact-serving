@@ -952,6 +952,10 @@ int64_t Scheduler::lane_lba_early(bool hold_prefill, int32_t* capped_at) {
     const int long_bg = fn4::long_bg_lanes(v);
     const bool lbn = fn4::long_bg_lbn(v);
     const bool rbg = fn4::pp_bg_restore() > 0;
+    /* tp8 loop D127 (lever LBL, fn4 pp_lbp + 4): under LBA the last chunk of a prompt whose LBG pieces are in flight takes this early walk
+     * too (lane_split_own's LBL branch, before the admission walk), so a held one leaves the plan's budget to the admissions as LBA's
+     * held chunks do */
+    const bool lbl = fn4::lbp_lbl(fn4::pp_lbp()) && long_bg > 0;
     bool any_dec = false;   /* lane_split_own's LBG walk runs in a MIXED plan only (decode rows beside) */
     for (const StepEntry& e : plan_.e) any_dec = any_dec || !e.is_prefill;
     if (!any_dec) return 0;
@@ -959,10 +963,22 @@ int64_t Scheduler::lane_lba_early(bool hold_prefill, int32_t* capped_at) {
     int64_t rows = 0, lent = 0, held = 0;
     for (size_t ei = 0; ei < plan_.e.size(); ++ei) {
         StepEntry& e = plan_.e[ei];
-        if (!(e.home < 0 && e.is_prefill && !e.produces_token && e.slot >= 0 && (size_t)e.slot < reqs_.size() &&
-              reqs_[(size_t)e.slot] && reqs_[(size_t)e.slot]->req && !e.cr_replay && e.n_spec == 0 && (e.ckpt_restore < 0 || rbg)))
+        const bool base = e.home < 0 && e.is_prefill && e.slot >= 0 && (size_t)e.slot < reqs_.size() && reqs_[(size_t)e.slot] &&
+                          reqs_[(size_t)e.slot]->req && !e.cr_replay && e.n_spec == 0;
+        const bool lbl_e = lbl && base && e.produces_token && e.ckpt_restore < 0 && reqs_[(size_t)e.slot]->lst.long_bg > 0 &&
+                           reqs_[(size_t)e.slot]->lent > 0;
+        if (!lbl_e && !(base && !e.produces_token && (e.ckpt_restore < 0 || rbg)))
             continue;
-        const int got = lane_long_bg(e, long_bg, lbn);
+        int got = lane_long_bg(e, long_bg, lbn);
+        if (lbl_e) {   /* as lane_split_own's LBL branch: lent, else held (pieces run) */
+            if (got == 1) {
+                lanes_->note_lbl_locked(LaneSet::kLblLent);
+                if (reqs_[(size_t)e.slot]->lent_tok) lanes_->note_lbl_locked(LaneSet::kLblTok);
+            } else {
+                lanes_->note_lbl_locked(LaneSet::kLblHeld);
+                got = 2;
+            }
+        }
         if (got <= 0) continue;
         out.push_back(ei);
         rows += e.n_tokens;
