@@ -2257,7 +2257,7 @@ int Engine::step_loop_lanes() {
     int64_t lane_steps = 0, rounds_two = 0;
     int64_t kv_check_at = 0;   /* tp8 S6: trunk steps shipped at the last KV-copy check */
     /* tp8 build lane (lever LBP, fn4 pp_lbp): the engine's pulls that lent (per round the switch's value; the line once it was set) */
-    int64_t lbp_pulls = 0, lbp_rows_n = 0;
+    int64_t lbp_pulls = 0, lbp_rows_n = 0, lbo_pulls = 0;   /* lbo_pulls: tp8 loop PREFILL round 97, pulls made in LBO's order */
     bool lbp_seen = false;
     uint64_t lbp_line_ns = 0;
     std::vector<int> planners_now;
@@ -2281,9 +2281,11 @@ int Engine::step_loop_lanes() {
                  "prompts to idle BG lanes at their plan instead of the home's next plan; %lld decode-lane asks found nothing to lend; the "
                  "engine's pulls %lld (%lld rows); prompts passed over: no LBG piece yet %lld, every row lent %lld, held / a piece in an inbox / its first-token "
                  "piece out %lld, a restore / replay / bypass / sit-out / media %lld, its own chunk in the home's step %lld, no piece %lld, "
-                 "the walk lent nothing (KV / room) %lld", fn4::pp_lbp(), when, (long long)n, (long long)pieces, (long long)rows,
+                 "the walk lent nothing (KV / room) %lld%s", fn4::pp_lbp(), when, (long long)n, (long long)pieces, (long long)rows,
                  (long long)none, (long long)lbp_pulls, (long long)lbp_rows_n, (long long)why[0], (long long)why[1], (long long)why[2], (long long)why[3],
-                 (long long)why[4], (long long)why[5], (long long)why[6]);
+                 (long long)why[4], (long long)why[5], (long long)why[6],
+                 lbo_pulls > 0 ? fmt("; pulls in lever LBO's order (fn4 pp_lbp 2: the fewest rows left first, tp8 loop PREFILL round 97) %lld",
+                                     (long long)lbo_pulls).c_str() : "");
     };
     /* tp8 loop P37: the due check's deferral / drain with prompt rows in flight (the step it began at, -1 = none) + counts */
     int64_t kv_defer_from = -1, kv_drain_from = -1, kv_deferred = 0, kv_drained = 0;
@@ -2512,7 +2514,8 @@ int Engine::step_loop_lanes() {
         pp_relay_mask_ = 0;
         if (relay)
             for (int l = 1; l < lanes_.decode_n() && l < 32; ++l) pp_relay_mask_ |= 1u << l;
-        const bool lbp_on = fn4::pp_lbp() == 1 && lanes_.bg_lane() >= 0;   /* tp8 build lane LBP */
+        const int lbp_v = fn4::pp_lbp();   /* tp8 loop PREFILL round 97: 2 = lever LBO (SRB's order) */
+        const bool lbp_on = (lbp_v == 1 || lbp_v == 2) && lanes_.bg_lane() >= 0;   /* tp8 build lane LBP */
         if (lbp_on) lbp_seen = true;
         std::vector<int> todo;
         if (!kv_hold) {
@@ -2784,12 +2787,24 @@ int Engine::step_loop_lanes() {
              * out in this round, not after the home's next commit; one piece a pull, the decode lanes asked in order 0, 1, ... */
             if (lbp_on && lanes_.is_bg(l) && lanes_.inbox_n(l) == 0 && !mg.on) {
                 lanes_.set_planners({ l });
+                /* tp8 loop PREFILL round 97 (lever LBO, fn4 pp_lbp 2; FINDINGS PREFILL NOTE 16:24 25.11.: in lane order a 645k prompt took
+                 * 71 % of an arm's BG rows and the cold rests behind it waited 47-112 s): the decode lanes asked fewest rows left first --
+                 * each lane's least (Scheduler::lbp_least_left), ties in lane order -- and inside a lane the same order (SRB's) */
+                std::vector<std::pair<int64_t, int>> ask;
                 for (int d = 0; d < lanes_.decode_n() && d < n_lanes_; ++d) {
                     if (lanes_.is_bg(d)) continue;
+                    const int64_t left = lbp_v == 2 ? sched_of(d).lbp_least_left() : 0;
+                    if (lbp_v == 2 && left < 0) continue;   /* nothing a pull could lend there */
+                    ask.emplace_back(left, d);
+                }
+                if (lbp_v == 2) std::stable_sort(ask.begin(), ask.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+                for (const auto& [left, d] : ask) {
+                    (void)left;
                     int64_t rr = 0;
-                    if (sched_of(d).lbp_pull(&rr) > 0) {
+                    if (sched_of(d).lbp_pull(&rr, lbp_v == 2) > 0) {
                         ++lbp_pulls;
                         lbp_rows_n += rr;
+                        if (lbp_v == 2) ++lbo_pulls;
                         break;
                     }
                 }

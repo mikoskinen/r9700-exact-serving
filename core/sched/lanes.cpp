@@ -6,6 +6,7 @@
 #include "server/sink.h"
 
 #include <algorithm>
+#include <tuple>   /* tp8 loop PREFILL round 97: lbp_pull's LBO order */
 #include <iterator>
 #include <chrono>
 #include <cstdlib>
@@ -1485,7 +1486,45 @@ int Scheduler::lane_long_bg(StepEntry& e, int n_bg, bool lbn, bool lbt) {
  * replay / sat-out one. The home's undo records (lane_lent_now_) are its own plan's and stay. Order of issue only (rule A). The lock is
  * taken here (the engine thread, outside any plan). RADIANCE_PP_LBP_TEST_MUT=1 (host tests' negative control): from n_computed only,
  * the rows in flight forgotten (the pieces then overlap: caught by the lanes' order check / the tokens). */
-int Scheduler::lbp_pull(int64_t* rows_out) {
+/* tp8 build lane (lever LBP): is running slot `slot` a prompt a pull may lend from now? -1 = yes (*p_out its first row to lend, *left_out
+ * its rows left = target - p), -2 = decoding (not asked), else the lbp_why_ index it was passed over for. Under mu_. tp8 loop PREFILL
+ * round 97 (lever LBO): one check for the pull and for lbp_least_left. */
+int Scheduler::lbp_check(int32_t slot, bool mut, int64_t* p_out, int64_t* left_out) const {
+    if (slot < 0 || (size_t)slot >= reqs_.size() || !reqs_[(size_t)slot]) return -2;
+    const SchedReq& s = *reqs_[(size_t)slot];
+    if (!s.req || !s.running) return -2;
+    const Request& r = *s.req;
+    const int64_t target = s.seq_len();
+    const int64_t p = r.n_computed + (mut ? 0 : (int64_t)s.lent);
+    if (!(r.n_computed < (int64_t)r.prompt.size() || r.n_computed + 1 < target)) return -2;   /* decoding (not asked) */
+    if (p >= target || !(p < (int64_t)r.prompt.size() || p + 1 < target)) return 1;   /* every row lent */
+    if (s.lst.long_bg <= 0) return 0;
+    if (r.embed || r.media || r.token_scores || r.n_draft != 0) return 3;
+    if (s.lent_hold || s.lent_pending > 0 || s.lent_tok) return 2;
+    if (s.ckpt_src >= 0 || s.bypass_run || r.cr_end > p || srf_sits_out(slot) || srb_sits_out(slot)) return 3;
+    for (const StepEntry& pe : plan_.e)   /* its own chunk in this lane's step in flight (or the last plan's): its rows are not lent */
+        if (pe.home < 0 && pe.slot == slot) return 4;
+    if (p_out) *p_out = p;
+    if (left_out) *left_out = target - p;
+    return -1;
+}
+
+/* tp8 loop PREFILL round 97 (lever LBO, fn4 pp_lbp 2): the fewest rows left of this decode lane's prompts a pull may lend from now (-1:
+ * none) -- the engine asks every decode lane and pulls from the one with the fewest first (SRB's order over the lanes). Takes the lock;
+ * counts nothing. */
+int64_t Scheduler::lbp_least_left() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!lanes_ || n_lanes_ <= 1 || !lanes_->split_on()) return -1;
+    if (lanes_->is_bg(lane_) || lanes_->relay_bg(lane_) || lanes_->parked(lane_)) return -1;
+    int64_t best = -1;
+    for (int32_t slot : running_) {
+        int64_t left = -1;
+        if (lbp_check(slot, false, nullptr, &left) == -1 && (best < 0 || left < best)) best = left;
+    }
+    return best;
+}
+
+int Scheduler::lbp_pull(int64_t* rows_out, bool srb_order) {
     if (rows_out) *rows_out = 0;
     std::lock_guard<std::mutex> lk(mu_);
     if (!lanes_ || n_lanes_ <= 1 || !lanes_->split_on() || lanes_->planners_locked().empty()) return 0;
@@ -1507,29 +1546,17 @@ int Scheduler::lbp_pull(int64_t* rows_out) {
     keep.swap(lane_lent_now_);
     int got_pieces = 0;
     int64_t got_rows = 0;
-    for (size_t k = 0; k < running_.size() && got_pieces == 0; ++k) {
-        const int32_t slot = running_[k];
-        if (slot < 0 || (size_t)slot >= reqs_.size() || !reqs_[(size_t)slot]) continue;
+    /* one prompt's pull (the walk this lane's next plan would make); true when it lent */
+    auto try_slot = [&](int32_t slot, int64_t p) {
         SchedReq& s = *reqs_[(size_t)slot];
-        if (!s.req || !s.running) continue;
         Request& r = *s.req;
         const int64_t target = s.seq_len();
-        const int64_t p = r.n_computed + (mut ? 0 : (int64_t)s.lent);
-        if (!(r.n_computed < (int64_t)r.prompt.size() || r.n_computed + 1 < target)) continue;   /* decoding (not asked) */
-        if (p >= target || !(p < (int64_t)r.prompt.size() || p + 1 < target)) { ++lbp_why_[1]; continue; }   /* every row lent */
-        if (s.lst.long_bg <= 0) { ++lbp_why_[0]; continue; }
-        if (r.embed || r.media || r.token_scores || r.n_draft != 0) { ++lbp_why_[3]; continue; }
-        if (s.lent_hold || s.lent_pending > 0 || s.lent_tok) { ++lbp_why_[2]; continue; }
-        if (s.ckpt_src >= 0 || s.bypass_run || r.cr_end > p || srf_sits_out(slot) || srb_sits_out(slot)) { ++lbp_why_[3]; continue; }
-        bool in = false;   /* its own chunk in this lane's step in flight (or the last plan's): its rows are not lent */
-        for (const StepEntry& pe : plan_.e) in = in || (pe.home < 0 && pe.slot == slot);
-        if (in) { ++lbp_why_[4]; continue; }
         int64_t ck = -1;
         const int64_t had = r.n_computed;
         r.n_computed = p;   /* lane_long_bg reads the request at the planned position, as inside a plan (lane_plan_begin's bump) */
         const int64_t want = lane_alone_chunk(s, r, target, p, &ck, /*no_span=*/true);
         r.n_computed = had;
-        if (want <= 0) { ++lbp_why_[5]; continue; }
+        if (want <= 0) { ++lbp_why_[5]; return false; }
         StepEntry e;
         e.req = &r;
         e.seq = r.id;
@@ -1551,9 +1578,28 @@ int Scheduler::lbp_pull(int64_t* rows_out) {
         if (lane_long_bg(e, n_bg, lbn, /*lbt=*/true) == 1) {
             got_rows = (int64_t)s.lent - lent0;
             got_pieces = std::max<int>(1, (int)(lane_lent_now_.empty() ? 1 : lane_lent_now_.back().to.size()));
-        } else {
-            ++lbp_why_[6];
+            return true;
         }
+        ++lbp_why_[6];
+        return false;
+    };
+    if (!srb_order) {   /* pp_lbp 1: running_'s order, the first prompt that lends (each one asked before it counted) */
+        for (size_t k = 0; k < running_.size() && got_pieces == 0; ++k) {
+            int64_t p = 0;
+            const int w = lbp_check(running_[k], mut, &p, nullptr);
+            if (w >= 0) ++lbp_why_[w];
+            if (w == -1) (void)try_slot(running_[k], p);
+        }
+    } else {   /* lever LBO (pp_lbp 2): the fewest rows left first (ties: running_'s order); every prompt asked counts */
+        std::vector<std::tuple<int64_t, size_t, int32_t, int64_t>> cand;   /* (rows left, running_ index, slot, first row) */
+        for (size_t k = 0; k < running_.size(); ++k) {
+            int64_t p = 0, left = -1;
+            const int w = lbp_check(running_[k], mut, &p, &left);
+            if (w >= 0) ++lbp_why_[w];
+            if (w == -1) cand.emplace_back(left, k, running_[k], p);
+        }
+        std::sort(cand.begin(), cand.end());
+        for (size_t k = 0; k < cand.size() && got_pieces == 0; ++k) (void)try_slot(std::get<2>(cand[k]), std::get<3>(cand[k]));
     }
     lane_lent_now_.swap(keep);
     if (got_pieces > 0) {
