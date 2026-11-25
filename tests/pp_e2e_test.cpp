@@ -18374,20 +18374,26 @@ TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
     const std::vector<std::string> kNoDec = { "RADIANCE_KVRAM_TAIL=1000000", "RADIANCE_KVRAM_DEC_MB=0" };
     const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0",
                                              "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16" };
-    struct Arm { const char* name; const char* cut; int lanes; bool tier, best, pub; int mut; bool nodec = false; };
+    /* tp8 loop D125 (DECODE round 111): `tail` 1 = RADIANCE_KVRAM_TAIL=1, the card A/B's arm -- every new block of a decode
+     * sequence promoted at the plan of the step that makes it (before the pass writes it), so no decode row reads its own newest
+     * blocks in place (the default 64 leaves up to 63 of them in the mirror: the one-node lq336 split's per-row cost) */
+    struct Arm { const char* name; const char* cut; int lanes; bool tier, best, pub; int mut; bool nodec = false; int tail = 2; };
     int caught[5] = { -1, -1, -1, -1, -1 };
     long long evicted_all = 0;   /* evictions over the positive arms (one arm may have none: its timing) */
     for (const Arm a : { Arm{ "pair 3 lanes W(1,3), tier", "1,3", 3, true, false, false, 0 },
                          Arm{ "pair 3 lanes W(1,3), no tier", "1,3", 3, false, false, false, 0 },
                          Arm{ "pair 4 lanes BG 2 W(1,3), best set + D55b publish, tier", "1,3", 4, true, true, true, 0 },
+                         Arm{ "pair 4 lanes BG 2 W(1,3), best set + D55b publish, tier, tail 1 (D125)", "1,3", 4, true, true, true, 0, false, 1 },
                          Arm{ "one process, tier", "", 1, true, false, false, 0 },
+                         Arm{ "one process, tier, tail 1 (D125)", "", 1, true, false, false, 0, false, 1 },
                          Arm{ "pair 3 lanes W(1,3), tier, decode reads in place (no tail / decode promotions)", "1,3", 3, true, false, false, 0, true },
                          Arm{ "one process, decode reads in place", "", 1, true, false, false, 0, true },
                          Arm{ "ctl 1: a promotion's copy skipped", "1,3", 3, true, false, false, 1 },
                          Arm{ "ctl 2: the clears of freed ids skipped (decode reads in place)", "1,3", 3, true, false, false, 2, true },
                          Arm{ "ctl 3: the writer skips the mirror", "1,3", 3, true, false, false, 3 },
                          Arm{ "follower ignores the leader's records (reads its mirror)", "1,3", 3, true, false, false, 4 } }) {
-        std::vector<std::string> env = cat(cat(cat(base, a.cut[0] ? tcopy : std::vector<std::string>{}), kv), a.nodec ? kNoDec : kTail2);
+        std::vector<std::string> env = cat(cat(cat(base, a.cut[0] ? tcopy : std::vector<std::string>{}), kv),
+                                           a.nodec ? kNoDec : a.tail != 2 ? std::vector<std::string>{ "RADIANCE_KVRAM_TAIL=" + std::to_string(a.tail) } : kTail2);
         env.push_back("RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib));
         if (a.best) env = cat(env, kBest);
         if (a.pub) env = cat(env, { "RADIANCE_SCHED_PUB_PROMPT=2", "RADIANCE_SCHED_PUB_HOLD_MS=3000" });
