@@ -1824,10 +1824,41 @@ int Engine::pp_kv_crc(int32_t group, int32_t slot, int64_t first, int64_t count,
     *bytes = nb * per;
     RadStream s = ranks_[0]->ctx.stream();
     if (rad_stream_sync(s) < 0) return RAD_E_DEVICE;
-    std::vector<char> buf((size_t)std::min<int64_t>(std::max<int64_t>(*bytes, 1), 64ll << 20));
-    uint32_t c = 0;
     /* RADIANCE_PP_KV_CHECK_DUMP=dir: each node also writes the bytes it hashed (debug of the debug) */
     const char* dd = std::getenv("RADIANCE_PP_KV_CHECK_DUMP");
+    /* tp8 build lane (lever KVF, fn4 pp_kvf N >= 2): the same CRC over N threads (the dump keeps the serial form) */
+    const int kvf = fn4::pp_kvf();
+    if (kvf >= 2) kvf_seen_ = true;
+    const uint64_t kvf_t0 = kvf_seen_ ? rad_mono_ns() : 0;
+    auto kvf_note = [&](int form) {
+        if (!kvf_seen_) return;
+        const double ms = (double)(rad_mono_ns() - kvf_t0) / 1e6;
+        kvf_ms_[form] += ms;
+        kvf_max_ms_[form] = std::max(kvf_max_ms_[form], ms);
+        ++kvf_n_[form];
+        kvf_bytes_[form] += *bytes;
+        if (++kvf_line_n_ % 64 == 0) {
+            auto part = [&](int f) {
+                return fmt("%lld CRCs, %.1f MiB, %.1f ms (%.1f ms a CRC, the longest %.1f; %.2f GiB/s)", (long long)kvf_n_[f],
+                           (double)kvf_bytes_[f] / 1048576.0, kvf_ms_[f], kvf_n_[f] ? kvf_ms_[f] / (double)kvf_n_[f] : 0.0, kvf_max_ms_[f],
+                           kvf_ms_[f] > 0 ? (double)kvf_bytes_[f] / 1073741824.0 / (kvf_ms_[f] / 1000.0) : 0.0);
+            };
+            RAD_INFO("two-node pipeline: KV-copy check CRC on this node's step thread so far (tp8 build lane, lever KVF, fn4 pp_kvf %d now): "
+                     "serial %s | KVF %s; %lld of the KVF CRCs read a host mirror in place (KVRAM)", kvf, part(0).c_str(), part(1).c_str(),
+                     (long long)kvf_hb_n_);
+        }
+    };
+    if (kvf >= 2 && !(dd && *dd)) {
+        uint32_t c = 0;
+        if (const int rc = pp_kv_crc_kvf(kvf, hb, base, s, *bytes, &c); rc < 0) return rc;
+        if (hb) ++kvf_hb_n_;
+        *crc = c;
+        pp_kv_dump_last_.clear();
+        kvf_note(1);
+        return RAD_OK;
+    }
+    std::vector<char> buf((size_t)std::min<int64_t>(std::max<int64_t>(*bytes, 1), 64ll << 20));
+    uint32_t c = 0;
     FILE* df = nullptr;
     std::string dpath;
     pp_kv_dump_last_.clear();
@@ -1874,7 +1905,85 @@ int Engine::pp_kv_crc(int32_t group, int32_t slot, int64_t first, int64_t count,
             }
         }
     }
+    kvf_note(0);   /* tp8 build lane KVF: the serial form's time (only once pp_kvf was set: an in-process A / B) */
     return RAD_OK;
+}
+
+/* tp8 build lane (lever KVF): the CRC of [base, base + bytes) over `threads` threads (rank 0's stream drained by the caller): a host
+ * mirror in place; a card group's bytes in parts of the staging buffer's size, part k + 1's copy into the other buffer issued before
+ * part k's CRC, then waited for. The value is crc32c's over the whole range (net::crc32c_par chains each part from the last). */
+int Engine::pp_kv_crc_kvf(int threads, bool hb, const char* base, RadStream s, int64_t bytes, uint32_t* crc) {
+    static const int mut = [] {   /* host tests' negative control (RADIANCE_PP_KVF_TEST_MUT=1): the last part left out */
+        const char* v = std::getenv("RADIANCE_PP_KVF_TEST_MUT");
+        return v && v[0] == '1' && !v[1] ? 1 : 0;
+    }();
+    /* host tests (the stand-in's copied layers are KiB, not MiB): RADIANCE_PP_KVF_TEST_PART=bytes the threads' part floor (4 MiB),
+     * RADIANCE_PP_KVF_TEST_CHUNK=bytes the staging buffers' size (64 MiB), so a small bed runs several parts and staging turns */
+    static const size_t part = [] {
+        const char* v = std::getenv("RADIANCE_PP_KVF_TEST_PART");
+        const long long x = v && *v ? std::atoll(v) : 0;
+        return x >= 64 ? (size_t)x : (size_t)4 << 20;
+    }();
+    static const int64_t stage_bytes = [] {
+        const char* v = std::getenv("RADIANCE_PP_KVF_TEST_CHUNK");
+        const long long x = v && *v ? std::atoll(v) : 0;
+        return x >= 64 ? (int64_t)x : 64ll << 20;
+    }();
+    if (hb) {
+        *crc = net::crc32c_par(base, (size_t)bytes, threads, 0, mut, part);
+        return RAD_OK;
+    }
+    if (!kvf_stage_.tried) {
+        kvf_stage_.tried = true;
+        const int64_t want = stage_bytes;
+        void* a = rad_dev_alloc(want, RAD_MEM_HOST_PINNED);
+        void* b = a ? rad_dev_alloc(want, RAD_MEM_HOST_PINNED) : nullptr;
+        if (a && b) {
+            kvf_stage_.buf[0] = a;
+            kvf_stage_.buf[1] = b;
+            kvf_stage_.bytes = want;
+        } else {
+            if (a) rad_dev_free(a, RAD_MEM_HOST_PINNED);
+            RAD_WARN("two-node pipeline: lever KVF (fn4 pp_kvf): two pinned staging buffers were refused -- a card group's KV-copy "
+                     "check copies through a pageable buffer, its CRC still over the threads");
+        }
+    }
+    if (!kvf_stage_.bytes) {   /* the pageable form, the CRC threaded */
+        std::vector<char> buf((size_t)std::min<int64_t>(std::max<int64_t>(bytes, 1), 64ll << 20));
+        uint32_t c = 0;
+        for (int64_t off = 0; off < bytes; off += (int64_t)buf.size()) {
+            const int64_t k = std::min<int64_t>((int64_t)buf.size(), bytes - off);
+            if (rad_memcpy_async(buf.data(), base + off, k, s) < 0 || rad_stream_sync(s) < 0) return RAD_E_DEVICE;
+            c = net::crc32c_par(buf.data(), (size_t)k, threads, c, mut && off + k >= bytes ? 1 : 0, part);
+        }
+        *crc = c;
+        return RAD_OK;
+    }
+    const int64_t chunk = kvf_stage_.bytes;
+    uint32_t c = 0;
+    int cur = 0;
+    int64_t k0 = std::min<int64_t>(chunk, bytes);
+    if (k0 > 0 && (rad_memcpy_async(kvf_stage_.buf[0], base, k0, s) < 0 || rad_stream_sync(s) < 0)) return RAD_E_DEVICE;
+    for (int64_t off = 0; off < bytes;) {
+        const int64_t k = std::min<int64_t>(chunk, bytes - off);
+        const int64_t nxt = off + k;
+        const int64_t kn = std::min<int64_t>(chunk, bytes - nxt);
+        if (kn > 0 && rad_memcpy_async(kvf_stage_.buf[cur ^ 1], base + nxt, kn, s) < 0) return RAD_E_DEVICE;
+        c = net::crc32c_par(kvf_stage_.buf[cur], (size_t)k, threads, c, mut && nxt >= bytes ? 1 : 0, part);
+        if (kn > 0 && rad_stream_sync(s) < 0) return RAD_E_DEVICE;
+        cur ^= 1;
+        off = nxt;
+    }
+    *crc = c;
+    return RAD_OK;
+}
+
+Engine::KvfStage::~KvfStage() {
+    for (void*& b : buf)
+        if (b) {
+            rad_dev_free(b, RAD_MEM_HOST_PINNED);
+            b = nullptr;
+        }
 }
 
 /* tp8 loop P97 round 90 (debug): beside the leader's dump `bin` of blocks [first, first + count) of `group`, one byte a block -- its

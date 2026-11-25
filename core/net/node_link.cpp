@@ -69,6 +69,66 @@ uint32_t crc32c(const void* p, size_t n, uint32_t crc) {
     return crc_sw(static_cast<const uint8_t*>(p), n, crc);
 }
 
+/* tp8 build lane (lever KVF): zlib's crc32_combine over the CRC-32C polynomial -- the operator of len2 zero bytes, squared
+ * up in GF(2), applied to crc1, then crc2 xored in. The conditioning (pre / post inversion) of crc32c is zlib's crc32's, so
+ * crc32c(A || B, c) == crc32c_combine(crc32c(A, c), crc32c(B, 0), |B|) for every A, B, c. */
+namespace {
+uint32_t gf2_times(const uint32_t* mat, uint32_t vec) {
+    uint32_t sum = 0;
+    for (; vec; vec >>= 1, ++mat)
+        if (vec & 1u) sum ^= *mat;
+    return sum;
+}
+void gf2_square(uint32_t* sq, const uint32_t* mat) {
+    for (int n = 0; n < 32; ++n) sq[n] = gf2_times(mat, mat[n]);
+}
+}  /* namespace */
+
+uint32_t crc32c_combine(uint32_t crc1, uint32_t crc2, uint64_t len2) {
+    if (len2 == 0) return crc1;
+    uint32_t even[32], odd[32];
+    odd[0] = 0x82F63B78u;   /* the reflected Castagnoli polynomial: one zero bit */
+    uint32_t row = 1;
+    for (int n = 1; n < 32; ++n, row <<= 1) odd[n] = row;
+    gf2_square(even, odd);   /* two zero bits */
+    gf2_square(odd, even);   /* four */
+    do {
+        gf2_square(even, odd);
+        if (len2 & 1u) crc1 = gf2_times(even, crc1);
+        len2 >>= 1;
+        if (!len2) break;
+        gf2_square(odd, even);
+        if (len2 & 1u) crc1 = gf2_times(odd, crc1);
+        len2 >>= 1;
+    } while (len2);
+    return crc1 ^ crc2;
+}
+
+uint32_t crc32c_par(const void* p, size_t n, int threads, uint32_t crc, int test_drop, size_t min_part) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    /* below min_part (4 MiB) a part, or one thread: the serial form (the same value) */
+    if (min_part < 64) min_part = 64;
+    int t = threads < 1 ? 1 : threads;
+    if ((size_t)t > n / min_part) t = (int)std::max<size_t>(1, n / min_part);
+    if (t <= 1 && test_drop == 0) return crc32c(b, n, crc);
+    std::vector<size_t> at((size_t)t + 1, 0);
+    const size_t step = (n / (size_t)t) & ~(size_t)63;   /* 64-byte aligned part starts */
+    for (int k = 1; k < t; ++k) at[(size_t)k] = step * (size_t)k;
+    at[(size_t)t] = n;
+    std::vector<uint32_t> part((size_t)t, 0);
+    std::vector<std::thread> th;
+    th.reserve((size_t)t);
+    for (int k = 1; k < t; ++k)
+        th.emplace_back([&, k] { part[(size_t)k] = crc32c(b + at[(size_t)k], at[(size_t)k + 1] - at[(size_t)k], 0); });
+    part[0] = crc32c(b, at[1], crc);
+    for (std::thread& x : th) x.join();
+    uint32_t c = part[0];
+    /* test_drop (host tests' negative control): the last part is left out of the combine -> a different value */
+    for (int k = 1; k < t - (test_drop ? 1 : 0); ++k) c = crc32c_combine(c, part[(size_t)k], at[(size_t)k + 1] - at[(size_t)k]);
+    if (test_drop && t <= 1) c ^= 1u;
+    return c;
+}
+
 void seal(WireHdr* h) {
     h->magic = kWireMagic;
     h->version = kWireVersion;

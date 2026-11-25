@@ -84,6 +84,12 @@ static_assert(sizeof(WireHdr) == 64, "the frame header is 64 bytes on both nodes
 
 /* CRC-32C (Castagnoli), SSE4.2 where the CPU has it. `crc` chains calls. */
 uint32_t crc32c(const void* p, size_t n, uint32_t crc = 0);
+/* tp8 build lane (lever KVF, the KV-copy check's CRC): crc32c(A || B, c) from crc32c(A, c), crc32c(B, 0) and |B| (zlib's
+ * crc32_combine over the Castagnoli polynomial), and crc32c over `threads` threads -- parts of >= 4 MiB at 64-byte boundaries,
+ * each its own crc32c, combined in order: the same value as crc32c(p, n, crc) for every input. test_drop != 0 (host tests'
+ * negative control only) leaves the last part out of the combine; min_part (host tests: smaller parts) the part floor. */
+uint32_t crc32c_combine(uint32_t crc1, uint32_t crc2, uint64_t len2);
+uint32_t crc32c_par(const void* p, size_t n, int threads, uint32_t crc = 0, int test_drop = 0, size_t min_part = (size_t)4 << 20);
 
 /* Fills magic, version and crc_hdr; the caller sets the rest. */
 void     seal(WireHdr* h);

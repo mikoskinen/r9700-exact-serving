@@ -522,6 +522,19 @@ private:
     int  pp_kv_crc(int32_t group, int32_t slot, int64_t first, int64_t count, uint32_t* crc, int64_t* bytes);
     int  pp_kv_check_every_ = 0;
     int64_t pp_kv_checks_ = 0, pp_kv_bad_ = 0;
+    /* tp8 build lane (lever KVF, fn4 pp_kvf N): the CRC over N threads -- a card group's bytes through two pinned staging buffers
+     * (taken at the first such check, freed with the engine; a refused allocation keeps the pageable form), the CRC time kept by
+     * the form that ran (0 serial, 1 KVF) for the line every 64 CRCs; nothing is kept or printed while pp_kvf is 0 */
+    struct KvfStage {
+        void* buf[2] = { nullptr, nullptr };
+        int64_t bytes = 0;
+        bool tried = false;
+        ~KvfStage();
+    } kvf_stage_;
+    double kvf_ms_[2] = { 0, 0 }, kvf_max_ms_[2] = { 0, 0 };
+    int64_t kvf_n_[2] = { 0, 0 }, kvf_bytes_[2] = { 0, 0 }, kvf_line_n_ = 0, kvf_hb_n_ = 0;
+    bool kvf_seen_ = false;
+    int  pp_kv_crc_kvf(int threads, bool hb, const char* base, RadStream s, int64_t bytes, uint32_t* crc);
     /* tp8 loop P97 (RADIANCE_PP_KV_CHECK_DUMP_KEEP=N beside RADIANCE_PP_KV_CHECK_DUMP=dir, debug): each (group, slot)'s last N dump
      * files kept, older ones removed; the follower also keeps the files of its LATEST differing check of each (group, slot)
      * (pp_kv_dump_held_). Unset: every dump file stays, as before. */

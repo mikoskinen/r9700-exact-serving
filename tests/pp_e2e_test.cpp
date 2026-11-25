@@ -18754,7 +18754,7 @@ TEST(d117_pp_dha_holds_bg_heads_without_the_lso_ring_and_keeps_one_process_token
         }
         {   /* the start env on the leader alone: the 'switches' fact differs (pp_dha=1 / 0) -> both nodes refuse, by name */
             const PipeRun pr = record_pipeline(d / "pp-dha-lead-only", "1,3", {}, {}, {}, dha);
-            const bool named = pr.llog.find("the nodes differ: switches: ") != std::string::npos && pr.llog.find(",pp_dha=1'") != std::string::npos;
+            const bool named = pr.llog.find("the nodes differ: switches: ") != std::string::npos && (pr.llog.find(",pp_dha=1'") != std::string::npos || pr.llog.find(",pp_dha=1,") != std::string::npos);   /* tp8 build lane: switches after it */
             fprintf(stderr, "    D117 RADIANCE_PP_DHA=1 on the leader alone: exits %d / %d, refused by the switches fact naming pp_dha %d\n",
                     pr.leader, pr.follower, (int)named);
             CHECK(pr.leader != 0);
@@ -19137,4 +19137,267 @@ TEST(d120_dha_bound_holds_before_every_later_plan_of_the_round_and_keeps_one_pro
     CHECK(plans_max_old >= 1);   /* the control's heads wait through plans too; how many depends on the round (this bed: 1-2 in 2 runs) */
     CHECK(held_on > 0);   /* releases before a later plan / in step 2 are printed, not claimed: whether a round has a later plan while a head
                            * is under its bound depends on the round (0-2 a run in this bed) */
+}
+
+/* tp8 build lane (lever KVF, fn4 pp_kvf N / RADIANCE_PP_KV_CHECK_THREADS=N on both nodes): the KV-copy check's CRC over N threads
+ * (net::crc32c_par: parts combined in order), a card group's bytes through two pinned staging buffers in turn, a host-backed (KVRAM)
+ * group's read in place -- the same CRC-32C on every node. The bed: the D85 prompts with the copy on and a check every trunk step,
+ * RADIANCE_PP_KVF_TEST_PART=64 / _CHUNK=256 so the stand-in's KiB-sized ranges run several parts and staging turns. Claims: one plain
+ * process's tokens in every arm; every check equal; at W(1,3) one lane the follower's check lines (step, layer, range, CRC) are the
+ * SAME line for line as the unset control's, with ROLL 3 (the card path) and with KVRAM (the mirror read in place); W(2,4) two lanes
+ * equal; both nodes print the KVF line with KVF CRCs and the control prints none (unset = today's output); in process (POST pp_kvf 3,
+ * then 0) both nodes' lines count serial AND KVF CRCs and the checks stay equal. Negative controls (each must be caught as a differing
+ * check): RADIANCE_PP_KVF_TEST_MUT=1 (the last part left out of the combine) on the follower alone and on the leader alone. */
+TEST(kvf_a_threaded_kv_check_crc_keeps_every_value_and_the_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::vector<int32_t>> ps = { prompt_ids(851, 60), prompt_ids(852, 300), prompt_ids(853, 140) };
+    struct Out { std::vector<std::vector<int32_t>> tok; std::string llog, flog; int lrc = -1, frc = -1; };
+    auto serve = [&](const char* cut, const std::vector<std::string>& extra, const std::vector<std::string>& env,
+                     const std::vector<std::string>& lmore = {}, const std::vector<std::string>& fmore = {}, int post_at = -1) {
+        Out o;
+        Serving sv;
+        sv.lenv_more = lmore;
+        sv.fenv_more = fmore;
+        if (!sv.start(cut, extra, env)) {
+            fprintf(stderr, "    KVF: the start failed\n    leader:\n%s\n", tail(sv.lead.output(), 20).c_str());
+            return o;
+        }
+        for (size_t i = 0; i < ps.size(); ++i) {
+            if ((int)i == post_at || (post_at >= 0 && (int)i == post_at + 1)) {   /* in process: pp_kvf 3 before prompt post_at, 0 after */
+                std::string out;
+                Call c;
+                const int st = c.send(sv.port, "/admin/fn4", json{ { "pp_kvf", (int)i == post_at ? 3 : 0 } }.dump()) ? c.read(&out) : -1;
+                CHECK_EQ(st, 200);
+                if (st != 200) fprintf(stderr, "    POST pp_kvf: %d %s\n", st, out.c_str());
+            }
+            o.tok.push_back(complete(sv.port, ps[i], 48));
+        }
+        kill(sv.lead.child.pid, SIGTERM);
+        o.lrc = sv.lead.finish(60);
+        o.frc = *cut ? sv.fol.finish(30) : 0;
+        o.llog = sv.lead.output();
+        o.flog = *cut ? sv.fol.output() : std::string();
+        return o;
+    };
+    /* the follower's check lines without their running counts: "after trunk step N: <layer + range + bytes>: CRC-32C x" */
+    auto crc_lines = [](const std::string& flog) {
+        std::vector<std::string> v;
+        std::istringstream in(flog);
+        for (std::string line; std::getline(in, line);) {
+            const size_t a = line.find("KV-copy check after trunk step "), b = line.find(" on both nodes (");
+            if (a == std::string::npos || b == std::string::npos) continue;
+            v.push_back(line.substr(a, b - a));
+        }
+        return v;
+    };
+    auto count = [](const std::string& s, const char* what) {
+        size_t n = 0;
+        for (size_t at = 0; (at = s.find(what, at)) != std::string::npos; ++at) ++n;
+        return n;
+    };
+    /* the last KVF line's counts: "serial N CRCs, ... | KVF M CRCs" */
+    auto kvf_counts = [](const std::string& log, long long* ser, long long* kvf) {
+        *ser = *kvf = -1;
+        const size_t at = log.rfind("(tp8 build lane, lever KVF, fn4 pp_kvf ");
+        if (at == std::string::npos) return false;
+        const size_t s0 = log.find("serial ", at), k0 = log.find("| KVF ", at);
+        if (s0 == std::string::npos || k0 == std::string::npos) return false;
+        *ser = std::atoll(log.c_str() + s0 + 7);
+        *kvf = std::atoll(log.c_str() + k0 + 6);
+        return true;
+    };
+    const std::vector<std::string> six = { "--max-num-seqs", "6" };
+    const Out ref = serve("", six, {});
+    REQUIRE_EQ(ref.tok.size(), ps.size());
+    const std::vector<std::string> base = { "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" };
+    const std::vector<std::string> kvf = { "RADIANCE_PP_KV_CHECK_THREADS=3", "RADIANCE_PP_KVF_TEST_PART=64", "RADIANCE_PP_KVF_TEST_CHUNK=256" };
+    /* the KVRAM case's small pool (its 160-MiB host card; the mirror's tokens capped under that pool) */
+    const std::vector<std::string> kvram = { "RADIANCE_KVRAM=1", "RADIANCE_LLAMA_TEST_KVRAM=1", "RADIANCE_KVRAM_SLOT_TOKENS=256",
+                                             "RADIANCE_HOST_VRAM_MIB=160", "RADIANCE_KVRAM_TOKENS=1536" };
+    struct Arm { const char* name; const char* cut; int lanes; bool roll, ram; };
+    for (const Arm a : { Arm{ "W(1,3) one lane", "1,3", 1, false, false }, Arm{ "W(1,3) one lane, ROLL 3", "1,3", 1, true, false },
+                         Arm{ "W(1,3) one lane, KVRAM (the mirror in place)", "1,3", 1, false, true },
+                         Arm{ "W(2,4) two lanes", "2,4", 2, false, false } }) {
+        std::vector<std::string> env = base;
+        if (a.roll) env.push_back("RADIANCE_PP_KV_CHECK_ROLL=3");
+        if (a.ram) env = cat(env, kvram);
+        if (a.lanes > 1) env = cat(kSplitEnv, env);
+        const std::vector<std::string> ex = a.lanes > 1 ? lane_shape(a.lanes) : six;
+        const Out ctl = serve(a.cut, ex, env);
+        const Out on = serve(a.cut, ex, cat(env, kvf));
+        const std::vector<std::string> lc = crc_lines(ctl.flog), lo = crc_lines(on.flog);
+        long long ls = -1, lk = -1, fs = -1, fk = -1;
+        const bool lline = kvf_counts(on.llog, &ls, &lk), fline = kvf_counts(on.flog, &fs, &fk);
+        fprintf(stderr, "    KVF %s: tokens control %s / KVF %s; checks equal %zu / %zu, differ %zu / %zu; check lines %s; KVF line leader %s "
+                        "(serial %lld, KVF %lld) follower %s (serial %lld, KVF %lld); control's KVF lines %zu; kvram on %d\n", a.name,
+                ctl.tok == ref.tok ? "identical" : "DIFFERENT", on.tok == ref.tok ? "identical" : "DIFFERENT", lc.size(), lo.size(),
+                count(ctl.flog, "NOT the owner's bytes"), count(on.flog, "NOT the owner's bytes"),
+                lc == lo ? "the same line for line" : "DIFFER", lline ? "yes" : "NO", ls, lk, fline ? "yes" : "NO", fs, fk,
+                count(ctl.llog, "lever KVF") + count(ctl.flog, "lever KVF"),
+                (int)(on.llog.find("kvram: host-backed KV groups on") != std::string::npos));
+        CHECK_EQ(ctl.lrc, 0);
+        CHECK_EQ(on.lrc, 0);
+        CHECK(ctl.tok == ref.tok);
+        CHECK(on.tok == ref.tok);
+        CHECK(lo.size() >= 20);
+        CHECK_EQ(count(ctl.flog, "NOT the owner's bytes"), 0u);
+        CHECK_EQ(count(on.flog, "NOT the owner's bytes"), 0u);
+        if (a.lanes == 1) CHECK(lc == lo);   /* one lane: the same steps, the same checks, the same CRCs */
+        /* the KVF line every 64 CRCs on each node (a check a trunk step: >= 64 here) */
+        CHECK(lline);
+        CHECK(fline);
+        CHECK_EQ(ls, 0);
+        CHECK(lk >= 64);
+        CHECK_EQ(fs, 0);
+        CHECK(fk >= 64);
+        CHECK_EQ(count(ctl.llog, "lever KVF") + count(ctl.flog, "lever KVF"), 0u);   /* unset: no new line */
+        if (a.ram) CHECK(on.llog.find("kvram: host-backed KV groups on") != std::string::npos);
+        /* the mirror read in place under KVRAM (the stand-in's kv_attn host-backed), the staging path without it */
+        long long hbn = -1;
+        if (const size_t at = on.llog.rfind(" of the KVF CRCs read a host mirror in place"); at != std::string::npos) {
+            const size_t b = on.llog.rfind("; ", at);
+            if (b != std::string::npos) hbn = std::atoll(on.llog.c_str() + b + 2);
+        }
+        fprintf(stderr, "      the leader's KVF CRCs over a host mirror in place: %lld\n", hbn);
+        if (a.ram) CHECK(hbn > 0);
+        else CHECK_EQ(hbn, 0);
+    }
+    /* in process: pp_kvf 3 POSTed before the second prompt, 0 before the third -- both forms ran on both nodes, every check equal */
+    {
+        const Out ip = serve("1,3", six, base, {}, {}, 1);
+        long long ls = -1, lk = -1, fs = -1, fk = -1;
+        (void)kvf_counts(ip.llog, &ls, &lk);
+        (void)kvf_counts(ip.flog, &fs, &fk);
+        fprintf(stderr, "    KVF in process (POST pp_kvf 3, then 0): tokens %s; checks equal %zu, differ %zu; leader serial %lld / KVF %lld, "
+                        "follower serial %lld / KVF %lld\n", ip.tok == ref.tok ? "identical" : "DIFFERENT", crc_lines(ip.flog).size(),
+                count(ip.flog, "NOT the owner's bytes"), ls, lk, fs, fk);
+        CHECK(ip.tok == ref.tok);
+        CHECK_EQ(count(ip.flog, "NOT the owner's bytes"), 0u);
+        CHECK(lk > 0);
+        CHECK(fk > 0);
+        CHECK(ls > 0);
+        CHECK(fs > 0);
+    }
+    /* negative controls: the threaded CRC with its last part left out, on one node -> a differing check */
+    for (int side = 0; side < 2; ++side) {
+        const std::vector<std::string> mut = { "RADIANCE_PP_KVF_TEST_MUT=1" };
+        const Out m = serve("1,3", six, cat(base, kvf), side == 0 ? std::vector<std::string>{} : mut, side == 0 ? mut : std::vector<std::string>{});
+        const size_t bad = count(m.flog, "NOT the owner's bytes");
+        fprintf(stderr, "    KVF negative control (the last part left out on the %s): %zu differing checks\n", side == 0 ? "follower" : "leader", bad);
+        CHECK(bad > 0);
+    }
+}
+
+/* tp8 build lane (lever LBP, fn4 pp_lbp 1 / RADIANCE_PP_LBP=1; item 2): an idle BG lane about to plan first takes the next LBG piece of a
+ * running prompt from its home decode lane (Scheduler::lbp_pull: lane_long_bg's walk from n_computed + the rows in flight), not at the
+ * home's next plan. P79's burst bed (5 long prompts of 520-680 tokens beside two decoders, 64-token steps, --prefill-interleave 8, BEST's
+ * lane shape: 4 lanes, BG 2, follower segments, READY_FIRST, W(1,3), the KV copy checked every trunk step) under LBG 2, and P59b's bed
+ * (a 700-token prompt + a prefix hit's cold rest beside two decoders): arms LBG alone (control), LBG + LBP at start, LBG + LBP POSTed
+ * before the load. Claims: one plain process's tokens for every request in every arm; KV copies byte-equal; no lane order break; the LBP
+ * line (on both LBP arms of the burst) counts pulls that lent pieces; the control prints no LBP line (unset = today's output). Negative
+ * control: RADIANCE_PP_LBP_TEST_MUT=1 (the pull forgets the rows in flight: its piece overlaps one) must be caught -- the lanes' order
+ * check stops the engine, or tokens / the KV copy differ. */
+TEST(lbp_an_idle_bg_lane_pulls_the_next_lbg_piece_and_serves_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "64", "--max-model-len", "2048",
+                                           "--prefill-interleave", "8" };
+    const std::vector<int32_t> d1 = prompt_ids(7901, 40), d2 = prompt_ids(7902, 52);
+    std::vector<std::vector<int32_t>> burst;
+    for (int k = 0; k < 5; ++k) burst.push_back(prompt_ids(7910 + k, 520 + 40 * k));
+    auto load = [&](int port) {
+        std::vector<std::vector<int32_t>> out(2 + burst.size());
+        auto f1 = std::async(std::launch::async, [&] { return complete(port, d1, 300); });
+        auto f2 = std::async(std::launch::async, [&] { return complete(port, d2, 300); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        std::vector<std::future<std::vector<int32_t>>> fb;
+        for (const auto& p : burst) fb.push_back(std::async(std::launch::async, [&, p] { return complete(port, p, 12); }));
+        for (size_t k = 0; k < fb.size(); ++k) out[2 + k] = fb[k].get();
+        out[0] = f1.get();
+        out[1] = f2.get();
+        return out;
+    };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", ext));
+        ref = load(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    REQUIRE_EQ(ref.size(), 2 + burst.size());
+    /* the LBP run line: "... %lld pulls lent %lld pieces (%lld rows) ..." (the last one in the log) */
+    auto lbp_counts = [](const std::string& llog, long long* pulls, long long* pieces, long long* rows) {
+        *pulls = *pieces = *rows = -1;
+        const size_t at = llog.rfind("lever LBP (fn4 pp_lbp ");
+        if (at == std::string::npos) return false;
+        const size_t q = llog.find("tp8 build lane)", at);
+        const size_t c = q == std::string::npos ? q : llog.find(": ", q);
+        if (c == std::string::npos) return false;
+        return std::sscanf(llog.c_str() + c, ": %lld pulls lent %lld pieces (%lld rows)", pulls, pieces, rows) == 3;
+    };
+    /* RADIANCE_PP_LBP_TEST_HOLD_MS=60: a decode lane plans >= 60 ms after its commit (the cards' order: the home's step in flight while a
+     * BG piece commits; this backend's decode steps end at once, so the home would always plan -- and lend -- first) */
+    const std::vector<std::string> base = { "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                                            "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1",
+                                            "RADIANCE_PP_LONG_BG=2", "RADIANCE_PP_LBP_TEST_HOLD_MS=60" };
+    struct Arm { const char* name; bool env, post; int mut; };
+    long long pulled_all = 0;
+    int mut_tries = 0;
+    /* the mutant's pulls are timing's (a pull while a piece is in flight is what it breaks): it runs again, at most 4 starts, until it pulled */
+    std::vector<Arm> arms = { Arm{ "LBG 2 (control)", false, false, 0 }, Arm{ "LBG 2 + LBP at start", true, false, 0 },
+                              Arm{ "LBG 2 + LBP POSTed", false, true, 0 }, Arm{ "LBP mutant (rows in flight forgotten)", true, false, 1 } };
+    for (size_t ai = 0; ai < arms.size(); ++ai) {
+        const Arm arm = arms[ai];
+        std::vector<std::string> env = base;
+        if (arm.env) env.push_back("RADIANCE_PP_LBP=1");
+        if (arm.mut) env.push_back("RADIANCE_PP_LBP_TEST_MUT=1");
+        Serving sv;
+        REQUIRE(sv.start("1,3", cat(ext, { "--pp-lanes", "4" }), env));
+        if (arm.post) {
+            Call cl;
+            std::string out;
+            const int st = cl.send(sv.port, "/admin/fn4", json{ { "pp_lbp", 1 } }.dump()) ? cl.read(&out) : -1;
+            CHECK_EQ(st, 200);
+            if (st != 200) fprintf(stderr, "    POST pp_lbp: %d %s\n", st, out.c_str());
+        }
+        const std::vector<std::vector<int32_t>> got = load(sv.port);
+        kill(sv.lead.child.pid, SIGTERM);
+        const int lrc = sv.lead.finish(60), frc = sv.fol.finish(30);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        int differ = 0, empty = 0;
+        for (size_t i = 0; i < ref.size() && i < got.size(); ++i) {
+            if (got[i].empty()) ++empty;
+            if (ref[i] != got[i]) ++differ;
+        }
+        if (got.size() != ref.size()) differ = 1 << 20;
+        const bool kv_equal = flog.find("NOT the owner's bytes") == std::string::npos;
+        const bool broken = llog.find("the pieces would run out of order") != std::string::npos;
+        long long pulls = -1, pieces = -1, rows = -1;
+        const bool line = lbp_counts(llog, &pulls, &pieces, &rows);
+        fprintf(stderr, "    LBP %s: %d of %zu requests differ (%d empty); KV copy %s; order break %s; LBP line %s (%lld pulls, %lld pieces, "
+                        "%lld rows); exit %d / %d\n", arm.name, differ, ref.size(), empty, kv_equal ? "byte-equal" : "DIFFERS",
+                broken ? "YES" : "no", line ? "yes" : "no", pulls, pieces, rows, lrc, frc);
+        if (arm.mut) {
+            ++mut_tries;
+            if (pieces <= 0 && !broken && differ == 0 && kv_equal && mut_tries < 4) {   /* it never pulled: run it again */
+                arms.push_back(arm);
+                continue;
+            }
+            CHECK(pieces > 0 || broken || differ > 0);
+            CHECK(broken || differ > 0 || !kv_equal);   /* the negative control is caught */
+            continue;
+        }
+        CHECK_EQ(lrc, 0);
+        CHECK_EQ(frc, 0);
+        CHECK_EQ(differ, 0);
+        CHECK(kv_equal);
+        CHECK(!broken);
+        if (!arm.env && !arm.post) {
+            CHECK(!line);   /* unset: no new line */
+        } else {
+            CHECK(line);
+            pulled_all += std::max(0LL, pieces);
+        }
+    }
+    CHECK(pulled_all >= 1);   /* the pulls lent pieces in the LBP arms (timing decides how many in each) */
 }
