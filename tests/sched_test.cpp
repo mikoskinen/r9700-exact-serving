@@ -975,6 +975,80 @@ TEST(qwen_round60_tlr_a_prompts_last_piece_rides_bi5s_decode_turn) {
     rad::fn4::apply_pending(1, da);
 }
 
+/* Qwen loop round 75 (FINDINGS DEV note 07:54, the arms of DEV ASK 07:29): fn4 sched_interleave N under BI chunking 5 -- how many
+ * decode-only steps separate two pieces of a prompt that spans pieces while another sequence decodes. BI5 already gives the decode
+ * rows ONE turn after every lone piece (its turn holds prefill). Read by code (scheduler.cpp: the hold is armed after a non-last
+ * chunk, the turn takes the first held step; the second held step is a BI5 lone step whose prompt the hold keeps out and whose
+ * decoders the lone step leaves out, so the plan is empty and the hold drops to 0; BI5 then gives the turn it owes): N = 0 / 1 ->
+ * one turn a piece (1 = today's BI5), N >= 2 -> two turns a piece, whatever N. Pattern letters: P = a's piece alone, D = d's decode
+ * row alone, 0 = an empty plan (the engine replans at once). Every piece keeps alone's (position, rows, snapshot row). */
+TEST(qwen_round75_bi5_interleave_gives_one_turn_at_0_and_1_two_from_2) {
+    std::string err;
+    int da[rad::fn4::kSwitches];
+    const int len = 2600;
+    auto run = [&](int il, std::vector<int32_t>* pieces) {
+        CHECK(rad::fn4::request("sched_bi_chunk", 5, &err));
+        CHECK(rad::fn4::request("sched_interleave", il, &err));
+        rad::fn4::apply_pending(0, da);
+        Fixture f;
+        f.build();                        /* interval 256, budget 512 */
+        f.cfg.prefill_span = 2;
+        f.cfg.prefix_exact = true;
+        CHECK_OK(f.start());
+        auto rd = f.request(100, 400);
+        for (int i = 0; i < 100; ++i) rd->prompt[(size_t)i] = 30000 + i;   /* no prefix shared with `a` */
+        rd->ignore_eos = true;
+        const uint64_t d = f.add(std::move(rd));
+        for (int k = 0; k < 3 && f.sch.step(); ++k) f.commit_plain();      /* d decodes */
+        const uint64_t a = f.submit(len, 2);
+        std::string pat;
+        int nulls = 0;
+        bool a_done = false;
+        for (int k = 0; k < 120 && !a_done; ++k) {
+            if (!f.sch.step()) { pat += '0'; if (++nulls > 8) break; continue; }
+            bool has_d = false, has_a = false;
+            for (const StepEntry& e : f.sch.plan().e) {
+                if (e.seq == d && !e.is_prefill) has_d = true;
+                if (e.seq == a && e.is_prefill) {
+                    has_a = true;
+                    pieces->push_back(e.ctx_len); pieces->push_back(e.n_tokens); pieces->push_back(e.ckpt_tok);
+                    if (e.ctx_len + e.n_tokens >= len) a_done = true;
+                }
+            }
+            pat += has_a ? (has_d ? 'M' : 'P') : (has_d ? 'D' : '.');
+            f.commit_plain();
+        }
+        CHECK(rad::fn4::request("sched_interleave", -1, &err));
+        CHECK(rad::fn4::request("sched_bi_chunk", 0, &err));
+        rad::fn4::apply_pending(1, da);
+        return pat;
+    };
+    /* decode-only steps between consecutive pieces of a (empty plans not counted), from the first piece to the last */
+    auto turns = [](const std::string& pat) {
+        std::vector<int> v;
+        int n = -1;
+        for (char c : pat) {
+            if (c == 'P' || c == 'M') { if (n >= 0) v.push_back(n); n = 0; }
+            else if (c == 'D' && n >= 0) ++n;
+        }
+        return v;
+    };
+    std::vector<int32_t> p0, p1, p2, p3, p5;
+    const std::string s0 = run(0, &p0), s1 = run(1, &p1), s2 = run(2, &p2), s3 = run(3, &p3), s5 = run(5, &p5);
+    printf("  bi5 interleave patterns: 0 %s | 1 %s | 2 %s | 3 %s | 5 %s\n", s0.c_str(), s1.c_str(), s2.c_str(), s3.c_str(), s5.c_str());
+    const std::vector<int> t0 = turns(s0), t1 = turns(s1), t2 = turns(s2), t3 = turns(s3), t5 = turns(s5);
+    REQUIRE(t0.size() >= 3);                                  /* a spans four pieces or more */
+    for (int x : t0) CHECK_EQ(x, 1);                          /* BI5: one turn after every piece */
+    CHECK(t1 == t0);                                          /* N = 1 is BI5's own alternation: nothing moves */
+    CHECK(s1 == s0);
+    for (int x : t2) CHECK_EQ(x, 2);                          /* N = 2: two turns a piece */
+    CHECK(t3 == t2);                                          /* N >= 2 gives two, whatever N (the empty plan ends the hold) */
+    CHECK(t5 == t2);
+    CHECK(s2.find('0') != std::string::npos);                 /* the empty plan the engine replans after */
+    CHECK(s0.find('M') == std::string::npos && s2.find('M') == std::string::npos);   /* BI5: no piece beside a decode row */
+    CHECK(p0 == p1 && p0 == p2 && p0 == p3 && p0 == p5);      /* every piece = the same (position, rows, snapshot row) */
+}
+
 /* Qwen loop round 51 (AgentX c32 arm BI5, READY 'AGX ARMS addendum 2'): under BI chunking 5 no step carries a prefill piece
  * beside a decode row. With a streamed KV group a step that does is a staged pass (kvstream/bind.cpp kv_pass_view: n_tok >
  * decode rows) and kvstream_step_runs stages EVERY sequence's history one layer at a time from the host mirror -- agx4's
