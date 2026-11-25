@@ -13441,7 +13441,10 @@ TEST(d88_agr_at_the_pools_ceiling_keeps_the_cache_and_one_process_tokens) {
  * (7 + FWS), BEST's shape 4 lanes BG 2 + the KV-copy check (4 + FWS, unset gate + FWS), and with BEST's leader env
  * RADIANCE_SCHED_PUB_PROMPT=2 (running prompts' entries on the list, shared: 4 off / on). Every request = one process's tokens on the
  * default pool, all answered, both nodes exit 0, no E line, KV-copy 0 differ; the run line's FWS counts: calls answered without
- * a walk > 0 and walks fewer than the gate's evict calls (control: walks >= the gate's calls, none answered without one). */
+ * a walk > 0 and walks fewer than the gate's evict calls (control: walks >= the gate's calls, none answered without one) -- in the
+ * arms where the gate calls more than 4 times. The wrap arm's gate (7) calls 0-1 times a run, so whether a call there is answered
+ * without a walk is timing: 1 run alone, 0 in two full sets run beside other builds (PREFILL m116 / m120, 25.11.); its tokens,
+ * KV-copy and start-line claims stay. */
 TEST(d93_fws_at_the_pools_ceiling_keeps_one_process_tokens) {
     REQUIRE(world().ok);
     const std::vector<std::string> kBest = { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2",
@@ -13527,8 +13530,11 @@ TEST(d93_fws_at_the_pools_ceiling_keeps_one_process_tokens) {
             CHECK_EQ(on, fm.second ? 1LL : 0LL);
             CHECK_EQ(start_line, fm.second);
             if (fm.second) {
-                CHECK(skips > 0);
-                if (gate_ev > 4) CHECK(walks < gate_ev);   /* each gate call was a trim + an evict walk before */
+                CHECK(skips >= 0);   /* the run line was read */
+                if (gate_ev > 4) {
+                    CHECK(skips > 0);
+                    CHECK(walks < gate_ev);   /* each gate call was a trim + an evict walk before */
+                }
             } else {
                 CHECK_EQ(skips, 0LL);
                 CHECK(walks >= gate_ev);
