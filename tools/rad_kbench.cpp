@@ -2240,6 +2240,10 @@ void usage() {
         "                     filter does not change any other case's inputs\n"
         "      --tol X        override every tolerance with X (for bisecting, not for passing)\n"
         "      --max-tok N    the max_tok declare is run at (default 512; small on purpose)\n"
+        "      --world N      declare as rank --rank of N tensor-parallel ranks (default 1): the\n"
+        "                     sharded weights and ops at one rank's extents, so a shard shape is\n"
+        "                     timed beside the whole one on one card (collectives are not run)\n"
+        "      --rank R       with --world: the rank declared (default 0)\n"
         "      --mm-max-patches N  the encoder pass declare is run at, so a media tower's\n"
         "                     kernels are in the graph: default 2048 (rounded to whole output\n"
         "                     rows) when the container carries an encoder, 0 to leave it out\n"
@@ -2300,6 +2304,7 @@ int main(int argc, char** argv) {
     uint64_t seed = 20260904;
     double   tol_override = -1;
     int64_t  max_tok = 512;
+    int      world = 1, rank = 0;   /* tp8 loop P108: --world / --rank (the shard shapes on one card) */
     /* Encoder pass size for declare, so a media tower's kernels are in the graph. -1 is auto: a
      * pass smaller than a serve's when the container carries an encoder (radiance.encoder). */
     int64_t  mm_max_patches = -1;
@@ -2362,6 +2367,8 @@ int main(int argc, char** argv) {
         else if (a == "--seed")    seed = (uint64_t)std::strtoull(next("--seed"), nullptr, 10);
         else if (a == "--tol")     tol_override = std::strtod(next("--tol"), nullptr);
         else if (a == "--max-tok") max_tok = std::atoll(next("--max-tok"));
+        else if (a == "--world")   world = std::atoi(next("--world"));
+        else if (a == "--rank")    rank = std::atoi(next("--rank"));
         else if (a == "--max-ctx") max_ctx_flag = std::atoll(next("--max-ctx"));
         else if (a == "--mm-max-patches") mm_max_patches = std::atoll(next("--mm-max-patches"));
         else if (a == "--kv-cache-dtype") {
@@ -2550,7 +2557,12 @@ int main(int argc, char** argv) {
      * ...) are checked; max_spec 0 would leave them out. The default depth is the plugin's
      * (rad_arch_probe), as in the engine and rad-tune, so the checked graph is the served one. */
     RadBuildCtx ctx{};
-    ctx.rank = 0; ctx.world_size = 1; ctx.max_tok = max_tok;
+    if (world < 1 || world > 64 || rank < 0 || rank >= world) {
+        std::fprintf(stderr, "rad-kbench: --world %d --rank %d: want 1 <= world <= 64 and 0 <= rank < world\n", world, rank);
+        return 2;
+    }
+    ctx.rank = rank; ctx.world_size = world; ctx.max_tok = max_tok;
+    if (world > 1) RAD_INFO("  declared as rank %d of %d (--world): one rank's shard shapes", rank, world);
     RadArchProbe probe{};
     (void)rad_tools_probe(plugins, meta, &probe);
     ctx.max_spec = n_spec >= 0 ? n_spec : probe.draft_depth;
