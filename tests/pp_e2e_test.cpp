@@ -19697,7 +19697,9 @@ TEST(lbp_an_idle_bg_lane_pulls_the_next_lbg_piece_and_serves_one_process_tokens)
  * RADIANCE_PP_LBP_TEST_HOLD_MS=60) + the leader's head in segments with a 40-ms gap (RADIANCE_PP_LEAD_SEG=1, its TEST_WAIT_MS) under
  * LBG 2; arms: the controls (LBG alone, LBG + LBP 1; RADIANCE_PP_LBL_TEST_LINE=1 prints LBL's line with the lever off: its last chunks
  * planned home), LBL alone at start / POSTed (pp_lbp 4), LBL + LBP at start (5), LBL + LBO POSTed (6),
- * and lever MLN's third BG lane (5 lanes BG 3, LBG 3) with LBL + LBP (5) and LBL alone (4); every arm at W(2,3) (a wrap-around cut).
+ * lever MLN's third BG lane (5 lanes BG 3, LBG 3) with LBL + LBP (5) and LBL alone (4), and lever LBA's form of the kept set
+ * (pp_long_bg 1026: LBG 2 + LBA's early walk, where LBL's last chunk takes the early walk before the admissions) as a control (LBP 1, test
+ * line) and with LBL + LBP (5); every arm at W(2,3) (a wrap-around cut).
  * Claims: one plain process's tokens for every request in every arm; KV copies byte-equal; no lane order break; exits 0; the LBL arms
  * never plan a last chunk home while pieces run (home 0) and, over them, lent + held >= 1; the control prints no LBL line without the test
  * env (unset = today's output). The KL recording at 4 lanes BG 2 W(1,3) with pp_lbp 5 + LBG 2 is one process's. Printed, not claimed
@@ -19751,7 +19753,7 @@ TEST(d127_lbl_the_last_chunk_of_a_prompt_with_lbg_pieces_in_flight_goes_to_a_bg_
     const std::vector<std::string> base = { "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
                                             "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1",
                                             "RADIANCE_PP_SEG_TEST_WAIT_MS=15", "RADIANCE_PP_LEAD_SEG=1", "RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=40" };
-    struct Arm { const char* name; int lanes, bg, val; bool post, test_line, hold; };
+    struct Arm { const char* name; int lanes, bg, val; bool post, test_line, hold; int lbg = 0; };   /* lbg: RADIANCE_PP_LONG_BG (0: bg) */
     const std::vector<Arm> arms = { Arm{ "control LBG 2 (LBL off, test line)", 4, 2, 0, false, true, true },
                                     Arm{ "control LBG 2 (no test line)", 4, 2, 0, false, false, true },
                                     Arm{ "control LBG 2 + LBP 1 (LBL off, test line)", 4, 2, 1, false, true, true },
@@ -19760,12 +19762,14 @@ TEST(d127_lbl_the_last_chunk_of_a_prompt_with_lbg_pieces_in_flight_goes_to_a_bg_
                                     Arm{ "LBL + LBP (pp_lbp 5) at start", 4, 2, 5, false, false, true },
                                     Arm{ "LBL + LBO (pp_lbp 6) POSTed", 4, 2, 6, true, false, true },
                                     Arm{ "MLN 5 lanes BG 3, LBG 3, LBL + LBP (pp_lbp 5)", 5, 3, 5, false, false, true },
-                                    Arm{ "MLN 5 lanes BG 3, LBG 3, LBL alone (pp_lbp 4)", 5, 3, 4, false, false, true } };
+                                    Arm{ "MLN 5 lanes BG 3, LBG 3, LBL alone (pp_lbp 4)", 5, 3, 4, false, false, true },
+                                    Arm{ "control LBA (pp_long_bg 1026 = the kept set's) + LBP 1 (test line)", 4, 2, 1, false, true, true, 1026 },
+                                    Arm{ "LBA (pp_long_bg 1026) + LBL + LBP (pp_lbp 5)", 4, 2, 5, false, false, true, 1026 } };
     long long acted = 0, home_ctl = 0;
     for (const Arm& arm : arms) {
         std::vector<std::string> env = base;
         env.push_back("RADIANCE_PP_BG_LANE=" + std::to_string(arm.bg));
-        env.push_back("RADIANCE_PP_LONG_BG=" + std::to_string(arm.bg));
+        env.push_back("RADIANCE_PP_LONG_BG=" + std::to_string(arm.lbg > 0 ? arm.lbg : arm.bg));
         if (!arm.post && arm.val > 0) env.push_back("RADIANCE_PP_LBP=" + std::to_string(arm.val));
         if (arm.hold) env.push_back("RADIANCE_PP_LBP_TEST_HOLD_MS=60");
         if (arm.test_line) env.push_back("RADIANCE_PP_LBL_TEST_LINE=1");
