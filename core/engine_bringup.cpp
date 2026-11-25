@@ -4648,13 +4648,27 @@ int Engine::configure_kv() {
             RAD_WARN("RADIANCE_CK_DISK='%s' (lever SDT): want path:GiB[:prefill tok/s]; no disk tier", cd);
         } else {
             const int st = ranks_[0]->prefix.open_disk_tier(path, (int64_t)(gib * (double)((int64_t)1 << 30)), tps);
-            if (st != RAD_OK)
+            /* Qwen loop round 74, QUEUE Q156: RADIANCE_CK_DISK_WB=<low-water mark, free slots> = the write-back form
+             * (PrefixCache::set_disk_writeback); unset / 0 = written through as before */
+            const char* wbe = std::getenv("RADIANCE_CK_DISK_WB");
+            const int wb = wbe && *wbe ? std::max(0, std::min(4096, std::atoi(wbe))) : 0;
+            if (st != RAD_OK) {
                 RAD_WARN("RADIANCE_CK_DISK (lever SDT): %s not opened (%s); no disk tier", path.c_str(), rad_strerror(st));
-            else
-                RAD_INFO("snapshot disk tier (lever SDT): %s, %lld snapshot(s) of %s (%.1f GiB), written through behind the "
-                         "steps, read back where the read beats half the prefill it saves (prefill %.0f tok/s)",
-                         path.c_str(), (long long)ranks_[0]->prefix.disk_tier()->extents(),
-                         humanb(ck_store_.slot_bytes()).c_str(), gib, tps > 0 ? tps : 8000.0);
+            } else {
+                ranks_[0]->prefix.set_disk_writeback(wb);
+                if (wb > 0)
+                    RAD_INFO("snapshot disk tier (lever SDT, write-back, Q156): %s, %lld snapshot(s) of %s (%.1f GiB) beyond "
+                             "the %lld in RAM, written back ahead of the store's eviction (low-water mark %d free slots), "
+                             "read back where the read beats half the prefill it saves (prefill %.0f tok/s)",
+                             path.c_str(), (long long)ranks_[0]->prefix.disk_tier()->extents(),
+                             humanb(ck_store_.slot_bytes()).c_str(), gib, (long long)cfg_.checkpoint_slots, wb,
+                             tps > 0 ? tps : 8000.0);
+                else
+                    RAD_INFO("snapshot disk tier (lever SDT): %s, %lld snapshot(s) of %s (%.1f GiB), written through behind the "
+                             "steps, read back where the read beats half the prefill it saves (prefill %.0f tok/s)",
+                             path.c_str(), (long long)ranks_[0]->prefix.disk_tier()->extents(),
+                             humanb(ck_store_.slot_bytes()).c_str(), gib, tps > 0 ? tps : 8000.0);
+            }
         }
     }
 

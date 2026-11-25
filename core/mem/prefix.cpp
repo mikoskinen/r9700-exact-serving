@@ -1451,28 +1451,9 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
     return RAD_OK;
 }
 
-/* The full store's eviction (reserve_checkpoint; lever SDT's fetch too): retention over every session, then, if that freed no
- * slot, one victim by the retain order. A snapshot holding no slot (disk-resident) or whose slot is being written (lever SDT)
- * is no victim. A victim with its disk copy gives up its slot and keeps its record (lever SDT). True when a slot is free. */
-bool PrefixCache::evict_one_slot() {
-    {
-        /* Run retention over every session. Iterate a copy of the keys: retain() erases sessions
-         * it empties. */
-        std::vector<uint64_t> sessions;
-        sessions.reserve(ck_by_session_.size());
-        for (const auto& s : ck_by_session_) sessions.push_back(s.first);
-        for (uint64_t s : sessions) retain(s);
-        if (kv_->free_checkpoint_slots() > 0) return true;
-    }
-    /* Evict the least recently used snapshot, where a use is its reservation or a lookup
-     * resuming from it, and never one handed out or reserved this step (its admission
-     * restores from the slot ahead of the step; the save lands in it after). A tip gets
-     * no protection beyond its recency: sessions are request ids, and a client that
-     * rewrites its last message leaves one tip per turn that no later turn reaches, while
-     * the anchor every turn resumes from is used each turn. */
-    auto may_go = [&](const std::pair<const BlockHash, Ckpt>& kvp) {
-        return !handed(kvp.first) && !reserved(kvp.first) && kvp.second.slot >= 0 && !kvp.second.writing;
-    };
+/* The full store's victim by the retain order (0 LRU, DER 1, DER 2) among the snapshots `may_go` admits; nullptr if none. */
+template <class Ok>
+const PrefixCache::Ckpt* PrefixCache::pick_victim(Ok may_go) const {
     const Ckpt* victim = nullptr;
     if (retain_order_ == 0) {
         for (const auto& kvp : ck_by_prefix_) {
@@ -1507,7 +1488,38 @@ bool PrefixCache::evict_one_slot() {
         }
         if (!victim) victim = tip_victim;
     }
+    return victim;
+}
+
+/* The full store's eviction (reserve_checkpoint; lever SDT's fetch too): retention over every session, then, if that freed no
+ * slot, one victim by the retain order. A snapshot holding no slot (disk-resident) or whose slot is being written (lever SDT)
+ * is no victim. A victim with its disk copy gives up its slot and keeps its record (lever SDT). True when a slot is free. */
+bool PrefixCache::evict_one_slot() {
+    {
+        /* Run retention over every session. Iterate a copy of the keys: retain() erases sessions
+         * it empties. */
+        std::vector<uint64_t> sessions;
+        sessions.reserve(ck_by_session_.size());
+        for (const auto& s : ck_by_session_) sessions.push_back(s.first);
+        for (uint64_t s : sessions) retain(s);
+        if (kv_->free_checkpoint_slots() > 0) return true;
+    }
+    /* Evict the least recently used snapshot, where a use is its reservation or a lookup
+     * resuming from it, and never one handed out or reserved this step (its admission
+     * restores from the slot ahead of the step; the save lands in it after). A tip gets
+     * no protection beyond its recency: sessions are request ids, and a client that
+     * rewrites its last message leaves one tip per turn that no later turn reaches, while
+     * the anchor every turn resumes from is used each turn. */
+    auto may_go = [&](const std::pair<const BlockHash, Ckpt>& kvp) {
+        return !handed(kvp.first) && !reserved(kvp.first) && kvp.second.slot >= 0 && !kvp.second.writing;
+    };
+    const Ckpt* victim = nullptr;
+    /* Q156 write-back: a victim whose copy is on disk first (its slot goes, nothing is lost) */
+    if (disk_ && wb_lwm_ > 0)
+        victim = pick_victim([&](const std::pair<const BlockHash, Ckpt>& kvp) { return may_go(kvp) && kvp.second.disk >= 0; });
+    if (!victim) victim = pick_victim(may_go);
     if (!victim) return false;
+    if (disk_ && wb_lwm_ > 0 && victim->disk < 0) ++stats_.sdt_wb_late;
     RAD_DEBUG("prefix cache: store full, snapshot at %lld of session %llu (%s) evicted "
               "as the least recently used, unused for %.1f s", (long long)victim->pos,
               (unsigned long long)victim->session,
@@ -1550,11 +1562,16 @@ void PrefixCache::disk_poll() const {
         }
         it->second.writing = false;
         if (d.ok) {
-            if (++stats_.sdt_written % 256 == 1)
-                RAD_INFO("snapshot disk tier (lever SDT): %lld written, %lld spilled (slot given up, kept on disk), %lld read "
-                         "back, %lld declined by the rule, %lld lost to the ring, %lld re-reservations refused while writing",
+            ++stats_.sdt_written;
+            if (wb_lwm_ > 0 ? stats_.sdt_written % 64 == 1 : stats_.sdt_written % 256 == 1)
+                RAD_INFO("snapshot disk tier (lever SDT%s): %lld written, %lld spilled (slot given up, kept on disk), %lld read "
+                         "back, %lld declined by the rule, %lld lost to the ring, %lld re-reservations refused while writing; "
+                         "write-back: %lld started, %lld slots given up, %lld kept (used meanwhile), %lld evictions with no "
+                         "disk copy", wb_lwm_ > 0 ? " write-back" : "",
                          (long long)stats_.sdt_written, (long long)stats_.sdt_spilled, (long long)stats_.sdt_fetched,
-                         (long long)stats_.sdt_declined, (long long)stats_.sdt_lost, (long long)stats_.sdt_busy);
+                         (long long)stats_.sdt_declined, (long long)stats_.sdt_lost, (long long)stats_.sdt_busy,
+                         (long long)stats_.sdt_wb_started, (long long)stats_.sdt_wb_freed, (long long)stats_.sdt_wb_kept,
+                         (long long)stats_.sdt_wb_late);
         } else {
             it->second.disk = -1;
             sdt_by_tag_.erase(t);
@@ -1604,6 +1621,61 @@ bool PrefixCache::sdt_spill(const BlockHash& key) {
     return true;
 }
 
+/* Q156 write-back. (1) Copies that landed: the snapshot gives up its slot (sdt_spill) unless it was used since its copy began
+ * or is handed out / reserved now -- then it keeps the slot and the copy (the next eviction spills it at once). (2) While the
+ * store's free slots plus the copies in flight are under the low-water mark: the next victim by the retain order among the
+ * valid, settled snapshots that may go (not handed out or reserved this step, not being written, no UNR3 overlay); one with a
+ * disk copy gives up its slot now, any other is copied to the ring behind the steps (its slot busy until the copy lands).
+ * SETTLED = committed >= kWbSettle steps ago: commit_checkpoint runs when the save is ISSUED (scheduler.cpp, 'issuing the copy
+ * is enough' for a restore on the same stream), so the bytes of a snapshot committed this step may still be in flight to the
+ * host slot; a later step's pass on the same streams has run behind them. */
+void PrefixCache::sdt_wb_step() {
+    static constexpr uint64_t kWbSettle = 4;
+    disk_poll();
+    size_t keep = 0;
+    for (size_t i = 0; i < wb_pending_.size(); ++i) {
+        const BlockHash k = wb_pending_[i];
+        auto it = ck_by_prefix_.find(k);
+        if (it == ck_by_prefix_.end() || !it->second.wb) continue;   /* retired meanwhile (or another record now) */
+        Ckpt& c = it->second;
+        if (c.writing) { wb_pending_[keep++] = k; continue; }
+        c.wb = false;
+        if (c.disk < 0 || c.slot < 0) continue;                     /* the copy failed, or the slot went already */
+        if (c.used == c.wb_used && !handed(k) && !reserved(k)) {
+            if (sdt_spill(k)) ++stats_.sdt_wb_freed;
+        } else {
+            ++stats_.sdt_wb_kept;
+        }
+    }
+    wb_pending_.resize(keep);
+    int64_t avail = kv_->free_checkpoint_slots() + (int64_t)wb_pending_.size();
+    while (avail < (int64_t)wb_lwm_) {
+        const Ckpt* v = pick_victim([&](const std::pair<const BlockHash, Ckpt>& kvp) {
+            const Ckpt& c = kvp.second;
+            return c.slot >= 0 && !c.writing && c.valid && c.overlay == 0 && step_ >= c.commit_step + kWbSettle &&
+                   !handed(kvp.first) && !reserved(kvp.first);
+        });
+        if (!v) break;
+        const BlockHash vh = v->prefix;
+        auto it = ck_by_prefix_.find(vh);
+        if (it == ck_by_prefix_.end()) break;
+        Ckpt& c = it->second;
+        if (c.disk >= 0) {   /* its copy is on disk already (read back earlier, or kept): the slot goes now */
+            if (!sdt_spill(vh)) break;
+            ++stats_.sdt_wb_freed;
+            ++avail;
+            continue;
+        }
+        sdt_write(c, vh);
+        if (!c.writing) break;   /* every extent is being written: the ring is busy */
+        c.wb = true;
+        c.wb_used = c.used;
+        wb_pending_.push_back(vh);
+        ++stats_.sdt_wb_started;
+        ++avail;
+    }
+}
+
 bool PrefixCache::sdt_fetch(Ckpt& c, const BlockHash& key) {
     HostArena* a = kv_->checkpoint_store();
     if (!disk_ || !a || c.slot >= 0 || c.disk < 0 || c.writing) return false;
@@ -1644,8 +1716,19 @@ void PrefixCache::commit_checkpoint(const BlockHash& prefix) {
     it->second.valid = true;
     /* Tell the tiers (for the session view) only now that the slot holds this state. */
     if (tiers_) tiers_->note_snapshot(prefix, it->second.slot, it->second.pos);
-    /* lever SDT: written through, behind the step (the slot stays busy until the write completes) */
-    if (disk_) { it->second.disk = -1; sdt_write(it->second, prefix); }
+    it->second.commit_step = step_;
+    if (disk_) {
+        /* lever SDT: the slot holds new bytes, so a disk copy of the old ones is stale -- its extent goes back to the ring
+         * (Q156; before, the record forgot it while the ring still named its tag: the same tag as the next copy's) */
+        if (it->second.disk >= 0 && !it->second.writing) {
+            disk_->release(it->second.disk, it->second.disk_tag);
+            sdt_by_tag_.erase(it->second.disk_tag);
+        }
+        it->second.disk = -1;
+        /* written through, behind the step (the slot stays busy until the write completes); the write-back form (Q156)
+         * copies it when the store lets it go (sdt_wb_step) */
+        if (wb_lwm_ <= 0) sdt_write(it->second, prefix);
+    }
 }
 
 
@@ -1664,6 +1747,8 @@ void PrefixCache::begin_step() {
         unindex_ckpt(sess, h);
     }
     unrested_.clear();
+    ++step_;
+    if (disk_ && wb_lwm_ > 0) sdt_wb_step();   /* Q156: after the last step's hand-outs and reservations are released */
 }
 
 int64_t PrefixCache::retire_unrested(uint64_t owner, const std::vector<BlockHash>& hs, int64_t kept_b) {

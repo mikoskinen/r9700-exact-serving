@@ -10006,3 +10006,153 @@ TEST(ideas_sdt_a_spilled_snapshot_is_read_back_from_disk_where_the_read_pays) {
         ::unlink(tmpl);
     }
 }
+
+/* Qwen loop round 74, QUEUE Q156 (FINDINGS TEST note 05:33 / DEV answer 06:01 25.11.: q4sdt2 wrote 2,305 snapshots and spilled 0
+ * -- a write-through ring smaller than the store holds only snapshots still in RAM): the q4sdt2 shape in small. A 4-slot store,
+ * a 3-extent ring, seven conversations' snapshots at 128 (bytes 0x40 + i), the RAM store full from the fifth on. WRITE-BACK
+ * (low-water mark 1): each store-full step copies the least recently used snapshot to the ring and gives up its slot when the
+ * copy lands -> 0..3 spilled, the ring's oldest (0) lost when 3 is copied, 1 read back after its RAM copy is gone (its bytes),
+ * 0 lost, 6 still served from RAM, no eviction without a disk copy. NEGATIVE CONTROL = today's write-through on the same
+ * sequence: 0 spilled, 1 not served. */
+TEST(ideas_sdt_wb_a_ring_smaller_than_the_store_serves_the_snapshots_ram_let_go) {
+    for (int arm = 0; arm < 2; ++arm) {   /* 0 write-back (lwm 1), 1 write-through (today, the negative control) */
+        Fixture f;
+        CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/4));
+        f.pc.set_policy(std::make_unique<KeepAll>());
+        char tmpl[] = "/tmp/ideas-sdtwb-XXXXXX";
+        const int fd = mkstemp(tmpl);
+        REQUIRE(fd >= 0);
+        ::close(fd);
+        HostArena* ar = f.kv.checkpoint_store();
+        REQUIRE(ar != nullptr);
+        const int64_t SB = ar->slot_bytes();
+        const int64_t stride = (SB + 4095) / 4096 * 4096;
+        CHECK_OK(f.pc.open_disk_tier(tmpl, 3 * stride, 1000.0));
+        REQUIRE(f.pc.disk_tier() != nullptr);
+        CHECK_EQ(f.pc.disk_tier()->extents(), 3ll);
+        f.pc.set_disk_writeback(arm == 0 ? 1 : 0);
+        std::vector<std::vector<int32_t>> conv;
+        std::vector<std::vector<BlockHash>> hs;
+        auto step = [&] {   /* a step, its copies landing, the next step */
+            f.pc.begin_step();
+            f.pc.disk_tier()->flush();
+            f.pc.begin_step();
+        };
+        for (int i = 0; i < 7; ++i) {
+            conv.push_back(tok_run(1000 * (i + 1), 16 * 9));
+            hs.push_back(chain_of(conv.back()));
+            publish(f, (uint64_t)(i + 1), conv.back(), 16 * 8);
+            step();
+            int32_t s = -1;
+            CHECK_OK(f.pc.reserve_checkpoint((uint64_t)(i + 1), 128, hs.back()[7], &s));
+            REQUIRE(s >= 0);
+            std::memset(ar->at(s), 0x40 + i, (size_t)SB);   /* the engine's save, in miniature */
+            f.pc.commit_checkpoint(hs.back()[7]);
+            f.pc.disk_tier()->flush();
+            f.pc.disk_poll();
+        }
+        step();
+        const auto bytes_are = [&](int32_t slot, int fill) {
+            if (slot < 0) return false;
+            const unsigned char* b = (const unsigned char*)ar->at(slot);
+            for (int64_t i = 0; i < SB; ++i)
+                if (b[i] != (unsigned char)fill) return false;
+            return true;
+        };
+        const CacheHit h1 = f.pc.lookup(conv[1], {});
+        const CacheHit h0 = f.pc.lookup(conv[0], {});
+        const CacheHit h6 = f.pc.lookup(conv[6], {});
+        CHECK_EQ(h6.n_linear_tokens, 128);
+        CHECK(bytes_are(h6.checkpoint_slot, 0x46));
+        CHECK_EQ(h0.n_linear_tokens, 0);
+        const auto& st = f.pc.stats();
+        if (arm == 0) {
+            CHECK_EQ(st.sdt_wb_started, 4ll);
+            CHECK_EQ(st.sdt_wb_freed, 4ll);
+            CHECK_EQ(st.sdt_spilled, 4ll);
+            CHECK_EQ(st.sdt_written, 4ll);
+            CHECK_EQ(st.sdt_lost, 1ll);                              /* 0: the ring's oldest when 3 was copied */
+            CHECK_EQ(st.sdt_wb_late, 0ll);
+            CHECK_EQ(h1.n_linear_tokens, 128);                       /* read back after its RAM copy went */
+            CHECK(bytes_are(h1.checkpoint_slot, 0x41));              /* the bytes written */
+            CHECK_EQ(st.sdt_fetched, 1ll);
+        } else {
+            CHECK_EQ(st.sdt_written, 7ll);
+            CHECK_EQ(st.sdt_spilled, 0ll);                           /* q4sdt2's 0 */
+            CHECK_EQ(st.sdt_fetched, 0ll);
+            CHECK_EQ(h1.n_linear_tokens, 0);
+            CHECK_EQ(st.sdt_wb_started, 0ll);
+        }
+        ::unlink(tmpl);
+    }
+}
+
+/* Q156, the write-back's two guards. (a) SETTLE: a snapshot committed this step is not copied (commit_checkpoint runs when
+ * the save is issued, so its bytes may still be in flight to the host slot) -- the copy starts 4 steps after its commit.
+ * (b) USED MEANWHILE: a snapshot handed out while its copy is in flight keeps its slot when the copy lands (counted 'kept')
+ * and gives it up at once to the next full-store eviction, before any snapshot without a disk copy; NEGATIVE CONTROL = test
+ * ideas_sdt_wb_a_ring_smaller..., where the untouched copies give up their slots. */
+TEST(ideas_sdt_wb_copies_only_settled_snapshots_and_keeps_one_used_while_copied) {
+    Fixture f;
+    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/2));
+    f.pc.set_policy(std::make_unique<KeepAll>());
+    char tmpl[] = "/tmp/ideas-sdtwb2-XXXXXX";
+    const int fd = mkstemp(tmpl);
+    REQUIRE(fd >= 0);
+    ::close(fd);
+    HostArena* ar = f.kv.checkpoint_store();
+    REQUIRE(ar != nullptr);
+    const int64_t SB = ar->slot_bytes();
+    const int64_t stride = (SB + 4095) / 4096 * 4096;
+    CHECK_OK(f.pc.open_disk_tier(tmpl, 4 * stride, 1000.0));
+    f.pc.set_disk_writeback(1);
+    std::vector<std::vector<int32_t>> conv;
+    std::vector<std::vector<BlockHash>> hs;
+    auto snap = [&](int i) {
+        conv.push_back(tok_run(5000 * (i + 1), 16 * 9));
+        hs.push_back(chain_of(conv.back()));
+        publish(f, (uint64_t)(i + 1), conv.back(), 16 * 8);
+        int32_t s = -1;
+        CHECK_OK(f.pc.reserve_checkpoint((uint64_t)(i + 1), 128, hs.back()[7], &s));
+        REQUIRE(s >= 0);
+        std::memset(ar->at(s), 0x60 + i, (size_t)SB);
+        f.pc.commit_checkpoint(hs.back()[7]);
+    };
+    f.pc.begin_step();
+    snap(0);
+    snap(1);                                    /* the store is full, both committed this step */
+    f.pc.begin_step();
+    CHECK_EQ(f.pc.stats().sdt_wb_started, 0ll); /* (a) unsettled: no copy yet */
+    f.pc.begin_step();
+    f.pc.begin_step();
+    CHECK_EQ(f.pc.stats().sdt_wb_started, 0ll);
+    f.pc.begin_step();                          /* 4 steps after the commit: 0 (the least recently used) is copied */
+    CHECK_EQ(f.pc.stats().sdt_wb_started, 1ll);
+    const CacheHit h = f.pc.lookup(conv[0], {}); /* (b) 0 handed out while its copy is in flight */
+    CHECK_EQ(h.n_linear_tokens, 128);
+    f.pc.disk_tier()->flush();
+    f.pc.begin_step();                          /* 0's copy lands: used meanwhile -> kept; 1 is copied next */
+    CHECK_EQ(f.pc.stats().sdt_wb_kept, 1ll);
+    CHECK_EQ(f.pc.stats().sdt_wb_freed, 0ll);
+    CHECK_EQ(f.pc.stats().sdt_wb_started, 2ll);
+    BlockHash n1 = hs[1][7]; n1.lo ^= 0x55ull;   /* a third snapshot: the store is full, 1 is being copied */
+    int32_t s = -1;
+    CHECK_OK(f.pc.reserve_checkpoint(9, 128, n1, &s));
+    CHECK(s >= 0);
+    CHECK_EQ(f.pc.stats().sdt_spilled, 1ll);    /* 0 gave up its slot at once (its copy is on disk) */
+    CHECK_EQ(f.pc.stats().sdt_wb_late, 0ll);
+    const auto held = f.pc.checkpoints(1);
+    CHECK(std::find(held.begin(), held.end(), 128) != held.end());   /* 0's record stays, on disk */
+    f.pc.commit_checkpoint(n1);
+    f.pc.disk_tier()->flush();
+    for (int i = 0; i < 4; ++i) f.pc.begin_step();
+    const CacheHit h0 = f.pc.lookup(conv[0], {});   /* 0 read back: its bytes */
+    CHECK_EQ(h0.n_linear_tokens, 128);
+    REQUIRE(h0.checkpoint_slot >= 0);
+    const unsigned char* b = (const unsigned char*)ar->at(h0.checkpoint_slot);
+    bool same = true;
+    for (int64_t i = 0; i < SB; ++i) same = same && b[i] == 0x60;
+    CHECK(same);
+    CHECK_EQ(f.pc.stats().sdt_fetched, 1ll);
+    ::unlink(tmpl);
+}

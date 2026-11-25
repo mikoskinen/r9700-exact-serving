@@ -296,6 +296,17 @@ public:
      * snapshot is disk-resident reads it back into a slot where the read pays (CkDisk::pays). Off = today. */
     int  open_disk_tier(const std::string& path, int64_t cap_bytes, double prefill_tok_s);
     CkDisk* disk_tier() { return disk_.get(); }
+    /* Qwen loop round 74, QUEUE Q156 (FINDINGS DEV answer 06:01 25.11.: write-through into a ring smaller than the store
+     * spills nothing -- every victim's copy was already overwritten): lever SDT's WRITE-BACK form
+     * (RADIANCE_CK_DISK_WB=<low-water mark>). `lwm` > 0: no snapshot is written at its commit; at each begin_step, while
+     * the store's free slots plus the write-backs in flight are under `lwm`, the store's next victim (the retain order's
+     * pick; one with a disk copy already gives up its slot at once) is copied to the ring behind the steps, its slot
+     * kept busy, and given up at the first begin_step after the copy lands -- unless a lookup or reservation used it
+     * meanwhile (then it keeps both). The ring therefore holds snapshots RAM has let go (oldest overwritten first); the
+     * full store's eviction takes a victim with a disk copy first. 0 (the default) = write-through as before. The bytes
+     * read back are the bytes written (rule A). */
+    void set_disk_writeback(int lwm) { wb_lwm_ = lwm < 0 ? 0 : lwm; }
+    int  disk_writeback() const { return wb_lwm_; }
     /* lever SDT: the writes that completed (the owner's thread; begin_step, reserve_checkpoint and lookup call it) */
     void disk_poll() const;
     int  unrest_mode() const { return unrest_; }
@@ -558,6 +569,10 @@ public:
          * back, reads the rule declined (or that failed), disk-only records lost to the ring, re-reservations refused while
          * their slot was being written */
         int64_t sdt_written = 0, sdt_spilled = 0, sdt_fetched = 0, sdt_declined = 0, sdt_lost = 0, sdt_busy = 0;
+        /* Q156 write-back (RADIANCE_CK_DISK_WB): copies started ahead of the store's need, slots given up when their copy
+         * landed, copies that landed while their snapshot was in use again (slot kept, copy kept), full-store evictions
+         * that found no victim with a disk copy (the snapshot dropped: the write-backs fell behind) */
+        int64_t sdt_wb_started = 0, sdt_wb_freed = 0, sdt_wb_kept = 0, sdt_wb_late = 0;
     };
     const Stats& stats() const { return stats_; }
 
@@ -612,6 +627,11 @@ private:
         int32_t   disk = -1;
         bool      writing = false;
         uint64_t  disk_tag = 0;
+        /* Q156 write-back: copied ahead as the store's next victim (its slot goes when the copy lands), and its `used`
+         * when the copy began (a later use keeps the slot) */
+        bool      wb = false;
+        uint64_t  wb_used = 0;
+        uint64_t  commit_step = 0;   /* step_ at its last commit (the write-back copies settled snapshots only) */
     };
     /* KOW: what keep_own kept for a parked request -- chain entry indexes (ascending), their blocks entry-major in
      * entry_groups_ order (one reference each), the seal (`clock_` at the park) */
@@ -718,6 +738,13 @@ private:
     bool sdt_spill(const BlockHash& key);          /* a victim with its disk copy: the slot goes, the record stays */
     bool sdt_fetch(Ckpt& c, const BlockHash& key); /* a disk-resident snapshot into a slot */
     bool evict_one_slot();                          /* reserve_checkpoint's full-store eviction, for a fetch too */
+    /* The full store's victim by the retain order among the snapshots `ok` admits (nullptr: none) */
+    template <class Ok> const Ckpt* pick_victim(Ok ok) const;
+    /* Q156 write-back: landed copies give up their slots, new copies start while free + in flight < wb_lwm_ */
+    void sdt_wb_step();
+    int  wb_lwm_ = 0;
+    uint64_t step_ = 0;                   /* begin_step calls */
+    std::vector<BlockHash> wb_pending_;   /* write-backs in flight or landed and not yet settled */
     std::unordered_map<BlockHash, Ckpt, BlockHashHash>::iterator
     deepest_ckpt(const std::vector<BlockHash>& hs, int64_t limit,
                  const std::vector<int64_t>* at = nullptr,
