@@ -1109,7 +1109,8 @@
  *                   round 117): a fixed budget of floor(rows x (v - 300) / 10) verified drafts over the cycle's
  *                   drafting rows, given to the (row, position) pairs with the highest cumulative confidence
  *                   P_j = sigmoid(l_0) x .. x sigmoid(l_j) (ties: earlier position, then earlier row; each row's
- *                   share a prefix), in place of the adaptive window's stop (dconf::budget_counts); 2 observe -- the head runs and its
+ *                   share a prefix), in place of the adaptive window's stop (dconf::budget_counts); 401..499 lever VF1 (DRAFTER round
+ *                   223): the longest prefix whose cumulative P_j >= (v - 400) / 100 (dconf::cum_prefix_len); 2 observe -- the head runs and its
  *                   calibration is counted (/stats draft_conf), nothing is cut. A gate waits for the query
  *                   pass before the step issued ahead is built (the cut is a row count). Lever VLH (DRAFTER round 126):
  *                   1000 x N + V (N 2..64, V 300..399) splits by load -- at a cycle whose step decoded at least N

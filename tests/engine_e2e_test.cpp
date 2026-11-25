@@ -2683,11 +2683,12 @@ TEST(the_confidence_gate_cuts_a_block_heads_chain_and_keeps_the_plain_text) {
     CHECK_EQ(fn4get()["switches"].value("dspark_conf", -9), 160);
     /* lever VLV form 2 (DRAFTER round 117): a fixed budget of 1.0 / 0.5 / 2.0 verified drafts a row over the cycle's
      * rows, to the highest cumulative confidences -- one sequence and four in flight keep the plain text; cuts grow */
-    for (const int v : { 310, 305, 320 }) {
+    /* + lever VF1 (DRAFTER round 223): the cumulative cut at 0.17 / 0.5, the same checks */
+    for (const int v : { 310, 305, 320, 417, 450 }) {
         (void)post(s.port, "/admin/fn4", json{ { "dspark_conf", v }, { "draft_adaptive", -1 } }, &st);
         CHECK_EQ(st, 200);
         const int64_t c0 = stats()["draft_conf"]["conf"].value("cuts", (int64_t)0);
-        const std::string what = "dspark_conf " + std::to_string(v) + " (form 2)";
+        const std::string what = "dspark_conf " + std::to_string(v) + (v > 400 ? " (VF1)" : " (form 2)");
         same(what.c_str());   /* the switch moves at a step release: read it after a request */
         CHECK_EQ(fn4get()["switches"].value("dspark_conf", -9), v);
         Call calls[4];

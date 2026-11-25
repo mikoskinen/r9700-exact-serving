@@ -32,7 +32,8 @@
 namespace rad {
 namespace dconf {
 
-/* A dspark_conf value read: 0 off, 1 gate, 2 observe, 3 budget (lever VLV form 2, values 300..399).
+/* A dspark_conf value read: 0 off, 1 gate, 2 observe, 3 budget (lever VLV form 2, values 300..399), 4 the cumulative cut (lever VF1,
+ * values 401..499).
  * `replace`: the gate's prefix replaces the adaptive window's stop; else it is capped by it. `logit`:
  * the threshold as a logit. `budget10`: mode 3's verified drafts a drafting sequence, in tenths. */
 struct Policy {
@@ -42,7 +43,7 @@ struct Policy {
     float  logit = 0.0f;
     int    budget10 = 0;
     /* whether the policy sets verify counts (and so waits for the plane before the next verify) */
-    bool cuts() const { return mode == 1 || mode == 3; }
+    bool cuts() const { return mode == 1 || mode == 3 || mode == 4; }
 };
 Policy policy_of(int v);
 
@@ -58,6 +59,13 @@ int effective(int v, int decoded, bool* hi);
 
 /* The longest prefix of `n` logits whose sigmoid is at least the policy's threshold. */
 int prefix_len(const float* logits, int n, const Policy& p);
+
+/* Lever VF1 (DRAFTER round 223; VLV form 1, flare-ultra report items 3 / 7, tp8 loop QUEUE DRF3): a dspark_conf value 401..499 (mode 4)
+ * verifies the longest prefix whose CUMULATIVE confidence P_j = sigmoid(l_0) x .. x sigmoid(l_j) (budget_counts' key, in double) is
+ * at least (v - 400) / 100 -- the priced cut: a draft is worth its verify row while its expected take P_j beats the row's price in
+ * tokens (tokens a ms x ms a verify row; the pair's c1 ~0.15-0.19), in place of the gate's per-position sigmoid >= threshold. The
+ * prefix replaces the window's stop as the gate's does; a NaN logit ends it. */
+int cum_prefix_len(const float* logits, int n, const Policy& p);
 
 /* Lever VLV form 2 (DRAFTER round 117): a fixed budget of verified drafts over one cycle's proposals.
  * Row i's logits are at logits + i * pitch, `steps` positions. Every (row, position) ranks by its

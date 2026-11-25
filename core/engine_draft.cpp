@@ -1433,7 +1433,9 @@ int Engine::conf_gate() {
         return RAD_OK;
     }
     for (int i = 0; i < block_rows_; ++i) {
-        const int k = dconf::prefix_len(conf_l + (int64_t)i * conf_pitch_, block_steps_, p);
+        /* lever VF1 (DRAFTER round 223): mode 4 cuts at the cumulative confidence, the gate (1) at each position's */
+        const int k = p.mode == 4 ? dconf::cum_prefix_len(conf_l + (int64_t)i * conf_pitch_, block_steps_, p)
+                                  : dconf::prefix_len(conf_l + (int64_t)i * conf_pitch_, block_steps_, p);
         conf_cut_[(size_t)i] = k;
         lsched().set_draft_conf(block_row_[(size_t)i].seq, k, p.replace);
     }
