@@ -2874,7 +2874,7 @@ TEST(qwen4exp_sdf_moves_only_each_layers_shared_down_ahead_of_its_routed_down) {
         if (!lay.mlp.sh_down.op) continue;
         CHECK(lay.mlp.shexp_lane == &qwen4exp_fp8::fn4_sdf_word());
         CHECK_EQ(lay.mlp.sdf_rows, (int64_t)256);
-        CHECK(lay.mlp.shexp_lane_ok);   /* round 101 (lever SXL): the codes arm is lane-safe (shexp_lane_codes); SDF's word 4 asks no lane form */
+        CHECK(!lay.mlp.shexp_lane_ok);   /* no lane form without lever SXL's declare (RADIANCE_FN4_SXL=1, round 101) */
         CHECK_EQ(lay.mlp.shexp_lane_rows, (int64_t)256);
         if (lay.mlp.op_dn) dn_ops.insert(lay.mlp.op_dn);
         sd_ops.insert(lay.mlp.sh_down.op);
@@ -18290,6 +18290,37 @@ TEST(flashnext_dla_probe_issues_the_moe_gather_and_shared_quant_four_more_times_
  *  - SAF (4) at <= 256 rows: one lane; today's arm issues and today's other issues each in today's order, the list != today's
  *    (control), and in every layer the arm's last issue before the layer's first router-family issue; no race, clean lint. */
 TEST(flashnext_sxl_saf_put_the_shared_arm_on_lane_1_or_first_with_the_same_issues_and_no_race) {
+    MetaKV mk0 = q4_small();
+    {   /* NEGATIVE CONTROL: without RADIANCE_FN4_SXL=1 no plane of the block input is concurrent, no arm is lane-safe, and the
+         * switch refuses bit 2 (SAF's 4 is taken: lane 0 only) */
+        unsetenv("RADIANCE_FN4_SXL");
+        RadBuilder b0;
+        b0.encs = { { "draft_head", u2_head() } };
+        RadBuildCtx c0 = q4_ctx(0, 4, 32);
+        REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b0, mk0.meta(), &c0); }), RAD_OK);
+        int n = 0;
+        for (const auto& l : qwen4exp_fp8::g_model[0].layers)
+            if (l.mlp.sh_down.op) { CHECK(!l.mlp.shexp_lane_ok); ++n; }
+        CHECK(n > 0);
+        CHECK(!in(b0.concurrent, qwen4exp_fp8::g_model[0].a_x.x) || qwen4exp_fp8::g_model[0].pipe_on);
+        for (rad_buf p : { qwen4exp_fp8::g_model[0].a_x.q, qwen4exp_fp8::g_model[0].a_x.q8 })
+            if (p) CHECK(!in(b0.concurrent, p));
+        CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("moe_sdf", 2), -1);
+        CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("moe_sdf", 6), -1);
+        CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("moe_sdf", 4), 1);
+        CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("moe_sdf", 0), 1);
+    }
+    setenv("RADIANCE_FN4_SXL", "1", 1);
+    {   /* with the declare: the block input's planes concurrent, every arm lane-safe */
+        RadBuilder b1;
+        b1.encs = { { "draft_head", u2_head() } };
+        RadBuildCtx c1 = q4_ctx(0, 4, 32);
+        REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b1, mk0.meta(), &c1); }), RAD_OK);
+        const auto& m1 = qwen4exp_fp8::g_model[0];
+        CHECK(in(b1.concurrent, m1.a_x.x));
+        for (rad_buf p : { m1.a_x.q, m1.a_x.s, m1.a_x.q8, m1.a_x.s8 })
+            if (p) CHECK(in(b1.concurrent, p));
+    }
     CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("moe_sdf", 8), -1);
     CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("moe_sdf", -1), -1);
     CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("moe_sdf", 7), 1);
@@ -18483,6 +18514,7 @@ TEST(flashnext_sxl_saf_put_the_shared_arm_on_lane_1_or_first_with_the_same_issue
             unsetenv("RADIANCE_FN4_SPHC");
         }
     }
+    unsetenv("RADIANCE_FN4_SXL");
     CHECK_EQ(checked, 2 * 2 * 3 * 3);
 }
 

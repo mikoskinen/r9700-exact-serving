@@ -139,12 +139,23 @@ static constexpr int64_t kQwenSdfRows = 256;
 int fn4_sdf_word_of(int v) {
     return ((v & 1) ? rad::arch::kMoeSdfBit : 0) | ((v & 2) ? 1 : 0) | ((v & 4) ? rad::arch::kMoeSafBit : 0);
 }
+/* Lever SXL's declare (RADIANCE_FN4_SXL=1 at start): the block input's planes (a_x: x and its code pairs) are named to
+ * rad_buf_concurrent, as Ctx::lane1_'s rule 3 asks of every buffer the second lane reads -- the int8 arm's gate_up reads the
+ * codes, and Program::scratch_bytes_lane1 sizes lane 1's scratch region only from ops whose transients are all concurrent
+ * (its split-K partials would not fit otherwise: the step would fail by name). Costs <= ~22 MiB of arena (a_x's planes live
+ * for the whole program instead of the trunk) and may move buffers, so it is a start choice; unset = today's plan, and
+ * moe_sdf + 2 is refused. Set by declare (the last model declared), read by the switch. */
+std::atomic<int>& fn4_sxl_decl_flag() {
+    static std::atomic<int> f{0};
+    return f;
+}
 static int fn4_sdf_env() {
     const char* e = std::getenv("RADIANCE_FN4_MOE_SDF");
     if (!fn4_env_on("RADIANCE_FN4_MOE_SDF")) return 0;
     char* end = nullptr;
     const long v = std::strtol(e, &end, 10);
-    return (end && *end == 0 && v >= 1 && v <= 7) ? (int)v : 1;
+    const int w = (end && *end == 0 && v >= 1 && v <= 7) ? (int)v : 1;
+    return fn4_env_on("RADIANCE_FN4_SXL") ? w : (w & ~2);   /* SXL only where its declare is made */
 }
 std::atomic<int>& fn4_sdf_word() {
     static std::atomic<int> w{ fn4_sdf_word_of(fn4_sdf_env()) };
@@ -320,6 +331,7 @@ struct Model {
      * from the real declare, so it declares the same ops. */
     bool      span_on = false;
     bool      pipe_on = false;
+    bool      sxl_decl = false;   /* lever SXL's declare (Qwen loop round 101; RADIANCE_FN4_SXL=1, fn4_sxl_decl_flag) */
     /* The pass a span cuts a wide step into (the pipelined step's pieces, the connections' read width, the indexer's
      * window): the MoE's rows, except under fn4 P2x (RADIANCE_FN4_P2X=1 at start), where the MoE is declared two
      * pieces tall (moecfg.rows = 2 pass_rows) so a pipelined step's pieces can share one routed pass (switch moe_pair). */
@@ -1770,6 +1782,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const bool x3codes = m.moecfg.expert_exl3 && fn4_env_on("RADIANCE_FN4_X3CODES");
     m.hccfg.codes_i8 = (m.trunk_i8 && (m.moecfg.expert_rot || m.moecfg.expert_bf16 || x3codes)) ? 1 : 0;
     m.a_x.q8_fed     = m.hccfg.codes_i8 != 0;
+    /* lever SXL's declare (Qwen loop round 101; see fn4_sxl_decl_flag): the shared arm on lane 1 reads these planes */
+    m.sxl_decl = fn4_env_on("RADIANCE_FN4_SXL");
+    fn4_sxl_decl_flag().store(m.sxl_decl ? 1 : 0, std::memory_order_relaxed);
+    if (m.sxl_decl)
+        for (rad_buf p : { m.a_x.x, m.a_x.q, m.a_x.s, m.a_x.q8, m.a_x.s8 })
+            if (p) RAD_ARCH_TRY(rad_buf_concurrent(b, p));
     m.b_inj = decl_b(b, nm.f("hc_inj"), g.act_dtype, {T, m.hccfg.hc});
 
     m.b_qg     = decl_b(b, nm.f("attn_qg"),  g.act_dtype, {T, g.n_head, 2 * g.head_dim});
@@ -2313,9 +2331,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (lay.mlp.inv_switchable)   /* the path the switch starts on: RADIANCE_FN4_GATHER_INV */
             fn4_gather_inv_flag().store(fn4_env_on("RADIANCE_FN4_GATHER_INV") ? 1 : 0,
                                         std::memory_order_relaxed);
-        /* levers SXL / SAF (Qwen loop round 101): the int8 shared arm reads the block input's codes as the hc read wrote them
-         * (X3CODES), so MoeFP8's lane rule may take it (shexp_lane_codes, read inside declare); nothing is declared for it */
-        lay.mlp.shexp_lane_codes = true;
+        /* lever SXL (Qwen loop round 101): the int8 shared arm reads the block input's codes as the hc read wrote them
+         * (X3CODES), so MoeFP8's lane rule may take it (shexp_lane_codes, read inside declare) where the start named those
+         * planes concurrent (RADIANCE_FN4_SXL=1); the arm's ops are declared as before */
+        lay.mlp.shexp_lane_codes = m.sxl_decl;   /* RADIANCE_FN4_SXL=1 at start: the block input's planes are concurrent */
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms, false, false, kArNone,
                                      lay.hc_ffn.op_ar_write != 0));
         /* lever SDF (Qwen loop round 64): the shared down's issue point by switch "moe_sdf"; nothing is declared for it.
@@ -4976,6 +4995,7 @@ int fn4_switch_impl(const char* name, int value) {
     if (name && std::strcmp(name, "moe_sdf") == 0) {   /* lever SDF (Qwen loop round 64): the shared down ahead of the routed down;
                                                           * round 101: + 2 lever SXL (the arm on lane 1), + 4 lever SAF (the arm first) */
         if (value < 0 || value > 7) return -1;
+        if ((value & 2) && !qwen4exp_fp8::fn4_sxl_decl_flag().load(std::memory_order_relaxed)) return -1;   /* SXL: RADIANCE_FN4_SXL=1 */
         qwen4exp_fp8::fn4_sdf_word().store(qwen4exp_fp8::fn4_sdf_word_of(value), std::memory_order_relaxed);
         return 1;
     }
