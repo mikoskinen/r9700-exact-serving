@@ -425,7 +425,8 @@ static bool parse_form(const std::string& n0, Form* f) {
     if (n == "mx5") { f->on = -8; return true; }
     if (n == "mx5il") { f->on = -9; return true; }   /* lever WIL: drafter_mx 5's forms on the tile-interleaved weights */
     if (n == "mx5ilp") { f->on = -9; f->pg = 1; return true; }   /* lever XPG: mx5il at the resident grid */
-    if (n == "mx6") { f->on = -11; return true; }    /* the switch drafter_mx 6 (lever XPG: 5's forms at the resident grid) */
+    if (n == "mx6") { f->on = -11; return true; }
+    if (n == "mx7") { f->on = -15; return true; }    /* round 239: the switch drafter_mx 7 on the plain 17-byte rows (the pair's bf16 decode form) */    /* the switch drafter_mx 6 (lever XPG: 5's forms at the resident grid) */
     /* round 238 (lever MXP): mxp[N] = drafter_mx 6 with the wide form's serving bound at N tokens (default 513); every other form
      * runs with MXP off (the reference arms) */
     if (n == "mxp") { f->on = -11; f->wp = 513; return true; }
@@ -506,6 +507,7 @@ static void apply_form(const Form& f) {
 #endif
     if (g_il && !f.il) { r4d_mx_mr_pin(0, 0, 0, 0, 0, 0); r4d_mx_mr_set(f.on == -9 ? 5 : f.on == -12 ? 6 : f.on == -13 ? 7 : f.on == -14 ? 8 : 4); g_a8 = 0; return; }
     if (f.on == -11) { r4d_mx_mr_pin(0, 0, 0, 0, 0, 0); r4d_mx_mr_set(6); g_a8 = 0; return; }
+    if (f.on == -15) { r4d_mx_mr_pin(0, 0, 0, 0, 0, 0); r4d_mx_mr_set(7); g_a8 = 0; return; }
     g_a8 = f.on == -3 ? 1 : f.on == -4 ? 2 : f.on == -5 ? 3 : 0;
     if (g_a8) { r4d_mx_mr_pin(0, 0, 0, 0, 0, 0); r4d_mx_mr_set(0); return; }
     if (f.on == -6) { r4d_mx_mr_pin(0, 0, 0, 0, 0, 0); r4d_mx_mr_set(3); return; }
@@ -962,7 +964,7 @@ int main(int argc, char** argv) {
                 CK(hipMemcpy(got.data(), calls[i].y, calls[i].ybytes, hipMemcpyDeviceToHost));
                 if (f.on == -3 && outa8[i].empty()) outa8[i] = got;
                 if (f.on == -2 && outmx2[i].empty()) outmx2[i] = got;
-                if ((f.on == -7 || f.on == -8 || f.on == -9 || f.on == -10 || f.on == -11 || f.on == -12 || f.on == -13 || f.on == -14 || (f.on == 1 && (f.h >= 16384 || (f.h >= 1024 && f.h < 4096)))) && !outmx2[i].empty()) { vs_m2 += got != outmx2[i] ? 1 : 0; vs_m2_n++; }
+                if ((f.on == -7 || f.on == -8 || f.on == -9 || f.on == -10 || f.on == -11 || f.on == -12 || f.on == -13 || f.on == -14 || f.on == -15 || (f.on == 1 && (f.h >= 16384 || (f.h >= 1024 && f.h < 4096)))) && !outmx2[i].empty()) { vs_m2 += got != outmx2[i] ? 1 : 0; vs_m2_n++; }
                 if ((f.on == -6 || f.xp > 0) && !outa8[i].empty()) {
                     const size_t nv = (size_t)(calls[i].rt.live * kProj[calls[i].p].N) * 2;
                     vs_a8 += std::memcmp(got.data(), outa8[i].data(), std::min(nv, got.size())) ? 1 : 0;
