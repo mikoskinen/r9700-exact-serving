@@ -1724,7 +1724,8 @@ int Ctx::play_pass(PassTape& t) {
         /* tp8 loop D41b: a host step before the first recorded stretch of a timed head, timed by kind */
         const int pk = !ph_first || st.kind == kTapePlay ? -1
                        : st.kind == kTapeTable ? 0 : st.kind == kTapeHost ? 1 : st.kind == kTapeRoute ? 2
-                       : (st.kind == kTapeXp || st.kind == kTapeXpMark || st.kind == kTapeXpStep) ? 3 : 4;
+                       : (st.kind == kTapeXp || st.kind == kTapeXpMark || st.kind == kTapeXpStep || st.kind == kTapeXo ||
+                          st.kind == kTapeXoSplit) ? 3 : 4;
         const uint64_t pk0 = pk >= 0 ? ph_now() : 0;
         switch (st.kind) {
         case kTapePlay:
@@ -1783,6 +1784,19 @@ int Ctx::play_pass(PassTape& t) {
         case kTapeXpStep:
             lane_ = st.lane;
             rc = xp_ ? xp_step_run(st.a) : RAD_OK;
+            lane_ = l0;
+            break;
+        case kTapeXo: {
+            const TapeXp& p = t.xp[(size_t)st.a];
+            lane_ = st.lane;
+            rc = xp_ ? xo_stage_run(p.next, p.counts) : RAD_OK;
+            if (rc > 0) rc = RAD_OK;
+            lane_ = l0;
+            break;
+        }
+        case kTapeXoSplit:
+            lane_ = st.lane;
+            rc = xp_ ? xo_split_run(st.a, st.b) : RAD_OK;
             lane_ = l0;
             break;
         case kTapeKvStage:

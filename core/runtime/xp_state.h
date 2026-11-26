@@ -36,6 +36,7 @@ struct XpReq {
     void*     mark = nullptr;
     RadStream ms   = nullptr;     /* the stream the mark rides */
     bool      valid = false;
+    bool      stage = false;      /* lever XO: the stage mailbox and done words, no mark */
 };
 
 struct XpState {
@@ -81,6 +82,24 @@ struct XpState {
     std::deque<std::pair<void*, int64_t>> marks;   /* thread only: a mark and the list that polls it */
     int64_t                  lists = 0;            /* thread only: lists handed over */
     std::atomic<int64_t>     dropped{0};           /* requests the queue was too far behind for */
+    /* Lever XO (Ctx::xo_stage): a ring of xo_slots units, its records / mailbox / done words, and per model expert of the
+     * staged layer its class (-1 no entry, 0 resident, 1 pooled, 2 pooled with its copy patched in), its stage slot and the
+     * code entries' values the first split nulled. One layer at a time, in stream order. */
+    int          xo_n = 0;
+    char*        sring = nullptr;
+    XpRec*       srec  = nullptr;     /* [kXpSlotsMax] */
+    int32_t*     snrec = nullptr;
+    XpBox*       sbox  = nullptr;     /* pinned host */
+    uint32_t*    sdone = nullptr;     /* [kXpSlotsMax], pinned host */
+    int32_t*     sidx  = nullptr;     /* [kXpMaxNe] */
+    uint64_t*    ssaved = nullptr;    /* [kXpMaxNe][4] */
+    int32_t*     scls  = nullptr;     /* [kXpMaxNe] */
+    XoStats*     xstats = nullptr;    /* device */
+    XoStats*     xstats_h = nullptr;  /* pinned host */
+    uint32_t     sseq  = 0;
+    int          xo_layer = -1;       /* the layer the last rad_expert_stage staged, until its split 2 */
+    uint32_t     xo_ne = 0;
+    int64_t      xo_calls = 0;
 };
 
 }  /* namespace rad */

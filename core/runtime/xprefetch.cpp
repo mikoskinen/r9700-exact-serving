@@ -25,6 +25,19 @@ extern "C" int rad_xp_step_launch(const rad::XpRec*, const int32_t*, const rad::
                                   const uint32_t*, uint32_t, void*) {
     return -1;
 }
+extern "C" int rad_xo_begin_launch(const int32_t*, const int32_t*, uint32_t, void** const*, rad::XpPools, uint64_t, uint64_t,
+                                   rad::XpRec*, int32_t*, rad::XpBox*, uint32_t, int, int32_t*, uint64_t*, int32_t*,
+                                   rad::XoStats*, void*) {
+    return -1;
+}
+extern "C" int rad_xo_mid_launch(void** const*, uint32_t, const rad::XpRec*, const uint32_t*, uint32_t, const int32_t*,
+                                 uint64_t*, int32_t*, rad::XoStats*, void*) {
+    return -1;
+}
+extern "C" int rad_xo_end_launch(void** const*, uint32_t, const rad::XpRec*, const int32_t*, const uint64_t*, const int32_t*,
+                                 void*) {
+    return -1;
+}
 #endif
 
 namespace rad {
@@ -55,6 +68,11 @@ constexpr int64_t  kXpRest      = 8192;
 void Ctx::xp_free(XpState& x) {
     if (x.stream) rad_stream_sync(x.stream);
     if (x.ring) rad_dev_free_uncached(x.ring);
+    if (x.sring) rad_dev_free_uncached(x.sring);
+    for (void* p : {(void*)x.srec, (void*)x.snrec, (void*)x.sidx, (void*)x.ssaved, (void*)x.scls, (void*)x.xstats})
+        if (p) rad_dev_free(p, RAD_MEM_DEVICE);
+    for (void* p : {(void*)x.sbox, (void*)x.sdone, (void*)x.xstats_h})
+        if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
     for (void* p : {(void*)x.rec, (void*)x.nrec, (void*)x.stats, (void*)x.logits, (void*)x.maps,
                     (void*)x.places})
         if (p) rad_dev_free(p, RAD_MEM_DEVICE);
@@ -115,6 +133,32 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
         xp_free(*x);
         return;
     }
+    x->xo_n = xo_slots();
+    if (x->xo_n > 0) {
+        x->sring  = (char*)rad_dev_alloc_uncached((int64_t)x->xo_n * (int64_t)x->slot);
+        x->srec   = (XpRec*)rad_dev_alloc((int64_t)sizeof(XpRec) * kXpSlotsMax, RAD_MEM_DEVICE);
+        x->snrec  = (int32_t*)rad_dev_alloc(4, RAD_MEM_DEVICE);
+        x->sidx   = (int32_t*)rad_dev_alloc(4 * (int64_t)kXpMaxNe, RAD_MEM_DEVICE);
+        x->ssaved = (uint64_t*)rad_dev_alloc(8 * 4 * (int64_t)kXpMaxNe, RAD_MEM_DEVICE);
+        x->scls   = (int32_t*)rad_dev_alloc(4 * (int64_t)kXpMaxNe, RAD_MEM_DEVICE);
+        x->xstats = (XoStats*)rad_dev_alloc((int64_t)sizeof(XoStats), RAD_MEM_DEVICE);
+        x->sbox   = (XpBox*)rad_dev_alloc((int64_t)sizeof(XpBox), RAD_MEM_HOST_PINNED);
+        x->sdone  = (uint32_t*)rad_dev_alloc(4 * kXpSlotsMax, RAD_MEM_HOST_PINNED);
+        x->xstats_h = (XoStats*)rad_dev_alloc((int64_t)sizeof(XoStats), RAD_MEM_HOST_PINNED);
+        const bool xok = x->sring && x->srec && x->snrec && x->sidx && x->ssaved && x->scls && x->xstats && x->sbox &&
+                         x->sdone && x->xstats_h && rad_memset_async(x->snrec, 0, 4, stream_) >= 0 &&
+                         rad_memset_async(x->scls, 0xff, 4 * kXpMaxNe, stream_) >= 0 &&
+                         rad_memset_async(x->xstats, 0, sizeof(XoStats), stream_) >= 0 && rad_stream_sync(stream_) >= 0;
+        if (!xok) {
+            RAD_WARN("rank %d: in-layer expert staging (lever XO) off: no memory for its ring of %d units", rank_, x->xo_n);
+            x->xo_n = 0;
+        } else {
+            std::memset((void*)x->sbox, 0, sizeof(XpBox));
+            std::memset(x->sdone, 0, 4 * kXpSlotsMax);
+            RAD_INFO("rank %d: in-layer expert staging (lever XO) on: up to %d copies a routed layer, ring %s", rank_, x->xo_n,
+                     humanb((int64_t)x->xo_n * (int64_t)x->slot).c_str());
+        }
+    }
     std::memset((void*)x->box, 0, sizeof(XpBox) * kXpGroups);
     std::memset(x->done, 0, 4 * kXpGroups * kXpSlotsMax);
     x->layers.resize((size_t)nl);
@@ -154,6 +198,11 @@ void Ctx::xp_close() {
                  "requests dropped behind a slow queue, %lld rests", rank_, x.stats_h->planned, x.stats_h->routed,
                  x.stats_h->copied, x.stats_h->copied ? 100.0 * x.stats_h->routed / x.stats_h->copied : 0.0,
                  (long long)x.dropped.load(), (long long)x.rests);
+    if (x.xo_n > 0 && x.stream && rad_memcpy_async(x.xstats_h, x.xstats, sizeof(XoStats), x.stream) >= 0 &&
+        rad_stream_sync(x.stream) >= 0)
+        RAD_INFO("rank %d: in-layer expert staging: %u routed pooled units, %u copies planned, %u landed in time (%.1f%% of the "
+                 "routed pooled units)", rank_, x.xstats_h->routed, x.xstats_h->planned, x.xstats_h->landed,
+                 x.xstats_h->routed ? 100.0 * x.xstats_h->landed / x.xstats_h->routed : 0.0);
     xp_free(x);
     xp_.reset();
 }
@@ -177,7 +226,8 @@ void Ctx::xp_serve(XpState& x) {
         }
         /* The mailbox reaches the request number once the plan has run; a higher number means a
          * later request overwrote it and this one is stale. */
-        volatile XpBox* b = x.box + r.g;
+        volatile XpBox* b = r.stage ? x.sbox : x.box + r.g;
+        const int cap = r.stage ? x.xo_n : x.nslots;
         const auto t0 = std::chrono::steady_clock::now();
         bool got = true;
         while ((int32_t)(b->seq - r.seq) < 0) {
@@ -192,7 +242,7 @@ void Ctx::xp_serve(XpState& x) {
         uint64_t src[kXpSlotsMax], dst[kXpSlotsMax], bytes[kXpSlotsMax];
         int n = 0;
         if (got) {
-            n = std::min<int>((int)b->n, x.nslots);
+            n = std::min<int>((int)b->n, cap);
             for (int i = 0; i < n && got; ++i) {
                 /* A job seen before its own stores landed carries an older tag. */
                 const auto t1 = std::chrono::steady_clock::now();
@@ -206,7 +256,7 @@ void Ctx::xp_serve(XpState& x) {
                 bytes[i] = b->jobs[i].bytes;
             }
         }
-        if (!got || n == 0 || behind > kXpBehind * x.nslots) {
+        if (!got || n == 0 || behind > kXpBehind * cap) {
             if (got && n > 0) ++x.dropped;
             if (r.mark) rad_ride_release(r.mark, r.ms, kXpMarkHold);
             continue;
@@ -216,7 +266,7 @@ void Ctx::xp_serve(XpState& x) {
         int64_t first = -1;
         for (int i = 0; i < n; ++i) {
             if (rad_xp_list(x.device, i == 0 ? r.mark : nullptr, 1, src + i, dst + i, bytes + i,
-                            x.done + (size_t)r.g * kXpSlotsMax + i, r.seq, 0) != RAD_OK) {
+                            (r.stage ? x.sdone : x.done + (size_t)r.g * kXpSlotsMax) + i, r.seq, 0) != RAD_OK) {
                 RAD_WARN("rank %d: the prefetch DMA queue refused a list", rank_);
                 break;
             }
@@ -458,6 +508,96 @@ int Ctx::xp_step_run(int layer) {
     if (rad_xp_step_launch(rrec, rn, prec, pn, done, patch ? L->seq : 0, (void*)cur_stream())) return RAD_E_DEVICE;
     x.restore_g = patch ? L->g : -1;
     if (L) L->want = false;
+    return RAD_OK;
+}
+
+/* ---- lever XO: a routed layer's own pooled experts, staged inside the layer (rad_expert_stage). ---------------- */
+int Ctx::xo_stage(const RadPrefetchNext* nx, rad_buf counts) {
+    if (!xp_ || !nx || xp_->xo_n <= 0 || !counts) return 0;
+    if (!rec_) return xo_stage_run(*nx, counts);
+    TapeXp p;
+    p.next = *nx;
+    p.counts = counts;
+    TapeStep st;
+    st.kind = kTapeXo;
+    st.a = (int32_t)rec_->xp.size();
+    rec_->xp.push_back(p);
+    int got = 0;
+    const int rc = tape_host(st, [&] {
+        got = xo_stage_run(*nx, counts);
+        return got < 0 ? got : RAD_OK;
+    });
+    return rc < 0 ? rc : got;
+}
+
+int Ctx::xo_split(int layer, int part) {
+    if (!xp_ || xp_->xo_n <= 0) return RAD_OK;
+    if (!rec_) return xo_split_run(layer, part);
+    TapeStep st;
+    st.kind = kTapeXoSplit;
+    st.a = layer;
+    st.b = part;
+    return tape_host(st, [&] { return xo_split_run(layer, part); });
+}
+
+int Ctx::xo_stage_run(const RadPrefetchNext& nx, rad_buf counts) {
+    XpState& x = *xp_;
+    const int layer = nx.layer;
+    x.xo_layer = -1;
+    if (nx.n_expert <= 0 || nx.n_expert > kXpMaxNe || nx.n_parts <= 0 || nx.n_parts > kXpParts || !nx.parts || layer < 0 ||
+        layer >= (int)x.layers.size())
+        return 0;
+    XpLayer& L = x.layers[(size_t)layer];
+    if (!L.bound) {
+        L.next = nx;
+        if (!xp_bind(L, layer)) return 0;
+    }
+    const int32_t* cnt = (const int32_t*)buf_ptr(counts);
+    if (!cnt) return 0;
+    /* A copy still in flight from the last layer's request is harmless (its done word only names its own request), but a
+     * queue far behind means the copies would land after the GEMMs: the request is then dropped by the serve thread. */
+    const uint32_t seq = ++x.sseq;
+    if (rad_xo_begin_launch(cnt, L.place, (uint32_t)nx.n_expert, (void** const*)L.map, x.pools,
+                            (uint64_t)(uintptr_t)x.sring, x.slot, x.srec, x.snrec,
+                            (XpBox*)rad_dev_device_ptr(x.sbox), seq, x.xo_n, x.sidx, x.ssaved, x.scls, x.xstats,
+                            (void*)cur_stream()))
+        return RAD_E_DEVICE;
+    {
+        XpReq r;
+        r.g = 0;
+        r.seq = seq;
+        r.valid = true;
+        r.stage = true;
+        std::lock_guard<std::mutex> lk(x.mu);
+        x.q.push_back(r);
+    }
+    x.cv.notify_one();
+    x.xo_layer = layer;
+    x.xo_ne = (uint32_t)nx.n_expert;
+    if (x.log_windows && ++x.xo_calls % kXpWindow == 0 &&
+        rad_memcpy_async(x.xstats_h, x.xstats, sizeof(XoStats), x.stream) >= 0) {
+        /* stats_h lags: the copy lands with the side stream's next sync; what it says is one window old */
+        const volatile XoStats* h = x.xstats_h;
+        RAD_INFO("rank %d: in-layer expert staging window: %u routed pooled units, %u copies planned, %u landed in time "
+                 "(%.1f%%), %lld dropped behind a slow queue", rank_, h->routed, h->planned, h->landed,
+                 h->routed ? 100.0 * h->landed / h->routed : 0.0, (long long)x.dropped.load());
+    }
+    return 1;
+}
+
+int Ctx::xo_split_run(int layer, int part) {
+    XpState& x = *xp_;
+    if (x.xo_layer < 0 || layer != x.xo_layer || (part != 1 && part != 2)) return RAD_OK;
+    XpLayer& L = x.layers[(size_t)layer];
+    const RadStream cs = cur_stream();
+    if (part == 1) {
+        if (rad_xo_mid_launch((void** const*)L.map, x.xo_ne, x.srec, (const uint32_t*)rad_dev_device_ptr(x.sdone), x.sseq,
+                              x.sidx, x.ssaved, x.scls, x.xstats, (void*)cs))
+            return RAD_E_DEVICE;
+        return RAD_OK;
+    }
+    if (rad_xo_end_launch((void** const*)L.map, x.xo_ne, x.srec, x.sidx, x.ssaved, x.scls, (void*)cs)) return RAD_E_DEVICE;
+    x.xo_layer = -1;
     return RAD_OK;
 }
 

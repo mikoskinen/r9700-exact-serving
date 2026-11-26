@@ -341,6 +341,8 @@ public:
                     const RadPrefetchScore* score = nullptr);
     int  xp_mark();
     int  xp_step(int layer);
+    int  xo_stage(const RadPrefetchNext* layer, rad_buf counts);
+    int  xo_split(int layer, int part);
     /* Drain, do not sample. `next_histogram` returns the oldest bank holding a landed histogram
      * for a step in (`after_step`, `before_step`), or -1. A caller loops on it with the step it
      * last credited, so it sees every histogram in order. The readers below take that bank; they
@@ -543,12 +545,13 @@ private:
      * differing dispatch. */
     enum TapeKind : uint8_t { kTapePlay = 0, kTapeTable = 1, kTapeHost = 2, kTapeRoute = 3,
                               kTapeXp = 4, kTapeXpMark = 5, kTapeXpStep = 6,
-                              kTapeKvStage = 7, kTapeKvStageAfter = 8 };
+                              kTapeKvStage = 7, kTapeKvStageAfter = 8, kTapeXo = 9, kTapeXoSplit = 10 };
     /* A prefetch call (Ctx::xp_predict), run again where the pass made it. */
     struct TapeXp {
         RadPrefetchNext next{};
         RadPrefetchScore sc{};     /* score.score 0 and no correction: rad_expert_prefetch's softmax */
         rad_buf         h = 0;
+        rad_buf         counts = 0;   /* kTapeXo: the layer's routing counts */
         int64_t         r0 = 0, rows = 0, n_embd = 0;
     };
     struct TapeStep {
@@ -781,6 +784,8 @@ private:
                         const RadPrefetchScore& sc);
     int  xp_mark_run();
     int  xp_step_run(int layer);
+    int  xo_stage_run(const RadPrefetchNext& layer, rad_buf counts);
+    int  xo_split_run(int layer, int part);
 
     int       rank_       = 0;
     int       world_size_ = 1;

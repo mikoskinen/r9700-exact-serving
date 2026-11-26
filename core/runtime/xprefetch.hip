@@ -397,6 +397,188 @@ __global__ __launch_bounds__(128) void xp_step(const rad::XpRec* __restrict__ rr
         atomicCAS((unsigned long long*)r.ent[q], (unsigned long long)r.oldv[q], (unsigned long long)r.newv[q]);
 }
 
+/* ---- lever XO (rad_expert_stage): a routed layer's own pooled experts, staged inside the layer ------------------------
+ * One thread an expert. A unit is pooled when its gate_up code entry (part 0) lies in a pinned pool with all four parts in
+ * one slot; its code entries (parts 0 and 2) are nulled by compare-and-swap, their values kept in `saved`. */
+#ifndef XO_FENCE
+#define XO_FENCE() __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent")
+#endif
+__device__ __forceinline__ int xo_pool_of(const rad::XpPools& pools, uint64_t p) {
+    for (int i = 0; i < pools.n; ++i)
+        if (p >= pools.lo[i] && p < pools.hi[i]) return i;
+    return -1;
+}
+__device__ __forceinline__ uint64_t xo_ld(void** ent) { return (uint64_t)*(void* volatile*)ent; }
+__device__ __forceinline__ uint64_t xo_cas(void** ent, uint64_t from, uint64_t to) {
+    return (uint64_t)atomicCAS((unsigned long long*)ent, (unsigned long long)from, (unsigned long long)to);
+}
+
+/* After the router: classify every expert (scls: -1 no entry, 0 resident, 1 pooled), null the pooled ones' code entries,
+ * and plan the `slots` routed pooled units with the most rows (ties: the lower expert) as copies into the ring: jobs in
+ * the mailbox, records of every part's entry, old and new value, the expert's slot in `sidx`. */
+__global__ __launch_bounds__(512) void xo_begin(const int32_t* __restrict__ cnt, const int32_t* __restrict__ place,
+                                                uint32_t ne, void** const* __restrict__ map, rad::XpPools pools,
+                                                uint64_t ring, uint64_t rs, rad::XpRec* rec, int32_t* nrec, rad::XpBox* box,
+                                                uint32_t seq, int slots, int32_t* sidx, uint64_t* saved, int32_t* scls,
+                                                rad::XoStats* stats) {
+    __shared__ int      s_c[rad::kXpMaxNe];
+    __shared__ int      s_pi[rad::kXpMaxNe];
+    __shared__ uint64_t s_base[rad::kXpMaxNe];
+    __shared__ int      s_sel[rad::kXpSlotsMax];
+    __shared__ int      s_cand[rad::kXpMaxNe];   /* the routed pooled units, compacted */
+    __shared__ int      s_n, s_routed, s_nc;
+    const uint32_t tid = threadIdx.x;
+    if (tid == 0) { s_n = 0; s_routed = 0; s_nc = 0; }
+    __syncthreads();
+    for (uint32_t e = tid; e < ne; e += blockDim.x) {
+        int cls = -1, c = -1, pi = -1;
+        uint64_t base = 0;
+        void** e0 = map[(size_t)e * rad::kXpParts];
+        if (e0) {
+            const uint64_t v0 = xo_ld(e0);
+            pi = xo_pool_of(pools, v0);
+            if (pi >= 0) {
+                const uint64_t lo = pools.lo[pi], st = pools.stride[pi];
+                base = lo + ((v0 - lo) / st) * st;
+                for (int q = 1; q < rad::kXpParts && pi >= 0; ++q) {
+                    void** eq = map[(size_t)e * rad::kXpParts + q];
+                    if (!eq) continue;
+                    const uint64_t v = xo_ld(eq);
+                    if (v < base || v >= base + st) pi = -1;
+                }
+            }
+            cls = pi >= 0 ? 1 : 0;
+            if (cls == 1) {
+                bool both = true;
+                for (int q = 0; q < rad::kXpParts; q += 2) {
+                    void** eq = map[(size_t)e * rad::kXpParts + q];
+                    uint64_t sv = 0;
+                    if (eq) {
+                        const uint64_t v = xo_ld(eq);
+                        sv = (v && xo_cas(eq, v, 0) == v) ? v : 0;
+                    }
+                    saved[(size_t)e * 4 + q] = sv;
+                    both = both && (sv != 0 || !eq);
+                }
+                const int pl = place ? place[e] : (int)e;
+                if (pl >= 0 && cnt[pl] > 0) {
+                    atomicAdd(&s_routed, 1);
+                    if (both) { c = cnt[pl]; s_cand[atomicAdd(&s_nc, 1)] = (int)e; }
+                }
+            }
+        }
+        scls[e] = cls;
+        sidx[e] = -1;
+        s_c[e] = c;
+        s_pi[e] = pi;
+        s_base[e] = base;
+    }
+    __syncthreads();
+    const int nc = s_nc;
+    for (int i = (int)tid; i < nc; i += (int)blockDim.x) {
+        const int e = s_cand[i], c = s_c[e];
+        uint32_t rank = 0;
+        for (int v = 0; v < nc; ++v) {
+            const int u = s_cand[v], cu = s_c[u];
+            if (cu > c || (cu == c && u < e)) ++rank;
+        }
+        if (rank < (uint32_t)slots) { s_sel[rank] = e; atomicAdd(&s_n, 1); }
+    }
+    __syncthreads();
+    const int n = s_n;
+    for (int t = (int)tid; t < n * rad::kXpParts; t += (int)blockDim.x) {
+        const int j = t / rad::kXpParts, q = t % rad::kXpParts, e = s_sel[j], pi = s_pi[e];
+        const uint64_t base = s_base[e], dst = ring + (uint64_t)j * rs;
+        void** ent = map[(size_t)e * rad::kXpParts + q];
+        if (q == 0) {
+            __hip_atomic_store(&box->jobs[j].src, base, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            __hip_atomic_store(&box->jobs[j].dst, dst, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            __hip_atomic_store(&box->jobs[j].bytes, pools.stride[pi], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            rec[j].cnt = nullptr;
+            rec[j].place = e;
+            sidx[e] = j;
+        }
+        rec[j].ent[q] = ent;
+        const uint64_t old = !ent ? 0 : (q == 0 || q == 2) ? saved[(size_t)e * 4 + q] : xo_ld(ent);
+        rec[j].oldv[q] = (void*)old;
+        rec[j].newv[q] = ent ? (void*)(dst + (old - base)) : nullptr;
+        if (q == 0) {
+            XO_FENCE();
+            __hip_atomic_store(&box->jobs[j].tag, (uint64_t)seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        *nrec = n;
+        atomicAdd(&stats->routed, (unsigned)s_routed);
+        atomicAdd(&stats->planned, (unsigned)n);
+        __hip_atomic_store(&box->n, n, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        XO_FENCE();
+        __hip_atomic_store((uint32_t*)&box->seq, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+}
+
+/* Between the resident and the pooled GEMMs: a pooled expert's code entries back -- at its staged copy where that copy's
+ * done word holds this request (the other two parts follow), else at the pool slot -- and every resident expert's code
+ * entries nulled (kept in `saved`). */
+__global__ __launch_bounds__(512) void xo_mid(void** const* __restrict__ map, uint32_t ne, const rad::XpRec* __restrict__ rec,
+                                              const uint32_t* done, uint32_t seq, const int32_t* __restrict__ sidx,
+                                              uint64_t* saved, int32_t* scls, rad::XoStats* stats) {
+    for (uint32_t e = threadIdx.x; e < ne; e += blockDim.x) {
+        const int cls = scls[e];
+        if (cls == 1) {
+            const int j = sidx[e];
+            const bool landed = j >= 0 && __hip_atomic_load((uint32_t*)done + j, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) == seq;
+            for (int q = 0; q < rad::kXpParts; ++q) {
+                void** ent = map[(size_t)e * rad::kXpParts + q];
+                if (!ent) continue;
+                if (q == 0 || q == 2) {
+                    const uint64_t sv = saved[(size_t)e * 4 + q];
+                    if (sv) xo_cas(ent, 0, landed ? (uint64_t)rec[j].newv[q] : sv);
+                } else if (landed) {
+                    xo_cas(ent, (uint64_t)rec[j].oldv[q], (uint64_t)rec[j].newv[q]);
+                }
+            }
+            if (landed) {
+                scls[e] = 2;
+                atomicAdd(&stats->landed, 1u);
+            }
+        } else if (cls == 0) {
+            for (int q = 0; q < rad::kXpParts; q += 2) {
+                void** ent = map[(size_t)e * rad::kXpParts + q];
+                uint64_t sv = 0;
+                if (ent) {
+                    const uint64_t v = xo_ld(ent);
+                    sv = (v && xo_cas(ent, v, 0) == v) ? v : 0;
+                }
+                saved[(size_t)e * 4 + q] = sv;
+            }
+        }
+    }
+}
+
+/* After the pooled GEMMs: every entry back -- the resident experts' code entries, the staged experts' four parts. */
+__global__ __launch_bounds__(512) void xo_end(void** const* __restrict__ map, uint32_t ne, const rad::XpRec* __restrict__ rec,
+                                              const int32_t* __restrict__ sidx, const uint64_t* __restrict__ saved,
+                                              const int32_t* __restrict__ scls) {
+    for (uint32_t e = threadIdx.x; e < ne; e += blockDim.x) {
+        const int cls = scls[e];
+        if (cls == 0) {
+            for (int q = 0; q < rad::kXpParts; q += 2) {
+                void** ent = map[(size_t)e * rad::kXpParts + q];
+                const uint64_t sv = saved[(size_t)e * 4 + q];
+                if (ent && sv) xo_cas(ent, 0, sv);
+            }
+        } else if (cls == 2) {
+            const int j = sidx[e];
+            for (int q = 0; q < rad::kXpParts; ++q) {
+                void** ent = map[(size_t)e * rad::kXpParts + q];
+                if (ent) xo_cas(ent, (uint64_t)rec[j].newv[q], (uint64_t)rec[j].oldv[q]);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 extern "C" int rad_xp_logits_launch(const uint16_t* h, const uint16_t* w, float* logits, uint32_t rows,
@@ -435,5 +617,27 @@ extern "C" int rad_xp_plan_launch(const float* logits, uint32_t rows, uint32_t n
 extern "C" int rad_xp_step_launch(const rad::XpRec* rrec, const int32_t* rn, const rad::XpRec* prec,
                                   const int32_t* pn, const uint32_t* done, uint32_t seq, void* stream) {
     hipLaunchKernelGGL(xp_step, dim3(1), dim3(128), 0, (hipStream_t)stream, rrec, rn, prec, pn, done, seq);
+    return hipGetLastError() == hipSuccess ? 0 : -1;
+}
+
+extern "C" int rad_xo_begin_launch(const int32_t* cnt, const int32_t* place, uint32_t ne, void** const* map,
+                                   rad::XpPools pools, uint64_t ring, uint64_t ring_stride, rad::XpRec* rec, int32_t* nrec,
+                                   rad::XpBox* box, uint32_t seq, int slots, int32_t* sidx, uint64_t* saved, int32_t* scls,
+                                   rad::XoStats* stats, void* stream) {
+    if (ne == 0 || ne > (uint32_t)rad::kXpMaxNe || slots < 1 || slots > rad::kXpSlotsMax || !cnt || !map) return -1;
+    hipLaunchKernelGGL(xo_begin, dim3(1), dim3(512), 0, (hipStream_t)stream, cnt, place, ne, map, pools, ring, ring_stride,
+                       rec, nrec, box, seq, slots, sidx, saved, scls, stats);
+    return hipGetLastError() == hipSuccess ? 0 : -1;
+}
+extern "C" int rad_xo_mid_launch(void** const* map, uint32_t ne, const rad::XpRec* rec, const uint32_t* done, uint32_t seq,
+                                 const int32_t* sidx, uint64_t* saved, int32_t* scls, rad::XoStats* stats, void* stream) {
+    if (ne == 0 || ne > (uint32_t)rad::kXpMaxNe) return -1;
+    hipLaunchKernelGGL(xo_mid, dim3(1), dim3(512), 0, (hipStream_t)stream, map, ne, rec, done, seq, sidx, saved, scls, stats);
+    return hipGetLastError() == hipSuccess ? 0 : -1;
+}
+extern "C" int rad_xo_end_launch(void** const* map, uint32_t ne, const rad::XpRec* rec, const int32_t* sidx,
+                                 const uint64_t* saved, const int32_t* scls, void* stream) {
+    if (ne == 0 || ne > (uint32_t)rad::kXpMaxNe) return -1;
+    hipLaunchKernelGGL(xo_end, dim3(1), dim3(512), 0, (hipStream_t)stream, map, ne, rec, sidx, saved, scls);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }

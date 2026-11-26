@@ -30,7 +30,7 @@
 namespace rad {
 
 constexpr int kXpSlots    = 2;    /* copies a layer: the link fits about two units between the marks */
-constexpr int kXpSlotsMax = 6;    /* RADIANCE_XP_SLOTS's ceiling: the layout of records, mailboxes and done words */
+constexpr int kXpSlotsMax = 16;   /* RADIANCE_XP_SLOTS's / RADIANCE_XO_SLOTS's ceiling: records, mailboxes, done words */
 constexpr int kXpGroups   = 3;
 constexpr int kXpRows     = 16;   /* decode passes; a wider pass makes no prediction (RADIANCE_XP_ROWS raises it) */
 constexpr int kXpMaxRows  = 64;   /* RADIANCE_XP_ROWS's ceiling: the logits buffer and the plan's candidates */
@@ -77,6 +77,20 @@ inline int xp_slots() {
     }();
     return n;
 }
+/* Lever XO's copies a layer (rad_expert_stage): RADIANCE_XO_SLOTS=N (1..kXpSlotsMax, read once); unset or 0 = XO off. The
+ * stage ring holds this many units. */
+inline int xo_slots() {
+    static const int n = [] {
+        const char* e = std::getenv("RADIANCE_XO_SLOTS");
+        const int v = e && *e ? std::atoi(e) : 0;
+        return v >= 1 && v <= kXpSlotsMax ? v : 0;
+    }();
+    return n;
+}
+/* XO's counters: [0] routed pooled units seen, [1] copies planned, [2] copies that had landed at the second split. */
+struct XoStats {
+    unsigned int routed, planned, landed, pad;
+};
 /* The widest pass that is predicted for: RADIANCE_XP_ROWS=N (1..kXpMaxRows, read once), unset = kXpRows. */
 inline int xp_rows() {
     static const int n = [] {
@@ -93,10 +107,11 @@ inline int xp_rows() {
 inline int64_t xp_device_bytes(int64_t unit, int64_t layers) {
     constexpr int64_t kGrain = (int64_t)2 << 20;
     auto grains = [](int64_t b) { return (b + kGrain - 1) / kGrain * kGrain; };
-    const int64_t ring  = (int64_t)kXpGroups * xp_slots() * unit;
+    const int64_t ring  = (int64_t)(kXpGroups * xp_slots() + xo_slots()) * unit;
     const int64_t small = (int64_t)sizeof(XpRec) * kXpGroups * kXpSlotsMax + 4 * kXpGroups * kXpSlotsMax + (int64_t)sizeof(XpStats) +
                           4 * (int64_t)kXpGroups * kXpMaxRows * kXpMaxNe + layers * kXpMaxNe * kXpParts * 8 +
-                          layers * kXpMaxNe * 4;
+                          layers * kXpMaxNe * 4 +
+                          (xo_slots() ? (int64_t)sizeof(XpRec) * kXpSlotsMax + 4 + (int64_t)sizeof(XoStats) + kXpMaxNe * (4 + 8 * 4 + 4) : 0);
     return grains(ring) + grains(small);
 }
 
@@ -114,5 +129,14 @@ extern "C" int rad_xp_plan_launch(const float* logits, uint32_t rows, uint32_t n
                                   rad::XpPools pools, uint64_t ring, uint64_t ring_stride, rad::XpRec* rec,
                                   int32_t* nrec, rad::XpBox* box, uint32_t seq, rad::XpStats* stats,
                                   int score, const float* bias, int slots, void* stream);
+/* Lever XO's three kernels (Ctx::xo_stage / xo_split). */
+extern "C" int rad_xo_begin_launch(const int32_t* cnt, const int32_t* place, uint32_t ne, void** const* map,
+                                   rad::XpPools pools, uint64_t ring, uint64_t ring_stride, rad::XpRec* rec, int32_t* nrec,
+                                   rad::XpBox* box, uint32_t seq, int slots, int32_t* sidx, uint64_t* saved, int32_t* scls,
+                                   rad::XoStats* stats, void* stream);
+extern "C" int rad_xo_mid_launch(void** const* map, uint32_t ne, const rad::XpRec* rec, const uint32_t* done, uint32_t seq,
+                                 const int32_t* sidx, uint64_t* saved, int32_t* scls, rad::XoStats* stats, void* stream);
+extern "C" int rad_xo_end_launch(void** const* map, uint32_t ne, const rad::XpRec* rec, const int32_t* sidx,
+                                 const uint64_t* saved, const int32_t* scls, void* stream);
 extern "C" int rad_xp_step_launch(const rad::XpRec* rrec, const int32_t* rn, const rad::XpRec* prec,
                                   const int32_t* pn, const uint32_t* done, uint32_t seq, void* stream);

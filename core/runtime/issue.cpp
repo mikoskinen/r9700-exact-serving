@@ -1597,6 +1597,12 @@ int rad_expert_prefetch_scored(RadCtx* c, const RadPrefetchNext* next, const Rad
                                int64_t r0, int64_t rows, int64_t n_embd) {
     return c ? static_cast<rad::Ctx*>(c)->xp_predict(next, h, r0, rows, n_embd, score) : RAD_E_INVAL;
 }
+int rad_expert_stage(RadCtx* c, const RadPrefetchNext* layer, rad_buf counts) {
+    return c ? static_cast<rad::Ctx*>(c)->xo_stage(layer, counts) : RAD_E_INVAL;
+}
+int rad_expert_stage_split(RadCtx* c, int layer, int part) {
+    return c ? static_cast<rad::Ctx*>(c)->xo_split(layer, part) : RAD_E_INVAL;
+}
 int rad_expert_prefetch_mark(RadCtx* c) {
     return c ? static_cast<rad::Ctx*>(c)->xp_mark() : RAD_E_INVAL;
 }
