@@ -1,6 +1,7 @@
 /* xprefetch.cpp -- the expert prefetch's host half: Ctx::xp_*. See xprefetch.h for what it does. */
 #include "ctx.h"
 #include "xp_state.h"
+#include "fn4_switch.h"   /* tp8 loop D156: pp_xo_skip */
 #include "diag/hostthreads.h"   /* tp8 loop D156: thread roles for RADIANCE_PP_PLAY_HOST */
 #include "rad_internal.h"
 
@@ -390,6 +391,9 @@ int Ctx::xp_predict_run(const RadPrefetchNext& nx, rad_buf h, int64_t r0, int64_
                         const RadPrefetchScore& sc) {
     XpState& x = *xp_;
     const int layer = nx.layer;
+    /* tp8 loop D156 (fn4 pp_xo_skip bit 2, lever XSK): predict nothing for the next layer -- no xp_logits / xp_plan, no list; the
+     * next xp_step only restores what an earlier prediction patched (rule A) */
+    if (fn4::pp_xo_skip() & 2) return RAD_OK;
     /* The first form (xp_logits) is a softmax router's bf16 projection at <= 4096 columns and <= kXpRows
      * rows, as before; a scored router (rad_expert_prefetch_scored), an f32 projection, a wider input or a
      * wider pass takes the wide form (xp_logits2: <= 8192 columns, <= kXpMaxRows rows). */
@@ -549,6 +553,9 @@ int Ctx::xo_stage_run(const RadPrefetchNext& nx, rad_buf counts) {
     XpState& x = *xp_;
     const int layer = nx.layer;
     x.xo_layer = -1;
+    /* tp8 loop D156 (fn4 pp_xo_skip bit 1, lever XSK): stage nothing -- no xo_begin, no list for the serve thread; the layer's
+     * splits key on xo_layer (-1), so they launch nothing and its pooled units are read in place (rule A) */
+    if (fn4::pp_xo_skip() & 1) return 0;
     if (nx.n_expert <= 0 || nx.n_expert > kXpMaxNe || nx.n_parts <= 0 || nx.n_parts > kXpParts || !nx.parts || layer < 0 ||
         layer >= (int)x.layers.size())
         return 0;
