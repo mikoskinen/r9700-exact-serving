@@ -3091,6 +3091,88 @@ TEST(d151_arena_hold_is_both_nodes_switch_and_serves_one_process_tokens) {
     }
 }
 
+/* tp8 loop D154 (lever FSA, fn4 stage_noyield + 8, DECODE round 124): a pipeline follower's lone prefill pass run in segments
+ * (RADIANCE_PP_SEG_LAYERS=1 + RADIANCE_PP_SEG_PREFILL=1 here, a BG newcomer's body on cards) under RADIANCE_PP_FOL_ARENA=3 arms the
+ * prefill stager at lever SA's place on every segment and keeps the layers staged ahead across the passes between them. The llama
+ * stand-in has no expert slab (one arena level, no stager), so fol_arena_step returns before arming: the claims here are the
+ * wiring and the answers -- the switch's FSA values are taken on both nodes (POST 8 and 9 taken, 14 refused by name, GET reports it
+ * on the leader and in the follower's peer switches, the follower applies it), and at W(1,3) 1 / 2 / 3 lanes and W(2,4) 2 lanes the
+ * lane set (split passes on the follower) is one process's tokens; the KL recordings at 2 and 3 lanes with RADIANCE_STAGE_NOYIELD=8
+ * on both nodes (the switch's start form) are one process's. The stager's own claims are place_test's
+ * (fsa_the_stager_holds_a_split_passes_ahead_layers_across_the_passes_between_its_segments); cards: the follower's 'lever FSA'
+ * lines, its stager lines per segment, a1x / loadid32 / cold texts. */
+TEST(d154_fsa_is_both_nodes_switch_and_serves_one_process_tokens) {
+    REQUIRE(world().ok);
+    tiny::TempDir d("pp_fsa");
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", { "--max-num-seqs", "6" }));
+        ref = lane_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    const std::vector<std::string> senv = cat(kSplitEnv, { "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_PREFILL=1" });
+    struct Arm { int lanes; const char* cut; int v; };
+    for (const Arm a : { Arm{ 1, "1,3", 8 }, Arm{ 2, "1,3", 9 }, Arm{ 3, "1,3", 8 }, Arm{ 2, "2,4", 13 } }) {
+        Serving sv;
+        sv.fenv_more.push_back("RADIANCE_PP_FOL_ARENA=3");
+        REQUIRE(sv.start(a.cut, lane_shape(a.lanes), senv));
+        std::string out;
+        Call c;
+        int st = c.send(sv.port, "/admin/fn4", json{ { "stage_noyield", a.v } }.dump()) ? c.read(&out) : -1;
+        CHECK_EQ(st, 200);
+        Call c2;
+        st = c2.send(sv.port, "/admin/fn4", json{ { "stage_noyield", 14 } }.dump()) ? c2.read(&out) : -1;
+        CHECK_EQ(st, 400);
+        CHECK(out.find("lever FSA (tp8 loop D154") != std::string::npos);
+        const std::vector<std::vector<int32_t>> got = lane_set(sv.port);
+        int differ = 0;
+        for (size_t k = 0; k < ref.size() && k < got.size(); ++k) differ += got[k] != ref[k];
+        CHECK_EQ(got.size(), ref.size());
+        CHECK_EQ(differ, 0);
+        Call g;
+        bool rep = false;
+        if (g.send(sv.port, "/admin/fn4", "")) {
+            st = g.read(&out);
+            const json j = json::parse(out, nullptr, false);
+            rep = st == 200 && j.is_object() && j["switches"].value("stage_noyield", -9) == a.v && j.contains("peer") &&
+                  j["peer"].contains("switches") && j["peer"]["switches"].value("stage_noyield", -9) == a.v;
+            if (!rep) fprintf(stderr, "    GET /admin/fn4: %d %s\n", st, out.substr(0, 600).c_str());
+        }
+        CHECK(rep);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string fl = sv.fol.output();
+        CHECK(sv.lead.output().find("stage_noyield=" + std::to_string(a.v)) != std::string::npos);   /* the leader applied it */
+        CHECK(fl.find("stage_noyield=" + std::to_string(a.v)) != std::string::npos);                /* the follower took it */
+        CHECK(fl.find("RADIANCE_PP_FOL_ARENA=3 (lever FAL, tp8 loop R109)") != std::string::npos);
+        CHECK(fl.find("lever FSA, fn4 stage_noyield + 8") == std::string::npos);   /* the stand-in arms nothing: no FSA line */
+        fprintf(stderr, "    D154 W(%s) %d lane(s), stage_noyield %d, follower FAL 3 + one-layer segments: %d of %zu sequences differ "
+                "from one process\n", a.cut, a.lanes, a.v, differ, ref.size());
+    }
+    /* the KL recordings (every scored position's log-probabilities), the switch at its start value on both nodes */
+    const std::string rec = record_single(d / "single", { "--max-num-seqs", "6" });
+    REQUIRE(!rec.empty());
+    for (const int lanes : { 2, 3 }) {
+        const std::string out = d / ("pp-" + std::to_string(lanes));
+        const std::vector<std::string> lenv = cat(senv, { "RADIANCE_STAGE_NOYIELD=8" });
+        const std::vector<std::string> fenv = cat(lenv, { "RADIANCE_PP_FOL_ARENA=3" });
+        const PipeRun pr = record_pipeline(out, "1,3", lenv, lane_shape(lanes), lane_shape(lanes), fenv);
+        if (pr.leader != 0 || pr.follower != 0)
+            fprintf(stderr, "    %d lanes: leader %d, follower %d\n    leader:\n%s\n    follower:\n%s\n", lanes, pr.leader,
+                    pr.follower, tail(pr.llog, 400).c_str(), tail(pr.flog, 400).c_str());
+        CHECK_EQ(pr.leader, 0);
+        CHECK_EQ(pr.follower, 0);
+        std::string why;
+        const bool same = pr.leader == 0 && same_recording(rec, out, &why);
+        fprintf(stderr, "    D154 W(1,3) %d lanes, RADIANCE_STAGE_NOYIELD=8 on both nodes, follower FAL 3 + segments: recording %s\n", lanes,
+                same ? "identical" : why.c_str());
+        CHECK(same);
+    }
+}
+
 /* tp8 dev D8 (RADIANCE_PP_NODE_IDLE=1 on both nodes): a cold multi-chunk prompt and its decode at 2 lanes, W(0,2) and
  * W(1,3), serve one process's tokens, and each node prints its node-idle line for the run at stop -- parts read from
  * their events (none dropped or unread), rank 0's receives of the other node's crossing counted (the leader's X2, the
