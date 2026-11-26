@@ -3421,7 +3421,7 @@ int Engine::follower_loop() {
              * before this lone prefill pass is issued, so its stager finds them resident (START 44: 1.045 GiB a rank re-staged in
              * every body pass). Every rank parked. */
             if (prb_mode_ && prb_on_ && !prb_exit_now_ && !split && b->phase == RAD_PHASE_PREFILL && b->n_tok_decode == 0 &&
-                (fn4::pp_prb_x() & 2)) {
+                (fn4::pp_prb_x() & 4)) {   /* bit 4: the follower's PTU (bit 2 is the leader's) */
                 if (const int pt = prb_topup(); pt < 0) {
                     pp_link_->fail(fmt("the follower's lever PTU failed at step %d: %s", sstep, rad_strerror(pt)));
                     return fail_loop(pt);

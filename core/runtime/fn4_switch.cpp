@@ -617,11 +617,11 @@ int env_stage_noyield() {
     return env;
 }
 
-/* PREFILL TEAM 1126 build round 2 (levers PWD / PTU): RADIANCE_PP_PRB_X at start, 0 .. 3 (anything else, or unset, is 0). */
+/* PREFILL TEAM 1126 build round 2 (levers PWD / PTU): RADIANCE_PP_PRB_X at start, 0 .. 7 (anything else, or unset, is 0). */
 int env_pp_prb_x() {
     static const int env = [] {
         const char* e = std::getenv("RADIANCE_PP_PRB_X");
-        return e && e[0] >= '0' && e[0] <= '3' && e[1] == 0 ? e[0] - '0' : 0;
+        return e && e[0] >= '0' && e[0] <= '7' && e[1] == 0 ? e[0] - '0' : 0;
     }();
     return env;
 }
@@ -2390,10 +2390,10 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kPpPrbX) {            /* PREFILL TEAM 1126 PWD / PTU: each node's own, read at every weight wait / PRB release */
-        if (v < 0 || v > 3) {
-            if (err) *err = "pp_prb_x takes 0 (today), 1 (lever PWD: one stream wait a PRB layer event a lane), 2 (lever PTU: body "
-                            "units that went back to the host while PRB holds the body are swapped in again) or 3 (both); set on "
-                            "both nodes";
+        if (v < 0 || v > 7) {
+            if (err) *err = "pp_prb_x takes 0 (today) .. 7, bits: 1 (lever PWD: one stream wait a PRB layer event a lane), 2 (lever PTU on "
+                            "the leader: body units that went back to the host while PRB holds the body are swapped in again), 4 (PTU on "
+                            "the follower too); set on both nodes";
             return false;
         }
         return true;

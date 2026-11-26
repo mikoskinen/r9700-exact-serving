@@ -5067,7 +5067,7 @@ int Engine::prb_topup() {
     prb_acc_.topup_ms += ms;
     prb_topup_prompt_ += n_in;
     if (prb_acc_.topups <= 8 || (prb_acc_.topups % 64) == 0)
-        RAD_INFO("lever PTU (pp_prb_x 2): %lld of %lld body units that went back to the host while PRB held the body swapped in "
+        RAD_INFO("lever PTU (pp_prb_x bit 2 leader / 4 follower): %lld of %lld body units that went back to the host while PRB held the body swapped in "
                  "again over all ranks (%s), issued in %.2f ms (top-up %lld)", (long long)n_in, (long long)want_in,
                  humanb(nb).c_str(), ms, (long long)prb_acc_.topups);
     return RAD_OK;

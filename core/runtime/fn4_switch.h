@@ -891,8 +891,9 @@
  *                   release swaps in the body units that went back to the host since the entry / the adoption (the arena
  *                   loan taken back from lent slots at the first full-level pass: START 44's leader re-staged ~0.39 GiB a
  *                   rank and the follower 1.045 GiB a rank in EVERY body pass), with the coldest non-body units as victims,
- *                   restored at LEAVE. Placement / order of waits only (rule A). Set on BOTH nodes; unset =
- *                   RADIANCE_PP_PRB_X at start.
+ *                   restored at LEAVE -- on the leader; 4 = PTU on the follower too (its victims are cone units its last pass
+ *                   then reads from the host, so it pays only where the follower binds). Placement / order of waits only
+ *                   (rule A). Set on BOTH nodes; unset = RADIANCE_PP_PRB_X at start.
  *                   prefill stager armed, a collective takes no link hold (issue.cpp: rad_link_hold), so the stager's copy lists
  *                   (RAD_COPY_YIELD) never pause between their ~1 MB pieces while a collective runs -- today a collective holds the
  *                   card's link from its issue to its end, the wait for the other ranks included. Why (M mx02-xmc 26.11., the release's
@@ -1578,8 +1579,9 @@ inline int  lbp_cap(int v) { return v > 0 ? (v >> 3) & 3 : 0; }
  * unset, is 0 = today). Each node's own, read at every armed prefill-stager pass (Ctx::run_step): 1 = that pass's collectives take no
  * link hold, so the stager's copy lists never pause for them (stage_link_hold, runtime/stager.h). */
 int  stage_noyield();
-/* PREFILL TEAM 1126 build round 2 (pp_prb_x, levers PWD / PTU): the switch once set, else RADIANCE_PP_PRB_X at start (0 .. 3;
- * anything else, or unset, is 0 = today); read at every weight wait (bit 1) and at every PRB release (bit 2). */
+/* PREFILL TEAM 1126 build round 2 (pp_prb_x, levers PWD / PTU): the switch once set, else RADIANCE_PP_PRB_X at start (0 .. 7;
+ * anything else, or unset, is 0 = today); read at every weight wait (bit 1) and at every PRB release (bit 2: the leader's, bit 4: the
+ * follower's). Values 0 .. 7. */
 int  pp_prb_x();
 /* tp8 loop D148 (lever EKP in process): stage_noyield's value = SNY's bit 0 + 2 x EKP's mode (0 .. 2) */
 inline int stage_noyield_sny(int v) { return v > 0 ? v & 1 : 0; }
