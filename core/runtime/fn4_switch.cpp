@@ -480,7 +480,7 @@ int env_pp_long_bg() {
         std::fprintf(stderr, "radiance: RADIANCE_PP_LONG_BG=%s is not 0 .. 8 (the BG lanes a long prompt under load may use) or N + 16 / "
                              "+ 32 / + 48 with N 1 .. 8 (tp8 loop R79: through the hold / no time hold), + 64 on any (tp8 loop P79b: span "
                              "pieces on idle BG lanes), + 128 x k with k 1 .. 16 on any (tp8 loop P86: LBA), + 4096 on any (tp8 loop P107: HXP), "
-                             "+ 8192 (tp8 loop D129: CRL), + 16384 (tp8 loop D137: BGN), + 32768 / + 65536 (tp8 loop P107b: HRB): 0 "
+                             "+ 8192 (tp8 loop D129: CRL), + 16384 (tp8 loop D137: BGN), + 32768 / + 65536 (tp8 loop P107b: HRB), + 131072 (tp8 loop P107c: HRW): 0 "
                              "(tp8 loop P59b)\n", e);
         return 0;
     }();
@@ -2403,7 +2403,8 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                             "+ 4096 (HXP: a time hold's expiry stands for the rest of its plan; tp8 loop P107) and / or + 8192 (CRL: a "
                             "cone replay's chunk goes through LBG's walk too; tp8 loop D129) and / or + 16384 (BGN: N caps every BG lend "
                             "path, the BG lanes from N on take no work; tp8 loop D137) and / or + 32768 / + 65536 (HRB: the rows LBA's "
-                            "early walk held / lent out of the plan go back to the step's budget; tp8 loop P107b)";
+                            "early walk held / lent out of the plan go back to the step's budget; tp8 loop P107b) and / or + 131072 (HRW: with HRB, the running "
+                            "prompts the running walk did not reach take those rows first; tp8 loop P107c)";
             return false;
         }
         return true;

@@ -1663,13 +1663,19 @@ private:
      * lane_split_own runs it after the walk; a chunk lent (1) or held (2) leaves the plan here (lane_bg_drop) -- and the rows that left,
      * the room the admission walk's LBA asks may take past a head refused for budget (lba_rows_; 0 off / none). lba_out_: a chunk left
      * here (lane_split_own's --prefill-interleave reset reads it as its own long_out). The lock is held. */
-    int64_t lane_lba_early(bool hold_prefill, int32_t* capped_at);
+    /* tp8 loop P107c (lever HRW): `only` = the walk over the chunks HRW's re-walk just planned (those slots alone; lba_rows_ / lba_kept_ /
+     * lba_back_ add up, the plan counted once) */
+    int64_t lane_lba_early(bool hold_prefill, int32_t* capped_at, const std::vector<int32_t>* only = nullptr);
     int64_t lba_rows_ = 0;
     bool    lba_out_ = false;
     /* tp8 loop P107b (lever HRB, fn4 pp_long_bg + 32768 held / + 65536 lent): of lba_rows_, the rows that still count as planned
      * (lba_kept_: option D's first prefill, NOA's room, room_taken, LBA's asks' room beside the budget) and the rows given back to the
      * step's budget before the admission walk (lba_back_ = lba_rows_ - lba_kept_; 0 without the bits). Set by lane_lba_early. */
     int64_t lba_kept_ = 0, lba_back_ = 0;
+    /* tp8 loop P107c (lever HRW): a running prompt with rows to compute whose chunk is not in this plan and that no rule sat out (SRF / SRB /
+     * NOA's displacement), no lent piece of it in flight, no bypass -- the running walk stopped before it. Its re-walk's candidate test. */
+    bool hrw_candidate(int32_t slot) const;
+    bool hrw_starved() const;
     /* tp8 dev M5: the piece one process (option D, sched_bi_chunk 3) cuts next from `p` inside s's alone piece [bi_beg,
      * bi_end) beside decode rows -- the largest grid end within the room one process plans a mixed piece at (the budget in
      * force less its decode room), else the first end with >= kBiMinPiece rows a side, else the piece's rest -- and the

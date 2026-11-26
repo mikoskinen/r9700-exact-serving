@@ -970,6 +970,12 @@
  *                   piece in that plan (the one-process cut at the returned budget), then goes the M8 / RBG / RBH way of any newcomer
  *                   beside decode rows. Admission order only (rule A). The run-end line 'tp8 loop P107b' counts the plans that gave
  *                   rows back, the rows, and the admissions those plans made.
+ *                   + 131072 (tp8 loop P107c, HRW; with + 32768 and / or + 65536, else nothing): the running walk stops at the first
+ *                   chunk the budget cannot hold, so a running prompt behind a chunk LBA's early walk then holds / lends is not
+ *                   planned in that plan; with HRW the running prompts it did not reach take their option D chunk from the rows HRB
+ *                   gave back, in running order, before the admission walk (lever NOA's second-pass form: bi_chunk_plan at that
+ *                   budget, KV without preemption, the chunk then through lane_split_own's LBG walk as any). Rule A. Counted on
+ *                   the 'tp8 loop P107b' line.
  *   pp_cold_bg     scheduler, the two-node LEADER (tp8 loop P58, lever CDP; 118 here, after exl3_x6w): N = 1 .. 8 -- a LONE cold
  *                   prompt (its home lane plans a step of prompt rows only and no other lane runs a sequence of its own) lends its
  *                   chunks to the first N BG lanes too where one has an empty inbox, not only to the decode lanes: up to decode
@@ -1428,8 +1434,9 @@ int  pp_long_bg();
  * rows admitted past a head refused for budget on the rows LBG takes out of the plan) + 4096 (tp8 loop P107, HXP: a time hold's expiry
  * stands for the rest of its plan) + 8192 (tp8 loop D129, CRL: a cone replay's chunks go through LBG's walk too) + 16384 (tp8 loop D137,
  * BGN: N caps every BG lend path, not LBG's walks alone) + 32768 / + 65536 (tp8 loop P107b, HRB: the rows LBA's early walk HELD / LENT
- * out of the plan go back to the step's budget), or 0. The lanes, LBT, LBN, LBW, LBA, HXP, CRL, BGN, HRB of a value. */
-constexpr int kLongBgFlagBits = 4096 | 8192 | 16384 | 32768 | 65536;   /* HXP / CRL / BGN / HRB: on any N, outside LBA's 128 x k field */
+ * out of the plan go back to the step's budget) + 131072 (tp8 loop P107c, HRW: with HRB, the running prompts the running walk did not reach
+ * take those rows first), or 0. The lanes, LBT, LBN, LBW, LBA, HXP, CRL, BGN, HRB, HRW of a value. */
+constexpr int kLongBgFlagBits = 4096 | 8192 | 16384 | 32768 | 65536 | 131072;   /* HXP / CRL / BGN / HRB / HRW: on any N, outside LBA's 128 x k field */
 inline bool pp_long_bg_ok(int v) {
     /* tp8 loop P107: + 4096 (HXP); D129: + 8192 (CRL); D137: + 16384 (BGN); P107b: + 32768 / + 65536 (HRB) -- on any N */
     const int u = v & ~kLongBgFlagBits;
@@ -1461,6 +1468,11 @@ inline bool long_bg_bgn(int v) { return long_bg_lanes(v) > 0 && (v & 16384) != 0
 inline int  long_bg_hrb(int v) {
     return long_bg_lanes(v) > 0 && long_bg_lba_rows(v) > 0 ? ((v & 32768) ? 1 : 0) | ((v & 65536) ? 2 : 0) : 0;
 }
+/* tp8 loop P107c (HRW, + 131072, with HRB): once HRB gave rows back to a plan's budget, the running prompts the running walk did not reach
+ * (it stops at the first chunk the budget cannot hold) take their option D chunk from that budget BEFORE the admission walk, in running
+ * order, as lever NOA's second pass plans one (no preemption) -- so a running prompt behind a held chunk is not starved while a newcomer
+ * takes the rows. 0 without HRB's bits. Rule A (the one-process cut). */
+inline bool long_bg_hrw(int v) { return long_bg_hrb(v) != 0 && (v & 131072) != 0; }
 /* tp8 loop P65 (pp_wait_steal, lever WST): the switch once set, else RADIANCE_PP_WAIT_STEAL at start (0 = off, D = the lanes' live
  * count bound); read at every plan of a decode lane. */
 int  pp_wait_steal();

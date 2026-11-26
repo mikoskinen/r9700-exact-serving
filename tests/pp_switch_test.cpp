@@ -775,10 +775,10 @@ TEST(pp_long_bg_is_the_leaders_alone_after_sched_pub_inc) {
      * without it. tp8 loop D129: + 8192 (CRL: a cone replay's chunk through LBG's walk) on any value N >= 1 the same way -- 8194, 12290
      * (2 + 4096 + 8192), 13314 (5122 + 8192); 8192 / 12288 alone (no lanes) and + 17 x 128 with it refused. tp8 loop D137: + 16384 (BGN:
      * N caps every BG lend path) on any value N >= 1 the same way -- 16386, 17410 (1026 + 16384: lever MLN's in-process ref arm on a
-     * BG-3 start), 29698 (13314 + 16384), 16384 + 6264 + 8192 (every bit); 16384 alone, + 131072, + 17 x 128 refused. tp8 loop P107b:
+     * BG-3 start), 29698 (13314 + 16384), 16384 + 6264 + 8192 (every bit); 16384 alone, + 262144, + 17 x 128 refused. tp8 loop P107b:
      * + 32768 / + 65536 (HRB: held / lent rows back to the step's budget) on any value N >= 1 the same way -- 33794 (1026 + 32768: the
      * AgentX arm), 66562 (1026 + 65536), 99330 (both), 37890 (5122 + 32768: with HXP), 2 + 32768 (no LBA: taken, HRB reads 0), every bit;
-     * 32768 / 65536 / 98304 alone (no lanes), + 131072, + 17 x 128 refused */
+     * 32768 / 65536 / 98304 / 131072 alone (no lanes), + 262144, + 17 x 128 refused */
     for (int v : { 4097, 4098, 4226, 5122, 6264 }) CHECK(fn4::check("pp_long_bg", v, &e));
     for (int v : { 4096, 4096 + 16, 4096 + 2 + 17 * 128 }) CHECK(!fn4::check("pp_long_bg", v, &e));
     CHECK(e.find("+ 4096 (HXP") != std::string::npos);
@@ -786,11 +786,11 @@ TEST(pp_long_bg_is_the_leaders_alone_after_sched_pub_inc) {
     for (int v : { 8192, 12288, 8192 + 2 + 17 * 128, 8192 + 16 }) CHECK(!fn4::check("pp_long_bg", v, &e));
     CHECK(e.find("+ 8192 (CRL") != std::string::npos);
     for (int v : { 16385, 16386, 17410, 29698, 16384 + 8192 + 6264 }) CHECK(fn4::check("pp_long_bg", v, &e));
-    for (int v : { 16384, 16384 + 8192, 131072 + 2, 16384 + 2 + 17 * 128, 16384 + 16 }) CHECK(!fn4::check("pp_long_bg", v, &e));
+    for (int v : { 16384, 16384 + 8192, 262144 + 2, 16384 + 2 + 17 * 128, 16384 + 16 }) CHECK(!fn4::check("pp_long_bg", v, &e));
     CHECK(e.find("+ 16384 (BGN") != std::string::npos);
     const int every = 2 + 16 + 32 + 64 + 16 * 128 + 4096 + 8192 + 16384 + 32768 + 65536;
     for (int v : { 33794, 66562, 99330, 37890, 2 + 32768, 1 + 65536, every }) CHECK(fn4::check("pp_long_bg", v, &e));
-    for (int v : { 32768, 65536, 98304, 32768 + 16, 32768 + 2 + 17 * 128, 131072 + 1026, 262144 + 1026 })
+    for (int v : { 32768, 65536, 98304, 131072, 32768 + 16, 32768 + 2 + 17 * 128, 262144 + 1026, 524288 + 1026 })
         CHECK(!fn4::check("pp_long_bg", v, &e));
     CHECK(e.find("+ 32768 / + 65536 (HRB") != std::string::npos);
     CHECK_EQ(fn4::long_bg_hrb(33794), 1);
@@ -807,6 +807,14 @@ TEST(pp_long_bg_is_the_leaders_alone_after_sched_pub_inc) {
     CHECK_EQ(fn4::long_bg_lba_rows(every), 4096);
     CHECK(fn4::long_bg_hxp(37890) && !fn4::long_bg_hxp(33794) && !fn4::long_bg_crl(99330) && !fn4::long_bg_bgn(99330));
     CHECK(fn4::long_bg_hxp(every) && fn4::long_bg_crl(every) && fn4::long_bg_bgn(every) && fn4::long_bg_lbw(every) && fn4::long_bg_lbn(every));
+    /* tp8 loop P107c: + 131072 (HRW) with HRB's bits -- 168962 (37890 + 131072: the AgentX arm), every bit; without HRB it reads 0 */
+    for (int v : { 168962, 1026 + 131072, every + 131072 }) CHECK(fn4::check("pp_long_bg", v, &e));
+    CHECK(fn4::long_bg_hrw(168962) && fn4::long_bg_hrw(every + 131072) && !fn4::long_bg_hrw(1026 + 131072) && !fn4::long_bg_hrw(37890));
+    CHECK_EQ(fn4::long_bg_hrb(168962), 1);
+    CHECK_EQ(fn4::long_bg_lba_rows(168962), fn4::long_bg_lba_rows(1026));
+    CHECK(fn4::long_bg_hxp(168962) && fn4::long_bg_lanes(168962) == 2);
+    CHECK(!fn4::check("pp_long_bg", 262144 + 2, &e));
+    CHECK(e.find("+ 131072 (HRW") != std::string::npos);
     CHECK(fn4::long_bg_bgn(16386) && fn4::long_bg_bgn(17410) && fn4::long_bg_bgn(29698) && !fn4::long_bg_bgn(13314) && !fn4::long_bg_bgn(16384));
     CHECK_EQ(fn4::long_bg_lanes(17410), 2);
     CHECK_EQ(fn4::long_bg_lba_rows(17410), fn4::long_bg_lba_rows(1026));

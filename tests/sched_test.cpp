@@ -16998,6 +16998,159 @@ TEST(lanes_p107b_hrb_held_rows_go_back_to_the_budget_so_a_head_is_admitted_besid
     }
 }
 
+/* tp8 loop P107c (lever HRW, fn4 pp_long_bg + 131072 with HRB; PREFILL round 105; FINDINGS PREFILL ANSWER 05:53 (2)): a RUNNING prompt behind
+ * a held chunk. The P107b form (DS geometry, BI 3, 4 lanes BG 2, LBA k 4, HXP on: HRW's walk is a second walk of the plan, so without HXP
+ * the time hold re-arms as F91's did) with a 60-ms time-hold bound: lane 0 runs three decoders and a long
+ * prompt P whose pieces sit on both busy BG lanes (P's next chunk held at every plan, in flight), then admits B (6,000 tokens; HRB gives the
+ * held rows back). B's chunk has no idle BG lane and nothing in flight: LBG's time hold, bound 60 ms. The running walk reaches P first, P's
+ * chunk takes the budget and the walk stops, so without HRW B's chunk is never walked while the BG lanes stay busy -- its bound is never read
+ * (the P107 counters: its episode's plans 'not planned otherwise', the episode outlasting the bound); with + 131072 HRW re-walks it from the
+ * rows HRB gave back, the bound runs out at its walk 60 ms on and its chunk runs home (>= 2,048 rows computed while the BG lanes are busy vs
+ * 0; its rest then goes whole to a BG lane's inbox, M8), every episode within twice the bound. Both arms: P and B cover [0, n) in position order once on the 2,048 grid, 0 failed /
+ * broken, the decoders decode. */
+TEST(lanes_p107c_hrw_a_running_prompt_behind_a_held_chunk_is_walked) {
+    struct Env { ~Env() { unsetenv("RADIANCE_PP_BG_LANE"); } } env;
+    constexpr int kBusy = 400, kBound = 60, kP = 20000, kB = 6000;
+    struct Arm { const char* name; int lbg; };
+    for (const Arm arm : { Arm{ "HXP + HRB (514 + 4096 + 32768)", 514 + 4096 + 32768 }, Arm{ "HXP + HRB + HRW (+ 131072)", 514 + 4096 + 32768 + 131072 } }) {
+        setenv("RADIANCE_PP_BG_LANE", "2", 1);
+        DstSwitches restore;
+        struct Off { ~Off() { DstSwitches::set("pp_long_bg", 0); } } off;
+        const bool hrw = fn4::long_bg_hrw(arm.lbg);
+        Lanes L;
+        L.grid = 2048;
+        L.cfg.prefill_span = 2;
+        L.max_tok = 4160;
+        L.max_ctx = 60000;
+        L.stage_rows = 1024;
+        L.seqs = 12;
+        L.kv_blocks = 8192;
+        L.cfg.prefill_interleave = 0;
+        REQUIRE_EQ(L.start(4), RAD_OK);
+        L.set.set_long_hold_ms(kBound);
+        CHECK(DstSwitches::set("sched_bi_chunk", 3));
+        REQUIRE(DstSwitches::set("pp_long_bg", arm.lbg));
+        REQUIRE_EQ(fn4::pp_long_bg(), arm.lbg);
+        std::vector<uint64_t> dec;
+        for (int k = 0; k < 3; ++k) dec.push_back(L.submit(0, 40 + 8 * k, 100000, 30000 + 1000 * k));
+        int failed = 0;
+        for (int k = 0; k < 6; ++k)
+            if (L.plan(0, { 1, 2, 3 }) && L.commit(0, 7) < 0) ++failed;
+        CHECK(L.set.bg_idle_locked(2) && L.set.bg_idle_locked(3));
+        const uint64_t p = L.submit(0, kP, 2, 1000);
+        REQUIRE(p != 0);
+        std::map<uint64_t, std::vector<std::pair<int, int>>> got;
+        uint64_t b = 0;
+        auto note = [&](int l) {
+            for (const StepEntry& e : L.at(l).plan().e)
+                if ((e.seq == p || (b && e.seq == b)) && e.is_prefill) got[e.seq].emplace_back(e.ctx_len, e.ctx_len + e.n_tokens);
+        };
+        REQUIRE(L.plan(0, { 2, 3, 1 }) != nullptr);
+        note(0);
+        int bg_busy = 0;
+        for (int g : { 2, 3 })
+            if (L.plan(g, { (g == 2 ? 3 : 2), 0, 1 })) { note(g); ++bg_busy; }
+        if (L.commit(0, 7) < 0) ++failed;
+        CHECK_EQ(bg_busy, 2);
+        b = L.submit(0, kB, 2, 25000);
+        REQUIRE(b != 0);
+        const auto t0 = std::chrono::steady_clock::now();
+        auto ms_now = [&]() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
+        int plans_busy = 0;
+        while (ms_now() < kBusy) {
+            if (!L.plan(0, { 1, 2, 3 })) break;
+            ++plans_busy;
+            note(0);
+            if (L.commit(0, 7) < 0) ++failed;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const Request* rb = L.req(0, b);
+        REQUIRE(rb != nullptr);
+        const int64_t b_busy = rb->n_computed;   /* B's rows computed while the BG lanes were busy */
+        const bool b_tok_busy = !rb->output.empty();
+        const LaneSet::Counts cb = L.set.counts();
+        std::vector<int> fifo;
+        std::vector<char> busy(4, 0);
+        for (int g : { 2, 3 })
+            if (!L.set.bg_idle_locked(g)) { fifo.push_back(g); busy[(size_t)g] = 1; }
+        int next = 0;
+        for (int round = 0; round < 40000; ++round) {
+            const Request* rp = L.req(0, p);
+            const Request* rq = L.req(0, b);
+            if (!rp || !rq || rp->state == ReqState::Failed || rq->state == ReqState::Failed) { ++failed; break; }
+            if (!rp->output.empty() && !rq->output.empty()) break;
+            std::vector<int> todo;
+            for (int k = 0; k < 4; ++k) todo.push_back((next + k) % 4);
+            for (size_t at = 0; at < todo.size(); ++at) {
+                const int l = todo[at];
+                if (busy[(size_t)l]) continue;
+                std::vector<int> order, idle_after;
+                for (int j = 1; j < 4; ++j)
+                    if (!busy[(size_t)((l + j) % 4)]) { order.push_back((l + j) % 4); idle_after.push_back((l + j) % 4); }
+                for (int f : fifo) order.push_back(f);
+                if (!L.plan(l, order)) continue;
+                note(l);
+                busy[(size_t)l] = 1;
+                fifo.push_back(l);
+                next = (l + 1) % 4;
+                todo.insert(todo.begin() + (ptrdiff_t)at + 1, idle_after.begin(), idle_after.end());
+            }
+            if (fifo.empty()) break;
+            const int l = fifo.front();
+            fifo.erase(fifo.begin());
+            if (L.commit(l, 5) < 0) ++failed;
+            busy[(size_t)l] = 0;
+        }
+        const LaneSet::Counts c = L.set.counts();
+        CHECK_EQ(failed, 0);
+        CHECK(L.set.broken().empty());
+        for (const auto& [id, n] : { std::make_pair(p, kP), std::make_pair(b, kB) }) {
+            const Request* r = L.req(0, id);
+            REQUIRE(r != nullptr);
+            CHECK(r->n_computed >= (int64_t)n);
+            CHECK(!r->output.empty());
+            std::vector<std::pair<int, int>> sorted = got[id];
+            std::sort(sorted.begin(), sorted.end());
+            CHECK(sorted == got[id]);
+            int at = 0, off_grid = 0;
+            for (const auto& ch : sorted) {
+                CHECK_EQ(ch.first, at);
+                at = ch.second;
+                if (at != n && at % 2048 != 0) ++off_grid;
+            }
+            CHECK_EQ(at, n);
+            CHECK_EQ(off_grid, 0);
+        }
+        for (uint64_t d : dec) {
+            const Request* r = L.req(0, d);
+            CHECK(r != nullptr && r->state == ReqState::Running && r->output.size() >= 8u);
+        }
+        const int64_t unw = cb.hold_ep_unw[0] + cb.hold_ep_unw[1] + cb.hold_ep_unw[2];
+        fprintf(stderr, "    P107c %s (pp_long_bg %d, bound %d ms, BG lanes busy %d ms, %d lane-0 plans): B computed %lld of %d rows while busy "
+                        "(first token then: %s); HRW %lld plans re-walked %lld chunks (%lld rows); while busy: episodes ended home %lld, the "
+                        "longest %.1f ms, %lld past twice the bound, unwalked plans in open episodes %lld / %lld / %lld (SRB / interleave hold / "
+                        "other); at the end episodes past twice the bound %lld (unwalked %lld / %lld / %lld, longest gap %.1f ms)\n",
+                arm.name, arm.lbg, kBound, kBusy, plans_busy, (long long)b_busy, kB, b_tok_busy ? "yes" : "no", (long long)cb.hrw_plans,
+                (long long)cb.hrw_chunks, (long long)cb.hrw_rows, (long long)cb.hold_ep_home, (double)cb.hold_ep_max_us / 1000.0,
+                (long long)cb.hold_ep_past, (long long)cb.hold_ep_unw[0], (long long)cb.hold_ep_unw[1], (long long)cb.hold_ep_unw[2],
+                (long long)c.hold_ep_past, (long long)c.hold_ep_past_unw[0], (long long)c.hold_ep_past_unw[1],
+                (long long)c.hold_ep_past_unw[2], (double)c.hold_ep_past_gap_us / 1000.0);
+        CHECK(plans_busy >= 20);
+        if (hrw) {   /* B walked at every plan: its bound read, its held chunk home after it while the BG lanes are busy */
+            CHECK(cb.hrw_chunks >= 1);
+            CHECK(b_busy >= 2048);   /* its held chunk ran home once its bound ran out (its rest then goes the M8 way: whole, to a BG inbox) */
+            CHECK(cb.hold_ep_home >= 1);
+            CHECK_EQ(cb.hold_ep_past, (int64_t)0);
+        } else {     /* B never walked after its first hold: its bound never read while the BG lanes are busy */
+            CHECK_EQ(cb.hrw_plans, (int64_t)0);
+            CHECK(b_busy < 2048 + 1);
+            CHECK(c.hold_ep_past >= 1);        /* B's first episode: from its first hold to the release */
+            CHECK(c.hold_ep_past_unw[2] >= 1);  /* the reading aid names it: plans in which its chunk was not planned */
+        }
+        (void)unw;
+    }
+}
+
 /* tp8 loop P65 (lever WST, fn4 pp_wait_steal D): a newcomer routed to decode lane 0 just after lane 0 planned (the closed loop: the
  * client's next request lands on the lane that just lost one) waits there for lane 0's next plan at 0 (today); at D >= 1 lane 1's plan,
  * which comes first, takes it from lane 0's queue and admits it (M8 then lends it whole to a BG lane where there is one), and it

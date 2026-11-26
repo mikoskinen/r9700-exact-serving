@@ -1394,10 +1394,12 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
     if (fn4::long_bg_hrb(fn4::pp_long_bg()) || c.hrb_plans)
         RAD_INFO("two-node pipeline: tp8 loop P107b (fn4 pp_long_bg %d now, HRB held %s / lent %s): %lld plans gave %lld rows back to "
                  "the step's budget (%lld of chunks held for a BG lane, %lld of chunks lent to one); %lld of those plans admitted %lld "
-                 "request(s)", fn4::pp_long_bg(), (fn4::long_bg_hrb(fn4::pp_long_bg()) & 1) ? "on" : "off",
+                 "request(s); HRW (+ 131072, tp8 loop P107c) %s: %lld plans re-walked the running prompts the running walk did not reach, "
+                 "planning %lld chunk(s) (%lld rows)", fn4::pp_long_bg(), (fn4::long_bg_hrb(fn4::pp_long_bg()) & 1) ? "on" : "off",
                  (fn4::long_bg_hrb(fn4::pp_long_bg()) & 2) ? "on" : "off", (long long)c.hrb_plans,
                  (long long)(c.hrb_rows_held + c.hrb_rows_lent), (long long)c.hrb_rows_held, (long long)c.hrb_rows_lent,
-                 (long long)c.hrb_adm_plans, (long long)c.hrb_adm);
+                 (long long)c.hrb_adm_plans, (long long)c.hrb_adm, fn4::long_bg_hrw(fn4::pp_long_bg()) ? "on" : "off",
+                 (long long)c.hrw_plans, (long long)c.hrw_chunks, (long long)c.hrw_rows);
     if (fn4::pp_snap_head() > 0 || snap_head_saves_ > 0)   /* tp8 loop P70 */
         RAD_INFO("two-node pipeline: lever SNH (fn4 pp_snap_head %d now, tp8 loop P70): %lld follow-up turns' snapshots saved by node "
                  "part -- head-layer rows [0, %d) behind the head, the rest behind the tail -- so the chunk after each was lent before the "

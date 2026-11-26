@@ -398,7 +398,12 @@ public:
     /* tp8 loop P86 (lever LBA, fn4 pp_long_bg + 128 x k): plans whose LBG walk ran before the admission walk and took rows out of the
      * plan (chunks lent / held, their rows); the asks past a head refused for budget, the requests they admitted (their rows) and the
      * refusals (not a whole rest of <= 256 x k rows: never asked again; no room or the pool / card now); true the first admission */
-    void note_lba_early_locked(int64_t lent, int64_t held, int64_t rows) { ++lba_plans_; lba_lent_ += lent; lba_held_ += held; lba_rows_ += rows; }
+    void note_lba_early_locked(int64_t lent, int64_t held, int64_t rows, bool plan = true) {
+        if (plan) ++lba_plans_;   /* tp8 loop P107c: HRW's second walk of a plan is not another plan */
+        lba_lent_ += lent;
+        lba_held_ += held;
+        lba_rows_ += rows;
+    }
     bool note_lba_ask_locked(int rc, bool no, int64_t rows) {
         ++lba_asked_;
         if (rc == 0) { lba_rows_adm_ += rows; return lba_adm_++ == 0; }
@@ -443,8 +448,15 @@ public:
     /* tp8 loop P107b (lever HRB, fn4 pp_long_bg + 32768 / + 65536): a plan whose early LBA walk gave held / lent chunks' rows back to the
      * step's budget (the rows of each kind), and the requests such a plan's admission walk then admitted (0 counted: a plan that admitted
      * none) */
-    void note_hrb_back_locked(int64_t held_rows, int64_t lent_rows) { ++hrb_plans_; hrb_rows_held_ += held_rows; hrb_rows_lent_ += lent_rows; }
+    void note_hrb_back_locked(int64_t held_rows, int64_t lent_rows, bool plan = true) {
+        if (plan) ++hrb_plans_;
+        hrb_rows_held_ += held_rows;
+        hrb_rows_lent_ += lent_rows;
+    }
     void note_hrb_adm_locked(int64_t n) { if (n > 0) { ++hrb_adm_plans_; hrb_adm_ += n; } }
+    /* tp8 loop P107c (lever HRW, + 131072): a plan's re-walk of the running prompts the running walk did not reach -- the plans that ran it,
+     * the chunks it planned and their rows */
+    void note_hrw_locked(int64_t n, int64_t rows) { ++hrw_plans_; hrw_chunks_ += n; hrw_rows_ += rows; }
     /* tp8 loop P59b (RADIANCE_PP_LONG_BG_HOLD_MS=H, 0 .. 60000, default 5000): with no idle BG lane and nothing of the prompt in flight,
      * its chunk is held too -- out of the home's step, planned again at the next -- for up to H ms from its first such hold, so a second
      * long prompt on the lane (or BG lanes busy with newcomers for a moment) does not fall back to a MIXED chunk that arms the
@@ -509,6 +521,7 @@ public:
         /* tp8 loop P107b (lever HRB): plans that gave rows back, the held / lent rows given back, plans of them that admitted >= 1, the
          * requests they admitted */
         int64_t hrb_plans = 0, hrb_rows_held = 0, hrb_rows_lent = 0, hrb_adm_plans = 0, hrb_adm = 0;
+        int64_t hrw_plans = 0, hrw_chunks = 0, hrw_rows = 0;   /* tp8 loop P107c (lever HRW) */
     };
     Counts counts() const {
         std::lock_guard<std::mutex> lk(*mu_);
@@ -592,6 +605,9 @@ public:
         c.hrb_rows_lent = hrb_rows_lent_;
         c.hrb_adm_plans = hrb_adm_plans_;
         c.hrb_adm = hrb_adm_;
+        c.hrw_plans = hrw_plans_;
+        c.hrw_chunks = hrw_chunks_;
+        c.hrw_rows = hrw_rows_;
         return c;
     }
     void note_lent_locked(int64_t rows, bool tok) { rows_ += rows; if (tok) ++tok_; }
@@ -631,6 +647,7 @@ private:
             hxp_stood_ = 0;   /* tp8 loop P107 */
     int64_t hold_ep_unw_[3] = {}, hold_ep_past_unw_[3] = {}, hold_ep_past_gap_us_ = 0;   /* tp8 loop P107 (round 105 reading aid) */
     int64_t hrb_plans_ = 0, hrb_rows_held_ = 0, hrb_rows_lent_ = 0, hrb_adm_plans_ = 0, hrb_adm_ = 0;   /* tp8 loop P107b (lever HRB) */
+    int64_t hrw_plans_ = 0, hrw_chunks_ = 0, hrw_rows_ = 0;   /* tp8 loop P107c (lever HRW) */
     int64_t long_hold_ms_ = 5000;           /* RADIANCE_PP_LONG_BG_HOLD_MS (long_hold_ms, tp8 loop P59b) */
     bool    span_on_ = true;                /* RADIANCE_PP_SPAN (span_on) */
     int64_t span_tail_ = 0;                 /* RADIANCE_PP_SPAN_TAIL (span_tail) */

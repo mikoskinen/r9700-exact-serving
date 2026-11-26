@@ -13637,7 +13637,8 @@ TEST(p107_hxp_rbh_and_lbg_holds_under_lba_serve_one_process_tokens) {
 /* tp8 loop P107b (lever HRB, fn4 pp_long_bg + 32768 held / + 65536 lent; PREFILL round 105): P107's bed (the H1 llama with window state at
  * a cut, six clients x three follow-up turns, then the short-tail probes with every probability; --max-num-seqs 6; LBA + RBH + a 1-ms hold
  * bound) with the held / lent chunks' rows given back to the step's budget before the admission walk. Arms: 4 lanes BG 2 W(2,4) at 5122
- * (the AgentX arms' 1026 + HXP: today's budget), 37890 (+ 32768), 103426 (+ 32768 + 65536), W(1,3) at 37890. Every turn + probe (tokens
+ * (the AgentX arms' 1026 + HXP: today's budget), 37890 (+ 32768), 103426 (+ 32768 + 65536), W(1,3) at 37890, W(2,4) at 168962 (37890 +
+ * 131072: tp8 loop P107c, HRW's re-walk of the running prompts the running walk did not reach). Every turn + probe (tokens
  * + every probability) = one process's, the follower mirrors restores (> 0), KV copies byte-equal, no E line; the run-end P107b line names
  * the value with HRB held / lent on / off (absent at 5122: HRB off and never acted). How often a plan gives rows back here depends on the
  * host's timing (a request must wait while a chunk is held / lent): printed; the admission itself is the in-process case's (sched_test
@@ -13699,7 +13700,7 @@ TEST(p107b_hrb_held_rows_back_to_the_budget_serve_one_process_tokens) {
     }
     struct Arm { const char* cut; int lbg; };
     long long plans_all = 0, adm_all = 0;
-    for (const Arm arm : { Arm{ "2,4", 5122 }, Arm{ "2,4", 37890 }, Arm{ "2,4", 103426 }, Arm{ "1,3", 37890 } }) {
+    for (const Arm arm : { Arm{ "2,4", 5122 }, Arm{ "2,4", 37890 }, Arm{ "2,4", 103426 }, Arm{ "1,3", 37890 }, Arm{ "2,4", 168962 } }) {
         std::vector<std::string> env = cat(swa, { "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
                                                   "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_BG_LANE=2",
                                                   "RADIANCE_PP_BG_RESTORE=2", "RADIANCE_PP_LONG_BG_HOLD_MS=1",
@@ -13740,6 +13741,14 @@ TEST(p107b_hrb_held_rows_back_to_the_budget_serve_one_process_tokens) {
             (void)std::sscanf(llog.c_str() + q, "two-node pipeline: lever LBA (fn4 pp_long_bg %d now = rests of <= %d rows, tp8 loop P86): %lld "
                                                 "plans ran LBG's walk before the admission walk and took %lld rows out", &vv, &nn, &lba_plans, &lba_rows);
         }
+        /* tp8 loop P107c (lever HRW, + 131072): the same line's HRW part */
+        char hrw[8] = {};
+        long long hrw_plans = -1, hrw_chunks = -1, hrw_rows = -1;
+        if (at != std::string::npos)
+            if (const size_t q = llog.find("; HRW (+ 131072, tp8 loop P107c) ", at); q != std::string::npos)
+                (void)std::sscanf(llog.c_str() + q, "; HRW (+ 131072, tp8 loop P107c) %3[a-z]: %lld plans re-walked the running prompts the running "
+                                                    "walk did not reach, planning %lld chunk(s) (%lld rows)", hrw, &hrw_plans, &hrw_chunks, &hrw_rows);
+        fprintf(stderr, "    P107c: HRW %s, %lld plans re-walked, %lld chunks (%lld rows)\n", hrw, hrw_plans, hrw_chunks, hrw_rows);
         fprintf(stderr, "    P107b: 4 lanes W(%s) BG 2, pp_long_bg %d, RBH, bound 1 ms: %d of %zu turns + probes differ; KV copy %s; the "
                         "follower mirrored %lld restore(s); LBA %lld plans took %lld rows out; P107b line: %s (held %s / lent %s), %lld plans "
                         "gave %lld rows back (%lld held / %lld lent), %lld of them admitted %lld; %zu E lines\n", arm.cut, arm.lbg, differ,
@@ -13761,6 +13770,7 @@ TEST(p107b_hrb_held_rows_back_to_the_budget_serve_one_process_tokens) {
             CHECK_EQ(rows, rh + rl);
             if (!(hrb & 2)) CHECK_EQ(rl, 0LL);
             CHECK(llog.find("(tp8 loop P107b, HRB) -- the rows of the chunks LBA's early walk") != std::string::npos);   /* the start line */
+            CHECK(std::string(hrw) == ((arm.lbg & 131072) ? "on" : "off"));   /* tp8 loop P107c */
             plans_all += plans > 0 ? plans : 0;
             adm_all += adm > 0 ? adm : 0;
         }

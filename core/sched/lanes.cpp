@@ -976,14 +976,19 @@ void Scheduler::lane_lbt_plan(bool hold_prefill) {
  * RBH restore re-planned) now comes after them, not in plan order: which BG lane runs what may differ, the pieces and their rows are
  * lane_long_bg's either way (rule A). A chunk lent or held leaves the plan here, and its rows are the room LBA's asks may take. The lock
  * is held. */
-int64_t Scheduler::lane_lba_early(bool hold_prefill, int32_t* capped_at) {
-    lba_rows_ = 0;
-    lba_kept_ = lba_back_ = 0;
-    lba_out_ = false;
-    if (hold_prefill || waiting_.empty() || !lanes_ || n_lanes_ <= 1 || !lanes_->split_on() || lanes_->planners_locked().empty()) return 0;
+int64_t Scheduler::lane_lba_early(bool hold_prefill, int32_t* capped_at, const std::vector<int32_t>* only) {
+    if (!only) {
+        lba_rows_ = 0;
+        lba_kept_ = lba_back_ = 0;
+        lba_out_ = false;
+    }
+    if (hold_prefill || !lanes_ || n_lanes_ <= 1 || !lanes_->split_on() || lanes_->planners_locked().empty()) return 0;
     if (lanes_->bg_lane() < 0 || lanes_->is_bg(lane_) || lanes_->relay_bg(lane_)) return 0;
     const int v = fn4::pp_long_bg();
     if (fn4::long_bg_lba_rows(v) <= 0) return 0;
+    /* tp8 loop P107c (lever HRW, + 131072): with nothing waiting the walk runs too when a running prompt's chunk is not in the plan (the
+     * running walk stopped before it), so HRW can give it the rows a held chunk ahead of it leaves (only: HRW's own walk, always) */
+    if (waiting_.empty() && !only && !(fn4::long_bg_hrw(v) && hrw_starved())) return 0;
     const int long_bg = fn4::long_bg_lanes(v);
     const bool lbn = fn4::long_bg_lbn(v);
     const bool rbg = fn4::pp_bg_restore() > 0;
@@ -999,6 +1004,7 @@ int64_t Scheduler::lane_lba_early(bool hold_prefill, int32_t* capped_at) {
     int64_t rows = 0, lent = 0, held = 0, rows_held = 0;
     for (size_t ei = 0; ei < plan_.e.size(); ++ei) {
         StepEntry& e = plan_.e[ei];
+        if (only && std::find(only->begin(), only->end(), e.slot) == only->end()) continue;   /* tp8 loop P107c: HRW's chunks alone */
         const bool base = e.home < 0 && e.is_prefill && e.slot >= 0 && (size_t)e.slot < reqs_.size() && reqs_[(size_t)e.slot] &&
                           reqs_[(size_t)e.slot]->req && (!e.cr_replay || (crl && !e.produces_token)) && e.n_spec == 0;
         const bool lbl_e = lbl && base && !e.cr_replay && e.produces_token && e.ckpt_restore < 0 && reqs_[(size_t)e.slot]->lst.long_bg > 0 &&
@@ -1036,15 +1042,17 @@ int64_t Scheduler::lane_lba_early(bool hold_prefill, int32_t* capped_at) {
     }
     lane_bg_drop(out);   /* plan_.phase is still reset()'s DECODE here: no step counter moves */
     lba_out_ = true;
-    lba_rows_ = rows;
     /* tp8 loop P107b (lever HRB, fn4 pp_long_bg + 32768 / + 65536): the held / lent chunks' rows given back to the step's budget (the
      * caller adds lba_back_ to it before the admission walk); the rest still counts as planned (lba_kept_). None of them runs in this
-     * step: a held chunk is planned again at the next (the same rows, rule A), a lent one runs as BG pieces. */
+     * step: a held chunk is planned again at the next (the same rows, rule A), a lent one runs as BG pieces. tp8 loop P107c: HRW's walk
+     * (only) adds to the plan's first walk */
     const int hrb = fn4::long_bg_hrb(v);
-    lba_back_ = ((hrb & 1) ? rows_held : 0) + ((hrb & 2) ? rows - rows_held : 0);
-    lba_kept_ = rows - lba_back_;
-    lanes_->note_lba_early_locked(lent, held, rows);
-    if (lba_back_ > 0) lanes_->note_hrb_back_locked((hrb & 1) ? rows_held : 0, (hrb & 2) ? rows - rows_held : 0);
+    const int64_t back = ((hrb & 1) ? rows_held : 0) + ((hrb & 2) ? rows - rows_held : 0);
+    lba_rows_ = (only ? lba_rows_ : 0) + rows;
+    lba_back_ = (only ? lba_back_ : 0) + back;
+    lba_kept_ = lba_rows_ - lba_back_;
+    lanes_->note_lba_early_locked(lent, held, rows, !only);
+    if (back > 0) lanes_->note_hrb_back_locked((hrb & 1) ? rows_held : 0, (hrb & 2) ? rows - rows_held : 0, !only);
     return rows;
 }
 

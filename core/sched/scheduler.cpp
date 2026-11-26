@@ -2085,6 +2085,26 @@ int64_t Scheduler::bi_chunk_plan(SchedReq& s, const Request& r, int64_t target, 
 
 int64_t Scheduler::lane_decode_room() const { return kDstDecodeRoom; }
 
+/* tp8 loop P107c (lever HRW; scheduler.h) */
+bool Scheduler::hrw_candidate(int32_t slot) const {
+    if (slot < 0 || (size_t)slot >= reqs_.size() || !reqs_[(size_t)slot]) return false;
+    const SchedReq& s = *reqs_[(size_t)slot];
+    if (!s.req || !s.running) return false;
+    const Request& r = *s.req;
+    if (!(r.n_computed < (int64_t)r.prompt.size() || r.n_computed + 1 < s.seq_len())) return false;
+    if (s.lent_hold || s.lent_pending > 0 || s.lent_tok || s.bypass_run) return false;   /* its lent pieces / the bypass own its rows */
+    if (srf_sits_out(slot) || srb_sits_out(slot) || (noa_disp_ && !s.noa_starved)) return false;
+    for (const StepEntry& pe : plan_.e)
+        if (pe.slot == slot) return false;
+    return true;
+}
+
+bool Scheduler::hrw_starved() const {
+    for (int32_t slot : running_)
+        if (hrw_candidate(slot)) return true;
+    return false;
+}
+
 int64_t Scheduler::lane_d_piece(const SchedReq& s, int64_t p, int64_t* ckpt) const {
     if (ckpt) *ckpt = -1;
     const int64_t pe = s.bi_end;
@@ -5127,6 +5147,79 @@ const RadBatch* Scheduler::step() {
     /* tp8 loop P107b (lever HRB, fn4 pp_long_bg + 32768 / + 65536): the held / lent chunks' rows the early walk gave back are this step's
      * budget again (none of them runs in it); 0 without the bits */
     budget += lba_back_;
+    /* tp8 loop P107c (lever HRW, fn4 pp_long_bg + 131072 with HRB): the running prompts the running walk did not reach (it stops at the first
+     * chunk the budget cannot hold) take their option D chunk from those rows first, in running order, before any newcomer -- NOA's second
+     * pass form (bi_chunk_plan at the budget, KV without preemption); a chunk the early walk took out this plan never comes back (its walk
+     * tag). Off: nothing. */
+    if (lba_back_ > 0 && bi_chunk_ >= 3 && !preempted_here && fn4::long_bg_hrw(fn4::pp_long_bg())) {
+        int64_t n = 0, rows = 0;
+        /* rounds: the chunks a round plans go through LBA's early walk at once (held / lent ones leave again, HRB's rows back), so a
+         * later round may reach the prompt behind them; each slot is walked once a plan (its walk tag), so this ends */
+        for (int round = 0; round < 8; ++round) {
+        std::vector<int32_t> took;
+        for (size_t k = 0; k < running_.size() && (int64_t)plan_.e.size() < cfg_.max_seqs && budget > 0; ++k) {
+            const int32_t slot = running_[k];
+            if (!hrw_candidate(slot)) continue;
+            SchedReq& s = *reqs_[(size_t)slot];
+            Request& r = *s.req;
+            const int64_t target = s.seq_len();
+            if (s.long_walk_tag == plan_tag_) continue;                               /* the early walk took its chunk out: it stays out */
+            int64_t ckpt = -1;
+            int64_t want = bi_chunk_plan(s, r, target, budget, &ckpt, false);
+            if (r.cr_end > r.n_computed && r.n_computed + want > r.cr_end) want = r.cr_end - r.n_computed;   /* lever PSK-CR's guard */
+            if (want <= 0 || want > budget) continue;
+            int rounds = 0;
+            bool got = true;
+            while (kv_->ensure_from(r.id, r.n_computed + want, r.n_computed) < 0) {
+                if (++rounds > kEvictRounds || !cfg_.prefix_cache || !pc_ || pc_evict(kEvNoa, kEvictBlocks) <= 0) {
+                    got = false;
+                    break;
+                }
+            }
+            if (!got) continue;
+            psk_ckpt(s, target, &ckpt);
+            StepEntry e;
+            e.req = &r;
+            e.seq = r.id;
+            e.slot = slot;
+            e.card = s.card;
+            e.n_tokens = (int32_t)want;
+            e.ctx_len = (int32_t)r.n_computed;
+            e.n_spec = 0;
+            r.n_draft = 0;
+            r.draft = nullptr;
+            e.n_accepted = 1;
+            e.conv_cursor = s.conv_cursor;
+            e.draft = s.draft;
+            e.n_draft = s.n_draft;
+            e.is_prefill = true;
+            e.cr_replay = r.cr_end > r.n_computed;
+            e.ngram = false;
+            e.draft_parent = nullptr;
+            r.draft_parent = nullptr;
+            e.produces_token = (r.n_computed + want >= target);
+            e.ckpt_restore = s.ckpt_src;
+            s.ckpt_src = -1;
+            if (ckpt > 0) reserve_ckpt(e, r, ckpt, (int32_t)(ckpt - r.n_computed - 1));
+            s.entry = (int32_t)plan_.e.size();
+            s.sched_tokens = (int32_t)want;
+            plan_.e.push_back(e);
+            plan_.n_tok += want;
+            budget -= want;
+            ++n;
+            rows += want;
+            took.push_back(slot);
+        }
+        if (took.empty()) break;
+        const int64_t back0 = lba_back_;
+        lane_lba_early(hold_prefill, &capped_at, &took);
+        for (int32_t t : took)   /* a chunk its walk kept: walked this plan all the same (no later round plans it again) */
+            if ((size_t)t < reqs_.size() && reqs_[(size_t)t]) reqs_[(size_t)t]->long_walk_tag = plan_tag_;
+        budget += lba_back_ - back0;
+        if (lba_back_ == back0) break;   /* nothing given back: no more room for a later round */
+        }
+        if (lanes_) lanes_->note_hrw_locked(n, rows);
+    }
     if (!preempted_here && !cb_held && (!hold_prefill || bypass)) {
         /* `at` walks the queue and `took_` is what it admitted: a request whose media is not
          * encoded yet stays where it is and the one behind it is asked, so the queue is compacted
