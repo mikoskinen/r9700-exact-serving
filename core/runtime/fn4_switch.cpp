@@ -1648,9 +1648,12 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         }
         return true;
     }
-    if (i == kPpBgRoom) {   /* tp8 loop P23s */
-        if (v != 0 && (v < 256 || v > 65536)) {
-            if (err) *err = "pp_bg_room takes 0 (the shared budget) or 256 .. 65536 (rows of lent newcomers a BG lane's inbox holds)";
+    if (i == kPpBgRoom) {   /* tp8 loop P23s; D146 (lever BGC): + 1048576 x K; D146b (lever BGH): + 16777216 x H */
+        const int rows = v > 0 ? v % 1048576 : v, k = v > 0 ? (v % 16777216) / 1048576 : 0, h = v > 0 ? v / 16777216 : 0;
+        if (v < 0 || (rows != 0 && (rows < 256 || rows > 65536)) || k > 8 || h > 20 || (h > 0 && k == 0)) {
+            if (err) *err = "pp_bg_room takes 0 (the shared budget) or 256 .. 65536 (rows of lent newcomers a BG lane's inbox holds), "
+                            "+ 1048576 x K (K 1 .. 8, lever BGC: newcomers join a busy BG lane first while K BG lanes are busy), "
+                            "+ 16777216 x H (H 1 .. 20 with K >= 1, lever BGH: a lone whole newcomer waits up to H x 100 ms for company)";
             return false;
         }
         return true;
