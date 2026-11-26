@@ -8490,6 +8490,59 @@ static int lr_read(Model& m, const RadBuildCtx* ctx) {
     return RAD_OK;
 }
 
+/* tp8 loop D152 (DECODE round 123): a BAND layer's twins. A node that declares a layer it does not own for a band (P28's head
+ * band and D39's tail band on the leader, P41's reverse band on the follower) reads that layer's '<name>#pf' twins from ITS
+ * weight sidecar -- and a sidecar built for this node's own cut (kit/mk-p108-sidecar-mx4.sh CUT=h,t) holds none for it. twin_decl()
+ * then serves the GGUF weight alone, so a band pass's prompt rows (> the twin's 64-row band) run other bytes at that layer than
+ * the home node's twinned layer, in the steps the switch happens to band: the text depends on timing (rules A and B broken, with
+ * no line saying so). Found reading a host declare (10,32 with RADIANCE_DS41_PP_TBAND=1 on the leader's 10,32 sidecar: layer
+ * 31's six attention twins absent, layer 32's present). The probe: every twinnable per-layer weight whose class the env twins
+ * and whose twin some layer this node OWNS carries must have its twin at each band layer too. Empty = covered. */
+static std::string band_twin_gap(RadBuilder* b, Model& m, const std::vector<int>& band) {
+    if (!twin_env() || band.empty()) return std::string();
+    static const char* const probe[] = { "attn_q_a.weight", "attn_kv.weight", "attn_q_b.weight", "attn_output_a.g0.weight",
+                                         "attn_output_a.g1.weight", "attn_output_a.weight", "attn_output_b.weight",
+                                         "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight" };
+    RadEncoding e{};
+    auto has_twin = [&](int l, const char* s) {
+        const std::string tn = std::string(m.nm.f("blk.%d.%s", l, s)) + kTwinSfx;
+        return weight_enc(b, tn.c_str(), &e);
+    };
+    for (const char* s : probe) {
+        const std::string full = std::string("blk.0.") + s;
+        if (!(twin_env() & twin_class(full.c_str()))) continue;
+        int own = -1;
+        for (int l = 0; l < (int)m.c.n_layer && own < 0; ++l)
+            if (m.lr.held(l) && std::find(band.begin(), band.end(), l) == band.end() && has_twin(l, s)) own = l;
+        if (own < 0) continue;
+        for (int l : band)
+            if (!has_twin(l, s)) {
+                char buf[320];
+                std::snprintf(buf, sizeof buf, "band layer %d's twin blk.%d.%s%s is not in this node's weight sidecar, while its own "
+                                               "layer %d's is", l, l, s, kTwinSfx, own);
+                return std::string(buf);
+            }
+    }
+    return std::string();
+}
+/* D152: what a band whose layers miss their twins does -- stop by name, or (RADIANCE_DS41_BAND_TWIN_GAP_OK=1: a deliberate
+ * reference of its own, rule B) run with the GGUF weights there and say so. 0 = go on; < 0 = stop. */
+static int band_twin_check(RadBuilder* b, Model& m, const char* what, const std::vector<int>& band) {
+    const std::string gap = band_twin_gap(b, m, band);
+    if (gap.empty()) return RAD_OK;
+    const char* ok = std::getenv("RADIANCE_DS41_BAND_TWIN_GAP_OK");
+    if (ok && !std::strcmp(ok, "1")) {
+        fprintf(stderr, "radiance: deepseek41: %s: %s -- RADIANCE_DS41_BAND_TWIN_GAP_OK=1: the band layer runs its GGUF weights in "
+                        "band passes (not the home node's bytes: its own reference; tp8 loop D152)\n", what, gap.c_str());
+        return RAD_OK;
+    }
+    fprintf(stderr, "radiance: deepseek41: %s: %s -- a band pass would serve the GGUF weight alone there, other bytes than the "
+                    "home node's twinned layer at prompt rows, in whichever steps band (text by timing); startup stops (tp8 loop "
+                    "D152): give this node a sidecar built for a cut that holds the band layer (kit/mk-p108-sidecar-mx4.sh CUT=...), "
+                    "or RADIANCE_DS41_BAND_TWIN_GAP_OK=1 for a reference of its own\n", what, gap.c_str());
+    return RAD_E_UNSUPPORTED;
+}
+
 /* After dsp_config: the drafter only where its taps are held (and, strict, on the leader), then what the node's layers
  * read from another node. A proxy runs alone, so it is refused when that is anything (S6 builds the copies). */
 static int lr_settle(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
@@ -8572,6 +8625,7 @@ static int lr_settle(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                 fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_PP_BAND=%d is not taken: %s (tp8 loop P28)\n", k, e2.c_str());
                 m.band = ds41layers::Band{};
             } else {
+                if (m.pp_rank == 0) DS_TRY(band_twin_check(b, m, "RADIANCE_DS41_PP_BAND", m.band.window));   /* D152 */
                 m.band_k = k;
                 m.band_decl.assign((size_t)m.c.n_layer, 0);
                 if (m.pp_rank == 0)
@@ -8591,6 +8645,7 @@ static int lr_settle(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                 fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_PP_TBAND=%d is not taken: %s (tp8 loop D39)\n", j, e3.c_str());
                 m.tband = ds41layers::TailBand{};
             } else {
+                if (m.pp_rank == 0) DS_TRY(band_twin_check(b, m, "RADIANCE_DS41_PP_TBAND", m.tband.window));   /* D152 */
                 m.tband_j = j;
                 m.tband_decl.assign((size_t)m.c.n_layer, 0);
                 if (m.pp_rank == 0)
@@ -8614,6 +8669,7 @@ static int lr_settle(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                 fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_PP_RBAND=1 is not taken: %s (tp8 loop P41)\n", e4.c_str());
                 m.rb = ds41layers::RBand{};
             } else {
+                if (m.pp_rank == 1) DS_TRY(band_twin_check(b, m, "RADIANCE_DS41_PP_RBAND", std::vector<int>{ m.rb.l }));   /* D152 */
                 m.rband = true;
                 m.rband_decl.assign((size_t)m.c.n_layer, 0);
                 if (m.pp_rank == 1) m.rband_decl[(size_t)m.rb.l] = 1;
