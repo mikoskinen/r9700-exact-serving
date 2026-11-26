@@ -3023,8 +3023,8 @@ TEST(r109_fol_arena_switch_is_named_and_serves_one_process_tokens) {
  * arena has one level and lends nothing: arena_tick returns before the floor rule), so the claims here are the wiring and the
  * answers -- the switch is the leader's (POST taken, GET reports it, the follower's peer switches never carry it, a value past
  * 60000 refused by name), and at W(1,3) 1 / 2 / 3 lanes and W(2,4) 2 lanes the lane set beside the switch, POSTed before the
- * first request, is one process's tokens; the KL recordings at 2 and 3 lanes with RADIANCE_ARENA_ALH_MS=1 on the leader (the
- * switch's start value) are one process's. The floor rule itself is pp_switch_test's (fn4::alh_hold_ns); the loan line and the
+ * first request, is one process's tokens; the KL recordings at 2 and 3 lanes with RADIANCE_ARENA_ALH_MS=1 (the switch's start
+ * value; on both nodes: the rendezvous compares the nodes' env and start switches, the follower keeps today's hold) are one process's. The floor rule itself is pp_switch_test's (fn4::alh_hold_ns); the loan line and the
  * regrows run only on a tiered MoE node (cards: 'activation arena loan (lever ALH' on the leader, the live lines' experts vram). */
 TEST(d151_arena_hold_is_the_leaders_switch_and_serves_one_process_tokens) {
     REQUIRE(world().ok);
@@ -3078,12 +3078,15 @@ TEST(d151_arena_hold_is_the_leaders_switch_and_serves_one_process_tokens) {
     for (const int lanes : { 2, 3 }) {
         const std::string out = d / ("pp-" + std::to_string(lanes));
         const std::vector<std::string> lenv = cat(kSplitEnv, { "RADIANCE_ARENA_ALH_MS=1" });
-        const PipeRun pr = record_pipeline(out, "1,3", kSplitEnv, lane_shape(lanes), lane_shape(lanes), lenv);
+        const PipeRun pr = record_pipeline(out, "1,3", lenv, lane_shape(lanes), lane_shape(lanes), lenv);
+        if (pr.leader != 0 || pr.follower != 0)
+            fprintf(stderr, "    %d lanes: leader %d, follower %d\n    leader:\n%s\n    follower:\n%s\n", lanes, pr.leader,
+                    pr.follower, tail(pr.llog, 400).c_str(), tail(pr.flog, 400).c_str());
         CHECK_EQ(pr.leader, 0);
         CHECK_EQ(pr.follower, 0);
         std::string why;
         const bool same = pr.leader == 0 && same_recording(rec, out, &why);
-        fprintf(stderr, "    D151 W(1,3) %d lanes, leader RADIANCE_ARENA_ALH_MS=1: recording %s\n", lanes, same ? "identical" : why.c_str());
+        fprintf(stderr, "    D151 W(1,3) %d lanes, RADIANCE_ARENA_ALH_MS=1 on both nodes: recording %s\n", lanes, same ? "identical" : why.c_str());
         CHECK(same);
     }
 }
