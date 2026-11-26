@@ -343,6 +343,40 @@ __global__ __launch_bounds__(64) void r4d_qk_rope_table_kernel(
   }
 }
 
+// VRAM audit track R (26.11.2026): rope_table_at_row -- r4d_qk_rope_table_kernel's angles written at each STEP
+// ROW m instead of the position's own row, so the plane is [rows a step names, rot] and not [max_ctx, rot] (at a
+// 1,048,576-token context the two f32 planes a DeepSeek-V4.1 card held were 512 MiB). A position is the row's
+// when 0 <= pos[m] < limit (`limit` = the height the position-indexed plane had: the same test rope_table's
+// `pp < rows` made); RIX[m] (optional) = m for such a row, -1 otherwise, so a reader handed RIX in place of the
+// positions rotates exactly the rows it rotated before (a reader skips p < 0 and p >= its plane's rows alike)
+// and reads the same angles. The loop body below is r4d_qk_rope_table_kernel's, line for line: the same
+// expressions on the same inputs (this file's flags: no contraction), so the same f32 bits a row.
+__global__ __launch_bounds__(64) void r4d_qk_rope_table_at_row_kernel(
+    const void* __restrict__ POS, void* __restrict__ CS, int* __restrict__ RIX, long limit, int rot, int den,
+    float theta, float rscale, int cs_f32, int pos_i64, RadYarn yarn) { R4D_IKA_ENTRY();
+  const int m = blockIdx.x;
+  const long pp = pos_i64 ? ((const long*)POS)[m] : (long)((const int*)POS)[m];
+  const bool in = pp >= 0 && pp < limit;
+  if (RIX && threadIdx.x == 0) RIX[m] = in ? m : -1;
+  if (!in) return;
+  const int half = rot >> 1;
+  const float p = (float)pp / (rscale != 0.0f ? rscale : 1.0f);
+  const size_t o = (size_t)m * rot;
+  for (int i = threadIdx.x; i < half; i += (int)blockDim.x) {
+    const float inv = yarn.frequency(1.0f / powf(theta, (float)(2 * i) / (float)den), i);
+    float c, s;
+    sincosf(p * inv, &s, &c);
+    if (yarn.factor != 0.0f) { c *= yarn.magnitude; s *= yarn.magnitude; }
+    if (cs_f32) {
+      ((float*)CS)[o + i] = c;
+      ((float*)CS)[o + half + i] = s;
+    } else {
+      ((__hip_bfloat16*)CS)[o + i] = __float2bfloat16(c);
+      ((__hip_bfloat16*)CS)[o + half + i] = __float2bfloat16(s);
+    }
+  }
+}
+
 // The two launches, as the plugin ABI's RadLaunchFn. See the note at the head of
 // r4d_quant_act_i8.hip on the argument list and status return.
 enum { QK_QGATE = 0, QK_K, QK_COSSIN, QK_POS, QK_WQ, QK_WK, QK_QOUT, QK_KOUT, QK_GOUT,
@@ -626,4 +660,47 @@ extern "C" int r4d_rad_rope_table(const RadArgs* args, RadStream stream) {
   return R4D_EMIT(stream, r4d_qk_rope_table_kernel, dim3((int)M), dim3(64), 0,
                   r4d_p(po), r4d_wp(cs), (long)(r4d_numel(cs) / rot), (int)rot, (int)den, theta,
                   rscale, cs->dtype == RAD_F32 ? 1 : 0, po->dtype == RAD_I64 ? 1 : 0, yarn);
+}
+
+// VRAM audit track R (26.11.2026): rope_table_at_row -- rope_table's parameters and arithmetic, the angles of
+// positions[m] at ROW m of a plane of at least M rows (r4d_qk_rope_table_at_row_kernel), plus `limit` (the
+// position-indexed plane's height: a position at or past it, or negative, is no row's) and the optional i32
+// `rows` output (m, or -1 for such a row): the row operand a rope reader takes in place of the positions.
+extern "C" int r4d_rad_rope_table_at_row(const RadArgs* args, RadStream stream) {
+  const RadTensor* po = r4d_opt(args, 0);
+  const RadTensor* cs = r4d_opt(args, 1);
+  const RadTensor* rx = r4d_opt(args, 2);
+  if (!po || !cs) return R4D_NO(RAD_E_INVAL);
+  if (!r4d_contig(po) || !r4d_contig(cs) || (rx && !r4d_contig(rx))) return R4D_NO(RAD_E_STRIDE);
+  if (cs->dtype != RAD_F32 && cs->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+  if (po->dtype != RAD_I32 && po->dtype != RAD_I64) return R4D_NO(RAD_E_DTYPE);
+  if (rx && rx->dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
+
+  const long long M     = r4d_numel(po);
+  const long long rot   = r4d_geti_or(args, "rot", 0);
+  const long long limit = r4d_geti_or(args, "limit", 0);
+  if (M < 1 || M > 0x7fffffffLL || rot < 2 || (rot & 1) || limit < 1) return R4D_NO(RAD_E_SHAPE);
+  if (r4d_numel(cs) % rot || r4d_numel(cs) / rot < M) return R4D_NO(RAD_E_SHAPE);   /* a row for every row named */
+  if (rx && r4d_numel(rx) < M) return R4D_NO(RAD_E_SHAPE);
+
+  /* rope_table's: the ladder, theta, scale, YaRN */
+  const long long head_dim = r4d_geti_or(args, "head_dim", 0);
+  const char* lad = r4d_gets(args, "ladder");
+  long long den = rot;
+  if (lad) {
+      if (!std::strcmp(lad, "head")) {
+          if (head_dim <= 0) return R4D_NO(RAD_E_SHAPE);
+          den = head_dim;
+      } else if (std::strcmp(lad, "rotary")) {
+          return R4D_NO(RAD_E_UNSUPPORTED);
+      }
+  }
+
+  const float theta  = (float)r4d_getf(args, "theta", 10000.0);
+  const float rscale = (float)r4d_getf(args, "scale", 1.0);
+  const RadYarn yarn = rad_yarn_args(args);
+  if (!rad_yarn_valid(yarn) || (yarn.factor != 0.0f && rscale != 1.0f)) return R4D_NO(RAD_E_INVAL);
+  return R4D_EMIT(stream, r4d_qk_rope_table_at_row_kernel, dim3((int)M), dim3(64), 0,
+                  r4d_p(po), r4d_wp(cs), rx ? (int*)r4d_wp(rx) : (int*)nullptr, (long)limit, (int)rot, (int)den,
+                  theta, rscale, cs->dtype == RAD_F32 ? 1 : 0, po->dtype == RAD_I64 ? 1 : 0, yarn);
 }

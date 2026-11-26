@@ -638,6 +638,7 @@ int r4d_rad_qk_norm_rope_gate_kv_store_streamed(const RadArgs*, RadStream);
 int r4d_rad_qk_norm_rope_gate_kv_store_fp8v4(const RadArgs*, RadStream);
 int r4d_rad_qk_norm_rope_gate_kv_store_k6v4(const RadArgs*, RadStream);
 int r4d_rad_rope_table            (const RadArgs*, RadStream);
+int r4d_rad_rope_table_at_row     (const RadArgs*, RadStream);   /* VRAM audit track R */
 
 /* -- block-scaled fp8, and the device sampler (r4d_gemm_fp8*.hip / r4d_fp8_layout.cpp) --
  *
@@ -1033,6 +1034,7 @@ int r4d_shape_add_rmsnorm(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_qk_norm_rope_gate_kv_store_streamed(const RadParam*, int, int operand,
                                                   RadOpdDesc*);
 int r4d_shape_rope_table        (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_rope_table_at_row (const RadParam*, int, int operand, RadOpdDesc*);   /* VRAM audit track R */
 int r4d_shape_gdn_gated_rmsnorm (const RadParam*, int, int operand, RadOpdDesc*);
 
 int r4d_shape_all_reduce           (const RadParam*, int, int operand, RadOpdDesc*);

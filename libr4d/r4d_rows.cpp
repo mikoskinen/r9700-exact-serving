@@ -356,6 +356,28 @@ static const RadOperandSpec oRopeTable[] = {
     { "positions", RAD_OPD_IN,  0 },
     { "cos_sin",   RAD_OPD_OUT, 0 },
 };
+/* VRAM audit track R (26.11.2026): rope_table's angles at each step ROW (row m = positions[m]'s), a plane of the
+ * step's rows instead of [max_ctx, rot]; `limit` is the position-indexed plane's height (a position outside
+ * [0, limit) is no row's), `rows` the row operand a rope reader takes in place of the positions (m, or -1). */
+static const RadParamSpec pRopeTableAtRow[] = {
+    { "M",     RAD_P_INT, RAD_REQUIRED },
+    { "rot",   RAD_P_INT, RAD_REQUIRED },
+    P_F64("theta"),
+    P_F64("scale"),
+    { "dtype",        RAD_P_STR, RAD_REQUIRED },
+    { "yarn_factor",  RAD_P_F64, RAD_OPTIONAL },
+    { "yarn_low",     RAD_P_F64, RAD_OPTIONAL },
+    { "yarn_high",    RAD_P_F64, RAD_OPTIONAL },
+    { "yarn_magnitude", RAD_P_F64, RAD_OPTIONAL },
+    { "head_dim",     RAD_P_INT, RAD_OPTIONAL },
+    { "ladder",       RAD_P_STR, RAD_OPTIONAL },
+    { "limit",        RAD_P_INT, RAD_REQUIRED },
+};
+static const RadOperandSpec oRopeTableAtRow[] = {
+    { "positions", RAD_OPD_IN,  0 },
+    { "cos_sin",   RAD_OPD_OUT, 0 },
+    { "rows",      RAD_OPD_OUT, 1 },
+};
 
 /* -------------------------------------------------------------------------- gated delta net */
 static const RadParamSpec pGdnConvPrep[] = {
@@ -3657,6 +3679,11 @@ static const RadOpSchema kSchemas[] = {
            "Only the rows a step names are touched, so a decode step fills kilobytes; one launch a "
            "step serves every layer. The angles are `rope`'s exactly -- the two must agree or the "
            "fusion is a different model."),
+    SCHEMA("rope_table_at_row", pRopeTableAtRow, oRopeTableAtRow,
+           "rope_table's angles (its parameters, the same f32 / bf16 values) of positions[m] at ROW m of "
+           "a plane of at least M rows, for a position in [0, limit); rows (optional, i32) = m for such a "
+           "row and -1 otherwise: the row operand a rope reader takes in place of the positions, so a "
+           "plane of the step's rows serves what a [limit, rot] plane served."),
     SCHEMA("gdn_conv_prep", pGdnConvPrep, oGdnConvPrep,
            "gdn prefill preamble: causal conv with its state cache, qkv split, qk l2 norm, "
            "gating and the per-chunk gate cumsum."),
@@ -5840,6 +5867,9 @@ static const RadConstraint cQkNormRopeGateKvBf16[] = {
 };
 static const RadConstraint cRopeTable[] = {
     C_GE("M", 1), C_GE("rot", 2), C_DIV("rot", 2), C_IN("dtype", "f32 bf16"),
+};
+static const RadConstraint cRopeTableAtRow[] = {
+    C_GE("M", 1), C_GE("rot", 2), C_DIV("rot", 2), C_IN("dtype", "f32 bf16"), C_GE("limit", 1),
 };
 static const RadConstraint cGatedHadQuantI8[] = {
     C_DIV("n", 16), C_DIV("n", 128), C_LE("group", 512), C_IN("dtype", "bf16"),
@@ -10484,6 +10514,14 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   ROW(cRopeTable), NOTUNE,
   nullptr, nullptr, r4d_rad_rope_table, nullptr, nullptr, nullptr,
   r4d_shape_rope_table },
+{ "rope_table_at_row_f32", "rope_table_at_row", "attn",
+  "rope_table's angles at each step row (VRAM audit track R): row m holds positions[m]'s, rows[m] = m or -1",
+  "rot even and >= 2; the plane holds at least M rows; a position outside [0, limit) writes no angles and rows -1",
+  "f32 or bf16 table, i32 or i64 positions, i32 rows; the angles are rope_table's exactly",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cRopeTableAtRow), NOTUNE,
+  nullptr, nullptr, r4d_rad_rope_table_at_row, nullptr, nullptr, nullptr,
+  r4d_shape_rope_table_at_row },
 
 { "gated_had_quant_i8", "gated_had_quant_i8", "quant",
   "an elementwise gated product, block Hadamard and per-row int8 quantisation in one pass; mode 0 "

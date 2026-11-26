@@ -1145,7 +1145,7 @@ extern "C" int r4d_fuse_mhc_post_collapse_rmsnorm(const RadParam* p, int n_p, ui
  * ds41_attn_dec_kernel under ORT, else attn_sparse_sink's launch then rope_rows_roundtrip's)
  *
  * Operands: [0] q  [1] window_cache  [2] window_bt  [3] window_used  [4] comp_cache?  [5] comp_bt?
- *           [6] sel?  [7] positions  [8] cu_seqlens  [9] sinks  [10] out  [11] cos_sin
+ *           [6] sel?  [7] positions  [8] cu_seqlens  [9] sinks  [10] out  [11] cos_sin  [12] rope_rows? (track R)
  *
  * attn_sparse_sink writes out; ds41_rope_rows (n_head = heads, head_dim = dim) rotates it in place at the
  * attention's positions; quant_roundtrip (n = heads * dim, scale = block_scale) rounds it in place. The
@@ -1169,7 +1169,8 @@ extern "C" int r4d_fuse_attn_sparse_sink_rope_roundtrip(const RadParam* p, int n
         s.mirror(p, n_p, "M").pint("n_head", (long long)H).pint("head_dim", (long long)Dm)
          .mirror(p, n_p, "rot").mirror(p, n_p, "off").mirror(p, n_p, "mode").mirror(p, n_p, "inverse")
          .mirror(p, n_p, "dtype");
-        return s.wire({ 10, 11, 7 });               /* x = out, cos_sin, positions */
+        /* x = out, cos_sin, positions -- rope_rows (operand 12, VRAM audit track R) in their place where given */
+        return s.wire({ 10, 11, RAD_FUSE_HAS(present, 12) ? (int16_t)12 : (int16_t)7 });
     }
     case 2: {
         Step s(out, "quant_roundtrip");

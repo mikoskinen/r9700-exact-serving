@@ -1318,6 +1318,11 @@ struct DsOrt {
     long cp, cst, tab_rows;
     int off, half, fmt, sc;
     float sign;
+    /* VRAM audit track R (26.11.2026): the cos_sin row a row's rope reads, rpos[m * rps] -- the op's optional rope_rows
+     * operand (rope_table_at_row's rows) where given, else the attention's own positions (pos / ps): the same values as
+     * before, read through these. */
+    const int* rpos;
+    long rps;
 };
 struct DsAttnArgsOrt : DsAttnArgs {
     DsOrt o;
@@ -2602,7 +2607,7 @@ __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgsT<ORT> a) {
         [[maybe_unused]] bool orot = false;
         [[maybe_unused]] float oc = 0.0f, osn = 0.0f;
         if constexpr (ORT) {   /* rope_rt_kernel's pair test and angles, for this thread's pair */
-            const long p = a.pos[m * a.ps];
+            const long p = a.o.rpos[m * a.o.rps];   /* track R: the rope's row (the positions unless rope_rows) */
             const int d0 = dcol - a.o.off;
             orot = d0 >= 0 && d0 < 2 * a.o.half && p >= 0 && p < a.o.tab_rows;
             if (orot) {
@@ -3494,7 +3499,7 @@ __global__ __launch_bounds__(256) void ds41_attn_tsk_merge_kernel(DsAttnArgsT<OR
     uint32_t w0 = ds_bf16_bits(O.x / den) | (ds_bf16_bits(O.y / den) << 16);
     uint32_t w1 = ds_bf16_bits(O.z / den) | (ds_bf16_bits(O.w / den) << 16);
     if constexpr (ORT) {   /* rope_rt_kernel's pair test and angles, for this thread's two pairs */
-        const long p = a.pos[m * a.ps];
+        const long p = a.o.rpos[m * a.o.rps];   /* track R: the rope's row (the positions unless rope_rows) */
         const bool pin = p >= 0 && p < a.o.tab_rows;
         const int d0 = (int)c - a.o.off, d1 = d0 + 2;
         const bool r0 = pin && d0 >= 0 && d0 < 2 * a.o.half, r1 = pin && d1 >= 0 && d1 < 2 * a.o.half;
@@ -5195,6 +5200,14 @@ int attn_ort_body(const RadArgs* a, RadStream stream, const RadTensor* lu = null
     namespace q = r4d_ds41q;
     if (!a || a->n_t < 12 || !a->t) return RAD_E_INVAL;
     const RadTensor &pos = a->t[7], &out = a->t[10], &cs = a->t[11];
+    /* VRAM audit track R: the optional rope_rows (operand 12; 13 after unpacked / gathered) -- the rope's cos_sin rows, one
+     * i32 a row, in place of the positions for the rope alone (a reader skips a row < 0 or >= cos_sin's rows as it skipped
+     * such a position). Absent (a null tensor): the positions, today's operands. */
+    const int rri = (lu || gth) ? 13 : 12;
+    const RadTensor* rr = a->n_t > rri && a->t[rri].data ? &a->t[rri] : nullptr;
+    long rrs = 0;
+    if (rr && (rr->dtype != RAD_I32 || r4d_numel(rr) != out.shape[0] || (rrs = lin_stride(*rr)) < 0))
+        return R4D_NO(RAD_E_SHAPE);
     const long long H = r4d_geti_or(a, "heads", 0), D = r4d_geti_or(a, "dim", 0);
     const long long rot = r4d_geti_or(a, "rot", 0), off = r4d_geti_or(a, "off", -1);
     const long long inv = r4d_geti_or(a, "inverse", -1), block = r4d_geti_or(a, "block", 0);
@@ -5235,6 +5248,8 @@ int attn_ort_body(const RadArgs* a, RadStream stream, const RadTensor* lu = null
         so.o.fmt = fmt;
         so.o.sc = sc;
         so.o.sign = inv ? -1.0f : 1.0f;
+        so.o.rpos = rr ? (const int*)rr->data : s.pos;   /* track R: absent, the attention's positions as before */
+        so.o.rps = rr ? rrs : s.ps;
         {   /* lever TSK (fn4 ds41_tsk 1): the compressing layers' decode band, the epilogue in its merge */
             const int rt = tsk_emit<true>(stream, a, so, gth, band);
             if (rt != RAD_E_UNSUPPORTED) return rt;
@@ -5265,7 +5280,7 @@ int attn_ort_body(const RadArgs* a, RadStream stream, const RadTensor* lu = null
     RadParam pp[] = { pint("M", out.shape[0]), pint("n_head", H), pint("head_dim", D), pint("rot", rot),
                       pint("off", off), pstr("mode", mode), pint("inverse", inv), pint("block", block),
                       pstr("format", fs), pstr("scale", ss), pstr("dtype", "bf16") };
-    RadTensor tt[3] = { out, cs, pos };
+    RadTensor tt[3] = { out, cs, rr ? *rr : pos };   /* track R: rope_rows where given */
     RadArgs ra = *a;
     ra.t = tt;
     ra.n_t = 3;
