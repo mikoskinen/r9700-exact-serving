@@ -647,8 +647,9 @@ int Engine::pp_serve_setup() {
     /* ---- tp8 loop P10: RADIANCE_PP_SEND_ASYNC -- one card staging buffer on the sending rank (rank 0, `sender` of the
      * plugin's stage_send), kept by the budget beside the step staging; every send ring names it. P3: the leader only on a
      * chain (a follower stage's crossings go on the pass's stream) */
-    const bool async_here = !(cfg_.pp_chain() && pp_follower());
-    if (const int64_t arows = async_here ? pp_send_async_rows() : 0; arows > 0) {
+    /* P3 round 2: a chain stage takes them too (its crossings into and out of its ranges; host-gated issue: a receive's payload has
+     * landed when its pass is issued, so the side stream never waits on a payload behind this node's own later work) */
+    if (const int64_t arows = pp_send_async_rows(); arows > 0) {
         const int64_t sb = pp_send_async_bytes();
         if (sb <= 0) {
             RAD_ERR("two-node pipeline: RADIANCE_PP_SEND_ASYNC=%lld but this node's crossing has no row bytes",
@@ -663,15 +664,8 @@ int Engine::pp_serve_setup() {
                     (long long)((sb + (1 << 20) - 1) >> 20));
             return RAD_E_NOMEM;
         }
-        int rings = 0;
-        for (int ix = 0; ix < RAD_PP_MAX_RING_IX; ++ix) {
-            RadPpRing* r = pp_send_[ix];
-            if (!r) continue;
-            r->stage_dev = (uint64_t)(uintptr_t)pp_stage_dev_;
-            r->stage_cap = (uint64_t)sb;
-            r->async_rows = (uint64_t)arows;
-            ++rings;
-        }
+        pp_stage_dev_bytes_ = sb;
+        const int rings = (int)pp_my_rings(true).size();   /* written by pp_async_fill_sends below */
         g_pp_live_rows.store(arows, std::memory_order_relaxed);
         RAD_INFO("two-node pipeline: RADIANCE_PP_SEND_ASYNC=%lld -- a %s payload of >= %lld rows is packed into a %s "
                  "staging buffer on card %d on the pass's stream and crosses into the send ring from a side stream of that "
@@ -681,7 +675,7 @@ int Engine::pp_serve_setup() {
     }
     /* ---- tp8 loop P10b: RADIANCE_PP_RECV_ASYNC -- a card staging buffer on every rank of this node, kept by the budget
      * beside the step staging; every receive ring names them */
-    if (const int64_t rrows = async_here ? pp_recv_async_rows() : 0; rrows > 0) {
+    if (const int64_t rrows = pp_recv_async_rows(); rrows > 0) {
         const int64_t rb = pp_recv_async_bytes();
         if (rb <= 0) {
             RAD_ERR("two-node pipeline: RADIANCE_PP_RECV_ASYNC=%lld but this node's crossing has no row bytes", (long long)rrows);
@@ -705,9 +699,7 @@ int Engine::pp_serve_setup() {
         }
         (void)rad_dev_set(ranks_[0]->device);
         int rings = 0;
-        for (int ix = 0; ix < RAD_PP_MAX_RING_IX; ++ix) {
-            RadPpRing* r = pp_recv_[ix];
-            if (!r) continue;
+        for (RadPpRing* r : pp_my_rings(false)) {   /* P3 round 2: a chain stage's every receive crossing (the receiver made them) */
             for (size_t q = 0; q < st.size(); ++q) r->recv_stage[q] = (uint64_t)(uintptr_t)st[q];
             r->recv_cap = (uint64_t)rb;
             r->recv_rows = (uint64_t)rrows;
@@ -724,7 +716,7 @@ int Engine::pp_serve_setup() {
     }
     /* ---- tp8 loop P46: RADIANCE_PP_SEND_ASH -- a card staging buffer on every rank of this node for its share of a row-sharded
      * payload, kept by the budget beside the step staging; every send ring names them, fn4 pp_send_ash turns the path on / off */
-    if (const int64_t hrows = async_here ? pp_send_ash_rows() : 0; hrows > 0) {
+    if (const int64_t hrows = pp_send_ash_rows(); hrows > 0) {
         const int64_t hb = pp_send_ash_bytes();
         if (hb <= 0) {
             RAD_ERR("two-node pipeline: RADIANCE_PP_SEND_ASH=%lld but this node's crossing has no row bytes", (long long)hrows);
@@ -747,16 +739,9 @@ int Engine::pp_serve_setup() {
             }
         }
         (void)rad_dev_set(ranks_[0]->device);
-        int rings = 0;
-        for (int ix = 0; ix < RAD_PP_MAX_RING_IX; ++ix) {
-            RadPpRing* r = pp_send_[ix];
-            if (!r) continue;
-            for (size_t q = 0; q < st.size(); ++q) r->send_stage[q] = (uint64_t)(uintptr_t)st[q];
-            r->send_stage_cap = (uint64_t)hb;
-            r->ash_rows = (uint64_t)hrows;
-            ++rings;
-        }
-        pp_ash_apply();
+        pp_ash_stage_ = st;
+        pp_ash_stage_bytes_ = hb;
+        const int rings = (int)pp_my_rings(true).size();   /* written by pp_async_fill_sends below */
         const int64_t prev = g_pp_live_rows.load(std::memory_order_relaxed);
         g_pp_live_rows.store(prev > 0 ? std::min(prev, hrows) : hrows, std::memory_order_relaxed);
         RAD_INFO("two-node pipeline: RADIANCE_PP_SEND_ASH=%lld -- a row-sharded %s payload of >= %lld rows: every one of the %zu ranks "
@@ -766,6 +751,7 @@ int Engine::pp_serve_setup() {
                  (long long)hrows, pp_leader() ? "X1" : "X2", (long long)hrows, st.size(), humanb(hb).c_str(), rings,
                  fn4::pp_send_ash(), (long long)g_pp_live_rows.load(std::memory_order_relaxed));
     }
+    pp_async_fill_sends();   /* P3 round 2: P10 / P46's words into the send rings there are (a chain stage again after mapping) */
     if (cfg_.pp_chain()) return pp_chain_setup();   /* P3: rendezvous 2 a link, the data paths, the threads, ready */
     /* ---- rendezvous 2: what both carved and laid out */
     net::Facts f;
@@ -1346,6 +1332,72 @@ int Engine::pp_send_split() {
     return mode;
 }
 
+/* P3 round 2: this node's send (or receive) rings: two nodes and a chain's leader -- the X1 / X2 arrays (a chain's leader sends
+ * its first crossing and receives its last, which they hold); a chain stage -- every crossing out of (into) one of its ranges,
+ * every lane (a shared ring's sender's entry is null until it is mapped, pp_chain_map_peer) */
+std::vector<RadPpRing*> Engine::pp_my_rings(bool sends) const {
+    std::vector<RadPpRing*> v;
+    if (cfg_.pp_chain() && pp_follower()) {
+        for (const PpXing& x : pp_xing_)
+            if ((sends ? x.from : x.to) == cfg_.pp_rank)
+                for (int l = 0; l < n_lanes_; ++l)
+                    if (x.ring[l]) v.push_back(x.ring[l]);
+        return v;
+    }
+    for (int ix = 0; ix < RAD_PP_MAX_RING_IX; ++ix)
+        if (RadPpRing* r = sends ? pp_send_[ix] : pp_recv_[ix]) v.push_back(r);
+    return v;
+}
+
+/* ... and the row bytes and parts of its largest crossing that way, from the declares (false before them) */
+bool Engine::pp_dir_max(bool sends, int64_t* row_bytes, int* parts) const {
+    PpGlobal& g = pp_g();
+    int64_t rb = 0;
+    int pa = 1;
+    if (cfg_.pp_chain() && pp_follower()) {
+        std::map<int, std::pair<int64_t, int>> xat;
+        {
+            std::lock_guard<std::mutex> lk(g.xat_mu);
+            xat = g.xat;
+        }
+        const auto& H = cfg_.pp_hops;
+        for (size_t j = 1; j + 1 < H.size(); ++j) {
+            if (H[j].node != cfg_.pp_rank) continue;
+            const int at = sends ? H[j + 1].lo : H[j].lo;   /* out of the range into the next hop / into the range */
+            if (const auto it = xat.find(at); it != xat.end()) {
+                rb = std::max(rb, it->second.first);
+                pa = std::max(pa, it->second.second);
+            }
+        }
+    } else {
+        const int id = pp_leader() == sends ? RAD_PP_X1 : RAD_PP_X2;
+        rb = g.row_bytes[id].load();
+        pa = std::max(1, g.parts[id].load());
+    }
+    if (rb <= 0) return false;
+    *row_bytes = rb;
+    *parts = pa;
+    return true;
+}
+
+/* P3 round 2: the async send paths' words into every send ring of this node (pp_serve_setup; a chain stage again once its shared
+ * rings are mapped): P10's node staging buffer (rank 0) and P46's every rank's */
+void Engine::pp_async_fill_sends() {
+    for (RadPpRing* r : pp_my_rings(true)) {
+        if (pp_stage_dev_ && pp_send_async_rows() > 0) {
+            r->stage_dev = (uint64_t)(uintptr_t)pp_stage_dev_;
+            r->stage_cap = (uint64_t)pp_stage_dev_bytes_;
+            r->async_rows = (uint64_t)pp_send_async_rows();
+        }
+        if (!pp_ash_stage_.empty() && pp_send_ash_rows() > 0) {
+            for (size_t q = 0; q < pp_ash_stage_.size(); ++q) r->send_stage[q] = (uint64_t)(uintptr_t)pp_ash_stage_[q];
+            r->send_stage_cap = (uint64_t)pp_ash_stage_bytes_;
+            r->ash_rows = (uint64_t)pp_send_ash_rows();
+        }
+    }
+    pp_ash_apply();
+}
+
 /* tp8 loop P10: RADIANCE_PP_SEND_ASYNC=N (rows; unset / 0 = off): a payload of >= N rows is packed into a
  * card staging buffer on the pass's stream and crosses PCIe from a side stream (abi/rad_pp.h RadPpRing::async_rows);
  * every pass of >= N rows is issued live. Read once. */
@@ -1369,11 +1421,9 @@ int64_t Engine::pp_send_async_rows() {
  * beside the step staging on rank 0 (engine_bringup.cpp), pp_serve_setup allocates it. */
 int64_t Engine::pp_send_async_bytes() const {
     if (!pp_on() || pp_send_async_rows() <= 0) return 0;
-    const PpGlobal& g = pp_g();
-    const int id = pp_leader() ? RAD_PP_X1 : RAD_PP_X2;
-    const int64_t rb = g.row_bytes[id].load();
-    const int parts = std::max(1, g.parts[id].load());
-    if (rb <= 0) return 0;
+    int64_t rb = 0;
+    int parts = 1;
+    if (!pp_dir_max(true, &rb, &parts)) return 0;
     return rb * cfg_.max_tok + (int64_t)parts * RAD_PP_PART_ALIGN + RAD_PP_TRAILER;
 }
 
@@ -1398,11 +1448,9 @@ int64_t Engine::pp_recv_async_rows() {
 /* The staging buffer RADIANCE_PP_RECV_ASYNC needs on every rank of this node: the receive ring's capacity. */
 int64_t Engine::pp_recv_async_bytes() const {
     if (!pp_on() || pp_recv_async_rows() <= 0) return 0;
-    const PpGlobal& g = pp_g();
-    const int id = pp_leader() ? RAD_PP_X2 : RAD_PP_X1;
-    const int64_t rb = g.row_bytes[id].load();
-    const int parts = std::max(1, g.parts[id].load());
-    if (rb <= 0) return 0;
+    int64_t rb = 0;
+    int parts = 1;
+    if (!pp_dir_max(false, &rb, &parts)) return 0;
     return rb * cfg_.max_tok + (int64_t)parts * RAD_PP_PART_ALIGN + RAD_PP_TRAILER;
 }
 
@@ -1430,11 +1478,9 @@ int64_t Engine::pp_send_ash_rows() {
  * stream (counted: RadPpRing::ash_over). 0 when off or before the crossings are declared. */
 int64_t Engine::pp_send_ash_bytes() const {
     if (!pp_on() || pp_send_ash_rows() <= 0) return 0;
-    const PpGlobal& g = pp_g();
-    const int id = pp_leader() ? RAD_PP_X1 : RAD_PP_X2;
-    const int64_t rb = g.row_bytes[id].load();
-    const int parts = std::max(1, g.parts[id].load());
-    if (rb <= 0) return 0;
+    int64_t rb = 0;
+    int parts = 1;
+    if (!pp_dir_max(true, &rb, &parts)) return 0;
     const int64_t tp = std::max(1, cfg_.tp);
     const int64_t q = (cfg_.max_tok + tp - 1) / tp;
     return rb * q + rb * cfg_.max_tok / 16 + (int64_t)parts * RAD_PP_PART_ALIGN;
@@ -1444,16 +1490,14 @@ int64_t Engine::pp_send_ash_bytes() const {
 void Engine::pp_ash_apply() {
     if (pp_send_ash_rows() <= 0) return;
     const int v = fn4::pp_send_ash() == 1 ? 1 : 0;
-    for (int ix = 0; ix < RAD_PP_MAX_RING_IX; ++ix)
-        if (RadPpRing* r = pp_send_[ix]) r->ash_on = (uint64_t)v;
+    for (RadPpRing* r : pp_my_rings(true)) r->ash_on = (uint64_t)v;
     if (pp_ash_on_ >= 0 && pp_ash_on_ != v) {
         uint64_t sends = 0, over = 0;
-        for (int ix = 0; ix < RAD_PP_MAX_RING_IX; ++ix)
-            if (const RadPpRing* r = pp_send_[ix])
-                for (int q = 0; q < RAD_PP_MAX_RANKS; ++q) {
-                    sends += __atomic_load_n(&r->ash_sends[q], __ATOMIC_ACQUIRE);
-                    over += __atomic_load_n(&r->ash_over[q], __ATOMIC_ACQUIRE);
-                }
+        for (const RadPpRing* r : pp_my_rings(true))
+            for (int q = 0; q < RAD_PP_MAX_RANKS; ++q) {
+                sends += __atomic_load_n(&r->ash_sends[q], __ATOMIC_ACQUIRE);
+                over += __atomic_load_n(&r->ash_over[q], __ATOMIC_ACQUIRE);
+            }
         RAD_INFO("two-node pipeline: fn4 pp_send_ash %d -> %d on this node's send rings (%llu shares from the side streams so far, "
                  "%llu over the buffer; tp8 loop P46)", pp_ash_on_, v, (unsigned long long)sends, (unsigned long long)over);
     }
@@ -1465,9 +1509,7 @@ void Engine::pp_split_note() {
     /* tp8 loop P46: how many row-sharded shares crossed from the side streams, by rank */
     if (pp_send_ash_rows() > 0) {
         uint64_t all = 0, sends[RAD_PP_MAX_RANKS] = {}, over = 0;
-        for (int ix = 0; ix < RAD_PP_MAX_RING_IX; ++ix) {
-            const RadPpRing* r = pp_send_[ix];
-            if (!r) continue;
+        for (const RadPpRing* r : pp_my_rings(true)) {
             all += __atomic_load_n(&r->ready, __ATOMIC_ACQUIRE);
             for (int q = 0; q < RAD_PP_MAX_RANKS; ++q) {
                 sends[q] += __atomic_load_n(&r->ash_sends[q], __ATOMIC_ACQUIRE);
@@ -1485,9 +1527,7 @@ void Engine::pp_split_note() {
     /* tp8 loop P10: how many payloads crossed from the side stream */
     if (pp_send_async_rows() > 0) {
         uint64_t all = 0, async = 0;
-        for (int ix = 0; ix < RAD_PP_MAX_RING_IX; ++ix) {
-            const RadPpRing* r = pp_send_[ix];
-            if (!r) continue;
+        for (const RadPpRing* r : pp_my_rings(true)) {
             all += __atomic_load_n(&r->ready, __ATOMIC_ACQUIRE);
             async += __atomic_load_n(&r->async_sends, __ATOMIC_ACQUIRE);
         }
@@ -1498,9 +1538,7 @@ void Engine::pp_split_note() {
     /* tp8 loop P10b: how many payloads every rank took through its staging buffer */
     if (pp_recv_async_rows() > 0) {
         uint64_t all = 0, async = 0;
-        for (int ix = 0; ix < RAD_PP_MAX_RING_IX; ++ix) {
-            const RadPpRing* r = pp_recv_[ix];
-            if (!r) continue;
+        for (const RadPpRing* r : pp_my_rings(false)) {
             for (int q = 0; q < RAD_PP_MAX_RANKS && (uint64_t)q < r->n_ranks; ++q) {
                 all += __atomic_load_n(&r->taken[q], __ATOMIC_ACQUIRE);
                 async += __atomic_load_n(&r->recv_async[q], __ATOMIC_ACQUIRE);
@@ -1628,7 +1666,7 @@ int Engine::pp_ck_list(std::vector<int32_t>* out, int lane) {
     });
 }
 
-int Engine::pp_ck_apply(const int32_t* q, int32_t n, bool save) {
+int Engine::pp_ck_apply(const int32_t* q, int32_t n, bool save, const KVManager::RowParts* rows, bool whole) {
     int32_t i = 0;
     std::vector<int32_t> win;
     constexpr int32_t H = 5;   /* kind, slot, n state slots, n window rows, the TI patch's first row */
@@ -1651,18 +1689,20 @@ int Engine::pp_ck_apply(const int32_t* q, int32_t n, bool save) {
                 return RAD_E_STATE;
             }
             win.assign(q + i + H + ns, q + i + H + ns + nw);
-            ++pp_ck_done_[save ? 1 : 0];   /* tp8 loop H1 */
-            pp_ck_rows_ += nw;
+            if (whole) {
+                ++pp_ck_done_[save ? 1 : 0];   /* tp8 loop H1 */
+                pp_ck_rows_ += nw;
+            }
             for (auto& rk : ranks_) {
                 if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
-                int st = save ? rk->kv.checkpoint_save(q + i + H, ns, ck, rk->ctx.stream(), &win)
+                int st = save ? rk->kv.checkpoint_save(q + i + H, ns, ck, rk->ctx.stream(), &win, rows)
                               : rk->kv.checkpoint_restore(q + i + H, ns, ck, rk->ctx.stream(), &win);
                 /* lever TI: the CONV window of a snapshot inside the chunk, from this node's mapped ids -- only on a node that
                  * holds an Engram layer (ti_capable_: the plugin's rad_ckpt_conv_src probe). A node with none keeps the
                  * CONV group (every group of the published declare) but no layer of it reads the group, so its rows in a
                  * snapshot are never read here and stay the chunk end's (loop FINDINGS F27: W(15,35)'s follower, behind a
                  * TI-capable leader, failed the pair at the first such snapshot) */
-                if (st >= 0 && save && first >= 0 && rk->kv.has_conv_state() && ti_capable_) {
+                if (st >= 0 && save && whole && first >= 0 && rk->kv.has_conv_state() && ti_capable_) {
                     const void* ids = nullptr;
                     int ctx = 0;
                     if (fn4::ckpt_conv_src(rk->index, &ids, &ctx) <= 0 || !ids || ctx <= 0 || first < ctx) {
@@ -3671,10 +3711,6 @@ int Engine::pp_chain_check() {
             RAD_ERR("pipeline chain (P3): %s=%s is not built for a chain of stages (%s); unset it", r.env, v, r.why);
             return RAD_E_UNSUPPORTED;
         }
-    if (pp_follower())
-        for (const char* e : { "RADIANCE_PP_SEND_ASYNC", "RADIANCE_PP_RECV_ASYNC", "RADIANCE_PP_SEND_ASH" })
-            if (const char* v = std::getenv(e); v && *v && std::strcmp(v, "0"))
-                RAD_WARN("pipeline chain (P3): %s=%s is not taken on a follower stage: its crossings go on the pass's stream", e, v);
     PpGlobal& g = pp_g();
     for (size_t j = 0; j < H.size() && j < (size_t)RAD_PP_MAX_HOPS; ++j) {
         g.hop_node[j] = H[j].node;
@@ -4110,6 +4146,8 @@ int Engine::pp_chain_setup() {
         for (int lane = 1; lane < n_lanes_; ++lane) sched_of(lane).set_wire_limits(ids, slots);
         sched_.set_wire_limits(std::move(ids), std::move(slots));
     }
+    /* P3 round 2: the shared rings this stage sends into are mapped now: their async send words */
+    if (pp_follower()) pp_async_fill_sends();
     /* ---- the data paths, the rings, the threads */
     const int nix = pp_link_k_ * n_lanes_;
     for (PpPeer& P : pp_peers_) {
@@ -4273,6 +4311,34 @@ int Engine::chain_loop() {
         RAD_INFO("stage %d: %zu range(s) a lane step: %s; a range's pass goes to the cards once its input has landed (P3)%s%s", me,
                  vis.size(), vs.c_str(), segs.empty() ? "" : "; segment boundaries ", bs.c_str());
     }
+    /* P3 round 2 (review F1): a stage of two or more ranges saves a frame's checkpoints a range at a time -- each range's layer rows
+     * right behind its last pass, the rest (its last range's rows and any row of a layer it does not hold) behind the frame's last
+     * pass -- so a keeps-place frame let past (lever SNH lends a follow-up turn's next chunk past a snapshot chunk) cannot rewrite
+     * a range's per-sequence state (CONV / linear / window rows) before the snapshot copied it; the parts write the whole save's
+     * bytes (KVManager's P70 row parts) */
+    std::vector<KVManager::RowParts> range_rows;
+    KVManager::RowParts rest_rows;
+    int64_t range_saves = 0;
+    if (vis.size() > 1) {
+        const KVManager& kv = ranks_[0]->kv;
+        const size_t G = kv.plans().size();
+        range_rows.assign(vis.size(), KVManager::RowParts(G));
+        rest_rows.assign(G, {});
+        for (size_t gi = 0; gi < G; ++gi) {
+            const int64_t n = kv.plans()[gi].n_layers;
+            if (n <= 0) continue;
+            rest_rows[gi].assign((size_t)n, 1);
+            for (size_t v = 0; v < vis.size(); ++v) {
+                range_rows[v][gi].assign((size_t)n, 0);   /* a full-size entry: an EMPTY one would mean every row */
+                for (int l = vis[v].lo; l < vis[v].hi; ++l) {
+                    const int64_t r = ranks_[0]->ctx.kv_layer_index((rad_kvgroup)gi, l);
+                    if (r < 0 || r >= n) continue;
+                    range_rows[v][gi][(size_t)r] = 1;
+                    if (v + 1 < vis.size()) rest_rows[gi][(size_t)r] = 0;
+                }
+            }
+        }
+    }
     /* payloads taken a crossing a lane (a pass that starts a range takes its crossing's next one) */
     std::vector<std::array<int64_t, RAD_PP_MAX_LANES>> taken(pp_xing_.size());
     for (auto& t : taken) t.fill(0);
@@ -4293,6 +4359,7 @@ int Engine::chain_loop() {
         std::vector<int32_t> clears, ck;
         std::vector<int32_t> psk_ahead, psk_rows, psk_flags;   /* the leader's PSK plan, planned at the frame's first pass */
         bool keeps = false, barrier = false, replayed = false;
+        bool range_saved = false;         /* review F1: an earlier range's rows of its checkpoints were saved behind that range */
         RadEvent ev[2] = { nullptr, nullptr };
         uint64_t t0 = 0;
         uint64_t t_last = 0;              /* when its last pass was issued (RADIANCE_PP_SEG_TEST_WAIT_MS) */
@@ -4539,6 +4606,21 @@ int Engine::chain_loop() {
         ++passes;
         f.next = k + 1;
         f.t_last = rad_mono_ns();
+        /* review F1: a range's last pass of a frame that saves, before the frame's last pass: that range's rows now */
+        auto saves = [](const std::vector<int32_t>& ck) {   /* a kind-1 word among the frame's checkpoint words */
+            for (size_t i = 0; i + 5 <= ck.size(); i += 5 + (size_t)std::max(0, ck[i + 2]) + (size_t)std::max(0, ck[i + 3]))
+                if (ck[i] == 1) return true;
+            return false;
+        };
+        if (!range_rows.empty() && f.parts[k].second == v.hi && f.next < f.parts.size() && saves(f.ck)) {
+            if (const int st = pp_ck_apply(f.ck.data(), (int32_t)f.ck.size(), true, &range_rows[(size_t)f.pv[k]], false); st < 0) {
+                pp_link_->fail(fmt("stage %d could not save step %d's checkpoint rows of [%d, %d): %s", me, f.h.step, v.lo, v.hi,
+                                   rad_strerror(st)));
+                return st;
+            }
+            f.range_saved = true;
+            ++range_saves;
+        }
         if (const int st = step_status_.load(std::memory_order_acquire); st < 0) {
             RAD_ERR("stage %d step %d failed: %s -- the pipeline cannot continue", me, f.h.step, rad_strerror(st));
             pp_link_->fail(fmt("stage %d's step %d failed: %s", me, f.h.step, rad_strerror(st)));
@@ -4552,7 +4634,7 @@ int Engine::chain_loop() {
         }
         if (f.next == f.parts.size()) {
             if (!f.ck.empty())
-                if (const int st = pp_ck_apply(f.ck.data(), (int32_t)f.ck.size(), true); st < 0) {
+                if (const int st = pp_ck_apply(f.ck.data(), (int32_t)f.ck.size(), true, f.range_saved ? &rest_rows : nullptr); st < 0) {
                     pp_link_->fail(fmt("stage %d could not save step %d's checkpoints: %s", me, f.h.step, rad_strerror(st)));
                     return st;
                 }
@@ -4584,6 +4666,10 @@ int Engine::chain_loop() {
         if (pp_ck_done_[0] + pp_ck_done_[1] > 0)
             RAD_INFO("stage %d: %lld checkpoint restore(s) and %lld save(s) mirrored from the leader's steps (tp8 S6)", me,
                      (long long)pp_ck_done_[0], (long long)pp_ck_done_[1]);
+        if (!range_rows.empty())
+            RAD_INFO("stage %d: %lld range save(s) right behind a range's last pass (P3 round 2, review F1: a frame's checkpoint rows of "
+                     "each earlier range saved before a later frame may run that range; the rest behind the frame's last pass)", me,
+                     (long long)range_saves);
         loop_status_.store(RAD_OK, std::memory_order_release);
         stopping_.store(true, std::memory_order_release);
         if (barrier_) barrier_->abort();

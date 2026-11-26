@@ -502,7 +502,9 @@ private:
     /* tp8 S6: the step's checkpoint restores (before the pass) and saves (after it) for the follower's
      * own state groups (the prefix cache's snapshots), and the KV-copy check (RADIANCE_PP_KV_CHECK). */
     int  pp_ck_list(std::vector<int32_t>* out, int lane = 0);
-    int  pp_ck_apply(const int32_t* q, int32_t n, bool save);
+    /* P3 round 2 (review F1): `rows` = a save of only those layer rows of every group (KVManager's P70 row parts; null = the whole
+     * save), `whole` = false for a part save before the frame's last one (no CONV patch, not counted as a save) */
+    int  pp_ck_apply(const int32_t* q, int32_t n, bool save, const KVManager::RowParts* rows = nullptr, bool whole = true);
     /* ---- KVRAM (core/kvram): the leader's / one process's residency for the host-backed groups. kvram_step(lane)
      * runs beside restore_checkpoints: plans the lane's step (rank 0's tables, under the scheduler's lock), issues the
      * records on every rank's stream before the pass and keeps them for the lane's frame (pp_ck_list kind 2, which the
@@ -907,6 +909,15 @@ private:
     void pp_ash_apply();
     int pp_ash_on_ = -1;
     void pp_split_note();
+    /* P3 round 2: the async paths on a chain stage -- this node's send / receive rings whatever the form (two nodes: the X1 / X2
+     * arrays; a chain stage: every crossing it sends / receives, every lane), the largest of its crossings in one direction (the
+     * staging buffers' size), and the send-side words written into its send rings (a shared ring's sender maps it only after
+     * rendezvous 2, so a chain stage writes them again then) */
+    std::vector<RadPpRing*> pp_my_rings(bool sends) const;
+    bool pp_dir_max(bool sends, int64_t* row_bytes, int* parts) const;
+    void pp_async_fill_sends();
+    std::vector<void*> pp_ash_stage_;
+    int64_t pp_ash_stage_bytes_ = 0, pp_stage_dev_bytes_ = 0;
     /* Issue the copy of the step's sampled ids to the host, then wait for and interpret them.
      * Split so the copy is issued before draft passes overwrite the ids. With `fence` the copy
      * records tok_end_, so the wait for the ids skips the passes (StepOut::early). */

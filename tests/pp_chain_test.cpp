@@ -174,7 +174,8 @@ struct World {
     tiny::TempDir dir;
     std::string llama, llama_rad, corpus, log;
     bool ok = false;
-    explicit World(int layers) : dir(layers == 6 ? "pp_chain6" : "pp_chain8") {
+    /* `ng`: the 2-gram stand-in's table in the checkpoint (RADIANCE_LLAMA_TEST_NGRAM: CONV state, Engram's form) */
+    explicit World(int layers, bool ng = false) : dir(ng ? "pp_chain_ng" : layers == 6 ? "pp_chain6" : "pp_chain8") {
         if (!dir.ok()) return;
         llama = dir / "llama";
         llama_rad = dir / "llama.rad";
@@ -182,6 +183,7 @@ struct World {
         tiny::Llama s;
         s.layers = layers;
         s.ctx = 65536;
+        s.test_ngram = ng;
         if (!tiny::write_llama(llama, s) || !tiny::write_text(dir / "llama.recipe", tiny::kLlamaFp8Recipe)) return;
         tiny::Rng r(11);
         std::string body;
@@ -189,13 +191,15 @@ struct World {
             body += json{ { "prompt", words(r, n) }, { "source", "d" + std::to_string(n) } }.dump() + "\n";
         corpus = dir / "corpus.jsonl";
         if (!tiny::write_text(corpus, body)) return;
-        const int st = tiny::run({ RAD_E2E_CONVERT, llama, "-o", llama_rad, "--recipe", dir / "llama.recipe" }, engine_env(), &log);
+        const int st = tiny::run({ RAD_E2E_CONVERT, llama, "-o", llama_rad, "--recipe", dir / "llama.recipe" },
+                                 engine_env(ng ? std::vector<std::string>{ "RADIANCE_LLAMA_TEST_NGRAM=0" } : std::vector<std::string>{}), &log);
         if (st != 0) { fprintf(stderr, "    rad-convert exited %d:\n%s\n", st, tail(log).c_str()); return; }
         ok = true;
     }
 };
 World& world6() { static World w(6); return w; }
 World& world8() { static World w(8); return w; }
+World& world8ng() { static World w(8, true); return w; }
 
 std::vector<std::string> shape() {
     return { "--max-num-seqs", "2", "--max-num-batched-tokens", "64", "--max-model-len", "1024", "--prefill-interleave", "0" };
@@ -356,7 +360,7 @@ struct Serving {
         if (!lead.start(engine_argv(w.llama_rad, a), engine_env(env))) return false;
         static const std::string kTag = "listening on http://127.0.0.1:";
         if (!lead.wait_for(kTag, 180)) {
-            fprintf(stderr, "    the leader did not start:\n%s\n", tail(lead.output()).c_str());
+            fprintf(stderr, "    the leader did not start:\n%s\n", tail(lead.output(), 60).c_str());
             for (auto& s : stage) if (s) fprintf(stderr, "    a stage:\n%s\n", tail(s->output()).c_str());
             return false;
         }
@@ -584,6 +588,173 @@ TEST(a_looped_chain_over_shared_rings_serves_one_process_tokens) {
     if (!named) for (auto& st : b.stage) if (st) fprintf(stderr, "    a stage:\n%s\n", tail(st->output()).c_str());
     CHECK(named);
     CHECK_EQ(files_in(), 0);
+}
+
+/* P3 round 2, review F1 / T1: lever SNH (pp_snap_head 1) lends a follow-up turn's next chunk past a snapshot chunk; on a looped stage
+ * that next chunk runs the stage's FIRST range while the snapshot chunk is still on its way to the stage's second range. The tiny
+ * llama with windowed odd layers (RADIANCE_LLAMA_TEST_SWA=24: a RAD_KV_WINDOW group) and the 2-gram stand-in at 2 and 4 (CONV state) and
+ * --checkpoint-interval 64; three clients, three turns each, then probes that resume AT each 64-row snapshot of the follow-up turns
+ * (tokens + probabilities), against one process. 8 layers 0:1+7:8 / 1:3+5:6 / 3:5+6:7 (both stages' first ranges hold a windowed
+ * layer: 1 on stage 1, 3 on stage 2), 4 lanes BG 2, pp_snap_head 1 and 0. Every turn and probe = one process's. Before review F1's
+ * fix (cf0a40ad's stage loop: the whole save behind the frame's last pass) pp_snap_head 1 gave 6 of 19 differing, 0 gives 0. */
+TEST(a_looped_stage_snapshot_lent_past_keeps_its_first_ranges_state) {
+    World& w = world8ng();
+    REQUIRE(w.ok);
+    auto load = [&](int port) {
+        std::vector<std::vector<int32_t>> out(9), prm(9);
+        std::vector<std::future<void>> cl;
+        for (int c = 0; c < 3; ++c)
+            cl.push_back(std::async(std::launch::async, [&, c] {
+                std::vector<int32_t> p = prompt_ids(7200 + c, 300 + 40 * c);
+                for (int k = 0; k < 3; ++k) {
+                    std::vector<int32_t>& o = out[(size_t)(3 * c + k)];
+                    prm[(size_t)(3 * c + k)] = p;
+                    o = complete(port, p, 10 + 2 * c);
+                    p.insert(p.end(), o.begin(), o.end());
+                    const std::vector<int32_t> more = prompt_ids(7300 + 10 * c + k, 90);
+                    p.insert(p.end(), more.begin(), more.end());
+                }
+            }));
+        for (auto& f : cl) f.get();
+        for (int c = 0; c < 3; ++c)
+            for (int k = 1; k < 3; ++k) {
+                const std::vector<int32_t>& p = prm[(size_t)(3 * c + k)];
+                const size_t from = prm[(size_t)(3 * c + k - 1)].size();
+                for (size_t q = (from + 63) / 64 * 64; q + 10 < p.size(); q += 64) {
+                    std::vector<int32_t> pr(p.begin(), p.begin() + (std::ptrdiff_t)(q + 10));
+                    for (int32_t x : prompt_ids(7400 + 100 * c + 10 * k + q / 64, 6)) pr.push_back(x);
+                    const json b = { { "prompt", pr }, { "n_predict", 6 }, { "temperature", 0.0 }, { "ignore_eos", true },
+                                     { "return_tokens", true }, { "n_probs", 3 } };
+                    Call call;
+                    std::string body;
+                    const json j = call.send(port, "/completion", b.dump()) && call.read(&body) == 200 ? json::parse(body, nullptr, false)
+                                                                                                      : json();
+                    std::vector<int32_t> o = j.is_object() && j.contains("tokens") ? j["tokens"].get<std::vector<int32_t>>()
+                                                                                    : std::vector<int32_t>{};
+                    if (!o.empty())
+                        o.push_back((int32_t)std::hash<std::string>{}(j.value("completion_probabilities", json::array()).dump()));
+                    out.push_back(o);
+                }
+            }
+        return out;
+    };
+    /* + the 2-gram stand-in at layers 0, 2 and 4 (CONV state rewritten in place by every chunk: Engram's at 14 on the real stage 2), one
+     * in each stage's first range */
+    const std::vector<std::string> swa = { "RADIANCE_LLAMA_TEST_SWA=24", "RADIANCE_LLAMA_TEST_NGRAM=0,2,4" };
+    const std::vector<std::string> ck = { "--checkpoint-interval", "64" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start(w, "", cat({ "--max-num-seqs", "6" }, ck), swa));
+        ref = load(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    const char* only = std::getenv("RAD_CHAIN_T1_SNH");   /* a debugging aid: one arm's pp_snap_head */
+    for (int snh : { 1, 0 }) {
+        if (only && std::atoi(only) != snh) continue;
+        std::vector<std::string> env = cat(swa, { "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_BG_LANE=2",
+                                                  "RADIANCE_PP_BG_RESTORE=1", "RADIANCE_PP_LONG_BG=2" });
+        if (snh) env.push_back("RADIANCE_PP_SNAP_HEAD=1");
+        Serving pp;
+        REQUIRE(pp.start(w, "0:1+7:8/1:3+5:6/3:5+6:7", cat({ "--max-num-seqs", "6", "--pp-lanes", "4" }, ck), env));
+        const std::vector<std::vector<int32_t>> got = load(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        CHECK_EQ(pp.lead.finish(60), 0);
+        std::vector<std::string> slogs;
+        for (auto& st : pp.stage) {
+            CHECK_EQ(st->finish(30), 0);
+            slogs.push_back(st->output());
+        }
+        const std::string llog = pp.lead.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            differ += ref[i] != got[i];
+        }
+        long long saved = -1;
+        int now = -1;
+        if (const size_t at = llog.rfind("lever SNH (fn4 pp_snap_head "); at != std::string::npos)
+            (void)std::sscanf(llog.c_str() + at, "lever SNH (fn4 pp_snap_head %d now, tp8 loop P70): %lld", &now, &saved);
+        long long rs[2] = { -1, -1 }, sa[2] = { -1, -1 }, early[2] = { -1, -1 };
+        for (size_t k = 0; k < slogs.size() && k < 2; ++k) {
+            const std::string tag = "stage " + std::to_string(k + 1) + ": ";
+            if (const size_t at = slogs[k].find(" checkpoint restore(s) and "); at != std::string::npos) {
+                const size_t ls = slogs[k].rfind(tag, at);
+                if (ls != std::string::npos)
+                    (void)std::sscanf(slogs[k].c_str() + ls + tag.size(), "%lld checkpoint restore(s) and %lld save(s)", &rs[k], &sa[k]);
+            }
+            if (const size_t at = slogs[k].find(" range save(s) right behind a range"); at != std::string::npos) {
+                const size_t ls = slogs[k].rfind(tag, at);
+                if (ls != std::string::npos) (void)std::sscanf(slogs[k].c_str() + ls + tag.size(), "%lld", &early[k]);
+            }
+        }
+        fprintf(stderr, "    looped stages, pp_snap_head %d: %d of %zu turns + probes differ; leader: %lld snapshots saved by node part; "
+                        "stage 1 %lld restores / %lld saves (%lld range saves early), stage 2 %lld / %lld (%lld)\n", snh, differ, ref.size(),
+                saved, rs[0], sa[0], early[0], rs[1], sa[1], early[1]);
+        CHECK_EQ(differ, 0);
+        CHECK(rs[0] > 0 && sa[0] > 0 && rs[1] > 0 && sa[1] > 0);
+        CHECK(early[0] > 0 && early[1] > 0);   /* review F1's fix acted: an earlier range's rows saved behind it */
+        if (snh) CHECK(saved > 0);
+        if (differ) fprintf(stderr, "    leader:\n%s\n    stage 1:\n%s\n", tail(llog, 20).c_str(), tail(slogs[0], 20).c_str());
+    }
+}
+
+/* P3 round 2: the async crossing paths on every node of a chain -- RADIANCE_PP_SEND_ASYNC (a payload packed into the node's card
+ * staging buffer, copied into the ring from a side stream), RADIANCE_PP_RECV_ASYNC (copied from the ring into every rank's staging
+ * buffer from a side stream, unpacked on the pass's) -- over kernel TCP and over shared rings: one process's tokens, and every
+ * stage moved payloads both ways through them. */
+TEST(the_async_crossing_paths_on_every_stage_keep_one_process_tokens) {
+    World& w = world6();
+    REQUIRE(w.ok);
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start(w, "", { "--max-num-seqs", "6" }));
+        ref = lane_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    for (int shared = 0; shared < 2; ++shared) {
+        tiny::TempDir shm("pp_chain_async");
+        std::vector<std::string> env = cat(kSplitEnv, { "RADIANCE_PP_SEND_ASYNC=32", "RADIANCE_PP_RECV_ASYNC=32" });
+        if (shared) env = cat(env, { "RADIANCE_PP_CHAIN_LINK=shm", "RADIANCE_PP_CHAIN_SHM_DIR=" + shm.path });
+        Serving pp;
+        REQUIRE(pp.start(w, "0:1+5:6/1:2+3:4/2:3+4:5", { "--max-num-seqs", "6", "--pp-lanes", "3" }, env));
+        const std::vector<std::vector<int32_t>> got = lane_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        CHECK_EQ(pp.lead.finish(60), 0);
+        std::vector<std::string> logs = { pp.lead.output() };
+        for (auto& st : pp.stage) {
+            CHECK_EQ(st->finish(30), 0);
+            logs.push_back(st->output());
+        }
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) differ += ref[i] != got[i];
+        /* "RADIANCE_PP_SEND_ASYNC=32 -- A of this node's B X? payloads crossed from the side stream", "RADIANCE_PP_RECV_ASYNC=32 -- A of
+         * this node's B X? receives (all ranks) came through the staging buffers" */
+        auto first_num = [](const std::string& l, const char* tag) -> long long {
+            const size_t at = l.rfind(tag);
+            return at == std::string::npos ? -1 : std::atoll(l.c_str() + at + std::strlen(tag));
+        };
+        std::string by;
+        bool every = true;
+        for (size_t k = 0; k < logs.size(); ++k) {
+            const long long sa = first_num(logs[k], "RADIANCE_PP_SEND_ASYNC=32 -- ");
+            const long long ra = first_num(logs[k], "RADIANCE_PP_RECV_ASYNC=32 -- ");
+            char b[160];
+            std::snprintf(b, sizeof b, "%s%s%zu %lld sent / %lld received async", k ? "; " : "", k ? "stage " : "leader ", k, sa, ra);
+            by += b;
+            every = every && sa > 0 && ra > 0;
+        }
+        fprintf(stderr, "    async paths, %s: %d of %zu prompts differ; %s\n", shared ? "shared rings" : "kernel TCP", differ, ref.size(),
+                by.c_str());
+        CHECK_EQ(differ, 0);
+        CHECK(every);
+        if (differ || !every) fprintf(stderr, "    stage 1:\n%s\n", tail(logs[1], 30).c_str());
+    }
 }
 
 /* P3 round 2, a measurement (RAD_TEST_LEVEL >= 2; RAD_CHAIN_OVERLAP="LANES:BG ..." picks the arms, default "3:0 5:0 5:2"): the
