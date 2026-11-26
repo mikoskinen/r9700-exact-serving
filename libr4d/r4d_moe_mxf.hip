@@ -549,7 +549,10 @@ __device__ __forceinline__ bool mxf_gemm_block(const MxfArgs& p, int bx, int by,
         const int kpbe = K >> 6, ncl = FUSE ? 256 : 16 * WAVES * NW;
         for (int t = (int)threadIdx.x; t < ncl; t += 32 * WAVES) {
             const int ch = FUSE ? (t < 128 ? cbase + t : (N >> 1) + cbase + (t - 128)) : cbase + t;
-            if (ch < N) csl[t] = mxf_cs1(Dsel, kpbe, ch);
+            if (ch < N) {
+                if constexpr (DB3) csl[t] = ((const float*)(Dsel + (size_t)(N >> 4) * (size_t)((kpbe + 9) / 10) * 128u))[ch];
+                else csl[t] = mxf_cs1(Dsel, kpbe, ch);
+            }
         }
     }
     __syncthreads();
@@ -996,6 +999,16 @@ int mxf_bmaj_env() {
     }();
     return v;
 }
+// R4D_MXF_D3=1: the 3-bit d plane (MXF2 proper, kernel team mxgdBCXM's records): the unit's second weight holds the 3-bit plane
+// [N/16][ceil(K/640)][32] u32 + the f32 channel scales 2^(Wref - 127) [N] + zero padding to the release's E8M0 byte count (rows of
+// span > 7 refused). 0 / unset: the 8-bit plane with Wref in its low bits (the release-bytes form).
+int mxf_d3_env() {
+    static const int v = [] {
+        const char* e = std::getenv("R4D_MXF_D3");
+        return e && e[0] == '1' && !e[1] ? 1 : 0;
+    }();
+    return v;
+}
 int mxf_cap(long ne, long TR) { return (int)((ne < TR ? ne : TR) + (TR + 63) / 64); }   // r4d_mxf_items_cap at RB 64
 // A weight table operand (RAD_WTAB): a device array of entry pointers (stride[0] 0), each entry [n, k] of `dtype` (or u8 for d).
 bool mxf_tab(const RadTensor* t, bool d, long entries, long n, long k) {
@@ -1026,7 +1039,7 @@ extern "C" int r4d_rad_layout_moe_mxf(const RadParam* p, int n_p, int operand, c
     if (!r4d_enc::affine(enc, RAD_FP4E2M1, RAD_E8M0, 1, 32)) return RAD_E_DTYPE;
     if (!out || !pl || !sel || !r4d_enc::selects(enc, sel, n, d ? "scale" : "codes") || !r4d_enc::dims(pl[0], N, d ? K / 32 : K))
         return RAD_E_SHAPE;
-    if (d) mxf_fill(out, "r4d.mxf2.d8w", RAD_E8M0, N, K / 32, N * K / 32);
+    if (d) mxf_fill(out, mxf_d3_env() ? "r4d.mxf2.d3cs" : "r4d.mxf2.d8w", RAD_E8M0, N, K / 32, N * K / 32);
     else mxf_fill(out, mxf_bmaj_env() ? "r4d.mxf2.rec.bm" : "r4d.mxf2.rec.tm", RAD_FP4E2M1, N, K, N * K / 2);
     return RAD_OK;
 }
@@ -1035,6 +1048,30 @@ extern "C" int r4d_rad_layout_moe_mxf(const RadParam* p, int n_p, int operand, c
 // card (codes: mxf_pack_kernel's records; d: 8 * clamp(Wref - E8M0)) plus Wref's bits in the d bytes' low bits.
 extern "C" int r4d_mxf_relayout_host(const uint8_t* src, long long N, long long K, int d, int bmaj, uint8_t* dst, long long* bad_row,
                                      int* bad_span) {
+    if (d == 3) {   // the 3-bit d plane + f32 channel scales + zero padding (dst is the release's N K / 32 bytes)
+        const long long kpb = K >> 6, nt = N >> 4, nq = (kpb + 9) / 10, G = K / 32;
+        std::memset(dst, 0, (size_t)(N * G));
+        uint32_t* dw = (uint32_t*)dst;
+        float* cs = (float*)(dst + nt * nq * 128);
+        for (long long n = 0; n < N; ++n) {
+            int mx = 0;
+            for (long long g = 0; g < G; ++g) mx = src[n * G + g] > mx ? src[n * G + g] : mx;
+            const uint32_t bits = mx == 0 ? 0x00400000u : (uint32_t)mx << 23;
+            std::memcpy(&cs[n], &bits, 4);
+            const long long t = n >> 4;
+            const int c = (int)(n & 15);
+            for (long long b = 0; b < kpb; ++b)
+                for (int h = 0; h < 2; ++h) {
+                    const int dd = mx - (int)src[n * G + 2 * b + h];
+                    if (dd > 7) {
+                        if (bad_row && *bad_row < 0) { *bad_row = n; *bad_span = dd; }
+                        return RAD_E_DTYPE;
+                    }
+                    dw[(t * nq + b / 10) * 32 + 16 * h + c] |= (uint32_t)(dd & 7) << (3 * (b % 10));
+                }
+        }
+        return RAD_OK;
+    }
     const long long kpb = K >> 6, nt = N >> 4;
     if (!d) {
         for (long long t = 0; t < nt; ++t)
@@ -1096,10 +1133,11 @@ extern "C" int r4d_rad_relayout_moe_mxf(const RadParam* p, int n_p, int operand,
     long long N = 0, K = 0; bool d = false;
     mxf_lay_geom(p, n_p, operand, &N, &K, &d);
     long long bad_row = -1; int span = 0;
-    const int st = r4d_mxf_relayout_host((const uint8_t*)pl[0].data, N, K, d ? 1 : 0, mxf_bmaj_env(), (uint8_t*)dst, &bad_row, &span);
+    const int st = r4d_mxf_relayout_host((const uint8_t*)pl[0].data, N, K, d ? (mxf_d3_env() ? 3 : 1) : 0, mxf_bmaj_env(), (uint8_t*)dst, &bad_row, &span);
     if (st != RAD_OK)
-        std::fprintf(stderr, "radiance: libr4d: moe_mxf: an expert's E8M0 row %lld (of %lld, K %lld) spans %d > 8 below its max, past the MXF "
-                             "decode table's exact range: refused (serve this model without RADIANCE_DS41_MXF)\n", bad_row, N, K, span);
+        std::fprintf(stderr, "radiance: libr4d: moe_mxf: an expert's E8M0 row %lld (of %lld, K %lld) spans %d > %d below its max, past the MXF "
+                             "d plane's exact range: refused (serve this model without RADIANCE_DS41_MXF%s)\n", bad_row, N, K, span,
+                     mxf_d3_env() ? 7 : 8, mxf_d3_env() ? ", or with R4D_MXF_D3=0" : "");
     return st;
 }
 
@@ -1131,6 +1169,20 @@ extern "C" int r4d_rad_unrelayout_moe_mxf(const RadParam* p, int n_p, int operan
         return RAD_OK;
     }
     const long long G = K / 32;
+    if (mxf_d3_env()) {
+        const long long nq = (kpb + 9) / 10;
+        const uint32_t* dw = (const uint32_t*)s;
+        const float* cs = (const float*)(s + nt * nq * 128);
+        for (long long n = 0; n < N; ++n) {
+            uint32_t bits;
+            std::memcpy(&bits, &cs[n], 4);
+            const int wref = bits == 0x00400000u ? 0 : (int)(bits >> 23);
+            for (long long b = 0; b < kpb; ++b)
+                for (int h = 0; h < 2; ++h)
+                    o[n * G + 2 * b + h] = (uint8_t)(wref - (int)((dw[((n >> 4) * nq + b / 10) * 32 + 16 * h + (n & 15)] >> (3 * (b % 10))) & 7u));
+        }
+        return RAD_OK;
+    }
     for (long long t = 0; t < nt; ++t)
         for (int c = 0; c < 16; ++c) {
             const uint8_t* b0 = s + t * kpb * 32;
@@ -1163,6 +1215,22 @@ extern "C" int r4d_rad_moe_mxf_quant_items(const RadArgs* a, RadStream stream) {
 }
 
 namespace {
+// The engine's four kernels (MXF2's height rule); the d plane's form by R4D_MXF_D3.
+template <int D3>
+void mxf_launch4t(const MxfArgs& p, int fuse, bool dec, long Nmax, int cap, hipStream_t s) {
+    if (fuse) {
+        const unsigned cg = (unsigned)((Nmax / 2 + 127) / 128);
+        if (dec) hipLaunchKernelGGL((mxf_gemm_kernel<4, 2, 2, 1, 1, 0, D3, 0, 1, 8, 0, 1>), dim3(cg, (unsigned)cap), dim3(256), 0, s, p);
+        else hipLaunchKernelGGL((mxf_gemm_kernel<4, 4, 2, 0, 0, 0, D3, 0, 1, 4, 0, 1>), dim3(cg, (unsigned)cap), dim3(128), 0, s, p);
+    } else {
+        if (dec) hipLaunchKernelGGL((mxf_gemm_kernel<4, 2, 2, 1, 1, 0, D3, 0, 0, 4, 0, 1>), dim3((unsigned)((Nmax / 16 + 7) / 8), (unsigned)cap), dim3(128), 0, s, p);
+        else hipLaunchKernelGGL((mxf_gemm_kernel<4, 4, 2, 0, 0, 0, D3, 0, 0, 4, 0, 1>), dim3((unsigned)((Nmax / 16 + 15) / 16), (unsigned)cap), dim3(128), 0, s, p);
+    }
+}
+void mxf_launch4(const MxfArgs& p, int fuse, bool dec, long Nmax, int cap, hipStream_t s) {
+    if (mxf_d3_env()) mxf_launch4t<1>(p, fuse, dec, Nmax, cap, s);
+    else mxf_launch4t<0>(p, fuse, dec, Nmax, cap, s);
+}
 // gate_up (fuse 1) and down (fuse 0): operands a, a_scale, w, w_scale, sorted_tok, expert_offset, w_odd, w_odd_scale, items, then
 // (gate_up) hq, hs or (down) y.
 int mxf_gemm_launch(const RadArgs* a, RadStream stream, int fuse) {
@@ -1222,14 +1290,7 @@ int mxf_gemm_launch(const RadArgs* a, RadStream stream, int fuse) {
     for (int q = 0; q < 2; ++q) { p.Wt[q] = (const void* const*)w[q]->data; p.Dt[q] = (const void* const*)d[q]->data; }
     const bool dec = TR <= 2 * ne;   // MXF2's rule: the decode forms up to 2 routed rows an expert
     hipStream_t s = (hipStream_t)stream;
-    if (fuse) {
-        const unsigned cg = (unsigned)((Nmax / 2 + 127) / 128);
-        if (dec) hipLaunchKernelGGL((mxf_gemm_kernel<4, 2, 2, 1, 1, 0, 0, 0, 1, 8, 0, 1>), dim3(cg, (unsigned)cap), dim3(256), 0, s, p);
-        else hipLaunchKernelGGL((mxf_gemm_kernel<4, 4, 2, 0, 0, 0, 0, 0, 1, 4, 0, 1>), dim3(cg, (unsigned)cap), dim3(128), 0, s, p);
-    } else {
-        if (dec) hipLaunchKernelGGL((mxf_gemm_kernel<4, 2, 2, 1, 1, 0, 0, 0, 0, 4, 0, 1>), dim3((unsigned)((Nmax / 16 + 7) / 8), (unsigned)cap), dim3(128), 0, s, p);
-        else hipLaunchKernelGGL((mxf_gemm_kernel<4, 4, 2, 0, 0, 0, 0, 0, 0, 4, 0, 1>), dim3((unsigned)((Nmax / 16 + 15) / 16), (unsigned)cap), dim3(128), 0, s, p);
-    }
+    mxf_launch4(p, fuse, dec, Nmax, cap, s);   // the d plane's form by R4D_MXF_D3 (the relayout reads the same env)
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 }  // namespace
@@ -1251,14 +1312,7 @@ extern "C" int r4d_mxf_eng_gemm(const void* A, const float* As, long lda, int sl
     const bool dec = TR <= 2 * ne;
     hipStream_t s = (hipStream_t)stream;
     const long Nmax = p.Nmax;
-    if (fuse) {
-        const unsigned cg = (unsigned)((Nmax / 2 + 127) / 128);
-        if (dec) hipLaunchKernelGGL((mxf_gemm_kernel<4, 2, 2, 1, 1, 0, 0, 0, 1, 8, 0, 1>), dim3(cg, (unsigned)cap), dim3(256), 0, s, p);
-        else hipLaunchKernelGGL((mxf_gemm_kernel<4, 4, 2, 0, 0, 0, 0, 0, 1, 4, 0, 1>), dim3(cg, (unsigned)cap), dim3(128), 0, s, p);
-    } else {
-        if (dec) hipLaunchKernelGGL((mxf_gemm_kernel<4, 2, 2, 1, 1, 0, 0, 0, 0, 4, 0, 1>), dim3((unsigned)((Nmax / 16 + 7) / 8), (unsigned)cap), dim3(128), 0, s, p);
-        else hipLaunchKernelGGL((mxf_gemm_kernel<4, 4, 2, 0, 0, 0, 0, 0, 0, 4, 0, 1>), dim3((unsigned)((Nmax / 16 + 15) / 16), (unsigned)cap), dim3(128), 0, s, p);
-    }
+    mxf_launch4(p, fuse, dec, Nmax, cap, s);   // the d plane's form by R4D_MXF_D3 (the relayout reads the same env)
     return hipGetLastError() == hipSuccess ? 0 : 1;
 }
 extern "C" int r4d_mxf_eng_quant_items(const void* x, void* q, float* s, int M, int K, const int* off, int nE, int topk, int* items, long stream) {
