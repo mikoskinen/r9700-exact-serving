@@ -19123,8 +19123,21 @@ TEST(d114_kvram_folded_beneath_the_tips_levers_keeps_one_process_tokens_and_reco
             fprintf(stderr, "    D114 ctl %d (a promotion's copy skipped) in d113's bed: %s\n", a.mut, caught ? "caught" : "NOT CAUGHT");
             continue;
         }
-        if (differ || kdiff || elines || bad || lrc || frc)
+        if (differ || kdiff || elines || bad || lrc || frc) {
             fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 20).c_str());
+            /* DECODE round 117 (FINDINGS DECODE NOTE 11:0x 26.11.: lso+dha failed once in a loaded full set, 2 of 9 differ, 11 verify lines
+             * differing, the tails above had none of them): the first E lines of each node and the lines just before the first */
+            for (const auto& [lg, who] : { std::pair<const std::string*, const char*>{ &llog, "leader" }, std::pair<const std::string*, const char*>{ &flog, "follower" } }) {
+                size_t at = lg->find("\nE "), shown = 0;
+                if (at != std::string::npos) {
+                    size_t b = at;
+                    for (int k = 0; k < 6 && b > 0; ++k) b = lg->rfind('\n', b - 1) == std::string::npos ? 0 : lg->rfind('\n', b - 1);
+                    fprintf(stderr, "    %s, before its first E line:\n%s\n", who, lg->substr(b, at - b).c_str());
+                }
+                for (; at != std::string::npos && shown < 12; at = lg->find("\nE ", at + 1), ++shown)
+                    fprintf(stderr, "    %s E: %s\n", who, lg->substr(at + 1, lg->find('\n', at + 1) - at - 1).c_str());
+            }
+        }
         CHECK_EQ(differ, 0);
         CHECK_EQ(lrc, 0);
         CHECK_EQ(frc, 0);
