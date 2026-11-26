@@ -1507,7 +1507,8 @@ int Mover::issue(const Swap& s, HeatEngine* heat) {
 static const char* lender_name(int lender) {
     return lender == Mover::kLendKV ? "KV cache"
          : lender == Mover::kLendArena ? "activation arena"
-         : lender == Mover::kLendDraftW ? "drafter's query-pass weights" : "drafter's expert slab";
+         : lender == Mover::kLendDraftW ? "drafter's query-pass weights"
+         : lender == Mover::kLendSlots ? "KVRAM slot cache" : "drafter's expert slab";
 }
 
 static char* align_down_ptr(char* p) {

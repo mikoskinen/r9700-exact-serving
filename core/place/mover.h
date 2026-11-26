@@ -452,7 +452,7 @@ struct MoverCounters {
  * (Mover::issue) into a free lent slot under lever SWL (fn4 place_swap_lent 1); 0 while it is off, since only fill()
  * puts a unit in a lent slot then. */
 struct LentStats {
-    static constexpr int kN = 4;
+    static constexpr int kN = 5;   /* one a lender (Mover::Lender); the dashboard reads the first four */
     int64_t  covered[kN] = {}, held[kN] = {};
     uint64_t fills[kN] = {}, fills_lf[kN] = {}, fills_hot[kN] = {};
     uint64_t drop_victim[kN] = {}, drop_reserve[kN] = {}, drop_recall[kN] = {};
@@ -553,7 +553,9 @@ public:
 
     /* kLendDraft: the drafter's own slab classes (lever DL, draft_lend_setup), lent to the trunk's
      * classes while the drafter's experts sit at their host copies. */
-    enum Lender { kLendKV = 0, kLendArena = 1, kLendDraft = 2, kLendDraftW = 3, kLenders = 4 };
+    /* kLendSlots: the KVRAM slot cache's free top slots (lever KSL, RADIANCE_KVRAM_LEND=1, tp8 loop D138; one process
+     * only), in tokens like the KV cache: a loan of T is the top floor(T / block_size) slots of every host-backed group. */
+    enum Lender { kLendKV = 0, kLendArena = 1, kLendDraft = 2, kLendDraftW = 3, kLendSlots = 4, kLenders = 5 };
 
     /* Registers the stretches a lender may ever lend; once per lender, after its memory is
      * carved. Each stretch is cut into slots of each class's stride from the top down, so a small
