@@ -163,6 +163,12 @@ __device__ __forceinline__ float mxf_cs1(const uint8_t* __restrict__ D, int kpb,
 }
 constexpr int kHS = 136;   // FUSE: LDS h row stride (bf16), 128 + 8 so the 16 token lanes of a tile spread over the banks
 
+#ifdef R4D_MXF_BENCH
+// MXF night item 2 (bench only): the decode-cost probe -- 8 x c_mxf_probe8 DEPENDENT VALU ops on every code word (8 weights a lane)
+// before its decode, value-preserving (adds 0), so the answer stays the form's and the time shows how much per-weight VALU work
+// (c_mxf_probe8 lane-ops a weight) the kernel hides at a height. 0 = off (the shipped kernel's instruction stream + one scalar test).
+__constant__ int c_mxf_probe8 = 0;
+#endif
 __device__ __forceinline__ mxf_v2i mxf_dec(unsigned w, unsigned t0, unsigned t1) {
     mxf_v2i r;
     r[0] = (int)(__builtin_amdgcn_perm(t1, t0, w & 0x07070707u) | ((w << 4) & 0x80808080u));
@@ -341,7 +347,23 @@ __device__ __forceinline__ void mxf_body(const MxfArgs& p, const uint2* __restri
                 }
 #pragma unroll
                 for (int j = 0; j < NW; ++j) {
+#ifdef R4D_MXF_BENCH
+                    unsigned wv = wq[f][j][s];
+                    for (int q = 0; q < c_mxf_probe8; ++q)   // > 0: ONE dependent chain of 8 ops a round (latency-bound)
+                        asm volatile("v_add_nc_u32 %0, 0, %0\n\tv_add_nc_u32 %0, 0, %0\n\tv_add_nc_u32 %0, 0, %0\n\tv_add_nc_u32 %0, 0, %0\n\t"
+                                     "v_add_nc_u32 %0, 0, %0\n\tv_add_nc_u32 %0, 0, %0\n\tv_add_nc_u32 %0, 0, %0\n\tv_add_nc_u32 %0, 0, %0" : "+v"(wv));
+                    if (c_mxf_probe8 < 0) {   // < 0: FOUR independent chains, 8 ops a round (throughput-bound), joined by 3 ANDs a word
+                        unsigned u1 = wv, u2 = wv, u3 = wv;
+                        for (int q = 0; q < -c_mxf_probe8; ++q)
+                            asm volatile("v_add_nc_u32 %0, 0, %0\n\tv_add_nc_u32 %1, 0, %1\n\tv_add_nc_u32 %2, 0, %2\n\tv_add_nc_u32 %3, 0, %3\n\t"
+                                         "v_add_nc_u32 %0, 0, %0\n\tv_add_nc_u32 %1, 0, %1\n\tv_add_nc_u32 %2, 0, %2\n\tv_add_nc_u32 %3, 0, %3"
+                                         : "+v"(wv), "+v"(u1), "+v"(u2), "+v"(u3));
+                        wv &= u1 & u2 & u3;
+                    }
+                    const mxf_v2i a = mxf_dec(wv, tb[j].x, tb[j].y);
+#else
                     const mxf_v2i a = mxf_dec(wq[f][j][s], tb[j].x, tb[j].y);
+#endif
 #pragma unroll
                     for (int i = 0; i < TT; ++i) {
                         mxf_v2i b;
@@ -1002,6 +1024,7 @@ extern "C" int r4d_mxf_swq_ref(const void* gu, long gp, int M, int n, void* q, l
     return hipGetLastError() == hipSuccess ? 0 : 1;
 }
 
+extern "C" int r4d_mxf_set_probe(int n8) { return hipMemcpyToSymbol(HIP_SYMBOL(c_mxf_probe8), &n8, sizeof n8) == hipSuccess ? 0 : -1; }
 extern "C" int r4d_mxf_subtest(void) {
     float* d = nullptr;
     if (hipMalloc(&d, 256 * 4) != hipSuccess) return -1;
