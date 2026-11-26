@@ -13,6 +13,12 @@
  *            row);
  *   mutant   the quarter with the WHOLE segment's wused (round 103's review finding): ranks 0..2's rows read the wrong window
  *            slots and differ; rank 3's (no rows after it) are the whole launch's.
+ *   fold4    tp8 loop P108c: add_fold4 (r4d_ds41_elem.hip) over four bf16 partials = the exact reduce-scatter's per-element fold
+ *            (acc = 0.f, += each rank's word in ascending rank, (__hip_bfloat16) once: r4d_ar_sp_rows.hip) bit for bit -- random
+ *            rows, rounding ties, cancellations to +-0, four -0 partials (+0, the fold's start), infinities, subnormals, NaNs --
+ *            at row pitches wider than n and with y aliasing the first partial; and = round 104's composite (fill, widen, add f32
+ *            four times, narrow RNE) on every non-NaN value. A mutant fold that starts from the first partial (no +0) is caught on
+ *            the four -0 partials.
  */
 #include "rad_abi.h"
 #include "rad_plugin.h"
@@ -26,8 +32,11 @@
 #include <string>
 #include <vector>
 
+#include <hip/hip_bf16.h>
+
 extern "C" int r4d_rad_ds41_attn_sparse_sink(const RadArgs*, RadStream);
 extern "C" int r4d_ds41_entry_store_nv4(const RadArgs*, RadStream);
+extern "C" int r4d_rad_add_fold4(const RadArgs*, RadStream);
 
 namespace {
 
@@ -232,6 +241,92 @@ void quarter_case(const char* name, const Fix& f, bool packed, int64_t q_pitch) 
     expect(dall == 0, name, "the four quarters together differ from the whole launch", dall, (long long)no);
 }
 
+
+/* tp8 loop P108c: the fold of four partials */
+uint16_t rs_fold(const uint16_t* v) {   /* r4d_ar_sp_rows.hip's per-element arithmetic */
+    float acc = 0.f;
+    for (int k = 0; k < 4; ++k) acc += rad_bf16_to_f32(v[k]);
+    const __hip_bfloat16 o = (__hip_bfloat16)acc;
+    uint16_t u;
+    std::memcpy(&u, &o, 2);
+    return u;
+}
+uint16_t composite(const uint16_t* v) {   /* round 104's fill / widen / add f32 / narrow (r4d_common.h f32_to_bf16) */
+    float acc = 0.f;
+    for (int k = 0; k < 4; ++k) acc = acc + rad_bf16_to_f32(v[k]);
+    uint32_t u;
+    std::memcpy(&u, &acc, 4);
+    return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+uint16_t no_zero_start(const uint16_t* v) {   /* MUTANT: the fold from the first partial */
+    float acc = rad_bf16_to_f32(v[0]);
+    for (int k = 1; k < 4; ++k) acc += rad_bf16_to_f32(v[k]);
+    const __hip_bfloat16 o = (__hip_bfloat16)acc;
+    uint16_t u;
+    std::memcpy(&u, &o, 2);
+    return u;
+}
+bool is_nan16(uint16_t h) { return (h & 0x7fffu) > 0x7f80u; }
+
+void fold4_case(const char* name, uint32_t seed, int64_t M, int64_t n, int64_t pitch, bool alias) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::uniform_int_distribution<int> pct(0, 99);
+    std::vector<std::vector<uint16_t>> p(4, std::vector<uint16_t>((size_t)(M * pitch), 0x7e7e));
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t i = 0; i < n; ++i) {
+            const int kind = pct(rng);
+            for (int k = 0; k < 4; ++k) {
+                float v = nd(rng) * (kind < 5 ? 1e-38f : kind < 10 ? 3e38f : 1.0f);
+                uint16_t h = rad_f32_to_bf16(v);
+                if (kind >= 10 && kind < 15) h = 0x8000u;                                   /* four -0 */
+                if (kind >= 15 && kind < 18) h = k == 0 ? 0x7f80u : h;                      /* +inf in one */
+                if (kind == 18) h = k == 1 ? 0xffc1u : h;                                   /* a NaN */
+                if (kind == 19) h = (k & 1) ? (uint16_t)(p[0][(size_t)(m * pitch + i)] ^ 0x8000u) : p[0][(size_t)(m * pitch + i)];   /* cancels */
+                if (kind >= 20 && kind < 25) h = (uint16_t)(0x3f80u + (pct(rng) & 7));    /* near 1: ties */
+                p[(size_t)k][(size_t)(m * pitch + i)] = h;
+            }
+        }
+    std::vector<uint16_t> want((size_t)(M * n)), comp((size_t)(M * n)), mut((size_t)(M * n));
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t i = 0; i < n; ++i) {
+            const uint16_t v[4] = { p[0][(size_t)(m * pitch + i)], p[1][(size_t)(m * pitch + i)], p[2][(size_t)(m * pitch + i)],
+                                    p[3][(size_t)(m * pitch + i)] };
+            want[(size_t)(m * n + i)] = rs_fold(v);
+            comp[(size_t)(m * n + i)] = composite(v);
+            mut[(size_t)(m * n + i)] = no_zero_start(v);
+        }
+    std::vector<uint16_t> y((size_t)(M * pitch), 0x5555);
+    uint16_t* yp = alias ? p[0].data() : y.data();
+    RadTensor t[5] = { tens(p[0].data(), RAD_BF16, { M, n }, pitch), tens(p[1].data(), RAD_BF16, { M, n }, pitch),
+                       tens(p[2].data(), RAD_BF16, { M, n }, pitch), tens(p[3].data(), RAD_BF16, { M, n }, pitch),
+                       tens(yp, RAD_BF16, { M, n }, pitch) };
+    RadParam pr[3] = { pint("M", M), pint("n", n), pstr("dtype", "bf16") };
+    RadArgs a{};
+    a.t = t;
+    a.n_t = 5;
+    a.p = pr;
+    a.n_p = 3;
+    expect(r4d_rad_add_fold4(&a, nullptr) == RAD_OK, name, "add_fold4 launch");
+    int64_t d = 0, dc = 0, nn = 0, dm = 0, pad = 0;
+    for (int64_t m = 0; m < M; ++m) {
+        for (int64_t i = 0; i < n; ++i) {
+            const uint16_t g = yp[(size_t)(m * pitch + i)], w = want[(size_t)(m * n + i)];
+            d += g != w;
+            if (!is_nan16(w)) dc += comp[(size_t)(m * n + i)] != w;
+            else ++nn;
+            dm += mut[(size_t)(m * n + i)] != w;
+        }
+        if (!alias)
+            for (int64_t i = n; i < pitch; ++i) pad += y[(size_t)(m * pitch + i)] != 0x5555;
+    }
+    expect(d == 0, name, "add_fold4 differs from the reduce-scatter's fold", d, M * n);
+    expect(dc == 0, name, "the composite differs from the reduce-scatter's fold on a non-NaN value", dc, M * n - nn);
+    expect(nn > 0, name, "the fixture holds no NaN fold", nn, 0);
+    expect(dm > 0, name, "MUTANT (the fold from the first partial) not caught", dm, 0);
+    expect(pad == 0, name, "add_fold4 wrote past n in a row", pad, 0);
+}
+
 }  // namespace
 
 int main() {
@@ -255,6 +350,10 @@ int main() {
         const Fix f = make(104, 4, 200, 2999, 0);
         quarter_case("scalar kernel, 200 rows (4 x 50), ratio 4", f, false, (int64_t)f.H * kD + 2);
     }
-    std::printf("ds41 RSA quarter attention: %d checks, %d failure(s)\n", g_check, g_fail);
+    /* tp8 loop P108c: the fold of four partials (rows of 5120 at pitch 5120 / wider, y aliasing the first partial) */
+    fold4_case("add_fold4, 64 x 5120", 201, 64, 5120, 5120, false);
+    fold4_case("add_fold4, 33 x 1000 at pitch 1040", 202, 33, 1000, 1040, false);
+    fold4_case("add_fold4, 64 x 5120, y = a", 203, 64, 5120, 5120, true);
+    std::printf("ds41 RSA quarter attention + fold: %d checks, %d failure(s)\n", g_check, g_fail);
     return g_fail ? 1 : 0;
 }
