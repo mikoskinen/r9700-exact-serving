@@ -54,7 +54,11 @@ std::vector<std::string> engine_env(const std::vector<std::string>& more = {}) {
     std::vector<std::string> e = { "ROCR_VISIBLE_DEVICES=99", "RADIANCE_HOST_VRAM_MIB=512",
                                    "OMP_WAIT_POLICY=passive", "OMP_NUM_THREADS=2",
                                    std::string("RADIANCE_HOME=") + RAD_E2E_HOME,
-                                   "RADIANCE_PP_CONNECT_MS=60000", "RADIANCE_PP_DEAD_MS=2000" };
+                                   "RADIANCE_PP_CONNECT_MS=60000", "RADIANCE_PP_DEAD_MS=2000",
+                                   /* VRAM audit 26.11. (74e4dc2b, lever VEF): a KV token cap below --max-model-len stops the start
+                                    * unless this is set; the host world's cards cap on purpose in several cases (120 MiB followers,
+                                    * 262,144-token contexts on 512 MiB) -- tp8 loop D149, DECODE round 121 */
+                                   "RADIANCE_KV_CAP_SHORT_OK=1" };
     e.insert(e.end(), more.begin(), more.end());
     /* tp8 loop P97 round 91 (a sweep knob, tests only): RAD_E2E_ENGINE_ENV="K=V K2=V2" is appended to every engine's env (both nodes), e.g.
      * RADIANCE_DEBUG_PP_INFLIGHT=1 over every pair bed; unset = as before */
@@ -677,10 +681,7 @@ TEST(a_follower_with_a_smaller_cache_caps_the_leaders_and_the_recording_holds) {
     const std::vector<std::string> big = { "--max-model-len", "65536" };
     const std::string ref = record_single(d / "single", big);
     REQUIRE(!ref.empty());
-    /* VRAM audit 26.11. (74e4dc2b, lever VEF): a KV token cap below --max-model-len now stops the start unless
-     * RADIANCE_KV_CAP_SHORT_OK=1 -- this case caps on purpose, so both nodes take it (tp8 loop D149, DECODE round 121) */
-    const PipeRun pr = record_pipeline(d / "pp", "0,2", { "RADIANCE_HOST_VRAM_MIB=120", "RADIANCE_KV_CAP_SHORT_OK=1" }, big, big,
-                                       { "RADIANCE_KV_CAP_SHORT_OK=1" });
+    const PipeRun pr = record_pipeline(d / "pp", "0,2", { "RADIANCE_HOST_VRAM_MIB=120" }, big, big);
     CHECK_EQ(pr.leader, 0);
     CHECK_EQ(pr.follower, 0);
     /* Review F1: both cap before the carve, at the follower's count, and rendezvous 2 found every
@@ -7471,13 +7472,10 @@ TEST(lane_steps_issued_ahead_of_the_collect_serve_and_record_what_one_process_do
 TEST(kv_placed_remake_retries_then_keeps_the_pool) {
     REQUIRE(world().ok);
     const std::vector<std::string> big = { "--max-model-len", "262144" };
-    /* VRAM audit 26.11. (74e4dc2b, lever VEF): a KV token cap below --max-model-len stops the start unless
-     * RADIANCE_KV_CAP_SHORT_OK=1; the host world's card caps 262,144 here, as before (tp8 loop D149, DECODE round 121) */
-    const std::vector<std::string> short_ok = { "RADIANCE_KV_CAP_SHORT_OK=1" };
     std::vector<std::vector<int32_t>> ref;
     {
         Serving one;
-        REQUIRE(one.start("", cat({ "--max-num-seqs", "6" }, big), short_ok));
+        REQUIRE(one.start("", cat({ "--max-num-seqs", "6" }, big)));
         ref = lane_set(one.port);
         kill(one.lead.child.pid, SIGTERM);
         CHECK_EQ(one.lead.finish(60), 0);
@@ -7486,7 +7484,7 @@ TEST(kv_placed_remake_retries_then_keeps_the_pool) {
         const std::vector<std::string> kvp = { "RADIANCE_KV_PLACED=1", "RADIANCE_KV_PLACED_TEST_MIB=48",
                                                std::string("RADIANCE_KV_PLACED_TEST_FAIL=") + fail };
         Serving pp;
-        REQUIRE(pp.start("1,3", cat(lane_shape(2), big), cat(cat(kSplitEnv, kvp), short_ok)));
+        REQUIRE(pp.start("1,3", cat(lane_shape(2), big), cat(kSplitEnv, kvp)));
         const std::vector<std::vector<int32_t>> got = lane_set(pp.port);
         kill(pp.lead.child.pid, SIGTERM);
         CHECK_EQ(pp.lead.finish(60), 0);
