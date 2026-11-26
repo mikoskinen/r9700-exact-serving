@@ -86,6 +86,29 @@ inline bool spm_ok(const std::vector<Seg>& sg, int64_t T, int64_t pmm_min, int64
     return true;
 }
 
+/* Lever MX1 IN PROCESS (tp8 loop D153, DECODE round 123): fn4 ds41_bi + 64 = DRAFTER lever MX1 (RADIANCE_DS41_MX1, 97ff0a86) on a
+ * taken pieces value (low bits 2 / 4 / 6 / 7, with + 8 / 16 / 32 as they are taken alone): an MXFP4 a8 layer's decode segment runs
+ * its MoE in pieces of up to the start's RADIANCE_DS41_MX1 rows, or kBiBand (48) when that is unset, instead of kBiMoe (16). The
+ * values ds41_bi took before (0, 1 .. 7, 9 .. 15 with BIW, 23, 31 with BIW, 55, 63 with BIW) keep their rule. */
+constexpr int kBiMx1 = 64;
+inline bool bi_pieces_value(int v) { const int lo = v & 7; return lo == 2 || lo == 4 || lo == 6 || lo == 7; }
+inline bool bi_value_ok(int v, bool bi_ok, bool biw_ok) {
+    if (v >= 0 && (v & kBiMx1)) {
+        const int b = v & ~kBiMx1;
+        return b > 0 && bi_pieces_value(b) && bi_value_ok(b, bi_ok, biw_ok);
+    }
+    return v == 0 || (v >= 1 && v <= 7 && bi_ok) || (v >= 9 && v <= 15 && bi_ok && biw_ok) || (v == 7 + 16 && bi_ok) ||
+           (v == 7 + 8 + 16 && bi_ok && biw_ok) || (v == 7 + 16 + 32 && bi_ok) || (v == 7 + 8 + 16 + 32 && bi_ok && biw_ok);
+}
+/* The decode piece rows step_bi uses at a layer: `piece0` (kBiMoe in a pieces mode, else whole); MX1 -- the start's rows
+ * (`env_rows` > 0) or the switch bit (`sw` & kBiMx1: `band` rows) -- raises it at an MXFP4 a8 layer (`expert_mx`) that is not a
+ * PSK-cut layer (`cut`), in a pieces mode only. */
+inline int64_t mx1_piece(int64_t piece0, bool pieces_mode, int64_t env_rows, int sw, bool expert_mx, bool cut, int64_t band) {
+    if (!pieces_mode || !expert_mx || cut) return piece0;
+    const int64_t r = env_rows > 0 ? env_rows : (sw >= 0 && (sw & kBiMx1)) ? band : 0;
+    return r > piece0 ? r : piece0;
+}
+
 }   // namespace ds41pmm
 
 #endif

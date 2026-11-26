@@ -3106,6 +3106,7 @@ static std::atomic<long long> g_pmt_twin{0};   /* lever PMT: joined passes that 
  * row's bytes are its non-SP bytes (P20), with_rows' quarter ops are row-wise (pseudo-segment of cur->front(): GEMMs, norms,
  * mhc, quantisers, the Engram lookup by precomputed ids), the MoE as PMT. 7 + 16 keeps PMT alone; 32 without 16 is refused. */
 static constexpr int kBiSpm = 32;
+static_assert(kBiPmt == 16 && kBiSpm == 32 && ds41pmm::kBiMx1 == 64, "ds41pmm::bi_value_ok spells ds41_bi's bits out");   /* D153 */
 static bool spm_live() { return pmt_live() && (g_sw_bi.load(std::memory_order_relaxed) & kBiSpm) != 0; }
 static std::atomic<long long> g_spm_steps{0}, g_spm_prompts{0};   /* lever SPM: multi-prompt steps planned SP (rank 0's) */
 static std::atomic<long long> g_pmm_steps{0}, g_pmm_merged{0};   /* lever PMM: steps with a merged pass; passes saved (layer 0) */
@@ -3967,16 +3968,11 @@ extern "C" int rad_fn4_accepts(const char* name, int value) {
                                               * that never declared it (the pipeline's follower: no drafter) takes the value and
                                               * issues as before (rad_fn4_value reports what the issue reads: hs_now) */
         return value == 0 || (value == 1 && !g_sw_hs_bad.load(std::memory_order_relaxed)) ? 1 : -1;
-    if (!std::strcmp(name, "ds41_bi"))   /* 5 / 6: lever A9 (one MoE all-reduce a segmented step); 7: lever PMM */
-        return value == 0 || (value >= 1 && value <= 7 && g_sw_bi_ok.load(std::memory_order_relaxed)) ||
-               (value >= 9 && value <= 15 && g_sw_bi_ok.load(std::memory_order_relaxed) &&
-                g_sw_biw_ok.load(std::memory_order_relaxed)) ||   /* + 8: lever BIW (with BI on, a twin declared) */
-               (value == 7 + kBiPmt && g_sw_bi_ok.load(std::memory_order_relaxed)) ||   /* lever PMT: PMM + the twins kept */
-               (value == 7 + 8 + kBiPmt && g_sw_bi_ok.load(std::memory_order_relaxed) &&
-                g_sw_biw_ok.load(std::memory_order_relaxed)) ||
-               (value == 7 + kBiPmt + kBiSpm && g_sw_bi_ok.load(std::memory_order_relaxed)) ||   /* lever SPM (D150) */
-               (value == 7 + 8 + kBiPmt + kBiSpm && g_sw_bi_ok.load(std::memory_order_relaxed) &&
-                g_sw_biw_ok.load(std::memory_order_relaxed)) ? 1 : -1;
+    if (!std::strcmp(name, "ds41_bi"))   /* 5 / 6: lever A9 (one MoE all-reduce a segmented step); 7: lever PMM; + 8 lever BIW (with BI
+                                            * on, a twin declared); 23 / 31 lever PMT; 55 / 63 lever SPM (D150); + 64 on a pieces value:
+                                            * lever MX1 in process (D153) -- the rule is ds41pmm::bi_value_ok (tests/ds41_pmm_test.cpp) */
+        return ds41pmm::bi_value_ok(value, g_sw_bi_ok.load(std::memory_order_relaxed) != 0,
+                                    g_sw_biw_ok.load(std::memory_order_relaxed) != 0) ? 1 : -1;
     if (!std::strcmp(name, "ds41_psk"))   /* 4 (lever PSK-CR): tail-only anchors, design 2 here */
         return value == 0 || (value == 1 && g_sw_psk_ok.load(std::memory_order_relaxed)) ||
                ((value == 2 || value == 3 || value == 4) && g_sw_psk2_ok.load(std::memory_order_relaxed)) ? 1 : -1;
@@ -14916,9 +14912,11 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
         {   /* ds41_bi 2 / 4 / 6: the decode segment in pieces within the EXL3 decode band; 5 / 6 (lever A9): one all-reduce */
             const int biv = bi_now();
             const int64_t piece0 = bi_pieces(biv) ? kBiMoe : ((int64_t)1 << 40);
-            /* lever MX1: an MXFP4 a8 layer's decode segment in pieces of up to mx1_rows() (rule A, see mx1_rows) */
-            const bool mx1 = bi_pieces(biv) && mx1_rows() > 0 && L.moe.c.expert_mx && !cut;
-            const int64_t piece = mx1 ? std::max(piece0, mx1_rows()) : piece0;
+            /* lever MX1: an MXFP4 a8 layer's decode segment in pieces of up to mx1_rows() (rule A, see mx1_rows); tp8 loop D153: or
+             * of up to kBiBand rows while fn4 ds41_bi carries + 64 (ds41pmm::kBiMx1, in process on both nodes) */
+            const int64_t piece = ds41pmm::mx1_piece(piece0, bi_pieces(biv), mx1_rows(), g_sw_bi.load(std::memory_order_relaxed),
+                                                     L.moe.c.expert_mx, cut, kBiBand);
+            const bool mx1 = piece > piece0;
             if (mx1 && l == 0 && rad_rank(x) == 0)
                 for (const BiSeg& s : sg)
                     if (s.dec && s.n > piece0) {
@@ -14927,10 +14925,11 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                         g_mx1_rows.fetch_add(s.n, std::memory_order_relaxed);
                         g_mx1_saved.fetch_add(sv, std::memory_order_relaxed);
                         if (n == 1 || n % 512 == 0)
-                            fprintf(stderr, "radiance: deepseek41: lever MX1 (RADIANCE_DS41_MX1=%lld): %lld decode segments of %lld .. %lld "
-                                            "rows ran their MXFP4 MoE in pieces of <= %lld rows (%lld rows in all, %lld MoE passes fewer "
-                                            "a layer in all; this one %lld rows)\n",
-                                    (long long)mx1_rows(), n, (long long)piece0 + 1, (long long)kBiBand, (long long)piece,
+                            fprintf(stderr, "radiance: deepseek41: lever MX1 (RADIANCE_DS41_MX1=%lld, fn4 ds41_bi %d; tp8 loop D153): %lld decode "
+                                            "segments of %lld .. %lld rows ran their MXFP4 MoE in pieces of <= %lld rows (%lld rows in all, "
+                                            "%lld MoE passes fewer a layer in all; this one %lld rows)\n",
+                                    (long long)mx1_rows(), g_sw_bi.load(std::memory_order_relaxed), n, (long long)piece0 + 1,
+                                    (long long)kBiBand, (long long)piece,
                                     g_mx1_rows.load(std::memory_order_relaxed), g_mx1_saved.load(std::memory_order_relaxed),
                                     (long long)s.n);
                     }
