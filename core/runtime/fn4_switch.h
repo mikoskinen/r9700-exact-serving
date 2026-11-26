@@ -891,6 +891,21 @@
  *                   BOTH nodes (each node's own passes; the follower takes the leader's request); 0 = today; unset = the start's
  *                   RADIANCE_STAGE_NOYIELD (1 = on, else 0). Read at every armed pass's start. A pass the stager does not arm (every
  *                   pass with all experts on the card, e.g. EXL3 2.25 on the pair) takes no hold either way.
+ *   arena_hold      core, the two-node LEADER and one process (tp8 loop D151, lever ALH, DECODE round 122; 133 here, after
+ *                   stage_noyield): H = 1 .. 60000 --
+ *                   the activation arena's loan to the expert slab regrows H ms after the last step larger than today's (the floor
+ *                   falls to the latest step's level), instead of the start's RADIANCE_ARENA_HOLD_MS (unset: 2000 ms); a step whose
+ *                   prompt continues (a long prompt's next chunk follows) keeps today's hold, so a chunked prompt does not recall the
+ *                   slab at every chunk. Why (M START 48 26.11., the MXFP4 pair at c16 / c32, read-only logs): the cells are LEADER-
+ *                   bound (rank 0 in parts 95-99 %, the follower 69-75 % working) and the leader's decode lane step follows its slab:
+ *                   in BG-free windows c32 58 ms at ~5,870 slab units a rank, 78 at ~5,620, 88-98 at ~5,400 (c16 39 / 49 / 70-75); a
+ *                   1.0-1.6k-row BG newcomer's step lends 1.07 GiB (lever SA's ring, stage_short) or 2.09 GiB instead of the decode
+ *                   rung's 3.06-3.50, and the 2 s hold after each BG head / tail release keeps the slab cut 71-77 % of a cell at a
+ *                   newcomer every ~1.6 s. Placement only (rule A): a unit's bytes are the same in the slab and in the pool; a
+ *                   regrow's fills wait on the compute gate (Mover::record_gate) and a recall drains both streams, as today.
+ *                   0 = today; unset = the start's RADIANCE_ARENA_ALH_MS (H, else 0). A follower (lever FAL's arena) keeps today's hold: its passes carry no prompt plan to tell a
+ *                   continuing chunk; it is not handed over.
+ *                   Read at every lane step's end (Engine::arena_tick).
  *   pp_wait_steal  scheduler, the two-node LEADER (tp8 loop P65, lever WST; 121 here, after pp_long_bg): D = 1 .. 8 -- a decode
  *                   lane's plan first takes FRESH waiting requests (never planned, nothing looked up or held) from the other decode
  *                   lanes' queues while it has a free card for each and the two lanes' live counts (running + waiting) stay within D
@@ -1262,7 +1277,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kRouteCopyOv, kDs41Wmk, kDs41Moe1, kSchedTailGrid, kDraftDcap, kDraftDcapN, kExl3Dng, kDs41F32Dec,
               kExl3Xr, kSchedTailInner, kStageLone, kDraftCostAge, kDraftShortBlk, kDs41Prefetch, kDs41AttnDec, kDs41Sphc,
               kDs41SphcAttn, kDs41SphcSeg, kPpBgRoom, kPpBgJoinMs, kDs41Twin, kDs41Tsk, kDraftHeadCut,
-              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kPpWaitSteal, kPpBgRestore, kPpSnapHead, kPcKeep, kSchedBiSrpt, kTapeCap, kPcUnrest, kPcEntry, kPpDha, kPpKvf, kPpLbp, kStageNoyield, kSwitches };
+              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kPpWaitSteal, kPpBgRestore, kPpSnapHead, kPcKeep, kSchedBiSrpt, kTapeCap, kPcUnrest, kPcEntry, kPpDha, kPpKvf, kPpLbp, kStageNoyield, kArenaHold, kSwitches };
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
  * runs (note_sched). */
 bool sched_switch(int i);
@@ -1562,6 +1577,14 @@ int  stage_noyield();
 /* tp8 loop D148 (lever EKP in process): stage_noyield's value = SNY's bit 0 + 2 x EKP's mode (0 .. 2) */
 inline int stage_noyield_sny(int v) { return v > 0 ? v & 1 : 0; }
 inline int stage_noyield_ekp(int v) { return v > 0 ? (v >> 1) & 3 : 0; }
+/* tp8 loop D151 (arena_hold, lever ALH): the switch once set, else RADIANCE_ARENA_ALH_MS at start (H 1 .. 60000; anything else 0) --
+ * 0 = today: the start's RADIANCE_ARENA_HOLD_MS, else 2000 ms. */
+int  arena_hold();
+/* Lever ALH's floor rule (Engine::arena_tick), pure: the hold in ns a floor set at a step whose prompt continues (`more`) or
+ * not keeps -- the switch's H ms for a step whose prompt does not continue, else `today_ns` (the start's hold). */
+inline uint64_t alh_hold_ns(int sw, bool more, uint64_t today_ns) {
+    return sw > 0 && sw <= 60000 && !more ? (uint64_t)sw * 1000000ull : today_ns;
+}
 /* Lever TI: the plugin's source of a CONV group's window at a row inside a step (rad_ckpt_conv_src): for rank `rank`, the
  * device address of the step's mapped token ids (one i32 a row, in the batch's row order) and the window's ids `ctx`
  * (conv_width - 1). 1 when a plugin serves it, else 0. */
