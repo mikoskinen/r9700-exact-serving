@@ -1543,6 +1543,9 @@ inline int  lbp_cap(int v) { return v > 0 ? (v >> 3) & 3 : 0; }
  * unset, is 0 = today). Each node's own, read at every armed prefill-stager pass (Ctx::run_step): 1 = that pass's collectives take no
  * link hold, so the stager's copy lists never pause for them (stage_link_hold, runtime/stager.h). */
 int  stage_noyield();
+/* tp8 loop D148 (lever EKP in process): stage_noyield's value = SNY's bit 0 + 2 x EKP's mode (0 .. 2) */
+inline int stage_noyield_sny(int v) { return v > 0 ? v & 1 : 0; }
+inline int stage_noyield_ekp(int v) { return v > 0 ? (v >> 1) & 3 : 0; }
 /* Lever TI: the plugin's source of a CONV group's window at a row inside a step (rad_ckpt_conv_src): for rank `rank`, the
  * device address of the step's mapped token ids (one i32 a row, in the batch's row order) and the window's ids `ctx`
  * (conv_width - 1). 1 when a plugin serves it, else 0. */

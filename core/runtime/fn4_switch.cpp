@@ -2363,9 +2363,11 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kStageNoyield) {      /* tp8 loop R107 SNY: each node's own, read at every armed stager pass */
-        if (v < 0 || v > 1) {
+        if (v < 0 || v > 5) {      /* + 2 x M: lever EKP's mode M (tp8 loop D148, DECODE round 120) */
             if (err) *err = "stage_noyield takes 0 (today) or 1 (lever SNY, tp8 loop R107: in a pass the prefill stager armed, a "
-                            "collective takes no link hold, so the stager's copy lists never pause while it runs; set on both nodes)";
+                            "collective takes no link hold, so the stager's copy lists never pause while it runs; set on both nodes), "
+                            "+ 2 x M for lever EKP's mode M 1 / 2 (tp8 loop D148: the early layers kept across decode passes / and "
+                            "across the leader's tail parts; RADIANCE_STAGE_KEEP_EARLY's modes, in process): 0 .. 5";
             return false;
         }
         return true;
