@@ -1365,19 +1365,19 @@ TEST(stage_noyield_follows_the_leaders_request_after_pp_lbp) {
     CHECK_EQ(fn4::stage_noyield(), 0);
 }
 
-/* tp8 loop D151 (lever ALH in process, DECODE round 122): arena_hold is switch 133, after stage_noyield, the last; the leader's (one
- * process's) arena -- not handed to the follower, not a scheduler switch; 0 .. 60000 taken, -1 / 60001 refused by name; unset it is 0
+/* tp8 loop D151 (lever ALH in process, DECODE round 122): arena_hold is switch 133, after stage_noyield, the last; each node's own arena
+ * (a follower switch, handed over like stage_noyield: the follower's lever FAL arena; not a scheduler switch); 0 .. 60000 taken, -1 / 60001 refused by name; unset it is 0
  * (today: the start's RADIANCE_ARENA_HOLD_MS, else 2000 ms); the leader's request sets it and 0 clears it. The floor rule
  * (fn4::alh_hold_ns, Engine::arena_tick): H ms for a floor a step whose prompt does not continue set, today's hold for one a continuing
  * prompt set, and today's hold for every floor at 0. */
-TEST(arena_hold_is_the_leaders_switch_after_stage_noyield_and_its_floor_rule) {
+TEST(arena_hold_follows_the_leaders_request_after_stage_noyield_and_its_floor_rule) {
     const int i = fn4::switch_index("arena_hold");
     REQUIRE(i == (int)fn4::kArenaHold);
     CHECK_EQ(i, 133);
     CHECK_EQ(i, (int)fn4::kStageNoyield + 1);
     CHECK_EQ(i + 1, (int)fn4::kSwitches);
     CHECK(std::string(fn4::switch_name(i)) == "arena_hold");
-    CHECK(!fn4::follower_switch(i));
+    CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
     std::string e;
     for (int v : { 0, 1, 100, 300, 2000, 60000 }) CHECK(fn4::check("arena_hold", v, &e));
@@ -1406,17 +1406,25 @@ TEST(arena_hold_is_the_leaders_switch_after_stage_noyield_and_its_floor_rule) {
     int sw[fn4::kSwitches];
     count[(size_t)i] = 1;
     value[(size_t)i] = 100;
-    CHECK_EQ(fn4::follow(count.data(), value.data(), fn4::kSwitches, taken.data(), &skipped), 0);   /* not the follower's */
+    CHECK_EQ(fn4::follow(count.data(), value.data(), fn4::kSwitches, taken.data(), &skipped), 1);   /* the follower takes it */
+    CHECK(skipped.empty());
+    (void)fn4::apply_pending(1, sw);
+    CHECK_EQ(fn4::arena_hold(), 100);
+    count[(size_t)i] = 2;
+    value[(size_t)i] = 0;
+    CHECK_EQ(fn4::follow(count.data(), value.data(), fn4::kSwitches, taken.data(), &skipped), 1);
+    (void)fn4::apply_pending(2, sw);
+    CHECK_EQ(fn4::arena_hold(), 0);
     std::string why;
     CHECK(fn4::request("arena_hold", 100, &why));   /* the leader's request path */
-    (void)fn4::apply_pending(1, sw);
+    (void)fn4::apply_pending(3, sw);
     CHECK_EQ(fn4::arena_hold(), 100);
     CHECK_EQ(fn4::value(i), 100);
     CHECK(fn4::state_json().find("\"arena_hold\": 100") != std::string::npos);
     CHECK(!fn4::request("arena_hold", 60001, &why));
     CHECK_EQ(fn4::arena_hold(), 100);
     CHECK(fn4::request("arena_hold", 0, &why));
-    (void)fn4::apply_pending(2, sw);
+    (void)fn4::apply_pending(4, sw);
     CHECK_EQ(fn4::arena_hold(), 0);
 }
 

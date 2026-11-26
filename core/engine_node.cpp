@@ -2632,8 +2632,14 @@ int Engine::fol_arena_step(const RadBatch* b, bool stage) {
     const int level = arena_level(need);
     const uint64_t now = rad_mono_ns();
     arena_last_ = arena_rows_[(size_t)level];
-    /* lever ALH (tp8 loop D151): a follower keeps today's hold (its passes carry no prompt plan to tell a continuing chunk) */
-    if (arena_last_ >= arena_floor_) { arena_floor_ = arena_last_; arena_floor_ns_ = now; arena_floor_more_ = true; arena_floor_more_ns_ = now; }
+    /* lever ALH (tp8 loop D151): a follower's passes carry no prompt plan, so a FULL-PLAN pass (a long prompt's chunk: level 0) stands
+     * for a continuing prompt and keeps today's hold; a smaller one (a BG newcomer's body, <= the span level) takes fn4 arena_hold */
+    if (arena_last_ >= arena_floor_) {
+        arena_floor_ = arena_last_;
+        arena_floor_ns_ = now;
+        arena_floor_more_ = level == 0;
+        if (arena_floor_more_) arena_floor_more_ns_ = now;
+    }
     ++fola_passes_;
     if (level != 0) ++fola_small_;
     bool armed = false;

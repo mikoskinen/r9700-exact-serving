@@ -891,8 +891,7 @@
  *                   BOTH nodes (each node's own passes; the follower takes the leader's request); 0 = today; unset = the start's
  *                   RADIANCE_STAGE_NOYIELD (1 = on, else 0). Read at every armed pass's start. A pass the stager does not arm (every
  *                   pass with all experts on the card, e.g. EXL3 2.25 on the pair) takes no hold either way.
- *   arena_hold      core, the two-node LEADER and one process (tp8 loop D151, lever ALH, DECODE round 122; 133 here, after
- *                   stage_noyield): H = 1 .. 60000 --
+ *   arena_hold      core, BOTH nodes (tp8 loop D151, lever ALH, DECODE round 122; 133 here, after stage_noyield): H = 1 .. 60000 --
  *                   the activation arena's loan to the expert slab regrows H ms after the last step larger than today's (the floor
  *                   falls to the latest step's level), instead of the start's RADIANCE_ARENA_HOLD_MS (unset: 2000 ms); a step whose
  *                   prompt continues (a long prompt's next chunk follows) keeps today's hold, so a chunked prompt does not recall the
@@ -903,9 +902,12 @@
  *                   rung's 3.06-3.50, and the 2 s hold after each BG head / tail release keeps the slab cut 71-77 % of a cell at a
  *                   newcomer every ~1.6 s. Placement only (rule A): a unit's bytes are the same in the slab and in the pool; a
  *                   regrow's fills wait on the compute gate (Mover::record_gate) and a recall drains both streams, as today.
- *                   0 = today; unset = the start's RADIANCE_ARENA_ALH_MS (H, else 0). A follower (lever FAL's arena) keeps today's hold: its passes carry no prompt plan to tell a
- *                   continuing chunk; it is not handed over.
- *                   Read at every lane step's end (Engine::arena_tick).
+ *                   0 = today; unset = the start's RADIANCE_ARENA_ALH_MS (H, else 0; set it on BOTH nodes: the rendezvous compares
+ *                   env). A follower (lever FAL's arena) takes the leader's request; its passes carry no prompt plan, so there a
+ *                   full-plan pass (a long prompt's chunk) keeps today's hold and a smaller one (a BG newcomer's body) takes H. At
+ *                   --pp-cut 10,32 (START 49) the FOLLOWER binds c16 / c32 (in parts 95-99.7 %, the leader 51-55 % during BG) and its
+ *                   loan sits at the 2,112 level's 2.28 GiB instead of 3.25-3.79 most of a cell. Read at every lane step's / follower
+ *                   pass's end (Engine::arena_tick).
  *   pp_wait_steal  scheduler, the two-node LEADER (tp8 loop P65, lever WST; 121 here, after pp_long_bg): D = 1 .. 8 -- a decode
  *                   lane's plan first takes FRESH waiting requests (never planned, nothing looked up or held) from the other decode
  *                   lanes' queues while it has a free card for each and the two lanes' live counts (running + waiting) stay within D

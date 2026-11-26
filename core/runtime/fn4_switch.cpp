@@ -986,7 +986,7 @@ int stage_noyield() {   /* tp8 loop R107, lever SNY (each node's own, read at ev
     const int v = st().val[kStageNoyield].load(std::memory_order_acquire);
     return v >= 0 ? v : env_stage_noyield();
 }
-int arena_hold() {   /* tp8 loop D151, lever ALH (the leader's / one process's arena, read at every step's end) */
+int arena_hold() {   /* tp8 loop D151, lever ALH (each node's own arena, read at every step's / pass's end) */
     const int v = st().val[kArenaHold].load(std::memory_order_acquire);
     return v >= 0 ? v : env_arena_hold();
 }
@@ -2401,11 +2401,11 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         }
         return true;
     }
-    if (i == kArenaHold) {         /* tp8 loop D151 ALH: the leader's (one process's) arena, read at every step's end */
+    if (i == kArenaHold) {         /* tp8 loop D151 ALH: each node's own arena loan, read at every step's / pass's end */
         if (v < 0 || v > 60000) {
             if (err) *err = "arena_hold takes 0 (today: the start's RADIANCE_ARENA_HOLD_MS, else 2000 ms) or H 1 .. 60000 (lever ALH, "
                             "tp8 loop D151: the activation arena's loan to the expert slab regrows H ms after the last larger step; a "
-                            "step whose prompt continues keeps today's hold; the leader's arena, a follower keeps today's)";
+                            "step whose prompt continues (a follower: a full-plan pass) keeps today's hold; set on both nodes)";
             return false;
         }
         return true;
@@ -2645,6 +2645,7 @@ bool follower_switch(int i) {
            i == kTapeCap ||        /* tp8 loop D101: each node's own ranks' tape LRUs */
            i == kPpKvf ||          /* tp8 build lane KVF: each node's own KV-copy check CRC */
            i == kStageNoyield ||   /* tp8 loop R107 SNY: each node's own armed stager passes */
+           i == kArenaHold ||      /* tp8 loop D151 ALH: each node's own arena loan (the follower's under lever FAL) */
            i == kSampleNarrow ||   /* DRAFTER round 79 (lever SNW): each node's own sampler */
            i == kPpTbandBound ||   /* tp8 loop D65: the leader's judge and the follower's load report, one window */
            i == kPpSegSet;         /* tp8 loop D33: likewise */
