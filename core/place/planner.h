@@ -186,6 +186,12 @@ int place_shadow_slots();
  * out of range (said once): today's order. Placement only: which tier a unit's bytes are read from, never what a kernel computes. */
 int place_body_layers();
 
+/* tp8 loop P124 (lever BLP, PREFILL round 108): RADIANCE_HEAT_BODY_PIN=1 (read at each call: set at start) -> the layer count
+ * RADIANCE_PLACE_BODY_LAYERS names (HeatParams::body_pin_layers): the heat engine then never demotes a routed unit of those
+ * layers and keeps promoting them while any is off the card, so lever BLR's initial residency survives decode. Unset, 0, a bad
+ * value or no RADIANCE_PLACE_BODY_LAYERS (said once): 0 = today. Placement only. */
+int heat_body_pin_from_env();
+
 /* Turnover slots: free slab slots the mover keeps out of a loan (Mover::lend_from) beyond the
  * shadow slots. A swap holds a slot for about three steps (copy behind the proposing step,
  * publish at the next step's retire, then the demoted slot's quarantine), so

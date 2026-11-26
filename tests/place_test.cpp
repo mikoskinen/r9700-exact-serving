@@ -5595,6 +5595,144 @@ TEST(blr_puts_the_body_layers_on_the_card_first) {
                 body[0], body[1], body[2], body[3]);
 }
 
+/* tp8 loop P124 (lever BLP, HeatParams::body_pin_layers): the heat engine never demotes a routed unit of a layer below N and
+ * promotes such a unit back while it is off the card. 4 layers x 16 units (1 MiB), room for ~35, today's spread plan (every layer
+ * with pooled units), N = 2. Decode heat on the POOLED units of layers 2-3 only: without the pin the zero-heat residents of every
+ * layer are the victims (the tie-break by layer residents spreads them); with it no victim is of layer 0-1. A pooled unit of layer 0
+ * that turns hot is promoted against a non-body resident, and once it lands it is pinned too. step() = repeated picks under the pin.
+ * RADIANCE_HEAT_BODY_PIN=1 reads RADIANCE_PLACE_BODY_LAYERS; anything else is 0 (today). */
+TEST(blp_keeps_the_body_layers_on_the_card_through_decode_heat) {
+    REQUIRE(std::getenv("RADIANCE_HEAT_BODY_PIN") == nullptr);
+    REQUIRE(std::getenv("RADIANCE_PLACE_BODY_LAYERS") == nullptr);
+    Fixture f;
+    build_moe_grid(f, 4, 16, 1 * MiB);
+    Config c = base_config();
+    c.placement = "expert_tiered";
+    c.vram_weights_mib = 48;
+    c.host_pool_mib = 128;
+    PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0};
+    Plan plan;
+    CHECK_OK(Planner(in).plan(&plan));
+    const std::vector<int> res = residents_per_layer(plan, 4);
+    CHECK(res[0] < 16 && res[1] < 16 && res[2] < 16 && res[3] < 16);   /* every layer has pooled units */
+
+    auto unit_of = [&](int l, int e) {
+        for (int32_t i = 0; i < (int32_t)plan.units.size(); ++i)
+            if (plan.units[(size_t)i].layer == l && plan.units[(size_t)i].expert == e) return i;
+        return -1;
+    };
+    auto layer_of = [&](int32_t u) { return plan.units[(size_t)u].layer; };
+    /* Decode heat on layers 2-3's pooled units, none anywhere else. */
+    auto heat_up_tail = [&](HeatEngine& h) {
+        for (int l = 0; l < 4; ++l) {
+            int32_t counts[16];
+            for (int e = 0; e < 16; ++e) {
+                const int32_t u = unit_of(l, e);
+                counts[e] = l >= 2 && u >= 0 && h.tier(u) != Tier::VRAM ? 20 : 0;
+            }
+            h.observe(l, counts, 16);
+        }
+    };
+
+    HeatParams off;
+    off.moves_per_step = 64;
+    HeatParams on = off;
+    on.body_pin_layers = 2;
+
+    HeatEngine h0, h1;
+    CHECK_OK(h0.init(plan, off));
+    CHECK_OK(h1.init(plan, on));
+    CHECK(h0.enabled() && h1.enabled());
+    CHECK_EQ(h0.body_pinned(), (int64_t)0);
+    CHECK_EQ(h1.body_pinned(), (int64_t)32);
+    CHECK_EQ(h1.body_pinned_resident(), (int64_t)(res[0] + res[1]));
+
+    heat_up_tail(h0);
+    heat_up_tail(h1);
+    std::vector<Swap> s0, s1;
+    CHECK_OK(h0.step(&s0));
+    HeatEngine ref = h1;
+    const std::vector<Swap> want = repeated_picks(ref, on.moves_per_step);
+    CHECK_OK(h1.step(&s1));
+    CHECK(same_swaps(s1, want));
+    int body0 = 0, body1 = 0;
+    for (const Swap& s : s0) { body0 += layer_of(s.demote) < 2; CHECK(layer_of(s.promote) >= 2); h0.abandon(s); }
+    for (const Swap& s : s1) { body1 += layer_of(s.demote) < 2; CHECK(layer_of(s.promote) >= 2); }
+    CHECK(!s0.empty() && !s1.empty());
+    CHECK(body0 > 0);                 /* today: the body layers' cold residents go */
+    CHECK_EQ(body1, 0);               /* BLP: none of them */
+    /* The mover lands every proposal. */
+    for (const Swap& s : s1) {
+        h1.set_tier(s.promote, Tier::VRAM);
+        h1.set_tier(s.demote, Tier::HostPinned);
+        h1.set_busy(s.promote, false);
+        h1.set_busy(s.demote, false);
+    }
+
+    /* A pooled body unit turns hot (a prompt's body pass): it comes back against a non-body resident. */
+    int32_t pooled0 = -1;
+    for (int e = 15; e >= 0 && pooled0 < 0; --e)
+        if (h1.tier(unit_of(0, e)) != Tier::VRAM) pooled0 = unit_of(0, e);
+    CHECK(pooled0 >= 0);
+    {
+        int32_t counts[16] = {};
+        for (int e = 0; e < 16; ++e) counts[e] = unit_of(0, e) == pooled0 ? 40 : 0;
+        h1.observe(0, counts, 16);
+        for (int l = 1; l < 4; ++l) {
+            int32_t z[16] = {};
+            h1.observe(l, z, 16);
+        }
+    }
+    std::vector<Swap> s2;
+    CHECK_OK(h1.step(&s2));
+    bool back = false;
+    for (const Swap& s : s2) {
+        CHECK(layer_of(s.demote) >= 2);
+        if (s.promote == pooled0) back = true;
+    }
+    CHECK(back);
+    for (const Swap& s : s2) {
+        h1.set_tier(s.promote, Tier::VRAM);
+        h1.set_tier(s.demote, Tier::HostPinned);
+        h1.set_busy(s.promote, false);
+        h1.set_busy(s.demote, false);
+    }
+    /* Landed, it is pinned like the rest: heavy heat on every non-body pooled unit takes no body unit off. */
+    for (int round = 0; round < 3; ++round) {
+        heat_up_tail(h1);
+        std::vector<Swap> s3;
+        CHECK_OK(h1.step(&s3));
+        for (const Swap& s : s3) {
+            CHECK(layer_of(s.demote) >= 2);
+            h1.set_tier(s.promote, Tier::VRAM);
+            h1.set_tier(s.demote, Tier::HostPinned);
+            h1.set_busy(s.promote, false);
+            h1.set_busy(s.demote, false);
+        }
+    }
+    CHECK(h1.tier(pooled0) == Tier::VRAM);
+    int body_on = 0;
+    for (int l = 0; l < 2; ++l)
+        for (int e = 0; e < 16; ++e) body_on += h1.tier(unit_of(l, e)) == Tier::VRAM;
+    CHECK_EQ(body_on, res[0] + res[1] + 1);
+
+    /* The start variable. */
+    CHECK_EQ(heat_body_pin_from_env(), 0);
+    setenv("RADIANCE_HEAT_BODY_PIN", "1", 1);
+    CHECK_EQ(heat_body_pin_from_env(), 0);        /* no RADIANCE_PLACE_BODY_LAYERS: nothing to pin (said once) */
+    setenv("RADIANCE_PLACE_BODY_LAYERS", "20", 1);
+    CHECK_EQ(heat_body_pin_from_env(), 20);
+    for (const char* v : { "0", "", "2", "x", "-1", "11" }) {
+        setenv("RADIANCE_HEAT_BODY_PIN", v, 1);
+        CHECK_EQ(heat_body_pin_from_env(), 0);
+    }
+    unsetenv("RADIANCE_HEAT_BODY_PIN");
+    CHECK_EQ(heat_body_pin_from_env(), 0);
+    unsetenv("RADIANCE_PLACE_BODY_LAYERS");
+    std::printf("    BLP: plan %d / %d / %d / %d on the card; tail heat: today %zu swaps (%d body victims), pinned %zu (0)\n",
+                res[0], res[1], res[2], res[3], s0.size(), body0, s1.size());
+}
+
 /* `auto`, the default, is one of the three named strategies: everything on the card when it fits
  * (or no budget caps it), routed experts spilled when there are any, whole layers otherwise; the
  * plan says which and why. */

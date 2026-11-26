@@ -150,6 +150,16 @@ struct HeatParams {
      * prompts 1, 0.8, 0.64, ...: the experts the recent prompts keep routing. Outside (0, 1): the default.
      * RADIANCE_PLACE_HB_DECAY. */
     float hb_decay = 0.8f;
+
+    /* tp8 loop P124 (lever BLP, PREFILL round 108): the movable routed units of trunk layers BELOW this layer are never a
+     * demotion victim (pinned_, the rule --expert-pin-top's residents follow), and off the card they stay promotion
+     * candidates at their own heat -- so residency converges to every one of them on the card and decode heat cannot take
+     * them off again. Why (M mx11-blr 26.11., the release's MXFP4 experts on tp8 with lever BLR's initial residency): BLR
+     * put the body layers (the layers every PSK prefill body pass runs) on the card at start, but before the first cold
+     * prompt decode-heat swaps had moved them back to the pool (follower run end: layers 12-19 at 70-82 of 96 resident;
+     * leader: every 4,096-row body pass staged 12 of its 12 body layers, 6.5 GiB a pass). 0 (the default): today's rule.
+     * Set from RADIANCE_HEAT_BODY_PIN=1 with RADIANCE_PLACE_BODY_LAYERS=N (engine bring-up). Placement only. */
+    int32_t body_pin_layers = 0;
 };
 
 /* Lever L2 (ds41-swl): the swap guard's two halves (HeatParams::min_gain, ::hysteresis) in hundredths, as fn4
@@ -404,6 +414,10 @@ public:
      * swaps promote them (against the coldest unprotected residents) and none of them is a victim while reserved.
      * 0: no bonus (today's ranking; the heat itself is still kept, which changes no other heat). Placement only. */
     void set_hb_reserve(int32_t r) { hb_r_ = r > 0 && dual() ? r : 0; }
+    /* tp8 loop P124 (lever BLP, HeatParams::body_pin_layers): the units init() pinned by layer, and how many of them the
+     * plan had on the card (log only). */
+    int64_t body_pinned() const { return body_pinned_; }
+    int64_t body_pinned_resident() const { return body_pinned_on_; }
     /* ---- lever L2 (ds41-swl, fn4 heat_min_gain_x100 / heat_hyst_x100): the swap guard, settable ----------------
      *
      * step() and pick() read HeatParams::min_gain and ::hysteresis afresh on every call (the bar `hot >= cold x
@@ -522,6 +536,7 @@ private:
     /* --expert-pin-top: a decode-hot resident the planner pinned is never a demotion candidate,
      * even where a later pass made its unit movable again. */
     std::vector<uint8_t> pinned_;
+    int64_t body_pinned_ = 0, body_pinned_on_ = 0;   /* tp8 loop P124 (lever BLP): pinned_ by layer, at init */
     std::vector<int32_t> layer_of_;
     /* Bit 0: promoted before. Bit 1: demoted before. Feeds the readmit counters. */
     std::vector<uint8_t> ever_;

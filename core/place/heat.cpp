@@ -80,6 +80,7 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     std::vector<std::vector<int32_t>> by_expert((size_t)n_layer_);
     std::vector<std::vector<int32_t>> other((size_t)n_layer_ + 1);
     int64_t movable = 0;
+    body_pinned_ = body_pinned_on_ = 0;
     for (size_t u = 0; u < n; ++u) {
         const MoveUnit& mu = plan.units[u];
         tier_[u] = mu.tier;
@@ -88,6 +89,15 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
         bytes_[u] = mu.bytes;
         movable_[u] = mu.movable ? 1u : 0u;
         pinned_[u] = mu.pinned ? 1u : 0u;
+        /* tp8 loop P124 (lever BLP): a movable trunk unit of a layer below body_pin_layers is pinned -- on the card it is no
+         * demotion victim (set_place ranks it nowhere, pick skips it), off the card it stays a promotion candidate. */
+        if (params_.body_pin_layers > 0 && mu.movable && !mu.draft_head && mu.layer >= 0 &&
+            mu.layer < params_.body_pin_layers && (params_.trunk_layers < 0 || mu.layer < params_.trunk_layers) &&
+            !pinned_[u]) {
+            pinned_[u] = 1u;
+            ++body_pinned_;
+            body_pinned_on_ += mu.tier == Tier::VRAM ? 1 : 0;
+        }
         if (mu.movable) ++movable;
         if (mu.layer < 0) {
             if (mu.movable) other[(size_t)n_layer_].push_back((int32_t)u);

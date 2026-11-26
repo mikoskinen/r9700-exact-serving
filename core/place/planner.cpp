@@ -1066,6 +1066,28 @@ int place_body_layers() {
     return (int)v;
 }
 
+/* ------------------------------------------------------------------ lever BLP (tp8 loop P124) */
+int heat_body_pin_from_env() {
+    /* Read at each call (the bring-up's heat parameters, once a start; a test sets it); a bad value is said once. */
+    const char* e = std::getenv("RADIANCE_HEAT_BODY_PIN");
+    if (!e || !*e || (e[0] == '0' && !e[1])) return 0;
+    if (!(e[0] == '1' && !e[1])) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            RAD_WARN("RADIANCE_HEAT_BODY_PIN=%s is not 0 or 1; the heat engine pins no layer", e);
+        return 0;
+    }
+    const int n = place_body_layers();
+    if (n <= 0) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            RAD_WARN("RADIANCE_HEAT_BODY_PIN=1 pins the layers RADIANCE_PLACE_BODY_LAYERS names, and it names none; the heat "
+                     "engine pins no layer");
+        return 0;
+    }
+    return n;
+}
+
 /* ------------------------------------------------------------------ the lookup tables */
 bool read_only_by(const Program& prog, rad_weight w, const char* op) {
     bool read = false;

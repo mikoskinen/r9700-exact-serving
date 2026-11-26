@@ -3736,6 +3736,7 @@ static HeatParams heat_params_from_env() {
         else RAD_WARN("RADIANCE_HEAT_HYSTERESIS=%s is not 1 .. 10 (hundredths); the heat engine keeps hysteresis %.2f", e,
                       (double)hp.hysteresis);
     }
+    hp.body_pin_layers = heat_body_pin_from_env();   /* tp8 loop P124 (lever BLP) */
     return hp;
 }
 
@@ -3875,6 +3876,13 @@ int Engine::load_weights() {
             HeatParams hpr = hp;
             hpr.trunk_layers = r->program.meta.n_layers > 0 ? (int32_t)r->program.meta.n_layers : -1;
             RAD_TRY(r->heat.init(r->plan, hpr));
+            /* tp8 loop P124 (lever BLP): what the layer pin took, said once a rank (log only). */
+            if (hpr.body_pin_layers > 0)
+                RAD_INFO("[%d] heat engine: lever BLP (RADIANCE_HEAT_BODY_PIN=1, RADIANCE_PLACE_BODY_LAYERS=%d, tp8 loop P124): "
+                         "%lld routed units of layers below %d are never a demotion victim, %lld of them on the card at start%s",
+                         r->index, (int)hpr.body_pin_layers, (long long)r->heat.body_pinned(), (int)hpr.body_pin_layers,
+                         (long long)r->heat.body_pinned_resident(),
+                         r->heat.enabled() ? "" : " (the heat engine is off: a static plan moves nothing)");
         }
 
         /* Every destination must lie inside the weights pool. A copy past its end targets memory
