@@ -3416,6 +3416,17 @@ int Engine::follower_loop() {
                     return fail_loop(fa);
                 }
             }
+            /* Lever PTU (PREFILL TEAM 1126 build round 2, fn4 pp_prb_x bit 2): the arena step just above may have taken the loan
+             * back from lent slots that held body units; while PRB holds the body (not the prompt's last pass), swap them in again
+             * before this lone prefill pass is issued, so its stager finds them resident (START 44: 1.045 GiB a rank re-staged in
+             * every body pass). Every rank parked. */
+            if (prb_mode_ && prb_on_ && !prb_exit_now_ && !split && b->phase == RAD_PHASE_PREFILL && b->n_tok_decode == 0 &&
+                (fn4::pp_prb_x() & 2)) {
+                if (const int pt = prb_topup(); pt < 0) {
+                    pp_link_->fail(fmt("the follower's lever PTU failed at step %d: %s", sstep, rad_strerror(pt)));
+                    return fail_loop(pt);
+                }
+            }
             issue_sched_.store(&ls, std::memory_order_release);
             if (split) pp_set_pass(lane, RAD_PP_PART_SEG, parts[k].first, parts[k].second, band, 0, tband, rband, rkeys);
             else pp_set_pass(lane, RAD_PP_PART_WHOLE, 0, 0, band, 0, tband, rband, rkeys);

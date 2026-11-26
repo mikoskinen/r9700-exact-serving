@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <map>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -3309,6 +3310,76 @@ TEST(lever_pie_decides_adopt_leave_and_idle_entry_by_prbs_rule) {
     CHECK_EQ(rad::pie_parse_ms("1"), ms);
     CHECK_EQ(rad::pie_parse_ms("500"), 500 * ms);
     CHECK_EQ(rad::pie_parse_ms("600000"), 600000 * ms);
+}
+
+/* Lever PWD (PREFILL TEAM 1126 build round 2): every weight of a unit prompt_swap moved names its layer's ONE
+ * event, which the residency calls pass-stable (stable_serial nonzero); a second swap records again and the serial moves (so the
+ * run phase's wait memo empties); an ordinary weight's event and a settled slot are not stable; prb_settle settles them. */
+TEST(lever_pwd_prompt_swap_events_are_pass_stable_and_the_serial_moves) {
+    PrbRig r;
+    REQUIRE(r.plan.dynamic);
+    CHECK_OK(r.build());
+    REQUIRE(r.m.prb_keep());
+    std::vector<int32_t> body_pooled, other_res;
+    for (int32_t u : r.units) {
+        const MoveUnit& mu = r.plan.units[(size_t)u];
+        if (mu.layer < PrbRig::kB && r.m.prb_pooled(u)) body_pooled.push_back(u);
+        if (mu.layer >= PrbRig::kB && r.m.prb_resident(u)) other_res.push_back(u);
+    }
+    REQUIRE(!body_pooled.empty());
+    REQUIRE(other_res.size() >= body_pooled.size());
+    rad::ResidencyTable* res = r.m.residency();
+    REQUIRE(res != nullptr);
+    std::vector<int32_t> out(other_res.begin(), other_res.begin() + (ptrdiff_t)body_pooled.size());
+    int64_t placed = 0, bytes = 0;
+    r.work.run(r.compute);
+    CHECK_OK(r.m.prompt_swap(body_pooled, out, &r.h, &placed, &bytes));
+    uint64_t s1 = 0;
+    std::map<int32_t, RadEvent> layer_ev;   /* one event a layer */
+    for (int32_t u : body_pooled) {
+        const MoveUnit& mu = r.plan.units[(size_t)u];
+        for (rad_weight w : mu.weights) {
+            const rad::WeightSlot* sl = res->lookup(w);
+            REQUIRE(sl != nullptr);
+            CHECK(sl->ready != nullptr);
+            const uint64_t ss = res->stable_serial(sl->ready);
+            CHECK(ss != 0);
+            if (!s1) s1 = ss;
+            CHECK_EQ(ss, s1);
+            auto it = layer_ev.find(mu.layer);
+            if (it == layer_ev.end()) layer_ev[mu.layer] = sl->ready;
+            else CHECK(it->second == sl->ready);
+        }
+    }
+    for (int32_t u : out)   /* dropped to their host copies: no event */
+        for (rad_weight w : r.plan.units[(size_t)u].weights) CHECK(res->lookup(w)->ready == nullptr);
+    CHECK(res->stable_serial(nullptr) == 0);
+    /* landed and settled: prb_settle settles a layer once its event passed (the copies run on the mover's stream; poll) */
+    auto all_settled = [&]() {
+        for (int32_t u : body_pooled)
+            for (rad_weight w : r.plan.units[(size_t)u].weights)
+                if (res->lookup(w)->ready != nullptr) return false;
+        return true;
+    };
+    for (int t = 0; t < 2000 && !all_settled(); ++t) {
+        r.m.prb_settle();
+        if (!all_settled()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(all_settled());
+    /* the swap back records again: the serial moves past every value the first swap's events had */
+    r.work.run(r.compute);
+    CHECK_OK(r.m.prompt_swap(out, body_pooled, &r.h, &placed, &bytes));
+    uint64_t s2 = 0;
+    for (int32_t u : out)
+        for (rad_weight w : r.plan.units[(size_t)u].weights) {
+            const rad::WeightSlot* sl = res->lookup(w);
+            CHECK(sl->ready != nullptr);
+            s2 = std::max<uint64_t>(s2, res->stable_serial(sl->ready));
+        }
+    CHECK(s2 > s1);
+    r.m.prb_settle();
+    CHECK(r.bytes_ok());
+    CHECK(r.disjoint());
 }
 
 TEST(lever_prb_without_trunk_keep_refuses_and_moves_nothing) {
