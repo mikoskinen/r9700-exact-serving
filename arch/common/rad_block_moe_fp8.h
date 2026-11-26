@@ -2935,6 +2935,13 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
     /* DECODE probe DLA (pf_hide 64 / 128; see fn4_dlaprobe_flag): the gather / the shared gated quant 1 + kDlaProbeExtra
      * times, the same bytes */
     const int dla = T <= kDlaProbeRows ? fn4_dlaprobe_flag().load(std::memory_order_relaxed) : 0;
+    if (dla) {   /* said once a process (a card run reads that the POST reached the serving plugin) */
+        static std::atomic<int> said{0};
+        if (!said.exchange(1))
+            fprintf(stderr, "radiance: MoE: DECODE probe DLA (pf_hide bits 64 / 128 = %d): a %lld-row pass issues %s%s%s %d times a "
+                            "layer, the same bytes (measurement only)\n", dla, (long long) T, (dla & 1) ? "the gather" : "",
+                    dla == 3 ? " and " : "", (dla & 2) ? "the shared gated quant" : "", 1 + kDlaProbeExtra);
+    }
     const auto gq_sh_step = [&] {
         for (int rep = 0; rep < ((dla & 2) ? 1 + kDlaProbeExtra : 1); ++rep) gq_sh.step(c_, w.sgu, T, r0, rows);
     };
