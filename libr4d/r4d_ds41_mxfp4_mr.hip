@@ -1896,6 +1896,169 @@ __global__ __launch_bounds__(256) void xm_wpl_kernel(MxMrArgs A) { R4D_IKA_ENTRY
     }
 }
 
+/* xm_wpb_kernel (lever MXB, DRAFTER round 240; RULE B): xm_wpl_kernel's item, loader, slab and staging with the block scale
+ * moved INTO the B operand's bf16 exponent, so the WMMAs accumulate over the whole K in one fp32 accumulator a tile (no WMMA
+ * from 0 a block, no 8 fma of the scale a tile a block, no VALU waiting on a WMMA result inside the K loop). The table holds
+ * the doubled e2m1 values as bf16 with the exponent lowered by 63 (kv 1 .. 12 -> exponent fields 64 .. 67; zero -> 0x0000), and
+ * a block's B dword = table + T with T = (e' - 65) x 0x00800080, e' = the block's E8M0 byte clamped to [65, 252]: one integer
+ * add a dword, no carry between the halves (the exponent field stays <= 254). Nonzero values are EXACT (kv x 2^(e - 128) in
+ * bf16: 2 mantissa bits of 7) for e in [65, 252] (scales 2^-63 .. 2^124); a zero becomes 2^(e - 192), 2^-64 of the block's
+ * smallest nonzero magnitude (no exact zero without a mask). Sums: one fp32 chain over K inside the WMMAs instead of a block
+ * partial + fma -- other bits than xm_wm's (rule B: deterministic, a row's output independent of the other rows of the call). */
+template <int NT>
+__global__ __launch_bounds__(256) void xm_wpb_kernel(MxMrArgs A) { R4D_IKA_ENTRY();
+    constexpr int WR = 2, SB = 4, MT = 16 * NT, NMK = (MT + 31) / 32;
+    constexpr int PPT = SB * NT / 8;
+    static_assert(PPT >= 1 && 8 % NT == 0, "xm_wpb: NT 2 / 4 / 8");
+    R4D_DYN_LDS(r4d_u32x4, xm_lds);
+    uint8_t* const smem = (uint8_t*)xm_lds;
+    __shared__ int s_n, s_items;
+    __shared__ uint32_t xw_tab[256];
+    __shared__ __align__(16) uint32_t braw[256 * kWpRS];
+    __shared__ uint32_t bt[256 * (SB + 1)];
+    const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int nl = lane & 15, h = lane >> 4;
+    for (int b = tid; b < 256; b += (int)blockDim.x) {
+        const uint32_t lo = kMxValues[b & 15] == 0.0f ? 0u : xw_bf(kMxValues[b & 15]) - (63u << 7);
+        const uint32_t hi = kMxValues[b >> 4] == 0.0f ? 0u : xw_bf(kMxValues[b >> 4]) - (63u << 7);
+        xw_tab[b] = lo | (hi << 16);
+    }
+    const XmLive L = xm_live(smem, A);
+    xm_count<MT>(A, L, &s_n, &s_items);
+    __syncthreads();
+    const int nlive = s_n, nitems = s_items;
+    uint8_t* const xs = smem + A.x_off;
+    const int sn = tid & 15, sj = (tid >> 4) & 1, sw = tid >> 5, st = sw % NT;
+    for (int it = (int)blockIdx.x; it < nitems; it += (int)gridDim.x) {
+        int e = 0, r0 = 0, r1 = 0, rg = 0;
+        xm_item<MT>(L, nlive, it, &e, &r0, &r1, &rg);
+        const int mc = r1 - r0, n0 = rg * A.RB;
+        uint32_t lmk[NMK];
+        int ml = 0;
+#pragma unroll
+        for (int q = 0; q < NMK; ++q) {
+            const int m = 32 * q + lane;
+            const bool lv = m < mc && mx_moe_tok(A.sorted, r0 + m, A.top_k, A.a_sorted, A.AR) >= 0;
+            const uint32_t bal = __builtin_amdgcn_ballot_w32(lv);
+            if (bal) ml = 32 * q + 32 - __builtin_clz(bal);
+            lmk[q] = (uint32_t)__builtin_amdgcn_readfirstlane((int)bal);
+        }
+        ml = __builtin_amdgcn_readfirstlane(ml);
+        if (ml == 0) { xm_zero(A, r0, mc, n0); continue; }
+        const int nt = (ml + 15) >> 4;
+        const int sm = 16 * st + sn;
+        const int stok = sm < mc ? mx_moe_tok(A.sorted, r0 + sm, A.top_k, A.a_sorted, A.AR) : -1;
+        const uint16_t* const xrow = A.x + (long long)(stok >= 0 ? stok : 0) * A.x_ld + 8 * sj;
+        const uint8_t* const wb = A.wtab ? A.wtab[e] : A.w + (long long)e * A.w_es;
+        const mx_gu32 wq = (mx_gu32)(const void*)(wb + (long long)min(n0 + tid, A.N - 1) * A.w_ld);   /* the loader's row */
+        r4d_u32x4 sx[PPT][2];
+        uint32_t wreg[17];
+        auto load = [&](int s) {   /* slab s's weights (this thread's row, 4 blocks) and activation pieces into registers */
+            const mx_gu32 q = wq + 17 * s;
+#pragma unroll
+            for (int i = 0; i < 17; ++i) wreg[i] = q[i];
+#pragma unroll
+            for (int k = 0; k < PPT; ++k) {
+                const uint16_t* p = xrow + (long long)(SB * s + (sw + 8 * k) / NT) * 32;
+                sx[k][0] = *(const r4d_u32x4*)(const void*)p;
+                sx[k][1] = *(const r4d_u32x4*)(const void*)(p + 16);
+            }
+        };
+        auto store = [&]() {
+#pragma unroll
+            for (int i = 0; i < SB; ++i) {
+                const int o = 17 * i;
+                const uint32_t ex = (wreg[o / 4] >> (8 * (o % 4))) & 0xffu;
+                uint32_t q[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int bo = o + 1 + 4 * k, di = bo / 4, s = bo % 4;
+                    q[k] = s ? __builtin_amdgcn_alignbyte(wreg[di + 1], wreg[di], s) : wreg[di];
+                }
+                *(r4d_u32x4*)&braw[tid * kWpRS + 4 * i] = r4d_u32x4{ q[0], q[2], q[1], q[3] };
+                const uint32_t ec = ex < 65u ? 65u : ex > 252u ? 252u : ex;
+                bt[tid * (SB + 1) + i] = (ec - 65u) * 0x00800080u;
+            }
+#pragma unroll
+            for (int k = 0; k < PPT; ++k) {
+                const int bb = (sw + 8 * k) / NT;
+#pragma unroll
+                for (int hh = 0; hh < 2; ++hh) {
+                    const uint32_t d0 = sx[k][0][2 * hh], d1 = sx[k][0][2 * hh + 1], e0 = sx[k][1][2 * hh], e1 = sx[k][1][2 * hh + 1];
+                    r4d_u32x4 o = { 0u, 0u, 0u, 0u };
+                    if (stok >= 0) {
+                        o[0] = (d0 & 0xffffu) | (e0 << 16);
+                        o[1] = (d0 >> 16) | (e0 & 0xffff0000u);
+                        o[2] = (d1 & 0xffffu) | (e1 << 16);
+                        o[3] = (d1 >> 16) | (e1 & 0xffff0000u);
+                    }
+                    *(r4d_u32x4*)(xs + ((((bb * NT + st) * 2 + sj) * 2 + hh) * 16 + sn) * 16) = o;
+                }
+            }
+        };
+        xw_v8f acc[WR][NT];
+#pragma unroll
+        for (int r = 0; r < WR; ++r)
+#pragma unroll
+            for (int t = 0; t < NT; ++t)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[r][t][i] = 0.0f;
+        const int lrow = wave * 16 * WR + nl;   /* this lane's staged rows lrow + 16 r */
+        auto compute = [&]() {
+#pragma unroll
+            for (int bb = 0; bb < SB; ++bb) {
+                r4d_u32x4 bw[WR][2];
+#pragma unroll
+                for (int r = 0; r < WR; ++r) {
+                    const uint2 qq = *(const uint2*)&braw[(lrow + 16 * r) * kWpRS + bb * 4 + 2 * h];
+                    const uint32_t T = bt[(lrow + 16 * r) * (SB + 1) + bb];
+#pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        bw[r][0][p] = xw_tab[(qq.x >> (8 * p)) & 0xffu] + T;
+                        bw[r][1][p] = xw_tab[(qq.y >> (8 * p)) & 0xffu] + T;
+                    }
+                }
+#pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    if (t >= nt) break;
+                    const uint8_t* xb = xs + (bb * NT + t) * 1024;
+                    const r4d_u32x4 a0 = *(const r4d_u32x4*)(xb + ((0 * 2 + h) * 16 + nl) * 16);
+                    const r4d_u32x4 a1 = *(const r4d_u32x4*)(xb + ((1 * 2 + h) * 16 + nl) * 16);
+#pragma unroll
+                    for (int r = 0; r < WR; ++r) {
+                        acc[r][t] = xw_wmma(a0, bw[r][0], acc[r][t]);
+                        acc[r][t] = xw_wmma(a1, bw[r][1], acc[r][t]);
+                    }
+                }
+            }
+        };
+        const int nslab = A.UK / SB;
+        load(0);
+        for (int s = 0; s < nslab; ++s) {
+            lds_barrier();                         /* every wave is done with the slab before (and the item before) */
+            store();
+            lds_barrier();
+            load(s + 1 < nslab ? s + 1 : s);       /* unconditional: the last slab re-reads itself, unused */
+            compute();
+        }
+#pragma unroll
+        for (int r = 0; r < WR; ++r) {
+            const int n = n0 + lrow + 16 * r;
+            if (n >= A.N) continue;
+#pragma unroll
+            for (int t = 0; t < NT; ++t)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int m = 16 * t + 8 * h + i;
+                    if (m < mc) {
+                        const bool live = ((lmk[m >> 5] >> (m & 31)) & 1u) != 0u;
+                        mx_put(A.y + (long long)(r0 + m) * A.y_ld + n, live ? acc[r][t][i] : 0.0f);
+                    }
+                }
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ forms */
 /* gemv band: (H, R, MT); tiled order: (R, MT). */
 #define XM_GFORMS(X) X(4, 1, 2) X(4, 1, 4) X(4, 1, 8) X(4, 1, 16) X(4, 2, 2) X(4, 2, 4) X(4, 2, 8) X(2, 1, 4) X(2, 1, 8)
@@ -2490,6 +2653,53 @@ static int xm_wpl_moe(RadStream s, const R4dMxMrCall& c, int NT, int gridcap, in
     return R4D_MX_MR_DECLINE;
 }
 
+/* xm_wpb_kernel's launch (lever MXB, rule B): xm_wpl's geometry; the decline depends on the shape only (never on the tokens), so
+ * an op of a given shape always takes the same form. */
+static int xm_wpb_moe(RadStream s, const R4dMxMrCall& c, int NT, int gridcap) {
+    const long long rb = (long long)(c.K / 32) * 17;
+    const bool al = rb % 4 == 0 && c.w_ld % 4 == 0 && (c.wtab || ((((uintptr_t)c.w & 3u) == 0) && c.w_es % 4 == 0));
+    if ((NT != 2 && NT != 4) || !al || !c.x_al || (c.K / 32) % 4 || c.N < 1 || c.n_expert < 1) return R4D_MX_MR_DECLINE;
+    MxMrArgs A{};
+    A.x = c.x; A.x_ld = c.x_ld; A.w = c.w; A.wtab = c.wtab; A.w_ld = c.w_ld; A.w_es = c.w_es;
+    A.y = c.y; A.y_ld = c.y_ld; A.sorted = c.sorted; A.off = c.off;
+    A.T = c.T; A.N = c.N; A.K = c.K; A.n_expert = c.n_expert; A.top_k = c.top_k; A.a_sorted = c.a_sorted;
+    A.AR = c.AR; A.x_al = c.x_al;
+    A.UK = c.K / 32;
+    A.NS = A.UK;
+    A.SS = 4;
+    A.RB = 256;
+    A.nrg = (c.N + A.RB - 1) / A.RB;
+    A.live_cap = c.n_expert < c.T ? c.n_expert : c.T;
+    A.live_off = kXwTab;
+    A.x_off = (int)(kXwTab + (4LL * A.live_cap * 4 + 15) / 16 * 16);
+    const long long lds = A.x_off + 4LL * NT * 1024;
+    if (lds > 32768) return R4D_MX_MR_DECLINE;
+    const long long est = ((long long)c.T / (16 * NT) + A.live_cap) * A.nrg;
+#define XM_PBL(nt) \
+    if (NT == nt) { \
+        const unsigned grid = gridcap > 0 ? (unsigned)(gridcap < est ? gridcap : est) : xm_res_grid(xm_wpb_kernel<nt>, est, (unsigned)lds); \
+        std::snprintf(g_xm_last, sizeof g_xm_last, "wide-B NT%d RB256 SB4 scale-in-B grid %u lds %lld", NT, grid, lds); \
+        return R4D_EMIT(s, (xm_wpb_kernel<nt>), dim3(grid), dim3(256), (unsigned)lds, A); \
+    }
+    XM_PBL(2) XM_PBL(4)
+#undef XM_PBL
+    return R4D_MX_MR_DECLINE;
+}
+
+/* Lever MXB's switch (round 240, RULE B): start env RADIANCE_DS41_MX_WPB=1 sends EVERY moe_gemm_ggml type=mxfp4 call that
+ * xm_wpb accepts (rows dword-aligned, K a multiple of 128: the official release's EP trunk shapes) to xm_wpb NT 2 at drafter_mx
+ * 2 .. 8, whatever its token count (RADIANCE_DS41_MX_WP does not apply to those calls), so a row's bits never depend on the
+ * call's other rows; declined shapes keep today's forms. Unset / 0 = today's program. */
+static int env_mx_wpb() {
+    const char* v = std::getenv("RADIANCE_DS41_MX_WPB");
+    if (!v || !*v || std::atoi(v) <= 0) return 0;
+    std::fprintf(stderr, "radiance: libr4d: lever MXB (RADIANCE_DS41_MX_WPB=%s): moe_gemm_ggml type=mxfp4 calls of xm_wpb's shapes take "
+                         "the scale-in-B wide form at drafter_mx 2 .. 8 at every token count (rule B: other bits than the WMMA forms)\n", v);
+    return 1;
+}
+int g_xm_wpb = env_mx_wpb();
+extern "C" void r4d_mx_wpb(int on) { g_xm_wpb = on; }   /* bench hook */
+
 /* Lever MXP's serving bound: calls of at least g_xm_wp tokens take the wide forms (xm_wp_rule below) while drafter_mx is 2 .. 8 (the
  * WMMA forms' bytes). Start env RADIANCE_DS41_MX_WP=<tokens> (0 = off); unset = 513: only above the shipped kXmMaxTokens, i.e. only
  * the calls lever MXC's bound lets in -- with MXC unset nothing changes. */
@@ -2546,8 +2756,10 @@ int r4d_mx_mr_moe(RadStream s, const R4dMxMrCall& c) {
     /* lever MXP (round 238) pin: h = 20480 + PD + 16 SB + 256 AB, r = WR, mt = NT */
     if (pinned && g_xm_pin_h >= 20480 && g_xm_pin_h < 24576)
         return xm_wp_moe(s, c, g_xm_pin_r, g_xm_pin_mt, g_xm_pin_h & 15, (g_xm_pin_h >> 4) & 15, g_xm_pin_grid, (g_xm_pin_h >> 8) & 15);
-    if (pinned && g_xm_pin_h >= 24576 && g_xm_pin_h < 28672)   /* xm_wpl pin: h = 24576 + NT + 16 AB */
+    if (pinned && g_xm_pin_h >= 24576 && g_xm_pin_h < 28672) {   /* xm_wpl pin: h = 24576 + NT + 16 AB; NT 8 / 9 = xm_wpb NT 2 / 4 (lever MXB) */
+        if ((g_xm_pin_h & 15) == 8 || (g_xm_pin_h & 15) == 9) return xm_wpb_moe(s, c, (g_xm_pin_h & 15) == 8 ? 2 : 4, g_xm_pin_grid);
         return xm_wpl_moe(s, c, g_xm_pin_h & 15, g_xm_pin_grid, (g_xm_pin_h >> 4) & 15);
+    }
     if (pinned && g_xm_pin_h == 4096) return xm_wq_moe(s, c, g_xm_pin_mt, g_xm_pin_grid);   /* long-run WMMA pin */
     if (pinned && g_xm_pin_h >= 16384 && g_xm_pin_h < 16400)   /* xm_wl pin: h = 16384 + PD, mt = NT */
         return xm_wl_moe(s, c, g_xm_pin_mt, g_xm_pin_h - 16384);
@@ -2568,6 +2780,15 @@ int r4d_mx_mr_moe(RadStream s, const R4dMxMrCall& c) {
          * the 4 tiles -- tools/dbench --quad on lq168's records, xeon GPU1, steady state (300 passes): DEP down 422-450 -> 329-343
          * us a pass (-22..-25 %), pass 1,065-1,129 -> 982-1,031 (-7.8..-9.2 %) at 32 and 40 tokens; bytes IDENTICAL to mx 2. */
         /* drafter_mx 6 (round 28, lever XPG): 5's forms at the resident grid (xm_pg_grid) -- the same bytes. */
+        /* lever MXB (round 240): every call of xm_wpb's shapes, any token count (rule B). NT 4 from 2,048 tokens, NT 2 below -- the
+         * same bytes (a tile's chain is its own WMMAs in K order whatever NT is). tools/dbench --model ep epsynth, one R9700, iters
+         * 20, us a layer-chain vs the served MXP rule (rule A): 600 3,382 vs 3,386; 1,024 3,632 vs 3,634; 2,048 4,701 vs 5,746;
+         * 3,072 6,116 vs 8,488; 4,160 9,296 vs 10,748; 8,192 15,873 vs 18,787; 16,448 28,806 vs 33,225; decode heights 16-96
+         * rows (X7 records) within +-1 %. */
+        if (g_xm_wpb) {
+            const int b = xm_wpb_moe(s, c, c.tokens >= 2048 ? 4 : 2, 0);
+            if (b != R4D_MX_MR_DECLINE) return b;
+        }
         /* lever MXP (round 238): calls of >= g_xm_wp tokens in the wide form -- the same bytes */
         if (g_xm_wp > 0 && c.tokens >= g_xm_wp) {
             const int p = xm_wp_rule(s, c);
