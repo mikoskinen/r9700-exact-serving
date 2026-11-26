@@ -120,6 +120,9 @@ struct PpNodeIdle {
     const char* node = "";                /* "leader" / "follower" */
     /* tp8 loop D99: rank 0's passes by how they ran over the same window (Engine::pp_node_idle_open installs it); run = the run's */
     std::function<void(const char* what, bool run)> tapes;
+    /* tp8 loop D142 (DECODE round 117): the node's expert residency traffic over the same window (Engine::pp_node_idle_open installs
+     * it with RADIANCE_PP_NODE_IDLE_EXPERTS=1); run = the run's */
+    std::function<void(const char* what, bool run)> experts;
     const char* crossing = "";            /* what rank 0 receives: "X2" / "X1" */
     RadStream s = nullptr;
     std::vector<RadPpRing*> rings;        /* this node's receive rings, every lane's */
@@ -369,6 +372,7 @@ struct PpNodeIdle {
         note(win, what.c_str());
         parts_note(win, what.c_str());   /* tp8 loop D68 */
         if (tapes) tapes(what.c_str(), false);   /* tp8 loop D99 */
+        if (experts) experts(what.c_str(), false);   /* tp8 loop D142 */
         vram_sample(true);
         vram_note(wmin, what.c_str());
         std::fill(wmin.begin(), wmin.end(), (int64_t)-1);
@@ -379,6 +383,7 @@ struct PpNodeIdle {
         note(run, "the run");
         parts_note(run, "the run");   /* tp8 loop D68 */
         if (tapes) tapes("the run", true);   /* tp8 loop D99 */
+        if (experts) experts("the run", true);   /* tp8 loop D142 */
         vram_sample(true);
         vram_note(rmin, "the run");
     }

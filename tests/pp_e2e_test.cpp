@@ -2990,9 +2990,15 @@ TEST(the_node_idle_line_times_both_nodes_and_serves_one_process_tokens) {
         CHECK_EQ(sv.lead.finish(60), 0);
     }
     CHECK(!ref.empty());
-    for (const char* cut : { "0,2", "1,3" }) {
+    /* tp8 loop D142 (DECODE round 117): a third run at W(1,3) with RADIANCE_PP_NODE_IDLE_EXPERTS=1 -- each node also prints its ranks'
+     * routed-expert traffic for the run (the host stand-in routes no experts: zeros, the line's form and the same tokens are the claim);
+     * the two runs without it print no such line */
+    for (const auto& [cut, exp_on] : { std::pair<const char*, bool>{ "0,2", false }, std::pair<const char*, bool>{ "1,3", false },
+                                       std::pair<const char*, bool>{ "1,3", true } }) {
         Serving sv;
-        REQUIRE(sv.start(cut, { "--max-num-seqs", "6", "--pp-lanes", "2" }, cat(kSplitEnv, { "RADIANCE_PP_NODE_IDLE=1" })));
+        std::vector<std::string> env = cat(kSplitEnv, { "RADIANCE_PP_NODE_IDLE=1" });
+        if (exp_on) env.push_back("RADIANCE_PP_NODE_IDLE_EXPERTS=1");
+        REQUIRE(sv.start(cut, { "--max-num-seqs", "6", "--pp-lanes", "2" }, env));
         const std::vector<int32_t> got = complete(sv.port, p, 32);
         kill(sv.lead.child.pid, SIGTERM);
         CHECK_EQ(sv.lead.finish(60), 0);
@@ -3000,6 +3006,23 @@ TEST(the_node_idle_line_times_both_nodes_and_serves_one_process_tokens) {
         CHECK(got == ref);
         for (const auto& [log, who] : { std::pair<std::string, const char*>{ sv.lead.output(), "leader" },
                                         std::pair<std::string, const char*>{ sv.fol.output(), "follower" } }) {
+            {   /* tp8 loop D142: the experts line for the run */
+                const std::string ekey = std::string("two-node pipeline, ") + who + " node experts (RADIANCE_PP_NODE_IDLE_EXPERTS=1, tp8 loop D142): its ";
+                const size_t eat = log.find(ekey);
+                CHECK_EQ(eat != std::string::npos, exp_on);
+                if (eat != std::string::npos) {
+                    const std::string eline = log.substr(eat + ekey.size(), log.find('\n', eat) - eat - ekey.size());
+                    unsigned ranks = 0; double secs = -1, routed = -1, pct = -1, h2d = -1, d2h = -1, staged = -1, inpl = -1, rate = -1;
+                    long long promo = -1, readm = -1, demo = -1;
+                    const int en = std::sscanf(eline.c_str(), "%u ranks over the run (%lf s): %lf routed dispatches, %lf %% from VRAM; heat engines "
+                                               "%lld promotions (%lld readmits = %*f %%), %lld demotions = %*f promotions a s; movers h2d %lf GB, "
+                                               "d2h %lf GB (staged %lf GB); in-place pool reads %lf GB = %lf GB/s", &ranks, &secs, &routed, &pct,
+                                               &promo, &readm, &demo, &h2d, &d2h, &staged, &inpl, &rate);
+                    CHECK_EQ(en, 12);
+                    CHECK(ranks >= 1 && secs > 0 && routed >= 0 && promo >= 0 && readm >= 0 && readm <= promo && demo >= 0 && h2d >= 0 && inpl >= 0);
+                    fprintf(stderr, "    W(%s) %s experts line: %s\n", cut, who, eline.c_str());
+                }
+            }
             CHECK(log.find("RADIANCE_PP_NODE_IDLE=1 -- rank 0's card time") != std::string::npos);
             const std::string key = std::string("two-node pipeline, ") + who + " node idle (RADIANCE_PP_NODE_IDLE=1";
             const size_t at = log.find(key);

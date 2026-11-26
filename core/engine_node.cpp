@@ -2539,6 +2539,47 @@ int Engine::pp_node_idle_open(std::unique_ptr<PpNodeIdle>* own) {
             if (!run) *last = n;
         };
     }
+    /* tp8 loop D142 (DECODE round 117; FINDINGS DECODE NOTE 10:13 26.11.: the release's MXFP4 pair at c16 is follower-bound and both
+     * nodes' heat engines promote 41-70 units a second, 86-93 % of them readmits, but only the leader's 'live' line shows it): beside
+     * each node-idle line, this node's ranks' routed-expert traffic over the same window -- routed dispatches and the share served from
+     * VRAM, the heat engines' promotions / readmits / demotions, the movers' h2d / d2h / staged bytes and the kernels' in-place pool reads
+     * (HeatStats::stream_bytes). Log only (relaxed counters, read on this thread); unset = no line. */
+    if (const char* ev = std::getenv("RADIANCE_PP_NODE_IDLE_EXPERTS"); ev && !std::strcmp(ev, "1")) {
+        struct ExpSnap { uint64_t routed = 0, res = 0, promo = 0, demo = 0, readmit = 0, stream = 0, h2d = 0, d2h = 0, staged = 0; };
+        auto snap = [this]() {
+            ExpSnap s;
+            for (const auto& r : ranks_) {
+                const HeatStats hs = r->heat.stats();
+                const MoverStats ms = r->mover.stats();
+                s.routed += hs.routed; s.res += hs.routed_resident; s.promo += hs.promotions; s.demo += hs.demotions;
+                s.readmit += hs.readmits; s.stream += hs.stream_bytes;
+                s.h2d += ms.h2d_bytes; s.d2h += ms.d2h_bytes; s.staged += ms.staged_bytes;
+            }
+            return s;
+        };
+        auto last = std::make_shared<ExpSnap>(snap());
+        auto first = std::make_shared<ExpSnap>(*last);
+        auto t_last = std::make_shared<uint64_t>(rad_mono_ns());
+        const uint64_t t_first = *t_last;
+        const char* node = ni.node;
+        const size_t nr = ranks_.size();
+        ni.experts = [snap, last, first, t_last, t_first, node, nr](const char* what, bool run) {
+            const ExpSnap n = snap(), &b = run ? *first : *last;
+            const uint64_t now = rad_mono_ns();
+            const double s = (double)(now - (run ? t_first : *t_last)) / 1e9;
+            const double rt = (double)(n.routed - b.routed);
+            const int64_t pr = (int64_t)(n.promo - b.promo), ra = (int64_t)(n.readmit - b.readmit), de = (int64_t)(n.demo - b.demo);
+            const double gb = 1e9;
+            RAD_INFO("two-node pipeline, %s node experts (RADIANCE_PP_NODE_IDLE_EXPERTS=1, tp8 loop D142): its %zu ranks over %s (%.1f s): "
+                     "%.0f routed dispatches, %.1f %% from VRAM; heat engines %lld promotions (%lld readmits = %.0f %%), %lld demotions = "
+                     "%.1f promotions a s; movers h2d %.2f GB, d2h %.2f GB (staged %.2f GB); in-place pool reads %.2f GB = %.2f GB/s",
+                     node, nr, what, s, rt, rt > 0 ? 100.0 * (double)(n.res - b.res) / rt : 0.0, (long long)pr, (long long)ra,
+                     pr > 0 ? 100.0 * (double)ra / (double)pr : 0.0, (long long)de, s > 0 ? (double)pr / s : 0.0,
+                     (double)(n.h2d - b.h2d) / gb, (double)(n.d2h - b.d2h) / gb, (double)(n.staged - b.staged) / gb,
+                     (double)(n.stream - b.stream) / gb, s > 0 ? (double)(n.stream - b.stream) / gb / s : 0.0);
+            if (!run) { *last = n; *t_last = now; }
+        };
+    }
     pp_ni_ = own->get();
     RAD_INFO("two-node pipeline: RADIANCE_PP_NODE_IDLE=1 -- rank 0's card time in parts, between parts and waiting on the "
              "card for the %s's %s (%zu ring(s)), a line a minute and the run's at stop (tp8 dev D8)",
