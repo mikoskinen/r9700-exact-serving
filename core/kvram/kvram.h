@@ -25,6 +25,12 @@
  *   RADIANCE_KVRAM_TAIL=B       a resident sequence's new blocks join every B blocks (default 64)
  *   RADIANCE_KVRAM_DEC_MB=M     promotions for decode sequences, MiB a step a rank (default 8)
  *   RADIANCE_KVRAM_VERIFY=N     debug: every N steps, every resident slot compared with its mirror rows
+ *   RADIANCE_KVRAM_LEND=1       lever KSL (tp8 loop D138): the slot cache lends its free top slots to the expert slab as the
+ *                               KV cache lends its unheld blocks (one process only: a pipeline node lends no KV); slots are
+ *                               taken lowest first, a live mark keeps the residency below the loan, and a prompt that needs a
+ *                               lent slot takes it back synchronously before anything is evicted. Unset = today's program.
+ *   RADIANCE_KVRAM_LEND_KEEP=N  lever KSL: tokens of free slots the slot cache keeps in hand below the loan (default 0 = two
+ *                               prefill chunks)
  *   RADIANCE_KVRAM_TEST_MUT=K   tests only: 1 skip a promotion's copy, 2 skip the clear of freed
  *                               blocks, 3 the writer skips the mirror (libref), 4 the follower skips
  *                               the leader's records (negative controls)
@@ -43,6 +49,8 @@ struct KvramKnobs {
     int64_t dec_bytes = 8ll << 20;
     int64_t verify_every = 0;
     int     test_mut = 0;
+    bool    lend = false;          /* lever KSL: RADIANCE_KVRAM_LEND=1 */
+    int64_t lend_keep = 0;         /* lever KSL: RADIANCE_KVRAM_LEND_KEEP tokens (0: two prefill chunks) */
 };
 
 /* Read once from the environment. */

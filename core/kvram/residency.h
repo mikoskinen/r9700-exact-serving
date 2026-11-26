@@ -18,12 +18,22 @@
  *     a sequence is evicted whole. A step's mandatory sequences are never victims.
  * A slot has one owner (a sequence, or none); a shared block keeps the owner that promoted it unless
  * a mandatory sequence takes it over. None of this changes a byte any reader sees (kvram.h).
+ *
+ * Lever KSL (RADIANCE_KVRAM_LEND=1, tp8 loop D138; configure(kv0, true)): the slot cache lends its free TOP slots to the
+ * expert slab, as the KV cache lends its unheld blocks (engine.cpp loan_tick). The loan is in tokens from the top, the
+ * same count in every group (floor(T / block_size) slots of each); free slots are taken lowest first (a min-heap instead
+ * of the stack), so the occupied slots stay at the bottom; no slot at or above the live mark (n_slots - the loan's
+ * slots) is ever promoted into, and a loan grows only over slots that hold nothing. A prompt that finds no free slot
+ * below the mark and no orphan takes lent slots back first (the reclaim hook: every rank's slab drained to the smaller
+ * loan before it returns) and evicts only when nothing is lent. Readers never see a lent slot: `res` names only slots
+ * below the mark.
  */
 #pragma once
 #include "kvram/kvram.h"
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -52,14 +62,32 @@ struct KvramStats {
     int64_t mandatory_short = 0;           /* blocks a mandatory sequence left in place (no slot to be had) */
     int64_t dec_rows = 0, dec_rows_host = 0;   /* decode rows, and those whose sequence was not fully resident */
     int64_t resident_blocks = 0, slots = 0;
+    int64_t lend_max_tokens = 0, lend_reclaims = 0, lend_sets = 0;   /* lever KSL */
 };
 
 class KvramResidency {
 public:
     /* From rank 0's manager after the carve. False (and nothing done later) when no group is
      * host-backed there. */
-    bool configure(KVManager& kv0);
+    bool configure(KVManager& kv0, bool lend = false);
     bool on() const { return !g_.empty(); }
+
+    /* ---- lever KSL: the slot cache's loan to the expert slab (lend mode only; tokens from the top) ---- */
+    bool    lend_on() const { return lend_ && on(); }
+    int64_t lend_tokens() const { return lend_tok_; }
+    /* Every slot of every group, in loan tokens (the smallest group's). */
+    int64_t lend_ceiling() const;
+    /* Tokens every group holds free above its highest occupied slot, less `keep`; never negative. */
+    int64_t spare_tokens(int64_t keep);
+    /* Moves the mark. Growing past a slot that holds a block is refused (RAD_E_STATE); shrinking always succeeds -- the
+     * caller has moved the slab out of those slots first (Engine::loan_tick, the reclaim hook). */
+    int     set_lend(int64_t tokens);
+    /* The prompt path's synchronous recall: drain every rank's slab to `tokens` before returning (RAD_OK), or fail. */
+    void    set_reclaim(std::function<int(int64_t tokens)> f) { reclaim_ = std::move(f); }
+    /* Tokens a reclaim gives back at least (the engine sets two prefill chunks). */
+    void    set_lend_step(int64_t tokens) { lend_step_ = tokens > 0 ? tokens : 1; }
+    /* Tests only: 1 = take_slot ignores the live mark (a lent slot promoted into: a negative control). */
+    void    set_lend_test_mut(int m) { lend_mut_ = m; }
 
     /* The step's records, appended to `out` (one list a group that has any). Under the scheduler's
      * lock: it reads rank 0's tables and drains its freed lists. */
@@ -82,7 +110,9 @@ private:
         std::vector<int32_t> slot_of;   /* block -> slot / -1 */
         std::vector<int32_t> blk_of;    /* slot -> block / -1 */
         std::vector<int32_t> owner;     /* slot -> sequence index / kNone / kOrphan */
-        std::vector<int32_t> free;      /* free slots (a stack) */
+        std::vector<int32_t> free;      /* free slots (a stack; lever KSL: a min-heap, lowest slot first) */
+        int64_t bs = 1;                 /* block size (tokens a slot) */
+        int32_t hi = -1;                /* lever KSL: no slot above this holds a block (lowered lazily) */
         std::deque<int32_t>  orphans;   /* slots made orphans, oldest first (entries may be stale) */
         uint64_t demote_epoch = 0;      /* bumped by every eviction of a resident block */
     };
@@ -99,6 +129,19 @@ private:
     std::vector<int32_t>  idx_free_;
     int64_t step_ = 0;
     KvramStats st_;
+    bool    lend_ = false;           /* lever KSL */
+    int64_t lend_tok_ = 0;
+    int64_t lend_step_ = 1;
+    int     lend_mut_ = 0;
+    std::function<int(int64_t)> reclaim_;
+
+    int64_t live_slots(const G& g) const {
+        const int64_t l = lend_tok_ / (g.bs > 0 ? g.bs : 1);
+        return g.n_slots - (l < g.n_slots ? l : g.n_slots);
+    }
+    void    free_push(G& g, int32_t s);
+    int32_t free_pop(G& g);         /* -1 when no free slot below the live mark (lend mode) or none at all */
+    void    note_used(G& g, int32_t s) { if (s > g.hi) g.hi = s; }
 
     int32_t seq_index(uint64_t seq);
     void    drop_seq(uint64_t seq, S& s);

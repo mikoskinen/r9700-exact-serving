@@ -5,16 +5,20 @@
 #include "rad_internal.h"
 
 #include <algorithm>
+#include <climits>
+#include <functional>
 
 namespace rad {
 
-bool KvramResidency::configure(KVManager& kv0) {
+bool KvramResidency::configure(KVManager& kv0, bool lend) {
     g_.clear();
     seqs_.clear();
     idx_seq_.clear();
     idx_free_.clear();
     step_ = 0;
     st_ = KvramStats{};
+    lend_ = lend;
+    lend_tok_ = 0;
     for (const KVGroupPlan& p : kv0.plans()) {
         if (!p.paged() || !p.host_backed || p.n_blocks <= 0 || p.n_slots <= 0) continue;
         G g;
@@ -27,11 +31,67 @@ bool KvramResidency::configure(KVManager& kv0) {
         g.owner.assign((size_t)p.n_slots, kNone);
         g.free.resize((size_t)p.n_slots);
         for (int64_t s = 0; s < p.n_slots; ++s) g.free[(size_t)s] = (int32_t)(p.n_slots - 1 - s);   /* slot 0 first */
+        if (lend_) std::make_heap(g.free.begin(), g.free.end(), std::greater<int32_t>());   /* lever KSL: lowest first */
+        g.bs = p.block_size > 0 ? p.block_size : 1;
         st_.slots += p.n_slots;
         g_.push_back(std::move(g));
     }
     kv0.kvram_track_frees(on());   /* its frees are drained here, each step */
     return on();
+}
+
+void KvramResidency::free_push(G& g, int32_t s) {
+    g.free.push_back(s);
+    if (lend_) std::push_heap(g.free.begin(), g.free.end(), std::greater<int32_t>());
+}
+
+int32_t KvramResidency::free_pop(G& g) {
+    if (g.free.empty()) return -1;
+    if (!lend_) {
+        const int32_t s = g.free.back();
+        g.free.pop_back();
+        return s;
+    }
+    /* lever KSL: the lowest free slot, and only below the live mark (above it the slab may hold expert units) */
+    if (g.free.front() >= live_slots(g) && lend_mut_ != 1) return -1;
+    std::pop_heap(g.free.begin(), g.free.end(), std::greater<int32_t>());
+    const int32_t s = g.free.back();
+    g.free.pop_back();
+    return s;
+}
+
+int64_t KvramResidency::lend_ceiling() const {
+    if (!lend_on()) return 0;
+    int64_t t = INT64_MAX;
+    for (const G& g : g_) t = std::min<int64_t>(t, g.n_slots * g.bs);
+    return t == INT64_MAX ? 0 : t;
+}
+
+int64_t KvramResidency::spare_tokens(int64_t keep) {
+    if (!lend_on()) return 0;
+    int64_t t = INT64_MAX;
+    for (G& g : g_) {
+        while (g.hi >= 0 && g.blk_of[(size_t)g.hi] < 0) --g.hi;
+        t = std::min<int64_t>(t, (g.n_slots - 1 - (int64_t)g.hi) * g.bs);
+    }
+    if (t == INT64_MAX) return 0;
+    t -= keep > 0 ? keep : 0;
+    return t > 0 ? t : 0;
+}
+
+int KvramResidency::set_lend(int64_t tokens) {
+    if (tokens < 0) tokens = 0;
+    if (!lend_on()) return tokens == 0 ? RAD_OK : RAD_E_STATE;
+    if (tokens > lend_tok_)
+        for (G& g : g_) {
+            while (g.hi >= 0 && g.blk_of[(size_t)g.hi] < 0) --g.hi;
+            const int64_t slots = std::min<int64_t>(g.n_slots, tokens / g.bs);
+            if (g.n_slots - slots <= (int64_t)g.hi) return RAD_E_STATE;   /* a block sits in a slot the loan would take */
+        }
+    if (tokens != lend_tok_) ++st_.lend_sets;
+    lend_tok_ = tokens;
+    st_.lend_max_tokens = std::max(st_.lend_max_tokens, tokens);
+    return RAD_OK;
 }
 
 int32_t KvramResidency::seq_index(uint64_t seq) {
@@ -82,7 +142,7 @@ void KvramResidency::evict_seq(int32_t idx, std::vector<KvramList>* out) {
             const int32_t b = g.blk_of[(size_t)sl];
             demote(g.slot_of, g.blk_of, g.owner, sl);
             g.owner[(size_t)sl] = kNone;
-            g.free.push_back(sl);
+            free_push(g, sl);
             emit(out, gi, b, -1);
             ++st_.cleared;
             any = true;
@@ -98,11 +158,7 @@ int32_t KvramResidency::take_slot(size_t gi, bool may_evict, const std::vector<c
                                   const std::vector<char>& in_step, std::vector<KvramList>* out) {
     G& g = g_[gi];
     for (;;) {
-        if (!g.free.empty()) {
-            const int32_t s = g.free.back();
-            g.free.pop_back();
-            return s;
-        }
+        if (const int32_t s = free_pop(g); s >= 0) return s;
         while (!g.orphans.empty()) {
             const int32_t s = g.orphans.front();
             g.orphans.pop_front();
@@ -116,6 +172,15 @@ int32_t KvramResidency::take_slot(size_t gi, bool may_evict, const std::vector<c
             return s;
         }
         if (!may_evict) return -1;
+        /* lever KSL: lent slots come back before anyone is evicted -- every rank's slab drained to the smaller loan */
+        if (lend_ && lend_tok_ > 0 && reclaim_) {
+            const int64_t want = std::max<int64_t>(0, lend_tok_ - std::max<int64_t>(lend_step_, g.bs));
+            if (reclaim_(want) == RAD_OK) {
+                lend_tok_ = want;
+                ++st_.lend_reclaims;
+                continue;
+            }
+        }
         /* the victim: not a keep sequence, owning a slot in this group; not in the step first, then the least
          * recently stepped */
         int32_t best = -1;
@@ -168,6 +233,7 @@ int64_t KvramResidency::promote_walk(size_t gi, S& s, const std::vector<int32_t>
         g.slot_of[(size_t)b] = sl;
         g.blk_of[(size_t)sl] = b;
         g.owner[(size_t)sl] = s.idx;
+        note_used(g, sl);
         s.owned[gi].push_back(sl);
         emit(out, gi, b, sl);
         ++st_.promoted;
@@ -210,7 +276,7 @@ int KvramResidency::plan_step(KVManager& kv0, const std::vector<KvramEntry>& ste
             if (sl < 0) continue;
             demote(g.slot_of, g.blk_of, g.owner, sl);
             g.owner[(size_t)sl] = kNone;
-            g.free.push_back(sl);
+            free_push(g, sl);
             if (k.test_mut != 2) emit(out, gi, b, -1);   /* mutation 2 (tests): the clear is skipped */
             ++st_.cleared;
         }
@@ -321,6 +387,17 @@ std::string KvramResidency::check() const {
             }
         }
         if (held != resident) return fmt("group %d: %lld resident blocks, %lld held slots", g.g, (long long)resident, (long long)held);
+        if (lend_) {   /* lever KSL: nothing at or above the live mark holds a block; the free list is a min-heap */
+            const int64_t live = live_slots(g);
+            for (int64_t s = live; s < g.n_slots; ++s)
+                if (g.blk_of[(size_t)s] >= 0)
+                    return fmt("group %d: lent slot %lld (live mark %lld) holds block %d", g.g, (long long)s, (long long)live,
+                               g.blk_of[(size_t)s]);
+            if (!std::is_heap(g.free.begin(), g.free.end(), std::greater<int32_t>()))
+                return fmt("group %d: the free slots are not a min-heap", g.g);
+            for (int64_t s = (int64_t)g.hi + 1; s < g.n_slots; ++s)
+                if (g.blk_of[(size_t)s] >= 0) return fmt("group %d: slot %lld holds a block above the high mark %d", g.g, (long long)s, g.hi);
+        }
     }
     return std::string();
 }
@@ -335,7 +412,12 @@ std::string KvramResidency::stats_text() const {
                (long long)st_.cleared, (long long)st_.evictions, (long long)st_.freed, (long long)st_.orphaned,
                (long long)st_.mandatory_short, (long long)st_.dec_rows, (long long)st_.dec_rows_host,
                st_.dec_rows > 0 ? 100.0 * (double)st_.dec_rows_host / (double)st_.dec_rows : 0.0,
-               (long long)st_.slots, (long long)res);
+               (long long)st_.slots, (long long)res) +
+           (lend_ ? fmt("; lever KSL: lent now %lld tokens a group (the most %lld, ceiling %lld), %lld mark moves, %lld reclaims "
+                        "by a prompt (tp8 loop D138)",
+                        (long long)lend_tok_, (long long)st_.lend_max_tokens, (long long)lend_ceiling(), (long long)st_.lend_sets,
+                        (long long)st_.lend_reclaims)
+                  : std::string());
 }
 
 }  /* namespace rad */
