@@ -119,6 +119,21 @@ static int g_xh = 0;   /* --xh: cross-height rule B (stage 0 rows by slot id vs 
 static int g_mxfchk = 0;   /* --mxfcheck: host double reference on the device-quantised fp8 rows (stage 0 sample) */
 static int g_whole = 0;
 static float g_warm_ms = 0;   /* kernel-team --warm-ms */   /* --wfile-whole: the file holds 96 WHOLE experts (W 2304) */
+/* verifier r2 (branch kt-v2-1126): --stress N: after a form's timing at <= 128 tokens, N more passes with a device byte compare of
+ * every call's live output rows against its first (correctness-pass) output after each call; --stress-share: every stage's
+ * one-launch chain uses ONE counter buffer (stage 0's) and one process-wide epoch, so consecutive launches on that buffer carry
+ * different routings / work lists (as an engine with one buffer would). Kernels unchanged. */
+static int g_stress = 0, g_stress_share = 0;
+static int* g_sync_shared = nullptr;
+static int g_epoch_shared = 0;
+__global__ void v2_cmp_kernel(const uint4* a, const uint4* b, size_t n, unsigned long long* bad) {
+    unsigned long long c = 0;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+        const uint4 x = a[i], y = b[i];
+        c += (x.x != y.x || x.y != y.y || x.z != y.z || x.w != y.w) ? 1ull : 0ull;
+    }
+    if (c) atomicAdd(bad, c);
+}
 
 #define CK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) { std::fprintf(stderr, "%s:%d %s: %s\n", __FILE__, __LINE__, #x, hipGetErrorString(e_)); std::exit(2); } } while (0)
 #include "w4part.inc"
@@ -315,8 +330,9 @@ struct Call {          /* one (stage, projection) launch */
                 return r4d_mxf_chain_dec(g.ts[0].data, (int)g.AR, (int)g.K, g.aq, (float*)g.as, (const void* const*)(g_r2_bm ? g_mxftab3m : g_mxf_db3 ? g_mxftab3 : g_mxftab)[stage][0],
                                          (const void* const*)(g_r2_bm ? g_mxftab3m : g_mxf_db3 ? g_mxftab3 : g_mxftab)[stage][1], (const int*)ts[2].data, (const int*)ts[3].data,
                                          (int)kE, (int)kTopK, g.mxitems, cap, aq, (float*)as, (long)K, (int)(K / 128), ts[4].data, (long)N,
-                                         (int)(2 * g_W[0]), (int)(2 * g_W[1]), (int)g_W[0], (int)g_W[1], (int)N, g_mxf_db3 | (g_r2_bm ? 2 : 0) | (g_r2_xc ? 4 : 0), kSwigluLimit, g.mxsync,
-                                         ++g.mxepoch, (long)(uintptr_t)s);
+                                         (int)(2 * g_W[0]), (int)(2 * g_W[1]), (int)g_W[0], (int)g_W[1], (int)N, g_mxf_db3 | (g_r2_bm ? 2 : 0) | (g_r2_xc ? 4 : 0), kSwigluLimit,
+                                         (g_stress_share && g_sync_shared) ? g_sync_shared : g.mxsync,
+                                         (g_stress_share && g_sync_shared) ? ++g_epoch_shared : ++g.mxepoch, (long)(uintptr_t)s);
             }
             const bool fz = g_r2_fuse && p == 0;
             if (p == 0) {
@@ -829,6 +845,8 @@ int main(int argc, char** argv) {
         else if (a == "--xh") g_xh = 1;
         else if (a == "--swq") g_swq = 1;
         else if (a == "--chain-max") g_r2_chain_max = std::atoi(nx().c_str());
+        else if (a == "--stress") g_stress = std::atoi(nx().c_str());
+        else if (a == "--stress-share") g_stress_share = 1;
         else if (a == "--mxfcheck") g_mxfchk = 1;
         else if (a == "--mxf-dec") { if (std::sscanf(nx().c_str(), "%d,%d,%d,%d,%d,%d", &g_mxf_tt_dec, &g_mxf_nw_dec, &g_mxf_pf_dec, &g_mxf_pol_dec, &g_mxf_xpf_dec, &g_mxf_dec_rows) < 5) return 2; }
         else if (a == "--mxf-pf") { if (std::sscanf(nx().c_str(), "%d,%d,%d,%d,%d", &g_mxf_tt_pf, &g_mxf_nw_pf, &g_mxf_pf_pf, &g_mxf_pol_pf, &g_mxf_xpf_pf) < 5) return 2; }
@@ -1240,6 +1258,7 @@ int main(int argc, char** argv) {
                 calls[i].dn = &calls[i + 1]; calls[i + 1].guy = calls[i].y; calls[i + 1].gup = &calls[i];
                 if (want_a8 && !calls[i].mxsync) { const size_t nb = (size_t)(4 + 2 * (calls[i].mxcap16 + 64)) * 4; CK(hipMalloc((void**)&calls[i].mxsync, nb)); CK(hipMemset(calls[i].mxsync, 0, nb)); }
             }
+        if (g_stress_share && !calls.empty()) { g_sync_shared = calls[0].mxsync; std::printf("V2 stress-share: one chain counter buffer for all stages (%p), one epoch\n", (void*)g_sync_shared); }
         if (model == "main" || g_ep) std::printf("== tokens %lld (main model rows, %lld slots%s):", (long long)tk, (long long)(tk * kTopK), g_ep ? ", EP rank's 96 whole experts" : "");
         else std::printf("== tokens %lld (%lld sequences x 5):", (long long)tk, (long long)(tk / 5));
         for (int st = 0; st < stages; ++st) std::printf(" stage %d live %lld experts, %lld slots, run max %lld;", st, (long long)rts[(size_t)st].experts, (long long)rts[(size_t)st].live, (long long)rts[(size_t)st].rmax);
@@ -1264,6 +1283,7 @@ int main(int argc, char** argv) {
             ChkStats chk;
             int vs_mx = 0, vs_mx_n = 0; long long nd6 = 0, xhn = 0, xhf = 0; RelErr ea8[2];
             std::vector<uint8_t> prev_got;
+            std::vector<std::vector<uint8_t>> firsts(calls.size());   /* verifier r2: --stress reference outputs */
             std::string hashes;   /* FNV-1a 64 of each call's whole output: two processes compare byte for byte */
             for (size_t i = 0; i < calls.size(); ++i) {
                 if (!g_xreal.empty() && calls[i].p == 1 && i > 0 && !prev_got.empty()) {   /* round 242: the chain -- this form's own gate_up -> SwiGLU */
@@ -1295,6 +1315,7 @@ int main(int argc, char** argv) {
                 if (g_i8 && g_i8check && calls[i].stage == 0) check_i8(calls[i], got, &chk);
                 const bool fzg = g_r2 && g_r2_fuse && calls[i].p == 0;   /* round 2: a fused gate_up writes no bf16 output (its h is the down call's input) */
                 const bool chainb = calls[i].p == 1 && i > 0 && ((g_r2 && g_r2_fuse) || (g_swq && !g_i8 && (g_mxf || g_a8)));
+                if (g_stress > 0 && tk <= 128 && !fzg) firsts[i] = got;
                 if (fzg) { hashes += " (fused)"; continue; }
                 if (g_mxf && g_mxf_mode == 0) {   /* kt-mxf: vs the first MXF arm (bytes), vs the a8 arm (values), host check, cross-height */
                     const size_t nv = (size_t)(calls[i].rt.live * kProj[calls[i].p].N);
@@ -1394,6 +1415,34 @@ int main(int argc, char** argv) {
                 std::printf("KTR warm=%.0f form=%s tok=%lld ev_chain=%.1f ev_min=%.1f ev_max=%.1f pe_chain=%.1f pe_min=%.1f pe_max=%.1f gu=%.1f dn=%.1f live=%lld mxMB=%.1f w4MB=%.1f iters=%d\n",
                             g_warm_ms, f.name.c_str(), (long long)tk, pm / stages, a.front() / stages, a.back() / stages, med(pass2) / stages, b.front() / stages,
                             b.back() / stages, gu / stages, dn / stages, live, wb / 1e6 / stages, wb4 / 1e6 / stages, iters);
+            }
+            if (g_stress > 0 && tk <= 128) {   /* verifier r2: N passes, every call's live rows compared on the device after it */
+                std::vector<void*> dref(nc, nullptr);
+                unsigned long long* dbad = nullptr;
+                CK(hipMalloc(&dbad, nc * 8)); CK(hipMemset(dbad, 0, nc * 8));
+                size_t ncmp = 0;
+                for (size_t i = 0; i < nc; ++i)
+                    if (!firsts[i].empty()) { CK(hipMalloc(&dref[i], firsts[i].size())); CK(hipMemcpy(dref[i], firsts[i].data(), firsts[i].size(), hipMemcpyHostToDevice)); ++ncmp; }
+                hipEvent_t s0, s1; CK(hipEventCreate(&s0)); CK(hipEventCreate(&s1)); CK(hipEventRecord(s0, s));
+                for (int it = 0; it < g_stress; ++it)
+                    for (size_t i = 0; i < nc; ++i) {
+                        if (calls[i].launch(s)) { std::printf("V2STRESS launch rc != 0\n"); break; }
+                        if (dref[i]) {
+                            const size_t nv = (size_t)calls[i].rt.live * (size_t)kProj[calls[i].p].N * 2 / 16;
+                            hipLaunchKernelGGL(v2_cmp_kernel, dim3(256), dim3(256), 0, s, (const uint4*)calls[i].y, (const uint4*)dref[i], nv, dbad + i);
+                        }
+                    }
+                CK(hipEventRecord(s1, s)); CK(hipStreamSynchronize(s));
+                float sms = 0; CK(hipEventElapsedTime(&sms, s0, s1));
+                std::vector<unsigned long long> hb(nc, 0);
+                CK(hipMemcpy(hb.data(), dbad, nc * 8, hipMemcpyDeviceToHost));
+                unsigned long long tot = 0; std::string per;
+                for (size_t i = 0; i < nc; ++i) { tot += hb[i]; char b[48]; std::snprintf(b, sizeof b, " s%d.%s=%llu%s", calls[i].stage, kProj[calls[i].p].name, hb[i], dref[i] ? "" : "(nc)"); per += b; }
+                std::printf("V2STRESS form=%s tok=%lld passes=%d share=%d compared_calls=%zu launches_per_pass=%zu bad16B=%llu |%s | %.1f ms\n", f.name.c_str(), (long long)tk,
+                            g_stress, g_stress_share, ncmp, nc, tot, per.c_str(), sms);
+                if (tot) ++fails;
+                for (auto* d : dref) if (d) hipFree(d);
+                hipFree(dbad); CK(hipEventDestroy(s0)); CK(hipEventDestroy(s1));
             }
             if (f.on == 0) stock_pass = pm;
             double bytes = 0;
