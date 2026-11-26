@@ -8532,8 +8532,10 @@ static int band_twin_check(RadBuilder* b, Model& m, const char* what, const std:
     if (gap.empty()) return RAD_OK;
     const char* ok = std::getenv("RADIANCE_DS41_BAND_TWIN_GAP_OK");
     if (ok && !std::strcmp(ok, "1")) {
-        fprintf(stderr, "radiance: deepseek41: %s: %s -- RADIANCE_DS41_BAND_TWIN_GAP_OK=1: the band layer runs its GGUF weights in "
-                        "band passes (not the home node's bytes: its own reference; tp8 loop D152)\n", what, gap.c_str());
+        static std::atomic<bool> said{false};   /* the declare runs a rank and a sizing level at a time: one line a process */
+        if (!said.exchange(true))
+            fprintf(stderr, "radiance: deepseek41: %s: %s -- RADIANCE_DS41_BAND_TWIN_GAP_OK=1: the band layer runs its GGUF weights "
+                            "in band passes (not the home node's bytes: its own reference; tp8 loop D152)\n", what, gap.c_str());
         return RAD_OK;
     }
     fprintf(stderr, "radiance: deepseek41: %s: %s -- a band pass would serve the GGUF weight alone there, other bytes than the "
