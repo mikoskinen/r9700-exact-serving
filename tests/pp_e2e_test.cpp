@@ -19128,7 +19128,10 @@ TEST(d114_kvram_folded_beneath_the_tips_levers_keeps_one_process_tokens_and_reco
         *ok += count_of(lg, "every slot = its mirror rows");
         *bad += count_of(lg, "are NOT their mirror rows");
     };
-    {
+    /* DECODE round 118 (tests only): RAD_E2E_D114_ONLY=<arm> runs that server arm alone (no KL part, no claims over the arms) -- the
+     * repeat loop for FINDINGS DECODE NOTE 11:08 */
+    const char* only = std::getenv("RAD_E2E_D114_ONLY");
+    if (!only || !*only) {
         tiny::TempDir d("pp_d114");
         World& w = world();
         const std::string one = record_single(d / "single");
@@ -19208,9 +19211,11 @@ TEST(d114_kvram_folded_beneath_the_tips_levers_keeps_one_process_tokens_and_reco
     struct Arm { const char* name; const char* cut; int lanes, bg; int form; int kvc; bool pce; int mut = 0; };
     long long held_all = 0, promoted_all = 0;
     int caught = -1;
+    long long ord5_ooo = -1, ord5_bad = -1;   /* tp8 loop D143: ctl 5 (the records' order before) -- printed, not required */
     for (const Arm a : { Arm{ "dha", "2,4", 4, 2, 2097152, 1, false }, Arm{ "lso+dha", "2,4", 4, 2, 1572866 + 2097152, 1, false },
                          Arm{ "dha-kv16", "2,4", 4, 2, 2097152, 16, false }, Arm{ "l3-pce", "1,3", 3, 1, 0, 1, true },
-                         Arm{ "dha-ctl1", "2,4", 4, 2, 2097152, 1, false, 1 } }) {
+                         Arm{ "dha-ctl1", "2,4", 4, 2, 2097152, 1, false, 1 }, Arm{ "lso-ord5", "2,4", 4, 2, 1572866 + 2097152, 1, false, 5 } }) {
+        if (only && *only && std::strcmp(only, a.name)) continue;
         std::vector<std::string> env = kSplitEnv;
         for (const char* v : { "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1",
                                "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_TEST_WAIT_MS=15", "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_LONG_BG=130" })
@@ -19219,12 +19224,31 @@ TEST(d114_kvram_folded_beneath_the_tips_levers_keeps_one_process_tokens_and_reco
         env.push_back("RADIANCE_PP_KV_CHECK=" + std::to_string(a.kvc));
         if (a.kvc > 1) env.push_back("RADIANCE_PP_KV_CHECK_DEFER=1");
         if (a.form) {
-            env = cat(env, { "RADIANCE_PP_LEAD_SEG=1", "RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=15" });
+            const char* lw = std::getenv("RAD_E2E_D114_LWAIT");   /* DECODE round 118 (tests only): the leader segments' pacing, ms */
+            env = cat(env, { "RADIANCE_PP_LEAD_SEG=1", std::string("RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=") + (lw && *lw ? lw : "15") });
             env.push_back("RADIANCE_PP_LEAD_SEG_FORM=" + std::to_string(a.form));
         }
         if (a.pce) env.push_back("RADIANCE_PREFIX_ENTRY_TOKENS=16");
         env = cat(cat(env, agx), kv);
         if (a.mut) env.push_back("RADIANCE_KVRAM_TEST_MUT=" + std::to_string(a.mut));   /* negative control: a promotion's copy skipped */
+        /* DECODE round 118 (tests only): RAD_E2E_D114_KVX="K=V ..." replaces (or adds) those engine variables in the arm's env */
+        if (const char* x = std::getenv("RAD_E2E_D114_KVX"); x && *x) {
+            std::string kvw;
+            for (const char* c = x;; ++c) {
+                if (*c == ' ' || !*c) {
+                    if (const size_t eq = kvw.find('='); eq != std::string::npos) {
+                        bool put = false;
+                        for (std::string& v : env)
+                            if (v.compare(0, eq + 1, kvw, 0, eq + 1) == 0) { v = kvw; put = true; }
+                        if (!put) env.push_back(kvw);
+                    }
+                    kvw.clear();
+                    if (!*c) break;
+                } else {
+                    kvw += *c;
+                }
+            }
+        }
         Serving pp;
         pp.model = world6().llama_rad;
         const bool started = pp.start(a.cut, cat(ext, { "--pp-lanes", std::to_string(a.lanes) }), env);
@@ -19251,6 +19275,15 @@ TEST(d114_kvram_folded_beneath_the_tips_levers_keeps_one_process_tokens_and_reco
                               "prompt-carrying steps planned behind them), %lld issued", &held, &issued);
         if (const size_t at = llog.rfind("kvram at the stop: "); at != std::string::npos)
             if (const size_t p = llog.find("promoted ", at); p != std::string::npos && p < llog.find('\n', at)) promoted = std::atoll(llog.c_str() + p + 9);
+        /* tp8 loop D143 (DECODE round 118): the records' order across the link -- the leader's steps whose records went in an earlier
+         * frame than their own (a held head's), the follower's lists applied out of the leader's order */
+        long long kq_steps = -1, kq_moved = -1, kf_lists = -1, kf_ooo = -1;
+        if (const size_t at = llog.rfind("kvram records to the follower (tp8 loop D143"); at != std::string::npos)
+            if (const size_t c = llog.find("): ", at); c != std::string::npos)
+                (void)std::sscanf(llog.c_str() + c, "): %lld steps' records in %*lld frames, %lld of them", &kq_steps, &kq_moved);
+        const std::string fkey = "kvram records from the leader (tp8 loop D143): ";
+        if (const size_t at = flog.rfind(fkey); at != std::string::npos)
+            (void)std::sscanf(flog.c_str() + at + fkey.size(), "%lld lists applied, %lld of them", &kf_lists, &kf_ooo);
         size_t ok = 0, bad = 0;
         verify_counts(llog, &ok, &bad);
         verify_counts(flog, &ok, &bad);
@@ -19262,6 +19295,17 @@ TEST(d114_kvram_folded_beneath_the_tips_levers_keeps_one_process_tokens_and_reco
                 a.name, a.cut, a.lanes, a.bg, a.form, a.kvc,
                 a.pce ? (llog.find("-- 16-token entries instead of the groups' lcm") != std::string::npos ? ", PCE 16 taken" : ", PCE 16 env (not taken: the stand-in's lcm is 16)") : "", differ, ref.size(), checks, kdiff, elines, lrc, frc, ok, bad,
                 promoted, held, issued);
+        fprintf(stderr, "    D114 %-8s records' order (D143): leader %lld steps' records sent, %lld of them in an earlier frame than their own; "
+                        "follower %lld lists applied, %lld out of the leader's order\n", a.name, kq_steps, kq_moved, kf_lists, kf_ooo);
+        if (a.mut == 5) {   /* tp8 loop D143: a held frame's records go when it is made, each frame its own lane's -- the order before */
+            ord5_ooo = kf_ooo;
+            ord5_bad = (long long)(differ + bad + elines);
+            fprintf(stderr, "    D114 ctl 5 (the records' order before D143): follower lists out of the leader's order %lld -> requests differ %d, "
+                            "verify differing %zu, E %zu (%s)\n", kf_ooo, differ, bad, elines,
+                    kf_ooo > 0 ? (ord5_bad > 0 ? "the reorder landed and broke the follower's slot cache" : "the reorder landed, its records commuted")
+                               : "the host's timing did not land the reorder");
+            continue;
+        }
         if (a.mut) {
             caught = differ > 0 || bad > 0 || kdiff > 0 || elines > 0 ? 1 : 0;
             fprintf(stderr, "    D114 ctl %d (a promotion's copy skipped) in d113's bed: %s\n", a.mut, caught ? "caught" : "NOT CAUGHT");
@@ -19292,6 +19336,8 @@ TEST(d114_kvram_folded_beneath_the_tips_levers_keeps_one_process_tokens_and_reco
         CHECK(ok > 0);
         CHECK_EQ(bad, (size_t)0);
         CHECK(promoted > 0);
+        CHECK(kf_lists > 0);
+        CHECK_EQ(kf_ooo, 0LL);
         if (a.form & 2097152) {
             CHECK(held >= 0);
             CHECK_EQ(issued, held);
@@ -19299,8 +19345,9 @@ TEST(d114_kvram_folded_beneath_the_tips_levers_keeps_one_process_tokens_and_reco
         }
         promoted_all += std::max(0LL, promoted);
     }
-    fprintf(stderr, "    D114: DHA heads held over its arms %lld; blocks promoted over the arms %lld; ctl 1 %s\n", held_all, promoted_all,
-            caught == 1 ? "caught" : "NOT CAUGHT");
+    if (only && *only) return;
+    fprintf(stderr, "    D114: DHA heads held over its arms %lld; blocks promoted over the arms %lld; ctl 1 %s; ctl 5 out of order %lld, "
+                    "broke %lld (printed, not required: timing)\n", held_all, promoted_all, caught == 1 ? "caught" : "NOT CAUGHT", ord5_ooo, ord5_bad);
     CHECK(held_all > 0);
     CHECK_EQ(caught, 1);
 }

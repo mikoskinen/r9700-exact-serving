@@ -75,23 +75,49 @@ int Engine::kvram_step(int lane) {
     });
     if (rc < 0) return rc;
     ++kvram_steps_;
-    /* the follower applies the same records before its pass (pp_ck_apply kind 2): [2, group, words, 0, 0, words...] */
+    /* the follower applies the same records before its pass (pp_ck_apply kind 2): [2, group, words, 0, seq, words...] -- queued in
+     * the order applied here, for the next frame SENT (tp8 loop D143: kvram_take_words); seq = this step's place in that order */
     if (pp_link_ && lane >= 0 && lane < RAD_PP_MAX_LANES) {
-        std::vector<int32_t>& w = kvram_words_[lane];
+        KvramWords kw;
+        kw.lane = lane;
         for (const KvramList& L : lists) {
             if (L.rec.empty()) continue;
-            w.push_back(2);
-            w.push_back(L.g);
-            w.push_back((int32_t)L.rec.size());
-            w.push_back(0);
-            w.push_back(0);
-            w.insert(w.end(), L.rec.begin(), L.rec.end());
+            if (kw.w.empty()) kw.seq = ++kvram_seq_;
+            kw.w.push_back(2);
+            kw.w.push_back(L.g);
+            kw.w.push_back((int32_t)L.rec.size());
+            kw.w.push_back(0);
+            kw.w.push_back((int32_t)(kw.seq & 0x7fffffff));
+            kw.w.insert(kw.w.end(), L.rec.begin(), L.rec.end());
         }
+        if (!kw.w.empty()) kvram_q_.push_back(std::move(kw));
     }
     RAD_TRY(kvram_apply_lists(lists));
     kvram_verify("leader");
     if (kvram_steps_ % 8192 == 0) RAD_INFO("kvram: %s", kvram_.stats_text().c_str());
     return RAD_OK;
+}
+
+/* tp8 loop D143: the records a frame of `lane` carries -- every step's not yet sent, in the order the leader applied them (a held
+ * frame's own included when it was made before), so the follower's order is the leader's whatever order the frames go in.
+ * RADIANCE_KVRAM_TEST_MUT=5: the order before (only `lane`'s own, which a held frame took when it was made). */
+void Engine::kvram_take_words(int lane, std::vector<int32_t>* out) {
+    const bool own_only = kvram_knobs().test_mut == 5;
+    int64_t n = 0;
+    for (auto it = kvram_q_.begin(); it != kvram_q_.end();) {
+        if (own_only && it->lane != lane) {
+            ++it;
+            continue;
+        }
+        if (it->lane != lane) ++kvram_q_moved_;
+        out->insert(out->end(), it->w.begin(), it->w.end());
+        ++n;
+        it = kvram_q_.erase(it);
+    }
+    if (n > 0) {
+        ++kvram_q_frames_;
+        kvram_q_steps_ += n;
+    }
 }
 
 int Engine::kvram_apply_words(const int32_t* q, int32_t n) {
@@ -104,6 +130,18 @@ int Engine::kvram_apply_words(const int32_t* q, int32_t n) {
         L.g = g;
         L.rec.assign(q + i + 5, q + i + 5 + nw);
         lists.push_back(std::move(L));
+        /* tp8 loop D143: the leader's order of the step these records are (0: a leader without the word) -- one applied after a
+         * newer step's is out of the order the leader applied them in */
+        if (const int64_t seq = q[i + 4]; seq > 0) {
+            ++kvram_fol_lists_;
+            if (seq < kvram_fol_seq_) {
+                if (++kvram_fol_ooo_ <= 8)
+                    RAD_WARN("kvram (follower): the records of the leader's KVRAM step %lld applied after those of its step %lld -- "
+                             "out of the order the leader applied them in (tp8 loop D143)", (long long)seq, (long long)kvram_fol_seq_);
+            } else {
+                kvram_fol_seq_ = seq;
+            }
+        }
         i += 5 + nw;
     }
     if (i != n) return RAD_E_STATE;

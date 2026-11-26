@@ -36,7 +36,7 @@ const KvramKnobs& kvram_knobs() {
         s.tail_blocks  = env_i64("RADIANCE_KVRAM_TAIL", 64, 1, (int64_t)1 << 30);
         s.dec_bytes    = env_i64("RADIANCE_KVRAM_DEC_MB", 8, 0, 1 << 20) << 20;
         s.verify_every = env_i64("RADIANCE_KVRAM_VERIFY", 0, 0, (int64_t)1 << 40);
-        s.test_mut     = (int)env_i64("RADIANCE_KVRAM_TEST_MUT", 0, 0, 4);
+        s.test_mut     = (int)env_i64("RADIANCE_KVRAM_TEST_MUT", 0, 0, 5);
         s.lend         = env_i64("RADIANCE_KVRAM_LEND", 0, 0, 1) == 1;
         s.lend_keep    = env_i64("RADIANCE_KVRAM_LEND_KEEP", 0, 0, (int64_t)1 << 40);
         return s;
