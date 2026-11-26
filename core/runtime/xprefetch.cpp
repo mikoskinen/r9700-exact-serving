@@ -31,7 +31,7 @@ extern "C" int rad_xo_begin_launch(const int32_t*, const int32_t*, uint32_t, voi
     return -1;
 }
 extern "C" int rad_xo_mid_launch(void** const*, uint32_t, const rad::XpRec*, const uint32_t*, uint32_t, const int32_t*,
-                                 uint64_t*, int32_t*, rad::XoStats*, void*) {
+                                 uint64_t*, int32_t*, rad::XoStats*, int, void*) {
     return -1;
 }
 extern "C" int rad_xo_end_launch(void** const*, uint32_t, const rad::XpRec*, const int32_t*, const uint64_t*, const int32_t*,
@@ -200,9 +200,10 @@ void Ctx::xp_close() {
                  (long long)x.dropped.load(), (long long)x.rests);
     if (x.xo_n > 0 && x.stream && rad_memcpy_async(x.xstats_h, x.xstats, sizeof(XoStats), x.stream) >= 0 &&
         rad_stream_sync(x.stream) >= 0)
-        RAD_INFO("rank %d: in-layer expert staging: %u routed pooled units, %u copies planned, %u landed in time (%.1f%% of the "
-                 "routed pooled units)", rank_, x.xstats_h->routed, x.xstats_h->planned, x.xstats_h->landed,
-                 x.xstats_h->routed ? 100.0 * x.xstats_h->landed / x.xstats_h->routed : 0.0);
+        RAD_INFO("rank %d: in-layer expert staging: %u routed pooled units, %u planned, gate_up landed in time %u (%.1f%%), down "
+                 "%u (%.1f%%)", rank_, x.xstats_h->routed, x.xstats_h->planned, x.xstats_h->landed,
+                 x.xstats_h->routed ? 100.0 * x.xstats_h->landed / x.xstats_h->routed : 0.0, x.xstats_h->landed_dn,
+                 x.xstats_h->routed ? 100.0 * x.xstats_h->landed_dn / x.xstats_h->routed : 0.0);
     xp_free(x);
     xp_.reset();
 }
@@ -227,7 +228,7 @@ void Ctx::xp_serve(XpState& x) {
         /* The mailbox reaches the request number once the plan has run; a higher number means a
          * later request overwrote it and this one is stale. */
         volatile XpBox* b = r.stage ? x.sbox : x.box + r.g;
-        const int cap = r.stage ? x.xo_n : x.nslots;
+        const int cap = r.stage ? 2 * x.xo_n : x.nslots;
         const auto t0 = std::chrono::steady_clock::now();
         bool got = true;
         while ((int32_t)(b->seq - r.seq) < 0) {
@@ -513,7 +514,9 @@ int Ctx::xp_step_run(int layer) {
 
 /* ---- lever XO: a routed layer's own pooled experts, staged inside the layer (rad_expert_stage). ---------------- */
 int Ctx::xo_stage(const RadPrefetchNext* nx, rad_buf counts) {
-    if (!xp_ || !nx || xp_->xo_n <= 0 || !counts) return 0;
+    /* Lane 0 only: the staging patches the layer's shared weight tables, so a layer issued on the second lane (a piece that
+     * can run beside lane 0) is left as before. */
+    if (!xp_ || !nx || xp_->xo_n <= 0 || !counts || lane_ != 0) return 0;
     if (!rec_) return xo_stage_run(*nx, counts);
     TapeXp p;
     p.next = *nx;
@@ -578,21 +581,22 @@ int Ctx::xo_stage_run(const RadPrefetchNext& nx, rad_buf counts) {
         rad_memcpy_async(x.xstats_h, x.xstats, sizeof(XoStats), x.stream) >= 0) {
         /* stats_h lags: the copy lands with the side stream's next sync; what it says is one window old */
         const volatile XoStats* h = x.xstats_h;
-        RAD_INFO("rank %d: in-layer expert staging window: %u routed pooled units, %u copies planned, %u landed in time "
-                 "(%.1f%%), %lld dropped behind a slow queue", rank_, h->routed, h->planned, h->landed,
-                 h->routed ? 100.0 * h->landed / h->routed : 0.0, (long long)x.dropped.load());
+        RAD_INFO("rank %d: in-layer expert staging window: %u routed pooled units, %u planned, gate_up landed in time %u "
+                 "(%.1f%%), down %u (%.1f%%), %lld dropped behind a slow queue", rank_, h->routed, h->planned, h->landed,
+                 h->routed ? 100.0 * h->landed / h->routed : 0.0, h->landed_dn, h->routed ? 100.0 * h->landed_dn / h->routed : 0.0,
+                 (long long)x.dropped.load());
     }
     return 1;
 }
 
 int Ctx::xo_split_run(int layer, int part) {
     XpState& x = *xp_;
-    if (x.xo_layer < 0 || layer != x.xo_layer || (part != 1 && part != 2)) return RAD_OK;
+    if (x.xo_layer < 0 || layer != x.xo_layer || part < 1 || part > 3) return RAD_OK;
     XpLayer& L = x.layers[(size_t)layer];
     const RadStream cs = cur_stream();
-    if (part == 1) {
+    if (part == 1 || part == 2) {   /* 1: before the pooled gate_up; 2: before the pooled down */
         if (rad_xo_mid_launch((void** const*)L.map, x.xo_ne, x.srec, (const uint32_t*)rad_dev_device_ptr(x.sdone), x.sseq,
-                              x.sidx, x.ssaved, x.scls, x.xstats, (void*)cs))
+                              x.sidx, x.ssaved, x.scls, x.xstats, part == 2 ? 1 : 0, (void*)cs))
             return RAD_E_DEVICE;
         return RAD_OK;
     }
