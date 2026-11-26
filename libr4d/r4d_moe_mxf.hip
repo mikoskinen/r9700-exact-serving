@@ -1309,7 +1309,20 @@ void mxf_launch4(const MxfArgs& p, int fuse, bool dec, long Nmax, int cap, hipSt
 struct MxfChainRec { MxfArgs g; const uint16_t* x = nullptr; uint32_t x_ld = 0; int M = 0, K = 0; };
 std::mutex g_mxf_chain_mu;
 std::unordered_map<const void*, MxfChainRec> g_mxf_chain;
-struct MxfInst { int* sync = nullptr; int cap = 0; };
+// The instance's chain counters, ONE SET A STREAM: the pair's lanes issue the same layer's op on their own streams at once, and two
+// launches on one counter set would mix their counts. A stream takes a free set at its first chain launch (kMxfSyncs; more streams:
+// the three launches). The op stays a concurrent row (no state is shared between launches on different streams).
+constexpr int kMxfSyncs = 8;
+struct MxfInst { int* sync = nullptr; int cap = 0; std::mutex mu; void* streams[kMxfSyncs] = {}; };
+int* mxf_inst_sync(MxfInst* in, void* stream) {
+    if (!in || !in->sync) return nullptr;
+    std::lock_guard<std::mutex> lk(in->mu);
+    for (int i = 0; i < kMxfSyncs; ++i) {
+        if (in->streams[i] == stream) return in->sync + (size_t)i * (size_t)(4 + 2 * in->cap);
+        if (!in->streams[i]) { in->streams[i] = stream; return in->sync + (size_t)i * (size_t)(4 + 2 * in->cap); }
+    }
+    return nullptr;
+}
 int mxf_chain_max() {   // R4D_MXF_CHAIN_MAX (routed rows, default 192 = 32 tokens at ETP's top 6; 0 = never the one-launch chain)
     static const int v = [] { const char* e = std::getenv("R4D_MXF_CHAIN_MAX"); return e && *e ? std::atoi(e) : 192; }();
     return v;
@@ -1389,15 +1402,16 @@ int mxf_gemm_launch(const RadArgs* a, RadStream stream, int fuse) {
             r = it2->second;
         }
         if (r.M * top != TR || r.g.Hq != a->t[0].data) return RAD_E_STATE;   // not this layer's gate_up
-        const MxfInst* in = (const MxfInst*)a->instance;
-        if (TR <= mxf_chain_max() && in && in->sync && cap <= in->cap && (Nmax % 256) == 0) {
+        MxfInst* in = (MxfInst*)a->instance;
+        int* sy = (in && TR <= mxf_chain_max() && cap <= in->cap && (Nmax % 256) == 0) ? mxf_inst_sync(in, (void*)stream) : nullptr;
+        if (sy) {
             static std::atomic<int> said{0};
             if (!said.exchange(1)) std::fprintf(stderr, "radiance: libr4d: lever MXF: the one-launch decode chain (quant + items, fused gate_up, down; "
                                                        "device-kept ordering, no host epoch) up to %d routed rows\n", mxf_chain_max());
             const int cgg = (r.g.Nmax / 2 + 127) / 128, cgd = (int)(Nmax / 256), ngu = cap * cgg, nd = cap * cgd;
             const unsigned grid = (unsigned)(r.M + 1 + ngu + nd);
-            if (mxf_d3_env()) hipLaunchKernelGGL((mxf_chain_eng_kernel<1>), dim3(grid), dim3(256), 0, s, r.g, p, r.x, r.x_ld, r.M, r.K, (int)ne, cap, cgg, cgd, ngu, nd, in->sync);
-            else hipLaunchKernelGGL((mxf_chain_eng_kernel<0>), dim3(grid), dim3(256), 0, s, r.g, p, r.x, r.x_ld, r.M, r.K, (int)ne, cap, cgg, cgd, ngu, nd, in->sync);
+            if (mxf_d3_env()) hipLaunchKernelGGL((mxf_chain_eng_kernel<1>), dim3(grid), dim3(256), 0, s, r.g, p, r.x, r.x_ld, r.M, r.K, (int)ne, cap, cgg, cgd, ngu, nd, sy);
+            else hipLaunchKernelGGL((mxf_chain_eng_kernel<0>), dim3(grid), dim3(256), 0, s, r.g, p, r.x, r.x_ld, r.M, r.K, (int)ne, cap, cgg, cgd, ngu, nd, sy);
             return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
         }
         // three launches from the same arguments (taller than the chain's band, or no instance buffer)
@@ -1421,7 +1435,7 @@ extern "C" int r4d_rad_moe_mxf_down_init(const RadParam* p, int n_p, int, int, v
     const long ne = rad_param_geti(p, n_p, "n_expert", 384);
     in->cap = (int)(ne + (mxf_chain_max() + 63) / 64 + 1);
     void* q = nullptr;
-    const size_t bytes = (size_t)(4 + 2 * in->cap) * sizeof(int);
+    const size_t bytes = (size_t)kMxfSyncs * (size_t)(4 + 2 * in->cap) * sizeof(int);
     if (hipMalloc(&q, bytes) == hipSuccess) {
         if (hipMemset(q, 0, bytes) == hipSuccess && hipDeviceSynchronize() == hipSuccess) in->sync = (int*)q;
         else (void)hipFree(q);

@@ -11758,8 +11758,6 @@ extern "C" int rad_kernel_concurrent(int i) {
         // Each model-local entry validates metadata before its dependent data launch.
         "position_scale_", "ministral_rope_", "pixtral_rope_", "pixtral_merge_", "embed_attn_",
         "seg_mean_bf16_sum",
-        /* MXF ENGINE: moe_mxf_down's one-launch chain keeps its counters in its instance between launches */
-        "moe_mxf_down",
     };
     for (const char* p : kStateful)
         if (std::strncmp(k->name, p, std::strlen(p)) == 0) return 0;
