@@ -2063,7 +2063,9 @@ int64_t Scheduler::bi_chunk_plan(SchedReq& s, const Request& r, int64_t target, 
      * --max-num-batched-tokens less what is planned; the rows behind it that no longer fit wait a step. Without this a
      * long prefill waits as long as more decode rows than the slack (2112 - 2048 = 64 at the DS line's budget) run beside
      * it. The piece is one D would cut at any budget, so exactness is D's. */
-    bool pf = lba_rows_ > 0;   /* tp8 loop P86 (lever LBA): a chunk LBG's early walk took out of the plan was its first prefill */
+    /* tp8 loop P86 (lever LBA): a chunk LBG's early walk took out of the plan was its first prefill; tp8 loop P107b (HRB): unless its
+     * rows went back to the budget (lba_kept_ = the rows that still count) */
+    bool pf = lba_kept_ > 0;
     for (const StepEntry& e : plan_.e) pf = pf || e.is_prefill;
     if (pf) return 0;
     int64_t emin = pe;
@@ -2108,7 +2110,7 @@ int64_t Scheduler::lane_d_piece(const SchedReq& s, int64_t p, int64_t* ckpt) con
  * sched_noa 1 the step already carries a NOA piece. */
 int64_t Scheduler::noa_room() const {
     if (!noa_step_ || (noa_mode_ == 1 && noa_pieces_now_ > 0)) return 0;
-    if (lba_rows_ > 0) return std::max<int64_t>(0, cfg_.max_tok - room_taken());   /* tp8 loop P86: the chunk LBA's early walk took out */
+    if (lba_kept_ > 0) return std::max<int64_t>(0, cfg_.max_tok - room_taken());   /* tp8 loop P86: the chunk LBA's early walk took out (P107b: still counted) */
     for (const StepEntry& e : plan_.e)
         if (e.is_prefill) return std::max<int64_t>(0, cfg_.max_tok - room_taken());   /* tp8 loop F71: + the inbox rows when set */
     return 0;
@@ -4402,6 +4404,7 @@ const RadBatch* Scheduler::step() {
     plan_.reset();
     plan_.spec_is_tree = tree_;
     lba_rows_ = 0;       /* tp8 loop P86: set again by this plan's lane_lba_early, before its admission walk */
+    lba_kept_ = lba_back_ = 0;   /* tp8 loop P107b */
     lba_out_ = false;
     step_prefill_tok_ = 0;
     step_decode_tok_ = 0;
@@ -5114,8 +5117,12 @@ const RadBatch* Scheduler::step() {
     /* tp8 loop P86 (lever LBA, fn4 pp_long_bg + 128 x k): LBG's walk over this plan's continuing prompt chunks before the admission walk;
      * the rows that leave the plan are the room LBA's asks may take past a head refused for budget (lane_lba_early). Off: nothing. */
     lba_rows_ = 0;
+    lba_kept_ = lba_back_ = 0;
     lba_out_ = false;
     if (lanes_ && !preempted_here && !cb_held && !hold_prefill) lane_lba_early(hold_prefill, &capped_at);
+    /* tp8 loop P107b (lever HRB, fn4 pp_long_bg + 32768 / + 65536): the held / lent chunks' rows the early walk gave back are this step's
+     * budget again (none of them runs in it); 0 without the bits */
+    budget += lba_back_;
     if (!preempted_here && !cb_held && (!hold_prefill || bypass)) {
         /* `at` walks the queue and `took_` is what it admitted: a request whose media is not
          * encoded yet stays where it is and the one behind it is asked, so the queue is compacted
@@ -5310,7 +5317,7 @@ const RadBatch* Scheduler::step() {
             bool kept = false;   /* a request this walk left waiting ahead of the next one: one free card stays for it */
             int asks = 0;
             for (size_t i = at; i < waiting_.size() && N > 0 && asks < kLbaAsks && (int64_t)plan_.e.size() < cfg_.max_seqs; ++i) {
-                const int64_t room = budget + lba_rows_;
+                const int64_t room = budget + lba_kept_;   /* tp8 loop P107b: the rows given back are in budget already */
                 if (room < std::max<int64_t>(geo_.quantum, 1)) break;
                 const int32_t slot = waiting_[i];
                 SchedReq& s = *reqs_[(size_t)slot];
@@ -5379,6 +5386,8 @@ const RadBatch* Scheduler::step() {
                              (long long)lba_rows_);
             }
         }
+        /* tp8 loop P107b (lever HRB): a plan that gave rows back -- the requests its walk admitted (the LBA asks' included) */
+        if (lba_back_ > 0 && lanes_) lanes_->note_hrb_adm_locked((int64_t)took_.size());
         /* lever CBH's mix counts (any setting): steps that admitted two or more waiting requests, and steps that admitted one */
         if (took_.size() >= 2) { ++cbh_n_[7]; cbh_n_[8] += (int64_t)took_.size(); }
         else if (took_.size() == 1) ++cbh_n_[9];

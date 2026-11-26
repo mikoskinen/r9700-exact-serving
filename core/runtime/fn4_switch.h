@@ -959,6 +959,17 @@
  *                   --pp-lanes 5 + RADIANCE_PP_BG_LANE=3 runs today's two-BG-lane form in process (COORD 03:43 26.11.: the ref arm
  *                   beside lever MLN's m3b in ONE start; 1026 + 16384 = 17410 vs m3b's 1027). Which lane runs a piece only (rule A).
  *                   The run-end line 'lever BGN' counts the lends a BG lane took (set once in the run).
+ *                   + 32768 and / or + 65536 (tp8 loop P107b, HRB: held / lent rows back to the step's budget) on a value with LBA
+ *                   (+ 128 x k; without it nothing changes): the rows of the chunks LBA's early walk HELD for a BG lane (+ 32768) and
+ *                   / or LENT to one (+ 65536) go back to the decode lane's step budget before the admission walk and stop counting
+ *                   as the plan's prefill -- option D's over-budget first-prefill rule, NOA's room and the inbox's room_taken see the
+ *                   step as it goes out (those rows do not run in it). Today (P86) they still count and only LBA's short whole rests
+ *                   may take them, so while a long prompt's pieces are on every BG lane its next chunk is held at every plan (no time
+ *                   bound: pieces in flight) and the lane's waiting head is refused 'no budget with nothing admitted' for the whole
+ *                   prefill (RESULTS lq345 rbh-fix 26.11.: 471.3 s of W with HXP on). With + 32768 such a head takes its option D
+ *                   piece in that plan (the one-process cut at the returned budget), then goes the M8 / RBG / RBH way of any newcomer
+ *                   beside decode rows. Admission order only (rule A). The run-end line 'tp8 loop P107b' counts the plans that gave
+ *                   rows back, the rows, and the admissions those plans made.
  *   pp_cold_bg     scheduler, the two-node LEADER (tp8 loop P58, lever CDP; 118 here, after exl3_x6w): N = 1 .. 8 -- a LONE cold
  *                   prompt (its home lane plans a step of prompt rows only and no other lane runs a sequence of its own) lends its
  *                   chunks to the first N BG lanes too where one has an empty inbox, not only to the decode lanes: up to decode
@@ -1416,10 +1427,12 @@ int  pp_long_bg();
  * hold) + 64 (tp8 loop P79b, LBW: span pieces on idle BG lanes) + 128 x k (tp8 loop P86, LBA: k = 1 .. 16, short whole rests of <= 256 x k
  * rows admitted past a head refused for budget on the rows LBG takes out of the plan) + 4096 (tp8 loop P107, HXP: a time hold's expiry
  * stands for the rest of its plan) + 8192 (tp8 loop D129, CRL: a cone replay's chunks go through LBG's walk too) + 16384 (tp8 loop D137,
- * BGN: N caps every BG lend path, not LBG's walks alone), or 0. The lanes, LBT, LBN, LBW, LBA, HXP, CRL, BGN of a value. */
-constexpr int kLongBgFlagBits = 4096 | 8192 | 16384;   /* HXP / CRL / BGN: on any N, outside LBA's 128 x k field */
+ * BGN: N caps every BG lend path, not LBG's walks alone) + 32768 / + 65536 (tp8 loop P107b, HRB: the rows LBA's early walk HELD / LENT
+ * out of the plan go back to the step's budget), or 0. The lanes, LBT, LBN, LBW, LBA, HXP, CRL, BGN, HRB of a value. */
+constexpr int kLongBgFlagBits = 4096 | 8192 | 16384 | 32768 | 65536;   /* HXP / CRL / BGN / HRB: on any N, outside LBA's 128 x k field */
 inline bool pp_long_bg_ok(int v) {
-    const int u = v & ~kLongBgFlagBits;   /* tp8 loop P107: + 4096 (HXP); D129: + 8192 (CRL); D137: + 16384 (BGN) -- on any N */
+    /* tp8 loop P107: + 4096 (HXP); D129: + 8192 (CRL); D137: + 16384 (BGN); P107b: + 32768 / + 65536 (HRB) -- on any N */
+    const int u = v & ~kLongBgFlagBits;
     return v == 0 || ((u & 15) >= 1 && (u & 15) <= 8 && v >= 0 && (u >> 7) <= 16);
 }
 inline int  long_bg_lanes(int v) { return pp_long_bg_ok(v) ? (v & 15) : 0; }
@@ -1440,6 +1453,14 @@ inline bool long_bg_crl(int v) { return long_bg_lanes(v) > 0 && (v & 8192) != 0;
  * lanes from N on stay idle (a start with --pp-lanes 5 + RADIANCE_PP_BG_LANE=3 then runs the two-BG-lane form in process: the A/B arm
  * of lever MLN's third BG lane). Which lane runs a piece only (rule A). 0 = every BG lane (today). */
 inline bool long_bg_bgn(int v) { return long_bg_lanes(v) > 0 && (v & 16384) != 0; }
+/* tp8 loop P107b (HRB, + 32768 held / + 65536 lent; acts with LBA only: its early walk is where chunks leave a plan before the admission
+ * walk): bit 1 = the rows of the chunks LBA's early walk HELD for a BG lane go back to the step's budget and stop counting as the plan's
+ * prefill (option D's over-budget rule, NOA's room, room_taken); bit 2 = the same for the rows it LENT to a BG lane. 0 = today (P86: they
+ * still count, only LBA's own asks take them). Admission order only (rule A: every piece is the one-process cut, the held chunk is the
+ * same rows later). */
+inline int  long_bg_hrb(int v) {
+    return long_bg_lanes(v) > 0 && long_bg_lba_rows(v) > 0 ? ((v & 32768) ? 1 : 0) | ((v & 65536) ? 2 : 0) : 0;
+}
 /* tp8 loop P65 (pp_wait_steal, lever WST): the switch once set, else RADIANCE_PP_WAIT_STEAL at start (0 = off, D = the lanes' live
  * count bound); read at every plan of a decode lane. */
 int  pp_wait_steal();

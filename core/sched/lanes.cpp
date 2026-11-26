@@ -125,6 +125,15 @@ void LaneSet::init(std::vector<Scheduler*> lanes) {
             RAD_INFO("lanes: RADIANCE_PP_LONG_BG=%d: + 8192 (tp8 loop D129, CRL) -- a PSK-CR cone replay's chunk beside decode rows goes "
                      "through LBG's walk too: its pieces the cold run's grid chunks up to the replay's end, each a replay chunk while it "
                      "starts below that end, the one snapshot at the end", fn4::pp_long_bg());
+        if (bg_lane() >= 0 && fn4::long_bg_hrb(fn4::pp_long_bg()))   /* tp8 loop P107b (lever HRB) */
+            RAD_INFO("lanes: RADIANCE_PP_LONG_BG=%d: %s (tp8 loop P107b, HRB) -- the rows of the chunks LBA's early walk %s go back to the "
+                     "step's budget before the admission walk and stop counting as the plan's prefill", fn4::pp_long_bg(),
+                     fn4::long_bg_hrb(fn4::pp_long_bg()) == 3 ? "+ 32768 + 65536" : fn4::long_bg_hrb(fn4::pp_long_bg()) == 1 ? "+ 32768" : "+ 65536",
+                     fn4::long_bg_hrb(fn4::pp_long_bg()) == 3 ? "held for a BG lane or lent to one"
+                     : fn4::long_bg_hrb(fn4::pp_long_bg()) == 1 ? "held for a BG lane" : "lent to a BG lane");
+        else if (bg_lane() >= 0 && (fn4::pp_long_bg() & (32768 | 65536)))
+            RAD_WARN("lanes: RADIANCE_PP_LONG_BG=%d: + 32768 / + 65536 (tp8 loop P107b, HRB) act with LBA only (+ 128 x k): nothing changes",
+                     fn4::pp_long_bg());
         if (bg_lane() < 0)
             RAD_WARN("lanes: RADIANCE_PP_LONG_BG=%d (tp8 loop P59b) without BG lanes (RADIANCE_PP_BG_LANE): nothing to lend to, a long "
                      "prompt's chunks run as before", fn4::pp_long_bg());
@@ -969,6 +978,7 @@ void Scheduler::lane_lbt_plan(bool hold_prefill) {
  * is held. */
 int64_t Scheduler::lane_lba_early(bool hold_prefill, int32_t* capped_at) {
     lba_rows_ = 0;
+    lba_kept_ = lba_back_ = 0;
     lba_out_ = false;
     if (hold_prefill || waiting_.empty() || !lanes_ || n_lanes_ <= 1 || !lanes_->split_on() || lanes_->planners_locked().empty()) return 0;
     if (lanes_->bg_lane() < 0 || lanes_->is_bg(lane_) || lanes_->relay_bg(lane_)) return 0;
@@ -986,7 +996,7 @@ int64_t Scheduler::lane_lba_early(bool hold_prefill, int32_t* capped_at) {
     for (const StepEntry& e : plan_.e) any_dec = any_dec || !e.is_prefill;
     if (!any_dec) return 0;
     std::vector<size_t> out;
-    int64_t rows = 0, lent = 0, held = 0;
+    int64_t rows = 0, lent = 0, held = 0, rows_held = 0;
     for (size_t ei = 0; ei < plan_.e.size(); ++ei) {
         StepEntry& e = plan_.e[ei];
         const bool base = e.home < 0 && e.is_prefill && e.slot >= 0 && (size_t)e.slot < reqs_.size() && reqs_[(size_t)e.slot] &&
@@ -1009,6 +1019,7 @@ int64_t Scheduler::lane_lba_early(bool hold_prefill, int32_t* capped_at) {
         if (got <= 0) continue;
         out.push_back(ei);
         rows += e.n_tokens;
+        if (got != 1) rows_held += e.n_tokens;
         ++(got == 1 ? lent : held);
     }
     if (out.empty()) return 0;
@@ -1026,7 +1037,14 @@ int64_t Scheduler::lane_lba_early(bool hold_prefill, int32_t* capped_at) {
     lane_bg_drop(out);   /* plan_.phase is still reset()'s DECODE here: no step counter moves */
     lba_out_ = true;
     lba_rows_ = rows;
+    /* tp8 loop P107b (lever HRB, fn4 pp_long_bg + 32768 / + 65536): the held / lent chunks' rows given back to the step's budget (the
+     * caller adds lba_back_ to it before the admission walk); the rest still counts as planned (lba_kept_). None of them runs in this
+     * step: a held chunk is planned again at the next (the same rows, rule A), a lent one runs as BG pieces. */
+    const int hrb = fn4::long_bg_hrb(v);
+    lba_back_ = ((hrb & 1) ? rows_held : 0) + ((hrb & 2) ? rows - rows_held : 0);
+    lba_kept_ = rows - lba_back_;
     lanes_->note_lba_early_locked(lent, held, rows);
+    if (lba_back_ > 0) lanes_->note_hrb_back_locked((hrb & 1) ? rows_held : 0, (hrb & 2) ? rows - rows_held : 0);
     return rows;
 }
 

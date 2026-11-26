@@ -432,6 +432,11 @@ public:
         if (past) ++hold_ep_past_;
     }
     void note_hxp_locked(bool stood) { ++(stood ? hxp_stood_ : hxp_rearm_); }
+    /* tp8 loop P107b (lever HRB, fn4 pp_long_bg + 32768 / + 65536): a plan whose early LBA walk gave held / lent chunks' rows back to the
+     * step's budget (the rows of each kind), and the requests such a plan's admission walk then admitted (0 counted: a plan that admitted
+     * none) */
+    void note_hrb_back_locked(int64_t held_rows, int64_t lent_rows) { ++hrb_plans_; hrb_rows_held_ += held_rows; hrb_rows_lent_ += lent_rows; }
+    void note_hrb_adm_locked(int64_t n) { if (n > 0) { ++hrb_adm_plans_; hrb_adm_ += n; } }
     /* tp8 loop P59b (RADIANCE_PP_LONG_BG_HOLD_MS=H, 0 .. 60000, default 5000): with no idle BG lane and nothing of the prompt in flight,
      * its chunk is held too -- out of the home's step, planned again at the next -- for up to H ms from its first such hold, so a second
      * long prompt on the lane (or BG lanes busy with newcomers for a moment) does not fall back to a MIXED chunk that arms the
@@ -492,6 +497,9 @@ public:
         /* tp8 loop P107: time-hold episodes ended lent / home, their summed / longest us, those past twice the bound; holds re-armed
          * in their expiry's plan, expiries that stood (HXP) */
         int64_t hold_ep_lent = 0, hold_ep_home = 0, hold_ep_us = 0, hold_ep_max_us = 0, hold_ep_past = 0, hxp_rearm = 0, hxp_stood = 0;
+        /* tp8 loop P107b (lever HRB): plans that gave rows back, the held / lent rows given back, plans of them that admitted >= 1, the
+         * requests they admitted */
+        int64_t hrb_plans = 0, hrb_rows_held = 0, hrb_rows_lent = 0, hrb_adm_plans = 0, hrb_adm = 0;
     };
     Counts counts() const {
         std::lock_guard<std::mutex> lk(*mu_);
@@ -568,6 +576,11 @@ public:
         c.hold_ep_past = hold_ep_past_;
         c.hxp_rearm = hxp_rearm_;
         c.hxp_stood = hxp_stood_;
+        c.hrb_plans = hrb_plans_;
+        c.hrb_rows_held = hrb_rows_held_;
+        c.hrb_rows_lent = hrb_rows_lent_;
+        c.hrb_adm_plans = hrb_adm_plans_;
+        c.hrb_adm = hrb_adm_;
         return c;
     }
     void note_lent_locked(int64_t rows, bool tok) { rows_ += rows; if (tok) ++tok_; }
@@ -605,6 +618,7 @@ private:
     int64_t crl_n_[kCrlN] = {};             /* tp8 loop D129 (lever CRL) */
     int64_t hold_ep_lent_ = 0, hold_ep_home_ = 0, hold_ep_us_ = 0, hold_ep_max_us_ = 0, hold_ep_past_ = 0, hxp_rearm_ = 0,
             hxp_stood_ = 0;   /* tp8 loop P107 */
+    int64_t hrb_plans_ = 0, hrb_rows_held_ = 0, hrb_rows_lent_ = 0, hrb_adm_plans_ = 0, hrb_adm_ = 0;   /* tp8 loop P107b (lever HRB) */
     int64_t long_hold_ms_ = 5000;           /* RADIANCE_PP_LONG_BG_HOLD_MS (long_hold_ms, tp8 loop P59b) */
     bool    span_on_ = true;                /* RADIANCE_PP_SPAN (span_on) */
     int64_t span_tail_ = 0;                 /* RADIANCE_PP_SPAN_TAIL (span_tail) */

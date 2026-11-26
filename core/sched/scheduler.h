@@ -1591,8 +1591,9 @@ private:
     bool     inbox_defer_ = true;
     int64_t  inbox_defer_n_ = 0;
     /* tp8 loop P86 (lever LBA): + the rows LBG's early walk took out of the plan (lba_rows_), so BI's over-budget rule and NOA's room
-     * see the step as without the lever; LBA's own asks take those rows (scheduler.cpp, the admission walk) */
-    int64_t  room_taken() const { return plan_.n_tok + lba_rows_ + (plan_reserved_ ? lane_reserved_ : 0); }
+     * see the step as without the lever; LBA's own asks take those rows (scheduler.cpp, the admission walk). tp8 loop P107b (HRB): only
+     * the rows of them that still count (lba_kept_; = lba_rows_ unless pp_long_bg + 32768 / + 65536 gave some back to the budget) */
+    int64_t  room_taken() const { return plan_.n_tok + lba_kept_ + (plan_reserved_ ? lane_reserved_ : 0); }
     void    lane_plan_begin();
     void    lane_plan_end();
     int64_t lane_reserve(int64_t budget);
@@ -1652,6 +1653,10 @@ private:
     int64_t lane_lba_early(bool hold_prefill, int32_t* capped_at);
     int64_t lba_rows_ = 0;
     bool    lba_out_ = false;
+    /* tp8 loop P107b (lever HRB, fn4 pp_long_bg + 32768 held / + 65536 lent): of lba_rows_, the rows that still count as planned
+     * (lba_kept_: option D's first prefill, NOA's room, room_taken, LBA's asks' room beside the budget) and the rows given back to the
+     * step's budget before the admission walk (lba_back_ = lba_rows_ - lba_kept_; 0 without the bits). Set by lane_lba_early. */
+    int64_t lba_kept_ = 0, lba_back_ = 0;
     /* tp8 dev M5: the piece one process (option D, sched_bi_chunk 3) cuts next from `p` inside s's alone piece [bi_beg,
      * bi_end) beside decode rows -- the largest grid end within the room one process plans a mixed piece at (the budget in
      * force less its decode room), else the first end with >= kBiMinPiece rows a side, else the piece's rest -- and the

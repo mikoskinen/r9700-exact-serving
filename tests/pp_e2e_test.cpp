@@ -13593,6 +13593,140 @@ TEST(p107_hxp_rbh_and_lbg_holds_under_lba_serve_one_process_tokens) {
     CHECK(eps_all > 0);
 }
 
+/* tp8 loop P107b (lever HRB, fn4 pp_long_bg + 32768 held / + 65536 lent; PREFILL round 105): P107's bed (the H1 llama with window state at
+ * a cut, six clients x three follow-up turns, then the short-tail probes with every probability; --max-num-seqs 6; LBA + RBH + a 1-ms hold
+ * bound) with the held / lent chunks' rows given back to the step's budget before the admission walk. Arms: 4 lanes BG 2 W(2,4) at 5122
+ * (the AgentX arms' 1026 + HXP: today's budget), 37890 (+ 32768), 103426 (+ 32768 + 65536), W(1,3) at 37890. Every turn + probe (tokens
+ * + every probability) = one process's, the follower mirrors restores (> 0), KV copies byte-equal, no E line; the run-end P107b line names
+ * the value with HRB held / lent on / off (absent at 5122: HRB off and never acted). How often a plan gives rows back here depends on the
+ * host's timing (a request must wait while a chunk is held / lent): printed; the admission itself is the in-process case's (sched_test
+ * lanes_p107b_hrb_held_rows_go_back_to_the_budget_so_a_head_is_admitted_beside_a_held_chunk). */
+TEST(p107b_hrb_held_rows_back_to_the_budget_serve_one_process_tokens) {
+    REQUIRE(world().ok);
+    auto cnt = [](const std::string& s, const std::string& what) {
+        size_t n = 0;
+        for (size_t at = s.find(what); at != std::string::npos; at = s.find(what, at + what.size())) ++n;
+        return n;
+    };
+    auto load = [&](int port) {
+        std::vector<std::vector<int32_t>> out(18), prm(18);
+        std::vector<std::future<void>> cl;
+        for (int c = 0; c < 6; ++c)
+            cl.push_back(std::async(std::launch::async, [&, c] {
+                std::vector<int32_t> p = prompt_ids(7500 + c, 420 + 60 * c);
+                for (int k = 0; k < 3; ++k) {
+                    std::vector<int32_t>& o = out[(size_t)(3 * c + k)];
+                    prm[(size_t)(3 * c + k)] = p;
+                    o = complete(port, p, 10 + 2 * c);
+                    p.insert(p.end(), o.begin(), o.end());
+                    const std::vector<int32_t> more = prompt_ids(7600 + 10 * c + k, 90);
+                    p.insert(p.end(), more.begin(), more.end());
+                }
+            }));
+        for (auto& f : cl) f.get();
+        for (int c = 0; c < 6; ++c)
+            for (int k = 1; k < 3; ++k) {
+                const std::vector<int32_t>& p = prm[(size_t)(3 * c + k)];
+                const size_t from = prm[(size_t)(3 * c + k - 1)].size();
+                for (size_t q = (from + 63) / 64 * 64; q + 10 < p.size(); q += 64) {
+                    std::vector<int32_t> pr(p.begin(), p.begin() + (std::ptrdiff_t)(q + 10));
+                    for (int32_t x : prompt_ids(7700 + 100 * c + 10 * k + q / 64, 6)) pr.push_back(x);
+                    const json b = { { "prompt", pr }, { "n_predict", 6 }, { "temperature", 0.0 }, { "ignore_eos", true },
+                                     { "return_tokens", true }, { "n_probs", 3 } };
+                    Call call;
+                    std::string body;
+                    const json j = call.send(port, "/completion", b.dump()) && call.read(&body) == 200 ? json::parse(body, nullptr, false)
+                                                                                                      : json();
+                    std::vector<int32_t> o = j.is_object() && j.contains("tokens") ? j["tokens"].get<std::vector<int32_t>>()
+                                                                                    : std::vector<int32_t>{};
+                    if (!o.empty())
+                        o.push_back((int32_t)std::hash<std::string>{}(j.value("completion_probabilities", json::array()).dump()));
+                    out.push_back(o);
+                }
+            }
+        return out;
+    };
+    const std::vector<std::string> swa = { "RADIANCE_LLAMA_TEST_SWA=24" };
+    const std::vector<std::string> ck = { "--checkpoint-interval", "64", "--max-num-seqs", "6" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", ck, swa));
+        ref = load(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    struct Arm { const char* cut; int lbg; };
+    long long plans_all = 0, adm_all = 0;
+    for (const Arm arm : { Arm{ "2,4", 5122 }, Arm{ "2,4", 37890 }, Arm{ "2,4", 103426 }, Arm{ "1,3", 37890 } }) {
+        std::vector<std::string> env = cat(swa, { "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                                                  "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_BG_LANE=2",
+                                                  "RADIANCE_PP_BG_RESTORE=2", "RADIANCE_PP_LONG_BG_HOLD_MS=1",
+                                                  "RADIANCE_PP_LONG_BG=" + std::to_string(arm.lbg) });
+        Serving sv;
+        REQUIRE(sv.start(arm.cut, cat(ck, { "--pp-lanes", "4" }), env));
+        const std::vector<std::vector<int32_t>> got = load(sv.port);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long rs = -1, sa = -1, wb = -1;
+        if (const size_t at = flog.find("checkpoint restore(s) and "); at != std::string::npos)
+            if (const size_t ls = flog.rfind("follower: ", at); ls != std::string::npos)
+                (void)std::sscanf(flog.c_str() + ls, "follower: %lld checkpoint restore(s) and %lld save(s) mirrored from the leader's "
+                                                     "steps, %lld window", &rs, &sa, &wb);
+        const bool kv_equal = flog.find("NOT the owner's bytes") == std::string::npos;
+        const size_t elines = cnt(llog, "\nE ") + cnt(flog, "\nE ");
+        /* the LAST run-end P107b line */
+        int v = 0;
+        char held[8] = {}, lent[8] = {};
+        long long plans = -1, rows = -1, rh = -1, rl = -1, aplans = -1, adm = -1;
+        const size_t at = llog.rfind("two-node pipeline: tp8 loop P107b (fn4 pp_long_bg ");
+        if (at != std::string::npos)
+            (void)std::sscanf(llog.c_str() + at, "two-node pipeline: tp8 loop P107b (fn4 pp_long_bg %d now, HRB held %3[a-z] / lent %3[a-z]): "
+                                                 "%lld plans gave %lld rows back to the step's budget (%lld of chunks held for a BG lane, %lld "
+                                                 "of chunks lent to one); %lld of those plans admitted %lld request(s)",
+                              &v, held, lent, &plans, &rows, &rh, &rl, &aplans, &adm);
+        long long lba_plans = -1, lba_rows = -1;
+        if (const size_t q = llog.rfind("two-node pipeline: lever LBA (fn4 pp_long_bg "); q != std::string::npos) {
+            int vv = 0, nn = 0;
+            (void)std::sscanf(llog.c_str() + q, "two-node pipeline: lever LBA (fn4 pp_long_bg %d now = rests of <= %d rows, tp8 loop P86): %lld "
+                                                "plans ran LBG's walk before the admission walk and took %lld rows out", &vv, &nn, &lba_plans, &lba_rows);
+        }
+        fprintf(stderr, "    P107b: 4 lanes W(%s) BG 2, pp_long_bg %d, RBH, bound 1 ms: %d of %zu turns + probes differ; KV copy %s; the "
+                        "follower mirrored %lld restore(s); LBA %lld plans took %lld rows out; P107b line: %s (held %s / lent %s), %lld plans "
+                        "gave %lld rows back (%lld held / %lld lent), %lld of them admitted %lld; %zu E lines\n", arm.cut, arm.lbg, differ,
+                ref.size(), kv_equal ? "byte-equal" : "DIFFERS", rs, lba_plans, lba_rows, at == std::string::npos ? "absent" : "there",
+                held, lent, plans, rows, rh, rl, aplans, adm, elines);
+        if (differ || elines || !kv_equal) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 30).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(kv_equal);
+        CHECK(rs > 0);
+        const int hrb = ((arm.lbg & 32768) ? 1 : 0) | ((arm.lbg & 65536) ? 2 : 0);   /* every arm has LBA (fn4::long_bg_hrb) */
+        if (hrb == 0) {
+            CHECK(at == std::string::npos);   /* off and never acted: no line */
+        } else {
+            REQUIRE(at != std::string::npos);
+            CHECK_EQ(v, arm.lbg);
+            CHECK(std::string(held) == ((hrb & 1) ? "on" : "off"));
+            CHECK(std::string(lent) == ((hrb & 2) ? "on" : "off"));
+            CHECK_EQ(rows, rh + rl);
+            if (!(hrb & 2)) CHECK_EQ(rl, 0LL);
+            CHECK(llog.find("(tp8 loop P107b, HRB) -- the rows of the chunks LBA's early walk") != std::string::npos);   /* the start line */
+            plans_all += plans > 0 ? plans : 0;
+            adm_all += adm > 0 ? adm : 0;
+        }
+    }
+    fprintf(stderr, "    P107b: over the HRB arms %lld plans gave rows back, admitting %lld request(s)\n", plans_all, adm_all);
+}
+
 /* tp8 loop D88 (lever AGR on the pair, RADIANCE_SCHED_ADMIT_GATE; the Qwen line's FINDINGS F78 / qfn-on-ds f40c9683): AT THE POOL'S
  * CEILING a fresh prompt that cannot fit beside the running sequences, even with every cache-only block given back, ran the room
  * gate's evict rounds every time the walk asked it -- on a pipeline node (no host tier: engine_node.cpp turns --prefix-cache-mib

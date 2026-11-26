@@ -1383,6 +1383,15 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
                  (long long)(c.hold_ep_lent + c.hold_ep_home), (long long)c.hold_ep_lent, (long long)c.hold_ep_home,
                  c.hold_ep_lent + c.hold_ep_home > 0 ? (double)c.hold_ep_us / 1000.0 / (double)(c.hold_ep_lent + c.hold_ep_home) : 0.0,
                  (double)c.hold_ep_max_us / 1000.0, (long long)c.hold_ep_past, (long long)c.hxp_rearm, (long long)c.hxp_stood);
+    /* tp8 loop P107b (lever HRB, fn4 pp_long_bg + 32768 held / + 65536 lent): plans whose early LBA walk gave the held / lent chunks' rows
+     * back to the step's budget, the rows, and what those plans admitted (the line once HRB is on or acted) */
+    if (fn4::long_bg_hrb(fn4::pp_long_bg()) || c.hrb_plans)
+        RAD_INFO("two-node pipeline: tp8 loop P107b (fn4 pp_long_bg %d now, HRB held %s / lent %s): %lld plans gave %lld rows back to "
+                 "the step's budget (%lld of chunks held for a BG lane, %lld of chunks lent to one); %lld of those plans admitted %lld "
+                 "request(s)", fn4::pp_long_bg(), (fn4::long_bg_hrb(fn4::pp_long_bg()) & 1) ? "on" : "off",
+                 (fn4::long_bg_hrb(fn4::pp_long_bg()) & 2) ? "on" : "off", (long long)c.hrb_plans,
+                 (long long)(c.hrb_rows_held + c.hrb_rows_lent), (long long)c.hrb_rows_held, (long long)c.hrb_rows_lent,
+                 (long long)c.hrb_adm_plans, (long long)c.hrb_adm);
     if (fn4::pp_snap_head() > 0 || snap_head_saves_ > 0)   /* tp8 loop P70 */
         RAD_INFO("two-node pipeline: lever SNH (fn4 pp_snap_head %d now, tp8 loop P70): %lld follow-up turns' snapshots saved by node "
                  "part -- head-layer rows [0, %d) behind the head, the rest behind the tail -- so the chunk after each was lent before the "
