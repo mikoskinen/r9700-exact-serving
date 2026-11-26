@@ -1671,6 +1671,13 @@ static const uint64_t g_head_phases = [] {
     const long long v = e && *e ? std::atoll(e) : 0;
     return (uint64_t)(v <= 0 ? 0 : v == 1 ? 2048 : v);
 }();
+/* Qwen loop round 91 (RADIANCE_AQL_STAMP_RANKS=1 with RADIANCE_AQL_STAMP_LIVE): every rank's step window opens / closes the
+ * live stamps on its own thread (each card's dispatches into its own file, core/device/aql.cpp); unset = rank 0's alone. */
+static const bool g_stamp_ranks = [] {
+    const char* e = std::getenv("RADIANCE_AQL_STAMP_RANKS");
+    const char* l = std::getenv("RADIANCE_AQL_STAMP_LIVE");
+    return e && std::atoi(e) > 0 && l && std::atoi(l) > 0;
+}();
 static inline uint64_t ph_now() {
     return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -1973,14 +1980,14 @@ int Ctx::run_step(const RadBatch* b) {
     /* Qwen loop round 72 (RADIANCE_AQL_STAMP_LIVE): rank 0's step window -- the dispatches it ISSUES on card 0 from here to
      * the pass's end (the stage entry's and a live pass's; a played pass's are RADIANCE_AQL_STAMP's) get timestamps; a no-op
      * unset */
-    if (rank_ == 0) rad_dev_stamp_live(1, (int)b->phase, (int)b->n_seq, (int)b->n_tok);
+    if (rank_ == 0 || g_stamp_ranks) rad_dev_stamp_live(1, (int)b->phase, (int)b->n_seq, (int)b->n_tok);   /* round 91: RANKS */
     kvstream_enter(this, b);
     if (ph_on_) ph_t_[5] = ph_now();
     {
         const int rc = run_pass(b);
         if (rc < 0 && step_status_ >= 0) step_status_ = rc;
     }
-    if (rank_ == 0) rad_dev_stamp_live(0, 0, 0, 0);
+    if (rank_ == 0 || g_stamp_ranks) rad_dev_stamp_live(0, 0, 0, 0);
     if (ph_on_) ph_t_[6] = ph_now();
 
     /* Always join lane 1 back into lane 0 before the step ends: the engine syncs only the

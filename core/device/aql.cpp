@@ -2473,7 +2473,20 @@ struct StampRow {
     char     why = '-';
     bool     live = false;          /* Qwen loop round 72 (RADIANCE_AQL_STAMP_LIVE): an issued (not played) dispatch */
     uint64_t issue_ns = 0;          /* ... and when the host published it (system timestamp domain, ns) */
+    int      card = 0;              /* Qwen loop round 91 (RADIANCE_AQL_STAMP_RANKS): the card an issued dispatch ran on */
 };
+
+/* Qwen loop round 91 (RADIANCE_AQL_STAMP_RANKS=1, with STAMP_LIVE): card 0's stamps cannot show the peers -- a gather's
+ * length includes waiting for the latest peer (r4d_ar_sp_rows.hip: one handshake before the receive copy), the MoE-output
+ * reduce-scatter waits for the slowest rank's experts -- so under RANKS EVERY rank's thread stamps the dispatches it issues
+ * on its own card in every Nth of ITS step windows (each thread counts its own windows; rank 0's are today's). Card 0's lines
+ * stay in <STAMP_OUT>.live.csv / .passes.csv word for word; card c's go to <STAMP_OUT>.c<c>.live.csv / .c<c>.passes.csv
+ * (the same columns, so every reader runs on base = <STAMP_OUT>.c<c> unchanged). A window's card = the first card its
+ * thread issues a dispatch to; the times of card c's rows are read through card c's agent (the system timestamp domain on
+ * every card, so the cards' lines share one clock). The signal pool is 4x and the drain thread is on under RANKS. Align
+ * windows across cards by begin_ns (host time), not by pass id: a rank may run windows the others do not. Timing only;
+ * unset = rank 0 alone, as before. */
+constexpr int kStampCards = 16;
 
 /* Qwen loop round 72 (RADIANCE_AQL_STAMP_LIVE=N, QUEUE Q150): the passes card 0's rank thread ISSUES (not played from a tape:
  * a MIXED pass -- pass_key 0 --, a staged / first-sighting / recording pass, the AgentX form's > 2,048-row prefill pieces, the
@@ -2494,8 +2507,10 @@ struct LiveStamp {
     uint64_t     t0 = 0;
     int          phase = 0, n_seq = 0, n_tok = 0;
     hsa_signal_t spare{};           /* a pool signal taken for a dispatch that turned out to carry a ride */
+    int          card = 0;          /* Qwen loop round 91: the window's card (-1 under RANKS until its first dispatch) */
 };
 thread_local LiveStamp t_live;
+thread_local uint64_t  t_live_windows = 0;   /* Qwen loop round 91 (RANKS): this thread's own step windows */
 
 struct Stamps {
     std::mutex   mu;
@@ -2507,6 +2522,13 @@ struct Stamps {
     bool         lout_failed = false;
     FILE*        pout = nullptr;     /* under mu, written by the issuing threads at a window's end */
     bool         pout_failed = false;
+    /* Qwen loop round 91 (RADIANCE_AQL_STAMP_RANKS=1): every rank's own card; card c > 0 into <STAMP_OUT>.c<c>.live.csv /
+     * .c<c>.passes.csv (lout_c the drain thread's, pout_c under mu, as lout / pout) */
+    bool         ranks = false;
+    FILE*        lout_c[kStampCards] = {};
+    bool         lout_c_failed[kStampCards] = {};
+    FILE*        pout_c[kStampCards] = {};
+    bool         pout_c_failed[kStampCards] = {};
     /* Qwen loop round 62 (RADIANCE_AQL_STAMP_SCOPE=1): three more columns at the end of every line -- acq, rel (the packet's
      * acquire / release fence scope as played: 0 none, 1 agent, 2 system) and why (a system acquire's reason: f the record's
      * own system fence, l a lap of half the queue, e a host epoch = a host wait or host write since the stream's last system
@@ -2549,6 +2571,13 @@ Stamps& stamps() {
             RAD_WARN("device: RADIANCE_AQL_STAMP_LIVE=%d (Qwen loop round 72) -- every dispatch card 0's rank thread ISSUES in one "
                      "step window in %d is stamped, into %s; the windows into %s", x->live, x->live, x->lpath.c_str(),
                      x->ppath.c_str());
+            const char* rk = std::getenv("RADIANCE_AQL_STAMP_RANKS");   /* Qwen loop round 91 */
+            x->ranks = rk && std::atoi(rk) > 0;
+            if (x->ranks)
+                RAD_WARN("device: RADIANCE_AQL_STAMP_RANKS=1 (Qwen loop round 91) -- EVERY rank's thread stamps the dispatches it "
+                         "issues on its own card in one of its step windows in %d; card c > 0 into %s.c<c>.live.csv / "
+                         ".c<c>.passes.csv (card 0's files as before); pool %zu signals, drain thread on",
+                         x->live, x->path.c_str(), kStampSignals * 4);
         }
         if (x->every || x->live) {
             if (x->every)
@@ -2562,7 +2591,7 @@ Stamps& stamps() {
                          "reason (f forced, l lap, e host epoch)");
             /* tp8 loop D43: the reading off the plays' thread (the thread never calls stamps(): it is given x) */
             const char* d = std::getenv("RADIANCE_AQL_STAMP_DRAIN");
-            x->drain_th = d && std::atoi(d) > 0;
+            x->drain_th = (d && std::atoi(d) > 0) || x->ranks;   /* Qwen loop round 91: RANKS reads off every rank's thread */
             if (x->drain_th) {
                 x->th = std::thread(stamps_drain_loop, x);
                 RAD_WARN("device: RADIANCE_AQL_STAMP_DRAIN=1 -- a thread of its own reads the stamps' signals and writes the "
@@ -2639,15 +2668,48 @@ bool stamps_lfile(Stamps& st) {
     return true;
 }
 
-/* One finished row's line: a played dispatch's into `out` (the format as before), an issued one's (round 72) into `lout`.
- * 1 = written to `out`, 2 = to `lout`, 0 = no file. */
+/* Qwen loop round 91 (RANKS): card c > 0's issued dispatches' file <STAMP_OUT>.c<c>.live.csv, opened as lout is (the
+ * drain thread's alone); null when it cannot be opened (said once a card). */
+FILE* stamps_lfile_c(Stamps& st, int c) {
+    if (c <= 0 || c >= kStampCards) return nullptr;
+    if (st.lout_c[c]) return st.lout_c[c];
+    if (st.lout_c_failed[c]) return nullptr;
+    const std::string p = fmt("%s.c%d.live.csv", st.path.c_str(), c);
+    FILE* f = std::fopen(p.c_str(), "a");
+    if (!f) {
+        st.lout_c_failed[c] = true;
+        RAD_WARN("device: RADIANCE_AQL_STAMP_RANKS: %s cannot be opened (%s); card %d's times are dropped", p.c_str(),
+                 std::strerror(errno), c);
+        return nullptr;
+    }
+    std::fseek(f, 0, SEEK_END);
+    if (std::ftell(f) == 0) std::fputs("pass,seq,queue,kernel,ordered,chained,issue_ns,start_ns,end_ns\n", f);
+    st.lout_c[c] = f;
+    return f;
+}
+
+void stamps_lflush(Stamps& st) {   /* Qwen loop round 91: card 0's live file and every card's */
+    if (st.lout) std::fflush(st.lout);
+    for (int c = 1; c < kStampCards; ++c)
+        if (st.lout_c[c]) std::fflush(st.lout_c[c]);
+}
+
+/* The agent whose clock a row's times are read through: an issued row's own card under RANKS (round 91), else card 0. */
+hsa_agent_t stamps_agent(const StampRow& w) {
+    const size_t c = w.live && w.card > 0 && (size_t)w.card < G().dev.size() ? (size_t)w.card : 0;
+    return G().dev[c].agent;
+}
+
+/* One finished row's line: a played dispatch's into `out` (the format as before), an issued one's (round 72) into `lout`
+ * (card c > 0's under RANKS, round 91: into its own file). 1 = written to `out`, 2 = to a live file, 0 = no file. */
 int stamps_write(Stamps& st, const StampRow& w, bool timed, const hsa_amd_profiling_dispatch_time_t& t) {
     if (w.live) {
-        if (!stamps_lfile(st)) return 0;
-        std::fprintf(st.lout, "%" PRIu64 ",%d,%u,%s,%d,%d,%" PRIu64 ",", w.pass, w.seq, w.queue,
+        FILE* lf = w.card > 0 ? stamps_lfile_c(st, w.card) : (stamps_lfile(st) ? st.lout : nullptr);
+        if (!lf) return 0;
+        std::fprintf(lf, "%" PRIu64 ",%d,%u,%s,%d,%d,%" PRIu64 ",", w.pass, w.seq, w.queue,
                      stamps_kernel(st, w.kernel).c_str(), (int)w.ordered, (int)w.chained, w.issue_ns);
-        if (timed) std::fprintf(st.lout, "%" PRIu64 ",%" PRIu64 "\n", stamps_ns(t.start), stamps_ns(t.end));
-        else std::fputs(",\n", st.lout);
+        if (timed) std::fprintf(lf, "%" PRIu64 ",%" PRIu64 "\n", stamps_ns(t.start), stamps_ns(t.end));
+        else std::fputs(",\n", lf);
         return 2;
     }
     if (!stamps_file(st)) return 0;
@@ -2671,7 +2733,7 @@ void stamps_read(Stamps& st, bool wait) {
                                        HSA_WAIT_STATE_ACTIVE) != 0))
             break;
         hsa_amd_profiling_dispatch_time_t t{};
-        const bool timed = hsa_amd_profiling_get_dispatch_time(G().dev[0].agent, w.h, &t) ==
+        const bool timed = hsa_amd_profiling_get_dispatch_time(stamps_agent(w), w.h, &t) ==
                            HSA_STATUS_SUCCESS;
         if (w.own) st.free.push_back(w.h);
         else stamp_hold(w.h, false);
@@ -2681,7 +2743,7 @@ void stamps_read(Stamps& st, bool wait) {
         lwrote = lwrote || f == 2;
     }
     if (wrote) std::fflush(st.out);
-    if (lwrote) std::fflush(st.lout);
+    if (lwrote) stamps_lflush(st);
 }
 
 /* tp8 loop D43 (RADIANCE_AQL_STAMP_DRAIN=1): stamps_read's work on a thread of its own, every ~0.5 ms. Why (loop FINDINGS
@@ -2713,7 +2775,7 @@ void stamps_drain_loop(Stamps* sp) {
         bool wrote = false, lwrote = false;
         for (const StampRow& w : got) {
             hsa_amd_profiling_dispatch_time_t t{};
-            const bool timed = hsa_amd_profiling_get_dispatch_time(G().dev[0].agent, w.h, &t) ==
+            const bool timed = hsa_amd_profiling_get_dispatch_time(stamps_agent(w), w.h, &t) ==
                                HSA_STATUS_SUCCESS;
             const int f = stamps_write(st, w, timed, t);   /* Qwen loop round 72: played -> out, issued -> lout */
             wrote = wrote || f == 1;
@@ -2727,7 +2789,7 @@ void stamps_drain_loop(Stamps* sp) {
         for (const StampRow& w : got)
             if (!w.own) stamp_hold(w.h, false);
         if (wrote) std::fflush(st.out);
-        if (lwrote) std::fflush(st.lout);
+        if (lwrote) stamps_lflush(st);
     }
 }
 
@@ -2748,7 +2810,18 @@ void stamps_at_exit() {
     if (st.pout) std::fclose(st.pout);
     st.pout = nullptr;
     st.pout_failed = true;
+    for (int c = 1; c < kStampCards; ++c) {   /* Qwen loop round 91 (RANKS) */
+        if (st.lout_c[c]) std::fclose(st.lout_c[c]);
+        st.lout_c[c] = nullptr;
+        st.lout_c_failed[c] = true;
+        if (st.pout_c[c]) std::fclose(st.pout_c[c]);
+        st.pout_c[c] = nullptr;
+        st.pout_c_failed[c] = true;
+    }
 }
+
+/* Qwen loop round 91 (RANKS): the signal pool's size (4x under RANKS: four cards' windows draw from one pool). */
+size_t stamps_cap(const Stamps& st) { return st.ranks ? kStampSignals * 4 : kStampSignals; }
 
 /* ---- Qwen loop round 72 (RADIANCE_AQL_STAMP_LIVE): the issuing side. */
 uint64_t live_sys_ns() {
@@ -2757,7 +2830,13 @@ uint64_t live_sys_ns() {
     return stamps_ns(t);
 }
 
-bool live_on(int ord) { return t_live.on && ord == 0; }
+/* Unset RANKS: card 0's thread, card 0 only (t_live.card stays 0). Under RANKS (round 91) a window's card is the first card
+ * its thread issues a dispatch to (-1 until then); a dispatch to another card in the window is not stamped. */
+bool live_on(int ord) {
+    if (!t_live.on) return false;
+    if (t_live.card < 0) t_live.card = ord;
+    return ord == t_live.card;
+}
 void live_sig_spare(hsa_signal_t h) { t_live.spare = h; }   /* already set to 1; the next issued dispatch takes it */
 void live_miss() { ++t_live.unstamped; }
 
@@ -2776,7 +2855,7 @@ hsa_signal_t live_sig_take() {
         if (!st.free.empty()) {
             h = st.free.back();
             st.free.pop_back();
-        } else if (st.made < kStampSignals &&
+        } else if (st.made < stamps_cap(st) &&
                    hsa_amd_signal_create(1, 0, nullptr, HSA_AMD_SIGNAL_AMD_GPU_ONLY, &h) == HSA_STATUS_SUCCESS) {
             ++st.made;
         } else if (!st.full_told) {
@@ -2802,6 +2881,7 @@ void live_note(hsa_signal_t h, bool own, uint32_t queue, uint64_t kernel, bool o
     w.kernel = kernel;
     w.live = true;
     w.issue_ns = issue_ns;
+    w.card = t_live.card > 0 ? t_live.card : 0;   /* Qwen loop round 91 (RANKS) */
     Stamps& st = stamps();
     std::lock_guard<std::mutex> lk(st.mu);
     st.rows.push_back(w);
@@ -2818,9 +2898,13 @@ void a_stamp_live(int begin, int phase, int n_seq, int n_tok) {
         const hsa_signal_t spare = t_live.spare;
         t_live = LiveStamp{};
         t_live.spare = spare;
-        if (++st.live_windows % (uint64_t)st.live != 0) return;
+        /* Qwen loop round 91 (RANKS): each thread counts its own windows (unset: only rank 0's thread comes here, the global
+         * count as before) */
+        const uint64_t nw = st.ranks ? ++t_live_windows : ++st.live_windows;
+        if (nw % (uint64_t)st.live != 0) return;
         t_live.on = true;
-        t_live.pass = kLivePassBase + st.live_windows;
+        t_live.pass = kLivePassBase + nw;
+        t_live.card = st.ranks ? -1 : 0;
         t_live.t0 = live_sys_ns();
         t_live.phase = phase;
         t_live.n_seq = n_seq;
@@ -2831,22 +2915,33 @@ void a_stamp_live(int begin, int phase, int n_seq, int n_tok) {
     t_live.on = false;
     const uint64_t t1 = live_sys_ns();
     std::lock_guard<std::mutex> lk(st.mu);
-    if (!st.pout && !st.pout_failed) {
-        st.pout = std::fopen(st.ppath.c_str(), "a");
-        if (!st.pout) {
-            st.pout_failed = true;
-            RAD_WARN("device: RADIANCE_AQL_STAMP_LIVE: %s cannot be opened (%s); the windows are dropped",
-                     st.ppath.c_str(), std::strerror(errno));
-        } else {
-            std::fseek(st.pout, 0, SEEK_END);
-            if (std::ftell(st.pout) == 0)
-                std::fputs("pass,phase,n_seq,n_tok,begin_ns,end_ns,stamped,unstamped\n", st.pout);
+    FILE** pf = &st.pout;
+    bool* pfail = &st.pout_failed;
+    std::string pp = st.ppath;
+    if (st.ranks) {   /* Qwen loop round 91: card c > 0's windows into <STAMP_OUT>.c<c>.passes.csv; a window that issued nothing: no line */
+        if (t_live.card < 0 || t_live.card >= kStampCards) return;
+        if (t_live.card > 0) {
+            pf = &st.pout_c[t_live.card];
+            pfail = &st.pout_c_failed[t_live.card];
+            pp = fmt("%s.c%d.passes.csv", st.path.c_str(), t_live.card);
         }
     }
-    if (st.pout) {
-        std::fprintf(st.pout, "%" PRIu64 ",%d,%d,%d,%" PRIu64 ",%" PRIu64 ",%d,%d\n", t_live.pass, t_live.phase,
+    if (!*pf && !*pfail) {
+        *pf = std::fopen(pp.c_str(), "a");
+        if (!*pf) {
+            *pfail = true;
+            RAD_WARN("device: RADIANCE_AQL_STAMP_LIVE: %s cannot be opened (%s); the windows are dropped",
+                     pp.c_str(), std::strerror(errno));
+        } else {
+            std::fseek(*pf, 0, SEEK_END);
+            if (std::ftell(*pf) == 0)
+                std::fputs("pass,phase,n_seq,n_tok,begin_ns,end_ns,stamped,unstamped\n", *pf);
+        }
+    }
+    if (*pf) {
+        std::fprintf(*pf, "%" PRIu64 ",%d,%d,%d,%" PRIu64 ",%" PRIu64 ",%d,%d\n", t_live.pass, t_live.phase,
                      t_live.n_seq, t_live.n_tok, t_live.t0, t1, t_live.seq, t_live.unstamped);
-        std::fflush(st.pout);
+        std::fflush(*pf);
     }
 }
 
