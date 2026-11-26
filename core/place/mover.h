@@ -283,6 +283,21 @@ public:
         ++epoch_;
     }
 
+    /* Lever PWD (residency.h stable_serial): the mover names an event pass-stable when it records it between passes (lever PRB's
+     * prompt_swap); every such recording bumps the serial. A handful of events (one a layer, reused), so a scan. */
+    uint64_t stable_serial(RadEvent e) const override {
+        if (!e || stable_.empty()) return 0;
+        for (RadEvent s : stable_) if (s == e) return stable_serial_;
+        return 0;
+    }
+    void stable_record(RadEvent e) {
+        if (!e) return;
+        bool have = false;
+        for (RadEvent s : stable_) if (s == e) { have = true; break; }
+        if (!have) stable_.push_back(e);
+        ++stable_serial_;
+    }
+
 private:
     void note(rad_weight w) {
         if (noted_[w]) return;
@@ -294,6 +309,8 @@ private:
     uint64_t                epoch_ = 1;
     std::vector<rad_weight> changed_;
     std::vector<uint8_t>    noted_;
+    std::vector<RadEvent>   stable_;            /* lever PWD: the pass-stable events (lever PRB's layer events) */
+    uint64_t                stable_serial_ = 1;
 };
 
 /* ------------------------------------------------------------------ configuration */
@@ -1100,9 +1117,17 @@ private:
     std::vector<int32_t>  tk_classes_, tk_units_;
     bool                  tk_ready_ = false;
     int64_t               tk_keep_bytes_ = 0;
-    struct PrbLayerEv { RadEvent ev = nullptr; bool live = false; std::vector<int32_t> units; };
+    struct PrbLayerEv { RadEvent ev = nullptr; bool live = false; std::vector<int32_t> units;
+                        int64_t swap = -1, bytes = 0; int32_t layer = -1; };
     std::vector<PrbLayerEv> prb_ev_;
     RadEvent              prb_gate_ = nullptr;
+    /* PREFILL TEAM 1126 build round 2: each bulk swap's copy timing, read from card events once its last layer event passed
+     * (prb_settle): the transfer stream's start behind the gate (prb_t0_), each layer's landing; one line a swap a rank. */
+    RadEvent              prb_t0_ = nullptr;
+    struct PrbSwapLog { int64_t id = -1, bytes = 0; int32_t lists = 0, pending = 0, first_layer = -1, last_layer = -1;
+                        float first_ms = -1.0f, last_ms = -1.0f, max_ms = -1.0f; } prb_sw_;
+    int64_t               prb_swaps_ = 0;
+    void                  prb_swap_log(const char* why);
     std::vector<RadEvent> prb_pending_;   /* a unit's PRB copy event until prb_settle saw it pass (republish keeps it) */
     /* Lever Z0-W (draft_w_setup). */
     struct DwStretch { char* dev = nullptr; int64_t bytes = 0; void* host = nullptr; };

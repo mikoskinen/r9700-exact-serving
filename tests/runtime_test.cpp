@@ -34,6 +34,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <map>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -552,6 +553,108 @@ TEST(a_pending_weight_is_waited_on_by_each_lane_that_reads_it) {
 
     f.ctx.shutdown();
     rad_event_destroy(moving);
+}
+
+/* Lever PWD (PREFILL TEAM 1126 build round 2, fn4 pp_prb_x bit 1): every weight of a unit lever PRB's bulk swap moved names its
+ * layer's ONE event, which the mover records only between passes (ResidencyTable::stable_serial nonzero, bumped at each recording).
+ * Off (today): one stream wait a weight. On: one wait a lane while the serial stands, every weight still read at its new address;
+ * a new serial (an event recorded again) re-arms the wait; an ordinary event (serial 0) keeps one wait a weight; each lane waits
+ * for itself. */
+struct StableResidency : TableResidency {
+    RadEvent st = nullptr;
+    uint64_t serial = 1;
+    uint64_t stable_serial(RadEvent e) const override { return e && e == st ? serial : 0; }
+};
+TEST(pwd_puts_one_wait_a_stable_event_a_lane) {
+    Fixture f;
+    rad_weight w0 = f.add_weight("blk.0.exp0.gu", RAD_BF16, 8, 4, g_weight_bytes);
+    rad_weight w1 = f.add_weight("blk.0.exp0.dn", RAD_BF16, 8, 4, g_weight_bytes);
+    rad_weight w2 = f.add_weight("blk.0.exp1.gu", RAD_BF16, 8, 4, g_weight_bytes);
+    rad_weight w3 = f.add_weight("blk.0.exp9.gu", RAD_BF16, 8, 4, g_weight_bytes);
+    rad_buf    x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
+    rad_buf    y = f.add_buffer("y", RAD_BF16, 64, 8, 1024);
+    std::map<rad_weight, rad_op> ops;
+    for (rad_weight w : { w0, w1, w2, w3 }) ops[w] = f.add_op("gemm_nt", "M", { 8192 }, { k_pre }, { "prefill" }, &g_gemm_schema, { w });
+
+    StableResidency res;
+    res.slot.assign(f.P.weights.size(), rad::WeightSlot{});
+    RadEvent layer = nullptr, other = nullptr;
+    CHECK_OK(rad_event_create(&layer));
+    CHECK_OK(rad_event_create(&other));
+    res.st = layer;
+    for (rad_weight w : { w0, w1, w2 }) res.slot[(size_t)w] = rad::WeightSlot{ g_moved_bytes, layer, 1 };
+    res.slot[(size_t)w3] = rad::WeightSlot{ g_moved_bytes, other, 1 };   /* an ordinary move's event */
+    CHECK_OK(f.start(&res));
+    REQUIRE(std::getenv("RADIANCE_PP_PRB_X") == nullptr);
+    int sw[rad::fn4::kSwitches];
+    auto issue_all = [&](Ctx& c) {
+        for (rad_weight w : { w0, w1, w2, w3 }) {
+            RadOperand opd[3] = { RAD_B(x), RAD_W(w), RAD_B(y) };
+            CHECK_OK(c.issue(ops[w], opd, 3, RAD_N_BATCH));
+        }
+    };
+
+    /* off: one wait a weight (4) */
+    g_rec.clear();
+    CHECK_OK(f.step(4, 0, issue_all));
+    CHECK_EQ(f.ctx.stream_waits(), (int64_t)4);
+    CHECK_EQ(f.ctx.pwd_put(), (int64_t)0);
+    for (size_t i = 0; i < g_rec.size(); ++i) CHECK(g_rec[i].t[1].data == (void*)g_moved_bytes);
+
+    /* on: new generations (the next swap's publish), same serial -> the stable event once, the ordinary one once */
+    std::string err;
+    REQUIRE(rad::fn4::request("pp_prb_x", 1, &err));
+    (void)rad::fn4::apply_pending(1, sw);
+    for (rad_weight w : { w0, w1, w2, w3 }) res.slot[(size_t)w].generation = 2;
+    g_rec.clear();
+    CHECK_OK(f.step(4, 1, issue_all));
+    CHECK_EQ(f.ctx.stream_waits(), (int64_t)6);
+    CHECK_EQ(f.ctx.pwd_put(), (int64_t)1);
+    CHECK_EQ(f.ctx.pwd_skipped(), (int64_t)2);
+    CHECK_EQ(g_rec.size(), (size_t)4);
+    for (size_t i = 0; i < g_rec.size(); ++i) CHECK(g_rec[i].t[1].data == (void*)g_moved_bytes);   /* every weight read where it is */
+
+    /* the serial stands and the lane waited: a later pass (new generations) puts no wait on the stable event */
+    for (rad_weight w : { w0, w1, w2 }) res.slot[(size_t)w].generation = 3;
+    CHECK_OK(f.step(4, 2, issue_all));
+    CHECK_EQ(f.ctx.stream_waits(), (int64_t)6);
+    CHECK_EQ(f.ctx.pwd_skipped(), (int64_t)5);
+
+    /* the event recorded again (the serial moves): one wait again */
+    res.serial = 2;
+    for (rad_weight w : { w0, w1, w2 }) res.slot[(size_t)w].generation = 4;
+    CHECK_OK(f.step(4, 3, issue_all));
+    CHECK_EQ(f.ctx.stream_waits(), (int64_t)7);
+    CHECK_EQ(f.ctx.pwd_put(), (int64_t)2);
+
+    /* each lane waits for itself: lane 1 has not waited on it */
+    for (rad_weight w : { w0, w1, w2 }) res.slot[(size_t)w].generation = 5;
+    CHECK_OK(f.step(4, 4, [&](Ctx& c) {
+        CHECK_OK(c.set_lane(1));
+        for (rad_weight w : { w0, w1 }) {
+            RadOperand opd[3] = { RAD_B(x), RAD_W(w), RAD_B(y) };
+            CHECK_OK(c.issue(ops[w], opd, 3, RAD_N_BATCH));
+        }
+        CHECK_OK(c.set_lane(0));
+    }));
+    CHECK_EQ(f.ctx.stream_waits(), (int64_t)8);
+    CHECK_EQ(f.ctx.pwd_put(), (int64_t)3);
+
+    /* off again: one wait a weight */
+    REQUIRE(rad::fn4::request("pp_prb_x", 0, &err));
+    (void)rad::fn4::apply_pending(5, sw);
+    for (rad_weight w : { w0, w1, w2 }) res.slot[(size_t)w].generation = 6;
+    CHECK_OK(f.step(4, 5, [&](Ctx& c) {
+        for (rad_weight w : { w0, w1, w2 }) {
+            RadOperand opd[3] = { RAD_B(x), RAD_W(w), RAD_B(y) };
+            CHECK_OK(c.issue(ops[w], opd, 3, RAD_N_BATCH));
+        }
+    }));
+    CHECK_EQ(f.ctx.stream_waits(), (int64_t)11);
+
+    f.ctx.shutdown();
+    rad_event_destroy(layer);
+    rad_event_destroy(other);
 }
 
 /* With no residency table (all in VRAM: everything on tier 0, the mover never runs) the lookup

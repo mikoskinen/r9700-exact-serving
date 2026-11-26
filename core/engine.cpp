@@ -4883,6 +4883,73 @@ int Engine::prb_enter(const RadBatch* b, int64_t ahead) {
     return RAD_OK;
 }
 
+int Engine::prb_topup() {
+    if (!prb_on_) return RAD_OK;
+    const uint64_t t0 = rad_mono_ns();
+    const int32_t nl = meta_.n_layers > 0 ? (int32_t)meta_.n_layers : INT32_MAX;
+    int64_t n_in = 0, nb = 0, want_in = 0;
+    bool any = false;
+    for (auto& rp : ranks_) {
+        Rank& r = *rp;
+        const Plan& P = r.plan;
+        /* The body's pooled units (cheap test first: most releases find none). */
+        std::vector<int32_t> in;
+        std::map<int32_t, int64_t> need;
+        for (int32_t u = 0; u < (int32_t)P.units.size(); ++u) {
+            const MoveUnit& mu = P.units[(size_t)u];
+            if (mu.expert < 0 || mu.draft_head || !mu.movable || mu.layer < 0 || mu.layer >= nl || mu.layer >= prb_layers_) continue;
+            if (r.heat.busy(u) || !r.mover.prb_pooled(u)) continue;
+            in.push_back(u);
+            ++need[mu.slab_class];
+        }
+        if (in.empty()) continue;
+        if (rad_dev_set(r.device) < 0) return RAD_E_DEVICE;
+        r.mover.prb_settle();
+        struct V { float h; int32_t u; };
+        std::vector<V> vic;
+        for (int32_t u = 0; u < (int32_t)P.units.size(); ++u) {
+            const MoveUnit& mu = P.units[(size_t)u];
+            if (mu.expert < 0 || mu.draft_head || !mu.movable || mu.layer < 0 || mu.layer >= nl || mu.layer < prb_layers_) continue;
+            if (r.heat.busy(u) || r.heat.pinned(u) || !r.mover.prb_resident(u)) continue;
+            vic.push_back(V{ r.heat.heat(u), u });
+        }
+        std::stable_sort(in.begin(), in.end(), [&](int32_t a, int32_t c) {
+            const MoveUnit& ma = P.units[(size_t)a];
+            const MoveUnit& mc = P.units[(size_t)c];
+            return ma.layer != mc.layer ? ma.layer < mc.layer : a < c;
+        });
+        std::stable_sort(vic.begin(), vic.end(), [](const V& a, const V& c) { return a.h < c.h; });
+        std::vector<int32_t> out;
+        for (const V& v : vic) {
+            auto it = need.find(P.units[(size_t)v.u].slab_class);
+            if (it == need.end() || it->second <= 0) continue;
+            --it->second;
+            out.push_back(v.u);
+        }
+        want_in += (int64_t)in.size();
+        int64_t placed = 0, bytes = 0;
+        RAD_TRY(r.mover.prompt_swap(in, out, &r.heat, &placed, &bytes));
+        for (int32_t u : in) if (r.mover.prb_resident(u)) r.prb_in.push_back(u);
+        for (int32_t u : out) if (r.mover.prb_pooled(u)) r.prb_out.push_back(u);
+        n_in += placed;
+        nb += bytes;
+        any = true;
+    }
+    if (!any) return RAD_OK;
+    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    const double ms = (double)(rad_mono_ns() - t0) * 1e-6;
+    ++prb_acc_.topups;
+    prb_acc_.topup_units += n_in;
+    prb_acc_.topup_bytes += nb;
+    prb_acc_.topup_ms += ms;
+    prb_topup_prompt_ += n_in;
+    if (prb_acc_.topups <= 8 || (prb_acc_.topups % 64) == 0)
+        RAD_INFO("lever PTU (pp_prb_x 2): %lld of %lld body units that went back to the host while PRB held the body swapped in "
+                 "again over all ranks (%s), issued in %.2f ms (top-up %lld)", (long long)n_in, (long long)want_in,
+                 humanb(nb).c_str(), ms, (long long)prb_acc_.topups);
+    return RAD_OK;
+}
+
 int Engine::prb_leave(const char* why) {
     if (!prb_on_) return RAD_OK;
     const uint64_t t0 = rad_mono_ns();
@@ -4917,6 +4984,13 @@ int Engine::prb_leave(const char* why) {
              why, (double)(now - prb_enter_ns_) * 1e-9, (long long)n_drop, (long long)n_back, humanb(nb).c_str(), ms,
              (long long)prb_acc_.enters, (long long)prb_acc_.exits, (long long)prb_acc_.units_in,
              (long long)prb_acc_.units_out, (long long)prb_acc_.skips);
+    /* PREFILL TEAM 1126 build round 2: levers PTU / PWD, what they did (pp_prb_x; rank 0's waits) */
+    RAD_INFO("lever PRB: pp_prb_x %d: PTU topped up %lld body units for this prompt (so far %lld top-ups, %lld units, %s, issued in "
+             "%.2f ms); PWD rank 0 so far %lld stream waits put on PRB events, %lld not put again",
+             fn4::pp_prb_x(), (long long)prb_topup_prompt_, (long long)prb_acc_.topups, (long long)prb_acc_.topup_units,
+             humanb(prb_acc_.topup_bytes).c_str(), prb_acc_.topup_ms, ranks_.empty() ? 0LL : (long long)ranks_[0]->ctx.pwd_put(),
+             ranks_.empty() ? 0LL : (long long)ranks_[0]->ctx.pwd_skipped());
+    prb_topup_prompt_ = 0;
     prb_on_ = false;
     prb_exit_step_ = -1;
     prb_exit_now_ = false;
@@ -4937,7 +5011,13 @@ int Engine::prb_release(const RadBatch* b, bool switches) {
     int64_t ahead = 0;
     for (int32_t a : psk_ahead_) ahead = std::max<int64_t>(ahead, a);
     if (prb_on_) {
-        if (body) { prb_last_ns_ = now; return RAD_OK; }
+        if (body) {
+            prb_last_ns_ = now;
+            /* Lever PTU: this release's arena step (just above in prepare_release) may have taken the loan back from lent slots
+             * that held body units; swap them in again before the pass is issued. */
+            if (fn4::pp_prb_x() & 2) return prb_topup();
+            return RAD_OK;
+        }
         /* A pass through every layer: at a checkpoint target inside the prompt (more chunks follow) the body stays; the
          * prompt's last chunk leaves at its tail release. */
         if (has_pf) {

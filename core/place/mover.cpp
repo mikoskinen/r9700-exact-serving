@@ -2508,10 +2508,35 @@ bool Mover::prb_pooled(int32_t u) const {
     return us.tier == Tier::HostPinned && us.slab_slot < 0 && us.pool_slot >= 0 && !unit_in_flight(u);
 }
 
+/* PREFILL TEAM 1126 build round 2: the swap's copy timing line (card events: the transfer stream's start behind the gate, each
+ * layer list's landing). Placement unchanged; a log line only. */
+void Mover::prb_swap_log(const char* why) {
+    if (prb_sw_.id < 0 || prb_sw_.lists == 0) return;
+    float wait_ms = -1.0f;
+    if (prb_gate_ && prb_t0_) (void)rad_event_elapsed_ms(prb_gate_, prb_t0_, &wait_ms);
+    const double gb = (double)prb_sw_.bytes / 1e9;
+    RAD_INFO("mover: lever PRB swap %lld (%s): %.3f GiB in %d layer lists (layers %d .. %d); on the card the transfer stream started "
+             "%.1f ms after the gate on the compute stream, the first list landed %.1f ms and the last %.1f ms after its start (%.1f "
+             "GB/s over the swap)%s", (long long)prb_sw_.id, why, (double)prb_sw_.bytes / (double)(1ull << 30), prb_sw_.lists,
+             prb_sw_.first_layer, prb_sw_.last_layer, wait_ms, prb_sw_.first_ms, prb_sw_.max_ms,
+             prb_sw_.max_ms > 0 ? gb / (prb_sw_.max_ms * 1e-3) : 0.0,
+             prb_sw_.pending > 0 ? rad::fmt("; %d list(s) not landed when the next swap began", prb_sw_.pending).c_str() : "");
+    prb_sw_ = PrbSwapLog{};
+}
+
 void Mover::prb_settle() {
     for (PrbLayerEv& e : prb_ev_) {
         if (!e.live) continue;
         if (rad_event_query(e.ev) != 1) continue;
+        if (e.swap >= 0 && e.swap == prb_sw_.id && prb_t0_) {   /* the swap's timing (a log line only) */
+            float ms = -1.0f;
+            if (rad_event_elapsed_ms(prb_t0_, e.ev, &ms) >= 0) {
+                if (prb_sw_.first_ms < 0 || ms < prb_sw_.first_ms) prb_sw_.first_ms = ms;
+                if (ms > prb_sw_.max_ms) prb_sw_.max_ms = ms;
+            }
+            if (--prb_sw_.pending == 0) prb_swap_log("all landed");
+        }
+        e.swap = -1;
         for (int32_t u : e.units) {
             if ((size_t)u < prb_pending_.size() && prb_pending_[(size_t)u] == e.ev) {
                 prb_pending_[(size_t)u] = nullptr;
@@ -2550,9 +2575,14 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
     for (auto& f : freed) std::reverse(f.begin(), f.end());
     /* 2. The transfer stream waits for everything issued so far on the compute stream (which every kernel of a pass
      *    joins), so no copy below lands in a slot a kernel issued before this call still reads. */
+    if (prb_sw_.id >= 0) prb_swap_log("the next swap began");   /* the previous swap's line, before its events are reused */
     if (!prb_gate_) RAD_TRY(rad_event_create(&prb_gate_));
+    if (!prb_t0_) RAD_TRY(rad_event_create(&prb_t0_));
     RAD_TRY(rad_event_record(prb_gate_, compute_));
     RAD_TRY(rad_event_wait(mover_, prb_gate_));
+    RAD_TRY(rad_event_record(prb_t0_, mover_));   /* the transfer stream's start, for the swap's timing line */
+    prb_sw_ = PrbSwapLog{};
+    prb_sw_.id = prb_swaps_++;
     /* 3. The `in` units into the freed slots of their class, in the order given, one copy list and one event a layer. */
     std::vector<RadCopySeg> segs;
     std::vector<std::pair<int32_t, int64_t>> group;   /* unit, slot */
@@ -2569,8 +2599,18 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
             RAD_TRY(rad_event_create(&ev->ev));
         }
         RAD_TRY(rad_event_record(ev->ev, mover_));
+        res_.stable_record(ev->ev);   /* lever PWD: recorded between passes only; the serial empties every lane's wait memo */
         ev->live = true;
         ev->units.clear();
+        ev->swap = prb_sw_.id;
+        ev->layer = cur;
+        ev->bytes = 0;
+        for (const RadCopySeg& g : segs) ev->bytes += g.bytes;
+        prb_sw_.bytes += ev->bytes;
+        ++prb_sw_.lists;
+        ++prb_sw_.pending;
+        if (prb_sw_.first_layer < 0) prb_sw_.first_layer = cur;
+        prb_sw_.last_layer = cur;
         for (const auto& g : group) {
             const int32_t u = g.first;
             char* base = (char*)unit_base(u);

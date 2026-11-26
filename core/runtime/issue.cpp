@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "ctx.h"
+#include "fn4_switch.h"
 #include "device/device.h"
 #include "kvstream/bind.h"
 #include "wtab.h"
@@ -169,9 +170,24 @@ void* Ctx::resolve_weight(rad_weight w) {
              * weight of a moved unit names the unit's one event, and the mover (this thread, between passes) records none
              * during a play, so the first wait already orders everything after it on this stream. */
             std::vector<RadEvent>* tev = trb_play_ && !rec_ ? &trb_ev_[lane_] : nullptr;
-            const bool again = tev && std::find(tev->begin(), tev->end(), s->ready) != tev->end();
+            bool again = tev && std::find(tev->begin(), tev->end(), s->ready) != tev->end();
+            /* Lever PWD (PREFILL TEAM 1126 build round 2, fn4 pp_prb_x bit 1): outside TRB's play memo, a pass-stable event (lever
+             * PRB's bulk swap names one event a layer for every weight of every unit it moved: 4 weights a unit, ~1,536 waits a
+             * layer a rank, each its own barrier-AND packet) gets ONE wait a lane while the placement's stable serial stands. The
+             * mover records such an event only between passes and bumps the serial each time, so the memo empties before a
+             * recording it would no longer order; a stream wait orders every later packet of its stream. */
+            uint64_t ss = 0;
+            if (!tev && (fn4::pp_prb_x() & 1) && (ss = residency_->stable_serial(s->ready)) != 0) {
+                std::vector<RadEvent>& pe = pwd_ev_[lane_];
+                if (pwd_serial_[lane_] != ss) {
+                    pe.clear();
+                    pwd_serial_[lane_] = ss;
+                }
+                again = std::find(pe.begin(), pe.end(), s->ready) != pe.end();
+                if (again) ++pwd_n_[1];
+            }
             if (again) {
-                ++trb_n_[4];
+                if (tev) ++trb_n_[4];
             } else {
                 /* Kept out of a recording: it orders every later play too, and moving a weight a
                  * pass names directly re-keys the pass. */
@@ -179,6 +195,7 @@ void* Ctx::resolve_weight(rad_weight w) {
                 rad_event_wait(cur_stream(), s->ready);         /* the stream waits, not the host */
                 if (rec_) tape_pause(false);
                 if (tev) { tev->push_back(s->ready); ++trb_n_[3]; }
+                if (ss) { pwd_ev_[lane_].push_back(s->ready); ++pwd_n_[0]; }   /* lever PWD */
                 ++n_stream_waits_;
             }
             waited[w] = s->generation;

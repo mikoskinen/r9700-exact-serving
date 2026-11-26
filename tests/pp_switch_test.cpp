@@ -302,7 +302,7 @@ TEST(sched_lane_room_is_the_leaders_alone_after_ds41_csplit) {
     const int i = fn4::switch_index("sched_lane_room");
     REQUIRE(i == (int)fn4::kSchedLaneRoom);
     CHECK_EQ(i, (int)fn4::kDs41Csplit + 1);
-    CHECK_EQ(i + 29, (int)fn4::kSwitches);   /* tp8 loop P46: pp_send_ash 105 after it; W1s: aql_waitk 106; W3s: aql_ika 107 */
+    CHECK_EQ(i + 30, (int)fn4::kSwitches);   /* tp8 loop P46: pp_send_ash 105 after it; W1s: aql_waitk 106; W3s: aql_ika 107 */
     CHECK(!fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
     std::vector<uint32_t> count(fn4::kSwitches, 0), taken(fn4::kSwitches, 0);
@@ -322,7 +322,7 @@ TEST(pp_send_ash_follows_the_leaders_request_after_sched_lane_room) {
     const int i = fn4::switch_index("pp_send_ash");
     REQUIRE(i == (int)fn4::kPpSendAsh);
     CHECK_EQ(i, (int)fn4::kSchedLaneRoom + 1);
-    CHECK_EQ(i + 28, (int)fn4::kSwitches);   /* tp8 loop W1s: aql_waitk 106 after it; W3s: aql_ika 107 */
+    CHECK_EQ(i + 29, (int)fn4::kSwitches);   /* tp8 loop W1s: aql_waitk 106 after it; W3s: aql_ika 107 */
     CHECK(fn4::follower_switch(i));
     std::vector<uint32_t> count(fn4::kSwitches, 0), taken(fn4::kSwitches, 0);
     std::vector<int32_t> value(fn4::kSwitches, 0);
@@ -344,7 +344,7 @@ TEST(aql_waitk_follows_the_leaders_request_after_pp_send_ash) {
     const int i = fn4::switch_index("aql_waitk");
     REQUIRE(i == (int)fn4::kAqlWaitk);
     CHECK_EQ(i, (int)fn4::kPpSendAsh + 1);
-    CHECK_EQ(i + 27, (int)fn4::kSwitches);   /* tp8 loop W3s: aql_ika 107 after it */
+    CHECK_EQ(i + 28, (int)fn4::kSwitches);   /* tp8 loop W3s: aql_ika 107 after it */
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
     std::vector<uint32_t> count(fn4::kSwitches, 0), taken(fn4::kSwitches, 0);
@@ -382,7 +382,7 @@ TEST(aql_ika_follows_the_leaders_request_after_aql_waitk) {
     const int i = fn4::switch_index("aql_ika");
     REQUIRE(i == (int)fn4::kAqlIka);
     CHECK_EQ(i, (int)fn4::kAqlWaitk + 1);
-    CHECK_EQ(i + 26, (int)fn4::kSwitches);
+    CHECK_EQ(i + 27, (int)fn4::kSwitches);
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
     REQUIRE(std::getenv("RADIANCE_AQL_IKA") == nullptr);
@@ -417,7 +417,7 @@ TEST(dspark_mhr_and_dspark_hs_follow_the_leaders_request_after_ds41_rr1) {
     REQUIRE(h == (int)fn4::kDsparkHs);
     CHECK_EQ(m, (int)fn4::kDs41Rr1 + 1);
     CHECK_EQ(h, m + 1);
-    CHECK_EQ(h + 23, (int)fn4::kSwitches);
+    CHECK_EQ(h + 24, (int)fn4::kSwitches);
     CHECK(fn4::follower_switch(m));
     CHECK(fn4::follower_switch(h));
     std::vector<uint32_t> count(fn4::kSwitches, 0), taken(fn4::kSwitches, 0);
@@ -445,7 +445,7 @@ TEST(host_spin_follows_the_leaders_request_after_dspark_hs) {
     const int i = fn4::switch_index("host_spin");
     REQUIRE(i == (int)fn4::kHostSpin);
     CHECK_EQ(i, (int)fn4::kDsparkHs + 1);
-    CHECK_EQ(i + 22, (int)fn4::kSwitches);
+    CHECK_EQ(i + 23, (int)fn4::kSwitches);
     CHECK(fn4::follower_switch(i));
     std::vector<uint32_t> count(fn4::kSwitches, 0), taken(fn4::kSwitches, 0);
     std::vector<int32_t> value(fn4::kSwitches, 0);
@@ -500,7 +500,7 @@ TEST(pp_bg_split_is_the_leaders_and_the_follower_leaves_it) {
     const int i = fn4::switch_index("pp_bg_split");
     REQUIRE(i == (int)fn4::kPpBgSplit);
     CHECK_EQ(i, (int)fn4::kHostSpin + 1);
-    CHECK_EQ(i + 21, (int)fn4::kSwitches);
+    CHECK_EQ(i + 22, (int)fn4::kSwitches);
     CHECK(!fn4::follower_switch(i));
     CHECK(fn4::sched_switch(i));
     std::string e;
@@ -526,7 +526,7 @@ TEST(aql_cik_follows_the_leaders_request_after_pp_bg_split) {
     const int i = fn4::switch_index("aql_cik");
     REQUIRE(i == (int)fn4::kAqlCik);
     CHECK_EQ(i, (int)fn4::kPpBgSplit + 1);
-    CHECK_EQ(i + 20, (int)fn4::kSwitches);
+    CHECK_EQ(i + 21, (int)fn4::kSwitches);
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
     REQUIRE(std::getenv("RADIANCE_AQL_CIK") == nullptr);
@@ -558,7 +558,7 @@ TEST(host_slack_follows_the_leaders_request_after_aql_cik) {
     const int i = fn4::switch_index("host_slack");
     REQUIRE(i == (int)fn4::kHostSlack);
     CHECK_EQ(i, (int)fn4::kAqlCik + 1);
-    CHECK_EQ(i + 19, (int)fn4::kSwitches);
+    CHECK_EQ(i + 20, (int)fn4::kSwitches);
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
     REQUIRE(std::getenv("RADIANCE_HOST_SLACK") == nullptr);
@@ -590,7 +590,7 @@ TEST(pp_tband_bound_follows_the_leaders_request_after_host_slack) {
     const int i = fn4::switch_index("pp_tband_bound");
     REQUIRE(i == (int)fn4::kPpTbandBound);
     CHECK_EQ(i, (int)fn4::kHostSlack + 1);
-    CHECK_EQ(i + 18, (int)fn4::kSwitches);
+    CHECK_EQ(i + 19, (int)fn4::kSwitches);
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
     std::vector<uint32_t> count(fn4::kSwitches, 0), taken(fn4::kSwitches, 0);
@@ -624,7 +624,7 @@ TEST(sample_narrow_follows_the_leaders_request_after_pp_tband_bound) {
     const int i = fn4::switch_index("sample_narrow");
     REQUIRE(i == (int)fn4::kSampleNarrow);
     CHECK_EQ(i, (int)fn4::kPpTbandBound + 1);
-    CHECK_EQ(i + 17, (int)fn4::kSwitches);
+    CHECK_EQ(i + 18, (int)fn4::kSwitches);
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
     REQUIRE(std::getenv("RADIANCE_SAMPLE_NARROW") == nullptr);
@@ -659,7 +659,7 @@ TEST(exl3_x6w_is_the_exl3r4d_plugins_switch_after_sample_narrow) {
     REQUIRE(i == (int)fn4::kExl3X6w);
     CHECK_EQ(i, 117);
     CHECK_EQ(i, (int)fn4::kSampleNarrow + 1);
-    CHECK_EQ(i + 16, (int)fn4::kSwitches);
+    CHECK_EQ(i + 17, (int)fn4::kSwitches);
     CHECK(std::string(fn4::switch_name(i)) == "exl3_x6w");
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -687,7 +687,7 @@ TEST(pp_cold_bg_is_the_leaders_alone_after_exl3_x6w) {
     REQUIRE(i == (int)fn4::kPpColdBg);
     CHECK_EQ(i, 118);
     CHECK_EQ(i, (int)fn4::kExl3X6w + 1);
-    CHECK_EQ(i + 15, (int)fn4::kSwitches);
+    CHECK_EQ(i + 16, (int)fn4::kSwitches);
     CHECK(std::string(fn4::switch_name(i)) == "pp_cold_bg");
     CHECK(!fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -717,7 +717,7 @@ TEST(sched_pub_inc_is_the_schedulers_after_pp_cold_bg) {
     REQUIRE(i == (int)fn4::kSchedPubInc);
     CHECK_EQ(i, 119);
     CHECK_EQ(i, (int)fn4::kPpColdBg + 1);
-    CHECK_EQ(i + 14, (int)fn4::kSwitches);
+    CHECK_EQ(i + 15, (int)fn4::kSwitches);
     CHECK(std::string(fn4::switch_name(i)) == "sched_pub_inc");
     CHECK(!fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -750,7 +750,7 @@ TEST(pp_long_bg_is_the_leaders_alone_after_sched_pub_inc) {
     REQUIRE(i == (int)fn4::kPpLongBg);
     CHECK_EQ(i, 120);
     CHECK_EQ(i, (int)fn4::kSchedPubInc + 1);
-    CHECK_EQ(i + 13, (int)fn4::kSwitches);
+    CHECK_EQ(i + 14, (int)fn4::kSwitches);
     CHECK(std::string(fn4::switch_name(i)) == "pp_long_bg");
     CHECK(!fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -857,7 +857,7 @@ TEST(pp_wait_steal_is_the_leaders_alone_after_pp_long_bg) {
     REQUIRE(i == (int)fn4::kPpWaitSteal);
     CHECK_EQ(i, 121);
     CHECK_EQ(i, (int)fn4::kPpLongBg + 1);
-    CHECK_EQ(i + 12, (int)fn4::kSwitches);
+    CHECK_EQ(i + 13, (int)fn4::kSwitches);
     CHECK(std::string(fn4::switch_name(i)) == "pp_wait_steal");
     CHECK(!fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -894,7 +894,7 @@ TEST(pp_bg_restore_is_the_leaders_alone_after_pp_wait_steal) {
     REQUIRE(i == (int)fn4::kPpBgRestore);
     CHECK_EQ(i, 122);
     CHECK_EQ(i, (int)fn4::kPpWaitSteal + 1);
-    CHECK_EQ(i + 11, (int)fn4::kSwitches);
+    CHECK_EQ(i + 12, (int)fn4::kSwitches);
     CHECK(std::string(fn4::switch_name(i)) == "pp_bg_restore");
     CHECK(!fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -927,7 +927,7 @@ TEST(pp_snap_head_is_the_leaders_alone_after_pp_bg_restore) {
     REQUIRE(i == (int)fn4::kPpSnapHead);
     CHECK_EQ(i, 123);
     CHECK_EQ(i, (int)fn4::kPpBgRestore + 1);
-    CHECK_EQ(i + 10, (int)fn4::kSwitches);
+    CHECK_EQ(i + 11, (int)fn4::kSwitches);
     CHECK(std::string(fn4::switch_name(i)) == "pp_snap_head");
     CHECK(!fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -988,7 +988,7 @@ TEST(sched_bi_srpt_is_the_leaders_alone_after_pc_keep) {
     REQUIRE(i == (int)fn4::kSchedBiSrpt);
     CHECK_EQ(i, 125);
     CHECK_EQ(i, (int)fn4::kPcKeep + 1);
-    CHECK_EQ(i + 8, (int)fn4::kSwitches);
+    CHECK_EQ(i + 9, (int)fn4::kSwitches);
     CHECK(std::string(fn4::switch_name(i)) == "sched_bi_srpt");
     CHECK(!fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -1018,7 +1018,7 @@ TEST(tape_cap_follows_the_leaders_request_after_sched_bi_srpt) {
     REQUIRE(i == (int)fn4::kTapeCap);
     CHECK_EQ(i, 126);
     CHECK_EQ(i, (int)fn4::kSchedBiSrpt + 1);
-    CHECK_EQ(i + 7, (int)fn4::kSwitches);
+    CHECK_EQ(i + 8, (int)fn4::kSwitches);
     CHECK(std::string(fn4::switch_name(i)) == "tape_cap");
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -1057,7 +1057,7 @@ TEST(pc_unrest_is_the_leaders_alone_after_tape_cap) {
     REQUIRE(i == (int)fn4::kPcUnrest);
     CHECK_EQ(i, 127);
     CHECK_EQ(i, (int)fn4::kTapeCap + 1);
-    CHECK_EQ(i + 6, (int)fn4::kSwitches);
+    CHECK_EQ(i + 7, (int)fn4::kSwitches);
     CHECK(std::string(fn4::switch_name(i)) == "pc_unrest");
     CHECK(!fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -1137,7 +1137,7 @@ TEST(pp_dha_is_the_leaders_alone_after_pc_entry) {
     REQUIRE(i == (int)fn4::kPpDha);
     CHECK_EQ(i, 129);
     CHECK_EQ(i, (int)fn4::kPcEntry + 1);
-    CHECK_EQ(i + 4, (int)fn4::kSwitches);
+    CHECK_EQ(i + 5, (int)fn4::kSwitches);
     CHECK(std::string(fn4::switch_name(i)) == "pp_dha");
     CHECK(!fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -1180,7 +1180,7 @@ TEST(pp_kvf_follows_the_leaders_request_after_pp_dha) {
     REQUIRE(i == (int)fn4::kPpKvf);
     CHECK_EQ(i, 130);
     CHECK_EQ(i, (int)fn4::kPpDha + 1);
-    CHECK_EQ(i + 3, (int)fn4::kSwitches);
+    CHECK_EQ(i + 4, (int)fn4::kSwitches);
     CHECK(std::string(fn4::switch_name(i)) == "pp_kvf");
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -1222,7 +1222,7 @@ TEST(pp_lbp_is_the_leaders_alone_after_pp_kvf) {
     REQUIRE(i == (int)fn4::kPpLbp);
     CHECK_EQ(i, 131);
     CHECK_EQ(i, (int)fn4::kPpKvf + 1);
-    CHECK_EQ(i + 2, (int)fn4::kSwitches);
+    CHECK_EQ(i + 3, (int)fn4::kSwitches);
     CHECK(std::string(fn4::switch_name(i)) == "pp_lbp");
     CHECK(!fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -1295,7 +1295,7 @@ TEST(stage_noyield_follows_the_leaders_request_after_pp_lbp) {
     REQUIRE(i == (int)fn4::kStageNoyield);
     CHECK_EQ(i, 132);
     CHECK_EQ(i, (int)fn4::kPpLbp + 1);
-    CHECK_EQ(i + 1, (int)fn4::kSwitches);
+    CHECK_EQ(i + 2, (int)fn4::kSwitches);   /* PREFILL TEAM 1126: pp_prb_x after it */
     CHECK(std::string(fn4::switch_name(i)) == "stage_noyield");
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
@@ -1340,6 +1340,55 @@ TEST(stage_noyield_follows_the_leaders_request_after_pp_lbp) {
     CHECK(fn4::request("stage_noyield", 0, &why));
     (void)fn4::apply_pending(4, sw);
     CHECK_EQ(fn4::stage_noyield(), 0);
+}
+
+/* PREFILL TEAM 1126 build round 2 (levers PWD / PTU in process): pp_prb_x is switch 133, after stage_noyield, the last; each node's
+ * own (a follower switch, not a scheduler-owned one); 0 .. 3 taken, 4 and -1 refused by name; unset it is the start's RADIANCE_PP_PRB_X
+ * (unset here: 0); the leader's request sets it, the follower takes it, 0 clears it. */
+TEST(pp_prb_x_follows_the_leaders_request_after_stage_noyield) {
+    const int i = fn4::switch_index("pp_prb_x");
+    REQUIRE(i == (int)fn4::kPpPrbX);
+    CHECK_EQ(i, 133);
+    CHECK_EQ(i, (int)fn4::kStageNoyield + 1);
+    CHECK_EQ(i + 1, (int)fn4::kSwitches);
+    CHECK(std::string(fn4::switch_name(i)) == "pp_prb_x");
+    CHECK(fn4::follower_switch(i));
+    CHECK(!fn4::sched_switch(i));
+    REQUIRE(std::getenv("RADIANCE_PP_PRB_X") == nullptr);
+    std::string e;
+    for (int v : { 0, 1, 2, 3 }) CHECK(fn4::check("pp_prb_x", v, &e));
+    for (int v : { 4, -1, 4096 }) {
+        CHECK(!fn4::check("pp_prb_x", v, &e));
+        CHECK(e.find("pp_prb_x takes 0 (today), 1 (lever PWD") != std::string::npos);
+    }
+    CHECK(fn4::check("bogus_pp_prb_x", 1, &e) == false);
+    CHECK(e.find("pp_prb_x") != std::string::npos);   /* the unknown-switch reason lists it */
+    CHECK_EQ(fn4::pp_prb_x(), 0);
+    std::vector<uint32_t> count(fn4::kSwitches, 0), taken(fn4::kSwitches, 0);
+    std::vector<int32_t> value(fn4::kSwitches, 0);
+    std::vector<std::string> skipped;
+    int sw[fn4::kSwitches];
+    count[(size_t)i] = 1;
+    value[(size_t)i] = 3;
+    CHECK_EQ(fn4::follow(count.data(), value.data(), fn4::kSwitches, taken.data(), &skipped), 1);   /* the follower takes it */
+    CHECK(skipped.empty());
+    (void)fn4::apply_pending(1, sw);
+    CHECK_EQ(fn4::pp_prb_x(), 3);
+    CHECK_EQ(fn4::value(i), 3);
+    CHECK(fn4::state_json().find("\"pp_prb_x\": 3") != std::string::npos);
+    count[(size_t)i] = 2;
+    value[(size_t)i] = 0;
+    CHECK_EQ(fn4::follow(count.data(), value.data(), fn4::kSwitches, taken.data(), &skipped), 1);
+    (void)fn4::apply_pending(2, sw);
+    CHECK_EQ(fn4::pp_prb_x(), 0);
+    std::string why;
+    CHECK(fn4::request("pp_prb_x", 1, &why));   /* the leader's request path */
+    (void)fn4::apply_pending(3, sw);
+    CHECK_EQ(fn4::pp_prb_x(), 1);
+    CHECK(!fn4::request("pp_prb_x", 4, &why));
+    CHECK(fn4::request("pp_prb_x", 0, &why));
+    (void)fn4::apply_pending(4, sw);
+    CHECK_EQ(fn4::pp_prb_x(), 0);
 }
 
 RAD_TEST_MAIN()

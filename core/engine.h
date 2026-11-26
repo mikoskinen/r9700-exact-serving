@@ -495,7 +495,14 @@ private:
     bool       prb_exit_now_ = false;    /* follower: leave behind the pass just issued */
     uint64_t   prb_last_ns_ = 0, prb_enter_ns_ = 0;
     struct PrbAcc { int64_t enters = 0, exits = 0, units_in = 0, units_out = 0, bytes_in = 0, bytes_out = 0, skips = 0;
-                    double ms_in = 0, ms_out = 0; } prb_acc_;
+                    double ms_in = 0, ms_out = 0;
+                    int64_t topups = 0, topup_units = 0, topup_bytes = 0; double topup_ms = 0; } prb_acc_;
+    /* Lever PTU (PREFILL TEAM 1126 build round 2, fn4 pp_prb_x bit 2): while PRB holds the body, the body units that went back
+     * to the host since ENTER (the arena loan taken back from its lent slots at the first full-level pass) are swapped in again
+     * at the next body release, the coldest non-body units the victims; both join the prompt's in / out lists, so LEAVE
+     * restores the victims. Every rank parked. */
+    int        prb_topup();
+    int64_t    prb_topup_prompt_ = 0;    /* units topped up for the prompt being held (logged at LEAVE) */
     int        prb_bringup();
     int        prb_release(const RadBatch* b, bool switches);
     int        prb_follow(const RadBatch* b, int32_t end, bool keep);
