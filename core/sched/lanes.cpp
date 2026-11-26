@@ -21,6 +21,8 @@ int64_t mono_us() {
 }
 }  /* namespace */
 
+int64_t LaneSet::mono_now_us() { return mono_us(); }   /* tp8 loop D146b */
+
 /* ================================================================== the set */
 void LaneSet::init(std::vector<Scheduler*> lanes) {
     lanes_ = std::move(lanes);
@@ -28,6 +30,8 @@ void LaneSet::init(std::vector<Scheduler*> lanes) {
     inbox_.assign(lanes_.size(), {});
     lent_to_.assign(lanes_.size(), 0);   /* tp8 loop D137 */
     bgt0_.assign(lanes_.size(), 0);   /* tp8 loop P23b */
+    inbox_t0_.assign(lanes_.size(), 0);   /* tp8 loop D146b */
+    bgh_held_.assign(lanes_.size(), 0);
     bgrows_.assign(lanes_.size(), 0);
     order_.clear();
     const char* rr = std::getenv("RADIANCE_PP_PICK");
@@ -71,10 +75,13 @@ void LaneSet::init(std::vector<Scheduler*> lanes) {
         char* end = nullptr;
         const long long v = std::strtoll(br, &end, 10);
         /* tp8 loop D146 (lever BGC): + 1048576 x K (K 1 .. 8) on the rows (0 or 256 .. 65536) */
-        const long long rows = v % kBgCoalUnit, k = v / kBgCoalUnit;
-        const bool ok = end && !*end && v > 0 && (rows == 0 || (rows >= 256 && rows <= 65536)) && k >= 0 && k <= 8 && (rows || k);
+        /* D146b (lever BGH): + 16777216 x H (H 1 .. 20, with K >= 1) */
+        const long long rows = v % kBgCoalUnit, k = (v % kBgHoldUnit) / kBgCoalUnit, h = v / kBgHoldUnit;
+        const bool ok = end && !*end && v > 0 && (rows == 0 || (rows >= 256 && rows <= 65536)) && k >= 0 && k <= 8 && (rows || k) &&
+                        h >= 0 && h <= 20 && (h == 0 || k >= 1);
         bg_room_ = ok ? (int64_t)rows : 0;
         bg_coal_ = ok ? (int)k : 0;
+        bg_hold_c_ = ok ? (int)h : 0;
     }
     if (const char* bj = std::getenv("RADIANCE_PP_BG_JOIN_MS"); bj && *bj) {   /* tp8 loop P23b */
         char* end = nullptr;
@@ -594,6 +601,27 @@ int64_t LaneSet::inbox_rows_locked(int lane) const {
 void LaneSet::take_locked(int lane, std::vector<Piece>* out) {
     out->clear();
     out->swap(inbox_[(size_t)lane]);
+    if ((size_t)lane < inbox_t0_.size()) inbox_t0_[(size_t)lane] = 0;   /* tp8 loop D146b: empty again */
+    if ((size_t)lane < bgh_held_.size() && bgh_held_[(size_t)lane]) {   /* a held inbox taken: with company or alone */
+        bgh_held_[(size_t)lane] = 0;
+        note_bgc_locked(out->size() >= 2 ? kBghCompany : kBghAlone);
+    }
+}
+
+/* tp8 loop D146b (lever BGH): a BG lane's plan holds its ONE whole newcomer (no step in flight here, BGC on with H) while a decode
+ * lane runs requests and the newcomer has waited < H x 100 ms -- BGC lends the next newcomer to this lane (its inbox makes it busy),
+ * so both ride one pass; then, or at H, the lane plans as before. Nothing is planned or reserved while held (step() returns at once). */
+bool Scheduler::bgh_hold() {
+    if (!lanes_ || n_lanes_ <= 1 || !lanes_->is_bg(lane_) || lanes_->bg_hold_c() <= 0) return false;
+    if (!lanes_->inbox_one_whole_locked(lane_) || lanes_->bg_step_in_flight_locked(lane_)) return false;
+    bool decoding = false;
+    for (int l = 0; l < n_lanes_ && !decoding; ++l)
+        if (!lanes_->is_bg(l))
+            if (const Scheduler* d = lanes_->lane(l)) decoding = !d->running_.empty();
+    if (!decoding) return false;
+    if (lanes_->inbox_age_us_locked(lane_, mono_us()) >= lanes_->bg_hold_us()) return false;
+    lanes_->note_bgh_held_locked(lane_);
+    return true;
 }
 
 bool LaneSet::unlend_locked(int to, int home, uint64_t seq, int32_t ctx_len) {
@@ -1959,6 +1987,7 @@ bool Scheduler::lane_split_bg(StepEntry& e, int* why) {
         to = to2;
         lanes_->note_bg_split_locked();
     }
+    pc.whole = !x;   /* tp8 loop D146b: a whole newcomer (BGH may hold it for company) */
     lanes_->lend_locked(to, pc);
     undo.to.emplace_back(to, pc.e.ctx_len);
     s.lent += (int32_t)n;

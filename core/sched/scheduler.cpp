@@ -4477,6 +4477,8 @@ bool Scheduler::srb_seatable(const SchedReq& w) const {
 const RadBatch* Scheduler::step() {
     const uint64_t hn_t0 = hn_on_ ? hn_ns() : 0;   /* qfn-on-ds Q92: the step-host note (RADIANCE_LOG_STEP_HOST) */
     std::lock_guard<std::mutex> lk(mu_);
+    /* tp8 loop D146b (lever BGH): a BG lane holding its one whole newcomer for company plans nothing yet (lanes.cpp bgh_hold) */
+    if (lanes_ && bgh_hold()) return nullptr;
     ++plan_tag_;   /* tp8 loop P107: this plan's tag (SchedReq::long_exp_tag) */
     if (hn_on_) {
         hn_ = HostNote{};
