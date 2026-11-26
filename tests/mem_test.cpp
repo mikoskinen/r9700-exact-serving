@@ -8090,6 +8090,71 @@ static VramFacts hand_facts(bool lends) {
     return f;
 }
 
+/* VRAM audit 26.11.: START 14's leader / follower card (mx14-final, the MXFP4 tp8 pair) as the budget read it -- 32,624 MiB
+ * cards, 920 / 1,034 MiB already held, arena 2,652 / 2,990 MiB (2.59 / 2.92 GiB), step staging 951 / 817 MiB, 3 queues of
+ * 35.35 MiB, headroom 256, statics 2,603 / 2,111 MiB, the trunk + warm drafter plane 37,155,225,600 / 36,097,228,800 B,
+ * one routed layer 1,804,861,440 B, the floor --host-pool-mib 13952 / 11264 sets (expert_vram_floor: 22,986,153,984 /
+ * 24,662,085,632 B), one 1M-token sequence's pool with KVRAM's 50 % slot cache (the corrected kv_one, kvram_test
+ * kvram_one_sequence_pool_counts_the_slot_cache) ~1,710 / ~1,531 MiB: 2 x (the window groups' caps 687 / 598 MiB + 1M x 166 B of
+ * index keys and residency maps). Lender (today): the experts = the floor, the cache
+ * the rest, the leader's stage out of the cache, the follower's none (its cache cannot fund it) = the log's 21.41 / 22.97
+ * GiB. Lever VEF (lends false): experts first, the cache one sequence; RADIANCE_VRAM_STAGE=0 keeps the stage bytes with
+ * the experts. */
+static VramFacts start14_facts(bool leader, bool lends, int64_t kv_one_mib) {
+    constexpr int64_t MiB = 1 << 20;
+    VramFacts f{};
+    f.capacity = 32624 * MiB;
+    f.free = f.capacity - (leader ? 920 : 1034) * MiB;
+    f.arena = (leader ? 2652 : 2990) * MiB;
+    f.staging = (leader ? 951 : 817) * MiB;
+    f.n_queues = 3;
+    f.queue_bytes = 37067571;
+    f.statics = (leader ? 2603 : 2111) * MiB;
+    f.experts = leader ? 37155225600ll : 36097228800ll;
+    f.expert_layer_max = 1804861440ll;
+    f.expert_floor = leader ? 22986153984ll : 24662085632ll;
+    f.kv_ceiling = 40000 * MiB;
+    f.kv_one = kv_one_mib * MiB;
+    f.lends = lends;
+    return f;
+}
+
+TEST(vram_audit_start14_experts_first_moves_the_cache_bytes_to_the_experts) {
+    constexpr int64_t MiB = 1 << 20;
+    for (int leader = 1; leader >= 0; --leader) {
+        const int64_t one_mib = leader ? 1710 : 1531;
+        Config c = derive_config();
+        c.gpu_headroom_mib = 256;
+        VramBudget lend, vef, vef0, tok;
+        CHECK_OK(vram_budget_trial(c, { start14_facts(leader, true, one_mib) }, &lend));
+        CHECK_OK(vram_budget_trial(c, { start14_facts(leader, false, one_mib) }, &vef));
+        setenv("RADIANCE_VRAM_STAGE", "0", 1);
+        CHECK_OK(vram_budget_trial(c, { start14_facts(leader, false, one_mib) }, &vef0));
+        unsetenv("RADIANCE_VRAM_STAGE");
+        /* RADIANCE_KV_TOKENS=262144 + RADIANCE_KVRAM_SLOT_TOKENS=262144: the window caps + 262,144 tokens of index keys + a
+         * 256k-token slot cache (~876 / ~787 MiB) */
+        CHECK_OK(vram_budget_trial(c, { start14_facts(leader, false, leader ? 876 : 787) }, &tok));
+        /* today: the experts at the floor, the log's split */
+        CHECK_EQ(lend.experts, start14_facts(leader, true, one_mib).expert_floor);
+        CHECK_EQ(lend.experts + lend.kv + lend.stage, lend.elastic);
+        CHECK(leader ? lend.stage > 0 : lend.stage == 0);
+        /* VEF: the cache is one sequence, the stage comes out of the experts, and the experts gain */
+        CHECK_EQ(vef.kv, one_mib * MiB);
+        CHECK(vef.stage > 0);
+        CHECK_EQ(vef.experts + vef.kv + vef.stage, vef.elastic);
+        CHECK_EQ(vef0.stage, 0ll);
+        CHECK_EQ(vef0.experts, vef0.elastic - one_mib * MiB);
+        CHECK(vef0.experts > lend.experts);
+        CHECK(tok.experts > vef.experts);
+        fprintf(stderr, "  [vram audit] %s: elastic %lld MiB; lender experts %lld kv %lld stage %lld | VEF experts %lld kv %lld stage %lld"
+                        " | VEF + STAGE=0 experts %lld | VEF + KV_TOKENS / KVRAM_SLOT_TOKENS 262144 experts %lld kv %lld stage %lld (MiB)\n",
+                leader ? "leader" : "follower", (long long)(lend.elastic / MiB), (long long)(lend.experts / MiB),
+                (long long)(lend.kv / MiB), (long long)(lend.stage / MiB), (long long)(vef.experts / MiB), (long long)(vef.kv / MiB),
+                (long long)(vef.stage / MiB), (long long)(vef0.experts / MiB), (long long)(tok.experts / MiB), (long long)(tok.kv / MiB),
+                (long long)(tok.stage / MiB));
+    }
+}
+
 TEST(the_prefill_stage_is_two_layers_of_what_the_card_leaves_off) {
     constexpr int64_t MiB = 1 << 20;
     {

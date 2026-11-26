@@ -98,6 +98,53 @@ struct MissReport {
     }
 };
 
+/* VRAM audit 26.11. (lever VEF, RADIANCE_VRAM_EXPERTS_FIRST=1, read at each call: set at start): the budget takes its
+ * non-lending branch -- experts first, the KV pool one --max-model-len sequence (or RADIANCE_KV_TOKENS) -- because
+ * Pools::configure allocates the KV pool whole (core/mem/pools.cpp: kv_.init, never init_elastic, since 79380811), so no
+ * idle block of it ever reaches the expert slab. Unset: today's split, where the cache is sized as a lender (elastic minus the
+ * expert floor that --host-pool-mib sets). Placement only: which tier an expert's bytes are read from, never what a kernel
+ * computes. */
+static bool vef_env() {
+    const char* v = std::getenv("RADIANCE_VRAM_EXPERTS_FIRST");
+    return v && v[0] == '1' && v[1] == 0;
+}
+
+/* VRAM audit 26.11. (RADIANCE_KV_TOKENS=N, read at each call: set at start): the KV pool's floor is the pool that pages N tokens
+ * (KVManager::pool_mib_for_tokens) instead of one --max-model-len sequence. Under lever VEF that floor IS the pool ("the size
+ * asked"); without it the floor only rises or falls with N. N below --max-model-len is allowed: configure_kv then warns that a
+ * longer prompt is refused (400), as for any pool shorter than the context limit. Unset / 0 / malformed: --max-model-len. */
+static int64_t kv_tokens_env() {
+    const char* v = std::getenv("RADIANCE_KV_TOKENS");
+    if (!v || !*v) return 0;
+    char* end = nullptr;
+    const long long n = std::strtoll(v, &end, 10);
+    return end && !*end && n >= 1024 && n <= ((long long)1 << 34) ? (int64_t)n : 0;
+}
+
+/* VRAM audit 26.11. (RADIANCE_VRAM_TRACE=1, log only): every card's free VRAM (the driver's counter) at each bringup milestone,
+ * with the change since the last line, so an allocation that comes and goes around the budget's reading (the follower's
+ * ~114 MiB 'already held' over the leader's, START 14 mx14-final) is named by where it happens. Unset: nothing. */
+static void vram_trace(const char* where) {
+    static const bool on = [] {
+        const char* v = std::getenv("RADIANCE_VRAM_TRACE");
+        return v && v[0] == '1' && v[1] == 0;
+    }();
+    if (!on) return;
+    static std::vector<int64_t> last;
+    const int n = rad_dev_count();
+    if ((int)last.size() < n) last.resize((size_t)n, -1);
+    std::string s;
+    for (int d = 0; d < n; ++d) {
+        RadDeviceProps p{};
+        if (rad_dev_props(d, &p) < 0) continue;
+        const int64_t mib = p.vram_free >> 20;
+        s += fmt("%scard %d %lld MiB free", s.empty() ? "" : ", ", d, (long long)mib);
+        if (last[(size_t)d] >= 0) s += fmt(" (%+lld)", (long long)(mib - last[(size_t)d]));
+        last[(size_t)d] = mib;
+    }
+    RAD_INFO("VRAM trace (RADIANCE_VRAM_TRACE): %s: %s", where, s.c_str());
+}
+
 /* tp8 loop D133 (lever PCT): the prefix cache's entry in tokens as PrefixCache::configure takes RADIANCE_PREFIX_ENTRY_TOKENS (lever
  * PCE, tp8 loop D110: a multiple of the cached groups' lcm above it, at most 4096), else `lcm` -- what one host-tier slot holds, so the
  * VRAM budget's copy staging is sized by the entry the tier will move (core/mem/prefix.cpp at its start). `lcm` here is every paged
@@ -2406,6 +2453,7 @@ int Engine::plan() {
         }
     }
 #endif
+    vram_trace("the budget's reading (queues probed, levels sized)");
     {
         std::vector<VramFacts> facts;
         facts.reserve(ranks_.size());
@@ -2482,9 +2530,11 @@ int Engine::plan() {
             f.statics = wf.statics;
             f.experts = wf.experts;
             wfs.push_back(wf);
-            /* The cache lends where units move and the pool can return blocks in place. */
+            /* The cache lends where units move and the pool can return blocks in place. VRAM audit 26.11. (lever VEF): the
+             * pool is a whole allocation (Pools::configure), so under RADIANCE_VRAM_EXPERTS_FIRST=1 it is budgeted as what it
+             * is, a non-lender. */
             f.lends = VMem::supported() && !cfg_.deterministic &&
-                      (cfg_.placement == "auto" || cfg_.placement == "expert_tiered");
+                      (cfg_.placement == "auto" || cfg_.placement == "expert_tiered") && !vef_env();
             emb_bytes.push_back(wf.embedding);
             ngram_bytes = std::max(ngram_bytes, wf.ngram);
             ngram_device = ngram_device || wf.ngram_device;
@@ -2519,8 +2569,15 @@ int Engine::plan() {
                  * recurrent and conv slots stay allocated with one request active, which a
                  * separate one-sequence plan would leave out. */
                 const int64_t MiB = 1ll << 20;
-                const int64_t need = probe.pool_mib_for_tokens(ctx, (f.kv_ceiling + MiB - 1) / MiB);
+                /* VRAM audit 26.11. (RADIANCE_KV_TOKENS=N): N tokens' pool instead of one --max-model-len sequence */
+                const int64_t kvt = kv_tokens_env();
+                const int64_t need = probe.pool_mib_for_tokens(kvt > 0 ? kvt : ctx, (f.kv_ceiling + MiB - 1) / MiB);
                 if (need >= 0) f.kv_one = need * MiB;
+                if (kvt > 0 && r->index == 0)
+                    RAD_INFO("VRAM budget: RADIANCE_KV_TOKENS=%lld (VRAM audit 26.11.): the KV floor is the pool that pages %lld "
+                             "tokens, %s, instead of one --max-model-len %lld sequence%s", (long long)kvt, (long long)kvt,
+                             need >= 0 ? humanb(need * MiB).c_str() : "(no pool up to the ceiling pages them)", (long long)ctx,
+                             vef_env() ? "; under RADIANCE_VRAM_EXPERTS_FIRST=1 it is the pool" : "");
                 kv_floor = std::max(kv_floor, f.kv_one);
             }
             /* The step batch's device staging, reserved by the scheduler after this split: block
@@ -2549,8 +2606,10 @@ int Engine::plan() {
                 for (int l = 0; l < nl; ++l) {   /* each lane's slab at the rows Scheduler::init gives it */
                     const bool bgl = kbg > 0 && l >= nl - kbg;
                     const int64_t nd = nl - kbg, cards = bgl ? 0 : ((int64_t)l + 1) * cfg_.max_seqs / nd - (int64_t)l * cfg_.max_seqs / nd;
-                    /* lane 0 keeps --max-num-seqs rows (the MERGE target, Scheduler::init) */
-                    const int64_t rows = bgl ? (bgr > 0 && bgr < cfg_.max_seqs ? bgr : 0) : l == 0 ? 0 : LaneSet::lane_rows(cards, lm, cfg_.max_seqs);
+                    /* lane 0 keeps --max-num-seqs rows (the MERGE target, Scheduler::init); VRAM audit 26.11.
+                     * (RADIANCE_PP_LANE0_ROWS=1, LaneSet::lane0_rows_env): lane 0 too at its cards + M rows, MERGE off */
+                    const int64_t rows = bgl ? (bgr > 0 && bgr < cfg_.max_seqs ? bgr : 0)
+                                       : (l == 0 && !LaneSet::lane0_rows_env()) ? 0 : LaneSet::lane_rows(cards, lm, cfg_.max_seqs);
                     int64_t b = one;
                     if (rows > 0 && rows < cfg_.max_seqs && (b = BatchBuilder::device_bytes(r->program, cfg_, kg, rows)) < 0)
                         return RAD_E_INVAL;
@@ -4713,10 +4772,15 @@ int Engine::configure_kv() {
         }
         /* Without virtual memory management the cache cannot lend: everything still works, but
          * the expert slab never grows, which no counter shows, so log it once. */
+        /* VRAM audit 26.11.: the KV pool is a whole allocation on every device (Pools::configure), so this names which split
+         * the budget took: lever VEF's (experts first) or the lender's (the cache = elastic minus the expert floor). */
         if (r->index == 0 && !r->pools.kv().elastic())
-            RAD_WARN("this device has no virtual memory management, so the KV cache holds its "
-                     "whole carve and the expert slab has nothing to grow into. The experts were "
-                     "given the card first and the cache one full-length sequence.");
+            RAD_WARN("the KV cache is one whole allocation (Pools::configure), so it holds its whole carve and lends nothing "
+                     "to the expert slab. %s", vef_env()
+                         ? "RADIANCE_VRAM_EXPERTS_FIRST=1: the experts were given the card first and the cache one "
+                           "--max-model-len sequence (or RADIANCE_KV_TOKENS)."
+                         : "The budget sized it as a lender (elastic minus the expert floor --host-pool-mib sets); "
+                           "RADIANCE_VRAM_EXPERTS_FIRST=1 gives the experts the card first (VRAM audit 26.11.).");
         if (cfg_.debug_placement) fputs(r->kv.report().c_str(), stderr);
     }
     if (kvram) RAD_TRY(kvram_configure());
@@ -5025,6 +5089,47 @@ int Engine::configure_kv() {
     {
         const int64_t want = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
         const KVManager& kv = ranks_[0]->kv;
+        /* VRAM audit 26.11.: the KV token cap stated at start -- the least full group's tokens -- and a cap below
+         * --max-model-len (or below RADIANCE_KV_TOKENS where that is set) refused with the pool that would hold it, unless
+         * RADIANCE_KV_CAP_SHORT_OK=1 (then the warning below, as before). MR-a's starts (26.11.) served a 262,144 context
+         * from a 16-27k cap: every prompt past it was refused at 400. */
+        {
+            int64_t cap = -1;
+            std::string capg;
+            for (int32_t g = 0; g < kv.n_groups(); ++g) {
+                const KVGroupPlan* p = kv.plan(g);
+                if (!p || !p->paged() || p->window_blocks > 0 || p->runtime_win || p->zero) continue;
+                const int64_t c = p->n_blocks * p->block_size;
+                if (cap < 0 || c < cap) { cap = c; capg = p->name; }
+            }
+            const int64_t kvt = kv_tokens_env();
+            const int64_t target = kvt > 0 ? kvt : want;
+            const char* sk = std::getenv("RADIANCE_KV_CAP_SHORT_OK");
+            const bool short_ok = sk && sk[0] == '1' && sk[1] == 0;
+            if (cap >= 0 && !ranks_[0]->program.is_generator() && !ranks_[0]->program.is_audio_generator()) {
+                const int64_t MiB = 1ll << 20;
+                const int64_t have = cfg_.vram_kv_mib;
+                const int64_t need = kv.pool_mib_for_tokens(target, std::max<int64_t>(have, 1) * 64, true);
+                RAD_INFO("KV token cap (VRAM audit 26.11.): %lld tokens a sequence can reach (the least full group, '%s'); "
+                         "--max-model-len %lld%s; the pool %s a card%s", (long long)cap, capg.c_str(), (long long)want,
+                         kvt > 0 ? fmt(", RADIANCE_KV_TOKENS %lld", (long long)kvt).c_str() : "", humanb(have * MiB).c_str(),
+                         need >= 0 ? fmt(" (%s would page %lld)", humanb(need * MiB).c_str(), (long long)target).c_str() : "");
+                if (cap < target && !short_ok) {
+                    RAD_ERR("KV token cap %lld is below %s %lld: a prompt past it is refused (400). A KV pool of %s a card "
+                            "(now %s) would hold it -- %s; or lower --max-model-len to %lld, or set RADIANCE_KV_TOKENS=%lld, or "
+                            "RADIANCE_KV_CAP_SHORT_OK=1 to serve the short cap anyway (VRAM audit 26.11.)",
+                            (long long)cap, kvt > 0 ? "RADIANCE_KV_TOKENS" : "--max-model-len", (long long)target,
+                            need >= 0 ? humanb(need * MiB).c_str() : "(none up to 64 x the pool)", humanb(have * MiB).c_str(),
+                            vef_env() ? "RADIANCE_VRAM_EXPERTS_FIRST=1 sizes it so; check the budget's inputs"
+                                      : need >= 0 ? fmt("raise --host-pool-mib by %lld (the cache takes what the expert floor "
+                                                        "leaves) or give RADIANCE_VRAM_EXPERTS_FIRST=1",
+                                                        (long long)(need - have)).c_str()
+                                                  : "give RADIANCE_VRAM_EXPERTS_FIRST=1",
+                            (long long)cap, (long long)cap);
+                    return RAD_E_NOMEM;
+                }
+            }
+        }
         for (int32_t g = 0; g < kv.n_groups(); ++g) {
             const KVGroupPlan* p = kv.plan(g);
             if (!p || !p->paged() || p->window_blocks > 0 || p->runtime_win) continue;
@@ -5102,6 +5207,7 @@ int Engine::start() {
     rad_tools_registry().set_code_device(devs[0]);
     rad_tools_registry().set_no_device_code(device_is_host());
     RAD_TRY(load_plugins());
+    vram_trace("plugins loaded");
     {
         /* The loaded libraries in selection order: as --kernels named them, or every library in
          * the home. */
@@ -5184,6 +5290,7 @@ int Engine::start() {
     }
 
     RAD_TRY(declare());
+    vram_trace("declared (code objects resident)");
 
     /* --debug-graph stops here: everything it prints is known after declare, and it must work on
      * a machine where the model does not fit. */
@@ -5213,8 +5320,11 @@ int Engine::start() {
     }
 
     RAD_TRY(plan());
+    vram_trace("planned (pools allocated)");
     RAD_TRY(load_weights());
+    vram_trace("weights loaded");
     RAD_TRY(configure_kv());
+    vram_trace("KV configured");
 
     for (auto& r : ranks_) {
         LogRank lr(r->index);
@@ -5706,6 +5816,7 @@ int Engine::start() {
     const int64_t MiB = 1024 * 1024;
     const int64_t headroom = std::max<int64_t>(cfg_.gpu_headroom_mib, 0) * MiB;
     const int64_t allowance = Config{}.gpu_headroom_mib * MiB;
+    vram_trace("settled (arena, KV, lanes' slabs placed)");
     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
         auto& r = ranks_[ri];
         LogRank lr(r->index);

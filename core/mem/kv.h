@@ -269,11 +269,20 @@ public:
      * then limits nothing. */
     static constexpr int64_t kUnboundedTokens = INT64_MAX;
     int64_t paged_tokens(int64_t budget_bytes) const { return paged_split(budget_bytes, nullptr); }
+    /* The same split with the host-backed groups' slot caches at `slot_tokens` instead of cap_kvram_slots' (VRAM audit 26.11.:
+     * pool_mib_for_tokens on a plan whose slots are not set yet sizes them as configure_kv will, from the pool it tries). */
+    int64_t paged_split_slots(int64_t budget_bytes, int64_t slot_tokens, std::vector<int64_t>* blocks) const;
     /* Inverse of paged_tokens: the least whole MiB of pool whose paged split reaches `tokens`,
      * searched up to max_mib; -1 if max_mib does not reach it. Pure arithmetic on the plan, used
      * by Engine::plan to size a cheaper rank to the token count of its dearest peer. Exact,
      * because paged_split is monotone in the budget. */
-    int64_t pool_mib_for_tokens(int64_t tokens, int64_t max_mib) const;
+    int64_t pool_mib_for_tokens(int64_t tokens, int64_t max_mib, bool derive_slots = false) const;
+    /* VRAM audit 26.11.: pool_mib_for_tokens counts every fixed share a carve takes before the context's tokens -- the
+     * window groups up to their pool caps (32 windows + RADIANCE_PP_WIN_STEPS steps), the linear state, and KVRAM's slot
+     * cache: on a plan whose slots are not set (the budget's throwaway probe) at the share configure_kv gives them from that
+     * pool (kvram_slot_want: RADIANCE_KVRAM_SLOTS percent, or RADIANCE_KVRAM_SLOT_TOKENS). Before this, the probe charged
+     * no slot cache, so one --max-model-len sequence's pool came out ~half what the carve needs (MR-a's starts, 26.11.:
+     * caps of 16-27k tokens at a 262,144 context). */
     void    cap_paged_tokens(int64_t tokens) { tokens_cap_ = tokens > 0 ? tokens : 0; }
 
     /* ---- KVRAM (core/kvram/kvram.h): host-backed groups. Off (no group host-backed) unless the
@@ -709,6 +718,7 @@ private:
      * under tokens_cap_, and each group's block count in `blocks` (by group index; a windowed
      * group capped at its window). carve_into() spends what this returns. */
     int64_t paged_split(int64_t budget_bytes, std::vector<int64_t>* blocks) const;
+
     /* A zero group's share of `tokens`: the block count of the shared table, capped at the window
      * for a windowed group. 0 for kUnboundedTokens, which is not a count. */
     int64_t zero_blocks(const KVGroupPlan& p, int64_t tokens) const;

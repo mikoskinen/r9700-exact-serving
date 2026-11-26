@@ -1100,7 +1100,12 @@ void Engine::fn4_apply_changes(const int* sw) {
             /* tp8 MERGE: the decode lanes' merge (core/sched/lanes.h), read by step_loop_lanes at its next round on this thread;
              * only with two decode lanes or more (else 0). The follower plans nothing: it notes the value and does nothing. */
             if (sw[fn4::kPpMerge] != fn4::kNoChange) {
-                const bool can = n_lanes_ > 1 && n_lanes_ - lanes_.bg_n() >= 2;
+                /* VRAM audit 26.11.: under RADIANCE_PP_LANE0_ROWS=1 lane 0's block tables hold its cards + M rows, not every card */
+                const bool can = n_lanes_ > 1 && n_lanes_ - lanes_.bg_n() >= 2 && !LaneSet::lane0_rows_env();
+                if (!can && sw[fn4::kPpMerge] > 0 && LaneSet::lane0_rows_env())
+                    RAD_WARN("fn4 pp_merge=%d not taken: RADIANCE_PP_LANE0_ROWS=1 cut lane 0's block tables to its cards + %lld rows, "
+                             "so it cannot hold every decode lane's sequences (VRAM audit 26.11.); pp_merge stays 0",
+                             sw[fn4::kPpMerge], (long long)LaneSet::lane_rows_env());
                 pp_merge_.store(can ? std::max(0, std::min(127 + 128 * 63, sw[fn4::kPpMerge])) : 0, std::memory_order_relaxed);   /* + 128 x N: lever MLB (tp8 loop P81) */
                 fn4::note_sched(fn4::kPpMerge, pp_merge_.load(std::memory_order_relaxed));
             }
