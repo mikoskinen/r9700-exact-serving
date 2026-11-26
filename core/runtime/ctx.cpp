@@ -1771,7 +1771,7 @@ int Ctx::play_pass(PassTape& t) {
         case kTapeXp: {
             const TapeXp& p = t.xp[(size_t)st.a];
             lane_ = st.lane;
-            rc = xp_ ? xp_predict_run(p.next, p.h, p.r0, p.rows, p.n_embd) : RAD_OK;
+            rc = xp_ ? xp_predict_run(p.next, p.h, p.r0, p.rows, p.n_embd, p.sc) : RAD_OK;
             lane_ = l0;
             break;
         }
