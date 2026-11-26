@@ -669,10 +669,13 @@ int NodeLink::fan_enqueue(uint16_t kind, uint64_t seq, uint64_t aux, const void*
     if (na > 0) std::memcpy(f.body.data(), a, (size_t)na);
     if (nb > 0) std::memcpy(f.body.data() + na, b, (size_t)nb);
     constexpr int64_t kCap = (int64_t)64 << 20;
+    /* review round 2 R2-G: and a few lane steps' frames (a step frame + its drafter builds a lane step): a stalled stage holds the
+     * leader back within a few steps, not 64 MiB of frames */
+    constexpr size_t kCapFrames = 48;
     std::unique_lock<std::mutex> lk(fq_mu_);
     if (!fq_thr_.joinable()) fq_thr_ = std::thread([this] { fq_loop(); });
     /* a queue past the cap: the caller waits for the writer (or the link going down) */
-    fq_cv_.wait(lk, [&] { return fq_bytes_ < kCap || fq_stop_ || !alive(); });
+    fq_cv_.wait(lk, [&] { return (fq_bytes_ < kCap && fq_.size() < kCapFrames) || fq_stop_ || !alive(); });
     if (fq_stop_ || !alive()) return RAD_E_IO;
     fq_bytes_ += (int64_t)f.body.size();
     if (fq_bytes_ > fq_peak_.load(std::memory_order_relaxed)) fq_peak_.store(fq_bytes_, std::memory_order_relaxed);

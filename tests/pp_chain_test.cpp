@@ -32,6 +32,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cctype>
 #include <cerrno>
 #include <condition_variable>
 #include <csignal>
@@ -874,20 +875,23 @@ TEST(stages_whose_options_differ_refuse_to_start) {
     CHECK(b.llog.find("option --pp-stages") != std::string::npos);
 }
 /* P3 round 2 (the 8-card dry check's finding 19:55: two stages on the same cards read free VRAM at once): RADIANCE_PP_COLOC_DIR +
- * stage 1's RADIANCE_PP_COLOC_AFTER=2 -- stage 1 reads its budget only once stage 2 wrote its marker after allocating its pools; a
- * marker older than stage 1's start (a reused directory) is not taken. The chain then serves one process's tokens. */
+ * stage 1's RADIANCE_PP_COLOC_AFTER=2 -- stage 1 reads its budget only once stage 2 wrote this run's marker after allocating its
+ * pools (review round 2 R2-C: markers named by the leader's run nonce; another run's marker in the directory is not taken; every
+ * marker is gone once the chain is ready). Then (R2-C (a)) a stage 2 that dies before its marker: stage 1 stops within seconds,
+ * not after RADIANCE_PP_COLOC_MS. */
 TEST(stages_sharing_cards_size_their_vram_one_after_another) {
     World& w = world6();
     REQUIRE(w.ok);
     tiny::TempDir dir("pp_chain_coloc");
-    /* a previous run's marker, two hours old */
-    REQUIRE(tiny::write_text(dir / "p3-coloc-stage2", "1\n"));
-    const std::string old = dir / "p3-coloc-stage2";
-    struct timespec ts[2];
-    clock_gettime(CLOCK_REALTIME, &ts[0]);
-    ts[0].tv_sec -= 7200;
-    ts[1] = ts[0];
-    REQUIRE(utimensat(AT_FDCWD, old.c_str(), ts, 0) == 0);
+    REQUIRE(tiny::write_text(dir / "p3-coloc-00000000deadbeef-stage2", "1\n"));   /* another run's marker */
+    auto markers = [&]() {
+        int n = 0;
+        if (DIR* d = opendir(dir.path.c_str())) {
+            while (dirent* e = readdir(d)) n += std::strncmp(e->d_name, "p3-coloc-", 9) == 0;
+            closedir(d);
+        }
+        return n;
+    };
     const std::vector<int32_t> p = prompt_ids(61, 70);
     std::vector<int32_t> ref;
     {
@@ -897,27 +901,98 @@ TEST(stages_sharing_cards_size_their_vram_one_after_another) {
         kill(one.lead.child.pid, SIGTERM);
         CHECK_EQ(one.lead.finish(60), 0);
     }
+    {
+        Serving pp;
+        REQUIRE(pp.start(w, "0:1+5:6/1:2+3:4/2:3+4:5", { "--pp-lanes", "2" }, { "RADIANCE_PP_COLOC_DIR=" + dir.path },
+                         {}, { {}, { "RADIANCE_PP_COLOC_AFTER=2" }, {} }));
+        CHECK(complete(pp.port, p, 12) == ref);
+        CHECK_EQ(markers(), 1);   /* this run's are gone; the other run's stays */
+        kill(pp.lead.child.pid, SIGTERM);
+        CHECK_EQ(pp.lead.finish(60), 0);
+        std::vector<std::string> sl;
+        for (auto& st : pp.stage) {
+            CHECK_EQ(st->finish(30), 0);
+            sl.push_back(st->output());
+        }
+        REQUIRE_EQ(sl.size(), (size_t)2);
+        CHECK(sl[0].find("stage 1 sizes its VRAM after stage 2") != std::string::npos);
+        CHECK(sl[0].find("stage 1 sizes its VRAM now") != std::string::npos);
+        CHECK(sl[1].find("stage 2's pools are allocated") != std::string::npos);
+    }
+    /* stage 2 waits on stage 1 and stage 1 on stage 2 (a start that cannot size), then stage 2 is killed: stage 1 must stop at once */
+    Serving dead;
+    std::thread killer;
+    std::atomic<bool> stop{ false };
+    const auto t0 = std::chrono::steady_clock::now();
+    killer = std::thread([&] {
+        for (int i = 0; i < 600 && !stop; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (dead.stage.size() == 2 && dead.stage[1] && dead.stage[1]->output().find("sizes its VRAM after stage 1") != std::string::npos) {
+                kill(dead.stage[1]->child.pid, SIGKILL);
+                return;
+            }
+        }
+    });
+    CHECK(!dead.start(w, "0:1+5:6/1:2+3:4/2:3+4:5", { "--pp-lanes", "2" }, { "RADIANCE_PP_COLOC_DIR=" + dir.path, "RADIANCE_PP_COLOC_MS=600000" },
+                      {}, { {}, { "RADIANCE_PP_COLOC_AFTER=2" }, { "RADIANCE_PP_COLOC_AFTER=1" } }));
+    stop = true;
+    killer.join();
+    int s1 = -1;
+    std::string o1;
+    if (dead.stage.size() == 2 && dead.stage[0]) {
+        s1 = dead.stage[0]->finish(30);
+        o1 = dead.stage[0]->output();
+    }
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    fprintf(stderr, "    stage 2 killed before its marker: stage 1 exited %d after %.1f s in all (RADIANCE_PP_COLOC_MS 600 s)\n", s1, secs);
+    CHECK(s1 != 0);
+    CHECK(secs < 120.0);
+    CHECK(o1.find("hung up while stage 1 waited for stage 2's pools") != std::string::npos);
+    if (dead.lead.child.pid > 0) dead.lead.finish(30);
+}
+
+/* review round 2 R2-B: a gone start's ring files (no process holds them) are swept by the next start's stage; a live stage's files
+ * are not touched (each maker holds LOCK_SH on its files for life) */
+TEST(a_gone_starts_shared_ring_files_are_swept_by_the_next_start) {
+    World& w = world6();
+    REQUIRE(w.ok);
+    tiny::TempDir shm("pp_chain_sweep");
+    for (const char* f : { "rad-p3-00000000deadbeef-x2-l0", "rad-p3-00000000deadbeef-x3-l1" }) {   /* two hours old */
+        REQUIRE(tiny::write_text(shm / f, std::string(4096, 'x')));
+        struct timespec ts[2];
+        clock_gettime(CLOCK_REALTIME, &ts[0]);
+        ts[0].tv_sec -= 7200;
+        ts[1] = ts[0];
+        REQUIRE(utimensat(AT_FDCWD, (shm / f).c_str(), ts, 0) == 0);
+    }
     Serving pp;
-    REQUIRE(pp.start(w, "0:1+5:6/1:2+3:4/2:3+4:5", { "--pp-lanes", "2" }, { "RADIANCE_PP_COLOC_DIR=" + dir.path },
-                     {}, { {}, { "RADIANCE_PP_COLOC_AFTER=2" }, {} }));
-    CHECK(complete(pp.port, p, 12) == ref);
+    REQUIRE(pp.start(w, "0:1+5:6/1:2+3:4/2:3+4:5", { "--pp-lanes", "2" }, {}, {},
+                     { {}, { "RADIANCE_PP_CHAIN_LINK=shm", "RADIANCE_PP_CHAIN_SHM_DIR=" + shm.path },
+                       { "RADIANCE_PP_CHAIN_LINK=shm", "RADIANCE_PP_CHAIN_SHM_DIR=" + shm.path } }));
+    CHECK(!complete(pp.port, prompt_ids(71, 40), 6).empty());
+    int left = 0;
+    if (DIR* d = opendir(shm.path.c_str())) {
+        while (dirent* e = readdir(d)) left += std::strncmp(e->d_name, "rad-p3-", 7) == 0;
+        closedir(d);
+    }
     kill(pp.lead.child.pid, SIGTERM);
     CHECK_EQ(pp.lead.finish(60), 0);
-    std::vector<std::string> sl;
+    std::string all;
     for (auto& st : pp.stage) {
         CHECK_EQ(st->finish(30), 0);
-        sl.push_back(st->output());
+        all += st->output();
     }
-    REQUIRE_EQ(sl.size(), (size_t)2);
-    CHECK(sl[0].find("stage 1 sizes its VRAM after stage 2") != std::string::npos);
-    CHECK(sl[0].find("stage 1 sizes its VRAM now") != std::string::npos);
-    CHECK(sl[1].find("stage 2's pools are allocated") != std::string::npos);
-    /* stage 1 waited for the fresh marker: its wait ended after stage 2 had planned, not at once on the old file */
-    double waited = -1;
-    if (const size_t at = sl[0].find("stage 1 sizes its VRAM now ("); at != std::string::npos)
-        waited = std::atof(sl[0].c_str() + at + std::strlen("stage 1 sizes its VRAM now ("));
-    fprintf(stderr, "    stage 1 waited %.1f s for stage 2's pools (an old marker in the directory)\n", waited);
-    CHECK(waited > 0.1);
+    /* both stages sweep at their start (whichever comes first takes a file): the counts add up to the two files */
+    long long swept = 0;
+    const std::string tag = " ring file(s) of a start that is gone removed";
+    for (size_t at = all.find(tag); at != std::string::npos; at = all.find(tag, at + 1)) {
+        size_t b = at;
+        while (b > 0 && std::isdigit((unsigned char)all[b - 1])) --b;
+        swept += std::atoll(all.c_str() + b);
+    }
+    fprintf(stderr, "    %d ring file(s) left while serving; %lld swept\n", left, swept);
+    CHECK_EQ(left, 0);
+    CHECK_EQ(swept, 2LL);
 }
 
 /* review F5 / T11: a stage whose checkpoint store is smaller than the leader's (--checkpoint-slots 4 against 8, the option let

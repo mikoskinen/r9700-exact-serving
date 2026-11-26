@@ -39,6 +39,9 @@
 #include <arpa/inet.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#include <sys/file.h>
+#include <dirent.h>
+#include <poll.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -1592,6 +1595,13 @@ void Engine::pp_close(const char* why) {
     pp_closed_ = true;
     pp_split_note();
     if (pp_leader()) fn4::set_peer_check(nullptr);
+    if (cfg_.pp_chain() && pp_leader()) {   /* round 2 R2-D: the leader's own count (its head / tail passes) */
+        int64_t ps[fn4::kPskStats] = {};
+        if (fn4::psk_stats(ps) > 0)
+            RAD_INFO("pipeline chain: the leader's lever PSK -- %lld pass(es) followed a plan, %lld plan(s) dropped as not matching the "
+                     "pass, %lld step(s) found their plan slot taken by a newer step (round 2 R2-D)", (long long)ps[0], (long long)ps[5],
+                     (long long)ps[15]);
+    }
     pp_link_->close(why);
     for (PpPeer& P : pp_peers_)   /* P3: a chain's other links */
         if (P.own) {
@@ -3778,16 +3788,26 @@ int Engine::pp_chain_connect(const void* fp) {
         P.link = P.own.get();
     }
     /* phase B, rendezvous 1 on every link (each side sends first): any difference stops every node */
+    /* review round 2 R2-C: the leader names the run (node-own, never compared): its nonce reaches every stage here */
+    if (me == 0 && !pp_run_nonce_) {
+        uint64_t n = 0;
+        if (FILE* u = std::fopen("/dev/urandom", "rb")) { if (std::fread(&n, sizeof n, 1, u) != 1) n = 0; std::fclose(u); }
+        pp_run_nonce_ = (n ^ (uint64_t)rad_mono_ns() ^ ((uint64_t)getpid() << 32)) | 1;
+    }
+    own.push_back("run nonce");
     for (PpPeer& P : pp_peers_) {
         const int q = P.peer;
         net::Facts f = f0, theirs;
         f.add("rank", std::to_string(me));
+        if (me == 0) f.add("run nonce", fmt("%016llx", (unsigned long long)pp_run_nonce_));
         if (net::exchange(*P.link, net::kHello, f, &theirs, o.connect_ms, &err) < 0) {
             RAD_ERR("pipeline chain: the rendezvous with stage %d failed: %s", q, err.c_str());
             fail_all("another link of this node failed its rendezvous");
             return RAD_E_IO;
         }
         std::vector<std::string> bad = net::differences(f, theirs, own);
+        if (q == 0)
+            if (const std::string* rn = theirs.find("run nonce")) pp_run_nonce_ = std::strtoull(rn->c_str(), nullptr, 16);
         const std::string* pr = theirs.find("rank");
         if (!pr || std::atoi(pr->c_str()) != q)
             bad.push_back(fmt("rank: the node at stage %d's address says it is rank %s (--pp-rank / --pp-peers)", q,
@@ -3857,16 +3877,21 @@ int Engine::pp_chain_link_mode(int peer) const {
 }
 
 /* P3 round 2: co-located stages (the 8-card dry check: stages 1 and 2 on the same four cards) -- each budget reads the cards' free
- * memory, so the second must read it after the first has allocated its pools. The marker is `DIR/p3-coloc-stage<k>`, written after
- * plan(); a waiter takes only a marker newer than its own start (a directory reused across runs keeps old ones). */
+ * memory, so the second must read it after the first has allocated its pools. Review round 2 R2-C: the marker is
+ * `DIR/p3-coloc-<run>-stage<k>`, <run> the leader's nonce of this run (rendezvous 1), written after plan() and removed once the chain
+ * is ready; the waiter watches its links meanwhile and stops at once when stage k or the leader hangs up. */
+static std::string coloc_marker(const char* dir, uint64_t run, int k) {
+    return fmt("%s/p3-coloc-%016llx-stage%d", dir, (unsigned long long)run, k);
+}
+
 int Engine::pp_coloc_wait() {
     const char* dir = std::getenv("RADIANCE_PP_COLOC_DIR");
     const char* after = std::getenv("RADIANCE_PP_COLOC_AFTER");
     if (!dir || !*dir || !after || !*after || !pp_on()) return RAD_OK;
-    /* this process's start (/proc/self's time); a marker older than it is a previous run's */
-    struct stat self{};
-    double my_start = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count() - 3600.0;
-    if (::stat("/proc/self", &self) == 0) my_start = (double)self.st_mtim.tv_sec;
+    if (!pp_run_nonce_) {
+        RAD_ERR("pipeline chain: RADIANCE_PP_COLOC_AFTER=%s: the leader named no run (an older leader binary?)", after);
+        return RAD_E_STATE;
+    }
     std::vector<int> ks;
     for (const char* q = after; *q;) {
         ks.push_back(std::atoi(q));
@@ -3876,18 +3901,30 @@ int Engine::pp_coloc_wait() {
     const uint64_t t0 = rad_mono_ns();
     const uint64_t limit = (uint64_t)env_ms("RADIANCE_PP_COLOC_MS", 1800000) * 1000000ull;
     for (int k : ks) {
-        const std::string m = fmt("%s/p3-coloc-stage%d", dir, k);
+        const std::string m = coloc_marker(dir, pp_run_nonce_, k);
         RAD_INFO("pipeline chain: stage %d sizes its VRAM after stage %d (RADIANCE_PP_COLOC_AFTER, cards shared): waiting for %s", cfg_.pp_rank,
                  k, m.c_str());
         for (;;) {
             struct stat st{};
-            if (::stat(m.c_str(), &st) == 0 && (double)st.st_mtim.tv_sec >= my_start) break;
+            if (::stat(m.c_str(), &st) == 0) break;
+            /* R2-C: a peer that went away hangs up its socket (the link threads do not run yet: the socket is polled here) */
+            for (const PpPeer& P : pp_peers_) {
+                if (!P.link || P.link->fd() < 0) continue;
+                pollfd pf{ P.link->fd(), (short)(POLLRDHUP | POLLHUP | POLLERR), 0 };
+                if (poll(&pf, 1, 0) > 0 && (pf.revents & (POLLRDHUP | POLLHUP | POLLERR))) {
+                    RAD_ERR("pipeline chain: stage %d hung up while stage %d waited for stage %d's pools (%s): the start stops", P.peer,
+                            cfg_.pp_rank, k, m.c_str());
+                    for (const PpPeer& Q : pp_peers_)
+                        if (Q.link) Q.link->fail(fmt("stage %d stopped: stage %d hung up before the VRAM order's marker", cfg_.pp_rank, P.peer));
+                    return RAD_E_IO;
+                }
+            }
             if (rad_mono_ns() - t0 > limit) {
                 RAD_ERR("pipeline chain: stage %d waited %llu s for stage %d's pools (%s), past RADIANCE_PP_COLOC_MS", cfg_.pp_rank,
                         (unsigned long long)((rad_mono_ns() - t0) / 1000000000ull), k, m.c_str());
                 return RAD_E_STATE;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }
     RAD_INFO("pipeline chain: stage %d sizes its VRAM now (%.1f s after the wait began)", cfg_.pp_rank, (double)(rad_mono_ns() - t0) / 1e9);
@@ -3896,8 +3933,8 @@ int Engine::pp_coloc_wait() {
 
 void Engine::pp_coloc_mark() {
     const char* dir = std::getenv("RADIANCE_PP_COLOC_DIR");
-    if (!dir || !*dir || !pp_on()) return;
-    const std::string m = fmt("%s/p3-coloc-stage%d", dir, cfg_.pp_rank);
+    if (!dir || !*dir || !pp_on() || !pp_run_nonce_) return;
+    const std::string m = coloc_marker(dir, pp_run_nonce_, cfg_.pp_rank);
     const std::string tmp = m + ".tmp";
     if (FILE* f = std::fopen(tmp.c_str(), "w")) {
         std::fprintf(f, "%d\n", (int)getpid());
@@ -3908,6 +3945,40 @@ void Engine::pp_coloc_mark() {
         }
     }
     RAD_WARN("pipeline chain: stage %d could not write %s: a stage waiting on it stops at RADIANCE_PP_COLOC_MS", cfg_.pp_rank, m.c_str());
+}
+
+/* R2-C: the marker goes once every link is ready (its waiter sized long before) */
+void Engine::pp_coloc_unmark() {
+    const char* dir = std::getenv("RADIANCE_PP_COLOC_DIR");
+    if (!dir || !*dir || !pp_run_nonce_) return;
+    ::unlink(coloc_marker(dir, pp_run_nonce_, cfg_.pp_rank).c_str());
+}
+
+/* Review round 2 R2-B: the ring files of processes that are gone -- a start that failed or was killed between making its files and
+ * the chain's ready leaves them -- are removed by the next start: a live maker holds LOCK_SH on each of its files, so a file this
+ * node can lock exclusively has no maker left. */
+void Engine::pp_shm_sweep(const std::string& dir) {
+    DIR* d = opendir(dir.c_str());
+    if (!d) return;
+    int gone = 0;
+    int64_t bytes = 0;
+    while (dirent* e = readdir(d)) {
+        if (std::strncmp(e->d_name, "rad-p3-", 7) != 0) continue;
+        const std::string path = dir + "/" + e->d_name;
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        struct stat st{};
+        /* a file younger than two minutes may be a live maker's between its open and its lock: left alone (p3-down clears) */
+        const bool old = ::fstat(fd, &st) == 0 && (int64_t)st.st_mtim.tv_sec + 120 < (int64_t)std::time(nullptr);
+        if (old && flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            bytes += (int64_t)st.st_size;
+            if (::unlink(path.c_str()) == 0) ++gone;
+        }
+        ::close(fd);
+    }
+    closedir(d);
+    if (gone) RAD_INFO("pipeline chain: %d ring file(s) of a start that is gone removed from %s (%s; review round 2 R2-B)", gone, dir.c_str(),
+                       humanb(bytes).c_str());
 }
 
 namespace {
@@ -4012,6 +4083,7 @@ int Engine::pp_chain_rings() {
         if (shm && !pp_shm_nonce_) {
             const char* d = std::getenv("RADIANCE_PP_CHAIN_SHM_DIR");
             pp_shm_dir_ = d && *d ? d : "/dev/shm";
+            pp_shm_sweep(pp_shm_dir_);   /* R2-B: a gone start's files first */
             uint64_t n = 0;
             if (FILE* u = std::fopen("/dev/urandom", "rb")) { if (std::fread(&n, sizeof n, 1, u) != 1) n = 0; std::fclose(u); }
             pp_shm_nonce_ = (n ^ (uint64_t)rad_mono_ns() ^ ((uint64_t)getpid() << 32)) | 1;
@@ -4022,9 +4094,13 @@ int Engine::pp_chain_rings() {
                 const int64_t fb = chain_shm_bytes(x.cap);
                 const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
                 std::string why = fd < 0 ? fmt("open: %s", std::strerror(errno)) : std::string();
+                if (fd >= 0 && flock(fd, LOCK_SH) != 0) why = fmt("flock: %s", std::strerror(errno));   /* R2-B: held for life */
                 if (fd >= 0 && ::ftruncate(fd, (off_t)fb) != 0) why = fmt("ftruncate to %s: %s", humanb(fb).c_str(), std::strerror(errno));
                 void* mem = fd >= 0 && why.empty() ? chain_shm_map(fd, fb, &why) : nullptr;
-                if (fd >= 0) ::close(fd);
+                if (fd >= 0) {
+                    if (mem) pp_shm_fds_.push_back(fd);   /* R2-B: the lock lives as long as this process */
+                    else ::close(fd);
+                }
                 if (!mem) {
                     if (fd >= 0) ::unlink(path.c_str());
                     RAD_ERR("pipeline chain: the shared ring %s of the crossing into layer %d, lane %d (%s): %s (RADIANCE_PP_CHAIN_LINK=shm "
@@ -4295,6 +4371,7 @@ int Engine::pp_chain_setup() {
             return RAD_E_IO;
         }
     }
+    pp_coloc_unmark();   /* review round 2 R2-C */
     /* P3 round 2: every peer has mapped this node's ring files (its ready came after its mapping): the names go, the memory stays */
     for (const std::string& f : pp_shm_files_) ::unlink(f.c_str());
     if (!pp_shm_files_.empty())
@@ -4404,6 +4481,12 @@ int Engine::chain_loop() {
     KVManager::RowParts rest_rows;
     int64_t range_saves = 0;
     int64_t psk_again = 0;   /* review F2: a frame's PSK plan handed over again before a later pass */
+    bool psk_once = false;   /* round 2 R2-D: the negative control's form */
+    if (const char* v = std::getenv("RADIANCE_PP_CHAIN_TEST_PSK_ONCE"); v && !std::strcmp(v, "1")) {
+        psk_once = true;
+        RAD_WARN("stage %d: RADIANCE_PP_CHAIN_TEST_PSK_ONCE=1 -- a frame's PSK plan at its first pass only (the review's negative control "
+                 "for F2: a later pass may find another step in its slot)", me);
+    }
     if (vis.size() > 1) {
         const KVManager& kv = ranks_[0]->kv;
         const size_t G = kv.plans().size();
@@ -4445,6 +4528,7 @@ int Engine::chain_loop() {
         std::vector<int32_t> psk_ahead, psk_rows, psk_flags;   /* the leader's PSK plan, planned at the frame's first pass */
         bool keeps = false, barrier = false, replayed = false;
         bool range_saved = false;         /* review F1: an earlier range's rows of its checkpoints were saved behind that range */
+        uint64_t owed0 = 0;               /* review round 2 R2-F: since when its next range's input is owed (0: not owed) */
         RadEvent ev[2] = { nullptr, nullptr };
         uint64_t t0 = 0;
         uint64_t t_last = 0;              /* when its last pass was issued (RADIANCE_PP_SEG_TEST_WAIT_MS) */
@@ -4667,15 +4751,15 @@ int Engine::chain_loop() {
     /* review F10: a stage that waits for one range input past RADIANCE_PP_STAGE_MS (default 180000) with its frame queued says which
      * and takes the chain down (heartbeats flow on through a stuck card or host upstream; the rings' device deadline is 600 s) */
     const uint64_t owed_ms = (uint64_t)env_ms("RADIANCE_PP_STAGE_MS", 180000);
-    uint64_t owed_t0 = 0;
     std::string owed_what;
     auto issue = [&](Fr& f) -> int {
         const size_t k = f.next;
         const Vis& v = vis[(size_t)f.pv[k]];
         const int lane = f.h.lane;
         if (k == 0) RAD_TRY(pre_pass(f));
-        /* review F2: the frame's PSK plan again before each of its passes (after pre_pass's switch requests at the first) */
-        if (f.h.psk_valid) {
+        /* review F2: the frame's PSK plan again before each of its passes (after pre_pass's switch requests at the first);
+         * RADIANCE_PP_CHAIN_TEST_PSK_ONCE=1 (round 2 R2-D, a negative control only): at its first pass alone, as cf0a40ad did */
+        if (f.h.psk_valid && (k == 0 || !psk_once)) {
             const int l = fn4::psk_plan(f.h.step, f.h.psk_dec, f.h.psk_n, f.psk_ahead.data(), f.psk_rows.data(), f.psk_flags.data());
             if (l >= 0) f.end = l;
             if (k > 0) ++psk_again;
@@ -4780,6 +4864,14 @@ int Engine::chain_loop() {
         if (psk_again > 0)
             RAD_INFO("stage %d: %lld PSK plan(s) handed to the plugin again before a frame's later pass (P3 round 2, review F2)", me,
                      (long long)psk_again);
+        {   /* round 2 R2-D: the plugin's own count on this node -- passes that followed a plan, plans dropped as not matching the
+             * pass, steps whose plan slot a newer step had taken (deepseek41's [15]; 0s from a plugin without lever PSK) */
+            int64_t ps[fn4::kPskStats] = {};
+            if (fn4::psk_stats(ps) > 0)
+                RAD_INFO("stage %d: lever PSK on this node -- %lld pass(es) followed a plan, %lld plan(s) dropped as not matching the "
+                         "pass, %lld step(s) found their plan slot taken by a newer step (round 2 R2-D: F2's proof wants the last two 0)",
+                         me, (long long)ps[0], (long long)ps[5], (long long)ps[15]);
+        }
         if (!range_rows.empty())
             RAD_INFO("stage %d: %lld range save(s) right behind a range's last pass (P3 round 2, review F1: a frame's checkpoint rows of "
                      "each earlier range saved before a later frame may run that range; the rest behind the frame's last pass)", me,
@@ -4881,7 +4973,6 @@ int Engine::chain_loop() {
             for (RadEvent& e : q.front()->ev) if (e) ev_pool.push_back(e);
             q.pop_front();
         }
-        if (issued) { owed_t0 = 0; owed_what.clear(); }   /* review F10: the clock runs only while nothing goes */
         if (issued || arrived) continue;
         /* 3. nothing could go: wait for a payload to land (a short nap) or for a frame (the link) */
         if (!pp_link_->alive()) continue;   /* the next recv reports it */
@@ -4893,12 +4984,13 @@ int Engine::chain_loop() {
                 if (!done(*q[i])) { oi = i; break; }
             if (oi < q.size()) {
                 Fr& f = *q[oi];
-                if (f.replayed && f.h.run && f.next < f.parts.size() && f.parts[f.next].first == vis[(size_t)f.pv[f.next]].lo &&
+                /* review round 2 R2-A: a decode frame only (no keeps bit, decode rows, at most a segment's rows): a prefill chunk's input
+                 * can be a whole upstream pass away, and every decode pass landing meanwhile would queue behind it on the card */
+                const bool small = !f.keeps && f.b && f.b->phase == RAD_PHASE_DECODE && f.b->n_tok < seg_rows;
+                if (small && f.replayed && f.h.run && f.next < f.parts.size() && f.parts[f.next].first == vis[(size_t)f.pv[f.next]].lo &&
                     !input_in(oi) && why_not(oi) == kWaitData && (seg_wait_ns == 0 || rad_mono_ns() - f.t_last >= seg_wait_ns)) {
                     if (const int st = issue(f); st < 0) { rc = fail_loop(st); break; }
                     ++pre_issued;
-                    owed_t0 = 0;
-                    owed_what.clear();
                     continue;
                 }
             }
@@ -4908,20 +5000,25 @@ int Engine::chain_loop() {
             const uint64_t dt = rad_mono_ns() - t0;
             wait_ns += dt;
             wait_by[wcause >= 0 ? wcause : kWaitData] += dt;
-            if (owed_ms > 0 && (wcause < 0 || wcause == kWaitData)) {   /* review F10 */
-                for (size_t i = 0; i < q.size() && owed_what.empty(); ++i) {
-                    const Fr& f = *q[i];
+            if (owed_ms > 0) {   /* review F10 + round 2 R2-F: a clock a frame, from when its next range's input was first owed */
+                bool late = false;
+                const uint64_t now = rad_mono_ns();
+                for (size_t i = 0; i < q.size() && !late; ++i) {
+                    Fr& f = *q[i];
                     if (!f.replayed || !f.h.run || f.next >= f.parts.size()) continue;
                     const Vis& v = vis[(size_t)f.pv[f.next]];
-                    if (f.parts[f.next].first == v.lo)
+                    if (f.parts[f.next].first != v.lo || input_in(i)) { f.owed0 = 0; continue; }
+                    if (!f.owed0) { f.owed0 = now; continue; }
+                    if (now - f.owed0 > owed_ms * 1000000ull) {
                         owed_what = fmt("the payload of the crossing into layer %d (lane %d, step %d) from stage %d", v.lo, f.h.lane,
                                         f.h.step, v.in->from);
+                        RAD_ERR("stage %d has waited %llu ms for %s with its frame queued, past RADIANCE_PP_STAGE_MS=%llu: that stage or "
+                                "the hop to it is stuck", me, (unsigned long long)((now - f.owed0) / 1000000ull), owed_what.c_str(),
+                                (unsigned long long)owed_ms);
+                        late = true;
+                    }
                 }
-                if (!owed_t0) owed_t0 = rad_mono_ns();
-                else if (rad_mono_ns() - owed_t0 > owed_ms * 1000000ull && !owed_what.empty()) {
-                    RAD_ERR("stage %d has waited %llu ms for %s with its frame queued, past RADIANCE_PP_STAGE_MS=%llu: that stage or "
-                            "the hop to it is stuck", me, (unsigned long long)((rad_mono_ns() - owed_t0) / 1000000ull),
-                            owed_what.c_str(), (unsigned long long)owed_ms);
+                if (late) {
                     pp_link_->fail(fmt("stage %d waited past RADIANCE_PP_STAGE_MS for %s", me, owed_what.c_str()));
                     rc = fail_loop(RAD_E_IO);
                     break;

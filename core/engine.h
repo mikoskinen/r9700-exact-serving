@@ -687,6 +687,14 @@ private:
      * waits for theirs to have allocated their pools (a marker each writes in the directory after plan()) */
     int  pp_coloc_wait();
     void pp_coloc_mark();
+    void pp_coloc_unmark();
+    /* review round 2 R2-C: the run's id -- the leader's nonce, sent in its rendezvous-1 facts ('run nonce', node-own): the COLOC
+     * markers are named by it (per chain, per run) */
+    uint64_t pp_run_nonce_ = 0;
+    /* review round 2 R2-B: the ring files this node made, each held open under LOCK_SH for the process's life, so a start's sweep
+     * (pp_shm_sweep) removes only the files of a process that is gone */
+    std::vector<int> pp_shm_fds_;
+    void pp_shm_sweep(const std::string& dir);
     int  pp_chain_map_peer(PpPeer& P, const std::string* fact);   /* a shared link: map the peer's ring files as this node's send rings */
     PpPeer* pp_peer_of(int node);
     int  pp_chain_check();          /* pp_check's part for a chain */
