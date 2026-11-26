@@ -83,6 +83,13 @@ int aql_vmem_device_of(const void* addr, int* dev);
 
 namespace {
 void stamp_hold(hsa_signal_t h, bool on);
+/* tp8 loop D156 (RADIANCE_AQL_STAMP_LIVE=1 beside RADIANCE_AQL_STAMP; DECODE round 125): a LIVE dispatch issued while a stamped pass is
+ * in progress on its card -- a host step's launch between a tape's played stretches (the expert prefetch's / in-layer staging's
+ * kernels, a route report's, kvram's ...) -- is stamped too, as seq -1 of that pass with the play index it followed. Unset: as
+ * before (a played stretch's dispatches only; those launches showed as gaps). Defined with the stamps below. */
+bool stamp_live_on();
+bool stamp_live_take(int ord, hsa_signal_t* h, uint64_t* pass, uint32_t* play, uint32_t* records);
+void stamp_live_note(int ord, hsa_signal_t h, bool used, uint32_t queue, uint64_t kernel, uint64_t pass, uint32_t play, uint32_t records);
 }
 
 namespace aql {
@@ -1565,10 +1572,20 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     put(Hidden::GridDims, 3);
     put(Hidden::DynamicLds, shm);
 
+    /* tp8 loop D156: a stamp for a live dispatch inside a stamped pass (RADIANCE_AQL_STAMP_LIVE=1; nothing otherwise) */
+    hsa_signal_t lv_sig{};
+    uint64_t lv_pass = 0;
+    uint32_t lv_play = 0, lv_rec = 0;
+    const bool lv = stamp_live_on() && !capturing() && stamp_live_take(s->ord, &lv_sig, &lv_pass, &lv_play, &lv_rec);
+    bool lv_used = false;
     s->lock();
     uint64_t idx = 0;
     const int rc = reserve(s, &idx);
-    if (rc < 0) { s->unlock(); return rc; }
+    if (rc < 0) {
+        s->unlock();
+        if (lv) stamp_live_note(s->ord, lv_sig, false, 0, 0, 0, 0, 0);
+        return rc;
+    }
     char* slot = s->karg + (size_t)(idx & s->mask) * kKargSlot;
     std::memcpy(slot, ka, n);
     auto* p = static_cast<hsa_kernel_dispatch_packet_t*>(s->q->base_address) + (idx & s->mask);
@@ -1634,11 +1651,19 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     if (keep) s->ahead = false;
     else { s->ahead = true; s->ahead_base = s->chain_issued; }
     if (k->chained || k->cikcap) chain_record(s, slot, chain, keep);
+    /* tp8 loop D156: the live stamp only on a plain packet with no signal of its own (the barrier bit and the chain were decided
+     * above as without it) */
+    if (lv && !chain && !aside && !p->completion_signal.handle) {
+        p->completion_signal = lv_sig;
+        lv_used = true;
+    }
     publish(s, idx, header(HSA_PACKET_TYPE_KERNEL_DISPATCH, acq, rel, keep), setup);
     if (chain) s->chain_issued += k->cik ? lanes_of(p) : blocks_of(p);
     s->prev_chained = chain;
     s->plain_inflight = keep ? !chain : s->plain_inflight || !chain;
+    const uint32_t lv_q = s->id;
     s->unlock();
+    if (lv) stamp_live_note(s->ord, lv_sig, lv_used, lv_q, k->object, lv_pass, lv_play, lv_rec);
     return RAD_OK;
 }
 
@@ -3068,6 +3093,60 @@ struct StampRun {
         st.rows.insert(st.rows.end(), rows.begin(), rows.end());
     }
 };
+
+/* tp8 loop D156 (RADIANCE_AQL_STAMP_LIVE=1): see the declaration above dispatch(). */
+bool stamp_live_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_AQL_STAMP_LIVE");
+        const bool v = e && std::atoi(e) > 0;
+        if (v && stamps(0).every)
+            RAD_WARN("device: RADIANCE_AQL_STAMP_LIVE=1 -- a live dispatch inside a stamped pass is stamped too (seq -1, the play "
+                     "index it followed; tp8 loop D156)");
+        return v;
+    }();
+    return on;
+}
+
+bool stamp_live_take(int ord, hsa_signal_t* h, uint64_t* pass, uint32_t* play, uint32_t* records) {
+    Stamps& st = stamps(ord);
+    if (!st.every) return false;
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (!st.tape) return false;   /* no stamped pass in progress on this card */
+    if (!st.free.empty()) {
+        *h = st.free.back();
+        st.free.pop_back();
+    } else if (st.made < kStampSignals &&
+               hsa_amd_signal_create(1, 0, nullptr, HSA_AMD_SIGNAL_AMD_GPU_ONLY, h) == HSA_STATUS_SUCCESS) {
+        ++st.made;
+    } else {
+        return false;
+    }
+    hsa_signal_silent_store_relaxed(*h, 1);
+    *pass = st.passes;
+    *play = st.play;
+    *records = (uint32_t)st.tape->rec.size();
+    return true;
+}
+
+void stamp_live_note(int ord, hsa_signal_t h, bool used, uint32_t queue, uint64_t kernel, uint64_t pass, uint32_t play,
+                     uint32_t records) {
+    Stamps& st = stamps(ord);
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (!used) {
+        st.free.push_back(h);
+        return;
+    }
+    StampRow w;
+    w.h = h;
+    w.own = true;
+    w.queue = queue;
+    w.seq = -1;
+    w.play = play;
+    w.records = records;
+    w.pass = pass;
+    w.kernel = kernel;
+    st.rows.push_back(w);
+}
 
 int a_tape_play(RadTape rt, int from, int to) {
     Tape* t = tape_of(rt);
