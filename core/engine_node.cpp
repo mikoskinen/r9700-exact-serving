@@ -4120,6 +4120,16 @@ int Engine::pp_chain_setup() {
                     diff.push_back(fmt("KV group '%s': the leader can hand out %lld blocks, stage %d holds %lld", p.name.c_str(), lead_n,
                                        me == 0 ? P.peer : me, fol_n));
             }
+        /* review F5: the two-node rule ported -- a stage's checkpoint store must hold every slot id the leader hands out */
+        if (me == 0 || P.peer == 0) {
+            const std::string* a = f.find("checkpoint slots");
+            const std::string* t = theirs.find("checkpoint slots");
+            const long long mine = a ? std::atoll(a->c_str()) : 0, them = t ? std::atoll(t->c_str()) : 0;
+            const long long lead_ck = me == 0 ? mine : them, fol_ck = me == 0 ? them : mine;
+            if (cfg_.prefix_cache && fol_ck < lead_ck)
+                diff.push_back(fmt("checkpoint slots: the leader hands out %lld, stage %d holds %lld (give every stage the same "
+                                   "--checkpoint-slots)", lead_ck, me == 0 ? P.peer : me, fol_ck));
+        }
         if (!diff.empty()) {
             for (const std::string& d : diff) RAD_ERR("pipeline chain: stages %d and %d differ: %s", me, P.peer, d.c_str());
             RAD_ERR("pipeline chain: %zu difference(s) after the KV carve: the stages refuse to serve", diff.size());
@@ -4319,6 +4329,7 @@ int Engine::chain_loop() {
     std::vector<KVManager::RowParts> range_rows;
     KVManager::RowParts rest_rows;
     int64_t range_saves = 0;
+    int64_t psk_again = 0;   /* review F2: a frame's PSK plan handed over again before a later pass */
     if (vis.size() > 1) {
         const KVManager& kv = ranks_[0]->kv;
         const size_t G = kv.plans().size();
@@ -4464,11 +4475,9 @@ int Engine::chain_loop() {
             }
             if (asked > 0 || !skipped.empty()) pp_send_fn4_state();
         }
-        /* the leader's PSK plan for this pass, handed to the plugin as psk_release does (its slot is the step's) */
-        if (h.psk_valid) {
-            const int l = fn4::psk_plan(h.step, h.psk_dec, h.psk_n, f.psk_ahead.data(), f.psk_rows.data(), f.psk_flags.data());
-            if (l >= 0) f.end = l;
-        }
+        /* the leader's PSK plan: handed to the plugin before EVERY pass of the frame (issue(), review F2) -- its slot is the step's
+         * (step % the plugin's slots), and between this frame's two ranges another frame's first pass may register a step of the
+         * same residue */
         if (!f.ck.empty()) {
             if (const int st = pp_ck_apply(f.ck.data(), (int32_t)f.ck.size(), false); st < 0) {
                 pp_link_->fail(fmt("stage %d could not restore step %d's checkpoints: %s", me, h.step, rad_strerror(st)));
@@ -4576,6 +4585,12 @@ int Engine::chain_loop() {
         const Vis& v = vis[(size_t)f.pv[k]];
         const int lane = f.h.lane;
         if (k == 0) RAD_TRY(pre_pass(f));
+        /* review F2: the frame's PSK plan again before each of its passes (after pre_pass's switch requests at the first) */
+        if (f.h.psk_valid) {
+            const int l = fn4::psk_plan(f.h.step, f.h.psk_dec, f.h.psk_n, f.psk_ahead.data(), f.psk_rows.data(), f.psk_flags.data());
+            if (l >= 0) f.end = l;
+            if (k > 0) ++psk_again;
+        }
         for (auto& r : ranks_) r->stager.set_layer_end(f.end);
         /* the plugin's X1 / X2 for this pass: the crossings into and out of its range */
         g.ring[lane * RAD_PP_N_RINGS + RAD_PP_X1].store(v.in->ring[lane], std::memory_order_relaxed);
@@ -4666,6 +4681,9 @@ int Engine::chain_loop() {
         if (pp_ck_done_[0] + pp_ck_done_[1] > 0)
             RAD_INFO("stage %d: %lld checkpoint restore(s) and %lld save(s) mirrored from the leader's steps (tp8 S6)", me,
                      (long long)pp_ck_done_[0], (long long)pp_ck_done_[1]);
+        if (psk_again > 0)
+            RAD_INFO("stage %d: %lld PSK plan(s) handed to the plugin again before a frame's later pass (P3 round 2, review F2)", me,
+                     (long long)psk_again);
         if (!range_rows.empty())
             RAD_INFO("stage %d: %lld range save(s) right behind a range's last pass (P3 round 2, review F1: a frame's checkpoint rows of "
                      "each earlier range saved before a later frame may run that range; the rest behind the frame's last pass)", me,

@@ -869,6 +869,34 @@ TEST(stages_whose_options_differ_refuse_to_start) {
     for (int s : b.stage) CHECK(s != 0);
     CHECK(b.llog.find("option --pp-stages") != std::string::npos);
 }
+/* review F5 / T11: a stage whose checkpoint store is smaller than the leader's (--checkpoint-slots 4 against 8, the option let
+ * through RADIANCE_PP_ALLOW_DIFF) is refused at the second rendezvous by name, as the two-node follower is, instead of failing
+ * the chain at its first save past the store. The windowed llama (RADIANCE_LLAMA_TEST_SWA): snapshots exist. */
+TEST(a_stage_with_fewer_checkpoint_slots_than_the_leader_refuses_to_start) {
+    World& w = world8();
+    REQUIRE(w.ok);
+    const std::vector<std::string> env = { "RADIANCE_LLAMA_TEST_SWA=24", "RADIANCE_PP_ALLOW_DIFF=option --checkpoint-slots" };
+    Serving b;
+    CHECK(!b.start(w, "0:1+7:8/1:3+5:6/3:5+6:7", { "--checkpoint-interval", "64", "--checkpoint-slots", "8" }, env, { {}, {},
+                   { "--checkpoint-slots", "4" } }));
+    CHECK(b.lead.finish(30) != 0);
+    bool named = false;
+    for (auto& st : b.stage) {
+        if (!st) continue;
+        CHECK(st->finish(30) != 0);
+        named = named || st->output().find("checkpoint slots: the leader hands out 8, stage 2 holds 4") != std::string::npos;
+    }
+    named = named || b.lead.output().find("checkpoint slots: the leader hands out 8, stage 2 holds 4") != std::string::npos;
+    if (!named) fprintf(stderr, "    leader:\n%s\n", tail(b.lead.output(), 30).c_str());
+    CHECK(named);
+    /* the same store on every stage starts */
+    Serving ok;
+    CHECK(ok.start(w, "0:1+7:8/1:3+5:6/3:5+6:7", { "--checkpoint-interval", "64", "--checkpoint-slots", "8" }, env));
+    if (ok.port > 0) CHECK(!complete(ok.port, prompt_ids(51, 90), 6).empty());
+    kill(ok.lead.child.pid, SIGTERM);
+    CHECK_EQ(ok.lead.finish(60), 0);
+}
+
 /* A switch request reaches every stage through the leader's ask (fanned out; taken when no stage refuses), the chain serves on
  * with one process's tokens; a value every stage refuses is refused by name. */
 TEST(a_switch_request_reaches_every_stage_and_the_chain_serves_on) {
