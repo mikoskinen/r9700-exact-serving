@@ -1490,7 +1490,8 @@ TEST(arena_hold_follows_the_leaders_request_after_stage_noyield_and_its_floor_ru
 
 
 /* PREFILL TEAM 1126 build round 2 (levers PWD / PTU in process): pp_prb_x is switch 134 (PREFILL round 112: after arena_hold, 133), the last; each node's
- * own (a follower switch, not a scheduler-owned one); 0 .. 511 taken (PREFILL round 112: bits 8 PEL / 16 TFL; round 113: bit 32 FPIE, 64 / 128 / 256 FEL), 512 and -1 refused by name; unset it is the start's RADIANCE_PP_PRB_X
+ * own (a follower switch, not a scheduler-owned one); 0 .. 1023 taken (PREFILL round 112: bits 8 PEL / 16 TFL; round 113: bit 32 FPIE, 64 / 128 / 256 FEL;
+ * round 114: 512 IFL), 1024 and -1 refused by name; unset it is the start's RADIANCE_PP_PRB_X
  * (unset here: 0); the leader's request sets it, the follower takes it, 0 clears it. */
 TEST(pp_prb_x_follows_the_leaders_request_after_arena_hold) {
     const int i = fn4::switch_index("pp_prb_x");
@@ -1506,11 +1507,13 @@ TEST(pp_prb_x_follows_the_leaders_request_after_arena_hold) {
     for (int v : { 0, 1, 2, 3, 4, 5, 6, 7, 8, 16, 24, 27, 31 }) CHECK(fn4::check("pp_prb_x", v, &e));   /* PREFILL r112: + 8 PEL, 16 TFL */
     for (int v : { 32, 35, 59, 63 }) CHECK(fn4::check("pp_prb_x", v, &e));   /* PREFILL r113: + 32 FPIE (the stack's 27 + 32 = 59) */
     for (int v : { 64, 91, 123, 128, 219, 251, 255, 256, 507, 511 }) CHECK(fn4::check("pp_prb_x", v, &e));   /* + 64 FEL, 128 its fill, 256 armed too (27 + 64 = 91, + 32 = 123, + 128 = 251, + 256 = 507) */
-    for (int v : { 512, -1, 4096 }) {
+    for (int v : { 512, 571, 1019, 1023 }) CHECK(fn4::check("pp_prb_x", v, &e));   /* PREFILL r114: + 512 IFL (59 + 512 = 571) */
+    for (int v : { 1024, -1, 4096 }) {
         CHECK(!fn4::check("pp_prb_x", v, &e));
-        CHECK(e.find("pp_prb_x takes 0 (today) .. 511, bits: 1 (lever PWD") != std::string::npos);
+        CHECK(e.find("pp_prb_x takes 0 (today) .. 1023, bits: 1 (lever PWD") != std::string::npos);
         CHECK(e.find("32 (lever FPIE on the follower") != std::string::npos);
         CHECK(e.find("64 (lever FEL on the follower") != std::string::npos);
+        CHECK(e.find("512 (lever IFL on the follower") != std::string::npos);
     }
     CHECK(fn4::check("bogus_pp_prb_x", 1, &e) == false);
     CHECK(e.find("pp_prb_x") != std::string::npos);   /* the unknown-switch reason lists it */
@@ -1536,7 +1539,7 @@ TEST(pp_prb_x_follows_the_leaders_request_after_arena_hold) {
     CHECK(fn4::request("pp_prb_x", 1, &why));   /* the leader's request path */
     (void)fn4::apply_pending(3, sw);
     CHECK_EQ(fn4::pp_prb_x(), 1);
-    CHECK(!fn4::request("pp_prb_x", 512, &why));
+    CHECK(!fn4::request("pp_prb_x", 1024, &why));
     CHECK(fn4::request("pp_prb_x", 59, &why));   /* PREFILL r113: the stack's 27 + FPIE (32, the follower's) */
     (void)fn4::apply_pending(4, sw);
     CHECK_EQ(fn4::pp_prb_x(), 59);
@@ -1544,14 +1547,18 @@ TEST(pp_prb_x_follows_the_leaders_request_after_arena_hold) {
     CHECK(fn4::request("pp_prb_x", 507, &why));   /* + FEL with the cone fill, armed passes too (64 + 128 + 256, the follower's) */
     (void)fn4::apply_pending(5, sw);
     CHECK_EQ(fn4::pp_prb_x(), 507);
-    CHECK(fn4::request("pp_prb_x", 24, &why));   /* PEL + TFL in process (the leader's; a follower ignores 8 / 16) */
+    CHECK(fn4::request("pp_prb_x", 571, &why));   /* PREFILL r114: 59 + IFL (512, the follower's) */
     (void)fn4::apply_pending(6, sw);
+    CHECK_EQ(fn4::pp_prb_x(), 571);
+    CHECK_EQ(fn4::pp_prb_x() & 512, 512);
+    CHECK(fn4::request("pp_prb_x", 24, &why));   /* PEL + TFL in process (the leader's; a follower ignores 8 / 16) */
+    (void)fn4::apply_pending(7, sw);
     CHECK_EQ(fn4::pp_prb_x(), 24);
     CHECK(fn4::request("pp_prb_x", 7, &why));
-    (void)fn4::apply_pending(7, sw);
+    (void)fn4::apply_pending(8, sw);
     CHECK_EQ(fn4::pp_prb_x(), 7);
     CHECK(fn4::request("pp_prb_x", 0, &why));
-    (void)fn4::apply_pending(8, sw);
+    (void)fn4::apply_pending(9, sw);
     CHECK_EQ(fn4::pp_prb_x(), 0);
 }
 

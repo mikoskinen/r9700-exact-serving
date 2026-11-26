@@ -527,6 +527,14 @@ private:
      * cone segments; RADIANCE_PP_FOL_EARLY_LEAVE=1 / 2 (+ the cone fill) at its start, else fn4 pp_prb_x bits 64 / 128. */
     int        fel_env_ = 0;
     int64_t    fel_n_ = 0, fel_fill_n_ = 0, fel_skip_n_ = 0;
+    /* Lever IFL (tp8 loop R114, prb_pie.h ifl_on / ifl_act): the follower's idle fill -- at FPIE's idle entry its arena loan goes to
+     * the allowance of the level a PRB body pass takes (ifl_loan, before the entry picks its victims) and the lent slots are
+     * filled behind the entry's copies (ifl_fill), so the next cold's passes neither recall nor regrow the loan nor fill behind
+     * themselves. fn4 pp_prb_x bit 512 (with FPIE); a leader ignores it. */
+    struct IflAcc { int64_t entries = 0, grows = 0, shrinks = 0, units = 0, bytes = 0; double ms = 0; } ifl_acc_;
+    int64_t    ifl_loan0_ = -1, ifl_loan1_ = -1;   /* rank 0's arena loan before / after the last IFL step (log) */
+    int        ifl_loan();
+    int        ifl_fill();
     int        fel_now() const;
     bool       fol_would_arm(const RadBatch* b) const;   /* engine_node.cpp: fol_arena_step's arming rule, read only */
     int        prb_idle_tick(uint64_t now);

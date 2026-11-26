@@ -3093,6 +3093,7 @@ struct PrbRig {
     ComputeWork work;
     std::vector<int32_t> units;
     std::vector<std::vector<uint8_t>> want;
+    Loan        loan;   /* lever IFL's tests (tp8 loop R114): an arena lender when build(.., true) */
     PrbRig() {
         for (int l = 0; l < kL; ++l) {
             std::vector<rad_weight> g;
@@ -3116,7 +3117,7 @@ struct PrbRig {
         const MoveUnit& mu = plan.units[(size_t)u];
         return (char*)m.residency()->lookup(mu.weights.front())->ptr - mu.offset.front();
     }
-    int build(bool keep = true) {
+    int build(bool keep = true, bool lend = false) {
         HeatParams hp;
         RAD_TRY(h.init(plan, hp));
         MoverConfig mc;
@@ -3126,6 +3127,7 @@ struct PrbRig {
         RAD_TRY(m.init(f.prog, plan, mc));
         RAD_TRY(rad_stream_create(&compute, 0));
         RAD_TRY(m.bind_compute_stream(compute));
+        if (lend) RAD_TRY(m.lend_from(Mover::kLendArena, loan.strips));   /* before PRB's keep, as the engine's bring-up */
         want.assign(plan.units.size(), {});
         for (int32_t u = 0; u < (int32_t)plan.units.size(); ++u) {
             const MoveUnit& mu = plan.units[(size_t)u];
@@ -3404,6 +3406,125 @@ TEST(lever_fel_mode_and_which_last_pass_runs_as_body_and_cone_segments) {
 
 /* Lever TFL (tp8 loop P134, PREFILL round 112): the fill's choice. Per class as many tail units as the class has body units to
  * give: the tail's lowest layers first, the body's coldest first; a class with no body unit to give fills nothing. */
+/* Lever IFL (tp8 loop R114, PREFILL round 114): the follower's idle fill. The switch bit (pp_prb_x 512) and the loan step
+ * (prb_pie.h ifl_act); then on a PRB rig with an arena lender, three orders of one cold prompt's start:
+ *   0 today: the entry at the first frame with the loan at 0, the loan regrown to the body pass's level behind that pass (the
+ *     follower's arena_tick after a run frame) -- the dispatch behind the next pass fills the lent slots (copies a body pass
+ *     shares the link with);
+ *   1 IFL from a loan of 0: grown to the cap, the entry, the fill (idle_tick) -- the dispatch behind the pass fills nothing;
+ *   2 IFL from a loan above the cap with every lent slot filled: recalled to the cap before the entry, the entry, the fill.
+ * Each keeps every unit's bytes (placement only), no two units share bytes, the body is on the card, nothing is held past the
+ * cap after IFL, and the leave restores the victims. */
+TEST(lever_ifl_the_idle_entry_settles_the_arena_loan_and_fills_so_the_cold_passes_fill_nothing) {
+    using rad::IflAct;
+    CHECK(!rad::ifl_on(0));
+    CHECK(!rad::ifl_on(-1));
+    CHECK(!rad::ifl_on(27));
+    CHECK(!rad::ifl_on(59));     /* the stack + FPIE */
+    CHECK(!rad::ifl_on(511));
+    CHECK(rad::ifl_on(512));
+    CHECK(rad::ifl_on(571));     /* 59 + IFL */
+    CHECK(rad::ifl_on(1019));
+    CHECK(rad::ifl_act(0, 0, 100) == IflAct::kGrow);
+    CHECK(rad::ifl_act(40, 40, 100) == IflAct::kGrow);
+    CHECK(rad::ifl_act(100, 100, 100) == IflAct::kNone);
+    CHECK(rad::ifl_act(100, 30, 100) == IflAct::kNone);
+    CHECK(rad::ifl_act(200, 150, 100) == IflAct::kShrink);
+    CHECK(rad::ifl_act(100, 150, 100) == IflAct::kShrink);   /* units still held past the cap */
+    CHECK(rad::ifl_act(0, 0, 0) == IflAct::kNone);
+    CHECK(rad::ifl_act(50, 0, 0) == IflAct::kShrink);
+    CHECK(rad::ifl_act(0, 0, -5) == IflAct::kNone);
+
+    for (int mode = 0; mode < 3; ++mode) {
+        PrbRig r;
+        REQUIRE(r.plan.dynamic);
+        CHECK_OK(r.build(true, true));
+        REQUIRE(r.m.prb_keep());
+        REQUIRE(r.m.flex_capacity() > 0);
+        const int64_t cap = Loan::kAll / 2;
+        const uint64_t fills0 = r.m.lent_stats().fills[Mover::kLendArena];
+        int d = 0;
+        if (mode == 2) {   /* the decode-level loan the follower's last frames left: every lent slot filled */
+            CHECK_OK(r.m.set_loan(Mover::kLendArena, Loan::kAll));
+            for (Deadline dl; (r.m.loan_held(Mover::kLendArena) == 0 || any_busy(r.h, r.plan)) && !dl.passed();)
+                CHECK_OK(r.m.idle_tick(&r.h));
+            CHECK(r.m.loan_held(Mover::kLendArena) > cap);
+        }
+        /* IFL's loan step, before the entry picks its victims */
+        if (mode >= 1) {
+            const IflAct a = rad::ifl_act(r.m.loan(Mover::kLendArena), r.m.loan_held(Mover::kLendArena), cap);
+            CHECK(a == (mode == 1 ? IflAct::kGrow : IflAct::kShrink));
+            if (a == IflAct::kShrink) CHECK_OK(r.m.reclaim(Mover::kLendArena, cap, &r.h));
+            else CHECK_OK(r.m.set_loan(Mover::kLendArena, cap));
+            CHECK_EQ(r.m.loan(Mover::kLendArena), cap);
+            CHECK(r.m.loan_held(Mover::kLendArena) <= cap);
+        }
+        /* the entry: the body's pooled units in, as many of the coldest non-body residents out (by hand, as prb_enter picks) */
+        std::vector<int32_t> in, out;
+        for (int32_t u : r.units) {
+            const MoveUnit& mu = r.plan.units[(size_t)u];
+            if (r.h.busy(u)) continue;
+            if (mu.layer < PrbRig::kB && r.m.prb_pooled(u)) in.push_back(u);
+        }
+        for (int32_t u : r.units) {
+            const MoveUnit& mu = r.plan.units[(size_t)u];
+            if (r.h.busy(u) || mu.layer < PrbRig::kB || !r.m.prb_resident(u)) continue;
+            if (out.size() < in.size()) out.push_back(u);
+        }
+        REQUIRE(!in.empty());
+        REQUIRE(out.size() == in.size());
+        int64_t placed = 0, bytes = 0;
+        CHECK_OK(r.m.prompt_swap(in, out, &r.h, &placed, &bytes));
+        CHECK_EQ(placed, (int64_t)in.size());
+        std::vector<int32_t> prb_in, prb_out;
+        for (int32_t u : in) if (r.m.prb_resident(u)) prb_in.push_back(u);
+        for (int32_t u : out) if (r.m.prb_pooled(u)) prb_out.push_back(u);
+        CHECK_EQ(prb_in.size(), in.size());
+        /* IFL's fill behind the entry's copies */
+        uint64_t idle_fills = 0;
+        if (mode >= 1) {
+            const uint64_t f0 = r.m.lent_stats().fills[Mover::kLendArena];
+            r.m.hold_turnover(true);
+            CHECK_OK(r.m.idle_tick(&r.h));
+            idle_fills = r.m.lent_stats().fills[Mover::kLendArena] - f0;
+            if (mode == 1) CHECK(idle_fills > 0);   /* the grown slots (mode 2's below the cap were filled before) */
+        }
+        /* the cold's first pass, then (today) the loan regrown behind it, then the dispatch behind the next pass */
+        r.work.run(r.compute);
+        if (mode == 0) CHECK_OK(r.m.set_loan(Mover::kLendArena, cap));
+        const uint64_t f1 = r.m.lent_stats().fills[Mover::kLendArena];
+        CHECK_OK(r.m.begin_dispatch(d++, &r.h));
+        r.work.run(r.compute);
+        CHECK_OK(r.m.balance(&r.h, false));
+        const uint64_t behind = r.m.lent_stats().fills[Mover::kLendArena] - f1;
+        if (mode == 0) CHECK(behind > 0);          /* today: the regrow's fills behind a body pass */
+        else CHECK_EQ(behind, (uint64_t)0);        /* IFL: none */
+        for (Deadline dl; any_busy(r.h, r.plan) && !dl.passed();) CHECK_OK(r.m.idle_tick(&r.h));
+        CHECK(!any_busy(r.h, r.plan));
+        for (int32_t u : r.units)
+            if (r.plan.units[(size_t)u].layer < PrbRig::kB) CHECK(r.h.tier(u) == Tier::VRAM);   /* the body on the card */
+        CHECK(r.m.loan_held(Mover::kLendArena) <= cap);
+        CHECK(r.m.lent_stats().fills[Mover::kLendArena] > fills0);   /* the lent slots hold units in every order */
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+        r.m.prb_settle();
+        /* the leave: the victims still pooled back (lowest layer first), the body out */
+        r.work.run(r.compute);
+        std::vector<int32_t> back;
+        for (int32_t u : prb_out) if (r.m.prb_pooled(u)) back.push_back(u);
+        std::stable_sort(back.begin(), back.end(), [&](int32_t a, int32_t c) {
+            return r.plan.units[(size_t)a].layer < r.plan.units[(size_t)c].layer;
+        });
+        CHECK_OK(r.m.prompt_swap(back, prb_in, &r.h, &placed, &bytes));
+        CHECK_EQ(placed, (int64_t)back.size());
+        for (int32_t u : back) CHECK(r.m.prb_resident(u));   /* the victims on the card again */
+        for (int32_t u : prb_in) CHECK(r.m.prb_pooled(u));   /* the body on its host copies */
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+        r.m.prb_settle();
+    }
+}
+
 TEST(lever_tfl_pick_takes_the_tail_by_layer_against_the_coldest_body_of_each_class) {
     using rad::TflCand;
     std::vector<TflCand> tail = {

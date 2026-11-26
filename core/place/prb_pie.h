@@ -141,6 +141,33 @@ inline bool fel_splits(int flags, bool prb_on, bool last, bool lone, bool split,
     return (flags & kFelOn) && prb_on && last && lone && !split && (!armed || (flags & kFelArmed)) && declared && h0 < L && L < t;
 }
 
+/* Lever IFL (tp8 loop R114, PREFILL round 114): the follower's IDLE FILL -- its arena loan settled at the level of a PRB body pass
+ * and the lent slots filled at FPIE's idle entry, not inside the next cold prompt. Measured premise (START 57 / START 60 follower
+ * logs, zero card): the follower ticks its arena's lend rule (Engine::arena_tick) only after a run frame, so after a long prompt
+ * (the full plan lends nothing) the loan regrows at the first frame of the NEXT prompt and its lent-slot fills (~2.26 GiB a rank)
+ * are issued behind that prompt's first passes; they cross the link while a body pass runs, the pass's collectives (attention
+ * all-reduce, FFN-input all-gather, MoE reduce-scatter, PF_OPS r / h / g) run ~2x slower and one body pass of a 16k cold takes
+ * +55..+75 ms (START 57 F1 pass 2 183.9 / E0 pass 1 180.5 ms, START 60 pass 2 168.4, against 94-124 for the others); when the
+ * loan already stood above that level, the first frame's recall drains both streams with the entry's copies in flight and pass 0
+ * starts behind them (START 57 R0 / F2: +162..+201 ms). IFL: at FPIE's idle entry the loan goes to the allowance of the level a
+ * PRB body pass of min_tok rows takes (a recall above it before the entry picks its victims, a grow below it), and after the
+ * entry the lent slots are filled from the hottest pooled units (the cone's, the body being in) behind the entry's copies --
+ * so a cold whose passes run at that level finds the loan at its level (no recall, no regrow, no fills behind its body passes)
+ * and its cone finds those units on the card. fn4 pp_prb_x bit 512 with FPIE (bit 32 or RADIANCE_PP_FOL_PRB_IDLE_MS); a leader
+ * ignores it. Placement only (rule A): every unit keeps its host copy; a fill is a copy of the release's bytes into a lent slot. */
+constexpr int kPrbXIfl = 512;
+inline bool ifl_on(int prb_x) { return prb_x > 0 && (prb_x & kPrbXIfl) != 0; }
+
+/* What IFL does to a rank's arena loan at the idle entry: `loan` / `held` = Mover::loan / loan_held of the arena lender, `cap` =
+ * the allowance of the level a PRB body pass takes (Engine: arena_lent at arena_level(min_tok)). kShrink: recall to cap (the
+ * slots above cap still hold units); kGrow: lend up to cap; kNone: already there. */
+enum class IflAct { kNone, kGrow, kShrink };
+inline IflAct ifl_act(int64_t loan, int64_t held, int64_t cap) {
+    if (cap < 0) cap = 0;
+    if (loan > cap || held > cap) return IflAct::kShrink;
+    return loan < cap ? IflAct::kGrow : IflAct::kNone;
+}
+
 /* The follower's frame after an idle entry (Engine::prb_follow): adopt for the frame PRB's follower rule would enter at,
  * leave first for any other frame. */
 inline PieAct fpie_on_frame(bool idle_on, bool keep, bool body, int64_t n_tok_decode, int64_t n_tok, int64_t min_tok) {

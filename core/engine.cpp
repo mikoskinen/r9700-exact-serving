@@ -644,7 +644,16 @@ void Engine::tiering_dispatch(Rank& r, int step) {
     r.unstaged_steps = r.stager.staged() ? 0 : r.unstaged_steps + 1;
     const bool hold = r.unstaged_steps < kTurnoverAfter;
     r.mover.hold_turnover(hold);
+    /* Lever IFL's quantity (tp8 loop R114, log only, every mode): the arena's lent-slot fills issued here while lever PRB holds
+     * the body -- a loan that regrew inside a cold prompt puts them behind its body passes (prb_leave prints rank 0's). */
+    const bool iflq = prb_mode_ && prb_on_;
+    const uint64_t iflf0 = iflq ? r.mover.lent_stats().fills[Mover::kLendArena] : 0;
+    const uint64_t iflb0 = iflq ? r.mover.stats().h2d_bytes : 0;
     (void)r.mover.balance(&r.heat, !hold);
+    if (iflq) {
+        r.ifl_fills += (int64_t)(r.mover.lent_stats().fills[Mover::kLendArena] - iflf0);
+        r.ifl_fill_bytes += (int64_t)(r.mover.stats().h2d_bytes - iflb0);
+    }
 }
 
 /* ------------------------------------------------------------------ --expert-stats
@@ -5191,9 +5200,85 @@ int Engine::prb_idle_tick(uint64_t now) {
         return RAD_OK;
     }
     if (!pie_idle_enters(idle_ns, pie_since_, now, prb_on_)) return RAD_OK;
+    /* Lever IFL (tp8 loop R114): the follower's arena loan at a PRB body pass's level before the entry picks its victims, the
+     * lent slots filled behind the entry's copies */
+    const bool ifl = pp_follower() && ifl_on(fn4::pp_prb_x());
+    if (ifl) RAD_TRY(ifl_loan());
     RAD_TRY(prb_enter(nullptr, 0, 1));
     pie_on_ = prb_on_;
     if (pie_on_) ++pie_acc_.enters;
+    if (ifl && pie_on_) RAD_TRY(ifl_fill());
+    return RAD_OK;
+}
+
+/* Lever IFL (tp8 loop R114, prb_pie.h): the arena loan of every rank to the allowance of the level a lone PRB body pass of
+ * prb_min_tok_ rows takes (fol_arena_step's rule for such a pass). Every rank parked, nothing in flight (FPIE's idle entry), so
+ * a recall's drain finds idle streams; a grow only raises the lent slots' targets (ifl_fill fills them). */
+int Engine::ifl_loan() {
+    ifl_loan0_ = ifl_loan1_ = -1;
+    if (arena_rows_.size() <= 1 || ranks_.empty()) return RAD_OK;
+    int64_t need = std::max<int64_t>(prb_min_tok_, 1);
+    if (arena_dec_max_ > 0) need = std::max<int64_t>(need, arena_dec_max_);
+    const int level = arena_level(need);
+    bool grew = false, shrank = false;
+    for (auto& r : ranks_) {
+        if ((size_t)level >= r->arena_lent.size()) continue;
+        const int64_t cap = r->arena_lent[(size_t)level];
+        const int64_t loan = r->mover.loan(Mover::kLendArena);
+        if (r.get() == ranks_[0].get()) ifl_loan0_ = loan;
+        const IflAct a = ifl_act(loan, r->mover.loan_held(Mover::kLendArena), cap);
+        if (a == IflAct::kNone) continue;
+        RAD_TRY(rad_dev_set(r->device));
+        if (a == IflAct::kShrink) {
+            if (const int st = r->mover.reclaim(Mover::kLendArena, cap, &r->heat); st < 0) {
+                RAD_ERR("follower rank %d: lever IFL taking the arena loan back to %s: %s", r->index, humanb(cap).c_str(),
+                        rad_strerror(st));
+                return st;
+            }
+            shrank = true;
+        } else {
+            RAD_TRY(r->mover.set_loan(Mover::kLendArena, cap));
+            grew = true;
+        }
+    }
+    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    ifl_loan1_ = ranks_[0]->mover.loan(Mover::kLendArena);
+    if (grew) ++ifl_acc_.grows;
+    if (shrank) ++ifl_acc_.shrinks;
+    return RAD_OK;
+}
+
+/* Lever IFL: behind FPIE's entry, every rank's lent slots filled from its hottest pooled units (Mover::idle_tick: the retire, then
+ * balance's fill with the turnover held, as a dispatch behind a pass would fill them at the next prompt's first passes); the
+ * fills queue behind the entry's copies on the transfer stream. One line a fill. Every rank parked. */
+int Engine::ifl_fill() {
+    const uint64_t t0 = rad_mono_ns();
+    int64_t units = 0, bytes = 0;
+    for (auto& r : ranks_) {
+        RAD_TRY(rad_dev_set(r->device));
+        const uint64_t f0 = r->mover.lent_stats().fills[Mover::kLendArena];
+        const uint64_t b0 = r->mover.stats().h2d_bytes;
+        r->mover.hold_turnover(true);
+        if (const int st = r->mover.idle_tick(&r->heat); st < 0) {
+            RAD_ERR("follower rank %d: lever IFL filling the arena's lent slots: %s", r->index, rad_strerror(st));
+            return st;
+        }
+        units += (int64_t)(r->mover.lent_stats().fills[Mover::kLendArena] - f0);
+        bytes += (int64_t)(r->mover.stats().h2d_bytes - b0);
+        r->ifl_fills = r->ifl_fill_bytes = 0;   /* the quantity counts from the entry on */
+    }
+    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    const double ms = (double)(rad_mono_ns() - t0) * 1e-6;
+    ++ifl_acc_.entries;
+    ifl_acc_.units += units;
+    ifl_acc_.bytes += bytes;
+    ifl_acc_.ms += ms;
+    RAD_INFO("lever IFL (pp_prb_x bit 512, tp8 loop R114): at FPIE's idle entry the arena loan %s -> %s on rank 0 (a PRB body "
+             "pass's level), %lld lent slots filled over all ranks (%s) behind the entry's copies; issued in %.2f ms; so far %lld "
+             "idle fills, %lld grows, %lld recalls, %lld units, %s", ifl_loan0_ >= 0 ? humanb(ifl_loan0_).c_str() : "-",
+             ifl_loan1_ >= 0 ? humanb(ifl_loan1_).c_str() : "-", (long long)units, humanb(bytes).c_str(), ms,
+             (long long)ifl_acc_.entries, (long long)ifl_acc_.grows, (long long)ifl_acc_.shrinks, (long long)ifl_acc_.units,
+             humanb(ifl_acc_.bytes).c_str());
     return RAD_OK;
 }
 
@@ -5220,6 +5305,7 @@ int Engine::prb_enter(const RadBatch* b, int64_t ahead, int how) {
         if (how != 2) {   /* lever PIE's top-up adds to the idle entry's lists */
             r.prb_in.clear();
             r.prb_out.clear();
+            r.ifl_fills = r.ifl_fill_bytes = 0;   /* lever IFL's quantity counts from the entry (tp8 loop R114) */
         }
         const Plan& P = r.plan;
         /* The body's pooled units, layer by layer (a body that does not fit keeps its first layers). */
@@ -5459,6 +5545,18 @@ int Engine::prb_leave(const char* why, int fill_step) {
              fn4::pp_prb_x(), (long long)prb_topup_prompt_, (long long)prb_acc_.topups, (long long)prb_acc_.topup_units,
              humanb(prb_acc_.topup_bytes).c_str(), prb_acc_.topup_ms, ranks_.empty() ? 0LL : (long long)ranks_[0]->ctx.pwd_put(),
              ranks_.empty() ? 0LL : (long long)ranks_[0]->ctx.pwd_skipped());
+    /* Lever IFL's quantity (tp8 loop R114; log only, every mode, both nodes): the arena's lent-slot fills issued behind this
+     * prompt's passes while PRB held the body -- the regrow's copies a body pass shares the link with (0 under IFL) */
+    if (!ranks_.empty()) {
+        int64_t fu = 0, fb = 0;
+        for (auto& rp : ranks_) { fu += rp->ifl_fills; fb += rp->ifl_fill_bytes; }
+        RAD_INFO("lever PRB: arena lent-slot fills behind this prompt's passes while the body was held (lever IFL's quantity, tp8 "
+                 "loop R114): rank 0 %lld units (%s), all ranks %lld (%s); the arena loan now %s on rank 0%s",
+                 (long long)ranks_[0]->ifl_fills, humanb(ranks_[0]->ifl_fill_bytes).c_str(), (long long)fu, humanb(fb).c_str(),
+                 humanb(ranks_[0]->mover.loan(Mover::kLendArena)).c_str(),
+                 pp_follower() && ifl_on(fn4::pp_prb_x()) ? "; IFL on" : "");
+        for (auto& rp : ranks_) rp->ifl_fills = rp->ifl_fill_bytes = 0;
+    }
     prb_topup_prompt_ = 0;
     prb_on_ = false;
     prb_exit_step_ = -1;
