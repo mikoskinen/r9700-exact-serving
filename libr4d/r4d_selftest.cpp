@@ -27181,9 +27181,12 @@ static void hc_ssb_bench(const Plugin& pl, int64_t M, int iters) {
     if (harm && pl.b3d_hc) pl.b3d_hc(darm);
     pl.norm_hc_wave(1); pl.write_hc_vec(1); pl.pf2_stages_hc(31);
     g.set(true, false);
+    /* lever PLF (Qwen loop round 100): R4D_SELFTEST_PLF=1 = the arm's hc_readv + bit 18 (bit 8's G16p from 17 rows); with R4D_SELFTEST_SSB=0
+     * at 17..31 rows the reference runs G16 (two 16-row groups) and the arm G16p -- every output byte MUST be identical */
+    const int plfarm = envi("R4D_SELFTEST_PLF", 0) ? 262144 : 0;
     auto arm_set = [&](bool on) {
         const bool base = on || refx;
-        pl.readv_hc(331 | 8 | (base && sarm ? 131072 : 0));
+        pl.readv_hc(331 | 8 | (base && sarm ? 131072 : 0) | (on ? plfarm : 0));
         if (pl.x_hc) pl.x_hc(base ? (on && xarm2 ? xarm2 : xarm) : 0);
         if (pl.b3x_hc) pl.b3x_hc(base ? barm : 0);
         if (pl.xlb_hc) pl.xlb_hc(on || refle ? lbarm : 0);
@@ -44973,7 +44976,8 @@ static void usage(void) {
                 "      sequences x tokens x replayed tokens (R4D_SELFTEST_GDN_N / _TA / _FORMS): lever EPD bytes + time (round 41)\n"
                 "  --perfhcssb M [iters]: hc_write + the bi_dec hc read (331 | 8) at M rows: lever SSB (bit 17,\n"
                 "             A' on the write's scales) + RADIANCE_FN4_HC_X / R4D_SELFTEST_B3X arms vs the reference: bytes,\n"
-                "             a spoiled-scales control, A' alone and the whole read (R4D_SELFTEST_SSB=0: SSB off).\n"
+                "             a spoiled-scales control, A' alone and the whole read (R4D_SELFTEST_SSB=0: SSB off;\n"
+                "             R4D_SELFTEST_PLF=1: the arm + hc_readv bit 18, lever PLF = G16p from 17 rows).\n"
                 "  --perfhcs M [iters]:  hc_write + hc_read_e4m3 at Qwen3.8-Flash-Next's shape and M rows,\n"
                 "             hc_readv 3 against 11 (fn4 W1b: the read's norm scales from the write).\n"
                 "  --perfhcw M [iters]:  hc_write at Qwen3.8-Flash-Next's shape and M rows, the plain\n"

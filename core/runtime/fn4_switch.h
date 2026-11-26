@@ -775,7 +775,9 @@
  *                   built once a block, from RADIANCE_FN4_HC_X_MIN (32) rows (the same bytes); 65536 (qfn-on-ds lever B3X,
  *                   round 34) kernel B3 with a 128-channel quantiser group a block, from RADIANCE_FN4_HC_B3X_MIN (32) rows (the
  *                   same bytes); 131072 (qfn-on-ds lever SSB, round 35; with bits 3 + 8) kernel A' takes the norm scales its
- *                   hc_write handed (`ss`) from 32 rows: no norm pass, no scale launch (the same bits); 0..262143
+ *                   hc_write handed (`ss`) from 32 rows: no norm pass, no scale launch (the same bits); 262144 (qfn-on-ds lever
+ *                   PLF, Qwen loop round 100; with bit 8) kernel A' as G16p from 17 rows instead of 32 (G16's two 16-row groups
+ *                   take two rounds of blocks; the same bytes); 0..524287
  *   ar_lanethreads  libr4d (rad_fn4_switch): the prefill all-reduce lane's block    RADIANCE_FN4_AR_LANE_THREADS
  *                   width -- 0 the resolved tunable, 256 / 512 / 1024
  *   hc_upmix        libr4d (rad_fn4_switch): hc_read's up-mix tile                  RADIANCE_FN4_HC_UPMIX

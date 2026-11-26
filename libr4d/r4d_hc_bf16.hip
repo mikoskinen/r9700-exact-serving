@@ -5532,14 +5532,14 @@ static bool hc_write_vec(long rows) {
  * kernel B3 under bi_dec past 16 rows with 1 (0, today), 2 (1), 4 (2) or every (3) 16-row group a block (b3r_gpb); bit 13
  * (qfn-on-ds lever HWC) hc_write in its chained forms (hc_write_chain); bit 14 (qfn-on-ds PF probe HCF, Qwen loop round 28: TIMING
  * ONLY, wrong bytes) a decode (bi_dec) read of more than 16 rows reads only its first 16; bit 15 (qfn-on-ds lever HCX, round 34) kernel
- * A' with NTS W_down tiles a block (hc_x); bit 16 (lever B3X, round 34) kernel B3 with a 128-channel group a block (hc_b3x). -1 until
- * the environment is read. */
+ * A' with NTS W_down tiles a block (hc_x); bit 16 (lever B3X, round 34) kernel B3 with a 128-channel group a block (hc_b3x); bit 18
+ * (lever PLF, Qwen loop round 100) bit 8's G16p from 17 rows instead of 32 (hc_p_floor). -1 until the environment is read. */
 static std::atomic<int> g_hc_readv{-1};
 static int hc_readv() {
     int v = g_hc_readv.load(std::memory_order_relaxed);
     if (v < 0) {
         const char* e = std::getenv("RADIANCE_FN4_HC_READV");
-        const int on = (e && *e) ? (std::atoi(e) & 262143) : 0;   /* bits 0-13 + bit 14 (PF probe HCF) + bits 15 / 16 (levers HCX / B3X) + bit 17 (lever SSB) */
+        const int on = (e && *e) ? (std::atoi(e) & 524287) : 0;   /* bits 0-13 + bit 14 (PF probe HCF) + bits 15 / 16 (levers HCX / B3X) + bit 17 (lever SSB) + bit 18 (lever PLF) */
         int want = -1;
         g_hc_readv.compare_exchange_strong(want, on, std::memory_order_relaxed);
         v = g_hc_readv.load(std::memory_order_relaxed);
@@ -5774,6 +5774,13 @@ static int hc_x_lb() {
     }();
     return v;
 }
+/* qfn-on-ds lever PLF (Qwen loop round 100; hc_readv bit 18 = 262144, in process): bit 8's G16p (two W_down tiles a block) from 17 rows
+ * instead of 32, where the bi_dec read runs G16 at 17-31 rows = two 16-row groups. Why (q5m1s live stamps, the AgentX c32 point's
+ * 4-7-sequence decode passes, card 0): G16 is 84 blocks a group at Flash-Next's lr 320 (20 tiles + the inject tile, x 4 streams), so two
+ * groups are 168 blocks against ~160 resident (130 VGPRs: 5 a WGP x 32 WGPs) -- a second round: 20.4 / 21.0 us a call on the pass's path
+ * at 20 / 25 rows vs 10.2 at 15 rows (one group); G16p's two groups are 2 x 44 = 88 blocks at 3 a WGP = one round. The same bytes (G16p's
+ * note: per tile G16's arithmetic, so every row's bytes are G16's = form G's). HCX (bit 15) keeps its own floor (>= 32 rows). Off = 32. */
+static int hc_p_floor() { return (hc_readv() & 262144) ? 17 : 32; }
 static int hc_x_min() {
     static const int v = [] {
         const char* e = std::getenv("RADIANCE_FN4_HC_X_MIN");
@@ -9786,10 +9793,16 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
                                (const unsigned short*)injw->data, dbuf, (unsigned short*)inj->data,
                                scale, hcg_part, hcg_ctr, (long)lr, (long)hrow, (long)irow, eps, wadd,
                                (int)hcg_nt, (long)rows);
-    } else if (hcg && g16 && (hc_readv() & 256) != 0 && (hcg_nt % 2) == 0 && rows >= 32) {
+    } else if (hcg && g16 && (hc_readv() & 256) != 0 && (hcg_nt % 2) == 0 && rows >= hc_p_floor()) {
         /* fn4 hc_readv bit 8: G16 with two tiles a block (and the inject tile alone), from 32 rows (x19 / x21 one card:
-         * 16 rows +4 % slower, 32 -6 %, 64 -7 %) */
+         * 16 rows +4 % slower, 32 -6 %, 64 -7 %); lever PLF (bit 18): from 17 rows (hc_p_floor) */
         fc_add(kFcG16p, (long)rows, bidec);
+        if (rows < 32) {   /* said once a process: a card run reads that bit 18 reached a 17-31-row read */
+            static std::atomic<int> said{0};
+            if (!said.exchange(1))
+                std::fprintf(stderr, "radiance: libr4d: lever PLF (hc_readv bit 18): the bi_dec read's kernel A' as G16p (two W_down tiles a "
+                                     "block) at %ld rows -- two 16-row groups in one round of blocks (the same bytes as G16)\n", (long)rows);
+        }
         emit_rc = R4D_EMIT(s, (hcg_ch ? &r4dchain_hc_read_g16p_down<16>
                                : g_hc_tl.load(std::memory_order_relaxed)
                                    ? ((hc_occ() & 4) ? &hc_read_g16p_down_tl_np_kernel<16>
@@ -10072,8 +10085,8 @@ extern "C" void r4d_hc_read_norm_wave(int on) { g_hc_norm_wave.store(on < 0 ? 0 
 extern "C" void r4d_hc_write_vec(int on) { g_hc_write_vec.store(on < 0 ? 0 : on, std::memory_order_relaxed); }
 /* r4d_selftest's setter. Qwen loop round 36 (FINDINGS DEV answer, slot h2): it kept bits 0-12 only (v & 8191, round 1's range), so
  * every bench arm that set bit 13+ through it ran with the bit off -- slot h2's lever SSB cells (bit 17) all read 'ss not read'.
- * Now the switch's own range (0..262143); the engine's path (r4d_fn4_switch_fn / RADIANCE_FN4_HC_READV) always had it. */
-extern "C" void r4d_hc_readv(int v) { g_hc_readv.store(v < 0 ? 0 : (v & 262143), std::memory_order_relaxed); }
+ * Now the switch's own range (0..524287 since lever PLF, round 100); the engine's path (r4d_fn4_switch_fn / RADIANCE_FN4_HC_READV) always had it. */
+extern "C" void r4d_hc_readv(int v) { g_hc_readv.store(v < 0 ? 0 : (v & 524287), std::memory_order_relaxed); }
 /* Test hook (r4d_selftest, fn4): frees this device's mix-counter slots. hc_mix_ctr keeps four
  * streams a device and never frees a slot, so a test that makes a stream a case runs out after four
  * and every later case takes the unfused up product (and no decode form G / S) -- the stock and the
@@ -10197,7 +10210,7 @@ extern "C" int r4d_fn4_switch_fn(const char* name, int value) {
     if (!std::strcmp(name, "hc_normwave")) { g_hc_norm_wave.store(value < 0 ? 0 : value, std::memory_order_relaxed); return 1; }
     if (!std::strcmp(name, "hc_writevec")) { g_hc_write_vec.store(value < 0 ? 0 : value, std::memory_order_relaxed); return 1; }
     if (!std::strcmp(name, "hc_readv")) {
-        if (value < 0 || value > 262143) return -1;   /* bit 6: G16; 7: the PF2 column split; 8: G16 two tiles a block; 9: + scales once; 10: four tiles; 11-12: B3R; 13: HWC (hc_write chained); 14: PF probe HCF (timing only); 15: lever HCX; 16: lever B3X; 17: lever SSB (A' takes the write's scales) */
+        if (value < 0 || value > 524287) return -1;   /* bit 6: G16; 7: the PF2 column split; 8: G16 two tiles a block; 9: + scales once; 10: four tiles; 11-12: B3R; 13: HWC (hc_write chained); 14: PF probe HCF (timing only); 15: lever HCX; 16: lever B3X; 17: lever SSB (A' takes the write's scales); 18: lever PLF (bit 8's G16p from 17 rows) */
         g_hc_readv.store(value, std::memory_order_relaxed);
         return 1;
     }
