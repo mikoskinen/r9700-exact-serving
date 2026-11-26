@@ -1984,6 +1984,22 @@ static int etp_env() {
     return v;
 }
 using ds41etp::etp_slice;   /* ds41_etp.h: this rank's slice of an expert of each parity class */
+/* MXFP4 TP8 (b) (26.11.2026): RADIANCE_DS41_MX_A8=1 (or on) at start serves the TRUNK's routed experts, where they are OCP
+ * MXFP4 (the official release container: e2m1 codes + an E8M0 per 32 of K, which a GGUF import spells exactly as llama.cpp's
+ * mxfp4 block type), through libr4d's canonical-plane op moe_gemm_mxfp4a8 (MoeFP8 format 8, Config::expert_mx_a8: the two
+ * planes read as stored, quant_act_fp8 over the block input, the gated quantiser's E4M3 codes into down) instead of
+ * moe_gemm_ggml type=mxfp4 (format 10, the 17-byte relayout, bf16 activations). The DSpark drafter's experts keep their forms.
+ * Exactness: rule B (fp8 activations; deterministic and batch-invariant against its own reference; libr4d's P64 prefill form
+ * under R4D_MX_P64_DS=1 moves no byte). Experts in any other format are untouched. Unset / 0 / off: today's declares. */
+static int mx_a8_env() {
+    static const int v = [] {
+        const char* e = std::getenv("RADIANCE_DS41_MX_A8");
+        if (!e || !*e || !std::strcmp(e, "0") || !std::strcmp(e, "off")) return 0;
+        if (!std::strcmp(e, "1") || !std::strcmp(e, "on")) return 1;
+        return -1;
+    }();
+    return v;
+}
 /* Lever DEP (DRAFTER track 19.11.2026 round 8): RADIANCE_DS41_DSPARK_DEP=1 (or on) at start puts the DSpark drafter's routed
  * experts (the GGUF MXFP4 sidecar experts, moe_gemm_ggml) in EXPERT TENSOR PARALLEL form: every rank holds a 1 / world width
  * slice of ALL the drafter's experts (gate_up: rows [r F / w, (r + 1) F / w) of the gate and of the up half; down: the same K
@@ -4033,6 +4049,13 @@ static int geometry(Model& m, const RadBuildCtx* ctx) {
         return RAD_E_INVAL;
     }
     m.etp = etp_env() > 0 && world > 1;
+    if (mx_a8_env() < 0) {   /* MXFP4 TP8 (b) */
+        fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_MX_A8=%s is not 0 / off or 1 / on\n", std::getenv("RADIANCE_DS41_MX_A8"));
+        return RAD_E_INVAL;
+    }
+    if (mx_a8_env() > 0 && ctx->rank == 0 && !ctx->shape_probe)
+        fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_MX_A8: the trunk's OCP-MXFP4 routed experts at moe_gemm_mxfp4a8 (canonical "
+                        "planes, fp8 activations; rule B)\n");
     if (xring_env() < 0) {
         fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_XRING=%s is not 0 .. 1024 (MiB)\n", std::getenv("RADIANCE_DS41_XRING"));
         return RAD_E_INVAL;
@@ -5725,6 +5748,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         s.cfg.exl3_dk_rows = (size_t)l < full.layers.size() ? full.layers[(size_t)l].moe.dk_asked : 0;
         s.cfg.exl3_dk_probe = 1;
     }
+    s.cfg.expert_mx_a8 = mx_a8_env() > 0 ? 1 : 0;   /* MXFP4 TP8 (b): the trunk only */
     DS_TRY(MoeFP8::probe(b, nm, l, s, &s.cfg));
     /* tp8 loop P13: the MoE's all-reduce declared a second time at `overlap` 1 (op_ar_ov: the same fold, the narrow launch
      * beside other work) for RADIANCE_DS41_PIPE2's piece 0 on the second lane */

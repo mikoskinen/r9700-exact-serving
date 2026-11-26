@@ -299,6 +299,12 @@ struct MoeFP8 {
         int     expert_w4    = 0;
         /* OCP E2M1 codes with E8M0 scales per 32 of K; kept canonical for host-tier reads. */
         int     expert_mx    = 0;
+        /* Set before probe (deepseek41 RADIANCE_DS41_MX_A8, MXFP4 TP8 (b) 26.11.2026): an OCP-MXFP4 expert weight whose
+         * encoding is also llama.cpp's mxfp4 block type (a GGUF import's planes are exactly linear_is_mxfp4's) is served
+         * at format 8 (moe_gemm_mxfp4a8, the canonical planes as stored) instead of 10 (moe_gemm_ggml's 17-byte relayout).
+         * In a bf16 trunk (Geom::w_bf16) the block then quantises its own E4M3 pairs: quant_act_fp8 over the routed input
+         * and the gated quantiser's E4M3 codes for down (`mx_a`, `mx_d`). 0: format_of's order, today's declares. */
+        int     expert_mx_a8 = 0;
         /* Rotated: a 128-wide Walsh-Hadamard along K baked into the stored expert weight and the
          * activation meeting it (the encoding's `fwht128` transform, dtype `w4a8h`; only with
          * `expert_w4`).
@@ -471,6 +477,11 @@ struct MoeFP8 {
     /* Phase 3a: the IQR experts read int8 activations rotated by had_quant_act_i8g. `iqr_a` is
      * the gate_up input pair, `iqr_d` the gate product's rotated pair; both transient. */
     ActFP8 iqr_a{}, iqr_d{};
+    /* Config::expert_mx_a8 in a bf16 trunk (mx_own): the E4M3 pair of the routed input (quant_act_fp8, `op_mxq`) and of the
+     * gate product (the gated quantiser's codes, `x` = the wire's eff.x), transient; the format-8 GEMMs read these. */
+    ActFP8 mx_a{}, mx_d{};
+    rad_op op_mxq = 0;
+    bool   mx_own = false;
     GateQuantFP8 gq_iqr{};
     rad_op op_aq = 0;
     LinearFP8    sh_gate_up{}, sh_down{};
@@ -671,6 +682,10 @@ struct MoeFP8 {
      * five-bit form per 64, 8 OCP MXFP4, 9 block fp8 at f32 scales, 10 llama.cpp's blocks of any
      * GGUF type moe_gemm_ggml reads; RAD_E_DTYPE otherwise. */
     static int format_of(const RadEncoding& e);
+    /* format_of, with OCP MXFP4 named 8 ahead of the GGUF block types when `mx_a8` (Config::expert_mx_a8). */
+    static int format_of(const RadEncoding& e, bool mx_a8) {
+        return mx_a8 && linear_is_mxfp4(e) ? 8 : format_of(e);
+    }
     /* format_of's numbers as the grouped GEMMs' dtype strings; 10, llama.cpp's blocks, names the
      * family (moe_gemm_ggml takes the type itself). */
     static constexpr const char* kServed[13] = { "fp8a8", "w4a8", "w4a8h", "bf16", "w4nla8h",
@@ -897,7 +912,7 @@ inline int MoeFP8::probe(RadBuilder* b, Names& nm, int l, const Src& src, Config
         cfg->probed_count = ge - g0 + 1;
         RadEncoding e{};
         f = 0;
-        if (weight_enc(b, guw, &e) && (f = format_of(e)) < 0) {
+        if (weight_enc(b, guw, &e) && (f = format_of(e, cfg->expert_mx_a8 != 0)) < 0) {
             char en[256];
             rad_enc_format(&e, en, sizeof en);
             fprintf(stderr, "radiance: '%s' is %s, and the routed experts are served as block fp8 "
@@ -1010,7 +1025,7 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             nmv[1] = nm.f("blk.%d.ffn_down_exps.%lld.weight", l, ge);
             for (int i = 0; i < 2; ++i) {
                 fe[i] = want;
-                if (weight_enc(b, nmv[i], &enc[i])) fe[i] = format_of(enc[i]);
+                if (weight_enc(b, nmv[i], &enc[i])) fe[i] = format_of(enc[i], c.expert_mx_a8 != 0);
             }
         };
         /* The codebook forms at E4M3 scales differ only in the GEMM's dtype (same rotated input,
@@ -1561,6 +1576,28 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         op_gu = rw(b, hgu, {iqr_a.q8, iqr_a.s8, w.sorted, w.eoff}, {w.egu});
         op_dn = rw(b, hdn, {iqr_d.q8, iqr_d.s8, w.sorted, w.eoff}, {w.edn});
     } else {
+    /* Config::expert_mx_a8 (format 8) in a bf16 trunk: the block quantises the routed input itself, one f32 scale a 128 of
+     * K (quant_act_fp8: E4M3, as the trunk's fp8 models' norm quantiser writes it), and the gate product's codes. */
+    mx_own = c.expert_mx_a8 && c.expert_mx && g.w_bf16;
+    if (mx_own) {
+        if (rot || c.calib || ncls != 2) {
+            fprintf(stderr, "radiance: MXFP4 experts at mxfp4a8 in a bf16 trunk are unrotated, two-class and not "
+                            "calibrated here\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        Geom ga = g;
+        ga.w_bf16 = false;
+        mx_a.x = w.h.x;
+        RAD_ARCH_TRY(mx_a.declare_qs(b, nm, ga, nm.f("blk.%d.moe_mx_a", l), g.n_embd, c.rows));
+        op_mxq = rw(b, RAD_OP(b, "quant_act_fp8",
+                              RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
+                                         RAD_INT("group", RAD_FP8_BLOCK), RAD_STR("dtype", g.dtype)),
+                              RAD_NOWEIGHTS),
+                    {w.h.x}, {mx_a.q, mx_a.s});
+        if (!op_mxq) return RAD_E_INVAL;
+        mx_d.x = w.eff.x;
+        RAD_ARCH_TRY(mx_d.declare_qs(b, nm, ga, nm.f("blk.%d.moe_mx_d", l), c.n_ff_exp, c.rows * c.top_k));
+    }
     /* ---- the runs (eight, or sixteen at four classes), declared as views class by class. */
     for (int q = 0; q < ncls; ++q)
         for (int64_t s = q; s < n_reg; s += ncls) {
@@ -1678,12 +1715,19 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                   RAD_INT("N_odd", gu * wq[1]), RAD_INT("K_odd", g.n_embd),
                                   RAD_INT("parts", gu)),
                        tab.data(), (int)tab.size());
-        op_gu = rw(b, h, {rot ? w.hr.q : w.h.q, rot ? w.hr.s : w.h.s, w.sorted, w.eoff}, {w.egu});
+        op_gu = mx_own ? rw(b, h, {mx_a.q, mx_a.s, w.sorted, w.eoff}, {w.egu})
+                       : rw(b, h, {rot ? w.hr.q : w.h.q, rot ? w.hr.s : w.h.s, w.sorted, w.eoff}, {w.egu});
     }
     /* The down projection's input can be rotated in place: `w.eff` is read only by the down GEMM,
      * which takes the codes alone (no bf16 product is written), so the gated quantiser resolves to
      * the rotated op at no extra launch. */
-    gq_exp.fuse_clamped = c.swiglu_quant != 0;
+    gq_exp.fuse_clamped = c.swiglu_quant != 0 || mx_own;   /* mx_own: one launch where libr4d declares it, the pair's bytes */
+    if (mx_own) {
+        Geom ga = g;
+        ga.w_bf16 = false;
+        RAD_ARCH_TRY(gq_exp.declare(b, ga, w.egu, mx_d, c.n_ff_exp, gact, c.rows * c.top_k,
+                                    false, false, c.swiglu_limit, c.swiglu_step != 0));
+    } else
     RAD_ARCH_TRY(gq_exp.declare(b, g, w.egu, w.eff, c.n_ff_exp, gact, c.rows * c.top_k,
                                 false, rot, c.swiglu_limit, c.swiglu_step != 0));
     {
@@ -1707,7 +1751,7 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                   RAD_INT("N_odd", g.n_embd), RAD_INT("K_odd", wq[1]),
                                   RAD_INT("parts", 1)),
                        tab.data(), (int)tab.size());
-        op_dn = rw(b, h, {w.eff.q, w.eff.s, w.sorted, w.eoff}, {w.edn});
+        op_dn = rw(b, h, {mx_own ? mx_d.q : w.eff.q, mx_own ? mx_d.s : w.eff.s, w.sorted, w.eoff}, {w.edn});
     }
     /* ---- The protected experts' own GEMM pair. Their weights belong to the layer group, not to
      * expert slots: each container expert unit has a fixed size and these are four times larger, so
@@ -2774,7 +2818,18 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
                     RAD_WTAB(w_gu[2], n4[2]), RAD_WTAB(w_gus[2], n4[2]),
                     RAD_WTAB(w_gu[3], n4[3]), RAD_WTAB(w_gus[3], n4[3]),
                     brows(w.egu, rows * k));
-    else
+    else if (mx_own) {   /* Config::expert_mx_a8 in a bf16 trunk: the block's own E4M3 pair */
+        RAD_ISSUE_N(c_, op_mxq, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
+                    brow_slice(mx_a.q, r0, rows, g.n_embd),
+                    brow_slice(mx_a.s, r0, rows, g.n_embd / RAD_FP8_BLOCK));
+        RAD_ISSUE_N(c_, op_gu, rows,
+                    brow_slice(mx_a.q, r0, rows, g.n_embd),
+                    brow_slice(mx_a.s, r0, rows, g.n_embd / RAD_FP8_BLOCK),
+                    RAD_WTAB(w_gu[0], n_reg / 2), RAD_WTAB(w_gus[0], n_reg / 2),
+                    brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
+                    RAD_WTAB(w_gu[1], n_reg / 2), RAD_WTAB(w_gus[1], n_reg / 2),
+                    brows(w.egu, rows * k));
+    } else
         RAD_ISSUE_N(c_, op_gu, rows,
                     brow_slice(rot ? w.hr.q : w.h.q, r0, rows, g.n_embd),
                     brow_slice(rot ? w.hr.s : w.h.s, r0, rows, g.n_embd / RAD_FP8_BLOCK),
@@ -2818,7 +2873,7 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
                     brows(w.edn, rows * k));
     else
         RAD_ISSUE_N(c_, op_dn, rows,
-                    brows(w.eff.q, rows * k), brows(w.eff.s, rows * k),
+                    brows(mx_own ? mx_d.q : w.eff.q, rows * k), brows(mx_own ? mx_d.s : w.eff.s, rows * k),
                     RAD_WTAB(w_dn[0], n_reg / 2), RAD_WTAB(w_dns[0], n_reg / 2),
                     brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
                     RAD_WTAB(w_dn[1], n_reg / 2), RAD_WTAB(w_dns[1], n_reg / 2),
