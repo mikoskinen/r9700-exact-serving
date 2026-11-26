@@ -3254,11 +3254,25 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
          * Qwen3.8-Flash-Next at TP2 (two R9700, 12 GiB host pool) the span loses to one-interval
          * steps up to 12K tokens and wins from 18K, hence eight intervals. With every expert on
          * the card there is no such cost and every lone prefill spans. */
-        sched_.set_span_min(stage_rows > 0 && arena_span_rows_ > 0
-                                ? 8 * std::max<int64_t>(geo_.checkpoint_interval, 0) : 0);
+        int64_t span_min = stage_rows > 0 && arena_span_rows_ > 0 ? 8 * std::max<int64_t>(geo_.checkpoint_interval, 0) : 0;
+        /* tp8 loop P128c (RADIANCE_SCHED_SPAN_MIN=N tokens, unset = the rule above): where the stager is on, the shortest prompt
+         * that spans -- on the release's MXFP4 pair 8 intervals = 16,384 rows keep the 15,777-row cold cell at the shared level
+         * (2,112 rows), so lever CONE1's join never fits it (START 44). 0 = every lone prefill spans, as with every expert on
+         * the card. Read once here; the start log says the value in force (Scheduler::set_span_min). */
+        if (const char* e = std::getenv("RADIANCE_SCHED_SPAN_MIN"); e && *e) {
+            char* end = nullptr;
+            const long long v = std::strtoll(e, &end, 10);
+            if (end && !*end && v >= 0) {
+                RAD_INFO("scheduler: RADIANCE_SCHED_SPAN_MIN=%lld (tp8 loop P128c): a lone prefill spans from %lld tokens (the rule: %lld)",
+                         v, v, (long long)span_min);
+                span_min = v;
+            } else {
+                RAD_WARN("scheduler: RADIANCE_SCHED_SPAN_MIN=%s is not a token count >= 0: the rule's %lld stays", e, (long long)span_min);
+            }
+        }
+        sched_.set_span_min(span_min);
         for (auto& ls : lane_sched_)   /* tp8 S5 */
-            ls->set_span_min(stage_rows > 0 && arena_span_rows_ > 0 ? 8 * std::max<int64_t>(geo_.checkpoint_interval, 0)
-                                                                     : 0);
+            ls->set_span_min(span_min);
     }
     /* Lever TI (ds41-pf2): a plugin serving rad_ckpt_conv_src declares that a snapshot inside a step can be saved whole --
      * its LINEAR states at lever G's tail grid are never read by the chunk a resume starts there, and its CONV window is

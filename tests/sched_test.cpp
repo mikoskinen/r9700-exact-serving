@@ -15778,7 +15778,7 @@ TEST(lanes_cone1_runs_the_last_cone_in_one_pass_where_it_fits) {
  * pair spans a lone prompt only from 8 intervals (16,384 rows; Engine set_span_min), so 15,777 rows plan at the span's shared level
  * (2,112) and the 3,489-row join does not fit it. With the wide bit the join takes the full plan there: at span_min 16,384 and 2 / 3
  * lanes, 2592 keeps TI's 8 pieces (no_room), 2592 + 262144 runs 7 (the last 3,489 rows, the fine tail's snapshot inside). */
-TEST(lanes_cone1_wide_joins_a_prompt_under_the_span_minimum) {
+TEST(lanes_cone1_joins_the_16k_cell_once_it_spans) {
     const auto cone1_count = [](const char* key) -> long long {
         const std::string j = fn4::state_json();
         const size_t at = j.find("\"cone1\": {");
@@ -15793,7 +15793,7 @@ TEST(lanes_cone1_wide_joins_a_prompt_under_the_span_minimum) {
         const int64_t n_prompt = 15777;
         for (int arm = 0; arm < 2; ++arm) {
             TgSwitch tg(256);
-            TiSwitch ti(arm == 0 ? 2592 : 2592 + fn4::kCone1Wide);
+            TiSwitch ti(2592);   /* P128c: arm 1 = the span minimum lowered (RADIANCE_SCHED_SPAN_MIN=8192's effect) */
             const long long m0 = cone1_count("merged"), r0 = cone1_count("no_room");
             Lanes L;
             L.grid = 2048;
@@ -15813,7 +15813,7 @@ TEST(lanes_cone1_wide_joins_a_prompt_under_the_span_minimum) {
                 L.at(l).set_psk_mode(4);
                 L.at(l).set_psk_cr(1, 5152);
                 L.at(l).set_psk_k(8);
-                L.at(l).set_span_min(16384);
+                L.at(l).set_span_min(arm == 0 ? 16384 : 8192);
             }
             const uint64_t s = L.submit(0, (int)n_prompt, 2);
             REQUIRE(s != 0);
@@ -15870,8 +15870,8 @@ TEST(lanes_cone1_wide_joins_a_prompt_under_the_span_minimum) {
         CHECK(merged[1] >= 1);
         const int64_t tail = (n_prompt - 128) / 256 * 256;
         CHECK_EQ(got[1].back().first + ck_last[1] + 1, tail);
-        fprintf(stderr, "    %lld tokens at span_min 16384, %d lanes: 2592 -> %zu pieces (last %lld rows, no_room %lld); + wide -> %zu pieces (last %lld "
-                        "rows, merged %lld)\n", (long long)n_prompt, lanes, got[0].size(), (long long)(got[0].back().second - got[0].back().first),
+        fprintf(stderr, "    %lld tokens, %d lanes, sched_tail_inner 2592: span_min 16384 -> %zu pieces (last %lld rows, no_room %lld); span_min 8192 -> "
+                        "%zu pieces (last %lld rows, merged %lld)\n", (long long)n_prompt, lanes, got[0].size(), (long long)(got[0].back().second - got[0].back().first),
                 no_room[0], got[1].size(), (long long)(got[1].back().second - got[1].back().first), merged[1]);
     }
 }
