@@ -302,6 +302,16 @@ struct Model {
     /* fn4 SP-route (16.11.2026, qwen/prefill; RADIANCE_FN4_SP_ROUTE declares, switch sp_route): the router logits' all-gather
      * of an SP-hc piece (raw rows of n_expert_all), declared beside SP-hc */
     rad_op    sp_agl = 0;
+    /* PF probe CGB (Qwen loop round 90; RADIANCE_FN4_CGB=1 at start declares, sp_route bits 65536 / 131072 / 262144 pick it;
+     * WRONG BYTES, timing only): the codes gather's upper bound -- a delta-net mixer's block-input gather issued over a
+     * scratch plane (b_cgb, [pass rows, n_embd], persistent) at the bf16 row (sp_agc, the control) or at the width of the
+     * int8 codes + f32 scales + every head's a|b padded to 32 words (sp_agc2, cgb_w words), so the bf16 rows of a_x.x are
+     * not gathered (both arms leave the same stale rows there: the same bytes in both, only the wire differs). Both share
+     * sp_ag's libr4d instance (the same bound; the row is a launch parameter). */
+    rad_op    sp_agc = 0, sp_agc2 = 0;
+    rad_buf   b_cgb = 0;
+    int64_t   cgb_w = 0;
+    int       cgb_noted = -1;
     bool      sp_on = false;
     /* fn4 KVCAP C1 (15.11.2026, qwen/KV-BOUNDS.md): the most rows one sp_agh launch carries, its declared bound. Both issue
      * sites carry at most a pass or an SP-serial segment (a pipelined piece <= pass_rows; an SP-serial run's T <=
@@ -2318,6 +2328,31 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                 "each rank's quarter of an SP-hc piece, the logits gathered raw)\n",
                         m.sp_agl ? "declared" : "NOT served -- all_gather_rows over the logits did not resolve");
         }
+        if (fn4_env_on("RADIANCE_FN4_CGB") && m.sp_ag && m.pass_rows >= 4) {   /* PF probe CGB (Qwen loop round 90) */
+            const int64_t D = g.n_embd;
+            /* a codes row: D int8 codes (D / 2 words) + D / 128 f32 scales (D / 64 words) + 2 x every value head's a|b in bf16 */
+            m.cgb_w = (D / 2 + D / 64 + 2 * m.gcfg.n_head_v_all + 31) / 32 * 32;
+            if (m.cgb_w % 32 == 0 && m.cgb_w < D) {
+                m.b_cgb = decl_b(b, nm.f("cgb_scratch"), g.act_dtype, {m.pass_rows, D}, RAD_BUF_PERSIST);
+                for (int w = 0; w < 2; ++w) {
+                    const int64_t W = w ? m.cgb_w : D;
+                    (w ? m.sp_agc2 : m.sp_agc) = rw(b, RAD_OP(b, "all_gather_rows",
+                                       RAD_PARAMS(RAD_INT("world_size", g.world), RAD_RANGE("numel", 4 * W, T * D),
+                                                  RAD_STR("dtype", g.dtype), RAD_INT("row", W),
+                                                  RAD_INT("raw", g.wire_exact ? 1 : 0), RAD_INT("overlap", 1)),
+                                       RAD_NOWEIGHTS),
+                                   {m.b_cgb}, {m.b_cgb});
+                }
+            }
+            if (g.rank == 0 && !ctx->shape_probe)
+                fprintf(stderr, "radiance: qwen4exp: PF probe CGB %s (RADIANCE_FN4_CGB; sp_route 65536 = the delta-net mixers' block-input "
+                                "gathers over a %lld-row scratch at the bf16 row of %lld words (control), + 131072 = at the codes row of "
+                                "%lld words (%lld B: int8 codes + f32 scales + %lld heads' a|b), + 262144 = the attention mixers too; "
+                                "WRONG BYTES, timing only)\n",
+                        m.sp_agc && m.sp_agc2 ? "declared" : "NOT declared", (long long)m.pass_rows, (long long)D,
+                        (long long)m.cgb_w, (long long)(2 * m.cgb_w), (long long)m.gcfg.n_head_v_all);
+            if (!m.sp_agc || !m.sp_agc2) { m.sp_agc = m.sp_agc2 = 0; }
+        }
         bool ok = m.sp_rs && m.sp_ag && m.sp_agh;
         const int64_t band = m.hccfg.read_rows > 0 ? m.hccfg.read_rows : T;
         for (Layer& lay : m.layers) {
@@ -3167,6 +3202,17 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     /* SP's collectives on piece p of a_x (the block output; the next block input) and of the wide stream */
     auto rs_p  = [&](int64_t p) { RAD_ISSUE_N(c, m.sp_rs, rn(p) * g.n_embd, brow_slice(m.a_x.x, r0(p), rn(p), g.n_embd), RAD_NONE); };
     auto ag_p  = [&](int64_t p) { RAD_ISSUE_N(c, m.sp_ag, rn(p) * g.n_embd, brow_slice(m.a_x.x, r0(p), rn(p), g.n_embd), RAD_NONE); };
+    /* PF probe CGB (Qwen loop round 90; sp_route bit 65536 on, 131072 the codes row, 262144 the attention mixers too; WRONG
+     * BYTES, timing only): the next mixer's block-input gather of piece p over the scratch instead of a_x.x, where the next
+     * layer is a delta net (or any mixer with 262144); every other gather is today's. cgb_n counts the probe's gathers. */
+    const int cgb = m.sp_agc && m.sp_agc2 ? (int)((fn4_sproute_flag().load(std::memory_order_relaxed) >> 16) & 7) : 0;
+    int cgb_n = 0;
+    auto agm_p = [&](int64_t p, const Layer* nx) {
+        if (!(cgb & 1) || !nx || (nx->full && !(cgb & 4)) || rn(p) > m.pass_rows) { ag_p(p); return; }
+        const int64_t W = (cgb & 2) ? m.cgb_w : g.n_embd;
+        RAD_ISSUE_N(c, (cgb & 2) ? m.sp_agc2 : m.sp_agc, rn(p) * W, brow_slice(m.b_cgb, 0, rn(p), g.n_embd), RAD_NONE);
+        ++cgb_n;
+    };
     auto agh_p = [&](int64_t p) {
         const int64_t HN = m.hccfg.hc * g.n_embd;
         if (!sp_agh_fits(c, m, rn(p))) return;   /* fn4 KVCAP C1 */
@@ -3647,7 +3693,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                 if (sp_pm(p, spN)) hrm(nx->hc_mix, p, ss_ffn && !projected, spN);
                 else bi_read(c, m, nx->hc_mix, T, hq0m(p, spN), hqnm(p, spN), ss_ffn && !projected);
                 bt_rd(c, m, r0(p), rn(p), "rd_mix", (int)lnx, false);   /* lane 1 holds the last piece's rows only */
-                if (sp_pm(p, spN)) on1(true, [&] { ag_p(p); });   /* fn4 SP-hc: the next block's input, every quarter */
+                if (sp_pm(p, spN)) on1(true, [&] { agm_p(p, nx); });   /* fn4 SP-hc: the next block's input, every quarter (PF probe CGB) */
             }
         }
         if (cut) {   /* every write on lane 0 and lane 1 joined (the last write waited) */
@@ -3716,6 +3762,14 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
             for (int64_t p = 0; p < K; ++p)
                 if (sp_pm(p, spN)) nx->hc_mix.codes(c, r0(p), rn(p));
         }
+    }
+    /* PF probe CGB: once a value, how many block-input gathers of this step took the scratch */
+    if (cgb && g.rank == 0 && m.cgb_noted != cgb) {
+        m.cgb_noted = cgb;
+        fprintf(stderr, "radiance: qwen4exp: PF probe CGB (sp_route bits %d): a %lld-row step's %d mixer block-input gathers over the "
+                        "scratch at %lld words a row (%s mixers; the rest today's); WRONG BYTES, timing only\n",
+                cgb << 16, (long long)T, cgb_n, (long long)((cgb & 2) ? m.cgb_w : g.n_embd),
+                (cgb & 4) ? "delta-net and attention" : "delta-net");
     }
     /* qfn-on-ds P2S note (F50): once a change of (mode, layers paired) */
     if (pair_sp && g.rank == 0 && m.pair_noted != 1000 * (pmode + 1) + p2s_n) {
@@ -4674,7 +4728,11 @@ int fn4_switch_impl(const char* name, int value) {
         return 1;
     }
     if (name && std::strcmp(name, "sp_route") == 0) {   /* fn4 SP-route (qwen/prefill; RADIANCE_FN4_SP_ROUTE declares bit 1); bits 2 / 4: PF probes */
-        if (value < 0 || value > 65535) return -1;   /* 32768: lever QRS (the QSA indexer's windows a quarter a rank + gathers; the same bytes; RADIANCE_FN4_QRS=1 declares); 16384: PF probe QSP (a > 256-row step's QSA score + select twice; the same bytes; lever QRS's bound); 8192: lever HCP (a prefill segment past the first interval reads its connections at a full piece's K split, op_read_sp; other bytes for partial pieces / tail and hit steps); bit 16: SPO-tail, 32: PF-ORDER, 64: PF probe ATP (attention twice), 128: PF probe X3P (EXL3 experts twice), 256: PF probe NOWAIT (lane 0 never waits for lane 1 in a pipelined step; wrong bytes), 512: lever PSP (the partial last piece SP + P2S's partial pair; the same bytes), 1024: lever MSP (a mid-chunk MTP history pass's per-row work a piece a rank + the block input gathered; the same bytes; RADIANCE_FN4_MSP=1 declares), 2048: with 1024, MSP's embedding by a raw reduce-scatter onto the rank's piece instead of the all-reduce (the same bytes), 4096: lever GPF (a two-piece step's mixer a piece at a time only where its last piece is wider than 64 rows; other bytes for (R, <= 64)-row steps) */
+        /* 65536 / 131072 / 262144: PF probe CGB (Qwen loop round 90; RADIANCE_FN4_CGB=1 declares; 131072 / 262144 only with 65536):
+         * the delta-net (262144: every) mixers' block-input gathers over a scratch at the bf16 row / the codes row; WRONG BYTES */
+        if (value < 0 || value > 524287) return -1;
+        if (((value >> 16) & 7) && (!(value & 65536) || !qwen4exp_fp8::fn4_env_on("RADIANCE_FN4_CGB"))) return -1;
+        /* 32768: lever QRS (the QSA indexer's windows a quarter a rank + gathers; the same bytes; RADIANCE_FN4_QRS=1 declares); 16384: PF probe QSP (a > 256-row step's QSA score + select twice; the same bytes; lever QRS's bound); 8192: lever HCP (a prefill segment past the first interval reads its connections at a full piece's K split, op_read_sp; other bytes for partial pieces / tail and hit steps); bit 16: SPO-tail, 32: PF-ORDER, 64: PF probe ATP (attention twice), 128: PF probe X3P (EXL3 experts twice), 256: PF probe NOWAIT (lane 0 never waits for lane 1 in a pipelined step; wrong bytes), 512: lever PSP (the partial last piece SP + P2S's partial pair; the same bytes), 1024: lever MSP (a mid-chunk MTP history pass's per-row work a piece a rank + the block input gathered; the same bytes; RADIANCE_FN4_MSP=1 declares), 2048: with 1024, MSP's embedding by a raw reduce-scatter onto the rank's piece instead of the all-reduce (the same bytes), 4096: lever GPF (a two-piece step's mixer a piece at a time only where its last piece is wider than 64 rows; other bytes for (R, <= 64)-row steps) */
         if ((value & 1) && !qwen4exp_fp8::fn4_env_on("RADIANCE_FN4_SP_ROUTE")) return -1;
         qwen4exp_fp8::fn4_sproute_flag().store(value, std::memory_order_relaxed);
         rad::arch::fn4_attprobe_flag().store((value & 64) ? 1 : 0, std::memory_order_relaxed);

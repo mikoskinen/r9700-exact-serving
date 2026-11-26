@@ -1595,8 +1595,10 @@ inline const int32_t* batch_cu_h(const RadBatch* b) {
 /* lever VBA: the decode sequences' rows when they are UNEVEN (two depths or more) and VBA is on: q[s] = cu[s+1] - cu[s]
  * for s < D (the host boundaries, batch_cu_h); false (today's uniform paths) otherwise */
 inline bool vba_uneven(const RadBatch* b, int64_t D, int64_t DT, std::vector<int64_t>* q) {
+    /* the flag and the depth first: with VBA off no step looks the batch up (Qwen loop round 90; QUEUE Q178's note) */
+    if (fn4_vba_flag().load(std::memory_order_relaxed) <= 0 || !b || D <= 1) return false;
     const int32_t* const cu = batch_cu_h(b);
-    if (fn4_vba_flag().load(std::memory_order_relaxed) <= 0 || !b || D <= 1 || !cu) return false;
+    if (!cu) return false;
     if (DT % D == 0) {
         bool even = true;
         for (int64_t s = 0; s < D && even; ++s) even = cu[s + 1] - cu[s] == DT / D;

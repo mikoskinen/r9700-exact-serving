@@ -13707,6 +13707,123 @@ TEST(flashnext_mxa_joins_the_delta_nets_piece_1_gather_at_its_in_projection_and_
     unsetenv("RADIANCE_FN4_GATHER_INV");
 }
 
+/* PF probe CGB (Qwen loop round 90; RADIANCE_FN4_CGB=1 declares, sp_route bits 65536 / 131072 / 262144; WRONG BYTES, timing
+ * only): the codes gather's upper bound. A 4,096-row step (K 2) under hc_sp 2 + P2S (moe_pair 1), ranks 0 / 3, at sp_route 0
+ * twice (control) and 65536 / 196608 / 327680 / 458752: no race, no failed step; lane 0 = today's list word for word; lane 1 =
+ * today's list except X of its all_gather_rows over a_x.x, each now the probe's op over the scratch at offset 0 with a piece's
+ * rows and numel = rows x n_embd (65536, 327680) or x cgb_w (196608, 458752); X the same at both widths, > 0, and larger with
+ * 262144 (the attention mixers too). cgb_w = the codes row (n_embd / 2 + n_embd / 64 + 2 x value heads, padded to 32 words).
+ * NEGATIVE CONTROLS: without RADIANCE_FN4_CGB the declare has no probe op or scratch and the switch refuses 65536; with it,
+ * 131072 without 65536 and a value past 524287 are refused. */
+TEST(flashnext_cgb_probe_moves_only_mixer_gathers_onto_the_scratch_and_no_race) {
+    setenv("RADIANCE_FN4_SPHC", "1", 1);
+    setenv("RADIANCE_FN4_P2X", "1", 1);
+    setenv("RADIANCE_FN4_GATHER_INV", "1", 1);
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    const int64_t T = 4096;
+    auto decl = [&](RadBuilder& b, int rank) {
+        b.encs = { { "draft_head", u2_head() } };
+        RadBuildCtx ctx = q4_ctx(rank, 4);
+        ctx.max_tok = T;
+        ctx.max_mixed_tok = 2048;
+        return stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, &meta, &ctx); });
+    };
+    auto unpin = [](qwen4exp_fp8::Model& m) {
+        rad_dev_free(m.pipe_cu_h, RAD_MEM_HOST_PINNED);
+        m.pipe_cu_h = nullptr;
+        m.pipe_cu_tried = false;
+    };
+    unsetenv("RADIANCE_FN4_CGB");
+    {   /* NEGATIVE CONTROL: unset = nothing declared, the bit refused */
+        RadBuilder b;
+        REQUIRE_EQ(decl(b, 0), RAD_OK);
+        qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+        CHECK(m.sp_on);
+        CHECK_EQ(m.sp_agc, 0u);
+        CHECK_EQ(m.sp_agc2, 0u);
+        CHECK_EQ(m.b_cgb, 0u);
+        CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 65536), -1);
+        unpin(m);
+    }
+    setenv("RADIANCE_FN4_CGB", "1", 1);
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 131072), -1);
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 524288), -1);
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 0), 1);
+    auto sig = [](const RadBuilder& b, const RecIssue& i) {
+        const RecOp* o = b.op_of(i.op);
+        std::string t = (o ? o->op : "<null>") + " n" + std::to_string(i.n);
+        for (const RadOperand& d : i.opd)
+            t += " " + std::to_string((int)d.kind) + ":" + std::to_string(d.handle) + "@" + std::to_string(d.offset) + "x" +
+                 std::to_string(d.rows);
+        return t;
+    };
+    int xg = -1, xa = -1;
+    for (int rank = 0; rank < 4; rank += 3) {
+        std::vector<std::string> ref0;
+        std::vector<RecIssue> ref1;
+        bool have = false;
+        for (int sr : { 0, 0, 65536, 196608, 327680, 458752 }) {
+            RadBuilder b;
+            REQUIRE_EQ(decl(b, rank), RAD_OK);
+            qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+            REQUIRE(m.pipe_on);
+            REQUIRE(m.sp_on);
+            REQUIRE(m.sp_agc != 0 && m.sp_agc2 != 0 && m.b_cgb != 0);
+            const int64_t D = m.g.n_embd;
+            CHECK_EQ(m.cgb_w, (D / 2 + D / 64 + 2 * m.gcfg.n_head_v_all + 31) / 32 * 32);
+            CHECK(m.cgb_w % 32 == 0 && m.cgb_w < D);
+            qwen4exp_fp8::fn4_sp_flag().store(2);
+            qwen4exp_fp8::fn4_pair_flag().store(1);
+            REQUIRE_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", sr), 1);
+            const auto pf = kit(b, {}, { T }, T);
+            const auto v = run_passes(b, qwen4exp_fp8::step, { pf.get() }, rank, 4);
+            qwen4exp_fp8::fn4_sproute_flag().store(0);
+            qwen4exp_fp8::fn4_pair_flag().store(0);
+            qwen4exp_fp8::fn4_sp_flag().store(0);
+            CHECK_PASSES(b, v);
+            const RadCtx& c = *v[0];
+            CHECK(c.step_fail.empty());
+            CHECK_EQ(races(b, c), 0);
+            std::vector<std::string> l0;
+            std::vector<RecIssue> l1;
+            for (const RecIssue& i : c.issues) {
+                if ((i.lane & 1) == 0) l0.push_back(sig(b, i));
+                else l1.push_back(i);
+            }
+            unpin(m);
+            if (!have) { ref0 = l0; ref1 = l1; have = true; continue; }
+            CHECK(l0 == ref0);   /* lane 0: today's ops in today's order, every arm */
+            REQUIRE_EQ(l1.size(), ref1.size());
+            const bool wide = (sr & 131072) != 0;
+            const int64_t W = wide ? m.cgb_w : D;
+            int X = 0, bad = 0;
+            for (size_t x = 0; x < l1.size(); ++x) {
+                if (sig(b, l1[x]) == sig(b, ref1[x])) continue;
+                const RecIssue& was = ref1[x];
+                const RecIssue& now = l1[x];
+                const bool was_ag = was.op == m.sp_ag && !was.opd.empty() && was.opd[0].handle == m.a_x.x;
+                const bool now_cg = now.op == (wide ? m.sp_agc2 : m.sp_agc) && !now.opd.empty() && now.opd[0].handle == m.b_cgb &&
+                                    now.opd[0].offset == 0 && now.opd[0].rows > 0 && now.opd[0].rows <= m.pass_rows &&
+                                    now.n == now.opd[0].rows * W && was.n == now.opd[0].rows * D;
+                if (was_ag && now_cg) ++X; else ++bad;
+            }
+            CHECK_EQ(bad, 0);
+            if (sr == 0) CHECK_EQ(X, 0);   /* control */
+            if (sr == 65536 || sr == 196608) { CHECK(X > 0); if (xg < 0) xg = X; CHECK_EQ(X, xg); }
+            if (sr == 327680 || sr == 458752) { CHECK(X > xg); if (xa < 0) xa = X; CHECK_EQ(X, xa); }
+            fprintf(stderr, "    cgb: rank %d sp_route %d: %d of %zu lane-1 issues moved onto the scratch at %lld words (%d other changes)\n",
+                    rank, sr, X, l1.size(), (long long)W, bad);
+        }
+    }
+    CHECK(xg > 0);
+    CHECK(xa > xg);
+    unsetenv("RADIANCE_FN4_CGB");
+    unsetenv("RADIANCE_FN4_SPHC");
+    unsetenv("RADIANCE_FN4_P2X");
+    unsetenv("RADIANCE_FN4_GATHER_INV");
+}
+
 /* qfn-on-ds lever PSP (Qwen loop round 19): sp_route bit 512 lets a pipelined step's PARTIAL last piece take SP, so P2S pairs it
  * with the full piece before it. A 2,560-row step of one sequence = a 2,048-row piece + a 512-row partial one, at moe_pair 1
  * under hc_sp 2: at sp_route 0 (control) the partial piece keeps today's whole forms (two routed passes, 2,048 + 512 rows; no
