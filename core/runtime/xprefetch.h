@@ -25,12 +25,15 @@
  * the step that restored its entries. */
 #pragma once
 #include <cstdint>
+#include <cstdlib>
 
 namespace rad {
 
 constexpr int kXpSlots    = 2;    /* copies a layer: the link fits about two units between the marks */
+constexpr int kXpSlotsMax = 6;    /* RADIANCE_XP_SLOTS's ceiling: the layout of records, mailboxes and done words */
 constexpr int kXpGroups   = 3;
-constexpr int kXpMaxRows  = 16;   /* decode passes; a wider pass makes no prediction */
+constexpr int kXpRows     = 16;   /* decode passes; a wider pass makes no prediction (RADIANCE_XP_ROWS raises it) */
+constexpr int kXpMaxRows  = 64;   /* RADIANCE_XP_ROWS's ceiling: the logits buffer and the plan's candidates */
 constexpr int kXpMaxK     = 16;
 constexpr int kXpMaxNe    = 512;
 constexpr int kXpMaxPools = 4;
@@ -51,7 +54,7 @@ struct XpJob {
 };
 /* A group's mailbox, in pinned host memory: xp_plan writes the jobs, then `seq`. */
 struct XpBox {
-    XpJob             jobs[kXpSlots];
+    XpJob             jobs[kXpSlotsMax];
     int32_t           n;
     volatile uint32_t seq;
 };
@@ -64,14 +67,34 @@ struct XpStats {
     unsigned int copied, routed, planned, pad;
 };
 
+/* Copies a layer: RADIANCE_XP_SLOTS=N (1..kXpSlotsMax, read once), unset = kXpSlots. The ring holds
+ * kXpGroups x this many units. */
+inline int xp_slots() {
+    static const int n = [] {
+        const char* e = std::getenv("RADIANCE_XP_SLOTS");
+        const int v = e && *e ? std::atoi(e) : 0;
+        return v >= 1 && v <= kXpSlotsMax ? v : kXpSlots;
+    }();
+    return n;
+}
+/* The widest pass that is predicted for: RADIANCE_XP_ROWS=N (1..kXpMaxRows, read once), unset = kXpRows. */
+inline int xp_rows() {
+    static const int n = [] {
+        const char* e = std::getenv("RADIANCE_XP_ROWS");
+        const int v = e && *e ? std::atoi(e) : 0;
+        return v >= 1 && v <= kXpMaxRows ? v : kXpRows;
+    }();
+    return n;
+}
+
 /* Device bytes the prefetch takes for `layers` routed layers with largest expert unit `unit` bytes:
  * the ring and its side buffers (exactly what Ctx::xp_open allocates), each rounded to the card's
  * 2 MiB allocation grain. */
 inline int64_t xp_device_bytes(int64_t unit, int64_t layers) {
     constexpr int64_t kGrain = (int64_t)2 << 20;
     auto grains = [](int64_t b) { return (b + kGrain - 1) / kGrain * kGrain; };
-    const int64_t ring  = (int64_t)kXpGroups * kXpSlots * unit;
-    const int64_t small = (int64_t)sizeof(XpRec) * kXpGroups * kXpSlots + 4 * kXpGroups + (int64_t)sizeof(XpStats) +
+    const int64_t ring  = (int64_t)kXpGroups * xp_slots() * unit;
+    const int64_t small = (int64_t)sizeof(XpRec) * kXpGroups * kXpSlotsMax + 4 * kXpGroups * kXpSlotsMax + (int64_t)sizeof(XpStats) +
                           4 * (int64_t)kXpGroups * kXpMaxRows * kXpMaxNe + layers * kXpMaxNe * kXpParts * 8 +
                           layers * kXpMaxNe * 4;
     return grains(ring) + grains(small);
@@ -81,10 +104,15 @@ inline int64_t xp_device_bytes(int64_t unit, int64_t layers) {
 
 extern "C" int rad_xp_logits_launch(const uint16_t* h, const uint16_t* w, float* logits, uint32_t rows,
                                     uint32_t n_embd, uint32_t ne, void* stream);
+/* The wide form: rows <= kXpMaxRows, n_embd % 256 == 0 and <= 8192, the projection bf16 or f32 (w_f32). */
+extern "C" int rad_xp_logits2_launch(const uint16_t* h, const void* w, int w_f32, float* logits, uint32_t rows,
+                                     uint32_t n_embd, uint32_t ne, void* stream);
+/* score: RAD_XP_SCORE_* (0 = softmax as before); bias: f32 [ne] added to the score for the choice, or
+ * null; slots: copies to plan (1..kXpSlotsMax). */
 extern "C" int rad_xp_plan_launch(const float* logits, uint32_t rows, uint32_t ne, uint32_t k,
                                   void** const* map, const int32_t* place, const int32_t* cnt,
                                   rad::XpPools pools, uint64_t ring, uint64_t ring_stride, rad::XpRec* rec,
                                   int32_t* nrec, rad::XpBox* box, uint32_t seq, rad::XpStats* stats,
-                                  void* stream);
+                                  int score, const float* bias, int slots, void* stream);
 extern "C" int rad_xp_step_launch(const rad::XpRec* rrec, const int32_t* rn, const rad::XpRec* prec,
                                   const int32_t* pn, const uint32_t* done, uint32_t seq, void* stream);
