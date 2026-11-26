@@ -73,6 +73,9 @@ struct Engine::Rank {
     /* Lever TFL (tp8 loop P134): the tail units PEL's leave filled in and the body units it dropped for them (swapped back
      * behind the prompt's last tail); both empty otherwise. */
     std::vector<int32_t> tfl_in, tfl_out;
+    /* Lever IFL's quantity (tp8 loop R114, log only, every mode): the arena lent-slot fills this rank's dispatches issued behind
+     * passes while lever PRB held the body (units, bytes; reset at each entry, read at LEAVE with the ranks parked). */
+    int64_t ifl_fills = 0, ifl_fill_bytes = 0;
     /* prefill15 T2 (RADIANCE_PP_PRB_WINDOW): this rank's swap windows, oldest first (Engine::prbw_note adds, the rank thread fills
      * passes and prints), the pass / wait mark events (rank thread), the window the pass in flight belongs to. */
     std::mutex prbw_mu;
