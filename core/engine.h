@@ -44,6 +44,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -514,7 +515,22 @@ private:
     int  kvram_slot_agree(int64_t* tokens);   /* tp8 pair: both nodes the smaller slot cache (net kKvramCap) */
     void kvram_verify(const char* when);
     KvramResidency kvram_;
-    std::vector<int32_t> kvram_words_[RAD_PP_MAX_LANES];
+    /* tp8 loop D143 (FINDINGS DECODE NOTE 11:08 26.11.): the leader's residency records not yet in a SENT frame, in kvram_step
+     * order (the order the leader applied them). Every frame takes all of them when it is sent -- a held frame (a leader head in
+     * segments, pp_ship_hold) at its release, not when it was made -- so the follower applies them in the leader's order: a
+     * whole head issued between a segmented head's segments carries that step's records ahead of its own. Each list's spare
+     * header word carries its step's order (seq) for the follower's count. RADIANCE_KVRAM_TEST_MUT=5 (tests only): the order
+     * before -- each frame its own lane's records, a held frame its own at its first segment. */
+    struct KvramWords { int64_t seq = 0; int lane = 0; std::vector<int32_t> w; };
+    std::deque<KvramWords> kvram_q_;
+    int64_t kvram_seq_ = 0;
+    int64_t kvram_q_frames_ = 0, kvram_q_steps_ = 0, kvram_q_moved_ = 0;   /* leader: frames with records, steps' records sent, of
+                                                                              them in another lane's (earlier) frame */
+    int64_t kvram_fol_seq_ = 0, kvram_fol_lists_ = 0, kvram_fol_ooo_ = 0;  /* follower: newest seq applied, lists applied, lists
+                                                                              older than one applied before them */
+    bool    pp_frame_held_ = false;   /* pp_frame builds a held frame (pp_ship_hold): no records taken there (D143) */
+    /* the leader: the records a frame of `lane` carries, appended to `out` in the leader's order (D143) */
+    void kvram_take_words(int lane, std::vector<int32_t>* out);
     int64_t kvram_steps_ = 0, kvram_bad_ = 0, kvram_verified_ = 0;
     /* tp8 loop D138 (reads only): the step thread's KVRAM work (kvram_step: the records' walk + their launches on every rank) */
     int64_t kvram_host_ns_ = 0, kvram_host_max_ns_ = 0, kvram_host_n_ = 0;

@@ -33,7 +33,9 @@
  *                               prefill chunks)
  *   RADIANCE_KVRAM_TEST_MUT=K   tests only: 1 skip a promotion's copy, 2 skip the clear of freed
  *                               blocks, 3 the writer skips the mirror (libref), 4 the follower skips
- *                               the leader's records (negative controls)
+ *                               the leader's records, 5 each step frame carries only its own lane's
+ *                               records and a held frame (leader head segments) takes them when made,
+ *                               not when sent -- the order before tp8 loop D143 (negative controls)
  */
 #pragma once
 #include <cstdint>
