@@ -128,8 +128,12 @@ constexpr int kPrbXFelArmed = 256;
  * before it, so the victims cross the link while the later body layers compute instead of after the whole body (START 61: FEL's
  * cone waited ~60 ms for its first layer's copies behind a 72-ms body; the 3,489-row body of a spanned 16k is 148 ms). */
 constexpr int kPrbXFrl = 1024;
+/* + 2048 (with 1024 and 256): the cone segment of a last pass the prefill stager would arm keeps its stager (it walks from L: the
+ * cone's units still pooled after the leave are staged, the victims already back are not); without it the cone runs unarmed as
+ * FEL's (START 61 E: FEL armed +46 / +89 ms at 64k / 130k with the cone read in place). */
+constexpr int kPrbXFrlArm = 2048;
 /* fel_mode's flags */
-constexpr int kFelOn = 1, kFelFill = 2, kFelArmed = 4, kFelRoll = 8;
+constexpr int kFelOn = 1, kFelFill = 2, kFelArmed = 4, kFelRoll = 8, kFelConeArm = 16;
 
 /* The flags in force: RADIANCE_PP_FOL_EARLY_LEAVE at the follower's start wins when set (1 = FEL, 2 = + the cone fill, 3 = + the
  * passes the prefill stager would arm, which then run unarmed: the 64k / 130k last pass, a spanned 16k's), else pp_prb_x's bits
@@ -137,8 +141,9 @@ constexpr int kFelOn = 1, kFelFill = 2, kFelArmed = 4, kFelRoll = 8;
 inline int fel_mode(int env_mode, int prb_x) {
     if (env_mode > 0) return env_mode == 1 ? kFelOn : env_mode == 2 ? kFelOn | kFelFill : kFelOn | kFelFill | kFelArmed;
     if (prb_x <= 0 || !(prb_x & kPrbXFel)) return 0;
-    return kFelOn | ((prb_x & kPrbXFelFill) ? kFelFill : 0) | ((prb_x & kPrbXFelArmed) ? kFelArmed : 0) |
-           ((prb_x & kPrbXFrl) ? kFelRoll : 0);
+    const bool roll = (prb_x & kPrbXFrl) != 0, armed = (prb_x & kPrbXFelArmed) != 0;
+    return kFelOn | ((prb_x & kPrbXFelFill) ? kFelFill : 0) | (armed ? kFelArmed : 0) | (roll ? kFelRoll : 0) |
+           (roll && armed && (prb_x & kPrbXFrlArm) ? kFelConeArm : 0);
 }
 
 /* Lever FRL's parts of a last pass [h0, t) with PRB's body end L: [h0, b1), [b1, b2), .., [bk, L) at the declared boundaries

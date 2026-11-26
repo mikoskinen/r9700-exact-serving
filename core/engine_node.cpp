@@ -3234,11 +3234,13 @@ int Engine::follower_loop() {
          * card as their copies land in layer order instead of in place */
         const int fel_m = prb_mode_ && prb_on_ && prb_exit_now_ ? fel_now() : 0;
         bool fel = false;
+        bool fel_cone_arm = false;   /* lever FRL + 2048 (tp8 loop R114): the cone segment of an armed last pass keeps its stager */
         if (fel_m > 0) {
             const bool lone = b->phase == RAD_PHASE_PREFILL && b->n_tok_decode == 0;
             /* would fol_arena_step arm the stager for this lone pass run whole (lever FAL bit 2)? then it runs as before, unless
              * kFelArmed (it then runs unarmed: its stage flag below is off) */
             const bool armed = lone && fol_would_arm(b);
+            fel_cone_arm = armed && (fel_m & kFelConeArm) != 0;
             const int L = (int)prb_layers_;
             const bool declared = std::find(segs.begin(), segs.end(), (int32_t)L) != segs.end();
             fel = fel_splits(fel_m, prb_on_, prb_exit_now_, lone, split, armed, declared, pass_h0, L, pass_t);
@@ -3528,7 +3530,9 @@ int Engine::follower_loop() {
              * only for a lone prefill pass run whole */
             if (fola_ & 1) {
                 /* lever FEL's two segments run unarmed (!fel); lever FSA's fsa_id is 0 for them (a FEL pass is not `split`) */
-                const bool stage = (fola_ & 2) && !split && !fel && b->phase == RAD_PHASE_PREFILL && b->n_tok_decode == 0;
+                /* lever FRL + 2048: an armed last pass's cone segment [L, t) arms as the whole pass would (its stager walks from L) */
+                const bool stage = (fola_ & 2) && !split && (!fel || (fel_cone_arm && parts[k].first >= (int)prb_layers_)) &&
+                                   b->phase == RAD_PHASE_PREFILL && b->n_tok_decode == 0;
                 if (const int fa = fol_arena_step(b, stage, fsa_id, k + 1 < parts.size()); fa < 0) {
                     pp_link_->fail(fmt("the follower could not set step %d's arena level: %s", sstep, rad_strerror(fa)));
                     return fail_loop(fa);

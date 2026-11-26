@@ -3419,6 +3419,13 @@ TEST(lever_frl_parts_and_the_rolled_leave_restore_the_residency_by_address) {
     CHECK_EQ(rad::fel_mode(0, 1403), kFelOn | kFelArmed | kFelRoll);     /* + 256 */
     CHECK_EQ(rad::fel_mode(0, 1915), kFelOn | kFelArmed | kFelRoll);     /* + 512 (IFL: not FEL's) */
     CHECK_EQ(rad::fel_mode(1, 1147), kFelOn);                            /* the start's env wins */
+    using rad::kFelConeArm;
+    CHECK_EQ(rad::kPrbXFrlArm, 2048);
+    CHECK_EQ(rad::fel_mode(0, 3451), kFelOn | kFelArmed | kFelRoll | kFelConeArm);   /* 1403 + 2048 */
+    CHECK_EQ(rad::fel_mode(0, 3963), kFelOn | kFelArmed | kFelRoll | kFelConeArm);   /* + IFL */
+    CHECK_EQ(rad::fel_mode(0, 59 + 64 + 1024 + 2048), kFelOn | kFelRoll);           /* no 256: no armed pass, nothing to keep */
+    CHECK_EQ(rad::fel_mode(0, 59 + 64 + 256 + 2048), kFelOn | kFelArmed);           /* no roll: FEL's unarmed cone */
+    CHECK_EQ(rad::fel_mode(0, 2048), 0);
     using PP = std::vector<std::pair<int, int>>;
     const std::vector<int32_t> segs = { 22, 12, 20, 14, 16, 18, 24 };    /* RADIANCE_PP_SEG_LAYERS=2 at 10,31, any order */
     CHECK(rad::fel_parts(kFelOn, 10, 20, 31, segs) == (PP{ { 10, 20 }, { 20, 31 } }));   /* FEL: two parts */
