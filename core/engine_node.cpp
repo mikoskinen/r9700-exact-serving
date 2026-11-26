@@ -2600,6 +2600,61 @@ int Engine::pp_node_idle_open(std::unique_ptr<PpNodeIdle>* own) {
     return 1;
 }
 
+/* tp8 loop R109 (lever FAL, engine.h): a follower pass takes the leader's arena rule (Engine::arena_step's level, its loan taken
+ * back first); with `stage`, the level's ring arms the prefill stager as a leader's full-plan or span-level step would (no lever
+ * SA / SP pick, no next-step early layers: the follower does not know the next frame). Every rank thread is parked. */
+int Engine::fol_arena_step(const RadBatch* b, bool stage) {
+    if (arena_rows_.size() <= 1 || !b) return RAD_OK;
+    int64_t need = b->enc ? INT64_MAX : std::max<int64_t>(b->n_tok, (int64_t)b->n_seq * (1 + std::max(cfg_.n_spec, 0)));
+    if (!b->enc && arena_dec_max_ > 0) need = std::max<int64_t>(need, arena_dec_max_);   /* the leader's decode rung (arena_d0 0) */
+    const int level = arena_level(need);
+    const uint64_t now = rad_mono_ns();
+    arena_last_ = arena_rows_[(size_t)level];
+    if (arena_last_ >= arena_floor_) { arena_floor_ = arena_last_; arena_floor_ns_ = now; }
+    ++fola_passes_;
+    if (level != 0) ++fola_small_;
+    bool armed = false;
+    for (auto& r : ranks_) {
+        const int64_t allow = r->arena_lent[(size_t)level];
+        if (r->mover.loan(Mover::kLendArena) > allow || r->mover.loan_held(Mover::kLendArena) > allow) {
+            RAD_TRY(rad_dev_set(r->device));
+            const int st = r->mover.reclaim(Mover::kLendArena, allow, &r->heat);
+            if (st < 0) {
+                RAD_ERR("follower rank %d: taking the arena back from the expert slab for a %lld-token pass (lever FAL): %s",
+                        r->index, (long long)b->n_tok, rad_strerror(st));
+                return st;
+            }
+            if (r->index == 0) ++fola_reclaims_;
+        }
+        RAD_TRY(r->ctx.set_level(level));
+        char* const ring = !stage ? nullptr
+                         : level == 0 ? r->stager.ring_full()
+                         : arena_last_ == arena_span_rows_ && r->arena_low_off >= 0 ? r->stager.ring_low() : nullptr;
+        r->stager.set_ring(ring);
+        r->stager.set_short(false, 0);
+        r->stager.set_full(level == 0 && ring != nullptr, 0, false);
+        r->stager.set_next_prefill(false);
+        if (r->index == 0 && ring && r->stager.enabled() && b->n_tok >= r->stager.min_rows()) armed = true;
+    }
+    if (armed) ++fola_armed_;
+    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    return RAD_OK;
+}
+
+void Engine::fola_line(const char* when) {
+    if (!fola_ || ranks_.empty()) return;
+    const Rank& r0 = *ranks_[0];
+    const LentStats ls = r0.mover.lent_stats();
+    const int a = Mover::kLendArena;
+    RAD_INFO("follower arena (lever FAL, RADIANCE_PP_FOL_ARENA=%d, tp8 loop R109) %s: %lld passes at the leader's level rule, %lld of "
+             "them below the full plan, %lld took the lent arena back first, %lld lone prefill passes armed the prefill stager; "
+             "%lld lend ticks; rank 0's arena loan now %s, %lld slots of it offered to the slab, %lld holding expert units "
+             "(%llu fills, %llu dropped by recalls)", fola_, when, (long long)fola_passes_, (long long)fola_small_,
+             (long long)fola_reclaims_, (long long)fola_armed_, (long long)fola_ticks_, humanb(r0.mover.loan(a)).c_str(),
+             (long long)ls.covered[a], (long long)ls.held[a], (unsigned long long)ls.fills[a],
+             (unsigned long long)ls.drop_recall[a]);
+}
+
 int Engine::follower_loop() {
     if (rad_dev_set(ranks_[0]->device) < 0) RAD_ERR("follower loop: could not bind rank 0's device");
     rad::StallWatch watch("follower", 20000);
@@ -2681,6 +2736,26 @@ int Engine::follower_loop() {
      * with it, in order). The segment boundary saves and restores the pass's live set on each rank (the stage ops' loop
      * mode), so a pass between segments may use the arena freely. RADIANCE_PP_SEG_AHEAD (default 1): segments queued on the
      * card ahead of the running one; RADIANCE_PP_SEG_TEST_WAIT_MS (host tests): wait that long for a frame at each gap. */
+    /* tp8 loop R109 (lever FAL, engine.h): RADIANCE_PP_FOL_ARENA=1 / 3 at this follower's start */
+    fola_ = 0;
+    if (const char* v = std::getenv("RADIANCE_PP_FOL_ARENA"); v && *v) {
+        const int x = std::atoi(v);
+        if (x == 1 || x == 3) {
+            fola_ = x;
+            if (arena_rows_.size() <= 1)
+                RAD_INFO("follower: RADIANCE_PP_FOL_ARENA=%d (lever FAL, tp8 loop R109) has nothing to do here: the arena has one "
+                         "level and lends nothing", x);
+            else
+                RAD_INFO("follower: RADIANCE_PP_FOL_ARENA=%d (lever FAL, tp8 loop R109) -- every pass takes the leader's arena "
+                         "level rule (its rows; the lent arena taken back first) and the arena is lent to the expert slab after "
+                         "passes while they stay small (%s at %lld-token passes on rank 0)%s", x,
+                         humanb(ranks_[0]->arena_lent.size() > 1 ? ranks_[0]->arena_lent[1] : 0).c_str(),
+                         (long long)(arena_rows_.size() > 1 ? arena_rows_[1] : 0),
+                         x == 3 ? "; a lone prefill pass run whole arms the prefill stager with its level's ring" : "");
+        } else if (x != 0) {
+            RAD_WARN("follower: RADIANCE_PP_FOL_ARENA=%s is not taken (0, 1 or 3; tp8 loop R109): today's arena rule", v);
+        }
+    }
     const std::vector<int32_t> segs = pp_segments();
     int64_t seg_rows = 512, seg_ahead = 1, seg_wait_ms = 0;
     int64_t cold_bg_n = 0;   /* tp8 loop P58 (lever CDP): BG lane steps of lone cold prompts' chunks run whole (frame bit 128) */
@@ -3303,6 +3378,15 @@ int Engine::follower_loop() {
                 /* the pass between may have changed what this pass's issue reads */
                 for (auto& r : ranks_) r->stager.set_layer_end(end);
             }
+            /* tp8 loop R109 (lever FAL): this part's arena level (a pass between segments may have taken another); the stager
+             * only for a lone prefill pass run whole */
+            if (fola_ & 1) {
+                const bool stage = (fola_ & 2) && !split && b->phase == RAD_PHASE_PREFILL && b->n_tok_decode == 0;
+                if (const int fa = fol_arena_step(b, stage); fa < 0) {
+                    pp_link_->fail(fmt("the follower could not set step %d's arena level: %s", sstep, rad_strerror(fa)));
+                    return fail_loop(fa);
+                }
+            }
             issue_sched_.store(&ls, std::memory_order_release);
             if (split) pp_set_pass(lane, RAD_PP_PART_SEG, parts[k].first, parts[k].second, band, 0, tband, rband, rkeys);
             else pp_set_pass(lane, RAD_PP_PART_WHOLE, 0, 0, band, 0, tband, rband, rkeys);
@@ -3407,6 +3491,7 @@ int Engine::follower_loop() {
                         RAD_INFO("follower: %lld frames issued ahead waited between a split pass's segments for their X1 "
                                  "(tp8 dev D10 round 2)", (long long)ia_deferred);
                     reserve_line("over the run");
+                    fola_line("over the run");   /* tp8 loop R109 */
                     d33_print("over the run");
                     if (pp_ck_done_[0] + pp_ck_done_[1] > 0)   /* tp8 loop H1 */
                         RAD_INFO("follower: %lld checkpoint restore(s) and %lld save(s) mirrored from the leader's steps, %lld "
@@ -3448,12 +3533,26 @@ int Engine::follower_loop() {
                          "restore chain(s) of %lld entries run from the leader's frames", (long long)pp_tier_frames_[0],
                          (long long)pp_tier_jobs_[0], (long long)pp_tier_frames_[1], (long long)pp_tier_jobs_[1]);
             reserve_line("over the run");
+            fola_line("over the run");   /* tp8 loop R109 */
             loop_status_.store(RAD_OK, std::memory_order_release);
             stopping_.store(true, std::memory_order_release);
             if (barrier_) barrier_->abort();
             return RAD_OK;
         }
         if (!run) continue;
+        /* tp8 loop R109 (lever FAL): the leader's lend rule after a whole frame (never between a split pass's segments: the next
+         * segment would take it back at once); the mover orders a lent slot's fill behind the compute stream's work so far */
+        if (fola_ & 1) {
+            arena_tick(rad_mono_ns());
+            ++fola_ticks_;
+            static uint64_t fola_line_ns = 0;
+            const uint64_t now = rad_mono_ns();
+            if (fola_line_ns == 0) fola_line_ns = now;
+            if (now - fola_line_ns >= 60ull * 1000000000ull) {
+                fola_line_ns = now;
+                fola_line("so far");
+            }
+        }
         /* The host backend runs every launch on this thread's rank; a card's stream is drained by the
          * next step's waits. Nothing else is read back here: the follower samples nothing. */
         ++steps;
