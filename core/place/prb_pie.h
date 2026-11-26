@@ -11,8 +11,11 @@
  * The decisions are pure functions here so the host tests can drive them; Engine::prb_idle_tick / prb_release act on them. */
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <map>
+#include <vector>
 
 namespace rad {
 
@@ -41,6 +44,42 @@ inline bool pie_idle_enters(uint64_t idle_ns, uint64_t since, uint64_t now, bool
  * would leave (prb_exit_step_, the prompt's last chunk; -1 = none), not at that tail release. Draft passes never decide. */
 inline bool pel_leaves_at_head(bool pel_on, bool prb_on, int draft_pass, int exit_step, int step) {
     return pel_on && prb_on && draft_pass == 0 && exit_step >= 0 && step == exit_step;
+}
+
+/* Lever TFL (tp8 loop P134, RADIANCE_PP_PRB_TAIL_FILL=1 with PEL): the fill PEL's leave adds to its swap. `tail` = the units of
+ * layers >= the body's that are pooled and are not PRB's victims (those come back anyway), `body` = the body's resident units
+ * that the leave does not drop anyway (not PRB's own entries). Per slab class as many of each as the other side has: the tail's
+ * lowest layers first (the last tail runs 32 .. 39 in that order, so its first layers' copies land first), the body's coldest
+ * first. Ties keep the unit order. `in` gets the fill's tail units (by layer), `out` the body units dropped for them. */
+struct TflCand { int32_t u; int32_t klass; int32_t layer; float heat; };
+
+inline void tfl_pick(std::vector<TflCand> tail, std::vector<TflCand> body, std::vector<int32_t>* in, std::vector<int32_t>* out) {
+    std::stable_sort(tail.begin(), tail.end(), [](const TflCand& a, const TflCand& c) {
+        return a.layer != c.layer ? a.layer < c.layer : a.u < c.u;
+    });
+    std::stable_sort(body.begin(), body.end(), [](const TflCand& a, const TflCand& c) {
+        return a.heat != c.heat ? a.heat < c.heat : a.u < c.u;
+    });
+    std::map<int32_t, int64_t> room, take;
+    for (const TflCand& b : body) ++room[b.klass];
+    for (const TflCand& t : tail) {
+        int64_t& r = room[t.klass];
+        if (r <= 0) continue;
+        --r;
+        ++take[t.klass];
+        in->push_back(t.u);
+    }
+    for (const TflCand& b : body) {
+        int64_t& k = take[b.klass];
+        if (k <= 0) continue;
+        --k;
+        out->push_back(b.u);
+    }
+}
+
+/* The fill goes back behind the tail of the step PEL left at (lane_tail_issue, once the ranks issued it); never a draft pass. */
+inline bool tfl_back_at_tail(int fill_step, int draft_pass, int step) {
+    return fill_step >= 0 && draft_pass == 0 && step == fill_step;
 }
 
 /* RADIANCE_PP_PRB_IDLE_MS: unset, empty, 0 or not a whole number in 1 .. 600000 = off (0); else the milliseconds in ns. */

@@ -501,7 +501,7 @@ private:
     int        prb_release(const RadBatch* b, bool switches);
     int        prb_follow(const RadBatch* b, int32_t end, bool keep);
     int        prb_enter(const RadBatch* b, int64_t ahead, int how = 0);   /* how: 0 a head release, 1 PIE's idle entry, 2 PIE's top-up */
-    int        prb_leave(const char* why);
+    int        prb_leave(const char* why, int fill_step = -1);   /* fill_step >= 0: lever TFL's fill, back behind that step's tail */
     /* Lever PIE (tp8 loop P132, core/place/prb_pie.h; RADIANCE_PP_PRB_IDLE_MS=N on the leader with RADIANCE_PP_PRB=1): the body
      * entered after N ms with nothing in flight (step_loop_lanes' idle branch); the next head release adopts it (a long prompt's
      * body pass, the body units the arena's recall dropped since topped up) or leaves first. And the swaps' copy line: rank 0's
@@ -519,6 +519,19 @@ private:
     bool       pel_on_ = false;
     int64_t    pel_n_ = 0;
     int        prb_head_issued(const RadBatch* b);
+    /* Lever TFL (tp8 loop P134, RADIANCE_PP_PRB_TAIL_FILL=1 on the leader, with PEL): PEL's leave also copies in the tail
+     * layers' units that were pooled before the entry (PRB's leave restores only its victims), each class's coldest resident
+     * body units dropped for them, so the prompt's last tail reads layers >= prb_layers_ from the card; the fill swaps back
+     * at the first release or idle tick after that tail's issue (lane_tail_issue -> prb_tail_issued; the swap's gate orders
+     * its copies behind the tail's kernels) once the leave's copy line is read, at the next entry, or 3 s idle after it. */
+    bool       tfl_on_ = false;
+    int        tfl_step_ = -1;            /* the step whose tail issue swaps the fill back; -1 = no fill out */
+    uint64_t   tfl_ns_ = 0;               /* when the fill went out (an idle tick 3 s later swaps it back: an aborted prompt) */
+    bool       tfl_tail_ = false;         /* that step's tail is issued: the next release / idle tick swaps the fill back */
+    struct TflAcc { int64_t fills = 0, backs = 0, units_in = 0, units_back = 0, bytes_in = 0, bytes_back = 0; } tfl_acc_;
+    int        prb_tail_issued(const RadBatch* b);
+    int        tfl_back(const char* why);
+    int        tfl_tick(bool force, const char* why);
     int        prb_tick_settle();
     /* Review F2 / F3: the follower's count of the leader's switch requests it took (fn4::follow);
      * the leader's ask of the follower (fn4::set_peer_check), one at a time. */

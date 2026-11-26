@@ -3797,6 +3797,8 @@ int Engine::lane_tail_issue(int lane, const RadBatch* b, StepOut& so, std::vecto
     }
     /* The drafter's passes behind the tail cross nothing: a whole pass of the lane. */
     pp_set_pass(lane, RAD_PP_PART_WHOLE);
+    if (prb_mode_ && tfl_step_ >= 0)   /* lever TFL (tp8 loop P134): the tail fill goes back behind this tail's kernels */
+        if (const int pt = prb_tail_issued(b); pt < 0) return pt;
     if (t_on) phase_mark(PH_RANKS);
     /* tp8 S5 review: a row the sampler refused may be another lane's (a newcomer's last piece, which
      * samples its first token here): the cancel goes to the lane holding the request, or the request

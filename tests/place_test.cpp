@@ -3318,6 +3318,134 @@ TEST(lever_pie_decides_adopt_leave_and_idle_entry_by_prbs_rule_and_pel_leaves_be
     CHECK_EQ(rad::pie_parse_ms("600000"), 600000 * ms);
 }
 
+/* Lever TFL (tp8 loop P134, PREFILL round 112): the fill's choice. Per class as many tail units as the class has body units to
+ * give: the tail's lowest layers first, the body's coldest first; a class with no body unit to give fills nothing. */
+TEST(lever_tfl_pick_takes_the_tail_by_layer_against_the_coldest_body_of_each_class) {
+    using rad::TflCand;
+    std::vector<TflCand> tail = {
+        { 40, 0, 34, 0.0f }, { 41, 0, 32, 0.0f }, { 42, 1, 33, 0.0f }, { 43, 0, 32, 0.0f }, { 44, 2, 32, 0.0f }, { 45, 1, 39, 0.0f },
+    };
+    std::vector<TflCand> body = {
+        { 1, 0, 3, 0.50f }, { 2, 0, 5, 0.10f }, { 3, 1, 0, 0.90f }, { 4, 0, 9, 0.20f }, { 5, 1, 2, 0.05f }, { 6, 1, 7, 0.30f },
+    };
+    std::vector<int32_t> in, out;
+    rad::tfl_pick(tail, body, &in, &out);
+    /* class 0: 3 tail (32: 41, 43; 34: 40) against 3 body (coldest 2, 4, 1); class 1: 2 tail (33: 42, 39: 45) against the two
+     * coldest of 3 (5, 6); class 2: no body unit of its class -> 44 stays pooled */
+    CHECK((in == std::vector<int32_t>{ 41, 43, 42, 40, 45 }));
+    CHECK((out == std::vector<int32_t>{ 5, 2, 4, 6, 1 }));
+    /* more tail than body: the lowest layers win */
+    std::vector<int32_t> in2, out2;
+    rad::tfl_pick(tail, { { 7, 0, 1, 0.4f } }, &in2, &out2);
+    CHECK((in2 == std::vector<int32_t>{ 41 }));
+    CHECK((out2 == std::vector<int32_t>{ 7 }));
+    /* nothing pooled in the tail: no fill */
+    std::vector<int32_t> in3, out3;
+    rad::tfl_pick({}, body, &in3, &out3);
+    CHECK(in3.empty());
+    CHECK(out3.empty());
+    /* the back: only the tail of the step PEL left at, never a draft pass, nothing without a fill out */
+    CHECK(rad::tfl_back_at_tail(4042, 0, 4042));
+    CHECK(!rad::tfl_back_at_tail(4042, 1, 4042));
+    CHECK(!rad::tfl_back_at_tail(4042, 0, 4041));   /* another lane's tail first */
+    CHECK(!rad::tfl_back_at_tail(-1, 0, 4042));
+}
+
+/* Lever TFL at the Mover level, as Engine::prb_leave (fill) and Engine::tfl_back drive it: the entry; PEL's leave with the fill
+ * (one swap: the victims and the fill in by layer, the entry's body and the fill's body units out); every unit of the non-body
+ * layers on the card if the body has the room; then the back restores the residency the prompt found -- ten times over with
+ * the compute stream busy across every swap, bytes and disjointness checked at each step. */
+TEST(lever_tfl_fill_at_the_leave_then_back_behind_the_tail_restores_the_residency) {
+    PrbRig r;
+    REQUIRE(r.plan.dynamic);
+    CHECK_OK(r.build());
+    REQUIRE(r.m.prb_keep());
+    const std::vector<uint8_t> before = r.resident();
+    int64_t res_before = 0;
+    for (uint8_t v : before) res_before += v;
+    for (int k = 0; k < 10; ++k) {
+        /* 1. the entry: the body's pooled units in, the coldest-listed non-body residents out */
+        std::vector<int32_t> body_pooled, other_res;
+        for (int32_t u : r.units) {
+            const MoveUnit& mu = r.plan.units[(size_t)u];
+            if (mu.layer < PrbRig::kB && r.m.prb_pooled(u)) body_pooled.push_back(u);
+            if (mu.layer >= PrbRig::kB && r.m.prb_resident(u)) other_res.push_back(u);
+        }
+        REQUIRE(!body_pooled.empty());
+        REQUIRE(other_res.size() >= body_pooled.size());
+        std::vector<int32_t> out1(other_res.begin(), other_res.begin() + (ptrdiff_t)body_pooled.size());
+        int64_t placed = 0, bytes = 0;
+        r.work.run(r.compute);
+        CHECK_OK(r.m.prompt_swap(body_pooled, out1, &r.h, &placed, &bytes));
+        std::vector<int32_t> prb_in, prb_out;
+        for (int32_t u : body_pooled) if (r.m.prb_resident(u)) prb_in.push_back(u);
+        for (int32_t u : out1) if (r.m.prb_pooled(u)) prb_out.push_back(u);
+        CHECK_EQ(prb_in.size(), body_pooled.size());
+        CHECK(r.bytes_ok());
+        r.m.prb_settle();
+        /* 2. PEL's leave with the fill (Engine::prb_leave's lists) */
+        std::vector<char> mark(r.plan.units.size(), 0);
+        for (int32_t u : prb_in) mark[(size_t)u] = 1;
+        for (int32_t u : prb_out) mark[(size_t)u] = 1;
+        std::vector<rad::TflCand> tail, body;
+        for (int32_t u : r.units) {
+            const MoveUnit& mu = r.plan.units[(size_t)u];
+            if (mark[(size_t)u]) continue;
+            if (mu.layer >= PrbRig::kB) {
+                if (r.m.prb_pooled(u)) tail.push_back(rad::TflCand{ u, mu.slab_class, mu.layer, 0.0f });
+            } else if (r.m.prb_resident(u)) {
+                body.push_back(rad::TflCand{ u, mu.slab_class, mu.layer, r.h.heat(u) });
+            }
+        }
+        REQUIRE(!tail.empty());
+        REQUIRE(!body.empty());
+        const size_t n_tail = tail.size(), n_body = body.size();
+        std::vector<int32_t> fin, fout;
+        rad::tfl_pick(tail, body, &fin, &fout);
+        CHECK_EQ(fin.size(), std::min(n_tail, n_body));
+        CHECK_EQ(fout.size(), fin.size());
+        std::vector<int32_t> back = prb_out, drop = prb_in;
+        back.insert(back.end(), fin.begin(), fin.end());
+        drop.insert(drop.end(), fout.begin(), fout.end());
+        std::stable_sort(back.begin(), back.end(), [&](int32_t a, int32_t c) {
+            return r.plan.units[(size_t)a].layer < r.plan.units[(size_t)c].layer;
+        });
+        r.work.run(r.compute);   /* the last head's kernels in flight */
+        CHECK_OK(r.m.prompt_swap(back, drop, &r.h, &placed, &bytes));
+        CHECK_EQ(placed, (int64_t)back.size());
+        CHECK_EQ(bytes, (int64_t)back.size() * (int64_t)MiB);
+        std::vector<int32_t> tfl_in, tfl_out;
+        for (int32_t u : fin) if (r.m.prb_resident(u)) tfl_in.push_back(u);
+        for (int32_t u : fout) if (r.m.prb_pooled(u)) tfl_out.push_back(u);
+        CHECK_EQ(tfl_in.size(), fin.size());
+        CHECK_EQ(tfl_out.size(), fout.size());
+        for (int32_t u : prb_out) CHECK(r.m.prb_resident(u));   /* the victims are back */
+        for (int32_t u : prb_in) CHECK(r.m.prb_pooled(u));      /* the entry's body is out */
+        int64_t res_now = 0, tail_pooled = 0;
+        for (int32_t u : r.units) {
+            res_now += r.h.tier(u) == Tier::VRAM ? 1 : 0;
+            if (r.plan.units[(size_t)u].layer >= PrbRig::kB && r.h.tier(u) != Tier::VRAM) ++tail_pooled;
+        }
+        CHECK_EQ(res_now, res_before);   /* a swap: the slab holds as many units as before */
+        if (n_body >= n_tail) CHECK_EQ(tail_pooled, (int64_t)0);   /* the room covered the whole tail */
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+        r.m.prb_settle();
+        /* 3. the back behind the last tail: the fill's body units in (by layer), the fill out */
+        r.work.run(r.compute);   /* the last tail's kernels in flight */
+        std::vector<int32_t> in3 = tfl_out;
+        std::stable_sort(in3.begin(), in3.end(), [&](int32_t a, int32_t c) {
+            return r.plan.units[(size_t)a].layer < r.plan.units[(size_t)c].layer;
+        });
+        CHECK_OK(r.m.prompt_swap(in3, tfl_in, &r.h, &placed, &bytes));
+        CHECK_EQ(placed, (int64_t)in3.size());
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+        r.m.prb_settle();
+        CHECK(r.resident() == before);   /* the residency the prompt found */
+    }
+}
+
 TEST(lever_prb_without_trunk_keep_refuses_and_moves_nothing) {
     PrbRig r;
     REQUIRE(r.plan.dynamic);

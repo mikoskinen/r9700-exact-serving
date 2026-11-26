@@ -4933,6 +4933,17 @@ int Engine::prb_bringup() {
     if (pel_on_)
         RAD_INFO("lever PEL (RADIANCE_PP_PRB_EARLY_LEAVE=1, tp8 loop P133): the body leaves right behind the prompt's last head "
                  "(the victims' restore gated behind its kernels), not at that chunk's tail release");
+    /* Lever TFL (tp8 loop P134): PEL's leave also fills the tail layers' pooled units; the leader only, with PEL. */
+    const char* tf = std::getenv("RADIANCE_PP_PRB_TAIL_FILL");
+    tfl_on_ = pel_on_ && tf && !std::strcmp(tf, "1");
+    if (tf && *tf && std::strcmp(tf, "0") && !tfl_on_)
+        RAD_WARN("RADIANCE_PP_PRB_TAIL_FILL=%s: lever TFL stays off (%s)", tf,
+                 pp_follower() ? "the leader's lever" : !pel_on_ ? "it fills at PEL's leave: set RADIANCE_PP_PRB_EARLY_LEAVE=1"
+                                                                  : "not 0 or 1");
+    if (tfl_on_)
+        RAD_INFO("lever TFL (RADIANCE_PP_PRB_TAIL_FILL=1, tp8 loop P134): PEL's leave also copies in the units of layers >= %d "
+                 "still pooled (not PRB's victims), each class's coldest resident body units dropped for them, so the prompt's "
+                 "last tail reads them from the card; the fill swaps back behind that tail's kernels", (int)prb_layers_);
     if (pie_idle_ns_)
         RAD_INFO("lever PIE (RADIANCE_PP_PRB_IDLE_MS=%s, tp8 loop P132): after %s ms with nothing in flight the body enters ahead "
                  "of the next prompt; the next head release keeps it for a long prompt's body pass (PRB's rule; the units the "
@@ -4970,6 +4981,11 @@ void Engine::prb_copy_line() {
 int Engine::prb_idle_tick(uint64_t now) {
     if (!prb_mode_) return RAD_OK;
     prb_copy_line();
+    /* Lever TFL: the fill back once its tail is issued; one whose tail never issued (an aborted prompt) after 3 s idle. */
+    if (tfl_step_ >= 0) {
+        if (now > tfl_ns_ && now - tfl_ns_ > 3000000000ull) RAD_TRY(tfl_tick(true, "3 s after the fill, idle"));
+        else RAD_TRY(tfl_tick(false, "idle after the prompt's last tail"));
+    }
     if (!pie_idle_ns_) return RAD_OK;
     if (!pie_since_) {
         pie_since_ = now;
@@ -4983,6 +4999,7 @@ int Engine::prb_idle_tick(uint64_t now) {
 }
 
 int Engine::prb_enter(const RadBatch* b, int64_t ahead, int how) {
+    if (tfl_step_ >= 0) RAD_TRY(tfl_tick(true, "before an entry"));   /* lever TFL: the residency PRB's entry expects */
     const uint64_t t0 = rad_mono_ns();
     prb_copy_line();
     const int32_t nl = meta_.n_layers > 0 ? (int32_t)meta_.n_layers : INT32_MAX;
@@ -5070,47 +5087,147 @@ int Engine::prb_enter(const RadBatch* b, int64_t ahead, int how) {
     return RAD_OK;
 }
 
-int Engine::prb_leave(const char* why) {
+int Engine::prb_leave(const char* why, int fill_step) {
     if (!prb_on_) return RAD_OK;
     const uint64_t t0 = rad_mono_ns();
     prb_copy_line();
-    int64_t n_back = 0, n_drop = 0, nb = 0;
+    const bool fill = tfl_on_ && fill_step >= 0;
+    const int32_t nl = meta_.n_layers > 0 ? (int32_t)meta_.n_layers : INT32_MAX;
+    int64_t n_back = 0, n_drop = 0, nb = 0, n_fill = 0, n_fout = 0, n_fcand = 0;
     for (auto& rp : ranks_) {
         Rank& r = *rp;
         if (rad_dev_set(r.device) < 0) return RAD_E_DEVICE;
         r.mover.prb_settle();
         /* The victims back by layer, the lowest first (the leader's tail and the follower's cone read them in that order). */
         std::vector<int32_t> back = r.prb_out;
+        std::vector<int32_t> drop = r.prb_in;
         const Plan& P = r.plan;
+        /* Lever TFL: the tail layers' units still pooled that are not victims come in too, each against one of its class's
+         * coldest resident body units that the leave keeps (tfl_pick); one swap, so every layer's copies go in layer order. */
+        std::vector<int32_t> fin, fout;
+        if (fill) {
+            std::vector<char> mark(P.units.size(), 0);
+            for (int32_t u : r.prb_out) mark[(size_t)u] = 1;
+            for (int32_t u : r.prb_in) mark[(size_t)u] = 1;
+            std::vector<TflCand> tail, body;
+            for (int32_t u = 0; u < (int32_t)P.units.size(); ++u) {
+                const MoveUnit& mu = P.units[(size_t)u];
+                if (mu.expert < 0 || mu.draft_head || !mu.movable || mu.layer < 0 || mu.layer >= nl || mark[(size_t)u]) continue;
+                if (r.heat.busy(u)) continue;
+                if (mu.layer >= prb_layers_) {
+                    if (r.mover.prb_pooled(u)) tail.push_back(TflCand{ u, mu.slab_class, mu.layer, 0.0f });
+                } else if (!r.heat.pinned(u) && r.mover.prb_resident(u)) {
+                    body.push_back(TflCand{ u, mu.slab_class, mu.layer, r.heat.heat(u) });
+                }
+            }
+            n_fcand += (int64_t)tail.size();
+            tfl_pick(std::move(tail), std::move(body), &fin, &fout);
+            back.insert(back.end(), fin.begin(), fin.end());
+            drop.insert(drop.end(), fout.begin(), fout.end());
+        }
         std::stable_sort(back.begin(), back.end(), [&](int32_t a, int32_t c) {
             return P.units[(size_t)a].layer < P.units[(size_t)c].layer;
         });
         int64_t placed = 0, bytes = 0;
-        RAD_TRY(r.mover.prompt_swap(back, r.prb_in, &r.heat, &placed, &bytes));
+        RAD_TRY(r.mover.prompt_swap(back, drop, &r.heat, &placed, &bytes));
         n_back += placed;
         n_drop += (int64_t)r.prb_in.size();
         nb += bytes;
         r.prb_in.clear();
         r.prb_out.clear();
+        if (fill) {
+            r.tfl_in.clear();
+            r.tfl_out.clear();
+            for (int32_t u : fin) if (r.mover.prb_resident(u)) r.tfl_in.push_back(u);
+            for (int32_t u : fout) if (r.mover.prb_pooled(u)) r.tfl_out.push_back(u);
+            n_fill += (int64_t)r.tfl_in.size();
+            n_fout += (int64_t)r.tfl_out.size();
+        }
     }
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
     const uint64_t now = rad_mono_ns();
     const double ms = (double)(now - t0) * 1e-6;
     ++prb_acc_.exits;
-    prb_acc_.units_out += n_back;
+    prb_acc_.units_out += n_back - n_fill;
     prb_acc_.bytes_out += nb;
     prb_acc_.ms_out += ms;
     RAD_INFO("lever PRB: LEAVE (%s) after %.1f s: %lld body units dropped to their host copies, %lld units restored (%s); "
              "issued in %.2f ms; so far %lld entries, %lld exits, %lld units in / %lld back, %lld body units left pooled",
-             why, (double)(now - prb_enter_ns_) * 1e-9, (long long)n_drop, (long long)n_back, humanb(nb).c_str(), ms,
+             why, (double)(now - prb_enter_ns_) * 1e-9, (long long)n_drop, (long long)(n_back - n_fill), humanb(nb).c_str(), ms,
              (long long)prb_acc_.enters, (long long)prb_acc_.exits, (long long)prb_acc_.units_in,
              (long long)prb_acc_.units_out, (long long)prb_acc_.skips);
+    if (fill) {
+        ++tfl_acc_.fills;
+        tfl_acc_.units_in += n_fill;
+        tfl_step_ = n_fill > 0 || n_fout > 0 ? fill_step : -1;
+        tfl_tail_ = false;
+        tfl_ns_ = now;
+        RAD_INFO("lever TFL: %lld units of layers >= %d filled in with that leave's copies (of %lld pooled, not victims), %lld "
+                 "coldest resident body units dropped for them, over all ranks; back behind step %d's tail; so far %lld fills, "
+                 "%lld backs, %lld units in / %lld back (tp8 loop P134)", (long long)n_fill, (int)prb_layers_, (long long)n_fcand,
+                 (long long)n_fout, fill_step, (long long)tfl_acc_.fills, (long long)tfl_acc_.backs, (long long)tfl_acc_.units_in,
+                 (long long)tfl_acc_.units_back);
+    }
     prb_on_ = false;
     prb_exit_step_ = -1;
     prb_exit_now_ = false;
     pie_on_ = false;
-    prb_copy_what_ = "leave";
+    prb_copy_what_ = fill ? "leave + tail fill" : "leave";
     return RAD_OK;
+}
+
+/* Lever TFL: the fill back -- each rank's dropped body units into the fill's slots (by layer), the fill's units to their host
+ * copies; prompt_swap gates the copies behind everything issued on the compute stream so far (the prompt's last tail). */
+int Engine::tfl_back(const char* why) {
+    if (tfl_step_ < 0) return RAD_OK;
+    const uint64_t t0 = rad_mono_ns();
+    prb_copy_line();
+    int64_t n_in = 0, n_out = 0, nb = 0;
+    for (auto& rp : ranks_) {
+        Rank& r = *rp;
+        if (rad_dev_set(r.device) < 0) return RAD_E_DEVICE;
+        r.mover.prb_settle();
+        std::vector<int32_t> in = r.tfl_out;
+        const Plan& P = r.plan;
+        std::stable_sort(in.begin(), in.end(), [&](int32_t a, int32_t c) {
+            return P.units[(size_t)a].layer < P.units[(size_t)c].layer;
+        });
+        int64_t placed = 0, bytes = 0;
+        RAD_TRY(r.mover.prompt_swap(in, r.tfl_in, &r.heat, &placed, &bytes));
+        n_in += placed;
+        n_out += (int64_t)r.tfl_in.size();
+        nb += bytes;
+        r.tfl_in.clear();
+        r.tfl_out.clear();
+    }
+    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    ++tfl_acc_.backs;
+    tfl_acc_.units_back += n_in;
+    tfl_acc_.bytes_back += nb;
+    RAD_INFO("lever TFL: back (%s, the fill of step %d's leave, %.1f s after it): %lld fill units dropped to their host copies, "
+             "%lld body units restored (%s); issued in %.2f ms; so far %lld fills, %lld backs (tp8 loop P134)", why, tfl_step_,
+             (double)(t0 - tfl_ns_) * 1e-9, (long long)n_out, (long long)n_in, humanb(nb).c_str(),
+             (double)(rad_mono_ns() - t0) * 1e-6, (long long)tfl_acc_.fills, (long long)tfl_acc_.backs);
+    tfl_step_ = -1;
+    tfl_tail_ = false;
+    prb_copy_what_ = "tail fill's back";
+    return RAD_OK;
+}
+
+/* Lever TFL (leader): from lane_tail_issue once the ranks have issued a tail (every rank parked again): the fill's tail is out,
+ * so the next release (its gate behind this tail's kernels) or idle tick may swap the fill back. */
+int Engine::prb_tail_issued(const RadBatch* b) {
+    if (b && tfl_back_at_tail(tfl_step_, b->draft_pass, b->step)) tfl_tail_ = true;
+    return RAD_OK;
+}
+
+/* Lever TFL: the back, once the fill's tail is issued (or forced: an entry, an aborted prompt) -- after the leave's copy line was
+ * read (the back's swap would replace its marks), or 2 s after the fill without it. */
+int Engine::tfl_tick(bool force, const char* why) {
+    if (tfl_step_ < 0 || (!force && !tfl_tail_)) return RAD_OK;
+    prb_copy_line();
+    if (!force && prb_copy_what_ && rad_mono_ns() - tfl_ns_ < 2000000000ull) return RAD_OK;
+    return tfl_back(why);
 }
 
 /* Lever PEL (leader): from lane_head once the ranks have issued the head (every rank parked again). The step whose tail release
@@ -5119,12 +5236,14 @@ int Engine::prb_leave(const char* why) {
 int Engine::prb_head_issued(const RadBatch* b) {
     if (!b || !pel_leaves_at_head(pel_on_, prb_on_, b->draft_pass, prb_exit_step_, b->step)) return RAD_OK;
     ++pel_n_;
-    return prb_leave(fmt("lever PEL: behind step %d's head, the prompt's last chunk; %lld so far", b->step, (long long)pel_n_).c_str());
+    return prb_leave(fmt("lever PEL: behind step %d's head, the prompt's last chunk; %lld so far", b->step, (long long)pel_n_).c_str(),
+                     tfl_on_ ? b->step : -1);
 }
 
 /* Leader, from prepare_release (every rank parked). Head releases (switches) decide; the tail release of the step that
  * ran the prompt's last chunk leaves, so the tail layers' units land while the follower runs its last pass. */
 int Engine::prb_release(const RadBatch* b, bool switches) {
+    if (tfl_step_ >= 0) RAD_TRY(tfl_tick(false, "the first release after the prompt's last tail"));   /* lever TFL */
     if (!b || b->draft_pass != 0) return RAD_OK;
     const uint64_t now = rad_mono_ns();
     pie_since_ = 0;   /* lever PIE: a release ends the idle stretch */

@@ -70,6 +70,9 @@ struct Engine::Rank {
     /* Lever PRB (PREFILL TEAM 1126): the body units this rank promoted for the prompt in flight (dropped at exit) and the
      * victims they displaced (restored at exit); both empty while PRB is off. */
     std::vector<int32_t> prb_in, prb_out;
+    /* Lever TFL (tp8 loop P134): the tail units PEL's leave filled in and the body units it dropped for them (swapped back
+     * behind the prompt's last tail); both empty otherwise. */
+    std::vector<int32_t> tfl_in, tfl_out;
     KVManager kv;
     PrefixCache prefix;
     /* Idle session tiers (spec 7.3). Rank 0 owns the policy and session index, since a
