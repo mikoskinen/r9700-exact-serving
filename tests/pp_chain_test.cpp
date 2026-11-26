@@ -1,0 +1,533 @@
+/* pp_chain_test.cpp -- P3 (twelve cards, 26.11.2026): a pipeline CHAIN of 2-3 nodes whose stages hold one or more layer
+ * ranges (--pp-stages), end to end on the CPU: the radiance binary as three (or two) processes over localhost TCP serving
+ * the tiny synthetic LLaMA (tests/tiny_model.h, block fp8 via rad-convert) on the host backend with libref.
+ *
+ * The claim under test is the chain's: a step whose layers hop leader -> stage 1 -> stage 2 -> stage 1 -> stage 2 -> leader
+ * (a "looped" layout, each follower stage visited twice a lane step) computes the bytes one process computes. libref's
+ * arithmetic is row-independent, so any difference is the chain's (a crossing that moved the wrong rows or into the wrong
+ * range, a pass issued against another lane's batch, a stage replaying a step out of order). Compared byte for byte:
+ *
+ *   - KL recordings (--kld-record) of one process and of chains: looped three stages, contiguous three stages, a stage of
+ *     two ranges beside one of one, and two nodes written as stages (the chain's own loop on two nodes);
+ *   - greedy completions over HTTP, one at a time and eight at once, one process vs the looped chain at 1, 3 and 5 lanes
+ *     (the stages' passes of different lanes interleave; each pass goes to the cards when its input has landed);
+ *   - the same with the stages' ranges in segments (RADIANCE_PP_SEG_LAYERS=1) and BG lanes (eight layers);
+ *
+ * and the failure paths: a stage killed mid-generation (the leader answers with an error and every node exits non-zero
+ * within seconds), stages whose options differ (all refuse, naming the option), a clean stop of the leader (every stage
+ * exits 0).
+ *
+ * Every child gets ROCR_VISIBLE_DEVICES=99, so a machine with a card still runs the host backend. */
+#include "rad_test.h"
+#include "tiny_model.h"
+
+#include <nlohmann/json.hpp>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <condition_variable>
+#include <csignal>
+#include <cstring>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <thread>
+
+using json = nlohmann::json;
+
+namespace {
+
+std::vector<std::string> engine_env(const std::vector<std::string>& more = {}) {
+    std::vector<std::string> e = { "ROCR_VISIBLE_DEVICES=99", "RADIANCE_HOST_VRAM_MIB=512",
+                                   "OMP_WAIT_POLICY=passive", "OMP_NUM_THREADS=2",
+                                   std::string("RADIANCE_HOME=") + RAD_E2E_HOME,
+                                   "RADIANCE_PP_CONNECT_MS=60000", "RADIANCE_PP_DEAD_MS=2000" };
+    e.insert(e.end(), more.begin(), more.end());
+    return e;
+}
+
+std::vector<std::string> engine_argv(const std::string& model, const std::vector<std::string>& args) {
+    std::vector<std::string> a = { RAD_E2E_SERVER, "--model", model, "--kernels", "libref",
+                                   "--debug-accept-reference-kernels" };
+    a.insert(a.end(), args.begin(), args.end());
+    return a;
+}
+
+std::string tail(const std::string& log, int n = 16) {
+    size_t at = log.size();
+    for (int i = 0; i <= n && at != std::string::npos && at > 0; ++i) at = log.rfind('\n', at - 1);
+    return at == std::string::npos || at >= log.size() ? log : log.substr(at + 1);
+}
+
+std::vector<std::string> cat(std::vector<std::string> a, const std::vector<std::string>& b) {
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+}
+
+/* `n` consecutive free localhost ports, the first returned (0: none found) */
+int free_ports(int n) {
+    for (int tries = 0; tries < 64; ++tries) {
+        const int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (bind(fd, (sockaddr*)&a, sizeof a) != 0) { close(fd); continue; }
+        socklen_t l = sizeof a;
+        getsockname(fd, (sockaddr*)&a, &l);
+        close(fd);
+        const int base = ntohs(a.sin_port);
+        bool ok = base + n < 65000;
+        for (int k = 1; ok && k < n; ++k) {
+            const int f2 = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            sockaddr_in b{};
+            b.sin_family = AF_INET;
+            b.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            b.sin_port = htons((uint16_t)(base + k));
+            ok = bind(f2, (sockaddr*)&b, sizeof b) == 0;
+            close(f2);
+        }
+        if (ok) return base;
+    }
+    return 0;
+}
+
+struct Proc {
+    tiny::Child child;
+    std::thread drain;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::string log;
+    bool eof = false;
+    int status = -1;
+
+    bool start(const std::vector<std::string>& argv, const std::vector<std::string>& env) {
+        if (!child.start(argv, env)) return false;
+        drain = std::thread([this] {
+            char buf[4096];
+            for (;;) {
+                const ssize_t n = ::read(child.fd, buf, sizeof buf);
+                if (n < 0 && errno == EINTR) continue;
+                std::lock_guard<std::mutex> lk(mu);
+                if (n <= 0) { eof = true; cv.notify_all(); return; }
+                log.append(buf, (size_t)n);
+                cv.notify_all();
+            }
+        });
+        return true;
+    }
+    bool wait_for(const std::string& tag, int timeout_s) {
+        std::unique_lock<std::mutex> lk(mu);
+        return cv.wait_for(lk, std::chrono::seconds(timeout_s), [&] { return eof || log.find(tag) != std::string::npos; }) &&
+               log.find(tag) != std::string::npos;
+    }
+    int finish(int timeout_s) {
+        if (child.pid <= 0) return status;
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            if (!cv.wait_for(lk, std::chrono::seconds(timeout_s), [&] { return eof; })) {
+                lk.unlock();
+                kill(child.pid, SIGKILL);
+            }
+        }
+        if (drain.joinable()) drain.join();
+        close(child.fd);
+        child.fd = -1;
+        std::string rest;
+        status = child.wait(&rest);
+        return status;
+    }
+    std::string output() {
+        std::lock_guard<std::mutex> lk(mu);
+        return log;
+    }
+    ~Proc() {
+        if (child.pid > 0) kill(child.pid, SIGKILL);
+        if (drain.joinable()) drain.join();
+    }
+};
+
+std::string words(tiny::Rng& r, size_t n) {
+    static const char* w[] = { "the", "a", "cat", "dog", "sat", "ran", "on", "under", "mat", "house", "tree", "river",
+                               "stone", "light", "dark", "quick", "slow", "red", "blue", "and" };
+    std::string s;
+    while (s.size() < n) { s += w[r.next() % 20]; s += ' '; }
+    s.resize(n);
+    return s;
+}
+
+/* the tiny llama with `layers` layers, converted, and a two-document corpus */
+struct World {
+    tiny::TempDir dir;
+    std::string llama, llama_rad, corpus, log;
+    bool ok = false;
+    explicit World(int layers) : dir(layers == 6 ? "pp_chain6" : "pp_chain8") {
+        if (!dir.ok()) return;
+        llama = dir / "llama";
+        llama_rad = dir / "llama.rad";
+        if (mkdir(llama.c_str(), 0755) != 0) return;
+        tiny::Llama s;
+        s.layers = layers;
+        s.ctx = 65536;
+        if (!tiny::write_llama(llama, s) || !tiny::write_text(dir / "llama.recipe", tiny::kLlamaFp8Recipe)) return;
+        tiny::Rng r(11);
+        std::string body;
+        for (size_t n : { 170, 230 })
+            body += json{ { "prompt", words(r, n) }, { "source", "d" + std::to_string(n) } }.dump() + "\n";
+        corpus = dir / "corpus.jsonl";
+        if (!tiny::write_text(corpus, body)) return;
+        const int st = tiny::run({ RAD_E2E_CONVERT, llama, "-o", llama_rad, "--recipe", dir / "llama.recipe" }, engine_env(), &log);
+        if (st != 0) { fprintf(stderr, "    rad-convert exited %d:\n%s\n", st, tail(log).c_str()); return; }
+        ok = true;
+    }
+};
+World& world6() { static World w(6); return w; }
+World& world8() { static World w(8); return w; }
+
+std::vector<std::string> shape() {
+    return { "--max-num-seqs", "2", "--max-num-batched-tokens", "64", "--max-model-len", "1024", "--prefill-interleave", "0" };
+}
+
+int n_stages(const std::string& stages) {
+    int n = 1;
+    for (char ch : stages) n += ch == '/';
+    return n;
+}
+
+/* every node's pipeline flags: stage k of `stages`, the mesh's ports from `base` (node b listens on base + 8 b + a) */
+std::vector<std::string> chain_args(int rank, const std::string& stages, int base) {
+    const int n = n_stages(stages);
+    std::string peers;
+    for (int k = 0; k < n; ++k) peers += (k ? "," : "") + std::string("127.0.0.1:") + std::to_string(base + 8 * k);
+    return { "--pp-nodes", std::to_string(n), "--pp-rank", std::to_string(rank), "--pp-stages", stages, "--pp-peers", peers };
+}
+
+bool same_recording(const std::string& a, const std::string& b, std::string* why) {
+    for (const char* f : { "tokens.i32", "logp.f16", "top.bin", "rows.f32" }) {
+        const std::string x = tiny::read_text(a + "/" + f), y = tiny::read_text(b + "/" + f);
+        if (x.empty() || x != y) {
+            *why = std::string(f) + (x.empty() ? " is missing or empty" : " differs");
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string record_single(World& w, const std::string& out, const std::vector<std::string>& extra = {}) {
+    std::string log;
+    const int st = tiny::run(engine_argv(w.llama_rad, cat(cat({ "--kld-record", out, "--kld-corpus", w.corpus }, shape()), extra)),
+                             engine_env(), &log, 240);
+    if (st != 0) { fprintf(stderr, "    single run exited %d:\n%s\n", st, tail(log).c_str()); return ""; }
+    return out;
+}
+
+/* A recording by a chain: the follower stages first (they listen), then the leader. `fx` / `fenv`: stage k's own extra args /
+ * env (by rank, may be short). */
+struct ChainRun { int leader = -1; std::vector<int> stage; std::string llog; std::vector<std::string> slog; };
+ChainRun record_chain(World& w, const std::string& out, const std::string& stages,
+                      const std::vector<std::vector<std::string>>& fx = {}, const std::vector<std::string>& env = {},
+                      const std::vector<std::string>& all = {}) {
+    const int n = n_stages(stages);
+    const int base = free_ports(8 * n);
+    ChainRun cr;
+    std::vector<std::unique_ptr<Proc>> st;
+    for (int k = n - 1; k >= 1; --k) {
+        auto p = std::make_unique<Proc>();
+        std::vector<std::string> a = cat(cat(cat({ "--kld-record", out + ".s" + std::to_string(k), "--kld-corpus", w.corpus }, shape()),
+                                             chain_args(k, stages, base)), all);
+        if ((size_t)k < fx.size()) a = cat(a, fx[(size_t)k]);
+        if (!p->start(engine_argv(w.llama_rad, a), engine_env(env))) return cr;
+        p->wait_for("waits for stage 0", 60);
+        st.push_back(std::move(p));
+    }
+    cr.leader = tiny::run(engine_argv(w.llama_rad, cat(cat(cat({ "--kld-record", out, "--kld-corpus", w.corpus }, shape()),
+                                                           chain_args(0, stages, base)), all)),
+                          engine_env(env), &cr.llog, 300);
+    for (auto it = st.rbegin(); it != st.rend(); ++it) {
+        cr.stage.push_back((*it)->finish(60));
+        cr.slog.push_back((*it)->output());
+    }
+    return cr;
+}
+
+/* ------------------------------------------------------------------ HTTP */
+struct Call {
+    int fd = -1;
+    bool send(int port, const std::string& path, const std::string& body) {
+        fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) return false;
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_port = htons((uint16_t)port);
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (connect(fd, (sockaddr*)&a, sizeof a) != 0) return false;
+        const std::string req = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+                                "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+        for (size_t off = 0; off < req.size();) {
+            const ssize_t k = ::send(fd, req.data() + off, req.size() - off, MSG_NOSIGNAL);
+            if (k <= 0) return false;
+            off += (size_t)k;
+        }
+        return true;
+    }
+    int read(std::string* body) {
+        std::string raw;
+        char buf[16384];
+        for (;;) {
+            const ssize_t k = ::recv(fd, buf, sizeof buf, 0);
+            if (k < 0 && errno == EINTR) continue;
+            if (k <= 0) break;
+            raw.append(buf, (size_t)k);
+        }
+        close(fd);
+        fd = -1;
+        const size_t h = raw.find("\r\n\r\n");
+        if (raw.compare(0, 9, "HTTP/1.1 ") != 0 || h == std::string::npos) return -1;
+        *body = raw.substr(h + 4);
+        return std::atoi(raw.c_str() + 9);
+    }
+    ~Call() { if (fd >= 0) close(fd); }
+};
+
+std::vector<int32_t> complete(int port, const std::vector<int32_t>& prompt, int n, int* status = nullptr) {
+    const json b = { { "prompt", prompt }, { "n_predict", n }, { "temperature", 0.0 }, { "ignore_eos", true }, { "return_tokens", true } };
+    Call c;
+    std::string out;
+    const int st = c.send(port, "/completion", b.dump()) ? c.read(&out) : -1;
+    if (status) *status = st;
+    const json j = json::parse(out, nullptr, false);
+    if (!j.is_object() || !j.contains("tokens")) return {};
+    return j["tokens"].get<std::vector<int32_t>>();
+}
+
+std::vector<int32_t> prompt_ids(uint64_t seed, size_t n) {
+    tiny::Rng r(seed);
+    return tiny::byte_ids(words(r, n));
+}
+
+/* Seven alone, then eight at once of different lengths (pp_e2e_test's lane set) */
+std::vector<std::vector<int32_t>> lane_set(int port) {
+    std::vector<std::vector<int32_t>> out;
+    for (uint64_t s : { 3, 4, 5, 11, 12, 13, 14 }) out.push_back(complete(port, prompt_ids(s, 60 + 17 * s), 24));
+    std::vector<std::future<std::vector<int32_t>>> f;
+    for (uint64_t s : { 6, 7, 8, 9, 15, 16, 17, 18 })
+        f.push_back(std::async(std::launch::async, [port, s] { return complete(port, prompt_ids(s, 40 + 9 * s), 20 + (int)s); }));
+    for (auto& x : f) out.push_back(x.get());
+    return out;
+}
+
+/* A server: one process, or a chain's leader with its stages (started first). */
+struct Serving {
+    std::vector<std::unique_ptr<Proc>> stage;   /* stage 1, 2, ... */
+    Proc lead;
+    int port = 0;
+    bool start(World& w, const std::string& stages, const std::vector<std::string>& extra = {}, const std::vector<std::string>& env = {},
+               const std::vector<std::vector<std::string>>& fx = {}, const std::vector<std::vector<std::string>>& fenv = {}) {
+        std::vector<std::string> a = cat({ "--host", "127.0.0.1", "--port", "0", "--http-threads", "12" }, shape());
+        a = cat(a, extra);
+        if (!stages.empty()) {
+            const int n = n_stages(stages);
+            const int base = free_ports(8 * n);
+            stage.resize((size_t)n - 1);
+            for (int k = n - 1; k >= 1; --k) {
+                auto p = std::make_unique<Proc>();
+                std::vector<std::string> sa = cat(a, chain_args(k, stages, base));
+                if ((size_t)k < fx.size()) sa = cat(sa, fx[(size_t)k]);
+                const std::vector<std::string> se = (size_t)k < fenv.size() ? cat(env, fenv[(size_t)k]) : env;
+                if (!p->start(engine_argv(w.llama_rad, sa), engine_env(se))) return false;
+                if (!p->wait_for("waits for stage 0", 60)) return false;
+                stage[(size_t)k - 1] = std::move(p);
+            }
+            a = cat(a, chain_args(0, stages, base));
+        }
+        if (!lead.start(engine_argv(w.llama_rad, a), engine_env(env))) return false;
+        static const std::string kTag = "listening on http://127.0.0.1:";
+        if (!lead.wait_for(kTag, 180)) {
+            fprintf(stderr, "    the leader did not start:\n%s\n", tail(lead.output()).c_str());
+            for (auto& s : stage) if (s) fprintf(stderr, "    a stage:\n%s\n", tail(s->output()).c_str());
+            return false;
+        }
+        const std::string out = lead.output();
+        port = std::atoi(out.c_str() + out.find(kTag) + kTag.size());
+        return port > 0;
+    }
+};
+
+const std::vector<std::string> kSplitEnv = { "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_PICK=rr" };
+
+}  // namespace
+
+/* ================================================================== the cases */
+/* The looped chain (and the contiguous one, a stage of two ranges beside one of one, and two nodes written as stages) records
+ * one process's bytes. */
+TEST(a_chain_records_what_one_process_records_looped_and_contiguous) {
+    World& w = world6();
+    REQUIRE(w.ok);
+    tiny::TempDir d("pp_chain_rec");
+    const std::string ref = record_single(w, d / "single");
+    REQUIRE(!ref.empty());
+    struct Arm { const char* stages; const char* lanes; };
+    for (const Arm a : { Arm{ "0:1+5:6/1:2+3:4/2:3+4:5", "1" },   /* looped: 0 -> 1 -> 2 -> 1 -> 2 -> 0 */
+                         Arm{ "0:1+5:6/1:2+3:4/2:3+4:5", "2" },
+                         Arm{ "0-0+5-5/1-1+3-3/2-2+4-4", "2" },   /* the same, inclusive ranges */
+                         Arm{ "0:1+5:6/1:3/3:5", "2" },           /* contiguous three stages */
+                         Arm{ "0:1+4:6/1:2+3:4/2:3", "2" },       /* stage 1 twice, stage 2 once */
+                         Arm{ "0:2+4:6/2:4", "2" } }) {           /* two nodes, by stages (the chain's loop) */
+        const std::string out = d / ("chain-" + std::to_string(std::hash<std::string>{}(std::string(a.stages) + a.lanes)));
+        const ChainRun cr = record_chain(w, out, a.stages, {}, {}, { "--pp-lanes", a.lanes });
+        bool ok = cr.leader == 0;
+        for (int s : cr.stage) ok = ok && s == 0;
+        if (!ok) {
+            auto errs = [](const std::string& l) {   /* the E / W lines and the pipeline's own */
+                std::string o;
+                for (size_t at = 0; at < l.size();) {
+                    const size_t e = l.find('\n', at);
+                    const std::string ln = l.substr(at, e == std::string::npos ? std::string::npos : e - at);
+                    if (ln.rfind("E ", 0) == 0 || ln.find("pipeline chain") != std::string::npos || ln.find("node link") != std::string::npos ||
+                        ln.find("radiance: llama") != std::string::npos)
+                        o += "      " + ln + "\n";
+                    if (e == std::string::npos) break;
+                    at = e + 1;
+                }
+                return o;
+            };
+            fprintf(stderr, "    %s (%s lanes): leader %d\n%s", a.stages, a.lanes, cr.leader, errs(cr.llog).c_str());
+            for (size_t k = 0; k < cr.slog.size(); ++k)
+                fprintf(stderr, "    stage %zu exited %d:\n%s", k + 1, cr.stage[k], errs(cr.slog[k]).c_str());
+        }
+        CHECK(ok);
+        std::string why;
+        const bool same = cr.leader == 0 && same_recording(ref, out, &why);
+        if (!same) fprintf(stderr, "    %s (%s lanes): %s\n", a.stages, a.lanes, why.c_str());
+        CHECK(same);
+        for (size_t k = 0; k < cr.slog.size(); ++k) {
+            CHECK(cr.slog[k].find("stage " + std::to_string(k + 1) + ": 1 steps run") != std::string::npos);
+            CHECK(cr.slog[k].find("the leader stopped") != std::string::npos);
+        }
+        CHECK(cr.llog.find("rendezvous 1 with stage 1 passed") != std::string::npos);
+        CHECK(cr.llog.find("pipeline chain: stage 0 of") != std::string::npos);
+    }
+}
+
+/* Greedy tokens of the looped chain at one, three and five lanes (sequences alone in turn, then eight at once) are one
+ * process's; a clean stop of the leader stops every stage cleanly. */
+TEST(a_looped_chain_serves_the_greedy_tokens_one_process_serves_at_one_three_and_five_lanes) {
+    World& w = world6();
+    REQUIRE(w.ok);
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start(w, "", { "--max-num-seqs", "6" }));
+        ref = lane_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    for (int lanes : { 1, 3, 5 }) {
+        Serving pp;
+        REQUIRE(pp.start(w, "0:1+5:6/1:2+3:4/2:3+4:5", { "--max-num-seqs", "6", "--pp-lanes", std::to_string(lanes) }, kSplitEnv));
+        const std::vector<std::vector<int32_t>> got = lane_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        CHECK_EQ(pp.lead.finish(60), 0);
+        std::vector<std::string> slogs;
+        for (auto& s : pp.stage) {
+            CHECK_EQ(s->finish(30), 0);
+            slogs.push_back(s->output());
+        }
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!ref[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        const size_t at = slogs[0].rfind("passes went before an older frame's");
+        fprintf(stderr, "    %d lane(s): %d of %zu prompts differ; stage 1: %s\n", lanes, differ, ref.size(),
+                at == std::string::npos ? "(no line)" : tail(slogs[0].substr(0, slogs[0].find('\n', at)), 0).c_str());
+        CHECK_EQ(differ, 0);
+        for (size_t k = 0; k < slogs.size(); ++k) CHECK(slogs[k].find("the leader stopped") != std::string::npos);
+        if (differ) fprintf(stderr, "    leader:\n%s\n", tail(pp.lead.output(), 30).c_str());
+    }
+}
+
+/* Eight layers, the stages' ranges in segments of one layer (RADIANCE_PP_SEG_LAYERS=1 + _SEG_PREFILL=1) with a BG lane: the
+ * passes of other lanes run between a range's segments; the tokens are one process's. */
+TEST(a_looped_chain_in_segments_with_a_bg_lane_serves_one_process_tokens) {
+    World& w = world8();
+    REQUIRE(w.ok);
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start(w, "", { "--max-num-seqs", "6" }));
+        ref = lane_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    const std::vector<std::string> fseg = { "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_PREFILL=1", "RADIANCE_PP_SEG_ROWS=1" };
+    Serving pp;
+    REQUIRE(pp.start(w, "0:1+7:8/1:3+5:6/3:5+6:7", { "--max-num-seqs", "6", "--pp-lanes", "4" },
+                     cat(kSplitEnv, { "RADIANCE_PP_BG_LANE=1" }), {}, { {}, fseg, fseg }));
+    const std::vector<std::vector<int32_t>> got = lane_set(pp.port);
+    kill(pp.lead.child.pid, SIGTERM);
+    CHECK_EQ(pp.lead.finish(60), 0);
+    std::vector<std::string> slogs;
+    for (auto& s : pp.stage) {
+        CHECK_EQ(s->finish(30), 0);
+        slogs.push_back(s->output());
+    }
+    REQUIRE_EQ(ref.size(), got.size());
+    int differ = 0;
+    for (size_t i = 0; i < ref.size(); ++i) differ += ref[i] != got[i];
+    fprintf(stderr, "    segments + BG lane: %d of %zu prompts differ\n", differ, ref.size());
+    CHECK_EQ(differ, 0);
+    for (const std::string& sl : slogs) CHECK(sl.find("segment boundaries") != std::string::npos);
+    /* some steps ran in segments */
+    const size_t at = slogs[0].rfind("steps in segments");
+    CHECK(at != std::string::npos);
+    if (differ) fprintf(stderr, "    leader:\n%s\n    stage 1:\n%s\n", tail(pp.lead.output(), 30).c_str(), tail(slogs[0], 30).c_str());
+}
+
+/* A stage killed under a long request: the leader fails it and exits non-zero within seconds, and so does the other stage. */
+TEST(a_killed_stage_fails_the_leaders_requests_and_every_node_exits) {
+    World& w = world6();
+    REQUIRE(w.ok);
+    const std::vector<int32_t> p = prompt_ids(21, 50);
+    Serving pp;
+    REQUIRE(pp.start(w, "0:1+5:6/1:2+3:4/2:3+4:5", { "--pp-lanes", "2" }));
+    const std::vector<int32_t> before = complete(pp.port, p, 16);
+    REQUIRE(!before.empty());
+    int st = 0;
+    auto long_req = std::async(std::launch::async, [&] { return complete(pp.port, p, 4000, &st); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    kill(pp.stage[1]->child.pid, SIGKILL);   /* stage 2 */
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::vector<int32_t> cut = long_req.get();
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    fprintf(stderr, "    the request ended %.2f s after the kill with status %d and %zu tokens\n", s, st, cut.size());
+    CHECK(st != 200 || cut.size() < 4000);
+    CHECK(s < 10.0);
+    const int ls = pp.lead.finish(30);
+    const int s1 = pp.stage[0]->finish(30);
+    fprintf(stderr, "    the leader exited %d, stage 1 %d\n", ls, s1);
+    CHECK(ls != 0 && ls != 124);
+    CHECK(s1 != 0 && s1 != 124);
+}
+
+/* Stages whose options differ all refuse to start, naming the option; a stage given other stages too. */
+TEST(stages_whose_options_differ_refuse_to_start) {
+    World& w = world6();
+    REQUIRE(w.ok);
+    tiny::TempDir d("pp_chain_diff");
+    const ChainRun a = record_chain(w, d / "a", "0:1+5:6/1:2+3:4/2:3+4:5", { {}, {}, { "--max-num-seqs", "3" } });
+    CHECK(a.leader != 0);
+    for (int s : a.stage) CHECK(s != 0);
+    const bool named = a.llog.find("option --max-num-seqs") != std::string::npos;
+    if (!named) fprintf(stderr, "    leader:\n%s\n", tail(a.llog).c_str());
+    CHECK(named);
+    const ChainRun b = record_chain(w, d / "b", "0:1+5:6/1:2+3:4/2:3+4:5", { {}, { "--pp-stages", "0:1+5:6/1:3/3:5" } });
+    CHECK(b.leader != 0);
+    for (int s : b.stage) CHECK(s != 0);
+    CHECK(b.llog.find("option --pp-stages") != std::string::npos);
+}
+RAD_TEST_MAIN()

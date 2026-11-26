@@ -39,6 +39,11 @@ namespace rad::net {
 
 /* ------------------------------------------------------------------ frames */
 constexpr uint32_t kWireMagic   = 0x31505052u;   /* "RPP1" */
+/* P3 (twelve cards, --pp-stages): the ring ids one link carries -- lanes x the crossings between its two nodes (a looped
+ * chain's two follower stages share three a lane). RAD_PP_MAX_RING_IX (lanes x 2) on two nodes; this bounds a link's
+ * arrays (the verbs immediate holds 8 bits of id). */
+constexpr int kLinkMaxIx = RAD_PP_MAX_LANES * 4;
+static_assert(kLinkMaxIx >= RAD_PP_MAX_RING_IX, "a chain link holds at least a two-node link's rings");
 constexpr uint16_t kWireVersion = 1;
 
 enum FrameKind : uint16_t {
@@ -152,7 +157,7 @@ public:
      * this node does not hold in that role. */
     void attach(RadPpRing* const send[RAD_PP_N_RINGS], RadPpRing* const recv[RAD_PP_N_RINGS]);
     /* tp8 S5: the rings of `n` ring indices (lane * RAD_PP_N_RINGS + crossing, abi/rad_pp.h), at most
-     * RAD_PP_MAX_RING_IX. attach() is attach_n(.., RAD_PP_N_RINGS): one lane. */
+     * kLinkMaxIx (P3; RAD_PP_MAX_RING_IX before). attach() is attach_n(.., RAD_PP_N_RINGS): one lane. */
     void attach_n(RadPpRing* const* send, RadPpRing* const* recv, int n);
 
     /* The verbs data path replaces the socket for kData frames (node_link_verbs.cpp). Before
@@ -215,8 +220,18 @@ public:
      * receive thread (TCP); publishes it to the local consumers. Checks order and overrun. */
     int land(int id, uint64_t seq, uint64_t rows, uint64_t bytes, uint64_t parts);
     /* By ring index (lane * RAD_PP_N_RINGS + crossing). */
-    RadPpRing* recv_ring(int id) const { return id >= 0 && id < RAD_PP_MAX_RING_IX ? recv_[id] : nullptr; }
-    RadPpRing* send_ring(int id) const { return id >= 0 && id < RAD_PP_MAX_RING_IX ? send_[id] : nullptr; }
+    RadPpRing* recv_ring(int id) const { return id >= 0 && id < kLinkMaxIx ? recv_[id] : nullptr; }
+    RadPpRing* send_ring(int id) const { return id >= 0 && id < kLinkMaxIx ? send_[id] : nullptr; }
+    /* P3 (a chain's mesh of links): `l` is another link of this node. fan: every control frame send() / send2() writes here
+     * is written there too, in the same order (the leader's step frames and asks reach every stage). group: a fault that takes
+     * this link down takes `l` down too (and its peer learns it by kAbort), so every node of the chain stops at once; mutual
+     * calls make a group of links. Before start(). */
+    void add_fanout(NodeLink* l) { if (l && l != this) fan_.push_back(l); }
+    void add_group(NodeLink* l) { if (l && l != this) group_.push_back(l); }
+    void stop_from_group(const std::string& why);
+    /* P3: the stage watchdog keys on two-node roles (X1 in -> X2 out); a chain link turns it off (the rings' device deadline
+     * stays). Before start(). */
+    void set_stage_ms(int ms) { o_.stage_ms = ms; }
     int fd() const { return fd_; }
     const LinkOpts& opts() const { return o_; }
 
@@ -238,10 +253,11 @@ private:
 
     int      fd_ = -1;
     LinkOpts o_;
-    RadPpRing* send_[RAD_PP_MAX_RING_IX] = {};
-    RadPpRing* recv_[RAD_PP_MAX_RING_IX] = {};
-    uint64_t   sent_[RAD_PP_MAX_RING_IX] = {};
-    int        n_ix_ = RAD_PP_N_RINGS;   /* ring indices attached: RAD_PP_N_RINGS a lane */
+    RadPpRing* send_[kLinkMaxIx] = {};
+    RadPpRing* recv_[kLinkMaxIx] = {};
+    uint64_t   sent_[kLinkMaxIx] = {};
+    int        n_ix_ = RAD_PP_N_RINGS;   /* ring indices attached: RAD_PP_N_RINGS a lane (P3: a chain link's crossings a lane) */
+    std::vector<NodeLink*> fan_, group_;   /* P3 */
     std::unique_ptr<DataPath> dp_;
 
     std::mutex              tx_mu_;

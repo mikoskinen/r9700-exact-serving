@@ -86,6 +86,12 @@ struct PpGlobal {
     /* tp8 S6: the KV layers both nodes hold of one source (rad_pp_kv_copy): group, slot here, model layer */
     std::mutex kv_mu;
     std::vector<std::array<int32_t, 3>> kv_copies;
+    /* P3 (--pp-stages): the chain's hops (rad_pp_chain; 0 = none) and the crossings a follower stage named by the layer they
+     * enter (rad_pp_crossing_at: row bytes, parts; the largest of every declare) */
+    std::atomic<int> n_hops{ 0 };
+    int32_t hop_node[RAD_PP_MAX_HOPS] = {}, hop_lo[RAD_PP_MAX_HOPS] = {}, hop_hi[RAD_PP_MAX_HOPS] = {};
+    std::mutex xat_mu;
+    std::map<int, std::pair<int64_t, int>> xat;
 };
 PpGlobal& pp_g() { static PpGlobal g; return g; }
 }  /* namespace */
@@ -120,6 +126,30 @@ extern "C" int rad_pp_info(RadPpInfo* out) {
     out->reserved[4] = g.rkeys.load();  /* tp8 loop P41 step 5: 1 = X1 in the keys form (layer l's window keys for the follower) */
     for (int i = 0; i < RAD_PP_N_RINGS; ++i) out->ring[i] = g.ring[lane * RAD_PP_N_RINGS + i].load();
     return 0;
+}
+
+/* P3: the chain of hops (abi/rad_pp.h RadPpChain), set by pp_check before any declare */
+extern "C" int rad_pp_chain(RadPpChain* out) {
+    if (!out) return RAD_E_INVAL;
+    std::memset(out, 0, sizeof *out);
+    PpGlobal& g = pp_g();
+    const int n = g.n_hops.load(std::memory_order_acquire);
+    out->n_hops = n;
+    for (int j = 0; j < n && j < RAD_PP_MAX_HOPS; ++j) {
+        out->node[j] = g.hop_node[j];
+        out->lo[j] = g.hop_lo[j];
+        out->hi[j] = g.hop_hi[j];
+    }
+    return 0;
+}
+
+extern "C" void rad_pp_crossing_at(int at, int64_t row_bytes, int parts) {
+    if (at < 0 || row_bytes < 0) return;
+    PpGlobal& g = pp_g();
+    std::lock_guard<std::mutex> lk(g.xat_mu);
+    auto& e = g.xat[at];
+    e.first = std::max(e.first, row_bytes);
+    e.second = std::max(e.second, parts);
 }
 
 extern "C" void rad_pp_segments(const int32_t* bounds, int n) {
@@ -220,7 +250,7 @@ const char* role(int rank) { return rank == 0 ? "leader" : "follower"; }
 /* Options that are each node's own: they may differ between the two. */
 const std::vector<std::string>& node_own_options() {
     static const std::vector<std::string> v = {
-        "--pp-rank", "--pp-peer", "--host", "--port", "--model", "--radiance-home", "--download-dir",
+        "--pp-rank", "--pp-peer", "--pp-peers", "--host", "--port", "--model", "--radiance-home", "--download-dir",
         "--model-revision", "--gpu-memory-mib", "--gpu-headroom-mib", "--host-pool-mib",
         /* not --tp or --p2p (review F5): a TP2 node behind a TP4 one folds its sums over another rank
          * count, so its answers are neither build's; RADIANCE_PP_ALLOW_DIFF="option --tp" for a test */
@@ -298,11 +328,18 @@ int env_ms(const char* k, int dflt) {
 /* ================================================================== start-up */
 int Engine::pp_check() {
     if (!pp_on()) return RAD_OK;
+    if (cfg_.pp_chain()) {
+        RAD_TRY(pp_chain_check());
+    } else if (cfg_.pp_nodes != 2) {
+        RAD_ERR("--pp-nodes %d needs --pp-stages (P3): the stages' layer ranges, e.g. 0-6+35-39/7-13+21-27/14-20+28-34",
+                cfg_.pp_nodes);
+        return RAD_E_INVAL;
+    }
     if (cfg_.pp_cut_t <= cfg_.pp_cut_h) {
         RAD_ERR("--pp-nodes 2 needs --pp-cut H,T: the follower's layers [H, T)");
         return RAD_E_INVAL;
     }
-    if (cfg_.pp_peer.empty() && !cfg_.debug_graph) {
+    if (cfg_.pp_peer.empty() && !cfg_.debug_graph && !cfg_.pp_chain()) {
         RAD_ERR("--pp-nodes 2 needs --pp-peer HOST[:PORT]: the other node");
         return RAD_E_INVAL;
     }
@@ -363,7 +400,7 @@ int Engine::pp_check() {
                "follower; prefix hits on VRAM blocks and checkpoint restores are");
     }
     PpGlobal& g = pp_g();
-    g.nodes = 2;
+    g.nodes = cfg_.pp_nodes;   /* P3: 2 .. RAD_PP_MAX_NODES */
     g.rank = cfg_.pp_rank;
     g.cut_h = cfg_.pp_cut_h;
     g.cut_t = cfg_.pp_cut_t;
@@ -391,6 +428,18 @@ int Engine::pp_check() {
         }
     }
     g.lanes = n_lanes_;
+    if (cfg_.pp_chain()) {   /* P3 */
+        std::string hops;
+        for (const Config::PpHop& hp : cfg_.pp_hops) hops += fmt("%s%d:[%d,%d)", hops.empty() ? "" : " -> ", hp.node, hp.lo, hp.hi);
+        std::string mine;
+        for (const Config::PpHop& hp : cfg_.pp_hops)
+            if (hp.node == cfg_.pp_rank) mine += fmt("%s[%d,%d)", mine.empty() ? "" : " + ", hp.lo, hp.hi);
+        decide("pipeline chain", fmt("stage %d of %d (%s), link %s to the leader, %d lane%s", cfg_.pp_rank, cfg_.pp_nodes,
+                                     mine.c_str(), cfg_.node_link ? "verbs" : "tcp", n_lanes_, n_lanes_ == 1 ? "" : "s"),
+               fmt("--pp-stages %s: a lane step's hops %s; every crossing rides the link between its two nodes, the leader's "
+                   "frames go to every stage (P3)", cfg_.pp_stages.c_str(), hops.c_str()));
+        return RAD_OK;
+    }
     decide("two-node pipeline", fmt("%s of W(%d,%d), link %s, %d lane%s", role(cfg_.pp_rank), cfg_.pp_cut_h,
                                     cfg_.pp_cut_t, cfg_.node_link ? "verbs" : "tcp", n_lanes_, n_lanes_ == 1 ? "" : "s"),
            fmt("the follower holds layers [%d, %d), the leader every other layer, the embedding and "
@@ -417,24 +466,6 @@ int Engine::pp_connect() {
                      ? "-- the follower looks the step's embedding up itself; the leader sends no X1 (tp8 dev 1a)"
                      : fmt("is not taken at W(%d,%d): X1 is the residual after layer %d (it applies at W(0, t) only)",
                            cfg_.pp_cut_h, cfg_.pp_cut_t, cfg_.pp_cut_h - 1).c_str());
-    std::string err;
-    if (pp_follower()) {
-        /* Robustness 4: listen where the leader reaches this node (the address the route to
-         * --pp-peer leaves from) and take a connection only from --pp-peer's address.
-         * RADIANCE_PP_BIND names the address instead; RADIANCE_PP_ANY_PEER=1 takes any peer. */
-        const char* bind = std::getenv("RADIANCE_PP_BIND");
-        std::string at = bind && *bind ? bind : net::local_address_for(cfg_.pp_peer, cfg_.pp_port);
-        if (at.empty()) at = "0.0.0.0";
-        const char* any = std::getenv("RADIANCE_PP_ANY_PEER");
-        const bool any_peer = any && !std::strcmp(any, "1");
-        pp_link_ = net::NodeLink::listen(at, cfg_.pp_port, o, &err, any_peer ? std::string() : cfg_.pp_peer);
-    } else {
-        pp_link_ = net::NodeLink::connect(cfg_.pp_peer, cfg_.pp_port, o, &err);
-    }
-    if (!pp_link_) {
-        RAD_ERR("two-node pipeline: %s", err.c_str());
-        return RAD_E_IO;
-    }
     /* Phase 1: everything both nodes must hold the same before either declares a weight. */
     net::Facts f;
     f.add("protocol", "tp8-s4 wire 1");
@@ -486,6 +517,28 @@ int Engine::pp_connect() {
                 f.add("option file " + r.flag, net::sampled_identity(r.value));
         }
     }
+    std::string err;
+    if (cfg_.pp_chain()) {   /* P3: a link to every other node, rendezvous 1 on each */
+        f.add("stages", cfg_.pp_stages);
+        return pp_chain_connect(&f);
+    }
+    if (pp_follower()) {
+        /* Robustness 4: listen where the leader reaches this node (the address the route to
+         * --pp-peer leaves from) and take a connection only from --pp-peer's address.
+         * RADIANCE_PP_BIND names the address instead; RADIANCE_PP_ANY_PEER=1 takes any peer. */
+        const char* bind = std::getenv("RADIANCE_PP_BIND");
+        std::string at = bind && *bind ? bind : net::local_address_for(cfg_.pp_peer, cfg_.pp_port);
+        if (at.empty()) at = "0.0.0.0";
+        const char* any = std::getenv("RADIANCE_PP_ANY_PEER");
+        const bool any_peer = any && !std::strcmp(any, "1");
+        pp_link_ = net::NodeLink::listen(at, cfg_.pp_port, o, &err, any_peer ? std::string() : cfg_.pp_peer);
+    } else {
+        pp_link_ = net::NodeLink::connect(cfg_.pp_peer, cfg_.pp_port, o, &err);
+    }
+    if (!pp_link_) {
+        RAD_ERR("two-node pipeline: %s", err.c_str());
+        return RAD_E_IO;
+    }
     net::Facts theirs;
     if (net::exchange(*pp_link_, net::kHello, f, &theirs, o.connect_ms, &err) < 0) {
         RAD_ERR("two-node pipeline: the rendezvous failed: %s", err.c_str());
@@ -519,6 +572,7 @@ int Engine::pp_connect() {
  * counts, so every group -- zeroed or not -- holds the same blocks on both (rendezvous 2 checks). */
 int Engine::pp_kv_agree(int64_t* least) {
     if (!pp_link_) return RAD_OK;
+    if (cfg_.pp_chain()) return pp_agree_min(net::kKvCap, "kv tokens", least, "KV capacity (before the carve)");   /* P3 */
     const int64_t mine = *least;   /* -1: every rank of this node holds no paged cache */
     net::Facts f, theirs;
     f.add("kv tokens", std::to_string(mine < 0 ? -1 : mine));
@@ -554,8 +608,9 @@ int Engine::pp_serve_setup() {
     }
     PpGlobal& g = pp_g();
     /* ---- the rings: this node's ring of each crossing, sized for the plugin's rows; one pair a lane
-     * (tp8 S5), so each ring has at most one payload in flight as with one lane */
-    for (int id = 0; id < RAD_PP_N_RINGS; ++id) {
+     * (tp8 S5), so each ring has at most one payload in flight as with one lane. P3: a chain's crossings (pp_chain_rings). */
+    if (cfg_.pp_chain()) RAD_TRY(pp_chain_rings());
+    for (int id = 0; id < RAD_PP_N_RINGS && !cfg_.pp_chain(); ++id) {
         const int64_t rb = g.row_bytes[id].load();
         const int parts = std::max(1, g.parts[id].load());
         if (rb <= 0) {
@@ -588,8 +643,10 @@ int Engine::pp_serve_setup() {
         }
     }
     /* ---- tp8 loop P10: RADIANCE_PP_SEND_ASYNC -- one card staging buffer on the sending rank (rank 0, `sender` of the
-     * plugin's stage_send), kept by the budget beside the step staging; every send ring names it */
-    if (const int64_t arows = pp_send_async_rows(); arows > 0) {
+     * plugin's stage_send), kept by the budget beside the step staging; every send ring names it. P3: the leader only on a
+     * chain (a follower stage's crossings go on the pass's stream) */
+    const bool async_here = !(cfg_.pp_chain() && pp_follower());
+    if (const int64_t arows = async_here ? pp_send_async_rows() : 0; arows > 0) {
         const int64_t sb = pp_send_async_bytes();
         if (sb <= 0) {
             RAD_ERR("two-node pipeline: RADIANCE_PP_SEND_ASYNC=%lld but this node's crossing has no row bytes",
@@ -622,7 +679,7 @@ int Engine::pp_serve_setup() {
     }
     /* ---- tp8 loop P10b: RADIANCE_PP_RECV_ASYNC -- a card staging buffer on every rank of this node, kept by the budget
      * beside the step staging; every receive ring names them */
-    if (const int64_t rrows = pp_recv_async_rows(); rrows > 0) {
+    if (const int64_t rrows = async_here ? pp_recv_async_rows() : 0; rrows > 0) {
         const int64_t rb = pp_recv_async_bytes();
         if (rb <= 0) {
             RAD_ERR("two-node pipeline: RADIANCE_PP_RECV_ASYNC=%lld but this node's crossing has no row bytes", (long long)rrows);
@@ -665,7 +722,7 @@ int Engine::pp_serve_setup() {
     }
     /* ---- tp8 loop P46: RADIANCE_PP_SEND_ASH -- a card staging buffer on every rank of this node for its share of a row-sharded
      * payload, kept by the budget beside the step staging; every send ring names them, fn4 pp_send_ash turns the path on / off */
-    if (const int64_t hrows = pp_send_ash_rows(); hrows > 0) {
+    if (const int64_t hrows = async_here ? pp_send_ash_rows() : 0; hrows > 0) {
         const int64_t hb = pp_send_ash_bytes();
         if (hb <= 0) {
             RAD_ERR("two-node pipeline: RADIANCE_PP_SEND_ASH=%lld but this node's crossing has no row bytes", (long long)hrows);
@@ -707,6 +764,7 @@ int Engine::pp_serve_setup() {
                  (long long)hrows, pp_leader() ? "X1" : "X2", (long long)hrows, st.size(), humanb(hb).c_str(), rings,
                  fn4::pp_send_ash(), (long long)g_pp_live_rows.load(std::memory_order_relaxed));
     }
+    if (cfg_.pp_chain()) return pp_chain_setup();   /* P3: rendezvous 2 a link, the data paths, the threads, ready */
     /* ---- rendezvous 2: what both carved and laid out */
     net::Facts f;
     {
@@ -1213,6 +1271,36 @@ int Engine::pp_peer_check(const std::string& name, int v, std::string* why) {
         std::lock_guard<std::mutex> lk(pp_ans_mu_);
         id = ++pp_ask_seq_;
     }
+    if (cfg_.pp_chain()) {   /* P3: the ask fans out to every stage; taken when no stage refuses and one takes it */
+        const std::string body = name + "\t" + std::to_string(v);
+        if (pp_link_->send(net::kFn4Ask, id, 0, body.data(), (int64_t)body.size()) < 0) {
+            *why = "the ask did not go out: " + pp_link_->why();
+            return 0;
+        }
+        const size_t want = pp_peers_.size();
+        const int wait_ms = env_ms("RADIANCE_PP_ASK_MS", 10000);
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+        std::unique_lock<std::mutex> lk(pp_ans_mu_);
+        while (pp_ans_multi_[id].size() < want) {
+            if (!pp_link_->alive()) { *why = "the link to a stage went down"; pp_ans_multi_.erase(id); return 0; }
+            if (std::chrono::steady_clock::now() >= end) {
+                *why = fmt("%zu of %zu stages answered within %d ms", pp_ans_multi_[id].size(), want, wait_ms);
+                pp_ans_multi_.erase(id);
+                return 0;
+            }
+            pp_ans_cv_.wait_for(lk, std::chrono::milliseconds(50));
+        }
+        int verdict = -1;
+        std::string w;
+        for (const auto& a : pp_ans_multi_[id]) {
+            if (a.first < 0) { verdict = -1; w = a.second; break; }
+            if (a.first > 0) verdict = 1;
+            if (w.empty()) w = a.second;
+        }
+        pp_ans_multi_.erase(id);
+        *why = w;
+        return verdict > 0 ? 1 : -1;
+    }
     const std::string body = name + "\t" + std::to_string(v);
     if (pp_link_->send(net::kFn4Ask, id, 0, body.data(), (int64_t)body.size()) < 0) {
         *why = "the ask did not go out: " + pp_link_->why();
@@ -1459,6 +1547,8 @@ void Engine::pp_close(const char* why) {
     pp_split_note();
     if (pp_leader()) fn4::set_peer_check(nullptr);
     pp_link_->close(why);
+    for (PpPeer& P : pp_peers_)   /* P3: a chain's other links */
+        if (P.own) P.own->close(why);
     RAD_INFO("two-node pipeline: link closed (%s); %lld steps and %lld builds shipped", why,
              (long long)pp_steps_shipped_, (long long)pp_builds_shipped_);
     if (pp_kv_tier_ && pp_leader())   /* tp8 loop P85 */
@@ -3522,6 +3612,856 @@ int Engine::follower_loop() {
     }
     for (RadEvent& e : seg_ev) if (e) rad_event_destroy(e);
     return RAD_OK;
+}
+
+/* ================================================================== P3: chains (--pp-stages, twelve cards 26.11.2026)
+ *
+ * N nodes (2 .. RAD_PP_MAX_NODES), each a --tp group; stage k = node rank k holds one or more layer ranges
+ * (Config::pp_hops). A lane step runs its hops in layer order: the leader's head, then each follower stage's range in turn
+ * (a "looped" stage is visited more than once a step), then the leader's tail. The leader runs exactly the two-node
+ * leader's program on W(h, t) = (the end of its head, the start of its tail): its X1 goes to the first hop's stage, its X2
+ * comes from the last one's. A follower stage runs chain_loop: every step frame of the leader is replayed into its lane's
+ * builder and its ranges are issued as RAD_PP_PART_SEG passes [lo, hi) (or segments of them at the plugin's boundaries),
+ * each only once the payload of the crossing into it has LANDED on this node -- the card never waits on a receive, so a
+ * stage's two visits of a lane step and every other lane's visits interleave without the order of any two nodes' streams
+ * being able to deadlock, and the card runs whatever input is there. Links: a mesh (every pair of nodes), so the leader's
+ * frames reach every stage directly and each crossing rides the link between its two nodes; any link's fault takes every
+ * link of the node down (NodeLink::add_group), a clean stop stops every node cleanly. Arithmetic: every hop runs the same
+ * layers with the same kernels as on two nodes; crossings carry bytes (rule A). */
+Engine::PpPeer* Engine::pp_peer_of(int node) {
+    for (PpPeer& p : pp_peers_)
+        if (p.peer == node) return &p;
+    return nullptr;
+}
+
+int Engine::pp_chain_check() {
+    const auto& H = cfg_.pp_hops;
+    int nst = 0;
+    for (const Config::PpHop& h : H) nst = std::max(nst, h.node + 1);
+    if (cfg_.pp_nodes != nst) {
+        RAD_ERR("--pp-stages %s names %d stages, --pp-nodes is %d: give --pp-nodes %d", cfg_.pp_stages.c_str(), nst,
+                cfg_.pp_nodes, nst);
+        return RAD_E_INVAL;
+    }
+    if (cfg_.pp_rank < 0 || cfg_.pp_rank >= nst) {
+        RAD_ERR("--pp-rank %d: the stages of --pp-stages are 0..%d", cfg_.pp_rank, nst - 1);
+        return RAD_E_INVAL;
+    }
+    if (!cfg_.debug_graph && ((int)cfg_.pp_peers.size() != nst || (int)cfg_.pp_peer_ports.size() != nst)) {
+        RAD_ERR("--pp-stages with %d stages needs --pp-peers HOST:PORT,... naming every node by rank (%zu given)", nst,
+                cfg_.pp_peers.size());
+        return RAD_E_INVAL;
+    }
+    struct Refusal { const char* env; const char* why; };
+    const Refusal no[] = {
+        { "RADIANCE_PP_KV_CHECK", "the KV-copy check compares one follower's copies with the leader's" },
+        { "RADIANCE_KV_TIER_PAIR", "the host KV tier's copies are carried to one follower" },
+        { "RADIANCE_PP_ISSUE_AHEAD", "a step issued ahead of its collect is ordered by one follower's X1" },
+        { "RADIANCE_PP_FOLLOWER_EMBED", "the follower's own lookup is W(0, t)'s" },
+    };
+    for (const Refusal& r : no)
+        if (const char* v = std::getenv(r.env); v && *v && std::strcmp(v, "0")) {
+            RAD_ERR("pipeline chain (P3): %s=%s is not built for a chain of stages (%s); unset it", r.env, v, r.why);
+            return RAD_E_UNSUPPORTED;
+        }
+    if (pp_follower())
+        for (const char* e : { "RADIANCE_PP_SEND_ASYNC", "RADIANCE_PP_RECV_ASYNC", "RADIANCE_PP_SEND_ASH" })
+            if (const char* v = std::getenv(e); v && *v && std::strcmp(v, "0"))
+                RAD_WARN("pipeline chain (P3): %s=%s is not taken on a follower stage: its crossings go on the pass's stream", e, v);
+    PpGlobal& g = pp_g();
+    for (size_t j = 0; j < H.size() && j < (size_t)RAD_PP_MAX_HOPS; ++j) {
+        g.hop_node[j] = H[j].node;
+        g.hop_lo[j] = H[j].lo;
+        g.hop_hi[j] = H[j].hi;
+    }
+    g.n_hops.store((int)H.size(), std::memory_order_release);
+    return RAD_OK;
+}
+
+int Engine::pp_chain_connect(const void* fp) {
+    const net::Facts& f0 = *static_cast<const net::Facts*>(fp);
+    net::LinkOpts o = net::LinkOpts::from_env();
+    o.stage_ms = 0;   /* the two-node stage watchdog's roles (X1 in -> X2 out) are not a chain stage's: the rings' deadline stays */
+    const int me = cfg_.pp_rank, N = cfg_.pp_nodes;
+    pp_peers_.clear();
+    pp_peers_.resize((size_t)N - 1);
+    std::vector<std::string> own = { "role", "rank" };
+    for (const std::string& k : node_own_options()) own.push_back("option " + k);
+    for (const std::string& k : allowed_differences()) own.push_back(k);
+    std::string err;
+    size_t k = 0;
+    auto fail_all = [&](const char* why) {
+        for (PpPeer& p : pp_peers_)
+            if (p.own) p.own->fail(why);
+    };
+    /* phase A, every link: the lower ranks connect to the higher ones, node b listens on its port + a for node a < b (one port
+     * a link); a node accepts the lower ranks in rank order, then connects to the higher ones */
+    for (int q = 0; q < N; ++q) {
+        if (q == me) continue;
+        PpPeer& P = pp_peers_[k++];
+        P.peer = q;
+        if (q < me) {
+            const int port = cfg_.pp_peer_ports[(size_t)me] + q;
+            const char* bind = std::getenv("RADIANCE_PP_BIND");
+            std::string at = bind && *bind ? bind : net::local_address_for(cfg_.pp_peers[(size_t)q], port);
+            if (at.empty()) at = "0.0.0.0";
+            const char* any = std::getenv("RADIANCE_PP_ANY_PEER");
+            RAD_INFO("pipeline chain: stage %d waits for stage %d on port %d", me, q, port);
+            P.own = net::NodeLink::listen(at, port, o, &err, any && !std::strcmp(any, "1") ? std::string() : cfg_.pp_peers[(size_t)q]);
+        } else {
+            P.own = net::NodeLink::connect(cfg_.pp_peers[(size_t)q], cfg_.pp_peer_ports[(size_t)q] + me, o, &err);
+        }
+        if (!P.own) {
+            RAD_ERR("pipeline chain: the link between stages %d and %d: %s", me, q, err.c_str());
+            fail_all("another link of this node could not be set up");
+            return RAD_E_IO;
+        }
+        P.link = P.own.get();
+    }
+    /* phase B, rendezvous 1 on every link (each side sends first): any difference stops every node */
+    for (PpPeer& P : pp_peers_) {
+        const int q = P.peer;
+        net::Facts f = f0, theirs;
+        f.add("rank", std::to_string(me));
+        if (net::exchange(*P.link, net::kHello, f, &theirs, o.connect_ms, &err) < 0) {
+            RAD_ERR("pipeline chain: the rendezvous with stage %d failed: %s", q, err.c_str());
+            fail_all("another link of this node failed its rendezvous");
+            return RAD_E_IO;
+        }
+        std::vector<std::string> bad = net::differences(f, theirs, own);
+        const std::string* pr = theirs.find("rank");
+        if (!pr || std::atoi(pr->c_str()) != q)
+            bad.push_back(fmt("rank: the node at stage %d's address says it is rank %s (--pp-rank / --pp-peers)", q,
+                              pr ? pr->c_str() : "none"));
+        if (!bad.empty()) {
+            for (const std::string& d : bad) RAD_ERR("pipeline chain: stages %d and %d differ: %s", me, q, d.c_str());
+            RAD_ERR("pipeline chain: %zu difference(s) before declare: the stages refuse to start (RADIANCE_PP_ALLOW_DIFF=key,... "
+                    "accepts named ones)", bad.size());
+            fail_all("the rendezvous found differences between the nodes");
+            return RAD_E_STATE;
+        }
+        RAD_INFO("pipeline chain: rendezvous 1 with stage %d passed: %zu facts equal (binary %s, model %s)", q, f.kv.size(),
+                 f.find("binary")->c_str(), f.find("model")->c_str());
+    }
+    /* the control link: the leader's to the stage of its first hop (its X1's), a follower's to the leader */
+    const int ctl = me == 0 ? cfg_.pp_hops[1].node : 0;
+    PpPeer* C = pp_peer_of(ctl);
+    if (!C) return RAD_E_STATE;
+    pp_link_ = std::move(C->own);
+    C->link = pp_link_.get();
+    for (PpPeer& a : pp_peers_)
+        for (PpPeer& b : pp_peers_)
+            if (&a != &b) a.link->add_group(b.link);
+    RAD_INFO("pipeline chain: stage %d linked to %zu other stage(s); control link to stage %d%s", me, pp_peers_.size(), ctl,
+             me == 0 ? ", every step frame and switch ask fanned out to every stage (once the stages are ready)" : "");
+    return RAD_OK;
+}
+
+int Engine::pp_agree_min(uint16_t kind, const char* key, int64_t* value, const char* what) {
+    const int64_t mine = *value;
+    int64_t agreed = mine;
+    std::string peers;
+    for (PpPeer& P : pp_peers_) {
+        net::Facts f, theirs;
+        f.add(key, std::to_string(mine < 0 ? -1 : mine));
+        std::string err;
+        if (net::exchange(*P.link, kind, f, &theirs, P.link->opts().connect_ms, &err) < 0) {
+            RAD_ERR("pipeline chain: %s not exchanged with stage %d: %s", what, P.peer, err.c_str());
+            return RAD_E_IO;
+        }
+        const std::string* t = theirs.find(key);
+        char* end = nullptr;
+        const long long peer = t ? std::strtoll(t->c_str(), &end, 10) : -2;
+        if (!t || !end || *end || peer < -1) {
+            P.link->fail(fmt("stage %d's %s is not a token count", P.peer, what));
+            return RAD_E_STATE;
+        }
+        if (peer >= 0 && (agreed < 0 || peer < agreed)) agreed = peer;
+        peers += fmt(", stage %d %lld", P.peer, peer);
+    }
+    *value = agreed;
+    RAD_INFO("pipeline chain: %s agreed at %lld tokens on every stage (this node %lld%s)", what, (long long)agreed,
+             (long long)mine, peers.c_str());
+    return RAD_OK;
+}
+
+/* The crossings, the rings this node holds of them and which link carries each (pp_serve_setup's first part on a chain). */
+int Engine::pp_chain_rings() {
+    PpGlobal& g = pp_g();
+    const auto& H = cfg_.pp_hops;
+    const int me = cfg_.pp_rank, N = cfg_.pp_nodes;
+    pp_xing_.clear();
+    for (size_t j = 1; j < H.size(); ++j) {
+        PpXing x;
+        x.j = (int)j;
+        x.at = H[j].lo;
+        x.from = H[j - 1].node;
+        x.to = H[j].node;
+        x.peer = me == x.from ? x.to : me == x.to ? x.from : -1;
+        pp_xing_.push_back(x);
+    }
+    /* a crossing's index among those between its two nodes (chain order); ring id = lane * K + that index, K the most crossings
+     * any pair carries (every node computes the same from the same stages) */
+    auto pair_of = [](const PpXing& x) { return std::make_pair(std::min(x.from, x.to), std::max(x.from, x.to)); };
+    int K = RAD_PP_N_RINGS;
+    for (int a = 0; a < N; ++a)
+        for (int b = a + 1; b < N; ++b) {
+            int n = 0;
+            for (const PpXing& x : pp_xing_) n += pair_of(x) == std::make_pair(a, b);
+            K = std::max(K, n);
+        }
+    pp_link_k_ = K;
+    if ((int64_t)K * n_lanes_ > net::kLinkMaxIx) {
+        RAD_ERR("pipeline chain: %d lanes x %d crossings between two stages is past a link's %d rings", n_lanes_, K, net::kLinkMaxIx);
+        return RAD_E_UNSUPPORTED;
+    }
+    for (size_t i = 0; i < pp_xing_.size(); ++i) {
+        PpXing& x = pp_xing_[i];
+        int loc = 0;
+        for (size_t q = 0; q < i; ++q) loc += pair_of(pp_xing_[q]) == pair_of(x);
+        x.local = loc;
+    }
+    for (PpPeer& P : pp_peers_) {
+        P.xing.clear();
+        P.send.assign((size_t)K * (size_t)n_lanes_, nullptr);
+        P.recv.assign((size_t)K * (size_t)n_lanes_, nullptr);
+    }
+    std::map<int, std::pair<int64_t, int>> xat;
+    {
+        std::lock_guard<std::mutex> lk(g.xat_mu);
+        xat = g.xat;
+    }
+    for (size_t i = 0; i < pp_xing_.size(); ++i) {
+        PpXing& x = pp_xing_[i];
+        if (x.peer < 0) continue;
+        PpPeer* P = pp_peer_of(x.peer);
+        if (!P) return RAD_E_STATE;
+        P->xing.push_back((int)i);
+        int64_t rb = -1;
+        int parts = 0;
+        if (const auto it = xat.find(x.at); it != xat.end()) {
+            rb = it->second.first;
+            parts = it->second.second;
+        } else if (me == 0 && i == 0) {   /* the leader's X1 / X2 as the plugin names them on two nodes */
+            rb = g.row_bytes[RAD_PP_X1].load();
+            parts = g.parts[RAD_PP_X1].load();
+        } else if (me == 0 && i + 1 == pp_xing_.size()) {
+            rb = g.row_bytes[RAD_PP_X2].load();
+            parts = g.parts[RAD_PP_X2].load();
+        }
+        if (rb <= 0) {
+            RAD_ERR("pipeline chain: the '%s' plugin names no crossing into layer %d (rad_pp_crossing_at%s): it cannot run as stage "
+                    "%d of this chain", plugins_.arch_plugin.c_str(), x.at, me == 0 ? " / rad_pp_crossing" : "", me);
+            return RAD_E_UNSUPPORTED;
+        }
+        x.row_bytes = rb;
+        x.parts = std::max(1, parts);
+        x.cap = rb * cfg_.max_tok + (int64_t)x.parts * RAD_PP_PART_ALIGN + RAD_PP_TRAILER;
+        const bool sends = x.from == me;
+        /* the ring's id is the plugin's ring slot for it here: the leader sends X1 and receives X2; a follower stage receives
+         * every crossing into one of its ranges as X1 and sends every one out as X2 */
+        const int id = me == 0 ? (sends ? RAD_PP_X1 : RAD_PP_X2) : (sends ? RAD_PP_X2 : RAD_PP_X1);
+        for (int lane = 0; lane < n_lanes_; ++lane) {
+            void* mem = rad_dev_alloc(RAD_PP_RING_HDR + x.cap, RAD_MEM_HOST_PINNED);
+            if (!mem) {
+                RAD_ERR("pipeline chain: no pinned host memory for the ring of the crossing into layer %d, lane %d (%s)", x.at, lane,
+                        humanb(RAD_PP_RING_HDR + x.cap).c_str());
+                return RAD_E_NOMEM;
+            }
+            RadPpRing* r = static_cast<RadPpRing*>(mem);
+            net::ring_init(r, id, (uint64_t)x.cap, sends ? 0 : cfg_.tp, (uint64_t)env_ms("RADIANCE_PP_RECV_DEADLINE_MS", 600000));
+            if (sends && cfg_.tp >= 2) {
+                r->send_split = (uint64_t)pp_send_split();
+                r->send_ranks = (uint64_t)cfg_.tp;
+            }
+            x.ring[lane] = r;
+            (sends ? P->send : P->recv)[(size_t)lane * (size_t)K + (size_t)x.local] = r;
+            /* the leader keeps its two-node view: X1 = the first crossing, X2 = the last */
+            if (me == 0 && (i == 0 || i + 1 == pp_xing_.size())) {
+                const int ix = lane * RAD_PP_N_RINGS + id;
+                (sends ? pp_send_ : pp_recv_)[ix] = r;
+                pp_ring_cap_[ix] = x.cap;
+            }
+        }
+    }
+    return RAD_OK;
+}
+
+/* pp_serve_setup's rest on a chain: rendezvous 2 on every link, the data paths, the threads, the ready exchange. */
+int Engine::pp_chain_setup() {
+    PpGlobal& g = pp_g();
+    const int me = cfg_.pp_rank;
+    const char* clv = std::getenv("RADIANCE_PP_CHAIN_LINK");   /* the link between two follower stages: tcp (default) | verbs */
+    const int chain_link = clv && !std::strcmp(clv, "verbs") ? 1 : 0;
+    /* ---- rendezvous 2, a link at a time */
+    for (PpPeer& P : pp_peers_) {
+        net::Facts f;
+        const KVManager& kv = ranks_[0]->kv;
+        int64_t tokens = 0;
+        for (const KVGroupPlan& p : kv.plans()) {
+            f.add(fmt("kv group %d", p.index),
+                  fmt("%s kind %d block %lld window_blocks %lld states %lld", p.name.c_str(), p.kind, (long long)p.block_size,
+                      (long long)p.window_blocks, (long long)p.n_states) +
+                      (p.host_backed ? fmt(" kvram_slots %lld", (long long)p.n_slots) : std::string()));
+            f.add(fmt("kv blocks %d", p.index), fmt("%lld %d", (long long)(p.paged() ? p.n_blocks : p.n_states), p.zero ? 1 : 0));
+            if (p.kind == RAD_KV_FULL && p.block_size > 0 && !p.zero) {
+                const int64_t t = p.n_blocks * p.block_size;
+                if (tokens == 0 || t < tokens) tokens = t;
+            }
+        }
+        f.add("kv tokens", std::to_string(tokens));
+        f.add("checkpoint slots", std::to_string((long long)kv.checkpoint_slots()));
+        f.add("step batch layout", fmt("%016llx", (unsigned long long)sched_.wire_layout()));
+        f.add("lanes", std::to_string(n_lanes_));
+        f.add("chain rings a lane", std::to_string(pp_link_k_));
+        f.add("link", fmt("%s", (me == 0 || P.peer == 0 ? cfg_.node_link : chain_link) ? "verbs" : "tcp"));
+        for (int i : P.xing) {
+            const PpXing& x = pp_xing_[(size_t)i];
+            f.add(fmt("crossing into %d", x.at), fmt("%d -> %d, %lld bytes a row in %d part(s), ring %d", x.from, x.to,
+                                                     (long long)x.row_bytes, x.parts, x.local));
+        }
+        net::Facts theirs;
+        std::string err;
+        if (net::exchange(*P.link, net::kHello2, f, &theirs, P.link->opts().connect_ms, &err) < 0) {
+            RAD_ERR("pipeline chain: the second rendezvous with stage %d failed: %s", P.peer, err.c_str());
+            return RAD_E_IO;
+        }
+        std::vector<std::string> own2 = { "kv tokens", "checkpoint slots" };
+        for (const KVGroupPlan& p : kv.plans()) own2.push_back(fmt("kv blocks %d", p.index));
+        std::vector<std::string> diff = net::differences(f, theirs, own2);
+        /* the carve rule (review F1) against the leader: wherever a follower stage holds a group, the leader's count of it may
+         * not exceed the stage's (between two follower stages both are >= the leader's) */
+        if (me == 0 || P.peer == 0)
+            for (const KVGroupPlan& p : kv.plans()) {
+                const std::string kk = fmt("kv blocks %d", p.index);
+                const std::string* a = f.find(kk);
+                const std::string* t = theirs.find(kk);
+                long long n_me = -1, n_peer = -1;
+                int z_me = 0, z_peer = 0;
+                if (!a || !t || std::sscanf(a->c_str(), "%lld %d", &n_me, &z_me) != 2 ||
+                    std::sscanf(t->c_str(), "%lld %d", &n_peer, &z_peer) != 2) {
+                    diff.push_back(fmt("%s: this node '%s', stage %d '%s'", kk.c_str(), a ? a->c_str() : "none", P.peer,
+                                       t ? t->c_str() : "none"));
+                    continue;
+                }
+                const long long lead_n = me == 0 ? n_me : n_peer, fol_n = me == 0 ? n_peer : n_me;
+                const bool fol_holds = !(me == 0 ? z_peer : z_me);
+                if (fol_holds && lead_n > fol_n)
+                    diff.push_back(fmt("KV group '%s': the leader can hand out %lld blocks, stage %d holds %lld", p.name.c_str(), lead_n,
+                                       me == 0 ? P.peer : me, fol_n));
+            }
+        if (!diff.empty()) {
+            for (const std::string& d : diff) RAD_ERR("pipeline chain: stages %d and %d differ: %s", me, P.peer, d.c_str());
+            RAD_ERR("pipeline chain: %zu difference(s) after the KV carve: the stages refuse to serve", diff.size());
+            P.link->fail("the second rendezvous found differences between the nodes");
+            return RAD_E_STATE;
+        }
+    }
+    /* a follower stage refuses a replayed block id or slot past its own carve (BatchBuilder::set_wire_limits) */
+    if (pp_follower()) {
+        std::vector<int64_t> ids, slots;
+        for (const KVGroupPlan& p : ranks_[0]->kv.plans()) {
+            if (p.index < 0) continue;
+            if ((size_t)p.index >= ids.size()) { ids.resize((size_t)p.index + 1, -1); slots.resize((size_t)p.index + 1, -1); }
+            if (p.zero) continue;
+            if (p.paged() && p.n_blocks > 0 && p.block_size > 0) {
+                ids[(size_t)p.index] = p.n_blocks;
+                slots[(size_t)p.index] = p.n_blocks * p.block_size;
+            } else if (p.stateful() && p.n_states > 0) {
+                ids[(size_t)p.index] = slots[(size_t)p.index] = p.n_states;
+            }
+        }
+        for (int lane = 1; lane < n_lanes_; ++lane) sched_of(lane).set_wire_limits(ids, slots);
+        sched_.set_wire_limits(std::move(ids), std::move(slots));
+    }
+    /* ---- the data paths, the rings, the threads */
+    const int nix = pp_link_k_ * n_lanes_;
+    for (PpPeer& P : pp_peers_) {
+        const bool verbs = (me == 0 || P.peer == 0) ? cfg_.node_link == 1 : chain_link == 1;
+        if (verbs && !P.xing.empty()) {
+            sockaddr_storage a{};
+            socklen_t al = sizeof a;
+            char ip[INET6_ADDRSTRLEN] = "";
+            if (getsockname(P.link->fd(), (sockaddr*)&a, &al) == 0 && a.ss_family == AF_INET)
+                inet_ntop(AF_INET, &((sockaddr_in*)&a)->sin_addr, ip, sizeof ip);
+            const char* dev = std::getenv("RADIANCE_PP_DEV");
+            const char* gid = std::getenv("RADIANCE_PP_GID");
+            std::string err;
+            std::unique_ptr<net::DataPath> dp =
+                net::verbs_open_n(*P.link, dev ? dev : "auto", ip, gid ? std::atoi(gid) : -1, P.send.data(), P.recv.data(), nix, &err);
+            if (!dp) {
+                RAD_ERR("pipeline chain: verbs to stage %d: %s", P.peer, err.c_str());
+                return RAD_E_UNSUPPORTED;
+            }
+            RAD_INFO("pipeline chain: stage %d <-> %d: %s", me, P.peer, dp->describe().c_str());
+            P.link->set_data_path(std::move(dp));
+        }
+        P.link->attach_n(P.send.data(), P.recv.data(), nix);
+        if (pp_leader())
+            P.link->on_control = [this](net::Msg& m) -> bool {
+                if (m.h.kind == net::kFn4Ans) {
+                    std::lock_guard<std::mutex> lk(pp_ans_mu_);
+                    pp_ans_multi_[m.h.seq].emplace_back((int)(int64_t)m.h.aux, std::string(m.body.begin(), m.body.end()));
+                    pp_ans_cv_.notify_all();
+                    return true;
+                }
+                if (m.h.kind == net::kFn4State) {
+                    std::vector<int32_t> v(m.body.size() / sizeof(int32_t));
+                    if (!v.empty()) std::memcpy(v.data(), m.body.data(), v.size() * sizeof(int32_t));
+                    fn4::note_peer(v.data(), (int)v.size());
+                    return true;
+                }
+                return false;
+            };
+    }
+    for (PpPeer& P : pp_peers_) P.link->start();
+    if (const char* sp = std::getenv("RADIANCE_PP_STAMPS"); sp && *sp) {
+        const std::string path = me == 0 ? fmt("%s.leader", sp) : fmt("%s.stage%d", sp, me);
+        pp_stamps_ = std::fopen(path.c_str(), "w");
+        if (pp_stamps_) RAD_INFO("pipeline chain: stage busy stamps into %s", path.c_str());
+    }
+    if (me == 0)
+        for (int ix = 0; ix < n_lanes_ * RAD_PP_N_RINGS; ++ix) g.ring[ix] = pp_send_[ix] ? pp_send_[ix] : pp_recv_[ix];
+    /* ready on every link before the leader serves */
+    const std::string who = me == 0 ? std::string("leader") : fmt("stage %d", me);
+    for (PpPeer& P : pp_peers_)
+        if (P.link->send(net::kReady, 0, 0, who.data(), (int64_t)who.size()) < 0) {
+            RAD_ERR("pipeline chain: stage %d: %s", P.peer, P.link->why().c_str());
+            return RAD_E_IO;
+        }
+    for (PpPeer& P : pp_peers_) {
+        net::Msg m;
+        if (P.link->recv(&m, P.link->opts().connect_ms) < 0 || m.h.kind != net::kReady) {
+            RAD_ERR("pipeline chain: stage %d did not report ready: %s", P.peer, P.link->why().c_str());
+            return RAD_E_IO;
+        }
+    }
+    if (pp_leader()) {
+        /* the leader's control frames from here on reach every stage (not the rendezvous': those go a link at a time) */
+        for (PpPeer& a : pp_peers_)
+            if (a.link != pp_link_.get()) pp_link_->add_fanout(a.link);
+        for (int lane = 0; lane < n_lanes_; ++lane)
+            sched_of(lane).set_build_hook([this, lane](const RadBatch* b) { pp_on_build(b, lane); });
+        fn4::set_peer_check([this](const std::string& n, int v, std::string* why) { return pp_peer_check(n, v, why); });
+    }
+    std::string xs;
+    for (const PpXing& x : pp_xing_)
+        if (x.peer >= 0)
+            xs += fmt("%sinto %d %s stage %d %lld B a row (%s)", xs.empty() ? "" : "; ", x.at, x.from == me ? "to" : "from", x.peer,
+                      (long long)x.row_bytes, humanb(x.cap).c_str());
+    RAD_INFO("pipeline chain: stage %d of %d is ready (--pp-stages %s, %d lane%s, %d ring(s) a lane a link): %s", me,
+             cfg_.pp_nodes, cfg_.pp_stages.c_str(), n_lanes_, n_lanes_ == 1 ? "" : "s", pp_link_k_, xs.c_str());
+    return RAD_OK;
+}
+
+/* A follower stage of a chain. Every step frame of the leader is replayed into its lane's builder at arrival (a lane's next
+ * frame only after its last one's passes were all issued: one step in flight a lane); a run frame's PASSES -- this stage's
+ * ranges, in layer order, each whole or (a long MIXED / BG / prompt pass, RADIANCE_PP_SEG_LAYERS on this node) in segments
+ * at the plugin's boundaries -- wait in arrival order and each goes to the cards when:
+ *   - it starts a range: the payload of the crossing into that range has landed here for its lane (no card waits on a
+ *     receive; the stream runs whatever is there);
+ *   - it continues a range after a segment boundary: the segment before it ran (RADIANCE_PP_SEG_AHEAD=0: done on the card)
+ *     or is queued (1), so a pass from another lane can go between them;
+ *   - order: a frame that keeps its place (prompt rows or a lent piece, StepHdr bit 0, or state clears / checkpoint words)
+ *     issues layers [a, b) only after every earlier such frame issued its layers below b (a later chunk of a prompt reads the
+ *     KV an earlier chunk wrote at the same layer); a frame that changes a runtime switch waits for every earlier frame to
+ *     finish and holds every later one (the change applies between them in their order); a decode frame passes anything else.
+ * The leader's rules for the rest are the two-node follower's: the switch requests followed, the PSK plan, the clears and
+ * checkpoint restores before the frame's first pass, the saves after its last. */
+int Engine::chain_loop() {
+    if (rad_dev_set(ranks_[0]->device) < 0) RAD_ERR("stage loop: could not bind rank 0's device");
+    rad::StallWatch watch("stage", 20000);
+    PpGlobal& g = pp_g();
+    const int me = cfg_.pp_rank;
+    const auto& H = cfg_.pp_hops;
+    struct Vis { int j, lo, hi; PpXing* in; PpXing* out; };
+    std::vector<Vis> vis;
+    for (size_t j = 1; j + 1 < H.size(); ++j)
+        if (H[j].node == me) vis.push_back({ (int)j, H[j].lo, H[j].hi, &pp_xing_[j - 1], &pp_xing_[j] });
+    if (vis.empty()) {
+        RAD_ERR("stage %d holds no range of --pp-stages %s", me, cfg_.pp_stages.c_str());
+        return fail_loop(RAD_E_STATE);
+    }
+    static char ni_name[32];
+    std::snprintf(ni_name, sizeof ni_name, "stage %d", me);
+    std::unique_ptr<PpNodeIdle> ni_own;
+    struct NiReset { Engine* e; ~NiReset() { e->pp_ni_ = nullptr; } } ni_reset{ this };
+    if (pp_node_idle_open(&ni_own) > 0 && pp_ni_) {
+        pp_ni_->node = ni_name;
+        pp_ni_->crossing = "range inputs";
+        pp_ni_->rings.clear();
+        for (const Vis& v : vis)
+            for (int l = 0; l < n_lanes_; ++l)
+                if (v.in->ring[l]) pp_ni_->rings.push_back(v.in->ring[l]);
+    }
+    pp_send_fn4_state();
+    const std::vector<int32_t> segs = pp_segments();
+    int64_t seg_rows = 512, seg_ahead = 0;
+    bool seg_prefill = false;
+    if (const char* v = std::getenv("RADIANCE_PP_SEG_PREFILL"); v && !std::strcmp(v, "1")) seg_prefill = true;
+    if (const char* v = std::getenv("RADIANCE_PP_SEG_ROWS"); v && *v) seg_rows = std::max<int64_t>(1, std::atoll(v));
+    if (const char* v = std::getenv("RADIANCE_PP_SEG_AHEAD"); v && *v) seg_ahead = std::min<int64_t>(1, std::max<int64_t>(0, std::atoll(v)));
+    const int seg_bg = LaneSet::bg_env() > 0 && LaneSet::bg_env() < n_lanes_ ? n_lanes_ - LaneSet::bg_env() : -1;
+    {
+        std::string vs, bs;
+        for (const Vis& v : vis) vs += fmt("%s[%d, %d) in from stage %d, out to stage %d", vs.empty() ? "" : "; ", v.lo, v.hi,
+                                           v.in->from, v.out->to);
+        for (int32_t x : segs) bs += fmt("%s%d", bs.empty() ? "" : ", ", (int)x);
+        RAD_INFO("stage %d: %zu range(s) a lane step: %s; a range's pass goes to the cards once its input has landed (P3)%s%s", me,
+                 vis.size(), vs.c_str(), segs.empty() ? "" : "; segment boundaries ", bs.c_str());
+    }
+    /* payloads taken a crossing a lane (a pass that starts a range takes its crossing's next one) */
+    std::vector<std::array<int64_t, RAD_PP_MAX_LANES>> taken(pp_xing_.size());
+    for (auto& t : taken) t.fill(0);
+    std::vector<RadEvent> ev_pool;
+    auto ev_get = [&]() -> RadEvent {
+        if (!ev_pool.empty()) { RadEvent e = ev_pool.back(); ev_pool.pop_back(); return e; }
+        RadEvent e = nullptr;
+        return rad_event_create(&e) < 0 ? nullptr : e;
+    };
+    struct Fr {
+        net::Msg m;
+        StepHdr h;
+        const RadBatch* b = nullptr;
+        std::vector<std::pair<int, int>> parts;
+        std::vector<int> pv;              /* the range (vis index) of each part */
+        size_t next = 0;
+        int32_t end = INT32_MAX;
+        std::vector<int32_t> clears, ck;
+        bool keeps = false, barrier = false, replayed = false;
+        RadEvent ev[2] = { nullptr, nullptr };
+        uint64_t t0 = 0;
+    };
+    std::deque<std::unique_ptr<Fr>> q;      /* run frames with passes to issue, and frames of a lane behind one, in arrival order */
+    std::vector<uint8_t> last_req;          /* the last run frame's switch-request table */
+    int64_t steps = 0, builds = 0, passes = 0, split_n = 0, jumped = 0, lane_held = 0;
+    uint64_t wait_ns = 0, idle_ns = 0;
+    std::vector<int32_t> ahead, rows, fl;
+    /* replay a frame's build (its lane's builder) and, a run frame, prepare its passes */
+    auto replay = [&](Fr& f) -> int {
+        const StepHdr& h = f.h;
+        BatchBuilder::Wire w;
+        const size_t psk_bytes = (size_t)std::max(0, h.psk_n) * 3 * sizeof(int32_t);
+        const size_t clr_bytes = (size_t)std::max(0, h.n_clears) * 2 * sizeof(int32_t);
+        const size_t ck_bytes = (size_t)std::max(0, h.n_ck) * sizeof(int32_t);
+        if (h.magic != kStepMagic || h.psk_n < 0 || h.n_fn4 < 0 || h.n_fn4 > kMaxFn4 || h.n_clears < 0 || h.n_clears > kMaxClears ||
+            h.n_ck < 0 || f.m.body.size() < sizeof h + psk_bytes + clr_bytes + ck_bytes + sizeof w) {
+            pp_link_->fail(fmt("step frame %llu: a damaged header", (unsigned long long)f.m.h.seq));
+            return RAD_E_IO;
+        }
+        const uint8_t* p = f.m.body.data() + sizeof h;
+        ahead.resize((size_t)h.psk_n);
+        rows.resize((size_t)h.psk_n);
+        fl.resize((size_t)h.psk_n);
+        if (h.psk_n > 0) {
+            std::memcpy(ahead.data(), p, (size_t)h.psk_n * 4); p += (size_t)h.psk_n * 4;
+            std::memcpy(rows.data(), p, (size_t)h.psk_n * 4);  p += (size_t)h.psk_n * 4;
+            std::memcpy(fl.data(), p, (size_t)h.psk_n * 4);    p += (size_t)h.psk_n * 4;
+        }
+        f.clears.assign((const int32_t*)p, (const int32_t*)p + (size_t)h.n_clears * 2);
+        p += clr_bytes;
+        f.ck.assign((const int32_t*)p, (const int32_t*)p + (size_t)h.n_ck);
+        p += ck_bytes;
+        std::memcpy(&w, p, sizeof w);
+        p += sizeof w;
+        const int64_t span_bytes = (int64_t)(f.m.body.size() - (size_t)(p - f.m.body.data()));
+        if (h.lane < 0 || h.lane >= n_lanes_) {
+            pp_link_->fail(fmt("step frame %llu names lane %d of %d", (unsigned long long)f.m.h.seq, h.lane, n_lanes_));
+            return RAD_E_IO;
+        }
+        if (h.flags & (4 | 8 | 32 | 64)) {
+            pp_link_->fail(fmt("step %d: a band / tail band / reverse pass, which a chain does not run", h.step));
+            return RAD_E_STATE;
+        }
+        f.b = sched_of(h.lane).wire_replay(w, (const char*)p, span_bytes, h.run != 0);
+        if (!f.b) {
+            pp_link_->fail(fmt("stage %d could not replay step %d", me, h.step));
+            return RAD_E_STATE;
+        }
+        f.replayed = true;
+        ++builds;
+        if (!h.run) return RAD_OK;
+        if (h.psk_valid) {
+            const int l = fn4::psk_plan(h.step, h.psk_dec, h.psk_n, ahead.data(), rows.data(), fl.data());
+            if (l >= 0) f.end = l;
+        }
+        f.keeps = (h.flags & 1) || h.n_clears > 0 || h.n_ck > 0;
+        const RadBatch* b = f.b;
+        const bool cold_bg = (h.flags & 128) != 0;
+        const bool split = !segs.empty() && b->n_tok >= seg_rows && !cold_bg &&
+                           (seg_prefill || b->phase == RAD_PHASE_MIXED || b->n_tok_decode > 0 || (seg_bg >= 0 && h.lane >= seg_bg) ||
+                            (h.flags & 16));
+        for (size_t v = 0; v < vis.size(); ++v) {
+            int a = vis[v].lo;
+            if (split)
+                for (int32_t x : segs)
+                    if (x > a && x < vis[v].hi) {
+                        f.parts.emplace_back(a, (int)x);
+                        f.pv.push_back((int)v);
+                        a = x;
+                    }
+            f.parts.emplace_back(a, vis[v].hi);
+            f.pv.push_back((int)v);
+        }
+        if (split) ++split_n;
+        f.t0 = rad_mono_ns();
+        return RAD_OK;
+    };
+    /* the frame's pre-pass work, before its first pass: clears, switches, checkpoint restores */
+    auto pre_pass = [&](Fr& f) -> int {
+        const StepHdr& h = f.h;
+        for (size_t k = 0; k + 1 < f.clears.size(); k += 2) {
+            const int32_t grp = f.clears[k], slot = f.clears[k + 1];
+            for (auto& rk : ranks_) {
+                const KVGroupPlan* gp = rk->kv.plan(grp);
+                if (!gp || !gp->stateful()) continue;
+                const int64_t bytes = gp->layer_bytes_per_state();
+                for (int64_t l = 0; l < gp->n_layers; ++l)
+                    if (void* pt = rk->kv.state_ptr(grp, (int32_t)l, slot)) rad_memset_async(pt, 0, bytes, rk->ctx.stream());
+            }
+        }
+        if (h.n_fn4 > 0) {
+            std::vector<std::string> skipped;
+            const int asked = fn4::follow(h.fn4_n, h.fn4_v, std::min(h.n_fn4, (int)fn4::kSwitches), pp_fn4_taken_, &skipped);
+            for (const std::string& sk : skipped)
+                RAD_WARN("stage %d: the leader's switch request %s -- not taken on this node, which keeps its own value", me, sk.c_str());
+            if (asked > 0) {
+                int sw[fn4::kSwitches];
+                if (fn4::apply_pending(h.step, sw)) fn4_apply_changes(sw);
+            }
+            if (asked > 0 || !skipped.empty()) pp_send_fn4_state();
+        }
+        if (!f.ck.empty()) {
+            if (const int st = pp_ck_apply(f.ck.data(), (int32_t)f.ck.size(), false); st < 0) {
+                pp_link_->fail(fmt("stage %d could not restore step %d's checkpoints: %s", me, h.step, rad_strerror(st)));
+                return st;
+            }
+        }
+        return RAD_OK;
+    };
+    auto other_frame = [&](net::Msg& m) -> int {
+        if (m.h.kind == net::kFn4Ask) {
+            const std::string body(m.body.begin(), m.body.end());
+            const size_t tab = body.find('\t');
+            std::string err;
+            int verdict = -1;
+            if (tab == std::string::npos) err = "a malformed ask";
+            else verdict = fn4::check_node(body.substr(0, tab), std::atoi(body.c_str() + tab + 1), &err);
+            if (pp_link_->send(net::kFn4Ans, m.h.seq, (uint64_t)(int64_t)verdict, err.data(), (int64_t)err.size()) < 0)
+                return RAD_E_IO;
+            return RAD_OK;
+        }
+        pp_link_->fail(fmt("stage %d got a %s frame while serving", me, net::frame_name(m.h.kind)));
+        return RAD_E_IO;
+    };
+    /* the layer up to which frame `e` has issued its passes (all of them: past every layer) */
+    auto progress = [&](const Fr& e) -> int {
+        if (e.next >= e.parts.size()) return INT32_MAX;
+        return e.next == 0 ? 0 : e.parts[e.next - 1].second;
+    };
+    auto done = [&](const Fr& e) { return e.replayed && (!e.h.run || e.next >= e.parts.size()); };
+    /* whether frame q[i]'s next pass may go now */
+    auto ready = [&](size_t i) -> bool {
+        Fr& f = *q[i];
+        if (!f.replayed || !f.h.run || f.next >= f.parts.size()) return false;
+        const size_t k = f.next;
+        const Vis& v = vis[(size_t)f.pv[k]];
+        for (size_t e = 0; e < i; ++e) {
+            const Fr& o = *q[e];
+            if (done(o)) continue;
+            if (f.barrier) return false;                    /* a switch change waits for every earlier frame */
+            if (o.barrier) return false;                    /* ... and holds every later one */
+            if (o.h.lane == f.h.lane) return false;         /* one lane's frames in their order */
+            if (f.keeps && o.keeps && progress(o) < f.parts[k].second) return false;
+        }
+        if (f.parts[k].first == v.lo) {
+            const RadPpRing* r = v.in->ring[f.h.lane];
+            if (!r) return false;
+            const int64_t xi = v.in->j - 1;
+            return (int64_t)__atomic_load_n(&r->landed, __ATOMIC_ACQUIRE) > taken[(size_t)xi][(size_t)f.h.lane];
+        }
+        /* a segment after a boundary: the one before it (ahead 0) or the one before that (ahead 1) done on the card */
+        const int64_t back = (int64_t)k - 1 - seg_ahead;
+        return back < 0 || !f.ev[back & 1] || rad_event_query(f.ev[back & 1]) != 0;
+    };
+    auto issue = [&](Fr& f) -> int {
+        const size_t k = f.next;
+        const Vis& v = vis[(size_t)f.pv[k]];
+        const int lane = f.h.lane;
+        if (k == 0) RAD_TRY(pre_pass(f));
+        for (auto& r : ranks_) r->stager.set_layer_end(f.end);
+        /* the plugin's X1 / X2 for this pass: the crossings into and out of its range */
+        g.ring[lane * RAD_PP_N_RINGS + RAD_PP_X1].store(v.in->ring[lane], std::memory_order_relaxed);
+        g.ring[lane * RAD_PP_N_RINGS + RAD_PP_X2].store(v.out->ring[lane], std::memory_order_relaxed);
+        issue_sched_.store(&sched_of(lane), std::memory_order_release);
+        pp_set_pass(lane, RAD_PP_PART_SEG, f.parts[k].first, f.parts[k].second);
+        issue_what_.store(kIssueFollower, std::memory_order_release);
+        step_batch_.store(f.b, std::memory_order_release);
+        if (pp_ni_) {
+            pp_ni_->tag(f.parts.size() > vis.size() ? PpNodeIdle::kPartSeg : PpNodeIdle::kPartPass, f.b->phase, f.b->n_seq, f.b->n_tok);
+            pp_ni_->begin();
+        }
+        barrier_->arrive_and_wait();
+        barrier_->arrive_and_wait();
+        if (pp_ni_) pp_ni_->end();
+        pp_set_pass(lane, RAD_PP_PART_WHOLE);
+        if (f.parts[k].first == v.lo) ++taken[(size_t)(v.in->j - 1)][(size_t)lane];
+        /* a range in segments: an event after each, the next one's gate */
+        const bool more = k + 1 < f.parts.size() && f.pv[k + 1] == f.pv[k];
+        if (more) {
+            RadEvent& e = f.ev[k & 1];
+            if (!e) e = ev_get();
+            if (!e || rad_event_record(e, ranks_[0]->ctx.stream()) < 0) {
+                RAD_ERR("stage %d: could not record step %d's segment event", me, f.h.step);
+                return RAD_E_DEVICE;
+            }
+        }
+        ++passes;
+        f.next = k + 1;
+        if (const int st = step_status_.load(std::memory_order_acquire); st < 0) {
+            RAD_ERR("stage %d step %d failed: %s -- the pipeline cannot continue", me, f.h.step, rad_strerror(st));
+            pp_link_->fail(fmt("stage %d's step %d failed: %s", me, f.h.step, rad_strerror(st)));
+            return st;
+        }
+        /* busy from the range's input taken (rank 0) to its output published (the host backend notes both) */
+        if (pp_stamps_ && f.parts[k].second == v.hi) {
+            const RadPpRing* xi = v.in->ring[lane];
+            const RadPpRing* xo = v.out->ring[lane];
+            if (xi && xo && xi->taken_ns && xo->ready_ns) pp_stamp("mid", lane, f.h.step, xi->taken_ns, xo->ready_ns);
+        }
+        if (f.next == f.parts.size()) {
+            if (!f.ck.empty())
+                if (const int st = pp_ck_apply(f.ck.data(), (int32_t)f.ck.size(), true); st < 0) {
+                    pp_link_->fail(fmt("stage %d could not save step %d's checkpoints: %s", me, f.h.step, rad_strerror(st)));
+                    return st;
+                }
+            ++steps;
+            if (steps == 1 || steps % 1024 == 0) {
+                RAD_INFO("stage %d: %lld steps run, %lld builds replayed, %lld passes (%lld steps in segments), %lld passes went before an "
+                         "older frame's", me, (long long)steps, (long long)builds, (long long)passes, (long long)split_n, (long long)jumped);
+                if (const std::string sl = fn4::spin_line(); !sl.empty()) RAD_INFO("stage %d: %s (tp8 loop D61)", me, sl.c_str());
+            }
+            if (pp_ni_) pp_ni_->minute();
+        }
+        return RAD_OK;
+    };
+    auto stop_line = [&](const char* why) {
+        RAD_INFO("stage %d: %s after %lld steps: %lld builds replayed, %lld passes (%lld steps in segments), %lld passes went before an "
+                 "older frame's, %lld frames held behind their lane's, %.1f s waiting for a range's input with passes queued, %.1f s "
+                 "with nothing to run (P3)", me, why, (long long)steps, (long long)builds, (long long)passes, (long long)split_n,
+                 (long long)jumped, (long long)lane_held, (double)wait_ns / 1e9, (double)idle_ns / 1e9);
+    };
+    auto clean_stop = [&](const char* why) -> int {
+        if (pp_ni_) pp_ni_->stop();
+        stop_line(why);
+        if (pp_ck_done_[0] + pp_ck_done_[1] > 0)
+            RAD_INFO("stage %d: %lld checkpoint restore(s) and %lld save(s) mirrored from the leader's steps (tp8 S6)", me,
+                     (long long)pp_ck_done_[0], (long long)pp_ck_done_[1]);
+        loop_status_.store(RAD_OK, std::memory_order_release);
+        stopping_.store(true, std::memory_order_release);
+        if (barrier_) barrier_->abort();
+        return RAD_OK;
+    };
+    /* a frame off the link: a step frame is replayed now unless a frame of its lane is still in the queue (one step in flight a
+     * lane: that one's passes first), and a run frame queued with its passes */
+    auto take = [&](net::Msg& m) -> int {
+        if (m.h.kind != net::kStep) return other_frame(m) < 0 ? RAD_E_IO : RAD_OK;
+        auto f = std::make_unique<Fr>();
+        if (m.body.size() < sizeof f->h) { pp_link_->fail("a step frame shorter than its header"); return RAD_E_IO; }
+        std::memcpy(&f->h, m.body.data(), sizeof f->h);
+        f->m = std::move(m);
+        if (f->h.run) {
+            const size_t nb = sizeof f->h.fn4_n + sizeof f->h.fn4_v;
+            std::vector<uint8_t> t(nb);
+            std::memcpy(t.data(), f->h.fn4_n, sizeof f->h.fn4_n);
+            std::memcpy(t.data() + sizeof f->h.fn4_n, f->h.fn4_v, sizeof f->h.fn4_v);
+            f->barrier = last_req != t;
+            last_req.swap(t);
+        }
+        bool behind = false;
+        for (const auto& o : q) behind = behind || (o->h.lane == f->h.lane && !done(*o));
+        if (!behind) RAD_TRY(replay(*f));
+        else ++lane_held;
+        if (f->h.run || !f->replayed) q.push_back(std::move(f));
+        return RAD_OK;
+    };
+    int rc = RAD_OK;
+    while (!stopping_.load(std::memory_order_acquire)) {
+        watch.progress();
+        stuck_beat();
+        if (debug_hang_k_ > 0) debug_hang_at(steps, "stage");
+        if (pp_stop_requested()) {
+            RAD_INFO("stage %d: stopping on a signal after %lld steps: the other stages are told (kBye) and go down with it", me,
+                     (long long)steps);
+            rc = clean_stop("stopped on a signal");
+            pp_close("a follower stage was stopped (SIGTERM / SIGINT)");
+            break;
+        }
+        /* 1. the frames that came */
+        bool arrived = false;
+        for (;;) {
+            net::Msg m;
+            const int st = pp_link_->recv(&m, 0);
+            if (st == RAD_E_NOTFOUND) break;
+            if (st < 0) {
+                if (pp_link_->peer_stopped()) {
+                    RAD_INFO("stage %d: the leader stopped (%s); this node stops too", me, pp_link_->why().c_str());
+                    rc = clean_stop("the leader stopped");
+                } else {
+                    RAD_ERR("stage %d: the link to the leader is down: %s", me, pp_link_->why().c_str());
+                    stop_line("the link went down");
+                    rc = fail_loop(RAD_E_IO);
+                }
+                break;
+            }
+            arrived = true;
+            if (const int ts = take(m); ts < 0) { rc = fail_loop(ts); break; }
+        }
+        if (stopping_.load(std::memory_order_acquire) || rc < 0) break;
+        /* 2. one pass, the oldest frame's that may go */
+        bool issued = false, waiting = false;
+        for (size_t i = 0; i < q.size(); ++i) {
+            Fr& f = *q[i];
+            if (!f.replayed) {   /* a frame of a lane behind one: replay once the one before it is done */
+                bool behind = false;
+                for (size_t e = 0; e < i; ++e) behind = behind || (q[e]->h.lane == f.h.lane && !done(*q[e]));
+                if (behind) continue;
+                if (replay(f) < 0) { rc = fail_loop(RAD_E_STATE); break; }
+                if (!f.h.run) continue;
+            }
+            if (done(f)) continue;
+            if (!ready(i)) { waiting = true; continue; }
+            for (size_t e = 0; e < i; ++e) jumped += !done(*q[e]) && q[e]->h.run && q[e]->next < q[e]->parts.size() ? 1 : 0;
+            if (const int st = issue(f); st < 0) { rc = fail_loop(st); break; }
+            issued = true;
+            break;
+        }
+        if (rc < 0) break;
+        while (!q.empty() && done(*q.front())) {
+            for (RadEvent& e : q.front()->ev) if (e) ev_pool.push_back(e);
+            q.pop_front();
+        }
+        if (issued || arrived) continue;
+        /* 3. nothing could go: wait for a payload to land (a short nap) or for a frame (the link) */
+        if (!pp_link_->alive()) continue;   /* the next recv reports it */
+        const uint64_t t0 = rad_mono_ns();
+        if (waiting) {
+            fn4::nap_us(20);
+            wait_ns += rad_mono_ns() - t0;
+        } else {
+            net::Msg m;
+            const int st = pp_link_->recv(&m, 50);
+            idle_ns += rad_mono_ns() - t0;
+            if (st == RAD_E_NOTFOUND) continue;
+            if (st < 0) continue;   /* reported at the top */
+            if (const int ts = take(m); ts < 0) { rc = fail_loop(ts); break; }
+        }
+    }
+    for (auto& f : q)
+        for (RadEvent& e : f->ev) if (e) ev_pool.push_back(e);
+    for (RadEvent e : ev_pool) if (e) rad_event_destroy(e);
+    (void)idle_ns;
+    return rc;
 }
 
 }  /* namespace rad */

@@ -293,7 +293,7 @@ bool ctxskip_lanes_env() {
     return v;
 }
 int ctxskip_lanes(const Config& c) {
-    return ctxskip_lanes_env() && c.pp_nodes == 2 && c.pp_rank == 0 && c.pp_lanes_now() > 1 ? c.pp_lanes_now() : 1;
+    return ctxskip_lanes_env() && c.pp_nodes >= 2 && c.pp_rank == 0 && c.pp_lanes_now() > 1 ? c.pp_lanes_now() : 1;
 }
 int64_t ctxskip_lane_rows(const Config& c) {
     const int64_t seqs = c.max_seqs > 0 ? c.max_seqs : 1;

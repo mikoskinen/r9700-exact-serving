@@ -550,6 +550,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--p2p", { "off" } }, { "--max-num-batched-tokens", { "512" } },
         { "--pp-nodes", { "1" } }, { "--pp-rank", { "1" } }, { "--pp-peer", { "10.200.0.3:29517" } },
         { "--pp-cut", { "0,20" } }, { "--node-link", { "verbs" } }, { "--pp-lanes", { "3" } },
+        { "--pp-stages", { "0-6+35-39/7-13+21-27/14-20+28-34" } }, { "--pp-peers", { "10.200.0.2:29517,10.200.0.3:29527,10.200.0.3:29537" } },
         { "--busy-prefill-chunk", { "256" } }, { "--prefill-interleave", { "2" } },
         { "--long-prefill-token-threshold", { "1024" } },
         { "--prefill-room-gate", { "off" } },
@@ -904,8 +905,9 @@ TEST(the_two_node_options_parse_and_default_to_one_machine) {
     CHECK_EQ(parse({ "--pp-peer", "fe80::1" }, &v6), RAD_OK);
     CHECK_EQ(v6.pp_peer, std::string("fe80::1"));
     Config x;
-    CHECK_EQ(parse({ "--pp-nodes", "3" }, &x), RAD_E_INVAL);
-    CHECK_EQ(parse({ "--pp-rank", "2" }, &x), RAD_E_INVAL);
+    /* P3 (twelve cards, --pp-stages): up to RAD_PP_MAX_NODES 4 nodes (was 2); a chain's stages are pp_chain_test's */
+    CHECK_EQ(parse({ "--pp-nodes", "5" }, &x), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--pp-rank", "4" }, &x), RAD_E_INVAL);
     CHECK_EQ(parse({ "--pp-cut", "20,10" }, &x), RAD_E_INVAL);
     CHECK_EQ(parse({ "--pp-cut", "20,20" }, &x), RAD_E_INVAL);
     CHECK_EQ(parse({ "--pp-cut", "-1,20" }, &x), RAD_E_INVAL);
@@ -915,6 +917,70 @@ TEST(the_two_node_options_parse_and_default_to_one_machine) {
     CHECK_EQ(parse({ "--node-link", "rdma" }, &x), RAD_E_INVAL);
     CHECK_EQ(parse({ "--pp-lanes", "0" }, &x), RAD_E_INVAL);
     CHECK_EQ(parse({ "--pp-lanes", "9" }, &x), RAD_E_INVAL);   /* tp8 loop D125: past RAD_PP_MAX_LANES 8 (was 5 past 4) */
+}
+
+/* P3 (twelve cards, 26.11.2026): --pp-stages -- each stage's layer ranges ('+'), stages by rank ('/'), lo:hi or lo-hi; the hops
+ * are the ranges in layer order, the leader's W(h, t) its head's end and its tail's start. Refused: a gap, an overlap, a leader
+ * range between the others, a stage with no range, more than 4 stages. --pp-peers: one HOST:PORT a node. */
+TEST(p3_pp_stages_parse_into_hops_and_refuse_bad_layouts) {
+    Config c;
+    CHECK_EQ(parse({ "--pp-nodes", "3", "--pp-rank", "2", "--pp-stages", "0-6+35-39/7-13+21-27/14-20+28-34",
+                     "--pp-peers", "10.200.0.2:29517,10.200.0.3:29527,10.200.0.3:29537" }, &c), RAD_OK);
+    CHECK_EQ(c.pp_nodes, 3);
+    CHECK_EQ(c.pp_rank, 2);
+    REQUIRE_EQ(c.pp_hops.size(), (size_t)6);
+    const int want[6][3] = { { 0, 0, 7 }, { 1, 7, 14 }, { 2, 14, 21 }, { 1, 21, 28 }, { 2, 28, 35 }, { 0, 35, 40 } };
+    for (int j = 0; j < 6; ++j) {
+        CHECK_EQ(c.pp_hops[(size_t)j].node, want[j][0]);
+        CHECK_EQ(c.pp_hops[(size_t)j].lo, want[j][1]);
+        CHECK_EQ(c.pp_hops[(size_t)j].hi, want[j][2]);
+    }
+    CHECK_EQ(c.pp_cut_h, 7);
+    CHECK_EQ(c.pp_cut_t, 35);
+    CHECK_EQ(c.pp_stages, std::string("0:7+35:40/7:14+21:28/14:21+28:35"));
+    CHECK(c.pp_chain());
+    CHECK_EQ(c.pp_lanes_now(), 2);
+    REQUIRE_EQ(c.pp_peers.size(), (size_t)3);
+    CHECK_EQ(c.pp_peers[1], std::string("10.200.0.3"));
+    CHECK_EQ(c.pp_peer_ports[2], 29537);
+    /* the same in exclusive ranges; touching ranges of one stage merge into one hop */
+    Config e;
+    CHECK_EQ(parse({ "--pp-stages", "0:5+5:7+35:40/7:14+21:28/14:21+28:35" }, &e), RAD_OK);
+    CHECK_EQ(e.pp_stages, c.pp_stages);
+    CHECK_EQ(e.pp_hops.size(), (size_t)6);
+    /* contiguous three stages; two stages by stages (a chain of two) */
+    Config k;
+    CHECK_EQ(parse({ "--pp-stages", "0:9+37:40/9:23/23:37" }, &k), RAD_OK);
+    CHECK_EQ(k.pp_hops.size(), (size_t)4);
+    CHECK_EQ(k.pp_cut_h, 9);
+    CHECK_EQ(k.pp_cut_t, 37);
+    Config t;
+    CHECK_EQ(parse({ "--pp-stages", "0:12+32:40/12:32" }, &t), RAD_OK);
+    CHECK_EQ(t.pp_hops.size(), (size_t)3);
+    /* the A15 variant and pricing (b)'s cap-14 layout */
+    Config a15;
+    CHECK_EQ(parse({ "--pp-stages", "0-5+36-39/6-12+21-28/13-20+29-35" }, &a15), RAD_OK);
+    CHECK_EQ(a15.pp_hops.size(), (size_t)6);
+    CHECK_EQ(a15.pp_cut_t, 36);
+    Config pb;
+    CHECK_EQ(parse({ "--pp-stages", "0-5+34-39/6-12+21-27/13-20+28-33" }, &pb), RAD_OK);
+    CHECK_EQ(pb.pp_hops.size(), (size_t)6);
+    Config x;
+    for (const char* bad : { "0:7/7:40",                          /* the leader without the tail (a chain needs hop 0 and the last) */
+                             "0:7+35:40/7:14+21:28/14:21+28:34",  /* a gap at 34 */
+                             "0:7+35:40/7:15+21:28/14:21+28:35",  /* layer 14 twice */
+                             "0:7+14:21+35:40/7:14+21:35",        /* the leader between the others */
+                             "1:7+35:40/7:35",                    /* no stage holds layer 0 */
+                             "0:7+35:40/",                        /* an empty stage */
+                             "0:7+35:40//7:35",                   /* an empty stage between */
+                             "0:7+35:40/7:35/",                   /* a trailing empty stage */
+                             "0:7+35:40/7:20/20:30/30:35/",       /* five stages */
+                             "0:7+35:40/7:20/20:35/x",            /* not a range */
+                             "0;7+35:40/7:35", "0:7,35:40/7:35", "7:0+35:40/7:35", "0:7+35:40/7:35 " })
+        CHECK_EQ(parse({ "--pp-stages", bad }, &x), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--pp-stages", "0:7+35:40/7:20+28:35/20:28" }, &x), RAD_OK);   /* stage 1 twice, stage 2 once: legal */
+    for (const char* bad : { "10.200.0.2", "10.200.0.2:29517", "10.200.0.2:0,10.200.0.3:1", ":1,h:2", "a:1,b:2,c:3,d:4,e:5" })
+        CHECK_EQ(parse({ "--pp-peers", bad }, &x), RAD_E_INVAL);
 }
 
 TEST(the_state_cache_dtype_is_f32_or_f16) {

@@ -419,8 +419,8 @@ void NodeLink::attach(RadPpRing* const send[RAD_PP_N_RINGS], RadPpRing* const re
 }
 
 void NodeLink::attach_n(RadPpRing* const* send, RadPpRing* const* recv, int n) {
-    n_ix_ = std::max((int)RAD_PP_N_RINGS, std::min(n, (int)RAD_PP_MAX_RING_IX));
-    for (int i = 0; i < RAD_PP_MAX_RING_IX; ++i) {
+    n_ix_ = std::max((int)RAD_PP_N_RINGS, std::min(n, (int)kLinkMaxIx));
+    for (int i = 0; i < kLinkMaxIx; ++i) {
         send_[i] = send && i < n ? send[i] : nullptr;
         recv_[i] = recv && i < n ? recv[i] : nullptr;
         sent_[i] = send_[i] ? send_[i]->ready : 0;
@@ -435,7 +435,7 @@ void NodeLink::start() {
     rx_ = std::thread([this] { rx_loop(); });
     hb_ = std::thread([this] { hb_loop(); });
     bool any = false;
-    for (int i = 0; i < RAD_PP_MAX_RING_IX; ++i) any = any || send_[i];
+    for (int i = 0; i < kLinkMaxIx; ++i) any = any || send_[i];
     if (any) proxy_ = std::thread([this] { proxy_loop(); });
 }
 
@@ -456,7 +456,7 @@ void NodeLink::fail(const std::string& why, bool from_peer) {
         why_ = why;
     }
     down_.store(true, std::memory_order_release);
-    for (int i = 0; i < RAD_PP_MAX_RING_IX; ++i) {
+    for (int i = 0; i < kLinkMaxIx; ++i) {
         if (send_[i]) __atomic_store_n(&send_[i]->abort, 1ull, __ATOMIC_RELEASE);
         if (recv_[i]) __atomic_store_n(&recv_[i]->abort, 1ull, __ATOMIC_RELEASE);
     }
@@ -468,9 +468,24 @@ void NodeLink::fail(const std::string& why, bool from_peer) {
     if (fd_ >= 0) (void)shutdown(fd_, SHUT_RDWR);
     if (dp_) dp_->stop();
     q_cv_.notify_all();
+    /* P3: the node's other links go down with it (each tells its peer), so every stage of a chain stops; a peer's clean stop
+     * (kBye) stops them cleanly too (a kBye to their peers, the node's loop sees a clean stop on whichever link it reads) */
+    const bool clean = peer_bye_.load(std::memory_order_acquire) || stopping_.load(std::memory_order_acquire);
+    for (NodeLink* g : group_) {
+        if (clean) g->stop_from_group("another link of this node closed: " + why);
+        else       g->fail("another link of this node went down: " + why, false);
+    }
     if (stopping_.load(std::memory_order_acquire)) return;
     if (peer_bye_.load(std::memory_order_acquire)) RAD_INFO("node link: closed: %s", why.c_str());
     else                                           RAD_ERR("node link: down: %s", why.c_str());
+}
+
+/* P3: a group link's clean stop: this node stops because another of its links' peer stopped cleanly */
+void NodeLink::stop_from_group(const std::string& why) {
+    if (!alive()) return;
+    if (fd_ >= 0 && !stopping_.load(std::memory_order_acquire)) write_bounded(kBye, why, 200, 500);
+    peer_bye_.store(true, std::memory_order_release);
+    fail(why, true);
 }
 
 void NodeLink::close(const char* reason) {
@@ -483,7 +498,7 @@ void NodeLink::close(const char* reason) {
             if (why_.empty()) why_ = reason;
         }
         down_.store(true, std::memory_order_release);
-        for (int i = 0; i < RAD_PP_MAX_RING_IX; ++i) {
+        for (int i = 0; i < kLinkMaxIx; ++i) {
             if (send_[i]) __atomic_store_n(&send_[i]->abort, 1ull, __ATOMIC_RELEASE);
             if (recv_[i]) __atomic_store_n(&recv_[i]->abort, 1ull, __ATOMIC_RELEASE);
         }
@@ -620,7 +635,19 @@ int NodeLink::send2(uint16_t kind, uint64_t seq, uint64_t aux, const void* a, in
     h.seq = seq;
     h.aux = aux;
     h.flags = kFlagCrc;
-    return write_frame(h, a, na, b, nb);
+    int st = write_frame(h, a, na, b, nb);
+    /* P3: the same frame on every fan-out link (a chain's leader to each follower stage) */
+    for (NodeLink* f : fan_) {
+        if (st < 0) break;
+        WireHdr g{};
+        g.kind = kind;
+        g.seq = seq;
+        g.aux = aux;
+        g.flags = kFlagCrc;
+        if (!f->alive()) { st = RAD_E_IO; break; }
+        st = f->write_frame(g, a, na, b, nb);
+    }
+    return st;
 }
 
 int NodeLink::send_data(int id, RadPpRing* r) {

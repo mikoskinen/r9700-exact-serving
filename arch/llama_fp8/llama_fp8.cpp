@@ -218,6 +218,14 @@ struct Model {
      * segments of k layers; at each boundary s the segment before it saves the stream (and the pending delta where layer s
      * folds it) into this rank's ring buffer and the segment from s takes them back (the stage ops' loop mode), so other
      * lanes' passes may run between the two. */
+    /* P3 (--pp-stages, abi/rad_pp.h RadPpChain): a follower STAGE of a chain holds one or more ranges [lo, hi) ("visits" of a
+     * lane step); the engine issues each as a RAD_PP_PART_SEG pass inside one range (or a segment of it), with ring X1 = the
+     * crossing into that range and X2 = the one out of it. Each range is W(lo, hi)'s follower to this plugin: at a pass the
+     * range's own pp_h / pp_t / X1 / X2 ops and parts are swapped in (chain_select). The leader of a chain is W(h, t)'s leader
+     * as on two nodes. */
+    bool     chain = false;
+    struct Visit { int lo = 0, hi = 0; rad_op op_in = 0, op_out = 0; int parts_in = 1, parts_out = 1; };
+    std::vector<Visit> vis;
     std::vector<int32_t> seg_b;           /* the boundaries, ascending, in (h, t) */
     std::vector<rad_op>  seg_send, seg_recv;
     std::vector<int>     seg_parts;       /* 1 or 2, per boundary */
@@ -472,7 +480,50 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.held.assign((size_t)m.n_main, 1);
     {
         const RadPpInfo pp = rad_pp_query();
-        if (pp.nodes == 2) {
+        const RadPpChain ch = rad_pp_query_chain();   /* P3: n_hops 0 on --pp-cut's two nodes */
+        if (pp.nodes >= 2 && ch.n_hops > 0 && pp.rank != 0) {
+            /* P3: a follower stage -- its ranges, in layer order */
+            if (g.world == 2) {
+                fprintf(stderr, "radiance: llama: a pipeline stage at --tp 2 is not supported; use --tp 1 or 4\n");
+                return RAD_E_UNSUPPORTED;
+            }
+            for (int j = 1; j + 1 < ch.n_hops; ++j)
+                if (ch.node[j] == pp.rank) {
+                    if (ch.lo[j] <= 0 || ch.hi[j] > m.n_main || ch.lo[j] >= ch.hi[j]) {
+                        fprintf(stderr, "radiance: llama: --pp-stages: stage %d's range %d:%d is not inside this model's %lld layers\n",
+                                pp.rank, ch.lo[j], ch.hi[j], (long long)m.n_main);
+                        return RAD_E_INVAL;
+                    }
+                    Model::Visit v;
+                    v.lo = ch.lo[j];
+                    v.hi = ch.hi[j];
+                    m.vis.push_back(v);
+                }
+            if (m.vis.empty() || ch.hi[ch.n_hops - 1] != m.n_main) {
+                fprintf(stderr, "radiance: llama: --pp-stages: %s\n", m.vis.empty() ? "this stage holds no range"
+                                                                                    : "the last range does not end at the model's last layer");
+                return RAD_E_INVAL;
+            }
+            for (const char* e : { "RADIANCE_LLAMA_PP_BAND", "RADIANCE_LLAMA_PP_TBAND", "RADIANCE_LLAMA_PP_RBAND", "RADIANCE_LLAMA_PP_KVCOPY",
+                                   "RADIANCE_PP_FOLLOWER_EMBED", "RADIANCE_PP_ISSUE_AHEAD" })
+                if (const char* v = std::getenv(e); v && *v && std::strcmp(v, "0")) {
+                    fprintf(stderr, "radiance: llama: %s=%s is not built for a pipeline stage of a chain (P3)\n", e, v);
+                    return RAD_E_UNSUPPORTED;
+                }
+            m.pp = true;
+            m.chain = true;
+            m.pp_rank = 1;   /* the plugin's follower role, a range at a time */
+            m.pp_h = m.vis.front().lo;
+            m.pp_t = m.vis.front().hi;
+            for (int64_t l = 0; l < m.n_main; ++l) m.held[(size_t)l] = 0;
+            for (const Model::Visit& v : m.vis)
+                for (int l = v.lo; l < v.hi; ++l) m.held[(size_t)l] = 1;
+            const char* sk = std::getenv("RADIANCE_PP_SEG_LAYERS");
+            const int k = sk && *sk ? std::atoi(sk) : 0;
+            if (k > 0 && pp.lanes > 1)
+                for (const Model::Visit& v : m.vis)
+                    for (int x = v.lo + k; x < v.hi && (int)m.seg_b.size() < pp_seg_cap() - 1; x += k) m.seg_b.push_back(x);
+        } else if (pp.nodes >= 2) {   /* P3: was nodes == 2 (a chain's leader is W(h, t)'s leader) */
             if (pp.cut_h < 0 || pp.cut_t <= pp.cut_h || pp.cut_t > m.n_main) {
                 fprintf(stderr, "radiance: llama: --pp-cut %d,%d is not a range of this model's %lld "
                                 "layers\n", pp.cut_h, pp.cut_t, (long long)m.n_main);
@@ -948,6 +999,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const bool lead = m.pp_rank == 0;
         m.op_x1 = stage(lead ? "stage_send" : "stage_recv", RAD_PP_X1, m.parts_x1, lead);
         m.op_x2 = stage(lead ? "stage_recv" : "stage_send", RAD_PP_X2, m.parts_x2, !lead, m.tcopy);
+        /* P3: a chain stage's crossings, a range at a time: into lo (X1, its receive) and out of hi (X2, its send), each named to the
+         * engine by the layer it enters */
+        if (m.chain) {
+            for (Model::Visit& v : m.vis) {
+                v.parts_in = parts_at(v.lo);
+                v.parts_out = parts_at(v.hi);
+                v.op_in = stage("stage_recv", RAD_PP_X1, v.parts_in, false);
+                v.op_out = stage("stage_send", RAD_PP_X2, v.parts_out, true);
+                if (v.op_in == RAD_NULL_HANDLE || v.op_out == RAD_NULL_HANDLE) return RAD_E_INVAL;
+                rad_pp_declare_crossing_at(v.lo, row * v.parts_in, v.parts_in);
+                rad_pp_declare_crossing_at(v.hi, row * v.parts_out, v.parts_out);
+            }
+        }
         if (m.tband) {   /* tp8 loop D39 stand-in: the tail band's X2 (the stream (+ the delta) at t - 1) */
             m.op_x2b = stage(lead ? "stage_recv" : "stage_send", RAD_PP_X2, m.parts_x2b, !lead);
             if (m.op_x2b == RAD_NULL_HANDLE) return RAD_E_INVAL;
@@ -1045,6 +1109,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
             rad_pp_declare_kv_copy((int32_t)m.kv_full, lead ? m.pp_h - 1 : 0, m.pp_h - 1);
         }
+        if (m.chain) {
+            std::string vs;
+            for (const Model::Visit& v : m.vis)
+                vs += (vs.empty() ? "" : ", ") + std::to_string(v.lo) + ":" + std::to_string(v.hi) + " (in " +
+                      std::to_string(v.parts_in) + ", out " + std::to_string(v.parts_out) + " part(s))";
+            rad_note(b, "pipeline chain (P3): stage %d holds the ranges %s, each issued as W(lo, hi)'s follower pass",
+                     rad_pp_query().rank, vs.c_str());
+        } else
         rad_note(b, "two-node pipeline (tp8 S4): the %s of W(%d,%d) holds layers %s; X1 carries %d and "
                     "X2 %d part(s) of [rows, %lld] %s", lead ? "leader" : "follower", m.pp_h, m.pp_t,
                  lead ? "outside the cut, the embedding and the head" : "inside the cut", m.parts_x1,
@@ -1202,6 +1274,26 @@ static void step(RadCtx* c, const RadBatch* batch) {
      * other lanes' passes between them (abi/rad_pp.h). One lane, the follower: the whole pass. */
     RadPpInfo ppi{};
     if (m.pp) ppi = rad_pp_query();
+    /* P3: a chain stage's pass is one of its ranges (or a segment of it): that range's [h, t), X1 / X2 ops and parts */
+    if (m.chain) {
+        if (ppi.part != RAD_PP_PART_SEG) {
+            rad_step_fail(c, "llama: a pipeline stage's pass that names no range (RAD_PP_PART_SEG)");
+            return;
+        }
+        const Model::Visit* cv = nullptr;
+        for (const Model::Visit& v : m.vis)
+            if (ppi.seg_l0 >= v.lo && ppi.seg_l1 <= v.hi && ppi.seg_l0 < ppi.seg_l1) cv = &v;
+        if (!cv) {
+            rad_step_fail(c, "llama: a pipeline stage's pass outside its ranges");
+            return;
+        }
+        m.pp_h = cv->lo;
+        m.pp_t = cv->hi;
+        m.op_x1 = cv->op_in;
+        m.op_x2 = cv->op_out;
+        m.parts_x1 = cv->parts_in;
+        m.parts_x2 = cv->parts_out;
+    }
     const int part = m.pp && m.pp_rank == 0 ? ppi.part : RAD_PP_PART_WHOLE;
     const bool run_head = part != RAD_PP_PART_TAIL, run_tail = part != RAD_PP_PART_HEAD;
     /* tp8 loop P28 stand-in: a band pass crosses at h + 1 */
@@ -1219,8 +1311,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
         return;
     }
     /* tp8 dev M4: a follower segment issues layers [s0, s1) of its [h, t): X1 (or the lookup) only in the first, X2 only in
-     * the last, a boundary's restore / save at its ends */
-    const bool seg = m.pp && m.pp_rank == 1 && ppi.part == RAD_PP_PART_SEG && !m.seg_b.empty();
+     * the last, a boundary's restore / save at its ends. P3: a chain stage's every pass is one, inside one of its ranges,
+     * which is then this pass's [h, t) */
+    const bool seg = m.pp && m.pp_rank == 1 && ppi.part == RAD_PP_PART_SEG && (!m.seg_b.empty() || m.chain);
     const int64_t s0 = seg ? ppi.seg_l0 : he, s1 = seg ? ppi.seg_l1 : te;
     const bool seg_first = !seg || s0 == he;
     /* tp8 dev M9: a leader segment [l0, l1) of its head / tail part: the lookup only in the head's first, X1 only in its

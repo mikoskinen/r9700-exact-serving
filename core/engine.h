@@ -647,9 +647,42 @@ private:
     bool pp_kv_check_defer_ = false;
     /* Robustness 5: SIGTERM / SIGINT reached a follower (serve() installs the handler there). */
     bool pp_stop_requested() const;
-    bool pp_on() const { return cfg_.pp_nodes == 2; }
-    bool pp_leader() const { return cfg_.pp_nodes == 2 && cfg_.pp_rank == 0; }
-    bool pp_follower() const { return cfg_.pp_nodes == 2 && cfg_.pp_rank == 1; }
+    /* P3 (--pp-stages): 2..RAD_PP_MAX_NODES nodes; every rank > 0 is a follower stage (its loop: chain_loop on a chain) */
+    bool pp_on() const { return cfg_.pp_nodes >= 2; }
+    bool pp_leader() const { return cfg_.pp_nodes >= 2 && cfg_.pp_rank == 0; }
+    bool pp_follower() const { return cfg_.pp_nodes >= 2 && cfg_.pp_rank != 0; }
+    bool pp_chain() const { return cfg_.pp_nodes >= 2 && cfg_.pp_chain(); }
+    /* ---- P3 (twelve cards, 26.11.2026; --pp-stages, abi/rad_pp.h RadPpChain): the chain of hops, its crossings, a link to
+     * every other node (a mesh: the leader's control frames reach every stage directly; the crossings ride the link between
+     * their two nodes). Empty on one machine and on --pp-cut's two nodes. */
+    struct PpXing {                 /* crossing j (1 .. hops - 1): hop j - 1's node -> hop j's node, into layer `at` */
+        int j = 0, at = 0, from = 0, to = 0;
+        int peer = -1;              /* the other node, -1 when this node is neither end */
+        int local = 0;              /* its index among the crossings of the link between its two nodes */
+        int64_t row_bytes = 0;      /* the plugin's rad_pp_crossing_at (the leader's: X1 / X2) */
+        int parts = 0;
+        int64_t cap = 0;            /* the ring's payload capacity */
+        RadPpRing* ring[RAD_PP_MAX_LANES] = {};   /* this node's ring of it a lane (send or receive), null where not an end */
+    };
+    std::vector<PpXing> pp_xing_;   /* by j - 1 */
+    struct PpPeer {
+        int peer = -1;
+        net::NodeLink* link = nullptr;            /* pp_link_ (the leader's link to its first follower, a follower's to the leader) or own */
+        std::unique_ptr<net::NodeLink> own;
+        std::vector<int> xing;                    /* pp_xing_ indices it carries, in chain order (its local indices) */
+        std::vector<RadPpRing*> send, recv;       /* by ring id lane * pp_link_k_ + local */
+    };
+    std::vector<PpPeer> pp_peers_;  /* one a other node, by its rank */
+    int  pp_link_k_ = RAD_PP_N_RINGS;   /* ring ids a lane on every link: the most crossings any link carries (>= 2) */
+    PpPeer* pp_peer_of(int node);
+    int  pp_chain_check();          /* pp_check's part for a chain */
+    int  pp_chain_connect(const void* facts);   /* pp_connect's mesh and rendezvous 1 */
+    int  pp_chain_rings();          /* pp_serve_setup's first part: the crossings and their rings */
+    int  pp_chain_setup();          /* pp_serve_setup's rest: rendezvous 2, data paths, start, ready */
+    std::map<uint64_t, std::vector<std::pair<int, std::string>>> pp_ans_multi_;   /* P3: every stage's answer to an ask (pp_ans_mu_) */
+    int  pp_agree_min(uint16_t kind, const char* key, int64_t* value, const char* what);   /* every link: the least */
+    int  chain_loop();              /* a follower stage of a chain: its ranges as passes, issued when their input landed */
+    int64_t pp_chain_lanes_shipped_ = 0;
     /* The options a two-node node refuses or changes, before the devices are opened. */
     int  pp_check();
     /* The link and the first rendezvous, after the plugins load and before declare. */
