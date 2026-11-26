@@ -13253,6 +13253,68 @@ TEST(p128_cone1_joins_the_last_pieces_over_a_grid_point_with_one_process_tokens)
     }
 }
 
+/* tp8 loop P128b (lever CONE1's cut back, fn4 sched_tail_inner = R + 131072) in p128's geometry: a 2,150-token prompt (fine tail 1,792)
+ * at R = 500, where joining the last pieces does not fit --max-num-batched-tokens 1088 (1,126 / 1,638 rows): the piece cuts back to
+ * 1,280 (the deepest multiple of 128 at or below 1,792 - 500) and the rest [1280, 2150) -- 870 rows -- runs whole with the fine tail
+ * inside it. The prompt and a follow-up (+ 300 tokens, resuming at the fine tail) return, token and probability, one process's cold
+ * runs with lever TI alone and no prefix cache, at W(1,3) 2 lanes, W(2,4) 3 lanes and in one process; the leader says the cut once. */
+TEST(p128b_cone1_cut_back_keeps_one_process_tokens) {
+    REQUIRE(worldng().ok);
+    std::vector<int32_t> a = prompt_ids(291, 2150), bb = a;
+    for (int32_t t : prompt_ids(292, 300)) bb.push_back(t);
+    const std::vector<std::string> env_ti = { "RADIANCE_LLAMA_TEST_NGRAM=0,2", "RADIANCE_SCHED_TAIL_GRID=256", "RADIANCE_SCHED_TAIL_INNER=1" };
+    const std::vector<std::string> env = { "RADIANCE_LLAMA_TEST_NGRAM=0,2", "RADIANCE_SCHED_TAIL_GRID=256",
+                                           "RADIANCE_SCHED_TAIL_INNER=" + std::to_string(500 + 131072),
+                                           "RADIANCE_SCHED_CONE1_TEST=1", "RADIANCE_PP_SPAN_SHORT=4096" };
+    const std::vector<std::string> geo = { "--checkpoint-interval", "512", "--prefill-span", "2", "--max-num-batched-tokens", "1088",
+                                           "--max-model-len", "4096", "--max-num-seqs", "6" };
+    auto post = [](int port, const std::vector<int32_t>& p, int n) {
+        const json b = { { "prompt", p }, { "n_predict", n }, { "temperature", 0.0 }, { "ignore_eos", true }, { "return_tokens", true },
+                         { "n_probs", 3 } };
+        Call call;
+        std::string body;
+        return call.send(port, "/completion", b.dump()) && call.read(&body) == 200 ? json::parse(body, nullptr, false) : json();
+    };
+    auto key = [](const json& j) {
+        std::vector<int32_t> o = j.is_object() && j.contains("tokens") ? j["tokens"].get<std::vector<int32_t>>() : std::vector<int32_t>{};
+        if (!o.empty()) o.push_back((int32_t)std::hash<std::string>{}(j.value("completion_probabilities", json::array()).dump()));
+        return o;
+    };
+    auto cache_n = [](const json& j) { return j.is_object() ? j.value(json::json_pointer("/timings/cache_n"), (long long)-1) : -2LL; };
+    std::vector<std::vector<int32_t>> cold;
+    {
+        Serving sv;
+        sv.model = worldng().llama_rad;
+        REQUIRE(sv.start("", cat(geo, { "--no-prefix-cache" }), env_ti));
+        for (const std::vector<int32_t>* p : { &a, &bb }) cold.push_back(key(post(sv.port, *p, 12)));
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+    }
+    struct Arm { const char* cut; const char* lanes; };
+    for (const Arm& arm : { Arm{ "", "" }, Arm{ "1,3", "2" }, Arm{ "2,4", "3" } }) {
+        Serving sv;
+        sv.model = worldng().llama_rad;
+        REQUIRE(sv.start(arm.cut, *arm.cut ? cat(geo, { "--pp-lanes", arm.lanes }) : geo, env));
+        const json ra = post(sv.port, a, 12), rb = post(sv.port, bb, 12);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        if (*arm.cut) CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string llog = sv.lead.output(), flog = *arm.cut ? sv.fol.output() : "";
+        const bool same = key(ra) == cold[0] && key(rb) == cold[1];
+        const bool said = llog.find("lever CONE1's cut back (fn4 sched_tail_inner " + std::to_string(500 + 131072) +
+                                    ", tp8 loop P128b)") != std::string::npos;
+        fprintf(stderr, "    P128b cut back %s%s%s: cached %lld / %lld (want <= 0 / 1792), %s a cold run's of lever TI alone (tokens + "
+                        "probabilities); the cut line %s\n", *arm.cut ? "W(" : "one process", arm.cut,
+                *arm.cut ? (std::string(") ") + arm.lanes + " lanes").c_str() : "", cache_n(ra), cache_n(rb), same ? "equal to" : "NOT equal to",
+                said ? "present" : "ABSENT");
+        if (!same) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 20).c_str(), tail(flog, 20).c_str());
+        CHECK(same);
+        CHECK(cache_n(ra) <= 0);
+        CHECK_EQ(cache_n(rb), 1792LL);
+        CHECK(said);
+    }
+}
+
 /* tp8 loop H1 x P70 (DECODE round 84, scratch branch ds41-pp-dev-wip-h1pf = ds41-pp-dev-pf c228f145 + H1): lever SNH's head / tail
  * split on a host family WITH state at a cut -- the tiny llama under RADIANCE_LLAMA_TEST_SWA=24 (odd layers windowed, a RAD_KV_WINDOW
  * group) and --checkpoint-interval 64, so a follow-up turn's chunk ends at a window snapshot. Three clients, three turns each (each turn =
