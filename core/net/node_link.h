@@ -227,6 +227,14 @@ public:
      * this link down takes `l` down too (and its peer learns it by kAbort), so every node of the chain stops at once; mutual
      * calls make a group of links. Before start(). */
     void add_fanout(NodeLink* l) { if (l && l != this) fan_.push_back(l); }
+    /* P3 round 2 (RADIANCE_PP_FAN_ASYNC, default 1): a fan-out link takes the leader's copies through its own writer thread -- the
+     * frame is copied into its queue (in send order) and written there, so the leader's thread writes only its first stage's socket;
+     * 0 = written in the caller's thread, one link after another (as before). Bytes and order on each link are the same. A queue
+     * past 64 MiB makes the caller wait (a slow peer cannot grow it without bound). Before the first fan-out send. */
+    void set_fan_async(bool on) { fan_async_ = on; }
+    /* the fan-out copies queued and written by the writer thread, and the most bytes its queue held (for the log and the tests) */
+    uint64_t fan_async_frames() const { return fq_frames_.load(std::memory_order_relaxed); }
+    int64_t  fan_async_peak() const { return fq_peak_.load(std::memory_order_relaxed); }
     void add_group(NodeLink* l) { if (l && l != this) group_.push_back(l); }
     void stop_from_group(const std::string& why);
     /* P3 round 2 (RADIANCE_PP_CHAIN_LINK=shm): send ring `id` IS the peer's receive ring -- one header and payload in a shared
@@ -270,6 +278,20 @@ private:
     bool       inflight_[kLinkMaxIx] = {};   /* a shared ring's payload landed, not yet taken by every reader (the proxy's) */
     int        n_ix_ = RAD_PP_N_RINGS;   /* ring indices attached: RAD_PP_N_RINGS a lane (P3: a chain link's crossings a lane) */
     std::vector<NodeLink*> fan_, group_;   /* P3 */
+    /* P3 round 2: this link as a fan-out target written by its own thread (set_fan_async) */
+    struct FanFrame { uint16_t kind; uint64_t seq, aux; std::vector<uint8_t> body; };
+    bool                    fan_async_ = false;
+    std::mutex              fq_mu_;
+    std::condition_variable fq_cv_;
+    std::deque<FanFrame>    fq_;
+    int64_t                 fq_bytes_ = 0;
+    bool                    fq_stop_ = false;
+    std::thread             fq_thr_;
+    std::atomic<uint64_t>   fq_frames_{ 0 };
+    std::atomic<int64_t>    fq_peak_{ 0 };
+    int  fan_enqueue(uint16_t kind, uint64_t seq, uint64_t aux, const void* a, int64_t na, const void* b, int64_t nb);
+    void fq_loop();
+    void fq_join();
     std::unique_ptr<DataPath> dp_;
 
     std::mutex              tx_mu_;

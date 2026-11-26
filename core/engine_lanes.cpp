@@ -314,8 +314,16 @@ int Engine::lanes_init(const std::vector<BatchBuilder::RankIO>& rio) {
      * that reads its switches back drops it instead of stopping on a value that differs */
     /* tp8 dev D4: under RADIANCE_PP_CTXSKIP_LANES=1 the ring is one region a lane (ctxskip_setup), so the skip is taken */
     if (!(ctxs_.ready && ctxs_.lanes > 1)) fn4::ctxskip_refuse_lanes();
-    /* Every lane's batch is its own set of recordings (Ctx::pass_key reads its slab's pointers). */
-    for (auto& rk : ranks_) rk->ctx.set_tape_lanes(n_lanes_);
+    /* Every lane's batch is its own set of recordings (Ctx::pass_key reads its slab's pointers). P3 round 2: a chain stage runs one
+     * pass a range of its own each lane step (the looped layout's gpu03 stages two), each its own recording, so it keeps the cap
+     * a lane for every range: the two-node node's recordings a lane, not half of them */
+    int tape_parts = 1;
+    if (cfg_.pp_chain() && pp_follower()) {
+        tape_parts = 0;
+        for (size_t j = 1; j + 1 < cfg_.pp_hops.size(); ++j) tape_parts += cfg_.pp_hops[j].node == cfg_.pp_rank;
+        tape_parts = std::max(1, tape_parts);
+    }
+    for (auto& rk : ranks_) rk->ctx.set_tape_lanes(n_lanes_ * tape_parts);
     /* lane l holds cards [l * S / N, (l + 1) * S / N) (Scheduler::init) */
     const int64_t per = (cfg_.max_seqs + n_lanes_ - 1) / n_lanes_, least = cfg_.max_seqs / n_lanes_;
     RAD_INFO("two-node pipeline: %d lanes, each a scheduler with its own step slab on every card and at most %lld "

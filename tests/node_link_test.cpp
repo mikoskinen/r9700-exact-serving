@@ -401,6 +401,57 @@ TEST(a_shared_ring_is_rewritten_only_after_every_reader_took_it) {
     p.b->close("test done");
 }
 
+/* P3 round 2 (RADIANCE_PP_FAN_ASYNC): a fan-out link written by its own thread carries the same frames in the same order as the
+ * first link (2,000 frames, random sizes to 256 KiB, two pieces each), while the caller writes only the first; a down link drops
+ * the queue and the caller's next send fails. */
+TEST(an_async_fan_out_link_carries_every_frame_in_order) {
+    Pair p = socket_pair(fast_opts(5000));
+    Pair q = socket_pair(fast_opts(5000));
+    REQUIRE(p.a && p.b && q.a && q.b);
+    q.a->set_fan_async(true);
+    p.a->add_fanout(q.a.get());
+    for (auto* l : { p.a.get(), p.b.get(), q.a.get(), q.b.get() }) l->start();
+    constexpr int kN = 2000;
+    std::mt19937_64 g(17);
+    std::vector<std::vector<uint8_t>> sent(kN);
+    for (int i = 0; i < kN; ++i) {
+        sent[(size_t)i].resize(1 + g() % (1u << 18));
+        fill(sent[(size_t)i], (uint64_t)i + 100);
+    }
+    std::atomic<int> bad_b{ 0 }, bad_q{ 0 };
+    auto reader = [&](NodeLink& l, std::atomic<int>& bad) {
+        for (int i = 0; i < kN; ++i) {
+            Msg m;
+            if (l.recv(&m, 10000) != RAD_OK || m.h.kind != kUser || m.h.seq != (uint64_t)i || m.body != sent[(size_t)i]) { ++bad; return; }
+        }
+    };
+    std::thread tb([&] { reader(*p.b, bad_b); });
+    std::thread tq([&] { reader(*q.b, bad_q); });
+    for (int i = 0; i < kN; ++i) {
+        const std::vector<uint8_t>& v = sent[(size_t)i];
+        const int64_t cut = (int64_t)v.size() / 3;
+        CHECK_OK(p.a->send2(kUser, (uint64_t)i, 0, v.data(), cut, v.data() + cut, (int64_t)v.size() - cut));
+    }
+    tb.join();
+    tq.join();
+    CHECK_EQ(bad_b.load(), 0);
+    CHECK_EQ(bad_q.load(), 0);
+    CHECK_EQ(q.a->fan_async_frames(), (uint64_t)kN);
+    fprintf(stderr, "    %d frames, the async link's queue at most %lld bytes\n", kN, (long long)q.a->fan_async_peak());
+    /* the fan-out link goes down: the next send through the first link fails, nothing hangs */
+    q.b->fail("test: the fan-out peer goes down");
+    const auto t0 = std::chrono::steady_clock::now();
+    int st = RAD_OK;
+    for (int i = 0; i < 200 && st >= 0; ++i) {
+        st = p.a->send(kUser, (uint64_t)(kN + i), 0, sent[0].data(), (int64_t)sent[0].size());
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(st < 0);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+    p.a->close("test done");
+    p.b->close("test done");
+}
+
 /* P3 round 2, a measurement (RAD_TEST_LEVEL >= 2): the host's part of one hop between two stages on ONE host -- from the sender's
  * publish (`ready`) to the payload landed for the reader, and to the ring free again -- by kernel TCP over 127.0.0.1 (the
  * links as the chain runs them) and by a shared ring, at the decode passes' sizes and a prefill chunk's crossing. The payload's

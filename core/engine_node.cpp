@@ -1550,7 +1550,12 @@ void Engine::pp_close(const char* why) {
     if (pp_leader()) fn4::set_peer_check(nullptr);
     pp_link_->close(why);
     for (PpPeer& P : pp_peers_)   /* P3: a chain's other links */
-        if (P.own) P.own->close(why);
+        if (P.own) {
+            if (pp_leader() && P.own->fan_async_frames() > 0)   /* P3 round 2 */
+                RAD_INFO("pipeline chain: %llu frame(s) to stage %d through its link's writer thread, its queue at most %s",
+                         (unsigned long long)P.own->fan_async_frames(), P.peer, humanb(P.own->fan_async_peak()).c_str());
+            P.own->close(why);
+        }
     RAD_INFO("two-node pipeline: link closed (%s); %lld steps and %lld builds shipped", why,
              (long long)pp_steps_shipped_, (long long)pp_builds_shipped_);
     if (pp_kv_tier_ && pp_leader())   /* tp8 loop P85 */
@@ -4178,8 +4183,18 @@ int Engine::pp_chain_setup() {
     pp_shm_files_.clear();
     if (pp_leader()) {
         /* the leader's control frames from here on reach every stage (not the rendezvous': those go a link at a time) */
+        /* P3 round 2 (RADIANCE_PP_FAN_ASYNC, default 1): each other stage's copy through its link's own writer thread, so this
+         * thread writes only the first stage's socket (0: one link after another here, as before; the bytes are the same) */
+        const char* fa = std::getenv("RADIANCE_PP_FAN_ASYNC");
+        const bool fan_async = !(fa && !std::strcmp(fa, "0"));
         for (PpPeer& a : pp_peers_)
-            if (a.link != pp_link_.get()) pp_link_->add_fanout(a.link);
+            if (a.link != pp_link_.get()) {
+                a.link->set_fan_async(fan_async);
+                pp_link_->add_fanout(a.link);
+            }
+        RAD_INFO("pipeline chain: the leader's step frames and asks reach %zu more stage(s) %s (RADIANCE_PP_FAN_ASYNC=%s)",
+                 pp_peers_.size() - 1, fan_async ? "through each link's writer thread" : "written in turn on this thread",
+                 fan_async ? "1" : "0");
         for (int lane = 0; lane < n_lanes_; ++lane)
             sched_of(lane).set_build_hook([this, lane](const RadBatch* b) { pp_on_build(b, lane); });
         fn4::set_peer_check([this](const std::string& n, int v, std::string* why) { return pp_peer_check(n, v, why); });

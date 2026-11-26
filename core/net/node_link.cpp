@@ -405,6 +405,7 @@ NodeLink::NodeLink(int fd, const LinkOpts& o) : fd_(fd), o_(o) {
 
 NodeLink::~NodeLink() {
     stopping_.store(true, std::memory_order_release);
+    fq_join();
     if (dp_) dp_->stop();
     if (fd_ >= 0) (void)shutdown(fd_, SHUT_RDWR);
     q_cv_.notify_all();
@@ -468,6 +469,7 @@ void NodeLink::fail(const std::string& why, bool from_peer) {
     if (fd_ >= 0) (void)shutdown(fd_, SHUT_RDWR);
     if (dp_) dp_->stop();
     q_cv_.notify_all();
+    fq_cv_.notify_all();   /* P3 round 2: a caller waiting on a full fan-out queue gives up */
     /* P3: the node's other links go down with it (each tells its peer), so every stage of a chain stops; a peer's clean stop
      * (kBye) stops them cleanly too (a kBye to their peers, the node's loop sees a clean stop on whichever link it reads) */
     const bool clean = peer_bye_.load(std::memory_order_acquire) || stopping_.load(std::memory_order_acquire);
@@ -489,6 +491,8 @@ void NodeLink::stop_from_group(const std::string& why) {
 }
 
 void NodeLink::close(const char* reason) {
+    /* P3 round 2: the fan-out copies already queued go out before the kBye (the writer drains its queue, then stops) */
+    fq_join();
     if (!stopping_.exchange(true)) {
         /* Robustness 1(d): the kBye never waits behind a stuck writer: the socket is taken if free
          * within 200 ms and the frame written within 500 ms, else the peer sees the close. */
@@ -636,9 +640,14 @@ int NodeLink::send2(uint16_t kind, uint64_t seq, uint64_t aux, const void* a, in
     h.aux = aux;
     h.flags = kFlagCrc;
     int st = write_frame(h, a, na, b, nb);
-    /* P3: the same frame on every fan-out link (a chain's leader to each follower stage) */
+    /* P3: the same frame on every fan-out link (a chain's leader to each follower stage); P3 round 2: through the link's writer
+     * thread when it is async */
     for (NodeLink* f : fan_) {
         if (st < 0) break;
+        if (f->fan_async_) {
+            st = f->fan_enqueue(kind, seq, aux, a, na, b, nb);
+            continue;
+        }
         WireHdr g{};
         g.kind = kind;
         g.seq = seq;
@@ -648,6 +657,64 @@ int NodeLink::send2(uint16_t kind, uint64_t seq, uint64_t aux, const void* a, in
         st = f->write_frame(g, a, na, b, nb);
     }
     return st;
+}
+
+int NodeLink::fan_enqueue(uint16_t kind, uint64_t seq, uint64_t aux, const void* a, int64_t na, const void* b, int64_t nb) {
+    if (!alive()) return RAD_E_IO;
+    FanFrame f{ kind, seq, aux, {} };
+    f.body.resize((size_t)(na + nb));
+    if (na > 0) std::memcpy(f.body.data(), a, (size_t)na);
+    if (nb > 0) std::memcpy(f.body.data() + na, b, (size_t)nb);
+    constexpr int64_t kCap = (int64_t)64 << 20;
+    std::unique_lock<std::mutex> lk(fq_mu_);
+    if (!fq_thr_.joinable()) fq_thr_ = std::thread([this] { fq_loop(); });
+    /* a queue past the cap: the caller waits for the writer (or the link going down) */
+    fq_cv_.wait(lk, [&] { return fq_bytes_ < kCap || fq_stop_ || !alive(); });
+    if (fq_stop_ || !alive()) return RAD_E_IO;
+    fq_bytes_ += (int64_t)f.body.size();
+    if (fq_bytes_ > fq_peak_.load(std::memory_order_relaxed)) fq_peak_.store(fq_bytes_, std::memory_order_relaxed);
+    fq_.push_back(std::move(f));
+    lk.unlock();
+    fq_cv_.notify_all();
+    return RAD_OK;
+}
+
+void NodeLink::fq_loop() {
+    for (;;) {
+        FanFrame f;
+        {
+            std::unique_lock<std::mutex> lk(fq_mu_);
+            fq_cv_.wait(lk, [&] { return !fq_.empty() || fq_stop_; });
+            if (fq_.empty()) return;
+            f = std::move(fq_.front());
+            fq_.pop_front();
+        }
+        WireHdr h{};
+        h.kind = f.kind;
+        h.seq = f.seq;
+        h.aux = f.aux;
+        h.flags = kFlagCrc;
+        const int st = alive() ? write_frame(h, f.body.data(), (int64_t)f.body.size(), nullptr, 0) : RAD_E_IO;
+        {
+            std::lock_guard<std::mutex> lk(fq_mu_);
+            fq_bytes_ -= (int64_t)f.body.size();
+            if (st < 0) {   /* the link is down (write_frame or fail said why): drop the rest */
+                for (const FanFrame& x : fq_) fq_bytes_ -= (int64_t)x.body.size();
+                fq_.clear();
+            }
+        }
+        fq_cv_.notify_all();
+        if (st >= 0) fq_frames_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void NodeLink::fq_join() {
+    {
+        std::lock_guard<std::mutex> lk(fq_mu_);
+        fq_stop_ = true;
+    }
+    fq_cv_.notify_all();
+    if (fq_thr_.joinable()) fq_thr_.join();
 }
 
 int NodeLink::send_data(int id, RadPpRing* r) {
