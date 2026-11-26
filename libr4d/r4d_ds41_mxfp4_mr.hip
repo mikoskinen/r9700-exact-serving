@@ -1836,7 +1836,27 @@ int env_drafter_mx() {
 int g_xm_on = env_drafter_mx();
 int g_xm_pin = 0;                         /* 0 none, -1 the rule forced, 1 a pinned form */
 int g_xm_pin_h = 4, g_xm_pin_r = 1, g_xm_pin_mt = 4, g_xm_pin_wn = 0, g_xm_pin_grid = 0;
-int g_xm_cap = kXmMaxTokens;              /* the forms' token bound (bench hook r4d_mx_mr_cap) */
+/* lever XMC (MXFP4 TP8 agent, 26.11.2026; tp8/mxfp4-tp8-1126.md): RADIANCE_DS41_XM_CAP=N at load (1 .. 1048576) = the forms' token
+ * bound; unset, 0 or not a number: kXmMaxTokens (512) = today. The official MXFP4 container's trunk experts are moe_gemm_ggml
+ * type=mxfp4 calls like the drafter's (RADIANCE_DS41_ETP=0), so above the bound a prefill call falls to the stock tiled kernel (f32
+ * LDS tiles, no WMMA): one card, one rank's layer-chain at 4,096 tokens 70.3 ms against xm_wm's 17.6 (tp8/mx4tp8/xeon-bench.md).
+ * With N >= the step budget (--max-num-batched-tokens) every call takes drafter_mx's form, so a row's bits no longer depend on
+ * whether its call held more than 512 tokens (the stock kernels' summation order is not the xm forms'): drafter_mx's own rule. */
+int env_xm_cap() {
+    const char* e = std::getenv("RADIANCE_DS41_XM_CAP");
+    if (!e || !*e) return kXmMaxTokens;
+    char* end = nullptr;
+    const long v = std::strtol(e, &end, 10);
+    if (end == e || *end || v < 0 || v > 1048576) {
+        std::fprintf(stderr, "radiance: libr4d: RADIANCE_DS41_XM_CAP=%s is not 0 .. 1048576: the MXFP4 forms keep their %d-token bound\n", e, kXmMaxTokens);
+        return kXmMaxTokens;
+    }
+    if (v == 0) return kXmMaxTokens;
+    std::fprintf(stderr, "radiance: libr4d: moe_gemm_ggml type=mxfp4: drafter_mx's forms serve calls of up to %ld tokens (RADIANCE_DS41_XM_CAP, "
+                         "lever XMC; the shipped bound %d); larger calls take the stock kernels\n", v, kXmMaxTokens);
+    return (int)v;
+}
+int g_xm_cap = env_xm_cap();              /* the forms' token bound (RADIANCE_DS41_XM_CAP at load; bench hook r4d_mx_mr_cap) */
 char g_xm_last[160];
 int g_xm_wm_slab = 0;                     /* WMMA form: LDS bytes of a slab (0: 16 KiB; bench hook) */
 int g_xm_il = 0;                          /* lever WIL (bench hook r4d_mx_mr_il): the weights are in the IL layout */
