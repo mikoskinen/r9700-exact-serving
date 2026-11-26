@@ -618,9 +618,10 @@ void Engine::tiering_dispatch(Rank& r, int step) {
      * transfer stream, and the turnover slots are filled for it (below). Histograms are still
      * credited; the next unstaged step swaps on them. */
     std::vector<Swap> swaps;
-    /* Lever PRB: no heat swap while the prompt-resident body holds the slab (the units it moved are settled here). */
+    /* Lever PRB: no heat swap while the prompt-resident body holds the slab (the units it moved are settled here); lever TFL:
+     * nor while its tail fill is out (the back restores the residency the heat engine chose). */
     if (prb_mode_) r.mover.prb_settle();
-    if (!r.stager.staged() && !prb_on_ && r.heat.step(&swaps) < 0) return;
+    if (!r.stager.staged() && !prb_on_ && tfl_step_ < 0 && r.heat.step(&swaps) < 0) return;
     for (const Swap& s : swaps) {
         /* Contract: every proposed unit is busy until `issue` takes it or `abandon` returns it;
          * a dropped proposal stays busy forever. */
