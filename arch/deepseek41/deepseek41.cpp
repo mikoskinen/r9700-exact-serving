@@ -3116,6 +3116,17 @@ static bool bi_pmm(int v) { return v == 7; }
 static constexpr int kBiPmt = 16;
 static bool pmt_live() { return bi_pmm(bi_now()) && (g_sw_bi.load(std::memory_order_relaxed) & kBiPmt) != 0; }
 static std::atomic<long long> g_pmt_twin{0};   /* lever PMT: joined passes that took the shared arm's twin (layer 0) */
+/* lever SPM (tp8 loop D150, DECODE round 121): ds41_bi 7 + 16 + 32 (55; 63 with BIW) = PMT + a step of several prompt segments
+ * (each >= kPmmMin rows, consecutive over [0, T), one twin decision: ds41pmm::spm_ok) plans its layers SEQUENCE-PARALLEL as a
+ * lone prompt does (tp8 loop P20 / P25 / P26: each rank its quarter of the rows for the row-wise ops, every per-sequence op
+ * after the gathers over [0, T) by segment as today), its SP layers' MoE ONE pass over [0, T) = PMT's joined pass. A PSK layer
+ * is SP only where every segment's cone keeps all its rows (P25b / P25c per segment). Exact (rule A vs ds41_bi 6 / 23): an SP
+ * row's bytes are its non-SP bytes (P20), with_rows' quarter ops are row-wise (pseudo-segment of cur->front(): GEMMs, norms,
+ * mhc, quantisers, the Engram lookup by precomputed ids), the MoE as PMT. 7 + 16 keeps PMT alone; 32 without 16 is refused. */
+static constexpr int kBiSpm = 32;
+static_assert(kBiPmt == 16 && kBiSpm == 32 && ds41pmm::kBiMx1 == 64, "ds41pmm::bi_value_ok spells ds41_bi's bits out");   /* D153 */
+static bool spm_live() { return pmt_live() && (g_sw_bi.load(std::memory_order_relaxed) & kBiSpm) != 0; }
+static std::atomic<long long> g_spm_steps{0}, g_spm_prompts{0};   /* lever SPM: multi-prompt steps planned SP (rank 0's) */
 static std::atomic<long long> g_pmm_steps{0}, g_pmm_merged{0};   /* lever PMM: steps with a merged pass; passes saved (layer 0) */
 static constexpr int64_t kBiBand = 48;   /* gemm_nt_ggml / attn_sparse_sink / index_score: the decode band's top */
 static constexpr int64_t kBiNorm = 32;   /* the fused norms: r4d_act_threads' 1024-thread width up to this many rows */
@@ -3697,6 +3708,32 @@ static void p1_read_env() {
     }
 }
 static bool p1_declared() { return g_sw_p1_env.load(std::memory_order_relaxed) >= 0; }
+/* Lever MX1 (DRAFTER track round 245, 26.11.2026): RADIANCE_DS41_MX1=1 / on (= kBiBand rows) or N (17 .. 48) at start -- under
+ * ds41_bi 2 / 4 / 6 / 7 a DECODE segment of a trunk layer whose routed experts are the OFFICIAL MXFP4 release on the a8 form
+ * (MoeFP8 expert_mx: moe_gemm_mxfp4a8, quant_act_fp8 per row) runs its MoE in pieces of at most N rows instead of kBiMoe = 16
+ * (one pass up to N rows). The <= 16-row pieces exist for the EXL3 experts' decode band (lever P's note); the a8 form keeps every
+ * element's sequence at any row count and tile (libr4d r4d_moe_mxfp4.hip: 'the same per-element sequence: no byte moves'), and
+ * the pass's other ops are lever P's per-row ops (router, shared arm's gemm_nt_ggml in its decode band up to kBiBand = 48 rows,
+ * gather, the one all-reduce of ds41_bi 5 / 6). Rule A: a row's bytes are its piece's. Xeon (tools: drafter kit/r245 dbench-pc,
+ * ETP=1 rank 0, real rows / routing): every (row, slot) of gate_up and down IDENTICAL whole vs pieces at 24 / 28 / 32 / 36 / 48
+ * rows; us a routed layer-chain whole vs pieces -15.3 .. -26.0 %. Prefill segments run whole as today; EXL3 / GGUF layers keep
+ * kBiMoe. Unset / 0 / anything else: 0 = today's pieces. */
+static int64_t mx1_rows() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("RADIANCE_DS41_MX1");
+        if (!e || !*e) return (int64_t)0;
+        if (!std::strcmp(e, "1") || !std::strcmp(e, "on")) return kBiBand;
+        char* end = nullptr;
+        const long long n = std::strtoll(e, &end, 10);
+        if (end && !*end && n >= kBiMoe + 1 && n <= kBiBand) return (int64_t)n;
+        if (!(end && !*end && n == 0))
+            fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_MX1=%s is not 0 / 1 / on / 17 .. %lld: lever MX1 off\n", e,
+                    (long long)kBiBand);
+        return (int64_t)0;
+    }();
+    return v;
+}
+static std::atomic<long long> g_mx1_steps{0}, g_mx1_rows{0}, g_mx1_saved{0};
 
 /* tp8 loop D24 (19.11.2026, DECODE round 20): the decode pass's next weights read into the on-die cache beside its
  * all-reduces -- libr4d's `prefetch` (docs/OPS.md: a weight's first `bytes`, 16 B a lane over 64 workgroups, writes
@@ -3949,13 +3986,11 @@ extern "C" int rad_fn4_accepts(const char* name, int value) {
                                               * that never declared it (the pipeline's follower: no drafter) takes the value and
                                               * issues as before (rad_fn4_value reports what the issue reads: hs_now) */
         return value == 0 || (value == 1 && !g_sw_hs_bad.load(std::memory_order_relaxed)) ? 1 : -1;
-    if (!std::strcmp(name, "ds41_bi"))   /* 5 / 6: lever A9 (one MoE all-reduce a segmented step); 7: lever PMM */
-        return value == 0 || (value >= 1 && value <= 7 && g_sw_bi_ok.load(std::memory_order_relaxed)) ||
-               (value >= 9 && value <= 15 && g_sw_bi_ok.load(std::memory_order_relaxed) &&
-                g_sw_biw_ok.load(std::memory_order_relaxed)) ||   /* + 8: lever BIW (with BI on, a twin declared) */
-               (value == 7 + kBiPmt && g_sw_bi_ok.load(std::memory_order_relaxed)) ||   /* lever PMT: PMM + the twins kept */
-               (value == 7 + 8 + kBiPmt && g_sw_bi_ok.load(std::memory_order_relaxed) &&
-                g_sw_biw_ok.load(std::memory_order_relaxed)) ? 1 : -1;
+    if (!std::strcmp(name, "ds41_bi"))   /* 5 / 6: lever A9 (one MoE all-reduce a segmented step); 7: lever PMM; + 8 lever BIW (with BI
+                                            * on, a twin declared); 23 / 31 lever PMT; 55 / 63 lever SPM (D150); + 64 on a pieces value:
+                                            * lever MX1 in process (D153) -- the rule is ds41pmm::bi_value_ok (tests/ds41_pmm_test.cpp) */
+        return ds41pmm::bi_value_ok(value, g_sw_bi_ok.load(std::memory_order_relaxed) != 0,
+                                    g_sw_biw_ok.load(std::memory_order_relaxed) != 0) ? 1 : -1;
     if (!std::strcmp(name, "ds41_psk"))   /* 4 (lever PSK-CR): tail-only anchors, design 2 here */
         return value == 0 || (value == 1 && g_sw_psk_ok.load(std::memory_order_relaxed)) ||
                ((value == 2 || value == 3 || value == 4) && g_sw_psk2_ok.load(std::memory_order_relaxed)) ? 1 : -1;
@@ -8505,6 +8540,61 @@ static int lr_read(Model& m, const RadBuildCtx* ctx) {
     return RAD_OK;
 }
 
+/* tp8 loop D152 (DECODE round 123): a BAND layer's twins. A node that declares a layer it does not own for a band (P28's head
+ * band and D39's tail band on the leader, P41's reverse band on the follower) reads that layer's '<name>#pf' twins from ITS
+ * weight sidecar -- and a sidecar built for this node's own cut (kit/mk-p108-sidecar-mx4.sh CUT=h,t) holds none for it. twin_decl()
+ * then serves the GGUF weight alone, so a band pass's prompt rows (> the twin's 64-row band) run other bytes at that layer than
+ * the home node's twinned layer, in the steps the switch happens to band: the text depends on timing (rules A and B broken, with
+ * no line saying so). Found reading a host declare (10,32 with RADIANCE_DS41_PP_TBAND=1 on the leader's 10,32 sidecar: layer
+ * 31's six attention twins absent, layer 32's present). The probe: every twinnable per-layer weight whose class the env twins
+ * and whose twin some layer this node OWNS carries must have its twin at each band layer too. Empty = covered. */
+static std::string band_twin_gap(RadBuilder* b, Model& m, const std::vector<int>& band) {
+    if (!twin_env() || band.empty()) return std::string();
+    static const char* const probe[] = { "attn_q_a.weight", "attn_kv.weight", "attn_q_b.weight", "attn_output_a.g0.weight",
+                                         "attn_output_a.g1.weight", "attn_output_a.weight", "attn_output_b.weight",
+                                         "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight" };
+    RadEncoding e{};
+    auto has_twin = [&](int l, const char* s) {
+        const std::string tn = std::string(m.nm.f("blk.%d.%s", l, s)) + kTwinSfx;
+        return weight_enc(b, tn.c_str(), &e);
+    };
+    for (const char* s : probe) {
+        const std::string full = std::string("blk.0.") + s;
+        if (!(twin_env() & twin_class(full.c_str()))) continue;
+        int own = -1;
+        for (int l = 0; l < (int)m.c.n_layer && own < 0; ++l)
+            if (m.lr.held(l) && std::find(band.begin(), band.end(), l) == band.end() && has_twin(l, s)) own = l;
+        if (own < 0) continue;
+        for (int l : band)
+            if (!has_twin(l, s)) {
+                char buf[320];
+                std::snprintf(buf, sizeof buf, "band layer %d's twin blk.%d.%s%s is not in this node's weight sidecar, while its own "
+                                               "layer %d's is", l, l, s, kTwinSfx, own);
+                return std::string(buf);
+            }
+    }
+    return std::string();
+}
+/* D152: what a band whose layers miss their twins does -- stop by name, or (RADIANCE_DS41_BAND_TWIN_GAP_OK=1: a deliberate
+ * reference of its own, rule B) run with the GGUF weights there and say so. 0 = go on; < 0 = stop. */
+static int band_twin_check(RadBuilder* b, Model& m, const char* what, const std::vector<int>& band) {
+    const std::string gap = band_twin_gap(b, m, band);
+    if (gap.empty()) return RAD_OK;
+    const char* ok = std::getenv("RADIANCE_DS41_BAND_TWIN_GAP_OK");
+    if (ok && !std::strcmp(ok, "1")) {
+        static std::atomic<bool> said{false};   /* the declare runs a rank and a sizing level at a time: one line a process */
+        if (!said.exchange(true))
+            fprintf(stderr, "radiance: deepseek41: %s: %s -- RADIANCE_DS41_BAND_TWIN_GAP_OK=1: the band layer runs its GGUF weights "
+                            "in band passes (not the home node's bytes: its own reference; tp8 loop D152)\n", what, gap.c_str());
+        return RAD_OK;
+    }
+    fprintf(stderr, "radiance: deepseek41: %s: %s -- a band pass would serve the GGUF weight alone there, other bytes than the "
+                    "home node's twinned layer at prompt rows, in whichever steps band (text by timing); startup stops (tp8 loop "
+                    "D152): give this node a sidecar built for a cut that holds the band layer (kit/mk-p108-sidecar-mx4.sh CUT=...), "
+                    "or RADIANCE_DS41_BAND_TWIN_GAP_OK=1 for a reference of its own\n", what, gap.c_str());
+    return RAD_E_UNSUPPORTED;
+}
+
 /* After dsp_config: the drafter only where its taps are held (and, strict, on the leader), then what the node's layers
  * read from another node. A proxy runs alone, so it is refused when that is anything (S6 builds the copies). */
 static int lr_settle(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
@@ -8587,6 +8677,7 @@ static int lr_settle(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                 fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_PP_BAND=%d is not taken: %s (tp8 loop P28)\n", k, e2.c_str());
                 m.band = ds41layers::Band{};
             } else {
+                if (m.pp_rank == 0) DS_TRY(band_twin_check(b, m, "RADIANCE_DS41_PP_BAND", m.band.window));   /* D152 */
                 m.band_k = k;
                 m.band_decl.assign((size_t)m.c.n_layer, 0);
                 if (m.pp_rank == 0)
@@ -8606,6 +8697,7 @@ static int lr_settle(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                 fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_PP_TBAND=%d is not taken: %s (tp8 loop D39)\n", j, e3.c_str());
                 m.tband = ds41layers::TailBand{};
             } else {
+                if (m.pp_rank == 0) DS_TRY(band_twin_check(b, m, "RADIANCE_DS41_PP_TBAND", m.tband.window));   /* D152 */
                 m.tband_j = j;
                 m.tband_decl.assign((size_t)m.c.n_layer, 0);
                 if (m.pp_rank == 0)
@@ -8629,6 +8721,7 @@ static int lr_settle(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                 fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_PP_RBAND=1 is not taken: %s (tp8 loop P41)\n", e4.c_str());
                 m.rb = ds41layers::RBand{};
             } else {
+                if (m.pp_rank == 1) DS_TRY(band_twin_check(b, m, "RADIANCE_DS41_PP_RBAND", std::vector<int>{ m.rb.l }));   /* D152 */
                 m.rband = true;
                 m.rband_decl.assign((size_t)m.c.n_layer, 0);
                 if (m.pp_rank == 1) m.rband_decl[(size_t)m.rb.l] = 1;
@@ -13275,8 +13368,18 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
     const bool sp_segp = sp_seg > 0 && t_seg && part == RAD_PP_PART_SEG && m.pp && m.pp_rank == 1;
     /* tp8 loop D40: a leader HEAD segment with the engine's SP word plans the whole head [0, h) (P25's rule on the leader) */
     const bool sp_lsegp = m.sp_lseg && t_lsp && t_seg && part == RAD_PP_PART_HEAD && m.pp && m.pp_rank == 0 && !t_band;
-    const bool sp_pass = m.sphc > 0 && T >= sp_thr && (T + 3) / 4 * 4 <= g.max_tok && sg.size() == 1 && !sg[0].dec &&
-                         sg[0].r0 == 0 && sg[0].n == T && (sp_segp || sp_lsegp || (!t_seg && part != RAD_PP_PART_SEG)) &&
+    /* lever SPM (tp8 loop D150): several prompt segments over [0, T) plan as one lone prompt */
+    int64_t spm_min = 0;
+    bool spm = false;
+    if (spm_live() && sg.size() >= 2) {
+        static thread_local std::vector<ds41pmm::Seg> spm_sg;
+        spm_sg.clear();
+        for (const BiSeg& s : sg) spm_sg.push_back(ds41pmm::Seg{ s.r0, s.n, s.dec });
+        spm = ds41pmm::spm_ok(spm_sg, T, kPmmMin, twin_rows_now(), &spm_min);
+    }
+    const bool sp_pass = m.sphc > 0 && T >= sp_thr && (T + 3) / 4 * 4 <= g.max_tok &&
+                         ((sg.size() == 1 && !sg[0].dec && sg[0].r0 == 0 && sg[0].n == T) || spm) &&
+                         (sp_segp || sp_lsegp || (!t_seg && part != RAD_PP_PART_SEG)) &&
                          !(batch->n_mm_rows > 0 && batch->mm_rows) && !m.bt.on &&
                          !m.zero && !t_band &&   /* tp8 loop P28: a band pass runs whole-row forms */
                          !(t_tband && m.pp_rank == 0);   /* tp8 loop D39: so does a tail band pass's leader tail (from t - j) */
@@ -13290,8 +13393,16 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
     const bool sp_lonep = splone_now(m) && !t_seg && part != RAD_PP_PART_SEG && m.pp && m.pp_rank == 1;
     const auto sp_may_cut = [&](int l) {
         if (!may_cut(l)) return false;
-        if (!((sp_segp && sp_seg >= 3) || sp_lonep) || cr_any || sg.size() != 1 || sg[0].dec || l < m.psk_first) return true;
+        if (!((sp_segp && sp_seg >= 3) || sp_lonep) || cr_any || (sg.size() != 1 && !spm) || (!spm && sg[0].dec) ||
+            l < m.psk_first)
+            return true;
         if (l20_on && l == m.psk_l20 && !cr_all) return true;
+        if (spm) {   /* lever SPM: every prompt's cone keeps all its rows (its ahead indexed as the cut below indexes it) */
+            size_t ip = 0;
+            for (const BiSeg& s : sg)
+                if (psk_rows(psk_cone(c.n_layer, c.window, l), psk_ahead(hint, ip++), s.n) < s.n) return true;
+            return false;
+        }
         return psk_rows(psk_cone(c.n_layer, c.window, l), psk_ahead(hint, 0), sg[0].n) < sg[0].n;
     };
     const int64_t spq = (T + 3) / 4;
@@ -13328,6 +13439,19 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                         !mo.op_shared_ar && !mo.op_combine && !mo.op_add && mo.issues_ar(T, T);
         }
         ds41sp::plan(spl, spv);
+        /* lever SPM (tp8 loop D150): its own line, rank 0, the first and every 256th multi-prompt pass planned SP */
+        if (spm && rad_rank(x) == 0) {
+            int nsp = 0;
+            for (uint8_t v : spv) nsp += v != 0;
+            const long long n = g_spm_steps.fetch_add(1, std::memory_order_relaxed) + 1;
+            const long long np = g_spm_prompts.fetch_add((long long)sg.size(), std::memory_order_relaxed) + (long long)sg.size();
+            if (n == 1 || n % 256 == 0)
+                fprintf(stderr, "radiance: deepseek41: lever SPM (ds41_bi %d, tp8 loop D150): %lld multi-prompt passes planned "
+                                "sequence-parallel (%lld prompts); this one step %d, %zu prompts, %lld rows (smallest %lld), %d SP layers, "
+                                "part %d\n",
+                        g_sw_bi.load(std::memory_order_relaxed), n, np, batch->step, sg.size(), (long long)T, (long long)spm_min,
+                        nsp, (int)part);
+        }
         /* tp8 loop P41 step 4: a reverse pass's leader key-chain layer l after an SP layer l - 1 whose X1 left row-sharded: its
          * collapse + norm over this rank's quarter (issued at l - 1's end as the plan has it), q_a / kv over the quarter and
          * gathered (P26) or xn gathered, then the window keys over every row -- no stream's gather */
@@ -14805,7 +14929,8 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
             /* tp8 loop P20: the MoE over every row as the pass issues it (one pass from row 0: router, experts, shared arm,
              * gather), its all-reduce's first half by the plugin -- this rank's quarter of the delta */
             {
-                const TwinScope tws(sg.size() == 1 && !sg[0].dec, T);   /* tp8 loop P30t: the lone prompt segment's pass */
+                /* tp8 loop P30t: the lone prompt segment's pass; lever SPM: PMT's joined pass (the smallest prompt's rows) */
+                const TwinScope tws(spm || (sg.size() == 1 && !sg[0].dec), spm ? spm_min : T);
                 L.moe.pass(x, T, 0, T, false, nullptr);
             }
             pfl.sub2(l, ds41pfl::kGG);   /* tp8 loop P53: g = the MoE's reduce-scatter (an SP layer) */
@@ -14814,7 +14939,30 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
         } else
         {   /* ds41_bi 2 / 4 / 6: the decode segment in pieces within the EXL3 decode band; 5 / 6 (lever A9): one all-reduce */
             const int biv = bi_now();
-            const int64_t piece = bi_pieces(biv) ? kBiMoe : ((int64_t)1 << 40);
+            const int64_t piece0 = bi_pieces(biv) ? kBiMoe : ((int64_t)1 << 40);
+            /* lever MX1: an MXFP4 a8 layer's decode segment in pieces of up to mx1_rows() (rule A, see mx1_rows); tp8 loop D153: or
+             * of up to kBiBand rows while fn4 ds41_bi carries + 64 (ds41pmm::kBiMx1, in process on both nodes) */
+            const int64_t piece = ds41pmm::mx1_piece(piece0, bi_pieces(biv), mx1_rows(), g_sw_bi.load(std::memory_order_relaxed),
+                                                     L.moe.c.expert_mx, cut, kBiBand);
+            const bool mx1 = piece > piece0;
+            /* tp8 loop D153: counted at this node's first held layer (the follower's is 10 at --pp-cut 10,32), so the follower --
+             * the node that binds c16 / c32 -- prints its own MX1 line too (layer 0 is the leader's alone) */
+            if (mx1 && l == (m.lr.on && m.lr.first >= 0 ? m.lr.first : 0) && rad_rank(x) == 0)
+                for (const BiSeg& s : sg)
+                    if (s.dec && s.n > piece0) {
+                        const long long sv = (s.n + piece0 - 1) / piece0 - (s.n + piece - 1) / piece;
+                        const long long n = g_mx1_steps.fetch_add(1, std::memory_order_relaxed) + 1;
+                        g_mx1_rows.fetch_add(s.n, std::memory_order_relaxed);
+                        g_mx1_saved.fetch_add(sv, std::memory_order_relaxed);
+                        if (n == 1 || n % 512 == 0)
+                            fprintf(stderr, "radiance: deepseek41: lever MX1 (RADIANCE_DS41_MX1=%lld, fn4 ds41_bi %d; tp8 loop D153; layer %d): %lld decode "
+                                            "segments of %lld .. %lld rows ran their MXFP4 MoE in pieces of <= %lld rows (%lld rows in all, "
+                                            "%lld MoE passes fewer a layer in all; this one %lld rows)\n",
+                                    (long long)mx1_rows(), g_sw_bi.load(std::memory_order_relaxed), l, n, (long long)piece0 + 1,
+                                    (long long)kBiBand, (long long)piece,
+                                    g_mx1_rows.load(std::memory_order_relaxed), g_mx1_saved.load(std::memory_order_relaxed),
+                                    (long long)s.n);
+                    }
             /* lever P (ds41_moe1 1): the step is ONE decode segment above a piece and within the dk ops' rows -- its MoE
              * as one pass, the routed experts through the decode-band-bytes ops (the pieces' bytes per row); the pass
              * is the whole step (r0 0, T rows), so it takes the fused gather + all-reduce and reports its routing as a
