@@ -21,6 +21,7 @@ struct MxMeta {
     int T, Arows, N, K, experts, topk, sorted_a, parts;
     int stage_out, out16;
     int i8;   /* DRAFTER round 242: int8 activations (quant_act_i8g) on the iu8 P64 form */
+    int fch;  /* DRAFTER round 243, lever FCH: the a8 P64 form's fp8 chunk chain (rule B) */
 };
 __device__ const uint8_t* entry(const void* base, long step, int e) {
     return step ? (const uint8_t*)base + (long)e * step : ((const uint8_t* const*)base)[e];
@@ -35,12 +36,29 @@ __device__ const uint8_t* entry(const void* base, long step, int e) {
 #define R4D_I8_X 0   /* bench-only diagnostics (WRONG values; xeon r242j/n): 1 fp8 WMMA in the iu8 forms, 2 the fp8 decode,
                       * 3 the chunk chain without its span check, 4 no compute at all (staging only, both forms) */
 #endif
+#ifndef R4D_P64_X
+#define R4D_P64_X 0  /* DRAFTER round 243 bench-only diagnostics of the P64 form's a8 path (WRONG values): 5 compute only (no load /
+                      * store of a stage, barriers kept), 6 the fold as one add a row (raw summed, no scale products), 7 no
+                      * sched_barrier between a stage's 32-groups, 8 = 5 + 6, 9 no A staging after stage 0 (weights staged), 10 no
+                      * weight staging after stage 0 (A staged) */
+#endif
 template <bool I8 = false>
 __device__ __forceinline__ uint2 mx_codes8(uint32_t packed, uint32_t d = 0) {
     uint32_t lo, hi;
     if constexpr (I8 && R4D_I8_X != 2) r4d_mxfp4_unpack8_i8(packed, &lo, &hi, d);
     else r4d_mxfp4_unpack8_exact(packed, &lo, &hi);
     return uint2{ lo, hi };
+}
+/* DRAFTER round 243 (lever FCH, rule B): eight e2m1 codes -> eight E4M3 bytes of the value x 2^d (d <= 3: at most 6 x 8 = 48,
+ * exact in E4M3), by the exact table with d added to each non-zero entry's exponent field. I8 = 3 of the P64 form. */
+template <int I8>
+__device__ __forceinline__ uint2 mx_codes8x(uint32_t packed, uint32_t d) {
+    if constexpr (I8 == 3) {
+        uint32_t lo, hi;
+        r4d_mxfp4_unpack8_t(packed, R4D_MXFP4_MAG0_LO + d * 0x08080800u, R4D_MXFP4_MAG0_HI + d * 0x08080808u, &lo, &hi);
+        return uint2{ lo, hi };
+    } else
+        return mx_codes8<(I8 != 0)>(packed, d);
 }
 /* The row-group form: a one-wave block per (16 columns, 16 sorted rows), the rows split at each
  * expert boundary. */
@@ -367,7 +385,7 @@ __device__ __forceinline__ int mx_live_job(const int* offset, int E, int T, int 
  * 127), and the chunk's four sums are combined in int32 as sum_g << (E_g - min) (exact for a span <= 12), then folded once:
  * total += (acc x 2^(min - 128)) x activation scale (fma), where the fp8 form folds every group. A wave whose columns span
  * more (or hold code 255) folds each group with its own 2^(E8M0 - 128) for that chunk. Exact int32 sums either way. */
-template <int BM, int BN, int StageK, int CT, bool Resident, bool Compact = false, int I8 = 0>
+template <int BM, int BN, int StageK, int CT, bool Resident, bool Compact = false, int I8 = 0, int PF = 1>
 __global__ __launch_bounds__(256)
     R4D_WAVES((MxP64<BM, BN, StageK, CT, Resident>::Waves)) void moe_mxfp4_p64_kernel(
         const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
@@ -375,6 +393,9 @@ __global__ __launch_bounds__(256)
     using G = MxP64<BM, BN, StageK, CT, Resident>;
     constexpr int Threads = G::Threads, WC = G::WC, TC = G::TC, KB = G::KB, AK = G::AK, PA = G::PA,
                   PB = G::PB;
+    /* I8: 0 the a8 form; 1 / 2 the iu8 twin's group fold / chunk chain (round 242); 3 lever FCH (round 243): the chunk chain on
+     * the a8 form's fp8 operands (E4M3 codes x 2^(E8M0 - chunk min), fp8 WMMA, one fold a 128; rule B). */
+    constexpr bool IQ = I8 == 1 || I8 == 2, CH = I8 == 2 || I8 == 3;
     constexpr int PO = G::PO, TPA = G::TPA, TPW = G::TPW, SAK = G::SAK;
     static_assert(BM % 16 == 0 && 8 % G::WR == 0 && TC >= 1 && TC * 16 * WC == BN &&
                       CT >= 1 && G::ACh >= 1 && G::WCh >= 1 && BN * KB <= Threads &&
@@ -447,7 +468,7 @@ __global__ __launch_bounds__(256)
         const int wn = col0 + wcol, wi = wn % pw, en = col0 + ecol, ei = en % pw;
         wvalid = wn < m.N && wi < cw;
         wp = w + (long)((wn / pw) * cw + wi) * m.wrow[cls] + w0c * 16;
-        if constexpr (I8 == 2) wep = ws + (long)((wn / pw) * cw + wi) * m.srow[cls];
+        if constexpr (CH) wep = ws + (long)((wn / pw) * cw + wi) * m.srow[cls];
         evalid = tid < BN * KB && en < m.N && ei < cw;
         ep = ws + (long)((en / pw) * cw + ei) * m.srow[cls];
     };
@@ -464,33 +485,45 @@ __global__ __launch_bounds__(256)
     const int ksn = (kc + StageK - 1) / StageK,
               tiles = min(CT, (m.N - colb + BN - 1) / BN), S = tiles * ksn;   /* CT 1 unless Resident, or lever MXJ's
                                                                                  * streamed column tiles (r241: CT > 1 with A re-staged a stage) */
-    r4d_u32x4 ra[Resident ? 1 : G::ACh], rw[G::WCh];
-    uint32_t rew[I8 ? G::WCh : 1];   /* the iu8 twin: a code chunk's own column's E8M0 dword of its 128-chunk */
+    /* A stage's registers between its global loads and its LDS store. PF 2 (DRAFTER lever PF2, round 243): two sets, the loads
+     * of stage s + 2 issued right after stage s is stored, so two stages of loads are in flight across a compute (rule A: the
+     * same bytes land in the same LDS places before the same compute). */
+    struct Regs {
+        r4d_u32x4 ra[Resident ? 1 : G::ACh], rw[G::WCh];
+        uint32_t rew[I8 ? G::WCh : 1];   /* the iu8 twin: a code chunk's own column's E8M0 dword of its 128-chunk */
+        uint32_t re;
+        float rsa;
+    };
+    Regs R0, R1;
     int sidx = 0;                     /* the iu8 twin: the stage store() stages */
-    uint32_t re = 0x7f7f7f7fu;
-    float rsa = 0;
     int cur = -1;
-    auto load = [&](int s) {
+    int nst = 0;   /* stores done (diagnostics 9 / 10) */
+    constexpr bool kXA = !I8 && R4D_P64_X == 9, kXW = !I8 && R4D_P64_X == 10;
+    auto load = [&](int s, Regs& R) {
+        auto& ra = R.ra; auto& rw = R.rw; auto& rew = R.rew; auto& re = R.re; auto& rsa = R.rsa;
         const int tile = s / ksn, k0 = (s - tile * ksn) * StageK;
+        const bool skipA = kXA && s > 0, skipW = kXW && s > 0;
         if (tile != cur) {
             cur = tile;
             columns(colb + tile * BN);
         }
-        if constexpr (!Resident) {
+        if constexpr (!Resident) if (!skipA) {
 #pragma unroll
             for (int i = 0; i < G::ACh; ++i) {
                 ra[i] = r4d_u32x4{ 0, 0, 0, 0 };
                 if (a_src >= 0 && k0 + (a0 + i * TPA) * 16 < kc)
                     __builtin_memcpy(&ra[i], ap + k0 + i * TPA * 16, 16);
             }
+            rsa = 0;
             if (tid < BM * KB) rsa = sa_src >= 0 && k0 + skb * 128 < kc ? asp[k0 / 128 + skb] : 0;
         }
+        if (skipW) return;
 #pragma unroll
         for (int i = 0; i < G::WCh; ++i) {
             rw[i] = r4d_u32x4{ 0, 0, 0, 0 };
             if (wvalid && k0 + (w0c + i * TPW) * 32 < kc)
                 rw[i] = mx_ldg16(wp + k0 / 2 + i * TPW * 16);
-            if constexpr (I8 == 2) {
+            if constexpr (CH) {
                 rew[i] = 0x7f7f7f7fu;
                 if (wvalid && k0 + (w0c + i * TPW) * 32 < kc) rew[i] = mx_ldg4(wep + ((k0 / 32 + w0c + i * TPW) & ~3));
             }
@@ -498,17 +531,22 @@ __global__ __launch_bounds__(256)
         re = 0x7f7f7f7fu;
         if (evalid && k0 + ekb * 128 < kc) re = mx_ldg4(ep + (k0 + ekb * 128) / 32);
     };
-    auto store = [&]() {
-        if constexpr (!Resident) {
+    auto store = [&](Regs& R) {
+        auto& ra = R.ra; auto& rw = R.rw; auto& rew = R.rew; auto& re = R.re; auto& rsa = R.rsa;
+        (void)ra; (void)rew; (void)rsa;
+        const bool skipA = kXA && nst > 0, skipW = kXW && nst > 0;
+        ++nst;
+        if constexpr (!Resident) if (!skipA) {
 #pragma unroll
             for (int i = 0; i < G::ACh; ++i)
                 *reinterpret_cast<r4d_u32x4*>(aa + arow * PA + (a0 + i * TPA) * 16) = ra[i];
             if (tid < BM * KB) sa[tid] = rsa;
         }
+        if (skipW) return;
 #pragma unroll
         for (int i = 0; i < G::WCh; ++i) {
             uint32_t d = 0;
-            if constexpr (I8 == 2) {   /* the shift of this 32-group in its column's chunk; 0 where the chunk spans more than 3 */
+            if constexpr (CH) {   /* the shift of this 32-group in its column's chunk; 0 where the chunk spans more than 3 */
                 const uint32_t x = rew[i], b0 = x & 0xffu, b1 = (x >> 8) & 0xffu, b2 = (x >> 16) & 0xffu, b3 = x >> 24;
                 const uint32_t mn = min(min(b0, b1), min(b2, b3)), mxe = max(max(b0, b1), max(b2, b3));
                 const uint32_t eg = (x >> (8 * ((w0c + i * TPW) & 3))) & 0xffu;
@@ -517,9 +555,9 @@ __global__ __launch_bounds__(256)
 #pragma unroll
             for (int t = 0; t < 4; ++t)
                 *reinterpret_cast<uint2*>(bb + wcol * PB + (w0c + i * TPW) * 32 + 8 * t) =
-                    mx_codes8<(I8 != 0)>(rw[i][t], d);
+                    mx_codes8x<I8>(rw[i][t], d);
         }
-        if constexpr (I8 == 2) {
+        if constexpr (CH) {
             if (tid == 0) sflag[(sidx + 1) & 1] = 0;   /* the next stage's flag; read only after two more barriers */
         }
         if (tid < BN * KB) {
@@ -530,14 +568,17 @@ __global__ __launch_bounds__(256)
                 const uint32_t b0 = re & 0xffu, b1 = (re >> 8) & 0xffu, b2 = (re >> 16) & 0xffu, b3 = re >> 24;
                 mn = min(min(b0, b1), min(b2, b3));
                 const uint32_t mxe = max(max(b0, b1), max(b2, b3));
-                fast = I8 == 2 && mxe - mn <= 3u && mxe != 255u;
-                ss128[ekb * BN + ecol] = __uint_as_float(mn >= 2 ? ((mn - 1) << 23) : (0x00400000u >> (1 - mn)));
-                if (I8 == 2 && !fast) atomicOr(&sflag[sidx & 1], 1);
+                fast = CH && mxe - mn <= 3u && mxe != 255u;
+                if constexpr (IQ)
+                    ss128[ekb * BN + ecol] = __uint_as_float(mn >= 2 ? ((mn - 1) << 23) : (0x00400000u >> (1 - mn)));
+                else   /* lever FCH: 2^(min - 127), E4M3 codes carry the e2m1 values themselves */
+                    ss128[ekb * BN + ecol] = __uint_as_float(mn ? (mn << 23) : 0x00400000u);
+                if (CH && !fast) atomicOr(&sflag[sidx & 1], 1);
             }
 #pragma unroll
             for (int g = 0; g < 4; ++g) {
                 const uint32_t exp = fast ? mn : (re >> (8 * g)) & 0xffu;
-                if constexpr (I8)   /* 2^(e - 128): the int8 codes are twice the e2m1 values (x 2^d in a shifted chunk) */
+                if constexpr (IQ)   /* 2^(e - 128): the int8 codes are twice the e2m1 values (x 2^d in a shifted chunk) */
                     ss[(ekb * 4 + g) * BN + ecol] =
                         __uint_as_float(exp == 255 ? 0x7fc00000u
                                         : exp >= 2 ? ((exp - 1) << 23)
@@ -554,7 +595,7 @@ __global__ __launch_bounds__(256)
     r4d_fp8::f8v total[TC];
 #pragma unroll
     for (int t = 0; t < TC; ++t) total[t] = r4d_fp8::acc_zero();
-    if constexpr (I8 == 2) {
+    if constexpr (CH) {
         if (tid == 0) sflag[0] = 0;
         lds_barrier();
     }
@@ -574,7 +615,7 @@ __global__ __launch_bounds__(256)
                  * tile's chunk is two interleaved chains of four v_wmma_i32_16x16x16_iu8 (even / odd 16-deep steps), added in
                  * int32 and folded once: total += (sum x 2^(min - 128)) x activation scale (fma). Else each group from zero,
                  * folded with its own scale (2^(min - 128) for a shifted column, 2^(E8M0 - 128) for the others). */
-                if (I8 == 2 && __builtin_amdgcn_readfirstlane(sflag[s & 1]) == 0) {
+                if (CH && __builtin_amdgcn_readfirstlane(sflag[s & 1]) == 0) {
                     r4d_fp8::i2v fa[8];
 #pragma unroll
                     for (int q = 0; q < 8; ++q) fa[q] = r4d_fp8::frag<AK>(aa, wave_row * 16, ka + q * 16, lane);
@@ -585,14 +626,20 @@ __global__ __launch_bounds__(256)
                     for (int q = 0; q < 8; ++q)
 #pragma unroll
                         for (int t = 0; t < TC; ++t)
-                            r2[t][q & 1] = r4d_fp8::mma8<R4D_I8_X != 1>(fa[q], r4d_fp8::frag<StageK>(bb, colw + t * 16, kb * 128 + q * 16, lane), r2[t][q & 1]);
+                            r2[t][q & 1] = r4d_fp8::mma8<IQ && R4D_I8_X != 1>(fa[q], r4d_fp8::frag<StageK>(bb, colw + t * 16, kb * 128 + q * 16, lane), r2[t][q & 1]);
 #pragma unroll
                     for (int t = 0; t < TC; ++t) {
                         const float s128 = ss128[kb * BN + colw + t * 16 + (lane & 15)];
-                        const auto a0 = __builtin_bit_cast(r4d_fp8::i8v, r2[t][0]), a1 = __builtin_bit_cast(r4d_fp8::i8v, r2[t][1]);
+                        if constexpr (IQ) {
+                            const auto a0 = __builtin_bit_cast(r4d_fp8::i8v, r2[t][0]), a1 = __builtin_bit_cast(r4d_fp8::i8v, r2[t][1]);
 #pragma unroll
-                        for (int row = 0; row < 8; ++row)
-                            total[t][row] = __builtin_fmaf((float)(a0[row] + a1[row]) * s128, activation[row], total[t][row]);
+                            for (int row = 0; row < 8; ++row)
+                                total[t][row] = __builtin_fmaf((float)(a0[row] + a1[row]) * s128, activation[row], total[t][row]);
+                        } else {   /* lever FCH: the two f32 chains added, then one fma fold a 128 */
+#pragma unroll
+                            for (int row = 0; row < 8; ++row)
+                                total[t][row] = __builtin_fmaf((r2[t][0][row] + r2[t][1][row]) * s128, activation[row], total[t][row]);
+                        }
                     }
                 } else {
 #pragma unroll
@@ -601,13 +648,13 @@ __global__ __launch_bounds__(256)
                         const auto fa1 = r4d_fp8::frag<AK>(aa, wave_row * 16, ka + group * 32 + 16, lane);
 #pragma unroll
                         for (int t = 0; t < TC; ++t) {
-                            auto raw = r4d_fp8::mma8<R4D_I8_X != 1>(fa0, r4d_fp8::frag<StageK>(bb, colw + t * 16, kb * 128 + group * 32, lane),
+                            auto raw = r4d_fp8::mma8<IQ && R4D_I8_X != 1>(fa0, r4d_fp8::frag<StageK>(bb, colw + t * 16, kb * 128 + group * 32, lane),
                                                                     r4d_fp8::acc_zero());
-                            raw = r4d_fp8::mma8<R4D_I8_X != 1>(fa1, r4d_fp8::frag<StageK>(bb, colw + t * 16, kb * 128 + group * 32 + 16, lane), raw);
+                            raw = r4d_fp8::mma8<IQ && R4D_I8_X != 1>(fa1, r4d_fp8::frag<StageK>(bb, colw + t * 16, kb * 128 + group * 32 + 16, lane), raw);
                             const float scale = ss[(kb * 4 + group) * BN + colw + t * 16 + (lane & 15)];
 #pragma unroll
                             for (int row = 0; row < 8; ++row)
-                                total[t][row] = __builtin_fmaf(r4d_fp8::acc_val<true>(raw[row]) * scale, activation[row], total[t][row]);
+                                total[t][row] = __builtin_fmaf(r4d_fp8::acc_val<IQ>(raw[row]) * scale, activation[row], total[t][row]);
                         }
                         sched_barrier();
                     }
@@ -629,13 +676,18 @@ __global__ __launch_bounds__(256)
                         raw);
                     const float scale = ss[(kb * 4 + group) * BN + colw + t * 16 + (lane & 15)];
 // A dropped row folds zeros (or NaN under a code-255 scale) and is written as 0.
+                    if constexpr (R4D_P64_X == 6 || R4D_P64_X == 8) {
+#pragma unroll
+                        for (int row = 0; row < 8; ++row) total[t][row] += raw[row];
+                        continue;
+                    }
 #pragma unroll
                     for (int row = 0; row < 8; ++row)
                         total[t][row] += r4d_fp8::acc_val<(I8 != 0)>(raw[row]) * activation[row] * scale;
                 }
                 // One group's TC chains at a time: they already give the WMMA pipe independent
                 // work, and a second group in flight would double the raw registers.
-                sched_barrier();
+                if constexpr (R4D_P64_X != 7) sched_barrier();
             }
         }
     };
@@ -677,11 +729,11 @@ __global__ __launch_bounds__(256)
             }
         }
     };
-    load(0);
-    for (int s = 0; s < S; ++s) {
-        store();
+    constexpr bool kStage = I8 || (R4D_P64_X != 5 && R4D_P64_X != 8);   /* diagnostics 5 / 8: compute only */
+    auto step = [&](int s, Regs& R) {
+        if (kStage) store(R);
         lds_barrier();
-        if (s + 1 < S) load(s + 1);
+        if (kStage && s + PF < S) load(s + PF, R);
         if (live) compute(s);
         lds_barrier();
         if (s % ksn == ksn - 1) {
@@ -689,7 +741,17 @@ __global__ __launch_bounds__(256)
 #pragma unroll
             for (int t = 0; t < TC; ++t) total[t] = r4d_fp8::acc_zero();
         }
-    }
+    };
+    load(0, R0);
+    if (!kStage) store(R0);   /* diagnostics 5 / 8: stage 0 stays in LDS for every stage (written, so no load folds to undef) */
+    if constexpr (PF == 2) {
+        if (kStage && S > 1) load(1, R1);
+        for (int s = 0; s < S; s += 2) {
+            step(s, R0);
+            if (s + 1 < S) step(s + 1, R1);
+        }
+    } else
+        for (int s = 0; s < S; ++s) step(s, R0);
 }
 
 /* DRAFTER lever MXR (26.11.2026; bench pin form 6 only, NOT in any rule: xeon r241d/e down 290-385 us vs MXJ's P64 294-367 at
@@ -1398,6 +1460,33 @@ int mx_dj() {
     }
     return g_mx_dj;
 }
+/* DRAFTER lever FCH (round 243, rule B): the a8 P64 form's chunk chain on fp8 operands (template I8 = 3) for calls of at least
+ * kFchMin routed rows: R4D_MX_FCH=1 at load (read once); bench hook r4d_moe_mxfp4_fch (0 off, 1 the rule, 2 every P64 call). */
+int g_mx_fch = -1;
+#ifndef R4D_FCH_MIN
+#define R4D_FCH_MIN 6144
+#endif
+int mx_fch() {
+    if (g_mx_fch < 0) {
+        const char* e = std::getenv("R4D_MX_FCH");
+        g_mx_fch = e && e[0] == '1' && !e[1] ? 1 : 0;
+    }
+    return g_mx_fch;
+}
+/* DRAFTER lever PF2 (round 243, rule A): the a8 P64 form (and FCH) with two stages of loads in flight (template PF 2) at calls of
+ * at least R4D_PF2_MIN routed rows: R4D_MX_PF2=1 at load (read once); bench hook r4d_moe_mxfp4_pf2 (0 off, 1 the rule, 2 every
+ * P64 call). The same bytes. */
+int g_mx_pf2 = -1;
+#ifndef R4D_PF2_MIN
+#define R4D_PF2_MIN 6144
+#endif
+int mx_pf2(int T) {
+    if (g_mx_pf2 < 0) {
+        const char* e = std::getenv("R4D_MX_PF2");
+        g_mx_pf2 = e && e[0] == '1' && !e[1] ? 1 : 0;
+    }
+    return g_mx_pf2 == 2 || (g_mx_pf2 == 1 && T >= R4D_PF2_MIN);
+}
 template <int BM, int BN, int SK, bool C = false, int CT = 1>
 int mx_p64_ds_emit(RadStream stream, const RadTensor* aq, const RadTensor* as, const RadTensor* const* w,
                    const RadTensor* const* s, const RadTensor* sorted, const RadTensor* off,
@@ -1412,6 +1501,21 @@ int mx_p64_ds_emit(RadStream stream, const RadTensor* aq, const RadTensor* as, c
                         (const int*)sorted->data, (const int*)off->data, (uint16_t*)y->data, m);
     if (m.i8 == 2)   /* the iu8 twin, the chunk chain (shifted codes, one fold a 128) */
         return R4D_EMIT(stream, (moe_mxfp4_p64_kernel<BM, BN, SK, CT, false, C, 2>),
+                        dim3(((long)m.N + BN * CT - 1) / (BN * CT), jobs), dim3(256), 0, (const uint8_t*)aq->data,
+                        (const float*)as->data, w[0]->data, s[0]->data, w[1]->data, s[1]->data,
+                        (const int*)sorted->data, (const int*)off->data, (uint16_t*)y->data, m);
+    if (m.fch && mx_pf2(m.T))   /* levers FCH + PF2 */
+        return R4D_EMIT(stream, (moe_mxfp4_p64_kernel<BM, BN, SK, CT, false, C, 3, 2>),
+                        dim3(((long)m.N + BN * CT - 1) / (BN * CT), jobs), dim3(256), 0, (const uint8_t*)aq->data,
+                        (const float*)as->data, w[0]->data, s[0]->data, w[1]->data, s[1]->data,
+                        (const int*)sorted->data, (const int*)off->data, (uint16_t*)y->data, m);
+    if (mx_pf2(m.T) && !m.fch)   /* lever PF2: two stages of loads in flight */
+        return R4D_EMIT(stream, (moe_mxfp4_p64_kernel<BM, BN, SK, CT, false, C, 0, 2>),
+                        dim3(((long)m.N + BN * CT - 1) / (BN * CT), jobs), dim3(256), 0, (const uint8_t*)aq->data,
+                        (const float*)as->data, w[0]->data, s[0]->data, w[1]->data, s[1]->data,
+                        (const int*)sorted->data, (const int*)off->data, (uint16_t*)y->data, m);
+    if (m.fch)   /* lever FCH: the fp8 chunk chain */
+        return R4D_EMIT(stream, (moe_mxfp4_p64_kernel<BM, BN, SK, CT, false, C, 3>),
                         dim3(((long)m.N + BN * CT - 1) / (BN * CT), jobs), dim3(256), 0, (const uint8_t*)aq->data,
                         (const float*)as->data, w[0]->data, s[0]->data, w[1]->data, s[1]->data,
                         (const int*)sorted->data, (const int*)off->data, (uint16_t*)y->data, m);
@@ -1532,6 +1636,7 @@ int body(const RadArgs* a, RadStream stream) {
      * 16 tokens 534.1 / 564.9, 64 1,254.6 (chain gate_up) / 1,335.7, 96 1,710.3 / 1,721.9, 128 1,591.9 / 1,612.2, 512 2,418.4 /
      * 2,451.4, 1,024 3,319.5 / 3,292.9, 2,048 5,053.8 / 4,963.6, 4,096 9,085.4 / 8,672.3). Bench hook r4d_moe_mxfp4_i8form. */
     m.i8 = aq->dtype != RAD_I8 ? 0 : g_mx_i8form ? g_mx_i8form : m.T < 6144 ? 1 : 2;
+    m.fch = !m.i8 && (mx_fch() == 2 || (mx_fch() == 1 && m.T >= R4D_FCH_MIN)) ? 1 : 0;   /* lever FCH (P64 forms only) */
     /* MXFP4 TP8 (b): the bench hook's pinned forms (r4d_moe_mxfp4_pin_form), then DeepSeek's whole-expert shapes under
      * R4D_MX_P64_DS (mx_p64_ds above). */
     const RadTensor* const wq[2] = { w[0], w[1] };
@@ -1684,6 +1789,10 @@ extern "C" void r4d_moe_mxfp4_pin_small(int form) { g_mx_small_pin = form; }
 extern "C" void r4d_moe_mxfp4_dj(int on) { g_mx_dj = on == 1 ? 1 : 0; }
 /* DRAFTER round 242 bench hook: the iu8 twin's form (0 the rule, 1 the 32-group fold, 2 the chunk chain). */
 extern "C" void r4d_moe_mxfp4_i8form(int form) { g_mx_i8form = form == 1 || form == 2 ? form : 0; }
+/* DRAFTER round 243 bench hook: lever FCH (0 off, 1 the rule, 2 every P64 call). */
+extern "C" void r4d_moe_mxfp4_fch(int on) { g_mx_fch = on == 1 || on == 2 ? on : 0; }
+/* DRAFTER round 243 bench hook: lever PF2 (0 off, 1 the rule, 2 every P64 call). */
+extern "C" void r4d_moe_mxfp4_pf2(int on) { g_mx_pf2 = on == 1 || on == 2 ? on : 0; }
 /* MXFP4 TP8 (b) bench hook: see g_mx_form_pin. */
 extern "C" void r4d_moe_mxfp4_pin_form(int form, int tile, int stage_out) {
     g_mx_form_pin = form;
