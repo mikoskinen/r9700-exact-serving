@@ -14917,7 +14917,9 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
             const int64_t piece = ds41pmm::mx1_piece(piece0, bi_pieces(biv), mx1_rows(), g_sw_bi.load(std::memory_order_relaxed),
                                                      L.moe.c.expert_mx, cut, kBiBand);
             const bool mx1 = piece > piece0;
-            if (mx1 && l == 0 && rad_rank(x) == 0)
+            /* tp8 loop D153: counted at this node's first held layer (the follower's is 10 at --pp-cut 10,32), so the follower --
+             * the node that binds c16 / c32 -- prints its own MX1 line too (layer 0 is the leader's alone) */
+            if (mx1 && l == (m.lr.on && m.lr.first >= 0 ? m.lr.first : 0) && rad_rank(x) == 0)
                 for (const BiSeg& s : sg)
                     if (s.dec && s.n > piece0) {
                         const long long sv = (s.n + piece0 - 1) / piece0 - (s.n + piece - 1) / piece;
@@ -14925,10 +14927,10 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                         g_mx1_rows.fetch_add(s.n, std::memory_order_relaxed);
                         g_mx1_saved.fetch_add(sv, std::memory_order_relaxed);
                         if (n == 1 || n % 512 == 0)
-                            fprintf(stderr, "radiance: deepseek41: lever MX1 (RADIANCE_DS41_MX1=%lld, fn4 ds41_bi %d; tp8 loop D153): %lld decode "
+                            fprintf(stderr, "radiance: deepseek41: lever MX1 (RADIANCE_DS41_MX1=%lld, fn4 ds41_bi %d; tp8 loop D153; layer %d): %lld decode "
                                             "segments of %lld .. %lld rows ran their MXFP4 MoE in pieces of <= %lld rows (%lld rows in all, "
                                             "%lld MoE passes fewer a layer in all; this one %lld rows)\n",
-                                    (long long)mx1_rows(), g_sw_bi.load(std::memory_order_relaxed), n, (long long)piece0 + 1,
+                                    (long long)mx1_rows(), g_sw_bi.load(std::memory_order_relaxed), l, n, (long long)piece0 + 1,
                                     (long long)kBiBand, (long long)piece,
                                     g_mx1_rows.load(std::memory_order_relaxed), g_mx1_saved.load(std::memory_order_relaxed),
                                     (long long)s.n);
