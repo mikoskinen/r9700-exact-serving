@@ -13990,8 +13990,8 @@ struct TiSwitch {
 TEST(lever_ti_the_switch_takes_0_and_1_and_starts_off) {
     std::string err;
     /* tp8 loop P128: and R = 128 .. 65536 rows (TI + lever CONE1 at reach R) */
-    for (int v : { 0, 1, 128, 512, 2592, 65536 }) CHECK(fn4::check("sched_tail_inner", v, &err));
-    for (int v : { -1, 2, 127, 65537 }) {
+    for (int v : { 0, 1, 128, 512, 2592, 65536, 131072 + 128, 131072 + 2592, 131072 + 65536 }) CHECK(fn4::check("sched_tail_inner", v, &err));
+    for (int v : { -1, 2, 127, 65537, 131072, 131072 + 127, 131072 + 65537 }) {
         CHECK(!fn4::check("sched_tail_inner", v, &err));
         CHECK(err.find("sched_tail_inner takes 0") != std::string::npos);
     }
@@ -15590,7 +15590,9 @@ TEST(lanes_a_finer_tail_grid_keeps_the_cold_plans_and_shrinks_the_drains_cone) {
  * rows, the fine tail's snapshot sits inside it (TI), and per layer the rows run are TI's but for the kPskBase floor's spare
  * rows of the piece before; the needed rows [tail - C_l, n) run in both. Where the rest does not fit (64k: 4,210 rows, 128k:
  * 4,161 at 4,160; 31k's third-last piece, whose layer 20 runs its 160-row floor for 32 needed rows) the plan is TI's to the row
- * there and the piece is counted no_room. At 2 and 3 lanes. */
+ * there and the piece is counted no_room. At 2 and 3 lanes. P128b (R + 131072, the cut back): where the join does not fit the
+ * piece ends at the deepest multiple of 128 at or below tail - R, so every length runs ONE piece with cone rows (64k: [61440,
+ * 62592) + [62592, 65650)), its rows per layer TI's or fewer. */
 TEST(lanes_cone1_runs_the_last_cone_in_one_pass_where_it_fits) {
     const auto C = [](int64_t l) { return (int64_t)160 + (39 - l) * 128; };
     const auto psk_rows = [](int64_t c, int64_t ahead, int64_t n) -> int64_t {
@@ -15607,12 +15609,12 @@ TEST(lanes_cone1_runs_the_last_cone_in_one_pass_where_it_fits) {
     };
     for (int lanes : { 2, 3 })
     for (int64_t n_prompt : { (int64_t)15777, (int64_t)31416, (int64_t)93708, (int64_t)65650, (int64_t)131137 }) {
-        std::vector<Chunk> got[2];
-        long long merged[2] = { 0, 0 }, no_room[2] = { 0, 0 };
-        for (int arm = 0; arm < 2; ++arm) {
+        std::vector<Chunk> got[3];
+        long long merged[3] = { 0, 0, 0 }, no_room[3] = { 0, 0, 0 }, cut[3] = { 0, 0, 0 };
+        for (int arm = 0; arm < 3; ++arm) {
             TgSwitch tg(256);
-            TiSwitch ti(arm == 0 ? 1 : 2592);
-            const long long m0 = cone1_count("merged"), r0 = cone1_count("no_room");
+            TiSwitch ti(arm == 0 ? 1 : arm == 1 ? 2592 : 2592 + fn4::kCone1Cut);
+            const long long m0 = cone1_count("merged"), r0 = cone1_count("no_room"), c0 = cone1_count("cut_back");
             Lanes L;
             L.grid = 2048;
             L.cfg.prefill_span = 2;
@@ -15684,6 +15686,7 @@ TEST(lanes_cone1_runs_the_last_cone_in_one_pass_where_it_fits) {
             std::sort(got[arm].begin(), got[arm].end(), [](const Chunk& x, const Chunk& y) { return x.a < y.a; });
             merged[arm] = cone1_count("merged") - m0;
             no_room[arm] = cone1_count("no_room") - r0;
+            cut[arm] = cone1_count("cut_back") - c0;
         }
         const int64_t tail = (n_prompt - 128) / 256 * 256;
         const std::vector<Chunk>& ti = got[0];
@@ -15707,27 +15710,41 @@ TEST(lanes_cone1_runs_the_last_cone_in_one_pass_where_it_fits) {
         }
         CHECK_EQ(merged[0], 0);
         CHECK_EQ(no_room[0], 0);
+        CHECK_EQ(cut[0] + cut[1], 0);
         /* lever TI: the fine tail's snapshot inside the last chunk, the state after its row tail - 1, in both arms */
         CHECK_EQ(tl.a + (int64_t)tl.ck + 1, tail);
         CHECK_EQ(c1.back().a + (int64_t)c1.back().ck + 1, tail);
         /* the fine tail is every chunk's next target; pieces with cone rows; per layer TI's rows contain CONE1's, both the needed */
-        int cone_ti = 0, cone_c1 = 0;
-        int64_t rl_ti = 0, rl_c1 = 0;
-        for (int arm = 0; arm < 2; ++arm)
+        int cone[3] = { 0, 0, 0 };
+        int64_t rl[3] = { 0, 0, 0 };
+        for (int arm = 0; arm < 3; ++arm)
             for (const Chunk& c : got[arm]) {
                 CHECK(c.ahead != (int64_t)Scheduler::kPskNoPlan);
                 CHECK_EQ(c.ahead, tail - c.b);
-                if (psk_rows(C(20), c.ahead, c.b - c.a) > 0) ++(arm ? cone_c1 : cone_ti);
-                for (int64_t l = 20; l < 40; ++l) (arm ? rl_c1 : rl_ti) += psk_rows(C(l), c.ahead, c.b - c.a);
+                if (psk_rows(C(20), c.ahead, c.b - c.a) > 0) ++cone[arm];
+                for (int64_t l = 20; l < 40; ++l) rl[arm] += psk_rows(C(l), c.ahead, c.b - c.a);
             }
+        const int cone_ti = cone[0], cone_c1 = cone[1];
+        const int64_t rl_ti = rl[0], rl_c1 = rl[1];
+        /* P128b (the cut back): ONE piece with cone rows at every length; its last piece holds [tail - C_20, n); every cut-back
+         * boundary on the 128 grid; the fine tail's snapshot inside the last piece */
+        CHECK_EQ(cone[2], 1);
+        CHECK(got[2].back().a <= tail - C(20));
+        CHECK_EQ(got[2].back().b, n_prompt);
+        CHECK_EQ(got[2].back().a + (int64_t)got[2].back().ck + 1, tail);
+        for (const Chunk& c : got[2]) CHECK_EQ(c.a % 128, 0);
+        CHECK(merged[2] >= 1);
+        CHECK_EQ(cut[2] > 0, !(spill && fits) || n_prompt == 31416);
+        CHECK(rl[2] <= rl_ti);
         CHECK(cone_ti >= 2);   /* 31,416: the reach at layer 20 (31,232 - 2,592) lies 32 rows into a third piece (160 run) */
         CHECK_EQ(cone_c1, spill && fits ? cone_ti - 1 : cone_ti);
         for (int64_t l = 20; l < 40; ++l) {
             std::vector<std::pair<int64_t, int64_t>> run[2];
-            for (int arm = 0; arm < 2; ++arm)
+            std::vector<std::pair<int64_t, int64_t>> run2;
+            for (int arm = 0; arm < 3; ++arm)
                 for (const Chunk& c : got[arm]) {
                     const int64_t k = psk_rows(C(l), c.ahead, c.b - c.a);
-                    if (k > 0) run[arm].push_back({ c.b - k, c.b });
+                    if (k > 0) (arm < 2 ? run[arm] : run2).push_back({ c.b - k, c.b });
                 }
             const auto covers = [](const std::vector<std::pair<int64_t, int64_t>>& v, int64_t x) {
                 for (const auto& p : v) if (x >= p.first && x < p.second) return true;
@@ -15735,18 +15752,24 @@ TEST(lanes_cone1_runs_the_last_cone_in_one_pass_where_it_fits) {
             };
             const int64_t need = std::max<int64_t>(0, tail - C(l));
             for (int64_t x = need; x < n_prompt; ++x) {
-                if (!covers(run[0], x) || !covers(run[1], x)) { CHECK(!"a needed row is not run"); break; }
+                if (!covers(run[0], x) || !covers(run[1], x) || !covers(run2, x)) { CHECK(!"a needed row is not run"); break; }
             }
             bool subset = true;
             for (const auto& p : run[1])
                 for (int64_t x = p.first; x < p.second && subset; ++x) subset = covers(run[0], x);
+            for (const auto& p : run2)
+                for (int64_t x = p.first; x < p.second && subset; ++x) subset = covers(run[0], x);
             CHECK(subset);
         }
         CHECK(rl_c1 <= rl_ti);
-        fprintf(stderr, "    %lld tokens, %d lanes: TI %zu chunks (last two %lld + %lld rows), CONE1 %zu chunks (last %lld rows); pieces with "
-                        "cone rows %d -> %d; cone row-layers 20-39 %lld -> %lld; cone1 merged %lld, no_room %lld\n",
+        const Chunk& q2 = got[2][got[2].size() - 2];
+        fprintf(stderr, "    %lld tokens, %d lanes: TI %zu chunks (last two %lld + %lld rows), CONE1 %zu chunks (last %lld rows), + cut back %zu "
+                        "chunks (last two %lld + %lld rows); pieces with cone rows %d -> %d -> %d; cone row-layers 20-39 %lld -> %lld -> %lld; "
+                        "cone1 merged %lld / %lld, no_room %lld / %lld, cut_back %lld\n",
                 (long long)n_prompt, lanes, ti.size(), (long long)(tp.b - tp.a), (long long)(tl.b - tl.a), c1.size(),
-                (long long)(c1.back().b - c1.back().a), cone_ti, cone_c1, (long long)rl_ti, (long long)rl_c1, merged[1], no_room[1]);
+                (long long)(c1.back().b - c1.back().a), got[2].size(), (long long)(q2.b - q2.a),
+                (long long)(got[2].back().b - got[2].back().a), cone_ti, cone_c1, cone[2], (long long)rl_ti, (long long)rl_c1,
+                (long long)rl[2], merged[1], merged[2], no_room[1], no_room[2], cut[2]);
     }
 }
 
