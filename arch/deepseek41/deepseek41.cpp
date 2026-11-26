@@ -3640,6 +3640,32 @@ static void p1_read_env() {
     }
 }
 static bool p1_declared() { return g_sw_p1_env.load(std::memory_order_relaxed) >= 0; }
+/* Lever MX1 (DRAFTER track round 245, 26.11.2026): RADIANCE_DS41_MX1=1 / on (= kBiBand rows) or N (17 .. 48) at start -- under
+ * ds41_bi 2 / 4 / 6 / 7 a DECODE segment of a trunk layer whose routed experts are the OFFICIAL MXFP4 release on the a8 form
+ * (MoeFP8 expert_mx: moe_gemm_mxfp4a8, quant_act_fp8 per row) runs its MoE in pieces of at most N rows instead of kBiMoe = 16
+ * (one pass up to N rows). The <= 16-row pieces exist for the EXL3 experts' decode band (lever P's note); the a8 form keeps every
+ * element's sequence at any row count and tile (libr4d r4d_moe_mxfp4.hip: 'the same per-element sequence: no byte moves'), and
+ * the pass's other ops are lever P's per-row ops (router, shared arm's gemm_nt_ggml in its decode band up to kBiBand = 48 rows,
+ * gather, the one all-reduce of ds41_bi 5 / 6). Rule A: a row's bytes are its piece's. Xeon (tools: drafter kit/r245 dbench-pc,
+ * ETP=1 rank 0, real rows / routing): every (row, slot) of gate_up and down IDENTICAL whole vs pieces at 24 / 28 / 32 / 36 / 48
+ * rows; us a routed layer-chain whole vs pieces -15.3 .. -26.0 %. Prefill segments run whole as today; EXL3 / GGUF layers keep
+ * kBiMoe. Unset / 0 / anything else: 0 = today's pieces. */
+static int64_t mx1_rows() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("RADIANCE_DS41_MX1");
+        if (!e || !*e) return (int64_t)0;
+        if (!std::strcmp(e, "1") || !std::strcmp(e, "on")) return kBiBand;
+        char* end = nullptr;
+        const long long n = std::strtoll(e, &end, 10);
+        if (end && !*end && n >= kBiMoe + 1 && n <= kBiBand) return (int64_t)n;
+        if (!(end && !*end && n == 0))
+            fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_MX1=%s is not 0 / 1 / on / 17 .. %lld: lever MX1 off\n", e,
+                    (long long)kBiBand);
+        return (int64_t)0;
+    }();
+    return v;
+}
+static std::atomic<long long> g_mx1_steps{0}, g_mx1_rows{0}, g_mx1_saved{0};
 
 /* tp8 loop D24 (19.11.2026, DECODE round 20): the decode pass's next weights read into the on-die cache beside its
  * all-reduces -- libr4d's `prefetch` (docs/OPS.md: a weight's first `bytes`, 16 B a lane over 64 workgroups, writes
@@ -14282,7 +14308,25 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
         } else
         {   /* ds41_bi 2 / 4 / 6: the decode segment in pieces within the EXL3 decode band; 5 / 6 (lever A9): one all-reduce */
             const int biv = bi_now();
-            const int64_t piece = bi_pieces(biv) ? kBiMoe : ((int64_t)1 << 40);
+            const int64_t piece0 = bi_pieces(biv) ? kBiMoe : ((int64_t)1 << 40);
+            /* lever MX1: an MXFP4 a8 layer's decode segment in pieces of up to mx1_rows() (rule A, see mx1_rows) */
+            const bool mx1 = bi_pieces(biv) && mx1_rows() > 0 && L.moe.c.expert_mx && !cut;
+            const int64_t piece = mx1 ? std::max(piece0, mx1_rows()) : piece0;
+            if (mx1 && l == 0 && rad_rank(x) == 0)
+                for (const BiSeg& s : sg)
+                    if (s.dec && s.n > piece0) {
+                        const long long sv = (s.n + piece0 - 1) / piece0 - (s.n + piece - 1) / piece;
+                        const long long n = g_mx1_steps.fetch_add(1, std::memory_order_relaxed) + 1;
+                        g_mx1_rows.fetch_add(s.n, std::memory_order_relaxed);
+                        g_mx1_saved.fetch_add(sv, std::memory_order_relaxed);
+                        if (n == 1 || n % 512 == 0)
+                            fprintf(stderr, "radiance: deepseek41: lever MX1 (RADIANCE_DS41_MX1=%lld): %lld decode segments of %lld .. %lld "
+                                            "rows ran their MXFP4 MoE in pieces of <= %lld rows (%lld rows in all, %lld MoE passes fewer "
+                                            "a layer in all; this one %lld rows)\n",
+                                    (long long)mx1_rows(), n, (long long)piece0 + 1, (long long)kBiBand, (long long)piece,
+                                    g_mx1_rows.load(std::memory_order_relaxed), g_mx1_saved.load(std::memory_order_relaxed),
+                                    (long long)s.n);
+                    }
             /* lever P (ds41_moe1 1): the step is ONE decode segment above a piece and within the dk ops' rows -- its MoE
              * as one pass, the routed experts through the decode-band-bytes ops (the pieces' bytes per row); the pass
              * is the whole step (r0 0, T rows), so it takes the fused gather + all-reduce and reports its routing as a
