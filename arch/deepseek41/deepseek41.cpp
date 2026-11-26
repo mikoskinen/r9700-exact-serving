@@ -5532,13 +5532,18 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                 m.rsa_f4_probe = true;
                 if (g.world == 4 && rsa_fold_env() != 1 &&
                     (rsa_fold_env() == 2 ? rad_op_declared(b, "add_fold4") : rad_op_declared_native(b, "add_fold4"))) {
-                    for (int j = 0; j < 3; ++j) {
-                        m.rsa_p[j] = decl_b(b, nm.f("rsa_fold_p%d", j), RAD_BF16, { qrows, D });
-                        if (!m.rsa_p[j]) return RAD_E_INVAL;
+                    /* fused()'s rule: the op first; its buffers only where it resolves here (a host declare whose libref lacks
+                     * the op, beside a device library that declares it, takes the composite as an older library would) */
+                    const std::vector<RadParam> fps = { RAD_RANGE("M", 1, qrows), RAD_INT("n", D), RAD_STR("dtype", "bf16") };
+                    const rad_op h4 = rad_decl_op(b, "add_fold4", fps.data(), (int)fps.size(), nullptr, 0);
+                    if (h4 && rad_op_resolved(b, h4)) {
+                        for (int j = 0; j < 3; ++j) {
+                            m.rsa_p[j] = decl_b(b, nm.f("rsa_fold_p%d", j), RAD_BF16, { qrows, D });
+                            if (!m.rsa_p[j]) return RAD_E_INVAL;
+                        }
+                        m.rsa_f4 = rw(b, h4, { m.attn_out, m.rsa_p[0], m.rsa_p[1], m.rsa_p[2] }, { m.attn_out });
+                        if (!m.rsa_f4) return RAD_E_INVAL;
                     }
-                    m.rsa_f4 = op(b, "add_fold4", { RAD_RANGE("M", 1, qrows), RAD_INT("n", D), RAD_STR("dtype", "bf16") }, {},
-                                  { m.attn_out, m.rsa_p[0], m.rsa_p[1], m.rsa_p[2] }, { m.attn_out });
-                    if (!m.rsa_f4) return RAD_E_INVAL;
                 }
             }
             L.rsa.assign((size_t)g.world, Layer::RsaShard{});
