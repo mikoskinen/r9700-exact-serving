@@ -2130,6 +2130,16 @@ static int mxf_env() {
     }();
     return v;
 }
+/* MXF ENGINE hand-over 3: RADIANCE_DS41_MXF_CHAIN=<routed rows> (default 192; 0 = off) -- with RADIANCE_DS41_MXF=1, a pass of at most
+ * that many routed rows (32 tokens at ETP's top 6) that lever XO does not stage runs its routed layer-chain in ONE launch (libr4d's
+ * moe_mxf_down chain mode; ordering kept on the device, no host epoch, so a replayed pass is correct). The same bytes as the three ops. */
+static int mxf_chain_env() {
+    static const int v = [] {
+        const char* e = std::getenv("RADIANCE_DS41_MXF_CHAIN");
+        return e && *e ? std::max(0, std::atoi(e)) : 192;
+    }();
+    return v;
+}
 static int mx_a8_env() {
     static const int v = [] {
         const char* e = std::getenv("RADIANCE_DS41_MX_A8");
@@ -4221,7 +4231,9 @@ static int geometry(Model& m, const RadBuildCtx* ctx) {
     if (mxf_env() > 0 && ctx->rank == 0 && !ctx->shape_probe)
         fprintf(stderr, "radiance: deepseek41: lever MXF (RADIANCE_DS41_MXF=1): the trunk's routed experts at libr4d's MXF2 ops "
                         "(moe_mxf_quant_items + moe_mxf_gate_up with SwiGLU + quant fused + moe_mxf_down; weights relaid at load, the "
-                        "release's byte count; R4D_MXF_BMAJ=%s; rule B)\n", std::getenv("R4D_MXF_BMAJ") ? std::getenv("R4D_MXF_BMAJ") : "1 (default)");
+                        "release's byte count; R4D_MXF_BMAJ=%s, R4D_MXF_D3=%s; one-launch decode chain up to %d routed rows "
+                        "(RADIANCE_DS41_MXF_CHAIN); rule B)\n", std::getenv("R4D_MXF_BMAJ") ? std::getenv("R4D_MXF_BMAJ") : "1 (default)",
+                std::getenv("R4D_MXF_D3") ? std::getenv("R4D_MXF_D3") : "0 (default: 8-bit d)", mxf_chain_env());
     if (xring_env() < 0) {
         fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_XRING=%s is not 0 .. 1024 (MiB)\n", std::getenv("RADIANCE_DS41_XRING"));
         return RAD_E_INVAL;
@@ -6250,6 +6262,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     }
     s.cfg.expert_mx_a8 = mx_a8_env() > 0 ? 1 : 0;   /* MXFP4 TP8 (b): the trunk only */
     s.cfg.expert_mxf = mx_a8_env() > 0 && mxf_env() > 0 ? 1 : 0;   /* MXF ENGINE: the trunk only */
+    s.cfg.expert_mxf_chain = s.cfg.expert_mxf ? mxf_chain_env() : 0;   /* MXF ENGINE hand-over 3 */
     DS_TRY(MoeFP8::probe(b, nm, l, s, &s.cfg));
     /* tp8 loop P13: the MoE's all-reduce declared a second time at `overlap` 1 (op_ar_ov: the same fold, the narrow launch
      * beside other work) for RADIANCE_DS41_PIPE2's piece 0 on the second lane */
