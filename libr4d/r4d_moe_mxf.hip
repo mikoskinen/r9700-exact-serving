@@ -1356,6 +1356,12 @@ int mxf_chain_max() {   // R4D_MXF_CHAIN_MAX (routed rows, default 192 = 32 toke
     static const int v = [] { const char* e = std::getenv("R4D_MXF_CHAIN_MAX"); return e && *e ? std::atoi(e) : 192; }();
     return v;
 }
+int mxf_chain_min() {   // R4D_MXF_CHAIN_MIN (routed rows, default 48 = 8 tokens at top 6): below it the chain's arguments run as three launches
+    // (night item 3, Xeon t-* runs: beside a CU-filling second-stream kernel the one-launch chain loses at 1 / 2 / 4 tokens, +15.1 / +9.5 /
+    // +4.4 us a layer-chain, and wins from 8 tokens up, -6 / -14 us; alone it wins at every height)
+    static const int v = [] { const char* e = std::getenv("R4D_MXF_CHAIN_MIN"); return e && *e ? std::atoi(e) : 48; }();
+    return v;
+}
 int mxf_gemm_launch(const RadArgs* a, RadStream stream, int fuse) {
     if (!a || a->n_t < (fuse ? 11 : 10)) return RAD_E_INVAL;   // + the optional chain operand (11 / 10)
     const RadTensor *aq = rad_arg_in(a, 0), *as = rad_arg_in(a, 1), *sorted = rad_arg_in(a, 4), *off = rad_arg_in(a, 5),
@@ -1432,7 +1438,7 @@ int mxf_gemm_launch(const RadArgs* a, RadStream stream, int fuse) {
         }
         if (r.M * top != TR || r.g.Hq != a->t[0].data) return RAD_E_STATE;   // not this layer's gate_up
         MxfInst* in = (MxfInst*)a->instance;
-        int* sy = (in && TR <= mxf_chain_max() && cap <= in->cap && (Nmax % 256) == 0) ? mxf_inst_sync(in, (void*)stream) : nullptr;
+        int* sy = (in && TR >= mxf_chain_min() && TR <= mxf_chain_max() && cap <= in->cap && (Nmax % 256) == 0) ? mxf_inst_sync(in, (void*)stream) : nullptr;
         if (sy) {
             static std::atomic<int> said{0};
             if (!said.exchange(1)) std::fprintf(stderr, "radiance: libr4d: lever MXF: the one-launch decode chain (quant + items, fused gate_up, down; "
