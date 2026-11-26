@@ -23,7 +23,12 @@
  * tp8 loop P42 step 2 (RADIANCE_DS41_PF_OPS=1 beside PF_LAYERS): marks INSIDE each issued layer at its op groups (sub_id(l, g),
  * the groups below). The lines above stay what they were -- a group's time folds into the layer's ops bucket (rx<l> where the
  * layer received, else l) -- and two more lines a prompt name the groups: the body in ms a 1k rows by layer and group, the last
- * two chunks in ms (a / b), each with a by-group total over the layers. */
+ * two chunks in ms (a / b), each with a by-group total over the layers.
+ *
+ * prefill15 T4 (26.11.2026, RADIANCE_DS41_PF_CHUNKS=1 -> set_chunks(true); off: nothing below is printed): two more lines a prompt of
+ * >= min_rows rows -- the first chunk and the third-last chunk (with >= 4 chunks; else the first alone) by layer in ms (a / b), with
+ * the group marks their ops too, and every chunk's ms (its records summed, pre included) by position. The body line above still
+ * holds both chunks (it is unchanged). */
 #pragma once
 
 #include <algorithm>
@@ -159,6 +164,8 @@ public:
         return f;
     }
     bool open() const { return !recs_.empty(); }
+    /* prefill15 T4: the first / third-last chunk and the by-chunk lines (default off) */
+    void set_chunks(bool on) { chunks_ = on; }
 
     /* close the open prompt: its lines if it has >= min_rows rows, else into the summary (its line every `every` prompts) */
     std::vector<std::string> flush() {
@@ -237,9 +244,69 @@ public:
                 out.push_back(std::string(b) + ops_line(&o1, &o2, false));
             }
         }
+        if (chunks_) chunk_lines(chunks, rows, p1, &out);   /* prefill15 T4 */
         recs_.clear();
         ops_.clear();
         return out;
+    }
+
+    /* prefill15 T4: the first chunk / the third-last chunk (the one before the last two, with >= 4 chunks) by layer in ms (a / b),
+     * their op groups when the records carried them, and every chunk's ms by position (pre + its layers, every record of it) */
+    void chunk_lines(const std::map<int64_t, int64_t>& chunks, int64_t rows, int64_t p1, std::vector<std::string>* out) const {
+        if (chunks.empty()) return;
+        const int64_t f0 = chunks.begin()->first;
+        int64_t f3 = -1;
+        if (p1 >= 0 && chunks.size() >= 4) {
+            auto it = chunks.find(p1);
+            --it;
+            f3 = it->first;
+        }
+        Sums a, bb, oa, ob;
+        std::map<int64_t, double> per;   /* pos0 -> ms */
+        for (const Rec& r : recs_) {
+            if (r.pos0 == f0) a.add(r);
+            if (r.pos0 == f3) bb.add(r);
+            double t = r.pre_ms;
+            for (const auto& p : r.lms) t += p.second;
+            per[r.pos0] += t;
+        }
+        for (const Rec& r : ops_) {
+            if (r.pos0 == f0) oa.add(r);
+            if (r.pos0 == f3) ob.add(r);
+        }
+        char b[512];
+        std::snprintf(b, sizeof b, "prompt of %lld rows, chunks (RADIANCE_DS41_PF_CHUNKS): the first chunk %lld@%lld / the third-last %lld@%lld: "
+                      "ms by layer (a / b): ", (long long)rows, (long long)chunks.at(f0), (long long)f0,
+                      (long long)(f3 >= 0 ? chunks.at(f3) : 0), (long long)f3);
+        std::string s(b);
+        std::map<int, std::pair<double, double>> m;
+        for (const auto& p : a.ms) m[p.first].first = p.second;
+        for (const auto& p : bb.ms) m[p.first].second = p.second;
+        bool first = true;
+        for (const auto& p : m) {
+            char c[64];
+            std::snprintf(c, sizeof c, "%s%s %.2f / %.2f", first ? "" : ", ", lname(p.first).c_str(), p.second.first, p.second.second);
+            s += c;
+            first = false;
+        }
+        out->push_back(s + "; sums " + fmt1(a.total()) + " / " + fmt1(bb.total()) + " ms");
+        if (!oa.ms.empty()) {
+            std::snprintf(b, sizeof b, "prompt of %lld rows, chunks (RADIANCE_DS41_PF_CHUNKS), ops: the first chunk %lld@%lld / the third-last "
+                          "%lld@%lld, ms by layer (a / b): ", (long long)rows, (long long)chunks.at(f0), (long long)f0,
+                          (long long)(f3 >= 0 ? chunks.at(f3) : 0), (long long)f3);
+            out->push_back(std::string(b) + ops_line(&oa, &ob, false));
+        }
+        std::snprintf(b, sizeof b, "prompt of %lld rows, chunks (RADIANCE_DS41_PF_CHUNKS): ms a chunk by position (pre + layers, its records "
+                      "summed): ", (long long)rows);
+        std::string t(b);
+        first = true;
+        for (const auto& p : per) {
+            char c[64];
+            std::snprintf(c, sizeof c, "%s%lld %.2f", first ? "" : ", ", (long long)p.first, p.second);
+            t += c;
+            first = false;
+        }
+        out->push_back(t);
     }
 
     /* P42 step 2: one record set's (or two's: a / b) ops by layer -- "L [rx v, in v, e v, n v, ...]" in layer order, then
@@ -346,6 +413,7 @@ private:
         return b;
     }
     int64_t min_rows_, every_;
+    bool chunks_ = false;   /* prefill15 T4 */
     std::vector<Rec> recs_;
     std::vector<Rec> ops_;   /* P42 step 2: the open prompt's records with group marks, as read */
     Sums small_;

@@ -12506,45 +12506,90 @@ struct PflPend {
     std::vector<RadEvent> ev;
     std::vector<int> ly;
 };
-static std::mutex g_pfl_mu;
-static std::deque<PflPend> g_pfl_pend;
-static std::vector<RadEvent> g_pfl_free;
-static long long g_pfl_made = 0, g_pfl_drop = 0;
-static ds41pfl::Acc* g_pfl_acc = nullptr;
-static const char* g_pfl_node = "one process";
+/* prefill15 T3 (26.11.2026, ~/gpu/ds41/tp8/prefill15/READY-5.md; RADIANCE_DS41_PF_RANKS=N, 2 .. 8, read with PF_LAYERS on): ranks
+ * 0 .. N-1 each keep the record set above on their own stream (own events -- an event is its card's --, own accumulator, own lock),
+ * each printing its lines with its rank; unset / 1 = rank 0 alone (the lines as before). Events only: the issue is the same. */
+static constexpr int kPflRanks = 8;
+struct PflRank {
+    std::mutex mu;
+    std::deque<PflPend> pend;
+    std::vector<RadEvent> free;
+    long long made = 0, drop = 0;
+    ds41pfl::Acc* acc = nullptr;
+    const char* node = "one process";
+    int rank = 0;
+};
+static PflRank g_pflr[kPflRanks];
+static std::atomic<int> g_pfl_ranks{-2};   /* -2 unread, else the ranks that time (1 = rank 0 alone) */
+static int pfl_ranks() {
+    int v = g_pfl_ranks.load(std::memory_order_relaxed);
+    if (v != -2) return v;
+    const char* e = std::getenv("RADIANCE_DS41_PF_RANKS");
+    int n = 1;
+    if (e && *e) {
+        char* end = nullptr;
+        const long q = std::strtol(e, &end, 10);
+        if (end && *end == '\0' && q >= 1 && q <= kPflRanks) n = (int)q;
+        else fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_PF_RANKS=%s is not 1 .. %d: rank 0 alone\n", e, kPflRanks);
+    }
+    int unread = -2;
+    if (g_pfl_ranks.compare_exchange_strong(unread, n) && n > 1)
+        fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_PF_RANKS=%d (prefill15 T3): with RADIANCE_DS41_PF_LAYERS, ranks 0 .. %d each "
+                        "time their own stream (own events, own lines with the rank)\n", n, n - 1);
+    return g_pfl_ranks.load(std::memory_order_relaxed);
+}
+/* prefill15 T4 (RADIANCE_DS41_PF_CHUNKS=1, read with PF_LAYERS on): two more lines a prompt of >= PF_LAYERS' rows -- the first chunk and
+ * the third-last chunk by layer in ms (a / b; with PF_OPS their groups too) and every chunk's ms (its records summed) by position;
+ * ds41_pf_layers.h. Host arithmetic on the records already read: the issue is the same. -2 unread, 0 off, 1 on. */
+static std::atomic<int> g_pfl_chunks{-2};
+static bool pfl_chunks() {
+    int v = g_pfl_chunks.load(std::memory_order_relaxed);
+    if (v == -2) {
+        const char* e = std::getenv("RADIANCE_DS41_PF_CHUNKS");
+        const int n = e && (!std::strcmp(e, "1") || !std::strcmp(e, "on")) ? 1 : 0;
+        if (e && *e && !n && std::strcmp(e, "0") && std::strcmp(e, "off"))
+            fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_PF_CHUNKS=%s is not 1 / on or 0 / off: off\n", e);
+        int unread = -2;
+        if (g_pfl_chunks.compare_exchange_strong(unread, n) && n > 0)
+            fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_PF_CHUNKS=1 (prefill15 T4): with RADIANCE_DS41_PF_LAYERS, two more lines a "
+                            "prompt: the first and the third-last chunk by layer (a / b, ms), every chunk's ms by position\n");
+        v = g_pfl_chunks.load(std::memory_order_relaxed);
+    }
+    return v > 0;
+}
 /* the core's card-local event (core/device/device.h; the radiance binary exports it, as rad_dev_host_wrote above): an
  * agent-scope release, no completion interrupt -- query and elapsed work, sync does not (none here). Without it: none. */
 extern "C" __attribute__((weak)) int rad_event_create_local(RadEvent* out);
-static RadEvent pfl_ev() {   /* g_pfl_mu held */
-    if (!g_pfl_free.empty()) {
-        RadEvent e = g_pfl_free.back();
-        g_pfl_free.pop_back();
+static RadEvent pfl_ev(PflRank& R) {   /* R.mu held */
+    if (!R.free.empty()) {
+        RadEvent e = R.free.back();
+        R.free.pop_back();
         return e;
     }
     RadEvent e = nullptr;
-    if (g_pfl_made >= (pfl_ops_level() >= 2 ? kPflEventsOps2 : pfl_ops() ? kPflEventsOps : kPflEvents) || !rad_event_create_local ||
+    if (R.made >= (pfl_ops_level() >= 2 ? kPflEventsOps2 : pfl_ops() ? kPflEventsOps : kPflEvents) || !rad_event_create_local ||
         rad_event_create_local(&e) < 0 || !e)
         return nullptr;
-    ++g_pfl_made;
+    ++R.made;
     return e;
 }
-static void pfl_give_back(PflPend& p) {   /* g_pfl_mu held */
-    for (RadEvent e : p.ev) g_pfl_free.push_back(e);
-    if (p.a) g_pfl_free.push_back(p.a);
-    if (p.end) g_pfl_free.push_back(p.end);
+static void pfl_give_back(PflRank& R, PflPend& p) {   /* R.mu held */
+    for (RadEvent e : p.ev) R.free.push_back(e);
+    if (p.a) R.free.push_back(p.a);
+    if (p.end) R.free.push_back(p.end);
     p.ev.clear();
     p.a = p.end = nullptr;
 }
-static void pfl_print(const std::vector<std::string>& v) {
+static void pfl_print(const PflRank& R, const std::vector<std::string>& v) {
     for (const std::string& s : v)
-        fprintf(stderr, "radiance: deepseek41: PF layers (RADIANCE_DS41_PF_LAYERS, tp8 loop P42), %s rank 0: %s\n", g_pfl_node,
+        fprintf(stderr, "radiance: deepseek41: PF layers (RADIANCE_DS41_PF_LAYERS, tp8 loop P42), %s rank %d: %s\n", R.node, R.rank,
                 s.c_str());
 }
 /* every completed record into the accumulator, in order (one stream: a record's end completes after its marks); `lone`: the
- * calling pass is a lone prefill pass -- any other with nothing pending closes the open prompt. g_pfl_mu held. */
-static void pfl_poll(bool lone) {
-    while (!g_pfl_pend.empty()) {
-        PflPend& p = g_pfl_pend.front();
+ * calling pass is a lone prefill pass -- any other with nothing pending closes the open prompt. R.mu held. */
+static void pfl_poll(PflRank& R, bool lone) {
+    while (!R.pend.empty()) {
+        PflPend& p = R.pend.front();
         if (rad_event_query(p.end) != 1) break;
         float ms = 0.0f;
         p.r.pre_ms = rad_event_elapsed_ms(p.a, p.ev.empty() ? p.end : p.ev[0], &ms) == 0 ? ms : 0.0f;
@@ -12553,11 +12598,11 @@ static void pfl_poll(bool lone) {
             if (rad_event_elapsed_ms(p.ev[i], i + 1 < p.ev.size() ? p.ev[i + 1] : p.end, &ms) != 0) ms = 0.0f;
             p.r.lms.push_back({ p.ly[i], ms });
         }
-        pfl_give_back(p);
-        pfl_print(g_pfl_acc->add(p.r));
-        g_pfl_pend.pop_front();
+        pfl_give_back(R, p);
+        pfl_print(R, R.acc->add(p.r));
+        R.pend.pop_front();
     }
-    if (!lone && g_pfl_pend.empty() && g_pfl_acc->open()) pfl_print(g_pfl_acc->flush());
+    if (!lone && R.pend.empty() && R.acc->open()) pfl_print(R, R.acc->flush());
 }
 /* step_bi's record: built at its start (the pass's start event), a mark at each layer it issues, the end at its return */
 struct PflScope {
@@ -12565,27 +12610,34 @@ struct PflScope {
     bool ops = false;   /* tp8 loop P42 step 2: the group marks (RADIANCE_DS41_PF_OPS) */
     bool ops2 = false;  /* tp8 loop P53: the finer marks (RADIANCE_DS41_PF_OPS=2) */
     RadStream s = nullptr;
+    PflRank* R = nullptr;
     PflPend p;
     PflScope(RadCtx* x, const Model& m, const RadBatch* b, const std::vector<BiSeg>& sg) {
         const long long mn = pfl_min();
-        if (mn <= 0 || rad_rank(x) != 0 || !b) return;
-        std::lock_guard<std::mutex> lk(g_pfl_mu);
-        if (!g_pfl_acc) {
-            g_pfl_acc = new ds41pfl::Acc(mn, 128);
-            g_pfl_node = m.pp ? (m.pp_rank == 0 ? "leader" : "follower") : "one process";
+        if (mn <= 0 || !b) return;
+        const int rk = rad_rank(x);
+        if (rk != 0 && (rk < 0 || rk >= pfl_ranks())) return;   /* prefill15 T3: ranks 0 .. RADIANCE_DS41_PF_RANKS-1 (unset: 0) */
+        PflRank& Q = g_pflr[rk];
+        std::lock_guard<std::mutex> lk(Q.mu);
+        if (!Q.acc) {
+            Q.acc = new ds41pfl::Acc(mn, 128);
+            Q.acc->set_chunks(pfl_chunks());   /* prefill15 T4 */
+            Q.node = m.pp ? (m.pp_rank == 0 ? "leader" : "follower") : "one process";
+            Q.rank = rk;
         }
         const bool lone = b->draft_pass == 0 && sg.size() == 1 && !sg[0].dec && sg[0].r0 == 0 && sg[0].n >= kPflRows &&
                           b->positions_h && psk_hint(b) != nullptr;
-        pfl_poll(lone);
+        pfl_poll(Q, lone);
         if (!lone) return;
-        if (g_pfl_pend.size() >= 256 || !(p.a = pfl_ev())) {
-            ++g_pfl_drop;
+        if (Q.pend.size() >= 256 || !(p.a = pfl_ev(Q))) {
+            ++Q.drop;
             return;
         }
         s = rad_stream(x);
         rad_event_record(p.a, s);
         p.r.pos0 = b->positions_h[0];
         p.r.rows = sg[0].n;
+        R = &Q;
         on = true;
         ops = pfl_ops();
         ops2 = pfl_ops_level() >= 2;
@@ -12604,11 +12656,11 @@ struct PflScope {
     }
     void layer(int l) {
         if (!on) return;
-        std::lock_guard<std::mutex> lk(g_pfl_mu);
-        RadEvent e = pfl_ev();
+        std::lock_guard<std::mutex> lk(R->mu);
+        RadEvent e = pfl_ev(*R);
         if (!e) {
-            pfl_give_back(p);
-            ++g_pfl_drop;
+            pfl_give_back(*R, p);
+            ++R->drop;
             on = false;
             return;
         }
@@ -12618,14 +12670,14 @@ struct PflScope {
     }
     ~PflScope() {
         if (!on) return;
-        std::lock_guard<std::mutex> lk(g_pfl_mu);
-        if (!(p.end = pfl_ev())) {
-            pfl_give_back(p);
-            ++g_pfl_drop;
+        std::lock_guard<std::mutex> lk(R->mu);
+        if (!(p.end = pfl_ev(*R))) {
+            pfl_give_back(*R, p);
+            ++R->drop;
             return;
         }
         rad_event_record(p.end, s);
-        g_pfl_pend.push_back(std::move(p));
+        R->pend.push_back(std::move(p));
     }
 };
 
