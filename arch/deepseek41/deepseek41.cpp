@@ -3222,9 +3222,13 @@ struct PskPlan {
  * registered their steps' plans, and the one global plan then named another step: the tail found no plan and cut its
  * prefill segments otherwise than the follower, which had the step's plan in its frame. One step in flight (one machine,
  * one lane): the latest step's, as the one plan was. */
-static constexpr int kPskPlans = 8;
+/* P3 round 2 (review F2): 64 (was 8) -- a chain stage's two passes of one step have other lanes' steps between them, and the core
+ * now hands a frame's plan over again before each of its passes; a pass whose slot a NEWER step took is counted and said
+ * (g_psk_taken: the leader's head -> tail window, any other reader) */
+static constexpr int kPskPlans = 64;
 static PskPlan g_psk_plans[kPskPlans];
 static PskPlan& psk_slot(int step) { return g_psk_plans[(unsigned)step % (unsigned)kPskPlans]; }
+static std::atomic<long long> g_psk_taken{0};
 static int64_t psk_cone(int64_t n_layer, int64_t window, int64_t l) { return kPskBase + (n_layer - 1 - l) * window; }
 static int64_t psk_kv_cone(int64_t n_layer, int64_t window, int64_t l) { return psk_cone(n_layer, window, l); }
 /* The rows a prefill segment of `n` rows runs at a layer of cone C, its next target `ahead` rows past its end. */
@@ -3237,6 +3241,9 @@ static int64_t psk_rows(int64_t C, int32_t ahead, int64_t n) {
 static const PskPlan* psk_hint(const RadBatch* b) {
     if (!b || b->draft_pass != 0 || b->step < 0) return nullptr;
     const PskPlan& p = psk_slot(b->step);
+    if (p.step > b->step && g_psk_taken.fetch_add(1, std::memory_order_relaxed) < 4)   /* review F2: a newer step took the slot */
+        fprintf(stderr, "radiance: deepseek41: lever PSK design 2: VIRHE step %d's plan slot was taken by step %d before this pass "
+                        "(%d slots): the pass runs without a plan\n", b->step, p.step, kPskPlans);
     return p.step >= 0 && p.step == b->step ? &p : nullptr;
 }
 /* A prefill sequence's `ahead`: the plan's, else design 1's (0) under ds41_psk >= 1, else no cut. */
