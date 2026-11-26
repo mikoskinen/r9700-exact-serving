@@ -61,6 +61,28 @@ static __device__ __forceinline__ void r4d_mxfp4_unpack8(unsigned int wv, int d,
 // holds them to row 0 of the table.
 #define R4D_MXFP4_MAG0_LO 0x3c383000u
 #define R4D_MXFP4_MAG0_HI 0x4c484440u
+
+// DRAFTER round 242 (iu8 form): eight e2m1 codes -> eight int8 bytes of TWICE the value in k order, exact: the magnitudes
+// {0, .5, 1, 1.5, 2, 3, 4, 6} x 2 = {0, 1, 2, 3, 4, 6, 8, 12} by v_perm on the 3-bit magnitude, then the bytes whose code has
+// bit 3 negated in two's complement: -m = (0x80 - m) ^ 0x80 a byte (m <= 12, so no borrow crosses a byte), selected by a
+// v_perm mask (selector 0x0C -> 0x00, 0x0D -> 0xFF). A negative zero code gives 0. The E8M0 2^(e - 127) then carries
+// a factor 1/2 (folded as 2^(e - 128) by the caller).
+#define R4D_MXFP4_I8_LO 0x03020100u
+#define R4D_MXFP4_I8_HI 0x0c080604u
+static __device__ __forceinline__ unsigned int r4d_mxfp4_i8_half(unsigned int nib, unsigned int d = 0) {
+  // d <= 3: the magnitudes x 2^d (at most 12 x 8 = 96), each byte shifted alone (no byte carries into the next)
+  const unsigned int pos = __builtin_amdgcn_perm(R4D_MXFP4_I8_HI << d, R4D_MXFP4_I8_LO << d, nib & 0x07070707u);
+  const unsigned int neg = (0x80808080u - pos) ^ 0x80808080u;
+  const unsigned int msk = __builtin_amdgcn_perm(0u, 0u, ((nib >> 3) & 0x01010101u) | 0x0c0c0c0cu);
+  return (neg & msk) | (pos & ~msk);
+}
+static __device__ __forceinline__ void r4d_mxfp4_unpack8_i8(unsigned int wv, unsigned int* lo, unsigned int* hi,
+                                                            unsigned int d = 0) {
+  const unsigned int be = r4d_mxfp4_i8_half(wv & 0x0F0F0F0Fu, d);          // even elements
+  const unsigned int bo = r4d_mxfp4_i8_half((wv >> 4) & 0x0F0F0F0Fu, d);   // odd elements
+  *lo = __builtin_amdgcn_perm(bo, be, 0x05010400u);
+  *hi = __builtin_amdgcn_perm(bo, be, 0x07030602u);
+}
 static __device__ __forceinline__ void r4d_mxfp4_unpack8_exact(unsigned int wv, unsigned int* lo,
                                                                unsigned int* hi) {
   r4d_mxfp4_unpack8_t(wv, R4D_MXFP4_MAG0_LO, R4D_MXFP4_MAG0_HI, lo, hi);
