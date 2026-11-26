@@ -1051,7 +1051,11 @@
  *                   layer's shared-arm down right behind the arm's quantiser, AHEAD of the routed down, at a pass of at most 256
  *                   rows (MoeFP8::sdf_rows); 0 after the routed down. Why (agx48's stamps): the shared down plays ordered behind
  *                   the routed down, 7.4 us p50 a layer, 0.37 ms of a 51.74-ms 32-sequence pass. Issue order only: the same ops
- *                   over the same operands. 0 today, 1 on                                                    RADIANCE_FN4_MOE_SDF
+ *                   over the same operands. 0 today, 1 on. Qwen loop round 101: + 2 lever SXL = the whole shared arm on the
+ *                   second lane beside the router and the routed experts at a one-pass step of <= 256 rows (RADIANCE_FN4_SXL_ROWS
+ *                   at start), joined back before the gather; + 4 lever SAF = the whole arm issued ahead of the router on lane 0
+ *                   where lane 1 is not taken. Why (q5m1s, 1 sequence): the int8 arm costs ~18-24 us a layer behind the plain
+ *                   EXL3 kernel. Issue order / queue only: the same ops over the same operands. 0..7  RADIANCE_FN4_MOE_SDF
  *   pc_walk         core/mem (Qwen loop round 65, lever PCW): 1 = PrefixCache::insert and ::lookup find each chain entry in the
  *                   index ONCE and keep its Entry for the rest of the call (the walk, the LRU touch, EGN's born values before and
  *                   after the walk, the pin pass, the hit's blocks); 0 = today, a hash-map find in every one of those passes (an

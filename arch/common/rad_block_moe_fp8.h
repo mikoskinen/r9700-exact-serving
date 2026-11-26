@@ -133,6 +133,16 @@ static const int64_t kMoeShexpLaneRows = 64;
  * issued first it runs at the routed down's start. The same ops over the same operands: the bytes do not move. */
 static const int kMoeSdfBit = 4;
 
+/* Qwen loop round 101 (lever SAF, shared arm first): bit 3 of MoeFP8::shexp_lane's word. At a pass of T <= the lane row cap
+ * (MoeFP8::shexp_lane_rows) whose shared arm stays on lane 0, the WHOLE arm (its gate unless the fused router writes it,
+ * gate_up, the activation / quantiser, down) is issued right behind the block's input, AHEAD of the router, the sort and
+ * the routed experts, instead of after them. Why (Qwen loop round 101, q5m1s live stamps at 1 sequence, card 0): the int8
+ * arm runs ~13 us of chained launches a layer behind the plain EXL3 routed kernel, its gate_up paying the barrier gap
+ * (4.5-10.6 us) a plain predecessor leaves; issued first it chains behind the block input's producer. The arm's buffers are
+ * rad_buf_concurrent (declare), so issuing them ahead of their declared position is safe; the same ops over the same
+ * operands: the bytes do not move. */
+static const int kMoeSafBit = 8;
+
 /* fn4 F2a as a runtime switch (the core's runtime/fn4_switch.h, through the architecture's
  * rad_fn4_switch): -1 = not switchable (the declare-time choice stands), 0 / 1 = the plain or the
  * inverse path, read at every issue of a block declared with `inv_switchable`. */
@@ -676,6 +686,16 @@ struct MoeFP8 {
      * (kMoeSdfBit): the same ops over the same operands, only their queue order (the hazard marks order them). */
     const std::atomic<int>* shexp_lane = nullptr;
     bool shexp_lane_ok = false;
+    /* Qwen loop round 101 (lever SXL), set by the architecture BEFORE declare: the lane-safety rule (shexp_lane_ok) also
+     * takes an arm whose linears read the block input's code pair as its producer wrote it before the fork (an int8 gate_up
+     * with no quantiser of its own -- Qwen's X3CODES hc read writes the codes -- or a plain block-fp8 one) and a down whose
+     * own quantiser, if any, writes the arm's concurrent activation pair; nothing else of the arm touches a buffer the
+     * routed arm's lane could share. False (the DS line, every other caller): the rule as before, GGUF / bf16 arms only. */
+    bool shexp_lane_codes = false;
+    /* Qwen loop round 101 (levers SXL / SAF): the most rows a pass may have for lane form 1 (the arm on lane 1) and for SAF
+     * (kMoeSafBit, the arm first on lane 0); 0 = kMoeShexpLaneRows (64, as before). Qwen's decode passes reach 128-160
+     * rows at 32 sequences, so its plugin sets 256 (RADIANCE_FN4_SXL_ROWS overrides at start). */
+    int64_t shexp_lane_rows = 0;
     /* Qwen loop round 64 (lever SDF on the Qwen line): the most rows a pass may have for SDF (kMoeSdfBit) to move the shared
      * down ahead of the routed down; 0 = kMoeShexpLaneRows (64, the DS line's band, as before). Qwen's decode passes reach 128
      * rows at 32 sequences (160 at depth 4), so its plugin sets 256. Issue order only: the same ops over the same operands. */
@@ -2590,9 +2610,18 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * bf16 input (a GGUF or bf16 weight; an int8 one quantises the input into a buffer the routed
      * arm's lane could share). Its other buffers are rad_buf_concurrent above. Nothing is declared
      * for it: the same ops serve both lanes. */
+    /* Qwen loop round 101 (lever SXL, shexp_lane_codes): or each linear one GEMM over a code pair written before the fork
+     * (the block input's, by its producer) or by the arm itself into its concurrent planes: a gate_up that quantises
+     * nothing (int8 with no op_q, or plain block fp8 over the producer's E4M3 pair) and a down whose op_q, if any, writes
+     * w.sff's pair. The rotated / four-bit / MX / e8 forms write a copy of the block input of their own: refused. */
+    const auto codes_gemm = [](const LinearFP8& L) {
+        return L.op != 0 && !L.bf16 && !L.ggml && !L.e8 && !L.w4 && !L.paro && !L.paro5 && !L.mx && !L.m2x && !L.iqr;
+    };
+    const bool codes_ok = shexp_lane_codes && !sh_tw && codes_gemm(sh_gate_up) && !sh_gate_up.op_q && codes_gemm(sh_down);
     shexp_lane_ok = op_sgate != 0 && gfold && !op_combine && !c.calib &&
-                    (sh_gate_up.ggml || sh_gate_up.bf16) && (sh_down.ggml || sh_down.bf16) &&
-                    !sh_gate_up.probed_i8 && !sh_down.probed_i8;
+                    (((sh_gate_up.ggml || sh_gate_up.bf16) && (sh_down.ggml || sh_down.bf16) &&
+                      !sh_gate_up.probed_i8 && !sh_down.probed_i8) ||
+                     codes_ok);
 
     /* The layer as the prefetch sees it, indexed by model expert number (what the router ranks). */
     if (!c.sigmoid_router && !act_bf16() && c.n_expert_all > 0 && n_reg > 0) {
@@ -3057,8 +3086,10 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
     const int sl_v = sl_w & 3;   /* tp8 loop D42: bit 2 is SDF (kMoeSdfBit), not a lane form */
     /* tp8 loop P30t: a twin pass's shared arm stays on lane 0 (its int8 quantiser writes the block input's pair) */
     const bool sh_twin = shared && sh_tw && twin_now && twin_now();
+    /* Qwen loop round 101: lane form 1's and SAF's row cap (shexp_lane_rows; 0 = kMoeShexpLaneRows, the DS line's 64) */
+    const int64_t sl_cap = shexp_lane_rows > 0 ? shexp_lane_rows : kMoeShexpLaneRows;
     const bool want_lane1 = shared && shexp_lane_ok && shexp_lane && ((r0 == 0 && rows == T) || (piece && sl_v == 2)) &&
-                            ((sl_v == 1 && T <= kMoeShexpLaneRows) || (sl_v == 2 && T > kMoeShexpLaneRows)) && !sh_twin;
+                            ((sl_v == 1 && T <= sl_cap) || (sl_v == 2 && T > kMoeShexpLaneRows)) && !sh_twin;
     /* DECODE probe DLA (pf_hide 64 / 128; see fn4_dlaprobe_flag): the gather / the shared gated quant 1 + kDlaProbeExtra
      * times, the same bytes */
     const int dla = T <= kDlaProbeRows ? fn4_dlaprobe_flag().load(std::memory_order_relaxed) : 0;
@@ -3088,6 +3119,10 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
         RAD_ISSUE_N(c_, op_swfold, rows, brow_slice(w.sgu, r0, rows, 2 * gq_sh.n), RAD_W(sh_down.w),
                     brow_slice(w.sff.x, r0, rows, gq_sh.n), brow_slice(w.sout, r0, rows, sh_down.N));
     };
+    /* Qwen loop round 101 lever SAF (kMoeSafBit): the arm on lane 0 issued whole right here, ahead of the router, the sort
+     * and the routed experts, at a pass of at most sl_cap rows; the same ops over the same operands (the arm's buffers are
+     * rad_buf_concurrent, see declare), only their queue order */
+    const bool saf = shared && !lane1 && (sl_w & kMoeSafBit) && T <= sl_cap && !sh_twin;
     if (lane1) {
         shared_up(c_, T, r0, rows, gate_done);
         if (swf) {
@@ -3097,6 +3132,24 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
             sh_down.step(c_, w.sff, w.sout, T, r0, rows);
         }
         rad_lane(c_, 0);
+    } else if (saf) {
+        shared_up(c_, T, r0, rows, gate_done);
+        if (swf) {
+            sh_fold();
+        } else {
+            gq_sh_step();
+            sh_down.step(c_, w.sff, w.sout, T, r0, rows);
+        }
+    }
+    if ((lane1 && sl_v == 1 && shexp_lane_codes) || saf) {   /* said once a process (rank 0) a form, so a card run reads it took */
+        static std::atomic<int> said{0};
+        const int bit = lane1 ? 1 : 2;
+        if (g.rank == 0 && !(said.fetch_or(bit) & bit))
+            fprintf(stderr, "radiance: MoE: lever %s: the shared arm %s at a %lld-row pass (layer %d; cap %lld rows; the same "
+                            "ops over the same operands)\n", lane1 ? "SXL (moe_sdf bit 2)" : "SAF (moe_sdf bit 4)",
+                    lane1 ? "on the second lane beside the router and the routed experts, joined back before the gather"
+                          : "issued ahead of the router on lane 0",
+                    (long long)T, layer, (long long)sl_cap);
     }
 
     /* The shared arm is interleaved with the routed arm on the same queue. It reads the same
@@ -3252,13 +3305,13 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
                     brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
                     RAD_WTAB(w_gu[1], n_reg / 2), RAD_WTAB(w_gus[1], n_reg / 2),
                     brows(w.egu, rows * k));
-    if (shared && !lane1) shared_up(c_, T, r0, rows, gate_done);
+    if (shared && !lane1 && !saf) shared_up(c_, T, r0, rows, gate_done);
     if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
     if (c.expert_iqr)
         gq_iqr.step(c_, w.egu, rows * k, 0, rows * k);
     else if (!c.expert_exl3)   /* EXL3: inside gate_up */
         gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
-    if (shared && !lane1 && !swf) gq_sh_step();
+    if (shared && !lane1 && !saf && !swf) gq_sh_step();
     /* The shared arm's down: after the routed down and the protected experts (as before), or with SDF right here
      * (tp8 loop D42, kMoeSdfBit: a decode-height pass, the arm on lane 0) */
     const auto sh_down_issue = [&] {
@@ -3266,7 +3319,7 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
         else if (sh_twin) sh_down_tw.step(c_, sff_tw, w.sout, T, r0, rows);   /* tp8 loop P30t */
         else sh_down.step(c_, w.sff, w.sout, T, r0, rows);
     };
-    const bool sdf = shared && !lane1 && (sl_w & kMoeSdfBit) && T <= (sdf_rows > 0 ? sdf_rows : kMoeShexpLaneRows);
+    const bool sdf = shared && !lane1 && !saf && (sl_w & kMoeSdfBit) && T <= (sdf_rows > 0 ? sdf_rows : kMoeShexpLaneRows);
     if (sdf) sh_down_issue();
     /* fn4 E10 fix (156, 10.11.): with the fused chain the down projection is already done -- before this, x3gd fell
      * through to the fp8 two-class branch and issued the EXL3 down handle with that branch's 9 operands (schema 11) */
@@ -3313,7 +3366,7 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
         RAD_ISSUE_N(c_, op_pdn, rows, brows(pff.x, rows * k), RAD_WTAB(w_pdn[0], np),
                     brows(w.sorted, rows * k), poff, brows(w.edn, rows * k));
     }
-    if (shared && !lane1 && !sdf) sh_down_issue();
+    if (shared && !lane1 && !saf && !sdf) sh_down_issue();
     /* The calibration tap reads the GEMMs' operands and writes nothing they touch, so it does not
      * change the model's output. */
     if (op_gram_gu && !calib_done) {

@@ -128,9 +128,37 @@ static bool fn4_env_on(const char* k) {
  * end to end (its 4.0-us gap + ~3.2 us), 0.37 ms of a 51.74-ms pass; issued first it runs beside the routed down's start.
  * The same ops over the same operands: the bytes cannot move. */
 static constexpr int64_t kQwenSdfRows = 256;
+/* Qwen loop round 101 (levers SXL / SAF on the same switch): "moe_sdf" 0..7 -- bit 1 = SDF as before (kMoeSdfBit), bit 2 =
+ * SXL (MoeFP8's lane form 1: the whole shared arm on the second lane beside the router and the routed EXL3 experts, joined back
+ * before the gather; the int8 arm is lane-safe through MoeFP8::shexp_lane_codes), bit 4 = SAF (kMoeSafBit: the whole arm issued
+ * ahead of the router on lane 0). SXL wins where it is taken (a one-pass step of <= qwen_sxl_rows() rows); SAF then applies only
+ * where lane 1 is not had; SDF only where the arm stays behind the routed arm. Why (q5m1s live stamps, card 0, 1 sequence x 5
+ * rows): behind the plain EXL3 kernel the arm costs ~18-24 us a layer on the pass's path (gate_up's barrier gap 4.5-10.6 us +
+ * gate_up 5.7 + quantiser 2.8 + down 4.2-5.5), 48 layers = ~0.9 ms of an 11.8-ms pass. The same ops over the same operands.
+ * Start value RADIANCE_FN4_MOE_SDF (a number 0..7; any other non-zero text = 1, as before). */
+int fn4_sdf_word_of(int v) {
+    return ((v & 1) ? rad::arch::kMoeSdfBit : 0) | ((v & 2) ? 1 : 0) | ((v & 4) ? rad::arch::kMoeSafBit : 0);
+}
+static int fn4_sdf_env() {
+    const char* e = std::getenv("RADIANCE_FN4_MOE_SDF");
+    if (!fn4_env_on("RADIANCE_FN4_MOE_SDF")) return 0;
+    char* end = nullptr;
+    const long v = std::strtol(e, &end, 10);
+    return (end && *end == 0 && v >= 1 && v <= 7) ? (int)v : 1;
+}
 std::atomic<int>& fn4_sdf_word() {
-    static std::atomic<int> w{ fn4_env_on("RADIANCE_FN4_MOE_SDF") ? rad::arch::kMoeSdfBit : 0 };
+    static std::atomic<int> w{ fn4_sdf_word_of(fn4_sdf_env()) };
     return w;
+}
+/* The row cap of SXL / SAF (MoeFP8::shexp_lane_rows): RADIANCE_FN4_SXL_ROWS at start (1..4096), else 256 = SDF's band. */
+int64_t qwen_sxl_rows() {
+    const char* e = std::getenv("RADIANCE_FN4_SXL_ROWS");
+    if (e && *e) {
+        char* end = nullptr;
+        const long v = std::strtol(e, &end, 10);
+        if (end && *end == 0 && v >= 1 && v <= 4096) return (int64_t)v;
+    }
+    return kQwenSdfRows;
 }
 
 using namespace rad::arch;
@@ -2285,12 +2313,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (lay.mlp.inv_switchable)   /* the path the switch starts on: RADIANCE_FN4_GATHER_INV */
             fn4_gather_inv_flag().store(fn4_env_on("RADIANCE_FN4_GATHER_INV") ? 1 : 0,
                                         std::memory_order_relaxed);
+        /* levers SXL / SAF (Qwen loop round 101): the int8 shared arm reads the block input's codes as the hc read wrote them
+         * (X3CODES), so MoeFP8's lane rule may take it (shexp_lane_codes, read inside declare); nothing is declared for it */
+        lay.mlp.shexp_lane_codes = true;
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms, false, false, kArNone,
                                      lay.hc_ffn.op_ar_write != 0));
-        /* lever SDF (Qwen loop round 64): the shared down's issue point by switch "moe_sdf"; nothing is declared for it */
+        /* lever SDF (Qwen loop round 64): the shared down's issue point by switch "moe_sdf"; nothing is declared for it.
+         * Round 101: the same word carries SXL (the arm on lane 1) and SAF (the arm first), capped at qwen_sxl_rows() */
         if (ms.shared) {
             lay.mlp.shexp_lane = &fn4_sdf_word();
             lay.mlp.sdf_rows = kQwenSdfRows;
+            lay.mlp.shexp_lane_rows = qwen_sxl_rows();
         }
         /* The write behind the block takes its gather where it can, declared after the block so
          * the buffers it reads are the block's outputs in declaration order. */
@@ -4940,9 +4973,10 @@ int fn4_switch_impl(const char* name, int value) {
         qwen4exp_fp8::fn4_pair_flag().store(value, std::memory_order_relaxed);
         return 1;
     }
-    if (name && std::strcmp(name, "moe_sdf") == 0) {   /* lever SDF (Qwen loop round 64): the shared down ahead of the routed down */
-        if (value < 0 || value > 1) return -1;
-        qwen4exp_fp8::fn4_sdf_word().store(value ? rad::arch::kMoeSdfBit : 0, std::memory_order_relaxed);
+    if (name && std::strcmp(name, "moe_sdf") == 0) {   /* lever SDF (Qwen loop round 64): the shared down ahead of the routed down;
+                                                          * round 101: + 2 lever SXL (the arm on lane 1), + 4 lever SAF (the arm first) */
+        if (value < 0 || value > 7) return -1;
+        qwen4exp_fp8::fn4_sdf_word().store(qwen4exp_fp8::fn4_sdf_word_of(value), std::memory_order_relaxed);
         return 1;
     }
     if (name && std::strcmp(name, "pf_hide") == 0) {   /* lever PFH (Qwen loop rounds 69 / 70): the MoE tail's waits moved (bits 1 / 2 / 4), MXA (bit 8); OMS (bit 16, round 93); GTO (bit 32, round 94) */

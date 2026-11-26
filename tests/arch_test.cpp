@@ -2874,7 +2874,8 @@ TEST(qwen4exp_sdf_moves_only_each_layers_shared_down_ahead_of_its_routed_down) {
         if (!lay.mlp.sh_down.op) continue;
         CHECK(lay.mlp.shexp_lane == &qwen4exp_fp8::fn4_sdf_word());
         CHECK_EQ(lay.mlp.sdf_rows, (int64_t)256);
-        CHECK(!lay.mlp.shexp_lane_ok);   /* never a lane form: the int8 shared arm is not lane-safe */
+        CHECK(lay.mlp.shexp_lane_ok);   /* round 101 (lever SXL): the codes arm is lane-safe (shexp_lane_codes); SDF's word 4 asks no lane form */
+        CHECK_EQ(lay.mlp.shexp_lane_rows, (int64_t)256);
         if (lay.mlp.op_dn) dn_ops.insert(lay.mlp.op_dn);
         sd_ops.insert(lay.mlp.sh_down.op);
         ++wired;
@@ -18272,6 +18273,217 @@ TEST(flashnext_dla_probe_issues_the_moe_gather_and_shared_quant_four_more_times_
             }
         }
     }
+}
+
+/* qfn-on-ds levers SXL / SAF (Qwen loop round 101; switch moe_sdf + 2 / + 4; rad_block_moe_fp8.h MoeFP8::shexp_lane_codes,
+ * shexp_lane_rows, kMoeSafBit): the int8 shared arm (gate_up over the block input's codes, the quantiser, down) of every trunk
+ * MoE layer either on the SECOND LANE beside the router and the routed experts, joined back before the gather (SXL, MoeFP8's
+ * lane form 1), or issued whole AHEAD of the router on lane 0 (SAF) -- at a pass of at most 256 rows. Flash-Next, four ranks
+ * (rank 0 and 3), two forms (the plain fixture and the served one: int8 trunk, EXL3 experts, X3CODES), a 32 x 4 verify (128
+ * rows), a 4 x 5 verify (20 rows), a 1-row decode and a 512-row prompt:
+ *  - the switch takes 0..7 and refuses 8; the word is SDF 4 | SXL 1 | SAF 8 by bit; every layer with an arm is lane-safe and
+ *    capped at 256 rows;
+ *  - NEGATIVE CONTROLS: 0 twice = the same list; the 512-row prompt at 2 / 4 / 6 = today's list, issue for issue, no join more;
+ *  - SXL (2, and 6 = 2 where lane 1 is had) at <= 256 rows: every issue of an arm op on lane 1, every other on lane 0; lane 0's
+ *    issues = today's non-arm issues in today's order, lane 1's = today's arm issues in today's order (op, n, every operand);
+ *    one 0 -> 1 and one 1 -> 0 join a layer more than today; NO RACE between the lanes (the fake's join model), clean lint;
+ *  - SAF (4) at <= 256 rows: one lane; today's arm issues and today's other issues each in today's order, the list != today's
+ *    (control), and in every layer the arm's last issue before the layer's first router-family issue; no race, clean lint. */
+TEST(flashnext_sxl_saf_put_the_shared_arm_on_lane_1_or_first_with_the_same_issues_and_no_race) {
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("moe_sdf", 8), -1);
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("moe_sdf", -1), -1);
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("moe_sdf", 7), 1);
+    CHECK_EQ(qwen4exp_fp8::fn4_sdf_word().load(), rad::arch::kMoeSdfBit | 1 | rad::arch::kMoeSafBit);
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("moe_sdf", 2), 1);
+    CHECK_EQ(qwen4exp_fp8::fn4_sdf_word().load(), 1);
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("moe_sdf", 4), 1);
+    CHECK_EQ(qwen4exp_fp8::fn4_sdf_word().load(), rad::arch::kMoeSafBit);
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("moe_sdf", 1), 1);
+    CHECK_EQ(qwen4exp_fp8::fn4_sdf_word().load(), rad::arch::kMoeSdfBit);
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("moe_sdf", 0), 1);
+    CHECK_EQ(qwen4exp_fp8::fn4_sdf_word().load(), 0);
+    auto sig = [](const RadBuilder& b, const RecIssue& i) {   /* op, n and every operand; the lane apart */
+        const RecOp* o = b.op_of(i.op);
+        std::string t = (o ? o->op : "<null>") + " n" + std::to_string(i.n);
+        for (const RadOperand& d : i.opd)
+            t += " " + std::to_string((int)d.kind) + ":" + std::to_string(d.handle) + "@" + std::to_string(d.offset) + "x" +
+                 std::to_string(d.rows) + "c" + std::to_string(d.cols) + "r" + std::to_string((long long)d.raw);
+        return t;
+    };
+    RadEncoding gu{}, dn{};
+    REQUIRE_EQ(exl3_encoding_make(4, EXL3_CB_MUL1, 1, &gu), RAD_OK);
+    REQUIRE_EQ(exl3_encoding_make(4, EXL3_CB_MUL1, 0, &dn), RAD_OK);
+    const RadEncoding row8 = rad_enc_affine(RAD_F8E4M3, RAD_F32, 1, 128);
+    const RadEncoding w8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    int checked = 0;
+    for (int served : { 0, 1 }) {
+        if (served) {
+            setenv("RADIANCE_FN4_SPHC", "1", 1);
+            setenv("RADIANCE_FN4_P2X", "1", 1);
+            setenv("RADIANCE_FN4_GATHER_INV", "1", 1);
+            setenv("RADIANCE_FN4_X3CODES", "1", 1);
+        }
+        for (int rank = 0; rank < 4; rank += 3) {
+            RadBuilder b;
+            b.encs = { { "draft_head", u2_head() } };
+            if (served) {
+                b.encs.push_back({ "_hc_down.weight", row8 });
+                b.encs.push_back({ "_hc_up.weight", row8 });
+                b.encs.push_back({ "ffn_gate_up_exps", gu });
+                b.encs.push_back({ "ffn_down_exps", dn });
+                for (const char* t : { "attn_qg.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "ssm_inz.weight",
+                                       "ssm_out.weight", "ffn_gate_up_shexp.weight", "ffn_down_shexp.weight", "qsa_qk.weight",
+                                       "mtp.fc.weight" })
+                    b.encs.push_back({ t, w8 });
+            }
+            RadBuildCtx ctx = q4_ctx(rank, 4, 32);
+            REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, &meta, &ctx); }), RAD_OK);
+            qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+            /* the arm's ops a layer, and the layer's router family (the routed arm's first issues) */
+            std::map<rad_op, int> arm_of, router_of;
+            int arms = 0;
+            for (size_t li = 0; li < m.layers.size(); ++li) {
+                const auto& mo = m.layers[li].mlp;
+                if (!mo.sh_down.op) continue;
+                CHECK(mo.shexp_lane == &qwen4exp_fp8::fn4_sdf_word());
+                CHECK(mo.shexp_lane_ok);   /* the codes arm is lane-safe (shexp_lane_codes) */
+                CHECK_EQ(mo.shexp_lane_rows, (int64_t)256);
+                if (served) CHECK(mo.sh_gate_up.i8 && !mo.sh_gate_up.op_q);   /* int8 over the hc read's codes (X3CODES) */
+                for (rad_op o : { mo.sh_gate_up.op, mo.sh_gate_up.op_dec, mo.sh_gate_up.op_q, mo.gq_sh.op, mo.gq_sh.op_q,
+                                  mo.gq_sh.op_quant, mo.sh_down.op, mo.sh_down.op_dec, mo.sh_down.op_q, mo.op_sgate, mo.op_swfold })
+                    if (o) arm_of[o] = (int)li;
+                for (rad_op o : { mo.op_router_fused, mo.op_router_fused_inv2, mo.op_router, mo.op_topk, mo.op_scatter,
+                                  mo.op_topk_scatter, mo.op_scatter_inv2 })
+                    if (o) router_of[o] = (int)li;
+                ++arms;
+            }
+            REQUIRE(arms > 0);
+            struct Pass { const char* what; std::unique_ptr<Kit> k; int64_t T; };
+            std::vector<Pass> ps;
+            ps.push_back({ "verify 32 x 4", kit(b, std::vector<int>(32, 4), {}), 128 });
+            ps.push_back({ "verify 4 x 5", kit(b, std::vector<int>(4, 5), {}), 20 });
+            ps.push_back({ "decode 1 x 1", kit(b, { 1 }, {}), 1 });
+            ps.push_back({ "prompt 512", kit(b, {}, { 512 }, 2000), 512 });
+            for (const Pass& p : ps) {
+                struct Run { std::vector<std::string> s; std::vector<int> lane; std::vector<rad_op> op; size_t j01 = 0, j10 = 0; };
+                auto run = [&](int v) {
+                    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("arw_rows", 30), 1);   /* the release twin's */
+                    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("moe_sdf", v), 1);
+                    auto r = run_passes(b, qwen4exp_fp8::step, { p.k.get() }, rank, 4);
+                    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("moe_sdf", 0), 1);
+                    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("arw_rows", 0), 1);
+                    CHECK_PASSES(b, r);
+                    CHECK(r[0]->step_fail.empty());
+                    /* races() counts every operand as read and written; here a pair races only where one of the two WRITES
+                     * the common element (an operand the op declares neither way counts as both, as lint_step reads it):
+                     * both arms read the block input (x, its codes) by design. */
+                    const RadCtx& c = *r[0];
+                    auto writes = [&](const RecIssue& is, rad_buf h) {
+                        const RecOp* o = b.op_of(is.op);
+                        return o && (in(o->writes, h) || !in(o->reads, h));
+                    };
+                    int nr = 0, shown = 0;
+                    for (size_t i = 0; i < c.issues.size(); ++i)
+                        for (size_t j = i + 1; j < c.issues.size(); ++j) {
+                            if (ordered(c, i, j)) continue;
+                            bool meet = false;
+                            for (const RadOperand& pa : c.issues[i].opd)
+                                for (const RadOperand& qa : c.issues[j].opd) {
+                                    rad_buf bp = 0, bq = 0;
+                                    int64_t pl = 0, ph = 0, ql = 0, qh = 0;
+                                    if (!meet && reach(b, pa, &bp, &pl, &ph) && reach(b, qa, &bq, &ql, &qh) && bp == bq &&
+                                        pl < qh && ql < ph && (writes(c.issues[i], bp) || writes(c.issues[j], bq))) {
+                                        meet = true;
+                                        if (shown++ < 6)
+                                            fprintf(stderr, "      race: issue %zu %s (lane %d) / %zu %s (lane %d) on '%s'\n", i,
+                                                    b.op_of(c.issues[i].op)->op.c_str(), c.issues[i].lane, j,
+                                                    b.op_of(c.issues[j].op)->op.c_str(), c.issues[j].lane,
+                                                    b.bufs[bp - 1].name.c_str());
+                                    }
+                                }
+                            nr += meet ? 1 : 0;
+                        }
+                    CHECK_EQ(nr, 0);
+                    /* the conservative count (every operand read and written) is today's where nothing moved lanes */
+                    if (!(v & 2) || p.T > 256) CHECK_EQ(races(b, c), 0);
+                    Run out;
+                    for (const RecIssue& i : r[0]->issues) {
+                        out.s.push_back(sig(b, i));
+                        out.lane.push_back(i.lane);
+                        out.op.push_back(i.op);
+                    }
+                    for (const RecJoin& j : r[0]->joins) {
+                        if (j.from == 0 && j.to == 1) ++out.j01;
+                        if (j.from == 1 && j.to == 0) ++out.j10;
+                    }
+                    return out;
+                };
+                const Run A = run(0), A2 = run(0);
+                CHECK(A.s == A2.s && A.lane == A2.lane);   /* control: the same list twice */
+                std::vector<std::string> a_arm, a_rest;
+                for (size_t i = 0; i < A.s.size(); ++i) (arm_of.count(A.op[i]) ? a_arm : a_rest).push_back(A.s[i]);
+                for (int v : { 2, 6, 4 }) {
+                    const Run R = run(v);
+                    if (p.T > 256) {   /* NEGATIVE CONTROL: above the cap nothing moves */
+                        CHECK(R.s == A.s && R.lane == A.lane);
+                        CHECK_EQ(R.j01, A.j01);
+                        CHECK_EQ(R.j10, A.j10);
+                        continue;
+                    }
+                    CHECK(!a_arm.empty());
+                    std::vector<std::string> arm, rest;
+                    int arm_l1 = 0, rest_l1 = 0;
+                    for (size_t i = 0; i < R.s.size(); ++i) {
+                        const bool a = arm_of.count(R.op[i]) != 0;
+                        (a ? arm : rest).push_back(R.s[i]);
+                        if (R.lane[i] == 1) (a ? arm_l1 : rest_l1) += 1;
+                    }
+                    CHECK(arm == a_arm);     /* the arm's issues, in today's order */
+                    CHECK(rest == a_rest);   /* everything else, in today's order */
+                    CHECK(R.s != A.s || R.lane != A.lane);   /* control: the form did act */
+                    if (v & 2) {   /* SXL: the arm on lane 1, the rest on lane 0, a join each way a layer more */
+                        CHECK_EQ(arm_l1, (int)arm.size());
+                        CHECK_EQ(rest_l1, 0);
+                        CHECK(R.j01 >= A.j01 + (size_t)arms);
+                        CHECK(R.j10 >= A.j10 + (size_t)arms);
+                    } else {       /* SAF: one lane; each layer's arm before the layer's router family */
+                        CHECK_EQ(arm_l1 + rest_l1, 0);
+                        std::map<int, size_t> last_arm, first_router;
+                        for (size_t i = 0; i < R.s.size(); ++i) {
+                            if (auto it = arm_of.find(R.op[i]); it != arm_of.end()) last_arm[it->second] = i;
+                            if (auto it = router_of.find(R.op[i]); it != router_of.end() && !first_router.count(it->second))
+                                first_router[it->second] = i;
+                        }
+                        int before = 0;
+                        for (const auto& [l, i] : last_arm)
+                            if (first_router.count(l)) {
+                                CHECK(i < first_router[l]);
+                                before += i < first_router[l] ? 1 : 0;
+                            }
+                        CHECK(before > 0);
+                    }
+                    ++checked;
+                    fprintf(stderr, "    sxl/saf: %s rank %d %s moe_sdf %d: %zu issues (%zu of the arm), joins 0->1 %zu / 1->0 %zu "
+                                    "(today %zu / %zu)\n", served ? "served" : "plain", rank, p.what, v, R.s.size(), arm.size(),
+                            R.j01, R.j10, A.j01, A.j10);
+                }
+            }
+            if (served) {
+                rad_dev_free(m.pipe_cu_h, RAD_MEM_HOST_PINNED);
+                m.pipe_cu_h = nullptr;
+                m.pipe_cu_tried = false;
+            }
+        }
+        if (served) {
+            unsetenv("RADIANCE_FN4_X3CODES");
+            unsetenv("RADIANCE_FN4_GATHER_INV");
+            unsetenv("RADIANCE_FN4_P2X");
+            unsetenv("RADIANCE_FN4_SPHC");
+        }
+    }
+    CHECK_EQ(checked, 2 * 2 * 3 * 3);
 }
 
 /* qfn-on-ds lever EPS (Qwen loop round 98, QUEUE Q179's expert-parallel form; RADIANCE_FN4_EPSWAP=<file>): the served
