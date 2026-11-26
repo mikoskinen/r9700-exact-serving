@@ -1,5 +1,6 @@
 /* prefill.c -- the launch and scratch hooks of exl3r4d's M > 16 rows (rows.c, the prefill section). Owner: P5.
- * Plain C against the ABI: nothing allocated, nothing synchronised, no environment read (R6).
+ * Plain C against the ABI: nothing allocated, nothing synchronised, no environment read (R6) -- one exception, the scratch
+ * cap at start (lever X3S, pf_scratch_mb: a declare-time size, which no fn4 switch can change).
  *
  * THE FORM IS CHOSEN BY SLOTS PER EXPERT, NOT BY M. A band of M > 16 tokens holds two different workloads: a decode
  * step at C >= 5 with MTP depth 3 (M = 20..64; on the real model T = 200..640 rows over 512 experts, runs of a row
@@ -13,6 +14,8 @@
  * prefill form was not given the scratch its map and rows need, and RAD_E_SHAPE when the prep's rows would not be
  * addressable by the 32-bit lane offsets (T rows, or a chunk's under the scratch cap, x mats x K x 2 bytes >= 4 GiB). */
 #include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "exl3r4d_prefill.h"
@@ -192,12 +195,45 @@ static int64_t row_bytes(const Exl3Geom* g) { return (g->gate_up ? 2 : 1) * g->x
 static int64_t map_entries(const Exl3Geom* g, int64_t T) {
     return exl3r4d_pf_map_cap(T, g->n_expert, fm_of(g, run_form(g, T)));
 }
-/* THE SCRATCH CAP (EXL3R4D_PF_SCRATCH_MB): gate_up's map form chunked by row when T rows would not fit. A chunk is the
- * entries that START in R consecutive rows; its rows fit R + fm (an entry is at most fm rows), so the scratch holds
- * RMAX + fm rows whatever T is, and a launch takes the fewest chunks of at most RMAX rows, balanced (equal R). */
+/* qfn-on-ds lever X3S (Qwen loop round 104, QUEUE Q202): THE SCRATCH CAP AT START -- RADIANCE_FN4_X3SCR_MB=<MiB>, 8..240,
+ * replaces EXL3R4D_PF_SCRATCH_MB (46) for gate_up's map form; unset, empty or out of range = the build's value. R6's one
+ * exception, for a reason: the cap sizes the scratch this file asks for at declare (exl3r4d_pf_scratch) and every launch
+ * must chunk by the same value, so it cannot be an fn4 switch (those change between steps, a declared scratch cannot);
+ * the engine's rank threads share one process environment, so every rank reads the same value. Read once.
+ * WHY (q5co arm A stamps, card 0, the served 4,096-row piece, work/r104/kclass.py): under DRZ the chunk table puts the
+ * live rows -- [off[0], off[n_expert]), ~1/4 of T = M x top_k at expert parallelism 4 -- in the fewest chunks and leaves the
+ * rest of chunk_n = ceil(T / RMAX) EMPTY, each still a prep + GEMM launch with its barrier bit: at 46 MiB the P2S joint
+ * pass (T 40,960) runs 9 chunks, 2-3 live, = 584.6 empty launches a piece, 3.56 ms of card 0's path (1.33 ms of kernels +
+ * 2.23 ms of barrier gaps) in the experts' phase, where no push runs beside (X3P: the experts sit wholly on the prefill
+ * critical path). At 120 MiB: 4 chunks (chunk rows 10,240), 1-2 live; a ~1k-row MIXED pass (T <= 12,288) not chunked.
+ * The SAME BYTES: the map's entries are a function of off[], T, fm and cap (pf_map_build), never of the chunking; a chunk
+ * is whole entries (those starting in its rows), each entry's prep rows and GEMM tiles are today's from its chunk's
+ * rbase. The scratch asked grows to ~the cap (+ the map): the arena's scratch is the max over the program's ops (121.88
+ * MiB on the served start, q5co), so a cap below that costs no VRAM. */
+static int pf_scratch_mb(void) {
+    static volatile int v = -1;
+    if (v >= 0) return v;
+    int x = EXL3R4D_PF_SCRATCH_MB;
+    const char* e = getenv("RADIANCE_FN4_X3SCR_MB");
+    if (e && *e) {
+        char* end = NULL;
+        const long n = strtol(e, &end, 10);
+        if (end != e && *end == 0 && n >= 8 && n <= 240) x = (int)n;
+        else fprintf(stderr, "exl3r4d: lever X3S: RADIANCE_FN4_X3SCR_MB=%s is not 8..240 (MiB): the build's %d MiB\n", e,
+                     (int)EXL3R4D_PF_SCRATCH_MB);
+    }
+    if (__sync_bool_compare_and_swap(&v, -1, x) && x != EXL3R4D_PF_SCRATCH_MB)
+        fprintf(stderr, "exl3r4d: lever X3S: gate_up's map form chunks its prep rows at %d MiB of scratch (RADIANCE_FN4_X3SCR_MB; "
+                        "the build's %d MiB)\n", x, (int)EXL3R4D_PF_SCRATCH_MB);
+    return v;
+}
+/* THE SCRATCH CAP (EXL3R4D_PF_SCRATCH_MB, lever X3S above): gate_up's map form chunked by row when T rows would not fit. A
+ * chunk is the entries that START in R consecutive rows; its rows fit R + fm (an entry is at most fm rows), so the scratch
+ * holds RMAX + fm rows whatever T is, and a launch takes the fewest chunks of at most RMAX rows, balanced (equal R). */
 static int64_t chunk_rmax(const Exl3Geom* g, int64_t T, int run) {   /* 0: not chunked */
-    const int64_t fm = fm_of(g, run), cap = (int64_t)EXL3R4D_PF_SCRATCH_MB << 20, rb = row_bytes(g);
-    if (EXL3R4D_PF_SCRATCH_MB <= 0 || run || !g->gate_up || rot_am(am_of(g, run)) || T * rb <= cap) return 0;
+    const int mb = pf_scratch_mb();
+    const int64_t fm = fm_of(g, run), cap = (int64_t)mb << 20, rb = row_bytes(g);
+    if (mb <= 0 || run || !g->gate_up || rot_am(am_of(g, run)) || T * rb <= cap) return 0;
     const int64_t R = cap / rb - fm;
     return R < fm ? fm : R;
 }
