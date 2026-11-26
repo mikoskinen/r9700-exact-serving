@@ -31,9 +31,20 @@
  *                               lent slot takes it back synchronously before anything is evicted. Unset = today's program.
  *   RADIANCE_KVRAM_LEND_KEEP=N  lever KSL: tokens of free slots the slot cache keeps in hand below the loan (default 0 = two
  *                               prefill chunks)
+ *   RADIANCE_KVRAM_ORPHAN_DROP=1  VRAM audit 26.11. (track K): a sequence's resident blocks are cleared when it ends instead of
+ *                               kept in their slots as orphans (the prefix cache may still hold the blocks: a hit promotes
+ *                               them again from the mirror), so the slots go back free -- under lever KSL to the loan's spare.
+ *                               The leader / one process decides (the follower follows the records). Unset = orphans, today.
+ *   RADIANCE_KVRAM_LEND_PAIR=1  VRAM audit 26.11. (track K): lever KSL on a two-node pipeline too (both nodes, with
+ *                               RADIANCE_KVRAM_LEND=1; the rendezvous compares it): the leader plans lowest first and lends its
+ *                               ranks' free top slots as one process does; the follower mirrors the leader's records
+ *                               (residency.h FOLLOW mode), lends its ranks' free top slots and drains its slabs below every
+ *                               slot a list promotes into before applying it. No KV block moves; unset = today (refused on a
+ *                               pipeline with a warning).
  *   RADIANCE_KVRAM_TEST_MUT=K   tests only: 1 skip a promotion's copy, 2 skip the clear of freed
  *                               blocks, 3 the writer skips the mirror (libref), 4 the follower skips
- *                               the leader's records (negative controls)
+ *                               the leader's records (negative controls); 5 (VRAM audit 26.11. track K) the follower
+ *                               skips its slab drain before a list under RADIANCE_KVRAM_LEND_PAIR=1
  */
 #pragma once
 #include <cstdint>
@@ -51,6 +62,8 @@ struct KvramKnobs {
     int     test_mut = 0;
     bool    lend = false;          /* lever KSL: RADIANCE_KVRAM_LEND=1 */
     int64_t lend_keep = 0;         /* lever KSL: RADIANCE_KVRAM_LEND_KEEP tokens (0: two prefill chunks) */
+    bool    lend_pair = false;     /* VRAM audit 26.11. (track K): RADIANCE_KVRAM_LEND_PAIR=1 */
+    bool    orphan_drop = false;   /* VRAM audit 26.11. (track K): RADIANCE_KVRAM_ORPHAN_DROP=1 */
 };
 
 /* Read once from the environment. */

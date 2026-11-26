@@ -513,6 +513,12 @@ private:
     int  kvram_configure();   /* after the carve: mirrors, maps, the kernel libraries' table, the residency plan */
     int  kvram_slot_agree(int64_t* tokens);   /* tp8 pair: both nodes the smaller slot cache (net kKvramCap) */
     void kvram_verify(const char* when);
+    /* VRAM audit 26.11. (track K, RADIANCE_KVRAM_LEND_PAIR=1): lever KSL's loan tick on a pipeline node, where loan_tick lends
+     * nothing (a pipeline node lends no KV, lending_ stays false): the leader from its plan, the follower from the records it
+     * followed; the mark first when the loan grows, the slabs first when it shrinks. The step thread, rank threads parked. */
+    void kvram_pair_lend_tick();
+    uint64_t kvram_lend_last_ns_ = 0;
+    int64_t  kvram_follow_bad_ = 0, kvram_follow_checked_ = 0;   /* the follower's view vs its card's maps (verify) */
     KvramResidency kvram_;
     std::vector<int32_t> kvram_words_[RAD_PP_MAX_LANES];
     int64_t kvram_steps_ = 0, kvram_bad_ = 0, kvram_verified_ = 0;
