@@ -2976,9 +2976,9 @@ TEST(a_slow_issue_line_names_the_issues_and_serves_one_process_tokens) {
 
 /* tp8 loop D144 (DECODE round 118; VRAM audit 26.11. finding 2): RADIANCE_PP_EXPERTS_FIRST=1 on both nodes takes the VRAM budget's
  * no-lender split on a pipeline node (experts first, the KV cache one --max-model-len sequence or what is left), since a pipeline
- * node's cache lends nothing. The host backend has no virtual memory (its budget never had a lender) and the llama stand-in no
- * experts, so the claims are the wiring: each node names the rule at start ('nothing to change here' on this device), a 2-lane
- * W(1,3) pair serves one process's tokens with it, and without it no node prints the line. */
+ * node's cache lends nothing. The host backend's device has virtual memory, so its budget took the lender branch and the rule
+ * acts here ('taken'); the llama stand-in has no experts, so the split itself is the both-fit one either way. Claims: each node
+ * names the rule at start, a 2-lane W(1,3) pair serves one process's tokens with it, and without it no node prints the line. */
 TEST(d144_experts_first_on_a_pipeline_node_is_named_and_serves_one_process_tokens) {
     REQUIRE(world().ok);
     const std::vector<int32_t> p = prompt_ids(1441, 300);
@@ -3006,7 +3006,8 @@ TEST(d144_experts_first_on_a_pipeline_node_is_named_and_serves_one_process_token
             const size_t at = lg.find("two-node pipeline: RADIANCE_PP_EXPERTS_FIRST=1 (tp8 loop D144)");
             CHECK_EQ(at != std::string::npos, on);
             if (at != std::string::npos) {
-                CHECK(lg.find("nothing to change here: the budget had no lender on this device", at) != std::string::npos);
+                /* the host backend's fake device has virtual memory (VMem::supported), so its budget had a lender: the rule acts */
+                CHECK(lg.find("(taken: the budget had sized the cache as a lender", at) != std::string::npos);
                 fprintf(stderr, "    D144 %s\n", lg.substr(at, lg.find('\n', at) - at).c_str());
             }
         }
