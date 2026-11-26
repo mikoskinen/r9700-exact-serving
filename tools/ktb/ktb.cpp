@@ -88,6 +88,23 @@ extern "C" int r4d_mxf_gemm(const void* A, const float* As, long lda, int sld, c
                             const int* items, int cap, void* Y, long ldy, int N0, int N1, int K0, int K1, int topk, int gather, int parts,
                             int ttmax, int nw, int pf, int wpol, int xpf, int mode, int db3, int epi, long stream);
 extern "C" int r4d_mxf_subtest(void);
+/* kt-mxf2-1126 (round 2): r4d_mxf_gemm2 (fuse / waves), the quant + items launch, the served swiglu_clamped_quant (bench copy) */
+extern "C" int r4d_mxf_gemm2(const void* A, const float* As, long lda, int sld, const void* const* W, const int* sorted, const int* off,
+                             const int* items, int cap, void* Y, long ldy, int N0, int N1, int K0, int K1, int topk, int gather, int parts,
+                             int ttmax, int nw, int pf, int wpol, int xpf, int mode, int db3, int epi, int fuse, int waves, void* Hq, float* Hs,
+                             long ldq, int sldq, float limit, long stream);
+extern "C" int r4d_mxf_quant_items(const void* x, void* q, float* s, int M, int K, const int* off, int nE, int RB, int* items, int cap, long stream);
+extern "C" int r4d_mxf_chain_dec(const void* x, int M, int K, void* aq, float* as, const void* const* Wg, const void* const* Wd, const int* sorted,
+                                 const int* off, int nE, int topk, int* items, int cap, void* Hq, float* Hs, long ldq, int sldq, void* Y, long ldy,
+                                 int N0g, int N1g, int K0d, int K1d, int Nd, int db3, float limit, int* sync, int epoch, long stream);
+extern "C" int r4d_mxf_swq_ref(const void* gu, long gp, int M, int n, void* q, long qp, float* s, long sp, float limit, long stream);
+/* round 2 forms "mxg[d][Q][S][B][x<mode>]": the round-2 rule -- d 3-bit d plane; by default the quant + items launch, the fused
+ * SwiGLU + quant gate_up epilogue (decode: 8 waves x 1 gate + 1 up tile; prefill: 4 waves x 2 + 2) and 128-row items at prefill;
+ * Q / S / B switch one of them off. --swq: the unfused fp8 chains (a8, a8j, mxf*, mxg..S) run the served swiglu_clamped_quant on
+ * their own gate_up output as the down call's quantiser (the engine's op) instead of quantising random bf16 rows. */
+static int g_r2 = 0, g_r2_qi = 1, g_r2_fuse = 1, g_r2_big = 1, g_swq = 0, g_r2_w8 = 0, g_r2_xl = 0, g_r2_bm = 0, g_r2_chain = 0;   /* C: decode chain in one launch */
+static void* g_mxftab3m[12][2];   /* round 2: the 3-bit d plane with bundle-major code records */   /* W: the prefill fused gate_up on 8 waves x 2 tiles */
+static const float kSwigluLimit = 10.0f;   /* DeepSeek V4.1 swiglu_limit (deepseek41.cpp default 10) */
 static int g_mxf = 0, g_mxf_rule = 0, g_mxf_tt = 4, g_mxf_nw = 2, g_mxf_pf = 2, g_mxf_pol = 0, g_mxf_xpf = 1, g_mxf_mode = 0;
 static int g_mxf_tt_pf = 4, g_mxf_nw_pf = 4, g_mxf_pf_pf = 2, g_mxf_pol_pf = 0, g_mxf_xpf_pf = 0;   /* the rule's prefill-height form
                                                                         * (F4n4p2ls: 4x4 tiles, temporal weights, activations at the bundle start) */
@@ -272,9 +289,54 @@ struct Call {          /* one (stage, projection) launch */
     int w4n[3] = { 0, 0, 0 };
     int* mxitems = nullptr;   /* kt-mxf: the stage's work list (built by its gate_up call, read by its down call) */
     int mxcap16 = 0;
+    struct Call* dn = nullptr;   /* round 2: a gate_up call's down call (the fused epilogue writes its aq / as) */
+    void* guy = nullptr;         /* round 2: a down call's gate_up output (--swq) */
+    struct Call* gup = nullptr;  /* round 2: a down call's gate_up call (the one-launch decode chain) */
+    int* mxsync = nullptr;       /* round 2: the chain's device counters (a stage; zero between launches) */
+    int mxepoch = 0;             /* round 2: the chain's launch epoch (a stage) */
+    /* round 2: the down call's quantiser -- --swq: the served swiglu_clamped_quant on this stage's gate_up output; else the bench's
+     * stand-in (r4d_quant_act_fp8 on this call's bf16 rows) */
+    int quant_down(hipStream_t s) {
+        if (g_swq && guy) return r4d_mxf_swq_ref(guy, (long)kProj[0].N, (int)AR, (int)K, aq, (long)K, (float*)as, (long)(K / 128), kSwigluLimit, (long)(uintptr_t)s);
+        return r4d_quant_act_fp8((long)(uintptr_t)ts[0].data, (long)(uintptr_t)aq, (long)(uintptr_t)as, (int)AR, (int)K, 0, 0, 0, (long)(uintptr_t)s);
+    }
     int launch(hipStream_t s) {
+        if (g_mxf && g_r2) {   /* round 2 rule */
+            const int64_t TR = (int64_t)rt.sorted.size();
+            const bool dec = TR <= (int64_t)g_mxf_dec_rows * kE;
+            int tt = 4, nw = 4, pf = 2, pol = 0, xpf = 0, waves = 4;
+            if (dec) { tt = 4; nw = 2; pol = 1; xpf = 1; }
+            else if (g_r2_big) tt = 8;
+            const int RB = 16 * tt, cap = r4d_mxf_items_cap((int)kE, (int)TR, RB);
+            if (dec && g_r2_chain && g_r2_fuse && g_etp) {   /* the whole decode chain in the down call's one launch; the gate_up call is empty */
+                if (p == 0) return 0;
+                Call& g = *gup;
+                return r4d_mxf_chain_dec(g.ts[0].data, (int)g.AR, (int)g.K, g.aq, (float*)g.as, (const void* const*)(g_r2_bm ? g_mxftab3m : g_mxf_db3 ? g_mxftab3 : g_mxftab)[stage][0],
+                                         (const void* const*)(g_r2_bm ? g_mxftab3m : g_mxf_db3 ? g_mxftab3 : g_mxftab)[stage][1], (const int*)ts[2].data, (const int*)ts[3].data,
+                                         (int)kE, (int)kTopK, g.mxitems, cap, aq, (float*)as, (long)K, (int)(K / 128), ts[4].data, (long)N,
+                                         (int)(2 * g_W[0]), (int)(2 * g_W[1]), (int)g_W[0], (int)g_W[1], (int)N, g_mxf_db3 | (g_r2_bm ? 2 : 0), kSwigluLimit, g.mxsync,
+                                         ++g.mxepoch, (long)(uintptr_t)s);
+            }
+            const bool fz = g_r2_fuse && p == 0;
+            if (p == 0) {
+                if (g_r2_qi) { const int r = r4d_mxf_quant_items(ts[0].data, aq, (float*)as, (int)AR, (int)K, (const int*)ts[3].data, (int)kE, RB, mxitems, mxcap16, (long)(uintptr_t)s); if (r) return r; }
+                else {
+                    int r = r4d_quant_act_fp8((long)(uintptr_t)ts[0].data, (long)(uintptr_t)aq, (long)(uintptr_t)as, (int)AR, (int)K, 0, 0, 0, (long)(uintptr_t)s);
+                    if (r) return r;
+                    r = r4d_mxf_items((const int*)ts[3].data, (int)kE, RB, mxitems, mxcap16, (long)(uintptr_t)s); if (r) return r;
+                }
+            } else if (!g_r2_fuse) { const int r = quant_down(s); if (r) return r; }
+            if (fz) { waves = (dec || g_r2_w8) ? 8 : 4; nw = (dec || g_r2_w8) ? 2 : 4; }
+            if (!dec && g_r2_xl) waves |= 256;
+            const int N0 = (int)(g_etp ? (p == 0 ? 2 * g_W[0] : N) : N), N1 = (int)(g_etp ? (p == 0 ? 2 * g_W[1] : N) : N);
+            const int K0 = (int)(g_etp ? (p == 0 ? K : g_W[0]) : K), K1 = (int)(g_etp ? (p == 0 ? K : g_W[1]) : K);
+            return r4d_mxf_gemm2(aq, (const float*)as, (long)K, (int)(K / 128), (const void* const*)(g_r2_bm ? g_mxftab3m : g_mxf_db3 ? g_mxftab3 : g_mxftab)[stage][p], (const int*)ts[2].data,
+                                 (const int*)ts[3].data, mxitems, cap, ts[4].data, (long)N, N0, N1, K0, K1, (int)kTopK, p == 0 ? 1 : 0, p == 0 ? 2 : 1,
+                                 tt, nw, pf, pol, xpf, g_mxf_mode, g_mxf_db3 | (g_r2_bm ? 2 : 0), 0, fz ? 1 : 0, waves, fz ? dn->aq : nullptr, fz ? (float*)dn->as : nullptr,
+                                 fz ? (long)dn->K : 0L, fz ? (int)(dn->K / 128) : 0, kSwigluLimit, (long)(uintptr_t)s);
+        }
         if (g_mxf) {   /* kt-mxf: the served fp8 quantiser (unchanged) + the work list (gate_up) + the MXF GEMM */
-            const int rc = r4d_quant_act_fp8((long)(uintptr_t)ts[0].data, (long)(uintptr_t)aq, (long)(uintptr_t)as, (int)AR, (int)K, 0, 0, 0,
+            const int rc = p == 1 ? quant_down(s) : r4d_quant_act_fp8((long)(uintptr_t)ts[0].data, (long)(uintptr_t)aq, (long)(uintptr_t)as, (int)AR, (int)K, 0, 0, 0,
                                              (long)(uintptr_t)s);
             if (rc) return rc;
             const int64_t TR = (int64_t)rt.sorted.size();
@@ -307,7 +369,7 @@ struct Call {          /* one (stage, projection) launch */
         }
         if (g_a8) {
             if (g_a8 != 2) {
-                const int rc = (g_i8 ? r4d_quant_act_i8 : r4d_quant_act_fp8)((long)(uintptr_t)ts[0].data, (long)(uintptr_t)aq,
+                const int rc = (p == 1 && g_swq && !g_i8) ? quant_down(s) : (g_i8 ? r4d_quant_act_i8 : r4d_quant_act_fp8)((long)(uintptr_t)ts[0].data, (long)(uintptr_t)aq,
                                                  (long)(uintptr_t)as, (int)AR, (int)K, 0, 0, 0, (long)(uintptr_t)s);
                 if (rc) return rc;
             }
@@ -404,6 +466,44 @@ static int rule_b_check(Call& c, hipStream_t s, const std::vector<uint8_t>& y0, 
             for (int64_t i = 0; i < TR; ++i) std::memcpy(&xp[(size_t)(i * K)], &hx[(size_t)(pi[(size_t)i] * K)], (size_t)K * 2);
         }
         std::vector<uint8_t> o; run(so, asort ? &xp : nullptr, o);
+        for (int64_t i = 0; i < TR; ++i) {
+            if (so[(size_t)i] < 0) continue;
+            ++*rows;
+            if (std::memcmp(&o[(size_t)(i * N * 2)], &y0[(size_t)(pi[(size_t)i] * N * 2)], (size_t)N * 2)) { ++fail; break; }
+        }
+    }
+    return fail;
+}
+
+/* round 2: rule B over a stage's chain (gate_up -> [SwiGLU + quant] -> down), for the fused forms and --swq: both calls run with
+ * the same permuted slot list -- (1) repeat, (2) each expert's rows reversed, (3) reversed + every 3rd live slot dropped -- and
+ * each surviving down row must equal its slot's row of the first run, byte for byte. */
+static int rule_b_chain(Call& g, Call& d, hipStream_t s, const std::vector<uint8_t>& y0, long long* rows) {
+    const int64_t TR = (int64_t)d.rt.sorted.size(), N = kProj[1].N;
+    int fail = 0;
+    auto run = [&](const std::vector<int32_t>& so, std::vector<uint8_t>& out) {
+        void* gso = g.ts[2].data; void* dso = d.ts[2].data;
+        void* nso = nullptr;
+        CK(hipMalloc(&nso, (size_t)TR * 4)); CK(hipMemcpy(nso, so.data(), (size_t)TR * 4, hipMemcpyHostToDevice));
+        g.ts[2].data = nso; d.ts[2].data = nso; g.a.t = g.ts.data(); d.a.t = d.ts.data();
+        CK(hipMemsetAsync(d.y, 0xff, d.ybytes, s));
+        g.launch(s); d.launch(s); CK(hipStreamSynchronize(s));
+        out.resize(d.ybytes); CK(hipMemcpy(out.data(), d.y, d.ybytes, hipMemcpyDeviceToHost));
+        g.ts[2].data = gso; d.ts[2].data = dso; g.a.t = g.ts.data(); d.a.t = d.ts.data();
+        hipFree(nso);
+    };
+    { std::vector<uint8_t> o; run(d.rt.sorted, o); if (o != y0) ++fail; *rows += TR; }
+    std::vector<int64_t> pi((size_t)TR);
+    for (int64_t i = 0; i < TR; ++i) pi[(size_t)i] = i;
+    for (int64_t e = 0; e + 1 < (int64_t)d.rt.off.size(); ++e) {
+        const int64_t a = d.rt.off[(size_t)e], b = d.rt.off[(size_t)e + 1];
+        for (int64_t i = a; i < b; ++i) pi[(size_t)i] = a + (b - 1 - i);
+    }
+    for (int variant = 0; variant < 2; ++variant) {
+        std::vector<int32_t> so((size_t)TR);
+        for (int64_t i = 0; i < TR; ++i) so[(size_t)i] = d.rt.sorted[(size_t)pi[(size_t)i]];
+        if (variant == 1) { int64_t k = 0; for (int64_t i = 0; i < TR; ++i) if (so[(size_t)i] >= 0 && (k++ % 3) == 2) so[(size_t)i] = -1; }
+        std::vector<uint8_t> o; run(so, o);
         for (int64_t i = 0; i < TR; ++i) {
             if (so[(size_t)i] < 0) continue;
             ++*rows;
@@ -572,6 +672,20 @@ static bool parse_form(const std::string& n0, Form* f) {
             return false;
         }
     }
+    if (n.size() >= 3 && n.compare(0, 3, "mxg") == 0) {   /* round 2: mxg[d][Q][S][B][x<mode>] */
+        f->on = -22; f->h = -1; f->grid = 0; f->wn = 0; f->r = 0;
+        size_t q = 3;
+        if (q < n.size() && n[q] == 'd') { f->grid |= 8; ++q; }
+        for (; q < n.size(); ++q) {
+            if (n[q] == 'Q') f->r |= 1; else if (n[q] == 'S') f->r |= 2; else if (n[q] == 'B') f->r |= 4; else if (n[q] == 'W') f->r |= 8;
+            else if (n[q] == 'L') f->r |= 16;
+            else if (n[q] == 'M') f->r |= 32;
+            else if (n[q] == 'C') f->r |= 64;   /* decode heights: quant + items + gate_up (fused) + down in ONE launch */   /* bundle-major code records (the packer's other record order) */   /* the 64-row prefill form with the activations through LDS (XL; implies B) */
+            else if (n[q] == 'x') { f->wn = std::atoi(n.c_str() + q + 1); break; }
+            else return false;
+        }
+        return true;
+    }
     if (n.size() >= 3 && n.compare(0, 3, "mxf") == 0 && n.find_first_not_of("de", 3) == std::string::npos) {   /* kt-mxf: the height rule, [d] 3-bit d plane, [e] LDS epilogue */
         f->on = -21; f->h = -1; f->grid = (n.find('d', 3) != std::string::npos ? 8 : 0) | (n.find('e', 3) != std::string::npos ? 16 : 0); return true;
     }
@@ -649,8 +763,10 @@ static bool parse_form(const std::string& n0, Form* f) {
     return false;
 }
 static void apply_form(const Form& f) {
-    g_mxf = f.on == -21;
-    if (g_mxf) {
+    g_mxf = f.on == -21 || f.on == -22;
+    g_r2 = f.on == -22;
+    if (g_r2) { g_mxf_rule = 1; g_mxf_mode = f.wn; g_mxf_db3 = (f.grid & 8) ? 1 : 0; g_mxf_epi = 0; g_r2_qi = !(f.r & 1); g_r2_fuse = !(f.r & 2); g_r2_big = !(f.r & 4); g_r2_w8 = (f.r & 8) ? 1 : 0; g_r2_xl = (f.r & 16) ? 1 : 0; if (g_r2_xl) g_r2_big = 0; g_r2_bm = (f.r & 32) ? 1 : 0; g_r2_chain = (f.r & 64) ? 1 : 0; }
+    else if (g_mxf) {
         g_mxf_rule = f.h < 0; g_mxf_mode = f.wn; g_mxf_db3 = (f.grid & 8) ? 1 : 0; g_mxf_epi = (f.grid & 16) ? 1 : 0;
         if (!g_mxf_rule) { g_mxf_tt = f.h; g_mxf_nw = f.r; g_mxf_pf = f.mt; g_mxf_pol = f.grid & 3; g_mxf_xpf = (f.grid & 4) ? 0 : 1; }
     }
@@ -707,6 +823,7 @@ int main(int argc, char** argv) {
         else if (a == "--wfile-whole") { g_whole = 1; wfw = 2304; }
         else if (a == "--subtest") { const int b = r4d_mxf_subtest(); std::printf("MXF subtest (every e4m3 byte through fp8 WMMA x identity): %s (%d of 256 wrong)\n", b == 0 ? "EXACT" : "FAIL", b); if (b) return 1; }
         else if (a == "--xh") g_xh = 1;
+        else if (a == "--swq") g_swq = 1;
         else if (a == "--mxfcheck") g_mxfchk = 1;
         else if (a == "--mxf-dec") { if (std::sscanf(nx().c_str(), "%d,%d,%d,%d,%d,%d", &g_mxf_tt_dec, &g_mxf_nw_dec, &g_mxf_pf_dec, &g_mxf_pol_dec, &g_mxf_xpf_dec, &g_mxf_dec_rows) < 5) return 2; }
         else if (a == "--mxf-pf") { if (std::sscanf(nx().c_str(), "%d,%d,%d,%d,%d", &g_mxf_tt_pf, &g_mxf_nw_pf, &g_mxf_pf_pf, &g_mxf_pol_pf, &g_mxf_xpf_pf) < 5) return 2; }
@@ -928,10 +1045,11 @@ int main(int argc, char** argv) {
             }
         }
 
-    bool want_mxf = false, want_mxf3 = false;
-    for (auto& f : fl) { want_mxf |= f.on == -21 && !(f.grid & 8); want_mxf3 |= f.on == -21 && (f.grid & 8); }
-    for (int db3 = 0; db3 < 2; ++db3) {   /* kt-mxf: each stage's canonical planes packed into MXF records on the device (its own copy a stage) */
-        if (!(db3 ? want_mxf3 : want_mxf)) continue;
+    bool want_mxf = false, want_mxf3 = false, want_mxf3m = false;
+    for (auto& f : fl) { want_mxf |= (f.on == -21 || f.on == -22) && !(f.grid & 8); want_mxf3 |= (f.on == -21 || (f.on == -22 && !(f.r & 32))) && (f.grid & 8); want_mxf3m |= f.on == -22 && (f.grid & 8) && (f.r & 32); }
+    for (int db3 = 0; db3 < 4; ++db3) {   /* kt-mxf: each stage's canonical planes packed into MXF records on the device (its own copy a stage); 3 = 3-bit d, bundle-major */
+        if (db3 == 2) continue;
+        if (!(db3 == 3 ? want_mxf3m : db3 ? want_mxf3 : want_mxf)) continue;
         double tb = 0;
         void* scratch = nullptr; CK(hipMalloc(&scratch, 8192));
         for (int st = 0; st < stages; ++st)
@@ -948,11 +1066,11 @@ int main(int argc, char** argv) {
                     CK(hipDeviceSynchronize());
                     tab[(size_t)e] = d;
                 }
-                void** tabp = db3 ? &g_mxftab3[st][p] : &g_mxftab[st][p];
+                void** tabp = db3 == 3 ? &g_mxftab3m[st][p] : db3 ? &g_mxftab3[st][p] : &g_mxftab[st][p];
                 CK(hipMalloc(tabp, (size_t)kE * 8)); CK(hipMemcpy(*tabp, tab.data(), (size_t)kE * 8, hipMemcpyHostToDevice));
             }
         CK(hipFree(scratch));
-        std::printf("MXF records (%s d plane): %.1f MB over %d stages = %.1f MB a stage, all %lld experts\n", db3 ? "3-bit" : "8-bit", tb / 1e6, stages,
+        std::printf("MXF records (%s d plane): %.1f MB over %d stages = %.1f MB a stage, all %lld experts\n", db3 == 3 ? "3-bit, bundle-major" : db3 ? "3-bit" : "8-bit", tb / 1e6, stages,
                     tb / 1e6 / stages, (long long)kE);
     }
     bool want_w4 = false;
@@ -1100,7 +1218,7 @@ int main(int argc, char** argv) {
                             c.w4n[mi] = (int)wk.size();
                             if (!wk.empty()) { CK(hipMalloc(&c.w4work[mi], wk.size() * sizeof(int2))); CK(hipMemcpy(c.w4work[mi], wk.data(), wk.size() * sizeof(int2), hipMemcpyHostToDevice)); }
                         }
-                    if (want_mxf || want_mxf3) {   /* kt-mxf: one work-list buffer a stage, sized for 16-row blocks (the largest list) */
+                    if (want_mxf || want_mxf3 || want_mxf3m) {   /* kt-mxf: one work-list buffer a stage, sized for 16-row blocks (the largest list) */
                         c.mxcap16 = r4d_mxf_items_cap((int)kE, (int)TR, 16);
                         if (p == 0) CK(hipMalloc((void**)&c.mxitems, (size_t)(2 + 2 * c.mxcap16) * 4));
                         else c.mxitems = calls.back().mxitems;
@@ -1112,6 +1230,11 @@ int main(int argc, char** argv) {
                 calls.push_back(std::move(c));
             }
         for (auto& c : calls) { c.a.t = c.ts.data(); c.a.p = c.ps.data(); }
+        for (size_t i = 0; i + 1 < calls.size(); ++i)   /* round 2: a stage's gate_up -> down links */
+            if (calls[i].p == 0 && calls[i + 1].p == 1 && calls[i].stage == calls[i + 1].stage) {
+                calls[i].dn = &calls[i + 1]; calls[i + 1].guy = calls[i].y; calls[i + 1].gup = &calls[i];
+                if (want_a8 && !calls[i].mxsync) { const size_t nb = (size_t)(4 + 2 * (calls[i].mxcap16 + 64)) * 4; CK(hipMalloc((void**)&calls[i].mxsync, nb)); CK(hipMemset(calls[i].mxsync, 0, nb)); }
+            }
         if (model == "main" || g_ep) std::printf("== tokens %lld (main model rows, %lld slots%s):", (long long)tk, (long long)(tk * kTopK), g_ep ? ", EP rank's 96 whole experts" : "");
         else std::printf("== tokens %lld (%lld sequences x 5):", (long long)tk, (long long)(tk / 5));
         for (int st = 0; st < stages; ++st) std::printf(" stage %d live %lld experts, %lld slots, run max %lld;", st, (long long)rts[(size_t)st].experts, (long long)rts[(size_t)st].live, (long long)rts[(size_t)st].rmax);
@@ -1152,7 +1275,8 @@ int main(int argc, char** argv) {
                                                             dlog[std::min(r4d_dispatch_n, 16) - 1], r4d_dispatch_n);
                 CK(hipStreamSynchronize(s));
                 if (rc != 0) { std::printf("  %s: call %zu rc %d\n", f.name.c_str(), i, rc); same = false; continue; }
-                if (g_mxf) formdesc = "kt-mxf MXF (fragment-order release bytes, fp8 WMMA, no LDS operands)";
+                if (g_r2) formdesc = std::string("kt-mxf2 MXF round-2 rule (") + (g_r2_qi ? "quant+items one launch" : "quant, items") + (g_r2_fuse ? ", SwiGLU+quant fused in gate_up" : "") + (g_r2_big ? ", 128-row items at prefill" : "") + ")";
+                else if (g_mxf) formdesc = "kt-mxf MXF (fragment-order release bytes, fp8 WMMA, no LDS operands)";
                 else if (g_w4) formdesc = "kernel-team W4A8 INT4 (synthetic weights)";
                 else if (g_a8) { formdesc = g_a8 == 3 ? "r4d_quant_act_fp8 only" : f.on == -13 ? "iu8 twin, pinned form" : f.on == -12 ? "iu8 twin (r4d_rad_moe_mxfp4, int8 activations)" : f.on == -8 ? "moe_gemm_mxfp4a8, pinned form" : "moe_gemm_mxfp4a8 (r4d_rad_moe_mxfp4)"; }
                 else {
@@ -1164,6 +1288,9 @@ int main(int argc, char** argv) {
                 CK(hipMemcpy(got.data(), calls[i].y, calls[i].ybytes, hipMemcpyDeviceToHost));
                 if (calls[i].p == 0) prev_got = got;
                 if (g_i8 && g_i8check && calls[i].stage == 0) check_i8(calls[i], got, &chk);
+                const bool fzg = g_r2 && g_r2_fuse && calls[i].p == 0;   /* round 2: a fused gate_up writes no bf16 output (its h is the down call's input) */
+                const bool chainb = calls[i].p == 1 && i > 0 && ((g_r2 && g_r2_fuse) || (g_swq && !g_i8 && (g_mxf || g_a8)));
+                if (fzg) { hashes += " (fused)"; continue; }
                 if (g_mxf && g_mxf_mode == 0) {   /* kt-mxf: vs the first MXF arm (bytes), vs the a8 arm (values), host check, cross-height */
                     const size_t nv = (size_t)(calls[i].rt.live * kProj[calls[i].p].N);
                     if (g_mxf_mode == 0) {
@@ -1197,7 +1324,12 @@ int main(int argc, char** argv) {
                     diff_stats(ref[i], got, &dst, (size_t)(calls[i].rt.live * kProj[calls[i].p].N));
                     diff_stats(ref[i], got, &dstp[calls[i].p], (size_t)(calls[i].rt.live * kProj[calls[i].p].N));
                 }
-                if (f.on != 0 && g_rb && g_a8 != 2) rb_fail += rule_b_check(calls[i], s, got, &rbn);
+                if (f.on != 0 && g_rb && g_a8 != 2) {
+                    rb_fail += chainb ? rule_b_chain(calls[i - 1], calls[i], s, got, &rbn) : rule_b_check(calls[i], s, got, &rbn);
+                    /* round 2: rule_b_check leaves its last (permuted) run in the call's output; a --swq down call reads the gate_up
+                     * output, so the gate_up call runs once more with the stage's own routing */
+                    if (!chainb && g_swq && calls[i].p == 0 && calls[i].dn) { calls[i].launch(s); CK(hipStreamSynchronize(s)); }
+                }
             }
             /* timing: passes back to back, an event before each call */
             const size_t nc = calls.size();
