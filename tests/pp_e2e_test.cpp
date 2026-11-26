@@ -677,7 +677,10 @@ TEST(a_follower_with_a_smaller_cache_caps_the_leaders_and_the_recording_holds) {
     const std::vector<std::string> big = { "--max-model-len", "65536" };
     const std::string ref = record_single(d / "single", big);
     REQUIRE(!ref.empty());
-    const PipeRun pr = record_pipeline(d / "pp", "0,2", { "RADIANCE_HOST_VRAM_MIB=120" }, big, big);
+    /* VRAM audit 26.11. (74e4dc2b, lever VEF): a KV token cap below --max-model-len now stops the start unless
+     * RADIANCE_KV_CAP_SHORT_OK=1 -- this case caps on purpose, so both nodes take it (tp8 loop D149, DECODE round 121) */
+    const PipeRun pr = record_pipeline(d / "pp", "0,2", { "RADIANCE_HOST_VRAM_MIB=120", "RADIANCE_KV_CAP_SHORT_OK=1" }, big, big,
+                                       { "RADIANCE_KV_CAP_SHORT_OK=1" });
     CHECK_EQ(pr.leader, 0);
     CHECK_EQ(pr.follower, 0);
     /* Review F1: both cap before the carve, at the follower's count, and rendezvous 2 found every
@@ -6496,6 +6499,135 @@ TEST(bg_room_batches_newcomers_and_serves_one_process_tokens) {
     CHECK(b2_all > 0);
 }
 
+/* tp8 loop D146 (lever BGC = RADIANCE_PP_BG_ROOM / fn4 pp_bg_room + 1048576 x K): bg_room_set's four decoders + five 600-800-row
+ * newcomers 40 ms apart at 2112 rows a step (shared budget 1088: one newcomer a BG step without a room) -- with TWO BG lanes the room
+ * alone batches nothing (bg_room_batches_newcomers' 4-lane arm: a free BG lane takes the next newcomer); with K 1 a newcomer that
+ * arrives while a BG lane is busy joins that lane's next step. Arms: 4 lanes BG 2 W(1,3) (the wrap-around cut) room 2112 alone (the
+ * control), + K 1 at start, + K 1 POSTed in process at W(0,2), 3 lanes BG 1 W(2,3) with K 1 (one BG lane: nothing to reorder), 2 lanes
+ * BG 1 W(1,3) with K 1; every request's tokens = one process's; the start line named; the run's BG-steps line carries BGC's counts
+ * (a BGC arm with two BG lanes: lends with K busy > 0, of them to a busy lane > 0); batched steps counted, claimed > 0 over the two
+ * K-1 two-BG-lane arms. Then the KL recording at 4 lanes BG 2 W(1,3) with K 1 = one process's. */
+TEST(d146_bgc_batches_newcomers_on_two_bg_lanes_and_serves_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "10", "--max-num-batched-tokens", "2112", "--max-model-len", "2048",
+                                           "--prefill-span", "2", "--checkpoint-interval", "1024" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", ext));
+        ref = bg_room_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    struct Arm { int lanes; const char* cut; const char* bg; int room; bool post; };
+    const int kK1 = 2112 + 1048576, kH5 = kK1 + 5 * 16777216;   /* D146b: + lever BGH at 500 ms */
+    long long b2_k1 = 0, b2_ctl = -1, held_h5 = 0;
+    for (const Arm a : { Arm{ 4, "1,3", "2", 2112, false }, Arm{ 4, "1,3", "2", kK1, false }, Arm{ 4, "0,2", "2", kK1, true },
+                         Arm{ 3, "2,3", "1", kK1, false }, Arm{ 2, "1,3", "1", kK1, false }, Arm{ 4, "1,3", "2", kH5, false },
+                         Arm{ 3, "2,3", "1", kH5, true } }) {
+        std::vector<std::string> env = kSplitEnv;
+        env.push_back(std::string("RADIANCE_PP_BG_LANE=") + a.bg);
+        if (!a.post) env.push_back("RADIANCE_PP_BG_ROOM=" + std::to_string(a.room));
+        for (const char* v : { "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                               "RADIANCE_PP_SEG_TEST_WAIT_MS=15", "RADIANCE_PP_READY_FIRST=1" })
+            env.push_back(v);
+        Serving pp;
+        REQUIRE(pp.start(a.cut, cat(ext, { "--pp-lanes", std::to_string(a.lanes) }), env));
+        if (a.post) {
+            Call c;
+            std::string out;
+            const int st = c.send(pp.port, "/admin/fn4", json{ { "pp_bg_room", a.room } }.dump()) ? c.read(&out) : -1;
+            CHECK_EQ(st, 200);
+            if (st != 200) fprintf(stderr, "    POST pp_bg_room %d: %d %s\n", a.room, st, out.c_str());
+            CHECK(!complete(pp.port, prompt_ids(7, 12), 4).empty());   /* applied at the next step's release */
+            CHECK(get(pp.port, "/admin/fn4").find("\"pp_bg_room\": " + std::to_string(a.room)) != std::string::npos);
+        }
+        const std::vector<std::vector<int32_t>> got = bg_room_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        const int lrc = pp.lead.finish(60), frc = pp.fol.finish(30);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!ref[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long steps = -1, b2 = -1, bgc_n = -1, bgc_busy = -1, bgc_idle = -1, bgh_held = -1, bgh_co = -1, bgh_alone = -1;
+        std::string line;
+        if (const size_t at = llog.rfind("BG steps over the run (RADIANCE_PP_BG_ROOM="); at != std::string::npos) {
+            line = llog.substr(at, llog.find('\n', at) - at);
+            if (const size_t k = line.find("tp8 loop P23): "); k != std::string::npos) {
+                const char* q = line.c_str() + k + std::strlen("tp8 loop P23): ");
+                steps = std::atoll(q);
+                if (const char* w = std::strstr(q, "newcomers; ")) b2 = std::atoll(w + std::strlen("newcomers; "));
+            }
+            if (const size_t k = line.find("lever BGC (tp8 loop D146, K "); k != std::string::npos)
+                (void)std::sscanf(line.c_str() + k, "lever BGC (tp8 loop D146, K %*d now): %lld newcomer lends with K BG lanes busy, %lld "
+                                  "of them to a busy BG lane, %lld to an idle one; lever BGH (D146b, H %*d ms now): %lld plans held, %lld "
+                                  "holds ended with company, %lld alone", &bgc_n, &bgc_busy, &bgc_idle, &bgh_held, &bgh_co, &bgh_alone);
+        }
+        const bool k1 = a.room >= 1048576, two = std::atoi(a.bg) == 2;   /* RADIANCE_PP_BG_LANE=k: the last k lanes are BG lanes */
+        const bool h5 = a.room >= 16777216;
+        auto ecount = [](const std::string& s) {
+            size_t n = 0;
+            for (size_t at = 0; (at = s.find("\nE ", at)) != std::string::npos; ++at) ++n;
+            return n;
+        };
+        const size_t elines = ecount(llog) + ecount(flog);
+        fprintf(stderr, "    D146 %d lanes BG %s W(%s), pp_bg_room %d%s: %d of %zu requests differ; BG steps %lld, %lld with >= 2 newcomers; "
+                        "BGC lends %lld (busy %lld, idle %lld); BGH held %lld (company %lld, alone %lld); start line %s; %zu E lines; "
+                        "exits %d / %d\n", a.lanes, a.bg, a.cut, a.room,
+                a.post ? " POSTed" : " at start", differ, ref.size(), steps, b2, bgc_n, bgc_busy, bgc_idle, bgh_held, bgh_co, bgh_alone,
+                llog.find("lever BGC (RADIANCE_PP_BG_ROOM + 1048576 x 1, tp8 loop D146)") != std::string::npos ? "named" : "not named",
+                elines, lrc, frc);
+        if (differ || lrc || frc || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(lrc, 0);
+        CHECK_EQ(frc, 0);
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(!line.empty());
+        CHECK(steps > 0);
+        CHECK_EQ(llog.find("lever BGC (RADIANCE_PP_BG_ROOM + 1048576 x 1, tp8 loop D146)") != std::string::npos, k1 && !a.post);
+        CHECK_EQ(llog.find("; lever BGH (+ 16777216 x 5, tp8 loop D146b)") != std::string::npos, h5 && !a.post);
+        if (h5 && two) held_h5 += std::max(0LL, bgh_held);
+        if (!h5) CHECK(bgh_held <= 0);
+        if (!k1) {
+            b2_ctl = b2;
+            CHECK(line.find("lever BGC") == std::string::npos);
+        } else {
+            CHECK(line.find("lever BGC (tp8 loop D146, K 1 now)") != std::string::npos);
+            if (two) {
+                CHECK(bgc_n > 0);
+                CHECK(bgc_busy > 0);
+                CHECK_EQ(bgc_busy + bgc_idle, bgc_n);
+                b2_k1 += std::max(0LL, b2);
+            } else {
+                CHECK_EQ(bgc_n, 0LL);   /* one BG lane: nothing to reorder */
+            }
+        }
+    }
+    fprintf(stderr, "    D146: BG steps with >= 2 newcomers, two BG lanes: control (room alone) %lld, K 1 arms %lld; BGH H 500 ms plans held %lld\n",
+            b2_ctl, b2_k1, held_h5);
+    CHECK(b2_k1 > 0);
+    CHECK(held_h5 > 0);
+    /* the KL recording at 4 lanes BG 2 W(1,3) with K 1 at start */
+    tiny::TempDir d("pp_d146_rec");
+    const std::string rec = record_single(d / "single", { "--max-num-seqs", "8" });
+    REQUIRE(!rec.empty());
+    const std::string out = d / "pp-4-1,3-bgc";
+    const std::vector<std::string> shp = { "--max-num-seqs", "8", "--pp-lanes", "4" };
+    const std::vector<std::string> renv = cat(kSplitEnv, { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_BG_ROOM=" + std::to_string(kK1) });
+    const PipeRun pr = record_pipeline(out, "1,3", renv, shp, shp, renv);
+    std::string why;
+    const bool same = pr.leader == 0 && pr.follower == 0 && same_recording(rec, out, &why);
+    fprintf(stderr, "    D146 4 lanes BG 2 W(1,3) BGC K 1: KL recording %s (exits %d / %d)\n", same ? "identical" : why.c_str(), pr.leader,
+            pr.follower);
+    if (!same) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(pr.llog).c_str(), tail(pr.flog).c_str());
+    CHECK_EQ(pr.leader, 0);
+    CHECK_EQ(pr.follower, 0);
+    CHECK(same);
+}
+
 /* tp8 loop D47: RADIANCE_PP_BG_ROWS=N -- a BG lane's step slab carves its block tables for N rows (not --max-num-seqs) and
  * lane_split_bg lends into it only below N pieces. bg_room_set's five newcomers under RADIANCE_PP_BG_ROOM=2112 (P23: a BG lane's
  * step may batch several) at N = 1 (one BG lane, W(2,3)) / N = 2 (two BG lanes, 4 lanes W(1,3)), without the room at N = 1, and
@@ -7339,10 +7471,13 @@ TEST(lane_steps_issued_ahead_of_the_collect_serve_and_record_what_one_process_do
 TEST(kv_placed_remake_retries_then_keeps_the_pool) {
     REQUIRE(world().ok);
     const std::vector<std::string> big = { "--max-model-len", "262144" };
+    /* VRAM audit 26.11. (74e4dc2b, lever VEF): a KV token cap below --max-model-len stops the start unless
+     * RADIANCE_KV_CAP_SHORT_OK=1; the host world's card caps 262,144 here, as before (tp8 loop D149, DECODE round 121) */
+    const std::vector<std::string> short_ok = { "RADIANCE_KV_CAP_SHORT_OK=1" };
     std::vector<std::vector<int32_t>> ref;
     {
         Serving one;
-        REQUIRE(one.start("", cat({ "--max-num-seqs", "6" }, big)));
+        REQUIRE(one.start("", cat({ "--max-num-seqs", "6" }, big), short_ok));
         ref = lane_set(one.port);
         kill(one.lead.child.pid, SIGTERM);
         CHECK_EQ(one.lead.finish(60), 0);
@@ -7351,7 +7486,7 @@ TEST(kv_placed_remake_retries_then_keeps_the_pool) {
         const std::vector<std::string> kvp = { "RADIANCE_KV_PLACED=1", "RADIANCE_KV_PLACED_TEST_MIB=48",
                                                std::string("RADIANCE_KV_PLACED_TEST_FAIL=") + fail };
         Serving pp;
-        REQUIRE(pp.start("1,3", cat(lane_shape(2), big), cat(kSplitEnv, kvp)));
+        REQUIRE(pp.start("1,3", cat(lane_shape(2), big), cat(cat(kSplitEnv, kvp), short_ok)));
         const std::vector<std::vector<int32_t>> got = lane_set(pp.port);
         kill(pp.lead.child.pid, SIGTERM);
         CHECK_EQ(pp.lead.finish(60), 0);
@@ -19330,7 +19465,10 @@ TEST(d114_kvram_folded_beneath_the_tips_levers_keeps_one_process_tokens_and_reco
         *ok += count_of(lg, "every slot = its mirror rows");
         *bad += count_of(lg, "are NOT their mirror rows");
     };
-    {
+    /* DECODE round 118 (tests only): RAD_E2E_D114_ONLY=<arm> runs that server arm alone (no KL part, no claims over the arms) -- the
+     * repeat loop for FINDINGS DECODE NOTE 11:08 */
+    const char* only = std::getenv("RAD_E2E_D114_ONLY");
+    if (!only || !*only) {
         tiny::TempDir d("pp_d114");
         World& w = world();
         const std::string one = record_single(d / "single");
@@ -19410,9 +19548,11 @@ TEST(d114_kvram_folded_beneath_the_tips_levers_keeps_one_process_tokens_and_reco
     struct Arm { const char* name; const char* cut; int lanes, bg; int form; int kvc; bool pce; int mut = 0; };
     long long held_all = 0, promoted_all = 0;
     int caught = -1;
+    long long ord5_ooo = -1, ord5_bad = -1;   /* tp8 loop D143: ctl 5 (the records' order before) -- printed, not required */
     for (const Arm a : { Arm{ "dha", "2,4", 4, 2, 2097152, 1, false }, Arm{ "lso+dha", "2,4", 4, 2, 1572866 + 2097152, 1, false },
                          Arm{ "dha-kv16", "2,4", 4, 2, 2097152, 16, false }, Arm{ "l3-pce", "1,3", 3, 1, 0, 1, true },
-                         Arm{ "dha-ctl1", "2,4", 4, 2, 2097152, 1, false, 1 } }) {
+                         Arm{ "dha-ctl1", "2,4", 4, 2, 2097152, 1, false, 1 }, Arm{ "lso-ord5", "2,4", 4, 2, 1572866 + 2097152, 1, false, 6 } }) {
+        if (only && *only && std::strcmp(only, a.name)) continue;
         std::vector<std::string> env = kSplitEnv;
         for (const char* v : { "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1",
                                "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_TEST_WAIT_MS=15", "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_LONG_BG=130" })
@@ -19421,12 +19561,31 @@ TEST(d114_kvram_folded_beneath_the_tips_levers_keeps_one_process_tokens_and_reco
         env.push_back("RADIANCE_PP_KV_CHECK=" + std::to_string(a.kvc));
         if (a.kvc > 1) env.push_back("RADIANCE_PP_KV_CHECK_DEFER=1");
         if (a.form) {
-            env = cat(env, { "RADIANCE_PP_LEAD_SEG=1", "RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=15" });
+            const char* lw = std::getenv("RAD_E2E_D114_LWAIT");   /* DECODE round 118 (tests only): the leader segments' pacing, ms */
+            env = cat(env, { "RADIANCE_PP_LEAD_SEG=1", std::string("RADIANCE_PP_LEAD_SEG_TEST_WAIT_MS=") + (lw && *lw ? lw : "15") });
             env.push_back("RADIANCE_PP_LEAD_SEG_FORM=" + std::to_string(a.form));
         }
         if (a.pce) env.push_back("RADIANCE_PREFIX_ENTRY_TOKENS=16");
         env = cat(cat(env, agx), kv);
         if (a.mut) env.push_back("RADIANCE_KVRAM_TEST_MUT=" + std::to_string(a.mut));   /* negative control: a promotion's copy skipped */
+        /* DECODE round 118 (tests only): RAD_E2E_D114_KVX="K=V ..." replaces (or adds) those engine variables in the arm's env */
+        if (const char* x = std::getenv("RAD_E2E_D114_KVX"); x && *x) {
+            std::string kvw;
+            for (const char* c = x;; ++c) {
+                if (*c == ' ' || !*c) {
+                    if (const size_t eq = kvw.find('='); eq != std::string::npos) {
+                        bool put = false;
+                        for (std::string& v : env)
+                            if (v.compare(0, eq + 1, kvw, 0, eq + 1) == 0) { v = kvw; put = true; }
+                        if (!put) env.push_back(kvw);
+                    }
+                    kvw.clear();
+                    if (!*c) break;
+                } else {
+                    kvw += *c;
+                }
+            }
+        }
         Serving pp;
         pp.model = world6().llama_rad;
         const bool started = pp.start(a.cut, cat(ext, { "--pp-lanes", std::to_string(a.lanes) }), env);
@@ -19453,6 +19612,15 @@ TEST(d114_kvram_folded_beneath_the_tips_levers_keeps_one_process_tokens_and_reco
                               "prompt-carrying steps planned behind them), %lld issued", &held, &issued);
         if (const size_t at = llog.rfind("kvram at the stop: "); at != std::string::npos)
             if (const size_t p = llog.find("promoted ", at); p != std::string::npos && p < llog.find('\n', at)) promoted = std::atoll(llog.c_str() + p + 9);
+        /* tp8 loop D143 (DECODE round 118): the records' order across the link -- the leader's steps whose records went in an earlier
+         * frame than their own (a held head's), the follower's lists applied out of the leader's order */
+        long long kq_steps = -1, kq_moved = -1, kf_lists = -1, kf_ooo = -1;
+        if (const size_t at = llog.rfind("kvram records to the follower (tp8 loop D143"); at != std::string::npos)
+            if (const size_t c = llog.find("): ", at); c != std::string::npos)
+                (void)std::sscanf(llog.c_str() + c, "): %lld steps' records in %*lld frames, %lld of them", &kq_steps, &kq_moved);
+        const std::string fkey = "kvram records from the leader (tp8 loop D143): ";
+        if (const size_t at = flog.rfind(fkey); at != std::string::npos)
+            (void)std::sscanf(flog.c_str() + at + fkey.size(), "%lld lists applied, %lld of them", &kf_lists, &kf_ooo);
         size_t ok = 0, bad = 0;
         verify_counts(llog, &ok, &bad);
         verify_counts(flog, &ok, &bad);
@@ -19464,6 +19632,17 @@ TEST(d114_kvram_folded_beneath_the_tips_levers_keeps_one_process_tokens_and_reco
                 a.name, a.cut, a.lanes, a.bg, a.form, a.kvc,
                 a.pce ? (llog.find("-- 16-token entries instead of the groups' lcm") != std::string::npos ? ", PCE 16 taken" : ", PCE 16 env (not taken: the stand-in's lcm is 16)") : "", differ, ref.size(), checks, kdiff, elines, lrc, frc, ok, bad,
                 promoted, held, issued);
+        fprintf(stderr, "    D114 %-8s records' order (D143): leader %lld steps' records sent, %lld of them in an earlier frame than their own; "
+                        "follower %lld lists applied, %lld out of the leader's order\n", a.name, kq_steps, kq_moved, kf_lists, kf_ooo);
+        if (a.mut == 6) {   /* tp8 loop D143: a held frame's records go when it is made, each frame its own lane's -- the order before */
+            ord5_ooo = kf_ooo;
+            ord5_bad = (long long)(differ + bad + elines);
+            fprintf(stderr, "    D114 ctl 5 (the records' order before D143): follower lists out of the leader's order %lld -> requests differ %d, "
+                            "verify differing %zu, E %zu (%s)\n", kf_ooo, differ, bad, elines,
+                    kf_ooo > 0 ? (ord5_bad > 0 ? "the reorder landed and broke the follower's slot cache" : "the reorder landed, its records commuted")
+                               : "the host's timing did not land the reorder");
+            continue;
+        }
         if (a.mut) {
             caught = differ > 0 || bad > 0 || kdiff > 0 || elines > 0 ? 1 : 0;
             fprintf(stderr, "    D114 ctl %d (a promotion's copy skipped) in d113's bed: %s\n", a.mut, caught ? "caught" : "NOT CAUGHT");
@@ -19494,6 +19673,8 @@ TEST(d114_kvram_folded_beneath_the_tips_levers_keeps_one_process_tokens_and_reco
         CHECK(ok > 0);
         CHECK_EQ(bad, (size_t)0);
         CHECK(promoted > 0);
+        CHECK(kf_lists > 0);
+        CHECK_EQ(kf_ooo, 0LL);
         if (a.form & 2097152) {
             CHECK(held >= 0);
             CHECK_EQ(issued, held);
@@ -19501,8 +19682,9 @@ TEST(d114_kvram_folded_beneath_the_tips_levers_keeps_one_process_tokens_and_reco
         }
         promoted_all += std::max(0LL, promoted);
     }
-    fprintf(stderr, "    D114: DHA heads held over its arms %lld; blocks promoted over the arms %lld; ctl 1 %s\n", held_all, promoted_all,
-            caught == 1 ? "caught" : "NOT CAUGHT");
+    if (only && *only) return;
+    fprintf(stderr, "    D114: DHA heads held over its arms %lld; blocks promoted over the arms %lld; ctl 1 %s; ctl 5 out of order %lld, "
+                    "broke %lld (printed, not required: timing)\n", held_all, promoted_all, caught == 1 ? "caught" : "NOT CAUGHT", ord5_ooo, ord5_bad);
     CHECK(held_all > 0);
     CHECK_EQ(caught, 1);
 }

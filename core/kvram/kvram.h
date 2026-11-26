@@ -44,7 +44,10 @@
  *   RADIANCE_KVRAM_TEST_MUT=K   tests only: 1 skip a promotion's copy, 2 skip the clear of freed
  *                               blocks, 3 the writer skips the mirror (libref), 4 the follower skips
  *                               the leader's records (negative controls); 5 (VRAM audit 26.11. track K) the follower
- *                               skips its slab drain before a list under RADIANCE_KVRAM_LEND_PAIR=1
+ *                               skips its slab drain before a list under RADIANCE_KVRAM_LEND_PAIR=1; 6 (tp8 loop D143; 5 on
+ *                               ds41-pp-dev, renumbered on this MXFP4 branch) each step frame carries only its own lane's
+ *                               records and a held frame (leader head segments) takes them when made, not when sent -- the
+ *                               order before D143
  */
 #pragma once
 #include <cstdint>

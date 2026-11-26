@@ -1653,6 +1653,7 @@ private:
     bool    cold_bg_step_ = false;
     void    lane_split_mixed(StepEntry& e);   /* tp8 dev M5b */
     bool    lane_split_bg(StepEntry& e, int* why = nullptr);   /* tp8 dev M8 (RADIANCE_PP_BG_LANE=1): e lent whole to the BG lane */
+    bool    bgh_hold();   /* tp8 loop D146b (lever BGH): this BG lane holds its one whole newcomer for company (the lock is held) */
     bool    lane_bg_hold(StepEntry& e, int why);   /* tp8 dev D11 (RADIANCE_PP_BG_HOLD_MS): e left out of this step for the BG lanes */
     /* tp8 loop P77 (lever RBH, fn4 pp_bg_restore 2): restore entry e, which no BG lane takes now, is held for one (true: the caller drops
      * it) -- its restore set back on its request and the snapshot pinned once -- while LaneSet::long_hold_ms() from its first hold runs;

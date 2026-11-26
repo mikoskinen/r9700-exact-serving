@@ -1657,9 +1657,12 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         }
         return true;
     }
-    if (i == kPpBgRoom) {   /* tp8 loop P23s */
-        if (v != 0 && (v < 256 || v > 65536)) {
-            if (err) *err = "pp_bg_room takes 0 (the shared budget) or 256 .. 65536 (rows of lent newcomers a BG lane's inbox holds)";
+    if (i == kPpBgRoom) {   /* tp8 loop P23s; D146 (lever BGC): + 1048576 x K; D146b (lever BGH): + 16777216 x H */
+        const int rows = v > 0 ? v % 1048576 : v, k = v > 0 ? (v % 16777216) / 1048576 : 0, h = v > 0 ? v / 16777216 : 0;
+        if (v < 0 || (rows != 0 && (rows < 256 || rows > 65536)) || k > 8 || h > 20 || (h > 0 && k == 0)) {
+            if (err) *err = "pp_bg_room takes 0 (the shared budget) or 256 .. 65536 (rows of lent newcomers a BG lane's inbox holds), "
+                            "+ 1048576 x K (K 1 .. 8, lever BGC: newcomers join a busy BG lane first while K BG lanes are busy), "
+                            "+ 16777216 x H (H 1 .. 20 with K >= 1, lever BGH: a lone whole newcomer waits up to H x 100 ms for company)";
             return false;
         }
         return true;
@@ -2369,9 +2372,11 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kStageNoyield) {      /* tp8 loop R107 SNY: each node's own, read at every armed stager pass */
-        if (v < 0 || v > 1) {
+        if (v < 0 || v > 5) {      /* + 2 x M: lever EKP's mode M (tp8 loop D148, DECODE round 120) */
             if (err) *err = "stage_noyield takes 0 (today) or 1 (lever SNY, tp8 loop R107: in a pass the prefill stager armed, a "
-                            "collective takes no link hold, so the stager's copy lists never pause while it runs; set on both nodes)";
+                            "collective takes no link hold, so the stager's copy lists never pause while it runs; set on both nodes), "
+                            "+ 2 x M for lever EKP's mode M 1 / 2 (tp8 loop D148: the early layers kept across decode passes / and "
+                            "across the leader's tail parts; RADIANCE_STAGE_KEEP_EARLY's modes, in process): 0 .. 5";
             return false;
         }
         return true;

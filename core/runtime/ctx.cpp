@@ -1918,7 +1918,8 @@ int Ctx::run_step(const RadBatch* b) {
     /* Before the residency sync, which carries any weights a declining stager gave back into the
      * tables (runtime/stager.h). */
     staging_ = stager_ != nullptr && stager_->begin_pass(b);
-    noyield_ = staging_ ? fn4::stage_noyield() : 0;   /* tp8 loop R107 (lever SNY): this pass's collectives' link hold */
+    /* tp8 loop R107 (lever SNY): this pass's collectives' link hold (bit 0; 2 x M is lever EKP's mode, tp8 loop D148) */
+    noyield_ = staging_ ? fn4::stage_noyield_sny(fn4::stage_noyield()) : 0;
     ph_stager_ns_ = g_head_phases > 0 ? ph_now() : 0;   /* tp8 loop D41b: the stager's part of phase 0 */
 
     sync_residency();

@@ -740,11 +740,13 @@ int Mover::stage_units(const std::vector<int32_t>& units, char* dst, int64_t cap
 }
 
 int Mover::stage_units(const std::vector<int32_t>& units, const StageSpan* spans, int n_spans,
-                       RadEvent after, RadEvent done, std::vector<int32_t>* staged) {
+                       RadEvent after, RadEvent done, std::vector<int32_t>* staged,
+                       std::vector<char*>* dsts) {
     if (!plan_ || !spans || n_spans < 1 || n_spans > 2 || !staged || !done) return RAD_E_INVAL;
     for (int k = 0; k < n_spans; ++k)
         if (!spans[k].dst) return RAD_E_INVAL;
     staged->clear();
+    if (dsts) dsts->clear();
     stage_picks_.clear();
     for (int32_t u : units) {
         if (u < 0 || (size_t)u >= unit_.size()) return RAD_E_INVAL;
@@ -788,6 +790,7 @@ int Mover::stage_units(const std::vector<int32_t>& units, const StageSpan* spans
         else
             stage_segs_.push_back(RadCopySeg{p.src, p.dst, p.bytes});
         staged->push_back(p.u);
+        if (dsts) dsts->push_back(p.dst);
         stats_.h2d_bytes += (uint64_t)p.bytes;
         stats_.staged_bytes += (uint64_t)p.bytes;
     }
@@ -807,6 +810,19 @@ int Mover::stage_units(const std::vector<int32_t>& units, const StageSpan* spans
 
 void Mover::unstage_units(const std::vector<int32_t>& staged) {
     for (int32_t u : staged) republish(u);
+}
+
+int64_t Mover::republish_staged(const std::vector<int32_t>& staged, const std::vector<char*>& dsts) {
+    if (!plan_ || dsts.size() != staged.size()) return 0;
+    int64_t n = 0;
+    for (size_t k = 0; k < staged.size(); ++k) {
+        const int32_t u = staged[k];
+        if (u < 0 || (size_t)u >= unit_.size() || !dsts[k] || !stageable(u)) continue;
+        const MoveUnit& mu = plan_->units[(size_t)u];
+        for (size_t i = 0; i < mu.weights.size(); ++i) res_.publish(mu.weights[i], dsts[k] + mu.offset[i]);
+        ++n;
+    }
+    return n;
 }
 
 /* The same choice of units as stage_units, without a cap. */
