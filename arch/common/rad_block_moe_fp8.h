@@ -57,7 +57,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <mutex>     /* lever EPS's file cache */
+#include <deque>     /* lever EPS's file cache */
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -229,7 +230,7 @@ inline const std::vector<std::pair<int64_t, int64_t>>* fn4_epswap_layer(int l, s
     if (!path || !*path) return nullptr;
     struct Tab { std::string bad; std::vector<std::vector<std::pair<int64_t, int64_t>>> by_layer; };
     static std::mutex mu;
-    static std::vector<std::pair<std::string, Tab>> cache;
+    static std::deque<std::pair<std::string, Tab>> cache;   /* a deque: a pointer handed out stays valid past a later path */
     std::lock_guard<std::mutex> lk(mu);
     Tab* t = nullptr;
     for (auto& [p, v] : cache) if (p == path) t = &v;
