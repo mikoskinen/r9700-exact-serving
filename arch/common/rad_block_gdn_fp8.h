@@ -477,9 +477,10 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     const int64_t T = batch->n_tok;
     const int64_t S = batch->n_seq;
     const int64_t H = cfg.n_head_v;
-    /* lever QCG: this step only, and only a pure prefill step (the architecture sets it on such steps; a decode or MIXED row
-     * would read w.ab, which nothing wrote) */
-    const bool fed = ab_fed && op_abr && batch->phase == RAD_PHASE_PREFILL;
+    /* lever QCG: this step only -- a pure prefill step's pieces (QCG) or a one-run SP-serial step's rows, decode rows included
+     * (lever QCM, Qwen loop round 99): the architecture sets it only where every row's a|b sits in ab_q; the decode rows'
+     * recurrent update then reads its heads' a / b columns of ab_q at ab_q's pitch, as the convolution does */
+    const bool fed = ab_fed && op_abr;
     ab_fed = false;
     /* The two parts of `w.in.x`: the convolution's [q|k|v], then the output gate. */
     const int64_t conv_dim = cfg.conv_dim();
@@ -606,7 +607,7 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         RAD_ISSUE_N(c, op_cr, qd,
                     bcol(w.in.x, 0, conv_dim, DT), RAD_W(w_conv), RAD_NONE, kv_cache(kv_conv, layer),
                     praw(cv_idx, RAD_I32, D),
-                    bcol(w.ab, 0, H, DT), bcol(w.ab, H, H, DT),
+                    ab_a(fed, DT), ab_b(fed, DT),   /* lever QCM: ab_q's columns where fed (w.ab's otherwise, today) */
                     RAD_W(w_a_log), RAD_W(w_dt_bias), kv_cache(kv_state, layer),
                     praw2(st_idx, RAD_I32, D, st_w), praw(batch->num_accepted, RAD_I32, D),
                     praw(batch->cu_seqlens, RAD_I32, D + 1),
@@ -621,7 +622,7 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                     brows(w.q, DT), brows(w.k, DT), brows(w.v, DT));
         RAD_ISSUE_N(c, op_recur, qd,
                     brows(w.q, DT), brows(w.k, DT), brows(w.v, DT),
-                    bcol(w.ab, 0, H, DT), bcol(w.ab, H, H, DT),
+                    ab_a(fed, DT), ab_b(fed, DT),   /* lever QCM: ab_q's columns where fed */
                     RAD_W(w_a_log), RAD_W(w_dt_bias), kv_cache(kv_state, layer),
                     praw2(st_idx, RAD_I32, D, st_w), praw(batch->num_accepted, RAD_I32, D),
                     praw(batch->cu_seqlens, RAD_I32, D + 1),

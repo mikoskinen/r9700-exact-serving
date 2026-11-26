@@ -36333,6 +36333,8 @@ struct SpRowsT {
     int64_t f32_bad = -1;
     const RadKernelInfo* agi = nullptr;   /* qfn-on-ds lever QCG (Qwen loop round 96): the one-byte row sp_ag_rows_4rank_i8 */
     int64_t i8_bad = -1;
+    const RadKernelInfo* agn = nullptr;   /* qfn-on-ds lever QCM (Qwen loop round 99): the f32 row of 4 x k sp_ag_rows_4rank_f32n */
+    int64_t f32n_bad = -1;
 };
 static void sp_rows_worker_t(SpRowsT* t) {
     if (st_set_device(t->dev) != hipSuccess) { t->rc = RAD_E_DEVICE; return; }
@@ -36538,6 +36540,43 @@ static void sp_rows_worker_t(SpRowsT* t) {
                 }
                 if (rq != RAD_OK) { t->i8_bad = -1; if (rc == RAD_OK) rc = rq; }
             }
+            /* qfn-on-ds lever QCM (Qwen loop round 99): rows of 20 f32 (the int8 code scales of an SP-serial run at n_embd 2560)
+             * in 16-byte units, at a row count whose shard is not a multiple of four rows (1,015 rows: q = 254), every word checked */
+            if (t->agn && t->narrow_bad >= 0) {
+                const int64_t nrow = 20, nr = std::min<int64_t>(1015, (most / 2) / nrow), nn = nr * nrow, nq = (nr + t->world - 1) / t->world;
+                std::vector<RadParam> pn = { PI("world_size", t->world), PI("numel", nn), PS("dtype", "f32"), PI("row", nrow),
+                                             PI("raw", 1), PI("bound", most / 2), PI("overlap", 1) };
+                void* inst_n = nullptr;
+                int rn = t->agn->init(pn.data(), (int)pn.size(), t->rank, t->world, &inst_n);
+                if (rn == RAD_OK) {
+                    std::vector<uint32_t> hn((size_t)nn);
+                    auto nv = [](int owner, int64_t i) {   /* any 32-bit word, NaN / inf patterns included */
+                        uint64_t h = (uint64_t)i * 0x9E3779B97F4A7C15ull ^ ((uint64_t)owner + 11) * 0xC2B2AE3D27D4EB4Full;
+                        h ^= h >> 31; h *= 0x94D049BB133111EBull; h ^= h >> 29;
+                        return (uint32_t)h;
+                    };
+                    for (int64_t i = 0; i < nn; ++i) {
+                        const int owner = (int)((i / nrow) / nq);
+                        hn[(size_t)i] = nv(owner == t->rank ? owner : 23 + t->rank, i);
+                    }
+                    st_memcpy(buf, hn.data(), (size_t)nn * 4, hipMemcpyHostToDevice);
+                    RadTensor tn[1] = { T(buf, RAD_F32, { nn }) };
+                    RadArgs a5;
+                    std::memset(&a5, 0, sizeof(a5));
+                    a5.t = tn; a5.n_t = 1; a5.p = pn.data(); a5.n_p = (int)pn.size();
+                    a5.instance = inst_n; a5.rank = t->rank; a5.world_size = t->world;
+                    rn = t->agn->launch(&a5, nullptr);
+                    st_stream_sync(nullptr);
+                    if (rn == RAD_LINK_ENDED) rn = RAD_OK;
+                    std::vector<uint32_t> gn((size_t)nn);
+                    st_memcpy(gn.data(), buf, (size_t)nn * 4, hipMemcpyDeviceToHost);
+                    t->f32n_bad = 0;
+                    for (int64_t i = 0; i < nn; ++i)
+                        if (gn[(size_t)i] != nv((int)((i / nrow) / nq), i)) ++t->f32n_bad;
+                    if (t->agn->fini) t->agn->fini(inst_n);
+                }
+                if (rn != RAD_OK) { t->f32n_bad = -1; if (rc == RAD_OK) rc = rn; }
+            }
         }
         if (wbuf) st_free(wbuf);
         if (rc != RAD_OK && t->rc == RAD_OK) t->rc = rc;
@@ -36731,6 +36770,7 @@ static void sp_rows_exact(const Plugin& pl, const std::vector<int>& devs) {
             x.rs = rs; x.ag = ag; x.ar = ar; x.rank = r; x.dev = devs[(size_t)r]; x.row = row; x.rows = rows; x.bar = &bar; x.bad = &bad;
             x.agf = find(pl, "sp_ag_rows_4rank_f32");
             x.agi = find(pl, "sp_ag_rows_4rank_i8");
+            x.agn = find(pl, "sp_ag_rows_4rank_f32n");
             th.emplace_back(sp_rows_worker_t, &x);
         }
         for (std::thread& x : th) x.join();
@@ -36798,6 +36838,14 @@ static void sp_rows_exact(const Plugin& pl, const std::vector<int>& devs) {
                     ok((w + ": then a one-byte all-gather (rows of 2560 int8 through sp_ag_rows_4rank_i8, the Qwen line's lever "
                             "QCG codes) moves every owner's bytes").c_str(),
                        qall && qb == 0, std::to_string(qb) + " bytes wrong");
+                }
+                if (t[0].agn) {
+                    int64_t nb2 = 0;
+                    bool nall = true;
+                    for (const SpRowsT& x : t) { nall = nall && x.f32n_bad >= 0; nb2 += std::max<int64_t>(x.f32n_bad, 0); }
+                    ok((w + ": then an f32 all-gather in 16-byte units (1,015 rows of 20 f32 through sp_ag_rows_4rank_f32n, the Qwen "
+                            "line's lever QCM code scales) moves every owner's words").c_str(),
+                       nall && nb2 == 0, std::to_string(nb2) + " words wrong");
                 }
             }
             const int64_t tr[2] = { 2048, 4096 };

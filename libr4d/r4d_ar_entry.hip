@@ -1855,6 +1855,49 @@ extern "C" int r4d_rad_ar_ag_rows_4rank_i8(const RadArgs* a, RadStream s) {
                              c.pub, early, early ? in->gate_ctr : 0L, 0L));
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
+/* qfn-on-ds lever QCM (Qwen loop round 99, QUEUE Q193): all_gather_rows raw 1 of an f32 payload whose row is a multiple of 4
+ * f32 (16 bytes) but not of 16 -- the delta-net mixers' int8 code scales of an SP-serial run, [rows][n_embd / 128] = 20 f32 a
+ * row at Flash-Next's 2,560 -- in 16-byte units (r4d_ar_sp_rows.hip op 5: the raw gather kernel walking units instead of
+ * 32-element groups; the shard is whole rows as every rows form), on the bf16 instance of twice the bound as P26b's f32 row
+ * (r4d_rad_sp_rows_f32_init). The raw push form (ar_fence) and the lane form at overlap 1 as the one-byte row takes them.
+ * Exact: the words as they are. A row that is a multiple of 16 f32 is P26b's row's (its priority is higher). */
+extern "C" int r4d_rad_ar_ag_rows_4rank_f32n(const RadArgs* a, RadStream s) {
+    ArCall c;
+    int rc = ar_setup(a, &c, 1, true);   /* c.numel counts f32 elements (the tensor's); the slot is checked below in words */
+    if (rc != RAD_OK) return rc;
+    if (c.in->world != 4 || c.in->dtype != 0) return RAD_E_SHAPE;
+    if (c.out != c.inp) return RAD_E_INVAL;
+    const RadTensor* xt = r4d_opt(a, AR_X);
+    if (!xt || xt->dtype != RAD_F32) return RAD_E_DTYPE;
+    long long row = 0, raw = 0;
+    if (!rad_args_geti(a, "row", &row) || row <= 0 || row % 4) return RAD_E_SHAPE;
+    (void)rad_args_geti(a, "raw", &raw);
+    if (!raw) return RAD_E_INVAL;   /* no ti8 wire for f32 */
+    if (c.numel % row) return RAD_E_SHAPE;
+    const long rows = c.numel / (long)row;
+    if (rows < 4) return RAD_E_SHAPE;
+    const long wrow = 2 * (long)row;                         /* bf16 words a row: a multiple of 8 */
+    const long q = (rows + 3) / 4;
+    if (q * wrow * 2 > c.in->slot_bytes) return RAD_E_SCRATCH;
+    ar_fence_apply(a, &c, true);   /* fn4 PFF / L2P: the raw push form, as sp_rows' bf16 gather takes it */
+    if (r4d_geti_or(a, "overlap", 0) == 1) {   /* the lane form, as sp_rows takes it */
+        int lt = 0, lb = 0;
+        ar_lane_form(a, &lt, &lb);
+        if (lt > 0) c.nthreads = lt;
+        if (lb > 0) c.nblocks = lb < c.in->max_blocks ? lb : c.in->max_blocks;
+    }
+    if (c.nthreads % 32) return RAD_E_INVAL;
+    const ArInst* in = c.in;
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
+    R4D_TRY("sp_rows_4rank_f32n",
+        r4d_ar_sp_rows_4rank(5, in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                             in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                             in->my_scratch, in->my_flags, in->my_seq, in->slot_bytes,
+                             c.inp, rows, wrow, 0, in->rank,
+                             (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
+                             c.pub, early, early ? in->gate_ctr : 0L, 0L));
+    return early ? RAD_LINK_ENDED : RAD_OK;
+}
 /* ------------------------------------------------------------------ the fused all-reduce + norm */
 
 enum { AL_X = 0, AL_RESID, AL_W, AL_Q, AL_SCALE, AL_OUTBF16, AL_WPOST };

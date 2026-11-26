@@ -5232,6 +5232,11 @@ static const RadConstraint cSpRows4F32[] = {
 static const RadConstraint cSpRows4I8[] = {
     C_EQ("world_size", 4), C_IN("dtype", "i8 int8 fp8_e4m3"), C_DIV("row", 64), C_EQ("raw", 1), C_P2P,
 };
+/* qfn-on-ds lever QCM (Qwen loop round 99): the raw all-gather of f32 rows of a multiple of 4 (16-byte units); below P26b's
+ * row in priority, so a row of a multiple of 16 stays P26b's */
+static const RadConstraint cSpRows4F32n[] = {
+    C_EQ("world_size", 4), C_IN("dtype", "f32 fp32"), C_DIV("row", 4), C_EQ("raw", 1), C_P2P,
+};
 /* The same at `overlap` 1 (tArTs4Lane). */
 static const RadConstraint cArTi8Ts4Lane[] = {
     C_EQ("world_size", 4), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16"), C_DIV("numel", 128),
@@ -9049,6 +9054,14 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   RAD_DOMAIN_DEVICE, R4D_PRIO_AR_ONESHOT,
   ROW(cSpRows4I8), ROW(tAr), nullptr,
   r4d_rad_sp_rows_i8_init, r4d_rad_ar_fini, r4d_rad_ar_ag_rows_4rank_i8, nullptr, nullptr, nullptr,
+  r4d_shape_all_reduce },
+{ "sp_ag_rows_4rank_f32n", "all_gather_rows", "ar",
+  "qfn-on-ds lever QCM (Qwen loop round 99): all-gather over whole-row shards of an f32 payload whose row is a multiple of 4 (the int8 code scales of an SP-serial run): raw words in 16-byte units",
+  "exactly 4 ranks, all peer-accessible; row a multiple of 4, at least 4 rows; raw 1; in place; rides the bf16 instance of 2 x bound; below sp_ag_rows_4rank_f32 in priority",
+  "f32 payload moved as its words (exact)",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_AR_ONESHOT - 1,
+  ROW(cSpRows4F32n), ROW(tAr), nullptr,
+  r4d_rad_sp_rows_f32_init, r4d_rad_ar_fini, r4d_rad_ar_ag_rows_4rank_f32n, nullptr, nullptr, nullptr,
   r4d_shape_all_reduce },
 { "ar_twoshot_4rank_ti8", "all_reduce", "ar",
   "all-reduce (sum), reduce-scatter + all-gather; both hops ride the tiered-int8 wire (double "

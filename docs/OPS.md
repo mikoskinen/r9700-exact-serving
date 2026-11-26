@@ -2717,6 +2717,8 @@ between them. `bound` (elements, default `numel`'s top) is the instance a backen
 launch checking its longest shard against the slot. The raw all-gather also takes an f32 payload (`dtype` f32, `row` a
 multiple of 16; on the bf16 instance of twice `bound`) and a one-byte payload (`dtype` i8 / fp8_e4m3, `row` a multiple of 64;
 on the bf16 instance of half `bound`; the Qwen line's lever QCG gathers the delta-net mixers' int8 codes so): words as they are.
+An f32 `row` that is a multiple of 4 but not of 16 (the Qwen line's lever QCM: an SP-serial run's int8 code scales, 20 f32 a
+row) moves in 16-byte units on the same instance (libr4d sp_ag_rows_4rank_f32n).
 
 `exact` separates the exact sum from a lossy wire, and a caller must state it: a request that does
 not accept a lossy wire gets no kernel rather than the quantised one.

@@ -194,7 +194,10 @@ __global__ void r4d_ar_rs_rows_raw_kernel(T* __restrict__ buf, R4DArWidePeers<ch
   if (tl) { __syncthreads(); r4d_ar_tl_stamp(tl, 3); }
 }
 
-template <typename T, int WS, bool RAW>
+// qfn-on-ds lever QCM (Qwen loop round 99): UPG = 16-byte units a "group" -- 4 (a 32-element group: every form) or, RAW only,
+// 1: `rg` then counts 16-byte units a row (op 5: rows of any multiple of 8 bf16 words, e.g. 20 f32 scales = 80 bytes) and
+// the shard is walked unit by unit; the words move as they are, the handshake is the same.
+template <typename T, int WS, bool RAW, int UPG = 4>
 __global__ void r4d_ar_ag_rows_kernel(T* __restrict__ buf, R4DArWidePeers<char, WS - 1> peers,
                                       char* __restrict__ my_base, unsigned int* __restrict__ my_flags,
                                       unsigned int* __restrict__ seq_ctrs, int n_rows, int rg,
@@ -222,13 +225,14 @@ __global__ void r4d_ar_ag_rows_kernel(T* __restrict__ buf, R4DArWidePeers<char, 
   for (int p = 0; p < NPEERS; ++p)
     pslot[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride_bytes;
 
+  static_assert(UPG == 4 || (RAW && UPG == 1), "16-byte unit rows are raw only");
   // ---- my shard to every peer; on the ti8 wire I keep the decode of my own words
   {
     long g0; int ng;
     sp_shard(rank, n_rows, q, rg, g0, ng);
-    T* mine = buf + g0 * TI8_GROUP;
+    T* mine = buf + g0 * (UPG * TI8_EPL);
     const int gM = gB < ng ? gB : ng;
-    for (int k = 4 * gA + tid; k < 4 * gM; k += nt) {
+    for (int k = UPG * gA + tid; k < UPG * gM; k += nt) {
       if constexpr (RAW) {
         const uint4 w = *reinterpret_cast<const uint4*>(mine + (long)k * TI8_EPL);
 #pragma unroll
@@ -263,9 +267,9 @@ __global__ void r4d_ar_ag_rows_kernel(T* __restrict__ buf, R4DArWidePeers<char, 
     const char* base = my_base + ((size_t)parity * WS + owner) * (size_t)slot_stride_bytes;
     long g0; int ng;
     sp_shard(owner, n_rows, q, rg, g0, ng);
-    T* dst = buf + g0 * TI8_GROUP;
+    T* dst = buf + g0 * (UPG * TI8_EPL);
     const int gE = gB < ng ? gB : ng;
-    for (int k = 4 * gA + tid; k < 4 * gE; k += nt) {
+    for (int k = UPG * gA + tid; k < UPG * gE; k += nt) {
       if constexpr (RAW) {
         *reinterpret_cast<uint4*>(dst + (long)k * TI8_EPL) = ((const uint4*)base)[k];
       } else {
@@ -344,7 +348,8 @@ __global__ void r4d_ar_tr_rows_kernel(T* __restrict__ buf, R4DArWidePeers<char, 
 
 // ---------------------------------------------------------------------------------- host side
 // `op` 0 the reduce-scatter (ti8), 1 the all-gather on the ti8 wire, 2 the all-gather raw, 3 the reduce-scatter raw,
-// 4 lever GTO's transpose (raw; n_rows = 4 equal pieces, the shard q = ceil(n_rows / 4 / 4)).
+// 4 lever GTO's transpose (raw; n_rows = 4 equal pieces, the shard q = ceil(n_rows / 4 / 4)), 5 lever QCM's all-gather raw
+// in 16-byte units (bf16 / fp16 words; the row a multiple of 8 words, not of a 32-element group).
 template <int WS>
 static void sp_rows_launch(int op, const long* peer_scratch, const long* peer_flags, long my_scratch, long my_flags,
                            long seq_ctrs, long slot_stride_bytes, long buf, long n_rows, long row, long dtype,
@@ -354,13 +359,15 @@ static void sp_rows_launch(int op, const long* peer_scratch, const long* peer_fl
   const char* who = (op == 0 || op == 3) ? "sp rs" : op == 4 ? "sp tr" : "sp ag";
   if (rank < 0 || rank >= WS) throw std::runtime_error(std::string(who) + ": rank out of range");
   if (dtype != 0 && dtype != 1) throw std::runtime_error(std::string(who) + ": only bf16/fp16 payloads");
-  if (row <= 0 || row % TI8_GROUP) throw std::runtime_error(std::string(who) + ": the row must be whole 32-element groups");
+  const long unit = op == 5 ? TI8_EPL : TI8_GROUP;   /* lever QCM: op 5 walks 16-byte units */
+  if (row <= 0 || row % unit)
+    throw std::runtime_error(std::string(who) + (op == 5 ? ": the row must be whole 8-element units" : ": the row must be whole 32-element groups"));
   if (n_rows < WS) throw std::runtime_error(std::string(who) + ": fewer rows than ranks");
   if (op == 4 && (n_rows % WS || n_rows / WS < WS))
     throw std::runtime_error(std::string(who) + ": the rows must be " + std::to_string(WS) + " equal pieces of >= " + std::to_string(WS) + " rows");
-  const long rg = row / TI8_GROUP, q = op == 4 ? (n_rows / WS + WS - 1) / WS : (n_rows + WS - 1) / WS, sg = q * rg;
+  const long rg = row / unit, q = op == 4 ? (n_rows / WS + WS - 1) / WS : (n_rows + WS - 1) / WS, sg = q * rg;
   if (sg > 0x7fffffffL / 4) throw std::runtime_error(std::string(who) + ": shard too large");
-  const long need = (op == 2 || op == 3 || op == 4) ? sg * TI8_GROUP * 2 : (long)TI8_GROUP_BYTES * sg;
+  const long need = (op == 2 || op == 3 || op == 4 || op == 5) ? sg * unit * 2 : (long)TI8_GROUP_BYTES * sg;
   if (need > slot_stride_bytes)
     throw std::runtime_error(std::string(who) + ": slot stride " + std::to_string(slot_stride_bytes) +
                              " too small (needs " + std::to_string(need) + ")");
@@ -399,6 +406,7 @@ static void sp_rows_launch(int op, const long* peer_scratch, const long* peer_fl
     else if (op == 3) r4d_ar_rs_rows_raw_kernel<__hip_bfloat16, WS><<<nb, nt, 0, st>>>(R4D_SP_ARGS(__hip_bfloat16));
     else if (op == 1) r4d_ar_ag_rows_kernel<__hip_bfloat16, WS, false><<<nb, nt, 0, st>>>(R4D_SP_ARGS(__hip_bfloat16));
     else if (op == 4) r4d_ar_tr_rows_kernel<__hip_bfloat16, WS><<<nb, nt, 0, st>>>(R4D_SP_ARGS(__hip_bfloat16));
+    else if (op == 5) r4d_ar_ag_rows_kernel<__hip_bfloat16, WS, true, 1><<<nb, nt, 0, st>>>(R4D_SP_ARGS(__hip_bfloat16));
     else r4d_ar_ag_rows_kernel<__hip_bfloat16, WS, true><<<nb, nt, 0, st>>>(R4D_SP_ARGS(__hip_bfloat16));
   } else {
     if (op == 0) r4d_ar_rs_rows_ti8_kernel<__half, WS><<<nb, nt, 0, st>>>(R4D_SP_ARGS(__half));
@@ -406,6 +414,7 @@ static void sp_rows_launch(int op, const long* peer_scratch, const long* peer_fl
     else if (op == 3) r4d_ar_rs_rows_raw_kernel<__half, WS><<<nb, nt, 0, st>>>(R4D_SP_ARGS(__half));
     else if (op == 1) r4d_ar_ag_rows_kernel<__half, WS, false><<<nb, nt, 0, st>>>(R4D_SP_ARGS(__half));
     else if (op == 4) r4d_ar_tr_rows_kernel<__half, WS><<<nb, nt, 0, st>>>(R4D_SP_ARGS(__half));
+    else if (op == 5) r4d_ar_ag_rows_kernel<__half, WS, true, 1><<<nb, nt, 0, st>>>(R4D_SP_ARGS(__half));
     else r4d_ar_ag_rows_kernel<__half, WS, true><<<nb, nt, 0, st>>>(R4D_SP_ARGS(__half));
   }
 #undef R4D_SP_ARGS
