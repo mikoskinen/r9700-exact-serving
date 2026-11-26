@@ -1173,10 +1173,14 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             eps_list = nm.ckpt("%s", lst.c_str());
             int64_t in = 0;
             for (int64_t e = 0; e < c.n_expert; ++e) in += gx(e) != c.expert_base + e;
-            if (g.rank == 0)
+            if (g.rank == 0) {
                 rad_note(b, "lever EPS (RADIANCE_FN4_EPSWAP): layer %d: %zu pair(s) of experts trade places; rank 0 "
                             "holds %lld expert(s) of another rank's run (the scatter's `swap` %s)", l, eps.size(),
                          (long long)in, eps_list);
+                /* the served log (plugin notes do not reach it): one line a layer with pairs, rank 0 */
+                fprintf(stderr, "radiance: MoE: lever EPS (RADIANCE_FN4_EPSWAP): layer %d: %zu pair(s) trade places, "
+                                "rank 0 holds %lld expert(s) of another rank's run\n", l, eps.size(), (long long)in);
+            }
         }
     }
     if (c.rows <= 0) c.rows = g.max_tok;
