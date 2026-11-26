@@ -128,6 +128,27 @@ extern "C" long GQ_SYM(r4d_attn_decode_gqa, _scratch_bytes)(const R4DArgs* a) {
     return r4d_decode_scratch(a, r4d_decode_splits(a, G8_D_TILE), G8_D_OPT);
 }
 
+/* lever AVR (Qwen loop round 103, QUEUE Q201): RADIANCE_FN4_GQ_VREG=1 / 2, read once; the gqa 6 / page-4 h256 fp8 unit only */
+template <int HEAD_DIM, int KVP, int XOPT>
+static constexpr bool G8_VREG_OK() {
+#if R4D_ATTN_GQA == 6 && G8_BLOCK_SIZE == 4
+    return HEAD_DIM == 256 && KVP == 0 && XOPT == 0;
+#else
+    return false;
+#endif
+}
+static int g8_gq_vreg() {
+    static const int v = [] {
+        const char* e = std::getenv("RADIANCE_FN4_GQ_VREG");
+        const int t = e ? std::atoi(e) : 0;
+        const int r = (t == 1 || t == 2) ? t : 0;
+        if (r) std::fprintf(stderr, "radiance: libr4d: lever AVR (RADIANCE_FN4_GQ_VREG=%d): attn_decode h256 gqa6 bs4 fp8 one-wave rows "
+                                    "read V from the cache into registers (no V tile in LDS, no barrier a tile%s)\n",
+                            r, r == 2 ? "; the tile's V loads before its K round" : "");
+        return r;
+    }();
+    return v;
+}
 #if R4D_ATTN_GQA == 6 && G8_BLOCK_SIZE == 4
 /* lever KRW's start env (RADIANCE_FN4_GQ_KRAW, read once): 2 / 3 / 4 = the arm, else 0 (today) */
 static int g8_gq_kraw_arm() {
@@ -216,6 +237,27 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
                                dim3(splits, a->kv_heads, a->num_seqs), dim3(32), 0, *a, splits);
         else
 #endif
+        if (G8_VREG_OK<HEAD_DIM, KVP, XOPT>() && g8_gq_vreg() != 0) {
+            /* lever AVR (Qwen loop round 103, QUEUE Q201; RADIANCE_FN4_GQ_VREG=1 / 2 at start, 0 = today): the one-wave rows'
+             * V straight from the paged cache into registers (O_VREG; 2 = its loads issued before the K round, O_VEARLY), no
+             * V tile in LDS, no barrier a tile; the same WMMAs over the same values: the same bytes. Beside ATC's chained form. */
+            if constexpr (G8_VREG_OK<HEAD_DIM, KVP, XOPT>()) {
+                constexpr int OV1 = G8_D_OPT | O_V8 | O_VREG, OV2 = OV1 | O_VEARLY;
+                const bool early = g8_gq_vreg() == 2;
+                if (atc) {
+                    emit_rc = early ? R4D_EMIT(stream, (r4dchain_attn_decode<1, G8_D_TILE, 256, 6, 4, 0, OV2>),
+                                               dim3(splits, a->kv_heads, a->num_seqs), dim3(32), 0, *a, splits)
+                                    : R4D_EMIT(stream, (r4dchain_attn_decode<1, G8_D_TILE, 256, 6, 4, 0, OV1>),
+                                               dim3(splits, a->kv_heads, a->num_seqs), dim3(32), 0, *a, splits);
+                    atc_dec = true;
+                } else {
+                    emit_rc = early ? R4D_EMIT(stream, (r4d_attn_decode_kernel<1, G8_D_TILE, 256, 6, 4, 0, OV2>),
+                                               dim3(splits, a->kv_heads, a->num_seqs), dim3(32), 0, *a, splits)
+                                    : R4D_EMIT(stream, (r4d_attn_decode_kernel<1, G8_D_TILE, 256, 6, 4, 0, OV1>),
+                                               dim3(splits, a->kv_heads, a->num_seqs), dim3(32), 0, *a, splits);
+                }
+            }
+        } else
         if (atc) {
             emit_rc = R4D_EMIT(stream, (r4dchain_attn_decode<1, G8_D_TILE, HEAD_DIM, G8_GQA,
                                                          G8_BLOCK_SIZE, KVP,

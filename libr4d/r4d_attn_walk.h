@@ -461,7 +461,8 @@ extern "C" int r4d_attn_walk_gq6_bench(const RadArgs* a, RadStream stream, const
  * bytes are today's; the bench compares them. arm 0 = today's option word (the control), 1 = PF 8 (2 K rounds, 8 converted
  * fragments held), 2 = O_KRAW (all 16 raw K fragments in ONE round, converted just before each WMMA: +32 VGPRs), 3 = O_KRAW
  * without the scheduling barrier (the compiler may interleave the conversions with the WMMAs), 4 = O_KRAW + PF 4, 5 = arm 3 +
- * O_KFIRST (the K round issued before the V tile's fetch: one round trip a tile), 6 = arm 2 + O_KFIRST.
+ * O_KFIRST (the K round issued before the V tile's fetch: one round trip a tile), 6 = arm 2 + O_KFIRST; 8 / 9 = lever AVR
+ * (Qwen loop round 103: O_VREG, V from the cache into registers, no LDS tile, no barrier; 9 with its loads before the K round).
  * The same grid, split law and merge as attn_decode_gq_h256_gqa6_bs4_fp8kv; only rows of q_len x gqa <= 16 (one wave). */
 /* arm 7's records (8 words a workgroup, O_TLS in r4d_attn_decode_h256_gqa6.hip); null = none written */
 extern "C" int r4d_attn_gq6_tl_set(unsigned long long* rec) {
@@ -475,6 +476,8 @@ extern "C" int r4d_attn_gq6_tl_set(unsigned long long* rec) {
 #define R4D_GQ6_ARM5 (R4D_GQ6_ARM3 | O_KFIRST)
 #define R4D_GQ6_ARM6 (R4D_GQ6_ARM2 | O_KFIRST)
 #define R4D_GQ6_ARM7 (R4D_GQ6_ARM0 | O_TLS)   /* today's word, stamped (COORD 13:06): r4d_attn_gq6_tl_set first */
+#define R4D_GQ6_ARM8 (R4D_GQ6_ARM0 | O_VREG)             /* lever AVR (Qwen loop round 103): V into registers, loads in PV */
+#define R4D_GQ6_ARM9 (R4D_GQ6_ARM0 | O_VREG | O_VEARLY)  /* ... loads before the K round */
 extern "C" int r4d_attn_gq6_opt_bench(const RadArgs* a, RadStream stream, int arm) {
     R4DArgs r;
     const int rc = g8_decode_common(a, &r, 256);
@@ -496,6 +499,8 @@ extern "C" int r4d_attn_gq6_opt_bench(const RadArgs* a, RadStream stream, int ar
         case 5: GQ6_ARM(R4D_GQ6_ARM5); break;
         case 6: GQ6_ARM(R4D_GQ6_ARM6); break;
         case 7: GQ6_ARM(R4D_GQ6_ARM7); break;
+        case 8: GQ6_ARM(R4D_GQ6_ARM8); break;
+        case 9: GQ6_ARM(R4D_GQ6_ARM9); break;
         default: return R4D_NO(RAD_E_UNSUPPORTED);
     }
 #undef GQ6_ARM

@@ -58,6 +58,17 @@
 // V tile's fetch, so the V and K loads of a tile are in flight together (one round trip a tile instead of two); the raw K
 // is held across the V staging (+32 VGPRs over O_KRAW alone). Results are unchanged (the same conversions and WMMAs).
 #define O_KFIRST 1073741824
+// O_VREG (Qwen loop round 103, QUEUE Q201, lever AVR): at one wave (NWARPS 1, TILE 16, the fp8 cache's O_V8 form: every
+// sparse prefill row of a QSA layer, q_len 1-2 decode rows) PV's V fragments come straight from the paged cache into
+// registers -- no V tile in LDS, no LDS reads in PV, no workgroup barrier a tile. Lane (c, h) names key row 8h + (c & 7) of
+// the tile at dims 32u + 16 (c >> 3) and global_load_tr_b128 (an 8x8 transpose of 16-bit words in each group of eight lanes)
+// hands it dims 32u + 2c and 32u + 2c + 1 of keys 8h .. 8h + 7: the A fragments of two WMMAs whose rows are the even and the
+// odd dims of 32u .. 32u + 31 (acc[2u], acc[2u + 1]; the epilogue writes them back in dim order). Each output element is
+// the same products of the same codes and P in the same WMMA, rescaled and divided as before: the same bytes. Frees the
+// 6-KiB code tile (LDS was the one-wave form's residency bound). O_VEARLY: the tile's 8 V loads issued before its QK
+// (in flight across the K round), else in PV.
+#define O_VREG   65536
+#define O_VEARLY 131072
 // O_TLS (Qwen loop round 12, COORD 13:06; bench instance only): each wave sums its phases in 100 MHz ticks -- the tile's
 // block-table + barriers, the V tile's fetch + LDS store, QK (K loads, conversions, the WMMA chain up to its result), the
 // softmax (mask, max, rescale, P), PV (V reads from LDS, conversions, WMMA issue) -- and lane 0 writes 8 words at
@@ -149,6 +160,9 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     constexpr int KRAW  = ((OPT & O_KRAW) && !KLDS) ? 1 : 0;
     constexpr int KFIRST = ((OPT & O_KFIRST) && KRAW && TILE == 16) ? 1 : 0;
     constexpr bool TLS  = (OPT & O_TLS) != 0;
+    constexpr int VREG   = ((OPT & O_VREG) && NWARPS == 1 && TILE == 16 && V8 && KLDS == 0) ? 1 : 0;
+    constexpr int VEARLY = (VREG && (OPT & O_VEARLY)) ? 1 : 0;
+    static_assert(!(OPT & (O_VREG | O_VEARLY)) || VREG, "O_VREG is the one-wave, 16-key, fp8 code-tile form with K from the cache");
     static_assert(!KRAW || (OPT & O_CONTIG), "the raw K round reads the contiguous layout");
     static_assert(!K6 || (!KLDS && (OPT & O_CONTIG) && !KRAW),
                   "k6_v4 K is widened from the paged cache, a lane's eight dims contiguous");
@@ -188,7 +202,7 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     /* A code-tile row is 16 keys + 8 padding = 24 bytes (six dwords): the sixteen lanes of a
      * fragment read hit distinct banks, and a lane's eight codes are one aligned 8-byte load. */
     constexpr int VSTR8 = TILE + 8;
-    __shared__ uint8_t sV8[V8 ? HEAD_DIM * VSTR8 : 1];
+    __shared__ uint8_t sV8[(V8 && !VREG) ? HEAD_DIM * VSTR8 : 1];
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     // The launch is NTHR threads. Stated (k6_v4), so the V4 rounds wholly below NP4 lose their range
@@ -427,6 +441,18 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
         }
     };
 
+    // O_VREG: this lane names key row 8h + (c & 7) of the tile (clamped as fetchV clamps) at dims 32u + 16 (c >> 3); the
+    // transpose gives it dims 32u + 2c, 32u + 2c + 1 of keys 8h .. 8h + 7 as eight 16-bit words (low byte = the even dim).
+    auto fetchVR = [&](int k0, const int* blks, uint4* vr) {
+        int kk = min(k0 + 8 * h + (c & 7), ctx - 1);
+        if (WIN && kk < wlo0) kk = wlo0;
+        const int blkv = BTS ? blks[(kk - k0) / BS] : bt[kk / BS];
+        const uint8_t* vrow = (const uint8_t*)a.kv + (size_t)blkv * a.kv_block_stride
+                            + (size_t)kvc * a.kv_head_stride + (size_t)(kk % BS) * ROWB + HEAD_DIM + 16 * (c >> 3);
+        #pragma unroll
+        for (int u = 0; u < NKS / 2; ++u) vr[u] = __builtin_bit_cast(uint4, load_tr_b128(vrow + 32 * u));
+    };
+
     // A tile's NB entries are read whole, and a multi-block tile can run past the sequence's last
     // block (on the last row, past the end of the table). Keys are clamped to ctx - 1, so entries
     // past lastb are never used; only tiles reaching past lastb take the clamped load, and the
@@ -471,7 +497,9 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
             for (int t = 0; t < NKS; ++t)
                 krawf[t] = *(const krawf_t*)(growf + (16 * t + 8 * h) * (KVP ? 2 : 1));
         }
-        if (LDSB) lds_barrier(); else __syncthreads();
+        uint4 vr[VREG ? NKS / 2 : 1];   /* O_VREG: the tile's V words */
+        if constexpr (VEARLY) fetchVR(k0, blk, vr);
+        if constexpr (!VREG) { if (LDSB) lds_barrier(); else __syncthreads(); }
         if constexpr (TLS) tl_b = R4DT_NOW();
 
         if (KLDS) {
@@ -497,9 +525,9 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
             }
         }
         if constexpr (V4) { fetchV4(k0, blk); storeV4(); }
-        else { if (!GPREV) fetchV(k0, blk); storeV(); }
+        else if constexpr (!VREG) { if (!GPREV) fetchV(k0, blk); storeV(); }
         if constexpr (TLS) tl_c = R4DT_NOW();
-        if (LDSB) lds_barrier(); else __syncthreads();
+        if constexpr (!VREG) { if (LDSB) lds_barrier(); else __syncthreads(); }
         if constexpr (TLS) tl_d = R4DT_NOW();
         if (GPREV && ti + 1 < t_hi) fetchV(k0 + TILE, blkn);
 
@@ -649,6 +677,22 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
                     R4DT_USE(__builtin_amdgcn_readfirstlane((int)pw[3]));
                     tl_f = R4DT_NOW();
                 }
+                if constexpr (VREG) {
+                    /* O_VREG: acc[2u] takes the even dims of 32u .. 32u + 31 (A row r = dim 32u + 2r), acc[2u + 1] the odd */
+                    if constexpr (!VEARLY) fetchVR(k0, blk, vr);
+                    #pragma unroll
+                    for (int u = 0; u < NKS / 2; ++u) {
+                        const uint4 v = vr[u];
+                        uint32_t we[4], wo[4];
+                        fp8x8_to_16x4w<D>(make_uint2(byte_gather(v.x, v.y, 0), byte_gather(v.z, v.w, 0)), we);
+                        fp8x8_to_16x4w<D>(make_uint2(byte_gather(v.x, v.y, 1), byte_gather(v.z, v.w, 1)), wo);
+                        const frag16 fe = D::mk(make_uint2(we[0], we[1]), make_uint2(we[2], we[3]));
+                        const frag16 fo = D::mk(make_uint2(wo[0], wo[1]), make_uint2(wo[2], wo[3]));
+                        if (SGB) sched_barrier();
+                        acc[2 * u]     = D::wmma(fe, p16, acc[2 * u]);
+                        acc[2 * u + 1] = D::wmma(fo, p16, acc[2 * u + 1]);
+                    }
+                } else {
                 #pragma unroll
                 for (int g = 0; g < NKS; g += PF) {
                     frag16 vb[PF];
@@ -674,6 +718,7 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
                     #pragma unroll
                     for (int j = 0; j < PF; ++j) acc[g + j] = D::wmma(vb[j], p16, acc[g + j]);
                 }
+                }   /* !VREG */
             }
         }
         if (BTS) {
@@ -708,13 +753,25 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
         float* sl = sm + nrow;
         uint16_t* op = so + idx * HEAD_DIM;
         const float inv = (lrow > 0.0f) ? (1.0f / lrow) : 0.0f;
-        #pragma unroll
-        for (int dt = 0; dt < NKS; ++dt) {
-            uint32_t tw[4];
+        if constexpr (VREG) {
+            /* acc[2u][e] = dim 32u + 16h + 2e, acc[2u + 1][e] = the next: 16 dims in order */
             #pragma unroll
-            for (int e = 0; e < 8; e += 2) tw[e >> 1] = DT16<1>::pk(acc[dt][e] * inv,
-                                                                    acc[dt][e + 1] * inv);
-            *(uint4*)(op + dt * 16 + 8 * h) = make_uint4(tw[0], tw[1], tw[2], tw[3]);
+            for (int u = 0; u < NKS / 2; ++u) {
+                uint32_t tw[8];
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) tw[e] = DT16<1>::pk(acc[2 * u][e] * inv, acc[2 * u + 1][e] * inv);
+                *(uint4*)(op + 32 * u + 16 * h)     = make_uint4(tw[0], tw[1], tw[2], tw[3]);
+                *(uint4*)(op + 32 * u + 16 * h + 8) = make_uint4(tw[4], tw[5], tw[6], tw[7]);
+            }
+        } else {
+            #pragma unroll
+            for (int dt = 0; dt < NKS; ++dt) {
+                uint32_t tw[4];
+                #pragma unroll
+                for (int e = 0; e < 8; e += 2) tw[e >> 1] = DT16<1>::pk(acc[dt][e] * inv,
+                                                                        acc[dt][e + 1] * inv);
+                *(uint4*)(op + dt * 16 + 8 * h) = make_uint4(tw[0], tw[1], tw[2], tw[3]);
+            }
         }
         if (h == 0) { sm[idx] = m_ref; sl[idx] = lrow; }
     } else {
@@ -722,8 +779,18 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
         float* sm = so + nrow * HEAD_DIM;
         float* sl = sm + nrow;
         float* op = so + idx * HEAD_DIM;
-        #pragma unroll
-        for (int dt = 0; dt < NKS; ++dt) *(v8f*)(op + dt * 16 + 8 * h) = acc[dt];
+        if constexpr (VREG) {
+            #pragma unroll
+            for (int u = 0; u < NKS / 2; ++u)
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    op[32 * u + 16 * h + 2 * e]     = acc[2 * u][e];
+                    op[32 * u + 16 * h + 2 * e + 1] = acc[2 * u + 1][e];
+                }
+        } else {
+            #pragma unroll
+            for (int dt = 0; dt < NKS; ++dt) *(v8f*)(op + dt * 16 + 8 * h) = acc[dt];
+        }
         if (h == 0) { sm[idx] = m_ref; sl[idx] = lrow; }
     }
 }
