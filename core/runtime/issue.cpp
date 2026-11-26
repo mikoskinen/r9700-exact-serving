@@ -1132,7 +1132,9 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     /* In a staged pass a collective holds the card's link; the stager's copy lists yield meanwhile
      * (see rad_link_hold). Taken after every wait this op's operands put on the stream, so nothing
      * between hold and release can wait on a weight stuck behind a yielding list. */
-    const bool hold = staging_ && p.collective && dom == RAD_DOMAIN_DEVICE;
+    /* tp8 loop R107 (lever SNY): unless fn4 stage_noyield (read at the pass's start: noyield_) */
+    const bool hold = stage_link_hold(staging_, p.collective, dom == RAD_DOMAIN_DEVICE, noyield_);
+    if (staging_ && p.collective && dom == RAD_DOMAIN_DEVICE && stager_) stager_->note_link_hold(hold);
     const RadArgs* la = &ip.args;
     RadArgs gate_args;
     if (hold) {

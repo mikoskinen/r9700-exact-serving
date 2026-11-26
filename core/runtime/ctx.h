@@ -763,6 +763,7 @@ private:
     ResidencyTable* residency_ = nullptr;
     OpStager*       stager_ = nullptr;
     bool            staging_ = false;     /* the stager armed for the pass being issued */
+    int             noyield_ = 0;         /* tp8 loop R107 (lever SNY): fn4 stage_noyield, read at an armed pass's start */
     int issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n);
     ArchStepFn      arch_step_ = nullptr;
     uint64_t        (*arch_pass_key_)(RadCtx*, const RadBatch*, const int32_t*) = nullptr;

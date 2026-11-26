@@ -874,6 +874,17 @@
  *                   DECODE ANSWER 10:0x 26.11.: LBP over three BG lanes ran 5.0 BG steps a second through two 645k prompts' prefill, decode
  *                   105 tok/s vs 168-238 in the other arms, admission waits in 87 % of the window, six 20-75k newcomers 61-104 s TTFT).
  *                   Order of issue only (rule A).
+ *   stage_noyield   core, BOTH nodes (tp8 loop R107, lever SNY, PREFILL round 107; 132 here, after pp_lbp): 1 = in a pass the
+ *                   prefill stager armed, a collective takes no link hold (issue.cpp: rad_link_hold), so the stager's copy lists
+ *                   (RAD_COPY_YIELD) never pause between their ~1 MB pieces while a collective runs -- today a collective holds the
+ *                   card's link from its issue to its end, the wait for the other ranks included. Why (M mx02-xmc 26.11., the release's
+ *                   MXFP4 experts on tp8, cold 64k 15.19 s): the follower's 4,096-row passes run back to back at 761-886 ms, the MoE
+ *                   ('f') 149.6 ms a 1k rows against ~42.5 of MoE compute (Xeon xm form, 10 layers), and its collectives r + h + g
+ *                   35.5 ms a 1k rows (~145 ms a pass) -- time the next layer's copies stand still while every layer's MoE waits on
+ *                   them. Placement of link time only: the same copies and the same collectives, so the same bytes (rule A). Set on
+ *                   BOTH nodes (each node's own passes; the follower takes the leader's request); 0 = today; unset = the start's
+ *                   RADIANCE_STAGE_NOYIELD (1 = on, else 0). Read at every armed pass's start. A pass the stager does not arm (every
+ *                   pass with all experts on the card, e.g. EXL3 2.25 on the pair) takes no hold either way.
  *   pp_wait_steal  scheduler, the two-node LEADER (tp8 loop P65, lever WST; 121 here, after pp_long_bg): D = 1 .. 8 -- a decode
  *                   lane's plan first takes FRESH waiting requests (never planned, nothing looked up or held) from the other decode
  *                   lanes' queues while it has a free card for each and the two lanes' live counts (running + waiting) stay within D
@@ -1245,7 +1256,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kRouteCopyOv, kDs41Wmk, kDs41Moe1, kSchedTailGrid, kDraftDcap, kDraftDcapN, kExl3Dng, kDs41F32Dec,
               kExl3Xr, kSchedTailInner, kStageLone, kDraftCostAge, kDraftShortBlk, kDs41Prefetch, kDs41AttnDec, kDs41Sphc,
               kDs41SphcAttn, kDs41SphcSeg, kPpBgRoom, kPpBgJoinMs, kDs41Twin, kDs41Tsk, kDraftHeadCut,
-              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kPpWaitSteal, kPpBgRestore, kPpSnapHead, kPcKeep, kSchedBiSrpt, kTapeCap, kPcUnrest, kPcEntry, kPpDha, kPpKvf, kPpLbp, kSwitches };
+              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kPpWaitSteal, kPpBgRestore, kPpSnapHead, kPcKeep, kSchedBiSrpt, kTapeCap, kPcUnrest, kPcEntry, kPpDha, kPpKvf, kPpLbp, kStageNoyield, kSwitches };
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
  * runs (note_sched). */
 bool sched_switch(int i);
@@ -1522,6 +1533,10 @@ inline bool lbp_lbl(int v) { return v > 0 && (v & 4) != 0; }
 /* tp8 loop D141 (lever LBK = pp_lbp + 8 x K, K 1..3, DECODE round 117): an idle BG lane pulls only while fewer than K OTHER BG lanes have a
  * step in flight or a piece in their inbox; 0 = no cap (today) */
 inline int  lbp_cap(int v) { return v > 0 ? (v >> 3) & 3 : 0; }
+/* tp8 loop R107 (stage_noyield, lever SNY): the switch once set, else RADIANCE_STAGE_NOYIELD at start (1 = on; anything else, or
+ * unset, is 0 = today). Each node's own, read at every armed prefill-stager pass (Ctx::run_step): 1 = that pass's collectives take no
+ * link hold, so the stager's copy lists never pause for them (stage_link_hold, runtime/stager.h). */
+int  stage_noyield();
 /* Lever TI: the plugin's source of a CONV group's window at a row inside a step (rad_ckpt_conv_src): for rank `rank`, the
  * device address of the step's mapped token ids (one i32 a row, in the batch's row order) and the window's ids `ctx`
  * (conv_width - 1). 1 when a plugin serves it, else 0. */

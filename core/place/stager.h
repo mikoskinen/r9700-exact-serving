@@ -219,6 +219,9 @@ public:
         float   pass_ms = 0.0f, copy_ms = 0.0f, wait_ms = 0.0f, wait_max_ms = 0.0f;
         int32_t lists = 0, waits = 0, waited = 0, wait_max_layer = -1;
         bool    timed = false;   /* every elapsed read succeeded */
+        /* tp8 loop R107 (lever SNY): the pass's device collectives that took the card's link hold / that fn4 stage_noyield left
+         * without one (Ctx's issue path, stage_link_hold) */
+        int32_t holds = 0, holds_free = 0;
     };
     void set_line(int rank) { line_rank_ = rank; }
     bool line_on() const { return line_rank_ >= 0; }
@@ -247,8 +250,14 @@ public:
     int  before_op(rad_op h, RadStream s, bool* resync) override;
     int  after_op(rad_op h, RadStream s) override;
     int  end_pass(RadStream s) override;
+    /* tp8 loop R107 (lever SNY): counts an armed pass's collectives by link hold, cumulative and into the open line record */
+    void note_link_hold(bool held) override;
+    /* cumulative over armed passes: collectives that held the card's link, and that fn4 stage_noyield left without a hold */
+    int64_t link_holds() const { return holds_; }
+    int64_t link_holds_free() const { return holds_free_; }
 
 private:
+    int64_t holds_ = 0, holds_free_ = 0;   /* tp8 loop R107 (lever SNY) */
     using Layer = StagedLayer;
     std::vector<Layer>   layers_;      /* the routed layers, in first-op order */
     std::vector<int32_t> first_of_;    /* by op: the layer whose first op it is, or -1 */

@@ -124,7 +124,22 @@ std::string PrefillStager::line_text(int rank, const LineRec& r) {
                   "link; card: pass %s, copy lists %s; the compute stream waited %s",
                   rank, (long long)r.pass, (long long)r.rows, (long long)r.layers, (long long)r.past_end, gib,
                   (long long)r.copies, r.lists, (long long)r.overflow, pass, rate, wait);
-    return buf;
+    std::string out = buf;
+    /* tp8 loop R107 (lever SNY): the pass's collectives by link hold, when it issued any */
+    if (r.holds + r.holds_free > 0) {
+        char h[160];
+        std::snprintf(h, sizeof h, "; collectives %d holding the link, %d without (fn4 stage_noyield, tp8 loop R107)", r.holds,
+                      r.holds_free);
+        out += h;
+    }
+    return out;
+}
+
+void PrefillStager::note_link_hold(bool held) {
+    if (held) ++holds_; else ++holds_free_;
+    if (LinePend* lc = line_cur()) {
+        if (held) ++lc->r.holds; else ++lc->r.holds_free;
+    }
 }
 
 /* Every pass at the front whose events have all completed: read, print, give the events back. Never waits. */

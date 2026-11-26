@@ -35,7 +35,20 @@ public:
      * may publish weights for a later pass it expects to arm for, which that pass's begin_pass
      * keeps or gives back. */
     virtual int end_pass(RadStream s) = 0;
+
+    /* tp8 loop R107 (lever SNY): a collective of an armed pass was issued; `held` = it took the card's link hold
+     * (stage_link_hold), else fn4 stage_noyield left it without one. A count for the stager's own report only. */
+    virtual void note_link_hold(bool /*held*/) {}
 };
+
+/* tp8 loop R107 (lever SNY, fn4 stage_noyield): whether an op takes the card's link hold around its launch (issue.cpp) --
+ * a collective on the device in a pass the stager armed, unless `noyield` (the switch, read at the pass's start). Today
+ * (noyield 0) every such collective holds the link and the stager's copy lists (RAD_COPY_YIELD) pause between their ~1 MB
+ * pieces until it ends, the wait for the other ranks included. Placement of link time only: the same copies, the same
+ * collective, the same bytes. */
+inline bool stage_link_hold(bool staging, bool collective, bool device, int noyield) {
+    return staging && collective && device && noyield == 0;
+}
 
 /* Two stagers on one pass, each called only on the passes it armed for, so a stager whose
  * buffers are lent out on small passes never stages because the other one armed. The call order
@@ -77,6 +90,10 @@ public:
             on_[i] = false;
         }
         return rc;
+    }
+    void note_link_hold(bool held) override {
+        for (int i = 0; i < 2; ++i)
+            if (on_[i]) s_[i]->note_link_hold(held);
     }
 
 private:

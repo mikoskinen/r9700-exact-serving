@@ -3867,6 +3867,34 @@ TEST(the_stager_line_times_a_pass_and_changes_nothing_it_stages) {
     rad_stream_destroy(compute);
 }
 
+/* tp8 loop R107 (lever SNY, fn4 stage_noyield): the stager counts an armed pass's collectives by link hold (the issue path's
+ * note_link_hold), cumulative and into the open line record; the line names them only when the pass issued any, so a pass
+ * without collectives prints R106's line unchanged. */
+TEST(the_stager_counts_its_passes_collectives_by_link_hold) {
+    PrefillStager st;
+    CHECK_EQ(st.link_holds(), (int64_t)0);
+    CHECK_EQ(st.link_holds_free(), (int64_t)0);
+    for (int k = 0; k < 3; ++k) st.note_link_hold(true);
+    for (int k = 0; k < 2; ++k) st.note_link_hold(false);
+    CHECK_EQ(st.link_holds(), (int64_t)3);
+    CHECK_EQ(st.link_holds_free(), (int64_t)2);
+    PrefillStager::LineRec r;
+    r.pass = 4;
+    r.rows = 4096;
+    const std::string plain = PrefillStager::line_text(0, r);
+    CHECK(plain.find("collectives") == std::string::npos);
+    CHECK(plain.find("rank 0 pass 4, 4096 rows") != std::string::npos);
+    r.holds = 30;
+    r.holds_free = 0;
+    CHECK(PrefillStager::line_text(0, r).find("; collectives 30 holding the link, 0 without (fn4 stage_noyield") != std::string::npos);
+    r.holds = 0;
+    r.holds_free = 31;
+    const std::string t = PrefillStager::line_text(2, r);
+    CHECK(t.find("; collectives 0 holding the link, 31 without (fn4 stage_noyield, tp8 loop R107)") != std::string::npos);
+    CHECK_EQ(t.find(plain.substr(plain.find(" pass 4,"))), plain.find(" pass 4,"));   /* R106's text, then the clause */
+    std::printf("    R107 line: %s\n", t.c_str());
+}
+
 /* The ring over many layers and passes: room for 3.5 layers, six layers per pass, three passes,
  * so placements lap the region and wrap. At every op, layers published at copies do not overlap;
  * at a layer's first op all its pooled units are at copies holding the pool bytes and earlier
