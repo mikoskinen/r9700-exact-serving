@@ -3404,6 +3404,91 @@ TEST(lever_fel_mode_and_which_last_pass_runs_as_body_and_cone_segments) {
     CHECK(!rad::fel_splits(all, true, true, true, false, false, true, 10, 31, 31));    /* nothing from L on */
 }
 
+/* Lever FRL (tp8 loop R114, PREFILL round 114): FEL's leave rolled over the last pass's body. The flag (pp_prb_x 1024, with 64), the
+ * parts (the body cut at the declared boundaries inside it, then the cone), and on a PRB rig with a two-layer body the rolling leave
+ * itself: the entry, then behind each body layer's 'segment' (compute work in flight) that layer's body units leave by address and
+ * the victims come back into their slots lowest layer first, as many of each class as were freed; the final leave takes the rest.
+ * Every step keeps each unit's bytes, no two units share bytes, every victim placed is resident, and the end state is the
+ * residency before the entry (x10). */
+TEST(lever_frl_parts_and_the_rolled_leave_restore_the_residency_by_address) {
+    using rad::kFelOn; using rad::kFelArmed; using rad::kFelRoll;
+    CHECK_EQ(rad::kPrbXFrl, 1024);
+    CHECK_EQ(rad::fel_mode(0, 1024), 0);                                 /* FRL alone is nothing */
+    CHECK_EQ(rad::fel_mode(0, 1088), kFelOn | kFelRoll);                 /* 64 + 1024 */
+    CHECK_EQ(rad::fel_mode(0, 1147), kFelOn | kFelRoll);                 /* 59 + 64 + 1024 */
+    CHECK_EQ(rad::fel_mode(0, 1403), kFelOn | kFelArmed | kFelRoll);     /* + 256 */
+    CHECK_EQ(rad::fel_mode(0, 1915), kFelOn | kFelArmed | kFelRoll);     /* + 512 (IFL: not FEL's) */
+    CHECK_EQ(rad::fel_mode(1, 1147), kFelOn);                            /* the start's env wins */
+    using PP = std::vector<std::pair<int, int>>;
+    const std::vector<int32_t> segs = { 22, 12, 20, 14, 16, 18, 24 };    /* RADIANCE_PP_SEG_LAYERS=2 at 10,31, any order */
+    CHECK(rad::fel_parts(kFelOn, 10, 20, 31, segs) == (PP{ { 10, 20 }, { 20, 31 } }));   /* FEL: two parts */
+    CHECK(rad::fel_parts(kFelOn | kFelRoll, 10, 20, 31, segs) ==
+          (PP{ { 10, 12 }, { 12, 14 }, { 14, 16 }, { 16, 18 }, { 18, 20 }, { 20, 31 } }));
+    CHECK(rad::fel_parts(kFelOn | kFelRoll, 10, 20, 31, {}) == (PP{ { 10, 20 }, { 20, 31 } }));   /* no boundary inside */
+    CHECK(rad::fel_parts(kFelOn | kFelRoll, 13, 20, 31, segs) ==
+          (PP{ { 13, 14 }, { 14, 16 }, { 16, 18 }, { 18, 20 }, { 20, 31 } }));   /* a reverse band's h0 */
+
+    for (int rep = 0; rep < 10; ++rep) {
+        PrbRig r;
+        REQUIRE(r.plan.dynamic);
+        CHECK_OK(r.build());
+        REQUIRE(r.m.prb_keep());
+        const std::vector<uint8_t> before = r.resident();
+        constexpr int kBody = 2;   /* layers 0, 1 = the body here; 2, 3 the cone */
+        std::vector<int32_t> byl[kBody], in, out;
+        for (int32_t u : r.units) {
+            const MoveUnit& mu = r.plan.units[(size_t)u];
+            if (mu.layer < kBody && r.m.prb_pooled(u)) byl[mu.layer].push_back(u);
+            if (mu.layer >= kBody && r.m.prb_resident(u)) out.push_back(u);
+        }
+        /* the entry's in-list, both body layers in it (alternating), as long as the victims it can take */
+        for (size_t i = 0; in.size() < out.size() && (i < byl[0].size() || i < byl[1].size()); ++i)
+            for (int l = 0; l < kBody; ++l)
+                if (i < byl[l].size() && in.size() < out.size()) in.push_back(byl[l][i]);
+        out.resize(in.size());
+        REQUIRE(in.size() >= 2);
+        REQUIRE(!byl[0].empty() && !byl[1].empty());
+        int64_t placed = 0, bytes = 0;
+        CHECK_OK(r.m.prompt_swap(in, out, &r.h, &placed, &bytes));
+        CHECK_EQ(placed, (int64_t)in.size());
+        std::vector<int32_t> prb_in, prb_out;
+        for (int32_t u : in) if (r.m.prb_resident(u)) prb_in.push_back(u);
+        for (int32_t u : out) if (r.m.prb_pooled(u)) prb_out.push_back(u);
+        r.m.prb_settle();
+        /* the rolled leave: behind body layer l's segment, its body units out and the victims into their slots (prb_leave_part) */
+        for (int l = 0; l < kBody; ++l) {
+            r.work.run(r.compute);   /* the segment's kernels in flight */
+            std::vector<int32_t> drop, keep;
+            for (int32_t u : prb_in) (r.plan.units[(size_t)u].layer == l ? drop : keep).push_back(u);
+            std::vector<int32_t> back;
+            for (int32_t u : prb_out) if (r.m.prb_pooled(u)) back.push_back(u);
+            std::stable_sort(back.begin(), back.end(), [&](int32_t a, int32_t c) {
+                return r.plan.units[(size_t)a].layer < r.plan.units[(size_t)c].layer;
+            });
+            CHECK_OK(r.m.prompt_swap(back, drop, &r.h, &placed, &bytes));
+            CHECK_EQ(placed, std::min<int64_t>((int64_t)drop.size(), (int64_t)back.size()));   /* one class here */
+            for (int32_t u : drop) CHECK(r.m.prb_pooled(u));
+            for (int32_t u : keep) CHECK(r.m.prb_resident(u));             /* the later body layers stay on the card */
+            int64_t now_res = 0;
+            for (int32_t u : back) if (r.m.prb_resident(u)) ++now_res;
+            CHECK_EQ(now_res, placed);
+            if (placed > 0 && placed < (int64_t)back.size())                  /* lowest layer first */
+                for (size_t i = 1; i < back.size(); ++i)
+                    if (r.m.prb_resident(back[i])) CHECK(r.m.prb_resident(back[i - 1]));
+            prb_in.swap(keep);
+            std::vector<int32_t> left;
+            for (int32_t u : prb_out) if (r.m.prb_pooled(u)) left.push_back(u);
+            prb_out.swap(left);
+            CHECK(r.bytes_ok());
+            CHECK(r.disjoint());
+            r.m.prb_settle();
+        }
+        CHECK(prb_in.empty());
+        CHECK(prb_out.empty());
+        CHECK(r.resident() == before);   /* the residency the entry found */
+    }
+}
+
 /* Lever TFL (tp8 loop P134, PREFILL round 112): the fill's choice. Per class as many tail units as the class has body units to
  * give: the tail's lowest layers first, the body's coldest first; a class with no body unit to give fills nothing. */
 /* Lever IFL (tp8 loop R114, PREFILL round 114): the follower's idle fill. The switch bit (pp_prb_x 512) and the loan step

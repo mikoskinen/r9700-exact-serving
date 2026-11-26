@@ -121,8 +121,15 @@ inline uint64_t fpie_idle_ns(uint64_t env_ns, int prb_x) {
 constexpr int kPrbXFel = 64;
 constexpr int kPrbXFelFill = 128;
 constexpr int kPrbXFelArmed = 256;
+/* Lever FRL (tp8 loop R114, PREFILL round 114): FEL's leave ROLLED over the body: + 1024 (with 64) -- the last pass runs as its body
+ * cut at every declared segment boundary inside [h, L) plus the cone [L, t), and behind each body segment the units of ITS layers
+ * leave (dropped by address) while the victims come back into their slots, lowest cone layer first (Engine::prb_leave_part); the
+ * last body segment's units go with PRB's ordinary leave before the cone. Each part's copies are gated behind the segments issued
+ * before it, so the victims cross the link while the later body layers compute instead of after the whole body (START 61: FEL's
+ * cone waited ~60 ms for its first layer's copies behind a 72-ms body; the 3,489-row body of a spanned 16k is 148 ms). */
+constexpr int kPrbXFrl = 1024;
 /* fel_mode's flags */
-constexpr int kFelOn = 1, kFelFill = 2, kFelArmed = 4;
+constexpr int kFelOn = 1, kFelFill = 2, kFelArmed = 4, kFelRoll = 8;
 
 /* The flags in force: RADIANCE_PP_FOL_EARLY_LEAVE at the follower's start wins when set (1 = FEL, 2 = + the cone fill, 3 = + the
  * passes the prefill stager would arm, which then run unarmed: the 64k / 130k last pass, a spanned 16k's), else pp_prb_x's bits
@@ -130,7 +137,26 @@ constexpr int kFelOn = 1, kFelFill = 2, kFelArmed = 4;
 inline int fel_mode(int env_mode, int prb_x) {
     if (env_mode > 0) return env_mode == 1 ? kFelOn : env_mode == 2 ? kFelOn | kFelFill : kFelOn | kFelFill | kFelArmed;
     if (prb_x <= 0 || !(prb_x & kPrbXFel)) return 0;
-    return kFelOn | ((prb_x & kPrbXFelFill) ? kFelFill : 0) | ((prb_x & kPrbXFelArmed) ? kFelArmed : 0);
+    return kFelOn | ((prb_x & kPrbXFelFill) ? kFelFill : 0) | ((prb_x & kPrbXFelArmed) ? kFelArmed : 0) |
+           ((prb_x & kPrbXFrl) ? kFelRoll : 0);
+}
+
+/* Lever FRL's parts of a last pass [h0, t) with PRB's body end L: [h0, b1), [b1, b2), .., [bk, L) at the declared boundaries
+ * (`segs`, any order) strictly inside (h0, L), then [L, t). Without kFelRoll FEL's two parts are [h0, L), [L, t). */
+inline std::vector<std::pair<int, int>> fel_parts(int flags, int h0, int L, int t, std::vector<int32_t> segs) {
+    std::vector<std::pair<int, int>> p;
+    int a = h0;
+    if (flags & kFelRoll) {
+        std::sort(segs.begin(), segs.end());
+        for (int32_t x : segs)
+            if (x > a && x < L) {
+                p.emplace_back(a, (int)x);
+                a = (int)x;
+            }
+    }
+    p.emplace_back(a, L);
+    p.emplace_back(L, t);
+    return p;
 }
 
 /* Does this follower pass run as [h0, L) + [L, t) with PRB's leave between? `last` = PRB holds the body and this is the

@@ -5457,6 +5457,62 @@ int Engine::prb_topup() {
     return RAD_OK;
 }
 
+/* Lever FRL (tp8 loop R114): part of PRB's leave behind a body segment of the prompt's last pass -- the body units of layers
+ * [lo, hi) (that segment's, already issued) drop to their host copies by address and the victims still pooled come back into
+ * the slots they free, lowest layer first (prompt_swap places as many of each class as were freed; the rest wait for the next
+ * part or the final leave). prompt_swap gates the copies behind everything issued on the compute stream so far, so they land
+ * while the later body segments run. Every rank parked. */
+int Engine::prb_leave_part(int32_t lo, int32_t hi, const char* why) {
+    if (!prb_on_) return RAD_OK;
+    const uint64_t t0 = rad_mono_ns();
+    prb_copy_line();
+    int64_t n_drop = 0, n_back = 0, nb = 0;
+    for (auto& rp : ranks_) {
+        Rank& r = *rp;
+        if (rad_dev_set(r.device) < 0) return RAD_E_DEVICE;
+        r.mover.prb_settle();
+        const Plan& P = r.plan;
+        std::vector<int32_t> drop, keep;
+        for (int32_t u : r.prb_in) {
+            const int32_t l = P.units[(size_t)u].layer;
+            (l >= lo && l < hi ? drop : keep).push_back(u);
+        }
+        if (drop.empty()) continue;
+        std::vector<int32_t> back;
+        for (int32_t u : r.prb_out) if (r.mover.prb_pooled(u)) back.push_back(u);
+        std::stable_sort(back.begin(), back.end(), [&](int32_t a, int32_t c) {
+            return P.units[(size_t)a].layer < P.units[(size_t)c].layer;
+        });
+        int64_t placed = 0, bytes = 0;
+        RAD_TRY(r.mover.prompt_swap(back, drop, &r.heat, &placed, &bytes));
+        prbw_note(r, std::string("rolling leave (") + why + ")", -1);   /* prefill15 T2 */
+        for (int32_t u : drop) {
+            if (r.mover.prb_pooled(u)) ++n_drop;
+            else keep.push_back(u);   /* not dropped (busy): the final leave takes it */
+        }
+        r.prb_in.swap(keep);
+        std::vector<int32_t> left;
+        for (int32_t u : r.prb_out) if (r.mover.prb_pooled(u)) left.push_back(u);
+        r.prb_out.swap(left);
+        n_back += placed;
+        nb += bytes;
+    }
+    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    const double ms = (double)(rad_mono_ns() - t0) * 1e-6;
+    ++frl_acc_.parts;
+    frl_acc_.dropped += n_drop;
+    frl_acc_.back += n_back;
+    frl_acc_.bytes += nb;
+    frl_acc_.ms += ms;
+    ++frl_pass_parts_;
+    frl_pass_back_ += n_back;
+    frl_pass_bytes_ += nb;
+    prb_acc_.units_out += n_back;
+    prb_acc_.bytes_out += nb;
+    prb_acc_.ms_out += ms;
+    return RAD_OK;
+}
+
 int Engine::prb_leave(const char* why, int fill_step) {
     if (!prb_on_) return RAD_OK;
     const uint64_t t0 = rad_mono_ns();

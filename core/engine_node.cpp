@@ -3250,8 +3250,8 @@ int Engine::follower_loop() {
                                      : "the body end is not inside this pass");
         }
         if (fel) {
-            parts.emplace_back(pass_h0, (int)prb_layers_);
-            parts.emplace_back((int)prb_layers_, pass_t);
+            /* lever FRL (tp8 loop R114, pp_prb_x + 1024): the body cut at its declared boundaries, a partial leave behind each */
+            for (const auto& pp : fel_parts(fel_m, pass_h0, (int)prb_layers_, pass_t, segs)) parts.push_back(pp);
         } else if (split) {
             /* tp8 loop D33: the set's boundaries (0 = every declared one: the program before D33) */
             const int sv = segset_now();
@@ -3449,7 +3449,16 @@ int Engine::follower_loop() {
                                        b->n_tok_decode == 0 && fn4::stage_noyield_fsa(fn4::stage_noyield())
                                    ? ++fsa_seq_ : 0;
         for (size_t k = 0; k < parts.size(); ++k) {
-            if (k > 0 && fel) {
+            if (k > 0 && fel && parts[k].first < (int)prb_layers_) {
+                /* Lever FRL (tp8 loop R114): behind body segment k - 1 (issued), its layers' body units leave and the victims
+                 * take their slots, lowest cone layer first; the copies are gated behind the segments issued so far */
+                if (const int pr = prb_leave_part(parts[k - 1].first, parts[k - 1].second,
+                                                  fmt("lever FRL: behind step %d's body segment [%d, %d)", sstep, parts[k - 1].first,
+                                                      parts[k - 1].second).c_str()); pr < 0) {
+                    pp_link_->fail(fmt("the follower's lever FRL failed at step %d: %s", sstep, rad_strerror(pr)));
+                    return fail_loop(pr);
+                }
+            } else if (k > 0 && fel) {
                 /* Lever FEL: no other frame between the two segments; PRB's leave (+ the cone fill) now, every rank parked with
                  * the body segment issued, so its copies are gated behind that segment's kernels */
                 const int fill_step = (fel_m & kFelFill) ? sstep : -1;
@@ -3465,6 +3474,16 @@ int Engine::follower_loop() {
                     tfl_tail_ = true;   /* the fill's pass is this one: the next frame (or an idle tick) may swap it back */
                 }
                 prb_exit_now_ = false;   /* left: nothing to do behind the pass */
+                if (frl_pass_parts_ > 0) {   /* lever FRL: this pass's partial leaves (rank 0's line, the run's sums) */
+                    ++frl_acc_.passes;
+                    RAD_INFO("lever FRL (pp_prb_x + 1024, tp8 loop R114): step %d's last pass ran in %zu segments; %lld partial leaves "
+                             "behind its body segments restored %lld victims (%s) over all ranks before the final leave; so far %lld "
+                             "passes, %lld parts, %lld body units dropped early, %lld victims back early (%s), %.1f ms of host issue",
+                             sstep, parts.size(), (long long)frl_pass_parts_, (long long)frl_pass_back_,
+                             humanb(frl_pass_bytes_).c_str(), (long long)frl_acc_.passes, (long long)frl_acc_.parts,
+                             (long long)frl_acc_.dropped, (long long)frl_acc_.back, humanb(frl_acc_.bytes).c_str(), frl_acc_.ms);
+                    frl_pass_parts_ = frl_pass_back_ = frl_pass_bytes_ = 0;
+                }
             } else if (k > 0) {
                 /* the segment k - 1 - ahead must have run before segment k goes out (ahead 1: one queued behind the
                  * running one), the other lanes' frames issued meanwhile */

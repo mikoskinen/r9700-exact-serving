@@ -635,7 +635,7 @@ int env_arena_hold() {
 }
 
 /* PREFILL TEAM 1126 build round 2 (levers PWD / PTU) + PREFILL round 112 (bits 8 PEL / 16 TFL) + PREFILL round 113 (bit 32 FPIE):
- * + bits 64 / 128 / 256 FEL (+ the cone fill, + armed passes) + PREFILL round 114 bit 512 IFL: RADIANCE_PP_PRB_X at start, 0 .. 1023
+ * + bits 64 / 128 / 256 FEL (+ the cone fill, + armed passes) + PREFILL round 114 bits 512 IFL / 1024 FRL: RADIANCE_PP_PRB_X at start, 0 .. 2047
  * (anything else, or unset, is 0). */
 int env_pp_prb_x() {
     static const int env = [] {
@@ -643,7 +643,7 @@ int env_pp_prb_x() {
         if (!e || !*e) return 0;
         char* end = nullptr;
         const long v = std::strtol(e, &end, 10);
-        return end && !*end && v >= 0 && v <= 1023 ? (int)v : 0;
+        return end && !*end && v >= 0 && v <= 2047 ? (int)v : 0;
     }();
     return env;
 }
@@ -1014,7 +1014,7 @@ int arena_hold() {   /* tp8 loop D151, lever ALH (each node's own arena, read at
     return v >= 0 ? v : env_arena_hold();
 }
 
-int pp_prb_x() {   /* PREFILL TEAM 1126 build round 2, levers PWD (bit 1) / PTU (bit 2 / 4); PREFILL r112 PEL (8) / TFL (16); r113 FPIE (32), FEL (64 / 128 / 256); r114 IFL (512): each node's own */
+int pp_prb_x() {   /* PREFILL TEAM 1126 build round 2, levers PWD (bit 1) / PTU (bit 2 / 4); PREFILL r112 PEL (8) / TFL (16); r113 FPIE (32), FEL (64 / 128 / 256); r114 IFL (512), FRL (1024): each node's own */
     const int v = st().val[kPpPrbX].load(std::memory_order_acquire);
     return v >= 0 ? v : env_pp_prb_x();
 }
@@ -2420,8 +2420,8 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kPpPrbX) {            /* PREFILL TEAM 1126 PWD / PTU: each node's own, read at every weight wait / PRB release */
-        if (v < 0 || v > 1023) {
-            if (err) *err = "pp_prb_x takes 0 (today) .. 1023, bits: 1 (lever PWD: one stream wait a PRB layer event a lane), 2 (lever PTU on "
+        if (v < 0 || v > 2047) {
+            if (err) *err = "pp_prb_x takes 0 (today) .. 2047, bits: 1 (lever PWD: one stream wait a PRB layer event a lane), 2 (lever PTU on "
                             "the leader: body units that went back to the host while PRB holds the body are swapped in again), 4 (PTU on "
                             "the follower too), 8 (lever PEL on the leader: the body leaves behind the prompt's last head), 16 (lever TFL "
                             "with PEL: that leave also fills the tail layers' pooled units, swapped back after the tail), 32 (lever FPIE "
@@ -2430,7 +2430,8 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                             "PRB's leave between them), 128 (with 64: that leave also fills the cone's other pooled units), 256 (with 64: "
                             "also a last pass the prefill stager would arm, which then runs unarmed), 512 (lever IFL on the follower, "
                             "with 32: at FPIE's idle entry its arena loan goes to a PRB body pass's level and the lent slots are filled "
-                            "then, not behind the next cold prompt's passes); set on both nodes";
+                            "then, not behind the next cold prompt's passes), 1024 (with 64: lever FRL, FEL's leave rolled over the last pass's body segments: "
+                            "behind each one its layers' body units leave and victims take their slots, lowest cone layer first); set on both nodes";
             return false;
         }
         return true;

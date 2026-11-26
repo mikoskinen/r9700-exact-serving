@@ -940,8 +940,11 @@
  *                   takes (recalled before the entry picks its victims, or grown) and the lent slots are filled behind the entry's
  *                   copies, so the next cold's passes neither recall nor regrow it -- START 57 / 60: the loan regrew at a cold's
  *                   first frame and its fills (~2.26 GiB a rank) shared the link with a body pass whose collectives ran ~2x
- *                   slower (+55..+75 ms on one pass of a 16k cold); 59 + 512 = 571. Set on BOTH nodes; unset = RADIANCE_PP_PRB_X
- *                   at start (0 .. 1023).
+ *                   slower (+55..+75 ms on one pass of a 16k cold); 59 + 512 = 571. 1024 (with 64) = lever FRL: FEL's leave rolled over
+ *                   the last pass's body, cut at every declared segment boundary inside it: behind each body segment but the last its
+ *                   layers' body units leave by address and the victims take their slots (lowest cone layer first), so their copies
+ *                   cross the link while the later body layers run (START 61: FEL's cone waited ~60 ms for its first layer behind the
+ *                   whole body). Set on BOTH nodes; unset = RADIANCE_PP_PRB_X at start (0 .. 2047).
  *   pp_wait_steal  scheduler, the two-node LEADER (tp8 loop P65, lever WST; 121 here, after pp_long_bg): D = 1 .. 8 -- a decode
  *                   lane's plan first takes FRESH waiting requests (never planned, nothing looked up or held) from the other decode
  *                   lanes' queues while it has a free card for each and the two lanes' live counts (running + waiting) stay within D
@@ -1617,9 +1620,9 @@ inline int  lbp_cap(int v) { return v > 0 ? (v >> 3) & 3 : 0; }
  * unset, is 0 = today). Each node's own, read at every armed prefill-stager pass (Ctx::run_step): 1 = that pass's collectives take no
  * link hold, so the stager's copy lists never pause for them (stage_link_hold, runtime/stager.h). */
 int  stage_noyield();
-/* PREFILL TEAM 1126 build round 2 (pp_prb_x, levers PWD / PTU): the switch once set, else RADIANCE_PP_PRB_X at start (0 .. 1023: bits 1 PWD, 2 / 4 PTU, 8 PEL, 16 TFL, 32 FPIE, 64 / 128 / 256 FEL, 512 IFL;
+/* PREFILL TEAM 1126 build round 2 (pp_prb_x, levers PWD / PTU): the switch once set, else RADIANCE_PP_PRB_X at start (0 .. 2047: bits 1 PWD, 2 / 4 PTU, 8 PEL, 16 TFL, 32 FPIE, 64 / 128 / 256 FEL, 512 IFL, 1024 FRL;
  * anything else, or unset, is 0 = today); read at every weight wait (bit 1) and at every PRB release (bit 2: the leader's, bit 4: the
- * follower's; bit 32 at the follower's idle ticks, 64 / 128 / 256 at its prompt's last pass, 512 at its idle entry). Values 0 .. 1023. */
+ * follower's; bit 32 at the follower's idle ticks, 64 / 128 / 256 / 1024 at its prompt's last pass, 512 at its idle entry). Values 0 .. 2047. */
 int  pp_prb_x();
 /* tp8 loop D148 (lever EKP in process): stage_noyield's value = SNY's bit 0 + 2 x EKP's mode (0 .. 2) */
 inline int stage_noyield_sny(int v) { return v > 0 ? v & 1 : 0; }
