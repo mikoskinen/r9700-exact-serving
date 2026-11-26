@@ -1960,7 +1960,7 @@ __global__ __launch_bounds__(256) void xm_wpl_kernel(MxMrArgs A) { R4D_IKA_ENTRY
     }
 }
 
-/* xm_wpc_kernel (lever MXQ, DRAFTER round 239): xm_wpl_kernel's item, slab and operations with a COALESCED weight loader -- the
+/* xm_wpc_kernel (lever MXL, DRAFTER round 239): xm_wpl_kernel's item, slab and operations with a COALESCED weight loader -- the
  * slab's 256 rows x 17 dwords (4 blocks) enumerated row-major, thread t loading dwords t + 256 i (i < 17: a wave's load = 32
  * consecutive dwords of 2-3 rows, not 32 rows' windows), stored raw in LDS (row r at dwords 17 r .. 17 r + 16); the lane reads
  * its block's qs words and scale byte from the raw row (as xm_wpd). Each output = xm_wm_kernel's operations (the same B words,
@@ -2843,7 +2843,7 @@ static int xm_wpd_moe(RadStream s, const R4dMxMrCall& c, int NT, int gridcap);
 static int xm_wpc_moe(RadStream s, const R4dMxMrCall& c, int NT, int gridcap);
 static int xm_wpl_moe(RadStream s, const R4dMxMrCall& c, int NT, int gridcap, int AB = 0) {
     if (NT == 6 || NT == 7) return xm_wpd_moe(s, c, NT == 6 ? 2 : 4, gridcap);   /* round 239 bench pin: the double-buffered form */
-    if (NT == 14 || NT == 15) return xm_wpc_moe(s, c, NT == 14 ? 2 : 4, gridcap);   /* lever MXQ pin: the coalesced loader */
+    if (NT == 14 || NT == 15) return xm_wpc_moe(s, c, NT == 14 ? 2 : 4, gridcap);   /* lever MXL pin: the coalesced loader */
     const int PF = (NT & 9) == 9 ? 4 : (NT & 8) ? 3 : (NT & 1) ? 2 : 1;   /* round 239: an odd NT = NT - 1 at PF 2; NT + 8 = PF 3; NT + 9 = PF 4 */
     NT &= 6;
     bool has = false;
@@ -2880,7 +2880,7 @@ static int xm_wpl_moe(RadStream s, const R4dMxMrCall& c, int NT, int gridcap, in
     return R4D_MX_MR_DECLINE;
 }
 
-/* xm_wpc_kernel's launch (lever MXQ): xm_wpl's geometry (rows dword-aligned, K a multiple of 128, 16-byte activation rows). */
+/* xm_wpc_kernel's launch (lever MXL): xm_wpl's geometry (rows dword-aligned, K a multiple of 128, 16-byte activation rows). */
 static int xm_wpc_moe(RadStream s, const R4dMxMrCall& c, int NT, int gridcap) {
     const long long rb = (long long)(c.K / 32) * 17;
     const bool al = rb % 4 == 0 && c.w_ld % 4 == 0 && (c.wtab || ((((uintptr_t)c.w & 3u) == 0) && c.w_es % 4 == 0));
