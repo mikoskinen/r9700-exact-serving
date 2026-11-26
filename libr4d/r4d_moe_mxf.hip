@@ -1062,11 +1062,14 @@ int mxf_bmaj_env() {
 }
 // R4D_MXF_D3=1: the 3-bit d plane (MXF2 proper, kernel team mxgdBCXM's records): the unit's second weight holds the 3-bit plane
 // [N/16][ceil(K/640)][32] u32 + the f32 channel scales 2^(Wref - 127) [N] + zero padding to the release's E8M0 byte count (rows of
-// span > 7 refused). 0 / unset: the 8-bit plane with Wref in its low bits (the release-bytes form).
+// span > 7 refused). R4D_MXF_D3=2 (MXF night item 1, the COMPACT unit): the same plane + scales and NO padding -- the stored weight is
+// u8 [N, 8 ceil(K/640) + 4] (N K / 32 -> 8.5 % / 12 % of it at K 5120 / 640), so every unit is smaller (gate_up 1280 x 5120 + down
+// 5120 x 640: 5,222,400 -> 5,063,680 B, -3.04 %; the odd class 4,177,920 -> 4,063,232 B, -2.75 %); the core sizes slots, pools and
+// copies from the layout's bytes. The kernel reads the same bytes in both. 0 / unset: the 8-bit plane with Wref in its low bits.
 int mxf_d3_env() {
     static const int v = [] {
         const char* e = std::getenv("R4D_MXF_D3");
-        return e && e[0] == '1' && !e[1] ? 1 : 0;
+        return e && (e[0] == '1' || e[0] == '2') && !e[1] ? e[0] - '0' : 0;   // 2 = the compact unit (MXF night item 1)
     }();
     return v;
 }
@@ -1074,7 +1077,8 @@ int mxf_cap(long ne, long TR) { return (int)((ne < TR ? ne : TR) + (TR + 63) / 6
 // A weight table operand (RAD_WTAB): a device array of entry pointers (stride[0] 0), each entry [n, k] of `dtype` (or u8 for d).
 bool mxf_tab(const RadTensor* t, bool d, long entries, long n, long k) {
     if (!t || !t->data || t->rank != 3 || t->stride[0] != 0 || t->shape[0] < entries || t->shape[1] != n) return false;
-    if (d) return (t->dtype == RAD_E8M0 || t->dtype == RAD_U8) && t->shape[2] == k / 32;
+    if (d) return ((t->dtype == RAD_E8M0 || t->dtype == RAD_U8) && t->shape[2] == k / 32) ||
+                  (t->dtype == RAD_U8 && t->shape[2] == 8 * ((k / 64 + 9) / 10) + 4);   // the compact unit (R4D_MXF_D3=2)
     return t->dtype == RAD_FP4E2M1 && t->shape[2] == k;
 }
 // The relayout's geometry: operands 2 / 3 (even class) at N / K, 6 / 7 (odd class) at N_odd / K_odd (moe_gemm_q's two tables).
@@ -1100,7 +1104,8 @@ extern "C" int r4d_rad_layout_moe_mxf(const RadParam* p, int n_p, int operand, c
     if (!r4d_enc::affine(enc, RAD_FP4E2M1, RAD_E8M0, 1, 32)) return RAD_E_DTYPE;
     if (!out || !pl || !sel || !r4d_enc::selects(enc, sel, n, d ? "scale" : "codes") || !r4d_enc::dims(pl[0], N, d ? K / 32 : K))
         return RAD_E_SHAPE;
-    if (d) mxf_fill(out, mxf_d3_env() ? "r4d.mxf2.d3cs" : "r4d.mxf2.d8w", RAD_E8M0, N, K / 32, N * K / 32);
+    if (d && mxf_d3_env() == 2) mxf_fill(out, "r4d.mxf2.d3k", RAD_U8, N, 8 * ((K / 64 + 9) / 10) + 4, N * (8 * ((K / 64 + 9) / 10) + 4));
+    else if (d) mxf_fill(out, mxf_d3_env() ? "r4d.mxf2.d3cs" : "r4d.mxf2.d8w", RAD_E8M0, N, K / 32, N * K / 32);
     else mxf_fill(out, mxf_bmaj_env() ? "r4d.mxf2.rec.bm" : "r4d.mxf2.rec.tm", RAD_FP4E2M1, N, K, N * K / 2);
     return RAD_OK;
 }
@@ -1109,9 +1114,9 @@ extern "C" int r4d_rad_layout_moe_mxf(const RadParam* p, int n_p, int operand, c
 // card (codes: mxf_pack_kernel's records; d: 8 * clamp(Wref - E8M0)) plus Wref's bits in the d bytes' low bits.
 extern "C" int r4d_mxf_relayout_host(const uint8_t* src, long long N, long long K, int d, int bmaj, uint8_t* dst, long long* bad_row,
                                      int* bad_span) {
-    if (d == 3) {   // the 3-bit d plane + f32 channel scales + zero padding (dst is the release's N K / 32 bytes)
+    if (d == 3 || d == 4) {   // the 3-bit d plane + f32 channel scales (+ zero padding to the release's N K / 32 bytes at 3; none at 4)
         const long long kpb = K >> 6, nt = N >> 4, nq = (kpb + 9) / 10, G = K / 32;
-        std::memset(dst, 0, (size_t)(N * G));
+        std::memset(dst, 0, (size_t)(d == 4 ? N * (8 * nq + 4) : N * G));
         uint32_t* dw = (uint32_t*)dst;
         float* cs = (float*)(dst + nt * nq * 128);
         for (long long n = 0; n < N; ++n) {
@@ -1190,9 +1195,10 @@ extern "C" int r4d_rad_relayout_moe_mxf(const RadParam* p, int n_p, int operand,
     static std::atomic<int> said{0};
     if (!said.exchange(1))
         std::fprintf(stderr, "radiance: libr4d: lever MXF: the routed experts are relaid at load: %s code records + %s (R4D_MXF_D3=%d, "
-                             "R4D_MXF_BMAJ=%d); each unit keeps the release's byte count; a row of E8M0 span > %d stops the load\n",
-                     mxf_bmaj_env() ? "bundle-major" : "tile-major",
-                     mxf_d3_env() ? "the 3-bit d plane + f32 channel scales (MXF2's records)" : "the 8-bit d plane with the row's max exponent in its low bits",
+                             "R4D_MXF_BMAJ=%d); a row of E8M0 span > %d stops the load\n", mxf_bmaj_env() ? "bundle-major" : "tile-major",
+                     mxf_d3_env() == 2 ? "the 3-bit d plane + f32 channel scales, COMPACT units (smaller than the release's)"
+                     : mxf_d3_env() ? "the 3-bit d plane + f32 channel scales inside the release's byte count"
+                                    : "the 8-bit d plane with the row's max exponent in its low bits (the release's byte count)",
                      mxf_d3_env(), mxf_bmaj_env(), mxf_d3_env() ? 7 : 8);
     RadLayout L;
     const int rc = r4d_rad_layout_moe_mxf(p, n_p, operand, enc, sel, pl, n, &L);
@@ -1201,7 +1207,7 @@ extern "C" int r4d_rad_relayout_moe_mxf(const RadParam* p, int n_p, int operand,
     long long N = 0, K = 0; bool d = false;
     mxf_lay_geom(p, n_p, operand, &N, &K, &d);
     long long bad_row = -1; int span = 0;
-    const int st = r4d_mxf_relayout_host((const uint8_t*)pl[0].data, N, K, d ? (mxf_d3_env() ? 3 : 1) : 0, mxf_bmaj_env(), (uint8_t*)dst, &bad_row, &span);
+    const int st = r4d_mxf_relayout_host((const uint8_t*)pl[0].data, N, K, d ? (mxf_d3_env() == 2 ? 4 : mxf_d3_env() ? 3 : 1) : 0, mxf_bmaj_env(), (uint8_t*)dst, &bad_row, &span);
     if (st != RAD_OK)
         std::fprintf(stderr, "radiance: libr4d: moe_mxf: an expert's E8M0 row %lld (of %lld, K %lld) spans %d > %d below its max, past the MXF "
                              "d plane's exact range: refused (serve this model without RADIANCE_DS41_MXF%s)\n", bad_row, N, K, span,
