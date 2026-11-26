@@ -2974,6 +2974,47 @@ TEST(a_slow_issue_line_names_the_issues_and_serves_one_process_tokens) {
     }
 }
 
+/* tp8 loop D144 (DECODE round 118; VRAM audit 26.11. finding 2): RADIANCE_PP_EXPERTS_FIRST=1 on both nodes takes the VRAM budget's
+ * no-lender split on a pipeline node (experts first, the KV cache one --max-model-len sequence or what is left), since a pipeline
+ * node's cache lends nothing. The host backend has no virtual memory (its budget never had a lender) and the llama stand-in no
+ * experts, so the claims are the wiring: each node names the rule at start ('nothing to change here' on this device), a 2-lane
+ * W(1,3) pair serves one process's tokens with it, and without it no node prints the line. */
+TEST(d144_experts_first_on_a_pipeline_node_is_named_and_serves_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<int32_t> p = prompt_ids(1441, 300);
+    std::vector<int32_t> ref;
+    {
+        Serving sv;
+        REQUIRE(sv.start("", { "--max-num-seqs", "6" }, { "RADIANCE_PP_EXPERTS_FIRST=1" }));
+        ref = complete(sv.port, p, 24);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK(sv.lead.output().find("RADIANCE_PP_EXPERTS_FIRST=1 (tp8 loop D144)") == std::string::npos);   /* one process: no pipeline */
+    }
+    CHECK(!ref.empty());
+    for (const bool on : { false, true }) {
+        Serving sv;
+        std::vector<std::string> env = kSplitEnv;
+        if (on) env.push_back("RADIANCE_PP_EXPERTS_FIRST=1");
+        REQUIRE(sv.start("1,3", { "--max-num-seqs", "6", "--pp-lanes", "2" }, env));
+        const std::vector<int32_t> got = complete(sv.port, p, 24);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        CHECK(got == ref);
+        for (const std::string& lg : { sv.lead.output(), sv.fol.output() }) {
+            const size_t at = lg.find("two-node pipeline: RADIANCE_PP_EXPERTS_FIRST=1 (tp8 loop D144)");
+            CHECK_EQ(at != std::string::npos, on);
+            if (at != std::string::npos) {
+                CHECK(lg.find("nothing to change here: the budget had no lender on this device", at) != std::string::npos);
+                fprintf(stderr, "    D144 %s\n", lg.substr(at, lg.find('\n', at) - at).c_str());
+            }
+        }
+        fprintf(stderr, "    D144 W(1,3) 2 lanes, RADIANCE_PP_EXPERTS_FIRST %s: tokens %s one process's\n", on ? "=1" : "unset",
+                got == ref ? "=" : "DIFFER FROM");
+    }
+}
+
 /* tp8 dev D8 (RADIANCE_PP_NODE_IDLE=1 on both nodes): a cold multi-chunk prompt and its decode at 2 lanes, W(0,2) and
  * W(1,3), serve one process's tokens, and each node prints its node-idle line for the run at stop -- parts read from
  * their events (none dropped or unread), rank 0's receives of the other node's crossing counted (the leader's X2, the
