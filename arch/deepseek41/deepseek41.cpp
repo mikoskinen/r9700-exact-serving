@@ -428,6 +428,10 @@ struct Layer {
         std::vector<rad_op> o_a;
         bool oa_tw = false;
         bool tw_only = false;   /* round 104: the twins are the shard's only weights (o_a groups write Model::oa_g) */
+        /* RSA PORT 26.11. (START 47's finding): the attention forms today's issue takes, with this shard's sinks -- lever DKV's
+         * attn_sparse_sink_unpacked (+ plan_full) over latent_unpack's rows, and lever K1 fold d (the attention + its output's
+         * inverse rope + round trip in one op) incl. its unpacked forms; 0 where no library serves them (the plain op then) */
+        rad_op attn_lu = 0, attn_luf = 0, attn_rt = 0, attn_rtlu = 0, attn_rtluf = 0;
     };
     std::vector<RsaShard> rsa;
     /* Lever K1's folds (k1_read_env), 0 where not declared: kv_fs = kv_f + kv_st
@@ -4746,6 +4750,7 @@ static int64_t rsa_min_rows() {
     return v;
 }
 static std::atomic<long long> g_rsa_passes{0}, g_rsa_lp{0}, g_rsa_qr{0}, g_rsa_back{0};
+static std::atomic<long long> g_rsa_lu{0};   /* RSA PORT: quarter layer-passes over lever DKV-U's plan (rank 0) */
 /* tp8 loop P25s (PREFILL round 17) -- the SP route's in-process switches, so ONE start serves both arms of an A / B (TESTQUEUE
  * 2b: the control beside RADIANCE_DS41_SPHC=1024 SPHC_ATTN=1 SPHC_SEG=3) on the same image, cards and load. Each only takes
  * away what the start's env declared, and its default is that env's (a start that sets none of them is today's):
@@ -5974,6 +5979,38 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                              r > 0 ? std::initializer_list<rad_buf>{ m.q, m.sel } : std::initializer_list<rad_buf>{ m.q },
                              { m.o });
                 if (!sh.attn) return RAD_E_INVAL;
+                /* RSA PORT 26.11.: the forms today's issue takes at this layer (attn_one / dkv_attn), with shard k's sinks: a
+                 * compressed layer's prefill attention over latent_unpack's rows (lever DKV-U; plan_full = the LDS-free form) and
+                 * lever K1 fold d (the output's inverse rope + round trip inside the attention). START 47 issued the plain op on the
+                 * packed nvfp4 latent and o's rope apart: the same bytes, ~+0.2 ms a 1k rows a compressed layer-pass. */
+                if (r > 0 && m.lu && L.attn_lu) {
+                    sh.attn_lu = fused(b, "attn_sparse_sink_unpacked", ap, { sh.sinks }, { m.q, m.sel, m.lu }, { m.o });
+                    std::vector<RadParam> af = ap;
+                    af.push_back(RAD_INT("plan_full", 1));
+                    sh.attn_luf = fused(b, "attn_sparse_sink_unpacked", af, { sh.sinks }, { m.q, m.sel, m.lu }, { m.o });
+                }
+                if (L.attn_rt) {
+                    std::vector<RadParam> fp = ap;
+                    fp.push_back(RAD_INT("rot", m.c.rope));
+                    fp.push_back(RAD_INT("off", hd - m.c.rope));
+                    fp.push_back(RAD_STR("mode", "gptj"));
+                    fp.push_back(RAD_INT("inverse", 1));
+                    fp.push_back(RAD_INT("block", 32));
+                    fp.push_back(RAD_STR("format", "fp8_e4m3"));
+                    fp.push_back(RAD_STR("block_scale", "ue8m0"));
+                    sh.attn_rt = fused(b, "attn_sparse_sink_rope_roundtrip", fp, { sh.sinks },
+                                       r > 0 ? std::initializer_list<rad_buf>{ m.q, m.sel, cs }
+                                             : std::initializer_list<rad_buf>{ m.q, cs },
+                                       { m.o });
+                    if (r > 0 && m.lu && L.attn_rtlu && sh.attn_rt) {
+                        sh.attn_rtlu = fused(b, "attn_sparse_sink_rope_roundtrip_unpacked", fp, { sh.sinks },
+                                             { m.q, m.sel, cs, m.lu }, { m.o });
+                        std::vector<RadParam> ff = fp;
+                        ff.push_back(RAD_INT("plan_full", 1));
+                        sh.attn_rtluf = fused(b, "attn_sparse_sink_rope_roundtrip_unpacked", ff, { sh.sinks },
+                                              { m.q, m.sel, cs, m.lu }, { m.o });
+                    }
+                }
                 for (int j = 0; j < m.gr; ++j) {
                     const int gi_ = (int)(k * m.gr + j);
                     if (tw_only) {   /* the group's own twin entry (P30t's sidecar holds every group's '#pf') */
@@ -13271,10 +13308,10 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                     fprintf(stderr, "radiance: deepseek41: lever RSA (tp8 loop P108, RADIANCE_DS41_RSA=1 + ds41_sphc_attn + %d): %lld SP "
                                     "passes ran %lld encoder layer-passes row-sharded (no attention reduce-scatter; %lld of them no "
                                     "gather of qr either), %lld layer-passes in today's form (the twin choice of a quarter is not the "
-                                    "whole launch's, or not one sequence); this one step %d, %lld rows, quarter %lld, pp rank %d, "
-                                    "%d / %d / %d\n",
-                            rsa_bits, pn, lp, lq, lb, batch->step, (long long)T, (long long)spq, m.pp ? m.pp_rank : 0, sp_ra, sp_raq,
-                            sp_rab);
+                                    "whole launch's, or not one sequence); %lld compressed layer-passes over lever DKV-U's quarter "
+                                    "plan (RSA PORT); this one step %d, %lld rows, quarter %lld, pp rank %d, %d / %d / %d\n",
+                            rsa_bits, pn, lp, lq, lb, g_rsa_lu.load(std::memory_order_relaxed), batch->step, (long long)T,
+                            (long long)spq, m.pp ? m.pp_rank : 0, sp_ra, sp_raq, sp_rab);
             }
             if (sp_rp > 0 || sp_rq > 0) {   /* tp8 loop P108: the RSAP probe's own line (the first and every 64th probed pass) */
                 const long long pn = g_sp_rsap_passes.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -14314,6 +14351,24 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                     return (k == (int)m.ar || !m.rsa_f4) ? R(m.attn_out, sp0, spn) : brows(m.rsa_p[k < (int)m.ar ? k : k - 1], spn);
                 };
                 if (late) mix_a_sp();
+                /* RSA PORT 26.11.: a compressed layer's quarter reads lever DKV-U's plan as today's whole launch does -- ONE
+                 * latent_unpack over the quarter (its rows' last position, the segment's cu view: the same span the four
+                 * attention launches compute from the same operands) into m.lu's rows [0, T), read by every shard; it overwrites
+                 * what dkv_attn's held plans describe, so those are dropped (they unpack again when read) */
+                bool rsa_lu = false, rsa_full = false;
+                if (r > 0 && m.lu && L.lu_unpack && (ofold ? (L.attn_rtlu != 0) : (L.attn_lu != 0)) && spn > kBiBand) {
+                    const int src = c.src_of[(size_t)l];
+                    const auto* cbb = kv_batch(batch, m.comp[r]);
+                    const RadOperand uo[] = { kv_cache(m.comp[r], src),
+                                              praw2(cbb->block_table + s.s0 * cbb->block_table_pitch, RAD_I32, 1, cbb->block_table_pitch),
+                                              qpos, cuv, brows(m.lu, T) };
+                    rad_issue(x, L.lu_unpack, uo, 5, spn);
+                    t_dkv_lu.clear();
+                    rsa_lu = true;
+                    const int64_t lp = batch->positions_h ? (int64_t)batch->positions_h[sp0 + spn - 1] : -1;
+                    rsa_full = lp >= 0 && (lp + 1) / L.r <= m.lu_e * T;
+                    if (rad_rank(x) == 0) g_rsa_lu.fetch_add(1, std::memory_order_relaxed);
+                }
                 with_rows(sp0, spn, [&] {
                     const TwinScope tws(true, spn);   /* the quarter's twin classes (kTwSub: t_twin_sub_ok), as checked above */
                     for (int k = 0; k < g.world; ++k) {
@@ -14321,20 +14376,34 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                         const Layer::RsaShard* sh = own ? nullptr : &L.rsa[(size_t)k];
                         lin_issue(x, m, own ? L.q_b : sh->q_b, spn, R(m.qrn, sp0, spn), own ? L.wq_b : sh->wq_b, R(m.q, sp0, spn));
                         RAD_ISSUE_N(x, L.q_rope, spn, R(m.q, sp0, spn), rr_tab(m, cs), RP(sp0, spn));
-                        const rad_op ao = own ? L.attn : sh->attn;
                         const rad_weight sk = own ? L.sinks : sh->sinks;
+                        /* RSA PORT 26.11.: today's forms (attn_one / dkv_attn) with shard k's ops: fold d where today folds,
+                         * the unpacked forms over this quarter's plan (rsa_lu) where today's compressed layer reads one */
+                        const rad_op rt = own ? L.attn_rt : sh->attn_rt;
+                        const bool of = ofold && rt;
+                        std::vector<RadOperand> av = { R(m.q, sp0, spn), kv_cache(m.win, l), wbt, wq, RAD_NONE, RAD_NONE, RAD_NONE,
+                                                       qpos, cuv, RAD_W(sk), R(m.o, sp0, spn) };
+                        rad_op ao = of ? rt : (own ? L.attn : sh->attn);
                         if (r > 0) {
                             const int src = c.src_of[(size_t)l];
                             const auto* cbb = kv_batch(batch, m.comp[r]);
-                            const RadOperand cbt = praw2(cbb->block_table + s.s0 * cbb->block_table_pitch, RAD_I32, 1,
-                                                         cbb->block_table_pitch);
-                            RAD_ISSUE_N(x, ao, spn, R(m.q, sp0, spn), kv_cache(m.win, l), wbt, wq, kv_cache(m.comp[r], src), cbt,
-                                        R(m.sel, sp0, spn), qpos, cuv, RAD_W(sk), R(m.o, sp0, spn));
-                        } else {
-                            RAD_ISSUE_N(x, ao, spn, R(m.q, sp0, spn), kv_cache(m.win, l), wbt, wq, RAD_NONE, RAD_NONE, RAD_NONE,
-                                        qpos, cuv, RAD_W(sk), R(m.o, sp0, spn));
+                            av[4] = kv_cache(m.comp[r], src);
+                            av[5] = praw2(cbb->block_table + s.s0 * cbb->block_table_pitch, RAD_I32, 1, cbb->block_table_pitch);
+                            av[6] = R(m.sel, sp0, spn);
                         }
-                        if (L.o_f) {
+                        if (of) av.push_back(rr_tab(m, cs));
+                        if (rsa_lu) {
+                            const rad_op uo = of ? (rsa_full ? (own ? L.attn_rtluf : sh->attn_rtluf) : (own ? L.attn_rtlu : sh->attn_rtlu))
+                                                 : (rsa_full ? (own ? L.attn_luf : sh->attn_luf) : (own ? L.attn_lu : sh->attn_lu));
+                            if (uo) {
+                                ao = uo;
+                                av.push_back(brows(m.lu, T));
+                            }
+                        }
+                        if (of && m.rr.on) av.push_back(RP(sp0, spn));   /* VRAM audit track R: the fold's rope_rows */
+                        rad_issue(x, ao, av.data(), (int)av.size(), spn);
+                        if (of) {   /* the output's inverse rope + round trip ran inside the attention (fold d) */
+                        } else if (L.o_f) {
                             RAD_ISSUE_N(x, L.o_f, spn, R(m.o, sp0, spn), rr_tab(m, cs), RP(sp0, spn));
                         } else {
                             RAD_ISSUE_N(x, L.o_rope, spn, R(m.o, sp0, spn), rr_tab(m, cs), RP(sp0, spn));

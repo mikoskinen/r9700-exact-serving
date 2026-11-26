@@ -37,6 +37,8 @@
 extern "C" int r4d_rad_ds41_attn_sparse_sink(const RadArgs*, RadStream);
 extern "C" int r4d_ds41_entry_store_nv4(const RadArgs*, RadStream);
 extern "C" int r4d_rad_add_fold4(const RadArgs*, RadStream);
+extern "C" int r4d_rad_ds41_latent_unpack(const RadArgs*, RadStream);
+extern "C" int r4d_rad_ds41_attn_sparse_sink_unpacked(const RadArgs*, RadStream);
 
 namespace {
 
@@ -192,6 +194,97 @@ int attn(const Fix& f, bool packed, int64_t r0, int64_t n, const int32_t* cu, co
     return r4d_rad_ds41_attn_sparse_sink(&a, nullptr);
 }
 
+/* RSA PORT 26.11. (START 47's finding): a compressed layer's quarter over lever DKV-U's plan, as the corrected issue runs it --
+ * ONE latent_unpack over the quarter (M = n, the quarter's positions, the segment's cu view, the plan buffer's whole capacity
+ * `rows` x `per` entries), then attn_sparse_sink_unpacked over the quarter with those operands (+ plan_full 0 / 1) */
+int unpack_q(const Fix& f, int64_t r0, int64_t n, const int32_t* cu, uint16_t* u, int64_t rows, int64_t w) {
+    RadTensor t[5] = { tens(f.pk.data(), RAD_BF16, { f.ncblk, 1, f.ratio, kSlots / f.ratio }), tens(f.cbt.data(), RAD_I32, { 1, f.ncbt }),
+                       tens(f.pos.data() + r0, RAD_I32, { n }), tens(cu, RAD_I32, { 2 }), tens(u, RAD_BF16, { rows, w }) };
+    RadParam p[4] = { pint("M", n), pint("dim", kD), pint("ratio", f.ratio), pstr("latent_format", "nvfp4") };
+    RadArgs a{};
+    a.t = t;
+    a.n_t = 5;
+    a.p = p;
+    a.n_p = 4;
+    return r4d_rad_ds41_latent_unpack(&a, nullptr);
+}
+int attn_u(const Fix& f, int64_t r0, int64_t n, const int32_t* cu, const int32_t* wused, const uint16_t* q, int64_t qp,
+           uint16_t* out, const uint16_t* u, int64_t rows, int64_t w, bool plan_full) {
+    RadTensor t[12] = {
+        tens(q + r0 * qp, RAD_BF16, { n, (int64_t)f.H * kD }, qp),
+        tens(f.wc.data(), RAD_BF16, { f.nwblk, 1, f.bs, kD }),
+        tens(f.wbt.data(), RAD_I32, { 1, f.nwbt }),
+        tens(wused, RAD_I32, { 1 }),
+        tens(f.pk.data(), RAD_BF16, { f.ncblk, 1, f.ratio, kSlots / f.ratio }),
+        tens(f.cbt.data(), RAD_I32, { 1, f.ncbt }),
+        tens(f.sel.data() + r0 * f.topk, RAD_I32, { n, f.topk }),
+        tens(f.pos.data() + r0, RAD_I32, { n }),
+        tens(cu, RAD_I32, { 2 }),
+        tens(f.sink.data(), RAD_F32, { f.H }),
+        tens(out + r0 * (int64_t)f.H * kD, RAD_BF16, { n, (int64_t)f.H * kD }),
+        tens(u, RAD_BF16, { rows, w }),
+    };
+    std::vector<RadParam> p = { pint("M", n), pint("heads", f.H), pint("dim", kD), pint("window", f.win), pint("ratio", f.ratio),
+                                pint("topk", f.topk), pf64("scale", 1.0 / std::sqrt((double)kD)), pstr("dtype", "bf16"),
+                                pstr("latent_format", "nvfp4") };
+    if (plan_full) p.push_back(pint("plan_full", 1));
+    RadArgs a{};
+    a.t = t;
+    a.n_t = 12;
+    a.p = p.data();
+    a.n_p = (int)p.size();
+    return r4d_rad_ds41_attn_sparse_sink_unpacked(&a, nullptr);
+}
+/* index_topk's order (ascending, then -1): the DKV-U tiles are runs of the sorted selections, as on cards */
+Fix sorted_sel(Fix f) {
+    for (int m = 0; m < f.M; ++m) {
+        int32_t* r = &f.sel[(size_t)(m * f.topk)];
+        std::sort(r, r + f.topk, [](int32_t x, int32_t y) { return (x < 0) != (y < 0) ? y < 0 : x < y; });
+    }
+    return f;
+}
+void quarter_unpacked_case(const char* name, const Fix& f, int64_t per) {
+    const int64_t row = (int64_t)f.H * kD;
+    const size_t no = (size_t)f.M * row;
+    const int32_t cu_whole[2] = { 0, f.M };
+    std::vector<uint16_t> whole(no, 0x5555);
+    expect(attn(f, true, 0, f.M, cu_whole, f.wused.data(), f.q.data(), row, whole.data()) == RAD_OK, name, "whole launch (plain, packed)");
+    const int64_t q = (f.M + 3) / 4, rows = f.M, w = per * kD;
+    for (int pf = 0; pf < 2; ++pf) {
+        std::vector<uint16_t> rsa(no, 0x3333);
+        for (int r = 0; r < 4; ++r) {
+            const int64_t r0 = std::min<int64_t>(r * q, f.M), n = std::max<int64_t>(0, std::min<int64_t>(q, f.M - r0));
+            if (n == 0) continue;
+            const int32_t t = f.pos[(size_t)f.M - 1] - f.pos[(size_t)(r0 + n - 1)];
+            const int32_t wq[1] = { f.wused[0] - t };
+            std::vector<uint16_t> ub((size_t)(rows * w + 8), 0x4444);
+            uint16_t* u = (uint16_t*)(((uintptr_t)ub.data() + 15) & ~(uintptr_t)15);
+            for (int64_t i = 0; i < rows * w; ++i) u[i] = 0x4444;
+            expect(unpack_q(f, r0, n, cu_whole, u, rows, w) == RAD_OK, name, "quarter latent_unpack");
+            expect(attn_u(f, r0, n, cu_whole, wq, f.q.data(), row, rsa.data(), u, rows, w, pf != 0) == RAD_OK, name,
+                   "quarter attn_sparse_sink_unpacked");
+            int64_t d = 0;
+            for (int64_t i = r0 * row; i < (r0 + n) * row; ++i) d += rsa[(size_t)i] != whole[(size_t)i];
+            char what[200];
+            std::snprintf(what, sizeof what, "quarter %d over DKV-U's quarter plan (%lld x %lld entries, plan_full %d): bits differ "
+                          "from the whole plain launch's", r, (long long)rows, (long long)per, pf);
+            expect(d == 0, name, what, d, n * row);
+        }
+    }
+    if (per == 1) {   /* MUTANT: the plan unpacked over the WHOLE segment's rows (its last position) read by quarter 0: the
+                       * truncated plan's span differs from the one quarter 0 computes, so its rows are read at the wrong entries */
+        const int32_t t = f.pos[(size_t)f.M - 1] - f.pos[(size_t)(q - 1)];
+        const int32_t wq[1] = { f.wused[0] - t };
+        std::vector<uint16_t> ub((size_t)(rows * w + 8), 0x4444), mut(no, 0x1111);
+        uint16_t* u = (uint16_t*)(((uintptr_t)ub.data() + 15) & ~(uintptr_t)15);
+        expect(unpack_q(f, 0, f.M, cu_whole, u, rows, w) == RAD_OK, name, "mutant: whole-segment latent_unpack");
+        expect(attn_u(f, 0, q, cu_whole, wq, f.q.data(), row, mut.data(), u, rows, w, false) == RAD_OK, name, "mutant launch");
+        int64_t dm = 0;
+        for (int64_t i = 0; i < q * row; ++i) dm += mut[(size_t)i] != whole[(size_t)i];
+        expect(dm > 0, name, "MUTANT (quarter 0 over the whole segment's truncated plan) was not caught", dm, 0);
+    }
+}
+
 void quarter_case(const char* name, const Fix& f, bool packed, int64_t q_pitch) {
     const int64_t qp = q_pitch ? q_pitch : (int64_t)f.H * kD, row = (int64_t)f.H * kD;
     std::vector<uint16_t> qv((size_t)(f.M * qp), 0);
@@ -344,6 +437,18 @@ int main() {
     {
         const Fix f = make(103, 1, 256, 2047, 1200);
         quarter_case("WMMA, 256 rows, ratio 1, bf16 latent, window table from position 1200", f, false, 0);
+    }
+    /* RSA PORT 26.11.: the compressed layers' quarters over lever DKV-U's plan (the corrected issue), a plan that holds every
+     * entry (8 a row) and one that holds only part (1 a row: the attention unpacks the rest itself; plan_full wrong = exact too) */
+    {
+        const Fix f = make(105, 4, 256, 3071, 0);
+        quarter_unpacked_case("DKV-U quarters, 256 rows, ratio 4, plan 8 a row", sorted_sel(f), 8);
+        quarter_unpacked_case("DKV-U quarters, 256 rows, ratio 4, plan 1 a row", sorted_sel(f), 1);
+    }
+    {
+        const Fix f = make(106, 4, 380, 5000, 4500);
+        quarter_unpacked_case("DKV-U quarters, 380 rows, ratio 4, window table from position 4500, plan 4 a row", sorted_sel(f), 4);
+        quarter_unpacked_case("DKV-U quarters, 380 rows, ratio 4, window table from position 4500, plan 1 a row", sorted_sel(f), 1);
     }
     /* the scalar kernel: a q pitch the WMMA form refuses (H D + 2), 4 x 50 rows */
     {
