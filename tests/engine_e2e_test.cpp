@@ -2135,6 +2135,130 @@ TEST(a_prompt_resumed_from_the_prefix_cache_returns_what_a_cold_run_does) {
     CHECK_EQ(s.stop(), 0);
 }
 
+/* tp8 loop D133 (lever PCT = flare-ultra CRITIC #14): the prefix cache's HOST KV TIER with lever PCE's coarse entries
+ * (RADIANCE_PREFIX_ENTRY_TOKENS, tp8 loop D110), one process. The tiny qwen35 hybrid is the host stand-in where PCE is taken: its chunk
+ * quantum is the gated delta net's chunk over a 16-token attention block, so a 32- or 64-token entry divides it (pp_e2e's llama has
+ * quantum = block = the lcm: PCE is never taken there, d114 / d116). A session S is answered and cached (the tier copies it out while
+ * idle), fillers push it out of a small pool, S's follow-up F comes back from the host tier; then S's second follow-up G. At the lcm
+ * entry (today) and at 32 / 64 (refused with a host tier before D133): every reply = a cold run's (no prefix cache; rule A), F and G
+ * hit (cache_n > 0), the tier copied out and promoted back with no failure (RADIANCE_DEBUG_TIER_VERIFY=1: a slot that comes back
+ * different is an E line), the start names the coarse slot (and only then), the prefix cache runs the asked entry, exit 0, no E line. The tier's transfer on the host backend is the test plugin radtest_rows
+ * (pp_e2e p85's home). */
+TEST(d133_pct_a_host_tier_with_coarse_prefix_entries_returns_a_cold_runs_tokens) {
+    REQUIRE(world().ok);
+    static tiny::TempDir hd("e2e_d133_home");
+    REQUIRE(hd.ok());
+    const std::string kd = hd / "kernels";
+    if (::access((kd + "/radtest_rows.so").c_str(), R_OK) != 0) {
+        REQUIRE(::mkdir(kd.c_str(), 0755) == 0 || errno == EEXIST);
+        REQUIRE(::symlink(RAD_E2E_HOME "/testrows/radtest_rows.so", (kd + "/radtest_rows.so").c_str()) == 0);
+    }
+    const std::vector<std::string> args = { "--num-speculative-tokens", "0", "--checkpoint-interval", "64", "--max-num-seqs", "4",
+                                            "--prefix-cache-mib", "64", "--radiance-home", hd.path + ":" + RAD_E2E_HOME,
+                                            "--kernels", "libref:radtest_rows" };
+    const std::vector<std::string> base = { "RADIANCE_TEST_HOST_DEVICE_ROWS=radtest_rows" };
+    auto cat = [](std::vector<std::string> x, const std::vector<std::string>& y) {
+        x.insert(x.end(), y.begin(), y.end());
+        return x;
+    };
+    /* the small pool: S + F fit, S + the fillers do not (bisected as the preemption cases are) */
+    int64_t pool = 0;
+    std::string why;
+    const int mib = small_device(
+        [&](int m) -> int64_t {
+            Server p;
+            p.quiet = true;
+            if (!p.start(world().qwen35, args, cat(base, device_env(m)))) return -1;
+            const int64_t n = pool_tokens(p.output());
+            p.stop();
+            return n;
+        },
+        1800, 4000, false, &pool, &why);
+    if (!mib) fprintf(stderr, "    D133: %s\n", why.c_str());
+    REQUIRE(mib > 0);
+    const std::vector<int32_t> s_ids = prompt_ids(1331, (size_t)std::min<int64_t>(900, pool * 22 / 100));
+    std::vector<int32_t> f_ids = s_ids, g_ids = s_ids;
+    for (int32_t t : prompt_ids(1332, 40)) f_ids.push_back(t);
+    for (int32_t t : prompt_ids(1333, 30)) g_ids.push_back(t);
+    std::vector<std::vector<int32_t>> fill;
+    for (int64_t put = (int64_t)s_ids.size(); put < pool * 16 / 10 && fill.size() < 64;) {
+        fill.push_back(prompt_ids(1340 + fill.size(), (size_t)std::min<int64_t>(950, pool * 34 / 100)));
+        put += (int64_t)fill.back().size();
+    }
+    auto run = [&](int port, std::vector<int64_t>* cached) {
+        std::vector<std::vector<int32_t>> out;
+        const json s = post(port, "/completion", completion(s_ids, 8));
+        out.push_back(tokens_of(s));
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));   /* the tier's idle tick copies S out */
+        for (const auto& p : fill) out.push_back(tokens_of(post(port, "/completion", completion(p, 4))));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        const json f = post(port, "/completion", completion(f_ids, 12));
+        out.push_back(tokens_of(f));
+        const json g = post(port, "/completion", completion(g_ids, 12));
+        out.push_back(tokens_of(g));
+        if (cached) *cached = { timing(f, "cache_n"), timing(g, "cache_n") };
+        return out;
+    };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Server cold;
+        REQUIRE(cold.start(world().qwen35, kPlain, device_env(mib)));
+        ref = run(cold.port, nullptr);
+        CHECK_EQ(cold.stop(), 0);
+    }
+    auto num = [](const std::string& js, const char* key) -> long long {
+        const size_t at = js.find(std::string("\"") + key + "\":");
+        return at == std::string::npos ? -1 : std::atoll(js.c_str() + at + std::strlen(key) + 3);
+    };
+    for (const int entry : { 0, 32, 64 }) {
+        std::vector<std::string> env = cat(base, device_env(mib));
+        env.push_back("RADIANCE_DEBUG_TIER_VERIFY=1");   /* a tier slot whose bytes came back different is an E line */
+        if (entry) env.push_back("RADIANCE_PREFIX_ENTRY_TOKENS=" + std::to_string(entry));
+        Server s;
+        REQUIRE(s.start(world().qwen35, args, env));
+        std::vector<int64_t> cached;
+        const std::vector<std::vector<int32_t>> got = run(s.port, &cached);
+        std::string ses;
+        {
+            Call c;
+            if (!c.send(s.port, "GET", "/sessions", "") || c.read(&ses) != 200) ses.clear();
+        }
+        const int rc = s.stop();
+        const std::string log = s.output();
+        REQUIRE_EQ(got.size(), ref.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!ref[i].empty());
+            differ += got[i] != ref[i];
+        }
+        size_t elines = 0;
+        for (size_t at = 0; (at = log.find("\nE ", at)) != std::string::npos; ++at) ++elines;
+        const long long to_host = num(ses, "to_host"), promoted = num(ses, "promoted"), failures = num(ses, "failures");
+        const bool named = log.find("(tp8 loop D133, lever PCT; tp8 loop D110's PCE): a slot holds one " + std::to_string(entry) +
+                                    "-token entry") != std::string::npos;
+        const bool coarse = log.find("paged group(s) in " + std::to_string(entry) + "-token entries") != std::string::npos;
+        const size_t geo = log.find("chunk geometry: quantum ");
+        fprintf(stderr, "    D133 entry %s: pool %lld tokens at %d MiB, S %zu + %zu fillers: %d of %zu replies differ from a cold run; "
+                        "F / G cached %lld / %lld; tier to_host %lld, promoted %lld, failures %lld; coarse slot line %s, %s; exit %d, "
+                        "E lines %zu; %s\n",
+                entry ? std::to_string(entry).c_str() : "lcm", (long long)pool, mib, s_ids.size(), fill.size(), differ, ref.size(),
+                (long long)cached[0], (long long)cached[1], to_host, promoted, failures, named ? "named" : "not named",
+                coarse ? "entries named" : "entries not named", rc, elines,
+                geo == std::string::npos ? "(no geometry line)" : log.substr(geo, log.find('\n', geo) - geo).c_str());
+        if (differ || rc || elines) fprintf(stderr, "    server:\n%s\n", tail(log, 30).c_str());
+        CHECK_EQ(rc, 0);
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(cached[0] > 0);
+        CHECK(cached[1] > 0);
+        CHECK(to_host > 0);
+        CHECK(promoted > 0);
+        CHECK_EQ(failures, 0LL);
+        CHECK_EQ(named, entry > 0);
+        if (entry) CHECK(coarse);
+    }
+}
+
 /* What a -v server's block drafter proposed ("drafter 'dflash2': sequence N proposes t1 .. tk"),
  * by request in the order they were sent: the server numbers requests consecutively, and the
  * first one proposes in every case below. Read after stop(), so every line is in. */
