@@ -548,7 +548,8 @@ static const RadOperandSpec oRouter[] = { OPD("logits"), OUT("expert_ids"), OUT(
 
 static const RadParamSpec pScatter[]   = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"),
                                            P_INTO("expert_base"),
-                                           P_STRO("protect") };
+                                           P_STRO("protect"),
+                                           P_STRO("swap") };   /* qfn-on-ds lever EPS (avx_moe.cpp) */
 static const RadOperandSpec oScatter[] = { OPD("expert_ids"), OUT("sorted_tok"),
                                            OUT("expert_offset"), OUT("expert_count") };
 
@@ -558,7 +559,7 @@ static const RadParamSpec pRouterTopkScatter[] = { P_INT("M"), P_INT("n_expert")
                                                    P_INTO("n_local"), P_INT("top_k"),
                                                    P_INT("norm"), P_STR("dtype"),
                                                    P_INTO("expert_base"),
-                                                   P_STRO("protect") };
+                                                   P_STRO("protect"), P_STRO("swap") };
 static const RadOperandSpec oRouterTopkScatter[] = { OPD("logits"), OUT("expert_ids"),
                                                      OUT("expert_w"), OUT("sorted_tok"),
                                                      OUT("expert_offset"),
@@ -567,7 +568,7 @@ static const RadParamSpec pRouterGemmTopkScatter[] = { P_INT("M"), P_INT("K"),
                                                        P_INT("n_expert"), P_INTO("n_local"),
                                                        P_INT("top_k"), P_INT("norm"),
                                                        P_STR("dtype"), P_INTO("expert_base"),
-                                                       P_STRO("protect") };
+                                                       P_STRO("protect"), P_STRO("swap") };
 static const RadOperandSpec oRouterGemmTopkScatter[] = {
     OPD("a"), WGT("b"), WGT_O("gate_b"), OUT("logits"), OUT("expert_ids"), OUT("expert_w"),
     OUT("sorted_tok"), OUT("expert_offset"), OUT("expert_count"), OUT_O("gate") };

@@ -51,6 +51,8 @@ __device__ __forceinline__ int32_t sort_place(int32_t e, uint32_t n_local, const
  * kMaxProtect. Absent or empty is none. */
 inline int protect_of(const RadArgs* a, long long n_local, Protect* p) {
     *p = Protect{};
+    /* qfn-on-ds lever EPS's `swap` (libr4d r4d_moe_sort.h): not served by this library */
+    if (const char* w = halo_gets(a, "swap"); w && *w) return RAD_E_UNSUPPORTED;
     const char* s = halo_gets(a, "protect");
     if (!s) return RAD_OK;
     long long prev = -1;

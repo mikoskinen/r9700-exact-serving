@@ -245,6 +245,8 @@ int scatter_body(const RadArgs* a, RadStream s, bool with_inv)
     const long long base = r3d_geti_or(a, "expert_base", 0);
     if (base < 0) return R3D_NO(RAD_E_SHAPE);
 
+    // qfn-on-ds lever EPS's `swap` (libr4d r4d_moe_sort.h): not served by this library.
+    if (const char* w = r3d_gets(a, "swap"); w && *w) return R3D_NO(RAD_E_UNSUPPORTED);
     // protect: a comma list of local expert indices, strictly ascending, at most kMaxProtect.
     Protect prot{};
     if (const char* str = r3d_gets(a, "protect")) {

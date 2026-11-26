@@ -311,15 +311,16 @@ int r3d_rad_router_topk_scatter(const RadArgs* a, RadStream s)
 
     // Phase 2: the counting sort over this rank's slice (n_local), via moe_scatter's dispatch.
     RadTensor t2[4] = { *I, *ST, *OFF, *CNT };
-    RadParam sp[4] = {
+    RadParam sp[5] = {
         { "n_expert", RAD_P_INT, (long long)nl, 0, nullptr, 0.0 },
         { "top_k", RAD_P_INT, (long long)tk, 0, nullptr, 0.0 },
         { "expert_base", RAD_P_INT, r3d_geti_or(a, "expert_base", 0), 0, nullptr, 0.0 },
         { "protect", RAD_P_STR, 0, 0, r3d_gets(a, "protect"), 0.0 },
+        { "swap", RAD_P_STR, 0, 0, r3d_gets(a, "swap"), 0.0 },   /* qfn-on-ds lever EPS: moe_scatter refuses a list */
     };
     RadArgs sa;
     std::memset(&sa, 0, sizeof(sa));
-    sa.t = t2; sa.n_t = 4; sa.p = sp; sa.n_p = 4;
+    sa.t = t2; sa.n_t = 4; sa.p = sp; sa.n_p = 5;
     sa.rank = a->rank; sa.world_size = a->world_size;
     return r3d_rad_moe_scatter(&sa, s);
 }

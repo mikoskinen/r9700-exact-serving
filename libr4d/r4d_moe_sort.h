@@ -29,10 +29,31 @@ constexpr uint32_t kMaxExpert = 512;
  * [n - p, n) of the offsets. Local indices, strictly ascending; p <= kMaxProtect. With none, an
  * expert's place is itself. */
 constexpr uint32_t kMaxProtect = 8;
+/* Lever EPS (Qwen loop round 98, QUEUE Q179's expert-parallel form): at most this many pairs of
+ * model experts a layer exchanged between their places (below). */
+constexpr uint32_t kMaxSwap = 16;
 struct Protect {
     uint32_t n;
     uint16_t e[kMaxProtect];
+    /* Lever EPS: pairs (sa[j], sb[j]) of MODEL expert ids (the router's numbering) that trade
+     * places before the slice is taken: a slot the router gives expert sa[j] is sorted as if it
+     * named sb[j], and the reverse, so under expert parallelism the expert moves to the other's
+     * rank and local index (the plugin declares its weights there, rad_block_moe_fp8.h gx). ns 0
+     * (every caller without a `swap` list) is today's mapping exactly. */
+    uint32_t ns;
+    uint16_t sa[kMaxSwap];
+    uint16_t sb[kMaxSwap];
 };
+
+/* Lever EPS: the router's expert id `id` (a model id, or -1 for a dropped slot) as the sort sees
+ * it -- its swap partner when it is in the list, itself otherwise. */
+__device__ __forceinline__ int32_t ep_swap(int32_t id, const Protect& p) {
+    for (uint32_t j = 0; j < p.ns; ++j) {
+        if (id == (int32_t)p.sa[j]) return (int32_t)p.sb[j];
+        if (id == (int32_t)p.sb[j]) return (int32_t)p.sa[j];
+    }
+    return id;
+}
 
 /* Local expert `e`'s place in the sort: the protected ones last, the rest closed up in order. */
 __device__ __forceinline__ int32_t sort_place(int32_t e, uint32_t n_local, const Protect& p) {
@@ -44,10 +65,36 @@ __device__ __forceinline__ int32_t sort_place(int32_t e, uint32_t n_local, const
     return e - below;
 }
 
+/* Lever EPS: `swap`, a comma list of a:b pairs of model expert ids (0 .. 65535, a != b, no id
+ * twice, at most kMaxSwap pairs) into p->ns / sa / sb. Absent or empty is none. */
+inline int swap_of(const RadArgs* a, Protect* p) {
+    p->ns = 0;
+    const char* s = r4d_gets(a, "swap");
+    if (!s) return RAD_OK;
+    while (*s) {
+        char* end = nullptr;
+        const long long x = std::strtoll(s, &end, 10);
+        if (end == s || *end != ':' || x < 0 || x > 65535 || p->ns >= kMaxSwap) return R4D_NO(RAD_E_SHAPE);
+        s = end + 1;
+        const long long y = std::strtoll(s, &end, 10);
+        if (end == s || y < 0 || y > 65535 || y == x) return R4D_NO(RAD_E_SHAPE);
+        for (uint32_t j = 0; j < p->ns; ++j)
+            if (p->sa[j] == x || p->sb[j] == x || p->sa[j] == y || p->sb[j] == y) return R4D_NO(RAD_E_SHAPE);
+        p->sa[p->ns] = (uint16_t)x;
+        p->sb[p->ns] = (uint16_t)y;
+        ++p->ns;
+        s = end;
+        if (*s == ',') ++s;
+        else if (*s) return R4D_NO(RAD_E_SHAPE);
+    }
+    return RAD_OK;
+}
+
 /* `protect`, a comma list of local expert indices: strictly ascending, inside the slice, at most
- * kMaxProtect. Absent or empty is none. */
+ * kMaxProtect. Absent or empty is none. Then lever EPS's `swap` (swap_of). */
 inline int protect_of(const RadArgs* a, long long n_local, Protect* p) {
     *p = Protect{};
+    if (const int rc = swap_of(a, p); rc != RAD_OK) return rc;
     const char* s = r4d_gets(a, "protect");
     if (!s) return RAD_OK;
     long long prev = -1;
@@ -192,7 +239,7 @@ __global__ __launch_bounds__(kScatWaves * kSortWave) void scatter_small_kernel(
     const uint32_t tid = threadIdx.x;
     for (uint32_t e = tid; e < n_expert; e += blockDim.x) sl.cnt[e] = 0;
     for (uint32_t i = tid; i < T; i += blockDim.x) {
-        const int32_t e = ids[i] - base;
+        const int32_t e = ep_swap(ids[i], prot) - base;   /* lever EPS: the swapped id (ns 0: ids[i]) */
         sl.e[i] = (e >= 0 && e < (int32_t)n_expert) ? sort_place(e, n_expert, prot) : -1;
     }
     lds_barrier();

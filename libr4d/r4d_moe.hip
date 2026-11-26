@@ -68,6 +68,7 @@ using r4d_moesort::kMaxExpert;
 using r4d_moesort::kMaxProtect;
 using r4d_moesort::Protect;
 using r4d_moesort::sort_place;
+using r4d_moesort::ep_swap;   /* lever EPS */
 using r4d_moesort::protect_of;
 using r4d_moesort::kScatterSmall;
 using r4d_moesort::ScatterLds;
@@ -268,7 +269,8 @@ __device__ __forceinline__ void router_topk_row(
                                       ? f32_to_bf16(bf16_to_f32(pb) * (1.0f / wsum)) : pb;
     }
     if (snk.e && lane < top_k) {
-        const int32_t e  = (int32_t)(~mykey & 0xFFFFu) - snk.base;
+        /* lever EPS: the router's id as the sort sees it (ep_swap: itself without a `swap` list) */
+        const int32_t e  = ep_swap((int32_t)(~mykey & 0xFFFFu), snk.prot) - snk.base;
         const bool    ok = lane < nsel && e >= 0 && e < (int32_t)snk.n_local;
         snk.e[m * top_k + lane] = ok ? sort_place(e, snk.n_local, snk.prot) : -1;
     }
@@ -344,7 +346,7 @@ __global__ __launch_bounds__(kScatterTile) void scatter_hist_kernel(
     __syncthreads();
     const uint32_t i = b * kScatterTile + tid;
     if (i < T) {
-        const int32_t e = ids[i] - base;
+        const int32_t e = ep_swap(ids[i], prot) - base;   /* lever EPS (ns 0: ids[i]) */
         if (e >= 0 && e < (int32_t)n_expert) atomicAdd(&s_h[sort_place(e, n_expert, prot)], 1);
     }
     __syncthreads();
@@ -415,7 +417,7 @@ __global__ __launch_bounds__(kScatterTile) void scatter_place_kernel(
     const uint32_t i = b * kScatterTile + tid;
     /* Everything works in sort places (local index, protected experts last), the indices the
      * offsets and weight tables use. */
-    const int32_t  l = (i < T) ? ids[i] - base : -1;
+    const int32_t  l = (i < T) ? ep_swap(ids[i], prot) - base : -1;   /* lever EPS (ns 0: ids[i]) */
     const int32_t  e = (l >= 0 && l < (int32_t)n_expert) ? sort_place(l, n_expert, prot) : -1;
     s_id[tid] = e;
     const uint32_t live = (uint32_t)off[n_expert];

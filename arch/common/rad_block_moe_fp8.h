@@ -57,7 +57,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>     /* lever EPS's file cache */
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace rad {
@@ -211,6 +213,65 @@ inline bool fn4_drz_keep_listed(int l) {
         s = end;
     }
     return false;
+}
+/* qfn-on-ds lever EPS (Qwen loop round 98, QUEUE Q179's EXPERT-PARALLEL form): the served Qwen EXL3 experts are expert
+ * parallel at four ranks (qwen4exp_fp8.cpp: rank r owns model experts [r E/4, (r+1) E/4) whole, declare_exl3_q), so a
+ * layer's MoE-output all-reduce waits for the rank whose experts took the most routed rows. RADIANCE_FN4_EPSWAP=<file>
+ * names pairs of model experts that trade places, a layer at a time: lines '<layer> <a>:<b> [<a>:<b> ...]', '#' to the
+ * end of a line a comment, at most r4d_moesort::kMaxSwap (16) pairs a layer, each id once. The plugin declares expert b's
+ * weights at a's local index on a's rank and the reverse (MoeFP8::gx), and hands the pairs to the scatter family as its
+ * `swap` parameter (libr4d ep_swap: a slot the router gives a is sorted as b's), so every slot still reaches its own
+ * expert's weights. A static table: deterministic and batch-invariant; the bytes change once (which rank's partial
+ * holds which expert), so the test side re-takes the reference. Read at every declare (a host test may change it); the
+ * file is parsed once a path. Unset: nothing read, today's declares. */
+inline const std::vector<std::pair<int64_t, int64_t>>* fn4_epswap_layer(int l, std::string* err) {
+    const char* path = std::getenv("RADIANCE_FN4_EPSWAP");
+    if (!path || !*path) return nullptr;
+    struct Tab { std::string bad; std::vector<std::vector<std::pair<int64_t, int64_t>>> by_layer; };
+    static std::mutex mu;
+    static std::vector<std::pair<std::string, Tab>> cache;
+    std::lock_guard<std::mutex> lk(mu);
+    Tab* t = nullptr;
+    for (auto& [p, v] : cache) if (p == path) t = &v;
+    if (!t) {
+        cache.push_back({ path, Tab{} });
+        t = &cache.back().second;
+        FILE* f = std::fopen(path, "r");
+        if (!f) t->bad = std::string("cannot open ") + path;
+        char line[8192];
+        int ln = 0;
+        while (f && t->bad.empty() && std::fgets(line, sizeof line, f)) {
+            ++ln;
+            if (char* h = std::strchr(line, '#')) *h = 0;
+            char* s = line;
+            char* end = nullptr;
+            while (*s == ' ' || *s == '\t') ++s;
+            if (!*s || *s == '\n' || *s == '\r') continue;
+            const long lay = std::strtol(s, &end, 10);
+            if (end == s || lay < 0 || lay > 4096) { t->bad = "line " + std::to_string(ln) + ": no layer number"; break; }
+            s = end;
+            if ((size_t)lay >= t->by_layer.size()) t->by_layer.resize((size_t)lay + 1);
+            auto& v = t->by_layer[(size_t)lay];
+            for (;;) {
+                while (*s == ' ' || *s == '\t' || *s == ',') ++s;
+                if (!*s || *s == '\n' || *s == '\r') break;
+                const long a = std::strtol(s, &end, 10);
+                if (end == s || *end != ':') { t->bad = "line " + std::to_string(ln) + ": a pair is 'a:b'"; break; }
+                s = end + 1;
+                const long bb = std::strtol(s, &end, 10);
+                if (end == s) { t->bad = "line " + std::to_string(ln) + ": a pair is 'a:b'"; break; }
+                s = end;
+                v.push_back({ (int64_t)a, (int64_t)bb });
+            }
+        }
+        if (f) std::fclose(f);
+    }
+    if (!t->bad.empty()) {
+        if (err) *err = t->bad;
+        return nullptr;
+    }
+    static const std::vector<std::pair<int64_t, int64_t>> none;
+    return (size_t)l < t->by_layer.size() ? &t->by_layer[(size_t)l] : &none;
 }
 inline std::atomic<int>& fn4_exl3_map_flag() {
     static std::atomic<int> f{[] {
@@ -661,6 +722,18 @@ struct MoeFP8 {
      * quantised down left zero. */
     std::vector<int64_t>    prot;
     const char*             prot_list = nullptr;
+    /* Lever EPS (fn4_epswap_layer): this layer's pairs of model experts that trade places, and the scatter family's
+     * `swap` parameter ("a:b,..."); empty / null = today. gx(e): the model expert this rank declares at local index e. */
+    std::vector<std::pair<int64_t, int64_t>> eps;
+    const char*             eps_list = nullptr;
+    int64_t gx(int64_t e) const {
+        const int64_t id = c.expert_base + e;
+        for (const auto& pr : eps) {
+            if (id == pr.first) return pr.second;
+            if (id == pr.second) return pr.first;
+        }
+        return id;
+    }
     /* Next-layer expert prefetch (rad_expert_prefetch). `xp_next` is the next routed layer, which
      * this one predicts for from its router input; the architecture links them after declare.
      * `xp` describes this layer to its predecessor: its router and, per model expert, the four
@@ -1062,6 +1135,50 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         return RAD_E_INVAL;
     /* The expert slice must lie inside the model, or tokens routed past it are silently dropped. */
     if (c.expert_base < 0 || c.expert_base + c.n_expert > c.n_expert_all) return RAD_E_INVAL;
+    /* Lever EPS (fn4_epswap_layer): this layer's pairs, checked before any expert is named by them. */
+    eps.clear();
+    eps_list = nullptr;
+    {
+        std::string why;
+        const auto* pl = fn4_epswap_layer(l, &why);
+        if (!pl && !why.empty()) {
+            fprintf(stderr, "radiance: lever EPS (RADIANCE_FN4_EPSWAP): %s\n", why.c_str());
+            return RAD_E_INVAL;
+        }
+        if (pl && !pl->empty()) {
+            const bool ep_x3 = c.expert_exl3 && c.exl3_v12 && c.n_expert != c.n_expert_all && !c.sigmoid_router;
+            if (!ep_x3 || c.probed_layer == l || pl->size() > 16 /* r4d_moesort::kMaxSwap */) {
+                fprintf(stderr, "radiance: lever EPS (RADIANCE_FN4_EPSWAP): layer %d names %zu pair(s); the swap serves the "
+                                "expert-parallel EXL3 form (the Qwen line's) at up to 16 pairs a layer, never the layer "
+                                "probe() mapped first (%lld)\n", l, pl->size(), (long long)c.probed_layer);
+                return RAD_E_INVAL;
+            }
+            std::vector<int64_t> seen;
+            std::string lst;
+            for (const auto& pr : *pl) {
+                const int64_t a = pr.first, bb = pr.second;
+                if (a < 0 || bb < 0 || a >= c.n_expert_all || bb >= c.n_expert_all || a == bb ||
+                    std::find(seen.begin(), seen.end(), a) != seen.end() ||
+                    std::find(seen.begin(), seen.end(), bb) != seen.end()) {
+                    fprintf(stderr, "radiance: lever EPS (RADIANCE_FN4_EPSWAP): layer %d: pair %lld:%lld -- ids are the "
+                                    "model's [0, %lld), two different, each once a layer\n", l, (long long)a,
+                            (long long)bb, (long long)c.n_expert_all);
+                    return RAD_E_INVAL;
+                }
+                seen.push_back(a);
+                seen.push_back(bb);
+                eps.push_back(pr);
+                lst += (lst.empty() ? "" : ",") + std::to_string(a) + ":" + std::to_string(bb);
+            }
+            eps_list = nm.ckpt("%s", lst.c_str());
+            int64_t in = 0;
+            for (int64_t e = 0; e < c.n_expert; ++e) in += gx(e) != c.expert_base + e;
+            if (g.rank == 0)
+                rad_note(b, "lever EPS (RADIANCE_FN4_EPSWAP): layer %d: %zu pair(s) of experts trade places; rank 0 "
+                            "holds %lld expert(s) of another rank's run (the scatter's `swap` %s)", l, eps.size(),
+                         (long long)in, eps_list);
+        }
+    }
     if (c.rows <= 0) c.rows = g.max_tok;
     /* A rank whose slice of the shared arm is empty (see Config) declares no arm, and the
      * all-reduce carries the others' share. */
@@ -1117,7 +1234,7 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * own bf16 GEMM pair, so they must be known before the sort is declared. */
     const int64_t ne = c.n_expert;
     for (int64_t e = 0; e < ne; ++e) {
-        const long long ge = (long long)(c.expert_base + e);   /* the checkpoint's numbering */
+        const long long ge = (long long)gx(e);   /* the checkpoint's numbering (lever EPS: the pair's partner) */
         const bool probed = c.probed_layer == l && ge >= (long long)c.probed_expert &&
                             ge < (long long)(c.probed_expert + c.probed_count);
         RAD_ARCH_TRY(moe_map_expert(b, nm, src, nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l, ge),
@@ -1129,7 +1246,7 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                        : c.expert_g64 ? 5 : c.expert_nl ? 4
                        : c.expert_w4 ? (c.expert_rot ? 2 : 1) : 0;
         auto fmt_of = [&](int64_t e, RadEncoding (&enc)[2], int (&fe)[2], const char* (&nmv)[2]) {
-            const long long ge = (long long)(c.expert_base + e);
+            const long long ge = (long long)gx(e);   /* lever EPS: the expert this local index holds */
             nmv[0] = nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l, ge);
             nmv[1] = nm.f("blk.%d.ffn_down_exps.%lld.weight", l, ge);
             for (int i = 0; i < 2; ++i) {
@@ -1298,23 +1415,26 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     /* Protected experts are sorted last (`protect`); layers without them declare no protect
      * list, so it is the last parameter and cut off. */
     const int n_prot = prot_list ? 1 : 0;
+    const int n_eps = eps_list ? 1 : 0;   /* lever EPS */
     {
-        const RadParam ps[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("n_expert", c.n_expert),
-                                RAD_INT("top_k", c.top_k), RAD_INT("expert_base", c.expert_base),
-                                RAD_STR("protect", prot_list) };
+        RadParam ps[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("n_expert", c.n_expert),
+                          RAD_INT("top_k", c.top_k), RAD_INT("expert_base", c.expert_base),
+                          RAD_STR("protect", prot_list), RAD_STR("swap", eps_list) };
+        /* lever EPS: `swap` after `protect` (or in its place without a list); 4 + n_prot + n_eps */
+        if (eps_list && !prot_list) ps[4] = ps[5];
         /* With `w.inv` the sort also writes the gather's slot table. It writes everything
          * moe_scatter does, so a moe_gather_inv that does not resolve leaves moe_gather to serve. */
         const bool inv_decl = w.inv && rad_op_declared(b, "moe_scatter_inv") &&
                               rad_op_declared(b, "moe_gather_inv");
         if (inv_decl && inv_switchable && !c.sigmoid_router)   /* fn4: the twin; the plain sort serves */
-            op_scatter_inv2 = rw(b, rad_decl_op(b, "moe_scatter_inv", ps, 4 + n_prot, RAD_NOWEIGHTS),
+            op_scatter_inv2 = rw(b, rad_decl_op(b, "moe_scatter_inv", ps, 4 + n_prot + n_eps, RAD_NOWEIGHTS),
                                  {w.ids}, {w.sorted, w.eoff, w.ecnt, w.inv});
         else if (inv_decl)
-            op_scatter = rw(b, rad_decl_op(b, "moe_scatter_inv", ps, 4 + n_prot, RAD_NOWEIGHTS),
+            op_scatter = rw(b, rad_decl_op(b, "moe_scatter_inv", ps, 4 + n_prot + n_eps, RAD_NOWEIGHTS),
                             {w.ids}, {w.sorted, w.eoff, w.ecnt, w.inv});
         scatter_inv = op_scatter != 0;
         if (!op_scatter)
-            op_scatter = rw(b, rad_decl_op(b, "moe_scatter", ps, 4 + n_prot, RAD_NOWEIGHTS),
+            op_scatter = rw(b, rad_decl_op(b, "moe_scatter", ps, 4 + n_prot + n_eps, RAD_NOWEIGHTS),
                             {w.ids}, {w.sorted, w.eoff, w.ecnt});
     }
 
@@ -1337,12 +1457,13 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     /* Asked for only where a loaded library declares it: a CPU-only engine would refuse the
      * declare, and the two separate ops serve without it. */
     if (topk_scatter_rows > 0 && rad_op_declared(b, "router_topk_scatter")) {
-        const RadParam ps[] = { RAD_RANGE("M", 1, topk_scatter_rows),
-                                RAD_INT("n_expert", c.n_expert_all), RAD_INT("n_local", c.n_expert),
-                                RAD_INT("top_k", c.top_k), RAD_INT("norm", c.norm_topk),
-                                RAD_STR("dtype", g.dtype), RAD_INT("expert_base", c.expert_base),
-                                RAD_STR("protect", prot_list) };
-        op_topk_scatter = rw(b, rad_decl_op(b, "router_topk_scatter", ps, 7 + n_prot,
+        RadParam ps[] = { RAD_RANGE("M", 1, topk_scatter_rows),
+                          RAD_INT("n_expert", c.n_expert_all), RAD_INT("n_local", c.n_expert),
+                          RAD_INT("top_k", c.top_k), RAD_INT("norm", c.norm_topk),
+                          RAD_STR("dtype", g.dtype), RAD_INT("expert_base", c.expert_base),
+                          RAD_STR("protect", prot_list), RAD_STR("swap", eps_list) };
+        if (eps_list && !prot_list) ps[7] = ps[8];   /* lever EPS */
+        op_topk_scatter = rw(b, rad_decl_op(b, "router_topk_scatter", ps, 7 + n_prot + n_eps,
                                             RAD_NOWEIGHTS),
                              {w.logits}, {w.ids, w.ew, w.sorted, w.eoff, w.ecnt});
     }
@@ -1882,7 +2003,7 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         for (int64_t j = 0; j < np; ++j) {
             const int64_t parts[2] = { wp, wp };
             w_pgu[(size_t)j] = decl_w_n(b, nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l,
-                                                (long long)(c.expert_base + prot[(size_t)j])),
+                                                (long long)gx(prot[(size_t)j])),
                                         RAD_BF16, {gu * wp, g.n_embd}, RAD_ACCESS_PER_TOKEN,
                                         psh_row, grp_layer(l), 0, parts, pparts);
             if (!w_pgu[(size_t)j]) return RAD_E_INVAL;
@@ -1890,7 +2011,7 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
         for (int64_t j = 0; j < np; ++j) {
             w_pdn[(size_t)j] = decl_w(b, nm.f("blk.%d.ffn_down_exps.%lld.weight", l,
-                                              (long long)(c.expert_base + prot[(size_t)j])),
+                                              (long long)gx(prot[(size_t)j])),
                                       RAD_BF16, {g.n_embd, wp}, RAD_ACCESS_PER_TOKEN, psh_col,
                                       grp_layer(l));
             if (!w_pdn[(size_t)j]) return RAD_E_INVAL;
@@ -2255,14 +2376,15 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                             "and it is not\n", l);
             return RAD_E_STATE;
         }
-        const RadParam fp[] = {
+        RadParam fp[] = {
             RAD_RANGE("M", 1, router_fused_rows), RAD_INT("K", g.n_embd),
             RAD_INT("n_expert", c.n_expert_all), RAD_INT("n_local", c.n_expert),
             RAD_INT("top_k", c.top_k), RAD_INT("norm", c.norm_topk),
             RAD_STR("dtype", g.dtype), RAD_INT("expert_base", c.expert_base),
-            RAD_STR("protect", prot_list),
+            RAD_STR("protect", prot_list), RAD_STR("swap", eps_list),
         };
-        const int n_fp = (int)(sizeof(fp) / sizeof(fp[0])) - (prot_list ? 0 : 1);
+        if (eps_list && !prot_list) fp[8] = fp[9];   /* lever EPS: `swap` after `protect`, or in its place */
+        const int n_fp = 8 + (prot_list ? 1 : 0) + (eps_list ? 1 : 0);
         const rad_weight fw[2] = { w_router, w_sgate };
         op_router_fused = rad_decl_op(b, inv_router ? "router_gemm_topk_scatter_inv"
                                                     : "router_gemm_topk_scatter",
@@ -2473,7 +2595,7 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         xp_parts.assign((size_t)(na * 4), 0);
         xp_count_at.assign((size_t)na, -1);
         for (int64_t s = 0; s < n_reg; ++s) {
-            const int64_t e = c.expert_base + reg[(size_t)s];
+            const int64_t e = gx(reg[(size_t)s]);   /* lever EPS: the model expert at this place */
             if (e < 0 || e >= na) continue;
             xp_parts[(size_t)(e * 4 + 0)] = w_gu[(size_t)s];
             xp_parts[(size_t)(e * 4 + 1)] = w_gus[(size_t)s];
@@ -2721,7 +2843,7 @@ inline int MoeFP8::declare_exl3_q(RadBuilder* b, Names& nm, int l, const std::ve
             for (int q = 0; q < 2; ++q)
                 for (int64_t i = q; i < ne; i += 2) {
                     const int64_t e = reg[(size_t)i];   /* place i in the sort; its unit is the place's slot */
-                    const long long ge = (long long)(c.expert_base + e);
+                    const long long ge = (long long)gx(e);   /* lever EPS: the expert local index e holds */
                     const char* weight = nm.f("blk.%d.%s.%lld.weight", l, stem, ge);
                     const rad_weight h =
                         decl_view(b, codes ? weight : nm.f("blk.%d.%s.%lld.%s", l, stem, ge, role),

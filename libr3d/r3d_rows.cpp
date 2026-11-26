@@ -174,7 +174,8 @@ static const RadOperandSpec oRouterTopkScatter[] = { { "logits", RAD_OPD_IN, 0 }
                                                      { "expert_count", RAD_OPD_OUT, 0 } };
 static const RadParamSpec pRouterTopkScatter[] = { P_INT("M"), P_INT("n_expert"), P_INTO("n_local"),
                                                    P_INT("top_k"), P_INT("norm"), P_STR("dtype"),
-                                                   P_INTO("expert_base"), P_STRO("protect") };
+                                                   P_INTO("expert_base"), P_STRO("protect"),
+                                                   P_STRO("swap") };   /* qfn-on-ds lever EPS: refused when set */
 
  /* router_sigmoid_topk: the GLM-style router -- logits, the per-expert correction bias, and the
   * selection (expert_ids, expert_w). */
@@ -326,7 +327,8 @@ static const RadOperandSpec oMoeRouterTopk[] = { { "logits", RAD_OPD_IN, 0 },
                                                  { "expert_w", RAD_OPD_OUT, 0 } };
 
 static const RadParamSpec pMoeScatter[] = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"),
-                                            P_INTO("expert_base"), P_STRO("protect") };
+                                            P_INTO("expert_base"), P_STRO("protect"),
+                                            P_STRO("swap") };   /* qfn-on-ds lever EPS: refused when set */
 static const RadOperandSpec oMoeScatter[] = { { "expert_ids", RAD_OPD_IN, 0 },
                                               { "sorted_tok", RAD_OPD_OUT, 0 },
                                               { "expert_offset", RAD_OPD_OUT, 0 },

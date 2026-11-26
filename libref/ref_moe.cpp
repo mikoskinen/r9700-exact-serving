@@ -99,6 +99,28 @@ static bool sort_places(const char* s, int64_t n, std::vector<int64_t>* place) {
     return true;
 }
 
+/* qfn-on-ds lever EPS: `swap`, comma-separated a:b pairs of MODEL expert ids that trade places before
+ * the slice is taken (libr4d r4d_moe_sort.h swap_of: at most 16 pairs, ids 0 .. 65535, a != b, each
+ * id once). Returns false on a malformed list. */
+static bool swap_pairs(const char* s, std::vector<std::pair<int64_t, int64_t>>* out) {
+    out->clear();
+    for (const char* c = s ? s : ""; *c;) {
+        char* end = nullptr;
+        const long long x = std::strtoll(c, &end, 10);
+        if (end == c || *end != ':' || x < 0 || x > 65535 || out->size() >= 16) return false;
+        c = end + 1;
+        const long long y = std::strtoll(c, &end, 10);
+        if (end == c || y < 0 || y > 65535 || y == x) return false;
+        for (const auto& [a, b] : *out)
+            if (a == x || b == x || a == y || b == y) return false;
+        out->push_back({ x, y });
+        c = end;
+        if (*c == ',') ++c;
+        else if (*c) return false;
+    }
+    return true;
+}
+
 /* A stable counting sort of the (token, slot) pairs by expert id. Serial: a parallel stable version
  * would need per-thread histograms and a prefix pass, more code than the work it saves. */
 int ref_moe_scatter(const RadArgs* a, RadStream) {
@@ -116,9 +138,16 @@ int ref_moe_scatter(const RadArgs* a, RadStream) {
     if (numel(off) < n_expert + 1 || numel(cnt) < n_expert) return RAD_E_SHAPE;
     std::vector<int64_t> place;
     if (!sort_places(p_str(a, "protect", nullptr), n_expert, &place)) return RAD_E_SHAPE;
+    std::vector<std::pair<int64_t, int64_t>> sw;   /* lever EPS */
+    if (!swap_pairs(p_str(a, "swap", nullptr), &sw)) return RAD_E_SHAPE;
     /* A slot's place in the sort, or -1 for an expert outside this call's slice. */
     auto at = [&](int64_t i) -> int64_t {
-        const int64_t e = ld_int(ids->dtype, ids->data, offlin(ids, i)) - base;
+        int64_t id = ld_int(ids->dtype, ids->data, offlin(ids, i));
+        for (const auto& [x, y] : sw) {
+            if (id == x) { id = y; break; }
+            if (id == y) { id = x; break; }
+        }
+        const int64_t e = id - base;
         return (e < 0 || e >= n_expert) ? -1 : place[(size_t)e];
     };
 
@@ -174,8 +203,9 @@ int ref_router_topk_scatter(const RadArgs* a, RadStream s) {
     const RadTensor t2[] = { a->t[1], a->t[3], a->t[4], a->t[5] };
     const RadParam sp[]   = { RAD_INT("n_expert", nl), RAD_INT("top_k", k),
                               RAD_INT("expert_base", p_int(a, "expert_base", 0)),
-                              RAD_STR("protect", p_str(a, "protect", nullptr)) };
-    const RadArgs sa{ t2, 4, sp, 4, nullptr, 0, nullptr, a->rank, a->world_size };
+                              RAD_STR("protect", p_str(a, "protect", nullptr)),
+                              RAD_STR("swap", p_str(a, "swap", nullptr)) };   /* lever EPS */
+    const RadArgs sa{ t2, 4, sp, 5, nullptr, 0, nullptr, a->rank, a->world_size };
     return ref_moe_scatter(&sa, s);
 }
 

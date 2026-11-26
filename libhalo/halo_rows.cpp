@@ -935,6 +935,7 @@ static const RadParamSpec pMoeScatter[] = {
      * offsets, so their rows go after all others and offsets and counts are in sort order. Absent
      * is none. */
     P_STRO("protect"),
+    P_STRO("swap"),   /* qfn-on-ds lever EPS: the schema libr4d / libref / libavx share; a non-empty list is refused here */
 };
 /* router_topk and moe_scatter as one op: the union of their parameters, and their operands with
  * the shared `expert_ids` named once, as an output. */
@@ -949,6 +950,7 @@ static const RadParamSpec pRouterTopkScatter[] = {
     P_INT("top_k"), P_INT("norm"), P_STR("dtype"),
     P_INTO("expert_base"),
     P_STRO("protect"),
+    P_STRO("swap"),   /* qfn-on-ds lever EPS: the schema libr4d / libref / libavx share; a non-empty list is refused here */
 };
 static const RadOperandSpec oRouterTopkScatter[] = {
     { "logits",        RAD_OPD_IN,  0 },
@@ -967,6 +969,7 @@ static const RadParamSpec pRouterGemmTopkScatter[] = {
     P_INT("top_k"), P_INT("norm"), P_STR("dtype"),
     P_INTO("expert_base"),
     P_STRO("protect"),
+    P_STRO("swap"),   /* qfn-on-ds lever EPS: the schema libr4d / libref / libavx share; a non-empty list is refused here */
 };
 static const RadOperandSpec oRouterGemmTopkScatter[] = {
     { "a",             RAD_OPD_IN,     0 },

@@ -18042,3 +18042,159 @@ TEST(flashnext_dla_probe_issues_the_moe_gather_and_shared_quant_four_more_times_
         }
     }
 }
+
+/* qfn-on-ds lever EPS (Qwen loop round 98, QUEUE Q179's expert-parallel form; RADIANCE_FN4_EPSWAP=<file>): the served
+ * EXL3 experts are expert parallel at four ranks (rank r owns model experts [r E/4, (r+1) E/4) whole); a pair a:b in the
+ * file has expert b's weights declared at a's local index on a's rank and the reverse (MoeFP8::gx), and the scatter
+ * family (moe_scatter / _inv, router_topk_scatter, router_gemm_topk_scatter / _inv) takes the list as its `swap` parameter
+ * (libr4d ep_swap; tests/r4d_emu test_eps holds the kernels to it). The fixture: 32 experts, 8 a rank, the EXL3 encodings.
+ * NEGATIVE CONTROL: unset (and a file naming no layer of the model) = no `swap` parameter anywhere and every rank's
+ * experts its own run; refusals: the probed layer 0, an id past the model's experts, an id twice, a malformed line. */
+TEST(flashnext_eps_declares_swapped_experts_and_hands_the_scatter_its_swap_list) {
+    setenv("RADIANCE_FN4_SPHC", "1", 1);
+    setenv("RADIANCE_FN4_P2X", "1", 1);
+    setenv("RADIANCE_FN4_GATHER_INV", "1", 1);
+    setenv("RADIANCE_FN4_X3CODES", "1", 1);
+    RadEncoding gu{}, dn{};
+    REQUIRE_EQ(exl3_encoding_make(4, EXL3_CB_MUL1, 1, &gu), RAD_OK);
+    REQUIRE_EQ(exl3_encoding_make(4, EXL3_CB_MUL1, 0, &dn), RAD_OK);
+    const RadEncoding row8 = rad_enc_affine(RAD_F8E4M3, RAD_F32, 1, 128);
+    const RadEncoding w8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    auto decl = [&](RadBuilder& b, int rank) {
+        b.encs = { { "draft_head", u2_head() }, { "_hc_down.weight", row8 }, { "_hc_up.weight", row8 },
+                   { "ffn_gate_up_exps", gu }, { "ffn_down_exps", dn } };
+        for (const char* t : { "attn_qg.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "ssm_inz.weight",
+                               "ssm_out.weight", "ffn_gate_up_shexp.weight", "ffn_down_shexp.weight", "qsa_qk.weight",
+                               "mtp.fc.weight" })
+            b.encs.push_back({ t, w8 });
+        RadBuildCtx ctx = q4_ctx(rank, 4);
+        ctx.max_tok = 4096;
+        ctx.max_mixed_tok = 2048;
+        return stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, &meta, &ctx); });
+    };
+    auto unpin = [](qwen4exp_fp8::Model& m) {
+        rad_dev_free(m.pipe_cu_h, RAD_MEM_HOST_PINNED);
+        m.pipe_cu_h = nullptr;
+        m.pipe_cu_tried = false;
+    };
+    /* the gate_up codes views of layer l in declaration order (the run: even places, then odd), as expert numbers */
+    auto gu_run = [](const RadBuilder& b, int l) {
+        std::vector<int> v;
+        const std::string pre = "blk." + std::to_string(l) + ".ffn_gate_up_exps.";
+        for (const auto& w : b.weights)
+            if (w.name.rfind(pre, 0) == 0 && w.name.size() > pre.size() + 7 &&
+                w.name.compare(w.name.size() - 7, 7, ".weight") == 0)
+                v.push_back(std::atoi(w.name.c_str() + pre.size()));
+        return v;
+    };
+    /* every scatter-family op of the layer: its `swap` parameter ("" = none) */
+    auto swaps_of = [](const RadBuilder& b, const rad::arch::MoeFP8& moe) {
+        std::vector<std::string> v;
+        for (rad_op o : { moe.op_scatter, moe.op_scatter_inv2, moe.op_topk_scatter, moe.op_router_fused,
+                          moe.op_router_fused_inv2 }) {
+            if (!o) continue;
+            std::string s;
+            for (const RecParam& p : b.op_of(o)->p) if (p.key == "swap") s = p.sval;
+            v.push_back(s);
+        }
+        return v;
+    };
+    char path[] = "/tmp/arch_test_eps_XXXXXX";
+    const int fd = mkstemp(path);
+    REQUIRE(fd >= 0);
+    close(fd);
+    auto write = [&](const char* text) {
+        /* a new path each time: the plugin parses a file once a path */
+        static int n = 0;
+        const std::string p = std::string(path) + "." + std::to_string(++n);
+        FILE* f = std::fopen(p.c_str(), "w");
+        std::fputs(text, f);
+        std::fclose(f);
+        setenv("RADIANCE_FN4_EPSWAP", p.c_str(), 1);
+        return p;
+    };
+    std::vector<std::vector<int>> runs_today[4];
+    for (int pass = 0; pass < 2; ++pass) {
+        /* NEGATIVE CONTROL: unset, then a file naming only a layer past the model's (layer 30) */
+        if (pass == 0) unsetenv("RADIANCE_FN4_EPSWAP");
+        else write("# no layer of this model\n30 1:2\n");
+        for (int rank = 0; rank < 4; ++rank) {
+            RadBuilder b;
+            REQUIRE_EQ(decl(b, rank), RAD_OK);
+            qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+            std::vector<std::vector<int>> runs;
+            for (size_t li = 0; li < m.layers.size(); ++li) {
+                const auto& moe = m.layers[li].mlp;
+                CHECK(moe.eps.empty());
+                CHECK(moe.eps_list == nullptr);
+                for (const std::string& s : swaps_of(b, moe)) CHECK(s.empty());
+                std::vector<int> r = gu_run(b, (int)li);
+                std::vector<int> want;
+                for (int q = 0; q < 2; ++q)
+                    for (int i = q; i < 8; i += 2) want.push_back(8 * rank + i);
+                CHECK(r == want);
+                runs.push_back(r);
+            }
+            if (pass == 0) runs_today[rank] = runs;
+            else CHECK(runs == runs_today[rank]);
+            unpin(m);
+        }
+    }
+    /* the lever: layer 1 swaps 3 (rank 0) with 12 (rank 1) and 5 (rank 0) with 30 (rank 3); layer 2 swaps 9 with 10
+     * (both rank 1's); layer 3 nothing */
+    write("# lever EPS fixture\n1 3:12 5:30   # two crossing pairs\n2 9:10\n");
+    for (int rank = 0; rank < 4; ++rank) {
+        RadBuilder b;
+        REQUIRE_EQ(decl(b, rank), RAD_OK);
+        qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+        REQUIRE(m.layers.size() >= 4);
+        auto sw = [](int id, const std::vector<std::pair<int, int>>& s) {
+            for (const auto& [a, c] : s) { if (id == a) return c; if (id == c) return a; }
+            return id;
+        };
+        const std::vector<std::pair<int, int>> L1 = { { 3, 12 }, { 5, 30 } }, L2 = { { 9, 10 } }, L0 = {};
+        for (int li = 1; li <= 3; ++li) {
+            const auto& moe = m.layers[(size_t)li].mlp;
+            const auto& S = li == 1 ? L1 : li == 2 ? L2 : L0;
+            const char* want_list = li == 1 ? "3:12,5:30" : li == 2 ? "9:10" : "";
+            CHECK_EQ(moe.eps.size(), S.size());
+            CHECK_EQ(std::string(moe.eps_list ? moe.eps_list : ""), std::string(want_list));
+            const auto sws = swaps_of(b, moe);
+            CHECK(sws.size() >= 2);   /* the scatter and at least one fused router */
+            for (const std::string& s : sws) CHECK_EQ(s, std::string(want_list));
+            std::vector<int> want;
+            for (int q = 0; q < 2; ++q)
+                for (int i = q; i < 8; i += 2) want.push_back(sw(8 * rank + i, S));
+            CHECK(gu_run(b, li) == want);
+            for (int64_t e = 0; e < 8; ++e) CHECK_EQ((int)moe.gx(e), sw(8 * rank + (int)e, S));
+        }
+        /* the moved experts: on rank 0 expert 12 at local 3, 30 at local 5; on rank 1 expert 3 at local 4 */
+        if (rank == 0) { CHECK_EQ((int)m.layers[1].mlp.gx(3), 12); CHECK_EQ((int)m.layers[1].mlp.gx(5), 30); }
+        if (rank == 1) { CHECK_EQ((int)m.layers[1].mlp.gx(4), 3); CHECK_EQ((int)m.layers[2].mlp.gx(1), 10); }
+        if (rank == 3) CHECK_EQ((int)m.layers[1].mlp.gx(6), 5);
+        /* every model expert of layer 1 declared exactly once over the four ranks: checked below by union */
+        unpin(m);
+    }
+    {
+        std::multiset<int> all;
+        for (int rank = 0; rank < 4; ++rank) {
+            RadBuilder b;
+            REQUIRE_EQ(decl(b, rank), RAD_OK);
+            for (int v : gu_run(b, 1)) all.insert(v);
+            unpin(qwen4exp_fp8::g_model[rank]);
+        }
+        CHECK_EQ(all.size(), (size_t)32);
+        for (int e = 0; e < 32; ++e) CHECK_EQ(all.count(e), (size_t)1);
+    }
+    /* refusals */
+    for (const char* bad : { "0 1:9\n", "1 3:40\n", "1 3:12 12:5\n", "1 3:3\n", "1 3-12\n", "x 3:12\n" }) {
+        write(bad);
+        RadBuilder b;
+        CHECK(decl(b, 0) != RAD_OK);
+        unpin(qwen4exp_fp8::g_model[0]);
+    }
+    unsetenv("RADIANCE_FN4_EPSWAP");
+    std::remove(path);
+}
