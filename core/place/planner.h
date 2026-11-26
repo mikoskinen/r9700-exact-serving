@@ -177,6 +177,15 @@ struct SlabClass {
  * RADIANCE_PLACE_TURNOVER), so fewer shadow slots hand their VRAM to the cache and its loan. */
 int place_shadow_slots();
 
+/* tp8 loop P123 (lever BLR, PREFILL round 107): RADIANCE_PLACE_BODY_LAYERS=N (1 .. 4096, read at each call: set at start), the routed
+ * experts of trunk layers BELOW N rank before every other routed expert in the initial residency (Planner::rank_units, after the
+ * draft head's, before a profile's shares), so the expert fill puts them on the card first and the host pool takes the layers from N on.
+ * Why (FINDINGS PREFILL NOTE 10:13 ADDENDUM 10:24, the release's MXFP4 experts on tp8): under lever PSK a prefill body pass ends at layer
+ * 20 (ds41_psk_l20), so a pooled expert of a layer below it is staged over the link once a 4k chunk, one of 20-39 only in a prompt's
+ * last two passes; N = 20 keeps the body layers (the follower's 10-19, the leader's 0-9 at --pp-cut 10,32) on the card. Unset, 0 or
+ * out of range (said once): today's order. Placement only: which tier a unit's bytes are read from, never what a kernel computes. */
+int place_body_layers();
+
 /* Turnover slots: free slab slots the mover keeps out of a loan (Mover::lend_from) beyond the
  * shadow slots. A swap holds a slot for about three steps (copy behind the proposing step,
  * publish at the next step's retire, then the demoted slot's quarantine), so

@@ -487,6 +487,7 @@ void Planner::rank_units(Plan* p, std::vector<int32_t>* order) const {
     order->clear();
     order->reserve(p->units.size());
     for (int32_t i = 0; i < (int32_t)p->units.size(); ++i) order->push_back(i);
+    const int body = place_body_layers();   /* tp8 loop P123 (lever BLR): 0 = today's order */
     std::stable_sort(order->begin(), order->end(), [&](int32_t a, int32_t b) {
         const MoveUnit& ua = p->units[(size_t)a];
         const MoveUnit& ub = p->units[(size_t)b];
@@ -494,6 +495,12 @@ void Planner::rank_units(Plan* p, std::vector<int32_t>* order) const {
          * anything the profile could rank -- so they take the pool first, before heat or the
          * share order gets a vote. */
         if (ua.draft_head != ub.draft_head) return ua.draft_head > ub.draft_head;
+        /* tp8 loop P123 (lever BLR, RADIANCE_PLACE_BODY_LAYERS=N): the layers every prefill body pass runs first. */
+        if (body > 0) {
+            const bool ba = !ua.draft_head && ua.layer >= 0 && ua.layer < body;
+            const bool bb = !ub.draft_head && ub.layer >= 0 && ub.layer < body;
+            if (ba != bb) return ba;
+        }
         if (ua.profile_share != ub.profile_share) return ua.profile_share > ub.profile_share;
         /* Expert-major tie-break, which is the whole policy without a profile (every share is
          * 0.0). Layer-major would fill layer 0, then layer 1, and leave the layers past the
@@ -850,6 +857,18 @@ int Planner::assign_expert_tiered(Plan* p) {
             return RAD_E_NOMEM;
         }
     }
+    /* tp8 loop P123 (lever BLR): what the body-layer rank gave the fill, said once a plan (log only). */
+    if (const int body = place_body_layers(); body > 0) {
+        int64_t n = 0, on = 0, rest = 0, rest_on = 0;
+        for (const MoveUnit& mu : p->units) {
+            if (mu.preplaced() || mu.access != RAD_ACCESS_CONDITIONAL || mu.draft_head || mu.layer < 0) continue;
+            const bool vram = mu.tier == Tier::VRAM;
+            if (mu.layer < body) { ++n; on += vram; } else { ++rest; rest_on += vram; }
+        }
+        RAD_INFO("placement: lever BLR (RADIANCE_PLACE_BODY_LAYERS=%d, tp8 loop P123): routed experts of layers below %d first -- %lld of "
+                 "%lld on the card, of the layers from %d on %lld of %lld", body, body, (long long)on, (long long)n, body,
+                 (long long)rest_on, (long long)rest);
+    }
     return rc;
 }
 
@@ -1027,6 +1046,22 @@ int place_shadow_slots() {
             RAD_WARN("RADIANCE_PLACE_SHADOW_SLOTS=%s is not a count from 8 to %d; the planner keeps %d", e,
                      RAD_PLACE_SHADOW_SLOTS, RAD_PLACE_SHADOW_SLOTS);
         return RAD_PLACE_SHADOW_SLOTS;
+    }
+    return (int)v;
+}
+
+/* ------------------------------------------------------------------ lever BLR (tp8 loop P123) */
+int place_body_layers() {
+    /* Read at each call (once a plan, a rank), so a test can set it; a bad value is said once. */
+    const char* e = std::getenv("RADIANCE_PLACE_BODY_LAYERS");
+    if (!e || !*e) return 0;
+    char* end = nullptr;
+    const long v = std::strtol(e, &end, 10);
+    if (end == e || *end || v < 0 || v > 4096) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            RAD_WARN("RADIANCE_PLACE_BODY_LAYERS=%s is not a layer count from 0 to 4096; the planner keeps today's order", e);
+        return 0;
     }
     return (int)v;
 }

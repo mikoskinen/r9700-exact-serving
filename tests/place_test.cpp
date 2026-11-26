@@ -5539,6 +5539,62 @@ TEST(planner_spreads_residents_over_the_layers_and_follows_a_profile) {
     CHECK(spread(hot, 0, 3) <= 1);
 }
 
+/* tp8 loop P123 (lever BLR, RADIANCE_PLACE_BODY_LAYERS=N): the routed experts of layers below N rank first in the initial residency --
+ * with room for 40 units of 64 (4 layers x 16, 1 MiB each), N = 2 puts all 32 of layers 0-1 on the card and spreads the rest over
+ * layers 2-3 expert-major; N = 0, unset or a bad value is today's order (the same plan, unit for unit); N past every layer is today's
+ * order too (every unit ranks first). The total resident count does not move: the rank decides which units, not how many. */
+TEST(blr_puts_the_body_layers_on_the_card_first) {
+    REQUIRE(std::getenv("RADIANCE_PLACE_BODY_LAYERS") == nullptr);
+    auto plan = [](Plan* p) {
+        Fixture f;
+        build_moe_grid(f, 4, 16, 1 * MiB);
+        Config c = base_config();
+        c.placement = "expert_tiered";
+        c.vram_weights_mib = 48;
+        c.host_pool_mib = 128;
+        PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0};
+        CHECK_OK(Planner(in).plan(p));
+        return residents_per_layer(*p, 4);
+    };
+    auto tiers = [](const Plan& p) {
+        std::vector<int> t;
+        for (const MoveUnit& mu : p.units) t.push_back((int)mu.tier);
+        return t;
+    };
+    Plan p0;
+    const std::vector<int> today = plan(&p0);
+    const int total = today[0] + today[1] + today[2] + today[3];
+    CHECK(total >= 33 && total < 64);
+    CHECK(spread(today) <= 1);
+    CHECK_EQ(place_body_layers(), 0);
+
+    setenv("RADIANCE_PLACE_BODY_LAYERS", "2", 1);
+    CHECK_EQ(place_body_layers(), 2);
+    Plan p2;
+    const std::vector<int> body = plan(&p2);
+    CHECK_EQ(body[0], 16);
+    CHECK_EQ(body[1], 16);
+    CHECK_EQ(body[0] + body[1] + body[2] + body[3], total);
+    CHECK(spread(body, 2, 4) <= 1);
+    CHECK(body[2] + body[3] == total - 32);
+
+    for (const char* v : { "0", "", "-1", "x", "4097" }) {
+        setenv("RADIANCE_PLACE_BODY_LAYERS", v, 1);
+        CHECK_EQ(place_body_layers(), 0);
+        Plan q;
+        (void)plan(&q);
+        CHECK(tiers(q) == tiers(p0));
+    }
+    setenv("RADIANCE_PLACE_BODY_LAYERS", "64", 1);
+    Plan pa;
+    (void)plan(&pa);
+    CHECK(tiers(pa) == tiers(p0));
+    unsetenv("RADIANCE_PLACE_BODY_LAYERS");
+    CHECK_EQ(place_body_layers(), 0);
+    std::printf("    BLR: today %d / %d / %d / %d on the card, body 2: %d / %d / %d / %d\n", today[0], today[1], today[2], today[3],
+                body[0], body[1], body[2], body[3]);
+}
+
 /* `auto`, the default, is one of the three named strategies: everything on the card when it fits
  * (or no budget caps it), routed experts spilled when there are any, whole layers otherwise; the
  * plan says which and why. */
