@@ -178,6 +178,17 @@ public:
     int  bg_n() const { return bg_lane() >= 0 ? bg_ : 0; }
     bool is_bg(int l) const { return bg_lane() >= 0 && l >= bg_lane() && l < (int)lanes_.size(); }
     void set_bg(int k) { bg_ = k > 0 ? k : 0; }
+    /* tp8 loop D137 (lever BGN, fn4 pp_long_bg + 16384): whether lane l may take a lend -- a BG lane only while it is among the value's
+     * first N BG lanes under BGN (every BG lane otherwise: today), any other lane always. Asked by every lend path that names a BG lane
+     * (lane_split_bg, the lone cold chunks of pp_cold_bg, M5b; LBG / LBT / LBP keep to their N already). */
+    bool bg_usable(int l) const;
+    /* its run-end reading: the lends each lane took (lend_locked's counted ones), and whether BGN was seen set at a lend path */
+    std::vector<int64_t> lane_lends() const {
+        if (!mu_) return {};
+        std::lock_guard<std::mutex> lk(*mu_);
+        return lent_to_;
+    }
+    bool bgn_seen() const { return bgn_seen_.load(std::memory_order_relaxed); }
     /* M8's counts: newcomers lent whole to the BG lane, their rows, and why one stayed home (a prefix restore, the BG lane's
      * room, the BG lane not among this plan's planners) */
     enum { kBgRestore, kBgRoom, kBgOrder, kBgSplitRoom, kBgSplitBusy, kBgWhyN };   /* kBgSplitBusy: tp8 loop D62, pp_bg_split 2 */
@@ -321,7 +332,12 @@ public:
         bool      cold = false;   /* tp8 loop P58 (lever CDP): a lone cold prompt's chunk lent to a BG lane (fn4 pp_cold_bg 1) */
     };
     const std::vector<int>& planners_locked() const { return order_; }
-    void    lend_locked(int to, const Piece& p, bool count = true) { inbox_[(size_t)to].push_back(p); if (count) ++lent_; }
+    void    lend_locked(int to, const Piece& p, bool count = true) {
+        inbox_[(size_t)to].push_back(p);
+        if (!count) return;
+        ++lent_;
+        if ((size_t)to < lent_to_.size()) ++lent_to_[(size_t)to];   /* tp8 loop D137: by lane */
+    }
     int64_t inbox_rows_locked(int lane) const;
     size_t  inbox_n_locked(int lane) const { return inbox_[(size_t)lane].size(); }
     /* Moves lane `lane`'s pieces into `out`. */
@@ -607,6 +623,8 @@ private:
     int64_t bg_rows_kept_ = 0;              /* lends a BG lane's rows cap turned away (tp8 loop D47) */
     int64_t lane_rows_m_ = 0;               /* RADIANCE_PP_LANE_ROWS (lane_rows_m, tp8 loop D47b) */
     int64_t lane_rows_kept_ = 0;            /* lends a decode lane's rows cap turned away (tp8 loop D47b) */
+    std::vector<int64_t> lent_to_;          /* tp8 loop D137: counted lends by the lane that took them */
+    mutable std::atomic<bool> bgn_seen_{ false };   /* tp8 loop D137: BGN set at a lend path once */
     int64_t bg_join_ms_ = 0;                /* RADIANCE_PP_BG_JOIN_MS (bg_join_ms, tp8 loop P23b) */
     std::vector<int64_t> bgt0_, bgrows_;    /* a BG lane's step in flight: when it took its inbox, its rows */
     double  bg_us_row_ = 0.0;

@@ -792,6 +792,15 @@ std::string Engine::t5_text(const char* when) const {
            (pp_t5_sw_ ? fmt(" (window / hysteresis from fn4 pp_tband_bound %d, tp8 loop D65)", pp_t5_wms_ + 10000 * pp_t5_wh_) : std::string());
 }
 
+/* tp8 loop D137 (lever BGN, fn4 pp_long_bg + 16384): the lends each BG lane took (cumulative: an arm's own = two lines' difference) */
+static std::string bgn_text(const LaneSet& lanes, const char* when) {
+    const std::vector<int64_t> by = lanes.lane_lends();
+    std::string per;
+    for (int l = lanes.bg_lane(); l >= 0 && l < (int)by.size(); ++l) per += fmt("%slane %d %lld", per.empty() ? "" : ", ", l, (long long)by[(size_t)l]);
+    return fmt("two-node pipeline: lever BGN (fn4 pp_long_bg + 16384, tp8 loop D137; %s now: pp_long_bg %d): lends each BG lane took %s: %s",
+               fn4::long_bg_bgn(fn4::pp_long_bg()) ? "on" : "off", fn4::pp_long_bg(), when, per.c_str());
+}
+
 /* tp8 loop D50: the tail band's counters, cumulative (a cell = two lines' difference; kit d50cell.py), at the D32 line's period
  * (RADIANCE_PP_BGRATE_LINE_S) and at the run's end -- with the plugin's copy only */
 std::string Engine::tband_text(const char* when) const {
@@ -1267,6 +1276,8 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
     if (lanes_.lane_rows_m() > 0)   /* tp8 loop D47b */
         RAD_INFO("two-node pipeline: a decode lane's rows (RADIANCE_PP_LANE_ROWS=%lld, tp8 loop D47b) turned away %lld lends over the run",
                  (long long)lanes_.lane_rows_m(), (long long)lanes_.lane_rows_kept());
+    if (lanes_.bg_lane() >= 0 && (lanes_.bgn_seen() || std::getenv("RADIANCE_PP_BGN_TEST_LINE")))   /* tp8 loop D137 (lever BGN) */
+        RAD_INFO("%s", bgn_text(lanes_, "over the run").c_str());
     if (lanes_.bg_lane() >= 0)
         RAD_INFO("two-node pipeline: BG lane(s) from %d (RADIANCE_PP_BG_LANE, tp8 dev M8): %lld newcomers lent whole beside decode "
                  "rows (%lld rows; %lld of them in two pieces on the 512 grid, RADIANCE_PP_BG_SPLIT / pp_bg_split; %lld whole for want "
@@ -2296,6 +2307,7 @@ int Engine::step_loop_lanes() {
     int64_t lbp_pulls = 0, lbp_rows_n = 0, lbo_pulls = 0;   /* lbo_pulls: tp8 loop PREFILL round 97, pulls made in LBO's order */
     bool lbp_seen = false;
     uint64_t lbp_line_ns = 0;
+    uint64_t bgn_line_ns = 0;   /* tp8 loop D137 (lever BGN) */
     std::vector<int> planners_now;
     /* host tests (RADIANCE_PP_LBP_TEST_HOLD_MS=N): a decode lane plans no sooner than N ms after its last commit -- the cards' order
      * (a decode lane's step in flight ~30-230 ms while a BG piece commits) on a backend whose decode steps end at once */
@@ -3308,6 +3320,14 @@ int Engine::step_loop_lanes() {
             if (now - lbp_line_ns >= bgr_every) {
                 lbp_line(" so far");
                 lbp_line_ns = now;
+            }
+        }
+        if (lanes_.bg_lane() >= 0 && lanes_.bgn_seen()) {   /* tp8 loop D137 (lever BGN): its by-lane lends at the D32 line's period */
+            const uint64_t now = rad_mono_ns();
+            if (!bgn_line_ns) bgn_line_ns = now;
+            if (now - bgn_line_ns >= bgr_every) {
+                RAD_INFO("%s", bgn_text(lanes_, "so far").c_str());
+                bgn_line_ns = now;
             }
         }
         if (lseg) {
