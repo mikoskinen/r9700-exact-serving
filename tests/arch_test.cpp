@@ -16757,6 +16757,142 @@ TEST(flashnext_gto_transposes_the_wide_stream_for_msp_and_falls_back_whole) {
  *    twin's pieces) where the rows fit its declared bd_rows, op_read otherwise; the final read (mixer) keeps op_read;
  *  - nothing else moves: with the substituted handles mapped back, every pass's (op, rows) list = mask 0's, and every trunk
  *    pass = mask 0's handle for handle. Mask 0 a second time = the first (the flag is the only state). */
+/* qfn-on-ds (Qwen loop round 95, cell q9st): the STEP-EDGE STACK -- levers OMS (pf_hide 16), GTO (RADIANCE_FN4_GTO=1 + pf_hide 32),
+ * PSPU (sp_route 1048576) and, on the served form, MSP2 (RADIANCE_FN4_MSP2=1 + sp_route 1024) -- ON TOGETHER across a cold prompt's
+ * last two chunks, against today's flags on the same declare. Four ranks, the stack's own values (pf_hide 7 + 16 [+ 32], sp_route
+ * 44544 [+ 1048576]), hc_sp 2, moe_pair 1, a mid chunk (no logits row) + its MSP history pass, then the last chunk (2,048 + 1,839 =
+ * the 64k cold prompt's) with its logits row + its replicated history pass (round 1 on the last row):
+ *  B (MNBT 8192 / span 4, MSP + GTO declared): mid chunk 8,192 rows -> ONE sp_agt and no sp_agh in the trunk, no gather in the history
+ *    pass; last chunk -> PSPU's one joint routed pass a layer (3,887 rows), the tail's two piece gathers (2,048 + 1,839 rows x HN);
+ *  F (MNBT 4096 / span 2, MSP + MSP2 declared): mid chunk 4,096 rows -> no output-mixer read (OMS), MSP2's two-piece history pass
+ *    (2,048 rows from piece rank / 2); the last chunk as on B.
+ * Today's flags on the same passes: four sp_agh (B) / the mixer read (F) in the mid chunk, two routed passes a layer in the last.
+ * Every pass of both flag sets: no step failure and a clean lint (CHECK_PASSES). */
+TEST(flashnext_edge_stack_takes_oms_gto_pspu_msp2_together_across_a_prompts_last_chunks) {
+    setenv("RADIANCE_FN4_SPHC", "1", 1);
+    setenv("RADIANCE_FN4_SPSERIAL", "1", 1);
+    setenv("RADIANCE_FN4_P2X", "1", 1);
+    setenv("RADIANCE_FN4_GATHER_INV", "1", 1);
+    setenv("RADIANCE_FN4_MSP", "1", 1);
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    for (int form : { 0, 1 }) {   /* 0 = B (8,192-row chunks, GTO), 1 = F (4,096-row chunks, MSP2) */
+        if (form == 0) { setenv("RADIANCE_FN4_GTO", "1", 1); unsetenv("RADIANCE_FN4_MSP2"); }
+        else           { unsetenv("RADIANCE_FN4_GTO"); setenv("RADIANCE_FN4_MSP2", "1", 1); }
+        const int64_t TT = form == 0 ? 8192 : 4096, TL = 3887, R = 2048, P = TL - R;
+        for (int rank = 0; rank < 4; ++rank) {
+            RadBuilder b;
+            b.encs = { { "draft_head", u2_head() } };
+            RadBuildCtx ctx = q4_ctx(rank, 4);
+            ctx.max_tok = TT;
+            ctx.max_mixed_tok = 2048;
+            REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, &meta, &ctx); }), RAD_OK);
+            qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+            REQUIRE(m.have_mtp);
+            REQUIRE(m.mtp.msp_ag != 0);
+            REQUIRE_EQ(m.pass_rows, R);
+            CHECK_EQ(m.sp_agt != 0, form == 0);
+            CHECK_EQ(m.mtp.msp_two, form == 1);
+            const int64_t HN = m.hccfg.hc * m.g.n_embd;
+            struct Out { int64_t agt = 0, agh = 0, h_agh = 0, mix = 0, enter_n = 0, enter_at = -1, joint = 0, part = 0, full = 0;
+                         std::vector<int64_t> agh_n; };
+            /* one chunk + its history pass under (pfh, sr); last = the prompt's last chunk (a logits row, drafting history) */
+            auto run = [&](int pfh, int sr, bool last) {
+                Out o;
+                qwen4exp_fp8::fn4_sp_flag().store(2);
+                qwen4exp_fp8::fn4_pair_flag().store(1);
+                qwen4exp_fp8::fn4_pfh_flag().store(pfh);
+                qwen4exp_fp8::fn4_sproute_flag().store(sr);
+                auto pf = kit(b, {}, { (int)(last ? TL : TT) }, last ? (int32_t)(R + TT) : (int32_t)R);
+                auto his = history_pass(b, *pf);
+                if (!last) {
+                    pf->b.n_out = 0; pf->b.out_ids = nullptr;
+                    his->b.n_draft_out = 0; his->b.draft_out_ids = nullptr;
+                }
+                const auto v = run_passes(b, qwen4exp_fp8::step, { pf.get(), his.get() }, rank, 4);
+                qwen4exp_fp8::fn4_sproute_flag().store(0);
+                qwen4exp_fp8::fn4_pfh_flag().store(0);
+                qwen4exp_fp8::fn4_pair_flag().store(0);
+                qwen4exp_fp8::fn4_sp_flag().store(0);
+                CHECK_PASSES(b, v);
+                const int64_t T = last ? TL : TT;
+                for (const RecIssue& i : v[0]->issues) {
+                    const RecOp* op = b.op_of(i.op);
+                    if (m.sp_agt && i.op == m.sp_agt) ++o.agt;
+                    if (i.op == m.sp_agh) { ++o.agh; o.agh_n.push_back(i.n / HN); }
+                    if (i.op && (i.op == m.mixer.op_read || i.op == m.mixer.op_read_sp)) ++o.mix;
+                    if (!op) continue;
+                    const bool routed = op->op.rfind("moe_gemm", 0) == 0 || op->op.rfind("moe_exl3", 0) == 0;
+                    if (routed && op->op.find("shexp") == std::string::npos) {
+                        if (i.n == T) ++o.joint; else if (i.n == P) ++o.part; else if (i.n == R) ++o.full;
+                    }
+                }
+                for (const RecIssue& i : v[1]->issues) {
+                    if (i.op == m.sp_agh) ++o.h_agh;
+                    if (i.op == m.mtp.op_enter) { o.enter_n += i.n == RAD_N_BATCH ? his->b.n_tok : i.n; o.enter_at = i.opd.back().offset; }
+                }
+                rad_dev_free(m.pipe_cu_h, RAD_MEM_HOST_PINNED);
+                m.pipe_cu_h = nullptr;
+                m.pipe_cu_tried = false;
+                return o;
+            };
+            /* today = q9st's arm A: the stack's sp_route on B; on F with MSP's bits off (41472: the replicated history pass) */
+            const int pf_today = 7, pf_stack = form == 0 ? 55 : 23, sr_today = form == 0 ? 44544 : 41472, sr_stack = 44544 + 1048576;
+            const Out am = run(pf_today, sr_today, false), sm = run(pf_stack, sr_stack, false);
+            const Out al = run(pf_today, sr_today, true), sl = run(pf_stack, sr_stack, true);
+            if (form == 0) {
+                CHECK_EQ(am.agt, (int64_t)0);
+                CHECK_EQ(am.agh, (int64_t)4);              /* today: four piece gathers at the mid chunk's end */
+                CHECK_EQ(sm.agt, (int64_t)1);              /* GTO: one transpose */
+                CHECK_EQ(sm.agh, (int64_t)0);
+                CHECK_EQ(sm.h_agh, (int64_t)0);            /* MSP's pass reads piece r: no gather of its own */
+            } else {
+                CHECK(am.mix >= 2);                        /* today: the output mixer's read on a step with no logits row */
+                CHECK_EQ(sm.mix, (int64_t)0);              /* OMS */
+                CHECK_EQ(sm.enter_n, R);                   /* MSP2: a piece of 2,048 rows ... */
+                CHECK_EQ(sm.enter_at, (int64_t)(rank / 2) * R * HN);   /* ... piece rank / 2 */
+                CHECK_EQ(am.enter_n, TT);                  /* today (41472): the replicated pass over every row */
+            }
+            if (form == 0) {
+                CHECK_EQ(sm.enter_n, R);                   /* MSP's four-piece pass: piece r on rank r */
+                CHECK_EQ(sm.enter_at, (int64_t)rank * R * HN);
+            }
+            CHECK_EQ(sm.joint, am.joint);                  /* a mid chunk's routed passes as today (P2S's pairs) */
+            CHECK_EQ(sm.full, am.full);
+            CHECK_EQ(al.enter_n, TL);                      /* the last chunk's history pass (drafting rows): replicated, every row */
+            CHECK_EQ(sl.enter_n, TL);
+            /* the last chunk: a logits row (no OMS / GTO), PSPU's one joint routed pass a layer vs today's two */
+            CHECK_EQ(al.joint, (int64_t)0);
+            CHECK(al.part > 0);
+            CHECK_EQ(al.part, al.full);
+            CHECK_EQ(sl.part, (int64_t)0);
+            CHECK_EQ(sl.full, (int64_t)0);
+            CHECK_EQ(sl.joint, al.part);
+            CHECK(sl.mix >= 1);                            /* the logits row's mixer read stays */
+            CHECK_EQ(sl.agt, (int64_t)0);
+            REQUIRE_EQ(sl.agh_n.size(), (size_t)2);        /* the tail gathers the wide stream whole for the head: 2,048 + 1,839 rows */
+            CHECK_EQ(sl.agh_n[0], R);
+            CHECK_EQ(sl.agh_n[1], P);
+            /* today the 1,839-row piece runs whole on every rank (its stream already whole): the tail gathers the full piece only;
+             * under PSPU its quarters are gathered too (+1,839 rows x HN on the link: ~1.3 ms at arm B, inside PSPU's labelled net) */
+            REQUIRE_EQ(al.agh_n.size(), (size_t)1);
+            CHECK_EQ(al.agh_n[0], R);
+            fprintf(stderr, "    edge stack %s: rank %d: mid chunk %lld agt / %lld agh / %lld mixer reads (today %lld / %lld / %lld), history enter "
+                            "%lld rows; last chunk %lld joint routed passes (today %lld + %lld), tail gathers %lld + %lld rows\n",
+                    form == 0 ? "B" : "F", rank, (long long)sm.agt, (long long)sm.agh, (long long)sm.mix, (long long)am.agt,
+                    (long long)am.agh, (long long)am.mix, (long long)sm.enter_n, (long long)sl.joint, (long long)al.full,
+                    (long long)al.part, (long long)sl.agh_n[0], (long long)sl.agh_n[1]);
+        }
+    }
+    unsetenv("RADIANCE_FN4_GTO");
+    unsetenv("RADIANCE_FN4_MSP2");
+    unsetenv("RADIANCE_FN4_MSP");
+    unsetenv("RADIANCE_FN4_GATHER_INV");
+    unsetenv("RADIANCE_FN4_P2X");
+    unsetenv("RADIANCE_FN4_SPSERIAL");
+    unsetenv("RADIANCE_FN4_SPHC");
+}
+
 TEST(flashnext_mtd_draft_passes_take_the_trunks_decode_forms) {
     using namespace rad::arch;
     setenv("RADIANCE_FN4_BIDEC", "1", 1);
