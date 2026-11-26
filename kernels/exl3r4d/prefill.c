@@ -1,6 +1,6 @@
 /* prefill.c -- the launch and scratch hooks of exl3r4d's M > 16 rows (rows.c, the prefill section). Owner: P5.
  * Plain C against the ABI: nothing allocated, nothing synchronised, no environment read (R6) -- one exception, the scratch
- * cap at start (lever X3S, pf_scratch_mb: a declare-time size, which no fn4 switch can change).
+ * room at start (lever X3S, pf_scratch_mb: a declare-time size, which no fn4 switch can change).
  *
  * THE FORM IS CHOSEN BY SLOTS PER EXPERT, NOT BY M. A band of M > 16 tokens holds two different workloads: a decode
  * step at C >= 5 with MTP depth 3 (M = 20..64; on the real model T = 200..640 rows over 512 experts, runs of a row
@@ -62,7 +62,7 @@ int exl3r4d_fn4_bi(void) { return g_fn4_bi; }
  * max or compares values (fmaxf drops a NaN, a NaN compares false: 8 could not show it) turns texts to garbage here; 9 = 0's texts
  * -> no value-reading reader in any form. */
 static volatile int g_fn4_drz = 0;
-int exl3r4d_fn4_drz(void) { return g_fn4_drz == 1; }
+int exl3r4d_fn4_drz(void) { return g_fn4_drz == 1 || g_fn4_drz == 2; }   /* 2: lever X3S, DRZ 1 + the room's chunks */
 #if EXL3R4D_SWK4
 /* lever SWK at K = 4 (Qwen loop round 33, QUEUE Q60; the DS line's SWK, ds41-swk), "exl3_swk" 0 / 2 / 4 -- an EXL3R4D_SWK4 build's SW
  * twins of the K = 4 decode kernels (the fused gate_up_down chain and the split M > 16 band's plain gate_up / down): each tile's k-step
@@ -79,7 +79,7 @@ __attribute__((visibility("default"))) int rad_fn4_accepts(const char* name, int
     if (!strcmp(name, "exl3_pfprep")) return value >= 0 && value <= 2 ? 1 : -1;
     if (!strcmp(name, "exl3_dz")) return EXL3R4D_DZ == 2 ? (value == 0 || value == 1 ? 1 : -1) : value == (EXL3R4D_DZ == 1) ? 1 : -1;
     if (!strcmp(name, "exl3_bi")) return value == 0 || value == 1 ? 1 : -1;
-    if (!strcmp(name, "exl3_drz")) return value == 0 || value == 1 || (value >= 4 && value <= 9) ? 1 : -1;
+    if (!strcmp(name, "exl3_drz")) return value == 0 || value == 1 || value == 2 || (value >= 4 && value <= 9) ? 1 : -1;   /* 2: lever X3S */
 #if EXL3R4D_SWK4
     if (!strcmp(name, "exl3_swk")) return value == 0 || value == 2 || value == 4 ? 1 : -1;   /* lever SWK at K = 4 */
 #endif
@@ -195,21 +195,23 @@ static int64_t row_bytes(const Exl3Geom* g) { return (g->gate_up ? 2 : 1) * g->x
 static int64_t map_entries(const Exl3Geom* g, int64_t T) {
     return exl3r4d_pf_map_cap(T, g->n_expert, fm_of(g, run_form(g, T)));
 }
-/* qfn-on-ds lever X3S (Qwen loop round 104, QUEUE Q202): THE SCRATCH CAP AT START -- RADIANCE_FN4_X3SCR_MB=<MiB>, 8..240,
- * replaces EXL3R4D_PF_SCRATCH_MB (46) for gate_up's map form; unset, empty or out of range = the build's value. R6's one
- * exception, for a reason: the cap sizes the scratch this file asks for at declare (exl3r4d_pf_scratch) and every launch
- * must chunk by the same value, so it cannot be an fn4 switch (those change between steps, a declared scratch cannot);
- * the engine's rank threads share one process environment, so every rank reads the same value. Read once.
- * WHY (q5co arm A stamps, card 0, the served 4,096-row piece, work/r104/kclass.py): under DRZ the chunk table puts the
- * live rows -- [off[0], off[n_expert]), ~1/4 of T = M x top_k at expert parallelism 4 -- in the fewest chunks and leaves the
- * rest of chunk_n = ceil(T / RMAX) EMPTY, each still a prep + GEMM launch with its barrier bit: at 46 MiB the P2S joint
- * pass (T 40,960) runs 9 chunks, 2-3 live, = 584.6 empty launches a piece, 3.56 ms of card 0's path (1.33 ms of kernels +
+/* qfn-on-ds lever X3S (Qwen loop round 104, QUEUE Q202): THE SCRATCH CAP's ROOM AT START + its use IN PROCESS.
+ * RADIANCE_FN4_X3SCR_MB=<MiB>, 8..240, is the room gate_up's map form asks at declare (exl3r4d_pf_scratch); unset, empty or
+ * out of range = the build's EXL3R4D_PF_SCRATCH_MB (46). A launch chunks by the build's 46 (or the room, if smaller) -- today's
+ * launches -- unless the fn4 switch exl3_drz is 2 (= DRZ 1 in the kernels): then by the whole room. So a start with the room
+ * alone changes only the scratch asked, and POST exl3_drz 1 / 2 is an in-process A / B. R6's one exception, for a reason: the
+ * room sizes the scratch this file asks for at declare, which no fn4 switch can change (those act between steps); the
+ * engine's rank threads share one process environment, so every rank reads the same value. Read once.
+ * WHY (q5co arm A stamps, card 0, the served 4,096-row piece, work/r104/kclass.py, x3empty.py): under DRZ the chunk table puts
+ * the live rows -- [off[0], off[n_expert]), ~1/4 of T = M x top_k at expert parallelism 4 -- in the fewest chunks and leaves
+ * the rest of chunk_n = ceil(T / RMAX) EMPTY, each still a prep + GEMM launch with its barrier bit: at 46 MiB the P2S joint
+ * pass (T 40,960) runs 9 chunks, 1-6 live, = 584.6 empty launches a piece, 3.56 ms of card 0's path (1.33 ms of kernels +
  * 2.23 ms of barrier gaps) in the experts' phase, where no push runs beside (X3P: the experts sit wholly on the prefill
- * critical path). At 120 MiB: 4 chunks (chunk rows 10,240), 1-2 live; a ~1k-row MIXED pass (T <= 12,288) not chunked.
- * The SAME BYTES: the map's entries are a function of off[], T, fm and cap (pf_map_build), never of the chunking; a chunk
- * is whole entries (those starting in its rows), each entry's prep rows and GEMM tiles are today's from its chunk's
- * rbase. The scratch asked grows to ~the cap (+ the map): the arena's scratch is the max over the program's ops (121.88
- * MiB on the served start, q5co), so a cap below that costs no VRAM. */
+ * critical path); AgentX text (q5m1s) 342.7 = 2.56 ms a 4,096-row piece. At 120 MiB: 4 chunks (chunk rows 10,240), 1-2 live;
+ * a <= 1,228-row MIXED pass (T <= 12,288) not chunked. The SAME BYTES: the map's entries are a function of off[], T, fm and
+ * cap (pf_map_build), never of the chunking; a chunk is whole entries (those starting in its rows), each entry's prep rows
+ * and GEMM tiles are today's from its chunk's rbase. The room asked: ~the cap + the map; the arena's scratch is the max over
+ * the program's ops (121.88 MiB on the served start and on arm B, q5co / q7i167), so a room below that costs no VRAM. */
 static int pf_scratch_mb(void) {
     static volatile int v = -1;
     if (v >= 0) return v;
@@ -223,46 +225,59 @@ static int pf_scratch_mb(void) {
                      (int)EXL3R4D_PF_SCRATCH_MB);
     }
     if (__sync_bool_compare_and_swap(&v, -1, x) && x != EXL3R4D_PF_SCRATCH_MB)
-        fprintf(stderr, "exl3r4d: lever X3S: gate_up's map form chunks its prep rows at %d MiB of scratch (RADIANCE_FN4_X3SCR_MB; "
-                        "the build's %d MiB)\n", x, (int)EXL3R4D_PF_SCRATCH_MB);
+        fprintf(stderr, "exl3r4d: lever X3S: gate_up's map form asks %d MiB of scratch room (RADIANCE_FN4_X3SCR_MB; the build's "
+                        "%d MiB); exl3_drz 2 chunks by the room, 1 by %d MiB as before\n", x, (int)EXL3R4D_PF_SCRATCH_MB,
+                (int)(x < EXL3R4D_PF_SCRATCH_MB ? x : EXL3R4D_PF_SCRATCH_MB));
     return v;
+}
+/* the cap a launch chunks by (lever X3S): the room under exl3_drz 2, else the build's (never above the room) */
+static int pf_launch_mb(void) {
+    const int room = pf_scratch_mb();
+    if (g_fn4_drz == 2) {
+        static volatile int said = 0;
+        if (room != EXL3R4D_PF_SCRATCH_MB && __sync_bool_compare_and_swap(&said, 0, 1))
+            fprintf(stderr, "exl3r4d: lever X3S engaged: exl3_drz 2, gate_up's map form chunks at %d MiB (the build's %d)\n", room,
+                    (int)EXL3R4D_PF_SCRATCH_MB);
+        return room;
+    }
+    return room < EXL3R4D_PF_SCRATCH_MB ? room : EXL3R4D_PF_SCRATCH_MB;
 }
 /* THE SCRATCH CAP (EXL3R4D_PF_SCRATCH_MB, lever X3S above): gate_up's map form chunked by row when T rows would not fit. A
  * chunk is the entries that START in R consecutive rows; its rows fit R + fm (an entry is at most fm rows), so the scratch
- * holds RMAX + fm rows whatever T is, and a launch takes the fewest chunks of at most RMAX rows, balanced (equal R). */
-static int64_t chunk_rmax(const Exl3Geom* g, int64_t T, int run) {   /* 0: not chunked */
-    const int mb = pf_scratch_mb();
+ * holds RMAX + fm rows whatever T is, and a launch takes the fewest chunks of at most RMAX rows, balanced (equal R).
+ * `mb` is the cap in MiB: the declare's room (pf_scratch_mb) or a launch's (pf_launch_mb), never more than the room. */
+static int64_t chunk_rmax(const Exl3Geom* g, int64_t T, int run, int mb) {   /* 0: not chunked */
     const int64_t fm = fm_of(g, run), cap = (int64_t)mb << 20, rb = row_bytes(g);
     if (mb <= 0 || run || !g->gate_up || rot_am(am_of(g, run)) || T * rb <= cap) return 0;
     const int64_t R = cap / rb - fm;
     return R < fm ? fm : R;
 }
-static int64_t n_chunks(const Exl3Geom* g, int64_t T, int run) {
-    const int64_t R = chunk_rmax(g, T, run);
+static int64_t n_chunks(const Exl3Geom* g, int64_t T, int run, int mb) {
+    const int64_t R = chunk_rmax(g, T, run, mb);
     return R ? (T + R - 1) / R : 1;
 }
-static int64_t chunk_rows(const Exl3Geom* g, int64_t T, int run) {
-    const int64_t n = n_chunks(g, T, run);
-    return chunk_rmax(g, T, run) ? (T + n - 1) / n : 0;
+static int64_t chunk_rows(const Exl3Geom* g, int64_t T, int run, int mb) {
+    const int64_t n = n_chunks(g, T, run, mb);
+    return chunk_rmax(g, T, run, mb) ? (T + n - 1) / n : 0;
 }
-static int64_t rows_bytes(const Exl3Geom* g, int64_t T, int run) {
+static int64_t rows_bytes(const Exl3Geom* g, int64_t T, int run, int mb) {
     if (dn_prerot(g) || rot_am(am_of(g, run))) return 0;
-    const int64_t R = chunk_rmax(g, T, run);
+    const int64_t R = chunk_rmax(g, T, run, mb);
     return round256((R ? R + fm_of(g, run) : T) * row_bytes(g));
 }
 static int64_t map_only_bytes(const Exl3Geom* g, int64_t T) { return round256(16 + 16 * map_entries(g, T)); }
-static int64_t ctab_bytes(const Exl3Geom* g, int64_t T, int run) {
-    return chunk_rows(g, T, run) ? round256(16 * n_chunks(g, T, run)) : 0;
+static int64_t ctab_bytes(const Exl3Geom* g, int64_t T, int run, int mb) {
+    return chunk_rows(g, T, run, mb) ? round256(16 * n_chunks(g, T, run, mb)) : 0;
 }
 /* EXL3R4D_PF_LPT: gate_up's map form keeps an order array (4 bytes an entry) after the chunk table. */
 static int lpt(const Exl3Geom* g, int run) { return EXL3R4D_PF_LPT && g->gate_up && !run; }
-static int64_t map_bytes(const Exl3Geom* g, int64_t T, int run) {
+static int64_t map_bytes(const Exl3Geom* g, int64_t T, int run, int mb) {
     if (run) return 0;
-    return map_only_bytes(g, T) + ctab_bytes(g, T, run) + (lpt(g, run) ? round256(4 * map_entries(g, T)) : 0);
+    return map_only_bytes(g, T) + ctab_bytes(g, T, run, mb) + (lpt(g, run) ? round256(4 * map_entries(g, T)) : 0);
 }
-static int64_t pf_bytes(const Exl3Geom* g, int64_t T) {
+static int64_t pf_bytes(const Exl3Geom* g, int64_t T, int mb) {
     const int run = run_form(g, T);
-    return rows_bytes(g, T, run) + map_bytes(g, T, run);
+    return rows_bytes(g, T, run, mb) + map_bytes(g, T, run, mb);
 }
 
 /* `op`: EXL3_GATE_UP or EXL3_DOWN, or its _mod4 form (v6). */
@@ -290,13 +305,14 @@ int exl3r4d_pf_launch(const RadArgs* a, RadStream s, int op) {
 #endif
     const int64_t T = d.g.T, xr_pitch = dn_prerot(&g) ? d.g.x_pitch : (gate_up ? 2 : 1) * g.x_cols;
     const int run = run_form(&g, T), am = am_of(&g, run);
+    const int mb = pf_launch_mb();   /* lever X3S: the build's cap, or the declared room under exl3_drz 2 */
     /* A rotation in the GEMM would rotate an h_rot input a second time: those arms refuse it by name. */
     if (dn_prerot(&g) && rot_am(am)) return RAD_E_UNSUPPORTED;
     {   /* the A operand's 32-bit lane offsets: T rows, or a chunk's at most (the scratch cap) */
-        const int64_t R = chunk_rmax(&g, T, run), xrows = R ? R + fm_of(&g, run) : T;
+        const int64_t R = chunk_rmax(&g, T, run, mb), xrows = R ? R + fm_of(&g, run) : T;
         if (!rot_am(am) && xrows * xr_pitch * 2 >= ((int64_t)1 << 32)) return RAD_E_SHAPE;
     }
-    const int64_t need = rows_bytes(&g, T, run) + map_bytes(&g, T, run);
+    const int64_t need = rows_bytes(&g, T, run, mb) + map_bytes(&g, T, run, mb);
     if (need > 0 && (!a->scratch || a->scratch_bytes < need)) return RAD_E_SCRATCH;
     if (need > 0 && !rad_ptr_aligned(a->scratch, 16)) return RAD_E_ALIGN;   /* the map's 16-byte entries */
     /* v10 THE SHARED MAP (include/exl3_abi.h; fn4 10.11.2026): the pass's `map` operand, when given, holds the map at
@@ -313,7 +329,7 @@ int exl3r4d_pf_launch(const RadArgs* a, RadStream s, int op) {
         if (!rad_ptr_aligned(mt->data, 16)) return RAD_E_ALIGN;
         smap = (uint32_t*)mt->data;
     }
-    char* const mbase = run ? 0 : (char*)a->scratch + rows_bytes(&g, T, run);   /* the scratch map's place */
+    char* const mbase = run ? 0 : (char*)a->scratch + rows_bytes(&g, T, run, mb);   /* the scratch map's place */
     d.g.xr = dn_prerot(&g) ? (void*)d.g.x : rot_am(am) ? 0 : a->scratch;
     d.g.xr_pitch = xr_pitch;
     d.g.chunk = 16;
@@ -324,17 +340,20 @@ int exl3r4d_pf_launch(const RadArgs* a, RadStream s, int op) {
     d.chunk_n = 1;
     d.ystream = ystream(&g, T, d.g.y_cols, run, am);
     /* lever DRZ; DRZ-K (Qwen loop round 18): an op declared with drz_keep 1 runs exl3_drz 1 as 0 (its ZERO entries and the
-     * chunk table as today); the reading values 4..9 are not affected */
-    d.drz = g_fn4_drz == 1 && rad_param_geti(a->p, a->n_p, "drz_keep", 0) ? 0 : g_fn4_drz;
-    d.order = lpt(&g, run) && !rot_am(am) && am == 0
-                  ? (uint32_t*)(mbase + map_only_bytes(&g, T) + ctab_bytes(&g, T, run)) : 0;
+     * chunk table as today); the reading values 4..9 are not affected. exl3_drz 2 (lever X3S) is DRZ 1 in the kernels. */
     {
-        const int64_t R = chunk_rows(&g, T, run);
+        const int dz = g_fn4_drz == 2 ? 1 : g_fn4_drz;
+        d.drz = dz == 1 && rad_param_geti(a->p, a->n_p, "drz_keep", 0) ? 0 : dz;
+    }
+    d.order = lpt(&g, run) && !rot_am(am) && am == 0
+                  ? (uint32_t*)(mbase + map_only_bytes(&g, T) + ctab_bytes(&g, T, run, mb)) : 0;
+    {
+        const int64_t R = chunk_rows(&g, T, run, mb);
         if (R) {   /* the scratch cap: chunks by row; a chunk's entries <= R / fm + 1 whole-or-partial entries of the
                     * runs it cuts, + one partial entry a run (expert or zero range) ending in it -- and <= cap */
             const int64_t fm = d.fm, runs = g.n_expert + 2 < R ? g.n_expert + 2 : R;
             const int64_t gy = R / fm + 1 + runs;
-            d.chunk_n = (int32_t)n_chunks(&g, T, run);
+            d.chunk_n = (int32_t)n_chunks(&g, T, run, mb);
             d.chunk_rows = (int32_t)R;
             d.chunk_gy = (int32_t)(gy < d.cap ? gy : d.cap);
             d.ctab = (uint32_t*)(mbase + map_only_bytes(&g, T));
@@ -389,10 +408,10 @@ int64_t exl3r4d_pf_scratch(const RadArgs* a, int op) {
     if (decode_like(gate_up, T, g.n_expert)) return dec;
     /* Every form a launch in the band can take, at its largest T: the run form up to the crossover, the map form
      * above it; both grow with T. */
-    int64_t need = pf_bytes(&g, T);
+    int64_t need = pf_bytes(&g, T, pf_scratch_mb());   /* lever X3S: the room any launch may chunk by */
     const int64_t Tr = run_rn(gate_up, g.bits) * g.n_expert / EXL3R4D_PF_RD;   /* the run form's largest T */
     if (Tr < T) {
-        const int64_t r = rows_bytes(&g, Tr, 1);
+        const int64_t r = rows_bytes(&g, Tr, 1, pf_scratch_mb());
         need = r > need ? r : need;
     }
     return need > dec ? need : dec;
