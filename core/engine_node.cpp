@@ -4061,7 +4061,8 @@ int Engine::pp_chain_setup() {
  *   - it starts a range: the payload of the crossing into that range has landed here for its lane (no card waits on a
  *     receive; the stream runs whatever is there);
  *   - it continues a range after a segment boundary: the segment before it ran (RADIANCE_PP_SEG_AHEAD=0: done on the card)
- *     or is queued (1), so a pass from another lane can go between them;
+ *     or is queued (1), so a pass from another lane can go between them; a pass that ends at a segment boundary saves into
+ *     the plugin's one segment ring a rank, so it waits while another frame's range is open there (between its segments);
  *   - order: a frame that keeps its place (prompt rows or a lent piece, StepHdr bit 0, or state clears / checkpoint words)
  *     issues layers [a, b) only after every earlier such frame issued its layers below b (a later chunk of a prompt reads the
  *     KV an earlier chunk wrote at the same layer); a frame that changes a runtime switch waits for every earlier frame to
@@ -4102,6 +4103,13 @@ int Engine::chain_loop() {
     if (const char* v = std::getenv("RADIANCE_PP_SEG_ROWS"); v && *v) seg_rows = std::max<int64_t>(1, std::atoll(v));
     if (const char* v = std::getenv("RADIANCE_PP_SEG_AHEAD"); v && *v) seg_ahead = std::min<int64_t>(1, std::max<int64_t>(0, std::atoll(v)));
     const int seg_bg = LaneSet::bg_env() > 0 && LaneSet::bg_env() < n_lanes_ ? n_lanes_ - LaneSet::bg_env() : -1;
+    /* host tests only: RADIANCE_PP_SEG_TEST_WAIT_MS=N -- a range's next segment goes no sooner than N ms after the one before it
+     * (the card time a host backend does not take, so other frames' passes come between); RADIANCE_PP_CHAIN_TEST_RING_RULE=0 --
+     * the one-open-range rule off (the negative control of its test) */
+    uint64_t seg_wait_ns = 0;
+    if (const char* v = std::getenv("RADIANCE_PP_SEG_TEST_WAIT_MS"); v && *v) seg_wait_ns = (uint64_t)std::max(0LL, std::atoll(v)) * 1000000ull;
+    bool ring_rule = true;
+    if (const char* v = std::getenv("RADIANCE_PP_CHAIN_TEST_RING_RULE"); v && !std::strcmp(v, "0")) ring_rule = false;
     {
         std::string vs, bs;
         for (const Vis& v : vis) vs += fmt("%s[%d, %d) in from stage %d, out to stage %d", vs.empty() ? "" : "; ", v.lo, v.hi,
@@ -4131,10 +4139,11 @@ int Engine::chain_loop() {
         bool keeps = false, barrier = false, replayed = false;
         RadEvent ev[2] = { nullptr, nullptr };
         uint64_t t0 = 0;
+        uint64_t t_last = 0;              /* when its last pass was issued (RADIANCE_PP_SEG_TEST_WAIT_MS) */
     };
     std::deque<std::unique_ptr<Fr>> q;      /* run frames with passes to issue, and frames of a lane behind one, in arrival order */
     std::vector<uint8_t> last_req;          /* the last run frame's switch-request table */
-    int64_t steps = 0, builds = 0, passes = 0, split_n = 0, jumped = 0, lane_held = 0;
+    int64_t steps = 0, builds = 0, passes = 0, split_n = 0, jumped = 0, lane_held = 0, ring_held = 0;
     uint64_t wait_ns = 0, idle_ns = 0;
     std::vector<int32_t> ahead, rows, fl;
     /* replay a frame's build (its lane's builder) and, a run frame, prepare its passes */
@@ -4260,12 +4269,25 @@ int Engine::chain_loop() {
         return e.next == 0 ? 0 : e.parts[e.next - 1].second;
     };
     auto done = [&](const Fr& e) { return e.replayed && (!e.h.run || e.next >= e.parts.size()); };
+    /* a frame whose last pass ended at a segment boundary inside a range: its saved set is in the plugin's ONE segment ring of
+     * each rank until its next segment restores it, so no other frame may save there meanwhile */
+    auto open_range = [&](const Fr& e) {
+        if (!e.replayed || !e.h.run || e.next == 0 || e.next >= e.parts.size()) return false;
+        return e.parts[e.next - 1].second != vis[(size_t)e.pv[e.next - 1]].hi;
+    };
     /* whether frame q[i]'s next pass may go now */
     auto ready = [&](size_t i) -> bool {
         Fr& f = *q[i];
         if (!f.replayed || !f.h.run || f.next >= f.parts.size()) return false;
         const size_t k = f.next;
         const Vis& v = vis[(size_t)f.pv[k]];
+        /* a pass that ends at a segment boundary saves into the segment ring: only while no other frame holds it */
+        if (f.parts[k].second != v.hi && ring_rule)
+            for (size_t e = 0; e < q.size(); ++e)
+                if (e != i && open_range(*q[e])) {
+                    ++ring_held;
+                    return false;
+                }
         for (size_t e = 0; e < i; ++e) {
             const Fr& o = *q[e];
             if (done(o)) continue;
@@ -4281,6 +4303,7 @@ int Engine::chain_loop() {
             return (int64_t)__atomic_load_n(&r->landed, __ATOMIC_ACQUIRE) > taken[(size_t)xi][(size_t)f.h.lane];
         }
         /* a segment after a boundary: the one before it (ahead 0) or the one before that (ahead 1) done on the card */
+        if (seg_wait_ns > 0 && rad_mono_ns() - f.t_last < seg_wait_ns) return false;
         const int64_t back = (int64_t)k - 1 - seg_ahead;
         return back < 0 || !f.ev[back & 1] || rad_event_query(f.ev[back & 1]) != 0;
     };
@@ -4318,6 +4341,7 @@ int Engine::chain_loop() {
         }
         ++passes;
         f.next = k + 1;
+        f.t_last = rad_mono_ns();
         if (const int st = step_status_.load(std::memory_order_acquire); st < 0) {
             RAD_ERR("stage %d step %d failed: %s -- the pipeline cannot continue", me, f.h.step, rad_strerror(st));
             pp_link_->fail(fmt("stage %d's step %d failed: %s", me, f.h.step, rad_strerror(st)));
@@ -4347,9 +4371,10 @@ int Engine::chain_loop() {
     };
     auto stop_line = [&](const char* why) {
         RAD_INFO("stage %d: %s after %lld steps: %lld builds replayed, %lld passes (%lld steps in segments), %lld passes went before an "
-                 "older frame's, %lld frames held behind their lane's, %.1f s waiting for a range's input with passes queued, %.1f s "
-                 "with nothing to run (P3)", me, why, (long long)steps, (long long)builds, (long long)passes, (long long)split_n,
-                 (long long)jumped, (long long)lane_held, (double)wait_ns / 1e9, (double)idle_ns / 1e9);
+                 "older frame's, %lld frames held behind their lane's, %lld checks held a segment's save behind another frame's open "
+                 "range, %.1f s waiting for a range's input with passes queued, %.1f s with nothing to run (P3)", me, why, (long long)steps,
+                 (long long)builds, (long long)passes, (long long)split_n, (long long)jumped, (long long)lane_held, (long long)ring_held,
+                 (double)wait_ns / 1e9, (double)idle_ns / 1e9);
     };
     auto clean_stop = [&](const char* why) -> int {
         if (pp_ni_) pp_ni_->stop();

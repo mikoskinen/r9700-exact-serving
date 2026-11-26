@@ -47,6 +47,14 @@ std::vector<std::string> engine_env(const std::vector<std::string>& more = {}) {
                                    std::string("RADIANCE_HOME=") + RAD_E2E_HOME,
                                    "RADIANCE_PP_CONNECT_MS=60000", "RADIANCE_PP_DEAD_MS=2000" };
     e.insert(e.end(), more.begin(), more.end());
+    /* a sweep / negative-control knob, tests only (as pp_e2e_test's RAD_E2E_ENGINE_ENV): RAD_CHAIN_ENGINE_ENV="K=V K2=V2" is appended
+     * to every engine's env */
+    if (const char* x = std::getenv("RAD_CHAIN_ENGINE_ENV"); x && *x) {
+        std::string w;
+        for (const char* c = x;; ++c) {
+            if (*c == ' ' || !*c) { if (!w.empty()) e.push_back(w); w.clear(); if (!*c) break; } else w += *c;
+        }
+    }
     return e;
 }
 
@@ -464,10 +472,15 @@ TEST(a_looped_chain_in_segments_with_a_bg_lane_serves_one_process_tokens) {
         kill(one.lead.child.pid, SIGTERM);
         CHECK_EQ(one.lead.finish(60), 0);
     }
-    const std::vector<std::string> fseg = { "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_PREFILL=1", "RADIANCE_PP_SEG_ROWS=1" };
+    /* RADIANCE_PP_SEG_TEST_WAIT_MS=30: a range's next segment 30 ms after the one before it (the card time the host backend does not
+     * take), so other frames' passes come between and a second BG body waits for the first's open range */
+    const std::vector<std::string> fseg = { "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_PREFILL=1", "RADIANCE_PP_SEG_ROWS=64",
+                                            "RADIANCE_PP_SEG_TEST_WAIT_MS=30" };
+    /* one BG lane, then two (two newcomers' bodies in segments at once: one segment ring a rank, one open range at a time) */
+    for (const char* bg : { "1", "2" }) {
     Serving pp;
-    REQUIRE(pp.start(w, "0:1+7:8/1:3+5:6/3:5+6:7", { "--max-num-seqs", "6", "--pp-lanes", "4" },
-                     cat(kSplitEnv, { "RADIANCE_PP_BG_LANE=1" }), {}, { {}, fseg, fseg }));
+    REQUIRE(pp.start(w, "0:1+7:8/1:3+5:6/3:5+6:7", { "--max-num-seqs", "6", "--pp-lanes", std::string(bg) == "1" ? "4" : "5" },
+                     cat(kSplitEnv, { std::string("RADIANCE_PP_BG_LANE=") + bg }), {}, { {}, fseg, fseg }));
     const std::vector<std::vector<int32_t>> got = lane_set(pp.port);
     kill(pp.lead.child.pid, SIGTERM);
     CHECK_EQ(pp.lead.finish(60), 0);
@@ -479,13 +492,16 @@ TEST(a_looped_chain_in_segments_with_a_bg_lane_serves_one_process_tokens) {
     REQUIRE_EQ(ref.size(), got.size());
     int differ = 0;
     for (size_t i = 0; i < ref.size(); ++i) differ += ref[i] != got[i];
-    fprintf(stderr, "    segments + BG lane: %d of %zu prompts differ\n", differ, ref.size());
+    const size_t at = slogs[0].rfind("the leader stopped after");
+    fprintf(stderr, "    segments + %s BG lane(s): %d of %zu prompts differ; stage 1: %s\n", bg, differ, ref.size(),
+            at == std::string::npos ? "(no line)" : slogs[0].substr(at, slogs[0].find('\n', at) - at).c_str());
     CHECK_EQ(differ, 0);
     for (const std::string& sl : slogs) CHECK(sl.find("segment boundaries") != std::string::npos);
     /* some steps ran in segments */
-    const size_t at = slogs[0].rfind("steps in segments");
-    CHECK(at != std::string::npos);
+    CHECK(slogs[0].rfind("steps in segments") != std::string::npos);
+    if (std::string(bg) == "2") CHECK(slogs[0].find(" 0 checks held a segment's save") == std::string::npos);   /* the rule acted */
     if (differ) fprintf(stderr, "    leader:\n%s\n    stage 1:\n%s\n", tail(pp.lead.output(), 30).c_str(), tail(slogs[0], 30).c_str());
+    }
 }
 
 /* A stage killed under a long request: the leader fails it and exits non-zero within seconds, and so does the other stage. */
