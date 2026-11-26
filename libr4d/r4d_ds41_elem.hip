@@ -17,6 +17,7 @@
 // log1pf or ref_exp (exp in double, rounded once); here each is the double routine rounded once,
 // which is the correctly rounded value glibc returns in all but near-tie cases.
 #include "r4d.h"
+#include <hip/hip_bf16.h>   /* tp8 loop P108c: add_fold4 rounds as reduce_scatter_rows (__hip_bfloat16) */
 #include "r4d_ika.h"   // lever IKA (DRAFTER track round 50): R4D_IKA_ENTRY()
 #include "r4d_args.h"
 #include "r4d_common.h"
@@ -1608,6 +1609,44 @@ __global__ __launch_bounds__(256) void window_store_kernel(const uint16_t* x, lo
         }
         for (int z = n + n / 32 + (int)threadIdx.x; z < sb; z += 256) e[z] = 0;
     }
+}
+
+/* ==================================================================== add_fold4 (tp8 loop P108c)
+ * Lever RSA's fold in one launch: y = (((0 + a) + b) + c) + d a element in f32 from +0, rounded once by HIP's __hip_bfloat16
+ * conversion (round to nearest even, a NaN kept quiet) -- reduce_scatter_rows' fold over four ranks' words (r4d_ar_sp_rows.hip:
+ * acc = 0.f, += each rank's word in ascending source rank, ti8_store8's (__hip_bfloat16) rounding), the same bits. A thread an
+ * element, rows over grid.y; y may be any of the inputs (each element read before it is written, by the same thread). */
+__global__ __launch_bounds__(256) void add_fold4_kernel(const uint16_t* a, long ap, const uint16_t* b, long bp,
+                                                        const uint16_t* c, long cp, const uint16_t* d, long dp,
+                                                        uint16_t* y, long yp, int n, long M) { R4D_IKA_ENTRY();
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    for (long m = blockIdx.y; m < M; m += gridDim.y) {
+        float acc = 0.f;
+        acc += ds_bf(a[m * ap + i]);
+        acc += ds_bf(b[m * bp + i]);
+        acc += ds_bf(c[m * cp + i]);
+        acc += ds_bf(d[m * dp + i]);
+        const __hip_bfloat16 o = (__hip_bfloat16)acc;
+        y[m * yp + i] = __builtin_bit_cast(uint16_t, o);
+    }
+}
+
+int add_fold4_body(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 5) return RAD_E_INVAL;
+    const RadTensor &x0 = a->t[0], &x1 = a->t[1], &x2 = a->t[2], &x3 = a->t[3], &y = a->t[4];
+    const long n = (long)r4d_geti_or(a, "n", y.rank == 2 ? (long long)y.shape[1] : 0);
+    if (n < 1 || n > INT_MAX || y.rank != 2 || y.shape[0] < 1) return R4D_NO(RAD_E_SHAPE);
+    const long rows = y.shape[0];
+    if (x0.dtype != RAD_BF16 || x1.dtype != RAD_BF16 || x2.dtype != RAD_BF16 || x3.dtype != RAD_BF16 || y.dtype != RAD_BF16)
+        return R4D_NO(RAD_E_DTYPE);
+    if (!mat(x0, RAD_BF16, rows, n) || !mat(x1, RAD_BF16, rows, n) || !mat(x2, RAD_BF16, rows, n) ||
+        !mat(x3, RAD_BF16, rows, n) || !mat(y, RAD_BF16, rows, n))
+        return R4D_NO(RAD_E_SHAPE);
+    return R4D_EMIT(stream, add_fold4_kernel, dim3((unsigned)((n + 255) / 256), grid_rows(rows)), dim3(256), 0,
+                    (const uint16_t*)x0.data, (long)x0.stride[0], (const uint16_t*)x1.data, (long)x1.stride[0],
+                    (const uint16_t*)x2.data, (long)x2.stride[0], (const uint16_t*)x3.data, (long)x3.stride[0],
+                    (uint16_t*)y.data, (long)y.stride[0], (int)n, rows);
 }
 
 int window_store_body(const RadArgs* a, RadStream stream) {
@@ -4335,6 +4374,7 @@ extern "C" int r4d_rad_softmax_pool(const RadArgs* a, RadStream s) {
 }
 extern "C" int r4d_rad_entry_store(const RadArgs* a, RadStream s) { return entry_store_body(a, s); }
 extern "C" int r4d_rad_window_store(const RadArgs* a, RadStream s) { return window_store_body(a, s); }
+extern "C" int r4d_rad_add_fold4(const RadArgs* a, RadStream s) { return add_fold4_body(a, s); }   /* tp8 loop P108c */
 extern "C" int r4d_rad_router_scored_topk(const RadArgs* a, RadStream s) {
     return router_scored_body(a, s);
 }

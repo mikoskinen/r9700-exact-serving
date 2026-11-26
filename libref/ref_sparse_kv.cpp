@@ -526,6 +526,27 @@ int ref_index_topk(const RadArgs* a, RadStream) {
  * [n_blocks, 1, block_size, w8_bytes(n) / 2] (bf16 slots holding the bytes): kv_store's slot rule, a negative
  * slot or one past the cache stores nothing. Per block of 32: the scale byte w8_scale(amax), then each code
  * fp8(v x 2^-k) (RNE, saturating at 448, a NaN to 0x7f | sign). Lever KVWIN (DeepSeek-V4.1's window key). */
+/* add_fold4 (tp8 loop P108c): y = (((0 + a) + b) + c) + d a element in f32 from +0, rounded once -- an exact reduce-scatter's
+ * per-element fold over four ranks' partials (ascending source rank). y may be any input (each element read before written). */
+int ref_add_fold4(const RadArgs* a, RadStream) {
+    if (!have(a, 5)) return RAD_E_INVAL;
+    const RadTensor &y = a->t[4];
+    const int64_t n = p_int(a, "n", y.rank == 2 ? y.shape[1] : 0);
+    if (n < 1 || y.rank != 2 || y.shape[0] < 1 || y.shape[1] != n) return RAD_E_SHAPE;
+    const int64_t M = y.shape[0];
+    for (int k = 0; k < 4; ++k) {
+        const RadTensor& x = a->t[k];
+        if (x.rank != 2 || x.shape[0] != M || x.shape[1] != n) return RAD_E_SHAPE;
+    }
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t i = 0; i < n; ++i) {
+            float acc = 0.0f;
+            for (int k = 0; k < 4; ++k) acc += ldt(&a->t[k], rowoff(&a->t[k], m, n) + i * laststride(&a->t[k]));
+            stt(&y, rowoff(&y, m, n) + i * laststride(&y), acc);
+        }
+    return RAD_OK;
+}
+
 int ref_window_store(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const RadTensor &x = a->t[0], &sm = a->t[1], &kc = a->t[2];

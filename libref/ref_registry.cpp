@@ -585,6 +585,8 @@ static const RadOperandSpec oEntryStore[] = { OPD("x"), OPD("page"), INOUT("cach
 static const RadParamSpec pWindowStore[] = { P_INT("M"), P_INT("n"), P_INT("block_size"), P_STR("format"),
     P_STR("dtype") };
 static const RadOperandSpec oWindowStore[] = { OPD("x"), OPD("slot_mapping"), INOUT("kv_cache") };
+static const RadParamSpec pAddFold4[] = { P_INT("M"), P_INT("n"), P_STR("dtype") };   /* tp8 loop P108c */
+static const RadOperandSpec oAddFold4[] = { OPD("a"), OPD("b"), OPD("c"), OPD("d"), OUT("y") };
 static const RadParamSpec pIndexTopk[] = { P_INT("M"), P_INT("width"), P_INT("topk"), P_INT("ratio"),
     P_INTO("block") };
 static const RadOperandSpec oIndexTopk[] = { OPD("score"), OPD_O("keep"), OPD("positions"), OUT("sel") };
@@ -1739,6 +1741,10 @@ static const RadOpSchema kSchemas[] = {
   "the selected compressed entries c (tokens [c ratio, (c+1) ratio), block cbt[s][c ratio/cbs], "
   "cache [blocks,1,cbs,dim/ratio]). f32 scores q.k*scale, max floored at -1e30, "
   "out = sum p k / (sum p + exp(sink - max)), rounded once; a row with no key is zero." },
+{ "add_fold4", ARR(pAddFold4), ARR(oAddFold4),
+  "y = (((0 + a) + b) + c) + d elementwise, accumulated in f32 in that order from +0 and rounded once to dtype "
+  "(to nearest even): the per-element fold of an exact reduce-scatter over four ranks' partials (ascending "
+  "source rank), in one launch. Row pitches are read off the operands; y may be any of a..d." },
 { "window_store", ARR(pWindowStore), ARR(oWindowStore),
   "x[m] (n values, n a multiple of 32) packed into slot slot_mapping[m] of a paged cache [n_blocks, 1, "
   "block_size, slot] (kv_store's slot rule: a negative slot or one past the cache stores nothing). format "
@@ -2920,6 +2926,7 @@ ROW_GGML("ref_embed_lookup_ggml", "embed_lookup_ggml", "vocab", "embedding gathe
 #endif
 SIMPLE("ref_entry_store", "entry_store", "attn", "one entry a block into a paged cache", DT_FLOAT, ref_entry_store),
 SIMPLE("ref_window_store", "window_store", "attn", "a key row packed into the fp8 window slot of a paged cache", DT_FLOAT, ref_window_store),
+SIMPLE("ref_add_fold4", "add_fold4", "elem", "four partials summed from +0 in f32, one rounding (an exact reduce-scatter's fold)", DT_FLOAT, ref_add_fold4),
 SIMPLE("ref_index_score", "index_score", "attn", "indexer relu-gated head scores over a paged index cache", DT_FLOAT, ref_index_score),
 SIMPLE("ref_index_candidates", "index_candidates", "attn", "two-level top-k: kept candidate blocks", DT_ANY, ref_index_candidates),
 SIMPLE("ref_index_topk", "index_topk", "attn", "top-k passed positions in position order", DT_ANY, ref_index_topk),

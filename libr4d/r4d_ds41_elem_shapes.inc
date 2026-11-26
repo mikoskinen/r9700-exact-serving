@@ -120,6 +120,15 @@ extern "C" int r4d_shape_window_store(const RadParam* p, int n_p, int operand, R
     R4D_PICK(l);
 }
 
+/* add_fold4 (tp8 loop P108c): four [M, n] partials and y */
+extern "C" int r4d_shape_add_fold4(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
+    if (M <= 0 || n < 1) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, M, n), opd(D, M, n), opd(D, M, n), opd(D, M, n), opd(D, M, n) };
+    R4D_PICK(l);
+}
+
 extern "C" int r4d_shape_router_scored_topk(const RadParam* p, int n_p, int operand,
                                             RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), ne = pi(p, n_p, "n_expert"), k = pi(p, n_p, "top_k");

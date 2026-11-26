@@ -2041,6 +2041,15 @@ int ref_entry_store_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     return o.finish("entry_store", operand, out);
 }
 
+int ref_add_fold4_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {   /* tp8 loop P108c */
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    if (M <= 0 || n < 1) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    for (int k = 0; k < 5; ++k) o.t(D, { M, n });   /* a, b, c, d, y */
+    return o.finish("add_fold4", operand, out);
+}
+
 int ref_window_store_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), bs = gi(p, n_p, "block_size", 0);
     const char* f = gs(p, n_p, "format");

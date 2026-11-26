@@ -205,6 +205,7 @@ static inline int64_t ref_keep_words(int64_t width, int64_t block) {
 }
 int ref_entry_store        (const RadArgs*, RadStream);
 int ref_window_store       (const RadArgs*, RadStream);
+int ref_add_fold4          (const RadArgs*, RadStream);   /* tp8 loop P108c */
 #ifdef REF_HAVE_GGML
 int ref_gemm_nt_ggml       (const RadArgs*, RadStream);
 int ref_moe_gemm_ggml      (const RadArgs*, RadStream);
@@ -524,6 +525,7 @@ REF_SHAPE_FN(ref_index_candidates);
 REF_SHAPE_FN(ref_index_topk);
 REF_SHAPE_FN(ref_entry_store);
 REF_SHAPE_FN(ref_window_store);
+REF_SHAPE_FN(ref_add_fold4);
 #ifdef REF_HAVE_GGML
 REF_SHAPE_FN(ref_gemm_nt_ggml);
 REF_SHAPE_FN(ref_moe_gemm_ggml);
