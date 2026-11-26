@@ -1020,14 +1020,16 @@ int rad_expert_prefetch_scored(RadCtx* c, const RadPrefetchNext* next, const Rad
 /* Lever XO (MXFP4 TP8 (d2)): a routed layer's own pooled experts staged INSIDE the layer, no prediction. Right after the
  * router has written the layer's counts (`counts`: int32 per local expert, where `layer->count_at` places them), on the
  * compute stream: the routed experts that sit in a pinned pool are planned for the stage ring and handed to the prefetch
- * DMA queue at once, and the code entries (parts 0 and 2) of EVERY pooled expert are nulled, so the layer's routed GEMMs
- * that follow run the card-resident experts only (a kernel skips an expert whose table entry is null). Then
- * rad_expert_stage_split(layer, 1): the pooled experts' entries point at their staged copy where it has landed, else back at
- * the pool slot, and the resident ones are nulled -- the GEMMs issued again run the pooled experts only, after the resident
- * ones hid the copies; rad_expert_stage_split(layer, 2) puts every entry back. Exact: a copy holds its slot's bytes, each
- * element of a routed GEMM is computed once by its own expert's launch, and every patch is a compare-and-swap (a mover patch
- * wins). On when the core was started with RADIANCE_XO_SLOTS=N (1..16 copies a layer); else both calls do nothing.
- * Returns 1 when the layer is staged (split the GEMMs), 0 when not (issue them once, as before), < 0 on error. */
+ * DMA queue at once (each unit's gate_up region first, then the down regions), and the code entries (parts 0 and 2) of EVERY
+ * pooled expert are nulled, so a routed GEMM runs the card-resident experts only (a kernel skips an expert whose table entry
+ * is null). The GEMMs are issued in their DECLARED order (the arena shares transients by it): gate_up for the resident
+ * experts; rad_expert_stage_split(layer, 1) -- the gate_up table: pooled experts at their landed copy, else back at the
+ * pool, resident ones nulled; gate_up again (pooled); the gate quant over all rows; down for the resident experts;
+ * rad_expert_stage_split(layer, 2) -- the gate_up table back, the down table as split 1 did the gate_up table; down again
+ * (pooled); rad_expert_stage_split(layer, 3) -- the down table back. Exact: a copy holds its slot's bytes, each element is
+ * computed once by its own expert's launch, every patch is a compare-and-swap (a mover patch wins). On when the core was
+ * started with RADIANCE_XO_SLOTS=N (1..8 units a layer); else every call does nothing. Returns 1 when the layer is staged,
+ * 0 when not (issue the GEMMs once, as before), < 0 on error. */
 int rad_expert_stage(RadCtx* c, const RadPrefetchNext* layer, rad_buf counts);
 int rad_expert_stage_split(RadCtx* c, int layer, int part);
 

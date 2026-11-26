@@ -77,19 +77,21 @@ inline int xp_slots() {
     }();
     return n;
 }
-/* Lever XO's copies a layer (rad_expert_stage): RADIANCE_XO_SLOTS=N (1..kXpSlotsMax, read once); unset or 0 = XO off. The
- * stage ring holds this many units. */
+/* Lever XO's units a layer (rad_expert_stage): RADIANCE_XO_SLOTS=N (read once; 1..kXpSlotsMax / 2, a larger N is taken as
+ * kXpSlotsMax / 2, since a unit can be two copies: its gate_up and its down region); unset or 0 = XO off. The stage ring
+ * holds this many units. */
 inline int xo_slots() {
     static const int n = [] {
         const char* e = std::getenv("RADIANCE_XO_SLOTS");
         const int v = e && *e ? std::atoi(e) : 0;
-        return v >= 1 && v <= kXpSlotsMax ? v : 0;
+        return v >= 1 ? (v <= kXpSlotsMax / 2 ? v : kXpSlotsMax / 2) : 0;
     }();
     return n;
 }
-/* XO's counters: [0] routed pooled units seen, [1] copies planned, [2] copies that had landed at the second split. */
+/* XO's counters: routed pooled units seen, units planned, units whose gate_up copy had landed at the pooled gate_up, units
+ * whose down copy had landed at the pooled down. */
 struct XoStats {
-    unsigned int routed, planned, landed, pad;
+    unsigned int routed, planned, landed, landed_dn;
 };
 /* The widest pass that is predicted for: RADIANCE_XP_ROWS=N (1..kXpMaxRows, read once), unset = kXpRows. */
 inline int xp_rows() {
@@ -135,7 +137,8 @@ extern "C" int rad_xo_begin_launch(const int32_t* cnt, const int32_t* place, uin
                                    rad::XpBox* box, uint32_t seq, int slots, int32_t* sidx, uint64_t* saved, int32_t* scls,
                                    rad::XoStats* stats, void* stream);
 extern "C" int rad_xo_mid_launch(void** const* map, uint32_t ne, const rad::XpRec* rec, const uint32_t* done, uint32_t seq,
-                                 const int32_t* sidx, uint64_t* saved, int32_t* scls, rad::XoStats* stats, void* stream);
+                                 const int32_t* sidx, uint64_t* saved, int32_t* scls, rad::XoStats* stats, int down,
+                                 void* stream);
 extern "C" int rad_xo_end_launch(void** const* map, uint32_t ne, const rad::XpRec* rec, const int32_t* sidx,
                                  const uint64_t* saved, const int32_t* scls, void* stream);
 extern "C" int rad_xp_step_launch(const rad::XpRec* rrec, const int32_t* rn, const rad::XpRec* prec,
