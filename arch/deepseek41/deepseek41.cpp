@@ -34,6 +34,7 @@
 #include "ds41_layers.h"
 #include "rad_pp.h"        /* tp8 S4: the two-node pipeline (rad_pp_info, the stage crossings) */
 #include "ds41_psk_cone.h"
+#include "ds41_pmm_plan.h"   /* tp8 loop D149: the segmented step's MoE passes (lever PMM / PMT) */
 #include "ds41_sp_plan.h"   /* tp8 loop P20 round 2: RADIANCE_DS41_SPHC's layers */
 #include "ds41_etp.h"
 #include "ds41_walk_geom.h"
@@ -3090,6 +3091,13 @@ static bool bi_pieces(int v) { return v == 2 || v == 4 || v == 6 || v == 7; }
 static bool bi_cheap(int v) { return v >= 3; }
 static bool bi_onear(int v) { return v >= 5; }
 static bool bi_pmm(int v) { return v == 7; }
+/* lever PMT (tp8 loop D149, DECODE round 121): ds41_bi 7 + 16 (23; + 8 = 31 with lever BIW) = PMM whose joined passes keep the
+ * int8 twins (ds41_pmm_plan.h: every joined segment >= kPmmMin rows runs the twin GEMM's tiled band, whose rows are their own),
+ * so the shared arm's twin class is not held on GGUF under PMM and a prompt row's bytes are ds41_bi 6's (rule A). 7 alone keeps
+ * PMM's form (the shared arm on GGUF in every pass); 16 without 7 is refused. */
+static constexpr int kBiPmt = 16;
+static bool pmt_live() { return bi_pmm(bi_now()) && (g_sw_bi.load(std::memory_order_relaxed) & kBiPmt) != 0; }
+static std::atomic<long long> g_pmt_twin{0};   /* lever PMT: joined passes that took the shared arm's twin (layer 0) */
 static std::atomic<long long> g_pmm_steps{0}, g_pmm_merged{0};   /* lever PMM: steps with a merged pass; passes saved (layer 0) */
 static constexpr int64_t kBiBand = 48;   /* gemm_nt_ggml / attn_sparse_sink / index_score: the decode band's top */
 static constexpr int64_t kBiNorm = 32;   /* the fused norms: r4d_act_threads' 1024-thread width up to this many rows */
@@ -3926,7 +3934,10 @@ extern "C" int rad_fn4_accepts(const char* name, int value) {
     if (!std::strcmp(name, "ds41_bi"))   /* 5 / 6: lever A9 (one MoE all-reduce a segmented step); 7: lever PMM */
         return value == 0 || (value >= 1 && value <= 7 && g_sw_bi_ok.load(std::memory_order_relaxed)) ||
                (value >= 9 && value <= 15 && g_sw_bi_ok.load(std::memory_order_relaxed) &&
-                g_sw_biw_ok.load(std::memory_order_relaxed)) ? 1 : -1;   /* + 8: lever BIW (with BI on, a twin declared) */
+                g_sw_biw_ok.load(std::memory_order_relaxed)) ||   /* + 8: lever BIW (with BI on, a twin declared) */
+               (value == 7 + kBiPmt && g_sw_bi_ok.load(std::memory_order_relaxed)) ||   /* lever PMT: PMM + the twins kept */
+               (value == 7 + 8 + kBiPmt && g_sw_bi_ok.load(std::memory_order_relaxed) &&
+                g_sw_biw_ok.load(std::memory_order_relaxed)) ? 1 : -1;
     if (!std::strcmp(name, "ds41_psk"))   /* 4 (lever PSK-CR): tail-only anchors, design 2 here */
         return value == 0 || (value == 1 && g_sw_psk_ok.load(std::memory_order_relaxed)) ||
                ((value == 2 || value == 3 || value == 4) && g_sw_psk2_ok.load(std::memory_order_relaxed)) ? 1 : -1;
@@ -13437,7 +13448,7 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
         t_tw_psk_l = tw_psk && (psk_l || cr_any);
         t_tw_off = !m.twin_mask ? 0
                  : (m.pipe2 > 0 ? kTwAll : 0) | (m.sphc_eng && !tw_sub ? kTwEng : 0) |
-                   (bi_pmm(bi_now()) ? kTwShx : 0) |
+                   (bi_pmm(bi_now()) && !pmt_live() ? kTwShx : 0) |   /* tp8 loop D149: lever PMT keeps the shared twin */
                    (m.sp_ag_qr && m.sp_ag_kv && sp_attn >= 1 && !L.norm_a && !tw_sub &&
                             ((!L.src && !L.i_score) ||
                              /* tp8 loop P26c: a kv / index source of ratio > 1 where level 3 runs q_a / kv over the quarter */
@@ -14810,42 +14821,29 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                     }
                 }
             } else {
-                /* the passes (first row, rows) in the order 1 .. 4 issue them */
-                static thread_local std::vector<std::pair<int64_t, int64_t>> passes;
-                static thread_local std::vector<int64_t> pass_pf;   /* tp8 loop P30t: a pass that is one whole prompt segment: its rows */
-                passes.clear();
-                pass_pf.clear();
-                /* lever PMM (ds41_bi 7): a prefill segment of >= kPmmMin rows right after the previous one (also of
-                 * >= kPmmMin rows) joins its pass */
-                const bool pmm = bi_pmm(biv);
-                bool prev_pf = false;
-                int64_t merged = 0;
-                for (const BiSeg& s : sg) {
-                    const bool pf = !s.dec && s.n >= kPmmMin;
-                    if (pmm && pf && prev_pf && passes.back().first + passes.back().second == s.r0) {
-                        passes.back().second += s.n;
-                        pass_pf.back() = 0;
-                        ++merged;
-                        continue;
-                    }
-                    prev_pf = pf;
-                    if (!s.dec || s.n <= piece) {
-                        passes.emplace_back(s.r0, s.n);
-                        pass_pf.push_back(s.dec ? 0 : s.n);
-                        continue;
-                    }
-                    for (int64_t a = 0; a < s.n; a += piece) {
-                        passes.emplace_back(s.r0 + a, std::min(piece, s.n - a));
-                        pass_pf.push_back(0);
-                    }
-                }
+                /* the passes (first row, rows, the twin's rows: tp8 loop P30t) in the order 1 .. 4 issue them; lever PMM
+                 * (ds41_bi 7): a prefill segment of >= kPmmMin rows right after the previous one (also of >= kPmmMin rows)
+                 * joins its pass; lever PMT (+ 16, tp8 loop D149): the joined pass keeps the twins (ds41_pmm_plan.h) */
+                static thread_local std::vector<ds41pmm::Seg> pseg;
+                static thread_local std::vector<ds41pmm::Pass> passes;
+                pseg.clear();
+                for (const BiSeg& s : sg) pseg.push_back(ds41pmm::Seg{ s.r0, s.n, s.dec });
+                const bool pmt = pmt_live();
+                const int64_t merged = ds41pmm::plan(pseg, piece, bi_pmm(biv), pmt, kPmmMin, twin_rows_now(), passes);
                 if (merged > 0 && l == 0 && rad_rank(x) == 0) {
+                    long long tw = 0;
+                    if (pmt)
+                        for (const ds41pmm::Pass& ps : passes)
+                            if (ps.segs > 1 && ps.pf > 0 && (twin_mask_now() & ~t_tw_off & kTwShx) && ps.pf >= twin_rows_now()) ++tw;
                     const long long n = g_pmm_steps.fetch_add(1, std::memory_order_relaxed) + 1;
                     g_pmm_merged.fetch_add(merged, std::memory_order_relaxed);
+                    const long long twa = g_pmt_twin.fetch_add(tw, std::memory_order_relaxed) + tw;
                     if (n == 1 || n % 256 == 0)
-                        fprintf(stderr, "radiance: deepseek41: lever PMM (ds41_bi 7): %lld segmented steps ran their consecutive "
-                                        "prefill segments' MoE as one pass at layer 0 (%lld passes fewer; this one %lld)\n",
-                                n, g_pmm_merged.load(std::memory_order_relaxed), (long long)merged);
+                        fprintf(stderr, "radiance: deepseek41: lever PMM (ds41_bi %d): %lld segmented steps ran their consecutive "
+                                        "prefill segments' MoE as one pass at layer 0 (%lld passes fewer; this one %lld); lever PMT "
+                                        "(+ 16) %s: %lld joined passes took the shared arm's twin\n",
+                                g_sw_bi.load(std::memory_order_relaxed), n, g_pmm_merged.load(std::memory_order_relaxed),
+                                (long long)merged, pmt ? "on" : "off", twa);
                 }
                 /* one all-reduce over the step's rows: only where the block reduces its gathered delta in ONE collective
                  * over h.x (issue_ar), nothing takes it downstream, and the gather is the block's own; a PSK-cut layer
@@ -14853,10 +14851,9 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                 const bool onear = passes.size() > 1 && !cut && !L.moe.op_moe_ar && !L.moe.op_shared_ar &&
                                    !L.moe.op_combine && !L.moe.op_add && !L.moe.ar_out && L.moe.issues_ar(T, T) &&
                                    !gather_taken(m.g, T, L.moe.gather_out_rows, L.moe.gather_out_rows6);
-                for (size_t pi = 0; pi < passes.size(); ++pi) {
-                    const auto& ps = passes[pi];
-                    const TwinScope tws(pass_pf[pi] > 0, pass_pf[pi]);   /* tp8 loop P30t: a whole prompt segment's pass */
-                    L.moe.pass(x, T, ps.first, ps.second, !onear, bsp);
+                for (const ds41pmm::Pass& ps : passes) {
+                    const TwinScope tws(ps.pf > 0, ps.pf);   /* tp8 loop P30t: a whole prompt segment's pass (D149: or PMT's joined one) */
+                    L.moe.pass(x, T, ps.r0, ps.n, !onear, bsp);
                     if (l == 0) g_bi_moe.fetch_add(1, std::memory_order_relaxed);
                 }
                 if (onear) {

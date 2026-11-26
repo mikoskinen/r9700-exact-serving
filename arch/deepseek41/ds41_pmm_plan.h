@@ -1,0 +1,72 @@
+/* ds41_pmm_plan.h -- the routed-MoE passes of a segmented step (step_bi under ds41_bi 5 / 6 / 7), pure host arithmetic (no
+ * RadCtx, no model), so tests/ds41_pmm_test.cpp checks the plan without a card.
+ *
+ * step_bi issues a segmented step's MoE (router, routed experts, shared arm, gather) a pass a segment: a prefill segment as one
+ * pass, a decode segment in pieces of `piece` rows (ds41_bi 2 / 4 / 6: the EXL3 decode band) or whole. Lever PMM (ds41_bi 7,
+ * ds41-pf2 17.11.2026) joins a prefill segment of >= `pmm_min` rows that follows the previous pass's rows (also such a segment)
+ * into that pass, so a host-resident expert the prompts both route crosses the link once a layer, not once a prompt.
+ *
+ * Each pass carries `pf`: > 0 = the pass is prompt rows that may take deepseek41's int8 twins (tp8 loop P30t: TwinScope(pf > 0,
+ * pf), the twin taken when pf >= the twin row floor), 0 = none (decode rows, decode pieces). Before this file the PMM-joined pass
+ * carried pf 0, and ds41_bi 7 kept the shared arm's twin class (kTwShx) off in EVERY pass, so a prompt row's shared-arm bytes did
+ * not depend on whether it was joined: ds41_bi 7 moved every prompt row's shared arm to GGUF (its own reference, rule B).
+ *
+ * `keep_twin` (tp8 loop D149, lever PMT = ds41_bi 7 + 16): a joined pass keeps the twin. Exact (rule A against ds41_bi 6) because
+ * every joined segment has >= pmm_min (128) rows, above the int8 twin GEMM's narrow band (kTwinNarrowM 64), so the segment alone
+ * and the joined pass both run the tiled band, whose rows are their own (r4d_emu test_ds41tw: gemm_i8a8_tiled row-invariant over
+ * any sub-range; quant_act_i8g per (row, 128 columns)); and a pass joins only segments whose twin decision (n >= twin_rows) is
+ * the same, its pf the smallest joined n, so TwinScope takes the twin for the joined pass exactly when each segment alone would.
+ * Without keep_twin the plan is the one step_bi issued before (pf 0 for a joined pass, every join as before). */
+#ifndef RAD_ARCH_DS41_PMM_PLAN_H
+#define RAD_ARCH_DS41_PMM_PLAN_H
+
+#include <algorithm>
+#include <cstdint>
+#include <vector>
+
+namespace ds41pmm {
+
+struct Seg {
+    int64_t r0 = 0, n = 0;
+    bool dec = false;
+};
+struct Pass {
+    int64_t r0 = 0, n = 0;
+    int64_t pf = 0;   /* > 0: prompt rows, TwinScope(true, pf); 0: no twin */
+    int segs = 1;     /* segments joined into the pass (a decode piece: 1) */
+};
+
+/* The passes of `sg` in issue order; returns the joins made (segments that rode a previous pass). `piece` = the decode segment's
+ * piece (1 << 40: whole); `pmm` = ds41_bi 7; `keep_twin` = lever PMT; `twin_rows` = the twin row floor (twin_rows_now()). */
+inline int64_t plan(const std::vector<Seg>& sg, int64_t piece, bool pmm, bool keep_twin, int64_t pmm_min, int64_t twin_rows,
+                    std::vector<Pass>& out) {
+    out.clear();
+    bool prev_pf = false;
+    int64_t merged = 0;
+    for (const Seg& s : sg) {
+        const bool pf = !s.dec && s.n >= pmm_min;
+        if (pmm && pf && prev_pf && !out.empty() && out.back().r0 + out.back().n == s.r0) {
+            Pass& p = out.back();
+            /* lever PMT: join only a segment whose twin decision is the joined pass's (its pf: the smallest joined n) */
+            const bool same = !keep_twin || ((s.n >= twin_rows) == (p.pf >= twin_rows));
+            if (same) {
+                p.n += s.n;
+                p.pf = keep_twin ? std::min(p.pf, s.n) : 0;
+                ++p.segs;
+                ++merged;
+                continue;
+            }
+        }
+        prev_pf = pf;
+        if (!s.dec || s.n <= piece) {
+            out.push_back(Pass{ s.r0, s.n, s.dec ? 0 : s.n, 1 });
+            continue;
+        }
+        for (int64_t a = 0; a < s.n; a += piece) out.push_back(Pass{ s.r0 + a, std::min(piece, s.n - a), 0, 1 });
+    }
+    return merged;
+}
+
+}   // namespace ds41pmm
+
+#endif
