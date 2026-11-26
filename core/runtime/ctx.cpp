@@ -9,6 +9,7 @@
 #include "../device/device.h"
 #include "fn4_switch.h"
 #include "wtab.h"
+#include "diag/hostthreads.h"   /* tp8 loop D156: RADIANCE_PP_PLAY_HOST */
 
 #include <algorithm>
 #include <chrono>
@@ -1703,8 +1704,13 @@ int Ctx::play_pass(PassTape& t) {
             }
         }
     }
+    /* tp8 loop D156 (RADIANCE_PP_PLAY_HOST): each step's host ns by kind, the host-op joins apart (they wait for the card) */
+    const bool pht = pht_on();
+    uint64_t pht_pass_ns = 0, pht_join_ns = 0;
     for (const TapeStep& st : t.steps) {
         int rc = RAD_OK;
+        const uint64_t pht_t0 = pht ? pht_now_ns() : 0;
+        if (pht) pht_join_ns = 0;
         /* Lever TRB: the shared patch goes out before anything but another table step (a played stretch reads it). A host
          * step that may record events of its own (an expert prefetch, a KV stage, a host op) ends the waited-event memo: an
          * event recorded again after its wait is a new recording, which a skipped wait would not order. */
@@ -1727,6 +1733,8 @@ int Ctx::play_pass(PassTape& t) {
                        : (st.kind == kTapeXp || st.kind == kTapeXpMark || st.kind == kTapeXpStep || st.kind == kTapeXo ||
                           st.kind == kTapeXoSplit) ? 3 : 4;
         const uint64_t pk0 = pk >= 0 ? ph_now() : 0;
+        const uint64_t pht_t1 = pht ? pht_now_ns() : 0;
+        if (pht && trb_play_ && st.kind != kTapeTable) pht_add(rank_, kPhtTable, pht_t1 - pht_t0);   /* TRB's patch before the step */
         switch (st.kind) {
         case kTapePlay:
             if (ph_first) { ph_t_[3] = ph_now(); ph_pk_ += (uint64_t)std::max(0, st.b - st.a); }
@@ -1752,7 +1760,9 @@ int Ctx::play_pass(PassTape& t) {
             /* What the recorded join waited on (TapeHost::touch): the stretches played before this
              * step re-recorded those events. */
             for (int l = 0; l < 2; ++l) host_touch_pending_[l] = host_touch_pending_[l] || th.touch[l];
+            const uint64_t pht_j0 = pht ? pht_now_ns() : 0;
             rc = host_join_wait(th.drain);
+            if (pht) pht_join_ns = pht_now_ns() - pht_j0;
             if (rc >= 0) {
                 th.args.t = th.t;
                 if (th.rp.n) row_prefetch_run(th.rp, th.t, th.n);
@@ -1807,6 +1817,17 @@ int Ctx::play_pass(PassTape& t) {
             break;
         }
         if (pk >= 0) { ph_k_ns_[pk] += ph_now() - pk0; ++ph_k_n_[pk]; }   /* tp8 loop D41b */
+        if (pht) {   /* tp8 loop D156 */
+            const uint64_t dt = pht_now_ns() - pht_t1;
+            const int k = st.kind == kTapePlay ? kPhtPlay : st.kind == kTapeTable ? kPhtTable : st.kind == kTapeHost ? kPhtHostRun
+                        : st.kind == kTapeRoute ? kPhtRoute
+                        : (st.kind == kTapeXp || st.kind == kTapeXpMark || st.kind == kTapeXpStep) ? kPhtXp
+                        : (st.kind == kTapeXo || st.kind == kTapeXoSplit) ? kPhtXo : kPhtKv;
+            if (st.kind == kTapeHost) pht_add(rank_, kPhtHostJoin, pht_join_ns);
+            const uint64_t own = dt > pht_join_ns ? dt - pht_join_ns : 0;
+            pht_add(rank_, k, own);
+            pht_pass_ns += own + (pht_t1 - pht_t0);
+        }
         if (rc < 0) {
             trb_play_ = false;
             if (step_status_ >= 0) step_status_ = rc;
@@ -1823,6 +1844,7 @@ int Ctx::play_pass(PassTape& t) {
             return fr;
         }
     }
+    if (pht) pht_pass(rank_, pht_pass_ns);   /* tp8 loop D156 */
     n_issues_ += t.issues;
     ar_calls_.fetch_add(t.ar_calls, std::memory_order_relaxed);
     ar_bytes_.fetch_add(t.ar_bytes, std::memory_order_relaxed);

@@ -3,6 +3,7 @@
  * their own files (engine_priv.h).
  */
 #include "engine_priv.h"
+#include "diag/hostthreads.h"   /* tp8 loop D156: thread roles for RADIANCE_PP_PLAY_HOST */
 #include "gen/driver.h"
 #include "gen/audio_driver.h"
 #include "gen/video_driver.h"
@@ -831,6 +832,7 @@ void Engine::missl_close() {
 
 /* ------------------------------------------------------------------ the rank thread */
 void Engine::rank_loop(int index) {
+    host_thread_role("rank", index);   /* tp8 loop D156 */
     Rank& r = *ranks_[(size_t)index];
     MissRank* const ml = missl_ ? missl_->rank(index) : nullptr;
     if (r.ctx.bind_thread() < 0) {
@@ -3392,8 +3394,11 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     /* tp8 S4 (robustness 5): a pipeline's follower serves no HTTP, so run_server's handler is not
      * installed there; a stop signal ends its loop and tells the leader (kBye). */
     if (pp_follower()) install_follower_stop_signals();
+    host_thread_role("main");   /* tp8 loop D156: the HTTP accept / run thread */
+    pht_start(pp_follower() ? "follower" : pp_leader() ? "leader" : "one process");   /* tp8 loop D156 (nothing unless set) */
     stuck_open();   /* tp8 loop item 7: RADIANCE_STUCK_EXIT_S / RADIANCE_DEBUG_HANG_STEP (nothing when unset) */
     std::thread stepper([this] {
+        host_thread_role("step");   /* tp8 loop D156 */
         if (stuck_) stuck_->hold();
         if (gen_) gen_loop();
         else if (pp_follower()) (void)follower_loop();
@@ -3420,6 +3425,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     if (stuck_ && loop_status_.load(std::memory_order_acquire) >= 0) stuck_->disarm();
     for (auto& t : rank_threads_) if (t.joinable()) t.join();
     rank_threads_.clear();
+    pht_stop();   /* tp8 loop D156 */
     pp_close(pp_follower() ? "the follower is stopping" : "the leader is stopping");
     missl_close();
     xstats_close();

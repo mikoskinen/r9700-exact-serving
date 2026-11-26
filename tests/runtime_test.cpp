@@ -28,6 +28,7 @@
 #include "runtime/rowprefetch.h"
 #include "runtime/wtab.h"
 #include "place/misslog.h"
+#include "diag/hostthreads.h"   /* tp8 loop D156 */
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -4192,6 +4193,63 @@ TEST(w36_sl2_late_fork_lane1_issued_after_lane0_joins_before_the_gather) {
         }
         if (mutant != 0) CHECK(bad > 0);   /* each mutant reads the poison or a stale value in at least one of its three steps */
     }
+}
+
+/* tp8 loop D156 (RADIANCE_PP_PLAY_HOST, DECODE round 125; log only): the monitor reads a thread's /proc CPU / run-queue wait / switches,
+ * the step counters add by rank and kind (and ignore what is past the table), and with the window forced to 1 s its two lines name a
+ * registered rank thread with its CPU and its played steps by kind. The host backend records no tape, so play_pass's timers run only on
+ * cards; this test is their counters' and lines' half. */
+TEST(d156_the_host_thread_monitor_reads_proc_and_times_steps_by_kind) {
+    rad::PhtThreadSample a, b;
+    REQUIRE(rad::pht_sample_self(&a));
+    const auto t0 = std::chrono::steady_clock::now();
+    volatile uint64_t x = 0;
+    while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(80)) x = x + 1;
+    REQUIRE(rad::pht_sample_self(&b));
+    CHECK(b.run_ns >= a.run_ns + 40000000ull || b.cpu_ticks >= a.cpu_ticks + 4);   /* ~80 ms on a CPU */
+    CHECK(b.vcsw + b.nvcsw >= a.vcsw + a.nvcsw);
+    uint64_t n0 = 0, ns0 = 0, n1 = 0, ns1 = 0;
+    rad::pht_counts(3, rad::kPhtXo, &n0, &ns0);
+    rad::pht_add(3, rad::kPhtXo, 1500);
+    rad::pht_add(3, rad::kPhtXo, 2500);
+    rad::pht_add(9, rad::kPhtXo, 1);              /* past the rank table: ignored */
+    rad::pht_add(3, rad::kPhtKinds, 1);           /* not a kind: ignored */
+    rad::pht_counts(3, rad::kPhtXo, &n1, &ns1);
+    CHECK_EQ(n1 - n0, (uint64_t)2);
+    CHECK_EQ(ns1 - ns0, (uint64_t)4000);
+    CHECK(!rad::pht_on());                        /* unset: nothing runs */
+    rad::pht_start("test");                       /* off: a no-op */
+    CHECK(rad::pht_test_last_line(0).empty());
+    rad::pht_test_force(1);
+    CHECK(rad::pht_on());
+    std::atomic<bool> go{ true };
+    std::thread spin([&] {
+        rad::host_thread_role("rank", 0);
+        while (go.load(std::memory_order_relaxed)) {
+            rad::pht_add(0, rad::kPhtPlay, 3000);
+            rad::pht_add(0, rad::kPhtHostJoin, 50000);
+            rad::pht_pass(0, 7000);
+            const auto s0 = std::chrono::steady_clock::now();
+            while (std::chrono::steady_clock::now() - s0 < std::chrono::microseconds(300)) x = x + 1;
+        }
+    });
+    rad::pht_start("test");
+    std::this_thread::sleep_for(std::chrono::milliseconds(2600));
+    const std::string l0 = rad::pht_test_last_line(0), l1 = rad::pht_test_last_line(1);
+    go = false;
+    spin.join();
+    rad::pht_stop();
+    rad::pht_stop();                              /* twice: idempotent */
+    rad::pht_test_force(-1);
+    CHECK(!rad::pht_on());
+    CHECK(l0.find("host threads (RADIANCE_PP_PLAY_HOST=1, tp8 loop D156), test") == 0);
+    CHECK(l0.find("critical: rank 0 ") != std::string::npos);
+    CHECK(l0.find("% cpu, runq ") != std::string::npos);
+    CHECK(l1.find("play host (RADIANCE_PP_PLAY_HOST=1, tp8 loop D156), test") == 0);
+    CHECK(l1.find("rank 0 ") != std::string::npos);
+    CHECK(l1.find("play ") != std::string::npos && l1.find("host-op join ") != std::string::npos);
+    CHECK(l1.find("host 7.0 us a pass") != std::string::npos);
+    if (l0.empty() || l1.empty()) std::printf("  d156 lines: [%s] [%s]\n", l0.c_str(), l1.c_str());
 }
 
 RAD_TEST_MAIN_HOST_KARGS()

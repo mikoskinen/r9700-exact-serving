@@ -908,6 +908,20 @@
  *                   --pp-cut 10,32 (START 49) the FOLLOWER binds c16 / c32 (in parts 95-99.7 %, the leader 51-55 % during BG) and its
  *                   loan sits at the 2,112 level's 2.28 GiB instead of 3.25-3.79 most of a cell. Read at every lane step's / follower
  *                   pass's end (Engine::arena_tick).
+ *   pp_xo_skip      core, BOTH nodes (tp8 loop D156, lever XSK, DECODE round 125; 135 here, after pp_prb_x): bits, 0 = today --
+ *                   1 = the in-layer expert staging (lever XO, RADIANCE_XO_SLOTS) stages nothing: Ctx::xo_stage_run launches no
+ *                   xo_begin and hands the serve thread no list, so the layer's xo_gub / xo_dnb / xo_end are not launched either
+ *                   (xo_split_run keys on the stage having run) and its pooled units are read in place; 2 = the expert prefetch
+ *                   (RADIANCE_XPREFETCH) predicts nothing for the next layer (xp_predict_run launches no xp_logits / xp_plan; the
+ *                   next xp_step only restores what an earlier prediction patched). Why (M START 60 mx60-mxk 26.11., read zero card
+ *                   on its own stamps): after the loadid32 blocks every c16 / c32 cell is LEADER-bound and the leader's c32 decode
+ *                   head pass is 33.4 ms against 24.9 fresh with the same kernel time (busy 22.2 / 22.5): its gaps grow 2.4 -> 11.5
+ *                   ms, 8.2 of them at the play-stretch boundaries of the MoE block, where these host steps launch their kernels live
+ *                   (router -> qi 1.51, qi -> gate_up 2.33, gate_up -> pooled gate_up / down -> pooled down 1.89, down -> gather 0.70,
+ *                   copy -> qi 0.67 ms a pass); XO lands 31-38 % of its gate_up units in time, the rest are read in place anyway.
+ *                   Placement only (rule A): a pooled unit's bytes are the same from a staged copy and in place. Read at every call;
+ *                   a layer whose staging ran finishes it (the splits key on it), so a flip mid-layer leaves no table patched.
+ *                   Each node's own (the follower takes the leader's request); unset = the start's RADIANCE_PP_XO_SKIP (0 .. 3).
  *   pp_prb_x        core, BOTH nodes (PREFILL TEAM 1126 build round 2; 134 here, after arena_hold (133); PREFILL round 112 renumbered it at the merge with DECODE's ALH), bits, 0 = today:
  *                   1 = lever PWD: a rank's compute lane puts ONE stream wait on each event of lever PRB's bulk swap
  *                   (Mover::prompt_swap, one event a layer) instead of one a weight -- today every weight of every moved unit
@@ -1318,7 +1332,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kRouteCopyOv, kDs41Wmk, kDs41Moe1, kSchedTailGrid, kDraftDcap, kDraftDcapN, kExl3Dng, kDs41F32Dec,
               kExl3Xr, kSchedTailInner, kStageLone, kDraftCostAge, kDraftShortBlk, kDs41Prefetch, kDs41AttnDec, kDs41Sphc,
               kDs41SphcAttn, kDs41SphcSeg, kPpBgRoom, kPpBgJoinMs, kDs41Twin, kDs41Tsk, kDraftHeadCut,
-              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kPpWaitSteal, kPpBgRestore, kPpSnapHead, kPcKeep, kSchedBiSrpt, kTapeCap, kPcUnrest, kPcEntry, kPpDha, kPpKvf, kPpLbp, kStageNoyield, kArenaHold, kPpPrbX, kSwitches };
+              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kPpWaitSteal, kPpBgRestore, kPpSnapHead, kPcKeep, kSchedBiSrpt, kTapeCap, kPcUnrest, kPcEntry, kPpDha, kPpKvf, kPpLbp, kStageNoyield, kArenaHold, kPpPrbX, kPpXoSkip, kSwitches };
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
  * runs (note_sched). */
 bool sched_switch(int i);
@@ -1646,6 +1660,9 @@ inline bool stage_noyield_ok(int v) {
 /* tp8 loop D151 (arena_hold, lever ALH): the switch once set, else RADIANCE_ARENA_ALH_MS at start (H 1 .. 60000; anything else 0) --
  * 0 = today: the start's RADIANCE_ARENA_HOLD_MS, else 2000 ms. */
 int  arena_hold();
+/* tp8 loop D156 (pp_xo_skip, lever XSK): the switch once set, else RADIANCE_PP_XO_SKIP at start (0 .. 3; anything else 0) -- bit 1: the
+ * in-layer staging (XO) stages nothing; bit 2: the expert prefetch (XP) predicts nothing. 0 = today. */
+int  pp_xo_skip();
 /* Lever ALH's floor rule (Engine::arena_tick), pure: the hold in ns a floor set at a step whose prompt continues (`more`) or
  * not keeps -- the switch's H ms for a step whose prompt does not continue, else `today_ns` (the start's hold). */
 inline uint64_t alh_hold_ns(int sw, bool more, uint64_t today_ns) {
