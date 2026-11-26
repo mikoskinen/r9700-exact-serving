@@ -4732,6 +4732,19 @@ static bool rsa_gguf_env() {
     static const bool on = [] { const char* e = std::getenv("RADIANCE_DS41_RSA_GGUF"); return e && e[0] == '1' && !e[1]; }();
     return on;
 }
+/* RSA PORT 26.11. (MXFP4 line): RADIANCE_DS41_RSA_MIN_ROWS=N (read at the first pass; unset / 0 = every SP pass, as built) -- lever RSA
+ * row-shards only a pass of >= N rows. On the pair an SP pass is also a newcomer's ~1k-row head (BG lane steps at c16 / c32), whose
+ * quarters (~250 rows) are four small launches a linear instead of one (RSAP's Xeon gate s1: the quarter shapes lose +36..+75 % for
+ * o_a at a 2,048-row chunk); a floor of e.g. 2048 keeps RSA on the cold prompts' ~4,096-row chunks and leaves newcomers in today's
+ * form. Decided from the pass alone (every rank the same T), so exactness is unchanged (either form is the same bytes). */
+static int64_t rsa_min_rows() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("RADIANCE_DS41_RSA_MIN_ROWS");
+        const long long n = e ? std::atoll(e) : 0;
+        return n > 0 ? (int64_t)n : (int64_t)0;
+    }();
+    return v;
+}
 static std::atomic<long long> g_rsa_passes{0}, g_rsa_lp{0}, g_rsa_qr{0}, g_rsa_back{0};
 /* tp8 loop P25s (PREFILL round 17) -- the SP route's in-process switches, so ONE start serves both arms of an A / B (TESTQUEUE
  * 2b: the control beside RADIANCE_DS41_SPHC=1024 SPHC_ATTN=1 SPHC_SEG=3) on the same image, cards and load. Each only takes
@@ -9867,11 +9880,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_RSA=1 (tp8 loop P108): %d encoder layers (%d..%d) of this node hold "
                             "the other ranks' shards of q_b / the sinks / attention_output_a + _b (sidecar slices, lever SLC; %d of them "
                             "twin only) and the partials' fold (%s); issued where fn4 ds41_sphc_attn + 64 (a pp rank 1 node) / + 128 "
-                            "(pp rank 0 / one process) asks (off by default: answers unchanged)\n",
+                            "(pp rank 0 / one process) asks (off by default: answers unchanged); passes of >= %lld rows "
+                            "(RADIANCE_DS41_RSA_MIN_ROWS)\n",
                     m.rsa_layers, m.rsa_lo, m.rsa_hi, m.rsa_tw_layers,
                     m.rsa_f4 ? "ONE add_fold4 launch a layer, tp8 loop P108c"
                              : rsa_fold_env() == 1 ? "the composite: RADIANCE_DS41_RSA_FOLD=1"
-                                                   : "the composite: no device add_fold4 here");
+                                                   : "the composite: no device add_fold4 here",
+                    (long long)std::max<int64_t>(rsa_min_rows(), 1));
         if (ctx->rank == 0 && rsap_env())   /* tp8 loop P108 */
             fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_RSAP=1 (tp8 loop P108): the row-sharded encoder attention's "
                             "UPPER-BOUND PROBE -- fn4 ds41_sphc_attn + 16 (a pp rank 1 node's SP layers < %lld) / + 32 (pp rank "
@@ -13763,7 +13778,7 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
              * reduce-scatter's); a twin-only shard needs the twin. Decided from the pass, the declare and the switches alone (every
              * rank the same: the smallest quarter stands for all) */
             if (rsa_node && sp_l && p26 && !kvo && !L.rsa.empty() && l < (int)c.n_layer / 2 && sg.size() == 1 && !sg[0].dec &&
-                sg[0].s1 - sg[0].s0 == 1) {
+                sg[0].s1 - sg[0].s0 == 1 && T >= rsa_min_rows()) {   /* RSA PORT: + the row floor (RADIANCE_DS41_RSA_MIN_ROWS) */
                 const int mk = twin_mask_now() & ~t_tw_off;
                 const int64_t tr = twin_rows_now(), qmin = T - 3 * spq;
                 bool ok = qmin > 0;
