@@ -2824,7 +2824,7 @@ void Engine::arena_tick(uint64_t now_ns) {
         if (r.get() == ranks_[0].get()) ++alh_regrows_;   /* lever ALH's line (tp8 loop D151) */
         /* Lever EKP (tp8 loop D148): kept early layers leave the ring before the loan can place slab units there (every
          * rank thread is parked; the lend's copies queue behind the early ones on the mover's stream) */
-        if (r->stager.keep_early() == 1 && r->stager.has_early()) r->stager.drop_early();
+        if (r->stager.keep_early() != 0 && r->stager.has_early()) r->stager.drop_early();   /* modes 1 AND 2 (tp8 loop D151 fix) */
         (void)r->mover.set_loan(Mover::kLendArena, want);
     }
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
