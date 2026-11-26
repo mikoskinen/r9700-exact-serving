@@ -62,6 +62,9 @@
 /* MXFP4 TP8 (d), lever XP: the scored next-layer prediction is resolved weakly, so a plugin built with it still loads
  * on a core without it (the call is then skipped: no prediction, as before). */
 #pragma weak rad_expert_prefetch_scored
+/* MXFP4 TP8 (d2), lever XO: the in-layer staging calls, weak for the same reason. */
+#pragma weak rad_expert_stage
+#pragma weak rad_expert_stage_split
 
 namespace rad {
 namespace arch {
@@ -627,6 +630,10 @@ struct MoeFP8 {
     /* A sigmoid-family router (Config::sigmoid_router; DeepSeek-V4.1's sqrt(softplus) + correction): how it
      * chooses, for rad_expert_prefetch_scored. score 0 and no correction: the softmax form above. */
     RadPrefetchScore        xps{};
+    /* Lever XO (MXFP4 TP8 (d2)): this layer stages its own pooled routed experts inside the layer (rad_expert_stage) and
+     * issues its routed GEMMs twice -- the card-resident experts first, the pooled ones last from their staged copies. Set
+     * by the architecture after declare; needs `xp` (the layer's description) and the canonical MXFP4 form (mx_own). */
+    bool                    xo_on = false;
     std::vector<rad_weight> xp_parts;
     std::vector<int32_t>    xp_count_at;
     int64_t                 n_reg = 0;
@@ -2819,6 +2826,11 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
     /* Apply the previous layer's prefetch prediction: substitute the copied experts into the
      * tables. */
     (void)rad_expert_prefetch_step(c_, layer);
+    /* Lever XO: with the router's counts written, the core plans copies of the routed pooled experts at once (the DMA runs
+     * beside the resident experts' GEMMs below) and nulls the pooled experts' code entries, so the GEMMs issued next run the
+     * card-resident experts only. Returns 1 when the layer is staged; then the pooled experts run after the down below. */
+    const bool xo = xo_on && mx_own && ncls == 2 && !op_pgu && !c.expert_exl3 && !c.expert_iqr && xp.n_parts > 0 &&
+                    rad_expert_stage && rad_expert_stage_split && rad_expert_stage(c_, &xp, w.ecnt) == 1;
     if (c.expert_iqr && op_aq)
         RAD_ISSUE_N(c_, op_aq, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     brow_slice(iqr_a.q8, r0, rows, g.n_embd),
@@ -2910,6 +2922,26 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
                     brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
                     RAD_WTAB(w_dn[1], n_reg / 2), RAD_WTAB(w_dns[1], n_reg / 2),
                     brows(w.edn, rows * k));
+    /* Lever XO: the pooled experts, from their staged copies where those landed (else read in place, as before), every
+     * element computed once by its own expert's launch, so the outputs and their combine order are the unsplit ones'. */
+    if (xo) {
+        (void)rad_expert_stage_split(c_, layer, 1);
+        RAD_ISSUE_N(c_, op_gu, rows,
+                    brow_slice(mx_a.q, r0, rows, g.n_embd),
+                    brow_slice(mx_a.s, r0, rows, g.n_embd / RAD_FP8_BLOCK),
+                    RAD_WTAB(w_gu[0], n_reg / 2), RAD_WTAB(w_gus[0], n_reg / 2),
+                    brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
+                    RAD_WTAB(w_gu[1], n_reg / 2), RAD_WTAB(w_gus[1], n_reg / 2),
+                    brows(mx_gu ? mx_gu : w.egu, rows * k));
+        gq_exp.step(c_, mx_gu ? mx_gu : w.egu, rows * k, 0, rows * k);
+        RAD_ISSUE_N(c_, op_dn, rows,
+                    brows(mx_d.q, rows * k), brows(mx_d.s, rows * k),
+                    RAD_WTAB(w_dn[0], n_reg / 2), RAD_WTAB(w_dns[0], n_reg / 2),
+                    brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
+                    RAD_WTAB(w_dn[1], n_reg / 2), RAD_WTAB(w_dns[1], n_reg / 2),
+                    brows(w.edn, rows * k));
+        (void)rad_expert_stage_split(c_, layer, 2);
+    }
     /* This layer's streamed experts are consumed; the next layer's copies may start. */
     (void)rad_expert_prefetch_mark(c_);
     /* The protected experts, over the trailing offsets: the quantised down GEMM zeroed their

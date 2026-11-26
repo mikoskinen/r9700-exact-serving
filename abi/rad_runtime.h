@@ -1017,6 +1017,19 @@ typedef struct RadPrefetchScore {
 } RadPrefetchScore;
 int rad_expert_prefetch_scored(RadCtx* c, const RadPrefetchNext* next, const RadPrefetchScore* score, rad_buf h,
                                int64_t r0, int64_t rows, int64_t n_embd);
+/* Lever XO (MXFP4 TP8 (d2)): a routed layer's own pooled experts staged INSIDE the layer, no prediction. Right after the
+ * router has written the layer's counts (`counts`: int32 per local expert, where `layer->count_at` places them), on the
+ * compute stream: the routed experts that sit in a pinned pool are planned for the stage ring and handed to the prefetch
+ * DMA queue at once, and the code entries (parts 0 and 2) of EVERY pooled expert are nulled, so the layer's routed GEMMs
+ * that follow run the card-resident experts only (a kernel skips an expert whose table entry is null). Then
+ * rad_expert_stage_split(layer, 1): the pooled experts' entries point at their staged copy where it has landed, else back at
+ * the pool slot, and the resident ones are nulled -- the GEMMs issued again run the pooled experts only, after the resident
+ * ones hid the copies; rad_expert_stage_split(layer, 2) puts every entry back. Exact: a copy holds its slot's bytes, each
+ * element of a routed GEMM is computed once by its own expert's launch, and every patch is a compare-and-swap (a mover patch
+ * wins). On when the core was started with RADIANCE_XO_SLOTS=N (1..16 copies a layer); else both calls do nothing.
+ * Returns 1 when the layer is staged (split the GEMMs), 0 when not (issue them once, as before), < 0 on error. */
+int rad_expert_stage(RadCtx* c, const RadPrefetchNext* layer, rad_buf counts);
+int rad_expert_stage_split(RadCtx* c, int layer, int part);
 
 /* A weight's pointer, for the rare plugin-private kernel invoked outside the op vocabulary. Waits
  * on the mover. The weight may move afterwards, so the pointer is valid only within one issue. */

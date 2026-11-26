@@ -1999,6 +1999,15 @@ static int xp_env() {
     }();
     return v;
 }
+/* RADIANCE_XO_SLOTS=N at start (MXFP4 TP8 (d2), lever XO; the core reads the same variable): 1..16 = stage inside the layer. */
+static int xo_env() {
+    static const int v = [] {
+        const char* e = getenv("RADIANCE_XO_SLOTS");
+        const int n = e && *e ? atoi(e) : 0;
+        return n >= 1 && n <= 16 ? n : 0;
+    }();
+    return v;
+}
 static int mx_a8_env() {
     static const int v = [] {
         const char* e = std::getenv("RADIANCE_DS41_MX_A8");
@@ -9390,6 +9399,24 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_XP=1 (MXFP4 TP8 (d), lever XP): %d routed layers predict their "
                             "next layer's experts (layers %d..%d -> +1)%s\n", linked, first, last,
                     linked ? "" : " -- none: no held layer pair with quantised routed experts and a scored router here");
+    }
+    /* MXFP4 TP8 (d2), lever XO (RADIANCE_XO_SLOTS=N at start, the core's switch too): each held routed layer with the
+     * canonical MXFP4 experts stages its own routed pooled experts inside the layer, no prediction -- the copies start
+     * when the router's counts exist, the card-resident experts' GEMMs run first, the pooled ones last from the copies
+     * (MoeFP8::xo_on; core/runtime/xprefetch.h). Unset: today's program. */
+    if (xo_env() > 0) {
+        int on = 0;
+        for (int l = 0; l < (int)c.n_layer; ++l) {
+            if (!m.lr.held(l)) continue;
+            Layer& A = m.layers[(size_t)l];
+            if (A.moe.xp.n_parts <= 0) continue;
+            A.moe.xo_on = true;
+            ++on;
+        }
+        if (ctx->rank == 0 && !ctx->shape_probe)
+            fprintf(stderr, "radiance: deepseek41: RADIANCE_XO_SLOTS=%d (MXFP4 TP8 (d2), lever XO): %d routed layers stage their "
+                            "pooled experts inside the layer (resident GEMMs first, pooled last)%s\n", xo_env(), on,
+                    on ? "" : " -- none: no held layer with quantised routed experts and a described router here");
     }
     /* tp8 loop P25 (RADIANCE_DS41_SPHC_SEG): 2 needs every boundary's row-sharded save and restore, else 1 */
     if (m.sp_seg >= 2)
