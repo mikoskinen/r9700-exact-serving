@@ -3016,6 +3016,46 @@ TEST(d144_experts_first_on_a_pipeline_node_is_named_and_serves_one_process_token
     }
 }
 
+/* tp8 loop R109 (lever FAL, PREFILL round 109): RADIANCE_PP_FOL_ARENA=1 / 3 on the follower gives its passes the leader's arena
+ * level rule and lends its arena to the expert slab while passes are small (3: + the prefill stager on a lone prefill pass run
+ * whole). The llama stand-in has no expert slab, so the engine sets up no arena loan (arena_rows_ stays empty) and the switch has
+ * nothing to do: the claims here are the wiring -- the follower names the switch (and that it has nothing to do), a value other
+ * than 0 / 1 / 3 is refused by name and today's rule kept, the leader never prints it, and a cold multi-chunk prompt + decode at
+ * W(1,3) 2 lanes serves one process's tokens in every arm. The level / lend / stager paths themselves run only on a tiered MoE
+ * node (cards: the follower's 'follower arena (lever FAL ...)' stop line, its stager lines, the KV-copy check, a1 / check text). */
+TEST(r109_fol_arena_switch_is_named_and_serves_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<int32_t> p = prompt_ids(1093, 400);
+    std::vector<int32_t> ref;
+    {
+        Serving sv;
+        REQUIRE(sv.start("", { "--max-num-seqs", "6" }));
+        ref = complete(sv.port, p, 24);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+    }
+    CHECK(!ref.empty());
+    for (const char* v : { "", "1", "3", "2" }) {
+        Serving sv;
+        if (*v) sv.fenv_more.push_back(std::string("RADIANCE_PP_FOL_ARENA=") + v);
+        REQUIRE(sv.start("1,3", { "--max-num-seqs", "6", "--pp-lanes", "2" }, kSplitEnv));
+        const std::vector<int32_t> got = complete(sv.port, p, 24);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        CHECK(got == ref);
+        const std::string fl = sv.fol.output(), ll = sv.lead.output();
+        const std::string named = std::string("RADIANCE_PP_FOL_ARENA=") + v + " (lever FAL, tp8 loop R109)";
+        const bool taken = !std::strcmp(v, "1") || !std::strcmp(v, "3");
+        CHECK_EQ(fl.find(named) != std::string::npos, taken);
+        if (taken) CHECK(fl.find("has nothing to do here: the arena has one level and lends nothing") != std::string::npos);
+        CHECK_EQ(fl.find("is not taken (0, 1 or 3; tp8 loop R109)") != std::string::npos, !std::strcmp(v, "2"));
+        CHECK(ll.find("lever FAL") == std::string::npos);
+        fprintf(stderr, "    R109 W(1,3) 2 lanes, follower RADIANCE_PP_FOL_ARENA=%s: tokens %s one process's\n", *v ? v : "unset",
+                got == ref ? "=" : "DIFFER FROM");
+    }
+}
+
 /* tp8 dev D8 (RADIANCE_PP_NODE_IDLE=1 on both nodes): a cold multi-chunk prompt and its decode at 2 lanes, W(0,2) and
  * W(1,3), serve one process's tokens, and each node prints its node-idle line for the run at stop -- parts read from
  * their events (none dropped or unread), rank 0's receives of the other node's crossing counted (the leader's X2, the
