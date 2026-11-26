@@ -61,6 +61,10 @@ __global__ void moe_mxfp4_fp8_kernel(const uint8_t* a, const float* as, const vo
         if (end <= start) return;
         const auto* w = entry(cls ? w1 : w0, m.wstep[cls], lo / 2);
         const auto* ws = entry(cls ? s1 : s0, m.sstep[cls], lo / 2);
+        if (!w) {   /* a null table entry: the expert is skipped, its rows left as they are (lever XO) */
+            start = end;
+            continue;
+        }
         auto total = r4d_fp8::acc_zero();
         for (int kb = 0; kb < m.k[cls]; kb += 128) {
             for (int j = tid; j < 16 * 16; j += 32) {
@@ -181,6 +185,7 @@ __global__ __launch_bounds__(256)
     const int cls = lo & 1, kc = m.k[cls], pw = m.N / m.parts, cw = m.n[cls] / m.parts;
     const auto* w = entry(cls ? w1 : w0, m.wstep[cls], lo / 2);
     const auto* ws = entry(cls ? s1 : s0, m.sstep[cls], lo / 2);
+    if (!w) return;   /* a null table entry: the expert is skipped, its rows left as they are (lever XO) */
     if (tid < BM) {
         const int r = first + tid, flat = r < end ? sorted[r] : -1;
         const int ar = flat < 0 ? -1 : m.sorted_a ? r : flat / m.topk;
@@ -410,6 +415,7 @@ __global__ __launch_bounds__(256)
     const int cls = lo & 1, kc = m.k[cls], pw = m.N / m.parts, cw = m.n[cls] / m.parts;
     const auto* w = entry(cls ? w1 : w0, m.wstep[cls], lo / 2);
     const auto* ws = entry(cls ? s1 : s0, m.sstep[cls], lo / 2);
+    if (!w) return;   /* a null table entry: the expert is skipped, its rows left as they are (lever XO) */
     if (tid < BM) {
         const int r = first + tid, flat = r < end ? sorted[r] : -1;
         const int ar = flat < 0 ? -1 : m.sorted_a ? r : flat / m.topk;
@@ -629,6 +635,7 @@ __global__ __launch_bounds__(256) void moe_mxfp4_reg_kernel(const uint8_t* a, co
     const int cls = lo & 1, kc = m.k[cls], pw = m.N / m.parts, cw = m.n[cls] / m.parts;
     const auto* w = entry(cls ? w1 : w0, m.wstep[cls], lo / 2);
     const auto* ws = entry(cls ? s1 : s0, m.sstep[cls], lo / 2);
+    if (!w) return;   /* a null table entry: the expert is skipped, its rows left as they are (lever XO) */
     if (tid < BM) {
         const int r = first + tid, flat = r < end ? sorted[r] : -1;
         const int ar = flat < 0 ? -1 : m.sorted_a ? r : flat / m.topk;
@@ -751,6 +758,7 @@ __global__ __launch_bounds__(32 * Waves) void moe_mxfp4_expert_kernel(
     const int cls = e & 1, kc = m.k[cls], pw = m.N / m.parts, cw = m.n[cls] / m.parts;
     const auto* w = entry(cls ? w1 : w0, m.wstep[cls], e / 2);
     const auto* ws = entry(cls ? s1 : s0, m.sstep[cls], e / 2);
+    if (!w) return;   /* a null table entry: the expert is skipped, its rows left as they are (lever XO) */
     const int rowbase = (lane >> 4) * 8, mycol = wave * 16 + (lane & 15);
     auto wrow = [&](int c, bool& valid) {
         const int n = col0 + c, within = n % pw;
@@ -907,6 +915,7 @@ __global__ __launch_bounds__(128) void moe_mxfp4_expert_staged_kernel(
     const int cls = e & 1, kc = m.k[cls], pw = m.N / m.parts, cw = m.n[cls] / m.parts;
     const auto* w = entry(cls ? w1 : w0, m.wstep[cls], e / 2);
     const auto* ws = entry(cls ? s1 : s0, m.sstep[cls], e / 2);
+    if (!w) return;   /* a null table entry: the expert is skipped, its rows left as they are (lever XO) */
     const int ksn = (kc + StageK - 1) / StageK, tiles = min(ColTiles, (m.N - colb + BN - 1) / BN),
               S = tiles * ksn;
     const int rowbase = (lane >> 4) * 8, mycol = wave * 16 + (lane & 15);
@@ -1110,6 +1119,7 @@ __global__ __launch_bounds__(128) void moe_mxfp4_small_kernel(
     const int cls = e & 1, kc = m.k[cls], pw = m.N / m.parts, cw = m.n[cls] / m.parts;
     const auto* w = entry(cls ? w1 : w0, m.wstep[cls], e / 2);
     const auto* ws = entry(cls ? s1 : s0, m.sstep[cls], e / 2);
+    if (!w) return;   /* a null table entry: the expert is skipped, its rows left as they are (lever XO) */
     const int ksn = (kc + StageK - 1) / StageK, tiles = min(ColTiles, (m.N - colb + BN - 1) / BN),
               S = tiles * ksn;
     const int rowbase = (lane >> 4) * 8, mycol = wave * 16 + (lane & 15);
