@@ -2941,6 +2941,59 @@ TEST(the_confidence_gate_cuts_a_block_heads_chain_and_keeps_the_plain_text) {
     CHECK(has(s.output(), "hashed confidence logits"));
 }
 
+/* DRAFTER round 235 (lever GPP step 0): RADIANCE_LOG_AHEAD times issue_ahead by part and host_spin site 2 (RADIANCE_HOST_SPIN=60:
+ * every site) spins the confidence gate's wait for the query pass before it blocks. Timing and a log line only: the greedy text
+ * stays the plain run's, one sequence and four in flight; the start line names the switch, 'ahead' lines show gated steps (the
+ * gate waited) with every part, and host_spin's exit line counts the gate's waits under 'drafter end'. */
+TEST(the_ahead_line_and_the_gate_spin_keep_the_plain_text) {
+    REQUIRE(world().ok);
+    std::vector<std::vector<int32_t>> prompts;
+    for (uint64_t i = 0; i < 4; ++i) prompts.push_back(prompt_ids(211 + i, 90 + 23 * i));
+    std::vector<std::vector<int32_t>> plain;
+    {
+        Server s;
+        REQUIRE(s.start(world().g31_df2, { "--num-speculative-tokens", "0", "--no-prefix-cache" }));
+        for (const auto& p : prompts) plain.push_back(tokens_of(post(s.port, "/completion", completion(p, 40))));
+        CHECK_EQ(s.stop(), 0);
+    }
+    Server s;
+    REQUIRE(s.start(world().g31_df2, { "--num-speculative-tokens", "7", "--no-prefix-cache", "--max-num-seqs", "4" },
+                    { "RADIANCE_DEBUG_DRAFT_CONF=1", "RADIANCE_FN4_DSPARK_CONF=1", "RADIANCE_LOG_AHEAD=0.001",
+                      "RADIANCE_HOST_SPIN=60", "RADIANCE_LOG=info" }));
+    const std::vector<int32_t> t0 = tokens_of(post(s.port, "/completion", completion(prompts[0], 40)));
+    CHECK(t0 == plain[0]);
+    Call calls[4];
+    for (int i = 0; i < 4; ++i)
+        REQUIRE(calls[i].send(s.port, "POST", "/completion", completion(prompts[(size_t)i], 40).dump()));
+    for (int i = 0; i < 4; ++i) {
+        std::string body;
+        CHECK_EQ(calls[i].read(&body), 200);
+        const std::vector<int32_t> t = tokens_of(json::parse(body, nullptr, false));
+        if (t != plain[(size_t)i])
+            fprintf(stderr, "    ahead + spin, four in flight, prompt %d\n    plain %s\n    got   %s\n", i,
+                    show(plain[(size_t)i]).c_str(), show(t).c_str());
+        CHECK(t == plain[(size_t)i]);
+    }
+    CHECK_EQ(s.stop(), 0);
+    const std::string log = s.output();
+    size_t gated = 0, parts = 0;
+    for (size_t a = 0; (a = log.find("RADIANCE_LOG_AHEAD) gated steps ", a)) != std::string::npos; ++a) {
+        ++gated;
+        const size_t e = log.find('\n', a);
+        const std::string line = log.substr(a, e == std::string::npos ? std::string::npos : e - a);
+        if (has(line, " wait ") && has(line, " plan ") && has(line, " issue0 ") && has(line, " after ")) ++parts;
+    }
+    const size_t f = log.find("RADIANCE_LOG_AHEAD) gated steps ");
+    const size_t sp = log.find("drafter end ");
+    fprintf(stderr, "    ahead lines (gated) %zu, %zu with every part; the first:\n      %s\n    spin: %s\n", gated, parts,
+            f == std::string::npos ? "-" : log.substr(f, log.find('\n', f) - f).c_str(),
+            sp == std::string::npos ? "-" : log.substr(sp, log.find('\n', sp) - sp).c_str());
+    CHECK(has(log, "RADIANCE_LOG_AHEAD=0.001 (DRAFTER r235"));
+    CHECK(gated >= 3);
+    CHECK_EQ(parts, gated);
+    CHECK(sp != std::string::npos);
+}
+
 /* Lever VLH3 (DRAFTER round 128): under lever DHD's head cut (RADIANCE_DRAFT_HEAD_CUT=1, fn4 draft_head_cut 1, the adaptive
  * window choosing D), a cycle that runs VLV form 2's budget keeps the whole block (the budget chooses among all its
  * positions); a gate cycle is cut as before. The greedy text stays the plain run's either way. */
