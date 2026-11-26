@@ -20,11 +20,15 @@ static const RadParamSpec pDs41AttnSparseSinkRt[] = { P_INT("M"), P_INT("heads")
     P_INT("window"), P_INT("ratio"), P_INT("topk"), P_F64("scale"), P_STR("dtype"), P_STRO("latent_format"),
     P_STRO("window_format"), P_INT("rot"), P_INT("off"), P_STR("mode"), P_INT("inverse"), P_INT("block"),
     P_STR("format"), P_STR("block_scale") };
+/* VRAM audit track R (26.11.2026): the trailing optional `rope_rows` (i32, a row a row: rope_table_at_row's `rows`) is the
+ * cos_sin row the output's rope reads in place of the attention's positions (which stay the attention's reach); absent:
+ * the positions, as before. Also the last operand of the _unpacked / _gathered forms below. */
 static const RadOperandSpec oDs41AttnSparseSinkRt[] = {
     { "q", RAD_OPD_IN, 0 },         { "window_cache", RAD_OPD_IN, 0 }, { "window_bt", RAD_OPD_IN, 0 },
     { "window_used", RAD_OPD_IN, 0 }, { "comp_cache", RAD_OPD_IN, 1 }, { "comp_bt", RAD_OPD_IN, 1 },
     { "sel", RAD_OPD_IN, 1 },       { "positions", RAD_OPD_IN, 0 },  { "cu_seqlens", RAD_OPD_IN, 0 },
     { "sinks", RAD_OPD_WEIGHT, 0 }, { "out", RAD_OPD_OUT, 0 },       { "cos_sin", RAD_OPD_IN, 0 },
+    { "rope_rows", RAD_OPD_IN, 1 },
 };
 /* lever DQR (DRAFTER track 21.11.2026 round 69; device-only, no libref schema): q's forward rope, attn_sparse_sink, then the
  * inverse rope + round trip of its out, one launch -- the attention's parameters (wm_from: lever DAW, the WMMA form at every
@@ -84,7 +88,7 @@ static const RadOperandSpec oDs41AttnSparseSinkRtLu[] = {
     { "window_used", RAD_OPD_IN, 0 }, { "comp_cache", RAD_OPD_IN, 1 }, { "comp_bt", RAD_OPD_IN, 1 },
     { "sel", RAD_OPD_IN, 1 },       { "positions", RAD_OPD_IN, 0 },  { "cu_seqlens", RAD_OPD_IN, 0 },
     { "sinks", RAD_OPD_WEIGHT, 0 }, { "out", RAD_OPD_OUT, 0 },       { "cos_sin", RAD_OPD_IN, 0 },
-    { "unpacked", RAD_OPD_IN, 0 },
+    { "unpacked", RAD_OPD_IN, 0 },  { "rope_rows", RAD_OPD_IN, 1 },
 };
 static const RadOperandSpec oDs41AttnSparseSinkGth[] = {
     { "q", RAD_OPD_IN, 0 },         { "window_cache", RAD_OPD_IN, 0 }, { "window_bt", RAD_OPD_IN, 0 },
@@ -97,7 +101,7 @@ static const RadOperandSpec oDs41AttnSparseSinkRtGth[] = {
     { "window_used", RAD_OPD_IN, 0 }, { "comp_cache", RAD_OPD_IN, 1 }, { "comp_bt", RAD_OPD_IN, 1 },
     { "sel", RAD_OPD_IN, 1 },       { "positions", RAD_OPD_IN, 0 },  { "cu_seqlens", RAD_OPD_IN, 0 },
     { "sinks", RAD_OPD_WEIGHT, 0 }, { "out", RAD_OPD_OUT, 0 },       { "cos_sin", RAD_OPD_IN, 0 },
-    { "gathered", RAD_OPD_IN, 0 },
+    { "gathered", RAD_OPD_IN, 0 },  { "rope_rows", RAD_OPD_IN, 1 },
 };
 static const RadParamSpec pDs41IndexScore[] = { P_INT("M"), P_INT("heads"), P_INT("dim"),
     P_INT("ratio"), P_INT("width"), P_F64("wscale"), P_STR("dtype"), P_INTO("row_part"),
@@ -207,8 +211,8 @@ SCHEMA("attn_sparse_sink", pDs41AttnSparseSink, oDs41AttnSparseSink,
 SCHEMA("attn_sparse_sink_rope_roundtrip", pDs41AttnSparseSinkRt, oDs41AttnSparseSinkRt,
        "attn_sparse_sink (operands q .. out, its parameters), then rope_rows_roundtrip over out (n_head = "
        "heads, head_dim = dim, rot, off, mode, inverse, block, format, scale = block_scale) with cos_sin at "
-       "the attention's positions: out as the two ops leave it. DeepSeek-V4.1's attention output, "
-       "de-rotated and quantise-dequantised before wo_a."),
+       "the attention's positions (at rope_rows where given: rope_table_at_row's rows): out as the two ops leave it. "
+       "DeepSeek-V4.1's attention output, de-rotated and quantise-dequantised before wo_a."),
 SCHEMA("attn_sparse_sink_dqr", pDs41AttnSparseSinkDqr, oDs41AttnSparseSinkDqr,
        "ds41_rope_rows (n_head = heads, head_dim = dim, rot, off, mode, inverse 0) over q at row_positions, then "
        "attn_sparse_sink (operands q .. out, its parameters; ratio 0: the window alone), then with out_rope 1 "

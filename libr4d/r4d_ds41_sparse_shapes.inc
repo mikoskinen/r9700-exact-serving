@@ -56,6 +56,7 @@ extern "C" int r4d_shape_attn_sparse_sink_rope_roundtrip(const RadParam* p, int 
         opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(),
         opd_none(), opd_none(), opd_none(),
         opd((uint32_t)RAD_F32, M, rot),   /* cos_sin */
+        opd_none(),                       /* rope_rows (VRAM audit track R): absent, the positions' rows */
     };
     R4D_PICK(l);
 }
@@ -179,7 +180,7 @@ extern "C" int r4d_shape_attn_sparse_sink_rope_roundtrip_unpacked(const RadParam
     if (M <= 0 || Dm < 16) return RAD_E_UNSUPPORTED;
     const RadOpdDesc l[] = { opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(),
                              opd_none(), opd_none(), opd_none(), opd_none(), opd_none(),
-                             opd((uint32_t)RAD_BF16, M, 2 * Dm) };
+                             opd((uint32_t)RAD_BF16, M, 2 * Dm), opd_none() /* rope_rows (track R) */ };
     R4D_PICK(l);
 }
 extern "C" int r4d_shape_attn_sparse_sink_gathered(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
@@ -197,6 +198,6 @@ extern "C" int r4d_shape_attn_sparse_sink_rope_roundtrip_gathered(const RadParam
     if (M <= 0 || Dm < 16 || k < 1) return RAD_E_UNSUPPORTED;
     const RadOpdDesc l[] = { opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(),
                              opd_none(), opd_none(), opd_none(), opd_none(), opd_none(),
-                             opd((uint32_t)RAD_BF16, M, k * Dm) };
+                             opd((uint32_t)RAD_BF16, M, k * Dm), opd_none() /* rope_rows (track R) */ };
     R4D_PICK(l);
 }

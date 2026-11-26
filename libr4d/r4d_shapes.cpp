@@ -1299,6 +1299,21 @@ extern "C" int r4d_shape_rope_table(const RadParam* p, int n_p, int operand,
     R4D_PICK(l);
 }
 
+/* rope_table_at_row (VRAM audit track R): rope_table's plane at the step's rows, and the i32 row operand. */
+extern "C" int r4d_shape_rope_table_at_row(const RadParam* p, int n_p, int operand,
+                                           RadOpdDesc* out) {
+
+    const int64_t M   = pi(p, n_p, "M");
+    const int64_t rot = pi(p, n_p, "rot");
+    const uint32_t D  = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd_idx(M, 0, M),
+        opd(D, M, rot),
+        opd((uint32_t)RAD_I32, M),
+    };
+    R4D_PICK(l);
+}
+
 /* ==========================================================================================
  * Gated delta net -- the one row of the family whose widths are all parameters; the other five are
  * declined (file header). `gdn_gated_norm_had_quant_i8` is with the fusions below.
