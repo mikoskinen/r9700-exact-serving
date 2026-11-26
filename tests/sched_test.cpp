@@ -19664,6 +19664,11 @@ TEST(lanes_bgc_newcomers_join_the_busy_bg_lane_first) {
     CHECK_EQ(lane3_of[2], lane3_of[0]);
 }
 
+/* tp8 loop D146b: the steady clock in us (the BGH arm that waits out its H) */
+static int64_t mono_us_test() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 /* tp8 loop D146b (lever BGH = BGC's value + 16777216 x H): the BGC bed (four lanes, two BG lanes, room 4160, four newcomers
  * 1000 / 900 / 950 / 1000 rows a round apart beside two decode lanes) with H 20 (2 s, never reached in this bed's rounds): a BG lane
  * holding ONE whole newcomer plans nothing until the next newcomer joins it (BGC lends to the busy lane: its inbox makes it busy),
@@ -19673,10 +19678,10 @@ TEST(lanes_bgh_holds_a_lone_newcomer_for_company) {
     struct Env {
         ~Env() { unsetenv("RADIANCE_PP_BG_LANE"); unsetenv("RADIANCE_PP_BG_ROOM"); }
     } env;
-    for (int arm = 0; arm < 3; ++arm) {   /* 0: K 1, no hold; 1: K 1 + H 20; 2: K 1 + H 20, no decoders */
-        const bool hold = arm >= 1, dec_on = arm != 2;
+    for (int arm = 0; arm < 3; ++arm) {   /* 0: K 1, no hold; 1: K 1 + H 20; 2: K 1 + H 1 (100 ms), ONE newcomer (no company) */
+        const int H = arm == 1 ? 20 : arm == 2 ? 1 : 0;
         setenv("RADIANCE_PP_BG_LANE", "2", 1);
-        setenv("RADIANCE_PP_BG_ROOM", std::to_string(4160 + 1048576 + (hold ? 16777216LL * 20 : 0)).c_str(), 1);
+        setenv("RADIANCE_PP_BG_ROOM", std::to_string(4160 + 1048576 + 16777216LL * H).c_str(), 1);
         DstSwitches restore;
         Lanes L;
         L.grid = 2048;
@@ -19689,12 +19694,13 @@ TEST(lanes_bgh_holds_a_lone_newcomer_for_company) {
         REQUIRE_EQ(L.start(lanes), RAD_OK);
         CHECK(DstSwitches::set("sched_bi_chunk", 3));
         CHECK_EQ(L.set.bg_coal(), 1);
-        CHECK_EQ(L.set.bg_hold_c(), hold ? 20 : 0);
-        CHECK_EQ(L.set.bg_room_value(), 4160ll + 1048576ll + (hold ? 16777216ll * 20 : 0ll));
+        CHECK_EQ(L.set.bg_hold_c(), H);
+        CHECK_EQ(L.set.bg_room_value(), 4160ll + 1048576ll + 16777216ll * H);
         std::vector<uint64_t> dec[2];
-        if (dec_on)
-            for (int i = 0; i < 8; ++i) dec[i % 2].push_back(L.submit(i % 2, 100, 4000, 2000 + 100 * i));
+        for (int i = 0; i < 8; ++i) dec[i % 2].push_back(L.submit(i % 2, 100, 4000, 2000 + 100 * i));
         constexpr int NC = 4;
+        const int nn = arm == 2 ? 1 : NC;   /* arm 2: the lone newcomer waits H, then goes alone */
+        const int64_t t_start = mono_us_test();
         const int64_t len[NC] = { 1000, 900, 950, 1000 };
         const int home[NC] = { 0, 1, 0, 1 }, at_round[NC] = { 4, 5, 6, 7 };
         uint64_t nc[NC] = {};
@@ -19704,11 +19710,11 @@ TEST(lanes_bgh_holds_a_lone_newcomer_for_company) {
         std::vector<int> fifo;
         std::vector<char> busy((size_t)lanes, 0);
         int next = 0;
-        for (int round = 0; round < 4000; ++round) {
-            for (int j = 0; j < NC; ++j)
+        for (int round = 0; round < 400000 && mono_us_test() - t_start < 20000000; ++round) {
+            for (int j = 0; j < nn; ++j)
                 if (round == at_round[j]) nc[j] = L.submit(home[j], (int)len[j], 4, 50000 + 2000 * j);
             bool done = true;
-            for (int j = 0; j < NC && done; ++j) {
+            for (int j = 0; j < nn && done; ++j) {
                 const Request* r = nc[j] ? L.req(home[j], nc[j]) : nullptr;
                 done = r && r->n_computed >= len[j] && r->output.size() >= 3;
             }
@@ -19731,7 +19737,7 @@ TEST(lanes_bgh_holds_a_lone_newcomer_for_company) {
                         if (e.is_prefill) {
                             ends[j].push_back((int64_t)e.ctx_len + e.n_tokens);
                             if (L.set.is_bg(l)) { ++on_bg[j]; ++newc_here; bg_lane_of[j] = l; }
-                            else if (pl.phase == RAD_PHASE_MIXED && e.produces_token) ++home_mixed[j];
+                            else if (e.produces_token) ++home_mixed[j];
                         } else if (!L.set.is_bg(l)) {
                             ++decoded[j];
                         }
@@ -19753,28 +19759,34 @@ TEST(lanes_bgh_holds_a_lone_newcomer_for_company) {
             busy[(size_t)l] = 0;
         }
         const LaneSet::Counts c = L.set.counts();
-        for (int j = 0; j < NC; ++j) {
+        for (int j = 0; j < nn; ++j) {
             REQUIRE(nc[j] != 0);
             REQUIRE(L.req(home[j], nc[j]) != nullptr);
             CHECK(L.req(home[j], nc[j])->n_computed >= len[j]);
             CHECK(ends[j] == std::vector<int64_t>({ len[j] }));
             CHECK_EQ(on_bg[j] + home_mixed[j], 1);
-            if (dec_on) CHECK(decoded[j] > 0);
+            CHECK_EQ(on_bg[j], 1);
+            CHECK(decoded[j] > 0);
         }
         CHECK(L.set.broken().empty());
-        if (arm == 1) {
+        if (arm == 1) {   /* every hold ends with company: two BG steps of two (2 held episodes, or 1 when the last two arrive together) */
             CHECK_EQ(bg_steps, 2);
             CHECK_EQ(bg_two, 2);
             CHECK(c.bgc[LaneSet::kBghHeld] > 0);
-            CHECK_EQ(c.bgc[LaneSet::kBghCompany], 2ll);
+            CHECK(c.bgc[LaneSet::kBghCompany] >= 1);
             CHECK_EQ(c.bgc[LaneSet::kBghAlone], 0ll);
             CHECK(bg_lane_of[0] == bg_lane_of[1] && bg_lane_of[1] == bg_lane_of[2] && bg_lane_of[2] == bg_lane_of[3]);
+        } else if (arm == 2) {   /* the lone newcomer held, then alone at H (100 ms) */
+            CHECK(c.bgc[LaneSet::kBghHeld] > 0);
+            CHECK_EQ(c.bgc[LaneSet::kBghCompany], 0ll);
+            CHECK_EQ(c.bgc[LaneSet::kBghAlone], 1ll);
+            CHECK_EQ(bg_steps, 1);   /* at H, or once the decoders ended (nothing to wait beside) */
         } else {
-            CHECK_EQ(c.bgc[LaneSet::kBghHeld], 0ll);   /* no hold: K alone, or nothing decoding */
+            CHECK_EQ(c.bgc[LaneSet::kBghHeld], 0ll);   /* K alone: no hold */
             CHECK(bg_steps > 2);
         }
-        fprintf(stderr, "    BGH arm %d (K 1%s%s): newcomers on BG lanes %d / %d / %d / %d; %d BG steps with newcomers, %d with >= 2; held plans "
-                        "%lld, holds with company %lld, alone %lld\n", arm, hold ? " + H 20" : "", dec_on ? "" : ", no decoders",
+        fprintf(stderr, "    BGH arm %d (K 1 + H %d%s): newcomers on BG lanes %d / %d / %d / %d; %d BG steps with newcomers, %d with >= 2; held plans "
+                        "%lld, holds with company %lld, alone %lld\n", arm, H, arm == 2 ? ", one newcomer" : "",
                 bg_lane_of[0], bg_lane_of[1], bg_lane_of[2], bg_lane_of[3], bg_steps, bg_two, (long long)c.bgc[LaneSet::kBghHeld],
                 (long long)c.bgc[LaneSet::kBghCompany], (long long)c.bgc[LaneSet::kBghAlone]);
     }
