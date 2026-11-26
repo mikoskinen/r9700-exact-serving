@@ -2828,7 +2828,8 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
     (void)rad_expert_prefetch_step(c_, layer);
     /* Lever XO: with the router's counts written, the core plans copies of the routed pooled experts at once (the DMA runs
      * beside the resident experts' GEMMs below) and nulls the pooled experts' code entries, so the GEMMs issued next run the
-     * card-resident experts only. Returns 1 when the layer is staged; then the pooled experts run after the down below. */
+     * card-resident experts only. Returns 1 when the layer is staged; then each routed GEMM is issued twice in place
+     * (resident, then pooled), the gate quant once between, so no buffer outlives its declared life. */
     const bool xo = xo_on && mx_own && ncls == 2 && !op_pgu && !c.expert_exl3 && !c.expert_iqr && xp.n_parts > 0 &&
                     rad_expert_stage && rad_expert_stage_split && rad_expert_stage(c_, &xp, w.ecnt) == 1;
     if (c.expert_iqr && op_aq)
@@ -2866,13 +2867,19 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
         RAD_ISSUE_N(c_, op_mxq, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     brow_slice(mx_a.q, r0, rows, g.n_embd),
                     brow_slice(mx_a.s, r0, rows, g.n_embd / RAD_FP8_BLOCK));
-        RAD_ISSUE_N(c_, op_gu, rows,
-                    brow_slice(mx_a.q, r0, rows, g.n_embd),
-                    brow_slice(mx_a.s, r0, rows, g.n_embd / RAD_FP8_BLOCK),
-                    RAD_WTAB(w_gu[0], n_reg / 2), RAD_WTAB(w_gus[0], n_reg / 2),
-                    brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
-                    RAD_WTAB(w_gu[1], n_reg / 2), RAD_WTAB(w_gus[1], n_reg / 2),
-                    brows(mx_gu ? mx_gu : w.egu, rows * k));
+        /* Lever XO: issued twice -- the resident experts (the pooled ones' entries null), then (split 1) the pooled ones from
+         * their staged copies where landed. Both issues sit at the declared op_gu, so every buffer stays inside its
+         * declared life (the arena shares transients by the declared order). */
+        for (int pass = 0; pass < (xo ? 2 : 1); ++pass) {
+            if (pass == 1) (void)rad_expert_stage_split(c_, layer, 1);
+            RAD_ISSUE_N(c_, op_gu, rows,
+                        brow_slice(mx_a.q, r0, rows, g.n_embd),
+                        brow_slice(mx_a.s, r0, rows, g.n_embd / RAD_FP8_BLOCK),
+                        RAD_WTAB(w_gu[0], n_reg / 2), RAD_WTAB(w_gus[0], n_reg / 2),
+                        brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
+                        RAD_WTAB(w_gu[1], n_reg / 2), RAD_WTAB(w_gus[1], n_reg / 2),
+                        brows(mx_gu ? mx_gu : w.egu, rows * k));
+        }
     } else
         RAD_ISSUE_N(c_, op_gu, rows,
                     brow_slice(rot ? w.hr.q : w.h.q, r0, rows, g.n_embd),
@@ -2922,25 +2929,17 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
                     brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
                     RAD_WTAB(w_dn[1], n_reg / 2), RAD_WTAB(w_dns[1], n_reg / 2),
                     brows(w.edn, rows * k));
-    /* Lever XO: the pooled experts, from their staged copies where those landed (else read in place, as before), every
-     * element computed once by its own expert's launch, so the outputs and their combine order are the unsplit ones'. */
+    /* Lever XO: the pooled experts' down, from their staged copies where those landed (else read in place), after the
+     * resident experts' down; then the down table back (split 3). */
     if (xo) {
-        (void)rad_expert_stage_split(c_, layer, 1);
-        RAD_ISSUE_N(c_, op_gu, rows,
-                    brow_slice(mx_a.q, r0, rows, g.n_embd),
-                    brow_slice(mx_a.s, r0, rows, g.n_embd / RAD_FP8_BLOCK),
-                    RAD_WTAB(w_gu[0], n_reg / 2), RAD_WTAB(w_gus[0], n_reg / 2),
-                    brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
-                    RAD_WTAB(w_gu[1], n_reg / 2), RAD_WTAB(w_gus[1], n_reg / 2),
-                    brows(mx_gu ? mx_gu : w.egu, rows * k));
-        gq_exp.step(c_, mx_gu ? mx_gu : w.egu, rows * k, 0, rows * k);
+        (void)rad_expert_stage_split(c_, layer, 2);
         RAD_ISSUE_N(c_, op_dn, rows,
                     brows(mx_d.q, rows * k), brows(mx_d.s, rows * k),
                     RAD_WTAB(w_dn[0], n_reg / 2), RAD_WTAB(w_dns[0], n_reg / 2),
                     brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
                     RAD_WTAB(w_dn[1], n_reg / 2), RAD_WTAB(w_dns[1], n_reg / 2),
                     brows(w.edn, rows * k));
-        (void)rad_expert_stage_split(c_, layer, 2);
+        (void)rad_expert_stage_split(c_, layer, 3);
     }
     /* This layer's streamed experts are consumed; the next layer's copies may start. */
     (void)rad_expert_prefetch_mark(c_);
