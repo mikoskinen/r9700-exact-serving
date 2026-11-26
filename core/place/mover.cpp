@@ -2604,6 +2604,7 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
             RAD_TRY(rad_event_create(&ev->ev));
         }
         RAD_TRY(rad_event_record(ev->ev, mover_));
+        res_.stable_record(ev->ev);   /* lever PWD: recorded between passes only; the serial empties every lane's wait memo */
         ev->live = true;
         ev->units.clear();
         for (const auto& g : group) {

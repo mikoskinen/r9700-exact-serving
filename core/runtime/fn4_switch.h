@@ -881,6 +881,19 @@
  *                   105 tok/s vs 168-238 in the other arms, admission waits in 87 % of the window, six 20-75k newcomers 61-104 s TTFT).
  *                   Order of issue only (rule A).
  *   stage_noyield   core, BOTH nodes (tp8 loop R107, lever SNY, PREFILL round 107; 132 here, after pp_lbp): 1 = in a pass the
+ *   pp_prb_x        core, BOTH nodes (PREFILL TEAM 1126 build round 2; 134 here, after arena_hold (133); PREFILL round 112 renumbered it at the merge with DECODE's ALH), bits, 0 = today:
+ *                   1 = lever PWD: a rank's compute lane puts ONE stream wait on each event of lever PRB's bulk swap
+ *                   (Mover::prompt_swap, one event a layer) instead of one a weight -- today every weight of every moved unit
+ *                   puts its own barrier-AND packet (4 a unit: ~1,536 a layer a rank, ~18,400 in the first chunk of a cold
+ *                   64k prompt). Sound for the same reason as lever TRB's play-time memo: a stream wait orders every later
+ *                   packet on that stream, and a PRB event is recorded only between passes (every recording bumps the
+ *                   residency's stable serial, which empties the memo). 2 = lever PTU: while PRB holds the body, every body
+ *                   release swaps in the body units that went back to the host since the entry / the adoption (the arena
+ *                   loan taken back from lent slots at the first full-level pass: START 44's leader re-staged ~0.39 GiB a
+ *                   rank and the follower 1.045 GiB a rank in EVERY body pass), with the coldest non-body units as victims,
+ *                   restored at LEAVE -- on the leader; 4 = PTU on the follower too (its victims are cone units its last pass
+ *                   then reads from the host, so it pays only where the follower binds). Placement / order of waits only
+ *                   (rule A). Set on BOTH nodes; unset = RADIANCE_PP_PRB_X at start.
  *                   prefill stager armed, a collective takes no link hold (issue.cpp: rad_link_hold), so the stager's copy lists
  *                   (RAD_COPY_YIELD) never pause between their ~1 MB pieces while a collective runs -- today a collective holds the
  *                   card's link from its issue to its end, the wait for the other ranks included. Why (M mx02-xmc 26.11., the release's
@@ -1279,7 +1292,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kRouteCopyOv, kDs41Wmk, kDs41Moe1, kSchedTailGrid, kDraftDcap, kDraftDcapN, kExl3Dng, kDs41F32Dec,
               kExl3Xr, kSchedTailInner, kStageLone, kDraftCostAge, kDraftShortBlk, kDs41Prefetch, kDs41AttnDec, kDs41Sphc,
               kDs41SphcAttn, kDs41SphcSeg, kPpBgRoom, kPpBgJoinMs, kDs41Twin, kDs41Tsk, kDraftHeadCut,
-              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kPpWaitSteal, kPpBgRestore, kPpSnapHead, kPcKeep, kSchedBiSrpt, kTapeCap, kPcUnrest, kPcEntry, kPpDha, kPpKvf, kPpLbp, kStageNoyield, kArenaHold, kSwitches };
+              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kPpWaitSteal, kPpBgRestore, kPpSnapHead, kPcKeep, kSchedBiSrpt, kTapeCap, kPcUnrest, kPcEntry, kPpDha, kPpKvf, kPpLbp, kStageNoyield, kArenaHold, kPpPrbX, kSwitches };
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
  * runs (note_sched). */
 bool sched_switch(int i);
@@ -1583,6 +1596,10 @@ inline int  lbp_cap(int v) { return v > 0 ? (v >> 3) & 3 : 0; }
  * unset, is 0 = today). Each node's own, read at every armed prefill-stager pass (Ctx::run_step): 1 = that pass's collectives take no
  * link hold, so the stager's copy lists never pause for them (stage_link_hold, runtime/stager.h). */
 int  stage_noyield();
+/* PREFILL TEAM 1126 build round 2 (pp_prb_x, levers PWD / PTU): the switch once set, else RADIANCE_PP_PRB_X at start (0 .. 7;
+ * anything else, or unset, is 0 = today); read at every weight wait (bit 1) and at every PRB release (bit 2: the leader's, bit 4: the
+ * follower's). Values 0 .. 7. */
+int  pp_prb_x();
 /* tp8 loop D148 (lever EKP in process): stage_noyield's value = SNY's bit 0 + 2 x EKP's mode (0 .. 2) */
 inline int stage_noyield_sny(int v) { return v > 0 ? v & 1 : 0; }
 inline int stage_noyield_ekp(int v) { return v > 0 ? (v >> 1) & 3 : 0; }

@@ -592,6 +592,116 @@ TEST(twelve_thousand_copies_each_land_where_their_own_arguments_say) {
     if (wrong) std::fprintf(stderr, "    first misplaced piece: %lld\n", (long long)first);
 }
 
+/* ------------------------------------------------------------------ lever PWD's premise (PREFILL TEAM 1126 build round 2)
+ *
+ * perf_pwd_*: lever PRB's first chunk on one card. A transfer stream copies L "layers" of host-pinned bytes (one copy list a layer,
+ * RAD_COPY_YIELD, one event a layer, as Mover::prompt_swap does); the compute stream puts K waits on each layer's event (K = 1: lever
+ * PWD; K = 1,536: today, 4 weights x 384 units a layer a rank) and then a layer's "compute" (a device-to-device copy of C MB on the
+ * compute stream). The whole is timed from an event on the compute stream before the first wait to one after the last compute, and
+ * also with every copy landed first (the waits' own cost on a satisfied event). Card-only, the numbers go to stderr:
+ * RADIANCE_PWD_BENCH="L K1,K2,... MB_COPY MB_COMPUTE REPS" (default "12 1,64,384,1536 128 512 3"). */
+static void pwd_bench_one(int L, int K, int64_t copy_b, int64_t comp_b, bool landed, RadStream cs, RadStream ms,
+                          const std::vector<uint8_t*>& hsrc, const std::vector<uint8_t*>& ddst, uint8_t* da, uint8_t* db,
+                          std::vector<RadEvent>& lev, double* ms_out, double* host_ms = nullptr) {
+    RadEvent t0 = nullptr, t1 = nullptr;
+    rad_event_create(&t0);
+    rad_event_create(&t1);
+    CHECK_OK(rad_stream_sync(cs));
+    CHECK_OK(rad_stream_sync(ms));
+    /* the copies, one list and one event a layer */
+    for (int l = 0; l < L; ++l) {
+        std::vector<RadCopySeg> segs;
+        const int64_t piece = 4 << 20;   /* ~4.6 MB units in the engine; 4 MiB pieces here */
+        for (int64_t o = 0; o < copy_b; o += piece)
+            segs.push_back(RadCopySeg{ hsrc[(size_t)l] + o, ddst[(size_t)l] + o, std::min(piece, copy_b - o) });
+        CHECK_OK(rad_memcpy_list_async(segs.data(), (int)segs.size(), RAD_COPY_YIELD, ms));
+        CHECK_OK(rad_event_record(lev[(size_t)l], ms));
+    }
+    if (landed) CHECK_OK(rad_stream_sync(ms));
+    CHECK_OK(rad_event_record(t0, cs));
+    const auto h0 = std::chrono::steady_clock::now();
+    for (int l = 0; l < L; ++l) {
+        for (int k = 0; k < K; ++k) CHECK_OK(rad_event_wait(cs, lev[(size_t)l]));
+        CHECK_OK(rad_memcpy_async(db, da, comp_b, cs));
+    }
+    CHECK_OK(rad_event_record(t1, cs));
+    if (host_ms) *host_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - h0).count();
+    CHECK_OK(rad_stream_sync(cs));
+    CHECK_OK(rad_stream_sync(ms));
+    float t = -1.0f;
+    CHECK_OK(rad_event_elapsed_ms(t0, t1, &t));
+    *ms_out = t;
+    rad_event_destroy(t0);
+    rad_event_destroy(t1);
+}
+
+TEST(perf_pwd_one_wait_a_layer_event_vs_one_a_weight) {
+    if (rad::device_is_host()) { radtest::skip("card only"); return; }
+    int L = 12, reps = 3;
+    long mbc = 128, mbk = 512;
+    std::vector<int> ks = { 1, 64, 384, 1536 };
+    if (const char* e0 = std::getenv("RADIANCE_PWD_BENCH")) {
+        std::string es(e0);
+        for (char& c : es) if (c == '_') c = ' ';   /* '_' separates too, for a command line without quotes */
+        const char* e = es.c_str();
+        char kbuf[256] = {};
+        if (std::sscanf(e, "%d %255s %ld %ld %d", &L, kbuf, &mbc, &mbk, &reps) >= 2) {
+            ks.clear();
+            for (char* t = std::strtok(kbuf, ","); t; t = std::strtok(nullptr, ",")) ks.push_back(std::atoi(t));
+        }
+    }
+    const int64_t cb = (int64_t)mbc << 20, kb = (int64_t)mbk << 20;
+    Stream cs, ms;
+    std::vector<uint8_t*> hsrc, ddst;
+    std::vector<RadEvent> lev((size_t)L, nullptr);
+    for (int l = 0; l < L; ++l) {
+        hsrc.push_back((uint8_t*)rad_dev_alloc(cb, RAD_MEM_HOST_PINNED));
+        ddst.push_back((uint8_t*)rad_dev_alloc(cb, RAD_MEM_DEVICE));
+        CHECK(hsrc.back() && ddst.back());
+        if (!hsrc.back() || !ddst.back()) return;
+        std::memset(hsrc.back(), 0x5A + l, (size_t)cb);
+        rad_event_create(&lev[(size_t)l]);
+    }
+    DevBuf<uint8_t> da(kb, RAD_MEM_DEVICE), db(kb, RAD_MEM_DEVICE);
+    CHECK(da && db);
+    if (!da || !db) return;
+    CHECK_OK(rad_memset_async(da, 0x11, kb, cs.s));
+    CHECK_OK(rad_stream_sync(cs.s));
+    double warm = 0;
+    pwd_bench_one(L, 1, cb, kb, false, cs.s, ms.s, hsrc, ddst, da, db, lev, &warm);   /* warm-up */
+    std::fprintf(stderr, "PWDBENCH layers %d copy %ld MB a layer compute %ld MB d2d a layer reps %d (ms, card events)\n", L, mbc, mbk,
+                 reps);
+    for (int landed = 0; landed < 2; ++landed)
+        for (int K : ks) {
+            std::string v, hv;
+            double best = 1e30, sum = 0;
+            for (int r = 0; r < reps; ++r) {
+                double t = 0, h = 0;
+                pwd_bench_one(L, K, cb, kb, landed != 0, cs.s, ms.s, hsrc, ddst, da, db, lev, &t, &h);
+                v += rad::fmt(" %.2f", t);
+                hv += rad::fmt(" %.2f", h);
+                best = std::min(best, t);
+                sum += t;
+            }
+            std::fprintf(stderr, "PWDBENCH %s K %d waits a layer (%d a pass): card ms%s  min %.2f mean %.2f; host enqueue ms%s\n",
+                         landed ? "landed" : "inflight", K, K * L, v.c_str(), best, sum / reps, hv.c_str());
+        }
+    /* the bytes arrived */
+    const int64_t nb = std::min<int64_t>(cb, 1 << 20);
+    DevBuf<uint8_t> back(nb, RAD_MEM_HOST_PINNED);
+    CHECK(back);
+    if (back) {
+        CHECK_OK(rad_memcpy_async(back, ddst[0], nb, cs.s));
+        CHECK_OK(rad_stream_sync(cs.s));
+        CHECK_EQ((int)back[nb - 1], 0x5A);
+    }
+    for (int l = 0; l < L; ++l) {
+        rad_dev_free(hsrc[(size_t)l], RAD_MEM_HOST_PINNED);
+        rad_dev_free(ddst[(size_t)l], RAD_MEM_DEVICE);
+        rad_event_destroy(lev[(size_t)l]);
+    }
+}
+
 /* ------------------------------------------------------------------ ordering */
 
 TEST(event_on_one_stream_orders_work_on_another) {

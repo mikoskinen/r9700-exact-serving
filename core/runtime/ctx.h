@@ -386,6 +386,10 @@ public:
     void        dump_profile() const;      /* spec §16, opt-in, with its caveat printed */
     const char* step_error() const { return step_fail_.c_str(); }
     int64_t     stream_waits() const { return n_stream_waits_; }
+    /* Lever PWD (fn4 pp_prb_x bit 1, PREFILL TEAM 1126 build round 2): stream waits put on a pass-stable (lever PRB) event, and
+     * those not put again because this lane already waited on the event while the placement's stable serial stood. */
+    int64_t     pwd_put() const { return pwd_n_[0]; }
+    int64_t     pwd_skipped() const { return pwd_n_[1]; }
     /* Lever TRB's counts (ctx.h trb_n_): passes, hoisted tables, step tables, waits put, waits not put again, patch kernels,
      * entries, held back; tests read them. */
     const int64_t* trb_counts() const { return trb_n_; }
@@ -909,6 +913,11 @@ private:
     int                    trb_mode_ = 0;
     bool                   trb_play_ = false;            /* inside play_pass with trb_mode_ >= 1 */
     std::vector<RadEvent>  trb_ev_[2];                   /* events waited this play, by lane */
+    /* Lever PWD (issue.cpp resolve_weight): the pass-stable events each lane waited on while the residency's stable serial was
+     * pwd_serial_[lane]; emptied when the serial moves (a PRB swap recorded an event again). */
+    std::vector<RadEvent>  pwd_ev_[2];
+    uint64_t               pwd_serial_[2] = { 0, 0 };
+    int64_t                pwd_n_[2] = { 0, 0 };         /* waits put on stable events, waits not put again */
     void*                  trb_pt_ = nullptr;            /* the shared WtabPatch (wtab.h), owned */
     int                    trb_pt_lane_ = -1;
     int  trb_flush();                                    /* the shared patch out on its lane's stream, if any */

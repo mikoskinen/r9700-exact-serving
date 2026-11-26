@@ -53,6 +53,13 @@ public:
      * calls do not race. */
     virtual const std::vector<rad_weight>& changes() const = 0;
     virtual void clear_changes() = 0;
+
+    /* Lever PWD (PREFILL TEAM 1126 build round 2): nonzero when `e` is a "pass-stable" event of the placement -- one recorded only
+     * between passes (lever PRB's bulk swap, one event a layer) -- and then the placement's stable serial, which every recording of
+     * any such event bumps. A lane that already waited on `e` while the serial stood is ordered behind it (a stream wait orders every
+     * later packet of its stream), so the run phase may skip a further wait on it (issue.cpp, fn4 pp_prb_x bit 1). 0: an ordinary
+     * event, every wait put as before. */
+    virtual uint64_t stable_serial(RadEvent e) const { (void)e; return 0; }
 };
 
 }  /* namespace rad */
