@@ -26,6 +26,7 @@
 #include "server/liveview.h"
 #include "text/tokenizer.h"
 #include "util/stallwatch.h"
+#include "vram_least.h"   /* tp8 loop D134 */
 
 #include <atomic>
 #include <chrono>
@@ -1327,9 +1328,13 @@ int Engine::step_loop() {
     /* A step that runs for 20 s reports where the step loop waits: its syscall and its stack.
      * Every iteration, idle or not, marks progress, so only a stuck step is reported. */
     rad::StallWatch step_watch("step", 20000);
+    /* tp8 loop D134 (RADIANCE_VRAM_LEAST_S=N; unset: off): each card's least free VRAM between steps, a line every N s and the run's at
+     * the loop's end (core/vram_least.h) -- the one-process twin of the pair's NODE_IDLE VRAM line. Read-only. */
+    VramLeast vram_least(ranks_);
     int64_t n_steps = 0;   /* tp8 loop item 7: steps run (RADIANCE_DEBUG_HANG_STEP's count) */
     while (!stopping_.load(std::memory_order_acquire)) {
         step_watch.progress();
+        vram_least.tick();   /* tp8 loop D134 */
         stuck_beat();
         if (debug_hang_k_ > 0) debug_hang_at(n_steps, "step");
         if (pp_link_ && !pp_link_->alive()) {

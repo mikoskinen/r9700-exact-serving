@@ -4278,6 +4278,47 @@ TEST(d137_bgn_caps_the_bg_lanes_and_serves_one_process_tokens) {
     CHECK(same);
 }
 
+/* tp8 loop D134 (lever PMA's census; RADIANCE_VRAM_LEAST_S=N): one process (the one-node form's loop, Engine::step_loop) names the
+ * line at start, prints the least free a card had every N s and over the run at its end, each card named (the host backend's counter
+ * is not readable: 'not readable'); unset: no such line. The tokens are the unset run's (read-only). */
+TEST(d134_one_process_prints_the_least_free_vram_line_and_serves_the_same_tokens) {
+    REQUIRE(world().ok);
+    std::vector<std::vector<int32_t>> ref, got;
+    std::string off_log, on_log;
+    for (const bool on : { false, true }) {
+        Serving one;
+        REQUIRE(one.start("", {}, on ? std::vector<std::string>{ "RADIANCE_VRAM_LEAST_S=1" } : std::vector<std::string>{}));
+        std::vector<std::vector<int32_t>>& out = on ? got : ref;
+        for (uint64_t s : { 3, 4, 5 }) out.push_back(complete(one.port, prompt_ids(s, 30), 40));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1200));   /* one period past the start */
+        out.push_back(complete(one.port, prompt_ids(6, 20), 8));
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+        (on ? on_log : off_log) = one.lead.output();
+    }
+    REQUIRE_EQ(ref.size(), got.size());
+    int differ = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        CHECK(!ref[i].empty());
+        differ += ref[i] != got[i];
+    }
+    const std::string kLine = "VRAM least free (RADIANCE_VRAM_LEAST_S, tp8 loop D134): the least free a card had over ";
+    size_t windows = 0;
+    for (size_t at = 0; (at = on_log.find(kLine + "the last 1 s", at)) != std::string::npos; ++at) ++windows;
+    const size_t run_at = on_log.rfind(kLine + "the run");
+    const std::string run_line = run_at == std::string::npos ? std::string() : on_log.substr(run_at, on_log.find('\n', run_at) - run_at);
+    fprintf(stderr, "    D134: %d of %zu requests differ; start line %s; %zu window line(s); run line: %s; unset run's lines %zu\n", differ,
+            ref.size(), on_log.find("VRAM least free (RADIANCE_VRAM_LEAST_S=1, tp8 loop D134)") != std::string::npos ? "named" : "MISSING",
+            windows, run_line.empty() ? "(none)" : run_line.substr(kLine.size()).c_str(),
+            (size_t)(off_log.find("tp8 loop D134") != std::string::npos));
+    CHECK_EQ(differ, 0);
+    CHECK(on_log.find("VRAM least free (RADIANCE_VRAM_LEAST_S=1, tp8 loop D134)") != std::string::npos);
+    CHECK(!run_line.empty());
+    CHECK(run_line.find("card ") != std::string::npos);
+    CHECK(windows >= 1);
+    CHECK(off_log.find("tp8 loop D134") == std::string::npos);
+}
+
 /* tp8 loop D62 (fn4 pp_bg_split = core switch 112, the leader's lanes): RADIANCE_PP_BG_SPLIT in process, + 2 = cut a BG newcomer
  * only where both BG lanes are idle. Two BG lanes (RADIANCE_PP_BG_LANE=2) at 3 lanes W(0,2) and 4 lanes W(1,3) (the wrap-around
  * cut), one start each: split_set under pp_bg_split 2, then 1, then 0 (POST /admin/fn4) -- every request's tokens are one

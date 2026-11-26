@@ -5915,6 +5915,9 @@ struct TransferCase {
     /* The key cache at 8-token blocks: an entry is one attention block and two key blocks, and
      * the slot, the staging entry and the jobs all go by the entry's blocks. */
     bool mixed = false;
+    /* tp8 loop D133 (lever PCT's first step): RADIANCE_PREFIX_ENTRY_TOKENS = entry at the fixtures' start (lever PCE's coarse entry, a
+     * multiple of the groups' lcm 16): a slot holds one entry of entry / block blocks of every group; 0 = the lcm (today) */
+    int64_t entry = 0;
 };
 static void run_transfer(const TransferCase& tc) {
     const int world = tc.world;
@@ -5932,8 +5935,15 @@ static void run_transfer(const TransferCase& tc) {
     REQUIRE_EQ(reg.load_plugin(rows_plugin(), 0), RAD_OK);
     CHECK_OK(reg.check_complete());
 
+    struct PceEnv {   /* tp8 loop D133: the coarse entry while the fixtures configure their caches, unset after */
+        explicit PceEnv(int64_t e) { if (e > 0) setenv("RADIANCE_PREFIX_ENTRY_TOKENS", std::to_string(e).c_str(), 1); }
+        ~PceEnv() { unsetenv("RADIANCE_PREFIX_ENTRY_TOKENS"); }
+    };
+    const int64_t E = tc.entry > 0 ? tc.entry : 16;   /* tokens an entry */
+    const int64_t N = 320 / E;                         /* entries of the 320 published tokens (20 at the lcm) */
     std::vector<std::unique_ptr<Fixture>> fx;
     for (int r = 0; r < world; ++r) {
+        PceEnv pce(tc.entry);
         fx.push_back(std::make_unique<Fixture>());
         fx.back()->cfg.checkpoint_slots = 0;
         std::vector<KVGroupInfo> groups = two_paged_groups();
@@ -5946,16 +5956,18 @@ static void run_transfer(const TransferCase& tc) {
     }
     Fixture& f = *fx[0];
     REQUIRE_EQ(f.pc.cached_groups().size(), 2u);
+    REQUIRE_EQ(f.pc.block_size(), E);
     /* One group per block an entry holds (PrefixCache::entry_groups), as bringup passes them. */
     const std::vector<int32_t>& cg = f.pc.entry_groups();
-    REQUIRE_EQ(cg.size(), tc.mixed ? 3u : 2u);
+    REQUIRE_EQ((int64_t)cg.size(), E / 16 + E / (tc.mixed ? 8 : 16));
     /* The slot as bringup lays it out: a replicated group once at the front, then each rank's own
      * window following the previous ones. Checked against the plain sums here. */
     std::vector<const KVManager*> kvs;
     for (auto& fp : fx) kvs.push_back(&fp->kv);
     TierExec::SlotLayout L;
     REQUIRE_EQ(TierExec::slot_layout(kvs, cg, &L), RAD_OK);
-    const int64_t attn = f.kv.plan(cg[0])->bytes_per_block;
+    /* the replicated group's bytes an entry: one block at the lcm, entry / 16 of them under a coarse entry (tp8 loop D133) */
+    const int64_t attn = f.kv.plan(cg[0])->bytes_per_block * (int64_t)std::count(cg.begin(), cg.end(), cg[0]);
     int64_t sum = 0;
     for (int r = 0; r < world; ++r)
         for (int32_t g : cg) sum += fx[(size_t)r]->kv.plan(g)->bytes_per_block;
@@ -6004,6 +6016,7 @@ static void run_transfer(const TransferCase& tc) {
     std::vector<std::vector<int32_t>> hit;
     REQUIRE_EQ(f.pc.lookup(prompt, {}, &hit).n_attn_tokens, 320);
     const std::vector<std::vector<int32_t>> was = hit;
+    REQUIRE_EQ((int64_t)was[0].size(), 20ll);   /* the attention group's 16-token blocks, whatever the entry */
     CHECK(was[0][0] != was[1][0]);
     CHECK_EQ((int64_t)was[1].size(), tc.mixed ? 40ll : 20ll);
     for (int r = 0; r < world; ++r) fill(*fx[(size_t)r], r, tc.alike);
@@ -6011,7 +6024,7 @@ static void run_transfer(const TransferCase& tc) {
     /* ---- out ---- */
     std::vector<TierJob> jobs;
     t.plan_writeback(64, &jobs);
-    REQUIRE_EQ(jobs.size(), 20u);
+    REQUIRE_EQ((int64_t)jobs.size(), N);
     for (int r = 0; r < world; ++r)
         CHECK_OK(x[(size_t)r]->issue_copy(jobs, compute[(size_t)r]));
     for (int r = 0; r < world; ++r) {
@@ -6030,17 +6043,17 @@ static void run_transfer(const TransferCase& tc) {
                 x[0]->verify_replicated(j, r, sum);
                 CHECK(!x[(size_t)r]->take_replicated_sum(j.key, &sum));
             }
-        CHECK_EQ(x[0]->stats().rep_checked, 20ll * (world - 1));
-        CHECK_EQ(x[0]->stats().rep_mismatch, tc.alike ? 0ll : 20ll * (world - 1));
+        CHECK_EQ(x[0]->stats().rep_checked, (long long)N * (world - 1));
+        CHECK_EQ(x[0]->stats().rep_mismatch, tc.alike ? 0ll : (long long)N * (world - 1));
     }
     for (int r = 0; r < world; ++r)
         CHECK_EQ(x[(size_t)r]->stats().bytes_out,
-                 20 * (r == 0 ? L.rep_bytes + L.own_bytes[0] : L.own_bytes[(size_t)r]));
+                 N * (r == 0 ? L.rep_bytes + L.own_bytes[0] : L.own_bytes[(size_t)r]));
     x[0]->report_pass(jobs, std::vector<char>(jobs.size(), 1), 0);
-    CHECK_EQ(t.stats().to_host, 20);
+    CHECK_EQ(t.stats().to_host, N);
 
     /* ---- the VRAM is dropped and overwritten ---- */
-    CHECK_EQ(f.pc.drop_clean(), 20);
+    CHECK_EQ(f.pc.drop_clean(), N);
     for (auto& fp : fx) scribble(*fp);
     /* A new sequence takes the lowest blocks, so the chain cannot return to its old blocks. */
     CHECK_OK(f.kv.add_sequence(2));
@@ -6048,7 +6061,7 @@ static void run_transfer(const TransferCase& tc) {
 
     /* ---- back ---- */
     const std::vector<BlockHash> keys = f.pc.restorable_from(prompt, {});
-    REQUIRE_EQ(keys.size(), 20u);
+    REQUIRE_EQ((int64_t)keys.size(), N);
     std::vector<TierJob> up;
     for (const BlockHash& k : keys) {
         TierJob j;
@@ -6074,9 +6087,9 @@ static void run_transfer(const TransferCase& tc) {
     for (size_t k = 0; k < was[0].size(); ++k) moved += was[0][k] != now[0][k];
     CHECK(moved > 0);
     for (int r = 0; r < world; ++r)
-        CHECK_EQ(same_bytes(*fx[(size_t)r], r, was, now), 20);
+        CHECK_EQ(same_bytes(*fx[(size_t)r], r, was, now), N);
     /* The host copy stays, so the entries are clean on landing. */
-    CHECK_EQ(t.arena().used_slots(), held_before + 20);
+    CHECK_EQ(t.arena().used_slots(), held_before + N);
     for (const BlockHash& k : keys) CHECK(t.droppable(k));
 
     for (auto& xp : x) xp->close();
@@ -6109,6 +6122,33 @@ TEST(an_entry_over_mixed_block_sizes_moves_through_the_tiers_block_by_block) {
     tc.fragment = false;
     tc.zero_last = true;
     tc.replicated = true;
+    run_transfer(tc);
+}
+/* tp8 loop D133 (lever PCT's first step, QUEUE D133 / flare-ultra CRITIC #14: the host tier with lever PCE's coarse entries): with
+ * RADIANCE_PREFIX_ENTRY_TOKENS=32 / 64 at start an entry is 2 / 4 attention blocks + 2 / 4 key blocks (4 / 8 with the key cache at 8
+ * tokens), a slot holds that whole entry, the staging entry and the jobs go by its blocks: 10 / 5 entries out, dropped, overwritten and
+ * back byte for byte at one rank and two ranks, fragmented or whole, and at three ranks with a zero rank and a replicated group -- the
+ * tier's copy path moves a coarse entry as it moves a mixed-block lcm entry (its block list is all it reads of the entry). */
+TEST(d133_a_coarse_prefix_entry_moves_through_the_tiers_block_by_block) {
+    for (int64_t e : { 32, 64 })
+        for (bool mixed : { false, true })
+            for (int world : { 1, 2 })
+                for (bool fragment : { false, true }) {
+                    TransferCase tc;
+                    tc.entry = e;
+                    tc.mixed = mixed;
+                    tc.world = world;
+                    tc.fragment = fragment;
+                    run_transfer(tc);
+                }
+    TransferCase tc;
+    tc.entry = 32;
+    tc.world = 3;
+    tc.zero_last = true;
+    tc.replicated = true;
+    run_transfer(tc);
+    tc.mixed = true;
+    tc.fragment = true;
     run_transfer(tc);
 }
 TEST(a_rank_with_a_zero_group_moves_only_its_own_groups) {
