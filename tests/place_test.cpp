@@ -3235,10 +3235,10 @@ TEST(lever_pie_idle_entry_then_top_up_then_leave_restores_the_residency) {
         rad_stream_sync(r.m.transfer_stream());
         float ms = -1.0f;
         int64_t cb = -1;
-        CHECK(r.m.prb_copy_time(&ms, &cb));   /* the host backend times its events */
+        CHECK_EQ(r.m.prb_copy_time(&ms, &cb), 1);   /* the host backend times its events */
         CHECK(ms >= 0.0f);
         CHECK_EQ(cb, (int64_t)half * (int64_t)MiB);
-        CHECK(!r.m.prb_copy_time(&ms, &cb));   /* read once */
+        CHECK_EQ(r.m.prb_copy_time(&ms, &cb), 0);   /* read once */
         CHECK(r.bytes_ok());
         CHECK(r.disjoint());
         r.m.prb_settle();
@@ -3273,7 +3273,7 @@ TEST(lever_pie_idle_entry_then_top_up_then_leave_restores_the_residency) {
     }
 }
 
-TEST(lever_pie_decides_adopt_leave_and_idle_entry_by_prbs_rule) {
+TEST(lever_pie_decides_adopt_leave_and_idle_entry_by_prbs_rule_and_pel_leaves_behind_the_last_head) {
     using rad::PieAct;
     /* PRB's enter rule: a body pass, no decode rows, >= min rows, >= rows to come */
     CHECK(rad::prb_enter_rule(true, 0, 2048, 2048, 13568, 8192));
@@ -3299,6 +3299,13 @@ TEST(lever_pie_decides_adopt_leave_and_idle_entry_by_prbs_rule) {
     CHECK(rad::pie_idle_enters(500 * ms, 100 * ms, 600 * ms, false));
     CHECK(!rad::pie_idle_enters(500 * ms, 100 * ms, 600 * ms, true));   /* the body already in */
     CHECK(!rad::pie_idle_enters(500 * ms, 700 * ms, 600 * ms, false));  /* a clock before the stretch */
+    /* lever PEL: only the last chunk's head (the step PRB's tail release would leave at), only with the body in */
+    CHECK(rad::pel_leaves_at_head(true, true, 0, 4042, 4042));
+    CHECK(!rad::pel_leaves_at_head(false, true, 0, 4042, 4042));   /* off: the tail release leaves, as PRB */
+    CHECK(!rad::pel_leaves_at_head(true, false, 0, 4042, 4042));   /* the body already out (left, or never in) */
+    CHECK(!rad::pel_leaves_at_head(true, true, 1, 4042, 4042));    /* a draft pass */
+    CHECK(!rad::pel_leaves_at_head(true, true, 0, -1, 4041));      /* more chunks follow */
+    CHECK(!rad::pel_leaves_at_head(true, true, 0, 4042, 4041));    /* another lane's step before it */
     /* RADIANCE_PP_PRB_IDLE_MS */
     CHECK_EQ(rad::pie_parse_ms(nullptr), (uint64_t)0);
     CHECK_EQ(rad::pie_parse_ms(""), (uint64_t)0);
