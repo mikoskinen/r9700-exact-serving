@@ -629,11 +629,15 @@ int env_arena_hold() {
     return env;
 }
 
-/* PREFILL TEAM 1126 build round 2 (levers PWD / PTU): RADIANCE_PP_PRB_X at start, 0 .. 7 (anything else, or unset, is 0). */
+/* PREFILL TEAM 1126 build round 2 (levers PWD / PTU) + PREFILL round 112 (bits 8 PEL / 16 TFL): RADIANCE_PP_PRB_X at start,
+ * 0 .. 31 (anything else, or unset, is 0). */
 int env_pp_prb_x() {
     static const int env = [] {
         const char* e = std::getenv("RADIANCE_PP_PRB_X");
-        return e && e[0] >= '0' && e[0] <= '7' && e[1] == 0 ? e[0] - '0' : 0;
+        if (!e || !*e) return 0;
+        char* end = nullptr;
+        const long v = std::strtol(e, &end, 10);
+        return end && !*end && v >= 0 && v <= 31 ? (int)v : 0;
     }();
     return env;
 }
@@ -1004,7 +1008,7 @@ int arena_hold() {   /* tp8 loop D151, lever ALH (each node's own arena, read at
     return v >= 0 ? v : env_arena_hold();
 }
 
-int pp_prb_x() {   /* PREFILL TEAM 1126 build round 2, levers PWD (bit 1) / PTU (bit 2): each node's own */
+int pp_prb_x() {   /* PREFILL TEAM 1126 build round 2, levers PWD (bit 1) / PTU (bit 2 / 4); PREFILL r112 PEL (8) / TFL (16): each node's own */
     const int v = st().val[kPpPrbX].load(std::memory_order_acquire);
     return v >= 0 ? v : env_pp_prb_x();
 }
@@ -2410,10 +2414,11 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kPpPrbX) {            /* PREFILL TEAM 1126 PWD / PTU: each node's own, read at every weight wait / PRB release */
-        if (v < 0 || v > 7) {
-            if (err) *err = "pp_prb_x takes 0 (today) .. 7, bits: 1 (lever PWD: one stream wait a PRB layer event a lane), 2 (lever PTU on "
+        if (v < 0 || v > 31) {
+            if (err) *err = "pp_prb_x takes 0 (today) .. 31, bits: 1 (lever PWD: one stream wait a PRB layer event a lane), 2 (lever PTU on "
                             "the leader: body units that went back to the host while PRB holds the body are swapped in again), 4 (PTU on "
-                            "the follower too); set on both nodes";
+                            "the follower too), 8 (lever PEL on the leader: the body leaves behind the prompt's last head), 16 (lever TFL "
+                            "with PEL: that leave also fills the tail layers' pooled units, swapped back after the tail); set on both nodes";
             return false;
         }
         return true;

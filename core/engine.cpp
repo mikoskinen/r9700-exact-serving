@@ -5160,7 +5160,7 @@ int Engine::prb_leave(const char* why, int fill_step) {
     if (!prb_on_) return RAD_OK;
     const uint64_t t0 = rad_mono_ns();
     prb_copy_line();
-    const bool fill = tfl_on_ && fill_step >= 0;
+    const bool fill = fill_step >= 0;   /* lever TFL: the caller (PEL's leave) passes the step when TFL is on (env or pp_prb_x 16) */
     const int32_t nl = meta_.n_layers > 0 ? (int32_t)meta_.n_layers : INT32_MAX;
     int64_t n_back = 0, n_drop = 0, nb = 0, n_fill = 0, n_fout = 0, n_fcand = 0;
     for (auto& rp : ranks_) {
@@ -5310,10 +5310,13 @@ int Engine::tfl_tick(bool force, const char* why) {
  * would leave (prb_exit_step_: the prompt's last chunk) leaves now instead; prompt_swap's gate is recorded on each rank's compute
  * stream after the head's kernels, so the restore copies start when the head is done, not when the tail is released. */
 int Engine::prb_head_issued(const RadBatch* b) {
-    if (!b || !pel_leaves_at_head(pel_on_, prb_on_, b->draft_pass, prb_exit_step_, b->step)) return RAD_OK;
+    /* the start's env (RADIANCE_PP_PRB_EARLY_LEAVE / _TAIL_FILL) or, in process, fn4 pp_prb_x bits 8 / 16 (PREFILL round 112) */
+    const int x = pp_follower() ? 0 : fn4::pp_prb_x();
+    const bool pel = pel_on_ || (x & 8) != 0;
+    if (!b || !pel_leaves_at_head(pel, prb_on_, b->draft_pass, prb_exit_step_, b->step)) return RAD_OK;
     ++pel_n_;
     return prb_leave(fmt("lever PEL: behind step %d's head, the prompt's last chunk; %lld so far", b->step, (long long)pel_n_).c_str(),
-                     tfl_on_ ? b->step : -1);
+                     tfl_on_ || (x & 16) ? b->step : -1);
 }
 
 /* Leader, from prepare_release (every rank parked). Head releases (switches) decide; the tail release of the step that

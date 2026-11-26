@@ -1430,7 +1430,7 @@ TEST(arena_hold_follows_the_leaders_request_after_stage_noyield_and_its_floor_ru
 
 
 /* PREFILL TEAM 1126 build round 2 (levers PWD / PTU in process): pp_prb_x is switch 134 (PREFILL round 112: after arena_hold, 133), the last; each node's
- * own (a follower switch, not a scheduler-owned one); 0 .. 7 taken, 8 and -1 refused by name; unset it is the start's RADIANCE_PP_PRB_X
+ * own (a follower switch, not a scheduler-owned one); 0 .. 31 taken (PREFILL round 112: bits 8 PEL / 16 TFL), 32 and -1 refused by name; unset it is the start's RADIANCE_PP_PRB_X
  * (unset here: 0); the leader's request sets it, the follower takes it, 0 clears it. */
 TEST(pp_prb_x_follows_the_leaders_request_after_arena_hold) {
     const int i = fn4::switch_index("pp_prb_x");
@@ -1443,10 +1443,10 @@ TEST(pp_prb_x_follows_the_leaders_request_after_arena_hold) {
     CHECK(!fn4::sched_switch(i));
     REQUIRE(std::getenv("RADIANCE_PP_PRB_X") == nullptr);
     std::string e;
-    for (int v : { 0, 1, 2, 3, 4, 5, 6, 7 }) CHECK(fn4::check("pp_prb_x", v, &e));
-    for (int v : { 8, -1, 4096 }) {
+    for (int v : { 0, 1, 2, 3, 4, 5, 6, 7, 8, 16, 24, 27, 31 }) CHECK(fn4::check("pp_prb_x", v, &e));   /* PREFILL r112: + 8 PEL, 16 TFL */
+    for (int v : { 32, -1, 4096 }) {
         CHECK(!fn4::check("pp_prb_x", v, &e));
-        CHECK(e.find("pp_prb_x takes 0 (today) .. 7, bits: 1 (lever PWD") != std::string::npos);
+        CHECK(e.find("pp_prb_x takes 0 (today) .. 31, bits: 1 (lever PWD") != std::string::npos);
     }
     CHECK(fn4::check("bogus_pp_prb_x", 1, &e) == false);
     CHECK(e.find("pp_prb_x") != std::string::npos);   /* the unknown-switch reason lists it */
@@ -1472,12 +1472,15 @@ TEST(pp_prb_x_follows_the_leaders_request_after_arena_hold) {
     CHECK(fn4::request("pp_prb_x", 1, &why));   /* the leader's request path */
     (void)fn4::apply_pending(3, sw);
     CHECK_EQ(fn4::pp_prb_x(), 1);
-    CHECK(!fn4::request("pp_prb_x", 8, &why));
-    CHECK(fn4::request("pp_prb_x", 7, &why));
+    CHECK(!fn4::request("pp_prb_x", 32, &why));
+    CHECK(fn4::request("pp_prb_x", 24, &why));   /* PEL + TFL in process (the leader's; a follower ignores 8 / 16) */
     (void)fn4::apply_pending(4, sw);
+    CHECK_EQ(fn4::pp_prb_x(), 24);
+    CHECK(fn4::request("pp_prb_x", 7, &why));
+    (void)fn4::apply_pending(5, sw);
     CHECK_EQ(fn4::pp_prb_x(), 7);
     CHECK(fn4::request("pp_prb_x", 0, &why));
-    (void)fn4::apply_pending(5, sw);
+    (void)fn4::apply_pending(6, sw);
     CHECK_EQ(fn4::pp_prb_x(), 0);
 }
 

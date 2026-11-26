@@ -881,19 +881,6 @@
  *                   105 tok/s vs 168-238 in the other arms, admission waits in 87 % of the window, six 20-75k newcomers 61-104 s TTFT).
  *                   Order of issue only (rule A).
  *   stage_noyield   core, BOTH nodes (tp8 loop R107, lever SNY, PREFILL round 107; 132 here, after pp_lbp): 1 = in a pass the
- *   pp_prb_x        core, BOTH nodes (PREFILL TEAM 1126 build round 2; 134 here, after arena_hold (133); PREFILL round 112 renumbered it at the merge with DECODE's ALH), bits, 0 = today:
- *                   1 = lever PWD: a rank's compute lane puts ONE stream wait on each event of lever PRB's bulk swap
- *                   (Mover::prompt_swap, one event a layer) instead of one a weight -- today every weight of every moved unit
- *                   puts its own barrier-AND packet (4 a unit: ~1,536 a layer a rank, ~18,400 in the first chunk of a cold
- *                   64k prompt). Sound for the same reason as lever TRB's play-time memo: a stream wait orders every later
- *                   packet on that stream, and a PRB event is recorded only between passes (every recording bumps the
- *                   residency's stable serial, which empties the memo). 2 = lever PTU: while PRB holds the body, every body
- *                   release swaps in the body units that went back to the host since the entry / the adoption (the arena
- *                   loan taken back from lent slots at the first full-level pass: START 44's leader re-staged ~0.39 GiB a
- *                   rank and the follower 1.045 GiB a rank in EVERY body pass), with the coldest non-body units as victims,
- *                   restored at LEAVE -- on the leader; 4 = PTU on the follower too (its victims are cone units its last pass
- *                   then reads from the host, so it pays only where the follower binds). Placement / order of waits only
- *                   (rule A). Set on BOTH nodes; unset = RADIANCE_PP_PRB_X at start.
  *                   prefill stager armed, a collective takes no link hold (issue.cpp: rad_link_hold), so the stager's copy lists
  *                   (RAD_COPY_YIELD) never pause between their ~1 MB pieces while a collective runs -- today a collective holds the
  *                   card's link from its issue to its end, the wait for the other ranks included. Why (M mx02-xmc 26.11., the release's
@@ -921,6 +908,23 @@
  *                   --pp-cut 10,32 (START 49) the FOLLOWER binds c16 / c32 (in parts 95-99.7 %, the leader 51-55 % during BG) and its
  *                   loan sits at the 2,112 level's 2.28 GiB instead of 3.25-3.79 most of a cell. Read at every lane step's / follower
  *                   pass's end (Engine::arena_tick).
+ *   pp_prb_x        core, BOTH nodes (PREFILL TEAM 1126 build round 2; 134 here, after arena_hold (133); PREFILL round 112 renumbered it at the merge with DECODE's ALH), bits, 0 = today:
+ *                   1 = lever PWD: a rank's compute lane puts ONE stream wait on each event of lever PRB's bulk swap
+ *                   (Mover::prompt_swap, one event a layer) instead of one a weight -- today every weight of every moved unit
+ *                   puts its own barrier-AND packet (4 a unit: ~1,536 a layer a rank, ~18,400 in the first chunk of a cold
+ *                   64k prompt). Sound for the same reason as lever TRB's play-time memo: a stream wait orders every later
+ *                   packet on that stream, and a PRB event is recorded only between passes (every recording bumps the
+ *                   residency's stable serial, which empties the memo). 2 = lever PTU: while PRB holds the body, every body
+ *                   release swaps in the body units that went back to the host since the entry / the adoption (the arena
+ *                   loan taken back from lent slots at the first full-level pass: START 44's leader re-staged ~0.39 GiB a
+ *                   rank and the follower 1.045 GiB a rank in EVERY body pass), with the coldest non-body units as victims,
+ *                   restored at LEAVE -- on the leader; 4 = PTU on the follower too (its victims are cone units its last pass
+ *                   then reads from the host, so it pays only where the follower binds). Placement / order of waits only
+ *                   (rule A). PREFILL round 112: 8 = lever PEL on the leader (as RADIANCE_PP_PRB_EARLY_LEAVE=1: the body leaves behind the
+ *                   prompt's last head, its victims' restore gated behind its kernels), 16 = lever TFL with PEL (as
+ *                   RADIANCE_PP_PRB_TAIL_FILL=1: that leave also fills the tail layers' pooled units, the coldest body units
+ *                   dropped for them, swapped back after the tail); a follower ignores 8 / 16. Set on BOTH nodes; unset =
+ *                   RADIANCE_PP_PRB_X at start (0 .. 31).
  *   pp_wait_steal  scheduler, the two-node LEADER (tp8 loop P65, lever WST; 121 here, after pp_long_bg): D = 1 .. 8 -- a decode
  *                   lane's plan first takes FRESH waiting requests (never planned, nothing looked up or held) from the other decode
  *                   lanes' queues while it has a free card for each and the two lanes' live counts (running + waiting) stay within D
@@ -1596,7 +1600,7 @@ inline int  lbp_cap(int v) { return v > 0 ? (v >> 3) & 3 : 0; }
  * unset, is 0 = today). Each node's own, read at every armed prefill-stager pass (Ctx::run_step): 1 = that pass's collectives take no
  * link hold, so the stager's copy lists never pause for them (stage_link_hold, runtime/stager.h). */
 int  stage_noyield();
-/* PREFILL TEAM 1126 build round 2 (pp_prb_x, levers PWD / PTU): the switch once set, else RADIANCE_PP_PRB_X at start (0 .. 7;
+/* PREFILL TEAM 1126 build round 2 (pp_prb_x, levers PWD / PTU): the switch once set, else RADIANCE_PP_PRB_X at start (0 .. 31: bits 1 PWD, 2 / 4 PTU, 8 PEL, 16 TFL;
  * anything else, or unset, is 0 = today); read at every weight wait (bit 1) and at every PRB release (bit 2: the leader's, bit 4: the
  * follower's). Values 0 .. 7. */
 int  pp_prb_x();
