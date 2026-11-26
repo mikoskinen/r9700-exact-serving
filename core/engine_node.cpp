@@ -2632,10 +2632,16 @@ int Engine::fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id, bool f
     const int level = arena_level(need);
     const uint64_t now = rad_mono_ns();
     arena_last_ = arena_rows_[(size_t)level];
-    /* lever FSA (tp8 loop D154): a segment of a split pass arms at lever SA's place -- only at the span's shared level, with SA
-     * set up on every rank and at least the stager's rows (else the segments read their pooled experts in place, as today) */
-    const bool fsa = fsa_id > 0 && sa_capable_ && level != 0 && arena_span_rows_ > 0 && arena_last_ == arena_span_rows_ &&
-                     !ranks_.empty() && b->n_tok >= ranks_[0]->stager.min_rows();
+    /* lever FSA (tp8 loop D154): a segment of a split pass arms at lever SA's place -- at the span's shared level or below it (a
+     * BG newcomer of 867 .. 1,024 rows runs at the level under the span's), with SA set up on every rank (else the segments read
+     * their pooled experts in place, as today); the stager arms it below its size rule (set_cont) */
+    /* its loan stops below lever SA's place whatever its level (a level below the span's lends that place too) */
+    size_t span_k = 0;
+    for (size_t k = 1; k < arena_rows_.size(); ++k)
+        if (arena_rows_[k] == arena_span_rows_) span_k = k;
+    bool fsa = fsa_id > 0 && sa_capable_ && level != 0 && arena_span_rows_ > 0 && span_k > 0 && arena_last_ <= arena_span_rows_ &&
+               !ranks_.empty();
+    for (auto& r : ranks_) fsa = fsa && span_k < r->arena_lent_sa.size() && (size_t)level < r->arena_lent.size();
     /* lever FSA: a pass whose level's buffers reach the held ring (any level above the span's shared one) waits on the held
      * copies and withdraws them first (a decode pass between the segments never does: its buffers end below the ring) */
     const bool above_span = arena_span_rows_ > 0 && arena_last_ > arena_span_rows_;
@@ -2651,6 +2657,7 @@ int Engine::fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id, bool f
     if (level != 0) ++fola_small_;
     bool armed = false;
     if (fsa) {
+        fsa_last_ns_ = now;
         ++fsa_segs_;
         if (fsa_id != fsa_last_id_) { ++fsa_passes_; fsa_last_id_ = fsa_id; }
     }
@@ -2660,7 +2667,8 @@ int Engine::fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id, bool f
             r->stager.drop_held(r->ctx.stream(), false);
             if (r->index == 0) ++fsa_level_drops_;
         }
-        const int64_t allow = fsa ? r->arena_lent_sa[(size_t)level] : r->arena_lent[(size_t)level];
+        const int64_t allow = fsa ? std::min(r->arena_lent[(size_t)level], r->arena_lent_sa[span_k])
+                                  : r->arena_lent[(size_t)level];
         if (r->mover.loan(Mover::kLendArena) > allow || r->mover.loan_held(Mover::kLendArena) > allow) {
             RAD_TRY(rad_dev_set(r->device));
             const int st = r->mover.reclaim(Mover::kLendArena, allow, &r->heat);
@@ -2681,7 +2689,7 @@ int Engine::fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id, bool f
         r->stager.set_full(level == 0 && ring != nullptr, 0, false);
         r->stager.set_next_prefill(false);
         r->stager.set_cont(fsa ? fsa_id : 0, fsa && fsa_more);   /* lever FSA (tp8 loop D154); 0 = today */
-        if (r->index == 0 && ring && r->stager.enabled() && b->n_tok >= r->stager.min_rows()) armed = true;
+        if (r->index == 0 && ring && r->stager.enabled() && (b->n_tok >= r->stager.min_rows() || fsa)) armed = true;
     }
     if (armed) ++fola_armed_;
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);

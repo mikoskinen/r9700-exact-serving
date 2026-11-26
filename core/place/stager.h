@@ -190,6 +190,7 @@ public:
      * withdraws the held places; the last segment (more false) retires everything as end_pass does today. id 0 (the
      * default, and every pass the engine does not split under the switch): today's rule exactly. Placement only: a layer's
      * GEMMs read the pool's bytes from a copy or in place. Not combined with EKP's early layers (the follower has none). */
+    /* With id > 0 the pass arms below min_rows() too: the engine set its ring where no level of the pass lends it. */
     void set_cont(int64_t id, bool more) { cont_id_next_ = id > 0 ? id : 0; cont_more_next_ = id > 0 && more; }
     bool has_held() const { return held_id_ > 0; }
     /* Withdraws held places (none: nothing). With `s`, `s` first waits on each held place's copies (the caller's pass may

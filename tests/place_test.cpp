@@ -4482,7 +4482,8 @@ TEST(the_stager_ring_laps_without_overwriting_a_published_layer) {
  * layer ONCE (mover stage_layers 6), where today's per-segment rule (set_cont(0): every armed segment retires all at its end)
  * copies the layers it staged ahead again in the next segment; (4) the last segment (more false) leaves nothing held; (5)
  * another armed pass (id 8), a ring move, drop_held (with the compute stream's wait) each withdraw held places, every unit home;
- * (6) id 0 = today's rule exactly (no hold). Placement only: the same bytes from a copy or in place. */
+ * (6) id 0 = today's rule exactly (no hold); (7) a split pass's segment arms below min_rows, no other pass does. Placement only: the
+ * same bytes from a copy or in place. */
 TEST(fsa_the_stager_holds_a_split_passes_ahead_layers_across_the_passes_between_its_segments) {
     Fixture f;
     const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
@@ -4697,6 +4698,22 @@ TEST(fsa_the_stager_holds_a_split_passes_ahead_layers_across_the_passes_between_
         st.drop_held(nullptr, true);                 /* a loan of the region (Engine::arena_tick) */
         CHECK(!st.has_held());
         CHECK_EQ(st.fsa_stats().drop_loan, drn + 1);
+    }
+    /* a split pass's segment arms below the stager's size rule (the engine put its ring where no level lends it); any other pass
+     * of those rows does not */
+    {
+        RadBatch sm{};
+        sm.n_tok = 32;                               /* < min_rows 64 */
+        st.set_ring(low);
+        st.set_cont(0, false);
+        CHECK(!st.begin_pass(&sm));
+        st.set_ring(low);
+        st.set_cont(9, false);
+        CHECK(st.begin_pass(&sm));
+        run_seg(0, low);
+        CHECK_OK(st.end_pass(compute));
+        CHECK(all_home());
+        CHECK(!st.has_held());
     }
     CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
     const std::string t = st.fsa_text(0);

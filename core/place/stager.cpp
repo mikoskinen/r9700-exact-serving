@@ -298,7 +298,9 @@ bool PrefillStager::begin_pass(const RadBatch* b) {
         if (line_open_) line_close();
         line_poll();
     }
-    armed_ = want_ != nullptr && enabled() && b->n_tok >= min_rows_;
+    /* lever FSA (tp8 loop D154): a split pass's segment arms below the size rule too -- the engine set its ring where no level
+     * of the pass lends it (Engine::fol_arena_step: lever SA's place, the loan cut below it) */
+    armed_ = want_ != nullptr && enabled() && (b->n_tok >= min_rows_ || cont_id_next_ > 0);
     staged_ = armed_;
     /* Lever SA: the step's set_short applies to this trunk pass; a pass of the stager's size reports what the last
      * recorded step's routing would stream in place (armed or not). */
