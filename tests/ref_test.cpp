@@ -6586,6 +6586,59 @@ TEST(op_rows_collectives_world4) {
         }
 }
 
+/* qfn-on-ds lever GTO (Qwen loop round 94): all_gather_rows pieces = world_size, the TRANSPOSE form. x = 4 equal pieces of P rows;
+ * each rank starts with its own words everywhere; after the op rank r's piece r holds every rank s's words in rank s's quarter of
+ * it (rows r P + [s q, (s + 1) q), q = ceil(P / 4); P = 9: quarters 3 3 3 0 -- an empty last quarter; P = 6: 2 2 2 0; P = 8: 2 x 4)
+ * and every other row its own input word for word. NEGATIVE: pieces 3, rows not a multiple of 4, and reduce_scatter_rows with
+ * pieces are refused (RAD_E_SHAPE / RAD_E_INVAL). */
+TEST(op_all_gather_rows_transpose_pieces_world4) {
+    const int W = 4;
+    for (uint32_t dt : { (uint32_t)RAD_BF16, (uint32_t)RAD_F32 })
+        for (int64_t P : { (int64_t)8, (int64_t)9, (int64_t)6 }) {
+            const int64_t rows = W * P, row = 6, n = rows * row, q = (P + W - 1) / W;
+            auto val = [](int r, int64_t i) { return (float)(r * 1000 + (int)(i % 997)) * 0.25f - 100.0f; };
+            std::vector<T> x;
+            for (int r = 0; r < W; ++r) {
+                x.emplace_back(dt, std::vector<int64_t>{ rows, row });
+                for (int64_t i = 0; i < n; ++i) x[(size_t)r].set(i, val(r, i));
+            }
+            int st[W] = { 0, 0, 0, 0 };
+            auto body = [&](int r) {
+                A a; a.t(x[(size_t)r]).i("world_size", W).i("numel", n).s("dtype", dt == RAD_BF16 ? "bf16" : "f32")
+                     .i("row", row).i("raw", 1).i("pieces", W);
+                a.scr(n);
+                st[r] = run("all_gather_rows", a, r, W);
+            };
+            std::vector<std::thread> th;
+            for (int r = 0; r < W; ++r) th.emplace_back(body, r);
+            for (std::thread& t : th) t.join();
+            int64_t bad = 0, moved = 0;
+            for (int r = 0; r < W; ++r) {
+                CHECK_OK(st[r]);
+                for (int64_t i = 0; i < n; ++i) {
+                    const int64_t rr = i / row, piece = rr / P, in = rr % P, owner = std::min<int64_t>(in / q, W - 1);
+                    const int src = piece == r ? (int)owner : r;   /* my piece: its quarter's holder; elsewhere my own word */
+                    moved += src != r;
+                    T one(dt, { 1 });
+                    one.set(0, val(src, i));
+                    bad += x[(size_t)r].at(i) != one.at(0);
+                }
+            }
+            CHECK_EQ(bad, (int64_t)0);
+            /* each rank received the three peers' quarters of its piece: P - (its own quarter's rows) rows */
+            int64_t want = 0;
+            for (int r = 0; r < W; ++r) want += (P - std::max<int64_t>(0, std::min<int64_t>(q, P - (int64_t)r * q))) * row;
+            CHECK_EQ(moved, want);
+        }
+    {   /* NEGATIVE: pieces other than world_size, rows not a multiple of four, the reduce-scatter */
+        T x(RAD_F32, { 16, 6 });
+        A a; a.t(x).i("world_size", W).i("numel", 96).s("dtype", "f32").i("row", 6).i("raw", 1).i("pieces", 3); a.scr(96);
+        CHECK_EQ(run("all_gather_rows", a, 0, 1), (int)RAD_E_SHAPE);
+        A c; c.t(x).i("world_size", W).i("numel", 96).s("dtype", "f32").i("row", 6).i("raw", 1).i("pieces", W); c.scr(96);
+        CHECK_EQ(run("reduce_scatter_rows", c, 0, 1), (int)RAD_E_INVAL);
+    }
+}
+
 /* ================================================================== sampling */
 /* Every scalar is a field of the params row, not a parameter (see SP above and
  * abi/rad_sample.h). These cases check that arithmetic against the schema core/sample/sampler.h

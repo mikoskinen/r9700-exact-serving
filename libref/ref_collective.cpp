@@ -286,6 +286,7 @@ int ref_reduce_scatter_rows(const RadArgs* a, RadStream) {
     const RadTensor* x = nullptr;
     int64_t nel = 0, rows = 0, row = 0;
     int world = 1;
+    if (p_int(a, "pieces", 0) != 0) return RAD_E_INVAL;   /* lever GTO's transpose form is the gather's only */
     RAD_REF_TRY(rows_args(a, &x, &nel, &rows, &row, &world));
     if (world <= 1) return RAD_OK;
     Group& g = group_of(a);
@@ -313,8 +314,24 @@ int ref_all_gather_rows(const RadArgs* a, RadStream) {
     if (world <= 1) return RAD_OK;
     const int64_t esz = rad_dtype_bytes(x->dtype, 1);
     if (esz <= 0) return RAD_E_DTYPE;
+    /* qfn-on-ds lever GTO (Qwen loop round 94): pieces = world_size, the transpose form -- rank r copies each peer s's quarter
+     * of piece r (rows r P + [s q, (s + 1) q), q = ceil(P / world)) and nothing else */
+    const int64_t pieces = p_int(a, "pieces", 0);
+    if (pieces != 0 && (pieces != world || rows % world != 0 || rows / world < world)) return RAD_E_SHAPE;
     Group& g = group_of(a);
     RAD_REF_TRY(publish(g, a->rank, world, x, nel));
+    if (pieces) {
+        const int64_t P = rows / world;
+        for (int r = 0; r < world; ++r) {
+            if (r == a->rank) continue;
+            int64_t lo = 0, hi = 0;
+            shard_of(r, P, world, &lo, &hi);
+            for (int64_t i = ((int64_t)a->rank * P + lo) * row; i < ((int64_t)a->rank * P + hi) * row; ++i)
+                std::memcpy((char*)x->data + offlin(x, i) * esz, (const char*)g.slot[r] + i * esz, (size_t)esz);
+        }
+        if (!barrier(g)) return RAD_E_DEVICE;
+        return RAD_OK;
+    }
     /* rank r writes only its peers' rows of its own x, which no peer reads (each reads only the owner's rows) */
     for (int r = 0; r < world; ++r) {
         if (r == a->rank) continue;

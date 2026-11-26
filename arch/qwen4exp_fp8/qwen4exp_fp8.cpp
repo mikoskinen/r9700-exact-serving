@@ -301,6 +301,15 @@ struct Model {
      * read on this rank's quarter of each piece between them, the codes redone on every row (HyperConn::codes), and the
      * wide stream gathered raw after the last layer (sp_agh). */
     rad_op    sp_rs = 0, sp_ag = 0, sp_agh = 0;
+    /* qfn-on-ds lever GTO (Qwen loop round 94, QUEUE Q190; RADIANCE_FN4_GTO=1 at start declares, pf_hide bit 32 picks): a mid chunk
+     * of world pieces whose next reader of the wide stream is MSP's history pass (rank r reads piece r whole, the output mixer
+     * skipped by OMS) ends with ONE transpose all-to-all (all_gather_rows pieces 4: rank s's quarter of piece p to rank p only)
+     * instead of world all-gathers of every piece. bh_part_T: the step's rows while b_h holds only this rank's piece whole and
+     * its quarters of the others (0 = whole); the head's step checks it and gathers the rest first where it reads more. */
+    rad_op    sp_agt = 0;
+    int64_t   bh_part_T = 0;
+    int32_t   bh_part_step = -1;   /* the trunk step that left it so (the history pass carries its step's number) */
+    bool      gto_noted = false, gto_fb_noted = false;
     /* fn4 SP-route (16.11.2026, qwen/prefill; RADIANCE_FN4_SP_ROUTE declares, switch sp_route): the router logits' all-gather
      * of an SP-hc piece (raw rows of n_expert_all), declared beside SP-hc */
     rad_op    sp_agl = 0;
@@ -2316,6 +2325,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                           RAD_NOWEIGHTS),
                       {m.b_h}, {m.b_h});
         m.sp_agh_rows = agh_rows;
+        /* lever GTO: the transpose over a whole four-piece step, on sp_agh's instance (bound = its numel top: the slot holds a
+         * quarter of a piece, ceil(pass_rows / 4) rows <= ceil(agh_rows / 4)) */
+        if (fn4_env_on("RADIANCE_FN4_GTO") && 4 * m.pass_rows <= T && m.pass_rows <= agh_rows) {
+            m.sp_agt = rw(b, RAD_OP(b, "all_gather_rows",
+                              RAD_PARAMS(RAD_INT("world_size", g.world), RAD_RANGE("numel", 16 * HN, 4 * m.pass_rows * HN),
+                                         RAD_STR("dtype", g.dtype), RAD_INT("row", HN), RAD_INT("raw", 1),
+                                         RAD_INT("overlap", 1), RAD_INT("bound", agh_rows * HN), RAD_INT("pieces", 4)),
+                              RAD_NOWEIGHTS),
+                          {m.b_h}, {m.b_h});
+            if (g.rank == 0 && !ctx->shape_probe)
+                fprintf(stderr, "radiance: qwen4exp: lever GTO (RADIANCE_FN4_GTO; pf_hide bit 32): a mid chunk of 4 x %lld rows ends with "
+                                "one transpose of the wide stream (rank s's quarter of piece p to rank p) where MSP's history pass "
+                                "reads it: %s\n", (long long)m.pass_rows,
+                        m.sp_agt ? "declared" : "NOT served -- all_gather_rows pieces 4 did not resolve");
+        }
         if (fn4_env_on("RADIANCE_FN4_SP_ROUTE") && g.wire_exact && m.b_rlogits) {   /* fn4 SP-route */
             const int64_t NE = m.moecfg.n_expert_all;
             if (NE % 32 == 0) {
@@ -3840,7 +3864,26 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     }
     /* fn4 SP-hc: after the last layer every rank holds only its quarters of the wide stream; the output mixer and the
      * MTP head read every row of it, so it is gathered raw (exact) here. */
-    if (sp) {
+    /* qfn-on-ds lever GTO (pf_hide bit 32, RADIANCE_FN4_GTO=1 declares): a lone prompt's mid chunk of world full SP pieces with
+     * no logits row and the output mixer skipped (OMS), whose next wide-stream reader is MSP's history pass (rank r reads piece r
+     * whole: the head's out_ids are one row per token from row 0, MtpHcBlock::step_msp) -- ONE transpose of the wide stream
+     * (rank s's quarter of piece p to rank p) instead of world all-gathers of every piece: the same raw words where they are
+     * read; the head's step gathers the rest first if it reads more (bh_part_T, the step's head branch). */
+    const bool gto = sp && m.sp_agt && (pfh & 32) && !pp.on && oms_skip(m, batch) && batch->n_seq == 1 && K == g.world &&
+                     T == K * R && m.have_mtp && (fn4_sproute_flag().load(std::memory_order_relaxed) & 1024) && m.mtp.msp_ag &&
+                     m.mtp.msp_rows == R && [&] { for (int64_t q = 0; q < K; ++q) if (!sp_p(q)) return false; return true; }();
+    if (gto && !m.gto_noted && g.rank == 0) {
+        m.gto_noted = true;
+        fprintf(stderr, "radiance: qwen4exp: lever GTO (pf_hide bit 32): a %lld-row mid chunk's wide stream ends with ONE transpose "
+                        "(rank s's quarter of piece p to rank p; MSP's history pass reads piece r on rank r) instead of %lld gathers\n",
+                (long long)T, (long long)K);
+    }
+    if (gto) {
+        on1(true, [&] { RAD_ISSUE_N(c, m.sp_agt, T * m.hccfg.hc * g.n_embd, brow_slice(m.b_h, 0, T, m.hccfg.hc * g.n_embd), RAD_NONE); });
+        wait1();
+        m.bh_part_T = T;
+        m.bh_part_step = batch->step;
+    } else if (sp) {
         for (int64_t p = 0; p < K; ++p)
             if (sp_p(p)) on1(true, [&] { agh_p(p); });
         wait1();
@@ -4404,11 +4447,30 @@ static void step(RadCtx* c, const RadBatch* batch) {
         m.mtp.qsa_win_cu = pipe_bounds(c, batch, m);
         m.mtp.msp_now    = (fn4_sproute_flag().load(std::memory_order_relaxed) & 1024) != 0;   /* lever MSP */
         m.mtp.msp_rs_now = (fn4_sproute_flag().load(std::memory_order_relaxed) & 2048) != 0;   /* MSP's embedding reduce-scatter */
+        if (m.bh_part_T > 0) {
+            /* lever GTO: the trunk step left this rank's piece of the wide stream whole and only its quarters of the others; MSP's
+             * four-piece history pass over the same rows reads exactly that piece -- anything else first gathers every piece raw
+             * (each rank still holds its own quarter of every piece: the same words as the step's own gathers) */
+            const int64_t PT = m.bh_part_T, R = PT / g.world, HN = m.hccfg.hc * g.n_embd;
+            m.bh_part_T = 0;
+            if (!(m.mtp.msp_takes(batch) && batch->n_tok == PT && batch->n_tok == (int64_t)g.world * m.mtp.msp_rows &&
+                  batch->step == m.bh_part_step)) {
+                for (int64_t p = 0; p < g.world; ++p)
+                    RAD_ISSUE_N(c, m.sp_agh, R * HN, brow_slice(m.b_h, p * R, R, HN), RAD_NONE);
+                if (!m.gto_fb_noted && g.rank == 0) {
+                    m.gto_fb_noted = true;
+                    fprintf(stderr, "radiance: qwen4exp: lever GTO: a %lld-row head pass after a transposed chunk is not MSP's "
+                                    "four-piece history pass: the wide stream gathered whole first (%lld all-gathers)\n",
+                            (long long)batch->n_tok, (long long)g.world);
+                }
+            }
+        }
         m.mtp.step(c, batch);
         return;
     }
 
     bt_begin(c, m, T);
+    m.bh_part_T = 0;         /* lever GTO: a trunk step writes the wide stream anew (enter); step_pipelined may set it again */
     bi_segments(m, batch);   /* fn4 BI (hc_bi): the step's read segments */
     {   /* fn4 BI-dual: the step's row bands, and every trunk MoE layer's downs told (exl3_dual) */
         const bool dual = m.op_band && fn4_dual_flag().load(std::memory_order_relaxed) > 0;
@@ -4704,8 +4766,8 @@ int fn4_switch_impl(const char* name, int value) {
         qwen4exp_fp8::fn4_sdf_word().store(value ? rad::arch::kMoeSdfBit : 0, std::memory_order_relaxed);
         return 1;
     }
-    if (name && std::strcmp(name, "pf_hide") == 0) {   /* lever PFH (Qwen loop rounds 69 / 70): the MoE tail's waits moved (bits 1 / 2 / 4), MXA (bit 8); OMS (bit 16, round 93) */
-        if (value < 0 || value > 31) return -1;
+    if (name && std::strcmp(name, "pf_hide") == 0) {   /* lever PFH (Qwen loop rounds 69 / 70): the MoE tail's waits moved (bits 1 / 2 / 4), MXA (bit 8); OMS (bit 16, round 93); GTO (bit 32, round 94) */
+        if (value < 0 || value > 63) return -1;   /* bit 32: lever GTO (round 94; RADIANCE_FN4_GTO=1 declares, a no-op without) */
         qwen4exp_fp8::fn4_pfh_flag().store(value, std::memory_order_relaxed);
         return 1;
     }

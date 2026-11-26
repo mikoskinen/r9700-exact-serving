@@ -840,7 +840,8 @@ static const RadOperandSpec oAllGather[] = { OPD("x"), OUT("y") };
 /* tp8 loop P20: the two-shot's halves over whole-row shards, in place (docs/OPS.md) */
 static const RadParamSpec pRowsColl[] = { P_INT("world_size"), P_INT("numel"), P_STR("dtype"), P_INT("row"),
                                           P_INTO("raw"), P_INTO("overlap"), P_INTO("bound"),   /* bound: libr4d's instance */
-                                          P_INTO("lane_kind") };   /* qfn-on-ds lever LSK: libr4d's lane pair (no host effect) */
+                                          P_INTO("lane_kind"),     /* qfn-on-ds lever LSK: libr4d's lane pair (no host effect) */
+                                          P_INTO("pieces") };      /* qfn-on-ds lever GTO: all_gather_rows' transpose form */
 static const RadOperandSpec oRowsColl[] = { INOUT("x"), OUT_O("y") };
 
 /* ---- vocabulary edges --------------------------------------------------------------------- */
@@ -2028,7 +2029,9 @@ static const RadOpSchema kSchemas[] = {
   "rows: a reduce-scatter then all_gather_rows hold all_reduce's bytes. raw 0 is served exactly (no wire on the host)." },
 { "all_gather_rows", ARR(pRowsColl), ARR(oRowsColl),
   "tp8 loop P20: every rank's shard rows of x [rows][row] (as reduce_scatter_rows cuts them) into every other rank's x, "
-  "word for word, in place." },
+  "word for word, in place. pieces = world_size (qfn-on-ds lever GTO): the TRANSPOSE form -- x is world_size equal pieces of "
+  "P = rows / world_size rows, rank s holding its quarter [s q, (s + 1) q) of every piece (q = ceil(P / world_size)); rank r "
+  "receives every peer's quarter of piece r only, word for word; the other pieces' rows stay as they were." },
 
 { "embed_lookup", ARR(pEmbedM), ARR(oEmbed),
   "A gather from wte[n_vocab, n_embd]. A negative token id writes a zero row (padding); an id at "

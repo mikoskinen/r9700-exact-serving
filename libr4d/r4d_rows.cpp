@@ -936,6 +936,9 @@ static const RadParamSpec pRowsColl[] = {
      * (switches ar_laneblocks_s / ar_lanethreads_s; 0 there = the first pair's) -- qwen4exp's SP-serial ops (MIXED and
      * serial prefill steps) under RADIANCE_FN4_SPSER_LANE=1; the shards and each element's rank fold do not depend on it */
     { "lane_kind",  RAD_P_INT, RAD_OPTIONAL },
+    /* qfn-on-ds lever GTO (Qwen loop round 94): all_gather_rows raw 1 with pieces 4 = the TRANSPOSE form (x = 4 equal pieces;
+     * rank s's quarter of piece p to rank p only; r4d_ar_sp_rows.hip r4d_ar_tr_rows_kernel); reduce_scatter_rows refuses it */
+    { "pieces",     RAD_P_INT, RAD_OPTIONAL },
 };
 static const RadOperandSpec oRowsColl[] = {
     { "x", RAD_OPD_INOUT, 0 },
@@ -3881,7 +3884,9 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("all_gather_rows", pRowsColl, oRowsColl,
            "tp8 loop P20 (fn4 SP-hc): rank r's shard rows of x [rows][row] (as reduce_scatter_rows cuts them) to every "
            "rank, in place. raw 1: the payload words as they are; raw 0: on the ti8 wire, every rank (the owner too) "
-           "storing the decode of the owner's words, so all hold the same bytes."),
+           "storing the decode of the owner's words, so all hold the same bytes. pieces 4 (raw 1 only; qfn-on-ds lever GTO): "
+           "the transpose form -- x is 4 equal pieces of P = rows / 4 rows, rank s's quarter of piece p (rows p P + [s q, "
+           "(s + 1) q), q = ceil(P / 4)) to rank p only; every rank receives its own piece whole; the other pieces untouched."),
     SCHEMA("all_gather", pAllGather, oAllGather,
            "y is [world_size * numel] with rank r's contribution at offset r * numel. The bytes are "
            "moved and never summed: the vocab-parallel sampler's payload is (u32 token id, f32 "

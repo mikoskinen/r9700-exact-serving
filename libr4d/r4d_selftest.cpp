@@ -36517,6 +36517,145 @@ static void sp_rows_worker_t(SpRowsT* t) {
         }
     st_free(buf);
 }
+/* qfn-on-ds lever GTO (Qwen loop round 94): --case sp_tr_rows -- all_gather_rows raw 1 pieces 4 (row sp_ag_rows_4rank, op 4 =
+ * r4d_ar_tr_rows_kernel) at four ranks over T = 4 x P rows of 10,240 bf16 (Qwen Flash-Next's wide stream: hc 4 x 2,560), P from
+ * R4D_SELFTEST_TRP (default 2048,1839,1024,9). Every rank's buffer: the rows of its quarter of every piece (p P + [r q, (r + 1) q),
+ * q = ceil(P / 4)) carry ar_rough_value(r, i), every other row junk(r). Checked, every rank: its own piece == every holder's words
+ * bit for bit; every other row exactly as it was (its quarters, and junk where it holds none). Then (INFO "info GTO") at P = 2048:
+ * the slowest rank's us a launch of the transpose vs four raw all-gathers of one P-row piece on the same instance (today's step
+ * tail), 3 warm-ups + 40 launches each. NEGATIVE: pieces 3 refused (RAD_E_INVAL). */
+struct SpTrT {
+    const RadKernelInfo* ag = nullptr;
+    int rank = 0, dev = 0, world = 4;
+    int64_t row = 10240;
+    std::vector<int64_t> ps;
+    StBarrier* bar = nullptr;
+    std::atomic<int>* bad = nullptr;
+    int rc = RAD_OK, neg_rc = RAD_OK;
+    std::vector<int64_t> own_bad, other_bad;
+    double us_tr = -1, us_ag4 = -1;
+};
+static void sp_tr_worker_t(SpTrT* t) {
+    if (st_set_device(t->dev) != hipSuccess) { t->rc = RAD_E_DEVICE; return; }
+    int64_t most = 0;
+    for (int64_t P : t->ps) most = std::max<int64_t>(most, 4 * P * t->row);
+    void* inst = nullptr;
+    std::vector<RadParam> pi = { PI("world_size", t->world), PI("numel", most), PS("dtype", "bf16"), PI("row", t->row), PI("raw", 1) };
+    if ((t->rc = t->ag->init(pi.data(), (int)pi.size(), t->rank, t->world, &inst)) != RAD_OK) return;
+    void* buf = nullptr;
+    if (hipMalloc(&buf, (size_t)most * 2) != hipSuccess) { t->rc = RAD_E_NOMEM; return; }
+    std::vector<uint16_t> h((size_t)most), got((size_t)most);
+    auto launch = [&](std::vector<RadParam>& ps, int64_t n, int64_t off) {
+        RadTensor ts[1] = { T((char*)buf + off * 2, RAD_BF16, { n }) };
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts; a.n_t = 1; a.p = ps.data(); a.n_p = (int)ps.size();
+        a.instance = inst; a.rank = t->rank; a.world_size = t->world;
+        const int rc = t->ag->launch(&a, nullptr);
+        return rc == RAD_LINK_ENDED ? RAD_OK : rc;
+    };
+    for (int64_t P : t->ps) {
+        const int64_t rows = 4 * P, n = rows * t->row, q = (P + 3) / 4;
+        auto holder = [&](int64_t i) { return (int)std::min<int64_t>(((i / t->row) % P) / q, 3); };
+        for (int64_t i = 0; i < n; ++i)
+            h[(size_t)i] = holder(i) == t->rank ? h_to_bf16(ar_rough_value(t->rank, i)) : h_to_bf16(ar_rough_value(17 + t->rank, i));
+        st_memcpy(buf, h.data(), (size_t)n * 2, hipMemcpyHostToDevice);
+        std::vector<RadParam> ps = { PI("world_size", t->world), PI("numel", n), PS("dtype", "bf16"), PI("row", t->row), PI("raw", 1),
+                                     PI("pieces", 4) };
+        t->bar->wait();
+        const int rc = launch(ps, n, 0);
+        st_stream_sync(nullptr);
+        if (rc != RAD_OK && t->rc == RAD_OK) t->rc = rc;
+        st_memcpy(got.data(), buf, (size_t)n * 2, hipMemcpyDeviceToHost);
+        int64_t ob = 0, xb = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t piece = (i / t->row) / P;
+            if (piece == t->rank) { if (got[(size_t)i] != h_to_bf16(ar_rough_value(holder(i), i))) ++ob; }
+            else if (got[(size_t)i] != h[(size_t)i]) ++xb;
+        }
+        t->own_bad.push_back(ob);
+        t->other_bad.push_back(xb);
+    }
+    {   /* NEGATIVE: pieces 3 */
+        std::vector<RadParam> ps = { PI("world_size", t->world), PI("numel", 16 * t->row), PS("dtype", "bf16"), PI("row", t->row),
+                                     PI("raw", 1), PI("pieces", 3) };
+        t->neg_rc = launch(ps, 16 * t->row, 0);
+    }
+    if (t->rc != RAD_OK) t->bad->fetch_add(1);
+    t->bar->wait();
+    if (t->bad->load() == 0 && most >= 4 * 2048 * t->row) {
+        const int64_t P = 2048, n = 4 * P * t->row;
+        std::vector<RadParam> pt = { PI("world_size", t->world), PI("numel", n), PS("dtype", "bf16"), PI("row", t->row), PI("raw", 1),
+                                     PI("pieces", 4) };
+        std::vector<RadParam> pa = { PI("world_size", t->world), PI("numel", P * t->row), PS("dtype", "bf16"), PI("row", t->row),
+                                     PI("raw", 1) };
+        auto timed = [&](auto&& body) {
+            t->bar->wait();
+            for (int w = 0; w < 3; ++w) body();
+            st_stream_sync(nullptr);
+            t->bar->wait();
+            const auto c0 = std::chrono::steady_clock::now();
+            for (int w = 0; w < 40; ++w) body();
+            st_stream_sync(nullptr);
+            return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - c0).count() / 40.0;
+        };
+        t->us_tr = timed([&] { (void)launch(pt, n, 0); });
+        t->us_ag4 = timed([&] { for (int64_t p = 0; p < 4; ++p) (void)launch(pa, P * t->row, p * P * t->row); });
+    }
+    st_free(buf);
+    if (t->ag->fini) t->ag->fini(inst);
+}
+static void sp_tr_rows(const Plugin& pl, const std::vector<int>& devs) {
+    const char* nm = "sp_tr_rows";
+    const RadKernelInfo* ag = find(pl, "sp_ag_rows_4rank");
+    if (!ag) { ok(nm, false, "row sp_ag_rows_4rank absent"); return; }
+    const int world = 4;
+    if ((int)devs.size() < world) { skip(nm, "needs 4 gfx1201 cards"); return; }
+    if (!ar_peer_path_ok(devs, world)) { skip(nm, "no peer path between the cards (device.p2p)"); return; }
+    if (devs[0] == devs[(size_t)world - 1]) { skip(nm, "needs four distinct cards (the ranks spin on each other)"); return; }
+    std::vector<int64_t> ps = { 2048, 1839, 1024, 9 };
+    if (const char* e = std::getenv("R4D_SELFTEST_TRP")) {
+        ps.clear();
+        for (const char* q = e; *q;) {
+            char* end = nullptr;
+            const long long v = std::strtoll(q, &end, 10);
+            if (end == q || v < 4 || v > 2048) { ok("sp_tr_rows: R4D_SELFTEST_TRP is piece rows 4..2048, comma separated", false, e); return; }
+            ps.push_back(v);
+            q = *end == ',' ? end + 1 : end;
+        }
+    }
+    StBarrier bar(world);
+    std::atomic<int> bad{ 0 };
+    std::vector<SpTrT> t((size_t)world);
+    std::vector<std::thread> th;
+    for (int r = 0; r < world; ++r) {
+        SpTrT& x = t[(size_t)r];
+        x.ag = ag; x.rank = r; x.dev = devs[(size_t)r]; x.ps = ps; x.bar = &bar; x.bad = &bad;
+        th.emplace_back(sp_tr_worker_t, &x);
+    }
+    for (std::thread& x : th) x.join();
+    std::string rcs;
+    bool good = true;
+    for (const SpTrT& a : t) { good = good && a.rc == RAD_OK; rcs += std::to_string(a.rc) + " "; }
+    ok("sp_tr_rows: init + launches", good, "rc " + rcs);
+    if (!good) return;
+    for (size_t k = 0; k < ps.size(); ++k) {
+        int64_t ob = 0, xb = 0;
+        for (const SpTrT& a : t) { ob += a.own_bad[k]; xb += a.other_bad[k]; }
+        const std::string w = fmt("sp_tr_rows 4 x %lld rows x 10240 bf16 (quarter %lld)", (long long)ps[k], (long long)((ps[k] + 3) / 4));
+        ok((w + ": every rank's own piece == every holder's words, bit for bit").c_str(), ob == 0, std::to_string(ob) + " elements wrong");
+        ok((w + ": every other row as it was").c_str(), xb == 0, std::to_string(xb) + " elements changed");
+    }
+    bool neg = true;
+    for (const SpTrT& a : t) neg = neg && a.neg_rc == RAD_E_INVAL;
+    ok("sp_tr_rows: pieces 3 refused (RAD_E_INVAL)", neg);
+    if (t[0].us_tr > 0) {
+        double a = 0, b = 0;
+        for (const SpTrT& x : t) { a = std::max(a, x.us_tr); b = std::max(b, x.us_ag4); }
+        std::printf("  info GTO: 4 x 2048 rows x 10240 bf16: the transpose %.1f us a launch vs four raw all-gathers of a piece %.1f us "
+                    "(slowest rank, 40 launches)\n", a, b);
+    }
+}
 static void sp_rows_exact(const Plugin& pl, const std::vector<int>& devs) {
     const char* nm = "sp_rows_exact";
     const RadKernelInfo* rs = find(pl, "sp_rs_rows_4rank_ti8");
@@ -44562,6 +44701,11 @@ static void device_phase(const Plugin& pl) {
     if (sel("sp_rows_exact") || sel("sp_rs_rows_4rank_ti8") || sel("sp_ag_rows_4rank")) {
         if (!g_case) std::printf("\ncross-rank, whole-row reduce-scatter + all-gather (raw) vs the exact fold\n");
         sp_rows_exact(pl, devs);
+    }
+    /* qfn-on-ds lever GTO (Qwen loop round 94): --case sp_tr_rows -- all_gather_rows pieces 4 (the transpose) vs its oracle, timed */
+    if (sel("sp_tr_rows")) {
+        if (!g_case) std::printf("\ncross-rank, all_gather_rows pieces 4 (lever GTO's transpose) vs its oracle\n");
+        sp_tr_rows(pl, devs);
     }
     /* The fused write rows at both widths and both gathers. The `_host` twins take the same
      * calls; they differ only in where the mailbox lives. */

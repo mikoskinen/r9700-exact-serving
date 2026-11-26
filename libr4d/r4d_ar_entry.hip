@@ -1677,13 +1677,19 @@ static int sp_rows(const RadArgs* a, RadStream s, int op_kind) {
     if (rows < 4) return RAD_E_SHAPE;
     long long raw = 0;
     (void)rad_args_geti(a, "raw", &raw);
-    const int op = op_kind == 0 ? (raw ? 3 : 0) : raw ? 2 : 1;
-    /* The longest shard (ceil(rows / 4) rows) must fit a slot: raw words, or the ti8 image (38 bytes a 32-element group). */
-    const long q = (rows + 3) / 4;
-    const long need = (op == 2 || op == 3) ? q * (long)row * c.in->esize : q * ((long)row / 32) * 38;
+    /* qfn-on-ds lever GTO (Qwen loop round 94): all_gather_rows raw 1 with pieces 4 = the transpose form (op 4): x = 4 equal
+     * pieces, rank s's quarter of piece p to rank p only (r4d_ar_tr_rows_kernel); refused on the reduce-scatter and the ti8 wire */
+    long long pieces = 0;
+    (void)rad_args_geti(a, "pieces", &pieces);
+    if (pieces != 0 && (pieces != 4 || op_kind != 1 || !raw || rows % 4 || rows / 4 < 4)) return RAD_E_INVAL;
+    const int op = pieces ? 4 : op_kind == 0 ? (raw ? 3 : 0) : raw ? 2 : 1;
+    /* The longest shard (ceil(rows / 4) rows; the transpose's: ceil(rows / 16)) must fit a slot: raw words, or the ti8 image
+     * (38 bytes a 32-element group). */
+    const long q = op == 4 ? (rows / 4 + 3) / 4 : (rows + 3) / 4;
+    const long need = (op == 2 || op == 3 || op == 4) ? q * (long)row * c.in->esize : q * ((long)row / 32) * 38;
     if (need > c.in->slot_bytes) return RAD_E_SCRATCH;
     /* qfn-on-ds: the Qwen line's fn4 PFF fence forms, its lane block shape and its SDMA route (all off unless switched) */
-    ar_fence_apply(a, &c, op == 2 || op == 3);   /* fn4 PFF: the raw halves push through r4d_ar_push16 */
+    ar_fence_apply(a, &c, op == 2 || op == 3 || op == 4);   /* fn4 PFF: the raw halves push through r4d_ar_push16 */
     if (r4d_geti_or(a, "overlap", 0) == 1) {
         int lt = 0, lb = 0;
         ar_lane_form(a, &lt, &lb);   /* lever LSK: lane_kind 1 -> the second pair where set */
@@ -1716,7 +1722,7 @@ static int sp_rows(const RadArgs* a, RadStream s, int op_kind) {
                              c.inp, rows, (long)row, in->dtype, in->rank,
                              (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
                              c.pub, early, early ? in->gate_ctr : 0L, xp,
-                             (op == 2 || op == 3) ? (long)r4d_geti_or(a, "timeline", 0) : 0L));
+                             (op == 2 || op == 3 || op == 4) ? (long)r4d_geti_or(a, "timeline", 0) : 0L));
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 /* tp8 loop P20 round 2: the instance of a rows collective -- the all-reduce's key {rank, world, dtype, bound}, `bound`

@@ -293,7 +293,7 @@ TEST(qwen_switch_ranges_take_b3r_and_the_round_3_bi_forms) {
                       R{ "f8_pp", 1 }, R{ "hc_x_lb", 3 }, R{ "hc_b3x_e", 1 }, R{ "hc_b3x_p", 4096 }, R{ "hc_b3x_d", 1 }, R{ "gdn_epd", 12 }, R{ "hc_rf", 4096 }, R{ "mtp_dec", 31 },
                       /* Qwen loop round 71 (FINDINGS TEST note 03:05): libr4d's kv_resolve forms (KVM 2 / KVW 3 / KVE 4, CRF 2) were refused by
                        * POST at 0..1; lever QRD's bit 4; PFH / MXA's 15 */
-                      R{ "kvs_flat", 4 }, R{ "kvs_fix", 2 }, R{ "qsa_split", 7 }, R{ "pf_hide", 31 },   /* round 93: + OMS bit 16 */
+                      R{ "kvs_flat", 4 }, R{ "kvs_fix", 2 }, R{ "qsa_split", 7 }, R{ "pf_hide", 63 },   /* round 93: + OMS bit 16; round 94: + GTO bit 32 */
                       /* Qwen loop round 74 lever DLT: D2 x 100 + N2, at most 9 x 100 + 64 (the form inside is sched_test's) */
                       R{ "draft_dcap2", 964 },
                       /* Qwen loop round 88 (FINDINGS DEV DEFECT 00:58): lever MX2's sp_serial 3 / 4 were refused by POST at 0..2 since round 85

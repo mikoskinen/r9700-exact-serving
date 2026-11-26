@@ -16616,6 +16616,136 @@ TEST(flashnext_oms_skips_the_output_mixer_read_without_a_logits_row) {
     unsetenv("RADIANCE_FN4_SPHC");
 }
 
+/* qfn-on-ds lever GTO (Qwen loop round 94, QUEUE Q190; RADIANCE_FN4_GTO=1 declares, pf_hide bit 32): a prompt's mid chunk of four
+ * 2,048-row SP pieces (8,192 rows, no logits row) with OMS (bit 16) and MSP (sp_route 1024) ends with ONE transpose of the wide
+ * stream (sp_agt: all_gather_rows pieces 4 over the 8,192 rows) instead of four all-gathers of a piece (sp_agh, 2,048 rows each);
+ * MSP's history pass over the same rows then reads piece r on rank r with no gather of its own. Four ranks, each arm against the
+ * same pair at pf_hide 16 (OMS only):
+ *  G  pf_hide 48: the trunk's list = pf_hide 16's with its four tail sp_agh replaced by ONE sp_agt (8,192 x HN) at the first's place;
+ *     the history pass = pf_hide 16's history pass word for word (MSP's piece r, no sp_agh);
+ *  F  pf_hide 48, the history pass with drafting rows (MSP refuses it: the replicated pass reads every row) -> FALLBACK: the head
+ *     first issues the four sp_agh (2,048 rows at p x 2,048), then pf_hide 16's pass word for word;
+ *  S  pf_hide 48, MSP's pass but carrying another step's number -> the same fallback (the partial stream is tied to its chunk);
+ *  NEGATIVE: L pf_hide 48 with a logits row (n_out 1: no OMS, no GTO) = pf_hide 16's trunk with a logits row; X pf_hide 32 without
+ *     OMS = pf_hide 0's trunk; U RADIANCE_FN4_GTO unset: no sp_agt declared, pf_hide 48 = pf_hide 16 for both passes. No step fails. */
+TEST(flashnext_gto_transposes_the_wide_stream_for_msp_and_falls_back_whole) {
+    setenv("RADIANCE_FN4_SPHC", "1", 1);
+    setenv("RADIANCE_FN4_SPSERIAL", "1", 1);
+    setenv("RADIANCE_FN4_MSP", "1", 1);
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    using L = std::vector<std::pair<rad_op, int64_t>>;
+    for (int decl : { 1, 0 })
+        for (int rank = 0; rank < 4; ++rank) {
+            if (decl) setenv("RADIANCE_FN4_GTO", "1", 1); else unsetenv("RADIANCE_FN4_GTO");
+            RadBuilder b;
+            b.encs = { { "draft_head", u2_head() } };
+            RadBuildCtx ctx = q4_ctx(rank, 4);
+            ctx.max_tok = 8192;
+            ctx.max_mixed_tok = 2048;
+            REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, &meta, &ctx); }), RAD_OK);
+            qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+            REQUIRE(m.have_mtp);
+            REQUIRE(m.mtp.msp_ag != 0);
+            REQUIRE_EQ(m.pass_rows, (int64_t)2048);
+            CHECK_EQ(m.sp_agt != 0, decl == 1);
+            const int64_t HN = m.hccfg.hc * m.g.n_embd;
+            /* one trunk + history pair: (trunk list, history list, history's sp_agh offsets in order) */
+            struct Out { L t, h; std::vector<int64_t> h_agh; int64_t t_agt = 0, t_agh = 0; };
+            auto run = [&](int pfh, bool logits, bool drafting, bool other_step = false) {
+                Out o;
+                qwen4exp_fp8::fn4_sp_flag().store(2);
+                qwen4exp_fp8::fn4_pfh_flag().store(pfh);
+                qwen4exp_fp8::fn4_sproute_flag().store(1024);
+                auto pf = kit(b, {}, { 8192 }, 2048);
+                auto his = history_pass(b, *pf);
+                if (!logits) { pf->b.n_out = 0; pf->b.out_ids = nullptr; }
+                if (!drafting) { his->b.n_draft_out = 0; his->b.draft_out_ids = nullptr; }
+                if (other_step) his->b.step = pf->b.step + 1;   /* a head pass of another step than the transposed chunk's */
+                const auto v = run_passes(b, qwen4exp_fp8::step, { pf.get(), his.get() }, rank, 4);
+                qwen4exp_fp8::fn4_sproute_flag().store(0);
+                qwen4exp_fp8::fn4_pfh_flag().store(0);
+                qwen4exp_fp8::fn4_sp_flag().store(0);
+                CHECK_PASSES(b, v);
+                CHECK(v[0]->step_fail.empty());
+                CHECK(v[1]->step_fail.empty());
+                for (const RecIssue& i : v[0]->issues) {
+                    o.t.emplace_back(i.op, i.n);
+                    if (m.sp_agt && i.op == m.sp_agt) { ++o.t_agt; CHECK_EQ(i.n, (int64_t)8192 * HN); }
+                    if (i.op == m.sp_agh) ++o.t_agh;
+                }
+                for (const RecIssue& i : v[1]->issues) {
+                    o.h.emplace_back(i.op, i.n);
+                    if (i.op == m.sp_agh) { o.h_agh.push_back(i.opd.empty() ? -1 : i.opd[0].offset); CHECK_EQ(i.n, (int64_t)2048 * HN); }
+                }
+                rad_dev_free(m.pipe_cu_h, RAD_MEM_HOST_PINNED);
+                m.pipe_cu_h = nullptr;
+                m.pipe_cu_tried = false;
+                return o;
+            };
+            const Out o16 = run(16, false, false), g = run(48, false, false), o16d = run(16, false, true), f = run(48, false, true);
+            const Out l16 = run(16, true, false), l48 = run(48, true, false), x0 = run(0, false, false), x32 = run(32, false, false);
+            const Out s48 = run(48, false, false, true), s16 = run(16, false, false, true);
+            CHECK_EQ(o16.t_agt, (int64_t)0);
+            CHECK_EQ(o16.t_agh, (int64_t)4);            /* today: four gathers of a piece at the trunk's end */
+            CHECK(o16.h_agh.empty());
+            CHECK(l48.t == l16.t);                       /* a logits row: GTO not taken */
+            CHECK(x32.t == x0.t);                        /* GTO without OMS: not taken */
+            CHECK(l48.h == l16.h);
+            CHECK(x32.h == x0.h);
+            if (!decl) {                                 /* U: nothing declared, the bit a no-op */
+                CHECK(g.t == o16.t);
+                CHECK(g.h == o16.h);
+                CHECK(f.h == o16d.h);
+                CHECK(s48.h == s16.h);
+                continue;
+            }
+            /* S: MSP's pass, but of another step's number -> the fallback gathers too */
+            CHECK_EQ(s48.h_agh.size(), (size_t)4);
+            {
+                L rest;
+                for (const auto& x : s48.h) if (x.first != m.sp_agh) rest.push_back(x);
+                CHECK(rest == s16.h);
+            }
+            /* G: the trunk = o16's with the four sp_agh -> one sp_agt at the first's place */
+            CHECK_EQ(g.t_agt, (int64_t)1);
+            CHECK_EQ(g.t_agh, (int64_t)0);
+            {
+                L want;
+                bool put = false;
+                for (const auto& x : o16.t) {
+                    if (x.first == m.sp_agh) { if (!put) { want.emplace_back(m.sp_agt, (int64_t)8192 * HN); put = true; } continue; }
+                    want.push_back(x);
+                }
+                CHECK(g.t == want);
+            }
+            CHECK(g.h == o16.h);                         /* MSP's pass reads piece r: no gather of its own */
+            CHECK(g.h_agh.empty());
+            /* F: the replicated pass after a transposed chunk gathers every piece first, then runs as today */
+            CHECK(f.t == g.t);
+            REQUIRE_EQ(f.h_agh.size(), (size_t)4);
+            for (int64_t p = 0; p < 4; ++p) CHECK_EQ(f.h_agh[(size_t)p], p * 2048 * HN);
+            {
+                L rest;
+                size_t first_agh = f.h.size(), first_other = f.h.size();
+                for (size_t x = 0; x < f.h.size(); ++x) {
+                    if (f.h[x].first == m.sp_agh) { if (first_agh == f.h.size()) first_agh = x; continue; }
+                    if (first_other == f.h.size() && x > first_agh) first_other = x;
+                    rest.push_back(f.h[x]);
+                }
+                CHECK(rest == o16d.h);                   /* the gathers inserted, nothing else moved */
+                CHECK(first_agh < first_other);          /* ... before the head's own pass reads the wide stream */
+                CHECK(first_agh <= 2);                   /* right at the head step's start (after its cos / sin rows) */
+            }
+            fprintf(stderr, "    gto: rank %d: trunk %zu issues (4 x sp_agh -> 1 x sp_agt), MSP history pass %zu issues unchanged, "
+                            "fallback +4 gathers before a %zu-issue replicated pass\n", rank, g.t.size(), g.h.size(), o16d.h.size());
+        }
+    unsetenv("RADIANCE_FN4_GTO");
+    unsetenv("RADIANCE_FN4_MSP");
+    unsetenv("RADIANCE_FN4_SPSERIAL");
+    unsetenv("RADIANCE_FN4_SPHC");
+}
+
 /* qfn-on-ds lever MTD (Qwen loop round 45, QUEUE Q85; fn4 switch mtp_dec 0..3, RADIANCE_FN4_MTP_DEC): the MTP head's draft passes
  * in the trunk's decode forms. Flash-Next with E4M3 mixing and EXL3 experts, RADIANCE_FN4_BIDEC=1 and RADIANCE_FN4_X3GD_HI=32 at
  * declare, exl3_gd 1, four ranks: a 20-sequence decode step (one row each) with its history pass (20 rows, round 1 on every

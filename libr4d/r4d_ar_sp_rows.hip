@@ -282,22 +282,85 @@ __global__ void r4d_ar_ag_rows_kernel(T* __restrict__ buf, R4DArWidePeers<char, 
   if (tl) { __syncthreads(); r4d_ar_tl_stamp(tl, 3); }
 }
 
+// qfn-on-ds lever GTO (Qwen loop round 94, QUEUE Q190): the TRANSPOSE all-to-all over WS equal pieces of P = n_rows / WS rows,
+// raw words. Rank r holds its quarter of every piece -- rows p P + [r q, min((r + 1) q, P)), q = ceil(P / WS), the shard SP-hc
+// leaves after a step's last layer -- and pushes the quarter of piece p to rank p ONLY; every rank receives the peers' quarters
+// of its own piece. Each link carries one quarter each way (vs one quarter of EVERY piece in four all-gathers: 1/4 the bytes,
+// one launch, one handshake). The other pieces' rows are left as they were. The slot holds one quarter (q rows).
+template <typename T, int WS>
+__global__ void r4d_ar_tr_rows_kernel(T* __restrict__ buf, R4DArWidePeers<char, WS - 1> peers,
+                                      char* __restrict__ my_base, unsigned int* __restrict__ my_flags,
+                                      unsigned int* __restrict__ seq_ctrs, int n_rows, int rg,
+                                      long slot_stride_bytes, int rank, int drain, int acq, int pub,
+                                      long long* gate, unsigned int* gate_ctr, long long* tl_all = nullptr) {
+  constexpr int NPEERS = WS - 1;
+  const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+  __shared__ unsigned int s_seq, s_slot;
+  const long long gate_word = r4d_ar_link_word(gate, (unsigned int)tid);
+  r4d_ar_prio(acq);   /* fn4 PF prio */
+  r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
+  const unsigned int s = s_seq;
+  const int parity = (int)s_slot;
+  long long* const tl = tl_all ? tl_all + (size_t)b * R4D_AR_TL_WORDS : nullptr;   /* fn4 PF timeline */
+  r4d_ar_tl_stamp(tl, 0);
+  const int P = n_rows / WS;
+  const int q = (P + WS - 1) / WS;
+  const int sg = q * rg;
+  const int gpb = (sg + nb - 1) / nb;
+  const int gA = b * gpb;
+  const int gB = gA + gpb < sg ? gA + gpb : sg;
+
+  // ---- my quarter of piece `owner` to peer `owner` only
+  {
+    long g0; int ng;
+    sp_shard(rank, P, q, rg, g0, ng);
+    const int gM = gB < ng ? gB : ng;
+#pragma unroll
+    for (int p = 0; p < NPEERS; ++p) {
+      const int owner = peers.rank[p];
+      const T* src = buf + ((long)owner * P * rg + g0) * TI8_GROUP;
+      uint4* dst = (uint4*)(peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride_bytes);
+      for (int k = 4 * gA + tid; k < 4 * gM; k += nt)
+        r4d_ar_push16(dst + k, *reinterpret_cast<const uint4*>(src + (long)k * TI8_EPL), drain, acq);   /* fn4 PFF */
+    }
+  }
+  r4d_ar_push_end(acq);
+  r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub, tl ? tl + 1 : nullptr);
+  r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+
+  // ---- every peer's quarter of MY piece from the slot it pushed into mine
+  for (int p = 0; p < NPEERS; ++p) {
+    const int owner = peers.rank[p];
+    const char* base = my_base + ((size_t)parity * WS + owner) * (size_t)slot_stride_bytes;
+    long g0; int ng;
+    sp_shard(owner, P, q, rg, g0, ng);
+    T* dst = buf + ((long)rank * P * rg + g0) * TI8_GROUP;
+    const int gE = gB < ng ? gB : ng;
+    for (int k = 4 * gA + tid; k < 4 * gE; k += nt)
+      *reinterpret_cast<uint4*>(dst + (long)k * TI8_EPL) = ((const uint4*)base)[k];
+  }
+  if (tl) { __syncthreads(); r4d_ar_tl_stamp(tl, 3); }
+}
+
 // ---------------------------------------------------------------------------------- host side
-// `op` 0 the reduce-scatter (ti8), 1 the all-gather on the ti8 wire, 2 the all-gather raw, 3 the reduce-scatter raw.
+// `op` 0 the reduce-scatter (ti8), 1 the all-gather on the ti8 wire, 2 the all-gather raw, 3 the reduce-scatter raw,
+// 4 lever GTO's transpose (raw; n_rows = 4 equal pieces, the shard q = ceil(n_rows / 4 / 4)).
 template <int WS>
 static void sp_rows_launch(int op, const long* peer_scratch, const long* peer_flags, long my_scratch, long my_flags,
                            long seq_ctrs, long slot_stride_bytes, long buf, long n_rows, long row, long dtype,
                            long rank, long stream_i, long nblocks, long nthreads, long drain, long acq, long pub,
                            long gate, long gate_ctr, bool xpush = false, long tlp = 0) {
   constexpr int NPEERS = WS - 1;
-  const char* who = (op == 0 || op == 3) ? "sp rs" : "sp ag";
+  const char* who = (op == 0 || op == 3) ? "sp rs" : op == 4 ? "sp tr" : "sp ag";
   if (rank < 0 || rank >= WS) throw std::runtime_error(std::string(who) + ": rank out of range");
   if (dtype != 0 && dtype != 1) throw std::runtime_error(std::string(who) + ": only bf16/fp16 payloads");
   if (row <= 0 || row % TI8_GROUP) throw std::runtime_error(std::string(who) + ": the row must be whole 32-element groups");
   if (n_rows < WS) throw std::runtime_error(std::string(who) + ": fewer rows than ranks");
-  const long rg = row / TI8_GROUP, q = (n_rows + WS - 1) / WS, sg = q * rg;
+  if (op == 4 && (n_rows % WS || n_rows / WS < WS))
+    throw std::runtime_error(std::string(who) + ": the rows must be " + std::to_string(WS) + " equal pieces of >= " + std::to_string(WS) + " rows");
+  const long rg = row / TI8_GROUP, q = op == 4 ? (n_rows / WS + WS - 1) / WS : (n_rows + WS - 1) / WS, sg = q * rg;
   if (sg > 0x7fffffffL / 4) throw std::runtime_error(std::string(who) + ": shard too large");
-  const long need = (op == 2 || op == 3) ? sg * TI8_GROUP * 2 : (long)TI8_GROUP_BYTES * sg;
+  const long need = (op == 2 || op == 3 || op == 4) ? sg * TI8_GROUP * 2 : (long)TI8_GROUP_BYTES * sg;
   if (need > slot_stride_bytes)
     throw std::runtime_error(std::string(who) + ": slot stride " + std::to_string(slot_stride_bytes) +
                              " too small (needs " + std::to_string(need) + ")");
@@ -335,12 +398,14 @@ static void sp_rows_launch(int op, const long* peer_scratch, const long* peer_fl
     else if (op == 3 && xpush) r4d_ar_rs_rows_raw_kernel<__hip_bfloat16, WS, true><<<nb, nt, 0, st>>>(R4D_SP_ARGS(__hip_bfloat16));
     else if (op == 3) r4d_ar_rs_rows_raw_kernel<__hip_bfloat16, WS><<<nb, nt, 0, st>>>(R4D_SP_ARGS(__hip_bfloat16));
     else if (op == 1) r4d_ar_ag_rows_kernel<__hip_bfloat16, WS, false><<<nb, nt, 0, st>>>(R4D_SP_ARGS(__hip_bfloat16));
+    else if (op == 4) r4d_ar_tr_rows_kernel<__hip_bfloat16, WS><<<nb, nt, 0, st>>>(R4D_SP_ARGS(__hip_bfloat16));
     else r4d_ar_ag_rows_kernel<__hip_bfloat16, WS, true><<<nb, nt, 0, st>>>(R4D_SP_ARGS(__hip_bfloat16));
   } else {
     if (op == 0) r4d_ar_rs_rows_ti8_kernel<__half, WS><<<nb, nt, 0, st>>>(R4D_SP_ARGS(__half));
     else if (op == 3 && xpush) r4d_ar_rs_rows_raw_kernel<__half, WS, true><<<nb, nt, 0, st>>>(R4D_SP_ARGS(__half));
     else if (op == 3) r4d_ar_rs_rows_raw_kernel<__half, WS><<<nb, nt, 0, st>>>(R4D_SP_ARGS(__half));
     else if (op == 1) r4d_ar_ag_rows_kernel<__half, WS, false><<<nb, nt, 0, st>>>(R4D_SP_ARGS(__half));
+    else if (op == 4) r4d_ar_tr_rows_kernel<__half, WS><<<nb, nt, 0, st>>>(R4D_SP_ARGS(__half));
     else r4d_ar_ag_rows_kernel<__half, WS, true><<<nb, nt, 0, st>>>(R4D_SP_ARGS(__half));
   }
 #undef R4D_SP_ARGS
