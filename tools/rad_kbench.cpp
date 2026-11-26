@@ -2980,13 +2980,37 @@ int main(int argc, char** argv) {
                         if (!e) {
                             kf_draw_planes(kop[k], kf_weight_seed(kop[k], k), &pl);
                         } else {
-                            /* One rank of one: each selected plane is the whole plane. */
+                            /* One rank of one: each selected plane is the whole plane. tp8 loop P108 (--world N):
+                             * a sharded weight of an even split is this rank's span of it -- a ROW shard one run of the
+                             * plane's rows, a COL shard each plane row's run (the same bytes the loader cuts) */
                             for (int j = 0; j < wi->n_sel; ++j) {
                                 const RadFilePlane& fp = f.plane(*e, wi->sel[j]);
                                 const int64_t want =
                                     wi->sel_rows[j] *
                                     rad_enc_row_bytes(wi->enc.plane[wi->sel[j]].dtype,
                                                       wi->sel_cols[j]);
+                                const uint8_t* src0 = (const uint8_t*)f.data(fp);
+                                /* the part this rank declared: its span's index where the plugin named one (an even
+                                 * span [lo, hi) of width hi - lo), else its rank */
+                                int64_t part = rank;
+                                if (wi->shard_hi > wi->shard_lo)
+                                    part = wi->shard_lo % (wi->shard_hi - wi->shard_lo) ? -1
+                                                                                        : wi->shard_lo / (wi->shard_hi - wi->shard_lo);
+                                if (world > 1 && want > 0 && (int64_t)fp.bytes == want * world && part >= 0 && part < world &&
+                                    !wi->n_part_spans && (wi->decl.shard == RAD_SHARD_ROW ||
+                                                           (wi->decl.shard == RAD_SHARD_COL && wi->sel_rows[j] > 0 &&
+                                                            want % wi->sel_rows[j] == 0))) {
+                                    if (wi->decl.shard == RAD_SHARD_ROW) {
+                                        pl.emplace_back(src0 + part * want, src0 + (part + 1) * want);
+                                    } else {
+                                        const int64_t pr = wi->sel_rows[j], sb = want / pr, rb = sb * world;
+                                        std::vector<uint8_t> v((size_t)want);
+                                        for (int64_t r = 0; r < pr; ++r)
+                                            std::memcpy(v.data() + r * sb, src0 + r * rb + part * sb, (size_t)sb);
+                                        pl.push_back(std::move(v));
+                                    }
+                                    continue;
+                                }
                                 if ((int64_t)fp.bytes != want) {
                                     skipped_ops[o.op + "  ('" + wi->source + "' plane '" +
                                                 wi->enc.plane[wi->sel[j]].role + "' holds " +
