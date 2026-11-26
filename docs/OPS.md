@@ -1021,6 +1021,7 @@ as the weight's GEMM stored them and claims no form. It changes no value.
 | `index_topk` | `M`(range) `width` `topk` `ratio` `block`/opt | `score`, `keep`?, `positions` → `sel` |
 | `entry_store` | `M`(range) `n` `block_size` `dtype` `format`/opt | `x`, `page`, `cache`:inout |
 | `window_store` | `M`(range) `n` `block_size` `format`:str `dtype` | `x`, `slot_mapping`, `kv_cache`:inout (the fp8 window slot: e4m3 codes and a scale byte a block of 32, kv_store's slot rule) |
+| `add_fold4` | `M`(range) `n` `dtype` | `a`, `b`, `c`, `d` → `y` (y = (((0 + a) + b) + c) + d in f32 from +0, one rounding: an exact reduce-scatter's fold over four ranks' partials in one launch; y may be any input; tp8 loop P108c, lever RSA) |
 | `token_map` | `M`(range) `n_vocab` | `ids`, `table`w → `mapped` |
 | `bi_rowhash` | `M`(range) | `x` → `h` (debug, lever BI's tracer: a 64-bit fingerprint of each row's bytes as two i32, an order-free fold, so a function of the row's bytes alone; deepseek41 declares it only under RADIANCE_DS41_BITRACE) |
 | `stream_gate_add` | `M`(range) `n` `hc` `eps`:f64 `gate_eps`:f64 `dtype` | `h`, `k`, `v`, `w`w → `out` |

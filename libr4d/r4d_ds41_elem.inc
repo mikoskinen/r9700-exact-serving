@@ -105,6 +105,14 @@ static const RadConstraint cDs41WindowStore[] = {
     C_IN("format", "fp8_e4m3"), C_IN("dtype", "bf16"),
 };
 
+/* add_fold4 (tp8 loop P108c, lever RSA's fold): four partials' sum as reduce_scatter_rows folds them -- 0 + a + b + c + d in f32,
+ * one rounding -- in one launch. */
+static const RadParamSpec pDs41AddFold4[] = { P_INT("M"), P_INT("n"), P_STR("dtype") };
+static const RadOperandSpec oDs41AddFold4[] = {
+    { "a", RAD_OPD_IN, 0 }, { "b", RAD_OPD_IN, 0 }, { "c", RAD_OPD_IN, 0 }, { "d", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 },
+};
+static const RadConstraint cDs41AddFold4[] = { C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16") };
+
 static const RadParamSpec pDs41RouterScored[] = { P_INT("M"),           P_INT("n_expert"),
                                                   P_INT("top_k"),       P_INT("norm"),
                                                   P_F64("route_scale"), P_STR("score"),
@@ -366,6 +374,10 @@ static const RadConstraint cDs41PairQ[] = {
            "(NaN as 0) is inf, 0 if it is 0, else the least k with amax <= 448 2^k, at least -126; e = k + 127; code "
            "= fp8(v 2^-k) (RNE, saturating). A value reads back as e4m3(code) x 2^(e-127) in f32: exactly the stored "
            "bf16 where the row is quant_roundtrip(fp8_e4m3, ue8m0, 32) output (DeepSeek-V4.1's window key)."),
+    SCHEMA("add_fold4", pDs41AddFold4, oDs41AddFold4,
+           "y = (((0 + a) + b) + c) + d elementwise, accumulated in f32 in that order from +0 and rounded once to dtype "
+           "(to nearest even): the per-element fold of an exact reduce-scatter over four ranks' partials (ascending "
+           "source rank), in one launch. Row pitches are read off the operands; y may be any of a..d."),
     SCHEMA("router_scored_topk", pDs41RouterScored, oDs41RouterScored,
            "router_sigmoid_topk with the score function a required name: sigmoid, sqrtsoftplus "
            "(sqrt(softplus(logit)), softplus linear above 20) or softmax over all n_expert logits."),
@@ -501,6 +513,12 @@ static const RadConstraint cDs41PairQ[] = {
   "bf16 x, i32 slot mapping, the cache's bytes in bf16 slots", RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cDs41WindowStore), NOTUNE, nullptr, nullptr, r4d_rad_window_store, nullptr, nullptr, nullptr,
   r4d_shape_window_store },
+{ "add_fold4_bf16", "add_fold4", "elem",
+  "four bf16 partials summed from +0 in f32 in operand order, one rounding (an exact reduce-scatter's fold)",
+  "any M and n, row pitches read off the operands, y may alias an input; a thread an element",
+  "bf16 in and out, f32 arithmetic", RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cDs41AddFold4), NOTUNE, nullptr, nullptr, r4d_rad_add_fold4, nullptr, nullptr, nullptr,
+  r4d_shape_add_fold4 },
 { "router_scored_topk_f32", "router_scored_topk", "moe",
   "correction-bias routing over sigmoid, sqrt(softplus) or softmax scores",
   "single group, experts <= 512, top_k <= 32; one wave a row",
