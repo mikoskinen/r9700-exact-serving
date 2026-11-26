@@ -4157,6 +4157,52 @@ TEST(ekp_the_stager_keeps_the_early_layers_across_unarmed_passes) {
     CHECK(!st.has_early());
     for (int l = 0; l < kL; ++l) CHECK(at_home(l));
 
+    /* ---- mode 2: an armed pass past the early layers (a leader's tail part) keeps them too and stages none of its own
+     * at its end; one that starts inside them withdraws them; the next pass from the first routed layer adopts them ---- */
+    st.set_keep_early(2);
+    CHECK_EQ(st.keep_early(), 2);
+    st.set_next_prefill(true);
+    CHECK(st.begin_pass(&big));
+    run_from(0, false);
+    CHECK_OK(st.end_pass(compute));
+    CHECK(st.has_early());
+    const int64_t made2 = st.early_stats().made;
+    REQUIRE(lead == 3);                             /* op 7 = layer 3's attention: the first routed layer past the early ones */
+    CHECK(st.begin_pass(&big));
+    run_from(7, false);
+    for (int l = 0; l < lead; ++l) CHECK(at_home(l));   /* the tail-like pass never reads them */
+    CHECK_OK(st.end_pass(compute));
+    CHECK_EQ(st.early_stats().kept_armed, (int64_t)1);
+    CHECK_EQ(st.early_stats().made, made2);         /* no early layers of its own */
+    CHECK(st.has_early());
+    CHECK(!st.begin_pass(&small));                  /* and a decode pass after it */
+    CHECK(st.has_early());
+    {
+        const uint64_t layers2 = m.stats().stage_layers;
+        st.set_next_prefill(false);
+        CHECK(st.begin_pass(&big));
+        for (int l = 0; l < lead; ++l) { CHECK(in_ring(l)); CHECK(copies_hold_the_pool(l)); }
+        bool resync = false;
+        CHECK_OK(st.before_op(0, compute, &resync));
+        CHECK_EQ(m.stats().stage_layers, layers2);  /* adopted: not copied again */
+        CHECK_OK(st.after_op(0, compute));
+        run_from(1, true);
+        CHECK_OK(st.end_pass(compute));
+        CHECK_EQ(st.early_stats().adopted, (int64_t)2);
+    }
+    st.set_next_prefill(true);                      /* a pass that starts inside the early layers withdraws them */
+    CHECK(st.begin_pass(&big));
+    run_from(0, false);
+    CHECK_OK(st.end_pass(compute));
+    const int64_t drop2 = st.early_stats().drop_armed;
+    st.set_next_prefill(false);
+    CHECK(st.begin_pass(&big));
+    run_from(5, false);
+    CHECK_OK(st.end_pass(compute));
+    CHECK_EQ(st.early_stats().drop_armed, drop2 + 1);
+    CHECK(!st.has_early());
+    for (int l = 0; l < kL; ++l) CHECK(at_home(l));
+
     /* ---- mode 0: today's rule -- the first unarmed pass withdraws them and the next pass copies them again ---- */
     st.set_keep_early(0);
     st.set_next_prefill(true);
@@ -4181,8 +4227,8 @@ TEST(ekp_the_stager_keeps_the_early_layers_across_unarmed_passes) {
     }
     run_from(1, true);
     CHECK_OK(st.end_pass(compute));
-    CHECK_EQ(st.early_stats().adopted, (int64_t)1);
-    CHECK(st.early_text(0).find("adopted by the next armed pass 1 times") != std::string::npos);
+    CHECK_EQ(st.early_stats().adopted, (int64_t)2);
+    CHECK(st.early_text(0).find("adopted by the next armed pass 2 times") != std::string::npos);
     CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
     CHECK_OK(rad_stream_sync(m.transfer_stream()));
     rad_stream_destroy(compute);
