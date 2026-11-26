@@ -124,10 +124,10 @@ static int64_t kv_tokens_env() {
 /* VRAM audit 26.11.: the one-sequence floor's slack over the exact pool (kv_one above; read at each call) */
 static int64_t kv_one_slack_mib() {
     const char* v = std::getenv("RADIANCE_KV_ONE_SLACK_MIB");
-    if (!v || !*v) return 8;
+    if (!v || !*v) return 32;
     char* end = nullptr;
     const long long n = std::strtoll(v, &end, 10);
-    return end && !*end && n >= 0 && n <= 1024 ? (int64_t)n : 8;
+    return end && !*end && n >= 0 && n <= 1024 ? (int64_t)n : 32;
 }
 
 /* VRAM audit 26.11. (RADIANCE_VRAM_TRACE=1, log only): every card's free VRAM (the driver's counter) at each bringup milestone,
@@ -2584,8 +2584,9 @@ int Engine::plan() {
                 /* VRAM audit 26.11. (pair 13:20: the follower's carve paged 1,044,404 of 1,048,576 tokens from the exact pool):
                  * the pool the carve gets is smaller than the one sized here by the weights' MiB round-up taken from the cache,
                  * the MiB truncation and lever KVP's trim for VRAM the budget did not see (RADIANCE_KV_PLACED: ~3 MiB a card at
-                 * START 14), so the floor carries kKvOneSlackMiB more (RADIANCE_KV_ONE_SLACK_MIB=0..1024 overrides; 8 MiB
-                 * = ~50k tokens of index keys + maps at 166 B a token) */
+                 * START 14), so the floor carries kKvOneSlackMiB more (RADIANCE_KV_ONE_SLACK_MIB=0..1024 overrides; 32 MiB
+                 * = ~200k tokens of index keys + maps at 166 B a token; the pair's follower came out 4-8k tokens = ~1.3 MiB
+                 * short of RADIANCE_KV_TOKENS without slack, COORD 13:52, after KVP gave back ~3 MiB a card) */
                 if (need >= 0) f.kv_one = (need + kv_one_slack_mib()) * MiB;
                 if (kvt > 0 && r->index == 0)
                     RAD_INFO("VRAM budget: RADIANCE_KV_TOKENS=%lld (VRAM audit 26.11.): the KV floor is the pool that pages %lld "
