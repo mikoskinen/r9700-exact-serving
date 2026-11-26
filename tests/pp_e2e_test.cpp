@@ -3018,6 +3018,76 @@ TEST(r109_fol_arena_switch_is_named_and_serves_one_process_tokens) {
     }
 }
 
+/* tp8 loop D151 (lever ALH, fn4 arena_hold H / RADIANCE_ARENA_ALH_MS=H at start, DECODE round 122): the activation arena's loan to the
+ * expert slab regrows H ms after the last larger step whose prompt does not continue. The llama stand-in has no expert slab (the
+ * arena has one level and lends nothing: arena_tick returns before the floor rule), so the claims here are the wiring and the
+ * answers -- the switch is the leader's (POST taken, GET reports it, the follower's peer switches never carry it, a value past
+ * 60000 refused by name), and at W(1,3) 1 / 2 / 3 lanes and W(2,4) 2 lanes the lane set beside the switch, POSTed before the
+ * first request, is one process's tokens; the KL recordings at 2 and 3 lanes with RADIANCE_ARENA_ALH_MS=1 on the leader (the
+ * switch's start value) are one process's. The floor rule itself is pp_switch_test's (fn4::alh_hold_ns); the loan line and the
+ * regrows run only on a tiered MoE node (cards: 'activation arena loan (lever ALH' on the leader, the live lines' experts vram). */
+TEST(d151_arena_hold_is_the_leaders_switch_and_serves_one_process_tokens) {
+    REQUIRE(world().ok);
+    tiny::TempDir d("pp_alh");
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", { "--max-num-seqs", "6" }));
+        ref = lane_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    struct Arm { int lanes; const char* cut; int hold; };
+    for (const Arm a : { Arm{ 1, "1,3", 1 }, Arm{ 2, "1,3", 100 }, Arm{ 3, "1,3", 1 }, Arm{ 2, "2,4", 1 } }) {
+        Serving sv;
+        REQUIRE(sv.start(a.cut, lane_shape(a.lanes), kSplitEnv));
+        std::string out;
+        Call c;
+        int st = c.send(sv.port, "/admin/fn4", json{ { "arena_hold", a.hold } }.dump()) ? c.read(&out) : -1;
+        CHECK_EQ(st, 200);
+        Call c2;
+        st = c2.send(sv.port, "/admin/fn4", json{ { "arena_hold", 60001 } }.dump()) ? c2.read(&out) : -1;
+        CHECK_EQ(st, 400);
+        CHECK(out.find("arena_hold takes 0 (today") != std::string::npos);
+        const std::vector<std::vector<int32_t>> got = lane_set(sv.port);
+        int differ = 0;
+        for (size_t k = 0; k < ref.size() && k < got.size(); ++k) differ += got[k] != ref[k];
+        CHECK_EQ(got.size(), ref.size());
+        CHECK_EQ(differ, 0);
+        Call g;
+        bool rep = false;
+        if (g.send(sv.port, "/admin/fn4", "")) {
+            st = g.read(&out);
+            const json j = json::parse(out, nullptr, false);
+            rep = st == 200 && j.is_object() && j["switches"].value("arena_hold", -9) == a.hold && j.contains("peer") &&
+                  j["peer"].contains("switches") && !j["peer"]["switches"].contains("arena_hold");
+            if (!rep) fprintf(stderr, "    GET /admin/fn4: %d %s\n", st, out.substr(0, 600).c_str());
+        }
+        CHECK(rep);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        CHECK(sv.lead.output().find("arena_hold=" + std::to_string(a.hold)) != std::string::npos);   /* the leader applied it */
+        CHECK(sv.fol.output().find("arena_hold") == std::string::npos);                               /* never the follower's */
+        fprintf(stderr, "    D151 W(%s) %d lane(s), arena_hold %d: %d of %zu sequences differ from one process\n", a.cut, a.lanes,
+                a.hold, differ, ref.size());
+    }
+    /* the KL recordings (every scored position's log-probabilities), the switch at its start value */
+    const std::string rec = record_single(d / "single", { "--max-num-seqs", "6" });
+    REQUIRE(!rec.empty());
+    for (const int lanes : { 2, 3 }) {
+        const std::string out = d / ("pp-" + std::to_string(lanes));
+        const std::vector<std::string> lenv = cat(kSplitEnv, { "RADIANCE_ARENA_ALH_MS=1" });
+        const PipeRun pr = record_pipeline(out, "1,3", kSplitEnv, lane_shape(lanes), lane_shape(lanes), lenv);
+        CHECK_EQ(pr.leader, 0);
+        CHECK_EQ(pr.follower, 0);
+        std::string why;
+        const bool same = pr.leader == 0 && same_recording(rec, out, &why);
+        fprintf(stderr, "    D151 W(1,3) %d lanes, leader RADIANCE_ARENA_ALH_MS=1: recording %s\n", lanes, same ? "identical" : why.c_str());
+        CHECK(same);
+    }
+}
+
 /* tp8 dev D8 (RADIANCE_PP_NODE_IDLE=1 on both nodes): a cold multi-chunk prompt and its decode at 2 lanes, W(0,2) and
  * W(1,3), serve one process's tokens, and each node prints its node-idle line for the run at stop -- parts read from
  * their events (none dropped or unread), rank 0's receives of the other node's crossing counted (the leader's X2, the

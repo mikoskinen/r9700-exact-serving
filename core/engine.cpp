@@ -2625,6 +2625,8 @@ static int stage_mixed_mode() {
     return mode;
 }
 
+static uint64_t arena_hold_ns();   /* below: RADIANCE_ARENA_HOLD_MS (lever ALH's keep_more reads it) */
+
 int Engine::arena_step(const RadBatch* b) {
     if (arena_rows_.size() <= 1 || !b) return RAD_OK;
     /* An encoder pass needs the full plan: its activations are sized by the pass, and a plugin
@@ -2650,11 +2652,19 @@ int Engine::arena_step(const RadBatch* b) {
     const int level = arena_level(need);
     const uint64_t now = rad_mono_ns();
     arena_last_ = arena_rows_[(size_t)level];
-    if (arena_last_ >= arena_floor_) { arena_floor_ = arena_last_; arena_floor_ns_ = now; }
     /* Whether the next step continues a prompt, so the stager stages its first layers at this
      * step's end. Never for a step issued ahead (a decode step whose plan the scheduler does not
      * hold). */
     const bool more = b->phase != RAD_PHASE_DECODE && lsched().prefill_continues();
+    if (arena_last_ >= arena_floor_) {
+        /* lever ALH (tp8 loop D151): a floor a continuing prompt set stays a continuing prompt's while steps of its level come
+         * within today's hold (a newcomer's step between two chunks does not shorten the chunks' hold) */
+        const bool keep_more = arena_floor_more_ && arena_last_ == arena_floor_ && now - arena_floor_more_ns_ <= arena_hold_ns();
+        if (more) arena_floor_more_ns_ = now;
+        arena_floor_more_ = more || keep_more;
+        arena_floor_ = arena_last_;
+        arena_floor_ns_ = now;
+    }
     /* A mixed step (decode rows [0, n_tok_decode)) is staged only where RADIANCE_STAGE_MIXED allows
      * (stage_mixed_mode). */
     const int smode = stage_mixed_mode();
@@ -2690,6 +2700,7 @@ int Engine::arena_step(const RadBatch* b) {
                         "%s", r->index, (long long)b->n_tok, rad_strerror(st));
                 return st;
             }
+            if (r.get() == ranks_[0].get()) ++alh_recalls_;   /* lever ALH's line (tp8 loop D151) */
         }
         RAD_TRY(r->ctx.set_level(level));
         /* The full plan lends nothing, so its top (the staging region) is the step's ring; the
@@ -2763,9 +2774,46 @@ static uint64_t arena_hold_ns() {
     return ns;
 }
 
+/* Lever ALH (tp8 loop D151, fn4 arena_hold H, DECODE round 122): the floor a step whose prompt does not continue set falls H ms
+ * after it, not after RADIANCE_ARENA_HOLD_MS -- on the MXFP4 pair a 1.0-1.6k-row BG newcomer's step recalls 1-2 GiB a rank of the
+ * leader's slab and the 2 s hold after each of its head / tail releases kept the slab cut 71-77 % of a c16 / c32 cell (START 48),
+ * while the leader's decode lane step follows the slab (c32 58 ms full, 78 / 88-98 ms cut by ~1 / ~2 GiB). A floor a continuing
+ * prompt set keeps today's hold. 0: today's hold for every floor. Placement only: a regrow's fills wait on the compute gate
+ * (Mover::promote_to / record_gate), so no queued pass of the larger level is overwritten; a recall drains both streams.
+ * The loan line (every mode, rank 0, at most once a minute while steps run): the time at each loan, regrows and recalls. */
+void Engine::alh_note(uint64_t now_ns) {
+    if (ranks_.empty()) return;
+    const int64_t loan = ranks_[0]->mover.loan(Mover::kLendArena);
+    if (alh_last_ns_ && alh_loan_ >= 0 && now_ns > alh_last_ns_) alh_ns_[alh_loan_] += now_ns - alh_last_ns_;
+    alh_last_ns_ = now_ns;
+    alh_loan_ = loan;
+    if (!alh_line_ns_) { alh_line_ns_ = now_ns; return; }
+    if (now_ns - alh_line_ns_ < 60ull * 1000000000ull) return;
+    uint64_t tot = 0;
+    double mean = 0.0;
+    for (const auto& kv : alh_ns_) { tot += kv.second; mean += (double)kv.first * (double)kv.second; }
+    if (tot > 0 && (alh_ns_.size() > 1 || alh_regrows_ + alh_recalls_ > 0)) {
+        std::string by;
+        for (auto it = alh_ns_.rbegin(); it != alh_ns_.rend(); ++it)
+            by += fmt("%s%.2f GiB %.0f %%", by.empty() ? "" : ", ", (double)it->first / (double)(1ll << 30),
+                      100.0 * (double)it->second / (double)tot);
+        const int sw = fn4::arena_hold();
+        RAD_INFO("activation arena loan (lever ALH, tp8 loop D151; fn4 arena_hold %d = %s): rank 0 over the last %.0f s: lent %s "
+                 "(mean %.2f GiB); %lld regrows, %lld recalls (each drains both streams)",
+                 sw, sw > 0 ? fmt("%d ms after a step whose prompt does not continue", sw).c_str()
+                            : fmt("today's %llu ms", (unsigned long long)(arena_hold_ns() / 1000000ull)).c_str(),
+                 (double)tot / 1e9, by.c_str(), mean / (double)tot / (double)(1ll << 30), (long long)alh_regrows_,
+                 (long long)alh_recalls_);
+    }
+    alh_ns_.clear();
+    alh_regrows_ = alh_recalls_ = 0;
+    alh_line_ns_ = now_ns;
+}
+
 void Engine::arena_tick(uint64_t now_ns) {
     if (arena_rows_.size() <= 1) return;
-    if (arena_last_ < arena_floor_ && now_ns - arena_floor_ns_ > arena_hold_ns()) {
+    if (arena_last_ < arena_floor_ &&
+        now_ns - arena_floor_ns_ > fn4::alh_hold_ns(fn4::arena_hold(), arena_floor_more_, arena_hold_ns())) {
         arena_floor_ = arena_last_;
         arena_floor_ns_ = now_ns;
     }
@@ -2774,9 +2822,10 @@ void Engine::arena_tick(uint64_t now_ns) {
         const int64_t want = r->arena_lent[(size_t)level];
         if (want <= r->mover.loan(Mover::kLendArena)) continue;
         if (rad_dev_set(r->device) < 0) continue;
+        if (r.get() == ranks_[0].get()) ++alh_regrows_;   /* lever ALH's line (tp8 loop D151) */
         /* Lever EKP (tp8 loop D148): kept early layers leave the ring before the loan can place slab units there (every
          * rank thread is parked; the lend's copies queue behind the early ones on the mover's stream) */
-        if (r->stager.keep_early() == 1 && r->stager.has_early()) r->stager.drop_early();
+        if (r->stager.keep_early() != 0 && r->stager.has_early()) r->stager.drop_early();   /* modes 1 AND 2 (tp8 loop D151 fix) */
         (void)r->mover.set_loan(Mover::kLendArena, want);
     }
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
@@ -2790,6 +2839,7 @@ void Engine::arena_tick(uint64_t now_ns) {
             RAD_INFO("%s", ranks_[0]->stager.early_text(ranks_[0]->index).c_str());
         }
     }
+    alh_note(now_ns);   /* lever ALH's loan line (tp8 loop D151; log only, every mode) */
 }
 
 /* ------------------------------------------------------------------ the idle-tier tick */

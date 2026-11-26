@@ -1290,6 +1290,7 @@ private:
      * while, so a run of prefill chunks does not refill and recall the slab between chunks. */
     int  arena_step(const RadBatch* b);
     void arena_tick(uint64_t now_ns);
+    void alh_note(uint64_t now_ns);   /* lever ALH's loan line (tp8 loop D151) */
     int  arena_level(int64_t rows) const;
     std::vector<int64_t> arena_rows_;
     /* tp8 loop R109 (lever FAL, RADIANCE_PP_FOL_ARENA=bits at a follower's start; 0 / unset = today: the follower's passes
@@ -1352,6 +1353,14 @@ private:
     int64_t  arena_floor_ = 0;
     int64_t  arena_last_ = 0;
     uint64_t arena_floor_ns_ = 0;
+    /* lever ALH (tp8 loop D151, fn4 arena_hold): whether the floor was set by a step whose prompt continues (that floor keeps today's
+     * hold), when such a step last set it, and the loan line's sums for rank 0 (arena_tick): ns at each loan value since the last line,
+     * regrows and recalls since then */
+    bool     arena_floor_more_ = false;
+    uint64_t arena_floor_more_ns_ = 0;
+    std::map<int64_t, uint64_t> alh_ns_;
+    uint64_t alh_last_ns_ = 0, alh_line_ns_ = 0;
+    int64_t  alh_loan_ = -1, alh_regrows_ = 0, alh_recalls_ = 0;
     /* lever EKP (tp8 loop D148): the counters line's last sum and time (arena_tick) */
     int64_t  ekp_line_sig_ = 0;
     uint64_t ekp_line_ns_ = 0;
