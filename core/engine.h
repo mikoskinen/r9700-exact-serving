@@ -510,9 +510,15 @@ private:
     uint64_t   pie_since_ = 0;            /* the current idle stretch's start (0: work in flight) */
     bool       pie_on_ = false;           /* the body is in from an idle entry, not yet adopted */
     const char* prb_copy_what_ = nullptr; /* the swap whose copy line is still to be read on rank 0 */
-    struct PieAcc { int64_t enters = 0, adopted = 0, left = 0, topup_units = 0, copy_lines = 0; double copy_ms = 0, copy_gib = 0; } pie_acc_;
+    struct PieAcc { int64_t enters = 0, adopted = 0, left = 0, topup_units = 0, copy_lines = 0, untimed = 0; double copy_ms = 0, copy_gib = 0; } pie_acc_;
     int        prb_idle_tick(uint64_t now);
     void       prb_copy_line();
+    /* Lever PEL (tp8 loop P133, RADIANCE_PP_PRB_EARLY_LEAVE=1 on the leader with RADIANCE_PP_PRB=1): the leader leaves right behind the
+     * last chunk's HEAD (its issue returned; the restore copies gated behind the head's kernels) instead of at that chunk's tail
+     * release, so the tail layers' victims land during the follower's last pass. */
+    bool       pel_on_ = false;
+    int64_t    pel_n_ = 0;
+    int        prb_head_issued(const RadBatch* b);
     int        prb_tick_settle();
     /* Review F2 / F3: the follower's count of the leader's switch requests it took (fn4::follow);
      * the leader's ask of the follower (fn4::set_peer_check), one at a time. */

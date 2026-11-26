@@ -4875,6 +4875,14 @@ int Engine::prb_bringup() {
     if (pe && *pe && !pie_idle_ns_)
         RAD_WARN("RADIANCE_PP_PRB_IDLE_MS=%s: lever PIE stays off (%s)", pe,
                  pp_follower() ? "a follower enters with the leader's frames" : "not 1 .. 600000 ms");
+    const char* le = std::getenv("RADIANCE_PP_PRB_EARLY_LEAVE");
+    pel_on_ = !pp_follower() && le && !std::strcmp(le, "1");
+    if (le && *le && std::strcmp(le, "0") && !pel_on_)
+        RAD_WARN("RADIANCE_PP_PRB_EARLY_LEAVE=%s: lever PEL stays off (%s)", le,
+                 pp_follower() ? "a follower leaves behind its last pass" : "not 0 or 1");
+    if (pel_on_)
+        RAD_INFO("lever PEL (RADIANCE_PP_PRB_EARLY_LEAVE=1, tp8 loop P133): the body leaves right behind the prompt's last head "
+                 "(the victims' restore gated behind its kernels), not at that chunk's tail release");
     if (pie_idle_ns_)
         RAD_INFO("lever PIE (RADIANCE_PP_PRB_IDLE_MS=%s, tp8 loop P132): after %s ms with nothing in flight the body enters ahead "
                  "of the next prompt; the next head release keeps it for a long prompt's body pass (PRB's rule; the units the "
@@ -4890,7 +4898,15 @@ void Engine::prb_copy_line() {
     int64_t bytes = 0;
     Rank& r0 = *ranks_[0];
     if (rad_dev_set(r0.device) < 0) return;
-    if (!r0.mover.prb_copy_time(&ms, &bytes)) return;
+    const int got = r0.mover.prb_copy_time(&ms, &bytes);
+    if (got == 0) return;
+    if (got < 0) {   /* the marks landed but the backend did not time them: say so once */
+        if (!pie_acc_.untimed++)
+            RAD_WARN("lever PRB: the %s's copy marks on rank 0's transfer stream landed but could not be timed (%s); no copy "
+                     "lines from here on are counted, not printed (tp8 loop P132)", prb_copy_what_, rad_dev_last_error());
+        prb_copy_what_ = nullptr;
+        return;
+    }
     const double gib = (double)bytes / (double)(1ull << 30);
     ++pie_acc_.copy_lines;
     pie_acc_.copy_ms += ms;
@@ -5045,6 +5061,15 @@ int Engine::prb_leave(const char* why) {
     pie_on_ = false;
     prb_copy_what_ = "leave";
     return RAD_OK;
+}
+
+/* Lever PEL (leader): from lane_head once the ranks have issued the head (every rank parked again). The step whose tail release
+ * would leave (prb_exit_step_: the prompt's last chunk) leaves now instead; prompt_swap's gate is recorded on each rank's compute
+ * stream after the head's kernels, so the restore copies start when the head is done, not when the tail is released. */
+int Engine::prb_head_issued(const RadBatch* b) {
+    if (!b || !pel_leaves_at_head(pel_on_, prb_on_, b->draft_pass, prb_exit_step_, b->step)) return RAD_OK;
+    ++pel_n_;
+    return prb_leave(fmt("lever PEL: behind step %d's head, the prompt's last chunk; %lld so far", b->step, (long long)pel_n_).c_str());
 }
 
 /* Leader, from prepare_release (every rank parked). Head releases (switches) decide; the tail release of the step that

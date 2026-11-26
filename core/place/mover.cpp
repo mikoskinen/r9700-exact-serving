@@ -2526,15 +2526,15 @@ bool Mover::prb_pooled(int32_t u) const {
     return us.tier == Tier::HostPinned && us.slab_slot < 0 && us.pool_slot >= 0 && !unit_in_flight(u);
 }
 
-bool Mover::prb_copy_time(float* ms, int64_t* bytes) {
-    if (!prb_t_live_ || !prb_t0_ || !prb_t1_) return false;
-    if (rad_event_query(prb_t1_) != 1) return false;
+int Mover::prb_copy_time(float* ms, int64_t* bytes) {
+    if (!prb_t_live_ || !prb_t0_ || !prb_t1_) return 0;
+    if (rad_event_query(prb_t1_) != 1) return 0;
     prb_t_live_ = false;
     float v = 0.0f;
-    if (rad_event_elapsed_ms(prb_t0_, prb_t1_, &v) < 0) return false;
+    if (rad_event_elapsed_ms(prb_t0_, prb_t1_, &v) < 0) return -1;
     if (ms) *ms = v;
     if (bytes) *bytes = prb_t_bytes_;
-    return true;
+    return 1;
 }
 
 void Mover::prb_settle() {

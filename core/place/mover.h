@@ -732,9 +732,10 @@ public:
     bool     prb_pooled(int32_t u) const;
     int64_t  prb_keep_bytes() const { return tk_keep_bytes_; }
     /* Lever PIE's copy line (tp8 loop P132): the last prompt_swap's copies timed on the transfer stream (a mark after
-     * the gate's wait, one after the last copy list) with their bytes. True once per swap that copied something, when
-     * both marks have passed and the backend timed them; a later swap before the read replaces the marks. */
-    bool     prb_copy_time(float* ms, int64_t* bytes);
+     * the gate's wait, one after the last copy list) with their bytes. 1 once per swap that copied something, when both
+     * marks have passed and the backend timed them (-1 once if it could not time them); a later swap before the read
+     * replaces the marks. */
+    int      prb_copy_time(float* ms, int64_t* bytes);   /* 1 read, 0 not yet (or no swap to read), -1 landed but not timed */
 
     /* Where a unit's bytes are right now, as a device-visible address, or null for a file-tier
      * unit that has not been staged. */

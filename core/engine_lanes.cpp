@@ -1001,6 +1001,8 @@ int Engine::lane_head(int lane, const RadBatch* b) {
     barrier_->arrive_and_wait();      /* release the ranks */
     barrier_->arrive_and_wait();      /* and wait for them */
     if (sai && lane >= 0 && lane < RAD_PP_MAX_LANES) pph_issued_ns_[lane] = rad_mono_ns();   /* tp8 loop D91: D60's 'issued' */
+    if (prb_mode_)   /* lever PEL (tp8 loop P133): the prompt's last head is issued, the body may leave now */
+        if (const int pl = prb_head_issued(b); pl < 0) return pl;
     if (pp_ni_) pp_ni_->end();
     if (hiss_want_) {   /* tp8 loop D37: 'hiss' = rank 0's run_step entry .. return (the release is the 'head' stamp's t0) */
         hiss_want_ = false;

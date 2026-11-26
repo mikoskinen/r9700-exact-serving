@@ -37,6 +37,12 @@ inline bool pie_idle_enters(uint64_t idle_ns, uint64_t since, uint64_t now, bool
     return idle_ns > 0 && since > 0 && !prb_on && now >= since && now - since >= idle_ns;
 }
 
+/* Lever PEL (tp8 loop P133, RADIANCE_PP_PRB_EARLY_LEAVE=1): the leader leaves behind the head of the step whose tail release
+ * would leave (prb_exit_step_, the prompt's last chunk; -1 = none), not at that tail release. Draft passes never decide. */
+inline bool pel_leaves_at_head(bool pel_on, bool prb_on, int draft_pass, int exit_step, int step) {
+    return pel_on && prb_on && draft_pass == 0 && exit_step >= 0 && step == exit_step;
+}
+
 /* RADIANCE_PP_PRB_IDLE_MS: unset, empty, 0 or not a whole number in 1 .. 600000 = off (0); else the milliseconds in ns. */
 inline uint64_t pie_parse_ms(const char* e) {
     if (!e || !*e) return 0;
