@@ -3227,8 +3227,19 @@ struct PskPlan {
  * (g_psk_taken: the leader's head -> tail window, any other reader) */
 static constexpr int kPskPlans = 64;
 static PskPlan g_psk_plans[kPskPlans];
-static PskPlan& psk_slot(int step) { return g_psk_plans[(unsigned)step % (unsigned)kPskPlans]; }
-static std::atomic<long long> g_psk_taken{0};
+/* review round 2 R2-D: RADIANCE_DS41_PSK_SLOTS=N (1 .. 64; unset = 64) -- fewer slots, to force collisions in a proof run (with the
+ * core's per-pass hand-over: none read; with RADIANCE_PP_CHAIN_TEST_PSK_ONCE=1, its negative control: some) */
+static int psk_nslots() {
+    static const int n = [] {
+        const char* v = std::getenv("RADIANCE_DS41_PSK_SLOTS");
+        const int k = v && *v ? std::atoi(v) : kPskPlans;
+        return k >= 1 && k <= kPskPlans ? k : kPskPlans;
+    }();
+    return n;
+}
+static PskPlan& psk_slot(int step) { return g_psk_plans[(unsigned)step % (unsigned)psk_nslots()]; }
+static std::atomic<long long> g_psk_taken{0}, g_psk_taken_steps{0};
+static std::atomic<int> g_psk_taken_last{-1};   /* R2-D: a step counted once (its ranks and passes read the slot several times) */
 static int64_t psk_cone(int64_t n_layer, int64_t window, int64_t l) { return kPskBase + (n_layer - 1 - l) * window; }
 static int64_t psk_kv_cone(int64_t n_layer, int64_t window, int64_t l) { return psk_cone(n_layer, window, l); }
 /* The rows a prefill segment of `n` rows runs at a layer of cone C, its next target `ahead` rows past its end. */
@@ -3241,9 +3252,13 @@ static int64_t psk_rows(int64_t C, int32_t ahead, int64_t n) {
 static const PskPlan* psk_hint(const RadBatch* b) {
     if (!b || b->draft_pass != 0 || b->step < 0) return nullptr;
     const PskPlan& p = psk_slot(b->step);
-    if (p.step > b->step && g_psk_taken.fetch_add(1, std::memory_order_relaxed) < 4)   /* review F2: a newer step took the slot */
-        fprintf(stderr, "radiance: deepseek41: lever PSK design 2: VIRHE step %d's plan slot was taken by step %d before this pass "
-                        "(%d slots): the pass runs without a plan\n", b->step, p.step, kPskPlans);
+    if (p.step > b->step) {   /* review F2: a newer step took the slot */
+        if (g_psk_taken_last.exchange(b->step, std::memory_order_relaxed) != b->step)
+            g_psk_taken_steps.fetch_add(1, std::memory_order_relaxed);
+        if (g_psk_taken.fetch_add(1, std::memory_order_relaxed) < 4)
+            fprintf(stderr, "radiance: deepseek41: lever PSK design 2: VIRHE step %d's plan slot was taken by step %d before this pass "
+                            "(%d slots): the pass runs without a plan\n", b->step, p.step, psk_nslots());
+    }
     return p.step >= 0 && p.step == b->step ? &p : nullptr;
 }
 /* A prefill sequence's `ahead`: the plan's, else design 1's (0) under ds41_psk >= 1, else no cut. */
@@ -15719,7 +15734,7 @@ extern "C" int rad_psk_stats(long long* out, int n) {
     out[12] = g_cr_rows_skip.load(std::memory_order_relaxed);
     out[13] = g_cr_chains.load(std::memory_order_relaxed);
     out[14] = g_cr_mixed.load(std::memory_order_relaxed);
-    out[15] = 0;
+    out[15] = g_psk_taken_steps.load(std::memory_order_relaxed);   /* review round 2 R2-D: steps whose slot a newer step took */
     return 16;
 }
 
