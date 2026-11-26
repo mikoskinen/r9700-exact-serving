@@ -2,6 +2,7 @@
 #include "place/stager.h"
 
 #include <algorithm>
+#include <cstdio>
 
 namespace rad {
 
@@ -318,12 +319,29 @@ bool PrefillStager::begin_pass(const RadBatch* b) {
         sp_.stream_rows += b->n_tok;
     }
     if (!armed_) {
-        withdraw_early();
+        /* Lever EKP (tp8 loop D148): mode 1 publishes the early layers home and keeps their copies */
+        if (keep_early_ == 1 && n_early_ > 0) {
+            hide_early();
+            ++es_.kept;
+        } else {
+            if (n_early_ > 0) ++es_.drop_unarmed;
+            withdraw_early();
+        }
         return false;
     }
     if (want_ != base_) {
+        if (n_early_ > 0) ++es_.drop_rebase;
         withdraw_early();
         rebase_ = true;
+    } else if (n_early_ > 0) {
+        /* Lever EKP: kept early layers are published at their copies again before this pass's tables are written, as
+         * today's are still published when the next armed pass begins; its first op adopts or withdraws them. */
+        for (int32_t i : ring_order_) {
+            Place& p = place_[i];
+            if (p.retired || !p.hidden) continue;
+            mover_->republish_staged(p.staged, p.dst);
+            p.hidden = false;
+        }
     }
     first_op_ = true;
     next_ = 0;
@@ -365,12 +383,55 @@ void PrefillStager::withdraw_early() {
     n_early_ = 0;
 }
 
+/* Lever EKP: the early layers' units published at their pool slots; the copies stay where they are. */
+void PrefillStager::hide_early() {
+    for (int32_t i : ring_order_) {
+        Place& p = place_[i];
+        if (p.retired || p.hidden) continue;
+        mover_->unstage_units(p.staged);
+        p.hidden = true;
+    }
+}
+
+void PrefillStager::drop_early() {
+    if (n_early_ <= 0) return;
+    ++es_.drop_loan;
+    withdraw_early();
+}
+
+int64_t PrefillStager::early_bytes() const {
+    int64_t b = 0;
+    for (int32_t i : ring_order_) {
+        const Place& p = place_[i];
+        if (p.retired) continue;
+        for (int32_t u : p.staged) b += mover_->unit_bytes_of(u);
+    }
+    return b;
+}
+
+std::string PrefillStager::early_text(int rank) const {
+    const EarlyStats& e = es_;
+    char buf[768];
+    std::snprintf(buf, sizeof buf,
+                  "prefill staging, early layers (lever EKP, tp8 loop D148; RADIANCE_STAGE_KEEP_EARLY=%d): rank %d -- a pass's end "
+                  "staged the next prompt pass's first layers %lld times (%lld layers, %.2f GiB); adopted by the next armed pass "
+                  "%lld times (%lld layers); kept across an unarmed pass %lld times; withdrawn by an unarmed pass %lld, by an armed "
+                  "pass not at the first routed layer %lld, by a ring move %lld, before a loan of the region %lld",
+                  keep_early_, rank, (long long)e.made, (long long)e.made_layers,
+                  (double)e.made_bytes / (1024.0 * 1024.0 * 1024.0), (long long)e.adopted, (long long)e.adopted_layers,
+                  (long long)e.kept, (long long)e.drop_unarmed, (long long)e.drop_armed, (long long)e.drop_rebase,
+                  (long long)e.drop_loan);
+    return buf;
+}
+
 /* The host half of giving a place back: its units are published at their pool slots again, for
  * the next residency sync. The device half is `free`, which the copy that laps the place waits
  * on. */
 void PrefillStager::retire(Place& p) {
-    mover_->unstage_units(p.staged);
+    if (!p.hidden) mover_->unstage_units(p.staged);   /* lever EKP: a hidden place's units are home already */
     p.staged.clear();
+    p.dst.clear();
+    p.hidden = false;
     p.retired = true;
 }
 
@@ -381,7 +442,7 @@ int PrefillStager::recycle_front() {
     Place& p = place_[i];
     if (p.free_rec) RAD_TRY(rad_event_wait(mover_->transfer_stream(), p.free));
     p.li = -1;
-    p.free_rec = p.read = p.retired = false;
+    p.free_rec = p.read = p.retired = p.hidden = false;
     ring_order_.pop_front();
     spare_.push_back(i);
     return RAD_OK;
@@ -484,7 +545,8 @@ int PrefillStager::stage_layer(int32_t li, bool now, RadEvent gate, int* got) {
     /* R106: the list's own card time on the mover's stream (after the gate and lap waits above) */
     LinePend* const lc = line_cur();
     if (lc) line_mark(lc->cp, mover_->transfer_stream());
-    RAD_TRY(mover_->stage_units(*units, sp, sp[1].cap > 0 ? 2 : 1, nullptr, p.done, &p.staged));
+    p.hidden = false;
+    RAD_TRY(mover_->stage_units(*units, sp, sp[1].cap > 0 ? 2 : 1, nullptr, p.done, &p.staged, &p.dst));
     if (lc) line_mark(lc->cp, mover_->transfer_stream());
     if (short_) { sa_.pick_dropped += dropped; sa_.pick_kept += kept; }
     else if (full_) { sp_.full_pick_dropped += dropped; sp_.full_pick_kept += kept; }
@@ -549,8 +611,12 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
             next_ = (int32_t)(it - layers_.begin());
             first_li_ = next_;
             if (n_early_ > 0 && next_ != 0) {
+                ++es_.drop_armed;   /* lever EKP's counters */
                 withdraw_early();
                 *resync = true;
+            } else if (n_early_ > 0) {
+                ++es_.adopted;
+                es_.adopted_layers += n_early_;
             }
             next_ = std::max(next_, n_early_);
             n_early_ = 0;
@@ -646,6 +712,11 @@ int PrefillStager::end_pass_body(RadStream s) {
         RAD_TRY(stage_layer(k, /*now=*/false, gate_[g % kGates], &got));
         if (got == kLater) break;
         n_early_ = k + 1;
+    }
+    if (n_early_ > 0) {   /* lever EKP's counters */
+        ++es_.made;
+        es_.made_layers += n_early_;
+        es_.made_bytes += early_bytes();
     }
     return RAD_OK;
 }
