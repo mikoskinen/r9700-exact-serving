@@ -1527,10 +1527,11 @@ int body(const RadArgs* a, RadStream stream) {
     m.ar = aq->stride[0];
     m.asr = as->stride[0];
     m.yr = y->stride[0];
-    /* DRAFTER round 242, the iu8 twin's form: the 32-group fold (1) up to 192 token rows / 384 sorted rows (where the live-jobs
-     * grid runs), the chunk chain (2) above (xeon r242: ETP=1 rank 0 at 16 / 32 tokens 1: 537 / 935, 2: 563 / 987 us a
-     * layer-chain; at 1,024 / 4,096 tokens 1: 4,416 / 11,021, 2: 3,325 / 8,664). Bench hook r4d_moe_mxfp4_i8form pins one. */
-    m.i8 = aq->dtype != RAD_I8 ? 0 : g_mx_i8form ? g_mx_i8form : m.T <= (m.sorted_a ? 384 : 192) ? 1 : 2;
+    /* DRAFTER round 242, the iu8 twin's form by routed rows a call (m.T = tokens x 6, both projections): the 32-group fold (1)
+     * below 6,144, the chunk chain (2) from 6,144 (xeon r242t-za, ETP=1 rank 0 layer 20 w640, us a layer-chain group / chain:
+     * 16 tokens 534.1 / 564.9, 64 1,254.6 (chain gate_up) / 1,335.7, 96 1,710.3 / 1,721.9, 128 1,591.9 / 1,612.2, 512 2,418.4 /
+     * 2,451.4, 1,024 3,319.5 / 3,292.9, 2,048 5,053.8 / 4,963.6, 4,096 9,085.4 / 8,672.3). Bench hook r4d_moe_mxfp4_i8form. */
+    m.i8 = aq->dtype != RAD_I8 ? 0 : g_mx_i8form ? g_mx_i8form : m.T < 6144 ? 1 : 2;
     /* MXFP4 TP8 (b): the bench hook's pinned forms (r4d_moe_mxfp4_pin_form), then DeepSeek's whole-expert shapes under
      * R4D_MX_P64_DS (mx_p64_ds above). */
     const RadTensor* const wq[2] = { w[0], w[1] };
