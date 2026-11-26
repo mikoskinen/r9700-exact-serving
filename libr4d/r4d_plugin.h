@@ -480,6 +480,8 @@ int r4d_rad_moe_mxfp4(const RadArgs*, RadStream);
 int r4d_rad_moe_mxf_quant_items(const RadArgs*, RadStream);
 int r4d_rad_moe_mxf_gate_up(const RadArgs*, RadStream);
 int r4d_rad_moe_mxf_down(const RadArgs*, RadStream);
+int r4d_rad_moe_mxf_down_init(const RadParam*, int, int, int, void**);
+void r4d_rad_moe_mxf_down_fini(void*);
 int r4d_rad_layout_moe_mxf(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
 int r4d_rad_relayout_moe_mxf(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
 int r4d_rad_unrelayout_moe_mxf(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);

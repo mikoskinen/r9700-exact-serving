@@ -1250,6 +1250,8 @@ static const RadOperandSpec oMoeMxfGu[] = {
     { "items",         RAD_OPD_IN,   0 },
     { "hq",            RAD_OPD_OUT,  0 },
     { "hs",            RAD_OPD_OUT,  0 },
+    /* present = chain mode: launch nothing, leave the arguments for this layer's moe_mxf_down (the bf16 routed input) */
+    { "chain_x",       RAD_OPD_IN,   1 },
 };
 static const RadOperandSpec oMoeMxfDn[] = {
     { "a",             RAD_OPD_IN,   0 },
@@ -1262,6 +1264,8 @@ static const RadOperandSpec oMoeMxfDn[] = {
     { "w_odd_scale",   RAD_OPD_WTAB, 0 },
     { "items",         RAD_OPD_IN,   0 },
     { "y",             RAD_OPD_OUT,  0 },
+    /* present = chain mode: the whole layer-chain from this layer's moe_mxf_gate_up arguments (one launch at decode heights) */
+    { "chain",         RAD_OPD_IN,   1 },
 };
 static const RadParamSpec pMoeGemmQ[] = {
     P_INT("M"), P_INT("N"), P_INT("K"), P_INT("n_expert"), P_INT("top_k"), P_INT("group"),
@@ -9630,7 +9634,7 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   "K a multiple of 128, parity tables, 64-row items; 4 x 2 tiles up to 2 routed rows an expert, 4 x 4 above",
   "relaid E2M1 records + 8-bit d plane, E4M3 activations with an f32 (row, 128) scale, bf16 out",
   R4D_MXF_DOMAIN, R4D_PRIO_ONLY, ROW(cMoeMxf), NOTUNE,
-  nullptr, nullptr, r4d_rad_moe_mxf_down, nullptr, r4d_rad_layout_moe_mxf, r4d_rad_relayout_moe_mxf,
+  r4d_rad_moe_mxf_down_init, r4d_rad_moe_mxf_down_fini, r4d_rad_moe_mxf_down, nullptr, r4d_rad_layout_moe_mxf, r4d_rad_relayout_moe_mxf,
   r4d_shape_moe_mxf_down, r4d_rad_unrelayout_moe_mxf },
 
 { "moe_gemm_mxfp4a8", "moe_gemm_q", "moe",
@@ -11754,6 +11758,8 @@ extern "C" int rad_kernel_concurrent(int i) {
         // Each model-local entry validates metadata before its dependent data launch.
         "position_scale_", "ministral_rope_", "pixtral_rope_", "pixtral_merge_", "embed_attn_",
         "seg_mean_bf16_sum",
+        /* MXF ENGINE: moe_mxf_down's one-launch chain keeps its counters in its instance between launches */
+        "moe_mxf_down",
     };
     for (const char* p : kStateful)
         if (std::strncmp(k->name, p, std::strlen(p)) == 0) return 0;

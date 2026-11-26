@@ -692,6 +692,64 @@ __global__ __launch_bounds__(256) void mxf_qi_kernel(const uint16_t* __restrict_
     else mxf_quant_row(x, q, s, K, nkb, blockIdx.x, x_ld, q_ld, s_ld);
 }
 
+// ---- MXF ENGINE: the one-launch decode chain with NO host-passed epoch (a replayed step graph repeats its kernel arguments, so a host
+// epoch would repeat and the waits would pass on the previous launch's word). Blocks in launch order as mxf_chain_kernel: M quant rows,
+// one items block, then ngu fused gate_up blocks and nd down blocks. The pre-phase's last block sets sync[1] = 1 (after resetting its
+// count sync[0]); every later block waits for sync[1] != 0, does its part, and counts itself out in sync[2]; the last one out resets
+// sync[2] and sync[1] to 0. A block waits only on blocks with lower ids (in-order workgroup dispatch has placed them), and the buffer is
+// all-zero again when the launch ends, which the next launch on the stream (ordered after it) relies on. cnt[item] / dpass[item] as the
+// bench's (the item's last down block resets them). A gate_up block counts for its item whenever the item has that channel group,
+// also when its expert's entry is null (skipped), so a down block never waits on a group that will not come.
+template <int DB3>
+__global__ __launch_bounds__(256) void mxf_chain_eng_kernel(MxfArgs g, MxfArgs d, const uint16_t* __restrict__ x, uint32_t x_ld, int M, int K, int nE,
+                                                            int cap, int cgg, int cgd, int ngu, int nd, int* __restrict__ sync) {
+    __shared__ uint2 tab[16];
+    __shared__ uint4 stgall[1];
+    __shared__ __attribute__((aligned(16))) uint8_t ldsall[mxf_lds_bytes<4, 1, 0>()];
+    __shared__ __attribute__((aligned(16))) float csl[256];
+    const int b = (int)blockIdx.x, tid = (int)threadIdx.x;
+    int* cnt = sync + 4;
+    int* dpass = cnt + cap;
+    if (b <= M) {
+        if (b == M) mxf_items_block(d.off, nE, 64, (int*)g.items, cap, (int*)ldsall);
+        else mxf_quant_row(x, (uint8_t*)g.A, (float*)g.As, (uint32_t)K, (uint32_t)(K / 128), (uint32_t)b, x_ld, (uint32_t)g.lda, (uint32_t)g.sld);
+        __threadfence();
+        __syncthreads();
+        if (!tid && atomicAdd(&sync[0], 1) == M) {
+            atomicExch(&sync[0], 0);
+            __threadfence();
+            atomicExch(&sync[1], 1);
+        }
+        return;
+    }
+    if (!tid) while (__hip_atomic_load(&sync[1], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == 0) __builtin_amdgcn_s_sleep(2);
+    __syncthreads();
+    const int j = b - M - 1;
+    if (j < ngu) {
+        const int by = j / cgg, bx = j % cgg;
+        mxf_gemm_block<4, 2, 2, 1, 1, 0, DB3, 0, 1, 8, 0, 1, 1>(g, bx, by, ldsall, tab, stgall, csl);
+        __threadfence();
+        __syncthreads();
+        if (!tid && by < mxf_ldi(g.items)) {
+            const int e = mxf_ldi(g.items + 2 + 2 * by);
+            if (bx < (((e & 1) ? g.N1 : g.N0) + 255) / 256) atomicAdd(&cnt[by], 1);
+        }
+    } else {
+        const int j2 = j - ngu, by = j2 / cgd;
+        if (by < mxf_ldi(g.items)) {
+            const int e = mxf_ldi(g.items + 2 + 2 * by);
+            const int need = (((e & 1) ? g.N1 : g.N0) + 255) / 256;
+            if (!tid) while (__hip_atomic_load(&cnt[by], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < need) __builtin_amdgcn_s_sleep(1);
+            __syncthreads();
+            mxf_gemm_block<4, 2, 2, 1, 1, 0, DB3, 0, 0, 8, 0, 1, 1>(d, j2 % cgd, by, ldsall, tab, stgall, csl);
+            __syncthreads();
+            if (!tid && atomicAdd(&dpass[by], 1) == cgd - 1) { atomicExch(&cnt[by], 0); atomicExch(&dpass[by], 0); }
+        }
+    }
+    __syncthreads();
+    if (!tid && atomicAdd(&sync[2], 1) == ngu + nd - 1) { atomicExch(&sync[2], 0); atomicExch(&sync[1], 0); }
+}
+
 #ifdef R4D_MXF_BENCH   // MXF ENGINE: the bench-only kernels and entry points (ktb builds with -DR4D_MXF_BENCH)
 // ---- round 2: the decode chain in ONE launch (quant + items, gate_up with the fused SwiGLU + quant epilogue, down). Blocks in launch
 // order: M quant rows, 1 items block, ngu gate_up blocks (item-major, cgg channel groups an item), nd down blocks (cgd an item);
@@ -988,7 +1046,10 @@ extern "C" int r4d_mxf_subtest(void) {
 #include "r4d_args.h"
 #include "r4d_enc.h"
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
+#include <mutex>
+#include <unordered_map>
 #include <cstring>
 
 namespace {
@@ -1126,6 +1187,13 @@ extern "C" int r4d_mxf_relayout_host(const uint8_t* src, long long N, long long 
 
 extern "C" int r4d_rad_relayout_moe_mxf(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
                                         const RadTensor* pl, int n, void* dst, int64_t dst_bytes) {
+    static std::atomic<int> said{0};
+    if (!said.exchange(1))
+        std::fprintf(stderr, "radiance: libr4d: lever MXF: the routed experts are relaid at load: %s code records + %s (R4D_MXF_D3=%d, "
+                             "R4D_MXF_BMAJ=%d); each unit keeps the release's byte count; a row of E8M0 span > %d stops the load\n",
+                     mxf_bmaj_env() ? "bundle-major" : "tile-major",
+                     mxf_d3_env() ? "the 3-bit d plane + f32 channel scales (MXF2's records)" : "the 8-bit d plane with the row's max exponent in its low bits",
+                     mxf_d3_env(), mxf_bmaj_env(), mxf_d3_env() ? 7 : 8);
     RadLayout L;
     const int rc = r4d_rad_layout_moe_mxf(p, n_p, operand, enc, sel, pl, n, &L);
     if (rc != RAD_OK) return rc;
@@ -1233,8 +1301,21 @@ void mxf_launch4(const MxfArgs& p, int fuse, bool dec, long Nmax, int cap, hipSt
 }
 // gate_up (fuse 1) and down (fuse 0): operands a, a_scale, w, w_scale, sorted_tok, expert_offset, w_odd, w_odd_scale, items, then
 // (gate_up) hq, hs or (down) y.
+// MXF ENGINE chain mode (deepseek41 issues it at decode heights of a layer XO does not stage): the gate_up op is issued with its
+// optional `chain_x` (the bf16 input) and launches nothing -- it leaves its arguments here, keyed by the work-list buffer the three ops
+// share -- and the down op, issued with its optional `chain`, launches the whole layer-chain from them (mxf_chain_eng_kernel up to 192
+// routed rows with the instance's zeroed counters, else quant + items, gate_up, down as three launches). The issue order puts a
+// layer's gate_up right before its down on the same host thread (and in a captured pass, in the same capture).
+struct MxfChainRec { MxfArgs g; const uint16_t* x = nullptr; uint32_t x_ld = 0; int M = 0, K = 0; };
+std::mutex g_mxf_chain_mu;
+std::unordered_map<const void*, MxfChainRec> g_mxf_chain;
+struct MxfInst { int* sync = nullptr; int cap = 0; };
+int mxf_chain_max() {   // R4D_MXF_CHAIN_MAX (routed rows, default 192 = 32 tokens at ETP's top 6; 0 = never the one-launch chain)
+    static const int v = [] { const char* e = std::getenv("R4D_MXF_CHAIN_MAX"); return e && *e ? std::atoi(e) : 192; }();
+    return v;
+}
 int mxf_gemm_launch(const RadArgs* a, RadStream stream, int fuse) {
-    if (!a || a->n_t < (fuse ? 11 : 10)) return RAD_E_INVAL;
+    if (!a || a->n_t < (fuse ? 11 : 10)) return RAD_E_INVAL;   // + the optional chain operand (11 / 10)
     const RadTensor *aq = rad_arg_in(a, 0), *as = rad_arg_in(a, 1), *sorted = rad_arg_in(a, 4), *off = rad_arg_in(a, 5),
                     *it = rad_arg_in(a, 8);
     const RadTensor* w[2] = { rad_arg_in(a, 2), rad_arg_in(a, 6) };
@@ -1290,12 +1371,70 @@ int mxf_gemm_launch(const RadArgs* a, RadStream stream, int fuse) {
     for (int q = 0; q < 2; ++q) { p.Wt[q] = (const void* const*)w[q]->data; p.Dt[q] = (const void* const*)d[q]->data; }
     const bool dec = TR <= 2 * ne;   // MXF2's rule: the decode forms up to 2 routed rows an expert
     hipStream_t s = (hipStream_t)stream;
+    const RadTensor* cx = fuse ? (a->n_t > 11 ? rad_arg_in(a, 11) : nullptr) : (a->n_t > 10 ? rad_arg_in(a, 10) : nullptr);
+    if (cx && cx->data) {   // chain mode
+        if (fuse) {
+            if (cx->dtype != RAD_BF16 || cx->rank != 2 || cx->shape[1] != k0 || cx->stride[1] != 1 || cx->shape[0] < (TR + top - 1) / top) return RAD_E_SHAPE;
+            MxfChainRec r;
+            r.g = p; r.x = (const uint16_t*)cx->data; r.x_ld = (uint32_t)cx->stride[0]; r.M = (int)(TR / top); r.K = (int)k0;
+            std::lock_guard<std::mutex> lk(g_mxf_chain_mu);
+            g_mxf_chain[p.items] = r;
+            return RAD_OK;
+        }
+        MxfChainRec r;
+        {
+            std::lock_guard<std::mutex> lk(g_mxf_chain_mu);
+            auto it2 = g_mxf_chain.find(p.items);
+            if (it2 == g_mxf_chain.end()) return RAD_E_STATE;   // no gate_up issued in chain mode before this down
+            r = it2->second;
+        }
+        if (r.M * top != TR || r.g.Hq != a->t[0].data) return RAD_E_STATE;   // not this layer's gate_up
+        const MxfInst* in = (const MxfInst*)a->instance;
+        if (TR <= mxf_chain_max() && in && in->sync && cap <= in->cap && (Nmax % 256) == 0) {
+            static std::atomic<int> said{0};
+            if (!said.exchange(1)) std::fprintf(stderr, "radiance: libr4d: lever MXF: the one-launch decode chain (quant + items, fused gate_up, down; "
+                                                       "device-kept ordering, no host epoch) up to %d routed rows\n", mxf_chain_max());
+            const int cgg = (r.g.Nmax / 2 + 127) / 128, cgd = (int)(Nmax / 256), ngu = cap * cgg, nd = cap * cgd;
+            const unsigned grid = (unsigned)(r.M + 1 + ngu + nd);
+            if (mxf_d3_env()) hipLaunchKernelGGL((mxf_chain_eng_kernel<1>), dim3(grid), dim3(256), 0, s, r.g, p, r.x, r.x_ld, r.M, r.K, (int)ne, cap, cgg, cgd, ngu, nd, in->sync);
+            else hipLaunchKernelGGL((mxf_chain_eng_kernel<0>), dim3(grid), dim3(256), 0, s, r.g, p, r.x, r.x_ld, r.M, r.K, (int)ne, cap, cgg, cgd, ngu, nd, in->sync);
+            return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+        }
+        // three launches from the same arguments (taller than the chain's band, or no instance buffer)
+        hipLaunchKernelGGL(mxf_qi_kernel, dim3((unsigned)r.M + 1), dim3(256), 0, s, r.x, (uint8_t*)r.g.A, (float*)r.g.As, (uint32_t)r.K,
+                           (uint32_t)(r.K / 128), r.M, p.off, (int)ne, 64, (int*)p.items, cap, r.x_ld, (uint32_t)r.g.lda, (uint32_t)r.g.sld);
+        mxf_launch4(r.g, 1, dec, r.g.Nmax, cap, s);
+        mxf_launch4(p, 0, dec, Nmax, cap, s);
+        return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
     mxf_launch4(p, fuse, dec, Nmax, cap, s);   // the d plane's form by R4D_MXF_D3 (the relayout reads the same env)
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 }  // namespace
 extern "C" int r4d_rad_moe_mxf_gate_up(const RadArgs* a, RadStream stream) { return mxf_gemm_launch(a, stream, 1); }
 extern "C" int r4d_rad_moe_mxf_down(const RadArgs* a, RadStream stream) { return mxf_gemm_launch(a, stream, 0); }
+// The down op's instance: the one-launch chain's counters (4 + 2 cap ints, zeroed once; every chain launch leaves them zero). A failed
+// allocation (a host-backend declare) leaves sync null: chain mode then runs the three launches.
+extern "C" int r4d_rad_moe_mxf_down_init(const RadParam* p, int n_p, int, int, void** out) {
+    if (!out) return RAD_E_INVAL;
+    MxfInst* in = new MxfInst;
+    const long ne = rad_param_geti(p, n_p, "n_expert", 384);
+    in->cap = (int)(ne + (mxf_chain_max() + 63) / 64 + 1);
+    void* q = nullptr;
+    const size_t bytes = (size_t)(4 + 2 * in->cap) * sizeof(int);
+    if (hipMalloc(&q, bytes) == hipSuccess) {
+        if (hipMemset(q, 0, bytes) == hipSuccess && hipDeviceSynchronize() == hipSuccess) in->sync = (int*)q;
+        else (void)hipFree(q);
+    } else (void)hipGetLastError();
+    *out = in;
+    return RAD_OK;
+}
+extern "C" void r4d_rad_moe_mxf_down_fini(void* inst) {
+    MxfInst* in = (MxfInst*)inst;
+    if (!in) return;
+    if (in->sync) (void)hipFree(in->sync);
+    delete in;
+}
 
 // Raw-pointer entry for the one-card harness (ktb's engine arm): the same launch as the ops above, tables as device pointer arrays.
 extern "C" int r4d_mxf_eng_gemm(const void* A, const float* As, long lda, int sld, const void* const* W0, const void* const* W1,
@@ -1313,6 +1452,26 @@ extern "C" int r4d_mxf_eng_gemm(const void* A, const float* As, long lda, int sl
     hipStream_t s = (hipStream_t)stream;
     const long Nmax = p.Nmax;
     mxf_launch4(p, fuse, dec, Nmax, cap, s);   // the d plane's form by R4D_MXF_D3 (the relayout reads the same env)
+    return hipGetLastError() == hipSuccess ? 0 : 1;
+}
+// Raw entry of the engine's one-launch chain for the harness: g = gate_up (fuse, its Hq / Hs the down's input), d = down; sync zeroed.
+extern "C" int r4d_mxf_eng_chain(const void* x, int M, int K, void* aq, float* as, const void* const* Wg0, const void* const* Wg1, const void* const* Dg0,
+                                 const void* const* Dg1, const void* const* Wd0, const void* const* Wd1, const void* const* Dd0, const void* const* Dd1,
+                                 const int* sorted, const int* off, int ne, int topk, int* items, void* Hq, float* Hs, long ldq, int sldq, void* Y,
+                                 long ldy, int N0g, int N1g, int K0d, int K1d, int Nd, float limit, int* sync, long stream) {
+    MxfArgs g, d;
+    std::memset(&g, 0, sizeof g); std::memset(&d, 0, sizeof d);
+    g.A = (const uint8_t*)aq; g.As = as; g.lda = K; g.sld = K / 128; g.sorted = sorted; g.off = off; g.items = items; g.N0 = N0g; g.N1 = N1g;
+    g.K0 = K; g.K1 = K; g.Nmax = N0g > N1g ? N0g : N1g; g.topk = topk; g.gather = 1; g.parts = 2; g.Hq = (uint8_t*)Hq; g.Hs = Hs; g.ldq = ldq;
+    g.sldq = sldq; g.limit = limit; g.bmaj = mxf_bmaj_env(); g.tab = 1; g.Wt[0] = Wg0; g.Wt[1] = Wg1; g.Dt[0] = Dg0; g.Dt[1] = Dg1;
+    d.A = (const uint8_t*)Hq; d.As = Hs; d.lda = ldq; d.sld = sldq; d.sorted = sorted; d.off = off; d.items = items; d.Y = (uint16_t*)Y; d.ldy = ldy;
+    d.N0 = Nd; d.N1 = Nd; d.K0 = K0d; d.K1 = K1d; d.Nmax = Nd; d.topk = topk; d.gather = 0; d.parts = 1; d.limit = limit; d.bmaj = g.bmaj; d.tab = 1;
+    d.Wt[0] = Wd0; d.Wt[1] = Wd1; d.Dt[0] = Dd0; d.Dt[1] = Dd1;
+    const int cap = mxf_cap(ne, (long)M * topk), cgg = (g.Nmax / 2 + 127) / 128, cgd = Nd / 256, ngu = cap * cgg, nd = cap * cgd;
+    const unsigned grid = (unsigned)(M + 1 + ngu + nd);
+    hipStream_t s = (hipStream_t)stream;
+    if (mxf_d3_env()) hipLaunchKernelGGL((mxf_chain_eng_kernel<1>), dim3(grid), dim3(256), 0, s, g, d, (const uint16_t*)x, (uint32_t)K, M, K, ne, cap, cgg, cgd, ngu, nd, sync);
+    else hipLaunchKernelGGL((mxf_chain_eng_kernel<0>), dim3(grid), dim3(256), 0, s, g, d, (const uint16_t*)x, (uint32_t)K, M, K, ne, cap, cgg, cgd, ngu, nd, sync);
     return hipGetLastError() == hipSuccess ? 0 : 1;
 }
 extern "C" int r4d_mxf_eng_quant_items(const void* x, void* q, float* s, int M, int K, const int* off, int nE, int topk, int* items, long stream) {
@@ -1361,12 +1520,17 @@ static int mxf_shape_gemm(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     RadOpdDesc s0 = mxf_opd((uint32_t)RAD_U8, (ne + 1) / 2, N, K / 32), s1 = mxf_opd((uint32_t)RAD_U8, ne / 2, N1, K1 / 32);
     s0.fill = s1.fill = RAD_FILL_INDEX;
     s0.idx_const = s1.idx_const = 127;
-    const RadOpdDesc l[] = { mxf_opd((uint32_t)RAD_F8E4M3, ar, nk), mxf_opd((uint32_t)RAD_F32, ar, nk / 128),
-                             mxf_opd((uint32_t)RAD_FP4E2M1, (ne + 1) / 2, N, K), s0, mxf_idx(TR, TR), mxf_idx(ne + 1, TR + 1),
-                             mxf_opd((uint32_t)RAD_FP4E2M1, ne / 2, N1, K1), s1, mxf_opd((uint32_t)RAD_I32, 2 + 2 * (int64_t)mxf_cap(ne, TR)),
-                             fuse ? mxf_opd((uint32_t)RAD_F8E4M3, TR, nn / 2) : mxf_opd((uint32_t)RAD_BF16, TR, nn),
-                             mxf_opd((uint32_t)RAD_F32, TR, (nn / 2 + 127) / 128) };
-    return mxf_pick_opd(out, operand, l, fuse ? 11 : 10);
+    RadOpdDesc absent{};   // the optional chain operand: not passed by a tool
+    absent.idx_const = -1;
+    absent.flags = RAD_OPD_F_ABSENT;
+    const RadOpdDesc common[9] = { mxf_opd((uint32_t)RAD_F8E4M3, ar, nk), mxf_opd((uint32_t)RAD_F32, ar, nk / 128),
+                                   mxf_opd((uint32_t)RAD_FP4E2M1, (ne + 1) / 2, N, K), s0, mxf_idx(TR, TR), mxf_idx(ne + 1, TR + 1),
+                                   mxf_opd((uint32_t)RAD_FP4E2M1, ne / 2, N1, K1), s1, mxf_opd((uint32_t)RAD_I32, 2 + 2 * (int64_t)mxf_cap(ne, TR)) };
+    RadOpdDesc l[12];
+    for (int i = 0; i < 9; ++i) l[i] = common[i];
+    if (fuse) { l[9] = mxf_opd((uint32_t)RAD_F8E4M3, TR, nn / 2); l[10] = mxf_opd((uint32_t)RAD_F32, TR, (nn / 2 + 127) / 128); l[11] = absent; }
+    else { l[9] = mxf_opd((uint32_t)RAD_BF16, TR, nn); l[10] = absent; }
+    return mxf_pick_opd(out, operand, l, fuse ? 12 : 11);
 }
 extern "C" int r4d_shape_moe_mxf_gate_up(const RadParam* p, int n_p, int operand, RadOpdDesc* out) { return mxf_shape_gemm(p, n_p, operand, out, 1); }
 extern "C" int r4d_shape_moe_mxf_down(const RadParam* p, int n_p, int operand, RadOpdDesc* out) { return mxf_shape_gemm(p, n_p, operand, out, 0); }
