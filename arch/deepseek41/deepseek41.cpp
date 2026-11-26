@@ -1991,6 +1991,14 @@ using ds41etp::etp_slice;   /* ds41_etp.h: this rank's slice of an expert of eac
  * moe_gemm_ggml type=mxfp4 (format 10, the 17-byte relayout, bf16 activations). The DSpark drafter's experts keep their forms.
  * Exactness: rule B (fp8 activations; deterministic and batch-invariant against its own reference; libr4d's P64 prefill form
  * under R4D_MX_P64_DS=1 moves no byte). Experts in any other format are untouched. Unset / 0 / off: today's declares. */
+/* RADIANCE_DS41_XP=1 at start (MXFP4 TP8 (d), lever XP): link the held routed layers for the next-layer expert prefetch. */
+static int xp_env() {
+    static const int v = [] {
+        const char* e = getenv("RADIANCE_DS41_XP");
+        return e && *e ? atoi(e) : 0;
+    }();
+    return v;
+}
 static int mx_a8_env() {
     static const int v = [] {
         const char* e = std::getenv("RADIANCE_DS41_MX_A8");
@@ -9358,6 +9366,30 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                      "comb / pre_ffn, rank 0 the rest); the leader's layer before X1 runs SP, no streams' gather"
                                    : "off -- the row-sharded stage_send does not resolve here");
         }
+    }
+    /* MXFP4 TP8 (d), lever XP (RADIANCE_DS41_XP=1 at start): next-layer expert prefetch. Each held routed layer whose next
+     * layer in this node's pass is l + 1 (held here too) predicts l + 1's experts from its own router input with l + 1's
+     * router (sqrt(softplus) + correction, rad_expert_prefetch_scored); the core copies the likeliest pooled experts into
+     * its ring by DMA after l's routed down GEMM and patches l + 1's tables only where a copy landed (core/runtime/xprefetch.h:
+     * exact, a copy holds its pool slot's bytes). A layer before a node crossing (the next layer on the other node) predicts
+     * nothing. Needs the core's prefetch on (RADIANCE_XPREFETCH unset, no --deterministic); RADIANCE_XP_ROWS / RADIANCE_XP_SLOTS
+     * size the passes and copies. Unset: no links = today's program. */
+    if (xp_env() > 0) {
+        int linked = 0, first = -1, last = -1;
+        for (int l = 0; l + 1 < (int)c.n_layer; ++l) {
+            if (!m.lr.held(l) || !m.lr.held(l + 1) || next_layer(m, l) != &m.layers[(size_t)l + 1]) continue;
+            Layer& A = m.layers[(size_t)l];
+            const Layer& B = m.layers[(size_t)l + 1];
+            if (B.moe.xp.n_parts <= 0 || A.moe.xp.n_parts <= 0) continue;
+            A.moe.xp_next = &B.moe;
+            ++linked;
+            if (first < 0) first = l;
+            last = l;
+        }
+        if (ctx->rank == 0 && !ctx->shape_probe)
+            fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_XP=1 (MXFP4 TP8 (d), lever XP): %d routed layers predict their "
+                            "next layer's experts (layers %d..%d -> +1)%s\n", linked, first, last,
+                    linked ? "" : " -- none: no held layer pair with quantised routed experts and a scored router here");
     }
     /* tp8 loop P25 (RADIANCE_DS41_SPHC_SEG): 2 needs every boundary's row-sharded save and restore, else 1 */
     if (m.sp_seg >= 2)

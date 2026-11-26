@@ -59,6 +59,10 @@
 #include <string>
 #include <vector>
 
+/* MXFP4 TP8 (d), lever XP: the scored next-layer prediction is resolved weakly, so a plugin built with it still loads
+ * on a core without it (the call is then skipped: no prediction, as before). */
+#pragma weak rad_expert_prefetch_scored
+
 namespace rad {
 namespace arch {
 
@@ -620,6 +624,9 @@ struct MoeFP8 {
      * a layer without a description gets no prediction. */
     const MoeFP8*           xp_next = nullptr;
     RadPrefetchNext         xp{};
+    /* A sigmoid-family router (Config::sigmoid_router; DeepSeek-V4.1's sqrt(softplus) + correction): how it
+     * chooses, for rad_expert_prefetch_scored. score 0 and no correction: the softmax form above. */
+    RadPrefetchScore        xps{};
     std::vector<rad_weight> xp_parts;
     std::vector<int32_t>    xp_count_at;
     int64_t                 n_reg = 0;
@@ -2375,8 +2382,15 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                     (sh_gate_up.ggml || sh_gate_up.bf16) && (sh_down.ggml || sh_down.bf16) &&
                     !sh_gate_up.probed_i8 && !sh_down.probed_i8;
 
-    /* The layer as the prefetch sees it, indexed by model expert number (what the router ranks). */
-    if (!c.sigmoid_router && !act_bf16() && c.n_expert_all > 0 && n_reg > 0) {
+    /* The layer as the prefetch sees it, indexed by model expert number (what the router ranks). A sigmoid-family
+     * router (GlmRouter, read from the block's own input: no router_k) is described with its correction and score
+     * for rad_expert_prefetch_scored (MXFP4 TP8 (d), lever XP); another score name gets no description. */
+    const int xp_score = !c.sigmoid_router ? 0
+                         : !c.router_score ? RAD_XP_SCORE_SIGMOID
+                         : !std::strcmp(c.router_score, "sqrtsoftplus") ? RAD_XP_SCORE_SQRTSOFTPLUS : -1;
+    const bool xp_sig_ok = c.sigmoid_router && xp_score > 0 && !c.router_k && glm_router.projection &&
+                           glm_router.correction;
+    if ((!c.sigmoid_router || xp_sig_ok) && !act_bf16() && c.n_expert_all > 0 && n_reg > 0) {
         const int64_t na = c.n_expert_all;
         xp_parts.assign((size_t)(na * 4), 0);
         xp_count_at.assign((size_t)na, -1);
@@ -2390,7 +2404,12 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             xp_count_at[(size_t)e] = (int32_t)s;
         }
         xp.layer = layer;
-        xp.router = w_router;
+        xp.router = c.sigmoid_router ? glm_router.projection : w_router;
+        if (c.sigmoid_router) {
+            xps.correction = glm_router.correction;
+            xps.score = xp_score;
+            xps.router_f32 = c.router_bf16 ? 0 : 1;
+        }
         xp.n_expert = na;
         xp.top_k = c.top_k;
         xp.n_parts = 4;
@@ -2695,8 +2714,12 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
     /* The routed arm. */
     /* Predict the next routed layer's experts from this router's input, on the compute stream
      * (rad_expert_prefetch). A failure only loses the prediction. */
-    if (xp_next && xp_next->xp.n_parts > 0)
-        (void)rad_expert_prefetch(c_, &xp_next->xp, w.h.x, r0, rows, g.n_embd);
+    if (xp_next && xp_next->xp.n_parts > 0) {
+        if (xp_next->xps.score == 0 && !xp_next->xps.correction)
+            (void)rad_expert_prefetch(c_, &xp_next->xp, w.h.x, r0, rows, g.n_embd);
+        else if (rad_expert_prefetch_scored)   /* weak: a core without it gives no prediction */
+            (void)rad_expert_prefetch_scored(c_, &xp_next->xp, &xp_next->xps, w.h.x, r0, rows, g.n_embd);
+    }
     /* Bind the block's own ecnt buffer, never the core's raw routing row: a raw-pointer operand
      * does not survive the step tape's replay (the decode path re-issues ops from the tape), so
      * the histogram the kernel writes there never lands, and a consumer reading the reported
