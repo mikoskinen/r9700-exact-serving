@@ -546,4 +546,56 @@ TEST(stages_whose_options_differ_refuse_to_start) {
     for (int s : b.stage) CHECK(s != 0);
     CHECK(b.llog.find("option --pp-stages") != std::string::npos);
 }
+/* A switch request reaches every stage through the leader's ask (fanned out; taken when no stage refuses), the chain serves on
+ * with one process's tokens; a value every stage refuses is refused by name. */
+TEST(a_switch_request_reaches_every_stage_and_the_chain_serves_on) {
+    World& w = world6();
+    REQUIRE(w.ok);
+    const std::vector<int32_t> p = prompt_ids(31, 50);
+    std::vector<int32_t> ref;
+    {
+        Serving one;
+        REQUIRE(one.start(w, ""));
+        ref = complete(one.port, p, 16);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    Serving pp;
+    REQUIRE(pp.start(w, "0:1+5:6/1:2+3:4/2:3+4:5", { "--pp-lanes", "2" }));
+    CHECK(complete(pp.port, p, 16) == ref);
+    std::string out;
+    Call c;
+    int st = c.send(pp.port, "/admin/fn4", json{ { "aql_acq", 1 }, { "sched_row_cap", 48 } }.dump()) ? c.read(&out) : -1;
+    CHECK_EQ(st, 200);
+    if (st != 200) fprintf(stderr, "    POST: %d %s\n", st, out.c_str());
+    CHECK(complete(pp.port, p, 16) == ref);
+    Call c2;
+    st = c2.send(pp.port, "/admin/fn4", json{ { "gg_gemv", 7 } }.dump()) ? c2.read(&out) : -1;
+    CHECK_EQ(st, 400);
+    CHECK(complete(pp.port, p, 16) == ref);
+    kill(pp.lead.child.pid, SIGTERM);
+    CHECK_EQ(pp.lead.finish(60), 0);
+    for (auto& s : pp.stage) {
+        CHECK_EQ(s->finish(30), 0);
+        CHECK(s->output().find("aql_acq=1") != std::string::npos);
+    }
+}
+
+/* A stage stopped by a signal tells the others (kBye): it exits 0, the other stage stops cleanly with it, the leader goes down. */
+TEST(a_stopped_stage_stops_the_chain) {
+    World& w = world6();
+    REQUIRE(w.ok);
+    Serving pp;
+    REQUIRE(pp.start(w, "0:1+5:6/1:2+3:4/2:3+4:5", { "--pp-lanes", "2" }));
+    CHECK(!complete(pp.port, prompt_ids(41, 40), 8).empty());
+    kill(pp.stage[0]->child.pid, SIGTERM);   /* stage 1 */
+    const int s1 = pp.stage[0]->finish(30);
+    const int s2 = pp.stage[1]->finish(30);
+    const int ls = pp.lead.finish(30);
+    fprintf(stderr, "    stage 1 exit %d, stage 2 exit %d, leader exit %d\n", s1, s2, ls);
+    CHECK_EQ(s1, 0);
+    CHECK(s2 != 124 && ls != 124);   /* every node went down within the time */
+    CHECK(ls != 0);                  /* the leader cannot serve without the stage */
+}
+
 RAD_TEST_MAIN()

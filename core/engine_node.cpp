@@ -4136,6 +4136,7 @@ int Engine::chain_loop() {
         size_t next = 0;
         int32_t end = INT32_MAX;
         std::vector<int32_t> clears, ck;
+        std::vector<int32_t> psk_ahead, psk_rows, psk_flags;   /* the leader's PSK plan, planned at the frame's first pass */
         bool keeps = false, barrier = false, replayed = false;
         RadEvent ev[2] = { nullptr, nullptr };
         uint64_t t0 = 0;
@@ -4190,9 +4191,10 @@ int Engine::chain_loop() {
         f.replayed = true;
         ++builds;
         if (!h.run) return RAD_OK;
-        if (h.psk_valid) {
-            const int l = fn4::psk_plan(h.step, h.psk_dec, h.psk_n, ahead.data(), rows.data(), fl.data());
-            if (l >= 0) f.end = l;
+        if (h.psk_valid) {   /* planned at its first pass, after the frame's switch requests are followed (follower_loop's order) */
+            f.psk_ahead = ahead;
+            f.psk_rows = rows;
+            f.psk_flags = fl;
         }
         f.keeps = (h.flags & 1) || h.n_clears > 0 || h.n_ck > 0;
         const RadBatch* b = f.b;
@@ -4239,6 +4241,11 @@ int Engine::chain_loop() {
                 if (fn4::apply_pending(h.step, sw)) fn4_apply_changes(sw);
             }
             if (asked > 0 || !skipped.empty()) pp_send_fn4_state();
+        }
+        /* the leader's PSK plan for this pass, handed to the plugin as psk_release does (its slot is the step's) */
+        if (h.psk_valid) {
+            const int l = fn4::psk_plan(h.step, h.psk_dec, h.psk_n, f.psk_ahead.data(), f.psk_rows.data(), f.psk_flags.data());
+            if (l >= 0) f.end = l;
         }
         if (!f.ck.empty()) {
             if (const int st = pp_ck_apply(f.ck.data(), (int32_t)f.ck.size(), false); st < 0) {
