@@ -14,6 +14,7 @@
 #include "r4d_plugin.h"
 #include "r4d_mxfp4.h"
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -76,7 +77,10 @@ struct Case {
     std::vector<int> runs;
     int tail;           // dropped slots past the routed rows
     const char* kernel; // the form the rule picks
+    /* MXFP4 TP8 (b): the bench hook's pinned form (r4d_moe_mxfp4_pin_form: 1 = P64 at `tile`, `so` the LDS output) */
+    int pin = 0, tile = 0, so = 0;
 };
+extern "C" void r4d_moe_mxfp4_pin_form(int form, int tile, int stage_out);
 
 /* Byte equality with every bf16 NaN taken as one value. On x86 inf - inf gives the negative
  * default NaN, and an add of two NaNs returns its first operand, whose side the compiler may swap;
@@ -110,6 +114,9 @@ static std::vector<int> glm_runs(std::vector<int> live) {
 }
 
 int main() {
+    /* MXFP4 TP8 (b): DeepSeek's whole-expert shapes take the P64 form under R4D_MX_P64_DS=1 (read once, at the first call);
+     * every other case's shape is outside that gate, so their forms are the rule's as before. */
+    setenv("R4D_MX_P64_DS", "1", 1);
     int fails = check_decode(), cases = 1;
     if (fails) std::printf("FAIL table decode: %d mismatches\n", fails);
 
@@ -254,6 +261,21 @@ int main() {
           glm_runs({ 900, 801, 779, 700, 700, 581, 600, 600, 63, 1 }),
           40,
           "(moe_mxfp4_p64_kernel<32, 64, 128, 4, true>)" },
+        /* MXFP4 TP8 (b), R4D_MX_P64_DS: DeepSeek V4.1's whole experts (gate_up 4608 x 5120 in two parts, down 5120 x 2304,
+         * top 6) from 96 routed rows: BM16 BN128 K256 below 768 rows */
+        { "DS EP gate_up under R4D_MX_P64_DS, P64 BM16 BN128 K256", 4608, 5120, 4608, 5120, 2, 6, false, true, false,
+          { 17, 0, 1, 0, 33, 0 }, 51, "(moe_mxfp4_p64_kernel<BM, BN, SK, 1, false>)" },
+        { "DS EP down under R4D_MX_P64_DS, P64 BM16 BN128 K256", 5120, 2304, 5120, 2304, 1, 6, true, true, true,
+          { 33, 0, 17, 2, 0, 0 }, 50, "(moe_mxfp4_p64_kernel<BM, BN, SK, 1, false>)" },
+#define DS_PIN(T, SO)                                                                              \
+        { "DS tile " #T " pinned, gate_up-like" #SO, 256, 512, 128, 384, 2, 6, false, true, true,  \
+          { 0, 1, 15, 16, 17, 33, 64, 65, 130 }, 6, "(moe_mxfp4_p64_kernel<BM, BN, SK, 1, false>)", \
+          1, T, SO },                                                                              \
+        { "DS tile " #T " pinned, down-like" #SO, 192, 256, 192, 128, 1, 6, true, false, false,     \
+          { 64, 63, 65, 1, 0, 127, 17 }, 5, "(moe_mxfp4_p64_kernel<BM, BN, SK, 1, false>)", 1, T, SO }
+        DS_PIN(0, 0), DS_PIN(1, 0), DS_PIN(2, 0), DS_PIN(3, 0), DS_PIN(4, 0), DS_PIN(5, 0), DS_PIN(6, 0),
+        DS_PIN(7, 0), DS_PIN(8, 0), DS_PIN(9, 0), DS_PIN(1, 1), DS_PIN(2, 1), DS_PIN(4, 1),
+#undef DS_PIN
     };
 
     for (const Case& c : all) {
@@ -407,7 +429,9 @@ int main() {
         ar.n_p = 11;
         emu_last_kernel = "";
         ++cases;
+        r4d_moe_mxfp4_pin_form(c.pin, c.tile, c.so);
         const int rc = r4d_rad_moe_mxfp4(&ar, nullptr);
+        r4d_moe_mxfp4_pin_form(0, 0, 0);
         const size_t i = first_diff(got, ref);
         if (rc != RAD_OK || std::strcmp(emu_last_kernel, c.kernel) || i != got.size()) {
             std::printf("FAIL %s (T %d): ran %s (want %s), rc %d, first word %zu (row %zu col %zu: "
