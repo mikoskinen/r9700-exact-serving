@@ -3856,6 +3856,60 @@ int Engine::pp_chain_link_mode(int peer) const {
     return 0;
 }
 
+/* P3 round 2: co-located stages (the 8-card dry check: stages 1 and 2 on the same four cards) -- each budget reads the cards' free
+ * memory, so the second must read it after the first has allocated its pools. The marker is `DIR/p3-coloc-stage<k>`, written after
+ * plan(); a waiter takes only a marker newer than its own start (a directory reused across runs keeps old ones). */
+int Engine::pp_coloc_wait() {
+    const char* dir = std::getenv("RADIANCE_PP_COLOC_DIR");
+    const char* after = std::getenv("RADIANCE_PP_COLOC_AFTER");
+    if (!dir || !*dir || !after || !*after || !pp_on()) return RAD_OK;
+    /* this process's start (/proc/self's time); a marker older than it is a previous run's */
+    struct stat self{};
+    double my_start = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count() - 3600.0;
+    if (::stat("/proc/self", &self) == 0) my_start = (double)self.st_mtim.tv_sec;
+    std::vector<int> ks;
+    for (const char* q = after; *q;) {
+        ks.push_back(std::atoi(q));
+        while (*q && *q != ',') ++q;
+        if (*q == ',') ++q;
+    }
+    const uint64_t t0 = rad_mono_ns();
+    const uint64_t limit = (uint64_t)env_ms("RADIANCE_PP_COLOC_MS", 1800000) * 1000000ull;
+    for (int k : ks) {
+        const std::string m = fmt("%s/p3-coloc-stage%d", dir, k);
+        RAD_INFO("pipeline chain: stage %d sizes its VRAM after stage %d (RADIANCE_PP_COLOC_AFTER, cards shared): waiting for %s", cfg_.pp_rank,
+                 k, m.c_str());
+        for (;;) {
+            struct stat st{};
+            if (::stat(m.c_str(), &st) == 0 && (double)st.st_mtim.tv_sec >= my_start) break;
+            if (rad_mono_ns() - t0 > limit) {
+                RAD_ERR("pipeline chain: stage %d waited %llu s for stage %d's pools (%s), past RADIANCE_PP_COLOC_MS", cfg_.pp_rank,
+                        (unsigned long long)((rad_mono_ns() - t0) / 1000000000ull), k, m.c_str());
+                return RAD_E_STATE;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+    }
+    RAD_INFO("pipeline chain: stage %d sizes its VRAM now (%.1f s after the wait began)", cfg_.pp_rank, (double)(rad_mono_ns() - t0) / 1e9);
+    return RAD_OK;
+}
+
+void Engine::pp_coloc_mark() {
+    const char* dir = std::getenv("RADIANCE_PP_COLOC_DIR");
+    if (!dir || !*dir || !pp_on()) return;
+    const std::string m = fmt("%s/p3-coloc-stage%d", dir, cfg_.pp_rank);
+    const std::string tmp = m + ".tmp";
+    if (FILE* f = std::fopen(tmp.c_str(), "w")) {
+        std::fprintf(f, "%d\n", (int)getpid());
+        std::fclose(f);
+        if (std::rename(tmp.c_str(), m.c_str()) == 0) {
+            RAD_INFO("pipeline chain: stage %d's pools are allocated: %s written (RADIANCE_PP_COLOC_DIR)", cfg_.pp_rank, m.c_str());
+            return;
+        }
+    }
+    RAD_WARN("pipeline chain: stage %d could not write %s: a stage waiting on it stops at RADIANCE_PP_COLOC_MS", cfg_.pp_rank, m.c_str());
+}
+
 namespace {
 /* a shared ring file's bytes mapped (and, on a card backend, pinned for every card in place); null with the reason */
 void* chain_shm_map(int fd, int64_t bytes, std::string* why) {

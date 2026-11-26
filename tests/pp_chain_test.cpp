@@ -25,6 +25,9 @@
 
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -870,6 +873,53 @@ TEST(stages_whose_options_differ_refuse_to_start) {
     for (int s : b.stage) CHECK(s != 0);
     CHECK(b.llog.find("option --pp-stages") != std::string::npos);
 }
+/* P3 round 2 (the 8-card dry check's finding 19:55: two stages on the same cards read free VRAM at once): RADIANCE_PP_COLOC_DIR +
+ * stage 1's RADIANCE_PP_COLOC_AFTER=2 -- stage 1 reads its budget only once stage 2 wrote its marker after allocating its pools; a
+ * marker older than stage 1's start (a reused directory) is not taken. The chain then serves one process's tokens. */
+TEST(stages_sharing_cards_size_their_vram_one_after_another) {
+    World& w = world6();
+    REQUIRE(w.ok);
+    tiny::TempDir dir("pp_chain_coloc");
+    /* a previous run's marker, two hours old */
+    REQUIRE(tiny::write_text(dir / "p3-coloc-stage2", "1\n"));
+    const std::string old = dir / "p3-coloc-stage2";
+    struct timespec ts[2];
+    clock_gettime(CLOCK_REALTIME, &ts[0]);
+    ts[0].tv_sec -= 7200;
+    ts[1] = ts[0];
+    REQUIRE(utimensat(AT_FDCWD, old.c_str(), ts, 0) == 0);
+    const std::vector<int32_t> p = prompt_ids(61, 70);
+    std::vector<int32_t> ref;
+    {
+        Serving one;
+        REQUIRE(one.start(w, ""));
+        ref = complete(one.port, p, 12);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    Serving pp;
+    REQUIRE(pp.start(w, "0:1+5:6/1:2+3:4/2:3+4:5", { "--pp-lanes", "2" }, { "RADIANCE_PP_COLOC_DIR=" + dir.path },
+                     {}, { {}, { "RADIANCE_PP_COLOC_AFTER=2" }, {} }));
+    CHECK(complete(pp.port, p, 12) == ref);
+    kill(pp.lead.child.pid, SIGTERM);
+    CHECK_EQ(pp.lead.finish(60), 0);
+    std::vector<std::string> sl;
+    for (auto& st : pp.stage) {
+        CHECK_EQ(st->finish(30), 0);
+        sl.push_back(st->output());
+    }
+    REQUIRE_EQ(sl.size(), (size_t)2);
+    CHECK(sl[0].find("stage 1 sizes its VRAM after stage 2") != std::string::npos);
+    CHECK(sl[0].find("stage 1 sizes its VRAM now") != std::string::npos);
+    CHECK(sl[1].find("stage 2's pools are allocated") != std::string::npos);
+    /* stage 1 waited for the fresh marker: its wait ended after stage 2 had planned, not at once on the old file */
+    double waited = -1;
+    if (const size_t at = sl[0].find("stage 1 sizes its VRAM now ("); at != std::string::npos)
+        waited = std::atof(sl[0].c_str() + at + std::strlen("stage 1 sizes its VRAM now ("));
+    fprintf(stderr, "    stage 1 waited %.1f s for stage 2's pools (an old marker in the directory)\n", waited);
+    CHECK(waited > 0.1);
+}
+
 /* review F5 / T11: a stage whose checkpoint store is smaller than the leader's (--checkpoint-slots 4 against 8, the option let
  * through RADIANCE_PP_ALLOW_DIFF) is refused at the second rendezvous by name, as the two-node follower is, instead of failing
  * the chain at its first save past the store. The windowed llama (RADIANCE_LLAMA_TEST_SWA): snapshots exist. */

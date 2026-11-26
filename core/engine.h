@@ -682,6 +682,11 @@ private:
     std::string pp_shm_dir_;
     std::vector<std::string> pp_shm_files_;
     int  pp_chain_link_mode(int peer) const;   /* the data path to `peer`: 0 kernel TCP, 1 verbs, 2 a shared ring (P3 round 2) */
+    /* P3 round 2 (the dry check's finding 19:55): stages sharing cards size their VRAM one after another -- RADIANCE_PP_COLOC_DIR (a
+     * directory both see) + RADIANCE_PP_COLOC_AFTER=k[,k..] (the stages that size first): before its budget's reading a stage
+     * waits for theirs to have allocated their pools (a marker each writes in the directory after plan()) */
+    int  pp_coloc_wait();
+    void pp_coloc_mark();
     int  pp_chain_map_peer(PpPeer& P, const std::string* fact);   /* a shared link: map the peer's ring files as this node's send rings */
     PpPeer* pp_peer_of(int node);
     int  pp_chain_check();          /* pp_check's part for a chain */

@@ -5335,8 +5335,10 @@ int Engine::start() {
                rows.empty() ? std::string() : "attention:\n" + rows);
     }
 
+    RAD_TRY(pp_coloc_wait());   /* P3 round 2: a stage that shares its cards sizes after the stages named first */
     RAD_TRY(plan());
     vram_trace("planned (pools allocated)");
+    pp_coloc_mark();
     RAD_TRY(load_weights());
     vram_trace("weights loaded");
     RAD_TRY(configure_kv());
