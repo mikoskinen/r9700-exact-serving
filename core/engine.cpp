@@ -2702,7 +2702,8 @@ int Engine::arena_step(const RadBatch* b) {
          * computes in, and a copy still going there when such a step starts would race it; a
          * pass's own copies are behind its own ops, which wait for them. */
         r->stager.set_next_prefill(more && level == 0);
-        r->stager.set_keep_early(stage_keep_early_mode());   /* lever EKP (tp8 loop D148) */
+        /* lever EKP (tp8 loop D148): RADIANCE_STAGE_KEEP_EARLY at start, or fn4 stage_noyield + 2 x M in process (the larger) */
+        r->stager.set_keep_early(std::max(stage_keep_early_mode(), fn4::stage_noyield_ekp(fn4::stage_noyield())));
     }
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
     return RAD_OK;
