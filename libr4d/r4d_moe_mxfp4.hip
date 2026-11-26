@@ -363,7 +363,7 @@ __global__ __launch_bounds__(256)
                   PB = G::PB;
     constexpr int PO = G::PO, TPA = G::TPA, TPW = G::TPW, SAK = G::SAK;
     static_assert(BM % 16 == 0 && 8 % G::WR == 0 && TC >= 1 && TC * 16 * WC == BN &&
-                      (Resident || CT == 1) && G::ACh >= 1 && G::WCh >= 1 && BN * KB <= Threads &&
+                      CT >= 1 && G::ACh >= 1 && G::WCh >= 1 && BN * KB <= Threads &&
                       BM * SAK <= Threads && G::Lds <= 65536,
                   "stage chunks must divide evenly over the block, in 64 KiB of LDS");
     __shared__ __align__(16) uint8_t aa[BM * PA], bb[G::BB];
@@ -445,7 +445,8 @@ __global__ __launch_bounds__(256)
         if (tid < BM * SAK) sa[tid] = sa_src >= 0 && skb * 128 < kc ? asp[skb] : 0;
     }
     const int ksn = (kc + StageK - 1) / StageK,
-              tiles = Resident ? min(CT, (m.N - colb + BN - 1) / BN) : 1, S = tiles * ksn;
+              tiles = min(CT, (m.N - colb + BN - 1) / BN), S = tiles * ksn;   /* CT 1 unless Resident, or lever MXJ's
+                                                                                 * streamed column tiles (r241: CT > 1 with A re-staged a stage) */
     r4d_u32x4 ra[Resident ? 1 : G::ACh], rw[G::WCh];
     uint32_t re = 0x7f7f7f7fu;
     float rsa = 0;
@@ -1284,8 +1285,8 @@ int g_mx_form_pin = 0, g_mx_pin_tile = 0, g_mx_pin_so = 0;
 #ifndef DJ_GU16
 #define DJ_GU16 0    /* BM32 BN64 K256 */
 #endif
-#ifndef DJ_DOWN16
-#define DJ_DOWN16 5  /* BM16 BN128 K256 */
+#ifndef DJ_DOWN
+#define DJ_DOWN 14   /* BM16 BN128 K256, 4 column tiles a block (streamed) */
 #endif
 /* DRAFTER lever MXJ: g_mx_dj = the live-jobs grid (Compact) for the DS ETP=1 P64 tiles the rule takes up to 192 routed rows,
  * and below 96 rows those tiles instead of the expert-major form (R4D_MX_DJ=1 at load; bench hook r4d_moe_mxfp4_dj). */
@@ -1297,15 +1298,15 @@ int mx_dj() {
     }
     return g_mx_dj;
 }
-template <int BM, int BN, int SK, bool C = false>
+template <int BM, int BN, int SK, bool C = false, int CT = 1>
 int mx_p64_ds_emit(RadStream stream, const RadTensor* aq, const RadTensor* as, const RadTensor* const* w,
                    const RadTensor* const* s, const RadTensor* sorted, const RadTensor* off,
                    const RadTensor* y, const MxMeta& m) {
     const long jobs = C ? ((long)m.T + BM - 1) / BM + std::min<long>(m.experts, m.T) + 1
                         : ((long)m.T + BM - 1) / BM + m.experts;
     if (jobs > 65535) return RAD_E_SHAPE;
-    return R4D_EMIT(stream, (moe_mxfp4_p64_kernel<BM, BN, SK, 1, false, C>),
-                    dim3(((long)m.N + BN - 1) / BN, jobs), dim3(256), 0, (const uint8_t*)aq->data,
+    return R4D_EMIT(stream, (moe_mxfp4_p64_kernel<BM, BN, SK, CT, false, C>),
+                    dim3(((long)m.N + BN * CT - 1) / (BN * CT), jobs), dim3(256), 0, (const uint8_t*)aq->data,
                     (const float*)as->data, w[0]->data, s[0]->data, w[1]->data, s[1]->data,
                     (const int*)sorted->data, (const int*)off->data, (uint16_t*)y->data, m);
 }
@@ -1350,6 +1351,12 @@ int mx_p64_ds_tile(int tile, RadStream stream, const RadTensor* aq, const RadTen
     case 7: return MX_DS(64, 64, 128);
     case 8: return MX_DS(32, 128, 128);
     case 9: return MX_DS(128, 64, 128);
+    /* lever MXJ's streamed column tiles (CT tiles a block, one stage sequence across them; bench pins, r241) */
+    case 11: return compact ? mx_p64_ds_emit<32, 128, 128, true, 2>(stream, aq, as, w, s, sorted, off, y, m) : RAD_E_INVAL;
+    case 12: return compact ? mx_p64_ds_emit<32, 128, 128, true, 4>(stream, aq, as, w, s, sorted, off, y, m) : RAD_E_INVAL;
+    case 13: return compact ? mx_p64_ds_emit<16, 128, 256, true, 2>(stream, aq, as, w, s, sorted, off, y, m) : RAD_E_INVAL;
+    case 14: return compact ? mx_p64_ds_emit<16, 128, 256, true, 4>(stream, aq, as, w, s, sorted, off, y, m) : RAD_E_INVAL;
+    case 15: return compact ? mx_p64_ds_emit<32, 64, 256, true, 2>(stream, aq, as, w, s, sorted, off, y, m) : RAD_E_INVAL;
     default: return RAD_E_INVAL;
     }
 #undef MX_DS
@@ -1451,13 +1458,17 @@ int body(const RadArgs* a, RadStream stream) {
     const bool ds_etp = !ds_ep && mx_p64_ds() && top == 6 &&
                         ((parts == 2 && kk[0] == 5120 && kk[1] == 5120 && ds_w(nn[0] / 2) && ds_w(nn[1] / 2)) ||
                          (parts == 1 && nn[0] == 5120 && nn[1] == 5120 && ds_w(kk[0]) && ds_w(kk[1])));
-    /* DRAFTER lever MXJ (R4D_MX_DJ=1): at the ETP=1 slices up to 192 routed rows (32 tokens) the tiles below on the live-jobs
-     * grid, and under 96 rows gate_up BM32 BN64 K256 / down BM16 BN128 K256 instead of the expert-major form's (E + 1) x N / 64
-     * blocks (xeon GPU1 r241, layer 20 w640, rank 0, us a layer-chain: 5 / 10 / 20 tokens (uniform routing) -12.1 / -12.0 /
+    /* DRAFTER lever MXJ (R4D_MX_DJ=1): at the ETP=1 slices gate_up up to 192 routed rows (32 tokens) on the live-jobs grid at
+     * tile 0 (also under 96 rows, instead of the expert-major form's (E + 1) x N / 64 blocks); the down below. First screen (xeon GPU1 r241, layer 20 w640, rank 0, us a layer-chain: 5 / 10 / 20 tokens (uniform routing) -12.1 / -12.0 /
      * -5.4 %, 16 / 32 tokens (X7) -7.5 / -2.9 %; at 48 / 64 tokens +1.1 / +2.9 %, so not there). Every form, the same bytes. */
-    const bool dj = mx_dj() == 1 && m.T <= 192;
+    /* r241k/l: the down call (sorted rows, K = the class width) on the live-jobs grid at BM16 BN128 K256 with FOUR column tiles a
+     * block streamed as one stage sequence (tile 14) up to 384 rows (64 tokens): down us a call at 5 / 10 / 20 / 48 / 64 tokens
+     * 99-103 / 165-174 / 294-304 (the grid alone) -> 93-98 / 157-167 / 274-286, and 383-439 / 433-513 (today's tile 8) -> 331-370 /
+     * 381-461. gate_up keeps tile 0 (on the grid up to 192 rows). */
+    const bool dj = mx_dj() == 1 && m.T <= (m.sorted_a ? 384 : 192);
     if (ds_etp && g_mx_form_pin == 0 && (m.T >= 96 || dj)) {
-        const int tile = m.T < 96 ? (m.sorted_a ? DJ_DOWN16 : DJ_GU16)
+        const int tile = dj && m.sorted_a ? DJ_DOWN
+                         : m.T < 96 ? DJ_GU16
                          : m.sorted_a ? (m.T < 6144 ? 8 : 2) : m.T < 3072 ? 0 : m.T < 18432 ? 8 : 1;
         m.stage_out = (m.sorted_a && tile == 2) || (!m.sorted_a && tile == 1);
         m.out16 = (reinterpret_cast<uintptr_t>(y->data) & 15) == 0 && m.yr % 8 == 0;
