@@ -216,6 +216,16 @@ TEST(the_sp_route_switches_are_deepseek41s_and_a_followers) {
         std::string e;
         CHECK(!fn4::check("pp_bg_room", 100, &e));      /* 0 or 256 .. 65536 */
         CHECK(fn4::check("pp_bg_room", 2600, &e));
+        CHECK(fn4::check("pp_bg_room", 4160 + 1048576, &e));       /* tp8 loop D146 (BGC): + 1048576 x K, K 1 .. 8 */
+        CHECK(fn4::check("pp_bg_room", 1048576, &e));              /* K 1 on the shared budget */
+        CHECK(fn4::check("pp_bg_room", 65536 + 8 * 1048576, &e));
+        CHECK(!fn4::check("pp_bg_room", 9 * 1048576, &e));         /* K 9 */
+        CHECK(!fn4::check("pp_bg_room", 100 + 1048576, &e));       /* rows 100 */
+        CHECK(!fn4::check("pp_bg_room", -1, &e));
+        CHECK(fn4::check("pp_bg_room", 4160 + 1048576 + 5 * 16777216, &e));     /* tp8 loop D146b (BGH): + 16777216 x H, H 1 .. 20 */
+        CHECK(fn4::check("pp_bg_room", 1048576 + 20 * 16777216, &e));
+        CHECK(!fn4::check("pp_bg_room", 4160 + 5 * 16777216, &e));              /* H without K */
+        CHECK(!fn4::check("pp_bg_room", 1048576 + 21 * 16777216, &e));          /* H 21 */
         CHECK(!fn4::check("pp_bg_join_ms", 60001, &e));
     }
     for (const int i : { (int)fn4::kDs41Sphc, (int)fn4::kDs41SphcAttn, (int)fn4::kDs41SphcSeg }) {
@@ -1301,11 +1311,19 @@ TEST(stage_noyield_follows_the_leaders_request_after_pp_lbp) {
     CHECK(!fn4::sched_switch(i));
     REQUIRE(std::getenv("RADIANCE_STAGE_NOYIELD") == nullptr);
     std::string e;
-    for (int v : { 0, 1 }) CHECK(fn4::check("stage_noyield", v, &e));
-    for (int v : { 2, -1, 4096 }) {
+    for (int v : { 0, 1, 2, 3, 4, 5 }) CHECK(fn4::check("stage_noyield", v, &e));   /* + 2 x M: lever EKP (tp8 loop D148) */
+    for (int v : { 6, -1, 4096 }) {
         CHECK(!fn4::check("stage_noyield", v, &e));
         CHECK(e.find("stage_noyield takes 0 (today) or 1") != std::string::npos);
+        CHECK(e.find("lever EKP") != std::string::npos);
     }
+    /* the two fields: SNY's bit, EKP's mode */
+    for (int v = 0; v <= 5; ++v) {
+        CHECK_EQ(fn4::stage_noyield_sny(v), v & 1);
+        CHECK_EQ(fn4::stage_noyield_ekp(v), v >> 1);
+    }
+    CHECK_EQ(fn4::stage_noyield_sny(-1), 0);
+    CHECK_EQ(fn4::stage_noyield_ekp(-1), 0);
     CHECK(fn4::check("bogus_stage_noyield", 1, &e) == false);
     CHECK(e.find("stage_noyield") != std::string::npos);   /* the unknown-switch reason lists it */
     CHECK_EQ(fn4::stage_noyield(), 0);
@@ -1336,9 +1354,14 @@ TEST(stage_noyield_follows_the_leaders_request_after_pp_lbp) {
     CHECK(fn4::request("stage_noyield", 1, &why));   /* the leader's request path */
     (void)fn4::apply_pending(3, sw);
     CHECK_EQ(fn4::stage_noyield(), 1);
-    CHECK(!fn4::request("stage_noyield", 2, &why));
-    CHECK(fn4::request("stage_noyield", 0, &why));
+    CHECK(!fn4::request("stage_noyield", 6, &why));
+    CHECK(fn4::request("stage_noyield", 4, &why));   /* lever EKP mode 2, SNY off */
     (void)fn4::apply_pending(4, sw);
+    CHECK_EQ(fn4::stage_noyield(), 4);
+    CHECK_EQ(fn4::stage_noyield_sny(fn4::stage_noyield()), 0);
+    CHECK_EQ(fn4::stage_noyield_ekp(fn4::stage_noyield()), 2);
+    CHECK(fn4::request("stage_noyield", 0, &why));
+    (void)fn4::apply_pending(5, sw);
     CHECK_EQ(fn4::stage_noyield(), 0);
 }
 

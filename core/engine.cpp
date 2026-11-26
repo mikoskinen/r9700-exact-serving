@@ -327,6 +327,15 @@ Engine::~Engine() {
                               "tp8 loop D138, reads only)", kvram_.stats_text().c_str(), (double)kvram_host_ns_ / 1e6,
                               (long long)kvram_host_n_, kvram_host_n_ ? (double)kvram_host_ns_ / 1e3 / (double)kvram_host_n_ : 0.0,
                               (double)kvram_host_max_ns_ / 1e6);
+    /* tp8 loop D143: the records' order across the link (the leader's frames; the follower's applies) */
+    if (kvram_.on() && pp_link_)
+        RAD_INFO("kvram records to the follower (tp8 loop D143%s): %lld steps' records in %lld frames, %lld of them in a frame "
+                 "sent before their own step's (a held head's, sent at its last segment); %zu steps' unsent at the stop",
+                 kvram_knobs().test_mut == 6 ? ", RADIANCE_KVRAM_TEST_MUT=6: each frame its own lane's, the order before" : "",
+                 (long long)kvram_q_steps_, (long long)kvram_q_frames_, (long long)kvram_q_moved_, kvram_q_.size());
+    if (pp_follower() && kvram_fol_lists_ > 0)
+        RAD_INFO("kvram records from the leader (tp8 loop D143): %lld lists applied, %lld of them after a list of a newer leader step "
+                 "(out of the leader's order)", (long long)kvram_fol_lists_, (long long)kvram_fol_ooo_);
     for (auto& r : ranks_) r->kv.free_kvram(rad_device_allocator());
     step_state_fini();
     ranks_.clear();
@@ -1083,7 +1092,7 @@ void Engine::fn4_apply_changes(const int* sw) {
              * next plan's lane_split_bg on this thread; only with a BG lane (else 0). The follower plans nothing: leader-only. */
             if (sw[fn4::kPpBgRoom] != fn4::kNoChange) {
                 if (lanes_.bg_lane() >= 0) lanes_.set_bg_room(sw[fn4::kPpBgRoom]);
-                fn4::note_sched(fn4::kPpBgRoom, (int)lanes_.bg_room());
+                fn4::note_sched(fn4::kPpBgRoom, (int)lanes_.bg_room_value());   /* tp8 loop D146: + 1048576 x K (BGC) */
             }
             if (sw[fn4::kPpBgJoinMs] != fn4::kNoChange) {
                 if (lanes_.bg_lane() >= 0) lanes_.set_bg_join_ms(sw[fn4::kPpBgJoinMs]);
@@ -2580,6 +2589,22 @@ void Engine::loan_tick(bool idle) {
  * a one-chunk prompt beside four decoders 8-12 % slower at both widths (the whole pooled set, 9-21
  * GB a rank, crosses the link by DMA for a ~1-2k-row step whose compute cannot hide it), and the
  * chunks of a 31k prompt beside four decoders 3.8 % faster at 2.25 bpw, 5.8 % slower at 2.9. */
+/* Lever EKP (tp8 loop D148, DECODE round 120): RADIANCE_STAGE_KEEP_EARLY=1 at start -- the early layers a pass's end
+ * staged for the next prompt pass are kept across unarmed passes (PrefillStager::set_keep_early); unset / 0: today. */
+static int stage_keep_early_mode() {
+    static const int mode = [] {
+        const char* e = getenv("RADIANCE_STAGE_KEEP_EARLY");
+        const int m = e && *e && (!std::strcmp(e, "1") || !std::strcmp(e, "2")) ? std::atoi(e) : 0;
+        if (m)
+            RAD_INFO("prefill staging: RADIANCE_STAGE_KEEP_EARLY=%d (lever EKP, tp8 loop D148) -- the next prompt pass's first "
+                     "layers a pass's end staged stay in the ring across decode passes%s (their units published home meanwhile) "
+                     "for the next armed pass at the same ring; dropped before the arena loan grows", m,
+                     m == 2 ? " and across an armed pass that starts past them (a leader's tail part)" : "");
+        return m;
+    }();
+    return mode;
+}
+
 static int stage_mixed_mode() {
     static const int mode = [] {
         const char* e = getenv("RADIANCE_STAGE_MIXED");
@@ -2684,6 +2709,8 @@ int Engine::arena_step(const RadBatch* b) {
          * computes in, and a copy still going there when such a step starts would race it; a
          * pass's own copies are behind its own ops, which wait for them. */
         r->stager.set_next_prefill(more && level == 0);
+        /* lever EKP (tp8 loop D148): RADIANCE_STAGE_KEEP_EARLY at start, or fn4 stage_noyield + 2 x M in process (the larger) */
+        r->stager.set_keep_early(std::max(stage_keep_early_mode(), fn4::stage_noyield_ekp(fn4::stage_noyield())));
     }
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
     return RAD_OK;
@@ -2746,9 +2773,22 @@ void Engine::arena_tick(uint64_t now_ns) {
         const int64_t want = r->arena_lent[(size_t)level];
         if (want <= r->mover.loan(Mover::kLendArena)) continue;
         if (rad_dev_set(r->device) < 0) continue;
+        /* Lever EKP (tp8 loop D148): kept early layers leave the ring before the loan can place slab units there (every
+         * rank thread is parked; the lend's copies queue behind the early ones on the mover's stream) */
+        if (r->stager.keep_early() == 1 && r->stager.has_early()) r->stager.drop_early();
         (void)r->mover.set_loan(Mover::kLendArena, want);
     }
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    /* Lever EKP's counters, rank 0, at most once a minute while they move (log only; every mode) */
+    if (!ranks_.empty() && ranks_[0]->stager.enabled()) {
+        const PrefillStager::EarlyStats& e = ranks_[0]->stager.early_stats();
+        const int64_t sig = e.made + e.adopted + e.kept + e.kept_armed + e.drop_unarmed + e.drop_armed + e.drop_rebase + e.drop_loan;
+        if (sig != ekp_line_sig_ && now_ns - ekp_line_ns_ >= 60ull * 1000000000ull) {
+            ekp_line_sig_ = sig;
+            ekp_line_ns_ = now_ns;
+            RAD_INFO("%s", ranks_[0]->stager.early_text(ranks_[0]->index).c_str());
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ the idle-tier tick */
