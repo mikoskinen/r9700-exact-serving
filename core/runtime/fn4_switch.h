@@ -867,6 +867,13 @@
  *                   a MIXED step beside the lane's decode rows (M lq333: 116-169 such last chunks an arm, 54.7-81.9 lane-s = 25-41 % of
  *                   the decode lanes' MIXED excess). Nothing of it in flight: M8's whole lend / home as today. Needs pp_long_bg > 0.
  *                   Order and placement of the prompt's own grid pieces only (rule A).
+ *                   + 8 x K, K 1..3 (tp8 loop D141, DECODE round 117, lever LBK; on a pull form 1 / 2, with or without LBL: 9, 10, 13, 14,
+ *                   17, 18, 21, 22, 25, 26, 29, 30): the pull is made only while fewer than K OTHER BG lanes have a step in flight or a
+ *                   piece in their inbox, so at most K BG lanes run pulled pieces of the running LBG prompts and the rest stay for the
+ *                   homes' own LBG walks (newcomers) and give the leader's card back to the decode lanes (M lq350-sta ilm3b, FINDINGS
+ *                   DECODE ANSWER 10:0x 26.11.: LBP over three BG lanes ran 5.0 BG steps a second through two 645k prompts' prefill, decode
+ *                   105 tok/s vs 168-238 in the other arms, admission waits in 87 % of the window, six 20-75k newcomers 61-104 s TTFT).
+ *                   Order of issue only (rule A).
  *   pp_wait_steal  scheduler, the two-node LEADER (tp8 loop P65, lever WST; 121 here, after pp_long_bg): D = 1 .. 8 -- a decode
  *                   lane's plan first takes FRESH waiting requests (never planned, nothing looked up or held) from the other decode
  *                   lanes' queues while it has a free card for each and the two lanes' live counts (running + waiting) stay within D
@@ -1479,6 +1486,9 @@ int  pp_lbp();
 /* tp8 loop D127 (lever LBL = pp_lbp + 4): the pull's own form (0 / 1 LBP / 2 LBO) and whether LBL is on, from a pp_lbp value */
 inline int  lbp_pull_form(int v) { return v > 0 ? (v & 3) : 0; }
 inline bool lbp_lbl(int v) { return v > 0 && (v & 4) != 0; }
+/* tp8 loop D141 (lever LBK = pp_lbp + 8 x K, K 1..3, DECODE round 117): an idle BG lane pulls only while fewer than K OTHER BG lanes have a
+ * step in flight or a piece in their inbox; 0 = no cap (today) */
+inline int  lbp_cap(int v) { return v > 0 ? (v >> 3) & 3 : 0; }
 /* Lever TI: the plugin's source of a CONV group's window at a row inside a step (rad_ckpt_conv_src): for rank `rank`, the
  * device address of the step's mapped token ids (one i32 a row, in the batch's row order) and the window's ids `ctx`
  * (conv_width - 1). 1 when a plugin serves it, else 0. */
