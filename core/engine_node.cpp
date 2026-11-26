@@ -3934,17 +3934,71 @@ int Engine::pp_coloc_wait() {
 void Engine::pp_coloc_mark() {
     const char* dir = std::getenv("RADIANCE_PP_COLOC_DIR");
     if (!dir || !*dir || !pp_on() || !pp_run_nonce_) return;
+    /* the dry check's finding 20:48: the budget's later terms held a card before the marker goes (the stage that sizes after it then
+     * sees them taken), released right before they are allocated (pp_coloc_release, after configure_kv) */
+    /* RADIANCE_PP_COLOC_TEST_HOLD=0: no hold (host tests only: the negative control of the check at ready) */
+    const char* th = std::getenv("RADIANCE_PP_COLOC_TEST_HOLD");
+    if (coloc_later_ > 0 && !(th && !std::strcmp(th, "0"))) {
+        for (auto& r : ranks_) {
+            (void)rad_dev_set(r->device);
+            void* p = rad_dev_alloc(coloc_later_, RAD_MEM_DEVICE);
+            if (!p) {
+                RAD_WARN("pipeline chain: stage %d could not hold %s on card %d for its later allocations (%s): a stage sizing after "
+                         "the marker may take that room", cfg_.pp_rank, humanb(coloc_later_).c_str(), r->device, rad_dev_last_error());
+                continue;
+            }
+            coloc_hold_.push_back(p);
+        }
+        if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    }
+    rad_dev_alloc_totals(RAD_MEM_DEVICE, &coloc_dev_at_mark_, nullptr);
+    coloc_dev_at_mark_ += rad_dev_vmem_committed();   /* the elastic pools' and the arena's committed granules too */
     const std::string m = coloc_marker(dir, pp_run_nonce_, cfg_.pp_rank);
     const std::string tmp = m + ".tmp";
     if (FILE* f = std::fopen(tmp.c_str(), "w")) {
         std::fprintf(f, "%d\n", (int)getpid());
         std::fclose(f);
         if (std::rename(tmp.c_str(), m.c_str()) == 0) {
-            RAD_INFO("pipeline chain: stage %d's pools are allocated: %s written (RADIANCE_PP_COLOC_DIR)", cfg_.pp_rank, m.c_str());
+            RAD_INFO("pipeline chain: stage %d's pools are allocated and %s a card held for its later allocations: %s written "
+                     "(RADIANCE_PP_COLOC_DIR)", cfg_.pp_rank, humanb(coloc_hold_.empty() ? 0 : coloc_later_).c_str(), m.c_str());
             return;
         }
     }
     RAD_WARN("pipeline chain: stage %d could not write %s: a stage waiting on it stops at RADIANCE_PP_COLOC_MS", cfg_.pp_rank, m.c_str());
+}
+
+void Engine::pp_coloc_release() {
+    if (coloc_hold_.empty()) return;
+    for (void* p : coloc_hold_) rad_dev_free(p, RAD_MEM_DEVICE);
+    RAD_INFO("pipeline chain: stage %d releases the %s a card it held since its marker: its later allocations go there now", cfg_.pp_rank,
+             humanb(coloc_later_).c_str());
+    coloc_hold_.clear();
+}
+
+/* the finding 20:48's check: this process's card bytes at ready against those at the marker (the hold included) -- more now = an
+ * allocation after the marker that the hold did not cover, which a stage sizing after the marker could have taken */
+int Engine::pp_coloc_check() {
+    if (coloc_dev_at_mark_ < 0) return RAD_OK;
+    int64_t now = 0;
+    rad_dev_alloc_totals(RAD_MEM_DEVICE, &now, nullptr);
+    now += rad_dev_vmem_committed();
+    const int64_t over = now - coloc_dev_at_mark_;
+    const char* st = std::getenv("RADIANCE_PP_COLOC_STRICT");
+    const bool strict = st && !std::strcmp(st, "1");
+    if (over > 0) {
+        if (strict)
+            RAD_ERR("pipeline chain: stage %d allocated %s on its cards after its VRAM-order marker beyond what it held there (%s at the "
+                    "marker, %s at ready; RADIANCE_PP_COLOC_STRICT=1)", cfg_.pp_rank, humanb(over).c_str(),
+                    humanb(coloc_dev_at_mark_).c_str(), humanb(now).c_str());
+        else
+            RAD_WARN("pipeline chain: stage %d allocated %s on its cards after its VRAM-order marker beyond what it held there (%s at "
+                     "the marker, %s at ready)", cfg_.pp_rank, humanb(over).c_str(), humanb(coloc_dev_at_mark_).c_str(),
+                     humanb(now).c_str());
+        return strict ? RAD_E_NOMEM : RAD_OK;
+    }
+    RAD_INFO("pipeline chain: stage %d's card bytes after its VRAM-order marker stayed within what it held there (%s at the marker, %s "
+             "at ready)", cfg_.pp_rank, humanb(coloc_dev_at_mark_).c_str(), humanb(now).c_str());
+    return RAD_OK;
 }
 
 /* R2-C: the marker goes once every link is ready (its waiter sized long before) */
@@ -4357,6 +4411,11 @@ int Engine::pp_chain_setup() {
     }
     if (me == 0)
         for (int ix = 0; ix < n_lanes_ * RAD_PP_N_RINGS; ++ix) g.ring[ix] = pp_send_[ix] ? pp_send_[ix] : pp_recv_[ix];
+    /* the dry check's finding 20:48: nothing on the cards past the VRAM-order marker beyond its hold -- before this stage says ready */
+    if (const int cs = pp_coloc_check(); cs < 0) {
+        for (PpPeer& P : pp_peers_) P.link->fail(fmt("stage %d: its card allocations after its VRAM-order marker went past its hold", me));
+        return cs;
+    }
     /* ready on every link before the leader serves */
     const std::string who = me == 0 ? std::string("leader") : fmt("stage %d", me);
     for (PpPeer& P : pp_peers_)

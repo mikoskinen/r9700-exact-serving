@@ -688,6 +688,14 @@ private:
     int  pp_coloc_wait();
     void pp_coloc_mark();
     void pp_coloc_unmark();
+    /* the dry check's finding 20:48: everything this stage allocates on its cards after plan() -- the budget's fixed terms (arena
+     * + its stage, the step slabs / staging incl. the lazy tier copies, queues, prefetch, drift) -- is held as one block a card
+     * from before the marker until configure_kv is done, so a stage that sizes after the marker sees it as taken */
+    int64_t coloc_later_ = 0;
+    std::vector<void*> coloc_hold_;
+    int64_t coloc_dev_at_mark_ = -1;
+    void pp_coloc_release();
+    int  pp_coloc_check();   /* at ready: this process's card bytes now against at the marker (RADIANCE_PP_COLOC_STRICT=1: over = refuse) */
     /* review round 2 R2-C: the run's id -- the leader's nonce, sent in its rendezvous-1 facts ('run nonce', node-own): the COLOC
      * markers are named by it (per chain, per run) */
     uint64_t pp_run_nonce_ = 0;

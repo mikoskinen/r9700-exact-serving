@@ -903,8 +903,11 @@ TEST(stages_sharing_cards_size_their_vram_one_after_another) {
     }
     {
         Serving pp;
-        REQUIRE(pp.start(w, "0:1+5:6/1:2+3:4/2:3+4:5", { "--pp-lanes", "2" }, { "RADIANCE_PP_COLOC_DIR=" + dir.path },
-                         {}, { {}, { "RADIANCE_PP_COLOC_AFTER=2" }, {} }));
+        /* RADIANCE_PP_COLOC_STRICT=1 (the dry check's finding 20:48): a stage refuses to start when it allocated on its cards after
+         * its marker beyond the hold it took for its later allocations */
+        REQUIRE(pp.start(w, "0:1+5:6/1:2+3:4/2:3+4:5", { "--pp-lanes", "2" },
+                         { "RADIANCE_PP_COLOC_DIR=" + dir.path, "RADIANCE_PP_COLOC_STRICT=1" }, {},
+                         { {}, { "RADIANCE_PP_COLOC_AFTER=2" }, {} }));
         CHECK(complete(pp.port, p, 12) == ref);
         CHECK_EQ(markers(), 1);   /* this run's are gone; the other run's stays */
         kill(pp.lead.child.pid, SIGTERM);
@@ -918,6 +921,30 @@ TEST(stages_sharing_cards_size_their_vram_one_after_another) {
         CHECK(sl[0].find("stage 1 sizes its VRAM after stage 2") != std::string::npos);
         CHECK(sl[0].find("stage 1 sizes its VRAM now") != std::string::npos);
         CHECK(sl[1].find("stage 2's pools are allocated") != std::string::npos);
+        CHECK(sl[1].find("releases the ") != std::string::npos);
+        CHECK(sl[1].find("stage 2's card bytes after its VRAM-order marker stayed within what it held there") != std::string::npos);
+        if (const size_t at = sl[1].find("stage 2's card bytes after its VRAM-order marker"); at != std::string::npos)
+            fprintf(stderr, "    %s\n", sl[1].substr(at, sl[1].find('\n', at) - at).c_str());
+        if (const size_t at = sl[1].find("stage 2's pools are allocated and "); at != std::string::npos)
+            fprintf(stderr, "    %s\n", sl[1].substr(at, sl[1].find('\n', at) - at).c_str());
+    }
+    /* the check's negative control: no hold (RADIANCE_PP_COLOC_TEST_HOLD=0) -> stage 2's later allocations land after its marker
+     * beyond what it held -> under RADIANCE_PP_COLOC_STRICT=1 it refuses to start, by name */
+    {
+        Serving nh;
+        CHECK(!nh.start(w, "0:1+5:6/1:2+3:4/2:3+4:5", { "--pp-lanes", "2" },
+                        { "RADIANCE_PP_COLOC_DIR=" + dir.path, "RADIANCE_PP_COLOC_STRICT=1" }, {},
+                        { {}, { "RADIANCE_PP_COLOC_AFTER=2" }, { "RADIANCE_PP_COLOC_TEST_HOLD=0" } }));
+        bool named = false;
+        for (auto& st : nh.stage)
+            if (st) {
+                st->finish(30);
+                named = named || st->output().find("allocated") != std::string::npos &&
+                                     st->output().find("after its VRAM-order marker beyond what it held there") != std::string::npos;
+            }
+        if (nh.lead.child.pid > 0) nh.lead.finish(30);
+        fprintf(stderr, "    without the hold: the start %s by name\n", named ? "refused" : "was NOT refused");
+        CHECK(named);
     }
     /* stage 2 waits on stage 1 and stage 1 on stage 2 (a start that cannot size), then stage 2 is killed: stage 1 must stop at once */
     Serving dead;

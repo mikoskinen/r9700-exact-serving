@@ -2769,6 +2769,8 @@ int Engine::plan() {
         VramBudget vb;
         RAD_TRY(vram_budget_resolve(cfg_, facts, &vb));
         kvp_claimable_ = vb.capacity > 0 ? vb.claimable : -1;   /* tp8 loop F66 (lever KVP) */
+        /* P3 round 2b (the dry check's finding 20:48): what this node allocates a card after plan(), held at the COLOC marker */
+        coloc_later_ = std::max<int64_t>(0, vb.arena + vb.stage + vb.staging + vb.queues + vb.prefetch + vb.drift);
         if (!vb.report.empty()) RAD_INFO("%s", vb.report.c_str());
         decide("vram split",
                fmt("weights %s (experts %s of it), KV cache %s, a card", humanb(vb.weights).c_str(),
@@ -5343,6 +5345,7 @@ int Engine::start() {
     vram_trace("weights loaded");
     RAD_TRY(configure_kv());
     vram_trace("KV configured");
+    pp_coloc_release();   /* P3 round 2b: the later terms' hold goes right before they are allocated */
 
     for (auto& r : ranks_) {
         LogRank lr(r->index);
