@@ -2577,6 +2577,21 @@ void Engine::loan_tick(bool idle) {
  * a one-chunk prompt beside four decoders 8-12 % slower at both widths (the whole pooled set, 9-21
  * GB a rank, crosses the link by DMA for a ~1-2k-row step whose compute cannot hide it), and the
  * chunks of a 31k prompt beside four decoders 3.8 % faster at 2.25 bpw, 5.8 % slower at 2.9. */
+/* Lever EKP (tp8 loop D148, DECODE round 120): RADIANCE_STAGE_KEEP_EARLY=1 at start -- the early layers a pass's end
+ * staged for the next prompt pass are kept across unarmed passes (PrefillStager::set_keep_early); unset / 0: today. */
+static int stage_keep_early_mode() {
+    static const int mode = [] {
+        const char* e = getenv("RADIANCE_STAGE_KEEP_EARLY");
+        const int m = e && *e && !std::strcmp(e, "1") ? 1 : 0;
+        if (m)
+            RAD_INFO("prefill staging: RADIANCE_STAGE_KEEP_EARLY=1 (lever EKP, tp8 loop D148) -- the next prompt pass's first "
+                     "layers a pass's end staged stay in the ring across decode passes (their units published home meanwhile) "
+                     "for the next armed pass at the same ring; dropped before the arena loan grows");
+        return m;
+    }();
+    return mode;
+}
+
 static int stage_mixed_mode() {
     static const int mode = [] {
         const char* e = getenv("RADIANCE_STAGE_MIXED");
@@ -2681,6 +2696,7 @@ int Engine::arena_step(const RadBatch* b) {
          * computes in, and a copy still going there when such a step starts would race it; a
          * pass's own copies are behind its own ops, which wait for them. */
         r->stager.set_next_prefill(more && level == 0);
+        r->stager.set_keep_early(stage_keep_early_mode());   /* lever EKP (tp8 loop D148) */
     }
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
     return RAD_OK;
@@ -2743,9 +2759,22 @@ void Engine::arena_tick(uint64_t now_ns) {
         const int64_t want = r->arena_lent[(size_t)level];
         if (want <= r->mover.loan(Mover::kLendArena)) continue;
         if (rad_dev_set(r->device) < 0) continue;
+        /* Lever EKP (tp8 loop D148): kept early layers leave the ring before the loan can place slab units there (every
+         * rank thread is parked; the lend's copies queue behind the early ones on the mover's stream) */
+        if (r->stager.keep_early() == 1 && r->stager.has_early()) r->stager.drop_early();
         (void)r->mover.set_loan(Mover::kLendArena, want);
     }
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    /* Lever EKP's counters, rank 0, at most once a minute while they move (log only; every mode) */
+    if (!ranks_.empty() && ranks_[0]->stager.enabled()) {
+        const PrefillStager::EarlyStats& e = ranks_[0]->stager.early_stats();
+        const int64_t sig = e.made + e.adopted + e.kept + e.drop_unarmed + e.drop_armed + e.drop_rebase + e.drop_loan;
+        if (sig != ekp_line_sig_ && now_ns - ekp_line_ns_ >= 60ull * 1000000000ull) {
+            ekp_line_sig_ = sig;
+            ekp_line_ns_ = now_ns;
+            RAD_INFO("%s", ranks_[0]->stager.early_text(ranks_[0]->index).c_str());
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ the idle-tier tick */
