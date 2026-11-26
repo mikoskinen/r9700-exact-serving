@@ -731,6 +731,10 @@ public:
     bool     prb_resident(int32_t u) const;
     bool     prb_pooled(int32_t u) const;
     int64_t  prb_keep_bytes() const { return tk_keep_bytes_; }
+    /* Lever PIE's copy line (tp8 loop P132): the last prompt_swap's copies timed on the transfer stream (a mark after
+     * the gate's wait, one after the last copy list) with their bytes. True once per swap that copied something, when
+     * both marks have passed and the backend timed them; a later swap before the read replaces the marks. */
+    bool     prb_copy_time(float* ms, int64_t* bytes);
 
     /* Where a unit's bytes are right now, as a device-visible address, or null for a file-tier
      * unit that has not been staged. */
@@ -1103,6 +1107,9 @@ private:
     struct PrbLayerEv { RadEvent ev = nullptr; bool live = false; std::vector<int32_t> units; };
     std::vector<PrbLayerEv> prb_ev_;
     RadEvent              prb_gate_ = nullptr;
+    RadEvent              prb_t0_ = nullptr, prb_t1_ = nullptr;   /* lever PIE: the last swap's copy marks */
+    int64_t               prb_t_bytes_ = 0;
+    bool                  prb_t_live_ = false;
     std::vector<RadEvent> prb_pending_;   /* a unit's PRB copy event until prb_settle saw it pass (republish keeps it) */
     /* Lever Z0-W (draft_w_setup). */
     struct DwStretch { char* dev = nullptr; int64_t bytes = 0; void* host = nullptr; };

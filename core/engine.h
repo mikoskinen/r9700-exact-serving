@@ -499,8 +499,19 @@ private:
     int        prb_bringup();
     int        prb_release(const RadBatch* b, bool switches);
     int        prb_follow(const RadBatch* b, int32_t end, bool keep);
-    int        prb_enter(const RadBatch* b, int64_t ahead);
+    int        prb_enter(const RadBatch* b, int64_t ahead, int how = 0);   /* how: 0 a head release, 1 PIE's idle entry, 2 PIE's top-up */
     int        prb_leave(const char* why);
+    /* Lever PIE (tp8 loop P132, core/place/prb_pie.h; RADIANCE_PP_PRB_IDLE_MS=N on the leader with RADIANCE_PP_PRB=1): the body
+     * entered after N ms with nothing in flight (step_loop_lanes' idle branch); the next head release adopts it (a long prompt's
+     * body pass, the body units the arena's recall dropped since topped up) or leaves first. And the swaps' copy line: rank 0's
+     * transfer-stream ms and GB/s of each swap (Mover::prb_copy_time), read at the next release or idle tick. */
+    uint64_t   pie_idle_ns_ = 0;          /* N ms in ns; 0 = off */
+    uint64_t   pie_since_ = 0;            /* the current idle stretch's start (0: work in flight) */
+    bool       pie_on_ = false;           /* the body is in from an idle entry, not yet adopted */
+    const char* prb_copy_what_ = nullptr; /* the swap whose copy line is still to be read on rank 0 */
+    struct PieAcc { int64_t enters = 0, adopted = 0, left = 0, topup_units = 0, copy_lines = 0; double copy_ms = 0, copy_gib = 0; } pie_acc_;
+    int        prb_idle_tick(uint64_t now);
+    void       prb_copy_line();
     int        prb_tick_settle();
     /* Review F2 / F3: the follower's count of the leader's switch requests it took (fn4::follow);
      * the leader's ask of the follower (fn4::set_peer_check), one at a time. */

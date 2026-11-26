@@ -86,6 +86,8 @@ Mover::~Mover() {
     for (RadEvent e : lead_) if (e) rad_event_destroy(e);
     for (RadEvent e : win_ev_) if (e) rad_event_destroy(e);
     if (gate_) rad_event_destroy(gate_);
+    if (prb_t0_) rad_event_destroy(prb_t0_);   /* lever PIE's copy marks */
+    if (prb_t1_) rad_event_destroy(prb_t1_);
     for (ClassPools& c : pools_)
         if (c.park_base) rad_dev_free(c.park_base, RAD_MEM_HOST_PINNED);
     /* Lever DL's host copies are always the mover's own (outside the budget). */
@@ -2508,6 +2510,17 @@ bool Mover::prb_pooled(int32_t u) const {
     return us.tier == Tier::HostPinned && us.slab_slot < 0 && us.pool_slot >= 0 && !unit_in_flight(u);
 }
 
+bool Mover::prb_copy_time(float* ms, int64_t* bytes) {
+    if (!prb_t_live_ || !prb_t0_ || !prb_t1_) return false;
+    if (rad_event_query(prb_t1_) != 1) return false;
+    prb_t_live_ = false;
+    float v = 0.0f;
+    if (rad_event_elapsed_ms(prb_t0_, prb_t1_, &v) < 0) return false;
+    if (ms) *ms = v;
+    if (bytes) *bytes = prb_t_bytes_;
+    return true;
+}
+
 void Mover::prb_settle() {
     for (PrbLayerEv& e : prb_ev_) {
         if (!e.live) continue;
@@ -2553,6 +2566,12 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
     if (!prb_gate_) RAD_TRY(rad_event_create(&prb_gate_));
     RAD_TRY(rad_event_record(prb_gate_, compute_));
     RAD_TRY(rad_event_wait(mover_, prb_gate_));
+    /* Lever PIE's copy line: a mark once the gate has passed (the copies may start), another after the last list. Timing
+     * only; a backend that cannot make or time them leaves the line unread. */
+    if (!prb_t0_ && rad_event_create_local(&prb_t0_) < 0) prb_t0_ = nullptr;
+    if (!prb_t1_ && rad_event_create_local(&prb_t1_) < 0) prb_t1_ = nullptr;
+    const bool timed = prb_t0_ && prb_t1_ && rad_event_record(prb_t0_, mover_) >= 0;
+    prb_t_live_ = false;
     /* 3. The `in` units into the freed slots of their class, in the order given, one copy list and one event a layer. */
     std::vector<RadCopySeg> segs;
     std::vector<std::pair<int32_t, int64_t>> group;   /* unit, slot */
@@ -2609,6 +2628,10 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
         ++stats_.promotions;
     }
     RAD_TRY(flush());
+    if (timed && n > 0 && rad_event_record(prb_t1_, mover_) >= 0) {
+        prb_t_bytes_ = nb;
+        prb_t_live_ = true;
+    }
     /* 4. Slots no `in` unit took go back to the free list: a later move into one waits on the mover's own gate, recorded
      *    on the compute stream after this point. */
     for (size_t c = 0; c < freed.size(); ++c)

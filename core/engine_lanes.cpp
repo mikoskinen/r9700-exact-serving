@@ -2972,11 +2972,16 @@ int Engine::step_loop_lanes() {
             expire_tick(rad_mono_ns());
             loan_tick(/*idle=*/true);
             kvram_pair_lend_tick();   /* VRAM audit 26.11. (track K): no-op unless RADIANCE_KVRAM_LEND_PAIR=1 on a pipeline */
+            /* Lever PIE (tp8 loop P132): the body enters ahead of the next prompt after RADIANCE_PP_PRB_IDLE_MS idle (every rank
+             * parked: nothing in flight); and the PRB swaps' copy line */
+            if (prb_mode_)
+                if (const int pe = prb_idle_tick(rad_mono_ns()); pe < 0) return pe;
             if (idle < 200) ++idle;
             std::this_thread::sleep_for(std::chrono::microseconds(idle * 5));
             continue;
         }
         idle = 0;
+        pie_since_ = 0;   /* lever PIE: work in flight ends the idle stretch */
         if (bgr_on) {   /* tp8 loop D32: this round's time by the state at its start */
             const uint64_t now = rad_mono_ns();
             bool bg_busy = false;

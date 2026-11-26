@@ -27,6 +27,7 @@
 #include "text/tokenizer.h"
 #include "util/stallwatch.h"
 #include "vram_least.h"   /* tp8 loop D134 */
+#include "place/prb_pie.h"   /* tp8 loop P132 (lever PIE) */
 
 #include <atomic>
 #include <chrono>
@@ -4828,19 +4829,66 @@ int Engine::prb_bringup() {
              "while a lone prompt has PSK body passes and >= %lld rows to come (passes of >= %lld rows); every trunk class "
              "keeps host copies (%s pinned, outside --host-pool-mib, all ranks); heat swaps are held meanwhile",
              (int)prb_layers_, (long long)prb_rows_, (long long)prb_min_tok_, humanb(keep).c_str());
+    /* Lever PIE (tp8 loop P132): the leader's idle entry. A follower follows the leader's frames as before. */
+    const char* pe = std::getenv("RADIANCE_PP_PRB_IDLE_MS");
+    pie_idle_ns_ = pp_follower() ? 0 : pie_parse_ms(pe);
+    if (pe && *pe && !pie_idle_ns_)
+        RAD_WARN("RADIANCE_PP_PRB_IDLE_MS=%s: lever PIE stays off (%s)", pe,
+                 pp_follower() ? "a follower enters with the leader's frames" : "not 1 .. 600000 ms");
+    if (pie_idle_ns_)
+        RAD_INFO("lever PIE (RADIANCE_PP_PRB_IDLE_MS=%s, tp8 loop P132): after %s ms with nothing in flight the body enters ahead "
+                 "of the next prompt; the next head release keeps it for a long prompt's body pass (PRB's rule; the units the "
+                 "arena's recall dropped since topped up) and leaves first otherwise; each line counts the entries so far",
+                 pe, pe);
     return RAD_OK;
 }
 
-int Engine::prb_enter(const RadBatch* b, int64_t ahead) {
+/* Lever PIE / PRB: the last swap's copies on rank 0's card, once they have landed (one line a swap). */
+void Engine::prb_copy_line() {
+    if (!prb_copy_what_ || ranks_.empty()) return;
+    float ms = 0.0f;
+    int64_t bytes = 0;
+    Rank& r0 = *ranks_[0];
+    if (rad_dev_set(r0.device) < 0) return;
+    if (!r0.mover.prb_copy_time(&ms, &bytes)) return;
+    const double gib = (double)bytes / (double)(1ull << 30);
+    ++pie_acc_.copy_lines;
+    pie_acc_.copy_ms += ms;
+    pie_acc_.copy_gib += gib;
+    RAD_INFO("lever PRB: the %s's copies on rank 0's card: %.1f ms for %s = %.1f GB/s (tp8 loop P132)", prb_copy_what_, (double)ms,
+             humanb(bytes).c_str(), ms > 0.0f ? (double)bytes / ((double)ms * 1e6) : 0.0);
+    prb_copy_what_ = nullptr;
+}
+
+/* Lever PIE: from step_loop_lanes' idle branch (empty fifo: every rank parked). */
+int Engine::prb_idle_tick(uint64_t now) {
+    if (!prb_mode_) return RAD_OK;
+    prb_copy_line();
+    if (!pie_idle_ns_) return RAD_OK;
+    if (!pie_since_) {
+        pie_since_ = now;
+        return RAD_OK;
+    }
+    if (!pie_idle_enters(pie_idle_ns_, pie_since_, now, prb_on_)) return RAD_OK;
+    RAD_TRY(prb_enter(nullptr, 0, 1));
+    pie_on_ = prb_on_;
+    if (pie_on_) ++pie_acc_.enters;
+    return RAD_OK;
+}
+
+int Engine::prb_enter(const RadBatch* b, int64_t ahead, int how) {
     const uint64_t t0 = rad_mono_ns();
+    prb_copy_line();
     const int32_t nl = meta_.n_layers > 0 ? (int32_t)meta_.n_layers : INT32_MAX;
     int64_t n_in = 0, n_out = 0, nb = 0, want_in = 0;
     for (auto& rp : ranks_) {
         Rank& r = *rp;
         if (rad_dev_set(r.device) < 0) return RAD_E_DEVICE;
         r.mover.prb_settle();
-        r.prb_in.clear();
-        r.prb_out.clear();
+        if (how != 2) {   /* lever PIE's top-up adds to the idle entry's lists */
+            r.prb_in.clear();
+            r.prb_out.clear();
+        }
         const Plan& P = r.plan;
         /* The body's pooled units, layer by layer (a body that does not fit keeps its first layers). */
         std::vector<int32_t> in;
@@ -4874,32 +4922,52 @@ int Engine::prb_enter(const RadBatch* b, int64_t ahead) {
         int64_t placed = 0, bytes = 0;
         RAD_TRY(r.mover.prompt_swap(in, out, &r.heat, &placed, &bytes));
         for (int32_t u : in) if (r.mover.prb_resident(u)) r.prb_in.push_back(u);
-        for (int32_t u : out) if (r.mover.prb_pooled(u)) r.prb_out.push_back(u);
+        for (int32_t u : out)
+            if (r.mover.prb_pooled(u)) {
+                r.prb_out.push_back(u);
+                ++n_out;
+            }
         n_in += placed;
-        n_out += (int64_t)r.prb_out.size();
         nb += bytes;
     }
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    const uint64_t entered = prb_enter_ns_;
     prb_on_ = true;
     prb_exit_step_ = -1;
     prb_exit_now_ = false;
     prb_last_ns_ = prb_enter_ns_ = rad_mono_ns();
     const double ms = (double)(prb_last_ns_ - t0) * 1e-6;
-    ++prb_acc_.enters;
+    if (how != 2) ++prb_acc_.enters;
     prb_acc_.units_in += n_in;
     prb_acc_.bytes_in += nb;
     prb_acc_.ms_in += ms;
     if (n_in < want_in) prb_acc_.skips += want_in - n_in;
-    RAD_INFO("lever PRB: ENTER at step %d (%lld rows, %lld still to come): %lld of %lld pooled body units of layers < %d "
-             "copied in over all ranks (%s), %lld non-body units dropped to their host copies; issued in %.2f ms",
-             b ? b->step : -1, b ? (long long)b->n_tok : 0LL, (long long)ahead, (long long)n_in, (long long)want_in,
-             (int)prb_layers_, humanb(nb).c_str(), (long long)n_out, ms);
+    prb_copy_what_ = how == 1 ? "idle entry" : how == 2 ? "top-up" : "enter";
+    if (how == 1)
+        RAD_INFO("lever PIE: ENTER after %.0f ms with nothing in flight: %lld of %lld pooled body units of layers < %d copied in "
+                 "over all ranks (%s), %lld non-body units dropped to their host copies; issued in %.2f ms; idle entries so far %lld, "
+                 "adopted %lld, left %lld (tp8 loop P132)", (double)(t0 - pie_since_) * 1e-6, (long long)n_in, (long long)want_in,
+                 (int)prb_layers_, humanb(nb).c_str(), (long long)n_out, ms, (long long)pie_acc_.enters + 1,
+                 (long long)pie_acc_.adopted, (long long)pie_acc_.left);
+    else if (how == 2) {
+        pie_acc_.topup_units += n_in;
+        RAD_INFO("lever PIE: ADOPT at step %d (%lld rows, %lld still to come): the body that entered %.1f s before stays; %lld of "
+                 "%lld body units pooled since (the arena's recall) topped up (%s), %lld more non-body units dropped; issued in "
+                 "%.2f ms; idle entries %lld, adopted %lld, left %lld (tp8 loop P132)", b ? b->step : -1, b ? (long long)b->n_tok : 0LL,
+                 (long long)ahead, (double)(t0 - entered) * 1e-9, (long long)n_in, (long long)want_in, humanb(nb).c_str(),
+                 (long long)n_out, ms, (long long)pie_acc_.enters, (long long)pie_acc_.adopted, (long long)pie_acc_.left);
+    } else
+        RAD_INFO("lever PRB: ENTER at step %d (%lld rows, %lld still to come): %lld of %lld pooled body units of layers < %d "
+                 "copied in over all ranks (%s), %lld non-body units dropped to their host copies; issued in %.2f ms",
+                 b ? b->step : -1, b ? (long long)b->n_tok : 0LL, (long long)ahead, (long long)n_in, (long long)want_in,
+                 (int)prb_layers_, humanb(nb).c_str(), (long long)n_out, ms);
     return RAD_OK;
 }
 
 int Engine::prb_leave(const char* why) {
     if (!prb_on_) return RAD_OK;
     const uint64_t t0 = rad_mono_ns();
+    prb_copy_line();
     int64_t n_back = 0, n_drop = 0, nb = 0;
     for (auto& rp : ranks_) {
         Rank& r = *rp;
@@ -4934,6 +5002,8 @@ int Engine::prb_leave(const char* why) {
     prb_on_ = false;
     prb_exit_step_ = -1;
     prb_exit_now_ = false;
+    pie_on_ = false;
+    prb_copy_what_ = "leave";
     return RAD_OK;
 }
 
@@ -4942,6 +5012,8 @@ int Engine::prb_leave(const char* why) {
 int Engine::prb_release(const RadBatch* b, bool switches) {
     if (!b || b->draft_pass != 0) return RAD_OK;
     const uint64_t now = rad_mono_ns();
+    pie_since_ = 0;   /* lever PIE: a release ends the idle stretch */
+    prb_copy_line();
     if (prb_on_ && !switches && prb_tail_rel_ && prb_exit_step_ >= 0 && b->step == prb_exit_step_)
         return prb_leave("the last chunk's tail release");
     if (!switches) return RAD_OK;
@@ -4950,6 +5022,24 @@ int Engine::prb_release(const RadBatch* b, bool switches) {
     const bool body = has_pf && psk_last_valid_ && prb_end_ < nl;
     int64_t ahead = 0;
     for (int32_t a : psk_ahead_) ahead = std::max<int64_t>(ahead, a);
+    /* Lever PIE: the first head release after an idle entry keeps the body for the prompt PRB would enter for (the units the
+     * arena's recall dropped since come in as a top-up) and leaves before any other step. */
+    if (prb_on_ && pie_on_) {
+        pie_on_ = false;
+        switch (pie_on_head_release(true, body, b->n_tok_decode, b->n_tok, prb_min_tok_, ahead, prb_rows_)) {
+        case PieAct::kAdopt:
+            ++pie_acc_.adopted;
+            return prb_enter(b, ahead, 2);
+        case PieAct::kLeave:
+            ++pie_acc_.left;
+            RAD_TRY(prb_leave(fmt("lever PIE: step %d after the idle entry is not a long prompt's body pass; idle entries %lld, "
+                                  "adopted %lld, left %lld", b->step, (long long)pie_acc_.enters, (long long)pie_acc_.adopted,
+                                  (long long)pie_acc_.left).c_str()));
+            break;
+        case PieAct::kNone:
+            break;
+        }
+    }
     if (prb_on_) {
         if (body) { prb_last_ns_ = now; return RAD_OK; }
         /* A pass through every layer: at a checkpoint target inside the prompt (more chunks follow) the body stays; the
