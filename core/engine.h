@@ -520,6 +520,14 @@ private:
     struct PieAcc { int64_t enters = 0, adopted = 0, left = 0, topup_units = 0, copy_lines = 0, untimed = 0; double copy_ms = 0, copy_gib = 0; } pie_acc_;
     int        prb_idle_tick(uint64_t now);
     void       prb_copy_line();
+    /* prefill15 T2 (RADIANCE_PP_PRB_WINDOW, core/place/prb_window.h; 0 = off, the default): each PRB swap's copies on every rank's card
+     * timeline with the passes that follow it (their span and their waits on its layer copies); one line a swap a rank once landed. */
+    int        prbw_passes_ = 0;
+    uint64_t   prbw_serial_ = 0;
+    void       prbw_note(Rank& r, const std::string& what, int step);   /* behind each prompt_swap, ranks parked */
+    bool       prbw_pass_begin(Rank& r, const RadBatch* b);            /* the rank thread, around run_step */
+    void       prbw_pass_end(Rank& r);
+    void       prbw_poll(Rank& r);                                     /* the rank thread: print what landed */
     /* Lever PEL (tp8 loop P133, RADIANCE_PP_PRB_EARLY_LEAVE=1 on the leader with RADIANCE_PP_PRB=1): the leader leaves right behind the
      * last chunk's HEAD (its issue returned; the restore copies gated behind the head's kernels) instead of at that chunk's tail
      * release, so the tail layers' victims land during the follower's last pass. */

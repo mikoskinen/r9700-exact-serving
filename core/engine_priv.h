@@ -73,6 +73,12 @@ struct Engine::Rank {
     /* Lever TFL (tp8 loop P134): the tail units PEL's leave filled in and the body units it dropped for them (swapped back
      * behind the prompt's last tail); both empty otherwise. */
     std::vector<int32_t> tfl_in, tfl_out;
+    /* prefill15 T2 (RADIANCE_PP_PRB_WINDOW): this rank's swap windows, oldest first (Engine::prbw_note adds, the rank thread fills
+     * passes and prints), the pass / wait mark events (rank thread), the window the pass in flight belongs to. */
+    std::mutex prbw_mu;
+    std::deque<PrbWin> prbw;
+    std::vector<RadEvent> prbw_pool;
+    uint64_t prbw_cur = 0;
     KVManager kv;
     PrefixCache prefix;
     /* Idle session tiers (spec 7.3). Rank 0 owns the policy and session index, since a

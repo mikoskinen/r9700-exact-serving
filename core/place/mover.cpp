@@ -87,6 +87,10 @@ Mover::~Mover() {
     for (RadEvent e : win_ev_) if (e) rad_event_destroy(e);
     if (gate_) rad_event_destroy(gate_);
     if (prb_t0_) rad_event_destroy(prb_t0_);   /* lever PIE's copy marks */
+    if (prbw_ready_) {   /* prefill15 T2: a window nobody took */
+        for (RadEvent e : { prbw_.g, prbw_.c0, prbw_.c1 }) if (e) rad_event_destroy(e);
+        for (const PrbWinLayer& l : prbw_.layers) if (l.done) rad_event_destroy(l.done);
+    }
     if (prb_t1_) rad_event_destroy(prb_t1_);
     for (ClassPools& c : pools_)
         if (c.park_base) rad_dev_free(c.park_base, RAD_MEM_HOST_PINNED);
@@ -2553,6 +2557,15 @@ void Mover::prb_settle() {
     }
 }
 
+/* prefill15 T2: the last swap's window, once; the caller owns its events from here on. */
+bool Mover::prb_window_take(PrbWin* out) {
+    if (!prbw_ready_ || !out) return false;
+    *out = std::move(prbw_);
+    prbw_ = PrbWin{};
+    prbw_ready_ = false;
+    return true;
+}
+
 int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t>& out, HeatEngine* heat,
                        int64_t* placed, int64_t* bytes) {
     if (placed) *placed = 0;
@@ -2582,6 +2595,19 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
     if (!prb_gate_) RAD_TRY(rad_event_create(&prb_gate_));
     RAD_TRY(rad_event_record(prb_gate_, compute_));
     RAD_TRY(rad_event_wait(mover_, prb_gate_));
+    /* prefill15 T2 (RADIANCE_PP_PRB_WINDOW): card-local marks only -- the compute stream at the gate, the transfer stream once the
+     * gate passed, after each layer's list and after the last; an earlier window not taken is dropped (its events destroyed). */
+    PrbWin w2;
+    auto w2_mark = [](RadStream st) -> RadEvent {
+        RadEvent e = nullptr;
+        if (rad_event_create_local(&e) < 0 || !e) return nullptr;
+        if (rad_event_record(e, st) < 0) { rad_event_destroy(e); return nullptr; }
+        return e;
+    };
+    if (prbw_on_) {
+        w2.g = w2_mark(compute_);
+        w2.c0 = w2_mark(mover_);
+    }
     /* Lever PIE's copy line: a mark once the gate has passed (the copies may start), another after the last list. Timing
      * only; a backend that cannot make or time them leaves the line unread. */
     if (!prb_t0_ && rad_event_create_local(&prb_t0_) < 0) prb_t0_ = nullptr;
@@ -2605,6 +2631,7 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
         }
         RAD_TRY(rad_event_record(ev->ev, mover_));
         res_.stable_record(ev->ev);   /* lever PWD: recorded between passes only; the serial empties every lane's wait memo */
+        if (prbw_on_) w2.layers.push_back(PrbWinLayer{ cur, ev->ev, w2_mark(mover_) });   /* prefill15 T2 */
         ev->live = true;
         ev->units.clear();
         for (const auto& g : group) {
@@ -2648,6 +2675,23 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
     if (timed && n > 0 && rad_event_record(prb_t1_, mover_) >= 0) {
         prb_t_bytes_ = nb;
         prb_t_live_ = true;
+    }
+    if (prbw_on_) {   /* prefill15 T2: the window for the caller (a swap that copied nothing gives none) */
+        auto drop = [](PrbWin& x) {
+            for (RadEvent e : { x.g, x.c0, x.c1 }) if (e) rad_event_destroy(e);
+            for (const PrbWinLayer& l : x.layers) if (l.done) rad_event_destroy(l.done);
+            x = PrbWin{};
+        };
+        if (n > 0) {
+            w2.c1 = w2_mark(mover_);
+            w2.units = n;
+            w2.bytes = nb;
+            if (prbw_ready_) drop(prbw_);
+            prbw_ = std::move(w2);
+            prbw_ready_ = true;
+        } else {
+            drop(w2);
+        }
     }
     /* 4. Slots no `in` unit took go back to the free list: a later move into one waits on the mover's own gate, recorded
      *    on the compute stream after this point. */
