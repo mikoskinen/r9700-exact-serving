@@ -498,7 +498,7 @@ private:
                     double ms_in = 0, ms_out = 0; } prb_acc_;
     int        prb_bringup();
     int        prb_release(const RadBatch* b, bool switches);
-    int        prb_follow(const RadBatch* b, int32_t end, const std::vector<int32_t>& ahead);
+    int        prb_follow(const RadBatch* b, int32_t end, bool keep);
     int        prb_enter(const RadBatch* b, int64_t ahead);
     int        prb_leave(const char* why);
     int        prb_tick_settle();

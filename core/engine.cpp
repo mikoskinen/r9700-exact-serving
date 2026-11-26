@@ -4938,7 +4938,13 @@ int Engine::prb_release(const RadBatch* b, bool switches) {
     for (int32_t a : psk_ahead_) ahead = std::max<int64_t>(ahead, a);
     if (prb_on_) {
         if (body) { prb_last_ns_ = now; return RAD_OK; }
-        if (has_pf) { prb_exit_step_ = b->step; return RAD_OK; }   /* a prefill pass past the body: leave at its tail */
+        /* A pass through every layer: at a checkpoint target inside the prompt (more chunks follow) the body stays; the
+         * prompt's last chunk leaves at its tail release. */
+        if (has_pf) {
+            prb_last_ns_ = now;
+            if (!lsched().prefill_continues()) prb_exit_step_ = b->step;
+            return RAD_OK;
+        }
         /* No body pass for 3 s (an aborted prompt, a stalled lane): leave now. */
         if (now - prb_last_ns_ > 3000000000ull && prb_exit_step_ < 0) return prb_leave("no body pass for 3 s");
         return RAD_OK;
@@ -4949,22 +4955,21 @@ int Engine::prb_release(const RadBatch* b, bool switches) {
     return RAD_OK;
 }
 
-/* Follower, per frame before its pass is issued (every rank parked). */
-int Engine::prb_follow(const RadBatch* b, int32_t end, const std::vector<int32_t>& ahead) {
+/* Follower, per frame before its pass is issued (every rank parked). The leader's step frame says whether it holds its
+ * body for the step (frame flags bit 12, pp_frame): the follower enters with it at a body pass and leaves behind the
+ * prompt's last chunk (the leader's bit clear on a prefill pass) or at the first frame without it. */
+int Engine::prb_follow(const RadBatch* b, int32_t end, bool keep) {
     if (!prb_mode_ || !b || b->draft_pass != 0) return RAD_OK;
     const uint64_t now = rad_mono_ns();
     const bool has_pf = b->n_tok > b->n_tok_decode;
     const int32_t nl = meta_.n_layers > 0 ? (int32_t)meta_.n_layers : INT32_MAX;
     const bool body = has_pf && end < nl;
-    int64_t more = 0;
-    for (int32_t a : ahead) more = std::max<int64_t>(more, a);
     if (prb_on_) {
-        if (body) { prb_last_ns_ = now; return RAD_OK; }
-        if (has_pf) { prb_exit_now_ = true; return RAD_OK; }   /* the pass through the cone: leave behind it */
-        if (now - prb_last_ns_ > 3000000000ull) return prb_leave("no body pass for 3 s");
-        return RAD_OK;
+        if (keep) { prb_last_ns_ = now; return RAD_OK; }
+        if (has_pf) { prb_exit_now_ = true; return RAD_OK; }   /* the prompt's last chunk: leave behind its pass */
+        return prb_leave("the leader left");
     }
-    if (body && b->n_tok_decode == 0 && b->n_tok >= prb_min_tok_ && more >= prb_rows_) return prb_enter(b, more);
+    if (keep && body && b->n_tok_decode == 0 && b->n_tok >= prb_min_tok_) return prb_enter(b, 0);
     return RAD_OK;
 }
 

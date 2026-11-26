@@ -998,6 +998,9 @@ int Engine::pp_frame(const RadBatch* b, bool run, std::vector<uint8_t>* out, con
     if (run && pp_ship_rkeys_) h.flags |= 64;  /* tp8 loop P41 step 5: X1 in the keys form (the follower stores layer h - 1's keys) */
     if (run && lane >= 0 && lane < 32 && ((pp_relay_mask_ >> lane) & 1u)) h.flags |= 16;   /* tp8 MERGE: a relay lane's BG step (bit 8 = D39's tail band on the dev line) */
     if (run && sched_of(lane).cold_bg_step()) h.flags |= 128;   /* tp8 loop P58 (lever CDP): a lone cold prompt's chunk on a BG lane, run whole */
+    /* Lever PRB (PREFILL TEAM 1126): bit 12 -- the leader holds its prompt-resident body for this step (it left, or leaves at
+     * this step's tail, when clear); the follower enters and leaves with it (Engine::prb_follow). */
+    if (prb_mode_ && prb_on_ && prb_exit_step_ != b->step) h.flags |= 4096;
     if (run) {
         h.n_fn4 = fn4::kSwitches;
         fn4::requests(h.fn4_n, h.fn4_v);
@@ -3020,7 +3023,7 @@ int Engine::follower_loop() {
         for (auto& r : ranks_) r->stager.set_layer_end(end);
         /* Lever PRB: enter the prompt-resident body before a long prompt's first body pass (every rank parked). */
         if (prb_mode_) {
-            if (const int pr = prb_follow(b, end, ahead); pr < 0) {
+            if (const int pr = prb_follow(b, end, (h.flags & 4096) != 0); pr < 0) {
                 pp_link_->fail(fmt("the follower's lever PRB failed at step %d: %s", h.step, rad_strerror(pr)));
                 return fail_loop(pr);
             }
