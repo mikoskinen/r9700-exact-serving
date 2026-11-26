@@ -192,6 +192,11 @@ int place_body_layers();
  * value or no RADIANCE_PLACE_BODY_LAYERS (said once): 0 = today. Placement only. */
 int heat_body_pin_from_env();
 
+/* DRAFTER round 244 (lever DPN): RADIANCE_HEAT_DRAFT_PIN=1 (read at each call: set at start) -> 1 (HeatParams::draft_pin): the
+ * heat engine never demotes a routed unit of the draft head and keeps promoting them while any is off the card, so the drafter's
+ * initial residency survives trunk heat and prefill bursts. Unset, 0 or a bad value (said once): 0 = today. Placement only. */
+int heat_draft_pin_from_env();
+
 /* Turnover slots: free slab slots the mover keeps out of a loan (Mover::lend_from) beyond the
  * shadow slots. A swap holds a slot for about three steps (copy behind the proposing step,
  * publish at the next step's retire, then the demoted slot's quarantine), so

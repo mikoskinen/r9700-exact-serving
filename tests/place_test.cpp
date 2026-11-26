@@ -5733,6 +5733,132 @@ TEST(blp_keeps_the_body_layers_on_the_card_through_decode_heat) {
                 res[0], res[1], res[2], res[3], s0.size(), body0, s1.size());
 }
 
+/* DRAFTER round 244 (lever DPN, HeatParams::draft_pin): the heat engine never demotes a routed unit of the draft head (layers at
+ * or past HeatParams::trunk_layers, or MoveUnit::draft_head) and promotes such a unit back while it is off the card. 4 layers x 16
+ * units (1 MiB), room for ~35, today's spread plan; layer 3 = the draft head (trunk_layers 3). Heat on trunk layers 0-2 only
+ * (pooled units 20, residents 5; the draft head idle, as through a prompt's prefill): without the pin the draft head's zero-heat
+ * residents are the victims; with it none is (the trunk's own colder residents go). A pooled draft unit that turns hot comes back against a trunk resident and is pinned once landed.
+ * RADIANCE_HEAT_DRAFT_PIN=1 -> 1; anything else -> 0 (today). */
+TEST(dpn_keeps_the_draft_heads_units_on_the_card_through_trunk_heat) {
+    REQUIRE(std::getenv("RADIANCE_HEAT_DRAFT_PIN") == nullptr);
+    Fixture f;
+    build_moe_grid(f, 4, 16, 1 * MiB);
+    Config c = base_config();
+    c.placement = "expert_tiered";
+    c.vram_weights_mib = 48;
+    c.host_pool_mib = 128;
+    PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0};
+    Plan plan;
+    CHECK_OK(Planner(in).plan(&plan));
+    const std::vector<int> res = residents_per_layer(plan, 4);
+    CHECK(res[0] < 16 && res[1] < 16 && res[2] < 16 && res[3] < 16 && res[3] > 0);
+
+    auto unit_of = [&](int l, int e) {
+        for (int32_t i = 0; i < (int32_t)plan.units.size(); ++i)
+            if (plan.units[(size_t)i].layer == l && plan.units[(size_t)i].expert == e) return i;
+        return -1;
+    };
+    auto layer_of = [&](int32_t u) { return plan.units[(size_t)u].layer; };
+    /* Trunk heat (layers 0-2): pooled units 20, residents 5; the draft head (layer 3) 0, idle as through a prompt's prefill. */
+    auto heat_up_trunk = [&](HeatEngine& h) {
+        for (int l = 0; l < 4; ++l) {
+            int32_t counts[16];
+            for (int e = 0; e < 16; ++e) {
+                const int32_t u = unit_of(l, e);
+                counts[e] = l < 3 && u >= 0 ? (h.tier(u) != Tier::VRAM ? 20 : 5) : 0;
+            }
+            h.observe(l, counts, 16);
+        }
+    };
+    auto land = [&](HeatEngine& h, const std::vector<Swap>& ss) {
+        for (const Swap& s : ss) {
+            h.set_tier(s.promote, Tier::VRAM);
+            h.set_tier(s.demote, Tier::HostPinned);
+            h.set_busy(s.promote, false);
+            h.set_busy(s.demote, false);
+        }
+    };
+
+    HeatParams off;
+    off.moves_per_step = 64;
+    off.trunk_layers = 3;
+    HeatParams on = off;
+    on.draft_pin = 1;
+
+    HeatEngine h0, h1;
+    CHECK_OK(h0.init(plan, off));
+    CHECK_OK(h1.init(plan, on));
+    CHECK(h0.enabled() && h1.enabled());
+    CHECK_EQ(h0.draft_pinned(), (int64_t)0);
+    CHECK_EQ(h1.draft_pinned(), (int64_t)16);
+    CHECK_EQ(h1.draft_pinned_resident(), (int64_t)res[3]);
+
+    heat_up_trunk(h0);
+    heat_up_trunk(h1);
+    std::vector<Swap> s0, s1;
+    CHECK_OK(h0.step(&s0));
+    HeatEngine ref = h1;
+    const std::vector<Swap> want = repeated_picks(ref, on.moves_per_step);
+    CHECK_OK(h1.step(&s1));
+    CHECK(same_swaps(s1, want));
+    int draft0 = 0, draft1 = 0;
+    for (const Swap& s : s0) { draft0 += layer_of(s.demote) == 3; CHECK(layer_of(s.promote) < 3); h0.abandon(s); }
+    for (const Swap& s : s1) { draft1 += layer_of(s.demote) == 3; CHECK(layer_of(s.promote) < 3); }
+    CHECK(!s0.empty() && !s1.empty());
+    CHECK(draft0 > 0);                /* today: the idle draft head's residents go */
+    CHECK_EQ(draft1, 0);              /* DPN: none of them */
+    land(h1, s1);
+
+    /* A pooled draft unit turns hot (the drafter runs again): it comes back against a trunk resident. */
+    int32_t pooled3 = -1;
+    for (int e = 15; e >= 0 && pooled3 < 0; --e)
+        if (h1.tier(unit_of(3, e)) != Tier::VRAM) pooled3 = unit_of(3, e);
+    CHECK(pooled3 >= 0);
+    {
+        int32_t counts[16] = {};
+        for (int e = 0; e < 16; ++e) counts[e] = unit_of(3, e) == pooled3 ? 40 : 0;
+        h1.observe(3, counts, 16);
+        for (int l = 0; l < 3; ++l) {
+            int32_t z[16] = {};
+            h1.observe(l, z, 16);
+        }
+    }
+    std::vector<Swap> s2;
+    CHECK_OK(h1.step(&s2));
+    bool back = false;
+    for (const Swap& s : s2) {
+        CHECK(layer_of(s.demote) < 3);
+        if (s.promote == pooled3) back = true;
+    }
+    CHECK(back);
+    land(h1, s2);
+    /* Landed, it is pinned like the rest: heavy trunk heat takes no draft unit off. */
+    for (int round = 0; round < 3; ++round) {
+        heat_up_trunk(h1);
+        std::vector<Swap> s3;
+        CHECK_OK(h1.step(&s3));
+        for (const Swap& s : s3) CHECK(layer_of(s.demote) < 3);
+        land(h1, s3);
+    }
+    CHECK(h1.tier(pooled3) == Tier::VRAM);
+    int draft_on = 0;
+    for (int e = 0; e < 16; ++e) draft_on += h1.tier(unit_of(3, e)) == Tier::VRAM;
+    CHECK_EQ(draft_on, res[3] + 1);
+
+    /* The start variable. */
+    CHECK_EQ(heat_draft_pin_from_env(), 0);
+    setenv("RADIANCE_HEAT_DRAFT_PIN", "1", 1);
+    CHECK_EQ(heat_draft_pin_from_env(), 1);
+    for (const char* v : { "0", "", "2", "x", "-1", "11" }) {
+        setenv("RADIANCE_HEAT_DRAFT_PIN", v, 1);
+        CHECK_EQ(heat_draft_pin_from_env(), 0);
+    }
+    unsetenv("RADIANCE_HEAT_DRAFT_PIN");
+    CHECK_EQ(heat_draft_pin_from_env(), 0);
+    std::printf("    DPN: plan %d / %d / %d / %d on the card; trunk heat: today %zu swaps (%d draft victims), pinned %zu (0)\n",
+                res[0], res[1], res[2], res[3], s0.size(), draft0, s1.size());
+}
+
 /* `auto`, the default, is one of the three named strategies: everything on the card when it fits
  * (or no budget caps it), routed experts spilled when there are any, whole layers otherwise; the
  * plan says which and why. */

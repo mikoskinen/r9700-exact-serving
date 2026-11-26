@@ -81,6 +81,7 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     std::vector<std::vector<int32_t>> other((size_t)n_layer_ + 1);
     int64_t movable = 0;
     body_pinned_ = body_pinned_on_ = 0;
+    draft_pinned_ = draft_pinned_on_ = 0;
     for (size_t u = 0; u < n; ++u) {
         const MoveUnit& mu = plan.units[u];
         tier_[u] = mu.tier;
@@ -97,6 +98,14 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
             pinned_[u] = 1u;
             ++body_pinned_;
             body_pinned_on_ += mu.tier == Tier::VRAM ? 1 : 0;
+        }
+        /* DRAFTER round 244 (lever DPN): a movable unit of the draft head (its own flag, or a layer at or past the trunk's) is
+         * pinned the same way -- on the card no demotion victim, off the card still a promotion candidate. */
+        if (params_.draft_pin > 0 && mu.movable && !pinned_[u] &&
+            (mu.draft_head || (params_.trunk_layers >= 0 && mu.layer >= params_.trunk_layers))) {
+            pinned_[u] = 1u;
+            ++draft_pinned_;
+            draft_pinned_on_ += mu.tier == Tier::VRAM ? 1 : 0;
         }
         if (mu.movable) ++movable;
         if (mu.layer < 0) {

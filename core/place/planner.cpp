@@ -1088,6 +1088,20 @@ int heat_body_pin_from_env() {
     return n;
 }
 
+/* ------------------------------------------------------------------ lever DPN (DRAFTER round 244) */
+int heat_draft_pin_from_env() {
+    /* Read at each call (the bring-up's heat parameters, once a start; a test sets it); a bad value is said once. */
+    const char* e = std::getenv("RADIANCE_HEAT_DRAFT_PIN");
+    if (!e || !*e || (e[0] == '0' && !e[1])) return 0;
+    if (!(e[0] == '1' && !e[1])) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            RAD_WARN("RADIANCE_HEAT_DRAFT_PIN=%s is not 0 or 1; the heat engine pins no draft-head unit", e);
+        return 0;
+    }
+    return 1;
+}
+
 /* ------------------------------------------------------------------ the lookup tables */
 bool read_only_by(const Program& prog, rad_weight w, const char* op) {
     bool read = false;
