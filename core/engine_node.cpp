@@ -1261,7 +1261,13 @@ int Engine::pp_peer_check(const std::string& name, int v, std::string* why) {
     }
     if (cfg_.pp_chain()) {   /* P3: the ask fans out to every stage; taken when no stage refuses and one takes it */
         const std::string body = name + "\t" + std::to_string(v);
+        {   /* review F11: the answers' entry exists before the ask goes; an answer for an ask no longer waited for is dropped */
+            std::lock_guard<std::mutex> lk(pp_ans_mu_);
+            pp_ans_multi_[id];
+        }
         if (pp_link_->send(net::kFn4Ask, id, 0, body.data(), (int64_t)body.size()) < 0) {
+            std::lock_guard<std::mutex> lk(pp_ans_mu_);
+            pp_ans_multi_.erase(id);
             *why = "the ask did not go out: " + pp_link_->why();
             return 0;
         }
@@ -3711,6 +3717,16 @@ int Engine::pp_chain_check() {
             RAD_ERR("pipeline chain (P3): %s=%s is not built for a chain of stages (%s); unset it", r.env, v, r.why);
             return RAD_E_UNSUPPORTED;
         }
+    /* review F12: the two-node follower's own levers that a chain stage's loop does not run -- said, not refused (the start kit's
+     * env keeps START 34's follower keys) */
+    if (pp_follower())
+        for (const char* e : { "RADIANCE_PP_FOL_ORDER", "RADIANCE_PP_FOL_RESERVE", "RADIANCE_PP_LOAD_REPORT_MS" })
+            if (const char* v = std::getenv(e); v && *v && std::strcmp(v, "0"))
+                RAD_WARN("pipeline chain (P3): %s=%s is a two-node follower's lever; a chain stage's loop does not run it (inert here)",
+                         e, v);
+    if (pp_follower())
+        if (const char* v = std::getenv("RADIANCE_PP_PF_TIMELINE"); v && *v && std::strcmp(v, "0"))
+            RAD_WARN("pipeline chain (P3): RADIANCE_PP_PF_TIMELINE=%s: a chain stage keeps no follower timeline (the leader's stays)", v);
     PpGlobal& g = pp_g();
     for (size_t j = 0; j < H.size() && j < (size_t)RAD_PP_MAX_HOPS; ++j) {
         g.hop_node[j] = H[j].node;
@@ -4189,7 +4205,8 @@ int Engine::pp_chain_setup() {
             P.link->on_control = [this](net::Msg& m) -> bool {
                 if (m.h.kind == net::kFn4Ans) {
                     std::lock_guard<std::mutex> lk(pp_ans_mu_);
-                    pp_ans_multi_[m.h.seq].emplace_back((int)(int64_t)m.h.aux, std::string(m.body.begin(), m.body.end()));
+                    if (auto it = pp_ans_multi_.find(m.h.seq); it != pp_ans_multi_.end())   /* review F11: only a waited-for ask */
+                        it->second.emplace_back((int)(int64_t)m.h.aux, std::string(m.body.begin(), m.body.end()));
                     pp_ans_cv_.notify_all();
                     return true;
                 }
@@ -4296,7 +4313,10 @@ int Engine::chain_loop() {
         pp_ni_->rings.clear();
         for (const Vis& v : vis)
             for (int l = 0; l < n_lanes_; ++l)
-                if (v.in->ring[l]) pp_ni_->rings.push_back(v.in->ring[l]);
+                if (v.in->ring[l]) {
+                    pp_ni_->rings.push_back(v.in->ring[l]);
+                    v.in->ring[l]->wait_on = 1;   /* review F7: a receive's wait on the card is counted (pre-issued passes) */
+                }
     }
     pp_send_fn4_state();
     const std::vector<int32_t> segs = pp_segments();
@@ -4580,6 +4600,21 @@ int Engine::chain_loop() {
         return r && (int64_t)__atomic_load_n(&r->landed, __ATOMIC_ACQUIRE) > taken[(size_t)(v.in->j - 1)][(size_t)f.h.lane];
     };
     uint64_t wait_by[kWaitN] = {};
+    /* review F7 (RADIANCE_PP_CHAIN_PRE_ISSUE=1; unset / 0 = off): when this stage's card has run everything it was given and the
+     * OLDEST frame's next pass waits only for its input, that pass goes to the card now and its receive waits there -- the card
+     * starts the moment the payload lands instead of after the host sees it and issues. One such pass at a time. No cycle: every
+     * stage's pre-issued pass is its oldest frame's, whose input comes from an earlier pass of that same frame, and every other
+     * pass on a card was issued with its input landed. */
+    bool pre_issue = false;
+    if (const char* v = std::getenv("RADIANCE_PP_CHAIN_PRE_ISSUE"); v && !std::strcmp(v, "1")) pre_issue = true;
+    RadEvent card_ev = nullptr;   /* recorded behind every pass: the card has run what it was given once it completes */
+    bool card_ev_set = false;
+    int64_t pre_issued = 0;
+    /* review F10: a stage that waits for one range input past RADIANCE_PP_STAGE_MS (default 180000) with its frame queued says which
+     * and takes the chain down (heartbeats flow on through a stuck card or host upstream; the rings' device deadline is 600 s) */
+    const uint64_t owed_ms = (uint64_t)env_ms("RADIANCE_PP_STAGE_MS", 180000);
+    uint64_t owed_t0 = 0;
+    std::string owed_what;
     auto issue = [&](Fr& f) -> int {
         const size_t k = f.next;
         const Vis& v = vis[(size_t)f.pv[k]];
@@ -4621,6 +4656,10 @@ int Engine::chain_loop() {
         ++passes;
         f.next = k + 1;
         f.t_last = rad_mono_ns();
+        if (pre_issue) {   /* review F7: behind every pass, so the loop can tell when the card has nothing left */
+            if (!card_ev && rad_event_create(&card_ev) < 0) card_ev = nullptr;
+            card_ev_set = card_ev && rad_event_record(card_ev, ranks_[0]->ctx.stream()) >= 0;
+        }
         /* review F1: a range's last pass of a frame that saves, before the frame's last pass: that range's rows now */
         auto saves = [](const std::vector<int32_t>& ck) {   /* a kind-1 word among the frame's checkpoint words */
             for (size_t i = 0; i + 5 <= ck.size(); i += 5 + (size_t)std::max(0, ck[i + 2]) + (size_t)std::max(0, ck[i + 3]))
@@ -4665,7 +4704,7 @@ int Engine::chain_loop() {
     };
     auto stop_line = [&](const char* why) {
         RAD_INFO("stage %d: %s after %lld steps: %lld builds replayed, %lld passes (%lld steps in segments), %lld passes went before an "
-                 "older frame's, %lld frames held behind their lane's, %lld checks held a segment's save behind another frame's open "
+                 "older frame's, %lld frames held behind their lane's, %lld polls held a segment's save behind another frame's open "
                  "range, %.1f s waiting for a range's input with passes queued, %.1f s with nothing to run (P3)", me, why, (long long)steps,
                  (long long)builds, (long long)passes, (long long)split_n, (long long)jumped, (long long)lane_held, (long long)ring_held,
                  (double)wait_ns / 1e9, (double)idle_ns / 1e9);
@@ -4681,6 +4720,9 @@ int Engine::chain_loop() {
         if (pp_ck_done_[0] + pp_ck_done_[1] > 0)
             RAD_INFO("stage %d: %lld checkpoint restore(s) and %lld save(s) mirrored from the leader's steps (tp8 S6)", me,
                      (long long)pp_ck_done_[0], (long long)pp_ck_done_[1]);
+        if (pre_issue)
+            RAD_INFO("stage %d: %lld pass(es) pre-issued to an idle card with their receive waiting there (P3 round 2, review F7, "
+                     "RADIANCE_PP_CHAIN_PRE_ISSUE=1)", me, (long long)pre_issued);
         if (psk_again > 0)
             RAD_INFO("stage %d: %lld PSK plan(s) handed to the plugin again before a frame's later pass (P3 round 2, review F2)", me,
                      (long long)psk_again);
@@ -4708,6 +4750,9 @@ int Engine::chain_loop() {
             std::memcpy(t.data() + sizeof f->h.fn4_n, f->h.fn4_v, sizeof f->h.fn4_v);
             f->barrier = last_req != t;
             last_req.swap(t);
+            /* review F9: whether it keeps its place, from its header, before it may wait unreplayed behind its lane (replay sets the
+             * same): a later keeps frame then sees this one at no progress (progress()), not as no keeps frame at all */
+            f->keeps = (f->h.flags & 1) || f->h.n_clears > 0 || f->h.n_ck > 0;
         }
         bool behind = false;
         for (const auto& o : q) behind = behind || (o->h.lane == f->h.lane && !done(*o));
@@ -4782,15 +4827,52 @@ int Engine::chain_loop() {
             for (RadEvent& e : q.front()->ev) if (e) ev_pool.push_back(e);
             q.pop_front();
         }
+        if (issued) { owed_t0 = 0; owed_what.clear(); }   /* review F10: the clock runs only while nothing goes */
         if (issued || arrived) continue;
         /* 3. nothing could go: wait for a payload to land (a short nap) or for a frame (the link) */
         if (!pp_link_->alive()) continue;   /* the next recv reports it */
         const uint64_t t0 = rad_mono_ns();
+        if (waiting && pre_issue && (!card_ev_set || rad_event_query(card_ev) == 1)) {
+            /* review F7: the card is idle; the oldest frame's next pass, if only its input holds it, goes now and waits on the card */
+            size_t oi = q.size();
+            for (size_t i = 0; i < q.size(); ++i)
+                if (!done(*q[i])) { oi = i; break; }
+            if (oi < q.size()) {
+                Fr& f = *q[oi];
+                if (f.replayed && f.h.run && f.next < f.parts.size() && f.parts[f.next].first == vis[(size_t)f.pv[f.next]].lo &&
+                    !input_in(oi) && why_not(oi) == kWaitData && (seg_wait_ns == 0 || rad_mono_ns() - f.t_last >= seg_wait_ns)) {
+                    if (const int st = issue(f); st < 0) { rc = fail_loop(st); break; }
+                    ++pre_issued;
+                    owed_t0 = 0;
+                    owed_what.clear();
+                    continue;
+                }
+            }
+        }
         if (waiting) {
             fn4::nap_us(20);
             const uint64_t dt = rad_mono_ns() - t0;
             wait_ns += dt;
             wait_by[wcause >= 0 ? wcause : kWaitData] += dt;
+            if (owed_ms > 0 && (wcause < 0 || wcause == kWaitData)) {   /* review F10 */
+                for (size_t i = 0; i < q.size() && owed_what.empty(); ++i) {
+                    const Fr& f = *q[i];
+                    if (!f.replayed || !f.h.run || f.next >= f.parts.size()) continue;
+                    const Vis& v = vis[(size_t)f.pv[f.next]];
+                    if (f.parts[f.next].first == v.lo)
+                        owed_what = fmt("the payload of the crossing into layer %d (lane %d, step %d) from stage %d", v.lo, f.h.lane,
+                                        f.h.step, v.in->from);
+                }
+                if (!owed_t0) owed_t0 = rad_mono_ns();
+                else if (rad_mono_ns() - owed_t0 > owed_ms * 1000000ull && !owed_what.empty()) {
+                    RAD_ERR("stage %d has waited %llu ms for %s with its frame queued, past RADIANCE_PP_STAGE_MS=%llu: that stage or "
+                            "the hop to it is stuck", me, (unsigned long long)((rad_mono_ns() - owed_t0) / 1000000ull),
+                            owed_what.c_str(), (unsigned long long)owed_ms);
+                    pp_link_->fail(fmt("stage %d waited past RADIANCE_PP_STAGE_MS for %s", me, owed_what.c_str()));
+                    rc = fail_loop(RAD_E_IO);
+                    break;
+                }
+            }
         } else {
             net::Msg m;
             const int st = pp_link_->recv(&m, 50);
@@ -4803,6 +4885,7 @@ int Engine::chain_loop() {
     for (auto& f : q)
         for (RadEvent& e : f->ev) if (e) ev_pool.push_back(e);
     for (RadEvent e : ev_pool) if (e) rad_event_destroy(e);
+    if (card_ev) rad_event_destroy(card_ev);
     (void)idle_ns;
     return rc;
 }

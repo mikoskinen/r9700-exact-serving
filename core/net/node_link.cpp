@@ -634,6 +634,9 @@ int NodeLink::send(uint16_t kind, uint64_t seq, uint64_t aux, const void* p, int
 int NodeLink::send2(uint16_t kind, uint64_t seq, uint64_t aux, const void* a, int64_t na,
                     const void* b, int64_t nb) {
     if (!alive()) return RAD_E_IO;
+    /* review F11: two senders (the step loop's frames, an HTTP thread's switch ask) reach every stage in one order */
+    std::unique_lock<std::mutex> fl(fan_mu_, std::defer_lock);
+    if (!fan_.empty()) fl.lock();
     WireHdr h{};
     h.kind = kind;
     h.seq = seq;

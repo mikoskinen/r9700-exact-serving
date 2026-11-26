@@ -922,6 +922,16 @@ TEST(the_two_node_options_parse_and_default_to_one_machine) {
 /* P3 (twelve cards, 26.11.2026): --pp-stages -- each stage's layer ranges ('+'), stages by rank ('/'), lo:hi or lo-hi; the hops
  * are the ranges in layer order, the leader's W(h, t) its head's end and its tail's start. Refused: a gap, an overlap, a leader
  * range between the others, a stage with no range, more than 4 stages. --pp-peers: one HOST:PORT a node. */
+/* review F12: --pp-cut and --pp-stages name the cut twice: refused in either order */
+TEST(p3_pp_cut_and_pp_stages_together_are_refused) {
+    Config a, b, c;
+    CHECK_EQ(parse({ "--pp-nodes", "3", "--pp-rank", "0", "--pp-stages", "0-6+35-39/7-13+21-27/14-20+28-34", "--pp-cut", "10,30" }, &a),
+             RAD_E_INVAL);
+    CHECK_EQ(parse({ "--pp-nodes", "3", "--pp-rank", "0", "--pp-cut", "10,30", "--pp-stages", "0-6+35-39/7-13+21-27/14-20+28-34" }, &b),
+             RAD_E_INVAL);
+    CHECK_EQ(parse({ "--pp-nodes", "2", "--pp-rank", "0", "--pp-cut", "10,30" }, &c), RAD_OK);
+}
+
 TEST(p3_pp_stages_parse_into_hops_and_refuse_bad_layouts) {
     Config c;
     CHECK_EQ(parse({ "--pp-nodes", "3", "--pp-rank", "2", "--pp-stages", "0-6+35-39/7-13+21-27/14-20+28-34",

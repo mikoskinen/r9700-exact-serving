@@ -505,7 +505,7 @@ TEST(a_looped_chain_in_segments_with_a_bg_lane_serves_one_process_tokens) {
     for (const std::string& sl : slogs) CHECK(sl.find("segment boundaries") != std::string::npos);
     /* some steps ran in segments */
     CHECK(slogs[0].rfind("steps in segments") != std::string::npos);
-    if (std::string(bg) == "2") CHECK(slogs[0].find(" 0 checks held a segment's save") == std::string::npos);   /* the rule acted */
+    if (std::string(bg) == "2") CHECK(slogs[0].find(" 0 polls held a segment's save") == std::string::npos);   /* the rule acted */
     if (differ) fprintf(stderr, "    leader:\n%s\n    stage 1:\n%s\n", tail(pp.lead.output(), 30).c_str(), tail(slogs[0], 30).c_str());
     }
 }
@@ -823,7 +823,8 @@ TEST(decode_overlap_by_stage_at_three_and_five_lanes) {
         for (size_t k = 0; k < slogs.size(); ++k)
             fprintf(stderr, "    stage %zu:\n%s%s%s", k + 1, lines(slogs[k], "node idle (RADIANCE_PP_NODE_IDLE").c_str(),
                     lines(slogs[k], "node parts by kind").c_str(), (lines(slogs[k], "the leader stopped after") +
-                                                                       lines(slogs[k], "waits with passes queued by cause")).c_str());
+                                                                       lines(slogs[k], "waits with passes queued by cause") +
+                                                                       lines(slogs[k], "pre-issued to an idle card")).c_str());
     }
 }
 

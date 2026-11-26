@@ -634,6 +634,7 @@ int config_parse(int argc, char** argv, Config* c) {
         if (i + 1 >= argc) { RAD_ERR("%s needs an argument", argv[i]); return nullptr; }
         return argv[++i];
     };
+    bool pp_stages_given = false, pp_cut_given = false;   /* review F12: not both */
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -690,6 +691,11 @@ int config_parse(int argc, char** argv, Config* c) {
                 RAD_ERR("--pp-stages '%s': %s (e.g. 0-6+35-39/7-13+21-27/14-20+28-34)", v, err.c_str());
                 return RAD_E_INVAL;
             }
+            if (pp_cut_given) {   /* review F12: the two forms name the cut twice */
+                RAD_ERR("--pp-stages and --pp-cut both given: a chain's cut comes from its stages; give one of them");
+                return RAD_E_INVAL;
+            }
+            pp_stages_given = true;
         }
         else if (S("--pp-peers")) {   /* P3: H0:P0,H1:P1,... by rank */
             if (!(v = need(i))) return RAD_E_INVAL;
@@ -753,6 +759,11 @@ int config_parse(int argc, char** argv, Config* c) {
                 return RAD_E_INVAL;
             }
             if (h < 0 || t <= h) { RAD_ERR("--pp-cut takes H,T with 0 <= H < T, not '%s'", v); return RAD_E_INVAL; }
+            if (pp_stages_given) {   /* review F12: --pp-cut after --pp-stages would silently move the leader's cut */
+                RAD_ERR("--pp-stages and --pp-cut both given: a chain's cut comes from its stages; give one of them");
+                return RAD_E_INVAL;
+            }
+            pp_cut_given = true;
             c->pp_cut_h = h;
             c->pp_cut_t = t;
         }

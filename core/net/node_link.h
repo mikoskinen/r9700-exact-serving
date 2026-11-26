@@ -281,6 +281,7 @@ private:
     /* P3 round 2: this link as a fan-out target written by its own thread (set_fan_async) */
     struct FanFrame { uint16_t kind; uint64_t seq, aux; std::vector<uint8_t> body; };
     bool                    fan_async_ = false;
+    std::mutex              fan_mu_;   /* review F11: a fanned-out send's whole sequence (this link, then each fan link) at a time */
     std::mutex              fq_mu_;
     std::condition_variable fq_cv_;
     std::deque<FanFrame>    fq_;
