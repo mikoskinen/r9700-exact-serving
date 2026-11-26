@@ -3095,7 +3095,7 @@ TEST(d151_arena_hold_is_both_nodes_switch_and_serves_one_process_tokens) {
  * (RADIANCE_PP_SEG_LAYERS=1 + RADIANCE_PP_SEG_PREFILL=1 here, a BG newcomer's body on cards) under RADIANCE_PP_FOL_ARENA=3 arms the
  * prefill stager at lever SA's place on every segment and keeps the layers staged ahead across the passes between them. The llama
  * stand-in has no expert slab (one arena level, no stager), so fol_arena_step returns before arming: the claims here are the
- * wiring and the answers -- the switch's FSA values are taken on both nodes (POST 8 and 9 taken, 14 refused by name, GET reports it
+ * wiring and the answers -- the switch's FSA values are taken on both nodes (POST 8 / 9 / 13 / 25 taken, 14 refused by name, GET reports it
  * on the leader and in the follower's peer switches, the follower applies it), and at W(1,3) 1 / 2 / 3 lanes and W(2,4) 2 lanes the
  * lane set (split passes on the follower) is one process's tokens; the KL recordings at 2 and 3 lanes with RADIANCE_STAGE_NOYIELD=8
  * on both nodes (the switch's start form) are one process's. The stager's own claims are place_test's
@@ -3114,7 +3114,7 @@ TEST(d154_fsa_is_both_nodes_switch_and_serves_one_process_tokens) {
     }
     const std::vector<std::string> senv = cat(kSplitEnv, { "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_PREFILL=1" });
     struct Arm { int lanes; const char* cut; int v; };
-    for (const Arm a : { Arm{ 1, "1,3", 8 }, Arm{ 2, "1,3", 9 }, Arm{ 3, "1,3", 8 }, Arm{ 2, "2,4", 13 } }) {
+    for (const Arm a : { Arm{ 1, "1,3", 8 }, Arm{ 2, "1,3", 9 }, Arm{ 3, "1,3", 25 }, Arm{ 2, "2,4", 13 } }) {
         Serving sv;
         sv.fenv_more.push_back("RADIANCE_PP_FOL_ARENA=3");
         REQUIRE(sv.start(a.cut, lane_shape(a.lanes), senv));

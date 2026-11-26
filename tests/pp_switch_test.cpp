@@ -1366,7 +1366,8 @@ TEST(stage_noyield_follows_the_leaders_request_after_pp_lbp) {
 }
 
 /* tp8 loop D154 (lever FSA in process, DECODE round 124): stage_noyield + 8 -- the same switch (132, a follower switch), bit 3 beside
- * SNY's bit 0 and EKP's mode (bits 1-2): 0 .. 5 and 8 .. 13 taken, 6 / 7 / 14 / 15 / 16 / -1 refused by name (the reason names FSA);
+ * SNY's bit 0 and EKP's mode (bits 1-2), + 16 more = FSA without its loan hold: 0 .. 5, 8 .. 13 and 24 .. 29 taken, 6 / 7 / 14 .. 23 /
+ * 30+ / -1 refused by name (the reason names FSA);
  * the three fields read apart (sny / ekp of v + 8 = of v; fsa 1 exactly on 8 .. 13); every value taken before keeps its answer; the
  * follower takes 9 (FSA + SNY) from the leader's handover and the leader's request path takes 8; 0 clears it. */
 TEST(stage_noyield_fsa_bit_rides_beside_sny_and_ekp) {
@@ -1374,19 +1375,27 @@ TEST(stage_noyield_fsa_bit_rides_beside_sny_and_ekp) {
     REQUIRE(i == (int)fn4::kStageNoyield);
     CHECK(fn4::follower_switch(i));
     std::string e;
-    for (int v : { 0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13 }) CHECK(fn4::check("stage_noyield", v, &e));
-    for (int v : { 6, 7, 14, 15, 16, 24, -1, -8, 4096 }) {
+    for (int v : { 0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 24, 25, 29 }) CHECK(fn4::check("stage_noyield", v, &e));
+    for (int v : { 6, 7, 14, 15, 16, 21, 23, 30, 31, 32, 40, -1, -8, 4096 }) {
         CHECK(!fn4::check("stage_noyield", v, &e));
         CHECK(e.find("stage_noyield takes 0 (today) or 1") != std::string::npos);
         CHECK(e.find("lever FSA (tp8 loop D154") != std::string::npos);
         CHECK(e.find(": 8 .. 13") != std::string::npos);
+        CHECK(e.find(": 24 .. 29") != std::string::npos);
     }
-    for (int v = -1; v <= 16; ++v) CHECK_EQ(fn4::stage_noyield_ok(v), (v >= 0 && v <= 5) || (v >= 8 && v <= 13));
+    for (int v = -1; v <= 40; ++v)
+        CHECK_EQ(fn4::stage_noyield_ok(v), (v >= 0 && v <= 5) || (v >= 8 && v <= 13) || (v >= 24 && v <= 29));
     for (int v = 0; v <= 5; ++v) {
         CHECK_EQ(fn4::stage_noyield_fsa(v), 0);                    /* every value taken before: no FSA, the same fields */
+        CHECK(!fn4::stage_noyield_fsa_hold(v));
         CHECK_EQ(fn4::stage_noyield_fsa(v + 8), 1);
-        CHECK_EQ(fn4::stage_noyield_sny(v + 8), fn4::stage_noyield_sny(v));
-        CHECK_EQ(fn4::stage_noyield_ekp(v + 8), fn4::stage_noyield_ekp(v));
+        CHECK(fn4::stage_noyield_fsa_hold(v + 8));                /* FSA holds the loan at SA's through a stretch of newcomers */
+        CHECK_EQ(fn4::stage_noyield_fsa(v + 24), 1);
+        CHECK(!fn4::stage_noyield_fsa_hold(v + 24));              /* + 16: the loan regrows between newcomers (today's SA rule) */
+        for (int f : { 8, 24 }) {
+            CHECK_EQ(fn4::stage_noyield_sny(v + f), fn4::stage_noyield_sny(v));
+            CHECK_EQ(fn4::stage_noyield_ekp(v + f), fn4::stage_noyield_ekp(v));
+        }
     }
     CHECK_EQ(fn4::stage_noyield_fsa(-1), 0);
     CHECK_EQ(fn4::stage_noyield_fsa(-8), 0);
