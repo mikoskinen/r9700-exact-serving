@@ -1220,6 +1220,49 @@ static const RadOperandSpec oMoeGemmIqr[] = {
  * `parts` is how many stacked parts the weight rows and output columns hold (two for a fused
  * gate/up). The output is as wide as the wider class; a narrower class fills the leading columns
  * of each output part and writes zeros after them. */
+/* MXF ENGINE (mxfi-lib 26.11.): MXF2's three ops for deepseek41's trunk experts (r4d_moe_mxf.hip). gate_up / down keep
+ * moe_gemm_q's first eight operands (so the parity tables sit at 2 / 3 and 6 / 7 and the relayout hook reads N_odd / K_odd there)
+ * and add the work list `items` (written by moe_mxf_quant_items); the fused gate_up writes the down's E4M3 h and its (row, 128)
+ * scales instead of a bf16 plane. */
+static const RadParamSpec pMoeMxfQi[] = {
+    P_INT("M"), P_INT("n"), P_INT("n_expert"), P_INT("top_k"), P_STR("dtype"),
+};
+static const RadOperandSpec oMoeMxfQi[] = {
+    { "x",             RAD_OPD_IN,  0 },
+    { "expert_offset", RAD_OPD_IN,  0 },
+    { "q",             RAD_OPD_OUT, 0 },
+    { "s",             RAD_OPD_OUT, 0 },
+    { "items",         RAD_OPD_OUT, 0 },
+};
+static const RadParamSpec pMoeMxf[] = {
+    P_INT("M"), P_INT("N"), P_INT("K"), P_INT("n_expert"), P_INT("top_k"), P_STR("dtype"),
+    P_INTO("N_odd"), P_INTO("K_odd"), P_F64O("limit"),
+};
+static const RadOperandSpec oMoeMxfGu[] = {
+    { "a",             RAD_OPD_IN,   0 },
+    { "a_scale",       RAD_OPD_IN,   0 },
+    { "w",             RAD_OPD_WTAB, 0 },
+    { "w_scale",       RAD_OPD_WTAB, 0 },
+    { "sorted_tok",    RAD_OPD_IN,   0 },
+    { "expert_offset", RAD_OPD_IN,   0 },
+    { "w_odd",         RAD_OPD_WTAB, 0 },
+    { "w_odd_scale",   RAD_OPD_WTAB, 0 },
+    { "items",         RAD_OPD_IN,   0 },
+    { "hq",            RAD_OPD_OUT,  0 },
+    { "hs",            RAD_OPD_OUT,  0 },
+};
+static const RadOperandSpec oMoeMxfDn[] = {
+    { "a",             RAD_OPD_IN,   0 },
+    { "a_scale",       RAD_OPD_IN,   0 },
+    { "w",             RAD_OPD_WTAB, 0 },
+    { "w_scale",       RAD_OPD_WTAB, 0 },
+    { "sorted_tok",    RAD_OPD_IN,   0 },
+    { "expert_offset", RAD_OPD_IN,   0 },
+    { "w_odd",         RAD_OPD_WTAB, 0 },
+    { "w_odd_scale",   RAD_OPD_WTAB, 0 },
+    { "items",         RAD_OPD_IN,   0 },
+    { "y",             RAD_OPD_OUT,  0 },
+};
 static const RadParamSpec pMoeGemmQ[] = {
     P_INT("M"), P_INT("N"), P_INT("K"), P_INT("n_expert"), P_INT("top_k"), P_INT("group"),
     P_STR("a_order"), P_STR("dtype"), P_INTO("N_odd"), P_INTO("K_odd"), P_INTO("parts"),
@@ -3893,6 +3936,17 @@ static const RadOpSchema kSchemas[] = {
            "[N, K] and `w_odd`/`w_odd_scale` the odd ones at [N_odd, K_odd], expert e at entry "
            "e/2. The output is max(N, N_odd) wide in `parts` stacked parts, and a class narrower "
            "than that fills each part's leading columns and zeros the rest."),
+    SCHEMA("moe_mxf_quant_items", pMoeMxfQi, oMoeMxfQi,
+           "MXF ENGINE: q, s = quant_act_fp8(x) (E4M3, an f32 scale a (row, 128)) and `items` = the work list of the routed "
+           "GEMMs that follow: (expert, first row) of every 64-row block of every live expert by `expert_offset`, expert-major, "
+           "items[0] the count."),
+    SCHEMA("moe_mxf_gate_up", pMoeMxf, oMoeMxfGu,
+           "MXF ENGINE: g, u = the two parts of a[row(i)] @ w[e]^T (a_order token: row(i) = sorted_tok[i]/top_k), w the MXF records "
+           "of e's gate_up (moe_gemm_q's parity tables), then hq, hs = swiglu_clamped_quant(g, u; limit) in sorted order: "
+           "the down's E4M3 input and its scale a (row, 128), N / 2 (N_odd / 2) wide; no bf16 gate_up plane."),
+    SCHEMA("moe_mxf_down", pMoeMxf, oMoeMxfDn,
+           "MXF ENGINE: y[i] = a[i] @ w[e]^T in sorted order, a = moe_mxf_gate_up's hq / hs, w the MXF records of e's down "
+           "(moe_gemm_q's parity tables), bf16 out [M top_k, N]."),
     SCHEMA("moe_gemm_iqr", pMoeGemmIqr, oMoeGemmIqr,
            "moe_gemm_q's grouping over IQR trellis experts (r4d_iqr.h): y[i] = a[row(i)] @ w[e]^T "
            "in SORTED order, e from the offset range, `a_order` token gathers sorted_tok[i]/top_k "
@@ -5383,6 +5437,20 @@ static const RadConstraint cMoeScatter[] = {
 static const RadConstraint cMoeGemmQ[] = {
     C_GE("M", 1), C_DIV("N", 64), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 65536),
     C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "fp8a8"),
+};
+/* MXF ENGINE: MXF2's bounds (r4d_moe_mxf.hip): K a multiple of 128, the fused gate_up's parts multiples of 256 wide.
+ * R4D_MXF_DOMAIN: RAD_DOMAIN_DEVICE; a host-declare test build (-DR4D_MXF_DOMAIN=RAD_DOMAIN_HOST, never shipped) keeps the three rows
+ * on the host backend so a card-less --debug-graph declare resolves them. */
+#ifndef R4D_MXF_DOMAIN
+#define R4D_MXF_DOMAIN RAD_DOMAIN_DEVICE
+#endif
+static const RadConstraint cMoeMxfQi[] = {
+    C_GE("M", 1), C_LE("M", 32767), C_DIV("n", 128), C_GE("n_expert", 2), C_LE("n_expert", 512), C_GE("top_k", 1),
+    C_LE("top_k", 32), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMoeMxf[] = {
+    C_GE("M", 1), C_LE("M", 32767), C_DIV("N", 16), C_DIV("K", 128), C_GE("n_expert", 2), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_LE("top_k", 32), C_IN("dtype", "mxf2a8"),
 };
 static const RadConstraint cMoeMx[] = {
     C_GE("M", 1), C_LE("M", 32767), C_GE("N", 1), C_DIV("K", 128),
@@ -9539,6 +9607,31 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   ROW(cMoeScatter), NOTUNE,
   nullptr, nullptr, r4d_rad_moe_scatter_inv, r4d_rad_moe_scatter_scratch, nullptr, nullptr,
   r4d_shape_moe_scatter_inv },
+
+{ "moe_mxf_quant_items", "moe_mxf_quant_items", "moe",
+  "MXF ENGINE: r4d_quant_act_fp8's body over the routed input and the 64-row work list in one launch (MXF2, kt-mxf2-1126)",
+  "n a multiple of 128, n_expert <= 512",
+  "bf16 in, E4M3 + f32 (row, 128) scale out, i32 items",
+  R4D_MXF_DOMAIN, R4D_PRIO_ONLY, ROW(cMoeMxfQi), NOTUNE,
+  nullptr, nullptr, r4d_rad_moe_mxf_quant_items, nullptr, nullptr, nullptr,
+  r4d_shape_moe_mxf_quant_items },
+
+{ "moe_mxf_gate_up_mxf2", "moe_mxf_gate_up", "moe",
+  "MXF ENGINE: MXF2's gate_up -- MXFP4 records in WMMA fragment order decoded by table into exact E4M3, fp8 WMMA, one f32 chain "
+  "a tile over K, the SwiGLU + quant epilogue fused (the served swiglu_clamped_quant's bytes)",
+  "K a multiple of 128, parts multiples of 256, parity tables, 64-row items; 8 waves up to 2 routed rows an expert, 4 x 4 above",
+  "relaid E2M1 records + 8-bit d plane (the release's byte count), E4M3 activations, E4M3 + f32 (row, 128) h out",
+  R4D_MXF_DOMAIN, R4D_PRIO_ONLY, ROW(cMoeMxf), NOTUNE,
+  nullptr, nullptr, r4d_rad_moe_mxf_gate_up, nullptr, r4d_rad_layout_moe_mxf, r4d_rad_relayout_moe_mxf,
+  r4d_shape_moe_mxf_gate_up, r4d_rad_unrelayout_moe_mxf },
+
+{ "moe_mxf_down_mxf2", "moe_mxf_down", "moe",
+  "MXF ENGINE: MXF2's down -- the same body over sorted rows, bf16 out",
+  "K a multiple of 128, parity tables, 64-row items; 4 x 2 tiles up to 2 routed rows an expert, 4 x 4 above",
+  "relaid E2M1 records + 8-bit d plane, E4M3 activations with an f32 (row, 128) scale, bf16 out",
+  R4D_MXF_DOMAIN, R4D_PRIO_ONLY, ROW(cMoeMxf), NOTUNE,
+  nullptr, nullptr, r4d_rad_moe_mxf_down, nullptr, r4d_rad_layout_moe_mxf, r4d_rad_relayout_moe_mxf,
+  r4d_shape_moe_mxf_down, r4d_rad_unrelayout_moe_mxf },
 
 { "moe_gemm_mxfp4a8", "moe_gemm_q", "moe",
   "canonical MXFP4 experts decoded in packed words into exact FP8 WMMA tiles, scales folded per 32 values",

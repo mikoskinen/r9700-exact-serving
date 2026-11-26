@@ -476,6 +476,13 @@ int r4d_rad_mhc_pre_finish(const RadArgs*, RadStream);
 int r4d_rad_kda_update(const RadArgs*, RadStream);
 int r4d_rad_ssd_update(const RadArgs*, RadStream);
 int r4d_rad_moe_mxfp4(const RadArgs*, RadStream);
+/* MXF ENGINE (r4d_moe_mxf.hip): MXF2's ops for deepseek41's trunk experts, and their weights' relayout hooks. */
+int r4d_rad_moe_mxf_quant_items(const RadArgs*, RadStream);
+int r4d_rad_moe_mxf_gate_up(const RadArgs*, RadStream);
+int r4d_rad_moe_mxf_down(const RadArgs*, RadStream);
+int r4d_rad_layout_moe_mxf(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+int r4d_rad_relayout_moe_mxf(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+int r4d_rad_unrelayout_moe_mxf(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
 int r4d_rad_layout_moe_mxfp4(const RadParam*, int, int, const RadEncoding*, const int*,
                             const RadTensor*, int, RadLayout*);
 int r4d_rad_mhc_post(const RadArgs*, RadStream);
@@ -991,6 +998,9 @@ int r4d_shape_mhc_pre_finish(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_kda_update(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_ssd_update(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_moe_mxfp4(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_moe_mxf_quant_items(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_moe_mxf_gate_up(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_moe_mxf_down(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_mhc_post(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_mhc_contract(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_mtp_enter      (const RadParam*, int, int operand, RadOpdDesc*);
