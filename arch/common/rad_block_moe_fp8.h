@@ -162,6 +162,21 @@ inline std::atomic<int>& fn4_x3probe_flag() {
     return f;
 }
 constexpr int64_t kX3ProbeRows = 512;
+/* qfn-on-ds DECODE probe DLA (Qwen loop round 97, QUEUE Q194 = COORD 10:43's decode launch gaps; qwen4exp switch pf_hide bits 64 /
+ * 128): a pass of at most kDlaProbeRows rows (decode, verify and draft heights) issues one of two tiny launches of every MoE
+ * layer kDlaProbeExtra more times right after itself, each re-run over the same inputs into the same outputs, so the bytes are
+ * today's (kDlaProbeExtra x 48 trunk launches a pass + the draft passes' MTP layer: the step's growth stands well above the
+ * between-block band of the step p50, ~0.1-0.3 ms) -- bit 1 (pf_hide 64) the routed
+ * experts' gather (moe_gather / moe_gather_inv; the plain, unchained ~3-us launch with a ~4-us gap before it on the AgentX
+ * c32 pass, FINDINGS DEV note 09:48), bit 2 (pf_hide 128) the shared arm's gated quant (GateQuantFP8::step; the chained one).
+ * The step's growth per added launch is the price of one such launch on the step's path = what deleting one by a fold earns
+ * (the ADD form of PF probe CGB, rad_block_attn_gated_fp8.h ATP / X3P above at prefill heights). Measurement only. 0 = today. */
+inline std::atomic<int>& fn4_dlaprobe_flag() {
+    static std::atomic<int> f{0};
+    return f;
+}
+constexpr int64_t kDlaProbeRows = 256;
+constexpr int kDlaProbeExtra = 4;
 /* qfn-on-ds lever X3GD (Qwen loop round 5, 21.11.2026; QUEUE Q24): the fused decode chain past 16 rows. At 16 -> 20 rows
  * the trunk's EXL3 cost goes from the chain's 108.4 us a layer to the M > 16 band's gate_up 117.7 + down 54.7 us (prof4,
  * LEVERS QFN-TP4-EDGE). RADIANCE_FN4_X3GD_HI=N (17..32, read at declare) declares the chain over EXL3_GD_MIN_ROWS..N
@@ -2917,6 +2932,12 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
     const bool sh_twin = shared && sh_tw && twin_now && twin_now();
     const bool want_lane1 = shared && shexp_lane_ok && shexp_lane && ((r0 == 0 && rows == T) || (piece && sl_v == 2)) &&
                             ((sl_v == 1 && T <= kMoeShexpLaneRows) || (sl_v == 2 && T > kMoeShexpLaneRows)) && !sh_twin;
+    /* DECODE probe DLA (pf_hide 64 / 128; see fn4_dlaprobe_flag): the gather / the shared gated quant 1 + kDlaProbeExtra
+     * times, the same bytes */
+    const int dla = T <= kDlaProbeRows ? fn4_dlaprobe_flag().load(std::memory_order_relaxed) : 0;
+    const auto gq_sh_step = [&] {
+        for (int rep = 0; rep < ((dla & 2) ? 1 + kDlaProbeExtra : 1); ++rep) gq_sh.step(c_, w.sgu, T, r0, rows);
+    };
 
     if (!ext_in) nq_h.step(c_, T, r0, rows);
 
@@ -2938,7 +2959,7 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
         if (swf) {
             sh_fold();
         } else {
-            gq_sh.step(c_, w.sgu, T, r0, rows);
+            gq_sh_step();
             sh_down.step(c_, w.sff, w.sout, T, r0, rows);
         }
         rad_lane(c_, 0);
@@ -3103,7 +3124,7 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
         gq_iqr.step(c_, w.egu, rows * k, 0, rows * k);
     else if (!c.expert_exl3)   /* EXL3: inside gate_up */
         gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
-    if (shared && !lane1 && !swf) gq_sh.step(c_, w.sgu, T, r0, rows);
+    if (shared && !lane1 && !swf) gq_sh_step();
     /* The shared arm's down: after the routed down and the protected experts (as before), or with SDF right here
      * (tp8 loop D42, kMoeSdfBit: a decode-height pass, the arm on lane 0) */
     const auto sh_down_issue = [&] {
@@ -3230,12 +3251,13 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
                     gfold ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
                     brow_slice(w.h.x, r0, rows, g.n_embd));
     else if (op_combine || !gather_taken(g, T, gather_out_rows, gather_out_rows6))
-        RAD_ISSUE_N(c_, inv_now ? op_gather_inv2 : op_gather, rows, brows(w.edn, rows * k),
-                    brow_slice(w.ew, r0, rows, k),
-                    brows(gather_inv || inv_now ? w.inv : w.sorted, rows * k),
-                    gfold ? brow_slice(w.sout, r0, rows, g.n_embd) : RAD_NONE,
-                    gfold ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
-                    brow_slice(op_combine ? w.moe : w.h.x, r0, rows, g.n_embd));
+        for (int rep = 0; rep < ((dla & 1) ? 1 + kDlaProbeExtra : 1); ++rep)   /* DECODE probe DLA bit 1: the same gather again */
+            RAD_ISSUE_N(c_, inv_now ? op_gather_inv2 : op_gather, rows, brows(w.edn, rows * k),
+                        brow_slice(w.ew, r0, rows, k),
+                        brows(gather_inv || inv_now ? w.inv : w.sorted, rows * k),
+                        gfold ? brow_slice(w.sout, r0, rows, g.n_embd) : RAD_NONE,
+                        gfold ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
+                        brow_slice(op_combine ? w.moe : w.h.x, r0, rows, g.n_embd));
     if (op_moe_ar)
         RAD_ISSUE_N(c_, op_moe_ar, rows * g.n_embd,
                     brow_slice(w.moe, r0, rows, g.n_embd), RAD_NONE);

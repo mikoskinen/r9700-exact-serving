@@ -17934,3 +17934,111 @@ TEST(flashnext_qcg_gathers_delta_net_inputs_as_codes_scales_and_ab) {
     unsetenv("RADIANCE_FN4_P2X");
     unsetenv("RADIANCE_FN4_SPHC");
 }
+
+/* qfn-on-ds DECODE probe DLA (Qwen loop round 97, QUEUE Q194 = COORD 10:43's decode launch gaps; pf_hide bits 64 / 128, POST
+ * only; rad_block_moe_fp8.h fn4_dlaprobe_flag): a pass of at most 256 rows issues every MoE layer's gather (bit 64) / the
+ * shared arm's gated quant (bit 128) kDlaProbeExtra (4) more times, over the same operands right after the first -- the same
+ * bytes (each writes an output none of its inputs alias), four launches more a layer, so the step's growth prices a tiny
+ * launch on the decode path. Flash-Next, four ranks, rank 0 and 3, a 32-sequence verify (128 rows), a 4-row decode and a 512-row prompt:
+ *  - the switch takes 0..255 and refuses 256; bits 64 / 128 set the probe's word (1 / 2), 0 clears it;
+ *  - NEGATIVE CONTROLS: the 512-row pass at 64 / 128 / 192 and the 4-row decode at 64 (its gather rides the fused write at
+ *    arw_rows 30, the release value) issue today's list, issue for issue;
+ *  - at 64 / 128 / 192 on <= 256 rows: the list minus every run that repeats the run before it exactly (op, n, lane,
+ *    operands) with ops of the probe's set = today's list, and the repeats = 4 x today's issues of that set (> 0); no
+ *    race, clean lint. */
+TEST(flashnext_dla_probe_issues_the_moe_gather_and_shared_quant_four_more_times_at_decode_heights) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("pf_hide", 256), -1);
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("pf_hide", 255), 1);
+    CHECK_EQ(rad::arch::fn4_dlaprobe_flag().load(), 3);
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("pf_hide", 64), 1);
+    CHECK_EQ(rad::arch::fn4_dlaprobe_flag().load(), 1);
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("pf_hide", 128 + 16), 1);
+    CHECK_EQ(rad::arch::fn4_dlaprobe_flag().load(), 2);
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("pf_hide", 0), 1);
+    CHECK_EQ(rad::arch::fn4_dlaprobe_flag().load(), 0);
+    auto sig = [](const RadBuilder& b, const RecIssue& i) {
+        const RecOp* o = b.op_of(i.op);
+        std::string t = (o ? o->op : "<null>") + " n" + std::to_string(i.n) + " l" + std::to_string(i.lane);
+        for (const RadOperand& d : i.opd)
+            t += " " + std::to_string((int)d.kind) + ":" + std::to_string(d.handle) + "@" + std::to_string(d.offset) + "x" +
+                 std::to_string(d.rows) + "c" + std::to_string(d.cols);
+        return t;
+    };
+    for (int rank = 0; rank < 4; rank += 3) {
+        RadBuilder b;
+        b.encs = { { "draft_head", u2_head() } };
+        RadBuildCtx ctx = q4_ctx(rank, 4, 32);
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+        std::set<rad_op> gat, gq;
+        for (const auto& l : m.layers) {
+            for (rad_op o : { l.mlp.op_gather, l.mlp.op_gather_inv2 }) if (o) gat.insert(o);
+            for (rad_op o : { l.mlp.gq_sh.op, l.mlp.gq_sh.op_q, l.mlp.gq_sh.op_quant }) if (o) gq.insert(o);
+        }
+        REQUIRE(!gat.empty());
+        REQUIRE(!gq.empty());
+        struct Pass { const char* what; std::unique_ptr<Kit> k; int64_t T; };
+        std::vector<Pass> ps;
+        ps.push_back({ "verify 32 x 4", kit(b, std::vector<int>(32, 4), {}), 128 });
+        ps.push_back({ "decode 4 x 1", kit(b, { 1, 1, 1, 1 }, {}), 4 });
+        ps.push_back({ "prompt 512", kit(b, {}, { 512 }, 2000), 512 });
+        for (const Pass& p : ps) {
+            auto run = [&](int v) {
+                /* the release twin's arw_rows 30: past 30 rows the all-reduce is the two-shot and the gather its own launch (the
+                 * served 128-row pass); at 4 rows the gather rides the fused write (nothing in bit 64's set) */
+                CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("arw_rows", 30), 1);
+                CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("pf_hide", v), 1);
+                auto r = run_passes(b, qwen4exp_fp8::step, { p.k.get() }, rank, 4);
+                CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("pf_hide", 0), 1);
+                CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("arw_rows", 0), 1);
+                CHECK_PASSES(b, r);
+                CHECK(r[0]->step_fail.empty());
+                CHECK_EQ(races(b, *r[0]), 0);
+                std::vector<std::pair<rad_op, std::string>> l;
+                for (const RecIssue& i : r[0]->issues) l.push_back({ i.op, sig(b, i) });
+                return l;
+            };
+            const auto A = run(0);
+            for (int v : { 64, 128, 192 }) {
+                const auto D = run(v);
+                std::set<rad_op> set;
+                if (v & 64) set.insert(gat.begin(), gat.end());
+                if (v & 128) set.insert(gq.begin(), gq.end());
+                std::vector<std::string> wa, gd;
+                int want_rep = 0, rep = 0;
+                for (const auto& [op, s] : A) {
+                    wa.push_back(s);
+                    want_rep += set.count(op) ? 1 : 0;
+                }
+                /* a repeat = a run of 1 or 2 issues (the gated quant may be two ops: product, then codes) of the probe's set
+                 * equal, issue for issue, to the run right before it */
+                for (size_t i = 0; i < D.size();) {
+                    size_t skip = 0;
+                    for (size_t L = 1; L <= 2 && !skip; ++L) {
+                        if (i < L || i + L > D.size()) continue;
+                        bool same = true;
+                        for (size_t j = 0; j < L && same; ++j)
+                            same = set.count(D[i + j].first) && D[i + j].second == D[i - L + j].second;
+                        if (same) skip = L;
+                    }
+                    if (skip) { rep += (int)skip; i += skip; continue; }
+                    gd.push_back(D[i].second);
+                    ++i;
+                }
+                CHECK(gd == wa);
+                if (p.T <= 256) {
+                    if (p.T == 128) CHECK(want_rep > 0);   /* at 4 rows the gather rides the fused all-reduce write */
+                    CHECK_EQ(rep, rad::arch::kDlaProbeExtra * want_rep);
+                    CHECK_EQ(D.size(), A.size() + (size_t)(rad::arch::kDlaProbeExtra * want_rep));
+                } else {
+                    CHECK_EQ(rep, 0);
+                    CHECK(D.size() == A.size());
+                }
+                fprintf(stderr, "    dla: rank %d %s pf_hide %d: %zu issues today, %zu with the probe (%d repeats of the %d "
+                                "issues in its set)\n", rank, p.what, v, A.size(), D.size(), rep, want_rep);
+            }
+        }
+    }
+}

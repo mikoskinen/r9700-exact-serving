@@ -1071,7 +1071,11 @@
  *                   operands (arch_test flashnext_pfh_*: no race, lane 1's list = today's, lane 0's a reorder of disjoint ops).
  *                   bit 16 (lever OMS, Qwen loop round 93): a trunk step with no logits row skips the output mixer's read
  *                   (nothing reads its x: the MTP head gathers the wide stream); dead work only.
- *                   0 today, 1..31 the bits                                                                RADIANCE_FN4_PF_HIDE
+ *                   bits 64 / 128 (DECODE probe DLA, Qwen loop round 97, POST only): at <= 256 rows every MoE layer's
+ *                   gather (64) / shared gated quant (128) issued four more times over the same operands -- the same
+ *                   bytes, four launches more a layer; the step's growth prices a tiny launch on the decode path.
+ *                   Measurement only.
+ *                   0 today, 1..31 the bits at start, 0..255 by POST                                       RADIANCE_FN4_PF_HIDE
  *
  * Start-time only (not switches): RADIANCE_FN4_HC_SS=1 (qwen4exp declares the hc_write -> hc_read scale buffer),
  * RADIANCE_FN4_CHAIN=1 (qwen4exp's probe says chained launches pay, so the core turns them on at bring-up).

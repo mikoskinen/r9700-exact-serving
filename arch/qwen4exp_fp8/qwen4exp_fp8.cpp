@@ -4865,8 +4865,12 @@ int fn4_switch_impl(const char* name, int value) {
         return 1;
     }
     if (name && std::strcmp(name, "pf_hide") == 0) {   /* lever PFH (Qwen loop rounds 69 / 70): the MoE tail's waits moved (bits 1 / 2 / 4), MXA (bit 8); OMS (bit 16, round 93); GTO (bit 32, round 94) */
-        if (value < 0 || value > 63) return -1;   /* bit 32: lever GTO (round 94; RADIANCE_FN4_GTO=1 declares, a no-op without) */
+        if (value < 0 || value > 255) return -1;   /* bit 32: lever GTO (round 94; RADIANCE_FN4_GTO=1 declares, a no-op without) */
         qwen4exp_fp8::fn4_pfh_flag().store(value, std::memory_order_relaxed);
+        /* bits 64 / 128: DECODE probe DLA (Qwen loop round 97, QUEUE Q194; rad_block_moe_fp8.h fn4_dlaprobe_flag): at <= 256 rows
+         * the MoE gather (64) / the shared arm's gated quant (128) issued 1 + kDlaProbeExtra (4) times, the same bytes; measurement
+         * only */
+        rad::arch::fn4_dlaprobe_flag().store((value >> 6) & 3, std::memory_order_relaxed);
         return 1;
     }
     if (name && std::strcmp(name, "gnq8") == 0) {   /* qfn-on-ds lever GNQ8: the GDN prefill gated norm writes the codes (RADIANCE_FN4_GNQ8 declares) */
