@@ -53,22 +53,28 @@ bool split_ok(int v) {
     return n >= 2 && n <= 64 && b >= 300 && b <= 399;
 }
 
-int effective(int v, int decoded, bool* hi) {
+int effective(int v, int decoded, bool* hi, int lo) {
     if (hi) *hi = false;
     if (!split_ok(v)) return v;
     int n2 = 0, v2 = 0, n1 = 0, v1 = 0;
-    if (split2_parts(v, &n2, &v2, &n1, &v1)) {   /* lever VLH2: the upper tier first, then the lower, else the gate */
+    if (split2_parts(v, &n2, &v2, &n1, &v1)) {   /* lever VLH2: the upper tier first, then the lower, else the low side */
         if (decoded >= n2 || decoded >= n1) {
             if (hi) *hi = true;
             return decoded >= n2 ? v2 : v1;
         }
-        return 1;
+        return lo;
     }
     if (decoded >= v / 1000) {
         if (hi) *hi = true;
         return v % 1000;
     }
-    return 1;
+    return lo;   /* lever VF1L (round 237): 1 = the reference gate (today), 401..499 = VF1 */
+}
+
+bool rows_ok(int v) {   /* lever VF1L: N + 1000 x T, N 0..64, T 0..99 */
+    if (v < 0) return false;
+    const int n = v % kRowsLo, t = v / kRowsLo;
+    return n <= 64 && t <= 99;
 }
 
 int prefix_len(const float* logits, int n, const Policy& p) {
@@ -446,11 +452,12 @@ void Tracker::load_gate(bool bounded, bool gated) {
     if (gated) ++lg_gated_;
 }
 
-void Tracker::load_split(bool split, bool hi) {
+void Tracker::load_split(bool split, bool hi, bool lo_vf1) {
     if (!split) return;
     std::lock_guard<std::mutex> lk(mu_);
     ++ls_split_;
     if (hi) ++ls_hi_;
+    if (!hi && lo_vf1) ++ls_vf1_;
 }
 
 void Tracker::req_ratios(const uint64_t* seqs, int n, double* out) const {
@@ -544,7 +551,7 @@ std::string Tracker::json() const {
     std::lock_guard<std::mutex> lk(mu_);
     std::string o = "{\"conf\": {\"rows_bounded\": " + std::to_string(lg_bounded_) + ", \"rows_gated\": " +
                     std::to_string(lg_gated_) + ", \"split_cycles\": " + std::to_string(ls_split_) +
-                    ", \"split_hi\": " + std::to_string(ls_hi_) + ", \"cuts\": " + std::to_string(cuts_) + ", \"cut_drafts\": " +
+                    ", \"split_hi\": " + std::to_string(ls_hi_) + ", \"split_vf1\": " + std::to_string(ls_vf1_) + ", \"cuts\": " + std::to_string(cuts_) + ", \"cut_drafts\": " +
                     std::to_string(cut_drafts_) + ", \"cut_full\": " + std::to_string(cut_full_) + ", \"cut_hist\": [";
     int top = 0;
     for (int k = 0; k <= kMaxLen; ++k)

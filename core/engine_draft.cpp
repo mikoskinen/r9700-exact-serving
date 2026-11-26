@@ -1178,9 +1178,11 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
         bool hi = false;
         const int dec = (int)lsched().decoded_seqs();
         /* lever VLR (round 217): + kReq strips first (a VLR value is a budget value; never with FAC) */
+        const int rows = fn4::get(fn4::kDsparkConfRows);
         const int cv = dconf::effective(
-            dconf::fac_strip(dconf::req_strip(std::max(0, fn4::get(fn4::kDsparkConf)), nullptr), nullptr), dec, &hi);
-        const int cap = fn4::get(fn4::kDsparkConfRows);
+            dconf::fac_strip(dconf::req_strip(std::max(0, fn4::get(fn4::kDsparkConf)), nullptr), nullptr), dec, &hi,
+            dconf::rows_lo(rows));   /* lever VF1L (round 237): a split's low side */
+        const int cap = dconf::rows_cap(rows);
         budget_cycle = cv > 0 && dconf::policy_of(cv).mode == 3 && (hi || !(cap > 0 && dec > cap));
     }
     if (head_cut_ && fn4::get(fn4::kDraftHeadCut) == 1 && !tree_ && block == (int)drafter_.block &&
@@ -1274,15 +1276,17 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     /* Lever VLH (DRAFTER round 126): a load-split value 1000 x N + V runs the budget V at a cycle whose step decoded
      * at least N sequences (no dspark_conf_rows bound there), the reference gate (1) below N under the bound. */
     bool conf_hi = false;
+    const int conf_rows = fn4::get(fn4::kDsparkConfRows);
     if (conf_val_) {
         const bool split = dconf::split_ok(conf_val_);
-        conf_val_ = dconf::effective(conf_val_, (int)lsched().decoded_seqs(), &conf_hi);
-        dconf::tracker().load_split(split, conf_hi);
+        /* lever VF1L (DRAFTER round 237): dspark_conf_rows' T (+ 1000 x T) runs VF1's cut at T / 100 on a split's low side */
+        conf_val_ = dconf::effective(conf_val_, (int)lsched().decoded_seqs(), &conf_hi, dconf::rows_lo(conf_rows));
+        dconf::tracker().load_split(split, conf_hi, conf_val_ != 1);
     }
     /* ds41-small: dspark_conf_rows, the gate's load bound -- above it this cycle reads no plane and
      * waits for nothing, as dspark_conf 0 (the head the plugin issued is left unread). */
     if (conf_val_ && !conf_hi) {
-        const int cap = fn4::get(fn4::kDsparkConfRows);
+        const int cap = dconf::rows_cap(conf_rows);
         const bool gated = cap > 0 && lsched().decoded_seqs() > cap;
         dconf::tracker().load_gate(cap > 0, gated);
         if (gated) conf_val_ = 0;

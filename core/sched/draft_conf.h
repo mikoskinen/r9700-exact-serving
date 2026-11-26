@@ -53,9 +53,20 @@ Policy policy_of(int v);
  * cycle runs (V, 1 or `v` itself when it is not a split); `hi` says the budget side was taken.
  * Lever VLH2 (DRAFTER round 128): a TWO-TIER value 10^7 x N2 + 10^5 x (V2 - 300) + 1000 x N1 + V1 (2 <= N1 < N2 <= 64,
  * V1 / V2 300..399): the budget V2 from N2 decoded sequences, V1 from N1 to N2 - 1, the reference gate 1 below N1
- * (e.g. 122006330 = 2.0 drafts a sequence from 12 decoded sequences, 3.0 from 6 to 11, the gate below 6). */
+ * (e.g. 122006330 = 2.0 drafts a sequence from 12 decoded sequences, 3.0 from 6 to 11, the gate below 6).
+ * Lever VF1L (DRAFTER round 237; COORD-NOTE 07:54 26.11.: VF1 only where the budget tier does not act): `lo` is the value a
+ * split's LOW side runs (below N / N1) -- 1 = the reference gate (today); rows_lo() of dspark_conf_rows gives 401..499 = VF1's
+ * cumulative cut there. A value that is not a split ignores `lo`. */
 bool split_ok(int v);
-int effective(int v, int decoded, bool* hi);
+int effective(int v, int decoded, bool* hi, int lo = 1);
+
+/* dspark_conf_rows = N + kRowsLo x T (lever VF1L): N 0..64 the gate's load bound as before (rows_cap), T 0 (today) or 1..99 =
+ * below a split value's lower tier the cycle runs VF1's cumulative cut at T / 100 (dspark_conf 400 + T) in place of the
+ * reference gate 1 (rows_lo; the load bound N still applies there). */
+enum { kRowsLo = 1000 };
+inline int rows_cap(int v) { return v > 0 ? v % kRowsLo : 0; }
+inline int rows_lo(int v) { return v >= kRowsLo ? 400 + v / kRowsLo : 1; }
+bool rows_ok(int v);
 
 /* The longest prefix of `n` logits whose sigmoid is at least the policy's threshold. */
 int prefix_len(const float* logits, int n, const Policy& p);
@@ -177,8 +188,9 @@ public:
     void purge(int step, int age = 64);
     /* dspark_conf_rows: a cycle under a load bound (`bounded`), and whether its load was above it (`gated`). */
     void load_gate(bool bounded, bool gated);
-    /* lever VLH: a cycle under a load-split value (`split`), and whether it ran the budget side (`hi`) */
-    void load_split(bool split, bool hi);
+    /* lever VLH: a cycle under a load-split value (`split`), and whether it ran the budget side (`hi`); lever VF1L: a low-side
+     * cycle that ran VF1's cumulative cut (`lo_vf1`, dspark_conf_rows' T) */
+    void load_split(bool split, bool hi, bool lo_vf1 = false);
     /* lever VLR: rho of `n` sequences into out[] (clamped; 1 for a sequence with no record), and a budget cycle that
      * ranked by it: `moved` drafts sit on other rows than the plain P_j order would have put them (counted only) */
     void req_ratios(const uint64_t* seqs, int n, double* out) const;
@@ -218,6 +230,7 @@ private:
     int64_t cuts_ = 0, cut_hist_[kMaxLen + 1] = {}, cut_drafts_ = 0, cut_full_ = 0;
     int64_t lg_bounded_ = 0, lg_gated_ = 0;     /* dspark_conf_rows: cycles under a bound, cycles above it */
     int64_t ls_split_ = 0, ls_hi_ = 0;          /* lever VLH: cycles under a load-split value, cycles on its budget side */
+    int64_t ls_vf1_ = 0;                        /* lever VF1L: low-side cycles that ran VF1's cut */
     /* lever VLR's instrument (always counted, as joint): [the sequence's ratio class at the verify][twentieth of P_j] --
      * verified, taken, proposed not verified (positions pooled); and the cycles ranked by rho, drafts moved */
     int64_t rver_[kReqBins][kJointBins] = {}, rhit_[kReqBins][kJointBins] = {}, rsup_[kReqBins][kJointBins] = {};

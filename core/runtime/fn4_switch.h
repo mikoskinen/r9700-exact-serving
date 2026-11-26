@@ -1143,7 +1143,13 @@
  *                   cycle (as ds41-acc measured it); N in 1..64 only at a cycle whose step decoded at most N
  *                   sequences -- above that the engine neither reads the plane nor waits for it (no cut, no host
  *                   wait before the step issued ahead), as at dspark_conf 0. Exact as dspark_conf: verify counts
- *                   only. Nonzero is refused where no confidence plane is declared.
+ *                   only. Nonzero is refused where no confidence plane is declared. Lever VF1L (DRAFTER round 237;
+ *                   COORD-NOTE 07:54 26.11.): + 1000 x T (T 1..99) -- where dspark_conf is a load-split value (VLH /
+ *                   VLH2) and the cycle is below its lower tier (today the reference gate 1), the cycle runs VF1's
+ *                   cumulative cut at T / 100 (as dspark_conf 400 + T would) instead; N (the value mod 1000) stays
+ *                   the load bound there; the budget tiers are untouched. /stats draft_conf.conf.split_vf1 counts
+ *                   those cycles. On a value that is not a split T does nothing. E.g. 17000 with 122006330: VF1 at
+ *                   0.17 below 6 decoded sequences, 3.0 drafts from 6 to 11, 2.0 from 12. Exact, rule A.
  *
  *   draft_sample    engine (lever SD, sampled drafting, 11.11.2026; the user's GO: distribution-exact, NOT byte-identical
  *                   to non-speculative sampling at temperature > 0): 0 today's rule -- greedy drafts, a draft accepted
