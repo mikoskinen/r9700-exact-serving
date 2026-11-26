@@ -1179,7 +1179,10 @@ int Engine::pp_ship_hold(const RadBatch* b, int lane) {
     PpHeld& h = pp_held_[lane];
     const char* span = nullptr;
     int64_t n = 0;
-    RAD_TRY(pp_frame(b, true, &h.head, &span, &n, lane));
+    pp_frame_held_ = true;   /* tp8 loop D143: the KVRAM records go when the frame does (pp_ship_release) */
+    const int fs = pp_frame(b, true, &h.head, &span, &n, lane);
+    pp_frame_held_ = false;
+    RAD_TRY(fs);
     h.span.assign(span, span + n);
     h.step = b->step;
     h.on = true;
@@ -1191,6 +1194,23 @@ int Engine::pp_ship_release(int lane) {
     if (lane < 0 || lane >= RAD_PP_MAX_LANES || !pp_held_[lane].on) return RAD_E_STATE;
     PpHeld& h = pp_held_[lane];
     h.on = false;
+    /* tp8 loop D143: the KVRAM records pending now (its own, unless a frame sent since its first segment carried them, and those of
+     * steps after it whose frames have not gone), at the front of its checkpoint words -- where pp_ck_list puts them */
+    if (!kvram_q_.empty() && kvram_knobs().test_mut != 6) {
+        std::vector<int32_t> kw;
+        kvram_take_words(lane, &kw);
+        StepHdr fh;
+        if (!kw.empty() && h.head.size() >= sizeof fh) {
+            std::memcpy(&fh, h.head.data(), sizeof fh);
+            const size_t at = sizeof fh + (size_t)std::max(0, fh.psk_n) * 3 * sizeof(int32_t) +
+                              (size_t)std::max(0, fh.n_clears) * 2 * sizeof(int32_t);
+            if (at > h.head.size()) return RAD_E_STATE;
+            fh.n_ck += (int32_t)kw.size();
+            std::memcpy(h.head.data(), &fh, sizeof fh);
+            const uint8_t* kb = (const uint8_t*)kw.data();
+            h.head.insert(h.head.begin() + (std::ptrdiff_t)at, kb, kb + kw.size() * sizeof(int32_t));
+        }
+    }
     const int st = pp_link_->send2(net::kStep, (uint64_t)h.step, 1, h.head.data(), (int64_t)h.head.size(), h.span.data(),
                                    (int64_t)h.span.size());
     if (st < 0) return st;
@@ -1478,12 +1498,11 @@ void Engine::pp_close(const char* why) {
  * groups are the leader's in the same order, so the ids address its own pools and checkpoint store. */
 int Engine::pp_ck_list(std::vector<int32_t>* out, int lane) {
     out->clear();
-    /* KVRAM: the lane's residency records (kvram_step, before this frame), first -- the follower applies them before
-     * its pass, like the restores (kind 2: [2, group, words, 0, 0, (block, slot) words]) */
-    if (lane >= 0 && lane < RAD_PP_MAX_LANES && !kvram_words_[lane].empty()) {
-        out->swap(kvram_words_[lane]);
-        kvram_words_[lane].clear();
-    }
+    /* KVRAM: the residency records not yet sent (kvram_step, before this frame), first -- the follower applies them before
+     * its pass, like the restores (kind 2: [2, group, words, 0, seq, (block, slot) words]); tp8 loop D143: every step's, in the
+     * leader's order, and none in a held frame when it is made (pp_ship_release adds what is pending when it is sent) */
+    if (lane >= 0 && lane < RAD_PP_MAX_LANES && !kvram_q_.empty() && !(pp_frame_held_ && kvram_knobs().test_mut != 6))
+        kvram_take_words(lane, out);
     /* tp8 S5 + S6: the lane's plan (its scheduler's lock is lane 0's: one lock for every lane) */
     Scheduler& ls = sched_of(lane);
     const StepPlan& plan = ls.plan();

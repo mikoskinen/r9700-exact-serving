@@ -327,6 +327,15 @@ Engine::~Engine() {
                               "tp8 loop D138, reads only)", kvram_.stats_text().c_str(), (double)kvram_host_ns_ / 1e6,
                               (long long)kvram_host_n_, kvram_host_n_ ? (double)kvram_host_ns_ / 1e3 / (double)kvram_host_n_ : 0.0,
                               (double)kvram_host_max_ns_ / 1e6);
+    /* tp8 loop D143: the records' order across the link (the leader's frames; the follower's applies) */
+    if (kvram_.on() && pp_link_)
+        RAD_INFO("kvram records to the follower (tp8 loop D143%s): %lld steps' records in %lld frames, %lld of them in a frame "
+                 "sent before their own step's (a held head's, sent at its last segment); %zu steps' unsent at the stop",
+                 kvram_knobs().test_mut == 6 ? ", RADIANCE_KVRAM_TEST_MUT=6: each frame its own lane's, the order before" : "",
+                 (long long)kvram_q_steps_, (long long)kvram_q_frames_, (long long)kvram_q_moved_, kvram_q_.size());
+    if (pp_follower() && kvram_fol_lists_ > 0)
+        RAD_INFO("kvram records from the leader (tp8 loop D143): %lld lists applied, %lld of them after a list of a newer leader step "
+                 "(out of the leader's order)", (long long)kvram_fol_lists_, (long long)kvram_fol_ooo_);
     for (auto& r : ranks_) r->kv.free_kvram(rad_device_allocator());
     step_state_fini();
     ranks_.clear();
