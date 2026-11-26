@@ -312,6 +312,12 @@ struct MoeFP8 {
          * In a bf16 trunk (Geom::w_bf16) the block then quantises its own E4M3 pairs: quant_act_fp8 over the routed input
          * and the gated quantiser's E4M3 codes for down (`mx_a`, `mx_d`). 0: format_of's order, today's declares. */
         int     expert_mx_a8 = 0;
+        /* MXF ENGINE (mxfi-arch 26.11.2026; deepseek41 RADIANCE_DS41_MXF=1, with expert_mx_a8 in a bf16 trunk at two classes): the
+         * routed experts through libr4d's MXF2 ops instead of quant_act_fp8 + moe_gemm_q (mxfp4a8) + swiglu_clamped_quant_fp8 +
+         * moe_gemm_q: moe_mxf_quant_items (the same quantiser + the 64-row work list `mxf_items`), moe_mxf_gate_up (the SwiGLU +
+         * quant fused: it writes `mx_d`'s E4M3 pair, no bf16 gate_up plane) and moe_mxf_down. Their weights are relaid once at
+         * load by libr4d's layout hooks (the release's byte count). Rule B against its own reference. 0: today's declares. */
+        int     expert_mxf   = 0;
         /* Rotated: a 128-wide Walsh-Hadamard along K baked into the stored expert weight and the
          * activation meeting it (the encoding's `fwht128` transform, dtype `w4a8h`; only with
          * `expert_w4`).
@@ -493,6 +499,10 @@ struct MoeFP8 {
      * ([rows * top_k, gu * n_ff_exp], the op's N) and the gate product's bf16 plane, transient -- the wire's expert planes are the
      * whole expert's width, which the canonical op's output check and the gated quantiser do not take. 0: the wire's. */
     rad_buf mx_gu = 0;
+    /* MXF ENGINE (Config::expert_mxf): the work list the three MXF ops share ([2 + 2 cap] i32, cap = experts + 64-row blocks at the
+     * band's rows), transient; `mxf` = this layer declared them. */
+    rad_buf mxf_items = 0;
+    bool    mxf = false;
     GateQuantFP8 gq_iqr{};
     rad_op op_aq = 0;
     LinearFP8    sh_gate_up{}, sh_down{};
@@ -1607,6 +1617,24 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         ga.w_bf16 = false;
         mx_a.x = w.h.x;
         RAD_ARCH_TRY(mx_a.declare_qs(b, nm, ga, nm.f("blk.%d.moe_mx_a", l), g.n_embd, c.rows));
+        /* MXF ENGINE: the quantiser + the work list in one launch (the same codes and scales) where libr4d declares the MXF ops */
+        mxf = c.expert_mxf && ncls == 2 && c.swiglu_limit > 0 && !c.swiglu_step && rad_op_declared(b, "moe_mxf_quant_items") &&
+              rad_op_declared(b, "moe_mxf_gate_up") && rad_op_declared(b, "moe_mxf_down");
+        if (c.expert_mxf && !mxf) {
+            fprintf(stderr, "radiance: layer %d: the MXF experts (Config::expert_mxf) need two classes, a clamped SwiGLU and libr4d's "
+                            "moe_mxf_* ops; none of them here\n", l);
+            return RAD_E_UNSUPPORTED;
+        }
+        if (mxf) {
+            const int64_t tr = c.rows * c.top_k;
+            mxf_items = decl_b(b, nm.f("blk.%d.moe_mxf_items", l), RAD_I32, {2 + 2 * (std::min<int64_t>(n_reg, tr) + (tr + 63) / 64)});
+            if (!mxf_items) return RAD_E_INVAL;
+            op_mxq = rw(b, RAD_OP(b, "moe_mxf_quant_items",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd), RAD_INT("n_expert", n_reg),
+                                             RAD_INT("top_k", c.top_k), RAD_STR("dtype", g.dtype)),
+                                  RAD_NOWEIGHTS),
+                        {w.h.x, w.eoff}, {mx_a.q, mx_a.s, mxf_items});
+        } else
         op_mxq = rw(b, RAD_OP(b, "quant_act_fp8",
                               RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
                                          RAD_INT("group", RAD_FP8_BLOCK), RAD_STR("dtype", g.dtype)),
@@ -1614,11 +1642,12 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                     {w.h.x}, {mx_a.q, mx_a.s});
         if (!op_mxq) return RAD_E_INVAL;
         mx_d.x = w.eff.x;
-        if (split) {   /* width slices: the slice-wide planes (mx_gu above) */
+        if (split && !mxf) {   /* width slices: the slice-wide planes (mx_gu above) */
             mx_gu = decl_b(b, nm.f("blk.%d.moe_mx_gu", l), RAD_BF16, {c.rows * c.top_k, gu * c.n_ff_exp});
             mx_d.x = decl_b(b, nm.f("blk.%d.moe_mx_ff", l), RAD_BF16, {c.rows * c.top_k, c.n_ff_exp});
             if (!mx_gu || !mx_d.x) return RAD_E_INVAL;
         }
+        if (mxf) mx_d.x = 0;   /* MXF ENGINE: no bf16 gate product (the fused gate_up writes the E4M3 pair) */
         RAD_ARCH_TRY(mx_d.declare_qs(b, nm, ga, nm.f("blk.%d.moe_mx_d", l), c.n_ff_exp, c.rows * c.top_k));
     }
     /* ---- the runs (eight, or sixteen at four classes), declared as views class by class. */
@@ -1717,7 +1746,24 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     /* The gate_up output is two parts (gate, up) of the widest class's width. A narrower class
      * fills each part's leading columns and zeros the rest, so the gated quantiser reads one layout
      * and the zeros past the width are never read by that class's down projection. */
-    {
+    if (mxf) {   /* MXF ENGINE: MXF2's fused gate_up (writes mx_d's E4M3 pair) and down, the same parity tables */
+        const std::vector<rad_weight> tgu = tables(w_gu, w_gus), tdn = tables(w_dn, w_dns);
+        op_gu = rw(b, rad_decl_op(b, "moe_mxf_gate_up",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", gu * wq[0]), RAD_INT("K", g.n_embd),
+                                             RAD_INT("n_expert", n_reg), RAD_INT("top_k", c.top_k), RAD_STR("dtype", "mxf2a8"),
+                                             RAD_INT("N_odd", gu * wq[1]), RAD_INT("K_odd", g.n_embd),
+                                             RAD_F64("limit", c.swiglu_limit)),
+                                  tgu.data(), (int)tgu.size()),
+                   {mx_a.q, mx_a.s, w.sorted, w.eoff, mxf_items}, {mx_d.q, mx_d.s});
+        op_dn = rw(b, rad_decl_op(b, "moe_mxf_down",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", g.n_embd), RAD_INT("K", wq[0]),
+                                             RAD_INT("n_expert", n_reg), RAD_INT("top_k", c.top_k), RAD_STR("dtype", "mxf2a8"),
+                                             RAD_INT("N_odd", g.n_embd), RAD_INT("K_odd", wq[1])),
+                                  tdn.data(), (int)tdn.size()),
+                   {mx_d.q, mx_d.s, w.sorted, w.eoff, mxf_items}, {w.edn});
+        if (!op_gu || !op_dn) return RAD_E_INVAL;
+    }
+    if (!mxf) {
         const std::vector<rad_weight> tab = tables(w_gu, w_gus);
         rad_op h = ncls == 4
             ? rad_decl_op(b, "moe_gemm_q_mod4",
@@ -1745,7 +1791,9 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * which takes the codes alone (no bf16 product is written), so the gated quantiser resolves to
      * the rotated op at no extra launch. */
     gq_exp.fuse_clamped = c.swiglu_quant != 0 || mx_own;   /* mx_own: one launch where libr4d declares it, the pair's bytes */
-    if (mx_own) {
+    if (mxf) {
+        /* MXF ENGINE: the gated quantiser is inside moe_mxf_gate_up */
+    } else if (mx_own) {
         Geom ga = g;
         ga.w_bf16 = false;
         RAD_ARCH_TRY(gq_exp.declare(b, ga, mx_gu ? mx_gu : w.egu, mx_d, c.n_ff_exp, gact, c.rows * c.top_k,
@@ -1753,7 +1801,7 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     } else
     RAD_ARCH_TRY(gq_exp.declare(b, g, w.egu, w.eff, c.n_ff_exp, gact, c.rows * c.top_k,
                                 false, rot, c.swiglu_limit, c.swiglu_step != 0));
-    {
+    if (!mxf) {
         const std::vector<rad_weight> tab = tables(w_dn, w_dns);
         rad_op h = ncls == 4
             ? rad_decl_op(b, "moe_gemm_q_mod4",
@@ -2864,6 +2912,11 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
                     RAD_WTAB(w_gu[3], n4[3]), RAD_WTAB(w_gus[3], n4[3]),
                     brows(w.egu, rows * k));
     else if (mx_own) {   /* Config::expert_mx_a8 in a bf16 trunk: the block's own E4M3 pair */
+        if (mxf)   /* MXF ENGINE: the same pair + this pass's work list (after the router's offsets) */
+            RAD_ISSUE_N(c_, op_mxq, rows, brow_slice(w.h.x, r0, rows, g.n_embd), brows(w.eoff, n_reg + 1),
+                        brow_slice(mx_a.q, r0, rows, g.n_embd),
+                        brow_slice(mx_a.s, r0, rows, g.n_embd / RAD_FP8_BLOCK), RAD_B(mxf_items));
+        else
         RAD_ISSUE_N(c_, op_mxq, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     brow_slice(mx_a.q, r0, rows, g.n_embd),
                     brow_slice(mx_a.s, r0, rows, g.n_embd / RAD_FP8_BLOCK));
@@ -2872,6 +2925,15 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
          * declared life (the arena shares transients by the declared order). */
         for (int pass = 0; pass < (xo ? 2 : 1); ++pass) {
             if (pass == 1) (void)rad_expert_stage_split(c_, layer, 1);
+            if (mxf)   /* MXF ENGINE: the fused gate_up writes the down's E4M3 pair (a null code entry = skipped, as XO needs) */
+                RAD_ISSUE_N(c_, op_gu, rows,
+                            brow_slice(mx_a.q, r0, rows, g.n_embd),
+                            brow_slice(mx_a.s, r0, rows, g.n_embd / RAD_FP8_BLOCK),
+                            RAD_WTAB(w_gu[0], n_reg / 2), RAD_WTAB(w_gus[0], n_reg / 2),
+                            brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
+                            RAD_WTAB(w_gu[1], n_reg / 2), RAD_WTAB(w_gus[1], n_reg / 2),
+                            RAD_B(mxf_items), brows(mx_d.q, rows * k), brows(mx_d.s, rows * k));
+            else
             RAD_ISSUE_N(c_, op_gu, rows,
                         brow_slice(mx_a.q, r0, rows, g.n_embd),
                         brow_slice(mx_a.s, r0, rows, g.n_embd / RAD_FP8_BLOCK),
@@ -2892,7 +2954,7 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
     if (beside && beside->fn && r0 == 0 && !late) beside->fn(c_, beside->arg);   /* lever SL2: on lane 1 below */
     if (c.expert_iqr)
         gq_iqr.step(c_, w.egu, rows * k, 0, rows * k);
-    else if (!c.expert_exl3 && !glu_now)   /* EXL3: inside gate_up; lever GSE: inside the GLU gate_up */
+    else if (!c.expert_exl3 && !glu_now && !mxf)   /* EXL3: inside gate_up; lever GSE: inside the GLU gate_up; MXF: inside its gate_up */
         gq_exp.step(c_, mx_gu ? mx_gu : w.egu, rows * k, 0, rows * k);
     if (arm0 && !swf) gq_sh.step(c_, w.sgu, T, r0, rows);
     /* The shared arm's down: after the routed down and the protected experts (as before), or with SDF right here
@@ -2922,6 +2984,13 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
                     RAD_WTAB(w_dn[2], n4[2]), RAD_WTAB(w_dns[2], n4[2]),
                     RAD_WTAB(w_dn[3], n4[3]), RAD_WTAB(w_dns[3], n4[3]),
                     brows(w.edn, rows * k));
+    else if (mxf)   /* MXF ENGINE */
+        RAD_ISSUE_N(c_, op_dn, rows,
+                    brows(mx_d.q, rows * k), brows(mx_d.s, rows * k),
+                    RAD_WTAB(w_dn[0], n_reg / 2), RAD_WTAB(w_dns[0], n_reg / 2),
+                    brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
+                    RAD_WTAB(w_dn[1], n_reg / 2), RAD_WTAB(w_dns[1], n_reg / 2),
+                    RAD_B(mxf_items), brows(w.edn, rows * k));
     else
         RAD_ISSUE_N(c_, op_dn, rows,
                     brows(mx_own ? mx_d.q : w.eff.q, rows * k), brows(mx_own ? mx_d.s : w.eff.s, rows * k),
@@ -2933,6 +3002,14 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
      * resident experts' down; then the down table back (split 3). */
     if (xo) {
         (void)rad_expert_stage_split(c_, layer, 2);
+        if (mxf)   /* MXF ENGINE */
+            RAD_ISSUE_N(c_, op_dn, rows,
+                        brows(mx_d.q, rows * k), brows(mx_d.s, rows * k),
+                        RAD_WTAB(w_dn[0], n_reg / 2), RAD_WTAB(w_dns[0], n_reg / 2),
+                        brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
+                        RAD_WTAB(w_dn[1], n_reg / 2), RAD_WTAB(w_dns[1], n_reg / 2),
+                        RAD_B(mxf_items), brows(w.edn, rows * k));
+        else
         RAD_ISSUE_N(c_, op_dn, rows,
                     brows(mx_d.q, rows * k), brows(mx_d.s, rows * k),
                     RAD_WTAB(w_dn[0], n_reg / 2), RAD_WTAB(w_dns[0], n_reg / 2),

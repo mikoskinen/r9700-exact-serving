@@ -2112,6 +2112,24 @@ static int xo_env() {
     }();
     return v;
 }
+/* MXF ENGINE (mxfi-arch 26.11.2026, owner 20:11): RADIANCE_DS41_MXF=1 (or on) at start, with RADIANCE_DS41_MX_A8=1, serves the
+ * trunk's routed experts through libr4d's MXF2 ops (the kernel team's kt-mxf2-1126 3c8223b6, release-bytes form): moe_mxf_quant_items
+ * (quant_act_fp8's codes + the 64-row work list in one launch), moe_mxf_gate_up (SwiGLU + quant fused into its epilogue: the
+ * served swiglu_clamped_quant's bytes) and moe_mxf_down, instead of quant_act_fp8 + moe_gemm_q (mxfp4a8) + swiglu_clamped_quant_fp8 +
+ * moe_gemm_q. The weights are relaid ONCE at load by libr4d's layout hooks (fragment-order records + an 8-bit d plane at the
+ * release's byte count: every unit keeps its size; VRAM, host pool, PRB copies and XO staging hold the relaid bytes). Exactness:
+ * rule B against its own reference (deterministic, batch- and placement-invariant; not byte-equal to the a8 form: another summation
+ * order). The drafter's experts keep their forms. A row whose E8M0 span exceeds 8 stops the load (never clamped). Unset / 0 / off:
+ * today's declares. Anything else is refused at start. */
+static int mxf_env() {
+    static const int v = [] {
+        const char* e = std::getenv("RADIANCE_DS41_MXF");
+        if (!e || !*e || !std::strcmp(e, "0") || !std::strcmp(e, "off")) return 0;
+        if (!std::strcmp(e, "1") || !std::strcmp(e, "on")) return 1;
+        return -1;
+    }();
+    return v;
+}
 static int mx_a8_env() {
     static const int v = [] {
         const char* e = std::getenv("RADIANCE_DS41_MX_A8");
@@ -4195,6 +4213,15 @@ static int geometry(Model& m, const RadBuildCtx* ctx) {
     if (mx_a8_env() > 0 && ctx->rank == 0 && !ctx->shape_probe)
         fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_MX_A8: the trunk's OCP-MXFP4 routed experts at moe_gemm_mxfp4a8 (canonical "
                         "planes, fp8 activations; rule B)\n");
+    if (mxf_env() < 0 || (mxf_env() > 0 && mx_a8_env() <= 0)) {   /* MXF ENGINE */
+        fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_MXF=%s is not 0 / off or 1 / on, or is set without RADIANCE_DS41_MX_A8=1\n",
+                std::getenv("RADIANCE_DS41_MXF"));
+        return RAD_E_INVAL;
+    }
+    if (mxf_env() > 0 && ctx->rank == 0 && !ctx->shape_probe)
+        fprintf(stderr, "radiance: deepseek41: lever MXF (RADIANCE_DS41_MXF=1): the trunk's routed experts at libr4d's MXF2 ops "
+                        "(moe_mxf_quant_items + moe_mxf_gate_up with SwiGLU + quant fused + moe_mxf_down; weights relaid at load, the "
+                        "release's byte count; R4D_MXF_BMAJ=%s; rule B)\n", std::getenv("R4D_MXF_BMAJ") ? std::getenv("R4D_MXF_BMAJ") : "1 (default)");
     if (xring_env() < 0) {
         fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_XRING=%s is not 0 .. 1024 (MiB)\n", std::getenv("RADIANCE_DS41_XRING"));
         return RAD_E_INVAL;
@@ -6222,6 +6249,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         s.cfg.exl3_dk_probe = 1;
     }
     s.cfg.expert_mx_a8 = mx_a8_env() > 0 ? 1 : 0;   /* MXFP4 TP8 (b): the trunk only */
+    s.cfg.expert_mxf = mx_a8_env() > 0 && mxf_env() > 0 ? 1 : 0;   /* MXF ENGINE: the trunk only */
     DS_TRY(MoeFP8::probe(b, nm, l, s, &s.cfg));
     /* tp8 loop P13: the MoE's all-reduce declared a second time at `overlap` 1 (op_ar_ov: the same fold, the narrow launch
      * beside other work) for RADIANCE_DS41_PIPE2's piece 0 on the second lane */
