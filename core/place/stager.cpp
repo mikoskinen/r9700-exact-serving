@@ -256,6 +256,8 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
     base_ = region;
     want_ = nullptr;
     rebase_ = false;
+    stale_ = false;   /* tp8 loop D157 */
+    seg_first_next_ = seg_first_ = INT32_MIN;
     ring_ = bytes / 2 / RAD_ALIGN_UNIT * RAD_ALIGN_UNIT * 2;
     head_ = 0;
     min_rows_ = min_rows;
@@ -325,6 +327,10 @@ bool PrefillStager::begin_pass(const RadBatch* b) {
     cont_more_ = cont_id_ > 0 && cont_more_next_;
     resume_ = false;
     if (cont_id_ > 0) ++fs_.segs;
+    /* tp8 loop D157: a segment's first model layer (set_seg_first), and whether the ring moves: to another place, or in place
+     * behind a pass that wrote it unarmed (note_written) */
+    seg_first_ = cont_id_ > 0 ? seg_first_next_ : INT32_MIN;
+    const bool move = want_ != base_ || (armed_ && stale_);
     if (held_id_ > 0) {
         if (!armed_) {
             /* a pass between a split pass's segments: the held places stay hidden (their units at their pool slots), the
@@ -332,7 +338,7 @@ bool PrefillStager::begin_pass(const RadBatch* b) {
             ++fs_.unarmed_between;
             return false;
         }
-        if (cont_id_ == held_id_ && want_ == base_) {
+        if (cont_id_ == held_id_ && !move) {
             /* the split pass's next segment: its held places are published at their copies again before its tables are
              * written; the walk goes on where the last segment left it (before_op) */
             int64_t layers = 0, units = 0, slab = 0;
@@ -352,7 +358,7 @@ bool PrefillStager::begin_pass(const RadBatch* b) {
             held_id_ = 0;
             resume_ = true;
         } else {
-            withdraw_held(want_ != base_ ? &fs_.drop_rebase : &fs_.drop_other);
+            withdraw_held(move ? &fs_.drop_rebase : &fs_.drop_other);
         }
     }
     if (!armed_) {
@@ -366,8 +372,9 @@ bool PrefillStager::begin_pass(const RadBatch* b) {
         }
         return false;
     }
-    if (want_ != base_) {
+    if (move) {
         if (n_early_ > 0) ++es_.drop_rebase;
+        if (want_ == base_) ++fs_.stale_moves;   /* tp8 loop D157: in place, behind a noted write */
         withdraw_early();
         rebase_ = true;
     } else if (n_early_ > 0) {
@@ -462,17 +469,18 @@ void PrefillStager::drop_held(RadStream s, bool loan) {
 
 std::string PrefillStager::fsa_text(int rank) const {
     const FsaStats& f = fs_;
-    char buf[768];
+    char buf[1024];
     std::snprintf(buf, sizeof buf,
                   "prefill staging across segments (lever FSA, tp8 loop D154; fn4 stage_noyield + 8): rank %d -- %lld split-pass "
                   "segments armed; %lld segment ends held the layers staged ahead (%lld layers, %lld units), %lld passes ran "
                   "between them; %lld continuations published them again (%lld layers, %lld units at their copies, %lld the slab "
                   "took meanwhile); withdrawn by another armed pass %lld, a ring move %lld, a pass's level %lld, a loan %lld; "
-                  "passed unread %lld",
+                  "passed unread %lld; ring moved in place behind a pass that wrote it unarmed %lld; segments whose walk started at "
+                  "their first layer, not their first op's %lld (tp8 loop D157)",
                   rank, (long long)f.segs, (long long)f.holds, (long long)f.held_layers, (long long)f.held_units,
                   (long long)f.unarmed_between, (long long)f.resumed, (long long)f.resumed_layers, (long long)f.resumed_units,
                   (long long)f.slab_took, (long long)f.drop_other, (long long)f.drop_rebase, (long long)f.drop_level,
-                  (long long)f.drop_loan, (long long)f.passed);
+                  (long long)f.drop_loan, (long long)f.passed, (long long)f.stale_moves, (long long)f.seg_starts);
     return buf;
 }
 
@@ -541,6 +549,7 @@ int PrefillStager::rebase(RadStream s) {
     while (!ring_order_.empty()) RAD_TRY(recycle_front());
     head_ = 0;
     base_ = want_;
+    stale_ = false;   /* tp8 loop D157: the move ordered the place behind every write queued before it */
     return RAD_OK;
 }
 
@@ -658,7 +667,9 @@ int PrefillStager::stage_ahead(int32_t cur, bool* resync) {
         const int32_t g = next_ - kLead;
         RadEvent gate = nullptr;
         if (g >= first_li_) {
-            if (gate_li_[g % kGates] != g) break;
+            /* tp8 loop D157: a walk with no first layer (first_li_ -1) reached g = -1: no gate of it was recorded, and
+             * gate_li_[-1] was read past the array's start; the same stop without the read */
+            if (g < 0 || gate_li_[g % kGates] != g) break;
             gate = gate_[g % kGates];
         }
         int got = kLater;
@@ -683,8 +694,15 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
             lc->p0 = one.empty() ? nullptr : one[0];
         }
         if (rebase_) RAD_TRY(rebase(s));
-        const auto it = std::lower_bound(layers_.begin(), layers_.end(), (int32_t)h,
-                                         [](const Layer& L, int32_t op) { return L.first_op < op; });
+        auto it = std::lower_bound(layers_.begin(), layers_.end(), (int32_t)h,
+                                   [](const Layer& L, int32_t op) { return L.first_op < op; });
+        if (seg_first_ != INT32_MIN) {
+            /* tp8 loop D157: a set_cont segment's walk starts at its own first routed layer (set_seg_first), whatever op it
+             * issues first -- the follower's later segments begin with an op past their layers' (START 65: 0 layers staged) */
+            const auto is = std::find_if(layers_.begin(), layers_.end(), [&](const Layer& L) { return L.layer >= seg_first_; });
+            if (is != it) ++fs_.seg_starts;
+            it = is;
+        }
         if (resume_) {
             /* Lever FSA: a continuing segment -- the walk goes on from where the last one left it (at least this segment's
              * first routed layer); a republished place of a layer before that one will not be read: it leaves now. */

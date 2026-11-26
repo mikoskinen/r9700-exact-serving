@@ -192,6 +192,19 @@ public:
      * GEMMs read the pool's bytes from a copy or in place. Not combined with EKP's early layers (the follower has none). */
     /* With id > 0 the pass arms below min_rows() too: the engine set its ring where no level of the pass lends it. */
     void set_cont(int64_t id, bool more) { cont_id_next_ = id > 0 ? id : 0; cont_more_next_ = id > 0 && more; }
+    /* tp8 loop D157 (lever FSA's fixes, DECODE round 126), per pass before release beside set_cont: a set_cont segment's
+     * first model layer, so its walk starts at the first routed layer from there whatever op the segment issues first
+     * (START 65's follower: every segment after the first staged 0 layers -- its walk never found its own first layer, so
+     * the pace gates of an unstarted walk held every layer back). INT32_MIN (default, and every pass without set_cont):
+     * the first op's own layer, as today. */
+    void set_seg_first(int32_t layer) { seg_first_next_ = layer; }
+    /* tp8 loop D157: `place` (ring_low() / ring_full()) was written by a pass that did not arm the stager there -- an
+     * unarmed pass whose level's buffers reach that place (the follower's MIXED or FEL full-plan pass under lever FSA). No
+     * ring move orders the next copies there behind that pass's compute, so the next armed pass at that place moves the
+     * ring as a ring move does (rebase: its first copies wait for the compute work queued so far, held places leave). Only
+     * the place the ring is at now is noted (a ring elsewhere moves anyway). Rank thread parked. */
+    void note_written(char* place) { if (place && place == base_) stale_ = true; }
+    bool place_stale() const { return stale_; }
     bool has_held() const { return held_id_ > 0; }
     /* Withdraws held places (none: nothing). With `s`, `s` first waits on each held place's copies (the caller's pass may
      * write the ring's memory); without, the caller orders every writer of the region behind them (a loan's fills queue
@@ -205,6 +218,9 @@ public:
         int64_t segs = 0, holds = 0, held_layers = 0, held_units = 0, unarmed_between = 0;
         int64_t resumed = 0, resumed_layers = 0, resumed_units = 0, slab_took = 0;
         int64_t drop_other = 0, drop_rebase = 0, drop_level = 0, drop_loan = 0, passed = 0;
+        /* tp8 loop D157: armed passes whose ring moved in place behind a noted write (note_written); segments whose walk
+         * started at set_seg_first's layer where the first op's own layer was another one (or none) */
+        int64_t stale_moves = 0, seg_starts = 0;
     };
     const FsaStats& fsa_stats() const { return fs_; }
     /* One line of FsaStats (log only), on `rank`. */
@@ -397,6 +413,9 @@ private:
      * none), whether this pass resumes it (begin_pass -> the first op), the counters. */
     int64_t  cont_id_next_ = 0, cont_id_ = 0, held_id_ = 0;
     bool     cont_more_next_ = false, cont_more_ = false, resume_ = false;
+    /* tp8 loop D157: set_seg_first's next / this pass's layer (INT32_MIN none); note_written's mark on the ring's place */
+    int32_t  seg_first_next_ = INT32_MIN, seg_first_ = INT32_MIN;
+    bool     stale_ = false;
     FsaStats fs_;
     void     withdraw_held(int64_t* counter);
 

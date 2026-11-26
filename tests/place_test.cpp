@@ -5230,6 +5230,295 @@ TEST(fsa_random_segments_and_passes_between_keep_every_read_on_the_pools_bytes) 
     rad_stream_destroy(compute);
 }
 
+/* tp8 loop D157 (lever FSA's fixes, DECODE round 126) -- the rig of the FSA tests: kL routed layers (attn_l, moe_l), the program's
+ * LAST op `late` declared after them (no weights). START 65's follower stager lines: an armed split pass staged ONE layer in its
+ * first segment (the pass's second routed layer, 'layer 11') and 0 in each later one. Its segments issue an op past their layers'
+ * first, so the walk's first op found no layer (first_li_ -1): at moe0 the walk staged moe1 at once, and every later layer waited
+ * on a pace gate of this pass that no walk start ever set. */
+namespace {
+struct D157Rig {
+    static constexpr int kL = 6, kE = 8;
+    Fixture f;
+    std::vector<std::vector<rad_weight>> lw, pw;
+    Plan plan;
+    Mover m;
+    RadStream compute = nullptr;
+    std::vector<void*> home;
+    int64_t most = 0;
+    int late = 0;   /* the late op's handle */
+    D157Rig() : lw(kL), pw(kL) {
+        const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+        f.op("embed", {emb}, false);
+        for (int l = 0; l < kL; ++l)
+            for (int e = 0; e < kE; ++e)
+                lw[(size_t)l].push_back(f.weight("blk." + std::to_string(l) + ".ffn_gate_exps." + std::to_string(e) + ".weight",
+                                                 1 * MiB, RAD_ACCESS_CONDITIONAL, l, e));
+        for (int l = 0; l < kL; ++l) {
+            f.op("attn" + std::to_string(l), {}, false);
+            f.op("moe" + std::to_string(l), lw[(size_t)l], false);
+        }
+        f.op("late", {}, false);
+        late = 1 + 2 * kL;
+    }
+    ~D157Rig() { if (compute) { rad_stream_sync(compute); rad_stream_destroy(compute); } }
+    int build() {
+        Config cfg = base_config();
+        cfg.placement = "expert_tiered";
+        cfg.vram_weights_mib = 16;
+        cfg.host_pool_mib = 128;
+        PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+        RAD_TRY(Planner(in).plan(&plan));
+        if (!plan.dynamic) return RAD_E_STATE;
+        MoverConfig mc;
+        RAD_TRY(m.init(f.prog, plan, mc));
+        RAD_TRY(rad_stream_create(&compute, 0));
+        RAD_TRY(m.bind_compute_stream(compute));
+        const int64_t each = align_up(1 * MiB, RAD_ALIGN_UNIT);
+        for (int l = 0; l < kL; ++l) {
+            for (rad_weight w : lw[(size_t)l])
+                if (plan.weight[w].tier == Tier::HostPinned) pw[(size_t)l].push_back(w);
+            if (pw[(size_t)l].empty()) return RAD_E_STATE;
+            most = std::max(most, each * (int64_t)pw[(size_t)l].size());
+        }
+        home.assign(f.prog.weights.size(), nullptr);
+        for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w) home[w] = m.residency()->lookup(w)->ptr;
+        return RAD_OK;
+    }
+    bool at(rad_weight w, const char* base, int64_t ring) {
+        const char* p = (const char*)m.residency()->lookup(w)->ptr;
+        return p >= base && p < base + ring;
+    }
+    bool layer_at_copies(int l, const char* base, int64_t ring) {
+        for (rad_weight w : pw[(size_t)l])
+            if (!at(w, base, ring) ||
+                std::memcmp(m.residency()->lookup(w)->ptr, home[w], (size_t)f.prog.weights[w].logical_bytes) != 0)
+                return false;
+        return true;
+    }
+    bool all_home() {
+        for (int l = 0; l < kL; ++l)
+            for (rad_weight w : pw[(size_t)l])
+                if (m.residency()->lookup(w)->ptr != home[w]) return false;
+        return true;
+    }
+};
+}  /* namespace */
+
+/* (1) The walk of a split pass whose segments issue the late op first: set_seg_first(INT32_MIN) = today's walk (START 65's
+ * pattern: segment 0 stages layer 1 only, later segments nothing; every unit home after each segment); set_seg_first(the
+ * segment's first layer) = every layer at copies holding the pool's bytes at its first op, each layer copied once over the split
+ * pass (the held places carry the next segment's layers across the unarmed pass between), and the segments whose walk start moved
+ * counted; every unit home after each segment; nothing held after the last. A pass without set_cont ignores set_seg_first. */
+TEST(d157_a_split_segment_walk_starts_at_its_first_layer_whatever_op_comes_first) {
+    D157Rig r;
+    CHECK_OK(r.build());
+    REQUIRE(r.most > 0);
+    constexpr int kL = D157Rig::kL;
+    const int64_t ring = r.most * 7 / 2 / (2 * RAD_ALIGN_UNIT) * (2 * RAD_ALIGN_UNIT);
+    std::vector<char> region((size_t)(2 * ring));
+    char* const low = region.data() + ring;
+    RadBatch b{};
+    b.n_tok = 128;
+    RadBatch d{};
+    d.n_tok = 8;
+    for (int fix = 0; fix < 2; ++fix) {
+        PrefillStager st;
+        CHECK_OK(st.init(r.f.prog, r.plan, &r.m, region.data(), low, ring, 64));
+        REQUIRE(st.enabled());
+        const uint64_t sl0 = r.m.stats().stage_layers;
+        std::vector<int> staged_at_first(kL, 0);
+        const std::pair<int, int> sg[3] = { {0, 2}, {2, 4}, {4, 6} };
+        for (int k = 0; k < 3; ++k) {
+            st.set_ring(low);
+            st.set_cont(7, k < 2);
+            st.set_seg_first(fix ? sg[k].first : INT32_MIN);
+            CHECK(st.begin_pass(&b));
+            std::vector<int> ops{ r.late };   /* the segment's first op: past its layers' (the follower's form) */
+            if (k == 0) ops.push_back(0);
+            for (int l = sg[k].first; l < sg[k].second; ++l) { ops.push_back(1 + 2 * l); ops.push_back(2 + 2 * l); }
+            for (int h : ops) {
+                bool resync = false;
+                CHECK_OK(st.before_op(h, r.compute, &resync));
+                if (h >= 2 && h < r.late && h % 2 == 0) {
+                    const int l = (h - 2) / 2;
+                    CHECK_OK(rad_stream_sync(r.m.transfer_stream()));
+                    staged_at_first[(size_t)l] = r.layer_at_copies(l, low, ring) ? 1 : 0;
+                }
+                CHECK_OK(st.after_op(h, r.compute));
+            }
+            CHECK_OK(st.end_pass(r.compute));
+            CHECK(r.all_home());
+            if (k < 2) {   /* a decode pass between the segments: unarmed, every unit home */
+                st.set_ring(nullptr);
+                st.set_cont(0, false);
+                st.set_seg_first(INT32_MIN);
+                CHECK(!st.begin_pass(&d));
+                CHECK(r.all_home());
+            }
+        }
+        CHECK(!st.has_held());
+        const uint64_t copied = r.m.stats().stage_layers - sl0;
+        int n_at = 0;
+        for (int l = 0; l < kL; ++l) n_at += staged_at_first[(size_t)l];
+        if (!fix) {
+            /* today's walk, START 65's lines: layer 1 alone (segment 0), none after */
+            CHECK_EQ(copied, (uint64_t)1);
+            CHECK_EQ(n_at, 1);
+            CHECK_EQ(staged_at_first[1], 1);
+            CHECK_EQ(st.fsa_stats().seg_starts, (int64_t)0);
+        } else {
+            CHECK_EQ(n_at, kL);                 /* every layer read from copies holding the pool's bytes */
+            CHECK_EQ(copied, (uint64_t)kL);     /* each copied once over the split pass */
+            CHECK_EQ(st.fsa_stats().seg_starts, (int64_t)3);
+            CHECK(st.fsa_stats().holds > 0);    /* the next segment's layers held across the pass between */
+            CHECK_EQ(st.fsa_stats().resumed, st.fsa_stats().holds);
+        }
+        std::printf("    D157 walk %s: %llu layers copied, %d of %d read from copies; %s\n", fix ? "with set_seg_first" : "today",
+                    (unsigned long long)copied, n_at, kL, st.fsa_text(0).c_str());
+        /* a whole pass (no set_cont) ignores set_seg_first: its walk starts at its first op's layer */
+        st.set_ring(low);
+        st.set_cont(0, false);
+        st.set_seg_first(3);
+        CHECK(st.begin_pass(&b));
+        const int64_t s0 = st.fsa_stats().seg_starts;
+        for (int h = 0; h < r.late; ++h) {
+            bool resync = false;
+            CHECK_OK(st.before_op(h, r.compute, &resync));
+            if (h == 2) {
+                CHECK_OK(rad_stream_sync(r.m.transfer_stream()));
+                CHECK(r.layer_at_copies(0, low, ring));
+            }
+            CHECK_OK(st.after_op(h, r.compute));
+        }
+        CHECK_OK(st.end_pass(r.compute));
+        CHECK_EQ(st.fsa_stats().seg_starts, s0);
+        CHECK(r.all_home());
+        CHECK_OK(rad_stream_sync(r.m.transfer_stream()));
+    }
+}
+
+/* (2) The ring's place written by an unarmed pass: the follower's MIXED (or FEL) full-plan pass is not armed, and its buffers reach
+ * lever SA's place, where the last armed split segment left the ring. Today the next armed segment there issues its first layer's
+ * copies behind nothing but the places they lap, so they can land while that pass still computes there. The compute stream here
+ * runs a long op and then that pass's write (a memset of the place) right before the armed segment; the segment's first copies
+ * go out after both are queued. With note_written(low) (Engine::fol_arena_step under the switch) the segment moves the ring in
+ * place (a counted stale move): its copies wait for the compute stream (the write's event has passed when they are done) and the
+ * layer is read from copies holding the pool's bytes. Without it (today), the run says whether the copies landed before the write
+ * (the race; timing, so printed, not checked). A note for a place the ring is not at changes nothing; a pass armed elsewhere
+ * clears the mark. */
+TEST(d157_an_unarmed_pass_that_wrote_the_low_place_orders_the_next_armed_segments_copies) {
+    D157Rig r;
+    CHECK_OK(r.build());
+    REQUIRE(r.most > 0);
+    const int64_t ring = r.most * 7 / 2 / (2 * RAD_ALIGN_UNIT) * (2 * RAD_ALIGN_UNIT);
+    char* const region = (char*)rad_dev_alloc(2 * ring, RAD_MEM_DEVICE);
+    REQUIRE(region != nullptr);
+    char* const low = region + ring;
+    constexpr int64_t kBig = 256 * MiB;   /* the long op ahead of the write: tens of ms on the host backend */
+    void* big_a = rad_dev_alloc(kBig, RAD_MEM_DEVICE);
+    void* big_b = rad_dev_alloc(kBig, RAD_MEM_DEVICE);
+    REQUIRE(big_a && big_b);
+    RadEvent wrote = nullptr, copies = nullptr;
+    CHECK_OK(rad_event_create(&wrote));
+    CHECK_OK(rad_event_create(&copies));
+    RadBatch b{};
+    b.n_tok = 128;
+    RadBatch d{};
+    d.n_tok = 8;
+    int raced_today = 0;
+    for (int fix = 0; fix < 2; ++fix) {
+        PrefillStager st;
+        CHECK_OK(st.init(r.f.prog, r.plan, &r.m, region, low, ring, 64));
+        REQUIRE(st.enabled());
+        /* split pass 1: one armed segment at low over every layer (its first op the layer's own), the ring left at low */
+        st.set_ring(low);
+        st.set_cont(1, false);
+        st.set_seg_first(0);
+        CHECK(st.begin_pass(&b));
+        for (int h = 0; h < r.late; ++h) {
+            bool resync = false;
+            CHECK_OK(st.before_op(h, r.compute, &resync));
+            CHECK_OK(st.after_op(h, r.compute));
+        }
+        CHECK_OK(st.end_pass(r.compute));
+        CHECK_OK(rad_stream_sync(r.compute));
+        CHECK_OK(rad_stream_sync(r.m.transfer_stream()));
+        /* a note for the other place changes nothing */
+        st.note_written(region);
+        CHECK(!st.place_stale());
+        /* the unarmed full-plan pass: begin_pass (no ring), a long op, then its write over the place */
+        st.set_ring(nullptr);
+        st.set_cont(0, false);
+        st.set_seg_first(INT32_MIN);
+        CHECK(!st.begin_pass(&d));
+        if (fix) st.note_written(low);
+        CHECK_EQ(st.place_stale(), fix == 1);
+        CHECK_OK(rad_memcpy_async(big_a, big_b, kBig, r.compute));
+        CHECK_OK(rad_memset_async(low, 0xEE, ring, r.compute));
+        CHECK_OK(rad_event_record(wrote, r.compute));
+        /* split pass 2's first segment at low */
+        const int64_t mv0 = st.fsa_stats().stale_moves;
+        st.set_ring(low);
+        st.set_cont(2, false);
+        st.set_seg_first(0);
+        CHECK(st.begin_pass(&b));
+        bool resync = false;
+        CHECK_OK(st.before_op(0, r.compute, &resync));   /* the walk's start: layer 0's copies go out */
+        CHECK_OK(rad_event_record(copies, r.m.transfer_stream()));
+        CHECK_OK(rad_event_sync(copies));
+        const int wrote_first = rad_event_query(wrote);
+        CHECK_OK(st.after_op(0, r.compute));
+        CHECK_OK(st.before_op(1, r.compute, &resync));
+        CHECK_OK(st.after_op(1, r.compute));
+        CHECK_OK(st.before_op(2, r.compute, &resync));   /* moe0: its first op waits on its copies */
+        CHECK_OK(rad_stream_sync(r.compute));
+        CHECK_OK(rad_stream_sync(r.m.transfer_stream()));
+        const bool ok = r.layer_at_copies(0, low, ring);
+        if (fix) {
+            CHECK_EQ(wrote_first, 1);   /* the copies were behind the write */
+            CHECK(ok);
+            CHECK_EQ(st.fsa_stats().stale_moves, mv0 + 1);
+            CHECK(!st.place_stale());
+        } else {
+            raced_today = ok ? 0 : 1;
+            CHECK_EQ(st.fsa_stats().stale_moves, mv0);
+        }
+        std::printf("    D157 stale place %s: the write %s when the copies were done; layer 0 at copies holding the pool's bytes: %s\n",
+                    fix ? "noted" : "today", wrote_first == 1 ? "had passed" : "had NOT passed", ok ? "yes" : "NO (overwritten)");
+        CHECK_OK(st.after_op(2, r.compute));
+        for (int h = 3; h < r.late; ++h) {
+            CHECK_OK(st.before_op(h, r.compute, &resync));
+            CHECK_OK(st.after_op(h, r.compute));
+        }
+        CHECK_OK(st.end_pass(r.compute));
+        CHECK(r.all_home());
+        /* a mark is cleared by a pass armed at the other place (its ring move orders everything) */
+        st.set_ring(nullptr);
+        CHECK(!st.begin_pass(&d));
+        st.note_written(low);
+        CHECK(st.place_stale());
+        st.set_ring(region);
+        st.set_cont(0, false);
+        CHECK(st.begin_pass(&b));
+        CHECK_OK(st.before_op(0, r.compute, &resync));
+        CHECK(!st.place_stale());
+        for (int h = 0; h < r.late; ++h) {
+            if (h > 0) CHECK_OK(st.before_op(h, r.compute, &resync));
+            CHECK_OK(st.after_op(h, r.compute));
+        }
+        CHECK_OK(st.end_pass(r.compute));
+        CHECK_OK(rad_stream_sync(r.compute));
+        CHECK_OK(rad_stream_sync(r.m.transfer_stream()));
+        CHECK(r.all_home());
+    }
+    std::printf("    D157 stale place: today's copies landed before the write (the race seen) %d of 1\n", raced_today);
+    rad_event_destroy(wrote);
+    rad_event_destroy(copies);
+    rad_dev_free(big_a, RAD_MEM_DEVICE);
+    rad_dev_free(big_b, RAD_MEM_DEVICE);
+    rad_dev_free(region, RAD_MEM_DEVICE);
+}
+
 /* The next step's first layers and the draft head. Six trunk layers plus a declared draft head's
  * seventh, which is never staged. When the next step continues with a prompt, a pass's end stages
  * the next trunk pass's first PrefillStager::lead() layers; a draft pass in between neither arms
