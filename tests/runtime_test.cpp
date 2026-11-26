@@ -513,6 +513,92 @@ TEST(pending_weight_waits_on_the_stream_not_the_host) {
 /* A stream wait orders only the stream it is put on, so each lane that reads a weight in flight
  * waits for it once: lane 0 reading a weight lane 1 already waited on must not run ahead of the
  * copy. */
+/* prefill15 T2 (RADIANCE_PP_PRB_WINDOW): armed for a pass, the FIRST stream wait the pass puts on a pass-stable (lever PRB) event gets a
+ * card-local mark before and after it on the waiting stream, from the given pool -- the waits put are the same as unarmed (one per
+ * generation); an ordinary (not pass-stable) event gets none; unarmed, nothing is marked. */
+struct P15StableResidency : TableResidency {
+    RadEvent stable = nullptr;
+    uint64_t stable_serial(RadEvent e) const override { return e && e == stable ? 7 : 0; }
+};
+TEST(prefill15_t2_marks_the_first_wait_on_a_pass_stable_event_and_puts_the_same_waits) {
+    Fixture f;
+    rad_weight w = f.add_weight("blk.0.expert3.w", RAD_BF16, 8, 4, g_weight_bytes);
+    rad_weight v = f.add_weight("blk.0.expert4.w", RAD_BF16, 8, 4, g_weight_bytes);
+    rad_buf    x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
+    rad_buf    y = f.add_buffer("y", RAD_BF16, 64, 8, 1024);
+    rad_op op = f.add_op("gemm_nt", "M", { 8192 }, { k_pre }, { "prefill" }, &g_gemm_schema, { w });
+    rad_op op2 = f.add_op("gemm_nt", "M", { 8192 }, { k_pre }, { "prefill" }, &g_gemm_schema, { v });
+
+    P15StableResidency res;
+    res.slot.assign(f.P.weights.size(), rad::WeightSlot{});
+    RadEvent layer_ev = nullptr, other_ev = nullptr;
+    CHECK_OK(rad_event_create(&layer_ev));
+    CHECK_OK(rad_event_create(&other_ev));
+    res.stable = layer_ev;
+    res.slot[(size_t)w] = rad::WeightSlot{};
+    res.slot[(size_t)w].ptr = g_moved_bytes;
+    res.slot[(size_t)w].ready = layer_ev;      /* a PRB layer copy in flight */
+    res.slot[(size_t)w].generation = 1;
+    res.slot[(size_t)v].ptr = g_moved_bytes;
+    res.slot[(size_t)v].ready = other_ev;      /* an ordinary move */
+    res.slot[(size_t)v].generation = 1;
+    CHECK_OK(f.start(&res));
+
+    std::vector<RadEvent> pool;
+    /* unarmed: the waits, no marks */
+    CHECK_OK(f.step(4, 0, [&](Ctx& c) {
+        RadOperand opd[3] = { RAD_B(x), RAD_W(w), RAD_B(y) };
+        RadOperand opd2[3] = { RAD_B(x), RAD_W(v), RAD_B(y) };
+        CHECK_OK(c.issue(op, opd, 3, RAD_N_BATCH));
+        CHECK_OK(c.issue(op2, opd2, 3, RAD_N_BATCH));
+    }));
+    CHECK_EQ(f.ctx.stream_waits(), (int64_t)2);
+    CHECK(f.ctx.prbw_waits().empty());
+    /* armed: a new generation of both; the same two waits, one pair of marks (the stable event's), twice issued = once marked */
+    res.slot[(size_t)w].generation = 2;
+    res.slot[(size_t)v].generation = 2;
+    f.ctx.prbw_waits().clear();
+    f.ctx.prbw_arm(&pool);
+    CHECK_OK(f.step(4, 1, [&](Ctx& c) {
+        RadOperand opd[3] = { RAD_B(x), RAD_W(w), RAD_B(y) };
+        RadOperand opd2[3] = { RAD_B(x), RAD_W(v), RAD_B(y) };
+        CHECK_OK(c.issue(op, opd, 3, RAD_N_BATCH));
+        CHECK_OK(c.issue(op, opd, 3, RAD_N_BATCH));
+        CHECK_OK(c.issue(op2, opd2, 3, RAD_N_BATCH));
+    }));
+    f.ctx.prbw_arm(nullptr);
+    CHECK_EQ(f.ctx.stream_waits(), (int64_t)4);
+    REQUIRE(f.ctx.prbw_waits().size() == (size_t)1);
+    const Ctx::PrbwWait mk = f.ctx.prbw_waits()[0];
+    CHECK(mk.res_ev == layer_ev);
+    CHECK(mk.pre != nullptr && mk.post != nullptr && mk.pre != mk.post);
+    CHECK_OK(rad_stream_sync(f.ctx.stream()));
+    CHECK_EQ(rad_event_query(mk.post), 1);
+    float ms = -1.0f;
+    CHECK_EQ(rad_event_elapsed_ms(mk.pre, mk.post, &ms), 0);
+    CHECK(ms >= 0.0f);
+    /* the marks came from the pool once it had some: given back, the next armed pass reuses them */
+    pool.push_back(mk.pre);
+    pool.push_back(mk.post);
+    f.ctx.prbw_waits().clear();
+    res.slot[(size_t)w].generation = 3;
+    f.ctx.prbw_arm(&pool);
+    CHECK_OK(f.step(4, 2, [&](Ctx& c) {
+        RadOperand opd[3] = { RAD_B(x), RAD_W(w), RAD_B(y) };
+        CHECK_OK(c.issue(op, opd, 3, RAD_N_BATCH));
+    }));
+    f.ctx.prbw_arm(nullptr);
+    CHECK_EQ(f.ctx.stream_waits(), (int64_t)5);
+    CHECK_EQ(f.ctx.prbw_waits().size(), (size_t)1);
+    CHECK(pool.empty());
+    CHECK_OK(rad_stream_sync(f.ctx.stream()));
+    for (const Ctx::PrbwWait& k : f.ctx.prbw_waits()) { rad_event_destroy(k.pre); rad_event_destroy(k.post); }
+    f.ctx.prbw_waits().clear();
+    f.ctx.shutdown();
+    rad_event_destroy(layer_ev);
+    rad_event_destroy(other_ev);
+}
+
 TEST(a_pending_weight_is_waited_on_by_each_lane_that_reads_it) {
     Fixture f;
     rad_weight w = f.add_weight("blk.0.dense.w", RAD_BF16, 8, 4, g_weight_bytes);

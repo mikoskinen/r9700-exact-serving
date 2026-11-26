@@ -390,6 +390,13 @@ public:
      * those not put again because this lane already waited on the event while the placement's stable serial stood. */
     int64_t     pwd_put() const { return pwd_n_[0]; }
     int64_t     pwd_skipped() const { return pwd_n_[1]; }
+    /* prefill15 T2 (RADIANCE_PP_PRB_WINDOW, core/place/prb_window.h; the Engine arms it for the passes after a PRB swap): around the
+     * FIRST stream wait a pass puts on a pass-stable (lever PRB) event, a card-local mark before and after it on the waiting stream,
+     * events from `pool` (made with rad_event_create_local when it is empty); none inside a recording. prbw_arm(nullptr): off, the
+     * issue as without it. Marks only: the waits put are the same. The Engine takes the marks after the pass and clears them. */
+    struct PrbwWait { RadEvent res_ev = nullptr, pre = nullptr, post = nullptr; };
+    void        prbw_arm(std::vector<RadEvent>* pool) { prbw_pool_ = pool; }
+    std::vector<PrbwWait>& prbw_waits() { return prbw_waits_; }
     /* Lever TRB's counts (ctx.h trb_n_): passes, hoisted tables, step tables, waits put, waits not put again, patch kernels,
      * entries, held back; tests read them. */
     const int64_t* trb_counts() const { return trb_n_; }
@@ -918,6 +925,9 @@ private:
     std::vector<RadEvent>  pwd_ev_[2];
     uint64_t               pwd_serial_[2] = { 0, 0 };
     int64_t                pwd_n_[2] = { 0, 0 };         /* waits put on stable events, waits not put again */
+    std::vector<RadEvent>* prbw_pool_ = nullptr;         /* prefill15 T2: armed for this pass */
+    std::vector<PrbwWait>  prbw_waits_;
+    RadEvent               prbw_ev();                    /* a card-local event from the pool (or new), null if none */
     void*                  trb_pt_ = nullptr;            /* the shared WtabPatch (wtab.h), owned */
     int                    trb_pt_lane_ = -1;
     int  trb_flush();                                    /* the shared patch out on its lane's stream, if any */

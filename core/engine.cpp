@@ -866,9 +866,13 @@ void Engine::rank_loop(int index) {
             const bool ml_pass = ml && what != kIssueSampler && b->enc == 0;
             if (ml_pass) missl_issued(r, *ml, *b);
             const bool hiss = index == 0 && hiss_want_ && what != kIssueSampler;   /* tp8 loop D37 */
+            /* prefill15 T2 (RADIANCE_PP_PRB_WINDOW): a pass after a PRB swap gets marks around it and its waits on the swap's copies */
+            const bool pw = prbw_passes_ > 0 && what != kIssueSampler && b->enc == 0 && prbw_pass_begin(r, b);
             if (hiss) hiss_t0_ = rad_mono_ns();
             int s = what == kIssueSampler ? RAD_OK : r.ctx.run_step(b);
             if (hiss) hiss_t1_ = rad_mono_ns();
+            if (pw) prbw_pass_end(r);
+            if (prbw_passes_ > 0) prbw_poll(r);
             if (ml_pass && s >= 0) ml->ran(b->step, b->draft_pass, r.stager.staged());
             if (s < 0) {
                 RAD_ERR("rank %d step %d: %s", index, b->step, r.ctx.step_error());
@@ -4945,6 +4949,18 @@ int Engine::prb_bringup() {
         RAD_INFO("lever TFL (RADIANCE_PP_PRB_TAIL_FILL=1, tp8 loop P134): PEL's leave also copies in the units of layers >= %d "
                  "still pooled (not PRB's victims), each class's coldest resident body units dropped for them, so the prompt's "
                  "last tail reads them from the card; the fill swaps back behind that tail's kernels", (int)prb_layers_);
+    /* prefill15 T2 (RADIANCE_PP_PRB_WINDOW): the swaps' copy windows on every rank's card timeline (log only) */
+    {
+        bool bad = false;
+        const char* pw = std::getenv("RADIANCE_PP_PRB_WINDOW");
+        prbw_passes_ = prb_window_passes(pw, &bad);
+        if (bad) RAD_WARN("RADIANCE_PP_PRB_WINDOW=%s is not 0 / off, 1 / on or 2 .. 256 passes: off (prefill15 T2)", pw);
+        for (auto& r : ranks_) r->mover.prb_window_on(prbw_passes_ > 0);
+        if (prbw_passes_ > 0)
+            RAD_INFO("PRB window (RADIANCE_PP_PRB_WINDOW=%s, prefill15 T2): every rank marks each PRB swap's copies (its compute stream at the "
+                     "gate = card 0, the transfer stream per layer) and the next %d passes (their span, their first wait on each layer "
+                     "copy); one line a swap a rank once landed; card-local events, log only", pw, prbw_passes_);
+    }
     if (pie_idle_ns_)
         RAD_INFO("lever PIE (RADIANCE_PP_PRB_IDLE_MS=%s, tp8 loop P132): after %s ms with nothing in flight the body enters ahead "
                  "of the next prompt; the next head release keeps it for a long prompt's body pass (PRB's rule; the units the "
@@ -4976,6 +4992,140 @@ void Engine::prb_copy_line() {
     RAD_INFO("lever PRB: the %s's copies on rank 0's card: %.1f ms for %s = %.1f GB/s (tp8 loop P132)", prb_copy_what_, (double)ms,
              humanb(bytes).c_str(), ms > 0.0f ? (double)bytes / ((double)ms * 1e6) : 0.0);
     prb_copy_what_ = nullptr;
+}
+
+/* prefill15 T2 (RADIANCE_PP_PRB_WINDOW): behind a rank's prompt_swap (every rank parked, the rank's device current): its window joins
+ * the rank's list and the one before stops taking passes. */
+void Engine::prbw_note(Rank& r, const std::string& what, int step) {
+    if (prbw_passes_ <= 0) return;
+    PrbWin w;
+    if (!r.mover.prb_window_take(&w)) return;
+    w.what = what;
+    w.step = step;
+    w.id = ++prbw_serial_;
+    std::lock_guard<std::mutex> lk(r.prbw_mu);
+    for (PrbWin& o : r.prbw) o.open = false;
+    while (r.prbw.size() >= 64) {   /* never read (no pass since): drop the oldest */
+        PrbWin& o = r.prbw.front();
+        for (RadEvent e : { o.g, o.c0, o.c1 }) if (e) rad_event_destroy(e);
+        for (const PrbWinLayer& l : o.layers) if (l.done) rad_event_destroy(l.done);
+        for (PrbWinPass& p : o.passes) {
+            for (RadEvent e : { p.b, p.e }) if (e) r.prbw_pool.push_back(e);
+            for (const PrbWinWait& x : p.waits) { if (x.pre) r.prbw_pool.push_back(x.pre); if (x.post) r.prbw_pool.push_back(x.post); }
+        }
+        r.prbw.pop_front();
+    }
+    r.prbw.push_back(std::move(w));
+}
+
+/* prefill15 T2: before run_step on the rank thread -- a pass mark and the Ctx's wait marks while the newest window takes passes. */
+bool Engine::prbw_pass_begin(Rank& r, const RadBatch* b) {
+    std::lock_guard<std::mutex> lk(r.prbw_mu);
+    if (r.prbw.empty() || !r.prbw.back().open) return false;
+    PrbWin& w = r.prbw.back();
+    if ((int)w.passes.size() >= prbw_passes_) {
+        w.open = false;
+        return false;
+    }
+    RadEvent e = nullptr;
+    if (!r.prbw_pool.empty()) {
+        e = r.prbw_pool.back();
+        r.prbw_pool.pop_back();
+    } else if (rad_event_create_local(&e) < 0) {
+        e = nullptr;
+    }
+    if (!e) return false;
+    if (rad_event_record(e, r.ctx.stream()) < 0) {
+        r.prbw_pool.push_back(e);
+        return false;
+    }
+    PrbWinPass p;
+    p.step = b->step;
+    p.draft = b->draft_pass;
+    p.n_tok = b->n_tok;
+    p.pos0 = b->n_seq == 1 && b->n_seq_decode == 0 && b->positions_h ? (int64_t)b->positions_h[0] : -1;
+    p.b = e;
+    w.passes.push_back(std::move(p));
+    r.prbw_cur = w.id;
+    r.ctx.prbw_waits().clear();
+    r.ctx.prbw_arm(&r.prbw_pool);
+    return true;
+}
+
+void Engine::prbw_pass_end(Rank& r) {
+    r.ctx.prbw_arm(nullptr);
+    std::lock_guard<std::mutex> lk(r.prbw_mu);
+    PrbWin* w = nullptr;
+    for (auto it = r.prbw.rbegin(); it != r.prbw.rend(); ++it)
+        if (it->id == r.prbw_cur) { w = &*it; break; }
+    std::vector<Ctx::PrbwWait>& cw = r.ctx.prbw_waits();
+    if (!w || w->passes.empty()) {
+        for (const Ctx::PrbwWait& x : cw) { r.prbw_pool.push_back(x.pre); r.prbw_pool.push_back(x.post); }
+        cw.clear();
+        return;
+    }
+    PrbWinPass& p = w->passes.back();
+    RadEvent e = nullptr;
+    if (!r.prbw_pool.empty()) {
+        e = r.prbw_pool.back();
+        r.prbw_pool.pop_back();
+    } else if (rad_event_create_local(&e) < 0) {
+        e = nullptr;
+    }
+    if (e && rad_event_record(e, r.ctx.stream()) < 0) {
+        r.prbw_pool.push_back(e);
+        e = nullptr;
+    }
+    p.e = e;
+    for (const Ctx::PrbwWait& x : cw) {
+        int32_t layer = -1;   /* the newest window whose layer list holds the event (events are reused once settled) */
+        for (auto it = r.prbw.rbegin(); it != r.prbw.rend() && layer < 0; ++it)
+            for (const PrbWinLayer& l : it->layers)
+                if (l.res_ev == x.res_ev) { layer = l.layer; break; }
+        p.waits.push_back(PrbWinWait{ layer, x.res_ev, x.pre, x.post });
+    }
+    cw.clear();
+}
+
+/* prefill15 T2: every closed window at the front whose marks have all landed, printed and its events given back / destroyed. */
+void Engine::prbw_poll(Rank& r) {
+    std::lock_guard<std::mutex> lk(r.prbw_mu);
+    while (!r.prbw.empty()) {
+        PrbWin& w = r.prbw.front();
+        if (w.open) break;
+        auto done = [](RadEvent e) { return !e || rad_event_query(e) == 1; };
+        bool all = done(w.c1);
+        for (const PrbWinPass& p : w.passes) all = all && done(p.e) && done(p.b);
+        if (!all) break;
+        auto el = [&](RadEvent x) -> float {
+            float ms = 0.0f;
+            if (!w.g || !x || rad_event_elapsed_ms(w.g, x, &ms) != 0) return -1.0f;
+            return ms;
+        };
+        PrbWinMs m;
+        m.c0 = el(w.c0);
+        m.c1 = el(w.c1);
+        for (const PrbWinLayer& l : w.layers) m.done.push_back(el(l.done));
+        for (const PrbWinPass& p : w.passes) {
+            PrbWinMs::Pass q;
+            q.b = el(p.b);
+            q.e = el(p.e);
+            for (const PrbWinWait& x : p.waits) {
+                float wm = -1.0f;
+                if (x.pre && x.post && rad_event_elapsed_ms(x.pre, x.post, &wm) != 0) wm = -1.0f;
+                q.waits.push_back({ x.layer, { el(x.pre), wm } });
+            }
+            m.passes.push_back(std::move(q));
+        }
+        RAD_INFO("%s", prb_win_text(r.index, w, m).c_str());
+        for (RadEvent e : { w.g, w.c0, w.c1 }) if (e) rad_event_destroy(e);
+        for (const PrbWinLayer& l : w.layers) if (l.done) rad_event_destroy(l.done);
+        for (PrbWinPass& p : w.passes) {
+            for (RadEvent e : { p.b, p.e }) if (e) r.prbw_pool.push_back(e);
+            for (const PrbWinWait& x : p.waits) { if (x.pre) r.prbw_pool.push_back(x.pre); if (x.post) r.prbw_pool.push_back(x.post); }
+        }
+        r.prbw.pop_front();
+    }
 }
 
 /* Lever PIE: from step_loop_lanes' idle branch (empty fifo: every rank parked). */
@@ -5045,6 +5195,7 @@ int Engine::prb_enter(const RadBatch* b, int64_t ahead, int how) {
         want_in += (int64_t)in.size();
         int64_t placed = 0, bytes = 0;
         RAD_TRY(r.mover.prompt_swap(in, out, &r.heat, &placed, &bytes));
+        prbw_note(r, how == 1 ? "idle entry (PIE)" : how == 2 ? "top-up (PIE's adopt)" : "enter", b ? b->step : -1);   /* prefill15 T2 */
         for (int32_t u : in) if (r.mover.prb_resident(u)) r.prb_in.push_back(u);
         for (int32_t u : out)
             if (r.mover.prb_pooled(u)) {
@@ -5135,6 +5286,7 @@ int Engine::prb_topup() {
         want_in += (int64_t)in.size();
         int64_t placed = 0, bytes = 0;
         RAD_TRY(r.mover.prompt_swap(in, out, &r.heat, &placed, &bytes));
+        prbw_note(r, "top-up (PTU)", -1);   /* prefill15 T2 */
         for (int32_t u : in) if (r.mover.prb_resident(u)) r.prb_in.push_back(u);
         for (int32_t u : out) if (r.mover.prb_pooled(u)) r.prb_out.push_back(u);
         n_in += placed;
@@ -5200,6 +5352,7 @@ int Engine::prb_leave(const char* why, int fill_step) {
         });
         int64_t placed = 0, bytes = 0;
         RAD_TRY(r.mover.prompt_swap(back, drop, &r.heat, &placed, &bytes));
+        prbw_note(r, std::string(fill ? "leave + tail fill (" : "leave (") + why + ")", fill ? fill_step : -1);   /* prefill15 T2 */
         n_back += placed;
         n_drop += (int64_t)r.prb_in.size();
         nb += bytes;
@@ -5271,6 +5424,7 @@ int Engine::tfl_back(const char* why) {
         });
         int64_t placed = 0, bytes = 0;
         RAD_TRY(r.mover.prompt_swap(in, r.tfl_in, &r.heat, &placed, &bytes));
+        prbw_note(r, std::string("tail fill's back (") + why + ")", tfl_step_);   /* prefill15 T2 */
         n_in += placed;
         n_out += (int64_t)r.tfl_in.size();
         nb += bytes;
