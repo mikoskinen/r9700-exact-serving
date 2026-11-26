@@ -236,10 +236,14 @@ public:
     int64_t bg_room() const { return bg_lane() >= 0 ? bg_room_ : 0; }
     /* tp8 loop D146 (lever BGC): the room's value may carry + kBgCoalUnit x K (K = 1 .. 8, the field above 2^20); the rows below it */
     static constexpr int64_t kBgCoalUnit = 1048576;
+    /* tp8 loop D146b (lever BGH): + 16777216 x H (H 1 .. 20 = 100 .. 2000 ms) on top of K */
+    static constexpr int64_t kBgHoldUnit = 16777216;
     void set_bg_room(int64_t v) {
-        const int64_t rows = v > 0 ? v % kBgCoalUnit : 0, k = v > 0 ? v / kBgCoalUnit : 0;
+        const int64_t rows = v > 0 ? v % kBgCoalUnit : 0, k = v > 0 ? (v % kBgHoldUnit) / kBgCoalUnit : 0,
+                      h = v > 0 ? v / kBgHoldUnit : 0;
         bg_room_ = rows > 0 ? rows : 0;
         bg_coal_ = k >= 1 && k <= 8 ? (int)k : 0;
+        bg_hold_c_ = bg_coal_ > 0 && h >= 1 && h <= 20 ? (int)h : 0;
     }
     /* tp8 loop D146 (lever BGC = RADIANCE_PP_BG_ROOM / fn4 pp_bg_room + 1048576 x K, K = 1 .. 8; with BG lanes): while K or more BG
      * lanes are BUSY (a step in flight or pieces in the inbox: not bg_idle_locked), a lent newcomer (lane_split_bg's whole M8 lend)
@@ -251,12 +255,31 @@ public:
      * rides only (rule A; multi-newcomer BG steps = P23 / NOA's exact form). 0 (today): idle BG lanes first. Not with
      * RADIANCE_PP_BG_SPLIT / pp_bg_split (the split takes two lanes). */
     int  bg_coal() const { return bg_lane() >= 0 ? bg_coal_ : 0; }
-    /* the switch's value: the rows + kBgCoalUnit x K */
-    int64_t bg_room_value() const { return bg_room() + kBgCoalUnit * (int64_t)bg_coal(); }
+    /* tp8 loop D146b (lever BGH = BGC's value + 16777216 x H, H 1 .. 20; needs K >= 1): a BG lane whose inbox holds ONE whole
+     * newcomer (lane_split_bg's lend; no LBG / LBP / cold piece) and that has no step in flight does not plan while a decode lane
+     * runs requests and the newcomer has waited less than H x 100 ms (Scheduler::bgh_hold): BGC sends the next newcomer to that
+     * lane (an inbox makes it busy), so two newcomers ride one BG pass; at H the lone one goes alone. Order of issue only (rule A).
+     * Costs the held newcomer up to H x 100 ms of TTFT. 0: no hold (BGC as it is). */
+    int  bg_hold_c() const { return bg_coal() > 0 ? bg_hold_c_ : 0; }
+    int64_t bg_hold_us() const { return 100000LL * bg_hold_c(); }
+    /* the switch's value: the rows + kBgCoalUnit x K + kBgHoldUnit x H */
+    int64_t bg_room_value() const { return bg_room() + kBgCoalUnit * (int64_t)bg_coal() + kBgHoldUnit * (int64_t)bg_hold_c(); }
+    /* lane's inbox: one whole newcomer only (BGH's case), and how long (us) its inbox has been non-empty */
+    bool inbox_one_whole_locked(int lane) const {
+        return lane >= 0 && (size_t)lane < inbox_.size() && inbox_[(size_t)lane].size() == 1 && inbox_[(size_t)lane][0].whole;
+    }
+    int64_t inbox_age_us_locked(int lane, int64_t now_us) const {
+        return lane >= 0 && (size_t)lane < inbox_t0_.size() && inbox_t0_[(size_t)lane] > 0 ? now_us - inbox_t0_[(size_t)lane] : 0;
+    }
+    bool bg_step_in_flight_locked(int lane) const { return lane >= 0 && (size_t)lane < bgt0_.size() && bgt0_[(size_t)lane] > 0; }
     /* its counts: plans where BGC put the busy BG lanes first, newcomers then lent to a busy BG lane / to an idle one (no busy lane
      * had room or the join window refused) */
-    enum { kBgcPlans, kBgcBusy, kBgcIdle, kBgcN };
+    enum { kBgcPlans, kBgcBusy, kBgcIdle, kBghHeld, kBghCompany, kBghAlone, kBgcN };   /* + BGH: plans held, holds ended with company / alone */
     void note_bgc_locked(int which) { if (which >= 0 && which < kBgcN) ++bgc_[which]; }
+    void note_bgh_held_locked(int lane) {   /* tp8 loop D146b: a plan held; the inbox's episode marked */
+        ++bgc_[kBghHeld];
+        if ((size_t)lane < bgh_held_.size()) bgh_held_[(size_t)lane] = 1;
+    }
     int64_t bg_room_cap(int64_t base, int64_t max_tok) const {
         return bg_room() > 0 ? std::max(base, std::min(bg_room(), max_tok)) : base;
     }
@@ -352,9 +375,11 @@ public:
         int       home = -1;
         StepEntry e;
         bool      cold = false;   /* tp8 loop P58 (lever CDP): a lone cold prompt's chunk lent to a BG lane (fn4 pp_cold_bg 1) */
+        bool      whole = false;  /* tp8 loop D146b: a newcomer's whole rest lent by lane_split_bg (M8), unsplit */
     };
     const std::vector<int>& planners_locked() const { return order_; }
     void    lend_locked(int to, const Piece& p, bool count = true) {
+        if (inbox_[(size_t)to].empty() && (size_t)to < inbox_t0_.size()) inbox_t0_[(size_t)to] = mono_now_us();   /* D146b */
         inbox_[(size_t)to].push_back(p);
         if (!count) return;
         ++lent_;
@@ -651,6 +676,10 @@ private:
     mutable std::atomic<bool> bgn_seen_{ false };   /* tp8 loop D137: BGN set at a lend path once */
     int64_t bg_join_ms_ = 0;                /* RADIANCE_PP_BG_JOIN_MS (bg_join_ms, tp8 loop P23b) */
     int     bg_coal_ = 0;                   /* RADIANCE_PP_BG_ROOM's + 1048576 x K (bg_coal, tp8 loop D146, lever BGC) */
+    int     bg_hold_c_ = 0;                 /* + 16777216 x H (bg_hold_c, tp8 loop D146b, lever BGH) */
+    std::vector<int64_t> inbox_t0_;         /* D146b: when a lane's inbox went from empty to non-empty (us, steady) */
+    std::vector<char> bgh_held_;            /* D146b: the lane's current inbox was held at least once */
+    static int64_t mono_now_us();
     int64_t bgc_[kBgcN] = {};
     std::vector<int64_t> bgt0_, bgrows_;    /* a BG lane's step in flight: when it took its inbox, its rows */
     double  bg_us_row_ = 0.0;

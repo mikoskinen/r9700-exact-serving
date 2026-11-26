@@ -426,12 +426,16 @@ int Engine::lanes_init(const std::vector<BatchBuilder::RankIO>& rio) {
         RAD_INFO("two-node pipeline: lever BGC (RADIANCE_PP_BG_ROOM + 1048576 x %d, tp8 loop D146) -- while %d or more BG lanes are busy "
                  "(a step in flight or pieces waiting), a lent newcomer tries the busy BG lanes first (the oldest step first) and an idle one "
                  "only when none has room (%lld rows)%s, so newcomers arriving during a BG step ride the next BG pass together; LBG / LBP "
-                 "walks keep the idle BG lanes%s",
+                 "walks keep the idle BG lanes%s%s",
                  lanes_.bg_coal(), lanes_.bg_coal(),
                  (long long)(lanes_.bg_room() > 0 ? std::min<int64_t>(lanes_.bg_room(), cfg_.max_tok)
                                                   : std::min<int64_t>(cfg_.max_tok, prefill_shared_tok(cfg_))),
                  lanes_.bg_join_ms() > 0 ? fmt(" or its step in flight is not predicted to commit within %lld ms", (long long)lanes_.bg_join_ms()).c_str() : "",
-                 lanes_.bg_split() ? " -- NOT ACTING: RADIANCE_PP_BG_SPLIT takes two lanes a newcomer" : "");
+                 lanes_.bg_split() ? " -- NOT ACTING: RADIANCE_PP_BG_SPLIT takes two lanes a newcomer" : "",
+                 lanes_.bg_hold_c() > 0
+                     ? fmt("; lever BGH (+ 16777216 x %d, tp8 loop D146b): a BG lane holding ONE whole newcomer plans nothing for up to %d ms "
+                           "while a decode lane runs requests, so the next newcomer joins it", lanes_.bg_hold_c(), 100 * lanes_.bg_hold_c()).c_str()
+                     : "");
     if (lanes_.bg_join_ms() > 0)
         RAD_INFO("two-node pipeline: RADIANCE_PP_BG_JOIN_MS=%lld -- a newcomer past the shared budget's room joins a busy BG lane's "
                  "inbox only while that lane's step in flight is predicted to commit within %lld ms (its rows x the BG steps' measured "
@@ -1960,8 +1964,10 @@ int Engine::step_loop_lanes() {
                      : std::string()).c_str(),
                  (lanes_.bg_coal() > 0 || c.bgc[LaneSet::kBgcPlans] > 0
                      ? fmt("; lever BGC (tp8 loop D146, K %d now): %lld newcomer lends with K BG lanes busy, %lld of them to a busy BG lane, "
-                           "%lld to an idle one", lanes_.bg_coal(), (long long)c.bgc[LaneSet::kBgcPlans], (long long)c.bgc[LaneSet::kBgcBusy],
-                           (long long)c.bgc[LaneSet::kBgcIdle])
+                           "%lld to an idle one; lever BGH (D146b, H %d ms now): %lld plans held, %lld holds ended with company, %lld alone",
+                           lanes_.bg_coal(), (long long)c.bgc[LaneSet::kBgcPlans], (long long)c.bgc[LaneSet::kBgcBusy],
+                           (long long)c.bgc[LaneSet::kBgcIdle], 100 * lanes_.bg_hold_c(), (long long)c.bgc[LaneSet::kBghHeld],
+                           (long long)c.bgc[LaneSet::kBghCompany], (long long)c.bgc[LaneSet::kBghAlone])
                      : std::string()).c_str());
     };
     auto hold_line = [&]() {
