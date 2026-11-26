@@ -300,7 +300,60 @@ struct MxP64 {
     // stating it keeps the compiler from trading the stage registers for waves it cannot get.
     static constexpr int Waves = 2 * (131072 / Lds > 8 ? 8 : 131072 / Lds);
 };
-template <int BM, int BN, int StageK, int CT, bool Resident>
+/* DRAFTER lever MXJ (26.11.2026): the live-jobs grid of the P64 form (template Compact). Job j names the call's j-th live
+ * job (an expert's rows in BM-row tiles, experts in order), then the BM-row tiles past offset[experts] (dropped slots,
+ * zeroed); a block past both exits. One parallel read of offset[0 .. E] (two experts a thread, E <= 512) and a block scan
+ * of the experts' tile counts replace the per-block binary search's ~log2(E) DEPENDENT offset reads, and the grid is
+ * ceil(T / BM) + min(E, T) + 1 jobs instead of ceil(T / BM) + E (at decode heights most of those E name no row). The job's
+ * rows and columns, and every element's sequence, are the P64 form's: no byte moves. Returns 0 exit, 1 live, 2 tail;
+ * *e / *first / *end are the live job's expert and rows, *first the tail job's first row. 256 threads (8 waves of 32). */
+template <int BM>
+__device__ __forceinline__ int mx_live_job(const int* offset, int E, int T, int job, int* sh, int* e, int* first,
+                                           int* end) {
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, e0 = 2 * tid;
+    const int o0 = e0 < E ? offset[e0] : 0, o1 = e0 < E ? offset[e0 + 1] : 0,
+              o2 = e0 + 1 < E ? offset[e0 + 2] : 0, oe = offset[E];
+    const int c0 = e0 < E ? (o1 - o0 + BM - 1) / BM : 0, c1 = e0 + 1 < E ? (o2 - o1 + BM - 1) / BM : 0;
+    int v = c0 + c1;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int t = __shfl_up(v, d, 32);
+        if (lane >= d) v += t;
+    }
+    if (lane == 31) sh[wave] = v;
+    if (tid == 0) sh[8] = -1;
+    lds_barrier();
+    int base = 0, total = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        const int s = sh[w];
+        total += s;
+        if (w < wave) base += s;
+    }
+    const int excl = base + v - c0 - c1;
+    if (job >= excl && job < excl + c0) {
+        sh[8] = e0;
+        sh[9] = o0 + (job - excl) * BM;
+        sh[10] = o1;
+    } else if (job >= excl + c0 && job < excl + c0 + c1) {
+        sh[8] = e0 + 1;
+        sh[9] = o1 + (job - excl - c0) * BM;
+        sh[10] = o2;
+    }
+    lds_barrier();
+    const int le = sh[8];
+    if (le >= 0) {
+        *e = le;
+        *first = sh[9];
+        *end = min(sh[9] + BM, sh[10]);
+        return 1;
+    }
+    const int r0 = oe + (job - total) * BM;
+    if (job < total || r0 >= T) return 0;
+    *first = r0;
+    return 2;
+}
+template <int BM, int BN, int StageK, int CT, bool Resident, bool Compact = false>
 __global__ __launch_bounds__(256)
     R4D_WAVES((MxP64<BM, BN, StageK, CT, Resident>::Waves)) void moe_mxfp4_p64_kernel(
         const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
@@ -318,26 +371,41 @@ __global__ __launch_bounds__(256)
     __shared__ int src[BM];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, wave_row = wave / WC,
               wave_col = wave % WC;
-    const int colb = blockIdx.x * (BN * CT), job = blockIdx.y,
-              tail = offset[m.experts] / BM + m.experts;
-    if (job >= tail) {
-        const int r0 = offset[m.experts] + (job - tail) * BM, rows = min(r0 + BM, m.T) - r0;
-        for (int i = tid; i < rows * BN * CT; i += Threads) {
-            const int n = colb + i % (BN * CT);
-            if (n < m.N) y[(long)(r0 + i / (BN * CT)) * m.yr + n] = 0;
+    const int colb = blockIdx.x * (BN * CT), job = blockIdx.y;
+    int lo = 0, first = 0, end = 0;
+    if constexpr (Compact) {
+        __shared__ int jsh[11];
+        const int kind = mx_live_job<BM>(offset, m.experts, m.T, job, jsh, &lo, &first, &end);
+        if (kind == 0) return;
+        if (kind == 2) {
+            const int r0 = first, rows = min(r0 + BM, m.T) - r0;
+            for (int i = tid; i < rows * BN * CT; i += Threads) {
+                const int n = colb + i % (BN * CT);
+                if (n < m.N) y[(long)(r0 + i / (BN * CT)) * m.yr + n] = 0;
+            }
+            return;
         }
-        return;
+    } else {
+        const int tail = offset[m.experts] / BM + m.experts;
+        if (job >= tail) {
+            const int r0 = offset[m.experts] + (job - tail) * BM, rows = min(r0 + BM, m.T) - r0;
+            for (int i = tid; i < rows * BN * CT; i += Threads) {
+                const int n = colb + i % (BN * CT);
+                if (n < m.N) y[(long)(r0 + i / (BN * CT)) * m.yr + n] = 0;
+            }
+            return;
+        }
+        int hi = m.experts;
+        while (lo + 1 < hi) {
+            const int mid = (lo + hi) / 2;
+            if (offset[mid] / BM + mid <= job)
+                lo = mid;
+            else
+                hi = mid;
+        }
+        first = offset[lo] + (job - (offset[lo] / BM + lo)) * BM;
+        end = min(first + BM, offset[lo + 1]);
     }
-    int lo = 0, hi = m.experts;
-    while (lo + 1 < hi) {
-        const int mid = (lo + hi) / 2;
-        if (offset[mid] / BM + mid <= job)
-            lo = mid;
-        else
-            hi = mid;
-    }
-    const int first = offset[lo] + (job - (offset[lo] / BM + lo)) * BM,
-              end = min(first + BM, offset[lo + 1]);
     if (first >= end) return;
     const int cls = lo & 1, kc = m.k[cls], pw = m.N / m.parts, cw = m.n[cls] / m.parts;
     const auto* w = entry(cls ? w1 : w0, m.wstep[cls], lo / 2);
@@ -520,6 +588,126 @@ __global__ __launch_bounds__(256)
             epilogue(colb + (s / ksn) * BN);
 #pragma unroll
             for (int t = 0; t < TC; ++t) total[t] = r4d_fp8::acc_zero();
+        }
+    }
+}
+
+/* DRAFTER lever MXR (26.11.2026; bench pin form 6 only, NOT in any rule: xeon r241d/e down 290-385 us vs MXJ's P64 294-367 at
+ * 16-32 tokens, 0..-3 %): the register form for short K (DeepSeek's ETP=1 down: N 5120, K 512 / 640 a class). A block
+ * = one live job of the live-jobs grid (MXJ; BM 16 rows of one expert) x 8 waves x TW 16-column tiles a wave. Each lane loads
+ * ITS OWN B fragment words straight into registers -- the packed word K / 8 + h of its column (the word the P64 form's store
+ * decodes into that lane's frag bytes) and its column's E8M0 dword of a 128-chunk -- for all KCH 128-chunks of a round at
+ * once: no LDS staging of B and no barrier inside a round (P64 at K 640 runs five load -> barrier -> compute stages a block).
+ * The job's A rows and activation scales sit in LDS for the round (the P64 frag reads). Every element keeps the row-group
+ * sequence: per 128 of K in order, per 32-group a fresh WMMA pair from zero on the same fragment bytes, folded as
+ * (raw * activation scale) * E8M0 scale and added (-ffp-contract=off): the same bytes as every a8 form. */
+template <int KCH, int TW>
+__global__ __launch_bounds__(256) void moe_mxfp4_reg_kernel(const uint8_t* a, const float* as, const void* w0,
+                                                            const void* s0, const void* w1, const void* s1,
+                                                            const int* sorted, const int* offset, uint16_t* y,
+                                                            MxMeta m) {
+    constexpr int BM = 16, KR = 128 * KCH, PA = KR + 8, BN = 8 * 16 * TW;
+    __shared__ __align__(16) uint8_t aa[BM * PA];
+    __shared__ float sa[KCH * BM];
+    __shared__ int src[BM];
+    __shared__ int jsh[11];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, c = lane & 15, h = lane >> 4;
+    const int colb = blockIdx.x * BN, job = blockIdx.y;
+    int lo = 0, first = 0, end = 0;
+    const int kind = mx_live_job<BM>(offset, m.experts, m.T, job, jsh, &lo, &first, &end);
+    if (kind == 0) return;
+    if (kind == 2) {
+        const int r0 = first, rows = min(r0 + BM, m.T) - r0;
+        for (int i = tid; i < rows * BN; i += 256) {
+            const int n = colb + i % BN;
+            if (n < m.N) y[(long)(r0 + i / BN) * m.yr + n] = 0;
+        }
+        return;
+    }
+    if (first >= end) return;
+    const int cls = lo & 1, kc = m.k[cls], pw = m.N / m.parts, cw = m.n[cls] / m.parts;
+    const auto* w = entry(cls ? w1 : w0, m.wstep[cls], lo / 2);
+    const auto* ws = entry(cls ? s1 : s0, m.sstep[cls], lo / 2);
+    if (tid < BM) {
+        const int r = first + tid, flat = r < end ? sorted[r] : -1;
+        const int ar = flat < 0 ? -1 : m.sorted_a ? r : flat / m.topk;
+        src[tid] = ar >= 0 && ar < m.Arows ? ar : -1;
+    }
+    const uint8_t* wp[TW];
+    const uint8_t* ep[TW];
+    bool valid[TW];
+#pragma unroll
+    for (int t = 0; t < TW; ++t) {
+        const int n = colb + (wave * TW + t) * 16 + c, wi = n % pw;
+        valid[t] = n < m.N && wi < cw;
+        const long row = (long)((n / pw) * cw + wi);
+        wp[t] = w + row * m.wrow[cls] + h * 4;
+        ep[t] = ws + row * m.srow[cls];
+    }
+    r4d_fp8::f8v total[TW];
+#pragma unroll
+    for (int t = 0; t < TW; ++t) total[t] = r4d_fp8::acc_zero();
+    for (int k0 = 0; k0 < kc; k0 += KR) {
+        uint32_t bw[TW][KCH][8], ew[TW][KCH];
+#pragma unroll
+        for (int t = 0; t < TW; ++t)
+#pragma unroll
+            for (int q = 0; q < KCH; ++q) {
+                const int kq = k0 + q * 128;
+                const bool on = valid[t] && kq < kc;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) bw[t][q][j] = on ? mx_ldg4(wp[t] + (kq + j * 16) / 2) : 0u;
+                ew[t][q] = on ? mx_ldg4(ep[t] + kq / 32) : 0x7f7f7f7fu;
+            }
+        lds_barrier();   /* src (first round) / the previous round's frag reads */
+        for (int j = tid; j < BM * (KR / 16); j += 256) {
+            const int r = j / (KR / 16), d = (j % (KR / 16)) * 16, sr = src[r];
+            r4d_u32x4 v{ 0, 0, 0, 0 };
+            if (sr >= 0 && k0 + d < kc) __builtin_memcpy(&v, a + (long)sr * m.ar + k0 + d, 16);
+            *reinterpret_cast<r4d_u32x4*>(aa + r * PA + d) = v;
+        }
+        if (tid < BM * KCH) {
+            const int r = tid % BM, q = tid / BM, sr = src[r];
+            sa[q * BM + r] = sr >= 0 && k0 + q * 128 < kc ? as[(long)sr * m.asr + k0 / 128 + q] : 0;
+        }
+        lds_barrier();
+#pragma unroll
+        for (int q = 0; q < KCH; ++q) {
+            if (k0 + q * 128 >= kc) break;
+            float activation[8];
+#pragma unroll
+            for (int row = 0; row < 8; ++row) activation[row] = sa[q * BM + h * 8 + row];
+#pragma unroll
+            for (int group = 0; group < 4; ++group) {
+                const auto fa0 = r4d_fp8::frag<KR>(aa, 0, q * 128 + group * 32, lane);
+                const auto fa1 = r4d_fp8::frag<KR>(aa, 0, q * 128 + group * 32 + 16, lane);
+#pragma unroll
+                for (int t = 0; t < TW; ++t) {
+                    const uint2 b0 = mx_codes8(bw[t][q][2 * group]), b1 = mx_codes8(bw[t][q][2 * group + 1]);
+                    r4d_fp8::i2v f0, f1;
+                    f0[0] = (int)b0.x;
+                    f0[1] = (int)b0.y;
+                    f1[0] = (int)b1.x;
+                    f1[1] = (int)b1.y;
+                    auto raw = r4d_fp8::mma(fa0, f0, r4d_fp8::acc_zero());
+                    raw = r4d_fp8::mma(fa1, f1, raw);
+                    const uint32_t exp = (ew[t][q] >> (8 * group)) & 0xffu;
+                    const float scale = __uint_as_float(exp == 255 ? 0x7fc00000u
+                                                        : exp      ? (exp << 23)
+                                                                   : 0x00400000u);
+#pragma unroll
+                    for (int row = 0; row < 8; ++row) total[t][row] += raw[row] * activation[row] * scale;
+                }
+                sched_barrier();
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < TW; ++t) {
+#pragma unroll
+        for (int row = 0; row < 8; ++row) {
+            const int r = first + h * 8 + row, n = colb + (wave * TW + t) * 16 + c;
+            if (r < end && n < m.N) y[(long)r * m.yr + n] = src[h * 8 + row] >= 0 ? f32_to_bf16(total[t][row]) : 0;
         }
     }
 }
@@ -1093,22 +1281,64 @@ int mx_p64_ds() {
  * `g_mx_pin_tile` (kDsTile's index) with the LDS output when `g_mx_pin_so`, any shape; 2 the expert-major form at any row
  * count; 3 the pipelined prefill form (BM32 BN64 K128); 4 the row groups. */
 int g_mx_form_pin = 0, g_mx_pin_tile = 0, g_mx_pin_so = 0;
-template <int BM, int BN, int SK>
+#ifndef DJ_GU16
+#define DJ_GU16 0    /* BM32 BN64 K256 */
+#endif
+#ifndef DJ_DOWN16
+#define DJ_DOWN16 5  /* BM16 BN128 K256 */
+#endif
+/* DRAFTER lever MXJ: g_mx_dj = the live-jobs grid (Compact) for the DS ETP=1 P64 tiles the rule takes up to 192 routed rows,
+ * and below 96 rows those tiles instead of the expert-major form (R4D_MX_DJ=1 at load; bench hook r4d_moe_mxfp4_dj). */
+int g_mx_dj = -1;
+int mx_dj() {
+    if (g_mx_dj < 0) {
+        const char* e = std::getenv("R4D_MX_DJ");
+        g_mx_dj = e && e[0] == '1' && !e[1] ? 1 : 0;
+    }
+    return g_mx_dj;
+}
+template <int BM, int BN, int SK, bool C = false>
 int mx_p64_ds_emit(RadStream stream, const RadTensor* aq, const RadTensor* as, const RadTensor* const* w,
                    const RadTensor* const* s, const RadTensor* sorted, const RadTensor* off,
                    const RadTensor* y, const MxMeta& m) {
-    const long jobs = ((long)m.T + BM - 1) / BM + m.experts;
+    const long jobs = C ? ((long)m.T + BM - 1) / BM + std::min<long>(m.experts, m.T) + 1
+                        : ((long)m.T + BM - 1) / BM + m.experts;
     if (jobs > 65535) return RAD_E_SHAPE;
-    return R4D_EMIT(stream, (moe_mxfp4_p64_kernel<BM, BN, SK, 1, false>),
+    return R4D_EMIT(stream, (moe_mxfp4_p64_kernel<BM, BN, SK, 1, false, C>),
                     dim3(((long)m.N + BN - 1) / BN, jobs), dim3(256), 0, (const uint8_t*)aq->data,
                     (const float*)as->data, w[0]->data, s[0]->data, w[1]->data, s[1]->data,
                     (const int*)sorted->data, (const int*)off->data, (uint16_t*)y->data, m);
 }
+/* Lever MXR: the register form at KCH 128-chunks a round, TW column tiles a wave, on the live-jobs grid (BM 16). */
+template <int KCH, int TW>
+int mx_reg_emit(RadStream stream, const RadTensor* aq, const RadTensor* as, const RadTensor* const* w,
+                const RadTensor* const* s, const RadTensor* sorted, const RadTensor* off, const RadTensor* y,
+                const MxMeta& m) {
+    const long jobs = ((long)m.T + 15) / 16 + std::min<long>(m.experts, m.T) + 1;
+    if (jobs > 65535) return RAD_E_SHAPE;
+    return R4D_EMIT(stream, (moe_mxfp4_reg_kernel<KCH, TW>), dim3(((long)m.N + 128 * TW - 1) / (128 * TW), jobs),
+                    dim3(256), 0, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data, s[0]->data,
+                    w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data, (uint16_t*)y->data, m);
+}
+int mx_reg_tile(int tile, RadStream stream, const RadTensor* aq, const RadTensor* as, const RadTensor* const* w,
+                const RadTensor* const* s, const RadTensor* sorted, const RadTensor* off, const RadTensor* y,
+                const MxMeta& m) {
+    switch (tile) {
+    case 0: return mx_reg_emit<5, 1>(stream, aq, as, w, s, sorted, off, y, m);
+    case 1: return mx_reg_emit<5, 2>(stream, aq, as, w, s, sorted, off, y, m);
+    case 2: return mx_reg_emit<2, 1>(stream, aq, as, w, s, sorted, off, y, m);
+    case 3: return mx_reg_emit<4, 1>(stream, aq, as, w, s, sorted, off, y, m);
+    case 4: return mx_reg_emit<3, 2>(stream, aq, as, w, s, sorted, off, y, m);
+    default: return RAD_E_INVAL;
+    }
+}
 /* The tiles (BM rows of one expert, BN columns, the K stage), by index: what the bench hook pins and the rule names. */
 int mx_p64_ds_tile(int tile, RadStream stream, const RadTensor* aq, const RadTensor* as,
                    const RadTensor* const* w, const RadTensor* const* s, const RadTensor* sorted,
-                   const RadTensor* off, const RadTensor* y, const MxMeta& m) {
-#define MX_DS(BM, BN, SK) mx_p64_ds_emit<BM, BN, SK>(stream, aq, as, w, s, sorted, off, y, m)
+                   const RadTensor* off, const RadTensor* y, const MxMeta& m, bool compact = false) {
+#define MX_DS(BM, BN, SK)                                                                         \
+    (compact ? mx_p64_ds_emit<BM, BN, SK, true>(stream, aq, as, w, s, sorted, off, y, m)          \
+             : mx_p64_ds_emit<BM, BN, SK>(stream, aq, as, w, s, sorted, off, y, m))
     switch (tile) {
     case 0: return MX_DS(32, 64, 256);
     case 1: return MX_DS(64, 64, 256);
@@ -1184,10 +1414,11 @@ int body(const RadArgs* a, RadStream stream) {
      * R4D_MX_P64_DS (mx_p64_ds above). */
     const RadTensor* const wq[2] = { w[0], w[1] };
     const RadTensor* const sq[2] = { s[0], s[1] };
-    if (g_mx_form_pin == 1) {
+    if (g_mx_form_pin == 6) return mx_reg_tile(g_mx_pin_tile, stream, aq, as, wq, sq, sorted, off, y, m);   /* lever MXR */
+    if (g_mx_form_pin == 1 || g_mx_form_pin == 5) {   /* 5: the P64 tile on the live-jobs grid (lever MXJ) */
         m.stage_out = g_mx_pin_so;
         m.out16 = (reinterpret_cast<uintptr_t>(y->data) & 15) == 0 && m.yr % 8 == 0;
-        return mx_p64_ds_tile(g_mx_pin_tile, stream, aq, as, wq, sq, sorted, off, y, m);
+        return mx_p64_ds_tile(g_mx_pin_tile, stream, aq, as, wq, sq, sorted, off, y, m, g_mx_form_pin == 5);
     }
     const bool ds_ep = mx_p64_ds() && top == 6 && nn[0] == nn[1] && kk[0] == kk[1] &&
                        ((parts == 2 && nn[0] == 4608 && kk[0] == 5120) ||
@@ -1220,11 +1451,17 @@ int body(const RadArgs* a, RadStream stream) {
     const bool ds_etp = !ds_ep && mx_p64_ds() && top == 6 &&
                         ((parts == 2 && kk[0] == 5120 && kk[1] == 5120 && ds_w(nn[0] / 2) && ds_w(nn[1] / 2)) ||
                          (parts == 1 && nn[0] == 5120 && nn[1] == 5120 && ds_w(kk[0]) && ds_w(kk[1])));
-    if (ds_etp && g_mx_form_pin == 0 && m.T >= 96) {
-        const int tile = m.sorted_a ? (m.T < 6144 ? 8 : 2) : m.T < 3072 ? 0 : m.T < 18432 ? 8 : 1;
+    /* DRAFTER lever MXJ (R4D_MX_DJ=1): at the ETP=1 slices up to 192 routed rows (32 tokens) the tiles below on the live-jobs
+     * grid, and under 96 rows gate_up BM32 BN64 K256 / down BM16 BN128 K256 instead of the expert-major form's (E + 1) x N / 64
+     * blocks (xeon GPU1 r241, layer 20 w640, rank 0, us a layer-chain: 5 / 10 / 20 tokens (uniform routing) -12.1 / -12.0 /
+     * -5.4 %, 16 / 32 tokens (X7) -7.5 / -2.9 %; at 48 / 64 tokens +1.1 / +2.9 %, so not there). Every form, the same bytes. */
+    const bool dj = mx_dj() == 1 && m.T <= 192;
+    if (ds_etp && g_mx_form_pin == 0 && (m.T >= 96 || dj)) {
+        const int tile = m.T < 96 ? (m.sorted_a ? DJ_DOWN16 : DJ_GU16)
+                         : m.sorted_a ? (m.T < 6144 ? 8 : 2) : m.T < 3072 ? 0 : m.T < 18432 ? 8 : 1;
         m.stage_out = (m.sorted_a && tile == 2) || (!m.sorted_a && tile == 1);
         m.out16 = (reinterpret_cast<uintptr_t>(y->data) & 15) == 0 && m.yr % 8 == 0;
-        const int rc = mx_p64_ds_tile(tile, stream, aq, as, wq, sq, sorted, off, y, m);
+        const int rc = mx_p64_ds_tile(tile, stream, aq, as, wq, sq, sorted, off, y, m, dj);
         if (rc != RAD_E_SHAPE) return rc;
     }
     // Validated GLM projections at TP4 and TP8: retain the small/decode path and other models.
@@ -1315,6 +1552,8 @@ int body(const RadArgs* a, RadStream stream) {
 }
 extern "C" int r4d_rad_moe_mxfp4(const RadArgs* a, RadStream stream) { return body(a, stream); }
 extern "C" void r4d_moe_mxfp4_pin_small(int form) { g_mx_small_pin = form; }
+/* DRAFTER lever MXJ bench hook: 1 the live-jobs grid in the rule (as R4D_MX_DJ=1), 0 off. */
+extern "C" void r4d_moe_mxfp4_dj(int on) { g_mx_dj = on == 1 ? 1 : 0; }
 /* MXFP4 TP8 (b) bench hook: see g_mx_form_pin. */
 extern "C" void r4d_moe_mxfp4_pin_form(int form, int tile, int stage_out) {
     g_mx_form_pin = form;
