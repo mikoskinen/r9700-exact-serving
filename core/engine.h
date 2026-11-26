@@ -523,6 +523,12 @@ private:
      * adopts / leaves at the next run frame. */
     uint64_t   fpie_env_ns_ = 0;
     uint64_t   pie_idle_now() const;      /* the idle time in force on this node (the leader's PIE or the follower's FPIE) */
+    /* Lever FEL (tp8 loop R113, prb_pie.h fel_mode / fel_splits): the follower's early leave between its last pass's body and
+     * cone segments; RADIANCE_PP_FOL_EARLY_LEAVE=1 / 2 (+ the cone fill) at its start, else fn4 pp_prb_x bits 64 / 128. */
+    int        fel_env_ = 0;
+    int64_t    fel_n_ = 0, fel_fill_n_ = 0, fel_skip_n_ = 0;
+    int        fel_now() const;
+    bool       fol_would_arm(const RadBatch* b) const;   /* engine_node.cpp: fol_arena_step's arming rule, read only */
     int        prb_idle_tick(uint64_t now);
     void       prb_copy_line();
     /* prefill15 T2 (RADIANCE_PP_PRB_WINDOW, core/place/prb_window.h; 0 = off, the default): each PRB swap's copies on every rank's card

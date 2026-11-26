@@ -109,6 +109,34 @@ inline uint64_t fpie_idle_ns(uint64_t env_ns, int prb_x) {
     return (prb_x > 0 && (prb_x & kPrbXFpie)) ? kFpieDefaultMs * 1000000ull : 0;
 }
 
+/* Lever FEL (tp8 loop R113, PREFILL round 113): the follower's EARLY LEAVE. Measured premise (START 57 F1, follower rank 0's
+ * miss log): the prompt's last pass reads its cone layers' pooled experts IN PLACE -- 1,772 units, 7.75 GiB a rank in 461.7 ms
+ * of cone (~18 GB/s), while PRB's leave, issued only behind that pass, restores 742 of them a rank at 25.2-25.7 GB/s (3.24 GiB in
+ * 136 ms) for nobody. FEL runs that last pass as two segments, [h, L) (the body, L = PRB's body end, a declared segment boundary)
+ * and [L, t) (the cone), and issues PRB's leave between them: its copies are gated behind the body segment's kernels and land
+ * in layer order while the cone segment runs, each cone layer's weights waiting for its own layer's copies. With the fill (bit
+ * 128 / RADIANCE_PP_FOL_EARLY_LEAVE=2) the leave also copies in the cone layers' units still pooled that are not victims, each
+ * against one of its class's coldest resident body units (lever TFL's pick), swapped back at the follower's next frame. Only
+ * where the pass runs whole and unarmed today (a lone prefill pass, not already split, the prefill stager not armed for it). */
+constexpr int kPrbXFel = 64;
+constexpr int kPrbXFelFill = 128;
+
+/* 0 = off, 1 = FEL, 2 = FEL + the cone fill: RADIANCE_PP_FOL_EARLY_LEAVE at the follower's start (0 / 1 / 2) wins when set,
+ * else pp_prb_x's bits 64 / 128 (128 counts only with 64). */
+inline int fel_mode(int env_mode, int prb_x) {
+    if (env_mode > 0) return env_mode > 2 ? 2 : env_mode;
+    if (prb_x <= 0 || !(prb_x & kPrbXFel)) return 0;
+    return (prb_x & kPrbXFelFill) ? 2 : 1;
+}
+
+/* Does this follower pass run as [h0, L) + [L, t) with PRB's leave between? `last` = PRB holds the body and this is the
+ * prompt's last pass (prb_exit_now_), `lone` = a prompt-only pass, `split` = the pass is already segmented (M4 / BG), `armed` =
+ * the prefill stager would be armed for it (lever FAL's full-plan ring), `declared` = L is one of this node's declared segment
+ * boundaries. */
+inline bool fel_splits(int mode, bool prb_on, bool last, bool lone, bool split, bool armed, bool declared, int h0, int L, int t) {
+    return mode > 0 && prb_on && last && lone && !split && !armed && declared && h0 < L && L < t;
+}
+
 /* The follower's frame after an idle entry (Engine::prb_follow): adopt for the frame PRB's follower rule would enter at,
  * leave first for any other frame. */
 inline PieAct fpie_on_frame(bool idle_on, bool keep, bool body, int64_t n_tok_decode, int64_t n_tok, int64_t min_tok) {

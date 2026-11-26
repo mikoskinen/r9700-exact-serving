@@ -3359,6 +3359,40 @@ TEST(lever_fpie_idle_time_and_the_first_frames_adopt_or_leave) {
     CHECK_EQ(rad::kFpieDefaultMs, (uint64_t)3000);
 }
 
+/* Lever FEL (tp8 loop R113, PREFILL round 113): the follower's early leave. Its mode: RADIANCE_PP_FOL_EARLY_LEAVE 1 / 2 at the
+ * follower's start wins, else pp_prb_x 64 (FEL) / 64 + 128 (with the cone fill; 128 alone is nothing). The split: only the prompt's
+ * last pass with PRB's body in, a lone prompt pass that runs whole and unarmed today, at a declared boundary strictly inside the
+ * pass (START 57's 16k: the last pass [10, 31) at --pp-cut 10,31 -> [10, 20) + [20, 31); 64k / 130k's last pass is armed at the
+ * full plan's level: as before). */
+TEST(lever_fel_mode_and_which_last_pass_runs_as_body_and_cone_segments) {
+    CHECK_EQ(rad::fel_mode(0, 0), 0);
+    CHECK_EQ(rad::fel_mode(0, 59), 0);     /* the stack + FPIE: no FEL */
+    CHECK_EQ(rad::fel_mode(0, 64), 1);
+    CHECK_EQ(rad::fel_mode(0, 91), 1);     /* 27 + 64 */
+    CHECK_EQ(rad::fel_mode(0, 128), 0);    /* the fill alone is nothing */
+    CHECK_EQ(rad::fel_mode(0, 192), 2);
+    CHECK_EQ(rad::fel_mode(0, 251), 2);    /* 27 + 32 + 64 + 128 */
+    CHECK_EQ(rad::fel_mode(0, -1), 0);
+    CHECK_EQ(rad::fel_mode(1, 0), 1);      /* the start's env */
+    CHECK_EQ(rad::fel_mode(2, 0), 2);
+    CHECK_EQ(rad::fel_mode(1, 251), 1);    /* the env wins */
+    CHECK_EQ(rad::fel_mode(7, 0), 2);
+    CHECK_EQ(rad::kPrbXFel, 64);
+    CHECK_EQ(rad::kPrbXFelFill, 128);
+    /* mode, prb_on, last, lone, split, armed, declared, h0, L, t */
+    CHECK(rad::fel_splits(1, true, true, true, false, false, true, 10, 20, 31));     /* START 57's 16k last pass */
+    CHECK(rad::fel_splits(2, true, true, true, false, false, true, 10, 20, 32));     /* at 10,32, with the fill */
+    CHECK(!rad::fel_splits(0, true, true, true, false, false, true, 10, 20, 31));    /* off */
+    CHECK(!rad::fel_splits(1, false, true, true, false, false, true, 10, 20, 31));   /* the body not in (no PRB entry) */
+    CHECK(!rad::fel_splits(1, true, false, true, false, false, true, 10, 20, 31));   /* a body pass: more chunks follow */
+    CHECK(!rad::fel_splits(1, true, true, false, false, false, true, 10, 20, 31));   /* decode rows beside (MIXED) */
+    CHECK(!rad::fel_splits(1, true, true, true, true, false, true, 10, 20, 31));     /* already in segments (M4 / BG) */
+    CHECK(!rad::fel_splits(1, true, true, true, false, true, true, 10, 20, 31));     /* the stager armed (64k / 130k's last pass) */
+    CHECK(!rad::fel_splits(1, true, true, true, false, false, false, 10, 20, 31));   /* 20 not a declared boundary */
+    CHECK(!rad::fel_splits(1, true, true, true, false, false, true, 20, 20, 31));    /* nothing below L in this pass */
+    CHECK(!rad::fel_splits(1, true, true, true, false, false, true, 10, 31, 31));    /* nothing from L on */
+}
+
 /* Lever TFL (tp8 loop P134, PREFILL round 112): the fill's choice. Per class as many tail units as the class has body units to
  * give: the tail's lowest layers first, the body's coldest first; a class with no body unit to give fills nothing. */
 TEST(lever_tfl_pick_takes_the_tail_by_layer_against_the_coldest_body_of_each_class) {

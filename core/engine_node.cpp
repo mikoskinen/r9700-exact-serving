@@ -32,6 +32,7 @@
 #include "util/stallwatch.h"
 #include "device/device.h"
 #include "pp_nodeidle.h"   /* tp8 dev D8 */
+#include "place/prb_pie.h"  /* tp8 loop R113 (lever FEL) */
 #include "pp_pftl_fol.h"  /* tp8 loop P22 */
 
 #include <sys/socket.h>
@@ -2670,6 +2671,19 @@ int Engine::fol_arena_step(const RadBatch* b, bool stage) {
     return RAD_OK;
 }
 
+/* Lever FEL (tp8 loop R113): whether fol_arena_step(b, stage = true) would arm rank 0's prefill stager for a lone prefill pass run
+ * whole -- the same level, ring and size rules, read only (no reclaim, no level set). */
+bool Engine::fol_would_arm(const RadBatch* b) const {
+    if (!(fola_ & 1) || !(fola_ & 2) || arena_rows_.size() <= 1 || !b || b->enc || ranks_.empty()) return false;
+    int64_t need = std::max<int64_t>(b->n_tok, (int64_t)b->n_seq * (1 + std::max(cfg_.n_spec, 0)));
+    if (arena_dec_max_ > 0) need = std::max<int64_t>(need, arena_dec_max_);
+    const int level = arena_level(need);
+    const Rank& r = *ranks_[0];
+    const char* ring = level == 0 ? r.stager.ring_full()
+                     : arena_rows_[(size_t)level] == arena_span_rows_ && r.arena_low_off >= 0 ? r.stager.ring_low() : nullptr;
+    return ring && r.stager.enabled() && b->n_tok >= r.stager.min_rows();
+}
+
 void Engine::fola_line(const char* when) {
     if (!fola_ || ranks_.empty()) return;
     const Rank& r0 = *ranks_[0];
@@ -3183,7 +3197,29 @@ int Engine::follower_loop() {
         if (cold_bg && cold_bg_n++ == 0)
             RAD_INFO("follower: lever CDP (tp8 loop P58): step %d of BG lane %d carries a lone cold prompt's chunk (%d rows): it runs "
                      "whole, as a decode lane's step (the first such step of the run)", h.step, h.lane, (int)b->n_tok);
-        if (split) {
+        /* Lever FEL (tp8 loop R113, prb_pie.h): the prompt's last pass (PRB holds the body; the leader's keep bit is clear on this
+         * prompt-only pass) that would run whole and unarmed runs as [h, L) + [L, t), L = PRB's body end, with PRB's leave issued
+         * between the two (below), so the cone segment reads its victims (and, with the fill, its other pooled units) from the
+         * card as their copies land in layer order instead of in place */
+        const int fel_m = prb_mode_ && prb_on_ && prb_exit_now_ ? fel_now() : 0;
+        bool fel = false;
+        if (fel_m > 0) {
+            const bool lone = b->phase == RAD_PHASE_PREFILL && b->n_tok_decode == 0;
+            /* would fol_arena_step arm the stager for this lone pass run whole (lever FAL bit 2)? then it runs as before */
+            const bool armed = lone && fol_would_arm(b);
+            const int L = (int)prb_layers_;
+            const bool declared = std::find(segs.begin(), segs.end(), (int32_t)L) != segs.end();
+            fel = fel_splits(fel_m, prb_on_, prb_exit_now_, lone, split, armed, declared, pass_h0, L, pass_t);
+            if (!fel && fel_skip_n_++ < 8)
+                RAD_INFO("lever FEL: step %d is the prompt's last pass here but runs as before (%s)", h.step,
+                         !lone ? "not a lone prompt pass" : split ? "already in segments" : armed ? "the prefill stager is armed for it"
+                         : !declared ? fmt("layer %d is not a declared segment boundary (RADIANCE_PP_SEG_LAYERS)", L).c_str()
+                                     : "the body end is not inside this pass");
+        }
+        if (fel) {
+            parts.emplace_back(pass_h0, (int)prb_layers_);
+            parts.emplace_back((int)prb_layers_, pass_t);
+        } else if (split) {
             /* tp8 loop D33: the set's boundaries (0 = every declared one: the program before D33) */
             const int sv = segset_now();
             const std::vector<int32_t> pick =
@@ -3374,7 +3410,23 @@ int Engine::follower_loop() {
             ~NiBg() { if (n) --n->bg_depth; }
         } ni_bg(pp_ni_, seg_bg >= 0 && lane >= seg_bg && !cold_bg);   /* tp8 loop P58: a lone cold prompt's chunk is no BG work */
         for (size_t k = 0; k < parts.size(); ++k) {
-            if (k > 0) {
+            if (k > 0 && fel) {
+                /* Lever FEL: no other frame between the two segments; PRB's leave (+ the cone fill) now, every rank parked with
+                 * the body segment issued, so its copies are gated behind that segment's kernels */
+                const int fill_step = fel_m >= 2 ? sstep : -1;
+                if (const int pr = prb_leave(fmt("lever FEL: between step %d's body [%d, %d) and cone [%d, %d) segments; %lld so far",
+                                                 sstep, parts[0].first, parts[0].second, parts[1].first, parts[1].second,
+                                                 (long long)fel_n_ + 1).c_str(), fill_step); pr < 0) {
+                    pp_link_->fail(fmt("the follower's lever FEL failed at step %d: %s", sstep, rad_strerror(pr)));
+                    return fail_loop(pr);
+                }
+                ++fel_n_;
+                if (fill_step >= 0) {
+                    ++fel_fill_n_;
+                    tfl_tail_ = true;   /* the fill's pass is this one: the next frame (or an idle tick) may swap it back */
+                }
+                prb_exit_now_ = false;   /* left: nothing to do behind the pass */
+            } else if (k > 0) {
                 /* the segment k - 1 - ahead must have run before segment k goes out (ahead 1: one queued behind the
                  * running one), the other lanes' frames issued meanwhile */
                 const int64_t back = (int64_t)k - 1 - seg_ahead;
@@ -3417,7 +3469,7 @@ int Engine::follower_loop() {
             /* tp8 loop R109 (lever FAL): this part's arena level (a pass between segments may have taken another); the stager
              * only for a lone prefill pass run whole */
             if (fola_ & 1) {
-                const bool stage = (fola_ & 2) && !split && b->phase == RAD_PHASE_PREFILL && b->n_tok_decode == 0;
+                const bool stage = (fola_ & 2) && !split && !fel && b->phase == RAD_PHASE_PREFILL && b->n_tok_decode == 0;
                 if (const int fa = fol_arena_step(b, stage); fa < 0) {
                     pp_link_->fail(fmt("the follower could not set step %d's arena level: %s", sstep, rad_strerror(fa)));
                     return fail_loop(fa);
@@ -3435,7 +3487,7 @@ int Engine::follower_loop() {
                 }
             }
             issue_sched_.store(&ls, std::memory_order_release);
-            if (split) pp_set_pass(lane, RAD_PP_PART_SEG, parts[k].first, parts[k].second, band, 0, tband, rband, rkeys);
+            if (split || fel) pp_set_pass(lane, RAD_PP_PART_SEG, parts[k].first, parts[k].second, band, 0, tband, rband, rkeys);
             else pp_set_pass(lane, RAD_PP_PART_WHOLE, 0, 0, band, 0, tband, rband, rkeys);
             issue_what_.store(kIssueFollower, std::memory_order_release);
             step_batch_.store(b, std::memory_order_release);

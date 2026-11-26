@@ -928,7 +928,13 @@
  *                   follower; RADIANCE_PP_FOL_PRB_IDLE_MS=N at its start turns it on from the start at N ms), the next run frame
  *                   adopts it when the leader holds its body for a long prompt's body pass (frame bit 12) and leaves first
  *                   otherwise -- START 57: the follower's ENTER (5.5 GiB a rank, 336 ms) sits in its first pass of every cold, and
- *                   the cold 16k is follower-bound. Set on BOTH nodes; unset = RADIANCE_PP_PRB_X at start (0 .. 63).
+ *                   the cold 16k is follower-bound. 64 = lever FEL on the follower: the prompt's last pass (run whole and unarmed
+ *                   today) runs as its body segment [h, L) and cone segment [L, t) (L = PRB's body end, a declared
+ *                   RADIANCE_PP_SEG_LAYERS boundary) with PRB's leave issued between them, so its cone reads the victims from the
+ *                   card as their copies land (START 57: that pass read 7.75 GiB a rank of cone experts in place in 462 ms while
+ *                   the leave behind it restored 3.24 GiB at 25.5 GB/s for nobody); + 128 = that leave also fills the cone's other
+ *                   pooled units (lever TFL's pick), swapped back at the next frame; RADIANCE_PP_FOL_EARLY_LEAVE=1 / 2 at the
+ *                   follower's start = 64 / 192. Set on BOTH nodes; unset = RADIANCE_PP_PRB_X at start (0 .. 255).
  *   pp_wait_steal  scheduler, the two-node LEADER (tp8 loop P65, lever WST; 121 here, after pp_long_bg): D = 1 .. 8 -- a decode
  *                   lane's plan first takes FRESH waiting requests (never planned, nothing looked up or held) from the other decode
  *                   lanes' queues while it has a free card for each and the two lanes' live counts (running + waiting) stay within D
@@ -1604,9 +1610,9 @@ inline int  lbp_cap(int v) { return v > 0 ? (v >> 3) & 3 : 0; }
  * unset, is 0 = today). Each node's own, read at every armed prefill-stager pass (Ctx::run_step): 1 = that pass's collectives take no
  * link hold, so the stager's copy lists never pause for them (stage_link_hold, runtime/stager.h). */
 int  stage_noyield();
-/* PREFILL TEAM 1126 build round 2 (pp_prb_x, levers PWD / PTU): the switch once set, else RADIANCE_PP_PRB_X at start (0 .. 63: bits 1 PWD, 2 / 4 PTU, 8 PEL, 16 TFL, 32 FPIE;
+/* PREFILL TEAM 1126 build round 2 (pp_prb_x, levers PWD / PTU): the switch once set, else RADIANCE_PP_PRB_X at start (0 .. 255: bits 1 PWD, 2 / 4 PTU, 8 PEL, 16 TFL, 32 FPIE, 64 / 128 FEL;
  * anything else, or unset, is 0 = today); read at every weight wait (bit 1) and at every PRB release (bit 2: the leader's, bit 4: the
- * follower's; bit 32 at the follower's idle ticks). Values 0 .. 63. */
+ * follower's; bit 32 at the follower's idle ticks, 64 / 128 at its prompt's last pass). Values 0 .. 255. */
 int  pp_prb_x();
 /* tp8 loop D148 (lever EKP in process): stage_noyield's value = SNY's bit 0 + 2 x EKP's mode (0 .. 2) */
 inline int stage_noyield_sny(int v) { return v > 0 ? v & 1 : 0; }

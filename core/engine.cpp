@@ -4940,6 +4940,22 @@ int Engine::prb_bringup() {
             RAD_WARN("RADIANCE_PP_FOL_PRB_IDLE_MS=%s: lever FPIE stays off at start (%s)", fe,
                      pp_follower() ? "not 1 .. 600000 ms" : "the follower's lever; the leader's is RADIANCE_PP_PRB_IDLE_MS");
     }
+    /* Lever FEL (tp8 loop R113): the follower's early leave (RADIANCE_PP_FOL_EARLY_LEAVE=1 / 2 at its start, else pp_prb_x 64 / 128) */
+    fel_env_ = 0;
+    if (const char* fl = std::getenv("RADIANCE_PP_FOL_EARLY_LEAVE"); fl && *fl && std::strcmp(fl, "0")) {
+        fel_env_ = pp_follower() && (!std::strcmp(fl, "1") || !std::strcmp(fl, "2")) ? fl[0] - '0' : 0;
+        if (!fel_env_)
+            RAD_WARN("RADIANCE_PP_FOL_EARLY_LEAVE=%s: lever FEL stays off at start (%s)", fl,
+                     pp_follower() ? "not 0, 1 or 2" : "the follower's lever; the leader's early leave is PEL");
+    }
+    if (pp_follower())
+        RAD_INFO("lever FEL (tp8 loop R113): %s; the prompt's last pass runs as its body segment [h, %d) and its cone segment [%d, t) "
+                 "with PRB's leave issued between them (its copies behind the body's kernels, landing in layer order while the cone "
+                 "runs), where that pass would run whole and unarmed and %d is a declared segment boundary; with the fill the leave "
+                 "also copies in the cone's other pooled units against the coldest body units, swapped back at the next frame",
+                 fel_env_ ? fmt("on from the start, mode %d (RADIANCE_PP_FOL_EARLY_LEAVE)", fel_env_).c_str()
+                          : "off unless fn4 pp_prb_x bit 64 is set (+ 128: the cone fill)",
+                 (int)prb_layers_, (int)prb_layers_, (int)prb_layers_);
     if (pp_follower())
         RAD_INFO("lever FPIE (tp8 loop R113): %s; after that long without a step frame this follower's body enters ahead of the next "
                  "prompt (the leader's PIE on this node), the next run frame keeps it when the leader holds its body for a long "
@@ -5170,6 +5186,11 @@ int Engine::prb_idle_tick(uint64_t now) {
 /* Lever PIE on the leader (RADIANCE_PP_PRB_IDLE_MS), lever FPIE on a follower (RADIANCE_PP_FOL_PRB_IDLE_MS, else pp_prb_x bit 32). */
 uint64_t Engine::pie_idle_now() const {
     return pp_follower() ? fpie_idle_ns(fpie_env_ns_, fn4::pp_prb_x()) : pie_idle_ns_;
+}
+
+/* Lever FEL on a follower (RADIANCE_PP_FOL_EARLY_LEAVE, else pp_prb_x bits 64 / 128); 0 on a leader. */
+int Engine::fel_now() const {
+    return pp_follower() && prb_mode_ ? fel_mode(fel_env_, fn4::pp_prb_x()) : 0;
 }
 
 int Engine::prb_enter(const RadBatch* b, int64_t ahead, int how) {
@@ -5570,6 +5591,9 @@ int Engine::prb_follow(const RadBatch* b, int32_t end, bool keep) {
     const int32_t nl = meta_.n_layers > 0 ? (int32_t)meta_.n_layers : INT32_MAX;
     const bool body = has_pf && end < nl;
     pie_since_ = 0;   /* lever FPIE: a run frame ends the idle stretch */
+    /* Lever FEL's cone fill (tp8 loop R113): back at the follower's next frame -- the fill to its host copies, the body units
+     * dropped for it restored, the copies gated behind the prompt's last pass (prompt_swap) */
+    if (tfl_step_ >= 0) RAD_TRY(tfl_back("the follower's next frame after lever FEL's cone fill"));
     /* Lever FPIE (tp8 loop R113): the first run frame after the follower's idle entry keeps the body for the frame PRB's rule
      * enters at (the units pooled since topped up) and leaves before any other frame, which then goes on as below. */
     if (prb_on_ && pie_on_) {
