@@ -1485,7 +1485,12 @@ int mx_fch() {
 }
 /* DRAFTER lever PF2 (round 243, rule A): the a8 P64 form (and FCH) with two stages of loads in flight (template PF 2) at calls of
  * at least R4D_PF2_MIN routed rows: R4D_MX_PF2=1 at load (read once); bench hook r4d_moe_mxfp4_pf2 (0 off, 1 the rule, 2 every
- * P64 call). The same bytes. */
+ * P64 call). The same bytes.
+ * DRAFTER lever PF2D (round 246): R4D_MX_PF2=2 at load = EVERY P64 call, decode heights included -- a call whose experts are
+ * read in place from pinned host memory (XO2's pooled gate_up / down, heat-demoted units) is bound by the loads in flight a
+ * block, not by the link: xeon r246a/b one card, us a routed layer-chain 12 / 16 / 28 rows with 1 / 3 / 4 host experts a stage
+ * 890 -> 757 / 1,875 -> 1,434 / 2,686 -> 2,094 (-15 / -24 / -22 %), all experts resident 16-48 rows within +-0.5 % (r246c/d);
+ * out hashes identical (rule A). */
 int g_mx_pf2 = -1;
 #ifndef R4D_PF2_MIN
 #define R4D_PF2_MIN 6144
@@ -1493,7 +1498,7 @@ int g_mx_pf2 = -1;
 int mx_pf2(int T) {
     if (g_mx_pf2 < 0) {
         const char* e = std::getenv("R4D_MX_PF2");
-        g_mx_pf2 = e && e[0] == '1' && !e[1] ? 1 : 0;
+        g_mx_pf2 = e && (e[0] == '1' || e[0] == '2') && !e[1] ? e[0] - '0' : 0;
     }
     return g_mx_pf2 == 2 || (g_mx_pf2 == 1 && T >= R4D_PF2_MIN);
 }
