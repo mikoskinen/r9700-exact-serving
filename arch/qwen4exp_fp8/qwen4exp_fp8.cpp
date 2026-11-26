@@ -280,6 +280,7 @@ struct Model {
     bool      psp_noted = false;      /* lever PSP (sp_route bit 512) said once */
     bool      gpf_noted = false;      /* lever GPF (sp_route bit 4096) said once */
     bool      mxa_noted = false;      /* lever PFH bit 8 (MXA) said once */
+    bool      oms_noted = false;      /* lever OMS (pf_hide bit 16, round 93) said once */
     int       pair_noted = 0;   /* fn4 P2x: the mode last noted (taken), -1 refused noted; P2S: 1000 (mode + 1) + layers paired */
     /* Whether the deployment spans (RadBuildCtx::max_mixed_tok below a max_tok wider than a MoE
      * pass): a step wider than a pass is then one sequence, the connections read it a pass at a
@@ -2700,10 +2701,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* qfn-on-ds lever MSP (Qwen loop round 20; RADIANCE_FN4_MSP=1 declares, sp_route bit 1024 picks it): a prompt's
          * mid-chunk history pass of four read pieces runs the head's per-row work on this rank's piece, then gathers the
          * block input raw (SP-hc's all_gather_rows over a_x.x, the head's w.x) and redoes its codes (MtpHcBlock::step_msp) */
+        /* qfn-on-ds lever MSP2 (Qwen loop round 93, QUEUE Q191 (b); RADIANCE_FN4_MSP2=1 with RADIANCE_FN4_MSP=1): also a mid chunk of
+         * TWO read pieces (MtpHcBlock::msp_two), so a start whose chunk holds two (--max-num-batched-tokens 4096 / span 2) declares it */
+        const bool msp2 = fn4_env_on("RADIANCE_FN4_MSP2");
         if (fn4_env_on("RADIANCE_FN4_MSP") && g.world == 4 && m.sp_ag && (m.sp_on || m.spser_ok) && g.wire_exact &&
-            m.hccfg.read_rows > 0 && (int64_t)g.world * m.hccfg.read_rows <= T) {
+            m.hccfg.read_rows > 0 && ((int64_t)g.world * m.hccfg.read_rows <= T || (msp2 && 2 * m.hccfg.read_rows <= T))) {
             m.mtp.msp_ag   = m.sp_ag;
             m.mtp.msp_rows = m.hccfg.read_rows;
+            m.mtp.msp_two  = msp2;
         }
         RAD_ARCH_TRY(m.mtp.declare(b, nm, g, (int)g.n_layer, m.kv_full, &m.kv_qsa_bkey, m.n_rot,
                                    m.w_tok, m.w_lm_head, m.hccfg, g.max_spec, tw, ts));
@@ -2717,6 +2722,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                    : "a prompt's mid-chunk MTP history pass of four read pieces runs its gather, mtp_enter and "
                                      "connection read on this rank's piece, then gathers the block input raw and redoes its codes "
                                      "(bit 2048 not served: the embedding's reduce-scatter did not resolve)");
+        if (m.mtp.msp_two && g.rank == 0 && !ctx->shape_probe)
+            fprintf(stderr, "radiance: qwen4exp: lever MSP2 (RADIANCE_FN4_MSP2; with sp_route bit 1024): a mid chunk of TWO read pieces "
+                            "(%lld rows) takes MSP too -- ranks 0 / 1 the first piece, 2 / 3 the second, the embedding's all-reduce kept\n",
+                    (long long)(2 * m.mtp.msp_rows));
         /* A head pass refills the rope table ahead of the head's ops (step), while the carry
          * `mtp_hin` still holds the rows the previous pass left. The refill is the trunk's
          * `rope_table` op, so the table's planned life would end at its last declared reader,
@@ -3045,9 +3054,17 @@ static std::atomic<int>& fn4_pfh_flag() {
     static std::atomic<int> f{[] {
         const char* v = std::getenv("RADIANCE_FN4_PF_HIDE");
         const int n = v && *v ? std::atoi(v) : 0;
-        return n >= 0 && n <= 15 ? n : 0;
+        return n >= 0 && n <= 31 ? n : 0;
     }()};
     return f;
+}
+/* qfn-on-ds lever OMS (Qwen loop round 93, QUEUE Q190; pf_hide bit 16): a trunk step with no logits row (n_out 0: a prompt's mid
+ * chunk) skips the output mixer's read -- nothing reads its x (the MTP head gathers the wide stream m.b_h, the next step's embedding
+ * overwrites a_x.x); FINDINGS DEV note 07:00: K x ~0.43 ms a step on card 0. Kept under the engine tracer (it traces that x) and on a
+ * pipeline node. Dead work only: every buffer a later op reads holds today's bytes. */
+static bool oms_skip(const Model& m, const RadBatch* batch) {
+    return (fn4_pfh_flag().load(std::memory_order_relaxed) & 16) && batch->n_out <= 0 && batch->phase == RAD_PHASE_PREFILL &&
+           !m.bt.on && !m.pp;
 }
 /* fn4 SP-hc SPEED PROBE (10.11.2026, measurement only -- WRONG OUTPUT): the sequence-parallel gated residual's compute
  * without its collectives' new form. With the flag on, every hc write / read between two blocks of a pipelined prefill
@@ -4406,8 +4423,14 @@ static void step(RadCtx* c, const RadBatch* batch) {
     else                               step_serial(c, batch, m, pcu);
 
     if (!pipelined(m, T) && !sp.nrun) bt_pt(c, m, m.b_h, 0, T, "h_end", -1);   /* step_serial's wide stream (step_serial_sp: its own) */
-    bi_read_pieces(c, m, m.mixer, T);
-    bt_pt(c, m, m.a_x.x, 0, T, "final", -1);
+    const bool oms = oms_skip(m, batch);   /* lever OMS (pf_hide bit 16): no logits row, nothing reads the output mixer's x */
+    if (oms && !m.oms_noted && m.g.rank == 0) {
+        m.oms_noted = true;
+        fprintf(stderr, "radiance: qwen4exp: lever OMS (pf_hide bit 16): a %lld-row step with no logits row skips the output mixer's "
+                        "read (dead work)\n", (long long)T);
+    }
+    if (!oms) bi_read_pieces(c, m, m.mixer, T);
+    if (!oms) bt_pt(c, m, m.a_x.x, 0, T, "final", -1);
 
     if (batch->n_out > 0) {
         RAD_ISSUE_N(c, m.op_gather, batch->n_out,
@@ -4659,8 +4682,8 @@ int fn4_switch_impl(const char* name, int value) {
         qwen4exp_fp8::fn4_sdf_word().store(value ? rad::arch::kMoeSdfBit : 0, std::memory_order_relaxed);
         return 1;
     }
-    if (name && std::strcmp(name, "pf_hide") == 0) {   /* lever PFH (Qwen loop rounds 69 / 70): the MoE tail's waits moved (bits 1 / 2 / 4), MXA (bit 8) */
-        if (value < 0 || value > 15) return -1;
+    if (name && std::strcmp(name, "pf_hide") == 0) {   /* lever PFH (Qwen loop rounds 69 / 70): the MoE tail's waits moved (bits 1 / 2 / 4), MXA (bit 8); OMS (bit 16, round 93) */
+        if (value < 0 || value > 31) return -1;
         qwen4exp_fp8::fn4_pfh_flag().store(value, std::memory_order_relaxed);
         return 1;
     }

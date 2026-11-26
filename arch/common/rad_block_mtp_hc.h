@@ -186,6 +186,12 @@ struct MtpHcBlock {
     rad_op  msp_ag   = 0;
     int64_t msp_rows = 0;
     bool    msp_now  = false;
+    /* qfn-on-ds lever MSP2 (Qwen loop round 93, QUEUE Q191 (b); RADIANCE_FN4_MSP2=1 at the plugin's declare): MSP also at TWO read
+     * pieces (n_tok = 2 x msp_rows, the served 4,096-row chunk at --prefill-span 2): ranks {0, 1} take piece 0 and {2, 3} piece 1
+     * -- the read launch every rank runs today for that piece, mtp_enter and the gather over its rows -- and the raw all-gather's
+     * owner quarters (ceil(T / 4) rows, rank r's [r T / 4, (r + 1) T / 4)) each lie inside its rank's piece, so every row the
+     * stores read carries today's bytes. The embedding keeps its all-reduce there (mtp_enter reads the whole piece's `e`). */
+    bool    msp_two  = false;
     /* MSP's embedding as a raw reduce-scatter onto the rank's piece instead of the all-reduce (mtp_enter reads only its own
      * rows' `e`): the all-reduce's per-element fold (fp32, ascending source rank, one rounding; r4d_ar_entry.hip sp_rows) on
      * half its link bytes; declared with msp_ag at the plugin's reduce-scatter bound (one shared instance), picked by msp_rs_now. */
@@ -193,7 +199,8 @@ struct MtpHcBlock {
     bool    msp_rs_now = false;
     bool msp_takes(const RadBatch* batch) const {
         return msp_now && msp_ag && msp_rows > 0 && g.world > 1 && batch->draft_pass < 0 && batch->n_draft_out <= 0 &&
-               batch->n_seq == 1 && batch->n_mm_rows <= 0 && batch->n_tok == (int64_t)g.world * msp_rows &&
+               batch->n_seq == 1 && batch->n_mm_rows <= 0 &&
+               (batch->n_tok == (int64_t)g.world * msp_rows || (msp_two && g.world == 4 && batch->n_tok == 2 * msp_rows)) &&
                batch->n_out == batch->n_tok && batch->out_ids && hc_attn.c.read_rows == msp_rows &&
                (!hc_attn.c.quant || hc_attn.op_codes);
     }
@@ -663,11 +670,12 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
  * the codes are redone a read piece at a time, so every op after it -- the indexer's store and the K / V store -- reads the
  * rows the replicated pass would have left on every rank. */
 inline void MtpHcBlock::step_msp(RadCtx* c, const RadBatch* batch) const {
-    const int64_t T = batch->n_tok, q = msp_rows, q0 = (int64_t)g.rank * q, HN = hc_attn.hn();
+    /* lever MSP2: P = 2 read pieces, rank r's piece r / 2 (P = world: piece r, as MSP) */
+    const int64_t T = batch->n_tok, q = msp_rows, P = T / q, q0 = (int64_t)g.rank * P / g.world * q, HN = hc_attn.hn();
     RAD_ISSUE_N(c, op_gather, q, RAD_B(w.src), praw(batch->out_ids + q0, RAD_I32, q), brow_slice(w.hin, q0, q, HN));
     RAD_ISSUE(c, op_embed, praw(batch->token_ids, RAD_I32, T), RAD_W(w_tok), brows(w.e, T));
     mrows.step(c, batch, w.e, T);
-    if (msp_rs && msp_rs_now)   /* rank r's piece of `e` whole, the other rows left partial (nothing reads them) */
+    if (msp_rs && msp_rs_now && P == g.world)   /* rank r's piece of `e` whole, the other rows left partial (nothing reads them) */
         RAD_ISSUE_N(c, msp_rs, (int64_t)T * g.n_embd, brows(w.e, T), RAD_NONE);
     else if (op_embed_ar)
         RAD_ISSUE_N(c, op_embed_ar, (int64_t)T * g.n_embd, brows(w.e, T), RAD_NONE);

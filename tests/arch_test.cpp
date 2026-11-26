@@ -16359,6 +16359,146 @@ TEST(flashnext_msp_runs_a_mid_chunk_history_pass_a_piece_a_rank) {
     unsetenv("RADIANCE_FN4_SPHC");
 }
 
+/* qfn-on-ds lever MSP2 (Qwen loop round 93, QUEUE Q191 (b); RADIANCE_FN4_MSP2=1 with RADIANCE_FN4_MSP=1): MSP's history pass also at
+ * TWO read pieces -- the served start's 4,096-row chunk (--max-num-batched-tokens 4096 / span 2), where MSP's four pieces never fit.
+ * Four ranks, a 4,096-row prefill + its history pass:
+ *  0: MSP2 unset -> MSP not declared at max_tok 4096 (today): the replicated pass (mtp_enter / gather 4096 rows, 2 reads, no gather);
+ *  1: MSP2 + bit 1024 -> rank r runs piece r / 2: mtp_enter / gather over 2,048 rows at row (r / 2) x 2048, ONE connection read there
+ *     (the launch the replicated pass runs for that piece), one raw all-gather of 4,096 rows (owner quarters of 1,024 rows lie inside
+ *     the owner's piece), codes redone a read piece at a time (2), the embedding's all-reduce kept;
+ *  2: MSP2 declared, bit 1024 off -> the replicated pass (the switch picks in process);
+ *  3: MSP2 + bits 1024 | 2048 -> as 1: the embedding's reduce-scatter is MSP's four-piece form only (all-reduce, no reduce-scatter);
+ *  4: MSP2 + bit 1024 at max_tok 8192 on an 8,192-row chunk -> MSP's four-piece pass unchanged (piece r at row r x 2048). */
+TEST(flashnext_msp2_runs_a_two_piece_history_pass_a_piece_two_ranks) {
+    setenv("RADIANCE_FN4_SPHC", "1", 1);
+    setenv("RADIANCE_FN4_SPSERIAL", "1", 1);
+    setenv("RADIANCE_FN4_MSP", "1", 1);
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    for (int arm : { 0, 1, 2, 3, 4 }) {
+        if (arm == 0) unsetenv("RADIANCE_FN4_MSP2"); else setenv("RADIANCE_FN4_MSP2", "1", 1);
+        const int64_t TT = arm == 4 ? 8192 : 4096;
+        for (int rank = 0; rank < 4; ++rank) {
+            RadBuilder b;
+            b.encs = { { "draft_head", u2_head() } };
+            RadBuildCtx ctx = q4_ctx(rank, 4);
+            ctx.max_tok = TT;
+            ctx.max_mixed_tok = 2048;
+            REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, &meta, &ctx); }), RAD_OK);
+            qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+            REQUIRE(m.have_mtp);
+            CHECK_EQ(m.mtp.msp_ag != 0, arm != 0);
+            CHECK_EQ(m.mtp.msp_two, arm != 0);
+            const int64_t HN = m.hccfg.hc * m.g.n_embd, D = m.g.n_embd;
+            qwen4exp_fp8::fn4_sp_flag().store(2);
+            qwen4exp_fp8::fn4_sproute_flag().store(arm == 2 ? 0 : arm == 3 ? 3072 : 1024);
+            const auto pf = kit(b, {}, { (int)TT }, 2048);
+            auto his = history_pass(b, *pf);
+            his->b.n_draft_out = 0; his->b.draft_out_ids = nullptr;
+            const auto v = run_passes(b, qwen4exp_fp8::step, { pf.get(), his.get() }, rank, 4);
+            qwen4exp_fp8::fn4_sproute_flag().store(0);
+            qwen4exp_fp8::fn4_sp_flag().store(0);
+            CHECK_PASSES(b, v);
+            const RadCtx& c = *v[1];
+            CHECK(c.step_fail.empty());
+            int64_t enter_n = 0, enter_at = -1, gath_n = 0, gath_at = -1, rd_attn = 0, rd_at = -1, ag = 0, ag_n = 0, codes = 0, kv = 0;
+            int64_t e_ar = 0, e_rs = 0;
+            for (const RecIssue& i : c.issues) {
+                const RecOp* o = b.op_of(i.op);
+                if (!o) continue;
+                const int64_t nn = i.n == RAD_N_BATCH ? his->b.n_tok : i.n;
+                if (i.op == m.mtp.op_enter) { enter_n += nn; enter_at = i.opd.back().offset; }
+                if (i.op == m.mtp.op_gather) { gath_n += nn; gath_at = i.opd.back().offset; }
+                if (i.op == m.mtp.hc_attn.op_read) { ++rd_attn; rd_at = i.opd[0].offset; }
+                if (o->op == "all_gather_rows") { ++ag; ag_n = i.n; }
+                if (m.mtp.hc_attn.op_codes && i.op == m.mtp.hc_attn.op_codes) ++codes;
+                if (m.mtp.op_embed_ar && i.op == m.mtp.op_embed_ar) ++e_ar;
+                if (m.mtp.msp_rs && i.op == m.mtp.msp_rs) ++e_rs;
+                if (o->op == "kv_store" || o->op == "qk_norm_rope_gate_kv_store") ++kv;
+            }
+            rad_dev_free(m.pipe_cu_h, RAD_MEM_HOST_PINNED);
+            m.pipe_cu_h = nullptr;
+            m.pipe_cu_tried = false;
+            CHECK(kv > 0);
+            CHECK_EQ(e_ar + e_rs, (int64_t)1);
+            CHECK_EQ(e_rs, (int64_t)0);   /* the reduce-scatter only in MSP's four-piece form, never asked here at 3072 x two pieces */
+            if (arm == 1 || arm == 3 || arm == 4) {
+                const int64_t piece = arm == 4 ? rank : rank / 2;
+                CHECK_EQ(enter_n, (int64_t)2048);
+                CHECK_EQ(enter_at, piece * 2048 * HN);
+                CHECK_EQ(gath_n, (int64_t)2048);
+                CHECK_EQ(gath_at, piece * 2048 * HN);
+                CHECK_EQ(rd_attn, (int64_t)1);
+                CHECK_EQ(rd_at, piece * 2048 * HN);
+                CHECK_EQ(ag, (int64_t)1);
+                CHECK_EQ(ag_n, TT * D);
+                CHECK_EQ(codes, m.hccfg.quant ? TT / 2048 : (int64_t)0);
+            } else {
+                CHECK_EQ(enter_n, TT);
+                CHECK_EQ(gath_n, TT);
+                CHECK_EQ(rd_attn, TT / 2048);
+                CHECK_EQ(ag, (int64_t)0);
+                CHECK_EQ(codes, (int64_t)0);
+            }
+        }
+    }
+    unsetenv("RADIANCE_FN4_MSP2");
+    unsetenv("RADIANCE_FN4_MSP");
+    unsetenv("RADIANCE_FN4_SPSERIAL");
+    unsetenv("RADIANCE_FN4_SPHC");
+}
+
+/* qfn-on-ds lever OMS (Qwen loop round 93, QUEUE Q190; pf_hide bit 16): a trunk prefill step with no logits row skips the output
+ * mixer's read (nothing reads its x: the MTP head gathers the wide stream). Four ranks, a 4,096-row pipelined prefill (SP-hc), each
+ * case against the same step at pf_hide 0: n_out 0 at bit 16 -> no read of m.mixer, every other issue = pf_hide 0's in order;
+ * n_out 1 (the chunk's last row) at bit 16 -> today's list exactly; n_out 0 at pf_hide 0 twice -> the same list (control). */
+TEST(flashnext_oms_skips_the_output_mixer_read_without_a_logits_row) {
+    setenv("RADIANCE_FN4_SPHC", "1", 1);
+    setenv("RADIANCE_FN4_SPSERIAL", "1", 1);
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    for (int rank = 0; rank < 4; ++rank) {
+        RadBuilder b;
+        RadBuildCtx ctx = q4_ctx(rank, 4);
+        ctx.max_tok = 4096;
+        ctx.max_mixed_tok = 2048;
+        REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, &meta, &ctx); }), RAD_OK);
+        qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+        auto mixer_read = [&](rad_op op) { return op && (op == m.mixer.op_read || op == m.mixer.op_read_sp); };
+        auto run = [&](int pfh, bool logits) {
+            qwen4exp_fp8::fn4_sp_flag().store(2);
+            qwen4exp_fp8::fn4_pfh_flag().store(pfh);
+            auto pf = kit(b, {}, { 4096 }, 2048);
+            if (!logits) { pf->b.n_out = 0; pf->b.out_ids = nullptr; }
+            const auto v = run_passes(b, qwen4exp_fp8::step, { pf.get() }, rank, 4);
+            qwen4exp_fp8::fn4_pfh_flag().store(0);
+            qwen4exp_fp8::fn4_sp_flag().store(0);
+            CHECK_PASSES(b, v);
+            CHECK(v[0]->step_fail.empty());
+            std::vector<std::pair<rad_op, int64_t>> lst;
+            for (const RecIssue& i : v[0]->issues) lst.emplace_back(i.op, i.n);
+            rad_dev_free(m.pipe_cu_h, RAD_MEM_HOST_PINNED);
+            m.pipe_cu_h = nullptr;
+            m.pipe_cu_tried = false;
+            return lst;
+        };
+        const auto a0 = run(0, false), a1 = run(0, false), o0 = run(16, false), l0 = run(0, true), l1 = run(16, true);
+        CHECK(a0 == a1);   /* control */
+        CHECK(l0 == l1);   /* a logits row: bit 16 changes nothing */
+        /* o0 = a0 with the output mixer's read pieces taken out: o0 a subsequence of a0, and every issue it lacks a mixer read
+         * (the connections share op handles, so the check is by position, not by counting a handle) */
+        size_t j = 0;
+        std::vector<std::pair<rad_op, int64_t>> gone;
+        for (const auto& x : a0) { if (j < o0.size() && x == o0[j]) ++j; else gone.push_back(x); }
+        CHECK_EQ(j, o0.size());
+        CHECK(gone.size() >= 2);           /* the output mixer's two read pieces today */
+        for (const auto& x : gone) CHECK(mixer_read(x.first));
+        CHECK(a0.size() == o0.size() + gone.size());
+    }
+    unsetenv("RADIANCE_FN4_SPSERIAL");
+    unsetenv("RADIANCE_FN4_SPHC");
+}
+
 /* qfn-on-ds lever MTD (Qwen loop round 45, QUEUE Q85; fn4 switch mtp_dec 0..3, RADIANCE_FN4_MTP_DEC): the MTP head's draft passes
  * in the trunk's decode forms. Flash-Next with E4M3 mixing and EXL3 experts, RADIANCE_FN4_BIDEC=1 and RADIANCE_FN4_X3GD_HI=32 at
  * declare, exl3_gd 1, four ranks: a 20-sequence decode step (one row each) with its history pass (20 rows, round 1 on every

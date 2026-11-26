@@ -1069,7 +1069,9 @@
  *                   form's played 4,096-row pieces): 16.2, 17.3, 16.1 and 11.8 ms of the 85.7 ms of collectives exposed a
  *                   ~480-ms pass sit at these four places. Issue order and lane-0 waits only: the same ops over the same
  *                   operands (arch_test flashnext_pfh_*: no race, lane 1's list = today's, lane 0's a reorder of disjoint ops).
- *                   0 today, 1..15 the bits                                                                RADIANCE_FN4_PF_HIDE
+ *                   bit 16 (lever OMS, Qwen loop round 93): a trunk step with no logits row skips the output mixer's read
+ *                   (nothing reads its x: the MTP head gathers the wide stream); dead work only.
+ *                   0 today, 1..31 the bits                                                                RADIANCE_FN4_PF_HIDE
  *
  * Start-time only (not switches): RADIANCE_FN4_HC_SS=1 (qwen4exp declares the hc_write -> hc_read scale buffer),
  * RADIANCE_FN4_CHAIN=1 (qwen4exp's probe says chained launches pay, so the core turns them on at bring-up).
