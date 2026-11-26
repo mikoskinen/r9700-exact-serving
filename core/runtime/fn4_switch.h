@@ -472,6 +472,9 @@
  *                   0 = the shared budget (one ~1.1k newcomer a BG step), 256 .. 65536 rows a BG lane's inbox (lane_split_bg's
  *                   cap); starts at the env's; taken only with a BG lane (else 0). With ds41_bi 7 (PMM) a batched BG step runs its
  *                   newcomers' routed MoE as one pass a layer. Exact: multi-prefill steps are one process's (lever NOA / P23).
+ *                   + 1048576 x K (tp8 loop D146, lever BGC; K 1 .. 8; rows 0 = the shared budget): while K or more BG lanes are
+ *                   busy, a lent newcomer tries the busy BG lanes first (idle ones only when no busy one has room / the join
+ *                   window), so the newcomers that arrive during a BG step ride the next BG pass together (LaneSet::bg_coal).
  *   pp_bg_join_ms   engine, the leader (tp8 loop P23s; 89): RADIANCE_PP_BG_JOIN_MS in process, 0 (off) or 1 .. 60000; with pp_bg_room.
  *   ds41_twin       deepseek41 (tp8 loop P30t; 90, after pp_bg_join_ms): mask + 256 x rows -- the twin classes (1 attn_q_a +
  *                   attn_kv, 2 attn_q_b, 4 attn_output_a + _b, 8 engram_kv, 16 the shared expert, 32 other) whose IQR twin ('<name>#pf' in the weight

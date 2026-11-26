@@ -70,7 +70,11 @@ void LaneSet::init(std::vector<Scheduler*> lanes) {
     if (const char* br = std::getenv("RADIANCE_PP_BG_ROOM"); br && *br) {   /* tp8 loop P23 */
         char* end = nullptr;
         const long long v = std::strtoll(br, &end, 10);
-        bg_room_ = end && !*end && v >= 256 && v <= 65536 ? (int64_t)v : 0;
+        /* tp8 loop D146 (lever BGC): + 1048576 x K (K 1 .. 8) on the rows (0 or 256 .. 65536) */
+        const long long rows = v % kBgCoalUnit, k = v / kBgCoalUnit;
+        const bool ok = end && !*end && v > 0 && (rows == 0 || (rows >= 256 && rows <= 65536)) && k >= 0 && k <= 8 && (rows || k);
+        bg_room_ = ok ? (int64_t)rows : 0;
+        bg_coal_ = ok ? (int)k : 0;
     }
     if (const char* bj = std::getenv("RADIANCE_PP_BG_JOIN_MS"); bj && *bj) {   /* tp8 loop P23b */
         char* end = nullptr;
@@ -1784,6 +1788,27 @@ bool Scheduler::lane_split_bg(StepEntry& e, int* why) {
     std::vector<int> bgo;
     for (int l : order)   /* tp8 loop D137 (BGN, fn4 pp_long_bg + 16384): only the first N BG lanes */
         if ((lanes_->is_bg(l) && lanes_->bg_usable(l)) || lanes_->relay_bg(l)) bgo.push_back(l);   /* tp8 MERGE bit 32: a relay lane after the idle BG lanes */
+    /* tp8 loop D146 (lever BGC, pp_bg_room + 1048576 x K): while K or more BG lanes are busy, the busy ones first (their planning
+     * order kept: the oldest step first), so this newcomer rides a BG pass that other newcomers ride too; with P23b's join window
+     * a busy lane whose step in flight is not predicted to commit within it stays behind the idle ones (as today) */
+    bool bgc = false;
+    if (const int K = lanes_->bg_coal(); K > 0 && bgo.size() >= 2 && !lanes_->bg_split()) {
+        int busy = 0;
+        for (int l : bgo)
+            if (lanes_->is_bg(l) && !lanes_->bg_idle_locked(l)) ++busy;
+        if (busy >= K) {
+            const int64_t jus = lanes_->bg_join_ms() * 1000, now_c = jus > 0 ? mono_us() : 0;
+            auto first = [&](int l) {
+                if (!lanes_->is_bg(l) || lanes_->bg_idle_locked(l)) return false;
+                if (jus <= 0) return true;
+                const int64_t rem = lanes_->bg_remaining_us_locked(l, now_c);
+                return rem <= jus;   /* -1: no measurement yet; 0: only an inbox, no step in flight */
+            };
+            std::stable_partition(bgo.begin(), bgo.end(), first);
+            bgc = true;
+            lanes_->note_bgc_locked(LaneSet::kBgcPlans);
+        }
+    }
     /* tp8 dev M8 (RADIANCE_PP_BG_SPLIT=1, two BG lanes or more): the entry cut at the 512-grid point nearest its middle (>= 128
      * rows a side: M5b's cut, answer-neutral by the cards' lq21 lid576), the first piece to the first BG lane in the order with
      * room, the rest (its first token, the snapshot when it lies there) to a later one: piece 1's leader tail runs beside piece
@@ -1820,6 +1845,8 @@ bool Scheduler::lane_split_bg(StepEntry& e, int* why) {
     if (!x)
         for (int l : bgo)
             if (room(l, n)) { to = l; break; }
+    if (bgc && to >= 0)   /* tp8 loop D146: where the newcomer went under BGC */
+        lanes_->note_bgc_locked(lanes_->is_bg(to) && !lanes_->bg_idle_locked(to) ? LaneSet::kBgcBusy : LaneSet::kBgcIdle);
     if (to < 0) {
         lanes_->note_bg_skip_locked(!bgo.empty() ? LaneSet::kBgRoom : LaneSet::kBgOrder);
         if (why) *why = !bgo.empty() ? LaneSet::kBgRoom : LaneSet::kBgOrder;

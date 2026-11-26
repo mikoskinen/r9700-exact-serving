@@ -234,7 +234,29 @@ public:
      * a layer for all of them) instead of running at home as MIXED steps. A step of several sequences above the shared budget is
      * what lever NOA plans on one machine. 0 (unset): the shared budget, today. bg_room_cap(base) = the cap lane_split_bg uses. */
     int64_t bg_room() const { return bg_lane() >= 0 ? bg_room_ : 0; }
-    void set_bg_room(int64_t rows) { bg_room_ = rows > 0 ? rows : 0; }
+    /* tp8 loop D146 (lever BGC): the room's value may carry + kBgCoalUnit x K (K = 1 .. 8, the field above 2^20); the rows below it */
+    static constexpr int64_t kBgCoalUnit = 1048576;
+    void set_bg_room(int64_t v) {
+        const int64_t rows = v > 0 ? v % kBgCoalUnit : 0, k = v > 0 ? v / kBgCoalUnit : 0;
+        bg_room_ = rows > 0 ? rows : 0;
+        bg_coal_ = k >= 1 && k <= 8 ? (int)k : 0;
+    }
+    /* tp8 loop D146 (lever BGC = RADIANCE_PP_BG_ROOM / fn4 pp_bg_room + 1048576 x K, K = 1 .. 8; with BG lanes): while K or more BG
+     * lanes are BUSY (a step in flight or pieces in the inbox: not bg_idle_locked), a lent newcomer (lane_split_bg's whole M8 lend)
+     * tries the busy BG lanes FIRST -- in the planning order, the oldest step first -- and an idle one only when no busy one has
+     * room (the BG room, or the shared budget without one; P23b's join window, when set, bounds the wait for the step in flight).
+     * Newcomers that arrive while a BG step runs then ride the next BG pass together: a pass's expert bytes are ~fixed from ~160
+     * rows (>= 92 % of the experts routed), so on the MXFP4 pair (pooled experts staged / read over PCIe) a second newcomer in the
+     * pass costs its compute only. LBG / LBP walks and the cold chunks keep taking IDLE BG lanes as before. Which step a newcomer
+     * rides only (rule A; multi-newcomer BG steps = P23 / NOA's exact form). 0 (today): idle BG lanes first. Not with
+     * RADIANCE_PP_BG_SPLIT / pp_bg_split (the split takes two lanes). */
+    int  bg_coal() const { return bg_lane() >= 0 ? bg_coal_ : 0; }
+    /* the switch's value: the rows + kBgCoalUnit x K */
+    int64_t bg_room_value() const { return bg_room() + kBgCoalUnit * (int64_t)bg_coal(); }
+    /* its counts: plans where BGC put the busy BG lanes first, newcomers then lent to a busy BG lane / to an idle one (no busy lane
+     * had room or the join window refused) */
+    enum { kBgcPlans, kBgcBusy, kBgcIdle, kBgcN };
+    void note_bgc_locked(int which) { if (which >= 0 && which < kBgcN) ++bgc_[which]; }
     int64_t bg_room_cap(int64_t base, int64_t max_tok) const {
         return bg_room() > 0 ? std::max(base, std::min(bg_room(), max_tok)) : base;
     }
@@ -252,7 +274,7 @@ public:
      * flight is predicted to commit within N ms -- its rows x the BG steps' measured us a row (plan to commit, a running mean) --
      * else it runs at home as today, so a batch never makes a newcomer wait out a long BG step. No measurement yet, or no step in
      * flight: it joins (P23's rule). 0 (unset): P23 as it is. */
-    int64_t bg_join_ms() const { return bg_room() > 0 ? bg_join_ms_ : 0; }
+    int64_t bg_join_ms() const { return bg_room() > 0 || bg_coal() > 0 ? bg_join_ms_ : 0; }   /* D146: with BGC too */
     void set_bg_join_ms(int64_t ms) { bg_join_ms_ = ms > 0 ? ms : 0; }
     /* a BG lane took its inbox (`rows`) into a step at `now_us` / committed that step */
     void note_bg_take_locked(int lane, int64_t rows, int64_t now_us) {
@@ -468,6 +490,7 @@ public:
         /* tp8 loop P23b: newcomers past the shared room that joined a busy BG lane / were sent home by RADIANCE_PP_BG_JOIN_MS, the
          * BG steps' measured us a row (x 100) */
         int64_t bg_join_yes = 0, bg_join_no = 0, bg_us_row_x100 = 0;
+        int64_t bgc[kBgcN] = {};   /* tp8 loop D146 (lever BGC): note_bgc_locked's counts */
         int64_t long_bg = 0, long_bg_rows = 0, long_held = 0, long_home = 0;   /* tp8 loop P59b (lever LBG) */
         int64_t lbt_planned = 0, lbt_lent = 0, lbt_none = 0, lbt_pieces = 0, lbt_rows = 0;   /* tp8 loop R79 (lever LBT) */
         int64_t lbw_pieces = 0, lbw_rows = 0, lbw_wide = 0;   /* tp8 loop P79b (lever LBW): span pieces, rows, wider than the shared budget */
@@ -523,6 +546,7 @@ public:
         c.bg_join_yes = bg_join_yes_;
         c.bg_join_no = bg_join_no_;
         c.bg_us_row_x100 = (int64_t)(bg_us_row_ * 100.0);
+        for (int k = 0; k < kBgcN; ++k) c.bgc[k] = bgc_[k];
         c.long_bg = long_bg_n_;
         c.long_bg_rows = long_bg_rows_;
         c.long_held = long_held_;
@@ -626,6 +650,8 @@ private:
     std::vector<int64_t> lent_to_;          /* tp8 loop D137: counted lends by the lane that took them */
     mutable std::atomic<bool> bgn_seen_{ false };   /* tp8 loop D137: BGN set at a lend path once */
     int64_t bg_join_ms_ = 0;                /* RADIANCE_PP_BG_JOIN_MS (bg_join_ms, tp8 loop P23b) */
+    int     bg_coal_ = 0;                   /* RADIANCE_PP_BG_ROOM's + 1048576 x K (bg_coal, tp8 loop D146, lever BGC) */
+    int64_t bgc_[kBgcN] = {};
     std::vector<int64_t> bgt0_, bgrows_;    /* a BG lane's step in flight: when it took its inbox, its rows */
     double  bg_us_row_ = 0.0;
     int64_t bg_us_row_n_ = 0, bg_join_yes_ = 0, bg_join_no_ = 0;
