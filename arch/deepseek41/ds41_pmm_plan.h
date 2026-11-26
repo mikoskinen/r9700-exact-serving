@@ -21,6 +21,7 @@
 #define RAD_ARCH_DS41_PMM_PLAN_H
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <vector>
 
@@ -65,6 +66,24 @@ inline int64_t plan(const std::vector<Seg>& sg, int64_t piece, bool pmm, bool ke
         for (int64_t a = 0; a < s.n; a += piece) out.push_back(Pass{ s.r0 + a, std::min(piece, s.n - a), 0, 1 });
     }
     return merged;
+}
+
+/* lever SPM (tp8 loop D150, DECODE round 121; ds41_bi 7 + 16 + 32): may a step of several prompt segments plan its layers
+ * sequence-parallel as a lone prompt's (deepseek41 sp_pass)? Two or more segments, none decode, each >= pmm_min rows, consecutive
+ * from row 0 to T, one twin decision (every n >= twin_rows, or none) -- then the SP layer's ONE MoE pass over [0, T) is PMT's
+ * joined pass and its TwinScope takes the smallest segment's rows (*min_n). A lone segment is the existing SP rule, not this one. */
+inline bool spm_ok(const std::vector<Seg>& sg, int64_t T, int64_t pmm_min, int64_t twin_rows, int64_t* min_n) {
+    if (sg.size() < 2) return false;
+    int64_t at = 0, mn = INT64_MAX;
+    const bool tw = sg.front().n >= twin_rows;
+    for (const Seg& s : sg) {
+        if (s.dec || s.n < pmm_min || s.r0 != at || (s.n >= twin_rows) != tw) return false;
+        at += s.n;
+        mn = std::min(mn, s.n);
+    }
+    if (at != T) return false;
+    if (min_n) *min_n = mn;
+    return true;
 }
 
 }   // namespace ds41pmm

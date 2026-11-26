@@ -3067,6 +3067,16 @@ static bool bi_pmm(int v) { return v == 7; }
 static constexpr int kBiPmt = 16;
 static bool pmt_live() { return bi_pmm(bi_now()) && (g_sw_bi.load(std::memory_order_relaxed) & kBiPmt) != 0; }
 static std::atomic<long long> g_pmt_twin{0};   /* lever PMT: joined passes that took the shared arm's twin (layer 0) */
+/* lever SPM (tp8 loop D150, DECODE round 121): ds41_bi 7 + 16 + 32 (55; 63 with BIW) = PMT + a step of several prompt segments
+ * (each >= kPmmMin rows, consecutive over [0, T), one twin decision: ds41pmm::spm_ok) plans its layers SEQUENCE-PARALLEL as a
+ * lone prompt does (tp8 loop P20 / P25 / P26: each rank its quarter of the rows for the row-wise ops, every per-sequence op
+ * after the gathers over [0, T) by segment as today), its SP layers' MoE ONE pass over [0, T) = PMT's joined pass. A PSK layer
+ * is SP only where every segment's cone keeps all its rows (P25b / P25c per segment). Exact (rule A vs ds41_bi 6 / 23): an SP
+ * row's bytes are its non-SP bytes (P20), with_rows' quarter ops are row-wise (pseudo-segment of cur->front(): GEMMs, norms,
+ * mhc, quantisers, the Engram lookup by precomputed ids), the MoE as PMT. 7 + 16 keeps PMT alone; 32 without 16 is refused. */
+static constexpr int kBiSpm = 32;
+static bool spm_live() { return pmt_live() && (g_sw_bi.load(std::memory_order_relaxed) & kBiSpm) != 0; }
+static std::atomic<long long> g_spm_steps{0}, g_spm_prompts{0};   /* lever SPM: multi-prompt steps planned SP (rank 0's) */
 static std::atomic<long long> g_pmm_steps{0}, g_pmm_merged{0};   /* lever PMM: steps with a merged pass; passes saved (layer 0) */
 static constexpr int64_t kBiBand = 48;   /* gemm_nt_ggml / attn_sparse_sink / index_score: the decode band's top */
 static constexpr int64_t kBiNorm = 32;   /* the fused norms: r4d_act_threads' 1024-thread width up to this many rows */
@@ -3906,6 +3916,9 @@ extern "C" int rad_fn4_accepts(const char* name, int value) {
                 g_sw_biw_ok.load(std::memory_order_relaxed)) ||   /* + 8: lever BIW (with BI on, a twin declared) */
                (value == 7 + kBiPmt && g_sw_bi_ok.load(std::memory_order_relaxed)) ||   /* lever PMT: PMM + the twins kept */
                (value == 7 + 8 + kBiPmt && g_sw_bi_ok.load(std::memory_order_relaxed) &&
+                g_sw_biw_ok.load(std::memory_order_relaxed)) ||
+               (value == 7 + kBiPmt + kBiSpm && g_sw_bi_ok.load(std::memory_order_relaxed)) ||   /* lever SPM (D150) */
+               (value == 7 + 8 + kBiPmt + kBiSpm && g_sw_bi_ok.load(std::memory_order_relaxed) &&
                 g_sw_biw_ok.load(std::memory_order_relaxed)) ? 1 : -1;
     if (!std::strcmp(name, "ds41_psk"))   /* 4 (lever PSK-CR): tail-only anchors, design 2 here */
         return value == 0 || (value == 1 && g_sw_psk_ok.load(std::memory_order_relaxed)) ||
@@ -12935,8 +12948,18 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
     const bool sp_segp = sp_seg > 0 && t_seg && part == RAD_PP_PART_SEG && m.pp && m.pp_rank == 1;
     /* tp8 loop D40: a leader HEAD segment with the engine's SP word plans the whole head [0, h) (P25's rule on the leader) */
     const bool sp_lsegp = m.sp_lseg && t_lsp && t_seg && part == RAD_PP_PART_HEAD && m.pp && m.pp_rank == 0 && !t_band;
-    const bool sp_pass = m.sphc > 0 && T >= sp_thr && (T + 3) / 4 * 4 <= g.max_tok && sg.size() == 1 && !sg[0].dec &&
-                         sg[0].r0 == 0 && sg[0].n == T && (sp_segp || sp_lsegp || (!t_seg && part != RAD_PP_PART_SEG)) &&
+    /* lever SPM (tp8 loop D150): several prompt segments over [0, T) plan as one lone prompt */
+    int64_t spm_min = 0;
+    bool spm = false;
+    if (spm_live() && sg.size() >= 2) {
+        static thread_local std::vector<ds41pmm::Seg> spm_sg;
+        spm_sg.clear();
+        for (const BiSeg& s : sg) spm_sg.push_back(ds41pmm::Seg{ s.r0, s.n, s.dec });
+        spm = ds41pmm::spm_ok(spm_sg, T, kPmmMin, twin_rows_now(), &spm_min);
+    }
+    const bool sp_pass = m.sphc > 0 && T >= sp_thr && (T + 3) / 4 * 4 <= g.max_tok &&
+                         ((sg.size() == 1 && !sg[0].dec && sg[0].r0 == 0 && sg[0].n == T) || spm) &&
+                         (sp_segp || sp_lsegp || (!t_seg && part != RAD_PP_PART_SEG)) &&
                          !(batch->n_mm_rows > 0 && batch->mm_rows) && !m.bt.on &&
                          !m.zero && !t_band &&   /* tp8 loop P28: a band pass runs whole-row forms */
                          !(t_tband && m.pp_rank == 0);   /* tp8 loop D39: so does a tail band pass's leader tail (from t - j) */
@@ -12950,8 +12973,16 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
     const bool sp_lonep = splone_now(m) && !t_seg && part != RAD_PP_PART_SEG && m.pp && m.pp_rank == 1;
     const auto sp_may_cut = [&](int l) {
         if (!may_cut(l)) return false;
-        if (!((sp_segp && sp_seg >= 3) || sp_lonep) || cr_any || sg.size() != 1 || sg[0].dec || l < m.psk_first) return true;
+        if (!((sp_segp && sp_seg >= 3) || sp_lonep) || cr_any || (sg.size() != 1 && !spm) || (!spm && sg[0].dec) ||
+            l < m.psk_first)
+            return true;
         if (l20_on && l == m.psk_l20 && !cr_all) return true;
+        if (spm) {   /* lever SPM: every prompt's cone keeps all its rows (its ahead indexed as the cut below indexes it) */
+            size_t ip = 0;
+            for (const BiSeg& s : sg)
+                if (psk_rows(psk_cone(c.n_layer, c.window, l), psk_ahead(hint, ip++), s.n) < s.n) return true;
+            return false;
+        }
         return psk_rows(psk_cone(c.n_layer, c.window, l), psk_ahead(hint, 0), sg[0].n) < sg[0].n;
     };
     const int64_t spq = (T + 3) / 4;
@@ -12986,6 +13017,19 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                         !mo.op_shared_ar && !mo.op_combine && !mo.op_add && mo.issues_ar(T, T);
         }
         ds41sp::plan(spl, spv);
+        /* lever SPM (tp8 loop D150): its own line, rank 0, the first and every 256th multi-prompt pass planned SP */
+        if (spm && rad_rank(x) == 0) {
+            int nsp = 0;
+            for (uint8_t v : spv) nsp += v != 0;
+            const long long n = g_spm_steps.fetch_add(1, std::memory_order_relaxed) + 1;
+            const long long np = g_spm_prompts.fetch_add((long long)sg.size(), std::memory_order_relaxed) + (long long)sg.size();
+            if (n == 1 || n % 256 == 0)
+                fprintf(stderr, "radiance: deepseek41: lever SPM (ds41_bi %d, tp8 loop D150): %lld multi-prompt passes planned "
+                                "sequence-parallel (%lld prompts); this one step %d, %zu prompts, %lld rows (smallest %lld), %d SP layers, "
+                                "part %d\n",
+                        g_sw_bi.load(std::memory_order_relaxed), n, np, batch->step, sg.size(), (long long)T, (long long)spm_min,
+                        nsp, (int)part);
+        }
         /* tp8 loop P41 step 4: a reverse pass's leader key-chain layer l after an SP layer l - 1 whose X1 left row-sharded: its
          * collapse + norm over this rank's quarter (issued at l - 1's end as the plan has it), q_a / kv over the quarter and
          * gathered (P26) or xn gathered, then the window keys over every row -- no stream's gather */
@@ -14284,7 +14328,8 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
             /* tp8 loop P20: the MoE over every row as the pass issues it (one pass from row 0: router, experts, shared arm,
              * gather), its all-reduce's first half by the plugin -- this rank's quarter of the delta */
             {
-                const TwinScope tws(sg.size() == 1 && !sg[0].dec, T);   /* tp8 loop P30t: the lone prompt segment's pass */
+                /* tp8 loop P30t: the lone prompt segment's pass; lever SPM: PMT's joined pass (the smallest prompt's rows) */
+                const TwinScope tws(spm || (sg.size() == 1 && !sg[0].dec), spm ? spm_min : T);
                 L.moe.pass(x, T, 0, T, false, nullptr);
             }
             pfl.sub2(l, ds41pfl::kGG);   /* tp8 loop P53: g = the MoE's reduce-scatter (an SP layer) */
