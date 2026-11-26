@@ -36,6 +36,7 @@
 #include "heat.h"
 #include "planner.h"
 #include "residency_iface.h"
+#include "prb_window.h"   /* prefill15 T2 */
 
 #include <algorithm>
 #include <atomic>
@@ -753,6 +754,12 @@ public:
      * marks have passed and the backend timed them (-1 once if it could not time them); a later swap before the read
      * replaces the marks. */
     int      prb_copy_time(float* ms, int64_t* bytes);   /* 1 read, 0 not yet (or no swap to read), -1 landed but not timed */
+    /* prefill15 T2 (RADIANCE_PP_PRB_WINDOW, core/place/prb_window.h; default off): with prb_window_on(true) each prompt_swap that
+     * copies something also records card-local marks -- g on the compute stream at its gate, c0 / c1 and one a layer list on the
+     * transfer stream -- and prb_window_take hands them over once (the caller owns and destroys the events). Marks only: the copies,
+     * their order, the events and the placement are the same with it on or off. */
+    void     prb_window_on(bool on) { prbw_on_ = on; }
+    bool     prb_window_take(PrbWin* out);
 
     /* Where a unit's bytes are right now, as a device-visible address, or null for a file-tier
      * unit that has not been staged. */
@@ -1136,6 +1143,9 @@ private:
     RadEvent              prb_t0_ = nullptr, prb_t1_ = nullptr;   /* lever PIE: the last swap's copy marks */
     int64_t               prb_t_bytes_ = 0;
     bool                  prb_t_live_ = false;
+    bool                  prbw_on_ = false;    /* prefill15 T2 */
+    bool                  prbw_ready_ = false;
+    PrbWin                prbw_;
     std::vector<RadEvent> prb_pending_;   /* a unit's PRB copy event until prb_settle saw it pass (republish keeps it) */
     /* Lever Z0-W (draft_w_setup). */
     struct DwStretch { char* dev = nullptr; int64_t bytes = 0; void* host = nullptr; };

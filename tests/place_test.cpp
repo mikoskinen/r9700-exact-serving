@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -3516,6 +3517,142 @@ TEST(lever_pwd_prompt_swap_events_are_pass_stable_and_the_serial_moves) {
     CHECK(r.bytes_ok());
     CHECK(r.disjoint());
 }
+/* prefill15 T2 (RADIANCE_PP_PRB_WINDOW, core/place/prb_window.h): with Mover::prb_window_on(true) a swap that copies hands over ONE window
+ * -- the compute-stream mark at its gate, the transfer-stream marks after the gate / each layer list / the last list, the layers in
+ * the swap's order with the residency's own layer events -- and the same swap with it off (a second rig, the same plan) places the
+ * same units on the card (tiers, residency, the swap's counts and bytes; each rig's units read their own bytes) and hands over none; the marks land in order on the card clock (gate <= c0 <= each layer's done <= c1); the line's
+ * text from given ms; the switch's values. */
+TEST(prefill15_t2_window_marks_each_copied_layer_and_changes_no_placement) {
+    PrbRig a, c;   /* a: window off, c: on -- the same plan */
+    REQUIRE(a.plan.dynamic);
+    CHECK_OK(a.build());
+    CHECK_OK(c.build());
+    REQUIRE(a.m.prb_keep() && c.m.prb_keep());
+    c.m.prb_window_on(true);
+    auto lists = [](PrbRig& r, std::vector<int32_t>* in, std::vector<int32_t>* out) {
+        std::vector<int32_t> other;
+        for (int32_t u : r.units) {
+            const MoveUnit& mu = r.plan.units[(size_t)u];
+            if (mu.layer < PrbRig::kB && r.m.prb_pooled(u)) in->push_back(u);
+            if (mu.layer >= PrbRig::kB && r.m.prb_resident(u)) other.push_back(u);
+        }
+        out->assign(other.begin(), other.begin() + (ptrdiff_t)std::min(other.size(), in->size()));
+    };
+    std::vector<int32_t> ia, oa, ic, oc;
+    lists(a, &ia, &oa);
+    lists(c, &ic, &oc);
+    REQUIRE(!ia.empty());
+    CHECK(ia == ic);
+    CHECK(oa == oc);
+    for (int k = 0; k < 3; ++k) {
+        int64_t pa = 0, ba = 0, pc = 0, bc = 0;
+        a.work.run(a.compute);
+        c.work.run(c.compute);
+        CHECK_OK(a.m.prompt_swap(k % 2 ? oa : ia, k % 2 ? ia : oa, &a.h, &pa, &ba));
+        CHECK_OK(c.m.prompt_swap(k % 2 ? oc : ic, k % 2 ? ic : oc, &c.h, &pc, &bc));
+        CHECK_EQ(pa, pc);
+        CHECK_EQ(ba, bc);
+        PrbWin wa, wc;
+        CHECK(!a.m.prb_window_take(&wa));   /* off: none */
+        REQUIRE(c.m.prb_window_take(&wc));
+        PrbWin again;
+        CHECK(!c.m.prb_window_take(&again));   /* once */
+        CHECK(a.bytes_ok());   /* every unit reads its own bytes where it is published */
+        CHECK(c.bytes_ok());
+        CHECK(a.disjoint());
+        CHECK(c.disjoint());
+        for (int32_t u : a.units) CHECK(a.h.tier(u) == c.h.tier(u));
+        for (int32_t u : a.units) CHECK(a.m.prb_resident(u) == c.m.prb_resident(u));
+        CHECK(a.resident() == c.resident());
+        /* the window: the swap's bytes, one layer entry a copied layer in order, each the residency's event of that layer */
+        CHECK_EQ(wc.units, pc);
+        CHECK_EQ(wc.bytes, bc);
+        REQUIRE(wc.g && wc.c0 && wc.c1);
+        std::set<int32_t> layers;
+        for (int32_t u : (k % 2 ? oc : ic)) layers.insert(c.plan.units[(size_t)u].layer);
+        CHECK_EQ(wc.layers.size(), layers.size());
+        int32_t prev = INT32_MIN;
+        rad::ResidencyTable* res = c.m.residency();
+        for (const PrbWinLayer& l : wc.layers) {
+            CHECK(l.layer > prev);
+            prev = l.layer;
+            CHECK(l.done != nullptr);
+            bool named = false;
+            for (int32_t u : (k % 2 ? oc : ic))
+                if (c.plan.units[(size_t)u].layer == l.layer) {
+                    const rad::WeightSlot* sl = res->lookup(c.plan.units[(size_t)u].weights.front());
+                    named = named || (sl && sl->ready == l.res_ev);
+                }
+            CHECK(named);
+        }
+        /* landed: in order on the card clock */
+        rad_stream_sync(c.compute);
+        rad_stream_sync(c.m.transfer_stream());
+        float t0 = -1, t1 = -1;
+        CHECK_EQ(rad_event_query(wc.c1), 1);
+        CHECK_EQ(rad_event_elapsed_ms(wc.g, wc.c0, &t0), 0);
+        CHECK_EQ(rad_event_elapsed_ms(wc.g, wc.c1, &t1), 0);
+        CHECK(t1 >= t0);
+        float last = t0;
+        for (const PrbWinLayer& l : wc.layers) {
+            float t = -1;
+            CHECK_EQ(rad_event_elapsed_ms(wc.g, l.done, &t), 0);
+            CHECK(t >= last - 0.001f);
+            CHECK(t <= t1 + 0.001f);
+            last = t;
+        }
+        for (RadEvent e : { wc.g, wc.c0, wc.c1 }) rad_event_destroy(e);
+        for (const PrbWinLayer& l : wc.layers) rad_event_destroy(l.done);
+        a.m.prb_settle();
+        c.m.prb_settle();
+    }
+    /* the line from given ms */
+    PrbWin w;
+    w.what = "enter";
+    w.step = 7;
+    w.units = 3;
+    w.bytes = 3ll << 30;
+    w.layers = { PrbWinLayer{ 0, nullptr, nullptr }, PrbWinLayer{ 1, nullptr, nullptr } };
+    PrbWinPass p;
+    p.step = 7;
+    p.n_tok = 2048;
+    p.pos0 = 0;
+    PrbWinPass p2;
+    p2.step = 8;
+    p2.n_tok = 2048;
+    p2.pos0 = 2048;
+    w.passes = { p, p2 };
+    PrbWinMs m;
+    m.c0 = 0.5f;
+    m.c1 = 100.5f;
+    m.done = { 50.0f, 100.0f };
+    PrbWinMs::Pass q;
+    q.b = 0.0f;
+    q.e = 130.0f;
+    q.waits = { { 0, { 10.0f, 40.0f } }, { 1, { 60.0f, 40.0f } } };
+    PrbWinMs::Pass q2;
+    q2.b = 130.0f;
+    q2.e = 160.0f;
+    m.passes = { q, q2 };
+    const std::string t = prb_win_text(2, w, m);
+    CHECK(t.find("PRB window (RADIANCE_PP_PRB_WINDOW, prefill15 T2): rank 2 enter at step 7: 3.000 GiB, 3 units, 2 layers; card ms from the "
+                 "swap's compute mark: copies +0.5 .. +100.5 (100.0 ms, 32.2 GB/s); layer copies done: 0 +50.0, 1 +100.0; passes: "
+                 "[step 7, 2048 rows @0 +0.0 .. +130.0 (130.0 ms); waited 80.0 ms on 2 layer copies: 0 +10.0 40.0, 1 +60.0 40.0], "
+                 "[step 8, 2048 rows @2048 +130.0 .. +160.0 (30.0 ms); waited 0.0 ms on 0 layer copies]") != std::string::npos);
+    bool bad = false;
+    CHECK_EQ(prb_window_passes(nullptr, &bad), 0);
+    CHECK_EQ(prb_window_passes("0", &bad), 0);
+    CHECK(!bad);
+    CHECK_EQ(prb_window_passes("1", &bad), 24);
+    CHECK_EQ(prb_window_passes("on", &bad), 24);
+    CHECK_EQ(prb_window_passes("40", &bad), 40);
+    CHECK(!bad);
+    CHECK_EQ(prb_window_passes("257", &bad), 0);
+    CHECK(bad);
+    CHECK_EQ(prb_window_passes("x", &bad), 0);
+    CHECK(bad);
+}
+
 TEST(lever_prb_without_trunk_keep_refuses_and_moves_nothing) {
     PrbRig r;
     REQUIRE(r.plan.dynamic);

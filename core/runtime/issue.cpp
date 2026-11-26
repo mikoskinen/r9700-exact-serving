@@ -152,6 +152,18 @@ static inline bool byte_delta(int bits, int64_t elems, int64_t* out) {
     return true;
 }
 
+/* prefill15 T2: a card-local event for the wait marks, from the armed pool or new */
+RadEvent Ctx::prbw_ev() {
+    if (!prbw_pool_) return nullptr;
+    if (!prbw_pool_->empty()) {
+        RadEvent e = prbw_pool_->back();
+        prbw_pool_->pop_back();
+        return e;
+    }
+    RadEvent e = nullptr;
+    return rad_event_create_local(&e) >= 0 ? e : nullptr;
+}
+
 void* Ctx::resolve_weight(rad_weight w) {
     /* The template carries WeightInfo::ptr, refreshed between steps after a move. In the
      * all-in-VRAM case that is the answer. */
@@ -192,7 +204,26 @@ void* Ctx::resolve_weight(rad_weight w) {
                 /* Kept out of a recording: it orders every later play too, and moving a weight a
                  * pass names directly re-keys the pass. */
                 if (rec_) tape_pause(true);
+                /* prefill15 T2 (RADIANCE_PP_PRB_WINDOW): the first wait of this pass on a pass-stable event gets a mark each side */
+                RadEvent wpre = nullptr;
+                if (prbw_pool_ && !rec_ && residency_->stable_serial(s->ready) != 0) {
+                    bool seen = false;
+                    for (const PrbwWait& x : prbw_waits_) seen = seen || x.res_ev == s->ready;
+                    if (!seen && (wpre = prbw_ev()) != nullptr && rad_event_record(wpre, cur_stream()) < 0) {
+                        prbw_pool_->push_back(wpre);
+                        wpre = nullptr;
+                    }
+                }
                 rad_event_wait(cur_stream(), s->ready);         /* the stream waits, not the host */
+                if (wpre) {
+                    RadEvent wpost = prbw_ev();
+                    if (wpost && rad_event_record(wpost, cur_stream()) >= 0) {
+                        prbw_waits_.push_back(PrbwWait{ s->ready, wpre, wpost });
+                    } else {
+                        prbw_pool_->push_back(wpre);
+                        if (wpost) prbw_pool_->push_back(wpost);
+                    }
+                }
                 if (rec_) tape_pause(false);
                 if (tev) { tev->push_back(s->ready); ++trb_n_[3]; }
                 if (ss) { pwd_ev_[lane_].push_back(s->ready); ++pwd_n_[0]; }   /* lever PWD */
