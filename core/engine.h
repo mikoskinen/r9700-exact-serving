@@ -1210,6 +1210,10 @@ private:
     void loan_tick(bool idle);
     bool     lending_ = false;
     uint64_t loan_last_ns_ = 0;
+    /* lever KSL (RADIANCE_KVRAM_LEND=1, tp8 loop D138): the KVRAM slot cache lends to the expert slab (one process; some
+     * rank's mover carved slots from it); the free tokens it keeps below the loan */
+    bool     kvram_lend_ = false;
+    int64_t  kvram_lend_keep_ = 0;
     /* Lever DL (place/mover.h, the drafter's lend): RADIANCE_DRAFT_LEND set at start declares it
      * (every drafter unit keeps a host copy; Engine::load_weights); set up in start() once the
      * loans are carved, where `dl_capable_` says whether any rank has a drafter slab to lend. The
