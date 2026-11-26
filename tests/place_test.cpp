@@ -4942,6 +4942,173 @@ TEST(fsa_the_stager_holds_a_split_passes_ahead_layers_across_the_passes_between_
     rad_stream_destroy(compute);
 }
 
+/* tp8 loop D154 (lever FSA): the same claims over 400 random split passes -- 8 layers, a ring of 2.2 .. 4 heaviest layers, the
+ * pass cut into random contiguous segments of 1 .. 3 layers, 0 .. 2 unarmed passes between segments, and now and then (each 1 in 8)
+ * another armed pass at the same ring (a foreign id), a drop_held with the compute stream's wait, or a drop_held for a loan between
+ * them. At every op of a segment the published copies are disjoint and every unit of a layer at its first op is at a copy holding the
+ * pool's bytes, earlier layers home; after every segment's end and in every pass between, every unit is home; a split pass that saw
+ * no withdrawal copies each layer once; nothing stays held after its last segment. */
+TEST(fsa_random_segments_and_passes_between_keep_every_read_on_the_pools_bytes) {
+    Fixture f;
+    const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {emb}, false);
+    constexpr int kL = 8, kE = 8;
+    std::vector<std::vector<rad_weight>> lw(kL);
+    for (int l = 0; l < kL; ++l)
+        for (int e = 0; e < kE; ++e)
+            lw[(size_t)l].push_back(f.weight("blk." + std::to_string(l) + ".ffn_gate_exps." + std::to_string(e) + ".weight",
+                                             1 * MiB, RAD_ACCESS_CONDITIONAL, l, e));
+    for (int l = 0; l < kL; ++l) {
+        f.op("attn" + std::to_string(l), {}, false);
+        f.op("moe" + std::to_string(l), lw[(size_t)l], false);
+    }
+    Config cfg = base_config();
+    cfg.placement = "expert_tiered";
+    cfg.vram_weights_mib = 20;
+    cfg.host_pool_mib = 160;
+    Plan plan;
+    PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+    CHECK_OK(Planner(in).plan(&plan));
+    REQUIRE(plan.dynamic);
+    Mover m;
+    MoverConfig mc;
+    CHECK_OK(m.init(f.prog, plan, mc));
+    RadStream compute = nullptr;
+    CHECK_OK(rad_stream_create(&compute, 0));
+    CHECK_OK(m.bind_compute_stream(compute));
+    std::vector<std::vector<rad_weight>> pw(kL);
+    int64_t most = 0;
+    const int64_t each = align_up(1 * MiB, RAD_ALIGN_UNIT);
+    for (int l = 0; l < kL; ++l) {
+        for (rad_weight w : lw[(size_t)l])
+            if (plan.weight[w].tier == Tier::HostPinned) pw[(size_t)l].push_back(w);
+        REQUIRE(!pw[(size_t)l].empty());
+        most = std::max(most, each * (int64_t)pw[(size_t)l].size());
+    }
+    std::vector<void*> home(f.prog.weights.size(), nullptr);
+    for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w) home[w] = m.residency()->lookup(w)->ptr;
+    uint64_t rng = 0x9e3779b97f4a7c15ull;
+    auto rnd = [&](int n) { rng = rng * 6364136223846793005ull + 1442695040888963407ull; return (int)((rng >> 33) % (uint64_t)n); };
+    int64_t fails = 0, segs_run = 0, between_run = 0, withdrawals = 0, once_passes = 0, op_checks = 0;
+    for (int ringq : { 22, 27, 33, 40 }) {   /* tenths of the heaviest layer */
+        const int64_t ring = most * ringq / 10 / (2 * RAD_ALIGN_UNIT) * (2 * RAD_ALIGN_UNIT);
+        std::vector<char> region((size_t)(2 * ring));
+        char* const low = region.data() + ring;
+        PrefillStager st;
+        CHECK_OK(st.init(f.prog, plan, &m, region.data(), low, ring, 64));
+        REQUIRE(st.enabled());
+        auto in_low = [&](rad_weight w) {
+            const char* p = (const char*)m.residency()->lookup(w)->ptr;
+            return p >= low && p < low + ring;
+        };
+        auto all_home = [&]() {
+            for (int l = 0; l < kL; ++l)
+                for (rad_weight w : pw[(size_t)l])
+                    if (m.residency()->lookup(w)->ptr != home[w]) return false;
+            return true;
+        };
+        RadBatch b{};
+        b.n_tok = 128;
+        RadBatch d{};
+        d.n_tok = 8;
+        for (int pass = 0; pass < 100; ++pass) {
+            const int64_t id = 1 + pass;
+            std::vector<std::pair<int, int>> sg;   /* layer ranges */
+            for (int a = 0; a < kL;) {
+                const int n = std::min(kL - a, 1 + rnd(3));
+                sg.emplace_back(a, a + n);
+                a += n;
+            }
+            const uint64_t sl0 = m.stats().stage_layers;
+            bool withdrawn = false;
+            for (size_t k = 0; k < sg.size(); ++k) {
+                st.set_ring(low);
+                st.set_cont(id, k + 1 < sg.size());
+                if (!st.begin_pass(&b)) ++fails;
+                ++segs_run;
+                const int h0 = k == 0 ? 0 : 1 + 2 * sg[k].first, h1 = 1 + 2 * sg[k].second;
+                for (int h = h0; h < h1; ++h) {
+                    bool resync = false;
+                    CHECK_OK(st.before_op(h, compute, &resync));
+                    std::vector<std::pair<const char*, const char*>> spans;
+                    for (int l = 0; l < kL; ++l)
+                        for (rad_weight w : pw[(size_t)l])
+                            if (in_low(w)) {
+                                const char* p = (const char*)m.residency()->lookup(w)->ptr;
+                                spans.emplace_back(p, p + f.prog.weights[w].logical_bytes);
+                            }
+                    std::sort(spans.begin(), spans.end());
+                    for (size_t i = 1; i < spans.size(); ++i)
+                        if (spans[i].first < spans[i - 1].second) ++fails;
+                    if (h >= 2 && h % 2 == 0) {
+                        const int l = (h - 2) / 2;
+                        for (int q = 0; q < l; ++q)
+                            for (rad_weight w : pw[(size_t)q])
+                                if (in_low(w)) ++fails;
+                        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+                        for (rad_weight w : pw[(size_t)l]) {
+                            ++op_checks;
+                            if (!in_low(w) ||
+                                std::memcmp(m.residency()->lookup(w)->ptr, home[w], (size_t)f.prog.weights[w].logical_bytes) != 0)
+                                ++fails;
+                        }
+                    }
+                    CHECK_OK(st.after_op(h, compute));
+                }
+                CHECK_OK(st.end_pass(compute));
+                if (!all_home()) ++fails;
+                if (k + 1 == sg.size()) break;
+                /* between the segments */
+                const int nb = rnd(3);
+                for (int j = 0; j < nb; ++j) {
+                    st.set_ring(nullptr);
+                    st.set_cont(0, false);
+                    if (st.begin_pass(&d)) ++fails;
+                    ++between_run;
+                    if (!all_home()) ++fails;
+                }
+                const int ev = rnd(8);
+                if (ev == 0 && st.has_held()) {        /* another armed pass at the same ring: it withdraws the held places */
+                    st.set_ring(low);
+                    st.set_cont(100000 + id, false);
+                    if (!st.begin_pass(&b)) ++fails;
+                    if (st.has_held()) ++fails;
+                    bool resync = false;
+                    CHECK_OK(st.before_op(0, compute, &resync));
+                    CHECK_OK(st.after_op(0, compute));
+                    CHECK_OK(st.end_pass(compute));
+                    if (!all_home()) ++fails;
+                    withdrawn = true;
+                    ++withdrawals;
+                } else if (ev == 1 && st.has_held()) {
+                    st.drop_held(compute, false);
+                    withdrawn = true;
+                    ++withdrawals;
+                } else if (ev == 2 && st.has_held()) {
+                    st.drop_held(nullptr, true);
+                    withdrawn = true;
+                    ++withdrawals;
+                }
+                if (!all_home()) ++fails;
+            }
+            if (st.has_held()) ++fails;
+            if (!withdrawn) {
+                ++once_passes;
+                if (m.stats().stage_layers - sl0 != (uint64_t)kL) ++fails;
+            }
+            CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        }
+    }
+    CHECK_EQ(fails, (int64_t)0);
+    CHECK(withdrawals > 0);
+    CHECK(between_run > 0);
+    CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
+    std::printf("    FSA random: %lld segments, %lld passes between, %lld withdrawals, %lld split passes copied each layer once, %lld unit "
+                "reads checked against the pool's bytes, %lld failures\n", (long long)segs_run, (long long)between_run,
+                (long long)withdrawals, (long long)once_passes, (long long)op_checks, (long long)fails);
+    rad_stream_destroy(compute);
+}
+
 /* The next step's first layers and the draft head. Six trunk layers plus a declared draft head's
  * seventh, which is never staged. When the next step continues with a prompt, a pass's end stages
  * the next trunk pass's first PrefillStager::lead() layers; a draft pass in between neither arms

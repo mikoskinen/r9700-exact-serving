@@ -1624,8 +1624,14 @@ inline int stage_noyield_ekp(int v) { return v > 0 ? (v >> 1) & 3 : 0; }
  * ahead across the passes between (PrefillStager::set_cont), so their copies cross the link while those passes run. The leader
  * ignores the bit (its newcomer heads arm through stage_short). 0 = today; the SNY / EKP bits keep their meaning beside it. */
 inline int stage_noyield_fsa(int v) { return v > 0 ? (v >> 3) & 1 : 0; }
-/* stage_noyield's values: SNY bit 0 + 2 x EKP mode (0 .. 2) = 0 .. 5, each + 8 for FSA */
-inline bool stage_noyield_ok(int v) { return v >= 0 && v <= 13 && (v & 7) <= 5; }
+/* + 16 (with FSA's + 8 only: 24 .. 29): the follower's arena loan regrows between newcomers as lever SA's does today (no hold at
+ * SA's loan after the last armed segment: each newcomer's first segment then takes the region back, the tick after it lends it
+ * again) -- the A / B of FSA's VRAM price (a smaller slab through a stretch of newcomers) against that churn. */
+inline bool stage_noyield_fsa_hold(int v) { return stage_noyield_fsa(v) != 0 && (v & 16) == 0; }
+/* stage_noyield's values: SNY bit 0 + 2 x EKP mode (0 .. 2) = 0 .. 5, each + 8 for FSA, + 16 more for FSA without its loan hold */
+inline bool stage_noyield_ok(int v) {
+    return v >= 0 && (v & 7) <= 5 && ((v >> 3) == 0 || (v >> 3) == 1 || (v >> 3) == 3);
+}
 /* tp8 loop D151 (arena_hold, lever ALH): the switch once set, else RADIANCE_ARENA_ALH_MS at start (H 1 .. 60000; anything else 0) --
  * 0 = today: the start's RADIANCE_ARENA_HOLD_MS, else 2000 ms. */
 int  arena_hold();
