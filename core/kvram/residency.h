@@ -27,6 +27,15 @@
  * below the mark and no orphan takes lent slots back first (the reclaim hook: every rank's slab drained to the smaller
  * loan before it returns) and evicts only when nothing is lent. Readers never see a lent slot: `res` names only slots
  * below the mark.
+ *
+ * VRAM audit 26.11. (track K: lever KSL on a two-node pipeline, RADIANCE_KVRAM_LEND_PAIR=1 with RADIANCE_KVRAM_LEND=1 on both
+ * nodes): the leader's manager plans as above (lend mode) and lends its own ranks' free top slots; the FOLLOWER's manager is
+ * configured in FOLLOW mode (configure(kv0, true, true)): it plans nothing, it mirrors the leader's records (follow(), in the
+ * device's order: a list's clears, then its promotions) so it knows which of its slots hold a block, and its ranks lend the
+ * free run above the highest occupied slot (spare_tokens / set_lend, as in lend mode). Before a list is applied,
+ * follow_need() gives the largest loan under which every promotion of the list lands below the live mark; the engine drains
+ * its slabs to it first (Engine::kvram_apply_words). The leader's lowest-first order keeps the occupied slots at the bottom
+ * on both nodes, which is what makes the follower's free top large.
  */
 #pragma once
 #include "kvram/kvram.h"
@@ -63,14 +72,30 @@ struct KvramStats {
     int64_t dec_rows = 0, dec_rows_host = 0;   /* decode rows, and those whose sequence was not fully resident */
     int64_t resident_blocks = 0, slots = 0;
     int64_t lend_max_tokens = 0, lend_reclaims = 0, lend_sets = 0;   /* lever KSL */
+    int64_t orphans_dropped = 0;           /* VRAM audit 26.11. (track K): RADIANCE_KVRAM_ORPHAN_DROP=1 */
 };
 
 class KvramResidency {
 public:
     /* From rank 0's manager after the carve. False (and nothing done later) when no group is
      * host-backed there. */
-    bool configure(KVManager& kv0, bool lend = false);
+    bool configure(KVManager& kv0, bool lend = false, bool follow = false);
     bool on() const { return !g_.empty(); }
+
+    /* ---- VRAM audit 26.11. (track K): FOLLOW mode, a pipeline follower's view of the leader's records ---- */
+    bool    follow_mode() const { return follow_ && on(); }
+    /* Mirrors one step's records (the leader's lists, as the follower applies them): clears, then promotions, a list at a time. */
+    void    follow(const std::vector<KvramList>& lists);
+    /* The largest loan (tokens) under which every promotion of `lists` names a slot below the live mark; INT64_MAX when the
+     * lists promote nothing. */
+    int64_t follow_need(const std::vector<KvramList>& lists) const;
+    /* Blocks of group handle g whose followed slot differs from `res` (the card's map, one int32 a block): 0 = the follower's
+     * view is the device's. */
+    int64_t follow_differs(int32_t g, const std::vector<int32_t>& res) const;
+    /* The engine drained the slabs before a list (the follower's reclaim): counted in the stop line's KSL part. */
+    void    note_reclaim() { ++st_.lend_reclaims; }
+    /* VRAM audit 26.11. (track K): RADIANCE_KVRAM_ORPHAN_DROP's policy (configure reads the switch; tests set it after) */
+    void    set_orphan_drop(bool on) { orphan_drop_ = on && !follow_; }
 
     /* ---- lever KSL: the slot cache's loan to the expert slab (lend mode only; tokens from the top) ---- */
     bool    lend_on() const { return lend_ && on(); }
@@ -134,6 +159,8 @@ private:
     int64_t lend_step_ = 1;
     int64_t need_hint_ = 0;          /* lever KSL: tokens the mandatory walk in progress still needs (one reclaim, not one a step) */
     int     lend_mut_ = 0;
+    bool    follow_ = false;         /* VRAM audit 26.11. (track K): FOLLOW mode */
+    bool    orphan_drop_ = false;    /* VRAM audit 26.11. (track K): RADIANCE_KVRAM_ORPHAN_DROP=1 */
     std::function<int(int64_t)> reclaim_;
 
     int64_t live_slots(const G& g) const {
@@ -145,7 +172,7 @@ private:
     void    note_used(G& g, int32_t s) { if (s > g.hi) g.hi = s; }
 
     int32_t seq_index(uint64_t seq);
-    void    drop_seq(uint64_t seq, S& s);
+    void    drop_seq(uint64_t seq, S& s, std::vector<KvramList>* out = nullptr);
     void    emit(std::vector<KvramList>* out, size_t gi, int32_t blk, int32_t slot);
     /* A slot for group gi, evicting if `may_evict`; -1 when none can be had. `keep`: sequence
      * indices that are never victims (the step's mandatory ones). */

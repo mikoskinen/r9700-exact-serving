@@ -27,6 +27,34 @@ int Engine::kvram_apply_lists(const std::vector<KvramList>& lists) {
 void Engine::kvram_verify(const char* when) {
     const int64_t every = kvram_knobs().verify_every;
     if (every <= 0 || kvram_steps_ % every) return;
+    /* VRAM audit 26.11. (track K): a follower in FOLLOW mode also holds its view of the leader's records against its card's map
+     * (rank 0's res map of every host-backed group): the loan it lends is computed from that view */
+    if (kvram_.follow_mode() && !ranks_.empty() && ranks_[0]->kvx.on()) {
+        auto& r0 = ranks_[0];
+        if (ranks_.size() > 1) (void)rad_dev_set(r0->device);
+        int64_t bad = 0, n = 0;
+        for (const KVGroupPlan& p : r0->kv.plans()) {
+            if (!p.kvram() || !p.hb_res) continue;
+            std::vector<int32_t> res((size_t)p.n_blocks);
+            if (rad_stream_sync(r0->ctx.stream()) < 0 ||
+                rad_memcpy_async(res.data(), p.hb_res, p.n_blocks * (int64_t)sizeof(int32_t), r0->ctx.stream()) < 0 ||
+                rad_stream_sync(r0->ctx.stream()) < 0) {
+                bad = -1;
+                break;
+            }
+            bad += kvram_.follow_differs(p.index, res);
+            n += p.n_blocks;
+        }
+        kvram_follow_checked_ += n;
+        if (bad != 0) {
+            kvram_follow_bad_ += bad > 0 ? bad : 1;
+            RAD_ERR("kvram follow check (%s, step %lld): %lld of %lld map entries of this follower's view are NOT its card's "
+                    "(VRAM audit 26.11. track K)", when, (long long)kvram_steps_, (long long)bad, (long long)n);
+        } else {
+            RAD_INFO("kvram follow check (%s, step %lld): %lld map entries, this follower's view = its card's", when,
+                     (long long)kvram_steps_, (long long)n);
+        }
+    }
     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
         auto& rk = ranks_[ri];
         if (!rk->kvx.on()) continue;
@@ -47,7 +75,7 @@ void Engine::kvram_verify(const char* when) {
 }
 
 int Engine::kvram_step(int lane) {
-    if (!kvram_.on()) return RAD_OK;
+    if (!kvram_.on() || kvram_.follow_mode()) return RAD_OK;
     /* tp8 loop D138 (reads only): this call's host time, summed for the stop line (the one-node KVRAM cost's host share) */
     struct HostNs {
         Engine* e;
@@ -108,10 +136,62 @@ int Engine::kvram_apply_words(const int32_t* q, int32_t n) {
     }
     if (i != n) return RAD_E_STATE;
     if (kvram_knobs().test_mut == 4) return RAD_OK;   /* tests: the follower ignores the leader's records (a negative control) */
+    /* VRAM audit 26.11. (track K, RADIANCE_KVRAM_LEND_PAIR=1): the slabs first -- no record may promote into a slot this node's
+     * slabs still borrow, so every rank's slab is drained below the list's highest promoted slot before the list is applied
+     * (5 = the negative control: the drain is skipped, tests only) */
+    if (kvram_.follow_mode() && kvram_lend_) {
+        const int64_t need = kvram_.follow_need(lists);
+        int64_t held = 0;
+        for (auto& r : ranks_) held = std::max(held, r->mover.loan_held(Mover::kLendSlots));
+        if (need < std::max(kvram_.lend_tokens(), held) && kvram_knobs().test_mut != 5) {
+            for (auto& r : ranks_) {
+                if (ranks_.size() > 1) (void)rad_dev_set(r->device);
+                const int st = r->mover.reclaim(Mover::kLendSlots, need, &r->heat);
+                if (st < 0) {
+                    RAD_ERR("kvram (follower, RADIANCE_KVRAM_LEND_PAIR=1): rank %d could not drain its slab below the leader's "
+                            "promotion (loan %lld tokens): %s -- the records are not applied over a borrowed slot", r->index,
+                            (long long)need, rad_strerror(st));
+                    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+                    return st;
+                }
+            }
+            if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+            RAD_TRY(kvram_.set_lend(need));   /* shrinking always succeeds */
+            kvram_.note_reclaim();
+        }
+    }
     RAD_TRY(kvram_apply_lists(lists));
+    kvram_.follow(lists);
     ++kvram_steps_;
     kvram_verify("follower");
+    kvram_pair_lend_tick();
     return RAD_OK;
+}
+
+/* VRAM audit 26.11. (track K): loan_tick's KSL part on a pipeline node (see engine.h) */
+void Engine::kvram_pair_lend_tick() {
+    if (!kvram_lend_ || !pp_on() || !kvram_.lend_on()) return;
+    const uint64_t now = rad_mono_ns();
+    if (now - kvram_lend_last_ns_ < 100000000ull) return;   /* 100 ms, as loan_tick */
+    kvram_lend_last_ns_ = now;
+    const int64_t chunk = std::max<int64_t>(cfg_.max_tok, 1);
+    const int64_t kcur = kvram_.lend_tokens();
+    const int64_t kspare = kvram_.spare_tokens(kvram_lend_keep_);
+    int64_t offer = kcur;
+    if (kspare < kcur || kspare >= kcur + chunk) offer = kspare;
+    int64_t kheld = 0;
+    for (auto& r : ranks_) kheld = std::max(kheld, r->mover.loan_held(Mover::kLendSlots));
+    if (kvram_.set_lend(std::max(offer, kheld)) < 0) {
+        RAD_ERR("kvram loan (lever KSL on a pipeline): the slot cache refused a loan of %lld tokens it said it could spare; its "
+                "lend stops", (long long)std::max(offer, kheld));
+        kvram_lend_ = false;
+        offer = 0;
+    }
+    for (auto& r : ranks_) {
+        if (ranks_.size() > 1 && rad_dev_set(r->device) < 0) continue;
+        (void)r->mover.set_loan(Mover::kLendSlots, offer);
+    }
+    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
 }
 
 int Engine::kvram_slot_agree(int64_t* tokens) {

@@ -18952,7 +18952,11 @@ TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
     /* tp8 loop D138 (DECODE round 116): `ksl` = RADIANCE_KVRAM_LEND=1, lever KSL -- one process: the residency in lend mode (slots
      * lowest first, the live mark, the reclaim path) serves the plain tokens; the stand-in has no expert slab, so the start says
      * nothing borrows the slot cache and the stop line's KSL part reads 'lent now 0'; on the pair the switch is refused by a warning */
-    struct Arm { const char* name; const char* cut; int lanes; bool tier, best, pub; int mut; bool nodec = false; int tail = 2; bool ksl = false; };
+    /* VRAM audit 26.11. (track K): `kslp` = + RADIANCE_KVRAM_LEND_PAIR=1 -- lever KSL on the pair: the leader plans in lend mode, the
+     * follower follows its records (FOLLOW mode; with RADIANCE_KVRAM_VERIFY=1 its view is held against its card's map every step);
+     * the stand-in has no expert slab, so both nodes say nothing borrows; the plain tokens must come out */
+    struct Arm { const char* name; const char* cut; int lanes; bool tier, best, pub; int mut; bool nodec = false; int tail = 2; bool ksl = false;
+                 bool kslp = false; };
     int caught[5] = { -1, -1, -1, -1, -1 };
     long long evicted_all = 0;   /* evictions over the positive arms (one arm may have none: its timing) */
     for (const Arm a : { Arm{ "pair 3 lanes W(1,3), tier", "1,3", 3, true, false, false, 0 },
@@ -18963,6 +18967,10 @@ TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
                          Arm{ "one process, tier, tail 1 (D125)", "", 1, true, false, false, 0, false, 1 },
                          Arm{ "one process, tier, KSL lend mode (D138)", "", 1, true, false, false, 0, false, 2, true },
                          Arm{ "pair 3 lanes W(1,3), tier, KSL asked (refused on a pipeline, D138)", "1,3", 3, true, false, false, 0, false, 2, true },
+                         Arm{ "pair 3 lanes W(1,3), tier, KSL on the pair (RADIANCE_KVRAM_LEND_PAIR=1, VRAM audit 26.11. track K)", "1,3", 3,
+                              true, false, false, 0, false, 2, true, true },
+                         Arm{ "pair 4 lanes BG 2 W(1,3), best set + D55b publish, tier, KSL on the pair (track K)", "1,3", 4, true, true, true, 0,
+                              false, 2, true, true },
                          Arm{ "pair 3 lanes W(1,3), tier, decode reads in place (no tail / decode promotions)", "1,3", 3, true, false, false, 0, true },
                          Arm{ "one process, decode reads in place", "", 1, true, false, false, 0, true },
                          Arm{ "ctl 1: a promotion's copy skipped", "1,3", 3, true, false, false, 1 },
@@ -18976,6 +18984,7 @@ TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
         if (a.pub) env = cat(env, { "RADIANCE_SCHED_PUB_PROMPT=2", "RADIANCE_SCHED_PUB_HOLD_MS=3000" });
         if (a.mut) env.push_back("RADIANCE_KVRAM_TEST_MUT=" + std::to_string(a.mut));
         if (a.ksl) env.push_back("RADIANCE_KVRAM_LEND=1");
+        if (a.kslp) env.push_back("RADIANCE_KVRAM_LEND_PAIR=1");
         std::vector<std::string> ex = { "--max-num-seqs", a.lanes >= 4 ? "8" : "6" };
         if (a.cut[0]) ex = cat(ex, { "--pp-lanes", std::to_string(a.lanes) });
         if (a.tier) ex = cat(ex, tier_args);
@@ -19022,9 +19031,24 @@ TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
         if (a.ksl || ksl_stop || ksl_start || ksl_refused)
             fprintf(stderr, "    KVRAM %s: KSL stop part %s, one-process start line %s, pipeline refusal %s\n", a.name, ksl_stop ? "yes" : "no",
                     ksl_start ? "yes" : "no", ksl_refused ? "yes" : "no");
-        CHECK_EQ(ksl_stop, a.ksl && !a.cut[0]);
-        CHECK_EQ(ksl_start, a.ksl && !a.cut[0]);
-        CHECK_EQ(ksl_refused, a.ksl && a.cut[0] != 0);
+        CHECK_EQ(ksl_stop, a.ksl && (!a.cut[0] || a.kslp));
+        CHECK_EQ(ksl_start, a.ksl && (!a.cut[0] || a.kslp));
+        CHECK_EQ(ksl_refused, a.ksl && a.cut[0] != 0 && !a.kslp);
+        /* track K: the follower's FOLLOW mode -- its stop line, its start line, and its view held against its card's map */
+        {
+            const bool f_stop = flog.find("kvram at the stop: follower (the leader's records, RADIANCE_KVRAM_LEND_PAIR=1)") != std::string::npos;
+            const bool f_start = flog.find("lever KSL (RADIANCE_KVRAM_LEND=1, tp8 loop D138): nothing borrows the slot cache here") != std::string::npos;
+            size_t f_ok = 0, f_bad = 0;
+            for (size_t at = 0; (at = flog.find("this follower's view = its card's", at)) != std::string::npos; ++at) ++f_ok;
+            for (size_t at = 0; (at = flog.find("are NOT its card's", at)) != std::string::npos; ++at) ++f_bad;
+            if (a.kslp || f_stop || f_start || f_ok || f_bad)
+                fprintf(stderr, "    KVRAM %s: follower FOLLOW mode stop line %s, start line %s, follow checks %zu clean / %zu differing\n", a.name,
+                        f_stop ? "yes" : "no", f_start ? "yes" : "no", f_ok, f_bad);
+            CHECK_EQ(f_stop, a.kslp);
+            CHECK_EQ(f_start, a.kslp);
+            CHECK_EQ(f_bad, (size_t)0);
+            if (a.kslp) CHECK(f_ok > 0);
+        }
         fprintf(stderr, "    KVRAM %s, %lld tokens: %d of %zu requests differ from one plain process; KV checks %lld, %lld differ; verify "
                         "%zu clean / %zu differing; promoted %lld, cleared %lld, evictions %lld; exits %d / %d, E lines %zu\n",
                 a.name, n, differ, ref.size(), checks, kdiff, verify_ok, verify_bad, promoted, cleared, evictions, lrc, frc, elines);

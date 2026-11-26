@@ -243,8 +243,16 @@ struct Sim {
     bool lend = false;
     int64_t keep = 16, lend_max = 0, hostile_slots = 0;
     int reclaims = 0;
+    /* VRAM audit 26.11. (track K, RADIANCE_KVRAM_LEND_PAIR=1): a FOLLOWER node beside this leader -- its own carve of the same plan,
+     * executor and residency in FOLLOW mode fed the leader's lists, its own writer copies, its own HOSTILE slab over the slots IT
+     * lends (the free top of what the records left it), and its drain before each list (follow_need). f_skip_drain: the negative
+     * control (Engine's RADIANCE_KVRAM_TEST_MUT=5). */
+    bool fol = false, f_skip_drain = false;
+    Bed fb;
+    KvramResidency fr;
+    int64_t f_violations = 0, f_reads = 0, f_hostile = 0, f_drains = 0, f_lend_max = 0, f_map_differs = 0, f_view_differs = 0;
 
-    int build(int64_t slot_tokens, bool lend_mode = false) {
+    int build(int64_t slot_tokens, bool lend_mode = false, bool follower = false) {
         RAD_TRY(b.build(true, slot_tokens, 3));
         lend = lend_mode;
         r.configure(b.kv, lend);
@@ -252,20 +260,26 @@ struct Sim {
             r.set_lend_step(keep);
             r.set_reclaim([this](int64_t) -> int { ++reclaims; return RAD_OK; });
         }
+        fol = follower;
+        if (fol) {
+            RAD_TRY(fb.build(true, slot_tokens, 3));
+            if (!fr.configure(fb.kv, true, true)) return RAD_E_STATE;
+        }
         return RAD_OK;
     }
-    void hostile_fill() {
+    void hostile_fill_bed(Bed& bd, const KvramResidency& rr, int64_t* count) {
         for (int32_t g : { 2, 3 }) {
-            const KVGroupPlan* p = b.kv.plan(g);
+            const KVGroupPlan* p = bd.kv.plan(g);
             const int64_t row = p->layer_bytes_per_block();
-            const int64_t lent = std::min<int64_t>(p->n_slots, r.lend_tokens() / p->block_size);
+            const int64_t lent = std::min<int64_t>(p->n_slots, rr.lend_tokens() / p->block_size);
             for (int64_t s = p->n_slots - lent; s < p->n_slots; ++s) {
-                ++hostile_slots;
+                ++*count;
                 for (int64_t l = 0; l < p->n_layers; ++l)
                     std::memset((uint8_t*)p->base + l * p->layer_stride() + s * row, 0xEE, (size_t)row);
             }
         }
     }
+    void hostile_fill() { hostile_fill_bed(b, r, &hostile_slots); }
     int loan_tick() {
         const int64_t sp = r.spare_tokens(keep);
         RAD_TRY(r.set_lend(sp));
@@ -273,12 +287,16 @@ struct Sim {
         /* growing one block past the spare (with no keep) must be refused whenever a block sits right below it */
         return RAD_OK;
     }
-    /* a block's bytes: its version in every byte (the writer's two copies) */
+    /* a block's bytes: its version in every byte (the writer's two copies; on the follower too, the same bytes) */
     void write(int32_t g, int32_t blk) {
-        const KVGroupPlan* p = b.kv.plan(g);
-        const int64_t row = p->layer_bytes_per_block();
         const uint32_t v = ++stamp;
         ver[{ g, blk }] = v;
+        write_bed(b, g, blk, v);
+        if (fol) write_bed(fb, g, blk, v);
+    }
+    void write_bed(Bed& bd, int32_t g, int32_t blk, uint32_t v) {
+        const KVGroupPlan* p = bd.kv.plan(g);
+        const int64_t row = p->layer_bytes_per_block();
         for (int64_t l = 0; l < p->n_layers; ++l) {
             std::memset(p->hb_host + l * p->hb_host_stride + (int64_t)blk * row, (int)(v & 0xff), (size_t)row);
             std::memcpy(p->hb_host + l * p->hb_host_stride + (int64_t)blk * row, &v, 4);
@@ -289,9 +307,13 @@ struct Sim {
     }
     /* every block a live sequence holds reads as its latest bytes through the map */
     void check_reads() {
+        check_reads_bed(b, &reads, &violations);
+        if (fol) check_reads_bed(fb, &f_reads, &f_violations);
+    }
+    void check_reads_bed(Bed& bd, int64_t* n_reads, int64_t* n_bad) {
         for (const Seq& s : live)
             for (int32_t g : { 2, 3 }) {
-                const KVGroupPlan* p = b.kv.plan(g);
+                const KVGroupPlan* p = bd.kv.plan(g);
                 const int64_t row = p->layer_bytes_per_block();
                 for (const int32_t blk : b.kv.block_table(s.id, g)) {
                     auto it = ver.find({ g, blk });
@@ -302,8 +324,8 @@ struct Sim {
                                                      : p->hb_host + l * p->hb_host_stride + (int64_t)blk * row;
                         uint32_t v = 0;
                         std::memcpy(&v, src, 4);
-                        ++reads;
-                        if (v != it->second) ++violations;
+                        ++*n_reads;
+                        if (v != it->second) ++*n_bad;
                     }
                 }
             }
@@ -341,6 +363,24 @@ struct Sim {
         }
         RAD_TRY(b.x.apply(lists, b.st));
         RAD_TRY(rad_stream_sync(b.st));
+        if (fol) {   /* the follower: drain below the list's top promotion first (Engine::kvram_apply_words), apply, follow */
+            const int64_t need = fr.follow_need(lists);
+            if (need < fr.lend_tokens() && !f_skip_drain) {
+                RAD_TRY(fr.set_lend(need));
+                fr.note_reclaim();
+                ++f_drains;
+            }
+            RAD_TRY(fb.x.apply(lists, fb.st));
+            RAD_TRY(rad_stream_sync(fb.st));
+            fr.follow(lists);
+            /* its view = its card's map = the leader's view */
+            for (int32_t g : { 2, 3 }) {
+                const KVGroupPlan* p = fb.kv.plan(g);
+                std::vector<int32_t> res(p->hb_res, p->hb_res + p->n_blocks);
+                f_map_differs += fr.follow_differs(g, res);
+                for (int64_t blk = 0; blk < p->n_blocks; ++blk) f_view_differs += fr.slot_of(g, (int32_t)blk) != r.slot_of(g, (int32_t)blk);
+            }
+        }
         /* the pass's writes: every entry's newest blocks (the writer: mirror + resident slot) */
         for (const KvramEntry& e : es)
             for (int32_t g : { 2, 3 }) {
@@ -351,6 +391,7 @@ struct Sim {
         /* lever KSL: the slab's fills land at any time while the loan covers a slot -- here after the step's records AND
          * writes, just before the readers, so a resident block in a lent slot cannot hide behind a fresh write */
         if (lend) hostile_fill();
+        if (fol) hostile_fill_bed(fb, fr, &f_hostile);
         check_reads();
         /* finishes: decode sequences end now and then; their blocks go back (the frees the next step clears) */
         for (size_t i = 0; i < live.size();) {
@@ -362,6 +403,10 @@ struct Sim {
             }
         }
         if (lend) RAD_TRY(loan_tick());
+        if (fol) {   /* the follower's own loan: the free run above ITS highest occupied slot, less the keep */
+            RAD_TRY(fr.set_lend(fr.spare_tokens(keep)));
+            f_lend_max = std::max(f_lend_max, fr.lend_tokens());
+        }
         return RAD_OK;
     }
 };
@@ -600,6 +645,117 @@ TEST(kvram_lend_negative_control_is_caught) {
     CHECK(s.violations > 0 || bad_checks > 0);
     std::printf("  KSL mutation 1 (live mark ignored): %lld violations in %lld reads, %lld failed checks\n", (long long)s.violations,
                 (long long)s.reads, (long long)bad_checks);
+}
+
+/* VRAM audit 26.11. (track K, RADIANCE_KVRAM_LEND_PAIR=1): lever KSL on a pipeline. A follower in FOLLOW mode mirrors a lend-mode
+ * leader's records under the same churn: after every list its view equals its card's map and the leader's view; it lends the free
+ * top of its own slots to a hostile slab and drains below each list's highest promotion first, so no reader on either node ever
+ * takes a lent slot (0 violations on both), its bookkeeping holds, and the loan is real (most of the cache lent at times). */
+TEST(kvram_lend_pair_follower_mirrors_the_leader) {
+    Sim s;
+    CHECK_OK(s.build(512, true, true));
+    REQUIRE(s.fr.follow_mode());
+    REQUIRE(s.fr.lend_on());
+    for (int k = 0; k < 160; ++k) {
+        CHECK_OK(s.step(900));
+        const std::string bad = s.r.check(), fbad = s.fr.check();
+        if (!bad.empty() || !fbad.empty()) std::printf("  bookkeeping after step %d: leader '%s', follower '%s'\n", k, bad.c_str(), fbad.c_str());
+        CHECK(bad.empty());
+        CHECK(fbad.empty());
+        if (!bad.empty() || !fbad.empty()) break;
+    }
+    CHECK_EQ(s.f_map_differs, 0);
+    CHECK_EQ(s.f_view_differs, 0);
+    CHECK(s.f_reads > 0);
+    CHECK_EQ(s.f_violations, 0);
+    CHECK_EQ(s.violations, 0);
+    CHECK(s.f_hostile > 1000);       /* the follower's slab really wrote lent slots */
+    CHECK(s.f_lend_max >= 256);      /* half of the cache lent at least once */
+    CHECK(s.f_drains > 0);           /* lists promoted into lent slots: drained first */
+    CHECK_EQ(s.fr.stats().lend_reclaims, s.f_drains);
+    CHECK(s.fr.stats().promoted == s.r.stats().promoted);
+    CHECK(s.fr.stats_text().find("follower (the leader's records") != std::string::npos);
+    std::printf("  KSL pair: leader %s\n  follower %s; follower reads %lld, violations %lld, hostile slot writes %lld, the most lent %lld, "
+                "drains %lld; view vs card %lld / vs leader %lld differing\n",
+                s.r.stats_text().c_str(), s.fr.stats_text().c_str(), (long long)s.f_reads, (long long)s.f_violations,
+                (long long)s.f_hostile, (long long)s.f_lend_max, (long long)s.f_drains, (long long)s.f_map_differs,
+                (long long)s.f_view_differs);
+}
+
+/* VRAM audit 26.11. (track K, RADIANCE_KVRAM_ORPHAN_DROP=1): an ended sequence's resident blocks are cleared at its end (records
+ * name them) instead of staying as orphans, the slots go back free (in lend mode the spare grows by them), a FOLLOWER mirrors the
+ * clears, and a later prefix hit on the kept blocks promotes them again (the reads stay exact: the mirror holds every byte). */
+TEST(kvram_orphan_drop_frees_the_slots_and_a_hit_promotes_again) {
+    Bed b, fb;
+    CHECK_OK(b.build(true, 128, 3));
+    CHECK_OK(fb.build(true, 128, 3));
+    KvramResidency r, fr;
+    REQUIRE(r.configure(b.kv, true));
+    REQUIRE(fr.configure(fb.kv, true, true));
+    r.set_orphan_drop(true);
+    fr.set_orphan_drop(true);   /* a follower never drops on its own: refused (it follows the records) */
+    CHECK_OK(b.kv.add_sequence(1));
+    CHECK_OK(b.kv.ensure(1, 64));
+    std::vector<KvramList> L;
+    CHECK_OK(r.plan_step(b.kv, { { 1, true, 64 } }, &L));
+    fr.follow(L);
+    const std::vector<int32_t> t2 = b.kv.block_table(1, 2);
+    for (int32_t blk : t2) CHECK(r.slot_of(2, blk) >= 0);
+    const int64_t spare0 = r.spare_tokens(0);
+    for (int32_t blk : t2) CHECK_OK(b.kv.retain_block(2, blk));   /* the prefix cache keeps group 2's blocks */
+    b.kv.free_sequence(1);
+    L.clear();
+    CHECK_OK(r.plan_step(b.kv, {}, &L));
+    fr.follow(L);
+    int64_t clears = 0;
+    for (const KvramList& l : L)
+        for (size_t i = 0; i < l.rec.size(); i += 2) clears += l.rec[i + 1] < 0;
+    CHECK(clears >= (int64_t)t2.size());
+    CHECK_EQ(r.stats().orphaned, (int64_t)0);
+    CHECK(r.stats().orphans_dropped >= (int64_t)t2.size());
+    for (int32_t blk : t2) { CHECK_EQ(r.slot_of(2, blk), -1); CHECK_EQ(fr.slot_of(2, blk), -1); }
+    CHECK(r.spare_tokens(0) > spare0);
+    CHECK_EQ(r.spare_tokens(0), (int64_t)128);   /* every slot free again */
+    CHECK(r.check().empty());
+    CHECK(fr.check().empty());
+    CHECK(r.stats_text().find("orphans dropped at their sequence's end") != std::string::npos);
+    CHECK(fr.stats_text().find("orphans dropped") == std::string::npos);
+    /* a prefix hit on the kept blocks: they are promoted again from the mirror */
+    CHECK_OK(b.kv.add_sequence(3));
+    CHECK_OK(b.kv.adopt(3, 2, t2, (int64_t)t2.size() * 2));
+    CHECK_OK(b.kv.ensure(3, (int64_t)t2.size() * 2 + 10));
+    L.clear();
+    CHECK_OK(r.plan_step(b.kv, { { 3, true, 10 } }, &L));
+    fr.follow(L);
+    int64_t again = 0;
+    for (const KvramList& l : L)
+        if (l.g == 2)
+            for (size_t i = 0; i < l.rec.size(); i += 2)
+                again += l.rec[i + 1] >= 0 && std::find(t2.begin(), t2.end(), l.rec[i]) != t2.end();
+    CHECK_EQ(again, (int64_t)t2.size());
+    for (int32_t blk : t2) { CHECK(r.slot_of(2, blk) >= 0); CHECK_EQ(fr.slot_of(2, blk), r.slot_of(2, blk)); }
+    CHECK(r.check().empty());
+    CHECK(fr.check().empty());
+    std::printf("  orphan drop: %lld clears at the end, %lld re-promoted by the hit; %s\n", (long long)clears, (long long)again,
+                r.stats_text().c_str());
+}
+
+/* Negative control for the pair form: the follower skips its drain (RADIANCE_KVRAM_TEST_MUT=5's rule) -- a promotion lands in a slot
+ * its slab still writes, and a reader on the follower takes the slab's bytes (violations > 0) or its bookkeeping names a block at or
+ * above the live mark. */
+TEST(kvram_lend_pair_skipped_drain_is_caught) {
+    Sim s;
+    CHECK_OK(s.build(256, true, true));
+    s.f_skip_drain = true;
+    int64_t bad_checks = 0;
+    for (int k = 0; k < 200 && s.f_violations == 0 && bad_checks == 0; ++k) {
+        CHECK_OK(s.step(600));
+        if (!s.fr.check().empty()) ++bad_checks;
+    }
+    CHECK(s.f_violations > 0 || bad_checks > 0);
+    CHECK_EQ(s.violations, 0);   /* the leader is untouched */
+    std::printf("  KSL pair, follower drain skipped: %lld violations in %lld follower reads, %lld failed checks\n",
+                (long long)s.f_violations, (long long)s.f_reads, (long long)bad_checks);
 }
 
 RAD_TEST_MAIN()

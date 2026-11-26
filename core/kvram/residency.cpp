@@ -10,7 +10,16 @@
 
 namespace rad {
 
-bool KvramResidency::configure(KVManager& kv0, bool lend) {
+/* A resident slot loses its block: the map entry is cleared by the step's records. */
+static inline void demote(std::vector<int32_t>& slot_of, std::vector<int32_t>& blk_of, std::vector<int32_t>& owner,
+                          int32_t s) {
+    const int32_t b = blk_of[(size_t)s];
+    if (b >= 0) slot_of[(size_t)b] = -1;
+    blk_of[(size_t)s] = -1;
+    owner[(size_t)s] = -1;
+}
+
+bool KvramResidency::configure(KVManager& kv0, bool lend, bool follow) {
     g_.clear();
     seqs_.clear();
     idx_seq_.clear();
@@ -19,6 +28,8 @@ bool KvramResidency::configure(KVManager& kv0, bool lend) {
     st_ = KvramStats{};
     lend_ = lend;
     lend_tok_ = 0;
+    follow_ = follow;
+    orphan_drop_ = kvram_knobs().orphan_drop && !follow;   /* VRAM audit 26.11. (track K): the planner decides, a follower follows */
     for (const KVGroupPlan& p : kv0.plans()) {
         if (!p.paged() || !p.host_backed || p.n_blocks <= 0 || p.n_slots <= 0) continue;
         G g;
@@ -29,15 +40,80 @@ bool KvramResidency::configure(KVManager& kv0, bool lend) {
         g.slot_of.assign((size_t)p.n_blocks, -1);
         g.blk_of.assign((size_t)p.n_slots, -1);
         g.owner.assign((size_t)p.n_slots, kNone);
-        g.free.resize((size_t)p.n_slots);
-        for (int64_t s = 0; s < p.n_slots; ++s) g.free[(size_t)s] = (int32_t)(p.n_slots - 1 - s);   /* slot 0 first */
+        if (!follow_) {   /* VRAM audit 26.11. (track K): a follower takes no slot of its own, so it keeps no free list */
+            g.free.resize((size_t)p.n_slots);
+            for (int64_t s = 0; s < p.n_slots; ++s) g.free[(size_t)s] = (int32_t)(p.n_slots - 1 - s);   /* slot 0 first */
+        }
         if (lend_) std::make_heap(g.free.begin(), g.free.end(), std::greater<int32_t>());   /* lever KSL: lowest first */
         g.bs = p.block_size > 0 ? p.block_size : 1;
         st_.slots += p.n_slots;
         g_.push_back(std::move(g));
     }
-    kv0.kvram_track_frees(on());   /* its frees are drained here, each step */
+    kv0.kvram_track_frees(on() && !follow_);   /* its frees are drained here, each step (a follower's never: it plans nothing) */
     return on();
+}
+
+/* VRAM audit 26.11. (track K): FOLLOW mode. The device applies a list's clears, then its promotions (exec.h); so does this. */
+void KvramResidency::follow(const std::vector<KvramList>& lists) {
+    if (!follow_mode()) return;
+    ++step_;
+    ++st_.steps;
+    bool any = false;
+    for (const KvramList& L : lists) {
+        G* gp = nullptr;
+        for (G& x : g_) if (x.g == L.g) { gp = &x; break; }
+        if (!gp || L.rec.empty()) continue;
+        G& g = *gp;
+        any = true;
+        for (size_t i = 0; i + 1 < L.rec.size(); i += 2) {
+            const int32_t b = L.rec[i];
+            if (L.rec[i + 1] >= 0 || b < 0 || b >= g.n_blocks) continue;
+            const int32_t sl = g.slot_of[(size_t)b];
+            if (sl >= 0) demote(g.slot_of, g.blk_of, g.owner, sl);
+            g.slot_of[(size_t)b] = -1;
+            ++st_.cleared;
+        }
+        for (size_t i = 0; i + 1 < L.rec.size(); i += 2) {
+            const int32_t b = L.rec[i], s = L.rec[i + 1];
+            if (s < 0 || b < 0 || b >= g.n_blocks || s >= g.n_slots) continue;
+            if (const int32_t was = g.slot_of[(size_t)b]; was >= 0 && was != s) demote(g.slot_of, g.blk_of, g.owner, was);
+            if (const int32_t old = g.blk_of[(size_t)s]; old >= 0 && old != b) g.slot_of[(size_t)old] = -1;
+            g.slot_of[(size_t)b] = s;
+            g.blk_of[(size_t)s] = b;
+            g.owner[(size_t)s] = kOrphan;   /* the leader knows the owner; here it is only "holds a block" */
+            note_used(g, s);
+            ++st_.promoted;
+            st_.promoted_bytes += g.block_bytes;
+        }
+    }
+    if (any) ++st_.applies;
+}
+
+int64_t KvramResidency::follow_need(const std::vector<KvramList>& lists) const {
+    int64_t need = INT64_MAX;
+    for (const KvramList& L : lists) {
+        const G* gp = nullptr;
+        for (const G& x : g_) if (x.g == L.g) { gp = &x; break; }
+        if (!gp) continue;
+        int32_t top = -1;
+        for (size_t i = 0; i + 1 < L.rec.size(); i += 2) top = std::max(top, L.rec[i + 1]);
+        if (top < 0) continue;
+        /* slot `top` is below the live mark iff the loan's slots floor(T / bs) <= n_slots - 1 - top */
+        const int64_t t = std::max<int64_t>(0, (gp->n_slots - 1 - (int64_t)top) * gp->bs);
+        need = std::min(need, t);
+    }
+    return need;
+}
+
+int64_t KvramResidency::follow_differs(int32_t g, const std::vector<int32_t>& res) const {
+    for (const G& x : g_) {
+        if (x.g != g) continue;
+        if ((int64_t)res.size() != x.n_blocks) return x.n_blocks > 0 ? x.n_blocks : 1;
+        int64_t d = 0;
+        for (int64_t b = 0; b < x.n_blocks; ++b) d += res[(size_t)b] != x.slot_of[(size_t)b];
+        return d;
+    }
+    return 0;
 }
 
 void KvramResidency::free_push(G& g, int32_t s) {
@@ -120,14 +196,6 @@ void KvramResidency::emit(std::vector<KvramList>* out, size_t gi, int32_t blk, i
     L->rec.push_back(slot);
 }
 
-/* A resident slot loses its block: the map entry is cleared by the step's records. */
-static inline void demote(std::vector<int32_t>& slot_of, std::vector<int32_t>& blk_of, std::vector<int32_t>& owner,
-                          int32_t s) {
-    const int32_t b = blk_of[(size_t)s];
-    if (b >= 0) slot_of[(size_t)b] = -1;
-    blk_of[(size_t)s] = -1;
-    owner[(size_t)s] = -1;
-}
 
 void KvramResidency::evict_seq(int32_t idx, std::vector<KvramList>* out) {
     const uint64_t id = (size_t)idx < idx_seq_.size() ? idx_seq_[(size_t)idx] : 0;
@@ -246,16 +314,33 @@ int64_t KvramResidency::promote_walk(size_t gi, S& s, const std::vector<int32_t>
     return n;
 }
 
-void KvramResidency::drop_seq(uint64_t seq, S& s) {
+void KvramResidency::drop_seq(uint64_t seq, S& s, std::vector<KvramList>* out) {
     (void)seq;
+    /* VRAM audit 26.11. (track K, RADIANCE_KVRAM_ORPHAN_DROP=1): an ended sequence's resident blocks are cleared at once
+     * instead of kept as orphans, so its slots go back to the free list (and, in lend mode, to the loan's spare); a later
+     * prefix hit on them promotes them again from the mirror. Unset: orphans, as before. */
+    const bool drop = orphan_drop_ && out;
     for (size_t gi = 0; gi < g_.size(); ++gi) {
         G& g = g_[gi];
+        bool any = false;
         for (int32_t sl : s.owned[gi]) {
             if (g.owner[(size_t)sl] != s.idx || g.blk_of[(size_t)sl] < 0) continue;
+            if (drop) {
+                const int32_t b = g.blk_of[(size_t)sl];
+                demote(g.slot_of, g.blk_of, g.owner, sl);
+                g.owner[(size_t)sl] = kNone;
+                free_push(g, sl);
+                emit(out, gi, b, -1);
+                ++st_.cleared;
+                ++st_.orphans_dropped;
+                any = true;
+                continue;
+            }
             g.owner[(size_t)sl] = kOrphan;
             g.orphans.push_back(sl);
             ++st_.orphaned;
         }
+        if (any) ++g.demote_epoch;   /* a block another sequence shares may have left its slot: its next prompt walk re-reads */
     }
     if (s.idx >= 0) {
         idx_seq_[(size_t)s.idx] = 0;
@@ -264,7 +349,7 @@ void KvramResidency::drop_seq(uint64_t seq, S& s) {
 }
 
 int KvramResidency::plan_step(KVManager& kv0, const std::vector<KvramEntry>& step, std::vector<KvramList>* out) {
-    if (!on()) return RAD_OK;
+    if (!on() || follow_) return RAD_OK;   /* VRAM audit 26.11. (track K): a follower plans nothing */
     ++step_;
     ++st_.steps;
     const KvramKnobs& k = kvram_knobs();
@@ -288,7 +373,7 @@ int KvramResidency::plan_step(KVManager& kv0, const std::vector<KvramEntry>& ste
     /* 2. sequences that ended: their slots become orphans (the prefix cache may keep the blocks) */
     for (auto it = seqs_.begin(); it != seqs_.end();) {
         if (!kv0.has_sequence(it->first)) {
-            drop_seq(it->first, it->second);
+            drop_seq(it->first, it->second, out);
             it = seqs_.erase(it);
         } else {
             ++it;
@@ -385,7 +470,7 @@ std::string KvramResidency::check() const {
                 if (g.slot_of[(size_t)g.blk_of[(size_t)s]] != (int32_t)s)
                     return fmt("group %d: slot %lld holds block %d, whose map names %d", g.g, (long long)s,
                                g.blk_of[(size_t)s], g.slot_of[(size_t)g.blk_of[(size_t)s]]);
-            } else if (!seen[(size_t)s]) {
+            } else if (!seen[(size_t)s] && !follow_) {   /* VRAM audit 26.11. (track K): a follower keeps no free list */
                 return fmt("group %d: slot %lld holds nothing and is not free", g.g, (long long)s);
             }
         }
@@ -407,6 +492,19 @@ std::string KvramResidency::check() const {
 
 std::string KvramResidency::stats_text() const {
     int64_t res = 0;
+    if (follow_) {   /* VRAM audit 26.11. (track K): a follower's view of the leader's records */
+        for (const G& g : g_)
+            for (int64_t s = 0; s < g.n_slots; ++s) res += g.blk_of[(size_t)s] >= 0;
+        return fmt("follower (the leader's records, RADIANCE_KVRAM_LEND_PAIR=1): %lld steps, %lld with records; promoted %lld blocks "
+                   "(%s a rank), cleared %lld; slots %lld, held now %lld",
+                   (long long)st_.steps, (long long)st_.applies, (long long)st_.promoted, humanb(st_.promoted_bytes).c_str(),
+                   (long long)st_.cleared, (long long)st_.slots, (long long)res) +
+               (lend_ ? fmt("; lever KSL: lent now %lld tokens a group (the most %lld, ceiling %lld), %lld mark moves, %lld drains before "
+                            "a list (VRAM audit 26.11. track K)",
+                            (long long)lend_tok_, (long long)st_.lend_max_tokens, (long long)lend_ceiling(), (long long)st_.lend_sets,
+                            (long long)st_.lend_reclaims)
+                      : std::string());
+    }
     for (const G& g : g_) res += g.n_slots - (int64_t)g.free.size();
     return fmt("%lld steps, %lld with records; promoted %lld blocks (%s a rank), cleared %lld, evictions %lld (sequences), "
                "freed %lld, orphaned %lld; prompt blocks left in place %lld; decode rows %lld, of them %lld (%.1f %%) on "
@@ -416,6 +514,9 @@ std::string KvramResidency::stats_text() const {
                (long long)st_.mandatory_short, (long long)st_.dec_rows, (long long)st_.dec_rows_host,
                st_.dec_rows > 0 ? 100.0 * (double)st_.dec_rows_host / (double)st_.dec_rows : 0.0,
                (long long)st_.slots, (long long)res) +
+           (orphan_drop_ ? fmt("; orphans dropped at their sequence's end %lld blocks (RADIANCE_KVRAM_ORPHAN_DROP=1)",
+                                              (long long)st_.orphans_dropped)
+                                      : std::string()) +
            (lend_ ? fmt("; lever KSL: lent now %lld tokens a group (the most %lld, ceiling %lld), %lld mark moves, %lld reclaims "
                         "by a prompt (tp8 loop D138)",
                         (long long)lend_tok_, (long long)st_.lend_max_tokens, (long long)lend_ceiling(), (long long)st_.lend_sets,

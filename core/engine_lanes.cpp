@@ -2971,6 +2971,7 @@ int Engine::step_loop_lanes() {
             tier_tick();
             expire_tick(rad_mono_ns());
             loan_tick(/*idle=*/true);
+            kvram_pair_lend_tick();   /* VRAM audit 26.11. (track K): no-op unless RADIANCE_KVRAM_LEND_PAIR=1 on a pipeline */
             if (idle < 200) ++idle;
             std::this_thread::sleep_for(std::chrono::microseconds(idle * 5));
             continue;
@@ -3945,6 +3946,7 @@ int Engine::lane_tail_finish(int lane, const RadBatch* b, StepOut& so, bool t_on
     lsched().step_finished();
     tier_tick();
     loan_tick(/*idle=*/false);
+    kvram_pair_lend_tick();   /* VRAM audit 26.11. (track K): no-op unless RADIANCE_KVRAM_LEND_PAIR=1 on a pipeline */
     const uint64_t now = rad_mono_ns();
     arena_tick(now);
     expire_tick(now);
