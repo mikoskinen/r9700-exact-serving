@@ -195,6 +195,14 @@ extern "C" int r4d_quant_act_fp8(long a, long q, long s, int M, int K,
                                 (RadStream)(uintptr_t)stream, false);
 }
 
+/* DRAFTER round 242: the int8 form (quant_act_i8g: scale amax / 127 a (row, 128 of K), codes in -127..127, row-major) by
+ * address, for the iu8 MXFP4 expert form's bench. */
+extern "C" int r4d_quant_act_i8(long a, long q, long s, int M, int K,
+                                int x_ld, int q_ld, int s_ld, long stream) {
+    return quant_act_fp8_launch(a, q, s, M, K, x_ld, q_ld, s_ld,
+                                (RadStream)(uintptr_t)stream, false, true);
+}
+
 extern "C" int r4d_had_quant_act_fp8(long a, long q, long s, int M, int K,
                                      int x_ld, int q_ld, int s_ld, long stream) {
     return quant_act_fp8_launch(a, q, s, M, K, x_ld, q_ld, s_ld,

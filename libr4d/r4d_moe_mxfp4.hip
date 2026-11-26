@@ -20,6 +20,7 @@ struct MxMeta {
     long ar, asr, yr;
     int T, Arows, N, K, experts, topk, sorted_a, parts;
     int stage_out, out16;
+    int i8;   /* DRAFTER round 242: int8 activations (quant_act_i8g) on the iu8 P64 form */
 };
 __device__ const uint8_t* entry(const void* base, long step, int e) {
     return step ? (const uint8_t*)base + (long)e * step : ((const uint8_t* const*)base)[e];
@@ -30,9 +31,15 @@ __device__ const uint8_t* entry(const void* base, long step, int e) {
 /* Eight codes of a packed word to their E4M3 bytes in k order, by table (r4d_mxfp4.h, v_perm on
  * the magnitude): the bytes of the bytewise arithmetic decode in about a third of the
  * instructions. */
-__device__ __forceinline__ uint2 mx_codes8(uint32_t packed) {
+#ifndef R4D_I8_X
+#define R4D_I8_X 0   /* bench-only diagnostics (WRONG values; xeon r242j/n): 1 fp8 WMMA in the iu8 forms, 2 the fp8 decode,
+                      * 3 the chunk chain without its span check, 4 no compute at all (staging only, both forms) */
+#endif
+template <bool I8 = false>
+__device__ __forceinline__ uint2 mx_codes8(uint32_t packed, uint32_t d = 0) {
     uint32_t lo, hi;
-    r4d_mxfp4_unpack8_exact(packed, &lo, &hi);
+    if constexpr (I8 && R4D_I8_X != 2) r4d_mxfp4_unpack8_i8(packed, &lo, &hi, d);
+    else r4d_mxfp4_unpack8_exact(packed, &lo, &hi);
     return uint2{ lo, hi };
 }
 /* The row-group form: a one-wave block per (16 columns, 16 sorted rows), the rows split at each
@@ -353,7 +360,14 @@ __device__ __forceinline__ int mx_live_job(const int* offset, int E, int T, int 
     *first = r0;
     return 2;
 }
-template <int BM, int BN, int StageK, int CT, bool Resident, bool Compact = false>
+/* DRAFTER round 242, template I8 (the iu8 twin, rule B): the same jobs, tiles and stages on int8 operands. The activations are
+ * int8 with an f32 scale a (row, 128 of K) (quant_act_i8g). A weight column's four E8M0 of a 128-chunk span at most 3 in the
+ * release (layer 3: every (column, chunk) of 32 experts, 99.9 % span <= 1; whole rows <= 3). The E2M1 codes are staged as exact
+ * int8 of twice the value (r4d_mxfp4_unpack8_i8); a 32-group is a v_wmma_i32_16x16x16_iu8 pair from zero (|sum| <= 32 x 12 x
+ * 127), and the chunk's four sums are combined in int32 as sum_g << (E_g - min) (exact for a span <= 12), then folded once:
+ * total += (acc x 2^(min - 128)) x activation scale (fma), where the fp8 form folds every group. A wave whose columns span
+ * more (or hold code 255) folds each group with its own 2^(E8M0 - 128) for that chunk. Exact int32 sums either way. */
+template <int BM, int BN, int StageK, int CT, bool Resident, bool Compact = false, int I8 = 0>
 __global__ __launch_bounds__(256)
     R4D_WAVES((MxP64<BM, BN, StageK, CT, Resident>::Waves)) void moe_mxfp4_p64_kernel(
         const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
@@ -368,6 +382,8 @@ __global__ __launch_bounds__(256)
                   "stage chunks must divide evenly over the block, in 64 KiB of LDS");
     __shared__ __align__(16) uint8_t aa[BM * PA], bb[G::BB];
     __shared__ __align__(16) float ss[4 * KB * BN], sa[SAK * BM];
+    __shared__ float ss128[I8 ? KB * BN : 1];   /* the iu8 twin: 2^(chunk min - 128), negative = the 32-group form */
+    __shared__ int sflag[2];   /* the iu8 twin: a stage holds a column chunk spanning more than 3 (parity of the stage) */
     __shared__ int src[BM];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, wave_row = wave / WC,
               wave_col = wave % WC;
@@ -425,12 +441,13 @@ __global__ __launch_bounds__(256)
     const float* asp = as + (long)max(sa_src, 0) * m.asr;
     const int rowbase = wave_row * 16 + (lane >> 4) * 8, colw = wave_col * 16 * TC;
     const bool live = first + wave_row * 16 < end;
-    const uint8_t *wp = w, *ep = ws;
+    const uint8_t *wp = w, *ep = ws, *wep = ws;
     bool wvalid = false, evalid = false;
     auto columns = [&](int col0) {
         const int wn = col0 + wcol, wi = wn % pw, en = col0 + ecol, ei = en % pw;
         wvalid = wn < m.N && wi < cw;
         wp = w + (long)((wn / pw) * cw + wi) * m.wrow[cls] + w0c * 16;
+        if constexpr (I8 == 2) wep = ws + (long)((wn / pw) * cw + wi) * m.srow[cls];
         evalid = tid < BN * KB && en < m.N && ei < cw;
         ep = ws + (long)((en / pw) * cw + ei) * m.srow[cls];
     };
@@ -448,6 +465,8 @@ __global__ __launch_bounds__(256)
               tiles = min(CT, (m.N - colb + BN - 1) / BN), S = tiles * ksn;   /* CT 1 unless Resident, or lever MXJ's
                                                                                  * streamed column tiles (r241: CT > 1 with A re-staged a stage) */
     r4d_u32x4 ra[Resident ? 1 : G::ACh], rw[G::WCh];
+    uint32_t rew[I8 ? G::WCh : 1];   /* the iu8 twin: a code chunk's own column's E8M0 dword of its 128-chunk */
+    int sidx = 0;                     /* the iu8 twin: the stage store() stages */
     uint32_t re = 0x7f7f7f7fu;
     float rsa = 0;
     int cur = -1;
@@ -471,6 +490,10 @@ __global__ __launch_bounds__(256)
             rw[i] = r4d_u32x4{ 0, 0, 0, 0 };
             if (wvalid && k0 + (w0c + i * TPW) * 32 < kc)
                 rw[i] = mx_ldg16(wp + k0 / 2 + i * TPW * 16);
+            if constexpr (I8 == 2) {
+                rew[i] = 0x7f7f7f7fu;
+                if (wvalid && k0 + (w0c + i * TPW) * 32 < kc) rew[i] = mx_ldg4(wep + ((k0 / 32 + w0c + i * TPW) & ~3));
+            }
         }
         re = 0x7f7f7f7fu;
         if (evalid && k0 + ekb * 128 < kc) re = mx_ldg4(ep + (k0 + ekb * 128) / 32);
@@ -484,28 +507,59 @@ __global__ __launch_bounds__(256)
         }
 #pragma unroll
         for (int i = 0; i < G::WCh; ++i) {
+            uint32_t d = 0;
+            if constexpr (I8 == 2) {   /* the shift of this 32-group in its column's chunk; 0 where the chunk spans more than 3 */
+                const uint32_t x = rew[i], b0 = x & 0xffu, b1 = (x >> 8) & 0xffu, b2 = (x >> 16) & 0xffu, b3 = x >> 24;
+                const uint32_t mn = min(min(b0, b1), min(b2, b3)), mxe = max(max(b0, b1), max(b2, b3));
+                const uint32_t eg = (x >> (8 * ((w0c + i * TPW) & 3))) & 0xffu;
+                d = mxe - mn <= 3u && mxe != 255u ? eg - mn : 0u;
+            }
 #pragma unroll
             for (int t = 0; t < 4; ++t)
                 *reinterpret_cast<uint2*>(bb + wcol * PB + (w0c + i * TPW) * 32 + 8 * t) =
-                    mx_codes8(rw[i][t]);
+                    mx_codes8<(I8 != 0)>(rw[i][t], d);
+        }
+        if constexpr (I8 == 2) {
+            if (tid == 0) sflag[(sidx + 1) & 1] = 0;   /* the next stage's flag; read only after two more barriers */
         }
         if (tid < BN * KB) {
 // E8M0 maps directly to the F32 exponent field; code zero is 2^-127, a representable
 // subnormal, and code 255 is NaN.
+            uint32_t mn = 0, fast = 0;
+            if constexpr (I8) {
+                const uint32_t b0 = re & 0xffu, b1 = (re >> 8) & 0xffu, b2 = (re >> 16) & 0xffu, b3 = re >> 24;
+                mn = min(min(b0, b1), min(b2, b3));
+                const uint32_t mxe = max(max(b0, b1), max(b2, b3));
+                fast = I8 == 2 && mxe - mn <= 3u && mxe != 255u;
+                ss128[ekb * BN + ecol] = __uint_as_float(mn >= 2 ? ((mn - 1) << 23) : (0x00400000u >> (1 - mn)));
+                if (I8 == 2 && !fast) atomicOr(&sflag[sidx & 1], 1);
+            }
 #pragma unroll
             for (int g = 0; g < 4; ++g) {
-                const uint32_t exp = (re >> (8 * g)) & 0xffu;
+                const uint32_t exp = fast ? mn : (re >> (8 * g)) & 0xffu;
+                if constexpr (I8)   /* 2^(e - 128): the int8 codes are twice the e2m1 values (x 2^d in a shifted chunk) */
+                    ss[(ekb * 4 + g) * BN + ecol] =
+                        __uint_as_float(exp == 255 ? 0x7fc00000u
+                                        : exp >= 2 ? ((exp - 1) << 23)
+                                                   : (0x00400000u >> (1 - exp)));
+                else
                 ss[(ekb * 4 + g) * BN + ecol] =
                     __uint_as_float(exp == 255 ? 0x7fc00000u
                                     : exp      ? (exp << 23)
                                                : 0x00400000u);
             }
         }
+        if constexpr (I8) ++sidx;
     };
     r4d_fp8::f8v total[TC];
 #pragma unroll
     for (int t = 0; t < TC; ++t) total[t] = r4d_fp8::acc_zero();
+    if constexpr (I8 == 2) {
+        if (tid == 0) sflag[0] = 0;
+        lds_barrier();
+    }
     auto compute = [&](int s) {
+        if constexpr (R4D_I8_X == 4) return;   /* diagnostic: staging only (loads, decode, barriers), no WMMA / fold */
         const int k0 = (s % ksn) * StageK;
 #pragma unroll
         for (int kb = 0; kb < KB; ++kb) {
@@ -515,16 +569,61 @@ __global__ __launch_bounds__(256)
 #pragma unroll
             for (int row = 0; row < 8; ++row) activation[row] = sar[row];
             const int ka = (Resident ? k0 : 0) + kb * 128;
+            if constexpr (I8) {
+                /* the iu8 twin: where every column chunk of the stage spans <= 3 (the codes staged x 2^(E8M0 - chunk min)) a
+                 * tile's chunk is two interleaved chains of four v_wmma_i32_16x16x16_iu8 (even / odd 16-deep steps), added in
+                 * int32 and folded once: total += (sum x 2^(min - 128)) x activation scale (fma). Else each group from zero,
+                 * folded with its own scale (2^(min - 128) for a shifted column, 2^(E8M0 - 128) for the others). */
+                if (I8 == 2 && __builtin_amdgcn_readfirstlane(sflag[s & 1]) == 0) {
+                    r4d_fp8::i2v fa[8];
+#pragma unroll
+                    for (int q = 0; q < 8; ++q) fa[q] = r4d_fp8::frag<AK>(aa, wave_row * 16, ka + q * 16, lane);
+                    r4d_fp8::f8v r2[TC][2];
+#pragma unroll
+                    for (int t = 0; t < TC; ++t) { r2[t][0] = r4d_fp8::acc_zero(); r2[t][1] = r4d_fp8::acc_zero(); }
+#pragma unroll
+                    for (int q = 0; q < 8; ++q)
+#pragma unroll
+                        for (int t = 0; t < TC; ++t)
+                            r2[t][q & 1] = r4d_fp8::mma8<R4D_I8_X != 1>(fa[q], r4d_fp8::frag<StageK>(bb, colw + t * 16, kb * 128 + q * 16, lane), r2[t][q & 1]);
+#pragma unroll
+                    for (int t = 0; t < TC; ++t) {
+                        const float s128 = ss128[kb * BN + colw + t * 16 + (lane & 15)];
+                        const auto a0 = __builtin_bit_cast(r4d_fp8::i8v, r2[t][0]), a1 = __builtin_bit_cast(r4d_fp8::i8v, r2[t][1]);
+#pragma unroll
+                        for (int row = 0; row < 8; ++row)
+                            total[t][row] = __builtin_fmaf((float)(a0[row] + a1[row]) * s128, activation[row], total[t][row]);
+                    }
+                } else {
+#pragma unroll
+                    for (int group = 0; group < 4; ++group) {
+                        const auto fa0 = r4d_fp8::frag<AK>(aa, wave_row * 16, ka + group * 32, lane);
+                        const auto fa1 = r4d_fp8::frag<AK>(aa, wave_row * 16, ka + group * 32 + 16, lane);
+#pragma unroll
+                        for (int t = 0; t < TC; ++t) {
+                            auto raw = r4d_fp8::mma8<R4D_I8_X != 1>(fa0, r4d_fp8::frag<StageK>(bb, colw + t * 16, kb * 128 + group * 32, lane),
+                                                                    r4d_fp8::acc_zero());
+                            raw = r4d_fp8::mma8<R4D_I8_X != 1>(fa1, r4d_fp8::frag<StageK>(bb, colw + t * 16, kb * 128 + group * 32 + 16, lane), raw);
+                            const float scale = ss[(kb * 4 + group) * BN + colw + t * 16 + (lane & 15)];
+#pragma unroll
+                            for (int row = 0; row < 8; ++row)
+                                total[t][row] = __builtin_fmaf(r4d_fp8::acc_val<true>(raw[row]) * scale, activation[row], total[t][row]);
+                        }
+                        sched_barrier();
+                    }
+                }
+                continue;
+            }
 #pragma unroll
             for (int group = 0; group < 4; ++group) {
                 const auto fa0 = r4d_fp8::frag<AK>(aa, wave_row * 16, ka + group * 32, lane);
                 const auto fa1 = r4d_fp8::frag<AK>(aa, wave_row * 16, ka + group * 32 + 16, lane);
 #pragma unroll
                 for (int t = 0; t < TC; ++t) {
-                    auto raw = r4d_fp8::mma(
+                    auto raw = r4d_fp8::mma8<(I8 != 0)>(
                         fa0, r4d_fp8::frag<StageK>(bb, colw + t * 16, kb * 128 + group * 32, lane),
                         r4d_fp8::acc_zero());
-                    raw = r4d_fp8::mma(
+                    raw = r4d_fp8::mma8<(I8 != 0)>(
                         fa1,
                         r4d_fp8::frag<StageK>(bb, colw + t * 16, kb * 128 + group * 32 + 16, lane),
                         raw);
@@ -532,7 +631,7 @@ __global__ __launch_bounds__(256)
 // A dropped row folds zeros (or NaN under a code-255 scale) and is written as 0.
 #pragma unroll
                     for (int row = 0; row < 8; ++row)
-                        total[t][row] += raw[row] * activation[row] * scale;
+                        total[t][row] += r4d_fp8::acc_val<(I8 != 0)>(raw[row]) * activation[row] * scale;
                 }
                 // One group's TC chains at a time: they already give the WMMA pipe independent
                 // work, and a second group in flight would double the raw registers.
@@ -1282,6 +1381,7 @@ int mx_p64_ds() {
  * `g_mx_pin_tile` (kDsTile's index) with the LDS output when `g_mx_pin_so`, any shape; 2 the expert-major form at any row
  * count; 3 the pipelined prefill form (BM32 BN64 K128); 4 the row groups. */
 int g_mx_form_pin = 0, g_mx_pin_tile = 0, g_mx_pin_so = 0;
+int g_mx_i8form = 0;   /* DRAFTER round 242 bench hook: 0 the rule, 1 / 2 the iu8 twin's group fold / chunk chain */
 #ifndef DJ_GU16
 #define DJ_GU16 0    /* BM32 BN64 K256 */
 #endif
@@ -1305,6 +1405,16 @@ int mx_p64_ds_emit(RadStream stream, const RadTensor* aq, const RadTensor* as, c
     const long jobs = C ? ((long)m.T + BM - 1) / BM + std::min<long>(m.experts, m.T) + 1
                         : ((long)m.T + BM - 1) / BM + m.experts;
     if (jobs > 65535) return RAD_E_SHAPE;
+    if (m.i8 == 1)   /* DRAFTER round 242: the iu8 twin, the 32-group fold (decode heights) */
+        return R4D_EMIT(stream, (moe_mxfp4_p64_kernel<BM, BN, SK, CT, false, C, 1>),
+                        dim3(((long)m.N + BN * CT - 1) / (BN * CT), jobs), dim3(256), 0, (const uint8_t*)aq->data,
+                        (const float*)as->data, w[0]->data, s[0]->data, w[1]->data, s[1]->data,
+                        (const int*)sorted->data, (const int*)off->data, (uint16_t*)y->data, m);
+    if (m.i8 == 2)   /* the iu8 twin, the chunk chain (shifted codes, one fold a 128) */
+        return R4D_EMIT(stream, (moe_mxfp4_p64_kernel<BM, BN, SK, CT, false, C, 2>),
+                        dim3(((long)m.N + BN * CT - 1) / (BN * CT), jobs), dim3(256), 0, (const uint8_t*)aq->data,
+                        (const float*)as->data, w[0]->data, s[0]->data, w[1]->data, s[1]->data,
+                        (const int*)sorted->data, (const int*)off->data, (uint16_t*)y->data, m);
     return R4D_EMIT(stream, (moe_mxfp4_p64_kernel<BM, BN, SK, CT, false, C>),
                     dim3(((long)m.N + BN * CT - 1) / (BN * CT), jobs), dim3(256), 0, (const uint8_t*)aq->data,
                     (const float*)as->data, w[0]->data, s[0]->data, w[1]->data, s[1]->data,
@@ -1394,7 +1504,7 @@ int body(const RadArgs* a, RadStream stream) {
     }
     m.N = (int)std::max(nn[0], nn[1]);
     m.K = (int)std::max(kk[0], kk[1]);
-    if (aq->dtype != RAD_F8E4M3 || as->dtype != RAD_F32 || y->dtype != RAD_BF16 ||
+    if ((aq->dtype != RAD_F8E4M3 && aq->dtype != RAD_I8) || as->dtype != RAD_F32 || y->dtype != RAD_BF16 ||
         sorted->dtype != RAD_I32 || off->dtype != RAD_I32)
         return RAD_E_DTYPE;
     if (aq->rank != 2 || aq->shape[0] > INT_MAX || aq->shape[1] != m.K || aq->stride[1] != 1 ||
@@ -1417,17 +1527,21 @@ int body(const RadArgs* a, RadStream stream) {
     m.ar = aq->stride[0];
     m.asr = as->stride[0];
     m.yr = y->stride[0];
+    /* DRAFTER round 242, the iu8 twin's form: the 32-group fold (1) up to 192 token rows / 384 sorted rows (where the live-jobs
+     * grid runs), the chunk chain (2) above (xeon r242: ETP=1 rank 0 at 16 / 32 tokens 1: 537 / 935, 2: 563 / 987 us a
+     * layer-chain; at 1,024 / 4,096 tokens 1: 4,416 / 11,021, 2: 3,325 / 8,664). Bench hook r4d_moe_mxfp4_i8form pins one. */
+    m.i8 = aq->dtype != RAD_I8 ? 0 : g_mx_i8form ? g_mx_i8form : m.T <= (m.sorted_a ? 384 : 192) ? 1 : 2;
     /* MXFP4 TP8 (b): the bench hook's pinned forms (r4d_moe_mxfp4_pin_form), then DeepSeek's whole-expert shapes under
      * R4D_MX_P64_DS (mx_p64_ds above). */
     const RadTensor* const wq[2] = { w[0], w[1] };
     const RadTensor* const sq[2] = { s[0], s[1] };
-    if (g_mx_form_pin == 6) return mx_reg_tile(g_mx_pin_tile, stream, aq, as, wq, sq, sorted, off, y, m);   /* lever MXR */
+    if (g_mx_form_pin == 6) return m.i8 ? RAD_E_DTYPE : mx_reg_tile(g_mx_pin_tile, stream, aq, as, wq, sq, sorted, off, y, m);   /* lever MXR */
     if (g_mx_form_pin == 1 || g_mx_form_pin == 5) {   /* 5: the P64 tile on the live-jobs grid (lever MXJ) */
         m.stage_out = g_mx_pin_so;
         m.out16 = (reinterpret_cast<uintptr_t>(y->data) & 15) == 0 && m.yr % 8 == 0;
         return mx_p64_ds_tile(g_mx_pin_tile, stream, aq, as, wq, sq, sorted, off, y, m, g_mx_form_pin == 5);
     }
-    const bool ds_ep = mx_p64_ds() && top == 6 && nn[0] == nn[1] && kk[0] == kk[1] &&
+    const bool ds_ep = (mx_p64_ds() || m.i8) && top == 6 && nn[0] == nn[1] && kk[0] == kk[1] &&
                        ((parts == 2 && nn[0] == 4608 && kk[0] == 5120) ||
                         (parts == 1 && nn[0] == 5120 && kk[0] == 2304));
     /* The tile by routed rows a call (m.T = tokens x 6, both projections), measured on the xeon (GPU2, cold, layer 20's real
@@ -1438,11 +1552,12 @@ int body(const RadArgs* a, RadStream stream) {
      * 11,107 that serve these heights today); to 6,143 gate_up BM32 BN64 K128 (512 tokens: 2,274 against 17,497); from 6,144
      * rows (1,024 tokens) BM64 BN128 K128 with the LDS output for both (1,024 / 2,048 / 4,096 tokens: 2,910 / 4,671 / 8,097
      * against 28,718 / 53,240 / 94,666). */
-    if (ds_ep && g_mx_form_pin == 0 && m.T >= 96) {   /* below 16 tokens (unmeasured): the expert-major form, the same bytes */
+    if (ds_ep && g_mx_form_pin == 0 && (m.T >= 96 || m.i8)) {   /* below 16 tokens (unmeasured): the expert-major form, the same bytes;
+                                                                    * the iu8 twin (round 242): tile 5 on the live-jobs grid there */
         const int tile = m.T < 768 ? 5 : m.T < 6144 ? (m.sorted_a ? 8 : m.T < 3072 ? 0 : 6) : 2;
         m.stage_out = tile == 2;
         m.out16 = (reinterpret_cast<uintptr_t>(y->data) & 15) == 0 && m.yr % 8 == 0;
-        const int rc = mx_p64_ds_tile(tile, stream, aq, as, wq, sq, sorted, off, y, m);
+        const int rc = mx_p64_ds_tile(tile, stream, aq, as, wq, sq, sorted, off, y, m, m.i8 && m.T < 96);
         if (rc != RAD_E_SHAPE) return rc;   /* a grid past 65,535 jobs: the forms below */
     }
     /* MXFP4 TP8 (b2), R4D_MX_P64_DS: DeepSeek's ETP=1 width slices (deepseek41 RADIANCE_DS41_ETP=1 + RADIANCE_DS41_MX_A8: every
@@ -1455,7 +1570,7 @@ int body(const RadArgs* a, RadStream stream) {
      * 256: 240 / 486 / 704 against 247 / 540 / 918), from 6,144 BM64 BN128 K128 with the LDS output (1,024 / 4,096: 1,178 /
      * 2,836). Below 96 rows the expert-major form. The same per-element sequence: no byte moves. */
     const auto ds_w = [](long v) { return v >= 128 && v < 2304 && v % 128 == 0; };
-    const bool ds_etp = !ds_ep && mx_p64_ds() && top == 6 &&
+    const bool ds_etp = !ds_ep && (mx_p64_ds() || m.i8) && top == 6 &&
                         ((parts == 2 && kk[0] == 5120 && kk[1] == 5120 && ds_w(nn[0] / 2) && ds_w(nn[1] / 2)) ||
                          (parts == 1 && nn[0] == 5120 && nn[1] == 5120 && ds_w(kk[0]) && ds_w(kk[1])));
     /* DRAFTER lever MXJ (R4D_MX_DJ=1): at the ETP=1 slices gate_up up to 192 routed rows (32 tokens) on the live-jobs grid at
@@ -1465,7 +1580,7 @@ int body(const RadArgs* a, RadStream stream) {
      * block streamed as one stage sequence (tile 14) up to 384 rows (64 tokens): down us a call at 5 / 10 / 20 / 48 / 64 tokens
      * 99-103 / 165-174 / 294-304 (the grid alone) -> 93-98 / 157-167 / 274-286, and 383-439 / 433-513 (today's tile 8) -> 331-370 /
      * 381-461. gate_up keeps tile 0 (on the grid up to 192 rows). */
-    const bool dj = mx_dj() == 1 && m.T <= (m.sorted_a ? 384 : 192);
+    const bool dj = (mx_dj() == 1 || m.i8) && m.T <= (m.sorted_a ? 384 : 192);   /* the iu8 twin: MXJ's grid always */
     if (ds_etp && g_mx_form_pin == 0 && (m.T >= 96 || dj)) {
         const int tile = dj && m.sorted_a ? DJ_DOWN
                          : m.T < 96 ? DJ_GU16
@@ -1475,6 +1590,7 @@ int body(const RadArgs* a, RadStream stream) {
         const int rc = mx_p64_ds_tile(tile, stream, aq, as, wq, sq, sorted, off, y, m, dj);
         if (rc != RAD_E_SHAPE) return rc;
     }
+    if (m.i8) return RAD_E_DTYPE;   /* the iu8 twin exists for the P64 forms only */
     // Validated GLM projections at TP4 and TP8: retain the small/decode path and other models.
     const bool glm_prefill = ne == 288 && top == 8 && nn[0] == nn[1] && kk[0] == kk[1] &&
                              ((parts == 2 && (nn[0] == 1024 || nn[0] == 512) && kk[0] == 4096) ||
@@ -1565,6 +1681,8 @@ extern "C" int r4d_rad_moe_mxfp4(const RadArgs* a, RadStream stream) { return bo
 extern "C" void r4d_moe_mxfp4_pin_small(int form) { g_mx_small_pin = form; }
 /* DRAFTER lever MXJ bench hook: 1 the live-jobs grid in the rule (as R4D_MX_DJ=1), 0 off. */
 extern "C" void r4d_moe_mxfp4_dj(int on) { g_mx_dj = on == 1 ? 1 : 0; }
+/* DRAFTER round 242 bench hook: the iu8 twin's form (0 the rule, 1 the 32-group fold, 2 the chunk chain). */
+extern "C" void r4d_moe_mxfp4_i8form(int form) { g_mx_i8form = form == 1 || form == 2 ? form : 0; }
 /* MXFP4 TP8 (b) bench hook: see g_mx_form_pin. */
 extern "C" void r4d_moe_mxfp4_pin_form(int form, int tile, int stage_out) {
     g_mx_form_pin = form;
