@@ -216,6 +216,12 @@ TEST(the_sp_route_switches_are_deepseek41s_and_a_followers) {
         std::string e;
         CHECK(!fn4::check("pp_bg_room", 100, &e));      /* 0 or 256 .. 65536 */
         CHECK(fn4::check("pp_bg_room", 2600, &e));
+        CHECK(fn4::check("pp_bg_room", 4160 + 1048576, &e));       /* tp8 loop D146 (BGC): + 1048576 x K, K 1 .. 8 */
+        CHECK(fn4::check("pp_bg_room", 1048576, &e));              /* K 1 on the shared budget */
+        CHECK(fn4::check("pp_bg_room", 65536 + 8 * 1048576, &e));
+        CHECK(!fn4::check("pp_bg_room", 9 * 1048576, &e));         /* K 9 */
+        CHECK(!fn4::check("pp_bg_room", 100 + 1048576, &e));       /* rows 100 */
+        CHECK(!fn4::check("pp_bg_room", -1, &e));
         CHECK(!fn4::check("pp_bg_join_ms", 60001, &e));
     }
     for (const int i : { (int)fn4::kDs41Sphc, (int)fn4::kDs41SphcAttn, (int)fn4::kDs41SphcSeg }) {
