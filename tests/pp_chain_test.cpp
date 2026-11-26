@@ -24,6 +24,7 @@
 #include <nlohmann/json.hpp>
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -502,6 +503,86 @@ TEST(a_looped_chain_in_segments_with_a_bg_lane_serves_one_process_tokens) {
     if (std::string(bg) == "2") CHECK(slogs[0].find(" 0 checks held a segment's save") == std::string::npos);   /* the rule acted */
     if (differ) fprintf(stderr, "    leader:\n%s\n    stage 1:\n%s\n", tail(pp.lead.output(), 30).c_str(), tail(slogs[0], 30).c_str());
     }
+}
+
+/* P3 round 2: the two follower stages' crossings in shared rings (RADIANCE_PP_CHAIN_LINK=shm: one ring a crossing a lane, made by
+ * the receiver in a shared directory, mapped by the sender; nothing copied) -- one process's tokens at three lanes and in segments
+ * with a BG lane; every ring file is gone once the stages are ready; a stage without the setting refuses by the 'link' fact. */
+TEST(a_looped_chain_over_shared_rings_serves_one_process_tokens) {
+    tiny::TempDir shm("pp_chain_shm");
+    const std::vector<std::string> fshm = { "RADIANCE_PP_CHAIN_LINK=shm", "RADIANCE_PP_CHAIN_SHM_DIR=" + shm.path };
+    auto files_in = [&]() {
+        int n = 0;
+        if (DIR* d = opendir(shm.path.c_str())) {
+            while (dirent* e = readdir(d)) n += std::strncmp(e->d_name, "rad-p3-", 7) == 0;
+            closedir(d);
+        }
+        return n;
+    };
+    struct Arm { World* (*w)(); const char* stages; const char* lanes; bool seg; int rings; };
+    /* 6 layers, 3 lanes: S1 -> S2 into 2 and 4, S2 -> S1 into 3 = 3 crossings x 3 lanes; 8 layers in segments, 4 lanes + BG 1 */
+    for (const Arm a : { Arm{ [] { return &world6(); }, "0:1+5:6/1:2+3:4/2:3+4:5", "3", false, 9 },
+                         Arm{ [] { return &world8(); }, "0:1+7:8/1:3+5:6/3:5+6:7", "4", true, 12 } }) {
+        World& w = *a.w();
+        REQUIRE(w.ok);
+        std::vector<std::vector<int32_t>> ref;
+        {
+            Serving one;
+            REQUIRE(one.start(w, "", { "--max-num-seqs", "6" }));
+            ref = lane_set(one.port);
+            kill(one.lead.child.pid, SIGTERM);
+            CHECK_EQ(one.lead.finish(60), 0);
+        }
+        std::vector<std::string> fe = fshm;
+        if (a.seg) fe = cat(fe, { "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_PREFILL=1", "RADIANCE_PP_SEG_ROWS=64",
+                                  "RADIANCE_PP_SEG_TEST_WAIT_MS=30" });
+        Serving pp;
+        REQUIRE(pp.start(w, a.stages, { "--max-num-seqs", "6", "--pp-lanes", a.lanes },
+                         a.seg ? cat(kSplitEnv, { "RADIANCE_PP_BG_LANE=1" }) : kSplitEnv, {}, { {}, fe, fe }));
+        const int left = files_in();
+        const std::vector<std::vector<int32_t>> got = lane_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        CHECK_EQ(pp.lead.finish(60), 0);
+        std::vector<std::string> slogs;
+        for (auto& s : pp.stage) {
+            CHECK_EQ(s->finish(30), 0);
+            slogs.push_back(s->output());
+        }
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) differ += ref[i] != got[i];
+        /* each stage maps the other's files for what it sends: S1 sends 2 crossings, S2 1 (x lanes) */
+        int mapped = 0;
+        for (const std::string& sl : slogs) {
+            const size_t at = sl.find(" shared ring(s) in ");
+            if (at == std::string::npos) continue;
+            size_t b = sl.rfind(" over ", at);
+            mapped += b == std::string::npos ? 0 : std::atoi(sl.c_str() + b + 6);
+        }
+        const size_t at = slogs[0].rfind("the leader stopped after");
+        fprintf(stderr, "    shared rings, %s, %s lanes%s: %d of %zu prompts differ; %d ring(s) mapped by the senders, %d file(s) left once "
+                "ready; stage 1: %s\n", a.stages, a.lanes, a.seg ? " + segments + BG 1" : "", differ, ref.size(), mapped, left,
+                at == std::string::npos ? "(no line)" : slogs[0].substr(at, slogs[0].find('\n', at) - at).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(mapped, a.rings);
+        CHECK_EQ(left, 0);
+        for (const std::string& sl : slogs) CHECK(sl.find("shared ring file(s) unlinked") != std::string::npos);
+        if (differ) fprintf(stderr, "    leader:\n%s\n    stage 1:\n%s\n", tail(pp.lead.output(), 30).c_str(), tail(slogs[0], 30).c_str());
+    }
+    /* one stage with the shared link, the other without: the second rendezvous names the link and nobody serves; no file stays */
+    World& w = world6();
+    Serving b;
+    CHECK(!b.start(w, "0:1+5:6/1:2+3:4/2:3+4:5", {}, {}, {}, { {}, {}, fshm }));
+    CHECK(b.lead.finish(30) != 0);
+    bool named = false;
+    for (auto& st : b.stage) {
+        if (!st) continue;
+        CHECK(st->finish(30) != 0);
+        named = named || st->output().find("differ: link") != std::string::npos;
+    }
+    if (!named) for (auto& st : b.stage) if (st) fprintf(stderr, "    a stage:\n%s\n", tail(st->output()).c_str());
+    CHECK(named);
+    CHECK_EQ(files_in(), 0);
 }
 
 /* A stage killed under a long request: the leader fails it and exits non-zero within seconds, and so does the other stage. */

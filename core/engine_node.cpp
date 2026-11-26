@@ -38,6 +38,8 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -3786,6 +3788,39 @@ int Engine::pp_agree_min(uint16_t kind, const char* key, int64_t* value, const c
 }
 
 /* The crossings, the rings this node holds of them and which link carries each (pp_serve_setup's first part on a chain). */
+/* P3 round 2: the data path between this node and `peer`. The leader's links follow --node-link (cfg_.node_link); a link between
+ * two follower stages RADIANCE_PP_CHAIN_LINK: tcp (the default), verbs, or shm -- the two stages share each crossing's ring through
+ * a file in RADIANCE_PP_CHAIN_SHM_DIR (default /dev/shm; both containers must see the same directory), so nothing is copied. */
+int Engine::pp_chain_link_mode(int peer) const {
+    if (cfg_.pp_rank == 0 || peer == 0) return cfg_.node_link == 1 ? 1 : 0;
+    const char* v = std::getenv("RADIANCE_PP_CHAIN_LINK");
+    if (v && !std::strcmp(v, "verbs")) return 1;
+    if (v && !std::strcmp(v, "shm")) return 2;
+    return 0;
+}
+
+namespace {
+/* a shared ring file's bytes mapped (and, on a card backend, pinned for every card in place); null with the reason */
+void* chain_shm_map(int fd, int64_t bytes, std::string* why) {
+    if (!std::strcmp(device_backend_name(), "host")) {   /* no card: plain shared memory */
+        void* p = ::mmap(nullptr, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (p == MAP_FAILED) { *why = fmt("mmap: %s", std::strerror(errno)); return nullptr; }
+        return p;
+    }
+    void* p = rad_dev_map_file(fd, 0, bytes);
+    if (!p) *why = rad_dev_last_error();
+    return p;
+}
+std::string chain_shm_path(const std::string& dir, uint64_t nonce, int j, int lane) {
+    return fmt("%s/rad-p3-%016llx-x%d-l%d", dir.c_str(), (unsigned long long)nonce, j, lane);
+}
+/* the file's length for a ring: its header and payload rounded up to 2 MiB (rad_dev_map_file maps whole 2 MiB-aligned ranges) */
+int64_t chain_shm_bytes(int64_t cap) {
+    const int64_t a = (int64_t)2 << 20;
+    return (RAD_PP_RING_HDR + cap + a - 1) / a * a;
+}
+}  /* namespace */
+
 int Engine::pp_chain_rings() {
     PpGlobal& g = pp_g();
     const auto& H = cfg_.pp_hops;
@@ -3861,7 +3896,39 @@ int Engine::pp_chain_rings() {
         /* the ring's id is the plugin's ring slot for it here: the leader sends X1 and receives X2; a follower stage receives
          * every crossing into one of its ranges as X1 and sends every one out as X2 */
         const int id = me == 0 ? (sends ? RAD_PP_X1 : RAD_PP_X2) : (sends ? RAD_PP_X2 : RAD_PP_X1);
+        const bool shm = pp_chain_link_mode(x.peer) == 2;
+        if (shm && sends) continue;   /* P3 round 2: the receiver's file, mapped after rendezvous 2 (pp_chain_setup) */
+        if (shm && !pp_shm_nonce_) {
+            const char* d = std::getenv("RADIANCE_PP_CHAIN_SHM_DIR");
+            pp_shm_dir_ = d && *d ? d : "/dev/shm";
+            uint64_t n = 0;
+            if (FILE* u = std::fopen("/dev/urandom", "rb")) { if (std::fread(&n, sizeof n, 1, u) != 1) n = 0; std::fclose(u); }
+            pp_shm_nonce_ = (n ^ (uint64_t)rad_mono_ns() ^ ((uint64_t)getpid() << 32)) | 1;
+        }
         for (int lane = 0; lane < n_lanes_; ++lane) {
+            if (shm) {
+                const std::string path = chain_shm_path(pp_shm_dir_, pp_shm_nonce_, x.j, lane);
+                const int64_t fb = chain_shm_bytes(x.cap);
+                const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+                std::string why = fd < 0 ? fmt("open: %s", std::strerror(errno)) : std::string();
+                if (fd >= 0 && ::ftruncate(fd, (off_t)fb) != 0) why = fmt("ftruncate to %s: %s", humanb(fb).c_str(), std::strerror(errno));
+                void* mem = fd >= 0 && why.empty() ? chain_shm_map(fd, fb, &why) : nullptr;
+                if (fd >= 0) ::close(fd);
+                if (!mem) {
+                    if (fd >= 0) ::unlink(path.c_str());
+                    RAD_ERR("pipeline chain: the shared ring %s of the crossing into layer %d, lane %d (%s): %s (RADIANCE_PP_CHAIN_LINK=shm "
+                            "needs RADIANCE_PP_CHAIN_SHM_DIR on a tmpfs both stages' containers mount)", path.c_str(), x.at, lane,
+                            humanb(fb).c_str(), why.c_str());
+                    for (const std::string& f : pp_shm_files_) ::unlink(f.c_str());
+                    return RAD_E_NOMEM;
+                }
+                pp_shm_files_.push_back(path);
+                RadPpRing* r = static_cast<RadPpRing*>(mem);
+                net::ring_init(r, id, (uint64_t)x.cap, cfg_.tp, (uint64_t)env_ms("RADIANCE_PP_RECV_DEADLINE_MS", 600000));
+                x.ring[lane] = r;
+                P->recv[(size_t)lane * (size_t)K + (size_t)x.local] = r;
+                continue;
+            }
             void* mem = rad_dev_alloc(RAD_PP_RING_HDR + x.cap, RAD_MEM_HOST_PINNED);
             if (!mem) {
                 RAD_ERR("pipeline chain: no pinned host memory for the ring of the crossing into layer %d, lane %d (%s)", x.at, lane,
@@ -3887,12 +3954,72 @@ int Engine::pp_chain_rings() {
     return RAD_OK;
 }
 
+/* P3 round 2: every crossing this node sends to `P` (a shared link) lands in a ring the peer made: its file in this node's
+ * RADIANCE_PP_CHAIN_SHM_DIR named by the peer's nonce (its 'shm rings' fact), mapped and pinned here as this node's send ring. The
+ * header is the peer's (ring_init there); this node adds only its send-side words (the split). */
+int Engine::pp_chain_map_peer(PpPeer& P, const std::string* fact) {
+    const int me = cfg_.pp_rank;
+    char pdir[512] = "";
+    unsigned long long nonce = 0;
+    if (!fact || std::sscanf(fact->c_str(), "%511s %llx", pdir, &nonce) != 2 || !nonce) {
+        RAD_ERR("pipeline chain: stage %d named no shared rings (its 'shm rings' fact: '%s')", P.peer, fact ? fact->c_str() : "none");
+        return RAD_E_STATE;
+    }
+    if (pp_shm_dir_.empty()) {
+        const char* d = std::getenv("RADIANCE_PP_CHAIN_SHM_DIR");
+        pp_shm_dir_ = d && *d ? d : "/dev/shm";
+    }
+    const int K = pp_link_k_;
+    int n = 0;
+    for (int i : P.xing) {
+        PpXing& x = pp_xing_[(size_t)i];
+        if (x.from != me) continue;
+        for (int lane = 0; lane < n_lanes_; ++lane) {
+            const std::string path = chain_shm_path(pp_shm_dir_, (uint64_t)nonce, x.j, lane);
+            const int64_t fb = chain_shm_bytes(x.cap);
+            const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+            std::string why;
+            struct stat st{};
+            if (fd < 0) why = fmt("open: %s (stage %d made it in %s: the two containers must mount one directory there)",
+                                  std::strerror(errno), P.peer, pdir);
+            else if (::fstat(fd, &st) != 0 || (int64_t)st.st_size != fb)
+                why = fmt("its size is %lld bytes, a ring of this crossing needs %lld", (long long)st.st_size, (long long)fb);
+            void* mem = fd >= 0 && why.empty() ? chain_shm_map(fd, fb, &why) : nullptr;
+            if (fd >= 0) ::close(fd);
+            RadPpRing* r = static_cast<RadPpRing*>(mem);
+            if (r && (__atomic_load_n(&r->magic, __ATOMIC_ACQUIRE) != RAD_PP_RING_MAGIC || r->cap != (uint64_t)x.cap ||
+                      r->n_ranks < 1 || r->ready != 0 || r->landed != 0)) {
+                why = fmt("its header is not a fresh ring of this crossing (magic %llx, cap %llu want %lld, readers %llu, payloads %llu / %llu)",
+                          (unsigned long long)r->magic, (unsigned long long)r->cap, (long long)x.cap, (unsigned long long)r->n_ranks,
+                          (unsigned long long)r->ready, (unsigned long long)r->landed);
+                r = nullptr;
+            }
+            if (!r) {
+                RAD_ERR("pipeline chain: the shared ring %s of the crossing into layer %d (to stage %d), lane %d: %s", path.c_str(), x.at,
+                        P.peer, lane, why.c_str());
+                return RAD_E_STATE;
+            }
+            if (cfg_.tp >= 2) {
+                r->send_split = (uint64_t)pp_send_split();
+                r->send_ranks = (uint64_t)cfg_.tp;
+            }
+            x.ring[lane] = r;
+            P.send[(size_t)lane * (size_t)K + (size_t)x.local] = r;
+            ++n;
+        }
+    }
+    RAD_INFO("pipeline chain: stage %d -> %d over %d shared ring(s) in %s (stage %d's, nonce %016llx): nothing copied on the host",
+             me, P.peer, n, pp_shm_dir_.c_str(), P.peer, nonce);
+    return RAD_OK;
+}
+
 /* pp_serve_setup's rest on a chain: rendezvous 2 on every link, the data paths, the threads, the ready exchange. */
 int Engine::pp_chain_setup() {
     PpGlobal& g = pp_g();
+    /* P3 round 2: a start that fails before every link is ready leaves no ring file behind */
+    struct ShmUnlink { std::vector<std::string>& f; ~ShmUnlink() { for (const std::string& x : f) ::unlink(x.c_str()); f.clear(); } }
+        shm_unlink_guard{ pp_shm_files_ };
     const int me = cfg_.pp_rank;
-    const char* clv = std::getenv("RADIANCE_PP_CHAIN_LINK");   /* the link between two follower stages: tcp (default) | verbs */
-    const int chain_link = clv && !std::strcmp(clv, "verbs") ? 1 : 0;
     /* ---- rendezvous 2, a link at a time */
     for (PpPeer& P : pp_peers_) {
         net::Facts f;
@@ -3914,7 +4041,9 @@ int Engine::pp_chain_setup() {
         f.add("step batch layout", fmt("%016llx", (unsigned long long)sched_.wire_layout()));
         f.add("lanes", std::to_string(n_lanes_));
         f.add("chain rings a lane", std::to_string(pp_link_k_));
-        f.add("link", fmt("%s", (me == 0 || P.peer == 0 ? cfg_.node_link : chain_link) ? "verbs" : "tcp"));
+        const int mode = pp_chain_link_mode(P.peer);
+        f.add("link", mode == 2 ? "shm" : mode == 1 ? "verbs" : "tcp");
+        if (mode == 2) f.add("shm rings", fmt("%s %016llx", pp_shm_dir_.c_str(), (unsigned long long)pp_shm_nonce_));
         for (int i : P.xing) {
             const PpXing& x = pp_xing_[(size_t)i];
             f.add(fmt("crossing into %d", x.at), fmt("%d -> %d, %lld bytes a row in %d part(s), ring %d", x.from, x.to,
@@ -3926,7 +4055,7 @@ int Engine::pp_chain_setup() {
             RAD_ERR("pipeline chain: the second rendezvous with stage %d failed: %s", P.peer, err.c_str());
             return RAD_E_IO;
         }
-        std::vector<std::string> own2 = { "kv tokens", "checkpoint slots" };
+        std::vector<std::string> own2 = { "kv tokens", "checkpoint slots", "shm rings" };
         for (const KVGroupPlan& p : kv.plans()) own2.push_back(fmt("kv blocks %d", p.index));
         std::vector<std::string> diff = net::differences(f, theirs, own2);
         /* the carve rule (review F1) against the leader: wherever a follower stage holds a group, the leader's count of it may
@@ -3956,6 +4085,8 @@ int Engine::pp_chain_setup() {
             P.link->fail("the second rendezvous found differences between the nodes");
             return RAD_E_STATE;
         }
+        /* P3 round 2: a shared link's send rings are the peer's receive rings -- its files, named by its nonce */
+        if (mode == 2) RAD_TRY(pp_chain_map_peer(P, theirs.find("shm rings")));
     }
     /* a follower stage refuses a replayed block id or slot past its own carve (BatchBuilder::set_wire_limits) */
     if (pp_follower()) {
@@ -3977,7 +4108,8 @@ int Engine::pp_chain_setup() {
     /* ---- the data paths, the rings, the threads */
     const int nix = pp_link_k_ * n_lanes_;
     for (PpPeer& P : pp_peers_) {
-        const bool verbs = (me == 0 || P.peer == 0) ? cfg_.node_link == 1 : chain_link == 1;
+        const int mode = pp_chain_link_mode(P.peer);
+        const bool verbs = mode == 1;
         if (verbs && !P.xing.empty()) {
             sockaddr_storage a{};
             socklen_t al = sizeof a;
@@ -3997,6 +4129,9 @@ int Engine::pp_chain_setup() {
             P.link->set_data_path(std::move(dp));
         }
         P.link->attach_n(P.send.data(), P.recv.data(), nix);
+        if (mode == 2)   /* P3 round 2: every send ring of this link is the peer's receive ring */
+            for (int ix = 0; ix < nix; ++ix)
+                if (P.send[(size_t)ix]) P.link->set_shared(ix);
         if (pp_leader())
             P.link->on_control = [this](net::Msg& m) -> bool {
                 if (m.h.kind == net::kFn4Ans) {
@@ -4036,6 +4171,11 @@ int Engine::pp_chain_setup() {
             return RAD_E_IO;
         }
     }
+    /* P3 round 2: every peer has mapped this node's ring files (its ready came after its mapping): the names go, the memory stays */
+    for (const std::string& f : pp_shm_files_) ::unlink(f.c_str());
+    if (!pp_shm_files_.empty())
+        RAD_INFO("pipeline chain: stage %d's %zu shared ring file(s) unlinked (mapped on both stages)", me, pp_shm_files_.size());
+    pp_shm_files_.clear();
     if (pp_leader()) {
         /* the leader's control frames from here on reach every stage (not the rendezvous': those go a link at a time) */
         for (PpPeer& a : pp_peers_)

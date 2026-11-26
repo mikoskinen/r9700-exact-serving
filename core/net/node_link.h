@@ -229,6 +229,13 @@ public:
     void add_fanout(NodeLink* l) { if (l && l != this) fan_.push_back(l); }
     void add_group(NodeLink* l) { if (l && l != this) group_.push_back(l); }
     void stop_from_group(const std::string& why);
+    /* P3 round 2 (RADIANCE_PP_CHAIN_LINK=shm): send ring `id` IS the peer's receive ring -- one header and payload in a shared
+     * file both processes map and pin (two stages on one host). Nothing is copied: the proxy publishes the ring's `landed` once
+     * stage_send published `ready` (the header's rows / bytes / parts are stage_send's own), and sets `sent` -- stage_send's
+     * gate for the next payload -- only once every reader of the peer (the header's n_ranks) has taken it. The socket keeps the
+     * control frames and the heartbeats. Before start(), after attach_n(). */
+    void set_shared(int id) { if (id >= 0 && id < kLinkMaxIx) shared_[id] = true; }
+    bool shared(int id) const { return id >= 0 && id < kLinkMaxIx && shared_[id]; }
     /* P3: the stage watchdog keys on two-node roles (X1 in -> X2 out); a chain link turns it off (the rings' device deadline
      * stays). Before start(). */
     void set_stage_ms(int ms) { o_.stage_ms = ms; }
@@ -250,12 +257,17 @@ private:
     void proxy_loop();
     void hb_loop();
     int  send_data(int id, RadPpRing* r);
+    /* P3 round 2: a shared ring's turn of the proxy -- publish a new payload as landed, or free the ring once every reader
+     * took the one in flight. 1 when it moved, 0 when not, < 0 when the link went down. */
+    int  shared_turn(int id, RadPpRing* r);
 
     int      fd_ = -1;
     LinkOpts o_;
     RadPpRing* send_[kLinkMaxIx] = {};
     RadPpRing* recv_[kLinkMaxIx] = {};
     uint64_t   sent_[kLinkMaxIx] = {};
+    bool       shared_[kLinkMaxIx] = {};     /* P3 round 2: set_shared */
+    bool       inflight_[kLinkMaxIx] = {};   /* a shared ring's payload landed, not yet taken by every reader (the proxy's) */
     int        n_ix_ = RAD_PP_N_RINGS;   /* ring indices attached: RAD_PP_N_RINGS a lane (P3: a chain link's crossings a lane) */
     std::vector<NodeLink*> fan_, group_;   /* P3 */
     std::unique_ptr<DataPath> dp_;

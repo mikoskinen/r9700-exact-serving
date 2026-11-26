@@ -20,10 +20,12 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -262,14 +264,22 @@ TEST(fuzz_no_damaged_frame_is_accepted_and_none_crashes) {
 /* A runs the leader's side (sends X1, receives X2), B the follower's (receives X1, sends X2); two
  * reader threads a receive ring stand for two ranks. Each round: A puts X1, both B readers take it
  * and B puts X2 derived from it, both A readers take X2 and check it. */
-void run_crossings(NodeLink& A, NodeLink& B, int rounds, uint64_t cap, bool big) {
-    Ring a_x1(RAD_PP_X1, cap, 0), a_x2(RAD_PP_X2, cap, 2), b_x1(RAD_PP_X1, cap, 2), b_x2(RAD_PP_X2, cap, 0);
+/* `shared` (P3 round 2): each crossing ONE ring both links hold (the sender's send ring is the receiver's receive ring, as two
+ * stages map one file): the sender's link publishes it in place (set_shared), nothing crosses the socket but heartbeats. */
+void run_crossings(NodeLink& A, NodeLink& B, int rounds, uint64_t cap, bool big, bool shared = false) {
+    Ring a_x1(RAD_PP_X1, cap, shared ? 2 : 0), a_x2(RAD_PP_X2, cap, 2), b_x1(RAD_PP_X1, cap, 2), b_x2(RAD_PP_X2, cap, shared ? 2 : 0);
+    RadPpRing* const x1_recv = shared ? a_x1.r : b_x1.r;   /* shared: B reads A's ring of X1, A reads B's ring of X2 */
+    RadPpRing* const x2_recv = shared ? b_x2.r : a_x2.r;
     RadPpRing* as[RAD_PP_N_RINGS] = { a_x1.r, nullptr };
-    RadPpRing* ar[RAD_PP_N_RINGS] = { nullptr, a_x2.r };
+    RadPpRing* ar[RAD_PP_N_RINGS] = { nullptr, x2_recv };
     RadPpRing* bs[RAD_PP_N_RINGS] = { nullptr, b_x2.r };
-    RadPpRing* br[RAD_PP_N_RINGS] = { b_x1.r, nullptr };
+    RadPpRing* br[RAD_PP_N_RINGS] = { x1_recv, nullptr };
     A.attach(as, ar);
     B.attach(bs, br);
+    if (shared) {
+        A.set_shared(RAD_PP_X1);
+        B.set_shared(RAD_PP_X2);
+    }
     A.start();
     B.start();
     std::mt19937_64 g(5);
@@ -284,8 +294,8 @@ void run_crossings(NodeLink& A, NodeLink& B, int rounds, uint64_t cap, bool big)
             const uint64_t n = sizes[(size_t)i];
             in0.resize(n);
             in1.resize(n);
-            std::thread r1([&] { if (ring_take(b_x1.r, 1, in1.data(), n, (uint64_t)i + 1) != RAD_OK) ++bad; });
-            if (ring_take(b_x1.r, 0, in0.data(), n, (uint64_t)i + 1) != RAD_OK) ++bad;
+            std::thread r1([&] { if (ring_take(x1_recv, 1, in1.data(), n, (uint64_t)i + 1) != RAD_OK) ++bad; });
+            if (ring_take(x1_recv, 0, in0.data(), n, (uint64_t)i + 1) != RAD_OK) ++bad;
             r1.join();
             if (in0 != in1) ++bad;
             for (uint8_t& c : in0) c = (uint8_t)(c ^ 0x5a);
@@ -300,8 +310,8 @@ void run_crossings(NodeLink& A, NodeLink& B, int rounds, uint64_t cap, bool big)
         CHECK_OK(ring_put(a_x1.r, out.data(), n, (uint64_t)i + 1));
         back0.resize(n);
         back1.resize(n);
-        std::thread r1([&] { if (ring_take(a_x2.r, 1, back1.data(), n, (uint64_t)i + 1) != RAD_OK) ++bad; });
-        if (ring_take(a_x2.r, 0, back0.data(), n, (uint64_t)i + 1) != RAD_OK) ++bad;
+        std::thread r1([&] { if (ring_take(x2_recv, 1, back1.data(), n, (uint64_t)i + 1) != RAD_OK) ++bad; });
+        if (ring_take(x2_recv, 0, back0.data(), n, (uint64_t)i + 1) != RAD_OK) ++bad;
         r1.join();
         for (uint64_t k = 0; k < n; ++k)
             if (back0[k] != (uint8_t)(out[k] ^ 0x5a) || back1[k] != back0[k]) { ++bad; break; }
@@ -309,8 +319,14 @@ void run_crossings(NodeLink& A, NodeLink& B, int rounds, uint64_t cap, bool big)
     }
     fol.join();
     CHECK_EQ(bad.load(), 0);
-    CHECK_EQ(a_x2.r->landed, (uint64_t)rounds);
-    CHECK_EQ(b_x1.r->landed, (uint64_t)rounds);
+    CHECK_EQ(x2_recv->landed, (uint64_t)rounds);
+    CHECK_EQ(x1_recv->landed, (uint64_t)rounds);
+    if (shared) {   /* nothing went over the socket as a crossing */
+        CHECK_EQ(A.stats().data_in, 0u);
+        CHECK_EQ(B.stats().data_in, 0u);
+        CHECK_EQ(A.stats().data_out, (uint64_t)rounds);
+        CHECK_EQ(B.stats().data_out, (uint64_t)rounds);
+    }
     CHECK(A.alive() && B.alive());
     A.close("test done");
     B.close("test done");
@@ -333,6 +349,151 @@ TEST(crossings_carry_every_byte_over_localhost_tcp) {
     if (!lead || !fol) fprintf(stderr, "    connect: %s / listen: %s\n", lerr.c_str(), ferr.c_str());
     REQUIRE(lead && fol);
     run_crossings(*lead, *fol, 500, 8ull << 20, false);
+}
+
+/* P3 round 2: the same rounds with each crossing in one shared ring (both links hold it; the sender's publishes in place) */
+TEST(crossings_carry_every_byte_through_shared_rings) {
+    Pair p = socket_pair(fast_opts(5000));
+    REQUIRE(p.a && p.b);
+    run_crossings(*p.a, *p.b, 1000, 64ull << 20, true, true);
+}
+
+/* P3 round 2: a shared ring is free for the next payload only once EVERY reader took the last one: a put waits on the slower
+ * reader (it cannot overwrite a payload a rank still reads), then goes once it took; the abort word reaches the reader. */
+TEST(a_shared_ring_is_rewritten_only_after_every_reader_took_it) {
+    Pair p = socket_pair(fast_opts(5000));
+    REQUIRE(p.a && p.b);
+    Ring x(RAD_PP_X1, 1 << 16, 2);
+    RadPpRing* s[RAD_PP_N_RINGS] = { x.r, nullptr };
+    RadPpRing* r[RAD_PP_N_RINGS] = { x.r, nullptr };
+    RadPpRing* none[RAD_PP_N_RINGS] = { nullptr, nullptr };
+    p.a->attach(s, none);
+    p.b->attach(none, r);
+    p.a->set_shared(RAD_PP_X1);
+    p.a->start();
+    p.b->start();
+    std::vector<uint8_t> v(4000), in(4000);
+    fill(v, 1);
+    CHECK_OK(ring_put(x.r, v.data(), v.size(), 1));
+    CHECK_OK(ring_take(x.r, 0, in.data(), in.size(), 1));
+    CHECK(in == v);
+    /* reader 1 has not taken payload 1: the next put waits */
+    std::vector<uint8_t> w(4000);
+    fill(w, 2);
+    std::atomic<bool> put2{ false };
+    std::thread t([&] { if (ring_put(x.r, w.data(), w.size(), 1) == RAD_OK) put2 = true; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    CHECK(!put2.load());
+    CHECK_EQ(x.r->sent, 0u);
+    std::vector<uint8_t> in1(4000);
+    CHECK_OK(ring_take(x.r, 1, in1.data(), in1.size(), 1));
+    CHECK(in1 == v);   /* still payload 1's bytes: nothing overwrote them */
+    t.join();
+    CHECK(put2.load());
+    CHECK_OK(ring_take(x.r, 0, in.data(), in.size(), 1));
+    CHECK_OK(ring_take(x.r, 1, in1.data(), in1.size(), 1));
+    CHECK(in == w && in1 == w);
+    /* the sender's link going down sets the shared header's abort word: the receiver's next take gives up at once */
+    p.a->fail("test: the sender goes down");
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK_EQ(ring_take(x.r, 0, in.data(), in.size(), 1), RAD_E_IO);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(1));
+    p.b->close("test done");
+}
+
+/* P3 round 2, a measurement (RAD_TEST_LEVEL >= 2): the host's part of one hop between two stages on ONE host -- from the sender's
+ * publish (`ready`) to the payload landed for the reader, and to the ring free again -- by kernel TCP over 127.0.0.1 (the
+ * links as the chain runs them) and by a shared ring, at the decode passes' sizes and a prefill chunk's crossing. The payload's
+ * copy into the ring and out of it (the cards' D2H / H2D) is not timed: the payload is written once, and the reader only checks
+ * its trailer. CPU = this process's user + system time over the timed payloads (both ends' threads). */
+TEST(hop_cost_kernel_tcp_vs_a_shared_ring_on_one_host) {
+    if (radtest::level() < 2) SKIP("a measurement: RAD_TEST_LEVEL=2 RAD_TEST_FILTER=hop_cost runs it");
+    struct Size { const char* what; uint64_t bytes; int reps; };
+    const std::vector<Size> sizes = { { "decode 16 rows x 71,024 B", 16ull * 71024, 400 },
+                                      { "decode 32 rows x 71,024 B", 32ull * 71024, 400 },
+                                      { "decode 64 rows x 71,024 B", 64ull * 71024, 300 },
+                                      { "decode 96 rows x 71,024 B", 96ull * 71024, 200 },
+                                      { "prefill 4,096 rows x 51,296 B (into 14)", 4096ull * 51296, 12 },
+                                      { "prefill 4,096 rows x 71,024 B (into 21 / 28)", 4096ull * 71024, 12 } };
+    const uint64_t cap = 4096ull * 71024;
+    auto cpu_s = [] {
+        rusage u{};
+        getrusage(RUSAGE_SELF, &u);
+        return (double)u.ru_utime.tv_sec + u.ru_utime.tv_usec / 1e6 + (double)u.ru_stime.tv_sec + u.ru_stime.tv_usec / 1e6;
+    };
+    for (int mode = 0; mode < 2; ++mode) {   /* 0 kernel TCP over 127.0.0.1, 1 a shared ring */
+        LinkOpts o = fast_opts(20000);
+        o.poll_us = 20;   /* the engine's default proxy nap */
+        const int port = 21000 + (int)(getpid() % 20000) + mode;
+        std::unique_ptr<NodeLink> fol;
+        std::string ferr, lerr;
+        std::thread t([&] { fol = NodeLink::listen("127.0.0.1", port, o, &ferr); });
+        std::unique_ptr<NodeLink> lead = NodeLink::connect("127.0.0.1", port, o, &lerr);
+        t.join();
+        REQUIRE(lead && fol);
+        Ring snd(RAD_PP_X1, cap, mode ? 1 : 0), rcv(RAD_PP_X1, cap, 1);
+        RadPpRing* const rr = mode ? snd.r : rcv.r;
+        RadPpRing* s[RAD_PP_N_RINGS] = { snd.r, nullptr };
+        RadPpRing* r[RAD_PP_N_RINGS] = { rr, nullptr };
+        RadPpRing* none[RAD_PP_N_RINGS] = { nullptr, nullptr };
+        lead->attach(s, none);
+        fol->attach(none, r);
+        if (mode) lead->set_shared(RAD_PP_X1);
+        lead->start();
+        fol->start();
+        std::vector<uint8_t> v(cap);
+        fill(v, 9);
+        std::memcpy((char*)snd.r + RAD_PP_RING_HDR, v.data(), v.size());   /* the payload once (the card's D2H is not timed) */
+        uint64_t seq = 0;
+        for (const Size& z : sizes) {
+            std::vector<double> land_us, free_us;
+            const double c0 = cpu_s();
+            const auto w0 = std::chrono::steady_clock::now();
+            for (int k = 0; k < z.reps; ++k) {
+                ++seq;
+                /* publish as stage_send does: the trailer at the aligned end, the header words, then `ready` */
+                const uint64_t at = rad_pp_align(z.bytes);
+                char* const dst = (char*)snd.r + RAD_PP_RING_HDR;
+                __atomic_store_n(reinterpret_cast<uint64_t*>(dst + at), seq, __ATOMIC_RELEASE);
+                snd.r->rows = 1;
+                snd.r->bytes = at + RAD_PP_TRAILER;
+                snd.r->parts = 1;
+                const auto t0 = std::chrono::steady_clock::now();
+                __atomic_store_n(&snd.r->ready, seq, __ATOMIC_RELEASE);
+                while (__atomic_load_n(&rr->landed, __ATOMIC_ACQUIRE) < seq) {
+                }
+                const auto t1 = std::chrono::steady_clock::now();
+                /* the reader: the trailer (no copy out), then taken */
+                const char* const src = (const char*)rr + RAD_PP_RING_HDR;
+                if (__atomic_load_n(reinterpret_cast<const uint64_t*>(src + at), __ATOMIC_ACQUIRE) != seq) {
+                    fprintf(stderr, "    payload %llu: a stale trailer\n", (unsigned long long)seq);
+                    CHECK(false);
+                    break;
+                }
+                __atomic_store_n(&rr->taken[0], seq, __ATOMIC_RELEASE);
+                while (__atomic_load_n(&snd.r->sent, __ATOMIC_ACQUIRE) < seq) {
+                }
+                const auto t2 = std::chrono::steady_clock::now();
+                land_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+                free_us.push_back(std::chrono::duration<double, std::micro>(t2 - t0).count());
+            }
+            const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count();
+            const double cpu = cpu_s() - c0;
+            auto pct = [](std::vector<double> x, double q) {
+                std::sort(x.begin(), x.end());
+                return x[std::min(x.size() - 1, (size_t)(q * (double)x.size()))];
+            };
+            const double med = pct(land_us, 0.5);
+            fprintf(stderr, "    %-10s %-45s %7.2f MB: landed p50 %9.1f us p90 %9.1f us (%6.2f GB/s at p50); ring free again p50 %9.1f "
+                    "us; CPU %.0f us a payload (%.0f %% of the wall)\n", mode ? "shared" : "TCP lo", z.what, (double)z.bytes / 1e6, med,
+                    pct(land_us, 0.9), (double)z.bytes / (med * 1e3), pct(free_us, 0.5), cpu / z.reps * 1e6, 100.0 * cpu / wall);
+        }
+        CHECK(lead->alive() && fol->alive());
+        lead->close("measured");
+        fol->close("measured");
+    }
+    std::string why;
+    fprintf(stderr, "    verbs loopback: %s\n", verbs_loadable(&why) ? "libibverbs loads, no device measured here" : why.c_str());
 }
 
 /* ------------------------------------------------------------------ failure */

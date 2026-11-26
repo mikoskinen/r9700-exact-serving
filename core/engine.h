@@ -674,6 +674,13 @@ private:
     };
     std::vector<PpPeer> pp_peers_;  /* one a other node, by its rank */
     int  pp_link_k_ = RAD_PP_N_RINGS;   /* ring ids a lane on every link: the most crossings any link carries (>= 2) */
+    /* P3 round 2 (RADIANCE_PP_CHAIN_LINK=shm, two follower stages on one host): the receiver's ring files in
+     * RADIANCE_PP_CHAIN_SHM_DIR, named by its nonce (rendezvous 2's own fact 'shm rings'); unlinked once every link is ready */
+    uint64_t pp_shm_nonce_ = 0;
+    std::string pp_shm_dir_;
+    std::vector<std::string> pp_shm_files_;
+    int  pp_chain_link_mode(int peer) const;   /* the data path to `peer`: 0 kernel TCP, 1 verbs, 2 a shared ring (P3 round 2) */
+    int  pp_chain_map_peer(PpPeer& P, const std::string* fact);   /* a shared link: map the peer's ring files as this node's send rings */
     PpPeer* pp_peer_of(int node);
     int  pp_chain_check();          /* pp_check's part for a chain */
     int  pp_chain_connect(const void* facts);   /* pp_connect's mesh and rendezvous 1 */

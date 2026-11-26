@@ -909,6 +909,12 @@ void NodeLink::proxy_loop() {
         for (int id = 0; id < n_ix_; ++id) {
             RadPpRing* r = send_[id];
             if (!r) continue;
+            if (shared_[id]) {
+                const int st = shared_turn(id, r);
+                if (st < 0) return;
+                moved = moved || st > 0;
+                continue;
+            }
             const uint64_t rd = __atomic_load_n(&r->ready, __ATOMIC_ACQUIRE);
             if (rd == sent_[id]) continue;
             if (rd != sent_[id] + 1) {
@@ -944,6 +950,49 @@ void NodeLink::proxy_loop() {
         }
         fn4::slack_sleep_us(o_.poll_us, fn4::kSlackLinkSend);   /* tp8 loop D63: under host_slack's timer slack */
     }
+}
+
+int NodeLink::shared_turn(int id, RadPpRing* r) {
+    if (inflight_[id]) {
+        /* the payload in flight is sent_[id] + 1: the ring is free once every reader of the peer took it */
+        const uint64_t want = sent_[id] + 1;
+        const uint64_t nr = std::min<uint64_t>(r->n_ranks, RAD_PP_MAX_RANKS);
+        for (uint64_t k = 0; k < nr; ++k)
+            if (__atomic_load_n(&r->taken[k], __ATOMIC_ACQUIRE) < want) return 0;
+        sent_[id] = want;
+        inflight_[id] = false;
+        __atomic_store_n(&r->sent, want, __ATOMIC_RELEASE);
+        return 1;
+    }
+    const uint64_t rd = __atomic_load_n(&r->ready, __ATOMIC_ACQUIRE);
+    if (rd == sent_[id]) return 0;
+    if (rd != sent_[id] + 1) {
+        fail(fmt("crossing %d: stage_send published payload %llu after %llu without the link freeing the one between (one slot a "
+                 "shared ring)", id, (unsigned long long)rd, (unsigned long long)sent_[id]));
+        return RAD_E_IO;
+    }
+    for (int k = 0; k < n_ix_; ++k)
+        for (RadPpRing* q : { send_[k], recv_[k] })
+            if (q && __atomic_load_n(&q->abort, __ATOMIC_ACQUIRE)) {
+                fail(fmt("crossing %d's stage op gave up (abort word %llu: 3 a deadline, 4 a payload of another step, 5 a stale "
+                         "payload): payload %llu of shared crossing %d is not published", k, (unsigned long long)q->abort,
+                         (unsigned long long)rd, id));
+                return RAD_E_IO;
+            }
+    if (r->bytes > r->cap) {
+        fail(fmt("crossing %d: stage_send published %llu bytes in a shared ring of %llu", id, (unsigned long long)r->bytes,
+                 (unsigned long long)r->cap));
+        return RAD_E_FULL;
+    }
+    /* the header's rows / bytes / parts are stage_send's (one memory): the payload is the reader's from here */
+    __atomic_store_n(&r->landed, rd, __ATOMIC_RELEASE);
+    inflight_[id] = true;
+    {
+        std::lock_guard<std::mutex> sl(st_mu_);
+        ++st_.data_out;
+        st_.bytes_out += r->bytes;
+    }
+    return 1;
 }
 
 void NodeLink::hb_loop() {
