@@ -720,9 +720,17 @@ public:
     struct StageSpan { char* dst; int64_t cap; };
     int  stage_units(const std::vector<int32_t>& units, char* dst, int64_t cap, RadEvent after,
                      RadEvent done, std::vector<int32_t>* staged);
+    /* `dsts`, if set, gets each staged unit's copy address, in `staged`'s order (lever EKP, tp8 loop D148). */
     int  stage_units(const std::vector<int32_t>& units, const StageSpan* spans, int n_spans,
-                     RadEvent after, RadEvent done, std::vector<int32_t>* staged);
+                     RadEvent after, RadEvent done, std::vector<int32_t>* staged,
+                     std::vector<char*>* dsts = nullptr);
     void unstage_units(const std::vector<int32_t>& staged);
+    /* Lever EKP (tp8 loop D148): publishes staged units at their copies `dsts` again (stage_units' addresses, in its
+     * order) after unstage_units published them home -- the copies were kept, not overwritten. Only a unit still
+     * pooled (no slab slot, no copy into one in flight) is published there; one the slab took meanwhile keeps its
+     * slab address (the same bytes). The caller orders every read behind the copies' `done`. Returns the units
+     * published at their copies. */
+    int64_t republish_staged(const std::vector<int32_t>& staged, const std::vector<char*>& dsts);
     int64_t stage_need(const std::vector<int32_t>& units, int64_t* largest = nullptr) const;
     /* Lever SA's counters: a unit's bytes (0 for an index out of range). */
     int64_t unit_bytes_of(int32_t unit) const {

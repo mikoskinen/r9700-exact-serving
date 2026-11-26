@@ -4175,6 +4175,247 @@ TEST(the_stager_stages_the_next_steps_first_layers_and_never_the_draft_head) {
     rad_stream_destroy(compute);
 }
 
+/* Lever EKP (tp8 loop D148, DECODE round 120): with set_keep_early(1) the next step's first layers a pass's end staged
+ * stay in the ring across unarmed trunk passes -- published home there, so nothing those passes issue reads the copies --
+ * and the next armed pass at the same ring finds them published at the copies at begin_pass and adopts them at its first
+ * op without copying them again; the copies still hold the pool's bytes. drop_early() (the loan's) and an armed pass that
+ * does not start at the first routed layer withdraw them; mode 0 withdraws them at the first unarmed pass, as today. */
+TEST(ekp_the_stager_keeps_the_early_layers_across_unarmed_passes) {
+    Fixture f;
+    const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {emb}, false);
+    constexpr int kL = 7, kE = 8;                   /* layer 6 is the draft head's */
+    std::vector<std::vector<rad_weight>> lw(kL);
+    for (int l = 0; l < kL; ++l)
+        for (int e = 0; e < kE; ++e)
+            lw[(size_t)l].push_back(f.weight("blk." + std::to_string(l) + ".ffn_gate_exps." +
+                                             std::to_string(e) + ".weight", 1 * MiB,
+                                             RAD_ACCESS_CONDITIONAL, l, e));
+    for (int l = 0; l < kL; ++l) {
+        f.op("attn" + std::to_string(l), {}, false);
+        f.op("moe" + std::to_string(l), lw[(size_t)l], false);
+    }
+    f.prog.drafter.kind = RAD_DRAFT_SERIAL;
+    f.prog.meta.n_layers = kL - 1;
+    Config cfg = base_config();
+    cfg.placement = "expert_tiered";
+    cfg.vram_weights_mib = 16;
+    cfg.host_pool_mib = 128;
+    Plan plan;
+    PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+    CHECK_OK(Planner(in).plan(&plan));
+    REQUIRE(plan.dynamic);
+
+    Mover m;
+    MoverConfig mc;
+    CHECK_OK(m.init(f.prog, plan, mc));
+    RadStream compute = nullptr;
+    CHECK_OK(rad_stream_create(&compute, 0));
+    CHECK_OK(m.bind_compute_stream(compute));
+
+    std::vector<std::vector<rad_weight>> pw(kL);
+    int64_t most = 0;
+    const int64_t each = align_up(1 * MiB, RAD_ALIGN_UNIT);
+    for (int l = 0; l < kL; ++l) {
+        for (rad_weight w : lw[(size_t)l])
+            if (plan.weight[w].tier == Tier::HostPinned) pw[(size_t)l].push_back(w);
+        most = std::max(most, each * (int64_t)pw[(size_t)l].size());
+    }
+    REQUIRE(most > 0);
+    for (int l = 0; l < kL; ++l) REQUIRE(!pw[(size_t)l].empty());
+    std::vector<void*> home(f.prog.weights.size(), nullptr);
+    for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w)
+        home[w] = m.residency()->lookup(w)->ptr;
+
+    const int64_t ring = most * 8 / (2 * RAD_ALIGN_UNIT) * (2 * RAD_ALIGN_UNIT);
+    std::vector<char> region((size_t)ring);
+    PrefillStager st;
+    CHECK_OK(st.init(f.prog, plan, &m, region.data(), nullptr, ring, 64));
+    REQUIRE(st.enabled());
+    const int lead = (int)PrefillStager::lead();
+    REQUIRE(lead >= 1 && lead < kL - 1);
+
+    auto in_ring = [&](int l) {
+        for (rad_weight w : pw[(size_t)l]) {
+            const char* p = (const char*)m.residency()->lookup(w)->ptr;
+            if (p < region.data() || p >= region.data() + ring) return false;
+        }
+        return true;
+    };
+    auto at_home = [&](int l) {
+        for (rad_weight w : pw[(size_t)l]) if (m.residency()->lookup(w)->ptr != home[w]) return false;
+        return true;
+    };
+    auto copies_hold_the_pool = [&](int l) {
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        for (rad_weight w : pw[(size_t)l])
+            if (std::memcmp(m.residency()->lookup(w)->ptr, home[w],
+                            (size_t)f.prog.weights[w].logical_bytes) != 0) return false;
+        return true;
+    };
+    const int n_ops = 1 + 2 * (kL - 1);
+    /* a whole trunk pass from op h0; with `check`, each layer's MoE reads copies of the pool */
+    auto run_from = [&](int h0, bool check) {
+        for (int h = h0; h < n_ops; ++h) {
+            bool resync = false;
+            CHECK_OK(st.before_op(h, compute, &resync));
+            if (check && h >= 2 && h % 2 == 0) {
+                const int l = (h - 2) / 2;
+                CHECK(in_ring(l));
+                CHECK(copies_hold_the_pool(l));
+            }
+            CHECK(at_home(kL - 1));
+            CHECK_OK(st.after_op(h, compute));
+        }
+    };
+    RadBatch big{};
+    big.n_tok = 128;
+    RadBatch small = big;
+    small.n_tok = 8;                                /* below min_rows: an unarmed trunk pass (a decode pass) */
+    st.set_ring(st.ring_full());
+
+    /* ---- mode 1: kept across two unarmed passes, then adopted ---- */
+    st.set_keep_early(1);
+    CHECK_EQ(st.keep_early(), 1);
+    st.set_next_prefill(true);
+    CHECK(st.begin_pass(&big));
+    run_from(0, true);
+    CHECK_OK(st.end_pass(compute));
+    CHECK(st.has_early());
+    CHECK_EQ(st.early_stats().made, (int64_t)1);
+    CHECK_EQ(st.early_stats().made_layers, (int64_t)lead);
+    CHECK(st.early_stats().made_bytes > 0);
+    for (int l = 0; l < kL; ++l) CHECK(l < lead ? in_ring(l) : at_home(l));
+    for (int k = 0; k < 2; ++k) {
+        CHECK(!st.begin_pass(&small));
+        CHECK(st.has_early());                      /* kept */
+        for (int l = 0; l < kL; ++l) CHECK(at_home(l));   /* but nothing the unarmed pass issues reads them */
+    }
+    CHECK_EQ(st.early_stats().kept, (int64_t)2);
+    CHECK_EQ(st.early_stats().drop_unarmed, (int64_t)0);
+    const uint64_t layers_before = m.stats().stage_layers, bytes_before = m.stats().staged_bytes;
+    st.set_next_prefill(false);
+    CHECK(st.begin_pass(&big));
+    for (int l = 0; l < kL; ++l) CHECK(l < lead ? in_ring(l) : at_home(l));   /* published at the copies again */
+    for (int l = 0; l < lead; ++l) CHECK(copies_hold_the_pool(l));
+    {
+        bool resync = false;
+        CHECK_OK(st.before_op(0, compute, &resync));
+        CHECK_EQ(m.stats().stage_layers, layers_before);   /* adopted: not copied again */
+        CHECK_OK(st.after_op(0, compute));
+    }
+    run_from(1, true);
+    CHECK_OK(st.end_pass(compute));
+    CHECK_EQ(st.early_stats().adopted, (int64_t)1);
+    CHECK_EQ(st.early_stats().adopted_layers, (int64_t)lead);
+    CHECK(!st.has_early());
+    /* the pass copied only the layers after the adopted ones */
+    CHECK_EQ(m.stats().staged_bytes - bytes_before,
+             (uint64_t)0 + [&] { uint64_t b = 0; for (int l = lead; l < kL - 1; ++l) b += (uint64_t)(each * (int64_t)pw[(size_t)l].size()); return b; }());
+    for (int l = 0; l < kL; ++l) CHECK(at_home(l));
+
+    /* ---- mode 1: drop_early (the loan's) and an armed pass past the first routed layer withdraw them ---- */
+    st.set_next_prefill(true);
+    CHECK(st.begin_pass(&big));
+    run_from(0, false);
+    CHECK_OK(st.end_pass(compute));
+    CHECK(st.has_early());
+    CHECK(!st.begin_pass(&small));
+    st.drop_early();
+    CHECK(!st.has_early());
+    CHECK_EQ(st.early_stats().drop_loan, (int64_t)1);
+    for (int l = 0; l < kL; ++l) CHECK(at_home(l));
+    st.set_next_prefill(true);
+    CHECK(st.begin_pass(&big));
+    run_from(0, false);
+    CHECK_OK(st.end_pass(compute));
+    CHECK(!st.begin_pass(&small));
+    CHECK(st.has_early());
+    st.set_next_prefill(false);
+    CHECK(st.begin_pass(&big));                     /* a tail: starts at layer 2's attention */
+    run_from(5, false);
+    CHECK_OK(st.end_pass(compute));
+    CHECK_EQ(st.early_stats().drop_armed, (int64_t)1);
+    CHECK(!st.has_early());
+    for (int l = 0; l < kL; ++l) CHECK(at_home(l));
+
+    /* ---- mode 2: an armed pass past the early layers (a leader's tail part) keeps them too and stages none of its own
+     * at its end; one that starts inside them withdraws them; the next pass from the first routed layer adopts them ---- */
+    st.set_keep_early(2);
+    CHECK_EQ(st.keep_early(), 2);
+    st.set_next_prefill(true);
+    CHECK(st.begin_pass(&big));
+    run_from(0, false);
+    CHECK_OK(st.end_pass(compute));
+    CHECK(st.has_early());
+    const int64_t made2 = st.early_stats().made;
+    REQUIRE(lead == 3);                             /* op 7 = layer 3's attention: the first routed layer past the early ones */
+    CHECK(st.begin_pass(&big));
+    run_from(7, false);
+    for (int l = 0; l < lead; ++l) CHECK(at_home(l));   /* the tail-like pass never reads them */
+    CHECK_OK(st.end_pass(compute));
+    CHECK_EQ(st.early_stats().kept_armed, (int64_t)1);
+    CHECK_EQ(st.early_stats().made, made2);         /* no early layers of its own */
+    CHECK(st.has_early());
+    CHECK(!st.begin_pass(&small));                  /* and a decode pass after it */
+    CHECK(st.has_early());
+    {
+        const uint64_t layers2 = m.stats().stage_layers;
+        st.set_next_prefill(false);
+        CHECK(st.begin_pass(&big));
+        for (int l = 0; l < lead; ++l) { CHECK(in_ring(l)); CHECK(copies_hold_the_pool(l)); }
+        bool resync = false;
+        CHECK_OK(st.before_op(0, compute, &resync));
+        CHECK_EQ(m.stats().stage_layers, layers2);  /* adopted: not copied again */
+        CHECK_OK(st.after_op(0, compute));
+        run_from(1, true);
+        CHECK_OK(st.end_pass(compute));
+        CHECK_EQ(st.early_stats().adopted, (int64_t)2);
+    }
+    st.set_next_prefill(true);                      /* a pass that starts inside the early layers withdraws them */
+    CHECK(st.begin_pass(&big));
+    run_from(0, false);
+    CHECK_OK(st.end_pass(compute));
+    const int64_t drop2 = st.early_stats().drop_armed;
+    st.set_next_prefill(false);
+    CHECK(st.begin_pass(&big));
+    run_from(5, false);
+    CHECK_OK(st.end_pass(compute));
+    CHECK_EQ(st.early_stats().drop_armed, drop2 + 1);
+    CHECK(!st.has_early());
+    for (int l = 0; l < kL; ++l) CHECK(at_home(l));
+
+    /* ---- mode 0: today's rule -- the first unarmed pass withdraws them and the next pass copies them again ---- */
+    st.set_keep_early(0);
+    st.set_next_prefill(true);
+    CHECK(st.begin_pass(&big));
+    run_from(0, false);
+    CHECK_OK(st.end_pass(compute));
+    CHECK(st.has_early());
+    const int64_t kept0 = st.early_stats().kept;
+    CHECK(!st.begin_pass(&small));
+    CHECK(!st.has_early());
+    CHECK_EQ(st.early_stats().kept, kept0);
+    CHECK_EQ(st.early_stats().drop_unarmed, (int64_t)1);
+    for (int l = 0; l < kL; ++l) CHECK(at_home(l));
+    const uint64_t layers0 = m.stats().stage_layers;
+    st.set_next_prefill(false);
+    CHECK(st.begin_pass(&big));
+    {
+        bool resync = false;
+        CHECK_OK(st.before_op(0, compute, &resync));
+        CHECK(m.stats().stage_layers > layers0);    /* copied again at the first op */
+        CHECK_OK(st.after_op(0, compute));
+    }
+    run_from(1, true);
+    CHECK_OK(st.end_pass(compute));
+    CHECK_EQ(st.early_stats().adopted, (int64_t)2);
+    CHECK(st.early_text(0).find("adopted by the next armed pass 2 times") != std::string::npos);
+    CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    rad_stream_destroy(compute);
+}
+
 /* ---- lever SA (ds41-sahb, fn4 stage_short / stage_pick) --------------------------------------------------------
  *
  * The arming rule (sahb_arms, Engine::arena_step): only with the switch on, set up, a step with prefill rows of at
