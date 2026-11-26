@@ -3811,6 +3811,7 @@ static HeatParams heat_params_from_env() {
                       (double)hp.hysteresis);
     }
     hp.body_pin_layers = heat_body_pin_from_env();   /* tp8 loop P124 (lever BLP) */
+    hp.draft_pin = heat_draft_pin_from_env();        /* DRAFTER round 244 (lever DPN) */
     return hp;
 }
 
@@ -3956,6 +3957,13 @@ int Engine::load_weights() {
                          "%lld routed units of layers below %d are never a demotion victim, %lld of them on the card at start%s",
                          r->index, (int)hpr.body_pin_layers, (long long)r->heat.body_pinned(), (int)hpr.body_pin_layers,
                          (long long)r->heat.body_pinned_resident(),
+                         r->heat.enabled() ? "" : " (the heat engine is off: a static plan moves nothing)");
+            /* DRAFTER round 244 (lever DPN): what the draft-head pin took, said once a rank (log only). */
+            if (hpr.draft_pin > 0)
+                RAD_INFO("[%d] heat engine: lever DPN (RADIANCE_HEAT_DRAFT_PIN=1, DRAFTER round 244): %lld routed units of the "
+                         "draft head (layers from %d) are never a demotion victim, %lld of them on the card at start%s",
+                         r->index, (long long)r->heat.draft_pinned(), (int)hpr.trunk_layers,
+                         (long long)r->heat.draft_pinned_resident(),
                          r->heat.enabled() ? "" : " (the heat engine is off: a static plan moves nothing)");
         }
 

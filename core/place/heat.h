@@ -160,6 +160,16 @@ struct HeatParams {
      * leader: every 4,096-row body pass staged 12 of its 12 body layers, 6.5 GiB a pass). 0 (the default): today's rule.
      * Set from RADIANCE_HEAT_BODY_PIN=1 with RADIANCE_PLACE_BODY_LAYERS=N (engine bring-up). Placement only. */
     int32_t body_pin_layers = 0;
+
+    /* DRAFTER track round 244 (lever DPN): 1 = the movable routed units of the DRAFT HEAD (MoveUnit::draft_head, or a layer at
+     * or past trunk_layers) are never a demotion victim (pinned_, as BLP's body layers), and off the card they stay promotion
+     * candidates at their own heat. Why (M START 25c mx25c-v3j 26.11., the release's MXFP4 pair, leader rank 0 at run end):
+     * the drafter's three layers held 40 / 36 / 29 of 128 units on the card (225 of 384 at start: DCH's 159 cold ones sit in
+     * the host pool), so the drafter's routed calls read most of their experts in place over the link: xm_wm stage 0 / 1 / 2
+     * p50 2,204 / 1,349 / 569 us at c16 vs the EXL3 pair's 229 / 177 / 122 (lq295b, no trunk swaps there), drafter pass wall
+     * 8.40 ms vs 2.46 (c32 12.04 vs 2.64, c1 2.52 vs 1.51). 0 (the default): today's rule. Set from RADIANCE_HEAT_DRAFT_PIN=1
+     * (engine bring-up). Placement only. */
+    int32_t draft_pin = 0;
 };
 
 /* Lever L2 (ds41-swl): the swap guard's two halves (HeatParams::min_gain, ::hysteresis) in hundredths, as fn4
@@ -418,6 +428,10 @@ public:
      * plan had on the card (log only). */
     int64_t body_pinned() const { return body_pinned_; }
     int64_t body_pinned_resident() const { return body_pinned_on_; }
+    /* DRAFTER round 244 (lever DPN, HeatParams::draft_pin): the draft head's units init() pinned, and how many of them the plan
+     * had on the card (log only). */
+    int64_t draft_pinned() const { return draft_pinned_; }
+    int64_t draft_pinned_resident() const { return draft_pinned_on_; }
     /* ---- lever L2 (ds41-swl, fn4 heat_min_gain_x100 / heat_hyst_x100): the swap guard, settable ----------------
      *
      * step() and pick() read HeatParams::min_gain and ::hysteresis afresh on every call (the bar `hot >= cold x
@@ -537,6 +551,7 @@ private:
      * even where a later pass made its unit movable again. */
     std::vector<uint8_t> pinned_;
     int64_t body_pinned_ = 0, body_pinned_on_ = 0;   /* tp8 loop P124 (lever BLP): pinned_ by layer, at init */
+    int64_t draft_pinned_ = 0, draft_pinned_on_ = 0; /* DRAFTER round 244 (lever DPN): pinned_ draft-head units, at init */
     std::vector<int32_t> layer_of_;
     /* Bit 0: promoted before. Bit 1: demoted before. Feeds the readmit counters. */
     std::vector<uint8_t> ever_;
