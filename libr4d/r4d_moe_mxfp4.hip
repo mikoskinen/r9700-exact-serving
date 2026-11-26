@@ -1207,6 +1207,26 @@ int body(const RadArgs* a, RadStream stream) {
         const int rc = mx_p64_ds_tile(tile, stream, aq, as, wq, sq, sorted, off, y, m);
         if (rc != RAD_E_SHAPE) return rc;   /* a grid past 65,535 jobs: the forms below */
     }
+    /* MXFP4 TP8 (b2), R4D_MX_P64_DS: DeepSeek's ETP=1 width slices (deepseek41 RADIANCE_DS41_ETP=1 + RADIANCE_DS41_MX_A8: every
+     * rank holds all 384 experts as parity-class slices, ds41_etp.h etp_slice: 640 / 512 wide, either class the wider) -- gate_up
+     * in two parts at K 5120 and N 2 x the class's width, down N 5120 at K the class's width, each width a multiple of 128 below
+     * the whole 2,304 -- take P64 tiles by routed rows a call (m.T = tokens x 6), measured on the xeon (GPU2, cold, layer 20's
+     * real values on a rank's 384 slices, X7 routing; tp8/mx4tp8/a8/xeon-etp.md): from 96 rows gate_up BM32 BN64 K256 (16 / 64 /
+     * 256 tokens 346 / 802 / 1,175 us against the expert-major form's 350 / 819 / 1,535), from 3,072 BM32 BN128 K128 (1,024 / 2,048:
+     * 1,773 / 2,777), from 18,432 BM64 BN64 K256 with the LDS output (4,096: 5,090 against 5,487); down BM32 BN128 K128 (16 / 64 /
+     * 256: 240 / 486 / 704 against 247 / 540 / 918), from 6,144 BM64 BN128 K128 with the LDS output (1,024 / 4,096: 1,178 /
+     * 2,836). Below 96 rows the expert-major form. The same per-element sequence: no byte moves. */
+    const auto ds_w = [](long v) { return v >= 128 && v < 2304 && v % 128 == 0; };
+    const bool ds_etp = !ds_ep && mx_p64_ds() && top == 6 &&
+                        ((parts == 2 && kk[0] == 5120 && kk[1] == 5120 && ds_w(nn[0] / 2) && ds_w(nn[1] / 2)) ||
+                         (parts == 1 && nn[0] == 5120 && nn[1] == 5120 && ds_w(kk[0]) && ds_w(kk[1])));
+    if (ds_etp && g_mx_form_pin == 0 && m.T >= 96) {
+        const int tile = m.sorted_a ? (m.T < 6144 ? 8 : 2) : m.T < 3072 ? 0 : m.T < 18432 ? 8 : 1;
+        m.stage_out = (m.sorted_a && tile == 2) || (!m.sorted_a && tile == 1);
+        m.out16 = (reinterpret_cast<uintptr_t>(y->data) & 15) == 0 && m.yr % 8 == 0;
+        const int rc = mx_p64_ds_tile(tile, stream, aq, as, wq, sq, sorted, off, y, m);
+        if (rc != RAD_E_SHAPE) return rc;
+    }
     // Validated GLM projections at TP4 and TP8: retain the small/decode path and other models.
     const bool glm_prefill = ne == 288 && top == 8 && nn[0] == nn[1] && kk[0] == kk[1] &&
                              ((parts == 2 && (nn[0] == 1024 || nn[0] == 512) && kk[0] == 4096) ||

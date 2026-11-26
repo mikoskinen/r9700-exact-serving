@@ -267,6 +267,16 @@ int main() {
           { 17, 0, 1, 0, 33, 0 }, 51, "(moe_mxfp4_p64_kernel<BM, BN, SK, 1, false>)" },
         { "DS EP down under R4D_MX_P64_DS, P64 BM16 BN128 K256", 5120, 2304, 5120, 2304, 1, 6, true, true, true,
           { 33, 0, 17, 2, 0, 0 }, 50, "(moe_mxfp4_p64_kernel<BM, BN, SK, 1, false>)" },
+        /* MXFP4 TP8 (b2), R4D_MX_P64_DS: DeepSeek's ETP=1 slices, both parity orders (ranks 0-1 even 640 / odd 512, ranks 2-3
+         * the other way round), gate_up two parts and down by sorted rows, from the rule's P64 bound */
+        { "DS ETP gate_up even 640 / odd 512", 1280, 5120, 1024, 5120, 2, 6, false, true, false,
+          { 17, 0, 1, 0, 33, 0, 20, 9 }, 34, "(moe_mxfp4_p64_kernel<BM, BN, SK, 1, false>)" },
+        { "DS ETP gate_up even 512 / odd 640", 1024, 5120, 1280, 5120, 2, 6, false, true, true,
+          { 0, 17, 2, 33, 1, 20, 9, 0 }, 34, "(moe_mxfp4_p64_kernel<BM, BN, SK, 1, false>)" },
+        { "DS ETP down K 640 / K_odd 512", 5120, 640, 5120, 512, 1, 6, true, true, true,
+          { 33, 0, 17, 2, 0, 20, 1, 9 }, 32, "(moe_mxfp4_p64_kernel<BM, BN, SK, 1, false>)" },
+        { "DS ETP down K 512 / K_odd 640", 5120, 512, 5120, 640, 1, 6, true, false, false,
+          { 1, 33, 0, 17, 20, 2, 9, 0 }, 32, "(moe_mxfp4_p64_kernel<BM, BN, SK, 1, false>)" },
 #define DS_PIN(T, SO)                                                                              \
         { "DS tile " #T " pinned, gate_up-like" #SO, 256, 512, 128, 384, 2, 6, false, true, true,  \
           { 0, 1, 15, 16, 17, 33, 64, 65, 130 }, 6, "(moe_mxfp4_p64_kernel<BM, BN, SK, 1, false>)", \
