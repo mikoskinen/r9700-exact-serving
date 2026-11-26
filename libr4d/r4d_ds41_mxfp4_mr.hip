@@ -1905,7 +1905,12 @@ __global__ __launch_bounds__(256) void xm_wpl_kernel(MxMrArgs A) { R4D_IKA_ENTRY
  * bf16: 2 mantissa bits of 7) for e in [65, 252] (scales 2^-63 .. 2^124); a zero becomes 2^(e - 192), 2^-64 of the block's
  * smallest nonzero magnitude (no exact zero without a mask). Sums: one fp32 chain over K inside the WMMAs instead of a block
  * partial + fma -- other bits than xm_wm's (rule B: deterministic, a row's output independent of the other rows of the call). */
-template <int NT>
+/* PREFILL TEAM 1126 build round 1 (lever MXB loader, M2): LD 1 loads a thread's 17 row dwords of a slab as four 16-byte loads + one
+ * dword (dword-aligned 16-byte loads: the card's unaligned access mode) instead of 17 dword loads -- the same bytes in the same
+ * registers, a quarter of the load instructions and memory requests; the host-mapped (in place) reads were the form's weak point
+ * (xeon: NT 4 at 4 GB/s of host-read experts vs xm_wm's 10-11). Selected by R4D_MX_WPB_LD=1 at start (bench / pair A/B). */
+typedef uint32_t xm_u4a __attribute__((ext_vector_type(4), aligned(4)));
+template <int NT, int LD = 0>
 __global__ __launch_bounds__(256) void xm_wpb_kernel(MxMrArgs A) { R4D_IKA_ENTRY();
     constexpr int WR = 2, SB = 4, MT = 16 * NT, NMK = (MT + 31) / 32;
     constexpr int PPT = SB * NT / 8;
@@ -1955,8 +1960,21 @@ __global__ __launch_bounds__(256) void xm_wpb_kernel(MxMrArgs A) { R4D_IKA_ENTRY
         uint32_t wreg[17];
         auto load = [&](int s) {   /* slab s's weights (this thread's row, 4 blocks) and activation pieces into registers */
             const mx_gu32 q = wq + 17 * s;
+            if constexpr (LD == 1) {
+                const xm_u4a* q4 = (const xm_u4a*)(const void*)q;
 #pragma unroll
-            for (int i = 0; i < 17; ++i) wreg[i] = q[i];
+                for (int v = 0; v < 4; ++v) {
+                    const xm_u4a t = q4[v];
+                    wreg[4 * v + 0] = t[0];
+                    wreg[4 * v + 1] = t[1];
+                    wreg[4 * v + 2] = t[2];
+                    wreg[4 * v + 3] = t[3];
+                }
+                wreg[16] = q[16];
+            } else {
+#pragma unroll
+                for (int i = 0; i < 17; ++i) wreg[i] = q[i];
+            }
 #pragma unroll
             for (int k = 0; k < PPT; ++k) {
                 const uint16_t* p = xrow + (long long)(SB * s + (sw + 8 * k) / NT) * 32;
@@ -2655,6 +2673,15 @@ static int xm_wpl_moe(RadStream s, const R4dMxMrCall& c, int NT, int gridcap, in
 
 /* xm_wpb_kernel's launch (lever MXB, rule B): xm_wpl's geometry; the decline depends on the shape only (never on the tokens), so
  * an op of a given shape always takes the same form. */
+static int env_mx_wpb_ld() {
+    const char* v = std::getenv("R4D_MX_WPB_LD");
+    if (!v || !*v || std::atoi(v) != 1) return 0;
+    std::fprintf(stderr, "radiance: libr4d: lever MXB loader LD16 (R4D_MX_WPB_LD=1, PREFILL TEAM 1126): xm_wpb loads a row's slab as "
+                         "4 x 16 + 4 bytes (the same bytes and arithmetic)\n");
+    return 1;
+}
+static int g_xm_wpb_ld = env_mx_wpb_ld();
+extern "C" void r4d_mx_wpb_ld(int on) { g_xm_wpb_ld = on == 1 ? 1 : 0; }   /* bench hook */
 static int xm_wpb_moe(RadStream s, const R4dMxMrCall& c, int NT, int gridcap) {
     const long long rb = (long long)(c.K / 32) * 17;
     const bool al = rb % 4 == 0 && c.w_ld % 4 == 0 && (c.wtab || ((((uintptr_t)c.w & 3u) == 0) && c.w_es % 4 == 0));
@@ -2675,13 +2702,13 @@ static int xm_wpb_moe(RadStream s, const R4dMxMrCall& c, int NT, int gridcap) {
     const long long lds = A.x_off + 4LL * NT * 1024;
     if (lds > 32768) return R4D_MX_MR_DECLINE;
     const long long est = ((long long)c.T / (16 * NT) + A.live_cap) * A.nrg;
-#define XM_PBL(nt) \
-    if (NT == nt) { \
-        const unsigned grid = gridcap > 0 ? (unsigned)(gridcap < est ? gridcap : est) : xm_res_grid(xm_wpb_kernel<nt>, est, (unsigned)lds); \
-        std::snprintf(g_xm_last, sizeof g_xm_last, "wide-B NT%d RB256 SB4 scale-in-B grid %u lds %lld", NT, grid, lds); \
-        return R4D_EMIT(s, (xm_wpb_kernel<nt>), dim3(grid), dim3(256), (unsigned)lds, A); \
+#define XM_PBL(nt, ld) \
+    if (NT == nt && g_xm_wpb_ld == ld) { \
+        const unsigned grid = gridcap > 0 ? (unsigned)(gridcap < est ? gridcap : est) : xm_res_grid(xm_wpb_kernel<nt, ld>, est, (unsigned)lds); \
+        std::snprintf(g_xm_last, sizeof g_xm_last, "wide-B NT%d RB256 SB4 scale-in-B%s grid %u lds %lld", NT, ld ? " LD16" : "", grid, lds); \
+        return R4D_EMIT(s, (xm_wpb_kernel<nt, ld>), dim3(grid), dim3(256), (unsigned)lds, A); \
     }
-    XM_PBL(2) XM_PBL(4)
+    XM_PBL(2, 0) XM_PBL(4, 0) XM_PBL(2, 1) XM_PBL(4, 1)
 #undef XM_PBL
     return R4D_MX_MR_DECLINE;
 }
