@@ -15,6 +15,7 @@
 #include "place/mover.h"
 #include "place/stager.h"
 #include "place/planner.h"
+#include "place/prb_pie.h"
 
 #include <dirent.h>
 #include <unistd.h>
@@ -3197,6 +3198,117 @@ TEST(lever_prb_prompt_swap_moves_the_body_in_and_back_by_address) {
         r.m.prb_settle();
         CHECK(r.resident() == before);   /* the residency the prompt found */
     }
+}
+
+/* Lever PIE (tp8 loop P132, PREFILL round 111): the body enters while the leader is idle, the next head release adopts it
+ * with a top-up -- the body units that left the card since (on the pair: the arena's recall of its lent slots) -- and the
+ * prompt's leave restores the residency the idle entry found; or the next step is not a long prompt's body pass and the
+ * leave comes first. Mover level: the two swaps' lists appended as Engine::prb_enter(how 1, then 2) appends them. */
+TEST(lever_pie_idle_entry_then_top_up_then_leave_restores_the_residency) {
+    PrbRig r;
+    REQUIRE(r.plan.dynamic);
+    CHECK_OK(r.build());
+    REQUIRE(r.m.prb_keep());
+    const std::vector<uint8_t> before = r.resident();
+    std::vector<int32_t> body_pooled, other_res;
+    for (int32_t u : r.units) {
+        const MoveUnit& mu = r.plan.units[(size_t)u];
+        if (mu.layer < PrbRig::kB && r.m.prb_pooled(u)) body_pooled.push_back(u);
+        if (mu.layer >= PrbRig::kB && r.m.prb_resident(u)) other_res.push_back(u);
+    }
+    REQUIRE(body_pooled.size() >= 2);
+    REQUIRE(other_res.size() >= body_pooled.size());
+    for (int k = 0; k < 10; ++k) {
+        /* 1. the idle entry: part of the body (the rest stays pooled, as units in lent slots would at the pair's idle) */
+        const size_t half = body_pooled.size() / 2;
+        std::vector<int32_t> in1(body_pooled.begin(), body_pooled.begin() + (ptrdiff_t)half);
+        std::vector<int32_t> out1(other_res.begin(), other_res.begin() + (ptrdiff_t)half);
+        std::vector<int32_t> prb_in, prb_out;
+        int64_t placed = 0, bytes = 0;
+        CHECK_OK(r.m.prompt_swap(in1, out1, &r.h, &placed, &bytes));
+        CHECK_EQ(placed, (int64_t)half);
+        for (int32_t u : in1) if (r.m.prb_resident(u)) prb_in.push_back(u);
+        for (int32_t u : out1) if (r.m.prb_pooled(u)) prb_out.push_back(u);
+        CHECK_EQ(prb_in.size(), half);
+        CHECK_EQ(prb_out.size(), half);
+        /* the swap's copy line: once, with its bytes, after the copies landed */
+        rad_stream_sync(r.m.transfer_stream());
+        float ms = -1.0f;
+        int64_t cb = -1;
+        CHECK(r.m.prb_copy_time(&ms, &cb));   /* the host backend times its events */
+        CHECK(ms >= 0.0f);
+        CHECK_EQ(cb, (int64_t)half * (int64_t)MiB);
+        CHECK(!r.m.prb_copy_time(&ms, &cb));   /* read once */
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+        r.m.prb_settle();
+        /* 2. the adopting head release: the top-up takes the body's units still pooled, against the next coldest victims */
+        r.work.run(r.compute);
+        std::vector<int32_t> in2, out2;
+        for (int32_t u : body_pooled) if (r.m.prb_pooled(u)) in2.push_back(u);
+        for (int32_t u : other_res) if (r.m.prb_resident(u)) out2.push_back(u);
+        CHECK_EQ(in2.size(), body_pooled.size() - half);
+        out2.resize(in2.size());
+        CHECK_OK(r.m.prompt_swap(in2, out2, &r.h, &placed, &bytes));
+        CHECK_EQ(placed, (int64_t)in2.size());
+        for (int32_t u : in2) if (r.m.prb_resident(u)) prb_in.push_back(u);
+        for (int32_t u : out2) if (r.m.prb_pooled(u)) prb_out.push_back(u);
+        for (int32_t u : r.units)
+            if (r.plan.units[(size_t)u].layer < PrbRig::kB) CHECK(r.h.tier(u) == Tier::VRAM);   /* the whole body on the card */
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+        r.m.prb_settle();
+        /* 3. the leave: the appended victims back (lowest layer first, as prb_leave sorts them), the appended body out */
+        r.work.run(r.compute);
+        std::vector<int32_t> back = prb_out;
+        std::stable_sort(back.begin(), back.end(), [&](int32_t a, int32_t c) {
+            return r.plan.units[(size_t)a].layer < r.plan.units[(size_t)c].layer;
+        });
+        CHECK_OK(r.m.prompt_swap(back, prb_in, &r.h, &placed, &bytes));
+        CHECK_EQ(placed, (int64_t)back.size());
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+        r.m.prb_settle();
+        CHECK(r.resident() == before);   /* the residency the idle entry found */
+    }
+}
+
+TEST(lever_pie_decides_adopt_leave_and_idle_entry_by_prbs_rule) {
+    using rad::PieAct;
+    /* PRB's enter rule: a body pass, no decode rows, >= min rows, >= rows to come */
+    CHECK(rad::prb_enter_rule(true, 0, 2048, 2048, 13568, 8192));
+    CHECK(!rad::prb_enter_rule(false, 0, 2048, 2048, 13568, 8192));   /* not a body pass (no PSK, or a pass past the body) */
+    CHECK(!rad::prb_enter_rule(true, 16, 2048, 2048, 13568, 8192));   /* decode rows beside */
+    CHECK(!rad::prb_enter_rule(true, 0, 1441, 2048, 13568, 8192));    /* a short piece */
+    CHECK(!rad::prb_enter_rule(true, 0, 2048, 2048, 8191, 8192));     /* too little to come */
+    /* the head release after an idle entry: the cold cells' first chunks adopt (16k / 64k / 130k: 13,568 / 63,232 /
+     * 128,768 rows still to come at 2,048 rows), anything else leaves; no idle entry = PRB as before */
+    CHECK(rad::pie_on_head_release(true, true, 0, 2048, 2048, 13568, 8192) == PieAct::kAdopt);
+    CHECK(rad::pie_on_head_release(true, true, 0, 2048, 2048, 63232, 8192) == PieAct::kAdopt);
+    CHECK(rad::pie_on_head_release(true, true, 0, 2048, 2048, 128768, 8192) == PieAct::kAdopt);
+    CHECK(rad::pie_on_head_release(true, false, 32, 32, 2048, 0, 8192) == PieAct::kLeave);       /* a decode step */
+    CHECK(rad::pie_on_head_release(true, true, 0, 917, 2048, 0, 8192) == PieAct::kLeave);        /* a short prompt */
+    CHECK(rad::pie_on_head_release(true, true, 0, 2048, 2048, 4096, 8192) == PieAct::kLeave);    /* a 6k prompt */
+    CHECK(rad::pie_on_head_release(true, true, 16, 2048, 2048, 29184, 8192) == PieAct::kLeave);  /* beside decode rows */
+    CHECK(rad::pie_on_head_release(false, true, 0, 2048, 2048, 13568, 8192) == PieAct::kNone);
+    /* the idle tick */
+    const uint64_t ms = 1000000ull;
+    CHECK(!rad::pie_idle_enters(0, 1, 10000 * ms, false));          /* off */
+    CHECK(!rad::pie_idle_enters(500 * ms, 0, 10000 * ms, false));   /* the stretch not started */
+    CHECK(!rad::pie_idle_enters(500 * ms, 100 * ms, 599 * ms, false));
+    CHECK(rad::pie_idle_enters(500 * ms, 100 * ms, 600 * ms, false));
+    CHECK(!rad::pie_idle_enters(500 * ms, 100 * ms, 600 * ms, true));   /* the body already in */
+    CHECK(!rad::pie_idle_enters(500 * ms, 700 * ms, 600 * ms, false));  /* a clock before the stretch */
+    /* RADIANCE_PP_PRB_IDLE_MS */
+    CHECK_EQ(rad::pie_parse_ms(nullptr), (uint64_t)0);
+    CHECK_EQ(rad::pie_parse_ms(""), (uint64_t)0);
+    CHECK_EQ(rad::pie_parse_ms("0"), (uint64_t)0);
+    CHECK_EQ(rad::pie_parse_ms("-5"), (uint64_t)0);
+    CHECK_EQ(rad::pie_parse_ms("500ms"), (uint64_t)0);
+    CHECK_EQ(rad::pie_parse_ms("600001"), (uint64_t)0);
+    CHECK_EQ(rad::pie_parse_ms("1"), ms);
+    CHECK_EQ(rad::pie_parse_ms("500"), 500 * ms);
+    CHECK_EQ(rad::pie_parse_ms("600000"), 600000 * ms);
 }
 
 TEST(lever_prb_without_trunk_keep_refuses_and_moves_nothing) {
