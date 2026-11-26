@@ -6477,10 +6477,11 @@ TEST(d146_bgc_batches_newcomers_on_two_bg_lanes_and_serves_one_process_tokens) {
         CHECK_EQ(one.lead.finish(60), 0);
     }
     struct Arm { int lanes; const char* cut; const char* bg; int room; bool post; };
-    const int kK1 = 2112 + 1048576;
-    long long b2_k1 = 0, b2_ctl = -1;
+    const int kK1 = 2112 + 1048576, kH5 = kK1 + 5 * 16777216;   /* D146b: + lever BGH at 500 ms */
+    long long b2_k1 = 0, b2_ctl = -1, held_h5 = 0;
     for (const Arm a : { Arm{ 4, "1,3", "2", 2112, false }, Arm{ 4, "1,3", "2", kK1, false }, Arm{ 4, "0,2", "2", kK1, true },
-                         Arm{ 3, "2,3", "1", kK1, false }, Arm{ 2, "1,3", "1", kK1, false } }) {
+                         Arm{ 3, "2,3", "1", kK1, false }, Arm{ 2, "1,3", "1", kK1, false }, Arm{ 4, "1,3", "2", kH5, false },
+                         Arm{ 3, "2,3", "1", kH5, true } }) {
         std::vector<std::string> env = kSplitEnv;
         env.push_back(std::string("RADIANCE_PP_BG_LANE=") + a.bg);
         if (!a.post) env.push_back("RADIANCE_PP_BG_ROOM=" + std::to_string(a.room));
@@ -6508,7 +6509,7 @@ TEST(d146_bgc_batches_newcomers_on_two_bg_lanes_and_serves_one_process_tokens) {
             CHECK(!ref[i].empty());
             if (ref[i] != got[i]) ++differ;
         }
-        long long steps = -1, b2 = -1, bgc_n = -1, bgc_busy = -1, bgc_idle = -1;
+        long long steps = -1, b2 = -1, bgc_n = -1, bgc_busy = -1, bgc_idle = -1, bgh_held = -1, bgh_co = -1, bgh_alone = -1;
         std::string line;
         if (const size_t at = llog.rfind("BG steps over the run (RADIANCE_PP_BG_ROOM="); at != std::string::npos) {
             line = llog.substr(at, llog.find('\n', at) - at);
@@ -6519,9 +6520,11 @@ TEST(d146_bgc_batches_newcomers_on_two_bg_lanes_and_serves_one_process_tokens) {
             }
             if (const size_t k = line.find("lever BGC (tp8 loop D146, K "); k != std::string::npos)
                 (void)std::sscanf(line.c_str() + k, "lever BGC (tp8 loop D146, K %*d now): %lld newcomer lends with K BG lanes busy, %lld "
-                                  "of them to a busy BG lane, %lld to an idle one", &bgc_n, &bgc_busy, &bgc_idle);
+                                  "of them to a busy BG lane, %lld to an idle one; lever BGH (D146b, H %*d ms now): %lld plans held, %lld "
+                                  "holds ended with company, %lld alone", &bgc_n, &bgc_busy, &bgc_idle, &bgh_held, &bgh_co, &bgh_alone);
         }
         const bool k1 = a.room >= 1048576, two = std::atoi(a.bg) == 2;   /* RADIANCE_PP_BG_LANE=k: the last k lanes are BG lanes */
+        const bool h5 = a.room >= 16777216;
         auto ecount = [](const std::string& s) {
             size_t n = 0;
             for (size_t at = 0; (at = s.find("\nE ", at)) != std::string::npos; ++at) ++n;
@@ -6529,8 +6532,9 @@ TEST(d146_bgc_batches_newcomers_on_two_bg_lanes_and_serves_one_process_tokens) {
         };
         const size_t elines = ecount(llog) + ecount(flog);
         fprintf(stderr, "    D146 %d lanes BG %s W(%s), pp_bg_room %d%s: %d of %zu requests differ; BG steps %lld, %lld with >= 2 newcomers; "
-                        "BGC lends %lld (busy %lld, idle %lld); start line %s; %zu E lines; exits %d / %d\n", a.lanes, a.bg, a.cut, a.room,
-                a.post ? " POSTed" : " at start", differ, ref.size(), steps, b2, bgc_n, bgc_busy, bgc_idle,
+                        "BGC lends %lld (busy %lld, idle %lld); BGH held %lld (company %lld, alone %lld); start line %s; %zu E lines; "
+                        "exits %d / %d\n", a.lanes, a.bg, a.cut, a.room,
+                a.post ? " POSTed" : " at start", differ, ref.size(), steps, b2, bgc_n, bgc_busy, bgc_idle, bgh_held, bgh_co, bgh_alone,
                 llog.find("lever BGC (RADIANCE_PP_BG_ROOM + 1048576 x 1, tp8 loop D146)") != std::string::npos ? "named" : "not named",
                 elines, lrc, frc);
         if (differ || lrc || frc || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
@@ -6541,6 +6545,9 @@ TEST(d146_bgc_batches_newcomers_on_two_bg_lanes_and_serves_one_process_tokens) {
         CHECK(!line.empty());
         CHECK(steps > 0);
         CHECK_EQ(llog.find("lever BGC (RADIANCE_PP_BG_ROOM + 1048576 x 1, tp8 loop D146)") != std::string::npos, k1 && !a.post);
+        CHECK_EQ(llog.find("; lever BGH (+ 16777216 x 5, tp8 loop D146b)") != std::string::npos, h5 && !a.post);
+        if (h5 && two) held_h5 += std::max(0LL, bgh_held);
+        if (!h5) CHECK(bgh_held <= 0);
         if (!k1) {
             b2_ctl = b2;
             CHECK(line.find("lever BGC") == std::string::npos);
@@ -6556,8 +6563,10 @@ TEST(d146_bgc_batches_newcomers_on_two_bg_lanes_and_serves_one_process_tokens) {
             }
         }
     }
-    fprintf(stderr, "    D146: BG steps with >= 2 newcomers, two BG lanes: control (room alone) %lld, K 1 arms %lld\n", b2_ctl, b2_k1);
+    fprintf(stderr, "    D146: BG steps with >= 2 newcomers, two BG lanes: control (room alone) %lld, K 1 arms %lld; BGH H 500 ms plans held %lld\n",
+            b2_ctl, b2_k1, held_h5);
     CHECK(b2_k1 > 0);
+    CHECK(held_h5 > 0);
     /* the KL recording at 4 lanes BG 2 W(1,3) with K 1 at start */
     tiny::TempDir d("pp_d146_rec");
     const std::string rec = record_single(d / "single", { "--max-num-seqs", "8" });
