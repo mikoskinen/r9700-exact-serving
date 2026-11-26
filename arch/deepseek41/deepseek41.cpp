@@ -5771,6 +5771,31 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         s.cfg.exl3_dk_probe = 1;
     }
     DS_TRY(MoeFP8::probe(b, nm, l, s, &s.cfg));
+    /* Lever ETG (tp8 loop P119, PREFILL round 106, 26.11.2026): under 1U-ETP a layer whose routed experts probe as GGUF
+     * blocks (the release's own MXFP4 experts: moe_gemm_ggml, MoeFP8 format 10) takes lever DEP's form instead of ETP's
+     * parity-class slices, which MoeFP8 refuses for GGUF blocks ('slices every expert'): every expert on every rank as an
+     * EVEN 1 / world width slice of whole 32-value blocks -- gate_up rows [r F / w, (r + 1) F / w) of the gate and of the
+     * up half, down the same K columns (MoeFP8's GGUF path: n_expert = all, n_ff_exp below the width -> RAD_SHARD_ROW /
+     * COL with the gate / up parts; DEP serves the DSpark drafter's MXFP4 experts so on cards). Exactness as ETP / DEP: a
+     * reference change against expert parallel, once (rule B) -- gate_up's outputs whole dot products over K on one
+     * rank, down's K in four partials summed by the exact all-reduce. EXL3 / IQR / other experts: ETP as before. ETP
+     * unset: expert parallel, nothing here runs. */
+    if (m.etp && s.cfg.expert_ggml) {
+        if (c.n_ff % (32 * g.world)) {
+            fprintf(stderr, "radiance: deepseek41: lever ETG (RADIANCE_DS41_ETP with GGUF-block experts): the expert width %lld "
+                            "does not cut into whole 32-value blocks for %d ranks\n", (long long)c.n_ff, g.world);
+            return RAD_E_UNSUPPORTED;
+        }
+        for (int q = 0; q < 2; ++q) s.cfg.ff_lo[q] = s.cfg.ff_hi[q] = 0;
+        s.cfg.n_ff_exp = c.n_ff / g.world;
+        s.cfg.exl3_xring = 0;
+        static std::atomic<int> etg_said{0};
+        if (g.rank == 0 && !etg_said.exchange(1))
+            fprintf(stderr, "radiance: deepseek41: lever ETG (RADIANCE_DS41_ETP, tp8 loop P119): the trunk's GGUF-block routed "
+                            "experts (moe_gemm_ggml) on every rank as even width slices of %lld of %lld (lever DEP's form; 1U-ETP's "
+                            "class slices are the EXL3 experts')\n",
+                    (long long)s.cfg.n_ff_exp, (long long)c.n_ff);
+    }
     /* tp8 loop P13: the MoE's all-reduce declared a second time at `overlap` 1 (op_ar_ov: the same fold, the narrow launch
      * beside other work) for RADIANCE_DS41_PIPE2's piece 0 on the second lane */
     L.moe.ar_overlap = m.pipe2 > 0 ? 1 : 0;

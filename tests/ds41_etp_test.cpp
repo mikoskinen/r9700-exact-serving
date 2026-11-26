@@ -15,6 +15,7 @@
 #include "format/share.h"
 #include "../arch/deepseek41/ds41_etp.h"
 #include "../arch/common/exl3/exl3_encoding.h"
+#include "../libquant/lq_ggml_planes.h"
 
 #include <cstring>
 #include <random>
@@ -228,6 +229,99 @@ TEST(etp_cut_planes_hold_the_slice_symbol_for_symbol) {
         CHECK(seen > 100000);
         CHECK_EQ(bad, (int64_t)0);
     }
+}
+
+/* tp8 loop P119 (lever ETG, PREFILL round 106): the release's own MXFP4 experts (OCP MXFP4 = ggml type 39's encoding:
+ * codes fp4_e2m1, scale e8m0 [1x32]) under RADIANCE_DS41_ETP take lever DEP's even slices -- MoeFP8's GGUF path declares
+ * gate_up [2 x 576, 5120] at RAD_SHARD_ROW with the gate / up parts and down [5120, 576] at RAD_SHARD_COL. The loader's cut
+ * of each plane at every rank: gate_up rows [576 r, + 576) of the gate half and the same rows of the up half, every byte
+ * of each row (codes 2,560 B, scales 160 B); down every row, the codes' bytes [288 r, + 288) and the scales' [18 r, + 18)
+ * (whole 32-value blocks: 576 = 18 x 32); nibble for nibble and scale for scale the slice an independent reader takes. */
+TEST(etg_mxfp4_shares_are_even_32_block_slices_nibble_for_nibble) {
+    const RadEncoding e = lq::ggml::encoding_of((lq::ggml::ggml_type)39);
+    REQUIRE(e.n_planes == 2);
+    REQUIRE(rad_enc_find(&e, "codes") >= 0 && rad_enc_find(&e, "scale") >= 0);
+    const int64_t W = kF / 4;   /* 576 */
+    std::mt19937_64 rng(20261126);
+    const int64_t gc_rb = kD / 2, gs_rb = kD / 32, dc_rb = kF / 2, ds_rb = kF / 32;
+    std::vector<uint8_t> gc((size_t)(2 * kF * gc_rb)), gs((size_t)(2 * kF * gs_rb)), dc((size_t)(kD * dc_rb)),
+        ds((size_t)(kD * ds_rb));
+    for (std::vector<uint8_t>* v : { &gc, &gs, &dc, &ds })
+        for (uint8_t& b : *v) b = (uint8_t)rng();
+    auto nib = [](const uint8_t* row, int64_t j) { return (row[j >> 1] >> ((j & 1) * 4)) & 0xF; };
+    /* MoeFP8 declares the slices without a span (no class split: rad_weight_shard_span is not called), so the loader
+     * cuts rank r's even 1 / world of the sharded extent (of each gate / up part) */
+    auto ev = [](WeightInfo w) {
+        w.shard_lo = w.shard_hi = 0;
+        return w;
+    };
+    int64_t bad = 0, seen = 0;
+    for (int r = 0; r < 4; ++r) {
+        const int64_t lo = W * r, hi = W * (r + 1);
+        PlaneShare s[RAD_ENC_MAX_PLANES];
+        std::string why;
+        /* gate_up codes / scales: rows of both halves, every byte of each row */
+        REQUIRE_EQ(share(ev(view(e, "codes", 2 * W, kD, RAD_SHARD_ROW, W, lo, hi)), 2 * kF, kD, r, s, &why), RAD_OK);
+        REQUIRE_EQ(s[0].rects.size(), (size_t)2);
+        CHECK_EQ(s[0].rects[0].row0, lo);
+        CHECK_EQ(s[0].rects[1].row0, kF + lo);
+        CHECK_EQ(s[0].rects[0].rows, W);
+        CHECK_EQ(s[0].rects[0].byte0, (int64_t)0);
+        CHECK_EQ(s[0].row_bytes, gc_rb);
+        CHECK_EQ(s[0].rects[0].bytes, gc_rb);
+        const std::vector<uint8_t> g = cut(gc, s[0]);
+        REQUIRE_EQ((int64_t)g.size(), 2 * W * gc_rb);
+        for (int64_t i = 0; i < 2 * W; i += 23) {
+            const int64_t src = (i < W ? 0 : kF) + lo + (i % W);
+            for (int64_t j = 0; j < kD; j += 7) {
+                ++seen;
+                bad += nib(g.data() + i * gc_rb, j) != nib(gc.data() + src * gc_rb, j);
+            }
+        }
+        REQUIRE_EQ(share(ev(view(e, "scale", 2 * W, kD / 32, RAD_SHARD_ROW, W, lo, hi)), 2 * kF, kD, r, s, &why), RAD_OK);
+        REQUIRE_EQ(s[0].rects.size(), (size_t)2);
+        CHECK_EQ(s[0].rects[1].row0, kF + lo);
+        CHECK_EQ(s[0].rects[0].bytes, gs_rb);
+        const std::vector<uint8_t> gsc = cut(gs, s[0]);
+        REQUIRE_EQ((int64_t)gsc.size(), 2 * W * gs_rb);
+        for (int64_t i = 0; i < 2 * W; i += 11) {
+            const int64_t src = (i < W ? 0 : kF) + lo + (i % W);
+            for (int64_t j = 0; j < gs_rb; ++j) {
+                ++seen;
+                bad += gsc[(size_t)(i * gs_rb + j)] != gs[(size_t)(src * gs_rb + j)];
+            }
+        }
+        /* down codes / scales: K columns [lo, hi) of every row on whole bytes and whole 32-value blocks */
+        REQUIRE_EQ(share(ev(view(e, "codes", kD, W, RAD_SHARD_COL, 0, lo, hi)), kD, kF, r, s, &why), RAD_OK);
+        REQUIRE_EQ(s[0].rects.size(), (size_t)1);
+        CHECK_EQ(s[0].rects[0].rows, kD);
+        CHECK_EQ(s[0].rects[0].byte0, lo / 2);
+        CHECK_EQ(s[0].rects[0].bytes, W / 2);
+        CHECK_EQ(s[0].row_bytes, dc_rb);
+        const std::vector<uint8_t> d = cut(dc, s[0]);
+        REQUIRE_EQ((int64_t)d.size(), kD * (W / 2));
+        for (int64_t i = 0; i < kD; i += 17)
+            for (int64_t j = 0; j < W; ++j) {
+                ++seen;
+                bad += nib(d.data() + i * (W / 2), j) != nib(dc.data() + i * dc_rb, lo + j);
+            }
+        REQUIRE_EQ(share(ev(view(e, "scale", kD, W / 32, RAD_SHARD_COL, 0, lo, hi)), kD, kF, r, s, &why), RAD_OK);
+        REQUIRE_EQ(s[0].rects.size(), (size_t)1);
+        CHECK_EQ(s[0].rects[0].byte0, lo / 32);
+        CHECK_EQ(s[0].rects[0].bytes, W / 32);
+        const std::vector<uint8_t> dsc = cut(ds, s[0]);
+        REQUIRE_EQ((int64_t)dsc.size(), kD * (W / 32));
+        for (int64_t i = 0; i < kD; i += 5)
+            for (int64_t j = 0; j < W / 32; ++j) {
+                ++seen;
+                bad += dsc[(size_t)(i * (W / 32) + j)] != ds[(size_t)(i * ds_rb + lo / 32 + j)];
+            }
+        /* a width whose quarter is not whole 32-value blocks (2,368 = 74 blocks) is refused at the scale plane, not read */
+        const int64_t F2 = kF + 64, W2 = F2 / 4;
+        CHECK_EQ(share(ev(view(e, "scale", kD, W2 / 32, RAD_SHARD_COL, 0, 0, 0)), kD, F2, r, s, &why), RAD_E_SHAPE);
+    }
+    CHECK(seen > 100000);
+    CHECK_EQ(bad, (int64_t)0);
 }
 
 RAD_TEST_MAIN()
