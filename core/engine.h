@@ -1322,7 +1322,13 @@ private:
      * and where its pooled experts are read from, never a byte of its arithmetic. */
     int     fola_ = 0;
     int64_t fola_passes_ = 0, fola_small_ = 0, fola_reclaims_ = 0, fola_armed_ = 0, fola_ticks_ = 0;
-    int  fol_arena_step(const RadBatch* b, bool stage);
+    /* tp8 loop D154 (lever FSA, fn4 stage_noyield + 8, DECODE round 124): with bit 2, a lone prefill pass the follower runs in
+     * segments (a BG newcomer's body) at the span's shared level, of at least the stager's rows, arms the prefill stager at
+     * lever SA's place with SA's loan (arena_lent_sa) on every segment, `fsa_id` (> 0) naming the split pass and `fsa_more`
+     * whether segments follow (PrefillStager::set_cont). 0: today's rule. The split passes armed so, their segments, the
+     * passes whose level reached the held ring (the stager withdrew its held places first). */
+    int64_t fsa_passes_ = 0, fsa_segs_ = 0, fsa_level_drops_ = 0, fsa_seq_ = 0, fsa_last_id_ = 0;
+    int  fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id = 0, bool fsa_more = false);
     void fola_line(const char* when);
     /* Lever Z0-A (RADIANCE_DS41_ARENA_DECODE_ROWS as a list, fn4 arena_d0): the largest decode rung declared
      * (the one today's decode and verify steps take), how many were accepted, and the switch. */
