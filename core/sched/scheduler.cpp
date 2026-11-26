@@ -2600,9 +2600,9 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
     /* (RADIANCE_SCHED_CONE1_TEST=1, host tests only: the rule acts without a plugin running PSK design 2, its targets the tail
      * snapshot and the prompt's end -- the plan's mechanics on a stand-in model) */
     static const bool cone1_test = [] { const char* e = std::getenv("RADIANCE_SCHED_CONE1_TEST"); return e && !std::strcmp(e, "1"); }();
-    if (tail_inner_sw_ >= fn4::kCone1Min && geo_.exact && geo_.checkpoints() && r && want > 0 && want < remaining &&
+    if (fn4::cone1_reach(tail_inner_sw_) > 0 && geo_.exact && geo_.checkpoints() && r && want > 0 && want < remaining &&
         (psk_mode_ == 2 || psk_mode_ == 3 || psk_mode_ == 4 || cone1_test) && !(r->cr_end > r->n_computed)) {
-        const int64_t e = n_computed + want, R = tail_inner_sw_, rest = n_target - n_computed;
+        const int64_t e = n_computed + want, R = fn4::cone1_reach(tail_inner_sw_), rest = n_target - n_computed;
         const int64_t fine = r->tail_grid;
         const int64_t ts = tail_checkpoint(n_target, fine);
         const bool ts_inner = fine > 0 && ts > e && ts < n_target && !geo_.on_grid(ts);
@@ -2623,10 +2623,25 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
                     for (int64_t i = psk_i_at(n_computed + 1), q = psk_q(i); q < n_target; q = psk_q(++i))
                         if (q > n_computed && (i % psk_k_ == 0 || q == q32)) { in_way = true; break; }
             }
-            const bool room = rest <= budget && rest <= ti_limit_ &&
-                              (span_now_ || geo_.shared_tok <= 0 || rest <= geo_.shared_tok);
+            const auto fits = [&](int64_t rows) {
+                return rows <= budget && rows <= ti_limit_ && (span_now_ || geo_.shared_tok <= 0 || rows <= geo_.shared_tok);
+            };
+            const bool room = fits(rest);
+            /* tp8 loop P128b (R + kCone1Cut): where the join does not fit, this piece ends at the deepest multiple of
+             * kTailMinPiece (128: of the quantum and of every compressor ratio) at or below T1 - R instead, >= kBiMinPiece rows
+             * from its start, so the rest -- the next piece, which the join above then runs through the end -- holds the whole
+             * cone and fits. A cut on that grid is option D's premise as every piece of the cut plan; it takes no snapshot
+             * (off the resume grid, as lever P34's first piece). (64k at MNBT 4160: [61440, 62592) + [62592, 65650).) */
+            const int64_t Q = std::max<int64_t>(geo_.quantum, 1), G = kTailMinPiece % Q == 0 ? kTailMinPiece : Q;
+            const int64_t back = (t1 - R) / G * G;
+            const bool cut = !in_way && !room && fn4::cone1_cut(tail_inner_sw_) && back < e && back - n_computed >= kBiMinPiece &&
+                             back % Q == 0 && fits(n_target - back);
             if (in_way) {
                 cone1_note(r->id, n_computed, 2);
+            } else if (cut) {
+                want = back - n_computed;
+                if (checkpoint_pos) *checkpoint_pos = -1;
+                cone1_note(r->id, n_computed, 3);
             } else if (!room) {
                 cone1_note(r->id, n_computed, 1);
             } else {
@@ -2678,7 +2693,12 @@ void Scheduler::cone1_note(uint64_t id, int64_t at, int kind) const {
         RAD_INFO("scheduler: lever CONE1 (fn4 sched_tail_inner %d, tp8 loop P128): request %llu's piece from %lld runs through "
                  "the prompt's end -- its next lever-PSK target lay less than %d rows past the piece's end, so that target's "
                  "cone runs in one pass (said once; GET /admin/fn4 \"cone1\" counts every piece)", tail_inner_sw_,
-                 (unsigned long long)id, (long long)at, tail_inner_sw_);
+                 (unsigned long long)id, (long long)at, fn4::cone1_reach(tail_inner_sw_));
+    static std::atomic<int> said_cut{0};
+    if (kind == 3 && said_cut.exchange(1) == 0)
+        RAD_INFO("scheduler: lever CONE1's cut back (fn4 sched_tail_inner %d, tp8 loop P128b): request %llu's piece from %lld ends "
+                 "short, so the next piece holds the whole cone of its target and fits the room (said once)", tail_inner_sw_,
+                 (unsigned long long)id, (long long)at);
 }
 
 /* A chunk that ended inside a run read both ways would give the run's rows of this chunk keys the
