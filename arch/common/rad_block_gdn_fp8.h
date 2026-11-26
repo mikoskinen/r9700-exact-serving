@@ -120,6 +120,33 @@ struct GdnFP8 {
     QuantFP8   q_o{};
 
     rad_op op_ab = 0;
+    /* qfn-on-ds lever QCG (Qwen loop round 96, QUEUE Q181): under SP-hc each rank computes EVERY value head's a|b on its
+     * quarter of a piece (a replicated w_abr, 2 x n_head_v_all columns) into `ab_q` [max_tok, 2 x n_head_v_all], which the
+     * architecture gathers beside the int8 codes instead of the bf16 block input. Set before declare: ab_q (0 = not
+     * declared). `ab_fed`, set by the architecture for ONE pure prefill step whose every row's a|b sits in ab_q (the gathers
+     * issued): the step issues no op_ab and the convolution reads this rank's a and b columns of ab_q (bcol views; the same
+     * stride form it reads w.ab with). The step clears it. The same bytes where gemm_nt's column j does not depend on N
+     * (one 16-column tile a wave, the split from K: pick_sk gives 20 at K 2560 for 2 and 6 N tiles alike). */
+    rad_buf    ab_q = 0;
+    rad_weight w_abr = 0;
+    rad_op     op_abr = 0;
+    mutable bool ab_fed = false;
+    /* lever QCG: a|b over rows [r0, r0 + n) of the block input into ab_q (every head) */
+    void issue_abr(RadCtx* c, int64_t r0, int64_t n) const {
+        const int64_t NA = 2 * (cfg.n_head_v_all > 0 ? cfg.n_head_v_all : cfg.n_head_v);
+        RAD_ISSUE_N(c, op_abr, n, brow_slice(w.h.x, r0, n, g.n_embd), RAD_W(w_abr), brow_slice(ab_q, r0, n, NA));
+    }
+    /* this rank's first value head in the container: its row of a (and, n_head_v_all on, of b) in ssm_ab */
+    int64_t ab_first() const { return cfg.uneven() ? cfg.v_first : (int64_t)g.rank * cfg.n_head_v; }
+    /* this rank's a / b columns over `rows` rows: of ab_q when fed, else w.ab */
+    RadOperand ab_a(bool fed, int64_t rows) const {
+        if (!fed) return bcol(w.ab, 0, cfg.n_head_v, rows);
+        return bcol(ab_q, ab_first(), cfg.n_head_v, rows);
+    }
+    RadOperand ab_b(bool fed, int64_t rows) const {
+        if (!fed) return bcol(w.ab, cfg.n_head_v, cfg.n_head_v, rows);
+        return bcol(ab_q, (cfg.n_head_v_all > 0 ? cfg.n_head_v_all : cfg.n_head_v) + ab_first(), cfg.n_head_v, rows);
+    }
     rad_op op_conv_prep = 0, op_kkt = 0, op_scan = 0, op_gnorm = 0;   /* prefill */
     /* lever GNQ8 (rad_fp8.h fn4_gnq8_declared): op_gnorm + q_o in one op for the prefill rows; 0 unless declared and
      * resolved (then the pair runs) */
@@ -310,6 +337,18 @@ inline int GdnFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
         RAD_ARCH_TRY(rad_buf_concurrent(b, w.h.x));
         RAD_ARCH_TRY(rad_buf_concurrent(b, w.ab));
     }
+    /* lever QCG: the replicated a|b over every value head -- a view of the stored ssm_ab (every container row, unsharded: a
+     * converted container holds blk.N.ssm_ab.weight, not the checkpoint's in_proj_a / in_proj_b) -- and its projection into
+     * ab_q. Without it the step keeps op_ab (ab_fed is never set: the architecture checks op_abr). */
+    if (ab_q && cfg.n_head_v_all > 0) {
+        w_abr = decl_view(b, nm.f("blk.%d.ssm_abr.weight", l), nm.f("blk.%d.ssm_ab.weight", l), nullptr, RAD_BF16,
+                          {2 * cfg.n_head_v_all, g.n_embd}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
+        if (w_abr)
+            op_abr = rw(b, RAD_OP(b, "gemm_nt",
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", 2 * cfg.n_head_v_all),
+                                       RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
+                            RAD_WEIGHTS(w_abr)), {w.h.x}, {ab_q});
+    }
 
     /* ---- the chunked path. As in the bf16 block, except `a` and `b_gate` are views of `ab`. */
     op_conv_prep = rw(b, RAD_OP(b, "gdn_conv_prep",
@@ -438,6 +477,10 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     const int64_t T = batch->n_tok;
     const int64_t S = batch->n_seq;
     const int64_t H = cfg.n_head_v;
+    /* lever QCG: this step only, and only a pure prefill step (the architecture sets it on such steps; a decode or MIXED row
+     * would read w.ab, which nothing wrote) */
+    const bool fed = ab_fed && op_abr && batch->phase == RAD_PHASE_PREFILL;
+    ab_fed = false;
     /* The two parts of `w.in.x`: the convolution's [q|k|v], then the output gate. */
     const int64_t conv_dim = cfg.conv_dim();
     const int64_t v_dim    = cfg.v_dim();
@@ -456,15 +499,16 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             const int32_t* cu = pieces->cu + p;
             if (p > 0 && pieces->before) pieces->before(pieces->before_u, p);   /* lever PFH bit 8 (MXA): piece p's inputs */
             in.step(c, w.h, w.in.x, T, r0, n);
-            RAD_ISSUE_N(c, op_ab, n, brow_slice(w.h.x, r0, n, g.n_embd), RAD_W(w_ab),
-                        brow_slice(w.ab, r0, n, 2 * H));
+            if (!fed)   /* lever QCG: every row's a|b came with the gathered codes */
+                RAD_ISSUE_N(c, op_ab, n, brow_slice(w.h.x, r0, n, g.n_embd), RAD_W(w_ab),
+                            brow_slice(w.ab, r0, n, 2 * H));
             /* the convolution, solve and scan over rows [cu[0], cu[1]) of the step (k rows), the first row's position as its
              * context */
             auto state_ops = [&](const int32_t* pc, int64_t k, const int32_t* pos0) {
                 RAD_ISSUE_N(c, op_conv_prep, k,
                             bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log),
                             RAD_W(w_dt_bias), kv_cache(kv_conv, layer), praw(pc, RAD_I32, 2),
-                            bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T),
+                            ab_a(fed, T), ab_b(fed, T),
                             praw(cv_idx, RAD_I32, 1), praw(pos0, RAD_I32, 1),
                             brows(w.q, T), brows(w.k, T), brows(w.v, T),
                             brows(w.gdec, T), brows(w.beta, T));
@@ -506,6 +550,7 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
      * prefill rows; 0 = one launch over every row (today) */
     const int64_t irs = role_split_dt(batch, 2);
     auto issue_ab = [&] {
+        if (fed) return;   /* lever QCG: every row's a|b came with the gathered codes */
         if (irs > 0) {
             RAD_ISSUE_N(c, op_ab, irs, brow_slice(w.h.x, 0, irs, g.n_embd), RAD_W(w_ab), brow_slice(w.ab, 0, irs, 2 * H));
             RAD_ISSUE_N(c, op_ab, T - irs, brow_slice(w.h.x, irs, T - irs, g.n_embd), RAD_W(w_ab),
@@ -602,7 +647,7 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             RAD_ISSUE_N(c, op_conv_prep, n,
                         bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log), RAD_W(w_dt_bias),
                         kv_cache(kv_conv, layer), praw(pcu, RAD_I32, 2),
-                        bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T),
+                        ab_a(fed, T), ab_b(fed, T),
                         praw(cv_idx, RAD_I32, 1),
                         part == 0 ? praw(batch->ctx_lens, RAD_I32, 1) : praw(batch->positions + rr, RAD_I32, 1),
                         brows(w.q, T), brows(w.k, T), brows(w.v, T),
@@ -641,7 +686,7 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         RAD_ISSUE(c, op_conv_prep,
                   bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log), RAD_W(w_dt_bias),
                   kv_cache(kv_conv, layer), praw(batch->cu_seqlens + D, RAD_I32, P + 1),
-                  bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T),
+                  ab_a(fed, T), ab_b(fed, T),
                   praw(cv_idx ? cv_idx + D : nullptr, RAD_I32, P),
                   praw(batch->ctx_lens + D, RAD_I32, P),
                   brows(w.q, T), brows(w.k, T), brows(w.v, T),

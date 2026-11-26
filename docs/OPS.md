@@ -2707,7 +2707,9 @@ The all-gather sends each rank's shard rows to every rank, as raw words (`raw` 1
 the owner too, stores the decode of the owner's words). A sequence-parallel residual runs its per-row ops on the shard
 between them. `bound` (elements, default `numel`'s top) is the instance a backend sizes its scratch from: a wide row's gather
 (4 x 5120, deepseek41's streams under RADIANCE_DS41_SPHC) names the all-reduce's bound and rides its instance, the
-launch checking its longest shard against the slot.
+launch checking its longest shard against the slot. The raw all-gather also takes an f32 payload (`dtype` f32, `row` a
+multiple of 16; on the bf16 instance of twice `bound`) and a one-byte payload (`dtype` i8 / fp8_e4m3, `row` a multiple of 64;
+on the bf16 instance of half `bound`; the Qwen line's lever QCG gathers the delta-net mixers' int8 codes so): words as they are.
 
 `exact` separates the exact sum from a lossy wire, and a caller must state it: a request that does
 not accept a lossy wire gets no kernel rather than the quantised one.

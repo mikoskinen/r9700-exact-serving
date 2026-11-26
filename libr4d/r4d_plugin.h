@@ -519,6 +519,8 @@ int  r4d_rad_sp_rows_init(const RadParam*, int, int rank, int world, void** out)
 int  r4d_rad_ar_ag_rows_4rank     (const RadArgs*, RadStream);   /* tp8 loop P20 (fn4 SP-hc) */
 int  r4d_rad_sp_rows_f32_init(const RadParam*, int, int rank, int world, void** out);   /* tp8 loop P26b: f32 rows on the bf16 instance */
 int  r4d_rad_ar_ag_rows_4rank_f32 (const RadArgs*, RadStream);   /* tp8 loop P26b: raw all-gather of f32 rows */
+int  r4d_rad_sp_rows_i8_init(const RadParam*, int, int rank, int world, void** out);    /* lever QCG (Qwen loop round 96): one-byte rows on the bf16 instance */
+int  r4d_rad_ar_ag_rows_4rank_i8  (const RadArgs*, RadStream);   /* lever QCG: raw all-gather of one-byte (i8 / e4m3) rows */
 int  r4d_rad_hc_codes(const RadArgs*, RadStream);   /* fn4 SP-hc: hc_read's codes stage alone */
 int  r4d_shape_hc_codes(const RadParam*, int, int operand, RadOpdDesc*);
 /* The fused all-reduce + norm shares the IPC set, so it shares init/fini. */

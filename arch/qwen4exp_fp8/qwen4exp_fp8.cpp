@@ -325,6 +325,15 @@ struct Model {
     rad_buf   b_cgb = 0;
     int64_t   cgb_w = 0;
     int       cgb_noted = -1;
+    /* lever QCG (Qwen loop round 96, QUEUE Q181; RADIANCE_FN4_QCG=1 with SPHC declares, sp_route bit 2097152 takes): a
+     * delta-net mixer's block input under SP-hc gathered as the codes the quarter read already wrote (a_x.q8, sp_agq: n_embd
+     * bytes a row) + their f32 scales (a_x.s8, sp_ags: four rows a gather row) + every value head's a|b computed on the
+     * quarter (b_abq, sp_aga: 2 x n_head_v_all bf16), instead of the bf16 rows (2 x n_embd bytes) whose only readers are the
+     * codes op redone on every row and the a|b projection. All three ride sp_ag's libr4d instance. qcg_seen: the per-step
+     * counts of layers that took it, noted once each. */
+    rad_buf   b_abq = 0;
+    rad_op    sp_agq = 0, sp_ags = 0, sp_aga = 0;
+    uint64_t  qcg_seen = 0;
     bool      sp_on = false;
     /* fn4 KVCAP C1 (15.11.2026, qwen/KV-BOUNDS.md): the most rows one sp_agh launch carries, its declared bound. Both issue
      * sites carry at most a pass or an SP-serial segment (a pipelined piece <= pass_rows; an SP-serial run's T <=
@@ -1855,6 +1864,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.a_in.x = decl_b(b, nm.f("gdn_in"), g.act_dtype, {T, conv_dim + v_dim});
     RAD_ARCH_TRY(m.a_in.declare_qs(b, nm, g, "gdn_in", conv_dim + v_dim));
     m.b_ab   = decl_b(b, nm.f("gdn_ab"),   g.act_dtype, {T, m.gcfg.ab_dim()});
+    /* lever QCG: every value head's a|b of the rows (the quarter's, then gathered), where the SP-hc pieces can take it --
+     * four ranks under the pipelined prefill, the int8 trunk whose delta-net in-projection reads the connections' codes */
+    if (fn4_env_on("RADIANCE_FN4_QCG") && fn4_env_on("RADIANCE_FN4_SPHC") && g.world == 4 && m.pipe_on && !g.w_bf16 &&
+        m.a_x.q8_fed && m.a_x.q8 && m.a_x.s8 && m.gcfg.n_head_v_all > 0 && (2 * m.gcfg.n_head_v_all) % 32 == 0 &&
+        g.n_embd % 64 == 0)
+        m.b_abq = decl_b(b, nm.f("qcg_ab"), g.act_dtype, {T, 2 * m.gcfg.n_head_v_all});
     m.b_gq   = decl_b(b, nm.f("gdn_q"),    g.act_dtype, {T, m.gcfg.n_head_k, m.gcfg.head_k});
     m.b_gk   = decl_b(b, nm.f("gdn_k"),    g.act_dtype, {T, m.gcfg.n_head_k, m.gcfg.head_k});
     m.b_gv   = decl_b(b, nm.f("gdn_v"),    g.act_dtype, {T, m.gcfg.n_head_v, m.gcfg.head_v});
@@ -2224,6 +2239,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_state));
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_conv));
             lay.gdn.ar_out_take = lay.hc_mix.ar_take();
+            lay.gdn.ab_q = m.b_abq;   /* lever QCG: 0 unless declared */
             RAD_ARCH_TRY(lay.gdn.declare(b, nm, g, m.gcfg, (int)l, m.kv_state, m.kv_conv, gw, gs,
                                          false, false, kArNone, lay.hc_mix.op_ar_write != 0));
         }
@@ -2382,6 +2398,49 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         (long long)D, (long long)m.cgb_w, (long long)(2 * m.cgb_w), (long long)m.gcfg.n_head_v_all,
                         (long long)(D - m.cgb_w));
             if (!m.sp_agc || !m.sp_agc2 || !m.sp_agc3 || !m.sp_agc4) { m.sp_agc = m.sp_agc2 = m.sp_agc3 = m.sp_agc4 = 0; }
+        }
+        if (m.b_abq && m.sp_ag && g.wire_exact) {   /* lever QCG (Qwen loop round 96): the three gathers on sp_ag's instance */
+            const int64_t D = g.n_embd, NB = fp8_blocks(D), NA = 2 * m.gcfg.n_head_v_all;
+            /* the codes: one-byte rows on the bf16 instance of bound / 2 (libr4d sp_ag_rows_4rank_i8) */
+            m.sp_agq = rw(b, RAD_OP(b, "all_gather_rows",
+                             RAD_PARAMS(RAD_INT("world_size", g.world), RAD_RANGE("numel", 4 * D, T * D),
+                                        RAD_STR("dtype", "i8"), RAD_INT("row", D), RAD_INT("raw", 1),
+                                        RAD_INT("overlap", 1), RAD_INT("bound", 2 * T * D)),
+                             RAD_NOWEIGHTS),
+                         {m.a_x.q8}, {m.a_x.q8});
+            /* the scales: four rows of NB f32 a gather row (a piece of a multiple of 16 rows keeps the quarters whole rows) on
+             * the bf16 instance of 2 x bound (sp_ag_rows_4rank_f32) */
+            m.sp_ags = rw(b, RAD_OP(b, "all_gather_rows",
+                             RAD_PARAMS(RAD_INT("world_size", g.world), RAD_RANGE("numel", 16 * NB, T * NB),
+                                        RAD_STR("dtype", "f32"), RAD_INT("row", 4 * NB), RAD_INT("raw", 1),
+                                        RAD_INT("overlap", 1), RAD_INT("bound", T * D / 2)),
+                             RAD_NOWEIGHTS),
+                         {m.a_x.s8}, {m.a_x.s8});
+            /* every head's a|b, bf16 */
+            m.sp_aga = rw(b, RAD_OP(b, "all_gather_rows",
+                             RAD_PARAMS(RAD_INT("world_size", g.world), RAD_RANGE("numel", 4 * NA, T * NA),
+                                        RAD_STR("dtype", g.dtype), RAD_INT("row", NA), RAD_INT("raw", 1),
+                                        RAD_INT("overlap", 1), RAD_INT("bound", T * D)),
+                             RAD_NOWEIGHTS),
+                         {m.b_abq}, {m.b_abq});
+            int nabr = 0, ngdn = 0;
+            for (const Layer& lay : m.layers)
+                if (!lay.full && lr_held(m, &lay - m.layers.data())) {
+                    ++ngdn;
+                    /* the in-projection reads the connections' int8 codes and quantises nothing itself (a_x's q8 / s8 only) */
+                    nabr += lay.gdn.op_abr && lay.gdn.in.i8 && !lay.gdn.in.op_q ? 1 : 0;
+                }
+            if (!m.sp_agq || !m.sp_ags || !m.sp_aga || nabr != ngdn) m.sp_agq = m.sp_ags = m.sp_aga = 0;
+            if (g.rank == 0 && !ctx->shape_probe)
+                fprintf(stderr, "radiance: qwen4exp: lever QCG (RADIANCE_FN4_QCG; sp_route bit 2097152) %s: a delta-net mixer's "
+                                "block input under SP-hc gathered as its int8 codes (%lld B) + f32 scales (%lld B) + every value "
+                                "head's a|b (%lld heads x 2, %lld B; a replicated ssm_ab on %d of %d delta-net layers) = %lld B a row "
+                                "instead of the bf16 row (%lld B); pieces of a multiple of 16 rows, every piece of the step SP\n",
+                        m.sp_agq ? "declared" : "NOT served -- an all_gather_rows form or a layer's replicated a|b did not resolve",
+                        (long long)D, (long long)(4 * NB), (long long)m.gcfg.n_head_v_all, (long long)(2 * NA), nabr, ngdn,
+                        (long long)(D + 4 * NB + 2 * NA), (long long)(2 * D));
+        } else if (m.b_abq && g.rank == 0 && !ctx->shape_probe) {
+            fprintf(stderr, "radiance: qwen4exp: lever QCG (RADIANCE_FN4_QCG) NOT served -- it takes SP-hc's gather on the exact wire\n");
         }
         bool ok = m.sp_rs && m.sp_ag && m.sp_agh;
         const int64_t band = m.hccfg.read_rows > 0 ? m.hccfg.read_rows : T;
@@ -3281,6 +3340,29 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         if (!sp_agh_fits(c, m, rn(p))) return;   /* fn4 KVCAP C1 */
         RAD_ISSUE_N(c, m.sp_agh, rn(p) * HN, brow_slice(m.b_h, r0(p), rn(p), HN), RAD_NONE);
     };
+    /* lever QCG (Qwen loop round 96, sp_route bit 2097152; QUEUE Q181): a delta-net mixer's block input as the quarter read's
+     * codes + scales + the quarter's a|b of every head, gathered (sp_agq / sp_ags / sp_aga), where every piece of the step is
+     * SP and a multiple of 16 rows (the scales gather four rows a row); not beside PF probe CGB, lever MXA (its hook codes
+     * piece 1 inside the next block) or a pipeline node's forms. The codes op on every row and the block's op_ab are not
+     * issued; the GDN reads its heads' a / b columns of b_abq. */
+    const bool qcg = m.sp_agq && m.sp_ags && m.sp_aga && sp && !pp.on && !(pfh & 8) && !cgb &&
+                     (fn4_sproute_flag().load(std::memory_order_relaxed) & 2097152) != 0;
+    int qcg_n = 0;
+    auto qcg_at = [&](const Layer* nx, bool on) {
+        if (!qcg || !nx || nx->full || !nx->gdn.op_abr) return false;
+        for (int64_t q = 0; q < K; ++q) if (!sp_pm(q, on) || rn(q) % 16 != 0) return false;
+        return true;
+    };
+    auto qcg_codes = [&](int64_t p) {   /* lane 1: piece p's codes + scales (behind the quarter read) */
+        const int64_t D = g.n_embd, NB = fp8_blocks(D);
+        RAD_ISSUE_N(c, m.sp_agq, rn(p) * D, brow_slice(m.a_x.q8, r0(p), rn(p), D), RAD_NONE);
+        RAD_ISSUE_N(c, m.sp_ags, rn(p) * NB, brow_slice(m.a_x.s8, r0(p), rn(p), NB), RAD_NONE);
+    };
+    auto qcg_ab = [&](int64_t p) {   /* lane 1: piece p's a|b (behind the quarter's projection) */
+        const int64_t NA = 2 * m.gcfg.n_head_v_all;
+        RAD_ISSUE_N(c, m.sp_aga, rn(p) * NA, brow_slice(m.b_abq, r0(p), rn(p), NA), RAD_NONE);
+    };
+    if (m.b_abq) for (Layer& l : m.layers) l.gdn.ab_fed = false;   /* lever QCG: never a flag left from another step */
     /* A collective on the second lane, ordered behind lane 0 where it reads what lane 0 just
      * wrote (a join to a lane not yet built is a no-op). */
     auto on1 = [&](bool behind0, auto&& issue) {
@@ -3750,6 +3832,8 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         /* lever PFH bit 1 (WLR): only where these writes issue the next block's reads and gathers (lane 1 then holds, past the
          * mark, only the gathers of the pieces before; a cut, a segment end and the PLE's layer join every write as today) */
         const bool wlr_now = wlr_mark && nx && !ple_next && !cut && !seg_end;
+        /* lever QCG: the next block's input as codes + scales + a|b (every piece SP, a multiple of 16 rows) */
+        const bool qcg_now = !ple_next && !cut && !seg_end && qcg_at(nx, spN);
         for (int64_t p = 0; p < K; ++p) {
             if (pp_mark && p == K - 2) { waitm(15); pp_mark = false; }   /* P2S: piece K - 2's reduce-scatter */
             if (p == K - 1) {
@@ -3768,7 +3852,11 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                 if (sp_pm(p, spN)) hrm(nx->hc_mix, p, ss_ffn && !projected, spN);
                 else bi_read(c, m, nx->hc_mix, T, hq0m(p, spN), hqnm(p, spN), ss_ffn && !projected);
                 bt_rd(c, m, r0(p), rn(p), "rd_mix", (int)lnx, false);   /* lane 1 holds the last piece's rows only */
-                if (sp_pm(p, spN)) on1(true, [&] { agm_p(p, nx); });   /* fn4 SP-hc: the next block's input, every quarter (PF probe CGB) */
+                if (qcg_now) {   /* lever QCG: the quarter's codes + scales out first, then its a|b of every head */
+                    on1(true, [&] { qcg_codes(p); });
+                    if (hqnm(p, spN) > 0) nx->gdn.issue_abr(c, hq0m(p, spN), hqnm(p, spN));
+                    on1(true, [&] { qcg_ab(p); });
+                } else if (sp_pm(p, spN)) on1(true, [&] { agm_p(p, nx); });   /* fn4 SP-hc: the next block's input, every quarter (PF probe CGB) */
             }
         }
         if (cut) {   /* every write on lane 0 and lane 1 joined (the last write waited) */
@@ -3809,11 +3897,11 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
              * (lever PFH bit 1, WLR: that wait took the last reduce-scatter only; mark 13 = every gather but the last) */
             if (wlr_now) waitm(13);
             for (int64_t p = 0; p + 1 < K; ++p)
-                if (sp_pm(p, spN)) nx->hc_mix.codes(c, r0(p), rn(p));
+                if (sp_pm(p, spN) && !qcg_now) nx->hc_mix.codes(c, r0(p), rn(p));   /* lever QCG: the codes came gathered */
             /* lever PFH bit 8 (MXA): a two-piece step whose next layer (li + 1) is a delta net taking its piece path (the same
              * ArPieces fields that layer builds) -- record the mark here instead of the whole-lane wait; the next layer's
              * piece 1 waits for it and issues the codes (mxa_before), so piece 0's delta-net chain runs beside the gather */
-            const bool mxa_now = (pfh & 8) && K == 2 && !pp.on && lnx == li + 1 && !nx->full && sp_pm(K - 1, spN) && [&] {
+            const bool mxa_now = !qcg_now && (pfh & 8) && K == 2 && !pp.on && lnx == li + 1 && !nx->full && sp_pm(K - 1, spN) && [&] {
                 ArPieces q{};
                 q.rows = R; q.done = mix_ar_piece; q.cu = gcu;
                 if (gpf) q.min_last = kBiNarrowRows;
@@ -3830,13 +3918,23 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                 }
             } else {
                 wait1();
-                if (sp_pm(K - 1, spN)) nx->hc_mix.codes(c, r0(K - 1), rn(K - 1));
+                if (sp_pm(K - 1, spN) && !qcg_now) nx->hc_mix.codes(c, r0(K - 1), rn(K - 1));
             }
         } else if (spN && nx) {
             wait1();
             for (int64_t p = 0; p < K; ++p)
-                if (sp_pm(p, spN)) nx->hc_mix.codes(c, r0(p), rn(p));
+                if (sp_pm(p, spN) && !qcg_now) nx->hc_mix.codes(c, r0(p), rn(p));
         }
+        /* lever QCG: the next block reads every row's a|b from b_abq (its step clears the flag) */
+        if (qcg_now) { nx->gdn.ab_fed = true; ++qcg_n; }
+    }
+    /* lever QCG: once a count, how many of this step's delta-net block inputs took the codes gather */
+    if (qcg && g.rank == 0 && !(m.qcg_seen & (1ull << (qcg_n < 63 ? qcg_n : 63)))) {
+        m.qcg_seen |= 1ull << (qcg_n < 63 ? qcg_n : 63);
+        fprintf(stderr, "radiance: qwen4exp: lever QCG (sp_route bit 2097152): a %lld-row step of %lld pieces gathered %d delta-net "
+                        "block inputs as codes + scales + a|b (%lld B a row instead of %lld)%s\n", (long long)T, (long long)K, qcg_n,
+                (long long)(g.n_embd + 4 * fp8_blocks(g.n_embd) + 4 * m.gcfg.n_head_v_all), (long long)(2 * g.n_embd),
+                qcg_n ? "" : " -- none: a piece not SP or not a multiple of 16 rows");
     }
     /* PF probe CGB: once a value, how many block-input gathers of this step took the scratch */
     if (cgb && g.rank == 0 && m.cgb_noted != cgb) {
@@ -4857,8 +4955,11 @@ int fn4_switch_impl(const char* name, int value) {
          * 65536 or 524288, never both): 65536 the delta-net (262144: every) mixers' block-input gathers over a scratch at the bf16
          * row / (131072) the codes row, WRONG BYTES; 524288 today's gathers + a dummy one over the scratch of D - codes row words /
          * (131072) of 32 words, today's bytes; 1048576: lever PSPU (Qwen loop round 94; with 512, PSP also at a partial piece whose
-         * rows are not a multiple of four: the same bytes) */
-        if (value < 0 || value > 2097151) return -1;
+         * rows are not a multiple of four: the same bytes); 2097152: lever QCG (Qwen loop round 96; RADIANCE_FN4_QCG=1 declares:
+         * the delta-net mixers' block inputs gathered as codes + scales + a|b; the same bytes where gemm_nt's columns do not
+         * depend on N) */
+        if (value < 0 || value > 4194303) return -1;
+        if ((value & 2097152) && !qwen4exp_fp8::fn4_env_on("RADIANCE_FN4_QCG")) return -1;
         if (((value >> 16) & 15) && (!qwen4exp_fp8::fn4_env_on("RADIANCE_FN4_CGB") || ((value & 65536) != 0) == ((value & 524288) != 0)))
             return -1;
         /* 32768: lever QRS (the QSA indexer's windows a quarter a rank + gathers; the same bytes; RADIANCE_FN4_QRS=1 declares); 16384: PF probe QSP (a > 256-row step's QSA score + select twice; the same bytes; lever QRS's bound); 8192: lever HCP (a prefill segment past the first interval reads its connections at a full piece's K split, op_read_sp; other bytes for partial pieces / tail and hit steps); bit 16: SPO-tail, 32: PF-ORDER, 64: PF probe ATP (attention twice), 128: PF probe X3P (EXL3 experts twice), 256: PF probe NOWAIT (lane 0 never waits for lane 1 in a pipelined step; wrong bytes), 512: lever PSP (the partial last piece SP + P2S's partial pair; the same bytes), 1024: lever MSP (a mid-chunk MTP history pass's per-row work a piece a rank + the block input gathered; the same bytes; RADIANCE_FN4_MSP=1 declares), 2048: with 1024, MSP's embedding by a raw reduce-scatter onto the rank's piece instead of the all-reduce (the same bytes), 4096: lever GPF (a two-piece step's mixer a piece at a time only where its last piece is wider than 64 rows; other bytes for (R, <= 64)-row steps) */

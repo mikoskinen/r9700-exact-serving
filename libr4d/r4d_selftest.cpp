@@ -36331,6 +36331,8 @@ struct SpRowsT {
     int64_t narrow_bad = -1;   /* tp8 loop P26: the 1280 / 512-row gathers on that instance (-1: not run or failed) */
     const RadKernelInfo* agf = nullptr;   /* tp8 loop P26b: the f32 row sp_ag_rows_4rank_f32 (absent: skipped) */
     int64_t f32_bad = -1;
+    const RadKernelInfo* agi = nullptr;   /* qfn-on-ds lever QCG (Qwen loop round 96): the one-byte row sp_ag_rows_4rank_i8 */
+    int64_t i8_bad = -1;
 };
 static void sp_rows_worker_t(SpRowsT* t) {
     if (st_set_device(t->dev) != hipSuccess) { t->rc = RAD_E_DEVICE; return; }
@@ -36498,6 +36500,43 @@ static void sp_rows_worker_t(SpRowsT* t) {
                     if (t->agf->fini) t->agf->fini(inst_f);
                 }
                 if (rf != RAD_OK) { t->f32_bad = -1; if (rc == RAD_OK) rc = rf; }
+            }
+            /* qfn-on-ds lever QCG (Qwen loop round 96): a one-byte payload (the delta-net mixers' int8 codes, rows of 2560 bytes)
+             * through the i8 row on the same instance (its `bound` in bytes = twice the bf16 bound), every byte checked */
+            if (t->agi && t->narrow_bad >= 0) {
+                const int64_t nr = most / t->row, irow = 2560, in8 = nr * irow, iq = (nr + t->world - 1) / t->world;
+                std::vector<RadParam> pq = { PI("world_size", t->world), PI("numel", in8), PS("dtype", "i8"), PI("row", irow),
+                                             PI("raw", 1), PI("bound", 2 * most), PI("overlap", 1) };
+                void* inst_q = nullptr;
+                int rq = t->agi->init(pq.data(), (int)pq.size(), t->rank, t->world, &inst_q);
+                if (rq == RAD_OK) {
+                    std::vector<uint8_t> hq((size_t)in8);
+                    auto qv = [](int owner, int64_t i) {   /* any byte, 0x80 / 0x7f included */
+                        uint64_t h = (uint64_t)i * 0x9E3779B97F4A7C15ull ^ ((uint64_t)owner + 5) * 0xC2B2AE3D27D4EB4Full;
+                        h ^= h >> 29; h *= 0xBF58476D1CE4E5B9ull; h ^= h >> 32;
+                        return (uint8_t)h;
+                    };
+                    for (int64_t i = 0; i < in8; ++i) {
+                        const int owner = (int)((i / irow) / iq);
+                        hq[(size_t)i] = qv(owner == t->rank ? owner : 17 + t->rank, i);
+                    }
+                    st_memcpy(buf, hq.data(), (size_t)in8, hipMemcpyHostToDevice);
+                    RadTensor tq[1] = { T(buf, RAD_I8, { in8 }) };
+                    RadArgs a4;
+                    std::memset(&a4, 0, sizeof(a4));
+                    a4.t = tq; a4.n_t = 1; a4.p = pq.data(); a4.n_p = (int)pq.size();
+                    a4.instance = inst_q; a4.rank = t->rank; a4.world_size = t->world;
+                    rq = t->agi->launch(&a4, nullptr);
+                    st_stream_sync(nullptr);
+                    if (rq == RAD_LINK_ENDED) rq = RAD_OK;
+                    std::vector<uint8_t> gq((size_t)in8);
+                    st_memcpy(gq.data(), buf, (size_t)in8, hipMemcpyDeviceToHost);
+                    t->i8_bad = 0;
+                    for (int64_t i = 0; i < in8; ++i)
+                        if (gq[(size_t)i] != qv((int)((i / irow) / iq), i)) ++t->i8_bad;
+                    if (t->agi->fini) t->agi->fini(inst_q);
+                }
+                if (rq != RAD_OK) { t->i8_bad = -1; if (rc == RAD_OK) rc = rq; }
             }
         }
         if (wbuf) st_free(wbuf);
@@ -36691,6 +36730,7 @@ static void sp_rows_exact(const Plugin& pl, const std::vector<int>& devs) {
             SpRowsT& x = t[(size_t)r];
             x.rs = rs; x.ag = ag; x.ar = ar; x.rank = r; x.dev = devs[(size_t)r]; x.row = row; x.rows = rows; x.bar = &bar; x.bad = &bad;
             x.agf = find(pl, "sp_ag_rows_4rank_f32");
+            x.agi = find(pl, "sp_ag_rows_4rank_i8");
             th.emplace_back(sp_rows_worker_t, &x);
         }
         for (std::thread& x : th) x.join();
@@ -36750,6 +36790,14 @@ static void sp_rows_exact(const Plugin& pl, const std::vector<int>& devs) {
                     ok((w + ": then an f32 all-gather (rows of 1024 f32 through sp_ag_rows_4rank_f32, deepseek41's compressor "
                             "output under RADIANCE_DS41_SPHC_ATTN=2) moves every owner's words").c_str(),
                        fall && fb == 0, std::to_string(fb) + " words wrong");
+                }
+                if (t[0].agi) {
+                    int64_t qb = 0;
+                    bool qall = true;
+                    for (const SpRowsT& x : t) { qall = qall && x.i8_bad >= 0; qb += std::max<int64_t>(x.i8_bad, 0); }
+                    ok((w + ": then a one-byte all-gather (rows of 2560 int8 through sp_ag_rows_4rank_i8, the Qwen line's lever "
+                            "QCG codes) moves every owner's bytes").c_str(),
+                       qall && qb == 0, std::to_string(qb) + " bytes wrong");
                 }
             }
             const int64_t tr[2] = { 2048, 4096 };

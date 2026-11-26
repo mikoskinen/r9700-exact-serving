@@ -13752,7 +13752,8 @@ TEST(flashnext_cgb_probe_moves_only_mixer_gathers_onto_the_scratch_and_no_race) 
     setenv("RADIANCE_FN4_CGB", "1", 1);
     CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 131072), -1);
     CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 65536 + 524288), -1);
-    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 2097152), -1);   /* round 94: 1048576 = lever PSPU, the range 0..2097151 */
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 2097152), -1);   /* round 96: 2097152 = lever QCG, refused without RADIANCE_FN4_QCG */
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 4194304), -1);   /* past the range 0..4194303 (round 96) */
     CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 0), 1);
     auto sig = [](const RadBuilder& b, const RecIssue& i) {
         const RecOp* o = b.op_of(i.op);
@@ -17703,4 +17704,233 @@ TEST(ideas_vba_plans_from_the_host_boundaries_not_the_device_slab) {
                  ref.size(), fixed == ref ? "yes" : "NO", diff, defect.size(), ref.size());
     rad::arch::batch_cu_h_hook() = hook0; g_cuh_test_b = nullptr; g_cuh_test_h = nullptr;
     abf.store(ab0); kbf.store(kb0); hcb.store(hc0); bsg.store(bs0); vba.store(vb0);
+}
+
+/* qfn-on-ds lever QCG (Qwen loop round 96, QUEUE Q181; RADIANCE_FN4_QCG=1 with SPHC declares, sp_route bit 2097152 takes): under
+ * SP-hc a delta-net mixer's block input is gathered as the codes the quarter read wrote (a_x.q8: sp_agq, the libr4d one-byte
+ * form) + their f32 scales (a_x.s8: sp_ags, four rows a gather row) + every value head's a|b, projected on the quarter by a
+ * replicated ssm_ab (op_abr into b_abq: sp_aga) -- instead of the bf16 rows of a_x.x, whose only readers are the codes op
+ * redone on every row and op_ab. Flash-Next with an int8 trunk, EXL3 experts and RADIANCE_FN4_X3CODES (the served form:
+ * the in-projection reads a_x's q8 / s8 and quantises nothing itself), four ranks, hc_sp 2, moe_pair 1:
+ *  - NEGATIVE CONTROL: without RADIANCE_FN4_QCG nothing is declared (no b_abq, no gathers, no op_abr on any layer) and the
+ *    switch refuses 2097152; past the range (4194304) is refused with it;
+ *  - Q (4,096 rows = 2 pieces of 2,048 on the piece path; 8,192 = 4 pieces on the whole-step path) vs today (A), the same
+ *    declare: every delta-net layer after the first whose input the writes loop gathers (X of them) takes, a piece, ONE sp_agq
+ *    (a_x.q8, the piece's rows x n_embd), ONE sp_ags (a_x.s8, rows x n_embd / 128), ONE op_abr over this rank's quarter
+ *    (rows ceil(R / 4) at its first row) and ONE sp_aga (b_abq, rows x 96) in place of ONE sp_ag of a_x.x; that layer's
+ *    codes op (hc_mix.op_codes) and its op_ab issue nothing; its conv prep reads b_abq at this rank's a and b columns
+ *    (rank x 12 and 48 + rank x 12, 12 wide); every other issue is A's, in A's order; no race, clean lint;
+ *  - a step whose last piece is not SP (4,096 + 1,000 rows without PSP) and a step under lever MXA (pf_hide 8) take nothing:
+ *    their lists are A's issue for issue. */
+TEST(flashnext_qcg_gathers_delta_net_inputs_as_codes_scales_and_ab) {
+    setenv("RADIANCE_FN4_SPHC", "1", 1);
+    setenv("RADIANCE_FN4_P2X", "1", 1);
+    setenv("RADIANCE_FN4_GATHER_INV", "1", 1);
+    setenv("RADIANCE_FN4_X3CODES", "1", 1);
+    RadEncoding gu{}, dn{};
+    REQUIRE_EQ(exl3_encoding_make(4, EXL3_CB_MUL1, 1, &gu), RAD_OK);
+    REQUIRE_EQ(exl3_encoding_make(4, EXL3_CB_MUL1, 0, &dn), RAD_OK);
+    const RadEncoding row8 = rad_enc_affine(RAD_F8E4M3, RAD_F32, 1, 128);
+    const RadEncoding w8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    auto decl = [&](RadBuilder& b, int rank, int64_t T) {
+        b.encs = { { "draft_head", u2_head() }, { "_hc_down.weight", row8 }, { "_hc_up.weight", row8 },
+                   { "ffn_gate_up_exps", gu }, { "ffn_down_exps", dn } };
+        for (const char* t : { "attn_qg.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "ssm_inz.weight",
+                               "ssm_out.weight", "ffn_gate_up_shexp.weight", "ffn_down_shexp.weight", "qsa_qk.weight",
+                               "mtp.fc.weight" })
+            b.encs.push_back({ t, w8 });
+        RadBuildCtx ctx = q4_ctx(rank, 4);
+        ctx.max_tok = T;
+        ctx.max_mixed_tok = 2048;
+        return stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, &meta, &ctx); });
+    };
+    auto unpin = [](qwen4exp_fp8::Model& m) {
+        rad_dev_free(m.pipe_cu_h, RAD_MEM_HOST_PINNED);
+        m.pipe_cu_h = nullptr;
+        m.pipe_cu_tried = false;
+    };
+    unsetenv("RADIANCE_FN4_QCG");
+    {   /* NEGATIVE CONTROL: unset = nothing declared, the bit refused */
+        RadBuilder b;
+        REQUIRE_EQ(decl(b, 0, 4096), RAD_OK);
+        qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+        CHECK(m.sp_on);
+        CHECK(m.a_x.q8_fed);   /* the fixture is the served form: the trunk reads int8 codes the connections write */
+        CHECK_EQ(m.b_abq, 0u);
+        CHECK_EQ(m.sp_agq, 0u);
+        CHECK_EQ(m.sp_ags, 0u);
+        CHECK_EQ(m.sp_aga, 0u);
+        for (const auto& l : m.layers) CHECK_EQ(l.gdn.op_abr, 0u);
+        CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 2097152), -1);
+        unpin(m);
+    }
+    setenv("RADIANCE_FN4_QCG", "1", 1);
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 4194304), -1);
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 2097152), 1);
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 0), 1);
+    auto sig = [](const RadBuilder& b, const RecIssue& i) {
+        const RecOp* o = b.op_of(i.op);
+        std::string t = (o ? o->op : "<null>") + " n" + std::to_string(i.n) + " l" + std::to_string(i.lane & 1);
+        for (const RadOperand& d : i.opd)
+            t += " " + std::to_string((int)d.kind) + ":" + std::to_string(d.handle) + "@" + std::to_string(d.offset) + "x" +
+                 std::to_string(d.rows) + "c" + std::to_string(d.cols);
+        return t;
+    };
+    int x_seen = -1;
+    for (int64_t T : { (int64_t)4096, (int64_t)8192 })
+        for (int rank = 0; rank < 4; rank += 3) {
+            RadBuilder b;
+            REQUIRE_EQ(decl(b, rank, T), RAD_OK);
+            qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+            REQUIRE(m.pipe_on);
+            REQUIRE(m.sp_on);
+            REQUIRE(m.b_abq != 0 && m.sp_agq != 0 && m.sp_ags != 0 && m.sp_aga != 0);
+            const int64_t D = m.g.n_embd, NB = D / 128, NA = 2 * m.gcfg.n_head_v_all, H = m.gcfg.n_head_v;
+            CHECK_EQ(NA, (int64_t)96);
+            const int64_t R = m.pass_rows, K = T / R, q = (R + 3) / 4;
+            REQUIRE_EQ(R, (int64_t)2048);
+            std::map<rad_op, int> abr_layer, ab_layer, codes_layer, prep_layer;
+            int ngdn = 0;
+            for (size_t li = 0; li < m.layers.size(); ++li) {
+                const auto& l = m.layers[li];
+                if (l.full) continue;
+                ++ngdn;
+                REQUIRE(l.gdn.op_abr != 0u);
+                CHECK(l.gdn.in.i8 && !l.gdn.in.op_q);
+                abr_layer[l.gdn.op_abr] = (int)li;
+                ab_layer[l.gdn.op_ab] = (int)li;
+                codes_layer[l.hc_mix.op_codes] = (int)li;
+                prep_layer[l.gdn.op_conv_prep] = (int)li;
+            }
+            auto run = [&](int sr, int pfh, int64_t TT) -> std::vector<std::unique_ptr<RadCtx>> {
+                qwen4exp_fp8::fn4_sp_flag().store(2);
+                qwen4exp_fp8::fn4_pair_flag().store(1);
+                qwen4exp_fp8::fn4_pfh_flag().store(pfh);
+                CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", sr), 1);
+                auto pf = kit(b, {}, { (int)TT }, (int32_t)T);
+                auto v = run_passes(b, qwen4exp_fp8::step, { pf.get() }, rank, 4);
+                qwen4exp_fp8::fn4_sproute_flag().store(0);
+                qwen4exp_fp8::fn4_pair_flag().store(0);
+                qwen4exp_fp8::fn4_sp_flag().store(0);
+                qwen4exp_fp8::fn4_pfh_flag().store(0);
+                CHECK_PASSES(b, v);
+                CHECK(v[0]->step_fail.empty());
+                CHECK_EQ(races(b, *v[0]), 0);
+                unpin(m);
+                return v;
+            };
+            const auto va = run(0, 0, T), vq = run(2097152, 0, T);
+            const RadCtx& A = *va[0];
+            const RadCtx& Q = *vq[0];
+            /* the layers Q fed: those whose op_abr it issued */
+            std::set<int> fed;
+            int nq = 0, ns = 0, na = 0, nabr = 0, bad = 0;
+            for (const RecIssue& i : Q.issues) {
+                if (i.op == m.sp_agq) {
+                    ++nq;
+                    bad += !(i.opd.size() >= 1 && i.opd[0].handle == m.a_x.q8 && i.opd[0].rows == R && i.n == R * D &&
+                             i.opd[0].offset % (R * D) == 0 && (i.lane & 1) == 1);
+                } else if (i.op == m.sp_ags) {
+                    ++ns;
+                    bad += !(i.opd.size() >= 1 && i.opd[0].handle == m.a_x.s8 && i.opd[0].rows == R && i.n == R * NB &&
+                             (i.lane & 1) == 1);
+                } else if (i.op == m.sp_aga) {
+                    ++na;
+                    bad += !(i.opd.size() >= 1 && i.opd[0].handle == m.b_abq && i.opd[0].rows == R && i.n == R * NA &&
+                             (i.lane & 1) == 1);
+                } else if (abr_layer.count(i.op)) {
+                    ++nabr;
+                    fed.insert(abr_layer[i.op]);
+                    /* this rank's quarter of a piece: rows [p R + rank q, + q), into b_abq at the same rows */
+                    const bool ok = i.opd.size() >= 3 && i.opd[0].handle == m.a_x.x && i.opd[0].rows == q &&
+                                    (i.opd[0].offset / D) % R == rank * q && i.opd.back().handle == m.b_abq &&
+                                    i.opd.back().offset == i.opd[0].offset / D * NA && (i.lane & 1) == 0;
+                    bad += !ok;
+                }
+            }
+            const int X = (int)fed.size();
+            CHECK(X > 0);
+            CHECK(X < ngdn);   /* layer 0's input is read whole; the PLE's next layer keeps today's gather */
+            CHECK_EQ(nq, X * (int)K);
+            CHECK_EQ(ns, X * (int)K);
+            CHECK_EQ(na, X * (int)K);
+            CHECK_EQ(nabr, X * (int)K);
+            CHECK_EQ(bad, 0);
+            if (x_seen < 0) x_seen = X;
+            CHECK_EQ(X, x_seen);   /* the same layers at both sizes and both ranks */
+            /* today's list minus, for the fed layers: one sp_ag of a_x.x a piece, their codes ops and op_ab issues; the conv
+             * prep's a / b operands moved onto b_abq; Q's list minus its four new kinds = that, in order */
+            std::vector<std::string> want, got;
+            int codes_dropped = 0, ab_dropped = 0;
+            for (const RecIssue& i : A.issues) {
+                if (codes_layer.count(i.op) && fed.count(codes_layer[i.op])) { ++codes_dropped; continue; }
+                if (ab_layer.count(i.op) && fed.count(ab_layer[i.op])) { ++ab_dropped; continue; }
+                want.push_back(sig(b, i));
+            }
+            CHECK_EQ(codes_dropped, X * (int)K);
+            CHECK(ab_dropped >= X);   /* once a layer (whole step) or once a piece (the piece path) */
+            int prep_fed = 0;
+            for (const RecIssue& i : Q.issues) {
+                if (i.op == m.sp_agq || i.op == m.sp_ags || i.op == m.sp_aga || abr_layer.count(i.op)) continue;
+                if (prep_layer.count(i.op) && fed.count(prep_layer[i.op])) {
+                    int on_abq = 0;
+                    for (const RadOperand& d : i.opd)
+                        if (d.handle == m.b_abq) {
+                            ++on_abq;
+                            bad += !(d.cols == H && (d.offset == rank * H || d.offset == NA / 2 + rank * H));
+                        }
+                    prep_fed += on_abq == 2;
+                }
+                got.push_back(sig(b, i));
+            }
+            CHECK(prep_fed >= X);
+            CHECK_EQ(bad, 0);
+            /* the a_x.x gathers Q no longer issues: exactly one a piece a fed layer, nothing else differs once they and the
+             * conv preps' ab operands are set aside */
+            auto strip = [&](const std::vector<std::string>& l, bool drop_ag) {
+                std::vector<std::string> o;
+                const std::string agx = "all_gather_rows n" + std::to_string(R * D) + " l1 0:" + std::to_string(m.a_x.x) + "@";
+                for (const std::string& s : l) {
+                    if (drop_ag && s.rfind(agx, 0) == 0) continue;
+                    std::string t = s;
+                    const auto pre = b.op_of(m.layers[1].gdn.op_conv_prep);
+                    if (pre && t.rfind(pre->op + " ", 0) == 0) t = pre->op;   /* the conv prep's operands differ by design */
+                    o.push_back(t);
+                }
+                return o;
+            };
+            const auto wa = strip(want, true), gq = strip(got, true);
+            size_t ag_a = 0, ag_q = 0;
+            for (const std::string& s : want) ag_a += s.find(" l1 0:" + std::to_string(m.a_x.x) + "@") != std::string::npos &&
+                                                     s.rfind("all_gather_rows n" + std::to_string(R * D), 0) == 0;
+            for (const std::string& s : got) ag_q += s.find(" l1 0:" + std::to_string(m.a_x.x) + "@") != std::string::npos &&
+                                                    s.rfind("all_gather_rows n" + std::to_string(R * D), 0) == 0;
+            CHECK_EQ((int)(ag_a - ag_q), X * (int)K);
+            CHECK(wa == gq);
+            fprintf(stderr, "    qcg: T %lld rank %d: %d of %d delta-net layers fed x %lld pieces -- %d sp_ag of a_x.x -> %d x "
+                            "(sp_agq + sp_ags + op_abr + sp_aga), %d codes ops and %d op_ab issues gone, %d conv preps on b_abq\n",
+                    (long long)T, rank, X, ngdn, (long long)K, (int)(ag_a - ag_q), nq, codes_dropped, ab_dropped, prep_fed);
+            /* NEGATIVE CONTROLS: a step whose last piece is not SP, and lever MXA, take nothing */
+            {
+                const auto va2 = run(0, 0, T - 1000), vq2 = run(2097152, 0, T - 1000);
+                std::vector<std::string> la, lq;
+                for (const RecIssue& i : va2[0]->issues) la.push_back(sig(b, i));
+                for (const RecIssue& i : vq2[0]->issues) lq.push_back(sig(b, i));
+                CHECK(la == lq);
+            }
+            if (K == 2) {
+                const auto vm = run(0, 8, T), vmq = run(2097152, 8, T);
+                std::vector<std::string> la, lq;
+                for (const RecIssue& i : vm[0]->issues) la.push_back(sig(b, i));
+                for (const RecIssue& i : vmq[0]->issues) lq.push_back(sig(b, i));
+                CHECK(la == lq);
+            }
+        }
+    unsetenv("RADIANCE_FN4_QCG");
+    unsetenv("RADIANCE_FN4_X3CODES");
+    unsetenv("RADIANCE_FN4_GATHER_INV");
+    unsetenv("RADIANCE_FN4_P2X");
+    unsetenv("RADIANCE_FN4_SPHC");
 }
