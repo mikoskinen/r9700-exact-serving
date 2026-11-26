@@ -2150,9 +2150,11 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kDsparkConfRows) {
-        if (v < 0 || v > 64) {
-            if (err) *err = "dspark_conf_rows takes 0 (the confidence plane at every cycle) or 1 .. 64 (only where the "
-                            "step decoded at most that many sequences)";
+        if (v < 0 || v % 1000 > 64 || v / 1000 > 99) {   /* = dconf::rows_ok (lever VF1L: N + 1000 x T) */
+            if (err) *err = "dspark_conf_rows takes N + 1000 x T: N = 0 (the confidence plane at every cycle) or 1 .. 64 (only "
+                            "where the step decoded at most that many sequences); T = 0 (today) or 1 .. 99 (lever VF1L, DRAFTER "
+                            "round 237: below a load-split dspark_conf value's lower tier the cycle runs VF1's cumulative cut at "
+                            "T / 100 in place of the reference gate)";
             return false;
         }
         if (v != 0 && s.conf_capable.load(std::memory_order_acquire) != 1) {

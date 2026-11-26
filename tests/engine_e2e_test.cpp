@@ -2947,6 +2947,46 @@ TEST(the_confidence_gate_cuts_a_block_heads_chain_and_keeps_the_plain_text) {
         (void)post(s.port, "/admin/fn4", json{ { "dspark_conf", bad } }, &st);
         CHECK_EQ(st, 400);
     }
+    /* lever VF1L (DRAFTER round 237): dspark_conf_rows 17001 = the bound 1 + VF1 at 0.17 on the two-tier value's LOW side --
+     * one sequence (below N1 = 2) runs VF1's cumulative cut in place of the gate (split_vf1 grows), four in flight still run the
+     * lower tier's budget 2.0 (split_hi grows, split_vf1 only by the cycles below 2); the plain text either way */
+    (void)post(s.port, "/admin/fn4", json{ { "dspark_conf_rows", 17001 } }, &st);
+    CHECK_EQ(st, 200);
+    same("dspark_conf 83002320 + dspark_conf_rows 17001 (VF1L), one sequence");
+    same("dspark_conf 83002320 + dspark_conf_rows 17001 (VF1L), one sequence again");
+    CHECK_EQ(fn4get()["switches"].value("dspark_conf_rows", -9), 17001);
+    const json v1 = stats()["draft_conf"]["conf"];
+    CHECK(v1.value("split_vf1", (int64_t)0) > h4.value("split_vf1", (int64_t)0));
+    {
+        Call calls[4];
+        for (int i = 0; i < 4; ++i)
+            REQUIRE(calls[i].send(s.port, "POST", "/completion", completion(prompts[(size_t)i], 40).dump()));
+        for (int i = 0; i < 4; ++i) {
+            std::string body;
+            CHECK_EQ(calls[i].read(&body), 200);
+            const std::vector<int32_t> t = tokens_of(json::parse(body, nullptr, false));
+            if (t != plain[(size_t)i])
+                fprintf(stderr, "    VF1L 17001 on 83002320, four in flight, prompt %d\n    plain %s\n    vf1l  %s\n", i,
+                        show(plain[(size_t)i]).c_str(), show(t).c_str());
+            CHECK(t == plain[(size_t)i]);
+        }
+    }
+    const json v2 = stats()["draft_conf"]["conf"];
+    fprintf(stderr, "    VF1L: cycles %lld -> %lld -> %lld, budget side %lld -> %lld -> %lld, low-side VF1 %lld -> %lld -> %lld\n",
+            (long long)h4.value("split_cycles", (int64_t)0), (long long)v1.value("split_cycles", (int64_t)0),
+            (long long)v2.value("split_cycles", (int64_t)0), (long long)h4.value("split_hi", (int64_t)0),
+            (long long)v1.value("split_hi", (int64_t)0), (long long)v2.value("split_hi", (int64_t)0),
+            (long long)h4.value("split_vf1", (int64_t)0), (long long)v1.value("split_vf1", (int64_t)0),
+            (long long)v2.value("split_vf1", (int64_t)0));
+    CHECK(v2.value("split_hi", (int64_t)0) > v1.value("split_hi", (int64_t)0));
+    for (const int bad : { 65, 17065, 100000, -1 }) {
+        (void)post(s.port, "/admin/fn4", json{ { "dspark_conf_rows", bad } }, &st);
+        CHECK_EQ(st, 400);
+    }
+    (void)post(s.port, "/admin/fn4", json{ { "dspark_conf_rows", 1 } }, &st);   /* back to the bound the cases below assume */
+    CHECK_EQ(st, 200);
+    same("dspark_conf 83002320 + dspark_conf_rows 1, one sequence (VF1L off again)");
+    CHECK_EQ(fn4get()["switches"].value("dspark_conf_rows", -9), 1);
     (void)post(s.port, "/admin/fn4", json{ { "dspark_conf_rows", 65 } }, &st);
     CHECK_EQ(st, 400);
     (void)post(s.port, "/admin/fn4", json{ { "dspark_conf", 0 }, { "dspark_conf_rows", 0 } }, &st);

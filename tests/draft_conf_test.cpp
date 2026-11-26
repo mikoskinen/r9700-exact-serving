@@ -438,6 +438,61 @@ TEST(load_split_two_tiers) {
     CHECK(hi);
 }
 
+/* Lever VF1L (DRAFTER round 237): dspark_conf_rows = N + 1000 x T -- the low side of a split runs VF1 at T / 100 (dspark_conf
+ * 400 + T), the tiers above are unchanged, a value that is not a split ignores it, N keeps its bound; T 0 = today (the gate). */
+TEST(vf1l_runs_vf1_on_a_splits_low_side) {
+    CHECK(dconf::rows_ok(0));
+    CHECK(dconf::rows_ok(64));
+    CHECK(dconf::rows_ok(17000));
+    CHECK(dconf::rows_ok(17005));
+    CHECK(dconf::rows_ok(99064));
+    CHECK(!dconf::rows_ok(65));
+    CHECK(!dconf::rows_ok(17065));
+    CHECK(!dconf::rows_ok(100000));
+    CHECK(!dconf::rows_ok(-1));
+    CHECK_EQ(dconf::rows_cap(0), 0);
+    CHECK_EQ(dconf::rows_cap(5), 5);
+    CHECK_EQ(dconf::rows_cap(17000), 0);
+    CHECK_EQ(dconf::rows_cap(17005), 5);
+    CHECK_EQ(dconf::rows_lo(0), 1);
+    CHECK_EQ(dconf::rows_lo(64), 1);
+    CHECK_EQ(dconf::rows_lo(17000), 417);
+    CHECK_EQ(dconf::rows_lo(17005), 417);
+    CHECK_EQ(dconf::rows_lo(99000), 499);
+    bool hi = true;
+    /* the served two-tier value: VF1 0.17 below 6, 3.0 from 6 to 11, 2.0 from 12 */
+    for (int d = 0; d <= 5; ++d) {
+        CHECK_EQ(dconf::effective(122006330, d, &hi, dconf::rows_lo(17000)), 417);
+        CHECK(!hi);
+        CHECK_EQ(dconf::policy_of(dconf::effective(122006330, d, nullptr, 417)).mode, 4);
+        /* T 0 = today's gate, byte for byte */
+        CHECK_EQ(dconf::effective(122006330, d, &hi, dconf::rows_lo(0)), dconf::effective(122006330, d, &hi));
+    }
+    for (int d = 6; d <= 11; ++d) {
+        CHECK_EQ(dconf::effective(122006330, d, &hi, 417), 330);
+        CHECK(hi);
+    }
+    for (int d = 12; d <= 64; ++d) CHECK_EQ(dconf::effective(122006330, d, &hi, 417), 320);
+    CHECK_NEAR(dconf::policy_of(417).thr, 0.17, 1e-12);
+    /* the one-tier split */
+    CHECK_EQ(dconf::effective(12320, 11, &hi, 425), 425);
+    CHECK(!hi);
+    CHECK_EQ(dconf::effective(12320, 12, &hi, 425), 320);
+    CHECK(hi);
+    /* not a split: T does nothing */
+    for (int v : { 0, 1, 2, 50, 320, 417 }) CHECK_EQ(dconf::effective(v, 3, &hi, 425), v);
+    /* the counter: only low-side VF1 cycles of a split */
+    dconf::Tracker t;
+    t.load_split(true, false, true);
+    t.load_split(true, false, false);
+    t.load_split(true, true, true);    /* the budget side: not a VF1 cycle */
+    t.load_split(false, false, true);  /* not a split: not counted at all */
+    const std::string j = t.json();
+    CHECK(j.find("\"split_cycles\": 3") != std::string::npos);
+    CHECK(j.find("\"split_hi\": 1") != std::string::npos);
+    CHECK(j.find("\"split_vf1\": 1") != std::string::npos);
+}
+
 /* Lever FAC (DRAFTER round 189): a cutting value + 10^9 is accepted and stripped to the base value; 0 / 2 + 10^9 and
  * 10^9 + an unknown value are refused. */
 TEST(fac_values_strip_to_their_base) {
