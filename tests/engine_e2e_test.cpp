@@ -55,7 +55,11 @@ namespace {
 std::vector<std::string> engine_env(const std::vector<std::string>& more = {}) {
     std::vector<std::string> e = { "ROCR_VISIBLE_DEVICES=99", "RADIANCE_HOST_VRAM_MIB=512",
                                    "OMP_WAIT_POLICY=passive", "OMP_NUM_THREADS=2",
-                                   std::string("RADIANCE_HOME=") + RAD_E2E_HOME };
+                                   std::string("RADIANCE_HOME=") + RAD_E2E_HOME,
+                                   /* VRAM audit 26.11. (74e4dc2b, lever VEF): a KV token cap below --max-model-len stops the start
+                                    * unless this is set; the pool-size searches here (small_device) start capped on purpose --
+                                    * pp_e2e's harness took it in 5ca3432e (tp8 loop D151, DECODE round 122) */
+                                   "RADIANCE_KV_CAP_SHORT_OK=1" };
     e.insert(e.end(), more.begin(), more.end());
     return e;
 }
