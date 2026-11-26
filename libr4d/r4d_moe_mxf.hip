@@ -169,7 +169,9 @@ __device__ __forceinline__ const uint8_t* mxf_up(const uint8_t* q) {
 // there (ds_read_b64 a token tile a K16 step), one barrier a chunk; the 4 waves of a block share the rows, so a block issues a
 // quarter of the global activation loads. The per-element sequence is unchanged.
 constexpr int kXR = 144, kXB = 64 * kXR;   // XL: LDS row stride (128 B + 16), one chunk buffer
-template <int TT, int NW, int PF, int WPOL, int XPF, int MODE, int DB3, int EPI, int FUSE, int XL = 0>
+// XCOH (round 2, the one-launch chain): the activation and scale loads at device scope (gfx12 CPol SCOPE_DEV = 2 << 3), so they read
+// the L2 copy another block of the same launch wrote, with no L0 invalidate (agent acquire fence) a block.
+template <int TT, int NW, int PF, int WPOL, int XPF, int MODE, int DB3, int EPI, int FUSE, int XL = 0, int XCOH = 0>
 __device__ __forceinline__ void mxf_body(const MxfArgs& p, const uint2* __restrict__ tab, uint4* __restrict__ stg, uint16_t* __restrict__ hb,
                                          uint8_t* __restrict__ xs, int e, int r0, int rows, int base, int N, int K, const int (&tl)[NW], int lane) {
     const int t0 = tl[0];
@@ -216,8 +218,8 @@ __device__ __forceinline__ void mxf_body(const MxfArgs& p, const uint2* __restri
     float sprev[TT], snext[TT];
 #pragma unroll
     for (int i = 0; i < TT; ++i) {
-        sprev[i] = __uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(sr, soff[i], 0, 0));
-        snext[i] = nch > 1 ? __uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(sr, soff[i], 4, 0)) : 1.f;
+        sprev[i] = __uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(sr, soff[i], 0, XCOH ? 16 : 0));
+        snext[i] = nch > 1 ? __uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(sr, soff[i], 4, XCOH ? 16 : 0)) : 1.f;
     }
     if constexpr (MODE != 6) {
         // K loop v6: one iteration = one 128-K chunk = two 64-K bundles (buffers 0 / 1, static), the carry once at the chunk start.
@@ -261,8 +263,8 @@ __device__ __forceinline__ void mxf_body(const MxfArgs& p, const uint2* __restri
           if constexpr (!XL) {
 #pragma unroll
             for (int i = 0; i < TT; ++i) {
-                xq[f][i][0] = __builtin_amdgcn_raw_buffer_load_b128(ar, aoff[i], kb * 64, 0);
-                xq[f][i][1] = __builtin_amdgcn_raw_buffer_load_b128(ar, aoff[i], kb * 64 + 16, 0);
+                xq[f][i][0] = __builtin_amdgcn_raw_buffer_load_b128(ar, aoff[i], kb * 64, XCOH ? 16 : 0);
+                xq[f][i][1] = __builtin_amdgcn_raw_buffer_load_b128(ar, aoff[i], kb * 64 + 16, XCOH ? 16 : 0);
             }
           }
         };
@@ -345,7 +347,7 @@ __device__ __forceinline__ void mxf_body(const MxfArgs& p, const uint2* __restri
                 for (int i = 0; i < TT; ++i) {
                     const float q = sprev[i] * __builtin_amdgcn_rcpf(snext[i]);
                     sprev[i] = snext[i];
-                    if (c + 1 < nch) snext[i] = __uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(sr, soff[i], (c + 1) * 4, 0));
+                    if (c + 1 < nch) snext[i] = __uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(sr, soff[i], (c + 1) * 4, XCOH ? 16 : 0));
 #pragma unroll
                     for (int j = 0; j < NW; ++j) acc[j][i] *= q;
                 }
@@ -482,7 +484,7 @@ constexpr int mxf_lds_bytes() {
 }
 // One block's work (item by, channel group bx); false when the block has nothing to do (block-uniform). Every thread of the
 // block calls it (FUSE / XL take barriers).
-template <int TTMAX, int NW, int PF, int WPOL, int XPF, int MODE, int DB3, int EPI, int FUSE, int WAVES, int XL>
+template <int TTMAX, int NW, int PF, int WPOL, int XPF, int MODE, int DB3, int EPI, int FUSE, int WAVES, int XL, int XCOH = 0>
 __device__ __forceinline__ bool mxf_gemm_block(const MxfArgs& p, int bx, int by, uint8_t* ldsall, uint2* tab, uint4* stgall) {
     static_assert(!XL || (WAVES == 4 && TTMAX == 4 && NW == 4), "XL: the 4 x 4 form, 64-row items");
     static_assert(TTMAX != 8 || NW == 4 || NW == 2, "the 128-row form runs 4 tiles a wave (two passes above 64 rows) or 2 (one pass)");
@@ -514,7 +516,7 @@ __device__ __forceinline__ bool mxf_gemm_block(const MxfArgs& p, int bx, int by,
     }
     uint4* stg = stgall + (EPI ? wave * 16 * 2 * NW : 0);
     uint16_t* hb = hball;
-#define MXF_B(TTv, NWv, TLv) mxf_body<TTv, NWv, PF, WPOL, XPF, MODE, DB3, EPI, FUSE, XL>(p, tab, stg, hb, xs, e, r0, rows, base, N, K, TLv, lane)
+#define MXF_B(TTv, NWv, TLv) mxf_body<TTv, NWv, PF, WPOL, XPF, MODE, DB3, EPI, FUSE, XL, XCOH>(p, tab, stg, hb, xs, e, r0, rows, base, N, K, TLv, lane)
     if constexpr (TTMAX == 1) MXF_B(1, NW, tl);
     else if constexpr (TTMAX == 8 && NW == 2) {   // one pass of 2 x tt (tt 5-6 -> 6, 7-8 -> 8)
         const int tt = (rows + 15) >> 4;
@@ -644,7 +646,7 @@ __global__ __launch_bounds__(256) void mxf_qi_kernel(const uint16_t* __restrict_
 // items block resets sync[0] and stores the launch's epoch (host-incremented, never repeated) in sync[1], which the others await. A block only waits on blocks with a lower
 // id, which the hardware dispatched earlier (in-order workgroup dispatch), so the waits cannot deadlock. The arithmetic of every
 // output element is the two-launch decode form's (same bodies), so the bits are the same.
-template <int DB3>
+template <int DB3, int XC>
 __global__ __launch_bounds__(256) void mxf_chain_kernel(MxfArgs g, MxfArgs d, const uint16_t* __restrict__ x, int M, int K, int nE, int RB, int cap,
                                                         int cgg, int cgd, int ngu, int nd, int* __restrict__ sync, int epoch) {
     __shared__ uint2 tab[16];
@@ -667,11 +669,11 @@ __global__ __launch_bounds__(256) void mxf_chain_kernel(MxfArgs g, MxfArgs d, co
     }
     if (!tid) while (__hip_atomic_load(&sync[1], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != epoch) __builtin_amdgcn_s_sleep(2);
     __syncthreads();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    if constexpr (!XC) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     const int j = b - M - 1;
     if (j < ngu) {
         const int by = j / cgg;
-        const bool ok = mxf_gemm_block<4, 2, 2, 1, 1, 0, DB3, 0, 1, 8, 0>(g, j % cgg, by, ldsall, tab, stgall);
+        const bool ok = mxf_gemm_block<4, 2, 2, 1, 1, 0, DB3, 0, 1, 8, 0, XC>(g, j % cgg, by, ldsall, tab, stgall);
         if (ok) {
             __threadfence();
             __syncthreads();
@@ -686,9 +688,9 @@ __global__ __launch_bounds__(256) void mxf_chain_kernel(MxfArgs g, MxfArgs d, co
         const int Ng = (e & 1) ? g.N1 : g.N0, need = (Ng + 255) / 256;
         if (!tid) while (__hip_atomic_load(&cnt[by], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < need) __builtin_amdgcn_s_sleep(1);
         __syncthreads();
-        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        if constexpr (!XC) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     }
-    mxf_gemm_block<4, 2, 2, 1, 1, 0, DB3, 0, 0, 8, 0>(d, j2 % cgd, by, ldsall, tab, stgall);
+    mxf_gemm_block<4, 2, 2, 1, 1, 0, DB3, 0, 0, 8, 0, XC>(d, j2 % cgd, by, ldsall, tab, stgall);
     __syncthreads();
     if (!tid && atomicAdd(&dpass[by], 1) == cgd - 1) { atomicExch(&cnt[by], 0); atomicExch(&dpass[by], 0); }
 }
@@ -741,6 +743,8 @@ MxfFn mxf_pick(int ttmax, int nw, int pf, int wpol, int xpf, int mode, int db3, 
     MXF_KX(0, 0, 0) MXF_KX(0, 0, 1)
     // round 1's rule forms (8-bit / 3-bit d), unfused, 4 waves
     MXF_M4(4, 4, 2, 0, 0, 0, 0, 4) MXF_M4(4, 2, 2, 1, 1, 0, 0, 4) MXF_M4(4, 4, 2, 0, 0, 1, 0, 4) MXF_M4(4, 2, 2, 1, 1, 1, 0, 4)
+    // round 2: the decode form unfused on 8 waves (the one-launch chain's down shape, for the A / B)
+    MXF_KF(4, 2, 2, 1, 1, 0, 1, 0, 8)
     // round 2: the decode form's gate_up fused, 8 waves (1 gate + 1 up tile a wave)
     MXF_M4(4, 2, 2, 1, 1, 1, 1, 8) MXF_KF(4, 2, 2, 1, 1, 0, 0, 1, 8)
     // round 2: the 64-row prefill form's gate_up fused (4 waves x 2 gate + 2 up tiles)
@@ -863,8 +867,11 @@ extern "C" int r4d_mxf_chain_dec(const void* x, int M, int K, void* aq, float* a
     if ((N0g % 256) || (N1g % 256) || (Nd % 256) || nE > 512) return 2;
     const int cgg = (g.Nmax / 2 + 127) / 128, cgd = Nd / 256, ngu = cap * cgg, nd = cap * cgd;
     const unsigned grid = (unsigned)(M + 1 + ngu + nd);
-    if (db3 & 1) hipLaunchKernelGGL(mxf_chain_kernel<1>, dim3(grid), dim3(256), 0, (hipStream_t)stream, g, d, (const uint16_t*)x, M, K, nE, 64, cap, cgg, cgd, ngu, nd, sync, epoch);
-    else hipLaunchKernelGGL(mxf_chain_kernel<0>, dim3(grid), dim3(256), 0, (hipStream_t)stream, g, d, (const uint16_t*)x, M, K, nE, 64, cap, cgg, cgd, ngu, nd, sync, epoch);
+    const int xc = (db3 >> 2) & 1;   // db3 | 4: device-scope activation loads, no acquire fence a block (XCOH)
+    if (xc && (db3 & 1)) hipLaunchKernelGGL((mxf_chain_kernel<1, 1>), dim3(grid), dim3(256), 0, (hipStream_t)stream, g, d, (const uint16_t*)x, M, K, nE, 64, cap, cgg, cgd, ngu, nd, sync, epoch);
+    else if (xc) hipLaunchKernelGGL((mxf_chain_kernel<0, 1>), dim3(grid), dim3(256), 0, (hipStream_t)stream, g, d, (const uint16_t*)x, M, K, nE, 64, cap, cgg, cgd, ngu, nd, sync, epoch);
+    else if (db3 & 1) hipLaunchKernelGGL((mxf_chain_kernel<1, 0>), dim3(grid), dim3(256), 0, (hipStream_t)stream, g, d, (const uint16_t*)x, M, K, nE, 64, cap, cgg, cgd, ngu, nd, sync, epoch);
+    else hipLaunchKernelGGL((mxf_chain_kernel<0, 0>), dim3(grid), dim3(256), 0, (hipStream_t)stream, g, d, (const uint16_t*)x, M, K, nE, 64, cap, cgg, cgd, ngu, nd, sync, epoch);
     return hipGetLastError() == hipSuccess ? 0 : 1;
 }
 // Round 2 bench: the served swiglu_clamped_quant_fp8 (gate_up [M][2n] bf16, row pitch gp -> q [M][qp] E4M3, s [M][sp]).

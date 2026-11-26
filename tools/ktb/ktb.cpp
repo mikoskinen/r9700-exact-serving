@@ -102,7 +102,8 @@ extern "C" int r4d_mxf_swq_ref(const void* gu, long gp, int M, int n, void* q, l
  * SwiGLU + quant gate_up epilogue (decode: 8 waves x 1 gate + 1 up tile; prefill: 4 waves x 2 + 2) and 128-row items at prefill;
  * Q / S / B switch one of them off. --swq: the unfused fp8 chains (a8, a8j, mxf*, mxg..S) run the served swiglu_clamped_quant on
  * their own gate_up output as the down call's quantiser (the engine's op) instead of quantising random bf16 rows. */
-static int g_r2 = 0, g_r2_qi = 1, g_r2_fuse = 1, g_r2_big = 1, g_swq = 0, g_r2_w8 = 0, g_r2_xl = 0, g_r2_bm = 0, g_r2_chain = 0;   /* C: decode chain in one launch */
+static int g_r2 = 0, g_r2_qi = 1, g_r2_fuse = 1, g_r2_big = 1, g_swq = 0, g_r2_w8 = 0, g_r2_xl = 0, g_r2_bm = 0, g_r2_chain = 0, g_r2_xc = 0, g_r2_d8 = 0;
+static int g_r2_chain_max = 192;   /* the one-launch decode chain up to this many routed rows (ETP: 32 tokens; above it the two-launch form wins, r2-dec-c3) */   /* C: decode chain in one launch; X: its device-scope loads */
 static void* g_mxftab3m[12][2];   /* round 2: the 3-bit d plane with bundle-major code records */   /* W: the prefill fused gate_up on 8 waves x 2 tiles */
 static const float kSwigluLimit = 10.0f;   /* DeepSeek V4.1 swiglu_limit (deepseek41.cpp default 10) */
 static int g_mxf = 0, g_mxf_rule = 0, g_mxf_tt = 4, g_mxf_nw = 2, g_mxf_pf = 2, g_mxf_pol = 0, g_mxf_xpf = 1, g_mxf_mode = 0;
@@ -308,13 +309,13 @@ struct Call {          /* one (stage, projection) launch */
             if (dec) { tt = 4; nw = 2; pol = 1; xpf = 1; }
             else if (g_r2_big) tt = 8;
             const int RB = 16 * tt, cap = r4d_mxf_items_cap((int)kE, (int)TR, RB);
-            if (dec && g_r2_chain && g_r2_fuse && g_etp) {   /* the whole decode chain in the down call's one launch; the gate_up call is empty */
+            if (dec && g_r2_chain && g_r2_fuse && g_etp && TR <= (int64_t)g_r2_chain_max) {   /* the whole decode chain in the down call's one launch; the gate_up call is empty */
                 if (p == 0) return 0;
                 Call& g = *gup;
                 return r4d_mxf_chain_dec(g.ts[0].data, (int)g.AR, (int)g.K, g.aq, (float*)g.as, (const void* const*)(g_r2_bm ? g_mxftab3m : g_mxf_db3 ? g_mxftab3 : g_mxftab)[stage][0],
                                          (const void* const*)(g_r2_bm ? g_mxftab3m : g_mxf_db3 ? g_mxftab3 : g_mxftab)[stage][1], (const int*)ts[2].data, (const int*)ts[3].data,
                                          (int)kE, (int)kTopK, g.mxitems, cap, aq, (float*)as, (long)K, (int)(K / 128), ts[4].data, (long)N,
-                                         (int)(2 * g_W[0]), (int)(2 * g_W[1]), (int)g_W[0], (int)g_W[1], (int)N, g_mxf_db3 | (g_r2_bm ? 2 : 0), kSwigluLimit, g.mxsync,
+                                         (int)(2 * g_W[0]), (int)(2 * g_W[1]), (int)g_W[0], (int)g_W[1], (int)N, g_mxf_db3 | (g_r2_bm ? 2 : 0) | (g_r2_xc ? 4 : 0), kSwigluLimit, g.mxsync,
                                          ++g.mxepoch, (long)(uintptr_t)s);
             }
             const bool fz = g_r2_fuse && p == 0;
@@ -328,6 +329,7 @@ struct Call {          /* one (stage, projection) launch */
             } else if (!g_r2_fuse) { const int r = quant_down(s); if (r) return r; }
             if (fz) { waves = (dec || g_r2_w8) ? 8 : 4; nw = (dec || g_r2_w8) ? 2 : 4; }
             if (!dec && g_r2_xl) waves |= 256;
+            if (dec && p == 1 && g_r2_d8) waves = 8;
             const int N0 = (int)(g_etp ? (p == 0 ? 2 * g_W[0] : N) : N), N1 = (int)(g_etp ? (p == 0 ? 2 * g_W[1] : N) : N);
             const int K0 = (int)(g_etp ? (p == 0 ? K : g_W[0]) : K), K1 = (int)(g_etp ? (p == 0 ? K : g_W[1]) : K);
             return r4d_mxf_gemm2(aq, (const float*)as, (long)K, (int)(K / 128), (const void* const*)(g_r2_bm ? g_mxftab3m : g_mxf_db3 ? g_mxftab3 : g_mxftab)[stage][p], (const int*)ts[2].data,
@@ -680,7 +682,9 @@ static bool parse_form(const std::string& n0, Form* f) {
             if (n[q] == 'Q') f->r |= 1; else if (n[q] == 'S') f->r |= 2; else if (n[q] == 'B') f->r |= 4; else if (n[q] == 'W') f->r |= 8;
             else if (n[q] == 'L') f->r |= 16;
             else if (n[q] == 'M') f->r |= 32;
-            else if (n[q] == 'C') f->r |= 64;   /* decode heights: quant + items + gate_up (fused) + down in ONE launch */   /* bundle-major code records (the packer's other record order) */   /* the 64-row prefill form with the activations through LDS (XL; implies B) */
+            else if (n[q] == 'C') f->r |= 64;   /* decode heights: quant + items + gate_up (fused) + down in ONE launch */
+            else if (n[q] == 'X') f->r |= 128;  /* with C: device-scope activation loads instead of an acquire fence a block */
+            else if (n[q] == 'D') f->r |= 256;  /* decode heights, two launches: the down call on 8 waves (the chain's down shape) */   /* bundle-major code records (the packer's other record order) */   /* the 64-row prefill form with the activations through LDS (XL; implies B) */
             else if (n[q] == 'x') { f->wn = std::atoi(n.c_str() + q + 1); break; }
             else return false;
         }
@@ -765,7 +769,7 @@ static bool parse_form(const std::string& n0, Form* f) {
 static void apply_form(const Form& f) {
     g_mxf = f.on == -21 || f.on == -22;
     g_r2 = f.on == -22;
-    if (g_r2) { g_mxf_rule = 1; g_mxf_mode = f.wn; g_mxf_db3 = (f.grid & 8) ? 1 : 0; g_mxf_epi = 0; g_r2_qi = !(f.r & 1); g_r2_fuse = !(f.r & 2); g_r2_big = !(f.r & 4); g_r2_w8 = (f.r & 8) ? 1 : 0; g_r2_xl = (f.r & 16) ? 1 : 0; if (g_r2_xl) g_r2_big = 0; g_r2_bm = (f.r & 32) ? 1 : 0; g_r2_chain = (f.r & 64) ? 1 : 0; }
+    if (g_r2) { g_mxf_rule = 1; g_mxf_mode = f.wn; g_mxf_db3 = (f.grid & 8) ? 1 : 0; g_mxf_epi = 0; g_r2_qi = !(f.r & 1); g_r2_fuse = !(f.r & 2); g_r2_big = !(f.r & 4); g_r2_w8 = (f.r & 8) ? 1 : 0; g_r2_xl = (f.r & 16) ? 1 : 0; if (g_r2_xl) g_r2_big = 0; g_r2_bm = (f.r & 32) ? 1 : 0; g_r2_chain = (f.r & 64) ? 1 : 0; g_r2_xc = (f.r & 128) ? 1 : 0; g_r2_d8 = (f.r & 256) ? 1 : 0; }
     else if (g_mxf) {
         g_mxf_rule = f.h < 0; g_mxf_mode = f.wn; g_mxf_db3 = (f.grid & 8) ? 1 : 0; g_mxf_epi = (f.grid & 16) ? 1 : 0;
         if (!g_mxf_rule) { g_mxf_tt = f.h; g_mxf_nw = f.r; g_mxf_pf = f.mt; g_mxf_pol = f.grid & 3; g_mxf_xpf = (f.grid & 4) ? 0 : 1; }
@@ -824,6 +828,7 @@ int main(int argc, char** argv) {
         else if (a == "--subtest") { const int b = r4d_mxf_subtest(); std::printf("MXF subtest (every e4m3 byte through fp8 WMMA x identity): %s (%d of 256 wrong)\n", b == 0 ? "EXACT" : "FAIL", b); if (b) return 1; }
         else if (a == "--xh") g_xh = 1;
         else if (a == "--swq") g_swq = 1;
+        else if (a == "--chain-max") g_r2_chain_max = std::atoi(nx().c_str());
         else if (a == "--mxfcheck") g_mxfchk = 1;
         else if (a == "--mxf-dec") { if (std::sscanf(nx().c_str(), "%d,%d,%d,%d,%d,%d", &g_mxf_tt_dec, &g_mxf_nw_dec, &g_mxf_pf_dec, &g_mxf_pol_dec, &g_mxf_xpf_dec, &g_mxf_dec_rows) < 5) return 2; }
         else if (a == "--mxf-pf") { if (std::sscanf(nx().c_str(), "%d,%d,%d,%d,%d", &g_mxf_tt_pf, &g_mxf_nw_pf, &g_mxf_pf_pf, &g_mxf_pol_pf, &g_mxf_xpf_pf) < 5) return 2; }
