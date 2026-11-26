@@ -805,7 +805,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
         const int64_t nd = n_lanes_ - kbg, cards = bgl ? 0 : ((int64_t)lane_ + 1) * cfg.max_seqs / nd - (int64_t)lane_ * cfg.max_seqs / nd;
         /* lane 0 keeps --max-num-seqs rows: the MERGE target (fn4 pp_merge 1 / 2: LaneSet::merge_into moves every decode
          * lane's requests and free cards into lane 0, so it may hold every card) */
-        const int64_t m = lane_ == 0 ? 0 : LaneSet::lane_rows_env();
+        const int64_t m = (lane_ == 0 && !LaneSet::lane0_rows_env()) ? 0 : LaneSet::lane_rows_env();   /* VRAM audit 26.11.: lane 0 too */
         builder_.set_bt_rows(bgl ? LaneSet::bg_rows_env() : m > 0 ? LaneSet::lane_rows(cards, m, cfg.max_seqs) : 0);
     }
     RAD_TRY(builder_.init(prog, cfg, geo_, kvgeom_, ranks));

@@ -147,6 +147,45 @@ TEST(kvram_carve_slots_map_and_mirror) {
     CHECK(want > 0);
 }
 
+/* VRAM audit 26.11.: one sequence's pool counts the slot cache configure_kv will carve. On a plan whose slots are not set (the
+ * budget's throwaway probe), pool_mib_for_tokens sizes them from the pool it tries (kvram_slot_want, 50 % of the pool past the
+ * fixed costs), so the pool it returns, once configure_kv gives it that slot cache, still pages the tokens asked; the old probe
+ * charged no slot cache and returned a pool whose carve paged fewer (MR-a's 16-27k-token caps on the pair). */
+TEST(kvram_one_sequence_pool_counts_the_slot_cache) {
+    CHECK(g_env);
+    Config c = cfg_small();
+    KVManager probe;
+    CHECK_OK(probe.plan_groups(ds_groups(true), c));
+    REQUIRE(probe.kvram_on());
+    const int64_t MiB = 1ll << 20;
+    for (int64_t want : { 4096ll, 65536ll, 262144ll }) {
+        const int64_t mib = probe.pool_mib_for_tokens(want, 1 << 16);
+        REQUIRE(mib > 0);
+        /* configure_kv's order: the slot cache from this pool, then the paged split */
+        const int64_t slots = probe.kvram_slot_want(mib * MiB);
+        CHECK(slots > 0);
+        KVManager k;
+        CHECK_OK(k.plan_groups(ds_groups(true), c));
+        k.cap_kvram_slots(slots);
+        CHECK(k.paged_tokens(mib * MiB) >= want);
+        /* the least such pool: one MiB less does not reach it */
+        if (mib > 1) {
+            KVManager k2;
+            CHECK_OK(k2.plan_groups(ds_groups(true), c));
+            k2.cap_kvram_slots(probe.kvram_slot_want((mib - 1) * MiB));
+            CHECK(k2.paged_tokens((mib - 1) * MiB) < want);
+        }
+        /* the old probe (no slot cache charged) asks for less pool than the carve needs */
+        KVManager old;
+        CHECK_OK(old.plan_groups(ds_groups(true), c));
+        int64_t lo = 0, hi = mib;
+        while (hi - lo > 1) { const int64_t m = (lo + hi) / 2; if (old.paged_split_slots(m * MiB, 0, nullptr) >= want) hi = m; else lo = m; }
+        CHECK(want < 65536 ? hi <= mib : hi < mib);   /* the miniature's MiB grain hides it at 4k tokens */
+        fprintf(stderr, "  [vram audit] %lld tokens: pool %lld MiB with its slot cache (%lld slot tokens), %lld MiB without\n",
+                (long long)want, (long long)mib, (long long)slots, (long long)hi);
+    }
+}
+
 /* kvram_apply's host form: promotions copy every layer's mirror row into the slot and map it; clears unmap; a list's
  * clears apply before its promotions (a block cleared and promoted in one step ends promoted). */
 TEST(kvram_exec_promote_clear_order) {

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace rad {
 
@@ -235,11 +236,29 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
      * The share is what the slab alone leaves off, the most a step can see: KV and arena loans only
      * add residency. A layer larger than its share stages what fits and streams the rest. */
     bool stage_from_experts = false;
-    if (layer_max > 0 && b.expert_ceiling > b.experts && cfg.placement != "all_vram" &&
+    /* VRAM audit 26.11. (RADIANCE_VRAM_STAGE=0, read at each call: set at start): no prefill staging region -- a step past the
+     * stager's smallest pass reads the pooled experts in place, as a node whose cache could not fund the region does today
+     * (START 14's follower). Its bytes stay with the experts (non-lender) or the cache (lender). Placement only. Unset: today. */
+    const char* st_env = std::getenv("RADIANCE_VRAM_STAGE");
+    const bool stage_off = st_env && st_env[0] == '0' && st_env[1] == 0;
+    /* VRAM audit 26.11.: why there is no region, for the report (decided explicitly, not silently): set only where the
+     * placement could stage and none was taken */
+    std::string stage_none;
+    if (stage_off) stage_none = "RADIANCE_VRAM_STAGE=0";
+    if (!stage_off && layer_max > 0 && b.expert_ceiling > b.experts && cfg.placement != "all_vram" &&
         cfg.placement != "layer_offload") {
         const double f = (double)(b.expert_ceiling - b.experts) / (double)b.expert_ceiling;
         const int64_t one = ((int64_t)std::ceil(f * (double)layer_max) + RAD_ALIGN_UNIT - 1) /
                             RAD_ALIGN_UNIT * RAD_ALIGN_UNIT;
+        if (b.lends && b.experts - 2 * one < b.expert_floor && b.kv - 2 * one < kv_one)
+            stage_none = fmt("neither the experts above their host-pool floor (%s over it) nor the cache above one "
+                             "--max-model-len sequence (%s over it) can fund two buffers of %s; "
+                             "RADIANCE_VRAM_EXPERTS_FIRST=1 takes them from the experts",
+                             humanb(std::max<int64_t>(b.experts - b.expert_floor, 0)).c_str(),
+                             humanb(std::max<int64_t>(b.kv - kv_one, 0)).c_str(), humanb(one).c_str());
+        else if (!b.lends && !(2 * one < b.experts))
+            stage_none = fmt("the experts' share (%s) is not more than two buffers of %s", humanb(b.experts).c_str(),
+                             humanb(one).c_str());
         if (b.lends) {
             /* Expert residency above its host-pool floor pays first, so the cache keeps its
              * configured coverage; otherwise the cache pays. Either way the region is lent to the
@@ -371,7 +390,9 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
                   "                                  at the arena's top and lent back to the "
                   "slab while steps are small\n", humanb(b.stage).c_str(),
                   stage_from_experts ? "experts" : "cache").c_str()
-            : "",
+            : !stage_none.empty()
+                ? fmt("    prefill staging  %10s   none: %s\n", humanb(0).c_str(), stage_none.c_str()).c_str()
+                : "",
         humanb(cfg.vram_weights_mib * kMiB).c_str(), "static + experts",
         humanb(cfg.vram_kv_mib * kMiB).c_str(), "the cache's share",
         humanb(unclaimed).c_str());

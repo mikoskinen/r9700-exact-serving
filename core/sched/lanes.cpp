@@ -169,6 +169,11 @@ int64_t LaneSet::bg_rows_env() {   /* tp8 loop D47 */
     return end && !*end && n >= 1 && n <= 256 ? (int64_t)n : 0;
 }
 
+bool LaneSet::lane0_rows_env() {   /* VRAM audit 26.11. */
+    const char* v = std::getenv("RADIANCE_PP_LANE0_ROWS");
+    return v && v[0] == '1' && v[1] == 0 && lane_rows_env() > 0;
+}
+
 int64_t LaneSet::lane_rows_env() {   /* tp8 loop D47b */
     const char* v = std::getenv("RADIANCE_PP_LANE_ROWS");
     if (!v || !*v) return 0;
