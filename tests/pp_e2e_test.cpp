@@ -6498,6 +6498,126 @@ TEST(bg_room_batches_newcomers_and_serves_one_process_tokens) {
     CHECK(b2_all > 0);
 }
 
+/* tp8 loop D146 (lever BGC = RADIANCE_PP_BG_ROOM / fn4 pp_bg_room + 1048576 x K): bg_room_set's four decoders + five 600-800-row
+ * newcomers 40 ms apart at 2112 rows a step (shared budget 1088: one newcomer a BG step without a room) -- with TWO BG lanes the room
+ * alone batches nothing (bg_room_batches_newcomers' 4-lane arm: a free BG lane takes the next newcomer); with K 1 a newcomer that
+ * arrives while a BG lane is busy joins that lane's next step. Arms: 4 lanes BG 2 W(1,3) (the wrap-around cut) room 2112 alone (the
+ * control), + K 1 at start, + K 1 POSTed in process at W(0,2), 3 lanes BG 1 W(2,3) with K 1 (one BG lane: nothing to reorder), 2 lanes
+ * BG 1 W(1,3) with K 1; every request's tokens = one process's; the start line named; the run's BG-steps line carries BGC's counts
+ * (a BGC arm with two BG lanes: lends with K busy > 0, of them to a busy lane > 0); batched steps counted, claimed > 0 over the two
+ * K-1 two-BG-lane arms. Then the KL recording at 4 lanes BG 2 W(1,3) with K 1 = one process's. */
+TEST(d146_bgc_batches_newcomers_on_two_bg_lanes_and_serves_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "10", "--max-num-batched-tokens", "2112", "--max-model-len", "2048",
+                                           "--prefill-span", "2", "--checkpoint-interval", "1024" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", ext));
+        ref = bg_room_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    struct Arm { int lanes; const char* cut; const char* bg; int room; bool post; };
+    const int kK1 = 2112 + 1048576;
+    long long b2_k1 = 0, b2_ctl = -1;
+    for (const Arm a : { Arm{ 4, "1,3", "2", 2112, false }, Arm{ 4, "1,3", "2", kK1, false }, Arm{ 4, "0,2", "2", kK1, true },
+                         Arm{ 3, "2,3", "1", kK1, false }, Arm{ 2, "1,3", "1", kK1, false } }) {
+        std::vector<std::string> env = kSplitEnv;
+        env.push_back(std::string("RADIANCE_PP_BG_LANE=") + a.bg);
+        if (!a.post) env.push_back("RADIANCE_PP_BG_ROOM=" + std::to_string(a.room));
+        for (const char* v : { "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                               "RADIANCE_PP_SEG_TEST_WAIT_MS=15", "RADIANCE_PP_READY_FIRST=1" })
+            env.push_back(v);
+        Serving pp;
+        REQUIRE(pp.start(a.cut, cat(ext, { "--pp-lanes", std::to_string(a.lanes) }), env));
+        if (a.post) {
+            Call c;
+            std::string out;
+            const int st = c.send(pp.port, "/admin/fn4", json{ { "pp_bg_room", a.room } }.dump()) ? c.read(&out) : -1;
+            CHECK_EQ(st, 200);
+            if (st != 200) fprintf(stderr, "    POST pp_bg_room %d: %d %s\n", a.room, st, out.c_str());
+            CHECK(!complete(pp.port, prompt_ids(7, 12), 4).empty());   /* applied at the next step's release */
+            CHECK(get(pp.port, "/admin/fn4").find("\"pp_bg_room\": " + std::to_string(a.room)) != std::string::npos);
+        }
+        const std::vector<std::vector<int32_t>> got = bg_room_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        const int lrc = pp.lead.finish(60), frc = pp.fol.finish(30);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!ref[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        long long steps = -1, b2 = -1, bgc_n = -1, bgc_busy = -1, bgc_idle = -1;
+        std::string line;
+        if (const size_t at = llog.rfind("BG steps over the run (RADIANCE_PP_BG_ROOM="); at != std::string::npos) {
+            line = llog.substr(at, llog.find('\n', at) - at);
+            if (const size_t k = line.find("tp8 loop P23): "); k != std::string::npos) {
+                const char* q = line.c_str() + k + std::strlen("tp8 loop P23): ");
+                steps = std::atoll(q);
+                if (const char* w = std::strstr(q, "newcomers; ")) b2 = std::atoll(w + std::strlen("newcomers; "));
+            }
+            if (const size_t k = line.find("lever BGC (tp8 loop D146, K "); k != std::string::npos)
+                (void)std::sscanf(line.c_str() + k, "lever BGC (tp8 loop D146, K %*d now): %lld newcomer lends with K BG lanes busy, %lld "
+                                  "of them to a busy BG lane, %lld to an idle one", &bgc_n, &bgc_busy, &bgc_idle);
+        }
+        const bool k1 = a.room >= 1048576, two = std::atoi(a.bg) == 2;   /* RADIANCE_PP_BG_LANE=k: the last k lanes are BG lanes */
+        auto ecount = [](const std::string& s) {
+            size_t n = 0;
+            for (size_t at = 0; (at = s.find("\nE ", at)) != std::string::npos; ++at) ++n;
+            return n;
+        };
+        const size_t elines = ecount(llog) + ecount(flog);
+        fprintf(stderr, "    D146 %d lanes BG %s W(%s), pp_bg_room %d%s: %d of %zu requests differ; BG steps %lld, %lld with >= 2 newcomers; "
+                        "BGC lends %lld (busy %lld, idle %lld); start line %s; %zu E lines; exits %d / %d\n", a.lanes, a.bg, a.cut, a.room,
+                a.post ? " POSTed" : " at start", differ, ref.size(), steps, b2, bgc_n, bgc_busy, bgc_idle,
+                llog.find("lever BGC (RADIANCE_PP_BG_ROOM + 1048576 x 1, tp8 loop D146)") != std::string::npos ? "named" : "not named",
+                elines, lrc, frc);
+        if (differ || lrc || frc || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(lrc, 0);
+        CHECK_EQ(frc, 0);
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(!line.empty());
+        CHECK(steps > 0);
+        CHECK_EQ(llog.find("lever BGC (RADIANCE_PP_BG_ROOM + 1048576 x 1, tp8 loop D146)") != std::string::npos, k1 && !a.post);
+        if (!k1) {
+            b2_ctl = b2;
+            CHECK(line.find("lever BGC") == std::string::npos);
+        } else {
+            CHECK(line.find("lever BGC (tp8 loop D146, K 1 now)") != std::string::npos);
+            if (two) {
+                CHECK(bgc_n > 0);
+                CHECK(bgc_busy > 0);
+                CHECK_EQ(bgc_busy + bgc_idle, bgc_n);
+                b2_k1 += std::max(0LL, b2);
+            } else {
+                CHECK_EQ(bgc_n, 0LL);   /* one BG lane: nothing to reorder */
+            }
+        }
+    }
+    fprintf(stderr, "    D146: BG steps with >= 2 newcomers, two BG lanes: control (room alone) %lld, K 1 arms %lld\n", b2_ctl, b2_k1);
+    CHECK(b2_k1 > 0);
+    /* the KL recording at 4 lanes BG 2 W(1,3) with K 1 at start */
+    tiny::TempDir d("pp_d146_rec");
+    const std::string rec = record_single(d / "single", { "--max-num-seqs", "8" });
+    REQUIRE(!rec.empty());
+    const std::string out = d / "pp-4-1,3-bgc";
+    const std::vector<std::string> shp = { "--max-num-seqs", "8", "--pp-lanes", "4" };
+    const std::vector<std::string> renv = cat(kSplitEnv, { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_BG_ROOM=" + std::to_string(kK1) });
+    const PipeRun pr = record_pipeline(out, "1,3", renv, shp, shp, renv);
+    std::string why;
+    const bool same = pr.leader == 0 && pr.follower == 0 && same_recording(rec, out, &why);
+    fprintf(stderr, "    D146 4 lanes BG 2 W(1,3) BGC K 1: KL recording %s (exits %d / %d)\n", same ? "identical" : why.c_str(), pr.leader,
+            pr.follower);
+    if (!same) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(pr.llog).c_str(), tail(pr.flog).c_str());
+    CHECK_EQ(pr.leader, 0);
+    CHECK_EQ(pr.follower, 0);
+    CHECK(same);
+}
+
 /* tp8 loop D47: RADIANCE_PP_BG_ROWS=N -- a BG lane's step slab carves its block tables for N rows (not --max-num-seqs) and
  * lane_split_bg lends into it only below N pieces. bg_room_set's five newcomers under RADIANCE_PP_BG_ROOM=2112 (P23: a BG lane's
  * step may batch several) at N = 1 (one BG lane, W(2,3)) / N = 2 (two BG lanes, 4 lanes W(1,3)), without the room at N = 1, and
