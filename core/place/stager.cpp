@@ -318,6 +318,41 @@ bool PrefillStager::begin_pass(const RadBatch* b) {
         ++sp_.stream_steps;
         sp_.stream_rows += b->n_tok;
     }
+    /* Lever FSA (tp8 loop D154): this pass's set_cont; never beside EKP's early layers */
+    cont_id_ = armed_ && keep_early_ == 0 && n_early_ == 0 ? cont_id_next_ : 0;
+    cont_more_ = cont_id_ > 0 && cont_more_next_;
+    resume_ = false;
+    if (cont_id_ > 0) ++fs_.segs;
+    if (held_id_ > 0) {
+        if (!armed_) {
+            /* a pass between a split pass's segments: the held places stay hidden (their units at their pool slots), the
+             * copies still landing; nothing this pass issues reads them */
+            ++fs_.unarmed_between;
+            return false;
+        }
+        if (cont_id_ == held_id_ && want_ == base_) {
+            /* the split pass's next segment: its held places are published at their copies again before its tables are
+             * written; the walk goes on where the last segment left it (before_op) */
+            int64_t layers = 0, units = 0, slab = 0;
+            for (int32_t i : ring_order_) {
+                Place& p = place_[i];
+                if (p.retired || !p.hidden) continue;
+                const int64_t n = mover_->republish_staged(p.staged, p.dst);
+                p.hidden = false;
+                ++layers;
+                units += n;
+                slab += (int64_t)p.staged.size() - n;
+            }
+            ++fs_.resumed;
+            fs_.resumed_layers += layers;
+            fs_.resumed_units += units;
+            fs_.slab_took += slab;
+            held_id_ = 0;
+            resume_ = true;
+        } else {
+            withdraw_held(want_ != base_ ? &fs_.drop_rebase : &fs_.drop_other);
+        }
+    }
     if (!armed_) {
         /* Lever EKP (tp8 loop D148): mode 1 publishes the early layers home and keeps their copies */
         if (keep_early_ >= 1 && n_early_ > 0) {
@@ -344,15 +379,17 @@ bool PrefillStager::begin_pass(const RadBatch* b) {
         }
     }
     first_op_ = true;
-    next_ = 0;
-    first_li_ = -1;
-    for (int32_t& g : gate_li_) g = -1;
+    if (!resume_) {   /* lever FSA: a continuing segment keeps the walk's position, its first layer and the pace gates */
+        next_ = 0;
+        first_li_ = -1;
+        for (int32_t& g : gate_li_) g = -1;
+    }
     /* lever PSK design 2: the routed layers before the pass's layer end (all of them unless set) */
     lim_ = (int32_t)layers_.size();
     if (layer_end_ != INT32_MAX) {
         lim_ = 0;
         while ((size_t)lim_ < layers_.size() && layers_[(size_t)lim_].layer < layer_end_) ++lim_;
-        skipped_ += (int64_t)layers_.size() - lim_;
+        if (!resume_) skipped_ += (int64_t)layers_.size() - lim_;
     }
     if (line_on()) {   /* R106: this pass's record (stager.h); none past kLinePend open ones */
         if (line_pend_.size() >= kLinePend) {
@@ -397,6 +434,44 @@ void PrefillStager::drop_early() {
     if (n_early_ <= 0) return;
     ++es_.drop_loan;
     withdraw_early();
+}
+
+/* Lever FSA: the held places leave the ring. Nothing read them (no `free` to record); their copies may still be landing, so
+ * a writer of the region is ordered behind them by its caller (drop_held). */
+void PrefillStager::withdraw_held(int64_t* counter) {
+    if (held_id_ <= 0) return;
+    for (int32_t i : ring_order_) {
+        Place& p = place_[i];
+        if (!p.retired) retire(p);
+    }
+    held_id_ = 0;
+    if (counter) ++*counter;
+}
+
+void PrefillStager::drop_held(RadStream s, bool loan) {
+    if (held_id_ <= 0) return;
+    if (s)
+        for (int32_t i : ring_order_) {
+            const Place& p = place_[i];
+            if (!p.retired && p.done) (void)rad_event_wait(s, p.done);
+        }
+    withdraw_held(loan ? &fs_.drop_loan : &fs_.drop_level);
+}
+
+std::string PrefillStager::fsa_text(int rank) const {
+    const FsaStats& f = fs_;
+    char buf[768];
+    std::snprintf(buf, sizeof buf,
+                  "prefill staging across segments (lever FSA, tp8 loop D154; fn4 stage_noyield + 8): rank %d -- %lld split-pass "
+                  "segments armed; %lld segment ends held the layers staged ahead (%lld layers, %lld units), %lld passes ran "
+                  "between them; %lld continuations published them again (%lld layers, %lld units at their copies, %lld the slab "
+                  "took meanwhile); withdrawn by another armed pass %lld, a ring move %lld, a pass's level %lld, a loan %lld; "
+                  "passed unread %lld",
+                  rank, (long long)f.segs, (long long)f.holds, (long long)f.held_layers, (long long)f.held_units,
+                  (long long)f.unarmed_between, (long long)f.resumed, (long long)f.resumed_layers, (long long)f.resumed_units,
+                  (long long)f.slab_took, (long long)f.drop_other, (long long)f.drop_rebase, (long long)f.drop_level,
+                  (long long)f.drop_loan, (long long)f.passed);
+    return buf;
 }
 
 int64_t PrefillStager::early_bytes() const {
@@ -608,7 +683,22 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
         if (rebase_) RAD_TRY(rebase(s));
         const auto it = std::lower_bound(layers_.begin(), layers_.end(), (int32_t)h,
                                          [](const Layer& L, int32_t op) { return L.first_op < op; });
-        if (it != layers_.end()) {
+        if (resume_) {
+            /* Lever FSA: a continuing segment -- the walk goes on from where the last one left it (at least this segment's
+             * first routed layer); a republished place of a layer before that one will not be read: it leaves now. */
+            resume_ = false;
+            const int32_t at = it != layers_.end() ? (int32_t)(it - layers_.begin()) : lim_;
+            for (int32_t i : ring_order_) {
+                Place& p = place_[i];
+                if (!p.retired && p.li < at && !p.read) {
+                    retire(p);
+                    ++fs_.passed;
+                    *resync = true;
+                }
+            }
+            next_ = std::max(next_, at);
+            RAD_TRY(stage_ahead(at - 1, resync));
+        } else if (it != layers_.end()) {
             next_ = (int32_t)(it - layers_.begin());
             first_li_ = next_;
             int32_t adopt_n = 0;
@@ -705,6 +795,37 @@ int PrefillStager::end_pass(RadStream s) {
 
 int PrefillStager::end_pass_body(RadStream s) {
     int rc = RAD_OK;
+    if (cont_more_) {
+        /* Lever FSA (tp8 loop D154): a segment with segments after it -- the layers it read leave behind its last op, as
+         * below; the places of the layers it staged ahead are HELD: their units published at their pool slots (EKP's hide),
+         * the copies kept, for the split pass's next segment (begin_pass). */
+        cont_more_ = false;
+        int64_t layers = 0, units = 0;
+        for (int32_t i : ring_order_) {
+            Place& p = place_[i];
+            if (p.retired) continue;
+            if (!p.read) {
+                if (!p.hidden) {
+                    mover_->unstage_units(p.staged);
+                    p.hidden = true;
+                }
+                ++layers;
+                units += (int64_t)p.staged.size();
+                continue;
+            }
+            const int r = rad_event_record(p.free, s);
+            if (r < 0 && rc >= 0) rc = r;
+            p.free_rec = r >= 0 || p.free_rec;
+            retire(p);
+        }
+        if (layers > 0) {
+            held_id_ = cont_id_;
+            ++fs_.holds;
+            fs_.held_layers += layers;
+            fs_.held_units += units;
+        }
+        return rc;
+    }
     for (int32_t i : ring_order_) {
         Place& p = place_[i];
         if (p.retired || p.hidden) continue;   /* lever EKP mode 2: kept early layers stay */

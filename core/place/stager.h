@@ -173,6 +173,42 @@ public:
     const EarlyStats& early_stats() const { return es_; }
     /* One line of EarlyStats (log only), on `rank`. */
     std::string early_text(int rank) const;
+    /* ---- lever FSA (tp8 loop D154, DECODE round 124): a split pass's segments, one walk ----------------------------
+     *
+     * A pipeline follower runs a BG newcomer's body (a lone prefill pass of >= RADIANCE_PP_SEG_ROWS rows) in layer segments,
+     * each its own trunk pass (Ctx::run_step), with other lanes' decode passes between them (tp8 dev M4). Today such a pass
+     * is never armed: its pooled experts are read in place, layer by layer, while the decode passes between leave the link
+     * idle. With set_cont(id, more) before each armed segment of split pass `id` (> 0; `more`: segments follow), the
+     * segments share one walk: a segment's end retires the layers it read (behind its last op, as end_pass does) and HIDES
+     * the places of the layers it staged ahead -- their units published at their pool slots, the copies kept in the ring
+     * and still landing (EKP's hide) -- with the walk's position and pace gates kept; an unarmed pass meanwhile (a decode
+     * pass between the segments) neither reads nor withdraws them; the next armed segment of the same `id` at the same ring
+     * publishes them at their copies again (republish_staged: a unit the slab took meanwhile keeps its slab address) before
+     * its tables are written, and its layers' first ops wait on their copies as always. So the copies of the next segment's
+     * layers cross the link while the passes between run. Any other armed pass, a ring move, drop_held (a pass whose level's
+     * buffers reach the ring: its compute stream waits on the copies first) or a loan of the region (Engine::arena_tick)
+     * withdraws the held places; the last segment (more false) retires everything as end_pass does today. id 0 (the
+     * default, and every pass the engine does not split under the switch): today's rule exactly. Placement only: a layer's
+     * GEMMs read the pool's bytes from a copy or in place. Not combined with EKP's early layers (the follower has none). */
+    void set_cont(int64_t id, bool more) { cont_id_next_ = id > 0 ? id : 0; cont_more_next_ = id > 0 && more; }
+    bool has_held() const { return held_id_ > 0; }
+    /* Withdraws held places (none: nothing). With `s`, `s` first waits on each held place's copies (the caller's pass may
+     * write the ring's memory); without, the caller orders every writer of the region behind them (a loan's fills queue
+     * behind the copies on the mover's stream). Rank thread parked. */
+    void drop_held(RadStream s, bool loan);
+    /* Lever FSA's counters (cumulative): segments armed with set_cont; segment ends that held places (layers / units) and
+     * the unarmed passes run while places were held; continuations that republished them (layers / units published at
+     * copies again, units the slab had taken); held places withdrawn by another armed pass, a ring move, drop_held for a
+     * pass's level, a loan of the region; held places never resumed whose layer the next segment had passed. */
+    struct FsaStats {
+        int64_t segs = 0, holds = 0, held_layers = 0, held_units = 0, unarmed_between = 0;
+        int64_t resumed = 0, resumed_layers = 0, resumed_units = 0, slab_took = 0;
+        int64_t drop_other = 0, drop_rebase = 0, drop_level = 0, drop_loan = 0, passed = 0;
+    };
+    const FsaStats& fsa_stats() const { return fs_; }
+    /* One line of FsaStats (log only), on `rank`. */
+    std::string fsa_text(int rank) const;
+
     /* Per step, before release (lever PSK design 2, Engine::psk_release): the first model layer the trunk pass issues no
      * op of. Its routed layers from there on are not staged, and the next pass's first layers are paced on the last ones
      * the pass runs. INT32_MAX (the default, and every pass the plugin does not plan): every layer, as before. */
@@ -356,6 +392,12 @@ private:
     EarlyStats es_;
     void     hide_early();
     int64_t  early_bytes() const;
+    /* Lever FSA: the next pass's set_cont, this pass's (taken at begin_pass), the split pass whose places are held (0:
+     * none), whether this pass resumes it (begin_pass -> the first op), the counters. */
+    int64_t  cont_id_next_ = 0, cont_id_ = 0, held_id_ = 0;
+    bool     cont_more_next_ = false, cont_more_ = false, resume_ = false;
+    FsaStats fs_;
+    void     withdraw_held(int64_t* counter);
 
     /* Lever SA: the next pass's set_short, this pass's (taken at begin_pass), the stamps (by plan unit: the last
      * recorded step that routed it, -1 never), each layer's units by expert, the recent recorded steps (newest last). */
