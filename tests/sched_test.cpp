@@ -14403,11 +14403,13 @@ struct TiSwitch {
 
 TEST(lever_ti_the_switch_takes_0_and_1_and_starts_off) {
     std::string err;
-    for (int v : { 0, 1 }) CHECK(fn4::check("sched_tail_inner", v, &err));
-    for (int v : { -1, 2, 512 }) {
+    /* tp8 loop P128: and R = 128 .. 65536 rows (TI + lever CONE1 at reach R) */
+    for (int v : { 0, 1, 128, 512, 2592, 65536 }) CHECK(fn4::check("sched_tail_inner", v, &err));
+    for (int v : { -1, 2, 127, 65537 }) {
         CHECK(!fn4::check("sched_tail_inner", v, &err));
         CHECK(err.find("sched_tail_inner takes 0") != std::string::npos);
     }
+    CHECK(fn4::state_json().find("\"cone1\": {\"reach\": 0, ") != std::string::npos);
     CHECK_EQ(fn4::sched_tail_inner(), 0);
     CHECK_EQ(fn4::switch_index("sched_tail_inner"), (int)fn4::kSchedTailInner);
     CHECK(!fn4::sched_switch(fn4::kSchedTailInner));
@@ -16096,6 +16098,174 @@ TEST(lanes_a_finer_tail_grid_keeps_the_cold_plans_and_shrinks_the_drains_cone) {
                 got[0].size(), same ? "identical" : "DIFFERENT", (long long)((n_prompt - 128) / 512 * 512),
                 (long long)((n_prompt - 128) / 256 * 256), (long long)((n_prompt - 128) / 128 * 128), (long long)fol[0],
                 (long long)fol[1], (long long)fol[2], (long long)lead[0], (long long)lead[1], (long long)lead[2]);
+    }
+}
+
+/* tp8 loop P128 (lever CONE1 = fn4 sched_tail_inner R >= 128 beside sched_tail_grid 256, ds41_psk 4, the BEST start's span plan):
+ * lever PSK's cone of the fine tail (C_l = 160 + (39 - l) x 128 rows back from it at layer l, 2,592 at layer 20) reaches into
+ * the piece before a short last piece, so the cone's layers run in two passes (START 31 cold 16k: the follower's piece before
+ * the last 530.9 ms against ~237 ms). With CONE1 at reach 2,592 that piece runs through the prompt's end where the rest fits
+ * --max-num-batched-tokens: the plan is TI's with its last two pieces joined (no other boundary moves), ONE piece carries cone
+ * rows, the fine tail's snapshot sits inside it (TI), and per layer the rows run are TI's but for the kPskBase floor's spare
+ * rows of the piece before; the needed rows [tail - C_l, n) run in both. Where the rest does not fit (64k: 4,210 rows, 128k:
+ * 4,161 at 4,160; 31k's third-last piece, whose layer 20 runs its 160-row floor for 32 needed rows) the plan is TI's to the row
+ * there and the piece is counted no_room. At 2 and 3 lanes. */
+TEST(lanes_cone1_runs_the_last_cone_in_one_pass_where_it_fits) {
+    const auto C = [](int64_t l) { return (int64_t)160 + (39 - l) * 128; };
+    const auto psk_rows = [](int64_t c, int64_t ahead, int64_t n) -> int64_t {
+        if (ahead >= c) return 0;
+        return std::min(n, std::max(c - ahead, (int64_t)160));
+    };
+    struct Chunk { int64_t a, b, ahead; int ck; };
+    const auto cone1_count = [](const char* key) -> long long {
+        const std::string j = fn4::state_json();
+        const size_t at = j.find("\"cone1\": {");
+        if (at == std::string::npos) return -1;
+        const size_t k = j.find(std::string("\"") + key + "\": ", at);
+        return k == std::string::npos ? -1 : std::atoll(j.c_str() + k + std::strlen(key) + 4);
+    };
+    for (int lanes : { 2, 3 })
+    for (int64_t n_prompt : { (int64_t)15777, (int64_t)31416, (int64_t)93708, (int64_t)65650, (int64_t)131137 }) {
+        std::vector<Chunk> got[2];
+        long long merged[2] = { 0, 0 }, no_room[2] = { 0, 0 };
+        for (int arm = 0; arm < 2; ++arm) {
+            TgSwitch tg(256);
+            TiSwitch ti(arm == 0 ? 1 : 2592);
+            const long long m0 = cone1_count("merged"), r0 = cone1_count("no_room");
+            Lanes L;
+            L.grid = 2048;
+            L.cfg.prefill_span = 2;
+            L.cfg.pp_plan_prefix = true;
+            L.max_tok = 4160;
+            L.max_ctx = 140000;
+            L.kv_blocks = 16384;
+            L.stage_rows = 1024;
+            L.win = 16;
+            L.seqs = 6;
+            REQUIRE_EQ(L.start(lanes), RAD_OK);
+            L.set.set_span_tail(8192);
+            L.set.set_span_short(24576);
+            for (int l = 0; l < lanes; ++l) {
+                L.at(l).set_tail_inner_capable(true);
+                L.at(l).set_psk_mode(4);
+                L.at(l).set_psk_cr(1, 5152);
+                L.at(l).set_psk_k(8);
+            }
+            const uint64_t s = L.submit(0, (int)n_prompt, 2);
+            REQUIRE(s != 0);
+            std::vector<int> fifo;
+            std::vector<char> busy((size_t)lanes, 0);
+            int next = 0, failed = 0;
+            for (int round = 0; round < 400; ++round) {
+                const Request* r0q = L.req(0, s);
+                if (!r0q || r0q->state == ReqState::Failed || r0q->state == ReqState::Finished || !r0q->output.empty()) break;
+                std::vector<int> todo;
+                for (int k = 0; k < lanes; ++k) todo.push_back((next + k) % lanes);
+                for (size_t at = 0; at < todo.size(); ++at) {
+                    const int l = todo[at];
+                    if (busy[(size_t)l]) continue;
+                    std::vector<int> order, idle_after;
+                    for (int j = 1; j < lanes; ++j)
+                        if (!busy[(size_t)((l + j) % lanes)]) {
+                            order.push_back((l + j) % lanes);
+                            idle_after.push_back((l + j) % lanes);
+                        }
+                    for (int f : fifo) order.push_back(f);
+                    const RadBatch* b = L.plan(l, order);
+                    if (!b) continue;
+                    std::vector<int32_t> ahead, rows;
+                    int64_t dec = 0;
+                    const bool planned = L.at(l).psk_plan(b->step, &ahead, &rows, &dec);
+                    size_t k = 0;
+                    for (const StepEntry& e : L.at(l).plan().e) {
+                        if (!e.is_prefill) continue;
+                        if (e.seq == s)
+                            got[arm].push_back({ e.ctx_len, e.ctx_len + e.n_tokens,
+                                                 planned && k < ahead.size() ? (int64_t)ahead[k] : (int64_t)Scheduler::kPskNoPlan,
+                                                 e.ckpt_tok });
+                        ++k;
+                    }
+                    busy[(size_t)l] = 1;
+                    fifo.push_back(l);
+                    next = (l + 1) % lanes;
+                    todo.insert(todo.begin() + (ptrdiff_t)at + 1, idle_after.begin(), idle_after.end());
+                }
+                if (fifo.empty()) break;
+                const int l = fifo.front();
+                fifo.erase(fifo.begin());
+                if (L.commit(l, 5) < 0) ++failed;
+                busy[(size_t)l] = 0;
+            }
+            CHECK_EQ(failed, 0);
+            REQUIRE(L.req(0, s) != nullptr);
+            CHECK_EQ(L.req(0, s)->n_computed, n_prompt);
+            REQUIRE(got[arm].size() >= 2);
+            std::sort(got[arm].begin(), got[arm].end(), [](const Chunk& x, const Chunk& y) { return x.a < y.a; });
+            merged[arm] = cone1_count("merged") - m0;
+            no_room[arm] = cone1_count("no_room") - r0;
+        }
+        const int64_t tail = (n_prompt - 128) / 256 * 256;
+        const std::vector<Chunk>& ti = got[0];
+        const std::vector<Chunk>& c1 = got[1];
+        const Chunk& tl = ti[ti.size() - 1];
+        const Chunk& tp = ti[ti.size() - 2];
+        const bool spill = psk_rows(C(20), tp.ahead, tp.b - tp.a) > 0;   /* TI's piece before the last runs cone rows */
+        const bool fits = n_prompt - tp.a <= 4160;
+        CHECK(spill);   /* every one of these prompts: the last piece is shorter than the fine tail's reach at layer 20 */
+        if (spill && fits) {
+            REQUIRE_EQ(c1.size() + 1, ti.size());
+            for (size_t i = 0; i + 2 < ti.size(); ++i) CHECK(c1[i].a == ti[i].a && c1[i].b == ti[i].b);
+            CHECK_EQ(c1.back().a, tp.a);
+            CHECK_EQ(c1.back().b, n_prompt);
+            CHECK(merged[1] >= 1);
+        } else {
+            REQUIRE_EQ(c1.size(), ti.size());
+            for (size_t i = 0; i < ti.size(); ++i) CHECK(c1[i].a == ti[i].a && c1[i].b == ti[i].b);
+            CHECK_EQ(merged[1], 0);
+            CHECK(no_room[1] >= 1);
+        }
+        CHECK_EQ(merged[0], 0);
+        CHECK_EQ(no_room[0], 0);
+        /* lever TI: the fine tail's snapshot inside the last chunk, the state after its row tail - 1, in both arms */
+        CHECK_EQ(tl.a + (int64_t)tl.ck + 1, tail);
+        CHECK_EQ(c1.back().a + (int64_t)c1.back().ck + 1, tail);
+        /* the fine tail is every chunk's next target; pieces with cone rows; per layer TI's rows contain CONE1's, both the needed */
+        int cone_ti = 0, cone_c1 = 0;
+        int64_t rl_ti = 0, rl_c1 = 0;
+        for (int arm = 0; arm < 2; ++arm)
+            for (const Chunk& c : got[arm]) {
+                CHECK(c.ahead != (int64_t)Scheduler::kPskNoPlan);
+                CHECK_EQ(c.ahead, tail - c.b);
+                if (psk_rows(C(20), c.ahead, c.b - c.a) > 0) ++(arm ? cone_c1 : cone_ti);
+                for (int64_t l = 20; l < 40; ++l) (arm ? rl_c1 : rl_ti) += psk_rows(C(l), c.ahead, c.b - c.a);
+            }
+        CHECK(cone_ti >= 2);   /* 31,416: the reach at layer 20 (31,232 - 2,592) lies 32 rows into a third piece (160 run) */
+        CHECK_EQ(cone_c1, spill && fits ? cone_ti - 1 : cone_ti);
+        for (int64_t l = 20; l < 40; ++l) {
+            std::vector<std::pair<int64_t, int64_t>> run[2];
+            for (int arm = 0; arm < 2; ++arm)
+                for (const Chunk& c : got[arm]) {
+                    const int64_t k = psk_rows(C(l), c.ahead, c.b - c.a);
+                    if (k > 0) run[arm].push_back({ c.b - k, c.b });
+                }
+            const auto covers = [](const std::vector<std::pair<int64_t, int64_t>>& v, int64_t x) {
+                for (const auto& p : v) if (x >= p.first && x < p.second) return true;
+                return false;
+            };
+            const int64_t need = std::max<int64_t>(0, tail - C(l));
+            for (int64_t x = need; x < n_prompt; ++x) {
+                if (!covers(run[0], x) || !covers(run[1], x)) { CHECK(!"a needed row is not run"); break; }
+            }
+            bool subset = true;
+            for (const auto& p : run[1])
+                for (int64_t x = p.first; x < p.second && subset; ++x) subset = covers(run[0], x);
+            CHECK(subset);
+        }
+        CHECK(rl_c1 <= rl_ti);
+        fprintf(stderr, "    %lld tokens, %d lanes: TI %zu chunks (last two %lld + %lld rows), CONE1 %zu chunks (last %lld rows); pieces with "
+                        "cone rows %d -> %d; cone row-layers 20-39 %lld -> %lld; cone1 merged %lld, no_room %lld\n",
+                (long long)n_prompt, lanes, ti.size(), (long long)(tp.b - tp.a), (long long)(tl.b - tl.a), c1.size(),
+                (long long)(c1.back().b - c1.back().a), cone_ti, cone_c1, (long long)rl_ti, (long long)rl_c1, merged[1], no_room[1]);
     }
 }
 
