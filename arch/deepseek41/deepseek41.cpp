@@ -427,6 +427,7 @@ struct Layer {
         rad_op q_b = 0, attn = 0, o_b = 0;
         std::vector<rad_op> o_a;
         bool oa_tw = false;
+        bool tw_only = false;   /* round 104: the twins are the shard's only weights (o_a groups write Model::oa_g) */
     };
     std::vector<RsaShard> rsa;
     /* Lever K1's folds (k1_read_env), 0 where not declared: kv_fs = kv_f + kv_st
@@ -847,9 +848,9 @@ struct Model {
     rad_buf qr = 0, qrn = 0, q = 0, kv = 0, kvn = 0, o = 0, oa = 0, attn_out = 0;
     /* tp8 loop P108 (lever RSA): the four partials' fold at a quarter's rows -- acc = 0; acc += widen(P_k) in rank order; one
      * rounding (the exact reduce-scatter's per-element arithmetic, r4d_ar_sp_rows.hip) -- and the layers that hold the shards */
-    rad_buf rsa_acc = 0, rsa_tmp = 0;
-    rad_op rsa_fill = 0, rsa_widen = 0, rsa_add = 0, rsa_narrow = 0;
-    int rsa_layers = 0, rsa_lo = -1, rsa_hi = -1;
+    rad_buf rsa_acc = 0, rsa_tmp = 0, rsa_wu = 0;
+    rad_op rsa_fill = 0, rsa_widen = 0, rsa_add = 0, rsa_narrow = 0, rsa_sub = 0;
+    int rsa_layers = 0, rsa_lo = -1, rsa_hi = -1, rsa_tw_layers = 0;
     rad_buf kvs = 0, stage = 0, page = 0, bpos = 0, nc = 0, pooled = 0, lat = 0, latn = 0,
             ik = 0, ikn = 0;
     rad_buf iq = 0, iw = 0, score = 0, keep = 0, sel = 0, cs_a = 0, cs_b = 0;
@@ -2320,6 +2321,8 @@ static std::atomic<int> g_sw_gar{-1};          /* -1: the declared bound */
 static std::atomic<int> g_sw_sphc{0}, g_sw_sphc_decl{0};
 static std::atomic<int> g_sw_spattn{-1}, g_sw_spattn_decl{0};
 static bool rsap_env();   /* tp8 loop P108: the RSAP probe's env (below sphc_attn_env) */
+static bool rsa_env();    /* tp8 loop P108: lever RSA's env (below rsap_env) */
+static std::atomic<int> g_rsa_decl{0};   /* tp8 loop P108: layers declaring lever RSA's shards (this node, rank 0's count) */
 static std::atomic<int> g_sw_spseg{-1}, g_sw_spseg_decl{0};
 static void sw_atomic_max(std::atomic<int>& a, int v) {
     int cur = a.load(std::memory_order_relaxed);
@@ -3951,9 +3954,12 @@ extern "C" int rad_fn4_accepts(const char* name, int value) {
                               value >= g_sw_sphc_decl.load(std::memory_order_relaxed) && value <= (1 << 24)) ? 1 : -1;
     /* the levels: 0 .. the env's (both nodes carry the same env; a node whose declare holds less -- the leader has no
      * segment passes -- takes the value and issues what it holds) */
-    if (!std::strcmp(name, "ds41_sphc_attn"))   /* + 16 / + 32: tp8 loop P108's RSAP probe, only with RADIANCE_DS41_RSAP=1 */
-        return value >= 0 && (value & 15) <= g_sw_spattn_decl.load(std::memory_order_relaxed) && !(value & ~63) &&
-                       (!(value & 48) || (rsap_env() && g_sw_sphc_decl.load(std::memory_order_relaxed) > 0)) ? 1 : -1;
+    if (!std::strcmp(name, "ds41_sphc_attn"))   /* + 16 / + 32: tp8 loop P108's RSAP probe, only with RADIANCE_DS41_RSAP=1;
+                                                 * + 64 / + 128: lever RSA's issue (round 104), only with RADIANCE_DS41_RSA=1 */
+        return value >= 0 && (value & 15) <= g_sw_spattn_decl.load(std::memory_order_relaxed) && !(value & ~255) &&
+                       (!(value & 48) || (rsap_env() && g_sw_sphc_decl.load(std::memory_order_relaxed) > 0)) &&
+                       (!(value & 192) || (rsa_env() && g_sw_sphc_decl.load(std::memory_order_relaxed) > 0)) &&
+                       (value & 48) * (value & 192) == 0 ? 1 : -1;
     if (!std::strcmp(name, "ds41_sphc_seg"))
         return value >= 0 && value <= g_sw_spseg_decl.load(std::memory_order_relaxed) ? 1 : -1;
     /* tp8 loop P30t: mask + 256 x rows, the mask a subset of RADIANCE_DS41_TWIN's classes (0: every row GGUF) */
@@ -4083,7 +4089,7 @@ extern "C" int rad_fn4_value(const char* name, int* applied) {
     if (!std::strcmp(name, "ds41_sphc_attn")) {
         const int d = g_sw_spattn_decl.load(std::memory_order_relaxed), w = g_sw_spattn.load(std::memory_order_relaxed);
         const int v = w >= 0 ? (w & 15) : -1;   /* tp8 loop P108: the level + the RSAP probe's bits as asked */
-        *applied = (v >= 0 && v < d ? v : d) + (rsap_env() && w > 0 ? (w & 48) : 0);
+        *applied = (v >= 0 && v < d ? v : d) + (rsap_env() && w > 0 ? (w & 48) : 0) + (rsa_env() && w > 0 ? (w & 192) : 0);
         return 1;
     }
     if (!std::strcmp(name, "ds41_sphc_seg")) {
@@ -4694,6 +4700,23 @@ static bool rsa_env() {
     static const bool on = [] { const char* e = std::getenv("RADIANCE_DS41_RSA"); return e && e[0] == '1' && !e[1]; }();
     return on;
 }
+/* tp8 loop P108 round 104: RADIANCE_DS41_RSA_LAYERS=a-b (inclusive; read at declare) declares lever RSA's shards at those of the
+ * node's encoder layers only (VRAM: ~90 MB a layer a rank twin-only, ~162 MB with the GGUF slices); unset or unreadable = all of
+ * them. RADIANCE_DS41_RSA_GGUF=1: the GGUF slices form even where this rank's linears are twinned (round 103's declare). */
+static bool rsa_layer_on(int l) {
+    static const std::pair<int, int> r = [] {
+        const char* e = std::getenv("RADIANCE_DS41_RSA_LAYERS");
+        int a = -1, b = -1;
+        if (e && std::sscanf(e, "%d-%d", &a, &b) == 2 && a >= 0 && b >= a) return std::make_pair(a, b);
+        return std::make_pair(0, 1 << 30);
+    }();
+    return l >= r.first && l <= r.second;
+}
+static bool rsa_gguf_env() {
+    static const bool on = [] { const char* e = std::getenv("RADIANCE_DS41_RSA_GGUF"); return e && e[0] == '1' && !e[1]; }();
+    return on;
+}
+static std::atomic<long long> g_rsa_passes{0}, g_rsa_lp{0}, g_rsa_qr{0}, g_rsa_back{0};
 /* tp8 loop P25s (PREFILL round 17) -- the SP route's in-process switches, so ONE start serves both arms of an A / B (TESTQUEUE
  * 2b: the control beside RADIANCE_DS41_SPHC=1024 SPHC_ATTN=1 SPHC_SEG=3) on the same image, cards and load. Each only takes
  * away what the start's env declared, and its default is that env's (a start that sets none of them is today's):
@@ -4712,7 +4735,7 @@ static int64_t sphc_now(const Model& m) {
 }
 static int spattn_now(const Model& m) {
     const int d = m.sp_ag_qr ? (m.sp_ag_kvs ? (m.sp_ag_iw ? 3 : 2) : 1) : 0, w = g_sw_spattn.load(std::memory_order_relaxed);
-    const int v = w >= 0 ? (w & 15) : -1;   /* tp8 loop P108: the level only (bits 16 / 32 = the RSAP probe) */
+    const int v = w >= 0 ? (w & 15) : -1;   /* tp8 loop P108: the level only (bits 16 / 32 = the RSAP probe, 64 / 128 = RSA) */
     return v >= 0 && v < d ? v : d;
 }
 /* tp8 loop P108: the RSAP probe's node bits (16 = a pp rank 1 node's SP encoder layers, 32 = pp rank 0's / one process'),
@@ -4720,6 +4743,12 @@ static int spattn_now(const Model& m) {
 static int rsap_now() {
     const int w = g_sw_spattn.load(std::memory_order_relaxed);
     return rsap_env() && w > 0 ? (w & 48) : 0;
+}
+/* tp8 loop P108 round 104: lever RSA's node bits (64 = a pp rank 1 node's SP encoder layers, 128 = pp rank 0's / one process'),
+ * 0 unless RADIANCE_DS41_RSA=1 and the switch asks (the default: off = today's issue, whatever the declare holds) */
+static int rsa_now() {
+    const int w = g_sw_spattn.load(std::memory_order_relaxed);
+    return rsa_env() && w > 0 ? (w & 192) : 0;
 }
 static int spseg_now(const Model& m) {
     const int v = g_sw_spseg.load(std::memory_order_relaxed);
@@ -5864,16 +5893,28 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                     L.l, ntw, L.wo_a.size() + 1, oa_split(L) ? "; and its groups are IQR already" : "");
         }
         /* tp8 loop P108 (lever RSA, RADIANCE_DS41_RSA=1): the other ranks' shards at this node's encoder layer, each bound to its
-         * own op (its kernel's layout); the same forms as this rank's (q_b's twin beside it in linear(); o_a + o_b's twins all or
-         * none into Model::oa_g / linear_oab) */
-        if (rsa_env() && m.sphc > 0 && g.world > 1 && !m.zero && l < (int)c.n_layer / 2 && L.q_b && L.attn && L.o_b &&
-            !oa_split(L)) {
+         * own op (its kernel's layout). Where this rank's q_b and o_a + o_b are twinned (P30t: the int8 twin serves every prompt
+         * row of a quarter under kTwSub), the shards are TWIN ONLY -- '<name>@s<k>of4r#pf' / the groups' '#pf' / '...@s<k>of4c#pf'
+         * declared as their own IQR weights, no GGUF slice resident (round 104: 90 MB a layer a rank instead of 162); else the
+         * GGUF slices with their twins beside them as this rank's (round 103's form). RADIANCE_DS41_RSA_LAYERS=a-b (inclusive)
+         * limits the layers (VRAM). */
+        if (rsa_env() && m.sphc > 0 && g.world > 1 && m.aw == g.world && !m.zero && l < (int)c.n_layer / 2 && rsa_layer_on(l) &&
+            L.q_b && L.attn && L.o_b && !oa_split(L)) {
+            const bool tw_only = m.twin.count(L.wq_b) && L.oa_tw && !rsa_gguf_env();
             L.rsa.assign((size_t)g.world, Layer::RsaShard{});
             for (int k = 0; k < g.world; ++k) {
                 if (k == (int)m.ar) continue;
                 Layer::RsaShard& sh = L.rsa[(size_t)k];
-                sh.wq_b = lw(b, m, nm.f("blk.%d.attn_q_b.weight@s%dof%dr", l, k, g.world), HD, c.q_lora, grp, RAD_SHARD_NONE);
-                if (!sh.wq_b) return RAD_E_INVAL;
+                sh.tw_only = tw_only;
+                sh.wq_b = lw(b, m, nm.f(tw_only ? "blk.%d.attn_q_b.weight@s%dof%dr#pf" : "blk.%d.attn_q_b.weight@s%dof%dr", l, k,
+                                        g.world), HD, c.q_lora, grp, RAD_SHARD_NONE);
+                if (!sh.wq_b || (tw_only && !m.wsc.count(sh.wq_b))) {
+                    if (m.g.rank == 0)
+                        fprintf(stderr, "radiance: deepseek41: tp8 loop P108 (RADIANCE_DS41_RSA): layer %d shard %d's q_b %s is "
+                                        "missing or not an IQR twin (the sidecar holds rad-sidecar --slice's slices?)\n",
+                                l, k, tw_only ? "twin slice" : "slice");
+                    return RAD_E_INVAL;
+                }
                 sh.q_b = linear(b, m, T, sh.wq_b, HD, c.q_lora, m.qrn, m.q);
                 {   /* whole (wts() takes a span at world > 1) */
                     const char* sn = nm.f("blk.%d.attn_sinks.weight@s%dof%dr", l, k, g.world);
@@ -5887,6 +5928,15 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                 if (!sh.attn) return RAD_E_INVAL;
                 for (int j = 0; j < m.gr; ++j) {
                     const int gi_ = (int)(k * m.gr + j);
+                    if (tw_only) {   /* the group's own twin entry (P30t's sidecar holds every group's '#pf') */
+                        const rad_weight tw = lw(b, m, nm.f("blk.%d.attn_output_a.g%d.weight#pf", l, gi_), c.o_rank, gd, grp,
+                                                 RAD_SHARD_NONE);
+                        if (!tw || !m.wsc.count(tw)) return RAD_E_INVAL;
+                        sh.wo_a.push_back(tw);
+                        sh.o_a.push_back(linear(b, m, T, tw, c.o_rank, gd, m.o, m.oa_g[(size_t)j], false));
+                        if (!sh.o_a.back()) return RAD_E_INVAL;
+                        continue;
+                    }
                     const char* n = nm.f("blk.%d.attn_output_a.g%d.weight", l, gi_);
                     DS_TRY(map_rows(b, n, { { ckpt_name(nm.f("blk.%d.attn_output_a.weight", l)), (int)(gi_ * c.o_rank),
                                                     c.o_rank } }));
@@ -5894,6 +5944,14 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                     if (!sh.wo_a.back() || m.wsc.count(sh.wo_a.back())) return RAD_E_INVAL;   /* an IQR group: not this form */
                     sh.o_a.push_back(linear(b, m, T, sh.wo_a.back(), c.o_rank, gd, m.o, m.oa, false));
                     if (!sh.o_a.back()) return RAD_E_INVAL;
+                }
+                if (tw_only) {   /* o_b's twin slice over the twin groups' buffers (linear_oab, as this rank's twin) */
+                    sh.wo_b = lw(b, m, nm.f("blk.%d.attn_output_b.weight@s%dof%dc#pf", l, k, g.world), D, ok, grp, RAD_SHARD_NONE);
+                    if (!sh.wo_b || !m.wsc.count(sh.wo_b)) return RAD_E_INVAL;
+                    sh.o_b = linear_oab(b, m, L, T, sh.wo_b, D, ok, c.o_rank, m.oa, m.attn_out, &m.oa_g);
+                    if (!sh.o_b) return RAD_E_INVAL;
+                    sh.oa_tw = true;
+                    continue;
                 }
                 sh.wo_b = lw(b, m, nm.f("blk.%d.attn_output_b.weight@s%dof%dc", l, k, g.world), D, ok, grp, RAD_SHARD_NONE);
                 if (!sh.wo_b) return RAD_E_INVAL;
@@ -5920,7 +5978,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                     return RAD_E_INVAL;
                 }
             }
-            if (!m.rsa_acc) {   /* the fold, once: over a quarter of the pass's rows */
+            if (!m.rsa_acc) {   /* the fold, once: over a quarter of the pass's rows; the quarter's window count */
                 const int64_t qr = (T + g.world - 1) / g.world;
                 m.rsa_acc = decl_b(b, "rsa_fold_acc", RAD_F32, { qr, D });
                 m.rsa_tmp = decl_b(b, "rsa_fold_tmp", RAD_F32, { qr, D });
@@ -5934,10 +5992,17 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                 m.rsa_narrow = op(b, "cast", { RAD_RANGE("M", 1, qr), RAD_INT("n", D), RAD_STR("from", "f32"), RAD_STR("to", "bf16") },
                                   {}, { m.rsa_acc }, { m.attn_out });
                 if (!m.rsa_fill || !m.rsa_widen || !m.rsa_add || !m.rsa_narrow) return RAD_E_INVAL;
+                /* the quarter's window count (step_bi, once a pass): [0] = wused - (pos[T - 1] - pos[q_last]), [1] = the
+                 * difference -- so the attention's first window slot (last + 1 - wused) is the whole segment's */
+                m.rsa_wu = decl_b(b, "rsa_quarter_wused", RAD_I32, { 2, 1 }, RAD_BUF_PERSIST);
+                if (!m.rsa_wu) return RAD_E_INVAL;
+                m.rsa_sub = op(b, "sub_i32", { RAD_RANGE("M", 1, 1) }, {}, {}, { m.rsa_wu });
+                if (!m.rsa_sub) return RAD_E_UNSUPPORTED;
             }
             ++m.rsa_layers;
             if (m.rsa_lo < 0) m.rsa_lo = l;
             m.rsa_hi = l;
+            if (tw_only) ++m.rsa_tw_layers;
         }
     }
     /* The heads' partial outputs (zeros on an attention-zero rank) summed over every rank. */
@@ -9757,11 +9822,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             "start's env, and lower only takes away what the env declared (this node issues P26 at %d, "
                             "segment SP at %d at most)\n",
                     (long long)m.sphc, sphc_attn_env(), sphc_seg_env(), m.sp_ag_qr ? (m.sp_ag_kvs ? (m.sp_ag_iw ? 3 : 2) : 1) : 0, m.sp_seg);
+        if (rsa_env() && !ctx->shape_probe) g_rsa_decl.store(m.rsa_layers, std::memory_order_relaxed);
         if (ctx->rank == 0 && rsa_env())   /* tp8 loop P108 (lever RSA) */
             fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_RSA=1 (tp8 loop P108): %d encoder layers (%d..%d) of this node hold "
-                            "the other ranks' shards of q_b / the sinks / attention_output_a + _b (sidecar slices, lever SLC) and "
-                            "the partials' fold; declared only (nothing issues them: answers unchanged)\n",
-                    m.rsa_layers, m.rsa_lo, m.rsa_hi);
+                            "the other ranks' shards of q_b / the sinks / attention_output_a + _b (sidecar slices, lever SLC; %d of them "
+                            "twin only) and the partials' fold; issued where fn4 ds41_sphc_attn + 64 (a pp rank 1 node) / + 128 (pp "
+                            "rank 0 / one process) asks (off by default: answers unchanged)\n",
+                    m.rsa_layers, m.rsa_lo, m.rsa_hi, m.rsa_tw_layers);
         if (ctx->rank == 0 && rsap_env())   /* tp8 loop P108 */
             fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_RSAP=1 (tp8 loop P108): the row-sharded encoder attention's "
                             "UPPER-BOUND PROBE -- fn4 ds41_sphc_attn + 16 (a pp rank 1 node's SP layers < %lld) / + 32 (pp rank "
@@ -13063,6 +13130,13 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
      * pp rank 0 / one process): its SP layers l < n_layer / 2 skip the attention reduce-scatter and qr's gather (WRONG answers) */
     const int rsap_bits = rsap_now();
     const bool rsap_node = rsap_bits && (rsap_bits & ((m.pp && m.pp_rank == 1) ? 16 : 32));
+    /* tp8 loop P108 round 104: lever RSA's issue at this node (RADIANCE_DS41_RSA=1 + ds41_sphc_attn's bit 64 on a pp rank 1 node,
+     * 128 on pp rank 0 / one process; never with the probe): its SP encoder layers that hold the shards run the attention row
+     * sharded -- each rank its quarter of the rows over all four shards' heads, the partials folded as the reduce-scatter folds
+     * them, so no attention reduce-scatter and (no indexer there) no gather of qr */
+    const int rsa_bits = rsa_now();
+    const bool rsa_node = rsa_bits && !rsap_node && (rsa_bits & ((m.pp && m.pp_rank == 1) ? 64 : 128)) && m.rsa_layers > 0;
+    bool rsa_wu_done = false;   /* the quarter's window count, once a pass (before the first RSA layer's attention) */
     const int64_t sp_thr = sphc_now(m);
     const bool sp_segp = sp_seg > 0 && t_seg && part == RAD_PP_PART_SEG && m.pp && m.pp_rank == 1;
     /* tp8 loop D40: a leader HEAD segment with the engine's SP word plans the whole head [0, h) (P25's rule on the leader) */
@@ -13093,6 +13167,7 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
     spv.assign(m.layers.size(), 0);
     int sp_n = 0, sp_ga = 0, sp_lo = -1, sp_hi = -1, sp_en = 0, sp_at = 0, sp_ac = 0, sp_aw = 0;   /* sp_at / sp_ac / sp_aw: P26's / P26b's / P26c's layers */
     int sp_rp = 0, sp_rq = 0;   /* tp8 loop P108: RSAP's layers without the reduce-scatter / without qr's gather */
+    int sp_ra = 0, sp_raq = 0, sp_rab = 0;   /* tp8 loop P108 round 104: RSA's layers, of them without qr's gather, fallen back */
     int sp_deep = 0;   /* tp8 loop P25c: SP layers past PSK's first */
     if (sp_pass) {
         spl.assign(m.layers.size(), ds41sp::Layer{});
@@ -13129,6 +13204,20 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
      * lq82 showed no line on either node) -- rank 0, the first and every 64th SP pass */
     const auto sp_report = [&] {
             if (!(sp_pass && rad_rank(x) == 0)) return;
+            if (sp_ra > 0 || sp_rab > 0) {   /* tp8 loop P108 round 104: lever RSA's own line (the first and every 64th such pass) */
+                const long long pn = g_rsa_passes.fetch_add(1, std::memory_order_relaxed) + 1;
+                const long long lp = g_rsa_lp.fetch_add(sp_ra, std::memory_order_relaxed) + sp_ra;
+                const long long lq = g_rsa_qr.fetch_add(sp_raq, std::memory_order_relaxed) + sp_raq;
+                const long long lb = g_rsa_back.fetch_add(sp_rab, std::memory_order_relaxed) + sp_rab;
+                if (pn == 1 || pn % 64 == 0)
+                    fprintf(stderr, "radiance: deepseek41: lever RSA (tp8 loop P108, RADIANCE_DS41_RSA=1 + ds41_sphc_attn + %d): %lld SP "
+                                    "passes ran %lld encoder layer-passes row-sharded (no attention reduce-scatter; %lld of them no "
+                                    "gather of qr either), %lld layer-passes in today's form (the twin choice of a quarter is not the "
+                                    "whole launch's, or not one sequence); this one step %d, %lld rows, quarter %lld, pp rank %d, "
+                                    "%d / %d / %d\n",
+                            rsa_bits, pn, lp, lq, lb, batch->step, (long long)T, (long long)spq, m.pp ? m.pp_rank : 0, sp_ra, sp_raq,
+                            sp_rab);
+            }
             if (sp_rp > 0 || sp_rq > 0) {   /* tp8 loop P108: the RSAP probe's own line (the first and every 64th probed pass) */
                 const long long pn = g_sp_rsap_passes.fetch_add(1, std::memory_order_relaxed) + 1;
                 const long long rp = g_sp_rsap.fetch_add(sp_rp, std::memory_order_relaxed) + sp_rp;
@@ -13602,6 +13691,7 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
             else mix_a();
         };
         if (!late) mix_a_sp();
+        bool rsa_l = false;   /* tp8 loop P108 round 104: this layer's attention row-sharded (set below, read at the reduce-scatter) */
         if (m.zero && kvo) {   /* tp8 loop D39 step 2c: an attention-zero rank stores no window key (its group is zeroed) */
             bt_flush(x, m, batch);
             return;
@@ -13623,6 +13713,33 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                              ((!L.src && !L.i_score) || p26c) &&
                              L.q_a && L.kv_g && gguf_dense(m, L.wq_a) && gguf_dense(m, L.wkv) && !p2_layer && t_tbo.l != l;
             const bool p26w = p26 && L.i_score && p26c;   /* the indexer's projection over the quarter + iw's gather */
+            /* tp8 loop P108 round 104 (lever RSA): this SP layer's attention over the rank's quarter on all four shards -- where it
+             * holds the shards, P26 runs here (q_a / kv over the quarter), the pass is one sequence's prompt, and every quarter's
+             * q_b / o_a / o_b launch takes the twin exactly when today's whole launch does (so each row's bytes are today's: the
+             * twin's prefill tile and the GGUF GEMM are row-invariant in their bands, the attention is a row's own, the fold is the
+             * reduce-scatter's); a twin-only shard needs the twin. Decided from the pass, the declare and the switches alone (every
+             * rank the same: the smallest quarter stands for all) */
+            if (rsa_node && sp_l && p26 && !kvo && !L.rsa.empty() && l < (int)c.n_layer / 2 && sg.size() == 1 && !sg[0].dec &&
+                sg[0].s1 - sg[0].s0 == 1) {
+                const int mk = twin_mask_now() & ~t_tw_off;
+                const int64_t tr = twin_rows_now(), qmin = T - 3 * spq;
+                bool ok = qmin > 0;
+                bool tw_only = false;
+                for (const Layer::RsaShard& sh : L.rsa) tw_only = tw_only || sh.tw_only;
+                const auto same = [&](int cls, bool has) {   /* the class's twin choice: today's whole launch vs every quarter */
+                    const bool whole_tw = has && (mk & cls) && T >= tr;
+                    const bool quarter_tw = has && t_twin_sub_ok && (mk & cls) && qmin >= tr;
+                    return whole_tw == quarter_tw && (!tw_only || quarter_tw);
+                };
+                ok = ok && same(kTwQb, m.twop.count(L.q_b) != 0) && same(kTwOab, L.oa_tw);
+                if (ok) {
+                    rsa_l = true;
+                    ++sp_ra;
+                    if (!L.i_score) ++sp_raq;
+                } else {
+                    ++sp_rab;
+                }
+            }
             if (p26) {
                 with_rows(sp0, spn, [&] {
                     dense(true, true, [&](int64_t r0, int64_t n) {
@@ -13643,7 +13760,9 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                  * layer (P26c): the indexer's row split scores runs that need not be this rank's quarter (ds41_index_split.h),
                  * and the real form keeps that gather unless the split is aligned to the quarters */
                 if (rsap_l && !L.i_score) ++sp_rq;
-                else RAD_ISSUE_N(x, m.sp_ag_qr, T * c.q_lora, brows(m.qr, T), RAD_NONE);
+                else if (rsa_l && !L.i_score) {
+                    /* tp8 loop P108 round 104 (lever RSA): q's norm and q_b read qr over this rank's quarter only */
+                } else RAD_ISSUE_N(x, m.sp_ag_qr, T * c.q_lora, brows(m.qr, T), RAD_NONE);
                 RAD_ISSUE_N(x, m.sp_ag_kv, T * c.head_dim, brows(m.kv, T), RAD_NONE);
                 if (p26w) {
                     RAD_ISSUE_N(x, m.sp_ag_iw, T * c.ih, brows(m.iw, T), RAD_NONE);
@@ -13751,6 +13870,12 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                         lin_issue(x, m, L.i_w, n, R(m.xn, r0, n), L.iproj, R(m.iw, r0, n));
                     });
                 if (!qp) {
+                } else if (rsa_l) {   /* tp8 loop P108 round 104 (lever RSA): the norm alone (the fold's qrn bytes), q_b by shard below */
+                    const auto qan = [&](int64_t r0, int64_t n) {
+                        RAD_ISSUE_N(x, L.q_an, n, R(m.qr, r0, n), RAD_W(L.q_norm), R(m.qrn, r0, n));
+                    };
+                    if (L.i_score) whole(qan);   /* qr gathered: the indexer's query reads qrn over every row */
+                    else with_rows(sp0, spn, [&] { whole(qan); });
                 } else if (qfold)   /* rmsnorm_gemm_nt_ggml: rmsnorm's row arithmetic is the row's at any width (kR4dSumLanes) */
                     dense(gguf_dense(m, L.wq_b), true, [&](int64_t r0, int64_t n) {
                         if (tw_take(m, L.q_b)) {   /* tp8 loop P30t: the norm alone (the fold's qrn bytes), then q_b's twin */
@@ -13774,7 +13899,7 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                     dense(gguf_dense(m, L.iq_w), true, [&](int64_t r0, int64_t n) {
                         lin_issue(x, m, L.i_q, n, R(m.qrn, r0, n), L.iq_w, R(m.iq, r0, n));
                     });
-                if (!qfold && qp)
+                if (!qfold && qp && !rsa_l)
                     dense(gguf_dense(m, L.wq_b), true, [&](int64_t r0, int64_t n) {
                         lin_issue(x, m, L.q_b, n, R(m.qrn, r0, n), L.wq_b, R(m.q, r0, n));
                     });
@@ -13786,7 +13911,7 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                         else RAD_ISSUE_N(x, L.i_rope, n, R(m.iq, r0, n), rr_tab(m, m.cs_b), pn);
                         if (L.i_qq) RAD_ISSUE_N(x, L.i_qq, n, R(m.iq, r0, n));
                     }
-                    if (qp) RAD_ISSUE_N(x, L.q_rope, n, R(m.q, r0, n), rr_tab(m, cs), pn);
+                    if (qp && !rsa_l) RAD_ISSUE_N(x, L.q_rope, n, R(m.q, r0, n), rr_tab(m, cs), pn);
                     if (L.kv_q) RAD_ISSUE_N(x, L.kv_q, n, R(m.kvn, r0, n));
                     if (!kvfold) {
                         if (m.w8)
@@ -14106,80 +14231,151 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                                 RAD_NONE, P(batch->positions, s.r0, s.n), cuv, RAD_W(L.sinks), R(m.o, s.r0, s.n));
                 }
             };
-            for (const BiSeg& s : sg) {
-                if (!(s.dec && !dap.empty())) {
-                    attn_one(s, segcu(s));
-                    continue;
+            if (rsa_l) {
+                /* tp8 loop P108 round 104 (lever RSA): the rank's quarter [sp0, sp0 + spn) of the one prompt's rows over all four
+                 * shards in rank order k = 0..3 -- q_b_k (qrn's quarter), q's rope, the attention with shard k's sinks (the quarter's
+                 * window count: the segment's first window slot, r4d_ds41_sparse.hip's last + 1 - wused), o's rope + round trip,
+                 * o_a's groups 2k, 2k + 1, o_b_k -> attn_out's quarter = shard k's partial P_k (bf16, as each rank's o_b writes it
+                 * today), folded acc = ((0 + P_0) + P_1) + P_2) + P_3 in f32, one rounding (reduce_scatter_rows' fold,
+                 * r4d_ar_sp_rows.hip). No attention reduce-scatter follows. */
+                const BiSeg& s = sg[0];
+                if (!rsa_wu_done) {
+                    RAD_ISSUE_N(x, m.rsa_sub, 1, P(batch->positions, T - 1, 1), P(batch->positions, sp0 + spn - 1, 1),
+                                brow_slice(m.rsa_wu, 1, 1, 1));
+                    RAD_ISSUE_N(x, m.rsa_sub, 1, praw(wb->seqused + s.s0, RAD_I32, 1), brow_slice(m.rsa_wu, 1, 1, 1),
+                                brow_slice(m.rsa_wu, 0, 1, 1));
+                    rsa_wu_done = true;
                 }
-                /* tp8 loop D25 step 3 (RADIANCE_DS41_DKV_GPIECE=2): a decode segment of <= selkv_cap rows at a layer lever DKV-G
-                 * serves (a compressed layer: dkv_attn's gathered branch, whose ops carry libr4d's band 64) runs ONE gather + ONE
-                 * attention over all its rows -- the scalar decode kernels, each row's alone bytes as in a piece; any other layer
-                 * (window-only, or a form DKV-G does not serve) keeps F58's pieces */
-                if (m.selkv_one && r > 0 && m.lnv && m.selkv && L.lgath && (ofold ? L.attn_rtg : L.attn_g) && s.r0 == 0 &&
-                    s.n <= m.selkv_cap) {
-                    attn_one(s, segcu(s));
-                    if (rad_rank(x) == 0) g_dkv_one.fetch_add(1, std::memory_order_relaxed);
-                    continue;
-                }
-                /* tp8 loop F58: the decode segment above the band in its pieces, each in the decode kernels */
-                for (size_t j = 0; j < dap.size(); ++j) attn_one(BiSeg{ dap[j].r0, dap[j].n, dap[j].s0, dap[j].s1, true, -1 }, dcu(j));
-            }
-            if (ofold) {
-            } else if (L.o_f) {
-                whole([&](int64_t r0, int64_t n) {
-                    RAD_ISSUE_N(x, L.o_f, n, R(m.o, r0, n), rr_tab(m, cs), RP(r0, n));
-                });
-            } else {
-                whole([&](int64_t r0, int64_t n) {
-                    RAD_ISSUE_N(x, L.o_rope, n, R(m.o, r0, n), rr_tab(m, cs), RP(r0, n));
-                    if (L.o_q) RAD_ISSUE_N(x, L.o_q, n, R(m.o, r0, n));
-                });
-            }
-            bt_pt(x, m, m.o, T, "o", l);
-            const int64_t gd = HD / m.gr;
-            bool oa_gg = true;
-            for (int j = 0; j < m.gr; ++j) oa_gg = oa_gg && gguf_dense(m, L.wo_a[(size_t)j]);
-            const auto oa_fn = [&](int64_t r0, int64_t n) {
-                /* tp8 loop P30t: a twin prompt segment's groups write Model::oa_g, which o_b's twin reads (ob_fn: lin_issue) */
-                const bool otw = L.oa_tw && tw_take(m, L.o_a[0]);
-                if (otw) {
-                    for (int j = 0; j < m.gr; ++j)
-                        lin_issue(x, m, L.o_a[(size_t)j], n, C(m.o, j * gd, gd, r0, n), L.wo_a[(size_t)j],
-                                  R(m.oa_g[(size_t)j], r0, n));
-                    return;
-                }
-                if (gq_oa_on_t(L, n)) {   /* lever 1U-GQ: the two groups as one launch */
-                    gq_oa_issue(x, m, L, n, C(m.o, 0, gd, r0, n), C(m.o, gd, gd, r0, n), C(m.oa, 0, c.o_rank, r0, n),
-                                C(m.oa, c.o_rank, c.o_rank, r0, n));
-                    return;
-                }
-                for (int j = 0; j < m.gr; ++j) {
-                    const rad_buf od = (size_t)j < L.oa_dst.size() ? L.oa_dst[(size_t)j] : 0;   /* tp8 loop P30f */
-                    lin_issue(x, m, L.o_a[(size_t)j], n, C(m.o, j * gd, gd, r0, n), L.wo_a[(size_t)j],
-                              od ? R(od, r0, n) : C(m.oa, j * c.o_rank, c.o_rank, r0, n));
-                }
-            };
-            const auto ob_fn = [&](int64_t r0, int64_t n) {
-                lin_issue(x, m, L.o_b, n, R(m.oa, r0, n), L.wo_b, R(m.attn_out, r0, n));
-            };
-            if (pa > 0) {
-                /* tp8 loop P13b: piece 0's projections, the mix (over the step, as today: after the groups), piece 0's
-                 * o_b, its all-reduce on lane 1, then piece 1's projections on lane 0 beside it (no collective in them; a
-                 * lone prefill segment is one launch of each in dense(), so these are its launches over the two row
-                 * ranges) */
-                oa_fn(p0, pa);
-                if (late) mix_a();
-                ob_fn(p0, pa);
-                ar_a_piece0();
-                oa_fn(p0 + pa, pn - pa);
-                ob_fn(p0 + pa, pn - pa);
-                bt_pt(x, m, oa_split(L) ? 0 : m.oa, T, "oa", l);
-            } else {
-                pfl.sub2(l, ds41pfl::kGP);   /* tp8 loop P53: p = the attention's output projections (o_a groups, mix, o_b) */
-                dense(oa_gg, false, oa_fn);
-                bt_pt(x, m, oa_split(L) ? 0 : m.oa, T, "oa", l);
+                const RadOperand wbt = praw2(wb->block_table + s.s0 * wb->block_table_pitch, RAD_I32, 1, wb->block_table_pitch);
+                const RadOperand wq = brow_slice(m.rsa_wu, 0, 1, 1);
+                const RadOperand cuv = segcu(s);
+                const RadOperand qpos = P(batch->positions, sp0, spn);
+                const int64_t gd = HD / m.gr;
                 if (late) mix_a_sp();
-                dense(gguf_dense(m, L.wo_b), false, ob_fn);
+                with_rows(sp0, spn, [&] {
+                    const TwinScope tws(true, spn);   /* the quarter's twin classes (kTwSub: t_twin_sub_ok), as checked above */
+                    for (int k = 0; k < g.world; ++k) {
+                        const bool own = k == (int)m.ar;
+                        const Layer::RsaShard* sh = own ? nullptr : &L.rsa[(size_t)k];
+                        lin_issue(x, m, own ? L.q_b : sh->q_b, spn, R(m.qrn, sp0, spn), own ? L.wq_b : sh->wq_b, R(m.q, sp0, spn));
+                        RAD_ISSUE_N(x, L.q_rope, spn, R(m.q, sp0, spn), rr_tab(m, cs), RP(sp0, spn));
+                        const rad_op ao = own ? L.attn : sh->attn;
+                        const rad_weight sk = own ? L.sinks : sh->sinks;
+                        if (r > 0) {
+                            const int src = c.src_of[(size_t)l];
+                            const auto* cbb = kv_batch(batch, m.comp[r]);
+                            const RadOperand cbt = praw2(cbb->block_table + s.s0 * cbb->block_table_pitch, RAD_I32, 1,
+                                                         cbb->block_table_pitch);
+                            RAD_ISSUE_N(x, ao, spn, R(m.q, sp0, spn), kv_cache(m.win, l), wbt, wq, kv_cache(m.comp[r], src), cbt,
+                                        R(m.sel, sp0, spn), qpos, cuv, RAD_W(sk), R(m.o, sp0, spn));
+                        } else {
+                            RAD_ISSUE_N(x, ao, spn, R(m.q, sp0, spn), kv_cache(m.win, l), wbt, wq, RAD_NONE, RAD_NONE, RAD_NONE,
+                                        qpos, cuv, RAD_W(sk), R(m.o, sp0, spn));
+                        }
+                        if (L.o_f) {
+                            RAD_ISSUE_N(x, L.o_f, spn, R(m.o, sp0, spn), rr_tab(m, cs), RP(sp0, spn));
+                        } else {
+                            RAD_ISSUE_N(x, L.o_rope, spn, R(m.o, sp0, spn), rr_tab(m, cs), RP(sp0, spn));
+                            if (L.o_q) RAD_ISSUE_N(x, L.o_q, spn, R(m.o, sp0, spn));
+                        }
+                        /* o_a's groups: the twin into Model::oa_g (o_b's twin reads them), else attn_o_lora's column slices */
+                        const bool otw = own ? (L.oa_tw && tw_take(m, L.o_a[0]))
+                                             : (sh->tw_only || (sh->oa_tw && tw_take(m, sh->o_a[0])));
+                        if (!otw && own && gq_oa_on_t(L, spn)) {
+                            gq_oa_issue(x, m, L, spn, C(m.o, 0, gd, sp0, spn), C(m.o, gd, gd, sp0, spn),
+                                        C(m.oa, 0, c.o_rank, sp0, spn), C(m.oa, c.o_rank, c.o_rank, sp0, spn));
+                        } else {
+                            for (int j = 0; j < m.gr; ++j) {
+                                const rad_op h = own ? L.o_a[(size_t)j] : sh->o_a[(size_t)j];
+                                const rad_weight w = own ? L.wo_a[(size_t)j] : sh->wo_a[(size_t)j];
+                                lin_issue(x, m, h, spn, C(m.o, j * gd, gd, sp0, spn), w,
+                                          otw ? R(m.oa_g[(size_t)j], sp0, spn) : C(m.oa, j * c.o_rank, c.o_rank, sp0, spn));
+                            }
+                        }
+                        lin_issue(x, m, own ? L.o_b : sh->o_b, spn, R(m.oa, sp0, spn), own ? L.wo_b : sh->wo_b,
+                                  R(m.attn_out, sp0, spn));
+                        if (k == 0) RAD_ISSUE_N(x, m.rsa_fill, spn, brows(m.rsa_acc, spn));
+                        RAD_ISSUE_N(x, m.rsa_widen, spn, R(m.attn_out, sp0, spn), brows(m.rsa_tmp, spn));
+                        RAD_ISSUE_N(x, m.rsa_add, spn, brows(m.rsa_acc, spn), brows(m.rsa_tmp, spn), brows(m.rsa_acc, spn));
+                    }
+                    RAD_ISSUE_N(x, m.rsa_narrow, spn, brows(m.rsa_acc, spn), R(m.attn_out, sp0, spn));
+                });
+            } else {
+                for (const BiSeg& s : sg) {
+                    if (!(s.dec && !dap.empty())) {
+                        attn_one(s, segcu(s));
+                        continue;
+                    }
+                    /* tp8 loop D25 step 3 (RADIANCE_DS41_DKV_GPIECE=2): a decode segment of <= selkv_cap rows at a layer lever DKV-G
+                     * serves (a compressed layer: dkv_attn's gathered branch, whose ops carry libr4d's band 64) runs ONE gather + ONE
+                     * attention over all its rows -- the scalar decode kernels, each row's alone bytes as in a piece; any other layer
+                     * (window-only, or a form DKV-G does not serve) keeps F58's pieces */
+                    if (m.selkv_one && r > 0 && m.lnv && m.selkv && L.lgath && (ofold ? L.attn_rtg : L.attn_g) && s.r0 == 0 &&
+                        s.n <= m.selkv_cap) {
+                        attn_one(s, segcu(s));
+                        if (rad_rank(x) == 0) g_dkv_one.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    /* tp8 loop F58: the decode segment above the band in its pieces, each in the decode kernels */
+                    for (size_t j = 0; j < dap.size(); ++j) attn_one(BiSeg{ dap[j].r0, dap[j].n, dap[j].s0, dap[j].s1, true, -1 }, dcu(j));
+                }
+                if (ofold) {
+                } else if (L.o_f) {
+                    whole([&](int64_t r0, int64_t n) {
+                        RAD_ISSUE_N(x, L.o_f, n, R(m.o, r0, n), rr_tab(m, cs), RP(r0, n));
+                    });
+                } else {
+                    whole([&](int64_t r0, int64_t n) {
+                        RAD_ISSUE_N(x, L.o_rope, n, R(m.o, r0, n), rr_tab(m, cs), RP(r0, n));
+                        if (L.o_q) RAD_ISSUE_N(x, L.o_q, n, R(m.o, r0, n));
+                    });
+                }
+                bt_pt(x, m, m.o, T, "o", l);
+                const int64_t gd = HD / m.gr;
+                bool oa_gg = true;
+                for (int j = 0; j < m.gr; ++j) oa_gg = oa_gg && gguf_dense(m, L.wo_a[(size_t)j]);
+                const auto oa_fn = [&](int64_t r0, int64_t n) {
+                    /* tp8 loop P30t: a twin prompt segment's groups write Model::oa_g, which o_b's twin reads (ob_fn: lin_issue) */
+                    const bool otw = L.oa_tw && tw_take(m, L.o_a[0]);
+                    if (otw) {
+                        for (int j = 0; j < m.gr; ++j)
+                            lin_issue(x, m, L.o_a[(size_t)j], n, C(m.o, j * gd, gd, r0, n), L.wo_a[(size_t)j],
+                                      R(m.oa_g[(size_t)j], r0, n));
+                        return;
+                    }
+                    if (gq_oa_on_t(L, n)) {   /* lever 1U-GQ: the two groups as one launch */
+                        gq_oa_issue(x, m, L, n, C(m.o, 0, gd, r0, n), C(m.o, gd, gd, r0, n), C(m.oa, 0, c.o_rank, r0, n),
+                                    C(m.oa, c.o_rank, c.o_rank, r0, n));
+                        return;
+                    }
+                    for (int j = 0; j < m.gr; ++j) {
+                        const rad_buf od = (size_t)j < L.oa_dst.size() ? L.oa_dst[(size_t)j] : 0;   /* tp8 loop P30f */
+                        lin_issue(x, m, L.o_a[(size_t)j], n, C(m.o, j * gd, gd, r0, n), L.wo_a[(size_t)j],
+                                  od ? R(od, r0, n) : C(m.oa, j * c.o_rank, c.o_rank, r0, n));
+                    }
+                };
+                const auto ob_fn = [&](int64_t r0, int64_t n) {
+                    lin_issue(x, m, L.o_b, n, R(m.oa, r0, n), L.wo_b, R(m.attn_out, r0, n));
+                };
+                if (pa > 0) {
+                    /* tp8 loop P13b: piece 0's projections, the mix (over the step, as today: after the groups), piece 0's
+                     * o_b, its all-reduce on lane 1, then piece 1's projections on lane 0 beside it (no collective in them; a
+                     * lone prefill segment is one launch of each in dense(), so these are its launches over the two row
+                     * ranges) */
+                    oa_fn(p0, pa);
+                    if (late) mix_a();
+                    ob_fn(p0, pa);
+                    ar_a_piece0();
+                    oa_fn(p0 + pa, pn - pa);
+                    ob_fn(p0 + pa, pn - pa);
+                    bt_pt(x, m, oa_split(L) ? 0 : m.oa, T, "oa", l);
+                } else {
+                    pfl.sub2(l, ds41pfl::kGP);   /* tp8 loop P53: p = the attention's output projections (o_a groups, mix, o_b) */
+                    dense(oa_gg, false, oa_fn);
+                    bt_pt(x, m, oa_split(L) ? 0 : m.oa, T, "oa", l);
+                    if (late) mix_a_sp();
+                    dense(gguf_dense(m, L.wo_b), false, ob_fn);
+                }
             }
             bt_pt(x, m, m.attn_out, T, "attn_out", l);
         }
@@ -14231,7 +14427,9 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
         } else if (L.ar_attn && sp_l) {
             /* tp8 loop P20: the all-reduce's first half -- this rank's quarter of the sum, the same fold */
             if (rsap_l) ++sp_rp;   /* tp8 loop P108 (RSAP probe): left out -- the quarter keeps this rank's own partial */
-            else RAD_ISSUE_N(x, m.sp_rs_a, T * D, brows(m.attn_out, T), RAD_NONE);
+            else if (rsa_l) {
+                /* tp8 loop P108 round 104 (lever RSA): the quarter holds the four shards' sum already (the fold above) */
+            } else RAD_ISSUE_N(x, m.sp_rs_a, T * D, brows(m.attn_out, T), RAD_NONE);
         } else if (L.ar_attn)
             whole([&](int64_t r0, int64_t n) { RAD_ISSUE_N(x, L.ar_attn, n * D, R(m.attn_out, r0, n), RAD_NONE); });
         pfl.sub2(l, ds41pfl::kGM);   /* tp8 loop P53: m = post / collapse / norm into the FFN input (+ the ffn mix) */
