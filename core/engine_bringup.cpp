@@ -4845,7 +4845,7 @@ int Engine::configure_kv() {
                  * blocks a group), which the tier's copies move block by block as an lcm entry over mixed block sizes (mem_test
                  * d133). The pair's tier stays refused above (its follower runs no prefix cache: its slot is the lcm's). */
                 RAD_INFO("kv tiers: a host tier with RADIANCE_PREFIX_ENTRY_TOKENS=%lld (tp8 loop D133, lever PCT; tp8 loop D110's PCE): a slot "
-                         "holds one %lld-token entry (%zu blocks over the cached groups, %s), the copy staging is budgeted at that entry",
+                         "holds one %lld-token entry (%zu cached group(s), %s a slot), the copy staging is budgeted at that entry",
                          (long long)ranks_[0]->prefix.block_size(), (long long)ranks_[0]->prefix.block_size(), cg.size(),
                          humanb(slot_bytes).c_str());
             }
