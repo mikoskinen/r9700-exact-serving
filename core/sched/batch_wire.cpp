@@ -263,6 +263,7 @@ const RadBatch* BatchBuilder::wire_replay(const Wire& w, const char* span, int64
         B.positions = wire_on_rank(base, b0, s.d_pos);
         B.positions_h = s.h_pos;
         B.cu_seqlens = wire_on_rank(base, b0, s.d_cu);
+        batch_cu_h_note(&B, s.h_cu);   /* Qwen loop round 89: the wire's host staging (rad_batch_cu_h) */
         B.seq_ids = wire_on_rank(base, b0, s.d_sid);
         B.n_out = w.n_out;
         B.out_ids = w.n_out ? wire_on_rank(base, b0, s.d_out) : nullptr;

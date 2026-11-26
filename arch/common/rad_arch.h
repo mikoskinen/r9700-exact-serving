@@ -18,6 +18,7 @@
 #include "rad_abi_layout.h"
 
 #include <cctype>
+#include <dlfcn.h>   /* Qwen loop round 89: batch_cu_h_hook (the engine export rad_batch_cu_h) */
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -1573,19 +1574,38 @@ inline std::atomic<int>& fn4_vba_flag() {
                                    return v; }()};
     return f;
 }
+/* The step's sequence boundaries ON THE HOST, for a plugin that plans launches from per-sequence rows (Qwen loop round 89,
+ * FINDINGS DEV DEFECT 01:35). RadBatch::cu_seqlens is device memory that the build's upload writes on the compute stream behind
+ * the step before, so reading it here returned the previous build's rows or this one's by timing -- the pass key, the attention's
+ * per-sequence runs and the lm_head's final read each read it at their own moment (q6vcf: a verify pass keyed on one pattern and
+ * issued on another; kv_lookup grid 8,192 vs 7,936). The engine exports rad_batch_cu_h (core/sched/batch.h: the host staging its
+ * builder uploaded for this batch), found once with dlsym(RTLD_DEFAULT); the device array only where it answers null or is absent
+ * (a test's batch, whose arrays are host memory). batch_cu_h_hook() is the lookup, settable by a test. */
+using RadBatchCuH = const int32_t* (*)(const RadBatch*);
+inline RadBatchCuH& batch_cu_h_hook() {
+    static RadBatchCuH f = [] { return (RadBatchCuH)dlsym(RTLD_DEFAULT, "rad_batch_cu_h"); }();
+    return f;
+}
+inline const int32_t* batch_cu_h(const RadBatch* b) {
+    if (!b) return nullptr;
+    if (const RadBatchCuH f = batch_cu_h_hook())
+        if (const int32_t* h = f(b)) return h;
+    return b->cu_seqlens;
+}
 /* lever VBA: the decode sequences' rows when they are UNEVEN (two depths or more) and VBA is on: q[s] = cu[s+1] - cu[s]
- * for s < D; false (today's uniform paths) otherwise */
+ * for s < D (the host boundaries, batch_cu_h); false (today's uniform paths) otherwise */
 inline bool vba_uneven(const RadBatch* b, int64_t D, int64_t DT, std::vector<int64_t>* q) {
-    if (fn4_vba_flag().load(std::memory_order_relaxed) <= 0 || !b || D <= 1 || !b->cu_seqlens) return false;
+    const int32_t* const cu = batch_cu_h(b);
+    if (fn4_vba_flag().load(std::memory_order_relaxed) <= 0 || !b || D <= 1 || !cu) return false;
     if (DT % D == 0) {
         bool even = true;
-        for (int64_t s = 0; s < D && even; ++s) even = b->cu_seqlens[s + 1] - b->cu_seqlens[s] == DT / D;
+        for (int64_t s = 0; s < D && even; ++s) even = cu[s + 1] - cu[s] == DT / D;
         if (even) return false;
     }
-    if (b->cu_seqlens[0] != 0 || b->cu_seqlens[D] != DT) return false;
+    if (cu[0] != 0 || cu[D] != DT) return false;
     if (q) {
         q->resize((size_t)D);
-        for (int64_t s = 0; s < D; ++s) (*q)[(size_t)s] = b->cu_seqlens[s + 1] - b->cu_seqlens[s];
+        for (int64_t s = 0; s < D; ++s) (*q)[(size_t)s] = cu[s + 1] - cu[s];
     }
     return true;
 }

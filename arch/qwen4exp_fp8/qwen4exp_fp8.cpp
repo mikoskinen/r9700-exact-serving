@@ -563,7 +563,7 @@ static void bi_segments(Model& m, const RadBatch* batch) {
     m.bi_qd = sd > 0 && td % sd == 0 ? td / sd : 1;   /* a decode sequence's rows (1 + n_spec) */
     m.bi_vcu.clear();
     if (vba_uneven(batch, sd, td, nullptr))   /* lever VBA: the final read a sequence at a time at its own rows */
-        for (int64_t q = 0; q <= sd; ++q) m.bi_vcu.push_back(batch->cu_seqlens[q]);
+        for (int64_t q = 0; q <= sd; ++q) m.bi_vcu.push_back(batch_cu_h(batch)[q]);   /* the host boundaries (round 89) */
     /* fn4 BI wide (bi_wide bit 1): the decode rows above the narrow band through the linears' gemm_nt_q_dec */
     if (seg && td > kBiNarrowRows && fn4_biwide(1)) bi_wide_rows() = td;
     m.bi_cut.push_back(0);

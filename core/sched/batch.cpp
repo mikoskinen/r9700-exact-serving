@@ -8,6 +8,7 @@
 #include "kvstream/slotc.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstring>
 #include <cstdlib>
@@ -305,7 +306,10 @@ void BatchBuilder::free_set(Set& s) {
     ring_.first = 0;
     ring_.live = 0;
     s.groups.clear();
-    for (Out& o : out_) { o.kv.clear(); o.batch.clear(); }
+    for (Out& o : out_) {
+        for (const RadBatch& b : o.batch) batch_cu_h_forget(&b);   /* Qwen loop round 89: rad_batch_cu_h's table */
+        o.kv.clear(); o.batch.clear();
+    }
 }
 
 /* A contiguous span of `need` bytes, wrapping to zero if it would run past the end. Every flight
@@ -1292,6 +1296,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         B.positions = on_rank(base, b0, s.d_pos);
         B.positions_h = s.h_pos;
         B.cu_seqlens = on_rank(base, b0, s.d_cu);
+        batch_cu_h_note(&B, s.h_cu);   /* Qwen loop round 89: the host build's boundaries (rad_batch_cu_h) */
         B.seq_ids = on_rank(base, b0, s.d_sid);
         B.n_out = n_out;
         B.out_ids = n_out ? on_rank(base, b0, s.d_out) : nullptr;
@@ -1551,4 +1556,67 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
     return &o.batch[0];
 }
 
+/* Qwen loop round 89 (batch.h batch_cu_h_note): a fixed table of (RadBatch address, host boundaries, when noted). A builder reuses its
+ * Out slots round-robin, so a live builder's addresses recur and are noted again within kOut steps; a slot is never rebuilt while its
+ * batch is being issued (its fields would change under the issue too), so an entry is read only while it holds its batch's array.
+ * A builder that frees its slots forgets them (free_set); one that never does (a test's) ages out: with no free entry the least
+ * recently noted one is taken. Lock-free: builder threads write, rank threads read. */
+namespace {
+struct CuHEntry {
+    std::atomic<const RadBatch*> b{nullptr};
+    std::atomic<const int32_t*>  h{nullptr};
+    std::atomic<uint64_t>        t{0};
+};
+constexpr int kCuHEntries = 512;
+CuHEntry g_cuh[kCuHEntries];
+std::atomic<uint64_t> g_cuh_clock{0};
+}  // namespace
+
+void batch_cu_h_note(const RadBatch* b, const int32_t* h_cu) {
+    if (!b) return;
+    const uint64_t now = g_cuh_clock.fetch_add(1, std::memory_order_relaxed) + 1;
+    for (CuHEntry& e : g_cuh)
+        if (e.b.load(std::memory_order_acquire) == b) {
+            e.h.store(h_cu, std::memory_order_release);
+            e.t.store(now, std::memory_order_relaxed);
+            return;
+        }
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        /* claim an entry first, then its array: no reader looks `b` up before the batch is handed over */
+        CuHEntry* victim = nullptr;
+        uint64_t oldest = UINT64_MAX;
+        for (CuHEntry& e : g_cuh) {
+            const RadBatch* k = e.b.load(std::memory_order_acquire);
+            if (!k) { victim = &e; break; }
+            const uint64_t te = e.t.load(std::memory_order_relaxed);
+            if (te < oldest) { oldest = te; victim = &e; }
+        }
+        const RadBatch* expect = victim->b.load(std::memory_order_acquire);
+        if (victim->b.compare_exchange_strong(expect, b, std::memory_order_acq_rel)) {
+            victim->h.store(h_cu, std::memory_order_release);
+            victim->t.store(now, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+
+void batch_cu_h_forget(const RadBatch* b) {
+    if (!b) return;
+    for (CuHEntry& e : g_cuh) {
+        const RadBatch* k = b;
+        if (e.b.load(std::memory_order_acquire) == b && e.b.compare_exchange_strong(k, nullptr, std::memory_order_acq_rel)) {
+            e.h.store(nullptr, std::memory_order_release);
+            e.t.store(0, std::memory_order_relaxed);
+        }
+    }
+}
+
 }  /* namespace rad */
+
+/* The engine's export (batch.h): the host boundaries a builder noted for `b`, or null. */
+extern "C" const int32_t* rad_batch_cu_h(const RadBatch* b) {
+    if (!b) return nullptr;
+    for (rad::CuHEntry& e : rad::g_cuh)
+        if (e.b.load(std::memory_order_acquire) == b) return e.h.load(std::memory_order_acquire);
+    return nullptr;
+}

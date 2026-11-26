@@ -10807,6 +10807,38 @@ TEST(a_preempted_request_continues_its_stream_exactly) {
 /* With a runtime window the ring rewrites its slots in place, so a recompute cannot prefill the
  * output it replays: the prompt runs in chunks that end at the floor, then each output token a step,
  * attending as its decode step did, and the stream still goes on exactly. */
+/* Qwen loop round 89 (FINDINGS DEV DEFECT 01:35): every batch the builder hands out answers rad_batch_cu_h with the host build of its
+ * boundaries -- the array the upload copies to RadBatch::cu_seqlens (equal to it here, where the 'device' is host memory and the
+ * copy is synchronous), the same address the batch's positions_h build carries, through prefill chunks, a decode step of three
+ * sequences and the next; NEGATIVE CONTROL: a copy of the batch no builder handed out answers null. */
+extern "C" const int32_t* rad_batch_cu_h(const RadBatch* b);
+TEST(every_built_batch_answers_its_host_boundaries) {
+    Fixture f;
+    f.build(/*blocks=*/64, /*states=*/64);
+    CHECK_OK(f.start());
+    f.submit(40, 8);
+    f.submit(70, 8);
+    f.submit(25, 8);
+    int checked = 0, multi = 0;
+    for (int k = 0; k < 12; ++k) {
+        const RadBatch* b = f.sch.step();
+        if (!b) break;
+        const int32_t* h = rad_batch_cu_h(b);
+        REQUIRE(h != nullptr);
+        for (int64_t s = 0; s <= b->n_seq; ++s) CHECK_EQ(h[s], b->cu_seqlens[s]);
+        CHECK_EQ(h[b->n_seq], (int32_t)b->n_tok);
+        int64_t at = 0;
+        for (int64_t s = 0; s < b->n_seq; ++s) { CHECK_EQ(h[s], (int32_t)at); at += f.sch.plan().e[(size_t)s].n_tokens; }
+        ++checked; multi += b->n_seq >= 3 ? 1 : 0;
+        RadBatch copy = *b;                        /* NEGATIVE CONTROL: not a batch a builder handed out */
+        CHECK(rad_batch_cu_h(&copy) == nullptr);
+        f.commit_plain(100 + k);
+    }
+    CHECK(checked >= 4);
+    CHECK(multi >= 1);
+    std::fprintf(stderr, "  rad_batch_cu_h: %d batches answered their host boundaries (%d with three sequences)\n", checked, multi);
+}
+
 TEST(a_preempted_ring_sequence_replays_its_output_a_token_a_step) {
     server::Sink sink;
     Fixture f;

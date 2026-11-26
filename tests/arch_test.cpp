@@ -16920,3 +16920,120 @@ TEST(ideas_vba_uneven_depths_take_each_sequences_alone_forms) {
     CHECK_EQ(o_on, o_off);
     abf.store(ab0); kbf.store(kb0); hcb.store(hc0); bsg.store(bs0); vba.store(vb0);
 }
+
+/* Qwen loop round 89 (FINDINGS DEV DEFECT 01:35, q6vcf on gpu03: 'draft pass 0 at 96 tokens issued differently from its
+ * recording ... kv_lookup_kernel grid 8192x1x1 against 7936x1x1' at draft_vba 96 beside load): lever VBA read the step's
+ * per-sequence rows from RadBatch::cu_seqlens, which is DEVICE memory (the step's slab) written by an async upload on the
+ * compute stream behind the step before -- on the card a host read at issue sees the previous build's rows or this one's by
+ * timing. The pass key, att_bi's per-sequence runs, the lm_head's classes and the final read now read the engine's
+ * rad_batch_cu_h (the build itself; rad_arch.h batch_cu_h, its lookup batch_cu_h_hook() set here to the test's table). The
+ * 'device' array holds a STALE pattern and the host table the build's: the key and every issue (op, rows, each operand's offset /
+ * rows) equal those of the build's pattern read directly; NEGATIVE CONTROL = the defect (no host answer): the stale array decides
+ * -- two different builds over one stale slab take ONE key, and the issue differs. */
+static const RadBatch* g_cuh_test_b = nullptr;
+static const int32_t*  g_cuh_test_h = nullptr;
+static const int32_t* cuh_test_lookup(const RadBatch* b) { return b == g_cuh_test_b ? g_cuh_test_h : nullptr; }
+TEST(ideas_vba_plans_from_the_host_boundaries_not_the_device_slab) {
+    auto& abf = rad::arch::fn4_attbi_flag();
+    auto& kbf = rad::arch::fn4_kvsbi_flag();
+    auto& hcb = qwen4exp_fp8::fn4_hcbi_flag();
+    auto& bsg = qwen4exp_fp8::fn4_biseg_flag();
+    auto& vba = rad::arch::fn4_vba_flag();
+    const int ab0 = abf.load(), kb0 = kbf.load(), hc0 = hcb.load(), bs0 = bsg.load(), vb0 = vba.load();
+    const rad::arch::RadBatchCuH hook0 = rad::arch::batch_cu_h_hook();
+    rad::arch::batch_cu_h_hook() = cuh_test_lookup;
+    vba.store(1);
+    {   /* (1) the pass key and vba_uneven */
+        RadModelMeta meta = qwen4exp_meta();
+        RadBuildCtx build = build_ctx(0, 1);
+        build.max_tok = 64; build.max_seqs = 4; build.max_spec = 3; build.max_ctx = 65536;
+        RadBuilder graph;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&graph, &meta, &build), RAD_OK);
+        rad_kvgroup kv_full = 0;
+        for (size_t i = 0; i < graph.kv_groups.size(); ++i)
+            if (graph.kv_groups[i].name.find("kv_attn") != std::string::npos) { kv_full = (rad_kvgroup)(i + 1); break; }
+        REQUIRE(kv_full != 0);
+        int32_t su[4] = { 900, 1200, 30000, 400 };
+        RadCtx ctx{};
+        RadKVGroupBatch group{};
+        group.group = kv_full;
+        group.seqused_h = su;
+        RadBatch batch{};
+        batch.phase = RAD_PHASE_DECODE; batch.n_spec = 3;
+        batch.n_tok = 12; batch.n_seq = 4; batch.max_q_len = 4;
+        batch.max_ctx_len = 30000; batch.n_kv_groups = 1; batch.kv = &group;
+        int32_t used[1] = { 30000 };
+        const int32_t stale[5] = { 0, 4, 6, 9, 12 }, pb[5] = { 0, 2, 6, 9, 12 }, pc[5] = { 0, 4, 5, 9, 12 };
+        auto key = [&](const int32_t* dev, const int32_t* host) {
+            batch.cu_seqlens = dev; g_cuh_test_b = &batch; g_cuh_test_h = host;
+            return qwen4exp_fp8::pass_key(&ctx, &batch, used);
+        };
+        for (int ab : { 6, 7 }) {
+            abf.store(ab);
+            const uint64_t rb = key(pb, nullptr), rc = key(pc, nullptr), rs = key(stale, nullptr);
+            CHECK(rb != rc); CHECK(rb != rs); CHECK(rc != rs);
+            CHECK_EQ(key(stale, pb), rb);           /* the build's pattern keys the pass, whatever the slab holds */
+            CHECK_EQ(key(stale, pc), rc);
+            CHECK_EQ(key(pb, pb), rb);
+            /* NEGATIVE CONTROL (the defect): no mirror -- both builds over one stale slab take the stale pattern's key */
+            CHECK_EQ(key(stale, nullptr), key(stale, nullptr));
+            CHECK(key(stale, nullptr) != rb && key(stale, nullptr) != rc);
+            std::fprintf(stderr, "  VBA host boundaries att_bi %d: build 2,4,3,3 %016llx (host answer %016llx) | build 4,1,4,3 %016llx "
+                         "(host answer %016llx) | stale slab 4,2,3,3 %016llx\n", ab, (unsigned long long)rb,
+                         (unsigned long long)key(stale, pb), (unsigned long long)rc, (unsigned long long)key(stale, pc),
+                         (unsigned long long)rs);
+        }
+        std::vector<int64_t> q;
+        batch.cu_seqlens = stale; g_cuh_test_b = &batch; g_cuh_test_h = pb;
+        CHECK(rad::arch::vba_uneven(&batch, 4, 12, &q));
+        CHECK(q == (std::vector<int64_t>{ 2, 4, 3, 3 }));
+        g_cuh_test_h = nullptr;                     /* NEGATIVE CONTROL: the slab's rows */
+        CHECK(rad::arch::vba_uneven(&batch, 4, 12, &q));
+        CHECK(q == (std::vector<int64_t>{ 4, 2, 3, 3 }));
+    }
+    /* (2) the step's issue: attention runs, lm_head classes and the final read, on a streamed ring (the alone-forms test's rig) */
+    abf.store(6); kbf.store(3); hcb.store(5); bsg.store(2);
+    using Sig = std::vector<std::vector<int64_t>>;
+    auto run = [&](const std::vector<int>& dq, const int32_t* stale_cu, bool mirror, Sig* sig) {
+        RadModelMeta meta = qwen4exp_meta();
+        RadBuildCtx c = build_ctx(0, 1);
+        c.max_tok = 64; c.max_seqs = 6; c.max_spec = 3; c.max_ctx = 200000;
+        RadBuilder b;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+        int64_t blocks = 0, bbytes = 0, pitch = 0;
+        resolve_geom(b, &blocks, &bbytes, &pitch);
+        auto k = kit(b, dq, {});
+        StreamRig rig;
+        attach_stream(b, *k, rig, blocks, bbytes);
+        rig.st.slots = blocks / 4;
+        for (size_t gi = 0; gi < b.kv_groups.size(); ++gi) k->kv[gi].seqused_h = k->used.data();
+        k->b.positions_h = k->pos.data();
+        if (stale_cu) k->b.cu_seqlens = stale_cu;   /* the slab still holds the step before's rows */
+        g_cuh_test_b = &k->b; g_cuh_test_h = mirror ? k->cu.data() : nullptr;
+        RadCtx ctx;
+        ctx.b = &b;
+        ctx.batch = &k->b;
+        qwen4exp_fp8::step(&ctx, &k->b);
+        CHECK(ctx.step_fail.empty());
+        sig->clear();
+        for (const RecIssue& is : ctx.issues) {
+            std::vector<int64_t> row{ (int64_t)is.op, is.n };
+            for (const RadOperand& o : is.opd) { row.push_back((int64_t)o.offset); row.push_back((int64_t)o.rows); }
+            sig->push_back(row);
+        }
+    };
+    const int32_t stale_cu[5] = { 0, 1, 4, 6, 10 };     /* 1, 3, 2, 4 rows: the same 10 rows over 4 sequences */
+    Sig ref, fixed, defect;
+    run({ 4, 2, 3, 1 }, nullptr, false, &ref);         /* the build's rows read directly */
+    run({ 4, 2, 3, 1 }, stale_cu, true, &fixed);       /* a stale slab, the mirror */
+    run({ 4, 2, 3, 1 }, stale_cu, false, &defect);     /* NEGATIVE CONTROL: a stale slab, no mirror */
+    CHECK(!ref.empty());
+    CHECK(fixed == ref);
+    CHECK(defect != ref);
+    size_t diff = 0;
+    for (size_t i = 0; i < std::min(ref.size(), defect.size()); ++i) diff += ref[i] != defect[i] ? 1 : 0;
+    std::fprintf(stderr, "  VBA host boundaries, step issue: %zu issues; host answer = build %s; no host answer: %zu of them differ (%zu vs %zu)\n",
+                 ref.size(), fixed == ref ? "yes" : "NO", diff, defect.size(), ref.size());
+    rad::arch::batch_cu_h_hook() = hook0; g_cuh_test_b = nullptr; g_cuh_test_h = nullptr;
+    abf.store(ab0); kbf.store(kb0); hcb.store(hc0); bsg.store(bs0); vba.store(vb0);
+}

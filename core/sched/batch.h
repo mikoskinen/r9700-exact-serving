@@ -479,4 +479,14 @@ private:
     int  build_groups(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o);
 };
 
+/* Qwen loop round 89 (FINDINGS DEV DEFECT 01:35): the host build of a batch's sequence boundaries, for a plugin that plans
+ * launches from per-sequence rows on the host. RadBatch::cu_seqlens is DEVICE memory written by the build's upload, an async copy
+ * on the compute stream behind the step before, so a host read of it while the step is issued returns the previous build's rows or
+ * this one's by timing. Each builder notes the host staging it uploads (`h_cu`, [n_seq + 1]) for every RadBatch it hands out; the
+ * engine exports rad_batch_cu_h (extern "C", ENABLE_EXPORTS), which a plugin finds with dlsym(RTLD_DEFAULT) and calls with the
+ * batch it was given: the noted array, valid through that batch's issue, or null for a batch no builder handed out. The RadBatch
+ * layout (the plugin ABI) does not change. */
+void batch_cu_h_note(const RadBatch* b, const int32_t* h_cu);
+void batch_cu_h_forget(const RadBatch* b);   /* a builder freeing its slots */
+
 }  /* namespace rad */
