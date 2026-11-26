@@ -849,7 +849,11 @@ void Engine::rank_loop(int index) {
             if (ml_pass) missl_issued(r, *ml, *b);
             const bool hiss = index == 0 && hiss_want_ && what != kIssueSampler;   /* tp8 loop D37 */
             if (hiss) hiss_t0_ = rad_mono_ns();
+            /* DRAFTER round 235 (RADIANCE_LOG_AHEAD): the issued-ahead verify's run_step on this rank; read after the join */
+            const bool ahm = ahead_s_ > 0 && what == kIssueModel && index < kAheadRanks;
+            if (ahm) ahead_rk_[0][index] = rad_mono_ns();
             int s = what == kIssueSampler ? RAD_OK : r.ctx.run_step(b);
+            if (ahm) ahead_rk_[1][index] = rad_mono_ns();
             if (hiss) hiss_t1_ = rad_mono_ns();
             if (ml_pass && s >= 0) ml->ran(b->step, b->draft_pass, r.stager.staged());
             if (s < 0) {
@@ -1174,25 +1178,42 @@ int Engine::issue_ahead(const RadBatch** out) {
         sched_.expect_draft(serial_row_[(size_t)i].seq, serial_done_);
     /* ds41-acc: a confidence gate waits for the query pass here, so the step built next verifies
      * each row's confident prefix (conf_gate); without one nothing waits. */
+    /* DRAFTER round 235 (RADIANCE_LOG_AHEAD, log only): the path's marks, t[0] entry .. t[7] the ranks joined */
+    const bool ah = ahead_s_ > 0;
+    uint64_t at[8] = {};
+    if (ah) { at[0] = rad_mono_ns(); ahead_sync_ns_ = 0; }
     if (block_rows_ > 0) RAD_TRY(conf_gate());
+    if (ah) at[1] = rad_mono_ns();
     for (int i = 0; i < block_rows_; ++i) {
         const int cut = (size_t)i < conf_cut_.size() ? conf_cut_[(size_t)i] : -1;
         sched_.expect_draft(block_row_[(size_t)i].seq, cut >= 0 ? std::min(block_steps_, cut) : block_steps_);
     }
     const RadBatch* nb = sched_.step_next();
     if (!nb) return RAD_OK;
+    if (ah) at[2] = rad_mono_ns();
 #ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK
     kv_test_prepare(sched_.plan(), nb->step, ranks_);
 #endif
     /* Its rows' tokens, positions and slots, advanced on the card behind this step's acceptance
      * and drafts. */
     RAD_TRY(advance_all(ADV_TRUNK, 0, false));
+    if (ah) at[3] = rad_mono_ns();
     RAD_TRY(kvram_step(0));   /* KVRAM: this step's residency records before its pass (kvram.h) */
+    if (ah) at[4] = rad_mono_ns();
     RAD_TRY(prepare_release(nb));
     issue_what_.store(kIssueModel, std::memory_order_release);
     step_batch_.store(nb, std::memory_order_release);
+    if (ah) {
+        for (int i = 0; i < kAheadRanks; ++i) ahead_rk_[0][i] = ahead_rk_[1][i] = 0;
+        at[5] = rad_mono_ns();
+    }
     barrier_->arrive_and_wait();
+    if (ah) at[6] = rad_mono_ns();
     barrier_->arrive_and_wait();
+    if (ah) {
+        at[7] = rad_mono_ns();
+        ahead_note(at);
+    }
     const int st = step_status_.load(std::memory_order_acquire);
     if (st < 0) {
         RAD_ERR("step %d, issued ahead, failed: %s -- the engine cannot continue", nb->step,
@@ -1240,6 +1261,57 @@ void Engine::step_host_line(const RadBatch* b) {
     }
     for (int i = 0; i < PH_N; ++i) phase_step_us_[i] = 0;
     tail_ms_[0] = tail_ms_[1] = tail_ms_[2] = 0;
+}
+
+/* DRAFTER round 235 (RADIANCE_LOG_AHEAD): one issued-ahead step's parts from issue_ahead's marks t[0..7] (entry, the gate
+ * returned, planned, advanced, KVRAM, released (step_batch_ stored), the release crossing passed, the ranks joined), conf_gate's
+ * sync return (ahead_sync_ns_) and the rank threads' run_step start / end (ahead_rk_); a line once the window's seconds passed. */
+void Engine::ahead_note(const uint64_t* t) {
+    const auto us = [](uint64_t a, uint64_t b) { return b > a ? (float)((double)(b - a) / 1e3) : 0.0f; };
+    const bool gated = ahead_sync_ns_ != 0;
+    const uint64_t ts = gated ? ahead_sync_ns_ : t[0];
+    uint64_t smax = 0, emax = 0;
+    float imax = 0;
+    for (int i = 0; i < kAheadRanks && i < (int)ranks_.size(); ++i) {
+        smax = std::max(smax, ahead_rk_[0][i]);
+        emax = std::max(emax, ahead_rk_[1][i]);
+        if (ahead_rk_[0][i] && ahead_rk_[1][i]) imax = std::max(imax, us(ahead_rk_[0][i], ahead_rk_[1][i]));
+    }
+    float v[kAheadParts];
+    v[kAhWait]     = us(t[0], ts);
+    v[kAhCut]      = us(ts, t[1]);
+    v[kAhPlan]     = us(t[1], t[2]);
+    v[kAhAdv]      = us(t[2], t[3]);
+    v[kAhKvr]      = us(t[3], t[4]);
+    v[kAhRel]      = us(t[4], t[5]);
+    v[kAhWake0]    = ahead_rk_[0][0] ? us(t[5], ahead_rk_[0][0]) : 0.0f;
+    v[kAhIssue0]   = ahead_rk_[0][0] && ahead_rk_[1][0] ? us(ahead_rk_[0][0], ahead_rk_[1][0]) : 0.0f;
+    v[kAhWakeMax]  = smax ? us(t[5], smax) : 0.0f;
+    v[kAhIssueMax] = imax;
+    v[kAhJoin]     = emax ? us(emax, t[7]) : 0.0f;
+    v[kAhAfter]    = us(ts, t[7]);
+    for (int k = 0; k < kAheadParts; ++k) ahead_v_[gated ? 1 : 0][k].push_back(v[k]);
+    const uint64_t now = t[7];
+    if (ahead_next_ns_ == 0) { ahead_next_ns_ = now + (uint64_t)(ahead_s_ * 1e9); return; }
+    if (now < ahead_next_ns_) return;
+    ahead_next_ns_ = now + (uint64_t)(ahead_s_ * 1e9);
+    static const char* const nm[kAheadParts] = { "wait", "cut", "plan", "adv", "kvram", "release", "wake0", "issue0", "wakemax",
+                                                 "issuemax", "join", "after" };
+    for (int g = 1; g >= 0; --g) {
+        const size_t n = ahead_v_[g][0].size();
+        if (n == 0) continue;
+        std::string s;
+        for (int k = 0; k < kAheadParts; ++k) {
+            std::vector<float>& x = ahead_v_[g][k];
+            std::sort(x.begin(), x.end());
+            double sum = 0;
+            for (float y : x) sum += y;
+            s += fmt(" %s %.1f/%.1f/%.1f", nm[k], x[x.size() / 2], x[(x.size() * 9) / 10], sum / (double)x.size());
+            x.clear();
+        }
+        RAD_INFO("ahead (DRAFTER r235, RADIANCE_LOG_AHEAD) %s steps %zu, us p50/p90/mean:%s", g ? "gated" : "ungated", n,
+                 s.c_str());
+    }
 }
 
 /* Every error exit from the step loop goes through here, which does three things:
@@ -1309,6 +1381,13 @@ int Engine::step_loop() {
             RAD_INFO("RADIANCE_LOG_STEP_HOST=%g (qfn-on-ds Q92): a 'step-host' line for every step of at least %g ms -- the "
                      "engine's phases, the scheduler's lock / admission walk / restores / evictions by site, the step's tail",
                      step_host_ms_, step_host_ms_);
+    }
+    {   /* DRAFTER round 235: RADIANCE_LOG_AHEAD=<s> times issue_ahead's parts (ahead_note), a line every <s> seconds */
+        const char* e = std::getenv("RADIANCE_LOG_AHEAD");
+        ahead_s_ = e ? std::max(0.0, std::atof(e)) : 0;
+        if (ahead_s_ > 0)
+            RAD_INFO("RADIANCE_LOG_AHEAD=%g (DRAFTER r235, lever GPP step 0, log only): issue_ahead's host path by part, gated "
+                     "(the conf gate waited for the query pass) and ungated steps apart, a line every %g s", ahead_s_, ahead_s_);
     }
     const bool t_on = (int)log_level() >= (int)Log::Debug || step_host_ms_ >= 0;
 #ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK

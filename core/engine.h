@@ -1045,6 +1045,20 @@ private:
     double  step_host_ms_ = -1;
     double  tail_ms_[3] = {};
     void    step_host_line(const RadBatch* b);
+    /* DRAFTER round 235 (lever GPP step 0; RADIANCE_LOG_AHEAD=<s>, log only -- unset / 0: nothing is timed, no line): one machine's
+     * issue_ahead by part, the path a confidence gate puts between the drafter's query pass and the next verify (engine.cpp
+     * issue_ahead): the gate's wait, then the cut, the plan (sched_.step_next), advance_all, kvram_step, prepare_release, the
+     * release crossing to the rank threads, their run_step (the verify's issue), the join -- us p50 / p90 over each <s>-second
+     * window, steps whose gate waited apart from the rest. kAheadParts below. */
+    enum { kAhWait = 0, kAhCut, kAhPlan, kAhAdv, kAhKvr, kAhRel, kAhWake0, kAhIssue0, kAhWakeMax, kAhIssueMax, kAhJoin,
+           kAhAfter, kAheadParts };
+    static constexpr int kAheadRanks = 8;
+    double   ahead_s_ = 0;
+    uint64_t ahead_next_ns_ = 0;
+    uint64_t ahead_sync_ns_ = 0;                        /* conf_gate: its wait returned (0: it did not wait this step) */
+    uint64_t ahead_rk_[2][kAheadRanks] = {};            /* the rank threads: run_step's start / end of the step issued ahead */
+    std::vector<float> ahead_v_[2][kAheadParts];        /* us a part, [1] the gate waited / [0] it did not */
+    void     ahead_note(const uint64_t* t);
 
     /* Block driver (spec §10): a context pass mirroring the step just run, then one pass that
      * fills every drafted position at once. DFlash2 has this shape. issue_block_drafter queues

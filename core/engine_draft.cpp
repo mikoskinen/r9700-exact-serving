@@ -1332,7 +1332,27 @@ int Engine::conf_gate() {
     }
     if (!conf_val_ || block_rows_ <= 0) return RAD_OK;
     const dconf::Policy p = dconf::policy_of(conf_val_);
-    if (p.cuts()) RAD_TRY(rad_event_sync(conf_ev_));
+    if (p.cuts()) {
+        /* DRAFTER round 235 (fn4 host_spin site 2 = a wait for the drafter's passes, as Engine::lane_tail_finish's step_end_;
+         * rule A, only when the host sees the event moves): spin on the query pass's event first, then block as before (a
+         * no-op wait once it fired). Unset / 0 / another site: the blocking wait alone, as before. */
+        if (const int64_t spin = fn4::host_spin_ns(fn4::kSpinDrafterEnd); spin > 0) {
+            const uint64_t s0 = rad_mono_ns();
+            uint64_t s1 = s0;
+            int q = 0;
+            for (uint32_t k = 1;; ++k) {
+                if ((q = rad_event_query(conf_ev_)) != 0) break;
+#if defined(__x86_64__) || defined(__i386__)
+                __builtin_ia32_pause();
+#endif
+                if ((k & 15) == 0 && (int64_t)((s1 = rad_mono_ns()) - s0) >= spin) break;
+            }
+            if (q < 0) return q;
+            fn4::note_spin(fn4::kSpinDrafterEnd, q == 1, (q == 1 ? rad_mono_ns() : s1) - s0);
+        }
+        RAD_TRY(rad_event_sync(conf_ev_));
+        if (ahead_s_ > 0) ahead_sync_ns_ = rad_mono_ns();   /* RADIANCE_LOG_AHEAD: the gate's wait returned */
+    }
     if (conf_dbg_)   /* the test source: a logit in [-3, 3] from (sequence, step, position) */
         for (int i = 0; i < block_rows_; ++i)
             for (int64_t j = 0; j < conf_pitch_; ++j) {
