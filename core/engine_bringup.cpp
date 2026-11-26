@@ -121,6 +121,15 @@ static int64_t kv_tokens_env() {
     return end && !*end && n >= 1024 && n <= ((long long)1 << 34) ? (int64_t)n : 0;
 }
 
+/* VRAM audit 26.11.: the one-sequence floor's slack over the exact pool (kv_one above; read at each call) */
+static int64_t kv_one_slack_mib() {
+    const char* v = std::getenv("RADIANCE_KV_ONE_SLACK_MIB");
+    if (!v || !*v) return 8;
+    char* end = nullptr;
+    const long long n = std::strtoll(v, &end, 10);
+    return end && !*end && n >= 0 && n <= 1024 ? (int64_t)n : 8;
+}
+
 /* VRAM audit 26.11. (RADIANCE_VRAM_TRACE=1, log only): every card's free VRAM (the driver's counter) at each bringup milestone,
  * with the change since the last line, so an allocation that comes and goes around the budget's reading (the follower's
  * ~114 MiB 'already held' over the leader's, START 14 mx14-final) is named by where it happens. Unset: nothing. */
@@ -2572,7 +2581,12 @@ int Engine::plan() {
                 /* VRAM audit 26.11. (RADIANCE_KV_TOKENS=N): N tokens' pool instead of one --max-model-len sequence */
                 const int64_t kvt = kv_tokens_env();
                 const int64_t need = probe.pool_mib_for_tokens(kvt > 0 ? kvt : ctx, (f.kv_ceiling + MiB - 1) / MiB);
-                if (need >= 0) f.kv_one = need * MiB;
+                /* VRAM audit 26.11. (pair 13:20: the follower's carve paged 1,044,404 of 1,048,576 tokens from the exact pool):
+                 * the pool the carve gets is smaller than the one sized here by the weights' MiB round-up taken from the cache,
+                 * the MiB truncation and lever KVP's trim for VRAM the budget did not see (RADIANCE_KV_PLACED: ~3 MiB a card at
+                 * START 14), so the floor carries kKvOneSlackMiB more (RADIANCE_KV_ONE_SLACK_MIB=0..1024 overrides; 8 MiB
+                 * = ~50k tokens of index keys + maps at 166 B a token) */
+                if (need >= 0) f.kv_one = (need + kv_one_slack_mib()) * MiB;
                 if (kvt > 0 && r->index == 0)
                     RAD_INFO("VRAM budget: RADIANCE_KV_TOKENS=%lld (VRAM audit 26.11.): the KV floor is the pool that pages %lld "
                              "tokens, %s, instead of one --max-model-len %lld sequence%s", (long long)kvt, (long long)kvt,
@@ -5101,7 +5115,8 @@ int Engine::configure_kv() {
             if (cap >= 0 && !ranks_[0]->program.is_generator() && !ranks_[0]->program.is_audio_generator()) {
                 const int64_t MiB = 1ll << 20;
                 const int64_t have = cfg_.vram_kv_mib;
-                const int64_t need = kv.pool_mib_for_tokens(target, std::max<int64_t>(have, 1) * 64, true);
+                int64_t need = kv.pool_mib_for_tokens(target, std::max<int64_t>(have, 1) * 64, true);
+                if (need >= 0) need += kv_one_slack_mib();   /* what the carve loses on the way (kv_one's slack) */
                 RAD_INFO("KV token cap (VRAM audit 26.11.): %lld tokens a sequence can reach (the least full group, '%s'); "
                          "--max-model-len %lld%s; the pool %s a card%s", (long long)cap, capg.c_str(), (long long)want,
                          kvt > 0 ? fmt(", RADIANCE_KV_TOKENS %lld", (long long)kvt).c_str() : "", humanb(have * MiB).c_str(),
