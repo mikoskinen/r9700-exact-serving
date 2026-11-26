@@ -766,6 +766,10 @@ struct Model {
      * steps of at most that many rows, which are one run, never split). 0: irows, as the real
      * declare (and every declare with the switch unset). */
     int64_t score_rows = 0;
+    /* ---- VRAM audit 26.11. track B, lever DIR (RADIANCE_DS41_DEC_IRUN): the score plane's rows in a sizing declare of a decode
+     * level (<= kBiBand rows), 0 = score_rows / irows as before. ---- */
+    int64_t plane_rows = 0;
+    /* ---- end lever DIR ---- */
     /* The indexer's two exact restrictions (index_mode(), RADIANCE_DS41_INDEX at declare):
      * `ikeep` scores a layer past the candidate layer at the candidate layer's kept blocks only
      * (index_score's keep: the same selection, docs/OPS.md); `isplit` deals a step's runs over the
@@ -4266,6 +4270,66 @@ static Ds41IdxRuns d87_runs(RadCtx* x, const Model& m, const Ds41IdxRuns& u, int
     return r;
 }
 
+/* ==== VRAM audit 26.11. track B, lever DIR (decode index runs) ===================================================================
+ * RADIANCE_DS41_DEC_IRUN=<rows> (read once at the first declare; the same value on every node): a decode-height step (the whole
+ * step at <= kBiBand = 48 rows: a decode, verify or short mixed step, which the core runs at an arena level of <= 48 rows) scores
+ * its indexer rows in runs of at most <rows> rows into the score plane, and the arena's decode levels (RADIANCE_DS41_ARENA_DECODE_
+ * ROWS) declare the plane at min(level, <rows>) rows instead of the level's -- at --max-model-len 1048576 the plane is 4 MiB a
+ * row, so 48 -> 12 rows is 192 -> 48 MiB of the 48-row level. Only a run the deal left unsplit and taller than <rows> is cut, into
+ * ds41_idx_runs(T, <rows>)'s runs (n = ceil(T / rows) of R = ceil(T / n) <= rows rows, run p at step rows [p R, p R + R), every
+ * rank all of them, as the unsplit step); tp8 loop D87's short split already deals a long-context step of >= 9 rows as one run of
+ * ceil(T / 4) <= 12 rows a rank, which no value here cuts (the floor is ceil(kBiBand / world)). EXACT (rule A), the argument of
+ * lever SPF-IR and D87 (ds41_index_split.h): index_score computes each row alone at the kernel form its run's height picks, and
+ * every run here is <= kBiBand rows as the uncut run is, so the same form (libr4d's index_score_body: the decode band's branch,
+ * the scalar kernel's head split or, under ix_lds bit 1, the WMMA form a wave a row -- the height moves only the grid);
+ * index_candidates / index_topk select a row alone (the -1 fill, ties to the lower block / position), and every run writes its
+ * rows' selections and keep words where the uncut run does (sel / keep rows from r0 + p R). The candidate layer and the layers
+ * reading its keep share a ratio, so `live` and the cut agree. Cost: ceil(T / rows) - 1 more launches of the three index ops a
+ * layer at a decode step the deal left unsplit (a step below D87's min_live / min_rows, or with D87 off); the keys are read by
+ * 8-row WMMA groups either way (rows a multiple of 8: the same groups). Unset, 0 or >= kBiBand: every declare and issue as before. */
+static int64_t ds41_dec_irun_env() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("RADIANCE_DS41_DEC_IRUN");
+        if (!e || !*e) return (int64_t)0;
+        char* end = nullptr;
+        const long long r = std::strtoll(e, &end, 10);
+        if (!end || *end || r < 1) {
+            fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DEC_IRUN=%s is not a row count: the decode runs stay whole\n", e);
+            return (int64_t)0;
+        }
+        return r >= kBiBand ? (int64_t)0 : (int64_t)r;
+    }();
+    return v;
+}
+/* The rows a decode run may hold at this model's attention world: the env's value, never below ceil(kBiBand / aw) (D87's
+ * runs), 0 = off. */
+static int64_t dir_rows(const Model& m) {
+    const int64_t v = ds41_dec_irun_env();
+    if (v <= 0) return 0;
+    const int64_t floor_rows = (kBiBand + std::max(1, m.aw) - 1) / std::max(1, m.aw);
+    return std::min<int64_t>(kBiBand - 1, std::max(v, floor_rows));
+}
+static std::atomic<long long> g_dir_issues{0}, g_dir_runs{0};
+/* Run deal `u` of `n_rows` rows at a step of T rows: cut where the lever applies (above). */
+static Ds41IdxRuns dir_runs(RadCtx* x, const Model& m, const Ds41IdxRuns& u, int64_t T, int64_t n_rows, int64_t live,
+                            int64_t max_runs, int layer) {
+    const int64_t d = dir_rows(m);
+    if (d <= 0 || T > kBiBand || u.split || u.n != 1 || u.R <= d) return u;
+    const Ds41IdxRuns r = ds41_idx_runs(n_rows, d, live, m.aw, m.ar, false);
+    if (r.n < 2 || (max_runs > 0 && r.n > max_runs) || r.R > d) return u;
+    if (rad_rank(x) == 0) {
+        const long long k = g_dir_issues.fetch_add(1, std::memory_order_relaxed) + 1;
+        g_dir_runs.fetch_add(r.n, std::memory_order_relaxed);
+        if (k == 1 || k % 65536 == 0)
+            fprintf(stderr, "radiance: deepseek41: lever DIR (RADIANCE_DS41_DEC_IRUN=%lld, VRAM audit 26.11.): %lld decode index issues "
+                            "cut into runs of <= %lld rows (%lld runs); this one layer %d, %lld rows at live %lld as %lld runs of %lld\n",
+                    (long long)ds41_dec_irun_env(), k, (long long)d, g_dir_runs.load(std::memory_order_relaxed), layer,
+                    (long long)n_rows, (long long)live, (long long)r.n, (long long)r.R);
+    }
+    return r;
+}
+/* ==== end lever DIR ========================================================================================================== */
+
 /* RADIANCE_DS41_INDEX: a list of `keep` (the candidate restriction) and `split` (the row split
  * over the ranks), or `off`; unset or empty is `keep,split`. Both are exact -- every selection is the one
  * the unrestricted, unsplit indexer makes (docs/OPS.md index_score; ds41_index_split.h) -- so the
@@ -4796,7 +4860,8 @@ static int buffers(RadBuilder* b, Model& m) {
     m.iw = bf("index_w", { T, c.ih });
     /* score_rows (lever VA "arena", a sizing declare below irows): no split at such a step, so the
      * selections are its rows too. */
-    m.score = decl_b(b, nm.f("index_score"), RAD_F32, { m.score_rows ? m.score_rows : m.irows, m.cmax });
+    m.score = decl_b(b, nm.f("index_score"), RAD_F32,
+                     { m.plane_rows ? m.plane_rows : m.score_rows ? m.score_rows : m.irows, m.cmax });   /* (+ lever DIR) */
     /* Split: the gather lays aw parts of qmax runs of at most irows rows, rank r's at r qmax R. */
     /* lever BI: a prefill segment's split runs are laid from its first row, so up to a decode segment's rows (48)
      * past the unsplit plane; lever PSK: a cut segment's runs from its cut row, up to the ranks' runs past the step */
@@ -8845,6 +8910,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.dsp.on = full.dsp.on;
         /* Lever VA "arena": below irows the plane and the selections follow the level's rows. */
         if (ds41_arena_decode_rows() > 0 && g.max_tok < m.irows) m.score_rows = g.max_tok;
+        /* ---- VRAM audit 26.11. lever DIR: a decode level's plane holds one decode run (dir_runs: a step of <= kBiBand rows scores
+         * in runs of <= dir_rows) ---- */
+        if (m.score_rows > 0 && g.max_tok <= kBiBand && dir_rows(full) > 0)
+            m.plane_rows = std::min<int64_t>(g.max_tok, dir_rows(full));
+        /* ---- end lever DIR ---- */
     }
     DS_TRY(buffers(b, m));
     /* tp8 loop P13: the buffer RADIANCE_DS41_PIPE2's lane-1 all-reduce reduces in place beside lane 0's work (the MoE's
@@ -9677,6 +9747,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 (double)(m.irows * m.cmax * 4) / (1024.0 * 1024.0),
                 (double)(std::min(g.max_tok, std::max(kScoreRunMin, kScorePlane / (4 * m.cmax))) * m.cmax * 4) /
                     (1024.0 * 1024.0));
+    /* ---- VRAM audit 26.11. lever DIR: its line, only where RADIANCE_DS41_DEC_IRUN is set (unset: no line, as before) ---- */
+    if (ctx->rank == 0 && !ctx->shape_probe && dir_rows(m) > 0)
+        fprintf(stderr, "radiance: deepseek41: lever DIR (RADIANCE_DS41_DEC_IRUN=%lld, VRAM audit 26.11.): a step of <= %lld rows scores its "
+                        "indexer in runs of <= %lld rows; the arena's decode levels declare the score plane at <= %lld rows (%.2f MiB "
+                        "instead of %.2f at a %lld-row level)\n",
+                (long long)ds41_dec_irun_env(), (long long)kBiBand, (long long)dir_rows(m), (long long)dir_rows(m),
+                (double)(dir_rows(m) * m.cmax * 4) / (1024.0 * 1024.0), (double)(kBiBand * m.cmax * 4) / (1024.0 * 1024.0),
+                (long long)kBiBand);
+    /* ---- end lever DIR ---- */
     /* The same on stderr once (rank 0's real declare), so a serve log says which indexer ran. */
     if (ctx->rank == 0 && !ctx->shape_probe)
         fprintf(stderr, "radiance: deepseek41 indexer: candidate restriction %s from %lld positions, row split %s "
@@ -13607,6 +13686,8 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                     }
                     /* tp8 loop D87: a decode segment's runs dealt over the ranks (idx_split v >= 2; else ru as above) */
                     if (s.dec) ru = d87_runs(x, m, ru, s.n, live, split, (int64_t)L.i_runs.size(), l);
+                    /* VRAM audit 26.11. lever DIR: a decode-height step's segment in runs the decode level's plane holds */
+                    ru = dir_runs(x, m, ru, batch->n_tok, s.n, live, (int64_t)L.i_runs.size(), l);
                     /* tp8 loop P47: this segment's candidates into the rank's keep part (split runs only) */
                     const bool kpart = csp && ru.split;
                     for (int64_t p = ru.p0; p < ru.p1; ++p) {
@@ -14818,6 +14899,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
                                                split && idx_balance(), (int64_t)L.i_runs.size());
                 /* tp8 loop D87: a step the deal leaves unsplit (decode, verify, a short prefill) dealt over the ranks */
                 ru = d87_runs(x, m, ru, T, live, split, (int64_t)L.i_runs.size(), l);
+                /* VRAM audit 26.11. lever DIR: a decode-height step in runs the decode level's plane holds */
+                ru = dir_runs(x, m, ru, T, T, live, (int64_t)L.i_runs.size(), l);
                 if (ru.balanced && m.ar == 0 && !g_idx_bal_noted.exchange(1, std::memory_order_relaxed)) {
                     const Ds41IdxRuns pl = ds41_idx_runs(T, m.irows, live, m.aw, 0, split, m.split_min_live);
                     fprintf(stderr, "radiance: deepseek41 indexer deal: idx_split 1 took its first step: %lld rows as "
