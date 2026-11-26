@@ -4470,6 +4470,40 @@ int Engine::chain_loop() {
         const int64_t back = (int64_t)k - 1 - seg_ahead;
         return back < 0 || !f.ev[back & 1] || rad_event_query(f.ev[back & 1]) != 0;
     };
+    /* P3 round 2: why frame q[i]'s next pass does not go (ready() said no): its own input / segment (a data wait: kWaitData), or a
+     * rule while its input is there -- the segment ring held by another frame's open range, a switch change's order, its lane's
+     * earlier frame, a keeps-place frame below it. The loop's idle time is charged to the first frame's reason that is not data,
+     * else to data: what the stop line's 'waits by cause' says. */
+    enum { kWaitData = 0, kWaitRing, kWaitBarrier, kWaitLane, kWaitKeeps, kWaitSeg, kWaitN };
+    static const char* const kWaitName[kWaitN] = { "its input not landed (data)", "the segment ring held by another range",
+                                                   "a switch change's order", "its lane's earlier frame", "a keeps-place frame below it",
+                                                   "the segment before it on the card" };
+    auto why_not = [&](size_t i) -> int {
+        const Fr& f = *q[i];
+        const size_t k = f.next;
+        const Vis& v = vis[(size_t)f.pv[k]];
+        if (f.parts[k].second != v.hi && ring_rule)
+            for (size_t e = 0; e < q.size(); ++e)
+                if (e != i && open_range(*q[e])) return kWaitRing;
+        for (size_t e = 0; e < i; ++e) {
+            const Fr& o = *q[e];
+            if (done(o)) continue;
+            if (f.barrier || o.barrier) return kWaitBarrier;
+            if (o.h.lane == f.h.lane) return kWaitLane;
+            if (f.keeps && o.keeps && progress(o) < f.parts[k].second) return kWaitKeeps;
+        }
+        return f.parts[k].first == v.lo ? kWaitData : kWaitSeg;
+    };
+    /* ... and whether its input is there (a pass that starts a range: its crossing's payload landed; a later segment: always) */
+    auto input_in = [&](size_t i) -> bool {
+        const Fr& f = *q[i];
+        const size_t k = f.next;
+        const Vis& v = vis[(size_t)f.pv[k]];
+        if (f.parts[k].first != v.lo) return true;
+        const RadPpRing* r = v.in->ring[f.h.lane];
+        return r && (int64_t)__atomic_load_n(&r->landed, __ATOMIC_ACQUIRE) > taken[(size_t)(v.in->j - 1)][(size_t)f.h.lane];
+    };
+    uint64_t wait_by[kWaitN] = {};
     auto issue = [&](Fr& f) -> int {
         const size_t k = f.next;
         const Vis& v = vis[(size_t)f.pv[k]];
@@ -4538,6 +4572,11 @@ int Engine::chain_loop() {
                  "range, %.1f s waiting for a range's input with passes queued, %.1f s with nothing to run (P3)", me, why, (long long)steps,
                  (long long)builds, (long long)passes, (long long)split_n, (long long)jumped, (long long)lane_held, (long long)ring_held,
                  (double)wait_ns / 1e9, (double)idle_ns / 1e9);
+        std::string wb;
+        for (int c = 0; c < kWaitN; ++c)
+            wb += fmt("%s%s %.3f s", c ? "; " : "", kWaitName[c], (double)wait_by[c] / 1e9);
+        RAD_INFO("stage %d: the waits with passes queued by cause (P3 round 2; a cause other than data = a pass whose input was there): %s",
+                 me, wb.c_str());
     };
     auto clean_stop = [&](const char* why) -> int {
         if (pp_ni_) pp_ni_->stop();
@@ -4608,6 +4647,7 @@ int Engine::chain_loop() {
         if (stopping_.load(std::memory_order_acquire) || rc < 0) break;
         /* 2. one pass, the oldest frame's that may go */
         bool issued = false, waiting = false;
+        int wcause = -1;   /* P3 round 2: the first blocked frame's cause whose input is there, else data */
         for (size_t i = 0; i < q.size(); ++i) {
             Fr& f = *q[i];
             if (!f.replayed) {   /* a frame of a lane behind one: replay once the one before it is done */
@@ -4618,7 +4658,16 @@ int Engine::chain_loop() {
                 if (!f.h.run) continue;
             }
             if (done(f)) continue;
-            if (!ready(i)) { waiting = true; continue; }
+            if (!ready(i)) {
+                waiting = true;
+                if (wcause <= kWaitData) {
+                    const int c = why_not(i);
+                    if (c != kWaitData && c != kWaitSeg && input_in(i)) wcause = c;
+                    else if (c == kWaitSeg && wcause < 0) wcause = kWaitSeg;
+                    else if (wcause < 0) wcause = kWaitData;
+                }
+                continue;
+            }
             for (size_t e = 0; e < i; ++e) jumped += !done(*q[e]) && q[e]->h.run && q[e]->next < q[e]->parts.size() ? 1 : 0;
             if (const int st = issue(f); st < 0) { rc = fail_loop(st); break; }
             issued = true;
@@ -4635,7 +4684,9 @@ int Engine::chain_loop() {
         const uint64_t t0 = rad_mono_ns();
         if (waiting) {
             fn4::nap_us(20);
-            wait_ns += rad_mono_ns() - t0;
+            const uint64_t dt = rad_mono_ns() - t0;
+            wait_ns += dt;
+            wait_by[wcause >= 0 ? wcause : kWaitData] += dt;
         } else {
             net::Msg m;
             const int st = pp_link_->recv(&m, 50);

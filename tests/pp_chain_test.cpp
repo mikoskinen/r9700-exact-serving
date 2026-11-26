@@ -36,6 +36,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <thread>
 
 using json = nlohmann::json;
@@ -583,6 +584,76 @@ TEST(a_looped_chain_over_shared_rings_serves_one_process_tokens) {
     if (!named) for (auto& st : b.stage) if (st) fprintf(stderr, "    a stage:\n%s\n", tail(st->output()).c_str());
     CHECK(named);
     CHECK_EQ(files_in(), 0);
+}
+
+/* P3 round 2, a measurement (RAD_TEST_LEVEL >= 2; RAD_CHAIN_OVERLAP="LANES:BG ..." picks the arms, default "3:0 5:0 5:2"): the
+ * looped chain's decode overlap by node. Every op takes RADIANCE_HOST_TEST_OP_US (default 300) more on its rank's thread -- the card
+ * time the tiny model does not take -- so each stage's pass costs what its layers cost; S concurrent greedy requests (default 12,
+ * RAD_CHAIN_OVERLAP_SEQS) decode N tokens each (default 160). Prints each node's working share over the run (RADIANCE_PP_NODE_IDLE),
+ * its parts by kind, a stage's stop line (waits for a range's input with passes queued / nothing to run) and the tokens a second. */
+TEST(decode_overlap_by_stage_at_three_and_five_lanes) {
+    if (radtest::level() < 2) SKIP("a measurement: RAD_TEST_LEVEL=2 RAD_TEST_FILTER=decode_overlap runs it (~3 min)");
+    World& w = world6();
+    REQUIRE(w.ok);
+    const char* arms_env = std::getenv("RAD_CHAIN_OVERLAP");
+    const std::string arms = arms_env && *arms_env ? arms_env : "3:0 5:0 5:2";
+    const char* op_env = std::getenv("RAD_CHAIN_OVERLAP_OP_US");
+    const std::string op_us = op_env && *op_env ? op_env : "300";
+    const int n_seq = std::getenv("RAD_CHAIN_OVERLAP_SEQS") ? std::atoi(std::getenv("RAD_CHAIN_OVERLAP_SEQS")) : 12;
+    const int n_tok = std::getenv("RAD_CHAIN_OVERLAP_TOKENS") ? std::atoi(std::getenv("RAD_CHAIN_OVERLAP_TOKENS")) : 160;
+    auto lines = [](const std::string& log, const std::string& tag) {
+        std::string o;
+        for (size_t at = log.find(tag); at != std::string::npos; at = log.find(tag, at + 1)) {
+            const size_t b = log.rfind('\n', at);
+            const size_t e = log.find('\n', at);
+            o += "      " + log.substr(b == std::string::npos ? 0 : b + 1, (e == std::string::npos ? log.size() : e) - (b == std::string::npos ? 0 : b + 1)) + "\n";
+        }
+        return o;
+    };
+    std::istringstream is(arms);
+    std::string arm;
+    while (is >> arm) {
+        const int lanes = std::atoi(arm.c_str());
+        const int bg = arm.find(':') != std::string::npos ? std::atoi(arm.c_str() + arm.find(':') + 1) : 0;
+        /* START 34's leader ordering (READY_FIRST: the lane whose X2 landed first; LANE_ROWS / BG_ROWS) */
+        std::vector<std::string> env = cat(kSplitEnv, { "RADIANCE_HOST_TEST_OP_US=" + op_us, "RADIANCE_PP_NODE_IDLE=1",
+                                                        "RADIANCE_PP_NODE_IDLE_PARTS=1", "RADIANCE_PP_CHAIN_LINK=shm",
+                                                        "RADIANCE_PP_READY_FIRST=1" });
+        if (const char* x = std::getenv("RAD_CHAIN_OVERLAP_ENV"); x && *x) {   /* more K=V for every node */
+            std::istringstream xs(x);
+            std::string kv;
+            while (xs >> kv) env.push_back(kv);
+        }
+        if (bg > 0) env.push_back("RADIANCE_PP_BG_LANE=" + std::to_string(bg));
+        tiny::TempDir shm("pp_chain_ovl");
+        env.push_back("RADIANCE_PP_CHAIN_SHM_DIR=" + shm.path);
+        Serving pp;
+        REQUIRE(pp.start(w, "0:1+5:6/1:2+3:4/2:3+4:5", { "--max-num-seqs", std::to_string(n_seq), "--pp-lanes", std::to_string(lanes) },
+                         env));
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<std::future<std::vector<int32_t>>> f;
+        for (int i = 0; i < n_seq; ++i)
+            f.push_back(std::async(std::launch::async, [&pp, i, n_tok] { return complete(pp.port, prompt_ids(100 + i, 30), n_tok); }));
+        int64_t toks = 0;
+        for (auto& x : f) toks += (int64_t)x.get().size();
+        const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        kill(pp.lead.child.pid, SIGTERM);
+        CHECK_EQ(pp.lead.finish(60), 0);
+        std::vector<std::string> slogs;
+        for (auto& st : pp.stage) {
+            CHECK_EQ(st->finish(30), 0);
+            slogs.push_back(st->output());
+        }
+        CHECK_EQ(toks, (int64_t)n_seq * n_tok);
+        fprintf(stderr, "    === %d lanes (BG %d), %d sequences x %d tokens, op +%s us: %.0f tokens in %.2f s = %.1f tok/s\n", lanes, bg, n_seq,
+                n_tok, op_us.c_str(), (double)toks, wall, (double)toks / wall);
+        const std::string ll = pp.lead.output();
+        fprintf(stderr, "    leader:\n%s%s", lines(ll, "node idle (RADIANCE_PP_NODE_IDLE").c_str(), lines(ll, "node parts by kind").c_str());
+        for (size_t k = 0; k < slogs.size(); ++k)
+            fprintf(stderr, "    stage %zu:\n%s%s%s", k + 1, lines(slogs[k], "node idle (RADIANCE_PP_NODE_IDLE").c_str(),
+                    lines(slogs[k], "node parts by kind").c_str(), (lines(slogs[k], "the leader stopped after") +
+                                                                       lines(slogs[k], "waits with passes queued by cause")).c_str());
+    }
 }
 
 /* A stage killed under a long request: the leader fails it and exits non-zero within seconds, and so does the other stage. */
