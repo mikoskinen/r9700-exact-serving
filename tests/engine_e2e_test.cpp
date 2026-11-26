@@ -2142,7 +2142,8 @@ TEST(a_prompt_resumed_from_the_prefix_cache_returns_what_a_cold_run_does) {
  * idle), fillers push it out of a small pool, S's follow-up F comes back from the host tier; then S's second follow-up G. At the lcm
  * entry (today) and at 32 / 64 (refused with a host tier before D133): every reply = a cold run's (no prefix cache; rule A), F and G
  * hit (cache_n > 0), the tier copied out and promoted back with no failure (RADIANCE_DEBUG_TIER_VERIFY=1: a slot that comes back
- * different is an E line), the start names the coarse slot (and only then), the prefix cache runs the asked entry, exit 0, no E line. The tier's transfer on the host backend is the test plugin radtest_rows
+ * different is an E line), the start names the coarse slot (and only then), the prefix cache runs the asked entry, the stop's one-process
+ * prefix-cache host line (D110's, for one process) names it, exit 0, no E line. The tier's transfer on the host backend is the test plugin radtest_rows
  * (pp_e2e p85's home). */
 TEST(d133_pct_a_host_tier_with_coarse_prefix_entries_returns_a_cold_runs_tokens) {
     REQUIRE(world().ok);
@@ -2237,6 +2238,9 @@ TEST(d133_pct_a_host_tier_with_coarse_prefix_entries_returns_a_cold_runs_tokens)
         const bool named = log.find("(tp8 loop D133, lever PCT; tp8 loop D110's PCE): a slot holds one " + std::to_string(entry) +
                                     "-token entry") != std::string::npos;
         const bool coarse = log.find("paged group(s) in " + std::to_string(entry) + "-token entries") != std::string::npos;
+        const size_t pl = log.find("one process: prefix cache on the step thread (tp8 loop D110 / D133; reads only): ");
+        const std::string pline = pl == std::string::npos ? std::string() : log.substr(pl, log.find('\n', pl) - pl);
+        const bool d110 = pline.find(std::to_string(entry ? entry : 16) + "-token entries at the stop") != std::string::npos;
         const size_t geo = log.find("chunk geometry: quantum ");
         fprintf(stderr, "    D133 entry %s: pool %lld tokens at %d MiB, S %zu + %zu fillers: %d of %zu replies differ from a cold run; "
                         "F / G cached %lld / %lld; tier to_host %lld, promoted %lld, failures %lld; coarse slot line %s, %s; exit %d, "
@@ -2245,6 +2249,7 @@ TEST(d133_pct_a_host_tier_with_coarse_prefix_entries_returns_a_cold_runs_tokens)
                 (long long)cached[0], (long long)cached[1], to_host, promoted, failures, named ? "named" : "not named",
                 coarse ? "entries named" : "entries not named", rc, elines,
                 geo == std::string::npos ? "(no geometry line)" : log.substr(geo, log.find('\n', geo) - geo).c_str());
+        fprintf(stderr, "    D133 entry %s: %s\n", entry ? std::to_string(entry).c_str() : "lcm", pline.empty() ? "(no prefix-cache host line)" : pline.c_str());
         if (differ || rc || elines) fprintf(stderr, "    server:\n%s\n", tail(log, 30).c_str());
         CHECK_EQ(rc, 0);
         CHECK_EQ(differ, 0);
@@ -2256,6 +2261,7 @@ TEST(d133_pct_a_host_tier_with_coarse_prefix_entries_returns_a_cold_runs_tokens)
         CHECK_EQ(failures, 0LL);
         CHECK_EQ(named, entry > 0);
         if (entry) CHECK(coarse);
+        CHECK(d110);   /* the one-process prefix-cache host line (lever PCT's own quantity on a card), at the entry it ran */
     }
 }
 
