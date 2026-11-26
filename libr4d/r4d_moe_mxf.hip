@@ -20,6 +20,14 @@
 // operation sequence is the same for every tile shape, work split, row position and launch, so every instantiation gives the
 // same bits (rule B).
 // Store: a lane owns one token and 8 consecutive channels: one 16-byte bf16 store a (tile, token).
+//
+// Round 2 (branch kt-mxf2-1126, "MXF2"; build-r2.md): the same body plus
+//   - FUSE: gate_up writes h = the served swiglu_clamped_quant's E4M3 codes + (row, 128) scales from its own accumulators (a block =
+//     128 h channels = 8 gate + 8 up tiles; LDS h rows; one barrier) -- the down call's input, byte-identical to gate_up + that op;
+//   - mxf_qi_kernel: r4d_quant_act_fp8's body + the work list in one launch;
+//   - bundle-major code records (r4d_mxf_pack db3 | 2), a lossless re-layout;
+//   - mxf_chain_kernel: the decode chain (quant + items, fused gate_up, down) in ONE launch, ordered by device counters;
+//   - measured and not in the rule: 128-row items (two 2 x 8 passes), activations through LDS (XL).
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
