@@ -482,6 +482,10 @@ struct MoeFP8 {
     ActFP8 mx_a{}, mx_d{};
     rad_op op_mxq = 0;
     bool   mx_own = false;
+    /* mx_own on width slices (Config::ff_lo / ff_hi, deepseek41 RADIANCE_DS41_ETP=1): the gate_up output at the slice's width
+     * ([rows * top_k, gu * n_ff_exp], the op's N) and the gate product's bf16 plane, transient -- the wire's expert planes are the
+     * whole expert's width, which the canonical op's output check and the gated quantiser do not take. 0: the wire's. */
+    rad_buf mx_gu = 0;
     GateQuantFP8 gq_iqr{};
     rad_op op_aq = 0;
     LinearFP8    sh_gate_up{}, sh_down{};
@@ -1596,6 +1600,11 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                     {w.h.x}, {mx_a.q, mx_a.s});
         if (!op_mxq) return RAD_E_INVAL;
         mx_d.x = w.eff.x;
+        if (split) {   /* width slices: the slice-wide planes (mx_gu above) */
+            mx_gu = decl_b(b, nm.f("blk.%d.moe_mx_gu", l), RAD_BF16, {c.rows * c.top_k, gu * c.n_ff_exp});
+            mx_d.x = decl_b(b, nm.f("blk.%d.moe_mx_ff", l), RAD_BF16, {c.rows * c.top_k, c.n_ff_exp});
+            if (!mx_gu || !mx_d.x) return RAD_E_INVAL;
+        }
         RAD_ARCH_TRY(mx_d.declare_qs(b, nm, ga, nm.f("blk.%d.moe_mx_d", l), c.n_ff_exp, c.rows * c.top_k));
     }
     /* ---- the runs (eight, or sixteen at four classes), declared as views class by class. */
@@ -1715,7 +1724,7 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                   RAD_INT("N_odd", gu * wq[1]), RAD_INT("K_odd", g.n_embd),
                                   RAD_INT("parts", gu)),
                        tab.data(), (int)tab.size());
-        op_gu = mx_own ? rw(b, h, {mx_a.q, mx_a.s, w.sorted, w.eoff}, {w.egu})
+        op_gu = mx_own ? rw(b, h, {mx_a.q, mx_a.s, w.sorted, w.eoff}, {mx_gu ? mx_gu : w.egu})
                        : rw(b, h, {rot ? w.hr.q : w.h.q, rot ? w.hr.s : w.h.s, w.sorted, w.eoff}, {w.egu});
     }
     /* The down projection's input can be rotated in place: `w.eff` is read only by the down GEMM,
@@ -1725,7 +1734,7 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     if (mx_own) {
         Geom ga = g;
         ga.w_bf16 = false;
-        RAD_ARCH_TRY(gq_exp.declare(b, ga, w.egu, mx_d, c.n_ff_exp, gact, c.rows * c.top_k,
+        RAD_ARCH_TRY(gq_exp.declare(b, ga, mx_gu ? mx_gu : w.egu, mx_d, c.n_ff_exp, gact, c.rows * c.top_k,
                                     false, false, c.swiglu_limit, c.swiglu_step != 0));
     } else
     RAD_ARCH_TRY(gq_exp.declare(b, g, w.egu, w.eff, c.n_ff_exp, gact, c.rows * c.top_k,
@@ -2828,7 +2837,7 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
                     RAD_WTAB(w_gu[0], n_reg / 2), RAD_WTAB(w_gus[0], n_reg / 2),
                     brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
                     RAD_WTAB(w_gu[1], n_reg / 2), RAD_WTAB(w_gus[1], n_reg / 2),
-                    brows(w.egu, rows * k));
+                    brows(mx_gu ? mx_gu : w.egu, rows * k));
     } else
         RAD_ISSUE_N(c_, op_gu, rows,
                     brow_slice(rot ? w.hr.q : w.h.q, r0, rows, g.n_embd),
@@ -2842,7 +2851,7 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
     if (c.expert_iqr)
         gq_iqr.step(c_, w.egu, rows * k, 0, rows * k);
     else if (!c.expert_exl3 && !glu_now)   /* EXL3: inside gate_up; lever GSE: inside the GLU gate_up */
-        gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
+        gq_exp.step(c_, mx_gu ? mx_gu : w.egu, rows * k, 0, rows * k);
     if (arm0 && !swf) gq_sh.step(c_, w.sgu, T, r0, rows);
     /* The shared arm's down: after the routed down and the protected experts (as before), or with SDF right here
      * (tp8 loop D42, kMoeSdfBit: a decode-height pass, the arm on lane 0) */
