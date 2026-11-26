@@ -3320,6 +3320,45 @@ TEST(lever_pie_decides_adopt_leave_and_idle_entry_by_prbs_rule_and_pel_leaves_be
     CHECK_EQ(rad::pie_parse_ms("600000"), 600000 * ms);
 }
 
+/* Lever FPIE (tp8 loop R113, PREFILL round 113): PIE on the follower. The idle time in force: RADIANCE_PP_FOL_PRB_IDLE_MS at the
+ * follower's start wins; else fn4 pp_prb_x bit 32 at 3,000 ms; else off (today). At the first run frame after its idle entry the
+ * follower adopts the body for the frame PRB's follower rule enters at (the leader keeps its body: frame bit 12; a prompt-only
+ * pass of >= min rows that stops short of the last layer) and leaves first for any other frame. The START 57 colds' first
+ * frames (16k / 64k / 130k: 2,048 rows, keep, a PSK body pass) adopt; a decode frame, a short prompt's frame, a frame the leader
+ * does not keep (its own body out: no PIE / PRB entry there) and a MIXED frame leave. */
+TEST(lever_fpie_idle_time_and_the_first_frames_adopt_or_leave) {
+    using rad::PieAct;
+    const uint64_t ms = 1000000ull;
+    CHECK_EQ(rad::fpie_idle_ns(0, 0), (uint64_t)0);                    /* today */
+    CHECK_EQ(rad::fpie_idle_ns(0, 27), (uint64_t)0);                   /* the stack's pp_prb_x 27: no bit 32 */
+    CHECK_EQ(rad::fpie_idle_ns(0, 31), (uint64_t)0);
+    CHECK_EQ(rad::fpie_idle_ns(0, 32), 3000 * ms);                     /* bit 32 in process */
+    CHECK_EQ(rad::fpie_idle_ns(0, 59), 3000 * ms);                     /* 27 + 32 */
+    CHECK_EQ(rad::fpie_idle_ns(0, 63), 3000 * ms);
+    CHECK_EQ(rad::fpie_idle_ns(0, -1), (uint64_t)0);                   /* never set: no bits */
+    CHECK_EQ(rad::fpie_idle_ns(500 * ms, 0), 500 * ms);                /* the start's env: on without the bit */
+    CHECK_EQ(rad::fpie_idle_ns(500 * ms, 59), 500 * ms);               /* the env's time wins over the bit's */
+    CHECK_EQ(rad::fpie_idle_ns(rad::pie_parse_ms("3000"), 0), 3000 * ms);
+    CHECK_EQ(rad::fpie_idle_ns(rad::pie_parse_ms("0"), 0), (uint64_t)0);
+    CHECK_EQ(rad::fpie_idle_ns(rad::pie_parse_ms("x"), 32), 3000 * ms);   /* a bad env value = unset */
+    /* the idle tick: the follower's stretch starts at its first tick after a step frame, enters once N has passed */
+    CHECK(!rad::pie_idle_enters(rad::fpie_idle_ns(0, 27), 100 * ms, 10000 * ms, false));
+    CHECK(!rad::pie_idle_enters(rad::fpie_idle_ns(0, 59), 100 * ms, 3099 * ms, false));
+    CHECK(rad::pie_idle_enters(rad::fpie_idle_ns(0, 59), 100 * ms, 3100 * ms, false));
+    CHECK(!rad::pie_idle_enters(rad::fpie_idle_ns(0, 59), 100 * ms, 3100 * ms, true));   /* the body in (a prompt's) */
+    /* the first run frame after the idle entry */
+    CHECK(rad::fpie_on_frame(true, true, true, 0, 2048, 2048) == PieAct::kAdopt);     /* a cold's chunk 0 the leader keeps */
+    CHECK(rad::fpie_on_frame(true, true, true, 0, 4096, 2048) == PieAct::kAdopt);     /* a span piece */
+    CHECK(rad::fpie_on_frame(true, false, true, 0, 2048, 2048) == PieAct::kLeave);    /* the leader does not keep (its body out) */
+    CHECK(rad::fpie_on_frame(true, true, false, 0, 2113, 2048) == PieAct::kLeave);    /* a pass through every layer */
+    CHECK(rad::fpie_on_frame(true, false, false, 32, 32, 2048) == PieAct::kLeave);    /* a decode frame */
+    CHECK(rad::fpie_on_frame(true, true, true, 16, 2048, 2048) == PieAct::kLeave);    /* decode rows beside */
+    CHECK(rad::fpie_on_frame(true, true, true, 0, 917, 2048) == PieAct::kLeave);      /* a short prompt */
+    CHECK(rad::fpie_on_frame(false, true, true, 0, 2048, 2048) == PieAct::kNone);     /* no idle entry: PRB's follower rule as before */
+    CHECK_EQ(rad::kPrbXFpie, 32);
+    CHECK_EQ(rad::kFpieDefaultMs, (uint64_t)3000);
+}
+
 /* Lever TFL (tp8 loop P134, PREFILL round 112): the fill's choice. Per class as many tail units as the class has body units to
  * give: the tail's lowest layers first, the body's coldest first; a class with no body unit to give fills nothing. */
 TEST(lever_tfl_pick_takes_the_tail_by_layer_against_the_coldest_body_of_each_class) {

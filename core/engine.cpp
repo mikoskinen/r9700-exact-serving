@@ -4929,7 +4929,24 @@ int Engine::prb_bringup() {
     pie_idle_ns_ = pp_follower() ? 0 : pie_parse_ms(pe);
     if (pe && *pe && !pie_idle_ns_)
         RAD_WARN("RADIANCE_PP_PRB_IDLE_MS=%s: lever PIE stays off (%s)", pe,
-                 pp_follower() ? "a follower enters with the leader's frames" : "not 1 .. 600000 ms");
+                 pp_follower() ? "a follower enters with the leader's frames; its own idle entry is lever FPIE, "
+                                 "RADIANCE_PP_FOL_PRB_IDLE_MS or fn4 pp_prb_x bit 32"
+                               : "not 1 .. 600000 ms");
+    /* Lever FPIE (tp8 loop R113): the follower's idle entry (RADIANCE_PP_FOL_PRB_IDLE_MS at its start, else pp_prb_x bit 32) */
+    fpie_env_ns_ = 0;
+    if (const char* fe = std::getenv("RADIANCE_PP_FOL_PRB_IDLE_MS"); fe && *fe) {
+        fpie_env_ns_ = pp_follower() ? pie_parse_ms(fe) : 0;
+        if (!fpie_env_ns_)
+            RAD_WARN("RADIANCE_PP_FOL_PRB_IDLE_MS=%s: lever FPIE stays off at start (%s)", fe,
+                     pp_follower() ? "not 1 .. 600000 ms" : "the follower's lever; the leader's is RADIANCE_PP_PRB_IDLE_MS");
+    }
+    if (pp_follower())
+        RAD_INFO("lever FPIE (tp8 loop R113): %s; after that long without a step frame this follower's body enters ahead of the next "
+                 "prompt (the leader's PIE on this node), the next run frame keeps it when the leader holds its body for a long "
+                 "prompt's body pass (frame bit 12, PRB's follower rule) and leaves first otherwise",
+                 fpie_env_ns_ ? fmt("on from the start at %llu ms (RADIANCE_PP_FOL_PRB_IDLE_MS)",
+                                    (unsigned long long)(fpie_env_ns_ / 1000000ull)).c_str()
+                              : fmt("off unless fn4 pp_prb_x bit 32 is set (then %llu ms)", (unsigned long long)kFpieDefaultMs).c_str());
     const char* le = std::getenv("RADIANCE_PP_PRB_EARLY_LEAVE");
     pel_on_ = !pp_follower() && le && !std::strcmp(le, "1");
     if (le && *le && std::strcmp(le, "0") && !pel_on_)
@@ -5137,16 +5154,22 @@ int Engine::prb_idle_tick(uint64_t now) {
         if (now > tfl_ns_ && now - tfl_ns_ > 3000000000ull) RAD_TRY(tfl_tick(true, "3 s after the fill, idle"));
         else RAD_TRY(tfl_tick(false, "idle after the prompt's last tail"));
     }
-    if (!pie_idle_ns_) return RAD_OK;
+    const uint64_t idle_ns = pie_idle_now();   /* lever FPIE: the follower's own */
+    if (!idle_ns) return RAD_OK;
     if (!pie_since_) {
         pie_since_ = now;
         return RAD_OK;
     }
-    if (!pie_idle_enters(pie_idle_ns_, pie_since_, now, prb_on_)) return RAD_OK;
+    if (!pie_idle_enters(idle_ns, pie_since_, now, prb_on_)) return RAD_OK;
     RAD_TRY(prb_enter(nullptr, 0, 1));
     pie_on_ = prb_on_;
     if (pie_on_) ++pie_acc_.enters;
     return RAD_OK;
+}
+
+/* Lever PIE on the leader (RADIANCE_PP_PRB_IDLE_MS), lever FPIE on a follower (RADIANCE_PP_FOL_PRB_IDLE_MS, else pp_prb_x bit 32). */
+uint64_t Engine::pie_idle_now() const {
+    return pp_follower() ? fpie_idle_ns(fpie_env_ns_, fn4::pp_prb_x()) : pie_idle_ns_;
 }
 
 int Engine::prb_enter(const RadBatch* b, int64_t ahead, int how) {
@@ -5195,7 +5218,8 @@ int Engine::prb_enter(const RadBatch* b, int64_t ahead, int how) {
         want_in += (int64_t)in.size();
         int64_t placed = 0, bytes = 0;
         RAD_TRY(r.mover.prompt_swap(in, out, &r.heat, &placed, &bytes));
-        prbw_note(r, how == 1 ? "idle entry (PIE)" : how == 2 ? "top-up (PIE's adopt)" : "enter", b ? b->step : -1);   /* prefill15 T2 */
+        prbw_note(r, how == 1 ? (pp_follower() ? "idle entry (FPIE)" : "idle entry (PIE)")
+                     : how == 2 ? (pp_follower() ? "top-up (FPIE's adopt)" : "top-up (PIE's adopt)") : "enter", b ? b->step : -1);   /* prefill15 T2 */
         for (int32_t u : in) if (r.mover.prb_resident(u)) r.prb_in.push_back(u);
         for (int32_t u : out)
             if (r.mover.prb_pooled(u)) {
@@ -5219,18 +5243,21 @@ int Engine::prb_enter(const RadBatch* b, int64_t ahead, int how) {
     if (n_in < want_in) prb_acc_.skips += want_in - n_in;
     prb_copy_what_ = how == 1 ? "idle entry" : how == 2 ? "top-up" : "enter";
     if (how == 1)
-        RAD_INFO("lever PIE: ENTER after %.0f ms with nothing in flight: %lld of %lld pooled body units of layers < %d copied in "
+        RAD_INFO("%s: ENTER after %.0f ms with nothing in flight: %lld of %lld pooled body units of layers < %d copied in "
                  "over all ranks (%s), %lld non-body units dropped to their host copies; issued in %.2f ms; idle entries so far %lld, "
-                 "adopted %lld, left %lld (tp8 loop P132)", (double)(t0 - pie_since_) * 1e-6, (long long)n_in, (long long)want_in,
+                 "adopted %lld, left %lld (tp8 loop %s)", pp_follower() ? "lever FPIE" : "lever PIE", (double)(t0 - pie_since_) * 1e-6,
+                 (long long)n_in, (long long)want_in,
                  (int)prb_layers_, humanb(nb).c_str(), (long long)n_out, ms, (long long)pie_acc_.enters + 1,
-                 (long long)pie_acc_.adopted, (long long)pie_acc_.left);
+                 (long long)pie_acc_.adopted, (long long)pie_acc_.left, pp_follower() ? "R113" : "P132");
     else if (how == 2) {
         pie_acc_.topup_units += n_in;
-        RAD_INFO("lever PIE: ADOPT at step %d (%lld rows, %lld still to come): the body that entered %.1f s before stays; %lld of "
+        RAD_INFO("%s: ADOPT at step %d (%lld rows, %lld still to come): the body that entered %.1f s before stays; %lld of "
                  "%lld body units pooled since (the arena's recall) topped up (%s), %lld more non-body units dropped; issued in "
-                 "%.2f ms; idle entries %lld, adopted %lld, left %lld (tp8 loop P132)", b ? b->step : -1, b ? (long long)b->n_tok : 0LL,
+                 "%.2f ms; idle entries %lld, adopted %lld, left %lld (tp8 loop %s)", pp_follower() ? "lever FPIE" : "lever PIE",
+                 b ? b->step : -1, b ? (long long)b->n_tok : 0LL,
                  (long long)ahead, (double)(t0 - entered) * 1e-9, (long long)n_in, (long long)want_in, humanb(nb).c_str(),
-                 (long long)n_out, ms, (long long)pie_acc_.enters, (long long)pie_acc_.adopted, (long long)pie_acc_.left);
+                 (long long)n_out, ms, (long long)pie_acc_.enters, (long long)pie_acc_.adopted, (long long)pie_acc_.left,
+                 pp_follower() ? "R113" : "P132");
     } else
         RAD_INFO("lever PRB: ENTER at step %d (%lld rows, %lld still to come): %lld of %lld pooled body units of layers < %d "
                  "copied in over all ranks (%s), %lld non-body units dropped to their host copies; issued in %.2f ms",
@@ -5542,6 +5569,26 @@ int Engine::prb_follow(const RadBatch* b, int32_t end, bool keep) {
     const bool has_pf = b->n_tok > b->n_tok_decode;
     const int32_t nl = meta_.n_layers > 0 ? (int32_t)meta_.n_layers : INT32_MAX;
     const bool body = has_pf && end < nl;
+    pie_since_ = 0;   /* lever FPIE: a run frame ends the idle stretch */
+    /* Lever FPIE (tp8 loop R113): the first run frame after the follower's idle entry keeps the body for the frame PRB's rule
+     * enters at (the units pooled since topped up) and leaves before any other frame, which then goes on as below. */
+    if (prb_on_ && pie_on_) {
+        pie_on_ = false;
+        switch (fpie_on_frame(true, keep, body, b->n_tok_decode, b->n_tok, prb_min_tok_)) {
+        case PieAct::kAdopt:
+            ++pie_acc_.adopted;
+            prb_last_ns_ = now;
+            return prb_enter(b, 0, 2);
+        case PieAct::kLeave:
+            ++pie_acc_.left;
+            RAD_TRY(prb_leave(fmt("lever FPIE: step %d after the follower's idle entry is not a long prompt's body pass the leader "
+                                  "holds its body for; idle entries %lld, adopted %lld, left %lld", b->step,
+                                  (long long)pie_acc_.enters, (long long)pie_acc_.adopted, (long long)pie_acc_.left).c_str()));
+            break;
+        case PieAct::kNone:
+            break;
+        }
+    }
     if (prb_on_) {
         if (keep) { prb_last_ns_ = now; return RAD_OK; }
         if (has_pf) { prb_exit_now_ = true; return RAD_OK; }   /* the prompt's last chunk: leave behind its pass */

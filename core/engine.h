@@ -518,6 +518,11 @@ private:
     bool       pie_on_ = false;           /* the body is in from an idle entry, not yet adopted */
     const char* prb_copy_what_ = nullptr; /* the swap whose copy line is still to be read on rank 0 */
     struct PieAcc { int64_t enters = 0, adopted = 0, left = 0, topup_units = 0, copy_lines = 0, untimed = 0; double copy_ms = 0, copy_gib = 0; } pie_acc_;
+    /* Lever FPIE (tp8 loop R113, prb_pie.h fpie_idle_ns): PIE on the follower -- RADIANCE_PP_FOL_PRB_IDLE_MS=N at its start (ns
+     * here; 0 = unset), else fn4 pp_prb_x bit 32 at 3,000 ms; follower_loop ticks prb_idle_tick between frames, prb_follow
+     * adopts / leaves at the next run frame. */
+    uint64_t   fpie_env_ns_ = 0;
+    uint64_t   pie_idle_now() const;      /* the idle time in force on this node (the leader's PIE or the follower's FPIE) */
     int        prb_idle_tick(uint64_t now);
     void       prb_copy_line();
     /* prefill15 T2 (RADIANCE_PP_PRB_WINDOW, core/place/prb_window.h; 0 = off, the default): each PRB swap's copies on every rank's card

@@ -91,4 +91,29 @@ inline uint64_t pie_parse_ms(const char* e) {
     return (uint64_t)v * 1000000ull;
 }
 
+/* Lever FPIE (tp8 loop R113, PREFILL round 113): PIE on the FOLLOWER. Measured premise (START 57 mx57-p15, cut 10,31, PIE on the
+ * leader only): the follower enters its body with the cold prompt's first frame (frame flags bit 12), so its ENTER (5.5 GiB a
+ * rank, copies +0 .. +336 ms at 17.7 GB/s) runs inside its first pass: pass 0 = 334 ms (X1 for chunk 0 until +138, then layers
+ * 11-17 at 18 ms each vs ~11 later), 300-342 ms in all 20 colds of that start; the cold 16k is follower-bound end to end, so
+ * that ~100 ms is on its TTFT. FPIE makes the same swap after N ms without a step frame; the next run frame ADOPTS it when the
+ * leader keeps its body for a long prompt's body pass (PRB's own follower rule: bit 12, a prompt-only pass of >= min_tok rows that
+ * stops short of the last layer) and LEAVES first otherwise. Placement only, as PIE.
+ *
+ * The idle time: RADIANCE_PP_FOL_PRB_IDLE_MS=N at the follower's start (pie_parse_ms; on from the start), else fn4 pp_prb_x bit
+ * 32 (the leader's request, in process) at kFpieDefaultMs; neither = off (0) = today. */
+constexpr uint64_t kFpieDefaultMs = 3000;
+constexpr int kPrbXFpie = 32;
+
+inline uint64_t fpie_idle_ns(uint64_t env_ns, int prb_x) {
+    if (env_ns > 0) return env_ns;
+    return (prb_x > 0 && (prb_x & kPrbXFpie)) ? kFpieDefaultMs * 1000000ull : 0;
+}
+
+/* The follower's frame after an idle entry (Engine::prb_follow): adopt for the frame PRB's follower rule would enter at,
+ * leave first for any other frame. */
+inline PieAct fpie_on_frame(bool idle_on, bool keep, bool body, int64_t n_tok_decode, int64_t n_tok, int64_t min_tok) {
+    if (!idle_on) return PieAct::kNone;
+    return keep && body && n_tok_decode == 0 && n_tok >= min_tok ? PieAct::kAdopt : PieAct::kLeave;
+}
+
 }  /* namespace rad */

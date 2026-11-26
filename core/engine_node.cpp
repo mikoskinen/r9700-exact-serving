@@ -3528,7 +3528,16 @@ int Engine::follower_loop() {
             held.pop_front();
         } else {
             int st = pp_link_->recv(&m, 200);
-            if (st == RAD_E_NOTFOUND) continue;
+            if (st == RAD_E_NOTFOUND) {
+                /* Lever FPIE (tp8 loop R113): no frame for 200 ms (no split pass waits: held is empty, every rank parked) --
+                 * the idle stretch toward the follower's own idle entry, and the PRB swaps' copy line */
+                if (prb_mode_ && pie_idle_now() > 0)   /* off (today): no tick */
+                    if (const int pe = prb_idle_tick(rad_mono_ns()); pe < 0) {
+                        pp_link_->fail(fmt("the follower's lever FPIE failed at its idle entry: %s", rad_strerror(pe)));
+                        return fail_loop(pe);
+                    }
+                continue;
+            }
             if (st < 0) {
                 if (pp_link_->peer_stopped()) {
                     RAD_INFO("follower: the leader stopped (%s) after %lld steps; this node stops too",
@@ -3571,8 +3580,15 @@ int Engine::follower_loop() {
         }
         if (m.h.kind != net::kStep) {
             if (const int os = other_frame(m); os < 0) return os;
+            /* Lever FPIE (tp8 loop R113): a heartbeat or another non-step frame is no work -- the idle stretch goes on */
+            if (prb_mode_ && held.empty() && pie_idle_now() > 0)   /* off (today): no tick */
+                if (const int pe = prb_idle_tick(rad_mono_ns()); pe < 0) {
+                    pp_link_->fail(fmt("the follower's lever FPIE failed at its idle entry: %s", rad_strerror(pe)));
+                    return fail_loop(pe);
+                }
             continue;
         }
+        pie_since_ = 0;   /* lever FPIE (tp8 loop R113): a step frame ends the idle stretch */
         StepHdr h0;
         const bool run = m.body.size() >= sizeof h0 && (std::memcpy(&h0, m.body.data(), sizeof h0), h0.run != 0);
         const int fs = step_frame(m, true);
