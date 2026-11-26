@@ -15440,6 +15440,99 @@ TEST(p85_hkt_a_prefix_pushed_to_the_host_tier_comes_back_on_both_nodes_with_one_
     CHECK_EQ(ctl_differ, 1);
 }
 
+/* tp8 loop D133 (lever PCT = flare-ultra CRITIC #14: the prefix cache's host KV tier with lever PCE's coarse entries, one process):
+ * P85's set (a session S cached and copied to the host tier, fillers push it out of the small pool, S's follow-up F comes back from the
+ * host tier; then three at once) in ONE process with --prefix-cache-mib at the small pool, at the lcm entry (today) and with
+ * RADIANCE_PREFIX_ENTRY_TOKENS=32 / 64 (lever PCE: refused with a host tier before D133): every token = one process's on the default
+ * pool without a tier, F hit its prefix (attention-cached tokens >= half of S), the tier promoted entries back (/sessions moved.promoted
+ * > 0) with no failure, the start names the coarse slot, 0 E lines. */
+TEST(d133_pct_one_process_host_tier_with_coarse_prefix_entries_serves_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> tier_args = p85_tier_args();
+    REQUIRE(!tier_args.empty());
+    const std::vector<std::string> ex = cat({ "--max-num-seqs", "6" }, tier_args);
+    const std::vector<std::string> base = { "RADIANCE_TEST_HOST_DEVICE_ROWS=radtest_rows" };
+    constexpr long long kLo = 1800, kHi = 4000;
+    int mib = 0;
+    {
+        auto pool_at = [&](int m) -> long long {
+            Serving pr;
+            if (!pr.start("", ex, cat(base, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(m) }))) {
+                kill(pr.lead.child.pid, SIGTERM);
+                pr.lead.finish(30);
+                return -1;
+            }
+            const long long p = pool_in(pr.lead.output());
+            kill(pr.lead.child.pid, SIGTERM);
+            pr.lead.finish(60);
+            return p;
+        };
+        int lo = 32, hi = 512;
+        const long long plo = pool_at(lo), phi0 = pool_at(hi);
+        if (!(plo < kLo && phi0 >= kLo)) fprintf(stderr, "    D133: pools %lld / %lld tokens at %d / %d MiB do not bracket %lld\n", plo, phi0, lo, hi, kLo);
+        REQUIRE(plo < kLo && phi0 >= kLo);
+        long long phi = phi0;
+        while (hi - lo > 1) {
+            const int m = (lo + hi) / 2;
+            const long long p = pool_at(m);
+            if (p >= kLo) { hi = m; phi = p; } else lo = m;
+        }
+        fprintf(stderr, "    D133: the small pool %lld tokens at %d MiB (one process, tier on)\n", phi, hi);
+        REQUIRE(phi < kHi);
+        mib = hi;
+    }
+    auto num = [](const std::string& js, const char* key) -> long long {
+        const size_t at = js.find(std::string("\"") + key + "\":");
+        return at == std::string::npos ? -1 : std::atoll(js.c_str() + at + std::strlen(key) + 3);
+    };
+    for (const int entry : { 0, 32, 64 }) {
+        std::vector<std::string> env = cat(base, { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) });
+        if (entry) env.push_back("RADIANCE_PREFIX_ENTRY_TOKENS=" + std::to_string(entry));
+        Serving one;
+        REQUIRE(one.start("", ex, env));
+        const long long n = pool_in(one.lead.output());
+        REQUIRE(n > 0);
+        const P85Set d = p85_set(n);
+        const P85Run got = p85_run(one.port, d);
+        const std::string ses = get(one.port, "/sessions");
+        kill(one.lead.child.pid, SIGTERM);
+        const int rc = one.lead.finish(60);
+        const std::string log = one.lead.output();
+        std::vector<std::vector<int32_t>> ref;
+        {
+            Serving plain;
+            REQUIRE(plain.start("", { "--max-num-seqs", "6" }));
+            ref = p85_run(plain.port, d).tok;
+            kill(plain.lead.child.pid, SIGTERM);
+            CHECK_EQ(plain.lead.finish(60), 0);
+        }
+        REQUIRE_EQ(ref.size(), got.tok.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!ref[i].empty());
+            differ += ref[i] != got.tok[i];
+        }
+        size_t elines = 0;
+        for (size_t at = 0; (at = log.find("\nE ", at)) != std::string::npos; ++at) ++elines;
+        const long long to_host = num(ses, "to_host"), promoted = num(ses, "promoted"), failures = num(ses, "failures");
+        const bool named = log.find("(tp8 loop D133, lever PCT; tp8 loop D110's PCE): a slot holds one " + std::to_string(entry) + "-token entry") !=
+                           std::string::npos;
+        fprintf(stderr, "    D133 entry %s: pool %lld tokens, S %zu + %zu fillers: %d of %zu requests differ from one process (no tier); F's hit "
+                        "%.0f tokens; tier to_host %lld, promoted %lld, failures %lld; coarse slot line %s; exit %d, E lines %zu\n",
+                entry ? std::to_string(entry).c_str() : "lcm", n, d.s.size(), d.fill.size(), differ, ref.size(), got.f_hit, to_host,
+                promoted, failures, named ? "named" : "not named", rc, elines);
+        if (differ || rc || elines) fprintf(stderr, "    leader:\n%s\n", tail(log, 30).c_str());
+        CHECK_EQ(rc, 0);
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(got.f_hit >= (double)d.s.size() / 2);
+        CHECK(to_host > 0);
+        CHECK(promoted > 0);
+        CHECK_EQ(failures, 0LL);
+        CHECK_EQ(named, entry > 0);
+    }
+}
+
 /* tp8 loop D97 (DECODE round 92): lever HKT (P85, the host KV tier on the pair) BENEATH the DS AgentX lanes' set D96 ran -- LSO
  * (1572866: pieces only, two rings), LBG 2 + LBA 256 (130), RBG 1, SNH 1, WSL 770, the room gate 13, FWS, pc_keep 17 + the miss
  * accounting -- with the KV copy + its check every trunk step: P85's load (S answered and written back to the host tier, fillers that

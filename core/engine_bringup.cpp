@@ -98,6 +98,17 @@ struct MissReport {
     }
 };
 
+/* tp8 loop D133 (lever PCT): the prefix cache's entry in tokens as PrefixCache::configure takes RADIANCE_PREFIX_ENTRY_TOKENS (lever
+ * PCE, tp8 loop D110: a multiple of the groups' lcm above it, at most 4096), else the lcm -- what one host-tier slot holds, so the VRAM
+ * budget's copy staging is sized by the entry the tier will move (core/mem/prefix.cpp at its start) */
+static int64_t pce_entry_tokens(int64_t lcm) {
+    const char* e = std::getenv("RADIANCE_PREFIX_ENTRY_TOKENS");
+    if (!e || !*e || lcm <= 0) return lcm;
+    char* end = nullptr;
+    const long long v = std::strtoll(e, &end, 10);
+    return end && !*end && v > lcm && v <= 4096 && v % lcm == 0 ? (int64_t)v : lcm;
+}
+
 /* The kernels --attn-prefill-fp8 reached: the resolved rows, in any band and domain, that
  * constrain `prefill_fp8`. An exact kernel ignores the parameter and states no constraint on it. */
 static std::vector<std::string> prefill_fp8_rows(const Program& p) {
@@ -2522,7 +2533,8 @@ int Engine::plan() {
             /* The KV tiers' copy staging, built by TierExec::device_init on the first copy out.
              * The cached groups are settled later, so every paged group is counted (an upper
              * bound), each with the blocks an entry at the lcm of their block sizes holds
-             * (PrefixCache::entry_groups). */
+             * (PrefixCache::entry_groups) -- tp8 loop D133 (lever PCT): or at lever PCE's coarse entry
+             * (RADIANCE_PREFIX_ENTRY_TOKENS), the entry the tier then moves; unset: the lcm, as before. */
             if (cfg_.prefix_cache_mib > 0) {
                 int64_t entry = 0, bs = 0;
                 int ng = 0;
@@ -2531,6 +2543,7 @@ int Engine::plan() {
                     if (!p || !p->paged() || p->bytes_per_block <= 0 || p->block_size <= 0) continue;
                     bs = bs > 0 ? std::lcm<int64_t>(bs, p->block_size) : p->block_size;
                 }
+                bs = pce_entry_tokens(bs);   /* tp8 loop D133 */
                 for (size_t g = 0; g < r->program.kv_groups.size() && bs > 0; ++g) {
                     const KVGroupPlan* p = probe.plan((int32_t)g);
                     if (!p || !p->paged() || p->bytes_per_block <= 0 || p->block_size <= 0) continue;
@@ -4825,10 +4838,14 @@ int Engine::configure_kv() {
                 return RAD_E_NOMEM;
             }
             if (T.host_on() && ranks_[0]->prefix.block_size() != ranks_[0]->prefix.entry_lcm()) {
-                /* tp8 loop D110 (lever PCE): the tier's copy staging is budgeted above at the groups' lcm entry */
-                RAD_ERR("kv tiers: a host tier (--prefix-cache-mib) with RADIANCE_PREFIX_ENTRY_TOKENS=%lld (tp8 loop D110, lever PCE) is "
-                        "not supported: start without one of them", (long long)ranks_[0]->prefix.block_size());
-                return RAD_E_UNSUPPORTED;
+                /* tp8 loop D110 (lever PCE) refused this; tp8 loop D133 (lever PCT): the VRAM budget's copy staging is sized at this
+                 * entry (pce_entry_tokens) and a slot holds one entry's blocks of every group (entry_groups: PCE's entry_lcm-many
+                 * blocks a group), which the tier's copies move block by block as an lcm entry over mixed block sizes (mem_test
+                 * d133). The pair's tier stays refused above (its follower runs no prefix cache: its slot is the lcm's). */
+                RAD_INFO("kv tiers: a host tier with RADIANCE_PREFIX_ENTRY_TOKENS=%lld (tp8 loop D133, lever PCT; tp8 loop D110's PCE): a slot "
+                         "holds one %lld-token entry (%zu blocks over the cached groups, %s), the copy staging is budgeted at that entry",
+                         (long long)ranks_[0]->prefix.block_size(), (long long)ranks_[0]->prefix.block_size(), cg.size(),
+                         humanb(slot_bytes).c_str());
             }
             T.set_model(meta_.name && meta_.name[0] ? meta_.name : "(unnamed)");
             if (T.host_on()) {
