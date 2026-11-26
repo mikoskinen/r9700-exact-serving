@@ -2303,10 +2303,11 @@ int Engine::step_loop_lanes() {
     if (const char* v = std::getenv("RADIANCE_PP_LBP_TEST_HOLD_MS"); v && *v) lbp_test_hold_ns = (uint64_t)std::max(0, std::atoi(v)) * 1000000ull;
     std::vector<uint64_t> lbp_commit_ns((size_t)n_lanes_, 0);
     auto lbp_line = [&](const char* when) {
-        int64_t n = 0, pieces = 0, rows = 0, none = 0, why[Scheduler::kLbpWhyN] = {};
+        int64_t n = 0, pieces = 0, rows = 0, none = 0, why[Scheduler::kLbpWhyN] = {}, mut_ov = 0;
         for (int d = 0; d < lanes_.decode_n() && d < n_lanes_; ++d) {
             if (lanes_.is_bg(d)) continue;
             const Scheduler& sd = sched_of(d);
+            mut_ov += sd.lbp_mut_ov();
             n += sd.lbp_n();
             pieces += sd.lbp_pieces();
             rows += sd.lbp_rows();
@@ -2322,6 +2323,9 @@ int Engine::step_loop_lanes() {
                  (long long)why[4], (long long)why[5], (long long)why[6],
                  lbo_pulls > 0 ? fmt("; pulls in lever LBO's order (fn4 pp_lbp 2: the fewest rows left first, tp8 loop PREFILL round 97) %lld",
                                      (long long)lbo_pulls).c_str() : "");
+        /* host tests only (RADIANCE_PP_LBP_TEST_MUT=1, DECODE round 113): the mutant's pulls over rows in flight, its own line */
+        if (mut_ov > 0) RAD_INFO("two-node pipeline: lever LBP test mutant (RADIANCE_PP_LBP_TEST_MUT=1)%s: %lld pulls lent over rows in flight",
+                                 when, (long long)mut_ov);
     };
     /* tp8 loop P37: the due check's deferral / drain with prompt rows in flight (the step it began at, -1 = none) + counts */
     int64_t kv_defer_from = -1, kv_drain_from = -1, kv_deferred = 0, kv_drained = 0;

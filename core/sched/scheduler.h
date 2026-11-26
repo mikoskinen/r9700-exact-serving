@@ -1019,6 +1019,9 @@ public:
     int64_t lbp_pieces() const { return lbp_pieces_; }
     int64_t lbp_rows() const { return lbp_rows_; }
     int64_t lbp_none() const { return lbp_none_; }
+    /* host tests only (RADIANCE_PP_LBP_TEST_MUT=1): the mutant's pulls that lent while rows of the prompt were in flight -- the pulls that
+     * forgot something (the negative control is decided on these, not on any pull: DECODE NOTE 00:10 26.11.) */
+    int64_t lbp_mut_ov() const { return lbp_mut_ov_; }
     /* why a running request was passed over by a pull (per request asked): 0 not an LBG prompt (no piece yet), 1 all rows lent or
      * computed, 2 held / a piece waiting in an inbox / its first-token piece out, 3 a restore / bypass / replay / SRF-SRB sit-out /
      * media, 4 its own chunk in this lane's step, 5 no piece (geometry), 6 lane_long_bg lent nothing (KV / room) */
@@ -1639,6 +1642,7 @@ private:
     void    lane_lbt_plan(bool hold_prefill);
     std::vector<int32_t> lbt_slots_;
     int64_t lbp_n_ = 0, lbp_pieces_ = 0, lbp_rows_ = 0, lbp_none_ = 0;   /* tp8 build lane (lever LBP): lbp_pull's counts */
+    int64_t lbp_mut_ov_ = 0;   /* host tests: the LBP mutant's pulls over rows in flight (lbp_mut_ov) */
     int64_t lbp_why_[7] = {};
     /* tp8 loop P86 (lever LBA, fn4 pp_long_bg + 128 x k): on a decode lane's plan (not under its --prefill-interleave hold, decode rows
      * planned, a request waiting), LBG's walk over the running prompts' continuing chunks BEFORE the admission walk -- lane_long_bg as

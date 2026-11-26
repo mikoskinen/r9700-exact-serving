@@ -19766,7 +19766,8 @@ TEST(lbp_an_idle_bg_lane_pulls_the_next_lbg_piece_and_serves_one_process_tokens)
     struct Arm { const char* name; bool env, post; int mut; int val = 1; };
     long long pulled_all = 0, lbo_all = 0;
     int mut_tries = 0;
-    /* the mutant's pulls are timing's (a pull while a piece is in flight is what it breaks): it runs again, at most 4 starts, until it pulled.
+    /* the mutant's catch is timing's (a pull while a piece is in flight is what it breaks, and the rows then run twice with the same bytes
+     * unless the order check or a KV copy sees it): it runs again, at most 8 starts, until it is caught (DECODE round 113).
      * tp8 loop PREFILL round 97 (lever LBO, fn4 pp_lbp 2 = the same pull, the fewest rows left first over the decode lanes): two more arms,
      * at start and POSTed -- the same claims, and the LBP line counts pulls made in LBO's order */
     std::vector<Arm> arms = { Arm{ "LBG 2 (control)", false, false, 0 }, Arm{ "LBG 2 + LBP at start", true, false, 0 },
@@ -19812,12 +19813,21 @@ TEST(lbp_an_idle_bg_lane_pulls_the_next_lbg_piece_and_serves_one_process_tokens)
                 broken ? "YES" : "no", line ? "yes" : "no", pulls, pieces, rows, lbo, lrc, frc);
         if (arm.mut) {
             ++mut_tries;
-            if (pieces <= 0 && !broken && differ == 0 && kv_equal && mut_tries < 4) {   /* it never pulled: run it again */
+            /* DECODE round 113 (DECODE NOTE 00:10 26.11.: the control once not caught in 3 runs): the mutant's piece overlaps rows in flight
+             * only when a pull lends while some are (its own count, printed: 'pulls lent over rows in flight'), and even then the rows run
+             * twice with the same bytes unless the overlap breaks the order or a KV copy (M, round 113: 2 overlapping pulls, 0 of 7 differ,
+             * KV equal, no order break) -- so a run proves the bed's detector only when it caught; run the arm again until it catches, at
+             * most 8 runs (rounds 112-113: caught in 2 of 4 runs -> a miss of all eight ~0.4 % at 1 in 2). */
+            long long ov = 0;
+            if (const size_t at = llog.rfind("lever LBP test mutant (RADIANCE_PP_LBP_TEST_MUT=1)"); at != std::string::npos)
+                if (const size_t c = llog.find(": ", at); c != std::string::npos) ov = std::atoll(llog.c_str() + c + 2);
+            const bool caught = broken || differ > 0 || !kv_equal;
+            fprintf(stderr, "    LBP %s: the mutant's pulls over rows in flight %lld, caught %d (run %d)\n", arm.name, ov, (int)caught, mut_tries);
+            if (!caught && mut_tries < 8) {   /* not caught this time: run it again */
                 arms.push_back(arm);
                 continue;
             }
-            CHECK(pieces > 0 || broken || differ > 0);
-            CHECK(broken || differ > 0 || !kv_equal);   /* the negative control is caught */
+            CHECK(caught);   /* the negative control is caught */
             continue;
         }
         CHECK_EQ(lrc, 0);

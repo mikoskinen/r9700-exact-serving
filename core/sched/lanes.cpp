@@ -1698,7 +1698,10 @@ int Scheduler::lbp_pull(int64_t* rows_out, bool srb_order) {
             int64_t p = 0;
             const int w = lbp_check(running_[k], mut, &p, nullptr);
             if (w >= 0) ++lbp_why_[w];
-            if (w == -1) (void)try_slot(running_[k], p);
+            if (w == -1) {
+                const bool ov = mut && reqs_[(size_t)running_[k]]->lent > 0;   /* host tests: the mutant pulls over rows in flight */
+                if (try_slot(running_[k], p) && ov) ++lbp_mut_ov_;
+            }
         }
     } else {   /* lever LBO (pp_lbp 2): the fewest rows left first (ties: running_'s order); every prompt asked counts */
         std::vector<std::tuple<int64_t, size_t, int32_t, int64_t>> cand;   /* (rows left, running_ index, slot, first row) */
@@ -1709,7 +1712,10 @@ int Scheduler::lbp_pull(int64_t* rows_out, bool srb_order) {
             if (w == -1) cand.emplace_back(left, k, running_[k], p);
         }
         std::sort(cand.begin(), cand.end());
-        for (size_t k = 0; k < cand.size() && got_pieces == 0; ++k) (void)try_slot(std::get<2>(cand[k]), std::get<3>(cand[k]));
+        for (size_t k = 0; k < cand.size() && got_pieces == 0; ++k) {
+            const bool ov = mut && reqs_[(size_t)std::get<2>(cand[k])]->lent > 0;   /* host tests: as above */
+            if (try_slot(std::get<2>(cand[k]), std::get<3>(cand[k])) && ov) ++lbp_mut_ov_;
+        }
     }
     lane_lent_now_.swap(keep);
     if (got_pieces > 0) {
