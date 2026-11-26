@@ -1097,6 +1097,17 @@ void r4d_attn_splitkv_combine_kernel(const R4DArgs a, int splits, int tile)
 { R4D_IKA_ENTRY();
     splitkv_combine_body<HEAD_DIM, CHAINS, PF16, WIN, 0, SPAN>(a, splits, tile, R4DGateQuant{});
 }
+/* qfn-on-ds lever ATC (Qwen loop round 102, QUEUE Q199; r4d_chain.h kChainFamAttnGq): the gated combine's chained twin over the same
+ * body (its one early return, a job with no context, is uniform across the block and returns to this wrapper, so every block
+ * still reaches r4d_chain_done once); r4d_attn_paged_gqa8.hip g8_decode_launch takes it behind the chained one-wave decode. */
+template<int HEAD_DIM, int CHAINS, int PF16, int WIN = 0, int GQ = 1>
+__global__ __launch_bounds__(HEAD_DIM)
+void r4dchain_attn_splitkv_combine_gq(const R4DArgs a, int splits, int tile, const R4DGateQuant gq)
+{
+    r4d_chain_wait();
+    splitkv_combine_body<HEAD_DIM, CHAINS, PF16, WIN, GQ>(a, splits, tile, gq);
+    r4d_chain_done();
+}
 template<int HEAD_DIM, int CHAINS, int PF16, int WIN = 0>
 __global__ __launch_bounds__(HEAD_DIM)
 void r4dchain_attn_splitkv_combine(const R4DArgs a, int splits, int tile)

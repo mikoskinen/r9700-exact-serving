@@ -300,7 +300,9 @@ TEST(qwen_switch_ranges_take_b3r_and_the_round_3_bi_forms) {
                       R{ "draft_dcap2", 964 },
                       /* Qwen loop round 88 (FINDINGS DEV DEFECT 00:58): lever MX2's sp_serial 3 / 4 were refused by POST at 0..2 since round 85
                        * (the plugin took 0..4, the core did not: q6mx2's arms all read back 1); lever HPR's hc_plane 0..4 */
-                      R{ "sp_serial", 4 }, R{ "hc_plane", 4 } }) {
+                      R{ "sp_serial", 4 }, R{ "hc_plane", 4 },
+                      /* Qwen loop round 102: lever ATC = chain_rows bit 256 (the gated decode attention + its combine chained) */
+                      R{ "chain_rows", 511 } }) {
         const int i = fn4::switch_index(r.name);
         REQUIRE(i >= 0);
         fn4::requests(n0.data(), v0.data());

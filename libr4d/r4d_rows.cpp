@@ -11990,7 +11990,7 @@ extern "C" int rad_kernel_chain(int i) {
     static const bool crwg = [] {
         const char* e = std::getenv("RADIANCE_FN4_CHAIN_ROWS");
         const int v = e && *e ? std::atoi(e) : 0;
-        const bool on = v > 0 && v <= 255 && (v & 32) != 0;   /* r4d_chain.h kChainRowsMax / kChainGather (not included here) */
+        const bool on = v > 0 && v <= 511 && (v & 32) != 0;   /* r4d_chain.h kChainRowsMax / kChainGather (not included here) */
         if (on)
             std::fprintf(stderr, "radiance: libr4d: RADIANCE_FN4_CHAIN_ROWS=%d: moe_gather_bf16 / moe_gather_inv_bf16 join the "
                                  "chained rows (r4dchain_gather_wide; IDEAS lever CRW)\n", v);

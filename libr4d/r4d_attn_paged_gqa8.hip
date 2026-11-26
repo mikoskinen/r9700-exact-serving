@@ -171,6 +171,16 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
     if (rows > G8_MAX_DECODE_ROWS) return -4;
     const int nw = (rows + 15) / 16;
     const int splits = r4d_decode_splits(a, G8_D_TILE);
+    /* qfn-on-ds lever ATC (Qwen loop round 102, QUEUE Q199; fn4 chain_rows bit 256 = r4d_chain.h kChainFamAttnGq, POST in process;
+     * 0 = today): a gated launch (attn_paged_gate_quant) of <= 32 token rows whose row carries `chain` runs today's one-wave decode
+     * as its chained form (r4dchain_attn_decode, the same body) and the gated combine as r4dchain_attn_splitkv_combine_gq (the same
+     * body), so the combine drops its barrier bit and the out projection's chained GEMM behind it drops its own and starts its
+     * blocks beside the combine (q5m1s live stamps, 1 x 5 rows: the out-proj 22.39 us + a 3.98-us gap a call behind the plain
+     * combine vs the SAME shape's 10.29 us as the GDN out-proj behind a chained kernel; 12 layers). The decode itself keeps its
+     * bit behind the plain kv_resolve. Only today's arm (no KRW arm); the combine chains only behind a chained decode. */
+    const bool atc = gq && a->chain && nw == 1 && r4d_q_total(*a) <= (int)kR4dChainMaxRows &&
+                     (r4d_chain_rows_mask().load(std::memory_order_relaxed) & kChainFamAttnGq) != 0;
+    bool atc_dec = false;
 
 #define G8_LAUNCH(NW)                                                                          \
     emit_rc = R4D_EMIT(stream, (r4d_attn_decode_kernel<NW, G8_D_TILE, HEAD_DIM, G8_GQA,        \
@@ -206,6 +216,18 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
                                dim3(splits, a->kv_heads, a->num_seqs), dim3(32), 0, *a, splits);
         else
 #endif
+        if (atc) {
+            emit_rc = R4D_EMIT(stream, (r4dchain_attn_decode<1, G8_D_TILE, HEAD_DIM, G8_GQA,
+                                                         G8_BLOCK_SIZE, KVP,
+                                                         G8_D_OPT | O_V8 | XOPT>),
+                               dim3(splits, a->kv_heads, a->num_seqs), dim3(32), 0, *a, splits);
+            atc_dec = true;
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                std::fprintf(stderr, "radiance: libr4d: lever ATC (chain_rows bit 256): the gated decode attention's one-wave "
+                                     "decode and gated combine run chained at <= %lld rows (first at %d rows, head_dim %d)\n",
+                             (long long)kR4dChainMaxRows, r4d_q_total(*a), HEAD_DIM);
+        } else
         emit_rc = R4D_EMIT(stream, (r4d_attn_decode_kernel<1, G8_D_TILE, HEAD_DIM, G8_GQA,
                                                        G8_BLOCK_SIZE, KVP,
                                                        G8_D_OPT | O_V8 | XOPT>),
@@ -256,9 +278,12 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
                  dim3((jobs3 + G8_D_JPB - 1) / G8_D_JPB), dim3(32 * G8_D_JPB), 0, *a, splits,   \
                  G8_D_TILE, *gq)
 #define G8_GQ_GEN(PF, GQV)                                                                     \
-        R4D_EMIT(stream, (r4d_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF, 0, GQV>),         \
-                 dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), *a, splits, G8_D_TILE,   \
-                 *gq)
+        (atc_dec ? R4D_EMIT(stream, (r4dchain_attn_splitkv_combine_gq<HEAD_DIM, 4, PF, 0, GQV>),  \
+                            dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), *a, splits,      \
+                            G8_D_TILE, *gq)                                                       \
+                 : R4D_EMIT(stream, (r4d_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF, 0, GQV>), \
+                            dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), *a, splits,      \
+                            G8_D_TILE, *gq))
         const bool i8 = gq->i8 != 0;
         if (splits <= 64 && jobs3 >= G8_D_VECMIN) {
             if (G8_D_OPT & 32) emit_rc = i8 ? G8_GQ_VEC(1, 2) : G8_GQ_VEC(1, 1);

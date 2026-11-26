@@ -115,8 +115,9 @@ int qwen_hi(int i) {
          : i == kSchedBiKpiece ? 16     /* IDEAS lever KPC: up to k lone pieces in a row before BI5's decode turn */
          : i == kDraftVba ? 65536       /* IDEAS lever VBA: verify rows a step allocated by joint draft survival */
          : i == kVbaForms ? 1           /* IDEAS lever VBA: the plugins' alone forms for a step at two depths */
-         : i == kChainRows ? 255        /* IDEAS lever CRW: chained families past 32 rows (1 ar, 2 moe, 4 qk_norm_rope_gate, 8 hc write, 16 hc read),
-                                          * 32 the MoE gather's chained twin, bits 6-7 the band's lower edge (33 / 65 / 97 / 128 rows) */
+         : i == kChainRows ? 511        /* IDEAS lever CRW: chained families past 32 rows (1 ar, 2 moe, 4 qk_norm_rope_gate, 8 hc write, 16 hc read),
+                                          * 32 the MoE gather's chained twin, bits 6-7 the band's lower edge (33 / 65 / 97 / 128 rows);
+                                          * 256 lever ATC (Qwen loop round 102): the gated decode attention + its combine chained at <= 32 rows */
          : i == kDraftDcap2 ? 964       /* Qwen loop round 74 lever DLT: D2 x 100 + N2 (D2 1..9, N2 1..64; the form is checked in check_here) */
          : i == kDraftVconf ? 3         /* Qwen loop round 87 lever VCF: 0 half-life (today), 1 fresh scores (a wait a step), 2 lagged scores, 3 fresh x rho_s */
          : i == kHcPlane ? 4            /* Qwen loop round 88 lever HPR: PF2 weight-plane slots a (device, stream), 0 = today */

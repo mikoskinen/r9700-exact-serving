@@ -143,8 +143,13 @@ constexpr long long kR4dChainWideRows = 256;   /* Qwen's decode passes: 128 rows
  * r4dchain_gather_wide, new with CRW: today the gather has none) at <= 32 rows and in the lifted band -- its rows join the chained
  * list only when the START env carries bit 5 (r4d_rows.cpp rad_kernel_chain), a POST then turns the form on / off; bits 6-7 the
  * band's lower edge (0: 33, 1: 65, 2: 97, 3: 128 rows -- HWC's history: chained at 64 rows +0.8 %, at 128 rows -0.2 %). */
-enum { kChainFamAr = 1, kChainFamMoe = 2, kChainFamQkn = 4, kChainFamHcWrite = 8, kChainFamHcRead = 16, kChainGather = 32 };
-constexpr int kChainRowsMax = 255;
+enum { kChainFamAr = 1, kChainFamMoe = 2, kChainFamQkn = 4, kChainFamHcWrite = 8, kChainFamHcRead = 16, kChainGather = 32,
+       kChainFamAttnGq = 256 };
+/* bit 8 (kChainFamAttnGq, qfn-on-ds lever ATC, Qwen loop round 102, QUEUE Q199): the gated decode attention's two dispatches
+ * (r4d_attn_paged_gqa8.hip g8_decode_launch: the one-wave split-KV decode and the gated quantising combine) take their chained
+ * forms at <= 32 rows (today's rule; no band) where the row carries `chain`, so the out projection behind them drops its
+ * barrier bit. Not a lifted family: r4d_chain_rows_ok never reads it. */
+constexpr int kChainRowsMax = 511;
 inline std::atomic<int>& r4d_chain_rows_mask() {
     static std::atomic<int> m{[] { const char* e = std::getenv("RADIANCE_FN4_CHAIN_ROWS");
                                    const int v = e && *e ? std::atoi(e) : 0; return v < 0 || v > kChainRowsMax ? 0 : v; }()};
