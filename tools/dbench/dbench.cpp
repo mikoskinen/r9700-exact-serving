@@ -71,6 +71,21 @@ static int g_a8 = 0;   /* 0 off; 1 quant + a8 GEMM; 2 a8 GEMM only (activations 
 
 #define CK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) { std::fprintf(stderr, "%s:%d %s: %s\n", __FILE__, __LINE__, #x, hipGetErrorString(e_)); std::exit(2); } } while (0)
 
+/* --model ep (DRAFTER round 236, 26.11.: the OFFICIAL MXFP4 release's trunk experts as served at RADIANCE_DS41_ETP=0, expert
+ * parallel): one rank's 96 whole experts of 384, top 6, gate_up 4608 x 5120, down 5120 x 2304 -- the drafter's whole-expert shapes
+ * at the trunk's count. --ep-rank R: X7's 384-expert records sliced to rank R's experts [96 R, 96 R + 96) (the trunk's EP
+ * placement, rad_block_moe_fp8.h expert_base); --route epsynth: every token 6 distinct experts of 384 drawn uniformly, rank R's
+ * kept. --host-weights 1 / 2: every weight copy in mapped pinned host memory (hipHostMalloc coherent / non-coherent), read by the
+ * kernels over PCIe (the zero-copy tier of non-resident experts); the pointer tables stay in device memory. */
+static int g_ep = 0, g_ep_rank = 0, g_hostw = 0;
+static void walloc(void** d, const void* src, size_t n) {
+    if (!g_hostw) { CK(hipMalloc(d, n)); CK(hipMemcpy(*d, src, n, hipMemcpyHostToDevice)); return; }
+    void* h = nullptr;
+    CK(hipHostMalloc(&h, n, hipHostMallocMapped | (g_hostw == 2 ? hipHostMallocNonCoherent : hipHostMallocCoherent)));
+    std::memcpy(h, src, n);
+    CK(hipHostGetDevicePointer(d, h, 0));
+}
+
 static uint16_t h_to_bf16(float f) {
     uint32_t u; std::memcpy(&u, &f, 4);
     return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
@@ -126,6 +141,34 @@ static Route route_synth(int64_t tokens, int rank, uint64_t seed) {
     }
     r.live = (int64_t)r.sorted.size();
     r.sorted.resize((size_t)((g_keep > 0 ? tokens / 5 * g_keep : tokens) * kTopK), -1);
+    return r;
+}
+
+/* --route epsynth (--model ep): every token picks kTopK distinct experts of 4 kE uniformly; rank g_ep_rank's slots kept */
+static Route route_ep_synth(int64_t tokens, uint64_t seed) {
+    uint64_t rs = seed;
+    auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; };
+    const int64_t NE = 4 * kE;
+    std::vector<std::vector<int32_t>> by((size_t)NE);
+    for (int64_t t = 0; t < tokens; ++t) {
+        int32_t pick[32];
+        for (int j = 0; j < kTopK; ++j) {
+            int32_t e; bool dup;
+            do { e = (int32_t)(rnd() % (uint64_t)NE); dup = false; for (int i = 0; i < j; ++i) dup |= pick[i] == e; } while (dup);
+            pick[j] = e;
+            by[(size_t)e].push_back((int32_t)(t * kTopK + j));
+        }
+    }
+    Route r; r.off.assign((size_t)(kE + 1), 0);
+    for (int64_t e = 0; e < kE; ++e) {
+        const auto& v = by[(size_t)(g_ep_rank * kE + e)];
+        r.off[(size_t)(e + 1)] = r.off[(size_t)e] + (int32_t)v.size();
+        r.sorted.insert(r.sorted.end(), v.begin(), v.end());
+        r.experts += !v.empty();
+        r.rmax = std::max<int64_t>(r.rmax, (int64_t)v.size());
+    }
+    r.live = (int64_t)r.sorted.size();
+    r.sorted.resize((size_t)(tokens * kTopK), -1);
     return r;
 }
 
@@ -225,9 +268,18 @@ static std::vector<std::vector<int32_t>> read_records_x7(const char* path, int64
     if (!f) { std::fprintf(stderr, "cannot read %s\n", path); std::exit(2); }
     std::vector<int32_t> r(520);
     long long idx = 0;
+    const int64_t ne = g_ep ? 4 * kE : kE;   /* --model ep: the trunk's 384-expert records, rank g_ep_rank's slice */
     while (std::fread(r.data(), 4, 520, f) == 520 && (int)out.size() < want) {
-        if (r[0] == (int32_t)kE && r[1] == tokens * kTopK) {
-            if (idx >= start && (idx - start) % stride == 0) out.emplace_back(r.begin() + 2, r.begin() + 2 + kE + 1);
+        if (r[0] == (int32_t)ne && r[1] == tokens * kTopK) {
+            if (idx >= start && (idx - start) % stride == 0) {
+                if (!g_ep) out.emplace_back(r.begin() + 2, r.begin() + 2 + kE + 1);
+                else {
+                    std::vector<int32_t> o((size_t)kE + 1);
+                    const int64_t b = 2 + kE * g_ep_rank;
+                    for (int64_t e = 0; e <= kE; ++e) o[(size_t)e] = r[(size_t)(b + e)] - r[(size_t)b];
+                    out.push_back(o);
+                }
+            }
             ++idx;
         }
     }
@@ -271,7 +323,7 @@ struct Call {          /* one (stage, projection) launch */
     }
 };
 
-struct Form { std::string name; int on, h, r, mt, wn, grid; int il = 0; int pg = 0; int wab = 0, wpd = 9; };
+struct Form { std::string name; int on, h, r, mt, wn, grid; int il = 0; int pg = 0; int wab = 0, wpd = 9; int xp = 0; };
 
 /* ---- value comparison (a rule-B form against the stock bytes) */
 static float bf2f(uint16_t b) { uint32_t u = (uint32_t)b << 16; float f; std::memcpy(&f, &u, 4); return f; }
@@ -355,7 +407,7 @@ static std::vector<std::string> split(const std::string& s) {
     return v;
 }
 static bool parse_form(const std::string& n0, Form* f) {
-    f->name = n0; f->h = 4; f->r = 1; f->mt = 4; f->wn = 0; f->grid = 0; f->il = 0; f->pg = 0; f->wab = 0; f->wpd = 9;
+    f->name = n0; f->h = 4; f->r = 1; f->mt = 4; f->wn = 0; f->grid = 0; f->il = 0; f->pg = 0; f->wab = 0; f->wpd = 9; f->xp = 0;
     std::string n = n0;
     /* a leading "wpeABpPD-" (bench, -DR4D_XM_TL builds): the IL gate_up's waves-per-EU form AB at PD */
     { int ab = 0, pd = 0; size_t q = n.find('-');
@@ -378,6 +430,8 @@ static bool parse_form(const std::string& n0, Form* f) {
     if (n == "mx7il") { f->on = -13; return true; }  /* drafter_mx 7 on the tile-interleaved weights (WIL + XPG + XWO) */
     if (n == "mx8il") { f->on = -14; return true; }  /* drafter_mx 8 (round 87): 7 without lever WCN */
     if (n == "mx4il") { f->on = -10; return true; }  /* lever WIL: drafter_mx 4's forms on the tile-interleaved weights */   /* the switch drafter_mx 5 (round 12, lever DTS: 4 + xm_wt PD 9 TS 4 below K 2048) */
+    /* a8pN (round 236): moe_gemm_mxfp4a8 alone (as a8g) with libr4d's prefill pin N (1 GLM prefill form, 2-4 P64 forms) */
+    { int x = 0; if (std::sscanf(n.c_str(), "a8p%d", &x) == 1 && x >= 1 && x <= 4) { f->on = -4; f->xp = x; return true; } }
     if (n == "a8") { f->on = -3; return true; }    /* fp8 quant + moe_gemm_mxfp4a8 a call */
     if (n == "mx3") { f->on = -6; return true; }   /* the switch drafter_mx 3 (xm_a8_kernel: fp8 x fp8 on the 17-byte blocks) */
     if (n == "a8g") { f->on = -4; return true; }   /* moe_gemm_mxfp4a8 only (activations quantised before) */
@@ -422,7 +476,10 @@ static bool parse_form(const std::string& n0, Form* f) {
     if (std::sscanf(n.c_str(), "g%dr%dm%d", &a, &b, &c) == 3) { f->on = 1; f->h = a; f->r = b; f->mt = c; return true; }
     return false;
 }
+extern "C" void r4d_moe_mxfp4_pin_prefill(int form) __attribute__((weak));   /* round 236 bench hook; absent from a served libr4d.so */
 static void apply_form(const Form& f) {
+    if (r4d_moe_mxfp4_pin_prefill) r4d_moe_mxfp4_pin_prefill(f.xp);
+    else if (f.xp) { std::fprintf(stderr, "form %s needs the round-236 libr4d hook\n", f.name.c_str()); std::exit(2); }
     g_il = f.on == -9 || f.on == -10 || f.on == -12 || f.on == -13 || f.on == -14 || f.il;
     r4d_mx_mr_il(g_il);
     r4d_mx_mr_pg(f.pg);
@@ -644,6 +701,8 @@ int main(int argc, char** argv) {
         else if (a == "--wfile-width") wfw = std::atoll(nx().c_str());
         else if (a == "--route-x7") route_x7 = nx();
         else if (a == "--quad") quad = 1;
+        else if (a == "--ep-rank") g_ep_rank = std::atoi(nx().c_str());
+        else if (a == "--host-weights") g_hostw = std::atoi(nx().c_str());
         else if (a == "--tl") g_tl = std::atoi(nx().c_str());
         else if (a == "--flush") g_flush_mb = std::atoll(nx().c_str());
         else if (a == "--glu") g_glu = std::atof(nx().c_str());
@@ -654,7 +713,10 @@ int main(int argc, char** argv) {
     }
     if (model == "main") set_main(width);
     else if (model == "dtp") set_dtp(width);
-    else if (model != "drafter") { std::fprintf(stderr, "--model is drafter, dtp or main\n"); return 2; }
+    else if (model == "ep") { kE = 96; kTopK = 6; g_ep = 1; }   /* whole experts: kProj as declared (the drafter's widths) */
+    else if (model != "drafter") { std::fprintf(stderr, "--model is drafter, dtp, main or ep\n"); return 2; }
+    if (g_ep_rank < 0 || g_ep_rank > 3 || g_hostw < 0 || g_hostw > 2) { std::fprintf(stderr, "--ep-rank 0..3, --host-weights 0..2\n"); return 2; }
+    if (g_hostw) std::printf("weights in mapped pinned HOST memory (%s), read over PCIe\n", g_hostw == 2 ? "non-coherent" : "coherent");
     /* --quad (the EP vs TP question, DRAFTER round 3): 12 consecutive stage records of rank 0's drafter capture (stride --rec-stride)
      * stand for 3 stages x 4 ranks (stage st, rank r = record 4 st + r). drafter: 12 calls, each its own rank's 32 experts (EP:
      * a stage waits for the slowest of its 4); dtp: 3 calls over all 128 experts, the 4 records' counts side by side (TP). */
@@ -667,7 +729,7 @@ int main(int argc, char** argv) {
     std::vector<Form> fl;
     for (auto& n : split(forms)) { Form f; if (!parse_form(n, &f)) { std::fprintf(stderr, "bad form %s\n", n.c_str()); return 2; } fl.push_back(f); }
     if (fl.empty() || fl[0].on != 0) fl.insert(fl.begin(), Form{ "stock", 0, 0, 0, 0, 0, 0 });
-    r4d_mx_mr_cap(cap);   /* 0: the shipped bound (48 tokens) */
+    if (cap > 0) r4d_mx_mr_cap(cap);   /* unset: the library's own bound (512 shipped; lever MXC's start env RADIANCE_DS41_MX_CAP) */
     r4d_mx_gemv_order(gemv_order);   /* 1: every call in the gemv band's order (stock = mx_gemv_kernel at any tokens) */
     if (gemv_order) std::printf("gemv order at every token count: the reference is the stock gemv kernel\n");
     hipDeviceProp_t pr; CK(hipGetDeviceProperties(&pr, 0));
@@ -676,8 +738,8 @@ int main(int argc, char** argv) {
       std::printf("timeline: steady clock %lld kHz\n", wclk_khz); }
 #endif
     std::printf("synth routing: pool %d, %d/10 of picks from it\n", g_pool, g_pin10);
-    std::printf("dbench: %s, %d WGPs, %d MHz, mem %d MHz x %d bit; route %s; iters %d; stages %d; forms' token cap %d\n", pr.gcnArchName,
-                pr.multiProcessorCount, pr.clockRate / 1000, pr.memoryClockRate / 1000, pr.memoryBusWidth, route.c_str(), iters, stages, cap > 0 ? cap : 48);
+    std::printf("dbench: %s, %d WGPs, %d MHz, mem %d MHz x %d bit; route %s; iters %d; stages %d; forms' token cap %d (0: the library's)\n", pr.gcnArchName,
+                pr.multiProcessorCount, pr.clockRate / 1000, pr.memoryClockRate / 1000, pr.memoryBusWidth, route.c_str(), iters, stages, cap > 0 ? cap : 0);
     hipStream_t s; CK(hipStreamCreateWithFlags(&s, hipStreamNonBlocking));
 
     bool want_a8 = false;
@@ -729,8 +791,7 @@ int main(int argc, char** argv) {
                         }
                 }
             }
-            uint8_t* d = nullptr; CK(hipMalloc((void**)&d, hw.size()));
-            CK(hipMemcpy(d, hw.data(), hw.size(), hipMemcpyHostToDevice));
+            uint8_t* d = nullptr; walloc((void**)&d, hw.data(), hw.size());
             std::vector<void*> ptrs((size_t)kE);
             for (int64_t e = 0; e < kE; ++e) ptrs[(size_t)e] = d + e * (int64_t)ebytes[p];
             CK(hipMalloc(&wtab[st][p], kE * sizeof(void*)));
@@ -752,8 +813,7 @@ int main(int argc, char** argv) {
                                 }
                             t[256 + r] = q[0];
                         }
-                uint8_t* di = nullptr; CK(hipMalloc((void**)&di, il.size()));
-                CK(hipMemcpy(di, il.data(), il.size(), hipMemcpyHostToDevice));
+                uint8_t* di = nullptr; walloc((void**)&di, il.data(), il.size());
                 std::vector<void*> pi((size_t)kE);
                 for (int64_t e = 0; e < kE; ++e) pi[(size_t)e] = di + e * (int64_t)ebytes[p];
                 CK(hipMalloc(&wtabil[st][p], kE * sizeof(void*)));
@@ -773,8 +833,8 @@ int main(int argc, char** argv) {
                             for (int i = 0; i < 16; ++i) o[i] = (uint8_t)(el[2 * i] | (el[2 * i + 1] << 4));
                         }
                 uint8_t *dc = nullptr, *ds = nullptr;
-                CK(hipMalloc((void**)&dc, codes.size())); CK(hipMemcpy(dc, codes.data(), codes.size(), hipMemcpyHostToDevice));
-                CK(hipMalloc((void**)&ds, sc.size())); CK(hipMemcpy(ds, sc.data(), sc.size(), hipMemcpyHostToDevice));
+                walloc((void**)&dc, codes.data(), codes.size());
+                walloc((void**)&ds, sc.data(), sc.size());
                 for (int cls = 0; cls < 2; ++cls) {
                     std::vector<void*> pc, ps;
                     for (int64_t e = cls; e < kE; e += 2) { pc.push_back(dc + e * cb); ps.push_back(ds + e * sbb); }
@@ -793,6 +853,9 @@ int main(int argc, char** argv) {
         std::vector<Route> rts;
         if (route == "synth") {
             for (int st = 0; st < stages; ++st) rts.push_back(route_synth(tk, 0, 0xD5A2Cull + (uint64_t)tk + 1000003ull * (uint64_t)st));
+        } else if (route == "epsynth") {
+            if (!g_ep) { std::fprintf(stderr, "--route epsynth needs --model ep\n"); return 2; }
+            for (int st = 0; st < stages; ++st) rts.push_back(route_ep_synth(tk, 0x5EEDull + (uint64_t)tk * 7919ull + 1000003ull * (uint64_t)st));
         } else if (route.rfind("live:", 0) == 0) {
             const auto ls = split(route.substr(5));
             for (int st = 0; st < stages; ++st) rts.push_back(route_live(tk, std::atoll(ls[(size_t)st % ls.size()].c_str())));
@@ -854,7 +917,7 @@ int main(int argc, char** argv) {
                 calls.push_back(std::move(c));
             }
         for (auto& c : calls) { c.a.t = c.ts.data(); c.a.p = c.ps.data(); }
-        if (model == "main") std::printf("== tokens %lld (main model rows, %lld slots):", (long long)tk, (long long)(tk * kTopK));
+        if (model == "main" || g_ep) std::printf("== tokens %lld (main model rows, %lld slots of all ranks):", (long long)tk, (long long)(tk * kTopK));
         else std::printf("== tokens %lld (%lld sequences x %d):", (long long)tm, (long long)(tk / 5), g_keep > 0 && route == "synth" ? g_keep : 5);
         for (int st = 0; st < stages; ++st) std::printf(" stage %d live %lld experts, %lld slots, run max %lld;", st, (long long)rts[(size_t)st].experts, (long long)rts[(size_t)st].live, (long long)rts[(size_t)st].rmax);
         std::printf("\n");
@@ -882,7 +945,7 @@ int main(int argc, char** argv) {
                 if (f.on == -3 && outa8[i].empty()) outa8[i] = got;
                 if (f.on == -2 && outmx2[i].empty()) outmx2[i] = got;
                 if ((f.on == -7 || f.on == -8 || f.on == -9 || f.on == -10 || f.on == -11 || f.on == -12 || f.on == -13 || f.on == -14 || (f.on == 1 && (f.h >= 16384 || (f.h >= 1024 && f.h < 4096)))) && !outmx2[i].empty()) { vs_m2 += got != outmx2[i] ? 1 : 0; vs_m2_n++; }
-                if (f.on == -6 && !outa8[i].empty()) {
+                if ((f.on == -6 || f.xp > 0) && !outa8[i].empty()) {
                     const size_t nv = (size_t)(calls[i].rt.live * kProj[calls[i].p].N) * 2;
                     vs_a8 += std::memcmp(got.data(), outa8[i].data(), std::min(nv, got.size())) ? 1 : 0;
                     vs_a8_n++;

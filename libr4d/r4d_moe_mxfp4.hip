@@ -1075,6 +1075,11 @@ int table(const RadTensor* t, uint32_t dtype, int bits, long experts, long n, lo
  * (TP4 as well as TP8, past the rule's bounds), 2 never, 3 as 1 with the K256 x4 tiles whatever
  * K. For r4d_selftest --perfmx to measure the form where the rule does not take it. */
 int g_mx_small_pin = 0;
+/* Bench hook (DRAFTER round 236, the official DeepSeek MXFP4 release at expert parallel): from 512 routed rows, 1 = the
+ * GLM prefill form (32-row jobs of one expert, eight waves, a stage ahead) at any shape, 2 / 3 / 4 = the P64 form at
+ * BM32 BN64 K256 / BM64 BN64 K256 / BM64 BN128 K128 (staged output), all non-resident; 0 = the published dispatch
+ * (outside GLM's slices: the row-group form). Every form keeps the row-group form's per-element sequence (above). */
+int g_mx_prefill_pin = 0;
 int body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 9) return RAD_E_INVAL;
     const auto *aq = rad_arg_in(a, 0), *as = rad_arg_in(a, 1), *sorted = rad_arg_in(a, 4),
@@ -1145,6 +1150,23 @@ int body(const RadArgs* a, RadStream stream) {
      * against 1607); gate_up BM32 BN64 K256 up to 1536 tokens (768: 563 against 660), BM64 BN64
      * K256 up to 3072 (2048: 941 against 995), above BM64 BN128 K128 with the LDS output (4096:
      * 1715 against 1915). */
+    if (g_mx_prefill_pin >= 2 && m.T >= 512) {
+        const int f = g_mx_prefill_pin;
+        const long pbm = f == 2 ? 32 : 64, jobs = (m.T + pbm - 1) / pbm + m.experts;
+        if (jobs <= 65535) {
+            m.stage_out = f == 4;
+            m.out16 = (reinterpret_cast<uintptr_t>(y->data) & 15) == 0 && m.yr % 8 == 0;
+#define MX_P64P(BM, BN, SK, CT, R)                                                                 \
+    R4D_EMIT(stream, (moe_mxfp4_p64_kernel<BM, BN, SK, CT, R>),                                    \
+             dim3(((long)m.N + BN * CT - 1) / (BN * CT), jobs), dim3(256), 0,                      \
+             (const uint8_t*)aq->data, (const float*)as->data, w[0]->data, s[0]->data, w[1]->data, \
+             s[1]->data, (const int*)sorted->data, (const int*)off->data, (uint16_t*)y->data, m)
+            if (f == 2) return MX_P64P(32, 64, 256, 1, false);
+            if (f == 3) return MX_P64P(64, 64, 256, 1, false);
+            return MX_P64P(64, 128, 128, 1, false);
+#undef MX_P64P
+        }
+    }
     const bool resident = m.K <= 256, wide = m.T >= 24576;
     const long bm = wide || (!resident && m.T >= 12288) ? 64 : 32;
     if (tp8 && m.T >= (m.sorted_a ? 5760 : 769) && (m.T + bm - 1) / bm + m.experts <= 65535) {
@@ -1203,7 +1225,7 @@ int body(const RadArgs* a, RadStream stream) {
     }
     /* From 512 routed rows (past the expert-major band) the GLM prefill form at GLM's slices, in
      * jobs of 32 rows of one expert; elsewhere the row groups, 16 sorted rows a block. */
-    const bool pipe = glm_prefill && m.T >= 512;
+    const bool pipe = (glm_prefill || g_mx_prefill_pin == 1) && m.T >= 512;
     const int jobs = pipe ? (m.T + 31) / 32 + m.experts : (m.T + 15) / 16;
     if (jobs > 65535) return RAD_E_SHAPE;
     if (pipe)
@@ -1219,3 +1241,4 @@ int body(const RadArgs* a, RadStream stream) {
 }
 extern "C" int r4d_rad_moe_mxfp4(const RadArgs* a, RadStream stream) { return body(a, stream); }
 extern "C" void r4d_moe_mxfp4_pin_small(int form) { g_mx_small_pin = form; }
+extern "C" void r4d_moe_mxfp4_pin_prefill(int form) { g_mx_prefill_pin = form; }
