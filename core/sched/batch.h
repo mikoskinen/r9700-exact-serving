@@ -155,6 +155,29 @@ public:
      * the layout hash move. Unset (0): today's carve word for word. Both nodes of a pipeline must agree (the hash). */
     static int null_bt_env();
     bool null_bt_carved() const { return null_bt_; }
+    /* VRAM audit 26.11. track B, lever SBT (RADIANCE_STEP_BT_TOKENS=T tokens, > 0; at or past --max-model-len nothing is capped; read at every size_set:
+     * init() and device_bytes(); the SAME value on both nodes of a pipeline -- the layout hash carries it). A paged group's
+     * table region is carved for C = max(rows x P(T), max_blocks) entries instead of rows x max_blocks, P(T) the pitch
+     * bt_fits() gives a step whose rows all sit at <= T tokens of context (bt_slack() included): every step of rows at
+     * <= T tokens fits whole, ONE row of --max-model-len always fits, and a step with a longer row carries
+     * floor(C / its pitch) rows -- the scheduler's composition rule (Scheduler::bt_trim; bt_fits below). A group whose
+     * rows x max_blocks is already <= C (a window group) keeps today's carve. The kernels read the same tables at the
+     * same per-step pitch (block_table_pitch); only how many rows a step may carry beside a long one moves (rule A).
+     * Unset or 0: today's carve, ring, hash and build word for word. */
+    static int64_t bt_tokens_env();
+    bool bt_capped() const { return bt_capped_; }
+    /* The slack bt_fits(plan, kv, true) adds to every entry (tokens of reach and of table): a step's derived passes (the
+     * step issued ahead, the drafter's context / query / history passes) run the same sequences at most this far on. */
+    int64_t bt_slack() const { return max_tok_ + 128; }
+    /* The composition rule: every capped group's table region holds this plan's rows at the pitch build() would stage
+     * them at (inflated = with bt_slack() on every entry and the deployment's speculative window: the bound for the
+     * plan's derived passes; false = build()'s exact pitch). Always true when nothing is capped. */
+    bool bt_fits(const StepPlan& plan, const IKVManager& kv, bool inflated) const;
+    /* The last build's restaged block-table entries, in bytes (its payload: rows a new pitch or a moved sequence restages
+     * whole, else the appended entries) -- read by lever SBT's pricing test. */
+    int64_t last_payload_bytes() const { return pay_words_ * (int64_t)sizeof(int32_t); }
+    /* Entries a capped group's region holds, by group (R x max_blocks where the group is not capped). */
+    int64_t bt_cap_entries(size_t gi) const { return gi < set_.groups.size() ? set_.groups[gi].bt_cap : 0; }
 
     /* Build the batch for this step. The returned pointer stays valid for the next kOut - 1
      * calls and is shared by pointer across rank threads (spec §1). Null on a device failure,
@@ -244,6 +267,7 @@ private:
         /* The group's block tables on the card: max_seqs rows of this build's pitch, `bt_fix`
          * int32 into the table region. No host twin; a build stages only what changed. */
         int64_t     bt_fix = 0;
+        int64_t     bt_cap = 0;        /* lever SBT: entries the region holds (R x max_blocks unless capped) */
         int32_t*    d_bt   = nullptr;
         int32_t*    h_used = nullptr;  int32_t* d_used = nullptr;
         int32_t*    h_sidx = nullptr;  int32_t* d_sidx = nullptr;
@@ -373,6 +397,13 @@ private:
     int64_t max_tok_ = 0, max_seqs_ = 0, max_ctx_ = 0;
     int64_t bt_rows_ = 0;   /* tp8 loop D47: the block tables' rows (0: max_seqs_); bt_rows() */
     bool    null_bt_ = false;   /* tp8 loop D106: size_set carved handle 0's table one entry a row */
+    int64_t bt_tokens_ = 0;     /* lever SBT: RADIANCE_STEP_BT_TOKENS as size_set took it (0: unset) */
+    bool    bt_capped_ = false; /* lever SBT: a group's region is carved below R x max_blocks */
+    /* build()'s pitch arithmetic, shared with lever SBT's bt_fits / size_set so the rule and the build cannot drift:
+     * the longest table of a paged group over the plan's entries (a lane's window row: win_row), and the pitch of a
+     * group for a row reach (tokens) and that table length. */
+    int64_t table_need(const StepPlan& plan, const IKVManager& kv, size_t gi) const;
+    int64_t pitch_of(size_t gi, int64_t reach, int64_t need) const;
     /* Per KV group, 0 for a non-conv group. This and `h_convslot` only feed DeriveInput for the
      * `conv_state_index` derivation, which no plugin calls at present; conv kernels read
      * RadKVGroupBatch::state_index instead. Kept per group so the derivation is correct with more
