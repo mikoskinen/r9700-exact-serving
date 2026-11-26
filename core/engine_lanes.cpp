@@ -3498,7 +3498,10 @@ int Engine::lane_tail(int lane, const RadBatch* b, StepOut& so, std::vector<uint
  * sampler part (step_loop_lanes): the arena level and every buffer the model part wrote are the sampler's. */
 int Engine::lane_tail_model(int lane, const RadBatch* b) {
     lane_select(lane);
-    if (const int ps = prepare_release(b, /*switches=*/false); ps < 0) return ps;
+    prb_tail_rel_ = true;   /* lever PRB: a tail release */
+    const int ps0 = prepare_release(b, /*switches=*/false);
+    prb_tail_rel_ = false;
+    if (const int ps = ps0; ps < 0) return ps;
     pp_set_pass(lane, RAD_PP_PART_TAIL, 0, 0, 0, 0, pp_tband_of(lane));   /* tp8 loop D39: from t - j on a tail band step */
     issue_what_.store(kIssueModel, std::memory_order_release);
     step_batch_.store(b, std::memory_order_release);
@@ -3594,7 +3597,10 @@ int Engine::lane_head_seg(int lane, const RadBatch* b, int s0, int s1, bool firs
  * one goes with the sampler: lane_tail_issue from tail_seg0_) */
 int Engine::lane_tail_seg(int lane, const RadBatch* b, int s0, int s1) {
     lane_select(lane);
-    if (const int ps = prepare_release(b, /*switches=*/false); ps < 0) return ps;
+    prb_tail_rel_ = true;   /* lever PRB: a tail release */
+    const int ps0 = prepare_release(b, /*switches=*/false);
+    prb_tail_rel_ = false;
+    if (const int ps = ps0; ps < 0) return ps;
     pp_set_pass(lane, RAD_PP_PART_TAIL, s0, s1, 0, 0, pp_tband_of(lane));
     issue_what_.store(kIssueModel, std::memory_order_release);
     step_batch_.store(b, std::memory_order_release);
@@ -3723,7 +3729,10 @@ int Engine::lane_tail_issue(int lane, const RadBatch* b, StepOut& so, std::vecto
     /* The tail's release: the arena level and the follower pools for its rows, no switch change. tp8 dev 1b: its model
      * part went ahead (lane_tail_model), so this release issues the sampler alone, at the level that part set. */
     if (!model_done) {
-        if (const int ps = prepare_release(b, /*switches=*/false); ps < 0) return ps;
+        prb_tail_rel_ = true;   /* lever PRB: a tail release */
+        const int ps0 = prepare_release(b, /*switches=*/false);
+        prb_tail_rel_ = false;
+        if (const int ps = ps0; ps < 0) return ps;
         /* tp8 dev M9: the last of a BG step's tail segments (from boundary tail_seg0_ to the end) with its sampler */
         pp_set_pass(lane, RAD_PP_PART_TAIL, tail_seg0_, tail_seg0_ > 0 ? RAD_PP_SEG_END : 0, 0, 0, pp_tband_of(lane));   /* tp8 loop D39 */
         issue_what_.store(embedding_ ? kIssueModel : kIssueAll, std::memory_order_release);

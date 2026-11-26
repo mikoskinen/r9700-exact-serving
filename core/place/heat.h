@@ -351,6 +351,8 @@ public:
         return (Tier)tier_pub_.get((size_t)unit);
     }
     bool busy(int32_t unit) const { return busy_[(size_t)unit] != 0; }
+    /* Lever PRB: whether init() pinned the unit (--expert-pin-top or lever BLP): never a PRB victim. */
+    bool pinned(int32_t unit) const { return (size_t)unit < pinned_.size() && pinned_[(size_t)unit] != 0; }
 
     /* ---- the hot VRAM cache ----------------------------------------------
      *

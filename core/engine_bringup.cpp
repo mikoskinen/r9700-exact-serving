@@ -3860,6 +3860,11 @@ int Engine::load_weights() {
         MoverConfig mc{};
         mc.container_path = file_ ? cfg_.model : std::string();
         mc.turnover_slots = mover_turnover_from_env(hp);
+        /* Lever PRB (RADIANCE_PP_PRB=1 at start): every routed trunk class keeps host copies (Mover::prompt_swap). */
+        if (const char* e = std::getenv("RADIANCE_PP_PRB"); e && !std::strcmp(e, "1")) {
+            mc.trunk_keep = true;
+            mc.trunk_layers = r->program.meta.n_layers > 0 ? (int32_t)r->program.meta.n_layers : -1;
+        }
         /* Lever DL: RADIANCE_DRAFT_LEND set at start (any value; it is the switch's start value)
          * declares the drafter's lend. Only a block drafter: its experts run in its query pass alone
          * (deepseek41.cpp dsp_declare), while a serial head's history pass runs every step. */
@@ -5685,6 +5690,8 @@ int Engine::start() {
             RAD_INFO("RADIANCE_DRAFT_LEND: the drafter's slab cannot be lent on every rank (a static plan, "
                      "or no drafter class of its own); the lend stays off");
     }
+    /* Lever PRB (PREFILL TEAM 1126): the trunk classes' host copies, filled from the VRAM slots the load wrote. */
+    RAD_TRY(prb_bringup());
     /* Lever Z0-W: RADIANCE_DRAFT_LEND_WEIGHTS (any value declares it; 1 starts it on) -- the drafter's static
      * weights only its query pass reads, lent with the slab (Mover::draft_w_setup). The context pass (and so
      * every refill) reads dspark.fc, dspark.enc.output_norm and each block's attn_kv / attn_kv_a_norm: those

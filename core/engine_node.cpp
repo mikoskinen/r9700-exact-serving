@@ -3018,6 +3018,13 @@ int Engine::follower_loop() {
             if (l >= 0) end = l;
         }
         for (auto& r : ranks_) r->stager.set_layer_end(end);
+        /* Lever PRB: enter the prompt-resident body before a long prompt's first body pass (every rank parked). */
+        if (prb_mode_) {
+            if (const int pr = prb_follow(b, end, ahead); pr < 0) {
+                pp_link_->fail(fmt("the follower's lever PRB failed at step %d: %s", h.step, rad_strerror(pr)));
+                return fail_loop(pr);
+            }
+        }
         /* tp8 S6: the prefix hits' restores into this node's state groups and window pages, before the
          * pass, as the leader's step loop does on its own */
         if (h.n_ck > 0 && (st = pp_ck_apply(ckw.data(), h.n_ck, false)) < 0) {
@@ -3365,6 +3372,14 @@ int Engine::follower_loop() {
         if (cfg_.profile_ops && sstep > 0 && (sstep % prof_every) == 0) {
             RAD_INFO("follower: --profile-ops tables after step %d (lane %d; RADIANCE_PROFILE_EVERY=%d, tp8 dev D9)", sstep, lane, prof_every);
             for (auto& rk : ranks_) rk->ctx.dump_profile();
+        }
+        /* Lever PRB: behind the prompt's pass through the cone, the body leaves and the cone's units come back (the ranks
+         * are parked; the copies wait on an event behind the pass just issued). */
+        if (prb_mode_ && prb_exit_now_) {
+            if (const int pr = prb_leave("behind the follower's last pass"); pr < 0) {
+                pp_link_->fail(fmt("the follower's lever PRB failed behind step %d: %s", sstep, rad_strerror(pr)));
+                return fail_loop(pr);
+            }
         }
         return RAD_OK;
     };

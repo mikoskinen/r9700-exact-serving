@@ -479,6 +479,29 @@ private:
     /* The PSK plan psk_release handed the plugin for the step being released, for the follower. */
     bool       psk_last_valid_ = false;
     int64_t    psk_last_dec_ = 0;
+    /* Lever PRB (PREFILL TEAM 1126 build round 1, RADIANCE_PP_PRB=1 at start): the prompt-resident body. While a lone prompt
+     * has PSK body passes left (at least RADIANCE_PP_PRB_ROWS rows still to come), every rank of this node holds the routed
+     * units of the layers below prb_layers_ in its slab: entered with one bulk Mover::prompt_swap (the coldest non-body
+     * trunk units drop to their host copies, the body's pooled units are copied into their slots), left with the reverse
+     * swap behind the prompt's last body pass (leader: at the last chunk's tail release, so the tail layers' units land
+     * while the follower runs; follower: behind its last pass). Heat swaps are held meanwhile. Placement only. */
+    int        prb_mode_ = 0;
+    int64_t    prb_rows_ = 8192, prb_min_tok_ = 2048;
+    int32_t    prb_layers_ = 0;
+    int32_t    prb_end_ = INT32_MAX;     /* psk_release's pass end for the release being prepared */
+    bool       prb_on_ = false;
+    int        prb_exit_step_ = -1;      /* leader: the step whose tail release leaves */
+    bool       prb_tail_rel_ = false;    /* leader: set by the lane tail releases around prepare_release */
+    bool       prb_exit_now_ = false;    /* follower: leave behind the pass just issued */
+    uint64_t   prb_last_ns_ = 0, prb_enter_ns_ = 0;
+    struct PrbAcc { int64_t enters = 0, exits = 0, units_in = 0, units_out = 0, bytes_in = 0, bytes_out = 0, skips = 0;
+                    double ms_in = 0, ms_out = 0; } prb_acc_;
+    int        prb_bringup();
+    int        prb_release(const RadBatch* b, bool switches);
+    int        prb_follow(const RadBatch* b, int32_t end, const std::vector<int32_t>& ahead);
+    int        prb_enter(const RadBatch* b, int64_t ahead);
+    int        prb_leave(const char* why);
+    int        prb_tick_settle();
     /* Review F2 / F3: the follower's count of the leader's switch requests it took (fn4::follow);
      * the leader's ask of the follower (fn4::set_peer_check), one at a time. */
     uint32_t   pp_fn4_taken_[256] = {};

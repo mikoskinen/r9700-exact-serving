@@ -67,6 +67,9 @@ struct Engine::Rank {
     std::vector<HeatStepRows> heat_steps;
     /* Trunk steps in a row whose pass the prefill stager did not arm (Engine::tiering_dispatch). */
     int unstaged_steps = 0;
+    /* Lever PRB (PREFILL TEAM 1126): the body units this rank promoted for the prompt in flight (dropped at exit) and the
+     * victims they displaced (restored at exit); both empty while PRB is off. */
+    std::vector<int32_t> prb_in, prb_out;
     KVManager kv;
     PrefixCache prefix;
     /* Idle session tiers (spec 7.3). Rank 0 owns the policy and session index, since a

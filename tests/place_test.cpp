@@ -3073,6 +3073,145 @@ struct DraftLendRig {
 };
 }  /* namespace */
 
+/* ---- lever PRB (PREFILL TEAM 1126 build round 1): the prompt-resident body. Four trunk layers of eight 1 MiB experts, a
+ * budget that holds about half of them; MoverConfig::trunk_keep gives every unit a host copy. prompt_swap moves the pooled
+ * units of layer 0 into the slots of resident units of layers 1-3 and back: every unit's bytes stay its own
+ * wherever it is published, no two units share a byte, the host pool is never written, and the swap back returns the very
+ * residency the prompt found -- twenty times over, with the compute stream busy across every swap. */
+namespace {
+struct PrbRig {
+    static constexpr int kL = 4, kE = 8, kB = 1;
+    Fixture     f;
+    Plan        plan;
+    Config      cfg;
+    HeatEngine  h;
+    Mover       m;
+    RadStream   compute = nullptr;
+    ComputeWork work;
+    std::vector<int32_t> units;
+    std::vector<std::vector<uint8_t>> want;
+    PrbRig() {
+        for (int l = 0; l < kL; ++l) {
+            std::vector<rad_weight> g;
+            for (int e = 0; e < kE; ++e)
+                g.push_back(f.weight("blk." + std::to_string(l) + ".ffn_gate_exps." + std::to_string(e) + ".weight",
+                                     1 * MiB, RAD_ACCESS_CONDITIONAL, l, e));
+            f.op("moe" + std::to_string(l), g, false);
+        }
+        cfg = base_config();
+        cfg.placement = "expert_tiered";
+        cfg.vram_weights_mib = 20;
+        cfg.host_pool_mib = 64;
+        std::vector<RadFileProfile> prof;
+        for (int l = 0; l < kL; ++l)
+            for (int e = 0; e < kE; ++e) prof.push_back(RadFileProfile{l, e, 0.1f - 0.01f * (float)e, 0.0f});
+        PlannerInput in{&f.prog, &cfg, 0, 1, prof.data(), (int64_t)prof.size()};
+        (void)Planner(in).plan(&plan);
+    }
+    ~PrbRig() { if (compute) { rad_stream_sync(compute); rad_stream_destroy(compute); } }
+    char* addr(int32_t u) {
+        const MoveUnit& mu = plan.units[(size_t)u];
+        return (char*)m.residency()->lookup(mu.weights.front())->ptr - mu.offset.front();
+    }
+    int build(bool keep = true) {
+        HeatParams hp;
+        RAD_TRY(h.init(plan, hp));
+        MoverConfig mc;
+        mc.turnover_slots = 0;
+        mc.trunk_keep = keep;
+        mc.trunk_layers = kL;
+        RAD_TRY(m.init(f.prog, plan, mc));
+        RAD_TRY(rad_stream_create(&compute, 0));
+        RAD_TRY(m.bind_compute_stream(compute));
+        want.assign(plan.units.size(), {});
+        for (int32_t u = 0; u < (int32_t)plan.units.size(); ++u) {
+            const MoveUnit& mu = plan.units[(size_t)u];
+            if (mu.expert < 0) continue;
+            units.push_back(u);
+            want[(size_t)u].resize((size_t)mu.bytes);
+            for (size_t i = 0; i < want[(size_t)u].size(); ++i) want[(size_t)u][i] = (uint8_t)(u * 131 + i * 7 + (i >> 12));
+            RAD_TRY(rad_memcpy_async(addr(u), want[(size_t)u].data(), mu.bytes, compute));
+        }
+        RAD_TRY(rad_stream_sync(compute));
+        return m.prb_keep_setup();
+    }
+    bool bytes_ok() {
+        rad_stream_sync(compute);
+        rad_stream_sync(m.transfer_stream());
+        for (int32_t u : units)
+            if (std::memcmp(addr(u), want[(size_t)u].data(), want[(size_t)u].size()) != 0) return false;
+        return true;
+    }
+    bool disjoint() {
+        std::vector<std::pair<const char*, const char*>> sp;
+        for (int32_t u : units) sp.emplace_back(addr(u), addr(u) + plan.units[(size_t)u].bytes);
+        std::sort(sp.begin(), sp.end());
+        for (size_t i = 1; i < sp.size(); ++i)
+            if (sp[i].first < sp[i - 1].second) return false;
+        return true;
+    }
+    std::vector<uint8_t> resident() {
+        std::vector<uint8_t> r(plan.units.size(), 0);
+        for (int32_t u : units) r[(size_t)u] = h.tier(u) == Tier::VRAM ? 1 : 0;
+        return r;
+    }
+};
+}  /* namespace */
+
+TEST(lever_prb_prompt_swap_moves_the_body_in_and_back_by_address) {
+    PrbRig r;
+    REQUIRE(r.plan.dynamic);
+    CHECK_OK(r.build());
+    REQUIRE(r.m.prb_keep());
+    CHECK(r.bytes_ok());
+    const std::vector<uint8_t> before = r.resident();
+    std::vector<int32_t> body_pooled, other_res;
+    for (int32_t u : r.units) {
+        const MoveUnit& mu = r.plan.units[(size_t)u];
+        if (mu.layer < PrbRig::kB && r.m.prb_pooled(u)) body_pooled.push_back(u);
+        if (mu.layer >= PrbRig::kB && r.m.prb_resident(u)) other_res.push_back(u);
+    }
+    REQUIRE(!body_pooled.empty());
+    REQUIRE(other_res.size() >= body_pooled.size());
+    /* the host copies: every resident unit's pool bytes are its own */
+    for (int k = 0; k < 20; ++k) {
+        r.work.run(r.compute);   /* readers in flight across the swap */
+        int64_t placed = 0, bytes = 0;
+        std::vector<int32_t> out(other_res.begin(), other_res.begin() + (ptrdiff_t)body_pooled.size());
+        CHECK_OK(r.m.prompt_swap(body_pooled, out, &r.h, &placed, &bytes));
+        CHECK_EQ(placed, (int64_t)body_pooled.size());
+        CHECK_EQ(bytes, (int64_t)body_pooled.size() * (int64_t)MiB);
+        for (int32_t u : body_pooled) CHECK(r.m.prb_resident(u));
+        for (int32_t u : body_pooled) CHECK(r.h.tier(u) == Tier::VRAM);
+        for (int32_t u : out) CHECK(r.m.prb_pooled(u));
+        for (int32_t u : r.units)
+            if (r.plan.units[(size_t)u].layer < PrbRig::kB) CHECK(r.h.tier(u) == Tier::VRAM);   /* the whole body is on the card */
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+        r.m.prb_settle();
+        r.work.run(r.compute);
+        CHECK_OK(r.m.prompt_swap(out, body_pooled, &r.h, &placed, &bytes));
+        CHECK_EQ(placed, (int64_t)out.size());
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+        r.m.prb_settle();
+        CHECK(r.resident() == before);   /* the residency the prompt found */
+    }
+}
+
+TEST(lever_prb_without_trunk_keep_refuses_and_moves_nothing) {
+    PrbRig r;
+    REQUIRE(r.plan.dynamic);
+    CHECK_OK(r.build(false));
+    CHECK(!r.m.prb_keep());
+    const std::vector<uint8_t> before = r.resident();
+    int64_t placed = -1, bytes = -1;
+    CHECK(r.m.prompt_swap({0}, {1}, &r.h, &placed, &bytes) == RAD_E_STATE);
+    CHECK_EQ(placed, (int64_t)0);
+    CHECK(r.resident() == before);
+    CHECK(r.bytes_ok());
+}
+
 TEST(the_drafters_slab_is_lent_to_the_trunk_and_taken_back_by_address) {
     DraftLendRig r;
     REQUIRE(r.plan.dynamic);

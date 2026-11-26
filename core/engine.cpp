@@ -608,7 +608,9 @@ void Engine::tiering_dispatch(Rank& r, int step) {
      * transfer stream, and the turnover slots are filled for it (below). Histograms are still
      * credited; the next unstaged step swaps on them. */
     std::vector<Swap> swaps;
-    if (!r.stager.staged() && r.heat.step(&swaps) < 0) return;
+    /* Lever PRB: no heat swap while the prompt-resident body holds the slab (the units it moved are settled here). */
+    if (prb_mode_) r.mover.prb_settle();
+    if (!r.stager.staged() && !prb_on_ && r.heat.step(&swaps) < 0) return;
     for (const Swap& s : swaps) {
         /* Contract: every proposed unit is busy until `issue` takes it or `abandon` returns it;
          * a dropped proposal stays busy forever. */
@@ -933,6 +935,10 @@ int Engine::prepare_release(const RadBatch* b, bool switches) {
     /* The arena level, recalling lent arena memory if this step needs it. Every rank thread is
      * parked, so the level can change and a recall can drain both streams. */
     if (const int as = arena_step(b); as < 0) return as;
+    /* Lever PRB: enter or leave the prompt-resident body (every rank thread is parked). */
+    if (prb_mode_) {
+        if (const int pr = prb_release(b, switches); pr < 0) return pr;
+    }
     sahb_note();
     if (pph_rm_) pph_rm_[PostPhases::kRArena] = rad_mono_ns();   /* tp8 loop D78 */
     /* Grow the followers' pools to match rank 0's before the step's block table is used:
@@ -1155,6 +1161,7 @@ void Engine::psk_release(const RadBatch* b) {
                      psk_ahead_.empty() ? 0 : psk_ahead_[0], (long long)dec, l);
     }
     for (auto& r : ranks_) r->stager.set_layer_end(end);
+    prb_end_ = end;   /* lever PRB: this release's pass end */
     /* lever PSK's live counters (/stats "psk"): rank 0's stager counts what its armed passes did not stage */
     if (psk_planned_ > 0)
         fn4::note_psk_engine(psk_planned_, psk_cut_passes_, ranks_.empty() ? 0 : ranks_[0]->stager.layers_skipped());
@@ -4757,6 +4764,208 @@ int Engine::run_server() {
     watcher.join();
     if (live) live->stop();
     return rc;
+}
+
+/* ------------------------------------------------------------------ lever PRB (PREFILL TEAM 1126 build round 1)
+ *
+ * The prompt-resident body (engine.h prb_mode_). Measured premise (tp8 START 36, lever BLP = the body pinned all the time):
+ * cold 64k 5.67 s vs 8.09 s, but c16 decode -36 %, because the pinned body keeps the tail / cone layers off the card at decode.
+ * PRB holds the body only while a long prompt has body passes left. Rule B: placement only (a GEMM reads the release's
+ * bytes from another address), nothing is written into a pool slot (every trunk unit keeps its host copy), and every slot
+ * reuse is ordered behind an event on the compute stream (Mover::prompt_swap). */
+static int64_t prb_env_i64(const char* name, int64_t dflt) {
+    const char* e = std::getenv(name);
+    if (!e || !*e) return dflt;
+    char* end = nullptr;
+    const long long v = std::strtoll(e, &end, 10);
+    return end && *end == 0 && v >= 0 ? (int64_t)v : dflt;
+}
+
+int Engine::prb_bringup() {
+    prb_mode_ = 0;
+    const char* e = std::getenv("RADIANCE_PP_PRB");
+    if (!e || !*e || !std::strcmp(e, "0")) return RAD_OK;
+    if (std::strcmp(e, "1") != 0) {
+        RAD_WARN("RADIANCE_PP_PRB=%s is not 0 or 1; lever PRB stays off", e);
+        return RAD_OK;
+    }
+    bool all = !ranks_.empty();
+    int64_t keep = 0;
+    for (auto& r : ranks_) {
+        if (!r->heat.enabled() || !r->plan.dynamic) { all = false; continue; }
+        RAD_TRY(rad_dev_set(r->device));
+        LogRank lr(r->index);
+        RAD_TRY(r->mover.prb_keep_setup());
+        all = all && r->mover.prb_keep();
+        keep += r->mover.prb_keep_bytes();
+    }
+    if (!ranks_.empty()) (void)rad_dev_set(ranks_[0]->device);
+    if (!all) {
+        RAD_WARN("RADIANCE_PP_PRB=1: lever PRB needs a dynamic plan with the heat engine on every rank and a trunk class "
+                 "on each; it stays off");
+        return RAD_OK;
+    }
+    const int64_t body_default = prb_env_i64("RADIANCE_PLACE_BODY_LAYERS", 20);
+    prb_layers_ = (int32_t)prb_env_i64("RADIANCE_PP_PRB_LAYERS", body_default > 0 ? body_default : 20);
+    prb_rows_ = prb_env_i64("RADIANCE_PP_PRB_ROWS", 8192);
+    prb_min_tok_ = prb_env_i64("RADIANCE_PP_PRB_MIN", 2048);
+    prb_mode_ = 1;
+    RAD_INFO("lever PRB (RADIANCE_PP_PRB=1, PREFILL TEAM 1126): the routed units of layers below %d are held in the slab "
+             "while a lone prompt has PSK body passes and >= %lld rows to come (passes of >= %lld rows); every trunk class "
+             "keeps host copies (%s pinned, outside --host-pool-mib, all ranks); heat swaps are held meanwhile",
+             (int)prb_layers_, (long long)prb_rows_, (long long)prb_min_tok_, humanb(keep).c_str());
+    return RAD_OK;
+}
+
+int Engine::prb_enter(const RadBatch* b, int64_t ahead) {
+    const uint64_t t0 = rad_mono_ns();
+    const int32_t nl = meta_.n_layers > 0 ? (int32_t)meta_.n_layers : INT32_MAX;
+    int64_t n_in = 0, n_out = 0, nb = 0, want_in = 0;
+    for (auto& rp : ranks_) {
+        Rank& r = *rp;
+        if (rad_dev_set(r.device) < 0) return RAD_E_DEVICE;
+        r.mover.prb_settle();
+        r.prb_in.clear();
+        r.prb_out.clear();
+        const Plan& P = r.plan;
+        /* The body's pooled units, layer by layer (a body that does not fit keeps its first layers). */
+        std::vector<int32_t> in;
+        struct V { float h; int32_t u; };
+        std::vector<V> vic;
+        std::map<int32_t, int64_t> need;   /* class -> in units */
+        for (int32_t u = 0; u < (int32_t)P.units.size(); ++u) {
+            const MoveUnit& mu = P.units[(size_t)u];
+            if (mu.expert < 0 || mu.draft_head || !mu.movable || mu.layer < 0 || mu.layer >= nl) continue;
+            if (r.heat.busy(u)) continue;
+            if (mu.layer < prb_layers_) {
+                if (r.mover.prb_pooled(u)) { in.push_back(u); ++need[mu.slab_class]; }
+            } else if (!r.heat.pinned(u) && r.mover.prb_resident(u)) {
+                vic.push_back(V{ r.heat.heat(u), u });
+            }
+        }
+        std::stable_sort(in.begin(), in.end(), [&](int32_t a, int32_t c) {
+            const MoveUnit& ma = P.units[(size_t)a];
+            const MoveUnit& mc = P.units[(size_t)c];
+            return ma.layer != mc.layer ? ma.layer < mc.layer : a < c;
+        });
+        std::stable_sort(vic.begin(), vic.end(), [](const V& a, const V& c) { return a.h < c.h; });
+        std::vector<int32_t> out;
+        for (const V& v : vic) {
+            auto it = need.find(P.units[(size_t)v.u].slab_class);
+            if (it == need.end() || it->second <= 0) continue;
+            --it->second;
+            out.push_back(v.u);
+        }
+        want_in += (int64_t)in.size();
+        int64_t placed = 0, bytes = 0;
+        RAD_TRY(r.mover.prompt_swap(in, out, &r.heat, &placed, &bytes));
+        for (int32_t u : in) if (r.mover.prb_resident(u)) r.prb_in.push_back(u);
+        for (int32_t u : out) if (r.mover.prb_pooled(u)) r.prb_out.push_back(u);
+        n_in += placed;
+        n_out += (int64_t)r.prb_out.size();
+        nb += bytes;
+    }
+    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    prb_on_ = true;
+    prb_exit_step_ = -1;
+    prb_exit_now_ = false;
+    prb_last_ns_ = prb_enter_ns_ = rad_mono_ns();
+    const double ms = (double)(prb_last_ns_ - t0) * 1e-6;
+    ++prb_acc_.enters;
+    prb_acc_.units_in += n_in;
+    prb_acc_.bytes_in += nb;
+    prb_acc_.ms_in += ms;
+    if (n_in < want_in) prb_acc_.skips += want_in - n_in;
+    RAD_INFO("lever PRB: ENTER at step %d (%lld rows, %lld still to come): %lld of %lld pooled body units of layers < %d "
+             "copied in over all ranks (%s), %lld non-body units dropped to their host copies; issued in %.2f ms",
+             b ? b->step : -1, b ? (long long)b->n_tok : 0LL, (long long)ahead, (long long)n_in, (long long)want_in,
+             (int)prb_layers_, humanb(nb).c_str(), (long long)n_out, ms);
+    return RAD_OK;
+}
+
+int Engine::prb_leave(const char* why) {
+    if (!prb_on_) return RAD_OK;
+    const uint64_t t0 = rad_mono_ns();
+    int64_t n_back = 0, n_drop = 0, nb = 0;
+    for (auto& rp : ranks_) {
+        Rank& r = *rp;
+        if (rad_dev_set(r.device) < 0) return RAD_E_DEVICE;
+        r.mover.prb_settle();
+        /* The victims back by layer, the lowest first (the leader's tail and the follower's cone read them in that order). */
+        std::vector<int32_t> back = r.prb_out;
+        const Plan& P = r.plan;
+        std::stable_sort(back.begin(), back.end(), [&](int32_t a, int32_t c) {
+            return P.units[(size_t)a].layer < P.units[(size_t)c].layer;
+        });
+        int64_t placed = 0, bytes = 0;
+        RAD_TRY(r.mover.prompt_swap(back, r.prb_in, &r.heat, &placed, &bytes));
+        n_back += placed;
+        n_drop += (int64_t)r.prb_in.size();
+        nb += bytes;
+        r.prb_in.clear();
+        r.prb_out.clear();
+    }
+    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    const uint64_t now = rad_mono_ns();
+    const double ms = (double)(now - t0) * 1e-6;
+    ++prb_acc_.exits;
+    prb_acc_.units_out += n_back;
+    prb_acc_.bytes_out += nb;
+    prb_acc_.ms_out += ms;
+    RAD_INFO("lever PRB: LEAVE (%s) after %.1f s: %lld body units dropped to their host copies, %lld units restored (%s); "
+             "issued in %.2f ms; so far %lld entries, %lld exits, %lld units in / %lld back, %lld body units left pooled",
+             why, (double)(now - prb_enter_ns_) * 1e-9, (long long)n_drop, (long long)n_back, humanb(nb).c_str(), ms,
+             (long long)prb_acc_.enters, (long long)prb_acc_.exits, (long long)prb_acc_.units_in,
+             (long long)prb_acc_.units_out, (long long)prb_acc_.skips);
+    prb_on_ = false;
+    prb_exit_step_ = -1;
+    prb_exit_now_ = false;
+    return RAD_OK;
+}
+
+/* Leader, from prepare_release (every rank parked). Head releases (switches) decide; the tail release of the step that
+ * ran the prompt's last chunk leaves, so the tail layers' units land while the follower runs its last pass. */
+int Engine::prb_release(const RadBatch* b, bool switches) {
+    if (!b || b->draft_pass != 0) return RAD_OK;
+    const uint64_t now = rad_mono_ns();
+    if (prb_on_ && !switches && prb_tail_rel_ && prb_exit_step_ >= 0 && b->step == prb_exit_step_)
+        return prb_leave("the last chunk's tail release");
+    if (!switches) return RAD_OK;
+    const bool has_pf = b->n_tok > b->n_tok_decode;
+    const int32_t nl = meta_.n_layers > 0 ? (int32_t)meta_.n_layers : INT32_MAX;
+    const bool body = has_pf && psk_last_valid_ && prb_end_ < nl;
+    int64_t ahead = 0;
+    for (int32_t a : psk_ahead_) ahead = std::max<int64_t>(ahead, a);
+    if (prb_on_) {
+        if (body) { prb_last_ns_ = now; return RAD_OK; }
+        if (has_pf) { prb_exit_step_ = b->step; return RAD_OK; }   /* a prefill pass past the body: leave at its tail */
+        /* No body pass for 3 s (an aborted prompt, a stalled lane): leave now. */
+        if (now - prb_last_ns_ > 3000000000ull && prb_exit_step_ < 0) return prb_leave("no body pass for 3 s");
+        return RAD_OK;
+    }
+    if (body && b->n_tok_decode == 0 && b->n_tok >= prb_min_tok_ && ahead >= prb_rows_) {
+        return prb_enter(b, ahead);
+    }
+    return RAD_OK;
+}
+
+/* Follower, per frame before its pass is issued (every rank parked). */
+int Engine::prb_follow(const RadBatch* b, int32_t end, const std::vector<int32_t>& ahead) {
+    if (!prb_mode_ || !b || b->draft_pass != 0) return RAD_OK;
+    const uint64_t now = rad_mono_ns();
+    const bool has_pf = b->n_tok > b->n_tok_decode;
+    const int32_t nl = meta_.n_layers > 0 ? (int32_t)meta_.n_layers : INT32_MAX;
+    const bool body = has_pf && end < nl;
+    int64_t more = 0;
+    for (int32_t a : ahead) more = std::max<int64_t>(more, a);
+    if (prb_on_) {
+        if (body) { prb_last_ns_ = now; return RAD_OK; }
+        if (has_pf) { prb_exit_now_ = true; return RAD_OK; }   /* the pass through the cone: leave behind it */
+        if (now - prb_last_ns_ > 3000000000ull) return prb_leave("no body pass for 3 s");
+        return RAD_OK;
+    }
+    if (body && b->n_tok_decode == 0 && b->n_tok >= prb_min_tok_ && more >= prb_rows_) return prb_enter(b, more);
+    return RAD_OK;
 }
 
 }  /* namespace rad */

@@ -326,6 +326,12 @@ struct MoverConfig {
      * classes hold nothing else -- keep a pinned host copy beside their VRAM slot, so their slab can
      * be lent to the trunk while the drafter does not run. -1 (the default): none, today's mover. */
     int32_t draft_keep_from = -1;
+
+    /* Lever PRB (RADIANCE_PP_PRB=1 at start): every routed TRUNK class (all its units routed experts of layers
+     * below trunk_layers, none a draft head's) keeps a pinned host copy of every unit (Mover::prb_keep_setup,
+     * Mover::prompt_swap). false (the default): today's mover. */
+    bool    trunk_keep = false;
+    int32_t trunk_layers = -1;
 };
 
 /* ------------------------------------------------------------------ the loan */
@@ -695,6 +701,37 @@ public:
     /* The drafter's first layer (the lowest layer of its expert units, lever DL's), or -1 without one. */
     int32_t  draft_first_layer() const;
 
+    /* ---- lever PRB (PREFILL TEAM 1126 build round 1): the prompt-resident body --------------------
+     *
+     * MoverConfig::trunk_keep: every routed trunk class keeps a pinned host copy of every unit wherever it sits
+     * (ClassPools::tkeep; the same pool form as lever DL's drafter classes: one mapped allocation of the mover's
+     * own, outside --host-pool-mib, the plan's pooled units loaded into it, the resident ones' copies filled
+     * from VRAM by prb_keep_setup). A demotion of such a unit is then always a copyless drop and a promotion
+     * keeps its pool slot, so a whole set of units can leave the card by a change of address.
+     *
+     * prompt_swap(in, out): ONE bulk exchange, with the rank parked or on its own thread between passes:
+     * every unit of `out` (resident, settled, in a budgeted slot) drops to its host copy (republished at once:
+     * work issued from here on reads it in place), and the units of `in` (pooled, settled, same class) are
+     * copied into the freed slots on the transfer stream behind an event recorded on the compute stream now
+     * (so no kernel issued before still reads a freed slot when its new bytes land). The copies go in the
+     * order given, one event a `layer_of(in[k])` change; every unit is published at its slot with its
+     * layer's event (Residency::begin_transfer), so the first kernel reading it waits for its own layer's
+     * bytes only, and settled by prb_settle() once the event has passed. Pairs are made within a class;
+     * an `in` unit with no `out` slot of its class left stays pooled (counted in *placed). No move record,
+     * no quarantine: the event orders the slot reuse. Placement only -- a GEMM reads the same bytes at
+     * another address. Returns RAD_E_STATE unless trunk_keep made the classes keep their copies. */
+    int      prb_keep_setup();
+    bool     prb_keep() const { return tk_ready_; }
+    int      prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t>& out, HeatEngine* heat,
+                         int64_t* placed, int64_t* bytes);
+    /* Settles the units of every layer event that has passed (Residency::settle); call between passes. */
+    void     prb_settle();
+    /* For the controller: a unit's class keeps host copies, it is resident in a budgeted slot / pooled, and no
+     * copy is in flight for it. */
+    bool     prb_resident(int32_t u) const;
+    bool     prb_pooled(int32_t u) const;
+    int64_t  prb_keep_bytes() const { return tk_keep_bytes_; }
+
     /* Where a unit's bytes are right now, as a device-visible address, or null for a file-tier
      * unit that has not been staged. */
     void* unit_base(int32_t unit) const;
@@ -898,6 +935,9 @@ private:
          * allocated by the mover itself (keep_base), outside the budget. */
         bool     keep = false;
         void*    keep_base = nullptr;
+        /* Lever PRB (MoverConfig::trunk_keep): a trunk class whose units keep their host copy wherever they sit, in
+         * the same mover-owned pool form as `keep` (keep_base); lever DL's lend logic does not see it. */
+        bool     tkeep = false;
         std::vector<char*>   flex_ptr;
         /* One slab segment per lender that carved slots for this class. `need[i]` is the loan,
          * in the lender's measure, that covers the segment's i-th slot; ascending. */
@@ -1055,6 +1095,15 @@ private:
     std::vector<int32_t>  dl_units_;        /* the drafter's units */
     std::vector<int32_t>  dl_classes_;      /* the classes they make up, keep set */
     int64_t               dl_slab_bytes_ = 0, dl_keep_bytes_ = 0;
+    /* Lever PRB: the trunk-keep classes and units, the host copies' bytes, and the bulk swap's layer events (a ring
+     * reused once every event of it has passed; prb_settle settles each layer's weights behind its event). */
+    std::vector<int32_t>  tk_classes_, tk_units_;
+    bool                  tk_ready_ = false;
+    int64_t               tk_keep_bytes_ = 0;
+    struct PrbLayerEv { RadEvent ev = nullptr; bool live = false; std::vector<int32_t> units; };
+    std::vector<PrbLayerEv> prb_ev_;
+    RadEvent              prb_gate_ = nullptr;
+    std::vector<RadEvent> prb_pending_;   /* a unit's PRB copy event until prb_settle saw it pass (republish keeps it) */
     /* Lever Z0-W (draft_w_setup). */
     struct DwStretch { char* dev = nullptr; int64_t bytes = 0; void* host = nullptr; };
     std::vector<DwStretch> dw_;

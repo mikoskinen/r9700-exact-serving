@@ -205,6 +205,45 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         }
     }
 
+    /* ---- lever PRB: every routed trunk class keeps a host copy of every unit (MoverConfig::trunk_keep) ---------
+     *
+     * A class is the trunk's when every unit in it is a routed expert unit of a trunk layer (below trunk_layers, not a
+     * draft head's) that sits in a slab slot or the pinned pool; lever DL's drafter classes stay its own. Its units
+     * resident in VRAM get a pool slot past the plan's pooled ones, filled from their VRAM slots by prb_keep_setup;
+     * promotions keep it (promote_to), so every demotion is a copyless drop. The pool is allocated as lever DL's
+     * (keep_base, outside --host-pool-mib); the plan stays today's. */
+    tk_classes_.clear();
+    tk_units_.clear();
+    tk_ready_ = false;
+    tk_keep_bytes_ = 0;
+    prb_pending_.clear();
+    if (cfg.trunk_keep && plan.dynamic) {
+        prb_pending_.assign(plan.units.size(), nullptr);
+        const size_t nc = plan.classes.size();
+        std::vector<int64_t> trunk(nc, 0), other(nc, 0);
+        for (const MoveUnit& mu : plan.units) {
+            if (mu.slab_class < 0) continue;
+            const bool t = mu.expert >= 0 && !mu.draft_head && mu.layer >= 0 && !mu.host_forced &&
+                           (cfg.trunk_layers < 0 || mu.layer < cfg.trunk_layers) &&
+                           (mu.tier == Tier::HostPinned || (mu.tier == Tier::VRAM && mu.slab_slot >= 0));
+            ++(t ? trunk : other)[(size_t)mu.slab_class];
+        }
+        for (size_t c = 0; c < nc; ++c)
+            if (trunk[c] > 0 && other[c] == 0 && !pools_[c].keep) {
+                pools_[c].tkeep = true;
+                tk_classes_.push_back((int32_t)c);
+            }
+        for (size_t u = 0; u < plan.units.size(); ++u) {
+            const MoveUnit& mu = plan.units[u];
+            if (mu.slab_class < 0 || !pools_[(size_t)mu.slab_class].tkeep) continue;
+            tk_units_.push_back((int32_t)u);
+            if (mu.tier != Tier::VRAM) continue;
+            const size_t c = (size_t)mu.slab_class;
+            unit_[u].pool_slot = n_pool[c] + n_keep[c]++;
+            pool_layer_[c].push_back(mu.layer);
+        }
+    }
+
     /* ---- allocate ------------------------------------------------------------------------- */
     int64_t total_shadow = 0, total_turn = 0, total_slab = 0, total_pool = 0;
     for (size_t c = 0; c < plan.classes.size(); ++c) {
@@ -249,7 +288,7 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         total_shadow += shadow + sc.n_stage;
 
         cp.pool.init(n_pool[c] + n_keep[c], sc.stride);
-        if (cp.keep && n_pool[c] + n_keep[c] > 0) {
+        if ((cp.keep || cp.tkeep) && n_pool[c] + n_keep[c] > 0) {
             /* Lever DL: the drafter's pool, its planned pooled units and the host copies, in one
              * mapped allocation of the mover's own. Outside --host-pool-mib on purpose: charged to
              * the budget it would change the split (the expert floor counts the pool's room), and
@@ -270,7 +309,7 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
                          "it zero-copy would fault", sc.name.c_str());
                 cp.pool_dev = cp.pool_base;
             }
-            dl_keep_bytes_ += n_keep[c] * sc.stride;
+            (cp.tkeep ? tk_keep_bytes_ : dl_keep_bytes_) += n_keep[c] * sc.stride;
         } else if (n_pool[c] > 0) {
             cp.pool_base = reserve(sc.name.c_str(), n_pool[c] * sc.stride, RAD_MEM_HOST_PINNED);
             if (!cp.pool_base) {
@@ -518,8 +557,12 @@ void* Mover::unit_base(int32_t unit) const {
 void Mover::republish(int32_t unit) {
     const MoveUnit& mu = plan_->units[(size_t)unit];
     char* base = (char*)unit_base(unit);
+    /* Lever PRB: a unit prompt_swap copied into its slot keeps waiting on that copy's event until prb_settle saw it pass,
+     * whoever republishes it meanwhile (the stager's retire of a ring copy made before the swap). */
+    RadEvent ready = nullptr;
+    if ((size_t)unit < prb_pending_.size() && unit_[(size_t)unit].slab_slot >= 0) ready = prb_pending_[(size_t)unit];
     for (size_t i = 0; i < mu.weights.size(); ++i)
-        res_.publish(mu.weights[i], base ? base + mu.offset[i] : nullptr);
+        res_.begin_transfer(mu.weights[i], base ? base + mu.offset[i] : nullptr, ready);
 }
 
 /* Whether a copy into this unit's slot is still in flight. A slot whose staging copy has not
@@ -1714,6 +1757,7 @@ int Mover::drop(int32_t unit, HeatEngine* heat, int cause) {
     m.unit = unit;
     m.slab_slot = us.slab_slot;
     m.pool_slot = -1;
+    if ((size_t)unit < prb_pending_.size()) prb_pending_[(size_t)unit] = nullptr;   /* lever PRB: no copy to wait on */
     us.slab_slot = -1;
     us.tier = Tier::HostPinned;
     us.site = Site::DeviceZeroCopy;
@@ -1924,7 +1968,7 @@ int Mover::promote_to(int32_t unit, int64_t slot) {
      * free. Every pool unit keeps its slot on promotion: the pool is one cache, so the later demotion is a copyless drop for natives and deposits alike.
      * A drafter class under lever DL (ClassPools::keep) keeps it into a budgeted slot too, so the
      * drafter leaves the card by a change of address whenever its slab is lent. */
-    m.pool_slot = cp.is_flex(slot) || cp.keep ? -1 : us.pool_slot;
+    m.pool_slot = cp.is_flex(slot) || cp.keep || cp.tkeep ? -1 : us.pool_slot;   /* lever PRB: tkeep too */
     m.state = Move::State::Copying;
     m.unit = unit;
     ++copying_[(size_t)unit];
@@ -2417,6 +2461,160 @@ int Mover::draft_lend_setup() {
              "--host-pool-mib); the drafter's slab, %s, lends %lld trunk slots while the drafter "
              "does not draft%s", (long long)dl_units_.size(), dl_classes_.size(), humanb(copied).c_str(),
              humanb(dl_slab_bytes_).c_str(), (long long)slots, dl_ready_ ? "" : " -- nothing to lend");
+    return RAD_OK;
+}
+
+/* ---- lever PRB (see mover.h) ------------------------------------------------------------------ */
+int Mover::prb_keep_setup() {
+    tk_ready_ = false;
+    if (!plan_ || !plan_->dynamic || tk_classes_.empty()) return RAD_OK;
+    if (!mover_ || !compute_) {
+        RAD_ERR("mover: lever PRB's host copies are filled after the compute stream is bound");
+        return RAD_E_STATE;
+    }
+    /* The host copies, from the VRAM slots the load filled: the stored form, byte for byte, as a demotion copies it (the
+     * slab layout is the pool layout), as draft_lend_setup does for the drafter's classes. */
+    int64_t copied = 0, n = 0;
+    for (int32_t u : tk_units_) {
+        const UnitState& us = unit_[(size_t)u];
+        if (us.slab_slot < 0 || us.pool_slot < 0) continue;
+        const ClassPools& cp = pools_[(size_t)us.klass];
+        RAD_TRY(rad_memcpy_async((char*)cp.pool_base + us.pool_slot * cp.stride, cp.slot_ptr(us.slab_slot), us.bytes,
+                                 mover_));
+        copied += us.bytes;
+        ++n;
+    }
+    RAD_TRY(rad_stream_sync(mover_));
+    tk_ready_ = !tk_units_.empty();
+    RAD_INFO("mover: lever PRB: %zu trunk class(es) keep a host copy of all %zu of their units (%lld resident copies, %s, "
+             "filled from VRAM; pool %s outside --host-pool-mib)", tk_classes_.size(), tk_units_.size(), (long long)n,
+             humanb(copied).c_str(), humanb(tk_keep_bytes_).c_str());
+    return RAD_OK;
+}
+
+bool Mover::prb_resident(int32_t u) const {
+    if (u < 0 || (size_t)u >= unit_.size()) return false;
+    const UnitState& us = unit_[(size_t)u];
+    if (us.klass < 0 || !pools_[(size_t)us.klass].tkeep) return false;
+    const ClassPools& cp = pools_[(size_t)us.klass];
+    return us.tier == Tier::VRAM && us.slab_slot >= 0 && !cp.is_flex(us.slab_slot) && us.pool_slot >= 0 &&
+           !unit_in_flight(u);
+}
+
+bool Mover::prb_pooled(int32_t u) const {
+    if (u < 0 || (size_t)u >= unit_.size()) return false;
+    const UnitState& us = unit_[(size_t)u];
+    if (us.klass < 0 || !pools_[(size_t)us.klass].tkeep) return false;
+    return us.tier == Tier::HostPinned && us.slab_slot < 0 && us.pool_slot >= 0 && !unit_in_flight(u);
+}
+
+void Mover::prb_settle() {
+    for (PrbLayerEv& e : prb_ev_) {
+        if (!e.live) continue;
+        if (rad_event_query(e.ev) != 1) continue;
+        for (int32_t u : e.units) {
+            if ((size_t)u < prb_pending_.size() && prb_pending_[(size_t)u] == e.ev) {
+                prb_pending_[(size_t)u] = nullptr;
+                const MoveUnit& mu = plan_->units[(size_t)u];
+                for (rad_weight w : mu.weights) res_.settle(w);
+            }
+        }
+        e.units.clear();
+        e.live = false;
+    }
+}
+
+int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t>& out, HeatEngine* heat,
+                       int64_t* placed, int64_t* bytes) {
+    if (placed) *placed = 0;
+    if (bytes) *bytes = 0;
+    if (!tk_ready_ || !plan_ || !plan_->dynamic) return RAD_E_STATE;
+    if (!mover_ || !compute_) return RAD_E_STATE;
+    /* 1. Every `out` unit leaves its slot by a change of address: its host copy never went away. Work issued from here on
+     *    reads it in place; work issued before may still read the slot, which the event below orders. */
+    std::vector<std::vector<int64_t>> freed(pools_.size());
+    for (int32_t u : out) {
+        if (!prb_resident(u) || (heat && heat->busy(u))) continue;
+        UnitState& us = unit_[(size_t)u];
+        freed[(size_t)us.klass].push_back(us.slab_slot);
+        us.slab_slot = -1;
+        us.tier = Tier::HostPinned;
+        us.site = Site::DeviceZeroCopy;
+        prb_pending_[(size_t)u] = nullptr;   /* its host copy needs no wait */
+        republish(u);
+        ++stats_.demotions;
+        ++stats_.dropped;
+        if (heat) heat->set_tier(u, Tier::HostPinned);
+    }
+    /* Freed slots are handed out last-first; keep the order the caller's victims came in (coldest first). */
+    for (auto& f : freed) std::reverse(f.begin(), f.end());
+    /* 2. The transfer stream waits for everything issued so far on the compute stream (which every kernel of a pass
+     *    joins), so no copy below lands in a slot a kernel issued before this call still reads. */
+    if (!prb_gate_) RAD_TRY(rad_event_create(&prb_gate_));
+    RAD_TRY(rad_event_record(prb_gate_, compute_));
+    RAD_TRY(rad_event_wait(mover_, prb_gate_));
+    /* 3. The `in` units into the freed slots of their class, in the order given, one copy list and one event a layer. */
+    std::vector<RadCopySeg> segs;
+    std::vector<std::pair<int32_t, int64_t>> group;   /* unit, slot */
+    int32_t cur = INT32_MIN;
+    auto flush = [&]() -> int {
+        if (group.empty()) return RAD_OK;
+        RAD_TRY(rad_memcpy_list_async(segs.data(), (int)segs.size(), RAD_COPY_YIELD, mover_));
+        PrbLayerEv* ev = nullptr;
+        for (PrbLayerEv& e : prb_ev_)
+            if (!e.live) { ev = &e; break; }
+        if (!ev) {
+            prb_ev_.emplace_back();
+            ev = &prb_ev_.back();
+            RAD_TRY(rad_event_create(&ev->ev));
+        }
+        RAD_TRY(rad_event_record(ev->ev, mover_));
+        ev->live = true;
+        ev->units.clear();
+        for (const auto& g : group) {
+            const int32_t u = g.first;
+            char* base = (char*)unit_base(u);
+            const MoveUnit& mu = plan_->units[(size_t)u];
+            for (size_t i = 0; i < mu.weights.size(); ++i) res_.begin_transfer(mu.weights[i], base + mu.offset[i], ev->ev);
+            prb_pending_[(size_t)u] = ev->ev;
+            ev->units.push_back(u);
+        }
+        segs.clear();
+        group.clear();
+        return RAD_OK;
+    };
+    int64_t n = 0, nb = 0;
+    for (int32_t u : in) {
+        if (!prb_pooled(u) || (heat && heat->busy(u))) continue;
+        UnitState& us = unit_[(size_t)u];
+        std::vector<int64_t>& f = freed[(size_t)us.klass];
+        if (f.empty()) continue;
+        const int64_t slot = f.back();
+        f.pop_back();
+        const int32_t l = plan_->units[(size_t)u].layer;
+        if (l != cur) {
+            RAD_TRY(flush());
+            cur = l;
+        }
+        const ClassPools& cp = pools_[(size_t)us.klass];
+        segs.push_back(RadCopySeg{ (const char*)cp.pool_base + us.pool_slot * cp.stride, cp.slot_ptr(slot), us.bytes });
+        us.slab_slot = slot;   /* the pool slot stays: a later drop is again an address change */
+        us.tier = Tier::VRAM;
+        us.site = Site::Device;
+        group.emplace_back(u, slot);
+        if (heat) heat->set_tier(u, Tier::VRAM);
+        ++n;
+        nb += us.bytes;
+        stats_.h2d_bytes += (uint64_t)us.bytes;
+        ++stats_.promotions;
+    }
+    RAD_TRY(flush());
+    /* 4. Slots no `in` unit took go back to the free list: a later move into one waits on the mover's own gate, recorded
+     *    on the compute stream after this point. */
+    for (size_t c = 0; c < freed.size(); ++c)
+        for (int64_t s : freed[c]) pools_[c].slab.add_free(s);
+    if (placed) *placed = n;
+    if (bytes) *bytes = nb;
     return RAD_OK;
 }
 
