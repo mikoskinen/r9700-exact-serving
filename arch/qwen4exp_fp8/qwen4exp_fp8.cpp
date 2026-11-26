@@ -278,6 +278,7 @@ struct Model {
     bool      pipe_noted = false;
     bool      nowait_noted = false;   /* PF probe NOWAIT (sp_route bit 256) said once */
     bool      psp_noted = false;      /* lever PSP (sp_route bit 512) said once */
+    bool      pspu_noted = false;     /* lever PSPU (sp_route bit 1048576) said once */
     bool      gpf_noted = false;      /* lever GPF (sp_route bit 4096) said once */
     bool      mxa_noted = false;      /* lever PFH bit 8 (MXA) said once */
     bool      oms_noted = false;      /* lever OMS (pf_hide bit 16, round 93) said once */
@@ -3177,6 +3178,13 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
      * is what reading the partial piece whole gives (spser_run's rule: every rank's part more than 64 rows, a twin for the
      * piece's tiles); the other ops are per row. So the same bytes as today; off = today. */
     const bool psp = psp_k;
+    /* qfn-on-ds lever PSPU (Qwen loop round 94, sp_route bit 1048576, with 512; QUEUE Q192): PSP also where the partial piece's
+     * rows are not a multiple of the four ranks (3 of 4 prompt lengths: the 64k cold prompt's 1,839-row piece stayed whole, its
+     * mixer / MoE reductions as exact two-shot all-reduces, +56 ms over the interior rate). The quarters are the collectives'
+     * own (q = ceil(rn / 4), the last rank rn - 3 q: hq0m / hqnm, r4d_ar_sp_rows.hip sp_shard) and every part reads through
+     * the piece's twin as PSP's even parts do (read_kt: a part of > 64 rows at the 128-row tile = the piece read whole; the
+     * rule spser_run applies to a MIXED step's parts) -- so the same bytes as the piece read whole. Off = PSP's even rule. */
+    const bool pspu = psp && (fn4_sproute_flag().load(std::memory_order_relaxed) & 1048576) != 0;
     /* fn4 SP-hc on the exact wire: only a FULL piece (rn == R) takes SP, its quarter's reads through op_read_sp (the K split
      * pinned to R, byte-identical to the piece read whole); a shorter last piece reads whole as today. */
     /* fn4 SP-PLE (switch sp_ple): the layers before the PLE's run without SP (lsp), so the PLE reads the whole stream on
@@ -3185,7 +3193,9 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     auto lsp = [&](int64_t li) { return sp && li >= spl0; };
     bool spL = sp;
     auto psp_ok = [&](int64_t p) {   /* lever PSP: the partial last piece's SP, where its parts read as the piece whole */
-        if (!psp || p != K - 1 || p == 0 || rn(p) >= R || rn(p) % g.world != 0 || rn(p) / g.world <= 64) return false;
+        if (!psp || p != K - 1 || p == 0 || rn(p) >= R || (rn(p) % g.world != 0 && !pspu)) return false;
+        /* every rank's part more than 64 rows: the last rank's (rn - 3 ceil(rn / 4); rn / 4 for an even split) is the smallest */
+        if (rn(p) - (int64_t)(g.world - 1) * ((rn(p) + g.world - 1) / g.world) <= 64) return false;
         if (m.layers.empty()) return false;
         /* every connection declares the same twins (Qwen tp8 S1: the first and last layer this node holds) */
         for (const Layer* l : { &m.layers[(size_t)m.lr_first], &m.layers[(size_t)m.lr_last] })
@@ -3262,8 +3272,20 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                 (long long)T, (long long)rn(K - 1),
                 psp_ok(K - 1) ? "takes SP (its quarter's reads pinned to the piece's own K split, the SP-serial twins), so the "
                                 "hc_sp 2 order and P2S's pairs cover it"
-                              : "stays whole (a part of 64 rows or fewer, a row count the four ranks do not share evenly, or no "
-                                "SP-serial twin for its tiles: RADIANCE_FN4_SPSERIAL=1 at start declares them)");
+                              : pspu ? "stays whole (a part of 64 rows or fewer, or no SP-serial twin for its tiles: "
+                                       "RADIANCE_FN4_SPSERIAL=1 at start declares them)"
+                              : "stays whole (a part of 64 rows or fewer, a row count the four ranks do not share evenly -- "
+                                "lever PSPU, sp_route bit 1048576, takes those -- or no SP-serial twin for its tiles: "
+                                "RADIANCE_FN4_SPSERIAL=1 at start declares them)");
+    }
+    /* lever PSPU: once, at the first partial piece the uneven rule decides */
+    if (pspu && !m.pspu_noted && g.rank == 0 && K >= 2 && rn(K - 1) < R && rn(K - 1) % g.world != 0) {
+        m.pspu_noted = true;
+        const int64_t q = (rn(K - 1) + g.world - 1) / g.world;
+        fprintf(stderr, "radiance: qwen4exp: lever PSPU (sp_route bit 1048576): a %lld-row step's partial last piece of %lld rows "
+                        "(not a multiple of %d) %s (quarters %lld x %d + %lld)\n",
+                (long long)T, (long long)rn(K - 1), g.world, psp_ok(K - 1) ? "takes SP" : "stays whole",
+                (long long)q, g.world - 1, (long long)(rn(K - 1) - (g.world - 1) * q));
     }
     if (nowait && !m.nowait_noted && g.rank == 0) {
         m.nowait_noted = true;
@@ -4772,8 +4794,9 @@ int fn4_switch_impl(const char* name, int value) {
         /* 65536 / 131072 / 262144 / 524288: PF probe CGB (Qwen loop round 90; RADIANCE_FN4_CGB=1 declares; 131072 / 262144 only with
          * 65536 or 524288, never both): 65536 the delta-net (262144: every) mixers' block-input gathers over a scratch at the bf16
          * row / (131072) the codes row, WRONG BYTES; 524288 today's gathers + a dummy one over the scratch of D - codes row words /
-         * (131072) of 32 words, today's bytes */
-        if (value < 0 || value > 1048575) return -1;
+         * (131072) of 32 words, today's bytes; 1048576: lever PSPU (Qwen loop round 94; with 512, PSP also at a partial piece whose
+         * rows are not a multiple of four: the same bytes) */
+        if (value < 0 || value > 2097151) return -1;
         if (((value >> 16) & 15) && (!qwen4exp_fp8::fn4_env_on("RADIANCE_FN4_CGB") || ((value & 65536) != 0) == ((value & 524288) != 0)))
             return -1;
         /* 32768: lever QRS (the QSA indexer's windows a quarter a rank + gathers; the same bytes; RADIANCE_FN4_QRS=1 declares); 16384: PF probe QSP (a > 256-row step's QSA score + select twice; the same bytes; lever QRS's bound); 8192: lever HCP (a prefill segment past the first interval reads its connections at a full piece's K split, op_read_sp; other bytes for partial pieces / tail and hit steps); bit 16: SPO-tail, 32: PF-ORDER, 64: PF probe ATP (attention twice), 128: PF probe X3P (EXL3 experts twice), 256: PF probe NOWAIT (lane 0 never waits for lane 1 in a pipelined step; wrong bytes), 512: lever PSP (the partial last piece SP + P2S's partial pair; the same bytes), 1024: lever MSP (a mid-chunk MTP history pass's per-row work a piece a rank + the block input gathered; the same bytes; RADIANCE_FN4_MSP=1 declares), 2048: with 1024, MSP's embedding by a raw reduce-scatter onto the rank's piece instead of the all-reduce (the same bytes), 4096: lever GPF (a two-piece step's mixer a piece at a time only where its last piece is wider than 64 rows; other bytes for (R, <= 64)-row steps) */

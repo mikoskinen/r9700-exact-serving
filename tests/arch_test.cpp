@@ -13716,7 +13716,7 @@ TEST(flashnext_mxa_joins_the_delta_nets_piece_1_gather_at_its_in_projection_and_
  * The ADD form (524288; + 131072 = 32 words; + 262144 attention too): lane 1 = today's list with X dummy gathers inserted, each
  * right after a real gather of a_x.x, over the scratch at numel = rows x (n_embd - cgb_w) / x 32; lane 0 word for word.
  * NEGATIVE CONTROLS: without RADIANCE_FN4_CGB the declare has no probe op or scratch and the switch refuses 65536 and 524288;
- * with it, 131072 alone, 65536 + 524288 and a value past 1048575 are refused. */
+ * with it, 131072 alone, 65536 + 524288 and a value past 2097151 (1048575 until lever PSPU, round 94) are refused. */
 TEST(flashnext_cgb_probe_moves_only_mixer_gathers_onto_the_scratch_and_no_race) {
     setenv("RADIANCE_FN4_SPHC", "1", 1);
     setenv("RADIANCE_FN4_P2X", "1", 1);
@@ -13752,7 +13752,7 @@ TEST(flashnext_cgb_probe_moves_only_mixer_gathers_onto_the_scratch_and_no_race) 
     setenv("RADIANCE_FN4_CGB", "1", 1);
     CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 131072), -1);
     CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 65536 + 524288), -1);
-    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 1048576), -1);
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 2097152), -1);   /* round 94: 1048576 = lever PSPU, the range 0..2097151 */
     CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 0), 1);
     auto sig = [](const RadBuilder& b, const RecIssue& i) {
         const RecOp* o = b.op_of(i.op);
@@ -13986,6 +13986,123 @@ TEST(flashnext_psp_pairs_the_full_pieces_of_an_odd_step_and_keeps_the_last_singl
                 CHECK(kc1024 > 0);
             }
         }
+    unsetenv("RADIANCE_FN4_SPSERIAL");
+    unsetenv("RADIANCE_FN4_SPHC");
+    unsetenv("RADIANCE_FN4_P2X");
+    unsetenv("RADIANCE_FN4_GATHER_INV");
+}
+
+/* qfn-on-ds lever PSPU (Qwen loop round 94, QUEUE Q192; sp_route bit 1048576 with 512): PSP also at a partial piece whose rows
+ * are not a multiple of four. A 3,887-row step = 2,048 + 1,839 (the 64k cold prompt's last chunk at 8,192 / span 4), moe_pair 1,
+ * hc_sp 2, the SP-serial twins declared, every rank: at 512 (control) the partial piece stays whole (two routed passes a layer,
+ * 2,048 + 1,839 rows; no read pinned to its 15 tiles); at 512 + 1048576 one joint routed pass of 3,887 rows, the partial
+ * piece's reduce-scatters of 1,839 rows, and its connection reads through the twin pinned to kc_rows 1,920 on THIS rank's
+ * quarter -- the collectives' own shard: 460 rows on ranks 0-2, 459 on rank 3, starting at 2,048 + 460 r. NEGATIVE CONTROLS:
+ * 1048576 without 512 = the control's issue list word for word; a 2,307-row step (2,048 + 259: quarters 65 x 3 + 64) at
+ * 512 + 1048576 = its 512 list word for word (the last rank's part not > 64 rows); a 2,560-row step (2,048 + 512, an even
+ * split) at 512 + 1048576 = its 512 list word for word (PSPU acts only where PSP's even rule refused). No step fails. */
+TEST(flashnext_pspu_takes_an_uneven_partial_piece_at_the_collectives_quarters) {
+    setenv("RADIANCE_FN4_SPHC", "1", 1);
+    setenv("RADIANCE_FN4_P2X", "1", 1);
+    setenv("RADIANCE_FN4_GATHER_INV", "1", 1);
+    setenv("RADIANCE_FN4_SPSERIAL", "1", 1);
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    auto sig = [](const RadBuilder& b, const RecIssue& i) {
+        const RecOp* o = b.op_of(i.op);
+        std::string t = (o ? o->op : "<null>") + " n" + std::to_string(i.n);
+        for (const RadOperand& d : i.opd)
+            t += " " + std::to_string((int)d.kind) + ":" + std::to_string(d.handle) + "@" + std::to_string(d.offset) + "x" +
+                 std::to_string(d.rows);
+        return t;
+    };
+    struct Out { std::vector<std::string> s; int64_t g2048 = 0, gpart = 0, gjoint = 0, g_other = 0, rs = 0, rs_part = 0, kc = 0,
+                 kc_bad = 0; bool ok = false; };
+    auto run = [&](int rank, int64_t T, int sr) {
+        Out o;
+        RadBuilder b;
+        b.encs = { { "draft_head", u2_head() } };
+        RadBuildCtx ctx = q4_ctx(rank, 4);
+        ctx.max_tok = 8192;
+        ctx.max_mixed_tok = 2048;
+        const int drc = stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, &meta, &ctx); });
+        CHECK_EQ(drc, RAD_OK);
+        if (drc != RAD_OK) return o;
+        qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+        CHECK(m.pipe_on && m.sp_on);
+        CHECK_EQ(m.pass_rows, (int64_t)2048);
+        if (!m.pipe_on || !m.sp_on || m.pass_rows != 2048) return o;
+        const int64_t R = m.pass_rows, P = T - R, D = m.g.n_embd;
+        const int64_t q = (P + 3) / 4, lo = R + (int64_t)rank * q, nq = rank < 3 ? q : P - 3 * q;
+        const int64_t kc = 128 * ((P + 127) / 128), HN = m.hccfg.hc * D;
+        qwen4exp_fp8::fn4_sp_flag().store(2);
+        qwen4exp_fp8::fn4_pair_flag().store(1);
+        qwen4exp_fp8::fn4_sproute_flag().store(sr);
+        const auto pf = kit(b, {}, { (int)T }, 8192);
+        const auto v = run_passes(b, qwen4exp_fp8::step, { pf.get() }, rank, 4);
+        qwen4exp_fp8::fn4_sproute_flag().store(0);
+        qwen4exp_fp8::fn4_pair_flag().store(0);
+        qwen4exp_fp8::fn4_sp_flag().store(0);
+        CHECK_PASSES(b, v);
+        const RadCtx& c = *v[0];
+        CHECK(c.step_fail.empty());
+        for (const RecIssue& i : c.issues) {
+            o.s.push_back(sig(b, i));
+            const RecOp* op = b.op_of(i.op);
+            if (!op) continue;
+            const bool routed = op->op.rfind("moe_gemm", 0) == 0 || op->op.rfind("moe_exl3", 0) == 0;
+            if (routed && op->op.find("shexp") == std::string::npos) {
+                if (i.n == R) ++o.g2048; else if (i.n == P) ++o.gpart; else if (i.n == T) ++o.gjoint; else ++o.g_other;
+            }
+            if (op->op == "reduce_scatter_rows") { ++o.rs; if (i.n == P * D) ++o.rs_part; }
+            if (op->op == "hc_read")
+                for (const RecParam& p : op->p)
+                    if (p.key == "kc_rows" && p.ival == kc) {
+                        ++o.kc;
+                        /* this rank's quarter of the partial piece, the collectives' shard */
+                        if (!(i.n == nq && !i.opd.empty() && i.opd[0].rows == nq && i.opd[0].offset == lo * HN)) ++o.kc_bad;
+                    }
+        }
+        rad_dev_free(m.pipe_cu_h, RAD_MEM_HOST_PINNED);
+        m.pipe_cu_h = nullptr;
+        m.pipe_cu_tried = false;
+        o.ok = true;
+        return o;
+    };
+    const int kU = 1048576;
+    for (int rank = 0; rank < 4; ++rank) {
+        const Out a = run(rank, 3887, 512), u = run(rank, 3887, 512 + kU), n = run(rank, 3887, kU);
+        REQUIRE(a.ok && u.ok && n.ok);
+        CHECK_EQ(a.g_other, 0);
+        CHECK_EQ(u.g_other, 0);
+        /* control: two routed passes a layer, nothing pinned to the partial piece's tiles */
+        CHECK(a.g2048 > 0);
+        CHECK_EQ(a.gpart, a.g2048);
+        CHECK_EQ(a.gjoint, 0);
+        CHECK_EQ(a.kc, 0);
+        CHECK_EQ(a.rs_part, 0);
+        /* PSPU: one joint pass a layer, the partial piece's own reduce-scatters, its quarter's pinned reads */
+        CHECK_EQ(u.g2048, 0);
+        CHECK_EQ(u.gpart, 0);
+        CHECK_EQ(u.gjoint, a.g2048);
+        CHECK(u.rs > a.rs);
+        CHECK(u.rs_part > 0);
+        CHECK(u.kc > 0);
+        CHECK_EQ(u.kc_bad, 0);
+        /* negative control: the bit without PSP's 512 changes nothing */
+        CHECK(n.s == a.s);
+        fprintf(stderr, "    pspu: rank %d 3,887 rows: control %lld + %lld routed passes, %lld RS; PSPU %lld joint passes, %lld RS (%lld of the "
+                        "1,839-row piece), %lld reads at kc_rows 1,920 on the rank's %lld rows\n",
+                rank, (long long)a.g2048, (long long)a.gpart, (long long)a.rs, (long long)u.gjoint, (long long)u.rs,
+                (long long)u.rs_part, (long long)u.kc, (long long)(rank < 3 ? 460 : 459));
+        for (int64_t T : { (int64_t)2307, (int64_t)2560 }) {   /* the 64-row floor; an even split */
+            const Out c0 = run(rank, T, 512), c1 = run(rank, T, 512 + kU);
+            REQUIRE(c0.ok && c1.ok);
+            CHECK(c1.s == c0.s);
+            if (T == 2307) CHECK_EQ(c0.gjoint, 0);   /* PSP keeps 259 rows whole, and so does PSPU (64 rows on rank 3) */
+            if (T == 2560) CHECK(c0.gjoint > 0);     /* PSP's even case: already SP, PSPU changes nothing */
+        }
+    }
     unsetenv("RADIANCE_FN4_SPSERIAL");
     unsetenv("RADIANCE_FN4_SPHC");
     unsetenv("RADIANCE_FN4_P2X");
