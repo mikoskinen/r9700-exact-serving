@@ -1252,6 +1252,17 @@ private:
     void arena_tick(uint64_t now_ns);
     int  arena_level(int64_t rows) const;
     std::vector<int64_t> arena_rows_;
+    /* tp8 loop R109 (lever FAL, RADIANCE_PP_FOL_ARENA=bits at a follower's start; 0 / unset = today: the follower's passes
+     * all run at level 0 and its arena is never lent, its prefill stager never armed). Bit 1: every follower pass takes the
+     * leader's level rule (arena_step's: its rows, the decode rung) with the lent arena taken back first, and the follower's
+     * loop lends it again (arena_tick) after its passes, so the arena's top holds expert units while passes are small. Bit 2
+     * (with bit 1): a lone prefill pass run whole (no decode rows, not split in segments) arms the prefill stager with the
+     * level's ring, as the leader's full-plan / span-level steps do. Placement only: which buffers a pass's activations use
+     * and where its pooled experts are read from, never a byte of its arithmetic. */
+    int     fola_ = 0;
+    int64_t fola_passes_ = 0, fola_small_ = 0, fola_reclaims_ = 0, fola_armed_ = 0, fola_ticks_ = 0;
+    int  fol_arena_step(const RadBatch* b, bool stage);
+    void fola_line(const char* when);
     /* Lever Z0-A (RADIANCE_DS41_ARENA_DECODE_ROWS as a list, fn4 arena_d0): the largest decode rung declared
      * (the one today's decode and verify steps take), how many were accepted, and the switch. */
     int64_t          arena_dec_max_ = 0;
