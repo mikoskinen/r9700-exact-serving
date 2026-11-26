@@ -4272,6 +4272,7 @@ int Engine::chain_loop() {
     };
     /* the layer up to which frame `e` has issued its passes (all of them: past every layer) */
     auto progress = [&](const Fr& e) -> int {
+        if (!e.replayed) return e.h.run ? 0 : INT32_MAX;   /* a frame behind its lane's: nothing issued yet */
         if (e.next >= e.parts.size()) return INT32_MAX;
         return e.next == 0 ? 0 : e.parts[e.next - 1].second;
     };
