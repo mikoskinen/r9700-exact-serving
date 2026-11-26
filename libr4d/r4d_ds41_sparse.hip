@@ -4056,11 +4056,15 @@ __global__ __launch_bounds__(1024) void ds41_entry_store_mx4_kernel(const uint16
  * 6), lossy. Then the codes (e2m1 of v / scale), two a byte, the scale bytes, the zero pad. */
 /* KVRAM: `res` non-null -- `cache` is a host-backed group's slot pool and `host` its mirror rows: the entry is written to
  * the mirror row of block pg always and to slot res[pg] when the block is resident (the same bytes); `blocks` is the
- * id space. */
+ * id space. tp8 loop D136 (lever KMS, RADIANCE_KVRAM_STORE16=1, `wide`): the mirror row is built in LDS and written with
+ * one 16-byte store a thread (ds_nv4_bytes(n) / 16 of them: 18 at n 512) instead of one byte store a thread a byte (~300
+ * byte-wide writes over the link an entry) -- the same bytes at the same addresses (the row is 16-byte aligned: the mirror
+ * is block-id addressed in rows of ds_nv4_bytes(n), a multiple of 16, from a pinned base). */
 __global__ __launch_bounds__(1024) void ds41_entry_store_nv4_kernel(const uint16_t* x, long xp, const int32_t* page,
                                                                     long pgs, unsigned char* cache, long blocks,
                                                                     int n, long W, const int32_t* res = nullptr,
-                                                                    unsigned char* host = nullptr) { R4D_IKA_ENTRY();
+                                                                    unsigned char* host = nullptr, int wide = 0) { R4D_IKA_ENTRY();
+    __shared__ uint4 kms[(1024 / 2 + 1024 / 16 + 15) / 16];   /* tp8 loop D136: one mirror row (<= ds_nv4_bytes(1024) = 576 B) */
     const int lane = threadIdx.x & 31, i = threadIdx.x, blk = i >> 4;
     const int bytes = ds_nv4_bytes(n);
     const unsigned half = (lane & 16) ? 0xffff0000u : 0x0000ffffu;
@@ -4104,7 +4108,15 @@ __global__ __launch_bounds__(1024) void ds41_entry_store_nv4_kernel(const uint16
             if ((lane & 15) == 0) e[n / 2 + blk] = (unsigned char)sb;
             if (i < bytes - n / 2 - n / 16) e[n / 2 + n / 16 + i] = 0;
         }
-        if (e2) {
+        if (e2 && wide) {   /* tp8 loop D136 (KMS): the row in LDS, then 16-byte stores (e2 is block-uniform: res and pg are) */
+            unsigned char* r8 = (unsigned char*)kms;
+            if (!(lane & 1)) r8[i / 2] = (unsigned char)(c | (co << 4));
+            if ((lane & 15) == 0) r8[n / 2 + blk] = (unsigned char)sb;
+            if (i < bytes - n / 2 - n / 16) r8[n / 2 + n / 16 + i] = 0;
+            __syncthreads();
+            if (i < bytes / 16) ((uint4*)e2)[i] = kms[i];
+            __syncthreads();   /* the next row of this workgroup rewrites kms */
+        } else if (e2) {
             if (!(lane & 1)) e2[i / 2] = (unsigned char)(c | (co << 4));
             if ((lane & 15) == 0) e2[n / 2 + blk] = (unsigned char)sb;
             if (i < bytes - n / 2 - n / 16) e2[n / 2 + n / 16 + i] = 0;
@@ -5505,13 +5517,22 @@ extern "C" int r4d_ds41_entry_store_nv4(const RadArgs* a, RadStream stream) {
     const unsigned g = (unsigned)(W < 65535 ? W : 65535);
     if (const R4dKvHb* hb = r4d_kvhb_find(cache.data)) {   /* KVRAM: both copies */
         if (hb->row != (long)ds_nv4_bytes((int)n)) return R4D_NO(RAD_E_SHAPE);   /* one entry a block */
+        /* tp8 loop D136 (lever KMS): RADIANCE_KVRAM_STORE16=1 (read once) -- the mirror row in 16-byte stores; unset = byte stores */
+        static const int kms = [] {
+            const char* e = std::getenv("RADIANCE_KVRAM_STORE16");
+            const int on = e && e[0] == '1' && !e[1] ? 1 : 0;
+            if (on) std::fprintf(stderr, "libr4d: RADIANCE_KVRAM_STORE16=1 (tp8 loop D136, lever KMS): entry_store nvfp4 writes a "
+                                         "host-backed group's mirror row in 16-byte stores (the same bytes)\n");
+            return on;
+        }();
+        const bool wide = kms && aligned(hb->host, 16) && hb->row % 16 == 0;
         return R4D_EMIT(stream, ds41_entry_store_nv4_kernel, dim3(g), dim3((unsigned)n), 0u, (const uint16_t*)x.data,
                         (long)x.stride[0], (const int32_t*)page.data, pgs, (unsigned char*)cache.data, hb->n_blocks, (int)n,
-                        W, hb->res, (unsigned char*)hb->host);
+                        W, hb->res, (unsigned char*)hb->host, wide ? 1 : 0);
     }
     return R4D_EMIT(stream, ds41_entry_store_nv4_kernel, dim3(g), dim3((unsigned)n), 0u, (const uint16_t*)x.data,
                     (long)x.stride[0], (const int32_t*)page.data, pgs, (unsigned char*)cache.data,
-                    (long)cache.shape[0], (int)n, W, (const int32_t*)nullptr, (unsigned char*)nullptr);
+                    (long)cache.shape[0], (int)n, W, (const int32_t*)nullptr, (unsigned char*)nullptr, 0);
 }
 
 extern "C" int r4d_rad_ds41_index_score(const RadArgs* a, RadStream stream) {
