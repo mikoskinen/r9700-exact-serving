@@ -1,0 +1,251 @@
+/* tests/ds41_pmm_test.cpp -- tp8 loop D149 (DECODE round 121): the routed-MoE passes of deepseek41's segmented step
+ * (arch/deepseek41/ds41_pmm_plan.h), host arithmetic only.
+ *
+ *   1. Without lever PMT the plan is the loop step_bi ran before (copied below as `old_loop`, ds41-m1xo2-arch f5aa8d89): the same
+ *      passes, rows and twin rows for ds41_bi 2 / 4 / 6 (pieces), 5 (whole decode) and 7 (PMM) over random segment lists.
+ *   2. With PMT (ds41_bi 7 + 16) the passes are PMM's wherever the joined segments share one twin decision, and every prompt row
+ *      gets the shared arm's twin exactly when its segment alone (ds41_bi 6) would, in the same GEMM band: a joined pass's rows
+ *      run the twin's tiled band (> kTwinNarrowM rows), as each of its segments alone does (each >= kPmmMin = 128). That is what
+ *      makes PMT exact against ds41_bi 6 (rule A): gemm_i8a8_tiled is row-invariant over any sub-range and quant_act_i8g works
+ *      per (row, 128 columns) (r4d_emu test_ds41tw); decode rows are never joined and keep their pieces.
+ *   3. Controls that must fail: a plan that joins segments of different twin decisions (the row floor above one of them), and
+ *      PMM's old joined pass (pf 0) read as PMT's -- both make a prompt row's twin decision depend on its company.
+ *   4. The cells the D149 hand-over names: three ~1k newcomers of a batched BG step = ONE pass (2 joins) under 7 and 23, three
+ *      passes under 6; a cold chunk alone = one pass under every value; a decode segment beside them keeps its pieces. */
+#include "rad_test.h"
+
+#include "../arch/deepseek41/ds41_pmm_plan.h"
+#include "../arch/deepseek41/ds41_psk_cone.h"
+
+#include <cstdint>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+constexpr int64_t kPmmMin = 128, kBiMoe = 16, kWhole = (int64_t)1 << 40;
+
+/* step_bi's loop before D149, word for word but for the names (deepseek41.cpp, ds41-m1xo2-arch f5aa8d89) */
+void old_loop(const std::vector<ds41pmm::Seg>& sg, int64_t piece, bool pmm, std::vector<std::pair<int64_t, int64_t>>& passes,
+              std::vector<int64_t>& pass_pf, int64_t* merged_out) {
+    passes.clear();
+    pass_pf.clear();
+    bool prev_pf = false;
+    int64_t merged = 0;
+    for (const ds41pmm::Seg& s : sg) {
+        const bool pf = !s.dec && s.n >= kPmmMin;
+        if (pmm && pf && prev_pf && passes.back().first + passes.back().second == s.r0) {
+            passes.back().second += s.n;
+            pass_pf.back() = 0;
+            ++merged;
+            continue;
+        }
+        prev_pf = pf;
+        if (!s.dec || s.n <= piece) {
+            passes.emplace_back(s.r0, s.n);
+            pass_pf.push_back(s.dec ? 0 : s.n);
+            continue;
+        }
+        for (int64_t a = 0; a < s.n; a += piece) {
+            passes.emplace_back(s.r0 + a, std::min(piece, s.n - a));
+            pass_pf.push_back(0);
+        }
+    }
+    *merged_out = merged;
+}
+
+/* a step's segments: decode rows and prompts in a random order, consecutive or with gaps (a PSK-cut layer's cone rows) */
+std::vector<ds41pmm::Seg> random_step(std::mt19937& g, bool gaps) {
+    std::vector<ds41pmm::Seg> sg;
+    const int n = 1 + (int)(g() % 6);
+    int64_t r = 0;
+    for (int i = 0; i < n; ++i) {
+        ds41pmm::Seg s;
+        s.dec = g() % 3 == 0;
+        const int64_t sizes[] = { 1, 7, 16, 17, 48, 63, 64, 65, 127, 128, 129, 160, 300, 1036, 1441, 2048, 4096 };
+        s.n = sizes[g() % (sizeof sizes / sizeof sizes[0])];
+        if (gaps && g() % 3 == 0) r += 1 + (int64_t)(g() % 200);
+        s.r0 = r;
+        r += s.n;
+        sg.push_back(s);
+    }
+    return sg;
+}
+
+/* the twin decision a prompt segment gets alone (ds41_bi 6: its own pass, TwinScope(true, n)) and its GEMM band */
+struct TwinUse {
+    bool twin = false;
+    int band = -1;
+};
+TwinUse alone(const ds41pmm::Seg& s, int64_t twin_rows) {
+    TwinUse u;
+    if (s.dec) return u;
+    u.twin = s.n >= twin_rows;
+    u.band = ds41cone::twin_band(s.n);
+    return u;
+}
+/* what a row of segment `s` gets in plan `ps` (the pass holding its rows): TwinScope(pf > 0, pf), the launch's rows = pass n */
+TwinUse in_plan(const std::vector<ds41pmm::Pass>& ps, const ds41pmm::Seg& s, int64_t twin_rows) {
+    TwinUse u;
+    for (const ds41pmm::Pass& p : ps)
+        if (s.r0 >= p.r0 && s.r0 < p.r0 + p.n) {
+            u.twin = p.pf > 0 && p.pf >= twin_rows;
+            u.band = ds41cone::twin_band(p.n);
+            return u;
+        }
+    return u;
+}
+
+TEST(pmm_plan_without_pmt_is_the_old_loop_for_every_ds41_bi_value) {
+    std::mt19937 g(149);
+    int steps = 0, joins = 0;
+    for (int it = 0; it < 20000; ++it) {
+        const auto sg = random_step(g, it % 2 == 1);
+        for (int v : { 2, 4, 5, 6, 7 }) {
+            const int64_t piece = (v == 2 || v == 4 || v == 6 || v == 7) ? kBiMoe : kWhole;
+            const bool pmm = v == 7;
+            std::vector<std::pair<int64_t, int64_t>> op;
+            std::vector<int64_t> opf;
+            int64_t om = 0;
+            old_loop(sg, piece, pmm, op, opf, &om);
+            for (int64_t tr : { (int64_t)1, (int64_t)160, (int64_t)1000 }) {
+                std::vector<ds41pmm::Pass> np;
+                const int64_t nm = ds41pmm::plan(sg, piece, pmm, false, kPmmMin, tr, np);
+                CHECK_EQ(nm, om);
+                CHECK_EQ(np.size(), op.size());
+                for (size_t i = 0; i < std::min(np.size(), op.size()); ++i) {
+                    CHECK_EQ(np[i].r0, op[i].first);
+                    CHECK_EQ(np[i].n, op[i].second);
+                    CHECK_EQ(np[i].pf, opf[i]);
+                }
+            }
+            ++steps;
+            joins += (int)om;
+        }
+    }
+    CHECK(joins > 1000);   /* the random steps exercise PMM's joins */
+    std::printf("  %d plans, %d PMM joins: the plan without PMT = the old loop\n", steps, joins);
+}
+
+TEST(pmt_keeps_every_prompt_rows_twin_decision_and_band_of_its_segment_alone) {
+    std::mt19937 g(1490);
+    int steps = 0, joined = 0, joined_twin = 0, split_by_floor = 0;
+    for (int it = 0; it < 20000; ++it) {
+        const auto sg = random_step(g, it % 2 == 1);
+        for (int64_t tr : { (int64_t)1, (int64_t)64, (int64_t)160, (int64_t)1000, (int64_t)5000 }) {
+            std::vector<ds41pmm::Pass> pmm, pmt;
+            const int64_t m7 = ds41pmm::plan(sg, kBiMoe, true, false, kPmmMin, tr, pmm);
+            const int64_t m23 = ds41pmm::plan(sg, kBiMoe, true, true, kPmmMin, tr, pmt);
+            CHECK(m23 <= m7);
+            if (m23 < m7) ++split_by_floor;
+            /* every row in exactly one pass, in issue order, the same rows as PMM's */
+            int64_t rows7 = 0, rows23 = 0;
+            for (const auto& p : pmm) rows7 += p.n;
+            for (const auto& p : pmt) rows23 += p.n;
+            CHECK_EQ(rows23, rows7);
+            for (size_t i = 1; i < pmt.size(); ++i) CHECK(pmt[i].r0 >= pmt[i - 1].r0 + pmt[i - 1].n);
+            for (const ds41pmm::Seg& s : sg) {
+                if (s.dec) {   /* decode rows: never joined, never a twin */
+                    const TwinUse u = in_plan(pmt, s, tr);
+                    CHECK(!u.twin);
+                    for (const auto& p : pmt)
+                        if (s.r0 >= p.r0 && s.r0 < p.r0 + p.n) {
+                            CHECK_EQ(p.segs, 1);
+                            CHECK(p.n <= kBiMoe || p.n == s.n);
+                        }
+                    continue;
+                }
+                const TwinUse a = alone(s, tr), j = in_plan(pmt, s, tr);
+                CHECK_EQ(j.twin, a.twin);
+                if (a.twin) CHECK_EQ(j.band, a.band);   /* the twin's bytes: the same band (tiled: rows are their own) */
+            }
+            for (const auto& p : pmt)
+                if (p.segs > 1) {
+                    ++joined;
+                    CHECK(p.pf >= kPmmMin);
+                    CHECK(p.n > ds41cone::kTwinNarrowM);
+                    if (p.pf >= tr) ++joined_twin;
+                }
+            ++steps;
+        }
+    }
+    CHECK(joined > 1000);
+    CHECK(joined_twin > 1000);
+    CHECK(split_by_floor > 0);   /* the row floor between two joined sizes splits the join */
+    std::printf("  %d plans: %d joined passes (%d with the twin), %d plans where the floor split a join; every prompt row's "
+                "twin decision and band = its segment alone\n", steps, joined, joined_twin, split_by_floor);
+}
+
+TEST(pmt_controls_that_must_fail) {
+    /* (a) PMM's joined pass read as PMT's: pf 0 drops a twin the segments alone take */
+    {
+        const std::vector<ds41pmm::Seg> sg{ { 0, 1036, false }, { 1036, 914, false } };
+        std::vector<ds41pmm::Pass> p;
+        ds41pmm::plan(sg, kBiMoe, true, false, kPmmMin, 1, p);
+        CHECK_EQ(p.size(), (size_t)1);
+        int differ = 0;
+        for (const auto& s : sg) differ += in_plan(p, s, 1).twin != alone(s, 1).twin;
+        CHECK_EQ(differ, 2);   /* the control fails: both rows lose the twin they take alone */
+    }
+    /* (b) a join across the row floor (the plan without PMT's same-decision rule, floor 1000): one segment alone takes the
+     *     twin, the other not -- a joined pass cannot give both */
+    {
+        const std::vector<ds41pmm::Seg> sg{ { 0, 1441, false }, { 1441, 300, false } };
+        std::vector<ds41pmm::Pass> joined{ { 0, 1741, 300, 2 } }, keep;
+        int differ = 0;
+        for (const auto& s : sg) differ += in_plan(joined, s, 1000).twin != alone(s, 1000).twin;
+        CHECK_EQ(differ, 1);
+        ds41pmm::plan(sg, kBiMoe, true, true, kPmmMin, 1000, keep);
+        CHECK_EQ(keep.size(), (size_t)2);   /* PMT does not join them */
+        int ok = 0;
+        for (const auto& s : sg) ok += in_plan(keep, s, 1000).twin == alone(s, 1000).twin;
+        CHECK_EQ(ok, 2);
+    }
+}
+
+TEST(pmt_the_hand_over_cells) {
+    /* a batched BG step of three newcomers (START 39's c32-g: 3 newcomers, 3,105-3,656 rows) */
+    const std::vector<ds41pmm::Seg> bg{ { 0, 1036, false }, { 1036, 1091, false }, { 2127, 1018, false } };
+    std::vector<ds41pmm::Pass> p6, p7, p23;
+    CHECK_EQ(ds41pmm::plan(bg, kBiMoe, false, false, kPmmMin, 1, p6), 0);
+    CHECK_EQ(p6.size(), (size_t)3);
+    CHECK_EQ(ds41pmm::plan(bg, kBiMoe, true, false, kPmmMin, 1, p7), 2);
+    CHECK_EQ(p7.size(), (size_t)1);
+    CHECK_EQ(p7[0].pf, 0);   /* PMM: the joined pass takes no twin (and 7 holds the shared twin off everywhere) */
+    CHECK_EQ(ds41pmm::plan(bg, kBiMoe, true, true, kPmmMin, 1, p23), 2);
+    CHECK_EQ(p23.size(), (size_t)1);
+    CHECK_EQ(p23[0].n, 3145);
+    CHECK_EQ(p23[0].pf, 1018);   /* PMT: the twin, rows 3,145 in the tiled band */
+    CHECK_EQ(p23[0].segs, 3);
+    /* a cold prompt's chunk alone: one pass, its rows, the twin -- under every value */
+    const std::vector<ds41pmm::Seg> cold{ { 0, 4096, false } };
+    for (bool pmm : { false, true })
+        for (bool keep : { false, true }) {
+            std::vector<ds41pmm::Pass> p;
+            CHECK_EQ(ds41pmm::plan(cold, kBiMoe, pmm, keep, kPmmMin, 1, p), 0);
+            CHECK_EQ(p.size(), (size_t)1);
+            CHECK_EQ(p[0].pf, 4096);
+        }
+    /* a mixed step: 24 decode rows (pieces of 16), then two prompts of 160 and 1,441 rows (joined), then a short prompt of 48
+     * rows (alone: below kPmmMin) */
+    const std::vector<ds41pmm::Seg> mix{ { 0, 24, true }, { 24, 160, false }, { 184, 1441, false }, { 1625, 48, false } };
+    std::vector<ds41pmm::Pass> pm;
+    CHECK_EQ(ds41pmm::plan(mix, kBiMoe, true, true, kPmmMin, 1, pm), 1);
+    CHECK_EQ(pm.size(), (size_t)4);
+    if (pm.size() == 4) {
+        CHECK_EQ(pm[0].n, 16);
+        CHECK_EQ(pm[0].pf, 0);
+        CHECK_EQ(pm[1].n, 8);
+        CHECK_EQ(pm[2].r0, 24);
+        CHECK_EQ(pm[2].n, 1601);
+        CHECK_EQ(pm[2].pf, 160);
+        CHECK_EQ(pm[3].n, 48);
+        CHECK_EQ(pm[3].pf, 48);
+    }
+}
+
+}   // namespace
+
+RAD_TEST_MAIN()
