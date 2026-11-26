@@ -1378,11 +1378,17 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
     if (fn4::long_bg_hxp(fn4::pp_long_bg()) || c.hold_ep_lent || c.hold_ep_home || c.hxp_rearm || c.hxp_stood)
         RAD_INFO("two-node pipeline: tp8 loop P107 (fn4 pp_long_bg %d now, HXP %s; bound %lld ms): %lld time-hold episodes (LBG / RBH, "
                  "first hold to lend / home) ended lent %lld / home %lld, mean %.1f ms, the longest %.1f ms, %lld longer than twice the "
-                 "bound; %lld holds re-armed in the plan their bound ran out in, %lld expiries stood for their plan",
+                 "bound; %lld holds re-armed in the plan their bound ran out in, %lld expiries stood for their plan; while episodes were "
+                 "open their chunks went through no LBG walk and were not planned in %lld plans (an SRB sit-out %lld, the lane's "
+                 "--prefill-interleave hold %lld, not planned otherwise %lld), of them in the episodes past twice the bound %lld / %lld / "
+                 "%lld, whose longest gap between two LBG walks was %.1f ms",
                  fn4::pp_long_bg(), fn4::long_bg_hxp(fn4::pp_long_bg()) ? "on" : "off", (long long)lanes_.long_hold_ms(),
                  (long long)(c.hold_ep_lent + c.hold_ep_home), (long long)c.hold_ep_lent, (long long)c.hold_ep_home,
                  c.hold_ep_lent + c.hold_ep_home > 0 ? (double)c.hold_ep_us / 1000.0 / (double)(c.hold_ep_lent + c.hold_ep_home) : 0.0,
-                 (double)c.hold_ep_max_us / 1000.0, (long long)c.hold_ep_past, (long long)c.hxp_rearm, (long long)c.hxp_stood);
+                 (double)c.hold_ep_max_us / 1000.0, (long long)c.hold_ep_past, (long long)c.hxp_rearm, (long long)c.hxp_stood,
+                 (long long)(c.hold_ep_unw[0] + c.hold_ep_unw[1] + c.hold_ep_unw[2]), (long long)c.hold_ep_unw[0],
+                 (long long)c.hold_ep_unw[1], (long long)c.hold_ep_unw[2], (long long)c.hold_ep_past_unw[0],
+                 (long long)c.hold_ep_past_unw[1], (long long)c.hold_ep_past_unw[2], (double)c.hold_ep_past_gap_us / 1000.0);
     /* tp8 loop P107b (lever HRB, fn4 pp_long_bg + 32768 held / + 65536 lent): plans whose early LBA walk gave the held / lent chunks' rows
      * back to the step's budget, the rows, and what those plans admitted (the line once HRB is on or acted) */
     if (fn4::long_bg_hrb(fn4::pp_long_bg()) || c.hrb_plans)

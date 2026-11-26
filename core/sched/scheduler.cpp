@@ -1026,6 +1026,9 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.rbh_pin = -1;   /* tp8 loop P77 */
     s.long_exp_tag = 0;   /* tp8 loop P107: a recycled slot keeps its struct -- no expiry mark, no open hold episode */
     s.long_ep_us = 0;
+    s.long_walk_tag = s.srb_tag = 0;   /* tp8 loop P107 (round 105 reading aid) */
+    s.long_walk_us = s.long_gap_us = 0;
+    s.ep_unwalked[0] = s.ep_unwalked[1] = s.ep_unwalked[2] = 0;
     s.hit_attn = 0;
     s.hit_owed = false;
     /* Slots are reused: a request that inherited `restore_waited` would never wait for a deferred
@@ -4730,6 +4733,7 @@ const RadBatch* Scheduler::step() {
         if (prefill && srb_sits_out(slot)) {
             ++s.lst.srb_out;
             ++srb_n_[kSrbOut];
+            s.srb_tag = plan_tag_;   /* tp8 loop P107 (round 105 reading aid) */
             ++i;
             continue;
         }
@@ -5521,6 +5525,17 @@ const RadBatch* Scheduler::step() {
             if (e.home < 0 && e.is_prefill && e.slot >= 0 && (size_t)e.slot < reqs_.size() && reqs_[(size_t)e.slot] &&
                 reqs_[(size_t)e.slot]->long_ep_us > 0)
                 long_ep_end(*reqs_[(size_t)e.slot], /*lent=*/false);
+    /* tp8 loop P107 (PREFILL round 105, reading aid): a running prompt with an open time-hold episode whose chunk this plan neither took
+     * through an LBG walk nor planned -- by why (SchedReq::ep_unwalked) */
+    if (lanes_)
+        for (int32_t slot : running_) {
+            if (slot < 0 || (size_t)slot >= reqs_.size() || !reqs_[(size_t)slot]) continue;
+            SchedReq& s = *reqs_[(size_t)slot];
+            if (!s.req || s.long_ep_us <= 0 || s.long_walk_tag == plan_tag_) continue;
+            bool in = false;
+            for (const StepEntry& e : plan_.e) in = in || (e.slot == slot && e.is_prefill);
+            if (!in) ++s.ep_unwalked[s.srb_tag == plan_tag_ ? 0 : hold_prefill ? 1 : 2];
+        }
     /* tp8 loop P77 (lever RBH): a held restore that runs home in this step (the hold's bound ran out, or no lending walk took it) restores
      * from its pinned slot here; the pin goes at this lane's next plan (lane_plan_begin: this step has committed by then) */
     if (lanes_)

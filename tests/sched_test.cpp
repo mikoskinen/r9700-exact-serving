@@ -16765,6 +16765,11 @@ TEST(lanes_p107_hxp_a_time_holds_expiry_stands_for_its_plan_under_lba) {
                 (long long)c.hold_ep_home, (double)c.hold_ep_max_us / 1000.0, (long long)c.hold_ep_past, (long long)c.hxp_rearm,
                 (long long)c.hxp_stood);
         CHECK(plans_busy >= 20);
+        /* PREFILL round 105 reading aid: Q's chunk goes through an LBG walk at every lane-0 plan here (no SRB rule, no interleave hold),
+         * so no plan of an open episode left it unwalked */
+        fprintf(stderr, "    P107 %s: unwalked plans in open episodes %lld / %lld / %lld (SRB / interleave hold / other)\n", arm.name,
+                (long long)c.hold_ep_unw[0], (long long)c.hold_ep_unw[1], (long long)c.hold_ep_unw[2]);
+        CHECK_EQ(c.hold_ep_unw[0] + c.hold_ep_unw[1] + c.hold_ep_unw[2], (int64_t)0);
         if (arm.lbg == 130) {   /* today's form: re-armed every plan past the bound, Q never home while the BG lanes are busy */
             CHECK(q_home_busy < 0);
             CHECK(cb.hxp_rearm > 0);

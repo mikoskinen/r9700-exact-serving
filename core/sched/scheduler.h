@@ -263,6 +263,10 @@ struct SchedReq {
          * their plan (HXP, pp_long_bg + 4096) */
         int16_t hold_ep_lent = 0, hold_ep_home = 0, hxp_rearm = 0, hxp_stood = 0;
         int64_t hold_ep_max_us = 0;
+        /* tp8 loop P107 (round 105 reading aid): over its ended episodes, the plans its chunk went through no LBG walk and was not planned
+         * (SRB sit-out / --prefill-interleave hold / not planned otherwise) and the longest gap between two LBG walks (us) */
+        int32_t ep_unwalked[3] = {};
+        int64_t ep_gap_max_us = 0;
         /* tp8 loop P67: its chunks beside decode rows kept home (never lent to a BG lane) for a snapshot restore / a cone replay */
         int16_t kept_restore = 0, kept_cr = 0;
         /* tp8 loop P67 (lever RBG, fn4 pp_bg_restore 1): its chunks lent to a BG lane WITH the snapshot restore (M8 whole / LBG first piece) */
@@ -299,6 +303,15 @@ struct SchedReq {
      * 0: none) -- the first hold, NOT restarted by a re-armed window, ended by a lend or by its chunk running home (long_ep_end) */
     uint64_t long_exp_tag = 0;
     int64_t  long_ep_us = 0;
+    /* tp8 loop P107 (PREFILL round 105, a reading aid for TEST note 05:15 26.11.: episodes of 19-32 s against the 5-s bound): the plan its
+     * chunk last went through an LBG walk (lane_long_bg) and when (mono us), the plan an SRB rule last sat it out in; while its episode is
+     * open, the longest time between two LBG walks of its chunk (us) and the plans of its lane in which its chunk went through no LBG walk
+     * and was not planned, by why (0 an SRB sit-out, 1 its lane's --prefill-interleave hold, 2 not planned otherwise: the budget spent ahead
+     * of it in the running walk, an SRF / NOA rule, a KV wait). A time hold's bound is read at its chunk's next walk, so these are where an
+     * episode can outlast the bound. Log only. */
+    uint64_t long_walk_tag = 0, srb_tag = 0;
+    int64_t  long_walk_us = 0, long_gap_us = 0;
+    int32_t  ep_unwalked[3] = {};
     /* tp8 loop P77 (lever RBH, fn4 pp_bg_restore 2): the snapshot slot its HELD restore entry pinned (-1: none) -- taken once at its first
      * hold, released when the re-planned entry is lent (the lend pins its own), runs home (rbh_unpin_: at this lane's next plan) or the
      * request leaves (Scheduler::rbh_release) */

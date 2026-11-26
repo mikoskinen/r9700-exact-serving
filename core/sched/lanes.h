@@ -425,11 +425,19 @@ public:
     /* tp8 loop P107: a time-hold episode (LBG's RADIANCE_PP_LONG_BG_HOLD_MS hold / RBH's, from the first hold) ended lent / home after
      * `us`, `past` when longer than twice the bound; a hold re-armed in the plan its bound ran out in (lever LBA's second walk; today's
      * form); an expiry that stood for its plan (HXP, pp_long_bg + 4096) */
-    void note_hold_ep_locked(bool lent, int64_t us, bool past) {
+    void note_hold_ep_locked(bool lent, int64_t us, bool past, int64_t gap_us = 0, const int32_t* unwalked = nullptr) {
         ++(lent ? hold_ep_lent_ : hold_ep_home_);
         hold_ep_us_ += us;
         hold_ep_max_us_ = std::max(hold_ep_max_us_, us);
         if (past) ++hold_ep_past_;
+        /* tp8 loop P107 (PREFILL round 105 reading aid): the plans an episode's chunk went through no LBG walk and was not planned (SRB
+         * sit-out / --prefill-interleave hold / not planned otherwise), over every episode and over those past twice the bound, and the
+         * past ones' longest gap between two LBG walks */
+        for (int k = 0; k < 3 && unwalked; ++k) {
+            hold_ep_unw_[k] += unwalked[k];
+            if (past) hold_ep_past_unw_[k] += unwalked[k];
+        }
+        if (past) hold_ep_past_gap_us_ = std::max(hold_ep_past_gap_us_, gap_us);
     }
     void note_hxp_locked(bool stood) { ++(stood ? hxp_stood_ : hxp_rearm_); }
     /* tp8 loop P107b (lever HRB, fn4 pp_long_bg + 32768 / + 65536): a plan whose early LBA walk gave held / lent chunks' rows back to the
@@ -497,6 +505,7 @@ public:
         /* tp8 loop P107: time-hold episodes ended lent / home, their summed / longest us, those past twice the bound; holds re-armed
          * in their expiry's plan, expiries that stood (HXP) */
         int64_t hold_ep_lent = 0, hold_ep_home = 0, hold_ep_us = 0, hold_ep_max_us = 0, hold_ep_past = 0, hxp_rearm = 0, hxp_stood = 0;
+        int64_t hold_ep_unw[3] = {}, hold_ep_past_unw[3] = {}, hold_ep_past_gap_us = 0;   /* tp8 loop P107 (round 105 reading aid) */
         /* tp8 loop P107b (lever HRB): plans that gave rows back, the held / lent rows given back, plans of them that admitted >= 1, the
          * requests they admitted */
         int64_t hrb_plans = 0, hrb_rows_held = 0, hrb_rows_lent = 0, hrb_adm_plans = 0, hrb_adm = 0;
@@ -576,6 +585,8 @@ public:
         c.hold_ep_past = hold_ep_past_;
         c.hxp_rearm = hxp_rearm_;
         c.hxp_stood = hxp_stood_;
+        for (int k = 0; k < 3; ++k) { c.hold_ep_unw[k] = hold_ep_unw_[k]; c.hold_ep_past_unw[k] = hold_ep_past_unw_[k]; }
+        c.hold_ep_past_gap_us = hold_ep_past_gap_us_;
         c.hrb_plans = hrb_plans_;
         c.hrb_rows_held = hrb_rows_held_;
         c.hrb_rows_lent = hrb_rows_lent_;
@@ -618,6 +629,7 @@ private:
     int64_t crl_n_[kCrlN] = {};             /* tp8 loop D129 (lever CRL) */
     int64_t hold_ep_lent_ = 0, hold_ep_home_ = 0, hold_ep_us_ = 0, hold_ep_max_us_ = 0, hold_ep_past_ = 0, hxp_rearm_ = 0,
             hxp_stood_ = 0;   /* tp8 loop P107 */
+    int64_t hold_ep_unw_[3] = {}, hold_ep_past_unw_[3] = {}, hold_ep_past_gap_us_ = 0;   /* tp8 loop P107 (round 105 reading aid) */
     int64_t hrb_plans_ = 0, hrb_rows_held_ = 0, hrb_rows_lent_ = 0, hrb_adm_plans_ = 0, hrb_adm_ = 0;   /* tp8 loop P107b (lever HRB) */
     int64_t long_hold_ms_ = 5000;           /* RADIANCE_PP_LONG_BG_HOLD_MS (long_hold_ms, tp8 loop P59b) */
     bool    span_on_ = true;                /* RADIANCE_PP_SPAN (span_on) */

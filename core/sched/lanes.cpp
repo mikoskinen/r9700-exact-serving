@@ -1417,6 +1417,12 @@ void Scheduler::lane_split_own() {
 int Scheduler::lane_long_bg(StepEntry& e, int n_bg, bool lbn, bool lbt) {
     SchedReq& s = *reqs_[(size_t)e.slot];
     Request& r = *s.req;
+    {   /* tp8 loop P107 (PREFILL round 105, reading aid): its chunk went through an LBG walk in this plan; the gap since the last one */
+        const int64_t now = std::max<int64_t>(mono_us(), 1);
+        if (s.long_ep_us > 0 && s.long_walk_us > 0) s.long_gap_us = std::max(s.long_gap_us, now - s.long_walk_us);
+        s.long_walk_tag = plan_tag_;
+        s.long_walk_us = now;
+    }
     const int b0 = lanes_->bg_lane();
     if (b0 < 0 || n_bg <= 0) return 0;
     if (r.embed || r.media || r.token_scores || r.n_draft != 0 || s.lent_hold || s.lent_pending > 0 || s.lent_tok) return 0;
@@ -1590,7 +1596,11 @@ int Scheduler::lane_long_bg(StepEntry& e, int n_bg, bool lbn, bool lbt) {
                 }
             }
             wait = now - s.long_hold_us < lanes_->long_hold_ms() * 1000;
-            if (wait && s.long_ep_us <= 0) s.long_ep_us = now;   /* tp8 loop P107: an episode opens at its first hold */
+            if (wait && s.long_ep_us <= 0) {   /* tp8 loop P107: an episode opens at its first hold */
+                s.long_ep_us = now;
+                s.long_gap_us = 0;
+                s.ep_unwalked[0] = s.ep_unwalked[1] = s.ep_unwalked[2] = 0;
+            }
             if (!wait) s.long_exp_tag = plan_tag_;                /* tp8 loop P107: the bound ran out in this plan */
         }
         if (wait) {
@@ -1982,7 +1992,11 @@ bool Scheduler::lane_rbh_hold(StepEntry& e) {
         lanes_->note_rbh_pin_locked(true);
     }
     s.ckpt_src = rst;   /* the next plan's entry restores (scheduler.cpp: e.ckpt_restore = s.ckpt_src) */
-    if (s.long_ep_us <= 0) s.long_ep_us = now;   /* tp8 loop P107: an episode opens at its first hold */
+    if (s.long_ep_us <= 0) {   /* tp8 loop P107: an episode opens at its first hold */
+        s.long_ep_us = now;
+        s.long_gap_us = 0;
+        s.ep_unwalked[0] = s.ep_unwalked[1] = s.ep_unwalked[2] = 0;
+    }
     ++s.lst.rbh_held;
     if (lanes_->note_rbh_held_locked())
         RAD_INFO("lanes: lever RBH (fn4 pp_bg_restore 2, tp8 loop P77): request %llu's restore entry [%d, %d) beside lane %d's decode rows "
@@ -2013,7 +2027,12 @@ void Scheduler::long_ep_end(SchedReq& s, bool lent) {
     s.long_ep_us = 0;
     ++(lent ? s.lst.hold_ep_lent : s.lst.hold_ep_home);
     s.lst.hold_ep_max_us = std::max(s.lst.hold_ep_max_us, us);
-    if (lanes_) lanes_->note_hold_ep_locked(lent, us, us > 2 * lanes_->long_hold_ms() * 1000);
+    /* tp8 loop P107 (round 105 reading aid): the plans its chunk went through no LBG walk and was not planned, the longest gap */
+    for (int k = 0; k < 3; ++k) s.lst.ep_unwalked[k] += s.ep_unwalked[k];
+    s.lst.ep_gap_max_us = std::max(s.lst.ep_gap_max_us, s.long_gap_us);
+    if (lanes_) lanes_->note_hold_ep_locked(lent, us, us > 2 * lanes_->long_hold_ms() * 1000, s.long_gap_us, s.ep_unwalked);
+    s.long_gap_us = 0;
+    s.ep_unwalked[0] = s.ep_unwalked[1] = s.ep_unwalked[2] = 0;
 }
 
 /* tp8 dev M8: the entries lane_split_bg lent whole leave this lane's plan (prompt entries sit after the decode entries, so
@@ -2362,9 +2381,12 @@ void Scheduler::lane_prompt_note(SchedReq& s) {
     /* tp8 loop P107: its LBG / RBH time-hold episodes (first hold to lend / home), the longest, re-armed / stood expiries */
     if (s.lst.hold_ep_lent || s.lst.hold_ep_home || s.lst.hxp_rearm || s.lst.hxp_stood)
         p70 += fmt("; tp8 loop P107: %d time-hold episode(s) ended lent / %d home, the longest %.1f ms (bound %lld ms); %d hold(s) re-armed "
-                   "in the plan their bound ran out in, %d expiry(ies) stood for their plan (HXP, fn4 pp_long_bg + 4096)",
+                   "in the plan their bound ran out in, %d expiry(ies) stood for their plan (HXP, fn4 pp_long_bg + 4096); while they were open "
+                   "its chunk went through no LBG walk and was not planned in %d / %d / %d plan(s) (an SRB sit-out / the lane's "
+                   "--prefill-interleave hold / not planned otherwise), the longest gap between two LBG walks %.1f ms",
                    (int)s.lst.hold_ep_lent, (int)s.lst.hold_ep_home, (double)s.lst.hold_ep_max_us / 1000.0,
-                   lanes_ ? (long long)lanes_->long_hold_ms() : -1LL, (int)s.lst.hxp_rearm, (int)s.lst.hxp_stood);
+                   lanes_ ? (long long)lanes_->long_hold_ms() : -1LL, (int)s.lst.hxp_rearm, (int)s.lst.hxp_stood,
+                   (int)s.lst.ep_unwalked[0], (int)s.lst.ep_unwalked[1], (int)s.lst.ep_unwalked[2], (double)s.lst.ep_gap_max_us / 1000.0);
     /* tp8 loop P86 (lever LBA): an LBA ask past a head refused for budget admitted it */
     if (s.lst.lba > 0) p70 += "; tp8 loop P86: admitted past a head refused for budget (lever LBA, fn4 pp_long_bg + 128 x k)";
     /* tp8 loop P87 (lever SRB, fn4 sched_bi_srpt): admitted as the rule's choice ahead of the queue's order / a running prefill, and the
