@@ -148,7 +148,7 @@ static Route route_synth(int64_t tokens, int rank, uint64_t seed) {
 static Route route_ep_synth(int64_t tokens, uint64_t seed) {
     uint64_t rs = seed;
     auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; };
-    const int64_t NE = 4 * kE;
+    const int64_t NE = g_ep ? 4 * kE : kE;   /* round 238: --model main (tp-sliced: every expert on the rank) draws over its kE */
     std::vector<std::vector<int32_t>> by((size_t)NE);
     for (int64_t t = 0; t < tokens; ++t) {
         int32_t pick[32];
@@ -323,7 +323,7 @@ struct Call {          /* one (stage, projection) launch */
     }
 };
 
-struct Form { std::string name; int on, h, r, mt, wn, grid; int il = 0; int pg = 0; int wab = 0, wpd = 9; int xp = 0; };
+struct Form { std::string name; int on, h, r, mt, wn, grid; int il = 0; int pg = 0; int wab = 0, wpd = 9; int xp = 0; int wp = 0; };
 
 /* ---- value comparison (a rule-B form against the stock bytes) */
 static float bf2f(uint16_t b) { uint32_t u = (uint32_t)b << 16; float f; std::memcpy(&f, &u, 4); return f; }
@@ -407,7 +407,7 @@ static std::vector<std::string> split(const std::string& s) {
     return v;
 }
 static bool parse_form(const std::string& n0, Form* f) {
-    f->name = n0; f->h = 4; f->r = 1; f->mt = 4; f->wn = 0; f->grid = 0; f->il = 0; f->pg = 0; f->wab = 0; f->wpd = 9; f->xp = 0;
+    f->name = n0; f->h = 4; f->r = 1; f->mt = 4; f->wn = 0; f->grid = 0; f->il = 0; f->pg = 0; f->wab = 0; f->wpd = 9; f->xp = 0; f->wp = 0;
     std::string n = n0;
     /* a leading "wpeABpPD-" (bench, -DR4D_XM_TL builds): the IL gate_up's waves-per-EU form AB at PD */
     { int ab = 0, pd = 0; size_t q = n.find('-');
@@ -426,6 +426,21 @@ static bool parse_form(const std::string& n0, Form* f) {
     if (n == "mx5il") { f->on = -9; return true; }   /* lever WIL: drafter_mx 5's forms on the tile-interleaved weights */
     if (n == "mx5ilp") { f->on = -9; f->pg = 1; return true; }   /* lever XPG: mx5il at the resident grid */
     if (n == "mx6") { f->on = -11; return true; }    /* the switch drafter_mx 6 (lever XPG: 5's forms at the resident grid) */
+    /* round 238 (lever MXP): mxp[N] = drafter_mx 6 with the wide form's serving bound at N tokens (default 513); every other form
+     * runs with MXP off (the reference arms) */
+    if (n == "mxp") { f->on = -11; f->wp = 513; return true; }
+    { int x = 0; if (std::sscanf(n.c_str(), "mxp%d", &x) == 1 && x >= 1) { f->on = -11; f->wp = x; return true; } }
+    {   /* uNT[aAB] (round 238, lever MXP): xm_wpl_kernel (the wide form with xm_wl's weight loader) pinned */
+        int a = 0, ab = 0;
+        if (std::sscanf(n.c_str(), "u%da%d", &a, &ab) == 2) { f->on = 1; f->h = 24576 + a + 16 * ab; return true; }
+        if (std::sscanf(n.c_str(), "u%d", &a) == 1) { f->on = 1; f->h = 24576 + a; return true; }
+    }
+    {   /* vWRnNTpPDsSB (round 238, lever MXP): the wide form xm_wp_kernel pinned */
+        int a = 0, b = 0, d = 0, sb = 0;
+        int ab = 0;
+        if (std::sscanf(n.c_str(), "v%dn%dp%ds%da%d", &a, &b, &d, &sb, &ab) == 5) { f->on = 1; f->h = 20480 + d + 16 * sb + 256 * ab; f->r = a; f->mt = b; return true; }
+        if (std::sscanf(n.c_str(), "v%dn%dp%ds%d", &a, &b, &d, &sb) == 4) { f->on = 1; f->h = 20480 + d + 16 * sb; f->r = a; f->mt = b; return true; }
+    }
     if (n == "mx6il") { f->on = -12; return true; }  /* drafter_mx 6 on the tile-interleaved weights (WIL + XPG) */
     if (n == "mx7il") { f->on = -13; return true; }  /* drafter_mx 7 on the tile-interleaved weights (WIL + XPG + XWO) */
     if (n == "mx8il") { f->on = -14; return true; }  /* drafter_mx 8 (round 87): 7 without lever WCN */
@@ -477,7 +492,10 @@ static bool parse_form(const std::string& n0, Form* f) {
     return false;
 }
 extern "C" void r4d_moe_mxfp4_pin_prefill(int form) __attribute__((weak));   /* round 236 bench hook; absent from a served libr4d.so */
+extern "C" void r4d_mx_wp(int min_tokens, int wr, int nt, int pd, int sb) __attribute__((weak));   /* round 238 (lever MXP) bench hook */
 static void apply_form(const Form& f) {
+    if (r4d_mx_wp) r4d_mx_wp(f.wp, 0, 0, 0, 0);
+    else if (f.wp) { std::fprintf(stderr, "form %s needs the round-238 libr4d hook\n", f.name.c_str()); std::exit(2); }
     if (r4d_moe_mxfp4_pin_prefill) r4d_moe_mxfp4_pin_prefill(f.xp);
     else if (f.xp) { std::fprintf(stderr, "form %s needs the round-236 libr4d hook\n", f.name.c_str()); std::exit(2); }
     g_il = f.on == -9 || f.on == -10 || f.on == -12 || f.on == -13 || f.on == -14 || f.il;
@@ -854,7 +872,7 @@ int main(int argc, char** argv) {
         if (route == "synth") {
             for (int st = 0; st < stages; ++st) rts.push_back(route_synth(tk, 0, 0xD5A2Cull + (uint64_t)tk + 1000003ull * (uint64_t)st));
         } else if (route == "epsynth") {
-            if (!g_ep) { std::fprintf(stderr, "--route epsynth needs --model ep\n"); return 2; }
+            if (!g_ep && model != "main") { std::fprintf(stderr, "--route epsynth needs --model ep or main\n"); return 2; }
             for (int st = 0; st < stages; ++st) rts.push_back(route_ep_synth(tk, 0x5EEDull + (uint64_t)tk * 7919ull + 1000003ull * (uint64_t)st));
         } else if (route.rfind("live:", 0) == 0) {
             const auto ls = split(route.substr(5));
