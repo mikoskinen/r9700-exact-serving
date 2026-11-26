@@ -174,7 +174,8 @@ int32_t KvramResidency::take_slot(size_t gi, bool may_evict, const std::vector<c
         if (!may_evict) return -1;
         /* lever KSL: lent slots come back before anyone is evicted -- every rank's slab drained to the smaller loan */
         if (lend_ && lend_tok_ > 0 && reclaim_) {
-            const int64_t want = std::max<int64_t>(0, lend_tok_ - std::max<int64_t>(lend_step_, g.bs));
+            /* what the walk in progress still needs plus the step, so a long prompt's history takes its slots back in one drain */
+            const int64_t want = std::max<int64_t>(0, lend_tok_ - std::max<int64_t>(lend_step_, g.bs) - need_hint_);
             if (reclaim_(want) == RAD_OK) {
                 lend_tok_ = want;
                 ++st_.lend_reclaims;
@@ -225,7 +226,9 @@ int64_t KvramResidency::promote_walk(size_t gi, S& s, const std::vector<int32_t>
             continue;
         }
         if (budget && *budget < g.block_bytes) return i;
+        need_hint_ = mandatory ? (n - i - 1) * g.bs : 0;   /* lever KSL: the rest of this walk, beyond the slot taken now */
         sl = take_slot(gi, may_evict, keep, in_step, out);
+        need_hint_ = 0;
         if (sl < 0) {
             if (mandatory) st_.mandatory_short += n - i;
             return i;
