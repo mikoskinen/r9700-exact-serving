@@ -2623,8 +2623,11 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
                     for (int64_t i = psk_i_at(n_computed + 1), q = psk_q(i); q < n_target; q = psk_q(++i))
                         if (q > n_computed && (i % psk_k_ == 0 || q == q32)) { in_way = true; break; }
             }
+            /* tp8 loop P128c (R + kCone1Wide): past the span's shared level for a lone prompt under the span minimum too */
+            const bool wide = fn4::cone1_wide(tail_inner_sw_);
             const auto fits = [&](int64_t rows) {
-                return rows <= budget && rows <= ti_limit_ && (span_now_ || geo_.shared_tok <= 0 || rows <= geo_.shared_tok);
+                return rows <= budget && rows <= ti_limit_ &&
+                       (span_now_ || wide || geo_.shared_tok <= 0 || rows <= geo_.shared_tok);
             };
             const bool room = fits(rest);
             /* tp8 loop P128b (R + kCone1Cut): where the join does not fit, this piece ends at the deepest multiple of

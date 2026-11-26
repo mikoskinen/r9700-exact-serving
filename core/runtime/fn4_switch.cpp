@@ -2485,7 +2485,8 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                             "tp8 loop P128: a lone prefill's piece whose next lever-PSK target lies less than R rows past its end "
                             "runs through the prompt's end where that fits, so the target's cone runs in one pass; 2592 = "
                             "deepseek41's reach under PSK-L20) or R + 131072 (also, where that does not fit, the piece cut back to "
-                            "the deepest multiple of 128 at or below the target less R, tp8 loop P128b)";
+                            "the deepest multiple of 128 at or below the target less R, tp8 loop P128b), + 262144 (the join may take the "
+                            "full plan for a prompt under the span minimum, tp8 loop P128c)";
             return false;
         }
         return true;
@@ -2953,6 +2954,7 @@ std::string state_json() {
     {
         const int ti = reported(s, kSchedTailInner);
         o += ", \"cone1\": {\"reach\": " + std::to_string(cone1_reach(ti)) + ", \"cut\": " + std::to_string(cone1_cut(ti) ? 1 : 0) +
+             ", \"wide\": " + std::to_string(cone1_wide(ti) ? 1 : 0) +
              ", \"merged\": " + std::to_string((long long)s.cone1[0].load(std::memory_order_relaxed)) +
              ", \"no_room\": " + std::to_string((long long)s.cone1[1].load(std::memory_order_relaxed)) +
              ", \"target_in_way\": " + std::to_string((long long)s.cone1[2].load(std::memory_order_relaxed)) +

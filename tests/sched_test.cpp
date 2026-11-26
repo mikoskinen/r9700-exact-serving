@@ -14404,8 +14404,9 @@ struct TiSwitch {
 TEST(lever_ti_the_switch_takes_0_and_1_and_starts_off) {
     std::string err;
     /* tp8 loop P128: and R = 128 .. 65536 rows (TI + lever CONE1 at reach R) */
-    for (int v : { 0, 1, 128, 512, 2592, 65536, 131072 + 128, 131072 + 2592, 131072 + 65536 }) CHECK(fn4::check("sched_tail_inner", v, &err));
-    for (int v : { -1, 2, 127, 65537, 131072, 131072 + 127, 131072 + 65537 }) {
+    for (int v : { 0, 1, 128, 512, 2592, 65536, 131072 + 128, 131072 + 2592, 131072 + 65536, 262144 + 2592, 393216 + 2592 })
+        CHECK(fn4::check("sched_tail_inner", v, &err));
+    for (int v : { -1, 2, 127, 65537, 131072, 131072 + 127, 131072 + 65537, 262144, 524288 + 2592 }) {
         CHECK(!fn4::check("sched_tail_inner", v, &err));
         CHECK(err.find("sched_tail_inner takes 0") != std::string::npos);
     }
@@ -16289,6 +16290,108 @@ TEST(lanes_cone1_runs_the_last_cone_in_one_pass_where_it_fits) {
                 (long long)(c1.back().b - c1.back().a), got[2].size(), (long long)(q2.b - q2.a),
                 (long long)(got[2].back().b - got[2].back().a), cone_ti, cone_c1, cone[2], (long long)rl_ti, (long long)rl_c1,
                 (long long)rl[2], merged[1], merged[2], no_room[1], no_room[2], cut[2]);
+    }
+}
+
+/* tp8 loop P128c (R + 262144, the wide join): START 44 (PRB, MXFP4 pair) ran sched_tail_inner 2592 at cold 16k with NO join -- the
+ * pair spans a lone prompt only from 8 intervals (16,384 rows; Engine set_span_min), so 15,777 rows plan at the span's shared level
+ * (2,112) and the 3,489-row join does not fit it. With the wide bit the join takes the full plan there: at span_min 16,384 and 2 / 3
+ * lanes, 2592 keeps TI's 8 pieces (no_room), 2592 + 262144 runs 7 (the last 3,489 rows, the fine tail's snapshot inside). */
+TEST(lanes_cone1_wide_joins_a_prompt_under_the_span_minimum) {
+    const auto cone1_count = [](const char* key) -> long long {
+        const std::string j = fn4::state_json();
+        const size_t at = j.find("\"cone1\": {");
+        if (at == std::string::npos) return -1;
+        const size_t k = j.find(std::string("\"") + key + "\": ", at);
+        return k == std::string::npos ? -1 : std::atoll(j.c_str() + k + std::strlen(key) + 4);
+    };
+    for (int lanes : { 2, 3 }) {
+        std::vector<std::pair<int64_t, int64_t>> got[2];
+        int ck_last[2] = { -1, -1 };
+        long long merged[2] = { 0, 0 }, no_room[2] = { 0, 0 };
+        const int64_t n_prompt = 15777;
+        for (int arm = 0; arm < 2; ++arm) {
+            TgSwitch tg(256);
+            TiSwitch ti(arm == 0 ? 2592 : 2592 + fn4::kCone1Wide);
+            const long long m0 = cone1_count("merged"), r0 = cone1_count("no_room");
+            Lanes L;
+            L.grid = 2048;
+            L.cfg.prefill_span = 2;
+            L.cfg.pp_plan_prefix = true;
+            L.max_tok = 4160;
+            L.max_ctx = 140000;
+            L.kv_blocks = 16384;
+            L.stage_rows = 1024;
+            L.win = 16;
+            L.seqs = 6;
+            REQUIRE_EQ(L.start(lanes), RAD_OK);
+            L.set.set_span_tail(8192);
+            L.set.set_span_short(24576);
+            for (int l = 0; l < lanes; ++l) {
+                L.at(l).set_tail_inner_capable(true);
+                L.at(l).set_psk_mode(4);
+                L.at(l).set_psk_cr(1, 5152);
+                L.at(l).set_psk_k(8);
+                L.at(l).set_span_min(16384);
+            }
+            const uint64_t s = L.submit(0, (int)n_prompt, 2);
+            REQUIRE(s != 0);
+            std::vector<int> fifo;
+            std::vector<char> busy((size_t)lanes, 0);
+            int next = 0, failed = 0;
+            for (int round = 0; round < 400; ++round) {
+                const Request* rq = L.req(0, s);
+                if (!rq || rq->state == ReqState::Failed || rq->state == ReqState::Finished || !rq->output.empty()) break;
+                std::vector<int> todo;
+                for (int k = 0; k < lanes; ++k) todo.push_back((next + k) % lanes);
+                for (size_t at = 0; at < todo.size(); ++at) {
+                    const int l = todo[at];
+                    if (busy[(size_t)l]) continue;
+                    std::vector<int> order, idle_after;
+                    for (int j = 1; j < lanes; ++j)
+                        if (!busy[(size_t)((l + j) % lanes)]) {
+                            order.push_back((l + j) % lanes);
+                            idle_after.push_back((l + j) % lanes);
+                        }
+                    for (int f : fifo) order.push_back(f);
+                    const RadBatch* b = L.plan(l, order);
+                    if (!b) continue;
+                    for (const StepEntry& e : L.at(l).plan().e)
+                        if (e.is_prefill && e.seq == s) {
+                            got[arm].push_back({ e.ctx_len, e.ctx_len + e.n_tokens });
+                            if (e.ctx_len + e.n_tokens == n_prompt) ck_last[arm] = e.ckpt_tok;
+                        }
+                    busy[(size_t)l] = 1;
+                    fifo.push_back(l);
+                    next = (l + 1) % lanes;
+                    todo.insert(todo.begin() + (ptrdiff_t)at + 1, idle_after.begin(), idle_after.end());
+                }
+                if (fifo.empty()) break;
+                const int l = fifo.front();
+                fifo.erase(fifo.begin());
+                if (L.commit(l, 5) < 0) ++failed;
+                busy[(size_t)l] = 0;
+            }
+            CHECK_EQ(failed, 0);
+            REQUIRE(L.req(0, s) != nullptr);
+            CHECK_EQ(L.req(0, s)->n_computed, n_prompt);
+            std::sort(got[arm].begin(), got[arm].end());
+            merged[arm] = cone1_count("merged") - m0;
+            no_room[arm] = cone1_count("no_room") - r0;
+        }
+        REQUIRE_EQ(got[0].size(), (size_t)8);
+        REQUIRE_EQ(got[1].size(), (size_t)7);
+        CHECK_EQ(got[0].back().first, 14336);
+        CHECK_EQ(got[1].back().first, 12288);
+        for (size_t i = 0; i + 1 < got[1].size(); ++i) CHECK(got[1][i] == got[0][i]);
+        CHECK_EQ(merged[0], 0);
+        CHECK(no_room[0] >= 1);
+        CHECK(merged[1] >= 1);
+        const int64_t tail = (n_prompt - 128) / 256 * 256;
+        CHECK_EQ(got[1].back().first + ck_last[1] + 1, tail);
+        fprintf(stderr, "    %lld tokens at span_min 16384, %d lanes: 2592 -> %zu pieces (last %lld rows, no_room %lld); + wide -> %zu pieces (last %lld "
+                        "rows, merged %lld)\n", (long long)n_prompt, lanes, got[0].size(), (long long)(got[0].back().second - got[0].back().first),
+                no_room[0], got[1].size(), (long long)(got[1].back().second - got[1].back().first), merged[1]);
     }
 }
 
