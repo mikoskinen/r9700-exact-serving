@@ -20077,10 +20077,11 @@ TEST(lbp_an_idle_bg_lane_pulls_the_next_lbg_piece_and_serves_one_process_tokens)
     };
     /* RADIANCE_PP_LBP_TEST_HOLD_MS=60: a decode lane plans >= 60 ms after its commit (the cards' order: the home's step in flight while a
      * BG piece commits; this backend's decode steps end at once, so the home would always plan -- and lend -- first) */
-    const std::vector<std::string> base = { "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+    const std::vector<std::string> base = { "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
                                             "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1",
-                                            "RADIANCE_PP_LONG_BG=2", "RADIANCE_PP_LBP_TEST_HOLD_MS=60" };
-    struct Arm { const char* name; bool env, post; int mut; int val = 1; };
+                                            "RADIANCE_PP_LBP_TEST_HOLD_MS=60" };
+    /* tp8 loop D141 (lever LBK, DECODE round 117): lanes / bg = --pp-lanes and RADIANCE_PP_BG_LANE (= RADIANCE_PP_LONG_BG) of the arm */
+    struct Arm { const char* name; bool env, post; int mut; int val = 1; int lanes = 4, bg = 2; };
     long long pulled_all = 0, lbo_all = 0;
     int mut_tries = 0;
     /* the mutant's catch is timing's (a pull while a piece is in flight is what it breaks, and the rows then run twice with the same bytes
@@ -20089,14 +20090,22 @@ TEST(lbp_an_idle_bg_lane_pulls_the_next_lbg_piece_and_serves_one_process_tokens)
      * at start and POSTed -- the same claims, and the LBP line counts pulls made in LBO's order */
     std::vector<Arm> arms = { Arm{ "LBG 2 (control)", false, false, 0 }, Arm{ "LBG 2 + LBP at start", true, false, 0 },
                               Arm{ "LBG 2 + LBP POSTed", false, true, 0 }, Arm{ "LBP mutant (rows in flight forgotten)", true, false, 1 },
-                              Arm{ "LBG 2 + LBO (pp_lbp 2) at start", true, false, 0, 2 }, Arm{ "LBG 2 + LBO (pp_lbp 2) POSTed", false, true, 0, 2 } };
+                              Arm{ "LBG 2 + LBO (pp_lbp 2) at start", true, false, 0, 2 }, Arm{ "LBG 2 + LBO (pp_lbp 2) POSTed", false, true, 0, 2 },
+                              /* tp8 loop D141 (lever LBK): the pull only while fewer than K other BG lanes are busy */
+                              Arm{ "LBG 2 + LBP + LBK 1 (pp_lbp 9) at start", true, false, 0, 9 },
+                              Arm{ "LBG 2 + LBO + LBK 1 (pp_lbp 10) POSTed", false, true, 0, 10 },
+                              Arm{ "MLN 5 lanes BG 3, LBG 3 + LBP (pp_lbp 1)", true, false, 0, 1, 5, 3 },
+                              Arm{ "MLN 5 lanes BG 3, LBG 3 + LBP + LBK 2 (pp_lbp 17) at start", true, false, 0, 17, 5, 3 } };
+    long long lbk_skips_all = 0;
     for (size_t ai = 0; ai < arms.size(); ++ai) {
         const Arm arm = arms[ai];
         std::vector<std::string> env = base;
-        if (arm.env) env.push_back(arm.val == 2 ? "RADIANCE_PP_LBP=2" : "RADIANCE_PP_LBP=1");
+        env.push_back("RADIANCE_PP_BG_LANE=" + std::to_string(arm.bg));
+        env.push_back("RADIANCE_PP_LONG_BG=" + std::to_string(arm.bg));
+        if (arm.env) env.push_back("RADIANCE_PP_LBP=" + std::to_string(arm.val));
         if (arm.mut) env.push_back("RADIANCE_PP_LBP_TEST_MUT=1");
         Serving sv;
-        REQUIRE(sv.start("1,3", cat(ext, { "--pp-lanes", "4" }), env));
+        REQUIRE(sv.start("1,3", cat(ext, { "--pp-lanes", std::to_string(arm.lanes) }), env));
         if (arm.post) {
             Call cl;
             std::string out;
@@ -20125,9 +20134,14 @@ TEST(lbp_an_idle_bg_lane_pulls_the_next_lbg_piece_and_serves_one_process_tokens)
             const size_t e = a == std::string::npos ? a : llog.find('\n', a);
             if (b != std::string::npos && (e == std::string::npos || b < e)) lbo = std::atoll(llog.c_str() + b + kLbo.size());
         }
+        /* tp8 loop D141 (lever LBK): its own line, "... K now %d)...: %lld idle BG lanes' pulls asked under a cap, %lld not made" */
+        long long lbk_asks = -1, lbk_skips = -1;
+        if (const size_t a = llog.rfind("lever LBK (fn4 pp_lbp + 8 x K"); a != std::string::npos)
+            if (const size_t c = llog.find(": ", llog.find(')', a)); c != std::string::npos)   /* after ") so far" / ") over the run" */
+                (void)std::sscanf(llog.c_str() + c, ": %lld idle BG lanes' pulls asked under a cap, %lld not made", &lbk_asks, &lbk_skips);
         fprintf(stderr, "    LBP %s: %d of %zu requests differ (%d empty); KV copy %s; order break %s; LBP line %s (%lld pulls, %lld pieces, "
-                        "%lld rows, %lld in LBO's order); exit %d / %d\n", arm.name, differ, ref.size(), empty, kv_equal ? "byte-equal" : "DIFFERS",
-                broken ? "YES" : "no", line ? "yes" : "no", pulls, pieces, rows, lbo, lrc, frc);
+                        "%lld rows, %lld in LBO's order); LBK asks %lld, not made %lld; exit %d / %d\n", arm.name, differ, ref.size(), empty,
+                kv_equal ? "byte-equal" : "DIFFERS", broken ? "YES" : "no", line ? "yes" : "no", pulls, pieces, rows, lbo, lbk_asks, lbk_skips, lrc, frc);
         if (arm.mut) {
             ++mut_tries;
             /* DECODE round 113 (DECODE NOTE 00:10 26.11.: the control once not caught in 3 runs): the mutant's piece overlaps rows in flight
@@ -20157,10 +20171,18 @@ TEST(lbp_an_idle_bg_lane_pulls_the_next_lbg_piece_and_serves_one_process_tokens)
         } else {
             CHECK(line);
             pulled_all += std::max(0LL, pieces);
-            if (arm.val == 2) lbo_all += lbo;
+            if ((arm.val & 3) == 2) lbo_all += lbo;
             else CHECK_EQ(lbo, 0LL);   /* pp_lbp 1: running order, no LBO count */
         }
+        if (arm.val >= 8) {   /* lever LBK: its line, the caps asked */
+            CHECK(lbk_asks >= 1);
+            lbk_skips_all += std::max(0LL, lbk_skips);
+        } else {
+            CHECK_EQ(lbk_asks, -1LL);   /* no cap: no LBK line (today's output) */
+        }
     }
+    fprintf(stderr, "    LBK: pulls not made at the cap over its three arms %lld\n", lbk_skips_all);
+    CHECK(lbk_skips_all >= 1);
     CHECK(pulled_all >= 1);   /* the pulls lent pieces in the LBP arms (timing decides how many in each) */
     fprintf(stderr, "    LBO: pulls in LBO's order over its two arms %lld\n", lbo_all);
     CHECK(lbo_all >= 1);

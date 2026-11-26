@@ -514,15 +514,23 @@ TEST(kvram_lend_mark_rules) {
     CHECK_OK(r.plan_step(b.kv, { { 1, true, 10 } }, &L));
     CHECK(r.stats().mandatory_short > 0);
     CHECK(r.check().empty());
-    /* with a hook, the same need takes the loan back first: the blocks land, nothing evicted */
+    /* with a hook, the same need takes the loan back first: the blocks land, nothing evicted -- in ONE drain: the walk's whole
+     * remaining need (group 2: 10 tokens short of slots + the step) is asked at once, not a step at a time */
     int asked = 0;
-    r.set_reclaim([&](int64_t) -> int { ++asked; return RAD_OK; });
-    r.set_lend_step(16);
+    std::vector<int64_t> asks;
+    r.set_reclaim([&](int64_t t) -> int { ++asked; asks.push_back(t); return RAD_OK; });
+    r.set_lend_step(4);
     CHECK_OK(b.kv.ensure(1, 40));
     L.clear();
+    const int64_t ev0 = r.stats().evictions;
     CHECK_OK(r.plan_step(b.kv, { { 1, true, 10 } }, &L));
     CHECK(asked > 0);
+    CHECK(asked <= 2);   /* one a group at most */
     CHECK(r.lend_tokens() < 108);
+    CHECK_EQ(r.stats().evictions, ev0);
+    std::printf("  KSL reclaims for a 10-row step after 10 short: %d (asked down to", asked);
+    for (int64_t t : asks) std::printf(" %lld", (long long)t);
+    std::printf(" tokens)\n");
     for (int32_t g : { 2, 3 }) for (int32_t blk : b.kv.block_table(1, g)) CHECK(r.slot_of(g, blk) >= 0);
     CHECK(r.check().empty());
     /* shrinking always succeeds */

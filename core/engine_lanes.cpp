@@ -2322,6 +2322,7 @@ int Engine::step_loop_lanes() {
     int64_t kv_check_at = 0;   /* tp8 S6: trunk steps shipped at the last KV-copy check */
     /* tp8 build lane (lever LBP, fn4 pp_lbp): the engine's pulls that lent (per round the switch's value; the line once it was set) */
     int64_t lbp_pulls = 0, lbp_rows_n = 0, lbo_pulls = 0;   /* lbo_pulls: tp8 loop PREFILL round 97, pulls made in LBO's order */
+    int64_t lbk_skips = 0, lbk_asks = 0;   /* tp8 loop D141 (lever LBK): idle BG lanes' pulls not made at the cap / asked under a cap */
     bool lbp_seen = false;
     uint64_t lbp_line_ns = 0;
     uint64_t bgn_line_ns = 0;   /* tp8 loop D137 (lever BGN) */
@@ -2352,6 +2353,11 @@ int Engine::step_loop_lanes() {
                  (long long)why[4], (long long)why[5], (long long)why[6],
                  lbo_pulls > 0 ? fmt("; pulls in lever LBO's order (fn4 pp_lbp 2: the fewest rows left first, tp8 loop PREFILL round 97) %lld",
                                      (long long)lbo_pulls).c_str() : "");
+        /* tp8 loop D141 (lever LBK): its own line once a cap was asked */
+        if (lbk_asks > 0)
+            RAD_INFO("two-node pipeline: lever LBK (fn4 pp_lbp + 8 x K, tp8 loop D141; K now %d)%s: %lld idle BG lanes' pulls asked under a cap, "
+                     "%lld not made (K other BG lanes busy: the lane planned its own work)", fn4::lbp_cap(fn4::pp_lbp()), when,
+                     (long long)lbk_asks, (long long)lbk_skips);
         /* host tests only (RADIANCE_PP_LBP_TEST_MUT=1, DECODE round 113): the mutant's pulls over rows in flight, its own line */
         if (mut_ov > 0) RAD_INFO("two-node pipeline: lever LBP test mutant (RADIANCE_PP_LBP_TEST_MUT=1)%s: %lld pulls lent over rows in flight",
                                  when, (long long)mut_ov);
@@ -2584,6 +2590,7 @@ int Engine::step_loop_lanes() {
         if (relay)
             for (int l = 1; l < lanes_.decode_n() && l < 32; ++l) pp_relay_mask_ |= 1u << l;
         const int lbp_v = fn4::lbp_pull_form(fn4::pp_lbp());   /* tp8 loop PREFILL round 97: 2 = lever LBO (SRB's order); D127: + 4 = LBL */
+        const int lbk_k = fn4::lbp_cap(fn4::pp_lbp());          /* tp8 loop D141 (lever LBK): + 8 x K = the pull only under K busy BG lanes */
         const bool lbp_on = (lbp_v == 1 || lbp_v == 2) && lanes_.bg_lane() >= 0;   /* tp8 build lane LBP */
         if (lbp_on) lbp_seen = true;
         std::vector<int> todo;
@@ -2854,7 +2861,17 @@ int Engine::step_loop_lanes() {
             /* tp8 build lane (lever LBP, fn4 pp_lbp 1): an idle BG lane with an empty inbox about to plan -- each decode lane lends its
              * running LBG prompt's next piece to it NOW (Scheduler::lbp_pull: the walk its next plan would make), so the piece's head goes
              * out in this round, not after the home's next commit; one piece a pull, the decode lanes asked in order 0, 1, ... */
-            if (lbp_on && lanes_.is_bg(l) && lanes_.inbox_n(l) == 0 && !mg.on) {
+            bool lbk_cap_hit = false;
+            if (lbp_on && lbk_k > 0 && lanes_.is_bg(l) && lanes_.inbox_n(l) == 0 && !mg.on) {
+                /* tp8 loop D141 (lever LBK; FINDINGS DECODE ANSWER 10:0x 26.11., lq350-sta ilm3b): at most K BG lanes run pulled pieces --
+                 * the pull waits while K OTHER BG lanes have a step in flight or a piece in their inbox; this lane plans its own work */
+                int other = 0;
+                for (int m = 0; m < n_lanes_; ++m)
+                    if (m != l && lanes_.is_bg(m) && (busy[(size_t)m] || lanes_.inbox_n(m) > 0)) ++other;
+                ++lbk_asks;
+                if (other >= lbk_k) { lbk_cap_hit = true; ++lbk_skips; }
+            }
+            if (lbp_on && !lbk_cap_hit && lanes_.is_bg(l) && lanes_.inbox_n(l) == 0 && !mg.on) {
                 lanes_.set_planners({ l });
                 /* tp8 loop PREFILL round 97 (lever LBO, fn4 pp_lbp 2; FINDINGS PREFILL NOTE 16:24 25.11.: in lane order a 645k prompt took
                  * 71 % of an arm's BG rows and the cold rests behind it waited 47-112 s): the decode lanes asked fewest rows left first --

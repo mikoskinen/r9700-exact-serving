@@ -1228,6 +1228,17 @@ TEST(pp_lbp_is_the_leaders_alone_after_pp_kvf) {
     REQUIRE(std::getenv("RADIANCE_PP_LBP") == nullptr);
     std::string e;
     for (int v : { 0, 1, 2, 4, 5, 6 }) CHECK(fn4::check("pp_lbp", v, &e));
+    /* tp8 loop D141 (lever LBK): + 8 x K, K 1..3, on a pull form (1 / 2, LBL's 4 or not) */
+    for (int v : { 9, 10, 13, 14, 17, 18, 21, 22, 25, 26, 29, 30 }) CHECK(fn4::check("pp_lbp", v, &e));
+    CHECK_EQ(fn4::lbp_cap(17), 2);
+    CHECK_EQ(fn4::lbp_pull_form(17), 1);
+    CHECK_EQ(fn4::lbp_pull_form(26), 2);
+    CHECK(fn4::lbp_lbl(13) && !fn4::lbp_lbl(9));
+    CHECK_EQ(fn4::lbp_cap(6), 0);
+    for (int v : { 11, 12, 16, 20, 24, 28, 31, 32, 40 }) {   /* no pull form under the cap, or K out of range */
+        CHECK(!fn4::check("pp_lbp", v, &e));
+        CHECK(e.find("lever LBK") != std::string::npos);
+    }
     for (int v : { 3, 7, 8, -1 }) {
         CHECK(!fn4::check("pp_lbp", v, &e));
         CHECK(e.find("pp_lbp takes 0 (today) or 1") != std::string::npos);

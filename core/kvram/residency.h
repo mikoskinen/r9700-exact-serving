@@ -132,6 +132,7 @@ private:
     bool    lend_ = false;           /* lever KSL */
     int64_t lend_tok_ = 0;
     int64_t lend_step_ = 1;
+    int64_t need_hint_ = 0;          /* lever KSL: tokens the mandatory walk in progress still needs (one reclaim, not one a step) */
     int     lend_mut_ = 0;
     std::function<int(int64_t)> reclaim_;
 
