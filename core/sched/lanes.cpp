@@ -106,7 +106,7 @@ void LaneSet::init(std::vector<Scheduler*> lanes) {
                      fn4::long_bg_lba_rows(fn4::pp_long_bg()) > 0
                          ? fmt("; + 128 x %d (tp8 loop P86, LBA): LBG's walk runs before the admission walk, and a walk stopped at a head "
                                "refused for budget goes on for fresh whole rests of <= %d rows on the rows it took out%s",
-                               (fn4::pp_long_bg() & ~4096) >> 7, fn4::long_bg_lba_rows(fn4::pp_long_bg()),
+                               (fn4::pp_long_bg() & ~(4096 | 8192)) >> 7, fn4::long_bg_lba_rows(fn4::pp_long_bg()),
                                fn4::long_bg_hxp(fn4::pp_long_bg())
                                    ? "; + 4096 (tp8 loop P107, HXP): a time hold's expiry stands for the rest of its plan (LBA's second "
                                      "walk runs the chunk home instead of opening a fresh window)"
@@ -115,7 +115,11 @@ void LaneSet::init(std::vector<Scheduler*> lanes) {
                          ? "; + 4096 (tp8 loop P107, HXP): a time hold's expiry stands for the rest of its plan (one walk a plan "
                            "without LBA: nothing changes)"
                          : "");
-        else
+        if (bg_lane() >= 0 && fn4::long_bg_crl(fn4::pp_long_bg()))   /* tp8 loop D129 (lever CRL) */
+            RAD_INFO("lanes: RADIANCE_PP_LONG_BG=%d: + 8192 (tp8 loop D129, CRL) -- a PSK-CR cone replay's chunk beside decode rows goes "
+                     "through LBG's walk too: its pieces the cold run's grid chunks up to the replay's end, each a replay chunk while it "
+                     "starts below that end, the one snapshot at the end", fn4::pp_long_bg());
+        if (bg_lane() < 0)
             RAD_WARN("lanes: RADIANCE_PP_LONG_BG=%d (tp8 loop P59b) without BG lanes (RADIANCE_PP_BG_LANE): nothing to lend to, a long "
                      "prompt's chunks run as before", fn4::pp_long_bg());
     }
@@ -963,6 +967,7 @@ int64_t Scheduler::lane_lba_early(bool hold_prefill, int32_t* capped_at) {
      * too (lane_split_own's LBL branch, before the admission walk), so a held one leaves the plan's budget to the admissions as LBA's
      * held chunks do */
     const bool lbl = fn4::lbp_lbl(fn4::pp_lbp()) && long_bg > 0;
+    const bool crl = fn4::long_bg_crl(v) && long_bg > 0;   /* tp8 loop D129 (lever CRL): a cone replay's chunk takes this walk too */
     bool any_dec = false;   /* lane_split_own's LBG walk runs in a MIXED plan only (decode rows beside) */
     for (const StepEntry& e : plan_.e) any_dec = any_dec || !e.is_prefill;
     if (!any_dec) return 0;
@@ -971,12 +976,13 @@ int64_t Scheduler::lane_lba_early(bool hold_prefill, int32_t* capped_at) {
     for (size_t ei = 0; ei < plan_.e.size(); ++ei) {
         StepEntry& e = plan_.e[ei];
         const bool base = e.home < 0 && e.is_prefill && e.slot >= 0 && (size_t)e.slot < reqs_.size() && reqs_[(size_t)e.slot] &&
-                          reqs_[(size_t)e.slot]->req && !e.cr_replay && e.n_spec == 0;
-        const bool lbl_e = lbl && base && e.produces_token && e.ckpt_restore < 0 && reqs_[(size_t)e.slot]->lst.long_bg > 0 &&
+                          reqs_[(size_t)e.slot]->req && (!e.cr_replay || (crl && !e.produces_token)) && e.n_spec == 0;
+        const bool lbl_e = lbl && base && !e.cr_replay && e.produces_token && e.ckpt_restore < 0 && reqs_[(size_t)e.slot]->lst.long_bg > 0 &&
                            reqs_[(size_t)e.slot]->lent > 0;
         if (!lbl_e && !(base && !e.produces_token && (e.ckpt_restore < 0 || rbg)))
             continue;
         int got = lane_long_bg(e, long_bg, lbn);
+        if (e.cr_replay && got > 0) lanes_->note_crl_locked(got == 2 ? LaneSet::kCrlHeld : -1);   /* tp8 loop D129 */
         if (lbl_e) {   /* as lane_split_own's LBL branch: lent, else held (pieces run) */
             if (got == 1) {
                 lanes_->note_lbl_locked(LaneSet::kLblLent);
@@ -1061,6 +1067,8 @@ void Scheduler::lane_split_own() {
     /* tp8 loop D127 (lever LBL, fn4 pp_lbp + 4; QUEUE P102 (b)): this decode lane's LAST chunk of a prompt whose LBG pieces are in flight goes
      * through LBG's walk too (below), never home beside the decode rows */
     const bool lbl = long_bg > 0 && fn4::lbp_lbl(fn4::pp_lbp());
+    /* tp8 loop D129 (lever CRL, fn4 pp_long_bg + 8192): a cone replay's chunk goes through LBG's walk too (below) */
+    const bool crl = long_bg > 0 && fn4::long_bg_crl(lbg_v);
     bool long_out = false;
     for (size_t ei = 0; ei < plan_.e.size(); ++ei) {
         StepEntry& e = plan_.e[ei];
@@ -1085,12 +1093,18 @@ void Scheduler::lane_split_own() {
             continue;
         }
         if (long_bg > 0 && e.home < 0 && e.is_prefill && !e.produces_token && e.slot >= 0 && (size_t)e.slot < reqs_.size() &&
-            reqs_[(size_t)e.slot] && reqs_[(size_t)e.slot]->req && !e.cr_replay && e.n_spec == 0 && (e.ckpt_restore < 0 || rbg) &&
-            lane_long_bg(e, long_bg, lbn) > 0) {
-            bg_out.push_back(ei);
-            long_out = true;
-            continue;
+            reqs_[(size_t)e.slot] && reqs_[(size_t)e.slot]->req && (!e.cr_replay || crl) && e.n_spec == 0 && (e.ckpt_restore < 0 || rbg)) {
+            const int got = lane_long_bg(e, long_bg, lbn);
+            if (e.cr_replay) lanes_->note_crl_locked(got == 2 ? LaneSet::kCrlHeld : got <= 0 ? LaneSet::kCrlHome : -1);
+            if (got > 0) {
+                bg_out.push_back(ei);
+                long_out = true;
+                continue;
+            }
         }
+        /* tp8 loop D129: a cone replay's chunk kept home beside decode rows (CRL off: today's only path), counted for CRL's line */
+        if (!crl && e.cr_replay && plan_.phase == RAD_PHASE_MIXED && e.home < 0 && e.is_prefill && dec_seqs > 0)
+            lanes_->note_crl_locked(LaneSet::kCrlHome);
         /* tp8 loop D127 (lever LBL, fn4 pp_lbp + 4; QUEUE P102 (b), FINDINGS PREFILL NOTE 18:40 25.11.): the LAST chunk (a token-producing
          * entry) of a prompt LBG has lent pieces of that are still in flight (s.lent > 0: lane_plan_begin bumped n_computed past them, so
          * this plan cut the rest from there; a piece still in an inbox / the snapshot hold / a lent first-token piece keep the request out
@@ -1449,6 +1463,14 @@ int Scheduler::lane_long_bg(StepEntry& e, int n_bg, bool lbn, bool lbt) {
         pc.e.ckpt_tok = -1;
         pc.e.snap_head = false;   /* tp8 loop P70: a piece carries its own (set below), never its home entry's */
         pc.e.n_accepted = 1;
+        /* tp8 loop D129 (lever CRL): a cone replay's walk -- a piece is a replay chunk while it starts below the replay's end (its rows then
+         * end at cr_end at the latest: lane_alone_chunk's chunk_end), the prompt's ordinary piece from there (the batch maps no slot -1 for
+         * it); the home entry's own flag (e.cr_replay = r.cr_end > n_computed) is the first piece's */
+        if (e.cr_replay) {
+            pc.e.cr_replay = r.cr_end > p;
+            lanes_->note_crl_locked(pc.e.cr_replay ? LaneSet::kCrlPieces : LaneSet::kCrlAfter);
+            if (pc.e.cr_replay) lanes_->note_crl_locked(LaneSet::kCrlRows, n);
+        }
         /* its snapshot, reserved as the home's plan reserves one; commit_checkpoint at its commit (lane_piece_done) */
         if (ck > 0) reserve_ckpt(pc.e, r, ck, (int32_t)(ck - p - 1));
         /* tp8 loop P70: as lane_split_own's walk */
@@ -1676,7 +1698,10 @@ int Scheduler::lbp_pull(int64_t* rows_out, bool srb_order) {
             int64_t p = 0;
             const int w = lbp_check(running_[k], mut, &p, nullptr);
             if (w >= 0) ++lbp_why_[w];
-            if (w == -1) (void)try_slot(running_[k], p);
+            if (w == -1) {
+                const bool ov = mut && reqs_[(size_t)running_[k]]->lent > 0;   /* host tests: the mutant pulls over rows in flight */
+                if (try_slot(running_[k], p) && ov) ++lbp_mut_ov_;
+            }
         }
     } else {   /* lever LBO (pp_lbp 2): the fewest rows left first (ties: running_'s order); every prompt asked counts */
         std::vector<std::tuple<int64_t, size_t, int32_t, int64_t>> cand;   /* (rows left, running_ index, slot, first row) */
@@ -1687,7 +1712,10 @@ int Scheduler::lbp_pull(int64_t* rows_out, bool srb_order) {
             if (w == -1) cand.emplace_back(left, k, running_[k], p);
         }
         std::sort(cand.begin(), cand.end());
-        for (size_t k = 0; k < cand.size() && got_pieces == 0; ++k) (void)try_slot(std::get<2>(cand[k]), std::get<3>(cand[k]));
+        for (size_t k = 0; k < cand.size() && got_pieces == 0; ++k) {
+            const bool ov = mut && reqs_[(size_t)std::get<2>(cand[k])]->lent > 0;   /* host tests: as above */
+            if (try_slot(std::get<2>(cand[k]), std::get<3>(cand[k])) && ov) ++lbp_mut_ov_;
+        }
     }
     lane_lent_now_.swap(keep);
     if (got_pieces > 0) {

@@ -771,11 +771,20 @@ TEST(pp_long_bg_is_the_leaders_alone_after_sched_pub_inc) {
     CHECK_EQ(fn4::long_bg_lanes(578), 2);      /* 2 + 64 + 4 x 128 */
     CHECK(fn4::long_bg_lbw(578) && !fn4::long_bg_lbt(578) && fn4::long_bg_lbt(594));
     /* tp8 loop P107: + 4096 (HXP: a time hold's expiry stands for its plan) on any value N >= 1 -- 4098, 4226 (+ LBA k 1), 5122 (the
-     * AgentX arms' 1026 + 4096), 6264 (2168 + 4096: every bit); 4096 alone, 8194 and + 17 x 128 are refused; the other parts read as
-     * without it */
+     * AgentX arms' 1026 + 4096), 6264 (2168 + 4096: every bit); 4096 alone and + 17 x 128 are refused; the other parts read as
+     * without it. tp8 loop D129: + 8192 (CRL: a cone replay's chunk through LBG's walk) on any value N >= 1 the same way -- 8194, 12290
+     * (2 + 4096 + 8192), 13314 (5122 + 8192); 8192 / 12288 alone (no lanes), + 16384, and + 17 x 128 with it refused */
     for (int v : { 4097, 4098, 4226, 5122, 6264 }) CHECK(fn4::check("pp_long_bg", v, &e));
-    for (int v : { 4096, 4096 + 16, 8194, 4096 + 2 + 17 * 128, 12290 }) CHECK(!fn4::check("pp_long_bg", v, &e));
+    for (int v : { 4096, 4096 + 16, 4096 + 2 + 17 * 128 }) CHECK(!fn4::check("pp_long_bg", v, &e));
     CHECK(e.find("+ 4096 (HXP") != std::string::npos);
+    for (int v : { 8193, 8194, 12290, 13314, 8192 + 6264 }) CHECK(fn4::check("pp_long_bg", v, &e));
+    for (int v : { 8192, 12288, 16386, 8192 + 2 + 17 * 128, 8192 + 16 }) CHECK(!fn4::check("pp_long_bg", v, &e));
+    CHECK(e.find("+ 8192 (CRL") != std::string::npos);
+    CHECK(fn4::long_bg_crl(8194) && fn4::long_bg_crl(13314) && !fn4::long_bg_crl(5122) && !fn4::long_bg_crl(8192));
+    CHECK_EQ(fn4::long_bg_lanes(13314), 2);
+    CHECK_EQ(fn4::long_bg_lba_rows(13314), fn4::long_bg_lba_rows(1026));
+    CHECK(fn4::long_bg_hxp(13314) && !fn4::long_bg_hxp(8194));
+    CHECK(fn4::long_bg_lbw(8192 + 6264) && fn4::long_bg_lbt(8192 + 6264) && fn4::long_bg_lba_rows(8192 + 6264) == 4096);
     CHECK(fn4::long_bg_hxp(5122) && !fn4::long_bg_hxp(1026) && !fn4::long_bg_hxp(4096));
     CHECK_EQ(fn4::long_bg_lanes(5122), 2);
     CHECK_EQ(fn4::long_bg_lba_rows(5122), fn4::long_bg_lba_rows(1026));

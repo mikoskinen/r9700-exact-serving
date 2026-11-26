@@ -21364,3 +21364,220 @@ TEST(d110_pce_the_room_gate_asks_in_the_cache_s_own_entries) {
     CHECK_EQ(p64.evict_calls, 1);
     CHECK(p64.evicted * 4 >= u.evicted && p64.evicted * 4 < u.evicted + 4);   /* the same blocks, a quarter of the entries */
 }
+
+/* tp8 loop D129 (lever CRL, fn4 pp_long_bg + 8192; DECODE round 113): a PSK-CR cone replay's chunk beside decode rows goes through LBG's
+ * walk as a cold chunk does. lq337 K (FINDINGS DECODE NOTE 00:17 26.11.): cone replays ride only their home decode lane's MIXED step --
+ * 45 steps, 24.5 lane-s, 22.9 s of decode holes inside them -- because every lend path excludes e.cr_replay. The PSK-CR geometry
+ * (cr_fixture: --checkpoint-interval 2048, span 2, 4160 rows, the full group cached, linear / conv / window state, reach 5152) over FOUR
+ * lanes (decode 0 / 1, BG 2 / 3, RADIANCE_PP_BG_LANE=2) in the engine's order (idle lanes plan, the oldest step in flight commits): three
+ * decoders on lane 0, then a 32,000-token follow-up whose 26,000-token hit has no snapshot at its grid point 22528 (the anchor 14336
+ * below) -- the replay [14336, 22528). Arms: pp_long_bg 2 (LBG; CRL off) and 2 + 8192 (CRL). Claims, every arm: each prompt row of the
+ * follow-up from 14336 planned exactly once, in position order; every entry starting below 22528 a replay chunk (StepEntry::cr_replay)
+ * ending at or below 22528, its full-group slots -1, its PSK plan the replay's (flag 1, ahead = 22528 - its end) on WHICHEVER lane runs
+ * it; every entry from 22528 none of that; the one snapshot inside the replay committed at 22528; the same chunk boundaries in every
+ * arm. A third arm, five lanes BG 3 (lever MLN): a walk lends three pieces, so one walk crosses 22528 (its later pieces unflagged). CRL off: every
+ * replay row on lane 0 beside its decoders; CRL on: replay rows on the BG lanes (the line's pieces > 0), lane 0's replay rows fewer. */
+namespace {
+struct CrLanes {
+    Fixture f;
+    LaneSet set;
+    std::vector<std::unique_ptr<Scheduler>> more;
+    int n = 4;
+    ~CrLanes() { for (auto& s : more) s->fini(); }
+    Scheduler& at(int l) { return l == 0 ? f.sch : *more[(size_t)(l - 1)]; }
+    int start() {
+        cr_fixture(f);
+        f.cfg.prefill_interleave = 8;
+        f.cfg.max_seqs = 12;
+        f.sch.set_lanes(n, &set);
+        RAD_TRY(f.start());
+        std::vector<BatchBuilder::RankIO> rio;
+        rio.push_back({ 0, nullptr, &f.prog });
+        std::vector<Scheduler*> all{ &f.sch };
+        for (int l = 1; l < n; ++l) {
+            more.push_back(std::make_unique<Scheduler>(f.sch, l, n, &set));
+            RAD_TRY(more.back()->init(f.prog, f.cfg, &f.kv, &f.pc, rio));
+            all.push_back(more.back().get());
+        }
+        set.init(all);
+        set.set_split(true, 16);
+        for (Scheduler* s : all) {
+            s->set_stage_rows(1024);
+            s->set_span_min(16384);
+            s->set_psk_mode(2);
+            s->set_psk_k(4);
+            if (s->set_psk_cr(1, 5152) != 1) return RAD_E_INVAL;
+        }
+        return RAD_OK;
+    }
+    int commit(int l, int32_t token) {
+        const StepPlan& p = at(l).plan();
+        std::vector<int32_t> a(p.e.size(), 0), t(p.e.size(), token);
+        std::vector<uint8_t> e(p.e.size(), 0);
+        Scheduler::StepResult r;
+        r.n_seq = (int)p.e.size();
+        r.n_accepted = a.data();
+        r.token = t.data();
+        r.eos = e.data();
+        return at(l).commit(r);
+    }
+};
+struct CrlRow { int lane = -1; int64_t ctx = 0, n = 0, ahead = -1; int replay = 0, flag = -1, neg = 0; bool dec_beside = false; };
+}
+
+TEST(lanes_crl_lends_a_cone_replays_chunks_to_idle_bg_lanes_as_replay_pieces) {
+    struct Env { ~Env() { unsetenv("RADIANCE_PP_BG_LANE"); } } env;
+    const int64_t H = 22528, from = 14336, prompt = 32000;
+    int64_t home_replay_rows[3] = { -1, -1, -1 }, bg_replay_rows[3] = { -1, -1, -1 }, after_pieces = -1;
+    std::vector<std::pair<int64_t, int64_t>> cuts[3];   /* the follow-up's chunks (ctx, rows): one process's grid in every arm */
+    /* arm 2: five lanes, BG 3 (lever MLN) -- a walk lends three pieces, so one walk crosses the replay's end (its later pieces the prompt's
+     * ordinary ones: the per-piece flag) */
+    for (const int arm : { 0, 1, 2 }) {
+        const int lanes = arm == 2 ? 5 : 4, nbg = arm == 2 ? 3 : 2;
+        setenv("RADIANCE_PP_BG_LANE", std::to_string(nbg).c_str(), 1);
+        DstSwitches restore;
+        struct Off { ~Off() { DstSwitches::set("pp_long_bg", 0); } } off;
+        CrLanes L;
+        L.n = lanes;
+        REQUIRE_EQ(L.start(), RAD_OK);
+        CHECK(DstSwitches::set("pp_long_bg", arm ? nbg + 8192 : nbg));
+        CHECK_EQ(fn4::long_bg_crl(fn4::pp_long_bg()), arm >= 1);
+        const int b0 = L.set.bg_lane();
+        REQUIRE_EQ(b0, lanes - nbg);
+        std::vector<int> busy((size_t)L.n, 0), fifo;
+        int next = 0;
+        /* the engine's order: every idle lane plans (naming the idle lanes after it, then the ones in flight), then the oldest step commits */
+        auto round = [&](const std::function<void(int, const RadBatch*)>& seen) {
+            std::vector<int> todo;
+            for (int k = 0; k < L.n; ++k) todo.push_back((next + k) % L.n);
+            for (size_t at = 0; at < todo.size(); ++at) {
+                const int l = todo[at];
+                if (busy[(size_t)l]) continue;
+                std::vector<int> order, idle_after;
+                for (int j = 1; j < L.n; ++j)
+                    if (!busy[(size_t)((l + j) % L.n)]) {
+                        order.push_back((l + j) % L.n);
+                        idle_after.push_back((l + j) % L.n);
+                    }
+                for (int q : fifo) order.push_back(q);
+                L.set.set_planners(order);
+                const RadBatch* b = L.at(l).step();
+                if (!b) continue;
+                seen(l, b);
+                busy[(size_t)l] = 1;
+                fifo.push_back(l);
+                next = (l + 1) % L.n;
+                todo.insert(todo.begin() + (ptrdiff_t)at + 1, idle_after.begin(), idle_after.end());
+            }
+            if (fifo.empty()) return false;
+            const int l = fifo.front();
+            fifo.erase(fifo.begin());
+            CHECK_OK(L.commit(l, 7));
+            busy[(size_t)l] = 0;
+            return true;
+        };
+        /* three decoders of lane 0's own (100-token prompts, long outputs), decoding before the follow-up arrives */
+        for (int d = 0; d < 3; ++d) REQUIRE(L.f.submit(100, 4000) != 0);
+        for (int k = 0; k < 6; ++k) (void)round([](int, const RadBatch*) {});
+        L.f.pc.seed(26000);
+        L.f.pc.lin = 14336;   /* the K4 anchor below the match */
+        L.f.pc.src = 5;
+        const uint64_t a = L.f.submit((int)prompt, 1);
+        REQUIRE(a != 0);
+        std::vector<CrlRow> rows;
+        for (int k = 0; k < 4000; ++k) {
+            const Request* r = L.f.sch.find(a);
+            if (!r || !r->output.empty() || r->state == ReqState::Finished || r->state == ReqState::Failed) break;
+            if (!round([&](int l, const RadBatch* b) {
+                    const StepPlan& pl = L.at(l).plan();
+                    bool dec = false;
+                    for (const StepEntry& e : pl.e) dec = dec || !e.is_prefill;
+                    int64_t row = 0;
+                    int kpf = 0;
+                    for (const StepEntry& e : pl.e) {
+                        if (e.seq == a && e.is_prefill) {
+                            CrlRow c;
+                            c.lane = l;
+                            c.ctx = e.ctx_len;
+                            c.n = e.n_tokens;
+                            c.replay = e.cr_replay ? 1 : 0;
+                            c.dec_beside = dec;
+                            for (int64_t t = 0; t < e.n_tokens; ++t) c.neg += b->kv[0].slot_mapping[row + t] < 0;
+                            std::vector<int32_t> ahead, prow, flags;
+                            int64_t dtok = 0;
+                            if (L.at(l).psk_plan(b->step, &ahead, &prow, &dtok, &flags) && (size_t)kpf < flags.size()) {
+                                c.flag = flags[(size_t)kpf];
+                                c.ahead = ahead[(size_t)kpf];
+                            }
+                            rows.push_back(c);
+                        }
+                        if (e.is_prefill) ++kpf;
+                        row += e.n_tokens;
+                    }
+                }))
+                break;
+        }
+        while (!fifo.empty()) (void)round([](int, const RadBatch*) {});
+        /* every row of the follow-up from the replay's start once, in position order */
+        REQUIRE(!rows.empty());
+        CHECK_EQ(rows.front().ctx, from);
+        int64_t p = from, home_rep = 0, bg_rep = 0, bad_flag = 0, bad_mask = 0, bad_end = 0, bad_after = 0;
+        for (const CrlRow& c : rows) {
+            CHECK_EQ(c.ctx, p);
+            p = c.ctx + c.n;
+            cuts[arm].emplace_back(c.ctx, c.n);
+            if (c.ctx < H) {
+                if (!c.replay || c.flag != 1 || c.ahead != H - (c.ctx + c.n)) ++bad_flag;
+                if (c.neg != c.n) ++bad_mask;
+                if (c.ctx + c.n > H) ++bad_end;
+                (c.lane >= b0 ? bg_rep : home_rep) += c.n;
+            } else {
+                if (c.replay || c.flag == 1 || c.neg != 0) ++bad_after;
+            }
+        }
+        CHECK_EQ(p, prompt);
+        const SchedMetrics m = L.f.sch.metrics();
+        const LaneSet::Counts lc = L.set.counts();
+        fprintf(stderr, "    D129 pp_long_bg %d: follow-up entries %zu, replay rows home %lld / on BG lanes %lld (of %lld), bad flag / plan %lld, "
+                        "bad mask %lld, past the end %lld, bad after %lld; psk_cr_hits %lld, psk_cr_end_ckpts %lld; snapshots committed",
+                fn4::pp_long_bg(), rows.size(), (long long)home_rep, (long long)bg_rep, (long long)(H - from), (long long)bad_flag,
+                (long long)bad_mask, (long long)bad_end, (long long)bad_after, (long long)m.psk_cr_hits, (long long)m.psk_cr_end_ckpts);
+        for (int64_t c : L.f.pc.committed) fprintf(stderr, " %lld", (long long)c);
+        fprintf(stderr, "; CRL line: pieces %lld (%lld rows), after %lld, held %lld, home %lld\n", (long long)lc.crl[LaneSet::kCrlPieces],
+                (long long)lc.crl[LaneSet::kCrlRows], (long long)lc.crl[LaneSet::kCrlAfter], (long long)lc.crl[LaneSet::kCrlHeld],
+                (long long)lc.crl[LaneSet::kCrlHome]);
+        CHECK_EQ(home_rep + bg_rep, H - from);
+        CHECK_EQ(bad_flag, 0LL);
+        CHECK_EQ(bad_mask, 0LL);
+        CHECK_EQ(bad_end, 0LL);
+        CHECK_EQ(bad_after, 0LL);
+        CHECK_EQ(m.psk_cr_hits, (int64_t)1);
+        /* psk_cr_end_ckpts counts RESERVATIONS at the end: a home entry held or lent by LBG's walk was planned with its own (lane_bg_drop
+         * leaves it uncommitted, as for any LBG chunk), so a walk over the end's chunk may count it twice or more; the committed snapshot
+         * at the end is one */
+        CHECK(m.psk_cr_end_ckpts >= (int64_t)1);
+        CHECK_EQ(std::count(L.f.pc.committed.begin(), L.f.pc.committed.end(), H), (std::ptrdiff_t)1);
+        for (int64_t c : L.f.pc.committed) CHECK(c >= H || c <= from);   /* no snapshot inside the replay but its end */
+        home_replay_rows[arm] = home_rep;
+        bg_replay_rows[arm] = bg_rep;
+        if (arm == 0) {
+            CHECK_EQ(bg_rep, 0LL);   /* today: a replay rides its home's step only */
+            CHECK_EQ(lc.crl[LaneSet::kCrlPieces], 0LL);
+        } else {
+            CHECK(bg_rep > 0);
+            CHECK(lc.crl[LaneSet::kCrlPieces] > 0);
+            CHECK_EQ(lc.crl[LaneSet::kCrlRows], bg_rep);
+        }
+        if (arm == 2) after_pieces = lc.crl[LaneSet::kCrlAfter];
+    }
+    CHECK(home_replay_rows[1] < home_replay_rows[0]);
+    CHECK(home_replay_rows[2] < home_replay_rows[0]);
+    CHECK(after_pieces > 0);     /* a walk crossed the replay's end: its later pieces unflagged (bad_after 0 above) */
+    CHECK(cuts[0] == cuts[2]);
+    CHECK(cuts[0] == cuts[1]);   /* the same chunk boundaries with the replay's pieces lent */
+    fprintf(stderr, "    D129: replay rows on lane 0 %lld (CRL off) -> %lld (on) / %lld (on, 5 lanes BG 3), on the BG lanes %lld -> %lld / %lld; "
+                    "pieces past the end in a replay's walk (5 lanes) %lld; chunk boundaries the same in every arm %d (%zu chunks)\n",
+            (long long)home_replay_rows[0], (long long)home_replay_rows[1], (long long)home_replay_rows[2], (long long)bg_replay_rows[0],
+            (long long)bg_replay_rows[1], (long long)bg_replay_rows[2], (long long)after_pieces, (int)(cuts[0] == cuts[1] && cuts[0] == cuts[2]),
+            cuts[0].size());
+}
