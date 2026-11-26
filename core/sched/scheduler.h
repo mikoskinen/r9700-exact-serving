@@ -867,6 +867,11 @@ public:
     int64_t ctx_pending() const;
 
     const StepPlan&      plan() const { return plan_; }
+    /* VRAM audit 26.11. lever SBT's counts (bt_n_: steps trimmed, rows held, prompt rows refused, admissions refused, steps
+     * not issued ahead, refill rows deferred, most / fewest rows a trimmed step kept) and the rows the last trim held */
+    const int64_t*       bt_counts() const { return bt_n_; }
+    int64_t              bt_held() const { return bt_held_; }
+    const BatchBuilder&  batch_builder() const { return builder_; }
     /* tp8 loop P58 (lever CDP): the planned step is a BG lane's carrying only a lone cold prompt's chunks (the frame's bit 128) */
     bool                 cold_bg_step() const { return cold_bg_step_; }
     const ChunkGeometry& geometry() const { return geo_; }
@@ -1248,6 +1253,25 @@ private:
     bool          cap_seq_noted_ = false, cap_over_noted_ = false;
     int64_t       cap_rows(StepPlan& p, bool ahead);
     void          cap_seq_note(int64_t max_seqs);   /* the cap below --max-num-seqs, said once */
+    /* VRAM audit 26.11. track B, lever SBT (RADIANCE_STEP_BT_TOKENS, BatchBuilder::bt_fits): the composition rule -- a step's
+     * rows x its block-table pitch inside every capped group's region, inflated for the step's derived passes. Inert (every
+     * call returns at its first test) while nothing is capped. bt_trim(): after the whole plan (lanes' cut included), a plan
+     * past the rule keeps its own prompt rows and takes its decode rows and lent pieces back in order of how many steps the
+     * rule held each one (longest first), then plan order, while the rule holds; the rest wait a step (a decode row: as one
+     * the budget left; a lent piece: back in the inbox, as a failed build's). So a long row and the rows it crowds out take
+     * turns. bt_prefill_fits(x): this plan's own prompt rows (+ x unless null) inside the rule (the plan's points that add a prompt row
+     * ask it before its KV: such a row waits a step, an admission is refused as a full step). bt_wait_: seq -> (steps held
+     * in a row, plan tag of the last). bt_held_: rows the last trim held -- no step is issued ahead while it is not 0 (the
+     * held rows' turn is the next step()'s). Counts (bt_n_): steps trimmed, rows held, prompt rows refused, admissions
+     * refused, steps not issued ahead, refill rows deferred, the most rows a trimmed step kept, the fewest. */
+    void          bt_trim();
+    bool          bt_prefill_fits(const StepEntry* x) const;
+    StepEntry     bt_probe(const Request& r, int64_t ctx, int64_t n) const;
+    std::unordered_map<uint64_t, std::pair<int32_t, int64_t>> bt_wait_;
+    int64_t       bt_held_ = 0;
+    int64_t       bt_n_[8] = {};
+    bool          bt_noted_ = false;
+    mutable StepPlan bt_tmp_;
     /* Lever CBH (fn4 sched_cb_hold_ms / sched_cb_hold_k, read at every step planned; RADIANCE_SCHED_CB_HOLD_MS / _K their values
      * at start): the hold in force (ms, 0 off) and K; whether a hold stands and since when (cbh_now); its counts (fn4 GET "cbh",
      * kCbhCounts: holds, by_k, by_timeout, by_idle, by_other, hold_ms, held_steps, cob_steps, cob_newcomers, single_steps; the
@@ -1688,6 +1712,9 @@ private:
     /* tp8 prefill P1: RADIANCE_PP_SPAN=0 under lanes -- plan_chunk cuts a span piece at an interior interval boundary */
     bool lane_span_cut(int64_t n_computed, int64_t n_target) const;
     void    lane_return_pieces();
+    /* lever SBT (VRAM audit 26.11.): one lent piece this lane's composition rule held back -- into the inbox for its next
+     * step, its home holding the sequence (lent_pending / lent_next), as lane_return_pieces does for a failed build's */
+    void    lane_return_piece(const StepEntry& e);
     /* What lane_split_own lent this step, so a step whose build fails takes it back (lane_unsplit_own):
      * nothing of that step ran, so a piece left in another lane would run past rows never computed. */
     struct LaneLent {

@@ -860,6 +860,25 @@ void Scheduler::lane_return_pieces() {
     }
 }
 
+/* lever SBT (VRAM audit 26.11.): lane_return_pieces' body for one piece -- the same inbox entry and home bookkeeping */
+void Scheduler::lane_return_piece(const StepEntry& e) {
+    if (!lanes_ || e.home < 0) return;
+    LaneSet::Piece p;
+    p.home = e.home;
+    p.e = e;
+    p.e.home = -1;
+    p.cold = cold_bg_step_;   /* tp8 loop P58: a lone cold prompt's chunk stays one */
+    lanes_->lend_locked(lane_, p, /*count=*/false);
+    if (Scheduler* home = lanes_->lane(e.home)) {
+        auto it = home->by_id_.find(e.seq);
+        if (it != home->by_id_.end() && home->reqs_[(size_t)it->second]) {
+            SchedReq& s = *home->reqs_[(size_t)it->second];
+            ++s.lent_pending;
+            if (s.lent_next < 0 || e.ctx_len < s.lent_next) s.lent_next = e.ctx_len;
+        }
+    }
+}
+
 /* The chunk an idle engine plans from position n (bi_chunk_plan's alone piece: the span where the request would span
  * alone, the interval grid, the tail, the prompt's end; lever TI's tail inside the chunk where the whole chunk fits a
  * step), with r's n_computed seen at n while it plans. */

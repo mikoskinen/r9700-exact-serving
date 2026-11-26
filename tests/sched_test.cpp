@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
 #include <deque>
 #include <new>
 #include <string>
@@ -7877,6 +7878,419 @@ TEST(d106_nbt_carves_the_null_handles_block_table_one_entry_a_row) {
     CHECK_EQ(bad, 0);
 }
 
+/* VRAM audit 26.11. track B, lever SBT (RADIANCE_STEP_BT_TOKENS=T): a full paged group's table region holds C = max(R x P(T),
+ * max_blocks) entries, P(T) the inflated pitch of a step of rows at <= T tokens with a max_tok chunk. The fixture: FULL attn of
+ * block 16 + a 64-token SWA window, max_ctx 16384, max_tok 64, 32 rows. At T = 1024: slack S = 64 + 128 = 192, reach =
+ * bucket(1216) 2048 + 64 + 192 + 2 = 2306 -> 145 blocks -> 192 on the 64-block grid (need 76 + 12 = 88 below it), so C = 32 x 192 =
+ * 6,144 entries (max_blocks 1,025: one 16k row fits, six do not) instead of 32 x 1,025 = 32,800; the window group (10 blocks a row)
+ * keeps its carve. (1) device_bytes moves by exactly the attn region; unset / 0 / junk / a T past max_ctx are today's; (2) the
+ * layout hash moves; (3) build() takes one 16k row, five 16k rows (5 x 1,025 = 5,125), 32 short rows, and refuses six 16k rows by
+ * name; bt_fits(exact) agrees with build, bt_fits(inflated) is stricter only at the edge. */
+TEST(sbt_carves_the_full_groups_tables_for_t_tokens_and_one_full_row) {
+    struct Env { ~Env() { unsetenv("RADIANCE_STEP_BT_TOKENS"); } } env;
+    unsetenv("RADIANCE_STEP_BT_TOKENS");
+    Fixture f;
+    f.build(8192, 64, 64, 16384, /*windowed=*/true, /*linear=*/false);
+    REQUIRE_EQ(f.prog.kv_groups.size(), (size_t)2);
+    ChunkGeometry geo;
+    CHECK_OK(chunk_geometry_resolve(f.prog, f.cfg, &geo));
+    KVGeom kvg = KVGeom::of(f.prog.kv_groups);
+    auto align = [](int64_t b) { return (b + 255) / 256 * 256; };
+    const int64_t off = BatchBuilder::device_bytes(f.prog, f.cfg, kvg);
+    for (const char* v : { "0", "", "x", "-5", "16384", "99999" }) {
+        setenv("RADIANCE_STEP_BT_TOKENS", v, 1);
+        CHECK_EQ(BatchBuilder::device_bytes(f.prog, f.cfg, kvg), off);
+    }
+    setenv("RADIANCE_STEP_BT_TOKENS", "1024", 1);
+    CHECK_EQ(BatchBuilder::bt_tokens_env(), (int64_t)1024);
+    const int64_t on = BatchBuilder::device_bytes(f.prog, f.cfg, kvg);
+    fprintf(stderr, "    SBT slab %lld -> %lld B at T 1024 (attn region %lld -> %lld entries)\n", (long long)off, (long long)on,
+            (long long)(32 * 1025), (long long)(32 * 192));
+    CHECK_EQ(off - on, align(32 * 1025 * 4) - align(32 * 192 * 4));
+    /* D47's rows: 2 rows -> C = max(2 x 192, 1,025) = 1,025 (one full row) */
+    {
+        unsetenv("RADIANCE_STEP_BT_TOKENS");
+        const int64_t off2 = BatchBuilder::device_bytes(f.prog, f.cfg, kvg, 2);
+        setenv("RADIANCE_STEP_BT_TOKENS", "1024", 1);
+        CHECK_EQ(off2 - BatchBuilder::device_bytes(f.prog, f.cfg, kvg, 2), align(2 * 1025 * 4) - align(1025 * 4));
+    }
+    std::vector<BatchBuilder::RankIO> rio;
+    rio.push_back({ 0, nullptr, &f.prog });
+    BatchBuilder bb, ref;
+    CHECK_OK(bb.init(f.prog, f.cfg, geo, kvg, rio));
+    unsetenv("RADIANCE_STEP_BT_TOKENS");
+    CHECK_OK(ref.init(f.prog, f.cfg, geo, kvg, rio));
+    CHECK(bb.bt_capped());
+    CHECK(!ref.bt_capped());
+    CHECK_EQ(bb.bt_cap_entries(0), (int64_t)(32 * 192));
+    CHECK_EQ(bb.bt_cap_entries(1), ref.bt_cap_entries(1));
+    CHECK_EQ(ref.bt_cap_entries(0), (int64_t)(32 * 1025));
+    CHECK(bb.layout_hash() != ref.layout_hash());
+    /* six long sequences (16,000 tokens held) and 32 short ones (600) */
+    for (uint64_t id = 1; id <= 6; ++id) {
+        CHECK_OK(f.kv.add_sequence(id));
+        CHECK_OK(f.kv.ensure(id, 16000));
+    }
+    for (uint64_t id = 101; id <= 132; ++id) {
+        CHECK_OK(f.kv.add_sequence(id));
+        CHECK_OK(f.kv.ensure(id, 600));
+    }
+    Request r;
+    r.prompt.assign(16, 1);
+    StepPlan p;
+    auto plan = [&](int longs, int shorts) {
+        p.reset();
+        int card = 0;
+        auto add = [&](uint64_t id, int32_t ctx) {
+            StepEntry e;
+            e.seq = id;
+            e.card = card++;
+            e.req = &r;
+            e.n_tokens = 1;
+            e.ctx_len = ctx;
+            e.produces_token = true;
+            p.e.push_back(e);
+            p.n_tok += 1;
+        };
+        for (int i = 0; i < longs; ++i) add(1 + (uint64_t)i, 15999);
+        for (int i = 0; i < shorts; ++i) add(101 + (uint64_t)i, 599);
+    };
+    int step = 0;
+    plan(1, 0);
+    CHECK(bb.bt_fits(p, f.kv, false) && bb.bt_fits(p, f.kv, true));
+    CHECK(bb.build(p, f.kv, step++) != nullptr);
+    plan(5, 0);
+    CHECK(bb.bt_fits(p, f.kv, false));
+    CHECK(bb.build(p, f.kv, step++) != nullptr);
+    plan(0, 32);
+    CHECK(bb.bt_fits(p, f.kv, false) && bb.bt_fits(p, f.kv, true));
+    CHECK(bb.build(p, f.kv, step++) != nullptr);
+    plan(6, 0);
+    CHECK(!bb.bt_fits(p, f.kv, false));
+    CHECK(bb.build(p, f.kv, step++) == nullptr);   /* refused: 6 x 1,025 = 6,150 > 6,144 */
+    CHECK(ref.build(p, f.kv, 0) != nullptr);       /* today's carve takes it */
+    plan(1, 4);
+    CHECK(bb.build(p, f.kv, step++) != nullptr);   /* 5 rows at the long row's pitch: 5,125 */
+    plan(1, 5);
+    CHECK(!bb.bt_fits(p, f.kv, false));
+    CHECK(bb.build(p, f.kv, step++) == nullptr);   /* 6 rows at 1,025: 6,150 > 6,144 */
+    plan(0, 32);
+    CHECK(bb.build(p, f.kv, step++) != nullptr);   /* and back to the 32 short rows (a new pitch: every row restaged) */
+    bb.fini();
+    ref.fini();
+}
+
+/* Lever SBT priced at DeepSeek-V4.1's geometry on the MXFP4 tp8 pair (START 14: --max-model-len 1048576, --max-num-batched-tokens
+ * 4160, --num-speculative-tokens 5, RADIANCE_STEP_NULL_BT=1; KV groups: the builder's sentinel, kv_window and kv_dspark (window
+ * 128, block 16), kv_index_r1 / kv_compressed_r1 (block 1), kv_index_r2 / kv_compressed_r2 (block 2); lanes 32 / 20 / 8 / 8 rows).
+ * Unset: the four slabs' tables are START 14's 384.07 / 240.04 / 96.02 / 96.02 MiB (the log's 'of it block tables'). Set: every
+ * lane's slab by the builder's own device_bytes, and the most rows a step carries beside one row at L tokens (bt_fits, inflated,
+ * over a FakeKV holding the long table and short ones at 2,000 tokens). Prints the table for RESULT.md; checks the unset slab
+ * against the log, that a lane always holds its rows at <= T and one row of 1M, and the bytes saved at T = 131072. */
+TEST(sbt_deepseek_geometry_lane_tables_and_rows_beside_a_long_row) {
+    struct Env { ~Env() { unsetenv("RADIANCE_STEP_BT_TOKENS"); unsetenv("RADIANCE_STEP_NULL_BT"); } } env;
+    unsetenv("RADIANCE_STEP_BT_TOKENS");
+    setenv("RADIANCE_STEP_NULL_BT", "1", 1);
+    const int64_t MML = 1048576;
+    Program prog;
+    prog.meta.n_ctx_train = MML;
+    prog.meta.n_vocab = 129280;
+    prog.ops.emplace_back();
+    prog.buffers.emplace_back();
+    prog.kv_groups.push_back(KVGroupInfo{});   /* handle 0: the builder's sentinel (NBT carves it one entry a row) */
+    auto group = [&](const char* name, int kind, int64_t bs, int64_t window) {
+        KVGroupInfo g;
+        g.name = name;
+        g.decl.kind = (decltype(g.decl.kind))kind;
+        g.decl.window = (int32_t)window;
+        g.block_size = bs;
+        g.layers = { (int)prog.kv_groups.size() };
+        prog.kv_groups.push_back(g);
+    };
+    group("kv_window", RAD_KV_WINDOW, 16, 128);
+    group("kv_index_r1", RAD_KV_FULL, 1, 0);
+    group("kv_compressed_r1", RAD_KV_FULL, 1, 0);
+    group("kv_index_r2", RAD_KV_FULL, 2, 0);
+    group("kv_compressed_r2", RAD_KV_FULL, 2, 0);
+    group("kv_dspark", RAD_KV_WINDOW, 16, 128);
+    Config cfg;
+    cfg.max_tok = 4160;
+    cfg.max_seqs = 32;
+    cfg.max_ctx = MML;
+    cfg.n_spec = 5;
+    const KVGeom kvg = KVGeom::of(prog.kv_groups);
+    const double MiB = 1048576.0;
+    const int64_t lanes[4] = { 32, 20, 8, 8 };
+    const double logged[4] = { 384.07, 240.04, 96.02, 96.02 };   /* START 14's lead log: 'MiB of it block tables' */
+    int64_t base[4], tot0 = 0;
+    for (int l = 0; l < 4; ++l) {
+        base[l] = BatchBuilder::device_bytes(prog, cfg, kvg, lanes[l]);
+        tot0 += base[l];
+    }
+    fprintf(stderr, "    DS41 slabs unset: %.2f / %.2f / %.2f / %.2f MiB (lanes 32 / 20 / 8 / 8 rows), %.2f MiB a card\n", base[0] / MiB,
+            base[1] / MiB, base[2] / MiB, base[3] / MiB, tot0 / MiB);
+    for (int l = 0; l < 4; ++l) CHECK(std::fabs(base[l] / MiB - logged[l]) < 0.3);   /* the slab = the tables + ~0.25 MiB */
+    /* a FakeKV with one long table at each L and short ones at 2,000 tokens, every group paged */
+    for (const int64_t T : { (int64_t)65536, (int64_t)131072, (int64_t)262144 }) {
+        char tv[32];
+        snprintf(tv, sizeof tv, "%lld", (long long)T);
+        setenv("RADIANCE_STEP_BT_TOKENS", tv, 1);
+        int64_t tot = 0, slab[4];
+        for (int l = 0; l < 4; ++l) {
+            slab[l] = BatchBuilder::device_bytes(prog, cfg, kvg, lanes[l]);
+            tot += slab[l];
+        }
+        fprintf(stderr, "    DS41 T %lld: slabs %.2f / %.2f / %.2f / %.2f MiB, %.2f MiB a card (%.2f MiB less)\n", (long long)T,
+                slab[0] / MiB, slab[1] / MiB, slab[2] / MiB, slab[3] / MiB, tot / MiB, (tot0 - tot) / MiB);
+        if (T == 131072) CHECK((tot0 - tot) / MiB > 680.0);
+        /* rows a step beside a row at L, by lane */
+        ChunkGeometry geo;
+        geo.quantum = 16;
+        for (int l = 0; l < 4; l += 1) {
+            if (l == 3) break;   /* lane 3 = lane 2 */
+            BatchBuilder bb;
+            bb.set_bt_rows(lanes[l]);
+            std::vector<BatchBuilder::RankIO> rio;
+            rio.push_back({ 0, nullptr, &prog });
+            if (bb.init(prog, cfg, geo, kvg, rio) < 0) { CHECK(false); continue; }
+            CHECK(bb.bt_capped());
+            Request r;
+            r.prompt.assign(16, 1);
+            std::string line;
+            for (const int64_t L : { T, 2 * T, (int64_t)524288, MML - 8 }) {
+                if (L > MML) continue;
+                FakeKV k2;
+                k2.setup(prog.kv_groups, MML, MML + 4200, 8);
+                CHECK_OK(k2.add_sequence(1));
+                CHECK_OK(k2.ensure(1, std::min<int64_t>(L + 6, MML)));
+                CHECK_OK(k2.add_sequence(100));   /* every short row reads one table (bt_fits reads only its length) */
+                CHECK_OK(k2.ensure(100, 2006));
+                StepPlan p;
+                p.n_spec = 5;
+                auto row = [&](uint64_t id, int64_t ctx) {
+                    StepEntry e;
+                    e.seq = id;
+                    e.req = &r;
+                    e.n_tokens = 6;
+                    e.n_spec = 5;
+                    e.ctx_len = (int32_t)ctx;
+                    e.produces_token = true;
+                    p.e.push_back(e);
+                };
+                row(1, std::min<int64_t>(L, MML - 6));
+                int64_t n = 1;
+                if (!bb.bt_fits(p, k2, true)) n = 0;
+                for (int64_t i = 0; n > 0 && i + 1 < lanes[l]; ++i) {
+                    row(100, 2000);
+                    if (!bb.bt_fits(p, k2, true)) break;
+                    ++n;
+                }
+                line += fmt(" %lldk: %lld", (long long)(L / 1024), (long long)n);
+                CHECK(n >= 1);
+                if (L <= T) CHECK_EQ(n, lanes[l]);   /* every row at <= T: the lane's rows whole */
+            }
+            fprintf(stderr, "    DS41 T %lld lane rows %lld: rows a step beside one row at%s (of %lld)\n", (long long)T, (long long)lanes[l],
+                    line.c_str(), (long long)lanes[l]);
+            /* the restage a turn costs (lane 0 at T 131072): a 1M row's step and the short rows' step alternating, every row
+             * restaged whole at each new pitch (BtMirror), against today's steady 16-row step at the long pitch (one appended
+             * entry a row a step) -- host bytes staged and uploaded a rank a step */
+            if (l == 0 && T == 131072) {
+                FakeKV k3;
+                k3.setup(prog.kv_groups, MML, MML + 64 * 2100, 8);
+                CHECK_OK(k3.add_sequence(1));
+                CHECK_OK(k3.ensure(1, MML - 64));
+                for (uint64_t id = 100; id < 116; ++id) {
+                    CHECK_OK(k3.add_sequence(id));
+                    CHECK_OK(k3.ensure(id, 4000));
+                }
+                BatchBuilder today;
+                unsetenv("RADIANCE_STEP_BT_TOKENS");
+                today.set_bt_rows(lanes[l]);
+                CHECK_OK(today.init(prog, cfg, geo, kvg, rio));
+                setenv("RADIANCE_STEP_BT_TOKENS", tv, 1);
+                auto mk = [&](bool with_long, uint64_t first, int shorts, int64_t at) {
+                    StepPlan q;
+                    q.n_spec = 5;
+                    int card = 0;
+                    auto add = [&](uint64_t id, int64_t ctx) {
+                        StepEntry e;
+                        e.seq = id;
+                        e.card = card++;
+                        e.req = &r;
+                        e.n_tokens = 1;
+                        e.ctx_len = (int32_t)ctx;
+                        e.produces_token = true;
+                        q.e.push_back(e);
+                        q.n_tok += 1;
+                    };
+                    if (with_long) add(1, MML - 128 + at);
+                    for (int i = 0; i < shorts; ++i) add(first + (uint64_t)i, 3900 + at);
+                    return q;
+                };
+                int64_t alt = 0, steady = 0;
+                int st = 0, nb = 0;
+                for (int k = 0; k < 6; ++k) {
+                    const StepPlan a = mk(true, 100 + (uint64_t)(3 * (k % 5)), 3, k), c = mk(false, 100, 15, k);
+                    if (bb.build(a, k3, st++) != nullptr && k >= 2) { alt += bb.last_payload_bytes(); ++nb; }
+                    if (bb.build(c, k3, st++) != nullptr && k >= 2) { alt += bb.last_payload_bytes(); ++nb; }
+                    const StepPlan d = mk(true, 100, 15, k);
+                    if (today.build(d, k3, st++) != nullptr && k >= 2) steady += today.last_payload_bytes();
+                }
+                fprintf(stderr, "    DS41 T 131072 lane 0 beside a 1M row: turns stage %.1f MiB a step (a 4-row long step + a 15-row short "
+                                "step, every row restaged at each new pitch); today's 16-row step at the long pitch %.3f MiB a step\n",
+                        nb ? alt / MiB / nb : 0.0, steady / MiB / 4);
+                CHECK(nb == 8);
+                today.fini();
+            }
+            bb.fini();
+        }
+    }
+}
+
+namespace {
+/* Lever SBT's scheduler runs: `env` T or null, a 15,000-token prompt beside `shorts` 100-token ones (40 tokens each), committed
+ * with a token that is a function of the sequence and its position only (a batch-invariant model), to the end. Every build's
+ * capped group holds its rows (n x pitch <= C), every row's table is its sequence's (the manager's entries, -1 past them up to
+ * the pitch: the BtMirror under rows that move and pitches that flip), and no step is issued ahead behind a held row. */
+struct SbtRun {
+    std::unordered_map<uint64_t, std::vector<int32_t>> out;
+    int steps = 0, long_steps = 0, bad_rows = 0, over = 0, ahead_issued = 0, max_gap = 0;
+    int64_t rows = 0, long_rows = 0, trims = 0, held = 0, pf_refused = 0, adm_refused = 0, ahead_refused = 0;
+};
+SbtRun sbt_run(const char* env, int shorts, int64_t long_prompt = 15000, int64_t shorts_at = 12000, int long_tokens = 160) {
+    struct Env { ~Env() { unsetenv("RADIANCE_STEP_BT_TOKENS"); } } guard;
+    if (env) setenv("RADIANCE_STEP_BT_TOKENS", env, 1);
+    else unsetenv("RADIANCE_STEP_BT_TOKENS");
+    SbtRun o;
+    Fixture f;
+    f.build(16384, 64, 64, 16384, /*windowed=*/true, /*linear=*/false);
+    f.cfg.prefix_cache = false;
+    CHECK_OK(f.start());
+    unsetenv("RADIANCE_STEP_BT_TOKENS");
+    std::vector<uint64_t> ids;
+    const uint64_t lid = f.submit((int)long_prompt, long_tokens, 0, true);
+    ids.push_back(lid);
+    for (uint64_t id : ids) CHECK(id != 0);
+    bool sent = false, sent2 = false;
+    const BatchBuilder& bb = f.sch.batch_builder();
+    std::unordered_map<uint64_t, int> gap;
+    auto tok_of = [](uint64_t seq, int64_t pos) { return (int32_t)(100 + (seq * 131 + (uint64_t)pos * 7) % 50000); };
+    for (int k = 0; k < 4000; ++k) {
+        /* the short requests once the long one holds `shorts_at` tokens (its prompt chunks, then its decode) */
+        if (!sent && (!f.sch.find(lid) || f.sch.find(lid)->n_computed >= std::min<int64_t>(shorts_at, long_prompt))) {
+            sent = true;
+            for (int i = 0; i < shorts; ++i) {
+                ids.push_back(f.submit(100, 40, 0, true));
+                CHECK(ids.back() != 0);
+            }
+        }
+        /* a second wave once the long one decodes: its decode row beside them */
+        if (sent && !sent2 && shorts_at > 0 && f.sch.find(lid) && !f.sch.find(lid)->output.empty()) {
+            sent2 = true;
+            for (int i = 0; i < shorts; ++i) {
+                ids.push_back(f.submit(100, 40, 0, true));
+                CHECK(ids.back() != 0);
+            }
+        }
+        const RadBatch* b = f.sch.step();
+        if (!b) break;
+        ++o.steps;
+        const StepPlan& p = f.sch.plan();
+        o.rows += (int64_t)p.e.size();
+        bool has_long = false;
+        for (const StepEntry& e : p.e) has_long = has_long || e.seq == lid;
+        if (has_long) { ++o.long_steps; o.long_rows += (int64_t)p.e.size(); }
+        /* the capped group's rule and every row's table */
+        for (int g = 0; g < b->n_kv_groups; ++g) {
+            const RadKVGroupBatch& x = b->kv[g];
+            if (!f.kv.geom.g[(size_t)g].paged) continue;
+            if (b->n_seq * x.block_table_pitch > bb.bt_cap_entries((size_t)g)) ++o.over;
+            for (int64_t i = 0; i < b->n_seq; ++i) {
+                const std::vector<int32_t>& t = f.kv.block_table(p.e[(size_t)i].seq, g);
+                for (int64_t j = 0; j < x.block_table_pitch; ++j) {
+                    const int32_t want = j < (int64_t)t.size() ? t[(size_t)j] : -1;
+                    if (x.block_table[i * x.block_table_pitch + j] != want) { ++o.bad_rows; break; }
+                }
+            }
+        }
+        /* a decoding sequence out of this step: its gap grows */
+        for (uint64_t id : ids) {
+            const Request* r = f.sch.find(id);
+            if (!r || r->state != ReqState::Running || r->n_computed < (int64_t)r->prompt.size()) continue;
+            bool in = false;
+            for (const StepEntry& e : p.e) in = in || e.seq == id;
+            gap[id] = in ? 0 : gap[id] + 1;
+            o.max_gap = std::max(o.max_gap, gap[id]);
+        }
+        if (f.sch.bt_held() > 0 && f.sch.step_next() != nullptr) ++o.ahead_issued;
+        std::vector<int32_t> acc(p.e.size(), 0), tok(p.e.size(), 0);
+        std::vector<uint8_t> eos(p.e.size(), 0);
+        for (size_t i = 0; i < p.e.size(); ++i) tok[i] = tok_of(p.e[i].seq, p.e[i].ctx_len + p.e[i].n_tokens);
+        Scheduler::StepResult res;
+        res.n_seq = (int)p.e.size();
+        res.n_accepted = acc.data();
+        res.token = tok.data();
+        res.eos = eos.data();
+        CHECK_OK(f.sch.commit(res));
+        bool all = true;
+        for (uint64_t id : ids) {
+            const Request* r = f.sch.find(id);
+            if (r) o.out[id] = r->output;
+            all = all && (!r || r->state == ReqState::Finished);
+        }
+        if (all && sent) break;
+    }
+    const int64_t* c = f.sch.bt_counts();
+    o.trims = c[0];
+    o.held = c[1];
+    o.pf_refused = c[2];
+    o.adm_refused = c[3];
+    o.ahead_refused = c[4];
+    return o;
+}
+}  /* namespace */
+
+/* Lever SBT through the scheduler: a 15,000-token prompt (its table 938 -> 1,025 entries at the pitch) beside 12 short requests
+ * on a 32-row builder at T = 1024 (C = 6,144: five rows at the long pitch). Unset: today's plan, nothing trimmed. Set: every
+ * build inside its region and every row's table its own; the long prompt's chunks run (prompt rows are kept) while the short
+ * decoders take turns beside it, then the long decoder and the rows it crowds out alternate (no decoding sequence sits out
+ * more than 2 steps in a row); no step is issued ahead while a row is held; every request ends with the same 40 tokens as
+ * the unset run (rule A: the rows' bytes are their own). */
+TEST(sbt_the_scheduler_holds_rows_past_the_tables_and_rows_take_turns) {
+    const SbtRun ref = sbt_run(nullptr, 12);
+    const SbtRun sbt = sbt_run("1024", 12);
+    fprintf(stderr, "    SBT unset: %d steps, %lld rows (%d with the long sequence, %lld rows), trims %lld, longest sit-out %d steps\n",
+            ref.steps, (long long)ref.rows, ref.long_steps, (long long)ref.long_rows, (long long)ref.trims, ref.max_gap);
+    fprintf(stderr, "    SBT T 1024: %d steps, %lld rows (%d with the long sequence, %lld rows: %.2f a step), trims %lld, rows held %lld, "
+                    "prompt rows refused %lld, admissions refused %lld, ahead refused %lld, longest sit-out %d steps\n",
+            sbt.steps, (long long)sbt.rows, sbt.long_steps, (long long)sbt.long_rows,
+            sbt.long_steps ? (double)sbt.long_rows / sbt.long_steps : 0.0, (long long)sbt.trims, (long long)sbt.held,
+            (long long)sbt.pf_refused, (long long)sbt.adm_refused, (long long)sbt.ahead_refused, sbt.max_gap);
+    CHECK_EQ(ref.trims, (int64_t)0);
+    CHECK_EQ(ref.held, (int64_t)0);
+    CHECK_EQ(ref.over, 0);   /* (no cap: every region is R x max_blocks) */
+    CHECK_EQ(ref.bad_rows, 0);
+    CHECK(sbt.trims > 0);
+    CHECK(sbt.held > 0);
+    CHECK_EQ(sbt.over, 0);
+    CHECK_EQ(sbt.bad_rows, 0);
+    CHECK_EQ(sbt.ahead_issued, 0);
+    CHECK(sbt.max_gap <= std::max(ref.max_gap, 2) + 1);   /* turns: a held row runs within a few steps (the budget's own waits beside) */
+    CHECK(sbt.steps > ref.steps);
+    REQUIRE_EQ(sbt.out.size(), ref.out.size());
+    for (const auto& [id, toks] : ref.out) {
+        CHECK(toks.size() == (size_t)40 || (id == 1 && toks.size() == (size_t)160));
+        auto it = sbt.out.find(id);
+        REQUIRE(it != sbt.out.end());
+        CHECK(it->second == toks);
+    }
+    /* a run of short requests only (every row at <= T): nothing trimmed, the unset run's steps */
+    const SbtRun s0 = sbt_run(nullptr, 20, 300, 0), s1 = sbt_run("1024", 20, 300, 0);
+    CHECK_EQ(s1.trims, (int64_t)0);
+    CHECK_EQ(s1.steps, s0.steps);
+    CHECK_EQ(s1.rows, s0.rows);
+}
+
 /* A sequence that leaves a row and returns to it is restaged whole. Its change marks are taken
  * wherever it is written, so the old row's copy goes stale; restaging only later changes would
  * keep entries a rollback replaced earlier. The scheduler's own passes reorder rows, so this
@@ -14731,6 +15145,111 @@ TEST(a_cancel_while_a_piece_runs_elsewhere_waits_for_it) {
  * there. The next plan plans and lends anew from the committed end, as one lane re-plans a failed
  * step. (Chunks on a 32-token grid, so the newcomer's chunk is the one-process chunk beside a short
  * prompt whose words fail the build.) */
+/* VRAM audit 26.11. lever SBT over two lanes (RADIANCE_STEP_BT_TOKENS=1024, 8 cards, max_ctx 16384, max_tok 512: C = 8 x 256 =
+ * 2,048 entries of attn, one 16k row): a 15,000-token prompt on lane 0 whose chunks the lanes lend each other, beside lane 1's own
+ * decoders and lane 0's, run through the engine's lane loop (every idle lane plans, the oldest step commits). Every build holds its
+ * rows inside the region (n x pitch <= C) with every attn row its sequence's table; a lent piece the rule holds goes back to its
+ * inbox and runs in position order (no 'broken' note, the prompt's chunks commit in order); every request ends with its tokens,
+ * the same as the unset run's (a token a function of the sequence and position). */
+TEST(lanes_sbt_holds_lent_pieces_and_decode_rows_past_the_tables_and_every_request_ends) {
+    struct Env { ~Env() { unsetenv("RADIANCE_STEP_BT_TOKENS"); } } env;
+    struct Out { std::map<uint64_t, std::vector<int32_t>> out; int over = 0, bad = 0, builds = 0, failed = 0; int64_t held = 0, trims = 0;
+                 std::vector<std::pair<int, int>> chunks; bool broken = false; };
+    auto run = [&](const char* t) {
+        Out o;
+        if (t) setenv("RADIANCE_STEP_BT_TOKENS", t, 1);
+        else unsetenv("RADIANCE_STEP_BT_TOKENS");
+        Lanes L;
+        L.max_ctx = 16384;
+        L.max_tok = 512;
+        L.seqs = 8;
+        L.kv_blocks = 8192;
+        if (L.start(2) != RAD_OK) { o.failed = 1000; return o; }
+        unsetenv("RADIANCE_STEP_BT_TOKENS");
+        std::vector<std::pair<int, uint64_t>> ids;
+        ids.emplace_back(0, L.submit(0, 15000, 6));
+        for (int i = 0; i < 3; ++i) ids.emplace_back(1, L.submit(1, 100, 60, 3000 + 200 * i));
+        for (int i = 0; i < 2; ++i) ids.emplace_back(0, L.submit(0, 100, 60, 4000 + 200 * i));
+        for (auto& [l, id] : ids) CHECK(id != 0);
+        auto tok_of = [](uint64_t seq, int64_t pos) { return (int32_t)(100 + (seq * 131 + (uint64_t)pos * 7) % 50000); };
+        const int lanes = 2;
+        std::vector<int> fifo;
+        std::vector<char> busy((size_t)lanes, 0);
+        int next = 0;
+        for (int round = 0; round < 6000; ++round) {
+            bool all = true;
+            for (auto& [l, id] : ids) {
+                const Request* r = L.req(l, id);
+                all = all && (!r || r->state == ReqState::Finished || r->state == ReqState::Failed);
+            }
+            if (all) break;
+            for (int k = 0; k < lanes; ++k) {
+                const int l = (next + k) % lanes;
+                if (busy[(size_t)l]) continue;
+                std::vector<int> order;
+                for (int j = 1; j < lanes; ++j)
+                    if (!busy[(size_t)((l + j) % lanes)]) order.push_back((l + j) % lanes);
+                for (int f : fifo) order.push_back(f);
+                const RadBatch* b = L.plan(l, order);
+                if (!b) continue;
+                ++o.builds;
+                const StepPlan& p = L.at(l).plan();
+                const RadKVGroupBatch& x = b->kv[0];
+                if (b->n_seq * x.block_table_pitch > L.at(l).batch_builder().bt_cap_entries(0)) ++o.over;
+                for (int64_t i = 0; i < b->n_seq; ++i) {
+                    const std::vector<int32_t>& tb = L.kv.block_table(p.e[(size_t)i].seq, 0);
+                    for (int64_t j = 0; j < x.block_table_pitch; ++j)
+                        if (x.block_table[i * x.block_table_pitch + j] != (j < (int64_t)tb.size() ? tb[(size_t)j] : -1)) { ++o.bad; break; }
+                }
+                for (const StepEntry& e : p.e)
+                    if (e.seq == ids[0].second && e.is_prefill) o.chunks.emplace_back(e.ctx_len, e.ctx_len + e.n_tokens);
+                busy[(size_t)l] = 1;
+                fifo.push_back(l);
+                next = (l + 1) % lanes;
+            }
+            if (fifo.empty()) break;
+            const int l = fifo.front();
+            fifo.erase(fifo.begin());
+            const StepPlan& p = L.at(l).plan();
+            std::vector<int32_t> a(p.e.size(), 0), tk(p.e.size(), 0);
+            std::vector<uint8_t> eo(p.e.size(), 0);
+            for (size_t i = 0; i < p.e.size(); ++i) tk[i] = tok_of(p.e[i].seq, p.e[i].ctx_len + p.e[i].n_tokens);
+            Scheduler::StepResult r;
+            r.n_seq = (int)p.e.size();
+            r.n_accepted = a.data();
+            r.token = tk.data();
+            r.eos = eo.data();
+            if (L.at(l).commit(r) < 0) ++o.failed;
+            busy[(size_t)l] = 0;
+        }
+        for (auto& [l, id] : ids)
+            if (const Request* r = L.req(l, id)) o.out[id] = r->output;
+        for (int l = 0; l < lanes; ++l) { o.held += L.at(l).bt_counts()[1]; o.trims += L.at(l).bt_counts()[0]; }
+        o.broken = !L.set.broken().empty();
+        return o;
+    };
+    const Out ref = run(nullptr), sbt = run("1024");
+    fprintf(stderr, "    SBT lanes: unset %d builds, set %d builds, %lld trims, %lld rows / pieces held; over %d, bad rows %d\n", ref.builds,
+            sbt.builds, (long long)sbt.trims, (long long)sbt.held, sbt.over, sbt.bad);
+    CHECK_EQ(ref.trims, (int64_t)0);
+    CHECK_EQ(sbt.failed, 0);
+    CHECK_EQ(ref.failed, 0);
+    CHECK(!sbt.broken);
+    CHECK(!ref.broken);
+    CHECK_EQ(sbt.over, 0);
+    CHECK_EQ(sbt.bad, 0);
+    CHECK(sbt.trims > 0);
+    CHECK(sbt.held > 0);
+    for (size_t i = 1; i < sbt.chunks.size(); ++i) CHECK(sbt.chunks[i].first >= sbt.chunks[i - 1].first);   /* planned in order */
+    REQUIRE_EQ(sbt.out.size(), ref.out.size());
+    for (const auto& [id, toks] : ref.out) {
+        CHECK(!toks.empty());
+        auto it = sbt.out.find(id);
+        REQUIRE(it != sbt.out.end());
+        CHECK(it->second == toks);
+    }
+}
+
 TEST(lanes_a_failed_build_takes_back_the_chunks_it_lent) {
     Lanes L;
     L.grid = 32;

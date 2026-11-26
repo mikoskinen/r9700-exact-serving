@@ -26,6 +26,11 @@ uint64_t BatchBuilder::layout_hash() const {
     w.push_back(max_seqs_);
     w.push_back(max_ctx_);
     if (bt_rows() < max_seqs_) w.push_back(-bt_rows());   /* tp8 loop D47: a BG lane's rows (unset: no word, today's hash) */
+    /* lever SBT (VRAM audit 26.11.): the tables' capacity in tokens and every group's region (unset: no word, today's hash) */
+    if (bt_capped_) {
+        w.push_back(-(int64_t)0x53425400 - bt_tokens_);
+        for (const Group& g : set_.groups) w.push_back(g.bt_cap);
+    }
     w.push_back(set_.host_bytes);
     w.push_back(set_.dev_bytes);
     w.push_back(set_.bt_base);
@@ -140,10 +145,10 @@ bool BatchBuilder::wire_in_carve(const Wire& w, const char* base) const {
         size_t gi = 0;
         /* tp8 loop F89: a group's table is carved for bt_rows() rows (D47's RADIANCE_PP_BG_ROWS / LANE_ROWS below max_seqs; carve()),
          * so its words end there -- by max_seqs rows the next group's ids were checked against this group's count (a valid step refused) */
-        const int64_t R = bt_rows();
+        /* lever SBT: a group's region ends at its bt_cap (R x max_blocks, or fewer entries under RADIANCE_STEP_BT_TOKENS) */
         for (int64_t k = 0; k < n; ++k) {
             const int64_t word = w0 + k;
-            while (gi < G && word >= s.groups[gi].bt_fix + R * s.groups[gi].max_blocks) ++gi;
+            while (gi < G && word >= s.groups[gi].bt_fix + s.groups[gi].bt_cap) ++gi;
             if (gi >= G) break;
             if (word < s.groups[gi].bt_fix) continue;   /* the alignment between two groups' tables */
             const int64_t il = lim(wire_id_lim_, gi);
@@ -185,6 +190,16 @@ const RadBatch* BatchBuilder::wire_replay(const Wire& w, const char* span, int64
                 w.step);
         return nullptr;
     }
+    /* lever SBT: the leader's composition rule held this step's rows inside every capped region (its build refuses one that
+     * does not); with the same carve (the hash) a step past one is a broken leader -- refused, never staged past it */
+    if (bt_capped_)
+        for (int gi = 0; gi < w.n_groups; ++gi)
+            if (kvgeom_.g[(size_t)gi].paged && w.n_seq * w.pitch[gi] > set_.groups[(size_t)gi].bt_cap) {
+                RAD_ERR("step wire: step %d's %lld rows at a pitch of %lld pass KV group %d's %lld table entries (lever SBT, "
+                        "RADIANCE_STEP_BT_TOKENS=%lld): refused", w.step, (long long)w.n_seq, (long long)w.pitch[gi], gi,
+                        (long long)set_.groups[(size_t)gi].bt_cap, (long long)bt_tokens_);
+                return nullptr;
+            }
     Set& s = set_;
     int64_t off = 0;
     RAD_WIRE_TRY_NULL(reserve(w.used, &off));

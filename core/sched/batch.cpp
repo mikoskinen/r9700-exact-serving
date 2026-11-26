@@ -163,10 +163,11 @@ void BatchBuilder::carve(Set& s, char* h) {
     {
         int64_t bt_n = 0;
         s.bt_base = od;
-        const int64_t R = bt_rows();   /* tp8 loop D47: S unless RADIANCE_PP_BG_ROWS set a BG lane's rows */
+        /* tp8 loop D47: R rows (S unless RADIANCE_PP_BG_ROWS set a BG lane's rows) x max_blocks = bt_cap (size_set), or
+         * fewer entries under lever SBT */
         for (Group& g : s.groups) {
             g.bt_fix = bt_n;
-            bt_n += align_up(R * g.max_blocks * (int64_t)sizeof(int32_t), k_carve_align) /
+            bt_n += align_up(g.bt_cap * (int64_t)sizeof(int32_t), k_carve_align) /
                     (int64_t)sizeof(int32_t);
         }
         pair(&s.bt_h0, &s.bt_d0, bt_n);
@@ -206,6 +207,27 @@ void BatchBuilder::size_set(Set& s, const std::vector<KVGroupInfo>& groups) {
         }
         s.groups[gi].max_blocks = mb;
         s.groups[gi].sidx_pitch = e.sidx_width > 0 ? e.sidx_width : 1;
+        s.groups[gi].bt_cap = bt_rows() * mb;   /* tp8 loop D47's rows x max_blocks: today's region */
+    }
+    /* Lever SBT (VRAM audit 26.11. track B, RADIANCE_STEP_BT_TOKENS=T): a paged group's region holds C = max(R x P(T),
+     * max_blocks) entries, P(T) = bt_fits' inflated pitch of a step whose every row sits at T tokens of context with a
+     * whole max_tok chunk (so such a step always fits whole, its derived passes too), max_blocks = one --max-model-len
+     * row. Only where that is below R x max_blocks (a window group's rows are already short). s is set_ (init /
+     * device_bytes), whose groups pitch_of reads. */
+    bt_tokens_ = bt_tokens_env();
+    bt_capped_ = false;
+    if (bt_tokens_ > 0 && &s == &set_) {
+        const int64_t T = std::min<int64_t>(std::max<int64_t>(bt_tokens_, 1), max_ctx_), S = bt_slack(), R = bt_rows();
+        const int64_t spec = std::max(cfg_.n_spec, 0);
+        const int64_t reach = std::min<int64_t>(bound_bucket(T + S, k_bound_tokens), max_ctx_) + max_tok_ + S + 2 * (spec + 1);
+        for (size_t gi = 0; gi < groups.size(); ++gi) {
+            Group& g = s.groups[gi];
+            if (!kvgeom_.g[gi].paged || g.max_blocks <= 1) continue;
+            const int64_t bs = std::max<int64_t>(kvgeom_.g[gi].block_size, 1);
+            const int64_t p = pitch_of(gi, reach, (T + S + bs - 1) / bs + (S + bs - 1) / bs);
+            const int64_t c = std::max<int64_t>(R * p, g.max_blocks);
+            if (c < g.bt_cap) { g.bt_cap = c; bt_capped_ = true; }
+        }
     }
     carve(s, nullptr);
 }
@@ -229,7 +251,7 @@ int BatchBuilder::alloc_set(Set& s, const std::vector<KVGroupInfo>& groups) {
     /* The ring holds three worst-case builds before a long-context prefill waits on an upload two
      * builds back. A decode build's span is far smaller, so hundreds fit. */
     int64_t worst_pay = 0;
-    for (const Group& g : s.groups) worst_pay += bt_rows() * g.max_blocks * (int64_t)sizeof(int32_t);   /* tp8 loop D47 */
+    for (const Group& g : s.groups) worst_pay += g.bt_cap * (int64_t)sizeof(int32_t);   /* tp8 loop D47 (rows x max_blocks); lever SBT's C */
     const int64_t worst_ranges = worst_pay / k_range_max + bt_rows() * (int64_t)s.groups.size() + 1;
     ranges_.reserve((size_t)worst_ranges);
     ring_.bytes = 3 * (s.host_bytes + worst_ranges * (int64_t)sizeof(RadCopyRange) + k_carve_align);
@@ -382,8 +404,23 @@ int BatchBuilder::init(Program& prog, const Config& cfg, const ChunkGeometry& ge
 
     /* Report both the reservation and the block-table share of it: tables are carved for the
      * worst step, but a step uploads only the rows it filled. */
+    /* Lever SBT: what the capped regions hold -- every row at <= T tokens, and how many rows of --max-model-len */
+    std::string sbt;
+    if (bt_capped_) {
+        int64_t full = INT64_MAX, was = 0, now = 0;
+        for (const Group& g : set_.groups) {
+            if (g.bt_cap >= bt_rows() * g.max_blocks) continue;
+            full = std::min<int64_t>(full, g.max_blocks > 0 ? g.bt_cap / g.max_blocks : 0);
+            was += bt_rows() * g.max_blocks * (int64_t)sizeof(int32_t);
+            now += g.bt_cap * (int64_t)sizeof(int32_t);
+        }
+        sbt = fmt("; lever SBT (RADIANCE_STEP_BT_TOKENS=%lld, VRAM audit 26.11.): the paged tables hold %lld rows at <= %lld tokens "
+                  "of context and %lld row(s) of %lld, %s instead of %s -- a step beside a longer row carries fewer rows",
+                  (long long)bt_tokens_, (long long)bt_rows(), (long long)std::min(bt_tokens_, max_ctx_), (long long)full,
+                  (long long)max_ctx_, humanb(now).c_str(), humanb(was).c_str());
+    }
     RAD_INFO("step batch: %s pinned staging ring + %s device slab a rank (%s of it block "
-             "tables), %d KV group(s), %d derived buffer(s)%s%s",
+             "tables), %d KV group(s), %d derived buffer(s)%s%s%s",
              humanb(ring_.bytes).c_str(), humanb(set_.dev_bytes).c_str(),
              humanb(set_.dev_bytes - set_.bt_base).c_str(), (int)prog.kv_groups.size(),
              (int)derived_.size(),
@@ -392,7 +429,8 @@ int BatchBuilder::init(Program& prog, const Config& cfg, const ChunkGeometry& ge
              null_bt_ ? fmt("; KV handle 0 (the builder's sentinel, no layer) has a block table of 1 entry a row, not %lld "
                             "(RADIANCE_STEP_NULL_BT=1, tp8 loop D106, lever NBT)",
                             (long long)((max_ctx_ + std::max<int64_t>(kvgeom_.g[0].block_size, 1) - 1) /
-                                        std::max<int64_t>(kvgeom_.g[0].block_size, 1) + 1)).c_str() : "");
+                                        std::max<int64_t>(kvgeom_.g[0].block_size, 1) + 1)).c_str() : "",
+             sbt.c_str());
     return RAD_OK;
 }
 
@@ -935,6 +973,65 @@ int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& 
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ the step's pitch (shared with lever SBT) */
+int64_t BatchBuilder::table_need(const StepPlan& plan, const IKVManager& kv, size_t gi) const {
+    int64_t need = 1;
+    for (const StepEntry& e : plan.e) {
+        int64_t n = (int64_t)kv.block_table(e.seq, (int32_t)gi).size();
+        /* tp8 prefill P0: a lane's window row is its own window's span (win_row) */
+        if (lanes_rebase_ && kvgeom_.g[gi].kind == RAD_KV_WINDOW && !kv.runtime_window(e.seq, (int32_t)gi, nullptr))
+            n = win_row(kvgeom_.g[gi], e, kv.first_block_pos(e.seq, (int32_t)gi), n).n;
+        if (n > need) need = n;
+    }
+    return need;
+}
+
+int64_t BatchBuilder::pitch_of(size_t gi, int64_t reach, int64_t need) const {
+    const int64_t bs = kvgeom_.g[gi].block_size > 0 ? kvgeom_.g[gi].block_size : 1;
+    const int64_t gq = (k_bound_tokens + bs - 1) / bs;
+    int64_t pitch = ((reach + bs - 1) / bs + gq - 1) / gq * gq;
+    if (need > pitch) pitch = bound_bucket(need, gq);
+    if (pitch > set_.groups[gi].max_blocks) pitch = set_.groups[gi].max_blocks;
+    return pitch;
+}
+
+/* ------------------------------------------------------------------ lever SBT (VRAM audit 26.11. track B) */
+int64_t BatchBuilder::bt_tokens_env() {
+    const char* v = std::getenv("RADIANCE_STEP_BT_TOKENS");
+    if (!v || !*v) return 0;
+    char* end = nullptr;
+    const long long t = std::strtoll(v, &end, 10);
+    return end && !*end && t > 0 ? (int64_t)t : 0;
+}
+
+/* The composition rule. Exact: build()'s pitches of this plan. Inflated: every entry bt_slack() tokens further on (context
+ * and table) and the deployment's window -- a step issued ahead of this one (each row at most its own rows on), and the
+ * drafter's passes over this step's rows (a history / context pass at the step's rows, a query block from its end, the
+ * serial head's rounds) all stage pitches at or below these, so a plan that fits inflated keeps every pass derived from it
+ * inside the regions. Monotone in every input, so dropping a row never makes a plan not fit. */
+bool BatchBuilder::bt_fits(const StepPlan& plan, const IKVManager& kv, bool inflated) const {
+    if (!bt_capped_ || plan.e.empty()) return true;
+    const int64_t n_seq = (int64_t)plan.e.size();
+    int32_t max_ctx = 0, max_q = 0;
+    for (const StepEntry& e : plan.e) {
+        if (e.ctx_len > max_ctx) max_ctx = e.ctx_len;
+        if (e.n_tokens > max_q) max_q = e.n_tokens;
+    }
+    const int64_t S = inflated ? bt_slack() : 0;
+    const int64_t spec = inflated ? std::max<int64_t>(std::max(plan.n_spec, 0), std::max(cfg_.n_spec, 0))
+                                  : (int64_t)std::max(plan.n_spec, 0);
+    const int64_t ctx_bound = std::min<int64_t>(bound_bucket((int64_t)max_ctx + S, k_bound_tokens), max_ctx_);
+    const int64_t reach = ctx_bound + max_q + S + 2 * (spec + 1);
+    for (size_t gi = 0; gi < set_.groups.size(); ++gi) {
+        const Group& g = set_.groups[gi];
+        if (!kvgeom_.g[gi].paged || g.bt_cap >= bt_rows() * g.max_blocks) continue;   /* not capped */
+        const int64_t bs = kvgeom_.g[gi].block_size > 0 ? kvgeom_.g[gi].block_size : 1;
+        const int64_t pitch = pitch_of(gi, reach, table_need(plan, kv, gi) + (S + bs - 1) / bs);
+        if (n_seq * pitch > g.bt_cap) return false;
+    }
+    return true;
+}
+
 /* ------------------------------------------------------------------ build */
 const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, int step) {
     if (plan.e.empty()) return nullptr;
@@ -971,25 +1068,22 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     int64_t pay_need = 0;   /* payload if every row were restaged whole */
     for (size_t gi = 0; gi < s.groups.size(); ++gi) {
         int64_t pitch = 1;
-        if (kvgeom_.g[gi].paged) {
-            int64_t need = 1;
-            for (int64_t i = 0; i < n_seq; ++i) {
-                const StepEntry& e = plan.e[(size_t)i];
-                int64_t n = (int64_t)kv.block_table(e.seq, (int32_t)gi).size();
-                /* tp8 prefill P0: a lane's window row is its own window's span (win_row) */
-                if (lanes_rebase_ && kvgeom_.g[gi].kind == RAD_KV_WINDOW && !kv.runtime_window(e.seq, (int32_t)gi, nullptr))
-                    n = win_row(kvgeom_.g[gi], e, kv.first_block_pos(e.seq, (int32_t)gi), n).n;
-                if (n > need) need = n;
-            }
-            const int64_t bs = kvgeom_.g[gi].block_size > 0 ? kvgeom_.g[gi].block_size : 1;
-            const int64_t gq = (k_bound_tokens + bs - 1) / bs;
-            pitch = ((reach + bs - 1) / bs + gq - 1) / gq * gq;
-            if (need > pitch) pitch = bound_bucket(need, gq);
-            if (pitch > s.groups[gi].max_blocks) pitch = s.groups[gi].max_blocks;
-        }
+        if (kvgeom_.g[gi].paged) pitch = pitch_of(gi, reach, table_need(plan, kv, gi));   /* (lever SBT: shared, unchanged) */
         pitch_[gi] = pitch;
         pay_need += n_seq * pitch * (int64_t)sizeof(int32_t);
     }
+    /* Lever SBT (RADIANCE_STEP_BT_TOKENS): a capped group's region holds this step's rows at its pitch -- the scheduler's
+     * composition rule (Scheduler::bt_trim) keeps every plan inside it; a plan past it is refused here, by name, before
+     * anything is staged, rather than written past the region. Never with nothing capped. */
+    if (bt_capped_)
+        for (size_t gi = 0; gi < s.groups.size(); ++gi)
+            if (kvgeom_.g[gi].paged && n_seq * pitch_[gi] > s.groups[gi].bt_cap) {
+                RAD_ERR("step batch: a step of %lld rows at a block-table pitch of %lld needs %lld entries of KV group %zu, past "
+                        "the %lld its region holds (RADIANCE_STEP_BT_TOKENS=%lld, lever SBT): the step is refused",
+                        (long long)n_seq, (long long)pitch_[gi], (long long)(n_seq * pitch_[gi]), gi, (long long)s.groups[gi].bt_cap,
+                        (long long)bt_tokens_);
+                return nullptr;
+            }
     /* The span: fixed prefix, payload and range list, each at its bound (one range per row or
      * state group plus one per k_range_max of payload). Only what the build uses is held once
      * known. */
