@@ -1382,8 +1382,16 @@ void note_sched_tail_grid(const int64_t* v);
  * last chunk instead of cutting the chunk there (Scheduler::plan_chunk), where the engine can save the snapshot's state at
  * that row (Engine::save_checkpoints: the window pages are held through the chunk; a CONV group's window is patched from
  * the plugin's rad_ckpt_conv_src; a LINEAR state is the chunk end's, which a resume at a multiple of every ratio never
- * reads -- deepseek41's compressor tails). 0 = today (the cut). RADIANCE_SCHED_TAIL_INNER=1 at start. */
+ * reads -- deepseek41's compressor tails). 0 = today (the cut). RADIANCE_SCHED_TAIL_INNER=1 at start.
+ * tp8 loop P128 (lever CONE1): a value R >= kCone1Min (rows, up to kCone1Max) is lever TI AND lever CONE1 at reach R -- a
+ * lone prefill's piece whose next lever-PSK target lies less than R rows past its end runs through the prompt's end when
+ * that fits the room (Scheduler::plan_chunk), so the target's cone runs in one pass; R = deepseek41's cone at its first cut
+ * layer (kPskBase + 19 x window = 2,592 under PSK-L20 on the 1017). RADIANCE_SCHED_TAIL_INNER=R at start too. The
+ * scheduler counts the pieces into GET "cone1" (note_cone1): merged, no_room, target_in_way. */
 int  sched_tail_inner();
+static constexpr int kCone1Min = 128, kCone1Max = 65536;
+inline bool tail_inner_ok(int v) { return v == 0 || v == 1 || (v >= kCone1Min && v <= kCone1Max); }
+void note_cone1(int kind);
 /* tp8 loop P44 (sched_srf): the switch once set, else RADIANCE_SCHED_SRF at start (0 = off); read at every step planned. */
 int  sched_srf();
 /* tp8 loop D56 (sched_lane_room): the switch once set, else RADIANCE_SCHED_LANE_ROOM at start (0 = off); read at every room gate. */

@@ -8,6 +8,7 @@
 #include "runtime/fn4_switch.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <chrono>
 #include <cstdio>
@@ -2401,6 +2402,8 @@ void Scheduler::bt_trim() {
  * The checkpoint clamp comes before the quantum clamp. The interval is a multiple of the quantum,
  * so a chunk clamped to it is already aligned; in the other order a chunk past the checkpoint
  * would be rounded down and miss the boundary. */
+static void psk_grid(const ChunkGeometry& g, int64_t* o, int64_t* s);   /* lever PSK design 2's grid (below) */
+
 int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budget,
                               int64_t* checkpoint_pos, int64_t keep_at, const Request* r) const {
     if (checkpoint_pos) *checkpoint_pos = -1;
@@ -2581,6 +2584,59 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
         }
     }
 
+    /* tp8 loop P128 (lever CONE1, fn4 sched_tail_inner = R >= kCone1Min rows; 1 = lever TI alone, as before): under lever PSK
+     * design 2 a piece whose next target T1 (lever G's fine tail inside the last piece, else the prompt's end) lies less than
+     * R rows past its end runs that target's cone at layers past the last kv source too -- deepseek41 runs layer l over
+     * [T1 - C_l, end) (C_l = kPskBase + (39 - l) x window: 2,592 at layer 20 under PSK-L20) -- so the cone's routed layers
+     * run in two passes and, where their experts sit in a host pool (the release's MXFP4 pair), every pooled unit of them
+     * crosses the link twice (START 31 cold 16k: the follower's piece before the last 530.9 ms against ~237 for a 2,048-row
+     * piece). This piece then runs through the prompt's end when the whole rest fits the room (the budget and TI's), the
+     * fine tail taken inside it as lever TI takes it, so the cone runs in ONE pass. Its rows are those of the two pieces
+     * (option D's premise, as TI's join: no kernel form depends on a piece's rows from kBiMinPiece on), and per layer the
+     * rows run are [T1 - C_l, end) as before but for the kPskBase floor's spare rows of the piece before, which no needed row
+     * reads. Not where a target lies in this piece or between it and the end other than that tail (its snapshot would be
+     * lost), nor on a cone replay. The engine hands the reach (R) with the switch; deepseek41's own reach under PSK-L20 is
+     * kPskBase + 19 x window. */
+    /* (RADIANCE_SCHED_CONE1_TEST=1, host tests only: the rule acts without a plugin running PSK design 2, its targets the tail
+     * snapshot and the prompt's end -- the plan's mechanics on a stand-in model) */
+    static const bool cone1_test = [] { const char* e = std::getenv("RADIANCE_SCHED_CONE1_TEST"); return e && !std::strcmp(e, "1"); }();
+    if (tail_inner_sw_ >= fn4::kCone1Min && geo_.exact && geo_.checkpoints() && r && want > 0 && want < remaining &&
+        (psk_mode_ == 2 || psk_mode_ == 3 || psk_mode_ == 4 || cone1_test) && !(r->cr_end > r->n_computed)) {
+        const int64_t e = n_computed + want, R = tail_inner_sw_, rest = n_target - n_computed;
+        const int64_t fine = r->tail_grid;
+        const int64_t ts = tail_checkpoint(n_target, fine);
+        const bool ts_inner = fine > 0 && ts > e && ts < n_target && !geo_.on_grid(ts);
+        const int64_t t1 = ts_inner ? ts : n_target;
+        if (t1 - e < R) {
+            /* a target in this piece, or between its end and the prompt's end other than lever G's inner tail */
+            bool in_way = ts > n_computed && ts < n_target && !ts_inner;
+            const int64_t keep = keep_at > 0 ? keep_at / geo_.quantum * geo_.quantum : 0;
+            if (keep > n_computed && keep < n_target) in_way = true;
+            if (!in_way && psk_k_ > 0 && (psk_mode_ == 2 || psk_mode_ == 3 || (psk_mode_ == 4 && psk_cr_ != 1))) {
+                /* every K-th grid point (and under ds41_psk 3 the first at or past 32,768) the request may hold as a target,
+                 * as psk_latch / psk_next_target take them (the switches now: ds41_psk 4 with ds41_psk_cr 1 = tail-only
+                 * anchors, no grid point; a request latched at admission under other switches is rare) */
+                int64_t o = 0, g = 0;
+                psk_grid(geo_, &o, &g);
+                const int64_t q32 = psk_mode_ == 3 ? psk_q(psk_i_at(32768)) : -1;
+                if (g > 0)
+                    for (int64_t i = psk_i_at(n_computed + 1), q = psk_q(i); q < n_target; q = psk_q(++i))
+                        if (q > n_computed && (i % psk_k_ == 0 || q == q32)) { in_way = true; break; }
+            }
+            const bool room = rest <= budget && rest <= ti_limit_ &&
+                              (span_now_ || geo_.shared_tok <= 0 || rest <= geo_.shared_tok);
+            if (in_way) {
+                cone1_note(r->id, n_computed, 2);
+            } else if (!room) {
+                cone1_note(r->id, n_computed, 1);
+            } else {
+                want = rest;
+                if (checkpoint_pos) *checkpoint_pos = ts_inner ? ts : -1;
+                cone1_note(r->id, n_computed, 0);
+            }
+        }
+    }
+
     if (want < remaining) {
         /* A non-final chunk must end on a quantum boundary measured from the sequence origin,
          * or the next chunk hands the linear kernel a partial tile and attention a partial
@@ -2608,6 +2664,21 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
         want = fit;
     }
     return want;
+}
+
+/* tp8 loop P128 (lever CONE1): one count a (request, piece start) and outcome; the first merge of the process is said once. */
+void Scheduler::cone1_note(uint64_t id, int64_t at, int kind) const {
+    if (id == cone1_last_id_ && at == cone1_last_at_ && kind == cone1_last_kind_) return;
+    cone1_last_id_ = id;
+    cone1_last_at_ = at;
+    cone1_last_kind_ = kind;
+    fn4::note_cone1(kind);
+    static std::atomic<int> said{0};
+    if (kind == 0 && said.exchange(1) == 0)
+        RAD_INFO("scheduler: lever CONE1 (fn4 sched_tail_inner %d, tp8 loop P128): request %llu's piece from %lld runs through "
+                 "the prompt's end -- its next lever-PSK target lay less than %d rows past the piece's end, so that target's "
+                 "cone runs in one pass (said once; GET /admin/fn4 \"cone1\" counts every piece)", tail_inner_sw_,
+                 (unsigned long long)id, (long long)at, tail_inner_sw_);
 }
 
 /* A chunk that ended inside a run read both ways would give the run's rows of this chunk keys the
