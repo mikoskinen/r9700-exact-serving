@@ -2516,8 +2516,28 @@ void Engine::loan_tick(bool idle) {
         return;
     }
     for (size_t i = 1; i < ranks_.size(); ++i) (void)ranks_[i]->kv.follow(lead.kv);
+    /* lever KSL (tp8 loop D138): the KVRAM slot cache's loan, the same order -- the residency's mark first when it grows
+     * (only over slots that hold nothing), the slabs first when it shrinks (the mark stays at what any slab still holds) */
+    int64_t ksl_offer = -1;
+    if (kvram_lend_) {
+        const int64_t kcur = kvram_.lend_tokens();
+        const int64_t kspare = kvram_.spare_tokens(kvram_lend_keep_);
+        ksl_offer = kcur;
+        if (kspare < kcur || kspare >= kcur + chunk) ksl_offer = kspare;
+        int64_t kheld = 0;
+        for (auto& r : ranks_) kheld = std::max(kheld, r->mover.loan_held(Mover::kLendSlots));
+        if (kvram_.set_lend(std::max(ksl_offer, kheld)) < 0) {
+            RAD_ERR("kvram loan (lever KSL): the slot cache refused a loan of %lld tokens it said it could spare; its lend stops",
+                    (long long)std::max(ksl_offer, kheld));
+            kvram_lend_ = false;
+            ksl_offer = 0;
+            for (auto& r : ranks_)
+                if (rad_dev_set(r->device) >= 0) (void)r->mover.set_loan(Mover::kLendSlots, 0);
+        }
+    }
     for (auto& r : ranks_) {
         if (rad_dev_set(r->device) < 0) continue;
+        if (ksl_offer >= 0) (void)r->mover.set_loan(Mover::kLendSlots, ksl_offer);
         (void)r->mover.set_loan(Mover::kLendKV, offer);
         if (idle) {
             const int st = r->mover.idle_tick(&r->heat);

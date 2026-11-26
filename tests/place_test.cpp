@@ -2331,6 +2331,57 @@ struct LoanRig {
 };
 }  /* namespace */
 
+/* Lever KSL (RADIANCE_KVRAM_LEND=1, tp8 loop D138): the KVRAM slot cache lends as a second token lender (Mover::kLendSlots)
+ * beside the KV cache, into the same slab: each lender's loan fills only its own stretches, a recall of one leaves the other's
+ * units where they are, a reclaim to 0 empties its memory (loan_held 0, no unit addressed inside it), and it is carved once. */
+TEST(the_kvram_slot_cache_lends_beside_the_kv_cache_and_recalls_alone) {
+    LoanRig r(24);
+    CHECK_OK(r.build());                    /* lends kLendKV from r.loan */
+    Loan slots;                             /* the slot cache's stretches */
+    CHECK_OK(r.m.lend_from(Mover::kLendSlots, slots.strips));
+    CHECK_EQ(r.m.lend_from(Mover::kLendSlots, slots.strips), RAD_E_STATE);   /* carved once */
+    CHECK(r.m.loan_ceiling(Mover::kLendSlots) > 0);
+    CHECK_EQ(r.m.loan_held(Mover::kLendSlots), (int64_t)0);
+    auto count = [&](int* in_s, int* in_k) {
+        *in_s = *in_k = 0;
+        for (int32_t u = 0; u < (int32_t)r.hf.plan.units.size(); ++u) {
+            *in_s += slots.inside(r.addr(u));
+            *in_k += r.loan.inside(r.addr(u));
+        }
+    };
+    /* only the slot cache lends: every unit the fill moves lands in its stretches, none in the KV cache's */
+    CHECK_OK(r.m.set_loan(Mover::kLendSlots, Loan::kAll));
+    for (Deadline dl; (r.m.flex_used_bytes() == 0 || any_busy(r.h, r.hf.plan)) && !dl.passed();) CHECK_OK(r.dispatch());
+    int in_s = 0, in_k = 0;
+    count(&in_s, &in_k);
+    CHECK(in_s > 0);
+    CHECK_EQ(in_k, 0);
+    CHECK(r.m.loan_held(Mover::kLendSlots) > 0);
+    CHECK_EQ(r.m.loan_held(Mover::kLendKV), (int64_t)0);
+    /* a reclaim to 0 empties the slot cache's memory: nothing held, no unit addressed inside it */
+    CHECK_OK(r.m.reclaim(Mover::kLendSlots, 0, &r.h));
+    CHECK_EQ(r.m.loan_held(Mover::kLendSlots), (int64_t)0);
+    int s0 = 0, k0 = 0;
+    count(&s0, &k0);
+    CHECK_EQ(s0, 0);
+    CHECK_EQ(k0, 0);
+    /* the KV cache's loan fills its own stretches; the slot cache's loan offered again then moves none of those units */
+    CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll));
+    for (Deadline dl; (r.m.loan_held(Mover::kLendKV) == 0 || any_busy(r.h, r.hf.plan)) && !dl.passed();) CHECK_OK(r.dispatch());
+    int s1 = 0, k1 = 0;
+    count(&s1, &k1);
+    CHECK(k1 > 0);
+    CHECK_EQ(s1, 0);
+    CHECK_OK(r.m.set_loan(Mover::kLendSlots, Loan::kAll));
+    for (int k = 0; k < 6; ++k) CHECK_OK(r.dispatch());
+    for (Deadline dl; any_busy(r.h, r.hf.plan) && !dl.passed();) CHECK_OK(r.dispatch());
+    int s2 = 0, k2 = 0;
+    count(&s2, &k2);
+    CHECK_EQ(k2, k1);
+    std::printf("  KSL lender: %d units in the slot cache's stretches alone (KV %d); after its reclaim %d / %d; KV loan %d / %d; "
+                "both loans %d / %d (slots / KV)\n", in_s, in_k, s0, k0, s1, k1, s2, k2);
+}
+
 TEST(the_lent_slots_hold_nothing_until_a_loan_covers_them) {
     LoanRig r;
     CHECK_OK(r.build());

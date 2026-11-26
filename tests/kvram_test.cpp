@@ -198,10 +198,40 @@ struct Sim {
     uint32_t stamp = 1;
     int drop_clears = 0, drop_copies = 0;   /* negative controls */
     int64_t violations = 0, reads = 0;
+    /* lever KSL (tp8 loop D138): the slot cache's loan to a HOSTILE slab -- after every step's records and writes it puts 0xEE in
+     * every slot the loan covers (every layer of both host-backed groups), as expert units would; the loan follows the spare at the end
+     * of each step; a reclaim gives everything asked back at once */
+    bool lend = false;
+    int64_t keep = 16, lend_max = 0, hostile_slots = 0;
+    int reclaims = 0;
 
-    int build(int64_t slot_tokens) {
+    int build(int64_t slot_tokens, bool lend_mode = false) {
         RAD_TRY(b.build(true, slot_tokens, 3));
-        r.configure(b.kv);
+        lend = lend_mode;
+        r.configure(b.kv, lend);
+        if (lend) {
+            r.set_lend_step(keep);
+            r.set_reclaim([this](int64_t) -> int { ++reclaims; return RAD_OK; });
+        }
+        return RAD_OK;
+    }
+    void hostile_fill() {
+        for (int32_t g : { 2, 3 }) {
+            const KVGroupPlan* p = b.kv.plan(g);
+            const int64_t row = p->layer_bytes_per_block();
+            const int64_t lent = std::min<int64_t>(p->n_slots, r.lend_tokens() / p->block_size);
+            for (int64_t s = p->n_slots - lent; s < p->n_slots; ++s) {
+                ++hostile_slots;
+                for (int64_t l = 0; l < p->n_layers; ++l)
+                    std::memset((uint8_t*)p->base + l * p->layer_stride() + s * row, 0xEE, (size_t)row);
+            }
+        }
+    }
+    int loan_tick() {
+        const int64_t sp = r.spare_tokens(keep);
+        RAD_TRY(r.set_lend(sp));
+        lend_max = std::max(lend_max, r.lend_tokens());
+        /* growing one block past the spare (with no keep) must be refused whenever a block sits right below it */
         return RAD_OK;
     }
     /* a block's bytes: its version in every byte (the writer's two copies) */
@@ -279,6 +309,9 @@ struct Sim {
                 const int64_t nb = std::min<int64_t>((int64_t)t.size(), (e.rows + 1) / (g == 2 ? 2 : 1) + 1);
                 for (int64_t i = (int64_t)t.size() - nb; i < (int64_t)t.size(); ++i) if (i >= 0) write(g, t[(size_t)i]);
             }
+        /* lever KSL: the slab's fills land at any time while the loan covers a slot -- here after the step's records AND
+         * writes, just before the readers, so a resident block in a lent slot cannot hide behind a fresh write */
+        if (lend) hostile_fill();
         check_reads();
         /* finishes: decode sequences end now and then; their blocks go back (the frees the next step clears) */
         for (size_t i = 0; i < live.size();) {
@@ -289,6 +322,7 @@ struct Sim {
                 ++i;
             }
         }
+        if (lend) RAD_TRY(loan_tick());
         return RAD_OK;
     }
 };
@@ -417,6 +451,108 @@ TEST(kvram_negative_controls_break_the_invariant) {
         std::memset((uint8_t*)c2->base + 1 * row, 0, (size_t)row);   /* as if the copy had not run */
         CHECK_EQ(b.x.verify(b.st, &checked), 1);
     }
+}
+
+/* Lever KSL (RADIANCE_KVRAM_LEND=1, tp8 loop D138): the slot cache lends its free top slots to a hostile slab that overwrites
+ * every lent slot after each step's records; no reader ever takes a lent slot (0 violations), the bookkeeping's invariants hold
+ * after every step (nothing at or above the live mark holds a block; the free slots are a min-heap), the loan really grows
+ * (most of the cache lent at times) and prompts take lent slots back (reclaims) before evicting. */
+TEST(kvram_lend_slots_to_a_hostile_slab) {
+    Sim s;
+    CHECK_OK(s.build(512, true));
+    REQUIRE(s.r.lend_on());
+    CHECK_EQ(s.r.lend_ceiling(), (int64_t)512);
+    for (int k = 0; k < 160; ++k) {
+        CHECK_OK(s.step(900));
+        const std::string bad = s.r.check();
+        if (!bad.empty()) std::printf("  bookkeeping after step %d: %s\n", k, bad.c_str());
+        CHECK(bad.empty());
+        if (!bad.empty()) break;
+    }
+    const KvramStats& st = s.r.stats();
+    CHECK(st.promoted > 0);
+    CHECK(st.freed > 0);
+    CHECK(s.lend_max >= 256);          /* half of the 512-token cache lent at least once */
+    CHECK(s.hostile_slots > 1000);     /* the slab really wrote lent slots */
+    CHECK(s.reclaims > 0);             /* prompts took lent slots back */
+    CHECK_EQ(st.lend_reclaims, (int64_t)s.reclaims);
+    CHECK(s.reads > 0);
+    CHECK_EQ(s.violations, 0);
+    CHECK(s.r.stats_text().find("lever KSL: lent now ") != std::string::npos);
+    std::printf("  KSL: %s; reads %lld, violations %lld, hostile slot writes %lld, the most lent %lld tokens, reclaims %d\n",
+                s.r.stats_text().c_str(), (long long)s.reads, (long long)s.violations, (long long)s.hostile_slots,
+                (long long)s.lend_max, s.reclaims);
+}
+
+/* The mark's rules on their own: slots go lowest first, the spare is the free run above the highest occupied slot less the keep,
+ * a loan grows only over empty slots (one block past the spare is refused), shrinking always succeeds, and without lend mode
+ * nothing can be lent (the stack order and today's stop line). */
+TEST(kvram_lend_mark_rules) {
+    Bed b;
+    CHECK_OK(b.build(true, 128, 3));
+    KvramResidency r;
+    REQUIRE(r.configure(b.kv, true));
+    CHECK_OK(b.kv.add_sequence(1));
+    CHECK_OK(b.kv.ensure(1, 20));
+    std::vector<KvramList> L;
+    CHECK_OK(r.plan_step(b.kv, { { 1, true, 20 } }, &L));
+    /* group 2 (block 2): 10 blocks in slots 0..9; group 3 (block 1): 20 blocks in slots 0..19 -- lowest first */
+    for (int32_t g : { 2, 3 }) {
+        const std::vector<int32_t>& t = b.kv.block_table(1, g);
+        for (size_t i = 0; i < t.size(); ++i) CHECK_EQ(r.slot_of(g, t[i]), (int32_t)i);
+    }
+    /* free above: group 2 has 64 - 10 = 54 slots = 108 tokens, group 3 128 - 20 = 108 tokens */
+    CHECK_EQ(r.spare_tokens(0), (int64_t)108);
+    CHECK_EQ(r.spare_tokens(8), (int64_t)100);
+    CHECK_EQ(r.spare_tokens(1000), (int64_t)0);
+    CHECK_EQ(r.set_lend(110), RAD_E_STATE);   /* one group-2 slot (2 tokens) past the free run */
+    CHECK_OK(r.set_lend(108));
+    CHECK(r.check().empty());
+    /* the sequence grows: no free slot below the mark and no reclaim hook -> its new blocks are read in place (mandatory short) */
+    CHECK_OK(b.kv.ensure(1, 30));
+    L.clear();
+    CHECK_OK(r.plan_step(b.kv, { { 1, true, 10 } }, &L));
+    CHECK(r.stats().mandatory_short > 0);
+    CHECK(r.check().empty());
+    /* with a hook, the same need takes the loan back first: the blocks land, nothing evicted */
+    int asked = 0;
+    r.set_reclaim([&](int64_t) -> int { ++asked; return RAD_OK; });
+    r.set_lend_step(16);
+    CHECK_OK(b.kv.ensure(1, 40));
+    L.clear();
+    CHECK_OK(r.plan_step(b.kv, { { 1, true, 10 } }, &L));
+    CHECK(asked > 0);
+    CHECK(r.lend_tokens() < 108);
+    for (int32_t g : { 2, 3 }) for (int32_t blk : b.kv.block_table(1, g)) CHECK(r.slot_of(g, blk) >= 0);
+    CHECK(r.check().empty());
+    /* shrinking always succeeds */
+    CHECK_OK(r.set_lend(0));
+    CHECK_EQ(r.lend_tokens(), (int64_t)0);
+    /* no lend mode: nothing can be lent; the stop line has no KSL part */
+    KvramResidency off;
+    REQUIRE(off.configure(b.kv, false));
+    CHECK(!off.lend_on());
+    CHECK_OK(off.set_lend(0));
+    CHECK_EQ(off.set_lend(2), RAD_E_STATE);
+    CHECK_EQ(off.spare_tokens(0), (int64_t)0);
+    CHECK(off.stats_text().find("lever KSL") == std::string::npos);
+}
+
+/* Negative control for KSL: a residency that ignores the live mark (test mutation 1) promotes into a lent slot when the cache
+ * runs short; the hostile slab's writes then reach a reader -- violations > 0, or the bookkeeping check names the lent slot. */
+TEST(kvram_lend_negative_control_is_caught) {
+    Sim s;
+    CHECK_OK(s.build(256, true));
+    s.r.set_reclaim(nullptr);   /* no reclaim: the mutation's only way to a slot is a lent one */
+    s.r.set_lend_test_mut(1);
+    int64_t bad_checks = 0;
+    for (int k = 0; k < 200 && s.violations == 0 && bad_checks == 0; ++k) {
+        CHECK_OK(s.step(600));
+        if (!s.r.check().empty()) ++bad_checks;
+    }
+    CHECK(s.violations > 0 || bad_checks > 0);
+    std::printf("  KSL mutation 1 (live mark ignored): %lld violations in %lld reads, %lld failed checks\n", (long long)s.violations,
+                (long long)s.reads, (long long)bad_checks);
 }
 
 RAD_TEST_MAIN()

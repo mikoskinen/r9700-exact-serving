@@ -5336,7 +5336,42 @@ int Engine::start() {
             }
         }
         RAD_TRY(r->mover.lend_from(Mover::kLendKV, strips));
+        /* lever KSL (RADIANCE_KVRAM_LEND=1, tp8 loop D138): the KVRAM slot cache's stripes, lent from the top the same way
+         * (the residency keeps every block below the live mark, kvram/residency.h) */
+        if (kvram_.lend_on()) {
+            std::vector<LoanStrip> ss;
+            for (const KVGroupPlan& p : r->kv.plans()) {
+                if (!p.kvram() || !p.base) continue;
+                const int64_t lbpb = p.layer_bytes_per_block(), stripe = p.layer_stride();
+                for (int64_t L = 0; L < p.n_layers; ++L) {
+                    LoanStrip st;
+                    st.top = (char*)p.base + L * stripe + p.pool_blocks() * lbpb;
+                    st.bytes = p.pool_blocks() * lbpb;
+                    st.unit_bytes = lbpb;
+                    st.unit_tokens = p.block_size;
+                    ss.push_back(st);
+                }
+            }
+            RAD_TRY(r->mover.lend_from(Mover::kLendSlots, ss));
+            if (r->mover.loan_ceiling(Mover::kLendSlots) > 0) kvram_lend_ = true;
+        }
         if (r->mover.flex_capacity() > 0) lending_ = true;
+    }
+    if (kvram_.lend_on()) {
+        kvram_lend_keep_ = kvram_knobs().lend_keep > 0 ? kvram_knobs().lend_keep : 2 * std::max<int64_t>(cfg_.max_tok, 1);
+        kvram_.set_lend_step(kvram_lend_keep_);
+        int64_t slots = 0, bytes = 0;
+        for (auto& r : ranks_)
+            for (const KVGroupPlan& p : r->kv.plans())
+                if (p.kvram() && r == ranks_.front()) { slots += p.n_slots; bytes += p.pool_bytes; }
+        if (kvram_lend_)
+            RAD_INFO("lever KSL (RADIANCE_KVRAM_LEND=1, tp8 loop D138): the KVRAM slot cache lends its free top slots to the expert "
+                     "slab -- %lld slots (%s a rank) over the host-backed groups, up to %lld tokens a group, %lld tokens kept in "
+                     "hand below the loan; slots are taken lowest first and a prompt takes lent slots back before any eviction",
+                     (long long)slots, humanb(bytes).c_str(), (long long)kvram_.lend_ceiling(), (long long)kvram_lend_keep_);
+        else
+            RAD_INFO("lever KSL (RADIANCE_KVRAM_LEND=1, tp8 loop D138): nothing borrows the slot cache here (no dynamic expert "
+                     "slab on any rank): every slot stays the cache's; slots are taken lowest first");
     }
     /* The next-layer expert prefetch, wherever experts sit in a pinned pool for routed GEMMs to
      * read over the link (core/runtime/xprefetch.h). Its stream and ring are in the VRAM budget
@@ -5596,6 +5631,19 @@ int Engine::start() {
      * from the scheduler between dispatches, with every rank thread parked. Each rank's slab is
      * drained to the affordable loan before the blocks are handed out, and the followers' marks
      * move at once (a tier restore on a follower uses the id rank 0 just chose). */
+    /* lever KSL: a prompt that needs a lent slot takes it back from every rank's slab before anything is evicted
+     * (KvramResidency::take_slot, from kvram_step with every rank thread parked) */
+    if (kvram_lend_)
+        kvram_.set_reclaim([this](int64_t tokens) -> int {
+            int st = RAD_OK;
+            for (auto& r : ranks_) {
+                if (rad_dev_set(r->device) < 0) { st = RAD_E_DEVICE; break; }
+                st = r->mover.reclaim(Mover::kLendSlots, tokens, &r->heat);
+                if (st < 0) break;
+            }
+            (void)rad_dev_set(ranks_[0]->device);
+            return st;
+        });
     if (lending_)
         ranks_[0]->kv.set_reclaim([this](int64_t tokens) -> int {
             int st = RAD_OK;
@@ -5981,8 +6029,12 @@ int Engine::kvram_configure() {
                 host += p.hb_host_bytes;
             }
     /* the residency plan: rank 0's tables are every rank's and both nodes'; the follower takes the leader's lists */
-    if (!pp_follower()) kvram_.configure(ranks_[0]->kv);
     const KvramKnobs& k = kvram_knobs();
+    /* lever KSL: a pipeline node lends no KV (the loan setup below), so the slot cache's loan is one process's only */
+    if (k.lend && pp_on())
+        RAD_WARN("RADIANCE_KVRAM_LEND=1 ignored: a pipeline node lends no KV to its expert slab (tp8 loop D138 lever KSL is "
+                 "one process's)");
+    if (!pp_follower()) kvram_.configure(ranks_[0]->kv, k.lend && !pp_on());
     RAD_INFO("kvram: %lld host-backed layer stripes over %zu rank(s), %s of pinned host mirror (%s a rank), read by %s; "
              "slot share %d %%%s, tail batches of %lld blocks, decode promotions %s a step%s%s",
              (long long)layers, ranks_.size(), humanb(host).c_str(), humanb(ranks_.empty() ? 0 : host / (int64_t)ranks_.size()).c_str(),
