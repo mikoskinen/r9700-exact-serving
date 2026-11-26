@@ -3359,38 +3359,47 @@ TEST(lever_fpie_idle_time_and_the_first_frames_adopt_or_leave) {
     CHECK_EQ(rad::kFpieDefaultMs, (uint64_t)3000);
 }
 
-/* Lever FEL (tp8 loop R113, PREFILL round 113): the follower's early leave. Its mode: RADIANCE_PP_FOL_EARLY_LEAVE 1 / 2 at the
- * follower's start wins, else pp_prb_x 64 (FEL) / 64 + 128 (with the cone fill; 128 alone is nothing). The split: only the prompt's
- * last pass with PRB's body in, a lone prompt pass that runs whole and unarmed today, at a declared boundary strictly inside the
- * pass (START 57's 16k: the last pass [10, 31) at --pp-cut 10,31 -> [10, 20) + [20, 31); 64k / 130k's last pass is armed at the
- * full plan's level: as before). */
+/* Lever FEL (tp8 loop R113, PREFILL round 113): the follower's early leave. Its flags: RADIANCE_PP_FOL_EARLY_LEAVE 1 / 2 / 3 at the
+ * follower's start wins, else pp_prb_x 64 (FEL) + 128 (the cone fill) + 256 (armed passes too); 128 / 256 alone are nothing. The
+ * split: only the prompt's last pass with PRB's body in, a lone prompt pass that runs whole today, unarmed unless 256, at a
+ * declared boundary strictly inside the pass (START 57's 16k: the last pass [10, 31) at --pp-cut 10,31 -> [10, 20) + [20, 31);
+ * 64k / 130k's last pass is armed at the full plan's level: as before without 256). */
 TEST(lever_fel_mode_and_which_last_pass_runs_as_body_and_cone_segments) {
+    using rad::kFelOn; using rad::kFelFill; using rad::kFelArmed;
     CHECK_EQ(rad::fel_mode(0, 0), 0);
-    CHECK_EQ(rad::fel_mode(0, 59), 0);     /* the stack + FPIE: no FEL */
-    CHECK_EQ(rad::fel_mode(0, 64), 1);
-    CHECK_EQ(rad::fel_mode(0, 91), 1);     /* 27 + 64 */
-    CHECK_EQ(rad::fel_mode(0, 128), 0);    /* the fill alone is nothing */
-    CHECK_EQ(rad::fel_mode(0, 192), 2);
-    CHECK_EQ(rad::fel_mode(0, 251), 2);    /* 27 + 32 + 64 + 128 */
+    CHECK_EQ(rad::fel_mode(0, 59), 0);                                    /* the stack + FPIE: no FEL */
+    CHECK_EQ(rad::fel_mode(0, 64), kFelOn);
+    CHECK_EQ(rad::fel_mode(0, 91), kFelOn);                               /* 27 + 64 */
+    CHECK_EQ(rad::fel_mode(0, 128), 0);                                   /* the fill alone is nothing */
+    CHECK_EQ(rad::fel_mode(0, 256), 0);                                   /* armed alone is nothing */
+    CHECK_EQ(rad::fel_mode(0, 192), kFelOn | kFelFill);
+    CHECK_EQ(rad::fel_mode(0, 251), kFelOn | kFelFill);                   /* 27 + 32 + 64 + 128 */
+    CHECK_EQ(rad::fel_mode(0, 320), kFelOn | kFelArmed);                  /* 64 + 256 */
+    CHECK_EQ(rad::fel_mode(0, 507), kFelOn | kFelFill | kFelArmed);       /* 27 + 32 + 64 + 128 + 256 */
     CHECK_EQ(rad::fel_mode(0, -1), 0);
-    CHECK_EQ(rad::fel_mode(1, 0), 1);      /* the start's env */
-    CHECK_EQ(rad::fel_mode(2, 0), 2);
-    CHECK_EQ(rad::fel_mode(1, 251), 1);    /* the env wins */
-    CHECK_EQ(rad::fel_mode(7, 0), 2);
+    CHECK_EQ(rad::fel_mode(1, 0), kFelOn);                                /* the start's env */
+    CHECK_EQ(rad::fel_mode(2, 0), kFelOn | kFelFill);
+    CHECK_EQ(rad::fel_mode(3, 0), kFelOn | kFelFill | kFelArmed);
+    CHECK_EQ(rad::fel_mode(1, 507), kFelOn);                              /* the env wins */
     CHECK_EQ(rad::kPrbXFel, 64);
     CHECK_EQ(rad::kPrbXFelFill, 128);
-    /* mode, prb_on, last, lone, split, armed, declared, h0, L, t */
-    CHECK(rad::fel_splits(1, true, true, true, false, false, true, 10, 20, 31));     /* START 57's 16k last pass */
-    CHECK(rad::fel_splits(2, true, true, true, false, false, true, 10, 20, 32));     /* at 10,32, with the fill */
-    CHECK(!rad::fel_splits(0, true, true, true, false, false, true, 10, 20, 31));    /* off */
-    CHECK(!rad::fel_splits(1, false, true, true, false, false, true, 10, 20, 31));   /* the body not in (no PRB entry) */
-    CHECK(!rad::fel_splits(1, true, false, true, false, false, true, 10, 20, 31));   /* a body pass: more chunks follow */
-    CHECK(!rad::fel_splits(1, true, true, false, false, false, true, 10, 20, 31));   /* decode rows beside (MIXED) */
-    CHECK(!rad::fel_splits(1, true, true, true, true, false, true, 10, 20, 31));     /* already in segments (M4 / BG) */
-    CHECK(!rad::fel_splits(1, true, true, true, false, true, true, 10, 20, 31));     /* the stager armed (64k / 130k's last pass) */
-    CHECK(!rad::fel_splits(1, true, true, true, false, false, false, 10, 20, 31));   /* 20 not a declared boundary */
-    CHECK(!rad::fel_splits(1, true, true, true, false, false, true, 20, 20, 31));    /* nothing below L in this pass */
-    CHECK(!rad::fel_splits(1, true, true, true, false, false, true, 10, 31, 31));    /* nothing from L on */
+    CHECK_EQ(rad::kPrbXFelArmed, 256);
+    const int on = kFelOn, all = kFelOn | kFelFill | kFelArmed;
+    /* flags, prb_on, last, lone, split, armed, declared, h0, L, t */
+    CHECK(rad::fel_splits(on, true, true, true, false, false, true, 10, 20, 31));      /* START 57's 16k last pass */
+    CHECK(rad::fel_splits(kFelOn | kFelFill, true, true, true, false, false, true, 10, 20, 32));   /* at 10,32, with the fill */
+    CHECK(!rad::fel_splits(0, true, true, true, false, false, true, 10, 20, 31));      /* off */
+    CHECK(!rad::fel_splits(on, false, true, true, false, false, true, 10, 20, 31));    /* the body not in (no PRB entry) */
+    CHECK(!rad::fel_splits(on, true, false, true, false, false, true, 10, 20, 31));    /* a body pass: more chunks follow */
+    CHECK(!rad::fel_splits(on, true, true, false, false, false, true, 10, 20, 31));    /* decode rows beside (MIXED) */
+    CHECK(!rad::fel_splits(all, true, true, true, true, false, true, 10, 20, 31));     /* already in segments (M4 / BG) */
+    CHECK(!rad::fel_splits(on, true, true, true, false, true, true, 10, 20, 31));      /* the stager armed (64k / 130k's last pass) */
+    CHECK(!rad::fel_splits(kFelOn | kFelFill, true, true, true, false, true, true, 10, 20, 31));
+    CHECK(rad::fel_splits(kFelOn | kFelArmed, true, true, true, false, true, true, 10, 20, 31));   /* 256: taken, runs unarmed */
+    CHECK(rad::fel_splits(all, true, true, true, false, true, true, 10, 20, 31));
+    CHECK(!rad::fel_splits(all, true, true, true, false, false, false, 10, 20, 31));   /* 20 not a declared boundary */
+    CHECK(!rad::fel_splits(all, true, true, true, false, false, true, 20, 20, 31));    /* nothing below L in this pass */
+    CHECK(!rad::fel_splits(all, true, true, true, false, false, true, 10, 31, 31));    /* nothing from L on */
 }
 
 /* Lever TFL (tp8 loop P134, PREFILL round 112): the fill's choice. Per class as many tail units as the class has body units to

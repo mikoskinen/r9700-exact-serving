@@ -3205,14 +3205,16 @@ int Engine::follower_loop() {
         bool fel = false;
         if (fel_m > 0) {
             const bool lone = b->phase == RAD_PHASE_PREFILL && b->n_tok_decode == 0;
-            /* would fol_arena_step arm the stager for this lone pass run whole (lever FAL bit 2)? then it runs as before */
+            /* would fol_arena_step arm the stager for this lone pass run whole (lever FAL bit 2)? then it runs as before, unless
+             * kFelArmed (it then runs unarmed: its stage flag below is off) */
             const bool armed = lone && fol_would_arm(b);
             const int L = (int)prb_layers_;
             const bool declared = std::find(segs.begin(), segs.end(), (int32_t)L) != segs.end();
             fel = fel_splits(fel_m, prb_on_, prb_exit_now_, lone, split, armed, declared, pass_h0, L, pass_t);
             if (!fel && fel_skip_n_++ < 8)
                 RAD_INFO("lever FEL: step %d is the prompt's last pass here but runs as before (%s)", h.step,
-                         !lone ? "not a lone prompt pass" : split ? "already in segments" : armed ? "the prefill stager is armed for it"
+                         !lone ? "not a lone prompt pass" : split ? "already in segments"
+                         : armed && !(fel_m & kFelArmed) ? "the prefill stager is armed for it (pp_prb_x bit 256 / mode 3 takes it)"
                          : !declared ? fmt("layer %d is not a declared segment boundary (RADIANCE_PP_SEG_LAYERS)", L).c_str()
                                      : "the body end is not inside this pass");
         }
@@ -3413,7 +3415,7 @@ int Engine::follower_loop() {
             if (k > 0 && fel) {
                 /* Lever FEL: no other frame between the two segments; PRB's leave (+ the cone fill) now, every rank parked with
                  * the body segment issued, so its copies are gated behind that segment's kernels */
-                const int fill_step = fel_m >= 2 ? sstep : -1;
+                const int fill_step = (fel_m & kFelFill) ? sstep : -1;
                 if (const int pr = prb_leave(fmt("lever FEL: between step %d's body [%d, %d) and cone [%d, %d) segments; %lld so far",
                                                  sstep, parts[0].first, parts[0].second, parts[1].first, parts[1].second,
                                                  (long long)fel_n_ + 1).c_str(), fill_step); pr < 0) {

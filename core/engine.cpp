@@ -4943,18 +4943,19 @@ int Engine::prb_bringup() {
     /* Lever FEL (tp8 loop R113): the follower's early leave (RADIANCE_PP_FOL_EARLY_LEAVE=1 / 2 at its start, else pp_prb_x 64 / 128) */
     fel_env_ = 0;
     if (const char* fl = std::getenv("RADIANCE_PP_FOL_EARLY_LEAVE"); fl && *fl && std::strcmp(fl, "0")) {
-        fel_env_ = pp_follower() && (!std::strcmp(fl, "1") || !std::strcmp(fl, "2")) ? fl[0] - '0' : 0;
+        fel_env_ = pp_follower() && (!std::strcmp(fl, "1") || !std::strcmp(fl, "2") || !std::strcmp(fl, "3")) ? fl[0] - '0' : 0;
         if (!fel_env_)
             RAD_WARN("RADIANCE_PP_FOL_EARLY_LEAVE=%s: lever FEL stays off at start (%s)", fl,
-                     pp_follower() ? "not 0, 1 or 2" : "the follower's lever; the leader's early leave is PEL");
+                     pp_follower() ? "not 0, 1, 2 or 3" : "the follower's lever; the leader's early leave is PEL");
     }
     if (pp_follower())
         RAD_INFO("lever FEL (tp8 loop R113): %s; the prompt's last pass runs as its body segment [h, %d) and its cone segment [%d, t) "
                  "with PRB's leave issued between them (its copies behind the body's kernels, landing in layer order while the cone "
-                 "runs), where that pass would run whole and unarmed and %d is a declared segment boundary; with the fill the leave "
-                 "also copies in the cone's other pooled units against the coldest body units, swapped back at the next frame",
+                 "runs), where that pass would run whole (and unarmed, unless mode 3 / bit 256) and %d is a declared segment boundary; "
+                 "with the fill the leave also copies in the cone's other pooled units against the coldest body units, swapped back "
+                 "at the next frame",
                  fel_env_ ? fmt("on from the start, mode %d (RADIANCE_PP_FOL_EARLY_LEAVE)", fel_env_).c_str()
-                          : "off unless fn4 pp_prb_x bit 64 is set (+ 128: the cone fill)",
+                          : "off unless fn4 pp_prb_x bit 64 is set (+ 128: the cone fill, + 256: armed passes too)",
                  (int)prb_layers_, (int)prb_layers_, (int)prb_layers_);
     if (pp_follower())
         RAD_INFO("lever FPIE (tp8 loop R113): %s; after that long without a step frame this follower's body enters ahead of the next "
