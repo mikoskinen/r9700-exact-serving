@@ -323,7 +323,10 @@ Engine::~Engine() {
      * since a pass reads them. Safe after a failed bring-up. */
     for (auto& r : ranks_) r->kv.free_stream(rad_device_allocator());
     /* KVRAM: the host mirrors, pinned outside every pool, after the contexts (a pass reads them) */
-    if (kvram_.on()) RAD_INFO("kvram at the stop: %s", kvram_.stats_text().c_str());
+    if (kvram_.on()) RAD_INFO("kvram at the stop: %s; the step thread's KVRAM work %.1f ms over %lld calls (mean %.1f us, longest %.2f ms; "
+                              "tp8 loop D138, reads only)", kvram_.stats_text().c_str(), (double)kvram_host_ns_ / 1e6,
+                              (long long)kvram_host_n_, kvram_host_n_ ? (double)kvram_host_ns_ / 1e3 / (double)kvram_host_n_ : 0.0,
+                              (double)kvram_host_max_ns_ / 1e6);
     for (auto& r : ranks_) r->kv.free_kvram(rad_device_allocator());
     step_state_fini();
     ranks_.clear();

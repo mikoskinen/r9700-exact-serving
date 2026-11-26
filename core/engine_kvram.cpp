@@ -48,6 +48,17 @@ void Engine::kvram_verify(const char* when) {
 
 int Engine::kvram_step(int lane) {
     if (!kvram_.on()) return RAD_OK;
+    /* tp8 loop D138 (reads only): this call's host time, summed for the stop line (the one-node KVRAM cost's host share) */
+    struct HostNs {
+        Engine* e;
+        uint64_t t0 = rad_mono_ns();
+        ~HostNs() {
+            const int64_t d = (int64_t)(rad_mono_ns() - t0);
+            e->kvram_host_ns_ += d;
+            e->kvram_host_max_ns_ = std::max(e->kvram_host_max_ns_, d);
+            ++e->kvram_host_n_;
+        }
+    } host_ns{ this };
     std::vector<KvramList> lists;
     const int rc = lsched().locked([&]() -> int {
         const StepPlan& plan = lsched().plan();

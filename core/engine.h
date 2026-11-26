@@ -516,6 +516,8 @@ private:
     KvramResidency kvram_;
     std::vector<int32_t> kvram_words_[RAD_PP_MAX_LANES];
     int64_t kvram_steps_ = 0, kvram_bad_ = 0, kvram_verified_ = 0;
+    /* tp8 loop D138 (reads only): the step thread's KVRAM work (kvram_step: the records' walk + their launches on every rank) */
+    int64_t kvram_host_ns_ = 0, kvram_host_max_ns_ = 0, kvram_host_n_ = 0;
     void pp_kv_check_send();
     int  pp_kv_check_recv(const std::vector<uint8_t>& body, uint64_t step, uint64_t form = 0);
     /* CRC-32C of a copied layer's blocks [first, first + count) on rank 0 */

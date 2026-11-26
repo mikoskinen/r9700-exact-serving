@@ -18833,8 +18833,10 @@ TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
             for (size_t at = 0; (at = lg->find("every slot = its mirror rows", at)) != std::string::npos; ++at) ++verify_ok;
         }
         long long promoted = -1, cleared = -1, evictions = -1;
+        bool host_line = false;   /* tp8 loop D138: the stop line's step-thread time */
         if (const size_t at = llog.rfind("kvram at the stop: "); at != std::string::npos) {
             const std::string ln = llog.substr(at, llog.find('\n', at) - at);
+            host_line = ln.find("; the step thread's KVRAM work ") != std::string::npos && ln.find("tp8 loop D138, reads only)") != std::string::npos;
             if (const size_t p = ln.find("promoted "); p != std::string::npos) promoted = std::atoll(ln.c_str() + p + 9);
             if (const size_t p = ln.find("cleared "); p != std::string::npos) cleared = std::atoll(ln.c_str() + p + 8);
             if (const size_t p = ln.find("evictions "); p != std::string::npos) evictions = std::atoll(ln.c_str() + p + 10);
@@ -18850,6 +18852,7 @@ TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
         if (differ || lrc || frc || elines)
             fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
         CHECK(on_line);
+        CHECK(host_line);
         CHECK_EQ(lrc, 0);
         CHECK_EQ(frc, 0);
         CHECK_EQ(differ, 0);
