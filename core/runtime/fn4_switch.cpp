@@ -146,7 +146,7 @@ struct State {
     std::atomic<int64_t> cbh[kCbhCounts];                   /* note_sched_cbh (lever CBH) */
     std::atomic<int64_t> rco[3];                            /* note_rco (lever RCO): recordings, copies, freed */
     std::atomic<int64_t> tg[kTailGridCounts];               /* note_sched_tail_grid (lever G) */
-    std::atomic<int64_t> cone1[3];                          /* note_cone1 (lever CONE1): merged, no_room, target_in_way */
+    std::atomic<int64_t> cone1[4];                          /* note_cone1 (lever CONE1): merged, no_room, target_in_way, cut_back */
     std::atomic<int> stage_capable{-1}, hb_capable{-1};     /* lever SA / HB: -1 no engine registered, 0 / 1 */
     std::atomic<int64_t> sahb[kSahbRanks][kSahbN];          /* note_sahb */
     std::atomic<int> sahb_ranks{0};
@@ -659,7 +659,7 @@ int env_tail_inner() {
         if (!std::strcmp(e, "1")) return 1;
         char* end = nullptr;
         const long v = std::strtol(e, &end, 10);
-        return end && !*end && v >= kCone1Min && v <= kCone1Max ? (int)v : 0;
+        return end && !*end && v <= INT32_MAX && tail_inner_ok((int)v) ? (int)v : 0;
     }();
     return env;
 }
@@ -1164,7 +1164,7 @@ void note_sched_tail_grid(const int64_t* v) {
     for (int k = 0; k < kTailGridCounts; ++k) s.tg[k].store(v[k], std::memory_order_relaxed);
 }
 void note_cone1(int kind) {   /* tp8 loop P128: every lane's scheduler adds here (one count a request's piece) */
-    if (kind >= 0 && kind < 3) st().cone1[kind].fetch_add(1, std::memory_order_relaxed);
+    if (kind >= 0 && kind < 4) st().cone1[kind].fetch_add(1, std::memory_order_relaxed);
 }
 int sched_noa() {
     const int v = st().val[kSchedNoa].load(std::memory_order_acquire);
@@ -2489,7 +2489,8 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                             "rad_ckpt_conv_src where the model keeps a CONV window) or R = 128 .. 65536 rows (1 + lever CONE1, "
                             "tp8 loop P128: a lone prefill's piece whose next lever-PSK target lies less than R rows past its end "
                             "runs through the prompt's end where that fits, so the target's cone runs in one pass; 2592 = "
-                            "deepseek41's reach under PSK-L20)";
+                            "deepseek41's reach under PSK-L20) or R + 131072 (also, where that does not fit, the piece cut back to "
+                            "the deepest multiple of 128 at or below the target less R, tp8 loop P128b)";
             return false;
         }
         return true;
@@ -2956,10 +2957,11 @@ std::string state_json() {
      * every lane's scheduler counted since start */
     {
         const int ti = reported(s, kSchedTailInner);
-        o += ", \"cone1\": {\"reach\": " + std::to_string(ti >= kCone1Min ? ti : 0) +
+        o += ", \"cone1\": {\"reach\": " + std::to_string(cone1_reach(ti)) + ", \"cut\": " + std::to_string(cone1_cut(ti) ? 1 : 0) +
              ", \"merged\": " + std::to_string((long long)s.cone1[0].load(std::memory_order_relaxed)) +
              ", \"no_room\": " + std::to_string((long long)s.cone1[1].load(std::memory_order_relaxed)) +
-             ", \"target_in_way\": " + std::to_string((long long)s.cone1[2].load(std::memory_order_relaxed)) + "}";
+             ", \"target_in_way\": " + std::to_string((long long)s.cone1[2].load(std::memory_order_relaxed)) +
+             ", \"cut_back\": " + std::to_string((long long)s.cone1[3].load(std::memory_order_relaxed)) + "}";
     }
     /* Lever DL, once a scheduler registered its lend (set up or not). */
     if (const int cap = s.lend_capable.load(std::memory_order_acquire); cap >= 0) {
