@@ -18780,15 +18780,132 @@ TEST(lanes_bgc_newcomers_join_the_busy_bg_lane_first) {
     CHECK_EQ(lane3_of[2], lane3_of[0]);
 }
 
+/* tp8 loop D146b (lever BGH = BGC's value + 16777216 x H): the BGC bed (four lanes, two BG lanes, room 4160, four newcomers
+ * 1000 / 900 / 950 / 1000 rows a round apart beside two decode lanes) with H 20 (2 s, never reached in this bed's rounds): a BG lane
+ * holding ONE whole newcomer plans nothing until the next newcomer joins it (BGC lends to the busy lane: its inbox makes it busy),
+ * so the four ride TWO BG steps of two, all on one BG lane, every hold ending with company; K 1 alone (no hold) and the same value
+ * with no decoder running (the newcomers alone: nothing to wait beside) plan every newcomer at once. One chunk each, decoded at home. */
+TEST(lanes_bgh_holds_a_lone_newcomer_for_company) {
+    struct Env {
+        ~Env() { unsetenv("RADIANCE_PP_BG_LANE"); unsetenv("RADIANCE_PP_BG_ROOM"); }
+    } env;
+    for (int arm = 0; arm < 3; ++arm) {   /* 0: K 1, no hold; 1: K 1 + H 20; 2: K 1 + H 20, no decoders */
+        const bool hold = arm >= 1, dec_on = arm != 2;
+        setenv("RADIANCE_PP_BG_LANE", "2", 1);
+        setenv("RADIANCE_PP_BG_ROOM", std::to_string(4160 + 1048576 + (hold ? 16777216LL * 20 : 0)).c_str(), 1);
+        DstSwitches restore;
+        Lanes L;
+        L.grid = 2048;
+        L.cfg.prefill_span = 2;
+        L.max_tok = 4160;
+        L.max_ctx = 60000;
+        L.stage_rows = 1024;
+        L.seqs = 12;
+        const int lanes = 4;
+        REQUIRE_EQ(L.start(lanes), RAD_OK);
+        CHECK(DstSwitches::set("sched_bi_chunk", 3));
+        CHECK_EQ(L.set.bg_coal(), 1);
+        CHECK_EQ(L.set.bg_hold_c(), hold ? 20 : 0);
+        CHECK_EQ(L.set.bg_room_value(), 4160ll + 1048576ll + (hold ? 16777216ll * 20 : 0ll));
+        std::vector<uint64_t> dec[2];
+        if (dec_on)
+            for (int i = 0; i < 8; ++i) dec[i % 2].push_back(L.submit(i % 2, 100, 4000, 2000 + 100 * i));
+        constexpr int NC = 4;
+        const int64_t len[NC] = { 1000, 900, 950, 1000 };
+        const int home[NC] = { 0, 1, 0, 1 }, at_round[NC] = { 4, 5, 6, 7 };
+        uint64_t nc[NC] = {};
+        std::vector<int64_t> ends[NC];
+        int home_mixed[NC] = {}, on_bg[NC] = {}, decoded[NC] = {}, bg_lane_of[NC] = { -1, -1, -1, -1 };
+        int bg_steps = 0, bg_two = 0;
+        std::vector<int> fifo;
+        std::vector<char> busy((size_t)lanes, 0);
+        int next = 0;
+        for (int round = 0; round < 4000; ++round) {
+            for (int j = 0; j < NC; ++j)
+                if (round == at_round[j]) nc[j] = L.submit(home[j], (int)len[j], 4, 50000 + 2000 * j);
+            bool done = true;
+            for (int j = 0; j < NC && done; ++j) {
+                const Request* r = nc[j] ? L.req(home[j], nc[j]) : nullptr;
+                done = r && r->n_computed >= len[j] && r->output.size() >= 3;
+            }
+            if (done) break;
+            std::vector<int> todo;
+            for (int k = 0; k < lanes; ++k) todo.push_back((next + k) % lanes);
+            for (size_t at = 0; at < todo.size(); ++at) {
+                const int l = todo[at];
+                if (busy[(size_t)l]) continue;
+                std::vector<int> order, idle_after;
+                for (int j = 1; j < lanes; ++j)
+                    if (!busy[(size_t)((l + j) % lanes)]) { order.push_back((l + j) % lanes); idle_after.push_back((l + j) % lanes); }
+                for (int f : fifo) order.push_back(f);
+                if (!L.plan(l, order)) continue;
+                const StepPlan& pl = L.at(l).plan();
+                int newc_here = 0;
+                for (const StepEntry& e : pl.e)
+                    for (int j = 0; j < NC; ++j) {
+                        if (!nc[j] || e.seq != nc[j]) continue;
+                        if (e.is_prefill) {
+                            ends[j].push_back((int64_t)e.ctx_len + e.n_tokens);
+                            if (L.set.is_bg(l)) { ++on_bg[j]; ++newc_here; bg_lane_of[j] = l; }
+                            else if (pl.phase == RAD_PHASE_MIXED && e.produces_token) ++home_mixed[j];
+                        } else if (!L.set.is_bg(l)) {
+                            ++decoded[j];
+                        }
+                    }
+                if (L.set.is_bg(l)) {
+                    CHECK(pl.n_tok <= L.max_tok);
+                    bg_steps += newc_here > 0;
+                    bg_two += newc_here >= 2;
+                }
+                busy[(size_t)l] = 1;
+                fifo.push_back(l);
+                next = (l + 1) % lanes;
+                todo.insert(todo.begin() + (ptrdiff_t)at + 1, idle_after.begin(), idle_after.end());
+            }
+            if (fifo.empty()) continue;   /* every lane idle: a held newcomer waits for the next round (a round = a step's time) */
+            const int l = fifo.front();
+            fifo.erase(fifo.begin());
+            CHECK_OK(L.commit(l, 5));
+            busy[(size_t)l] = 0;
+        }
+        const LaneSet::Counts c = L.set.counts();
+        for (int j = 0; j < NC; ++j) {
+            REQUIRE(nc[j] != 0);
+            REQUIRE(L.req(home[j], nc[j]) != nullptr);
+            CHECK(L.req(home[j], nc[j])->n_computed >= len[j]);
+            CHECK(ends[j] == std::vector<int64_t>({ len[j] }));
+            CHECK_EQ(on_bg[j] + home_mixed[j], 1);
+            if (dec_on) CHECK(decoded[j] > 0);
+        }
+        CHECK(L.set.broken().empty());
+        if (arm == 1) {
+            CHECK_EQ(bg_steps, 2);
+            CHECK_EQ(bg_two, 2);
+            CHECK(c.bgc[LaneSet::kBghHeld] > 0);
+            CHECK_EQ(c.bgc[LaneSet::kBghCompany], 2ll);
+            CHECK_EQ(c.bgc[LaneSet::kBghAlone], 0ll);
+            CHECK(bg_lane_of[0] == bg_lane_of[1] && bg_lane_of[1] == bg_lane_of[2] && bg_lane_of[2] == bg_lane_of[3]);
+        } else {
+            CHECK_EQ(c.bgc[LaneSet::kBghHeld], 0ll);   /* no hold: K alone, or nothing decoding */
+            CHECK(bg_steps > 2);
+        }
+        fprintf(stderr, "    BGH arm %d (K 1%s%s): newcomers on BG lanes %d / %d / %d / %d; %d BG steps with newcomers, %d with >= 2; held plans "
+                        "%lld, holds with company %lld, alone %lld\n", arm, hold ? " + H 20" : "", dec_on ? "" : ", no decoders",
+                bg_lane_of[0], bg_lane_of[1], bg_lane_of[2], bg_lane_of[3], bg_steps, bg_two, (long long)c.bgc[LaneSet::kBghHeld],
+                (long long)c.bgc[LaneSet::kBghCompany], (long long)c.bgc[LaneSet::kBghAlone]);
+    }
+}
+
 /* tp8 loop D146: RADIANCE_PP_BG_ROOM's value with BGC's field -- rows + 1048576 x K parsed apart; out-of-range forms not taken */
 TEST(lanes_bg_room_env_carries_bgc_k) {
     struct Env {
         ~Env() { unsetenv("RADIANCE_PP_BG_LANE"); unsetenv("RADIANCE_PP_BG_ROOM"); }
     } env;
-    struct Case { const char* v; int64_t rows; int k; };
+    struct Case { const char* v; int64_t rows; int k; int h = 0; };
     for (const Case c : { Case{ "4160", 4160, 0 }, Case{ "1052736", 4160, 1 }, Case{ "1048576", 0, 1 }, Case{ "8392704", 4096, 8 },
                           Case{ "9441280", 0, 0 } /* K 9 */, Case{ "1048676", 0, 0 } /* rows 100 */, Case{ "100", 0, 0 },
-                          Case{ "-1048576", 0, 0 } }) {
+                          Case{ "-1048576", 0, 0 }, Case{ "84938816", 4160, 1, 5 } /* D146b: + H 5 */,
+                          Case{ "83890240", 0, 0, 0 } /* H 5 without K: not taken */, Case{ "353374272", 0, 0, 0 } /* H 21 */ }) {
         setenv("RADIANCE_PP_BG_LANE", "2", 1);
         setenv("RADIANCE_PP_BG_ROOM", c.v, 1);
         Lanes L;
@@ -18797,7 +18914,8 @@ TEST(lanes_bg_room_env_carries_bgc_k) {
         REQUIRE_EQ(L.start(4), RAD_OK);
         CHECK_EQ(L.set.bg_room(), c.rows);
         CHECK_EQ(L.set.bg_coal(), c.k);
-        CHECK_EQ(L.set.bg_room_value(), c.rows + 1048576ll * c.k);
+        CHECK_EQ(L.set.bg_hold_c(), c.h);
+        CHECK_EQ(L.set.bg_room_value(), c.rows + 1048576ll * c.k + 16777216ll * c.h);
         L.set.set_bg_room(2112 + 1048576ll * 3);   /* the switch's path */
         CHECK_EQ(L.set.bg_room(), 2112ll);
         CHECK_EQ(L.set.bg_coal(), 3);

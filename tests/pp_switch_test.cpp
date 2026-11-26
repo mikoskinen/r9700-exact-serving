@@ -221,6 +221,10 @@ TEST(the_sp_route_switches_are_deepseek41s_and_a_followers) {
         CHECK(!fn4::check("pp_bg_room", 9 * 1048576, &e));         /* K 9 */
         CHECK(!fn4::check("pp_bg_room", 100 + 1048576, &e));       /* rows 100 */
         CHECK(!fn4::check("pp_bg_room", -1, &e));
+        CHECK(fn4::check("pp_bg_room", 4160 + 1048576 + 5 * 16777216, &e));     /* tp8 loop D146b (BGH): + 16777216 x H, H 1 .. 20 */
+        CHECK(fn4::check("pp_bg_room", 1048576 + 20 * 16777216, &e));
+        CHECK(!fn4::check("pp_bg_room", 4160 + 5 * 16777216, &e));              /* H without K */
+        CHECK(!fn4::check("pp_bg_room", 1048576 + 21 * 16777216, &e));          /* H 21 */
         CHECK(!fn4::check("pp_bg_join_ms", 60001, &e));
     }
     for (const int i : { (int)fn4::kDs41Sphc, (int)fn4::kDs41SphcAttn, (int)fn4::kDs41SphcSeg }) {
