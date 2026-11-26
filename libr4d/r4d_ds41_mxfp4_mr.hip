@@ -1841,7 +1841,30 @@ int env_drafter_mx() {
 int g_xm_on = env_drafter_mx();
 int g_xm_pin = 0;                         /* 0 none, -1 the rule forced, 1 a pinned form */
 int g_xm_pin_h = 4, g_xm_pin_r = 1, g_xm_pin_mt = 4, g_xm_pin_wn = 0, g_xm_pin_grid = 0;
-int g_xm_cap = kXmMaxTokens;              /* the forms' token bound (bench hook r4d_mx_mr_cap) */
+/* Lever MXC (DRAFTER round 236, 26.11.2026; the OFFICIAL DeepSeek MXFP4 release, whose trunk experts are moe_gemm_ggml
+ * type=mxfp4 calls at expert parallel): RADIANCE_DS41_MX_CAP=<tokens> (513 .. 65536) at start raises the forms' token bound
+ * above the shipped kXmMaxTokens, so a call of more tokens (a trunk prefill chunk) takes the drafter_mx forms instead of the
+ * stock tiled kernel. Only with the drafter_mx switch on (r4d_mx_mr_on); drafter_mx 1 keeps the stock bytes at every bound (its
+ * tiled-order form), drafter_mx 2 .. 8 the WMMA form's own bytes at every token count (rule B: a row's bits its own -- tools/dbench
+ * --rb at 600 / 1024 / 4160 tokens: deterministic and placement-invariant). Xeon r236f / r236g (one EP4 rank's 96 whole experts,
+ * top 6, gate_up 4608 x 5120 + down 5120 x 2304, us a layer-chain): 1024 tokens stock 78,536 -> rule 23,258 / mx2 5,180 / mx5
+ * 4,655; 4160 tokens 147,645 -> 86,844 / 18,022 / 15,111. Unset: the shipped bound (512), today's program. */
+static int env_mx_cap() {
+    const char* v = std::getenv("RADIANCE_DS41_MX_CAP");
+    if (!v || !*v) return kXmMaxTokens;
+    char* end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (!end || *end || n < kXmMaxTokens || n > 65536) {
+        std::fprintf(stderr, "radiance: libr4d: RADIANCE_DS41_MX_CAP=%s is not %d .. 65536: the shipped bound %d\n", v, kXmMaxTokens,
+                     kXmMaxTokens);
+        return kXmMaxTokens;
+    }
+    if (n > kXmMaxTokens)
+        std::fprintf(stderr, "radiance: libr4d: lever MXC (RADIANCE_DS41_MX_CAP=%ld): moe_gemm_ggml type=mxfp4 takes the drafter_mx forms "
+                             "up to %ld tokens a call (shipped %d; only while drafter_mx is on)\n", n, n, kXmMaxTokens);
+    return (int)n;
+}
+int g_xm_cap = env_mx_cap();              /* the forms' token bound (bench hook r4d_mx_mr_cap; lever MXC's start env) */
 char g_xm_last[160];
 int g_xm_wm_slab = 0;                     /* WMMA form: LDS bytes of a slab (0: 16 KiB; bench hook) */
 int g_xm_il = 0;                          /* lever WIL (bench hook r4d_mx_mr_il): the weights are in the IL layout */
