@@ -154,8 +154,10 @@ public:
      * are written, as today's kept layers are) and adopts them at its first op if it starts at the first routed layer
      * (else withdraws them, as today). The ring must not be lent meanwhile: drop_early() before any loan of the region
      * grows (Engine::arena_tick). Placement only: an armed pass reads the pool's bytes from copies, as it would from
-     * its own. 0 (default): today's rule exactly. Per step, before release, like set_next_prefill. */
-    void set_keep_early(int mode) { keep_early_ = mode == 1 ? 1 : 0; }
+     * its own. 0 (default): today's rule exactly. Mode 2 = 1 + an armed pass whose first routed layer comes after the
+     * early ones (a pipeline leader's tail part) keeps them too, published home, and stages no early layers of its own at
+     * its end (the kept ones are the next pass's first layers). Per step, before release, like set_next_prefill. */
+    void set_keep_early(int mode) { keep_early_ = mode == 1 || mode == 2 ? mode : 0; }
     int  keep_early() const { return keep_early_; }
     /* Withdraws kept early layers (none: nothing); counted as dropped for the loan. Rank thread parked. */
     void drop_early();
@@ -164,7 +166,7 @@ public:
      * armed pass (passes / layers), kept across an unarmed pass (passes), withdrawn by an unarmed pass (mode 0), by
      * an armed pass not starting at the first routed layer, by a ring move, by drop_early. */
     struct EarlyStats {
-        int64_t made = 0, made_layers = 0, made_bytes = 0, adopted = 0, adopted_layers = 0, kept = 0;
+        int64_t made = 0, made_layers = 0, made_bytes = 0, adopted = 0, adopted_layers = 0, kept = 0, kept_armed = 0;
         int64_t drop_unarmed = 0, drop_armed = 0, drop_rebase = 0, drop_loan = 0;
     };
     const EarlyStats& early_stats() const { return es_; }
@@ -308,6 +310,7 @@ private:
     int32_t  n_early_ = 0;
     /* Lever EKP: set_keep_early's mode and the counters. */
     int      keep_early_ = 0;
+    int32_t  kept_n_ = 0;              /* mode 2: the early layers an armed pass keeps across itself (restored at its end) */
     EarlyStats es_;
     void     hide_early();
     int64_t  early_bytes() const;

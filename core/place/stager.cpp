@@ -171,7 +171,7 @@ bool PrefillStager::begin_pass(const RadBatch* b) {
     }
     if (!armed_) {
         /* Lever EKP (tp8 loop D148): mode 1 publishes the early layers home and keeps their copies */
-        if (keep_early_ == 1 && n_early_ > 0) {
+        if (keep_early_ >= 1 && n_early_ > 0) {
             hide_early();
             ++es_.kept;
         } else {
@@ -249,12 +249,13 @@ std::string PrefillStager::early_text(int rank) const {
     std::snprintf(buf, sizeof buf,
                   "prefill staging, early layers (lever EKP, tp8 loop D148; RADIANCE_STAGE_KEEP_EARLY=%d): rank %d -- a pass's end "
                   "staged the next prompt pass's first layers %lld times (%lld layers, %.2f GiB); adopted by the next armed pass "
-                  "%lld times (%lld layers); kept across an unarmed pass %lld times; withdrawn by an unarmed pass %lld, by an armed "
-                  "pass not at the first routed layer %lld, by a ring move %lld, before a loan of the region %lld",
+                  "%lld times (%lld layers); kept across an unarmed pass %lld times, across an armed pass past them %lld times; "
+                  "withdrawn by an unarmed pass %lld, by an armed pass not at the first routed layer %lld, by a ring move %lld, "
+                  "before a loan of the region %lld",
                   keep_early_, rank, (long long)e.made, (long long)e.made_layers,
                   (double)e.made_bytes / (1024.0 * 1024.0 * 1024.0), (long long)e.adopted, (long long)e.adopted_layers,
-                  (long long)e.kept, (long long)e.drop_unarmed, (long long)e.drop_armed, (long long)e.drop_rebase,
-                  (long long)e.drop_loan);
+                  (long long)e.kept, (long long)e.kept_armed, (long long)e.drop_unarmed, (long long)e.drop_armed,
+                  (long long)e.drop_rebase, (long long)e.drop_loan);
     return buf;
 }
 
@@ -435,15 +436,24 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
         if (it != layers_.end()) {
             next_ = (int32_t)(it - layers_.begin());
             first_li_ = next_;
+            int32_t adopt_n = 0;
             if (n_early_ > 0 && next_ != 0) {
-                ++es_.drop_armed;   /* lever EKP's counters */
-                withdraw_early();
+                if (keep_early_ == 2 && next_ >= n_early_) {
+                    /* lever EKP mode 2: a pass past the early layers keeps them, published home, for the pass after it */
+                    hide_early();
+                    kept_n_ = n_early_;
+                    ++es_.kept_armed;
+                } else {
+                    ++es_.drop_armed;   /* lever EKP's counters */
+                    withdraw_early();
+                }
                 *resync = true;
             } else if (n_early_ > 0) {
+                adopt_n = n_early_;
                 ++es_.adopted;
                 es_.adopted_layers += n_early_;
             }
-            next_ = std::max(next_, n_early_);
+            next_ = std::max(next_, adopt_n);
             n_early_ = 0;
             RAD_TRY(stage_ahead(first_li_ - 1, resync));
         }
@@ -501,13 +511,19 @@ int PrefillStager::end_pass(RadStream s) {
     int rc = RAD_OK;
     for (int32_t i : ring_order_) {
         Place& p = place_[i];
-        if (p.retired) continue;
+        if (p.retired || p.hidden) continue;   /* lever EKP mode 2: kept early layers stay */
         const int r = rad_event_record(p.free, s);
         if (r < 0 && rc >= 0) rc = r;
         p.free_rec = r >= 0 || p.free_rec;
         retire(p);
     }
-    if (rc < 0 || !next_prefill_) return rc;
+    if (rc < 0) return rc;
+    if (kept_n_ > 0) {   /* lever EKP mode 2: the kept layers are the next pass's first ones; none staged again */
+        n_early_ = kept_n_;
+        kept_n_ = 0;
+        return RAD_OK;
+    }
+    if (!next_prefill_) return rc;
     const int32_t n = lim_;   /* the pass's last routed layers pace the next pass's first (lever PSK: its layer end) */
     for (int32_t k = 0; k < kLead && k < n; ++k) {
         const int32_t g = n - kLead + k;

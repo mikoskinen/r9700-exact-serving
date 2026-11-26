@@ -2582,11 +2582,12 @@ void Engine::loan_tick(bool idle) {
 static int stage_keep_early_mode() {
     static const int mode = [] {
         const char* e = getenv("RADIANCE_STAGE_KEEP_EARLY");
-        const int m = e && *e && !std::strcmp(e, "1") ? 1 : 0;
+        const int m = e && *e && (!std::strcmp(e, "1") || !std::strcmp(e, "2")) ? std::atoi(e) : 0;
         if (m)
-            RAD_INFO("prefill staging: RADIANCE_STAGE_KEEP_EARLY=1 (lever EKP, tp8 loop D148) -- the next prompt pass's first "
-                     "layers a pass's end staged stay in the ring across decode passes (their units published home meanwhile) "
-                     "for the next armed pass at the same ring; dropped before the arena loan grows");
+            RAD_INFO("prefill staging: RADIANCE_STAGE_KEEP_EARLY=%d (lever EKP, tp8 loop D148) -- the next prompt pass's first "
+                     "layers a pass's end staged stay in the ring across decode passes%s (their units published home meanwhile) "
+                     "for the next armed pass at the same ring; dropped before the arena loan grows", m,
+                     m == 2 ? " and across an armed pass that starts past them (a leader's tail part)" : "");
         return m;
     }();
     return mode;
@@ -2768,7 +2769,7 @@ void Engine::arena_tick(uint64_t now_ns) {
     /* Lever EKP's counters, rank 0, at most once a minute while they move (log only; every mode) */
     if (!ranks_.empty() && ranks_[0]->stager.enabled()) {
         const PrefillStager::EarlyStats& e = ranks_[0]->stager.early_stats();
-        const int64_t sig = e.made + e.adopted + e.kept + e.drop_unarmed + e.drop_armed + e.drop_rebase + e.drop_loan;
+        const int64_t sig = e.made + e.adopted + e.kept + e.kept_armed + e.drop_unarmed + e.drop_armed + e.drop_rebase + e.drop_loan;
         if (sig != ekp_line_sig_ && now_ns - ekp_line_ns_ >= 60ull * 1000000000ull) {
             ekp_line_sig_ = sig;
             ekp_line_ns_ = now_ns;
