@@ -377,7 +377,7 @@ int Engine::lanes_init(const std::vector<BatchBuilder::RankIO>& rio) {
     if (const char* bp = std::getenv("RADIANCE_PP_BG_PIECES"); bp && *bp)
         RAD_WARN("two-node pipeline: RADIANCE_PP_BG_PIECES=%s is ignored: the switch was removed 18.11. (tp8 dev D12, never on cards)", bp);
     /* tp8 loop P23s: the in-process switches pp_bg_room / pp_bg_join_ms start at the env's values (0 without a BG lane) */
-    fn4::note_sched(fn4::kPpBgRoom, (int)lanes_.bg_room());
+    fn4::note_sched(fn4::kPpBgRoom, (int)lanes_.bg_room_value());   /* tp8 loop D146: + 1048576 x K (BGC) */
     fn4::note_sched(fn4::kPpBgJoinMs, (int)lanes_.bg_join_ms());
     /* tp8 loop D62: fn4 pp_bg_split starts at RADIANCE_PP_BG_SPLIT (0 unset; 0 without a BG lane) */
     fn4::note_sched(fn4::kPpBgSplit, lanes_.bg_lane() >= 0 ? lanes_.bg_split() : 0);
@@ -419,9 +419,19 @@ int Engine::lanes_init(const std::vector<BatchBuilder::RankIO>& rio) {
                  "together, each its own BI segment; fn4 ds41_bi 7 (lever PMM) runs their routed MoE as one pass a layer (tp8 loop "
                  "P23)", (long long)lanes_.bg_room(), (long long)std::min<int64_t>(lanes_.bg_room(), cfg_.max_tok),
                  (long long)std::min<int64_t>(cfg_.max_tok, prefill_shared_tok(cfg_)));
-    else if (const char* br = std::getenv("RADIANCE_PP_BG_ROOM"); br && *br)
+    else if (const char* br = std::getenv("RADIANCE_PP_BG_ROOM"); br && *br && lanes_.bg_coal() <= 0)
         RAD_WARN("two-node pipeline: RADIANCE_PP_BG_ROOM=%s is not taken: %s (tp8 loop P23)", br,
-                 lanes_.bg_lane() < 0 ? "it needs RADIANCE_PP_BG_LANE" : "not 256 .. 65536 rows");
+                 lanes_.bg_lane() < 0 ? "it needs RADIANCE_PP_BG_LANE" : "not 256 .. 65536 rows (+ 1048576 x K, K 1 .. 8: D146)");
+    if (lanes_.bg_coal() > 0)   /* tp8 loop D146 */
+        RAD_INFO("two-node pipeline: lever BGC (RADIANCE_PP_BG_ROOM + 1048576 x %d, tp8 loop D146) -- while %d or more BG lanes are busy "
+                 "(a step in flight or pieces waiting), a lent newcomer tries the busy BG lanes first (the oldest step first) and an idle one "
+                 "only when none has room (%lld rows)%s, so newcomers arriving during a BG step ride the next BG pass together; LBG / LBP "
+                 "walks keep the idle BG lanes%s",
+                 lanes_.bg_coal(), lanes_.bg_coal(),
+                 (long long)(lanes_.bg_room() > 0 ? std::min<int64_t>(lanes_.bg_room(), cfg_.max_tok)
+                                                  : std::min<int64_t>(cfg_.max_tok, prefill_shared_tok(cfg_))),
+                 lanes_.bg_join_ms() > 0 ? fmt(" or its step in flight is not predicted to commit within %lld ms", (long long)lanes_.bg_join_ms()).c_str() : "",
+                 lanes_.bg_split() ? " -- NOT ACTING: RADIANCE_PP_BG_SPLIT takes two lanes a newcomer" : "");
     if (lanes_.bg_join_ms() > 0)
         RAD_INFO("two-node pipeline: RADIANCE_PP_BG_JOIN_MS=%lld -- a newcomer past the shared budget's room joins a busy BG lane's "
                  "inbox only while that lane's step in flight is predicted to commit within %lld ms (its rows x the BG steps' measured "
@@ -1956,15 +1966,20 @@ int Engine::step_loop_lanes() {
         const LaneSet::Counts c = lanes_.counts();
         RAD_INFO("two-node pipeline: BG steps%s (RADIANCE_PP_BG_ROOM=%lld, tp8 loop P23): %lld steps with %lld newcomers; %lld steps "
                  "with >= 2 newcomers (%lld newcomers, %lld rows), %lld with >= 3; the widest %lld rows; kept home for the BG lanes' "
-                 "room %lld%s", when, (long long)lanes_.bg_room(), (long long)c.bgst_n, (long long)c.bgst_newc, (long long)c.bgst_b2,
+                 "room %lld%s%s", when, (long long)lanes_.bg_room(), (long long)c.bgst_n, (long long)c.bgst_newc, (long long)c.bgst_b2,
                  (long long)c.bgst_b2_newc, (long long)c.bgst_b2_rows, (long long)c.bgst_b3, (long long)c.bgst_max_rows,
                  (long long)c.bg_skip[LaneSet::kBgRoom],
-                 lanes_.bg_join_ms() > 0
+                 (lanes_.bg_join_ms() > 0
                      ? fmt("; past the shared room (RADIANCE_PP_BG_JOIN_MS=%lld, P23b): %lld joined a busy BG lane, %lld ran at home "
                            "(its step in flight not within %lld ms); BG steps %.2f us a row (plan to commit)",
                            (long long)lanes_.bg_join_ms(), (long long)c.bg_join_yes, (long long)c.bg_join_no,
-                           (long long)lanes_.bg_join_ms(), (double)c.bg_us_row_x100 / 100.0).c_str()
-                     : "");
+                           (long long)lanes_.bg_join_ms(), (double)c.bg_us_row_x100 / 100.0)
+                     : std::string()).c_str(),
+                 (lanes_.bg_coal() > 0 || c.bgc[LaneSet::kBgcPlans] > 0
+                     ? fmt("; lever BGC (tp8 loop D146, K %d now): %lld newcomer lends with K BG lanes busy, %lld of them to a busy BG lane, "
+                           "%lld to an idle one", lanes_.bg_coal(), (long long)c.bgc[LaneSet::kBgcPlans], (long long)c.bgc[LaneSet::kBgcBusy],
+                           (long long)c.bgc[LaneSet::kBgcIdle])
+                     : std::string()).c_str());
     };
     auto hold_line = [&]() {
         const LaneSet::Counts c = lanes_.counts();
@@ -3385,7 +3400,7 @@ int Engine::step_loop_lanes() {
                 hold_line_ns = now;
             }
         }
-        if (lanes_.bg_room() > 0 || bgst_seen) {   /* tp8 loop P23s: also once pp_bg_room was on */
+        if (lanes_.bg_room() > 0 || lanes_.bg_coal() > 0 || bgst_seen) {   /* tp8 loop P23s: also once pp_bg_room was on; D146: BGC */
             bgst_seen = true;
             const uint64_t now = rad_mono_ns();
             if (now - bgst_line_ns >= 60000000000ull) {
@@ -3452,7 +3467,7 @@ int Engine::step_loop_lanes() {
     if (pp_band_on_ && pp_band_off_n_ > 0)
         RAD_INFO("two-node pipeline: %lld fresh BG steps ran W(h, t)'s under pp_lead_seg + 256 (no band passes, tp8 loop D36)",
                  (long long)pp_band_off_n_);
-    if (lanes_.bg_room() > 0 || bgst_seen) bgst_line(" over the run");
+    if (lanes_.bg_room() > 0 || lanes_.bg_coal() > 0 || bgst_seen) bgst_line(" over the run");
     if (mg_seen && merge_ok) mg_line(" over the run");   /* tp8 MERGE */
     if (ia) ia_line(" over the run");
     if (post_ahead) post_line(" over the run");   /* tp8 loop D80 */

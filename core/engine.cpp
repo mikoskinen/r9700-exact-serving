@@ -1077,7 +1077,7 @@ void Engine::fn4_apply_changes(const int* sw) {
              * next plan's lane_split_bg on this thread; only with a BG lane (else 0). The follower plans nothing: leader-only. */
             if (sw[fn4::kPpBgRoom] != fn4::kNoChange) {
                 if (lanes_.bg_lane() >= 0) lanes_.set_bg_room(sw[fn4::kPpBgRoom]);
-                fn4::note_sched(fn4::kPpBgRoom, (int)lanes_.bg_room());
+                fn4::note_sched(fn4::kPpBgRoom, (int)lanes_.bg_room_value());   /* tp8 loop D146: + 1048576 x K (BGC) */
             }
             if (sw[fn4::kPpBgJoinMs] != fn4::kNoChange) {
                 if (lanes_.bg_lane() >= 0) lanes_.set_bg_join_ms(sw[fn4::kPpBgJoinMs]);
