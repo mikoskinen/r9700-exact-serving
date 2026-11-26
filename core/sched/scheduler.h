@@ -1233,6 +1233,13 @@ private:
     int           tail_inner_sw_ = 0;
     bool          tail_inner_ok_ = false;
     int64_t       ti_limit_ = INT64_MAX;
+    /* tp8 loop P128 (lever CONE1, sched_tail_inner = R rows): a planned piece's outcome, counted once a (request, piece start)
+     * -- plan_chunk runs for the same piece several times a step (probes, the lanes' walk) -- into fn4's GET "cone1":
+     * 0 = run through the prompt's end (the cone in one pass), 1 = the rest did not fit the room, 2 = a target in the way. */
+    mutable uint64_t cone1_last_id_ = 0;
+    mutable int64_t  cone1_last_at_ = -1;
+    mutable int      cone1_last_kind_ = -1;
+    void cone1_note(uint64_t id, int64_t at, int kind) const;
     /* A request has latched the lever in this process: snapshots off the resume grid may exist (admit_one's short-resume
      * rule and plan_chunk's off-grid start act only then, so the switch at 0 from start is today's scheduler). */
     bool          tg_seen_ = false;
