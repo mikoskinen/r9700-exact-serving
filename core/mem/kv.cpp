@@ -459,6 +459,10 @@ void KVManager::forget() {
 }
 
 int64_t KVManager::paged_split(int64_t budget_bytes, std::vector<int64_t>* blocks) const {
+    return paged_split_slots(budget_bytes, kvram_slot_tokens_, blocks);
+}
+
+int64_t KVManager::paged_split_slots(int64_t budget_bytes, int64_t slot_tokens, std::vector<int64_t>* blocks) const {
     /* Size the groups to run out at the same total token count (see configure). */
     std::vector<int64_t> out(plans_.size(), 0);
     int64_t remaining = budget_bytes - fixed_;
@@ -476,8 +480,8 @@ int64_t KVManager::paged_split(int64_t budget_bytes, std::vector<int64_t>* block
     /* KVRAM: a host-backed group's slot pool is a fixed cost (cap_kvram_slots' tokens); per token it
      * costs only its residency map, one int32 a block (its bytes are in the host mirror). */
     for (const auto& p : plans_)
-        if (p.paged() && p.host_backed && !p.zero)
-            remaining -= kvram_slot_bytes(p);
+        if (p.paged() && p.host_backed && !p.zero && p.block_size > 0 && slot_tokens > 0)   /* = kvram_slot_bytes at slot_tokens */
+            remaining -= align_up((slot_tokens / p.block_size) * p.bytes_per_block, RAD_ALIGN_UNIT);
     /* Every paged group is zero: this rank limits nothing, so take the cap, or report unbounded. */
     if (open.empty() && !zeros.empty()) {
         const int64_t tokens = tokens_cap_ > 0 ? tokens_cap_ : kUnboundedTokens;
@@ -525,13 +529,19 @@ int64_t KVManager::paged_split(int64_t budget_bytes, std::vector<int64_t>* block
     return tokens;
 }
 
-int64_t KVManager::pool_mib_for_tokens(int64_t tokens, int64_t max_mib) const {
+int64_t KVManager::pool_mib_for_tokens(int64_t tokens, int64_t max_mib, bool derive_slots) const {
     const int64_t MiB = (int64_t)1 << 20;
     if (max_mib <= 0) return -1;
     const auto reaches = [&](int64_t mib) {
         /* The fixed costs come first on every rank, even one whose paged groups are all zero. */
         if (mib * MiB < fixed_) return false;
-        const int64_t t = paged_split(mib * MiB, nullptr);
+        /* VRAM audit 26.11.: the slot cache this pool would get, where the plan has none set yet (kv.h) */
+        int64_t slots = derive_slots ? 0 : kvram_slot_tokens_;   /* derive_slots: as configure_kv would size them for this pool */
+        if (slots <= 0 && kvram_on()) {
+            slots = kvram_slot_want(mib * MiB);
+            if (slots == kUnboundedTokens || slots < 0) slots = 0;
+        }
+        const int64_t t = paged_split_slots(mib * MiB, slots, nullptr);
         return t == kUnboundedTokens || t >= tokens;
     };
     if (!reaches(max_mib)) return -1;

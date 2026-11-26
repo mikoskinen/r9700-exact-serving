@@ -170,6 +170,12 @@ public:
     static int64_t lane_rows(int64_t cards, int64_t m, int64_t max_seqs) {
         return m > 0 && cards + m < max_seqs ? cards + m : max_seqs;
     }
+    /* VRAM audit 26.11. (RADIANCE_PP_LANE0_ROWS=1 with RADIANCE_PP_LANE_ROWS=M; set at start, the same value on both nodes):
+     * lane 0 carves its block tables at its own cards + M rows as the other decode lanes do, and the MERGE target is gone -- fn4
+     * pp_merge is held at 0 (Engine: the switch is refused while this is set). Every row is 12 MiB a card a lane at
+     * --max-model-len 1048576 (DeepSeek's paged groups), so lane 0's 32 -> 20 rows return 144 MiB a card. Unset: lane 0 keeps
+     * --max-num-seqs rows, today. */
+    static bool lane0_rows_env();
     void note_lane_rows_kept_locked() { ++lane_rows_kept_; }
     int64_t lane_rows_kept() const { std::lock_guard<std::mutex> lk(*mu_); return lane_rows_kept_; }
     int64_t bg_rows_kept() const { std::lock_guard<std::mutex> lk(*mu_); return bg_rows_kept_; }
