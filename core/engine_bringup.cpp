@@ -1166,6 +1166,19 @@ int Engine::apply_rope_scaling() {
  * a ring the step may read them from instead of the pool. On DeepSeek-V4.1 it predicts nothing anyway
  * (Ctx::xp_predict_run takes a router input of at most 4096 columns; the model's is 5120). Unset: as
  * before. */
+/* tp8 loop D144 (RADIANCE_PP_EXPERTS_FIRST=1, read once; DECODE round 118, VRAM audit 26.11. finding 2): on a two-node pipeline
+ * node the VRAM budget takes the no-lender split -- the experts get the card first and the KV cache one --max-model-len sequence
+ * (or what the experts leave) -- since a pipeline node's cache lends nothing (tp8 S4: its block ids are the leader's, so the
+ * loan in Engine::plan skips pp_on()) while VMem::supported() made the budget size it as a lender ("elastic minus the expert
+ * floor": --host-pool-mib then set the split). Placement only. Unset / 0 = the lender split as before; give it to both nodes. */
+static bool pp_experts_first_env() {
+    static const bool on = [] {
+        const char* e = getenv("RADIANCE_PP_EXPERTS_FIRST");
+        return e && !std::strcmp(e, "1");
+    }();
+    return on;
+}
+
 static bool xprefetch_env_off() {
     static const bool off = [] {
         const char* e = getenv("RADIANCE_XPREFETCH");
@@ -2485,6 +2498,17 @@ int Engine::plan() {
             /* The cache lends where units move and the pool can return blocks in place. */
             f.lends = VMem::supported() && !cfg_.deterministic &&
                       (cfg_.placement == "auto" || cfg_.placement == "expert_tiered");
+            /* tp8 loop D144: a pipeline node's cache lends nothing (tp8 S4), so with RADIANCE_PP_EXPERTS_FIRST=1 its split is the
+             * no-lender one: experts first, the cache one --max-model-len sequence or what is left */
+            if (pp_on() && pp_experts_first_env()) {
+                if (r->index == 0)
+                    RAD_INFO("two-node pipeline: RADIANCE_PP_EXPERTS_FIRST=1 (tp8 loop D144) -- this node's KV cache lends nothing (its "
+                             "block ids are the leader's), so the VRAM budget gives the experts the card first and the cache one "
+                             "--max-model-len sequence or what the experts leave (%s)", f.lends ? "taken: the budget had sized the cache "
+                             "as a lender, elastic minus the expert floor" : "nothing to change here: the budget had no lender on this "
+                             "device");
+                f.lends = false;
+            }
             emb_bytes.push_back(wf.embedding);
             ngram_bytes = std::max(ngram_bytes, wf.ngram);
             ngram_device = ngram_device || wf.ngram_device;
