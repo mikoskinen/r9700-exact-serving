@@ -246,6 +246,45 @@ TEST(pmt_the_hand_over_cells) {
     }
 }
 
+TEST(spm_takes_only_several_whole_prompts_over_the_step_with_one_twin_decision) {
+    /* tp8 loop D150 (lever SPM): the steps that may plan sequence-parallel as one prompt */
+    int64_t mn = -1;
+    const std::vector<ds41pmm::Seg> three{ { 0, 1036, false }, { 1036, 1091, false }, { 2127, 1018, false } };
+    CHECK(ds41pmm::spm_ok(three, 3145, kPmmMin, 1, &mn));
+    CHECK_EQ(mn, 1018);
+    CHECK(!ds41pmm::spm_ok(three, 3146, kPmmMin, 1, &mn));               /* rows past the prompts (a decode tail) */
+    CHECK(!ds41pmm::spm_ok({ { 0, 2048, false } }, 2048, kPmmMin, 1, &mn));   /* a lone prompt: the existing SP rule */
+    CHECK(!ds41pmm::spm_ok({ { 0, 24, true }, { 24, 1036, false } }, 1060, kPmmMin, 1, &mn));   /* a decode segment */
+    CHECK(!ds41pmm::spm_ok({ { 0, 1036, false }, { 1036, 100, false } }, 1136, kPmmMin, 1, &mn));   /* below kPmmMin */
+    CHECK(!ds41pmm::spm_ok({ { 0, 1036, false }, { 1100, 900, false } }, 2000, kPmmMin, 1, &mn));   /* a gap */
+    CHECK(!ds41pmm::spm_ok(three, 3145, kPmmMin, 1030, &mn));            /* the twin floor between them */
+    CHECK(ds41pmm::spm_ok(three, 3145, kPmmMin, 2000, &mn));             /* none takes the twin: one decision */
+    /* every step spm_ok takes is one PMT pass covering [0, T) with the twin decision of each prompt alone */
+    std::mt19937 g(150);
+    int taken = 0;
+    for (int it = 0; it < 50000; ++it) {
+        const auto sg = random_step(g, it % 2 == 1);
+        int64_t T = 0;
+        for (const auto& s : sg) T = std::max(T, s.r0 + s.n);
+        for (int64_t tr : { (int64_t)1, (int64_t)300, (int64_t)2000 }) {
+            int64_t m2 = -1;
+            if (!ds41pmm::spm_ok(sg, T, kPmmMin, tr, &m2)) continue;
+            ++taken;
+            std::vector<ds41pmm::Pass> p;
+            ds41pmm::plan(sg, kBiMoe, true, true, kPmmMin, tr, p);
+            CHECK_EQ(p.size(), (size_t)1);
+            if (p.size() == 1) {
+                CHECK_EQ(p[0].r0, 0);
+                CHECK_EQ(p[0].n, T);
+                CHECK_EQ(p[0].pf, m2);
+                for (const auto& s : sg) CHECK_EQ(p[0].pf >= tr, alone(s, tr).twin);
+            }
+        }
+    }
+    CHECK(taken > 100);
+    std::printf("  %d random steps taken by SPM: each one PMT pass over [0, T), every prompt's twin decision its own\n", taken);
+}
+
 }   // namespace
 
 RAD_TEST_MAIN()
