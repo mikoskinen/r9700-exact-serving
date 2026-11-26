@@ -1387,10 +1387,18 @@ void note_sched_tail_grid(const int64_t* v);
  * lone prefill's piece whose next lever-PSK target lies less than R rows past its end runs through the prompt's end when
  * that fits the room (Scheduler::plan_chunk), so the target's cone runs in one pass; R = deepseek41's cone at its first cut
  * layer (kPskBase + 19 x window = 2,592 under PSK-L20 on the 1017). RADIANCE_SCHED_TAIL_INNER=R at start too. The
- * scheduler counts the pieces into GET "cone1" (note_cone1): merged, no_room, target_in_way. */
+ * scheduler counts the pieces into GET "cone1" (note_cone1): merged, no_room, target_in_way, cut_back. R + 131072 (kCone1Cut)
+ * also cuts a piece back where the join does not fit (tp8 loop P128b). */
 int  sched_tail_inner();
 static constexpr int kCone1Min = 128, kCone1Max = 65536;
-inline bool tail_inner_ok(int v) { return v == 0 || v == 1 || (v >= kCone1Min && v <= kCone1Max); }
+/* tp8 loop P128b: R + kCone1Cut = CONE1 at reach R and, where the rest does not fit the room, the piece cut back to the deepest
+ * multiple of kTailMinPiece (128) at or below T1 - R, so the next piece holds the whole cone and fits (Scheduler::plan_chunk). */
+static constexpr int kCone1Cut = 131072;
+inline bool tail_inner_ok(int v) {
+    return v == 0 || v == 1 || (v >= kCone1Min && v <= kCone1Max) || (v >= kCone1Cut + kCone1Min && v <= kCone1Cut + kCone1Max);
+}
+inline int cone1_reach(int v) { return v >= kCone1Cut + kCone1Min ? v - kCone1Cut : v >= kCone1Min ? v : 0; }
+inline bool cone1_cut(int v) { return v >= kCone1Cut + kCone1Min; }
 void note_cone1(int kind);
 /* tp8 loop P44 (sched_srf): the switch once set, else RADIANCE_SCHED_SRF at start (0 = off); read at every step planned. */
 int  sched_srf();
