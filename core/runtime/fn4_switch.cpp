@@ -146,6 +146,7 @@ struct State {
     std::atomic<int64_t> cbh[kCbhCounts];                   /* note_sched_cbh (lever CBH) */
     std::atomic<int64_t> rco[3];                            /* note_rco (lever RCO): recordings, copies, freed */
     std::atomic<int64_t> tg[kTailGridCounts];               /* note_sched_tail_grid (lever G) */
+    std::atomic<int64_t> cone1[3];                          /* note_cone1 (lever CONE1): merged, no_room, target_in_way */
     std::atomic<int> stage_capable{-1}, hb_capable{-1};     /* lever SA / HB: -1 no engine registered, 0 / 1 */
     std::atomic<int64_t> sahb[kSahbRanks][kSahbN];          /* note_sahb */
     std::atomic<int> sahb_ranks{0};
@@ -649,11 +650,16 @@ int env_sched_lane_room() {
     return env;
 }
 
-/* Lever TI (ds41-pf2): RADIANCE_SCHED_TAIL_INNER=1 at start (anything else, or unset, is 0). */
+/* Lever TI (ds41-pf2): RADIANCE_SCHED_TAIL_INNER=1 at start (anything else, or unset, is 0); tp8 loop P128 (lever CONE1): or
+ * R, kCone1Min .. kCone1Max rows (TI + CONE1 at reach R). */
 int env_tail_inner() {
     static const int env = [] {
         const char* e = std::getenv("RADIANCE_SCHED_TAIL_INNER");
-        return e && !std::strcmp(e, "1") ? 1 : 0;
+        if (!e || !*e) return 0;
+        if (!std::strcmp(e, "1")) return 1;
+        char* end = nullptr;
+        const long v = std::strtol(e, &end, 10);
+        return end && !*end && v >= kCone1Min && v <= kCone1Max ? (int)v : 0;
     }();
     return env;
 }
@@ -1156,6 +1162,9 @@ int ckpt_conv_src(int rank, const void** ids, int* ctx) {
 void note_sched_tail_grid(const int64_t* v) {
     State& s = st();
     for (int k = 0; k < kTailGridCounts; ++k) s.tg[k].store(v[k], std::memory_order_relaxed);
+}
+void note_cone1(int kind) {   /* tp8 loop P128: every lane's scheduler adds here (one count a request's piece) */
+    if (kind >= 0 && kind < 3) st().cone1[kind].fetch_add(1, std::memory_order_relaxed);
 }
 int sched_noa() {
     const int v = st().val[kSchedNoa].load(std::memory_order_acquire);
@@ -2472,10 +2481,13 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kSchedTailInner) {    /* lever TI (ds41-pf2): the scheduler's, read at every step it plans */
-        if (v != 0 && v != 1) {
-            if (err) *err = "sched_tail_inner takes 0 (off: lever G's fine tail snapshot cuts the prompt's last chunk there) or 1 "
+        if (!tail_inner_ok(v)) {
+            if (err) *err = "sched_tail_inner takes 0 (off: lever G's fine tail snapshot cuts the prompt's last chunk there), 1 "
                             "(the snapshot is taken inside the last chunk, which runs whole; needs a plugin serving "
-                            "rad_ckpt_conv_src where the model keeps a CONV window)";
+                            "rad_ckpt_conv_src where the model keeps a CONV window) or R = 128 .. 65536 rows (1 + lever CONE1, "
+                            "tp8 loop P128: a lone prefill's piece whose next lever-PSK target lies less than R rows past its end "
+                            "runs through the prompt's end where that fits, so the target's cone runs in one pass; 2592 = "
+                            "deepseek41's reach under PSK-L20)";
             return false;
         }
         return true;
@@ -2937,6 +2949,15 @@ std::string state_json() {
         for (int k = 0; k < kTailGridCounts; ++k)
             o += std::string(", \"") + kTg[k] + "\": " + std::to_string((long long)s.tg[k].load(std::memory_order_relaxed));
         o += "}";
+    }
+    /* tp8 loop P128 (lever CONE1): always present; the reach in force (sched_tail_inner when >= 128, else 0) and the pieces
+     * every lane's scheduler counted since start */
+    {
+        const int ti = reported(s, kSchedTailInner);
+        o += ", \"cone1\": {\"reach\": " + std::to_string(ti >= kCone1Min ? ti : 0) +
+             ", \"merged\": " + std::to_string((long long)s.cone1[0].load(std::memory_order_relaxed)) +
+             ", \"no_room\": " + std::to_string((long long)s.cone1[1].load(std::memory_order_relaxed)) +
+             ", \"target_in_way\": " + std::to_string((long long)s.cone1[2].load(std::memory_order_relaxed)) + "}";
     }
     /* Lever DL, once a scheduler registered its lend (set up or not). */
     if (const int cap = s.lend_capable.load(std::memory_order_acquire); cap >= 0) {
