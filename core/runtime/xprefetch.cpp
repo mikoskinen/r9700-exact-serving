@@ -1,6 +1,7 @@
 /* xprefetch.cpp -- the expert prefetch's host half: Ctx::xp_*. See xprefetch.h for what it does. */
 #include "ctx.h"
 #include "xp_state.h"
+#include "diag/hostthreads.h"   /* tp8 loop D156: thread roles for RADIANCE_PP_PLAY_HOST */
 #include "rad_internal.h"
 
 #include <algorithm>
@@ -210,6 +211,7 @@ void Ctx::xp_close() {
 
 /* Host thread: hands each request's mailbox to the DMA queue once the plan has written it. */
 void Ctx::xp_serve(XpState& x) {
+    host_thread_role("xp serve", rank_);   /* tp8 loop D156 */
     for (;;) {
         XpReq r;
         {

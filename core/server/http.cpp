@@ -1,5 +1,6 @@
 #include "http.h"
 #include "rad_internal.h"
+#include "diag/hostthreads.h"   /* tp8 loop D156: thread roles for RADIANCE_PP_PLAY_HOST */
 #include "text/tokenizer.h"
 
 /* httplib pulls in <thread>, <sys/socket.h> and much else; only this unit includes it. */
@@ -447,6 +448,7 @@ private:
     }
 
     void work() {
+        host_thread_role("http");   /* tp8 loop D156 */
         std::unique_lock<std::mutex> lk(m_);
         for (;;) {
             while (jobs_.empty() && !stop_) {

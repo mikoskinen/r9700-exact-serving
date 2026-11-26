@@ -26,6 +26,7 @@
  * (~/gpu/bench-rdma/src/ppx.cpp rdma_setup), which ran on gpu02 / gpu03 on 14.11.
  */
 #include "net/node_link.h"
+#include "diag/hostthreads.h"   /* tp8 loop D156: thread roles for RADIANCE_PP_PLAY_HOST */
 #include "runtime/fn4_switch.h"   /* tp8 loop D63: host_slack */
 
 #if defined(RAD_HAVE_VERBS)
@@ -420,6 +421,7 @@ private:
     }
 
     void cq_loop() {
+        host_thread_role("link verbs cq");   /* tp8 loop D156 */
         uint32_t idle = 0;
         while (!stop_.load(std::memory_order_acquire)) {
             ibv_wc wc[16];

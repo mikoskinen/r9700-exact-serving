@@ -1,4 +1,5 @@
 /* rowprefetch.cpp -- see rowprefetch.h. */
+#include "diag/hostthreads.h"   /* tp8 loop D156: thread roles for RADIANCE_PP_PLAY_HOST */
 #include "runtime/rowprefetch.h"
 
 #include <sys/mman.h>
@@ -131,6 +132,7 @@ void RowPrefetchWorker::start(const RowPrefetch& rp, const RadTensor& ids, int64
 }
 
 void RowPrefetchWorker::loop() {
+    host_thread_role("row prefetch");   /* tp8 loop D156 */
     for (;;) {
         {
             std::unique_lock<std::mutex> lk(mu_);

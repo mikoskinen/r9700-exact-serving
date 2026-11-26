@@ -1,4 +1,5 @@
 #include "liveview.h"
+#include "diag/hostthreads.h"   /* tp8 loop D156: thread roles for RADIANCE_PP_PLAY_HOST */
 #include "iface.h"
 #include "rad_internal.h"
 
@@ -201,6 +202,7 @@ void LiveView::stop() {
 }
 
 void LiveView::loop() {
+    host_thread_role("liveview");   /* tp8 loop D156 */
     if (tty_) fputs("\033[?25l", out_);   /* hide the cursor; the redraw is what moves it */
     LiveSnapshot s;
     while (running_.load()) {

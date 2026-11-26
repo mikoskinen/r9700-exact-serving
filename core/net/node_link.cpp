@@ -1,4 +1,5 @@
 /* node_link.cpp -- the frames, the TCP transport and the rings of the two-node link (node_link.h). */
+#include "diag/hostthreads.h"   /* tp8 loop D156: thread roles for RADIANCE_PP_PLAY_HOST */
 #include "net/node_link.h"
 #include "runtime/fn4_switch.h"
 
@@ -714,6 +715,7 @@ int NodeLink::land(int id, uint64_t seq, uint64_t rows, uint64_t bytes, uint64_t
 }
 
 void NodeLink::rx_loop() {
+    host_thread_role("link rx");   /* tp8 loop D156 */
     std::vector<uint8_t> drop;
     while (!stopping_.load(std::memory_order_acquire) && alive()) {
         WireHdr h{};
@@ -875,6 +877,7 @@ int NodeLink::recv(Msg* m, int timeout_ms) {
 
 /* ------------------------------------------------------------------ the proxy and the heartbeat */
 void NodeLink::proxy_loop() {
+    host_thread_role("link proxy");   /* tp8 loop D156 */
     uint32_t idle = 0;
     while (!stopping_.load(std::memory_order_acquire) && alive()) {
         stage_watch();
@@ -920,6 +923,7 @@ void NodeLink::proxy_loop() {
 }
 
 void NodeLink::hb_loop() {
+    host_thread_role("link heartbeat");   /* tp8 loop D156 */
     const uint64_t hb = (uint64_t)o_.heartbeat_ms * 1000000ull;
     const uint64_t dead = (uint64_t)o_.dead_ms * 1000000ull;
     while (!stopping_.load(std::memory_order_acquire) && alive()) {
