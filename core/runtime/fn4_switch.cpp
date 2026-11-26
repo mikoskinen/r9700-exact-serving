@@ -97,7 +97,7 @@ int qwen_hi(int i) {
          : (i == kArLaneBlocks || i == kArLaneBlocksS) ? 24
          : i == kExl3PfPrep ? 2 : i == kMoePair ? 4 : i == kHcBi ? 5 : i == kHcSp ? 2 : i == kAttBi ? 7 : i == kBiSeg ? 3
          : i == kArwRows ? 4096 : i == kBiWide ? 15 : i == kSpSerial ? 4 /* 3 / 4: lever MX2 (Qwen loop round 85; the range itself round 88, FINDINGS DEV DEFECT 00:58) */ : i == kKvsBi ? 3 : i == kQsaSplit ? 7
-         : i == kArFence ? 72 /* lever L2P (Qwen loop round 86): form 0..8 + 16 x push 0..4; libr4d refuses a form nibble > 8 */ : i == kSpRoute ? 524287 /* bits 65536 / 131072 / 262144: PF probe CGB (Qwen loop round 90) */ : i == kRgTail ? 4095 : i == kDraftDmask ? (1 << 30) - 1
+         : i == kArFence ? 72 /* lever L2P (Qwen loop round 86): form 0..8 + 16 x push 0..4; libr4d refuses a form nibble > 8 */ : i == kSpRoute ? 1048575 /* bits 65536 / 131072 / 262144 / 524288: PF probe CGB (Qwen loop round 90) */ : i == kRgTail ? 4095 : i == kDraftDmask ? (1 << 30) - 1
          : i == kExl3Drz ? 7 : i == kResumeCold ? 3   /* resume_cold 2: + a spanned chunk's last piece start (lever TIP); 3: every piece start (with lever GPF) */
          : i == kHcB3xP ? 4096   /* lever B3P (Qwen loop round 39): the row floor of B3X's group-pair form, 0 off */
          : i == kHcXLb ? 3   /* lever XLB's mask (Qwen loop round 38): bit 1 the LDS-only tile barrier, bit 2 the own-tile scale fold */

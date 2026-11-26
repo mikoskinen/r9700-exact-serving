@@ -13713,8 +13713,10 @@ TEST(flashnext_mxa_joins_the_delta_nets_piece_1_gather_at_its_in_projection_and_
  * today's list except X of its all_gather_rows over a_x.x, each now the probe's op over the scratch at offset 0 with a piece's
  * rows and numel = rows x n_embd (65536, 327680) or x cgb_w (196608, 458752); X the same at both widths, > 0, and larger with
  * 262144 (the attention mixers too). cgb_w = the codes row (n_embd / 2 + n_embd / 64 + 2 x value heads, padded to 32 words).
- * NEGATIVE CONTROLS: without RADIANCE_FN4_CGB the declare has no probe op or scratch and the switch refuses 65536; with it,
- * 131072 without 65536 and a value past 524287 are refused. */
+ * The ADD form (524288; + 131072 = 32 words; + 262144 attention too): lane 1 = today's list with X dummy gathers inserted, each
+ * right after a real gather of a_x.x, over the scratch at numel = rows x (n_embd - cgb_w) / x 32; lane 0 word for word.
+ * NEGATIVE CONTROLS: without RADIANCE_FN4_CGB the declare has no probe op or scratch and the switch refuses 65536 and 524288;
+ * with it, 131072 alone, 65536 + 524288 and a value past 1048575 are refused. */
 TEST(flashnext_cgb_probe_moves_only_mixer_gathers_onto_the_scratch_and_no_race) {
     setenv("RADIANCE_FN4_SPHC", "1", 1);
     setenv("RADIANCE_FN4_P2X", "1", 1);
@@ -13744,11 +13746,13 @@ TEST(flashnext_cgb_probe_moves_only_mixer_gathers_onto_the_scratch_and_no_race) 
         CHECK_EQ(m.sp_agc2, 0u);
         CHECK_EQ(m.b_cgb, 0u);
         CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 65536), -1);
+        CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 524288), -1);
         unpin(m);
     }
     setenv("RADIANCE_FN4_CGB", "1", 1);
     CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 131072), -1);
-    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 524288), -1);
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 65536 + 524288), -1);
+    CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 1048576), -1);
     CHECK_EQ(qwen4exp_fp8::fn4_switch_impl("sp_route", 0), 1);
     auto sig = [](const RadBuilder& b, const RecIssue& i) {
         const RecOp* o = b.op_of(i.op);
@@ -13763,13 +13767,13 @@ TEST(flashnext_cgb_probe_moves_only_mixer_gathers_onto_the_scratch_and_no_race) 
         std::vector<std::string> ref0;
         std::vector<RecIssue> ref1;
         bool have = false;
-        for (int sr : { 0, 0, 65536, 196608, 327680, 458752 }) {
+        for (int sr : { 0, 0, 65536, 196608, 327680, 458752, 524288, 655360, 786432, 917504 }) {
             RadBuilder b;
             REQUIRE_EQ(decl(b, rank), RAD_OK);
             qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
             REQUIRE(m.pipe_on);
             REQUIRE(m.sp_on);
-            REQUIRE(m.sp_agc != 0 && m.sp_agc2 != 0 && m.b_cgb != 0);
+            REQUIRE(m.sp_agc != 0 && m.sp_agc2 != 0 && m.sp_agc3 != 0 && m.sp_agc4 != 0 && m.b_cgb != 0);
             const int64_t D = m.g.n_embd;
             CHECK_EQ(m.cgb_w, (D / 2 + D / 64 + 2 * m.gcfg.n_head_v_all + 31) / 32 * 32);
             CHECK(m.cgb_w % 32 == 0 && m.cgb_w < D);
@@ -13794,6 +13798,29 @@ TEST(flashnext_cgb_probe_moves_only_mixer_gathers_onto_the_scratch_and_no_race) 
             unpin(m);
             if (!have) { ref0 = l0; ref1 = l1; have = true; continue; }
             CHECK(l0 == ref0);   /* lane 0: today's ops in today's order, every arm */
+            if (sr & 524288) {   /* the ADD form: today's list with the dummies inserted, each right after a real gather of a_x.x */
+                const int64_t W = (sr & 131072) ? 32 : D - m.cgb_w;
+                const rad_op dop = (sr & 131072) ? m.sp_agc4 : m.sp_agc3;
+                std::vector<RecIssue> rest;
+                int X = 0, bad = 0;
+                for (size_t x = 0; x < l1.size(); ++x) {
+                    const RecIssue& now = l1[x];
+                    if (now.op != dop) { rest.push_back(now); continue; }
+                    ++X;
+                    const RecIssue* prev = x ? &l1[x - 1] : nullptr;
+                    const bool ok = prev && prev->op == m.sp_ag && !prev->opd.empty() && prev->opd[0].handle == m.a_x.x &&
+                                    !now.opd.empty() && now.opd[0].handle == m.b_cgb && now.opd[0].offset == 0 &&
+                                    now.opd[0].rows == prev->opd[0].rows && now.n == now.opd[0].rows * W;
+                    bad += !ok;
+                }
+                REQUIRE_EQ(rest.size(), ref1.size());
+                for (size_t x = 0; x < rest.size(); ++x) bad += sig(b, rest[x]) != sig(b, ref1[x]);
+                CHECK_EQ(bad, 0);
+                CHECK_EQ(X, (sr & 262144) ? xa : xg);   /* the same sites as the scratch form */
+                fprintf(stderr, "    cgb: rank %d sp_route %d (ADD): %d dummy gathers of %lld words inserted, %zu lane-1 issues (%d other "
+                                "changes)\n", rank, sr, X, (long long)W, l1.size(), bad);
+                continue;
+            }
             REQUIRE_EQ(l1.size(), ref1.size());
             const bool wide = (sr & 131072) != 0;
             const int64_t W = wide ? m.cgb_w : D;
