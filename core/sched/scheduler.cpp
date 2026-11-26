@@ -6,6 +6,7 @@
 
 #include "server/sink.h"
 #include "runtime/fn4_switch.h"
+#include "draft_conf.h"
 
 #include <algorithm>
 #include <cmath>
@@ -2153,7 +2154,54 @@ void Scheduler::cap_seq_note(int64_t max_seqs) {
              cap_now_, cap_now_, (long long)max_seqs, cap_now_);
 }
 
+void Scheduler::trim_entry(StepEntry& e, int32_t k, bool ahead) {
+    e.n_spec = k;
+    e.n_draft = k;
+    e.n_tokens = 1 + k;
+    if (k == 0) e.ngram = false;
+    if (e.slot < 0 || (size_t)e.slot >= reqs_.size() || !reqs_[(size_t)e.slot]) return;
+    SchedReq& s = *reqs_[(size_t)e.slot];
+    if (ahead) {
+        s.draft_next = k;        /* what set_draft cuts the proposal published for it to */
+        s.cap_cut_next = true;
+    } else {
+        /* as the running loop keeps them: the request's window equal to the entry's (Sampler::build_step) */
+        s.n_draft = k;
+        s.sched_tokens = 1 + k;
+        if (s.req) {
+            s.req->n_draft = k;
+            s.req->draft = k ? s.draft : nullptr;
+            s.req->draft_parent = k ? e.draft_parent : nullptr;
+        }
+    }
+}
+
 int64_t Scheduler::cap_rows(StepPlan& p, bool ahead) {
+    /* Lever MXD (DRAFTER round 225; draft_conf.h, fn4 dspark_vl + 10^6 x T): a step that carries a prefill keeps its decode
+     * rows' drafts -- they ride the prefill's rows (~0.2 ms a row, lq339's MIXED steps), not the 48-row decode band; a step
+     * that carries none trims every count MXD grew back to the budget's (set_draft_mxd), then the cap acts as without MXD */
+    bool mxd_keep = false;
+    if (fn4::dspark_vl() >= 1000000) {
+        for (const StepEntry& e : p.e)
+            if (e.is_prefill) { mxd_keep = true; break; }
+        if (!mxd_keep && conf_gen_ != 0) {
+            int64_t back = 0;
+            for (StepEntry& e : p.e) {
+                if (e.is_prefill || e.slot < 0 || (size_t)e.slot >= reqs_.size() || !reqs_[(size_t)e.slot]) continue;
+                const SchedReq& s = *reqs_[(size_t)e.slot];
+                if (s.mxd_gen != conf_gen_ || s.mxd_nb < 0 || e.n_spec <= s.mxd_nb) continue;
+                back += e.n_spec - s.mxd_nb;
+                trim_entry(e, s.mxd_nb, ahead);
+            }
+            if (back > 0) {
+                p.n_tok -= back;
+                p.n_spec = 0;
+                for (const StepEntry& e : p.e)
+                    if (!e.is_prefill) p.n_spec = std::max(p.n_spec, e.n_spec);
+                dconf::tracker().mxd_add(dconf::Tracker::kMxdMiss, 1);
+            }
+        }
+    }
     int64_t seqs = 0, drafts = 0;
     int32_t top = 0;
     for (const StepEntry& e : p.e) {
@@ -2166,7 +2214,10 @@ int64_t Scheduler::cap_rows(StepPlan& p, bool ahead) {
     ++cap_n_[6];
     int64_t rows = seqs + drafts, cut = 0;
     const int64_t cap = cap_now_;
-    if (cap > 0 && rows > cap) {
+    if (cap > 0 && rows > cap && mxd_keep) {   /* lever MXD: left whole */
+        ++mxd_cap_kept_;
+        dconf::tracker().mxd_add(dconf::Tracker::kMxdCapKept, 1);
+    } else if (cap > 0 && rows > cap) {
         if (seqs > cap) {   /* even depth 0 exceeds it: left as planned */
             ++cap_n_[3];
             if (!cap_over_noted_) {
@@ -5718,6 +5769,15 @@ void Scheduler::draft_windows(const uint64_t* ids, int n, int* w) {
     }
 }
 
+void Scheduler::set_draft_mxd(uint64_t id, int nb) {   /* lever MXD (DRAFTER round 225) */
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = by_id_.find(id);
+    if (it == by_id_.end() || conf_gen_ == 0) return;
+    SchedReq& s = *reqs_[(size_t)it->second];
+    s.mxd_nb  = nb < 0 ? 0 : nb;
+    s.mxd_gen = conf_gen_;
+}
+
 void Scheduler::set_draft_conf(uint64_t id, int n, bool replace) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = by_id_.find(id);
@@ -6885,6 +6945,18 @@ int Scheduler::decoded_seqs() const {
         if (s.req && s.req->state == ReqState::Running && s.running) ++n;
     }
     return n;
+}
+
+/* Lever MXD (DRAFTER round 225; scheduler.h) */
+bool Scheduler::mixed_next() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (int32_t slot : running_) {
+        if (slot < 0 || (size_t)slot >= reqs_.size() || !reqs_[(size_t)slot]) continue;
+        const SchedReq& s = *reqs_[(size_t)slot];
+        if (s.req && s.req->n_computed < (int64_t)s.req->prompt.size()) return true;
+    }
+    return cfg_.busy_prefill_chunk != 0 && !waiting_.empty() && !free_cards_.empty() &&
+           (int64_t)running_.size() < cfg_.max_seqs;
 }
 
 /* tp8 loop D19 (scheduler.h) */

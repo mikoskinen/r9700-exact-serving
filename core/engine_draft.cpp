@@ -1075,6 +1075,13 @@ void Engine::block_shape(int* block, int* steps) {
     }
     /* tp8 loop D23 (fn4 draft_short_blk): in process, the top choice runs the switch's declared block instead */
     sb = Scheduler::short_block_forced(sb, top, short_blk_.load(std::memory_order_relaxed));
+    /* Lever MXD (DRAFTER round 225; draft_conf.h): before a step that will carry a prefill, the drafter's whole block -- its
+     * verify rows cost ~0.2 ms there (conf_gate verifies the confident prefix of all of it) */
+    if (sb > 0 && dconf::vl_mode(fn4::dspark_vl()).mxd > 0 && lsched().mixed_next()) {
+        ++mxd_full_;
+        dconf::tracker().mxd_add(dconf::Tracker::kMxdFull, 1);
+        sb = 0;
+    }
     if (sb > 0) {
         /* A tree (rad_drafter_tree) grows a tree of its own over the shorter pass, at most its
          * draft positions of nodes (DFlash2 attends across its block, so the short pass is not the
@@ -1429,6 +1436,42 @@ int Engine::conf_gate() {
         for (int i = 0; i < block_rows_; ++i) {
             conf_cut_[(size_t)i] = conf_k_[(size_t)i];
             lsched().set_draft_conf(block_row_[(size_t)i].seq, conf_k_[(size_t)i], p.replace);
+        }
+        /* Lever MXD (DRAFTER round 225; draft_conf.h): a budget cycle whose next plan will carry a prefill verifies each row's
+         * prefix with cumulative confidence >= T / 100 (up to the block) where that is longer than the budget's count; the
+         * budget's count stays the row's fallback, to which the plan trims it back if it carries no prefill after all
+         * (Scheduler::cap_rows) */
+        if (const dconf::VlMode mv = dconf::vl_mode(conf_vl_); mv.mxd > 0 && lsched().mixed_next()) {
+            dconf::Policy q;
+            q.mode = 4;
+            q.thr = mv.mxd / 100.0;
+            int64_t n = 0, nb = 0;
+            for (int i = 0; i < block_rows_; ++i) {
+                const int kb = conf_k_[(size_t)i];
+                const int k = std::max(kb, dconf::cum_prefix_len(conf_l + (int64_t)i * conf_pitch_, block_steps_, q));
+                n += k;
+                nb += kb;
+                if (k == kb) continue;
+                conf_cut_[(size_t)i] = k;
+                lsched().set_draft_conf(block_row_[(size_t)i].seq, k, p.replace);
+                lsched().set_draft_mxd(block_row_[(size_t)i].seq, kb);
+            }
+            ++mxd_cycles_;
+            mxd_drafts_ += n;
+            mxd_rows_ += block_rows_;
+            mxd_budget_ += nb;
+            dconf::Tracker& tr = dconf::tracker();
+            tr.mxd_add(dconf::Tracker::kMxdCycles, 1);
+            tr.mxd_add(dconf::Tracker::kMxdRows, block_rows_);
+            tr.mxd_add(dconf::Tracker::kMxdDrafts, n);
+            tr.mxd_add(dconf::Tracker::kMxdBudget, nb);
+            if (mxd_cycles_ == 1 || mxd_cycles_ % 256 == 0)
+                RAD_INFO("speculation: lever MXD (fn4 dspark_vl + 10^6 x %d): %lld budget cycles before a step carrying a prefill "
+                         "verify each row's prefix at cumulative confidence >= %.2f -- %lld drafts over %lld rows (%.2f a row; the "
+                         "budget's %lld), %lld query passes ran the whole block; this cycle %d rows x %d steps", mv.mxd,
+                         (long long)mxd_cycles_, q.thr, (long long)mxd_drafts_, (long long)mxd_rows_,
+                         mxd_rows_ ? (double)mxd_drafts_ / (double)mxd_rows_ : 0.0, (long long)mxd_budget_, (long long)mxd_full_,
+                         block_rows_, block_steps_);
         }
         return RAD_OK;
     }

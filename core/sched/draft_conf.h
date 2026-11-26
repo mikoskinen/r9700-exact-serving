@@ -110,11 +110,20 @@ int req_bin(double rho);
  *                Bt = V + I clamped to [0, steps], I += kVlxGain x (V - the cycle's drafts a row) after each pooled cycle, so the
  *                realised mean is V also where the cap binds), capped at R - rows when R > 0;
  *                until kVlxWarm rows are pooled the cycle runs floor(rows x V) (capped the same way).
- * keys[] = rows x steps, non-increasing along each row, -1 = no candidate from there on. */
+ * keys[] = rows x steps, non-increasing along each row, -1 = no candidate from there on.
+ * Lever MXD (DRAFTER round 225; flare-ultra 'c32 one-node dilution'): dspark_vl + 10^6 x T (T 1..99) -- on a budget cycle
+ * whose NEXT plan carries a prefill (Scheduler::mixed_next: a running prompt has rows left, or a waiting request will be
+ * admitted), every row verifies its longest prefix with cumulative P_j >= T / 100 (cum_prefix_len, up to the whole block)
+ * in place of the budget, and the query pass before it runs the drafter's whole block (no short block). In a MIXED step a
+ * verify row costs ~0.2 ms (lq339: 310-370 ms + 0.17-0.24 ms a row over ~1,100-row steps) against ~1 ms a row in a
+ * 32 -> 48-row decode step, so the budget's price is wrong there. Exact, rule A: verify counts + the query pass's block
+ * only. Without + 10^6 x T the path is today's, byte for byte. */
 struct VlMode {
     bool vlp = false, vlx = false;
     int  rows_cap = 0;   /* VLX's R: drafting rows + drafts a lane step may reach, 0 = the block's own bound */
+    int  mxd = 0;        /* lever MXD's T (hundredths of the cumulative threshold), 0 = off */
 };
+enum { kMxdUnit = 1000000 };
 VlMode vl_mode(int v);
 enum { kVlpPrior = 32, kVlxBins = 1024 };
 constexpr double kVlpHalf = 65536.0, kVlxDecay = 0.99, kVlxKeyMax = 2.0, kVlxWarm = 256.0, kVlTie = 1e-9, kVlxGain = 0.02;
@@ -181,6 +190,9 @@ public:
     int vlx_budget(const double* keys, int rows, int steps, double v, int cap, int plain);
     /* levers VLP / VLX: a budget cycle that ran them -- drafts on other rows than the plain order, its drafts and the plain's */
     void vl_cycle(bool vlp, bool vlx, int64_t moved, int64_t drafts, int64_t plain);
+    /* lever MXD (DRAFTER round 225): count k += v -- kMxdCycles .. kMxdCapKept (/stats draft_conf.conf.vl.mxd) */
+    enum { kMxdCycles, kMxdRows, kMxdDrafts, kMxdBudget, kMxdFull, kMxdMiss, kMxdCapKept, kMxdN };
+    void mxd_add(int k, int64_t v);
     std::string json() const;
 
 private:
@@ -218,6 +230,7 @@ private:
     int64_t vl_cycles_[2] = {}, vl_moved_ = 0, vl_drafts_ = 0, vl_plain_ = 0;
     int64_t vx_cycles_ = 0, vx_warm_ = 0, vx_capped_ = 0, vx_rows_sum_ = 0, vx_drafts_sum_ = 0, vx_plain_sum_ = 0;
     int64_t vx_dhist_[17] = {};   /* this cycle's drafts - plain, clipped to [-8, 8] */
+    int64_t mx_[kMxdN] = {};      /* lever MXD's counts (mxd_add) */
     /* shadow */
     int64_t sh_verifies_ = 0, sh_chain_acc_ = 0, sh_p1_miss_ = 0, sh_zero_ = 0;
     int64_t sh_hit_[kMaxAlt] = {};

@@ -2291,11 +2291,14 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kDsparkVl) {          /* DRAFTER round 218 (levers VLP / VLX): the leader's engine, read at every drafter cycle */
-        if (v < 0 || v % 100 > 3 || (v >= 100 && (v % 100 & 2) == 0) || v / 100 > 999) {
-            if (err) *err = "dspark_vl takes M + 100 x R: M = 0 (today), 1 (lever VLP: a budget cycle ranks by each position's "
+        const int b = v % 1000000;   /* + 10^6 x T: lever MXD (DRAFTER round 225) */
+        if (v < 0 || v / 1000000 > 99 || b % 100 > 3 || (b >= 100 && (b % 100 & 2) == 0) || b / 100 > 999) {
+            if (err) *err = "dspark_vl takes M + 100 x R + 10^6 x T: M = 0 (today), 1 (lever VLP: a budget cycle ranks by each position's "
                             "calibrated acceptance at its cumulative confidence), 2 (lever VLX: the budget is the candidates over one "
                             "threshold pooled over the lanes' recent budget cycles, V drafts a row on the mean), 3 (both); R = 0 or "
-                            "1 .. 999 = VLX's cap on a lane step's drafting rows + drafts (only with M 2 / 3; DRAFTER round 218)";
+                            "1 .. 999 = VLX's cap on a lane step's drafting rows + drafts (only with M 2 / 3; DRAFTER round 218); T = 0 "
+                            "or 1 .. 99 = lever MXD: a budget cycle whose next plan carries a prefill verifies each row's prefix with "
+                            "cumulative confidence >= T / 100 over the drafter's whole block (DRAFTER round 225)";
             return false;
         }
         return true;

@@ -146,6 +146,10 @@ struct SchedReq {
     int32_t  conf_n = -1;
     uint32_t conf_gen = 0;
     bool     conf_rep = true;
+    /* Lever MXD (DRAFTER round 225): the budget's count a step carrying no prefill trims conf_n back to (Scheduler::cap_rows),
+     * valid while `mxd_gen` is the scheduler's current confidence generation */
+    int32_t  mxd_nb = -1;
+    uint32_t mxd_gen = 0;
 
     /* The adaptive draft window's estimate (--draft-window adaptive, draft.h). Not reset by
      * drafter_reset(): it describes the text, which preemption does not change. */
@@ -656,6 +660,9 @@ public:
      * runs, so a count never outlives its proposal. */
     void            draft_conf_begin();
     void            set_draft_conf(uint64_t id, int n, bool replace);
+    /* Lever MXD (DRAFTER round 225; draft_conf.h): `id`'s budget count `nb` under the longer count set_draft_conf gave it for a
+     * step expected to carry a prefill; a plan with no prefill entry trims its verify back to nb (cap_rows) */
+    void            set_draft_mxd(uint64_t id, int nb);
     /* Lever FAC (DRAFTER round 189): w[i] = the window ids[i]'s proposal is capped by now (draft_cap: the adaptive
      * window, or this cycle's count once set), -1 for an id this scheduler does not hold. */
     void            draft_windows(const uint64_t* ids, int n, int* w);
@@ -767,6 +774,11 @@ public:
     /* How many running sequences the step just run decoded (produced a token for), the load a
      * block drafter's block length is chosen by. Read before block_begin(). */
     int decoded_seqs() const;
+    /* Lever MXD (DRAFTER round 225; draft_conf.h): whether the NEXT plan will most likely carry a prefill -- a running request
+     * still has prompt rows to compute, or a request waits while a seat and a card are free under the shared step
+     * (--busy-prefill-chunk, the plan's admit_waits). Read by the engine as it shapes the drafter's query pass and as the
+     * confidence gate sizes the verify counts, just before step_next(); a wrong guess only moves verify counts (rule A). */
+    bool mixed_next() const;
     /* Whether a block drafter runs its short block (--draft-short-from `from`), given whether it
      * ran it last step and this step's decoded_seqs(): on from `from`, and off again two below or
      * at one sequence below `from`, where the long block pays. Two below keeps a load wavering at
@@ -1192,6 +1204,8 @@ private:
      * (step_next). Returns the drafts it trimmed. */
     int           cap_now_ = 0;
     int64_t       cap_n_[7] = {};
+    int64_t       mxd_cap_kept_ = 0;   /* lever MXD (DRAFTER round 225): prefill-carrying plans the cap left whole */
+    void          trim_entry(StepEntry& e, int32_t k, bool ahead);   /* one decode entry's drafts to k (cap_rows' per-entry step) */
     bool          cap_seq_noted_ = false, cap_over_noted_ = false;
     int64_t       cap_rows(StepPlan& p, bool ahead);
     void          cap_seq_note(int64_t max_seqs);   /* the cap below --max-num-seqs, said once */

@@ -143,6 +143,8 @@ int req_bin(double rho) {
 VlMode vl_mode(int v) {
     VlMode m;
     if (v <= 0) return m;
+    m.mxd = v / kMxdUnit;   /* lever MXD (DRAFTER round 225) */
+    v %= kMxdUnit;
     m.vlp = (v % 100 & 1) != 0;
     m.vlx = (v % 100 & 2) != 0;
     m.rows_cap = m.vlx ? v / 100 : 0;
@@ -518,6 +520,12 @@ int Tracker::vlx_budget(const double* keys, int rows, int steps, double v, int c
     return budget;
 }
 
+void Tracker::mxd_add(int k, int64_t v) {   /* lever MXD (DRAFTER round 225) */
+    if (k < 0 || k >= kMxdN) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    mx_[k] += v;
+}
+
 void Tracker::vl_cycle(bool vlp, bool vlx, int64_t moved, int64_t drafts, int64_t plain) {
     std::lock_guard<std::mutex> lk(mu_);
     if (vlp) ++vl_cycles_[0];
@@ -610,7 +618,10 @@ std::string Tracker::json() const {
              std::to_string(vx_plain_sum_) + ", \"t_last\": " + fmt_num(vx_t_) + ", \"bias\": " + fmt_num(vx_i_) + ", \"pooled_rows\": " + fmt_num(vx_rows_) +
              ", \"dhist\": [";
         for (int d = 0; d < 17; ++d) o += (d ? ", " : "") + std::to_string(vx_dhist_[d]);
-        o += "]}}";
+        o += "]}, \"mxd\": {\"cycles\": " + std::to_string(mx_[kMxdCycles]) + ", \"rows\": " + std::to_string(mx_[kMxdRows]) +
+             ", \"drafts\": " + std::to_string(mx_[kMxdDrafts]) + ", \"budget\": " + std::to_string(mx_[kMxdBudget]) +
+             ", \"full\": " + std::to_string(mx_[kMxdFull]) + ", \"miss\": " + std::to_string(mx_[kMxdMiss]) +
+             ", \"cap_kept\": " + std::to_string(mx_[kMxdCapKept]) + "}}";
     }
     o += "}, \"shadow\": {\"n_alt\": " + std::to_string(sh_n_alt_) + ", \"len\": " + std::to_string(sh_len_) +
          ", \"verifies\": " + std::to_string(sh_verifies_) + ", \"chain_accepted\": " + std::to_string(sh_chain_acc_) +

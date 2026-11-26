@@ -850,6 +850,11 @@
  *                   3 both. R only with M 2 / 3. A VLR value (dspark_conf + 2 x 10^9) scales the keys as before. Off a budget cycle
  *                   nothing moves. /stats draft_conf.conf.vl: the VLP table, the cycles, drafts moved vs the plain order, VLX's
  *                   drafts / rows / plain drafts / capped cycles. Exact, rule A: verify counts only (no proposal, no emitted token).
+ *                   + 10^6 x T (T 1 .. 99, DRAFTER round 225, lever MXD): a budget cycle whose NEXT plan carries a prefill
+ *                   (Scheduler::mixed_next) verifies, on every row, the longest prefix with cumulative confidence >= T / 100 in
+ *                   place of the budget (dconf::cum_prefix_len), and the query pass before such a step runs the drafter's whole
+ *                   block (no short block): a MIXED step's verify row costs ~0.2 ms against ~1 ms in a 32-48-row decode step
+ *                   (lq339). Rule A (verify counts + the query pass's block); 0 = today.
  *   pp_wait_steal  scheduler, the two-node LEADER (tp8 loop P65, lever WST; 121 here, after pp_long_bg): D = 1 .. 8 -- a decode
  *                   lane's plan first takes FRESH waiting requests (never planned, nothing looked up or held) from the other decode
  *                   lanes' queues while it has a free card for each and the two lanes' live counts (running + waiting) stay within D

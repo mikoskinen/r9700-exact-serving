@@ -1121,6 +1121,9 @@ private:
      * plane (rows x steps), VLP's table (steps x 20) and the plain order's counts (counted only) */
     int      conf_vl_ = 0;
     std::vector<double>   conf_keys_, conf_cal_;
+    /* Lever MXD (DRAFTER round 225; draft_conf.h): budget cycles that verified the confident prefix before a prefill-carrying
+     * step, their drafts / rows / the budget's drafts, and the whole-block query passes it asked for */
+    int64_t  mxd_cycles_ = 0, mxd_drafts_ = 0, mxd_rows_ = 0, mxd_budget_ = 0, mxd_full_ = 0;
     int  conf_gate();
     void dconf_commit(const StepPlan& plan, const StepOut& so, int step);
     int  issue_block_drafter(int step, StepOut& so);

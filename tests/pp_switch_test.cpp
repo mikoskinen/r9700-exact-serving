@@ -1122,8 +1122,9 @@ TEST(dspark_vl_is_the_leaders_alone_after_pp_dha) {
     CHECK(!fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
     std::string e;
-    for (int v : { 0, 1, 2, 3, 4802, 4803, 3202, 102, 99903 }) CHECK(fn4::check("dspark_vl", v, &e));
-    for (int v : { 4, 99, -1, 4801, 4800, 100, 100002 }) {
+    for (int v : { 0, 1, 2, 3, 4802, 4803, 3202, 102, 99903, 15000000, 1000000, 99000000, 15004803, 15000001 })   /* + MXD (r225) */
+        CHECK(fn4::check("dspark_vl", v, &e));
+    for (int v : { 4, 99, -1, 4801, 4800, 100, 100002, 100000000, 15000004, 15004801, 15100002 }) {
         CHECK(!fn4::check("dspark_vl", v, &e));
         CHECK(e.find("dspark_vl takes M + 100 x R") != std::string::npos);
     }

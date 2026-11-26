@@ -2885,7 +2885,41 @@ TEST(the_confidence_gate_cuts_a_block_heads_chain_and_keeps_the_plain_text) {
         if (arm.second & 2) CHECK(v2.value("vlx_cycles", (int64_t)0) > v1.value("vlx_cycles", (int64_t)0));
         else CHECK_EQ(v2.value("vlx_cycles", (int64_t)0), v1.value("vlx_cycles", (int64_t)0));
     }
-    for (const int bad : { 4, 4801, 100, -1 }) {
+    /* lever MXD (DRAFTER round 225): dspark_vl + 10^6 x 15 on the two tiers -- requests sent in two waves (the second while the
+     * first decodes, so budget cycles see a prefill coming) keep the plain text; MXD's cycles and whole-block passes are counted */
+    for (const int mv : { 15000000, 1000000 }) {
+        (void)post(s.port, "/admin/fn4", json{ { "dspark_conf", 83002320 }, { "dspark_vl", mv } }, &st);
+        CHECK_EQ(st, 200);
+        const std::string what = "dspark_conf 83002320 + dspark_vl " + std::to_string(mv) + " (MXD)";
+        same((what + ", one sequence").c_str());
+        CHECK_EQ(fn4get()["switches"].value("dspark_vl", -9), mv);
+        const json m1 = stats()["draft_conf"]["conf"]["vl"]["mxd"];
+        for (int round = 0; round < 3; ++round) {
+            Call calls[4];
+            for (int i = 0; i < 4; ++i) {
+                if (i == 2) std::this_thread::sleep_for(std::chrono::milliseconds(60 + 60 * round));
+                REQUIRE(calls[i].send(s.port, "POST", "/completion", completion(prompts[(size_t)i], 40).dump()));
+            }
+            for (int i = 0; i < 4; ++i) {
+                std::string body;
+                CHECK_EQ(calls[i].read(&body), 200);
+                const std::vector<int32_t> t = tokens_of(json::parse(body, nullptr, false));
+                if (t != plain[(size_t)i])
+                    fprintf(stderr, "    %s, two waves, prompt %d\n    plain %s\n    mxd   %s\n", what.c_str(), i,
+                            show(plain[(size_t)i]).c_str(), show(t).c_str());
+                CHECK(t == plain[(size_t)i]);
+            }
+        }
+        const json m2 = stats()["draft_conf"]["conf"]["vl"]["mxd"];
+        fprintf(stderr, "    %s: cycles %lld -> %lld, rows %lld, drafts %lld (budget %lld), whole-block passes %lld, no-prefill steps "
+                "%lld, cap left whole %lld\n", what.c_str(), (long long)m1.value("cycles", (int64_t)0),
+                (long long)m2.value("cycles", (int64_t)0), (long long)m2.value("rows", (int64_t)0),
+                (long long)m2.value("drafts", (int64_t)0), (long long)m2.value("budget", (int64_t)0),
+                (long long)m2.value("full", (int64_t)0), (long long)m2.value("miss", (int64_t)0),
+                (long long)m2.value("cap_kept", (int64_t)0));
+        CHECK(m2.value("cycles", (int64_t)0) > m1.value("cycles", (int64_t)0));
+    }
+    for (const int bad : { 4, 4801, 100, -1, 100000000, 15000004 }) {
         (void)post(s.port, "/admin/fn4", json{ { "dspark_vl", bad } }, &st);
         CHECK_EQ(st, 400);
     }

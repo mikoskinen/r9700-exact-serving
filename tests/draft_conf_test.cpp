@@ -728,6 +728,13 @@ TEST(vl_values_read_as_their_parts) {
     CHECK(!dconf::vl_mode(2).vlp && dconf::vl_mode(2).vlx && dconf::vl_mode(2).rows_cap == 0);
     CHECK(dconf::vl_mode(4803).vlp && dconf::vl_mode(4803).vlx && dconf::vl_mode(4803).rows_cap == 48);
     CHECK(!dconf::vl_mode(3202).vlp && dconf::vl_mode(3202).rows_cap == 32);
+    /* lever MXD (DRAFTER round 225): + 10^6 x T */
+    CHECK(dconf::vl_mode(4803).mxd == 0 && dconf::vl_mode(0).mxd == 0);
+    CHECK(dconf::vl_mode(15000000).mxd == 15 && !dconf::vl_mode(15000000).vlp && !dconf::vl_mode(15000000).vlx &&
+          dconf::vl_mode(15000000).rows_cap == 0);
+    CHECK(dconf::vl_mode(15004803).mxd == 15 && dconf::vl_mode(15004803).vlp && dconf::vl_mode(15004803).vlx &&
+          dconf::vl_mode(15004803).rows_cap == 48);
+    CHECK(dconf::vl_mode(99000001).mxd == 99 && dconf::vl_mode(99000001).vlp && !dconf::vl_mode(99000001).vlx);
 }
 
 /* budget_keys without a table = budget_counts' own products: budget_counts_keys over them gives budget_counts' counts on
