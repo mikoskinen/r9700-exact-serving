@@ -89,6 +89,7 @@
 #include <climits>
 #include <deque>
 #include <map>
+#include <string>
 #include <vector>
 
 namespace rad {
@@ -198,6 +199,38 @@ public:
     };
     const SpStats& sp() const { return sp_; }
 
+    /* ---- the stager line (tp8 loop R106, RADIANCE_STAGE_LINE=1; log only) -----------------------------------------
+     *
+     * Where an armed pass's time goes when its pooled experts cross the link (the release's MXFP4 experts at tp4 / tp8:
+     * every routed layer leaves most of its experts in the host pool). set_line(rank), rank >= 0, turns it on for this
+     * stager (the engine passes the rank's index when the variable is set; -1, the default, is off: no event is made or
+     * recorded). Each armed pass then records card-local events: on the compute stream at its first op and at end_pass;
+     * on the mover's stream around each staged layer's copy list (the stream reaching the list -> the list done, so the
+     * gate and lap waits before it are not counted: the DMA's own time); and on the compute stream around its wait on a
+     * layer's copies at the layer's first op (once per pass of rows). When every event of a pass has completed -- polled
+     * at the next begin_pass and at line_flush, never waited on -- one line (line_last): the rows, the routed layers
+     * staged and those past lever PSK's layer end, the bytes / copy lists / units read in place over the link (the mover's
+     * deltas, the early layers staged at end_pass for the next pass included), the pass's card time, the copy lists'
+     * summed card time and the link rate it gives, and the compute stream's summed wait at the layer starts (the layers
+     * that waited > 0.05 ms, the longest and its layer). Which address a GEMM reads, what is copied and in which order:
+     * unchanged -- the line adds event records only. */
+    struct LineRec {
+        int64_t pass = 0, rows = 0, layers = 0, past_end = 0, bytes = 0, copies = 0, overflow = 0;
+        float   pass_ms = 0.0f, copy_ms = 0.0f, wait_ms = 0.0f, wait_max_ms = 0.0f;
+        int32_t lists = 0, waits = 0, waited = 0, wait_max_layer = -1;
+        bool    timed = false;   /* every elapsed read succeeded */
+    };
+    void set_line(int rank) { line_rank_ = rank; }
+    bool line_on() const { return line_rank_ >= 0; }
+    /* The last line printed, the lines printed, and the passes the line lost (more than kLinePend open, or no event). */
+    const LineRec& line_last() const { return line_last_; }
+    int64_t line_lines() const { return line_lines_; }
+    int64_t line_dropped() const { return line_drop_; }
+    /* Prints every pass whose events have completed (begin_pass does this itself; tests, and a caller at a run's end). */
+    void line_flush() { line_poll(); }
+    /* The line's text for one record (host arithmetic, place_test). */
+    static std::string line_text(int rank, const LineRec& r);
+
     bool    enabled() const { return !layers_.empty(); }
     int64_t ring_bytes() const { return ring_; }
     /* The smallest pass, in tokens, the stager arms for; smaller steps read pooled experts in
@@ -303,6 +336,32 @@ private:
     int  recycle_front();
     int  rebase(RadStream s);
     void retire(Place& p);
+
+    /* The stager line (R106, see above): the open pass's record (the back of line_pend_ while line_open_), the passes
+     * whose events have not all completed, the event pool. */
+    struct LinePend {
+        LineRec r;
+        RadEvent p0 = nullptr, p1 = nullptr;
+        std::vector<RadEvent> cp, wt;            /* pairs: a copy list's start / end, a layer start's wait start / end */
+        std::vector<int32_t>  wt_layer;          /* by wait pair: the model layer */
+        bool lost = false;                       /* an event could not be had */
+        uint64_t b0 = 0, c0 = 0, o0 = 0, l0 = 0; /* the mover's staged bytes / copies / overflow / layers at begin_pass */
+    };
+    static constexpr size_t kLinePend = 8;
+    static constexpr int64_t kLineEvents = 4096;
+    int      line_rank_ = -1;
+    bool     line_open_ = false;
+    std::deque<LinePend> line_pend_;
+    std::vector<RadEvent> line_free_;
+    int64_t  line_made_ = 0, line_drop_ = 0, line_lines_ = 0, line_pass_ = 0;
+    LineRec  line_last_;
+    LinePend* line_cur() { return line_open_ && !line_pend_.empty() ? &line_pend_.back() : nullptr; }
+    RadEvent line_ev();
+    void     line_mark(std::vector<RadEvent>& v, RadStream s);   /* one event into v, recorded on s */
+    void     line_close();
+    void     line_poll();
+    void     line_give(LinePend& p);
+    int      end_pass_body(RadStream s);   /* end_pass's work, between the line's two marks */
 };
 
 /* ---- the file stager: routed layers read from the container -------------------------------------

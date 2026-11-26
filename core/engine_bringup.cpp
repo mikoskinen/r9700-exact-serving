@@ -5269,6 +5269,16 @@ int Engine::start() {
                          "the card up to %d layers ahead of the layers that read them",
                          humanb(r->stager.ring_bytes()).c_str(), (long long)top_level,
                          r->stager.n_layers(), (int)PrefillStager::lead());
+            /* tp8 loop R106: RADIANCE_STAGE_LINE=1, one line an armed pass on every rank (stager.h, log only) */
+            if (const char* sl = getenv("RADIANCE_STAGE_LINE"); sl && atoi(sl) > 0 && r->stager.enabled()) {
+                r->stager.set_line(r->index);
+                if (r->index == 0)
+                    RAD_INFO("prefill stager line (RADIANCE_STAGE_LINE, tp8 loop R106) on: every rank prints one line an "
+                             "armed pass of more than %lld tokens -- rows, layers staged, bytes / copies / units read in "
+                             "place, the pass's card time, the copy lists' card time and rate, the compute stream's wait "
+                             "at the layer starts (card events only; what is copied, where and when is unchanged)",
+                             (long long)top_level);
+            }
         }
         /* The file stager, wherever a routed expert is on the file tier (static or dynamic plan;
          * such a unit has no other address). Routing-aware reads take this

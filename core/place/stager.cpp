@@ -42,6 +42,136 @@ PrefillStager::~PrefillStager() {
         if (g) rad_event_destroy(g);
     if (moved_t_) rad_event_destroy(moved_t_);
     if (moved_c_) rad_event_destroy(moved_c_);
+    for (LinePend& p : line_pend_) line_give(p);
+    for (RadEvent e : line_free_) rad_event_destroy(e);
+}
+
+/* ---- the stager line (tp8 loop R106; stager.h) ---------------------------------------------------- */
+
+RadEvent PrefillStager::line_ev() {
+    if (!line_free_.empty()) {
+        RadEvent e = line_free_.back();
+        line_free_.pop_back();
+        return e;
+    }
+    RadEvent e = nullptr;
+    if (line_made_ >= kLineEvents || rad_event_create_local(&e) < 0 || !e) return nullptr;
+    ++line_made_;
+    return e;
+}
+
+void PrefillStager::line_mark(std::vector<RadEvent>& v, RadStream s) {
+    LinePend* c = line_cur();
+    if (!c) return;
+    RadEvent e = line_ev();
+    if (!e || rad_event_record(e, s) < 0) {
+        if (e) line_free_.push_back(e);
+        c->lost = true;
+        v.push_back(nullptr);
+        return;
+    }
+    v.push_back(e);
+}
+
+void PrefillStager::line_give(LinePend& p) {
+    auto give = [&](RadEvent& e) {
+        if (e) line_free_.push_back(e);
+        e = nullptr;
+    };
+    give(p.p0);
+    give(p.p1);
+    for (RadEvent& e : p.cp) give(e);
+    for (RadEvent& e : p.wt) give(e);
+    p.cp.clear();
+    p.wt.clear();
+    p.wt_layer.clear();
+}
+
+/* The open pass's mover deltas (end_pass's early layers for the next pass included); its events stay pending. */
+void PrefillStager::line_close() {
+    LinePend* c = line_cur();
+    line_open_ = false;
+    if (!c) return;
+    const MoverStats ms = mover_->stats();
+    c->r.bytes = (int64_t)(ms.staged_bytes - c->b0);
+    c->r.copies = (int64_t)(ms.stage_copies - c->c0);
+    c->r.overflow = (int64_t)(ms.stage_overflow - c->o0);
+    c->r.layers = (int64_t)(ms.stage_layers - c->l0);
+    c->r.lists = (int32_t)(c->cp.size() / 2);
+    c->r.waits = (int32_t)(c->wt.size() / 2);
+}
+
+std::string PrefillStager::line_text(int rank, const LineRec& r) {
+    const double gib = (double)r.bytes / (double)(1ll << 30);
+    char rate[96] = "untimed";
+    char wait[160] = "untimed";
+    char pass[48] = "untimed";
+    if (r.timed) {
+        std::snprintf(pass, sizeof pass, "%.1f ms", r.pass_ms);
+        if (r.copy_ms > 0.0f)
+            std::snprintf(rate, sizeof rate, "%.1f ms = %.1f GB/s, %.0f %% of the pass", r.copy_ms,
+                          (double)r.bytes / ((double)r.copy_ms * 1e6),
+                          r.pass_ms > 0.0f ? 100.0 * r.copy_ms / r.pass_ms : 0.0);
+        else
+            std::snprintf(rate, sizeof rate, "%.1f ms", r.copy_ms);
+        std::snprintf(wait, sizeof wait, "%.1f ms at %d of %d layer starts (longest %.1f ms, layer %d)", r.wait_ms, r.waited,
+                      r.waits, r.wait_max_ms, r.wait_max_layer);
+    }
+    char buf[640];
+    std::snprintf(buf, sizeof buf,
+                  "prefill stager line (RADIANCE_STAGE_LINE, tp8 loop R106): rank %d pass %lld, %lld rows: %lld routed layers "
+                  "staged (%lld past the layer end), %.3f GiB in %lld copies (%d lists), %lld units read in place over the "
+                  "link; card: pass %s, copy lists %s; the compute stream waited %s",
+                  rank, (long long)r.pass, (long long)r.rows, (long long)r.layers, (long long)r.past_end, gib,
+                  (long long)r.copies, r.lists, (long long)r.overflow, pass, rate, wait);
+    return buf;
+}
+
+/* Every pass at the front whose events have all completed: read, print, give the events back. Never waits. */
+void PrefillStager::line_poll() {
+    while (!line_pend_.empty() && !(line_open_ && line_pend_.size() == 1)) {
+        LinePend& p = line_pend_.front();
+        auto done = [](RadEvent e) { return !e || rad_event_query(e) == 1; };
+        bool all = done(p.p0) && done(p.p1);
+        for (RadEvent e : p.cp) all = all && done(e);
+        for (RadEvent e : p.wt) all = all && done(e);
+        if (!all) break;
+        if (p.lost || !p.p0 || !p.p1) {
+            ++line_drop_;
+        } else {
+            LineRec& r = p.r;
+            bool ok = true;
+            auto el = [&](RadEvent a, RadEvent b) {
+                float ms = 0.0f;
+                if (!a || !b || rad_event_elapsed_ms(a, b, &ms) != 0) {
+                    ok = false;
+                    return 0.0f;
+                }
+                return ms < 0.0f ? 0.0f : ms;
+            };
+            r.pass_ms = el(p.p0, p.p1);
+            r.copy_ms = 0.0f;
+            for (size_t i = 0; i + 1 < p.cp.size(); i += 2) r.copy_ms += el(p.cp[i], p.cp[i + 1]);
+            r.wait_ms = r.wait_max_ms = 0.0f;
+            r.waited = 0;
+            r.wait_max_layer = -1;
+            for (size_t i = 0; i + 1 < p.wt.size(); i += 2) {
+                const float w = el(p.wt[i], p.wt[i + 1]);
+                r.wait_ms += w;
+                if (w > 0.05f) ++r.waited;
+                if (w > r.wait_max_ms) {
+                    r.wait_max_ms = w;
+                    r.wait_max_layer = p.wt_layer[i / 2];
+                }
+            }
+            r.timed = ok;
+            RAD_INFO("%s", line_text(line_rank_, r).c_str());
+            line_last_ = r;
+            ++line_lines_;
+        }
+        line_give(p);
+        line_pend_.pop_front();
+    }
 }
 
 int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, char* region,
@@ -148,6 +278,10 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
  * are, and withdrawn if not. */
 bool PrefillStager::begin_pass(const RadBatch* b) {
     if (!b || b->draft_pass != 0) return false;
+    if (line_on()) {   /* R106: a pass end_pass never closed is closed here; then whatever has completed is printed */
+        if (line_open_) line_close();
+        line_poll();
+    }
     armed_ = want_ != nullptr && enabled() && b->n_tok >= min_rows_;
     staged_ = armed_;
     /* Lever SA: the step's set_short applies to this trunk pass; a pass of the stager's size reports what the last
@@ -186,6 +320,23 @@ bool PrefillStager::begin_pass(const RadBatch* b) {
         lim_ = 0;
         while ((size_t)lim_ < layers_.size() && layers_[(size_t)lim_].layer < layer_end_) ++lim_;
         skipped_ += (int64_t)layers_.size() - lim_;
+    }
+    if (line_on()) {   /* R106: this pass's record (stager.h); none past kLinePend open ones */
+        if (line_pend_.size() >= kLinePend) {
+            ++line_drop_;
+        } else {
+            line_pend_.emplace_back();
+            LinePend& p = line_pend_.back();
+            p.r.pass = ++line_pass_;
+            p.r.rows = b->n_tok;
+            p.r.past_end = (int64_t)layers_.size() - lim_;
+            const MoverStats ms = mover_->stats();
+            p.b0 = ms.staged_bytes;
+            p.c0 = ms.stage_copies;
+            p.o0 = ms.stage_overflow;
+            p.l0 = ms.stage_layers;
+            line_open_ = true;
+        }
     }
     return true;
 }
@@ -315,7 +466,11 @@ int PrefillStager::stage_layer(int32_t li, bool now, RadEvent gate, int* got) {
     const int64_t off = p.beg % ring_, len = p.end - p.beg;
     Mover::StageSpan sp[2] = { { base_ + off, std::min(len, ring_ - off) },
                                { base_, len - std::min(len, ring_ - off) } };
+    /* R106: the list's own card time on the mover's stream (after the gate and lap waits above) */
+    LinePend* const lc = line_cur();
+    if (lc) line_mark(lc->cp, mover_->transfer_stream());
     RAD_TRY(mover_->stage_units(*units, sp, sp[1].cap > 0 ? 2 : 1, nullptr, p.done, &p.staged));
+    if (lc) line_mark(lc->cp, mover_->transfer_stream());
     if (short_) { sa_.pick_dropped += dropped; sa_.pick_kept += kept; }
     else if (full_) { sp_.full_pick_dropped += dropped; sp_.full_pick_kept += kept; }
     if (p.staged.empty()) {
@@ -367,6 +522,11 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
      * far as the pace and ring allow. Layers the previous pass staged early are adopted here. */
     if (first_op_) {
         first_op_ = false;
+        if (LinePend* lc = line_cur(); lc && !lc->p0) {   /* R106: the pass's card time starts here */
+            std::vector<RadEvent> one;
+            line_mark(one, s);
+            lc->p0 = one.empty() ? nullptr : one[0];
+        }
         if (rebase_) RAD_TRY(rebase(s));
         const auto it = std::lower_bound(layers_.begin(), layers_.end(), (int32_t)h,
                                          [](const Layer& L, int32_t op) { return L.first_op < op; });
@@ -390,10 +550,20 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
     RAD_TRY(rad_event_record(gate_[li % kGates], s));
     gate_li_[li % kGates] = li;
     /* This layer's copies were published when issued; this one wait orders its ops behind them. */
+    LinePend* const lc = line_cur();   /* R106: the wait's card time, where the layer has copies */
+    bool waits = false;
+    if (lc)
+        for (int32_t i : ring_order_)
+            waits = waits || (!place_[i].retired && place_[i].li == li);
+    if (lc && waits) {
+        line_mark(lc->wt, s);
+        lc->wt_layer.push_back(layers_[(size_t)li].layer);
+    }
     for (int32_t i : ring_order_) {
         Place& p = place_[i];
         if (!p.retired && p.li == li) RAD_TRY(rad_event_wait(s, p.done));
     }
+    if (lc && waits) line_mark(lc->wt, s);
     /* Earlier layers are done: every pass of rows issued their last op and recorded `free`, and
      * layers do not interleave. They are retired here, not at their last op, which may repeat for
      * another pass of rows. */
@@ -432,6 +602,17 @@ int PrefillStager::after_op(rad_op h, RadStream s) {
 int PrefillStager::end_pass(RadStream s) {
     if (!armed_) return RAD_OK;
     armed_ = false;
+    if (LinePend* lc = line_cur(); lc && !lc->p1) {   /* R106: the pass's card time ends here */
+        std::vector<RadEvent> one;
+        line_mark(one, s);
+        lc->p1 = one.empty() ? nullptr : one[0];
+    }
+    const int rc = end_pass_body(s);
+    if (line_on()) line_close();
+    return rc;
+}
+
+int PrefillStager::end_pass_body(RadStream s) {
     int rc = RAD_OK;
     for (int32_t i : ring_order_) {
         Place& p = place_[i];

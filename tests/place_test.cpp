@@ -3662,6 +3662,160 @@ TEST(the_stager_stages_ahead_and_releases_each_layer_when_the_next_starts) {
     rad_stream_destroy(compute);
 }
 
+/* tp8 loop R106 (RADIANCE_STAGE_LINE): the stager line adds card events only. The same passes with the line off and on
+ * publish every pooled unit at the same address at every op and leave the mover's counters moving alike; with it on, one
+ * line a completed armed pass (polled, never waited on), naming the pass's rows, the layers and bytes it staged, its copy
+ * lists, and one timed wait a layer start with copies (moe0 twice: its rows run in two passes of the MoE block). An
+ * unarmed pass and a draft pass add no line; off, nothing is recorded. */
+TEST(the_stager_line_times_a_pass_and_changes_nothing_it_stages) {
+    Fixture f;
+    const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {emb}, false);
+    std::vector<rad_weight> l0, l1;
+    for (int l = 0; l < 2; ++l)
+        for (int e = 0; e < 8; ++e) {
+            const rad_weight w = f.weight("blk." + std::to_string(l) + ".ffn_gate_exps." +
+                                          std::to_string(e) + ".weight", 1 * MiB,
+                                          RAD_ACCESS_CONDITIONAL, l, e);
+            (l ? l1 : l0).push_back(w);
+        }
+    f.op("attn0", {}, false);
+    f.op("moe0", l0, false);
+    f.op("attn1", {}, false);
+    f.op("moe1", l1, false);
+    Config cfg = base_config();
+    cfg.placement = "expert_tiered";
+    cfg.vram_weights_mib = 12;
+    cfg.host_pool_mib = 64;
+    Plan plan;
+    PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+    CHECK_OK(Planner(in).plan(&plan));
+    REQUIRE(plan.dynamic);
+
+    Mover m;
+    MoverConfig mc;
+    CHECK_OK(m.init(f.prog, plan, mc));
+    RadStream compute = nullptr;
+    CHECK_OK(rad_stream_create(&compute, 0));
+    CHECK_OK(m.bind_compute_stream(compute));
+    std::vector<rad_weight> all;
+    int64_t pooled_bytes = 0;
+    for (const std::vector<rad_weight>* ws : { &l0, &l1 })
+        for (rad_weight w : *ws) {
+            all.push_back(w);
+            if (plan.weight[w].tier == Tier::HostPinned) pooled_bytes += 1 * MiB;
+        }
+    REQUIRE(pooled_bytes > 0);
+
+    const int64_t each = align_up(1 * MiB, RAD_ALIGN_UNIT);
+    const int64_t half = each * 8;
+    std::vector<char> region((size_t)(4 * half));
+    char* const low = region.data() + 2 * half;
+
+    /* The addresses of every expert weight at each op of one armed pass (the first test's order), the mover's counter
+     * deltas, and the line's record. */
+    struct Run {
+        std::vector<std::vector<void*>> at;
+        uint64_t layers = 0, units = 0, bytes = 0, copies = 0, overflow = 0;
+        int64_t lines = 0, dropped = 0;
+        PrefillStager::LineRec rec;
+    };
+    auto run = [&](bool line) -> Run {
+        Run out;
+        PrefillStager st;
+        CHECK_OK(st.init(f.prog, plan, &m, region.data(), low, 2 * half, 64));
+        CHECK(st.enabled());
+        if (line) st.set_line(0);
+        CHECK_EQ(st.line_on(), line);
+        auto snap = [&]() {
+            std::vector<void*> v;
+            for (rad_weight w : all) v.push_back(m.residency()->lookup(w)->ptr);
+            out.at.push_back(v);
+        };
+        const MoverStats s0 = m.stats();
+        RadBatch b{};
+        b.n_tok = 8;
+        st.set_ring(st.ring_full());
+        CHECK(!st.begin_pass(&b));                    /* unarmed: too few rows */
+        RadBatch d{};
+        d.n_tok = 128;
+        d.draft_pass = 1;
+        CHECK(!st.begin_pass(&d));                    /* a draft pass is never armed */
+        b.n_tok = 128;
+        CHECK(st.begin_pass(&b));
+        bool resync = false;
+        CHECK_OK(st.before_op(0, compute, &resync));  snap();
+        CHECK_OK(st.after_op(0, compute));            snap();
+        CHECK_OK(st.before_op(1, compute, &resync));  snap();
+        CHECK_OK(st.before_op(2, compute, &resync));  snap();
+        CHECK_OK(st.after_op(2, compute));            snap();
+        CHECK_OK(st.before_op(2, compute, &resync));  snap();   /* moe0's second pass of rows */
+        CHECK_OK(st.after_op(2, compute));            snap();
+        CHECK_OK(st.before_op(3, compute, &resync));  snap();
+        CHECK_OK(st.before_op(4, compute, &resync));  snap();
+        CHECK_OK(st.after_op(4, compute));            snap();
+        CHECK_OK(st.end_pass(compute));               snap();
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        CHECK_OK(rad_stream_sync(compute));
+        st.line_flush();
+        const MoverStats s1 = m.stats();
+        out.layers = s1.stage_layers - s0.stage_layers;
+        out.units = s1.staged_units - s0.staged_units;
+        out.bytes = s1.staged_bytes - s0.staged_bytes;
+        out.copies = s1.stage_copies - s0.stage_copies;
+        out.overflow = s1.stage_overflow - s0.stage_overflow;
+        /* an unarmed pass after it adds no line */
+        b.n_tok = 8;
+        CHECK(!st.begin_pass(&b));
+        st.line_flush();
+        out.lines = st.line_lines();
+        out.dropped = st.line_dropped();
+        out.rec = st.line_last();
+        return out;
+    };
+    const Run off = run(false), on = run(true);
+    CHECK_EQ(off.at.size(), on.at.size());
+    for (size_t i = 0; i < off.at.size() && i < on.at.size(); ++i) CHECK(off.at[i] == on.at[i]);
+    CHECK_EQ(off.layers, on.layers);
+    CHECK_EQ(off.units, on.units);
+    CHECK_EQ(off.bytes, on.bytes);
+    CHECK_EQ(off.copies, on.copies);
+    CHECK_EQ(off.overflow, on.overflow);
+    CHECK_EQ(on.layers, (uint64_t)2);
+    CHECK_EQ(on.bytes, (uint64_t)pooled_bytes);
+    CHECK_EQ(off.lines, (int64_t)0);
+    CHECK_EQ(on.lines, (int64_t)1);
+    CHECK_EQ(on.dropped, (int64_t)0);
+    const PrefillStager::LineRec& r = on.rec;
+    CHECK_EQ(r.pass, (int64_t)1);
+    CHECK_EQ(r.rows, (int64_t)128);
+    CHECK_EQ(r.layers, (int64_t)2);
+    CHECK_EQ(r.past_end, (int64_t)0);
+    CHECK_EQ(r.bytes, pooled_bytes);
+    CHECK_EQ(r.copies, (int64_t)on.copies);
+    CHECK_EQ(r.overflow, (int64_t)0);
+    CHECK_EQ(r.lists, 2);                             /* one copy list a staged layer */
+    CHECK_EQ(r.waits, 3);                             /* moe0 twice, moe1 once */
+    CHECK(r.timed);
+    CHECK(r.pass_ms >= 0.0f && r.copy_ms >= 0.0f && r.wait_ms >= 0.0f && r.wait_max_ms <= r.wait_ms + 1e-3f);
+    CHECK(r.wait_max_layer == -1 || r.wait_max_layer == 0 || r.wait_max_layer == 1);
+    const std::string t = PrefillStager::line_text(0, r);
+    CHECK(t.find("rank 0 pass 1, 128 rows: 2 routed layers staged (0 past the layer end)") != std::string::npos);
+    CHECK(t.find(" in " + std::to_string(r.copies) + " copies (2 lists), 0 units read in place") != std::string::npos);
+    PrefillStager::LineRec u = r;
+    u.timed = false;
+    CHECK(PrefillStager::line_text(3, u).find("rank 3 pass 1, 128 rows") != std::string::npos);
+    CHECK(PrefillStager::line_text(3, u).find("card: pass untimed, copy lists untimed; the compute stream waited untimed") !=
+          std::string::npos);
+    u.timed = true;
+    u.bytes = 2000000000;
+    u.copy_ms = 100.0f;
+    u.pass_ms = 400.0f;
+    CHECK(PrefillStager::line_text(1, u).find("copy lists 100.0 ms = 20.0 GB/s, 25 % of the pass") != std::string::npos);
+    std::printf("    R106 line: %s\n", t.c_str());
+    rad_stream_destroy(compute);
+}
+
 /* The ring over many layers and passes: room for 3.5 layers, six layers per pass, three passes,
  * so placements lap the region and wrap. At every op, layers published at copies do not overlap;
  * at a layer's first op all its pooled units are at copies holding the pool bytes and earlier
