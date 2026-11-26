@@ -2399,7 +2399,8 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                             "the chunk runs home at once; tp8 loop R79) and / or + 64 (LBW: an idle BG lane's piece is the span piece an "
                             "idle engine plans there; tp8 loop P79b) and / or + 128 x k, k = 1 .. 16 (LBA: a walk stopped at a head refused "
                             "for budget goes on for fresh whole rests of <= 256 x k rows on the rows LBG takes out of the plan; tp8 loop P86) and / or "
-                            "+ 4096 (HXP: a time hold's expiry stands for the rest of its plan; tp8 loop P107)";
+                            "+ 4096 (HXP: a time hold's expiry stands for the rest of its plan; tp8 loop P107) and / or + 8192 (CRL: a "
+                            "cone replay's chunk goes through LBG's walk too; tp8 loop D129)";
             return false;
         }
         return true;

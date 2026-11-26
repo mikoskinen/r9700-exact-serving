@@ -945,6 +945,13 @@
  *                   of the plan it fell in: the chunk runs home in that plan (today's MIXED chunk), as one walk a plan does without
  *                   LBA. Timing only (rule A: a held chunk is the same rows later). The run-end line 'tp8 loop P107' counts the hold
  *                   episodes (first hold to lend / home), the longest, the re-armed and the stood expiries in either form.
+ *                   + 8192 (tp8 loop D129, CRL: cone replays lent) on any of them: a lever PSK-CR cone replay's chunk planned beside
+ *                   decode rows goes through LBG's walk as a cold chunk does (today every lend path excludes it, so it rides its home
+ *                   decode lane's MIXED step: lq337 K 45 steps / 24.5 lane-s, 22.9 s of decode holes inside them, FINDINGS DECODE NOTE
+ *                   00:17 26.11.). Its pieces are the cold run's grid chunks (lane_alone_chunk: chunk_end stops them at the replay's end
+ *                   cr_end), each flagged a replay chunk (StepEntry::cr_replay: the batch masks its full-group / linear-state slots, the
+ *                   PSK plan its cone) while it starts below cr_end, the one snapshot at cr_end (psk_ckpt); the pieces after cr_end are
+ *                   the prompt's ordinary ones. Order and placement only (rule A).
  *   pp_cold_bg     scheduler, the two-node LEADER (tp8 loop P58, lever CDP; 118 here, after exl3_x6w): N = 1 .. 8 -- a LONE cold
  *                   prompt (its home lane plans a step of prompt rows only and no other lane runs a sequence of its own) lends its
  *                   chunks to the first N BG lanes too where one has an empty inbox, not only to the decode lanes: up to decode
@@ -1401,9 +1408,10 @@ int  pp_long_bg();
 /* tp8 loop R79: pp_long_bg's value = N (1 .. 8 BG lanes) + 16 (LBT: through its lane's --prefill-interleave hold) + 32 (LBN: no time
  * hold) + 64 (tp8 loop P79b, LBW: span pieces on idle BG lanes) + 128 x k (tp8 loop P86, LBA: k = 1 .. 16, short whole rests of <= 256 x k
  * rows admitted past a head refused for budget on the rows LBG takes out of the plan) + 4096 (tp8 loop P107, HXP: a time hold's expiry
- * stands for the rest of its plan), or 0. The lanes, LBT, LBN, LBW, LBA, HXP of a value. */
+ * stands for the rest of its plan) + 8192 (tp8 loop D129, CRL: a cone replay's chunks go through LBG's walk too), or 0. The lanes,
+ * LBT, LBN, LBW, LBA, HXP, CRL of a value. */
 inline bool pp_long_bg_ok(int v) {
-    const int u = v & ~4096;   /* tp8 loop P107: + 4096 (HXP) on any N */
+    const int u = v & ~(4096 | 8192);   /* tp8 loop P107: + 4096 (HXP); D129: + 8192 (CRL) -- on any N */
     return v == 0 || ((u & 15) >= 1 && (u & 15) <= 8 && v >= 0 && (u >> 7) <= 16);
 }
 inline int  long_bg_lanes(int v) { return pp_long_bg_ok(v) ? (v & 15) : 0; }
@@ -1411,9 +1419,13 @@ inline bool long_bg_lbt(int v) { return long_bg_lanes(v) > 0 && (v & 16) != 0; }
 inline bool long_bg_lbn(int v) { return long_bg_lanes(v) > 0 && (v & 32) != 0; }
 inline bool long_bg_lbw(int v) { return long_bg_lanes(v) > 0 && (v & 64) != 0; }
 /* tp8 loop P86 (LBA): the longest whole rest the admission walk takes past a head refused for budget (256 x k rows; 0: off) */
-inline int  long_bg_lba_rows(int v) { return long_bg_lanes(v) > 0 ? 256 * ((v & ~4096) >> 7) : 0; }
+inline int  long_bg_lba_rows(int v) { return long_bg_lanes(v) > 0 ? 256 * ((v & ~(4096 | 8192)) >> 7) : 0; }
 /* tp8 loop P107 (HXP, + 4096): a time hold's expiry (LBG's RADIANCE_PP_LONG_BG_HOLD_MS, RBH's) stands for the rest of its plan */
 inline bool long_bg_hxp(int v) { return long_bg_lanes(v) > 0 && (v & 4096) != 0; }
+/* tp8 loop D129 (CRL, + 8192): a PSK-CR cone replay's chunk beside decode rows goes through LBG's walk (lane_long_bg) as a cold chunk
+ * does -- its pieces the cold run's grid chunks (chunk_end stops them at the replay's end), each flagged a replay chunk while it starts
+ * below that end, the one snapshot at the end (psk_ckpt); 0 = today (a replay rides its home's step only) */
+inline bool long_bg_crl(int v) { return long_bg_lanes(v) > 0 && (v & 8192) != 0; }
 /* tp8 loop P65 (pp_wait_steal, lever WST): the switch once set, else RADIANCE_PP_WAIT_STEAL at start (0 = off, D = the lanes' live
  * count bound); read at every plan of a decode lane. */
 int  pp_wait_steal();

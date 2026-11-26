@@ -1349,6 +1349,18 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
                      "(M8's turn, LBL or not): %lld lent whole, %lld kept home beside decode rows (no BG lane's room)", fn4::pp_lbp(),
                      (long long)c.lbl[LaneSet::kLblLent], (long long)c.lbl[LaneSet::kLblTok], (long long)c.lbl[LaneSet::kLblHeld],
                      (long long)c.lbl[LaneSet::kLblHome], (long long)c.lbl[LaneSet::kLblM8], (long long)c.lbl[LaneSet::kLblIdleHome]);
+        /* tp8 loop D129 (lever CRL, fn4 pp_long_bg + 8192): cone replays' chunks beside decode rows -- lent as LBG pieces, held for a BG
+         * lane, or run home (RADIANCE_PP_CRL_LINE=1: the line with CRL off too, so a control arm shows its replay chunks run home) */
+        static const bool crl_line = [] {
+            const char* e = std::getenv("RADIANCE_PP_CRL_LINE");
+            return e && e[0] == '1' && !e[1];
+        }();
+        if (fn4::long_bg_crl(fn4::pp_long_bg()) || c.crl[LaneSet::kCrlPieces] || c.crl[LaneSet::kCrlHeld] || crl_line)
+            RAD_INFO("two-node pipeline: lever CRL (fn4 pp_long_bg %d now, + 8192 = on, tp8 loop D129): cone replays' chunks beside decode "
+                     "rows -- %lld replay pieces (%lld rows) lent to idle BG lanes through LBG's walk (+ %lld pieces of the same walks past "
+                     "the replay's end), %lld plans held one for an idle BG lane, %lld plans ran one home beside decode rows",
+                     fn4::pp_long_bg(), (long long)c.crl[LaneSet::kCrlPieces], (long long)c.crl[LaneSet::kCrlRows],
+                     (long long)c.crl[LaneSet::kCrlAfter], (long long)c.crl[LaneSet::kCrlHeld], (long long)c.crl[LaneSet::kCrlHome]);
     }
     /* tp8 loop P107: LBG / RBH time-hold episodes (first hold to lend / home), the longest, those past twice the bound; holds re-armed
      * in the plan their bound ran out in (lever LBA's second walk: today's form) and expiries that stood (HXP, pp_long_bg + 4096) */
