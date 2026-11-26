@@ -4193,7 +4193,8 @@ TEST(d137_bgn_caps_the_bg_lanes_and_serves_one_process_tokens) {
         std::vector<std::string> env = kSplitEnv;
         env.push_back("RADIANCE_PP_BG_LANE=" + std::to_string(a.k));
         for (const char* v : { "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
-                               "RADIANCE_PP_SEG_TEST_WAIT_MS=15", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_BGN_TEST_LINE=1" })
+                               "RADIANCE_PP_SEG_TEST_WAIT_MS=15", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_BGN_TEST_LINE=1",
+                               "RADIANCE_PP_BGRATE_LINE_S=1" })   /* the BGN line at the D32 line's period too (counted, not claimed: timing) */
             env.push_back(v);
         env.push_back("RADIANCE_PP_LONG_BG=" + std::to_string(a.post ? 2 : a.lbg));
         Serving pp;
@@ -4236,10 +4237,12 @@ TEST(d137_bgn_caps_the_bg_lanes_and_serves_one_process_tokens) {
             return n;
         };
         const size_t elines = ecount(llog) + ecount(flog);
+        size_t periodic = 0;
+        for (size_t at = 0; (at = llog.find("lends each BG lane took so far: ", at)) != std::string::npos; ++at) ++periodic;
         fprintf(stderr, "    D137 %d lanes BG %d W(%s), pp_long_bg %d%s: %d of %zu requests differ; %lld newcomers lent whole; BGN line: %s; "
-                        "start line %s; %zu E lines; exits %d / %d\n", a.lanes, a.k, a.cut, a.lbg, a.post ? " POSTed" : " at start", differ,
-                ref.size(), bg, line.empty() ? "(none)" : line.substr(kLine.size()).c_str(),
-                llog.find("+ 16384 (tp8 loop D137, BGN)") != std::string::npos ? "named" : "not named", elines, lrc, frc);
+                        "start line %s; %zu periodic BGN lines; %zu E lines; exits %d / %d\n", a.lanes, a.k, a.cut, a.lbg,
+                a.post ? " POSTed" : " at start", differ, ref.size(), bg, line.empty() ? "(none)" : line.substr(kLine.size()).c_str(),
+                llog.find("+ 16384 (tp8 loop D137, BGN)") != std::string::npos ? "named" : "not named", periodic, elines, lrc, frc);
         if (differ || lrc || frc || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
         CHECK_EQ(lrc, 0);
         CHECK_EQ(frc, 0);
