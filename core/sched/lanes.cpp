@@ -26,6 +26,7 @@ void LaneSet::init(std::vector<Scheduler*> lanes) {
     lanes_ = std::move(lanes);
     mu_ = lanes_.empty() ? nullptr : &lanes_[0]->mu_;
     inbox_.assign(lanes_.size(), {});
+    lent_to_.assign(lanes_.size(), 0);   /* tp8 loop D137 */
     bgt0_.assign(lanes_.size(), 0);   /* tp8 loop P23b */
     bgrows_.assign(lanes_.size(), 0);
     order_.clear();
@@ -106,7 +107,7 @@ void LaneSet::init(std::vector<Scheduler*> lanes) {
                      fn4::long_bg_lba_rows(fn4::pp_long_bg()) > 0
                          ? fmt("; + 128 x %d (tp8 loop P86, LBA): LBG's walk runs before the admission walk, and a walk stopped at a head "
                                "refused for budget goes on for fresh whole rests of <= %d rows on the rows it took out%s",
-                               (fn4::pp_long_bg() & ~(4096 | 8192)) >> 7, fn4::long_bg_lba_rows(fn4::pp_long_bg()),
+                               fn4::long_bg_lba_k(fn4::pp_long_bg()), fn4::long_bg_lba_rows(fn4::pp_long_bg()),
                                fn4::long_bg_hxp(fn4::pp_long_bg())
                                    ? "; + 4096 (tp8 loop P107, HXP): a time hold's expiry stands for the rest of its plan (LBA's second "
                                      "walk runs the chunk home instead of opening a fresh window)"
@@ -115,6 +116,11 @@ void LaneSet::init(std::vector<Scheduler*> lanes) {
                          ? "; + 4096 (tp8 loop P107, HXP): a time hold's expiry stands for the rest of its plan (one walk a plan "
                            "without LBA: nothing changes)"
                          : "");
+        if (bg_lane() >= 0 && fn4::long_bg_bgn(fn4::pp_long_bg()))   /* tp8 loop D137 (lever BGN) */
+            RAD_INFO("lanes: RADIANCE_PP_LONG_BG=%d: + 16384 (tp8 loop D137, BGN) -- the first %d of the %d BG lane(s) are the only ones any "
+                     "lend path uses (a newcomer's whole / M8 lend, a lone cold prompt's chunks, M5b, LBG / LBT / LBP); the BG lanes from "
+                     "lane %d on take no work", fn4::pp_long_bg(), std::min(fn4::long_bg_lanes(fn4::pp_long_bg()), bg_), bg_,
+                     bg_lane() + std::min(fn4::long_bg_lanes(fn4::pp_long_bg()), bg_));
         if (bg_lane() >= 0 && fn4::long_bg_crl(fn4::pp_long_bg()))   /* tp8 loop D129 (lever CRL) */
             RAD_INFO("lanes: RADIANCE_PP_LONG_BG=%d: + 8192 (tp8 loop D129, CRL) -- a PSK-CR cone replay's chunk beside decode rows goes "
                      "through LBG's walk too: its pieces the cold run's grid chunks up to the replay's end, each a replay chunk while it "
@@ -551,6 +557,14 @@ int LaneSet::observed_requests(Scheduler::ReqStat* out, int max) const {
         n += s->observed_requests(out + n, max - n);
     }
     return n;
+}
+
+bool LaneSet::bg_usable(int l) const {   /* tp8 loop D137 (lever BGN) */
+    const int v = fn4::pp_long_bg();
+    if (!fn4::long_bg_bgn(v)) return true;
+    bgn_seen_.store(true, std::memory_order_relaxed);
+    const int b0 = bg_lane();
+    return b0 < 0 || l < b0 || l - b0 < fn4::long_bg_lanes(v);
 }
 
 int64_t LaneSet::inbox_rows_locked(int lane) const {
@@ -1247,7 +1261,7 @@ void Scheduler::lane_split_own() {
             /* tp8 dev M8: a cold prompt's chunks keep to the decode lanes (tp8 MERGE: and off a relay lane); tp8 loop P58: a lone
              * one's also go to the first N BG lanes with an empty inbox under fn4 pp_cold_bg N (never a relay lane, never a D piece) */
             if (to_bg && !(cold_bg && !dpiece && !lanes_->relay_bg(to) && to - lanes_->bg_lane() < fn4::pp_cold_bg() &&
-                           lanes_->inbox_n_locked(to) == 0))
+                           lanes_->bg_usable(to) && lanes_->inbox_n_locked(to) == 0))
                 continue;
             int64_t ck = -1;
             const int64_t n = dpiece ? lane_d_piece(s, p, &ck) : lane_alone_chunk(s, r, target, p, &ck);
@@ -1768,8 +1782,8 @@ bool Scheduler::lane_split_bg(StepEntry& e, int* why) {
     };
     /* the BG lanes in this plan's planning order (the order they take their inboxes in) */
     std::vector<int> bgo;
-    for (int l : order)
-        if (lanes_->is_bg(l) || lanes_->relay_bg(l)) bgo.push_back(l);   /* tp8 MERGE bit 32: a relay lane after the idle BG lanes */
+    for (int l : order)   /* tp8 loop D137 (BGN, fn4 pp_long_bg + 16384): only the first N BG lanes */
+        if ((lanes_->is_bg(l) && lanes_->bg_usable(l)) || lanes_->relay_bg(l)) bgo.push_back(l);   /* tp8 MERGE bit 32: a relay lane after the idle BG lanes */
     /* tp8 dev M8 (RADIANCE_PP_BG_SPLIT=1, two BG lanes or more): the entry cut at the 512-grid point nearest its middle (>= 128
      * rows a side: M5b's cut, answer-neutral by the cards' lq21 lid576), the first piece to the first BG lane in the order with
      * room, the rest (its first token, the snapshot when it lies there) to a later one: piece 1's leader tail runs beside piece
@@ -2028,6 +2042,7 @@ void Scheduler::lane_split_mixed(StepEntry& e) {
     int to = -1;
     for (int l : order) {
         const Scheduler* b = lanes_->lane(l);
+        if (lanes_->is_bg(l) && !lanes_->bg_usable(l)) continue;   /* tp8 loop D137 (BGN): only the first N BG lanes */
         if (b && b->waiting_.empty() && lanes_->inbox_n_locked(l) == 0) { to = l; break; }
     }
     if (to < 0) {

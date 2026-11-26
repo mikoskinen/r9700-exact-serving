@@ -21597,3 +21597,87 @@ TEST(lanes_crl_lends_a_cone_replays_chunks_to_idle_bg_lanes_as_replay_pieces) {
             (long long)bg_replay_rows[1], (long long)bg_replay_rows[2], (long long)after_pieces, (int)(cuts[0] == cuts[1] && cuts[0] == cuts[2]),
             cuts[0].size());
 }
+
+/* tp8 loop D137 (lever BGN, fn4 pp_long_bg + 16384): five lanes, BG 3 (lever MLN's m3b shape: BG lanes 2-4), the planning order naming
+ * the BG lanes from the last (4, 3, 2) so today's lend paths put work on the THIRD BG lane first: (a) M8 -- a newcomer's whole rest beside
+ * lane 0's decoders goes to the first BG lane in the order with room; (b) CDP (fn4 pp_cold_bg 3) -- a lone cold prompt's chunks go to
+ * the first 3 BG lanes with an empty inbox too. Under BGN with N = 2 (2 + 16384) neither path touches lane 4 (lane 3 takes the newcomer;
+ * the chunks keep to lanes 2-3 and the decode lanes), with N = 1 (1 + 16384) neither touches lanes 3-4. Every arm: the prompt's rows
+ * planned once each, in position order, and the request finished; the lends by lane are LaneSet::lane_lends (the run-end BGN line). */
+TEST(lanes_bgn_keeps_work_off_the_bg_lanes_from_n_on) {
+    struct Env { ~Env() { unsetenv("RADIANCE_PP_BG_LANE"); } } env;
+    struct Arm { int lbg; int n; const char* what; };
+    for (const Arm arm : { Arm{ 2, 3, "BGN off (LBG 2)" }, Arm{ 2 + 16384, 2, "BGN N 2" }, Arm{ 1 + 16384, 1, "BGN N 1" } }) {
+        for (const bool cold : { false, true }) {
+            setenv("RADIANCE_PP_BG_LANE", "3", 1);
+            DstSwitches restore;
+            struct Off { ~Off() { DstSwitches::set("pp_long_bg", 0); DstSwitches::set("pp_cold_bg", 0); } } off;
+            Lanes L;
+            L.seqs = 8;
+            REQUIRE_EQ(L.start(5), RAD_OK);
+            REQUIRE_EQ(L.set.bg_lane(), 2);
+            CHECK(DstSwitches::set("pp_long_bg", arm.lbg));
+            CHECK_EQ(fn4::long_bg_bgn(fn4::pp_long_bg()), arm.lbg > 16384);
+            if (cold) CHECK(DstSwitches::set("pp_cold_bg", 3));
+            for (int l = 0; l < 5; ++l) CHECK_EQ(L.set.bg_usable(l), l < 2 || l - 2 < arm.n);
+            auto others = [](int l) {
+                std::vector<int> o;
+                for (int j = 4; j >= 0; --j) if (j != l) o.push_back(j);
+                return o;
+            };
+            uint64_t a = 0;
+            std::vector<std::pair<int64_t, int64_t>> rows;   /* the prompt's planned entries (ctx, n) in plan order */
+            std::vector<int> on(5, 0);                       /* its entries by the lane that planned them */
+            auto round = [&]() {
+                std::vector<int> fl;
+                for (int l = 0; l < 5; ++l) {
+                    if (!L.plan(l, others(l))) continue;
+                    fl.push_back(l);
+                    for (const StepEntry& e : L.at(l).plan().e)
+                        if (a && e.seq == a && e.is_prefill) {
+                            rows.emplace_back(e.ctx_len, e.n_tokens);
+                            ++on[(size_t)l];
+                        }
+                }
+                for (int l : fl) CHECK(L.commit(l, 7) >= 0);
+            };
+            if (!cold) {   /* two decoders of lane 0's own first */
+                REQUIRE(L.submit(0, 20, 100000, 21000) != 0);
+                REQUIRE(L.submit(0, 24, 100000, 22000) != 0);
+                for (int k = 0; k < 4; ++k) round();
+            }
+            const int64_t n_prompt = cold ? 300 : 40;
+            a = L.submit(0, (int)n_prompt, 2, 30000);
+            REQUIRE(a != 0);
+            for (int k = 0; k < 400; ++k) {
+                const Request* q = L.req(0, a);
+                if (!q || q->state == ReqState::Finished) break;
+                round();
+            }
+            const Request* q = L.req(0, a);
+            CHECK(q != nullptr && q->state == ReqState::Finished && q->output.size() == 2);
+            int64_t p = 0;
+            bool ordered = true;
+            for (const auto& [c, n] : rows) {
+                ordered = ordered && c == p;
+                p = c + n;
+            }
+            CHECK(ordered);
+            CHECK_EQ(p, n_prompt);
+            const std::vector<int64_t> by = L.set.lane_lends();
+            REQUIRE_EQ(by.size(), (size_t)5);
+            fprintf(stderr, "    D137 %s, %s: the prompt's %zu entries by lane %d / %d / %d / %d / %d; lends by lane %lld / %lld / %lld / %lld / "
+                            "%lld; rows in order %d\n", arm.what, cold ? "a lone cold 300-row prompt (pp_cold_bg 3)" : "a 40-row newcomer beside decode (M8)",
+                    rows.size(), on[0], on[1], on[2], on[3], on[4], (long long)by[0], (long long)by[1], (long long)by[2], (long long)by[3],
+                    (long long)by[4], (int)ordered);
+            for (int l = 2 + arm.n; l < 5; ++l) {   /* BGN: the BG lanes from N on took nothing */
+                CHECK_EQ(by[(size_t)l], 0LL);
+                CHECK_EQ(on[(size_t)l], 0);
+            }
+            if (arm.n == 3) CHECK(on[4] > 0);   /* the negative control: today the order puts it on the third BG lane */
+            else CHECK(on[(size_t)(1 + arm.n)] > 0);   /* the last usable BG lane took it instead */
+            if (!cold) CHECK_EQ(on[0] + on[1], 0);   /* the newcomer went whole, every arm */
+            CHECK(L.set.broken().empty());
+        }
+    }
+}

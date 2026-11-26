@@ -479,7 +479,8 @@ int env_pp_long_bg() {
         if (end && !*end && pp_long_bg_ok((int)v)) return (int)v;
         std::fprintf(stderr, "radiance: RADIANCE_PP_LONG_BG=%s is not 0 .. 8 (the BG lanes a long prompt under load may use) or N + 16 / "
                              "+ 32 / + 48 with N 1 .. 8 (tp8 loop R79: through the hold / no time hold), + 64 on any (tp8 loop P79b: span "
-                             "pieces on idle BG lanes), + 128 x k with k 1 .. 16 on any (tp8 loop P86: LBA), + 4096 on any (tp8 loop P107: HXP): 0 "
+                             "pieces on idle BG lanes), + 128 x k with k 1 .. 16 on any (tp8 loop P86: LBA), + 4096 on any (tp8 loop P107: HXP), "
+                             "+ 8192 (tp8 loop D129: CRL), + 16384 (tp8 loop D137: BGN): 0 "
                              "(tp8 loop P59b)\n", e);
         return 0;
     }();
@@ -2400,7 +2401,8 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                             "idle engine plans there; tp8 loop P79b) and / or + 128 x k, k = 1 .. 16 (LBA: a walk stopped at a head refused "
                             "for budget goes on for fresh whole rests of <= 256 x k rows on the rows LBG takes out of the plan; tp8 loop P86) and / or "
                             "+ 4096 (HXP: a time hold's expiry stands for the rest of its plan; tp8 loop P107) and / or + 8192 (CRL: a "
-                            "cone replay's chunk goes through LBG's walk too; tp8 loop D129)";
+                            "cone replay's chunk goes through LBG's walk too; tp8 loop D129) and / or + 16384 (BGN: N caps every BG lend "
+                            "path, the BG lanes from N on take no work; tp8 loop D137)";
             return false;
         }
         return true;

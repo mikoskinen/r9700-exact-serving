@@ -773,13 +773,24 @@ TEST(pp_long_bg_is_the_leaders_alone_after_sched_pub_inc) {
     /* tp8 loop P107: + 4096 (HXP: a time hold's expiry stands for its plan) on any value N >= 1 -- 4098, 4226 (+ LBA k 1), 5122 (the
      * AgentX arms' 1026 + 4096), 6264 (2168 + 4096: every bit); 4096 alone and + 17 x 128 are refused; the other parts read as
      * without it. tp8 loop D129: + 8192 (CRL: a cone replay's chunk through LBG's walk) on any value N >= 1 the same way -- 8194, 12290
-     * (2 + 4096 + 8192), 13314 (5122 + 8192); 8192 / 12288 alone (no lanes), + 16384, and + 17 x 128 with it refused */
+     * (2 + 4096 + 8192), 13314 (5122 + 8192); 8192 / 12288 alone (no lanes) and + 17 x 128 with it refused. tp8 loop D137: + 16384 (BGN:
+     * N caps every BG lend path) on any value N >= 1 the same way -- 16386, 17410 (1026 + 16384: lever MLN's in-process ref arm on a
+     * BG-3 start), 29698 (13314 + 16384), 16384 + 6264 + 8192 (every bit); 16384 alone, + 32768, + 17 x 128 refused */
     for (int v : { 4097, 4098, 4226, 5122, 6264 }) CHECK(fn4::check("pp_long_bg", v, &e));
     for (int v : { 4096, 4096 + 16, 4096 + 2 + 17 * 128 }) CHECK(!fn4::check("pp_long_bg", v, &e));
     CHECK(e.find("+ 4096 (HXP") != std::string::npos);
     for (int v : { 8193, 8194, 12290, 13314, 8192 + 6264 }) CHECK(fn4::check("pp_long_bg", v, &e));
-    for (int v : { 8192, 12288, 16386, 8192 + 2 + 17 * 128, 8192 + 16 }) CHECK(!fn4::check("pp_long_bg", v, &e));
+    for (int v : { 8192, 12288, 8192 + 2 + 17 * 128, 8192 + 16 }) CHECK(!fn4::check("pp_long_bg", v, &e));
     CHECK(e.find("+ 8192 (CRL") != std::string::npos);
+    for (int v : { 16385, 16386, 17410, 29698, 16384 + 8192 + 6264 }) CHECK(fn4::check("pp_long_bg", v, &e));
+    for (int v : { 16384, 16384 + 8192, 32768 + 2, 16384 + 2 + 17 * 128, 16384 + 16 }) CHECK(!fn4::check("pp_long_bg", v, &e));
+    CHECK(e.find("+ 16384 (BGN") != std::string::npos);
+    CHECK(fn4::long_bg_bgn(16386) && fn4::long_bg_bgn(17410) && fn4::long_bg_bgn(29698) && !fn4::long_bg_bgn(13314) && !fn4::long_bg_bgn(16384));
+    CHECK_EQ(fn4::long_bg_lanes(17410), 2);
+    CHECK_EQ(fn4::long_bg_lba_rows(17410), fn4::long_bg_lba_rows(1026));
+    CHECK_EQ(fn4::long_bg_lba_k(17410), 8);
+    CHECK(fn4::long_bg_crl(29698) && fn4::long_bg_hxp(29698) && !fn4::long_bg_crl(17410) && !fn4::long_bg_hxp(17410));
+    CHECK_EQ(fn4::long_bg_lba_rows(16384 + 8192 + 6264), 4096);
     CHECK(fn4::long_bg_crl(8194) && fn4::long_bg_crl(13314) && !fn4::long_bg_crl(5122) && !fn4::long_bg_crl(8192));
     CHECK_EQ(fn4::long_bg_lanes(13314), 2);
     CHECK_EQ(fn4::long_bg_lba_rows(13314), fn4::long_bg_lba_rows(1026));

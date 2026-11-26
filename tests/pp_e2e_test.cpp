@@ -4167,6 +4167,114 @@ TEST(d125_five_to_eight_lanes_serve_and_record_what_one_process_does) {
     }
 }
 
+/* tp8 loop D137 (lever BGN, fn4 pp_long_bg + 16384: the value's N BG lanes are the only ones any lend path uses): d125's newcomer set
+ * (four decoders, then three 680-760-token newcomers M8 lends whole to the BG lanes) at 5 lanes BG 3 W(1,3) (the wrap-around cut) with
+ * BGN N 2 at start (RADIANCE_PP_LONG_BG=16386) and POSTed in process (start 2, POST 16386 before the set), at 5 lanes BG 3 W(0,2) without
+ * it (the control, its by-lane line printed under RADIANCE_PP_BGN_TEST_LINE=1), at 4 lanes BG 2 W(0,2) with N 1 (16385) and at 3 lanes
+ * BG 1 W(1,3) with N 1 (nothing capped): every request's tokens = one process's, the BGN line's lends to the BG lanes from N on 0 (the
+ * deterministic placement proof with its negative control is sched_test lanes_bgn_keeps_work_off_the_bg_lanes_from_n_on), the start
+ * line named; and the KL recording at 5 lanes BG 3 W(1,3) with BGN N 2 = one process's. */
+TEST(d137_bgn_caps_the_bg_lanes_and_serves_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "8", "--max-num-batched-tokens", "1040", "--max-model-len", "2048" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", ext));
+        ref = split_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    REQUIRE(!ref.empty());
+    struct Arm { int lanes; const char* cut; int k; int lbg; bool post; int n; };
+    const std::string kLine = "two-node pipeline: lever BGN (fn4 pp_long_bg + 16384, tp8 loop D137; ";
+    for (const Arm a : { Arm{ 5, "1,3", 3, 16386, false, 2 }, Arm{ 5, "1,3", 3, 16386, true, 2 }, Arm{ 5, "0,2", 3, 2, false, 3 },
+                         Arm{ 4, "0,2", 2, 16385, false, 1 }, Arm{ 3, "1,3", 1, 16385, false, 1 } }) {
+        std::vector<std::string> env = kSplitEnv;
+        env.push_back("RADIANCE_PP_BG_LANE=" + std::to_string(a.k));
+        for (const char* v : { "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                               "RADIANCE_PP_SEG_TEST_WAIT_MS=15", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_BGN_TEST_LINE=1" })
+            env.push_back(v);
+        env.push_back("RADIANCE_PP_LONG_BG=" + std::to_string(a.post ? 2 : a.lbg));
+        Serving pp;
+        REQUIRE(pp.start(a.cut, cat(ext, { "--pp-lanes", std::to_string(a.lanes) }), env));
+        if (a.post) {
+            std::string out;
+            Call c;
+            const int st = c.send(pp.port, "/admin/fn4", json{ { "pp_long_bg", a.lbg } }.dump()) ? c.read(&out) : -1;
+            CHECK_EQ(st, 200);
+            if (st != 200) fprintf(stderr, "    POST pp_long_bg %d: %d %s\n", a.lbg, st, out.c_str());
+            CHECK(!complete(pp.port, prompt_ids(7, 12), 4).empty());   /* applied at the next step's release */
+            CHECK(get(pp.port, "/admin/fn4").find("\"pp_long_bg\": " + std::to_string(a.lbg)) != std::string::npos);
+        }
+        const std::vector<std::vector<int32_t>> got = split_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        const int lrc = pp.lead.finish(60), frc = pp.fol.finish(30);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!ref[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        /* the BGN line: 'lane L N' for every BG lane */
+        std::vector<long long> by((size_t)a.lanes, -1);
+        std::string line;
+        if (const size_t at = llog.rfind(kLine); at != std::string::npos) {
+            line = llog.substr(at, llog.find('\n', at) - at);
+            for (int l = a.lanes - a.k; l < a.lanes; ++l)
+                if (const size_t p = line.find("lane " + std::to_string(l) + " "); p != std::string::npos)
+                    by[(size_t)l] = std::atoll(line.c_str() + p + 5 + std::to_string(l).size() + 1);
+        }
+        long long bg = -1;
+        if (const size_t at = llog.rfind("(RADIANCE_PP_BG_LANE, tp8 dev M8): "); at != std::string::npos)
+            bg = std::atoll(llog.c_str() + at + std::strlen("(RADIANCE_PP_BG_LANE, tp8 dev M8): "));
+        const bool on = a.lbg > 16384;
+        auto ecount = [](const std::string& s) {
+            size_t n = 0;
+            for (size_t at = 0; (at = s.find("\nE ", at)) != std::string::npos; ++at) ++n;
+            return n;
+        };
+        const size_t elines = ecount(llog) + ecount(flog);
+        fprintf(stderr, "    D137 %d lanes BG %d W(%s), pp_long_bg %d%s: %d of %zu requests differ; %lld newcomers lent whole; BGN line: %s; "
+                        "start line %s; %zu E lines; exits %d / %d\n", a.lanes, a.k, a.cut, a.lbg, a.post ? " POSTed" : " at start", differ,
+                ref.size(), bg, line.empty() ? "(none)" : line.substr(kLine.size()).c_str(),
+                llog.find("+ 16384 (tp8 loop D137, BGN)") != std::string::npos ? "named" : "not named", elines, lrc, frc);
+        if (differ || lrc || frc || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(lrc, 0);
+        CHECK_EQ(frc, 0);
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(!line.empty());
+        CHECK_EQ(line.find(on ? "; on now: pp_long_bg " : "; off now: pp_long_bg ") != std::string::npos, true);
+        CHECK_EQ(llog.find("+ 16384 (tp8 loop D137, BGN)") != std::string::npos, on && !a.post);   /* the start line: an env value only */
+        long long used = 0;
+        for (int l = a.lanes - a.k; l < a.lanes; ++l) {
+            CHECK(by[(size_t)l] >= 0);
+            if (l - (a.lanes - a.k) >= a.n) CHECK_EQ(by[(size_t)l], 0LL);   /* BGN: the BG lanes from N on took nothing */
+            else used += by[(size_t)l];
+        }
+        CHECK(used > 0);
+        CHECK(bg > 0);
+    }
+    /* the KL recording at 5 lanes BG 3 W(1,3) with BGN N 2 at start */
+    tiny::TempDir d("pp_d137_rec");
+    const std::string rec = record_single(d / "single", { "--max-num-seqs", "8" });
+    REQUIRE(!rec.empty());
+    const std::string out = d / "pp-5-1,3-bgn";
+    const std::vector<std::string> shp = { "--max-num-seqs", "8", "--pp-lanes", "5" };
+    const std::vector<std::string> renv = cat(kSplitEnv, { "RADIANCE_PP_BG_LANE=3", "RADIANCE_PP_LONG_BG=16386" });
+    const PipeRun pr = record_pipeline(out, "1,3", renv, shp, shp, renv);
+    std::string why;
+    const bool same = pr.leader == 0 && pr.follower == 0 && same_recording(rec, out, &why);
+    fprintf(stderr, "    D137 5 lanes BG 3 W(1,3) BGN N 2: KL recording %s (exits %d / %d)\n", same ? "identical" : why.c_str(), pr.leader,
+            pr.follower);
+    if (!same) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(pr.llog).c_str(), tail(pr.flog).c_str());
+    CHECK_EQ(pr.leader, 0);
+    CHECK_EQ(pr.follower, 0);
+    CHECK(same);
+}
+
 /* tp8 loop D62 (fn4 pp_bg_split = core switch 112, the leader's lanes): RADIANCE_PP_BG_SPLIT in process, + 2 = cut a BG newcomer
  * only where both BG lanes are idle. Two BG lanes (RADIANCE_PP_BG_LANE=2) at 3 lanes W(0,2) and 4 lanes W(1,3) (the wrap-around
  * cut), one start each: split_set under pp_bg_split 2, then 1, then 0 (POST /admin/fn4) -- every request's tokens are one

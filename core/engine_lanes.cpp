@@ -1267,6 +1267,13 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
     if (lanes_.lane_rows_m() > 0)   /* tp8 loop D47b */
         RAD_INFO("two-node pipeline: a decode lane's rows (RADIANCE_PP_LANE_ROWS=%lld, tp8 loop D47b) turned away %lld lends over the run",
                  (long long)lanes_.lane_rows_m(), (long long)lanes_.lane_rows_kept());
+    if (lanes_.bg_lane() >= 0 && (lanes_.bgn_seen() || std::getenv("RADIANCE_PP_BGN_TEST_LINE"))) {   /* tp8 loop D137 (lever BGN) */
+        const std::vector<int64_t> by = lanes_.lane_lends();
+        std::string per;
+        for (int l = lanes_.bg_lane(); l < (int)by.size(); ++l) per += fmt("%slane %d %lld", per.empty() ? "" : ", ", l, (long long)by[(size_t)l]);
+        RAD_INFO("two-node pipeline: lever BGN (fn4 pp_long_bg + 16384, tp8 loop D137; %s now: pp_long_bg %d): lends each BG lane took over "
+                 "the run: %s", fn4::long_bg_bgn(fn4::pp_long_bg()) ? "on" : "off", fn4::pp_long_bg(), per.c_str());
+    }
     if (lanes_.bg_lane() >= 0)
         RAD_INFO("two-node pipeline: BG lane(s) from %d (RADIANCE_PP_BG_LANE, tp8 dev M8): %lld newcomers lent whole beside decode "
                  "rows (%lld rows; %lld of them in two pieces on the 512 grid, RADIANCE_PP_BG_SPLIT / pp_bg_split; %lld whole for want "
