@@ -1004,6 +1004,19 @@ int rad_expert_prefetch(RadCtx* c, const RadPrefetchNext* next, rad_buf h, int64
 int rad_expert_prefetch_mark(RadCtx* c);
 /* Ahead of `layer`'s routed GEMMs, on every routed layer of every pass. */
 int rad_expert_prefetch_step(RadCtx* c, int layer);
+/* rad_expert_prefetch for a next layer whose router is not a softmax over a bf16 projection: how that
+ * router chooses -- top_k of score(logit) + correction[e] -- and how its projection is stored. The
+ * prediction ranks as the router does; the copies and table patches are rad_expert_prefetch's (exact:
+ * a copy holds its pool slot's bytes). A plugin resolves it weakly: a core without it keeps the plugin
+ * loadable, and the layer then gets no prediction. */
+enum { RAD_XP_SCORE_SOFTMAX = 0, RAD_XP_SCORE_SIGMOID = 1, RAD_XP_SCORE_SQRTSOFTPLUS = 2 };
+typedef struct RadPrefetchScore {
+    rad_weight correction;   /* f32 [n_expert] added to the score for the choice; 0 for none */
+    int32_t    score;        /* RAD_XP_SCORE_* */
+    int32_t    router_f32;   /* the projection is f32 [n_expert, n_embd]; 0: bf16 */
+} RadPrefetchScore;
+int rad_expert_prefetch_scored(RadCtx* c, const RadPrefetchNext* next, const RadPrefetchScore* score, rad_buf h,
+                               int64_t r0, int64_t rows, int64_t n_embd);
 
 /* A weight's pointer, for the rare plugin-private kernel invoked outside the op vocabulary. Waits
  * on the mover. The weight may move afterwards, so the pointer is valid only within one issue. */

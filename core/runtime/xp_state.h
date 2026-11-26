@@ -44,13 +44,16 @@ struct XpState {
     RadEvent     tail   = nullptr;     /* the pass start waits for the stream's work of the last */
     RadEvent     sync   = nullptr;     /* the router input's readiness, where a ride is refused */
     bool         tail_live = false;
-    char*        ring   = nullptr;     /* uncached: kXpGroups x kXpSlots slots of `slot` bytes */
+    char*        ring   = nullptr;     /* uncached: kXpGroups x nslots slots of `slot` bytes */
+    int          nslots = kXpSlots;    /* copies a layer (xp_slots: RADIANCE_XP_SLOTS) */
+    int          max_rows = kXpRows;   /* the widest pass predicted for (xp_rows: RADIANCE_XP_ROWS) */
+    bool         log_windows = false;  /* RADIANCE_XP_LOG=1: a line each judged window (the share of copies used) */
     uint64_t     slot   = 0;
     XpPools      pools{};
-    XpRec*       rec    = nullptr;     /* [kXpGroups][kXpSlots] */
+    XpRec*       rec    = nullptr;     /* [kXpGroups][kXpSlotsMax] */
     int32_t*     nrec   = nullptr;     /* [kXpGroups] */
     XpBox*       box    = nullptr;     /* [kXpGroups], pinned host */
-    uint32_t*    done   = nullptr;     /* [kXpGroups], pinned host: the last request whose copies landed */
+    uint32_t*    done   = nullptr;     /* [kXpGroups][kXpSlotsMax], pinned host: per copy, the last request whose copy landed */
     XpStats*     stats  = nullptr;     /* device */
     XpStats*     stats_h = nullptr;    /* pinned host, read at the end */
     float*       logits = nullptr;     /* [kXpGroups][kXpMaxRows][kXpMaxNe] */

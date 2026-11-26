@@ -337,7 +337,8 @@ public:
      * calls are no-ops. */
     void xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n);
     void xp_close();
-    int  xp_predict(const RadPrefetchNext* next, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd);
+    int  xp_predict(const RadPrefetchNext* next, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd,
+                    const RadPrefetchScore* score = nullptr);
     int  xp_mark();
     int  xp_step(int layer);
     /* Drain, do not sample. `next_histogram` returns the oldest bank holding a landed histogram
@@ -546,6 +547,7 @@ private:
     /* A prefetch call (Ctx::xp_predict), run again where the pass made it. */
     struct TapeXp {
         RadPrefetchNext next{};
+        RadPrefetchScore sc{};     /* score.score 0 and no correction: rad_expert_prefetch's softmax */
         rad_buf         h = 0;
         int64_t         r0 = 0, rows = 0, n_embd = 0;
     };
@@ -775,7 +777,8 @@ private:
     void xp_serve(XpState& x);
     void xp_judge(XpState& x);
     bool xp_bind(XpLayer& L, int layer);
-    int  xp_predict_run(const RadPrefetchNext& next, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd);
+    int  xp_predict_run(const RadPrefetchNext& next, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd,
+                        const RadPrefetchScore& sc);
     int  xp_mark_run();
     int  xp_step_run(int layer);
 
