@@ -143,6 +143,34 @@ public:
     /* Per step, before release: whether the next step continues a prompt in a pass this stager
      * arms for, so this step's trunk pass stages that pass's first layers. */
     void set_next_prefill(bool more) { next_prefill_ = more; }
+
+    /* ---- lever EKP (tp8 loop D148, DECODE round 120): the early layers KEPT across unarmed passes ----------------
+     *
+     * Today an unarmed trunk pass (every decode pass) withdraws the early layers a pass's end staged: their units go
+     * home and the copies are dropped. On the pair's leader every BG newcomer's tail stages the next prompt pass's
+     * first layers and a decode lane's head comes next, so the copies are always dropped and the next BG head copies
+     * the same layers again (MXFP4 START 39: 64 of 64 tails, 0.58 GiB a rank each, 0 adopted). With `mode` 1 an
+     * unarmed pass publishes the early units home (so nothing it issues reads the copies) but keeps the copies in the
+     * ring; the next armed pass at the same ring publishes them at the copies again in begin_pass (before its tables
+     * are written, as today's kept layers are) and adopts them at its first op if it starts at the first routed layer
+     * (else withdraws them, as today). The ring must not be lent meanwhile: drop_early() before any loan of the region
+     * grows (Engine::arena_tick). Placement only: an armed pass reads the pool's bytes from copies, as it would from
+     * its own. 0 (default): today's rule exactly. Per step, before release, like set_next_prefill. */
+    void set_keep_early(int mode) { keep_early_ = mode == 1 ? 1 : 0; }
+    int  keep_early() const { return keep_early_; }
+    /* Withdraws kept early layers (none: nothing); counted as dropped for the loan. Rank thread parked. */
+    void drop_early();
+    bool has_early() const { return n_early_ > 0; }
+    /* Lever EKP's counters (cumulative, every mode): early staging made (passes / layers / bytes), adopted by an
+     * armed pass (passes / layers), kept across an unarmed pass (passes), withdrawn by an unarmed pass (mode 0), by
+     * an armed pass not starting at the first routed layer, by a ring move, by drop_early. */
+    struct EarlyStats {
+        int64_t made = 0, made_layers = 0, made_bytes = 0, adopted = 0, adopted_layers = 0, kept = 0;
+        int64_t drop_unarmed = 0, drop_armed = 0, drop_rebase = 0, drop_loan = 0;
+    };
+    const EarlyStats& early_stats() const { return es_; }
+    /* One line of EarlyStats (log only), on `rank`. */
+    std::string early_text(int rank) const;
     /* Per step, before release (lever PSK design 2, Engine::psk_release): the first model layer the trunk pass issues no
      * op of. Its routed layers from there on are not staged, and the next pass's first layers are paced on the last ones
      * the pass runs. INT32_MAX (the default, and every pass the plugin does not plan): every layer, as before. */
@@ -278,6 +306,10 @@ private:
         bool     read = false;
         bool     retired = false;              /* its units are published at their pool slots */
         std::vector<int32_t> staged;
+        /* Lever EKP: each staged unit's copy address (staged's order), and whether the units are published home
+         * while the copies stay (an early layer kept across an unarmed pass). */
+        std::vector<char*>   dst;
+        bool     hidden = false;
     };
     /* More places than a two-share ring can hold at the smallest per-layer share; a full table
      * only stops copies running further ahead. */
@@ -316,6 +348,11 @@ private:
     int32_t  next_ = 0;                /* the next layer to stage this pass */
     /* The next trunk pass's first layers, staged at this pass's end: layers [0, n_early_). */
     int32_t  n_early_ = 0;
+    /* Lever EKP: set_keep_early's mode and the counters. */
+    int      keep_early_ = 0;
+    EarlyStats es_;
+    void     hide_early();
+    int64_t  early_bytes() const;
 
     /* Lever SA: the next pass's set_short, this pass's (taken at begin_pass), the stamps (by plan unit: the last
      * recorded step that routed it, -1 never), each layer's units by expert, the recent recorded steps (newest last). */
