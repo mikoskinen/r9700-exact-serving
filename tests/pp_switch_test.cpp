@@ -1311,11 +1311,19 @@ TEST(stage_noyield_follows_the_leaders_request_after_pp_lbp) {
     CHECK(!fn4::sched_switch(i));
     REQUIRE(std::getenv("RADIANCE_STAGE_NOYIELD") == nullptr);
     std::string e;
-    for (int v : { 0, 1 }) CHECK(fn4::check("stage_noyield", v, &e));
-    for (int v : { 2, -1, 4096 }) {
+    for (int v : { 0, 1, 2, 3, 4, 5 }) CHECK(fn4::check("stage_noyield", v, &e));   /* + 2 x M: lever EKP (tp8 loop D148) */
+    for (int v : { 6, -1, 4096 }) {
         CHECK(!fn4::check("stage_noyield", v, &e));
         CHECK(e.find("stage_noyield takes 0 (today) or 1") != std::string::npos);
+        CHECK(e.find("lever EKP") != std::string::npos);
     }
+    /* the two fields: SNY's bit, EKP's mode */
+    for (int v = 0; v <= 5; ++v) {
+        CHECK_EQ(fn4::stage_noyield_sny(v), v & 1);
+        CHECK_EQ(fn4::stage_noyield_ekp(v), v >> 1);
+    }
+    CHECK_EQ(fn4::stage_noyield_sny(-1), 0);
+    CHECK_EQ(fn4::stage_noyield_ekp(-1), 0);
     CHECK(fn4::check("bogus_stage_noyield", 1, &e) == false);
     CHECK(e.find("stage_noyield") != std::string::npos);   /* the unknown-switch reason lists it */
     CHECK_EQ(fn4::stage_noyield(), 0);
@@ -1346,9 +1354,14 @@ TEST(stage_noyield_follows_the_leaders_request_after_pp_lbp) {
     CHECK(fn4::request("stage_noyield", 1, &why));   /* the leader's request path */
     (void)fn4::apply_pending(3, sw);
     CHECK_EQ(fn4::stage_noyield(), 1);
-    CHECK(!fn4::request("stage_noyield", 2, &why));
-    CHECK(fn4::request("stage_noyield", 0, &why));
+    CHECK(!fn4::request("stage_noyield", 6, &why));
+    CHECK(fn4::request("stage_noyield", 4, &why));   /* lever EKP mode 2, SNY off */
     (void)fn4::apply_pending(4, sw);
+    CHECK_EQ(fn4::stage_noyield(), 4);
+    CHECK_EQ(fn4::stage_noyield_sny(fn4::stage_noyield()), 0);
+    CHECK_EQ(fn4::stage_noyield_ekp(fn4::stage_noyield()), 2);
+    CHECK(fn4::request("stage_noyield", 0, &why));
+    (void)fn4::apply_pending(5, sw);
     CHECK_EQ(fn4::stage_noyield(), 0);
 }
 
