@@ -608,11 +608,16 @@ int env_pp_lbp() {
     return env;
 }
 
-/* tp8 loop R107 (lever SNY): RADIANCE_STAGE_NOYIELD at start, 1 = on (anything else, or unset, is 0 = today). */
+/* tp8 loop R107 (lever SNY): RADIANCE_STAGE_NOYIELD at start, 1 = on (anything else, or unset, is 0 = today); tp8 loop D154 (lever
+ * FSA): 8 .. 13 too (the switch's FSA values: + 8 on 0 .. 5); 2 .. 5 stay 0 here as before (EKP's start form is
+ * RADIANCE_STAGE_KEEP_EARLY). */
 int env_stage_noyield() {
     static const int env = [] {
         const char* e = std::getenv("RADIANCE_STAGE_NOYIELD");
-        return e && e[0] == '1' && e[1] == 0 ? 1 : 0;
+        if (e && e[0] == '1' && e[1] == 0) return 1;
+        char* end = nullptr;
+        const long v = e && *e ? std::strtol(e, &end, 10) : 0;
+        return end && !*end && v >= 8 && v <= 13 && stage_noyield_ok((int)v) ? (int)v : 0;
     }();
     return env;
 }
@@ -2428,11 +2433,15 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kStageNoyield) {      /* tp8 loop R107 SNY: each node's own, read at every armed stager pass */
-        if (v < 0 || v > 5) {      /* + 2 x M: lever EKP's mode M (tp8 loop D148, DECODE round 120) */
+        /* + 2 x M: lever EKP's mode M (tp8 loop D148, DECODE round 120); + 8: lever FSA (tp8 loop D154, DECODE round 124) */
+        if (!stage_noyield_ok(v)) {
             if (err) *err = "stage_noyield takes 0 (today) or 1 (lever SNY, tp8 loop R107: in a pass the prefill stager armed, a "
                             "collective takes no link hold, so the stager's copy lists never pause while it runs; set on both nodes), "
                             "+ 2 x M for lever EKP's mode M 1 / 2 (tp8 loop D148: the early layers kept across decode passes / and "
-                            "across the leader's tail parts; RADIANCE_STAGE_KEEP_EARLY's modes, in process): 0 .. 5";
+                            "across the leader's tail parts; RADIANCE_STAGE_KEEP_EARLY's modes, in process): 0 .. 5; each + 8 for "
+                            "lever FSA (tp8 loop D154: a pipeline follower's BG newcomer body run in segments arms the prefill "
+                            "stager at lever SA's place and keeps the layers it staged ahead across the passes between its "
+                            "segments; the follower acts on it, the leader ignores it): 8 .. 13";
             return false;
         }
         return true;

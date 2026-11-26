@@ -2626,13 +2626,26 @@ int Engine::pp_node_idle_open(std::unique_ptr<PpNodeIdle>* own) {
 /* tp8 loop R109 (lever FAL, engine.h): a follower pass takes the leader's arena rule (Engine::arena_step's level, its loan taken
  * back first); with `stage`, the level's ring arms the prefill stager as a leader's full-plan or span-level step would (no lever
  * SA / SP pick, no next-step early layers: the follower does not know the next frame). Every rank thread is parked. */
-int Engine::fol_arena_step(const RadBatch* b, bool stage) {
+int Engine::fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id, bool fsa_more) {
     if (arena_rows_.size() <= 1 || !b) return RAD_OK;
     int64_t need = b->enc ? INT64_MAX : std::max<int64_t>(b->n_tok, (int64_t)b->n_seq * (1 + std::max(cfg_.n_spec, 0)));
     if (!b->enc && arena_dec_max_ > 0) need = std::max<int64_t>(need, arena_dec_max_);   /* the leader's decode rung (arena_d0 0) */
     const int level = arena_level(need);
     const uint64_t now = rad_mono_ns();
     arena_last_ = arena_rows_[(size_t)level];
+    /* lever FSA (tp8 loop D154): a segment of a split pass arms at lever SA's place -- at the span's shared level or below it (a
+     * BG newcomer of 867 .. 1,024 rows runs at the level under the span's), with SA set up on every rank (else the segments read
+     * their pooled experts in place, as today); the stager arms it below its size rule (set_cont) */
+    /* its loan stops below lever SA's place whatever its level (a level below the span's lends that place too) */
+    size_t span_k = 0;
+    for (size_t k = 1; k < arena_rows_.size(); ++k)
+        if (arena_rows_[k] == arena_span_rows_) span_k = k;
+    bool fsa = fsa_id > 0 && sa_capable_ && level != 0 && arena_span_rows_ > 0 && span_k > 0 && arena_last_ <= arena_span_rows_ &&
+               !ranks_.empty();
+    for (auto& r : ranks_) fsa = fsa && span_k < r->arena_lent_sa.size() && (size_t)level < r->arena_lent.size();
+    /* lever FSA: a pass whose level's buffers reach the held ring (any level above the span's shared one) waits on the held
+     * copies and withdraws them first (a decode pass between the segments never does: its buffers end below the ring) */
+    const bool above_span = arena_span_rows_ > 0 && arena_last_ > arena_span_rows_;
     /* lever ALH (tp8 loop D151): a follower's passes carry no prompt plan, so a FULL-PLAN pass (a long prompt's chunk: level 0) stands
      * for a continuing prompt and keeps today's hold; a smaller one (a BG newcomer's body, <= the span level) takes fn4 arena_hold */
     if (arena_last_ >= arena_floor_) {
@@ -2644,8 +2657,19 @@ int Engine::fol_arena_step(const RadBatch* b, bool stage) {
     ++fola_passes_;
     if (level != 0) ++fola_small_;
     bool armed = false;
+    if (fsa) {
+        fsa_last_ns_ = now;
+        ++fsa_segs_;
+        if (fsa_id != fsa_last_id_) { ++fsa_passes_; fsa_last_id_ = fsa_id; }
+    }
     for (auto& r : ranks_) {
-        const int64_t allow = r->arena_lent[(size_t)level];
+        if (above_span && r->stager.has_held()) {
+            RAD_TRY(rad_dev_set(r->device));
+            r->stager.drop_held(r->ctx.stream(), false);
+            if (r->index == 0) ++fsa_level_drops_;
+        }
+        const int64_t allow = fsa ? std::min(r->arena_lent[(size_t)level], r->arena_lent_sa[span_k])
+                                  : r->arena_lent[(size_t)level];
         if (r->mover.loan(Mover::kLendArena) > allow || r->mover.loan_held(Mover::kLendArena) > allow) {
             RAD_TRY(rad_dev_set(r->device));
             const int st = r->mover.reclaim(Mover::kLendArena, allow, &r->heat);
@@ -2657,14 +2681,16 @@ int Engine::fol_arena_step(const RadBatch* b, bool stage) {
             if (r->index == 0) ++fola_reclaims_;
         }
         RAD_TRY(r->ctx.set_level(level));
-        char* const ring = !stage ? nullptr
+        char* const ring = fsa ? r->stager.ring_low()   /* lever FSA: lever SA's place (the span level's own, else SA's) */
+                         : !stage ? nullptr
                          : level == 0 ? r->stager.ring_full()
                          : arena_last_ == arena_span_rows_ && r->arena_low_off >= 0 ? r->stager.ring_low() : nullptr;
         r->stager.set_ring(ring);
-        r->stager.set_short(false, 0);
+        r->stager.set_short(fsa, 0);   /* lever FSA: counted as lever SA's short passes, every pooled unit copied */
         r->stager.set_full(level == 0 && ring != nullptr, 0, false);
         r->stager.set_next_prefill(false);
-        if (r->index == 0 && ring && r->stager.enabled() && b->n_tok >= r->stager.min_rows()) armed = true;
+        r->stager.set_cont(fsa ? fsa_id : 0, fsa && fsa_more);   /* lever FSA (tp8 loop D154); 0 = today */
+        if (r->index == 0 && ring && r->stager.enabled() && (b->n_tok >= r->stager.min_rows() || fsa)) armed = true;
     }
     if (armed) ++fola_armed_;
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
@@ -2696,6 +2722,11 @@ void Engine::fola_line(const char* when) {
              (long long)fola_reclaims_, (long long)fola_armed_, (long long)fola_ticks_, humanb(r0.mover.loan(a)).c_str(),
              (long long)ls.covered[a], (long long)ls.held[a], (unsigned long long)ls.fills[a],
              (unsigned long long)ls.drop_recall[a]);
+    /* lever FSA (tp8 loop D154): once it armed a segment (log only) */
+    if (fsa_segs_ > 0 && r0.stager.enabled())
+        RAD_INFO("follower arena (lever FSA, fn4 stage_noyield + 8, tp8 loop D154) %s: %lld split passes armed at lever SA's place "
+                 "(%lld segments), %lld passes whose level reached the held ring; %s", when, (long long)fsa_passes_,
+                 (long long)fsa_segs_, (long long)fsa_level_drops_, r0.stager.fsa_text(r0.index).c_str());
 }
 
 int Engine::follower_loop() {
@@ -3411,6 +3442,12 @@ int Engine::follower_loop() {
             NiBg(PpNodeIdle* p, bool on) : n(p && on && p->split ? p : nullptr) { if (n) ++n->bg_depth; }
             ~NiBg() { if (n) --n->bg_depth; }
         } ni_bg(pp_ni_, seg_bg >= 0 && lane >= seg_bg && !cold_bg);   /* tp8 loop P58: a lone cold prompt's chunk is no BG work */
+        /* tp8 loop D154 (lever FSA, fn4 stage_noyield + 8, read once a split pass): a lone prefill pass run in segments under
+         * RADIANCE_PP_FOL_ARENA=3 is one split pass for the stager (fol_arena_step arms each segment at lever SA's place where
+         * its level allows); 0 = today: its segments read their pooled experts in place */
+        const int64_t fsa_id = (fola_ & 3) == 3 && split && parts.size() > 1 && b->phase == RAD_PHASE_PREFILL &&
+                                       b->n_tok_decode == 0 && fn4::stage_noyield_fsa(fn4::stage_noyield())
+                                   ? ++fsa_seq_ : 0;
         for (size_t k = 0; k < parts.size(); ++k) {
             if (k > 0 && fel) {
                 /* Lever FEL: no other frame between the two segments; PRB's leave (+ the cone fill) now, every rank parked with
@@ -3471,8 +3508,9 @@ int Engine::follower_loop() {
             /* tp8 loop R109 (lever FAL): this part's arena level (a pass between segments may have taken another); the stager
              * only for a lone prefill pass run whole */
             if (fola_ & 1) {
+                /* lever FEL's two segments run unarmed (!fel); lever FSA's fsa_id is 0 for them (a FEL pass is not `split`) */
                 const bool stage = (fola_ & 2) && !split && !fel && b->phase == RAD_PHASE_PREFILL && b->n_tok_decode == 0;
-                if (const int fa = fol_arena_step(b, stage); fa < 0) {
+                if (const int fa = fol_arena_step(b, stage, fsa_id, k + 1 < parts.size()); fa < 0) {
                     pp_link_->fail(fmt("the follower could not set step %d's arena level: %s", sstep, rad_strerror(fa)));
                     return fail_loop(fa);
                 }
@@ -3513,6 +3551,14 @@ int Engine::follower_loop() {
             if (st < 0) break;
         }
         pp_set_pass(lane, RAD_PP_PART_WHOLE);
+        /* lever FSA (tp8 loop D154): nothing stays held past its split pass (its last segment retires everything; a pass that
+         * stopped early leaves the ring here) */
+        if (fsa_id > 0)
+            for (auto& r : ranks_)
+                if (r->stager.has_held()) {
+                    (void)rad_dev_set(r->device);
+                    r->stager.drop_held(r->ctx.stream(), false);
+                }
         if (split) ++seg_passes;
         if (pfs) pff->seg_end(seg_between - pfs_between0);
         if (pfl && !pfs) pff->end();

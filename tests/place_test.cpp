@@ -4691,6 +4691,257 @@ TEST(the_stager_ring_laps_without_overwriting_a_published_layer) {
     rad_stream_destroy(compute);
 }
 
+/* tp8 loop D154 (lever FSA, fn4 stage_noyield + 8, DECODE round 124): a split pass's segments share one walk. Six layers, a ring of
+ * 3.5 of the heaviest, the pass in three segments of two layers (ops [0, 5), [5, 9), [9, 13): embed + layers 0-1, 2-3, 4-5), each
+ * its own begin_pass / end_pass under set_cont(7, more), an UNARMED pass (no ring) between them. Claims: (1) at every op the
+ * layers published at copies do not overlap, and at a layer's first op every pooled unit of it is at a copy holding the pool's
+ * bytes, every earlier layer home; (2) a segment's end leaves every pooled unit home (the layers it read retired, the ones staged
+ * ahead HELD: hidden, has_held), so the unarmed pass between sees only pool addresses, and it neither withdraws nor copies;
+ * (3) the next segment publishes the held layers at their copies again (before its first op) and the split pass copies each
+ * layer ONCE (mover stage_layers 6), where today's per-segment rule (set_cont(0): every armed segment retires all at its end)
+ * copies the layers it staged ahead again in the next segment; (4) the last segment (more false) leaves nothing held; (5)
+ * another armed pass (id 8), a ring move, drop_held (with the compute stream's wait) each withdraw held places, every unit home;
+ * (6) id 0 = today's rule exactly (no hold); (7) a split pass's segment arms below min_rows, no other pass does. Placement only: the
+ * same bytes from a copy or in place. */
+TEST(fsa_the_stager_holds_a_split_passes_ahead_layers_across_the_passes_between_its_segments) {
+    Fixture f;
+    const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {emb}, false);
+    constexpr int kL = 6, kE = 8;
+    std::vector<std::vector<rad_weight>> lw(kL);
+    for (int l = 0; l < kL; ++l)
+        for (int e = 0; e < kE; ++e)
+            lw[(size_t)l].push_back(f.weight("blk." + std::to_string(l) + ".ffn_gate_exps." +
+                                             std::to_string(e) + ".weight", 1 * MiB,
+                                             RAD_ACCESS_CONDITIONAL, l, e));
+    for (int l = 0; l < kL; ++l) {
+        f.op("attn" + std::to_string(l), {}, false);
+        f.op("moe" + std::to_string(l), lw[(size_t)l], false);
+    }
+    Config cfg = base_config();
+    cfg.placement = "expert_tiered";
+    cfg.vram_weights_mib = 16;
+    cfg.host_pool_mib = 128;
+    Plan plan;
+    PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+    CHECK_OK(Planner(in).plan(&plan));
+    REQUIRE(plan.dynamic);
+
+    Mover m;
+    MoverConfig mc;
+    CHECK_OK(m.init(f.prog, plan, mc));
+    RadStream compute = nullptr;
+    CHECK_OK(rad_stream_create(&compute, 0));
+    CHECK_OK(m.bind_compute_stream(compute));
+
+    std::vector<std::vector<rad_weight>> pw(kL);
+    int64_t most = 0;
+    const int64_t each = align_up(1 * MiB, RAD_ALIGN_UNIT);
+    for (int l = 0; l < kL; ++l) {
+        for (rad_weight w : lw[(size_t)l])
+            if (plan.weight[w].tier == Tier::HostPinned) pw[(size_t)l].push_back(w);
+        REQUIRE(!pw[(size_t)l].empty());
+        most = std::max(most, each * (int64_t)pw[(size_t)l].size());
+    }
+    std::vector<void*> home(f.prog.weights.size(), nullptr);
+    for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w)
+        home[w] = m.residency()->lookup(w)->ptr;
+
+    const int64_t ring = most * 7 / 2 / (2 * RAD_ALIGN_UNIT) * (2 * RAD_ALIGN_UNIT);
+    std::vector<char> region((size_t)(2 * ring));
+    char* const low = region.data() + ring;   /* the ring's other place (lever SA's, at the span's shared level) */
+    PrefillStager st;
+    CHECK_OK(st.init(f.prog, plan, &m, region.data(), low, ring, 64));
+    REQUIRE(st.enabled());
+    REQUIRE(st.ring_bytes() == ring);
+
+    auto in_place = [&](rad_weight w, const char* base) {
+        const char* p = (const char*)m.residency()->lookup(w)->ptr;
+        return p >= base && p < base + ring;
+    };
+    auto all_home = [&]() {
+        for (int l = 0; l < kL; ++l)
+            for (rad_weight w : pw[(size_t)l])
+                if (m.residency()->lookup(w)->ptr != home[w]) return false;
+        return true;
+    };
+    auto published = [&](const char* base, std::vector<int>* ls) {
+        std::vector<std::pair<const char*, const char*>> spans;
+        ls->clear();
+        for (int l = 0; l < kL; ++l) {
+            bool any = false;
+            for (rad_weight w : pw[(size_t)l])
+                if (in_place(w, base)) {
+                    const char* p = (const char*)m.residency()->lookup(w)->ptr;
+                    spans.emplace_back(p, p + f.prog.weights[w].logical_bytes);
+                    any = true;
+                }
+            if (any) ls->push_back(l);
+        }
+        std::sort(spans.begin(), spans.end());
+        for (size_t i = 1; i < spans.size(); ++i)
+            if (spans[i].first < spans[i - 1].second) return false;
+        return true;
+    };
+    const int seg_ops[4] = { 0, 5, 9, 13 };
+    RadBatch b{};
+    b.n_tok = 128;
+    RadBatch d{};   /* a decode pass between the segments */
+    d.n_tok = 8;
+    bool held_seen = false;
+    std::vector<int> ls;
+    /* one segment's ops, the claims of (1) at each */
+    auto run_seg = [&](int s, const char* base) {
+        for (int h = seg_ops[s]; h < seg_ops[s + 1]; ++h) {
+            bool resync = false;
+            CHECK_OK(st.before_op(h, compute, &resync));
+            CHECK(published(base, &ls));
+            if (h >= 2 && h % 2 == 0) {
+                const int l = (h - 2) / 2;
+                for (int k = 0; k < l; ++k)
+                    for (rad_weight w : pw[(size_t)k]) CHECK(!in_place(w, base));
+                CHECK_OK(rad_stream_sync(m.transfer_stream()));
+                for (rad_weight w : pw[(size_t)l]) {
+                    CHECK(in_place(w, base));
+                    CHECK(std::memcmp(m.residency()->lookup(w)->ptr, home[w], (size_t)f.prog.weights[w].logical_bytes) == 0);
+                }
+            }
+            CHECK_OK(st.after_op(h, compute));
+        }
+    };
+    /* the split pass under FSA (id 7), at the ring's place `base`, an unarmed pass after every segment but the last */
+    auto split_pass = [&](char* ringp, int64_t id) {
+        for (int s = 0; s < 3; ++s) {
+            st.set_ring(ringp);
+            st.set_cont(id, s < 2);
+            CHECK(st.begin_pass(&b));
+            run_seg(s, ringp);
+            CHECK_OK(st.end_pass(compute));
+            CHECK(all_home());                      /* (2): nothing published at a copy past a segment's end */
+            if (s < 2 && id > 0) {
+                held_seen = held_seen || st.has_held();
+                st.set_ring(nullptr);
+                st.set_cont(0, false);
+                const int64_t ub = st.fsa_stats().unarmed_between;
+                const uint64_t sl = m.stats().stage_layers;
+                CHECK(!st.begin_pass(&d));          /* the pass between: unarmed, the held places untouched */
+                CHECK(all_home());
+                CHECK_EQ(st.fsa_stats().unarmed_between, ub + (st.has_held() ? 1 : 0));
+                CHECK_EQ(m.stats().stage_layers, sl);
+            }
+        }
+        CHECK(!st.has_held());                      /* (4) */
+    };
+
+    /* (3) FSA: each layer copied once over the three segments */
+    const uint64_t s0 = m.stats().stage_layers;
+    split_pass(low, 7);
+    CHECK(held_seen);
+    CHECK_EQ(m.stats().stage_layers, s0 + (uint64_t)kL);
+    CHECK(st.fsa_stats().segs == 3);
+    CHECK(st.fsa_stats().holds >= 1);
+    CHECK_EQ(st.fsa_stats().resumed, st.fsa_stats().holds);
+    CHECK(st.fsa_stats().resumed_units > 0);
+    CHECK_EQ(st.fsa_stats().drop_other + st.fsa_stats().drop_rebase + st.fsa_stats().drop_level + st.fsa_stats().drop_loan,
+             (int64_t)0);
+    const uint64_t fsa_copies = m.stats().stage_layers - s0;
+
+    /* (6) id 0, today's per-segment rule on the same segments: the layers staged ahead go home at each end and are copied again */
+    const uint64_t s1 = m.stats().stage_layers;
+    held_seen = false;
+    const PrefillStager::FsaStats before = st.fsa_stats();
+    split_pass(low, 0);
+    CHECK(!held_seen);
+    CHECK_EQ(st.fsa_stats().holds, before.holds);
+    CHECK(m.stats().stage_layers - s1 > fsa_copies);
+    std::printf("    FSA: a 6-layer split pass in 3 segments copies %llu layers held across the passes between, %llu without\n",
+                (unsigned long long)fsa_copies, (unsigned long long)(m.stats().stage_layers - s1));
+
+    /* (5) withdrawals: another armed pass (id 8) after a hold, a ring move, drop_held */
+    auto hold_first = [&](char* ringp) {
+        st.set_ring(ringp);
+        st.set_cont(7, true);
+        CHECK(st.begin_pass(&b));
+        run_seg(0, ringp);
+        CHECK_OK(st.end_pass(compute));
+        CHECK(st.has_held());
+        CHECK(all_home());
+    };
+    hold_first(low);
+    {
+        const int64_t dro = st.fsa_stats().drop_other;
+        st.set_ring(low);
+        st.set_cont(8, false);                       /* not the held pass's continuation */
+        CHECK(st.begin_pass(&b));
+        CHECK(!st.has_held());
+        CHECK_EQ(st.fsa_stats().drop_other, dro + 1);
+        CHECK(all_home());
+        run_seg(0, low);                             /* starts over at layer 0 */
+        CHECK_OK(st.end_pass(compute));
+        CHECK(all_home());
+    }
+    hold_first(low);
+    {
+        const int64_t drr = st.fsa_stats().drop_rebase;
+        st.set_ring(st.ring_full());                 /* the same id at the other place: a ring move */
+        st.set_cont(7, false);
+        CHECK(st.begin_pass(&b));
+        CHECK(!st.has_held());
+        CHECK_EQ(st.fsa_stats().drop_rebase, drr + 1);
+        run_seg(0, st.ring_full());
+        CHECK_OK(st.end_pass(compute));
+        CHECK(all_home());
+    }
+    hold_first(low);
+    {
+        const int64_t drl = st.fsa_stats().drop_level, drn = st.fsa_stats().drop_loan;
+        st.drop_held(compute, false);
+        CHECK(!st.has_held());
+        CHECK_EQ(st.fsa_stats().drop_level, drl + 1);
+        st.drop_held(compute, true);                 /* nothing held: nothing counted */
+        CHECK_EQ(st.fsa_stats().drop_loan, drn);
+        CHECK(all_home());
+        /* the next armed pass of the old id starts over: nothing held to resume */
+        const int64_t rs = st.fsa_stats().resumed;
+        st.set_ring(low);
+        st.set_cont(7, false);
+        CHECK(st.begin_pass(&b));
+        CHECK_EQ(st.fsa_stats().resumed, rs);
+        run_seg(0, low);
+        CHECK_OK(st.end_pass(compute));
+        CHECK(all_home());
+    }
+    hold_first(low);
+    {
+        const int64_t drn = st.fsa_stats().drop_loan;
+        st.drop_held(nullptr, true);                 /* a loan of the region (Engine::arena_tick) */
+        CHECK(!st.has_held());
+        CHECK_EQ(st.fsa_stats().drop_loan, drn + 1);
+    }
+    /* a split pass's segment arms below the stager's size rule (the engine put its ring where no level lends it); any other pass
+     * of those rows does not */
+    {
+        RadBatch sm{};
+        sm.n_tok = 32;                               /* < min_rows 64 */
+        st.set_ring(low);
+        st.set_cont(0, false);
+        CHECK(!st.begin_pass(&sm));
+        st.set_ring(low);
+        st.set_cont(9, false);
+        CHECK(st.begin_pass(&sm));
+        run_seg(0, low);
+        CHECK_OK(st.end_pass(compute));
+        CHECK(all_home());
+        CHECK(!st.has_held());
+    }
+    CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
+    const std::string t = st.fsa_text(0);
+    CHECK(t.find("lever FSA, tp8 loop D154") != std::string::npos);
+    std::printf("    %s\n", t.c_str());
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    rad_stream_destroy(compute);
+}
+
 /* The next step's first layers and the draft head. Six trunk layers plus a declared draft head's
  * seventh, which is never staged. When the next step continues with a prompt, a pass's end stages
  * the next trunk pass's first PrefillStager::lead() layers; a draft pass in between neither arms

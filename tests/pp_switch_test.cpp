@@ -1365,6 +1365,57 @@ TEST(stage_noyield_follows_the_leaders_request_after_pp_lbp) {
     CHECK_EQ(fn4::stage_noyield(), 0);
 }
 
+/* tp8 loop D154 (lever FSA in process, DECODE round 124): stage_noyield + 8 -- the same switch (132, a follower switch), bit 3 beside
+ * SNY's bit 0 and EKP's mode (bits 1-2): 0 .. 5 and 8 .. 13 taken, 6 / 7 / 14 / 15 / 16 / -1 refused by name (the reason names FSA);
+ * the three fields read apart (sny / ekp of v + 8 = of v; fsa 1 exactly on 8 .. 13); every value taken before keeps its answer; the
+ * follower takes 9 (FSA + SNY) from the leader's handover and the leader's request path takes 8; 0 clears it. */
+TEST(stage_noyield_fsa_bit_rides_beside_sny_and_ekp) {
+    const int i = fn4::switch_index("stage_noyield");
+    REQUIRE(i == (int)fn4::kStageNoyield);
+    CHECK(fn4::follower_switch(i));
+    std::string e;
+    for (int v : { 0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13 }) CHECK(fn4::check("stage_noyield", v, &e));
+    for (int v : { 6, 7, 14, 15, 16, 24, -1, -8, 4096 }) {
+        CHECK(!fn4::check("stage_noyield", v, &e));
+        CHECK(e.find("stage_noyield takes 0 (today) or 1") != std::string::npos);
+        CHECK(e.find("lever FSA (tp8 loop D154") != std::string::npos);
+        CHECK(e.find(": 8 .. 13") != std::string::npos);
+    }
+    for (int v = -1; v <= 16; ++v) CHECK_EQ(fn4::stage_noyield_ok(v), (v >= 0 && v <= 5) || (v >= 8 && v <= 13));
+    for (int v = 0; v <= 5; ++v) {
+        CHECK_EQ(fn4::stage_noyield_fsa(v), 0);                    /* every value taken before: no FSA, the same fields */
+        CHECK_EQ(fn4::stage_noyield_fsa(v + 8), 1);
+        CHECK_EQ(fn4::stage_noyield_sny(v + 8), fn4::stage_noyield_sny(v));
+        CHECK_EQ(fn4::stage_noyield_ekp(v + 8), fn4::stage_noyield_ekp(v));
+    }
+    CHECK_EQ(fn4::stage_noyield_fsa(-1), 0);
+    CHECK_EQ(fn4::stage_noyield_fsa(-8), 0);
+    std::vector<uint32_t> count(fn4::kSwitches, 0), taken(fn4::kSwitches, 0);
+    std::vector<int32_t> value(fn4::kSwitches, 0);
+    std::vector<std::string> skipped;
+    int sw[fn4::kSwitches];
+    count[(size_t)i] = 11;
+    value[(size_t)i] = 9;
+    CHECK_EQ(fn4::follow(count.data(), value.data(), fn4::kSwitches, taken.data(), &skipped), 1);   /* the follower takes FSA + SNY */
+    CHECK(skipped.empty());
+    (void)fn4::apply_pending(11, sw);
+    CHECK_EQ(fn4::stage_noyield(), 9);
+    CHECK_EQ(fn4::stage_noyield_fsa(fn4::stage_noyield()), 1);
+    CHECK_EQ(fn4::stage_noyield_sny(fn4::stage_noyield()), 1);
+    CHECK_EQ(fn4::stage_noyield_ekp(fn4::stage_noyield()), 0);
+    CHECK(fn4::state_json().find("\"stage_noyield\": 9") != std::string::npos);
+    std::string why;
+    CHECK(!fn4::request("stage_noyield", 7, &why));
+    CHECK(fn4::request("stage_noyield", 8, &why));   /* the leader's request path: FSA alone */
+    (void)fn4::apply_pending(12, sw);
+    CHECK_EQ(fn4::stage_noyield(), 8);
+    CHECK_EQ(fn4::stage_noyield_sny(fn4::stage_noyield()), 0);
+    CHECK(fn4::request("stage_noyield", 0, &why));
+    (void)fn4::apply_pending(13, sw);
+    CHECK_EQ(fn4::stage_noyield(), 0);
+    CHECK_EQ(fn4::stage_noyield_fsa(fn4::stage_noyield()), 0);
+}
+
 /* tp8 loop D151 (lever ALH in process, DECODE round 122): arena_hold is switch 133, after stage_noyield, the last; each node's own arena
  * (a follower switch, handed over like stage_noyield: the follower's lever FAL arena; not a scheduler switch); 0 .. 60000 taken, -1 / 60001 refused by name; unset it is 0
  * (today: the start's RADIANCE_ARENA_HOLD_MS, else 2000 ms); the leader's request sets it and 0 clears it. The floor rule

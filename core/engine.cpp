@@ -2823,14 +2823,25 @@ void Engine::arena_tick(uint64_t now_ns) {
         arena_floor_ns_ = now_ns;
     }
     const int level = arena_level(arena_floor_);
+    /* Lever FSA (tp8 loop D154; a pipeline follower under fn4 stage_noyield + 8): within the hold after its last armed segment the
+     * loan regrows only to lever SA's at the span's level, so a stretch of BG newcomers keeps the ring's place unlent instead of a
+     * recall (both streams drained) and a regrow (the slab's fills over the link) a newcomer; 0 (never armed): today's rule */
+    size_t span_k = 0;
+    if (fsa_last_ns_ != 0 && now_ns - fsa_last_ns_ <= fn4::alh_hold_ns(fn4::arena_hold(), false, arena_hold_ns()))
+        for (size_t k = 1; k < arena_rows_.size(); ++k)
+            if (arena_rows_[k] == arena_span_rows_) span_k = k;
     for (auto& r : ranks_) {
-        const int64_t want = r->arena_lent[(size_t)level];
+        int64_t want = r->arena_lent[(size_t)level];
+        if (span_k > 0 && span_k < r->arena_lent_sa.size()) want = std::min(want, r->arena_lent_sa[span_k]);
         if (want <= r->mover.loan(Mover::kLendArena)) continue;
         if (rad_dev_set(r->device) < 0) continue;
         if (r.get() == ranks_[0].get()) ++alh_regrows_;   /* lever ALH's line (tp8 loop D151) */
         /* Lever EKP (tp8 loop D148): kept early layers leave the ring before the loan can place slab units there (every
          * rank thread is parked; the lend's copies queue behind the early ones on the mover's stream) */
         if (r->stager.keep_early() != 0 && r->stager.has_early()) r->stager.drop_early();   /* modes 1 AND 2 (tp8 loop D151 fix) */
+        /* Lever FSA (tp8 loop D154): a split pass's held places likewise (none outside its segments: the follower ticks after
+         * whole frames; the lend's copies queue behind the held ones on the mover's stream, and nothing reads them) */
+        if (r->stager.has_held()) r->stager.drop_held(nullptr, true);
         (void)r->mover.set_loan(Mover::kLendArena, want);
     }
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);

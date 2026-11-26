@@ -1618,6 +1618,14 @@ int  pp_prb_x();
 /* tp8 loop D148 (lever EKP in process): stage_noyield's value = SNY's bit 0 + 2 x EKP's mode (0 .. 2) */
 inline int stage_noyield_sny(int v) { return v > 0 ? v & 1 : 0; }
 inline int stage_noyield_ekp(int v) { return v > 0 ? (v >> 1) & 3 : 0; }
+/* tp8 loop D154 (lever FSA in process, DECODE round 124): stage_noyield + 8 -- a pipeline FOLLOWER's lone prefill pass run in
+ * segments (a BG newcomer's body under RADIANCE_PP_SEG_LAYERS, other lanes' decode passes between its segments) arms the prefill
+ * stager at lever SA's place (its level's SA loan, Engine::fol_arena_step, RADIANCE_PP_FOL_ARENA=3) and keeps the layers it staged
+ * ahead across the passes between (PrefillStager::set_cont), so their copies cross the link while those passes run. The leader
+ * ignores the bit (its newcomer heads arm through stage_short). 0 = today; the SNY / EKP bits keep their meaning beside it. */
+inline int stage_noyield_fsa(int v) { return v > 0 ? (v >> 3) & 1 : 0; }
+/* stage_noyield's values: SNY bit 0 + 2 x EKP mode (0 .. 2) = 0 .. 5, each + 8 for FSA */
+inline bool stage_noyield_ok(int v) { return v >= 0 && v <= 13 && (v & 7) <= 5; }
 /* tp8 loop D151 (arena_hold, lever ALH): the switch once set, else RADIANCE_ARENA_ALH_MS at start (H 1 .. 60000; anything else 0) --
  * 0 = today: the start's RADIANCE_ARENA_HOLD_MS, else 2000 ms. */
 int  arena_hold();
