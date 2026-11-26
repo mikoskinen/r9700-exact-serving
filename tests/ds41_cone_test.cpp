@@ -1121,6 +1121,41 @@ TEST(pf_layers_reads_a_leaders_cold_prompt_body_and_last_two_chunks) {
     CHECK(!a.open());
 }
 
+/* prefill15 T4 (RADIANCE_DS41_PF_CHUNKS=1 -> Acc::set_chunks): off = the two lines of the test above, byte for byte; on = the same two
+ * lines first, then the first chunk / the third-last chunk by layer (a / b, ms) and every chunk's ms by position */
+TEST(pf_chunks_prints_the_first_and_third_last_chunk_and_every_chunks_ms_only_when_set) {
+    const int64_t P[5] = { 0, 2048, 4096, 6144, 8192 };
+    auto head = [&](int i) { return pfl_rec(P[i], 2048, i == 0 ? 3.0f : 1.0f, 0, 9, i == 0 ? 20.0f : 12.0f); };
+    auto tail = [&](int i) { return pfl_rec(P[i], 2048, 0.0f, 32, 39, i == 4 ? 5.0f : 0.25f); };
+    const std::vector<ds41pfl::Rec> recs = { head(0), head(1), tail(0), head(2), tail(1), head(3), tail(2), head(4), tail(3), tail(4) };
+    std::vector<std::string> off, on;
+    for (int k = 0; k < 2; ++k) {
+        ds41pfl::Acc a(8192, 128);
+        if (k == 1) a.set_chunks(true);
+        for (const ds41pfl::Rec& r : recs) CHECK(a.add(r).empty());
+        (k == 0 ? off : on) = a.flush();
+    }
+    CHECK_EQ(off.size(), (size_t)2);
+    CHECK_EQ(on.size(), (size_t)4);
+    if (off.size() == 2 && on.size() == 4) {
+        CHECK_EQ(on[0], off[0]);   /* the body line and the last two chunks' line are the same with T4 on */
+        CHECK_EQ(on[1], off[1]);
+        CHECK(has(on[2], "prompt of 10240 rows, chunks (RADIANCE_DS41_PF_CHUNKS): the first chunk 2048@0 / the third-last 2048@4096: "
+                         "ms by layer (a / b): pre 3.00 / 1.00, 0 20.00 / 12.00, "));
+        CHECK(has(on[2], ", 32 0.25 / 0.25, "));
+        CHECK(has(on[2], "; sums 205.0 / 123.0 ms"));   /* 3 + 10 x 20 + 8 x 0.25 / 1 + 10 x 12 + 8 x 0.25 */
+        CHECK(has(on[3], "ms a chunk by position (pre + layers, its records summed): 0 205.00, 2048 123.00, 4096 123.00, 6144 123.00, "
+                         "8192 161.00"));   /* the last: 1 + 120 + 8 x 5 */
+    }
+    /* three chunks: no third-last apart from the last two -- the first alone (b = 0 @ -1) */
+    ds41pfl::Acc c(4096, 128);
+    c.set_chunks(true);
+    for (int i = 0; i < 3; ++i) CHECK(c.add(pfl_rec(P[i], 2048, 0.0f, 10, 11, 4.0f)).empty());
+    const std::vector<std::string> o3 = c.flush();
+    CHECK_EQ(o3.size(), (size_t)4);
+    if (o3.size() == 4) CHECK(has(o3[2], "the first chunk 2048@0 / the third-last 0@-1: ms by layer (a / b): pre 0.00 / 0.00, 10 4.00 / 0.00"));
+}
+
 TEST(pf_layers_groups_follower_segments_and_short_prompts) {
     ds41pfl::Acc a(8192, 2);
     /* a follower pass in two layer segments ([10, 21), [21, 32)) is one chunk, not two prompts */
