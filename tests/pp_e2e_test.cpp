@@ -11250,11 +11250,13 @@ TEST(d56_long_prompts_over_the_pools_free_share_beside_decoders_serve_one_proces
     }
     fprintf(stderr, "    D56 preemptions, all arms: %lld; the lane arms by form: default %lld, pub2+hold %lld, lane-room %lld, room+pub %lld, "
                     "posted 1 %lld, all+srf2 %lld\n", pre_all, pre_form[0], pre_form[1], pre_form[2], pre_form[3], pre_form[4], pre_form[5]);
-    /* the lever's own quantity, over the three lane arms: four runs read default + pub 13 / 19 / 27 vs lane-room + room+pub 6 / 8 / 7 */
-    if (!only) {
-        CHECK(pre_form[2] + pre_form[3] < pre_form[0] + pre_form[1]);
-        CHECK(pre_form[4] < pre_form[0]);   /* the switch POSTed in process acts as the start env does */
-    }
+    /* the lever's own quantity, over the three lane arms: four runs read default + pub 13 / 19 / 27 vs lane-room + room+pub 6 / 8 / 7.
+     * The POSTed arm (form 4) is read here, not claimed against the default arm (DECODE round 114, FINDINGS DECODE NOTE 03:54 26.11.):
+     * over 7 runs the default arm's count was 4 / 5 / 12 / 5 / 17 / 15 / 15 (two modes: one lane's timing), lane-room 4-5, posted
+     * 3-6, so 'posted < default' failed whenever the default landed low (3 of 7) -- a count of timing, never a token. The POSTed
+     * switch's own claims above are timing-free (200, GET 1, the scheduler's 'from here' line); its decisions = the start env's,
+     * decision for decision, are sched_test d56_lane_room_counts_every_lanes_runners_at_admission's mid-run form. */
+    if (!only) CHECK(pre_form[2] + pre_form[3] < pre_form[0] + pre_form[1]);
 }
 
 /* tp8 loop D56b: the same long-prompt set under KV pressure on the DSpark-DRAFTED fixture (D38a's WorldDs, 3 speculative tokens):

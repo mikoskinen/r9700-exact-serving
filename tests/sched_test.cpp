@@ -19656,14 +19656,17 @@ TEST(d57_reading_the_holds_scan_beside_decoders) {
  * after A's first chunk. Unset: lane 1's gate counts only lane 1's runners (none), admits B beside A's unfinished prompt, both run out and one is
  * preempted by recompute (the negative control: preemptions > 0). Set: B waits until A's rest and its own fit together -- here
  * until A finishes -- and nothing is preempted. Both finish with all 20 tokens in every arm; with the newcomer split on, A's
- * pieces run in lane 1's steps too (a no-harm arm: A's prompt is done before B is asked, either way). */
+ * pieces run in lane 1's steps too (a no-harm arm: A's prompt is done before B is asked, either way).
+ * DECODE round 114 (FINDINGS DECODE NOTE 03:54 26.11.): a third form, the switch set IN PROCESS mid-run (fn4 request + apply, the
+ * POST's path) after the start and after A's first chunk, just before B arrives -- the deterministic form of pp_e2e d56's
+ * 'the switch POSTed in process acts as the start env does' (that case's preemption counts are timing's). */
 TEST(d56_lane_room_counts_every_lanes_runners_at_admission) {
     struct Out { long long pre = -1; int finished = 0; int64_t b_at = -1; };
-    auto run = [](bool room, bool split) {
+    auto run = [](bool room, bool split, bool mid = false) {
         Out o;
         Lanes L;
         L.room_gate = true;
-        CHECK(DstSwitches::set("sched_lane_room", room ? 1 : 0));
+        CHECK(DstSwitches::set("sched_lane_room", room && !mid ? 1 : 0));
         struct Off { ~Off() { DstSwitches::set("sched_lane_room", 0); } } off;
         const int rc = L.start(2);
         if (rc != RAD_OK) return o;
@@ -19682,6 +19685,11 @@ TEST(d56_lane_room_counts_every_lanes_runners_at_admission) {
                 }
                 if (L.commit(l, 7) != RAD_OK) return o;
             }
+            if (round == 0 && mid) {   /* the POSTed form: off until here, set after A's first chunk committed */
+                CHECK_EQ(fn4::sched_lane_room(), 0);
+                CHECK(DstSwitches::set("sched_lane_room", room ? 1 : 0));
+                CHECK_EQ(fn4::sched_lane_room(), room ? 1 : 0);
+            }
             if (round == 0) b = L.submit(1, 200, 20, 5000);
             const Request* ra = L.req(0, a);
             const Request* rb = b ? L.req(1, b) : nullptr;
@@ -19698,10 +19706,12 @@ TEST(d56_lane_room_counts_every_lanes_runners_at_admission) {
         return o;
     };
     for (const bool split : { false, true }) {
-        const Out off = run(false, split), on = run(true, split);
+        const Out off = run(false, split), on = run(true, split), mid = run(true, split, true), mid0 = run(false, split, true);
         fprintf(stderr, "    split %s: sched_lane_room 0 %lld preemption(s), %d of 2 finished (B first planned with A at %lld); 1 %lld preemption(s), "
-                        "%d of 2 finished (B first planned with A at %lld)\n",
-                split ? "on " : "off", off.pre, off.finished, (long long)off.b_at, on.pre, on.finished, (long long)on.b_at);
+                        "%d of 2 finished (B first planned with A at %lld); 1 set mid-run %lld preemption(s), %d of 2 finished (B at %lld); "
+                        "0 set mid-run %lld preemption(s)\n",
+                split ? "on " : "off", off.pre, off.finished, (long long)off.b_at, on.pre, on.finished, (long long)on.b_at, mid.pre,
+                mid.finished, (long long)mid.b_at, mid0.pre);
         /* the negative control (split off): the lane-local gate admits B beside A's unfinished prompt; split on, A's pieces run in
          * both lanes and its prompt is done before B's gate is asked (no preemption either way: a no-harm arm) */
         if (!split) { CHECK(off.pre > 0); CHECK(off.b_at >= 0 && off.b_at < 200); }
@@ -19709,6 +19719,12 @@ TEST(d56_lane_room_counts_every_lanes_runners_at_admission) {
         CHECK_EQ(on.pre, 0);
         CHECK_EQ(on.finished, 2);
         CHECK(on.b_at < 0 || on.b_at >= 200);   /* B never runs beside A's unfinished prompt */
+        /* set in process mid-run = set at the start, decision for decision; 0 set mid-run = the default's (the control) */
+        CHECK_EQ(mid.pre, on.pre);
+        CHECK_EQ(mid.finished, 2);
+        CHECK_EQ(mid.b_at, on.b_at);
+        CHECK_EQ(mid0.pre, off.pre);
+        CHECK_EQ(mid0.b_at, off.b_at);
     }
 }
 
