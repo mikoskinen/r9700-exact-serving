@@ -210,6 +210,10 @@ struct Module {
     hsa_executable_t exec[kMaxDevices] = {};
     bool        loaded[kMaxDevices] = {};
     std::string load_err[kMaxDevices];
+    /* lever COU (tp8 loop D165; log only): a kernel of this module launched on the card (its first-launch resolve), and the
+     * preload left it unloaded there (RADIANCE_AQL_PRELOAD_SKIP) */
+    std::atomic<bool> used[kMaxDevices] = {};
+    bool        skipped[kMaxDevices] = {};
 };
 
 struct Func {
@@ -829,7 +833,12 @@ KernelRec* resolve(Func* fn, int ord) {
     }
     if (first_load) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load).count();
-        if (ms >= 1000.0)
+        if (m->skipped[ord])   /* lever COU (tp8 loop D165): a module the preload left unloaded is used after all */
+            RAD_WARN("device: card %d: kernel %s launched from a module RADIANCE_AQL_PRELOAD_SKIP left unloaded at start (key "
+                     "%012llx, %s of code); it loaded now in %.0f ms -- that key does not belong in this form's list (lever COU, tp8 "
+                     "loop D165)", ord, fn->name.c_str(), (unsigned long long)code_key(im->co, im->size),
+                     humanb((int64_t)im->size).c_str(), ms);
+        else if (ms >= 1000.0)
             RAD_WARN("device: card %d: the code object holding kernel %s took %.0f ms to load at that kernel's first launch "
                      "(the module's first use on this card; RADIANCE_AQL_PRELOAD=1 loads every module at start, tp8 loop F24)",
                      ord, fn->name.c_str(), ms);
@@ -913,6 +922,8 @@ KernelRec* kernel_for(const void* stub, int ord, std::string* why) {
     if (!fn) { *why = "the kernel was never registered with HIP"; return nullptr; }
     KernelRec* k = resolve(fn, ord);
     if (!k) { *why = fn->name + ": " + fn->err[ord]; return nullptr; }
+    /* lever COU (tp8 loop D165; log only): a launch on this card looked its kernel up (once a thread and kernel: the cache) */
+    if (fn->mod && ord >= 0 && ord < kMaxDevices) fn->mod->used[ord].store(true, std::memory_order_relaxed);
     c = { stub, ord, k };
     return k;
 }
@@ -4953,10 +4964,41 @@ size_t aql_code_registered(void) { return a_code_mark(); }
 
 /* tp8 loop F24: every registered fat binary's code object on card `device` now, as its first launch would load it (resolve ->
  * module_load: the same image choice, the same executable), so that no module is loaded while the engine serves. */
+/* Lever COU (tp8 loop D165): RADIANCE_AQL_PRELOAD_SKIP's keys, read once (the text, or the file an '@' names); the words that
+ * are not keys warned about once. */
+static const std::vector<uint64_t>& preload_skip_set() {
+    static const std::vector<uint64_t> keys = [] {
+        std::vector<uint64_t> k;
+        const char* e = std::getenv("RADIANCE_AQL_PRELOAD_SKIP");
+        if (!e || !*e) return k;
+        std::string text = e;
+        if (text[0] == '@') {
+            FILE* f = std::fopen(text.c_str() + 1, "rb");
+            if (!f) {
+                RAD_WARN("RADIANCE_AQL_PRELOAD_SKIP=%s: the file cannot be read; every module is preloaded (lever COU, tp8 loop D165)", e);
+                return k;
+            }
+            text.clear();
+            char buf[4096];
+            size_t n;
+            while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, n);
+            std::fclose(f);
+        }
+        std::string bad;
+        k = aql::preload_skip_keys(text, &bad);
+        if (!bad.empty())
+            RAD_WARN("RADIANCE_AQL_PRELOAD_SKIP: '%s' %s not a module key (1-12 hex digits); ignored (lever COU, tp8 loop D165)",
+                     bad.c_str(), bad.find(' ') == std::string::npos ? "is" : "are");
+        return k;
+    }();
+    return keys;
+}
+
 int aql_code_preload(int device, AqlPreload* out) {
     using namespace aql;
     if (out) *out = AqlPreload{};
     if (!G().ok || device < 0 || (size_t)device >= G().dev.size()) return RAD_E_UNSUPPORTED;
+    const std::vector<uint64_t>& skip = preload_skip_set();
     std::vector<Module*> mods;
     {
         Registry& r = reg();
@@ -4983,10 +5025,20 @@ int aql_code_preload(int device, AqlPreload* out) {
             }
         }
         if (!im.co) { ++p.none; continue; }   /* nothing for this card: its first launch reports it, as before */
+        if (!skip.empty()) {   /* lever COU (tp8 loop D165): a named module stays unloaded; its first launch loads it */
+            const uint64_t key = code_key(im.co, im.size);
+            if (std::find(skip.begin(), skip.end(), key) != skip.end()) {
+                m->skipped[device] = true;
+                ++p.skipped;
+                p.skipped_bytes += (int64_t)im.size;
+                continue;
+            }
+        }
         std::string why;
         if (module_load(m, device, im, &why)) { ++p.loaded; p.bytes += (int64_t)im.size; }
         else ++p.failed;
     }
+    p.skip_keys = (int64_t)skip.size();
     p.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (out) *out = p;
     return RAD_OK;
@@ -5034,6 +5086,60 @@ int aql_code_resolve_all(int device, int64_t* resolved, int64_t* refused, double
     if (resolved) *resolved = ok;
     if (refused) *refused = no;
     if (ms) *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return RAD_OK;
+}
+
+/* Lever COU (tp8 loop D165; log only): card `device`'s modules by load and use (device.h). */
+int aql_code_use(int device, AqlCodeUse* out, std::vector<AqlModuleRef>* never) {
+    using namespace aql;
+    if (out) *out = AqlCodeUse{};
+    if (never) never->clear();
+    if (!G().ok || device < 0 || (size_t)device >= G().dev.size() || device >= kMaxDevices) return RAD_E_UNSUPPORTED;
+    const std::vector<std::string>& isas = G().dev[(size_t)device].isas;
+    if (isas.empty()) return RAD_E_UNSUPPORTED;
+    std::vector<Module*> mods;
+    {
+        Registry& r = reg();
+        std::lock_guard<std::mutex> lk(r.mu);
+        for (Module* m : r.order)
+            if (m && std::find(mods.begin(), mods.end(), m) == mods.end()) mods.push_back(m);
+        for (const auto& kv : r.by_handle)
+            if (kv.second && std::find(mods.begin(), mods.end(), kv.second) == mods.end()) mods.push_back(kv.second);
+    }
+    AqlCodeUse u;
+    for (Module* m : mods) {
+        std::lock_guard<std::mutex> lk(m->mu);
+        const bool used = m->used[device].load(std::memory_order_relaxed);
+        auto it = m->image.find(isas.front());
+        const ModuleImage* im = it != m->image.end() && it->second.co ? &it->second : nullptr;
+        const int64_t bytes = im ? (int64_t)im->size : 0;
+        if (m->skipped[device]) {
+            ++u.skipped;
+            u.skipped_bytes += bytes;
+            if (m->loaded[device]) ++u.skipped_late;
+        }
+        if (!m->loaded[device] || !m->load_err[device].empty() || !im) continue;
+        ++u.loaded;
+        u.loaded_bytes += bytes;
+        if (used) {
+            ++u.used;
+            u.used_bytes += bytes;
+        } else if (never) {
+            AqlModuleRef r;
+            r.key = code_key(im->co, im->size);
+            r.bytes = bytes;
+            for (const auto& kv : im->meta)
+                if (r.name.empty() || kv.first < r.name) r.name = kv.first;
+            if (r.name.size() > 3 && r.name.compare(r.name.size() - 3, 3, ".kd") == 0) r.name.resize(r.name.size() - 3);
+            if (r.name.size() > 64) r.name.resize(64);
+            never->push_back(std::move(r));
+        }
+    }
+    if (never)
+        std::sort(never->begin(), never->end(), [](const AqlModuleRef& a, const AqlModuleRef& b) {
+            return a.bytes != b.bytes ? a.bytes > b.bytes : a.key < b.key;
+        });
+    if (out) *out = u;
     return RAD_OK;
 }
 

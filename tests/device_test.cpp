@@ -2749,4 +2749,59 @@ TEST(xo_cut_moves_the_gate_up_jobs_end_to_the_next_64_kib_above_the_down_codes_a
     CHECK(split_n > 0 && whole_n > 0);
 }
 
+/* Lever COU (tp8 loop D165): a module's key is FNV-1a 64 of its code object's bytes cut to 48 bits -- the same bytes give the
+ * same key in every process (so a list read from one start's log names the same modules at the next), one byte changed gives
+ * another; RADIANCE_AQL_PRELOAD_SKIP's text gives its keys in order, each once, and names the words that are not keys. */
+TEST(cou_a_code_objects_key_is_its_bytes_hash_and_the_skip_list_parses_hex_keys_once) {
+    using rad::aql::code_key;
+    using rad::aql::preload_skip_keys;
+    std::vector<unsigned char> co(4096);
+    for (size_t i = 0; i < co.size(); ++i) co[i] = (unsigned char)(i * 131u + 7u);
+    const uint64_t k0 = code_key(co.data(), co.size());
+    CHECK_EQ(k0, code_key(co.data(), co.size()));
+    CHECK(k0 <= 0xffffffffffffull);
+    CHECK_EQ(code_key(nullptr, 0), 1469598103934665603ull & 0xffffffffffffull);   /* FNV's offset basis, cut */
+    co[2048] ^= 1;
+    CHECK(code_key(co.data(), co.size()) != k0);
+    co[2048] ^= 1;
+    CHECK_EQ(code_key(co.data(), co.size()), k0);
+    CHECK(code_key(co.data(), co.size() - 1) != k0);
+    /* 48 bits printed as 12 hex digits come back as the same key */
+    char hex[32];
+    std::snprintf(hex, sizeof hex, "%012llx", (unsigned long long)k0);
+    std::string bad;
+    std::vector<uint64_t> ks = preload_skip_keys(hex, &bad);
+    CHECK_EQ(ks.size(), (size_t)1);
+    CHECK_EQ(ks[0], k0);
+    CHECK(bad.empty());
+    /* separators, 0x, case, comments, a duplicate, words that are not keys */
+    ks = preload_skip_keys("0xABC,def 123\n# 777 is a comment\n\tdef, bad_word,1234567890abc,  ff#tail\r\n0x", &bad);
+    CHECK_EQ(ks.size(), (size_t)4);
+    CHECK_EQ(ks[0], (uint64_t)0xabc);
+    CHECK_EQ(ks[1], (uint64_t)0xdef);
+    CHECK_EQ(ks[2], (uint64_t)0x123);
+    CHECK_EQ(ks[3], (uint64_t)0xff);
+    CHECK(bad.find("bad_word") != std::string::npos);
+    CHECK(bad.find("1234567890abc") != std::string::npos);   /* 13 digits: more than a key holds */
+    CHECK(bad.find("0x") != std::string::npos);              /* a bare 0x is no key */
+    CHECK(bad.find("777") == std::string::npos);
+    ks = preload_skip_keys("", &bad);
+    CHECK(ks.empty());
+    CHECK(bad.empty());
+    ks = preload_skip_keys(" , ,\n", &bad);
+    CHECK(ks.empty());
+    CHECK(bad.empty());
+#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+    /* without the AQL backend there is nothing to count: the engine then says so once and prints no COU lines */
+    if (std::strcmp(rad::device_backend_name(), "aql") != 0) {
+        rad::AqlCodeUse u;
+        std::vector<rad::AqlModuleRef> nv;
+        nv.push_back(rad::AqlModuleRef{});
+        CHECK_EQ(rad::aql_code_use(0, &u, &nv), RAD_E_UNSUPPORTED);
+        CHECK(nv.empty());
+        CHECK_EQ(u.loaded, 0);
+    }
+#endif
+}
+
 RAD_TEST_MAIN_HOST_KARGS()

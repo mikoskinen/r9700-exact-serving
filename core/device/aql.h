@@ -297,6 +297,56 @@ inline bool ika_listed(const std::string& sym, const char* const* list, int n) {
  * 64 bytes apart, every block's arguments end by `rec_off` past its group's start and its record (`rec_bytes`) sits at its own
  * place + `rec_off`, so no block's arguments meet a record; a full group's successor starts past its last record. Returns the end
  * of the last record (0 for none). */
+/* Lever COU (tp8 loop D165): a module's key = FNV-1a 64 of its code object's bytes for the card's target, so the same library
+ * file gives the same key in every process, on every card of that target, on both nodes (printed and taken as 12 hex digits). */
+inline uint64_t code_key(const void* p, size_t n) {
+    const unsigned char* b = static_cast<const unsigned char*>(p);
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= b[i];
+        h *= 1099511628211ull;
+    }
+    return h & 0xffffffffffffull;
+}
+/* Lever COU: RADIANCE_AQL_PRELOAD_SKIP's text (or its @file's) -> keys, in order, each once: words of 1..12 hex digits (an optional
+ * 0x), separated by commas, spaces, tabs or newlines; '#' starts a comment to the line's end. `bad` gets the words that are not
+ * keys (space-separated); they are ignored. */
+inline std::vector<uint64_t> preload_skip_keys(const std::string& text, std::string* bad) {
+    std::vector<uint64_t> out;
+    if (bad) bad->clear();
+    size_t i = 0;
+    const size_t n = text.size();
+    while (i < n) {
+        const char c = text[i];
+        if (c == '#') {
+            while (i < n && text[i] != '\n') ++i;
+            continue;
+        }
+        if (c == ',' || c == ' ' || c == '\t' || c == '\n' || c == '\r') { ++i; continue; }
+        size_t j = i;
+        while (j < n && text[j] != ',' && text[j] != ' ' && text[j] != '\t' && text[j] != '\n' && text[j] != '\r' && text[j] != '#')
+            ++j;
+        std::string w = text.substr(i, j - i);
+        i = j;
+        std::string h = w.size() > 2 && w[0] == '0' && (w[1] == 'x' || w[1] == 'X') ? w.substr(2) : w;
+        bool ok = !h.empty() && h.size() <= 12;
+        uint64_t v = 0;
+        for (const char d : h) {
+            const int x = d >= '0' && d <= '9' ? d - '0' : d >= 'a' && d <= 'f' ? d - 'a' + 10 : d >= 'A' && d <= 'F' ? d - 'A' + 10 : -1;
+            if (x < 0) { ok = false; break; }
+            v = v << 4 | (uint64_t)x;
+        }
+        if (!ok) {
+            if (bad) *bad += (bad->empty() ? "" : " ") + w;
+            continue;
+        }
+        bool seen = false;
+        for (const uint64_t k : out) seen = seen || k == v;
+        if (!seen) out.push_back(v);
+    }
+    return out;
+}
+
 inline size_t cta_pack(const uint32_t* len, size_t n, size_t rec_off, size_t rec_bytes, size_t* off) {
     size_t g = 0, o = 0, end = 0;   /* the group's start, the next block's place in it */
     for (size_t i = 0; i < n; ++i) {

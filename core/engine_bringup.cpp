@@ -2305,6 +2305,80 @@ static constexpr int64_t kArenaGuard = 1ll << 20;
  * step is at most the shared size, and at this level the span's extra rows are lent.
  *
  * A refused level is simply dropped. */
+/* Lever COU (tp8 loop D165, RADIANCE_AQL_CODE_USE=1; log only): at most once a minute (arena_tick, both nodes), every card's
+ * code objects by load and use (aql_code_use) and, when it changed, the node's modules that no card here has launched a kernel
+ * of, as the RADIANCE_AQL_PRELOAD_SKIP value that would leave them unloaded at the next start of this form (per node: the leader
+ * runs the drafter and the head, the follower neither). A module none of whose kernels ran in the cells so far may still be
+ * needed by a cell not run yet: the list is a reading, and a skipped module that is used loads at its first launch and says so. */
+void Engine::cou_note(uint64_t now_ns) {
+#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+    if (cou_mode_ == 0) return;
+    if (cou_line_ns_ == 0) { cou_line_ns_ = now_ns; return; }
+    if (now_ns - cou_line_ns_ < 60ull * 1000000000ull) return;
+    cou_line_ns_ = now_ns;
+    cou_line("so far");
+#else
+    (void)now_ns;
+#endif
+}
+
+void Engine::cou_line(const char* when) {
+#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+    if (cou_mode_ == 0 || ranks_.empty()) return;
+    std::string cards;
+    std::map<uint64_t, std::pair<int, AqlModuleRef>> never;   /* key -> cards it is never-launched on, the module */
+    int ncards = 0;
+    for (auto& r : ranks_) {
+        AqlCodeUse u;
+        std::vector<AqlModuleRef> nv;
+        if (aql_code_use(r->device, &u, &nv) != RAD_OK) continue;
+        ++ncards;
+        cards += fmt("%scard %d: %lld loaded (%s), %lld launched a kernel (%s), %lld never (%s)", cards.empty() ? "" : "; ",
+                     r->device, (long long)u.loaded, humanb(u.loaded_bytes).c_str(), (long long)u.used, humanb(u.used_bytes).c_str(),
+                     (long long)(u.loaded - u.used), humanb(u.loaded_bytes - u.used_bytes).c_str());
+        if (u.skipped > 0)
+            cards += fmt(", %lld skipped at start (%s), %lld of them loaded since", (long long)u.skipped,
+                         humanb(u.skipped_bytes).c_str(), (long long)u.skipped_late);
+        for (AqlModuleRef& m : nv) {
+            auto it = never.find(m.key);
+            if (it == never.end()) never.emplace(m.key, std::make_pair(1, std::move(m)));
+            else ++it->second.first;
+        }
+    }
+    if (ncards == 0) return;
+    /* never launched on ANY card of this node (a module some card launched stays in the preload) */
+    std::vector<const AqlModuleRef*> all;
+    int64_t all_bytes = 0;
+    uint64_t sig = 1469598103934665603ull;
+    for (const auto& kv : never)
+        if (kv.second.first == ncards) {
+            all.push_back(&kv.second.second);
+            all_bytes += kv.second.second.bytes;
+            sig = (sig ^ kv.first) * 1099511628211ull;
+        }
+    std::sort(all.begin(), all.end(), [](const AqlModuleRef* a, const AqlModuleRef* b) {
+        return a->bytes != b->bytes ? a->bytes > b->bytes : a->key < b->key;
+    });
+    RAD_INFO("code objects (lever COU, RADIANCE_AQL_CODE_USE=1, tp8 loop D165) %s: %s; never launched on any of this node's %d "
+             "card(s): %lld module(s), %s a card", when, cards.c_str(), ncards, (long long)all.size(), humanb(all_bytes).c_str());
+    if (sig == cou_sig_) return;
+    cou_sig_ = sig;
+    std::string keys, named;
+    for (const AqlModuleRef* m : all) {
+        keys += fmt("%s%012llx", keys.empty() ? "" : ",", (unsigned long long)m->key);
+        named += fmt("%s%012llx %s %s", named.empty() ? "" : "; ", (unsigned long long)m->key, humanb(m->bytes).c_str(),
+                     m->name.c_str());
+    }
+    RAD_INFO("code objects (lever COU) %s: the modules no card of this node has launched a kernel of, by size: %s", when,
+             named.empty() ? "none" : named.c_str());
+    if (!keys.empty())
+        RAD_INFO("code objects (lever COU) %s: RADIANCE_AQL_PRELOAD_SKIP=%s (this node, %s a card; a reading of the cells so far)",
+                 when, keys.c_str(), humanb(all_bytes).c_str());
+#else
+    (void)when;
+#endif
+}
+
 void Engine::probe_arena_levels() {
     for (auto& r : ranks_) r->arena_levels.clear();
     RadArchProbe pb{};
@@ -2529,6 +2603,10 @@ int Engine::plan() {
             RAD_INFO("RADIANCE_AQL_PRELOAD=%s (tp8 loop F24): card %d: %lld module(s) loaded now (%s of code objects, %.0f ms), "
                      "%lld loaded before, %lld with no code for this card, %lld refused", pe, r->device, (long long)p.loaded,
                      humanb(p.bytes).c_str(), p.ms, (long long)p.already, (long long)p.none, (long long)p.failed);
+            if (p.skip_keys > 0)   /* lever COU (tp8 loop D165) */
+                RAD_INFO("RADIANCE_AQL_PRELOAD_SKIP (lever COU, tp8 loop D165): card %d: %lld module(s) left unloaded (%s of code "
+                         "objects) of the %lld key(s) given; a kernel of one loads it at its first launch and says so", r->device,
+                         (long long)p.skipped, humanb(p.skipped_bytes).c_str(), (long long)p.skip_keys);
             if (all) {
                 int64_t ok = 0, no = 0;
                 double ms = 0, ams = -1;
@@ -2536,6 +2614,25 @@ int Engine::plan() {
                 RAD_INFO("RADIANCE_AQL_PRELOAD=2 (tp8 loop P31): card %d: %lld kernel(s) resolved now (%.0f ms), %lld without "
                          "code for this card (their first launch reports it, as before); HIP's allocator's first use here %.1f ms",
                          r->device, (long long)ok, ms, (long long)no, ams);
+            }
+        }
+    }
+    /* Lever COU (tp8 loop D165): RADIANCE_AQL_CODE_USE=1 = every card's code objects by load and use, once a minute (cou_note);
+     * RADIANCE_AQL_PRELOAD_SKIP without the preload has nothing to skip */
+    {
+        const char* pe = std::getenv("RADIANCE_AQL_PRELOAD");
+        const bool pre = pe && (!std::strcmp(pe, "1") || !std::strcmp(pe, "2"));
+        if (const char* sk = std::getenv("RADIANCE_AQL_PRELOAD_SKIP"); sk && *sk && !pre)
+            RAD_WARN("RADIANCE_AQL_PRELOAD_SKIP is set without RADIANCE_AQL_PRELOAD=1 / 2: modules load at their first launch anyway, "
+                     "so there is nothing to skip (lever COU, tp8 loop D165)");
+        if (const char* cu = std::getenv("RADIANCE_AQL_CODE_USE"); cu && !std::strcmp(cu, "1") && !ranks_.empty()) {
+            AqlCodeUse u;
+            if (aql_code_use(ranks_[0]->device, &u, nullptr) == RAD_E_UNSUPPORTED) {
+                RAD_INFO("RADIANCE_AQL_CODE_USE=1: not the AQL backend here; nothing to count (lever COU, tp8 loop D165)");
+            } else {
+                cou_mode_ = 1;
+                RAD_INFO("RADIANCE_AQL_CODE_USE=1 (lever COU, tp8 loop D165; log only): every card's code objects by load and use "
+                         "once a minute while steps run%s", pre ? "" : " (no preload: only launched modules load)");
             }
         }
     }

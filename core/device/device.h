@@ -558,8 +558,26 @@ struct AqlPreload {
     int64_t loaded = 0, already = 0, none = 0, failed = 0;   /* modules: loaded now / before / no code for the card / refused */
     int64_t bytes = 0;                                       /* the code objects' bytes loaded now */
     double  ms = 0;
+    /* lever COU (tp8 loop D165): modules RADIANCE_AQL_PRELOAD_SKIP named and the preload left unloaded, their code bytes;
+     * `skip_keys` = how many keys the switch gave (a key no module here has is counted, not an error) */
+    int64_t skipped = 0, skipped_bytes = 0, skip_keys = 0;
 };
 int     aql_code_preload(int device, AqlPreload* out);
+/* Lever COU (tp8 loop D165, RADIANCE_AQL_CODE_USE=1; log only): card `device`'s loaded modules, the ones whose kernels have
+ * launched there (a first-launch resolve; aql_code_resolve_all's do not count), and those RADIANCE_AQL_PRELOAD_SKIP left
+ * unloaded at start (`skipped`; `skipped_late` of them loaded since, at a kernel's first launch). `never` (if given) gets the
+ * modules loaded on the card none of whose kernels launched there: key (rad::aql::code_key of the card's code object), its
+ * bytes and its first kernel's name, by bytes, largest first. RAD_E_UNSUPPORTED without the AQL backend. */
+struct AqlCodeUse {
+    int64_t loaded = 0, used = 0, skipped = 0, skipped_late = 0;
+    int64_t loaded_bytes = 0, used_bytes = 0, skipped_bytes = 0;
+};
+struct AqlModuleRef {
+    uint64_t    key = 0;
+    int64_t     bytes = 0;
+    std::string name;
+};
+int     aql_code_use(int device, AqlCodeUse* out, std::vector<AqlModuleRef>* never);
 /* tp8 loop P31 (RADIANCE_AQL_PRELOAD=2): every registered kernel resolved on `device` now (its first launch's lookup:
  * symbol, argument layout), after aql_code_preload, and HIP's allocator used once there (`alloc_ms`: its time, -1 = not
  * reached). RAD_E_UNSUPPORTED without the AQL backend. */
