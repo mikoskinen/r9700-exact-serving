@@ -1274,9 +1274,10 @@ static void q6il(const Plugin& pl, const char* tlist) {
              * per-slot chain re-reads its weights d times; the default >= 256 MiB is the cold rule) */
             const int nc_env = [] { const char* e = std::getenv("R4D_Q6IL_NC"); return e && *e ? std::atoi(e) : 0; }();
             const int NC = nc_env > 0 ? nc_env : (int)std::max<int64_t>(4, std::min<int64_t>(128, (int64_t)((256ull << 20) / wb) + 1));
-            /* R4D_Q6IL_WARM=1: the chain's NC launches all read copy 0 (the same weight back to back: L2 / MALL-resident after the
-             * first call when it fits) -- the launch count stays NC, so the per-call time is comparable with the cold chain */
-            const bool warm1 = [] { const char* e = std::getenv("R4D_Q6IL_WARM"); return e && e[0] == '1'; }();
+            /* R4D_Q6IL_WARM=k: the chain's NC launches cycle over k copies only (k = 1: the same weight back to back; k x the
+             * weight's bytes = the working set, L2 / MALL-resident when it fits) -- the launch count stays NC, so the per-call time
+             * is comparable with the cold chain (0 / unset: every launch its own copy) */
+            const int wk = [] { const char* e = std::getenv("R4D_Q6IL_WARM"); return e && *e ? std::atoi(e) : 0; }();
             std::vector<void*> cw, ci;
             for (int c = 0; c < NC; ++c) {
                 void* a = dalloc(wb); void* b = dalloc(wbi);
@@ -1312,7 +1313,7 @@ static void q6il(const Plugin& pl, const char* tlist) {
                             const bool il = (rep + arm) & 1;
                             st_ev_record(e0, nullptr);
                             for (int c = 0; c < NC; ++c)
-                                prc += (il ? launch(iln, ci[(size_t)(warm1 ? 0 : c)], hil.size(), rbi, M) : launch(nan_, cw[(size_t)(warm1 ? 0 : c)], hw.size(), rb, M)) != RAD_OK;
+                                prc += (il ? launch(iln, ci[(size_t)(wk > 0 ? c % wk : c)], hil.size(), rbi, M) : launch(nan_, cw[(size_t)(wk > 0 ? c % wk : c)], hw.size(), rb, M)) != RAD_OK;
                             st_ev_record(e1, nullptr);
                             st_ev_sync(e1);
                             float ms = 0;
