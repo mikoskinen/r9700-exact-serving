@@ -657,7 +657,7 @@ int env_pp_prb_x() {
         if (!e || !*e) return 0;
         char* end = nullptr;
         const long v = std::strtol(e, &end, 10);
-        return end && !*end && v >= 0 && v <= 32767 ? (int)v : 0;
+        return end && !*end && v >= 0 && v <= 65535 ? (int)v : 0;   /* tp8 loop P148: + 32768 (SSO) */
     }();
     return env;
 }
@@ -2442,8 +2442,8 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kPpPrbX) {            /* PREFILL TEAM 1126 PWD / PTU: each node's own, read at every weight wait / PRB release */
-        if (v < 0 || v > 32767) {
-            if (err) *err = "pp_prb_x takes 0 (today) .. 32767, bits: 1 (lever PWD: one stream wait a PRB layer event a lane), 2 (lever PTU on "
+        if (v < 0 || v > 65535) {
+            if (err) *err = "pp_prb_x takes 0 (today) .. 65535, bits: 1 (lever PWD: one stream wait a PRB layer event a lane), 2 (lever PTU on "
                             "the leader: body units that went back to the host while PRB holds the body are swapped in again), 4 (PTU on "
                             "the follower too), 8 (lever PEL on the leader: the body leaves behind the prompt's last head), 16 (lever TFL "
                             "with PEL: that leave also fills the tail layers' pooled units, swapped back after the tail), 32 (lever FPIE "
@@ -2460,7 +2460,9 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                             "never queue behind the prefill stager's lists and other transfer work; the shared stream waits for them), "
                             "16384 (lever PFR on the leader: a head release's swap -- ENTER, PIE's adopt top-up, PTU -- issues its copies "
                             "at the pass's first routed op, behind the token ops and layer 0's attention, not before them; a follower "
-                            "ignores it); set on both nodes";
+                            "ignores it), 32768 (lever SSO on the leader, tp8 loop P148: RADIANCE_PP_SPAN_SHORT acts as 0 -- a lone "
+                            "prompt of any length plans the pieces of the span plan an idle engine plans, not one checkpoint interval a "
+                            "piece; a follower ignores it); set on both nodes";
             return false;
         }
         return true;

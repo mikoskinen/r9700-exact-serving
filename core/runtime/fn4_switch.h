@@ -979,7 +979,13 @@
  *                   makes (PRB's ENTER, PIE's adopt top-up, PTU) issues its copies at the pass's first routed op instead of before
  *                   the pass, so the token ops and layer 0's attention run before the DMA engine takes the link (START 57: with the
  *                   copies at 24-26 GB/s right behind the gate the first chunk's token ops waited 34-164 ms = ~ the copies' time,
- *                   PF 'pre'; QUEUE P146). Unset = RADIANCE_PP_PRB_X at start (0 .. 32767).
+ *                   PF 'pre'; QUEUE P146). PREFILL round 118: 32768 = lever SSO on the LEADER (a follower ignores it):
+ *                   RADIANCE_PP_SPAN_SHORT acts as 0, so a lone prompt of any length plans the span plan's pieces an idle engine
+ *                   plans (SPAN_TAIL and the cone rules as without it) -- on the MXF pair the start's SPAN_SHORT 24576 runs the cold
+ *                   16k in 7 pieces of 2,048 (+ the joined end) where the span plan runs 5, and a leader head costs ~35 ms a piece
+ *                   whatever its rows (STARTs 61 / 65 / 97 PF lines; QUEUE P148); exact as SPAN_SHORT's cut is (every boundary the
+ *                   span plan's or an interval's). Read at every lone prefill piece's plan (Scheduler::lane_span_cut). Unset =
+ *                   RADIANCE_PP_PRB_X at start (0 .. 65535).
  *   pp_wait_steal  scheduler, the two-node LEADER (tp8 loop P65, lever WST; 121 here, after pp_long_bg): D = 1 .. 8 -- a decode
  *                   lane's plan first takes FRESH waiting requests (never planned, nothing looked up or held) from the other decode
  *                   lanes' queues while it has a free card for each and the two lanes' live counts (running + waiting) stay within D
@@ -1655,9 +1661,9 @@ inline int  lbp_cap(int v) { return v > 0 ? (v >> 3) & 3 : 0; }
  * unset, is 0 = today). Each node's own, read at every armed prefill-stager pass (Ctx::run_step): 1 = that pass's collectives take no
  * link hold, so the stager's copy lists never pause for them (stage_link_hold, runtime/stager.h). */
 int  stage_noyield();
-/* PREFILL TEAM 1126 build round 2 (pp_prb_x, levers PWD / PTU): the switch once set, else RADIANCE_PP_PRB_X at start (0 .. 32767: bits 1 PWD, 2 / 4 PTU, 8 PEL, 16 TFL, 32 FPIE, 64 / 128 / 256 FEL, 512 IFL, 1024 / 2048 FRL, 4096 FLH, 8192 PSS, 16384 PFR;
+/* PREFILL TEAM 1126 build round 2 (pp_prb_x, levers PWD / PTU): the switch once set, else RADIANCE_PP_PRB_X at start (0 .. 65535: bits 1 PWD, 2 / 4 PTU, 8 PEL, 16 TFL, 32 FPIE, 64 / 128 / 256 FEL, 512 IFL, 1024 / 2048 FRL, 4096 FLH, 8192 PSS, 16384 PFR, 32768 SSO;
  * anything else, or unset, is 0 = today); read at every weight wait (bit 1) and at every PRB release (bit 2: the leader's, bit 4: the
- * follower's; bit 32 at the follower's idle ticks, 64 / 128 / 256 / 1024 / 2048 / 4096 at its prompt's last pass, 512 at its idle entry). Values 0 .. 8191. */
+ * follower's; bit 32 at the follower's idle ticks, 64 / 128 / 256 / 1024 / 2048 / 4096 at its prompt's last pass, 512 at its idle entry; 32768 at the leader's every lone prefill piece's plan). */
 int  pp_prb_x();
 /* tp8 loop D148 (lever EKP in process): stage_noyield's value = SNY's bit 0 + 2 x EKP's mode (0 .. 2) */
 inline int stage_noyield_sny(int v) { return v > 0 ? v & 1 : 0; }

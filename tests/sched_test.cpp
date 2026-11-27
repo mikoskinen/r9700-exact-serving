@@ -16395,6 +16395,88 @@ TEST(lanes_cone1_joins_the_16k_cell_once_it_spans) {
     }
 }
 
+/* tp8 loop P148 (PREFILL round 118, lever SSO = fn4 pp_prb_x + 32768): the cards' cold 16k cell (span 2, span_min 8192, lever G 256 +
+ * sched_tail_inner 133664 = CONE1 2592 + its cut back, PSK 4) under the start's RADIANCE_PP_SPAN_SHORT=24576 runs 7 pieces (6 x 2,048 +
+ * the joined 3,489); with SPAN_SHORT 0 -- or 24576 + SSO in process, the same pieces -- it runs 5: at SPAN_TAIL 0 (the MXF pair's form)
+ * the one-lane plan itself, 2,048 + 4,096 + 4,096 + 2,688 + 2,849 (the cut back evens the end as lever CB2 does), at SPAN_TAIL 8192
+ * 2,048 + 4,096 + 4,096 + 2,048 + 3,489 (today's end); every boundary the one-lane span plan's or an interval's (P7's exactness rule),
+ * window keys read right, at 2 / 3 / 4 lanes. Why (STARTs 61 / 65 / 97's leader PF lines): a leader head costs ~35 ms a piece on the
+ * MXF line whatever its rows, so 2 pieces fewer. */
+TEST(lanes_p148_span_short_off_runs_the_16k_cell_in_five_pieces) {
+    const int64_t n_prompt = 15777;
+    for (int64_t tail : { (int64_t)0, (int64_t)8192 })
+    for (int lanes : { 2, 3, 4 }) {
+        /* 0: one lane (the span plan); 1: SPAN_SHORT 24576; 2: SPAN_SHORT 0; 3: SPAN_SHORT 24576 + fn4 pp_prb_x 32768 (lever SSO) */
+        std::vector<std::pair<int, int>> got[4];
+        for (int arm = 0; arm < 4; ++arm) {
+            struct Off { ~Off() { DstSwitches::set("pp_prb_x", 0); } } off;
+            if (arm == 3) REQUIRE(DstSwitches::set("pp_prb_x", 32768));
+            TgSwitch tg(256);
+            TiSwitch ti(133664);   /* the cards' sched_tail_inner: CONE1 2592 + its cut back (+ 131072, P128b) */
+            Lanes L;
+            L.grid = 2048;
+            L.cfg.prefill_span = 2;
+            L.cfg.pp_plan_prefix = true;
+            L.max_tok = 4160;
+            L.max_ctx = 140000;
+            L.kv_blocks = 16384;
+            L.stage_rows = 1024;
+            L.win = 16;
+            L.seqs = 8;
+            const int nl = arm == 0 ? 1 : lanes;
+            REQUIRE_EQ(L.start(nl), RAD_OK);
+            L.set.set_span_tail(tail);
+            L.set.set_span_short(arm == 1 || arm == 3 ? 24576 : 0);
+            for (int l = 0; l < nl; ++l) {
+                L.at(l).set_tail_inner_capable(true);
+                L.at(l).set_psk_mode(4);
+                L.at(l).set_psk_cr(1, 5152);
+                L.at(l).set_psk_k(8);
+                L.at(l).set_span_min(8192);
+            }
+            const uint64_t s = L.submit(0, (int)n_prompt, 2);
+            REQUIRE(s != 0);
+            int64_t misses = 0;
+            int failed = 0;
+            got[arm] = run_cold(L, nl, s, &misses, &failed);
+            CHECK_EQ(failed, 0);
+            CHECK_EQ(misses, (int64_t)0);
+            REQUIRE(L.req(0, s) != nullptr);
+            CHECK_EQ(L.req(0, s)->n_computed, n_prompt);
+            std::sort(got[arm].begin(), got[arm].end());
+        }
+        const auto show = [](const std::vector<std::pair<int, int>>& v) {
+            std::string t;
+            for (const auto& p : v) t += (t.empty() ? "" : " ") + std::to_string(p.second - p.first) + "@" + std::to_string(p.first);
+            return t;
+        };
+        fprintf(stderr, "    %lld tokens, %d lanes, SPAN_TAIL %lld: one lane %zu pieces (%s); SPAN_SHORT 24576 %zu (%s); SPAN_SHORT 0 %zu (%s); "
+                        "24576 + pp_prb_x 32768 (SSO) %zu (%s)\n",
+                (long long)n_prompt, lanes, (long long)tail, got[0].size(), show(got[0]).c_str(), got[1].size(), show(got[1]).c_str(),
+                got[2].size(), show(got[2]).c_str(), got[3].size(), got[3] == got[2] ? "= SPAN_SHORT 0" : "DIFFERENT");
+        CHECK(got[3] == got[2]);   /* lever SSO in process = SPAN_SHORT 0 at start */
+        REQUIRE_EQ(got[1].size(), (size_t)7);
+        /* SPAN_TAIL 0 (the MXF pair's form): the one-lane plan itself, CONE1's cut back evening the last two pieces (2,688 + 2,849);
+         * SPAN_TAIL 8192: the last 8,192 rows in intervals, the last two pieces today's (2,048 + 3,489) */
+        const std::vector<std::pair<int, int>> want = tail == 0
+            ? std::vector<std::pair<int, int>>{ { 0, 2048 }, { 2048, 6144 }, { 6144, 10240 }, { 10240, 12928 }, { 12928, 15777 } }
+            : std::vector<std::pair<int, int>>{ { 0, 2048 }, { 2048, 6144 }, { 6144, 10240 }, { 10240, 12288 }, { 12288, 15777 } };
+        CHECK(got[2] == want);
+        if (tail == 0) CHECK(got[2] == got[0]);
+        REQUIRE(got[2].size() >= 2);
+        if (tail > 0) {
+            CHECK(got[2][got[2].size() - 1] == got[1][got[1].size() - 1]);
+            CHECK(got[2][got[2].size() - 2] == got[1][got[1].size() - 2]);
+        }
+        for (size_t i = 0; i + 1 < got[2].size(); ++i) CHECK_EQ(got[2][i].second, got[2][i + 1].first);
+        for (const auto& p : got[2]) {
+            bool span_b = false;
+            for (const auto& q : got[0]) span_b = span_b || q.first == p.first;
+            CHECK(p.first % 2048 == 0 || span_b);
+        }
+    }
+}
+
 /* tp8 loop M2 (the 20:58 PROFILE: no lane step for 320-430 ms after every MIXED step): lever DST under lanes. A newcomer
  * that joins a lane beside decode rows is cut by option D on sched_mixed_tok's grid (576 -> 512-row pieces), one piece a
  * home-lane step, the same boundaries one lane plans (the plan is a function of the switches, not of the decode rows
