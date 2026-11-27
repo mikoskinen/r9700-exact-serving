@@ -1006,13 +1006,11 @@ int mxf_bmaj_env() {
 // u8 [N, 8 ceil(K/640) + 4] (N K / 32 -> 8.5 % / 12 % of it at K 5120 / 640), so every unit is smaller (gate_up 1280 x 5120 + down
 // 5120 x 640: 5,222,400 -> 5,063,680 B, -3.04 %; the odd class 4,177,920 -> 4,063,232 B, -2.75 %); the core sizes slots, pools and
 // copies from the layout's bytes. The kernel reads the same bytes in both. 0 / unset: the 8-bit plane with Wref in its low bits.
-// R4D_MXF_PAD4K (default 1; D3K fix 27.11.): at R4D_MXF_D3=2 the d weight's stored size rounds up to 4 KiB (zero bytes after the
-// plane + scales), so every weight of an expert unit starts on 4 KiB and the unit's byte count equals its slot stride -- the two
-// properties every release-bytes unit (D3=1 / d8 / a8) has and START 66's even class did not (5,063,680 B in 5,066,752 B slots,
-// its down weights at non-4 KiB offsets). The stride, the placement and the capacity stay START 66's; the kernel reads the same
-// bytes. 0 = START 66's layout (the negative control).
+// R4D_MXF_PAD4K=1 (default 0 since 27.11. 04:5x): at R4D_MXF_D3=2 the d weight's stored size rounds up to 4 KiB, so a unit's
+// bytes equal its slot stride. Built as the D3K fix candidate; the pair's arms (STARTs 76-81) read the reference in both layouts and
+// START 66's wrong texts were the gpu03 process after the FSA fault, so the padding has no function: kept only as a switch.
 int mxf_pad4k_env() {
-    static const int v = [] { const char* e = std::getenv("R4D_MXF_PAD4K"); return e && e[0] == '0' && !e[1] ? 0 : 1; }();
+    static const int v = [] { const char* e = std::getenv("R4D_MXF_PAD4K"); return e && e[0] == '1' && !e[1] ? 1 : 0; }();
     return v;
 }
 long long mxf_d3k_bytes(long long N, long long K) {
