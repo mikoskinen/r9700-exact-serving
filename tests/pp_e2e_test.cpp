@@ -3214,7 +3214,7 @@ TEST(d171_fsb_is_both_nodes_switch_and_serves_one_process_tokens) {
         CHECK(fl.find("pp_xo_skip=" + std::to_string(a.v)) != std::string::npos);                /* the follower took it */
         /* the stand-in swaps nothing; the follower's FSB line is printed once, at the switch's change, with 0 gaps */
         const std::string fsbl = "(lever FSB, fn4 pp_xo_skip + 8 x K, tp8 loop D171) at fn4 pp_xo_skip 0 -> " + std::to_string(a.v) +
-                                 ": 0 gaps behind BG body segments swapped";
+                                 ": 0 swaps behind BG body segments";
         CHECK(fl.find(fsbl) != std::string::npos);
         CHECK(fl.find("tp8 loop D171) over the run") == std::string::npos);   /* no gaps: no line at the end */
         fprintf(stderr, "    D171 W(%s) %d lane(s), pp_xo_skip %d (FSB %d units a rank a gap), follower FAL 3 + one-layer segments: %d of %zu "
