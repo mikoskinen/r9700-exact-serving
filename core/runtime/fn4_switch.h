@@ -964,8 +964,8 @@
  *                   P22b); the same prize as lever FSA without the stager's ring (where START 65's fault sat). Placement only (rule
  *                   A): a unit's bytes are the same in its slot and in its host copy; needs RADIANCE_PP_PRB=1 on the follower (the
  *                   trunk classes' host copies). The leader ignores the + 8 x K.
- *                   + 128 (with K >= 1: 136 .. 255): the swap is made right before the first other pass issued in the gap (beside a
- *                   decode pass, never beside the next segment) and skipped in a gap no pass runs in.
+ *                   + 128 (with K >= 1: 136 .. 255): a swap of up to 16 x K units right before EACH other pass issued in the gap
+ *                   (beside a decode pass, never beside the next segment), none in a gap no pass runs in.
  *   pp_prb_x        core, BOTH nodes (PREFILL TEAM 1126 build round 2; 134 here, after arena_hold (133); PREFILL round 112 renumbered it at the merge with DECODE's ALH), bits, 0 = today:
  *                   1 = lever PWD: a rank's compute lane puts ONE stream wait on each event of lever PRB's bulk swap
  *                   (Mover::prompt_swap, one event a layer) instead of one a weight -- today every weight of every moved unit
@@ -1730,8 +1730,9 @@ int  pp_xo_skip();
 constexpr int kXoSkipFsbStride = 8, kXoSkipFsbMax = 15, kFsbUnitsPerK = 16, kXoSkipFsbAtPass = 128;
 inline bool pp_xo_skip_ok(int v) { return v >= 0 && v <= kXoSkipFsbAtPass + 7 + kXoSkipFsbStride * kXoSkipFsbMax; }
 inline int  pp_xo_skip_fsb(int v) { return pp_xo_skip_ok(v) ? (v % kXoSkipFsbAtPass) / kXoSkipFsbStride : 0; }
-/* + 128 (tp8 loop D171, DECODE round 135, with K >= 1: 136 .. 255): FSB swaps right before the FIRST other pass issued between the two
- * segments instead of right behind the segment, and not at all in a gap no pass runs in (the next segment then reads in place as
+/* + 128 (tp8 loop D171, DECODE round 135, with K >= 1: 136 .. 255): FSB swaps right before EACH other pass issued between the two
+ * segments (up to 16 x K units each, of the next segment's units still pooled) instead of once right behind the segment, and not at all
+ * in a gap no pass runs in (the next segment then reads in place as
  * today), so its copies run beside a decode pass and never beside the next segment (mx136-nmx: 26 % of the decode cells' newcomer
  * bodies ran no pass between any two segments; p50 4 passes a body over 10 gaps). */
 inline bool pp_xo_skip_fsb_at_pass(int v) { return pp_xo_skip_fsb(v) > 0 && (v & kXoSkipFsbAtPass) != 0; }
