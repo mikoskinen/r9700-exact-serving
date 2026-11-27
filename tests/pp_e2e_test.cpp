@@ -7185,6 +7185,142 @@ TEST(d180_pairing_with_fs1_and_the_rungs_serves_one_process_tokens) {
     }
 }
 
+/* tp8 loop D183 (DECODE round 139, lever TBM = D51's decode tail band on the MXF pair, zero build): the band by the measured bound
+ * (RADIANCE_PP_TAIL_BAND=5 at start with the plugin's band + copy, both nodes' RADIANCE_PP_NODE_IDLE and the follower's load report)
+ * BESIDE the pairing form the card start runs it with -- BGC K 1 + BGH 500 ms + BGL L 2 (pp_bg_room), the follower's FAL 3 + high
+ * rungs, BRP + BRL (arena_hold 300000 POSTed), follower segments -- with fn4 pp_tband POSTed in process as the card's A / B does
+ * (0 = no band, then 5 = the bound, then 3 = while a BG step is in flight, then -1 = the start's): bg_room_set's tokens under 0 and
+ * under 5 and split_set's under 3 = one process's at 2 lanes BG 1, 3 lanes BG 1 and 4 lanes BG 2, W(1,3) (a wrap-around cut: the
+ * leader holds layers 0 and 3, the band moves layer 2 to it); the KV-copy check names the band layer with 0 differ; band passes ran
+ * (decode lanes' > 0), the bound judged steps and load reports came; BGL counted on the BG line; no E line. Then the KL recordings at
+ * 3 / 4 lanes under the start form (band 5 + pairing + rungs) = one process's (as d180: at 2 lanes BG 1 W(1,3) the --kld-record run
+ * stops at 169 / 398 positions with NO band and NO pairing too -- the stand-in's KL harness at one decode lane + a BG lane, not this form). */
+TEST(d183_tail_band_by_the_bound_beside_the_pairing_form_serves_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "10", "--max-num-batched-tokens", "2112", "--max-model-len", "2048",
+                                           "--prefill-span", "2", "--checkpoint-interval", "1024" };
+    std::vector<std::vector<int32_t>> ref, ref_s;
+    {
+        Serving one;
+        REQUIRE(one.start("", ext));
+        ref = bg_room_set(one.port);
+        ref_s = split_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    const int kL2 = 2112 + 1048576 + 5 * 16777216 + 2 * 536870912;   /* room 2112 + BGC K 1 + BGH 500 ms + BGL L 2 (d180's) */
+    const std::string rungs = "RADIANCE_PP_ARENA_RUNGS_HIGH=2560,3072";
+    const std::vector<std::string> band = { "RADIANCE_PP_TAIL_BAND=5", "RADIANCE_LLAMA_PP_TBAND=1", "RADIANCE_LLAMA_PP_TBAND_COPY=1",
+                                            "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1", "RADIANCE_PP_NODE_IDLE=1",
+                                            "RADIANCE_PP_LOAD_REPORT_MS=5", "RADIANCE_PP_TBAND_BOUND_MS=100" };
+    const std::vector<std::string> segs = { "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                                            "RADIANCE_PP_SEG_TEST_WAIT_MS=15", "RADIANCE_PP_READY_FIRST=1" };
+    auto ecount = [](const std::string& s) {
+        size_t n = 0;
+        for (size_t at = 0; (at = s.find("\nE ", at)) != std::string::npos; ++at) ++n;
+        return n;
+    };
+    struct Arm { int lanes; const char* bg; };
+    long long dec_all = 0;
+    for (const Arm a : { Arm{ 2, "1" }, Arm{ 3, "1" }, Arm{ 4, "2" } }) {
+        std::vector<std::string> env = cat(cat(kSplitEnv, segs), band);
+        env.push_back(std::string("RADIANCE_PP_BG_LANE=") + a.bg);
+        env.push_back(rungs);
+        env.push_back("RADIANCE_PP_BG_ROOM=" + std::to_string(kL2));
+        Serving pp;
+        pp.fenv_more.push_back("RADIANCE_PP_FOL_ARENA=3");
+        REQUIRE(pp.start("1,3", cat(ext, { "--pp-lanes", std::to_string(a.lanes) }), env));
+        auto post = [&](const json& j) {
+            Call c;
+            std::string out;
+            const int st = c.send(pp.port, "/admin/fn4", j.dump()) ? c.read(&out) : -1;
+            CHECK_EQ(st, 200);
+            if (st != 200) fprintf(stderr, "    POST %s: %d %s\n", j.dump().c_str(), st, out.c_str());
+            CHECK(!complete(pp.port, prompt_ids(7, 12), 4).empty());   /* applied at the next step's release */
+        };
+        post(json{ { "arena_hold", 300000 }, { "pp_tband", 0 } });
+        const std::vector<std::vector<int32_t>> got0 = bg_room_set(pp.port);
+        post(json{ { "pp_tband", 5 } });
+        const std::vector<std::vector<int32_t>> got5 = bg_room_set(pp.port);
+        post(json{ { "pp_tband", 3 } });
+        const std::vector<std::vector<int32_t>> got3 = split_set(pp.port);
+        post(json{ { "pp_tband", -1 } });
+        kill(pp.lead.child.pid, SIGTERM);
+        const int lrc = pp.lead.finish(60), frc = pp.fol.finish(30);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        REQUIRE_EQ(ref.size(), got0.size());
+        REQUIRE_EQ(ref.size(), got5.size());
+        REQUIRE_EQ(ref_s.size(), got3.size());
+        int d0 = 0, d5 = 0, d3 = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            d0 += ref[i] != got0[i];
+            d5 += ref[i] != got5[i];
+        }
+        for (size_t i = 0; i < ref_s.size(); ++i) d3 += ref_s[i] != got3[i];
+        long long dec = -1, checks = -1, kdiff = -1, jn = -1, jb = -1, jk = -1, jf = -1;
+        const char* dkey = " decode lanes' steps ran as tail band passes while a BG step was in flight (pp_tband 3, tp8 loop D46); ";
+        if (const size_t at = llog.rfind(dkey); at != std::string::npos)
+            if (const size_t b = llog.rfind("two-node pipeline: ", at); b != std::string::npos)
+                dec = std::atoll(llog.c_str() + b + std::strlen("two-node pipeline: "));
+        if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+            if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+        const char* bkey = "two-node pipeline: the tail band by the measured bound over the run (fn4 pp_tband 5, tp8 loop D51): ";
+        if (const size_t at = llog.rfind(bkey); at != std::string::npos)
+            (void)std::sscanf(llog.c_str() + at + std::strlen(bkey), "%lld decode lanes' steps judged by it, %lld banded (the follower "
+                              "busier), %lld kept the band layer on the follower (the leader busier), %lld fell back", &jn, &jb, &jk, &jf);
+        std::string bgline;
+        if (const size_t at = llog.rfind("BG steps over the run (RADIANCE_PP_BG_ROOM="); at != std::string::npos)
+            bgline = llog.substr(at, llog.find('\n', at) - at);
+        const size_t elines = ecount(llog) + ecount(flog);
+        const bool notowner = flog.find("NOT the owner's bytes") != std::string::npos;
+        fprintf(stderr, "    D183 %d lanes BG %s W(1,3), band 5 + pairing + rungs: differ pp_tband 0 %d / 5 %d of %zu, 3 %d of %zu; %lld decode "
+                        "band passes; bound judged %lld (banded %lld, kept %lld, fell back %lld); KV-copy checks %lld, %lld differ; %zu E "
+                        "lines; exits %d / %d\n", a.lanes, a.bg, d0, d5, ref.size(), d3, ref_s.size(), dec, jn, jb, jk, jf, checks, kdiff,
+                elines, lrc, frc);
+        if (d0 || d5 || d3 || lrc || frc || elines || notowner)
+            fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(lrc, 0);
+        CHECK_EQ(frc, 0);
+        CHECK_EQ(d0, 0);
+        CHECK_EQ(d5, 0);
+        CHECK_EQ(d3, 0);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(!notowner);
+        CHECK(checks > 0);
+        CHECK_EQ(kdiff, 0LL);
+        CHECK(flog.find("layer 2,") != std::string::npos);   /* the KV-copy check named the band layer's copy */
+        CHECK(llog.find("RADIANCE_PP_TAIL_BAND=5 from the start") != std::string::npos);
+        CHECK(llog.find("fn4: switches pp_tband=5 applied") != std::string::npos);
+        CHECK(dec >= 0);
+        CHECK(jn > 0);   /* the bound judged decode steps under 5 */
+        CHECK_EQ(jn, jb + jk);
+        CHECK(bgline.find("; lever BGL (D178, at most ") != std::string::npos);   /* BGL on at its L beside the band */
+        dec_all += std::max(0LL, dec);
+    }
+    fprintf(stderr, "    D183 all arms: %lld decode lanes' steps ran as tail band passes\n", dec_all);
+    CHECK(dec_all > 0);   /* 3 (BG step in flight) / 5 banded somewhere */
+    /* the KL recordings under the start form: band 5 + pairing + rungs on both nodes, the follower's FAL 3 */
+    tiny::TempDir d("pp_d183_rec");
+    const std::string rec = record_single(d / "single", { "--max-num-seqs", "8" });
+    REQUIRE(!rec.empty());
+    for (const Arm a : { Arm{ 3, "1" }, Arm{ 4, "2" } }) {   /* 2 lanes BG 1: the KL record hangs there with no band nor pairing too */
+        const std::string out = d / ("pp-" + std::to_string(a.lanes) + "-1,3-tbm");
+        const std::vector<std::string> shp = { "--max-num-seqs", "8", "--pp-lanes", std::to_string(a.lanes) };
+        const std::vector<std::string> renv = cat(cat(kSplitEnv, band), { std::string("RADIANCE_PP_BG_LANE=") + a.bg,
+                                                                          "RADIANCE_PP_BG_ROOM=" + std::to_string(kL2), rungs });
+        const PipeRun pr = record_pipeline(out, "1,3", cat(renv, { "RADIANCE_PP_FOL_ARENA=3" }), shp, shp, renv);
+        std::string why;
+        const bool same = pr.leader == 0 && pr.follower == 0 && same_recording(rec, out, &why);
+        fprintf(stderr, "    D183 %d lanes BG %s W(1,3) band 5 + pairing + rungs: KL recording %s (exits %d / %d)\n", a.lanes, a.bg,
+                same ? "identical" : why.c_str(), pr.leader, pr.follower);
+        if (!same) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(pr.llog).c_str(), tail(pr.flog).c_str());
+        CHECK_EQ(pr.leader, 0);
+        CHECK_EQ(pr.follower, 0);
+        CHECK(same);
+    }
+}
+
 /* tp8 loop D47: RADIANCE_PP_BG_ROWS=N -- a BG lane's step slab carves its block tables for N rows (not --max-num-seqs) and
  * lane_split_bg lends into it only below N pieces. bg_room_set's five newcomers under RADIANCE_PP_BG_ROOM=2112 (P23: a BG lane's
  * step may batch several) at N = 1 (one BG lane, W(2,3)) / N = 2 (two BG lanes, 4 lanes W(1,3)), without the room at N = 1, and
