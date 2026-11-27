@@ -2735,6 +2735,18 @@ bool Engine::fol_would_arm(const RadBatch* b) const {
     return ring && r.stager.enabled() && b->n_tok >= r.stager.min_rows();
 }
 
+/* Lever FSB (tp8 loop D171): rank 0's counters so far (log only). */
+void Engine::fsb_line(const char* when, bool always) {
+    if (fsb_gaps_ <= 0 && !always) return;
+    const int sw = fn4::pp_xo_skip();
+    RAD_INFO("follower arena (lever FSB, fn4 pp_xo_skip + 8 x K, tp8 loop D171) %s: %lld gaps behind BG body segments swapped; rank "
+             "0 copied in %lld units of the next segments' layers (%s) of %lld pooled candidates, %lld landed before the next "
+             "segment went out, %lld still in flight then (read after their layer's copy), %lld left pooled for want of a "
+             "victim; all ranks %lld units; fn4 pp_xo_skip %d (%d units a rank a gap)", when, (long long)fsb_gaps_,
+             (long long)fsb_in_, humanb(fsb_bytes_).c_str(), (long long)fsb_cand_, (long long)fsb_landed_,
+             (long long)fsb_late_, (long long)fsb_short_, (long long)fsb_in_all_, sw, fn4::pp_xo_skip_fsb_units(sw));
+}
+
 void Engine::fola_line(const char* when) {
     if (!fola_ || ranks_.empty()) return;
     const Rank& r0 = *ranks_[0];
@@ -2770,16 +2782,7 @@ void Engine::fola_line(const char* when) {
         RAD_INFO("follower arena (lever FSA, fn4 stage_noyield + 8, tp8 loop D154) %s: %lld split passes armed at lever SA's place "
                  "(%lld segments), %lld passes whose level reached the held ring; %s", when, (long long)fsa_passes_,
                  (long long)fsa_segs_, (long long)fsa_level_drops_, r0.stager.fsa_text(r0.index).c_str());
-    /* lever FSB (tp8 loop D171): once it swapped behind a segment (log only) */
-    if (fsb_gaps_ > 0) {
-        const int sw = fn4::pp_xo_skip();
-        RAD_INFO("follower arena (lever FSB, fn4 pp_xo_skip + 8 x K, tp8 loop D171) %s: %lld gaps behind BG body segments swapped; rank "
-                 "0 copied in %lld units of the next segments' layers (%s) of %lld pooled candidates, %lld landed before the next "
-                 "segment went out, %lld still in flight then (read after their layer's copy), %lld left pooled for want of a "
-                 "victim; all ranks %lld units; fn4 pp_xo_skip %d (%d units a rank a gap)", when, (long long)fsb_gaps_,
-                 (long long)fsb_in_, humanb(fsb_bytes_).c_str(), (long long)fsb_cand_, (long long)fsb_landed_,
-                 (long long)fsb_late_, (long long)fsb_short_, (long long)fsb_in_all_, sw, fn4::pp_xo_skip_fsb_units(sw));
-    }
+    fsb_line(when);   /* lever FSB (tp8 loop D171): once it swapped behind a segment (log only) */
     /* lever FS1 (tp8 loop D160): the split passes it left unarmed (log only; only once one was) */
     if (fsa_multi_unarmed_ > 0)
         RAD_INFO("follower arena (lever FS1, fn4 stage_noyield + 32, tp8 loop D160) %s: %lld split passes of 2+ prompts ran "
@@ -2834,6 +2837,7 @@ int Engine::fsb_publish_all() {
 
 int Engine::follower_loop() {
     if (rad_dev_set(ranks_[0]->device) < 0) RAD_ERR("follower loop: could not bind rank 0's device");
+    fsb_sw_seen_ = fn4::pp_xo_skip();   /* lever FSB (tp8 loop D171): the start's value, so the first change prints its line */
     rad::StallWatch watch("follower", 20000);
     int64_t steps = 0, builds = 0;
     std::unique_ptr<PpNodeIdle> ni_own;   /* tp8 dev D8 */
@@ -3858,6 +3862,13 @@ int Engine::follower_loop() {
                 fola_line_ns = now;
                 fola_line("so far");
             }
+        }
+        /* tp8 loop D171 (lever FSB, log only): its line at every change of fn4 pp_xo_skip that turns FSB on, off or to another
+         * budget -- the end of an arm in an in-process A/B; the counters are cumulative, so consecutive lines difference by arm */
+        if (const int xs = fn4::pp_xo_skip(); xs != fsb_sw_seen_) {
+            if (fn4::pp_xo_skip_fsb(xs) != fn4::pp_xo_skip_fsb(fsb_sw_seen_))
+                fsb_line(fmt("at fn4 pp_xo_skip %d -> %d", fsb_sw_seen_, xs).c_str(), true);
+            fsb_sw_seen_ = xs;
         }
         /* The host backend runs every launch on this thread's rank; a card's stream is drained by the
          * next step's waits. Nothing else is read back here: the follower samples nothing. */
