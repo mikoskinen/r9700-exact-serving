@@ -3604,6 +3604,10 @@ int Engine::follower_loop() {
                               fn4::stage_noyield_fsa(fsa_sw_v);
         if (fsa_case && !fn4::stage_noyield_fsa_takes(fsa_sw_v, b->n_seq)) ++fsa_multi_unarmed_;
         const int64_t fsa_id = fsa_case && fn4::stage_noyield_fsa_takes(fsa_sw_v, b->n_seq) ? ++fsa_seq_ : 0;
+        /* tp8 loop D181 (lever FSK): while this body's segments run, its landed rows stamp units without becoming the newest recorded
+         * step (its later layers keep picking what the last bodies routed); recorded after its last segment, below */
+        const bool fsk_live = fsa_id > 0 && fn4::stage_noyield_fsk(fsa_sw_v) > 0;
+        if (fsk_live) fsk_live_step_.store(sstep, std::memory_order_relaxed);
         /* tp8 loop D171 (lever FSB, fn4 pp_xo_skip + 8 x K, read once a split pass): a BG body of prompt rows only, run in segments,
          * no FSA / FEL, PRB holding no body -- behind each segment but the last, the next segment's pooled units are copied in
          * (fsb_issue) and published right before it goes out (fsb_publish_all); 0 = today */
@@ -3793,6 +3797,11 @@ int Engine::follower_loop() {
                     (void)rad_dev_set(r->device);
                     r->stager.drop_held(r->ctx.stream(), false);
                 }
+        if (fsk_live) {   /* lever FSK (tp8 loop D181): the body is a recorded big step now (its rows still landing stamp as before) */
+            fsk_live_step_.store(-1, std::memory_order_relaxed);
+            if (b->n_tok >= ranks_[0]->stager.min_rows())
+                for (auto& r : ranks_) r->stager.note_step(sstep);
+        }
         if (split) ++seg_passes;
         if (pfs) pff->seg_end(seg_between - pfs_between0);
         if (pfl && !pfs) pff->end();
