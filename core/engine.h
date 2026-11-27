@@ -1407,8 +1407,16 @@ private:
      * the layers the body has passed [h, done) (place/fsb_pick.h, Mover::fsb_swap); fsb_publish_all() publishes them right before
      * the next segment goes out. Rank 0's counters for the follower's FSB line (fola_line): gaps swapped, units copied in and their
      * bytes, pooled candidates, units landed / still in flight when published, units left pooled for want of a victim. */
-    int  fsb_issue(int32_t h, int32_t done, int32_t l0, int32_t l1, int64_t budget);
-    int  fsb_publish_all();
+    int  fsb_issue(int32_t h, int32_t done, int32_t l0, int32_t l1, int64_t budget, bool pre = false);
+    int  fsb_publish_all(bool pre = false);   /* `pre` (D176): the units are FSP's (its landed / in-flight counters) */
+    /* tp8 loop D176 (lever FSP, fn4 pp_xo_skip + 256 x J, DECODE round 136): fsb_issue's `pre` = the swap made before an idle follower
+     * issues a BG body whose X1 has not landed (the body's first kFspLayers layers in, its other layers' coldest out); rank 0's
+     * counters: swaps, units copied in and their bytes, pooled candidates, units left pooled for want of a victim; frames it skipped
+     * because their X1 had landed already / a split pass was in flight / PRB held a body. fsp_unpub_: a pre-swap waits for its
+     * pass's first segment (published there, whatever the pass). */
+    int64_t fsp_swaps_ = 0, fsp_in_ = 0, fsp_bytes_ = 0, fsp_cand_ = 0, fsp_short_ = 0, fsp_in_all_ = 0;
+    int64_t fsp_skip_landed_ = 0, fsp_skip_busy_ = 0, fsp_landed_ = 0, fsp_late_ = 0;
+    bool    fsp_unpub_ = false;
     int64_t fsb_gaps_ = 0, fsb_in_ = 0, fsb_bytes_ = 0, fsb_cand_ = 0, fsb_landed_ = 0, fsb_late_ = 0, fsb_short_ = 0;
     int64_t fsb_in_all_ = 0;   /* every rank's units copied in */
     int64_t fsb_nopass_ = 0;   /* + 128 (a swap before each pass in the gap): gaps no pass ran in, nothing swapped */
