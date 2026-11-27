@@ -875,6 +875,26 @@ TEST(waitk_reads_its_start_value_and_plans_a_kernel_only_for_a_pending_wait) {
     CHECK_EQ(waitk_plan(0, 1, false, 1), kWaitkOff);
     CHECK_EQ(waitk_plan(1, 2, false, 1), kWaitkOff);
     CHECK_EQ(waitk_plan(2, 2, false, 1), kWaitkKernel);
+    /* lever ASK (tp8 loop P155, fn4 aql_waitk 3): the effective mode -- modes 0 .. 2 as before on any stream; 3 = mode 1 for an EVENT
+     * wait on a late stream (made after serve sealed the engine's streams: libr4d's side streams), 0 for every other wait */
+    for (int mode = 0; mode <= 2; ++mode)
+        for (int need = 1; need <= 2; ++need)
+            for (int late = 0; late <= 1; ++late) CHECK_EQ(waitk_eff(mode, need, late != 0), mode);
+    CHECK_EQ(waitk_eff(3, 1, true), 1);
+    CHECK_EQ(waitk_eff(3, 1, false), 0);    /* the engine's own streams: plain barriers */
+    CHECK_EQ(waitk_eff(3, 2, true), 0);     /* ride waits never (waitk 2's last-tail cost) */
+    CHECK_EQ(waitk_eff(3, 2, false), 0);
+    CHECK_EQ(waitk_plan(waitk_eff(3, 1, true), 1, false, 1), kWaitkKernel);   /* ASH's pending `packed` wait on its side stream */
+    CHECK_EQ(waitk_plan(waitk_eff(3, 1, true), 1, false, 0), kWaitkMet);
+    CHECK_EQ(waitk_plan(waitk_eff(3, 1, true), 1, true, 1), kWaitkOff);       /* a tape capture keeps it plain */
+    CHECK_EQ(waitk_plan(waitk_eff(3, 1, false), 1, false, 1), kWaitkOff);
+    CHECK_EQ(waitk_plan(waitk_eff(3, 2, true), 2, false, 1), kWaitkOff);
+    CHECK(!waitk_stream_late(nullptr));
+    waitk_set_for_test(3);
+    CHECK_EQ(waitk_mode_now(), 3);
+    waitk_set_for_test(7);
+    CHECK_EQ(waitk_mode_now(), 3);
+    waitk_set_for_test(-1);
 }
 
 TEST(a_waitk_wait_on_a_pending_event_or_ride_holds_the_waiting_stream_behind_the_producer) {
