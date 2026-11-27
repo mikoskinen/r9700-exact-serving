@@ -41,7 +41,35 @@ struct TableShare {
     std::string path, lock_path;
     bool        ready = false;   /* the table in the file is complete */
     bool        filler = false;  /* this holder fills it, then calls table_share_mark_ready */
+    /* tp8 loop D159 (lever NTO, RADIANCE_NGRAM_ORPHAN >= 1): the file was complete but SUSPECT --
+     * left ready by an engine that never closed it (no live engine held it when this one opened
+     * it: a clean last holder deletes it), or marked so by a holder's fatal exit -- so this
+     * holder fills it again (`filler` is set too). Always false with the switch off. */
+    bool        suspect = false;
+    /* Which of the two made it suspect: 1 = found ready with no live holder (this open marked
+     * it), 2 = a holder's fatal exit marked it. 0 when not suspect. */
+    int         suspect_why = 0;
 };
+
+/* tp8 loop D159 (lever NTO): RADIANCE_NGRAM_ORPHAN, read once. 0 (unset) = today: a ready file is
+ * reused after the sample check whoever left it. 1 = a ready file that no live engine holds is
+ * filled again (its last holder died: a GPU fault's fatal exit, a kill at a stop timeout), and a
+ * fatal exit (rad::fatal) marks every table file this process holds suspect first, so the next
+ * opener fills it again even while another engine still holds it. 2 = as 1, and the engine first
+ * compares every byte of a suspect file with the container and logs what differed (the cost of
+ * one more read of the container, only for a suspect file). The table's pages are mapped
+ * writable on every card (hsa_amd_memory_lock_to_pool), so a pass that writes through a wild
+ * pointer can change them, and the sample check reads 66 pages of 4 KiB however large the table
+ * is: START 66 (27.11.) reused START 65's follower tables after its GPU memory fault. */
+int  table_share_orphan_mode();
+
+/* The mode as RADIANCE_NGRAM_ORPHAN would set it (tests; clamped to 0 .. 2), the fatal hook with it. */
+void table_share_set_orphan_mode(int mode);
+
+/* Mark every table file this process holds suspect (the header's ready word), so a later opener
+ * fills it again. Lock-free and allocation-free: rad::fatal's hook calls it before _exit. A no-op
+ * when nothing is held. */
+void table_share_mark_held_suspect();
 
 /* FNV-1a 64 over the container's real path, size and mtime (to the nanosecond), the table's file
  * offset and its length, as 16 hex digits; empty if the container cannot be stat'ed. */
@@ -49,7 +77,8 @@ std::string table_share_id(const std::string& container_path, int64_t foff, int6
 
 /* Open or create DIR/ngram-<id>.tab for an n-byte table and take part in the protocol: afterwards
  * `out->ready` (map it and check samples) or `out->filler` (map it, fill [kTableShareHeader, +n),
- * mark it ready). RAD_E_INVAL if a file of that name does not hold a table of this id and length
+ * mark it ready; with `out->suspect` the file holds a complete but suspect table that this holder
+ * fills again: table_share_orphan_mode). RAD_E_INVAL if a file of that name does not hold a table of this id and length
  * (another program's, or another version's; never overwritten, since a live engine may map it),
  * RAD_E_IO if the directory or file cannot be used. `why` carries the reason. */
 int  table_share_open(const std::string& dir, const std::string& id, int64_t n, TableShare* out,

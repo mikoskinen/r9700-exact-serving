@@ -65,6 +65,57 @@ int table_copy_fill(const RadFile& file, const uint8_t* src, int64_t n, int64_t 
     return table_copy_check(src, n, buf, why);
 }
 
+int table_copy_diff(const RadFile& file, int64_t n, int64_t foff, const uint8_t* buf,
+                    int64_t* pages, int64_t* first, int64_t* last, int64_t* bytes,
+                    std::string* why) {
+    if (!why || !buf || !pages || !first || !last || !bytes || n <= 0) return RAD_E_INVAL;
+    const int64_t huge = (int64_t)2 << 20, page = 4096;
+    const int nt = (int)std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    const int64_t piece = (int64_t)64 << 20;
+    const int64_t span = ((n + nt - 1) / nt + huge - 1) & ~(huge - 1);
+    std::atomic<int> err{RAD_OK};
+    std::atomic<int64_t> np{0}, nb{0}, lo_page{INT64_MAX}, hi_page{-1};
+    std::vector<std::thread> rd;
+    for (int i = 0; i < nt; ++i) {
+        const int64_t lo = (int64_t)i * span, hi = std::min(n, lo + span);
+        if (lo >= hi) break;
+        rd.emplace_back([&, lo, hi] {
+            std::vector<uint8_t> tmp((size_t)std::min(piece, hi - lo));
+            int64_t p_n = 0, b_n = 0, p_lo = INT64_MAX, p_hi = -1;
+            for (int64_t o = lo; o < hi && err.load() == RAD_OK; o += piece) {
+                const int64_t b = std::min(piece, hi - o);
+                const int rc = file.read_at(tmp.data(), b, foff + o);
+                if (rc < 0) { err.store(rc); return; }
+                file.drop_range(foff + o, b);
+                for (int64_t q = 0; q < b; q += page) {
+                    const int64_t m = std::min(page, b - q);
+                    if (std::memcmp(tmp.data() + q, buf + o + q, (size_t)m) == 0) continue;
+                    ++p_n;
+                    p_lo = std::min(p_lo, o + q);
+                    p_hi = std::max(p_hi, o + q);
+                    for (int64_t k = 0; k < m; ++k) b_n += tmp[(size_t)(q + k)] != buf[o + q + k];
+                }
+            }
+            np.fetch_add(p_n);
+            nb.fetch_add(b_n);
+            int64_t cur = lo_page.load();
+            while (p_lo < cur && !lo_page.compare_exchange_weak(cur, p_lo)) {}
+            cur = hi_page.load();
+            while (p_hi > cur && !hi_page.compare_exchange_weak(cur, p_hi)) {}
+        });
+    }
+    for (std::thread& t : rd) t.join();
+    if (err.load() != RAD_OK) {
+        *why = fmt("reading the container failed (%s)", rad_strerror(err.load()));
+        return RAD_E_IO;
+    }
+    *pages = np.load();
+    *bytes = nb.load();
+    *first = *pages > 0 ? lo_page.load() : -1;
+    *last = *pages > 0 ? hi_page.load() : -1;
+    return RAD_OK;
+}
+
 int table_copy_make(const RadFile& file, const uint8_t* src, int64_t n, int64_t foff,
                     TableCopy* out, std::string* why) {
     if (!out || !why || !src || n <= 0) return RAD_E_INVAL;
