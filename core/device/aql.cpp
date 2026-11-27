@@ -30,6 +30,7 @@
  */
 #include "../runtime/fn4_switch.h"   /* fn4 aql_acq */
 #include "device.h"
+#include "fault_marks.h"   /* tp8 loop D157 / D158 */
 
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
 
@@ -1014,6 +1015,15 @@ inline uint64_t steady_ns() {
                std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+/* tp8 loop D157 / D158 (DECODE round 127): the engine's pass marks (fault_marks.h); read only by on_system_event */
+rad::FaultMarks g_fault_marks;
+int a_fault_mark(RadStream rs, const char* text) {
+    Stream* s = ours(rs);
+    if (!s || !s->q) return RAD_E_INVAL;
+    g_fault_marks.add(s->q, hsa_queue_load_write_index_relaxed(s->q), steady_ns(), text);
+    return RAD_OK;
+}
+
 void on_queue_error(hsa_status_t st, hsa_queue_t*, void* data) {
     Stream* s = static_cast<Stream*>(data);
     const char* m = nullptr;
@@ -1239,6 +1249,13 @@ hsa_status_t on_system_event(const hsa_amd_event_t* e, void*) {
         }
         RAD_ERR("device %d: queue %p packet %" PRIu64 " (of %" PRIu64 " written) ran kernel %s", card,
                 (void*)s->q, rd, wr, name.c_str());
+        /* tp8 loop D157 / D158 (RADIANCE_FAULT_MARKS=1): the passes around that packet, as the engine marked them */
+        if (g_fault_marks.marked() > 0) {
+            const std::vector<std::string> fm = g_fault_marks.around(s->q, rd, steady_ns(), 3);
+            if (fm.empty()) RAD_ERR("device %d: queue %p has no pass marks (RADIANCE_FAULT_MARKS)", card, (void*)s->q);
+            else RAD_ERR("device %d: queue %p packet %" PRIu64 "'s passes (RADIANCE_FAULT_MARKS):", card, (void*)s->q, rd);
+            for (const std::string& l : fm) RAD_ERR("%s", l.c_str());
+        }
         const uint64_t* ka = static_cast<const uint64_t*>(p->kernarg_address);
         if (!ka) continue;
         std::lock_guard<std::mutex> lk(g_alloc_mu);
@@ -5105,6 +5122,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.tape_set_overlap = a_tape_set_overlap;
         g_aql.tape_set_noacq = a_tape_set_noacq;
         g_aql.tape_rec_ika = a_tape_rec_ika;
+        g_aql.fault_mark = a_fault_mark;   /* tp8 loop D157 / D158 */
         g_aql.tape_destroy = a_tape_destroy;
         g_aql.stream_gate = a_stream_gate;
         g_aql.gate_open = a_gate_open;

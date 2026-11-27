@@ -1585,11 +1585,12 @@ TEST(pp_xo_skip_follows_the_leaders_request_after_pp_prb_x) {
     CHECK(!fn4::sched_switch(i));
     REQUIRE(std::getenv("RADIANCE_PP_XO_SKIP") == nullptr);
     std::string e;
-    for (int v : { 0, 1, 2, 3 }) CHECK(fn4::check("pp_xo_skip", v, &e));
-    for (int v : { 4, 7, -1, 256 }) {
+    for (int v : { 0, 1, 2, 3, 4, 5, 6, 7 }) CHECK(fn4::check("pp_xo_skip", v, &e));   /* 4 .. 7: tp8 loop D158 (bit 4) */
+    for (int v : { 8, 15, -1, 256 }) {
         CHECK(!fn4::check("pp_xo_skip", v, &e));
-        CHECK(e.find("pp_xo_skip takes 0 (today) .. 3, bits: 1 (lever XSK, tp8 loop D156") != std::string::npos);
+        CHECK(e.find("pp_xo_skip takes 0 (today) .. 7, bits: 1 (lever XSK, tp8 loop D156") != std::string::npos);
         CHECK(e.find("2 (the expert prefetch") != std::string::npos);
+        CHECK(e.find("4 (tp8 loop D158: XO's gate_up copy job ends at the next 64 KiB") != std::string::npos);
     }
     CHECK(fn4::check("bogus_pp_xo_skip", 1, &e) == false);
     CHECK(e.find("pp_xo_skip") != std::string::npos);   /* the unknown-switch reason lists it */
@@ -1606,12 +1607,16 @@ TEST(pp_xo_skip_follows_the_leaders_request_after_pp_prb_x) {
     CHECK_EQ(fn4::pp_xo_skip(), 3);
     CHECK(fn4::state_json().find("\"pp_xo_skip\": 3") != std::string::npos);
     std::string why;
-    CHECK(!fn4::request("pp_xo_skip", 4, &why));
+    CHECK(!fn4::request("pp_xo_skip", 8, &why));
     CHECK(fn4::request("pp_xo_skip", 1, &why));   /* the leader's request path: XO's staging alone */
     (void)fn4::apply_pending(2, sw);
     CHECK_EQ(fn4::pp_xo_skip(), 1);
-    CHECK(fn4::request("pp_xo_skip", 0, &why));
+    CHECK(fn4::request("pp_xo_skip", 4, &why));   /* tp8 loop D158: XO on, its gate_up job cut at 64 KiB */
     (void)fn4::apply_pending(3, sw);
+    CHECK_EQ(fn4::pp_xo_skip(), 4);
+    CHECK_EQ(fn4::pp_xo_skip() & 1, 0);            /* XO stages (bit 1 clear) */
+    CHECK(fn4::request("pp_xo_skip", 0, &why));
+    (void)fn4::apply_pending(4, sw);
     CHECK_EQ(fn4::pp_xo_skip(), 0);
 }
 

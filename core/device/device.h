@@ -371,6 +371,10 @@ struct DeviceBackend {
      * its acquire where tape_set_noacq's bit 1 is set (Ctx::haz_mark: no line it reads can be stale in a scalar
      * cache). Null on a backend without it. */
     int     (*tape_rec_ika)(RadTape t, int i);
+    /* tp8 loop D157 / D158 (DECODE round 127, RADIANCE_FAULT_MARKS=1): note `text` at `s`'s queue position now (the index
+     * the next packet issued on `s` takes), for a GPU memory fault's report to name the pass its packet in flight belongs
+     * to (fault_marks.h). Log only. Null on a backend that reports no device faults (the host backend). */
+    int     (*fault_mark)(RadStream s, const char* text);
 };
 
 
@@ -417,6 +421,9 @@ std::string dev_dma_lane(int device);
  * dump), or since a queue faulted. Anything advancing again clears it. 0 where the backend cannot
  * tell. */
 int64_t dev_stuck_ms();
+
+/* The current backend's DeviceBackend::fault_mark; nothing where it has none (fault_marks.h, RADIANCE_FAULT_MARKS). */
+void    dev_fault_mark(RadStream s, const char* text);
 
 /* Longest run of dispatches a played tape leaves unordered. Of any kTapeOverlapRun + 1
  * consecutive packets on a queue one carries the barrier bit, so a launched packet still proves

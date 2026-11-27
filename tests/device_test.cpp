@@ -12,6 +12,8 @@
 #include "device/aql.h"
 #include "device/device.h"
 #include "device/directio.h"
+#include "device/fault_marks.h"   /* tp8 loop D157 / D158 */
+#include "runtime/xprefetch.h"     /* tp8 loop D158: rad::xo_cut */
 #include "sched/advance.h"
 
 #include <algorithm>
@@ -2613,6 +2615,138 @@ TEST(w37_cko_random_tapes_keep_the_recordings_proof_and_cik_off_plays_the_packet
     CHECK(ahead_chained > 0);
     CHECK(kept > 0);
     CHECK_EQ(same_off, off_n);
+}
+
+/* tp8 loop D157 / D158 (DECODE round 127, RADIANCE_FAULT_MARKS): a fault report names the pass its packet in flight belongs to --
+ * the newest mark of that queue at or before the packet -- whatever the other queues marked meanwhile, after the ring wrapped,
+ * at a packet older than every kept mark and at a queue with no marks; and the backend call is a no-op where it is null. */
+TEST(fault_marks_name_the_pass_of_the_faulting_packet_per_queue_across_a_wrapped_ring) {
+    using rad::FaultMarks;
+    static FaultMarks fm;   /* ~1 MB: not on the stack */
+    int qa = 0, qb = 0, qc = 0;
+    const void* A = &qa; const void* B = &qb; const void* C = &qc;
+    /* two queues marked in turn: A's passes start at packets 100, 160, 220, ... (60 a pass), B's at 7, 17, 27, ... */
+    const int n = FaultMarks::kCap + 700;   /* wraps: the oldest 700 marks are gone */
+    for (int i = 0; i < n; ++i) {
+        char t[64];
+        std::snprintf(t, sizeof t, "A pass %d", i);
+        fm.add(A, 100 + 60 * (uint64_t)i, 1000 + (uint64_t)i, t);
+        std::snprintf(t, sizeof t, "B pass %d", i);
+        fm.add(B, 7 + 10 * (uint64_t)i, 1000 + (uint64_t)i, t);
+    }
+    CHECK_EQ(fm.marked(), (uint64_t)(2 * n));
+    /* A packet inside A's pass k = n - 5: packets [100 + 60k, 100 + 60(k + 1)) */
+    const int k = n - 5;
+    auto in_pass = [&](const std::vector<std::string>& v) -> std::string {
+        for (const std::string& l : v)
+            if (l.find("IN THIS PASS") != std::string::npos) return l;
+        return std::string();
+    };
+    auto next_pass = [&](const std::vector<std::string>& v) -> std::string {
+        for (const std::string& l : v)
+            if (l.find("next pass") != std::string::npos) return l;
+        return std::string();
+    };
+    for (uint64_t off : { (uint64_t)0, (uint64_t)1, (uint64_t)59 }) {
+        const std::vector<std::string> v = fm.around(A, 100 + 60 * (uint64_t)k + off, 2000000, 3);
+        char want[32], nxt[32];
+        std::snprintf(want, sizeof want, "A pass %d", k);
+        std::snprintf(nxt, sizeof nxt, "A pass %d", k + 1);
+        CHECK(in_pass(v).find(want) != std::string::npos);
+        CHECK(next_pass(v).find(nxt) != std::string::npos);
+        CHECK_EQ(v.size(), (size_t)4);   /* two before it, it, the next */
+        for (const std::string& l : v) CHECK(l.find("B pass") == std::string::npos);
+    }
+    /* the newest pass: no next */
+    {
+        const std::vector<std::string> v = fm.around(A, 100 + 60 * (uint64_t)(n - 1) + 3, 2000000, 3);
+        CHECK(in_pass(v).find("A pass " + std::to_string(n - 1)) != std::string::npos);
+        CHECK(next_pass(v).empty());
+    }
+    /* B at its own positions */
+    {
+        const std::vector<std::string> v = fm.around(B, 7 + 10 * (uint64_t)(n - 2) + 4, 2000000, 1);
+        CHECK(in_pass(v).find("B pass " + std::to_string(n - 2)) != std::string::npos);
+        CHECK(next_pass(v).find("B pass " + std::to_string(n - 1)) != std::string::npos);
+        CHECK_EQ(v.size(), (size_t)2);
+    }
+    /* a packet older than every mark kept: said so, and the first kept mark named as the next */
+    {
+        const std::vector<std::string> v = fm.around(A, 150, 2000000, 3);
+        CHECK(!v.empty() && v[0].find("older than every mark") != std::string::npos);
+        CHECK(in_pass(v).empty());
+        CHECK(!next_pass(v).empty());
+    }
+    /* a queue nothing marked */
+    CHECK(fm.around(C, 5, 2000000, 3).empty());
+    /* a text past the slot is cut, not overflowed */
+    {
+        std::string big(3 * FaultMarks::kText, 'x');
+        fm.add(C, 9, 1, big.c_str());
+        const std::vector<std::string> v = fm.around(C, 9, 2, 3);
+        CHECK_EQ(v.size(), (size_t)1);
+        CHECK(v[0].find(std::string(FaultMarks::kText - 1, 'x')) != std::string::npos);
+        CHECK(v[0].find(std::string(FaultMarks::kText, 'x')) == std::string::npos);
+    }
+    /* the host backend has no fault_mark: the engine's call is a no-op */
+    Stream st;
+    rad::dev_fault_mark(st.s, "a mark on the host backend");
+    CHECK(true);
+}
+
+/* tp8 loop D158 (DECODE round 127, fn4 pp_xo_skip bit 4): XO's cut of a unit's copy into its gate_up and down jobs (rad::xo_cut, the
+ * arithmetic xo_begin runs). Today (align 0) the gate_up job ends at the down codes' start; at R4D_MXF_D3=2 PAD4K=0 (the even class,
+ * stride 5,066,752: gate_up codes 0, gate_up d +3,276,800 .. +3,363,840, down codes +3,363,840, down d +5,002,240) that is the end of
+ * the gate_up d. With kXoCutAlign the job ends at the next 64 KiB above it, every byte still in exactly one job and the two jobs
+ * covering [0, stride); a unit with no down entries, a down region first, or a rounded cut at the stride goes whole. */
+TEST(xo_cut_moves_the_gate_up_jobs_end_to_the_next_64_kib_above_the_down_codes_and_keeps_the_slot_covered) {
+    bool sp = false;
+    const uint64_t st2 = 5066752, gu1 = 3276800, dn2 = 3363840, dnd = 5002240;
+    CHECK_EQ(rad::xo_cut(true, true, gu1, dn2, st2, 0, &sp), dn2);
+    CHECK(sp);
+    const uint64_t c = rad::xo_cut(true, true, gu1, dn2, st2, rad::kXoCutAlign, &sp);
+    CHECK(sp);
+    CHECK_EQ(c, (uint64_t)3407872);            /* 52 x 64 KiB: 44,032 B of the down codes go with the gate_up job */
+    CHECK(c > dn2 && c - dn2 < rad::kXoCutAlign && c % rad::kXoCutAlign == 0 && c < dnd);
+    /* PAD4K=1 (gate_up d 90,112 B: down codes at +3,366,912) and the odd class (stride 4,063,232, down codes at 2,703,360 here) */
+    CHECK_EQ(rad::xo_cut(true, true, gu1, 3366912, st2, rad::kXoCutAlign, &sp), (uint64_t)3407872);
+    CHECK(sp);
+    CHECK_EQ(rad::xo_cut(true, true, 2621440, 2703360, 4063232, rad::kXoCutAlign, &sp), (uint64_t)2752512);
+    CHECK(sp);
+    /* already on the grain: unchanged */
+    CHECK_EQ(rad::xo_cut(true, true, 1000, 65536 * 7, st2, rad::kXoCutAlign, &sp), (uint64_t)(65536 * 7));
+    CHECK(sp);
+    /* the rounded cut at / past the stride: one job of the whole slot */
+    CHECK_EQ(rad::xo_cut(true, true, 1000, st2 - 100, st2, rad::kXoCutAlign, &sp), st2);
+    CHECK(!sp);
+    CHECK_EQ(rad::xo_cut(true, true, 1000, st2 - 100, st2, 0, &sp), st2 - 100);
+    CHECK(sp);
+    /* no down entries, the down region first, an empty gate_up region: whole, with or without the rounding */
+    for (uint64_t al : { (uint64_t)0, rad::kXoCutAlign }) {
+        CHECK_EQ(rad::xo_cut(true, false, gu1, dn2, st2, al, &sp), st2);
+        CHECK(!sp);
+        CHECK_EQ(rad::xo_cut(true, true, dn2, gu1, st2, al, &sp), st2);
+        CHECK(!sp);
+        CHECK_EQ(rad::xo_cut(true, true, 0, 0, st2, al, &sp), st2);
+        CHECK(!sp);
+    }
+    /* coverage: every byte of [0, st) in exactly one of [0, cut) and [cut, st) for random layouts, both modes; the gate_up parts
+     * (< dn_lo) always in the first job */
+    uint64_t x = 0x9e3779b97f4a7c15ull;
+    int split_n = 0, whole_n = 0;
+    for (int i = 0; i < 20000; ++i) {
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        const uint64_t stv = 4096 * (1 + x % 2048);
+        const uint64_t a = x % stv, b = (x >> 20) % stv;
+        const uint64_t gu = a < b ? a : b, dn = a < b ? b : a;
+        for (uint64_t al : { (uint64_t)0, rad::kXoCutAlign }) {
+            const uint64_t ct = rad::xo_cut(true, true, gu, dn, stv, al, &sp);
+            CHECK(ct <= stv);
+            if (sp) { CHECK(ct >= dn && ct > gu); ++split_n; }
+            else { CHECK_EQ(ct, stv); ++whole_n; }
+        }
+    }
+    CHECK(split_n > 0 && whole_n > 0);
 }
 
 RAD_TEST_MAIN_HOST_KARGS()
