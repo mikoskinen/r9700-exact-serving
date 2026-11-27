@@ -78,4 +78,8 @@ int64_t arena_host_bytes(const Program& P);
  * full plan) when none does. `level_rows[k]` is the largest step level k serves; entry 0 is the
  * full plan and is never chosen by size. */
 int arena_level_for(const std::vector<int64_t>& level_rows, int64_t rows);
+/* Lever BRP (tp8 loop D172): arena_level_for over the levels whose rows are not in `skip` (a pipeline follower's rungs above the
+ * span's shared level, RADIANCE_PP_ARENA_RUNGS_HIGH, which only a split pass takes, and only under fn4 arena_hold + 100000);
+ * with `skip` empty it is arena_level_for exactly. */
+int arena_level_for_except(const std::vector<int64_t>& level_rows, int64_t rows, const std::vector<int64_t>& skip);
 }  /* namespace rad */

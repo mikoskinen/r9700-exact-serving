@@ -282,4 +282,24 @@ bool arena_rung_rows_ok(int64_t rows, int64_t lo, int64_t top, const std::vector
     return true;
 }
 
+/* Lever BRP (tp8 loop D172, RADIANCE_PP_ARENA_RUNGS_HIGH, Engine::probe_arena_levels): a follower's rung between the span's shared
+ * level and the chunk. Only a split pass takes one (Engine::fol_level; a BG newcomer's body, a pair of them, a MIXED step run in
+ * segments -- passes the follower never arms the prefill stager for), so the stager's full-plan ring is not in question there and
+ * the ladder's tile rule is the only one: a multiple of 256 rows, above the span's level (an arena without one has BRG's rungs up to
+ * the chunk for this), below the chunk `max_tok` (the full plan), not a rung the arena has already. */
+bool arena_high_rung_rows_ok(int64_t rows, int64_t span, int64_t max_tok, const std::vector<int64_t>& have, std::string* why) {
+    auto no = [&](const std::string& w) {
+        if (why) *why = w;
+        return false;
+    };
+    if (span <= 0) return no("the arena has no span's shared level (RADIANCE_PP_ARENA_RUNGS takes rungs up to the chunk there)");
+    if (rows <= 0 || rows % 256 != 0) return no("not a multiple of 256 rows (the ladder's tile rule)");
+    if (rows <= span) return no(fmt("not above the span's shared level (%lld rows: RADIANCE_PP_ARENA_RUNGS is for rungs below it)",
+                                    (long long)span));
+    if (rows >= max_tok) return no(fmt("not below the chunk (%lld rows: the full plan)", (long long)max_tok));
+    for (const int64_t h : have)
+        if (h == rows) return no("a rung the arena has already");
+    return true;
+}
+
 }  /* namespace rad */

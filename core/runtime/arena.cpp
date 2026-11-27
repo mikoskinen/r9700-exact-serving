@@ -108,4 +108,13 @@ int arena_level_for(const std::vector<int64_t>& level_rows, int64_t rows) {
             level = (int)k;
     return level;
 }
+int arena_level_for_except(const std::vector<int64_t>& level_rows, int64_t rows, const std::vector<int64_t>& skip) {
+    int level = 0;
+    for (size_t k = 1; k < level_rows.size(); ++k) {
+        if (std::find(skip.begin(), skip.end(), level_rows[k]) != skip.end()) continue;
+        if (level_rows[k] >= rows && (level == 0 || level_rows[k] < level_rows[(size_t)level]))
+            level = (int)k;
+    }
+    return level;
+}
 }  /* namespace rad */

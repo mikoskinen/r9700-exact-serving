@@ -2626,11 +2626,23 @@ int Engine::pp_node_idle_open(std::unique_ptr<PpNodeIdle>* own) {
 /* tp8 loop R109 (lever FAL, engine.h): a follower pass takes the leader's arena rule (Engine::arena_step's level, its loan taken
  * back first); with `stage`, the level's ring arms the prefill stager as a leader's full-plan or span-level step would (no lever
  * SA / SP pick, no next-step early layers: the follower does not know the next frame). Every rank thread is parked. */
-int Engine::fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id, bool fsa_more, int32_t fsa_seg_first) {
+/* Lever BRP (tp8 loop D172): every level but the RADIANCE_PP_ARENA_RUNGS_HIGH rungs, which a split pass the stager does not arm
+ * takes under fn4 arena_hold + 100000 -- so with the switch below 100000 (or no such rungs) a pass's level is today's exactly, and
+ * a pass that arms or may arm the stager never sits at one (the full plan's ring is the stager's place above the span's level). */
+int Engine::fol_level(int64_t need, bool brp_ok) const {
+    if (arena_brp_rows_.empty()) return arena_level(need);
+    static const std::vector<int64_t> none;
+    const bool take = brp_ok && fn4::arena_hold_brp(fn4::arena_hold());
+    return arena_level_for_except(arena_rows_, need, take ? none : arena_brp_rows_);
+}
+
+int Engine::fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id, bool fsa_more, int32_t fsa_seg_first, bool brp_ok) {
     if (arena_rows_.size() <= 1 || !b) return RAD_OK;
     int64_t need = b->enc ? INT64_MAX : std::max<int64_t>(b->n_tok, (int64_t)b->n_seq * (1 + std::max(cfg_.n_spec, 0)));
     if (!b->enc && arena_dec_max_ > 0) need = std::max<int64_t>(need, arena_dec_max_);   /* the leader's decode rung (arena_d0 0) */
-    const int level = arena_level(need);
+    /* lever BRP (tp8 loop D172): only a split pass the stager does not arm may take a rung above the span's level */
+    const bool brp_pass = brp_ok && !stage && fsa_id <= 0 && !b->enc;
+    const int level = fol_level(need, brp_pass);
     const uint64_t now = rad_mono_ns();
     arena_last_ = arena_rows_[(size_t)level];
     /* lever FSA (tp8 loop D154): a segment of a split pass arms at lever SA's place -- at the span's shared level or below it (a
@@ -2662,6 +2674,10 @@ int Engine::fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id, bool f
     if (!arena_brg_rows_.empty() && level != 0 &&
         std::find(arena_brg_rows_.begin(), arena_brg_rows_.end(), arena_last_) != arena_brg_rows_.end())
         ++brg_passes_;   /* lever BRG (tp8 loop D163), log only */
+    if (!arena_brp_rows_.empty() && brp_pass && arena_span_rows_ > 0 && need > arena_span_rows_) {   /* lever BRP (D172), log only */
+        if (level != 0) ++brp_passes_;
+        else ++brp_full_;
+    }
     bool armed = false;
     if (fsa) {
         fsa_last_ns_ = now;
@@ -2711,7 +2727,7 @@ bool Engine::fol_would_arm(const RadBatch* b) const {
     if (!(fola_ & 1) || !(fola_ & 2) || arena_rows_.size() <= 1 || !b || b->enc || ranks_.empty()) return false;
     int64_t need = std::max<int64_t>(b->n_tok, (int64_t)b->n_seq * (1 + std::max(cfg_.n_spec, 0)));
     if (arena_dec_max_ > 0) need = std::max<int64_t>(need, arena_dec_max_);
-    const int level = arena_level(need);
+    const int level = fol_level(need, false);   /* a lone prefill pass run whole: never a lever BRP rung (tp8 loop D172) */
     const Rank& r = *ranks_[0];
     const char* ring = level == 0 ? r.stager.ring_full()
                      : arena_rows_[(size_t)level] == arena_span_rows_ && r.arena_low_off >= 0 ? r.stager.ring_low() : nullptr;
@@ -2737,6 +2753,16 @@ void Engine::fola_line(const char* when) {
             rows += fmt("%s%lld", k ? ", " : "", (long long)arena_brg_rows_[k]);
         RAD_INFO("follower arena (lever BRG, RADIANCE_PP_ARENA_RUNGS, tp8 loop D163) %s: %lld of the %lld passes ran at its rungs "
                  "(%s rows)", when, (long long)brg_passes_, (long long)fola_passes_, rows.c_str());
+    }
+    /* lever BRP (tp8 loop D172): the split passes above the span's level at its rungs / left at the full plan (only with the rungs set) */
+    if (!arena_brp_rows_.empty()) {
+        std::string rows;
+        for (size_t k = 0; k < arena_brp_rows_.size(); ++k)
+            rows += fmt("%s%lld", k ? ", " : "", (long long)arena_brp_rows_[k]);
+        const int sw = fn4::arena_hold();
+        RAD_INFO("follower arena (lever BRP, RADIANCE_PP_ARENA_RUNGS_HIGH, tp8 loop D172) %s: %lld split passes above the span's "
+                 "level ran at its rungs (%s rows), %lld at the full plan (fn4 arena_hold %d: %s)", when, (long long)brp_passes_,
+                 rows.c_str(), (long long)brp_full_, sw, fn4::arena_hold_brp(sw) ? "the rungs taken" : "below 100000, not taken");
     }
     /* lever FSA (tp8 loop D154): once it armed a segment (log only) */
     if (fsa_segs_ > 0 && r0.stager.enabled())
@@ -3562,7 +3588,10 @@ int Engine::follower_loop() {
                  * tp8 loop D157's segment first layer reaches the stager only for an FSA segment (fsa_id > 0: never a FEL pass) */
                 const bool stage = (fola_ & 2) && !split && (!fel || (fel_cone_arm && parts[k].first >= (int)prb_layers_)) &&
                                    b->phase == RAD_PHASE_PREFILL && b->n_tok_decode == 0;
-                if (const int fa = fol_arena_step(b, stage, fsa_id, k + 1 < parts.size(), parts[k].first); fa < 0) {
+                /* lever BRP (tp8 loop D172): a split pass that is no FSA segment may take a rung above the span's level (a FEL pass
+                 * is not `split`) */
+                if (const int fa = fol_arena_step(b, stage, fsa_id, k + 1 < parts.size(), parts[k].first, split && fsa_id <= 0);
+                    fa < 0) {
                     pp_link_->fail(fmt("the follower could not set step %d's arena level: %s", sstep, rad_strerror(fa)));
                     return fail_loop(fa);
                 }
