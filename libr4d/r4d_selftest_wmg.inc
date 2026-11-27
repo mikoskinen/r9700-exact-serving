@@ -1270,7 +1270,10 @@ static void q6il(const Plugin& pl, const char* tlist) {
         }
         if (perf_on) {   /* a chain of NC copies back to back, native / IL alternated, median of 10 */
             const size_t wb = hw.size() + hw2.size(), wbi = hil.size() + hil2.size();
-            const int NC = (int)std::max<int64_t>(4, std::min<int64_t>(128, (int64_t)((256ull << 20) / wb) + 1));
+            /* DRAFTER round 258: R4D_Q6IL_NC=n forces n weight copies in the chain (1 = WARM: the same weight every call, as a
+             * per-slot chain re-reads its weights d times; the default >= 256 MiB is the cold rule) */
+            const int nc_env = [] { const char* e = std::getenv("R4D_Q6IL_NC"); return e && *e ? std::atoi(e) : 0; }();
+            const int NC = nc_env > 0 ? nc_env : (int)std::max<int64_t>(4, std::min<int64_t>(128, (int64_t)((256ull << 20) / wb) + 1));
             std::vector<void*> cw, ci;
             for (int c = 0; c < NC; ++c) {
                 void* a = dalloc(wb); void* b = dalloc(wbi);
