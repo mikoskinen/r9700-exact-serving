@@ -103,6 +103,9 @@ struct Engine::Rank {
     /* Per Ctx level (0 is the full plan): the bytes at the top of this rank's arena that level
      * leaves to the expert slab. */
     std::vector<int64_t>    arena_lent;
+    /* Lever RKL (tp8 loop P162, prb_pie.h rkl_ring_lend): the bytes at the arena's top a full-plan pass keeps lent when the stager would
+     * stage nothing in it -- the ring region above the full plan's buffers and the guard; 0 without a ring or levels. */
+    int64_t                 arena_lent_ring = 0;
     /* Where the prefill stager's ring is at the span's shared level, from the arena's base; -1
      * without that level. */
     int64_t                 arena_low_off = -1;

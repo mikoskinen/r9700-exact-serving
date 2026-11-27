@@ -10165,4 +10165,84 @@ TEST(lever_vhi_orders_victims_from_the_highest_non_body_layer_and_off_keeps_toda
     CHECK_EQ(lv[30], 6);   /* a whole layer, its warm units too (layer first, then heat) */
 }
 
+/* Lever RKL (tp8 loop P162, PREFILL round 123; fn4 pp_prb_x + 1048576 on the follower): the ring region's bytes a full-plan pass keeps
+ * lent (rkl_ring_lend: from the ring's start plus the guard, rounded up to the alignment, to the arena's top), when a pass tries it
+ * (rkl_tries: the switch, level 0, no FSA segment, a region to lend) and keeps it (rkl_keeps: it would not arm, or no rank has a pooled
+ * unit to stage before its layer end); the stager's own read of that need (need_before_end) on the stager bed: both layers' pooled
+ * units, layer 0's alone under a layer end of 1, none under 0, unchanged by the read. Off: rkl_on false, so fol_arena_step takes
+ * today's branch. The engine path (the reclaim to the ring, the fallback, the leave's resident victims) is the pair's: the host stand-in
+ * declares one arena level (pp_e2e p150 / d162 take the bit on both nodes and keep one process's tokens). */
+TEST(lever_rkl_keeps_the_ring_region_lent_only_when_the_stager_would_stage_nothing) {
+    CHECK(!rkl_on(true, 0));
+    CHECK(!rkl_on(true, 524288));
+    CHECK(!rkl_on(false, 1048576));              /* a leader ignores it */
+    CHECK(rkl_on(true, 1048576));
+    CHECK(rkl_on(true, 1546107));                /* milestone 6's 497531 + RKL */
+    CHECK(!rkl_on(true, 497531));
+    const int64_t MiBv = 1 << 20, al = 2 * MiBv;
+    /* the follower's arena on cards: top 3.42 GiB, the ring 1007.89 MiB at the full plan's end (2.43 GiB), a 1-MiB guard */
+    const int64_t stage_off = 2488 * MiBv, ring = 1008 * MiBv, top = stage_off + ring;
+    CHECK_EQ(rkl_ring_lend(top, stage_off, ring, MiBv, al), top - (stage_off + al));   /* the guard rounds up to one alignment unit */
+    CHECK_EQ(rkl_ring_lend(top, stage_off, ring, 0, al), ring);
+    CHECK_EQ(rkl_ring_lend(top, -1, ring, MiBv, al), (int64_t)0);        /* no ring */
+    CHECK_EQ(rkl_ring_lend(top, stage_off, 0, MiBv, al), (int64_t)0);
+    CHECK_EQ(rkl_ring_lend(stage_off, stage_off, ring, MiBv, al), (int64_t)0);
+    CHECK_EQ(rkl_ring_lend(stage_off + MiBv, stage_off, ring, 4 * MiBv, al), (int64_t)0);   /* the guard past the top */
+    CHECK(rkl_tries(true, 0, false, ring));
+    CHECK(!rkl_tries(false, 0, false, ring));
+    CHECK(!rkl_tries(true, 1, false, ring));     /* below the full plan: the level's own loan (today's) */
+    CHECK(!rkl_tries(true, 0, true, ring));      /* an FSA segment arms at lever SA's place */
+    CHECK(!rkl_tries(true, 0, false, 0));
+    CHECK(rkl_keeps(false, 0));
+    CHECK(rkl_keeps(false, 123));                /* would not arm: nothing reads the ring */
+    CHECK(rkl_keeps(true, 0));                   /* armed with nothing to stage */
+    CHECK(!rkl_keeps(true, 1));                  /* a pooled unit to stage: today's rule */
+
+    Fixture f;
+    const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {emb}, false);
+    std::vector<rad_weight> l0, l1;
+    for (int l = 0; l < 2; ++l)
+        for (int e = 0; e < 8; ++e) {
+            const rad_weight w = f.weight("blk." + std::to_string(l) + ".ffn_gate_exps." + std::to_string(e) + ".weight", 1 * MiB,
+                                          RAD_ACCESS_CONDITIONAL, l, e);
+            (l ? l1 : l0).push_back(w);
+        }
+    f.op("attn0", {}, false);
+    f.op("moe0", l0, false);
+    f.op("attn1", {}, false);
+    f.op("moe1", l1, false);
+    Config cfg = base_config();
+    cfg.placement = "expert_tiered";
+    cfg.vram_weights_mib = 12;
+    cfg.host_pool_mib = 64;
+    Plan plan;
+    PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+    CHECK_OK(Planner(in).plan(&plan));
+    REQUIRE(plan.dynamic);
+    Mover m;
+    MoverConfig mc;
+    CHECK_OK(m.init(f.prog, plan, mc));
+    RadStream compute = nullptr;
+    CHECK_OK(rad_stream_create(&compute, 0));
+    CHECK_OK(m.bind_compute_stream(compute));
+    int64_t n0 = 0, n1 = 0;
+    for (rad_weight w : l0) n0 += plan.weight[w].tier == Tier::HostPinned;
+    for (rad_weight w : l1) n1 += plan.weight[w].tier == Tier::HostPinned;
+    REQUIRE(n0 > 0 && n1 > 0);
+    const int64_t each = align_up(1 * MiB, RAD_ALIGN_UNIT);
+    std::vector<char> region((size_t)(32 * each));
+    PrefillStager st;
+    CHECK_OK(st.init(f.prog, plan, &m, region.data(), region.data() + 16 * each, 16 * each, 64));
+    REQUIRE(st.enabled());
+    CHECK_EQ(st.need_before_end(), (n0 + n1) * each);   /* INT32_MAX: every routed layer */
+    st.set_layer_end(1);
+    CHECK_EQ(st.need_before_end(), n0 * each);          /* a PSK body ending before layer 1 */
+    st.set_layer_end(0);
+    CHECK_EQ(st.need_before_end(), (int64_t)0);
+    st.set_layer_end(INT32_MAX);
+    CHECK_EQ(st.need_before_end(), (n0 + n1) * each);   /* a read: nothing moved */
+    rad_stream_destroy(compute);
+}
+
 RAD_TEST_MAIN()

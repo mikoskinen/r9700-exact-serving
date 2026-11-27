@@ -71,6 +71,32 @@ inline void vic_order(std::vector<VicCand>* v, bool vhi) {
     else
         std::stable_sort(v->begin(), v->end(), [](const VicCand& a, const VicCand& c) { return a.h < c.h; });
 }
+/* Lever RKL (tp8 loop P162, PREFILL round 123; fn4 pp_prb_x + 1048576, the FOLLOWER's): a follower pass at the full plan (Ctx level 0:
+ * a cold prompt's 2,113 .. 4,160-row piece -- SSO's 4,096-row body chunks, the 2,688 / 2,849 / 3,489-row last pieces) takes the whole
+ * arena loan back today (arena_lent[0] = 0), the prefill stager's ring region at the arena's top included, although such a pass under
+ * lever PRB arms the stager with nothing to stage (its body layers are held: 'rank 0 pass N, 4096 rows: 0 routed layers staged') or is
+ * not armed at all (FEL / FRL's last pass). M (mx151-hds / mx164-fsa follower logs): FPIE's idle entry lends 1.81 GiB a rank and IFL fills
+ * its 425 slots from the hottest pooled units (the victims the entry just dropped), and the cold's first full-plan pass drops them again
+ * ('the arena loan now 0 B on rank 0'), so FRL's last pass restores them or the cone reads them in place on the follower's link. Under
+ * RKL such a pass keeps the ring region lent (its units stay resident; FRL's leave skips a victim that is resident: prb_pooled) and
+ * reclaims only below it; a pass that would arm with a pooled unit in its routed layers on any rank takes it all back and arms as today.
+ * A leader ignores the bit. Placement only: which address a GEMM reads, never its bytes. */
+constexpr int kPrbXRkl = 1048576;
+inline bool rkl_on(bool follower, int prb_x) { return follower && prb_x > 0 && (prb_x & kPrbXRkl) != 0; }
+/* The bytes at the arena's top a full-plan pass keeps lent under RKL: from the ring region's start (Program::arena_stage_off, right above
+ * the full plan's buffers) plus the lend guard, rounded up to `align`, to the top; 0 without a ring. */
+inline int64_t rkl_ring_lend(int64_t top, int64_t stage_off, int64_t stage_bytes, int64_t guard, int64_t align) {
+    if (stage_off < 0 || stage_bytes <= 0 || top <= stage_off || align <= 0) return 0;
+    const int64_t edge = (stage_off + guard + align - 1) / align * align;
+    return top > edge ? top - edge : 0;
+}
+/* Whether a follower pass tries RKL: the switch on, the full plan's level, no FSA segment (those arm at lever SA's place), a ring region
+ * to lend on this rank. */
+inline bool rkl_tries(bool on, int level, bool fsa, int64_t ring_lend) { return on && level == 0 && !fsa && ring_lend > 0; }
+/* Whether a pass that tried keeps the ring lent: it would not arm today (no ring for it, the stager off, under its size rule), or it
+ * would arm and no rank's routed layers up to the pass's layer end hold a pooled unit (`need_most`: the largest such stage need over
+ * the ranks, in bytes, after the reclaim to the ring). */
+inline bool rkl_keeps(bool would_arm, int64_t need_most) { return !would_arm || need_most <= 0; }
 /* prefill15 lever PBS (RADIANCE_PP_PRB_STREAM_MIB, Engine::prb_enter): of the body's pooled units an entry would copy in, the ones it
  * leaves pooled -- round-robin over the layers in ascending order, the coldest unit of each layer first (heat, then unit), each taken
  * only while the total stays within `budget` bytes -- so the budget is spread over every body layer and no layer leaves more than its

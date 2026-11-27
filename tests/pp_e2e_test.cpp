@@ -14169,10 +14169,12 @@ TEST(p150_hle_the_heads_stager_end_in_process_keeps_one_process_tokens) {
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
             mark.push_back(sv.lead.output().size());
         }
-        CHECK(prb_x(sv.port, 65536 + 131072 + 262144 + 524288));   /* + lever RGH (tp8 loop P152): the stand-in has one arena level, so its
-                                                                   * tick holds nothing; + lever LIR (P153): no PRB / PIE here, so no idle
-                                                                   * entry recalls; + lever VHI (P161, PREFILL round 122): both nodes take
-                                                                   * the 20-bit value, no PRB entry here to order victims for */
+        CHECK(prb_x(sv.port, 65536 + 131072 + 262144 + 524288 + 1048576));   /* + lever RGH (tp8 loop P152): the stand-in has one arena level,
+                                                                   * so its tick holds nothing; + lever LIR (P153): no PRB / PIE here, so no
+                                                                   * idle entry recalls; + lever VHI (P161, PREFILL round 122): both nodes
+                                                                   * take the 20-bit value, no PRB entry here to order victims for; + lever
+                                                                   * RKL (P162, round 123): the 21-bit value, one arena level here (its
+                                                                   * follower arena step returns before any level): no loan to keep */
         (void)post(sv.port, std::vector<int32_t>{ a[0] }, 1);
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         const json rc = post(sv.port, c, 12);

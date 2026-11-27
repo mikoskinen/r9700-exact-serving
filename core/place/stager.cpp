@@ -453,6 +453,16 @@ void PrefillStager::hide_early() {
     }
 }
 
+int64_t PrefillStager::need_before_end() const {
+    if (!mover_) return 0;
+    int64_t need = 0;
+    for (const Layer& L : layers_) {
+        if (L.layer >= layer_end_) continue;
+        need += mover_->stage_need(L.units);
+    }
+    return need;
+}
+
 void PrefillStager::drop_early() {
     if (n_early_ <= 0) return;
     ++es_.drop_loan;

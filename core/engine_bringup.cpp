@@ -31,6 +31,7 @@ using IqrGpuRelayout = int (*)(const void*, void*, int64_t, int64_t, uint32_t, u
 #include "format/table_share.h"
 #include "rad_plugin.h"
 #include "mem/vram_budget.h"
+#include "place/prb_pie.h"   /* tp8 loop P162 (lever RKL) */
 #include "kvstream/bringup.h"
 #include "kvstream/plan.h"
 #include "runtime/arena.h"
@@ -5883,6 +5884,9 @@ int Engine::start() {
             if (!ok) break;
             int64_t most = 0;
             for (int64_t b : r->arena_lent) most = std::max(most, b);
+            /* Lever RKL (tp8 loop P162): the full plan's ring region, within what the strip lends at all */
+            r->arena_lent_ring = r->stager.enabled()
+                ? std::min(most, rkl_ring_lend(top, P.arena_stage_off, P.arena_stage_bytes, kArenaGuard, RAD_ALIGN_UNIT)) : 0;
             if (most <= 0) continue;
             LoanStrip st;
             st.top = (char*)r->ctx.arena_base() + top;
@@ -5901,6 +5905,12 @@ int Engine::start() {
                           k > 1 ? ", " : "", humanb(ranks_[0]->arena_lent[k]).c_str(),
                           (long long)arena_rows_[k]);
             RAD_INFO("activation arena: lends %s", lv.c_str());
+            /* lever RKL (tp8 loop P162, fn4 pp_prb_x + 1048576; log only here): what a follower's full-plan pass keeps lent under it */
+            if (pp_on() && !pp_leader())
+                RAD_INFO("activation arena (lever RKL, fn4 pp_prb_x + 1048576, tp8 loop P162): a full-plan pass the prefill stager would "
+                         "stage nothing in keeps %s at the arena's top lent on rank 0 (the ring region, %s, above the full plan's buffers "
+                         "and the guard; today 0); a pass that would stage a pooled unit takes it back as today",
+                         humanb(ranks_[0]->arena_lent_ring).c_str(), humanb(ranks_[0]->program.arena_stage_bytes).c_str());
             /* lever BRL (tp8 loop D173): the leader's rungs, what an armed multi-prompt step there keeps lent (log only) */
             if (pp_on() && pp_leader() && !arena_brp_rows_.empty()) {
                 std::string br;

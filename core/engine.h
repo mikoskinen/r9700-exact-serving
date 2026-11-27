@@ -1396,6 +1396,12 @@ private:
      * and where its pooled experts are read from, never a byte of its arithmetic. */
     int     fola_ = 0;
     int64_t fola_passes_ = 0, fola_small_ = 0, fola_reclaims_ = 0, fola_armed_ = 0, fola_ticks_ = 0;
+    /* Lever RKL (tp8 loop P162, fn4 pp_prb_x + 1048576, prb_pie.h): follower full-plan passes that kept the ring region lent (`kept`:
+     * of them `unarmed` would not have armed today, the rest armed with nothing to stage), that tried and took it back for a pooled
+     * unit (`back`); PRB victims found resident at a leave (FRL's parts and the final leave skip them: `vres` all ranks, `vres0` rank 0),
+     * per prompt (`p*`) and over the run (log only). */
+    struct RklAcc { int64_t kept = 0, unarmed = 0, back = 0, vres = 0, vres0 = 0; };
+    RklAcc  rkl_acc_, rkl_prompt_;
     /* tp8 loop D163 (lever BRG, RADIANCE_PP_ARENA_RUNGS at a follower's start; empty = today): the rungs it added between the
      * ladder's (Engine::probe_arena_levels), and the follower passes that ran at one of them (fol_arena_step; log only). */
     std::vector<int64_t> arena_brg_rows_;

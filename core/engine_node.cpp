@@ -2687,13 +2687,23 @@ int Engine::fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id, bool f
         ++fsa_segs_;
         if (fsa_id != fsa_last_id_) { ++fsa_passes_; fsa_last_id_ = fsa_id; }
     }
-    for (auto& r : ranks_) {
+    /* Lever RKL (tp8 loop P162, fn4 pp_prb_x + 1048576, prb_pie.h): a full-plan pass that is no FSA segment first keeps the ring region
+     * lent (every rank has one) and runs unarmed; if it would arm today and a rank's routed layers before its layer end hold a pooled
+     * unit after that reclaim, every rank takes the rest back and arms as today (below the loop). Off: today's rule exactly. */
+    bool rkl = rkl_on(pp_follower(), fn4::pp_prb_x()) && level == 0 && !fsa && !ranks_.empty();
+    for (auto& r : ranks_) rkl = rkl && rkl_tries(true, level, false, r->arena_lent_ring);
+    bool rkl_would_arm = false;
+    int64_t rkl_need = 0;
+    std::vector<char*> rkl_ring(rkl ? ranks_.size() : 0, nullptr);
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        auto& r = ranks_[ri];
         if (above_span && r->stager.has_held()) {
             RAD_TRY(rad_dev_set(r->device));
             r->stager.drop_held(r->ctx.stream(), false);
             if (r->index == 0) ++fsa_level_drops_;
         }
         const int64_t allow = fsa ? std::min(r->arena_lent[(size_t)level], r->arena_lent_sa[span_k])
+                            : rkl ? r->arena_lent_ring
                                   : r->arena_lent[(size_t)level];
         if (r->mover.loan(Mover::kLendArena) > allow || r->mover.loan_held(Mover::kLendArena) > allow) {
             RAD_TRY(rad_dev_set(r->device));
@@ -2706,10 +2716,18 @@ int Engine::fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id, bool f
             if (r->index == 0) ++fola_reclaims_;
         }
         RAD_TRY(r->ctx.set_level(level));
-        char* const ring = fsa ? r->stager.ring_low()   /* lever FSA: lever SA's place (the span level's own, else SA's) */
-                         : !stage ? nullptr
-                         : level == 0 ? r->stager.ring_full()
-                         : arena_last_ == arena_span_rows_ && r->arena_low_off >= 0 ? r->stager.ring_low() : nullptr;
+        char* const ring0 = fsa ? r->stager.ring_low()   /* lever FSA: lever SA's place (the span level's own, else SA's) */
+                          : !stage ? nullptr
+                          : level == 0 ? r->stager.ring_full()
+                          : arena_last_ == arena_span_rows_ && r->arena_low_off >= 0 ? r->stager.ring_low() : nullptr;
+        if (rkl) {   /* lever RKL: today's ring kept for the fallback; what it would stage, read after the reclaim above */
+            rkl_ring[ri] = ring0;
+            if (ring0 && r->stager.enabled() && b->n_tok >= r->stager.min_rows()) {
+                rkl_would_arm = true;
+                rkl_need = std::max(rkl_need, r->stager.need_before_end());
+            }
+        }
+        char* const ring = rkl ? nullptr : ring0;
         r->stager.set_ring(ring);
         /* lever FSA: counted as lever SA's short passes, every pooled unit copied; lever FSK (tp8 loop D181, stage_noyield + 64 x K):
          * only those one of the last K recorded big steps routed (the rest read in place) */
@@ -2720,6 +2738,31 @@ int Engine::fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id, bool f
         r->stager.set_seg_first(fsa ? fsa_seg_first : INT32_MIN);   /* tp8 loop D157 */
         if (fsa_sw && above_span && ring != r->stager.ring_low()) r->stager.note_written(r->stager.ring_low());   /* D157 */
         if (r->index == 0 && ring && r->stager.enabled() && (b->n_tok >= r->stager.min_rows() || fsa)) armed = true;
+    }
+    if (rkl && !rkl_keeps(rkl_would_arm, rkl_need)) {
+        /* lever RKL: a pooled unit to stage on some rank -- today's rule on every rank (the whole loan back, the full plan's ring) */
+        for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+            auto& r = ranks_[ri];
+            const int64_t allow = r->arena_lent[(size_t)level];
+            if (r->mover.loan(Mover::kLendArena) > allow || r->mover.loan_held(Mover::kLendArena) > allow) {
+                RAD_TRY(rad_dev_set(r->device));
+                const int st = r->mover.reclaim(Mover::kLendArena, allow, &r->heat);
+                if (st < 0) {
+                    RAD_ERR("follower rank %d: taking the arena back from the expert slab for a %lld-token pass (lever RKL's "
+                            "fallback): %s", r->index, (long long)b->n_tok, rad_strerror(st));
+                    return st;
+                }
+            }
+            r->stager.set_ring(rkl_ring[ri]);
+            r->stager.set_full(rkl_ring[ri] != nullptr, 0, false);
+            if (r->index == 0 && rkl_ring[ri] && r->stager.enabled() && b->n_tok >= r->stager.min_rows()) armed = true;
+        }
+        ++rkl_acc_.back;
+        ++rkl_prompt_.back;
+    } else if (rkl) {
+        ++rkl_acc_.kept;
+        ++rkl_prompt_.kept;
+        if (!rkl_would_arm) { ++rkl_acc_.unarmed; ++rkl_prompt_.unarmed; }
     }
     if (armed) ++fola_armed_;
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);

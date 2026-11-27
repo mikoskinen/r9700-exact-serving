@@ -5710,7 +5710,13 @@ int Engine::prb_leave_part(int32_t lo, int32_t hi, const char* why) {
         }
         if (drop.empty()) continue;
         std::vector<int32_t> back;
-        for (int32_t u : r.prb_out) if (r.mover.prb_pooled(u)) back.push_back(u);
+        for (int32_t u : r.prb_out) {
+            if (r.mover.prb_pooled(u)) back.push_back(u);
+            else if (rkl_on(pp_follower(), fn4::pp_prb_x())) {   /* lever RKL's quantity: a victim resident in a slot the loan kept */
+                ++rkl_prompt_.vres;
+                if (rp.get() == ranks_[0].get()) ++rkl_prompt_.vres0;
+            }
+        }
         std::stable_sort(back.begin(), back.end(), [&](int32_t a, int32_t c) {
             return P.units[(size_t)a].layer < P.units[(size_t)c].layer;
         });
@@ -5760,6 +5766,12 @@ int Engine::prb_leave(const char* why, int fill_step) {
         std::vector<int32_t> back = r.prb_out;
         std::vector<int32_t> drop = r.prb_in;
         const Plan& P = r.plan;
+        if (rkl_on(pp_follower(), fn4::pp_prb_x()))   /* lever RKL's quantity (tp8 loop P162): victims the swap skips as resident */
+            for (int32_t u : r.prb_out)
+                if (!r.mover.prb_pooled(u)) {
+                    ++rkl_prompt_.vres;
+                    if (rp.get() == ranks_[0].get()) ++rkl_prompt_.vres0;
+                }
         /* Lever TFL: the tail layers' units still pooled that are not victims come in too, each against one of its class's
          * coldest resident body units that the leave keeps (tfl_pick); one swap, so every layer's copies go in layer order. */
         std::vector<int32_t> fin, fout;
@@ -5845,6 +5857,21 @@ int Engine::prb_leave(const char* why, int fill_step) {
                  humanb(ranks_[0]->mover.loan(Mover::kLendArena)).c_str(),
                  pp_follower() && ifl_on(fn4::pp_prb_x()) ? "; IFL on" : "");
         for (auto& rp : ranks_) rp->ifl_fills = rp->ifl_fill_bytes = 0;
+    }
+    /* Lever RKL (tp8 loop P162; the follower's, once a prompt while on or after it acted): this prompt's full-plan passes and the
+     * victims its leaves found resident in the kept ring region */
+    if (pp_follower() && !ranks_.empty() &&
+        (rkl_on(true, fn4::pp_prb_x()) || rkl_prompt_.kept + rkl_prompt_.back + rkl_prompt_.vres > 0)) {
+        rkl_acc_.vres += rkl_prompt_.vres;
+        rkl_acc_.vres0 += rkl_prompt_.vres0;
+        RAD_INFO("lever RKL (pp_prb_x + 1048576, tp8 loop P162): this prompt's full-plan passes kept the ring region lent in %lld (%lld of "
+                 "them would not have armed, the rest armed with nothing to stage) and took it back in %lld (a pooled unit to stage); "
+                 "%lld PRB victims were resident at the leave and not restored (rank 0 %lld); the ring region %s on rank 0; "
+                 "so far %lld kept, %lld back, %lld victims resident (rank 0 %lld)%s",
+                 (long long)rkl_prompt_.kept, (long long)rkl_prompt_.unarmed, (long long)rkl_prompt_.back,
+                 (long long)rkl_prompt_.vres, (long long)rkl_prompt_.vres0, humanb(ranks_[0]->arena_lent_ring).c_str(), (long long)rkl_acc_.kept, (long long)rkl_acc_.back,
+                 (long long)rkl_acc_.vres, (long long)rkl_acc_.vres0, rkl_on(true, fn4::pp_prb_x()) ? "; RKL on" : "; RKL off");
+        rkl_prompt_ = RklAcc{};
     }
     /* Lever RGH (tp8 loop P152; the leader's, once a prompt it held a regrow in) */
     if (rgh_ticks_ > 0) {

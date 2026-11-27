@@ -231,6 +231,10 @@ public:
      * op of. Its routed layers from there on are not staged, and the next pass's first layers are paced on the last ones
      * the pass runs. INT32_MAX (the default, and every pass the plugin does not plan): every layer, as before. */
     void set_layer_end(int32_t layer) { layer_end_ = layer; }
+    /* Lever RKL (tp8 loop P162, prb_pie.h): the bytes an armed pass would copy into the ring for its routed layers before the layer
+     * end set_layer_end gave (the mover's stage need of each such layer's units, at the residency now); 0 when none of them is pooled.
+     * Read only. */
+    int64_t need_before_end() const;
     /* Routed layers armed passes did not stage for a layer end below their last (cumulative; lever PSK's /stats). */
     int64_t layers_skipped() const { return skipped_; }
 
