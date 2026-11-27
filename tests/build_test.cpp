@@ -402,6 +402,32 @@ TEST(the_decode_rung_variable_takes_a_list_of_row_counts) {
     CHECK(arena_decode_rows_list(nullptr, &bad).empty());
 }
 
+/* Lever BRG (tp8 loop D163, RADIANCE_PP_ARENA_RUNGS): a rung added between the ladder's keeps the ladder's rule -- a multiple
+ * of 256 rows above the first rung, below the span's shared level (else the chunk), not one the arena has already (the pair's
+ * follower: ladder 256 / 1024, span 2112, decode 48, chunk 4160 -> top 2112). */
+TEST(a_follower_rung_is_a_multiple_of_256_between_the_first_rung_and_the_span_level) {
+    const std::vector<int64_t> have = { 48, 256, 1024, 2112 };
+    std::string why;
+    CHECK(arena_rung_rows_ok(1280, 256, 2112, have, &why));
+    CHECK(arena_rung_rows_ok(1536, 256, 2112, have, &why));
+    CHECK(arena_rung_rows_ok(1792, 256, 2112, have, &why));
+    CHECK(arena_rung_rows_ok(512, 256, 2112, have, &why));
+    CHECK(!arena_rung_rows_ok(1152, 256, 2112, have, &why));
+    CHECK(why.find("multiple of 256") != std::string::npos);
+    CHECK(!arena_rung_rows_ok(0, 256, 2112, have, &why));
+    CHECK(!arena_rung_rows_ok(-256, 256, 2112, have, &why));
+    CHECK(!arena_rung_rows_ok(256, 256, 2112, have, &why));
+    CHECK(why.find("first rung") != std::string::npos);
+    CHECK(!arena_rung_rows_ok(2304, 256, 2112, have, &why));   /* above the span level: a full-plan pass today */
+    CHECK(why.find("span's shared level") != std::string::npos);
+    CHECK(!arena_rung_rows_ok(3840, 256, 2112, have, &why));
+    CHECK(arena_rung_rows_ok(3840, 256, 4160, { 48, 256, 1024 }, &why));   /* no span level: below the chunk */
+    CHECK(!arena_rung_rows_ok(4352, 256, 4160, { 48, 256, 1024 }, &why));
+    CHECK(!arena_rung_rows_ok(1024, 256, 2112, have, &why));
+    CHECK(why.find("already") != std::string::npos);
+    CHECK(arena_rung_rows_ok(1024, 256, 2112, { 48, 256 }, &why));
+}
+
 /* A DeepSeek-V4.1-shaped plan (TP4 rank, 4160-row chunk, 512k context): the index score plane is
  * [irows = 256, cmax] f32, 2 MiB a row, the largest transient. Today's sizing declare keeps it at
  * irows at every level, so a rung below 256 rows saves only the row-scaled buffers; with the plane at

@@ -1800,6 +1800,10 @@ int Engine::declare() {
     }
 
     for (auto& t : th) t.join();
+    /* tp8 loop D163 (DECODE round 130, log only): the follower allocates ~116 MiB a card more than the leader between 'plugins
+     * loaded' and 'declared' (START 91: -742 vs -626 MiB; the code objects come later, at the budget's reading) -- this point and
+     * 'linked to the peer' split that span into the link, the plugin's declare + kernel init on every rank, and the rest */
+    vram_trace("the plugin declared on every rank (kernels selected and initialised)");
 
     /* Declare always completes and reports the full miss list (spec §1 step 4), after the join and
      * in rank order so lists do not interleave. Printed once when all ranks agree (the normal
@@ -2305,9 +2309,20 @@ void Engine::probe_arena_levels() {
     for (auto& r : ranks_) r->arena_levels.clear();
     RadArchProbe pb{};
     (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
+    arena_brg_rows_.clear();
+    const char* brg_env = getenv("RADIANCE_PP_ARENA_RUNGS");   /* lever BRG (tp8 loop D163), below */
+    if (brg_env && !*brg_env) brg_env = nullptr;
+    if (brg_env && (!pp_on() || pp_leader())) {
+        RAD_WARN("RADIANCE_PP_ARENA_RUNGS=%s (lever BRG, tp8 loop D163) is a pipeline follower's: ignored on %s (lever SA's "
+                 "place is the span level's there)", brg_env, pp_on() ? "the leader" : "one node");
+        brg_env = nullptr;
+    }
     if (!pb.shape_probe_ok) {
         RAD_INFO("activation arena: not lent -- the '%s' plugin does not declare at a smaller step "
                  "size (RadArchProbe::shape_probe_ok)", plugins_.arch_plugin.c_str());
+        if (brg_env)
+            RAD_INFO("RADIANCE_PP_ARENA_RUNGS=%s (lever BRG, tp8 loop D163) has nothing to do here: the arena has one level",
+                     brg_env);
         return;
     }
     int64_t lo = 1;
@@ -2367,6 +2382,41 @@ void Engine::probe_arena_levels() {
         std::find(want.begin(), want.end(), span_rows) == want.end()) {
         want.push_back(span_rows);
         std::sort(want.begin(), want.end());
+    }
+    /* tp8 loop D163 (lever BRG, DECODE round 130; RADIANCE_PP_ARENA_RUNGS=<rows>[,<rows>...] at a pipeline FOLLOWER's start, unset =
+     * today): more rungs between the ladder's, each a multiple of 256 rows above the first rung and below the span's shared level
+     * (else the chunk; arena_rung_rows_ok), so a pass of fewer rows than the next rung up runs at a smaller level and the arena lends the expert
+     * slab what lies above it. Why (FINDINGS DECODE NOTE 07:5x 27.11., the follower's VRAM term by term on START 88 / 91): the
+     * follower binds c16 / c32 in BG stretches and a BG newcomer's body reads its pooled units in place; 64 of START 88's 110
+     * newcomers over 256 rows had 1,025 .. 2,112 rows and ran at the 2,112 level, whose loan on follower card 0 is 1.80 GiB against
+     * 2.20 at 1,024 rows and 2.98 at <= 48 -- with rungs at 1,280 / 1,536 a body of 1,025 .. 1,536 rows keeps ~0.2-0.3 GiB a card more
+     * of it (~50-70 units a rank). A leader ignores it: there lever SA's place is the span level's (stage_short steps of 1,025 ..
+     * 2,112 rows), which a smaller rung would take those steps off; one node (no pipeline) ignores it too. Placement only (rule A):
+     * a level is where a pass's transients sit and how much of the arena is lent, never a byte of its arithmetic -- the ladder's
+     * own rungs and the span's shared level are levels the same way. */
+    if (brg_env) {
+        /* below the span's shared level where there is one: a pass above it runs at the full plan, where the stager arms */
+        const int64_t arena_span_top = span_rows >= lo && span_rows < cfg_.max_tok ? span_rows : cfg_.max_tok;
+        std::string junk, said;
+        const std::vector<int64_t> rs = arena_decode_rows_list(brg_env, &junk);
+        if (!junk.empty())
+            RAD_WARN("activation arena: RADIANCE_PP_ARENA_RUNGS=%s: '%s' is not a row count; ignored", brg_env, junk.c_str());
+        for (const int64_t R : rs) {
+            std::string bad;
+            if (!arena_rung_rows_ok(R, lo, arena_span_top, want, &bad)) {
+                RAD_WARN("activation arena: RADIANCE_PP_ARENA_RUNGS=%s: %lld rows is not used -- %s", brg_env, (long long)R,
+                         bad.c_str());
+                continue;
+            }
+            want.push_back(R);
+            std::sort(want.begin(), want.end());
+            arena_brg_rows_.push_back(R);
+            said += fmt("%s%lld", said.empty() ? "" : ", ", (long long)R);
+        }
+        if (!said.empty())
+            RAD_INFO("RADIANCE_PP_ARENA_RUNGS=%s (lever BRG, tp8 loop D163): this follower's arena takes rungs at %s rows besides "
+                     "the ladder's, so a pass of fewer rows than the next rung up keeps the arena above that rung lent to the "
+                     "expert slab (the 'lends' line below; placement only)", brg_env, said.c_str());
     }
 
     /* One sizing declare per (level, rank), all in parallel: they select and initialise nothing,
@@ -5274,6 +5324,7 @@ int Engine::start() {
 
     /* tp8 S4: the other node, and the first rendezvous, before any weight is declared. */
     RAD_TRY(pp_connect());
+    vram_trace("linked to the peer (pp_connect)");   /* tp8 loop D163, log only */
 
     ranks_.clear();
     for (int i = 0; i < cfg_.tp; ++i) {
@@ -5413,6 +5464,10 @@ int Engine::start() {
             const char* sse = getenv("RADIANCE_STAGE_SPAN");
             const bool span_place = !(sse && (!std::strcmp(sse, "0") || !std::strcmp(sse, "off")));
             for (const ArenaLevel& lv : r->arena_levels) {
+                /* lever BRG's rungs (tp8 loop D163, a follower's) leave the stager's smallest pass where the ladder puts it: a
+                 * follower arms a pass of the ladder's sizes only at the full plan or at lever SA's place (FSA), neither of which
+                 * a rung lends, so its rungs move no stager rule */
+                if (std::find(arena_brg_rows_.begin(), arena_brg_rows_.end(), lv.rows) != arena_brg_rows_.end()) continue;
                 if (lv.rows != arena_span_rows_) { top_level = std::max(top_level, lv.rows); continue; }
                 const int64_t off = (lv.end + kArenaGuard + RAD_ALIGN_UNIT - 1) /
                                     RAD_ALIGN_UNIT * RAD_ALIGN_UNIT;
