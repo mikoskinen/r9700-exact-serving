@@ -21337,7 +21337,7 @@ TEST(pp_send_ash_the_switch_takes_0_1_needs_its_env_and_follows) {
  * scheduler's; 0 / 1 / 2 (lever WAITK's modes), anything else refused by name; nothing is allocated, so 1 / 2 are taken without
  * RADIANCE_AQL_WAITK (unset here: the switch reads 0). That the AQL backend's waits follow it is pp_switch_test's case (this binary
  * links the device fakes, not core/device/aql.cpp). */
-TEST(aql_waitk_the_switch_takes_0_1_2_and_reads_its_env_unset) {
+TEST(aql_waitk_the_switch_takes_0_1_2_3_and_reads_its_env_unset) {
     DstSwitches restore;
     const int i = fn4::switch_index("aql_waitk");
     REQUIRE(i == (int)fn4::kAqlWaitk);
@@ -21348,22 +21348,23 @@ TEST(aql_waitk_the_switch_takes_0_1_2_and_reads_its_env_unset) {
     CHECK(fn4::follower_switch(i));
     CHECK(!fn4::sched_switch(i));
     std::string err;
-    for (int v : { 0, 1, 2 }) CHECK(fn4::check("aql_waitk", v, &err));
-    for (int v : { -1, 3, 256 }) {
+    for (int v : { 0, 1, 2, 3 }) CHECK(fn4::check("aql_waitk", v, &err));   /* tp8 loop P155: 3 = lever ASK (late-stream event waits) */
+    for (int v : { -1, 4, 256 }) {
         CHECK(!fn4::check("aql_waitk", v, &err));
         CHECK(err.find("aql_waitk takes 0") != std::string::npos);
         CHECK(err.find("RADIANCE_AQL_WAITK") != std::string::npos);
+        CHECK(err.find("3 (lever ASK, tp8 loop P155") != std::string::npos);
     }
     REQUIRE(std::getenv("RADIANCE_AQL_WAITK") == nullptr);
     CHECK_EQ(fn4::aql_waitk(), 0);
     CHECK(fn4::state_json().find("\"aql_waitk\": 0") != std::string::npos);
-    for (int v : { 1, 2, 0, 2, 0 }) {
+    for (int v : { 1, 2, 0, 3, 2, 0 }) {
         CHECK(DstSwitches::set("aql_waitk", v));
         CHECK_EQ(fn4::aql_waitk(), v);
         CHECK(fn4::state_json().find("\"aql_waitk\": " + std::to_string(v)) != std::string::npos);
     }
     /* a refused value leaves the switch as it was */
-    CHECK(!DstSwitches::set("aql_waitk", 3));
+    CHECK(!DstSwitches::set("aql_waitk", 4));
     CHECK_EQ(fn4::aql_waitk(), 0);
 }
 
