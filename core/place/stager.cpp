@@ -879,7 +879,7 @@ int PrefillStager::end_pass_body(RadStream s) {
 }
 
 /* ---- lever SA: the recent routing ---------------------------------------------------------------- */
-void PrefillStager::note_routed(int32_t layer, const int32_t* counts, int32_t n_expert, int32_t step, bool push) {
+void PrefillStager::note_routed(int32_t layer, const int32_t* counts, int32_t n_expert, int32_t step, bool push, int hit_k) {
     if (!counts || layer < 0 || (size_t)layer >= layer_ix_.size() || step < 0) return;
     const int32_t li = layer_ix_[(size_t)layer];
     if (li < 0) return;
@@ -892,7 +892,15 @@ void PrefillStager::note_routed(int32_t layer, const int32_t* counts, int32_t n_
     const int32_t n = std::min<int32_t>(n_expert, (int32_t)row.size());
     for (int32_t e = 0; e < n; ++e)
         if (counts[e] > 0 && row[(size_t)e] >= 0) {
-            int32_t& st = stamp_[(size_t)row[(size_t)e]];
+            const int32_t u = row[(size_t)e];
+            if (hit_k > 0 && !push) {   /* lever FSK (D181, log only): a routed pooled unit of the body in flight, in its pick or not */
+                one_.assign(1, u);
+                if (mover_->stage_need(one_) > 0) {
+                    ++fk_.routed;
+                    if (picked(u, hit_k)) ++fk_.hit;
+                }
+            }
+            int32_t& st = stamp_[(size_t)u];
             st = std::max(st, step);
         }
 }
