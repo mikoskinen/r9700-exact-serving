@@ -3900,6 +3900,129 @@ TEST(lever_ifl_the_idle_entry_settles_the_arena_loan_and_fills_so_the_cold_passe
     }
 }
 
+/* Lever LIR (tp8 loop P153, PREFILL round 120): the LEADER's idle recall. The switch bit (pp_prb_x 262144, the leader's) and the
+ * recall rule (prb_pie.h lir_on / lir_recalls); then on a PRB rig with an arena lender, the leader's PIE idle entry after decode (the
+ * loan at the decode level, every lent slot filled from the hottest pooled units -- body units among them) in two orders:
+ *   0 today: the entry with the loan still lent (the body's pooled units in, as many coldest non-body residents out), then the cold's
+ *     first head's arena_step at the full plan recalls the loan to 0 -- body units that sat in lent slots go back to their host
+ *     copies (the units PIE's adopt then tops up on that head: DRIFT mxD1 16k 772 units / 3.38 GiB);
+ *   1 LIR: the loan recalled to 0 first, then the entry, then the same first head -- it recalls nothing and no body unit is pooled.
+ * Both keep every unit's bytes (placement only), no two units share bytes; under LIR the whole body is on the card after the head's
+ * recall, and the leave restores the victims. */
+TEST(lever_lir_the_leaders_idle_entry_recalls_the_loan_first_so_the_first_head_pools_no_body_unit) {
+    CHECK(!rad::lir_on(true, 0));
+    CHECK(!rad::lir_on(true, -1));
+    CHECK(!rad::lir_on(true, 6011));     /* the kept FLH form */
+    CHECK(!rad::lir_on(true, 202619));   /* + HLE + RGH */
+    CHECK(!rad::lir_on(true, 262143));
+    CHECK(rad::lir_on(true, 262144));
+    CHECK(rad::lir_on(true, 399227));    /* 6011 + RGH + LIR */
+    CHECK(rad::lir_on(true, 524287));
+    CHECK(!rad::lir_on(false, 399227));  /* a follower: its IFL (bit 512) settles its own loan */
+    CHECK(!rad::lir_recalls(0, 0));
+    CHECK(rad::lir_recalls(1, 0));
+    CHECK(rad::lir_recalls(0, 1));       /* units still held in lent slots */
+    CHECK(rad::lir_recalls(8 * MiB, 8 * MiB));
+
+    for (int mode = 0; mode < 2; ++mode) {
+        PrbRig r;
+        REQUIRE(r.plan.dynamic);
+        CHECK_OK(r.build(true, true));
+        REQUIRE(r.m.prb_keep());
+        REQUIRE(r.m.flex_capacity() > 0);
+        /* the decode before the idle gap: the loan at the decode level, every lent slot filled (the leader ticks only after steps) */
+        CHECK_OK(r.m.set_loan(Mover::kLendArena, Loan::kAll));
+        for (Deadline dl; (r.m.loan_held(Mover::kLendArena) == 0 || any_busy(r.h, r.plan)) && !dl.passed();)
+            CHECK_OK(r.m.idle_tick(&r.h));
+        REQUIRE(r.m.loan_held(Mover::kLendArena) > 0);
+        /* a unit in a lent slot is neither PRB-resident nor PRB-pooled (Mover::prb_resident skips flex slots): the entry neither
+         * enters it nor counts it, and the first head's recall drops it */
+        auto body_lent = [&]() {
+            int n = 0;
+            for (int32_t u : r.units)
+                if (r.plan.units[(size_t)u].layer < PrbRig::kB && !r.m.prb_resident(u) && !r.m.prb_pooled(u)) ++n;
+            return n;
+        };
+        const int body_lent_before = body_lent();
+        /* LIR's recall, before the entry picks its victims */
+        if (mode == 1) {
+            REQUIRE(rad::lir_recalls(r.m.loan(Mover::kLendArena), r.m.loan_held(Mover::kLendArena)));
+            CHECK_OK(r.m.reclaim(Mover::kLendArena, 0, &r.h));
+            CHECK_EQ(r.m.loan(Mover::kLendArena), (int64_t)0);
+            CHECK_EQ(r.m.loan_held(Mover::kLendArena), (int64_t)0);
+            CHECK(!rad::lir_recalls(r.m.loan(Mover::kLendArena), r.m.loan_held(Mover::kLendArena)));
+            CHECK(r.bytes_ok());
+            CHECK(r.disjoint());
+        }
+        /* PIE's idle entry: the body's pooled units in, as many of the coldest-listed non-body residents out (as prb_enter picks) */
+        std::vector<int32_t> in, out;
+        for (int32_t u : r.units) {
+            const MoveUnit& mu = r.plan.units[(size_t)u];
+            if (r.h.busy(u)) continue;
+            if (mu.layer < PrbRig::kB && r.m.prb_pooled(u)) in.push_back(u);
+        }
+        for (int32_t u : r.units) {
+            const MoveUnit& mu = r.plan.units[(size_t)u];
+            if (r.h.busy(u) || mu.layer < PrbRig::kB || !r.m.prb_resident(u)) continue;
+            if (out.size() < in.size()) out.push_back(u);
+        }
+        REQUIRE(!in.empty());
+        REQUIRE(out.size() == in.size());
+        int64_t placed = 0, bytes = 0;
+        CHECK_OK(r.m.prompt_swap(in, out, &r.h, &placed, &bytes));
+        CHECK_EQ(placed, (int64_t)in.size());
+        std::vector<int32_t> prb_in, prb_out;
+        for (int32_t u : in) if (r.m.prb_resident(u)) prb_in.push_back(u);
+        for (int32_t u : out) if (r.m.prb_pooled(u)) prb_out.push_back(u);
+        CHECK_EQ(prb_in.size(), in.size());
+        const int body_lent_entry = body_lent();
+        if (mode == 1)
+            for (int32_t u : r.units)
+                if (r.plan.units[(size_t)u].layer < PrbRig::kB) CHECK(r.m.prb_resident(u));   /* LIR: the whole body in slab slots */
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+        r.m.prb_settle();
+        /* the cold's first head at the full plan: Engine::arena_step's recall of the loan to 0 */
+        r.work.run(r.compute);
+        const bool head_recalls = r.m.loan(Mover::kLendArena) > 0 || r.m.loan_held(Mover::kLendArena) > 0;
+        CHECK(head_recalls == (mode == 0));
+        if (head_recalls) CHECK_OK(r.m.reclaim(Mover::kLendArena, 0, &r.h));
+        for (Deadline dl; any_busy(r.h, r.plan) && !dl.passed();) CHECK_OK(r.m.idle_tick(&r.h));
+        int body_pooled = 0;
+        for (int32_t u : r.units)
+            if (r.plan.units[(size_t)u].layer < PrbRig::kB && r.m.prb_pooled(u)) ++body_pooled;
+        fprintf(stderr, "    LIR order %d: body units in lent slots before the entry %d, after it %d; pooled by the first head's recall %d\n",
+                mode, body_lent_before, body_lent_entry, body_pooled);
+        CHECK(body_lent_before > 0);          /* the decode-level fill had placed body units in lent slots */
+        if (mode == 0) {
+            CHECK_EQ(body_lent_entry, body_lent_before);   /* today: the entry cannot see them ... */
+            CHECK_EQ(body_pooled, body_lent_entry);        /* ... and the first head's recall pools them for PIE's adopt to top up */
+        } else {
+            CHECK_EQ(body_lent_entry, 0);     /* LIR: recalled before the entry, which then brought them in to slab slots */
+            CHECK_EQ(body_pooled, 0);         /* nothing for the first head to recall, nothing to top up */
+        }
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+        /* the leave: the victims still pooled back (lowest layer first), the entry's body out */
+        r.work.run(r.compute);
+        std::vector<int32_t> back;
+        for (int32_t u : prb_out) if (r.m.prb_pooled(u)) back.push_back(u);
+        std::stable_sort(back.begin(), back.end(), [&](int32_t a, int32_t c) {
+            return r.plan.units[(size_t)a].layer < r.plan.units[(size_t)c].layer;
+        });
+        std::vector<int32_t> drop;
+        for (int32_t u : prb_in) if (r.m.prb_resident(u)) drop.push_back(u);
+        if (back.size() > drop.size()) back.resize(drop.size());
+        if (drop.size() > back.size()) drop.resize(back.size());
+        CHECK_OK(r.m.prompt_swap(back, drop, &r.h, &placed, &bytes));
+        CHECK_EQ(placed, (int64_t)back.size());
+        for (int32_t u : back) CHECK(r.m.prb_resident(u));
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+        r.m.prb_settle();
+    }
+}
+
 TEST(lever_tfl_pick_takes_the_tail_by_layer_against_the_coldest_body_of_each_class) {
     using rad::TflCand;
     std::vector<TflCand> tail = {

@@ -13849,7 +13849,8 @@ TEST(p150_hle_the_heads_stager_end_in_process_keeps_one_process_tokens) {
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
             mark.push_back(sv.lead.output().size());
         }
-        CHECK(prb_x(sv.port, 65536 + 131072));   /* + lever RGH (tp8 loop P152): the stand-in has one arena level, so its tick holds nothing */
+        CHECK(prb_x(sv.port, 65536 + 131072 + 262144));   /* + lever RGH (tp8 loop P152): the stand-in has one arena level, so its tick holds
+                                                          * nothing; + lever LIR (P153): no PRB / PIE here, so no idle entry recalls */
         (void)post(sv.port, std::vector<int32_t>{ a[0] }, 1);
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         const json rc = post(sv.port, c, 12);
@@ -13870,7 +13871,7 @@ TEST(p150_hle_the_heads_stager_end_in_process_keeps_one_process_tokens) {
         const bool said_v = llog.substr(0, pre_h).find(hle) != std::string::npos;   /* V's first cold: no head was shortened */
         const bool same_c = key(rc) == cold_c;
         fprintf(stderr, "    P150 HLE W(%s) %s lanes: V %zu pieces (%s), H %zu (%s), V %zu; tokens + probabilities %s / %s / %s one process's "
-                        "cold, the second prompt under H + RGH %s; the HLE line %s (under V %s)\n", arm.cut, arm.lanes, plan[0].size(),
+                        "cold, the second prompt under H + RGH + LIR %s; the HLE line %s (under V %s)\n", arm.cut, arm.lanes, plan[0].size(),
                 show(plan[0]).c_str(), plan[1].size(), show(plan[1]).c_str(), plan[2].size(), got[0] == cold ? "=" : "NOT =",
                 got[1] == cold ? "=" : "NOT =", got[2] == cold ? "=" : "NOT =", same_c ? "=" : "NOT =", said ? "present" : "ABSENT",
                 said_v ? "PRESENT" : "absent");
