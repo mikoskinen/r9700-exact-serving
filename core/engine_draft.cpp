@@ -1075,6 +1075,8 @@ void Engine::block_shape(int* block, int* steps) {
     }
     /* tp8 loop D23 (fn4 draft_short_blk): in process, the top choice runs the switch's declared block instead */
     sb = Scheduler::short_block_forced(sb, top, short_blk_.load(std::memory_order_relaxed));
+    /* lever D45 (DRAFTER round 274): draft_short_blk = the drafter's own block (engine_bringup registers it) -> the own block */
+    if (sb >= *block) sb = 0;
     if (sb > 0) {
         /* A tree (rad_drafter_tree) grows a tree of its own over the shorter pass, at most its
          * draft positions of nodes (DFlash2 attends across its block, so the short pass is not the

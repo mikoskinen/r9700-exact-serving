@@ -2004,6 +2004,12 @@ int Engine::declare() {
             for (const int64_t sb : p0.drafter_short_blocks)
                 if (sb >= 1 && sb < 63) m |= 1ull << sb;
             if (drafter_short_ < 63) m |= 1ull << drafter_short_;
+            /* lever D45 (DRAFTER round 274, 27.11.2026): the drafter's OWN block as a value too -- fn4 draft_short_blk = its block
+             * runs the own block where the start's short block would run (Engine::block_shape: then no short block), so one start
+             * verifies depth 5 at lanes of 16 (16 x 6 rows) beside a short block 4 (D3b4) in process. Exact: it moves only which
+             * declared block a drafter cycle runs (D23's rule); the trunk verifies what it proposes. */
+            const int64_t own = drafter_.block > 0 ? drafter_.block : drafter_.depth + 1;
+            if (drafter_.kind == RAD_DRAFT_BLOCK && !tree_ && own > drafter_short_ && own < 63) m |= 1ull << own;
         }
         fn4::short_register(m);
         if (m) {
