@@ -3114,7 +3114,11 @@ TEST(d154_fsa_is_both_nodes_switch_and_serves_one_process_tokens) {
     }
     const std::vector<std::string> senv = cat(kSplitEnv, { "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_PREFILL=1" });
     struct Arm { int lanes; const char* cut; int v; };
-    for (const Arm a : { Arm{ 1, "1,3", 8 }, Arm{ 2, "1,3", 9 }, Arm{ 3, "1,3", 25 }, Arm{ 2, "2,4", 13 } }) {
+    /* tp8 loop D160 (lever FS1, stage_noyield + 32): 41 (FS1 + SNY) and 57 (FS1 without the loan hold) taken the same way, 46
+     * refused naming FS1; the follower's FS1 line (split passes of 2+ prompts left unarmed) is printed, not checked: the lane set
+     * decides whether two newcomers ever share a split pass here */
+    for (const Arm a : { Arm{ 1, "1,3", 8 }, Arm{ 2, "1,3", 9 }, Arm{ 3, "1,3", 25 }, Arm{ 2, "2,4", 13 }, Arm{ 2, "1,3", 41 },
+                         Arm{ 3, "1,3", 57 } }) {
         Serving sv;
         sv.fenv_more.push_back("RADIANCE_PP_FOL_ARENA=3");
         REQUIRE(sv.start(a.cut, lane_shape(a.lanes), senv));
@@ -3126,6 +3130,12 @@ TEST(d154_fsa_is_both_nodes_switch_and_serves_one_process_tokens) {
         st = c2.send(sv.port, "/admin/fn4", json{ { "stage_noyield", 14 } }.dump()) ? c2.read(&out) : -1;
         CHECK_EQ(st, 400);
         CHECK(out.find("lever FSA (tp8 loop D154") != std::string::npos);
+        if (a.v >= 40) {   /* D160 */
+            Call c3;
+            st = c3.send(sv.port, "/admin/fn4", json{ { "stage_noyield", 46 } }.dump()) ? c3.read(&out) : -1;
+            CHECK_EQ(st, 400);
+            CHECK(out.find("lever FS1, tp8 loop D160") != std::string::npos);
+        }
         const std::vector<std::vector<int32_t>> got = lane_set(sv.port);
         int differ = 0;
         for (size_t k = 0; k < ref.size() && k < got.size(); ++k) differ += got[k] != ref[k];
@@ -3151,6 +3161,12 @@ TEST(d154_fsa_is_both_nodes_switch_and_serves_one_process_tokens) {
         CHECK(fl.find("lever FSA, fn4 stage_noyield + 8") == std::string::npos);   /* the stand-in arms nothing: no FSA line */
         fprintf(stderr, "    D154 W(%s) %d lane(s), stage_noyield %d, follower FAL 3 + one-layer segments: %d of %zu sequences differ "
                 "from one process\n", a.cut, a.lanes, a.v, differ, ref.size());
+        if (a.v < 40) CHECK(fl.find("lever FS1, fn4 stage_noyield + 32") == std::string::npos);   /* D160: no FS1 line without the bit */
+        else {
+            const size_t at = fl.rfind("lever FS1, fn4 stage_noyield + 32");
+            fprintf(stderr, "    D160 FS1 line: %s\n", at == std::string::npos ? "none (no split pass of 2+ prompts here)"
+                                                                               : fl.substr(at, fl.find('\n', at) - at).c_str());
+        }
     }
     /* the KL recordings (every scored position's log-probabilities), the switch at its start value on both nodes */
     const std::string rec = record_single(d / "single", { "--max-num-seqs", "6" });
