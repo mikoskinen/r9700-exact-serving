@@ -5329,6 +5329,9 @@ int Engine::prb_idle_tick(uint64_t now) {
     /* Lever IFL (tp8 loop R114): the follower's arena loan at a PRB body pass's level before the entry picks its victims, the
      * lent slots filled behind the entry's copies */
     const bool ifl = pp_follower() && ifl_on(fn4::pp_prb_x());
+    /* Lever FLIR (tp8 loop P165, + 4194304): the follower's loan recalled to 0 before IFL's step (which then grows and fills it) */
+    const bool flir = flir_on(pp_follower(), fn4::pp_prb_x());
+    if (flir) RAD_TRY(lir_loan());
     if (ifl) RAD_TRY(ifl_loan());
     /* Lever LIR (tp8 loop P153): the leader's arena loan recalled to 0 before the entry picks its victims */
     const bool lir = lir_on(!pp_follower(), fn4::pp_prb_x());
@@ -5345,6 +5348,16 @@ int Engine::prb_idle_tick(uint64_t now) {
                  lir_loan0_ >= 0 ? humanb(lir_loan0_).c_str() : "-", humanb(ranks_[0]->mover.loan(Mover::kLendArena)).c_str(),
                  humanb(lir_bytes_).c_str(), lir_ms_, pie_on_ ? "the body entered" : "the body did not enter",
                  (long long)lir_acc_.entries, (long long)lir_acc_.recalls, humanb(lir_acc_.bytes0).c_str());
+    }
+    if (flir) {
+        ++lir_acc_.entries;
+        RAD_INFO("lever FLIR (fn4 pp_prb_x + 4194304, tp8 loop P165): at FPIE's idle entry the follower's arena loan %s -> 0 B on rank 0 "
+                 "before IFL's step and the entry's victims (%s recalled over all ranks in %.2f ms; no body unit left in a lent slot for the "
+                 "cold's first full-plan pass to recall); the loan now %s on rank 0 (%s); %s; so far %lld entries, %lld recalls, %s on rank 0",
+                 lir_loan0_ >= 0 ? humanb(lir_loan0_).c_str() : "-", humanb(lir_bytes_).c_str(), lir_ms_,
+                 humanb(ranks_[0]->mover.loan(Mover::kLendArena)).c_str(), ifl ? "IFL's step grew it, its fill behind the entry" : "IFL off: it stays",
+                 pie_on_ ? "the body entered" : "the body did not enter", (long long)lir_acc_.entries, (long long)lir_acc_.recalls,
+                 humanb(lir_acc_.bytes0).c_str());
     }
     return RAD_OK;
 }

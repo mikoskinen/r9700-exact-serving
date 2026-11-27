@@ -10379,4 +10379,71 @@ TEST(lever_rkr_a_kept_rung_pass_grows_the_arena_loan_and_the_dispatch_behind_it_
     CHECK(pooled_at_leave[1] <= pooled_at_leave[0]);
 }
 
+/* Lever FLIR (tp8 loop P165, PREFILL round 124; fn4 pp_prb_x + 4194304 on the follower): the switch rule (flir_on), then on a PRB rig
+ * with an arena lender, the follower's FPIE idle entry after decode (the loan at the decode level, every lent slot filled from the
+ * hottest pooled units -- body units among them) in two orders:
+ *   0 IFL alone: the loan shrunk to the cap before the entry (ifl_act), the entry, IFL's fill -- the body units left in lent slots are
+ *     neither PRB-resident nor PRB-pooled, so the entry leaves them there (where the cold's first full-plan pass recalls them);
+ *   1 FLIR: the loan recalled to 0 first, then IFL's step grows it to the cap, the entry, the fill -- every body unit is PRB-resident
+ *     (in a budgeted slot), none sits in a lent slot.
+ * Both keep every unit's bytes (placement only) and no two units share bytes. */
+TEST(lever_flir_the_followers_idle_entry_recalls_the_loan_first_so_no_body_unit_stays_in_a_lent_slot) {
+    CHECK(!rad::flir_on(true, 0));
+    CHECK(!rad::flir_on(true, 4194303));
+    CHECK(!rad::flir_on(false, 4194304));        /* a leader ignores it (its own LIR is 262144) */
+    CHECK(rad::flir_on(true, 4194304));
+    CHECK(rad::flir_on(true, 8361851));          /* 4167547 (X + RKR) + FLIR */
+    CHECK(!rad::lir_on(false, 4194304));         /* the follower's bit is not the leader's LIR */
+    size_t lent_body[2] = { 0, 0 };
+    for (int mode = 0; mode < 2; ++mode) {
+        PrbRig r;
+        REQUIRE(r.plan.dynamic);
+        CHECK_OK(r.build(true, true));
+        REQUIRE(r.m.prb_keep());
+        const int64_t cap = Loan::kAll / 2;
+        /* decode: the loan at the decode level, every lent slot filled */
+        CHECK_OK(r.m.set_loan(Mover::kLendArena, Loan::kAll));
+        for (Deadline dl; (r.m.loan_held(Mover::kLendArena) == 0 || any_busy(r.h, r.plan)) && !dl.passed();)
+            CHECK_OK(r.m.idle_tick(&r.h));
+        CHECK(r.m.loan_held(Mover::kLendArena) > cap);
+        if (mode == 1) {   /* FLIR: lir_loan's recall to 0 */
+            CHECK(rad::lir_recalls(r.m.loan(Mover::kLendArena), r.m.loan_held(Mover::kLendArena)));
+            CHECK_OK(r.m.reclaim(Mover::kLendArena, 0, &r.h));
+            CHECK_EQ(r.m.loan_held(Mover::kLendArena), (int64_t)0);
+        }
+        /* IFL's step */
+        const rad::IflAct a = rad::ifl_act(r.m.loan(Mover::kLendArena), r.m.loan_held(Mover::kLendArena), cap);
+        CHECK(a == (mode == 1 ? rad::IflAct::kGrow : rad::IflAct::kShrink));
+        if (a == rad::IflAct::kShrink) CHECK_OK(r.m.reclaim(Mover::kLendArena, cap, &r.h));
+        else CHECK_OK(r.m.set_loan(Mover::kLendArena, cap));
+        /* the entry: the body's pooled units in, as many non-body residents out (by hand, as prb_enter picks) */
+        std::vector<int32_t> in, out;
+        for (int32_t u : r.units)
+            if (!r.h.busy(u) && r.plan.units[(size_t)u].layer < PrbRig::kB && r.m.prb_pooled(u)) in.push_back(u);
+        for (int32_t u : r.units) {
+            if (r.h.busy(u) || r.plan.units[(size_t)u].layer < PrbRig::kB || !r.m.prb_resident(u)) continue;
+            if (out.size() < in.size()) out.push_back(u);
+        }
+        int64_t placed = 0, bytes = 0;
+        if (!in.empty()) CHECK_OK(r.m.prompt_swap(in, out, &r.h, &placed, &bytes));
+        r.m.hold_turnover(true);
+        CHECK_OK(r.m.idle_tick(&r.h));   /* IFL's fill behind the entry's copies */
+        for (Deadline dl; any_busy(r.h, r.plan) && !dl.passed();) CHECK_OK(r.m.idle_tick(&r.h));
+        r.m.prb_settle();
+        for (int32_t u : r.units) {
+            if (r.plan.units[(size_t)u].layer >= PrbRig::kB) continue;
+            if (!r.m.prb_resident(u) && !r.m.prb_pooled(u) && r.h.tier(u) == Tier::VRAM) ++lent_body[mode];   /* in a lent slot */
+        }
+        if (mode == 1) {
+            for (int32_t u : r.units)
+                if (r.plan.units[(size_t)u].layer < PrbRig::kB && (size_t)placed == in.size()) CHECK(r.m.prb_resident(u) || r.m.prb_pooled(u));
+        }
+        CHECK(r.m.loan_held(Mover::kLendArena) <= cap);
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+    }
+    CHECK_EQ(lent_body[1], (size_t)0);   /* FLIR: no body unit in a lent slot */
+    fprintf(stderr, "    FLIR rig: body units in lent slots after the entry: IFL alone %zu, FLIR %zu\n", lent_body[0], lent_body[1]);
+}
+
 RAD_TEST_MAIN()

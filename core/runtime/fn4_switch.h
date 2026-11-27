@@ -1077,7 +1077,13 @@
  *                   one -- its buffers end below the full plan's -- and keeps that rung's whole lend (1.47 GiB at 3,072 / 1.28 at 3,584 on
  *                   m7's follower vs RKL's ~0.98-GiB ring region), the loan grown to it and its new slots filled behind the pass from the
  *                   hottest pooled units; every cold's last two pieces are rung-sized (16k 2,688 / 2,849, 64k / 131k 3,200 / 3,0xx); one
- *                   'lever RKR ...' line a prompt's leave on the follower; placement only. Unset = RADIANCE_PP_PRB_X at start (0 .. 4194303).
+ *                   'lever RKR ...' line a prompt's leave on the follower; placement only.
+ *                   4194304 = lever FLIR on the FOLLOWER (tp8 loop P165, PREFILL round 124; a leader ignores it): the leader's LIR there --
+ *                   at FPIE's idle entry the arena loan recalled to 0 before IFL's step (which grows it to the cap and fills it behind
+ *                   the entry's copies) and before the entry's victims, so the decode-time units of the lent slots (body units among
+ *                   them: mx167 V1 '2.99 GiB -> 1.81 GiB, 0 lent slots filled', then 0.778 GiB of body staged in every body pass and
+ *                   read in place in the last) are dropped first and the entry copies the body in whole; one 'lever FLIR ...' line an
+ *                   entry; placement only. Unset = RADIANCE_PP_PRB_X at start (0 .. 8388607).
  *   pp_wait_steal  scheduler, the two-node LEADER (tp8 loop P65, lever WST; 121 here, after pp_long_bg): D = 1 .. 8 -- a decode
  *                   lane's plan first takes FRESH waiting requests (never planned, nothing looked up or held) from the other decode
  *                   lanes' queues while it has a free card for each and the two lanes' live counts (running + waiting) stay within D
@@ -1753,11 +1759,11 @@ inline int  lbp_cap(int v) { return v > 0 ? (v >> 3) & 3 : 0; }
  * unset, is 0 = today). Each node's own, read at every armed prefill-stager pass (Ctx::run_step): 1 = that pass's collectives take no
  * link hold, so the stager's copy lists never pause for them (stage_link_hold, runtime/stager.h). */
 int  stage_noyield();
-/* PREFILL TEAM 1126 build round 2 (pp_prb_x, levers PWD / PTU): the switch once set, else RADIANCE_PP_PRB_X at start (0 .. 4194303: bits 1 PWD, 2 / 4 PTU, 8 PEL, 16 TFL, 32 FPIE, 64 / 128 / 256 FEL, 512 IFL, 1024 / 2048 FRL, 4096 FLH, 8192 PSS, 16384 PFR, 32768 SSO,
- * 65536 HLE, 131072 RGH, 262144 LIR, 524288 VHI (the follower's PRB entries / top-ups), 1048576 RKL (the follower's full-plan passes' loan), 2097152 RKR (with RKL: such a pass at a RUNGS_HIGH rung); anything else, or unset, is 0 = today); read at every weight wait (bit 1) and at every PRB release (bit 2: the leader's, bit 4: the
+/* PREFILL TEAM 1126 build round 2 (pp_prb_x, levers PWD / PTU): the switch once set, else RADIANCE_PP_PRB_X at start (0 .. 8388607: bits 1 PWD, 2 / 4 PTU, 8 PEL, 16 TFL, 32 FPIE, 64 / 128 / 256 FEL, 512 IFL, 1024 / 2048 FRL, 4096 FLH, 8192 PSS, 16384 PFR, 32768 SSO,
+ * 65536 HLE, 131072 RGH, 262144 LIR, 524288 VHI (the follower's PRB entries / top-ups), 1048576 RKL (the follower's full-plan passes' loan), 2097152 RKR (with RKL: such a pass at a RUNGS_HIGH rung), 4194304 FLIR (the follower's idle entry recall); anything else, or unset, is 0 = today); read at every weight wait (bit 1) and at every PRB release (bit 2: the leader's, bit 4: the
  * follower's; bit 32 at the follower's idle ticks, 64 / 128 / 256 / 1024 / 2048 / 4096 at its prompt's last pass, 512 at its idle entry; 32768 at the leader's every lone prefill piece's plan;
  * 65536 at the leader's every head part's issue; 131072 at the leader's every arena tick; 262144 at the leader's PIE idle entry; 1048576 / 2097152 at the follower's every
- * full-plan pass's arena step and every PRB leave). */
+ * full-plan pass's arena step and every PRB leave; 4194304 at the follower's FPIE idle entry). */
 int  pp_prb_x();
 /* tp8 loop D148 (lever EKP in process): stage_noyield's value = SNY's bit 0 + 2 x EKP's mode (0 .. 2) */
 inline int stage_noyield_sny(int v) { return v > 0 ? v & 1 : 0; }

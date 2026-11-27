@@ -336,6 +336,16 @@ inline IflAct ifl_act(int64_t loan, int64_t held, int64_t cap) {
  * at a cap of 0). */
 constexpr int kPrbXLir = 262144;
 inline bool lir_on(bool leader, int prb_x) { return leader && prb_x > 0 && (prb_x & kPrbXLir) != 0; }
+/* Lever FLIR (tp8 loop P165, PREFILL round 124; fn4 pp_prb_x + 4194304, the FOLLOWER's): LIR on the follower -- at FPIE's idle entry
+ * every rank's arena loan goes to 0 BEFORE IFL's loan step (which then grows it to a PRB body pass's level and fills it behind the
+ * entry's copies, as after a cold) and before the entry picks its victims. M (mx167-c31m, milestone 7's form logged, the follower's
+ * own lines): after decode the entry finds the loan at the decode level and IFL only shrinks it to the cap ('2.99 GiB -> 1.81 GiB
+ * ..., 0 lent slots filled'), so the lent slots keep decode-time units, body units among them; the cold's first 4,096-row pass
+ * reclaims them to the host, every body pass then stages them ('10 routed layers staged, 0.778 GiB' a pass, rank 0) and the unarmed
+ * last pass reads them in place (V1 1,349 vs V2 / V3 1,315 / 1,325 ms first plan -> first token); after a cold the same step reads
+ * '0 B -> 1.81 GiB, 1688 lent slots filled'. A leader ignores the bit (its own LIR is 262144). Placement only (rule A). */
+constexpr int kPrbXFlir = 4194304;
+inline bool flir_on(bool follower, int prb_x) { return follower && prb_x > 0 && (prb_x & kPrbXFlir) != 0; }
 inline bool lir_recalls(int64_t loan, int64_t held) { return ifl_act(loan, held, 0) == IflAct::kShrink; }
 
 /* The follower's frame after an idle entry (Engine::prb_follow): adopt for the frame PRB's follower rule would enter at,

@@ -14382,9 +14382,10 @@ TEST(p162_rkl_at_start_on_both_nodes_serves_one_process_tokens) {
         CHECK_EQ(one.lead.finish(60), 0);
     }
     /* milestone 6's 513915 + VHI (524288) + RKL (1048576); tp8 loop P164 (PREFILL round 124): + RKR (2097152) at W(1,3) 2 lanes, the
-     * 22-bit value (0 .. 4194303 taken), the follower started with RADIANCE_PP_ARENA_RUNGS_HIGH (one arena level here: nothing to do) */
+     * 22-bit value (0 .. 4194303 taken), the follower started with RADIANCE_PP_ARENA_RUNGS_HIGH (one arena level here: nothing to do); P165: + FLIR
+     * (4194304) at W(2,4) 3 lanes, the 23-bit value (the stand-in has no PRB idle entry: wiring only) */
     struct Arm { int lanes; const char* cut; int v; };
-    for (const Arm a : { Arm{ 2, "1,3", 2086779 }, Arm{ 3, "2,4", 2086779 }, Arm{ 2, "1,3", 2086779 + 2097152 } }) {
+    for (const Arm a : { Arm{ 2, "1,3", 2086779 }, Arm{ 3, "2,4", 2086779 }, Arm{ 2, "1,3", 2086779 + 2097152 }, Arm{ 3, "2,4", 2086779 + 2097152 + 4194304 } }) {
         const int v = a.v;
         const std::vector<std::string> senv = cat(kSplitEnv, { "RADIANCE_PP_PRB_X=" + std::to_string(v) });
         Serving sv;
