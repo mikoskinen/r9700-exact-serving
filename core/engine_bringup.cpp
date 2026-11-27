@@ -2384,8 +2384,8 @@ void Engine::probe_arena_levels() {
         std::sort(want.begin(), want.end());
     }
     /* tp8 loop D163 (lever BRG, DECODE round 130; RADIANCE_PP_ARENA_RUNGS=<rows>[,<rows>...] at a pipeline FOLLOWER's start, unset =
-     * today): more rungs between the ladder's, each a multiple of 256 rows above the first rung and below the chunk
-     * (arena_rung_rows_ok), so a pass of fewer rows than the next rung up runs at a smaller level and the arena lends the expert
+     * today): more rungs between the ladder's, each a multiple of 256 rows above the first rung and below the span's shared level
+     * (else the chunk; arena_rung_rows_ok), so a pass of fewer rows than the next rung up runs at a smaller level and the arena lends the expert
      * slab what lies above it. Why (FINDINGS DECODE NOTE 07:5x 27.11., the follower's VRAM term by term on START 88 / 91): the
      * follower binds c16 / c32 in BG stretches and a BG newcomer's body reads its pooled units in place; 64 of START 88's 110
      * newcomers over 256 rows had 1,025 .. 2,112 rows and ran at the 2,112 level, whose loan on follower card 0 is 1.80 GiB against
@@ -2395,13 +2395,15 @@ void Engine::probe_arena_levels() {
      * a level is where a pass's transients sit and how much of the arena is lent, never a byte of its arithmetic -- the ladder's
      * own rungs and the span's shared level are levels the same way. */
     if (brg_env) {
+        /* below the span's shared level where there is one: a pass above it runs at the full plan, where the stager arms */
+        const int64_t arena_span_top = span_rows >= lo && span_rows < cfg_.max_tok ? span_rows : cfg_.max_tok;
         std::string junk, said;
         const std::vector<int64_t> rs = arena_decode_rows_list(brg_env, &junk);
         if (!junk.empty())
             RAD_WARN("activation arena: RADIANCE_PP_ARENA_RUNGS=%s: '%s' is not a row count; ignored", brg_env, junk.c_str());
         for (const int64_t R : rs) {
             std::string bad;
-            if (!arena_rung_rows_ok(R, lo, cfg_.max_tok, want, &bad)) {
+            if (!arena_rung_rows_ok(R, lo, arena_span_top, want, &bad)) {
                 RAD_WARN("activation arena: RADIANCE_PP_ARENA_RUNGS=%s: %lld rows is not used -- %s", brg_env, (long long)R,
                          bad.c_str());
                 continue;
