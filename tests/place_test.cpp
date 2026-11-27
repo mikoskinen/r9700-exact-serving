@@ -16,6 +16,7 @@
 #include "place/stager.h"
 #include "place/planner.h"
 #include "place/prb_pie.h"
+#include "place/fsb_pick.h"   /* tp8 loop D171 (lever FSB) */
 
 #include <dirent.h>
 #include <unistd.h>
@@ -3299,6 +3300,111 @@ TEST(lever_pfr_a_deferred_swap_publishes_now_and_copies_at_the_flush) {
 /* PREFILL round 116 (QUEUE R116 / P143): the PRB copy line's start -- card ms from the compute stream's mark at a swap's gate to its
  * copies' start on the transfer stream. A swap on an idle transfer stream starts at its gate (~0); one queued behind earlier transfer
  * work starts that work's length later. Marks only: the same units move, with the same bytes, either way. */
+/* Lever FSB (tp8 loop D171, DECODE round 135, Mover::fsb_swap / fsb_publish / fsb_settle + place/fsb_pick.h): behind a BG body's segment
+ * the next segment's pooled units are copied into the slots of the passed layers' coldest residents. The pick takes the next segment's
+ * pooled units only (up to the budget) and as many victims of their class from the passed layers only; the swap drops the victims to
+ * their host copies at once and copies the picked units in behind the compute stream, but leaves them PUBLISHED AT THEIR HOST COPIES and
+ * in flight (busy, neither resident nor pooled: no other path takes them) until fsb_publish -- so a reader issued between reads the
+ * right bytes in place and waits on nothing; prb_settle / fsb_settle before the publish change nothing; the publish puts each unit at
+ * its slot (settled where the copy landed, else in transfer with its layer's event, settled by fsb_settle once it passed); a
+ * prompt_swap naming an in-flight unit skips it. Twenty rounds, the body walking forward and back, compute in flight across every
+ * swap: every unit's bytes are its own wherever it is published, no two share a byte, the resident count never changes, and nothing
+ * stays in flight. */
+TEST(lever_fsb_copies_the_next_segment_in_and_publishes_it_only_before_that_segment) {
+    PrbRig r;
+    REQUIRE(r.plan.dynamic);
+    CHECK_OK(r.build());
+    REQUIRE(r.m.prb_keep());
+    CHECK(r.bytes_ok());
+    rad::ResidencyTable* res = r.m.residency();
+    REQUIRE(res != nullptr);
+    auto host_addr = [&](int32_t u) {   /* the unit's published address is its host copy (not a slab slot) */
+        const MoveUnit& mu = r.plan.units[(size_t)u];
+        const rad::WeightSlot* ws = res->lookup(mu.weights.front());
+        return ws && r.h.tier(u) == Tier::HostPinned && ws->ready == nullptr;
+    };
+    auto n_res = [&]() { int n = 0; for (int32_t u : r.units) n += r.h.tier(u) == Tier::VRAM ? 1 : 0; return n; };
+    const int res0 = n_res();
+    /* the pick: layers [0, 2) passed, the next segment [2, 3), a budget of 3 */
+    {
+        const FsbPick pk = fsb_pick(r.plan, r.m, r.h, 0, 2, 2, 3, 3);
+        REQUIRE(!pk.in.empty());
+        CHECK(pk.in.size() <= 3);
+        CHECK_EQ(pk.in.size(), pk.out.size());
+        CHECK(pk.cand >= (int64_t)pk.in.size());
+        for (int32_t u : pk.in) CHECK(r.plan.units[(size_t)u].layer == 2 && r.m.prb_pooled(u));
+        for (int32_t u : pk.out) CHECK(r.plan.units[(size_t)u].layer < 2 && r.m.prb_resident(u));
+        const FsbPick none = fsb_pick(r.plan, r.m, r.h, 0, 2, 2, 3, 0);
+        CHECK(none.in.empty() && none.out.empty());
+    }
+    int64_t total_late = 0, total_landed = 0;
+    for (int k = 0; k < 20; ++k) {
+        /* odd rounds walk back: the body passed [2, 4), the next segment [0, 2) */
+        const bool fwd = (k & 1) == 0;
+        const FsbPick pk = fwd ? fsb_pick(r.plan, r.m, r.h, 0, 2, 2, 4, 4) : fsb_pick(r.plan, r.m, r.h, 2, 4, 0, 2, 4);
+        if (pk.in.empty()) continue;
+        r.work.run(r.compute);   /* readers in flight across the swap */
+        int64_t placed = 0, bytes = 0;
+        CHECK_OK(r.m.fsb_swap(pk.in, pk.out, &r.h, &placed, &bytes));
+        CHECK_EQ(placed, (int64_t)pk.in.size());
+        CHECK_EQ(bytes, placed * (int64_t)MiB);
+        CHECK(r.m.fsb_unpublished());
+        for (int32_t u : pk.in) {
+            CHECK(r.m.fsb_holds(u));
+            CHECK(r.h.busy(u));
+            CHECK(!r.m.prb_pooled(u) && !r.m.prb_resident(u));   /* in flight: no other path takes it */
+            CHECK(host_addr(u));                                 /* still read in place, waiting on nothing */
+        }
+        for (int32_t u : pk.out) CHECK(r.m.prb_pooled(u) && host_addr(u));
+        /* a prompt_swap naming them skips them (no victim, no slot) */
+        {
+            int64_t p2 = 0, b2 = 0;
+            CHECK_OK(r.m.prompt_swap(pk.in, std::vector<int32_t>{}, &r.h, &p2, &b2));
+            CHECK_EQ(p2, 0);
+        }
+        CHECK(r.disjoint());
+        std::vector<char*> at_host;
+        for (int32_t u : pk.in) at_host.push_back(r.addr(u));
+        if (k % 4 == 2) {
+            /* published before the copies are known to have landed: in transfer with their layer's event, settled behind it */
+            int64_t landed = 0, late = 0;
+            CHECK_OK(r.m.fsb_publish(&r.h, &landed, &late));
+            CHECK_EQ(landed + late, placed);
+            total_late += late;
+            total_landed += landed;
+            CHECK(!r.m.fsb_unpublished());
+            CHECK(r.bytes_ok());   /* syncs both streams: every published address holds its unit's bytes */
+            r.m.prb_settle();
+            r.m.fsb_settle(&r.h);
+        } else {
+            CHECK(r.bytes_ok());   /* the readers in between: right bytes in place (both streams drained here) */
+            r.m.prb_settle();      /* PRB's settle and FSB's before the publish change nothing */
+            r.m.fsb_settle(&r.h);
+            for (int32_t u : pk.in) CHECK(r.m.fsb_holds(u) && host_addr(u));
+            int64_t landed = 0, late = 0;
+            CHECK_OK(r.m.fsb_publish(&r.h, &landed, &late));
+            CHECK_EQ(landed, placed);   /* the copies had landed: published settled */
+            CHECK_EQ(late, 0);
+            total_landed += landed;
+        }
+        CHECK(!r.m.fsb_live());
+        for (size_t i = 0; i < pk.in.size(); ++i) CHECK(r.addr(pk.in[i]) != at_host[i]);   /* moved to its slot at the publish */
+        for (int32_t u : pk.in) {
+            CHECK(!r.m.fsb_holds(u));
+            CHECK(!r.h.busy(u));
+            CHECK(r.m.prb_resident(u));
+            CHECK(r.h.tier(u) == Tier::VRAM);
+            CHECK(res->lookup(r.plan.units[(size_t)u].weights.front())->ready == nullptr);
+        }
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+        CHECK_EQ(n_res(), res0);   /* a swap moves residency, never adds or loses a slot */
+    }
+    CHECK(total_landed > 0);
+    fprintf(stderr, "    lever FSB: 20 rounds, %lld units published settled, %lld in transfer\n", (long long)total_landed,
+            (long long)total_late);
+}
+
 TEST(lever_prb_copy_line_says_when_the_copies_started_after_the_gate) {
     PrbRig r;
     REQUIRE(r.plan.dynamic);
