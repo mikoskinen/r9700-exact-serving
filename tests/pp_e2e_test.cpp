@@ -13778,8 +13778,8 @@ TEST(p148_sso_plans_the_span_pieces_in_process_with_one_process_tokens) {
 /* tp8 loop P150 (lever HLE = fn4 pp_prb_x + 65536, the leader's; PREFILL round 119) in p148's geometry (a CONV window,
  * --checkpoint-interval 512, --prefill-span 2, --max-num-batched-tokens 1088, lever G 256, CONE1 640 + its cut back): one start runs
  * the same cold 3,944-token prompt three times without a prefix cache -- V (pp_prb_x 0), H (65536) and V again, the switch POSTed to the
- * leader between them (a one-token request after each POST: a step release applies it before the cold plans) -- then, under H, a
- * second cold prompt of 2,600 tokens, at W(1,3) 2 lanes (the wrap-around cut) and W(2,4) 3 lanes: every run returns, token and
+ * leader between them (a one-token request after each POST: a step release applies it before the cold plans) -- then, under H + lever
+ * RGH (65536 + 131072, tp8 loop P152), a second cold prompt of 2,600 tokens, at W(1,3) 2 lanes (the wrap-around cut) and W(2,4) 3 lanes: every run returns, token and
  * probability, one process's cold run; the leader's piece plan is the same under V and H (the lever moves no boundary); the leader names
  * the lever at the first head whose pass end lay past the cut (PSK none on the stand-in: every prefill head) and not before the first
  * H request (its line comes at the first and every 64th shortened head, so V's first cold is the window it can be absent from). The
@@ -13849,7 +13849,7 @@ TEST(p150_hle_the_heads_stager_end_in_process_keeps_one_process_tokens) {
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
             mark.push_back(sv.lead.output().size());
         }
-        CHECK(prb_x(sv.port, 65536));
+        CHECK(prb_x(sv.port, 65536 + 131072));   /* + lever RGH (tp8 loop P152): the stand-in has one arena level, so its tick holds nothing */
         (void)post(sv.port, std::vector<int32_t>{ a[0] }, 1);
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         const json rc = post(sv.port, c, 12);
@@ -13870,7 +13870,7 @@ TEST(p150_hle_the_heads_stager_end_in_process_keeps_one_process_tokens) {
         const bool said_v = llog.substr(0, pre_h).find(hle) != std::string::npos;   /* V's first cold: no head was shortened */
         const bool same_c = key(rc) == cold_c;
         fprintf(stderr, "    P150 HLE W(%s) %s lanes: V %zu pieces (%s), H %zu (%s), V %zu; tokens + probabilities %s / %s / %s one process's "
-                        "cold, the second prompt under H %s; the HLE line %s (under V %s)\n", arm.cut, arm.lanes, plan[0].size(),
+                        "cold, the second prompt under H + RGH %s; the HLE line %s (under V %s)\n", arm.cut, arm.lanes, plan[0].size(),
                 show(plan[0]).c_str(), plan[1].size(), show(plan[1]).c_str(), plan[2].size(), got[0] == cold ? "=" : "NOT =",
                 got[1] == cold ? "=" : "NOT =", got[2] == cold ? "=" : "NOT =", same_c ? "=" : "NOT =", said ? "present" : "ABSENT",
                 said_v ? "PRESENT" : "absent");

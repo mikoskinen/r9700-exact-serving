@@ -3566,6 +3566,12 @@ TEST(lever_pie_decides_adopt_leave_and_idle_entry_by_prbs_rule_and_pel_leaves_be
     CHECK(!rad::pel_leaves_at_head(true, true, 1, 4042, 4042));    /* a draft pass */
     CHECK(!rad::pel_leaves_at_head(true, true, 0, -1, 4041));      /* more chunks follow */
     CHECK(!rad::pel_leaves_at_head(true, true, 0, 4042, 4041));    /* another lane's step before it */
+    /* lever RGH (tp8 loop P152): the leader holds the arena loan's regrow only with the bit, PRB on and the body held */
+    CHECK(rad::rgh_holds(true, true, true, true));
+    CHECK(!rad::rgh_holds(false, true, true, true));   /* a follower: its IFL sets the loan at FPIE's idle entry */
+    CHECK(!rad::rgh_holds(true, false, true, true));   /* off: today's regrow */
+    CHECK(!rad::rgh_holds(true, true, false, true));   /* no PRB on this start */
+    CHECK(!rad::rgh_holds(true, true, true, false));   /* the body out (left, or never in): decode regrows as before */
     /* RADIANCE_PP_PRB_IDLE_MS */
     CHECK_EQ(rad::pie_parse_ms(nullptr), (uint64_t)0);
     CHECK_EQ(rad::pie_parse_ms(""), (uint64_t)0);
