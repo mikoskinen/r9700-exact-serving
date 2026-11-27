@@ -4228,6 +4228,53 @@ static int wmk_code_dq64(int ty, long long Ntot, long long K, long long M) {
     if (Ntot == 1280 && K == 15360) return 73471044;
     return 0;
 }
+/* Lever DQ96 (DRAFTER track 27.11.2026 round 273, lever D45's dense term: depth 4 / 5 at lanes of 16 = 80 / 96 verify rows): a 65..96-row
+ * dense call on a tile-interleaved (IL = served) q6_K / q5_K / q8_0 weight runs in ONE part-order launch of the code each shape is fastest
+ * on, where today it runs the IL prefill form (no decode code above kWmkBand5 = 64: wmk_take) -- 2.3-3.3x the 48-row pieces for the pairs.
+ * xeon GPU1 r273a / r273b / r273d (milestone 7's lib 870a78b4, ds41_wmk 40019, IL, cold chain >= 256 MiB, median of 10, one process a
+ * pin), us a call at 80 / 96 rows, today's one-call form -> 595012 (86578244 is 0.4-4 us faster at 80 rows and takes 65..80; the q6_K o_a
+ * pair at 81..96 98636868) (today's BI_DBAND pieces 48 + 32 / 48 + 48 beside it):
+ *   q6_K q_a + kv pair 1792 x 5120  120.5 / 123.1 -> 595012 50.4 / 58.5 (pieces 52.2 / 62.0); q5_K 112.5 / 118.1 -> 57.2 / 66.4;
+ *        q8_0 81.7 / 82.2 -> 46.8 / 56.5
+ *   o_a pair 2048 x 4096            q6_K 99.8 / 102.0 -> 595012 43.6 / 98636868 48.3 (47.1 / 56.2); q5_K 88.8 / 97.2 -> 595012 49.4 / 57.1;
+ *        q8_0 68.7 / 68.4 -> 42.2 / 49.8
+ *   o_b 5120 x 2048                 q6_K 51.1 / 51.5 -> 595012 48.5 / 50.3; q5_K 70.4 / 78.9 -> 58.6 / 58.8; q8_0 58.2 / 59.0 -> 54.4 / 56.4
+ *   shexp gate_up 1536 x 5120       q6_K 61.1 / 61.9 -> 595012 42.0 / 50.4 (51.8 / 61.6); q8_0 47.4 / 46.5 -> 41.2 / 49.3 (52499524 39.7 at 80)
+ *   shexp gate_up 1024 x 5120       q6_K 60.6 / 61.8 -> 595012 32.6 / 33.6; q8_0 42.4 / 42.2 -> 32.0 / 32.6
+ *   Engram E2 part 1600 x 6144      q6_K 73.2 / 75.2 -> 595012 49.1 / 59.3;  FCS part 1280 x 15360 q8_0 119.4 / 118.2 -> 93.8 / 104.7
+ *   head 32320 x 5120 (f32 C)       q6_K 81..96 rows: 577.4 -> 98636868 535.2 at 96 (65..80: no code faster)
+ * Not taken (the IL prefill form is fastest): q_b 8192 x 1280 (plain and fold a), shexp down (fold e), Engram kv 6400 x 6144, every other
+ * shape. The same bytes (rule A): r273c --wmgcheck q6_K / q5_K / q8_0 --wmk 70724,595012,94442564,86578244,8459332,98636868 = every row
+ * alone at M 1..130 and place, WMKCROSS each code == 70724 (the decode band's bytes = the prefill form's under ds41_wmk >= 1).
+ * Switch: fn4 ds41_wmk + 80000 (bit 3 of value / 10000; e.g. 120019 = DQ64 + DQ96 on mode 19) or RADIANCE_DS41_DQ96=1 at load while no
+ * switch value has been set; unset / 0: today's launches. Its value is the callers' only above 64 rows (gg_gemm_run's IL branch, the pair's
+ * IL launch, r4d_gg_wk_take_code), so a plugin that never issues a 65..96-row dense call sees no change. */
+std::atomic<int> g_wk_dq96{-1};
+int r4d_gg_dq96_get() {
+    int v = g_wk_dq96.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("RADIANCE_DS41_DQ96");
+        int unread = -1;
+        const int want = e && e[0] == '1' && !e[1] ? 1 : 0;
+        if (g_wk_dq96.compare_exchange_strong(unread, want) && want)
+            std::fprintf(stderr, "radiance: libr4d: lever DQ96 (dense calls of 65..96 rows in ONE part-order launch, the same bytes) on from load\n");
+        v = g_wk_dq96.load(std::memory_order_relaxed);
+    }
+    return v;
+}
+void r4d_gg_dq96_set(int on) { g_wk_dq96.store(on == 1 ? 1 : 0, std::memory_order_relaxed); }
+constexpr long long kWmkBand96 = 96;
+static int wmk_code_dq96(int ty, long long Ntot, long long K, long long M, bool head, int il) {
+    if (!il || M <= kWmkBand5 || M > kWmkBand96 || g_wmk.load(std::memory_order_relaxed) < 1 || r4d_gg_dq96_get() <= 0) return 0;
+    if (ty != GG_Q6_K && ty != GG_Q5_K && ty != GG_Q8_0) return 0;
+    if (head) return ty == GG_Q6_K && Ntot == 32320 && K == 5120 && M > 80 ? 98636868 : 0;
+    const int c = M <= 80 ? 86578244 : 595012;   /* r273b / r273d: 86578244 fastest at 80 rows, 595012 at 96 (within 1-4 us of each other) */
+    if (Ntot == 2048 && K == 4096) return ty == GG_Q6_K && M > 80 ? 98636868 : c;
+    if ((Ntot == 1792 && K == 5120) || (Ntot == 5120 && K == 2048) || (Ntot == 1536 && K == 5120) || (Ntot == 1024 && K == 5120)) return c;
+    if (ty == GG_Q6_K && Ntot == 1600 && K == 6144) return c;
+    if (ty == GG_Q8_0 && Ntot == 1280 && K == 15360) return c;
+    return 0;
+}
 static int wmk_code_cif(long long Ntot, long long K, long long M, bool head) {
     constexpr int G2NT1 = 6362180, G2KP1NT1 = 23139396, G2X4 = 52499524, G1DP2 = 8459332, RNT1 = 73471044, RK1NT1 = 90248260,
                   RK1N1D2 = 98636868;
@@ -4409,7 +4456,7 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
  * plan is the chain's under every switch value. */
 extern "C" int r4d_gg_wk_take_code(int ty, long long Ntot, long long K, long long M, int il) {
     if (il) {
-        if (!(g_gg_wk || wmk_take(M) || (wmk_now() < 1 && M <= kGgDecodeRows))) return 0;
+        if (!(g_gg_wk || wmk_take(M) || (wmk_now() < 1 && M <= kGgDecodeRows))) return wmk_code_dq96(ty, Ntot, K, M, false, il);   /* lever DQ96 (round 273) */
     } else if (!(g_gg_wk || wmk_take(M))) {
         return 0;
     }
@@ -4444,6 +4491,13 @@ int gg_gemm_run(RadStream s, int ty, bool logits, const uint16_t* xd, long long 
                                             &yd, &y_ld, &Nv, M, K, nullptr);
             if (wk != R4D_WK_DECLINE) {
                 if (!g_gg_wk) wmk_count(M);
+                return wk;
+            }
+        } else if (const int dq = !g_gg_wk ? wmk_code_dq96(ty, N, K, M, logits && N >= 16384, il) : 0) {   /* lever DQ96 (round 273): 65..96 rows */
+            const long long Nv = N;
+            const int wk = r4d_gg_wk_run_il(s, dq, ty, logits, 1, &xd, &x_ld, &x_al, &wd, w_ld, &yd, &y_ld, &Nv, M, K, nullptr);
+            if (wk != R4D_WK_DECLINE) {
+                wmk_count(M);
                 return wk;
             }
         }
@@ -4988,17 +5042,18 @@ extern "C" int r4d_rad_gemm_nt_ggml_pair(const RadArgs* a, RadStream s) {
      * it declines runs as the two gemm_nt_ggml launches below, each of them in the part-order form where it takes them */
     const bool wmk = !g_gg_wk && wmk_take(M);
     const int il = gt->il;   /* lever Q6IL: one IL launch for both weights where the band's form takes them, else two IL gemm calls */
-    if ((g_gg_wk || wmk || (il && wmk_now() < 1 && M <= kGgDecodeRows)) && ty == ty2 && w_ld == w2_ld) {
+    const int dq96 = !g_gg_wk && !wmk && ty == ty2 ? wmk_code_dq96(ty, N + N2, K, M, false, il) : 0;   /* lever DQ96 (round 273): 65..96 rows */
+    if ((g_gg_wk || wmk || dq96 || (il && wmk_now() < 1 && M <= kGgDecodeRows)) && ty == ty2 && w_ld == w2_ld) {
         const uint16_t* xs2[2] = { (const uint16_t*)x->data, (const uint16_t*)x2->data };
         const long long xl2[2] = { x_ld, x2_ld }, yl2[2] = { y_ld, y2_ld }, nv2[2] = { N, N2 };
         const int xa2[2] = { x_al, x2_al };
         const uint8_t* ws2[2] = { (const uint8_t*)w->data, (const uint8_t*)w2->data };
         void* ys2[2] = { y->data, y2->data };
-        const int wcode = g_gg_wk ? g_gg_wk : wmk_code(ty, N + N2, K, M, false, il != 0);
+        const int wcode = g_gg_wk ? g_gg_wk : dq96 ? dq96 : wmk_code(ty, N + N2, K, M, false, il != 0);
         const int wk = il ? r4d_gg_wk_run_il(s, wcode, ty, false, 2, xs2, xl2, xa2, ws2, w_ld, ys2, yl2, nv2, M, K, nullptr)
                           : r4d_gg_wk_run(s, wcode, ty, false, 2, xs2, xl2, xa2, ws2, w_ld, ys2, yl2, nv2, M, K, nullptr);
         if (wk != R4D_WK_DECLINE) {
-            if (wmk) wmk_count(M);
+            if (wmk || dq96) wmk_count(M);
             return wk;
         }
     }
@@ -5193,6 +5248,7 @@ extern "C" int rad_fn4_switch(const char* name, int value) {
         r4d_gg_wk_cif_set((value / 10000) & 1);
         r4d_gg_hpf_set(((value / 10000) >> 1) & 1);
         r4d_gg_dq64_set(((value / 10000) >> 2) & 1);   /* + 40000: lever DQ64 (round 263) */
+        r4d_gg_dq96_set(((value / 10000) >> 3) & 1);   /* + 80000: lever DQ96 (round 273) */
         return 1;
     }
     if (!std::strcmp(name, "ds41_attn_dec")) return r4d_attn_dec_sw_set(value);
@@ -5223,8 +5279,10 @@ extern "C" int rad_fn4_value(const char* name, int* applied) {
     if (!std::strcmp(name, "ds41_mix_fin")) { *applied = r4d_mix_fin_get(); return 1; }
     if (!std::strcmp(name, "ds41_tsk")) { *applied = r4d_tsk_get(); return 1; }
     if (!std::strcmp(name, "ds41_wmk")) {   /* lever HSS: + 100 x mask; lever CIF: + 10000; lever HPF: + 20000 */
-        const int w = wmk_now(), m = r4d_gg_wk3_hss_get(), c = r4d_gg_wk_cif_get(), hp = r4d_gg_hpf_get(), dq = r4d_gg_dq64_get();
-        *applied = w + (w >= 1 && m > 0 ? 100 * m : 0) + (w >= 1 && c > 0 ? 10000 : 0) + (w >= 1 && hp > 0 ? 20000 : 0) + (w >= 1 && dq > 0 ? 40000 : 0); return 1;
+        const int w = wmk_now(), m = r4d_gg_wk3_hss_get(), c = r4d_gg_wk_cif_get(), hp = r4d_gg_hpf_get(), dq = r4d_gg_dq64_get(),
+                  d9 = r4d_gg_dq96_get();
+        *applied = w + (w >= 1 && m > 0 ? 100 * m : 0) + (w >= 1 && c > 0 ? 10000 : 0) + (w >= 1 && hp > 0 ? 20000 : 0) + (w >= 1 && dq > 0 ? 40000 : 0) +
+                   (w >= 1 && d9 > 0 ? 80000 : 0); return 1;
     }
     if (!std::strcmp(name, "ds41_attn_dec")) { *applied = r4d_attn_dec_sw_get(); return 1; }
     if (!std::strcmp(name, "gg_gemv_m16")) { *applied = r4d_gg_mr_m16_get(); return 1; }
