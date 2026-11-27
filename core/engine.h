@@ -1359,6 +1359,15 @@ private:
      * ladder's (Engine::probe_arena_levels), and the follower passes that ran at one of them (fol_arena_step; log only). */
     std::vector<int64_t> arena_brg_rows_;
     int64_t brg_passes_ = 0;
+    /* tp8 loop D172 (lever BRP, RADIANCE_PP_ARENA_RUNGS_HIGH at a follower's start + fn4 arena_hold + 100000; empty / below 100000
+     * = today): the rungs above the span's shared level (Engine::probe_arena_levels), which only a split pass takes (fol_level),
+     * the follower passes that ran at one (fol_arena_step) and the split passes above the span's level that the switch left at the
+     * full plan (log only). */
+    std::vector<int64_t> arena_brp_rows_;
+    int64_t brp_passes_ = 0, brp_full_ = 0;
+    /* The follower's level for a pass of `need` rows: arena_level's rule over every level but lever BRP's rungs, which a pass
+     * takes only when `brp_ok` (a split pass the stager does not arm) and fn4 arena_hold carries + 100000 (tp8 loop D172). */
+    int  fol_level(int64_t need, bool brp_ok) const;
     /* tp8 loop D154 (lever FSA, fn4 stage_noyield + 8, DECODE round 124): with bit 2, a lone prefill pass the follower runs in
      * segments (a BG newcomer's body) at the span's shared level, of at least the stager's rows, arms the prefill stager at
      * lever SA's place with SA's loan (arena_lent_sa) on every segment, `fsa_id` (> 0) naming the split pass and `fsa_more`
@@ -1372,8 +1381,10 @@ private:
     /* tp8 loop D157 (DECODE round 126): `fsa_seg_first`, the segment's first model layer (the stager's walk starts there:
      * PrefillStager::set_seg_first); under the switch, a pass whose level's buffers reach lever SA's place and that does not
      * arm there marks it (PrefillStager::note_written: the next armed segment there waits for that pass's compute) */
+    /* `brp_ok` (tp8 loop D172, lever BRP): the pass is a split pass the stager does not arm (no FSA segment), so it may take a
+     * RADIANCE_PP_ARENA_RUNGS_HIGH rung under fn4 arena_hold + 100000 (fol_level) */
     int  fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id = 0, bool fsa_more = false,
-                        int32_t fsa_seg_first = INT32_MIN);
+                        int32_t fsa_seg_first = INT32_MIN, bool brp_ok = false);
     void fola_line(const char* when);
     /* Lever Z0-A (RADIANCE_DS41_ARENA_DECODE_ROWS as a list, fn4 arena_d0): the largest decode rung declared
      * (the one today's decode and verify steps take), how many were accepted, and the switch. */

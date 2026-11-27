@@ -91,6 +91,10 @@ std::vector<int64_t> arena_decode_rows_list(const char* s, std::string* bad);
  * between the ladder's -- a multiple of 256, above the first rung `lo`, below `top` (the span's shared level, else the chunk),
  * not in `have`; the reason in `why` when not. */
 bool arena_rung_rows_ok(int64_t rows, int64_t lo, int64_t top, const std::vector<int64_t>& have, std::string* why);
+/* Lever BRP (tp8 loop D172, RADIANCE_PP_ARENA_RUNGS_HIGH, parsed with arena_decode_rows_list): whether `rows` may be a follower's
+ * rung ABOVE the span's shared level `span` (> 0: the arena has one) -- a multiple of 256, above `span`, below the chunk `max_tok`
+ * (the full plan), not in `have`; the reason in `why` when not. */
+bool arena_high_rung_rows_ok(int64_t rows, int64_t span, int64_t max_tok, const std::vector<int64_t>& have, std::string* why);
 
 /* Bytes a declared buffer occupies. 0 means the core cannot size it: a plugin-private dtype, legal
  * for a weight (the kernel's layout hook sizes it) but not for an activation. */
