@@ -34,6 +34,8 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     stats_ = HeatCounters{};
     guard_x100_[0] = (int64_t)std::lround((double)params_.min_gain * 100.0);   /* lever L2's mirrors */
     guard_x100_[1] = (int64_t)std::lround((double)params_.hysteresis * 100.0);
+    pg_start_ = params_.prefill_gain;   /* lever PHG: P 0 puts this back */
+    pg_x100_ = 0;
 
     const size_t n = plan.units.size();
     tier_.assign(n, Tier::VRAM);

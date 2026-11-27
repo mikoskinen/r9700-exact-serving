@@ -5660,6 +5660,29 @@ TEST(the_drafters_lend_and_probe_back_off_switches_are_checked_and_reported) {
         CHECK(fn4::apply_pending(72, ssw));
         CHECK_EQ(ssw[fn4::kPlaceSwapLent], 0);
         CHECK_EQ(ssw[fn4::kHeatMinGainX100], 150);
+        /* tp8 loop D170 (lever PHG): heat_min_gain_x100 = M + 100000 x P, P 1 .. 100 the dual heat's prefill gain x 100; M and P
+         * each in range or refused by name; P 0 (every older value) is today's */
+        for (const char* b : { R"({"heat_min_gain_x100":110001})", R"({"heat_min_gain_x100":10100000})",
+                               R"({"heat_min_gain_x100":10100150})", R"({"heat_min_gain_x100":99999})" }) {
+            const HttpResponse r = f.post("/admin/fn4", b);
+            CHECK_EQ(r.status, 400);
+            CHECK(has(r.body, "lever PHG"));
+        }
+        CHECK(fn4::heat_min_gain_ok(0) && fn4::heat_min_gain_ok(150) && fn4::heat_min_gain_ok(10000));
+        CHECK(fn4::heat_min_gain_ok(500150) && fn4::heat_min_gain_ok(100000) && fn4::heat_min_gain_ok(10010000));
+        CHECK(!fn4::heat_min_gain_ok(-1) && !fn4::heat_min_gain_ok(10001) && !fn4::heat_min_gain_ok(110001) &&
+              !fn4::heat_min_gain_ok(10100000));
+        CHECK_EQ(fn4::heat_min_gain_part(500150), 150);
+        CHECK_EQ(fn4::heat_prefill_gain_part(500150), 5);
+        CHECK_EQ(fn4::heat_prefill_gain_part(150), 0);
+        CHECK_EQ(f.post("/admin/fn4", R"({"heat_min_gain_x100":500150})").status, 200);
+        CHECK(fn4::apply_pending(73, ssw));
+        CHECK_EQ(ssw[fn4::kHeatMinGainX100], 500150);
+        fn4::note_sched(fn4::kHeatMinGainX100, 500150);
+        CHECK(has(f.get("/admin/fn4").body, "\"heat_min_gain_x100\": 500150, \"heat_hyst_x100\": 125"));
+        CHECK_EQ(f.post("/admin/fn4", R"({"heat_min_gain_x100":150})").status, 200);
+        CHECK(fn4::apply_pending(74, ssw));
+        CHECK_EQ(ssw[fn4::kHeatMinGainX100], 150);
         /* back to unregistered for the cases below */
         fn4::note_sched(fn4::kPlaceSwapLent, -1);
         fn4::note_sched(fn4::kHeatMinGainX100, -1);
