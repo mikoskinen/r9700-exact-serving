@@ -16,6 +16,7 @@
 #include "build/rad_build.h"
 #include "device/device.h"
 #include "device/fault_marks.h"   /* tp8 loop D157 / D158 */
+#include "device/aql.h"          /* tp8 loop P155 (lever ASK): rad::aql::streams_seal */
 #include "format/radfile.h"
 #include "gen_config.h"
 #include "kvstream/stage.h"
@@ -3104,6 +3105,7 @@ namespace { void install_follower_stop_signals(); }
 
 int Engine::serve(std::unique_ptr<StallWatch> watch) {
     startup_watch_ = std::move(watch);
+    rad::aql::streams_seal();   /* lever ASK (tp8 loop P155): a stream made from here on is late (fn4 aql_waitk 3) */
     if (ranks_.empty() || !ranks_[0]->ctx.program()) {
         RAD_ERR("serve: start() has not run, or stopped at --debug-graph");
         return RAD_E_STATE;

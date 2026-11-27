@@ -375,10 +375,24 @@ TEST(aql_waitk_follows_the_leaders_request_after_pp_send_ash) {
     CHECK_EQ(rad::aql::waitk_mode_now(), 0);
     rad::aql::waitk_set_for_test(-1);
     CHECK_EQ(rad::aql::waitk_mode_now(), 1);
+    /* lever ASK (tp8 loop P155, PREFILL round 120): 3 = WAITK for event waits on late streams only, in process; 4 refused naming it */
+    std::string e;
+    CHECK(fn4::check("aql_waitk", 3, &e));
+    for (int v : { -1, 4, 7 }) {
+        CHECK(!fn4::check("aql_waitk", v, &e));
+        CHECK(e.find("3 (lever ASK, tp8 loop P155: 1 only for an event wait on a stream made after the engine's serve began") != std::string::npos);
+    }
     count[(size_t)i] = 2;
+    value[(size_t)i] = 3;
+    CHECK_EQ(fn4::follow(count.data(), value.data(), fn4::kSwitches, taken.data(), &skipped), 1);
+    CHECK(skipped.empty());
+    (void)fn4::apply_pending(2, sw);
+    CHECK_EQ(fn4::aql_waitk(), 3);
+    CHECK_EQ(rad::aql::waitk_mode_now(), 3);
+    count[(size_t)i] = 3;
     value[(size_t)i] = 0;
     CHECK_EQ(fn4::follow(count.data(), value.data(), fn4::kSwitches, taken.data(), &skipped), 1);
-    (void)fn4::apply_pending(2, sw);
+    (void)fn4::apply_pending(3, sw);
     CHECK_EQ(fn4::aql_waitk(), 0);
     CHECK_EQ(rad::aql::waitk_mode_now(), 0);
 }

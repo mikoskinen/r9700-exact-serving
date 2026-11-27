@@ -949,6 +949,9 @@ KernelRec* kernel_for(const void* stub, int ord, std::string* why) {
 
 /* ------------------------------------------------------------------ streams */
 
+/* Lever ASK (tp8 loop P155): set once by streams_seal (Engine::serve); streams created after it are late. */
+std::atomic<bool> g_streams_sealed{false};
+
 struct Stream {
     uint64_t        magic = kStreamMagic;
     int             ord = 0;
@@ -969,6 +972,7 @@ struct Stream {
     uint64_t        epoch = 0;                /* host epoch at the last system acquire */
     hsa_signal_t    ride{};                   /* rad_ride: the next dispatch's completion signal */
     bool            agent_only = false;       /* rad_xp_stream_create: never a system-scope acquire */
+    bool            late = false;             /* lever ASK (tp8 loop P155): created after the engine sealed its streams (streams_seal) */
     std::atomic<int> gates{0};                /* closed gates (rad_stream_gate) on this queue */
     std::atomic<int> fault{0};
     char*           bounce = nullptr;         /* pinned, for pageable copies */
@@ -2165,6 +2169,7 @@ int a_stream_create(RadStream* out, int high_priority) {
     auto s = std::make_unique<Stream>();
     s->ord = ord;
     s->agent = d.agent;
+    s->late = g_streams_sealed.load(std::memory_order_acquire);   /* lever ASK (tp8 loop P155) */
     if (hsa_queue_create(d.agent, kQueuePackets, HSA_QUEUE_TYPE_SINGLE, on_queue_error, s.get(),
                          UINT32_MAX, UINT32_MAX, &s->q) != HSA_STATUS_SUCCESS) {
         device_set_error("rad_stream_create: hsa_queue_create failed on device %d", ord);
@@ -2493,7 +2498,7 @@ int a_event_record(RadEvent re, RadStream rs) {
  * on the stream (the reason for the round-49 form's skip, now dropped: an aside packet leaves the ride to the next real dispatch,
  * as the barrier does). One stderr line a minute (at most) counts what the lever did, so a card run can read that it acted. */
 std::atomic<int> g_waitk_test{-1};
-std::atomic<int64_t> g_waitk_kernels{0}, g_waitk_met{0}, g_waitk_captured{0};
+std::atomic<int64_t> g_waitk_kernels{0}, g_waitk_met{0}, g_waitk_captured{0}, g_waitk_late{0};
 int waitk_mode() {
     static const int m = [] {
         const char* e = std::getenv("RADIANCE_AQL_WAITK");
@@ -2516,14 +2521,17 @@ void waitk_line(int mode) {
     int64_t n = next_ms.load(std::memory_order_relaxed);
     if (now < n || !next_ms.compare_exchange_strong(n, now + 60000, std::memory_order_relaxed)) return;
     if (n == 0) return;                               /* the first wait arms the minute */
-    std::fprintf(stderr, "aql: WAITK %d since start: %lld wait kernels, %lld waits met at enqueue, %lld in a tape capture (tp8 loop W1)\n",
-                 mode, (long long)g_waitk_kernels.load(std::memory_order_relaxed),
+    std::fprintf(stderr, "aql: WAITK %d since start: %lld wait kernels (%lld on late streams: lever ASK, mode 3), %lld waits met at enqueue, "
+                 "%lld in a tape capture (tp8 loop W1)\n",
+                 mode, (long long)g_waitk_kernels.load(std::memory_order_relaxed), (long long)g_waitk_late.load(std::memory_order_relaxed),
                  (long long)g_waitk_met.load(std::memory_order_relaxed),
                  (long long)g_waitk_captured.load(std::memory_order_relaxed));
 }
 void wait_ahead(Stream* s, hsa_signal_t h, int need) {
-    const int mode = waitk_mode();
-    if (mode < need || !h.handle) return;
+    const int mode0 = waitk_mode();
+    if (mode0 <= 0 || !h.handle) return;
+    const int mode = waitk_eff(mode0, need, s->late);   /* lever ASK (tp8 loop P155): mode 3 = event waits on late streams only */
+    if (mode < need) return;
     const int plan = waitk_plan(mode, need, capturing(), (int64_t)hsa_signal_load_relaxed(h));
     if (plan == kWaitkOff) {
         g_waitk_captured.fetch_add(1, std::memory_order_relaxed);
@@ -2534,9 +2542,12 @@ void wait_ahead(Stream* s, hsa_signal_t h, int need) {
         set_next_fence(kFenceAside);
         const int rc = rad_aql_blit_wait(v, s);
         set_next_fence(0);
-        if (rc == 0) g_waitk_kernels.fetch_add(1, std::memory_order_relaxed);
+        if (rc == 0) {
+            g_waitk_kernels.fetch_add(1, std::memory_order_relaxed);
+            if (s->late) g_waitk_late.fetch_add(1, std::memory_order_relaxed);
+        }
     }
-    waitk_line(mode);
+    waitk_line(mode0);
 }
 
 /* The event lock is held across the enqueue so the signal cannot retire before this wait is
@@ -4969,9 +4980,24 @@ WaitkCounts waitk_counts() {
     c.kernels = g_waitk_kernels.load(std::memory_order_relaxed);
     c.met = g_waitk_met.load(std::memory_order_relaxed);
     c.captured = g_waitk_captured.load(std::memory_order_relaxed);
+    c.late_kernels = g_waitk_late.load(std::memory_order_relaxed);
     return c;
 }
-void waitk_set_for_test(int mode) { g_waitk_test.store(mode < 0 ? -1 : mode >= 2 ? 2 : mode, std::memory_order_relaxed); }
+void waitk_set_for_test(int mode) { g_waitk_test.store(mode < 0 ? -1 : mode >= 3 ? 3 : mode, std::memory_order_relaxed); }
+void streams_seal() {
+    if (g_streams_sealed.exchange(true, std::memory_order_acq_rel)) return;
+    size_t live = 0;
+    {
+        std::lock_guard<std::mutex> lk(G().streams_mu);
+        live = G().streams.size();
+    }
+    std::fprintf(stderr, "aql: the engine's streams sealed at serve (%zu live): a stream made from here on is late -- fn4 aql_waitk 3 (lever ASK, "
+                         "tp8 loop P155) puts WAITK's kernel ahead of a pending event wait on a late stream only\n", live);
+}
+bool waitk_stream_late(const void* rs) {
+    const Stream* s = ours(rs);
+    return s && s->late;
+}
 int waitk_mode_now() { return waitk_mode(); }
 bool ika_live_now() { return ika_on() && rad::fn4::aql_ika() >= 1; }
 bool ikb_live_now() { return ika_on() && rad::fn4::aql_ika() >= 2; }
@@ -5497,6 +5523,8 @@ bool ride_reusable(void*) { return false; }
 WaitkCounts waitk_counts() { return WaitkCounts{}; }
 void waitk_set_for_test(int) {}
 int waitk_mode_now() { return 0; }
+void streams_seal() {}
+bool waitk_stream_late(const void*) { return false; }
 bool ika_live_now() { return false; }
 bool ikb_live_now() { return false; }
 bool cbl_live_now() { return false; }

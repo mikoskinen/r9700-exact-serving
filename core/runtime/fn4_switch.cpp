@@ -2288,10 +2288,11 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kAqlWaitk) {          /* tp8 loop W1s: the AQL backend's, read at every event / ride wait it enqueues */
-        if (v < 0 || v > 2) {
+        if (v < 0 || v > 3) {
             if (err) *err = "aql_waitk takes 0 (an event / ride wait is its barrier-AND alone, as before), 1 (an event wait still pending "
-                            "at enqueue gets a one-wave wait kernel ahead of its unchanged barrier-AND: lever WAITK, RADIANCE_AQL_WAITK) "
-                            "or 2 (1, and ride waits too; tp8 loop W1s)";
+                            "at enqueue gets a one-wave wait kernel ahead of its unchanged barrier-AND: lever WAITK, RADIANCE_AQL_WAITK), "
+                            "2 (1, and ride waits too; tp8 loop W1s) or 3 (lever ASK, tp8 loop P155: 1 only for an event wait on a stream "
+                            "made after the engine's serve began -- libr4d's side streams, e.g. lever ASH's share copy)";
             return false;
         }
         return true;

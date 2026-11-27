@@ -608,8 +608,12 @@
  *                   barrier-AND alone, as before; 1 -- an event wait (rad_event_wait) whose signal is still pending at enqueue gets a
  *                   one-wave wait kernel (an aside packet) on the waiting stream AHEAD of the unchanged barrier-AND, so the packet
  *                   processor never holds a pending barrier (one costs every other queue of its CP pipe ~+40 us a packet); 2 -- 1, and
- *                   ride waits (rad_ride_wait) too. Scheduling only: no kernel's bytes change (rule A). Read at every wait; nothing
- *                   is allocated, so 1 / 2 are taken without the env. Unset: the start's RADIANCE_AQL_WAITK (0 / 1 / 2, the parse of
+ *                   ride waits (rad_ride_wait) too; 3 -- lever ASK (tp8 loop P155, PREFILL round 120, in process only): 1 only for an
+ *                   event wait enqueued on a LATE stream, one made after Engine::serve sealed the engine's streams (libr4d's AsyncCard
+ *                   side streams: lever ASH's share copy waits there on `packed` for nearly the whole head -- the pending barrier the
+ *                   27.11. drift ran through, drift-1127/REPORT.md); the engine's own streams' waits and every ride wait stay plain.
+ *                   Scheduling only: no kernel's bytes change (rule A). Read at every wait; nothing
+ *                   is allocated, so 1 / 2 / 3 are taken without the env. Unset: the start's RADIANCE_AQL_WAITK (0 / 1 / 2, the parse of
  *                   rad::aql::waitk_mode_of). A follower switch (each node's own waits). A tape capture keeps its waits plain either way.
  *   aql_ika         core, the AQL backend, BOTH nodes (tp8 loop W3s, DECODE round 45; 107 here, after aql_waitk): lever IKA (DRAFTER
  *                   round 50, reviewed in DECODE W3: core/device/aql.h) in process. 0 -- every played packet keeps the fences it had
@@ -1539,7 +1543,7 @@ int  aql_hdp();
 /* tp8 loop P46 (pp_send_ash): the switch once set, else 1 where RADIANCE_PP_SEND_ASH=N allocated the staging buffers (0 = off); the
  * engine writes it into this node's send rings (RadPpRing::ash_on) whenever a switch changes. */
 int  pp_send_ash();
-/* tp8 loop W1s (aql_waitk): the switch once set, else RADIANCE_AQL_WAITK at start (0 / 1 / 2; unset = 0); read at every event / ride
+/* tp8 loop W1s (aql_waitk): the switch once set (0 .. 3; 3 = lever ASK, tp8 loop P155), else RADIANCE_AQL_WAITK at start (0 / 1 / 2; unset = 0); read at every event / ride
  * wait the AQL backend enqueues (rad::aql's wait_ahead). */
 int  aql_waitk();
 /* tp8 loop W3s (aql_ika): the switch once set, else 1 where RADIANCE_AQL_IKA=1 at start (0 = off); read at every played packet

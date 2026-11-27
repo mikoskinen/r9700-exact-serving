@@ -97,16 +97,33 @@ inline int waitk_plan(int mode, int need, bool capturing, int64_t value) {
     if (mode < need || capturing) return kWaitkOff;
     return value == 0 ? kWaitkMet : kWaitkKernel;
 }
+/* Lever ASK (tp8 loop P155, PREFILL round 120; fn4 aql_waitk 3, in process only): WAITK's kernel for EVENT waits enqueued on a LATE
+ * stream only -- one the process created after the engine sealed its stream set at serve() (streams_seal): libr4d's AsyncCard side
+ * streams (lever ASH's share copy, P10's async sends / receives), made at their first use inside a request. The ASH share's wait
+ * (r4d_stage.hip send_split_async: the side stream waits on `packed`, recorded on the pass's stream at layer 9's end) is pending at
+ * the card for nearly the whole head (the host issues a head in 3-4 ms of 155-185 ms of card time), and that pending barrier-AND is
+ * the carrier of the 27.11. leader-head drift (drift-1127/REPORT.md: fn4 aql_waitk 2 or pp_send_ash 0 each return the heads to clean
+ * in process; waitk 2 costs the last tail +390..+420 ms through its ride waits). Mode 3 = the effective mode 1 for an event wait on
+ * a late stream, 0 for every other wait (the engine's own streams' waits and every ride wait stay plain barriers). */
+inline int waitk_eff(int mode, int need, bool late) {
+    if (mode >= 3) return need == 1 && late ? 1 : 0;
+    return mode;
+}
 /* Since start: wait kernels issued, waits met at enqueue, waits the mode covers but a capture kept plain. */
-struct WaitkCounts { int64_t kernels = 0, met = 0, captured = 0; };
+struct WaitkCounts { int64_t kernels = 0, met = 0, captured = 0, late_kernels = 0; };
 WaitkCounts waitk_counts();
+/* Lever ASK (tp8 loop P155): Engine::serve marks the end of bring-up -- every stream created from here on is LATE (the streams a
+ * library makes at first use: libr4d's side streams); one stderr line with the live streams at the seal. A no-op without the AQL
+ * backend. waitk_stream_late: whether a stream is late (false for a foreign or null stream; tests). */
+void streams_seal();
+bool waitk_stream_late(const void* stream);
 
 /* ------------------------------------------------------------------ test hooks */
 
 /* Whether the signal behind a rad_ride token could be handed out again now (tests/device_test.cpp). */
 bool ride_reusable(void* token);
 /* tests/device_test.cpp: replaces RADIANCE_AQL_WAITK's start value for this process; -1 = the start value again. */
-void waitk_set_for_test(int mode);
+void waitk_set_for_test(int mode);   /* 0 .. 3 (3 = lever ASK's late-stream event waits); -1 = the start value */
 /* The mode the next wait runs at: the test value, else fn4 aql_waitk once set (tp8 loop W1s), else RADIANCE_AQL_WAITK's start value
  * (0 in a build without the AQL backend). */
 int waitk_mode_now();
