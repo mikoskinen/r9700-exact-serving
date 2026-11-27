@@ -510,6 +510,7 @@ private:
      * prefill stager streams the left units in each armed body pass; an unarmed pass reads them in place. Placement only. */
     int64_t    pbs_bytes_ = 0;
     struct PbsAcc { int64_t enters = 0, units = 0, bytes = 0; } pbs_acc_;
+    struct GswAcc { int64_t leaves = 0, own = 0, slots = 0, lists = -1, full = -1; } gsw_acc_;   /* prefill15 lever GSW */
     int        prb_bringup();
     int        prb_release(const RadBatch* b, bool switches);
     int        prb_follow(const RadBatch* b, int32_t end, bool keep);

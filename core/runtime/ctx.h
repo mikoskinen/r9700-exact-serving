@@ -395,6 +395,16 @@ public:
      * events from `pool` (made with rad_event_create_local when it is empty); none inside a recording. prbw_arm(nullptr): off, the
      * issue as without it. Marks only: the waits put are the same. The Engine takes the marks after the pass and clears them. */
     struct PrbwWait { RadEvent res_ev = nullptr, pre = nullptr, post = nullptr; };
+    /* prefill15 lever GSW (RADIANCE_PP_PRB_GATED=1): a card-local event recorded behind each routed layer's LAST op of every pass on
+     * the op's stream (the latest record wins: a layer whose ops repeat for another row pass records again), so PRB's leave can gate
+     * each freed body slot on its own layer (Mover::prompt_swap's out_gate) instead of on the whole pass. gsw_setup(op -> model layer
+     * of the routed layer it ends, or -1; the number of layers) turns it on; gsw_done(layer): the event if it was recorded in the
+     * pass issued last, else null. gsw_hold_next(true): the next pass's collectives hold the link as an armed pass's do (rad_link_hold),
+     * so the gated copies yield to them on an unarmed pass too. */
+    void        gsw_setup(std::vector<int32_t> last_op_layer, int32_t n_layers);
+    RadEvent    gsw_done(int32_t layer) const;
+    void        gsw_hold_next(bool on) { gsw_hold_next_ = on; }
+    bool        gsw_on() const { return !gsw_last_.empty(); }
     void        prbw_arm(std::vector<RadEvent>* pool) { prbw_pool_ = pool; }
     std::vector<PrbwWait>& prbw_waits() { return prbw_waits_; }
     /* Lever TRB's counts (ctx.h trb_n_): passes, hoisted tables, step tables, waits put, waits not put again, patch kernels,
@@ -926,6 +936,12 @@ private:
     uint64_t               pwd_serial_[2] = { 0, 0 };
     int64_t                pwd_n_[2] = { 0, 0 };         /* waits put on stable events, waits not put again */
     std::vector<RadEvent>* prbw_pool_ = nullptr;         /* prefill15 T2: armed for this pass */
+    std::vector<int32_t>   gsw_last_;                    /* prefill15 lever GSW: op -> the model layer it ends (-1) */
+    std::vector<RadEvent>  gsw_ev_;                      /* by model layer */
+    std::vector<uint64_t>  gsw_at_;                      /* the pass serial of each layer's latest record */
+    uint64_t               gsw_pass_ = 0;
+    bool                   gsw_hold_ = false, gsw_hold_next_ = false;
+    void                   gsw_mark(rad_op h);
     std::vector<PrbwWait>  prbw_waits_;
     RadEvent               prbw_ev();                    /* a card-local event from the pool (or new), null if none */
     void*                  trb_pt_ = nullptr;            /* the shared WtabPatch (wtab.h), owned */

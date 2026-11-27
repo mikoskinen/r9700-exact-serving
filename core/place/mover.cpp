@@ -2567,7 +2567,8 @@ bool Mover::prb_window_take(PrbWin* out) {
 }
 
 int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t>& out, HeatEngine* heat,
-                       int64_t* placed, int64_t* bytes) {
+                       int64_t* placed, int64_t* bytes, const std::vector<RadEvent>* out_gate) {
+    const bool gated = out_gate && out_gate->size() == out.size();   /* prefill15 lever GSW */
     if (placed) *placed = 0;
     if (bytes) *bytes = 0;
     if (!tk_ready_ || !plan_ || !plan_->dynamic) return RAD_E_STATE;
@@ -2575,10 +2576,13 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
     /* 1. Every `out` unit leaves its slot by a change of address: its host copy never went away. Work issued from here on
      *    reads it in place; work issued before may still read the slot, which the event below orders. */
     std::vector<std::vector<int64_t>> freed(pools_.size());
-    for (int32_t u : out) {
+    std::vector<std::vector<RadEvent>> freed_gate(pools_.size());   /* lever GSW: each freed slot's gate (null = the full gate) */
+    for (size_t k = 0; k < out.size(); ++k) {
+        const int32_t u = out[k];
         if (!prb_resident(u) || (heat && heat->busy(u))) continue;
         UnitState& us = unit_[(size_t)u];
         freed[(size_t)us.klass].push_back(us.slab_slot);
+        freed_gate[(size_t)us.klass].push_back(gated ? (*out_gate)[k] : nullptr);
         us.slab_slot = -1;
         us.tier = Tier::HostPinned;
         us.site = Site::DeviceZeroCopy;
@@ -2590,11 +2594,16 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
     }
     /* Freed slots are handed out last-first; keep the order the caller's victims came in (coldest first). */
     for (auto& f : freed) std::reverse(f.begin(), f.end());
+    for (auto& f : freed_gate) std::reverse(f.begin(), f.end());
     /* 2. The transfer stream waits for everything issued so far on the compute stream (which every kernel of a pass
-     *    joins), so no copy below lands in a slot a kernel issued before this call still reads. */
+     *    joins), so no copy below lands in a slot a kernel issued before this call still reads. Lever GSW: each list waits
+     *    instead on the gates of the slots it fills (below); the full gate is still recorded for the null-gated ones. */
     if (!prb_gate_) RAD_TRY(rad_event_create(&prb_gate_));
     RAD_TRY(rad_event_record(prb_gate_, compute_));
-    RAD_TRY(rad_event_wait(mover_, prb_gate_));
+    if (!gated) RAD_TRY(rad_event_wait(mover_, prb_gate_));
+    RadEvent grp_gate = nullptr;   /* lever GSW: the latest gate among the current list's slots */
+    bool grp_full = false;         /* a slot of the current list has no gate of its own */
+    int64_t gsw_lists = 0, gsw_full = 0;
     /* prefill15 T2 (RADIANCE_PP_PRB_WINDOW): card-local marks only -- the compute stream at the gate, the transfer stream once the
      * gate passed, after each layer's list and after the last; an earlier window not taken is dropped (its events destroyed). */
     PrbWin w2;
@@ -2612,7 +2621,8 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
      * only; a backend that cannot make or time them leaves the line unread. */
     if (!prb_t0_ && rad_event_create_local(&prb_t0_) < 0) prb_t0_ = nullptr;
     if (!prb_t1_ && rad_event_create_local(&prb_t1_) < 0) prb_t1_ = nullptr;
-    const bool timed = prb_t0_ && prb_t1_ && rad_event_record(prb_t0_, mover_) >= 0;
+    /* lever GSW: the first list's own gate wait comes first, so its mark is taken there (the copy line times the copies) */
+    bool timed = prb_t0_ && prb_t1_ && (gated || rad_event_record(prb_t0_, mover_) >= 0);
     prb_t_live_ = false;
     /* 3. The `in` units into the freed slots of their class, in the order given, one copy list and one event a layer. */
     std::vector<RadCopySeg> segs;
@@ -2620,6 +2630,14 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
     int32_t cur = INT32_MIN;
     auto flush = [&]() -> int {
         if (group.empty()) return RAD_OK;
+        if (gated) {   /* lever GSW: this list behind its own slots' gates only */
+            if (grp_full) { RAD_TRY(rad_event_wait(mover_, prb_gate_)); ++gsw_full; }
+            else if (grp_gate) RAD_TRY(rad_event_wait(mover_, grp_gate));
+            if (gsw_lists == 0 && timed && rad_event_record(prb_t0_, mover_) < 0) timed = false;
+            ++gsw_lists;
+            grp_gate = nullptr;
+            grp_full = false;
+        }
         RAD_TRY(rad_memcpy_list_async(segs.data(), (int)segs.size(), RAD_COPY_YIELD, mover_));
         PrbLayerEv* ev = nullptr;
         for (PrbLayerEv& e : prb_ev_)
@@ -2654,10 +2672,19 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
         if (f.empty()) continue;
         const int64_t slot = f.back();
         f.pop_back();
+        RadEvent sg = nullptr;   /* lever GSW: this slot's gate */
+        if (gated) {
+            sg = freed_gate[(size_t)us.klass].back();
+            freed_gate[(size_t)us.klass].pop_back();
+        }
         const int32_t l = plan_->units[(size_t)u].layer;
         if (l != cur) {
             RAD_TRY(flush());
             cur = l;
+        }
+        if (gated) {   /* lever GSW: slots are handed out in the caller's gate order, so the latest is this one */
+            if (sg) grp_gate = sg;
+            else grp_full = true;
         }
         const ClassPools& cp = pools_[(size_t)us.klass];
         segs.push_back(RadCopySeg{ (const char*)cp.pool_base + us.pool_slot * cp.stride, cp.slot_ptr(slot), us.bytes });
@@ -2699,6 +2726,8 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
         for (int64_t s : freed[c]) pools_[c].slab.add_free(s);
     if (placed) *placed = n;
     if (bytes) *bytes = nb;
+    gsw_last_lists_ = gated ? gsw_lists : -1;   /* lever GSW: the last swap's lists / those behind the full gate */
+    gsw_last_full_ = gated ? gsw_full : -1;
     return RAD_OK;
 }
 

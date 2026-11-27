@@ -5408,6 +5408,29 @@ int Engine::start() {
                          "the card up to %d layers ahead of the layers that read them",
                          humanb(r->stager.ring_bytes()).c_str(), (long long)top_level,
                          r->stager.n_layers(), (int)PrefillStager::lead());
+            /* prefill15 lever GSW (RADIANCE_PP_PRB_GATED=1): every routed layer's last op records a done event (Ctx::gsw_setup),
+             * so PRB's leave gates each freed body slot on its own layer */
+            if (const char* gs = getenv("RADIANCE_PP_PRB_GATED"); gs && !strcmp(gs, "1")) {
+                if (r->stager.enabled()) {
+                    int32_t nl = 0, nops = 0;
+                    for (size_t i = 0; i < r->stager.n_layers(); ++i) {
+                        nl = std::max(nl, r->stager.layer_at(i).layer + 1);
+                        nops = std::max(nops, r->stager.layer_at(i).last_op + 1);
+                    }
+                    std::vector<int32_t> last(nops > 0 ? (size_t)nops : 0, -1);
+                    for (size_t i = 0; i < r->stager.n_layers(); ++i) {
+                        const StagedLayer& L = r->stager.layer_at(i);
+                        if (L.last_op >= 0 && L.layer >= 0) last[(size_t)L.last_op] = L.layer;
+                    }
+                    r->ctx.gsw_setup(std::move(last), nl);
+                    if (r->index == 0)
+                        RAD_INFO("lever GSW (RADIANCE_PP_PRB_GATED=1, prefill15): every routed layer's last op records a done event; PRB's "
+                                 "leave writes each freed body slot once its own layer has run (the leader's fill under its last head, "
+                                 "the follower's under the body segment of a FEL pass, whose collectives then hold the link)");
+                } else if (r->index == 0) {
+                    RAD_WARN("RADIANCE_PP_PRB_GATED=1: lever GSW needs the prefill stager's layer spans on this node; it stays off");
+                }
+            }
             /* tp8 loop R106: RADIANCE_STAGE_LINE=1, one line an armed pass on every rank (stager.h, log only) */
             if (const char* sl = getenv("RADIANCE_STAGE_LINE"); sl && atoi(sl) > 0 && r->stager.enabled()) {
                 r->stager.set_line(r->index);

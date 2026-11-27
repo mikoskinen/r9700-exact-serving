@@ -741,7 +741,12 @@ public:
     int      prb_keep_setup();
     bool     prb_keep() const { return tk_ready_; }
     int      prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t>& out, HeatEngine* heat,
-                         int64_t* placed, int64_t* bytes);
+                         int64_t* placed, int64_t* bytes, const std::vector<RadEvent>* out_gate = nullptr);
+    /* prefill15 lever GSW (out_gate, parallel to `out`): a freed slot may be written once ITS gate has passed (an event the caller
+     * recorded behind the last kernel that reads that slot's unit -- Ctx::gsw_done, the layer's last op in the pass just issued),
+     * not once everything issued so far has run; a null gate means the full gate as without it. The caller orders `out` so that
+     * earlier gates come first (the body by layer): a layer's copy list waits on the latest gate among the slots it fills. Null
+     * `out_gate`: today's swap, one gate behind everything issued. Placement only. */
     /* Settles the units of every layer event that has passed (Residency::settle); call between passes. */
     void     prb_settle();
     /* For the controller: a unit's class keeps host copies, it is resident in a budgeted slot / pooled, and no
@@ -759,6 +764,9 @@ public:
      * transfer stream -- and prb_window_take hands them over once (the caller owns and destroys the events). Marks only: the copies,
      * their order, the events and the placement are the same with it on or off. */
     void     prb_window_on(bool on) { prbw_on_ = on; }
+    /* prefill15 lever GSW: the last prompt_swap's copy lists and how many waited on the full gate (-1 / -1: not gated) */
+    int64_t  gsw_lists() const { return gsw_last_lists_; }
+    int64_t  gsw_full() const { return gsw_last_full_; }
     bool     prb_window_take(PrbWin* out);
 
     /* Where a unit's bytes are right now, as a device-visible address, or null for a file-tier
@@ -1144,6 +1152,7 @@ private:
     int64_t               prb_t_bytes_ = 0;
     bool                  prb_t_live_ = false;
     bool                  prbw_on_ = false;    /* prefill15 T2 */
+    int64_t               gsw_last_lists_ = -1, gsw_last_full_ = -1;   /* prefill15 lever GSW: the last gated swap's lists / full-gated */
     bool                  prbw_ready_ = false;
     PrbWin                prbw_;
     std::vector<RadEvent> prb_pending_;   /* a unit's PRB copy event until prb_settle saw it pass (republish keeps it) */

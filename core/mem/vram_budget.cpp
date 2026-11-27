@@ -248,8 +248,18 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     if (!stage_off && layer_max > 0 && b.expert_ceiling > b.experts && cfg.placement != "all_vram" &&
         cfg.placement != "layer_offload") {
         const double f = (double)(b.expert_ceiling - b.experts) / (double)b.expert_ceiling;
-        const int64_t one = ((int64_t)std::ceil(f * (double)layer_max) + RAD_ALIGN_UNIT - 1) /
-                            RAD_ALIGN_UNIT * RAD_ALIGN_UNIT;
+        int64_t one = ((int64_t)std::ceil(f * (double)layer_max) + RAD_ALIGN_UNIT - 1) /
+                      RAD_ALIGN_UNIT * RAD_ALIGN_UNIT;
+        /* prefill15 lever RSZ (RADIANCE_VRAM_STAGE_MIB=N, read at each call: set at start; unset / 0 = today): the region at most N MiB
+         * (two buffers of N / 2), the rest stays with the experts -- for a node whose PRB body is resident and whose tail TFL fills
+         * (the leader: its ring holds ~0.7-0.8 GiB once a prompt, which TFL's fill also copies), so its slab keeps the bytes */
+        if (const char* cm = std::getenv("RADIANCE_VRAM_STAGE_MIB"); cm && *cm) {
+            const long long v = std::atoll(cm);
+            if (v > 0) {
+                const int64_t half = ((int64_t)v * kMiB / 2) / RAD_ALIGN_UNIT * RAD_ALIGN_UNIT;
+                if (half > 0 && half < one) one = half;
+            }
+        }
         if (b.lends && b.experts - 2 * one < b.expert_floor && b.kv - 2 * one < kv_one)
             stage_none = fmt("neither the experts above their host-pool floor (%s over it) nor the cache above one "
                              "--max-model-len sequence (%s over it) can fund two buffers of %s; "

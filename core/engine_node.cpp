@@ -3449,6 +3449,10 @@ int Engine::follower_loop() {
                                        b->n_tok_decode == 0 && fn4::stage_noyield_fsa(fn4::stage_noyield())
                                    ? ++fsa_seq_ : 0;
         for (size_t k = 0; k < parts.size(); ++k) {
+            /* prefill15 lever GSW: a FEL pass's segments hold the link at their collectives (the leave's gated copies run under the
+             * body segment and yield to them, the pass being unarmed under bit 256) */
+            if (fel && !ranks_.empty() && ranks_[0]->ctx.gsw_on())
+                for (auto& rk : ranks_) rk->ctx.gsw_hold_next(true);
             if (k > 0 && fel) {
                 /* Lever FEL: no other frame between the two segments; PRB's leave (+ the cone fill) now, every rank parked with
                  * the body segment issued, so its copies are gated behind that segment's kernels */

@@ -566,9 +566,31 @@ static long   g_iss_n   = 0;
  * op's tables are resolved, followed by sync_residency if the stager changed the residency table.
  * after_op runs on the op's stream, where "every reader of this weight is behind us" can be
  * recorded. */
+/* prefill15 lever GSW: a routed layer's last op just issued -> its done event behind it on the op's stream */
+void Ctx::gsw_mark(rad_op h) {
+    if ((size_t)h >= gsw_last_.size()) return;
+    const int32_t l = gsw_last_[(size_t)h];
+    if (l < 0 || (size_t)l >= gsw_ev_.size() || !gsw_ev_[(size_t)l]) return;
+    if (rad_event_record(gsw_ev_[(size_t)l], cur_stream()) >= 0) gsw_at_[(size_t)l] = gsw_pass_;
+}
+
+void Ctx::gsw_setup(std::vector<int32_t> last_op_layer, int32_t n_layers) {
+    gsw_last_ = std::move(last_op_layer);
+    gsw_ev_.assign((size_t)std::max<int32_t>(n_layers, 0), nullptr);
+    gsw_at_.assign(gsw_ev_.size(), 0);
+    for (auto& e : gsw_ev_)
+        if (rad_event_create_local(&e) < 0) e = nullptr;
+}
+
+RadEvent Ctx::gsw_done(int32_t layer) const {
+    if (layer < 0 || (size_t)layer >= gsw_ev_.size() || gsw_at_[(size_t)layer] != gsw_pass_ || gsw_pass_ == 0) return nullptr;
+    return gsw_ev_[(size_t)layer];
+}
+
 int Ctx::issue(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     if (!staging_) {
         const int rc = issue_body(h, opd, n_opd, n);
+        if (rc >= 0 && !gsw_last_.empty()) gsw_mark(h);   /* prefill15 lever GSW */
         if (rc < 0 || (size_t)h >= plans_.size() || plans_[h].lora_site < 0) return rc;
         return issue_lora(h, opd, n_opd, n);
     }
@@ -580,6 +602,7 @@ int Ctx::issue(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     if (resync) sync_residency();
     const int rc = issue_body(h, opd, n_opd, n);
     if (rc < 0) return rc;
+    if (!gsw_last_.empty()) gsw_mark(h);   /* prefill15 lever GSW */
     const int sa = stager_->after_op(h, cur_stream());
     if (sa < 0)
         return abort_step_msg(h, sa, "the weight stager could not release this op's weights");
@@ -1181,7 +1204,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
      * (see rad_link_hold). Taken after every wait this op's operands put on the stream, so nothing
      * between hold and release can wait on a weight stuck behind a yielding list. */
     /* tp8 loop R107 (lever SNY): unless fn4 stage_noyield (read at the pass's start: noyield_) */
-    const bool hold = stage_link_hold(staging_, p.collective, dom == RAD_DOMAIN_DEVICE, noyield_);
+    const bool hold = stage_link_hold(staging_ || gsw_hold_, p.collective, dom == RAD_DOMAIN_DEVICE, noyield_);   /* + prefill15 lever GSW */
     if (staging_ && p.collective && dom == RAD_DOMAIN_DEVICE && stager_) stager_->note_link_hold(hold);
     const RadArgs* la = &ip.args;
     RadArgs gate_args;

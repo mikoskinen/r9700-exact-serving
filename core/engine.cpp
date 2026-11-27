@@ -5540,7 +5540,26 @@ int Engine::prb_leave(const char* why, int fill_step) {
             return P.units[(size_t)a].layer < P.units[(size_t)c].layer;
         });
         int64_t placed = 0, bytes = 0;
-        RAD_TRY(r.mover.prompt_swap(back, drop, &r.heat, &placed, &bytes));
+        /* prefill15 lever GSW: the freed body slots in layer order, each behind its own layer's done event of the pass just issued
+         * (the leader's last head / the follower's body segment); a layer without one this pass takes the full gate */
+        std::vector<RadEvent> gates;
+        if (r.ctx.gsw_on()) {
+            std::stable_sort(drop.begin(), drop.end(), [&](int32_t a, int32_t c) {
+                return P.units[(size_t)a].layer < P.units[(size_t)c].layer;
+            });
+            gates.reserve(drop.size());
+            int64_t own = 0;
+            for (int32_t u : drop) {
+                RadEvent g = r.ctx.gsw_done(P.units[(size_t)u].layer);
+                own += g != nullptr;
+                gates.push_back(g);
+            }
+            gsw_acc_.leaves += r.index == 0;
+            gsw_acc_.own += own;
+            gsw_acc_.slots += (int64_t)drop.size();
+        }
+        RAD_TRY(r.mover.prompt_swap(back, drop, &r.heat, &placed, &bytes, gates.empty() ? nullptr : &gates));
+        if (!gates.empty() && r.index == 0) { gsw_acc_.lists = r.mover.gsw_lists(); gsw_acc_.full = r.mover.gsw_full(); }
         prbw_note(r, std::string(fill ? "leave + tail fill (" : "leave (") + why + ")", fill ? fill_step : -1);   /* prefill15 T2 */
         n_back += placed;
         n_drop += (int64_t)r.prb_in.size();
@@ -5568,6 +5587,11 @@ int Engine::prb_leave(const char* why, int fill_step) {
              why, (double)(now - prb_enter_ns_) * 1e-9, (long long)n_drop, (long long)(n_back - n_fill), humanb(nb).c_str(), ms,
              (long long)prb_acc_.enters, (long long)prb_acc_.exits, (long long)prb_acc_.units_in,
              (long long)prb_acc_.units_out, (long long)prb_acc_.skips);
+    if (ranks_.size() && ranks_[0]->ctx.gsw_on())   /* prefill15 lever GSW */
+        RAD_INFO("lever GSW: that leave's freed body slots: %lld of %lld (all ranks) behind their own layer's done event, rank 0's copy lists %lld "
+                 "(%lld behind the full gate); leaves so far %lld (prefill15)", (long long)gsw_acc_.own, (long long)gsw_acc_.slots,
+                 (long long)gsw_acc_.lists, (long long)gsw_acc_.full, (long long)gsw_acc_.leaves);
+    gsw_acc_.own = gsw_acc_.slots = 0;
     if (fill) {
         ++tfl_acc_.fills;
         tfl_acc_.units_in += n_fill;

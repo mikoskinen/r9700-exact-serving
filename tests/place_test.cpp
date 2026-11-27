@@ -3856,6 +3856,74 @@ TEST(prefill15_t2_window_marks_each_copied_layer_and_changes_no_placement) {
     CHECK(bad);
 }
 
+/* prefill15 lever GSW (Mover::prompt_swap's out_gate): the same swap with per-slot gates (events recorded on the compute stream behind
+ * work, one a victim, in order) places the same units at the same tiers with the same bytes as the ungated swap; with every gate null
+ * it waits on the full gate (each list counted as full); the lists / full counters report the gated swap; the swap back is today's. */
+TEST(prefill15_gsw_gated_swap_places_as_the_ungated_one) {
+    PrbRig a, c;
+    REQUIRE(a.plan.dynamic);
+    CHECK_OK(a.build());
+    CHECK_OK(c.build());
+    REQUIRE(a.m.prb_keep() && c.m.prb_keep());
+    auto lists = [](PrbRig& r, std::vector<int32_t>* in, std::vector<int32_t>* out) {
+        std::vector<int32_t> other;
+        for (int32_t u : r.units) {
+            const MoveUnit& mu = r.plan.units[(size_t)u];
+            if (mu.layer < PrbRig::kB && r.m.prb_pooled(u)) in->push_back(u);
+            if (mu.layer >= PrbRig::kB && r.m.prb_resident(u)) other.push_back(u);
+        }
+        out->assign(other.begin(), other.begin() + (ptrdiff_t)std::min(other.size(), in->size()));
+        std::stable_sort(out->begin(), out->end(), [&](int32_t x, int32_t y) { return r.plan.units[(size_t)x].layer < r.plan.units[(size_t)y].layer; });
+    };
+    std::vector<int32_t> ia, oa, ic, oc;
+    lists(a, &ia, &oa);
+    lists(c, &ic, &oc);
+    REQUIRE(!ia.empty());
+    CHECK(ia == ic);
+    CHECK(oa == oc);
+    for (int k = 0; k < 2; ++k) {   /* k 0: real gates; k 1: every gate null (the full gate) */
+        std::vector<RadEvent> ev;
+        std::vector<RadEvent> gates;
+        c.work.run(c.compute);
+        for (size_t i = 0; i < oc.size(); ++i) {
+            RadEvent e = nullptr;
+            CHECK_OK(rad_event_create_local(&e));
+            CHECK_OK(rad_event_record(e, c.compute));
+            ev.push_back(e);
+            gates.push_back(k == 0 ? e : nullptr);
+        }
+        a.work.run(a.compute);
+        int64_t pa = 0, ba = 0, pc = 0, bc = 0;
+        CHECK_OK(a.m.prompt_swap(ia, oa, &a.h, &pa, &ba));
+        CHECK_EQ(a.m.gsw_lists(), (int64_t)-1);
+        CHECK_OK(c.m.prompt_swap(ic, oc, &c.h, &pc, &bc, &gates));
+        CHECK_EQ(pa, pc);
+        CHECK_EQ(ba, bc);
+        CHECK(c.m.gsw_lists() > 0);
+        if (k == 0) CHECK_EQ(c.m.gsw_full(), (int64_t)0);
+        else CHECK_EQ(c.m.gsw_full(), c.m.gsw_lists());
+        CHECK(a.bytes_ok());
+        CHECK(c.bytes_ok());
+        CHECK(c.disjoint());
+        for (int32_t u : a.units) CHECK(a.h.tier(u) == c.h.tier(u));
+        for (int32_t u : a.units) CHECK(a.m.prb_resident(u) == c.m.prb_resident(u));
+        a.m.prb_settle();
+        c.m.prb_settle();
+        /* back: today's ungated swap on both */
+        a.work.run(a.compute);
+        c.work.run(c.compute);
+        CHECK_OK(a.m.prompt_swap(oa, ia, &a.h, &pa, &ba));
+        CHECK_OK(c.m.prompt_swap(oc, ic, &c.h, &pc, &bc));
+        CHECK(a.bytes_ok());
+        CHECK(c.bytes_ok());
+        CHECK(a.resident() == c.resident());
+        a.m.prb_settle();
+        c.m.prb_settle();
+        rad_stream_sync(c.compute);
+        for (RadEvent e : ev) rad_event_destroy(e);
+    }
+}
+
 TEST(lever_prb_without_trunk_keep_refuses_and_moves_nothing) {
     PrbRig r;
     REQUIRE(r.plan.dynamic);

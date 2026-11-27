@@ -599,6 +599,41 @@ TEST(prefill15_t2_marks_the_first_wait_on_a_pass_stable_event_and_puts_the_same_
     rad_event_destroy(other_ev);
 }
 
+/* prefill15 lever GSW (Ctx::gsw_setup / gsw_done): an op named as a routed layer's last op records that layer's done event behind it in
+ * the pass that issues it; gsw_done names it in that pass only (a later pass that does not issue it: null); unset (no setup): null. */
+TEST(prefill15_gsw_marks_a_layers_last_op_in_the_pass_that_issued_it) {
+    Fixture f;
+    rad_weight w = f.add_weight("blk.0.w", RAD_BF16, 8, 4, g_weight_bytes);
+    rad_buf    x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
+    rad_buf    y = f.add_buffer("y", RAD_BF16, 64, 8, 1024);
+    rad_op op0 = f.add_op("gemm_nt", "M", { 8192 }, { k_pre }, { "prefill" }, &g_gemm_schema, { w });
+    rad_op op1 = f.add_op("gemm_nt", "M", { 8192 }, { k_pre }, { "prefill" }, &g_gemm_schema, { w });
+    CHECK_OK(f.start());
+    CHECK(!f.ctx.gsw_on());
+    CHECK(f.ctx.gsw_done(5) == nullptr);
+    std::vector<int32_t> last((size_t)op1 + 1, -1);
+    last[(size_t)op1] = 5;   /* op1 ends layer 5 */
+    f.ctx.gsw_setup(last, 8);
+    CHECK(f.ctx.gsw_on());
+    CHECK_OK(f.step(4, 0, [&](Ctx& c) {
+        RadOperand opd[3] = { RAD_B(x), RAD_W(w), RAD_B(y) };
+        CHECK_OK(c.issue(op0, opd, 3, RAD_N_BATCH));
+        CHECK(c.gsw_done(5) == nullptr);              /* not yet issued this pass */
+        CHECK_OK(c.issue(op1, opd, 3, RAD_N_BATCH));
+    }));
+    RadEvent e = f.ctx.gsw_done(5);
+    CHECK(e != nullptr);
+    CHECK(f.ctx.gsw_done(4) == nullptr);
+    CHECK_OK(rad_stream_sync(f.ctx.stream()));
+    CHECK_EQ(rad_event_query(e), 1);
+    CHECK_OK(f.step(4, 1, [&](Ctx& c) {
+        RadOperand opd[3] = { RAD_B(x), RAD_W(w), RAD_B(y) };
+        CHECK_OK(c.issue(op0, opd, 3, RAD_N_BATCH));
+    }));
+    CHECK(f.ctx.gsw_done(5) == nullptr);              /* this pass did not issue layer 5's last op */
+    f.ctx.shutdown();
+}
+
 TEST(a_pending_weight_is_waited_on_by_each_lane_that_reads_it) {
     Fixture f;
     rad_weight w = f.add_weight("blk.0.dense.w", RAD_BF16, 8, 4, g_weight_bytes);

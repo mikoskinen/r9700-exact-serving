@@ -308,6 +308,7 @@ public:
      * (Scheduler::set_stage_rows). */
     int64_t min_rows() const { return min_rows_; }
     size_t  n_layers() const { return layers_.size(); }
+    const StagedLayer& layer_at(size_t i) const { return layers_[i]; }   /* prefill15 lever GSW: the routed layers' op spans */
     /* Whether the last trunk pass armed (copied its pooled experts through the ring). A draft
      * pass leaves it unchanged. */
     bool    staged() const { return staged_; }
