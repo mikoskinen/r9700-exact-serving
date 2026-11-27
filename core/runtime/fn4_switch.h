@@ -904,7 +904,8 @@
  *                   RADIANCE_STAGE_NOYIELD (1 = on, else 0). Read at every armed pass's start. A pass the stager does not arm (every
  *                   pass with all experts on the card, e.g. EXL3 2.25 on the pair) takes no hold either way.
  *                   + 8 lever FSA (D154; 8 .. 13), + 16 FSA without its loan hold (24 .. 29), + 32 FSA on one-prompt split passes
- *                   only (D160, lever FS1; 40 .. 45, 56 .. 61): see stage_noyield_fsa / _hold / _one below.
+ *                   only (D160, lever FS1; 40 .. 45, 56 .. 61), + 64 x K (K 1 .. 3, with + 8: FSA copies only the units
+ *                   one of the last K big steps routed; D181, lever FSK; 72 .. 253): see stage_noyield_fsa / _hold / _one / _fsk.
  *   arena_hold      core, BOTH nodes (tp8 loop D151, lever ALH, DECODE round 122; 133 here, after stage_noyield): H = 1 .. 60000 --
  *                   the activation arena's loan to the expert slab regrows H ms after the last step larger than today's (the floor
  *                   falls to the latest step's level), instead of the start's RADIANCE_ARENA_HOLD_MS (unset: 2000 ms); a step whose
@@ -1749,11 +1750,19 @@ inline bool stage_noyield_fsa_one(int v) { return stage_noyield_fsa(v) != 0 && (
 inline bool stage_noyield_fsa_takes(int v, int prompts) {
     return stage_noyield_fsa(v) != 0 && (!stage_noyield_fsa_one(v) || prompts <= 1);
 }
+/* + 64 x K (K 1 .. 3, with FSA's + 8: 72 .. 253; tp8 loop D181 = lever FSK, DECODE round 138): an FSA segment copies only the pooled
+ * units that one of the last K recorded big steps routed (lever SA's stage_pick rule; the rest are read in place, as without FSA),
+ * and the follower records a split BG body's routing for it (the late rows the heat engine never credits). Why (M, mx164-fsa 27.11.):
+ * FSA's segments copy EVERY pooled unit of their two layers -- 0.85-0.98 GiB a segment, ~9.3 GiB a newcomer body a rank, 3x the
+ * 2.9-3.4 GB a body reads in place (mx153) -- so the copies (126-455 % of a segment's pass, the compute stream waiting 12-22 ms a
+ * segment) made c32 -22 % / c16 -11 % with the loan hold or without (N); the leader's heads already copy by stage_pick 1. 0: FSA's
+ * every-pooled-unit rule (as it is). */
+inline int stage_noyield_fsk(int v) { return v > 0 && stage_noyield_fsa(v) != 0 ? (v >> 6) & 3 : 0; }
 /* stage_noyield's values: SNY bit 0 + 2 x EKP mode (0 .. 2) = 0 .. 5, each + 8 for FSA, + 16 more for FSA without its loan hold,
- * + 32 more (with + 8) for FSA on one-prompt split passes only (D160) */
+ * + 32 more (with + 8) for FSA on one-prompt split passes only (D160), + 64 x K (with + 8) for FSA's pick (D181) */
 inline bool stage_noyield_ok(int v) {
-    const int f = v >> 3;
-    return v >= 0 && (v & 7) <= 5 && (f == 0 || f == 1 || f == 3 || f == 5 || f == 7);
+    const int f = (v >> 3) & 7, k = v >> 6;
+    return v >= 0 && (v & 7) <= 5 && (f == 0 || f == 1 || f == 3 || f == 5 || f == 7) && k <= 3 && (k == 0 || (f & 1) != 0);
 }
 /* tp8 loop D151 (arena_hold, lever ALH): the switch once set, else RADIANCE_ARENA_ALH_MS at start (H 1 .. 60000; anything else 0) --
  * 0 = today: the start's RADIANCE_ARENA_HOLD_MS, else 2000 ms. */
