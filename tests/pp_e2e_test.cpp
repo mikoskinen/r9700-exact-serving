@@ -7194,6 +7194,11 @@ TEST(d180_pairing_with_fs1_and_the_rungs_serves_one_process_tokens) { d180_case(
  * hit count are place_test fsk_...'s): this is the combination's wiring and answers. */
 TEST(d184_pairing_with_fsk_and_the_rungs_serves_one_process_tokens) { d180_case(104, "FSK K 1"); }
 
+/* tp8 loop D185 (DECODE round 139): the same with fn4 stage_noyield 120 = FSK K 1 + FS1 + FSA's loan regrowing between newcomers
+ * (+ 16: no hold at lever SA's loan) -- the arm mx171-fsk's read points to (FINDINGS DECODE NOTE 21:3x: under 104 the held loan cost the
+ * follower's decode passes +28-30 % host units): its wiring and answers beside the pairing form. */
+TEST(d185_pairing_with_fsk_regrow_and_the_rungs_serves_one_process_tokens) { d180_case(120, "FSK K 1 + regrow"); }
+
 /* tp8 loop D183 (DECODE round 139, lever TBM = D51's decode tail band on the MXF pair, zero build): the band by the measured bound
  * (RADIANCE_PP_TAIL_BAND=5 at start with the plugin's band + copy, both nodes' RADIANCE_PP_NODE_IDLE and the follower's load report)
  * BESIDE the pairing form the card start runs it with -- BGC K 1 + BGH 500 ms + BGL L 2 (pp_bg_room), the follower's FAL 3 + high
