@@ -5254,10 +5254,57 @@ int Engine::prb_idle_tick(uint64_t now) {
      * lent slots filled behind the entry's copies */
     const bool ifl = pp_follower() && ifl_on(fn4::pp_prb_x());
     if (ifl) RAD_TRY(ifl_loan());
+    /* Lever LIR (tp8 loop P153): the leader's arena loan recalled to 0 before the entry picks its victims */
+    const bool lir = lir_on(!pp_follower(), fn4::pp_prb_x());
+    if (lir) RAD_TRY(lir_loan());
     RAD_TRY(prb_enter(nullptr, 0, 1));
     pie_on_ = prb_on_;
     if (pie_on_) ++pie_acc_.enters;
     if (ifl && pie_on_) RAD_TRY(ifl_fill());
+    if (lir) {
+        ++lir_acc_.entries;
+        RAD_INFO("lever LIR (fn4 pp_prb_x + 262144, tp8 loop P153): at PIE's idle entry the arena loan %s -> %s on rank 0 before the "
+                 "entry picked its victims (%s recalled over all ranks in %.2f ms; no body unit in a lent slot, so the cold's first "
+                 "head recalls nothing and PIE's adopt tops up nothing it pooled); %s; so far %lld entries, %lld recalls, %s on rank 0",
+                 lir_loan0_ >= 0 ? humanb(lir_loan0_).c_str() : "-", humanb(ranks_[0]->mover.loan(Mover::kLendArena)).c_str(),
+                 humanb(lir_bytes_).c_str(), lir_ms_, pie_on_ ? "the body entered" : "the body did not enter",
+                 (long long)lir_acc_.entries, (long long)lir_acc_.recalls, humanb(lir_acc_.bytes0).c_str());
+    }
+    return RAD_OK;
+}
+
+/* Lever LIR (tp8 loop P153, prb_pie.h lir_on / lir_recalls): every rank's arena loan to 0, the full plan's allowance, at PIE's idle
+ * entry on the leader (every rank parked, nothing in flight: the recall's drain finds idle streams; the dropped slots' units keep
+ * their host copies). The loan regrows as before at the first arena tick after PRB leaves (with RGH) or after the next step. */
+int Engine::lir_loan() {
+    lir_loan0_ = -1;
+    lir_bytes_ = 0;
+    lir_ms_ = 0;
+    if (arena_rows_.size() <= 1 || ranks_.empty()) return RAD_OK;
+    const uint64_t t0 = rad_mono_ns();
+    bool any = false;
+    for (auto& r : ranks_) {
+        const int64_t loan = r->mover.loan(Mover::kLendArena);
+        const int64_t held = r->mover.loan_held(Mover::kLendArena);
+        if (r.get() == ranks_[0].get()) lir_loan0_ = loan;
+        if (!lir_recalls(loan, held)) continue;
+        RAD_TRY(rad_dev_set(r->device));
+        if (const int st = r->mover.reclaim(Mover::kLendArena, 0, &r->heat); st < 0) {
+            RAD_ERR("rank %d: lever LIR taking the arena loan back to 0 at PIE's idle entry: %s", r->index, rad_strerror(st));
+            return st;
+        }
+        lir_bytes_ += std::max<int64_t>(loan, held);
+        if (r.get() == ranks_[0].get()) lir_acc_.bytes0 += std::max<int64_t>(loan, held);
+        any = true;
+    }
+    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    lir_ms_ = (double)(rad_mono_ns() - t0) * 1e-6;
+    if (any) {
+        ++lir_acc_.recalls;
+        lir_acc_.bytes += lir_bytes_;
+        lir_acc_.ms += lir_ms_;
+        ++alh_recalls_;   /* lever ALH's loan line counts it as the recall it is (tp8 loop D151) */
+    }
     return RAD_OK;
 }
 

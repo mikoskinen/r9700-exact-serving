@@ -543,6 +543,16 @@ private:
     int64_t    ifl_loan0_ = -1, ifl_loan1_ = -1;   /* rank 0's arena loan before / after the last IFL step (log) */
     int        ifl_loan();
     int        ifl_fill();
+    /* Lever LIR (tp8 loop P153, PREFILL round 120, prb_pie.h lir_on; fn4 pp_prb_x + 262144 on the leader): at PIE's idle entry every
+     * rank's arena loan is recalled to 0 (the full plan's allowance) before the entry picks its victims, so no body unit is placed in
+     * (or left in) a lent slot that the cold's first head's arena_step would recall -- the decode before an idle gap leaves the leader's
+     * loan at the decode level and that recall pooled body units PIE's ADOPT then topped up on the first head (DRIFT mxD1: 16k W16b
+     * 772 units / 3.38 GiB, rank 0 38.7 ms of copies, chunk 0 134.9 vs 95.1 ms; 131k 3.43-5.43 GiB, chunk 0 128.5-186.0 vs 105.3 at
+     * 0 B). The entries that recalled (rank 0's loan before, the bytes recalled on rank 0, all ranks), for the LIR line. */
+    struct LirAcc { int64_t entries = 0, recalls = 0, bytes0 = 0, bytes = 0; double ms = 0; } lir_acc_;
+    int64_t    lir_loan0_ = -1, lir_bytes_ = 0;   /* this entry's rank-0 loan before the recall, the bytes recalled over all ranks */
+    double     lir_ms_ = 0;
+    int        lir_loan();
     int        fel_now() const;
     bool       fol_would_arm(const RadBatch* b) const;   /* engine_node.cpp: fol_arena_step's arming rule, read only */
     int        prb_idle_tick(uint64_t now);

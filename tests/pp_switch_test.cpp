@@ -1576,9 +1576,11 @@ TEST(pp_prb_x_follows_the_leaders_request_after_arena_hold) {
     for (int v : { 32768, 33339, 49723, 65535 }) CHECK(fn4::check("pp_prb_x", v, &e));   /* PREFILL r118: + 32768 SSO (571 + 32768 = 33339, + 16384 = 49723) */
     for (int v : { 65536, 71547, 104315, 120699, 131071 }) CHECK(fn4::check("pp_prb_x", v, &e));   /* PREFILL r119: + 65536 HLE (6011 + 65536 = 71547, 38779 + 65536 = 104315, 55163 + 65536 = 120699) */
     for (int v : { 131072, 137083, 202619, 251771, 262143 }) CHECK(fn4::check("pp_prb_x", v, &e));   /* + 131072 RGH (6011 + 131072 = 137083, 71547 + 131072 = 202619, 120699 + 131072 = 251771) */
-    for (int v : { -1, 262144, 393216 }) {
+    for (int v : { 262144, 268155, 399227, 464763, 513915, 524287 }) CHECK(fn4::check("pp_prb_x", v, &e));   /* PREFILL r120: + 262144 LIR (6011 + 262144 = 268155, 137083 + 262144 = 399227, 202619 + 262144 = 464763, 251771 + 262144 = 513915) */
+    for (int v : { -1, 524288, 786432, 1048575 }) {
         CHECK(!fn4::check("pp_prb_x", v, &e));
-        CHECK(e.find("pp_prb_x takes 0 (today) .. 262143, bits: 1 (lever PWD") != std::string::npos);
+        CHECK(e.find("pp_prb_x takes 0 (today) .. 524287, bits: 1 (lever PWD") != std::string::npos);
+        CHECK(e.find("262144 (lever LIR on the leader, tp8 loop P153: at PIE's idle entry the arena's loan is recalled to 0") != std::string::npos);
         CHECK(e.find("131072 (lever RGH on the leader, tp8 loop P152: the activation arena's loan does not regrow") != std::string::npos);
         CHECK(e.find("65536 (lever HLE on the leader, tp8 loop P150: a head part's prefill stager walks only") != std::string::npos);
         CHECK(e.find("32768 (lever SSO on the leader, tp8 loop P148: RADIANCE_PP_SPAN_SHORT acts as 0") != std::string::npos);
@@ -1615,7 +1617,11 @@ TEST(pp_prb_x_follows_the_leaders_request_after_arena_hold) {
     CHECK(fn4::request("pp_prb_x", 1, &why));   /* the leader's request path */
     (void)fn4::apply_pending(3, sw);
     CHECK_EQ(fn4::pp_prb_x(), 1);
-    CHECK(!fn4::request("pp_prb_x", 262144, &why));
+    CHECK(!fn4::request("pp_prb_x", 524288, &why));
+    CHECK(fn4::request("pp_prb_x", 464763, &why));   /* PREFILL r120: 6011 + HLE + RGH + LIR (262144), the leader's */
+    (void)fn4::apply_pending(3, sw);
+    CHECK_EQ(fn4::pp_prb_x() & 262144, 262144);
+    CHECK_EQ(fn4::pp_prb_x() & 131072, 131072);
     CHECK(fn4::request("pp_prb_x", 202619, &why));   /* PREFILL r119: 6011 + HLE (65536) + RGH (131072), the leader's */
     (void)fn4::apply_pending(3, sw);
     CHECK_EQ(fn4::pp_prb_x() & 131072, 131072);
