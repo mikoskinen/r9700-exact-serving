@@ -49,7 +49,9 @@ set(RAD_TESTS_WITH_LEGACY chatparse_test chatparse_gemma4_test)
 # r4d_ar_links_test checks libr4d's header-only link reader, so it needs only the include path.
 # sd_exact_test (lever SD) checks the sampled walk's law and the coupled verify's emitted law from libr4d's header-only
 # r4d_ds41_wsamp_math.h, so it needs only the include path too.
-set(RAD_TESTS_WITH_R4D_HOST relayout_parity_test r4d_ar_links_test sd_exact_test)
+# r4d_ar_share_test (levers ARS / ARS2, tp8 loop D189 / D190) checks libr4d's header-only r4d_ar_share.h and
+# r4d_ar_gather_admit.h, so it needs only the include path too.
+set(RAD_TESTS_WITH_R4D_HOST relayout_parity_test r4d_ar_links_test sd_exact_test r4d_ar_share_test)
 
 # ref2va_pack_test checks the Ref2VA sequence packing (arch/minimaxh3/rad_ref2va_pack.cpp, a
 # device-free TU of the plugin) against golden vectors generated from the reference implementation
