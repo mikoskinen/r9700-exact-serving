@@ -1997,11 +1997,6 @@ int Ctx::run_step(const RadBatch* b) {
         const int rc = run_pass(b);
         if (rc < 0 && step_status_ >= 0) step_status_ = rc;
     }
-    /* Lever PFR (residency.h prb_deferred): a pass that read no moved weight leaves the deferred swap's copies to its end */
-    if (residency_ && residency_->prb_deferred()) {
-        const int fr = residency_->prb_flush_deferred(ResidencyTable::kPfrPassEnd);
-        if (fr < 0 && step_status_ >= 0) step_status_ = fr;
-    }
     ptr_end();
     if (ph_on_) ph_t_[6] = ph_now();
 
@@ -2012,6 +2007,12 @@ int Ctx::run_step(const RadBatch* b) {
     {
         const int lj = lane_join(1, 0);   /* no-op when lane 1 is unbuilt */
         if (lj < 0 && step_status_ >= 0) step_status_ = lj;
+    }
+    /* Lever PFR (residency.h prb_deferred): a pass that read no moved weight leaves the deferred swap's copies to its end --
+     * gated behind both lanes' work (after the join) and ahead of the stager's end-of-pass lists, as an undeferred swap's are */
+    if (residency_ && residency_->prb_deferred()) {
+        const int fr = residency_->prb_flush_deferred(ResidencyTable::kPfrPassEnd);
+        if (fr < 0 && step_status_ >= 0) step_status_ = fr;
     }
     /* After the join, so the compute stream is behind every reader of staged weights; regardless
      * of status, because a staged weight must never outlive its pass. */
