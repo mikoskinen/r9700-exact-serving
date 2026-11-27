@@ -1388,7 +1388,7 @@ private:
     int  fsb_publish_all();
     int64_t fsb_gaps_ = 0, fsb_in_ = 0, fsb_bytes_ = 0, fsb_cand_ = 0, fsb_landed_ = 0, fsb_late_ = 0, fsb_short_ = 0;
     int64_t fsb_in_all_ = 0;   /* every rank's units copied in */
-    int64_t fsb_nopass_ = 0;   /* + 128 (swap at the gap's first pass): gaps no pass ran in, nothing swapped */
+    int64_t fsb_nopass_ = 0;   /* + 128 (a swap before each pass in the gap): gaps no pass ran in, nothing swapped */
     /* lever FSA: the last armed segment's time (0: never); within the hold after it (fn4 arena_hold's, else today's) arena_tick
      * regrows the loan only to lever SA's (arena_lent_sa at the span's level), so the next newcomer's body takes nothing back */
     uint64_t fsa_last_ns_ = 0;

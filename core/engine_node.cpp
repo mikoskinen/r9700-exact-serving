@@ -2745,7 +2745,7 @@ void Engine::fsb_line(const char* when, bool always) {
              "victim; all ranks %lld units; %lld gaps ran no pass (+ 128: nothing swapped there); fn4 pp_xo_skip %d (%d units a rank a "
              "gap%s)", when, (long long)fsb_gaps_, (long long)fsb_in_, humanb(fsb_bytes_).c_str(), (long long)fsb_cand_,
              (long long)fsb_landed_, (long long)fsb_late_, (long long)fsb_short_, (long long)fsb_in_all_, (long long)fsb_nopass_, sw,
-             fn4::pp_xo_skip_fsb_units(sw), fn4::pp_xo_skip_fsb_at_pass(sw) ? ", at the gap's first pass" : "");
+             fn4::pp_xo_skip_fsb_units(sw), fn4::pp_xo_skip_fsb_at_pass(sw) ? ", before each pass in the gap" : "");
 }
 
 void Engine::fola_line(const char* when) {
@@ -3698,7 +3698,7 @@ int Engine::follower_loop() {
             st = step_status_.load(std::memory_order_acquire);
             if (st < 0) break;
             /* lever FSB (tp8 loop D171): behind this segment (issued, every rank parked), the next one's pooled units in */
-            if (fsb_units > 0 && k + 1 < parts.size() && fsb_at_pass) {   /* + 128: at the gap's first pass, if one runs */
+            if (fsb_units > 0 && k + 1 < parts.size() && fsb_at_pass) {   /* + 128: before each pass in the gap, if any runs */
                 fsb_gap.budget = fsb_units;
                 fsb_gap.h = pass_h0;
                 fsb_gap.done = parts[k].second;
