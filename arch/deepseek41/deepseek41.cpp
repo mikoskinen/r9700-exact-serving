@@ -3756,7 +3756,12 @@ static bool p1_declared() { return g_sw_p1_env.load(std::memory_order_relaxed) >
  * gather + all-reduce unfused: the same bytes) -> a row's bytes are its piece's (rule B on MXF's own reference, rule A on a8's).
  * Why (one card, MXF chain us a routed layer-chain, mxf-engine-1126 README 21:34): 64 rows as one call 1,173 vs 48 + 16 pieces
  * ~1,010 + 469; the follower's c32 lane pass (START 88 stamps) spends 66 % of its kernel time in the MXF calls. */
-static constexpr int64_t kMx1Cap = 64;
+/* Lever D45 (DRAFTER round 274, 27.11.2026: depth 4 / 5 at lanes of 16 = 80 / 96 verify rows): the ceiling 64 -> 96, so an 80 / 96-row
+ * decode segment runs its MXFP4 MoE as ONE pass (held to the dense band at issue: 96 only under libr4d's lever DQ96, ds41_dense_band).
+ * Bytes: MXF computes every row with the same per-element sequence at any height (rule B, ktb cross-height IDENTICAL 1 .. 4,160
+ * tokens); xeon GPU1 r271b (served MXF chain, X7 rows) one call at 64 / 80 / 96 rows 898.8 / 1,004.0 / 1,070.8 us a layer-chain vs
+ * today's 64-row pieces 1,363.3 / 1,521.0 (DBVERDICT byte-identical). RADIANCE_DS41_MX1_MAX 65 .. 96 is new; <= 64 = as before. */
+static constexpr int64_t kMx1Cap = 96;
 static int64_t mx1_max_env() {
     static const int64_t v = [] {
         const char* e = std::getenv("RADIANCE_DS41_MX1_MAX");

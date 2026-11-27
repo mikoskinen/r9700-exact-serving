@@ -101,6 +101,11 @@ inline int64_t ds41_band_cuts(int64_t n, int64_t band, std::vector<std::pair<int
  * one part order at every row count, so the band moves launches, never a row's bytes. */
 inline int64_t ds41_dense_band(int wmk, int64_t env_band, int64_t bi_band) {
     if (wmk < 1) return bi_band;
+    /* lever D45 (DRAFTER round 274): libr4d's lever DQ96 (fn4 ds41_wmk + 80000 = bit 3 of value / 10000, on a mode >= 5) serves
+     * 65 .. 96-row dense calls in ONE part-order launch (the same bytes: under WMK every dense GGUF GEMM is one part order at every
+     * row count), so the band is 96 there; a library without DQ96 refuses the + 80000 value (rad_fn4_accepts), so 96 is never
+     * reached on one that would run 65 .. 96 rows in its prefill form. */
+    if (wmk > 100 && ((wmk / 10000) & 8) && wmk % 100 >= 5) return 96;
     return wmk >= 5 ? 64 : env_band;   /* tp8 loop D25 step 2: ds41_wmk 6 / 7 = 5 + another 49..64-row launch code, the band 64 too */
 }
 
