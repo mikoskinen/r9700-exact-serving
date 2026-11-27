@@ -1363,7 +1363,11 @@ private:
     /* lever FSA: the last armed segment's time (0: never); within the hold after it (fn4 arena_hold's, else today's) arena_tick
      * regrows the loan only to lever SA's (arena_lent_sa at the span's level), so the next newcomer's body takes nothing back */
     uint64_t fsa_last_ns_ = 0;
-    int  fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id = 0, bool fsa_more = false);
+    /* tp8 loop D157 (DECODE round 126): `fsa_seg_first`, the segment's first model layer (the stager's walk starts there:
+     * PrefillStager::set_seg_first); under the switch, a pass whose level's buffers reach lever SA's place and that does not
+     * arm there marks it (PrefillStager::note_written: the next armed segment there waits for that pass's compute) */
+    int  fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id = 0, bool fsa_more = false,
+                        int32_t fsa_seg_first = INT32_MIN);
     void fola_line(const char* when);
     /* Lever Z0-A (RADIANCE_DS41_ARENA_DECODE_ROWS as a list, fn4 arena_d0): the largest decode rung declared
      * (the one today's decode and verify steps take), how many were accepted, and the switch. */

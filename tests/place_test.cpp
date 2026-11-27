@@ -5322,6 +5322,577 @@ TEST(fsa_random_segments_and_passes_between_keep_every_read_on_the_pools_bytes) 
     rad_stream_destroy(compute);
 }
 
+/* tp8 loop D157 (lever FSA's fixes, DECODE round 126) -- the rig of the FSA tests: kL routed layers (attn_l, moe_l), the program's
+ * LAST op `late` declared after them (no weights). START 65's follower stager lines: an armed split pass staged ONE layer in its
+ * first segment (the pass's second routed layer, 'layer 11') and 0 in each later one. Its segments issue an op past their layers'
+ * first, so the walk's first op found no layer (first_li_ -1): at moe0 the walk staged moe1 at once, and every later layer waited
+ * on a pace gate of this pass that no walk start ever set. */
+namespace {
+struct D157Rig {
+    static constexpr int kL = 6, kE = 8;
+    Fixture f;
+    std::vector<std::vector<rad_weight>> lw, pw;
+    Plan plan;
+    Mover m;
+    RadStream compute = nullptr;
+    std::vector<void*> home;
+    int64_t most = 0;
+    int late = 0;   /* the late op's handle */
+    D157Rig() : lw(kL), pw(kL) {
+        const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+        f.op("embed", {emb}, false);
+        for (int l = 0; l < kL; ++l)
+            for (int e = 0; e < kE; ++e)
+                lw[(size_t)l].push_back(f.weight("blk." + std::to_string(l) + ".ffn_gate_exps." + std::to_string(e) + ".weight",
+                                                 1 * MiB, RAD_ACCESS_CONDITIONAL, l, e));
+        for (int l = 0; l < kL; ++l) {
+            f.op("attn" + std::to_string(l), {}, false);
+            f.op("moe" + std::to_string(l), lw[(size_t)l], false);
+        }
+        f.op("late", {}, false);
+        late = 1 + 2 * kL;
+    }
+    ~D157Rig() { if (compute) { rad_stream_sync(compute); rad_stream_destroy(compute); } }
+    int build() {
+        Config cfg = base_config();
+        cfg.placement = "expert_tiered";
+        cfg.vram_weights_mib = 16;
+        cfg.host_pool_mib = 128;
+        PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+        RAD_TRY(Planner(in).plan(&plan));
+        if (!plan.dynamic) return RAD_E_STATE;
+        MoverConfig mc;
+        RAD_TRY(m.init(f.prog, plan, mc));
+        RAD_TRY(rad_stream_create(&compute, 0));
+        RAD_TRY(m.bind_compute_stream(compute));
+        const int64_t each = align_up(1 * MiB, RAD_ALIGN_UNIT);
+        for (int l = 0; l < kL; ++l) {
+            for (rad_weight w : lw[(size_t)l])
+                if (plan.weight[w].tier == Tier::HostPinned) pw[(size_t)l].push_back(w);
+            if (pw[(size_t)l].empty()) return RAD_E_STATE;
+            most = std::max(most, each * (int64_t)pw[(size_t)l].size());
+        }
+        home.assign(f.prog.weights.size(), nullptr);
+        for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w) home[w] = m.residency()->lookup(w)->ptr;
+        return RAD_OK;
+    }
+    bool at(rad_weight w, const char* base, int64_t ring) {
+        const char* p = (const char*)m.residency()->lookup(w)->ptr;
+        return p >= base && p < base + ring;
+    }
+    bool layer_at_copies(int l, const char* base, int64_t ring) {
+        for (rad_weight w : pw[(size_t)l])
+            if (!at(w, base, ring) ||
+                std::memcmp(m.residency()->lookup(w)->ptr, home[w], (size_t)f.prog.weights[w].logical_bytes) != 0)
+                return false;
+        return true;
+    }
+    bool all_home() {
+        for (int l = 0; l < kL; ++l)
+            for (rad_weight w : pw[(size_t)l])
+                if (m.residency()->lookup(w)->ptr != home[w]) return false;
+        return true;
+    }
+};
+}  /* namespace */
+
+/* (1) The walk of a split pass whose segments issue the late op first: set_seg_first(INT32_MIN) = today's walk (START 65's
+ * pattern: segment 0 stages layer 1 only, later segments nothing; every unit home after each segment); set_seg_first(the
+ * segment's first layer) = every layer at copies holding the pool's bytes at its first op, each layer copied once over the split
+ * pass (the held places carry the next segment's layers across the unarmed pass between), and the segments whose walk start moved
+ * counted; every unit home after each segment; nothing held after the last. A pass without set_cont ignores set_seg_first. */
+TEST(d157_a_split_segment_walk_starts_at_its_first_layer_whatever_op_comes_first) {
+    D157Rig r;
+    CHECK_OK(r.build());
+    REQUIRE(r.most > 0);
+    constexpr int kL = D157Rig::kL;
+    const int64_t ring = r.most * 7 / 2 / (2 * RAD_ALIGN_UNIT) * (2 * RAD_ALIGN_UNIT);
+    std::vector<char> region((size_t)(2 * ring));
+    char* const low = region.data() + ring;
+    RadBatch b{};
+    b.n_tok = 128;
+    RadBatch d{};
+    d.n_tok = 8;
+    for (int fix = 0; fix < 2; ++fix) {
+        PrefillStager st;
+        CHECK_OK(st.init(r.f.prog, r.plan, &r.m, region.data(), low, ring, 64));
+        REQUIRE(st.enabled());
+        const uint64_t sl0 = r.m.stats().stage_layers;
+        std::vector<int> staged_at_first(kL, 0);
+        const std::pair<int, int> sg[3] = { {0, 2}, {2, 4}, {4, 6} };
+        for (int k = 0; k < 3; ++k) {
+            st.set_ring(low);
+            st.set_cont(7, k < 2);
+            st.set_seg_first(fix ? sg[k].first : INT32_MIN);
+            CHECK(st.begin_pass(&b));
+            std::vector<int> ops{ r.late };   /* the segment's first op: past its layers' (the follower's form) */
+            if (k == 0) ops.push_back(0);
+            for (int l = sg[k].first; l < sg[k].second; ++l) { ops.push_back(1 + 2 * l); ops.push_back(2 + 2 * l); }
+            for (int h : ops) {
+                bool resync = false;
+                CHECK_OK(st.before_op(h, r.compute, &resync));
+                if (h >= 2 && h < r.late && h % 2 == 0) {
+                    const int l = (h - 2) / 2;
+                    CHECK_OK(rad_stream_sync(r.m.transfer_stream()));
+                    staged_at_first[(size_t)l] = r.layer_at_copies(l, low, ring) ? 1 : 0;
+                }
+                CHECK_OK(st.after_op(h, r.compute));
+            }
+            CHECK_OK(st.end_pass(r.compute));
+            CHECK(r.all_home());
+            if (k < 2) {   /* a decode pass between the segments: unarmed, every unit home */
+                st.set_ring(nullptr);
+                st.set_cont(0, false);
+                st.set_seg_first(INT32_MIN);
+                CHECK(!st.begin_pass(&d));
+                CHECK(r.all_home());
+            }
+        }
+        CHECK(!st.has_held());
+        const uint64_t copied = r.m.stats().stage_layers - sl0;
+        int n_at = 0;
+        for (int l = 0; l < kL; ++l) n_at += staged_at_first[(size_t)l];
+        if (!fix) {
+            /* today's walk, START 65's lines: layer 1 alone (segment 0), none after */
+            CHECK_EQ(copied, (uint64_t)1);
+            CHECK_EQ(n_at, 1);
+            CHECK_EQ(staged_at_first[1], 1);
+            CHECK_EQ(st.fsa_stats().seg_starts, (int64_t)0);
+        } else {
+            CHECK_EQ(n_at, kL);                 /* every layer read from copies holding the pool's bytes */
+            CHECK_EQ(copied, (uint64_t)kL);     /* each copied once over the split pass */
+            CHECK_EQ(st.fsa_stats().seg_starts, (int64_t)3);
+            CHECK(st.fsa_stats().holds > 0);    /* the next segment's layers held across the pass between */
+            CHECK_EQ(st.fsa_stats().resumed, st.fsa_stats().holds);
+        }
+        std::printf("    D157 walk %s: %llu layers copied, %d of %d read from copies; %s\n", fix ? "with set_seg_first" : "today",
+                    (unsigned long long)copied, n_at, kL, st.fsa_text(0).c_str());
+        /* a whole pass (no set_cont) ignores set_seg_first: its walk starts at its first op's layer */
+        st.set_ring(low);
+        st.set_cont(0, false);
+        st.set_seg_first(3);
+        CHECK(st.begin_pass(&b));
+        const int64_t s0 = st.fsa_stats().seg_starts;
+        for (int h = 0; h < r.late; ++h) {
+            bool resync = false;
+            CHECK_OK(st.before_op(h, r.compute, &resync));
+            if (h == 2) {
+                CHECK_OK(rad_stream_sync(r.m.transfer_stream()));
+                CHECK(r.layer_at_copies(0, low, ring));
+            }
+            CHECK_OK(st.after_op(h, r.compute));
+        }
+        CHECK_OK(st.end_pass(r.compute));
+        CHECK_EQ(st.fsa_stats().seg_starts, s0);
+        CHECK(r.all_home());
+        CHECK_OK(rad_stream_sync(r.m.transfer_stream()));
+    }
+}
+
+/* (2) The ring's place written by an unarmed pass: the follower's MIXED (or FEL) full-plan pass is not armed, and its buffers reach
+ * lever SA's place, where the last armed split segment left the ring. Today the next armed segment there issues its first layer's
+ * copies behind nothing but the places they lap, so they can land while that pass still computes there. The compute stream here
+ * runs a long op and then that pass's write (a memset of the place) right before the armed segment; the segment's first copies
+ * go out after both are queued. With note_written(low) (Engine::fol_arena_step under the switch) the segment moves the ring in
+ * place (a counted stale move): its copies wait for the compute stream (the write's event has passed when they are done) and the
+ * layer is read from copies holding the pool's bytes. Without it (today), the run says whether the copies landed before the write
+ * (the race; timing, so printed, not checked). A note for a place the ring is not at changes nothing; a pass armed elsewhere
+ * clears the mark. */
+TEST(d157_an_unarmed_pass_that_wrote_the_low_place_orders_the_next_armed_segments_copies) {
+    D157Rig r;
+    CHECK_OK(r.build());
+    REQUIRE(r.most > 0);
+    const int64_t ring = r.most * 7 / 2 / (2 * RAD_ALIGN_UNIT) * (2 * RAD_ALIGN_UNIT);
+    char* const region = (char*)rad_dev_alloc(2 * ring, RAD_MEM_DEVICE);
+    REQUIRE(region != nullptr);
+    char* const low = region + ring;
+    constexpr int64_t kBig = 256 * MiB;   /* the long op ahead of the write: tens of ms on the host backend */
+    void* big_a = rad_dev_alloc(kBig, RAD_MEM_DEVICE);
+    void* big_b = rad_dev_alloc(kBig, RAD_MEM_DEVICE);
+    REQUIRE(big_a && big_b);
+    RadEvent wrote = nullptr, copies = nullptr;
+    CHECK_OK(rad_event_create(&wrote));
+    CHECK_OK(rad_event_create(&copies));
+    RadBatch b{};
+    b.n_tok = 128;
+    RadBatch d{};
+    d.n_tok = 8;
+    int raced_today = 0;
+    for (int fix = 0; fix < 2; ++fix) {
+        PrefillStager st;
+        CHECK_OK(st.init(r.f.prog, r.plan, &r.m, region, low, ring, 64));
+        REQUIRE(st.enabled());
+        /* split pass 1: one armed segment at low over every layer (its first op the layer's own), the ring left at low */
+        st.set_ring(low);
+        st.set_cont(1, false);
+        st.set_seg_first(0);
+        CHECK(st.begin_pass(&b));
+        for (int h = 0; h < r.late; ++h) {
+            bool resync = false;
+            CHECK_OK(st.before_op(h, r.compute, &resync));
+            CHECK_OK(st.after_op(h, r.compute));
+        }
+        CHECK_OK(st.end_pass(r.compute));
+        CHECK_OK(rad_stream_sync(r.compute));
+        CHECK_OK(rad_stream_sync(r.m.transfer_stream()));
+        /* a note for the other place changes nothing */
+        st.note_written(region);
+        CHECK(!st.place_stale());
+        /* the unarmed full-plan pass: begin_pass (no ring), a long op, then its write over the place */
+        st.set_ring(nullptr);
+        st.set_cont(0, false);
+        st.set_seg_first(INT32_MIN);
+        CHECK(!st.begin_pass(&d));
+        if (fix) st.note_written(low);
+        CHECK_EQ(st.place_stale(), fix == 1);
+        CHECK_OK(rad_memcpy_async(big_a, big_b, kBig, r.compute));
+        CHECK_OK(rad_memset_async(low, 0xEE, ring, r.compute));
+        CHECK_OK(rad_event_record(wrote, r.compute));
+        /* split pass 2's first segment at low */
+        const int64_t mv0 = st.fsa_stats().stale_moves;
+        st.set_ring(low);
+        st.set_cont(2, false);
+        st.set_seg_first(0);
+        CHECK(st.begin_pass(&b));
+        bool resync = false;
+        CHECK_OK(st.before_op(0, r.compute, &resync));   /* the walk's start: layer 0's copies go out */
+        CHECK_OK(rad_event_record(copies, r.m.transfer_stream()));
+        CHECK_OK(rad_event_sync(copies));
+        const int wrote_first = rad_event_query(wrote);
+        CHECK_OK(st.after_op(0, r.compute));
+        CHECK_OK(st.before_op(1, r.compute, &resync));
+        CHECK_OK(st.after_op(1, r.compute));
+        CHECK_OK(st.before_op(2, r.compute, &resync));   /* moe0: its first op waits on its copies */
+        CHECK_OK(rad_stream_sync(r.compute));
+        CHECK_OK(rad_stream_sync(r.m.transfer_stream()));
+        const bool ok = r.layer_at_copies(0, low, ring);
+        if (fix) {
+            CHECK_EQ(wrote_first, 1);   /* the copies were behind the write */
+            CHECK(ok);
+            CHECK_EQ(st.fsa_stats().stale_moves, mv0 + 1);
+            CHECK(!st.place_stale());
+        } else {
+            raced_today = ok ? 0 : 1;
+            CHECK_EQ(st.fsa_stats().stale_moves, mv0);
+        }
+        std::printf("    D157 stale place %s: the write %s when the copies were done; layer 0 at copies holding the pool's bytes: %s\n",
+                    fix ? "noted" : "today", wrote_first == 1 ? "had passed" : "had NOT passed", ok ? "yes" : "NO (overwritten)");
+        CHECK_OK(st.after_op(2, r.compute));
+        for (int h = 3; h < r.late; ++h) {
+            CHECK_OK(st.before_op(h, r.compute, &resync));
+            CHECK_OK(st.after_op(h, r.compute));
+        }
+        CHECK_OK(st.end_pass(r.compute));
+        CHECK(r.all_home());
+        /* a mark is cleared by a pass armed at the other place (its ring move orders everything) */
+        st.set_ring(nullptr);
+        CHECK(!st.begin_pass(&d));
+        st.note_written(low);
+        CHECK(st.place_stale());
+        st.set_ring(region);
+        st.set_cont(0, false);
+        CHECK(st.begin_pass(&b));
+        CHECK_OK(st.before_op(0, r.compute, &resync));
+        CHECK(!st.place_stale());
+        for (int h = 0; h < r.late; ++h) {
+            if (h > 0) CHECK_OK(st.before_op(h, r.compute, &resync));
+            CHECK_OK(st.after_op(h, r.compute));
+        }
+        CHECK_OK(st.end_pass(r.compute));
+        CHECK_OK(rad_stream_sync(r.compute));
+        CHECK_OK(rad_stream_sync(r.m.transfer_stream()));
+        CHECK(r.all_home());
+    }
+    std::printf("    D157 stale place: today's copies landed before the write (the race seen) %d of 1\n", raced_today);
+    rad_event_destroy(wrote);
+    rad_event_destroy(copies);
+    rad_dev_free(big_a, RAD_MEM_DEVICE);
+    rad_dev_free(big_b, RAD_MEM_DEVICE);
+    rad_dev_free(region, RAD_MEM_DEVICE);
+}
+
+/* (3) COORDINATOR 01:13 (2), the shared lend path under a HOSTILE arena (KSL's form, tp8 loop D138), lever FSA off and on: one
+ * device allocation laid out as the follower's activation arena at --pp-cut 10,31 (RADIANCE_STAGE_SPAN=0): levels dec / span /
+ * full with buffers [0, e), lever SA's place `low` right above the span level's buffers, the full plan's buffers reaching into it,
+ * the full plan's ring `region` above them; the arena's loan (Mover::kLendArena) lends from the top down: dec / span everything above
+ * their buffers (the span level lends SA's place too), SA's allowance what is above `low`'s ring, the full plan nothing. The
+ * follower's rules as Engine::fol_arena_step / arena_tick run them (the loan cut first, the ring, set_cont / set_seg_first, the
+ * note; the tick's regrow with FSA's hold) over rounds of: decode passes with regrows and the dispatch's fills of the lent slots;
+ * a lone full-plan pass armed at `region`; a BG newcomer's split pass at the span level (FSA on: every segment armed at `low`,
+ * decode passes between); a MIXED full-plan pass in segments (unarmed); the tick. After EVERY pass the pass's buffers [0, e) are
+ * overwritten (0xA5) and every arena byte that neither the loan covers nor a published unit holds is overwritten (0x5A); then
+ * every unit's bytes at the address its weights are published at must be the pool's, and no two units may share a byte. A unit
+ * left published in a reclaimed slot, a staged copy in a lent slot or in a pass's buffers fails it. */
+TEST(d157_fal_and_fsa_lend_reclaim_under_a_hostile_arena_keep_every_published_unit_on_its_bytes) {
+    constexpr int kL = 8, kE = 8;   /* more pooled units than lent slots: the rest are staged */
+    /* arm 2: FSA with its segments' loan NOT cut to SA's allowance (the rule broken on purpose): the test must see it */
+    for (int arm = 0; arm < 3; ++arm) {
+        const int fsa_on = arm >= 1 ? 1 : 0;
+        const bool broken = arm == 2;
+        Fixture f;
+        const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+        f.op("embed", {emb}, false);
+        std::vector<std::vector<rad_weight>> lw(kL);
+        for (int l = 0; l < kL; ++l)
+            for (int e = 0; e < kE; ++e)
+                lw[(size_t)l].push_back(f.weight("blk." + std::to_string(l) + ".ffn_gate_exps." + std::to_string(e) + ".weight",
+                                                 1 * MiB, RAD_ACCESS_CONDITIONAL, l, e));
+        for (int l = 0; l < kL; ++l) {
+            f.op("attn" + std::to_string(l), {}, false);
+            f.op("moe" + std::to_string(l), lw[(size_t)l], false);
+        }
+        f.op("late", {}, false);
+        const int late = 1 + 2 * kL;
+        Config cfg = base_config();
+        cfg.placement = "expert_tiered";
+        cfg.vram_weights_mib = 20;
+        cfg.host_pool_mib = 64;
+        std::vector<RadFileProfile> prof;
+        for (int l = 0; l < kL; ++l)
+            for (int e = 0; e < kE; ++e) prof.push_back(RadFileProfile{l, e, 0.1f - 0.01f * (float)e, 0.0f});
+        Plan plan;
+        PlannerInput in{&f.prog, &cfg, 0, 1, prof.data(), (int64_t)prof.size()};
+        CHECK_OK(Planner(in).plan(&plan));
+        REQUIRE(plan.dynamic);
+        HeatEngine h;
+        HeatParams hp;
+        CHECK_OK(h.init(plan, hp));
+        Mover m;
+        MoverConfig mc;
+        mc.turnover_slots = 0;
+        CHECK_OK(m.init(f.prog, plan, mc));
+        RadStream compute = nullptr;
+        CHECK_OK(rad_stream_create(&compute, 0));
+        CHECK_OK(m.bind_compute_stream(compute));
+        ComputeWork work;
+        /* every unit's own bytes, written at its address now */
+        std::vector<int32_t> units;
+        std::vector<std::vector<uint8_t>> want(plan.units.size());
+        auto addr = [&](int32_t u) {
+            const MoveUnit& mu = plan.units[(size_t)u];
+            return (char*)m.residency()->lookup(mu.weights.front())->ptr - mu.offset.front();
+        };
+        for (int32_t u = 0; u < (int32_t)plan.units.size(); ++u) {
+            const MoveUnit& mu = plan.units[(size_t)u];
+            if (mu.expert < 0) continue;
+            units.push_back(u);
+            want[(size_t)u].resize((size_t)mu.bytes);
+            for (size_t i = 0; i < want[(size_t)u].size(); ++i) want[(size_t)u][i] = (uint8_t)(u * 37 + i * 11 + (i >> 13));
+            CHECK_OK(rad_memcpy_async(addr(u), want[(size_t)u].data(), mu.bytes, compute));
+        }
+        CHECK_OK(rad_stream_sync(compute));
+        /* the layers' pooled bytes size the ring */
+        int64_t most = 0;
+        for (int l = 0; l < kL; ++l) {
+            int64_t b = 0;
+            for (int32_t u : units)
+                if (plan.units[(size_t)u].layer == l && h.tier(u) != Tier::VRAM) b += align_up(plan.units[(size_t)u].bytes, RAD_ALIGN_UNIT);
+            most = std::max(most, b);
+        }
+        REQUIRE(most > 0);
+        const int64_t U = (int64_t)MiB;
+        const int64_t R = (most * 5 / 2 + 2 * RAD_ALIGN_UNIT - 1) / (2 * RAD_ALIGN_UNIT) * (2 * RAD_ALIGN_UNIT);
+        const int64_t e_dec = 2 * U, e_span = 6 * U, sa_off = e_span;
+        const int64_t e_full = (sa_off + R / 2 + U - 1) / U * U;   /* the full plan's buffers reach into SA's place */
+        const int64_t stage_off = e_full;
+        const int64_t A = stage_off + R;
+        char* const arena = (char*)rad_dev_alloc(A, RAD_MEM_DEVICE);
+        REQUIRE(arena != nullptr);
+        char* const low = arena + sa_off;
+        char* const region = arena + stage_off;
+        enum { kDec = 0, kSpan = 1, kFull = 2 };
+        const int64_t ends[3] = { e_dec, e_span, e_full };
+        const int64_t lent[3] = { A - e_dec, A - e_span, 0 };
+        const int64_t lent_sa = A - (sa_off + R);
+        LoanStrip strip;
+        strip.top = arena + A;
+        strip.bytes = lent[kDec];
+        strip.unit_bytes = 1;
+        strip.unit_tokens = 1;
+        CHECK_OK(m.lend_from(Mover::kLendArena, { strip }));
+        REQUIRE(m.flex_capacity() > 0);
+        PrefillStager st;
+        CHECK_OK(st.init(f.prog, plan, &m, region, low, R, 64));
+        REQUIRE(st.enabled());
+
+        int64_t fails = 0, passes = 0, units_checked = 0, armed_low = 0, reclaims = 0, fills0 = 0, notes = 0;
+        const uint64_t f00 = m.lent_stats().fills[Mover::kLendArena];
+        int d = 0;
+        uint64_t fsa_last = 0, clock = 0;   /* FSA's hold: within 3 ticks of the last armed segment */
+        int floor_level = kDec;
+        /* Engine::fol_arena_step's rule for one pass (or segment) */
+        auto step = [&](int level, int64_t fsa_id, bool more, int32_t seg_first, bool lone_whole) {
+            const bool fsa = fsa_id > 0 && level == kSpan;
+            const int64_t allow = fsa && !broken ? std::min(lent[level], lent_sa) : lent[level];
+            if (m.loan(Mover::kLendArena) > allow || m.loan_held(Mover::kLendArena) > allow) {
+                if (level > kSpan && st.has_held()) st.drop_held(compute, false);
+                CHECK_OK(m.reclaim(Mover::kLendArena, allow, &h));
+                ++reclaims;
+            } else if (level > kSpan && st.has_held()) {
+                st.drop_held(compute, false);
+            }
+            char* const ring = fsa ? low : lone_whole && level == kFull ? region : nullptr;
+            st.set_ring(ring);
+            st.set_short(fsa, 0);
+            st.set_full(level == kFull && ring != nullptr, 0, false);
+            st.set_next_prefill(false);
+            st.set_cont(fsa ? fsa_id : 0, fsa && more);
+            st.set_seg_first(fsa ? seg_first : INT32_MIN);
+            if (fsa_on && level == kFull && ring != low) { st.note_written(low); ++notes; }
+            if (fsa) { fsa_last = clock; ++armed_low; }
+            if (level > floor_level) floor_level = level;
+        };
+        /* Engine::arena_tick: the floor's loan, FSA's hold */
+        auto tick = [&]() {
+            ++clock;
+            int64_t want_loan = lent[floor_level];
+            if (fsa_on && !broken && fsa_last > 0 && clock - fsa_last <= 3) want_loan = std::min(want_loan, lent_sa);
+            if (want_loan > m.loan(Mover::kLendArena)) {
+                if (st.has_held()) st.drop_held(nullptr, true);
+                CHECK_OK(m.set_loan(Mover::kLendArena, want_loan));
+            }
+            if (clock % 2 == 0) floor_level = kDec;   /* the hold expires */
+        };
+        /* After a pass: every unit published inside the arena is in a lent slot the loan covers (no ring copy outlives its pass,
+         * none sits in a reclaimed slot); no two units share a byte; then the pass's buffers [0, e) and every byte above them that
+         * neither the loan nor a ring covers are overwritten, and every unit must read its own bytes where it is published. */
+        auto hostile = [&](int level) {
+            CHECK_OK(rad_stream_sync(compute));
+            CHECK_OK(rad_stream_sync(m.transfer_stream()));
+            const int64_t lent_from = A - m.loan(Mover::kLendArena);
+            std::vector<std::pair<char*, char*>> held;
+            for (int32_t u : units) {
+                char* p = addr(u);
+                if (p < arena || p >= arena + A) continue;
+                char* const e = p + plan.units[(size_t)u].bytes;
+                if (p < arena + lent_from || e > arena + A) ++fails;
+                held.emplace_back(p, e);
+            }
+            std::sort(held.begin(), held.end());
+            for (size_t i = 1; i < held.size(); ++i)
+                if (held[i].first < held[i - 1].second) ++fails;
+            std::memset(arena, 0xA5, (size_t)ends[level]);
+            /* above the buffers: nobody's bytes but the rings' (the stager's own) and the loan's */
+            const std::pair<int64_t, int64_t> keep[2] = { { sa_off, sa_off + R }, { stage_off, stage_off + R } };
+            for (int64_t b = ends[level]; b < lent_from;) {
+                int64_t e = lent_from;
+                bool in_keep = false;
+                for (const auto& k : keep) {
+                    if (b >= k.first && b < k.second) { in_keep = true; e = std::min(e, k.second); }
+                    else if (k.first > b) e = std::min(e, k.first);
+                }
+                if (!in_keep) std::memset(arena + b, 0x5A, (size_t)(e - b));
+                b = e;
+            }
+            for (int32_t u : units) {
+                ++units_checked;
+                if (std::memcmp(addr(u), want[(size_t)u].data(), want[(size_t)u].size()) != 0) ++fails;
+            }
+            ++passes;
+        };
+        auto dispatch = [&]() {
+            CHECK_OK(m.begin_dispatch(d++, &h));
+            work.run(compute);
+            CHECK_OK(m.balance(&h));
+        };
+        RadBatch bd{}, bs{}, bf{};
+        bd.n_tok = 8;
+        bs.n_tok = 128;
+        bf.n_tok = 256;
+        auto ops_of = [&](int a, int z, bool first) {
+            std::vector<int> ops{ late };
+            if (first) ops.push_back(0);
+            for (int l = a; l < z; ++l) { ops.push_back(1 + 2 * l); ops.push_back(2 + 2 * l); }
+            return ops;
+        };
+        auto run = [&](const RadBatch& b, const std::vector<int>& ops) {
+            const bool armed = st.begin_pass(&b);
+            for (int hh : ops) {
+                if (!armed) continue;
+                bool resync = false;
+                CHECK_OK(st.before_op(hh, compute, &resync));
+                CHECK_OK(st.after_op(hh, compute));
+            }
+            if (armed) CHECK_OK(st.end_pass(compute));
+            dispatch();
+            return armed;
+        };
+        auto decode = [&]() {
+            step(kDec, 0, false, INT32_MIN, false);
+            run(bd, ops_of(0, kL, true));
+            hostile(kDec);
+        };
+        for (int round = 0; round < 12; ++round) {
+            for (int j = 0; j < 3; ++j) { decode(); tick(); dispatch(); hostile(kDec); }
+            if (round == 0) fills0 = (int64_t)(m.lent_stats().fills[Mover::kLendArena] - f00);
+            /* a BG newcomer's split pass at the span level right after a decode stretch (the loan at the decode level's, its lent
+             * slots filled), decode passes (with the dispatch's fills) between its segments */
+            const int64_t id = 1 + round;
+            const std::pair<int, int> sg[2] = { {0, kL / 2}, {kL / 2, kL} };
+            for (int k = 0; k < 2; ++k) {
+                step(kSpan, fsa_on ? id : 0, k == 0, sg[k].first, false);
+                const bool armed = run(bs, ops_of(sg[k].first, sg[k].second, k == 0));
+                if (armed != (fsa_on == 1)) ++fails;
+                hostile(kSpan);
+                if (k == 0) { decode(); dispatch(); hostile(kDec); }
+            }
+            if (st.has_held()) ++fails;
+            tick();
+            dispatch();
+            hostile(kDec);
+            /* a lone full-plan pass, armed at the region; a decode stretch; another newcomer (the ring back at `low`) */
+            step(kFull, 0, false, INT32_MIN, true);
+            if (!run(bf, ops_of(0, kL, true))) ++fails;
+            hostile(kFull);
+            tick();
+            for (int j = 0; j < 2; ++j) { decode(); tick(); dispatch(); hostile(kDec); }
+            for (int k = 0; k < 2; ++k) {
+                step(kSpan, fsa_on ? 200 + id : 0, k == 0, sg[k].first, false);
+                run(bs, ops_of(sg[k].first, sg[k].second, k == 0));
+                hostile(kSpan);
+                if (k == 0) { decode(); dispatch(); hostile(kDec); }
+            }
+            /* a MIXED full-plan pass in segments: unarmed */
+            for (int k = 0; k < 2; ++k) {
+                step(kFull, 0, false, INT32_MIN, false);
+                if (run(bf, ops_of(sg[k].first, sg[k].second, k == 0))) ++fails;
+                hostile(kFull);
+            }
+            tick();
+            /* the next newcomer right behind it (FSA: armed at `low` behind the noted write) */
+            for (int k = 0; k < 2; ++k) {
+                step(kSpan, fsa_on ? 100 + id : 0, k == 0, sg[k].first, false);
+                run(bs, ops_of(sg[k].first, sg[k].second, k == 0));
+                hostile(kSpan);
+            }
+            tick();
+        }
+        if (broken) {
+            CHECK(fails > 0);         /* staged copies over lent slots holding units: seen */
+        } else {
+            CHECK_EQ(fails, (int64_t)0);
+        }
+        CHECK(fills0 > 0);            /* the lent slots held units */
+        CHECK(reclaims > 0);
+        if (fsa_on) {
+            CHECK(armed_low > 0);
+            CHECK(st.fsa_stats().stale_moves > 0);   /* the newcomer behind the MIXED pass moved the ring in place */
+            CHECK(st.fsa_stats().seg_starts > 0);
+        }
+        std::printf("    D157 hostile arena, FSA %s: %lld passes, %lld unit reads on their bytes, %lld reclaims, %lld lent-slot fills, "
+                    "%lld segments armed at SA's place, %lld notes, %lld stale moves, %lld failures\n",
+                    broken ? "on, loan NOT cut (broken on purpose)" : fsa_on ? "on" : "off",
+                    (long long)passes, (long long)units_checked, (long long)reclaims,
+                    (long long)(m.lent_stats().fills[Mover::kLendArena] - f00), (long long)armed_low, (long long)notes,
+                    (long long)st.fsa_stats().stale_moves, (long long)fails);
+        CHECK_OK(rad_stream_sync(compute));
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        rad_stream_destroy(compute);
+        compute = nullptr;
+        rad_dev_free(arena, RAD_MEM_DEVICE);
+    }
+}
+
 /* The next step's first layers and the draft head. Six trunk layers plus a declared draft head's
  * seventh, which is never staged. When the next step continues with a prompt, a pass's end stages
  * the next trunk pass's first PrefillStager::lead() layers; a draft pass in between neither arms
