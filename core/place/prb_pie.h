@@ -216,9 +216,10 @@ inline IflAct ifl_act(int64_t loan, int64_t held, int64_t cap) {
 /* Lever LIR (tp8 loop P153, PREFILL round 120): the LEADER's idle recall -- at PIE's idle entry every rank's arena loan goes to 0
  * (the full plan's allowance) before the entry picks its victims. Measured premise (DRIFT start mxD1, 27.11., the leader's own
  * lines, zero card): the leader ticks the arena's lend rule only after a step, so the decode before an idle gap leaves its loan at
- * the decode level (2.79 GiB a card lent to the expert slab, 63 % of the minute); PIE's ENTER then places the body into slots that
- * include lent ones, and the cold's first head's arena_step recalls the loan to that head's level (0 at the full plan, 1.69 GiB at
- * the 2,112-row level), pooling those body units, which PIE's ADOPT tops up on the first head's critical path: 16k W16b 772 units /
+ * the decode level (2.79 GiB a card lent to the expert slab, 63 % of the minute) with body units among the lent slots' units; a unit
+ * in a lent slot is neither PRB-resident nor PRB-pooled, so PIE's ENTER leaves them there, and the cold's first head's arena_step
+ * recalls the loan to that head's level (0 at the full plan, 1.69 GiB at the 2,112-row level), pooling those body units, which PIE's
+ * ADOPT tops up on the first head's critical path: 16k W16b 772 units /
  * 3.38 GiB (rank 0's copies 38.7 ms), its first head 134.9 ms vs 95.1 for the second; 131k 783-1,240 units / 3.43-5.43 GiB, the
  * first head 128.5-186.0 ms vs 105.3 with 0 B (after a cold, the loan already 0). With every lent slot gone before the entry no
  * body unit can sit where a recall reaches; with lever RGH (+ 131072) the loan then stays 0 while PRB holds the body (a cold of
