@@ -1379,6 +1379,15 @@ private:
      * passes whose level reached the held ring (the stager withdrew its held places first). */
     int64_t fsa_passes_ = 0, fsa_segs_ = 0, fsa_level_drops_ = 0, fsa_seq_ = 0, fsa_last_id_ = 0;
     int64_t fsa_multi_unarmed_ = 0;   /* tp8 loop D160 (lever FS1): split passes of 2+ prompts left unarmed under stage_noyield + 32 */
+    /* tp8 loop D171 (lever FSB, fn4 pp_xo_skip + 8 x K, DECODE round 135): behind segment k of a BG newcomer body (every rank
+     * parked), up to `budget` pooled units a rank of the next segment's layers [l0, l1) go into the slots of as many resident units of
+     * the layers the body has passed [h, done) (place/fsb_pick.h, Mover::fsb_swap); fsb_publish_all() publishes them right before
+     * the next segment goes out. Rank 0's counters for the follower's FSB line (fola_line): gaps swapped, units copied in and their
+     * bytes, pooled candidates, units landed / still in flight when published, units left pooled for want of a victim. */
+    int  fsb_issue(int32_t h, int32_t done, int32_t l0, int32_t l1, int64_t budget);
+    int  fsb_publish_all();
+    int64_t fsb_gaps_ = 0, fsb_in_ = 0, fsb_bytes_ = 0, fsb_cand_ = 0, fsb_landed_ = 0, fsb_late_ = 0, fsb_short_ = 0;
+    int64_t fsb_in_all_ = 0;   /* every rank's units copied in */
     /* lever FSA: the last armed segment's time (0: never); within the hold after it (fn4 arena_hold's, else today's) arena_tick
      * regrows the loan only to lever SA's (arena_lent_sa at the span's level), so the next newcomer's body takes nothing back */
     uint64_t fsa_last_ns_ = 0;

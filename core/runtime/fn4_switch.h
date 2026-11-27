@@ -945,12 +945,25 @@
  *                   copy -> qi 0.67 ms a pass); XO lands 31-38 % of its gate_up units in time, the rest are read in place anyway.
  *                   Placement only (rule A): a pooled unit's bytes are the same from a staged copy and in place. Read at every call;
  *                   a layer whose staging ran finishes it (the splits key on it), so a flip mid-layer leaves no table patched.
- *                   Each node's own (the follower takes the leader's request); unset = the start's RADIANCE_PP_XO_SKIP (0 .. 7).
+ *                   Each node's own (the follower takes the leader's request); unset = the start's RADIANCE_PP_XO_SKIP (0 .. 127).
  *                   4 (tp8 loop D158, DECODE round 127) = XO's gate_up copy job ends at the next 64 KiB above the down codes' start
  *                   (kXoCutAlign) instead of at it, so the bytes right after the gate_up region land with the gate_up part (a unit
  *                   whose rounded cut reaches its stride goes whole as one job): the A / B of the one XO data path found that only
  *                   XO's split copy exposes -- at R4D_MXF_D3=2 PAD4K=0 the gate_up d ends exactly at the down codes, so until the
  *                   down job lands the slot holds the previous unit's bytes there (FINDINGS DECODE NOTE 03:18 (4), H1). Same bytes.
+ *                   + 8 x K, K 1 .. 15 (tp8 loop D171, lever FSB, DECODE round 135; 8 .. 127, bits 1 / 2 / 4 beside it): a pipeline
+ *                   FOLLOWER's BG newcomer body run in segments (a lone prefill pass of prompt rows only, split, no FSA / FEL, PRB not
+ *                   holding a body) copies, right behind each segment it issues, up to 16 x K pooled units a rank of the NEXT segment's
+ *                   layers (hottest first) into the slab slots of as many resident units of the layers the body has passed (coldest
+ *                   first, dropped to their host copies at once), on the transfer stream behind that segment's kernels; the copied
+ *                   units stay published at their host copies through the passes issued between the segments (read in place, waiting
+ *                   on nothing) and are published at their slots right before the next segment goes out -- settled where the copy
+ *                   landed, else in transfer with their layer's event (Engine::fsb_issue / fsb_publish, Mover::fsb_swap). Why (M
+ *                   START 57's miss logs, FINDINGS DECODE NOTE 11:40 + ADDENDA 11:53 / 11:54): a follower newcomer's MoE reads ~5.8-6.3
+ *                   GiB a rank in place (~constant per newcomer) while the link idles ~120 ms p50 between its body's segments (START 88
+ *                   P22b); the same prize as lever FSA without the stager's ring (where START 65's fault sat). Placement only (rule
+ *                   A): a unit's bytes are the same in its slot and in its host copy; needs RADIANCE_PP_PRB=1 on the follower (the
+ *                   trunk classes' host copies). The leader ignores the + 8 x K.
  *   pp_prb_x        core, BOTH nodes (PREFILL TEAM 1126 build round 2; 134 here, after arena_hold (133); PREFILL round 112 renumbered it at the merge with DECODE's ALH), bits, 0 = today:
  *                   1 = lever PWD: a rank's compute lane puts ONE stream wait on each event of lever PRB's bulk swap
  *                   (Mover::prompt_swap, one event a layer) instead of one a weight -- today every weight of every moved unit
@@ -1705,10 +1718,17 @@ inline bool arena_hold_ok(int v) { return v >= 0 && v % kArenaHoldBrp <= 60000 &
 inline int  arena_hold_ms(int v) { return v > 0 ? v % kArenaHoldBrp : 0; }
 inline bool arena_hold_brp(int v) { return arena_hold_ok(v) && ((v / kArenaHoldBrp) & 1) != 0; }
 inline bool arena_hold_brl(int v) { return arena_hold_ok(v) && ((v / kArenaHoldBrp) & 2) != 0; }
-/* tp8 loop D156 (pp_xo_skip, lever XSK): the switch once set, else RADIANCE_PP_XO_SKIP at start (0 .. 7; anything else 0) -- bit 1: the
+/* tp8 loop D156 (pp_xo_skip, lever XSK): the switch once set, else RADIANCE_PP_XO_SKIP at start (0 .. 127; anything else 0) -- bit 1: the
  * in-layer staging (XO) stages nothing; bit 2: the expert prefetch (XP) predicts nothing; bit 4 (tp8 loop D158, DECODE round 127): XO's
  * gate_up copy job ends at the next 64 KiB above the down codes' start (kXoCutAlign), not at it. 0 = today. */
 int  pp_xo_skip();
+/* tp8 loop D171 (lever FSB, DECODE round 135): pp_xo_skip = bits (1 / 2 / 4, as above) + kXoSkipFsbStride x K, K 0 .. 15 -- a pipeline
+ * FOLLOWER copies up to kFsbUnitsPerK x K pooled units a rank of a BG body's next segment into slab slots behind the segment it issued
+ * (Engine::fsb_issue). K 0 = today. Pure. */
+constexpr int kXoSkipFsbStride = 8, kXoSkipFsbMax = 15, kFsbUnitsPerK = 16;
+inline bool pp_xo_skip_ok(int v) { return v >= 0 && v <= 7 + kXoSkipFsbStride * kXoSkipFsbMax; }
+inline int  pp_xo_skip_fsb(int v) { return pp_xo_skip_ok(v) ? v / kXoSkipFsbStride : 0; }
+inline int  pp_xo_skip_fsb_units(int v) { return kFsbUnitsPerK * pp_xo_skip_fsb(v); }
 /* tp8 loop D170 (lever PHG, DECODE round 133): heat_min_gain_x100 = M + kHeatPgStride x P carries the guard's min_gain x 100 (M 0 ..
  * 10000, as before) and the dual heat's prefill gain x 100 (P 1 .. 100; 0 = the start's gain). Pure; fn4 refuses any other value. */
 constexpr int kHeatPgStride = 100000, kHeatPgMax = 100;
