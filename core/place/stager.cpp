@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 namespace rad {
 
@@ -193,6 +195,17 @@ void PrefillStager::line_poll() {
 int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, char* region,
                         char* low, int64_t bytes, int64_t min_rows) {
     layers_.clear();
+    {   /* prefill15 lever PXS */
+        const char* e = std::getenv("RADIANCE_STAGE_FIRST_NOW");
+        pxs_ = e && !std::strcmp(e, "1");
+        static bool said = false;
+        if (pxs_ && !said) {
+            said = true;
+            std::fprintf(stderr, "radiance: lever PXS (RADIANCE_STAGE_FIRST_NOW=1, prefill15): a pass's first layer with pooled units is staged at "
+                                 "the pass's first op, ungated and with the whole ring (the follower's last pass: its first cone layer under "
+                                 "the X1 wait and the body)\n");
+        }
+    }
     if (!mover || !region || bytes <= 0) return RAD_OK;
 
     /* A routed layer is its expert units; its op span is their declared uses. The first op must
@@ -294,6 +307,7 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
  * are, and withdrawn if not. */
 bool PrefillStager::begin_pass(const RadBatch* b) {
     if (!b || b->draft_pass != 0) return false;
+    staged_any_ = false;   /* prefill15 lever PXS */
     if (line_on()) {   /* R106: a pass end_pass never closed is closed here; then whatever has completed is printed */
         if (line_open_) line_close();
         line_poll();
@@ -657,6 +671,17 @@ int PrefillStager::stage_ahead(int32_t cur, bool* resync) {
     while (next_ < lim_) {
         const int32_t g = next_ - kLead;
         RadEvent gate = nullptr;
+        /* prefill15 lever PXS: the pass's first layer with something to stage goes at once, ungated, with the whole ring */
+        const bool first_now = pxs_ && !staged_any_;
+        if (first_now) {
+            int got = kLater;
+            RAD_TRY(stage_layer(next_, true, nullptr, &got));
+            if (got == kLater) break;
+            if (got == kStaged) staged_any_ = true;
+            *resync = *resync || got == kStaged;
+            ++next_;
+            continue;
+        }
         if (g >= first_li_) {
             if (gate_li_[g % kGates] != g) break;
             gate = gate_[g % kGates];
@@ -719,6 +744,7 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
                 adopt_n = n_early_;
                 ++es_.adopted;
                 es_.adopted_layers += n_early_;
+                staged_any_ = true;   /* prefill15 lever PXS: the adopted layers are this pass's first staged ones */
             }
             next_ = std::max(next_, adopt_n);
             n_early_ = 0;

@@ -4941,6 +4941,16 @@ int Engine::prb_bringup() {
     prb_layers_ = (int32_t)prb_env_i64("RADIANCE_PP_PRB_LAYERS", body_default > 0 ? body_default : 20);
     prb_rows_ = prb_env_i64("RADIANCE_PP_PRB_ROWS", 8192);
     prb_min_tok_ = prb_env_i64("RADIANCE_PP_PRB_MIN", 2048);
+    /* prefill15 lever PBS: the body's stream budget a rank */
+    {
+        const int64_t mib = prb_env_i64("RADIANCE_PP_PRB_STREAM_MIB", 0);
+        pbs_bytes_ = mib > 0 && mib <= 65536 ? mib << 20 : 0;
+        if (mib != 0 && !pbs_bytes_) RAD_WARN("RADIANCE_PP_PRB_STREAM_MIB=%lld is not 1 .. 65536: lever PBS stays off", (long long)mib);
+        if (pbs_bytes_)
+            RAD_INFO("lever PBS (RADIANCE_PP_PRB_STREAM_MIB=%lld, prefill15): each PRB entry leaves up to %lld MiB a rank of the body's pooled "
+                     "units pooled (round-robin over the body layers, coldest first) and drops that many fewer non-body units; the stager "
+                     "streams them in each armed body pass", (long long)mib, (long long)mib);
+    }
     prb_mode_ = 1;
     RAD_INFO("lever PRB (RADIANCE_PP_PRB=1, PREFILL TEAM 1126): the routed units of layers below %d are held in the slab "
              "while a lone prompt has PSK body passes and >= %lld rows to come (passes of >= %lld rows); every trunk class "
@@ -5298,6 +5308,7 @@ int Engine::prb_enter(const RadBatch* b, int64_t ahead, int how) {
     prb_copy_line();
     const int32_t nl = meta_.n_layers > 0 ? (int32_t)meta_.n_layers : INT32_MAX;
     int64_t n_in = 0, n_out = 0, nb = 0, want_in = 0;
+    int64_t pbs_n = 0, pbs_b = 0;   /* prefill15 lever PBS: left pooled over all ranks */
     for (auto& rp : ranks_) {
         Rank& r = *rp;
         if (rad_dev_set(r.device) < 0) return RAD_E_DEVICE;
@@ -5313,12 +5324,15 @@ int Engine::prb_enter(const RadBatch* b, int64_t ahead, int how) {
         struct V { float h; int32_t u; };
         std::vector<V> vic;
         std::map<int32_t, int64_t> need;   /* class -> in units */
+        /* prefill15 lever PBS: a top-up keeps the entry's left units pooled; an entry picks them again */
+        if (r.pbs_left.size() != P.units.size()) r.pbs_left.assign(P.units.size(), 0);
+        if (how != 2) std::fill(r.pbs_left.begin(), r.pbs_left.end(), 0);
         for (int32_t u = 0; u < (int32_t)P.units.size(); ++u) {
             const MoveUnit& mu = P.units[(size_t)u];
             if (mu.expert < 0 || mu.draft_head || !mu.movable || mu.layer < 0 || mu.layer >= nl) continue;
             if (r.heat.busy(u)) continue;
             if (mu.layer < prb_layers_) {
-                if (r.mover.prb_pooled(u)) { in.push_back(u); ++need[mu.slab_class]; }
+                if (r.mover.prb_pooled(u) && !r.pbs_left[(size_t)u]) { in.push_back(u); ++need[mu.slab_class]; }
             } else if (!r.heat.pinned(u) && r.mover.prb_resident(u)) {
                 vic.push_back(V{ r.heat.heat(u), u });
             }
@@ -5328,6 +5342,23 @@ int Engine::prb_enter(const RadBatch* b, int64_t ahead, int how) {
             const MoveUnit& mc = P.units[(size_t)c];
             return ma.layer != mc.layer ? ma.layer < mc.layer : a < c;
         });
+        if (pbs_bytes_ > 0 && how != 2 && !in.empty()) {   /* prefill15 lever PBS */
+            std::vector<PbsCand> cand;
+            cand.reserve(in.size());
+            for (int32_t u : in) {
+                const MoveUnit& mu = P.units[(size_t)u];
+                cand.push_back(PbsCand{ u, mu.layer, mu.bytes, r.heat.heat(u) });
+            }
+            std::vector<int32_t> left;
+            const int64_t lb = pbs_pick(std::move(cand), pbs_bytes_, &left);
+            for (int32_t u : left) {
+                r.pbs_left[(size_t)u] = 1;
+                --need[P.units[(size_t)u].slab_class];
+            }
+            in.erase(std::remove_if(in.begin(), in.end(), [&](int32_t u) { return r.pbs_left[(size_t)u] != 0; }), in.end());
+            pbs_n += (int64_t)left.size();
+            pbs_b += lb;
+        }
         std::stable_sort(vic.begin(), vic.end(), [](const V& a, const V& c) { return a.h < c.h; });
         std::vector<int32_t> out;
         for (const V& v : vic) {
@@ -5363,6 +5394,15 @@ int Engine::prb_enter(const RadBatch* b, int64_t ahead, int how) {
     prb_acc_.ms_in += ms;
     if (n_in < want_in) prb_acc_.skips += want_in - n_in;
     prb_copy_what_ = how == 1 ? "idle entry" : how == 2 ? "top-up" : "enter";
+    if (pbs_bytes_ > 0 && how != 2) {   /* prefill15 lever PBS */
+        ++pbs_acc_.enters;
+        pbs_acc_.units += pbs_n;
+        pbs_acc_.bytes += pbs_b;
+        RAD_INFO("lever PBS: %lld body units of layers < %d left pooled over all ranks (%s; budget %s a rank), as many non-body units kept "
+                 "resident; the stager streams them in each armed body pass (entries %lld, %lld units, %s so far; prefill15)",
+                 (long long)pbs_n, (int)prb_layers_, humanb(pbs_b).c_str(), humanb(pbs_bytes_).c_str(), (long long)pbs_acc_.enters,
+                 (long long)pbs_acc_.units, humanb(pbs_acc_.bytes).c_str());
+    }
     if (how == 1)
         RAD_INFO("%s: ENTER after %.0f ms with nothing in flight: %lld of %lld pooled body units of layers < %d copied in "
                  "over all ranks (%s), %lld non-body units dropped to their host copies; issued in %.2f ms; idle entries so far %lld, "
@@ -5404,6 +5444,7 @@ int Engine::prb_topup() {
             const MoveUnit& mu = P.units[(size_t)u];
             if (mu.expert < 0 || mu.draft_head || !mu.movable || mu.layer < 0 || mu.layer >= nl || mu.layer >= prb_layers_) continue;
             if (r.heat.busy(u) || !r.mover.prb_pooled(u)) continue;
+            if ((size_t)u < r.pbs_left.size() && r.pbs_left[(size_t)u]) continue;   /* prefill15 lever PBS: left on purpose */
             in.push_back(u);
             ++need[mu.slab_class];
         }

@@ -46,6 +46,38 @@ inline bool pel_leaves_at_head(bool pel_on, bool prb_on, int draft_pass, int exi
     return pel_on && prb_on && draft_pass == 0 && exit_step >= 0 && step == exit_step;
 }
 
+/* prefill15 lever PBS (RADIANCE_PP_PRB_STREAM_MIB, Engine::prb_enter): of the body's pooled units an entry would copy in, the ones it
+ * leaves pooled -- round-robin over the layers in ascending order, the coldest unit of each layer first (heat, then unit), each taken
+ * only while the total stays within `budget` bytes -- so the budget is spread over every body layer and no layer leaves more than its
+ * share (the prefill stager stages a layer beyond the next only up to half its ring). Returns the bytes left; `left` in pick order. */
+struct PbsCand { int32_t u; int32_t layer; int64_t bytes; float heat; };
+inline int64_t pbs_pick(std::vector<PbsCand> c, int64_t budget, std::vector<int32_t>* left) {
+    left->clear();
+    if (budget <= 0 || c.empty()) return 0;
+    std::map<int32_t, std::vector<PbsCand>> by;
+    for (const PbsCand& x : c) by[x.layer].push_back(x);
+    for (auto& kv : by)
+        std::stable_sort(kv.second.begin(), kv.second.end(), [](const PbsCand& a, const PbsCand& b) {
+            return a.heat != b.heat ? a.heat < b.heat : a.u < b.u;
+        });
+    std::map<int32_t, size_t> pos;
+    int64_t tot = 0;
+    for (bool any = true; any;) {
+        any = false;
+        for (auto& kv : by) {
+            size_t& k = pos[kv.first];
+            if (k >= kv.second.size()) continue;
+            const PbsCand& x = kv.second[k];
+            if (tot + x.bytes > budget) continue;
+            tot += x.bytes;
+            left->push_back(x.u);
+            ++k;
+            any = true;
+        }
+    }
+    return tot;
+}
+
 /* Lever TFL (tp8 loop P134, RADIANCE_PP_PRB_TAIL_FILL=1 with PEL): the fill PEL's leave adds to its swap. `tail` = the units of
  * layers >= the body's that are pooled and are not PRB's victims (those come back anyway), `body` = the body's resident units
  * that the leave does not drop anyway (not PRB's own entries). Per slab class as many of each as the other side has: the tail's

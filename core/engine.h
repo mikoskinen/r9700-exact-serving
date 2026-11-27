@@ -504,6 +504,12 @@ private:
      * restores the victims. Every rank parked. */
     int        prb_topup();
     int64_t    prb_topup_prompt_ = 0;    /* units topped up for the prompt being held (logged at LEAVE) */
+    /* prefill15 lever PBS (RADIANCE_PP_PRB_STREAM_MIB=N, either node; unset / 0 = off): a PRB entry leaves up to N MiB a rank of the body's
+     * pooled units pooled -- picked round-robin over the body layers, coldest first in a layer, so no layer leaves more than its share --
+     * and drops that many fewer non-body units, which stay resident for the prompt's end (the follower's cone / the leader's tail). The
+     * prefill stager streams the left units in each armed body pass; an unarmed pass reads them in place. Placement only. */
+    int64_t    pbs_bytes_ = 0;
+    struct PbsAcc { int64_t enters = 0, units = 0, bytes = 0; } pbs_acc_;
     int        prb_bringup();
     int        prb_release(const RadBatch* b, bool switches);
     int        prb_follow(const RadBatch* b, int32_t end, bool keep);

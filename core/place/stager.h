@@ -377,6 +377,12 @@ private:
     RadEvent gate_[kGates] = {};
     int32_t  gate_li_[kGates] = {};    /* the layer each gate was recorded at this pass, or -1 */
     int32_t  first_li_ = -1;           /* the pass's first routed layer */
+    /* prefill15 lever PXS (RADIANCE_STAGE_FIRST_NOW=1; unset = off, every pass as before): a pass's FIRST layer with pooled units
+     * is staged at once and ungated -- it may take the whole ring, as the next layer may -- instead of waiting for the run to reach the
+     * MoE of the layer kLead before it. Only a pass whose first kLead routed layers have nothing to stage changes: the follower's last
+     * pass, whose body layers are resident (lever PRB), stages its first cone layer during its X1 wait and body. */
+    bool     pxs_ = false;
+    bool     staged_any_ = false;          /* lever PXS: a layer of this pass was staged (or adopted) */
 
     bool     armed_ = false;
     /* armed_ as the last trunk pass's begin_pass set it; end_pass leaves it, since the engine
