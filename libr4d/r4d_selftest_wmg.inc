@@ -1139,6 +1139,14 @@ static void q6il(const Plugin& pl, const char* tlist) {
         { "shexp_down_w512(fold e)", 4, 5120, 0, 512, false, 2048 }, { "engram_kv", 0, 6400, 0, 6144, false, 2048 },
         { "engram_kv_e2part", 0, 1600, 0, 6144, false, 2048 },  { "head", 1, 32320, 0, 5120, false, 256 },
         { "dspark_fc(main_proj)", 0, 5120, 0, 15360, false, 2048 }, { "dspark_fc_fcs_part", 0, 1280, 0, 15360, false, 2048 },
+        /* DRAFTER round 258 (lever DF2 step 1): Tencent AngelSpec DFly2-B6's per-slot hidden correction at TP4 rank shapes
+         * (hidden_correction: MLP gate / up [5120, 10240] column halves, down [5120, 5120] row part = 1280 of K; attentive read:
+         * q_in [1280, 10240] + kv_in [512, 10240] replicated like DSpark's q_a + kv; its wq_b / wo_a / wo_b = DSpark's attn_q_b /
+         * attn_output_a / attn_output_b shapes above) and the MTP fusion eh_proj [5120, 10240] as a row part (K 2560 + all-reduce)
+         * or a column part (N 1280 + gather). Timing only (q8_0 has no value-dependent path): synthetic blocks, the real shapes. */
+        { "dfly2_cmlp_gate+up(pair)", 2, 1280, 1280, 10240, false, 2048 }, { "dfly2_cmlp_down(fold e)", 4, 5120, 0, 1280, false, 2048 },
+        { "dfly2_q_in+kv_in(pair)", 2, 1280, 512, 10240, false, 2048 },   { "dfly2_eh_proj_rowpart", 0, 5120, 0, 2560, false, 2048 },
+        { "dfly2_eh_proj_colpart", 0, 1280, 0, 10240, false, 2048 },
     };
     const MrTy& ty = kMrTypes[q8 ? 2 : q5 ? 0 : 1];   /* q6_K, or q8_0 / q5_K under R4D_IL_TYPE */
     /* R4D_Q6IL_DECL=1: the IL weight handed at its DECLARED shape [N, K] (what the engine passes a relayouted weight), not [N, 106 K / 128] */
