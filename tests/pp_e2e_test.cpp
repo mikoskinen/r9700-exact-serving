@@ -6949,10 +6949,11 @@ TEST(d146_bgc_batches_newcomers_on_two_bg_lanes_and_serves_one_process_tokens) {
     }
     struct Arm { int lanes; const char* cut; const char* bg; int room; bool post; };
     const int kK1 = 2112 + 1048576, kH5 = kK1 + 5 * 16777216;   /* D146b: + lever BGH at 500 ms */
+    const int kL1 = kH5 + 536870912, kL3 = kH5 + 3 * 536870912;   /* tp8 loop D178: + lever BGL at <= 8 / <= 24 decode-lane requests */
     long long b2_k1 = 0, b2_ctl = -1, held_h5 = 0;
     for (const Arm a : { Arm{ 4, "1,3", "2", 2112, false }, Arm{ 4, "1,3", "2", kK1, false }, Arm{ 4, "0,2", "2", kK1, true },
                          Arm{ 3, "2,3", "1", kK1, false }, Arm{ 2, "1,3", "1", kK1, false }, Arm{ 4, "1,3", "2", kH5, false },
-                         Arm{ 3, "2,3", "1", kH5, true } }) {
+                         Arm{ 3, "2,3", "1", kH5, true }, Arm{ 4, "1,3", "2", kL1, false }, Arm{ 4, "1,3", "2", kL3, true } }) {
         std::vector<std::string> env = kSplitEnv;
         env.push_back(std::string("RADIANCE_PP_BG_LANE=") + a.bg);
         if (!a.post) env.push_back("RADIANCE_PP_BG_ROOM=" + std::to_string(a.room));
@@ -6996,6 +6997,10 @@ TEST(d146_bgc_batches_newcomers_on_two_bg_lanes_and_serves_one_process_tokens) {
         }
         const bool k1 = a.room >= 1048576, two = std::atoi(a.bg) == 2;   /* RADIANCE_PP_BG_LANE=k: the last k lanes are BG lanes */
         const bool h5 = a.room >= 16777216;
+        const int lv = a.room / 536870912;   /* tp8 loop D178 (lever BGL): its L */
+        long long bgl_go = -1;
+        if (const size_t k = line.find("; lever BGL (D178, at most "); k != std::string::npos)
+            (void)std::sscanf(line.c_str() + k, "; lever BGL (D178, at most %*d decode requests now): %lld", &bgl_go);
         auto ecount = [](const std::string& s) {
             size_t n = 0;
             for (size_t at = 0; (at = s.find("\nE ", at)) != std::string::npos; ++at) ++n;
@@ -7017,6 +7022,16 @@ TEST(d146_bgc_batches_newcomers_on_two_bg_lanes_and_serves_one_process_tokens) {
         CHECK(steps > 0);
         CHECK_EQ(llog.find("lever BGC (RADIANCE_PP_BG_ROOM + 1048576 x 1, tp8 loop D146)") != std::string::npos, k1 && !a.post);
         CHECK_EQ(llog.find("; lever BGH (+ 16777216 x 5, tp8 loop D146b)") != std::string::npos, h5 && !a.post);
+        /* tp8 loop D178: BGL named at the start when set there, its count on the BG line whenever it is on (0 = BGH's line as it was) */
+        CHECK_EQ(llog.find("; lever BGL (+ 536870912 x 1, tp8 loop D178): only while the decode lanes run at most 8 requests") !=
+                     std::string::npos, lv == 1 && !a.post);
+        CHECK_EQ(line.find("; lever BGL (D178, at most ") != std::string::npos, lv > 0);
+        if (lv > 0) {
+            CHECK(bgl_go >= 0);
+            if (lv == 3) CHECK_EQ(bgl_go, 0LL);   /* <= 24: this set's 4 + 5 requests never pass it */
+            fprintf(stderr, "    D146 BGL L %d (at most %d decode-lane requests): %lld newcomers let go at a higher load, %lld plans held\n",
+                    lv, 8 * lv, bgl_go, bgh_held);
+        }
         if (h5 && two) held_h5 += std::max(0LL, bgh_held);
         if (!h5) CHECK(bgh_held <= 0);
         if (!k1) {

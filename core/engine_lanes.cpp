@@ -434,7 +434,11 @@ int Engine::lanes_init(const std::vector<BatchBuilder::RankIO>& rio) {
                  lanes_.bg_split() ? " -- NOT ACTING: RADIANCE_PP_BG_SPLIT takes two lanes a newcomer" : "",
                  lanes_.bg_hold_c() > 0
                      ? fmt("; lever BGH (+ 16777216 x %d, tp8 loop D146b): a BG lane holding ONE whole newcomer plans nothing for up to %d ms "
-                           "while a decode lane runs requests, so the next newcomer joins it", lanes_.bg_hold_c(), 100 * lanes_.bg_hold_c()).c_str()
+                           "while a decode lane runs requests, so the next newcomer joins it%s", lanes_.bg_hold_c(), 100 * lanes_.bg_hold_c(),
+                           lanes_.bg_hold_load() > 0
+                               ? fmt("; lever BGL (+ 536870912 x %d, tp8 loop D178): only while the decode lanes run at most %d requests",
+                                     lanes_.bg_hold_load(), lanes_.bg_hold_max_seqs()).c_str()
+                               : "").c_str()
                      : "");
     if (lanes_.bg_join_ms() > 0)
         RAD_INFO("two-node pipeline: RADIANCE_PP_BG_JOIN_MS=%lld -- a newcomer past the shared budget's room joins a busy BG lane's "
@@ -2005,7 +2009,12 @@ int Engine::step_loop_lanes() {
                            "%lld to an idle one; lever BGH (D146b, H %d ms now): %lld plans held, %lld holds ended with company, %lld alone",
                            lanes_.bg_coal(), (long long)c.bgc[LaneSet::kBgcPlans], (long long)c.bgc[LaneSet::kBgcBusy],
                            (long long)c.bgc[LaneSet::kBgcIdle], 100 * lanes_.bg_hold_c(), (long long)c.bgc[LaneSet::kBghHeld],
-                           (long long)c.bgc[LaneSet::kBghCompany], (long long)c.bgc[LaneSet::kBghAlone])
+                           (long long)c.bgc[LaneSet::kBghCompany], (long long)c.bgc[LaneSet::kBghAlone]) +
+                       /* tp8 loop D178 (lever BGL): only once it is on or has counted (the line above is today's otherwise) */
+                       (lanes_.bg_hold_load() > 0 || c.bgc[LaneSet::kBghLoad] > 0
+                            ? fmt("; lever BGL (D178, at most %d decode requests now): %lld newcomers not held at a higher load",
+                                  lanes_.bg_hold_max_seqs(), (long long)c.bgc[LaneSet::kBghLoad])
+                            : std::string())
                      : std::string()).c_str());
     };
     auto hold_line = [&]() {

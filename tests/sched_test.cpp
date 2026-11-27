@@ -20170,16 +20170,126 @@ TEST(lanes_bgh_holds_a_lone_newcomer_for_company) {
     }
 }
 
+/* tp8 loop D178 (lever BGL = BGH's value + 536870912 x L, L 1 .. 3): BGH's bed (four lanes, two BG lanes, room 4160, eight decoders
+ * on the two decode lanes, four newcomers 1000 / 900 / 950 / 1000 rows a round apart) with H 20: at L 2 (the decode lanes run at most
+ * 16 requests: 8 decoders + the newcomers homed there = 9 .. 12) every hold happens as BGH's (two BG steps of two, every hold with
+ * company, none skipped for the load); at L 1 (at most 8: never, the decoders alone are 8 and a newcomer makes 9) no plan is held,
+ * each newcomer plans at once as BGC alone (more than two BG steps), and BGL counts the plans it let go. One chunk each. */
+TEST(lanes_bgl_holds_only_while_the_decode_lanes_run_at_most_8l_requests) {
+    struct Env {
+        ~Env() { unsetenv("RADIANCE_PP_BG_LANE"); unsetenv("RADIANCE_PP_BG_ROOM"); }
+    } env;
+    for (int arm = 0; arm < 2; ++arm) {   /* 0: L 2 (16 requests), 1: L 1 (8) */
+        const int Lv = arm == 0 ? 2 : 1;
+        setenv("RADIANCE_PP_BG_LANE", "2", 1);
+        setenv("RADIANCE_PP_BG_ROOM", std::to_string(4160 + 1048576 + 16777216LL * 20 + 536870912LL * Lv).c_str(), 1);
+        DstSwitches restore;
+        Lanes L;
+        L.grid = 2048;
+        L.cfg.prefill_span = 2;
+        L.max_tok = 4160;
+        L.max_ctx = 60000;
+        L.stage_rows = 1024;
+        L.seqs = 12;
+        const int lanes = 4;
+        REQUIRE_EQ(L.start(lanes), RAD_OK);
+        CHECK(DstSwitches::set("sched_bi_chunk", 3));
+        CHECK_EQ(L.set.bg_hold_c(), 20);
+        CHECK_EQ(L.set.bg_hold_load(), Lv);
+        CHECK_EQ(L.set.bg_hold_max_seqs(), 8 * Lv);
+        CHECK_EQ(L.set.bg_room_value(), 4160ll + 1048576ll + 16777216ll * 20 + 536870912ll * Lv);
+        for (int i = 0; i < 8; ++i) (void)L.submit(i % 2, 100, 4000, 2000 + 100 * i);
+        constexpr int NC = 4;
+        const int64_t t_start = mono_us_test();
+        const int64_t len[NC] = { 1000, 900, 950, 1000 };
+        const int home[NC] = { 0, 1, 0, 1 }, at_round[NC] = { 4, 5, 6, 7 };
+        uint64_t nc[NC] = {};
+        int on_bg[NC] = {}, home_mixed[NC] = {};
+        int bg_steps = 0, bg_two = 0;
+        std::vector<int> fifo;
+        std::vector<char> busy((size_t)lanes, 0);
+        int next = 0;
+        for (int round = 0; round < 400000 && mono_us_test() - t_start < 20000000; ++round) {
+            for (int j = 0; j < NC; ++j)
+                if (round == at_round[j]) nc[j] = L.submit(home[j], (int)len[j], 4, 50000 + 2000 * j);
+            bool done = true;
+            for (int j = 0; j < NC && done; ++j) {
+                const Request* r = nc[j] ? L.req(home[j], nc[j]) : nullptr;
+                done = r && r->n_computed >= len[j] && r->output.size() >= 3;
+            }
+            if (done) break;
+            std::vector<int> todo;
+            for (int k = 0; k < lanes; ++k) todo.push_back((next + k) % lanes);
+            for (size_t at = 0; at < todo.size(); ++at) {
+                const int l = todo[at];
+                if (busy[(size_t)l]) continue;
+                std::vector<int> order, idle_after;
+                for (int j = 1; j < lanes; ++j)
+                    if (!busy[(size_t)((l + j) % lanes)]) { order.push_back((l + j) % lanes); idle_after.push_back((l + j) % lanes); }
+                for (int f : fifo) order.push_back(f);
+                if (!L.plan(l, order)) continue;
+                const StepPlan& pl = L.at(l).plan();
+                int newc_here = 0;
+                for (const StepEntry& e : pl.e)
+                    for (int j = 0; j < NC; ++j) {
+                        if (!nc[j] || e.seq != nc[j] || !e.is_prefill) continue;
+                        if (L.set.is_bg(l)) { ++on_bg[j]; ++newc_here; }
+                        else if (e.produces_token) ++home_mixed[j];
+                    }
+                if (L.set.is_bg(l)) {
+                    CHECK(pl.n_tok <= L.max_tok);
+                    bg_steps += newc_here > 0;
+                    bg_two += newc_here >= 2;
+                }
+                busy[(size_t)l] = 1;
+                fifo.push_back(l);
+                next = (l + 1) % lanes;
+                todo.insert(todo.begin() + (ptrdiff_t)at + 1, idle_after.begin(), idle_after.end());
+            }
+            if (fifo.empty()) continue;
+            const int l = fifo.front();
+            fifo.erase(fifo.begin());
+            CHECK_OK(L.commit(l, 5));
+            busy[(size_t)l] = 0;
+        }
+        const LaneSet::Counts c = L.set.counts();
+        for (int j = 0; j < NC; ++j) {
+            REQUIRE(nc[j] != 0);
+            REQUIRE(L.req(home[j], nc[j]) != nullptr);
+            CHECK(L.req(home[j], nc[j])->n_computed >= len[j]);
+            CHECK_EQ(on_bg[j], 1);
+            CHECK_EQ(home_mixed[j], 0);
+        }
+        CHECK(L.set.broken().empty());
+        if (arm == 0) {   /* at or below the load: BGH's holds, none let go */
+            CHECK_EQ(bg_steps, 2);
+            CHECK_EQ(bg_two, 2);
+            CHECK(c.bgc[LaneSet::kBghHeld] > 0);
+            CHECK_EQ(c.bgc[LaneSet::kBghAlone], 0ll);
+            CHECK_EQ(c.bgc[LaneSet::kBghLoad], 0ll);
+        } else {          /* above it: no plan held, each one let go counted */
+            CHECK_EQ(c.bgc[LaneSet::kBghHeld], 0ll);
+            CHECK(c.bgc[LaneSet::kBghLoad] > 0);
+            CHECK(bg_steps > 2);
+        }
+        fprintf(stderr, "    BGL arm %d (K 1 + H 20 + L %d = at most %d requests): %d BG steps with newcomers, %d with >= 2; held plans %lld, "
+                        "with company %lld, alone %lld, let go at the load %lld\n", arm, Lv, 8 * Lv, bg_steps, bg_two,
+                (long long)c.bgc[LaneSet::kBghHeld], (long long)c.bgc[LaneSet::kBghCompany], (long long)c.bgc[LaneSet::kBghAlone],
+                (long long)c.bgc[LaneSet::kBghLoad]);
+    }
+}
+
 /* tp8 loop D146: RADIANCE_PP_BG_ROOM's value with BGC's field -- rows + 1048576 x K parsed apart; out-of-range forms not taken */
 TEST(lanes_bg_room_env_carries_bgc_k) {
     struct Env {
         ~Env() { unsetenv("RADIANCE_PP_BG_LANE"); unsetenv("RADIANCE_PP_BG_ROOM"); }
     } env;
-    struct Case { const char* v; int64_t rows; int k; int h = 0; };
+    struct Case { const char* v; int64_t rows; int k; int h = 0; int l = 0; };
     for (const Case c : { Case{ "4160", 4160, 0 }, Case{ "1052736", 4160, 1 }, Case{ "1048576", 0, 1 }, Case{ "8392704", 4096, 8 },
                           Case{ "9441280", 0, 0 } /* K 9 */, Case{ "1048676", 0, 0 } /* rows 100 */, Case{ "100", 0, 0 },
                           Case{ "-1048576", 0, 0 }, Case{ "84938816", 4160, 1, 5 } /* D146b: + H 5 */,
-                          Case{ "83890240", 0, 0, 0 } /* H 5 without K: not taken */, Case{ "353374272", 0, 0, 0 } /* H 21 */ }) {
+                          Case{ "83890240", 0, 0, 0 } /* H 5 without K: not taken */, Case{ "353374272", 0, 0, 0 } /* H 21 */,
+                          Case{ "1159729216", 4160, 2, 5, 2 } /* D178: S5BL + L 2 */, Case{ "1611665472", 0, 0, 0, 0 } /* L 3 without H: not taken */ }) {
         setenv("RADIANCE_PP_BG_LANE", "2", 1);
         setenv("RADIANCE_PP_BG_ROOM", c.v, 1);
         Lanes L;
@@ -20189,7 +20299,14 @@ TEST(lanes_bg_room_env_carries_bgc_k) {
         CHECK_EQ(L.set.bg_room(), c.rows);
         CHECK_EQ(L.set.bg_coal(), c.k);
         CHECK_EQ(L.set.bg_hold_c(), c.h);
-        CHECK_EQ(L.set.bg_room_value(), c.rows + 1048576ll * c.k + 16777216ll * c.h);
+        CHECK_EQ(L.set.bg_hold_load(), c.l);   /* tp8 loop D178 */
+        CHECK_EQ(L.set.bg_room_value(), c.rows + 1048576ll * c.k + 16777216ll * c.h + 536870912ll * c.l);
+        L.set.set_bg_room(2112 + 1048576ll * 3 + 16777216ll * 4 + 536870912ll * 3);   /* the switch's path, BGL's field (D178) */
+        CHECK_EQ(L.set.bg_hold_load(), 3);
+        CHECK_EQ(L.set.bg_hold_max_seqs(), 24);
+        CHECK_EQ(L.set.bg_hold_c(), 4);
+        L.set.set_bg_room(2112 + 1048576ll * 3 + 536870912ll);   /* L without H: no BGL */
+        CHECK_EQ(L.set.bg_hold_load(), 0);
         L.set.set_bg_room(2112 + 1048576ll * 3);   /* the switch's path */
         CHECK_EQ(L.set.bg_room(), 2112ll);
         CHECK_EQ(L.set.bg_coal(), 3);

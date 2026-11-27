@@ -488,6 +488,8 @@
  *                   + 16777216 x H (tp8 loop D146b, lever BGH; H 1 .. 20, needs K): a BG lane whose inbox holds ONE whole
  *                   newcomer, with no step in flight, does not plan while a decode lane runs requests and the newcomer has waited
  *                   < H x 100 ms, so BGC's next newcomer joins it (LaneSet::bg_hold_c, Scheduler::bgh_hold); costs <= H x 100 ms of TTFT.
+ *                   + 536870912 x L (tp8 loop D178, lever BGL, DECODE round 137; L 1 .. 3, needs H): BGH holds only while the decode
+ *                   lanes run at most 8 x L requests (LaneSet::bg_hold_max_seqs); above that the newcomer plans at once (BGC alone).
  *   pp_bg_join_ms   engine, the leader (tp8 loop P23s; 89): RADIANCE_PP_BG_JOIN_MS in process, 0 (off) or 1 .. 60000; with pp_bg_room.
  *   ds41_twin       deepseek41 (tp8 loop P30t; 90, after pp_bg_join_ms): mask + 256 x rows -- the twin classes (1 attn_q_a +
  *                   attn_kv, 2 attn_q_b, 4 attn_output_a + _b, 8 engram_kv, 16 the shared expert, 32 other) whose IQR twin ('<name>#pf' in the weight

@@ -226,6 +226,14 @@ TEST(the_sp_route_switches_are_deepseek41s_and_a_followers) {
         CHECK(fn4::check("pp_bg_room", 1048576 + 20 * 16777216, &e));
         CHECK(!fn4::check("pp_bg_room", 4160 + 5 * 16777216, &e));              /* H without K */
         CHECK(!fn4::check("pp_bg_room", 1048576 + 21 * 16777216, &e));          /* H 21 */
+        /* tp8 loop D178 (lever BGL): + 536870912 x L, L 1 .. 3 with H >= 1 (the largest value still an int) */
+        CHECK(fn4::check("pp_bg_room", 4160 + 2 * 1048576 + 5 * 16777216 + 2 * 536870912, &e));   /* the pairing start's S5BL + L 2 */
+        CHECK(fn4::check("pp_bg_room", 4160 + 1048576 + 1 * 16777216 + 1 * 536870912, &e));
+        CHECK(fn4::check("pp_bg_room", 65536 + 8 * 1048576 + 20 * 16777216 + 3 * 536870912, &e)); /* every field at its top */
+        CHECK(!fn4::check("pp_bg_room", 4160 + 1048576 + 536870912, &e));        /* L without H */
+        CHECK(e.find("lever BGL") != std::string::npos);
+        CHECK(!fn4::check("pp_bg_room", 536870912, &e));                          /* L alone */
+        CHECK(!fn4::check("pp_bg_room", 4160 + 536870912 + 5 * 16777216, &e));   /* L + H without K */
         CHECK(!fn4::check("pp_bg_join_ms", 60001, &e));
     }
     for (const int i : { (int)fn4::kDs41Sphc, (int)fn4::kDs41SphcAttn, (int)fn4::kDs41SphcSeg }) {
