@@ -1556,8 +1556,9 @@ TEST(arena_hold_carries_lever_brps_plus_100000_beside_the_alh_hold_to_the_follow
     const int i = fn4::switch_index("arena_hold");
     REQUIRE(i == (int)fn4::kArenaHold);
     std::string e;
-    for (int v : { 0, 1, 300, 60000, 100000, 100001, 100300, 160000 }) CHECK(fn4::check("arena_hold", v, &e));
-    for (int v : { -1, 60001, 99999, 160001, 200000, 200300, 1 << 30 }) {
+    for (int v : { 0, 1, 300, 60000, 100000, 100001, 100300, 160000, 200000, 200300, 260000, 300000, 360000 })
+        CHECK(fn4::check("arena_hold", v, &e));
+    for (int v : { -1, 60001, 99999, 160001, 199999, 260001, 360001, 400000, 1 << 30 }) {
         CHECK(!fn4::check("arena_hold", v, &e));
         CHECK(e.find("arena_hold takes 0 (today") != std::string::npos);
         CHECK(e.find("lever BRP (tp8 loop D172") != std::string::npos);
@@ -1571,7 +1572,17 @@ TEST(arena_hold_carries_lever_brps_plus_100000_beside_the_alh_hold_to_the_follow
     CHECK_EQ(fn4::arena_hold_ms(-1), 0);
     CHECK(!fn4::arena_hold_brp(-1));
     CHECK(!fn4::arena_hold_brp(160001));
+    /* tp8 loop D173 (lever BRL): + 200000 = the leader's bit, + 300000 both; each its own */
     CHECK(!fn4::arena_hold_brp(200000));
+    CHECK(fn4::arena_hold_brl(200000));
+    CHECK(fn4::arena_hold_brl(260000));
+    CHECK(fn4::arena_hold_brp(300300) && fn4::arena_hold_brl(300300));
+    CHECK_EQ(fn4::arena_hold_ms(300300), 300);
+    CHECK_EQ(fn4::arena_hold_ms(200000), 0);
+    for (int v : { 0, 300, 60000, 100000, 160000 }) CHECK(!fn4::arena_hold_brl(v));
+    CHECK(!fn4::arena_hold_brl(400000));
+    CHECK(!fn4::arena_hold_brl(260001));
+    CHECK(e.find("lever BRL (tp8 loop D173") != std::string::npos);   /* the last refusal's reason names it */
     /* the floor rule reads the hold part: 100300 = 300 ms, 100000 = today's hold */
     const uint64_t today = 2000ull * 1000000ull;
     CHECK_EQ(fn4::alh_hold_ns(fn4::arena_hold_ms(100300), false, today), (uint64_t)300000000ull);
