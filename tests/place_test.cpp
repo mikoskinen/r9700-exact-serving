@@ -4883,6 +4883,138 @@ TEST(the_stager_stages_ahead_and_releases_each_layer_when_the_next_starts) {
     rad_stream_destroy(compute);
 }
 
+/* tp8 loop P150 (lever HLE, PREFILL round 119): a two-node leader's HEAD part issues layers [0, h) and its tail part the rest in a
+ * later pass. Four routed layers, h = 2: the head pass issues ops 0-4 (embed, attn0, moe0, attn1, moe1), the tail pass ops 5-8. V =
+ * the head under PSK's end none (INT32_MAX: a cone chunk) -- its walk stages layer 2 (and 3 where the ring has room) while layers
+ * 0-1 run, end_pass retires them unread, the tail pass stages 2 and 3 again: >= 3 + 2 layers staged; H = the head under hle_head_layer_end(..) = 2 -- it stages layers 0 and 1
+ * only, layer 2 stays at its pool slots through the head, the tail pass stages 2 and 3 as under V: 2 + 2. In both arms every op of
+ * both passes finds its pooled units at a ring copy holding the home bytes (each unit's home filled with its own byte), and every
+ * unit is at home after each end_pass: the lever changes how far the head's walk copies, never which bytes an op reads. */
+TEST(hle_the_leaders_head_stages_only_its_own_layers_and_the_tail_reads_the_same_bytes) {
+    /* the decision: the cap at a plain head, PSK's end otherwise */
+    CHECK_EQ(rad::hle_head_layer_end(true, INT32_MAX, 10, 0, 0), 10);    /* a cone chunk's head at cut 10,31 */
+    CHECK_EQ(rad::hle_head_layer_end(true, 21, 10, 0, 0), 10);           /* a body chunk: PSK's 21, the same walk (no routed 10-20) */
+    CHECK_EQ(rad::hle_head_layer_end(true, 6, 10, 0, 0), 6);             /* a pass PSK ends inside the head keeps its end */
+    CHECK_EQ(rad::hle_head_layer_end(false, INT32_MAX, 10, 0, 0), INT32_MAX);   /* off: today's */
+    CHECK_EQ(rad::hle_head_layer_end(true, INT32_MAX, 10, 2, 0), INT32_MAX);    /* a head band runs [0, h + k): today's */
+    CHECK_EQ(rad::hle_head_layer_end(true, INT32_MAX, 10, 0, 1), INT32_MAX);    /* a reverse pass: today's */
+    CHECK_EQ(rad::hle_head_layer_end(true, INT32_MAX, -1, 0, 0), INT32_MAX);    /* no cut */
+    CHECK_EQ(rad::hle_head_layer_end(true, INT32_MAX, 0, 0, 0), 0);             /* W(0, t): the head holds no layer */
+
+    struct Out { uint64_t head_layers = 0, all_layers = 0; bool l2_home_in_head = false, bytes_ok = true, home_after = true; };
+    auto run = [&](bool hle) {
+        Out o;
+        Fixture f;
+        const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+        f.op("embed", {emb}, false);
+        std::vector<std::vector<rad_weight>> L(4);
+        for (int l = 0; l < 4; ++l)
+            for (int e = 0; e < 8; ++e)
+                L[(size_t)l].push_back(f.weight("blk." + std::to_string(l) + ".ffn_gate_exps." + std::to_string(e) + ".weight", 1 * MiB,
+                                                RAD_ACCESS_CONDITIONAL, l, e));
+        for (int l = 0; l < 4; ++l) {
+            f.op("attn" + std::to_string(l), {}, false);
+            f.op("moe" + std::to_string(l), L[(size_t)l], false);
+        }
+        Config cfg = base_config();
+        cfg.placement = "expert_tiered";
+        cfg.vram_weights_mib = 12;
+        cfg.host_pool_mib = 64;
+        Plan plan;
+        PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+        if (Planner(in).plan(&plan) != RAD_OK || !plan.dynamic) { o.bytes_ok = false; return o; }
+        Mover m;
+        MoverConfig mc;
+        CHECK_OK(m.init(f.prog, plan, mc));
+        RadStream compute = nullptr;
+        CHECK_OK(rad_stream_create(&compute, 0));
+        CHECK_OK(m.bind_compute_stream(compute));
+        std::vector<std::vector<rad_weight>> pooled(4);
+        for (int l = 0; l < 4; ++l)
+            for (rad_weight w : L[(size_t)l])
+                if (plan.weight[w].tier == Tier::HostPinned) pooled[(size_t)l].push_back(w);
+        for (const auto& p : pooled) CHECK(!p.empty());
+        for (const auto& p : pooled)
+            if (p.empty()) { o.bytes_ok = false; rad_stream_destroy(compute); return o; }
+        std::vector<void*> home(f.prog.weights.size(), nullptr);
+        for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w) home[w] = m.residency()->lookup(w)->ptr;
+        for (const auto& p : pooled)
+            for (rad_weight w : p) std::memset(home[w], (int)(w & 0x7f) + 1, (size_t)(1 * MiB));   /* each unit's own byte */
+        const int64_t half = align_up(1 * MiB, RAD_ALIGN_UNIT) * 8;
+        std::vector<char> region((size_t)(4 * half));
+        char* const low = region.data() + 2 * half;
+        auto at_home = [&](const std::vector<rad_weight>& ws) {
+            for (rad_weight w : ws) if (m.residency()->lookup(w)->ptr != home[w]) return false;
+            return true;
+        };
+        /* an op's units: each at a ring copy (never at home: the layer is staged when its op runs) holding its home bytes */
+        auto reads_copies = [&](const std::vector<rad_weight>& ws) {
+            CHECK_OK(rad_stream_sync(m.transfer_stream()));
+            for (rad_weight w : ws) {
+                const unsigned char* q = (const unsigned char*)m.residency()->lookup(w)->ptr;
+                if ((const char*)q < region.data() || (const char*)q >= region.data() + 2 * half) return false;
+                if (q[0] != (unsigned char)((w & 0x7f) + 1) || q[MiB - 1] != (unsigned char)((w & 0x7f) + 1)) return false;
+            }
+            return true;
+        };
+        PrefillStager st;
+        CHECK_OK(st.init(f.prog, plan, &m, region.data(), low, 2 * half, 64));
+        CHECK(st.enabled());
+        CHECK_EQ(st.n_layers(), (size_t)4);
+        if (!st.enabled()) { o.bytes_ok = false; rad_stream_destroy(compute); return o; }
+        RadBatch b{};
+        b.n_tok = 128;
+        st.set_ring(st.ring_full());
+        bool resync = false;
+        /* the head part: ops 0-4 */
+        st.set_layer_end(rad::hle_head_layer_end(hle, INT32_MAX, 2, 0, 0));
+        CHECK(st.begin_pass(&b));
+        for (int op = 0; op <= 4; ++op) {
+            CHECK_OK(st.before_op(op, compute, &resync));
+            if (op == 2) o.bytes_ok = o.bytes_ok && reads_copies(pooled[0]);
+            if (op == 4) {
+                o.bytes_ok = o.bytes_ok && reads_copies(pooled[1]);
+                o.l2_home_in_head = at_home(pooled[2]);
+            }
+            CHECK_OK(st.after_op(op, compute));
+        }
+        CHECK_OK(st.end_pass(compute));
+        o.head_layers = m.stats().stage_layers;
+        for (const auto& p : pooled) o.home_after = o.home_after && at_home(p);
+        /* the tail part: ops 5-8, PSK's end again (lane_head sets it back once the ranks issued the head) */
+        st.set_layer_end(INT32_MAX);
+        CHECK(st.begin_pass(&b));
+        for (int op = 5; op <= 8; ++op) {
+            CHECK_OK(st.before_op(op, compute, &resync));
+            if (op == 6) o.bytes_ok = o.bytes_ok && reads_copies(pooled[2]);
+            if (op == 8) o.bytes_ok = o.bytes_ok && reads_copies(pooled[3]);
+            CHECK_OK(st.after_op(op, compute));
+        }
+        CHECK_OK(st.end_pass(compute));
+        o.all_layers = m.stats().stage_layers;
+        for (const auto& p : pooled) o.home_after = o.home_after && at_home(p);
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        rad_stream_destroy(compute);
+        return o;
+    };
+    const Out v = run(false), h = run(true);
+    fprintf(stderr, "    HLE: V head %llu layers staged (all %llu), layer 2 at home through the head %s; H head %llu (all %llu), layer 2 at "
+                    "home %s; bytes at every op V %s / H %s; every unit home after each pass V %s / H %s\n",
+            (unsigned long long)v.head_layers, (unsigned long long)v.all_layers, v.l2_home_in_head ? "yes" : "no",
+            (unsigned long long)h.head_layers, (unsigned long long)h.all_layers, h.l2_home_in_head ? "yes" : "no",
+            v.bytes_ok ? "ok" : "WRONG", h.bytes_ok ? "ok" : "WRONG", v.home_after ? "yes" : "NO", h.home_after ? "yes" : "NO");
+    CHECK(v.bytes_ok);
+    CHECK(h.bytes_ok);
+    CHECK(v.home_after);
+    CHECK(h.home_after);
+    CHECK(v.head_layers >= (uint64_t)3);    /* layers 0, 1 and at least the tail's 2, retired unread */
+    CHECK(!v.l2_home_in_head);
+    CHECK_EQ(v.all_layers, v.head_layers + 2);   /* the tail stages 2 again, and 3 */
+    CHECK_EQ(h.head_layers, (uint64_t)2);   /* layers 0 and 1 only */
+    CHECK(h.l2_home_in_head);
+    CHECK_EQ(h.all_layers, (uint64_t)4);    /* the tail stages 2 and 3, as under V */
+}
+
 /* tp8 loop R106 (RADIANCE_STAGE_LINE): the stager line adds card events only. The same passes with the line off and on
  * publish every pooled unit at the same address at every op and leave the mover's counters moving alike; with it on, one
  * line a completed armed pass (polled, never waited on), naming the pass's rows, the layers and bytes it staged, its copy

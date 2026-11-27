@@ -13775,6 +13775,117 @@ TEST(p148_sso_plans_the_span_pieces_in_process_with_one_process_tokens) {
     }
 }
 
+/* tp8 loop P150 (lever HLE = fn4 pp_prb_x + 65536, the leader's; PREFILL round 119) in p148's geometry (a CONV window,
+ * --checkpoint-interval 512, --prefill-span 2, --max-num-batched-tokens 1088, lever G 256, CONE1 640 + its cut back): one start runs
+ * the same cold 3,944-token prompt three times without a prefix cache -- V (pp_prb_x 0), H (65536) and V again, the switch POSTed to the
+ * leader between them (a one-token request after each POST: a step release applies it before the cold plans) -- then, under H, a
+ * second cold prompt of 2,600 tokens, at W(1,3) 2 lanes (the wrap-around cut) and W(2,4) 3 lanes: every run returns, token and
+ * probability, one process's cold run; the leader's piece plan is the same under V and H (the lever moves no boundary); the leader names
+ * the lever at the first head whose pass end lay past the cut (PSK none on the stand-in: every prefill head) and not before the first
+ * H request (its line comes at the first and every 64th shortened head, so V's first cold is the window it can be absent from). The
+ * stand-in has no expert slab, so its stager never arms: what the lever changes on cards (the head's stager walk, place_test
+ * hle_*) is placement only; here the claim is that the switch and its per-head end leave one process's tokens at both cuts. */
+TEST(p150_hle_the_heads_stager_end_in_process_keeps_one_process_tokens) {
+    REQUIRE(worldng().ok);
+    const std::vector<int32_t> a = prompt_ids(391, 3944), c = prompt_ids(977, 2600);
+    const std::vector<std::string> env = { "RADIANCE_LLAMA_TEST_NGRAM=0,2", "RADIANCE_SCHED_TAIL_GRID=256",
+                                           "RADIANCE_SCHED_TAIL_INNER=" + std::to_string(640 + 131072), "RADIANCE_SCHED_CONE1_TEST=1",
+                                           "RADIANCE_PP_SPAN_SHORT=4096", "RADIANCE_LOG_STEPS=1" };
+    const std::vector<std::string> geo = { "--checkpoint-interval", "512", "--prefill-span", "2", "--max-num-batched-tokens", "1088",
+                                           "--max-model-len", "4096", "--max-num-seqs", "6", "--no-prefix-cache" };
+    auto post = [](int port, const std::vector<int32_t>& p, int n) {
+        const json b = { { "prompt", p }, { "n_predict", n }, { "temperature", 0.0 }, { "ignore_eos", true }, { "return_tokens", true },
+                         { "n_probs", 3 } };
+        Call call;
+        std::string body;
+        return call.send(port, "/completion", b.dump()) && call.read(&body) == 200 ? json::parse(body, nullptr, false) : json();
+    };
+    auto key = [](const json& j) {   /* tokens + a hash of every probability */
+        std::vector<int32_t> o = j.is_object() && j.contains("tokens") ? j["tokens"].get<std::vector<int32_t>>() : std::vector<int32_t>{};
+        if (!o.empty()) o.push_back((int32_t)std::hash<std::string>{}(j.value("completion_probabilities", json::array()).dump()));
+        return o;
+    };
+    auto prb_x = [](int port, int v) {
+        Call cl;
+        std::string out;
+        const int st = cl.send(port, "/admin/fn4", json{ { "pp_prb_x", v } }.dump()) ? cl.read(&out) : -1;
+        if (st != 200) fprintf(stderr, "    POST pp_prb_x %d: %d %s\n", v, st, out.c_str());
+        return st == 200;
+    };
+    auto show = [](const std::vector<std::pair<int, int>>& v) {
+        std::string t;
+        for (const auto& q : v) t += (t.empty() ? "" : " ") + std::to_string(q.second - q.first) + "@" + std::to_string(q.first);
+        return t;
+    };
+    const std::string hle = "lever HLE (fn4 pp_prb_x + 65536, tp8 loop P150): step ";
+    std::vector<int32_t> cold, cold_c;
+    {
+        Serving sv;
+        sv.model = worldng().llama_rad;
+        REQUIRE(sv.start("", geo, env));
+        cold = key(post(sv.port, a, 12));
+        cold_c = key(post(sv.port, c, 12));
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK(sv.lead.output().find(hle) == std::string::npos);   /* one process: no head part */
+    }
+    REQUIRE(!cold.empty());
+    REQUIRE(!cold_c.empty());
+    struct Arm { const char* cut; const char* lanes; int h; };
+    for (const Arm& arm : { Arm{ "1,3", "2", 1 }, Arm{ "2,4", "3", 2 } }) {
+        Serving sv;
+        sv.model = worldng().llama_rad;
+        REQUIRE(sv.start(arm.cut, cat(geo, { "--pp-lanes", arm.lanes }), env));
+        std::vector<std::vector<int32_t>> got;
+        std::vector<size_t> mark{ sv.lead.output().size() };
+        size_t pre_h = 0;   /* the leader's log before the first H request: V's first cold (and its warm-up) */
+        for (int v : { 0, 65536, 0 }) {
+            if (v && !pre_h) pre_h = sv.lead.output().size();
+            CHECK(prb_x(sv.port, v));
+            (void)post(sv.port, std::vector<int32_t>{ a[0] }, 1);   /* one step release applies the switch before the cold plans */
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            mark.back() = sv.lead.output().size();
+            got.push_back(key(post(sv.port, a, 12)));
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            mark.push_back(sv.lead.output().size());
+        }
+        CHECK(prb_x(sv.port, 65536));
+        (void)post(sv.port, std::vector<int32_t>{ a[0] }, 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        const json rc = post(sv.port, c, 12);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        std::vector<std::vector<std::pair<int, int>>> plan;
+        std::vector<std::string> part;
+        for (size_t k = 0; k + 1 < mark.size(); ++k) {
+            part.push_back(llog.substr(mark[k], mark[k + 1] - mark[k]));
+            plan.push_back(chunks_of(part.back()));
+        }
+        const std::string runs = "runs layers [0, " + std::to_string(arm.h) + "), so its prefill stager walks no further than layer " +
+                                 std::to_string(arm.h) + " (the pass's PSK end ";
+        const bool said = llog.find(hle) != std::string::npos && llog.find(runs) != std::string::npos;
+        const bool said_v = llog.substr(0, pre_h).find(hle) != std::string::npos;   /* V's first cold: no head was shortened */
+        const bool same_c = key(rc) == cold_c;
+        fprintf(stderr, "    P150 HLE W(%s) %s lanes: V %zu pieces (%s), H %zu (%s), V %zu; tokens + probabilities %s / %s / %s one process's "
+                        "cold, the second prompt under H %s; the HLE line %s (under V %s)\n", arm.cut, arm.lanes, plan[0].size(),
+                show(plan[0]).c_str(), plan[1].size(), show(plan[1]).c_str(), plan[2].size(), got[0] == cold ? "=" : "NOT =",
+                got[1] == cold ? "=" : "NOT =", got[2] == cold ? "=" : "NOT =", same_c ? "=" : "NOT =", said ? "present" : "ABSENT",
+                said_v ? "PRESENT" : "absent");
+        if (got[0] != cold || got[1] != cold || got[2] != cold || !same_c)
+            fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 20).c_str(), tail(flog, 20).c_str());
+        for (const auto& g : got) CHECK(g == cold);
+        CHECK(same_c);
+        CHECK(!plan[0].empty());
+        CHECK(plan[0] == plan[1]);
+        CHECK(plan[0] == plan[2]);
+        CHECK(said);
+        CHECK(!said_v);
+    }
+}
+
 /* tp8 loop H1 x P70 (DECODE round 84, scratch branch ds41-pp-dev-wip-h1pf = ds41-pp-dev-pf c228f145 + H1): lever SNH's head / tail
  * split on a host family WITH state at a cut -- the tiny llama under RADIANCE_LLAMA_TEST_SWA=24 (odd layers windowed, a RAD_KV_WINDOW
  * group) and --checkpoint-interval 64, so a follow-up turn's chunk ends at a window snapshot. Three clients, three turns each (each turn =
