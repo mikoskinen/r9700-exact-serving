@@ -1670,4 +1670,46 @@ TEST(pp_xo_skip_follows_the_leaders_request_after_pp_prb_x) {
     CHECK_EQ(fn4::pp_xo_skip(), 0);
 }
 
+/* tp8 loop D170 (lever PHG, DECODE round 133): heat_min_gain_x100 = M + 100000 x P reaches the follower as the leader asked it (a
+ * follower switch, the engine's sched switch on both nodes), refused by name out of range (the follower then keeps its own and
+ * the pipeline goes on), and every older value (P 0) keeps today's meaning. */
+TEST(heat_min_gain_x100_carries_lever_phgs_prefill_gain_to_the_follower) {
+    const int i = fn4::switch_index("heat_min_gain_x100");
+    REQUIRE(i == (int)fn4::kHeatMinGainX100);
+    CHECK(fn4::follower_switch(i));
+    CHECK(fn4::sched_switch(i));
+    fn4::swl_register(true);
+    std::string e;
+    for (int v : { 0, 150, 10000, 100000, 500150, 10010000 }) CHECK(fn4::check("heat_min_gain_x100", v, &e));
+    for (int v : { -1, 10001, 110001, 10100000, 99999 }) {
+        CHECK(!fn4::check("heat_min_gain_x100", v, &e));
+        CHECK(e.find("lever PHG") != std::string::npos);
+    }
+    std::vector<uint32_t> count(fn4::kSwitches, 0), taken(fn4::kSwitches, 0);
+    std::vector<int32_t> value(fn4::kSwitches, 0);
+    std::vector<std::string> skipped;
+    int sw[fn4::kSwitches];
+    count[(size_t)i] = 1;
+    value[(size_t)i] = 500150;
+    CHECK_EQ(fn4::follow(count.data(), value.data(), fn4::kSwitches, taken.data(), &skipped), 1);   /* the follower takes it */
+    CHECK(skipped.empty());
+    CHECK(fn4::apply_pending(11, sw));
+    CHECK_EQ(sw[i], 500150);
+    CHECK_EQ(fn4::heat_min_gain_part(sw[i]), 150);
+    CHECK_EQ(fn4::heat_prefill_gain_part(sw[i]), 5);
+    count[(size_t)i] = 2;
+    value[(size_t)i] = 10100000;   /* P 101: refused, the follower keeps 500150 */
+    CHECK_EQ(fn4::follow(count.data(), value.data(), fn4::kSwitches, taken.data(), &skipped), 0);
+    CHECK_EQ(skipped.size(), (size_t)1);
+    CHECK(!skipped.empty() && skipped[0].find("heat_min_gain_x100") != std::string::npos);
+    count[(size_t)i] = 3;
+    value[(size_t)i] = 150;        /* back to today */
+    skipped.clear();
+    CHECK_EQ(fn4::follow(count.data(), value.data(), fn4::kSwitches, taken.data(), &skipped), 1);
+    CHECK(fn4::apply_pending(12, sw));
+    CHECK_EQ(sw[i], 150);
+    CHECK_EQ(fn4::heat_prefill_gain_part(sw[i]), 0);
+    fn4::swl_register(false);
+}
+
 RAD_TEST_MAIN()
