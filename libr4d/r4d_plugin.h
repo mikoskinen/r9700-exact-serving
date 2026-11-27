@@ -495,6 +495,8 @@ int     r4d_rad_hc_write       (const RadArgs*, RadStream);
 
 /* -- all-reduce (r4d_ar_entry.hip) -- */
 int  r4d_rad_ar_init(const RadParam*, int, int rank, int world, void** out);
+/* ar_gather_4rank's (lever ARS, tp8 loop D189): r4d_rad_ar_init's, R4D_AR_SHARE may put an f32 key on the shared bf16 one */
+int  r4d_rad_ar_gather_init(const RadParam*, int, int rank, int world, void** out);
 void r4d_rad_ar_fini(void*);
 /* The same three inits with every rank's exchange buffers in pinned host memory, for the host
  * twins of the collective rows (r4d_rows.cpp); launches and fini are shared. */

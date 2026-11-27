@@ -27,6 +27,7 @@
 #include "r4d_ar_fp8.h"     /* lever DAR b (DRAFTER round 58): the fp8 wire's gather launcher */
 #include "r4d_ar_arc.h"     /* lever ARC (ds41-int10): the coded wire at overlap 0, fn4 ds41_arcoded */
 #include "r4d_ar_wide.h"    /* lever ARPN (DRAFTER round 135): R4D_AR_WIDE_MAX_BLOCKS, the parity words' offset in seq_ctrs */
+#include "r4d_ar_share.h"   /* lever ARS (tp8 loop D189): R4D_AR_SHARE's keys, the gather's call view */
 
 #include <atomic>
 #include <condition_variable>
@@ -453,7 +454,31 @@ struct CacheSlot {
 std::mutex             g_cache_mu;
 std::vector<CacheSlot> g_cache;
 
-int acquire(const CacheKey& k, ArInst** out) {
+/* Lever ARS (tp8 loop D189; r4d_ar_share.h): R4D_AR_SHARE=N puts every four-rank P2P bf16 key of bound <= N, and
+ * ar_gather_4rank's f32 keys of bound <= N / 2, on the key {bf16, N}; R4D_AR_TRACE=1 prints one line per instance
+ * built (its bytes by part, the card's free VRAM before / after, this rank's running total) and one per op key the
+ * share moved. Both start-time only; unset = today's keys and no line. */
+long long ars_bound() {
+    static const long long n = r4d_ar_share_parse(std::getenv("R4D_AR_SHARE"));
+    return n;
+}
+bool ars_trace() {
+    static const bool on = [] { const char* e = std::getenv("R4D_AR_TRACE"); return e && e[0] == '1'; }();
+    return on;
+}
+struct ArsTally { int n = 0; long long bytes = 0; int moved = 0; };
+ArsTally g_ars_tally[R4D_MAX_RANKS];   /* written by the rank's own declare thread only */
+
+int acquire(const CacheKey& k0, ArInst** out, int gather = 0) {
+    CacheKey k = k0;
+    const int moved = r4d_ar_share_map(ars_bound(), k.world, k.host, gather, &k.dtype, &k.numel);
+    if (moved && ars_trace() && k.rank >= 0 && k.rank < R4D_MAX_RANKS) {
+        ++g_ars_tally[k.rank].moved;
+        std::fprintf(stderr, "[r4d] lever ARS (R4D_AR_SHARE=%lld): rank %d world %d %s key bound %lld%s -> the shared "
+                             "bf16 instance of bound %lld (op key %d moved on this rank)\n",
+                     ars_bound(), k.rank, k.world, k0.dtype == 2 ? "f32" : k0.dtype == 1 ? "fp16" : "bf16",
+                     (long long)k0.numel, gather ? " (all_gather)" : "", (long long)k.numel, g_ars_tally[k.rank].moved);
+    }
     {
         std::lock_guard<std::mutex> lk(g_cache_mu);
         for (CacheSlot& s : g_cache)
@@ -464,8 +489,33 @@ int acquire(const CacheKey& k, ArInst** out) {
      * rank has one declare thread, so no two builders race for one key. */
     ArInst* in = new (std::nothrow) ArInst();
     if (!in) return RAD_E_NOMEM;
+    size_t f0 = 0, f1 = 0, tot = 0;
+    const bool tr = ars_trace() && k.rank >= 0 && k.rank < R4D_MAX_RANKS;
+    if (tr && hipMemGetInfo(&f0, &tot) != hipSuccess) { (void)hipGetLastError(); f0 = 0; }
     int rc = build(in, k.rank, k.world, k.numel, k.dtype, k.host);
     if (rc != RAD_OK) { delete in; return rc; }
+    if (tr) {
+        if (hipMemGetInfo(&f1, &tot) != hipSuccess) { (void)hipGetLastError(); f1 = 0; }
+        const long nsl = (k.world == 2) ? 2 : 2L * k.world;
+        const long long sc = (long long)nsl * in->slot_bytes;
+        const long long fl = ((long long)in->max_blocks * ((k.world == 2) ? 1 : k.world) + 2LL * in->max_blocks) * 4;
+        const long long sq = (2LL * in->max_blocks + 32) * 4;
+        const long long lp = in->locpack ? in->slot_bytes / 2 + in->slot_bytes / 16 + 4096 : 0;
+        const long long sg = in->my_stage ? (long long)nsl * in->slot_bytes : 0;
+        const long long all = sc + fl + sq + lp + sg;
+        ArsTally& t = g_ars_tally[k.rank];
+        ++t.n;
+        t.bytes += all;
+        const double M = 1048576.0;
+        std::fprintf(stderr, "[r4d] AR instance (R4D_AR_TRACE, lever ARS): rank %d world %d %s %s bound %lld: %ld slots x "
+                             "%ld B = %.1f MiB scratch%s, flags %.2f MiB, seq %.3f MiB, packed copy %.1f MiB, stage %.1f MiB "
+                             "= %.1f MiB; card free %.0f -> %.0f MiB (%+.1f); this rank: %d instances, %.1f MiB%s\n",
+                     k.rank, k.world, k.host ? "host-mailbox" : "p2p",
+                     k.dtype == 2 ? "f32" : k.dtype == 1 ? "fp16" : "bf16", (long long)k.numel, nsl, in->slot_bytes,
+                     sc / M, k.host ? " (pinned host)" : "", fl / M, sq / M, lp / M, sg / M, all / M, f0 / M, f1 / M,
+                     ((double)f1 - (double)f0) / M, t.n, t.bytes / M,
+                     ars_bound() > 0 ? " (R4D_AR_SHARE on)" : "");
+    }
     {
         std::lock_guard<std::mutex> lk(g_cache_mu);
         g_cache.push_back(CacheSlot{ k, in, 1 });
@@ -503,7 +553,7 @@ void release(ArInst* in) {
 
 /* ------------------------------------------------------------------ init / fini */
 
-static int ar_init(const RadParam* p, int n_p, int rank, int world, int host, void** out) {
+static int ar_init(const RadParam* p, int n_p, int rank, int world, int host, void** out, int gather = 0) {
     if (!out) return RAD_E_INVAL;
     *out = nullptr;
 
@@ -520,7 +570,7 @@ static int ar_init(const RadParam* p, int n_p, int rank, int world, int host, vo
     if (numel <= 0) return RAD_E_INVAL;
 
     ArInst* in = nullptr;
-    int rc = acquire(CacheKey{ rank, world, dt, numel, host }, &in);
+    int rc = acquire(CacheKey{ rank, world, dt, numel, host }, &in, gather);
     if (rc != RAD_OK) return rc;
     *out = in;
     return RAD_OK;
@@ -536,6 +586,12 @@ extern "C" int r4d_rad_ar_init(const RadParam* p, int n_p, int rank, int world, 
 }
 extern "C" int r4d_rad_ar_host_init(const RadParam* p, int n_p, int rank, int world, void** out) {
     return ar_init(p, n_p, rank, world, 1, out);
+}
+/* ar_gather_4rank's init (lever ARS, tp8 loop D189): r4d_rad_ar_init's instance, except that under R4D_AR_SHARE an f32
+ * gather's key may move onto the shared bf16 instance (r4d_ar_share_map's `gather`), whose launches convert their element
+ * counts at the call (ar_gather_wide_setup). Unset, it is r4d_rad_ar_init. Its host twin is r4d_rad_ar_host_init's. */
+extern "C" int r4d_rad_ar_gather_init(const RadParam* p, int n_p, int rank, int world, void** out) {
+    return ar_init(p, n_p, rank, world, 0, out, 1);
 }
 
 /* The fused all-reduce + norm declares `M` (range) and `n` instead of `numel`; the bound is
@@ -637,6 +693,9 @@ struct ArCall {
     long inp, out;
     long numel;
     int  nblocks, nthreads, drain, acq, pub;
+    /* the all-gather's kernel dtype code (ar_gather_wide_setup): the instance's, or 2 for an f32 call that R4D_AR_SHARE
+     * put on a bf16 instance (lever ARS); unused by every other launch */
+    int  gdtype = -1;
 };
 
 /* Block count. PCIe saturates with very few blocks and more only help the local reduce, so the
@@ -870,13 +929,20 @@ static int ar_gather_wide_setup(const RadArgs* a, int ws, const ArInst** out_in,
      * gather to them without a card). */
     const long long row = r4d_pgeti_or(a->p, a->n_p, "row", 0);
     long long dpitch = 0, spitch = 0;
-    const int adm = r4d_ar_gather_admit(x, y, in->world, in->max_numel, in->esize, row, &dpitch, &spitch);
+    /* Lever ARS: the call's view of the instance -- its own unless R4D_AR_SHARE put a 4-byte gather on a bf16 instance,
+     * where the bound and the element size are the call's (the bytes, words, rows and pitches the kernel sees are then
+     * exactly those of the f32 instance it had: r4d_ar_gather_Nrank.hip converts n_elem / row / pitches by `dtype`). */
+    int ves = in->esize, vdt = in->dtype;
+    long vmax = in->max_numel;
+    if (x) r4d_ar_gather_call_view(ars_bound() > 0 && in->world == 4 && !in->host && in->max_numel == ars_bound(), in->esize, in->dtype, in->max_numel,
+                                   rad_dtype_bits(x->dtype) / 8, &ves, &vdt, &vmax);
+    const int adm = r4d_ar_gather_admit(x, y, in->world, vmax, ves, row, &dpitch, &spitch);
     if (adm != RAD_OK) return adm;
     const long n = (long)r4d_numel(x);
 
     R4dArCfg cfgv;
     r4d_cfg_ar(a, &cfgv);
-    const long words16 = (long)n * in->esize / 16;
+    const long words16 = (long)n * ves / 16;
     int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16, in->nb_cap);
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
 
@@ -890,6 +956,7 @@ static int ar_gather_wide_setup(const RadArgs* a, int ws, const ArInst** out_in,
     c->drain = cfgv.drain;
     c->acq = cfgv.acq;
     c->pub = cfgv.pub;
+    c->gdtype = vdt;
     *row_out = row;
     *dpitch_out = dpitch;
     *spitch_out = spitch;
@@ -938,7 +1005,7 @@ extern "C" int r4d_rad_ar_gather_4rank(const RadArgs* a, RadStream s) {
         r4d_ar_gather_4rank(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                             in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
                             in->my_scratch, in->my_flags, in->my_seq, in->slot16,
-                            c.inp, c.out, c.numel, in->dtype, in->rank, (long)row,
+                            c.inp, c.out, c.numel, (long)c.gdtype, in->rank, (long)row,
                             (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq, c.pub,
                             early, early ? in->gate_ctr : 0L, (long)dpitch, (long)spitch,
                             ar_chain(a, c.numel)));

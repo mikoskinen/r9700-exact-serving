@@ -8816,7 +8816,7 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   "vocab-parallel sampler gathers survive intact",
   RAD_DOMAIN_DEVICE, R4D_PRIO_AR_ONESHOT,
   ROW(cArGather4), ROW(tAr), nullptr,
-  r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_gather_4rank, nullptr, nullptr, nullptr,
+  r4d_rad_ar_gather_init, r4d_rad_ar_fini, r4d_rad_ar_gather_4rank, nullptr, nullptr, nullptr,
   r4d_shape_all_gather },
 
 { "ar_gather_8rank", "all_gather", "ar",
@@ -11659,6 +11659,7 @@ struct HostTwin {
 
 RadInitFn host_init_for(RadInitFn f) {
     if (f == r4d_rad_ar_init)         return r4d_rad_ar_host_init;
+    if (f == r4d_rad_ar_gather_init)  return r4d_rad_ar_host_init;   /* lever ARS: r4d_rad_ar_init's twin (no share on the host) */
     if (f == r4d_rad_ar_ln_init)      return r4d_rad_ar_ln_host_init;
     if (f == r4d_rad_ar_hc_wide_init) return r4d_rad_ar_hc_wide_host_init;
     if (f == r4d_rad_moe_gather_ar_init) return r4d_rad_ar_hc_wide_host_init;   /* exact wire only on the host twin */
