@@ -244,12 +244,15 @@ public:
     static constexpr int64_t kBgCoalUnit = 1048576;
     /* tp8 loop D146b (lever BGH): + 16777216 x H (H 1 .. 20 = 100 .. 2000 ms) on top of K */
     static constexpr int64_t kBgHoldUnit = 16777216;
+    /* tp8 loop D178 (lever BGL, DECODE round 137): + 536870912 x L (L 1 .. 3, with H >= 1) on top of H */
+    static constexpr int64_t kBgLoadUnit = 536870912;
     void set_bg_room(int64_t v) {
         const int64_t rows = v > 0 ? v % kBgCoalUnit : 0, k = v > 0 ? (v % kBgHoldUnit) / kBgCoalUnit : 0,
-                      h = v > 0 ? v / kBgHoldUnit : 0;
+                      h = v > 0 ? (v % kBgLoadUnit) / kBgHoldUnit : 0, l = v > 0 ? v / kBgLoadUnit : 0;
         bg_room_ = rows > 0 ? rows : 0;
         bg_coal_ = k >= 1 && k <= 8 ? (int)k : 0;
         bg_hold_c_ = bg_coal_ > 0 && h >= 1 && h <= 20 ? (int)h : 0;
+        bg_hold_load_ = bg_hold_c_ > 0 && l >= 1 && l <= 3 ? (int)l : 0;
     }
     /* tp8 loop D146 (lever BGC = RADIANCE_PP_BG_ROOM / fn4 pp_bg_room + 1048576 x K, K = 1 .. 8; with BG lanes): while K or more BG
      * lanes are BUSY (a step in flight or pieces in the inbox: not bg_idle_locked), a lent newcomer (lane_split_bg's whole M8 lend)
@@ -268,8 +271,18 @@ public:
      * Costs the held newcomer up to H x 100 ms of TTFT. 0: no hold (BGC as it is). */
     int  bg_hold_c() const { return bg_coal() > 0 ? bg_hold_c_ : 0; }
     int64_t bg_hold_us() const { return 100000LL * bg_hold_c(); }
-    /* the switch's value: the rows + kBgCoalUnit x K + kBgHoldUnit x H */
-    int64_t bg_room_value() const { return bg_room() + kBgCoalUnit * (int64_t)bg_coal() + kBgHoldUnit * (int64_t)bg_hold_c(); }
+    /* tp8 loop D178 (lever BGL = BGH's value + 536870912 x L, L 1 .. 3; needs H >= 1): BGH holds a lone newcomer only while the
+     * decode lanes run at most 8 x L requests (Scheduler::bgh_hold counts their running sequences); above that it plans at once, as
+     * BGC without a hold. Why (M, mx153-pair 27.11., two cells an arm): BGH 500 ms + BRP / BRL rungs = c16 +10.5 % at TTFT p50
+     * +0.4..+0.5 s, but c32 +3.1 % (inside the cells' spread) at TTFT p50 +0.5..+0.7 s: at 32 requests the newcomers come about
+     * twice as often, so the hold buys little and its TTFT price stays; BGL keeps the hold where it pays. Order of issue only
+     * (rule A). 0: BGH at every load (as it is). */
+    int  bg_hold_load() const { return bg_hold_c() > 0 ? bg_hold_load_ : 0; }
+    int  bg_hold_max_seqs() const { return 8 * bg_hold_load(); }
+    /* the switch's value: the rows + kBgCoalUnit x K + kBgHoldUnit x H + kBgLoadUnit x L */
+    int64_t bg_room_value() const {
+        return bg_room() + kBgCoalUnit * (int64_t)bg_coal() + kBgHoldUnit * (int64_t)bg_hold_c() + kBgLoadUnit * (int64_t)bg_hold_load();
+    }
     /* lane's inbox: one whole newcomer only (BGH's case), and how long (us) its inbox has been non-empty */
     bool inbox_one_whole_locked(int lane) const {
         return lane >= 0 && (size_t)lane < inbox_.size() && inbox_[(size_t)lane].size() == 1 && inbox_[(size_t)lane][0].whole;
@@ -280,7 +293,8 @@ public:
     bool bg_step_in_flight_locked(int lane) const { return lane >= 0 && (size_t)lane < bgt0_.size() && bgt0_[(size_t)lane] > 0; }
     /* its counts: plans where BGC put the busy BG lanes first, newcomers then lent to a busy BG lane / to an idle one (no busy lane
      * had room or the join window refused) */
-    enum { kBgcPlans, kBgcBusy, kBgcIdle, kBghHeld, kBghCompany, kBghAlone, kBgcN };   /* + BGH: plans held, holds ended with company / alone */
+    enum { kBgcPlans, kBgcBusy, kBgcIdle, kBghHeld, kBghCompany, kBghAlone, kBghLoad, kBgcN };   /* + BGH: plans held, holds ended with company / alone;
+                                                                                                  + BGL (D178): plans BGH would have held, not held at the load */
     void note_bgc_locked(int which) { if (which >= 0 && which < kBgcN) ++bgc_[which]; }
     void note_bgh_held_locked(int lane) {   /* tp8 loop D146b: a plan held; the inbox's episode marked */
         ++bgc_[kBghHeld];
@@ -726,6 +740,7 @@ private:
     int64_t bg_join_ms_ = 0;                /* RADIANCE_PP_BG_JOIN_MS (bg_join_ms, tp8 loop P23b) */
     int     bg_coal_ = 0;                   /* RADIANCE_PP_BG_ROOM's + 1048576 x K (bg_coal, tp8 loop D146, lever BGC) */
     int     bg_hold_c_ = 0;                 /* + 16777216 x H (bg_hold_c, tp8 loop D146b, lever BGH) */
+    int     bg_hold_load_ = 0;              /* + 536870912 x L (bg_hold_load, tp8 loop D178, lever BGL) */
     std::vector<int64_t> inbox_t0_;         /* D146b: when a lane's inbox went from empty to non-empty (us, steady) */
     std::vector<char> bgh_held_;            /* D146b: the lane's current inbox was held at least once */
     static int64_t mono_now_us();

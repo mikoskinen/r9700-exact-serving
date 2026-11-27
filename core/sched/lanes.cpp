@@ -75,13 +75,15 @@ void LaneSet::init(std::vector<Scheduler*> lanes) {
         char* end = nullptr;
         const long long v = std::strtoll(br, &end, 10);
         /* tp8 loop D146 (lever BGC): + 1048576 x K (K 1 .. 8) on the rows (0 or 256 .. 65536) */
-        /* D146b (lever BGH): + 16777216 x H (H 1 .. 20, with K >= 1) */
-        const long long rows = v % kBgCoalUnit, k = (v % kBgHoldUnit) / kBgCoalUnit, h = v / kBgHoldUnit;
+        /* D146b (lever BGH): + 16777216 x H (H 1 .. 20, with K >= 1); D178 (lever BGL): + 536870912 x L (L 1 .. 3, with H >= 1) */
+        const long long rows = v % kBgCoalUnit, k = (v % kBgHoldUnit) / kBgCoalUnit, h = (v % kBgLoadUnit) / kBgHoldUnit,
+                        l = v / kBgLoadUnit;
         const bool ok = end && !*end && v > 0 && (rows == 0 || (rows >= 256 && rows <= 65536)) && k >= 0 && k <= 8 && (rows || k) &&
-                        h >= 0 && h <= 20 && (h == 0 || k >= 1);
+                        h >= 0 && h <= 20 && (h == 0 || k >= 1) && l >= 0 && l <= 3 && (l == 0 || h >= 1);
         bg_room_ = ok ? (int64_t)rows : 0;
         bg_coal_ = ok ? (int)k : 0;
         bg_hold_c_ = ok ? (int)h : 0;
+        bg_hold_load_ = ok ? (int)l : 0;
     }
     if (const char* bj = std::getenv("RADIANCE_PP_BG_JOIN_MS"); bj && *bj) {   /* tp8 loop P23b */
         char* end = nullptr;
@@ -614,12 +616,22 @@ void LaneSet::take_locked(int lane, std::vector<Piece>* out) {
 bool Scheduler::bgh_hold() {
     if (!lanes_ || n_lanes_ <= 1 || !lanes_->is_bg(lane_) || lanes_->bg_hold_c() <= 0) return false;
     if (!lanes_->inbox_one_whole_locked(lane_) || lanes_->bg_step_in_flight_locked(lane_)) return false;
+    /* tp8 loop D178 (lever BGL): the decode lanes' running requests, counted only when the hold has a load bound */
+    const int max_seqs = lanes_->bg_hold_max_seqs();
     bool decoding = false;
-    for (int l = 0; l < n_lanes_ && !decoding; ++l)
+    size_t running = 0;
+    for (int l = 0; l < n_lanes_ && (!decoding || max_seqs > 0); ++l)
         if (!lanes_->is_bg(l))
-            if (const Scheduler* d = lanes_->lane(l)) decoding = !d->running_.empty();
+            if (const Scheduler* d = lanes_->lane(l)) {
+                decoding = decoding || !d->running_.empty();
+                running += d->running_.size();
+            }
     if (!decoding) return false;
     if (lanes_->inbox_age_us_locked(lane_, mono_us()) >= lanes_->bg_hold_us()) return false;
+    if (max_seqs > 0 && running > (size_t)max_seqs) {   /* lever BGL: above its load the newcomer goes at once (BGC alone) */
+        lanes_->note_bgc_locked(LaneSet::kBghLoad);
+        return false;
+    }
     lanes_->note_bgh_held_locked(lane_);
     return true;
 }
