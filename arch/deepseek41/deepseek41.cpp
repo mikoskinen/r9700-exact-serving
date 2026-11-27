@@ -45,6 +45,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>   /* tp8 loop D167: PF_OPS=3 host issue times */
 #include <cctype>
 #include <cstdarg>
 #include <climits>
@@ -12918,6 +12919,8 @@ struct PflScope {
     bool ops = false;   /* tp8 loop P42 step 2: the group marks (RADIANCE_DS41_PF_OPS) */
     bool ops2 = false;  /* tp8 loop P53: the finer marks (RADIANCE_DS41_PF_OPS=2) */
     bool ops3 = false;  /* tp8 loop D167: the MoE pass's stage marks (RADIANCE_DS41_PF_OPS=3) */
+    std::chrono::steady_clock::time_point t0{};   /* tp8 loop D167: this call's issue start on the host (ops3) */
+    double moe_host_ms = 0.0;                      /* tp8 loop D167: of it, the layers' MoE sections (PflMoe) */
     RadStream s = nullptr;
     PflPend p;
     PflScope(RadCtx* x, const Model& m, const RadBatch* b, const std::vector<BiSeg>& sg) {
@@ -12944,6 +12947,7 @@ struct PflScope {
         ops = pfl_ops();
         ops2 = pfl_ops_level() >= 2;
         ops3 = pfl_ops_level() >= 3;
+        if (ops3) t0 = std::chrono::steady_clock::now();
     }
     /* tp8 loop P42 step 2: op group g of layer l starts here */
     void sub(int l, int g) {
@@ -12984,6 +12988,10 @@ struct PflScope {
             return;
         }
         rad_event_record(p.end, s);
+        if (ops3) {   /* tp8 loop D167: the host's issue time of this call and of its MoE sections */
+            p.r.host_ms = (float)std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            p.r.host_moe_ms = (float)moe_host_ms;
+        }
         g_pfl_pend.push_back(std::move(p));
     }
 };
@@ -12996,6 +13004,7 @@ struct PflMoe {
     PflScope* s = nullptr;
     int l = -1;
     const MoeFP8* mo = nullptr;
+    std::chrono::steady_clock::time_point t0{};
     static void fn(void* a, int stage) {
         PflMoe* p = (PflMoe*)a;
         if (p->s && stage >= 1 && stage <= 4) p->s->sub3(p->l, ds41pfl::kGU + stage - 1);
@@ -13008,9 +13017,13 @@ struct PflMoe {
         mk.fn = &PflMoe::fn;
         mk.arg = this;
         m.pf_mark = &mk;
+        t0 = std::chrono::steady_clock::now();
     }
     void done() {
-        if (mo) mo->pf_mark = nullptr;
+        if (mo) {
+            mo->pf_mark = nullptr;
+            s->moe_host_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
         mo = nullptr;
     }
     ~PflMoe() { done(); }
