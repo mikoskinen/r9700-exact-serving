@@ -684,8 +684,13 @@ struct Dsp {
     rad_buf cwb = 0, conf = 0, alt = 0;
     rad_op conf_op = 0, alt_op = 0;
     bool cw_up = false;
-    /* lever DRO (dro_list's comment): the stages' selection bias patched on this rank's card (at its first query pass) */
-    bool dro_up = false;
+    /* lever DRO (dro_list's comment): which selection bias this rank's card holds -- 0 the release's (as loaded), 1 the masked
+     * one (lever DRO2: dspark_mhr + kDroOffBit puts the release's back in process); dro_orig / dro_mask the named stages' host
+     * copies by stage index (read back once, at the first switch to 1); dro_n this rank's query passes (the transition lines) */
+    int dro_state = 0;
+    bool dro_read = false;
+    std::vector<std::vector<float>> dro_orig, dro_mask;
+    long long dro_n = 0;
     /* lever CWK (cwk_env's comment): the head's keys form a walked depth J (index J = 1..block; 0 unused) at steps block, and
      * at each DHS cut depth H (hs_cwk[H], steps H); Short::cwk at the short block */
     std::vector<rad_op> cwk, hs_cwk;
@@ -4015,7 +4020,7 @@ extern "C" int rad_fn4_accepts(const char* name, int value) {
         return value == 0 || (value == 1 && g_sw_walk_ok.load(std::memory_order_relaxed)) ||
                (value == 2 && g_sw_walk2_ok.load(std::memory_order_relaxed)) ||
                (value == 3 && g_sw_walk_ok.load(std::memory_order_relaxed) && g_sw_walk3_ok.load(std::memory_order_relaxed)) ? 1 : -1;
-    if (!std::strcmp(name, "dspark_mhr")) return value >= 0 && value <= 16777215 ? 1 : -1;   /* lever DMR (2: + fold c; 3: + pcn; 4: + DML; 5: + DOF; 6: + SDD; 7: + EMA; + 8: lever DPR; + 16: lever DPH; + 32: lever DQR; + 64: lever DKP; + 128: lever EMG; + 256: lever PFX; + 512: lever GSE; + 1024: lever DSF on GSE; + 2048: lever A8K; + 4096: lever SL2; + 65536: lever PWO; + 131072: lever CWK; + 262144: lever W1P; + 524288: lever DPC; + 1048576: lever CNL; + 8192: lever PSF W1; + 16384: lever PSF W1o; + 32768: lever PSF W1k; + 2097152: lever MXG; + 4194304: lever WRP; + 8388608: lever HMX) */
+    if (!std::strcmp(name, "dspark_mhr")) return value >= 0 && value <= 33554431 ? 1 : -1;   /* lever DMR (2: + fold c; 3: + pcn; 4: + DML; 5: + DOF; 6: + SDD; 7: + EMA; + 8: lever DPR; + 16: lever DPH; + 32: lever DQR; + 64: lever DKP; + 128: lever EMG; + 256: lever PFX; + 512: lever GSE; + 1024: lever DSF on GSE; + 2048: lever A8K; + 4096: lever SL2; + 65536: lever PWO; + 131072: lever CWK; + 262144: lever W1P; + 524288: lever DPC; + 1048576: lever CNL; + 8192: lever PSF W1; + 16384: lever PSF W1o; + 32768: lever PSF W1k; + 2097152: lever MXG; + 4194304: lever WRP; + 8388608: lever HMX; + 16777216: lever DRO2 = DRO OFF) */
     if (!std::strcmp(name, "dspark_hs"))   /* lever DHS: refused at 1 only where a rank tried its declare and failed; a node
                                               * that never declared it (the pipeline's follower: no drafter) takes the value and
                                               * issues as before (rad_fn4_value reports what the issue reads: hs_now) */
@@ -11135,59 +11140,90 @@ static const std::vector<std::pair<int, int>>& dro_list() {
     }();
     return v;
 }
+/* Lever DRO2 (DRAFTER round 253): DRO on / off IN PROCESS, so one start reads it A B B A beside other in-process arms (lq / START
+ * cells under the same card state; the pair's gpu02 drifts between starts, STATUS 08:33). fn4 dspark_mhr + kDroOffBit puts the
+ * release's bias back on the card at the next query pass; the value without the bit (the served form posts 460543) masks again.
+ * An OFF bit, so a start whose kit posts its dspark_mhr keeps DRO on wherever RADIANCE_DS41_DRO names a file (78cd8de0's program);
+ * with the env unset the bit changes nothing. A change is made by a live pass on each rank (dsp_upload_pending -> key 0): the
+ * same ops either way, only the bias buffer's n_expert floats a stage, so every tape recorded before stays valid. */
+static constexpr int kDroOffBit = 16777216;
+static int dro_want() { return !dro_list().empty() && !(dmr_raw() & kDroOffBit) ? 1 : 0; }
+/* this rank's next query pass must change the bias its card holds (the same test in dsp_query and the pass key) */
+static bool dro_pending(const Model& m) { return !m.zero && !dro_list().empty() && m.dsp.dro_state != dro_want(); }
 static std::atomic<int> g_dro_lines{0};
-/* false: the step failed (the copies) */
-static bool dro_patch(RadCtx* x, Model& m) {
+static std::atomic<int> g_dro_moves{0};
+/* the card's bias to `want` (0 the release's, 1 the masked); false: the step failed (the copies) */
+static bool dro_patch(RadCtx* x, Model& m, int want) {
     auto& d = m.dsp;
-    if (d.dro_up) return true;
-    d.dro_up = true;
     const auto& v = dro_list();
-    if (v.empty() || m.zero) return true;
-    int n_st = 0, n_set = 0, n_skip = 0;
-    std::string per;
-    for (int s = 0; s < d.n_stage && (size_t)s < d.st.size(); ++s) {
-        const int l = d.base + s;
-        std::vector<int> es;
-        for (const auto& p : v)
-            if (p.first == l) es.push_back(p.second);
-        if (es.empty()) continue;
-        const rad_weight w = d.st[(size_t)s].moe.glm_router.correction;
-        const int64_t ne = d.n_expert;
-        void* dp = w ? rad_weight_ptr(x, w) : nullptr;
-        if (!dp || ne <= 0) {
-            rad_step_fail(x, "deepseek41: lever DRO: a DSpark stage has no selection bias on the card");
-            return false;
+    if (v.empty() || m.zero || d.dro_state == want) return true;
+    if (!d.dro_read) {   /* once: the card holds the release's bias (state 0 since load) */
+        d.dro_orig.assign(d.st.size(), {});
+        d.dro_mask.assign(d.st.size(), {});
+        int n_st = 0, n_set = 0, n_skip = 0;
+        std::string per;
+        for (int s = 0; s < d.n_stage && (size_t)s < d.st.size(); ++s) {
+            const int l = d.base + s;
+            std::vector<int> es;
+            for (const auto& p : v)
+                if (p.first == l) es.push_back(p.second);
+            if (es.empty()) continue;
+            const rad_weight w = d.st[(size_t)s].moe.glm_router.correction;
+            const int64_t ne = d.n_expert;
+            void* dp = w ? rad_weight_ptr(x, w) : nullptr;
+            if (!dp || ne <= 0) {
+                rad_step_fail(x, "deepseek41: lever DRO: a DSpark stage has no selection bias on the card");
+                return false;
+            }
+            std::vector<float> hb((size_t)ne, 0.0f);
+            if (rad_memcpy_async(hb.data(), dp, ne * 4, rad_stream(x)) < 0 || rad_stream_sync(rad_stream(x)) < 0) {
+                rad_step_fail(x, "deepseek41: lever DRO: the selection bias could not be read back");
+                return false;
+            }
+            std::vector<float> mb = hb;
+            int k = 0;
+            for (int e : es) {
+                if (e >= ne) { ++n_skip; continue; }
+                if (mb[(size_t)e] != -INFINITY) { mb[(size_t)e] = -INFINITY; ++k; }
+            }
+            /* the stage keeps at least top_k selectable experts (a row's k picks are never short) */
+            int64_t live = 0;
+            for (float b : mb) live += b != -INFINITY;
+            if (live < d.top_k) {
+                rad_step_fail(x, "deepseek41: lever DRO: the list leaves a DSpark stage fewer selectable experts than its top-k");
+                return false;
+            }
+            d.dro_orig[(size_t)s] = std::move(hb);
+            d.dro_mask[(size_t)s] = std::move(mb);
+            ++n_st;
+            n_set += k;
+            per += (per.empty() ? "" : ", ") + std::to_string(l) + ": " + std::to_string(k) + " of " + std::to_string(ne);
         }
-        std::vector<float> hb((size_t)ne, 0.0f);
-        if (rad_memcpy_async(hb.data(), dp, ne * 4, rad_stream(x)) < 0 || rad_stream_sync(rad_stream(x)) < 0) {
-            rad_step_fail(x, "deepseek41: lever DRO: the selection bias could not be read back");
-            return false;
-        }
-        int k = 0;
-        for (int e : es) {
-            if (e >= ne) { ++n_skip; continue; }
-            if (hb[(size_t)e] != -INFINITY) { hb[(size_t)e] = -INFINITY; ++k; }
-        }
-        /* the stage keeps at least top_k selectable experts (a row's k picks are never short) */
-        int64_t live = 0;
-        for (float b : hb) live += b != -INFINITY;
-        if (live < d.top_k) {
-            rad_step_fail(x, "deepseek41: lever DRO: the list leaves a DSpark stage fewer selectable experts than its top-k");
-            return false;
-        }
-        if (rad_memcpy_async(dp, hb.data(), ne * 4, rad_stream(x)) < 0 || rad_stream_sync(rad_stream(x)) < 0) {
+        d.dro_read = true;
+        if (m.g.rank == 0 && g_dro_lines.fetch_add(1, std::memory_order_relaxed) == 0)
+            fprintf(stderr, "radiance: deepseek41: lever DRO (RADIANCE_DS41_DRO=%s): the drafter's selection skips %d experts over %d "
+                            "stages (layer %s; %d pairs outside the stages' experts) while fn4 dspark_mhr has no + %d (lever DRO2: "
+                            "with it the release's bias is back, in process); the trunk and the mixture weights unchanged\n",
+                    std::getenv("RADIANCE_DS41_DRO"), n_set, n_st, per.empty() ? "none" : per.c_str(), n_skip, kDroOffBit);
+    }
+    for (size_t s = 0; s < d.st.size() && s < d.dro_orig.size(); ++s) {
+        const std::vector<float>& hv = want ? d.dro_mask[s] : d.dro_orig[s];
+        if (hv.empty()) continue;
+        void* dp = rad_weight_ptr(x, d.st[s].moe.glm_router.correction);
+        if (!dp || rad_memcpy_async(dp, hv.data(), (int64_t)hv.size() * 4, rad_stream(x)) < 0) {
             rad_step_fail(x, "deepseek41: lever DRO: the selection bias could not be written");
             return false;
         }
-        ++n_st;
-        n_set += k;
-        per += (per.empty() ? "" : ", ") + std::to_string(l) + ": " + std::to_string(k) + " of " + std::to_string(ne);
     }
-    if (m.g.rank == 0 && g_dro_lines.fetch_add(1, std::memory_order_relaxed) == 0)
-        fprintf(stderr, "radiance: deepseek41: lever DRO (RADIANCE_DS41_DRO=%s): the drafter's selection skips %d experts over %d "
-                        "stages (layer %s; %d pairs outside the stages' experts), set at this rank's first query pass; the "
-                        "trunk and the mixture weights unchanged\n",
-                std::getenv("RADIANCE_DS41_DRO"), n_set, n_st, per.empty() ? "none" : per.c_str(), n_skip);
+    if (rad_stream_sync(rad_stream(x)) < 0) {
+        rad_step_fail(x, "deepseek41: lever DRO: the selection bias could not be written");
+        return false;
+    }
+    d.dro_state = want;
+    /* every rank, the first 64 moves of the process: the four ranks of a node name the same pass number and rows */
+    if (g_dro_moves.fetch_add(1, std::memory_order_relaxed) < 64)
+        fprintf(stderr, "radiance: deepseek41: lever DRO2: rank %d issued query pass %lld: the stages' selection bias on the card is "
+                        "now the %s one\n", m.g.rank, d.dro_n, want ? "masked (DRO on)" : "release's (DRO off)");
     return true;
 }
 
@@ -11219,8 +11255,10 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
         rad_step_fail(x, "deepseek41: the DSpark cache has no block table on a query pass");
         return;
     }
-    /* lever DRO: the stages' selection bias, once, before any stage router is issued (a live pass: dsp_upload_pending) */
-    if (!d.dro_up && !dro_patch(x, m)) return;
+    /* lever DRO / DRO2: the card's selection bias to the switch's choice before any stage router is issued (a live pass:
+     * dsp_upload_pending) */
+    ++d.dro_n;
+    if (dro_pending(m) && !dro_patch(x, m, dro_want())) return;
 
     /* lever SDD (dspark_mhr 6): the stages' MoE read this word at their issue below (the same value on every rank) */
     g_dsp_sdf.store((dmr_now() >= 6 ? kMoeSdfBit : 0) | (gse_now() ? kMoeGluBit : 0), std::memory_order_relaxed);   /* + lever GSE */
@@ -16184,8 +16222,8 @@ static bool dsp_upload_pending(const Model& m, const RadBatch* b) {
     for (const Dsp::Short& z : d.sh)
         if (z.S != d.block && T == S * z.S) { lo = &z; break; }
     const int64_t blk = lo ? lo->S : d.block;
-    /* lever DRO: the pass that patches the stages' selection bias (read back and written from host memory) */
-    if (!d.dro_up && !dro_list().empty() && !m.zero) return true;
+    /* lever DRO / DRO2: the pass that changes the stages' selection bias on the card (read back / written from host memory) */
+    if (dro_pending(m)) return true;
     if (!d.ema_up && d.ema_g && dmr_now() >= 7 && !g_ema_bad.load(std::memory_order_relaxed) && blk >= 2 && S + 1 <= d.Q)
         for (size_t k = 0; k < d.ema_blk.size(); ++k)
             if (d.ema_blk[k] == blk) return true;
