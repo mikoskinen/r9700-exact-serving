@@ -97,6 +97,33 @@ inline bool rkl_tries(bool on, int level, bool fsa, int64_t ring_lend) { return 
  * would arm and no rank's routed layers up to the pass's layer end hold a pooled unit (`need_most`: the largest such stage need over
  * the ranks, in bytes, after the reclaim to the ring). */
 inline bool rkl_keeps(bool would_arm, int64_t need_most) { return !would_arm || need_most <= 0; }
+/* Lever RKR (tp8 loop P164, PREFILL round 124; fn4 pp_prb_x + 2097152, the FOLLOWER's, only WITH RKL's 1048576): a full-plan pass that
+ * RKL keeps unarmed and whose rows fit one of the follower's RADIANCE_PP_ARENA_RUNGS_HIGH rungs runs at the smallest such rung (its
+ * buffers end below the full plan's) and keeps that rung's whole lend lent -- the ring region plus the full plan's buffers above the
+ * rung's -- growing the loan to it if the loan is below (the lent slots fill behind the pass, Engine::tiering_dispatch -> balance:
+ * the hottest pooled units, i.e. the victims PRB's entry dropped). M (gpu03 mx165-m7-f, milestone 7's follower with RUNGS_HIGH
+ * 2560,3072,3584): the arena lends 1.47 GiB at the 3,072-row rung and 1.28 at 3,584 against RKL's ~0.98-GiB ring region, and every
+ * cold's last two pieces are rung-sized (16k 2,688 / 2,849, 64k 3,200 / 3,058, 131k 3,200 / 3,009: mx151-hds' follower timeline), so
+ * a cold's END finds ~0.30-0.49 GiB a rank more of its cone / victims resident (A: ~-0.3..-0.5 GB a rank on the follower's link in
+ * the last pass, -12..-20 ms at 25.7 GB/s). A pass that would arm (RKL's fallback) takes the full plan and the whole loan back as
+ * today. Placement only: which buffers a pass's kernels address and which units are resident, never a byte of their arithmetic. */
+constexpr int kPrbXRkr = 2097152;
+inline bool rkr_on(bool follower, int prb_x) { return rkl_on(follower, prb_x) && (prb_x & kPrbXRkr) != 0; }
+/* The level RKR runs a kept pass of `need` rows at: the index k (>= 1) into `rows` (the arena's levels: rows[0] the full plan) of the
+ * smallest level among `rungs` with rows[k] >= need, if it lends more than the ring region (`lend[k]` > ring_lend on this rank); 0
+ * (the full plan: RKL's ring region alone) when no rung fits, the rungs are unset, or none lends more. */
+inline int rkr_level(const std::vector<int64_t>& rows, const std::vector<int64_t>& rungs, const std::vector<int64_t>& lend,
+                     int64_t ring_lend, int64_t need) {
+    int best = 0;
+    for (size_t k = 1; k < rows.size(); ++k) {
+        if (std::find(rungs.begin(), rungs.end(), rows[k]) == rungs.end() || rows[k] < need) continue;
+        if (best != 0 && rows[k] >= rows[(size_t)best]) continue;
+        best = (int)k;
+    }
+    return best > 0 && (size_t)best < lend.size() && lend[(size_t)best] > ring_lend ? best : 0;
+}
+/* The loan a kept pass grows to under RKR (never shrinks: a larger loan is reclaimed above by the level's own allowance) */
+inline int64_t rkr_grow_to(int64_t loan, int64_t allow) { return allow > loan ? allow : loan; }
 /* prefill15 lever PBS (RADIANCE_PP_PRB_STREAM_MIB, Engine::prb_enter): of the body's pooled units an entry would copy in, the ones it
  * leaves pooled -- round-robin over the layers in ascending order, the coldest unit of each layer first (heat, then unit), each taken
  * only while the total stays within `budget` bytes -- so the budget is spread over every body layer and no layer leaves more than its

@@ -1400,7 +1400,9 @@ private:
      * of them `unarmed` would not have armed today, the rest armed with nothing to stage), that tried and took it back for a pooled
      * unit (`back`); PRB victims found resident at a leave (FRL's parts and the final leave skip them: `vres` all ranks, `vres0` rank 0),
      * per prompt (`p*`) and over the run (log only). */
-    struct RklAcc { int64_t kept = 0, unarmed = 0, back = 0, vres = 0, vres0 = 0; };
+    /* Lever RKR (tp8 loop P164, + 2097152 with RKL): kept passes run at a RUNGS_HIGH rung (`rung`), those that grew the loan (`grows`),
+     * the bytes rank 0's loan grew by (`grow0`) and its loan after the last such pass (`loan0`, -1 = none) */
+    struct RklAcc { int64_t kept = 0, unarmed = 0, back = 0, vres = 0, vres0 = 0, rung = 0, grows = 0, grow0 = 0, loan0 = -1; };
     RklAcc  rkl_acc_, rkl_prompt_;
     /* tp8 loop D163 (lever BRG, RADIANCE_PP_ARENA_RUNGS at a follower's start; empty = today): the rungs it added between the
      * ladder's (Engine::probe_arena_levels), and the follower passes that ran at one of them (fol_arena_step; log only). */

@@ -5911,6 +5911,17 @@ int Engine::start() {
                          "stage nothing in keeps %s at the arena's top lent on rank 0 (the ring region, %s, above the full plan's buffers "
                          "and the guard; today 0); a pass that would stage a pooled unit takes it back as today",
                          humanb(ranks_[0]->arena_lent_ring).c_str(), humanb(ranks_[0]->program.arena_stage_bytes).c_str());
+            /* lever RKR (tp8 loop P164, fn4 pp_prb_x + 2097152 with RKL; log only here): what such a pass keeps at each RUNGS_HIGH rung */
+            if (pp_on() && !pp_leader() && !arena_brp_rows_.empty()) {
+                std::string rr;
+                for (size_t k = 1; k < arena_rows_.size() && k < ranks_[0]->arena_lent.size(); ++k)
+                    if (std::find(arena_brp_rows_.begin(), arena_brp_rows_.end(), arena_rows_[k]) != arena_brp_rows_.end())
+                        rr += fmt("%s%s at <= %lld rows%s", rr.empty() ? "" : ", ", humanb(ranks_[0]->arena_lent[k]).c_str(),
+                                  (long long)arena_rows_[k], ranks_[0]->arena_lent[k] > ranks_[0]->arena_lent_ring ? "" : " (no more: not taken)");
+                RAD_INFO("activation arena (lever RKR, fn4 pp_prb_x + 2097152 with RKL, tp8 loop P164): such a kept pass whose rows fit a "
+                         "RUNGS_HIGH rung runs at the smallest one and keeps its whole lend on rank 0: %s",
+                         rr.empty() ? "no rung" : rr.c_str());
+            }
             /* lever BRL (tp8 loop D173): the leader's rungs, what an armed multi-prompt step there keeps lent (log only) */
             if (pp_on() && pp_leader() && !arena_brp_rows_.empty()) {
                 std::string br;

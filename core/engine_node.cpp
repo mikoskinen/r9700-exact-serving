@@ -2695,6 +2695,15 @@ int Engine::fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id, bool f
     bool rkl_would_arm = false;
     int64_t rkl_need = 0;
     std::vector<char*> rkl_ring(rkl ? ranks_.size() : 0, nullptr);
+    /* Lever RKR (tp8 loop P164, fn4 pp_prb_x + 2097152 with RKL, prb_pie.h): such a pass whose rows fit a RUNGS_HIGH rung runs at the
+     * smallest one and keeps that rung's whole lend (the ring region and the full plan's buffers above the rung's), the same level on
+     * every rank (a rung that lends no more than the ring region on some rank: RKL's ring alone); RKL's fallback takes the full plan. */
+    int rkr_lv = 0;
+    if (rkl && rkr_on(pp_follower(), fn4::pp_prb_x()) && !arena_brp_rows_.empty()) {
+        rkr_lv = rkr_level(arena_rows_, arena_brp_rows_, ranks_[0]->arena_lent, ranks_[0]->arena_lent_ring, need);
+        for (auto& r : ranks_)
+            if (rkr_lv > 0 && ((size_t)rkr_lv >= r->arena_lent.size() || r->arena_lent[(size_t)rkr_lv] <= r->arena_lent_ring)) rkr_lv = 0;
+    }
     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
         auto& r = ranks_[ri];
         if (above_span && r->stager.has_held()) {
@@ -2703,6 +2712,7 @@ int Engine::fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id, bool f
             if (r->index == 0) ++fsa_level_drops_;
         }
         const int64_t allow = fsa ? std::min(r->arena_lent[(size_t)level], r->arena_lent_sa[span_k])
+                            : rkr_lv > 0 ? r->arena_lent[(size_t)rkr_lv]   /* lever RKR: the rung's lend (> the ring region's) */
                             : rkl ? r->arena_lent_ring
                                   : r->arena_lent[(size_t)level];
         if (r->mover.loan(Mover::kLendArena) > allow || r->mover.loan_held(Mover::kLendArena) > allow) {
@@ -2715,7 +2725,7 @@ int Engine::fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id, bool f
             }
             if (r->index == 0) ++fola_reclaims_;
         }
-        RAD_TRY(r->ctx.set_level(level));
+        RAD_TRY(r->ctx.set_level(rkr_lv > 0 ? rkr_lv : level));   /* lever RKR: the rung's buffers (the fallback below resets level 0) */
         char* const ring0 = fsa ? r->stager.ring_low()   /* lever FSA: lever SA's place (the span level's own, else SA's) */
                           : !stage ? nullptr
                           : level == 0 ? r->stager.ring_full()
@@ -2753,6 +2763,7 @@ int Engine::fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id, bool f
                     return st;
                 }
             }
+            if (rkr_lv > 0) RAD_TRY(r->ctx.set_level(level));   /* lever RKR: the fallback arms at the full plan's ring */
             r->stager.set_ring(rkl_ring[ri]);
             r->stager.set_full(rkl_ring[ri] != nullptr, 0, false);
             if (r->index == 0 && rkl_ring[ri] && r->stager.enabled() && b->n_tok >= r->stager.min_rows()) armed = true;
@@ -2763,6 +2774,24 @@ int Engine::fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id, bool f
         ++rkl_acc_.kept;
         ++rkl_prompt_.kept;
         if (!rkl_would_arm) { ++rkl_acc_.unarmed; ++rkl_prompt_.unarmed; }
+        if (rkr_lv > 0) {
+            /* Lever RKR: the loan grows to the rung's lend (a target: the newly covered slots fill behind this pass, tiering_dispatch ->
+             * Mover::balance, the hottest pooled units first, their copies gated behind the compute stream's work so far) */
+            bool grew = false;
+            for (auto& r : ranks_) {
+                const int64_t loan = r->mover.loan(Mover::kLendArena);
+                const int64_t to = rkr_grow_to(loan, r->arena_lent[(size_t)rkr_lv]);
+                if (to <= loan) continue;
+                RAD_TRY(rad_dev_set(r->device));
+                RAD_TRY(r->mover.set_loan(Mover::kLendArena, to));
+                if (r.get() == ranks_[0].get()) { rkl_acc_.grow0 += to - loan; rkl_prompt_.grow0 += to - loan; }
+                grew = true;
+            }
+            ++rkl_acc_.rung;
+            ++rkl_prompt_.rung;
+            if (grew) { ++rkl_acc_.grows; ++rkl_prompt_.grows; }
+            rkl_prompt_.loan0 = rkl_acc_.loan0 = ranks_[0]->mover.loan(Mover::kLendArena);
+        }
     }
     if (armed) ++fola_armed_;
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);

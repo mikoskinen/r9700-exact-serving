@@ -10254,4 +10254,129 @@ TEST(lever_rkl_keeps_the_ring_region_lent_only_when_the_stager_would_stage_nothi
     rad_stream_destroy(compute);
 }
 
+/* Lever RKR (tp8 loop P164, PREFILL round 124; fn4 pp_prb_x + 2097152 on the follower, only with RKL's 1048576): the switch rule
+ * (rkr_on), the rung a kept pass runs at (rkr_level: the smallest RUNGS_HIGH level >= the pass's rows that lends more than the ring
+ * region; 0 = the full plan) and the loan step (rkr_grow_to: up to the rung's lend, never down); then on a PRB rig with an arena
+ * lender, one cold prompt held by PRB, in two orders:
+ *   0 RKL: the loan held at the ring region's share through the body passes, the dispatch behind the next pass fills nothing new;
+ *   1 RKR: the same, then the loan grown to the rung's share (as fol_arena_step does for a kept rung pass) -- the dispatch behind
+ *     that pass fills the newly covered lent slots from the pooled units (the victims the entry dropped among them).
+ * Both keep every unit's bytes (placement only), no two units share bytes, the body stays on the card, nothing is held past the
+ * loan, and the leave restores the victims that are still pooled (under RKR at most as many as under RKL). */
+TEST(lever_rkr_a_kept_rung_pass_grows_the_arena_loan_and_the_dispatch_behind_it_fills_the_new_slots) {
+    CHECK(!rad::rkr_on(true, 0));
+    CHECK(!rad::rkr_on(true, 2097152));            /* without RKL: nothing */
+    CHECK(!rad::rkr_on(true, 1048576));            /* RKL alone */
+    CHECK(rad::rkr_on(true, 1048576 + 2097152));
+    CHECK(rad::rkr_on(true, 4167547));             /* milestone 6's 497531 + VHI + RKL + RKR */
+    CHECK(rad::rkr_on(true, 3643259));             /* 497531 + RKL + RKR */
+    CHECK(!rad::rkr_on(false, 4167547));           /* a leader ignores it */
+    CHECK(!rad::rkr_on(true, 2070395));            /* rkv's X arm (no RKR) */
+    /* milestone 7's follower arena (gpu03 mx165-m7-f): levels 4160 (the full plan) / 48 / 256 / 1024 / 2112 / 2560 / 3072 / 3584,
+     * lends 0 / 2.99 / 2.47 / 2.20 / 1.81 / 1.65 / 1.47 / 1.28 GiB, RKL's ring region ~0.98 GiB, RUNGS_HIGH 2560,3072,3584 */
+    const int64_t GiBv = 1ll << 30;
+    const std::vector<int64_t> rows = { 4160, 48, 256, 1024, 2112, 2560, 3072, 3584 };
+    const std::vector<int64_t> rungs = { 2560, 3072, 3584 };
+    const std::vector<int64_t> lend = { 0, 299 * GiBv / 100, 247 * GiBv / 100, 220 * GiBv / 100, 181 * GiBv / 100,
+                                        165 * GiBv / 100, 147 * GiBv / 100, 128 * GiBv / 100 };
+    const int64_t ring = 98 * GiBv / 100;
+    CHECK_EQ(rad::rkr_level(rows, rungs, lend, ring, 2849), 6);   /* 16k's last piece: the 3,072 rung */
+    CHECK_EQ(rad::rkr_level(rows, rungs, lend, ring, 2688), 6);   /* 16k's n-1 */
+    CHECK_EQ(rad::rkr_level(rows, rungs, lend, ring, 3200), 7);   /* 64k / 131k's n-1: 3,584 */
+    CHECK_EQ(rad::rkr_level(rows, rungs, lend, ring, 3058), 6);
+    CHECK_EQ(rad::rkr_level(rows, rungs, lend, ring, 2560), 5);   /* a rung's own rows fit it */
+    CHECK_EQ(rad::rkr_level(rows, rungs, lend, ring, 2113), 5);   /* just above the span level */
+    CHECK_EQ(rad::rkr_level(rows, rungs, lend, ring, 3585), 0);   /* above every rung: the full plan (RKL's ring alone) */
+    CHECK_EQ(rad::rkr_level(rows, rungs, lend, ring, 4096), 0);   /* SSO's body chunks */
+    CHECK_EQ(rad::rkr_level(rows, {}, lend, ring, 2849), 0);      /* no RUNGS_HIGH */
+    CHECK_EQ(rad::rkr_level(rows, { 3584, 2560 }, lend, ring, 2849), 7);   /* the rungs' order does not matter: 3,072 not a rung here */
+    CHECK_EQ(rad::rkr_level(rows, rungs, lend, 15 * GiBv / 10, 2849), 0);  /* the rung lends no more than the ring region */
+    CHECK_EQ(rad::rkr_level(rows, rungs, lend, 147 * GiBv / 100, 2849), 0);
+    CHECK_EQ(rad::rkr_level(rows, rungs, { 0, 1, 2 }, ring, 2849), 0);    /* no lend for the level */
+    CHECK_EQ(rad::rkr_grow_to(ring, lend[6]), lend[6]);
+    CHECK_EQ(rad::rkr_grow_to(lend[6], lend[7]), lend[6]);   /* never down (64k: the 3,584 rung after a grow at 3,072 keeps it) */
+    CHECK_EQ(rad::rkr_grow_to(0, 0), (int64_t)0);
+
+    size_t pooled_at_leave[2] = { 0, 0 };
+    uint64_t behind_fills[2] = { 0, 0 };
+    for (int mode = 0; mode < 2; ++mode) {
+        PrbRig r;
+        REQUIRE(r.plan.dynamic);
+        CHECK_OK(r.build(true, true));
+        REQUIRE(r.m.prb_keep());
+        REQUIRE(r.m.flex_capacity() > 0);
+        const int64_t ring_cap = Loan::kAll / 2, rung_cap = Loan::kAll;   /* the rig's 6 lent slots: ~half under RKL's region, all at the rung */
+        /* the loan RKL keeps through the cold's full-plan passes, its slots filled (IFL behind the idle entry) */
+        CHECK_OK(r.m.set_loan(Mover::kLendArena, ring_cap));
+        for (Deadline dl; (r.m.loan_held(Mover::kLendArena) == 0 || any_busy(r.h, r.plan)) && !dl.passed();)
+            CHECK_OK(r.m.idle_tick(&r.h));
+        CHECK(r.m.loan_held(Mover::kLendArena) <= ring_cap);
+        /* the entry: the body's pooled units in, as many non-body residents out (by hand, as prb_enter picks) */
+        std::vector<int32_t> in, out;
+        for (int32_t u : r.units) {
+            const MoveUnit& mu = r.plan.units[(size_t)u];
+            if (r.h.busy(u)) continue;
+            if (mu.layer < PrbRig::kB && r.m.prb_pooled(u)) in.push_back(u);
+        }
+        for (int32_t u : r.units) {
+            const MoveUnit& mu = r.plan.units[(size_t)u];
+            if (r.h.busy(u) || mu.layer < PrbRig::kB || !r.m.prb_resident(u)) continue;
+            if (out.size() < in.size()) out.push_back(u);
+        }
+        REQUIRE(!in.empty());
+        REQUIRE(out.size() == in.size());
+        int64_t placed = 0, bytes = 0;
+        CHECK_OK(r.m.prompt_swap(in, out, &r.h, &placed, &bytes));
+        CHECK_EQ(placed, (int64_t)in.size());
+        std::vector<int32_t> prb_in, prb_out;
+        for (int32_t u : in) if (r.m.prb_resident(u)) prb_in.push_back(u);
+        for (int32_t u : out) if (r.m.prb_pooled(u)) prb_out.push_back(u);
+        CHECK_EQ(prb_in.size(), in.size());
+        r.m.hold_turnover(true);
+        CHECK_OK(r.m.idle_tick(&r.h));   /* IFL's fill behind the entry's copies */
+        /* a body pass at the full plan (the ring region kept), then the kept rung pass: under RKR its arena step grows the loan */
+        int d = 0;
+        r.work.run(r.compute);
+        CHECK_OK(r.m.begin_dispatch(d++, &r.h));
+        CHECK_OK(r.m.balance(&r.h, false));
+        if (mode == 1) {
+            const int64_t to = rad::rkr_grow_to(r.m.loan(Mover::kLendArena), rung_cap);
+            CHECK_EQ(to, rung_cap);
+            CHECK_OK(r.m.set_loan(Mover::kLendArena, to));
+        }
+        const uint64_t f1 = r.m.lent_stats().fills[Mover::kLendArena];
+        r.work.run(r.compute);   /* the rung pass on the compute stream */
+        CHECK_OK(r.m.begin_dispatch(d++, &r.h));
+        CHECK_OK(r.m.balance(&r.h, false));   /* tiering_dispatch behind it */
+        behind_fills[mode] = r.m.lent_stats().fills[Mover::kLendArena] - f1;
+        for (Deadline dl; any_busy(r.h, r.plan) && !dl.passed();) CHECK_OK(r.m.idle_tick(&r.h));
+        CHECK(!any_busy(r.h, r.plan));
+        for (int32_t u : r.units)
+            if (r.plan.units[(size_t)u].layer < PrbRig::kB) CHECK(r.h.tier(u) == Tier::VRAM);   /* the body on the card */
+        CHECK(r.m.loan_held(Mover::kLendArena) <= (mode == 1 ? rung_cap : ring_cap));
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+        r.m.prb_settle();
+        /* the leave: the victims still pooled back (lowest layer first), the body out */
+        r.work.run(r.compute);
+        std::vector<int32_t> back;
+        for (int32_t u : prb_out) if (r.m.prb_pooled(u)) back.push_back(u);
+        pooled_at_leave[mode] = back.size();
+        std::stable_sort(back.begin(), back.end(), [&](int32_t a, int32_t c) {
+            return r.plan.units[(size_t)a].layer < r.plan.units[(size_t)c].layer;
+        });
+        CHECK_OK(r.m.prompt_swap(back, prb_in, &r.h, &placed, &bytes));
+        CHECK_EQ(placed, (int64_t)back.size());
+        for (int32_t u : back) CHECK(r.m.prb_resident(u));      /* the restored victims on the card again */
+        for (int32_t u : prb_out) CHECK(!r.m.prb_pooled(u));    /* every victim on the card (restored, or filled into a lent slot) */
+        for (int32_t u : prb_in) CHECK(r.m.prb_pooled(u));      /* the body on its host copies */
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+        r.m.prb_settle();
+    }
+    CHECK_EQ(behind_fills[0], (uint64_t)0);   /* RKL: the slots it keeps were filled before; nothing new behind the pass */
+    CHECK(behind_fills[1] > 0);               /* RKR: the grown loan's slots fill behind the rung pass */
+    CHECK(pooled_at_leave[1] <= pooled_at_leave[0]);
+}
+
 RAD_TEST_MAIN()
