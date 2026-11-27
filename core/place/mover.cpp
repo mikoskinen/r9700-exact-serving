@@ -2628,15 +2628,15 @@ int Mover::prb_flush_deferred(int why) {
 
 int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t>& out, HeatEngine* heat,
                        int64_t* placed, int64_t* bytes) {
+    /* Lever PFR (tp8 loop P146): this swap defers only when asked for (prb_defer_next, one swap: taken here, before any return) */
+    const bool defer = prb_defer_next_;
+    prb_defer_next_ = false;
     if (placed) *placed = 0;
     if (bytes) *bytes = 0;
     if (!tk_ready_ || !plan_ || !plan_->dynamic) return RAD_E_STATE;
     if (!mover_ || !compute_) return RAD_E_STATE;
-    /* Lever PFR (tp8 loop P146): a deferred swap's copies go first, gated here (the order of the swaps' copies is the order of
-     * the swaps), and this swap defers only when asked for (prb_defer_next, one swap). */
+    /* a deferred swap's copies go first, gated here (the order of the swaps' copies is the order of the swaps) */
     if (!prb_pend_.empty()) RAD_TRY(prb_flush_deferred(ResidencyTable::kPfrOther));
-    const bool defer = prb_defer_next_;
-    prb_defer_next_ = false;
     /* 1. Every `out` unit leaves its slot by a change of address: its host copy never went away. Work issued from here on
      *    reads it in place; work issued before may still read the slot, which the event below orders. */
     std::vector<std::vector<int64_t>> freed(pools_.size());
