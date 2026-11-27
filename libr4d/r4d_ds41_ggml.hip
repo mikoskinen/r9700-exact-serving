@@ -4200,7 +4200,8 @@ static int wmk_code20(int ty, long long Ntot, long long K, long long M) {
  *   q_a + kv pair 1792 x 5120   39.7 / 40.9 / 41.4 -> 98636868 (G2R KP 1 NT 1 DP 2) 31.8 / 33.2 / 33.6
  *   o_a pair 2048 x 4096        34.6 / 35.6 / 36.0 -> 98636868 26.9 / 28.6 / 28.9
  *   o_b 5120 x 2048             35.5 / 36.0 / 36.7 -> 90248260 (G2R KP 1 NT 1) 33.2 / 34.8 / 35.4
- *   main_proj 5120 x 15360      223.5 / 213.2 / 211.6 -> 69276740 (G2 + two block rows) 185.7 / 186.6 / 184.8
+ *   (main_proj 5120 x 15360 pinned 69276740 185.7 / 186.6 / 184.8 vs 223.5 / 213.2 / 211.6, but NOT confirmed in process (r263h: block-to-
+ *   block drift +-20 us on its 4-copy chain, 40019 vs 19 217.1 / 222.1 / 223.2 vs 236.7 / 219.2 / 217.8): left out of the table)
  *   FCS part 1280 x 15360       102.3 / 100.5 / 98.9 -> 73471044 (G2R NT 1) 62.2 / 62.5 / 62.3
  * Every other q8_0 / q6_K / q5_K shape at 49..64: mode 19's code best or within 3 % (r263d / r263g). The same bytes (rule A): r263f
  * --wmgcheck q8_0 --wmk 70724,595012,6362180,23139396,52499524,98636868,90248260,69276740,73471044 = every row alone at M 1..130 and place,
@@ -4224,7 +4225,6 @@ static int wmk_code_dq64(int ty, long long Ntot, long long K, long long M) {
     if (ty != GG_Q8_0 || M <= 48 || M > kWmkBand5) return 0;
     if ((Ntot == 1792 && K == 5120) || (Ntot == 2048 && K == 4096)) return 98636868;
     if (Ntot == 5120 && K == 2048) return 90248260;
-    if (Ntot == 5120 && K == 15360) return 69276740;
     if (Ntot == 1280 && K == 15360) return 73471044;
     return 0;
 }
