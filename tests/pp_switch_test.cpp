@@ -1729,7 +1729,8 @@ TEST(pp_prb_x_follows_the_leaders_request_after_arena_hold) {
 
 /* tp8 loop D156 (lever XSK in process, DECODE round 125): pp_xo_skip is switch 135, after pp_prb_x, the last; each node's own prefetch /
  * staging calls (a follower switch, not a scheduler switch); 0 .. 3 taken, 4 / -1 refused by name; unset it is 0 (today); the
- * follower takes the leader's value and 0 clears it. */
+ * follower takes the leader's value and 0 clears it. tp8 loop D158: 4 .. 7; tp8 loop D171 (lever FSB): + 8 x K, 8 .. 127 taken,
+ * 128 refused by name, the budget 16 x K units a rank a gap, the follower takes it. */
 TEST(pp_xo_skip_follows_the_leaders_request_after_pp_prb_x) {
     const int i = fn4::switch_index("pp_xo_skip");
     REQUIRE(i == (int)fn4::kPpXoSkip);
@@ -1742,12 +1743,25 @@ TEST(pp_xo_skip_follows_the_leaders_request_after_pp_prb_x) {
     REQUIRE(std::getenv("RADIANCE_PP_XO_SKIP") == nullptr);
     std::string e;
     for (int v : { 0, 1, 2, 3, 4, 5, 6, 7 }) CHECK(fn4::check("pp_xo_skip", v, &e));   /* 4 .. 7: tp8 loop D158 (bit 4) */
-    for (int v : { 8, 15, -1, 256 }) {
+    for (int v : { 8, 15, 64, 72, 127 }) CHECK(fn4::check("pp_xo_skip", v, &e));       /* + 8 x K: tp8 loop D171 (lever FSB) */
+    for (int v : { 128, 135, -1, 256 }) {
         CHECK(!fn4::check("pp_xo_skip", v, &e));
         CHECK(e.find("pp_xo_skip takes 0 (today) .. 7, bits: 1 (lever XSK, tp8 loop D156") != std::string::npos);
         CHECK(e.find("2 (the expert prefetch") != std::string::npos);
         CHECK(e.find("4 (tp8 loop D158: XO's gate_up copy job ends at the next 64 KiB") != std::string::npos);
+        CHECK(e.find("each + 8 x K, K 1 .. 15 (8 .. 127; lever FSB, tp8 loop D171") != std::string::npos);
     }
+    /* tp8 loop D171 (lever FSB): the budget is 16 x K units a rank a gap; the low bits keep their meaning beside it */
+    CHECK_EQ(fn4::pp_xo_skip_fsb(7), 0);
+    CHECK_EQ(fn4::pp_xo_skip_fsb_units(7), 0);
+    CHECK_EQ(fn4::pp_xo_skip_fsb(8), 1);
+    CHECK_EQ(fn4::pp_xo_skip_fsb_units(8), 16);
+    CHECK_EQ(fn4::pp_xo_skip_fsb_units(64), 128);
+    CHECK_EQ(fn4::pp_xo_skip_fsb_units(73), 144);
+    CHECK_EQ(73 & 1, 1);                               /* 73 = XO off + FSB 9 */
+    CHECK_EQ(fn4::pp_xo_skip_fsb_units(127), 240);
+    CHECK_EQ(fn4::pp_xo_skip_fsb_units(128), 0);      /* refused values carry no budget */
+    CHECK_EQ(fn4::pp_xo_skip_fsb_units(-8), 0);
     CHECK(fn4::check("bogus_pp_xo_skip", 1, &e) == false);
     CHECK(e.find("pp_xo_skip") != std::string::npos);   /* the unknown-switch reason lists it */
     CHECK_EQ(fn4::pp_xo_skip(), 0);
@@ -1763,7 +1777,7 @@ TEST(pp_xo_skip_follows_the_leaders_request_after_pp_prb_x) {
     CHECK_EQ(fn4::pp_xo_skip(), 3);
     CHECK(fn4::state_json().find("\"pp_xo_skip\": 3") != std::string::npos);
     std::string why;
-    CHECK(!fn4::request("pp_xo_skip", 8, &why));
+    CHECK(!fn4::request("pp_xo_skip", 128, &why));
     CHECK(fn4::request("pp_xo_skip", 1, &why));   /* the leader's request path: XO's staging alone */
     (void)fn4::apply_pending(2, sw);
     CHECK_EQ(fn4::pp_xo_skip(), 1);
@@ -1771,8 +1785,20 @@ TEST(pp_xo_skip_follows_the_leaders_request_after_pp_prb_x) {
     (void)fn4::apply_pending(3, sw);
     CHECK_EQ(fn4::pp_xo_skip(), 4);
     CHECK_EQ(fn4::pp_xo_skip() & 1, 0);            /* XO stages (bit 1 clear) */
+    CHECK(fn4::request("pp_xo_skip", 32, &why));   /* tp8 loop D171: lever FSB at 64 units a rank a gap, XO as before */
+    (void)fn4::apply_pending(5, sw);
+    CHECK_EQ(fn4::pp_xo_skip(), 32);
+    CHECK_EQ(fn4::pp_xo_skip_fsb_units(fn4::pp_xo_skip()), 64);
+    CHECK_EQ(fn4::pp_xo_skip() & 7, 0);
+    count[(size_t)i] = 2;   /* the follower takes the leader's FSB value too */
+    value[(size_t)i] = 75;
+    CHECK_EQ(fn4::follow(count.data(), value.data(), fn4::kSwitches, taken.data(), &skipped), 1);
+    CHECK(skipped.empty());
+    (void)fn4::apply_pending(6, sw);
+    CHECK_EQ(fn4::pp_xo_skip(), 75);
+    CHECK_EQ(fn4::pp_xo_skip_fsb_units(fn4::pp_xo_skip()), 144);
     CHECK(fn4::request("pp_xo_skip", 0, &why));
-    (void)fn4::apply_pending(4, sw);
+    (void)fn4::apply_pending(7, sw);
     CHECK_EQ(fn4::pp_xo_skip(), 0);
 }
 
