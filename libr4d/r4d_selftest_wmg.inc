@@ -1147,6 +1147,9 @@ static void q6il(const Plugin& pl, const char* tlist) {
         { "dfly2_cmlp_gate+up(pair)", 2, 1280, 1280, 10240, false, 2048 }, { "dfly2_cmlp_down(fold e)", 4, 5120, 0, 1280, false, 2048 },
         { "dfly2_q_in+kv_in(pair)", 2, 1280, 512, 10240, false, 2048 },   { "dfly2_eh_proj_rowpart", 0, 5120, 0, 2560, false, 2048 },
         { "dfly2_eh_proj_colpart", 0, 1280, 0, 10240, false, 2048 },
+        /* the step's four reads of the same 10,240-wide input [norm(h) :: norm(E(prev))] as ONE launch (q_in 1280 + kv_in 512 + gate 1280 +
+         * up 1280 = N 4352), and gate + up alone as one plain GEMM (N 2560) vs the pair rows above */
+        { "dfly2_qkvgu_one", 0, 4352, 0, 10240, false, 2048 },          { "dfly2_cmlp_gu_one", 0, 2560, 0, 10240, false, 2048 },
     };
     const MrTy& ty = kMrTypes[q8 ? 2 : q5 ? 0 : 1];   /* q6_K, or q8_0 / q5_K under R4D_IL_TYPE */
     /* R4D_Q6IL_DECL=1: the IL weight handed at its DECLARED shape [N, K] (what the engine passes a relayouted weight), not [N, 106 K / 128] */
