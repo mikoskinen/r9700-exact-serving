@@ -1960,10 +1960,13 @@ static bool check_here(const std::string& name, int v, std::string* err) {
     }
     if (i == kPlaceSwapLent || i == kHeatMinGainX100 || i == kHeatHystX100) {   /* levers SWL / L2 (ds41-swl) */
         const int lo = i == kHeatHystX100 ? 100 : 0, hi = i == kPlaceSwapLent ? 1 : i == kHeatMinGainX100 ? 10000 : 1000;
-        if (v < lo || v > hi) {
+        /* tp8 loop D170 (lever PHG): heat_min_gain_x100 also takes M + 100000 x P (P 1 .. 100: the dual heat's prefill gain x 100) */
+        if (i == kHeatMinGainX100 ? !heat_min_gain_ok(v) : (v < lo || v > hi)) {
             if (err)
                 *err = i == kPlaceSwapLent ? "place_swap_lent takes 1 (a heat promotion may take a free lent slot) or 0 (off)"
-                     : i == kHeatMinGainX100 ? "heat_min_gain_x100 takes 0 .. 10000 (the heat guard's min_gain x 100; 150 shipped)"
+                     : i == kHeatMinGainX100 ? "heat_min_gain_x100 takes M 0 .. 10000 (the heat guard's min_gain x 100; 150 shipped) "
+                                               "+ 100000 x P, P 0 .. 100 (lever PHG, tp8 loop D170: the dual heat's prefill gain x 100; "
+                                               "0 = the start's)"
                                              : "heat_hyst_x100 takes 100 .. 1000 (the heat guard's hysteresis x 100; 125 shipped)";
             return false;
         }

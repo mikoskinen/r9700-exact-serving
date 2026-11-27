@@ -8676,6 +8676,77 @@ TEST(lever_l2_heat_guard_parses_and_moves_the_bar) {
     CHECK(!proposes());
 }
 
+/* ---- lever PHG (tp8 loop D170, DECODE round 133; fn4 heat_min_gain_x100 + 100000 x P): the dual heat's prefill gain, settable
+ * between steps. A prompt row's credit to the prefill heat is w x pshare x prefill_gain at every credit after the set; the heats
+ * already held keep their values; P 0 puts back the gain init() found; the decode heat and the guard are untouched. With the
+ * gain low, the prompt's pooled expert is no longer promoted over the residents (the ranking is the decision the lever moves). */
+TEST(lever_phg_prefill_gain_scales_a_prompts_credit_and_restores_the_start) {
+    HeatFixture hf;
+    HeatParams hp;
+    hp.prefill_decay = 0.5f;
+    {
+        HeatEngine h;
+        CHECK_OK(h.init(hf.plan, hp));
+        CHECK(h.dual());
+        CHECK_EQ(h.prefill_gain_set_x100(), (int64_t)0);
+        CHECK(h.prefill_gain() == 1.0f);
+        const int32_t a = hf.unit_of_expert(4), b = hf.unit_of_expert(5);
+        int32_t dec[8] = {0, 0, 0, 0, 10, 0, 0, 0};
+        h.observe(0, dec, 8, 1.0f, 1.0f, 0.0f);                 /* decode: expert 4 at 10 */
+        int32_t pf[8] = {0, 0, 0, 0, 0, 100, 0, 0};
+        h.observe(0, pf, 8, 1.0f, 0.0f, 1.0f);                  /* prefill at gain 1: expert 5 at 100 */
+        CHECK_EQ(h.heat(b), 100.0f);
+        h.set_prefill_gain_x100(5);
+        CHECK_EQ(h.prefill_gain_set_x100(), (int64_t)5);
+        CHECK(h.prefill_gain() == 0.05f);
+        CHECK_EQ(h.heat(b), 100.0f);                             /* the set itself moves no heat */
+        h.observe(0, pf, 8, 1.0f, 0.0f, 1.0f);                  /* decay 0.5, then 100 x 0.05 */
+        CHECK(std::fabs(h.heat(b) - (100.0f * 0.5f + 100.0f * 0.05f)) < 1e-3f);
+        CHECK_EQ(h.heat(a), 10.0f);                              /* a prefill step leaves the decode heat */
+        h.set_prefill_gain_x100(0);                              /* back to the start's gain */
+        CHECK_EQ(h.prefill_gain_set_x100(), (int64_t)0);
+        CHECK(h.prefill_gain() == 1.0f);
+        const float before = h.heat(b);
+        h.observe(0, pf, 8, 1.0f, 0.0f, 1.0f);
+        CHECK(std::fabs(h.heat(b) - (before * 0.5f + 100.0f)) < 1e-3f);
+        CHECK(h.min_gain() == hp.min_gain && h.hysteresis() == hp.hysteresis);
+    }
+    {   /* a start gain (RADIANCE_HEAT_PREFILL_GAIN) is what P 0 restores */
+        HeatParams h2 = hp;
+        h2.prefill_gain = 0.5f;
+        HeatEngine h;
+        CHECK_OK(h.init(hf.plan, h2));
+        h.set_prefill_gain_x100(100);
+        CHECK(h.prefill_gain() == 1.0f);
+        h.set_prefill_gain_x100(0);
+        CHECK(h.prefill_gain() == 0.5f);
+    }
+    /* The decision: a prompt's pooled expert at gain 1 comes in over the residents; at 0.01 it does not. */
+    auto promotes_prompt_expert = [&](int p) {
+        HeatEngine h;
+        CHECK_OK(h.init(hf.plan, hp));
+        h.set_prefill_gain_x100(p);
+        std::vector<int32_t> c(8, 0);
+        for (int32_t e = 0; e < 8; ++e) {
+            const int32_t u = hf.unit_of_expert(e);
+            if (u >= 0 && h.tier(u) == Tier::VRAM) c[(size_t)e] = 4;   /* residents warm in decode */
+        }
+        h.observe(0, c.data(), 8, 1.0f, 1.0f, 0.0f);
+        const int32_t pooled = hf.unit_of_expert(7);
+        CHECK(pooled >= 0 && h.tier(pooled) != Tier::VRAM);
+        int32_t pf[8] = {0, 0, 0, 0, 0, 0, 0, 100};
+        h.observe(0, pf, 8, 1.0f, 0.0f, 1.0f);
+        std::vector<Swap> sw;
+        CHECK_OK(h.step(&sw));
+        bool in = false;
+        for (const Swap& s : sw) { in = in || s.promote == pooled; h.abandon(s); }
+        return in;
+    };
+    CHECK(promotes_prompt_expert(0));     /* today: gain 1, 100 >> 4 x 1.25 + 1.5 */
+    CHECK(promotes_prompt_expert(100));   /* P 100 = gain 1.00, the same */
+    CHECK(!promotes_prompt_expert(1));    /* gain 0.01: 1 < the bar */
+}
+
 /* ---- lever SWL (ds41-swl, fn4 place_swap_lent): a heat promotion may take a free LENT slot. The rig: a full loan, then
  * swaps whose promotion takes a budgeted swap slot and whose victim is a lent unit (dropped: its lent slot comes free)
  * until no budgeted slot is free -- every free slot is then a lent one, the state 63-74 % of DeepSeek's heat promotions

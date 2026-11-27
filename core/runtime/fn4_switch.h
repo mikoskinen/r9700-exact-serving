@@ -375,6 +375,16 @@
  *                   0 .. 10000 (a swap needs hot >= cold x hysteresis + min_gain). Starts at RADIANCE_HEAT_MIN_GAIN x 100
  *                   (two decimals) or the shipped 150. Set on every rank's heat engine between steps (read by the next
  *                   step()). Refused unless every rank places dynamically. Exact: placement only.
+ *                   + 100000 x P (lever PHG, tp8 loop D170, DECODE round 133; P 1 .. 100): also the DUAL heat's prefill gain
+ *                   (HeatParams::prefill_gain, a prompt row's credit to the prefill heat) = P / 100 on every rank, read by the
+ *                   next credited histogram; P 0 (every value 0 .. 10000, i.e. today's) puts back the start's gain
+ *                   (RADIANCE_HEAT_PREFILL_GAIN, else 1.0). So {"heat_min_gain_x100": 500150} = min_gain 1.50 + prefill gain
+ *                   0.05, {"heat_min_gain_x100": 150} = today. Why (M START 57 mx57-p15's T1 miss logs, zero card): the decode
+ *                   passes that run BETWEEN a newcomer body's segments read 119 / 159 host-pool units a pass in place on the
+ *                   follower / leader rank 0 against 16 / 12 in steady decode, the extra ones in the layers just past the body
+ *                   (follower 20-24, leader 31-37), while the body layers' misses fall: the body's prefill credit (gain 1.00)
+ *                   promotes its own layers' units during the body (16 moves a step) and the victims are units decode reads
+ *                   next. The reported value is min_gain x 100 + 100000 x the P last set (0 = the start's gain).
  *   heat_hyst_x100  engine (lever L2, ds41-swl; 67 here): the guard's ratio, HeatParams::hysteresis x 100, 100 .. 1000; starts
  *                   at RADIANCE_HEAT_HYSTERESIS x 100 or the shipped 125. As heat_min_gain_x100 otherwise. /stats
  *                   experts.ranks[].heat_min_gain_x100 / heat_hyst_x100 read each rank's engine back.
@@ -1678,6 +1688,12 @@ int  arena_hold();
  * in-layer staging (XO) stages nothing; bit 2: the expert prefetch (XP) predicts nothing; bit 4 (tp8 loop D158, DECODE round 127): XO's
  * gate_up copy job ends at the next 64 KiB above the down codes' start (kXoCutAlign), not at it. 0 = today. */
 int  pp_xo_skip();
+/* tp8 loop D170 (lever PHG, DECODE round 133): heat_min_gain_x100 = M + kHeatPgStride x P carries the guard's min_gain x 100 (M 0 ..
+ * 10000, as before) and the dual heat's prefill gain x 100 (P 1 .. 100; 0 = the start's gain). Pure; fn4 refuses any other value. */
+constexpr int kHeatPgStride = 100000, kHeatPgMax = 100;
+inline bool heat_min_gain_ok(int v) { return v >= 0 && v % kHeatPgStride <= 10000 && v / kHeatPgStride <= kHeatPgMax; }
+inline int  heat_min_gain_part(int v) { return v < 0 ? 0 : v % kHeatPgStride; }
+inline int  heat_prefill_gain_part(int v) { return v < 0 ? 0 : v / kHeatPgStride; }
 /* Lever ALH's floor rule (Engine::arena_tick), pure: the hold in ns a floor set at a step whose prompt continues (`more`) or
  * not keeps -- the switch's H ms for a step whose prompt does not continue, else `today_ns` (the start's hold). */
 inline uint64_t alh_hold_ns(int sw, bool more, uint64_t today_ns) {
