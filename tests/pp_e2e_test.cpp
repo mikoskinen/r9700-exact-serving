@@ -3219,7 +3219,8 @@ TEST(d172_follower_high_rungs_are_the_followers_own_and_serve_one_process_tokens
         CHECK(fl.find("RADIANCE_PP_ARENA_RUNGS_HIGH=2560,3072 (lever BRP, tp8 loop D172) is a pipeline follower's") == std::string::npos);
         CHECK_EQ(ll.find("RADIANCE_PP_ARENA_RUNGS_HIGH=2560,3072 (lever BRP, tp8 loop D172) is a pipeline follower's: ignored on the "
                          "leader") != std::string::npos, a.lead_too);
-        if (!a.lead_too) CHECK(ll.find("lever BRP") == std::string::npos);
+        /* (the leader logs POST 160001's refusal, which names lever BRP: only the variable's own lines are checked here) */
+        if (!a.lead_too) CHECK(ll.find("RADIANCE_PP_ARENA_RUNGS_HIGH") == std::string::npos);
         CHECK(fl.find("arena_hold=" + std::to_string(a.v)) != std::string::npos);   /* the follower took it */
         CHECK(fl.find("follower arena (lever BRP") == std::string::npos);           /* no levels: no BRP stop line */
         fprintf(stderr, "    D172 W(%s) %d lane(s), high rungs on the follower%s, arena_hold %d, one-layer segments: %d of %zu sequences "
