@@ -365,6 +365,10 @@ public:
     uint64_t          route_dropped() const { return route_dropped_; }
     /* Called by the drain, so the ring knows which banks are still unread. */
     void              mark_credited(int layer, int bank);
+    /* tp8 loop D176 (DECODE round 136; the miss log's late rows only): whether `layer`'s histogram in `bank` was credited, and
+     * whether `bank`'s copy to the host has landed (one event query). */
+    bool              histogram_credited(int layer, int bank) const;
+    bool              histogram_landed(int bank) const;
     const RadRouting* last_routing(int layer) const;
     /* The device pointer of the buffer `layer`'s router writes its expert counts to, as the
      * layer last reported it, with `n_expert` set; null when the layer has not reported yet, or

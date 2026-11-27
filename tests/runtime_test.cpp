@@ -1561,6 +1561,77 @@ TEST(the_miss_log_classes_the_route_rings_rows_by_their_passes_tiers) {
     CHECK_EQ(f.ctx.host_syncs() - syncs0, (int64_t)0);
 }
 
+/* tp8 loop D176 (DECODE round 136): a row of an OLDER step that lands after the layer credited a newer one (a pass split into
+ * segments keeps its step while the passes between its segments run later steps) is never returned by next_histogram; the miss log
+ * takes it from the late scan Engine::tiering_dispatch runs (step <= the layer's last credited step, uncredited, landed), and marks
+ * it credited so the bank's reuse counts nothing dropped. The accessors here are that scan's: histogram_credited / histogram_landed. */
+TEST(a_split_passs_late_row_reaches_the_miss_log_from_the_late_scan_only) {
+    Fixture f;
+    f.add_buffer("x", RAD_BF16, 64, 4, 0);
+    CHECK_OK(f.start());
+    REQUIRE_EQ(f.ctx.n_route_layers(), 2);
+    std::vector<int32_t> unit_of(8);
+    for (int u = 0; u < 8; ++u) unit_of[(size_t)u] = u;
+    std::vector<rad::Tier> tier(8, rad::Tier::VRAM);
+    tier[2] = rad::Tier::HostPinned;
+    const auto tier_of = [&](int32_t u) { return tier[(size_t)u]; };
+    rad::MissRank m;
+    m.init(0, 2, 1, 4, unit_of, std::vector<int64_t>(8, 2048), std::vector<uint8_t>(8, 0));
+    int32_t body[4] = { 2, 0, 5, 1 }, dec[4] = { 1, 0, 0, 0 };
+    RadRouting r{};
+    r.n_expert = 4;
+    r.top_k = 2;
+    /* step 6 (a decode pass between the body's segments) first, then the body's segment of step 5 */
+    m.issued(5, 0, 1, 0, 900, tier_of);
+    m.issued(6, 0, 1, 1, 1, tier_of);
+    r.expert_count = dec;
+    CHECK_OK(f.step(1, 6, [&](Ctx& c) { CHECK_OK(c.route_report(0, &r)); }));
+    m.ran(6, 0, false);
+    int seen = -1, normal = 0;
+    for (int spin = 0; spin < 1000000 && seen < 6; ++spin) {
+        for (int b; (b = f.ctx.next_histogram(0, seen, 7)) >= 0;) {
+            const int st = f.ctx.last_histogram_step(0, b);
+            m.credit(0, st, f.ctx.last_histogram(0, b), 4, f.ctx.last_histogram_reports(0, b), 7, tier_of);
+            seen = st;
+            f.ctx.mark_credited(0, b);
+            ++normal;
+        }
+        if (seen < 6) std::this_thread::yield();
+    }
+    REQUIRE_EQ(seen, 6);
+    r.expert_count = body;
+    CHECK_OK(f.step(900, 5, [&](Ctx& c) { CHECK_OK(c.route_report(0, &r)); }));   /* the older step lands now */
+    m.ran(5, 0, false);
+    const int b5 = ((5 % rad::kRouteBanks) + rad::kRouteBanks) % rad::kRouteBanks;
+    bool landed = false;
+    for (int spin = 0; spin < 1000000 && !landed; ++spin) { landed = f.ctx.histogram_landed(b5); if (!landed) std::this_thread::yield(); }
+    REQUIRE(landed);
+    CHECK_EQ(f.ctx.last_histogram_step(0, b5), 5);
+    CHECK(!f.ctx.histogram_credited(0, b5));
+    CHECK_EQ(f.ctx.next_histogram(0, seen, 8), -1);   /* the drain's order never returns it */
+    /* the late scan (Engine::tiering_dispatch under the miss log) */
+    int late = 0;
+    for (int b = 0; b < rad::kRouteBanks; ++b) {
+        const int sb = f.ctx.last_histogram_step(0, b);
+        if (sb < 0 || sb > seen || sb >= 8 || f.ctx.histogram_credited(0, b) || !f.ctx.histogram_landed(b)) continue;
+        m.credit(0, sb, f.ctx.last_histogram(0, b), 4, f.ctx.last_histogram_reports(0, b), 8, tier_of);
+        f.ctx.mark_credited(0, b);
+        ++late;
+    }
+    CHECK_EQ(late, 1);
+    CHECK(f.ctx.histogram_credited(0, b5));
+    CHECK(f.ctx.histogram_credited(0, -1));   /* out of range reads as credited (the scan skips it) */
+    CHECK(!f.ctx.histogram_landed(rad::kRouteBanks));
+    m.end_drain();
+    std::string out;
+    m.take(&out);
+    CHECK(out.find("\n5 prefill 0 900 1 ") != std::string::npos || out.rfind("5 prefill 0 900 1 ", 0) == 0);   /* the body's line */
+    CHECK(out.find("6 decode 0 1 1 ") != std::string::npos);
+    CHECK(out.find(" 3 2 1 0 1 ") != std::string::npos);   /* the body's live 3: vram 2, host 1 (unit 2), zc 1 */
+    CHECK_EQ(normal, 1);
+    CHECK_EQ(f.ctx.route_dropped(), (uint64_t)0);
+}
+
 /* Every event the context creates at bind is one Ctx::shutdown destroys: the routing ring holds
  * one per bank, not two. */
 TEST(shutdown_destroys_every_event_the_context_created) {

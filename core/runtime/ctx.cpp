@@ -857,6 +857,16 @@ void Ctx::mark_credited(int layer, int bank) {
     route_[(size_t)layer].credited[bank] = true;
 }
 
+bool Ctx::histogram_credited(int layer, int bank) const {
+    if (layer < 0 || (size_t)layer >= route_.size() || bank < 0 || bank >= kRouteBanks) return true;
+    return route_[(size_t)layer].credited[bank];
+}
+
+bool Ctx::histogram_landed(int bank) const {
+    if (bank < 0 || bank >= kRouteBanks) return false;
+    return route_done_[bank] && rad_event_query(route_done_[bank]) == 1;
+}
+
 /* The oldest landed bank in (after_step, before_step) for this layer, or -1.
  *
  * Oldest first, because the heat engine decays a layer's plane on every observation and must see
