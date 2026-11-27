@@ -3425,6 +3425,29 @@ TEST(lever_flh_holds_only_a_fel_pass_s_unarmed_segments_and_changes_no_fel_flag)
     CHECK(!rad::flh_hold(-1, true, false));
 }
 
+/* Lever TBA (tp8 loop R115, PREFILL round 115): pp_prb_x + 8192 -- the leader's TFL back waits for the fill's tail to have RUN (its card
+ * marks), not only to have been issued. The bit is no FEL / FLH flag; without it the back goes once the tail is issued (today); with
+ * it only when the marks are done too; a forced back (an entry, an aborted prompt, 3 s idle) goes regardless. */
+TEST(lever_tba_the_tail_fill_back_waits_for_its_tail_to_run_only_with_the_bit) {
+    CHECK_EQ(rad::kPrbXTba, 8192);
+    for (int v : { 24, 27, 59, 571, 1915, 6011 }) {
+        CHECK(!rad::tba_on(v));
+        CHECK(rad::tba_on(v + 8192));
+        CHECK_EQ(rad::fel_mode(0, v + 8192), rad::fel_mode(0, v));
+        CHECK_EQ(rad::flh_hold(v + 8192, true, false), rad::flh_hold(v, true, false));
+    }
+    CHECK(!rad::tba_on(0));
+    CHECK(!rad::tba_on(-1));
+    using rad::tba_back_ready;
+    CHECK(tba_back_ready(false, false, true, false));     /* today: issued is enough */
+    CHECK(!tba_back_ready(false, false, false, false));   /* not issued: never (but forced) */
+    CHECK(!tba_back_ready(true, false, true, false));     /* TBA: issued, not run yet */
+    CHECK(tba_back_ready(true, false, true, true));       /* run */
+    CHECK(!tba_back_ready(true, false, false, true));
+    CHECK(tba_back_ready(true, true, false, false));      /* forced */
+    CHECK(tba_back_ready(false, true, false, false));
+}
+
 /* Lever FRL (tp8 loop R114, PREFILL round 114): FEL's leave rolled over the last pass's body. The flag (pp_prb_x 1024, with 64), the
  * parts (the body cut at the declared boundaries inside it, then the cone), and on a PRB rig with a two-layer body the rolling leave
  * itself: the entry, then behind each body layer's 'segment' (compute work in flight) that layer's body units leave by address and

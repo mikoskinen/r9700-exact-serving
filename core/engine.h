@@ -570,6 +570,11 @@ private:
     int        tfl_step_ = -1;            /* the step whose tail issue swaps the fill back; -1 = no fill out */
     uint64_t   tfl_ns_ = 0;               /* when the fill went out (an idle tick 3 s later swaps it back: an aborted prompt) */
     bool       tfl_tail_ = false;         /* that step's tail is issued: the next release / idle tick swaps the fill back */
+    /* lever TBA (tp8 loop R115, pp_prb_x + 8192): the fill's tail's card events (one a rank, recorded at its issue) and whether
+     * they are live; releases / idle ticks the back waited for them; the run's sums */
+    std::vector<RadEvent> tba_ev_;
+    bool       tba_live_ = false;
+    int64_t    tba_defer_ = 0, tba_backs_ = 0, tba_defer_sum_ = 0;
     struct TflAcc { int64_t fills = 0, backs = 0, units_in = 0, units_back = 0, bytes_in = 0, bytes_back = 0; } tfl_acc_;
     int        prb_tail_issued(const RadBatch* b);
     int        tfl_back(const char* why);

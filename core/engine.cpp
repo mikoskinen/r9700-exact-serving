@@ -321,6 +321,10 @@ Engine::~Engine() {
     for (auto& r : ranks_)
         if (RadStream s = r->mover.transfer_stream()) (void)rad_stream_sync(s);
     for (auto& r : ranks_) r->ctx.shutdown();
+    /* lever TBA (tp8 loop R115): its marks, once the compute streams are drained */
+    for (size_t i = 0; i < tba_ev_.size(); ++i)
+        if (tba_ev_[i] && i < ranks_.size() && rad_dev_set(ranks_[i]->device) >= 0) rad_event_destroy(tba_ev_[i]);
+    tba_ev_.clear();
     /* The streamed groups' host mirrors are pinned outside every pool; freed after the contexts,
      * since a pass reads them. Safe after a failed bring-up. */
     for (auto& r : ranks_) r->kv.free_stream(rad_device_allocator());
@@ -5594,6 +5598,7 @@ int Engine::prb_leave(const char* why, int fill_step) {
         tfl_acc_.units_in += n_fill;
         tfl_step_ = n_fill > 0 || n_fout > 0 ? fill_step : -1;
         tfl_tail_ = false;
+        tba_live_ = false;   /* lever TBA: marks only behind this fill's tail */
         tfl_ns_ = now;
         RAD_INFO("lever TFL: %lld units of layers >= %d filled in with that leave's copies (of %lld pooled, not victims), %lld "
                  "coldest resident body units dropped for them, over all ranks; back behind step %d's tail; so far %lld fills, "
@@ -5661,6 +5666,15 @@ int Engine::tfl_back(const char* why) {
              "%lld body units restored (%s); issued in %.2f ms; so far %lld fills, %lld backs (tp8 loop P134)", why, tfl_step_,
              (double)(t0 - tfl_ns_) * 1e-9, (long long)n_out, (long long)n_in, humanb(nb).c_str(),
              (double)(rad_mono_ns() - t0) * 1e-6, (long long)tfl_acc_.fills, (long long)tfl_acc_.backs);
+    if (tba_live_) {   /* lever TBA (tp8 loop R115) */
+        ++tba_backs_;
+        tba_defer_sum_ += tba_defer_;
+        RAD_INFO("lever TBA (pp_prb_x + 8192, tp8 loop R115): that back went after the fill's tail had run on every rank's card; %lld "
+                 "release / idle tick(s) waited for it; so far %lld backs, %lld waits", (long long)tba_defer_, (long long)tba_backs_,
+                 (long long)tba_defer_sum_);
+    }
+    tba_live_ = false;
+    tba_defer_ = 0;
     tfl_step_ = -1;
     tfl_tail_ = false;
     prb_copy_what_ = "tail fill's back";
@@ -5670,7 +5684,24 @@ int Engine::tfl_back(const char* why) {
 /* Lever TFL (leader): from lane_tail_issue once the ranks have issued a tail (every rank parked again): the fill's tail is out,
  * so the next release (its gate behind this tail's kernels) or idle tick may swap the fill back. */
 int Engine::prb_tail_issued(const RadBatch* b) {
-    if (b && tfl_back_at_tail(tfl_step_, b->draft_pass, b->step)) tfl_tail_ = true;
+    if (b && tfl_back_at_tail(tfl_step_, b->draft_pass, b->step)) {
+        tfl_tail_ = true;
+        /* lever TBA (tp8 loop R115, pp_prb_x + 8192): a mark behind this tail's kernels on every rank's compute stream */
+        tba_live_ = false;
+        if (!pp_follower() && tba_on(fn4::pp_prb_x())) {
+            if (tba_ev_.size() != ranks_.size()) tba_ev_.assign(ranks_.size(), nullptr);
+            bool ok = true;
+            for (size_t i = 0; i < ranks_.size() && ok; ++i) {
+                Rank& r = *ranks_[i];
+                if (rad_dev_set(r.device) < 0) return RAD_E_DEVICE;
+                if (!tba_ev_[i] && rad_event_create(&tba_ev_[i]) < 0) tba_ev_[i] = nullptr;
+                ok = tba_ev_[i] && rad_event_record(tba_ev_[i], r.ctx.stream()) >= 0;
+            }
+            if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+            tba_live_ = ok;   /* no mark: the back goes as without TBA */
+            tba_defer_ = 0;
+        }
+    }
     return RAD_OK;
 }
 
@@ -5678,6 +5709,15 @@ int Engine::prb_tail_issued(const RadBatch* b) {
  * read (the back's swap would replace its marks), or 2 s after the fill without it. */
 int Engine::tfl_tick(bool force, const char* why) {
     if (tfl_step_ < 0 || (!force && !tfl_tail_)) return RAD_OK;
+    /* lever TBA (tp8 loop R115): with its marks live, not before the fill's tail has run on every rank's card */
+    if (tba_live_) {
+        bool ran = true;
+        for (RadEvent e : tba_ev_) ran = ran && (!e || rad_event_query(e) == 1);
+        if (!tba_back_ready(true, force, tfl_tail_, ran)) {
+            ++tba_defer_;
+            return RAD_OK;
+        }
+    }
     prb_copy_line();
     if (!force && prb_copy_what_ && rad_mono_ns() - tfl_ns_ < 2000000000ull) return RAD_OK;
     return tfl_back(why);

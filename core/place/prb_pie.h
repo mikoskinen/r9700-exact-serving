@@ -142,6 +142,21 @@ constexpr int kPrbXFrlArm = 2048;
  * the same copies, the same collectives, the same bytes). The follower's own. */
 constexpr int kPrbXFlh = 4096;
 inline bool flh_hold(int prb_x, bool fel_pass, bool armed) { return prb_x > 0 && (prb_x & kPrbXFlh) != 0 && fel_pass && !armed; }
+/* Lever TBA (tp8 loop R115, PREFILL round 115): + 8192 -- the LEADER's TFL back waits until the fill's tail has RUN on every rank's
+ * card (an event recorded behind that tail's kernels at its issue, queried at each release / idle tick), not only until it was
+ * issued. Measured premise (START 75 mx75-frl, FINDINGS PREFILL NOTE 03:02 (3); START 60): in every 64k / 130k cold after a start's
+ * first block the last tail's layers 32-39 took 372-403 ms against 66 ms (op f 33-58 vs 3.5-5.8 ms a layer, every op ~2x; XO's
+ * routed-pooled counter +~1,400 units a rank a drifted tail = the fill's ~1,459), and the back's line said '0.9 s after the leave'
+ * while that tail ended ~1.3 s after it (A1, fast: back ~0.94 s = the tail's end): the back -- and the heat swaps it unblocks --
+ * ran while the fill's tail still waited for its X2. Placement / order only (rule A: the back's copies are gated behind the
+ * compute stream either way). The leader's own; a follower ignores it. */
+constexpr int kPrbXTba = 8192;
+inline bool tba_on(int prb_x) { return prb_x > 0 && (prb_x & kPrbXTba) != 0; }
+/* Whether the back may go now: `tail_issued` (the fill's tail issued), with TBA also `tail_ran` (its card event done on every rank);
+ * `force` (an entry, an aborted prompt, 3 s idle) goes regardless. */
+inline bool tba_back_ready(bool tba, bool force, bool tail_issued, bool tail_ran) {
+    return force || (tail_issued && (!tba || tail_ran));
+}
 /* fel_mode's flags */
 constexpr int kFelOn = 1, kFelFill = 2, kFelArmed = 4, kFelRoll = 8, kFelConeArm = 16;
 
