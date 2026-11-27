@@ -16,8 +16,9 @@
  *            `dtype` only) for every served gather shape and every row count up to its bound; the slot (in words) is
  *            at least the f32 instance's. Controls that must differ: the call WITHOUT the view (the bf16 instance's
  *            element size for an f32 call) moves half the words; the view off a non-shared instance changes nothing.
- * The fused all-reduce + norm rows (ar_mhc_post_collapse_*, the hc writes) are not in the host declare (libref declares
- * the unfused pair); their key is {bf16, M x n} through ar_mn_acquire, which the Keys cases cover by value.
+ * The fused all-reduce + norm rows are not in the host declare (libref declares the unfused pair); the tables below add
+ * them at the cards' bands (mx167-c31m's resolve_bands: ar_mhc_post_collapse_rmsnorm M <= 192, its _w1k form M <= 64 =
+ * the MoE gather's key; the Engram E2 / FCS-part gathers at 64 rows under CP64).
  */
 #include "rad_test.h"
 
@@ -68,7 +69,8 @@ const std::vector<Op> kFollower = {
     { "all_gather_rows bf16 row 512 bound kN", 0, kN, 0, 1 },
     { "all_gather_rows bf16 row 32 bound kN", 0, kN, 0, 1 },
     { "all_gather_rows f32 row 1024 bound kN/2 (-> bf16 kN)", 0, kN, 0, 1 },
-    { "all_gather bf16 row 6400 (Engram E2)", 0, 307200, 1, 1 },
+    { "all_gather bf16 row 6400 (Engram E2, 64 rows under CP64: the cards' band)", 0, 409600, 1, 1 },
+    { "ar_mhc_post_collapse_rmsnorm M<=192 n 5120 (21; the cards' fused form, not in the host declare)", 0, 192LL * 5120, 0, 21 },
     { "all_gather f32 sel (indexer split)", 2, 540672, 1, 1 },
     { "all_gather f32 keep (candidate split)", 2, 4329600, 1, 1 },
     { "all_gather f32 row 2048 (sampler pairs)", 2, 393216, 1, 1 },
@@ -87,11 +89,12 @@ const std::vector<Op> kLeader = {
     { "all_gather_rows bf16 row 512 bound kN", 0, kN, 0, 1 },
     { "all_gather_rows bf16 row 32 bound kN", 0, kN, 0, 1 },
     { "all_gather_rows f32 row 1024 bound kN/2 (-> bf16 kN)", 0, kN, 0, 1 },
-    { "all_gather bf16 row 6400 (Engram E2)", 0, 307200, 1, 1 },
+    { "all_gather bf16 row 6400 (Engram E2, 64 rows under CP64: the cards' band)", 0, 409600, 1, 1 },
+    { "ar_mhc_post_collapse_rmsnorm M<=192 n 5120 (19; the cards' fused form, not in the host declare)", 0, 192LL * 5120, 0, 19 },
     { "all_gather f32 sel (indexer split)", 2, 540672, 1, 1 },
     { "all_reduce bf16 wire 1 (drafter, 5)", 0, 819200, 0, 5 },
     { "all_reduce bf16 wire 1 (drafter, 3)", 0, kN, 0, 3 },
-    { "all_gather bf16 row 1280 (FCS part)", 0, 61440, 1, 1 },
+    { "all_gather bf16 row 1280 (FCS part, 64 rows under CP64)", 0, 81920, 1, 1 },
     { "all_gather f32 row 32 (walk keys, 3)", 2, 5120, 1, 3 },
     { "all_gather f32 row 2048 (sampler pairs)", 2, 393216, 1, 1 },
     { "all_gather f32 row 44 (logprobs)", 2, 8448, 1, 1 },
