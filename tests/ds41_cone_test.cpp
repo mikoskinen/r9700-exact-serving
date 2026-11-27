@@ -1348,4 +1348,32 @@ TEST(pf_ops3_moe_stages_split_f_and_fold_the_same) {
         CHECK(has(sl[0], "2 prompts under 8192 rows (2200 rows): ms a 1k rows by layer: pre 0.00, 3 26.50; layers sum 26.50"));
         CHECK(has(sl[1], "3 [in 0.50 n 1.00 q 2.00 a 2.00 r 1.50 f 1.00 o 1.00 p 4.00 m 1.00 h 1.50 g 3.00 u 4.00 v 0.50 w 3.00 x 0.50]"));
     }
+    /* the host issue times (set by PF_OPS=3 only): one more line a prompt / summary, the per-layer and ops lines unchanged; a
+     * record without them (host_ms < 0, levels <= 2) adds nothing (the sizes above) */
+    auto timed = [&](int64_t pos0, int64_t rows, float host, float moe) {
+        Rec r = pass(pos0, rows, 3);
+        r.host_ms = host;
+        r.host_moe_ms = moe;
+        return r;
+    };
+    Acc th(4096, 128);
+    const int64_t Q[4] = { 0, 2000, 4000, 6000 };
+    for (int i = 0; i < 4; ++i) CHECK(th.add(timed(Q[i], 2000, 10.0f, 4.0f)).empty());
+    const std::vector<std::string> tl = th.flush();
+    CHECK_EQ(tl.size(), (size_t)5);
+    if (tl.size() == 5 && lines[3].size() == 4) {
+        for (int i = 0; i < 4; ++i) CHECK_EQ(tl[i], lines[3][i]);
+        /* 4 records x 2000 rows: issue 40 ms = 5.00 a 1k rows, MoE 16 ms = 2.00, card (0.5 + 26) x 2 x 4 = 212 ms = 26.50 */
+        CHECK(has(tl[4], "prompt of 8000 rows, host (RADIANCE_DS41_PF_OPS=3): 4 records, the calls' issue 5.00 ms a 1k rows (the MoE "
+                         "sections 2.00), their card time 26.50 ms a 1k rows (40.0 / 212.0 ms in all)"));
+    }
+    Acc ts(8192, 2);
+    CHECK(ts.add(timed(0, 1000, 30.0f, 20.0f)).empty());
+    CHECK(ts.flush().empty());
+    CHECK(ts.add(timed(0, 1000, 10.0f, 4.0f)).empty());
+    const std::vector<std::string> tsl = ts.flush();
+    CHECK_EQ(tsl.size(), (size_t)3);
+    if (tsl.size() == 3)
+        CHECK(has(tsl[2], "2 prompts under 8192 rows, host (RADIANCE_DS41_PF_OPS=3): 2 records, the calls' issue 20.00 ms a 1k rows "
+                          "(the MoE sections 12.00), their card time 26.50 ms a 1k rows (40.0 / 53.0 ms in all)"));
 }

@@ -74,6 +74,9 @@ struct Rec {
     float pre_ms = 0.0f;
     std::vector<std::pair<int, float>> lms;   /* (layer, ms) in issue order */
     std::vector<std::pair<int, int64_t>> lrows;   /* P42 step 2 (PF_OPS): (layer, the rows it ran after lever PSK's cut) */
+    /* tp8 loop D167 (PF_OPS=3): the host's wall time issuing this record's call (step_bi on its rank's thread) and, of it, the
+     * layers' MoE sections; < 0 = not timed (PF_OPS < 3) */
+    float host_ms = -1.0f, host_moe_ms = 0.0f;
 };
 
 /* ms by layer summed over records, and the rows each layer ran in them (a layer's rows counted once a record) */
@@ -81,19 +84,36 @@ struct Sums {
     std::map<int, double> ms;
     std::map<int, int64_t> rows;
     std::map<int, int64_t> lrows;   /* P42 step 2: by layer, the rows it ran (summed over the records that told it) */
+    /* tp8 loop D167: the timed records' host issue ms, of it the MoE sections', their card ms (pre + layers) and rows */
+    double host = 0.0, host_moe = 0.0, host_card = 0.0;
+    int64_t host_rows = 0, host_n = 0;
     void add(const Rec& r) {
         ms[kPre] += r.pre_ms;
         rows[kPre] += r.rows;
+        double card = r.pre_ms;
         for (const auto& p : r.lms) {
             ms[p.first] += p.second;
             rows[p.first] += r.rows;
+            card += p.second;
         }
         for (const auto& p : r.lrows) lrows[p.first] += p.second;
+        if (r.host_ms >= 0.0f) {
+            host += r.host_ms;
+            host_moe += r.host_moe_ms;
+            host_card += card;
+            host_rows += r.rows;
+            ++host_n;
+        }
     }
     void add(const Sums& o) {
         for (const auto& p : o.ms) ms[p.first] += p.second;
         for (const auto& p : o.rows) rows[p.first] += p.second;
         for (const auto& p : o.lrows) lrows[p.first] += p.second;
+        host += o.host;
+        host_moe += o.host_moe;
+        host_card += o.host_card;
+        host_rows += o.host_rows;
+        host_n += o.host_n;
     }
     double total() const {
         double t = 0;
@@ -146,6 +166,8 @@ public:
         f.rows = r.rows;
         f.pre_ms = r.pre_ms;
         f.lrows = r.lrows;
+        f.host_ms = r.host_ms;   /* tp8 loop D167 */
+        f.host_moe_ms = r.host_moe_ms;
         for (const auto& p : r.lms) {
             int id = p.first;
             if (is_sub(id)) {
@@ -189,6 +211,10 @@ public:
                     std::snprintf(b, sizeof b, "%lld prompts under %lld rows, ops (RADIANCE_DS41_PF_OPS): ms a 1k rows by layer: ",
                                   (long long)small_n_, (long long)min_rows_);
                     out.push_back(std::string(b) + ops_line(&small_ops_, nullptr, true));
+                }
+                if (small_.host_n > 0) {   /* tp8 loop D167 (PF_OPS=3) */
+                    std::snprintf(b, sizeof b, "%lld prompts under %lld rows, ", (long long)small_n_, (long long)min_rows_);
+                    out.push_back(std::string(b) + host_line(small_));
                 }
             }
             recs_.clear();
@@ -244,9 +270,27 @@ public:
                 out.push_back(std::string(b) + ops_line(&o1, &o2, false));
             }
         }
+        {   /* tp8 loop D167 (PF_OPS=3): every record of the prompt */
+            Sums all;
+            for (const Rec& r : recs_) all.add(r);
+            if (all.host_n > 0) {
+                std::snprintf(b, sizeof b, "prompt of %lld rows, ", (long long)rows);
+                out.push_back(std::string(b) + host_line(all));
+            }
+        }
         recs_.clear();
         ops_.clear();
         return out;
+    }
+    /* tp8 loop D167: "host (RADIANCE_DS41_PF_OPS=3): N records, the calls' issue X ms a 1k rows (the MoE sections Y), their
+     * card time Z ms a 1k rows" -- host above card = the issue holds the card back; far below = the card's own time */
+    static std::string host_line(const Sums& s) {
+        char b[320];
+        const double k = s.host_rows > 0 ? 1000.0 / (double)s.host_rows : 0.0;
+        std::snprintf(b, sizeof b, "host (RADIANCE_DS41_PF_OPS=3): %lld records, the calls' issue %.2f ms a 1k rows (the MoE sections "
+                                   "%.2f), their card time %.2f ms a 1k rows (%.1f / %.1f ms in all)",
+                      (long long)s.host_n, s.host * k, s.host_moe * k, s.host_card * k, s.host, s.host_card);
+        return b;
     }
 
     /* P42 step 2: one record set's (or two's: a / b) ops by layer -- "L [rx v, in v, e v, n v, ...]" in layer order, then
