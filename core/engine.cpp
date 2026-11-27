@@ -1074,12 +1074,27 @@ void Engine::fn4_apply_changes(const int* sw) {
                 fn4::note_sched(fn4::kPlaceSwapLent, on);
             }
             if (sw[fn4::kHeatMinGainX100] != fn4::kNoChange) {
+                /* tp8 loop D170 (lever PHG): M + 100000 x P -- M the guard's min_gain x 100 (as before), P the dual heat's
+                 * prefill gain x 100 (0 = the start's); both read by every rank's next step() / credit */
+                const int raw = sw[fn4::kHeatMinGainX100];
                 if (swl_capable_) {
-                    const int v = std::min(std::max(sw[fn4::kHeatMinGainX100], 0), kHeatMinGainX100Max);
+                    const int v = std::min(std::max(fn4::heat_min_gain_part(raw), 0), kHeatMinGainX100Max);
+                    const int p = std::min(std::max(fn4::heat_prefill_gain_part(raw), 0), fn4::kHeatPgMax);
+                    const int was = (int)ranks_[0]->heat.prefill_gain_set_x100();
                     for (auto& r : ranks_)
-                        if (r->heat.enabled()) r->heat.set_min_gain(heat_x100(v));
+                        if (r->heat.enabled()) {
+                            r->heat.set_min_gain(heat_x100(v));
+                            r->heat.set_prefill_gain_x100(p);
+                        }
+                    if (p != was && ranks_[0]->heat.enabled())
+                        RAD_INFO("lever PHG (fn4 heat_min_gain_x100 %d, tp8 loop D170): the heat engines' prefill gain is now %.2f "
+                                 "(%s; dual heat %s), min_gain %.2f -- placement only", raw,
+                                 (double)ranks_[0]->heat.prefill_gain(), p > 0 ? "P / 100" : "the start's",
+                                 ranks_[0]->heat.dual() ? "on" : "OFF: no prefill heat, nothing reads it",
+                                 (double)ranks_[0]->heat.min_gain());
                 }
-                fn4::note_sched(fn4::kHeatMinGainX100, (int)ranks_[0]->heat.min_gain_x100());
+                fn4::note_sched(fn4::kHeatMinGainX100, (int)ranks_[0]->heat.min_gain_x100() +
+                                                       fn4::kHeatPgStride * (int)ranks_[0]->heat.prefill_gain_set_x100());
             }
             if (sw[fn4::kHeatHystX100] != fn4::kNoChange) {
                 if (swl_capable_) {

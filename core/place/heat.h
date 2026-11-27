@@ -435,6 +435,20 @@ public:
     }
     float min_gain() const { return params_.min_gain; }
     float hysteresis() const { return params_.hysteresis; }
+    /* ---- lever PHG (tp8 loop D170, DECODE round 133; fn4 heat_min_gain_x100 + 100000 x P): the dual heat's prefill gain ----
+     *
+     * observe_dual() reads HeatParams::prefill_gain afresh at every credit (a prompt row's credit to the prefill heat is
+     * w x pshare x prefill_gain), so a change made between steps (every rank thread parked) takes the next credited
+     * histogram; the heats already held keep their values. P 1 .. 100 sets the gain to P / 100; P 0 puts back the gain init()
+     * found (RADIANCE_HEAT_PREFILL_GAIN, else 1.0). Only the ranking moves: which units are promoted / demoted, never a
+     * kernel's bytes. A single-heat engine (no prefill decay) has no prefill heat and the set changes nothing it reads. */
+    void set_prefill_gain_x100(int p) {
+        pg_x100_ = p > 0 ? p : 0;
+        params_.prefill_gain = p > 0 ? (float)p / 100.0f : pg_start_;
+    }
+    /* P as last set (0 = init()'s gain), for any thread; the gain the next credit uses. */
+    int64_t prefill_gain_set_x100() const { return pg_x100_; }
+    float prefill_gain() const { return params_.prefill_gain; }
     /* For any thread: min_gain and hysteresis in hundredths, as last set (init or the setters). */
     int64_t min_gain_x100() const { return guard_x100_[0]; }
     int64_t hysteresis_x100() const { return guard_x100_[1]; }
@@ -459,6 +473,8 @@ public:
 private:
     HeatParams params_;
     Relaxed<int64_t> guard_x100_[2];   /* lever L2: min_gain, hysteresis x 100 (set_min_gain / set_hysteresis) */
+    Relaxed<int64_t> pg_x100_;         /* lever PHG: the prefill gain's P as last set (0 = pg_start_) */
+    float      pg_start_ = 1.0f;       /* lever PHG: HeatParams::prefill_gain as init() found it */
     bool       enabled_ = false;
     int32_t    n_layer_ = 0;
     HeatCounters stats_;
