@@ -3271,6 +3271,103 @@ TEST(lever_prb_copy_line_says_when_the_copies_started_after_the_gate) {
     rad_dev_free(qc, RAD_MEM_DEVICE);
 }
 
+/* Lever PSS (tp8 loop R116, fn4 pp_prb_x bit 8192): a PRB swap copies on a transfer stream of its own. (1) Behind a long copy queued on
+ * the shared transfer stream it starts at its gate (the same swap without PSS waits that copy's length: the test above); (2) the shared
+ * stream waits on its end: syncing the shared stream alone finds the swap's copies landed, and a write into a slot the swap filled,
+ * issued on the shared stream right after it, lands after the swap's copy;
+ * (3) a PSS swap after a shared-stream swap whose copies are still queued waits for them: it drops that swap's units and refills their
+ * slots, and every unit's bytes stay right. The same units move as without PSS (the residency at the end is the one the swaps found). */
+TEST(lever_pss_a_prb_swap_on_its_own_stream_skips_the_queue_and_keeps_the_order) {
+    PrbRig r;
+    REQUIRE(r.plan.dynamic);
+    CHECK_OK(r.build());
+    REQUIRE(r.m.prb_keep());
+    const std::vector<uint8_t> before = r.resident();
+    std::vector<int32_t> body_pooled, other_res;
+    for (int32_t u : r.units) {
+        const MoveUnit& mu = r.plan.units[(size_t)u];
+        if (mu.layer < PrbRig::kB && r.m.prb_pooled(u)) body_pooled.push_back(u);
+        if (mu.layer >= PrbRig::kB && r.m.prb_resident(u)) other_res.push_back(u);
+    }
+    REQUIRE(body_pooled.size() >= 2);
+    REQUIRE(other_res.size() >= body_pooled.size());
+    std::vector<int32_t> out(other_res.begin(), other_res.begin() + (ptrdiff_t)body_pooled.size());
+    const int64_t qb = 384 * MiB;
+    void* qa = rad_dev_alloc(qb, RAD_MEM_DEVICE);
+    void* qc = rad_dev_alloc(qb, RAD_MEM_DEVICE);
+    REQUIRE(qa && qc);
+    RadEvent q0 = nullptr, q1 = nullptr;
+    REQUIRE(rad_event_create_local(&q0) == 0 && rad_event_create_local(&q1) == 0);
+    int64_t placed = 0, bytes = 0, cb = -1;
+    float ms = -1.0f, qms = -1.0f;
+    /* (1) behind the queued copy, with PSS: the swap does not wait for it */
+    CHECK(r.m.prb_swap_stream() == nullptr);   /* made at the first PSS swap */
+    rad_stream_sync(r.compute);
+    CHECK_OK(rad_event_record(q0, r.m.transfer_stream()));
+    CHECK_OK(rad_memcpy_async(qc, qa, qb, r.m.transfer_stream()));
+    CHECK_OK(rad_event_record(q1, r.m.transfer_stream()));
+    r.m.prb_own_stream(true);
+    CHECK_OK(r.m.prompt_swap(body_pooled, out, &r.h, &placed, &bytes));
+    CHECK_EQ(placed, (int64_t)body_pooled.size());
+    REQUIRE(r.m.prb_swap_stream() != nullptr);
+    rad_stream_sync(r.m.prb_swap_stream());
+    float st_mid = -1.0f;
+    {
+        /* the swap's own copies have landed while the queued copy may still run: read the line as soon as its marks pass */
+        int got = 0;
+        for (Deadline dl; !dl.passed() && got == 0;) got = r.m.prb_copy_time(&ms, &cb, &st_mid);
+        CHECK_EQ(got, 1);
+    }
+    rad_stream_sync(r.compute);
+    rad_stream_sync(r.m.transfer_stream());
+    CHECK_OK(rad_event_elapsed_ms(q0, q1, &qms));
+    CHECK(qms > 0.0f);
+    CHECK(st_mid >= 0.0f);
+    CHECK(st_mid < 0.5f * qms);   /* not behind the queued copy */
+    CHECK(r.m.prb_copy_pss());
+    CHECK_EQ(cb, bytes);
+    CHECK(r.bytes_ok());
+    CHECK(r.disjoint());
+    r.m.prb_settle();
+    /* (2) the shared stream is ordered behind the swap: a write into the last unit the swap placed, issued on the shared stream right
+     *     after the swap, is the bytes that stay (then the unit's own bytes are put back for the rest of the test) */
+    std::vector<int32_t> back(out.begin(), out.end());
+    CHECK_OK(r.m.prompt_swap(back, body_pooled, &r.h, &placed, &bytes));   /* PSS still on: the victims come back */
+    CHECK_EQ(placed, (int64_t)back.size());
+    rad_stream_sync(r.m.transfer_stream());   /* the shared stream alone: it waited on the swap's end, so every copy has landed */
+    for (int32_t u : back) CHECK(std::memcmp(r.addr(u), r.want[(size_t)u].data(), r.want[(size_t)u].size()) == 0);
+    const int32_t last = back.back();
+    const int64_t lb = r.plan.units[(size_t)last].bytes;
+    std::vector<uint8_t> junk((size_t)lb, 0xA5);
+    char* slot = r.addr(last);
+    CHECK_OK(rad_memcpy_async(slot, junk.data(), lb, r.m.transfer_stream()));
+    rad_stream_sync(r.m.transfer_stream());
+    rad_stream_sync(r.m.prb_swap_stream());
+    CHECK(std::memcmp(slot, junk.data(), (size_t)lb) == 0);   /* the shared stream's write landed after the swap's copy */
+    CHECK_OK(rad_memcpy_async(slot, r.want[(size_t)last].data(), lb, r.compute));
+    rad_stream_sync(r.compute);
+    CHECK(r.bytes_ok());
+    r.m.prb_settle();
+    /* (3) a shared-stream swap queued behind the long copy, then a PSS swap that drops its units and refills their slots */
+    rad_stream_sync(r.compute);
+    CHECK_OK(rad_memcpy_async(qc, qa, qb, r.m.transfer_stream()));
+    r.m.prb_own_stream(false);
+    CHECK_OK(r.m.prompt_swap(body_pooled, out, &r.h, &placed, &bytes));   /* its copies wait behind the long copy */
+    CHECK_EQ(placed, (int64_t)body_pooled.size());
+    r.m.prb_own_stream(true);
+    CHECK_OK(r.m.prompt_swap(out, body_pooled, &r.h, &placed, &bytes));   /* drops them, the victims take their slots back */
+    CHECK_EQ(placed, (int64_t)out.size());
+    CHECK(r.bytes_ok());   /* the earlier swap's late copies did not land over the later one's */
+    CHECK(r.disjoint());
+    r.m.prb_settle();
+    CHECK(r.resident() == before);
+    r.m.prb_own_stream(false);
+    rad_event_destroy(q0);
+    rad_event_destroy(q1);
+    rad_dev_free(qa, RAD_MEM_DEVICE);
+    rad_dev_free(qc, RAD_MEM_DEVICE);
+}
+
 /* Lever PIE (tp8 loop P132, PREFILL round 111): the body enters while the leader is idle, the next head release adopts it
  * with a top-up -- the body units that left the card since (on the pair: the arena's recall of its lent slots) -- and the
  * prompt's leave restores the residency the idle entry found; or the next step is not a long prompt's body pass and the
@@ -3740,11 +3837,12 @@ TEST(lever_tfl_pick_takes_the_tail_by_layer_against_the_coldest_body_of_each_cla
  * (one swap: the victims and the fill in by layer, the entry's body and the fill's body units out); every unit of the non-body
  * layers on the card if the body has the room; then the back restores the residency the prompt found -- ten times over with
  * the compute stream busy across every swap, bytes and disjointness checked at each step. */
-TEST(lever_tfl_fill_at_the_leave_then_back_behind_the_tail_restores_the_residency) {
+static void tfl_fill_then_back(bool pss) {
     PrbRig r;
     REQUIRE(r.plan.dynamic);
     CHECK_OK(r.build());
     REQUIRE(r.m.prb_keep());
+    r.m.prb_own_stream(pss);   /* lever PSS (R116): the same swaps on PRB's own transfer stream */
     const std::vector<uint8_t> before = r.resident();
     int64_t res_before = 0;
     for (uint8_t v : before) res_before += v;
@@ -3829,7 +3927,11 @@ TEST(lever_tfl_fill_at_the_leave_then_back_behind_the_tail_restores_the_residenc
         r.m.prb_settle();
         CHECK(r.resident() == before);   /* the residency the prompt found */
     }
+    if (pss) CHECK(r.m.prb_swap_stream() != nullptr);
 }
+TEST(lever_tfl_fill_at_the_leave_then_back_behind_the_tail_restores_the_residency) { tfl_fill_then_back(false); }
+/* Lever PSS (R116): the same ten rounds with every swap on PRB's own transfer stream */
+TEST(lever_pss_tfl_fill_at_the_leave_then_back_restores_the_residency_on_its_own_stream) { tfl_fill_then_back(true); }
 
 /* Lever PWD (PREFILL TEAM 1126 build round 2): every weight of a unit prompt_swap moved names its layer's ONE
  * event, which the residency calls pass-stable (stable_serial nonzero); a second swap records again and the serial moves (so the

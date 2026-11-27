@@ -754,6 +754,16 @@ public:
      * marks have passed and the backend timed them (-1 once if it could not time them); a later swap before the read
      * replaces the marks. */
     int      prb_copy_time(float* ms, int64_t* bytes, float* start = nullptr);   /* 1 read, 0 not yet (or no swap to read), -1 landed but not timed */
+    /* Lever PSS (tp8 loop R116, fn4 pp_prb_x bit 8192, set by the engine before each swap; default off = today): prompt_swap copies on a
+     * transfer stream of its own (made at the first such swap) instead of the shared one. Ordering: the swap's stream waits on the
+     * compute-stream gate as before and on the end of the swap before it (whichever stream that one used); the shared stream waits on
+     * this swap's end, so every later move, stage list or loan copy is ordered behind it as today. What it skips: transfer work queued
+     * on the shared stream BEFORE the swap (the prefill stager's lists and their compute-progress waits, heat moves) -- none of which
+     * writes or reads a slot the swap frees or fills (a unit in flight is never dropped, the stager writes its own ring). */
+    void     prb_own_stream(bool on) { prb_own_ = on; }
+    bool     prb_own_stream() const { return prb_own_; }
+    RadStream prb_swap_stream() const { return prb_stream_; }   /* null until a PSS swap made it */
+    bool     prb_copy_pss() const { return prb_t_pss_; }          /* the swap prb_copy_time reads copied on PSS's stream */
     /* PREFILL round 116 (QUEUE R116 / P143): `start` (when given) = card ms from the compute stream's mark at the swap's gate to the
      * transfer stream's mark once the gate's wait passed, i.e. how long the copies waited behind earlier transfer-stream work after
      * the work they are ordered behind was done (~0: they started at the gate; -1: not timed). Marks only (one card-local event
@@ -1147,6 +1157,11 @@ private:
     RadEvent              prb_t0_ = nullptr, prb_t1_ = nullptr;   /* lever PIE: the last swap's copy marks */
     RadEvent              prb_tg_ = nullptr;   /* PREFILL r116: the compute stream's mark at the last swap's gate (prb_copy_time's start) */
     bool                  prb_tg_live_ = false;
+    bool                  prb_own_ = false;          /* lever PSS (R116): the next swaps copy on prb_stream_ */
+    RadStream             prb_stream_ = nullptr;     /* lever PSS's transfer stream, made at its first swap */
+    RadEvent              prb_end_ = nullptr;        /* the last swap's end on the stream it used (PSS orders the next swap and the shared stream on it) */
+    bool                  prb_end_live_ = false;
+    bool                  prb_t_pss_ = false;        /* the timed swap's copies went on prb_stream_ */
     int64_t               prb_t_bytes_ = 0;
     bool                  prb_t_live_ = false;
     bool                  prbw_on_ = false;    /* prefill15 T2 */

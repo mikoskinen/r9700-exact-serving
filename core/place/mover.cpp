@@ -81,6 +81,11 @@ Mover::~Mover() {
         rad_stream_sync(mover_);
         rad_stream_destroy(mover_);
     }
+    if (prb_stream_) {   /* lever PSS (R116): its copies and marks refer to the events and memory freed below */
+        rad_stream_sync(prb_stream_);
+        rad_stream_destroy(prb_stream_);
+    }
+    if (prb_end_) rad_event_destroy(prb_end_);
     for (Move& m : moves_) if (m.ev) rad_event_destroy(m.ev);
     for (RadEvent e : qev_) if (e) rad_event_destroy(e);
     for (RadEvent e : lead_) if (e) rad_event_destroy(e);
@@ -2599,10 +2604,19 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
     /* Freed slots are handed out last-first; keep the order the caller's victims came in (coldest first). */
     for (auto& f : freed) std::reverse(f.begin(), f.end());
     /* 2. The transfer stream waits for everything issued so far on the compute stream (which every kernel of a pass
-     *    joins), so no copy below lands in a slot a kernel issued before this call still reads. */
+     *    joins), so no copy below lands in a slot a kernel issued before this call still reads.
+     *    Lever PSS (tp8 loop R116, prb_own_stream): the copies go on a stream of their own, which also waits on the last swap's end
+     *    (so this swap's drops and fills are ordered behind that swap's copies whichever stream ran them); the shared stream waits
+     *    on this swap's end below. Off: the shared stream, as before. */
+    RadStream xs = mover_;
+    if (prb_own_) {
+        if (!prb_stream_) RAD_TRY(rad_stream_create(&prb_stream_, /*high_priority=*/0));
+        xs = prb_stream_;
+        if (prb_end_live_) RAD_TRY(rad_event_wait(xs, prb_end_));
+    }
     if (!prb_gate_) RAD_TRY(rad_event_create(&prb_gate_));
     RAD_TRY(rad_event_record(prb_gate_, compute_));
-    RAD_TRY(rad_event_wait(mover_, prb_gate_));
+    RAD_TRY(rad_event_wait(xs, prb_gate_));
     /* prefill15 T2 (RADIANCE_PP_PRB_WINDOW): card-local marks only -- the compute stream at the gate, the transfer stream once the
      * gate passed, after each layer's list and after the last; an earlier window not taken is dropped (its events destroyed). */
     PrbWin w2;
@@ -2614,13 +2628,13 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
     };
     if (prbw_on_) {
         w2.g = w2_mark(compute_);
-        w2.c0 = w2_mark(mover_);
+        w2.c0 = w2_mark(xs);
     }
     /* Lever PIE's copy line: a mark once the gate has passed (the copies may start), another after the last list. Timing
      * only; a backend that cannot make or time them leaves the line unread. */
     if (!prb_t0_ && rad_event_create_local(&prb_t0_) < 0) prb_t0_ = nullptr;
     if (!prb_t1_ && rad_event_create_local(&prb_t1_) < 0) prb_t1_ = nullptr;
-    const bool timed = prb_t0_ && prb_t1_ && rad_event_record(prb_t0_, mover_) >= 0;
+    const bool timed = prb_t0_ && prb_t1_ && rad_event_record(prb_t0_, xs) >= 0;
     prb_t_live_ = false;
     /* PREFILL round 116 (P143): the compute stream's mark at the gate, so the copy line can say how long the copies waited behind
      * earlier transfer-stream work once the gate had passed (a card-local mark beside the gate's record; nothing waits on it) */
@@ -2632,7 +2646,7 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
     int32_t cur = INT32_MIN;
     auto flush = [&]() -> int {
         if (group.empty()) return RAD_OK;
-        RAD_TRY(rad_memcpy_list_async(segs.data(), (int)segs.size(), RAD_COPY_YIELD, mover_));
+        RAD_TRY(rad_memcpy_list_async(segs.data(), (int)segs.size(), RAD_COPY_YIELD, xs));
         PrbLayerEv* ev = nullptr;
         for (PrbLayerEv& e : prb_ev_)
             if (!e.live) { ev = &e; break; }
@@ -2641,9 +2655,9 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
             ev = &prb_ev_.back();
             RAD_TRY(rad_event_create(&ev->ev));
         }
-        RAD_TRY(rad_event_record(ev->ev, mover_));
+        RAD_TRY(rad_event_record(ev->ev, xs));
         res_.stable_record(ev->ev);   /* lever PWD: recorded between passes only; the serial empties every lane's wait memo */
-        if (prbw_on_) w2.layers.push_back(PrbWinLayer{ cur, ev->ev, w2_mark(mover_) });   /* prefill15 T2 */
+        if (prbw_on_) w2.layers.push_back(PrbWinLayer{ cur, ev->ev, w2_mark(xs) });   /* prefill15 T2 */
         ev->live = true;
         ev->units.clear();
         for (const auto& g : group) {
@@ -2684,10 +2698,18 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
         ++stats_.promotions;
     }
     RAD_TRY(flush());
-    if (timed && n > 0 && rad_event_record(prb_t1_, mover_) >= 0) {
+    if (timed && n > 0 && rad_event_record(prb_t1_, xs) >= 0) {
         prb_t_bytes_ = nb;
         prb_t_live_ = true;
+        prb_t_pss_ = xs != mover_;
     }
+    /* Lever PSS (R116): the swap's end on its stream; with PSS the shared stream waits on it, so every later transfer (a move into a
+     * slot this swap filled or freed, a stage list, a loan's copy) is ordered behind these copies as it is on one stream. Recorded
+     * either way, so a PSS swap after a shared-stream one waits for that one's copies too. */
+    if (!prb_end_) RAD_TRY(rad_event_create(&prb_end_));
+    RAD_TRY(rad_event_record(prb_end_, xs));
+    prb_end_live_ = true;
+    if (xs != mover_) RAD_TRY(rad_event_wait(mover_, prb_end_));
     if (prbw_on_) {   /* prefill15 T2: the window for the caller (a swap that copied nothing gives none) */
         auto drop = [](PrbWin& x) {
             for (RadEvent e : { x.g, x.c0, x.c1 }) if (e) rad_event_destroy(e);
@@ -2695,7 +2717,7 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
             x = PrbWin{};
         };
         if (n > 0) {
-            w2.c1 = w2_mark(mover_);
+            w2.c1 = w2_mark(xs);
             w2.units = n;
             w2.bytes = nb;
             if (prbw_ready_) drop(prbw_);

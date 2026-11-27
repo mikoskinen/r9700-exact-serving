@@ -5057,8 +5057,10 @@ void Engine::prb_copy_line() {
     pie_acc_.copy_gib += gib;
     /* PREFILL round 116 (QUEUE R116 / P143): + when the copies started, counted from the compute stream's mark at the swap's gate
      * (behind the work issued before the swap: for PEL's leave the prompt's last head) -- late = the transfer stream was still busy */
-    char st[96] = "";
-    if (start >= 0.0f) std::snprintf(st, sizeof st, ", started +%.1f ms after the swap's gate on the compute stream", (double)start);
+    char st[128] = "";
+    if (start >= 0.0f)
+        std::snprintf(st, sizeof st, ", started +%.1f ms after the swap's gate on the compute stream%s", (double)start,
+                      r0.mover.prb_copy_pss() ? " (lever PSS: its own stream)" : "");
     RAD_INFO("lever PRB: the %s's copies on rank 0's card: %.1f ms for %s = %.1f GB/s%s (tp8 loop P132)", prb_copy_what_, (double)ms,
              humanb(bytes).c_str(), ms > 0.0f ? (double)bytes / ((double)ms * 1e6) : 0.0, st);
     prb_copy_what_ = nullptr;
@@ -5306,6 +5308,10 @@ int Engine::fel_now() const {
     return pp_follower() && prb_mode_ ? fel_mode(fel_env_, fn4::pp_prb_x()) : 0;
 }
 
+/* Lever PSS (tp8 loop R116, fn4 pp_prb_x bit 8192, each node's own): this node's PRB swaps copy on a transfer stream of their own
+ * (Mover::prb_own_stream, read before every prompt_swap); unset = the shared transfer stream, as before. */
+static bool prb_pss() { return (fn4::pp_prb_x() & 8192) != 0; }
+
 int Engine::prb_enter(const RadBatch* b, int64_t ahead, int how) {
     if (tfl_step_ >= 0) RAD_TRY(tfl_tick(true, "before an entry"));   /* lever TFL: the residency PRB's entry expects */
     const uint64_t t0 = rad_mono_ns();
@@ -5352,6 +5358,7 @@ int Engine::prb_enter(const RadBatch* b, int64_t ahead, int how) {
         }
         want_in += (int64_t)in.size();
         int64_t placed = 0, bytes = 0;
+        r.mover.prb_own_stream(prb_pss());   /* lever PSS (R116) */
         RAD_TRY(r.mover.prompt_swap(in, out, &r.heat, &placed, &bytes));
         prbw_note(r, how == 1 ? (pp_follower() ? "idle entry (FPIE)" : "idle entry (PIE)")
                      : how == 2 ? (pp_follower() ? "top-up (FPIE's adopt)" : "top-up (PIE's adopt)") : "enter", b ? b->step : -1);   /* prefill15 T2 */
@@ -5447,6 +5454,7 @@ int Engine::prb_topup() {
         }
         want_in += (int64_t)in.size();
         int64_t placed = 0, bytes = 0;
+        r.mover.prb_own_stream(prb_pss());   /* lever PSS (R116) */
         RAD_TRY(r.mover.prompt_swap(in, out, &r.heat, &placed, &bytes));
         prbw_note(r, "top-up (PTU)", -1);   /* prefill15 T2 */
         for (int32_t u : in) if (r.mover.prb_resident(u)) r.prb_in.push_back(u);
@@ -5498,6 +5506,7 @@ int Engine::prb_leave_part(int32_t lo, int32_t hi, const char* why) {
             return P.units[(size_t)a].layer < P.units[(size_t)c].layer;
         });
         int64_t placed = 0, bytes = 0;
+        r.mover.prb_own_stream(prb_pss());   /* lever PSS (R116) */
         RAD_TRY(r.mover.prompt_swap(back, drop, &r.heat, &placed, &bytes));
         prbw_note(r, std::string("rolling leave (") + why + ")", -1);   /* prefill15 T2 */
         for (int32_t u : drop) {
@@ -5569,6 +5578,7 @@ int Engine::prb_leave(const char* why, int fill_step) {
             return P.units[(size_t)a].layer < P.units[(size_t)c].layer;
         });
         int64_t placed = 0, bytes = 0;
+        r.mover.prb_own_stream(prb_pss());   /* lever PSS (R116) */
         RAD_TRY(r.mover.prompt_swap(back, drop, &r.heat, &placed, &bytes));
         prbw_note(r, std::string(fill ? "leave + tail fill (" : "leave (") + why + ")", fill ? fill_step : -1);   /* prefill15 T2 */
         n_back += placed;
@@ -5653,6 +5663,7 @@ int Engine::tfl_back(const char* why) {
             return P.units[(size_t)a].layer < P.units[(size_t)c].layer;
         });
         int64_t placed = 0, bytes = 0;
+        r.mover.prb_own_stream(prb_pss());   /* lever PSS (R116) */
         RAD_TRY(r.mover.prompt_swap(in, r.tfl_in, &r.heat, &placed, &bytes));
         prbw_note(r, std::string("tail fill's back (") + why + ")", tfl_step_);   /* prefill15 T2 */
         n_in += placed;
