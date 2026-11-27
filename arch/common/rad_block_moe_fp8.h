@@ -512,6 +512,16 @@ struct MoeFP8 {
     ActFP8       sff_tw{};
     bool         sh_tw = false;
     bool       (*twin_now)() = nullptr;
+    /* tp8 loop D167 (DECODE round 132; deepseek41's RADIANCE_DS41_PF_OPS=3): a caller's mark at four points of pass() --
+     * 1 the routed experts' first op (after the router chain, its route report and any staging's start), 2 behind the routed
+     * gate_up, 3 the routed down, 4 behind it (the protected experts, the shared arm's down, the gather) -- so a card-event
+     * timer can split the MoE pass by stage. The caller records the events; the pass issues the same ops either way (null:
+     * nothing is called). Set and cleared by the caller around its passes on one rank's thread. */
+    struct PfMark {
+        void (*fn)(void* arg, int stage) = nullptr;
+        void* arg = nullptr;
+    };
+    mutable const PfMark* pf_mark = nullptr;
     rad_op op_router = 0, op_topk = 0, op_scatter = 0;
     /* `op_scatter` is moe_scatter_inv and `op_gather` moe_gather_inv: the sort writes `w.inv` and
      * the gather reads it (Wire::inv). */
@@ -2880,6 +2890,9 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
      * (resident, then pooled), the gate quant once between, so no buffer outlives its declared life. */
     const bool xo = xo_on && mx_own && ncls == 2 && !op_pgu && !c.expert_exl3 && !c.expert_iqr && xp.n_parts > 0 &&
                     rad_expert_stage && rad_expert_stage_split && rad_expert_stage(c_, &xp, w.ecnt) == 1;
+    /* tp8 loop D167: the caller's stage marks (null: nothing) -- 1 here, at the routed experts' first op */
+    const PfMark* const pfm = pf_mark && pf_mark->fn ? pf_mark : nullptr;
+    if (pfm) pfm->fn(pfm->arg, 1);
     if (c.expert_iqr && op_aq)
         RAD_ISSUE_N(c_, op_aq, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     brow_slice(iqr_a.q8, r0, rows, g.n_embd),
@@ -2950,6 +2963,7 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
                     brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
                     RAD_WTAB(w_gu[1], n_reg / 2), RAD_WTAB(w_gus[1], n_reg / 2),
                     brows(w.egu, rows * k));
+    if (pfm) pfm->fn(pfm->arg, 2);   /* tp8 loop D167: behind the routed gate_up */
     if (arm0) shared_up(c_, T, r0, rows, gate_done);
     if (beside && beside->fn && r0 == 0 && !late) beside->fn(c_, beside->arg);   /* lever SL2: on lane 1 below */
     if (c.expert_iqr)
@@ -2966,6 +2980,7 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
     };
     const bool sdf = arm0 && (sl_w & kMoeSdfBit) && T <= kMoeShexpLaneRows;
     if (sdf) sh_down_issue();
+    if (pfm) pfm->fn(pfm->arg, 3);   /* tp8 loop D167: the routed down */
     if (c.expert_exl3)
         issue_exl3(c_, xdk ? op_dn_dk : op_dn, EXL3_DOWN, rows, brows(b_x3h, rows * k), brows(w.edn, rows * k));
     else if (c.expert_iqr)
@@ -3033,6 +3048,7 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
         RAD_ISSUE_N(c_, op_pdn, rows, brows(pff.x, rows * k), RAD_WTAB(w_pdn[0], np),
                     brows(w.sorted, rows * k), poff, brows(w.edn, rows * k));
     }
+    if (pfm) pfm->fn(pfm->arg, 4);   /* tp8 loop D167: behind the routed down (and the protected experts) */
     if (arm0 && !sdf) sh_down_issue();
     /* The calibration tap reads the GEMMs' operands and writes nothing they touch, so it does not
      * change the model's output. */

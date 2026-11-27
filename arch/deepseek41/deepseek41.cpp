@@ -12778,6 +12778,7 @@ static constexpr int64_t kPflRows = 256;
 static constexpr int64_t kPflEvents = 16384;   /* the event pool's cap (records hold ~45 a pass) */
 static constexpr int64_t kPflEventsOps = 32768;   /* tp8 loop P42 step 2: with the group marks (~10 a layer: ~240 a follower pass) */
 static constexpr int64_t kPflEventsOps2 = 49152;  /* tp8 loop P53: PF_OPS=2's finer marks (~14 a layer) */
+static constexpr int64_t kPflEventsOps3 = 65536;  /* tp8 loop D167: PF_OPS=3's MoE stage marks (~18 a layer) */
 static std::atomic<long long> g_pfl_min{-2};   /* -2 unread, -1 off, else the rows of a prompt that gets its own lines */
 /* tp8 loop P42 step 2 (RADIANCE_DS41_PF_OPS=1, read with PF_LAYERS on): marks at each issued layer's op groups (ds41pfl::gname)
  * -- events only, the issue the same; -2 unread, 0 off, 1 on, 2 = 1 + the finer marks of tp8 loop P53 (PREFILL round 63: p / m /
@@ -12788,22 +12789,46 @@ static int pfl_ops_level() {
     int v = g_pfl_ops.load(std::memory_order_relaxed);
     if (v != -2) return v;
     const char* e = std::getenv("RADIANCE_DS41_PF_OPS");
-    const int n = e && (!std::strcmp(e, "1") || !std::strcmp(e, "on")) ? 1 : e && !std::strcmp(e, "2") ? 2 : 0;
+    /* tp8 loop D167 (DECODE round 132): 3 = 2 + the MoE pass's stage marks (ds41pfl::kGU .. kGX, MoeFP8::PfMark) */
+    const int n = e && (!std::strcmp(e, "1") || !std::strcmp(e, "on")) ? 1 : e && !std::strcmp(e, "2") ? 2
+                : e && !std::strcmp(e, "3") ? 3 : 0;
     if (e && *e && !n && std::strcmp(e, "0") && std::strcmp(e, "off"))
-        fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_PF_OPS=%s is not 1 / on, 2 or 0 / off: off\n", e);
+        fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_PF_OPS=%s is not 1 / on, 2, 3 or 0 / off: off\n", e);
     int unread = -2;
     if (g_pfl_ops.compare_exchange_strong(unread, n) && n > 0)
-        fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_PF_OPS=%d (tp8 loop P42 step 2%s): with RADIANCE_DS41_PF_LAYERS, rank 0 "
+        fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_PF_OPS=%d (tp8 loop P42 step 2%s%s): with RADIANCE_DS41_PF_LAYERS, rank 0 "
                         "also marks each issued layer's op groups (e Engram, n input norm / mix, q attention inputs + window store, c "
                         "compressor chain + stores, i indexer, a attention + output projections, r attention all-reduce + FFN input, "
-                        "f MoE, o layer end%s); two more lines a prompt (ops by layer and group)\n", n,
-                n >= 2 ? " + tp8 loop P53" : "",
+                        "f MoE, o layer end%s%s); two more lines a prompt (ops by layer and group)\n", n,
+                n >= 2 ? " + tp8 loop P53" : "", n >= 3 ? " + tp8 loop D167" : "",
                 n >= 2 ? "; finer: a = the attention core, p its output projections, r = the attention all-reduce (an SP "
                          "layer's reduce-scatter), m the post / collapse / norm into the FFN input, h an SP layer's FFN-input "
-                         "all-gather, f = the MoE pass, g its reduce-scatter (SP) or one all-reduce over the step (lever A9)" : "");
+                         "all-gather, f = the MoE pass, g its reduce-scatter (SP) or one all-reduce over the step (lever A9)" : "",
+                n >= 3 ? "; the MoE pass by stage: f = its router chain (projection, selection, sort, route report, a staging's "
+                         "start), u = the routed quantiser + gate_up, v = the shared arm's up + the quantisers behind it, w = the "
+                         "routed down, x = the protected experts, the shared arm's down and the gather" : "");
     return g_pfl_ops.load(std::memory_order_relaxed);
 }
 static bool pfl_ops() { return pfl_ops_level() > 0; }
+/* tp8 loop D167 (DECODE round 132): RADIANCE_DS41_PF_EVERY=N (1 .. 4096, read once; unset / else 128) prints the short prompts'
+ * summary lines every N prompts instead of 128 (the lines are cumulative: a cell's own numbers are the difference of two lines),
+ * and RADIANCE_DS41_PF_RANK=k (0 .. 7; unset / else 0) times rank k's card instead of rank 0's (the lines then name rank k). */
+static int64_t pfl_every() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("RADIANCE_DS41_PF_EVERY");
+        const long long n = e && *e ? std::strtoll(e, nullptr, 10) : 0;
+        return n >= 1 && n <= 4096 ? (int64_t)n : (int64_t)128;
+    }();
+    return v;
+}
+static int pfl_rank() {
+    static const int v = [] {
+        const char* e = std::getenv("RADIANCE_DS41_PF_RANK");
+        const int n = e && e[0] >= '0' && e[0] <= '7' && !e[1] ? e[0] - '0' : 0;
+        return n;
+    }();
+    return v;
+}
 static long long pfl_min() {
     long long v = g_pfl_min.load(std::memory_order_relaxed);
     if (v != -2) return v;
@@ -12849,7 +12874,8 @@ static RadEvent pfl_ev() {   /* g_pfl_mu held */
         return e;
     }
     RadEvent e = nullptr;
-    if (g_pfl_made >= (pfl_ops_level() >= 2 ? kPflEventsOps2 : pfl_ops() ? kPflEventsOps : kPflEvents) || !rad_event_create_local ||
+    if (g_pfl_made >= (pfl_ops_level() >= 3 ? kPflEventsOps3 : pfl_ops_level() >= 2 ? kPflEventsOps2 : pfl_ops() ? kPflEventsOps
+                       : kPflEvents) || !rad_event_create_local ||
         rad_event_create_local(&e) < 0 || !e)
         return nullptr;
     ++g_pfl_made;
@@ -12864,7 +12890,7 @@ static void pfl_give_back(PflPend& p) {   /* g_pfl_mu held */
 }
 static void pfl_print(const std::vector<std::string>& v) {
     for (const std::string& s : v)
-        fprintf(stderr, "radiance: deepseek41: PF layers (RADIANCE_DS41_PF_LAYERS, tp8 loop P42), %s rank 0: %s\n", g_pfl_node,
+        fprintf(stderr, "radiance: deepseek41: PF layers (RADIANCE_DS41_PF_LAYERS, tp8 loop P42), %s rank %d: %s\n", g_pfl_node, pfl_rank(),
                 s.c_str());
 }
 /* every completed record into the accumulator, in order (one stream: a record's end completes after its marks); `lone`: the
@@ -12891,14 +12917,15 @@ struct PflScope {
     bool on = false;
     bool ops = false;   /* tp8 loop P42 step 2: the group marks (RADIANCE_DS41_PF_OPS) */
     bool ops2 = false;  /* tp8 loop P53: the finer marks (RADIANCE_DS41_PF_OPS=2) */
+    bool ops3 = false;  /* tp8 loop D167: the MoE pass's stage marks (RADIANCE_DS41_PF_OPS=3) */
     RadStream s = nullptr;
     PflPend p;
     PflScope(RadCtx* x, const Model& m, const RadBatch* b, const std::vector<BiSeg>& sg) {
         const long long mn = pfl_min();
-        if (mn <= 0 || rad_rank(x) != 0 || !b) return;
+        if (mn <= 0 || rad_rank(x) != pfl_rank() || !b) return;   /* tp8 loop D167: rank RADIANCE_DS41_PF_RANK (0) */
         std::lock_guard<std::mutex> lk(g_pfl_mu);
         if (!g_pfl_acc) {
-            g_pfl_acc = new ds41pfl::Acc(mn, 128);
+            g_pfl_acc = new ds41pfl::Acc(mn, pfl_every());   /* tp8 loop D167: RADIANCE_DS41_PF_EVERY (128) */
             g_pfl_node = m.pp ? (m.pp_rank == 0 ? "leader" : "follower") : "one process";
         }
         const bool lone = b->draft_pass == 0 && sg.size() == 1 && !sg[0].dec && sg[0].r0 == 0 && sg[0].n >= kPflRows &&
@@ -12916,6 +12943,7 @@ struct PflScope {
         on = true;
         ops = pfl_ops();
         ops2 = pfl_ops_level() >= 2;
+        ops3 = pfl_ops_level() >= 3;
     }
     /* tp8 loop P42 step 2: op group g of layer l starts here */
     void sub(int l, int g) {
@@ -12924,6 +12952,10 @@ struct PflScope {
     /* tp8 loop P53: a finer group (ds41pfl::kGroups2) of layer l starts here (RADIANCE_DS41_PF_OPS=2 only) */
     void sub2(int l, int g) {
         if (ops2) layer(ds41pfl::sub_id(l, g));
+    }
+    /* tp8 loop D167: a MoE pass stage (ds41pfl::kGU .. kGX) of layer l starts here (RADIANCE_DS41_PF_OPS=3 only) */
+    void sub3(int l, int g) {
+        if (ops3) layer(ds41pfl::sub_id(l, g));
     }
     /* tp8 loop P42 step 2: the rows layer l runs after lever PSK's cut (the ops lines' "rows a/b" of the last two chunks) */
     void rows(int l, int64_t n) {
@@ -12954,6 +12986,36 @@ struct PflScope {
         rad_event_record(p.end, s);
         g_pfl_pend.push_back(std::move(p));
     }
+};
+/* tp8 loop D167 (RADIANCE_DS41_PF_OPS=3, DECODE round 132): layer l's MoE block marks its pass stages into the open PF record --
+ * MoeFP8::PfMark set on the block for the layer's MoE section (this rank's block, on its own step thread), cleared before the
+ * section's route report or when the guard leaves scope; stage 1 .. 4 -> group u / v / w / x. Nothing is set while no record
+ * is open (a decode pass, another rank, PF_OPS < 3): the pass then calls nothing. */
+struct PflMoe {
+    MoeFP8::PfMark mk;
+    PflScope* s = nullptr;
+    int l = -1;
+    const MoeFP8* mo = nullptr;
+    static void fn(void* a, int stage) {
+        PflMoe* p = (PflMoe*)a;
+        if (p->s && stage >= 1 && stage <= 4) p->s->sub3(p->l, ds41pfl::kGU + stage - 1);
+    }
+    PflMoe(PflScope& sc, const MoeFP8& m, int layer) {
+        if (!sc.on || !sc.ops3) return;
+        s = &sc;
+        l = layer;
+        mo = &m;
+        mk.fn = &PflMoe::fn;
+        mk.arg = this;
+        m.pf_mark = &mk;
+    }
+    void done() {
+        if (mo) mo->pf_mark = nullptr;
+        mo = nullptr;
+    }
+    ~PflMoe() { done(); }
+    PflMoe(const PflMoe&) = delete;
+    PflMoe& operator=(const PflMoe&) = delete;
 };
 
 /* Lever EGL (DRAFTER track 22.11.2026 round 82; RADIANCE_DS41_EGL=1 declares it, fn4 ds41_e2 bit 2 picks it per pass): an
@@ -14995,6 +15057,7 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
             fprintf(stderr, "radiance: deepseek41: lever TLF: first trunk MoE issued with ds41_shexp_lane %d (late lane form at a "
                             "one-segment pass of <= %lld rows; layer %d, %lld rows)\n",
                     g_sw_shexp.load(std::memory_order_relaxed), (long long)kMoeShexpLaneRows, l, (long long)T);
+        PflMoe pfmoe(pfl, L.moe, l);   /* tp8 loop D167: its stages u / v / w / x (RADIANCE_DS41_PF_OPS=3) */
         MixBeside mb{ &L, &m, T };
         MoeFP8::Beside bs;
         bs.fn = mix_f_beside;
@@ -15255,6 +15318,7 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
         }
         /* lever PSK-L20: a split layer that ran no MoE pass reports nothing (as a layer skipped whole: the router's
          * counts are another layer's) */
+        pfmoe.done();   /* tp8 loop D167 */
         if (!l20_none) L.moe.route_report(x);
         bt_pt(x, m, m.mw.logits, T, "router", l);
         bt_pt(x, m, m.mw.ids, T, "ids", l);

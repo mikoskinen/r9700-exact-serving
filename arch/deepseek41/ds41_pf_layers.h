@@ -53,14 +53,21 @@ constexpr int kGroups = 9;
  * reduce-scatter (an SP layer) or its one all-reduce over the step (lever A9; f is then the MoE pass). Printed after o. */
 constexpr int kGP = 9, kGM = 10, kGH = 11, kGG = 12;
 constexpr int kGroups2 = 13;
+/* tp8 loop D167 (RADIANCE_DS41_PF_OPS=3, DECODE round 132): the MoE pass split where it starts its stages (MoeFP8::PfMark) --
+ * f is then the router chain (projection, selection, sort, the route report, any staging's start), u the routed experts'
+ * quantiser + gate_up (MXF: SwiGLU + quant fused), v the shared arm's up + the quantisers behind the gate_up, w the routed
+ * down, x the rest of the pass (the protected experts' pair, the shared arm's down, the gather) up to the next group. */
+constexpr int kGU = 13, kGV = 14, kGW = 15, kGX = 16;
+constexpr int kGroups3 = 17;
+constexpr int kSubStride = 32;   /* a layer's group slots (17 used); was 16 with 13 groups */
 inline const char* gname(int g) {
-    static const char* const n[kGroups2] = { "e", "n", "q", "c", "i", "a", "r", "f", "o", "p", "m", "h", "g" };
-    return g >= 0 && g < kGroups2 ? n[g] : "?";
+    static const char* const n[kGroups3] = { "e", "n", "q", "c", "i", "a", "r", "f", "o", "p", "m", "h", "g", "u", "v", "w", "x" };
+    return g >= 0 && g < kGroups3 ? n[g] : "?";
 }
-inline int sub_id(int l, int g) { return kSub + l * 16 + g; }
+inline int sub_id(int l, int g) { return kSub + l * kSubStride + g; }
 inline bool is_sub(int id) { return id >= kSub; }
-inline int sub_l(int id) { return (id - kSub) / 16; }
-inline int sub_g(int id) { return (id - kSub) % 16; }
+inline int sub_l(int id) { return (id - kSub) / kSubStride; }
+inline int sub_g(int id) { return (id - kSub) % kSubStride; }
 
 struct Rec {
     int64_t pos0 = 0, rows = 0;
