@@ -2752,6 +2752,37 @@ TEST(a_step_runs_at_the_smallest_arena_level_that_holds_it) {
     CHECK_EQ(rad::arena_level_for({}, 1), 0);
 }
 
+/* Lever BRP (tp8 loop D172): the follower's level over every level but the rungs it may skip -- the pair's follower ladder (chunk
+ * 4160 at entry 0, decode 48, 256, 1024, the span's 2112) with rungs at 2560 / 3072 above the span's level. Skipped (the switch
+ * below 100000, or a pass that arms the stager), a 2,113 .. 4,160-row pass runs at the full plan as today and every smaller one at
+ * today's level; taken (nothing skipped), the smallest rung that holds it; an empty skip list is arena_level_for exactly. */
+TEST(lever_brp_a_skipped_rung_is_never_chosen_and_nothing_skipped_is_todays_rule) {
+    const std::vector<int64_t> rows = { 4160, 48, 256, 1024, 2112, 2560, 3072 };
+    const std::vector<int64_t> brp = { 2560, 3072 };
+    const std::vector<int64_t> none;
+    const std::vector<int64_t> today = { 4160, 48, 256, 1024, 2112 };
+    for (int64_t r : { 1, 48, 49, 256, 257, 1024, 1025, 2112, 2113, 2560, 2561, 3072, 3073, 4096, 4160, 100000 }) {
+        /* skipped: the same level index as the ladder without the rungs (they sit after it here) */
+        CHECK_EQ(rad::arena_level_for_except(rows, r, brp), rad::arena_level_for(today, r));
+        CHECK_EQ(rad::arena_level_for_except(rows, r, none), rad::arena_level_for(rows, r));
+    }
+    CHECK_EQ(rad::arena_level_for_except(rows, 2113, brp), 0);
+    CHECK_EQ(rad::arena_level_for_except(rows, 3196, brp), 0);   /* START 65's MIXED step: the full plan today */
+    CHECK_EQ(rad::arena_level_for_except(rows, 2113, none), 5);
+    CHECK_EQ(rad::arena_level_for_except(rows, 2560, none), 5);
+    CHECK_EQ(rad::arena_level_for_except(rows, 2561, none), 6);
+    CHECK_EQ(rad::arena_level_for_except(rows, 3072, none), 6);
+    CHECK_EQ(rad::arena_level_for_except(rows, 3073, none), 0);   /* above the highest rung: the full plan */
+    CHECK_EQ(rad::arena_level_for_except(rows, 2112, none), 4);   /* the span's level keeps its passes */
+    CHECK_EQ(rad::arena_level_for_except(rows, 1100, none), 4);
+    CHECK_EQ(rad::arena_level_for_except(rows, 2600, { 3072 }), 0);   /* 2560 too small, 3072 skipped: the full plan */
+    CHECK_EQ(rad::arena_level_for_except(rows, 2400, { 3072 }), 5);
+    CHECK_EQ(rad::arena_level_for_except({ 4160 }, 3000, none), 0);
+    CHECK_EQ(rad::arena_level_for_except({}, 3000, brp), 0);
+    /* a skip list that names a ladder rung skips it too (the engine never passes one: its list is the rungs it added) */
+    CHECK_EQ(rad::arena_level_for_except(rows, 100, { 256 }), 3);
+}
+
 /* ================================================================== the rank barrier */
 /* abort() releases ranks parked on the barrier and every later arrival returns at once, so a
  * fault on one rank cannot leave the others parked and the engine can exit. */

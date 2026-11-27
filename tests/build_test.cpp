@@ -428,6 +428,31 @@ TEST(a_follower_rung_is_a_multiple_of_256_between_the_first_rung_and_the_span_le
     CHECK(arena_rung_rows_ok(1024, 256, 2112, { 48, 256 }, &why));
 }
 
+/* Lever BRP (tp8 loop D172, RADIANCE_PP_ARENA_RUNGS_HIGH): a follower's rung ABOVE the span's shared level -- a multiple of 256
+ * rows, above the span's level, below the chunk, not one the arena has already; an arena without a span level takes none (BRG's
+ * rungs reach the chunk there). The pair's follower: ladder 256 / 1024, span 2112, decode 48, chunk 4160. */
+TEST(a_follower_high_rung_is_a_multiple_of_256_between_the_span_level_and_the_chunk) {
+    const std::vector<int64_t> have = { 48, 256, 1024, 2112 };
+    std::string why;
+    for (int64_t r : { 2304, 2560, 2816, 3072, 3328, 3584, 3840, 4096 }) CHECK(arena_high_rung_rows_ok(r, 2112, 4160, have, &why));
+    CHECK(!arena_high_rung_rows_ok(2048, 2112, 4160, have, &why));
+    CHECK(why.find("not above the span's shared level (2112 rows") != std::string::npos);
+    CHECK(!arena_high_rung_rows_ok(1280, 2112, 4160, have, &why));
+    CHECK(why.find("RADIANCE_PP_ARENA_RUNGS is for rungs below it") != std::string::npos);
+    CHECK(!arena_high_rung_rows_ok(2400, 2112, 4160, have, &why));
+    CHECK(why.find("multiple of 256") != std::string::npos);
+    CHECK(!arena_high_rung_rows_ok(0, 2112, 4160, have, &why));
+    CHECK(!arena_high_rung_rows_ok(-512, 2112, 4160, have, &why));
+    CHECK(!arena_high_rung_rows_ok(4352, 2112, 4160, have, &why));
+    CHECK(why.find("not below the chunk (4160 rows") != std::string::npos);
+    CHECK(!arena_high_rung_rows_ok(2560, 2112, 4160, { 48, 256, 1024, 2112, 2560 }, &why));
+    CHECK(why.find("already") != std::string::npos);
+    CHECK(!arena_high_rung_rows_ok(2560, 0, 4160, { 48, 256, 1024 }, &why));
+    CHECK(why.find("no span's shared level") != std::string::npos);
+    /* and BRG's rule still refuses the same rows (each env keeps its side of the span's level) */
+    CHECK(!arena_rung_rows_ok(2560, 256, 2112, have, &why));
+}
+
 /* A DeepSeek-V4.1-shaped plan (TP4 rank, 4160-row chunk, 512k context): the index score plane is
  * [irows = 256, cmax] f32, 2 MiB a row, the largest transient. Today's sizing declare keeps it at
  * irows at every level, so a rung below 256 rows saves only the row-scaled buffers; with the plane at

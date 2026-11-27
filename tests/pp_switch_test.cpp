@@ -1548,6 +1548,65 @@ TEST(arena_hold_follows_the_leaders_request_after_stage_noyield_and_its_floor_ru
 }
 
 
+/* tp8 loop D172 (lever BRP, DECODE round 134): arena_hold = H + 100000 x B -- 100000 .. 160000 taken (B 1 with H 0 .. 60000), 60001 ..
+ * 99999 and 160001+ refused by name (the reason names lever BRP), every value taken before (0 .. 60000) keeps its answer; arena_hold_ms
+ * is the hold the floor rule reads (so 100300 holds 300 ms, 100000 today's), arena_hold_brp the follower's rung bit; the follower
+ * takes 100300 from the leader's handover and goes back to 300 / 0 the same way. */
+TEST(arena_hold_carries_lever_brps_plus_100000_beside_the_alh_hold_to_the_follower) {
+    const int i = fn4::switch_index("arena_hold");
+    REQUIRE(i == (int)fn4::kArenaHold);
+    std::string e;
+    for (int v : { 0, 1, 300, 60000, 100000, 100001, 100300, 160000 }) CHECK(fn4::check("arena_hold", v, &e));
+    for (int v : { -1, 60001, 99999, 160001, 200000, 200300, 1 << 30 }) {
+        CHECK(!fn4::check("arena_hold", v, &e));
+        CHECK(e.find("arena_hold takes 0 (today") != std::string::npos);
+        CHECK(e.find("lever BRP (tp8 loop D172") != std::string::npos);
+    }
+    for (int v : { 0, 1, 300, 60000 }) {
+        CHECK_EQ(fn4::arena_hold_ms(v), v);
+        CHECK(!fn4::arena_hold_brp(v));
+        CHECK_EQ(fn4::arena_hold_ms(v + fn4::kArenaHoldBrp), v);
+        CHECK(fn4::arena_hold_brp(v + fn4::kArenaHoldBrp));
+    }
+    CHECK_EQ(fn4::arena_hold_ms(-1), 0);
+    CHECK(!fn4::arena_hold_brp(-1));
+    CHECK(!fn4::arena_hold_brp(160001));
+    CHECK(!fn4::arena_hold_brp(200000));
+    /* the floor rule reads the hold part: 100300 = 300 ms, 100000 = today's hold */
+    const uint64_t today = 2000ull * 1000000ull;
+    CHECK_EQ(fn4::alh_hold_ns(fn4::arena_hold_ms(100300), false, today), (uint64_t)300000000ull);
+    CHECK_EQ(fn4::alh_hold_ns(fn4::arena_hold_ms(100000), false, today), today);
+    CHECK_EQ(fn4::alh_hold_ns(fn4::arena_hold_ms(100300), true, today), today);
+    std::vector<uint32_t> count(fn4::kSwitches, 0), taken(fn4::kSwitches, 0);
+    std::vector<int32_t> value(fn4::kSwitches, 0);
+    std::vector<std::string> skipped;
+    int sw[fn4::kSwitches];
+    count[(size_t)i] = 11;
+    value[(size_t)i] = 100300;
+    CHECK_EQ(fn4::follow(count.data(), value.data(), fn4::kSwitches, taken.data(), &skipped), 1);   /* the follower takes it */
+    CHECK(skipped.empty());
+    (void)fn4::apply_pending(11, sw);
+    CHECK_EQ(fn4::arena_hold(), 100300);
+    CHECK(fn4::arena_hold_brp(fn4::arena_hold()));
+    CHECK_EQ(fn4::arena_hold_ms(fn4::arena_hold()), 300);
+    count[(size_t)i] = 12;
+    value[(size_t)i] = 300;
+    CHECK_EQ(fn4::follow(count.data(), value.data(), fn4::kSwitches, taken.data(), &skipped), 1);
+    (void)fn4::apply_pending(12, sw);
+    CHECK_EQ(fn4::arena_hold(), 300);
+    CHECK(!fn4::arena_hold_brp(fn4::arena_hold()));
+    std::string why;
+    CHECK(fn4::request("arena_hold", 100000, &why));   /* the leader's request path */
+    (void)fn4::apply_pending(13, sw);
+    CHECK_EQ(fn4::arena_hold(), 100000);
+    CHECK(fn4::state_json().find("\"arena_hold\": 100000") != std::string::npos);
+    CHECK(!fn4::request("arena_hold", 160001, &why));
+    CHECK_EQ(fn4::arena_hold(), 100000);
+    CHECK(fn4::request("arena_hold", 0, &why));
+    (void)fn4::apply_pending(14, sw);
+    CHECK_EQ(fn4::arena_hold(), 0);
+}
+
 /* PREFILL TEAM 1126 build round 2 (levers PWD / PTU in process): pp_prb_x is switch 134 (PREFILL round 112: after arena_hold, 133), the last; each node's
  * own (a follower switch, not a scheduler-owned one); 0 .. 1023 taken (PREFILL round 112: bits 8 PEL / 16 TFL; round 113: bit 32 FPIE, 64 / 128 / 256 FEL;
  * round 114: 512 IFL), 1024 and -1 refused by name; unset it is the start's RADIANCE_PP_PRB_X
