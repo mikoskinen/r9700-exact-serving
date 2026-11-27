@@ -2,6 +2,7 @@
 #include "table_share.h"
 
 #include "../rad_internal.h"
+#include "../util/fatal_hook.h"
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -9,8 +10,10 @@
 #include <sys/vfs.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <climits>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 
@@ -35,7 +38,33 @@ struct Header {
 };
 static_assert(sizeof(Header) <= 4096, "the header must fit the first page");
 
-enum class Seen { Fresh, Partial, Ready, Foreign };
+/* tp8 loop D159 (lever NTO): the ready word of a complete table that a later opener must fill
+ * again ('SUSP'). Only an engine with RADIANCE_NGRAM_ORPHAN >= 1 writes it; every engine reads it
+ * as not ready, so whoever opens such a file next fills it. */
+constexpr uint32_t kSuspect = 0x50535553u;
+
+enum class Seen { Fresh, Partial, Ready, Foreign, Suspect };
+
+/* The table files this process holds, as fd + 1 (0 = a free slot), for the fatal hook: fixed
+ * size, lock-free, no allocation (rad::fatal may run on any thread, with any lock held). */
+constexpr int kHeldMax = 64;
+std::atomic<int> g_held[kHeldMax];
+
+void held_add(int fd) {
+    for (int i = 0; i < kHeldMax; ++i) {
+        int z = 0;
+        if (g_held[i].compare_exchange_strong(z, fd + 1)) return;
+    }
+}
+
+void held_drop(int fd) {
+    for (int i = 0; i < kHeldMax; ++i) {
+        int v = fd + 1;
+        if (g_held[i].compare_exchange_strong(v, 0)) return;
+    }
+}
+
+void fatal_mark_suspect() { table_share_mark_held_suspect(); }
 
 std::string errno_text() { return std::strerror(errno); }
 
@@ -65,6 +94,7 @@ Seen classify(int fd, const std::string& id, int64_t n, std::string* why) {
                    h.id, humanb(n).c_str(), id.c_str());
         return Seen::Foreign;
     }
+    if (h.ready == kSuspect) return Seen::Suspect;
     if (!h.ready) return Seen::Partial;
     if (st.st_size != table_share_file_bytes(n)) {
         *why = fmt("it is marked ready but is %lld bytes long, not %lld", (long long)st.st_size,
@@ -85,7 +115,39 @@ void fail(TableShare* s) {
     *s = TableShare{};
 }
 
+/* The open succeeded: under the switch the file is one the fatal hook marks. */
+int opened(TableShare* s) {
+    if (table_share_orphan_mode() >= 1 && s->fd >= 0) held_add(s->fd);
+    return RAD_OK;
+}
+
 }  /* namespace */
+
+namespace {
+std::atomic<int> g_orphan_mode{-1};
+}
+
+void table_share_set_orphan_mode(int mode) {
+    const int m = mode < 0 ? 0 : (mode > 2 ? 2 : mode);
+    if (m >= 1) set_fatal_hook(&fatal_mark_suspect);
+    g_orphan_mode.store(m);
+}
+
+int table_share_orphan_mode() {
+    int m = g_orphan_mode.load();
+    if (m >= 0) return m;
+    const char* v = std::getenv("RADIANCE_NGRAM_ORPHAN");
+    table_share_set_orphan_mode(v && *v ? std::atoi(v) : 0);
+    return g_orphan_mode.load();
+}
+
+void table_share_mark_held_suspect() {
+    const uint32_t s = kSuspect;
+    for (int i = 0; i < kHeldMax; ++i) {
+        const int v = g_held[i].load();
+        if (v > 0) (void)!::pwrite(v - 1, &s, sizeof s, (off_t)offsetof(Header, ready));
+    }
+}
 
 int64_t table_share_file_bytes(int64_t n) {
     return kTableShareHeader + ((n + kHuge - 1) & ~(kHuge - 1));
@@ -118,12 +180,31 @@ int table_share_open(const std::string& dir, const std::string& id, int64_t n, T
 
     /* A holder that left last deletes the file while we open it: its unlink comes with LOCK_EX, so
      * once we hold LOCK_SH the link count says whether the file is still the one in the directory. */
+    const int orphan = table_share_orphan_mode();
+    bool marked = false;   /* this open marked a ready file with no live holder suspect */
     for (;;) {
         out->fd = ::open(out->path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
         if (out->fd < 0) {
             *why = fmt("opening %s: %s", out->path.c_str(), errno_text().c_str());
             *out = TableShare{};
             return RAD_E_IO;
+        }
+        /* tp8 loop D159 (lever NTO): LOCK_EX granted at once = no live engine holds the file (each
+         * keeps LOCK_SH for its life). A clean last holder deletes the file, so one that is still
+         * named and ready was left by an engine that died holding it: marked suspect, under the
+         * lock, so that this open (or whoever gets the fill lock first) fills it again. The
+         * LOCK_SH below converts the lock (flock(2): not atomically; an engine that opens it in
+         * between finds it suspect too). */
+        marked = false;
+        if (orphan >= 1 && ::flock(out->fd, LOCK_EX | LOCK_NB) == 0) {
+            struct stat st{};
+            std::string ow;
+            if (::fstat(out->fd, &st) == 0 && st.st_nlink > 0 &&
+                classify(out->fd, id, n, &ow) == Seen::Ready) {
+                const uint32_t s = kSuspect;
+                marked = ::pwrite(out->fd, &s, sizeof s, (off_t)offsetof(Header, ready)) ==
+                         (ssize_t)sizeof s;
+            }
         }
         if (::flock(out->fd, LOCK_SH) != 0) {
             *why = fmt("locking %s: %s", out->path.c_str(), errno_text().c_str());
@@ -156,7 +237,11 @@ int table_share_open(const std::string& dir, const std::string& id, int64_t n, T
     }
     if (seen == Seen::Ready) {
         out->ready = true;
-        return RAD_OK;
+        return opened(out);
+    }
+    if (seen == Seen::Suspect) {
+        out->suspect = true;
+        out->suspect_why = marked ? 1 : 2;
     }
 
     out->lock_fd = ::open(out->lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
@@ -181,7 +266,13 @@ int table_share_open(const std::string& dir, const std::string& id, int64_t n, T
         ::close(out->lock_fd);
         out->lock_fd = -1;
         out->ready = true;
-        return RAD_OK;
+        out->suspect = false;   /* the holder we waited for filled it again */
+        out->suspect_why = 0;
+        return opened(out);
+    }
+    if (seen == Seen::Suspect && !out->suspect) {
+        out->suspect = true;
+        out->suspect_why = 2;
     }
     if (::ftruncate(out->fd, table_share_file_bytes(n)) != 0) {
         *why = fmt("sizing %s to %s: %s", out->path.c_str(),
@@ -190,7 +281,7 @@ int table_share_open(const std::string& dir, const std::string& id, int64_t n, T
         return RAD_E_NOMEM;
     }
     out->filler = true;
-    return RAD_OK;
+    return opened(out);
 }
 
 int table_share_mark_ready(TableShare* s, int64_t n, const std::string& id, std::string* why) {
@@ -218,6 +309,7 @@ int table_share_mark_ready(TableShare* s, int64_t n, const std::string& id, std:
 void table_share_close(TableShare* s) {
     if (!s) return;
     if (s->lock_fd >= 0) ::close(s->lock_fd);
+    if (s->fd >= 0) held_drop(s->fd);
     if (s->fd >= 0) {
         /* Engines stopped together (a compose recreate) leave together: one that tries while the
          * other still holds LOCK_SH, unpinning the table, is not the last, and the other may be

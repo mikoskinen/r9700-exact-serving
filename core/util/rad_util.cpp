@@ -2,6 +2,7 @@
 #include <atomic>
 #include <chrono>
 #include "../rad_internal.h"
+#include "fatal_hook.h"
 
 #include <cstdio>
 #include <cstring>
@@ -115,6 +116,9 @@ void log_emit(Log l, const char* file, int line, const char* fmt, ...) {
     g_last_line_ns.store(rad_mono_ns(), std::memory_order_relaxed);
 }
 
+static std::atomic<void (*)()> g_fatal_hook{nullptr};
+void set_fatal_hook(void (*hook)()) { g_fatal_hook.store(hook); }
+
 void fatal(const char* fmt, ...) {
     char msg[4096];
     va_list ap;
@@ -124,6 +128,7 @@ void fatal(const char* fmt, ...) {
     fprintf(stderr, "%sradiance: fatal: %s%s\n", isatty(2) ? "\033[31m" : "", msg,
             isatty(2) ? "\033[0m" : "");
     fflush(stderr);
+    if (void (*hook)() = g_fatal_hook.load()) hook();   /* tp8 loop D159 (lever NTO) */
     _exit(70);
 }
 

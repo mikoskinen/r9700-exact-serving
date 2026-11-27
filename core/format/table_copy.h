@@ -37,6 +37,16 @@ int  table_copy_fill(const RadFile& file, const uint8_t* src, int64_t n, int64_t
  * another process filled. */
 int  table_copy_check(const uint8_t* src, int64_t n, const uint8_t* buf, std::string* why);
 
+/* tp8 loop D159 (lever NTO, RADIANCE_NGRAM_ORPHAN=2): every byte of [buf, buf + n) against the
+ * container's [foff, foff + n), read as table_copy_fill reads it (16 readers, 64 MiB pieces, the
+ * page cache dropped behind them). For a suspect shared file, before it is filled again: how many
+ * 4 KiB pages differ (`*pages`), the first and the last (`*first`, `*last`, byte offsets in the
+ * table; -1 when none) and how many bytes differ in them (`*bytes`). RAD_OK, or the read's error
+ * with `why`. */
+int  table_copy_diff(const RadFile& file, int64_t n, int64_t foff, const uint8_t* buf,
+                     int64_t* pages, int64_t* first, int64_t* last, int64_t* bytes,
+                     std::string* why);
+
 /* --ngram-placement disk=DIR: [src, src + n) read from its own file `path` (the table's bytes and
  * nothing else), mapped read-only in `out` (`bytes` = n). A missing file, or one of another size, is
  * filled from the container under `path`.part and renamed, so a file under `path` is complete

@@ -673,6 +673,206 @@ TEST(a_shared_table_file_goes_when_its_holders_leave_together) {
     CHECK(::access(path.c_str(), F_OK) != 0);
 }
 
+/* tp8 loop D159 (lever NTO, RADIANCE_NGRAM_ORPHAN): a holder that dies leaves a ready table file
+ * behind (its locks go with it; only a clean last holder deletes the file). Today (mode 0) the next
+ * opener reuses it after the sample check. Under mode 1 a ready file that no live engine holds is
+ * filled again, a fatal exit (rad::fatal's hook) marks every file its process holds suspect so the
+ * next opener fills it again even beside a live holder, and a file with a live holder and no mark
+ * is reused as before. The deaths are real: forked children that _exit holding the file. */
+static std::string share_hdr_ready(const std::string& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) return "absent";
+    uint32_t w = 0;
+    const ssize_t got = ::pread(fd, &w, sizeof w, 12);   /* magic 8 + version 4 */
+    ::close(fd);
+    if (got != (ssize_t)sizeof w) return "short";
+    return w == 0 ? "0" : w == 1 ? "1" : w == 0x50535553u ? "SUSP" : "other";
+}
+
+/* A child that opens the table, fills it if it is the filler (with `fillbyte`), marks it ready,
+ * then either _exits holding it (how = 0), calls the hook a fatal exit calls (how = 1), or calls
+ * rad::fatal itself (how = 2, exit status 70). Returns the child's exit status. */
+static int share_child_dies(const std::string& dir, const std::string& id, int64_t n, int mode,
+                            int how, uint8_t fillbyte) {
+    const pid_t c = ::fork();
+    if (c < 0) return -1;
+    if (c == 0) {
+        table_share_set_orphan_mode(mode);
+        TableShare t;
+        std::string w;
+        if (table_share_open(dir, id, n, &t, &w) != RAD_OK) ::_exit(3);
+        if (t.filler) {
+            const std::vector<uint8_t> v((size_t)n, fillbyte);
+            if (::pwrite(t.fd, v.data(), (size_t)n, kTableShareHeader) != (ssize_t)n) ::_exit(4);
+            if (table_share_mark_ready(&t, n, id, &w) != RAD_OK) ::_exit(5);
+        }
+        if (how == 1) table_share_mark_held_suspect();
+        if (how == 2) fatal("format_test: a fatal exit holding %s", t.path.c_str());
+        ::_exit(0);
+    }
+    int st = 0;
+    ::waitpid(c, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+TEST(a_ready_table_file_left_by_a_dead_holder_is_filled_again_under_lever_nto) {
+    const std::string dir = radtest::tmp_path("share-nto");
+    REQUIRE(::mkdir(dir.c_str(), 0777) == 0 || errno == EEXIST);
+    const std::string container = write_tmp("share-nto-container", ramp(8192, 1));
+    REQUIRE(!container.empty());
+    const int64_t n = 64 << 10;
+    const std::string id = table_share_id(container, 4096, n);
+    REQUIRE(!id.empty());
+    std::string why;
+    const std::string path = dir + "/ngram-" + id + ".tab";
+    auto first_byte = [&](const TableShare& t) {
+        uint8_t b = 0;
+        return ::pread(t.fd, &b, 1, kTableShareHeader) == 1 ? (int)b : -1;
+    };
+
+    /* Mode 0 (today): a dead filler's ready file is reused, bytes and all. */
+    table_share_set_orphan_mode(0);
+    CHECK_EQ(share_child_dies(dir, id, n, 0, 0, 0xA5), 0);
+    CHECK_EQ(share_hdr_ready(path), std::string("1"));
+    {
+        TableShare b;
+        CHECK_OK(table_share_open(dir, id, n, &b, &why));
+        CHECK(b.ready && !b.filler && !b.suspect);
+        CHECK_EQ(first_byte(b), 0xA5);
+        table_share_close(&b);
+        CHECK(::access(path.c_str(), F_OK) != 0);   /* b was the last (only live) holder */
+    }
+
+    /* Mode 1: the same dead filler's file is filled again by the next opener. */
+    table_share_set_orphan_mode(1);
+    CHECK_EQ(share_child_dies(dir, id, n, 1, 0, 0xA5), 0);
+    CHECK_EQ(share_hdr_ready(path), std::string("1"));
+    {
+        TableShare b, c;
+        CHECK_OK(table_share_open(dir, id, n, &b, &why));
+        CHECK(b.filler && !b.ready && b.suspect);
+        CHECK_EQ(b.suspect_why, 1);
+        CHECK_EQ(share_hdr_ready(path), std::string("SUSP"));
+        CHECK(!table_share_is_ready(dir, id, n));   /* a suspect file is not ready to anyone */
+        const std::vector<uint8_t> good = ramp(n, 3);
+        REQUIRE_EQ(::pwrite(b.fd, good.data(), (size_t)n, kTableShareHeader), (ssize_t)n);
+        CHECK_OK(table_share_mark_ready(&b, n, id, &why));
+        CHECK_EQ(share_hdr_ready(path), std::string("1"));
+        /* A live holder (b): the next opener reuses it, unmarked. */
+        CHECK_OK(table_share_open(dir, id, n, &c, &why));
+        CHECK(c.ready && !c.filler && !c.suspect);
+        CHECK_EQ(first_byte(c), (int)good[0]);
+        table_share_close(&c);
+        table_share_close(&b);
+        CHECK(::access(path.c_str(), F_OK) != 0);
+    }
+
+    /* Mode 1, a fatal exit beside a live holder: the hook marks the file, so the next opener fills
+     * it again although p still holds it. */
+    {
+        TableShare p, r, q;
+        CHECK_OK(table_share_open(dir, id, n, &p, &why));
+        REQUIRE(p.filler);
+        const std::vector<uint8_t> good = ramp(n, 5);
+        REQUIRE_EQ(::pwrite(p.fd, good.data(), (size_t)n, kTableShareHeader), (ssize_t)n);
+        CHECK_OK(table_share_mark_ready(&p, n, id, &why));
+        CHECK_EQ(share_child_dies(dir, id, n, 1, 1, 0x00), 0);   /* reuses, then the hook */
+        CHECK_EQ(share_hdr_ready(path), std::string("SUSP"));
+        CHECK_OK(table_share_open(dir, id, n, &r, &why));
+        CHECK(r.filler && r.suspect);
+        CHECK_EQ(r.suspect_why, 2);
+        CHECK_OK(table_share_mark_ready(&r, n, id, &why));
+        CHECK_OK(table_share_open(dir, id, n, &q, &why));
+        CHECK(q.ready && !q.suspect);
+        table_share_close(&q);
+        table_share_close(&r);
+        table_share_close(&p);
+        CHECK(::access(path.c_str(), F_OK) != 0);
+    }
+
+    /* rad::fatal itself calls the hook before _exit(70). */
+    CHECK_EQ(share_child_dies(dir, id, n, 1, 2, 0x11), 70);
+    CHECK_EQ(share_hdr_ready(path), std::string("SUSP"));
+    /* Mode 0 reads a suspect file as not ready too, and fills it. */
+    table_share_set_orphan_mode(0);
+    {
+        TableShare b;
+        CHECK_OK(table_share_open(dir, id, n, &b, &why));
+        CHECK(b.filler && b.suspect);
+        CHECK_EQ(b.suspect_why, 2);
+        table_share_close(&b);
+    }
+    /* Mode 1, a dead holder that only REUSED (the filler left cleanly first): still orphaned. */
+    table_share_set_orphan_mode(1);
+    {
+        TableShare p;
+        CHECK_OK(table_share_open(dir, id, n, &p, &why));
+        REQUIRE(p.filler);
+        CHECK_OK(table_share_mark_ready(&p, n, id, &why));
+        CHECK_EQ(share_child_dies(dir, id, n, 1, 0, 0x00), 0);   /* reused, died holding */
+        /* p's close: the child's lock went with it, so p is the last and deletes the file. */
+        table_share_close(&p);
+        CHECK(::access(path.c_str(), F_OK) != 0);
+    }
+    /* A fresh file under mode 1 is filled once, not marked. */
+    {
+        TableShare a;
+        CHECK_OK(table_share_open(dir, id, n, &a, &why));
+        CHECK(a.filler && !a.suspect);
+        CHECK_EQ(a.suspect_why, 0);
+        table_share_close(&a);
+    }
+    table_share_set_orphan_mode(0);
+}
+
+/* tp8 loop D159 (RADIANCE_NGRAM_ORPHAN=2): table_copy_diff counts the 4 KiB pages (and bytes) of a
+ * buffer that differ from the container's table, with the first and last page's offsets. */
+TEST(a_suspect_tables_pages_that_differ_from_the_container_are_counted) {
+    const std::string p = radtest::tmp_path("tdiff");
+    RadWriter w;
+    REQUIRE(w.begin(p.c_str()) >= 0);
+    w.set_arch("radtest");
+    const RadWriter::Weight x = mkw("ngram.weight", plain_bf16(), 1500, 999, -1, -1, 0);
+    const Planes want = planes_of(x, 9);
+    REQUIRE(w.add_weight(x, want.ptr.data()) >= 0);
+    REQUIRE(w.finish() >= 0);
+    RadFile f;
+    REQUIRE(f.open(p.c_str()) >= 0);
+    const RadFileEntry* e = f.find("ngram.weight");
+    REQUIRE(e != nullptr);
+    const RadFilePlane& pl = f.plane(*e, 0);
+    const uint8_t* src = f.data(pl);
+    const int64_t n = (int64_t)pl.bytes;
+    std::vector<uint8_t> buf(src, src + n);
+    int64_t pg = -9, f0 = -9, f1 = -9, nb = -9;
+    std::string why;
+    CHECK_OK(table_copy_diff(f, n, (int64_t)pl.offset, buf.data(), &pg, &f0, &f1, &nb, &why));
+    CHECK_EQ(pg, (int64_t)0);
+    CHECK_EQ(nb, (int64_t)0);
+    CHECK_EQ(f0, (int64_t)-1);
+    CHECK_EQ(f1, (int64_t)-1);
+    /* Three bytes in two pages the sample check never reads (pages 1 and 4; its samples are the
+     * first and last 4 KiB and 64 spread n / 64 apart): it passes, the diff finds them. */
+    buf[5000] ^= 0x01;
+    buf[5001] ^= 0x80;
+    buf[20000] ^= 0x10;
+    CHECK_EQ(table_copy_check(src, n, buf.data(), &why), (int)RAD_OK);
+    CHECK_OK(table_copy_diff(f, n, (int64_t)pl.offset, buf.data(), &pg, &f0, &f1, &nb, &why));
+    CHECK_EQ(pg, (int64_t)2);
+    CHECK_EQ(nb, (int64_t)3);
+    CHECK_EQ(f0, (int64_t)4096);
+    CHECK_EQ(f1, (int64_t)16384);
+    /* And one in the table's last (partial) page, which the check does read. */
+    buf[(size_t)(n - 1)] ^= 0xFF;
+    CHECK_EQ(table_copy_check(src, n, buf.data(), &why), (int)RAD_E_IO);
+    CHECK_OK(table_copy_diff(f, n, (int64_t)pl.offset, buf.data(), &pg, &f0, &f1, &nb, &why));
+    CHECK_EQ(pg, (int64_t)3);
+    CHECK_EQ(nb, (int64_t)4);
+    CHECK_EQ(f0, (int64_t)4096);
+    CHECK_EQ(f1, ((n - 1) / 4096) * 4096);
+    f.close();
+}
+
 /* ------------------------------------------------------------------ reserving and writing */
 TEST(a_weight_is_written_in_pieces_in_any_order) {
     const std::string p = radtest::tmp_path("pieces");

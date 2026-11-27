@@ -513,6 +513,27 @@ int Engine::copy_table(const uint8_t* src, int64_t n, int64_t foff, bool card, v
             return RAD_E_NOMEM;
         }
         if (s.filler) {
+            /* tp8 loop D159 (lever NTO, RADIANCE_NGRAM_ORPHAN=2): what a suspect file held, before
+             * it is filled again. */
+            if (s.suspect && table_share_orphan_mode() >= 2) {
+                int64_t pg = 0, f0 = -1, f1 = -1, nb = 0;
+                std::string dwhy;
+                const auto d0 = std::chrono::steady_clock::now();
+                const int drc = table_copy_diff(*file_, n, foff, static_cast<const uint8_t*>(base),
+                                                &pg, &f0, &f1, &nb, &dwhy);
+                const double ds = std::chrono::duration<double>(
+                                      std::chrono::steady_clock::now() - d0).count();
+                if (drc != RAD_OK)
+                    RAD_WARN("lever NTO (RADIANCE_NGRAM_ORPHAN=2, tp8 loop D159): comparing the "
+                             "suspect %s with the container failed (%s); filled again anyway",
+                             s.path.c_str(), dwhy.c_str());
+                else
+                    RAD_INFO("lever NTO (RADIANCE_NGRAM_ORPHAN=2, tp8 loop D159): the suspect %s "
+                             "held %lld of %lld pages of 4 KiB that differ from the container "
+                             "(%lld bytes; first at +%lld, last at +%lld), compared in %.1f s",
+                             s.path.c_str(), (long long)pg, (long long)((n + 4095) / 4096),
+                             (long long)nb, (long long)f0, (long long)f1, ds);
+            }
             rc = table_copy_fill(*file_, src, n, foff, static_cast<uint8_t*>(base), why);
             if (rc == RAD_OK) rc = table_share_mark_ready(&s, n, id, why);
         } else {
@@ -530,7 +551,14 @@ int Engine::copy_table(const uint8_t* src, int64_t n, int64_t foff, bool card, v
         table_shares_.push_back(s);
         RAD_INFO("placement: n-gram table in pinned memory the cards read, %s in shared file %s, "
                  "%s in %.1f s", humanb(n).c_str(), s.path.c_str(),
-                 s.filler ? "filled" : "reused (probes match)", since());
+                 !s.filler ? "reused (probes match)"
+                 : !s.suspect ? "filled"
+                 : s.suspect_why == 1
+                     ? "filled again (lever NTO, RADIANCE_NGRAM_ORPHAN, tp8 loop D159: it was "
+                       "left ready by an engine that never closed it -- no live engine held it)"
+                     : "filled again (lever NTO, RADIANCE_NGRAM_ORPHAN, tp8 loop D159: a "
+                       "holder's fatal exit had marked it suspect)",
+                 since());
     } else if (card) {
         base = rad_dev_alloc(n, RAD_MEM_HOST_MAPPED);
         if (!base) {
