@@ -650,14 +650,15 @@ int env_pp_xo_skip() {
 /* PREFILL TEAM 1126 build round 2 (levers PWD / PTU) + PREFILL round 112 (bits 8 PEL / 16 TFL) + PREFILL round 113 (bit 32 FPIE):
  * + bits 64 / 128 / 256 FEL (+ the cone fill, + armed passes) + PREFILL round 114 bits 512 IFL / 1024 FRL / 2048 FRL's armed cone + PREFILL round 115 bit 4096 FLH
  * + PREFILL round 116 bit 8192 PSS + PREFILL round 117 bit 16384 PFR + PREFILL round 118 bit 32768 SSO + PREFILL round 119 bit
- * 65536 HLE + bit 131072 RGH + PREFILL round 120 bit 262144 LIR: RADIANCE_PP_PRB_X at start, 0 .. 524287 (anything else, or unset, is 0). */
+ * 65536 HLE + bit 131072 RGH + PREFILL round 120 bit 262144 LIR + PREFILL round 122 bit 524288 VHI: RADIANCE_PP_PRB_X at start, 0 .. 1048575
+ * (anything else, or unset, is 0). */
 int env_pp_prb_x() {
     static const int env = [] {
         const char* e = std::getenv("RADIANCE_PP_PRB_X");
         if (!e || !*e) return 0;
         char* end = nullptr;
         const long v = std::strtol(e, &end, 10);
-        return end && !*end && v >= 0 && v <= 524287 ? (int)v : 0;   /* tp8 loop P148: + 32768 (SSO); P150: + 65536 (HLE); P152: + 131072 (RGH); P153: + 262144 (LIR) */
+        return end && !*end && v >= 0 && v <= 1048575 ? (int)v : 0;   /* tp8 loop P148: + 32768 (SSO); P150: + 65536 (HLE); P152: + 131072 (RGH); P153: + 262144 (LIR); P161: + 524288 (VHI) */
     }();
     return env;
 }
@@ -2446,8 +2447,8 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kPpPrbX) {            /* PREFILL TEAM 1126 PWD / PTU: each node's own, read at every weight wait / PRB release */
-        if (v < 0 || v > 524287) {
-            if (err) *err = "pp_prb_x takes 0 (today) .. 524287, bits: 1 (lever PWD: one stream wait a PRB layer event a lane), 2 (lever PTU on "
+        if (v < 0 || v > 1048575) {   /* PREFILL round 122: + 524288 (lever VHI, tp8 loop P161) */
+            if (err) *err = "pp_prb_x takes 0 (today) .. 1048575, bits: 1 (lever PWD: one stream wait a PRB layer event a lane), 2 (lever PTU on "
                             "the leader: body units that went back to the host while PRB holds the body are swapped in again), 4 (PTU on "
                             "the follower too), 8 (lever PEL on the leader: the body leaves behind the prompt's last head), 16 (lever TFL "
                             "with PEL: that leave also fills the tail layers' pooled units, swapped back after the tail), 32 (lever FPIE "
@@ -2471,7 +2472,10 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                             "leader, tp8 loop P152: the activation arena's loan does not regrow while PRB holds the body for a cold "
                             "prompt, so no lent-slot fills run behind its body passes; a follower ignores it), 262144 (lever LIR on the leader, "
                             "tp8 loop P153: at PIE's idle entry the arena's loan is recalled to 0 before the entry picks its victims, so "
-                            "the cold's first head recalls no body unit for PIE's adopt to top up; a follower ignores it); set on both nodes";
+                            "the cold's first head recalls no body unit for PIE's adopt to top up; a follower ignores it), 524288 (lever VHI on the "
+                            "follower, tp8 loop P161: PRB's entry and top-ups take their victims from the highest non-body layer first, coldest "
+                            "first inside a layer, so the cone's first layers keep their residents and FRL restores the last ones' under the body; "
+                            "a leader ignores it); set on both nodes";
             return false;
         }
         return true;

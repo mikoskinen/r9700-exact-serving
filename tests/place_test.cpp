@@ -9931,4 +9931,80 @@ TEST(lever_swl_promotes_into_a_free_lent_slot_and_a_recall_drops_it) {
     }
 }
 
+/* Lever VHI (tp8 loop P161, PREFILL round 122): the FOLLOWER's victims' order of choice at PRB's entry / top-ups (prb_pie.h vhi_on,
+ * vic_order). The bit (pp_prb_x 524288, the follower's); off = today's order exactly (heat ascending, stable: ties keep the given unit
+ * order, which is layer order); on = the highest non-body layer first, the coldest first inside a layer, then the unit. Then the pick
+ * as Engine::prb_enter makes it (each victim taken while its class still needs a slot): with ties at heat 0 (an idle follower) the
+ * off order takes the LOWEST cone layers' units (START 57: rank 0's victims concentrated at layers 20-22), VHI the highest; both pick
+ * the same count of each class and never a unit twice. */
+TEST(lever_vhi_orders_victims_from_the_highest_non_body_layer_and_off_keeps_todays_order) {
+    CHECK(!rad::vhi_on(true, 0));
+    CHECK(!rad::vhi_on(true, -1));
+    CHECK(!rad::vhi_on(true, 6011));
+    CHECK(!rad::vhi_on(true, 513915));    /* the PREFILL stack */
+    CHECK(!rad::vhi_on(true, 524287));
+    CHECK(rad::vhi_on(true, 524288));
+    CHECK(rad::vhi_on(true, 1038203));    /* 513915 + VHI */
+    CHECK(rad::vhi_on(true, 1048575));
+    CHECK(!rad::vhi_on(false, 1038203));  /* a leader ignores it */
+    /* layers 20 .. 30, 6 units a layer, two classes alternating; heats: most 0 (idle), a few warm */
+    std::vector<rad::VicCand> base;
+    std::vector<int32_t> klass;
+    int32_t u = 0;
+    for (int32_t l = 20; l <= 30; ++l)
+        for (int k = 0; k < 6; ++k, ++u) {
+            const float h = (k == 5) ? 0.5f + 0.01f * (float)l : (k == 4 ? 0.25f : 0.0f);
+            base.push_back(rad::VicCand{ h, l, u });
+            klass.push_back(u % 2);
+        }
+    /* off: identical to the stable heat sort Engine::prb_enter made before VHI */
+    std::vector<rad::VicCand> off = base, ref = base;
+    rad::vic_order(&off, false);
+    std::stable_sort(ref.begin(), ref.end(), [](const rad::VicCand& a, const rad::VicCand& c) { return a.h < c.h; });
+    REQUIRE(off.size() == ref.size());
+    for (size_t i = 0; i < off.size(); ++i) CHECK_EQ(off[i].u, ref[i].u);
+    /* on: layer descending; inside a layer heat ascending then unit */
+    std::vector<rad::VicCand> on = base;
+    rad::vic_order(&on, true);
+    REQUIRE(on.size() == base.size());
+    for (size_t i = 1; i < on.size(); ++i) {
+        const rad::VicCand& a = on[i - 1];
+        const rad::VicCand& c = on[i];
+        CHECK(a.layer > c.layer || (a.layer == c.layer && (a.h < c.h || (a.h == c.h && a.u < c.u))));
+    }
+    CHECK_EQ(on.front().layer, 30);
+    CHECK_EQ(on.back().layer, 20);
+    /* the pick: 12 slots of class 0 and 12 of class 1 needed */
+    auto pick = [&](const std::vector<rad::VicCand>& v, std::map<int32_t, int64_t> need) {
+        std::vector<int32_t> out;
+        for (const rad::VicCand& x : v) {
+            auto it = need.find(klass[(size_t)x.u]);
+            if (it == need.end() || it->second <= 0) continue;
+            --it->second;
+            out.push_back(x.u);
+        }
+        return out;
+    };
+    const std::map<int32_t, int64_t> need{ { 0, 12 }, { 1, 12 } };
+    const std::vector<int32_t> po = pick(off, need), pv = pick(on, need);
+    CHECK_EQ(po.size(), (size_t)24);
+    CHECK_EQ(pv.size(), (size_t)24);
+    std::map<int32_t, int> lo, lv, co, cv;
+    std::set<int32_t> so(po.begin(), po.end()), sv(pv.begin(), pv.end());
+    CHECK_EQ(so.size(), po.size());
+    CHECK_EQ(sv.size(), pv.size());
+    for (int32_t x : po) { ++lo[base[(size_t)x].layer]; ++co[klass[(size_t)x]]; }
+    for (int32_t x : pv) { ++lv[base[(size_t)x].layer]; ++cv[klass[(size_t)x]]; }
+    CHECK_EQ(co[0], 12);
+    CHECK_EQ(co[1], 12);
+    CHECK_EQ(cv[0], 12);
+    CHECK_EQ(cv[1], 12);
+    /* off: the 44 heat-0 units come first in layer order, so the 24 victims are layers 20-25's cold ones (4 a layer); VHI: layers 30-27 */
+    CHECK_EQ(lo.begin()->first, 20);
+    CHECK(lo.rbegin()->first <= 25);
+    CHECK_EQ(lv.rbegin()->first, 30);
+    CHECK(lv.begin()->first >= 27);
+    CHECK_EQ(lv[30], 6);   /* a whole layer, its warm units too (layer first, then heat) */
+}
+
 RAD_TEST_MAIN()

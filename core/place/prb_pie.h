@@ -49,6 +49,28 @@ inline bool pel_leaves_at_head(bool pel_on, bool prb_on, int draft_pass, int exi
 /* Lever RGH (tp8 loop P152, fn4 pp_prb_x + 131072 on the leader): Engine::arena_tick holds the arena loan's regrow while lever PRB
  * holds the body for a cold prompt (prb_mode, prb_on); a follower (its own IFL sets its loan at FPIE's idle entry) never does. */
 inline bool rgh_holds(bool leader, bool on, bool prb_mode, bool prb_on) { return leader && on && prb_mode && prb_on; }
+/* Lever VHI (tp8 loop P161, PREFILL round 122; fn4 pp_prb_x + 524288, the FOLLOWER's): lever PRB's entry and top-ups take their victims
+ * -- the resident units of the non-body layers dropped for the body's pooled ones -- from the HIGHEST non-body layer first, the coldest
+ * first inside a layer, instead of the coldest over all of them (today: heat ascending, stable, so ties keep the unit order = the
+ * LOWEST layers first). M (START 57's follower miss log, the cold's last pass before FRL): rank 0's live pooled units at layers 20-22
+ * 229-333 vs 110-190 at 23-30, i.e. today's victims sit in the cone's FIRST layers, and under FRL those layers' MoE then runs 2.2-2.5x
+ * layers 23-30 (mx143 / mx151) while their restores still land. With VHI the victims sit in the cone's LAST layers, which FRL restores
+ * (lowest first) under the body and the cone's first layers, before they run. Every victim still comes back at the leave (the decode
+ * residency after the prompt is the same set). A leader ignores it (its victims, the tail layers', land long before its X2). Placement
+ * only: the same units, another order of choice. */
+constexpr int kPrbXVhi = 524288;
+inline bool vhi_on(bool follower, int prb_x) { return follower && prb_x > 0 && (prb_x & kPrbXVhi) != 0; }
+struct VicCand { float h; int32_t layer; int32_t u; };
+/* The victims' order of choice: off = heat ascending, stable (today's, ties in the given order); VHI = layer descending, then heat
+ * ascending, then unit ascending. */
+inline void vic_order(std::vector<VicCand>* v, bool vhi) {
+    if (vhi)
+        std::stable_sort(v->begin(), v->end(), [](const VicCand& a, const VicCand& c) {
+            return a.layer != c.layer ? a.layer > c.layer : a.h != c.h ? a.h < c.h : a.u < c.u;
+        });
+    else
+        std::stable_sort(v->begin(), v->end(), [](const VicCand& a, const VicCand& c) { return a.h < c.h; });
+}
 /* prefill15 lever PBS (RADIANCE_PP_PRB_STREAM_MIB, Engine::prb_enter): of the body's pooled units an entry would copy in, the ones it
  * leaves pooled -- round-robin over the layers in ascending order, the coldest unit of each layer first (heat, then unit), each taken
  * only while the total stays within `budget` bytes -- so the budget is spread over every body layer and no layer leaves more than its

@@ -510,6 +510,8 @@ private:
      * prefill stager streams the left units in each armed body pass; an unarmed pass reads them in place. Placement only. */
     int64_t    pbs_bytes_ = 0;
     struct PbsAcc { int64_t enters = 0, units = 0, bytes = 0; } pbs_acc_;
+    /* Lever VHI (tp8 loop P161, fn4 pp_prb_x + 524288, the follower's): entries whose victims' line was printed, and how many with VHI on */
+    struct VhiAcc { int64_t entries = 0, on = 0; } vhi_acc_;
     int        prb_bringup();
     int        prb_release(const RadBatch* b, bool switches);
     int        prb_follow(const RadBatch* b, int32_t end, bool keep);

@@ -5446,6 +5446,8 @@ int Engine::prb_enter(const RadBatch* b, int64_t ahead, int how) {
     const int32_t nl = meta_.n_layers > 0 ? (int32_t)meta_.n_layers : INT32_MAX;
     int64_t n_in = 0, n_out = 0, nb = 0, want_in = 0;
     int64_t pbs_n = 0, pbs_b = 0;   /* prefill15 lever PBS: left pooled over all ranks */
+    const bool vhi = vhi_on(pp_follower(), fn4::pp_prb_x());   /* lever VHI (tp8 loop P161): read once an entry */
+    std::map<int32_t, int64_t> vhi_by_layer;                    /* rank 0's victims of this entry by layer (the follower's line) */
     for (auto& rp : ranks_) {
         Rank& r = *rp;
         if (rad_dev_set(r.device) < 0) return RAD_E_DEVICE;
@@ -5458,8 +5460,7 @@ int Engine::prb_enter(const RadBatch* b, int64_t ahead, int how) {
         const Plan& P = r.plan;
         /* The body's pooled units, layer by layer (a body that does not fit keeps its first layers). */
         std::vector<int32_t> in;
-        struct V { float h; int32_t u; };
-        std::vector<V> vic;
+        std::vector<VicCand> vic;   /* lever VHI (tp8 loop P161): with the layer, for its order of choice */
         std::map<int32_t, int64_t> need;   /* class -> in units */
         /* prefill15 lever PBS: a top-up keeps the entry's left units pooled; an entry picks them again */
         if (r.pbs_left.size() != P.units.size()) r.pbs_left.assign(P.units.size(), 0);
@@ -5471,7 +5472,7 @@ int Engine::prb_enter(const RadBatch* b, int64_t ahead, int how) {
             if (mu.layer < prb_layers_) {
                 if (r.mover.prb_pooled(u) && !r.pbs_left[(size_t)u]) { in.push_back(u); ++need[mu.slab_class]; }
             } else if (!r.heat.pinned(u) && r.mover.prb_resident(u)) {
-                vic.push_back(V{ r.heat.heat(u), u });
+                vic.push_back(VicCand{ r.heat.heat(u), mu.layer, u });
             }
         }
         std::stable_sort(in.begin(), in.end(), [&](int32_t a, int32_t c) {
@@ -5496,14 +5497,16 @@ int Engine::prb_enter(const RadBatch* b, int64_t ahead, int how) {
             pbs_n += (int64_t)left.size();
             pbs_b += lb;
         }
-        std::stable_sort(vic.begin(), vic.end(), [](const V& a, const V& c) { return a.h < c.h; });
+        vic_order(&vic, vhi);   /* lever VHI (tp8 loop P161): off = heat ascending, stable (today's) */
         std::vector<int32_t> out;
-        for (const V& v : vic) {
+        for (const VicCand& v : vic) {
             auto it = need.find(P.units[(size_t)v.u].slab_class);
             if (it == need.end() || it->second <= 0) continue;
             --it->second;
             out.push_back(v.u);
         }
+        if (how != 2 && &r == ranks_[0].get() && pp_follower())   /* lever VHI's line: rank 0's victims by layer (every mode) */
+            for (int32_t u : out) ++vhi_by_layer[P.units[(size_t)u].layer];
         want_in += (int64_t)in.size();
         int64_t placed = 0, bytes = 0;
         r.mover.prb_own_stream(prb_pss());   /* lever PSS (R116) */
@@ -5563,6 +5566,20 @@ int Engine::prb_enter(const RadBatch* b, int64_t ahead, int how) {
                  "copied in over all ranks (%s), %lld non-body units dropped to their host copies; issued in %.2f ms",
                  b ? b->step : -1, b ? (long long)b->n_tok : 0LL, (long long)ahead, (long long)n_in, (long long)want_in,
                  (int)prb_layers_, humanb(nb).c_str(), (long long)n_out, ms);
+    if (how != 2 && pp_follower() && !vhi_by_layer.empty()) {   /* lever VHI (tp8 loop P161): where this entry's victims sit, every mode */
+        ++vhi_acc_.entries;
+        if (vhi) ++vhi_acc_.on;
+        std::string bl;
+        int64_t n0 = 0;
+        for (const auto& kv : vhi_by_layer) {
+            bl += (bl.empty() ? "" : " ") + std::to_string(kv.first) + ":" + std::to_string(kv.second);
+            n0 += kv.second;
+        }
+        RAD_INFO("lever VHI (fn4 pp_prb_x + 524288, tp8 loop P161) %s: this entry's victims on rank 0 by layer (layer:units) %s = %lld "
+                 "(%s; all ranks %lld); entries so far %lld, %lld with VHI", vhi ? "ON" : "off", bl.c_str(), (long long)n0,
+                 vhi ? "highest non-body layer first" : "coldest first over the non-body layers", (long long)n_out,
+                 (long long)vhi_acc_.entries, (long long)vhi_acc_.on);
+    }
     return RAD_OK;
 }
 
@@ -5590,22 +5607,21 @@ int Engine::prb_topup() {
         if (in.empty()) continue;
         if (rad_dev_set(r.device) < 0) return RAD_E_DEVICE;
         r.mover.prb_settle();
-        struct V { float h; int32_t u; };
-        std::vector<V> vic;
+        std::vector<VicCand> vic;   /* lever VHI (tp8 loop P161): with the layer, for its order of choice */
         for (int32_t u = 0; u < (int32_t)P.units.size(); ++u) {
             const MoveUnit& mu = P.units[(size_t)u];
             if (mu.expert < 0 || mu.draft_head || !mu.movable || mu.layer < 0 || mu.layer >= nl || mu.layer < prb_layers_) continue;
             if (r.heat.busy(u) || r.heat.pinned(u) || !r.mover.prb_resident(u)) continue;
-            vic.push_back(V{ r.heat.heat(u), u });
+            vic.push_back(VicCand{ r.heat.heat(u), mu.layer, u });
         }
         std::stable_sort(in.begin(), in.end(), [&](int32_t a, int32_t c) {
             const MoveUnit& ma = P.units[(size_t)a];
             const MoveUnit& mc = P.units[(size_t)c];
             return ma.layer != mc.layer ? ma.layer < mc.layer : a < c;
         });
-        std::stable_sort(vic.begin(), vic.end(), [](const V& a, const V& c) { return a.h < c.h; });
+        vic_order(&vic, vhi_on(pp_follower(), fn4::pp_prb_x()));   /* lever VHI (tp8 loop P161): off = today's order */
         std::vector<int32_t> out;
-        for (const V& v : vic) {
+        for (const VicCand& v : vic) {
             auto it = need.find(P.units[(size_t)v.u].slab_class);
             if (it == need.end() || it->second <= 0) continue;
             --it->second;

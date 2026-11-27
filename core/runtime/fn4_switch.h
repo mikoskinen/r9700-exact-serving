@@ -1054,7 +1054,14 @@
  *                   ENTER placed body units in lent slots and the cold's first head's recall pooled them for PIE's adopt to top up
  *                   on that head (DRIFT mxD1: 16k 772 units / 3.38 GiB, chunk 0 134.9 vs 95.1 ms; 131k 3.43-5.43 GiB, chunk 0
  *                   128.5-186.0 vs 105.3 at 0 B); with RGH the loan then stays 0 while PRB holds the body; one 'lever LIR ...' line
- *                   an entry (QUEUE P153); placement only. Unset = RADIANCE_PP_PRB_X at start (0 .. 524287).
+ *                   an entry (QUEUE P153); placement only.
+ *                   524288 = lever VHI on the FOLLOWER (tp8 loop P161, PREFILL round 122; a leader ignores it): PRB's entry, its idle
+ *                   entry (FPIE) and the top-ups take their victims from the HIGHEST non-body layer first (the coldest first inside a
+ *                   layer; prb_pie.h vic_order) instead of the coldest over all non-body layers, whose ties fall to the lowest layers
+ *                   (START 57's miss log: rank 0's pooled live units at the 16k's last pass 229-333 at layers 20-22 vs 110-190 at 23-30;
+ *                   under FRL those layers' MoE runs 2.2-2.5x the rest while their restores land, mx143 / mx151); every victim still
+ *                   comes back at the leave; one 'lever VHI ...' line an entry on the follower (every mode: rank 0's victims by
+ *                   layer); placement only. Unset = RADIANCE_PP_PRB_X at start (0 .. 1048575).
  *   pp_wait_steal  scheduler, the two-node LEADER (tp8 loop P65, lever WST; 121 here, after pp_long_bg): D = 1 .. 8 -- a decode
  *                   lane's plan first takes FRESH waiting requests (never planned, nothing looked up or held) from the other decode
  *                   lanes' queues while it has a free card for each and the two lanes' live counts (running + waiting) stay within D
@@ -1730,8 +1737,8 @@ inline int  lbp_cap(int v) { return v > 0 ? (v >> 3) & 3 : 0; }
  * unset, is 0 = today). Each node's own, read at every armed prefill-stager pass (Ctx::run_step): 1 = that pass's collectives take no
  * link hold, so the stager's copy lists never pause for them (stage_link_hold, runtime/stager.h). */
 int  stage_noyield();
-/* PREFILL TEAM 1126 build round 2 (pp_prb_x, levers PWD / PTU): the switch once set, else RADIANCE_PP_PRB_X at start (0 .. 524287: bits 1 PWD, 2 / 4 PTU, 8 PEL, 16 TFL, 32 FPIE, 64 / 128 / 256 FEL, 512 IFL, 1024 / 2048 FRL, 4096 FLH, 8192 PSS, 16384 PFR, 32768 SSO,
- * 65536 HLE, 131072 RGH, 262144 LIR; anything else, or unset, is 0 = today); read at every weight wait (bit 1) and at every PRB release (bit 2: the leader's, bit 4: the
+/* PREFILL TEAM 1126 build round 2 (pp_prb_x, levers PWD / PTU): the switch once set, else RADIANCE_PP_PRB_X at start (0 .. 1048575: bits 1 PWD, 2 / 4 PTU, 8 PEL, 16 TFL, 32 FPIE, 64 / 128 / 256 FEL, 512 IFL, 1024 / 2048 FRL, 4096 FLH, 8192 PSS, 16384 PFR, 32768 SSO,
+ * 65536 HLE, 131072 RGH, 262144 LIR, 524288 VHI (the follower's PRB entries / top-ups); anything else, or unset, is 0 = today); read at every weight wait (bit 1) and at every PRB release (bit 2: the leader's, bit 4: the
  * follower's; bit 32 at the follower's idle ticks, 64 / 128 / 256 / 1024 / 2048 / 4096 at its prompt's last pass, 512 at its idle entry; 32768 at the leader's every lone prefill piece's plan;
  * 65536 at the leader's every head part's issue; 131072 at the leader's every arena tick; 262144 at the leader's PIE idle entry). */
 int  pp_prb_x();
