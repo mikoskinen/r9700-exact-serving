@@ -3178,7 +3178,7 @@ TEST(d171_fsb_is_both_nodes_switch_and_serves_one_process_tokens) {
     const std::vector<std::string> senv = cat(kSplitEnv, { "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_PREFILL=1" });
     struct Arm { int lanes; const char* cut; int v; };
     for (const Arm a : { Arm{ 1, "1,3", 72 }, Arm{ 2, "1,3", 72 }, Arm{ 3, "1,3", 33 }, Arm{ 2, "2,4", 127 }, Arm{ 2, "1,3", 160 },
-                         Arm{ 3, "1,3", 233 } }) {
+                         Arm{ 3, "1,3", 233 }, Arm{ 2, "1,3", 416 }, Arm{ 3, "1,3", 1184 }, Arm{ 2, "2,4", 256 } }) {   /* D176: FSP */
         Serving sv;
         sv.fenv_more.push_back("RADIANCE_PP_FOL_ARENA=3");
         sv.fenv_more.push_back("RADIANCE_PP_PRB=1");
@@ -3188,9 +3188,10 @@ TEST(d171_fsb_is_both_nodes_switch_and_serves_one_process_tokens) {
         int st = c.send(sv.port, "/admin/fn4", json{ { "pp_xo_skip", a.v } }.dump()) ? c.read(&out) : -1;
         CHECK_EQ(st, 200);
         Call c2;
-        st = c2.send(sv.port, "/admin/fn4", json{ { "pp_xo_skip", 256 } }.dump()) ? c2.read(&out) : -1;
+        st = c2.send(sv.port, "/admin/fn4", json{ { "pp_xo_skip", 2048 } }.dump()) ? c2.read(&out) : -1;
         CHECK_EQ(st, 400);
         CHECK(out.find("lever FSB, tp8 loop D171") != std::string::npos);
+        CHECK(out.find("lever FSP, tp8 loop D176") != std::string::npos);   /* tp8 loop D176: + 256 x J taken, 2048 refused */
         const std::vector<std::vector<int32_t>> got = lane_set(sv.port);
         int differ = 0;
         for (size_t k = 0; k < ref.size() && k < got.size(); ++k) differ += got[k] != ref[k];
@@ -3217,14 +3218,22 @@ TEST(d171_fsb_is_both_nodes_switch_and_serves_one_process_tokens) {
                                  ": 0 swaps behind BG body segments";
         CHECK(fl.find(fsbl) != std::string::npos);
         CHECK(fl.find("tp8 loop D171) over the run") == std::string::npos);   /* no gaps: no line at the end */
-        fprintf(stderr, "    D171 W(%s) %d lane(s), pp_xo_skip %d (FSB %d units a rank a gap), follower FAL 3 + one-layer segments: %d of %zu "
-                "sequences differ from one process\n", a.cut, a.lanes, a.v, 16 * ((a.v % 128) / 8), differ, ref.size());
+        /* tp8 loop D176 (lever FSP): with J >= 1 its own line at the change, 0 swaps (the stand-in runs no PRB: every frame skipped) */
+        const std::string fspl = "(lever FSP, fn4 pp_xo_skip + 256 x J, tp8 loop D176) at fn4 pp_xo_skip 0 -> " + std::to_string(a.v) +
+                                 ": 0 swaps before an idle follower's BG body";
+        CHECK_EQ(fl.find(fspl) != std::string::npos, a.v >= 256);
+        CHECK(fl.find("tp8 loop D176) over the run") == std::string::npos);   /* no swap, no landed skip: no line at the end */
+        fprintf(stderr, "    D171 W(%s) %d lane(s), pp_xo_skip %d (FSB %d units a rank a gap, FSP %d a body), follower FAL 3 + one-layer "
+                "segments: %d of %zu sequences differ from one process\n", a.cut, a.lanes, a.v, 16 * ((a.v % 128) / 8), 64 * (a.v / 256),
+                differ, ref.size());
     }
     const std::string rec = record_single(d / "single", { "--max-num-seqs", "6" });
     REQUIRE(!rec.empty());
-    for (const int lanes : { 2, 3 }) {
-        const std::string out = d / ("pp-" + std::to_string(lanes));
-        const std::vector<std::string> lenv = cat(senv, { "RADIANCE_PP_XO_SKIP=72" });
+    struct Rec { int lanes; int xv; };
+    for (const Rec rc : { Rec{ 2, 72 }, Rec{ 3, 72 }, Rec{ 3, 1184 } }) {   /* tp8 loop D176: + FSP's 1184 (FSP 256 + P4) at start */
+        const int lanes = rc.lanes;
+        const std::string out = d / ("pp-" + std::to_string(lanes) + "-" + std::to_string(rc.xv));
+        const std::vector<std::string> lenv = cat(senv, { "RADIANCE_PP_XO_SKIP=" + std::to_string(rc.xv) });
         const std::vector<std::string> fenv = cat(lenv, { "RADIANCE_PP_FOL_ARENA=3", "RADIANCE_PP_PRB=1" });
         const PipeRun pr = record_pipeline(out, "1,3", lenv, lane_shape(lanes), lane_shape(lanes), fenv);
         if (pr.leader != 0 || pr.follower != 0)
@@ -3234,8 +3243,8 @@ TEST(d171_fsb_is_both_nodes_switch_and_serves_one_process_tokens) {
         CHECK_EQ(pr.follower, 0);
         std::string why;
         const bool same = pr.leader == 0 && same_recording(rec, out, &why);
-        fprintf(stderr, "    D171 W(1,3) %d lanes, RADIANCE_PP_XO_SKIP=72 on both nodes, follower FAL 3 + segments: recording %s\n", lanes,
-                same ? "identical" : why.c_str());
+        fprintf(stderr, "    D171 W(1,3) %d lanes, RADIANCE_PP_XO_SKIP=%d on both nodes, follower FAL 3 + segments: recording %s\n", lanes,
+                rc.xv, same ? "identical" : why.c_str());
         CHECK(same);
     }
 }
