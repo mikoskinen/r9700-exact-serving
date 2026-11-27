@@ -386,6 +386,11 @@ public:
     void        dump_profile() const;      /* spec §16, opt-in, with its caveat printed */
     const char* step_error() const { return step_fail_.c_str(); }
     int64_t     stream_waits() const { return n_stream_waits_; }
+    /* tp8 loop R115 (lever FLH, prb_pie.h kPrbXFlh): the next pass's device collectives take the card's link hold although the
+     * stager does not arm it (as an armed pass's do), so the swap copy lists (RAD_COPY_YIELD) the engine issued beside it pause
+     * during them. One pass: run_step takes it and clears it. Set with the rank thread parked. */
+    void        set_link_hold_next(bool on) { link_hold_next_ = on; }
+    int64_t     link_holds_unarmed() const { return link_hold_n_; }
     /* Lever PWD (fn4 pp_prb_x bit 1, PREFILL TEAM 1126 build round 2): stream waits put on a pass-stable (lever PRB) event, and
      * those not put again because this lane already waited on the event while the placement's stable serial stood. */
     int64_t     pwd_put() const { return pwd_n_[0]; }
@@ -780,6 +785,9 @@ private:
     OpStager*       stager_ = nullptr;
     bool            staging_ = false;     /* the stager armed for the pass being issued */
     int             noyield_ = 0;         /* tp8 loop R107 (lever SNY): fn4 stage_noyield, read at an armed pass's start */
+    /* tp8 loop R115 (lever FLH): set_link_hold_next's word for the next pass / this pass's; the collectives it held the link for */
+    bool            link_hold_next_ = false, link_hold_ = false;
+    int64_t         link_hold_n_ = 0;
     int issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n);
     ArchStepFn      arch_step_ = nullptr;
     uint64_t        (*arch_pass_key_)(RadCtx*, const RadBatch*, const int32_t*) = nullptr;

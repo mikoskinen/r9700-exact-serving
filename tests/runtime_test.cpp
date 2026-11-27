@@ -4252,4 +4252,78 @@ TEST(d156_the_host_thread_monitor_reads_proc_and_times_steps_by_kind) {
     if (l0.empty() || l1.empty()) std::printf("  d156 lines: [%s] [%s]\n", l0.c_str(), l1.c_str());
 }
 
+/* Lever FLH (tp8 loop R115, PREFILL round 115; prb_pie.h kPrbXFlh): Ctx::set_link_hold_next makes the NEXT pass's device collectives
+ * take the card's link hold although the stager does not arm it, as an armed pass's do (issue.cpp: stage_link_hold), so the swap
+ * copy lists beside it (RAD_COPY_YIELD) pause during them. Unset (today): an unarmed pass's collectives hold nothing. One pass only;
+ * an armed pass holds as before (counted by the stager, not as an unarmed hold); fn4 stage_noyield only acts on armed passes. */
+struct FlhStager final : rad::OpStager {
+    bool arm = false;
+    int held = 0, unheld = 0;
+    bool begin_pass(const RadBatch*) override { return arm; }
+    int before_op(rad_op, RadStream, bool* resync) override { *resync = false; return RAD_OK; }
+    int end_pass(RadStream) override { return RAD_OK; }
+    void note_link_hold(bool h) override { if (h) ++held; else ++unheld; }
+};
+TEST(flh_an_unarmed_pass_marked_by_the_engine_holds_the_link_for_its_collectives_once) {
+    Fixture f;
+    rad_weight w = f.add_weight("blk.0.w", RAD_BF16, 8, 4, g_weight_bytes);
+    rad_buf    x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
+    rad_buf    y = f.add_buffer("y", RAD_BF16, 64, 8, 1024);
+    const rad_op ar = f.add_op("all_reduce", "M", { 8192 }, { k_pre }, { "prefill" }, &g_gemm_schema, { w });
+    const rad_op gm = f.add_op("gemm_nt", "M", { 8192 }, { k_pre }, { "prefill" }, &g_gemm_schema, { w });
+    CHECK_OK(f.start());
+    FlhStager stg;
+    f.ctx.set_stager(&stg);
+    auto body = [&](int n_ar, int n_gm) {
+        return [&, n_ar, n_gm](Ctx& c) {
+            for (int i = 0; i < n_ar; ++i) {
+                RadOperand opd[3] = { RAD_B(x), RAD_W(w), RAD_B(y) };
+                CHECK_OK(c.issue(ar, opd, 3, RAD_N_BATCH));
+            }
+            for (int i = 0; i < n_gm; ++i) {
+                RadOperand opd[3] = { RAD_B(x), RAD_W(w), RAD_B(y) };
+                CHECK_OK(c.issue(gm, opd, 3, RAD_N_BATCH));
+            }
+        };
+    };
+    /* today: an unarmed pass, no word -> no hold */
+    CHECK_OK(f.step(64, 0, body(2, 1)));
+    CHECK_EQ(f.ctx.link_holds_unarmed(), (int64_t)0);
+    CHECK_EQ(stg.held + stg.unheld, 0);
+    /* the word: that pass's two collectives hold, the GEMM does not */
+    f.ctx.set_link_hold_next(true);
+    CHECK_OK(f.step(64, 1, body(2, 1)));
+    CHECK_EQ(f.ctx.link_holds_unarmed(), (int64_t)2);
+    /* one pass only: the next one holds nothing */
+    CHECK_OK(f.step(64, 2, body(3, 0)));
+    CHECK_EQ(f.ctx.link_holds_unarmed(), (int64_t)2);
+    /* an armed pass holds as before (the stager counts it); the word adds no unarmed hold and is gone after it */
+    stg.arm = true;
+    f.ctx.set_link_hold_next(true);
+    CHECK_OK(f.step(64, 3, body(1, 1)));
+    CHECK_EQ(stg.held, 1);
+    CHECK_EQ(stg.unheld, 0);
+    CHECK_EQ(f.ctx.link_holds_unarmed(), (int64_t)2);
+    stg.arm = false;
+    CHECK_OK(f.step(64, 4, body(1, 0)));
+    CHECK_EQ(f.ctx.link_holds_unarmed(), (int64_t)2);
+    /* fn4 stage_noyield 1 (lever SNY) leaves an armed pass without holds; an unarmed pass with the word still holds */
+    std::string err;
+    int sw[rad::fn4::kSwitches];
+    REQUIRE(rad::fn4::request("stage_noyield", 1, &err));
+    (void)rad::fn4::apply_pending(5, sw);
+    stg.arm = true;
+    CHECK_OK(f.step(64, 5, body(1, 0)));
+    CHECK_EQ(stg.held, 1);
+    CHECK_EQ(stg.unheld, 1);
+    stg.arm = false;
+    f.ctx.set_link_hold_next(true);
+    CHECK_OK(f.step(64, 6, body(1, 0)));
+    CHECK_EQ(f.ctx.link_holds_unarmed(), (int64_t)3);
+    REQUIRE(rad::fn4::request("stage_noyield", 0, &err));
+    (void)rad::fn4::apply_pending(7, sw);
+    f.ctx.set_stager(nullptr);
+    f.ctx.shutdown();
+}
+
 RAD_TEST_MAIN_HOST_KARGS()

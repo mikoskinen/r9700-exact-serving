@@ -1181,8 +1181,10 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
      * (see rad_link_hold). Taken after every wait this op's operands put on the stream, so nothing
      * between hold and release can wait on a weight stuck behind a yielding list. */
     /* tp8 loop R107 (lever SNY): unless fn4 stage_noyield (read at the pass's start: noyield_) */
-    const bool hold = stage_link_hold(staging_, p.collective, dom == RAD_DOMAIN_DEVICE, noyield_);
+    /* tp8 loop R115 (lever FLH): an unarmed pass the engine marked (set_link_hold_next) holds as an armed one does */
+    const bool hold = stage_link_hold(staging_ || link_hold_, p.collective, dom == RAD_DOMAIN_DEVICE, noyield_);
     if (staging_ && p.collective && dom == RAD_DOMAIN_DEVICE && stager_) stager_->note_link_hold(hold);
+    if (hold && link_hold_ && !staging_) ++link_hold_n_;
     const RadArgs* la = &ip.args;
     RadArgs gate_args;
     if (hold) {

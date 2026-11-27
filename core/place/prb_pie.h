@@ -132,6 +132,16 @@ constexpr int kPrbXFrl = 1024;
  * cone's units still pooled after the leave are staged, the victims already back are not); without it the cone runs unarmed as
  * FEL's (START 61 E: FEL armed +46 / +89 ms at 64k / 130k with the cone read in place). */
 constexpr int kPrbXFrlArm = 2048;
+/* Lever FLH (tp8 loop R115, PREFILL round 115): + 4096 (with 64) -- a FEL / FRL last pass's segments that the prefill stager does
+ * not arm take the card's link hold around their collectives, as an armed pass's do (Ctx::set_link_hold_next; issue.cpp's
+ * stage_link_hold), so lever PRB's swap copies issued behind them (FRL's partial leaves, FEL's leave: RAD_COPY_YIELD lists) pause
+ * during each collective instead of sharing the inbound link with it. Measured premise (START 75 mx75-frl, FINDINGS PREFILL NOTE
+ * 03:02, the follower's PF_OPS at 64k): under {1915} the body segments [12, 20) ran their collectives r / h / g at 4.20-4.31 ms a
+ * layer against 1.02-1.17 in A's armed pass and in FRL's first segment (no copies beside it yet), the cone's first layers' r at
+ * 9.0-9.3 (F {891}: 7.9-9.2 at 20-23) against 1.3-2.2; the body [10, 20) 267.3 vs 145.4 ms. Placement of link time only (rule A:
+ * the same copies, the same collectives, the same bytes). The follower's own. */
+constexpr int kPrbXFlh = 4096;
+inline bool flh_hold(int prb_x, bool fel_pass, bool armed) { return prb_x > 0 && (prb_x & kPrbXFlh) != 0 && fel_pass && !armed; }
 /* fel_mode's flags */
 constexpr int kFelOn = 1, kFelFill = 2, kFelArmed = 4, kFelRoll = 8, kFelConeArm = 16;
 

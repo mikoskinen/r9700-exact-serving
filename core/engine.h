@@ -536,6 +536,9 @@ private:
      * each body segment but the last, its layers' body units leave and victims (lowest cone layer first) take their slots. */
     struct FrlAcc { int64_t passes = 0, parts = 0, dropped = 0, back = 0, bytes = 0; double ms = 0; } frl_acc_;
     int64_t    frl_pass_back_ = 0, frl_pass_bytes_ = 0, frl_pass_parts_ = 0;   /* this pass's partial leaves (the FRL line) */
+    /* Lever FLH (tp8 loop R115, prb_pie.h kPrbXFlh): this pass's segments sent with the link hold word, the run's sums, rank 0's
+     * unarmed holds at the last line (the FLH line) */
+    int64_t    flh_pass_parts_ = 0, flh_acc_passes_ = 0, flh_acc_parts_ = 0, flh_holds0_ = 0;
     int        prb_leave_part(int32_t lo, int32_t hi, const char* why);
     int64_t    ifl_loan0_ = -1, ifl_loan1_ = -1;   /* rank 0's arena loan before / after the last IFL step (log) */
     int        ifl_loan();

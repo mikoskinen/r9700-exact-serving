@@ -3256,6 +3256,9 @@ int Engine::follower_loop() {
                          : !declared ? fmt("layer %d is not a declared segment boundary (RADIANCE_PP_SEG_LAYERS)", L).c_str()
                                      : "the body end is not inside this pass");
         }
+        /* lever FLH (tp8 loop R115, pp_prb_x + 4096): this FEL / FRL pass's unarmed segments hold the link around their
+         * collectives (read once a pass, as FEL's mode) */
+        const bool flh_pass = fel && flh_hold(fn4::pp_prb_x(), true, false);
         if (fel) {
             /* lever FRL (tp8 loop R114, pp_prb_x + 1024): the body cut at its declared boundaries, a partial leave behind each */
             for (const auto& pp : fel_parts(fel_m, pass_h0, (int)prb_layers_, pass_t, segs)) parts.push_back(pp);
@@ -3555,6 +3558,12 @@ int Engine::follower_loop() {
                     return fail_loop(pt);
                 }
             }
+            /* lever FLH (tp8 loop R115): the segment about to go out holds the link around its collectives unless the stager arms
+             * it (Ctx::run_step drops the word for an armed pass, which holds anyway); every rank parked */
+            if (flh_pass) {
+                for (auto& r : ranks_) r->ctx.set_link_hold_next(true);
+                ++flh_pass_parts_;
+            }
             issue_sched_.store(&ls, std::memory_order_release);
             if (split || fel) pp_set_pass(lane, RAD_PP_PART_SEG, parts[k].first, parts[k].second, band, 0, tband, rband, rkeys);
             else pp_set_pass(lane, RAD_PP_PART_WHOLE, 0, 0, band, 0, tband, rband, rkeys);
@@ -3625,6 +3634,18 @@ int Engine::follower_loop() {
         if (cfg_.profile_ops && sstep > 0 && (sstep % prof_every) == 0) {
             RAD_INFO("follower: --profile-ops tables after step %d (lane %d; RADIANCE_PROFILE_EVERY=%d, tp8 dev D9)", sstep, lane, prof_every);
             for (auto& rk : ranks_) rk->ctx.dump_profile();
+        }
+        /* lever FLH (tp8 loop R115): one line a pass that held (rank 0's holds; the ranks are parked) */
+        if (flh_pass && flh_pass_parts_ > 0) {
+            const int64_t h0 = ranks_.empty() ? 0 : ranks_[0]->ctx.link_holds_unarmed();
+            ++flh_acc_passes_;
+            flh_acc_parts_ += flh_pass_parts_;
+            RAD_INFO("lever FLH (pp_prb_x + 4096, tp8 loop R115): step %d's last pass: %lld of its %zu segments went out with the "
+                     "link hold for their collectives (an armed one holds anyway); rank 0 %lld unarmed holds this pass; so far %lld "
+                     "passes, %lld segments", sstep, (long long)flh_pass_parts_, parts.size(), (long long)(h0 - flh_holds0_),
+                     (long long)flh_acc_passes_, (long long)flh_acc_parts_);
+            flh_holds0_ = h0;
+            flh_pass_parts_ = 0;
         }
         /* Lever PRB: behind the prompt's pass through the cone, the body leaves and the cone's units come back (the ranks
          * are parked; the copies wait on an event behind the pass just issued). */

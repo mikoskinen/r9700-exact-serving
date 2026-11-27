@@ -3404,6 +3404,27 @@ TEST(lever_fel_mode_and_which_last_pass_runs_as_body_and_cone_segments) {
     CHECK(!rad::fel_splits(all, true, true, true, false, false, true, 10, 31, 31));    /* nothing from L on */
 }
 
+/* Lever FLH (tp8 loop R115, PREFILL round 115): pp_prb_x + 4096 -- a FEL / FRL last pass's segments that the stager does not arm hold
+ * the link around their collectives (the Ctx side: runtime_test flh_*). The engine asks only on a FEL pass; the bit changes no FEL
+ * mode, no part and nothing else of the flag set (FEL's flags with and without it are equal); 4096 alone, or on a pass that is not
+ * FEL's, holds nothing; an armed segment is the Ctx's to hold (flh_hold with armed = true is false). */
+TEST(lever_flh_holds_only_a_fel_pass_s_unarmed_segments_and_changes_no_fel_flag) {
+    CHECK_EQ(rad::kPrbXFlh, 4096);
+    for (int v : { 64, 1088, 1147, 1403, 1915, 3451, 3963 }) {
+        CHECK_EQ(rad::fel_mode(0, v + 4096), rad::fel_mode(0, v));       /* FLH is no FEL flag */
+        CHECK(rad::flh_hold(v + 4096, true, false));
+        CHECK(!rad::flh_hold(v, true, false));                          /* today */
+        CHECK(!rad::flh_hold(v + 4096, false, false));                  /* not a FEL pass */
+        CHECK(!rad::flh_hold(v + 4096, true, true));                    /* armed: the Ctx holds anyway */
+        const std::vector<int32_t> segs = { 12, 14, 16, 18, 20 };
+        CHECK(rad::fel_parts(rad::fel_mode(0, v + 4096), 10, 20, 31, segs) == rad::fel_parts(rad::fel_mode(0, v), 10, 20, 31, segs));
+    }
+    CHECK(!rad::flh_hold(0, true, false));
+    CHECK(rad::flh_hold(4096, true, false));    /* the engine asks only where FEL split the pass (FEL needs 64) */
+    CHECK_EQ(rad::fel_mode(0, 4096), 0);
+    CHECK(!rad::flh_hold(-1, true, false));
+}
+
 /* Lever FRL (tp8 loop R114, PREFILL round 114): FEL's leave rolled over the last pass's body. The flag (pp_prb_x 1024, with 64), the
  * parts (the body cut at the declared boundaries inside it, then the cone), and on a PRB rig with a two-layer body the rolling leave
  * itself: the entry, then behind each body layer's 'segment' (compute work in flight) that layer's body units leave by address and
