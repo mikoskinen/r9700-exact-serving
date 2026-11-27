@@ -15,6 +15,7 @@
 #include "build/startup.h"
 #include "build/rad_build.h"
 #include "device/device.h"
+#include "device/fault_marks.h"   /* tp8 loop D157 / D158 */
 #include "format/radfile.h"
 #include "gen_config.h"
 #include "kvstream/stage.h"
@@ -880,6 +881,9 @@ void Engine::rank_loop(int index) {
             /* prefill15 T2 (RADIANCE_PP_PRB_WINDOW): a pass after a PRB swap gets marks around it and its waits on the swap's copies */
             const bool pw = prbw_passes_ > 0 && what != kIssueSampler && b->enc == 0 && prbw_pass_begin(r, b);
             if (hiss) hiss_t0_ = rad_mono_ns();
+            /* tp8 loop D157 / D158 (RADIANCE_FAULT_MARKS=1, DECODE round 127): this pass at its stream's queue position, for a
+             * GPU memory fault's report to name the pass its packet in flight belongs to (device/fault_marks.h); log only */
+            if (what != kIssueSampler && fault_marks_on()) fault_mark_pass(r, *b, what);
             int s = what == kIssueSampler ? RAD_OK : r.ctx.run_step(b);
             if (hiss) hiss_t1_ = rad_mono_ns();
             if (pw) prbw_pass_end(r);

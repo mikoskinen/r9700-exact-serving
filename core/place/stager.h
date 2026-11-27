@@ -136,6 +136,7 @@ public:
     /* Per pass, before release: where the ring is for the step -- the region at the full plan,
      * `low` at the span's shared level -- or null when the step's level lends both. */
     void set_ring(char* base) { want_ = base; }
+    char* want() const { return want_; }   /* tp8 loop D157 / D158: what set_ring asked for this pass (the fault marks' line) */
     /* The ring's two places: at the full plan, and at the span's shared level (the same one when
      * there is no such level). */
     char*   ring_full() const { return region_; }

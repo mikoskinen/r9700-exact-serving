@@ -577,6 +577,9 @@ int64_t dev_stuck_ms() {
     const auto f = dev()->stuck_ms;
     return f ? f() : 0;
 }
+void dev_fault_mark(RadStream s, const char* text) {   /* tp8 loop D157 / D158 */
+    if (const auto f = dev()->fault_mark) (void)f(s, text);
+}
 std::string dev_dma_lane(int device) {
     if (!dev()->dma_lane) return std::string();
     return dev_string(256, [&](char* b, int n) { return dev()->dma_lane(device, b, n); });

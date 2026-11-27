@@ -1553,6 +1553,10 @@ private:
     void missl_credit(Rank& r, MissRank& ml, int layer, int bank, const int32_t* h, int now_step);
     void missl_issued(Rank& r, MissRank& ml, const RadBatch& b);
     void rank_loop(int rank);
+    /* tp8 loop D157 / D158 (RADIANCE_FAULT_MARKS=1, DECODE round 127; engine_fmark.cpp): rank r's pass `b` marked at its stream's
+     * queue position before it is issued (device/fault_marks.h) -- what it is, its pipeline part, arena level, stager ring,
+     * arena loan and the switches that touch them; log only, read by a GPU memory fault's report */
+    void fault_mark_pass(Rank& r, const RadBatch& b, int what);
 
     /* ---- tp8 loop item 7 (RADIANCE_STUCK_EXIT_S=N, 1 .. 86400 s; unset / 0 = today: no watchdog): the step / follower
      * loop's watchdog (util/stallwatch.h StuckExit). No loop iteration for N s ends the process with exit 70 after failing

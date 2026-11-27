@@ -12,6 +12,7 @@
 #include "device/aql.h"
 #include "device/device.h"
 #include "device/directio.h"
+#include "device/fault_marks.h"   /* tp8 loop D157 / D158 */
 #include "sched/advance.h"
 
 #include <algorithm>
@@ -2613,6 +2614,83 @@ TEST(w37_cko_random_tapes_keep_the_recordings_proof_and_cik_off_plays_the_packet
     CHECK(ahead_chained > 0);
     CHECK(kept > 0);
     CHECK_EQ(same_off, off_n);
+}
+
+/* tp8 loop D157 / D158 (DECODE round 127, RADIANCE_FAULT_MARKS): a fault report names the pass its packet in flight belongs to --
+ * the newest mark of that queue at or before the packet -- whatever the other queues marked meanwhile, after the ring wrapped,
+ * at a packet older than every kept mark and at a queue with no marks; and the backend call is a no-op where it is null. */
+TEST(fault_marks_name_the_pass_of_the_faulting_packet_per_queue_across_a_wrapped_ring) {
+    using rad::FaultMarks;
+    static FaultMarks fm;   /* ~1 MB: not on the stack */
+    int qa = 0, qb = 0, qc = 0;
+    const void* A = &qa; const void* B = &qb; const void* C = &qc;
+    /* two queues marked in turn: A's passes start at packets 100, 160, 220, ... (60 a pass), B's at 7, 17, 27, ... */
+    const int n = FaultMarks::kCap + 700;   /* wraps: the oldest 700 marks are gone */
+    for (int i = 0; i < n; ++i) {
+        char t[64];
+        std::snprintf(t, sizeof t, "A pass %d", i);
+        fm.add(A, 100 + 60 * (uint64_t)i, 1000 + (uint64_t)i, t);
+        std::snprintf(t, sizeof t, "B pass %d", i);
+        fm.add(B, 7 + 10 * (uint64_t)i, 1000 + (uint64_t)i, t);
+    }
+    CHECK_EQ(fm.marked(), (uint64_t)(2 * n));
+    /* A packet inside A's pass k = n - 5: packets [100 + 60k, 100 + 60(k + 1)) */
+    const int k = n - 5;
+    auto in_pass = [&](const std::vector<std::string>& v) -> std::string {
+        for (const std::string& l : v)
+            if (l.find("IN THIS PASS") != std::string::npos) return l;
+        return std::string();
+    };
+    auto next_pass = [&](const std::vector<std::string>& v) -> std::string {
+        for (const std::string& l : v)
+            if (l.find("next pass") != std::string::npos) return l;
+        return std::string();
+    };
+    for (uint64_t off : { (uint64_t)0, (uint64_t)1, (uint64_t)59 }) {
+        const std::vector<std::string> v = fm.around(A, 100 + 60 * (uint64_t)k + off, 2000000, 3);
+        char want[32], nxt[32];
+        std::snprintf(want, sizeof want, "A pass %d", k);
+        std::snprintf(nxt, sizeof nxt, "A pass %d", k + 1);
+        CHECK(in_pass(v).find(want) != std::string::npos);
+        CHECK(next_pass(v).find(nxt) != std::string::npos);
+        CHECK_EQ(v.size(), (size_t)4);   /* two before it, it, the next */
+        for (const std::string& l : v) CHECK(l.find("B pass") == std::string::npos);
+    }
+    /* the newest pass: no next */
+    {
+        const std::vector<std::string> v = fm.around(A, 100 + 60 * (uint64_t)(n - 1) + 3, 2000000, 3);
+        CHECK(in_pass(v).find("A pass " + std::to_string(n - 1)) != std::string::npos);
+        CHECK(next_pass(v).empty());
+    }
+    /* B at its own positions */
+    {
+        const std::vector<std::string> v = fm.around(B, 7 + 10 * (uint64_t)(n - 2) + 4, 2000000, 1);
+        CHECK(in_pass(v).find("B pass " + std::to_string(n - 2)) != std::string::npos);
+        CHECK(next_pass(v).find("B pass " + std::to_string(n - 1)) != std::string::npos);
+        CHECK_EQ(v.size(), (size_t)2);
+    }
+    /* a packet older than every mark kept: said so, and the first kept mark named as the next */
+    {
+        const std::vector<std::string> v = fm.around(A, 150, 2000000, 3);
+        CHECK(!v.empty() && v[0].find("older than every mark") != std::string::npos);
+        CHECK(in_pass(v).empty());
+        CHECK(!next_pass(v).empty());
+    }
+    /* a queue nothing marked */
+    CHECK(fm.around(C, 5, 2000000, 3).empty());
+    /* a text past the slot is cut, not overflowed */
+    {
+        std::string big(3 * FaultMarks::kText, 'x');
+        fm.add(C, 9, 1, big.c_str());
+        const std::vector<std::string> v = fm.around(C, 9, 2, 3);
+        CHECK_EQ(v.size(), (size_t)1);
+        CHECK(v[0].find(std::string(FaultMarks::kText - 1, 'x')) != std::string::npos);
+        CHECK(v[0].find(std::string(FaultMarks::kText, 'x')) == std::string::npos);
+    }
+    /* the host backend has no fault_mark: the engine's call is a no-op */
+    Stream st;
+    rad::dev_fault_mark(st.s, "a mark on the host backend");
+    CHECK(true);
 }
 
 RAD_TEST_MAIN_HOST_KARGS()
