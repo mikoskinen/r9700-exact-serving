@@ -757,6 +757,27 @@ struct BiTr {
     FILE* f = nullptr;
     FILE* fn = nullptr;
     std::vector<uint32_t> host;
+    /* Lever DFD (DRAFTER round 260, DF2 step 2b: the target-side inputs of an offline DFly2 drafter read): VALUE points
+     * beside the fingerprints. RADIANCE_DS41_BITRACE_VAL=<items> (comma list; the tracer must be on): a layer number = that
+     * layer's attention input (xn, after its collapse + norm) as bf16 rows, 'f' = the final hidden (after the final norm,
+     * the head's input); a 't' suffix keeps only each sequence's TAIL rows in a step, the last RADIANCE_DS41_BITRACE_VTAIL
+     * (256) of its rows (a decode / verify step's rows whole, a prompt chunk's end: an anchor's window). Copied by a cast op into
+     * a persist plane of one slot a held item, written at the step's end to <dir>/bv-r<rank>-<pid>.bin by the local ranks
+     * of RADIANCE_DS41_BITRACE_VRANKS (bit mask, default 1 = rank 0). An SP layer's quarter xn (P26) is gathered whole
+     * first under this mode only. Unset: nothing declared or issued (the tracer as before). */
+    bool von = false;
+    std::vector<int> vl;               /* the listed items: a layer, -1 = the final hidden */
+    std::vector<uint8_t> vtail;        /* per listed item: 1 = tail rows only */
+    int64_t vtrows = 256;
+    unsigned vranks = 1;
+    rad_buf vplane = 0;                /* [vcap * max_tok, n_embd] bf16 */
+    int64_t vcap = 0;                  /* slots: the listed items this node issues */
+    rad_op vop_xn = 0, vop_fin = 0;    /* cast bf16 -> bf16 (a row copy) of xn / final_hidden into a slot */
+    int vn = 0;                        /* value points issued this pass */
+    std::vector<int32_t> vpl, vpr, vpt;   /* this pass's points: item (layer / -1), rows, tail flag */
+    int64_t vdrop = 0;
+    FILE* vf = nullptr;
+    std::vector<uint16_t> vhost;
 };
 
 struct Model {
@@ -10902,11 +10923,161 @@ static int bt_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
         fprintf(stderr, "radiance: deepseek41: lever BI's tracer ON (RADIANCE_DS41_BITRACE=%s): %zu traced buffers, %lld "
                         "points a step at most, rows at positions %lld..%lld, layers below %d; passes not recorded\n",
                 t.dir.c_str(), t.op.size(), (long long)t.cap, (long long)t.pmin, (long long)t.pmax - 1, t.lmax);
+    /* lever DFD: the value points (BiTr) */
+    if (const char* e = std::getenv("RADIANCE_DS41_BITRACE_VAL"); e && *e && std::strcmp(e, "0")) {
+        for (const char* s = e; *s;) {
+            while (*s == ',' || *s == ' ') ++s;
+            if (!*s) break;
+            int l = -2;
+            if (*s == 'f' || *s == 'F') {
+                l = -1;
+                ++s;
+            } else if (*s >= '0' && *s <= '9') {
+                char* end = nullptr;
+                l = (int)std::strtol(s, &end, 10);
+                s = end;
+            }
+            bool tail = false;
+            if (*s == 't' || *s == 'T') {
+                tail = true;
+                ++s;
+            }
+            if (l < -1 || l >= (int)m.c.n_layer || (*s && *s != ',' && *s != ' ')) {
+                fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_BITRACE_VAL=%s: an item is a layer below %lld or 'f', "
+                                "optionally with a 't' suffix (tail rows)\n", e, (long long)m.c.n_layer);
+                return RAD_E_INVAL;
+            }
+            t.vl.push_back(l);
+            t.vtail.push_back(tail ? 1 : 0);
+        }
+        if (t.vl.empty()) return RAD_E_INVAL;
+        if (const char* v = std::getenv("RADIANCE_DS41_BITRACE_VTAIL")) t.vtrows = std::max<int64_t>(1, std::atoll(v));
+        if (const char* v = std::getenv("RADIANCE_DS41_BITRACE_VRANKS")) t.vranks = (unsigned)std::strtoul(v, nullptr, 0);
+        int64_t cap = 0;
+        for (const int l : t.vl) cap += (l < 0 ? lr_shell(m) : m.lr.held(l)) ? 1 : 0;
+        t.vcap = std::max<int64_t>(cap, 1);
+        const int64_t D = m.c.n_embd;
+        t.vplane = decl_b(b, m.nm.f("bi_value_plane"), RAD_BF16, { t.vcap * MT, D }, RAD_BUF_PERSIST);
+        if (!t.vplane) return RAD_E_INVAL;
+        const auto row_copy = [&](rad_buf src) {
+            return op(b, "cast", { RAD_RANGE("M", 1, MT), RAD_INT("n", D), RAD_STR("from", "bf16"), RAD_STR("to", "bf16") },
+                      {}, { src }, { t.vplane });
+        };
+        t.vop_xn = row_copy(m.xn);
+        t.vop_fin = row_copy(m.final_hidden);
+        if (!t.vop_xn || !t.vop_fin) return RAD_E_UNSUPPORTED;
+        t.von = true;
+        if (ctx->rank == 0 && !ctx->shape_probe)
+            fprintf(stderr, "radiance: deepseek41: lever DFD's value points ON (RADIANCE_DS41_BITRACE_VAL=%s): %zu items, %lld "
+                            "slots on this node (%.1f MiB a rank), tail rows %lld, writing ranks mask 0x%x\n",
+                    e, t.vl.size(), (long long)t.vcap, (double)(t.vcap * MT * D * 2) / 1048576.0, (long long)t.vtrows,
+                    t.vranks);
+    }
     return RAD_OK;
+}
+/* lever DFD: a value point -- `rows` rows of xn at layer l (or of the final hidden, l < 0) into the pass's next slot. */
+static void bv_pt(RadCtx* x, Model& m, rad_buf buf, int64_t rows, int l) {
+    auto& t = m.bt;
+    if (!t.von || !buf || rows <= 0) return;
+    const bool fin = buf == m.final_hidden && l < 0;
+    if (!fin && !(buf == m.xn && l >= 0)) return;
+    const int want = fin ? -1 : l;
+    int k = -1;
+    for (size_t i = 0; i < t.vl.size(); ++i)
+        if (t.vl[i] == want) k = (int)i;
+    if (k < 0) return;
+    if (t.vn >= t.vcap) {
+        if (t.vdrop++ == 0 && rad_rank(x) == 0)
+            fprintf(stderr, "radiance: deepseek41: lever DFD: a pass issued more value points than its %lld slots (item %d "
+                            "dropped; counted)\n", (long long)t.vcap, want);
+        return;
+    }
+    RAD_ISSUE_N(x, fin ? t.vop_fin : t.vop_xn, rows, brows(buf, rows),
+                brow_slice(t.vplane, (int64_t)t.vn * m.g.max_tok, rows, m.c.n_embd));
+    t.vpl.push_back(want);
+    t.vpr.push_back((int32_t)rows);
+    t.vpt.push_back(t.vtail[(size_t)k]);
+    ++t.vn;
+}
+/* lever DFD: the pass's value points to the host (one synchronisation) and to <dir>/bv-r<rank>-<pid>.bin. Record 'BVL1':
+ * {magic, rank, step, T, S, NO, npts, D, pp node (-1 none), n_spec}, cu[S + 1], seq_ids[S], out_ids[NO], tokens[T],
+ * positions[T]; then per point {item, rows, nsel, tail}, its nsel row indices, nsel x D bf16. */
+static void bv_flush(RadCtx* x, Model& m, const RadBatch* batch) {
+    auto& t = m.bt;
+    if (!t.von || t.vn == 0) return;
+    const int n = t.vn;
+    t.vn = 0;
+    const int rank = rad_rank(x);
+    if (rank < 0 || rank >= 32 || !((t.vranks >> rank) & 1u)) {
+        t.vpl.clear(), t.vpr.clear(), t.vpt.clear();
+        return;
+    }
+    const int64_t T = batch->n_tok, S = batch->n_seq, NO = batch->n_out > 0 ? batch->n_out : 0, MT = m.g.max_tok,
+                  D = m.c.n_embd;
+    const RadStream st = rad_stream(x);
+    std::vector<int32_t> tok((size_t)T), pos((size_t)T), cu((size_t)S + 1), sid((size_t)S), oid((size_t)NO);
+    auto cp = [&](void* dst, const void* src, int64_t bytes) {
+        if (src && bytes > 0) rad_memcpy_async(dst, src, bytes, st);
+    };
+    cp(tok.data(), batch->token_ids, T * 4);
+    cp(pos.data(), batch->positions, T * 4);
+    cp(cu.data(), batch->cu_seqlens, (S + 1) * 4);
+    cp(sid.data(), batch->seq_ids, S * 4);
+    cp(oid.data(), batch->out_ids, NO * 4);
+    if (t.vhost.size() < (size_t)n * (size_t)MT * (size_t)D) t.vhost.resize((size_t)n * (size_t)MT * (size_t)D);
+    const char* dev = (const char*)rad_buf_ptr(x, t.vplane);
+    for (int i = 0; i < n; ++i)
+        cp(t.vhost.data() + (size_t)i * (size_t)MT * (size_t)D, dev + (size_t)i * (size_t)MT * (size_t)D * 2,
+           (int64_t)t.vpr[(size_t)i] * D * 2);
+    rad_stream_sync(st);
+    if (!t.vf) {
+        char path[1024];
+        snprintf(path, sizeof path, "%s/bv-r%d-%d.bin", t.dir.c_str(), rank, (int)getpid());
+        t.vf = fopen(path, "ab");
+        if (!t.vf) {
+            fprintf(stderr, "radiance: deepseek41: lever DFD cannot open %s: value points off\n", path);
+            t.von = false;
+            return;
+        }
+    }
+    struct {
+        char magic[4];
+        int32_t rank;
+        int64_t step;
+        int32_t T, S, NO, npts, D, node, spec, pad;
+    } h{ { 'B', 'V', 'L', '1' }, rank, (int64_t)batch->step, (int32_t)T, (int32_t)S, (int32_t)NO, n, (int32_t)D,
+         m.pp ? (int32_t)m.pp_rank : -1, (int32_t)batch->n_spec, 0 };
+    fwrite(&h, sizeof h, 1, t.vf);
+    fwrite(cu.data(), 4, cu.size(), t.vf);
+    fwrite(sid.data(), 4, sid.size(), t.vf);
+    fwrite(oid.data(), 4, oid.size(), t.vf);
+    fwrite(tok.data(), 4, tok.size(), t.vf);
+    fwrite(pos.data(), 4, pos.size(), t.vf);
+    std::vector<int32_t> sel;
+    for (int i = 0; i < n; ++i) {
+        const int64_t rows = std::min<int64_t>(t.vpr[(size_t)i], T);
+        sel.clear();
+        for (int64_t s = 0; s < S; ++s) {
+            const int64_t a = cu[(size_t)s], z = std::min<int64_t>(cu[(size_t)s + 1], rows);
+            if (!t.vpt[(size_t)i]) {
+                for (int64_t r = a; r < z; ++r) sel.push_back((int32_t)r);
+            } else {
+                for (int64_t r = std::max<int64_t>(a, z - t.vtrows); r < z; ++r) sel.push_back((int32_t)r);
+            }
+        }
+        const int32_t ph[4] = { t.vpl[(size_t)i], (int32_t)rows, (int32_t)sel.size(), t.vpt[(size_t)i] };
+        fwrite(ph, 4, 4, t.vf);
+        fwrite(sel.data(), 4, sel.size(), t.vf);
+        const uint16_t* base = t.vhost.data() + (size_t)i * (size_t)MT * (size_t)D;
+        for (const int32_t r : sel) fwrite(base + (size_t)r * (size_t)D, 2, (size_t)D, t.vf);
+    }
+    fflush(t.vf);
+    t.vpl.clear(), t.vpr.clear(), t.vpt.clear();
 }
 /* One point: `rows` rows of `buf` as the last op left them. */
 static void bt_pt(RadCtx* x, Model& m, rad_buf buf, int64_t rows, const char* name, int l, int kind = 0) {
     auto& t = m.bt;
+    bv_pt(x, m, buf, rows, l);   /* lever DFD */
     if (!t.on || !buf || rows <= 0 || t.n >= t.cap || l >= t.lmax) return;
     const auto it = t.op.find(buf);
     if (it == t.op.end() || !it->second) return;
@@ -10923,10 +11094,13 @@ static void bt_begin(Model& m) {
     m.bt.n = 0;
     m.bt.names.clear();
     m.bt.kind.clear();
+    m.bt.vn = 0;   /* lever DFD */
+    m.bt.vpl.clear(), m.bt.vpr.clear(), m.bt.vpt.clear();
 }
 /* The step's end: the plane and the batch's rows to the host (one synchronisation), the selected rows to the file. */
 static void bt_flush(RadCtx* x, Model& m, const RadBatch* batch) {
     auto& t = m.bt;
+    bv_flush(x, m, batch);   /* lever DFD */
     if (!t.on || t.n == 0) return;
     const int64_t T = batch->n_tok, S = batch->n_seq, NO = batch->n_out > 0 ? batch->n_out : 0, MT = m.g.max_tok;
     const RadStream st = rad_stream(x);
@@ -14232,6 +14406,8 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                     RAD_ISSUE_N(x, m.sp_ag_iw, T * c.ih, brows(m.iw, T), RAD_NONE);
                     ++sp_aw;
                 }
+                /* lever DFD: a value point reads xn on every row -- gathered whole under the value mode only */
+                if (m.bt.von && m.sp_ag_x) RAD_ISSUE_N(x, m.sp_ag_x, T * D, brows(m.xn, T), RAD_NONE);
                 xn_sh = false;   /* xn past this rank's quarter is stale; nothing reads it before the next layer writes it */
                 ++sp_at;
             }
