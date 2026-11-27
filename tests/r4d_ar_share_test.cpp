@@ -321,4 +321,151 @@ TEST(a_bf16_gather_keeps_the_instance_view) {
     CHECK(e == 2 && d == 0 && m == (long)kN);
 }
 
+/* ---- lever ARS2 (tp8 loop D190): the shared instance at half a message a slot, the streams gather in pieces ---------- */
+namespace {
+
+constexpr int kG = 32;   /* TI8_GROUP: the rows kernels' 32-element groups */
+
+/* The raw rows gather on four ranks as r4d_ar_sp_rows.hip's r4d_ar_ag_rows_kernel<T, 4, true> moves it, at the kernel's own
+ * index math (sp_shard, r4d_ar_shard_piece, the block partition over the launch's sg groups, 4 x 16-byte words a group):
+ * push my piece into every peer's slot [parity][me] from its start, then pull every peer's piece from my slot [parity][it].
+ * Words are uint32 stand-ins (a 16-byte word = 4 of them). Returns false if any access leaves a slot. */
+bool gather_model(std::vector<std::vector<uint32_t>>& buf, int n_rows, int rg, long slot_words16, int nb, int p_lo, int p_n,
+                  int parity) {
+    const int q = (n_rows + 3) / 4;
+    const int sg = p_n > 0 ? p_n : q * rg;
+    const int gpb = (sg + nb - 1) / nb;
+    std::vector<std::vector<uint32_t>> slot(4 * 8, std::vector<uint32_t>((size_t)slot_words16 * 4, 0xDEADBEEFu));
+    auto shard = [&](int r, long& g0, int& ng) {
+        const int lo = r * q < n_rows ? r * q : n_rows, hi = lo + q < n_rows ? lo + q : n_rows;
+        long g0s = (long)lo * rg; int ngs = (hi - lo) * rg;
+        r4d_ar_shard_piece(g0s, ngs, p_n > 0 ? p_lo : 0, p_n, &g0, &ng);
+    };
+    for (int me = 0; me < 4; ++me)
+        for (int b = 0; b < nb; ++b) {
+            const int gA = b * gpb, gB = gA + gpb < sg ? gA + gpb : sg;
+            long g0; int ng; shard(me, g0, ng);
+            const int gM = gB < ng ? gB : ng;
+            for (int k = 4 * gA; k < 4 * gM; ++k)
+                for (int peer = 0; peer < 4; ++peer) {
+                    if (peer == me) continue;
+                    if ((long)k >= slot_words16) return false;
+                    std::vector<uint32_t>& sl = slot[(size_t)peer * 8 + (size_t)parity * 4 + (size_t)me];
+                    for (int w = 0; w < 4; ++w) sl[(size_t)k * 4 + w] = buf[(size_t)me][(size_t)((g0 * 4 + k) * 4 + w)];
+                }
+        }
+    for (int me = 0; me < 4; ++me)
+        for (int b = 0; b < nb; ++b) {
+            const int gA = b * gpb, gB = gA + gpb < sg ? gA + gpb : sg;
+            for (int owner = 0; owner < 4; ++owner) {
+                if (owner == me) continue;
+                long g0; int ng; shard(owner, g0, ng);
+                const int gE = gB < ng ? gB : ng;
+                const std::vector<uint32_t>& sl = slot[(size_t)me * 8 + (size_t)parity * 4 + (size_t)owner];
+                for (int k = 4 * gA; k < 4 * gE; ++k) {
+                    if ((long)k >= slot_words16) return false;
+                    for (int w = 0; w < 4; ++w) buf[(size_t)me][(size_t)((g0 * 4 + k) * 4 + w)] = sl[(size_t)k * 4 + w];
+                }
+            }
+        }
+    return true;
+}
+
+std::vector<std::vector<uint32_t>> rank_bufs(int n_rows, int rg) {
+    /* rank r holds its own shard's words (its id in the top byte) and junk elsewhere, as before a gather */
+    const int q = (n_rows + 3) / 4;
+    std::vector<std::vector<uint32_t>> b(4, std::vector<uint32_t>((size_t)n_rows * rg * 16, 0));
+    for (int r = 0; r < 4; ++r)
+        for (size_t i = 0; i < b[(size_t)r].size(); ++i) {
+            const int rowi = (int)(i / ((size_t)rg * 16));
+            b[(size_t)r][i] = (rowi / q == r) ? (uint32_t)(0x01000000u * (r + 1) + i) : (uint32_t)(0xA5000000u + 7919u * i + r);
+        }
+    return b;
+}
+
+}  // namespace
+
+TEST(ars2_slot_switch_and_sizes) {
+    CHECK(r4d_ar_share_slot_parse(nullptr) == 1);
+    CHECK(r4d_ar_share_slot_parse("") == 1);
+    CHECK(r4d_ar_share_slot_parse("1") == 1);
+    CHECK(r4d_ar_share_slot_parse("22") == 1);
+    CHECK(r4d_ar_share_slot_parse("2") == 2);
+    CHECK(r4d_ar_slot_bytes(kN, 2, 1) == 42598400);
+    CHECK(r4d_ar_slot_bytes(kN, 2, 2) == 21299200);
+    /* what the half slot frees a card (8 slots + the packed copy's slot / 2 + slot / 16) */
+    const double full = 8.0 * 42598400 + 42598400 / 2 + 42598400 / 16, half = 8.0 * 21299200 + 21299200 / 2 + 21299200 / 16;
+    std::printf("  ARS2: the shared instance %.1f -> %.1f MiB a card (%.1f MiB freed, both nodes)\n", full / 1048576, half / 1048576,
+                (full - half) / 1048576);
+    CHECK(full - half > 170.0 * 1048576);
+}
+
+TEST(ars2_every_served_op_fits_the_half_slot_but_the_streams_gather_which_pieces) {
+    const long slot = r4d_ar_slot_bytes(kN, 2, 2);
+    int pieced = 0, cases = 0;
+    for (int rows = 4; rows <= 4160; ++rows) {
+        const long q = (rows + 3) / 4;
+        /* the exact two-shot all-reduce of rows x 5120 bf16 (ar_setup: 2 x message / world) */
+        CHECK(2L * rows * 5120 * 2 / 4 <= slot);
+        /* the rows reduce-scatter / gathers at row 5120 / 1280 / 512 / 32, the f32 compressor gather (row 1024 f32 = 2048 words) */
+        for (long row : { 5120L, 1280L, 512L, 32L, 2048L }) CHECK(q * row * 2 <= slot);
+        /* the streams gather, row 20480 */
+        const long sg = q * (20480 / kG), need = sg * kG * 2;
+        long gp = 0;
+        const int np = r4d_ar_rows_pieces(sg, slot, &gp);
+        ++cases;
+        CHECK(np >= 1);
+        CHECK(gp * kG * 2 <= slot);
+        CHECK((long)np * gp >= sg && (long)(np - 1) * gp < sg);
+        if (need <= slot) CHECK(np == 1);
+        else { CHECK(np == 2); ++pieced; }
+    }
+    std::printf("  ARS2: %d row counts 4..4160: the streams gather pieces into 2 at %d of them (rows > 2080), every other op fits\n",
+                cases, pieced);
+    CHECK(pieced == 4160 - 2080);
+}
+
+TEST(ars2_the_pieced_raw_gather_moves_the_whole_gathers_words) {
+    int runs = 0, bad = 0, oob = 0, ctl = 0;
+    for (int rows : { 4, 5, 7, 8, 13, 64, 100, 129, 257 })
+        for (int rg : { 1, 4, 16, 640 }) {
+            const int q = (rows + 3) / 4;
+            const long sg = (long)q * rg;
+            const long full16 = sg * 4;                          /* a full shard's 16-byte words */
+            const long half16 = (sg + 1) / 2 * 4;              /* half the groups, rounded up: a slot holds >= 1 group */
+            for (int nb : { 1, 3, 16, 64 }) {
+                std::vector<std::vector<uint32_t>> a = rank_bufs(rows, rg), b = a, want = a;
+                for (int r = 0; r < 4; ++r) want[(size_t)r] = a[(size_t)r];
+                /* the reference: every rank's own shard copied into every rank's buffer */
+                for (int r = 0; r < 4; ++r)
+                    for (int o = 0; o < 4; ++o)
+                        for (int i = o * q * rg * 16; i < std::min(rows, (o + 1) * q) * rg * 16; ++i)
+                            want[(size_t)r][(size_t)i] = a[(size_t)o][(size_t)i];
+                const bool okw = gather_model(a, rows, rg, full16, nb, 0, 0, runs & 1);
+                long gp = 0;
+                const int np = r4d_ar_rows_pieces(sg, half16 * 16, &gp);
+                bool okp = np >= 1;
+                for (int i = 0; okp && i < np; ++i) {
+                    const long lo = (long)i * gp, n = lo + gp < sg ? gp : sg - lo;
+                    okp = gather_model(b, rows, rg, half16, nb, (int)lo, (int)n, (runs + i) & 1);
+                }
+                ++runs;
+                if (!okw || !okp) ++oob;
+                if (a != want || b != want) ++bad;
+                /* control: the whole gather on the half slot must leave it (the guard the launcher's throw is) */
+                if (sg * 4 > half16) {
+                    std::vector<std::vector<uint32_t>> c = rank_bufs(rows, rg);
+                    if (!gather_model(c, rows, rg, half16, nb, 0, 0, 0)) ++ctl;
+                }
+            }
+        }
+    std::printf("  ARS2: %d gathers (rows 4..257, 1..640 groups a row, 1..64 blocks): whole on a full slot and pieced on a half slot "
+                "= the reference on every rank: %d differ, %d left a slot (want 0 / 0); control: the unpieced gather leaves the half "
+                "slot in %d runs\n", runs, bad, oob, ctl);
+    CHECK(runs > 100);
+    CHECK(bad == 0);
+    CHECK(oob == 0);
+    CHECK(ctl > 0);
+}
+
 RAD_TEST_MAIN()
