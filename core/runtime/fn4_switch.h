@@ -921,7 +921,12 @@
  *                   copy -> qi 0.67 ms a pass); XO lands 31-38 % of its gate_up units in time, the rest are read in place anyway.
  *                   Placement only (rule A): a pooled unit's bytes are the same from a staged copy and in place. Read at every call;
  *                   a layer whose staging ran finishes it (the splits key on it), so a flip mid-layer leaves no table patched.
- *                   Each node's own (the follower takes the leader's request); unset = the start's RADIANCE_PP_XO_SKIP (0 .. 3).
+ *                   Each node's own (the follower takes the leader's request); unset = the start's RADIANCE_PP_XO_SKIP (0 .. 7).
+ *                   4 (tp8 loop D158, DECODE round 127) = XO's gate_up copy job ends at the next 64 KiB above the down codes' start
+ *                   (kXoCutAlign) instead of at it, so the bytes right after the gate_up region land with the gate_up part (a unit
+ *                   whose rounded cut reaches its stride goes whole as one job): the A / B of the one XO data path found that only
+ *                   XO's split copy exposes -- at R4D_MXF_D3=2 PAD4K=0 the gate_up d ends exactly at the down codes, so until the
+ *                   down job lands the slot holds the previous unit's bytes there (FINDINGS DECODE NOTE 03:18 (4), H1). Same bytes.
  *   pp_prb_x        core, BOTH nodes (PREFILL TEAM 1126 build round 2; 134 here, after arena_hold (133); PREFILL round 112 renumbered it at the merge with DECODE's ALH), bits, 0 = today:
  *                   1 = lever PWD: a rank's compute lane puts ONE stream wait on each event of lever PRB's bulk swap
  *                   (Mover::prompt_swap, one event a layer) instead of one a weight -- today every weight of every moved unit
@@ -1655,8 +1660,9 @@ inline bool stage_noyield_ok(int v) {
 /* tp8 loop D151 (arena_hold, lever ALH): the switch once set, else RADIANCE_ARENA_ALH_MS at start (H 1 .. 60000; anything else 0) --
  * 0 = today: the start's RADIANCE_ARENA_HOLD_MS, else 2000 ms. */
 int  arena_hold();
-/* tp8 loop D156 (pp_xo_skip, lever XSK): the switch once set, else RADIANCE_PP_XO_SKIP at start (0 .. 3; anything else 0) -- bit 1: the
- * in-layer staging (XO) stages nothing; bit 2: the expert prefetch (XP) predicts nothing. 0 = today. */
+/* tp8 loop D156 (pp_xo_skip, lever XSK): the switch once set, else RADIANCE_PP_XO_SKIP at start (0 .. 7; anything else 0) -- bit 1: the
+ * in-layer staging (XO) stages nothing; bit 2: the expert prefetch (XP) predicts nothing; bit 4 (tp8 loop D158, DECODE round 127): XO's
+ * gate_up copy job ends at the next 64 KiB above the down codes' start (kXoCutAlign), not at it. 0 = today. */
 int  pp_xo_skip();
 /* Lever ALH's floor rule (Engine::arena_tick), pure: the hold in ns a floor set at a step whose prompt continues (`more`) or
  * not keeps -- the switch's H ms for a step whose prompt does not continue, else `today_ns` (the start's hold). */

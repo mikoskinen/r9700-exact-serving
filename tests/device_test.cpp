@@ -13,6 +13,7 @@
 #include "device/device.h"
 #include "device/directio.h"
 #include "device/fault_marks.h"   /* tp8 loop D157 / D158 */
+#include "runtime/xprefetch.h"     /* tp8 loop D158: rad::xo_cut */
 #include "sched/advance.h"
 
 #include <algorithm>
@@ -2691,6 +2692,61 @@ TEST(fault_marks_name_the_pass_of_the_faulting_packet_per_queue_across_a_wrapped
     Stream st;
     rad::dev_fault_mark(st.s, "a mark on the host backend");
     CHECK(true);
+}
+
+/* tp8 loop D158 (DECODE round 127, fn4 pp_xo_skip bit 4): XO's cut of a unit's copy into its gate_up and down jobs (rad::xo_cut, the
+ * arithmetic xo_begin runs). Today (align 0) the gate_up job ends at the down codes' start; at R4D_MXF_D3=2 PAD4K=0 (the even class,
+ * stride 5,066,752: gate_up codes 0, gate_up d +3,276,800 .. +3,363,840, down codes +3,363,840, down d +5,002,240) that is the end of
+ * the gate_up d. With kXoCutAlign the job ends at the next 64 KiB above it, every byte still in exactly one job and the two jobs
+ * covering [0, stride); a unit with no down entries, a down region first, or a rounded cut at the stride goes whole. */
+TEST(xo_cut_moves_the_gate_up_jobs_end_to_the_next_64_kib_above_the_down_codes_and_keeps_the_slot_covered) {
+    bool sp = false;
+    const uint64_t st2 = 5066752, gu1 = 3276800, dn2 = 3363840, dnd = 5002240;
+    CHECK_EQ(rad::xo_cut(true, true, gu1, dn2, st2, 0, &sp), dn2);
+    CHECK(sp);
+    const uint64_t c = rad::xo_cut(true, true, gu1, dn2, st2, rad::kXoCutAlign, &sp);
+    CHECK(sp);
+    CHECK_EQ(c, (uint64_t)3407872);            /* 52 x 64 KiB: 44,032 B of the down codes go with the gate_up job */
+    CHECK(c > dn2 && c - dn2 < rad::kXoCutAlign && c % rad::kXoCutAlign == 0 && c < dnd);
+    /* PAD4K=1 (gate_up d 90,112 B: down codes at +3,366,912) and the odd class (stride 4,063,232, down codes at 2,703,360 here) */
+    CHECK_EQ(rad::xo_cut(true, true, gu1, 3366912, st2, rad::kXoCutAlign, &sp), (uint64_t)3407872);
+    CHECK(sp);
+    CHECK_EQ(rad::xo_cut(true, true, 2621440, 2703360, 4063232, rad::kXoCutAlign, &sp), (uint64_t)2752512);
+    CHECK(sp);
+    /* already on the grain: unchanged */
+    CHECK_EQ(rad::xo_cut(true, true, 1000, 65536 * 7, st2, rad::kXoCutAlign, &sp), (uint64_t)(65536 * 7));
+    CHECK(sp);
+    /* the rounded cut at / past the stride: one job of the whole slot */
+    CHECK_EQ(rad::xo_cut(true, true, 1000, st2 - 100, st2, rad::kXoCutAlign, &sp), st2);
+    CHECK(!sp);
+    CHECK_EQ(rad::xo_cut(true, true, 1000, st2 - 100, st2, 0, &sp), st2 - 100);
+    CHECK(sp);
+    /* no down entries, the down region first, an empty gate_up region: whole, with or without the rounding */
+    for (uint64_t al : { (uint64_t)0, rad::kXoCutAlign }) {
+        CHECK_EQ(rad::xo_cut(true, false, gu1, dn2, st2, al, &sp), st2);
+        CHECK(!sp);
+        CHECK_EQ(rad::xo_cut(true, true, dn2, gu1, st2, al, &sp), st2);
+        CHECK(!sp);
+        CHECK_EQ(rad::xo_cut(true, true, 0, 0, st2, al, &sp), st2);
+        CHECK(!sp);
+    }
+    /* coverage: every byte of [0, st) in exactly one of [0, cut) and [cut, st) for random layouts, both modes; the gate_up parts
+     * (< dn_lo) always in the first job */
+    uint64_t x = 0x9e3779b97f4a7c15ull;
+    int split_n = 0, whole_n = 0;
+    for (int i = 0; i < 20000; ++i) {
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        const uint64_t stv = 4096 * (1 + x % 2048);
+        const uint64_t a = x % stv, b = (x >> 20) % stv;
+        const uint64_t gu = a < b ? a : b, dn = a < b ? b : a;
+        for (uint64_t al : { (uint64_t)0, rad::kXoCutAlign }) {
+            const uint64_t ct = rad::xo_cut(true, true, gu, dn, stv, al, &sp);
+            CHECK(ct <= stv);
+            if (sp) { CHECK(ct >= dn && ct > gu); ++split_n; }
+            else { CHECK_EQ(ct, stv); ++whole_n; }
+        }
+    }
+    CHECK(split_n > 0 && whole_n > 0);
 }
 
 RAD_TEST_MAIN_HOST_KARGS()

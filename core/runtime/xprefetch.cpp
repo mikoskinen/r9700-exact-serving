@@ -572,7 +572,7 @@ int Ctx::xo_stage_run(const RadPrefetchNext& nx, rad_buf counts) {
     if (rad_xo_begin_launch(cnt, L.place, (uint32_t)nx.n_expert, (void** const*)L.map, x.pools,
                             (uint64_t)(uintptr_t)x.sring, x.slot, x.srec, x.snrec,
                             (XpBox*)rad_dev_device_ptr(x.sbox), seq, x.xo_n, x.sidx, x.ssaved, x.scls, x.xstats,
-                            (void*)cur_stream()))
+                            (fn4::pp_xo_skip() & 4) ? kXoCutAlign : 0, (void*)cur_stream()))   /* tp8 loop D158: bit 4 */
         return RAD_E_DEVICE;
     {
         XpReq r;

@@ -420,7 +420,7 @@ __global__ __launch_bounds__(512) void xo_begin(const int32_t* __restrict__ cnt,
                                                 uint32_t ne, void** const* __restrict__ map, rad::XpPools pools,
                                                 uint64_t ring, uint64_t rs, rad::XpRec* rec, int32_t* nrec, rad::XpBox* box,
                                                 uint32_t seq, int slots, int32_t* sidx, uint64_t* saved, int32_t* scls,
-                                                rad::XoStats* stats) {
+                                                rad::XoStats* stats, uint64_t cut_align) {
     __shared__ int      s_c[rad::kXpMaxNe];
     __shared__ int      s_pi[rad::kXpMaxNe];
     __shared__ uint64_t s_base[rad::kXpMaxNe];
@@ -517,8 +517,10 @@ __global__ __launch_bounds__(512) void xo_begin(const int32_t* __restrict__ cnt,
             }
             const uint64_t gu_end = have[1] ? (o[0] > o[1] ? o[0] : o[1]) : o[0];
             const uint64_t dn_lo = have[3] ? (o[2] < o[3] ? o[2] : o[3]) : o[2];
-            const bool split = have[0] && have[2] && gu_end < dn_lo && dn_lo > 0 && dn_lo < st;
-            const uint64_t cut = split ? dn_lo : st;
+            /* tp8 loop D158 (fn4 pp_xo_skip bit 4, DECODE round 127): cut_align > 0 = the cut at the next multiple of it above
+             * the down codes' start, so the bytes right after the gate_up region land with it; 0 = today's cut (rad::xo_cut) */
+            bool split = false;
+            const uint64_t cut = rad::xo_cut(have[0], have[2], gu_end, dn_lo, st, cut_align, &split);
             __hip_atomic_store(&box->jobs[jj].src, base, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
             __hip_atomic_store(&box->jobs[jj].dst, dst, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
             __hip_atomic_store(&box->jobs[jj].bytes, cut, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -674,10 +676,11 @@ extern "C" int rad_xp_step_launch(const rad::XpRec* rrec, const int32_t* rn, con
 extern "C" int rad_xo_begin_launch(const int32_t* cnt, const int32_t* place, uint32_t ne, void** const* map,
                                    rad::XpPools pools, uint64_t ring, uint64_t ring_stride, rad::XpRec* rec, int32_t* nrec,
                                    rad::XpBox* box, uint32_t seq, int slots, int32_t* sidx, uint64_t* saved, int32_t* scls,
-                                   rad::XoStats* stats, void* stream) {
+                                   rad::XoStats* stats, uint64_t cut_align, void* stream) {
     if (ne == 0 || ne > (uint32_t)rad::kXpMaxNe || slots < 1 || 2 * slots > rad::kXpSlotsMax || !cnt || !map) return -1;
+    if (cut_align & (cut_align - 1)) return -1;   /* 0 or a power of two */
     hipLaunchKernelGGL(xo_begin, dim3(1), dim3(512), 0, (hipStream_t)stream, cnt, place, ne, map, pools, ring, ring_stride,
-                       rec, nrec, box, seq, slots, sidx, saved, scls, stats);
+                       rec, nrec, box, seq, slots, sidx, saved, scls, stats, cut_align);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 extern "C" int rad_xo_mid_launch(void** const* map, uint32_t ne, const rad::XpRec* rec, const uint32_t* done, uint32_t seq,

@@ -38,6 +38,31 @@ constexpr int kXpMaxK     = 16;
 constexpr int kXpMaxNe    = 512;
 constexpr int kXpMaxPools = 4;
 constexpr int kXpParts    = 4;    /* the weights one expert's unit is made of */
+/* tp8 loop D158 (fn4 pp_xo_skip bit 4, DECODE round 127): XO's gate_up copy job ends at the next multiple of this above the down
+ * codes' start instead of at it, so the bytes right after the gate_up region (at R4D_MXF_D3=2 PAD4K=0 the down codes, from
+ * +3,363,840 B) land with the gate_up part; the down job takes the rest. Placement only: the same bytes, two jobs. */
+constexpr uint64_t kXoCutAlign = (uint64_t)1 << 16;
+#if defined(__HIPCC__)
+#define RAD_XO_HD __host__ __device__
+#else
+#define RAD_XO_HD
+#endif
+/* XO's cut of one unit's copy (xo_begin): `gu_end` = the larger gate_up part offset, `dn_lo` = the smaller down part offset, `st` =
+ * the pool's stride, `have_gu` / `have_dn` = the unit has gate_up / down code entries. Returns the gate_up job's bytes; *split false
+ * = one job of `st` bytes (the whole slot). `align` 0 = today's cut at the down codes' start; a power of two = that start rounded up
+ * to it (tp8 loop D158), whole when the rounded cut reaches the stride. */
+RAD_XO_HD inline uint64_t xo_cut(bool have_gu, bool have_dn, uint64_t gu_end, uint64_t dn_lo, uint64_t st, uint64_t align,
+                                 bool* split) {
+    bool sp = have_gu && have_dn && gu_end < dn_lo && dn_lo > 0 && dn_lo < st;
+    uint64_t cut = sp ? dn_lo : st;
+    if (sp && align) {
+        const uint64_t c2 = (dn_lo + align - 1) / align * align;
+        if (c2 < st) cut = c2;
+        else { sp = false; cut = st; }
+    }
+    *split = sp;
+    return cut;
+}
 
 /* One copied unit: its table entries, what they held and what they hold while patched, and where the
  * layer's routing counts say whether the step used it. */
@@ -135,7 +160,7 @@ extern "C" int rad_xp_plan_launch(const float* logits, uint32_t rows, uint32_t n
 extern "C" int rad_xo_begin_launch(const int32_t* cnt, const int32_t* place, uint32_t ne, void** const* map,
                                    rad::XpPools pools, uint64_t ring, uint64_t ring_stride, rad::XpRec* rec, int32_t* nrec,
                                    rad::XpBox* box, uint32_t seq, int slots, int32_t* sidx, uint64_t* saved, int32_t* scls,
-                                   rad::XoStats* stats, void* stream);
+                                   rad::XoStats* stats, uint64_t cut_align, void* stream);   /* cut_align: tp8 loop D158 */
 extern "C" int rad_xo_mid_launch(void** const* map, uint32_t ne, const rad::XpRec* rec, const uint32_t* done, uint32_t seq,
                                  const int32_t* sidx, uint64_t* saved, int32_t* scls, rad::XoStats* stats, int down,
                                  void* stream);

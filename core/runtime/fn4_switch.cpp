@@ -634,14 +634,15 @@ int env_arena_hold() {
     return env;
 }
 
-/* tp8 loop D156 (lever XSK, DECODE round 125): RADIANCE_PP_XO_SKIP=0 .. 3 at start (anything else, or unset, is 0 = today). */
+/* tp8 loop D156 (lever XSK, DECODE round 125): RADIANCE_PP_XO_SKIP=0 .. 7 at start (anything else, or unset, is 0 = today; bit 4:
+ * tp8 loop D158, DECODE round 127). */
 int env_pp_xo_skip() {
     static const int env = [] {
         const char* e = std::getenv("RADIANCE_PP_XO_SKIP");
         if (!e || !*e) return 0;
         char* end = nullptr;
         const long v = std::strtol(e, &end, 10);
-        return end && !*end && v >= 0 && v <= 3 ? (int)v : 0;
+        return end && !*end && v >= 0 && v <= 7 ? (int)v : 0;
     }();
     return env;
 }
@@ -2480,11 +2481,12 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kPpXoSkip) {          /* tp8 loop D156 XSK: each node's own, read at every prefetch / staging call */
-        if (v < 0 || v > 3) {
-            if (err) *err = "pp_xo_skip takes 0 (today) .. 3, bits: 1 (lever XSK, tp8 loop D156: the in-layer expert staging (lever XO) "
+        if (v < 0 || v > 7) {
+            if (err) *err = "pp_xo_skip takes 0 (today) .. 7, bits: 1 (lever XSK, tp8 loop D156: the in-layer expert staging (lever XO) "
                             "stages nothing: a routed layer's pooled units are read in place, its xo kernels are not launched), 2 (the "
-                            "expert prefetch (RADIANCE_XPREFETCH) predicts and copies nothing for the next layer); placement only (rule "
-                            "A); set on both nodes";
+                            "expert prefetch (RADIANCE_XPREFETCH) predicts and copies nothing for the next layer), 4 (tp8 loop D158: XO's "
+                            "gate_up copy job ends at the next 64 KiB above the down codes' start, so the bytes after the gate_up region "
+                            "land with it); placement only (rule A); set on both nodes";
             return false;
         }
         return true;
