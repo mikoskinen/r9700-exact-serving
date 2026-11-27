@@ -1388,6 +1388,10 @@ private:
      * full plan (log only). */
     std::vector<int64_t> arena_brp_rows_;
     int64_t brp_passes_ = 0, brp_full_ = 0;
+    /* tp8 loop D173 (lever BRL, the same variable on the LEADER + fn4 arena_hold + 200000): the rungs a leader step may NOT take
+     * (those whose stager place does not fit on some rank), and the leader's lone multi-prompt steps that ran at a rung (log only). */
+    std::vector<int64_t> arena_brl_skip_;
+    int64_t brl_steps_ = 0, brl_full_ = 0;
     /* The follower's level for a pass of `need` rows: arena_level's rule over every level but lever BRP's rungs, which a pass
      * takes only when `brp_ok` (a split pass the stager does not arm) and fn4 arena_hold carries + 100000 (tp8 loop D172). */
     int  fol_level(int64_t need, bool brp_ok) const;

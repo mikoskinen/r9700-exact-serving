@@ -2684,13 +2684,31 @@ int Engine::arena_step(const RadBatch* b) {
         else   /* every other step, under either value, at least today's rung: the head never runs below it */
             need = std::max<int64_t>(need, arena_dec_max_);
     }
-    const int level = arena_level(need);
-    const uint64_t now = rad_mono_ns();
-    arena_last_ = arena_rows_[(size_t)level];
     /* Whether the next step continues a prompt, so the stager stages its first layers at this
      * step's end. Never for a step issued ahead (a decode step whose plan the scheduler does not
      * hold). */
     const bool more = b->phase != RAD_PHASE_DECODE && lsched().prefill_continues();
+    /* Lever BRL (tp8 loop D173, a pipeline LEADER with RADIANCE_PP_ARENA_RUNGS_HIGH): its rungs above the span's level are taken
+     * only under fn4 arena_hold + 200000 by a lone step of 2+ prompts that continues no prompt (brl_step: a BG pair / triple's head
+     * or tail), and never a rung whose stager place does not fit (arena_brl_skip_); every other step keeps today's level exactly. */
+    const bool lone0 = b->phase == RAD_PHASE_PREFILL || (b->phase != RAD_PHASE_DECODE && b->n_tok_decode == 0);
+    int level = 0;
+    if (arena_brp_rows_.empty()) {
+        level = arena_level(need);
+    } else {
+        const bool take = pp_on() && pp_leader() && fn4::arena_hold_brl(fn4::arena_hold()) &&
+                          brl_step(b->enc != 0, lone0, more, b->n_seq);
+        level = arena_level_for_except(arena_rows_, need, take ? arena_brl_skip_ : arena_brp_rows_);
+    }
+    const bool brl_lvl = level > 0 && !arena_brp_rows_.empty() &&
+                         std::find(arena_brp_rows_.begin(), arena_brp_rows_.end(), arena_rows_[(size_t)level]) != arena_brp_rows_.end();
+    if (!arena_brp_rows_.empty() && pp_on() && pp_leader() && !b->enc && lone0 && !more && b->n_seq >= 2 &&
+        arena_span_rows_ > 0 && need > arena_span_rows_) {   /* lever BRL's count (log only) */
+        if (brl_lvl) ++brl_steps_;
+        else ++brl_full_;
+    }
+    const uint64_t now = rad_mono_ns();
+    arena_last_ = arena_rows_[(size_t)level];
     if (arena_last_ >= arena_floor_) {
         /* lever ALH (tp8 loop D151): a floor a continuing prompt set stays a continuing prompt's while steps of its level come
          * within today's hold (a newcomer's step between two chunks does not shorten the chunks' hold) */
@@ -2721,7 +2739,10 @@ int Engine::arena_step(const RadBatch* b) {
     const bool sp_stream = sp_full_streams(stage_full_min_.load(std::memory_order_relaxed), b->enc != 0, b->n_tok, level);
     const int fpick = stage_full_pick_.load(std::memory_order_relaxed);
     for (auto& r : ranks_) {
-        const int64_t allow = sa ? r->arena_lent_sa[(size_t)level] : r->arena_lent[(size_t)level];
+        /* lever BRL (tp8 loop D173): an armed step at a leader rung keeps the stager's ring at the rung's place (arena_lent_sa) */
+        const int64_t brl_off = brl_lvl && (size_t)level < r->arena_brl_off.size() ? r->arena_brl_off[(size_t)level] : -1;
+        const bool brl_ring = brl_off >= 0 && mixed_ok && !sp_stream;
+        const int64_t allow = sa || brl_ring ? r->arena_lent_sa[(size_t)level] : r->arena_lent[(size_t)level];
         /* Lever SA's VRAM price: the loan its step takes back beyond what the level itself would. */
         if (sa)
             r->sa_recall_bytes += std::max<int64_t>(
@@ -2743,6 +2764,7 @@ int Engine::arena_step(const RadBatch* b) {
          * lends both. */
         char* const ring = !mixed_ok || sp_stream ? nullptr
                          : level == 0 ? r->stager.ring_full()
+                         : brl_ring ? (char*)r->ctx.arena_base() + brl_off   /* lever BRL: the rung's own place (D173) */
                          : arena_last_ == arena_span_rows_ && (r->arena_low_off >= 0 || sa)
                                ? r->stager.ring_low() : nullptr;
         r->stager.set_ring(ring);
@@ -2839,6 +2861,13 @@ void Engine::alh_note(uint64_t now_ns) {
                             : fmt("today's %llu ms", (unsigned long long)(arena_hold_ns() / 1000000ull)).c_str(),
                  (double)tot / 1e9, by.c_str(), mean / (double)tot / (double)(1ll << 30), (long long)alh_regrows_,
                  (long long)alh_recalls_);
+    }
+    /* lever BRL (tp8 loop D173; log only, only with the leader's rungs set): its lone multi-prompt steps above the span's level */
+    if (!arena_brp_rows_.empty() && pp_on() && pp_leader() && (brl_steps_ + brl_full_) > 0) {
+        const int sw = fn4::arena_hold();
+        RAD_INFO("activation arena (lever BRL, RADIANCE_PP_ARENA_RUNGS_HIGH, tp8 loop D173): the leader's lone steps of 2+ prompts above "
+                 "the span's level so far: %lld at its rungs, %lld at the full plan (fn4 arena_hold %d: %s)", (long long)brl_steps_,
+                 (long long)brl_full_, sw, fn4::arena_hold_brl(sw) ? "the rungs taken" : "+ 200000 not set, not taken");
     }
     alh_ns_.clear();
     alh_regrows_ = alh_recalls_ = 0;

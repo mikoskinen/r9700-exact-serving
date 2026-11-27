@@ -2385,6 +2385,7 @@ void Engine::probe_arena_levels() {
     (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
     arena_brg_rows_.clear();
     arena_brp_rows_.clear();
+    arena_brl_skip_.clear();   /* lever BRL (tp8 loop D173): filled with the levels' lends at start */
     const char* brg_env = getenv("RADIANCE_PP_ARENA_RUNGS");   /* lever BRG (tp8 loop D163), below */
     if (brg_env && !*brg_env) brg_env = nullptr;
     if (brg_env && (!pp_on() || pp_leader())) {
@@ -2394,10 +2395,9 @@ void Engine::probe_arena_levels() {
     }
     const char* brp_env = getenv("RADIANCE_PP_ARENA_RUNGS_HIGH");   /* lever BRP (tp8 loop D172), below */
     if (brp_env && !*brp_env) brp_env = nullptr;
-    if (brp_env && (!pp_on() || pp_leader())) {
-        RAD_WARN("RADIANCE_PP_ARENA_RUNGS_HIGH=%s (lever BRP, tp8 loop D172) is a pipeline follower's: ignored on %s (a leader's "
-                 "passes above the span's level arm the prefill stager at the full plan)", brp_env,
-                 pp_on() ? "the leader" : "one node");
+    if (brp_env && !pp_on()) {
+        RAD_WARN("RADIANCE_PP_ARENA_RUNGS_HIGH=%s (levers BRP / BRL, tp8 loop D172 / D173) is a pipeline node's: ignored on one node",
+                 brp_env);
         brp_env = nullptr;
     }
     if (!pb.shape_probe_ok) {
@@ -2531,11 +2531,17 @@ void Engine::probe_arena_levels() {
             arena_brp_rows_.push_back(R);
             said += fmt("%s%lld", said.empty() ? "" : ", ", (long long)R);
         }
-        if (!said.empty())
+        if (!said.empty() && !pp_leader())
             RAD_INFO("RADIANCE_PP_ARENA_RUNGS_HIGH=%s (lever BRP, tp8 loop D172): this follower's arena takes rungs at %s rows above "
                      "the span's shared level; under fn4 arena_hold + 100000 a split pass of more rows than that level takes the "
                      "smallest that holds it instead of the full plan, so the arena above it stays lent to the expert slab (the "
                      "'lends' line below; every other pass keeps today's level; placement only)", brp_env, said.c_str());
+        else if (!said.empty())
+            RAD_INFO("RADIANCE_PP_ARENA_RUNGS_HIGH=%s (lever BRL, tp8 loop D173): this leader's arena takes rungs at %s rows above "
+                     "the span's shared level; under fn4 arena_hold + 200000 a lone step of 2+ prompts that continues no prompt (a BG "
+                     "pair's head / tail) of more rows than that level takes the smallest that holds it, with the prefill stager's "
+                     "ring right above the rung's buffers, instead of the full plan (the 'lends' line below; every other step keeps "
+                     "today's level; placement only)", brp_env, said.c_str());
     }
 
     /* One sizing declare per (level, rank), all in parallel: they select and initialise nothing,
@@ -5834,6 +5840,7 @@ int Engine::start() {
             RAD_TRY(rad_dev_set(r->device));
             r->arena_lent.assign(1, 0);
             r->arena_lent_sa.assign(1, 0);
+            r->arena_brl_off.assign(1, -1);   /* lever BRL (tp8 loop D173): level 0 has the full plan's ring */
             const Program& P = r->program;
             const int64_t top = P.arena_bytes;
             for (const ArenaLevel& lv : r->arena_levels) {
@@ -5855,7 +5862,23 @@ int Engine::start() {
                                        RAD_ALIGN_UNIT * RAD_ALIGN_UNIT;
                     sa = std::min(sa, top > e2 ? top - e2 : (int64_t)0);
                 }
+                /* Lever BRL (tp8 loop D173): a LEADER's rung above the span's level keeps the stager's ring right above its own
+                 * buffers while a lone multi-prompt step runs there (Engine::arena_step), and lends what lies above that ring;
+                 * the floor after the step lends from the rung's end (arena_lent, as above). A place that would not lie below the
+                 * full plan's ring is -1: the rung is not offered on this node (arena_brl_skip_). */
+                int64_t brl_off = -1;
+                if (pp_on() && pp_leader() &&
+                    std::find(arena_brp_rows_.begin(), arena_brp_rows_.end(), lv.rows) != arena_brp_rows_.end()) {
+                    brl_off = r->stager.enabled() ? brl_place(lv.end, kArenaGuard, RAD_ALIGN_UNIT, P.arena_stage_off) : -1;
+                    if (brl_off >= 0) {
+                        const int64_t e3 = (brl_off + P.arena_stage_bytes + RAD_ALIGN_UNIT - 1) / RAD_ALIGN_UNIT * RAD_ALIGN_UNIT;
+                        sa = std::min(sa, top > e3 ? top - e3 : (int64_t)0);
+                    } else if (std::find(arena_brl_skip_.begin(), arena_brl_skip_.end(), lv.rows) == arena_brl_skip_.end()) {
+                        arena_brl_skip_.push_back(lv.rows);
+                    }
+                }
                 r->arena_lent_sa.push_back(sa);
+                r->arena_brl_off.push_back(brl_off);
             }
             if (!ok) break;
             int64_t most = 0;
@@ -5878,6 +5901,19 @@ int Engine::start() {
                           k > 1 ? ", " : "", humanb(ranks_[0]->arena_lent[k]).c_str(),
                           (long long)arena_rows_[k]);
             RAD_INFO("activation arena: lends %s", lv.c_str());
+            /* lever BRL (tp8 loop D173): the leader's rungs, what an armed multi-prompt step there keeps lent (log only) */
+            if (pp_on() && pp_leader() && !arena_brp_rows_.empty()) {
+                std::string br;
+                for (size_t k = 1; k < arena_rows_.size() && k < ranks_[0]->arena_brl_off.size(); ++k) {
+                    if (std::find(arena_brp_rows_.begin(), arena_brp_rows_.end(), arena_rows_[k]) == arena_brp_rows_.end()) continue;
+                    const bool skip = std::find(arena_brl_skip_.begin(), arena_brl_skip_.end(), arena_rows_[k]) != arena_brl_skip_.end();
+                    br += fmt("%s%lld rows: %s", br.empty() ? "" : ", ", (long long)arena_rows_[k],
+                              skip ? "not offered (its ring place would not lie below the full plan's ring)"
+                                   : fmt("ring at +%s, %s lent while an armed step runs there", humanb(ranks_[0]->arena_brl_off[k]).c_str(),
+                                         humanb(ranks_[0]->arena_lent_sa[k]).c_str()).c_str());
+                }
+                if (!br.empty()) RAD_INFO("activation arena (lever BRL, tp8 loop D173): the leader's rungs above the span's level -- %s", br.c_str());
+            }
         } else {
             RAD_WARN("activation arena: a level would not bind; nothing is lent");
             for (auto& r : ranks_) r->arena_lent.clear();

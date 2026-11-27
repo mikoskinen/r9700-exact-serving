@@ -82,4 +82,16 @@ int arena_level_for(const std::vector<int64_t>& level_rows, int64_t rows);
  * span's shared level, RADIANCE_PP_ARENA_RUNGS_HIGH, which only a split pass takes, and only under fn4 arena_hold + 100000);
  * with `skip` empty it is arena_level_for exactly. */
 int arena_level_for_except(const std::vector<int64_t>& level_rows, int64_t rows, const std::vector<int64_t>& skip);
+/* Lever BRL (tp8 loop D173): the pipeline LEADER's steps that may take a RADIANCE_PP_ARENA_RUNGS_HIGH rung -- no encoder pass, lone (no
+ * decode rows), 2+ prompts (a BG pair / triple's head or tail), continuing no prompt (a cold chunk with more to come keeps the full
+ * plan, whose ring stages the next chunk's first layers). Pure. */
+inline bool brl_step(bool enc, bool lone, bool more, int64_t n_seq) { return !enc && lone && !more && n_seq >= 2; }
+/* Lever BRL: the prefill stager's place for a leader rung whose buffers end at `end` -- right above them and the guard, aligned (as
+ * the span's shared level keeps its own), or -1 when that place would not lie below the full plan's ring at `stage_off` (the ring
+ * there would leave nothing lent: the rung is not offered). Pure. */
+inline int64_t brl_place(int64_t end, int64_t guard, int64_t align, int64_t stage_off) {
+    if (end < 0 || align <= 0) return -1;
+    const int64_t off = (end + guard + align - 1) / align * align;
+    return off < stage_off ? off : -1;
+}
 }  /* namespace rad */
