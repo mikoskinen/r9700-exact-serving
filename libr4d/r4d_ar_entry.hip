@@ -264,7 +264,7 @@ long kSeqWords(long nbw) { return 2L * nbw + 32; }
  *
  * Cost: at a 4096-token chunk on a 5120-wide residual, 40 MiB a slot and 80 MiB for the pair. One
  * set serves every op with the same (rank, world, dtype, bound); see the cache below. */
-int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, int host) {
+int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, int host, int slot_div = 1) {
     if (world < 2 || world > R4D_MAX_RANKS) return RAD_E_SHAPE;
     if (rank < 0 || rank >= world) return RAD_E_INVAL;
     if (max_numel <= 0) return RAD_E_INVAL;
@@ -276,6 +276,8 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
     in->esize = r4d_ar_esize(dtype_code);
     in->max_numel = (long)max_numel;
     in->slot_bytes = align16((long)max_numel * in->esize);
+    /* lever ARS2 (tp8 loop D190): the shared instance at half a message a slot (R4D_AR_SHARE_SLOT=2; acquire passes 2) */
+    if (slot_div == 2) in->slot_bytes = r4d_ar_slot_bytes(max_numel, in->esize, 2);
     in->slot16 = in->slot_bytes / 16;
     if (world == 8) {
         const int rc8 = ar8_settle(in, rank, world);
@@ -462,6 +464,10 @@ long long ars_bound() {
     static const long long n = r4d_ar_share_parse(std::getenv("R4D_AR_SHARE"));
     return n;
 }
+int ars_slot_div() {
+    static const int d = r4d_ar_share_slot_parse(std::getenv("R4D_AR_SHARE_SLOT"));
+    return d;
+}
 bool ars_trace() {
     static const bool on = [] { const char* e = std::getenv("R4D_AR_TRACE"); return e && e[0] == '1'; }();
     return on;
@@ -492,7 +498,10 @@ int acquire(const CacheKey& k0, ArInst** out, int gather = 0) {
     size_t f0 = 0, f1 = 0, tot = 0;
     const bool tr = ars_trace() && k.rank >= 0 && k.rank < R4D_MAX_RANKS;
     if (tr && hipMemGetInfo(&f0, &tot) != hipSuccess) { (void)hipGetLastError(); f0 = 0; }
-    int rc = build(in, k.rank, k.world, k.numel, k.dtype, k.host);
+    /* lever ARS2: only the shared instance itself (four-rank P2P bf16 at the share's bound) takes the half slot */
+    const int div = (ars_bound() > 0 && ars_slot_div() == 2 && k.world == 4 && !k.host && k.dtype == 0 &&
+                     k.numel == ars_bound()) ? 2 : 1;
+    int rc = build(in, k.rank, k.world, k.numel, k.dtype, k.host, div);
     if (rc != RAD_OK) { delete in; return rc; }
     if (tr) {
         if (hipMemGetInfo(&f1, &tot) != hipSuccess) { (void)hipGetLastError(); f1 = 0; }
@@ -514,7 +523,8 @@ int acquire(const CacheKey& k0, ArInst** out, int gather = 0) {
                      k.dtype == 2 ? "f32" : k.dtype == 1 ? "fp16" : "bf16", (long long)k.numel, nsl, in->slot_bytes,
                      sc / M, k.host ? " (pinned host)" : "", fl / M, sq / M, lp / M, sg / M, all / M, f0 / M, f1 / M,
                      ((double)f1 - (double)f0) / M, t.n, t.bytes / M,
-                     ars_bound() > 0 ? " (R4D_AR_SHARE on)" : "");
+                     ars_bound() > 0 ? (div == 2 ? " (R4D_AR_SHARE on, R4D_AR_SHARE_SLOT=2: half a message a slot)"
+                                                 : " (R4D_AR_SHARE on)") : "");
     }
     {
         std::lock_guard<std::mutex> lk(g_cache_mu);
@@ -1605,10 +1615,31 @@ static int sp_rows(const RadArgs* a, RadStream s, int op_kind) {
     /* The longest shard (ceil(rows / 4) rows) must fit a slot: raw words, or the ti8 image (38 bytes a 32-element group). */
     const long q = (rows + 3) / 4;
     const long need = (op == 2 || op == 3) ? q * (long)row * c.in->esize : q * ((long)row / 32) * 38;
-    if (need > c.in->slot_bytes) return RAD_E_SCRATCH;
+    /* lever ARS2 (tp8 loop D190): on the half-slot shared instance a raw gather whose shard does not fit runs in pieces of
+     * every rank's shard, one launch each, the link gate on the last only; nothing else is pieced */
+    long ars_gp = 0;
+    const int ars_np = (need > c.in->slot_bytes && op == 2 && ars_slot_div() == 2 && c.in->max_numel == ars_bound() &&
+                        c.in->esize == 2)
+                           ? r4d_ar_rows_pieces(q * ((long)row / 32), c.in->slot_bytes, &ars_gp) : 0;
+    if (need > c.in->slot_bytes && ars_np <= 1) return RAD_E_SCRATCH;
     if (c.nthreads % 32) return RAD_E_INVAL;
     const ArInst* in = c.in;
     const long gate = link_gate(a), early = in->host ? 0L : gate;
+    if (ars_np > 1) {
+        const long sg = q * ((long)row / 32);
+        for (int i = 0; i < ars_np; ++i) {
+            const long lo = (long)i * ars_gp, n = lo + ars_gp < sg ? ars_gp : sg - lo;
+            const bool last = i == ars_np - 1;
+            R4D_TRY("sp_rows_4rank_piece",
+                r4d_ar_sp_rows_4rank_piece(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                                           in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                                           in->my_scratch, in->my_flags, in->my_seq, in->slot_bytes,
+                                           c.inp, rows, (long)row, in->dtype, in->rank,
+                                           (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
+                                           c.pub, last ? early : 0L, (last && early) ? in->gate_ctr : 0L, lo, n));
+        }
+        return early ? RAD_LINK_ENDED : RAD_OK;
+    }
     const long xp = op == 3 && ar_xpush_form(c.numel) == (long)R4D_AR8_FORM_XPUSH ? 1L : 0L;
     R4D_TRY("sp_rows_4rank",
         r4d_ar_sp_rows_4rank(op, in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],

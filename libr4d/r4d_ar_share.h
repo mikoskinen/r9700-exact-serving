@@ -74,4 +74,45 @@ static inline long long r4d_ar_inst_bytes(int world, int dtype, long long numel,
     return nslots * slot + flags + seq + lp;
 }
 
+
+/* ---- lever ARS2 (tp8 loop D190): the shared instance at HALF a message a slot -------------------------------------------
+ * R4D_AR_SHARE_SLOT=2 (with R4D_AR_SHARE): the shared bf16 instance's slot holds half of its bound's message. On the served
+ * form every op on it needs at most that (the exact two-shot 2 x msg / 4, the rows reduce-scatter / gathers msg / 4 or less,
+ * the f32 gathers <= 4,329,600 x 4 B) except mHC's streams gather (row 4 x 5120: a shard of ceil(rows / 4) x 20480 = the
+ * whole message), which then runs as pieces of each rank's shard, one launch a piece (r4d_ar_rows_pieces). A raw gather moves
+ * words: the same bytes land in the same places whatever the pieces. Unset / any other value: a full message a slot. */
+static inline int r4d_ar_share_slot_parse(const char* e) { return (e && e[0] == '2' && e[1] == '\0') ? 2 : 1; }
+
+/* build()'s slot bytes for `numel` elements of `esize` bytes at divisor `div` (1 or 2), 16-byte aligned. */
+static inline long r4d_ar_slot_bytes(long long numel, int esize, int div) {
+    long long b = numel * esize;
+    if (div == 2) b = (b + 1) / 2;
+    return (long)((b + 15) / 16 * 16);
+}
+
+/* A raw rows gather of `sg` 32-element groups a shard (2-byte elements: 64 B a group) on a slot of `slot_bytes`: the
+ * fewest pieces that each fit, as even as whole groups allow; returns the piece count (0: not even one group fits) and
+ * puts the groups a piece in *gp (the last piece may be shorter). */
+static inline int r4d_ar_rows_pieces(long sg, long slot_bytes, long* gp) {
+    const long gmax = slot_bytes / 64;
+    if (sg <= 0 || gmax <= 0) { *gp = 0; return 0; }
+    const long np = (sg + gmax - 1) / gmax;
+    *gp = (sg + np - 1) / np;
+    return (int)np;
+}
+
+#if defined(__HIPCC__) || defined(__HIP__)
+#define R4D_ARS_HD __host__ __device__
+#else
+#define R4D_ARS_HD
+#endif
+/* A shard of groups [g0, g0 + ng) cut to its piece [lo, lo + n) of the shard's own groups (clamped to the shard); the
+ * whole shard is lo 0, n >= ng. r4d_ar_sp_rows.hip's gather kernel and the host test share it. */
+R4D_ARS_HD static inline void r4d_ar_shard_piece(long g0, int ng, int lo, int n, long* pg0, int* png) {
+    const int a = lo < ng ? lo : ng;
+    const int b = (n > 0 && lo + n < ng) ? lo + n : ng;
+    *pg0 = g0 + a;
+    *png = b > a ? b - a : 0;
+}
+
 #endif

@@ -558,6 +558,13 @@ void r4d_ar_sp_rows_4rank(int op, long peer_scratch0, long peer_scratch1, long p
                           long slot_stride_bytes, long buf, long n_rows, long row, long dtype, long rank, long stream,
                           long nblocks, long nthreads, long drain, long acq, long pub, long gate, long gate_ctr,
                           long xpush = 0);   /* the raw reduce-scatter's pushes interleaved over the peers (XPUSH) */
+// lever ARS2 (tp8 loop D190): the raw all-gather (op 2) of one piece [p_lo, p_lo + p_n) of every rank's shard (32-element
+// groups of the shard's own), laid out from the slot's start -- a slot of the piece's words suffices.
+void r4d_ar_sp_rows_4rank_piece(long peer_scratch0, long peer_scratch1, long peer_scratch2, long peer_flags0,
+                                long peer_flags1, long peer_flags2, long my_scratch, long my_flags, long seq_ctrs,
+                                long slot_stride_bytes, long buf, long n_rows, long row, long dtype, long rank, long stream,
+                                long nblocks, long nthreads, long drain, long acq, long pub, long gate, long gate_ctr,
+                                long p_lo, long p_n);
 
 // ---- GEMM ----------------------------------------------------------------------------------
 // Skinny bf16 GEMM for M up to 64: C[M,N] = A[M,K] @ W[N,K]^T with 16x16x16 WMMA, so a 16-wide K
