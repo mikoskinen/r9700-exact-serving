@@ -1346,6 +1346,12 @@ private:
     int  arena_step(const RadBatch* b);
     void arena_tick(uint64_t now_ns);
     void alh_note(uint64_t now_ns);   /* lever ALH's loan line (tp8 loop D151) */
+    /* lever COU (tp8 loop D165, RADIANCE_AQL_CODE_USE=1; log only, engine_bringup.cpp): every card's code objects by load and use,
+     * at most once a minute from arena_tick; the node's never-launched modules as a RADIANCE_AQL_PRELOAD_SKIP line when they change */
+    void cou_note(uint64_t now_ns);
+    void cou_line(const char* when);
+    int      cou_mode_ = 0;
+    uint64_t cou_line_ns_ = 0, cou_sig_ = 0;
     int  arena_level(int64_t rows) const;
     std::vector<int64_t> arena_rows_;
     /* tp8 loop R109 (lever FAL, RADIANCE_PP_FOL_ARENA=bits at a follower's start; 0 / unset = today: the follower's passes

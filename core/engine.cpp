@@ -2831,6 +2831,7 @@ void Engine::alh_note(uint64_t now_ns) {
 }
 
 void Engine::arena_tick(uint64_t now_ns) {
+    cou_note(now_ns);   /* lever COU (tp8 loop D165; log only, off unless RADIANCE_AQL_CODE_USE=1) */
     if (arena_rows_.size() <= 1) return;
     if (arena_last_ < arena_floor_ &&
         now_ns - arena_floor_ns_ > fn4::alh_hold_ns(fn4::arena_hold(), arena_floor_more_, arena_hold_ns())) {

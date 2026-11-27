@@ -3781,6 +3781,7 @@ int Engine::follower_loop() {
             return RAD_OK;
         }
         if (!run) continue;
+        if (!(fola_ & 1)) cou_note(rad_mono_ns());   /* lever COU (tp8 loop D165; log only): else arena_tick below calls it */
         /* tp8 loop R109 (lever FAL): the leader's lend rule after a whole frame (never between a split pass's segments: the next
          * segment would take it back at once); the mover orders a lent slot's fill behind the compute stream's work so far */
         if (fola_ & 1) {
