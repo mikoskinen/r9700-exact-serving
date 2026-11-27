@@ -1428,6 +1428,7 @@ private:
     int64_t fsa_multi_unarmed_ = 0;   /* tp8 loop D160 (lever FS1): split passes of 2+ prompts left unarmed under stage_noyield + 32 */
     int64_t fsk_segs_ = 0;            /* tp8 loop D181 (lever FSK): FSA segments armed with a routing pick (stage_noyield + 64 x K) */
     std::atomic<int> fsk_live_step_{-1};   /* D181: the split body whose segments are in flight (its rows stamp, not yet a step) */
+    int64_t fsw_armed_ = 0, fsw_unarmed_ = 0;   /* tp8 loop D186 (lever FSW): bodies FSK armed with their X1 not landed / left unarmed */
     /* tp8 loop D171 (lever FSB, fn4 pp_xo_skip + 8 x K, DECODE round 135): behind segment k of a BG newcomer body (every rank
      * parked), up to `budget` pooled units a rank of the next segment's layers [l0, l1) go into the slots of as many resident units of
      * the layers the body has passed [h, done) (place/fsb_pick.h, Mover::fsb_swap); fsb_publish_all() publishes them right before

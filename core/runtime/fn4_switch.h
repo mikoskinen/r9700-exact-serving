@@ -1784,11 +1784,19 @@ inline bool stage_noyield_fsa_takes(int v, int prompts) {
  * segment) made c32 -22 % / c16 -11 % with the loan hold or without (N); the leader's heads already copy by stage_pick 1. 0: FSA's
  * every-pooled-unit rule (as it is). */
 inline int stage_noyield_fsk(int v) { return v > 0 && stage_noyield_fsa(v) != 0 ? (v >> 6) & 3 : 0; }
+/* + 256 (with FSK: 328 .. 509; tp8 loop D186 = lever FSW, DECODE round 139): FSK arms only a body whose X1 has NOT landed when its
+ * first segment is issued -- it will wait for that X1 and its gaps carry other lanes' passes -- and a body whose X1 is already in runs
+ * unarmed, its pooled units read in place as without FSA. Why (M, mx171-fsk 27.11.): under FSK {104} the X1-waiting bodies (39 % at
+ * c32, 6-12 passes and 188-283 ms between their segments) ran -10..-12 % own time, the others (0-2 passes between segments) +1..+7 %
+ * with the copies on their critical path. Placement only: arming or not is FSA's choice of where a unit is read from. */
+inline bool stage_noyield_fsw(int v) { return stage_noyield_fsk(v) > 0 && (v & 256) != 0; }
 /* stage_noyield's values: SNY bit 0 + 2 x EKP mode (0 .. 2) = 0 .. 5, each + 8 for FSA, + 16 more for FSA without its loan hold,
- * + 32 more (with + 8) for FSA on one-prompt split passes only (D160), + 64 x K (with + 8) for FSA's pick (D181) */
+ * + 32 more (with + 8) for FSA on one-prompt split passes only (D160), + 64 x K (with + 8) for FSA's pick (D181), + 256 (with
+ * the pick) for the pick on X1-waiting bodies only (D186) */
 inline bool stage_noyield_ok(int v) {
-    const int f = (v >> 3) & 7, k = v >> 6;
-    return v >= 0 && (v & 7) <= 5 && (f == 0 || f == 1 || f == 3 || f == 5 || f == 7) && k <= 3 && (k == 0 || (f & 1) != 0);
+    const int f = (v >> 3) & 7, k = (v >> 6) & 3, w = v >> 8;
+    return v >= 0 && (v & 7) <= 5 && (f == 0 || f == 1 || f == 3 || f == 5 || f == 7) && w <= 1 && (k == 0 || (f & 1) != 0) &&
+           (w == 0 || k != 0);
 }
 /* tp8 loop D151 (arena_hold, lever ALH): the switch once set, else RADIANCE_ARENA_ALH_MS at start (H 1 .. 60000; anything else 0) --
  * 0 = today: the start's RADIANCE_ARENA_HOLD_MS, else 2000 ms. */

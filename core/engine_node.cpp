@@ -2851,6 +2851,11 @@ void Engine::fola_line(const char* when) {
                  (long long)r0.stager.fsk_stats().hit,
                  r0.stager.fsk_stats().routed > 0 ? 100.0 * (double)r0.stager.fsk_stats().hit / (double)r0.stager.fsk_stats().routed : 0.0);
     }
+    /* lever FSW (tp8 loop D186): once it judged a body (log only) */
+    if (fsw_armed_ + fsw_unarmed_ > 0)
+        RAD_INFO("follower arena (lever FSW, fn4 stage_noyield + 256 with FSK, tp8 loop D186) %s: %lld bodies armed (their X1 not landed "
+                 "at the first segment), %lld ran unarmed (their X1 in: pooled units read in place)", when, (long long)fsw_armed_,
+                 (long long)fsw_unarmed_);
     fsb_line(when);   /* lever FSB (tp8 loop D171): once it swapped behind a segment (log only) */
     /* lever FS1 (tp8 loop D160): the split passes it left unarmed (log only; only once one was) */
     if (fsa_multi_unarmed_ > 0)
@@ -3649,7 +3654,17 @@ int Engine::follower_loop() {
         const bool fsa_case = (fola_ & 3) == 3 && split && parts.size() > 1 && b->phase == RAD_PHASE_PREFILL && b->n_tok_decode == 0 &&
                               fn4::stage_noyield_fsa(fsa_sw_v);
         if (fsa_case && !fn4::stage_noyield_fsa_takes(fsa_sw_v, b->n_seq)) ++fsa_multi_unarmed_;
-        const int64_t fsa_id = fsa_case && fn4::stage_noyield_fsa_takes(fsa_sw_v, b->n_seq) ? ++fsa_seq_ : 0;
+        /* tp8 loop D186 (lever FSW, stage_noyield + 256 with FSK): only a body whose X1 has not landed now, right before its first
+         * segment goes out (this pass's payload is its lane's x1_runs-th: the frame build counted it), arms; one whose X1 is in runs
+         * unarmed, as without FSA */
+        bool fsw_off = false;
+        if (fsa_case && fn4::stage_noyield_fsa_takes(fsa_sw_v, b->n_seq) && fn4::stage_noyield_fsw(fsa_sw_v) && lane >= 0 &&
+            lane < n_lanes_ && lane < RAD_PP_MAX_LANES) {
+            const RadPpRing* x1r = pp_recv_[lane * RAD_PP_N_RINGS + RAD_PP_X1];
+            fsw_off = !x1r || (int64_t)__atomic_load_n(&x1r->landed, __ATOMIC_ACQUIRE) >= x1_runs[lane];
+            ++(fsw_off ? fsw_unarmed_ : fsw_armed_);
+        }
+        const int64_t fsa_id = fsa_case && fn4::stage_noyield_fsa_takes(fsa_sw_v, b->n_seq) && !fsw_off ? ++fsa_seq_ : 0;
         /* tp8 loop D181 (lever FSK): while this body's segments run, its landed rows stamp units without becoming the newest recorded
          * step (its later layers keep picking what the last bodies routed); recorded after its last segment, below */
         const bool fsk_live = fsa_id > 0 && fn4::stage_noyield_fsk(fsa_sw_v) > 0;

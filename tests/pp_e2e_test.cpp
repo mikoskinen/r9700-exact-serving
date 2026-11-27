@@ -7081,7 +7081,8 @@ TEST(d146_bgc_batches_newcomers_on_two_bg_lanes_and_serves_one_process_tokens) {
  * stage_noyield 40, the leader's BG line carries BGL's count, no E line; then the KL recordings at 3 lanes BG 1 and 4 lanes BG 2 W(1,3)
  * under the start form = one process's. The llama stand-in has no expert slab, so FSA / BRP arm nothing here (their claims are
  * place_test's: fsa_* / d157_* / d172_*): this is the combination's wiring and answers. */
-TEST(d180_pairing_with_fs1_and_the_rungs_serves_one_process_tokens) {
+static void d180_case(int sny, const char* what) {   /* sny = fn4 stage_noyield: 40 = FS1 (D180), 104 = FSK K 1 (D184) */
+    const std::string snys = std::to_string(sny);
     REQUIRE(world().ok);
     const std::vector<std::string> ext = { "--max-num-seqs", "10", "--max-num-batched-tokens", "2112", "--max-model-len", "2048",
                                            "--prefill-span", "2", "--checkpoint-interval", "1024" };
@@ -7104,12 +7105,12 @@ TEST(d180_pairing_with_fs1_and_the_rungs_serves_one_process_tokens) {
         env.push_back(rungs);
         if (!a.post_all) {
             env.push_back("RADIANCE_PP_BG_ROOM=" + std::to_string(kL2));
-            env.push_back("RADIANCE_STAGE_NOYIELD=40");
+            env.push_back("RADIANCE_STAGE_NOYIELD=" + snys);
         }
         Serving pp;
         pp.fenv_more.push_back("RADIANCE_PP_FOL_ARENA=3");
         REQUIRE(pp.start(a.cut, cat(ext, { "--pp-lanes", std::to_string(a.lanes) }), env));
-        const json want = a.post_all ? json{ { "pp_bg_room", kL2 }, { "stage_noyield", 40 }, { "arena_hold", 300000 } }
+        const json want = a.post_all ? json{ { "pp_bg_room", kL2 }, { "stage_noyield", sny }, { "arena_hold", 300000 } }
                                      : json{ { "arena_hold", 300000 } };
         {
             Call c;
@@ -7128,8 +7129,8 @@ TEST(d180_pairing_with_fs1_and_the_rungs_serves_one_process_tokens) {
                 const json j = json::parse(out, nullptr, false);
                 rep = st == 200 && j.is_object() && j.contains("switches") && j.contains("peer") && j["peer"].contains("switches");
                 for (const char* k : { "stage_noyield", "arena_hold" })
-                    rep = rep && j["switches"].value(k, -9) == (k[0] == 's' ? 40 : 300000) &&
-                          j["peer"]["switches"].value(k, -9) == (k[0] == 's' ? 40 : 300000);
+                    rep = rep && j["switches"].value(k, -9) == (k[0] == 's' ? sny : 300000) &&
+                          j["peer"]["switches"].value(k, -9) == (k[0] == 's' ? sny : 300000);
                 rep = rep && j["switches"].value("pp_bg_room", -9) == kL2;
                 if (!rep) fprintf(stderr, "    GET /admin/fn4: %d %s\n", st, out.substr(0, 800).c_str());
             }
@@ -7151,8 +7152,8 @@ TEST(d180_pairing_with_fs1_and_the_rungs_serves_one_process_tokens) {
         std::string line;
         if (const size_t at = llog.rfind("BG steps over the run (RADIANCE_PP_BG_ROOM="); at != std::string::npos)
             line = llog.substr(at, llog.find('\n', at) - at);
-        fprintf(stderr, "    D180 %d lanes BG %s W(%s), pairing + FS1 + rungs %s: %d of %zu requests differ; %zu E lines; exits %d / %d\n"
-                        "    D180 BG line: %s\n", a.lanes, a.bg, a.cut, a.post_all ? "POSTed in one request" : "at start (arena_hold POSTed)",
+        fprintf(stderr, "    D180 %d lanes BG %s W(%s), pairing + %s + rungs %s: %d of %zu requests differ; %zu E lines; exits %d / %d\n"
+                        "    D180 BG line: %s\n", a.lanes, a.bg, a.cut, what, a.post_all ? "POSTed in one request" : "at start (arena_hold POSTed)",
                 differ, ref.size(), elines, lrc, frc, line.substr(0, 400).c_str());
         if (differ || lrc || frc || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
         CHECK_EQ(lrc, 0);
@@ -7160,23 +7161,177 @@ TEST(d180_pairing_with_fs1_and_the_rungs_serves_one_process_tokens) {
         CHECK_EQ(differ, 0);
         CHECK_EQ(elines, (size_t)0);
         CHECK(line.find("; lever BGL (D178, at most ") != std::string::npos);   /* BGL on at its L */
-        if (a.post_all) CHECK(flog.find("stage_noyield=40") != std::string::npos);   /* the follower applied FS1 (GET's peer: rep) */
+        if (a.post_all) CHECK(flog.find("stage_noyield=" + snys) != std::string::npos);   /* the follower applied FS1 (GET's peer: rep) */
         CHECK(flog.find("lever FSA, fn4 stage_noyield + 8") == std::string::npos); /* the stand-in arms nothing */
     }
     /* the KL recordings under the start form (pp_bg_room + stage_noyield by env on both nodes, the follower's FAL 3 + rungs) */
-    tiny::TempDir d("pp_d180_rec");
+    tiny::TempDir d(sny == 40 ? "pp_d180_rec" : "pp_d184_rec");
     const std::string rec = record_single(d / "single", { "--max-num-seqs", "8" });
     REQUIRE(!rec.empty());
     for (const int lanes : { 3, 4 }) {
         const std::string out = d / ("pp-" + std::to_string(lanes) + "-1,3-lf");
         const std::vector<std::string> shp = { "--max-num-seqs", "8", "--pp-lanes", std::to_string(lanes) };
         const std::vector<std::string> renv = cat(kSplitEnv, { lanes == 4 ? "RADIANCE_PP_BG_LANE=2" : "RADIANCE_PP_BG_LANE=1",
-                                                              "RADIANCE_PP_BG_ROOM=" + std::to_string(kL2), "RADIANCE_STAGE_NOYIELD=40",
+                                                              "RADIANCE_PP_BG_ROOM=" + std::to_string(kL2), "RADIANCE_STAGE_NOYIELD=" + snys,
                                                               rungs });
         const PipeRun pr = record_pipeline(out, "1,3", renv, shp, shp, cat(renv, { "RADIANCE_PP_FOL_ARENA=3" }));
         std::string why;
         const bool same = pr.leader == 0 && pr.follower == 0 && same_recording(rec, out, &why);
-        fprintf(stderr, "    D180 %d lanes W(1,3) pairing + FS1 + rungs: KL recording %s (exits %d / %d)\n", lanes,
+        fprintf(stderr, "    D180 %d lanes W(1,3) pairing + %s + rungs: KL recording %s (exits %d / %d)\n", lanes, what,
+                same ? "identical" : why.c_str(), pr.leader, pr.follower);
+        if (!same) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(pr.llog).c_str(), tail(pr.flog).c_str());
+        CHECK_EQ(pr.leader, 0);
+        CHECK_EQ(pr.follower, 0);
+        CHECK(same);
+    }
+}
+
+TEST(d180_pairing_with_fs1_and_the_rungs_serves_one_process_tokens) { d180_case(40, "FS1"); }
+
+/* tp8 loop D184 (DECODE round 139): D180's form with lever FSK K 1 (fn4 stage_noyield 104 = FS1 + 64: FSA's segments copy only what
+ * the last recorded body routed) in place of FS1 -- the form the milestone takes if mx166-fsk keeps FSK (c32 under BGL L 2 runs lone
+ * bodies): the same arms, values, reports and KL recordings as D180 with 104. The stand-in has no expert slab (FSK's pick and its
+ * hit count are place_test fsk_...'s): this is the combination's wiring and answers. */
+TEST(d184_pairing_with_fsk_and_the_rungs_serves_one_process_tokens) { d180_case(104, "FSK K 1"); }
+
+/* tp8 loop D185 (DECODE round 139): the same with fn4 stage_noyield 120 = FSK K 1 + FS1 + FSA's loan regrowing between newcomers
+ * (+ 16: no hold at lever SA's loan) -- the arm mx171-fsk's read points to (FINDINGS DECODE NOTE 21:3x: under 104 the held loan cost the
+ * follower's decode passes +28-30 % host units): its wiring and answers beside the pairing form. */
+TEST(d185_pairing_with_fsk_regrow_and_the_rungs_serves_one_process_tokens) { d180_case(120, "FSK K 1 + regrow"); }
+
+/* tp8 loop D186 (lever FSW, DECODE round 139): the same with fn4 stage_noyield 376 = 120 + 256 -- FSK's pick only on a body whose X1
+ * has not landed at its first segment (the others unarmed): its value at start and POSTed, its answers beside the pairing form (the
+ * stand-in arms no FSA: the gate's counters are the cards'). */
+TEST(d186_pairing_with_fsw_and_the_rungs_serves_one_process_tokens) { d180_case(376, "FSW + FSK K 1 + regrow"); }
+
+/* tp8 loop D183 (DECODE round 139, lever TBM = D51's decode tail band on the MXF pair, zero build): the band by the measured bound
+ * (RADIANCE_PP_TAIL_BAND=5 at start with the plugin's band + copy, both nodes' RADIANCE_PP_NODE_IDLE and the follower's load report)
+ * BESIDE the pairing form the card start runs it with -- BGC K 1 + BGH 500 ms + BGL L 2 (pp_bg_room), the follower's FAL 3 + high
+ * rungs, BRP + BRL (arena_hold 300000 POSTed), follower segments -- with fn4 pp_tband POSTed in process as the card's A / B does
+ * (0 = no band, then 5 = the bound, then 3 = while a BG step is in flight, then -1 = the start's): bg_room_set's tokens under 0 and
+ * under 5 and split_set's under 3 = one process's at 2 lanes BG 1, 3 lanes BG 1 and 4 lanes BG 2, W(1,3) (a wrap-around cut: the
+ * leader holds layers 0 and 3, the band moves layer 2 to it); the KV-copy check names the band layer with 0 differ; band passes ran
+ * (decode lanes' > 0), the bound judged steps and load reports came; BGL counted on the BG line; no E line. Then the KL recordings at
+ * 3 / 4 lanes under the start form (band 5 + pairing + rungs) = one process's (as d180: at 2 lanes BG 1 W(1,3) the --kld-record run
+ * stops at 169 / 398 positions with NO band and NO pairing too -- the stand-in's KL harness at one decode lane + a BG lane, not this form). */
+TEST(d183_tail_band_by_the_bound_beside_the_pairing_form_serves_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "10", "--max-num-batched-tokens", "2112", "--max-model-len", "2048",
+                                           "--prefill-span", "2", "--checkpoint-interval", "1024" };
+    std::vector<std::vector<int32_t>> ref, ref_s;
+    {
+        Serving one;
+        REQUIRE(one.start("", ext));
+        ref = bg_room_set(one.port);
+        ref_s = split_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    const int kL2 = 2112 + 1048576 + 5 * 16777216 + 2 * 536870912;   /* room 2112 + BGC K 1 + BGH 500 ms + BGL L 2 (d180's) */
+    const std::string rungs = "RADIANCE_PP_ARENA_RUNGS_HIGH=2560,3072";
+    const std::vector<std::string> band = { "RADIANCE_PP_TAIL_BAND=5", "RADIANCE_LLAMA_PP_TBAND=1", "RADIANCE_LLAMA_PP_TBAND_COPY=1",
+                                            "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1", "RADIANCE_PP_NODE_IDLE=1",
+                                            "RADIANCE_PP_LOAD_REPORT_MS=5", "RADIANCE_PP_TBAND_BOUND_MS=100" };
+    const std::vector<std::string> segs = { "RADIANCE_PP_SEG_AHEAD=0", "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16",
+                                            "RADIANCE_PP_SEG_TEST_WAIT_MS=15", "RADIANCE_PP_READY_FIRST=1" };
+    auto ecount = [](const std::string& s) {
+        size_t n = 0;
+        for (size_t at = 0; (at = s.find("\nE ", at)) != std::string::npos; ++at) ++n;
+        return n;
+    };
+    struct Arm { int lanes; const char* bg; };
+    long long dec_all = 0;
+    for (const Arm a : { Arm{ 2, "1" }, Arm{ 3, "1" }, Arm{ 4, "2" } }) {
+        std::vector<std::string> env = cat(cat(kSplitEnv, segs), band);
+        env.push_back(std::string("RADIANCE_PP_BG_LANE=") + a.bg);
+        env.push_back(rungs);
+        env.push_back("RADIANCE_PP_BG_ROOM=" + std::to_string(kL2));
+        Serving pp;
+        pp.fenv_more.push_back("RADIANCE_PP_FOL_ARENA=3");
+        REQUIRE(pp.start("1,3", cat(ext, { "--pp-lanes", std::to_string(a.lanes) }), env));
+        auto post = [&](const json& j) {
+            Call c;
+            std::string out;
+            const int st = c.send(pp.port, "/admin/fn4", j.dump()) ? c.read(&out) : -1;
+            CHECK_EQ(st, 200);
+            if (st != 200) fprintf(stderr, "    POST %s: %d %s\n", j.dump().c_str(), st, out.c_str());
+            CHECK(!complete(pp.port, prompt_ids(7, 12), 4).empty());   /* applied at the next step's release */
+        };
+        post(json{ { "arena_hold", 300000 }, { "pp_tband", 0 } });
+        const std::vector<std::vector<int32_t>> got0 = bg_room_set(pp.port);
+        post(json{ { "pp_tband", 5 } });
+        const std::vector<std::vector<int32_t>> got5 = bg_room_set(pp.port);
+        post(json{ { "pp_tband", 3 } });
+        const std::vector<std::vector<int32_t>> got3 = split_set(pp.port);
+        post(json{ { "pp_tband", -1 } });
+        kill(pp.lead.child.pid, SIGTERM);
+        const int lrc = pp.lead.finish(60), frc = pp.fol.finish(30);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        REQUIRE_EQ(ref.size(), got0.size());
+        REQUIRE_EQ(ref.size(), got5.size());
+        REQUIRE_EQ(ref_s.size(), got3.size());
+        int d0 = 0, d5 = 0, d3 = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            d0 += ref[i] != got0[i];
+            d5 += ref[i] != got5[i];
+        }
+        for (size_t i = 0; i < ref_s.size(); ++i) d3 += ref_s[i] != got3[i];
+        long long dec = -1, checks = -1, kdiff = -1, jn = -1, jb = -1, jk = -1, jf = -1;
+        const char* dkey = " decode lanes' steps ran as tail band passes while a BG step was in flight (pp_tband 3, tp8 loop D46); ";
+        if (const size_t at = llog.rfind(dkey); at != std::string::npos)
+            if (const size_t b = llog.rfind("two-node pipeline: ", at); b != std::string::npos)
+                dec = std::atoll(llog.c_str() + b + std::strlen("two-node pipeline: "));
+        if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+            if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+        const char* bkey = "two-node pipeline: the tail band by the measured bound over the run (fn4 pp_tband 5, tp8 loop D51): ";
+        if (const size_t at = llog.rfind(bkey); at != std::string::npos)
+            (void)std::sscanf(llog.c_str() + at + std::strlen(bkey), "%lld decode lanes' steps judged by it, %lld banded (the follower "
+                              "busier), %lld kept the band layer on the follower (the leader busier), %lld fell back", &jn, &jb, &jk, &jf);
+        std::string bgline;
+        if (const size_t at = llog.rfind("BG steps over the run (RADIANCE_PP_BG_ROOM="); at != std::string::npos)
+            bgline = llog.substr(at, llog.find('\n', at) - at);
+        const size_t elines = ecount(llog) + ecount(flog);
+        const bool notowner = flog.find("NOT the owner's bytes") != std::string::npos;
+        fprintf(stderr, "    D183 %d lanes BG %s W(1,3), band 5 + pairing + rungs: differ pp_tband 0 %d / 5 %d of %zu, 3 %d of %zu; %lld decode "
+                        "band passes; bound judged %lld (banded %lld, kept %lld, fell back %lld); KV-copy checks %lld, %lld differ; %zu E "
+                        "lines; exits %d / %d\n", a.lanes, a.bg, d0, d5, ref.size(), d3, ref_s.size(), dec, jn, jb, jk, jf, checks, kdiff,
+                elines, lrc, frc);
+        if (d0 || d5 || d3 || lrc || frc || elines || notowner)
+            fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
+        CHECK_EQ(lrc, 0);
+        CHECK_EQ(frc, 0);
+        CHECK_EQ(d0, 0);
+        CHECK_EQ(d5, 0);
+        CHECK_EQ(d3, 0);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK(!notowner);
+        CHECK(checks > 0);
+        CHECK_EQ(kdiff, 0LL);
+        CHECK(flog.find("layer 2,") != std::string::npos);   /* the KV-copy check named the band layer's copy */
+        CHECK(llog.find("RADIANCE_PP_TAIL_BAND=5 from the start") != std::string::npos);
+        CHECK(llog.find("fn4: switches pp_tband=5 applied") != std::string::npos);
+        CHECK(dec >= 0);
+        CHECK(jn > 0);   /* the bound judged decode steps under 5 */
+        CHECK_EQ(jn, jb + jk);
+        CHECK(bgline.find("; lever BGL (D178, at most ") != std::string::npos);   /* BGL on at its L beside the band */
+        dec_all += std::max(0LL, dec);
+    }
+    fprintf(stderr, "    D183 all arms: %lld decode lanes' steps ran as tail band passes\n", dec_all);
+    CHECK(dec_all > 0);   /* 3 (BG step in flight) / 5 banded somewhere */
+    /* the KL recordings under the start form: band 5 + pairing + rungs on both nodes, the follower's FAL 3 */
+    tiny::TempDir d("pp_d183_rec");
+    const std::string rec = record_single(d / "single", { "--max-num-seqs", "8" });
+    REQUIRE(!rec.empty());
+    for (const Arm a : { Arm{ 3, "1" }, Arm{ 4, "2" } }) {   /* 2 lanes BG 1: the KL record hangs there with no band nor pairing too */
+        const std::string out = d / ("pp-" + std::to_string(a.lanes) + "-1,3-tbm");
+        const std::vector<std::string> shp = { "--max-num-seqs", "8", "--pp-lanes", std::to_string(a.lanes) };
+        const std::vector<std::string> renv = cat(cat(kSplitEnv, band), { std::string("RADIANCE_PP_BG_LANE=") + a.bg,
+                                                                          "RADIANCE_PP_BG_ROOM=" + std::to_string(kL2), rungs });
+        const PipeRun pr = record_pipeline(out, "1,3", cat(renv, { "RADIANCE_PP_FOL_ARENA=3" }), shp, shp, renv);
+        std::string why;
+        const bool same = pr.leader == 0 && pr.follower == 0 && same_recording(rec, out, &why);
+        fprintf(stderr, "    D183 %d lanes BG %s W(1,3) band 5 + pairing + rungs: KL recording %s (exits %d / %d)\n", a.lanes, a.bg,
                 same ? "identical" : why.c_str(), pr.leader, pr.follower);
         if (!same) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(pr.llog).c_str(), tail(pr.flog).c_str());
         CHECK_EQ(pr.leader, 0);
