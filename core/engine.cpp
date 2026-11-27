@@ -614,6 +614,25 @@ void Engine::tiering_dispatch(Rank& r, int step) {
         xs->note_dropped(r.ctx.route_dropped());
         xl.unlock();
     }
+    /* tp8 loop D176 (DECODE round 136; the miss log only, RADIANCE_DEBUG_MISS_LOG): a pass split into segments keeps its step while
+     * the passes issued between its segments credit newer steps over the same layers, so its rows that land later are older than
+     * the layer's last credited step and next_histogram never returns them (a follower's BG bodies: START 57's c32 cell logged 21
+     * of 65 newcomers). Those rows go to the miss log here -- landed, never credited -- without the heat engine (its ranking and
+     * every heat count stay as they are) and are then marked credited (not counted as dropped when the bank is recycled). */
+    if (ml) {
+        const int n_layer = r.ctx.n_route_layers();
+        for (int l = 0; l < n_layer && (size_t)l < r.heat_seen.size(); ++l)
+            for (int b = 0; b < kRouteBanks; ++b) {
+                const int sb = r.ctx.last_histogram_step(l, b);
+                if (sb < 0 || sb > r.heat_seen[(size_t)l] || sb >= step || r.ctx.histogram_credited(l, b)) continue;
+                if (!r.ctx.histogram_landed(b)) continue;
+                const int32_t* h = r.ctx.last_histogram(l, b);
+                if (!h) continue;
+                missl_credit(r, *ml, l, b, h, step);
+                r.ctx.mark_credited(l, b);
+                ++r.missl_late;
+            }
+    }
     if (ml) ml->end_drain();
 
     /* No swaps behind a pass the stager armed: that step is bound by its own copies on the same
@@ -825,6 +844,9 @@ void Engine::missl_close() {
                     (unsigned long long)hs.dispatches, (unsigned long long)hs.routed,
                     (unsigned long long)hs.routed_resident, (unsigned long long)hs.stream_bytes,
                     (unsigned long long)r->ctx.route_dropped());
+        /* tp8 loop D176: the late rows of split passes this log took past the drain's order (the heat engine never sees them) */
+        tail += fmt("# late rank %d rows %llu (split passes' rows credited after a newer step, the miss log only; tp8 loop D176)\n",
+                    r->index, (unsigned long long)r->missl_late);
     }
     /* ~Engine prints --profile-ops' final table set. */
     if (cfg_.profile_ops) missl_->profile_mark(missl_->last_step(), true);

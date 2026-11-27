@@ -50,6 +50,8 @@ struct Engine::Rank {
      * twice. */
     HeatEngine       heat;
     std::vector<int> heat_seen;
+    /* tp8 loop D176 (the miss log only): rows of a split pass credited to the miss log after the layer had credited a newer step */
+    uint64_t missl_late = 0;
     /* One sweep's histograms, found before any is credited; kept so a sweep allocates nothing. */
     struct HeatRow { int layer; int bank; const int32_t* h; };
     std::vector<HeatRow> heat_rows;
