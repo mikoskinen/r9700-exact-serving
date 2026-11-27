@@ -684,6 +684,8 @@ struct Dsp {
     rad_buf cwb = 0, conf = 0, alt = 0;
     rad_op conf_op = 0, alt_op = 0;
     bool cw_up = false;
+    /* lever DRO (dro_list's comment): the stages' selection bias patched on this rank's card (at its first query pass) */
+    bool dro_up = false;
     /* lever CWK (cwk_env's comment): the head's keys form a walked depth J (index J = 1..block; 0 unused) at steps block, and
      * at each DHS cut depth H (hs_cwk[H], steps H); Short::cwk at the short block */
     std::vector<rad_op> cwk, hs_cwk;
@@ -11103,6 +11105,92 @@ static void dsp_mix_f_beside(RadCtx* x, void* a) {
                 brows(d.pre_f, T), brows(d.post, T), brows(d.comb, T));
 }
 
+/* Lever DRO (DRAFTER round 252): the DSpark drafter routes around the experts it would read over the link. RADIANCE_DS41_DRO=
+ * <file> names (absolute layer, expert) pairs, one pair a line ('#' comments), e.g. lever DCH's cold set (the units
+ * RADIANCE_DRAFT_COLD pins in the host pool and the drafter's routed GEMMs read in place: START 88 c16 / c32 4.8 / 5.7 % of a
+ * pass's live units, ~0.65 / ~0.9 ms of its routed time on the leader [A, DRAFTER r249]). At this rank's first query pass the
+ * named stages' selection bias (exp_probs_b, GlmRouter::correction: selection only, the mixture weights come from the
+ * uncorrected scores, rad_block_glm_router.h:1) is read back and its named entries set to -inf, so every router form skips
+ * them (ds_rank_key: a -inf rank is never taken, r4d_ds41_elem.hip:1682) and the k picks come from the other experts. The
+ * trunk is not touched (its layers are not DSpark stages). Rule B for the drafter (its proposals change, deterministically and
+ * row by row); the served text is the verifier's (rule A). Unset: nothing is read and nothing is patched (today's program). */
+static const std::vector<std::pair<int, int>>& dro_list() {
+    static const std::vector<std::pair<int, int>> v = [] {
+        std::vector<std::pair<int, int>> o;
+        const char* f = std::getenv("RADIANCE_DS41_DRO");
+        if (!f || !*f) return o;
+        FILE* in = std::fopen(f, "r");
+        if (!in) {
+            fprintf(stderr, "radiance: deepseek41: lever DRO: RADIANCE_DS41_DRO=%s cannot be read: off\n", f);
+            return o;
+        }
+        char line[256];
+        while (std::fgets(line, sizeof line, in)) {
+            int l = -1, e = -1;
+            if (line[0] == '#' || std::sscanf(line, "%d %d", &l, &e) != 2 || l < 0 || e < 0) continue;
+            o.emplace_back(l, e);
+        }
+        std::fclose(in);
+        return o;
+    }();
+    return v;
+}
+static std::atomic<int> g_dro_lines{0};
+/* false: the step failed (the copies) */
+static bool dro_patch(RadCtx* x, Model& m) {
+    auto& d = m.dsp;
+    if (d.dro_up) return true;
+    d.dro_up = true;
+    const auto& v = dro_list();
+    if (v.empty() || m.zero) return true;
+    int n_st = 0, n_set = 0, n_skip = 0;
+    std::string per;
+    for (int s = 0; s < d.n_stage && (size_t)s < d.st.size(); ++s) {
+        const int l = d.base + s;
+        std::vector<int> es;
+        for (const auto& p : v)
+            if (p.first == l) es.push_back(p.second);
+        if (es.empty()) continue;
+        const rad_weight w = d.st[(size_t)s].moe.glm_router.correction;
+        const int64_t ne = d.n_expert;
+        void* dp = w ? rad_weight_ptr(x, w) : nullptr;
+        if (!dp || ne <= 0) {
+            rad_step_fail(x, "deepseek41: lever DRO: a DSpark stage has no selection bias on the card");
+            return false;
+        }
+        std::vector<float> hb((size_t)ne, 0.0f);
+        if (rad_memcpy_async(hb.data(), dp, ne * 4, rad_stream(x)) < 0 || rad_stream_sync(rad_stream(x)) < 0) {
+            rad_step_fail(x, "deepseek41: lever DRO: the selection bias could not be read back");
+            return false;
+        }
+        int k = 0;
+        for (int e : es) {
+            if (e >= ne) { ++n_skip; continue; }
+            if (hb[(size_t)e] != -INFINITY) { hb[(size_t)e] = -INFINITY; ++k; }
+        }
+        /* the stage keeps at least top_k selectable experts (a row's k picks are never short) */
+        int64_t live = 0;
+        for (float b : hb) live += b != -INFINITY;
+        if (live < d.top_k) {
+            rad_step_fail(x, "deepseek41: lever DRO: the list leaves a DSpark stage fewer selectable experts than its top-k");
+            return false;
+        }
+        if (rad_memcpy_async(dp, hb.data(), ne * 4, rad_stream(x)) < 0 || rad_stream_sync(rad_stream(x)) < 0) {
+            rad_step_fail(x, "deepseek41: lever DRO: the selection bias could not be written");
+            return false;
+        }
+        ++n_st;
+        n_set += k;
+        per += (per.empty() ? "" : ", ") + std::to_string(l) + ": " + std::to_string(k) + " of " + std::to_string(ne);
+    }
+    if (m.g.rank == 0 && g_dro_lines.fetch_add(1, std::memory_order_relaxed) == 0)
+        fprintf(stderr, "radiance: deepseek41: lever DRO (RADIANCE_DS41_DRO=%s): the drafter's selection skips %d experts over %d "
+                        "stages (layer %s; %d pairs outside the stages' experts), set at this rank's first query pass; the "
+                        "trunk and the mixture weights unchanged\n",
+                std::getenv("RADIANCE_DS41_DRO"), n_set, n_st, per.empty() ? "none" : per.c_str(), n_skip);
+    return true;
+}
+
 /* The drafter's query pass (draft_pass > 0): `block` rows a drafting sequence, the anchor first. */
 static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
     auto& d = m.dsp;   /* cw_up moves once (the confidence head's weights) */
@@ -11131,6 +11219,8 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
         rad_step_fail(x, "deepseek41: the DSpark cache has no block table on a query pass");
         return;
     }
+    /* lever DRO: the stages' selection bias, once, before any stage router is issued (a live pass: dsp_upload_pending) */
+    if (!d.dro_up && !dro_patch(x, m)) return;
 
     /* lever SDD (dspark_mhr 6): the stages' MoE read this word at their issue below (the same value on every rank) */
     g_dsp_sdf.store((dmr_now() >= 6 ? kMoeSdfBit : 0) | (gse_now() ? kMoeGluBit : 0), std::memory_order_relaxed);   /* + lever GSE */
@@ -16094,6 +16184,8 @@ static bool dsp_upload_pending(const Model& m, const RadBatch* b) {
     for (const Dsp::Short& z : d.sh)
         if (z.S != d.block && T == S * z.S) { lo = &z; break; }
     const int64_t blk = lo ? lo->S : d.block;
+    /* lever DRO: the pass that patches the stages' selection bias (read back and written from host memory) */
+    if (!d.dro_up && !dro_list().empty() && !m.zero) return true;
     if (!d.ema_up && d.ema_g && dmr_now() >= 7 && !g_ema_bad.load(std::memory_order_relaxed) && blk >= 2 && S + 1 <= d.Q)
         for (size_t k = 0; k < d.ema_blk.size(); ++k)
             if (d.ema_blk[k] == blk) return true;
