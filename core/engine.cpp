@@ -635,7 +635,8 @@ void Engine::tiering_dispatch(Rank& r, int step) {
                 if (!h) continue;
                 if (fsk && step_rows(r, sb) >= r.stager.min_rows()) {
                     /* the body in flight: its units stamped, the step recorded after its last segment (note_step) */
-                    r.stager.note_routed(l, h, n_ex, sb, sb != fsk_live_step_.load(std::memory_order_relaxed));
+                    const bool live = sb == fsk_live_step_.load(std::memory_order_relaxed);
+                    r.stager.note_routed(l, h, n_ex, sb, !live, live ? fn4::stage_noyield_fsk(fn4::stage_noyield()) : 0);
                     ++r.fsk_noted;
                 }
                 if (ml) {

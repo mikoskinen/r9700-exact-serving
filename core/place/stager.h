@@ -251,7 +251,11 @@ public:
     /* The routing of one trunk layer of trunk step `step`, a pass of the stager's size (the engine passes only those:
      * at least min_rows() tokens): every unit of `layer` whose expert `counts` routes (count > 0) is stamped with
      * `step`. A step number above the last one recorded starts a new entry of the recent-steps ring. Rank thread. */
-    void note_routed(int32_t layer, const int32_t* counts, int32_t n_expert, int32_t step, bool push = true);
+    /* + hit_k > 0 with push false (lever FSK, D181, log only): each routed unit still pooled is counted, and whether the pick of the
+     * last hit_k recorded steps had it (its stamp before this row) -- the in-flight body's hit share of FSK's copies. */
+    void note_routed(int32_t layer, const int32_t* counts, int32_t n_expert, int32_t step, bool push = true, int hit_k = 0);
+    struct FskStats { int64_t routed = 0, hit = 0; };
+    const FskStats& fsk_stats() const { return fk_; }
     /* tp8 loop D181 (lever FSK): with push false the units are stamped but `step` does not become a recorded step yet (a
      * follower's split body still in flight: its later layers keep the last bodies' pick); note_step records it (after its end). */
     void note_step(int32_t step) {
@@ -422,6 +426,7 @@ private:
     int32_t  next_ = 0;                /* the next layer to stage this pass */
     /* The next trunk pass's first layers, staged at this pass's end: layers [0, n_early_). */
     int32_t  n_early_ = 0;
+    FskStats fk_;   /* lever FSK (tp8 loop D181): note_routed's hit counts (log only) */
     /* Lever EKP: set_keep_early's mode and the counters. */
     int      keep_early_ = 0;
     int32_t  kept_n_ = 0;              /* mode 2: the early layers an armed pass keeps across itself (restored at its end) */

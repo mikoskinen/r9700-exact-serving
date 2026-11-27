@@ -7530,8 +7530,17 @@ TEST(fsk_an_fsa_split_pass_copies_only_the_pooled_units_recent_steps_routed_and_
     int32_t e0[8] = {};
     e0[pooled[0][1]] = 2;
     const int64_t bs0 = st.sahb().big_steps;
-    st.note_routed(0, e0, 8, 300, false);
+    st.note_routed(0, e0, 8, 300, false, 1);   /* + FSK's hit count: step 200 did not route it -> routed 1, hit 0 */
     CHECK_EQ(st.sahb().big_steps, bs0);
+    CHECK_EQ(st.fsk_stats().routed, (int64_t)1);
+    CHECK_EQ(st.fsk_stats().hit, (int64_t)0);
+    int32_t e1[8] = {};
+    e1[pooled[1][1]] = 3;
+    st.note_routed(1, e1, 8, 300, false, 1);   /* step 200 routed this one: a hit */
+    CHECK_EQ(st.fsk_stats().routed, (int64_t)2);
+    CHECK_EQ(st.fsk_stats().hit, (int64_t)1);
+    st.note_routed(1, e1, 8, 300, false);      /* no hit_k: not counted */
+    CHECK_EQ(st.fsk_stats().routed, (int64_t)2);
     auto short_pass = [&]() {
         bool rs = false;
         st.set_ring(st.ring_low());
@@ -7554,7 +7563,7 @@ TEST(fsk_an_fsa_split_pass_copies_only_the_pooled_units_recent_steps_routed_and_
     CHECK(in_low(0, pooled[0][1]));
     CHECK(is_home(0, pooled[0][0]));
     CHECK(is_home(0, pooled[0][2]));
-    for (int e : pooled[1]) CHECK(is_home(1, e));   /* step 300 routed nothing in layer 1 */
+    for (int e : pooled[1]) CHECK_EQ(in_low(1, e), e == pooled[1][1]);   /* step 300 routed layer 1's second pooled unit */
     CHECK_OK(st.end_pass(compute));
     std::printf("    D181 FSK: an FSA split pass under pick 1 copied 3 of %zu pooled units (the last body's), pick 0 all; %lld holds, "
                 "%lld resumes\n", pooled[0].size() + pooled[1].size(), (long long)st.fsa_stats().holds,

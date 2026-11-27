@@ -2844,9 +2844,12 @@ void Engine::fola_line(const char* when) {
         const PrefillStager::SahbStats& sa = r0.stager.sahb();
         RAD_INFO("follower arena (lever FSK, fn4 stage_noyield + 64 x K, tp8 loop D181) %s: K %d now; %lld FSA segments copied by the "
                  "pick; rank 0: %llu late split-pass rows of big steps recorded for it, %lld recorded big steps, the pick kept %lld / "
-                 "left in place %lld pooled units (lever SA's counters, every short pass)", when,
+                 "left in place %lld pooled units (lever SA's counters, every short pass); the bodies in flight routed %lld pooled units, "
+                 "%lld of them in their pick (%.1f %%, landed rows only)", when,
                  fn4::stage_noyield_fsk(fn4::stage_noyield()), (long long)fsk_segs_, (unsigned long long)r0.fsk_noted,
-                 (long long)sa.big_steps, (long long)sa.pick_kept, (long long)sa.pick_dropped);
+                 (long long)sa.big_steps, (long long)sa.pick_kept, (long long)sa.pick_dropped, (long long)r0.stager.fsk_stats().routed,
+                 (long long)r0.stager.fsk_stats().hit,
+                 r0.stager.fsk_stats().routed > 0 ? 100.0 * (double)r0.stager.fsk_stats().hit / (double)r0.stager.fsk_stats().routed : 0.0);
     }
     fsb_line(when);   /* lever FSB (tp8 loop D171): once it swapped behind a segment (log only) */
     /* lever FS1 (tp8 loop D160): the split passes it left unarmed (log only; only once one was) */
