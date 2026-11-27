@@ -3718,6 +3718,38 @@ static bool p1_declared() { return g_sw_p1_env.load(std::memory_order_relaxed) >
  * ETP=1 rank 0, real rows / routing): every (row, slot) of gate_up and down IDENTICAL whole vs pieces at 24 / 28 / 32 / 36 / 48
  * rows; us a routed layer-chain whole vs pieces -15.3 .. -26.0 %. Prefill segments run whole as today; EXL3 / GGUF layers keep
  * kBiMoe. Unset / 0 / anything else: 0 = today's pieces. */
+/* Lever NMX (DRAFTER track round 249, 27.11.2026: the native MXFP4 line's 64-row decode steps -- depth 3 at lanes of 16 = 16 x 4
+ * rows, a merged 32-sequence lane = 32 x 2): RADIANCE_DS41_MX1_MAX=N (49 .. 64, read once at start; unset / 48 = kBiBand, today)
+ * raises lever MX1's ceiling -- the band of its switch form (fn4 ds41_bi + 64, D153) and the top of RADIANCE_DS41_MX1=N -- from
+ * 48 to N rows, held at issue to the plugin's dense band under lever WMK (mx1_band_now: ds41_dense_band, 64 under ds41_wmk >= 5,
+ * kBiBand off WMK), so a 49 .. N-row decode segment of an MXFP4 layer runs its MoE as ONE pass instead of 48 + the rest. Bytes:
+ * MXF (RADIANCE_DS41_MXF=1) computes every row with the same per-element sequence at any height (libr4d r4d_moe_mxf.hip head
+ * note; ktb cross-height rule B IDENTICAL at 1 .. 4,160 tokens incl. 48 / 64 / 128, mxf-engine-1126 u-t2-d2), the a8 form likewise
+ * (MX1M round 247: whole vs pieces IDENTICAL at 48 / 64 / 96 / 128 rows); the pass's shared arm is lever WMK's one part order at
+ * every row count, router / quant a row, the gather in ascending slot order, the all-reduce a row (above ds41_argather's rows the
+ * gather + all-reduce unfused: the same bytes) -> a row's bytes are its piece's (rule B on MXF's own reference, rule A on a8's).
+ * Why (one card, MXF chain us a routed layer-chain, mxf-engine-1126 README 21:34): 64 rows as one call 1,173 vs 48 + 16 pieces
+ * ~1,010 + 469; the follower's c32 lane pass (START 88 stamps) spends 66 % of its kernel time in the MXF calls. */
+static constexpr int64_t kMx1Cap = 64;
+static int64_t mx1_max_env() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("RADIANCE_DS41_MX1_MAX");
+        if (!e || !*e) return kBiBand;
+        char* end = nullptr;
+        const long long n = std::strtoll(e, &end, 10);
+        if (end && !*end && n >= kBiBand && n <= kMx1Cap) {
+            if (n > kBiBand)
+                fprintf(stderr, "radiance: deepseek41: lever NMX (RADIANCE_DS41_MX1_MAX=%lld): lever MX1's MXFP4 decode MoE pieces up to "
+                                "%lld rows (held to the dense band under ds41_wmk; rule B on MXF / rule A on a8: a row's bytes are its "
+                                "piece's)\n", n, n);
+            return (int64_t)n;
+        }
+        fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_MX1_MAX=%s is not %lld .. %lld: lever MX1's ceiling stays %lld rows\n", e,
+                (long long)kBiBand, (long long)kMx1Cap, (long long)kBiBand);
+        return kBiBand;
+    }();
+    return v;
+}
 static int64_t mx1_rows() {
     static const int64_t v = [] {
         const char* e = std::getenv("RADIANCE_DS41_MX1");
@@ -3725,10 +3757,10 @@ static int64_t mx1_rows() {
         if (!std::strcmp(e, "1") || !std::strcmp(e, "on")) return kBiBand;
         char* end = nullptr;
         const long long n = std::strtoll(e, &end, 10);
-        if (end && !*end && n >= kBiMoe + 1 && n <= kBiBand) return (int64_t)n;
+        if (end && !*end && n >= kBiMoe + 1 && n <= mx1_max_env()) return (int64_t)n;   /* lever NMX: to RADIANCE_DS41_MX1_MAX */
         if (!(end && !*end && n == 0))
             fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_MX1=%s is not 0 / 1 / on / 17 .. %lld: lever MX1 off\n", e,
-                    (long long)kBiBand);
+                    (long long)mx1_max_env());
         return (int64_t)0;
     }();
     return v;
@@ -11846,6 +11878,14 @@ static int64_t dense_band_env() {
     }();
     return v;
 }
+/* lever NMX (see mx1_max_env): lever MX1's band at issue -- RADIANCE_DS41_MX1_MAX held to the dense band the MoE pass's shared arm
+ * runs in (WMK's part order at every row count; off WMK the decode band's kBiBand, as today) */
+static int64_t mx1_band_now() {
+    const int64_t mx = mx1_max_env();
+    if (mx <= kBiBand) return kBiBand;
+    const int64_t db = wmk_whole_on() ? ds41_dense_band(ds41_switch("ds41_wmk"), dense_band_env(), kBiBand) : kBiBand;
+    return std::max(kBiBand, std::min(mx, db));
+}
 static std::atomic<long long> g_dband64_runs{0};   /* D22: decode-only dense runs above kBiBand issued as one launch (rank 0) */
 /* the weight is a GGUF block weight served by gemm_nt_ggml (not IQR, not bf16 gemm_nt) */
 static bool gguf_dense(const Model& m, rad_weight w) { return m.wty.count(w) && !m.wsc.count(w); }
@@ -14941,9 +14981,11 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
             const int biv = bi_now();
             const int64_t piece0 = bi_pieces(biv) ? kBiMoe : ((int64_t)1 << 40);
             /* lever MX1: an MXFP4 a8 layer's decode segment in pieces of up to mx1_rows() (rule A, see mx1_rows); tp8 loop D153: or
-             * of up to kBiBand rows while fn4 ds41_bi carries + 64 (ds41pmm::kBiMx1, in process on both nodes) */
-            const int64_t piece = ds41pmm::mx1_piece(piece0, bi_pieces(biv), mx1_rows(), g_sw_bi.load(std::memory_order_relaxed),
-                                                     L.moe.c.expert_mx, cut, kBiBand);
+             * of up to kBiBand rows while fn4 ds41_bi carries + 64 (ds41pmm::kBiMx1, in process on both nodes); lever NMX: both up to
+             * mx1_band_now() (RADIANCE_DS41_MX1_MAX held to the dense band; kBiBand when unset) */
+            const int64_t mx1b = mx1_band_now();
+            const int64_t piece = ds41pmm::mx1_piece(piece0, bi_pieces(biv), std::min(mx1_rows(), mx1b),
+                                                     g_sw_bi.load(std::memory_order_relaxed), L.moe.c.expert_mx, cut, mx1b);
             const bool mx1 = piece > piece0;
             /* tp8 loop D153: counted at this node's first held layer (the follower's is 10 at --pp-cut 10,32), so the follower --
              * the node that binds c16 / c32 -- prints its own MX1 line too (layer 0 is the leader's alone) */
@@ -14959,7 +15001,7 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                                             "segments of %lld .. %lld rows ran their MXFP4 MoE in pieces of <= %lld rows (%lld rows in all, "
                                             "%lld MoE passes fewer a layer in all; this one %lld rows)\n",
                                     (long long)mx1_rows(), g_sw_bi.load(std::memory_order_relaxed), l, n, (long long)piece0 + 1,
-                                    (long long)kBiBand, (long long)piece,
+                                    (long long)mx1b, (long long)piece,
                                     g_mx1_rows.load(std::memory_order_relaxed), g_mx1_saved.load(std::memory_order_relaxed),
                                     (long long)s.n);
                     }
