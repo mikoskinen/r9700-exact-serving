@@ -1800,6 +1800,10 @@ int Engine::declare() {
     }
 
     for (auto& t : th) t.join();
+    /* tp8 loop D163 (DECODE round 130, log only): the follower allocates ~116 MiB a card more than the leader between 'plugins
+     * loaded' and 'declared' (START 91: -742 vs -626 MiB; the code objects come later, at the budget's reading) -- this point and
+     * 'linked to the peer' split that span into the link, the plugin's declare + kernel init on every rank, and the rest */
+    vram_trace("the plugin declared on every rank (kernels selected and initialised)");
 
     /* Declare always completes and reports the full miss list (spec §1 step 4), after the join and
      * in rank order so lists do not interleave. Printed once when all ranks agree (the normal
@@ -5318,6 +5322,7 @@ int Engine::start() {
 
     /* tp8 S4: the other node, and the first rendezvous, before any weight is declared. */
     RAD_TRY(pp_connect());
+    vram_trace("linked to the peer (pp_connect)");   /* tp8 loop D163, log only */
 
     ranks_.clear();
     for (int i = 0; i < cfg_.tp; ++i) {
