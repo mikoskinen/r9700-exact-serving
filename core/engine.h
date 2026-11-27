@@ -1349,6 +1349,10 @@ private:
      * and where its pooled experts are read from, never a byte of its arithmetic. */
     int     fola_ = 0;
     int64_t fola_passes_ = 0, fola_small_ = 0, fola_reclaims_ = 0, fola_armed_ = 0, fola_ticks_ = 0;
+    /* tp8 loop D163 (lever BRG, RADIANCE_PP_ARENA_RUNGS at a follower's start; empty = today): the rungs it added between the
+     * ladder's (Engine::probe_arena_levels), and the follower passes that ran at one of them (fol_arena_step; log only). */
+    std::vector<int64_t> arena_brg_rows_;
+    int64_t brg_passes_ = 0;
     /* tp8 loop D154 (lever FSA, fn4 stage_noyield + 8, DECODE round 124): with bit 2, a lone prefill pass the follower runs in
      * segments (a BG newcomer's body) at the span's shared level, of at least the stager's rows, arms the prefill stager at
      * lever SA's place with SA's loan (arena_lent_sa) on every segment, `fsa_id` (> 0) naming the split pass and `fsa_more`

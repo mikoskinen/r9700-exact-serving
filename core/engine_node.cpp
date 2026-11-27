@@ -2659,6 +2659,9 @@ int Engine::fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id, bool f
     }
     ++fola_passes_;
     if (level != 0) ++fola_small_;
+    if (!arena_brg_rows_.empty() && level != 0 &&
+        std::find(arena_brg_rows_.begin(), arena_brg_rows_.end(), arena_last_) != arena_brg_rows_.end())
+        ++brg_passes_;   /* lever BRG (tp8 loop D163), log only */
     bool armed = false;
     if (fsa) {
         fsa_last_ns_ = now;
@@ -2727,6 +2730,14 @@ void Engine::fola_line(const char* when) {
              (long long)fola_reclaims_, (long long)fola_armed_, (long long)fola_ticks_, humanb(r0.mover.loan(a)).c_str(),
              (long long)ls.covered[a], (long long)ls.held[a], (unsigned long long)ls.fills[a],
              (unsigned long long)ls.drop_recall[a]);
+    /* lever BRG (tp8 loop D163): the passes at its rungs (log only; only with the rungs set) */
+    if (!arena_brg_rows_.empty()) {
+        std::string rows;
+        for (size_t k = 0; k < arena_brg_rows_.size(); ++k)
+            rows += fmt("%s%lld", k ? ", " : "", (long long)arena_brg_rows_[k]);
+        RAD_INFO("follower arena (lever BRG, RADIANCE_PP_ARENA_RUNGS, tp8 loop D163) %s: %lld of the %lld passes ran at its rungs "
+                 "(%s rows)", when, (long long)brg_passes_, (long long)fola_passes_, rows.c_str());
+    }
     /* lever FSA (tp8 loop D154): once it armed a segment (log only) */
     if (fsa_segs_ > 0 && r0.stager.enabled())
         RAD_INFO("follower arena (lever FSA, fn4 stage_noyield + 8, tp8 loop D154) %s: %lld split passes armed at lever SA's place "

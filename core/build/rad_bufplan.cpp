@@ -262,4 +262,22 @@ bool arena_decode_rows_ok(int64_t rows, int64_t lo, std::string* why) {
     return true;
 }
 
+/* Lever BRG (tp8 loop D163, RADIANCE_PP_ARENA_RUNGS, Engine::probe_arena_levels): a rung added between the ladder's. The ladder's
+ * own rule holds for it: a multiple of the 256-row floor (a tiled kernel's last tile pads to its tile, and every level's real
+ * size stays a multiple of every tile), above the first rung `lo` (below it only the audited decode rung), below the chunk
+ * `max_tok` (the full plan is that level), and not a rung the ladder has already (`have`: the ladder's, the span's shared level,
+ * the decode rung). */
+bool arena_rung_rows_ok(int64_t rows, int64_t lo, int64_t max_tok, const std::vector<int64_t>& have, std::string* why) {
+    auto no = [&](const std::string& w) {
+        if (why) *why = w;
+        return false;
+    };
+    if (rows <= 0 || rows % 256 != 0) return no("not a multiple of 256 rows (the ladder's tile rule)");
+    if (rows <= lo) return no(fmt("not above the ladder's first rung (%lld rows)", (long long)lo));
+    if (rows >= max_tok) return no(fmt("not below the chunk (%lld rows: the full plan)", (long long)max_tok));
+    for (const int64_t h : have)
+        if (h == rows) return no("a rung the arena has already");
+    return true;
+}
+
 }  /* namespace rad */

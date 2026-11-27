@@ -87,6 +87,10 @@ bool arena_decode_rows_ok(int64_t rows, int64_t lo, std::string* why);
 /* Lever Z0-A: RADIANCE_DS41_ARENA_DECODE_ROWS as a list ("48", "8,48"): every value that parses as a positive integer, in
  * the order given; `bad` gets the words that do not. Validity against the ladder is arena_decode_rows_ok's. */
 std::vector<int64_t> arena_decode_rows_list(const char* s, std::string* bad);
+/* Lever BRG (tp8 loop D163, RADIANCE_PP_ARENA_RUNGS, parsed with arena_decode_rows_list): whether `rows` may be a rung added
+ * between the ladder's -- a multiple of 256, above the first rung `lo`, below the chunk `max_tok`, not in `have`; the reason in
+ * `why` when not. */
+bool arena_rung_rows_ok(int64_t rows, int64_t lo, int64_t max_tok, const std::vector<int64_t>& have, std::string* why);
 
 /* Bytes a declared buffer occupies. 0 means the core cannot size it: a plugin-private dtype, legal
  * for a weight (the kernel's layout hook sizes it) but not for an activation. */
