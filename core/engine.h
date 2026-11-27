@@ -1422,6 +1422,11 @@ private:
     int  fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id = 0, bool fsa_more = false,
                         int32_t fsa_seg_first = INT32_MIN, bool brp_ok = false);
     void fola_line(const char* when);
+    /* tp8 loop D171 (lever FSB): its counters line (once it swapped, or `always`); the follower prints it with FAL's line and at every
+     * change of fn4 pp_xo_skip that turns FSB on, off or to another budget (the arms of an in-process A/B), so a reader can difference
+     * consecutive lines by arm; fsb_sw_seen_ = the value last seen (-1: none yet) */
+    void fsb_line(const char* when, bool always = false);
+    int  fsb_sw_seen_ = -1;
     /* Lever Z0-A (RADIANCE_DS41_ARENA_DECODE_ROWS as a list, fn4 arena_d0): the largest decode rung declared
      * (the one today's decode and verify steps take), how many were accepted, and the switch. */
     int64_t          arena_dec_max_ = 0;
