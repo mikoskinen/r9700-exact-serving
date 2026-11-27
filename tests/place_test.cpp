@@ -7297,6 +7297,38 @@ TEST(fsk_an_fsa_split_pass_copies_only_the_pooled_units_recent_steps_routed_and_
         CHECK(st.fsa_stats().holds > 0);
         CHECK(st.fsa_stats().resumed > 0);
     }
+    /* the body in flight (note_routed push false, Engine::tiering_dispatch under FSK): step 300 routes layer 0's second pooled unit;
+     * its units are stamped but the bar stays at step 200, so a pass now picks 200's units AND 300's; after note_step(300) (the body's
+     * end) only 300's; note_step twice records it once */
+    int32_t e0[8] = {};
+    e0[pooled[0][1]] = 2;
+    const int64_t bs0 = st.sahb().big_steps;
+    st.note_routed(0, e0, 8, 300, false);
+    CHECK_EQ(st.sahb().big_steps, bs0);
+    auto short_pass = [&]() {
+        bool rs = false;
+        st.set_ring(st.ring_low());
+        st.set_short(true, 1);
+        st.set_cont(0, false);
+        st.set_seg_first(INT32_MIN);
+        CHECK(st.begin_pass(&b));
+        CHECK_OK(st.before_op(0, compute, &rs));
+    };
+    short_pass();
+    CHECK(in_low(0, pooled[0][0]));
+    CHECK(in_low(0, pooled[0][1]));
+    CHECK(in_low(0, pooled[0][2]));
+    CHECK(in_low(1, pooled[1][1]));
+    CHECK_OK(st.end_pass(compute));
+    st.note_step(300);
+    st.note_step(300);
+    CHECK_EQ(st.sahb().big_steps, bs0 + 1);
+    short_pass();
+    CHECK(in_low(0, pooled[0][1]));
+    CHECK(is_home(0, pooled[0][0]));
+    CHECK(is_home(0, pooled[0][2]));
+    for (int e : pooled[1]) CHECK(is_home(1, e));   /* step 300 routed nothing in layer 1 */
+    CHECK_OK(st.end_pass(compute));
     std::printf("    D181 FSK: an FSA split pass under pick 1 copied 3 of %zu pooled units (the last body's), pick 0 all; %lld holds, "
                 "%lld resumes\n", pooled[0].size() + pooled[1].size(), (long long)st.fsa_stats().holds,
                 (long long)st.fsa_stats().resumed);
