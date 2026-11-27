@@ -620,7 +620,11 @@ void Engine::tiering_dispatch(Rank& r, int step) {
      * the layer's last credited step and next_histogram never returns them (a follower's BG bodies: START 57's c32 cell logged 21
      * of 65 newcomers). Those rows go to the miss log here -- landed, never credited -- without the heat engine (its ranking and
      * every heat count stay as they are) and are then marked credited (not counted as dropped when the bank is recycled). */
-    if (ml) {
+    /* tp8 loop D181 (lever FSK, a follower under fn4 stage_noyield + 64 x K): the same late rows of a big step (at least the
+     * stager's smallest pass) go to the stager's routing record (lever SA's pick: the units they route are stamped with their
+     * step), so the next BG body's FSA segments copy what the last bodies routed; the heat engine still never sees them. 0: as it is. */
+    const bool fsk = pp_follower() && r.stager.enabled() && fn4::stage_noyield_fsk(fn4::stage_noyield()) > 0;
+    if (ml || fsk) {
         const int n_layer = r.ctx.n_route_layers();
         for (int l = 0; l < n_layer && (size_t)l < r.heat_seen.size(); ++l)
             for (int b = 0; b < kRouteBanks; ++b) {
@@ -629,9 +633,16 @@ void Engine::tiering_dispatch(Rank& r, int step) {
                 if (!r.ctx.histogram_landed(b)) continue;
                 const int32_t* h = r.ctx.last_histogram(l, b);
                 if (!h) continue;
-                missl_credit(r, *ml, l, b, h, step);
+                if (fsk && step_rows(r, sb) >= r.stager.min_rows()) {
+                    /* the body in flight: its units stamped, the step recorded after its last segment (note_step) */
+                    r.stager.note_routed(l, h, n_ex, sb, sb != fsk_live_step_.load(std::memory_order_relaxed));
+                    ++r.fsk_noted;
+                }
+                if (ml) {
+                    missl_credit(r, *ml, l, b, h, step);
+                    ++r.missl_late;
+                }
                 r.ctx.mark_credited(l, b);
-                ++r.missl_late;
             }
     }
     if (ml) ml->end_drain();

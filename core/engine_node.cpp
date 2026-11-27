@@ -2662,6 +2662,8 @@ int Engine::fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id, bool f
     /* tp8 loop D157: under the switch (whether or not this pass is a segment), a pass above the span's level that does not arm
      * at lever SA's place wrote it (its buffers reach it): the next armed segment there is ordered behind this pass */
     const bool fsa_sw = fn4::stage_noyield_fsa(fn4::stage_noyield()) != 0;
+    const int fsk_pick = fn4::stage_noyield_fsk(fn4::stage_noyield());   /* lever FSK (tp8 loop D181): 0 = FSA's every-unit rule */
+    if (fsa && fsk_pick > 0) ++fsk_segs_;
     /* lever ALH (tp8 loop D151): a follower's passes carry no prompt plan, so a FULL-PLAN pass (a long prompt's chunk: level 0) stands
      * for a continuing prompt and keeps today's hold; a smaller one (a BG newcomer's body, <= the span level) takes fn4 arena_hold */
     if (arena_last_ >= arena_floor_) {
@@ -2709,7 +2711,9 @@ int Engine::fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id, bool f
                          : level == 0 ? r->stager.ring_full()
                          : arena_last_ == arena_span_rows_ && r->arena_low_off >= 0 ? r->stager.ring_low() : nullptr;
         r->stager.set_ring(ring);
-        r->stager.set_short(fsa, 0);   /* lever FSA: counted as lever SA's short passes, every pooled unit copied */
+        /* lever FSA: counted as lever SA's short passes, every pooled unit copied; lever FSK (tp8 loop D181, stage_noyield + 64 x K):
+         * only those one of the last K recorded big steps routed (the rest read in place) */
+        r->stager.set_short(fsa, fsa ? fsk_pick : 0);
         r->stager.set_full(level == 0 && ring != nullptr, 0, false);
         r->stager.set_next_prefill(false);
         r->stager.set_cont(fsa ? fsa_id : 0, fsa && fsa_more);   /* lever FSA (tp8 loop D154); 0 = today */
@@ -2792,6 +2796,15 @@ void Engine::fola_line(const char* when) {
         RAD_INFO("follower arena (lever FSA, fn4 stage_noyield + 8, tp8 loop D154) %s: %lld split passes armed at lever SA's place "
                  "(%lld segments), %lld passes whose level reached the held ring; %s", when, (long long)fsa_passes_,
                  (long long)fsa_segs_, (long long)fsa_level_drops_, r0.stager.fsa_text(r0.index).c_str());
+    /* lever FSK (tp8 loop D181): once an FSA segment armed with the pick (log only) */
+    if (fsk_segs_ > 0 && r0.stager.enabled()) {
+        const PrefillStager::SahbStats& sa = r0.stager.sahb();
+        RAD_INFO("follower arena (lever FSK, fn4 stage_noyield + 64 x K, tp8 loop D181) %s: K %d now; %lld FSA segments copied by the "
+                 "pick; rank 0: %llu late split-pass rows of big steps recorded for it, %lld recorded big steps, the pick kept %lld / "
+                 "left in place %lld pooled units (lever SA's counters, every short pass)", when,
+                 fn4::stage_noyield_fsk(fn4::stage_noyield()), (long long)fsk_segs_, (unsigned long long)r0.fsk_noted,
+                 (long long)sa.big_steps, (long long)sa.pick_kept, (long long)sa.pick_dropped);
+    }
     fsb_line(when);   /* lever FSB (tp8 loop D171): once it swapped behind a segment (log only) */
     /* lever FS1 (tp8 loop D160): the split passes it left unarmed (log only; only once one was) */
     if (fsa_multi_unarmed_ > 0)
@@ -3591,6 +3604,10 @@ int Engine::follower_loop() {
                               fn4::stage_noyield_fsa(fsa_sw_v);
         if (fsa_case && !fn4::stage_noyield_fsa_takes(fsa_sw_v, b->n_seq)) ++fsa_multi_unarmed_;
         const int64_t fsa_id = fsa_case && fn4::stage_noyield_fsa_takes(fsa_sw_v, b->n_seq) ? ++fsa_seq_ : 0;
+        /* tp8 loop D181 (lever FSK): while this body's segments run, its landed rows stamp units without becoming the newest recorded
+         * step (its later layers keep picking what the last bodies routed); recorded after its last segment, below */
+        const bool fsk_live = fsa_id > 0 && fn4::stage_noyield_fsk(fsa_sw_v) > 0;
+        if (fsk_live) fsk_live_step_.store(sstep, std::memory_order_relaxed);
         /* tp8 loop D171 (lever FSB, fn4 pp_xo_skip + 8 x K, read once a split pass): a BG body of prompt rows only, run in segments,
          * no FSA / FEL, PRB holding no body -- behind each segment but the last, the next segment's pooled units are copied in
          * (fsb_issue) and published right before it goes out (fsb_publish_all); 0 = today */
@@ -3780,6 +3797,11 @@ int Engine::follower_loop() {
                     (void)rad_dev_set(r->device);
                     r->stager.drop_held(r->ctx.stream(), false);
                 }
+        if (fsk_live) {   /* lever FSK (tp8 loop D181): the body is a recorded big step now (its rows still landing stamp as before) */
+            fsk_live_step_.store(-1, std::memory_order_relaxed);
+            if (b->n_tok >= ranks_[0]->stager.min_rows())
+                for (auto& r : ranks_) r->stager.note_step(sstep);
+        }
         if (split) ++seg_passes;
         if (pfs) pff->seg_end(seg_between - pfs_between0);
         if (pfl && !pfs) pff->end();

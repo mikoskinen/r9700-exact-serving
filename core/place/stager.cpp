@@ -905,11 +905,11 @@ int PrefillStager::end_pass_body(RadStream s) {
 }
 
 /* ---- lever SA: the recent routing ---------------------------------------------------------------- */
-void PrefillStager::note_routed(int32_t layer, const int32_t* counts, int32_t n_expert, int32_t step) {
+void PrefillStager::note_routed(int32_t layer, const int32_t* counts, int32_t n_expert, int32_t step, bool push) {
     if (!counts || layer < 0 || (size_t)layer >= layer_ix_.size() || step < 0) return;
     const int32_t li = layer_ix_[(size_t)layer];
     if (li < 0) return;
-    if (recent_.empty() || step > recent_.back()) {
+    if (push && (recent_.empty() || step > recent_.back())) {
         recent_.push_back(step);
         while ((int)recent_.size() > kRecent) recent_.pop_front();
         ++sa_.big_steps;

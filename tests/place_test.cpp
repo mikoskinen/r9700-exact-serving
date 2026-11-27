@@ -7405,6 +7405,164 @@ TEST(sahb_a_short_pass_copies_only_the_pooled_units_recent_steps_routed) {
     rad_stream_destroy(compute);
 }
 
+/* tp8 loop D181 (lever FSK, fn4 stage_noyield + 64 x K): an FSA split pass's segments (set_cont + set_seg_first at lever SA's place,
+ * as Engine::fol_arena_step arms them) under pick K copy only the pooled units one of the last K recorded steps routed -- the first
+ * segment [0, 1) stages both layers' picked units (layer 1's ahead), its end holds layer 1's place across a pass between (unarmed:
+ * the held units published at their pool slots meanwhile), the second segment [1, 2) republishes it at its copy; the unpicked pooled
+ * units stay at their pool slots (read in place) through both segments; every copy holds the pool's bytes; lever SA's pick counters
+ * count it. Control: pick 0 (FSA as it is) copies every pooled unit of both layers the same way. */
+TEST(fsk_an_fsa_split_pass_copies_only_the_pooled_units_recent_steps_routed_and_holds_them_across_the_gap) {
+    Fixture f;
+    const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {emb}, false);
+    std::vector<rad_weight> lw[2];
+    for (int l = 0; l < 2; ++l)
+        for (int e = 0; e < 8; ++e)
+            lw[l].push_back(f.weight("blk." + std::to_string(l) + ".ffn_gate_exps." + std::to_string(e) + ".weight",
+                                     1 * MiB, RAD_ACCESS_CONDITIONAL, l, e));
+    f.op("attn0", {}, false);   /* op 1 */
+    f.op("moe0", lw[0], false);  /* op 2 */
+    f.op("attn1", {}, false);   /* op 3 */
+    f.op("moe1", lw[1], false);  /* op 4 */
+    Config cfg = base_config();
+    cfg.placement = "expert_tiered";
+    cfg.vram_weights_mib = 12;
+    cfg.host_pool_mib = 64;
+    Plan plan;
+    PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+    CHECK_OK(Planner(in).plan(&plan));
+    REQUIRE(plan.dynamic);
+    Mover m;
+    MoverConfig mc;
+    CHECK_OK(m.init(f.prog, plan, mc));
+    RadStream compute = nullptr;
+    CHECK_OK(rad_stream_create(&compute, 0));
+    CHECK_OK(m.bind_compute_stream(compute));
+    std::vector<int32_t> pooled[2];
+    for (int l = 0; l < 2; ++l)
+        for (int e = 0; e < 8; ++e)
+            if (plan.weight[lw[l][(size_t)e]].tier == Tier::HostPinned) pooled[l].push_back(e);
+    REQUIRE(pooled[0].size() >= 3 && pooled[1].size() >= 3);
+    std::vector<void*> home(f.prog.weights.size(), nullptr);
+    for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w) home[w] = m.residency()->lookup(w)->ptr;
+    const int64_t each = align_up(1 * MiB, RAD_ALIGN_UNIT), half = each * 8;
+    std::vector<char> region((size_t)(4 * half));
+    char* const low = region.data() + 2 * half;
+    auto at = [&](int l, int e) { return (const char*)m.residency()->lookup(lw[l][(size_t)e])->ptr; };
+    auto in_low = [&](int l, int e) { return at(l, e) >= low && at(l, e) < low + 2 * half; };
+    auto is_home = [&](int l, int e) { return at(l, e) == home[lw[l][(size_t)e]]; };
+    auto bytes_ok = [&](int l, int e) { return std::memcmp(at(l, e), home[lw[l][(size_t)e]], (size_t)MiB) == 0; };
+    PrefillStager st;
+    CHECK_OK(st.init(f.prog, plan, &m, region.data(), low, 2 * half, 64));
+    REQUIRE(st.enabled());
+    RadBatch b{}, bd{};
+    b.n_tok = 128;   /* a BG newcomer's body (its segments arm below the size rule too: set_cont) */
+    bd.n_tok = 8;    /* a decode pass between its segments */
+    /* the last recorded big step (a previous body) routed two pooled units of layer 0 and one of layer 1 */
+    int32_t c0[8] = {}, c1[8] = {};
+    c0[pooled[0][0]] = 7;
+    c0[pooled[0][2]] = 1;
+    c1[pooled[1][1]] = 4;
+    st.note_routed(0, c0, 8, 200);
+    st.note_routed(1, c1, 8, 200);
+    for (const int pick : { 1, 0 }) {
+        const int64_t id = 10 + pick;
+        auto picked = [&](int l, int e) {
+            return pick == 0 || (l == 0 && (e == pooled[0][0] || e == pooled[0][2])) || (l == 1 && e == pooled[1][1]);
+        };
+        const int64_t kept0 = st.sahb().pick_kept, drop0 = st.sahb().pick_dropped, units0 = st.sahb().short_units;
+        bool resync = false;
+        /* segment [0, 1): both layers' picked units staged, layer 1's ahead */
+        st.set_ring(st.ring_low());
+        st.set_short(true, pick);
+        st.set_cont(id, true);
+        st.set_seg_first(0);
+        CHECK(st.begin_pass(&b));
+        CHECK_OK(st.before_op(0, compute, &resync));
+        CHECK_OK(st.before_op(1, compute, &resync));
+        CHECK_OK(st.before_op(2, compute, &resync));
+        for (int l = 0; l < 2; ++l)
+            for (int e : pooled[l]) CHECK_EQ(in_low(l, e), picked(l, e));
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        for (int l = 0; l < 2; ++l)
+            for (int e : pooled[l]) CHECK(bytes_ok(l, e));   /* a copy or the pool slot: the pool's bytes either way */
+        CHECK_OK(st.after_op(2, compute));
+        CHECK_OK(st.end_pass(compute));
+        CHECK(st.has_held());                                 /* layer 1's place held for the next segment */
+        for (int e : pooled[1]) CHECK(is_home(1, e));         /* published at the pool meanwhile */
+        /* a decode pass between the segments: unarmed, the held place stays hidden */
+        st.set_ring(nullptr);
+        st.set_short(false, 0);
+        st.set_cont(0, false);
+        st.set_seg_first(INT32_MIN);
+        CHECK(!st.begin_pass(&bd));
+        for (int e : pooled[1]) CHECK(is_home(1, e));
+        /* segment [1, 2): the held layer published at its copy again, the unpicked ones still home */
+        st.set_ring(st.ring_low());
+        st.set_short(true, pick);
+        st.set_cont(id, false);
+        st.set_seg_first(1);
+        CHECK(st.begin_pass(&b));
+        CHECK_OK(st.before_op(3, compute, &resync));
+        CHECK_OK(st.before_op(4, compute, &resync));
+        for (int e : pooled[1]) CHECK_EQ(in_low(1, e), picked(1, e));
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        for (int e : pooled[1]) CHECK(bytes_ok(1, e));
+        CHECK_OK(st.after_op(4, compute));
+        CHECK_OK(st.end_pass(compute));
+        CHECK(!st.has_held());
+        for (int l = 0; l < 2; ++l)
+            for (int e : pooled[l]) CHECK(is_home(l, e));
+        const int64_t all = (int64_t)(pooled[0].size() + pooled[1].size());
+        if (pick == 1) {
+            CHECK_EQ(st.sahb().pick_kept - kept0, (int64_t)3);
+            CHECK_EQ(st.sahb().pick_dropped - drop0, all - 3);
+            CHECK_EQ(st.sahb().short_units - units0, (int64_t)3);
+        } else {
+            CHECK_EQ(st.sahb().short_units - units0, all);
+        }
+        CHECK(st.fsa_stats().holds > 0);
+        CHECK(st.fsa_stats().resumed > 0);
+    }
+    /* the body in flight (note_routed push false, Engine::tiering_dispatch under FSK): step 300 routes layer 0's second pooled unit;
+     * its units are stamped but the bar stays at step 200, so a pass now picks 200's units AND 300's; after note_step(300) (the body's
+     * end) only 300's; note_step twice records it once */
+    int32_t e0[8] = {};
+    e0[pooled[0][1]] = 2;
+    const int64_t bs0 = st.sahb().big_steps;
+    st.note_routed(0, e0, 8, 300, false);
+    CHECK_EQ(st.sahb().big_steps, bs0);
+    auto short_pass = [&]() {
+        bool rs = false;
+        st.set_ring(st.ring_low());
+        st.set_short(true, 1);
+        st.set_cont(0, false);
+        st.set_seg_first(INT32_MIN);
+        CHECK(st.begin_pass(&b));
+        CHECK_OK(st.before_op(0, compute, &rs));
+    };
+    short_pass();
+    CHECK(in_low(0, pooled[0][0]));
+    CHECK(in_low(0, pooled[0][1]));
+    CHECK(in_low(0, pooled[0][2]));
+    CHECK(in_low(1, pooled[1][1]));
+    CHECK_OK(st.end_pass(compute));
+    st.note_step(300);
+    st.note_step(300);
+    CHECK_EQ(st.sahb().big_steps, bs0 + 1);
+    short_pass();
+    CHECK(in_low(0, pooled[0][1]));
+    CHECK(is_home(0, pooled[0][0]));
+    CHECK(is_home(0, pooled[0][2]));
+    for (int e : pooled[1]) CHECK(is_home(1, e));   /* step 300 routed nothing in layer 1 */
+    CHECK_OK(st.end_pass(compute));
+    std::printf("    D181 FSK: an FSA split pass under pick 1 copied 3 of %zu pooled units (the last body's), pick 0 all; %lld holds, "
+                "%lld resumes\n", pooled[0].size() + pooled[1].size(), (long long)st.fsa_stats().holds,
+                (long long)st.fsa_stats().resumed);
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    rad_stream_destroy(compute);
+}
+
 /* ---- lever SP (ds41-int9, fn4 stage_full_min / stage_full_pick) ------------------------------------------------
  *
  * The streaming rule (sp_full_streams, Engine::arena_step): only with the switch on, a step that is no encoder pass, at

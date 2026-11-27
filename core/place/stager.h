@@ -247,7 +247,15 @@ public:
     /* The routing of one trunk layer of trunk step `step`, a pass of the stager's size (the engine passes only those:
      * at least min_rows() tokens): every unit of `layer` whose expert `counts` routes (count > 0) is stamped with
      * `step`. A step number above the last one recorded starts a new entry of the recent-steps ring. Rank thread. */
-    void note_routed(int32_t layer, const int32_t* counts, int32_t n_expert, int32_t step);
+    void note_routed(int32_t layer, const int32_t* counts, int32_t n_expert, int32_t step, bool push = true);
+    /* tp8 loop D181 (lever FSK): with push false the units are stamped but `step` does not become a recorded step yet (a
+     * follower's split body still in flight: its later layers keep the last bodies' pick); note_step records it (after its end). */
+    void note_step(int32_t step) {
+        if (step < 0 || (!recent_.empty() && step <= recent_.back())) return;
+        recent_.push_back(step);
+        while ((int)recent_.size() > kRecent) recent_.pop_front();
+        ++sa_.big_steps;
+    }
     /* Whether unit `u` (a routed unit of a staged layer) was routed by one of the last `k` recorded steps. */
     bool picked(int32_t u, int k) const;
     /* Counters (the engine's GET "sahb"): short (stage_short) passes armed, their layers / units / bytes copied, the
