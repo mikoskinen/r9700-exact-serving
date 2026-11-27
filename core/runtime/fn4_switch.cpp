@@ -634,15 +634,15 @@ int env_arena_hold() {
     return env;
 }
 
-/* tp8 loop D156 (lever XSK, DECODE round 125): RADIANCE_PP_XO_SKIP=0 .. 7 at start (anything else, or unset, is 0 = today; bit 4:
- * tp8 loop D158, DECODE round 127). */
+/* tp8 loop D156 (lever XSK, DECODE round 125): RADIANCE_PP_XO_SKIP=0 .. 127 at start (anything else, or unset, is 0 = today; bit 4:
+ * tp8 loop D158, DECODE round 127; + 8 x K: tp8 loop D171, lever FSB, DECODE round 135). */
 int env_pp_xo_skip() {
     static const int env = [] {
         const char* e = std::getenv("RADIANCE_PP_XO_SKIP");
         if (!e || !*e) return 0;
         char* end = nullptr;
         const long v = std::strtol(e, &end, 10);
-        return end && !*end && v >= 0 && v <= 7 ? (int)v : 0;
+        return end && !*end && pp_xo_skip_ok((int)v) && v <= 127 ? (int)v : 0;   /* + 8 x K: tp8 loop D171 (lever FSB) */
     }();
     return env;
 }
@@ -2504,12 +2504,14 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kPpXoSkip) {          /* tp8 loop D156 XSK: each node's own, read at every prefetch / staging call */
-        if (v < 0 || v > 7) {
+        if (!pp_xo_skip_ok(v)) {
             if (err) *err = "pp_xo_skip takes 0 (today) .. 7, bits: 1 (lever XSK, tp8 loop D156: the in-layer expert staging (lever XO) "
                             "stages nothing: a routed layer's pooled units are read in place, its xo kernels are not launched), 2 (the "
                             "expert prefetch (RADIANCE_XPREFETCH) predicts and copies nothing for the next layer), 4 (tp8 loop D158: XO's "
                             "gate_up copy job ends at the next 64 KiB above the down codes' start, so the bytes after the gate_up region "
-                            "land with it); placement only (rule A); set on both nodes";
+                            "land with it), each + 8 x K, K 1 .. 15 (8 .. 127; lever FSB, tp8 loop D171: a pipeline follower copies up "
+                            "to 16 x K pooled units a rank of a BG body's next segment into slab slots behind the segment it issued); "
+                            "placement only (rule A); set on both nodes";
             return false;
         }
         return true;

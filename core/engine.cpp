@@ -623,6 +623,7 @@ void Engine::tiering_dispatch(Rank& r, int step) {
     /* Lever PRB: no heat swap while the prompt-resident body holds the slab (the units it moved are settled here); lever TFL:
      * nor while its tail fill is out (the back restores the residency the heat engine chose). */
     if (prb_mode_) r.mover.prb_settle();
+    r.mover.fsb_settle(&r.heat);   /* lever FSB (tp8 loop D171): the copies landed since; nothing to do without it */
     if (!r.stager.staged() && !prb_on_ && tfl_step_ < 0 && r.heat.step(&swaps) < 0) return;
     for (const Swap& s : swaps) {
         /* Contract: every proposed unit is busy until `issue` takes it or `abandon` returns it;
