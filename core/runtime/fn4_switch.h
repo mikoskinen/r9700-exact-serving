@@ -920,6 +920,13 @@
  *                   --pp-cut 10,32 (START 49) the FOLLOWER binds c16 / c32 (in parts 95-99.7 %, the leader 51-55 % during BG) and its
  *                   loan sits at the 2,112 level's 2.28 GiB instead of 3.25-3.79 most of a cell. Read at every lane step's / follower
  *                   pass's end (Engine::arena_tick).
+ *                   + 100000 (tp8 loop D172, lever BRP, DECODE round 134; 100000 .. 160000 = H + 100000): a pipeline FOLLOWER's split
+ *                   pass (a BG newcomer's body, a pair of them, a MIXED step run in segments) of more rows than the span's shared
+ *                   level takes the smallest rung of RADIANCE_PP_ARENA_RUNGS_HIGH (follower start env) that holds it instead of the
+ *                   full plan, so the arena above that rung stays lent to the expert slab through it and through the hold after it.
+ *                   A pass that arms or may arm the prefill stager (a lone prefill pass run whole, FEL's segments, an FSA segment,
+ *                   IFL's PRB level) keeps today's level rule; without the variable, or below 100000, today's rule exactly. The
+ *                   leader ignores the + 100000 (it has no such rungs) and takes H as before. Placement only (rule A).
  *   pp_xo_skip      core, BOTH nodes (tp8 loop D156, lever XSK, DECODE round 125; 135 here, after pp_prb_x): bits, 0 = today --
  *                   1 = the in-layer expert staging (lever XO, RADIANCE_XO_SLOTS) stages nothing: Ctx::xo_stage_run launches no
  *                   xo_begin and hands the serve thread no list, so the layer's xo_gub / xo_dnb / xo_end are not launched either
@@ -1719,6 +1726,12 @@ inline bool stage_noyield_ok(int v) {
 /* tp8 loop D151 (arena_hold, lever ALH): the switch once set, else RADIANCE_ARENA_ALH_MS at start (H 1 .. 60000; anything else 0) --
  * 0 = today: the start's RADIANCE_ARENA_HOLD_MS, else 2000 ms. */
 int  arena_hold();
+/* tp8 loop D172 (lever BRP, DECODE round 134): arena_hold = H + kArenaHoldBrp x B -- H the ALH hold in ms (0 .. 60000, as before), B 1 =
+ * a follower's split pass above the span's shared level takes the smallest RADIANCE_PP_ARENA_RUNGS_HIGH rung that holds it. Pure. */
+constexpr int kArenaHoldBrp = 100000;
+inline bool arena_hold_ok(int v) { return v >= 0 && v % kArenaHoldBrp <= 60000 && v / kArenaHoldBrp <= 1; }
+inline int  arena_hold_ms(int v) { return v > 0 ? v % kArenaHoldBrp : 0; }
+inline bool arena_hold_brp(int v) { return v >= kArenaHoldBrp && arena_hold_ok(v); }
 /* tp8 loop D156 (pp_xo_skip, lever XSK): the switch once set, else RADIANCE_PP_XO_SKIP at start (0 .. 7; anything else 0) -- bit 1: the
  * in-layer staging (XO) stages nothing; bit 2: the expert prefetch (XP) predicts nothing; bit 4 (tp8 loop D158, DECODE round 127): XO's
  * gate_up copy job ends at the next 64 KiB above the down codes' start (kXoCutAlign), not at it. 0 = today. */

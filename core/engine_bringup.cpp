@@ -2384,6 +2384,7 @@ void Engine::probe_arena_levels() {
     RadArchProbe pb{};
     (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
     arena_brg_rows_.clear();
+    arena_brp_rows_.clear();
     const char* brg_env = getenv("RADIANCE_PP_ARENA_RUNGS");   /* lever BRG (tp8 loop D163), below */
     if (brg_env && !*brg_env) brg_env = nullptr;
     if (brg_env && (!pp_on() || pp_leader())) {
@@ -2391,12 +2392,23 @@ void Engine::probe_arena_levels() {
                  "place is the span level's there)", brg_env, pp_on() ? "the leader" : "one node");
         brg_env = nullptr;
     }
+    const char* brp_env = getenv("RADIANCE_PP_ARENA_RUNGS_HIGH");   /* lever BRP (tp8 loop D172), below */
+    if (brp_env && !*brp_env) brp_env = nullptr;
+    if (brp_env && (!pp_on() || pp_leader())) {
+        RAD_WARN("RADIANCE_PP_ARENA_RUNGS_HIGH=%s (lever BRP, tp8 loop D172) is a pipeline follower's: ignored on %s (a leader's "
+                 "passes above the span's level arm the prefill stager at the full plan)", brp_env,
+                 pp_on() ? "the leader" : "one node");
+        brp_env = nullptr;
+    }
     if (!pb.shape_probe_ok) {
         RAD_INFO("activation arena: not lent -- the '%s' plugin does not declare at a smaller step "
                  "size (RadArchProbe::shape_probe_ok)", plugins_.arch_plugin.c_str());
         if (brg_env)
             RAD_INFO("RADIANCE_PP_ARENA_RUNGS=%s (lever BRG, tp8 loop D163) has nothing to do here: the arena has one level",
                      brg_env);
+        if (brp_env)
+            RAD_INFO("RADIANCE_PP_ARENA_RUNGS_HIGH=%s (lever BRP, tp8 loop D172) has nothing to do here: the arena has one level",
+                     brp_env);
         return;
     }
     int64_t lo = 1;
@@ -2491,6 +2503,39 @@ void Engine::probe_arena_levels() {
             RAD_INFO("RADIANCE_PP_ARENA_RUNGS=%s (lever BRG, tp8 loop D163): this follower's arena takes rungs at %s rows besides "
                      "the ladder's, so a pass of fewer rows than the next rung up keeps the arena above that rung lent to the "
                      "expert slab (the 'lends' line below; placement only)", brg_env, said.c_str());
+    }
+    /* tp8 loop D172 (lever BRP, DECODE round 134; RADIANCE_PP_ARENA_RUNGS_HIGH=<rows>[,<rows>...] at a pipeline FOLLOWER's start,
+     * unset = today): rungs ABOVE the span's shared level, below the chunk (arena_high_rung_rows_ok). Only a SPLIT pass takes one
+     * (fol_level; a BG newcomer's body, a pair of them under pairing, a MIXED step run in segments -- the follower arms the prefill
+     * stager for none of them), and only under fn4 arena_hold + 100000, so with the switch below it every pass keeps today's level
+     * and a pass that arms or may arm the stager never sits at one. Why (FINDINGS DECODE NOTE 07:00 (a) 27.11.): such a pass of
+     * 2,113 .. 4,160 rows runs at the full plan today, so the follower takes its whole arena loan back for it (card 0 lends 1.80 GiB
+     * at the span's level, 0 at the full plan) and ALH's hold keeps it back for the decode passes after -- the price pairing pays
+     * (SPM + BGC / BGH's 2.0-3.2k-row passes). Placement only (rule A): a level is where a pass's transients sit and how much of the
+     * arena is lent, never a byte of its arithmetic. */
+    if (brp_env) {
+        std::string junk, said;
+        const std::vector<int64_t> rs = arena_decode_rows_list(brp_env, &junk);
+        if (!junk.empty())
+            RAD_WARN("activation arena: RADIANCE_PP_ARENA_RUNGS_HIGH=%s: '%s' is not a row count; ignored", brp_env, junk.c_str());
+        const int64_t span_at = span_rows >= lo && span_rows < cfg_.max_tok ? span_rows : 0;
+        for (const int64_t R : rs) {
+            std::string bad;
+            if (!arena_high_rung_rows_ok(R, span_at, cfg_.max_tok, want, &bad)) {
+                RAD_WARN("activation arena: RADIANCE_PP_ARENA_RUNGS_HIGH=%s: %lld rows is not used -- %s", brp_env, (long long)R,
+                         bad.c_str());
+                continue;
+            }
+            want.push_back(R);
+            std::sort(want.begin(), want.end());
+            arena_brp_rows_.push_back(R);
+            said += fmt("%s%lld", said.empty() ? "" : ", ", (long long)R);
+        }
+        if (!said.empty())
+            RAD_INFO("RADIANCE_PP_ARENA_RUNGS_HIGH=%s (lever BRP, tp8 loop D172): this follower's arena takes rungs at %s rows above "
+                     "the span's shared level; under fn4 arena_hold + 100000 a split pass of more rows than that level takes the "
+                     "smallest that holds it instead of the full plan, so the arena above it stays lent to the expert slab (the "
+                     "'lends' line below; every other pass keeps today's level; placement only)", brp_env, said.c_str());
     }
 
     /* One sizing declare per (level, rank), all in parallel: they select and initialise nothing,
@@ -5565,6 +5610,9 @@ int Engine::start() {
                  * follower arms a pass of the ladder's sizes only at the full plan or at lever SA's place (FSA), neither of which
                  * a rung lends, so its rungs move no stager rule */
                 if (std::find(arena_brg_rows_.begin(), arena_brg_rows_.end(), lv.rows) != arena_brg_rows_.end()) continue;
+                /* lever BRP's rungs (tp8 loop D172, a follower's, above the span's level) likewise: only an unarmed split pass
+                 * ever takes one */
+                if (std::find(arena_brp_rows_.begin(), arena_brp_rows_.end(), lv.rows) != arena_brp_rows_.end()) continue;
                 if (lv.rows != arena_span_rows_) { top_level = std::max(top_level, lv.rows); continue; }
                 const int64_t off = (lv.end + kArenaGuard + RAD_ALIGN_UNIT - 1) /
                                     RAD_ALIGN_UNIT * RAD_ALIGN_UNIT;

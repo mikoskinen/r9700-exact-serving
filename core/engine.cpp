@@ -2832,7 +2832,7 @@ void Engine::alh_note(uint64_t now_ns) {
         for (auto it = alh_ns_.rbegin(); it != alh_ns_.rend(); ++it)
             by += fmt("%s%.2f GiB %.0f %%", by.empty() ? "" : ", ", (double)it->first / (double)(1ll << 30),
                       100.0 * (double)it->second / (double)tot);
-        const int sw = fn4::arena_hold();
+        const int sw = fn4::arena_hold_ms(fn4::arena_hold());   /* lever BRP's + 100000 (tp8 loop D172) is not the hold */
         RAD_INFO("activation arena loan (lever ALH, tp8 loop D151; fn4 arena_hold %d = %s): rank 0 over the last %.0f s: lent %s "
                  "(mean %.2f GiB); %lld regrows, %lld recalls (each drains both streams)",
                  sw, sw > 0 ? fmt("%d ms after a step whose prompt does not continue", sw).c_str()
@@ -2849,7 +2849,7 @@ void Engine::arena_tick(uint64_t now_ns) {
     cou_note(now_ns);   /* lever COU (tp8 loop D165; log only, off unless RADIANCE_AQL_CODE_USE=1) */
     if (arena_rows_.size() <= 1) return;
     if (arena_last_ < arena_floor_ &&
-        now_ns - arena_floor_ns_ > fn4::alh_hold_ns(fn4::arena_hold(), arena_floor_more_, arena_hold_ns())) {
+        now_ns - arena_floor_ns_ > fn4::alh_hold_ns(fn4::arena_hold_ms(fn4::arena_hold()), arena_floor_more_, arena_hold_ns())) {
         arena_floor_ = arena_last_;
         arena_floor_ns_ = now_ns;
     }
@@ -2860,7 +2860,7 @@ void Engine::arena_tick(uint64_t now_ns) {
      * + 16 (24 .. 29: FSA without this hold): today's rule */
     size_t span_k = 0;
     if (fsa_last_ns_ != 0 && fn4::stage_noyield_fsa_hold(fn4::stage_noyield()) &&
-        now_ns - fsa_last_ns_ <= fn4::alh_hold_ns(fn4::arena_hold(), false, arena_hold_ns()))
+        now_ns - fsa_last_ns_ <= fn4::alh_hold_ns(fn4::arena_hold_ms(fn4::arena_hold()), false, arena_hold_ns()))
         for (size_t k = 1; k < arena_rows_.size(); ++k)
             if (arena_rows_[k] == arena_span_rows_) span_k = k;
     /* Lever RGH (tp8 loop P152, fn4 pp_prb_x + 131072, the leader's): no regrow while PRB holds the body for a cold prompt (the
@@ -5269,7 +5269,7 @@ int Engine::ifl_loan() {
     if (arena_rows_.size() <= 1 || ranks_.empty()) return RAD_OK;
     int64_t need = std::max<int64_t>(prb_min_tok_, 1);
     if (arena_dec_max_ > 0) need = std::max<int64_t>(need, arena_dec_max_);
-    const int level = arena_level(need);
+    const int level = fol_level(need, false);   /* a lone PRB body pass: never a lever BRP rung (tp8 loop D172) */
     bool grew = false, shrank = false;
     for (auto& r : ranks_) {
         if ((size_t)level >= r->arena_lent.size()) continue;
