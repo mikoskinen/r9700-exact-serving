@@ -4944,6 +4944,110 @@ TEST(a_staged_layer_is_published_at_its_copies_and_unstaged_at_its_pool_slots) {
  * A layer is released when the next starts, not at its own last op: a step longer than the MoE
  * block's row pass issues a layer's ops once per pass, so the last op runs again and would read
  * copies the mover is already overwriting. */
+/* prefill15 lever PXS (RADIANCE_STAGE_FIRST_NOW=1): a pass whose first routed layers have nothing pooled stages its first layer with
+ * pooled units at the pass's first op, ungated (today it waits until the run reaches the MoE of the layer kLead before it); with the
+ * switch unset the same pass stages it only later. Layers 0-2 hot (resident), layer 3 cold (pooled) by the profile. */
+TEST(prefill15_pxs_stages_the_first_pooled_layer_at_the_pass_start) {
+    for (int on = 0; on < 2; ++on) {
+        Fixture f;
+        const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+        f.op("embed", {emb}, false);
+        std::vector<std::vector<rad_weight>> L(4);
+        for (int l = 0; l < 4; ++l)
+            for (int e = 0; e < (l < 3 ? 1 : 8); ++e)
+                L[l].push_back(f.weight("blk." + std::to_string(l) + ".ffn_gate_exps." + std::to_string(e) + ".weight", 1 * MiB,
+                                        RAD_ACCESS_CONDITIONAL, l, e));
+        for (int l = 0; l < 4; ++l) {
+            f.op("attn" + std::to_string(l), {}, false);
+            f.op("moe" + std::to_string(l), L[l], false);
+        }
+        Config cfg = base_config();
+        cfg.placement = "expert_tiered";
+        cfg.vram_weights_mib = 6;
+        cfg.host_pool_mib = 64;
+        std::vector<RadFileProfile> prof;
+        for (int l = 0; l < 4; ++l)
+            for (int e = 0; e < (l < 3 ? 1 : 8); ++e) prof.push_back(RadFileProfile{ l, e, l < 3 ? 0.9f : 0.01f, 0.0f });
+        Plan plan;
+        PlannerInput in{&f.prog, &cfg, 0, 1, prof.data(), (int64_t)prof.size()};
+        CHECK_OK(Planner(in).plan(&plan));
+        REQUIRE(plan.dynamic);
+        auto pooled_of = [&](const std::vector<rad_weight>& ws) {
+            std::vector<rad_weight> p;
+            for (rad_weight w : ws) if (plan.weight[w].tier == Tier::HostPinned) p.push_back(w);
+            return p;
+        };
+        REQUIRE(pooled_of(L[0]).empty() && pooled_of(L[1]).empty() && pooled_of(L[2]).empty());
+        const std::vector<rad_weight> p3 = pooled_of(L[3]);
+        REQUIRE(!p3.empty());
+        Mover m;
+        MoverConfig mc;
+        CHECK_OK(m.init(f.prog, plan, mc));
+        RadStream compute = nullptr;
+        CHECK_OK(rad_stream_create(&compute, 0));
+        CHECK_OK(m.bind_compute_stream(compute));
+        std::vector<void*> home(f.prog.weights.size(), nullptr);
+        for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w) home[w] = m.residency()->lookup(w)->ptr;
+        const int64_t ring = align_up(16 * MiB, RAD_ALIGN_UNIT);
+        std::vector<char> region((size_t)ring);
+        auto in_ring = [&](const std::vector<rad_weight>& ws) {
+            for (rad_weight w : ws) {
+                const char* q = (const char*)m.residency()->lookup(w)->ptr;
+                if (q < region.data() || q >= region.data() + ring) return false;
+            }
+            return true;
+        };
+        if (on) setenv("RADIANCE_STAGE_FIRST_NOW", "1", 1);
+        else unsetenv("RADIANCE_STAGE_FIRST_NOW");
+        PrefillStager st;
+        CHECK_OK(st.init(f.prog, plan, &m, region.data(), nullptr, ring, 64));
+        unsetenv("RADIANCE_STAGE_FIRST_NOW");
+        REQUIRE(st.enabled());
+        RadBatch b{};
+        b.n_tok = 128;
+        st.set_ring(st.ring_full());
+        CHECK(st.begin_pass(&b));
+        bool resync = false;
+        CHECK_OK(st.before_op(0, compute, &resync));   /* embed: the pass's first op */
+        CHECK_EQ(in_ring(p3), on == 1);                 /* PXS: layer 3 is out at once; today it waits for its pace layer */
+        CHECK_EQ(resync, on == 1);
+        /* the rest of the pass: every layer's ops in order; layer 3 is in the ring at its MoE either way */
+        for (rad_op op = 1; op < 9; ++op) {
+            CHECK_OK(st.before_op(op, compute, &resync));
+            if (op == 8) CHECK(in_ring(p3));
+            CHECK_OK(st.after_op(op, compute));
+        }
+        CHECK_OK(st.end_pass(compute));
+        for (rad_weight w : p3) CHECK(m.residency()->lookup(w)->ptr == home[w]);
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        CHECK_OK(rad_stream_sync(compute));
+        rad_stream_destroy(compute);
+    }
+}
+
+/* prefill15 lever PBS (Engine::prb_enter's pick): the budget spread round-robin over the body layers, the coldest unit of each layer
+ * first, a unit taken only while the total stays within the budget; 0 / no candidates: nothing left */
+TEST(prefill15_pbs_pick_spreads_the_budget_over_the_layers_coldest_first) {
+    std::vector<PbsCand> c;
+    for (int l = 10; l < 13; ++l)
+        for (int k = 0; k < 4; ++k) c.push_back(PbsCand{ l * 10 + k, l, 100, (float)(4 - k) });   /* unit l*10+3 the coldest */
+    std::vector<int32_t> left;
+    CHECK_EQ(pbs_pick(c, 0, &left), (int64_t)0);
+    CHECK(left.empty());
+    CHECK_EQ(pbs_pick(c, 450, &left), (int64_t)400);   /* 4 units: one from each layer, then the next coldest of layer 10 */
+    REQUIRE(left.size() == (size_t)4);
+    CHECK_EQ(left[0], 103);
+    CHECK_EQ(left[1], 113);
+    CHECK_EQ(left[2], 123);
+    CHECK_EQ(left[3], 102);
+    CHECK_EQ(pbs_pick(c, 100000, &left), (int64_t)1200);   /* all of them */
+    CHECK_EQ(left.size(), (size_t)12);
+    std::vector<PbsCand> d = { PbsCand{ 1, 10, 300, 0.0f }, PbsCand{ 2, 11, 100, 0.0f } };
+    CHECK_EQ(pbs_pick(d, 250, &left), (int64_t)100);   /* a unit over the rest of the budget is skipped, a smaller one still taken */
+    CHECK(left.size() == (size_t)1 && left[0] == 2);
+    CHECK_EQ(pbs_pick({}, 1000, &left), (int64_t)0);
+}
+
 TEST(the_stager_stages_ahead_and_releases_each_layer_when_the_next_starts) {
     Fixture f;
     const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);

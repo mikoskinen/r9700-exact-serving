@@ -73,6 +73,9 @@ struct Engine::Rank {
     /* Lever TFL (tp8 loop P134): the tail units PEL's leave filled in and the body units it dropped for them (swapped back
      * behind the prompt's last tail); both empty otherwise. */
     std::vector<int32_t> tfl_in, tfl_out;
+    /* prefill15 lever PBS (RADIANCE_PP_PRB_STREAM_MIB): the body units this rank's PRB entry left pooled on purpose (1 = left), so the
+     * top-ups (FPIE / PIE's adopt, PTU) do not bring them in; cleared at the next entry. */
+    std::vector<char> pbs_left;
     /* Lever IFL's quantity (tp8 loop R114, log only, every mode): the arena lent-slot fills this rank's dispatches issued behind
      * passes while lever PRB held the body (units, bytes; reset at each entry, read at LEAVE with the ranks parked). */
     int64_t ifl_fills = 0, ifl_fill_bytes = 0;

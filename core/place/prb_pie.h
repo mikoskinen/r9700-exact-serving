@@ -49,6 +49,37 @@ inline bool pel_leaves_at_head(bool pel_on, bool prb_on, int draft_pass, int exi
 /* Lever RGH (tp8 loop P152, fn4 pp_prb_x + 131072 on the leader): Engine::arena_tick holds the arena loan's regrow while lever PRB
  * holds the body for a cold prompt (prb_mode, prb_on); a follower (its own IFL sets its loan at FPIE's idle entry) never does. */
 inline bool rgh_holds(bool leader, bool on, bool prb_mode, bool prb_on) { return leader && on && prb_mode && prb_on; }
+/* prefill15 lever PBS (RADIANCE_PP_PRB_STREAM_MIB, Engine::prb_enter): of the body's pooled units an entry would copy in, the ones it
+ * leaves pooled -- round-robin over the layers in ascending order, the coldest unit of each layer first (heat, then unit), each taken
+ * only while the total stays within `budget` bytes -- so the budget is spread over every body layer and no layer leaves more than its
+ * share (the prefill stager stages a layer beyond the next only up to half its ring). Returns the bytes left; `left` in pick order. */
+struct PbsCand { int32_t u; int32_t layer; int64_t bytes; float heat; };
+inline int64_t pbs_pick(std::vector<PbsCand> c, int64_t budget, std::vector<int32_t>* left) {
+    left->clear();
+    if (budget <= 0 || c.empty()) return 0;
+    std::map<int32_t, std::vector<PbsCand>> by;
+    for (const PbsCand& x : c) by[x.layer].push_back(x);
+    for (auto& kv : by)
+        std::stable_sort(kv.second.begin(), kv.second.end(), [](const PbsCand& a, const PbsCand& b) {
+            return a.heat != b.heat ? a.heat < b.heat : a.u < b.u;
+        });
+    std::map<int32_t, size_t> pos;
+    int64_t tot = 0;
+    for (bool any = true; any;) {
+        any = false;
+        for (auto& kv : by) {
+            size_t& k = pos[kv.first];
+            if (k >= kv.second.size()) continue;
+            const PbsCand& x = kv.second[k];
+            if (tot + x.bytes > budget) continue;
+            tot += x.bytes;
+            left->push_back(x.u);
+            ++k;
+            any = true;
+        }
+    }
+    return tot;
+}
 
 /* Lever TFL (tp8 loop P134, RADIANCE_PP_PRB_TAIL_FILL=1 with PEL): the fill PEL's leave adds to its swap. `tail` = the units of
  * layers >= the body's that are pooled and are not PRB's victims (those come back anyway), `body` = the body's resident units
