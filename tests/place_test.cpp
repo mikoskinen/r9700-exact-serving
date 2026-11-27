@@ -4509,6 +4509,137 @@ TEST(the_stager_stages_ahead_and_releases_each_layer_when_the_next_starts) {
     rad_stream_destroy(compute);
 }
 
+/* tp8 loop D173 (lever BRL, DECODE round 134): the leader's rung above the span's level arms the stager at a THIRD place (its own,
+ * right above the rung's buffers: Engine::arena_step sets the ring to arena base + arena_brl_off) -- the same set_ring + ring move
+ * as ring_full <-> ring_low. A pass at the third place publishes its layers' pooled units at copies inside that place only, every
+ * unit is home again at its end, and the next pass at the full plan / the span's place moves the ring back; the pool's bytes are
+ * what a unit at a copy holds (the host backend's copies land in their dispatch). Same fixture as the test above. */
+TEST(lever_brl_the_stager_arms_at_a_third_place_and_moves_back) {
+    Fixture f;
+    const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {emb}, false);
+    std::vector<rad_weight> l0, l1;
+    for (int l = 0; l < 2; ++l)
+        for (int e = 0; e < 8; ++e) {
+            const rad_weight w = f.weight("blk." + std::to_string(l) + ".ffn_gate_exps." +
+                                          std::to_string(e) + ".weight", 1 * MiB,
+                                          RAD_ACCESS_CONDITIONAL, l, e);
+            (l ? l1 : l0).push_back(w);
+        }
+    f.op("attn0", {}, false);
+    f.op("moe0", l0, false);
+    f.op("attn1", {}, false);
+    f.op("moe1", l1, false);
+    Config cfg = base_config();
+    cfg.placement = "expert_tiered";
+    cfg.vram_weights_mib = 12;
+    cfg.host_pool_mib = 64;
+    Plan plan;
+    PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+    CHECK_OK(Planner(in).plan(&plan));
+    REQUIRE(plan.dynamic);
+
+    Mover m;
+    MoverConfig mc;
+    CHECK_OK(m.init(f.prog, plan, mc));
+    RadStream compute = nullptr;
+    CHECK_OK(rad_stream_create(&compute, 0));
+    CHECK_OK(m.bind_compute_stream(compute));
+
+    auto pooled_of = [&](const std::vector<rad_weight>& ws) {
+        std::vector<rad_weight> p;
+        for (rad_weight w : ws)
+            if (plan.weight[w].tier == Tier::HostPinned) p.push_back(w);
+        return p;
+    };
+    const std::vector<rad_weight> p0 = pooled_of(l0), p1 = pooled_of(l1);
+    REQUIRE(!p0.empty() && !p1.empty());
+    std::vector<void*> home(f.prog.weights.size(), nullptr);
+    for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w)
+        home[w] = m.residency()->lookup(w)->ptr;
+    std::vector<std::vector<char>> bytes(f.prog.weights.size());
+    for (rad_weight w : p0) bytes[w].assign((const char*)home[w], (const char*)home[w] + 1 * MiB);
+    for (rad_weight w : p1) bytes[w].assign((const char*)home[w], (const char*)home[w] + 1 * MiB);
+
+    const int64_t each = align_up(1 * MiB, RAD_ALIGN_UNIT);
+    const int64_t half = each * 8;
+    /* the full plan's ring, the span's place above it, and the rung's third place above that */
+    std::vector<char> region((size_t)(6 * half));
+    char* const low = region.data() + 2 * half;
+    char* const third = region.data() + 4 * half;
+    auto in_place = [&](const std::vector<rad_weight>& ws, const char* at) {
+        for (rad_weight w : ws) {
+            const char* p = (const char*)m.residency()->lookup(w)->ptr;
+            if (p < at || p >= at + 2 * half) return false;
+        }
+        return true;
+    };
+    auto same_bytes = [&](const std::vector<rad_weight>& ws) {
+        for (rad_weight w : ws) {
+            const char* p = (const char*)m.residency()->lookup(w)->ptr;
+            if (std::memcmp(p, bytes[w].data(), (size_t)(1 * MiB)) != 0) return false;
+        }
+        return true;
+    };
+    auto at_home = [&](const std::vector<rad_weight>& ws) {
+        for (rad_weight w : ws) if (m.residency()->lookup(w)->ptr != home[w]) return false;
+        return true;
+    };
+
+    PrefillStager st;
+    CHECK_OK(st.init(f.prog, plan, &m, region.data(), low, 2 * half, 64));
+    REQUIRE(st.enabled());
+    RadBatch b{};
+    b.n_tok = 128;
+    bool resync = false;
+    const uint64_t sl0 = m.stats().stage_layers;
+    /* full plan -> third place -> span's place -> third place -> full plan: every pass publishes inside its own place only */
+    char* const order[] = { st.ring_full(), third, st.ring_low(), third, st.ring_full() };
+    int n = 0;
+    for (char* at : order) {
+        st.set_ring(at);
+        CHECK_EQ(st.want(), at);
+        CHECK(st.begin_pass(&b));
+        CHECK_OK(st.before_op(0, compute, &resync));
+        CHECK(resync);
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        CHECK(in_place(p0, at));
+        CHECK(in_place(p1, at));
+        CHECK(same_bytes(p0));
+        CHECK(same_bytes(p1));
+        CHECK_OK(st.after_op(0, compute));
+        CHECK_OK(st.before_op(2, compute, &resync));
+        CHECK_OK(st.after_op(2, compute));
+        CHECK_OK(st.before_op(4, compute, &resync));
+        CHECK(at_home(p0));
+        CHECK(in_place(p1, at));
+        CHECK_OK(st.after_op(4, compute));
+        CHECK_OK(st.end_pass(compute));
+        CHECK(at_home(p0));
+        CHECK(at_home(p1));
+        ++n;
+    }
+    CHECK_EQ(n, 5);
+    CHECK_EQ(m.stats().stage_layers, sl0 + 10);
+    CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
+    /* an unarmed pass between (no ring) leaves every unit home, then the third place again */
+    st.set_ring(nullptr);
+    CHECK(!st.begin_pass(&b));
+    CHECK(at_home(p0));
+    CHECK(at_home(p1));
+    st.set_ring(third);
+    CHECK(st.begin_pass(&b));
+    CHECK_OK(st.before_op(0, compute, &resync));
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    CHECK(in_place(p0, third));
+    CHECK(same_bytes(p0));
+    CHECK_OK(st.end_pass(compute));
+    CHECK(at_home(p0));
+    CHECK(at_home(p1));
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    rad_stream_destroy(compute);
+}
+
 /* tp8 loop R106 (RADIANCE_STAGE_LINE): the stager line adds card events only. The same passes with the line off and on
  * publish every pooled unit at the same address at every op and leave the mover's counters moving alike; with it on, one
  * line a completed armed pass (polled, never waited on), naming the pass's rows, the layers and bytes it staged, its copy
