@@ -567,6 +567,15 @@ private:
      * their rows, for its line. */
     int64_t    hle_n_ = 0;
     int64_t    hle_rows_ = 0;
+    /* Lever RGH (tp8 loop P152, PREFILL round 119; fn4 pp_prb_x + 131072 on the leader): arena_tick holds the activation arena's
+     * loan where it is while lever PRB holds the body for a cold prompt -- the leader ticks the lend rule only after a step, so after a
+     * long prompt the loan regrew inside the next 2,048-row-piece cold and its lent-slot fills shared the link with its body heads
+     * (START 100: rank 0 175 units / 783.93 MiB every 16k cold, heads 1-3 +27..+64 ms over the steady 105.8 ms; the last head's
+     * full-plan recall dropped them again). The regrows held this prompt (ticks, rank 0's most bytes held), for prb_leave's line;
+     * the regrows held so far. */
+    int64_t    rgh_ticks_ = 0;
+    int64_t    rgh_bytes_ = 0;
+    int64_t    rgh_prompts_ = 0;
     /* Lever TFL (tp8 loop P134, RADIANCE_PP_PRB_TAIL_FILL=1 on the leader, with PEL): PEL's leave also copies in the tail
      * layers' units that were pooled before the entry (PRB's leave restores only its victims), each class's coldest resident
      * body units dropped for them, so the prompt's last tail reads layers >= prb_layers_ from the card; the fill swaps back

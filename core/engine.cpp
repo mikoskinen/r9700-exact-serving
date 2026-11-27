@@ -2848,10 +2848,21 @@ void Engine::arena_tick(uint64_t now_ns) {
         now_ns - fsa_last_ns_ <= fn4::alh_hold_ns(fn4::arena_hold(), false, arena_hold_ns()))
         for (size_t k = 1; k < arena_rows_.size(); ++k)
             if (arena_rows_[k] == arena_span_rows_) span_k = k;
+    /* Lever RGH (tp8 loop P152, fn4 pp_prb_x + 131072, the leader's): no regrow while PRB holds the body for a cold prompt (the
+     * prompt reads its body from the held slots; a regrow's fills would share its body passes' link and its last full-plan piece's
+     * recall would drop them again); the next tick after the leave regrows as before. Placement only. */
+    const bool rgh = rgh_holds(!pp_follower(), (fn4::pp_prb_x() & 131072) != 0, prb_mode_, prb_on_);
     for (auto& r : ranks_) {
         int64_t want = r->arena_lent[(size_t)level];
         if (span_k > 0 && span_k < r->arena_lent_sa.size()) want = std::min(want, r->arena_lent_sa[span_k]);
         if (want <= r->mover.loan(Mover::kLendArena)) continue;
+        if (rgh) {
+            if (r.get() == ranks_[0].get()) {
+                ++rgh_ticks_;
+                rgh_bytes_ = std::max<int64_t>(rgh_bytes_, want - r->mover.loan(Mover::kLendArena));
+            }
+            continue;
+        }
         if (rad_dev_set(r->device) < 0) continue;
         if (r.get() == ranks_[0].get()) ++alh_regrows_;   /* lever ALH's line (tp8 loop D151) */
         /* Lever EKP (tp8 loop D148): kept early layers leave the ring before the loan can place slab units there (every
@@ -5650,6 +5661,14 @@ int Engine::prb_leave(const char* why, int fill_step) {
                  humanb(ranks_[0]->mover.loan(Mover::kLendArena)).c_str(),
                  pp_follower() && ifl_on(fn4::pp_prb_x()) ? "; IFL on" : "");
         for (auto& rp : ranks_) rp->ifl_fills = rp->ifl_fill_bytes = 0;
+    }
+    /* Lever RGH (tp8 loop P152; the leader's, once a prompt it held a regrow in) */
+    if (rgh_ticks_ > 0) {
+        ++rgh_prompts_;
+        RAD_INFO("lever RGH (fn4 pp_prb_x + 131072, tp8 loop P152): the arena loan's regrow was held while PRB held the body: %lld "
+                 "ticks, up to %s on rank 0 not lent during the prompt (no lent-slot fills behind its passes); %lld prompts so far",
+                 (long long)rgh_ticks_, humanb(rgh_bytes_).c_str(), (long long)rgh_prompts_);
+        rgh_ticks_ = rgh_bytes_ = 0;
     }
     prb_topup_prompt_ = 0;
     prb_on_ = false;

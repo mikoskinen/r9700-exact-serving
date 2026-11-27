@@ -1551,7 +1551,7 @@ TEST(arena_hold_follows_the_leaders_request_after_stage_noyield_and_its_floor_ru
 /* PREFILL TEAM 1126 build round 2 (levers PWD / PTU in process): pp_prb_x is switch 134 (PREFILL round 112: after arena_hold, 133), the last; each node's
  * own (a follower switch, not a scheduler-owned one); 0 .. 4095 taken (PREFILL round 112: bits 8 PEL / 16 TFL; round 113: bit 32 FPIE, 64 / 128 / 256 FEL;
  * round 114: 512 IFL, 1024 / 2048 FRL; PREFILL round 115: 4096 FLH; PREFILL round 116: 0 .. 16383, 8192 PSS; round 117: 16384 PFR; round 118: 0 .. 65535,
- * 32768 SSO; round 119: 0 .. 131071, 65536 HLE), 131072 and -1 refused by name; unset it is the start's RADIANCE_PP_PRB_X
+ * 32768 SSO; round 119: 0 .. 262143, 65536 HLE, 131072 RGH), 262144 and -1 refused by name; unset it is the start's RADIANCE_PP_PRB_X
  * (unset here: 0); the leader's request sets it, the follower takes it, 0 clears it. */
 TEST(pp_prb_x_follows_the_leaders_request_after_arena_hold) {
     const int i = fn4::switch_index("pp_prb_x");
@@ -1575,9 +1575,11 @@ TEST(pp_prb_x_follows_the_leaders_request_after_arena_hold) {
     for (int v : { 16384, 16955, 25147, 32767 }) CHECK(fn4::check("pp_prb_x", v, &e));   /* PREFILL r117: + 16384 PFR (571 + 16384 = 16955, + 8192 = 25147) */
     for (int v : { 32768, 33339, 49723, 65535 }) CHECK(fn4::check("pp_prb_x", v, &e));   /* PREFILL r118: + 32768 SSO (571 + 32768 = 33339, + 16384 = 49723) */
     for (int v : { 65536, 71547, 104315, 120699, 131071 }) CHECK(fn4::check("pp_prb_x", v, &e));   /* PREFILL r119: + 65536 HLE (6011 + 65536 = 71547, 38779 + 65536 = 104315, 55163 + 65536 = 120699) */
-    for (int v : { -1, 131072, 196608 }) {
+    for (int v : { 131072, 137083, 202619, 251771, 262143 }) CHECK(fn4::check("pp_prb_x", v, &e));   /* + 131072 RGH (6011 + 131072 = 137083, 71547 + 131072 = 202619, 120699 + 131072 = 251771) */
+    for (int v : { -1, 262144, 393216 }) {
         CHECK(!fn4::check("pp_prb_x", v, &e));
-        CHECK(e.find("pp_prb_x takes 0 (today) .. 131071, bits: 1 (lever PWD") != std::string::npos);
+        CHECK(e.find("pp_prb_x takes 0 (today) .. 262143, bits: 1 (lever PWD") != std::string::npos);
+        CHECK(e.find("131072 (lever RGH on the leader, tp8 loop P152: the activation arena's loan does not regrow") != std::string::npos);
         CHECK(e.find("65536 (lever HLE on the leader, tp8 loop P150: a head part's prefill stager walks only") != std::string::npos);
         CHECK(e.find("32768 (lever SSO on the leader, tp8 loop P148: RADIANCE_PP_SPAN_SHORT acts as 0") != std::string::npos);
         CHECK(e.find("16384 (lever PFR on the leader") != std::string::npos);
@@ -1613,7 +1615,10 @@ TEST(pp_prb_x_follows_the_leaders_request_after_arena_hold) {
     CHECK(fn4::request("pp_prb_x", 1, &why));   /* the leader's request path */
     (void)fn4::apply_pending(3, sw);
     CHECK_EQ(fn4::pp_prb_x(), 1);
-    CHECK(!fn4::request("pp_prb_x", 131072, &why));
+    CHECK(!fn4::request("pp_prb_x", 262144, &why));
+    CHECK(fn4::request("pp_prb_x", 202619, &why));   /* PREFILL r119: 6011 + HLE (65536) + RGH (131072), the leader's */
+    (void)fn4::apply_pending(3, sw);
+    CHECK_EQ(fn4::pp_prb_x() & 131072, 131072);
     CHECK(fn4::request("pp_prb_x", 71547, &why));   /* PREFILL r119: 6011 + HLE (65536, the leader's) */
     (void)fn4::apply_pending(3, sw);
     CHECK_EQ(fn4::pp_prb_x() & 65536, 65536);

@@ -46,6 +46,10 @@ inline bool pel_leaves_at_head(bool pel_on, bool prb_on, int draft_pass, int exi
     return pel_on && prb_on && draft_pass == 0 && exit_step >= 0 && step == exit_step;
 }
 
+/* Lever RGH (tp8 loop P152, fn4 pp_prb_x + 131072 on the leader): Engine::arena_tick holds the arena loan's regrow while lever PRB
+ * holds the body for a cold prompt (prb_mode, prb_on); a follower (its own IFL sets its loan at FPIE's idle entry) never does. */
+inline bool rgh_holds(bool leader, bool on, bool prb_mode, bool prb_on) { return leader && on && prb_mode && prb_on; }
+
 /* Lever TFL (tp8 loop P134, RADIANCE_PP_PRB_TAIL_FILL=1 with PEL): the fill PEL's leave adds to its swap. `tail` = the units of
  * layers >= the body's that are pooled and are not PRB's victims (those come back anyway), `body` = the body's resident units
  * that the leave does not drop anyway (not PRB's own entries). Per slab class as many of each as the other side has: the tail's
