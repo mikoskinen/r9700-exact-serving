@@ -201,7 +201,26 @@ struct ModuleImage {
     std::string err;
     std::unordered_map<std::string, KernelMeta> meta;
     bool        parsed = false;
+    /* lever COU (tp8 loop D165): the code object's key (code_key) and its first kernel's name, made once (image_key) */
+    uint64_t    key = 0;
+    bool        keyed = false;
+    std::string first_kernel;
 };
+
+/* Lever COU (tp8 loop D165): `im`'s key and first kernel name, hashed once a module image (the caller holds the module's lock):
+ * the bytes are hashed at the preload, at bring-up, never on a serving thread's minute line. */
+uint64_t image_key(ModuleImage& im) {
+    if (!im.keyed && im.co) {
+        im.key = code_key(im.co, im.size);
+        for (const auto& kv : im.meta)
+            if (im.first_kernel.empty() || kv.first < im.first_kernel) im.first_kernel = kv.first;
+        if (im.first_kernel.size() > 3 && im.first_kernel.compare(im.first_kernel.size() - 3, 3, ".kd") == 0)
+            im.first_kernel.resize(im.first_kernel.size() - 3);
+        if (im.first_kernel.size() > 64) im.first_kernel.resize(64);
+        im.keyed = true;
+    }
+    return im.key;
+}
 
 struct Module {
     const void* bundle = nullptr;
@@ -836,7 +855,7 @@ KernelRec* resolve(Func* fn, int ord) {
         if (m->skipped[ord])   /* lever COU (tp8 loop D165): a module the preload left unloaded is used after all */
             RAD_WARN("device: card %d: kernel %s launched from a module RADIANCE_AQL_PRELOAD_SKIP left unloaded at start (key "
                      "%012llx, %s of code); it loaded now in %.0f ms -- that key does not belong in this form's list (lever COU, tp8 "
-                     "loop D165)", ord, fn->name.c_str(), (unsigned long long)code_key(im->co, im->size),
+                     "loop D165)", ord, fn->name.c_str(), (unsigned long long)(im->keyed ? im->key : code_key(im->co, im->size)),
                      humanb((int64_t)im->size).c_str(), ms);
         else if (ms >= 1000.0)
             RAD_WARN("device: card %d: the code object holding kernel %s took %.0f ms to load at that kernel's first launch "
@@ -4999,6 +5018,11 @@ int aql_code_preload(int device, AqlPreload* out) {
     if (out) *out = AqlPreload{};
     if (!G().ok || device < 0 || (size_t)device >= G().dev.size()) return RAD_E_UNSUPPORTED;
     const std::vector<uint64_t>& skip = preload_skip_set();
+    /* lever COU: under RADIANCE_AQL_CODE_USE=1 every module's key is made here, at bring-up (one hash a module image) */
+    static const bool cou_keys = [] {
+        const char* e = std::getenv("RADIANCE_AQL_CODE_USE");
+        return e && !std::strcmp(e, "1");
+    }();
     std::vector<Module*> mods;
     {
         Registry& r = reg();
@@ -5025,8 +5049,9 @@ int aql_code_preload(int device, AqlPreload* out) {
             }
         }
         if (!im.co) { ++p.none; continue; }   /* nothing for this card: its first launch reports it, as before */
+        if (cou_keys) (void)image_key(im);
         if (!skip.empty()) {   /* lever COU (tp8 loop D165): a named module stays unloaded; its first launch loads it */
-            const uint64_t key = code_key(im.co, im.size);
+            const uint64_t key = image_key(im);
             if (std::find(skip.begin(), skip.end(), key) != skip.end()) {
                 m->skipped[device] = true;
                 ++p.skipped;
@@ -5111,7 +5136,7 @@ int aql_code_use(int device, AqlCodeUse* out, std::vector<AqlModuleRef>* never) 
         std::lock_guard<std::mutex> lk(m->mu);
         const bool used = m->used[device].load(std::memory_order_relaxed);
         auto it = m->image.find(isas.front());
-        const ModuleImage* im = it != m->image.end() && it->second.co ? &it->second : nullptr;
+        ModuleImage* im = it != m->image.end() && it->second.co ? &it->second : nullptr;
         const int64_t bytes = im ? (int64_t)im->size : 0;
         if (m->skipped[device]) {
             ++u.skipped;
@@ -5126,12 +5151,9 @@ int aql_code_use(int device, AqlCodeUse* out, std::vector<AqlModuleRef>* never) 
             u.used_bytes += bytes;
         } else if (never) {
             AqlModuleRef r;
-            r.key = code_key(im->co, im->size);
+            r.key = image_key(*im);   /* made at the preload under RADIANCE_AQL_CODE_USE=1: no hashing here */
             r.bytes = bytes;
-            for (const auto& kv : im->meta)
-                if (r.name.empty() || kv.first < r.name) r.name = kv.first;
-            if (r.name.size() > 3 && r.name.compare(r.name.size() - 3, 3, ".kd") == 0) r.name.resize(r.name.size() - 3);
-            if (r.name.size() > 64) r.name.resize(64);
+            r.name = im->first_kernel;
             never->push_back(std::move(r));
         }
     }
