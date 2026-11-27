@@ -14417,6 +14417,137 @@ TEST(p162_rkl_at_start_on_both_nodes_serves_one_process_tokens) {
     }
 }
 
+/* tp8 loop P166 (PREFILL round 125): lever CDP (fn4 pp_cold_bg, P58) on MILESTONE 7's lane switches -- the zero-build form of P166 (the
+ * leader's 0-row body tail holding its lane's next head: under READY_FIRST without ISSUE_AHEAD a lane plans its next chunk only after its
+ * X2 + tail + commit, so a third chunk in flight needs a third lane). 4 lanes with two BG lanes, READY_FIRST, follower segments, the D47
+ * block-table caps made to bind at the stand-in's --max-num-seqs 6 (RADIANCE_PP_BG_ROWS=4, RADIANCE_PP_LANE_ROWS=2), milestone 7's
+ * pp_prb_x Z 8361851 at both nodes' start with the follower's FAL 3 + RADIANCE_PP_PRB=1 + the high rungs (wiring: the stand-in has no
+ * expert slab), the KV copy checked; the wrap-around cut W(1,3) and W(2,4): four multi-chunk prompts in turn -- cold, cold, a prefix hit
+ * on the first's rows with its own cold rest, cold -- at pp_cold_bg 1, 2, 0, 1 POSTed in process (the arms C / D / V of mx176-rkr's
+ * cells): every prompt = one process's greedy tokens AND its chunk plan; at 1 / 2 the prompts lend chunks to BG lanes (at 2 to the
+ * second BG lane too), at 0 none; the follower runs those steps whole (no split pass), every KV copy byte-equal. */
+TEST(p166_cdp_on_milestone_7s_lane_switches_serves_one_process_tokens_and_plan) {
+    REQUIRE(world().ok);
+    const std::vector<int32_t> a = prompt_ids(16601, 760), b = prompt_ids(16602, 1000), d = prompt_ids(16604, 900);
+    std::vector<int32_t> c(a.begin(), a.begin() + 520);
+    {
+        const std::vector<int32_t> rest = prompt_ids(16603, 440);
+        c.insert(c.end(), rest.begin(), rest.end());
+    }
+    const std::vector<const std::vector<int32_t>*> ps = { &a, &b, &c, &d };
+    const int cold_bg[4] = { 1, 2, 0, 1 };
+    const std::vector<int32_t> tiny = prompt_ids(16609, 2);
+    /* the third arm: odd layers windowed (RADIANCE_LLAMA_TEST_SWA=24, a RAD_KV_WINDOW group) with the pipeline's window pool at two
+     * steps of room (RADIANCE_PP_WIN_STEPS=2): every prompt is longer than the pool, so the lends run against the keep floor (P0 /
+     * f2af85e); no checkpoint interval (a snapshot at every chunk end holds each next chunk for its commit: nothing would be lent) */
+    struct Arm { const char* cut; bool swa; };
+    std::vector<std::vector<int32_t>> refs[2];
+    std::vector<std::pair<int, int>> ref_plans[2];
+    for (int w = 0; w < 2; ++w) {
+        Serving one;
+        std::vector<std::string> oenv = { "RADIANCE_LOG_STEPS=1" };
+        if (w) oenv.push_back("RADIANCE_LLAMA_TEST_SWA=24");
+        REQUIRE(one.start("", { "--max-num-seqs", "6" }, oenv));
+        for (size_t i = 0; i < ps.size(); ++i) {
+            (void)complete(one.port, tiny, 2);
+            refs[w].push_back(complete(one.port, *ps[i], 24));
+        }
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+        ref_plans[w] = chunks_of(one.lead.output());
+        CHECK(ref_plans[w].size() >= 12);
+    }
+    for (const Arm arm : { Arm{ "1,3", false }, Arm{ "2,4", false }, Arm{ "1,3", true } }) {
+        const char* cut = arm.cut;
+        const std::vector<std::vector<int32_t>>& ref = refs[arm.swa ? 1 : 0];
+        const std::vector<std::pair<int, int>>& ref_plan = ref_plans[arm.swa ? 1 : 0];
+        std::vector<std::string> env = cat(kSplitEnv, { "RADIANCE_LOG_STEPS=1", "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_SEG_AHEAD=0",
+                                                        "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_READY_FIRST=1",
+                                                        "RADIANCE_PP_BG_ROWS=4", "RADIANCE_PP_LANE_ROWS=2", "RADIANCE_PP_PRB_X=8361851",
+                                                        "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" });
+        if (arm.swa) {   /* the stand-in's KV copy form declares no window group (rad_arch_declare: unsupported): this arm without it */
+            env.erase(std::remove(env.begin(), env.end(), std::string("RADIANCE_LLAMA_PP_KVCOPY=1")), env.end());
+            env.erase(std::remove(env.begin(), env.end(), std::string("RADIANCE_PP_KV_CHECK=1")), env.end());
+            env.push_back("RADIANCE_LLAMA_TEST_SWA=24");
+            env.push_back("RADIANCE_PP_WIN_STEPS=2");
+        }
+        Serving sv;
+        sv.fenv_more.push_back("RADIANCE_PP_FOL_ARENA=3");
+        sv.fenv_more.push_back("RADIANCE_PP_PRB=1");
+        sv.fenv_more.push_back("RADIANCE_PP_ARENA_RUNGS_HIGH=2560,3072,3584");
+        if (!sv.start(cut, { "--max-num-seqs", "6", "--pp-lanes", "4" }, env)) {
+            for (const std::string& o : { sv.lead.output(), sv.fol.output() }) {
+                std::stringstream ss(o);
+                for (std::string l; std::getline(ss, l);)
+                    if (l.rfind("E ", 0) == 0 || l.find("unsupported") != std::string::npos || l.find("refus") != std::string::npos)
+                        fprintf(stderr, "    | %s\n", l.substr(0, 400).c_str());
+            }
+            CHECK(false);
+            continue;
+        }
+        std::vector<std::vector<int32_t>> got;
+        std::vector<size_t> mark;
+        int posts = 0;
+        for (size_t i = 0; i < ps.size(); ++i) {
+            Call cl;
+            std::string out;
+            const int st = cl.send(sv.port, "/admin/fn4", json{ { "pp_cold_bg", cold_bg[i] } }.dump()) ? cl.read(&out) : -1;
+            CHECK_EQ(st, 200);
+            if (st == 200) ++posts;
+            else fprintf(stderr, "    POST pp_cold_bg %d: %d %s\n", cold_bg[i], st, out.c_str());
+            (void)complete(sv.port, tiny, 2);   /* a step release puts the switch in force before the prompt plans */
+            mark.push_back(sv.lead.output().size());
+            got.push_back(complete(sv.port, *ps[i], 24));
+        }
+        mark.push_back(std::string::npos);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string llog = sv.lead.output(), flog = sv.fol.output();
+        const std::vector<std::pair<int, int>> plan = chunks_of(llog);
+        int differ = 0;
+        REQUIRE_EQ(ref.size(), got.size());
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!ref[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        /* each prompt's lanes line: '... N lent to other lanes (K of them to BG lanes: lever CDP ...' (no parenthesis when K is 0) */
+        long long to_bg[4] = { 0, 0, 0, 0 };
+        for (size_t i = 0; i < 4; ++i) {
+            const std::string part = llog.substr(mark[i], mark[i + 1] == std::string::npos ? std::string::npos : mark[i + 1] - mark[i]);
+            const char* key = " of them to BG lanes: lever CDP";
+            for (size_t at = part.find(key); at != std::string::npos; at = part.find(key, at + 1)) {
+                const size_t o = part.rfind(" (", at);
+                if (o != std::string::npos) to_bg[i] += std::atoll(part.c_str() + o + 2);
+            }
+        }
+        const bool second_bg = llog.find("lent to BG lane 3") != std::string::npos || llog.find("lane 3 step ") != std::string::npos;
+        long long fsplit = -1;
+        if (const size_t at = flog.rfind(" passes ran in "); at != std::string::npos)
+            if (const size_t b0 = flog.rfind("follower: ", at); b0 != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b0, "follower: %lld passes ran in", &fsplit);
+        fprintf(stderr, "    P166 W(%s)%s 4 lanes BG 2, READY_FIRST, BG_ROWS 4 / LANE_ROWS 2, pp_prb_x Z: %d of %zu requests differ, plan %s (%zu "
+                        "chunks, one process %zu); chunks to BG lanes at pp_cold_bg 1 / 2 / 0 / 1: %lld / %lld / %lld / %lld, BG lane 3 used %s; "
+                        "follower split passes %lld; KV copy %s\n", cut, arm.swa ? " SWA 24 + WIN_STEPS 2" : "", differ, ref.size(),
+                plan == ref_plan ? "identical" : "DIFFERENT",
+                plan.size(), ref_plan.size(), to_bg[0], to_bg[1], to_bg[2], to_bg[3], second_bg ? "yes" : "no", fsplit,
+                flog.find("NOT the owner's bytes") == std::string::npos ? "byte-equal" : "DIFFERS");
+        CHECK_EQ(differ, 0);
+        CHECK(plan == ref_plan);
+        CHECK_EQ(posts, 4);
+        CHECK(to_bg[0] > 0);
+        CHECK(to_bg[1] > 0);
+        CHECK_EQ(to_bg[2], 0LL);
+        CHECK(to_bg[3] > 0);
+        CHECK(second_bg);
+        CHECK_EQ(fsplit, 0LL);
+        CHECK(flog.find("follower: lever CDP (tp8 loop P58)") != std::string::npos);
+        CHECK(flog.find("NOT the owner's bytes") == std::string::npos);
+        if (differ || plan != ref_plan)
+            fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 30).c_str());
+    }
+}
+
 /* tp8 loop H1 x P70 (DECODE round 84, scratch branch ds41-pp-dev-wip-h1pf = ds41-pp-dev-pf c228f145 + H1): lever SNH's head / tail
  * split on a host family WITH state at a cut -- the tiny llama under RADIANCE_LLAMA_TEST_SWA=24 (odd layers windowed, a RAD_KV_WINDOW
  * group) and --checkpoint-interval 64, so a follow-up turn's chunk ends at a window snapshot. Three clients, three turns each (each turn =
