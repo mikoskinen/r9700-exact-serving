@@ -232,6 +232,30 @@ constexpr int kPrbXLir = 262144;
 inline bool lir_on(bool leader, int prb_x) { return leader && prb_x > 0 && (prb_x & kPrbXLir) != 0; }
 inline bool lir_recalls(int64_t loan, int64_t held) { return ifl_act(loan, held, 0) == IflAct::kShrink; }
 
+/* Lever PIS (tp8 loop P147, PREFILL round 121): PIE's and FPIE's idle time SHORTENED in process -- the zero-build upper bound
+ * P147 asked for (RADIANCE_PP_PRB_IDLE_MS=100 + RADIANCE_PP_FOL_PRB_IDLE_MS=100), as a switch so ONE start reads it beside its
+ * control. Measured premise (milestone 4 mx142-m4 / mx143-c31b, clean): a cold sent 0.3 s after the previous one's end ('straight',
+ * mile.sh coldnc) misses PIE's 3,000-ms idle entry, so PRB's ENTER (16.79 GiB over the leader's ranks, rank 0 ~177 ms) runs at
+ * its first head: mx143 VS chunk 0 244.7 ms vs 96.5-106.6 idle-entered, the follower's X1 waits 375.7 vs 212-266 ms, TTFT 1.66 vs
+ * 1.43-1.46 s; mx142 straight 16k 1.63 s vs 1.43-1.47. With the bit, a node whose PIE / FPIE is on enters after min(its idle
+ * time, the short time) -- RADIANCE_PP_PRB_IDLE_SHORT_MS at the start (1 .. 600000; unset / anything else: kPisDefaultMs) -- so a
+ * gap of >= the short time enters the body before the next prompt. Its price (the A/B's other half): every such gap enters, and a
+ * next request that is not a long prompt's body pass LEAVES first (~4.1 GiB a leader rank of restores, PRB's leave) -- read on
+ * requests after a short think time. The bit never turns PIE / FPIE on (0 stays 0) and never lengthens a time. fn4 pp_prb_x bit
+ * 524288, BOTH nodes (the follower takes the leader's request); read at every idle tick (Engine::pie_idle_now). Placement only:
+ * the same swap PIE makes, earlier (rule A). */
+constexpr int kPrbXPis = 524288;
+constexpr uint64_t kPisDefaultMs = 100;
+inline uint64_t pis_parse_ns(const char* e) {
+    const uint64_t v = pie_parse_ms(e);
+    return v ? v : kPisDefaultMs * 1000000ull;
+}
+inline bool pis_on(int prb_x) { return prb_x > 0 && (prb_x & kPrbXPis) != 0; }
+inline uint64_t pis_idle_ns(uint64_t idle_ns, int prb_x, uint64_t short_ns) {
+    if (!idle_ns || !pis_on(prb_x) || !short_ns) return idle_ns;
+    return std::min(idle_ns, short_ns);
+}
+
 /* The follower's frame after an idle entry (Engine::prb_follow): adopt for the frame PRB's follower rule would enter at,
  * leave first for any other frame. */
 inline PieAct fpie_on_frame(bool idle_on, bool keep, bool body, int64_t n_tok_decode, int64_t n_tok, int64_t min_tok) {

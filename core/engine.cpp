@@ -5023,6 +5023,14 @@ int Engine::prb_bringup() {
                  pp_follower() ? "a follower enters with the leader's frames; its own idle entry is lever FPIE, "
                                  "RADIANCE_PP_FOL_PRB_IDLE_MS or fn4 pp_prb_x bit 32"
                                : "not 1 .. 600000 ms");
+    /* Lever PIS (tp8 loop P147, PREFILL round 121): the short idle time fn4 pp_prb_x bit 524288 puts in force on both nodes */
+    {
+        const char* ps = std::getenv("RADIANCE_PP_PRB_IDLE_SHORT_MS");
+        pis_ns_ = pis_parse_ns(ps);
+        if (ps && *ps && !pie_parse_ms(ps))
+            RAD_WARN("RADIANCE_PP_PRB_IDLE_SHORT_MS=%s is not 1 .. 600000 ms: lever PIS shortens to %llu ms", ps,
+                     (unsigned long long)kPisDefaultMs);
+    }
     /* Lever FPIE (tp8 loop R113): the follower's idle entry (RADIANCE_PP_FOL_PRB_IDLE_MS at its start, else pp_prb_x bit 32) */
     fpie_env_ns_ = 0;
     if (const char* fe = std::getenv("RADIANCE_PP_FOL_PRB_IDLE_MS"); fe && *fe) {
@@ -5091,6 +5099,11 @@ int Engine::prb_bringup() {
                  "of the next prompt; the next head release keeps it for a long prompt's body pass (PRB's rule; the units the "
                  "arena's recall dropped since topped up) and leaves first otherwise; each line counts the entries so far",
                  pe, pe);
+    if (pie_idle_ns_ || pp_follower())
+        RAD_INFO("lever PIS (tp8 loop P147, PREFILL round 121): fn4 pp_prb_x + 524288 (both nodes; the follower takes the leader's "
+                 "request) shortens this node's idle entry (%s) to %llu ms (RADIANCE_PP_PRB_IDLE_SHORT_MS, else %llu) while set; off "
+                 "unless the bit is set; never turns PIE / FPIE on", pp_follower() ? "lever FPIE" : "lever PIE",
+                 (unsigned long long)(pis_ns_ / 1000000ull), (unsigned long long)kPisDefaultMs);
     return RAD_OK;
 }
 
@@ -5276,6 +5289,17 @@ int Engine::prb_idle_tick(uint64_t now) {
         else RAD_TRY(tfl_tick(false, "idle after the prompt's last tail"));
     }
     const uint64_t idle_ns = pie_idle_now();   /* lever FPIE: the follower's own */
+    /* Lever PIS (tp8 loop P147): each change of fn4 pp_prb_x bit 524288 said once, at the idle tick after it (an arm's start) */
+    if (const int pis = pis_on(fn4::pp_prb_x()) ? 1 : 0; pis != pis_said_) {
+        if (pis_said_ >= 0 || pis)
+            RAD_INFO("lever PIS (fn4 pp_prb_x + 524288, tp8 loop P147): %s -- this node's idle entry (%s) now after %llu ms with "
+                     "nothing in flight (the start's %llu ms; the short time %llu ms, RADIANCE_PP_PRB_IDLE_SHORT_MS); %s",
+                     pis ? "ON" : "OFF", pp_follower() ? "lever FPIE" : "lever PIE", (unsigned long long)(idle_ns / 1000000ull),
+                     (unsigned long long)((pp_follower() ? fpie_idle_ns(fpie_env_ns_, fn4::pp_prb_x()) : pie_idle_ns_) / 1000000ull),
+                     (unsigned long long)(pis_ns_ / 1000000ull),
+                     idle_ns ? "idle entries so far as the PIE / FPIE lines count them" : "PIE / FPIE off here: PIS does nothing");
+        pis_said_ = pis;
+    }
     if (!idle_ns) return RAD_OK;
     if (!pie_since_) {
         pie_since_ = now;
@@ -5413,7 +5437,8 @@ int Engine::ifl_fill() {
 
 /* Lever PIE on the leader (RADIANCE_PP_PRB_IDLE_MS), lever FPIE on a follower (RADIANCE_PP_FOL_PRB_IDLE_MS, else pp_prb_x bit 32). */
 uint64_t Engine::pie_idle_now() const {
-    return pp_follower() ? fpie_idle_ns(fpie_env_ns_, fn4::pp_prb_x()) : pie_idle_ns_;
+    const int px = fn4::pp_prb_x();
+    return pis_idle_ns(pp_follower() ? fpie_idle_ns(fpie_env_ns_, px) : pie_idle_ns_, px, pis_ns_);   /* lever PIS (P147): bit 524288 */
 }
 
 /* Lever FEL on a follower (RADIANCE_PP_FOL_EARLY_LEAVE, else pp_prb_x bits 64 / 128); 0 on a leader. */

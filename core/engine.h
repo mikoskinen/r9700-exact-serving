@@ -522,6 +522,10 @@ private:
      * here; 0 = unset), else fn4 pp_prb_x bit 32 at 3,000 ms; follower_loop ticks prb_idle_tick between frames, prb_follow
      * adopts / leaves at the next run frame. */
     uint64_t   fpie_env_ns_ = 0;
+    /* Lever PIS (tp8 loop P147, prb_pie.h pis_idle_ns): fn4 pp_prb_x bit 524288 shortens PIE's / FPIE's idle time to this
+     * (RADIANCE_PP_PRB_IDLE_SHORT_MS at the start, else 100 ms) on both nodes; each change of the bit is said once. */
+    uint64_t   pis_ns_ = 100000000ull;
+    int        pis_said_ = -1;            /* the bit's state last said at an idle tick (-1: not yet) */
     uint64_t   pie_idle_now() const;      /* the idle time in force on this node (the leader's PIE or the follower's FPIE) */
     /* Lever FEL (tp8 loop R113, prb_pie.h fel_mode / fel_splits): the follower's early leave between its last pass's body and
      * cone segments; RADIANCE_PP_FOL_EARLY_LEAVE=1 / 2 (+ the cone fill) at its start, else fn4 pp_prb_x bits 64 / 128. */

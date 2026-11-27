@@ -3729,6 +3729,50 @@ TEST(lever_fpie_idle_time_and_the_first_frames_adopt_or_leave) {
     CHECK_EQ(rad::kFpieDefaultMs, (uint64_t)3000);
 }
 
+/* Lever PIS (tp8 loop P147, PREFILL round 121): fn4 pp_prb_x bit 524288 shortens PIE's / FPIE's idle time to the short time
+ * (RADIANCE_PP_PRB_IDLE_SHORT_MS, else 100 ms) -- never turns an idle entry on, never lengthens one; the straight cells' next cold
+ * comes 300 ms after the previous one's end, so at 100 ms the entry has ~200 ms to copy before it (mx143 VS: ENTER at the first
+ * head, chunk 0 244.7 vs ~97-107 ms idle-entered). */
+TEST(lever_pis_shortens_an_idle_entry_that_is_on_and_never_turns_one_on) {
+    const uint64_t ms = 1000000ull;
+    CHECK_EQ(rad::kPrbXPis, 524288);
+    CHECK_EQ(rad::kPrbXPis & (rad::kPrbXLir | 131072 | 65536 | 32768 | 16384 | 8192 | 6011), 0);   /* a bit of its own beside the kept 6011 + the stack */
+    /* RADIANCE_PP_PRB_IDLE_SHORT_MS: unset / bad = 100 ms, else 1 .. 600000 */
+    CHECK_EQ(rad::pis_parse_ns(nullptr), 100 * ms);
+    CHECK_EQ(rad::pis_parse_ns(""), 100 * ms);
+    CHECK_EQ(rad::pis_parse_ns("0"), 100 * ms);
+    CHECK_EQ(rad::pis_parse_ns("250ms"), 100 * ms);
+    CHECK_EQ(rad::pis_parse_ns("600001"), 100 * ms);
+    CHECK_EQ(rad::pis_parse_ns("1"), 1 * ms);
+    CHECK_EQ(rad::pis_parse_ns("250"), 250 * ms);
+    /* the bit */
+    CHECK(!rad::pis_on(0));
+    CHECK(!rad::pis_on(-1));                 /* never set */
+    CHECK(!rad::pis_on(6011));               /* milestone 4's kept form */
+    CHECK(!rad::pis_on(513915));             /* the full stack without it */
+    CHECK(rad::pis_on(524288));
+    CHECK(rad::pis_on(530299));              /* 6011 + 524288 */
+    CHECK(rad::pis_on(1021819));             /* 6011 + SSO + HLE + RGH + LIR + PIS */
+    /* the idle time in force */
+    const uint64_t s100 = rad::pis_parse_ns(nullptr);
+    CHECK_EQ(rad::pis_idle_ns(3000 * ms, 6011, s100), 3000 * ms);        /* bit off: the start's PIE 3000 */
+    CHECK_EQ(rad::pis_idle_ns(3000 * ms, 530299, s100), 100 * ms);       /* bit on: 100 ms */
+    CHECK_EQ(rad::pis_idle_ns(0, 530299, s100), (uint64_t)0);            /* PIE / FPIE off: stays off */
+    CHECK_EQ(rad::pis_idle_ns(50 * ms, 530299, s100), 50 * ms);          /* never lengthens */
+    CHECK_EQ(rad::pis_idle_ns(3000 * ms, 530299, 250 * ms), 250 * ms);   /* RADIANCE_PP_PRB_IDLE_SHORT_MS=250 */
+    CHECK_EQ(rad::pis_idle_ns(3000 * ms, 530299, 0), 3000 * ms);         /* no short time: unchanged */
+    /* the follower: FPIE from bit 32 (the kept 6011 has it) at 3,000 ms, shortened with the leader's PIS request */
+    CHECK_EQ(rad::pis_idle_ns(rad::fpie_idle_ns(0, 6011), 6011, s100), 3000 * ms);
+    CHECK_EQ(rad::pis_idle_ns(rad::fpie_idle_ns(0, 530299), 530299, s100), 100 * ms);
+    CHECK_EQ(rad::pis_idle_ns(rad::fpie_idle_ns(0, 524288), 524288, s100), (uint64_t)0);   /* no bit 32, no env: FPIE off, PIS too */
+    CHECK_EQ(rad::pis_idle_ns(rad::fpie_idle_ns(500 * ms, 524288), 524288, s100), 100 * ms);   /* the start's FPIE env, shortened */
+    /* with the shortened time a 300-ms gap (the straight cells) enters; 99 ms does not */
+    const uint64_t t = rad::pis_idle_ns(3000 * ms, 530299, s100);
+    CHECK(rad::pie_idle_enters(t, 1000 * ms, 1300 * ms, false));
+    CHECK(!rad::pie_idle_enters(t, 1000 * ms, 1099 * ms, false));
+    CHECK(!rad::pie_idle_enters(3000 * ms, 1000 * ms, 1300 * ms, false));   /* today: no entry before the next cold */
+}
+
 /* Lever FEL (tp8 loop R113, PREFILL round 113): the follower's early leave. Its flags: RADIANCE_PP_FOL_EARLY_LEAVE 1 / 2 / 3 at the
  * follower's start wins, else pp_prb_x 64 (FEL) + 128 (the cone fill) + 256 (armed passes too); 128 / 256 alone are nothing. The
  * split: only the prompt's last pass with PRB's body in, a lone prompt pass that runs whole today, unarmed unless 256, at a
