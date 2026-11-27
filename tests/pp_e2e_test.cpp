@@ -3159,8 +3159,8 @@ TEST(d163_follower_arena_rungs_are_the_followers_own_and_serve_one_process_token
 /* tp8 loop D171 (lever FSB, fn4 pp_xo_skip + 8 x K, DECODE round 135): a pipeline follower's BG body run in segments copies the next
  * segment's pooled units in behind each segment it issues and publishes them before the next one goes out. The llama stand-in has no
  * expert slab (lever PRB stays off on it, so the follower's FSB path returns before any pick): the claims here are the wiring and the
- * answers -- POST pp_xo_skip 72 / 33 taken on both nodes (GET reports it on the leader and in the follower's peer switches), 128
- * refused naming lever FSB, and at W(1,3) 1 / 2 / 3 lanes and W(2,4) 2 lanes (split passes on the follower, its FAL 3 and RADIANCE_PP_PRB=1
+ * answers -- POST pp_xo_skip 72 / 33 / 127 / 160 / 233 (+ 128: at the gap's first pass) taken on both nodes (GET reports it on the
+ * leader and in the follower's peer switches), 256 refused naming lever FSB, and at W(1,3) 1 / 2 / 3 lanes and W(2,4) 2 lanes (split passes on the follower, its FAL 3 and RADIANCE_PP_PRB=1
  * asked) the lane set is one process's tokens; the KL recordings at 2 and 3 lanes with RADIANCE_PP_XO_SKIP=72 on both nodes (the start
  * form) are one process's. The swap's own claims are place_test's (lever_fsb_copies_the_next_segment_in_and_publishes_it_only_before_
  * that_segment); cards: the follower's 'lever FSB' line, a1x / loadid32 / cold texts. */
@@ -3177,7 +3177,8 @@ TEST(d171_fsb_is_both_nodes_switch_and_serves_one_process_tokens) {
     }
     const std::vector<std::string> senv = cat(kSplitEnv, { "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_PREFILL=1" });
     struct Arm { int lanes; const char* cut; int v; };
-    for (const Arm a : { Arm{ 1, "1,3", 72 }, Arm{ 2, "1,3", 72 }, Arm{ 3, "1,3", 33 }, Arm{ 2, "2,4", 127 } }) {
+    for (const Arm a : { Arm{ 1, "1,3", 72 }, Arm{ 2, "1,3", 72 }, Arm{ 3, "1,3", 33 }, Arm{ 2, "2,4", 127 }, Arm{ 2, "1,3", 160 },
+                         Arm{ 3, "1,3", 233 } }) {
         Serving sv;
         sv.fenv_more.push_back("RADIANCE_PP_FOL_ARENA=3");
         sv.fenv_more.push_back("RADIANCE_PP_PRB=1");
@@ -3187,7 +3188,7 @@ TEST(d171_fsb_is_both_nodes_switch_and_serves_one_process_tokens) {
         int st = c.send(sv.port, "/admin/fn4", json{ { "pp_xo_skip", a.v } }.dump()) ? c.read(&out) : -1;
         CHECK_EQ(st, 200);
         Call c2;
-        st = c2.send(sv.port, "/admin/fn4", json{ { "pp_xo_skip", 128 } }.dump()) ? c2.read(&out) : -1;
+        st = c2.send(sv.port, "/admin/fn4", json{ { "pp_xo_skip", 256 } }.dump()) ? c2.read(&out) : -1;
         CHECK_EQ(st, 400);
         CHECK(out.find("lever FSB, tp8 loop D171") != std::string::npos);
         const std::vector<std::vector<int32_t>> got = lane_set(sv.port);
@@ -3217,7 +3218,7 @@ TEST(d171_fsb_is_both_nodes_switch_and_serves_one_process_tokens) {
         CHECK(fl.find(fsbl) != std::string::npos);
         CHECK(fl.find("tp8 loop D171) over the run") == std::string::npos);   /* no gaps: no line at the end */
         fprintf(stderr, "    D171 W(%s) %d lane(s), pp_xo_skip %d (FSB %d units a rank a gap), follower FAL 3 + one-layer segments: %d of %zu "
-                "sequences differ from one process\n", a.cut, a.lanes, a.v, 16 * (a.v / 8), differ, ref.size());
+                "sequences differ from one process\n", a.cut, a.lanes, a.v, 16 * ((a.v % 128) / 8), differ, ref.size());
     }
     const std::string rec = record_single(d / "single", { "--max-num-seqs", "6" });
     REQUIRE(!rec.empty());
