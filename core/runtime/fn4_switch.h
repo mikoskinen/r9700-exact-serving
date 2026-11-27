@@ -891,6 +891,8 @@
  *                   BOTH nodes (each node's own passes; the follower takes the leader's request); 0 = today; unset = the start's
  *                   RADIANCE_STAGE_NOYIELD (1 = on, else 0). Read at every armed pass's start. A pass the stager does not arm (every
  *                   pass with all experts on the card, e.g. EXL3 2.25 on the pair) takes no hold either way.
+ *                   + 8 lever FSA (D154; 8 .. 13), + 16 FSA without its loan hold (24 .. 29), + 32 FSA on one-prompt split passes
+ *                   only (D160, lever FS1; 40 .. 45, 56 .. 61): see stage_noyield_fsa / _hold / _one below.
  *   arena_hold      core, BOTH nodes (tp8 loop D151, lever ALH, DECODE round 122; 133 here, after stage_noyield): H = 1 .. 60000 --
  *                   the activation arena's loan to the expert slab regrows H ms after the last step larger than today's (the floor
  *                   falls to the latest step's level), instead of the start's RADIANCE_ARENA_HOLD_MS (unset: 2000 ms); a step whose
@@ -1670,9 +1672,21 @@ inline int stage_noyield_fsa(int v) { return v > 0 ? (v >> 3) & 1 : 0; }
  * SA's loan after the last armed segment: each newcomer's first segment then takes the region back, the tick after it lends it
  * again) -- the A / B of FSA's VRAM price (a smaller slab through a stretch of newcomers) against that churn. */
 inline bool stage_noyield_fsa_hold(int v) { return stage_noyield_fsa(v) != 0 && (v & 16) == 0; }
-/* stage_noyield's values: SNY bit 0 + 2 x EKP mode (0 .. 2) = 0 .. 5, each + 8 for FSA, + 16 more for FSA without its loan hold */
+/* + 32 (with FSA's + 8: 40 .. 45, 56 .. 61; tp8 loop D160 = lever FS1, DECODE round 128): FSA arms a split pass only when it carries
+ * ONE prompt -- a BG pass of 2 or more newcomers runs unarmed, its pooled experts read in place, as today. Why: lever FSA's only
+ * engagements on cards (START 65's loadid32 under {9}) were two 2-prompt split passes right before the follower's GPU memory fault,
+ * and no host case runs FSA over a multi-prompt pass; the c16 / c32 cells' newcomers arrive one at a time (START 60: 2 of 141 BG
+ * steps carried 2), so FS1 keeps FSA's decode case and leaves out the one form no test reached. */
+inline bool stage_noyield_fsa_one(int v) { return stage_noyield_fsa(v) != 0 && (v & 32) != 0; }
+/* Whether FSA arms a lone prefill pass run in segments that carries `prompts` sequences (the follower's fsa_id rule). */
+inline bool stage_noyield_fsa_takes(int v, int prompts) {
+    return stage_noyield_fsa(v) != 0 && (!stage_noyield_fsa_one(v) || prompts <= 1);
+}
+/* stage_noyield's values: SNY bit 0 + 2 x EKP mode (0 .. 2) = 0 .. 5, each + 8 for FSA, + 16 more for FSA without its loan hold,
+ * + 32 more (with + 8) for FSA on one-prompt split passes only (D160) */
 inline bool stage_noyield_ok(int v) {
-    return v >= 0 && (v & 7) <= 5 && ((v >> 3) == 0 || (v >> 3) == 1 || (v >> 3) == 3);
+    const int f = v >> 3;
+    return v >= 0 && (v & 7) <= 5 && (f == 0 || f == 1 || f == 3 || f == 5 || f == 7);
 }
 /* tp8 loop D151 (arena_hold, lever ALH): the switch once set, else RADIANCE_ARENA_ALH_MS at start (H 1 .. 60000; anything else 0) --
  * 0 = today: the start's RADIANCE_ARENA_HOLD_MS, else 2000 ms. */

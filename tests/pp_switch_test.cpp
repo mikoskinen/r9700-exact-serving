@@ -1376,14 +1376,14 @@ TEST(stage_noyield_fsa_bit_rides_beside_sny_and_ekp) {
     CHECK(fn4::follower_switch(i));
     std::string e;
     for (int v : { 0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 24, 25, 29 }) CHECK(fn4::check("stage_noyield", v, &e));
-    for (int v : { 6, 7, 14, 15, 16, 21, 23, 30, 31, 32, 40, -1, -8, 4096 }) {
+    for (int v : { 6, 7, 14, 15, 16, 21, 23, 30, 31, 32, 46, -1, -8, 4096 }) {   /* D160: 40 .. 45 taken now (lever FS1) */
         CHECK(!fn4::check("stage_noyield", v, &e));
         CHECK(e.find("stage_noyield takes 0 (today) or 1") != std::string::npos);
         CHECK(e.find("lever FSA (tp8 loop D154") != std::string::npos);
         CHECK(e.find(": 8 .. 13") != std::string::npos);
         CHECK(e.find(": 24 .. 29") != std::string::npos);
     }
-    for (int v = -1; v <= 40; ++v)
+    for (int v = -1; v <= 39; ++v)   /* D160 (lever FS1) adds 40 .. 45 / 56 .. 61: stage_noyield_fs1_* below */
         CHECK_EQ(fn4::stage_noyield_ok(v), (v >= 0 && v <= 5) || (v >= 8 && v <= 13) || (v >= 24 && v <= 29));
     for (int v = 0; v <= 5; ++v) {
         CHECK_EQ(fn4::stage_noyield_fsa(v), 0);                    /* every value taken before: no FSA, the same fields */
@@ -1430,6 +1430,65 @@ TEST(stage_noyield_fsa_bit_rides_beside_sny_and_ekp) {
  * (today: the start's RADIANCE_ARENA_HOLD_MS, else 2000 ms); the leader's request sets it and 0 clears it. The floor rule
  * (fn4::alh_hold_ns, Engine::arena_tick): H ms for a floor a step whose prompt does not continue set, today's hold for one a continuing
  * prompt set, and today's hold for every floor at 0. */
+/* tp8 loop D160 (lever FS1, DECODE round 128): stage_noyield + 32 beside FSA's + 8 = FSA arms a split pass of ONE prompt only:
+ * 40 .. 45 and 56 .. 61 taken (FS1 with / without FSA's loan hold), 32 .. 39 / 46 .. 55 / 62+ refused by name (the reason names FS1);
+ * every value taken before keeps its answer and its fields; the rule stage_noyield_fsa_takes(v, prompts) is FSA's exactly when the
+ * bit is clear and FSA's for one prompt only when it is set; the follower takes 41 from the leader's handover. */
+TEST(stage_noyield_fs1_bit_arms_fsa_on_one_prompt_split_passes_only) {
+    const int i = fn4::switch_index("stage_noyield");
+    REQUIRE(i == (int)fn4::kStageNoyield);
+    std::string e;
+    for (int v : { 40, 41, 42, 43, 44, 45, 56, 57, 61 }) CHECK(fn4::check("stage_noyield", v, &e));
+    for (int v : { 32, 33, 37, 39, 46, 47, 48, 55, 62, 63, 64, 72, 104 }) {
+        CHECK(!fn4::check("stage_noyield", v, &e));
+        CHECK(e.find("lever FS1, tp8 loop D160") != std::string::npos);
+        CHECK(e.find(": 40 .. 45, 56 .. 61") != std::string::npos);
+    }
+    for (int v = -1; v <= 130; ++v) {
+        const bool want = (v >= 0 && v <= 5) || (v >= 8 && v <= 13) || (v >= 24 && v <= 29) || (v >= 40 && v <= 45) ||
+                          (v >= 56 && v <= 61);
+        CHECK_EQ(fn4::stage_noyield_ok(v), want);
+    }
+    for (int v = 0; v <= 5; ++v) {
+        for (int f : { 0, 8, 24 }) {   /* every value taken before: FS1 off, the rule = FSA's bit at every prompt count */
+            CHECK(!fn4::stage_noyield_fsa_one(v + f));
+            for (int p : { 0, 1, 2, 3, 8 }) CHECK_EQ(fn4::stage_noyield_fsa_takes(v + f, p), fn4::stage_noyield_fsa(v + f) != 0);
+        }
+        for (int f : { 40, 56 }) {
+            CHECK_EQ(fn4::stage_noyield_fsa(v + f), 1);
+            CHECK(fn4::stage_noyield_fsa_one(v + f));
+            CHECK_EQ(fn4::stage_noyield_fsa_hold(v + f), f == 40);   /* + 16 still drops the hold */
+            CHECK_EQ(fn4::stage_noyield_sny(v + f), fn4::stage_noyield_sny(v));
+            CHECK_EQ(fn4::stage_noyield_ekp(v + f), fn4::stage_noyield_ekp(v));
+            CHECK(fn4::stage_noyield_fsa_takes(v + f, 1));
+            CHECK(fn4::stage_noyield_fsa_takes(v + f, 0));
+            for (int p : { 2, 3, 8, 32 }) CHECK(!fn4::stage_noyield_fsa_takes(v + f, p));
+        }
+    }
+    CHECK(!fn4::stage_noyield_fsa_one(-1));
+    CHECK(!fn4::stage_noyield_fsa_takes(-1, 1));
+    std::vector<uint32_t> count(fn4::kSwitches, 0), taken(fn4::kSwitches, 0);
+    std::vector<int32_t> value(fn4::kSwitches, 0);
+    std::vector<std::string> skipped;
+    int sw[fn4::kSwitches];
+    count[(size_t)i] = 21;
+    value[(size_t)i] = 41;
+    CHECK_EQ(fn4::follow(count.data(), value.data(), fn4::kSwitches, taken.data(), &skipped), 1);   /* the follower takes FS1 + SNY */
+    CHECK(skipped.empty());
+    (void)fn4::apply_pending(21, sw);
+    CHECK_EQ(fn4::stage_noyield(), 41);
+    CHECK(fn4::stage_noyield_fsa_one(fn4::stage_noyield()));
+    CHECK_EQ(fn4::stage_noyield_sny(fn4::stage_noyield()), 1);
+    std::string why;
+    CHECK(fn4::request("stage_noyield", 40, &why));   /* the leader's request path */
+    (void)fn4::apply_pending(22, sw);
+    CHECK_EQ(fn4::stage_noyield(), 40);
+    CHECK(!fn4::request("stage_noyield", 48, &why));
+    CHECK(fn4::request("stage_noyield", 0, &why));
+    (void)fn4::apply_pending(23, sw);
+    CHECK_EQ(fn4::stage_noyield(), 0);
+}
+
 TEST(arena_hold_follows_the_leaders_request_after_stage_noyield_and_its_floor_rule) {
     const int i = fn4::switch_index("arena_hold");
     REQUIRE(i == (int)fn4::kArenaHold);

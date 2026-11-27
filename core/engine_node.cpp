@@ -2732,6 +2732,11 @@ void Engine::fola_line(const char* when) {
         RAD_INFO("follower arena (lever FSA, fn4 stage_noyield + 8, tp8 loop D154) %s: %lld split passes armed at lever SA's place "
                  "(%lld segments), %lld passes whose level reached the held ring; %s", when, (long long)fsa_passes_,
                  (long long)fsa_segs_, (long long)fsa_level_drops_, r0.stager.fsa_text(r0.index).c_str());
+    /* lever FS1 (tp8 loop D160): the split passes it left unarmed (log only; only once one was) */
+    if (fsa_multi_unarmed_ > 0)
+        RAD_INFO("follower arena (lever FS1, fn4 stage_noyield + 32, tp8 loop D160) %s: %lld split passes of 2+ prompts ran "
+                 "unarmed (FSA arms one-prompt split passes only); %lld one-prompt split passes armed", when,
+                 (long long)fsa_multi_unarmed_, (long long)fsa_passes_);
 }
 
 int Engine::follower_loop() {
@@ -3455,9 +3460,13 @@ int Engine::follower_loop() {
         /* tp8 loop D154 (lever FSA, fn4 stage_noyield + 8, read once a split pass): a lone prefill pass run in segments under
          * RADIANCE_PP_FOL_ARENA=3 is one split pass for the stager (fol_arena_step arms each segment at lever SA's place where
          * its level allows); 0 = today: its segments read their pooled experts in place */
-        const int64_t fsa_id = (fola_ & 3) == 3 && split && parts.size() > 1 && b->phase == RAD_PHASE_PREFILL &&
-                                       b->n_tok_decode == 0 && fn4::stage_noyield_fsa(fn4::stage_noyield())
-                                   ? ++fsa_seq_ : 0;
+        /* tp8 loop D160 (lever FS1, stage_noyield + 32 with FSA): only a split pass of ONE prompt arms; one of 2+ prompts runs
+         * unarmed as today (counted for FSA's line) */
+        const int fsa_sw_v = fn4::stage_noyield();
+        const bool fsa_case = (fola_ & 3) == 3 && split && parts.size() > 1 && b->phase == RAD_PHASE_PREFILL && b->n_tok_decode == 0 &&
+                              fn4::stage_noyield_fsa(fsa_sw_v);
+        if (fsa_case && !fn4::stage_noyield_fsa_takes(fsa_sw_v, b->n_seq)) ++fsa_multi_unarmed_;
+        const int64_t fsa_id = fsa_case && fn4::stage_noyield_fsa_takes(fsa_sw_v, b->n_seq) ? ++fsa_seq_ : 0;
         for (size_t k = 0; k < parts.size(); ++k) {
             if (k > 0 && fel && parts[k].first < (int)prb_layers_) {
                 /* Lever FRL (tp8 loop R114): behind body segment k - 1 (issued), its layers' body units leave and the victims
