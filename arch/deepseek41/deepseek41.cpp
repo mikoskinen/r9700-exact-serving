@@ -439,6 +439,10 @@ struct Layer {
      * (rmsnorm_rope_roundtrip_kv_store), attn_rt = attn + o_f, or attn + o_rope + o_q
      * (attn_sparse_sink_rope_roundtrip). Issued for those when their switch is 1. */
     rad_op kv_fs = 0, attn_rt = 0;
+    /* Lever UKB (DRAFTER track round 270, RADIANCE_DS41_UKB=1): attn / attn_rt declared again with libr4d's per-op decode band 64
+     * (r4d_ds41_sparse.hip dec_band: <= 64 rows = the scalar decode kernels, each row its own bytes) -- issued only for a 49 .. 64-row
+     * decode segment at a layer the gathered ONE path (DKV_GPIECE=2) does not serve; 0 where not declared */
+    rad_op attn_u = 0, attn_rt_u = 0;
     /* Lever DKV (dkv_read_env), 0 where not declared: lu_unpack = latent_unpack into Model::lu, attn_lu / attn_rtlu = attn /
      * attn_rt reading it; lgath = latent_gather into Model::selkv, attn_g / attn_rtg = attn / attn_rt reading that. */
     rad_op lu_unpack = 0, attn_lu = 0, attn_rtlu = 0, lgath = 0, attn_g = 0, attn_rtg = 0;
@@ -830,6 +834,11 @@ struct Model {
     /* tp8 loop D25 step 3 (RADIANCE_DS41_DKV_GPIECE=2): the gather and its attentions are declared to selkv_cap rows with libr4d's
      * per-op band 64, so a decode segment of 49 .. 64 rows runs them ONCE instead of in F58's band pieces */
     bool selkv_one = false;
+    /* Lever UKB (DRAFTER track round 270, RADIANCE_DS41_UKB=1 with BI_DBAND >= 1 and DKV_GPIECE=2): every layer's attention has its
+     * band-64 decode twin (Layer::attn_u / attn_rt_u), so a 49 .. 64-row decode segment issues ONE attention a layer -- the gathered
+     * ONE path where DKV-G serves the layer, the twin elsewhere -- and step_bi cuts no F58 pieces for it; rad_arch_pass_key then keys
+     * such a pass by its rows and sequences only (one tape a shape, whatever the sequences' row counts). Set at declare. */
+    bool ukb = false;
     /* RADIANCE_DS41_KVWIN_FP8=1 (lever KVWIN; "trunk": the trunk's window only): the window caches -- the trunk's
      * kv_window (w8) and the DSpark drafter's kv_dspark (w8d) -- hold each 512-value key packed (528 bytes instead
      * of 1024: e4m3 codes, a scale byte a block of 32; window_store / rmsnorm_rope_roundtrip_kv_store kv_dtype /
@@ -3198,6 +3207,25 @@ static bool bi_dband_env() {
     }
     return v > 0;
 }
+/* Lever UKB (DRAFTER track round 270; FINDINGS DRAFTER NOTE 19:17 / ADDENDUM 19:30 27.11.): RADIANCE_DS41_UKB=1 (read once; needs
+ * RADIANCE_DS41_BI_DBAND=1 / 2 and RADIANCE_DS41_DKV_GPIECE=2, both nodes) -- a decode segment of 49 .. kUkbRows rows (uneven or not)
+ * runs ONE attention a layer: DKV-G's gathered ONE launch where it serves the layer (D25 step 3, as today), else Layer::attn_u /
+ * attn_rt_u = attn_sparse_sink / its fold d form declared with libr4d's per-op decode band 64 (r4d_ds41_sparse.hip dec_band: <= band
+ * rows = the scalar decode kernels, each row its own bytes at any launch height = the F58 piece's bytes, rule A); its indexer in runs of
+ * <= kBiBand rows as F58's; no band pieces, no bi_dsub. rad_arch_pass_key keys such a pass by the core's key alone (rows, sequences,
+ * max rows a sequence): mx149's D3b4 re-recorded 34-46 % of its keyed passes because the pieces' key changed every step. Prefill
+ * segments issue today's ops. Unset / anything else: today's program. */
+static constexpr int64_t kUkbRows = 64;
+static std::atomic<long long> g_ukb_steps{0}, g_ukb_twin{0}, g_ukb_keyed{0};
+static bool ukb_env() {
+    static const bool v = [] {
+        const char* e = std::getenv("RADIANCE_DS41_UKB");
+        if (e && *e && std::strcmp(e, "1") && std::strcmp(e, "0"))
+            fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_UKB=%s is not 1 or 0: lever UKB off\n", e);
+        return e && !std::strcmp(e, "1");
+    }();
+    return v;
+}
 
 /* Lever PSK (prefill skip above the last cache source, ds41-psk 11.11.2026). A layer past the last kv source (the
  * largest of attention.kv_source_layers: 20 of the 1017's 40) writes nothing a later token reads but its own window keys
@@ -5314,6 +5342,9 @@ static int buffers(RadBuilder* b, Model& m) {
             /* the env alone (not T): the sizing declare at a smaller max_tok must declare the same parameter lists */
             m.selkv_one = g_dkv_gp.load(std::memory_order_relaxed) == 2;
             m.selkv = bf("comp_latent_gathered", { m.selkv_cap, c.itopk * c.head_dim });
+            /* lever UKB: on with the env, BI_DBAND and the gathered ONE path (the env alone decides the parameter lists); a layer
+             * whose twin is not served turns it off below */
+            m.ukb = ukb_env() && bi_dband_env() && m.selkv_one;
         }
     }
     {   /* lever BI: the row pitch of each per-token buffer step_bi slices (its declared width) */
@@ -5930,6 +5961,16 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                     r > 0 ? std::initializer_list<rad_buf>{ m.q, m.sel }
                           : std::initializer_list<rad_buf>{ m.q },
                     { m.o });
+        /* lever UKB: the decode twin at libr4d's band 64 (rows 1 .. 64; issued only for a 49 .. 64-row decode segment) */
+        std::vector<RadParam> apu;
+        if (m.ukb) {
+            apu = ap;
+            apu[0] = RAD_RANGE("M", 1, std::min<int64_t>(T, kUkbRows));
+            apu.push_back(RAD_INT("band", kUkbRows));
+            L.attn_u = fused(b, "attn_sparse_sink", apu, { L.sinks },
+                             r > 0 ? std::initializer_list<rad_buf>{ m.q, m.sel } : std::initializer_list<rad_buf>{ m.q }, { m.o });
+            if (!L.attn_u) m.ukb = false;
+        }
         L.o_f = rope_rt(b, m, T, g.n_head, hd, 1, 32, "fp8_e4m3", "ue8m0", m.o, cs);
         if (!L.o_f) {
             L.o_rope = rope_rows(b, m, T, g.n_head, hd, 1, m.o, cs);
@@ -5951,6 +5992,15 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             else
                 L.attn_rt = fused(b, "attn_sparse_sink_rope_roundtrip", fp, { L.sinks }, { m.q, cs }, { m.o });
             if (L.attn_rt) g_sw_of_ok.store(1, std::memory_order_relaxed);
+            /* lever UKB: the fold d form's decode twin at band 64 (the fold's parameters over apu) */
+            if (m.ukb && L.attn_rt) {
+                std::vector<RadParam> fpu = fp;
+                fpu[0] = apu[0];
+                fpu.push_back(RAD_INT("band", kUkbRows));
+                L.attn_rt_u = r > 0 ? fused(b, "attn_sparse_sink_rope_roundtrip", fpu, { L.sinks }, { m.q, m.sel, cs }, { m.o })
+                                    : fused(b, "attn_sparse_sink_rope_roundtrip", fpu, { L.sinks }, { m.q, cs }, { m.o });
+                if (!L.attn_rt_u) m.ukb = false;
+            }
             /* Lever DKV: the fold d form over the plan's / the gathered rows (beside it) */
             if (r > 0 && L.attn_rt && m.lu) {
                 L.attn_rtlu = fused(b, "attn_sparse_sink_rope_roundtrip_unpacked", fp, { L.sinks }, { m.q, m.sel, cs, m.lu },
@@ -10379,6 +10429,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             "(the scalar decode kernels, each row its own bytes); window-only layers keep F58's pieces\n",
                     (long long)m.selkv_cap, (double)(m.selkv_cap * c.itopk * c.head_dim * 2) / (1024.0 * 1024.0),
                     (long long)m.selkv_cap, (long long)m.selkv_cap, (long long)kBiBand);
+        if (ukb_env()) {   /* lever UKB: what the declare gave */
+            int nu = 0, nru = 0, na = 0, nra = 0;
+            for (const Layer& L : m.layers) {
+                na += L.attn != 0;
+                nra += L.attn_rt != 0;
+                nu += L.attn_u != 0;
+                nru += L.attn_rt_u != 0;
+            }
+            fprintf(stderr, "radiance: deepseek41: lever UKB (RADIANCE_DS41_UKB=1) %s: band-64 decode twins attn %d of %d, fold d %d of %d "
+                            "(BI_DBAND %d, DKV_GPIECE=2 %s): a decode segment of %lld .. %lld rows runs ONE attention a layer and keys by "
+                            "its rows alone\n",
+                    m.ukb ? "ON" : "OFF (a twin not served, or BI_DBAND / GPIECE 2 missing)", nu, na, nru, nra,
+                    g_bi_dband.load(std::memory_order_relaxed), m.selkv_one ? "on" : "off", (long long)kBiBand + 1,
+                    (long long)kUkbRows);
+        }
     }
     /* Lever SPF-IR, only where RADIANCE_DS41_IROWS_MIN moved the floor (unset: no line, as before). */
     if (ctx->rank == 0 && !ctx->shape_probe && ds41_irows_min() != kScoreRunMin)
@@ -13330,7 +13395,19 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
     static thread_local std::vector<Ds41DecPiece> dap;
     static thread_local std::vector<int64_t> dst;
     dap.clear();
-    if (m.bi_dsub && !psk_only && !sg.empty() && sg[0].dec && sg[0].n > kBiBand && sg[0].r0 == 0 && sg[0].s0 == 0) {
+    /* lever UKB: a decode segment of <= kUkbRows rows runs ONE attention a layer (attn_one's twin / the gathered ONE path): no pieces */
+    const bool ukb_step = m.ukb && !psk_only && !sg.empty() && sg[0].dec && sg[0].n > kBiBand && sg[0].n <= kUkbRows &&
+                          sg[0].r0 == 0 && sg[0].s0 == 0;
+    if (ukb_step && rad_rank(x) == 0) {
+        const long long n = g_ukb_steps.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n == 1 || n % 4096 == 0)
+            fprintf(stderr, "radiance: deepseek41: lever UKB (RADIANCE_DS41_UKB=1): %lld decode segments of %lld .. %lld rows ran ONE "
+                            "attention a layer (%lld of them through the band-64 twins, rank 0's layer-launches; %lld uneven passes "
+                            "keyed by rows alone) -- no F58 pieces; this one %lld rows of %lld sequences\n",
+                    n, (long long)kBiBand + 1, (long long)kUkbRows, g_ukb_twin.load(std::memory_order_relaxed),
+                    g_ukb_keyed.load(std::memory_order_relaxed), (long long)sg[0].n, (long long)(sg[0].s1 - sg[0].s0));
+    }
+    if (m.bi_dsub && !psk_only && !sg.empty() && sg[0].dec && sg[0].n > kBiBand && sg[0].r0 == 0 && sg[0].s0 == 0 && !ukb_step) {
         const int64_t dn = sg[0].s1 - sg[0].s0, dt = sg[0].n, q = batch->max_q_len_decode;
         dst.clear();
         const bool uni = q > 0 && dn * q == dt;
@@ -14584,7 +14661,7 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                     Ds41IdxRuns ru = ds41_idx_runs(s.n, m.irows, live, m.aw, m.ar, split && !s.dec, m.split_min_live,
                                                    split && !s.dec && idx_balance(), (int64_t)L.i_runs.size());
                     /* tp8 loop F58: the decode segment above the band in runs of <= kBiBand rows (the decode kernel) */
-                    if (s.dec && !dap.empty() && ru.R > kBiBand) {
+                    if (s.dec && (!dap.empty() || (ukb_step && s.r0 == 0)) && ru.R > kBiBand) {   /* + lever UKB: its runs too */
                         const Ds41IdxRuns rd = ds41_idx_runs(s.n, kBiBand, live, m.aw, m.ar, false);
                         if (rd.n <= (int64_t)L.i_runs.size()) {
                             ru = rd;
@@ -14643,8 +14720,11 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
             const rad_op ah = ofold ? L.attn_rt : L.attn;
             const RadOperand acs = ofold ? rr_tab(m, cs) : RAD_NONE;
             /* tp8 loop F58: one segment (or decode band piece) with its cu view `cuv` */
-            const auto attn_one = [&](const BiSeg& s, const RadOperand cuv) {
+            const auto attn_one = [&](const BiSeg& s, const RadOperand cuv, bool u = false) {
                 const int64_t ns = s.s1 - s.s0;
+                /* lever UKB: the band-64 twins for a 49 .. 64-row decode segment (u); DKV-G's gathered ONE path first as today */
+                const rad_op ahx = u ? (ofold ? L.attn_rt_u : L.attn_u) : ah;
+                const rad_op atx = u ? L.attn_u : L.attn;
                 const RadOperand wbt = praw2(wb->block_table + s.s0 * wb->block_table_pitch, RAD_I32, ns, wb->block_table_pitch);
                 const RadOperand wused = praw(wb->seqused + s.s0, RAD_I32, ns);
                 if (r > 0) {
@@ -14672,27 +14752,31 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
                         const int64_t lp = batch->positions_h && s.n > 0 ? (int64_t)batch->positions_h[s.r0 + s.n - 1] : -1;
                         if (dkv_attn(x, m, L, ofold, s.dec, s.s0, s.s1, s.n, hr0, hn, std::move(da), lp)) return;
                     }
+                    if (u && rad_rank(x) == 0) g_ukb_twin.fetch_add(1, std::memory_order_relaxed);   /* lever UKB: a twin launch */
                     if (ofold && m.rr.on)   /* VRAM audit track R: + rope_rows (the output rope's rows) */
-                        RAD_ISSUE_N(x, ah, s.n, R(m.q, s.r0, s.n), kv_cache(m.win, l), wbt, wused, kv_cache(m.comp[r], src),
+                        RAD_ISSUE_N(x, ahx, s.n, R(m.q, s.r0, s.n), kv_cache(m.win, l), wbt, wused, kv_cache(m.comp[r], src),
                                     cbt, R(m.sel, s.r0, s.n), P(batch->positions, s.r0, s.n), cuv, RAD_W(L.sinks),
                                     R(m.o, s.r0, s.n), acs, RP(s.r0, s.n));
                     else if (ofold)
-                        RAD_ISSUE_N(x, ah, s.n, R(m.q, s.r0, s.n), kv_cache(m.win, l), wbt, wused, kv_cache(m.comp[r], src),
+                        RAD_ISSUE_N(x, ahx, s.n, R(m.q, s.r0, s.n), kv_cache(m.win, l), wbt, wused, kv_cache(m.comp[r], src),
                                     cbt, R(m.sel, s.r0, s.n), P(batch->positions, s.r0, s.n), cuv, RAD_W(L.sinks),
                                     R(m.o, s.r0, s.n), acs);
                     else
-                        RAD_ISSUE_N(x, L.attn, s.n, R(m.q, s.r0, s.n), kv_cache(m.win, l), wbt, wused,
+                        RAD_ISSUE_N(x, atx, s.n, R(m.q, s.r0, s.n), kv_cache(m.win, l), wbt, wused,
                                     kv_cache(m.comp[r], src), cbt, R(m.sel, s.r0, s.n), P(batch->positions, s.r0, s.n),
                                     cuv, RAD_W(L.sinks), R(m.o, s.r0, s.n));
-                } else if (ofold && m.rr.on) {   /* VRAM audit track R: + rope_rows */
-                    RAD_ISSUE_N(x, ah, s.n, R(m.q, s.r0, s.n), kv_cache(m.win, l), wbt, wused, RAD_NONE, RAD_NONE, RAD_NONE,
-                                P(batch->positions, s.r0, s.n), cuv, RAD_W(L.sinks), R(m.o, s.r0, s.n), acs, RP(s.r0, s.n));
-                } else if (ofold) {
-                    RAD_ISSUE_N(x, ah, s.n, R(m.q, s.r0, s.n), kv_cache(m.win, l), wbt, wused, RAD_NONE, RAD_NONE, RAD_NONE,
-                                P(batch->positions, s.r0, s.n), cuv, RAD_W(L.sinks), R(m.o, s.r0, s.n), acs);
                 } else {
-                    RAD_ISSUE_N(x, L.attn, s.n, R(m.q, s.r0, s.n), kv_cache(m.win, l), wbt, wused, RAD_NONE, RAD_NONE,
-                                RAD_NONE, P(batch->positions, s.r0, s.n), cuv, RAD_W(L.sinks), R(m.o, s.r0, s.n));
+                    if (u && rad_rank(x) == 0) g_ukb_twin.fetch_add(1, std::memory_order_relaxed);   /* lever UKB: a twin launch */
+                    if (ofold && m.rr.on) {   /* VRAM audit track R: + rope_rows */
+                        RAD_ISSUE_N(x, ahx, s.n, R(m.q, s.r0, s.n), kv_cache(m.win, l), wbt, wused, RAD_NONE, RAD_NONE, RAD_NONE,
+                                    P(batch->positions, s.r0, s.n), cuv, RAD_W(L.sinks), R(m.o, s.r0, s.n), acs, RP(s.r0, s.n));
+                    } else if (ofold) {
+                        RAD_ISSUE_N(x, ahx, s.n, R(m.q, s.r0, s.n), kv_cache(m.win, l), wbt, wused, RAD_NONE, RAD_NONE, RAD_NONE,
+                                    P(batch->positions, s.r0, s.n), cuv, RAD_W(L.sinks), R(m.o, s.r0, s.n), acs);
+                    } else {
+                        RAD_ISSUE_N(x, atx, s.n, R(m.q, s.r0, s.n), kv_cache(m.win, l), wbt, wused, RAD_NONE, RAD_NONE,
+                                    RAD_NONE, P(batch->positions, s.r0, s.n), cuv, RAD_W(L.sinks), R(m.o, s.r0, s.n));
+                    }
                 }
             };
             if (rsa_l) {
@@ -14806,7 +14890,8 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
             } else {
                 for (const BiSeg& s : sg) {
                     if (!(s.dec && !dap.empty())) {
-                        attn_one(s, segcu(s));
+                        /* lever UKB: the step's 49 .. 64-row decode segment in ONE launch (the twin where DKV-G does not serve) */
+                        attn_one(s, segcu(s), ukb_step && s.dec && s.r0 == 0 && s.n > kBiBand && s.n <= kUkbRows);
                         continue;
                     }
                     /* tp8 loop D25 step 3 (RADIANCE_DS41_DKV_GPIECE=2): a decode segment of <= selkv_cap rows at a layer lever DKV-G
@@ -16333,7 +16418,15 @@ extern "C" uint64_t rad_arch_pass_key(RadCtx* c, const RadBatch* b, const int32_
          * sequences, shaped by their row counts -- recorded only where every decode sequence has max_q_len_decode rows
          * (the key above holds that layout); any other layout is issued live */
         const int dband = deepseek41::g_bi_dband.load(std::memory_order_relaxed);
-        if (dband > 0 && DT > deepseek41::kBiBand && (int64_t)b->max_q_len_decode * Dn != DT) {
+        /* lever UKB: a decode-only pass of 49 .. kUkbRows rows issues no pieces (step_bi's ukb_step: ONE attention a layer), so it
+         * keys as a <= kBiBand-row uneven pass does today: by the core's key alone (rows, sequences, max rows a sequence) */
+        const int ukr = c ? rad_rank(c) : -1;
+        const bool ukb_one = dband > 0 && DT > deepseek41::kBiBand && DT <= deepseek41::kUkbRows && Dn == b->n_seq &&
+                             DT == b->n_tok && ukr >= 0 && ukr < rad::arch::MAX_RANKS && deepseek41::models[ukr] &&
+                             deepseek41::models[ukr]->ukb;
+        if (ukb_one && (int64_t)b->max_q_len_decode * Dn != DT && ukr == 0)
+            deepseek41::g_ukb_keyed.fetch_add(1, std::memory_order_relaxed);
+        if (dband > 0 && DT > deepseek41::kBiBand && (int64_t)b->max_q_len_decode * Dn != DT && !ukb_one) {
             /* RADIANCE_DS41_BI_DBAND=2: keyed by the pieces step_bi issues (the same host positions, the same packing);
              * positions that do not give the layout (step_bi reads cu back) stay live */
             if (dband < 2) return 0;
