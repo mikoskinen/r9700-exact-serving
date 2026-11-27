@@ -2482,7 +2482,9 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                             "tp8 loop D151: the activation arena's loan to the expert slab regrows H ms after the last larger step; a "
                             "step whose prompt continues (a follower: a full-plan pass) keeps today's hold; set on both nodes), each "
                             "+ 100000 for lever BRP (tp8 loop D172: a pipeline follower's split pass above the span's shared level takes "
-                            "the smallest RADIANCE_PP_ARENA_RUNGS_HIGH rung that holds it): 100000 .. 160000";
+                            "the smallest RADIANCE_PP_ARENA_RUNGS_HIGH rung that holds it): 100000 .. 160000; + 200000 for lever BRL (tp8 "
+                            "loop D173: a pipeline leader's lone step of 2+ prompts does, the stager's ring at the rung's place): 200000 .. "
+                            "260000; both: 300000 .. 360000";
             return false;
         }
         return true;

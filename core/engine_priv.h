@@ -105,6 +105,9 @@ struct Engine::Rank {
      * back beyond their level's (cumulative). */
     int64_t                 arena_sa_off = -1;
     std::vector<int64_t>    arena_lent_sa;
+    /* tp8 loop D173 (lever BRL, a pipeline leader's RADIANCE_PP_ARENA_RUNGS_HIGH rungs): per Ctx level, the prefill stager's place
+     * at that rung (from the arena's base; -1 at every other level and at a rung whose place does not fit below the full plan's ring) */
+    std::vector<int64_t>    arena_brl_off;
     int64_t                 sa_recall_bytes = 0;
     /* Prefill stager (core/place/stager.h): copies the next routed layer's pooled experts into the
      * top of this rank's arena while a full-plan step runs the layer before. */
