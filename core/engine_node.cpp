@@ -2737,15 +2737,24 @@ bool Engine::fol_would_arm(const RadBatch* b) const {
 
 /* Lever FSB (tp8 loop D171): rank 0's counters so far (log only). */
 void Engine::fsb_line(const char* when, bool always) {
-    if (fsb_gaps_ <= 0 && !always) return;
     const int sw = fn4::pp_xo_skip();
-    RAD_INFO("follower arena (lever FSB, fn4 pp_xo_skip + 8 x K, tp8 loop D171) %s: %lld gaps behind BG body segments swapped; rank "
+    if (fsb_gaps_ > 0 || always) RAD_INFO("follower arena (lever FSB, fn4 pp_xo_skip + 8 x K, tp8 loop D171) %s: %lld swaps behind BG body segments (one a gap; + 128: one a pass in the gap); rank "
              "0 copied in %lld units of the next segments' layers (%s) of %lld pooled candidates, %lld landed before the next "
              "segment went out, %lld still in flight then (read after their layer's copy), %lld left pooled for want of a "
              "victim; all ranks %lld units; %lld gaps ran no pass (+ 128: nothing swapped there); fn4 pp_xo_skip %d (%d units a rank a "
              "gap%s)", when, (long long)fsb_gaps_, (long long)fsb_in_, humanb(fsb_bytes_).c_str(), (long long)fsb_cand_,
              (long long)fsb_landed_, (long long)fsb_late_, (long long)fsb_short_, (long long)fsb_in_all_, (long long)fsb_nopass_, sw,
-             fn4::pp_xo_skip_fsb_units(sw), fn4::pp_xo_skip_fsb_at_pass(sw) ? ", at the gap's first pass" : "");
+             fn4::pp_xo_skip_fsb_units(sw), fn4::pp_xo_skip_fsb_at_pass(sw) ? ", before each pass in the gap" : "");
+    /* lever FSP (tp8 loop D176): its own line beside FSB's, once it swapped (or `always` once it is on) */
+    if (fsp_swaps_ > 0 || fsp_skip_landed_ > 0 || (always && fn4::pp_xo_skip_fsp(sw) > 0))
+        RAD_INFO("follower arena (lever FSP, fn4 pp_xo_skip + 256 x J, tp8 loop D176) %s: %lld swaps before an idle follower's BG body "
+                 "whose X1 had not landed; rank 0 copied in %lld units of the body's first %d layers (%s) of %lld pooled candidates, "
+                 "%lld landed before its first segment went out, %lld still in flight then (read after their layer's copy), %lld left "
+                 "pooled for want of a victim; all ranks %lld units; frames not swapped: %lld with their X1 landed, %lld with PRB off "
+                 "or holding a body, FSA on or a swap still unpublished; fn4 pp_xo_skip %d (%d units a rank a body)", when, (long long)fsp_swaps_,
+                 (long long)fsp_in_, fn4::kFspLayers, humanb(fsp_bytes_).c_str(), (long long)fsp_cand_, (long long)fsp_landed_,
+                 (long long)fsp_late_, (long long)fsp_short_, (long long)fsp_in_all_, (long long)fsp_skip_landed_,
+                 (long long)fsp_skip_busy_, sw, fn4::pp_xo_skip_fsp_units(sw));
 }
 
 void Engine::fola_line(const char* when) {
@@ -2793,7 +2802,7 @@ void Engine::fola_line(const char* when) {
 
 /* Lever FSB (tp8 loop D171, DECODE round 135): behind a BG body's segment that ends at `done` (every rank parked, the segment issued),
  * the next segment's [l0, l1) pooled units in, the passed layers' [h, done) coldest residents out (place/fsb_pick.h). */
-int Engine::fsb_issue(int32_t h, int32_t done, int32_t l0, int32_t l1, int64_t budget) {
+int Engine::fsb_issue(int32_t h, int32_t done, int32_t l0, int32_t l1, int64_t budget, bool pre) {
     bool any = false;
     for (auto& rp : ranks_) {
         Rank& r = *rp;
@@ -2804,21 +2813,23 @@ int Engine::fsb_issue(int32_t h, int32_t done, int32_t l0, int32_t l1, int64_t b
         int64_t placed = 0, bytes = 0;
         if (!pk.in.empty()) RAD_TRY(r.mover.fsb_swap(pk.in, pk.out, &r.heat, &placed, &bytes));
         if (r.index == 0) {
-            fsb_in_ += placed;
-            fsb_bytes_ += bytes;
-            fsb_cand_ += pk.cand;
-            fsb_short_ += pk.short_vic;
+            (pre ? fsp_in_ : fsb_in_) += placed;
+            (pre ? fsp_bytes_ : fsb_bytes_) += bytes;
+            (pre ? fsp_cand_ : fsb_cand_) += pk.cand;
+            (pre ? fsp_short_ : fsb_short_) += pk.short_vic;
         }
-        fsb_in_all_ += placed;
+        (pre ? fsp_in_all_ : fsb_in_all_) += placed;
         any = any || placed > 0;
     }
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
-    if (any) ++fsb_gaps_;
+    if (any) ++(pre ? fsp_swaps_ : fsb_gaps_);
+    if (any && pre) fsp_unpub_ = true;   /* lever FSP: published at the body's first segment */
     return RAD_OK;
 }
 
 /* Lever FSB: the copied units at their slots before the next segment goes out (every rank parked). */
-int Engine::fsb_publish_all() {
+int Engine::fsb_publish_all(bool pre) {
+    if (pre) fsp_unpub_ = false;
     bool moved = false;
     for (auto& rp : ranks_) {
         Rank& r = *rp;
@@ -2827,8 +2838,8 @@ int Engine::fsb_publish_all() {
         int64_t landed = 0, late = 0;
         RAD_TRY(r.mover.fsb_publish(&r.heat, &landed, &late));
         if (r.index == 0) {
-            fsb_landed_ += landed;
-            fsb_late_ += late;
+            (pre ? fsp_landed_ : fsb_landed_) += landed;
+            (pre ? fsp_late_ : fsb_late_) += late;
         }
         moved = true;
     }
@@ -3392,12 +3403,13 @@ int Engine::follower_loop() {
         const int lane = h.lane, sstep = h.step;
         /* between two segments: the frames that have arrived (no wait on a card past the segment's run; a host test's
          * RADIANCE_PP_SEG_TEST_WAIT_MS) */
-        /* tp8 loop D171 (lever FSB + 128): a swap owed to the gap after a segment, made right before the first other pass issued in
-         * it (every rank parked there); `due` is cleared when the next segment goes out, so a gap with no pass swaps nothing */
-        struct FsbGap { int64_t budget = 0; int32_t h = 0, done = 0, l0 = 0, l1 = 0; bool due = false; } fsb_gap;
+        /* tp8 loop D171 (lever FSB + 128): the swaps owed to the gap after a segment, one right before EACH other pass issued in it
+         * (every rank parked there; each up to the budget, of the next segment's units still pooled); `due` is cleared when the next
+         * segment goes out, so a gap with no pass swaps nothing */
+        struct FsbGap { int64_t budget = 0; int32_t h = 0, done = 0, l0 = 0, l1 = 0; bool due = false; int passes = 0; } fsb_gap;
         auto fsb_gap_swap = [&]() -> int {
             if (!fsb_gap.due) return RAD_OK;
-            fsb_gap.due = false;
+            ++fsb_gap.passes;
             if (const int fi = fsb_issue(fsb_gap.h, fsb_gap.done, fsb_gap.l0, fsb_gap.l1, fsb_gap.budget); fi < 0) {
                 pp_link_->fail(fmt("the follower's lever FSB failed at a gap pass: %s", rad_strerror(fi)));
                 return fail_loop(fi);
@@ -3697,8 +3709,15 @@ int Engine::follower_loop() {
             /* lever FSB (tp8 loop D171): what the gap copied in is published now, before this segment's issue reads it; + 128: a gap
              * that ran no pass swapped nothing */
             if (fsb_gap.due) {
+                if (fsb_gap.passes == 0) ++fsb_nopass_;
                 fsb_gap.due = false;
-                ++fsb_nopass_;
+                fsb_gap.passes = 0;
+            }
+            if (k == 0 && fsp_unpub_) {   /* lever FSP (tp8 loop D176): the swap made before this pass, at its first segment */
+                if (const int fp = fsb_publish_all(true); fp < 0) {
+                    pp_link_->fail(fmt("the follower's lever FSP could not publish at step %d: %s", sstep, rad_strerror(fp)));
+                    return fail_loop(fp);
+                }
             }
             if (fsb_units > 0 && k > 0) {
                 if (const int fp = fsb_publish_all(); fp < 0) {
@@ -3730,13 +3749,14 @@ int Engine::follower_loop() {
             st = step_status_.load(std::memory_order_acquire);
             if (st < 0) break;
             /* lever FSB (tp8 loop D171): behind this segment (issued, every rank parked), the next one's pooled units in */
-            if (fsb_units > 0 && k + 1 < parts.size() && fsb_at_pass) {   /* + 128: at the gap's first pass, if one runs */
+            if (fsb_units > 0 && k + 1 < parts.size() && fsb_at_pass) {   /* + 128: before each pass in the gap, if any runs */
                 fsb_gap.budget = fsb_units;
                 fsb_gap.h = pass_h0;
                 fsb_gap.done = parts[k].second;
                 fsb_gap.l0 = parts[k + 1].first;
                 fsb_gap.l1 = parts[k + 1].second;
                 fsb_gap.due = true;
+                fsb_gap.passes = 0;
             } else if (fsb_units > 0 && k + 1 < parts.size()) {
                 if (const int fi = fsb_issue(pass_h0, parts[k].second, parts[k + 1].first, parts[k + 1].second, fsb_units); fi < 0) {
                     pp_link_->fail(fmt("the follower's lever FSB failed at step %d: %s", sstep, rad_strerror(fi)));
@@ -3904,6 +3924,28 @@ int Engine::follower_loop() {
         pie_since_ = 0;   /* lever FPIE (tp8 loop R113): a step frame ends the idle stretch */
         StepHdr h0;
         const bool run = m.body.size() >= sizeof h0 && (std::memcpy(&h0, m.body.data(), sizeof h0), h0.run != 0);
+        /* lever FSP (tp8 loop D176, fn4 pp_xo_skip + 256 x J): a BG lane's run frame with prompt rows reaches this idle follower (no
+         * split pass in flight, every rank parked) before its X1 -- its first segment would spin on X1 with the link idle, so the
+         * body's first kFspLayers layers' pooled units go in now, the coldest residents of its other layers out (fsb_pick), and the
+         * pass publishes them at its first segment; 0 = today */
+        if (run && (h0.flags & 1) && seg_bg >= 0 && h0.lane >= seg_bg && h0.lane < n_lanes_ && h0.lane < RAD_PP_MAX_LANES) {
+            const int64_t fsp_units = fn4::pp_xo_skip_fsp_units(fn4::pp_xo_skip());
+            if (fsp_units > 0) {
+                const RadPpRing* x1 = pp_recv_[h0.lane * RAD_PP_N_RINGS + RAD_PP_X1];
+                const bool landed = !x1 || (int64_t)__atomic_load_n(&x1->landed, __ATOMIC_ACQUIRE) > x1_runs[h0.lane];
+                if (!prb_mode_ || prb_on_ || fsp_unpub_ || fn4::stage_noyield_fsa(fn4::stage_noyield())) {
+                    ++fsp_skip_busy_;
+                } else if (landed) {
+                    ++fsp_skip_landed_;
+                } else {
+                    const int32_t fh = cfg_.pp_cut_h, ft = cfg_.pp_cut_t, fl1 = std::min(ft, fh + fn4::kFspLayers);
+                    if (const int fi = fsb_issue(fh, ft, fh, fl1, fsp_units, true); fi < 0) {
+                        pp_link_->fail(fmt("the follower's lever FSP failed before step %d: %s", h0.step, rad_strerror(fi)));
+                        return fail_loop(fi);
+                    }
+                }
+            }
+        }
         const int fs = step_frame(m, true);
         if (fs < 0) return fs;
         if (fs == 1) {   /* tp8 dev M4: the leader stopped while a split pass waited between its segments */
@@ -3939,9 +3981,11 @@ int Engine::follower_loop() {
             }
         }
         /* tp8 loop D171 (lever FSB, log only): its line at every change of fn4 pp_xo_skip that turns FSB on, off or to another
-         * budget -- the end of an arm in an in-process A/B; the counters are cumulative, so consecutive lines difference by arm */
+         * budget -- the end of an arm in an in-process A/B; the counters are cumulative, so consecutive lines difference by arm.
+         * tp8 loop D176 (DECODE round 136): at a change of any bit from 8 up (K, + 128, FSP's J), not of K alone -- F4 {32} -> P4 {160}
+         * kept K and printed nothing, so those two arms' counters ran together */
         if (const int xs = fn4::pp_xo_skip(); xs != fsb_sw_seen_) {
-            if (fn4::pp_xo_skip_fsb(xs) != fn4::pp_xo_skip_fsb(fsb_sw_seen_))
+            if ((xs & ~7) != (fsb_sw_seen_ & ~7))
                 fsb_line(fmt("at fn4 pp_xo_skip %d -> %d", fsb_sw_seen_, xs).c_str(), true);
             fsb_sw_seen_ = xs;
         }

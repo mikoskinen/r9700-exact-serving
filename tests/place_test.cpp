@@ -3405,6 +3405,66 @@ TEST(lever_fsb_copies_the_next_segment_in_and_publishes_it_only_before_that_segm
             (long long)total_late);
 }
 
+/* Lever FSP (tp8 loop D176, DECODE round 136, fn4 pp_xo_skip + 256 x J): before an idle follower issues a BG body whose X1 has not
+ * landed, Engine::fsb_issue(h, t, h, h + kFspLayers, budget, pre) = fsb_pick over the body's whole range with the candidates' range
+ * inside it: the candidates are the first layers' pooled units only, the victims the OTHER layers' residents only (never one of the
+ * candidates' own layers, though they hold residents), coldest first; the swap is published at the pass's first segment right away
+ * (in transfer where the copy has not landed), so the segment's kernels read the right bytes either way. Ten rounds with compute in
+ * flight, alternating which half is first (the next body's start after the last one's): bytes, disjointness and the resident count
+ * hold, nothing stays in flight. */
+TEST(lever_fsp_copies_the_first_layers_in_from_the_others_and_publishes_at_the_first_segment) {
+    PrbRig r;
+    REQUIRE(r.plan.dynamic);
+    CHECK_OK(r.build());
+    REQUIRE(r.m.prb_keep());
+    CHECK(r.bytes_ok());
+    auto n_res = [&]() { int n = 0; for (int32_t u : r.units) n += r.h.tier(u) == Tier::VRAM ? 1 : 0; return n; };
+    const int res0 = n_res();
+    int first_res = 0;   /* the first layers hold residents too: none may be a victim */
+    for (int32_t u : r.units) first_res += r.plan.units[(size_t)u].layer < 2 && r.m.prb_resident(u) ? 1 : 0;
+    {
+        const FsbPick pk = fsb_pick(r.plan, r.m, r.h, 0, PrbRig::kL, 0, 2, 64);
+        REQUIRE(!pk.in.empty());
+        CHECK_EQ(pk.in.size(), pk.out.size());
+        for (int32_t u : pk.in) CHECK(r.plan.units[(size_t)u].layer < 2 && r.m.prb_pooled(u));
+        for (int32_t u : pk.out) CHECK(r.plan.units[(size_t)u].layer >= 2 && r.m.prb_resident(u));
+        for (size_t i = 1; i < pk.out.size(); ++i) CHECK(r.h.heat(pk.out[i - 1]) <= r.h.heat(pk.out[i]));   /* coldest first */
+        const FsbPick two = fsb_pick(r.plan, r.m, r.h, 0, PrbRig::kL, 0, 2, 2);
+        CHECK(two.in.size() <= 2);
+        fprintf(stderr, "    lever FSP pick: %zu of %lld pooled first-layer units in, %d first-layer residents never victims\n", pk.in.size(),
+                (long long)pk.cand, first_res);
+    }
+    int64_t total = 0, late_n = 0;
+    for (int k = 0; k < 10; ++k) {
+        const bool lo = (k & 1) == 0;   /* odd rounds: layers [2, 4) are the body's first */
+        const FsbPick pk = lo ? fsb_pick(r.plan, r.m, r.h, 0, PrbRig::kL, 0, 2, 3) : fsb_pick(r.plan, r.m, r.h, 0, PrbRig::kL, 2, 4, 3);
+        if (pk.in.empty()) continue;
+        for (int32_t u : pk.out) CHECK(lo ? r.plan.units[(size_t)u].layer >= 2 : r.plan.units[(size_t)u].layer < 2);
+        r.work.run(r.compute);   /* the decode pass before the body still in flight */
+        int64_t placed = 0, bytes = 0;
+        CHECK_OK(r.m.fsb_swap(pk.in, pk.out, &r.h, &placed, &bytes));
+        CHECK_EQ(placed, (int64_t)pk.in.size());
+        CHECK(r.m.fsb_unpublished());
+        int64_t landed = 0, late = 0;   /* the body's first segment: published at once */
+        CHECK_OK(r.m.fsb_publish(&r.h, &landed, &late));
+        CHECK_EQ(landed + late, placed);
+        CHECK(!r.m.fsb_unpublished());
+        late_n += late;
+        total += placed;
+        r.work.run(r.compute);   /* the segment's kernels read them (behind their layer's copy where it is in transfer) */
+        CHECK(r.bytes_ok());
+        r.m.prb_settle();
+        r.m.fsb_settle(&r.h);
+        CHECK(!r.m.fsb_live());
+        for (int32_t u : pk.in) CHECK(r.m.prb_resident(u) && !r.h.busy(u) && r.h.tier(u) == Tier::VRAM);
+        for (int32_t u : pk.out) CHECK(r.m.prb_pooled(u));
+        CHECK(r.disjoint());
+        CHECK_EQ(n_res(), res0);
+    }
+    CHECK(total > 0);
+    fprintf(stderr, "    lever FSP: 10 rounds, %lld units in (%lld published in transfer)\n", (long long)total, (long long)late_n);
+}
+
 TEST(lever_prb_copy_line_says_when_the_copies_started_after_the_gate) {
     PrbRig r;
     REQUIRE(r.plan.dynamic);
