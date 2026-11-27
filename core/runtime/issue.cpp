@@ -164,6 +164,125 @@ RadEvent Ctx::prbw_ev() {
     return rad_event_create_local(&e) >= 0 ? e : nullptr;
 }
 
+/* ================================================================== tp8 loop P146 diagnostic PTR (RADIANCE_PP_PTRACE)
+ * A cold prompt's first chunk, op by op on rank 0: where its pass waits before the first routed op (ctx.h ptrace_lines). Marks
+ * only -- card-local events after launches the pass issues anyway; nothing waits on them. */
+int pp_pass_part();   /* core/engine_node.cpp: the part of a pipeline pass being issued (0 whole, 1 head, 2 tail, 3 segment) */
+static int ptr_cap_env() {
+    const char* e = std::getenv("RADIANCE_PP_PTRACE");
+    if (!e || !*e) return 0;
+    const long v = std::strtol(e, nullptr, 10);
+    return v >= 1 && v <= 256 ? (int)v : 0;
+}
+
+static int ptr_rank_env() {
+    const char* e = std::getenv("RADIANCE_PP_PTRACE_RANK");
+    return e && *e ? (int)std::strtol(e, nullptr, 10) : 0;
+}
+
+RadEvent Ctx::ptr_ev() {
+    if (!ptr_pool_.empty()) {
+        RadEvent e = ptr_pool_.back();
+        ptr_pool_.pop_back();
+        return e;
+    }
+    RadEvent e = nullptr;
+    return rad_event_create_local(&e) >= 0 ? e : nullptr;
+}
+
+void Ctx::ptr_begin(const RadBatch* b) {
+    ptr_cap_ = 0;
+    if (!b || rec_) return;
+    if (rank_ >= 0 && rank_ != ptr_rank_env()) return;   /* rank 0 (RADIANCE_PP_PTRACE_RANK picks another; one card: -1) */
+    if (!ptr_pend_.empty()) ptr_report(false);   /* an earlier trace whose marks landed meanwhile */
+    const int cap = ptr_cap_env();
+    if (cap <= 0 || b->n_tok < 1024 || b->n_tok_decode != 0 || b->max_ctx_len != 0 || b->draft_pass != 0) return;
+    if (pp_pass_part() == 2 /* RAD_PP_PART_TAIL */) return;
+    if (ptr_pend_.size() >= 8) return;   /* marks that never land (a backend without timing): stop adding */
+    ptr_cur_ = PtrTrace{};
+    ptr_cur_.step = b->step;
+    ptr_cur_.rows = b->n_tok;
+    ptr_cur_.part = pp_pass_part();
+    ptr_cur_.e0 = ptr_ev();
+    if (!ptr_cur_.e0 || rad_event_record(ptr_cur_.e0, cur_stream()) < 0) {
+        if (ptr_cur_.e0) ptr_pool_.push_back(ptr_cur_.e0);
+        ptr_cur_ = PtrTrace{};
+        return;
+    }
+    ptr_cur_.marks.reserve((size_t)cap);
+    ptr_cap_ = cap;
+}
+
+void Ctx::ptr_mark(rad_op h, int32_t waits, bool hold, bool wtab) {
+    if (ptr_cap_ <= 0) return;
+    RadEvent e = ptr_ev();
+    if (!e) { ptr_cap_ = 0; return; }
+    if (rad_event_record(e, cur_stream()) < 0) { ptr_pool_.push_back(e); ptr_cap_ = 0; return; }
+    ptr_cur_.marks.push_back(PtrMark{ h, e, waits, hold, wtab });
+    if ((int)ptr_cur_.marks.size() >= ptr_cap_) ptr_cap_ = 0;
+}
+
+void Ctx::ptr_end() {
+    ptr_cap_ = 0;
+    if (!ptr_cur_.e0) return;
+    ptr_pend_.push_back(std::move(ptr_cur_));
+    ptr_cur_ = PtrTrace{};
+    ptr_report(false);
+}
+
+/* One line a landed trace, in pass order; `wait`: sync each trace's last mark first (tests, shutdown). */
+void Ctx::ptr_report(bool wait) {
+    while (!ptr_pend_.empty()) {
+        PtrTrace& t = ptr_pend_.front();
+        RadEvent last = t.marks.empty() ? t.e0 : t.marks.back().ev;
+        if (wait) {   /* local events cannot be host-waited: drain the streams the marks are on */
+            if (stream_) (void)rad_stream_sync(stream_);
+            if (lane1_) (void)rad_stream_sync(lane1_);
+        }
+        if (rad_event_query(last) != 1) return;
+        auto name = [&](rad_op h) -> std::string {
+            if (!program_ || (size_t)h >= program_->ops.size()) return "op?";
+            const OpInfo& o = program_->ops[h];
+            std::string s = o.op;
+            if (!o.weights.empty() && (size_t)o.weights.front() < program_->weights.size())
+                s += "[" + program_->weights[o.weights.front()].name + "]";
+            return s;
+        };
+        float first_routed = -1.0f, prev = 0.0f, total = 0.0f;
+        int first_i = -1, shown = 0;
+        int32_t waits = 0;
+        std::string ops;
+        bool timed = true;
+        for (size_t i = 0; i < t.marks.size(); ++i) {
+            const PtrMark& k = t.marks[i];
+            float at = 0.0f;
+            if (rad_event_elapsed_ms(t.e0, k.ev, &at) < 0) { timed = false; break; }
+            const float d = at - prev;
+            waits += k.waits;
+            if (k.wtab && first_i < 0) { first_i = (int)i; first_routed = prev; }   /* the routed op's start: the mark before it */
+            if (d >= 0.5f && shown < 24) {
+                ops += fmt("%s #%zu %s %.2f%s%s", shown ? "," : "", i, name(k.h).c_str(), d, k.waits ? fmt(" (%d waits)", k.waits).c_str() : "",
+                           k.hold ? " (link held)" : "");
+                ++shown;
+            }
+            prev = at;
+            total = at;
+        }
+        if (timed) {
+            ptr_last_ = fmt("prologue trace (RADIANCE_PP_PTRACE, tp8 loop P146): rank %d step %d, %lld rows at context 0, part %d: "
+                            "%zu ops marked over %.2f ms; the first routed op #%d starts at +%.2f ms; ops >= 0.5 ms from the mark "
+                            "before (ms): %s; stream waits put %d",
+                            rank_, t.step, (long long)t.rows, t.part, t.marks.size(), total, first_i, first_routed,
+                            ops.empty() ? "none" : ops.c_str(), waits);
+            ++ptr_lines_;
+            RAD_INFO("%s", ptr_last_.c_str());
+        }
+        for (const PtrMark& k : t.marks) ptr_pool_.push_back(k.ev);
+        ptr_pool_.push_back(t.e0);
+        ptr_pend_.erase(ptr_pend_.begin());
+    }
+}
+
 void* Ctx::resolve_weight(rad_weight w) {
     /* The template carries WeightInfo::ptr, refreshed between steps after a move. In the
      * all-in-VRAM case that is the answer. */
@@ -173,6 +292,9 @@ void* Ctx::resolve_weight(rad_weight w) {
     const WeightSlot* s = residency_->lookup(w);       /* never blocks -- residency.h */
     if (s) {
         p = s->ptr;
+        /* Lever PFR (residency.h prb_deferred): a deferred swap's copies are issued before the first wait on a weight in transfer,
+         * so this wait (and every later one) is on a recorded event; the slot's pointer and event stay what they are */
+        if (s->ready && residency_->prb_deferred()) (void)residency_->prb_flush_deferred(ResidencyTable::kPfrRead);
         /* Wait once per generation and lane, not per issue; a stream wait orders everything
          * issued after it on that stream, and nothing on the other lane. Sound because the mover
          * bumps `generation` per transfer (residency.h). */
@@ -567,6 +689,17 @@ static long   g_iss_n   = 0;
  * after_op runs on the op's stream, where "every reader of this weight is behind us" can be
  * recorded. */
 int Ctx::issue(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
+    /* Lever PFR (residency.h prb_deferred): the first op with a weight-table operand (a routed op) issues a deferred swap's
+     * copies before anything of its own -- ahead of the stager's copies for it, which then queue behind them on the card's DMA
+     * engine as they would behind an undeferred swap */
+    if (residency_ && residency_->prb_deferred()) {
+        bool wt = false;
+        for (int i = 0; i < n_opd; ++i) wt = wt || opd[i].kind == RAD_OPK_WTAB;
+        if (wt) {
+            const int fr = residency_->prb_flush_deferred(ResidencyTable::kPfrRead);
+            if (fr < 0) return abort_step_msg(h, fr, "lever PFR: the deferred swap's copies could not be issued");
+        }
+    }
     if (!staging_) {
         const int rc = issue_body(h, opd, n_opd, n);
         if (rc < 0 || (size_t)h >= plans_.size() || plans_[h].lora_site < 0) return rc;
@@ -743,6 +876,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         fatal_issue(h, n, "the plugin issued a handle declare never returned. An op that did not "
                           "resolve is RAD_NULL_HANDLE and becomes an error exactly here");
 
+    const int64_t ptr_w0 = n_stream_waits_;   /* tp8 loop P146 diagnostic PTR: the waits this op's operands put */
     OpPlan& p = plans_[h];
 
     /* RAD_N_BATCH: the ranged parameter is the step's token count. */
@@ -1296,6 +1430,12 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         if (hr < 0 && s >= 0) s = hr;
     }
     if (host_paused) tape_pause(false);
+    /* tp8 loop P146 diagnostic PTR (RADIANCE_PP_PTRACE): a card-local mark after this op on its stream (log only) */
+    if (ptr_cap_ > 0 && s >= 0 && dom == RAD_DOMAIN_DEVICE && !rec_) {
+        bool wt = false;
+        for (int i = 0; i < n_opd; ++i) wt = wt || opd[i].kind == RAD_OPK_WTAB;
+        ptr_mark(h, (int32_t)(n_stream_waits_ - ptr_w0), hold, wt);
+    }
 
     if (s < 0) return abort_step(h, b, dom, ip, n, s);
     if (rec_ && !host_paused) haz_note(p, ip, t, n_opd, rec0, tape_mark());

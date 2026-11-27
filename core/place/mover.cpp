@@ -2556,7 +2556,7 @@ int Mover::prb_copy_time(float* ms, int64_t* bytes, float* start) {
 
 void Mover::prb_settle() {
     for (PrbLayerEv& e : prb_ev_) {
-        if (!e.live) continue;
+        if (!e.live || e.pend) continue;   /* lever PFR: a deferred swap's event is not recorded yet */
         if (rad_event_query(e.ev) != 1) continue;
         for (int32_t u : e.units) {
             if ((size_t)u < prb_pending_.size() && prb_pending_[(size_t)u] == e.ev) {
@@ -2579,12 +2579,64 @@ bool Mover::prb_window_take(PrbWin* out) {
     return true;
 }
 
+/* Lever PFR (tp8 loop P146, mover.h prb_defer_next): issue the deferred swaps' copies now, gated on the compute stream here --
+ * the same stream choice, gate, marks, lists, event records and end as prompt_swap issues at once, in the swaps' order. On the
+ * thread that drives this rank's placement (the rank thread inside a pass, the engine with the rank parked), its device current. */
+int Mover::prb_flush_deferred(int why) {
+    if (prb_pend_.empty()) { res_.pfr_pending(false); return RAD_OK; }
+    if (!mover_ || !compute_) return RAD_E_STATE;
+    res_.pfr_pending(false);   /* first: the records below must not re-enter the run phase's flush */
+    RadStream xs = mover_;
+    if (prb_own_) {
+        if (!prb_stream_) RAD_TRY(rad_stream_create(&prb_stream_, /*high_priority=*/0));
+        xs = prb_stream_;
+        if (prb_end_live_) RAD_TRY(rad_event_wait(xs, prb_end_));
+    }
+    if (!prb_gate_) RAD_TRY(rad_event_create(&prb_gate_));
+    RAD_TRY(rad_event_record(prb_gate_, compute_));
+    RAD_TRY(rad_event_wait(xs, prb_gate_));
+    if (!prb_t0_ && rad_event_create_local(&prb_t0_) < 0) prb_t0_ = nullptr;
+    if (!prb_t1_ && rad_event_create_local(&prb_t1_) < 0) prb_t1_ = nullptr;
+    const bool timed = prb_t0_ && prb_t1_ && rad_event_record(prb_t0_, xs) >= 0;
+    prb_t_live_ = false;
+    if (timed && !prb_tg_ && rad_event_create_local(&prb_tg_) < 0) prb_tg_ = nullptr;
+    prb_tg_live_ = timed && prb_tg_ && rad_event_record(prb_tg_, compute_) >= 0;
+    for (PrbPendList& pl : prb_pend_) {
+        if (!pl.segs.empty()) RAD_TRY(rad_memcpy_list_async(pl.segs.data(), (int)pl.segs.size(), RAD_COPY_YIELD, xs));
+        PrbLayerEv& ev = prb_ev_[pl.ev];
+        RAD_TRY(rad_event_record(ev.ev, xs));
+        res_.stable_record(ev.ev);   /* lever PWD: the serial moves, every lane's wait memo empties */
+        ev.pend = false;
+    }
+    if (timed && prb_pend_bytes_ > 0 && rad_event_record(prb_t1_, xs) >= 0) {
+        prb_t_bytes_ = prb_pend_bytes_;
+        prb_t_live_ = true;
+        prb_t_pss_ = xs != mover_;
+        prb_t_pfr_ = true;
+    }
+    if (!prb_end_) RAD_TRY(rad_event_create(&prb_end_));
+    RAD_TRY(rad_event_record(prb_end_, xs));
+    prb_end_live_ = true;
+    if (xs != mover_) RAD_TRY(rad_event_wait(mover_, prb_end_));
+    pfr_stats_.bytes += prb_pend_bytes_;
+    (why == ResidencyTable::kPfrRead ? pfr_stats_.at_read : why == ResidencyTable::kPfrPassEnd ? pfr_stats_.at_pass_end
+                                                                                                : pfr_stats_.at_other)++;
+    prb_pend_.clear();
+    prb_pend_bytes_ = 0;
+    return RAD_OK;
+}
+
 int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t>& out, HeatEngine* heat,
                        int64_t* placed, int64_t* bytes) {
     if (placed) *placed = 0;
     if (bytes) *bytes = 0;
     if (!tk_ready_ || !plan_ || !plan_->dynamic) return RAD_E_STATE;
     if (!mover_ || !compute_) return RAD_E_STATE;
+    /* Lever PFR (tp8 loop P146): a deferred swap's copies go first, gated here (the order of the swaps' copies is the order of
+     * the swaps), and this swap defers only when asked for (prb_defer_next, one swap). */
+    if (!prb_pend_.empty()) RAD_TRY(prb_flush_deferred(ResidencyTable::kPfrOther));
+    const bool defer = prb_defer_next_;
+    prb_defer_next_ = false;
     /* 1. Every `out` unit leaves its slot by a change of address: its host copy never went away. Work issued from here on
      *    reads it in place; work issued before may still read the slot, which the event below orders. */
     std::vector<std::vector<int64_t>> freed(pools_.size());
@@ -2609,6 +2661,7 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
      *    (so this swap's drops and fills are ordered behind that swap's copies whichever stream ran them); the shared stream waits
      *    on this swap's end below. Off: the shared stream, as before. */
     RadStream xs = mover_;
+    if (!defer) {   /* lever PFR: a deferred swap takes its stream, gate and marks in prb_flush_deferred */
     if (prb_own_) {
         if (!prb_stream_) RAD_TRY(rad_stream_create(&prb_stream_, /*high_priority=*/0));
         xs = prb_stream_;
@@ -2617,6 +2670,7 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
     if (!prb_gate_) RAD_TRY(rad_event_create(&prb_gate_));
     RAD_TRY(rad_event_record(prb_gate_, compute_));
     RAD_TRY(rad_event_wait(xs, prb_gate_));
+    }
     /* prefill15 T2 (RADIANCE_PP_PRB_WINDOW): card-local marks only -- the compute stream at the gate, the transfer stream once the
      * gate passed, after each layer's list and after the last; an earlier window not taken is dropped (its events destroyed). */
     PrbWin w2;
@@ -2626,7 +2680,7 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
         if (rad_event_record(e, st) < 0) { rad_event_destroy(e); return nullptr; }
         return e;
     };
-    if (prbw_on_) {
+    if (prbw_on_ && !defer) {   /* lever PFR: a deferred swap has no T2 window (log only) */
         w2.g = w2_mark(compute_);
         w2.c0 = w2_mark(xs);
     }
@@ -2634,19 +2688,19 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
      * only; a backend that cannot make or time them leaves the line unread. */
     if (!prb_t0_ && rad_event_create_local(&prb_t0_) < 0) prb_t0_ = nullptr;
     if (!prb_t1_ && rad_event_create_local(&prb_t1_) < 0) prb_t1_ = nullptr;
-    const bool timed = prb_t0_ && prb_t1_ && rad_event_record(prb_t0_, xs) >= 0;
-    prb_t_live_ = false;
+    const bool timed = !defer && prb_t0_ && prb_t1_ && rad_event_record(prb_t0_, xs) >= 0;
+    if (!defer) prb_t_live_ = false;   /* lever PFR: a deferred swap's line is set at its flush; the last timed one stays readable */
     /* PREFILL round 116 (P143): the compute stream's mark at the gate, so the copy line can say how long the copies waited behind
      * earlier transfer-stream work once the gate had passed (a card-local mark beside the gate's record; nothing waits on it) */
     if (timed && !prb_tg_ && rad_event_create_local(&prb_tg_) < 0) prb_tg_ = nullptr;
-    prb_tg_live_ = timed && prb_tg_ && rad_event_record(prb_tg_, compute_) >= 0;
+    if (!defer) prb_tg_live_ = timed && prb_tg_ && rad_event_record(prb_tg_, compute_) >= 0;
     /* 3. The `in` units into the freed slots of their class, in the order given, one copy list and one event a layer. */
     std::vector<RadCopySeg> segs;
     std::vector<std::pair<int32_t, int64_t>> group;   /* unit, slot */
     int32_t cur = INT32_MIN;
     auto flush = [&]() -> int {
         if (group.empty()) return RAD_OK;
-        RAD_TRY(rad_memcpy_list_async(segs.data(), (int)segs.size(), RAD_COPY_YIELD, xs));
+        if (!defer) RAD_TRY(rad_memcpy_list_async(segs.data(), (int)segs.size(), RAD_COPY_YIELD, xs));
         PrbLayerEv* ev = nullptr;
         for (PrbLayerEv& e : prb_ev_)
             if (!e.live) { ev = &e; break; }
@@ -2655,9 +2709,18 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
             ev = &prb_ev_.back();
             RAD_TRY(rad_event_create(&ev->ev));
         }
+        if (defer) {   /* lever PFR: the list and the record wait for prb_flush_deferred; the slots are published with the event now */
+            PrbPendList pl;
+            pl.layer = cur;
+            pl.segs = segs;
+            pl.ev = (size_t)(ev - prb_ev_.data());
+            prb_pend_.push_back(std::move(pl));
+            ev->pend = true;
+        } else {
         RAD_TRY(rad_event_record(ev->ev, xs));
         res_.stable_record(ev->ev);   /* lever PWD: recorded between passes only; the serial empties every lane's wait memo */
         if (prbw_on_) w2.layers.push_back(PrbWinLayer{ cur, ev->ev, w2_mark(xs) });   /* prefill15 T2 */
+        }
         ev->live = true;
         ev->units.clear();
         for (const auto& g : group) {
@@ -2698,10 +2761,24 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
         ++stats_.promotions;
     }
     RAD_TRY(flush());
+    if (defer) {   /* lever PFR: the rest at the flush (the run phase's first routed read, or the pass's end) */
+        if (!prb_pend_.empty()) {
+            prb_pend_bytes_ += nb;
+            ++pfr_stats_.deferred;
+            res_.pfr_set([this](int why) { return prb_flush_deferred(why); });
+            res_.pfr_pending(true);
+        }
+        for (size_t c = 0; c < freed.size(); ++c)
+            for (int64_t sl : freed[c]) pools_[c].slab.add_free(sl);
+        if (placed) *placed = n;
+        if (bytes) *bytes = nb;
+        return RAD_OK;
+    }
     if (timed && n > 0 && rad_event_record(prb_t1_, xs) >= 0) {
         prb_t_bytes_ = nb;
         prb_t_live_ = true;
         prb_t_pss_ = xs != mover_;
+        prb_t_pfr_ = false;
     }
     /* Lever PSS (R116): the swap's end on its stream; with PSS the shared stream waits on it, so every later transfer (a move into a
      * slot this swap filled or freed, a stage list, a loan's copy) is ordered behind these copies as it is on one stream. Recorded

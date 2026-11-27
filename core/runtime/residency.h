@@ -60,6 +60,17 @@ public:
      * later packet of its stream), so the run phase may skip a further wait on it (issue.cpp, fn4 pp_prb_x bit 1). 0: an ordinary
      * event, every wait put as before. */
     virtual uint64_t stable_serial(RadEvent e) const { (void)e; return 0; }
+
+    /* Lever PFR (tp8 loop P146, fn4 pp_prb_x bit 16384, the leader's): true while the placement holds a bulk swap whose slots are
+     * already published (in transfer, each with its layer's event) but whose copies are not issued yet -- those events are not
+     * recorded, so a wait on one now would order nothing. The run phase calls prb_flush_deferred() before it puts the first wait on
+     * a weight in transfer (Ctx::resolve_weight), before the first op with a weight-table operand (ahead of the stager's copies for
+     * it), before a pass is recorded or played, and at the end of every pass (Ctx::run_step): the copies are then gated on the
+     * compute stream at that point -- behind the pass's token ops and its first layer's attention -- and every reader waits on its
+     * own layer's event as for an undeferred swap. Called on the rank thread that drives this placement. false / 0: none. */
+    enum { kPfrRead = 0, kPfrPassEnd = 1, kPfrOther = 2 };
+    virtual bool prb_deferred() const { return false; }
+    virtual int  prb_flush_deferred(int why) { (void)why; return 0; }
 };
 
 }  /* namespace rad */

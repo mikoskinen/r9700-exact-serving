@@ -1512,9 +1512,11 @@ TEST(pp_prb_x_follows_the_leaders_request_after_arena_hold) {
     for (int v : { 2048, 3451, 3963, 4095 }) CHECK(fn4::check("pp_prb_x", v, &e));   /* + 2048 FRL's armed cone (1403 + 2048 = 3451, + 512 = 3963) */
     for (int v : { 4096, 6011, 8059, 8191 }) CHECK(fn4::check("pp_prb_x", v, &e));   /* PREFILL r115: + 4096 FLH (1915 + 4096 = 6011, 3963 + 4096 = 8059) */
     for (int v : { 8192, 8763, 14203, 16383 }) CHECK(fn4::check("pp_prb_x", v, &e));   /* PREFILL r116: + 8192 PSS (571 + 8192 = 8763, 6011 + 8192 = 14203) */
-    for (int v : { 16384, -1, 32768 }) {
+    for (int v : { 16384, 16955, 25147, 32767 }) CHECK(fn4::check("pp_prb_x", v, &e));   /* PREFILL r117: + 16384 PFR (571 + 16384 = 16955, + 8192 = 25147) */
+    for (int v : { 32768, -1, 65536 }) {
         CHECK(!fn4::check("pp_prb_x", v, &e));
-        CHECK(e.find("pp_prb_x takes 0 (today) .. 16383, bits: 1 (lever PWD") != std::string::npos);
+        CHECK(e.find("pp_prb_x takes 0 (today) .. 32767, bits: 1 (lever PWD") != std::string::npos);
+        CHECK(e.find("16384 (lever PFR on the leader") != std::string::npos);
         CHECK(e.find("8192 (lever PSS: each node's PRB swaps copy on a transfer stream of their own") != std::string::npos);
         CHECK(e.find("4096 (with 64: lever FLH") != std::string::npos);
         CHECK(e.find("32 (lever FPIE on the follower") != std::string::npos);
@@ -1547,7 +1549,10 @@ TEST(pp_prb_x_follows_the_leaders_request_after_arena_hold) {
     CHECK(fn4::request("pp_prb_x", 1, &why));   /* the leader's request path */
     (void)fn4::apply_pending(3, sw);
     CHECK_EQ(fn4::pp_prb_x(), 1);
-    CHECK(!fn4::request("pp_prb_x", 16384, &why));
+    CHECK(!fn4::request("pp_prb_x", 32768, &why));
+    CHECK(fn4::request("pp_prb_x", 16955, &why));   /* PREFILL r117: 571 + PFR (16384, the leader's) */
+    (void)fn4::apply_pending(3, sw);
+    CHECK_EQ(fn4::pp_prb_x() & 16384, 16384);
     CHECK(fn4::request("pp_prb_x", 6011, &why));   /* PREFILL r115: FRL + FLH, the follower's */
     (void)fn4::apply_pending(3, sw);
     CHECK_EQ(fn4::pp_prb_x() & 4096, 4096);

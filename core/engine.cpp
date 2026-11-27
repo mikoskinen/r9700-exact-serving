@@ -5057,10 +5057,17 @@ void Engine::prb_copy_line() {
     pie_acc_.copy_gib += gib;
     /* PREFILL round 116 (QUEUE R116 / P143): + when the copies started, counted from the compute stream's mark at the swap's gate
      * (behind the work issued before the swap: for PEL's leave the prompt's last head) -- late = the transfer stream was still busy */
-    char st[128] = "";
-    if (start >= 0.0f)
-        std::snprintf(st, sizeof st, ", started +%.1f ms after the swap's gate on the compute stream%s", (double)start,
-                      r0.mover.prb_copy_pss() ? " (lever PSS: its own stream)" : "");
+    char st[320] = "";
+    if (start >= 0.0f) {
+        const Mover::PfrStats& pf = r0.mover.pfr_stats();
+        std::snprintf(st, sizeof st, ", started +%.1f ms after the swap's gate on the compute stream%s%s", (double)start,
+                      r0.mover.prb_copy_pss() ? " (lever PSS: its own stream)" : "",
+                      r0.mover.prb_copy_pfr()
+                          ? fmt(" (lever PFR: gated at the next pass's first routed op; rank 0 so far %lld deferred swaps, issued at a "
+                                "read %lld, at a pass's end %lld, before another swap or a tape %lld)",
+                                (long long)pf.deferred, (long long)pf.at_read, (long long)pf.at_pass_end, (long long)pf.at_other).c_str()
+                          : "");
+    }
     RAD_INFO("lever PRB: the %s's copies on rank 0's card: %.1f ms for %s = %.1f GB/s%s (tp8 loop P132)", prb_copy_what_, (double)ms,
              humanb(bytes).c_str(), ms > 0.0f ? (double)bytes / ((double)ms * 1e6) : 0.0, st);
     prb_copy_what_ = nullptr;
@@ -5312,6 +5319,10 @@ int Engine::fel_now() const {
  * (Mover::prb_own_stream, read before every prompt_swap); unset = the shared transfer stream, as before. */
 static bool prb_pss() { return (fn4::pp_prb_x() & 8192) != 0; }
 
+/* Lever PFR (tp8 loop P146, fn4 pp_prb_x bit 16384, the leader's; a follower ignores it): the swap a head release makes (ENTER, PIE's
+ * adopt top-up, PTU) issues its copies at the pass's first routed op (Mover::prb_defer_next, residency.h prb_deferred). */
+static bool prb_pfr() { return (fn4::pp_prb_x() & 16384) != 0; }
+
 int Engine::prb_enter(const RadBatch* b, int64_t ahead, int how) {
     if (tfl_step_ >= 0) RAD_TRY(tfl_tick(true, "before an entry"));   /* lever TFL: the residency PRB's entry expects */
     const uint64_t t0 = rad_mono_ns();
@@ -5359,6 +5370,7 @@ int Engine::prb_enter(const RadBatch* b, int64_t ahead, int how) {
         want_in += (int64_t)in.size();
         int64_t placed = 0, bytes = 0;
         r.mover.prb_own_stream(prb_pss());   /* lever PSS (R116) */
+        r.mover.prb_defer_next(how != 1 && !pp_follower() && prb_pfr());   /* lever PFR (P146): not an idle entry, the leader's */
         RAD_TRY(r.mover.prompt_swap(in, out, &r.heat, &placed, &bytes));
         prbw_note(r, how == 1 ? (pp_follower() ? "idle entry (FPIE)" : "idle entry (PIE)")
                      : how == 2 ? (pp_follower() ? "top-up (FPIE's adopt)" : "top-up (PIE's adopt)") : "enter", b ? b->step : -1);   /* prefill15 T2 */
@@ -5455,6 +5467,7 @@ int Engine::prb_topup() {
         want_in += (int64_t)in.size();
         int64_t placed = 0, bytes = 0;
         r.mover.prb_own_stream(prb_pss());   /* lever PSS (R116) */
+        r.mover.prb_defer_next(!pp_follower() && prb_pfr());   /* lever PFR (P146): the leader's */
         RAD_TRY(r.mover.prompt_swap(in, out, &r.heat, &placed, &bytes));
         prbw_note(r, "top-up (PTU)", -1);   /* prefill15 T2 */
         for (int32_t u : in) if (r.mover.prb_resident(u)) r.prb_in.push_back(u);

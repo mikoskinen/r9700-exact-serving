@@ -402,6 +402,17 @@ public:
     struct PrbwWait { RadEvent res_ev = nullptr, pre = nullptr, post = nullptr; };
     void        prbw_arm(std::vector<RadEvent>* pool) { prbw_pool_ = pool; }
     std::vector<PrbwWait>& prbw_waits() { return prbw_waits_; }
+    /* tp8 loop P146 (PREFILL round 117), diagnostic PTR: RADIANCE_PP_PTRACE=N (1 .. 256; read at every pass, rank 0 only) marks the
+     * first N device ops a pass issues -- a card-local event at the pass's start and one after each op's launch (none inside a
+     * recording) -- on every pass of a step at context 0 with >= 1024 prompt rows and no decode row that is not a pipeline tail
+     * part (a cold prompt's first chunk: its head on a leader, its body pass on a follower, the whole pass on one node). Once the
+     * marks have landed (read without waiting at the next passes) ONE line: the ms from the pass's start to its first routed op
+     * (an op with a weight-table operand) and every marked op that took >= 0.5 ms from the mark before it, by name, with the
+     * stream waits its operands put and whether it held the link. Log only: the same ops, launches, waits and bytes. Tests read
+     * ptrace_lines() / ptrace_last(). */
+    int64_t            ptrace_lines() const { return ptr_lines_; }
+    const std::string& ptrace_last() const { return ptr_last_; }
+    void               ptrace_flush() { ptr_report(true); }   /* tests: drain the streams and print what is pending */
     /* Lever TRB's counts (ctx.h trb_n_): passes, hoisted tables, step tables, waits put, waits not put again, patch kernels,
      * entries, held back; tests read them. */
     const int64_t* trb_counts() const { return trb_n_; }
@@ -936,6 +947,21 @@ private:
     std::vector<RadEvent>* prbw_pool_ = nullptr;         /* prefill15 T2: armed for this pass */
     std::vector<PrbwWait>  prbw_waits_;
     RadEvent               prbw_ev();                    /* a card-local event from the pool (or new), null if none */
+    /* tp8 loop P146 diagnostic PTR (RADIANCE_PP_PTRACE): this pass's marks (ptr_cap_ > 0 while armed), the pending trace of an
+     * earlier pass until its marks land, the event pool */
+    struct PtrMark { rad_op h = RAD_NULL_HANDLE; RadEvent ev = nullptr; int32_t waits = 0; bool hold = false, wtab = false; };
+    struct PtrTrace { int step = -1; int64_t rows = 0; int part = 0; RadEvent e0 = nullptr; std::vector<PtrMark> marks; };
+    int                    ptr_cap_ = 0;
+    PtrTrace               ptr_cur_;
+    std::vector<PtrTrace>  ptr_pend_;
+    std::vector<RadEvent>  ptr_pool_;
+    int64_t                ptr_lines_ = 0;
+    std::string            ptr_last_;
+    RadEvent               ptr_ev();
+    void                   ptr_begin(const RadBatch* b);
+    void                   ptr_mark(rad_op h, int32_t waits, bool hold, bool wtab);
+    void                   ptr_end();
+    void                   ptr_report(bool wait);
     void*                  trb_pt_ = nullptr;            /* the shared WtabPatch (wtab.h), owned */
     int                    trb_pt_lane_ = -1;
     int  trb_flush();                                    /* the shared patch out on its lane's stream, if any */

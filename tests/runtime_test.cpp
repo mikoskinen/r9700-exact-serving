@@ -642,6 +642,175 @@ TEST(a_pending_weight_is_waited_on_by_each_lane_that_reads_it) {
     rad_event_destroy(moving);
 }
 
+/* Lever PFR (tp8 loop P146, residency.h prb_deferred): while the placement holds a deferred swap the run phase issues it (flush)
+ * exactly once, and before the first wait it would put on a weight in transfer: (a) at the first op with a weight-table operand,
+ * before that op's own waits; (b) at a direct weight in transfer, before its wait; (c) at the pass's end when nothing read a moved
+ * weight. Ops before the first such reader run with nothing flushed; nothing deferred = no flush call at all. */
+struct PfrResidency : TableResidency {
+    bool deferred = false;
+    std::vector<std::pair<int, int64_t>> flushes;   /* why, the ctx's stream waits at the flush */
+    const Ctx* ctx = nullptr;
+    bool prb_deferred() const override { return deferred; }
+    int  prb_flush_deferred(int why) override {
+        if (!deferred) return 0;
+        deferred = false;
+        flushes.emplace_back(why, ctx ? ctx->stream_waits() : -1);
+        return 0;
+    }
+};
+TEST(pfr_the_run_phase_flushes_a_deferred_swap_once_before_its_first_wait) {
+    static uint16_t expert_bytes[4][32];
+    Fixture f;
+    rad_weight dw = f.add_weight("blk.0.attn.w", RAD_BF16, 8, 4, g_weight_bytes);
+    rad_weight mw = f.add_weight("blk.0.shexp.w", RAD_BF16, 8, 4, g_weight_bytes);
+    std::vector<rad_weight> w;
+    for (int e = 0; e < 4; ++e)
+        w.push_back(f.add_weight(("blk.0.e" + std::to_string(e)).c_str(), RAD_BF16, 8, 4, expert_bytes[e]));
+    rad_buf x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
+    rad_buf y = f.add_buffer("y", RAD_BF16, 64, 8, 1024);
+    rad_op dense = f.add_op("gemm_nt", "M", { 8192 }, { k_pre }, { "prefill" }, &g_gemm_schema, { dw });
+    rad_op moved = f.add_op("gemm_nt", "M", { 8192 }, { k_pre }, { "prefill" }, &g_gemm_schema, { mw });
+    rad_op moe = f.add_op("moe_gemm", "M", { 8192 }, { k_pre }, { "prefill" }, &g_moe_schema, w);
+    PfrResidency res;
+    res.ctx = &f.ctx;
+    res.slot.assign(f.P.weights.size(), rad::WeightSlot{});
+    res.slot[(size_t)dw].ptr = g_weight_bytes;
+    RadEvent ev = nullptr;
+    CHECK_OK(rad_event_create(&ev));
+    res.slot[(size_t)mw] = rad::WeightSlot{ g_weight_bytes, ev, 1 };
+    for (int e = 0; e < 4; ++e) res.slot[(size_t)w[(size_t)e]] = rad::WeightSlot{ expert_bytes[e], e == 1 ? ev : nullptr, 1 };
+    CHECK_OK(f.start(&res));
+    RadOperand od[3] = { RAD_B(x), RAD_W(dw), RAD_B(y) };
+    RadOperand ov[3] = { RAD_B(x), RAD_W(mw), RAD_B(y) };
+    RadOperand om[3] = { RAD_B(x), RAD_WTAB(w[0], 4), RAD_B(y) };
+    /* nothing deferred: no flush */
+    CHECK_OK(f.step(2048, 1, [&](Ctx& c) {
+        CHECK_OK(c.issue(dense, od, 3, RAD_N_BATCH));
+        CHECK_OK(c.issue(moe, om, 3, RAD_N_BATCH));
+    }));
+    CHECK(res.flushes.empty());
+    /* (a) the first routed op flushes before its table's wait (a new generation of e1: one wait put after the flush) */
+    res.slot[(size_t)w[1]].generation = 2;
+    res.changed = { w[1] };
+    res.deferred = true;
+    int64_t at_dense = -1;
+    const int64_t w0 = f.ctx.stream_waits();
+    CHECK_OK(f.step(2048, 2, [&](Ctx& c) {
+        CHECK_OK(c.issue(dense, od, 3, RAD_N_BATCH));
+        at_dense = (int64_t)res.flushes.size();
+        CHECK_OK(c.issue(moe, om, 3, RAD_N_BATCH));
+        CHECK_OK(c.issue(moe, om, 3, RAD_N_BATCH));
+    }));
+    res.changed.clear();
+    CHECK_EQ(at_dense, (int64_t)0);                        /* the token-op stand-in ran with nothing issued */
+    REQUIRE(res.flushes.size() == 1);
+    CHECK_EQ(res.flushes[0].first, (int)rad::ResidencyTable::kPfrRead);
+    CHECK_EQ(res.flushes[0].second, w0);                   /* before the table's wait */
+    CHECK_EQ(f.ctx.stream_waits(), w0 + 1);                /* then the wait, once */
+    /* (b) a direct weight in transfer flushes before its wait */
+    res.slot[(size_t)mw].generation = 2;
+    res.deferred = true;
+    const int64_t w1 = f.ctx.stream_waits();
+    CHECK_OK(f.step(2048, 3, [&](Ctx& c) {
+        CHECK_OK(c.issue(dense, od, 3, RAD_N_BATCH));
+        CHECK_OK(c.issue(moved, ov, 3, RAD_N_BATCH));
+    }));
+    REQUIRE(res.flushes.size() == 2);
+    CHECK_EQ(res.flushes[1].first, (int)rad::ResidencyTable::kPfrRead);
+    CHECK_EQ(res.flushes[1].second, w1);
+    CHECK_EQ(f.ctx.stream_waits(), w1 + 1);
+    /* (c) a pass that reads no moved weight: at its end */
+    res.deferred = true;
+    CHECK_OK(f.step(2048, 4, [&](Ctx& c) { CHECK_OK(c.issue(dense, od, 3, RAD_N_BATCH)); }));
+    REQUIRE(res.flushes.size() == 3);
+    CHECK_EQ(res.flushes[2].first, (int)rad::ResidencyTable::kPfrPassEnd);
+    CHECK(!res.deferred);
+    f.ctx.shutdown();
+    rad_event_destroy(ev);
+}
+
+/* tp8 loop P146 diagnostic PTR (RADIANCE_PP_PTRACE=N): on rank 0, a pass of a step at context 0 with >= 1024 prompt rows and no
+ * decode row gets a mark at its start and after each of its first N device ops, and ONE line once they land: the first routed op
+ * (a weight-table operand) by index, the ops by name, the waits their operands put. Every other pass (decode, a later chunk, fewer
+ * rows, the env unset) gets none, and the ops issue the same launches, waits and operands either way. */
+TEST(ptrace_marks_a_cold_first_chunks_ops_and_names_its_first_routed_op) {
+    static uint16_t expert_bytes[4][32];
+    Fixture f;
+    rad_weight dw = f.add_weight("token_embd.weight", RAD_BF16, 8, 4, g_weight_bytes);
+    std::vector<rad_weight> w;
+    for (int e = 0; e < 4; ++e)
+        w.push_back(f.add_weight(("blk.0.e" + std::to_string(e)).c_str(), RAD_BF16, 8, 4, expert_bytes[e]));
+    rad_buf x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
+    rad_buf y = f.add_buffer("y", RAD_BF16, 64, 8, 1024);
+    rad_op dense = f.add_op("gemm_nt", "M", { 8192 }, { k_pre }, { "prefill" }, &g_gemm_schema, { dw });
+    rad_op moe = f.add_op("moe_gemm", "M", { 8192 }, { k_pre }, { "prefill" }, &g_moe_schema, w);
+    TableResidency res;
+    res.slot.assign(f.P.weights.size(), rad::WeightSlot{});
+    res.slot[(size_t)dw].ptr = g_weight_bytes;
+    RadEvent moving = nullptr;
+    CHECK_OK(rad_event_create(&moving));
+    for (int e = 0; e < 4; ++e) res.slot[(size_t)w[(size_t)e]] = rad::WeightSlot{ expert_bytes[e], e == 0 ? moving : nullptr, 1 };
+    CHECK_OK(f.start(&res));
+    auto pass = [&](Ctx& c) {
+        RadOperand od[3] = { RAD_B(x), RAD_W(dw), RAD_B(y) };
+        RadOperand om[3] = { RAD_B(x), RAD_WTAB(w[0], 4), RAD_B(y) };
+        CHECK_OK(c.issue(dense, od, 3, RAD_N_BATCH));
+        CHECK_OK(c.issue(dense, od, 3, RAD_N_BATCH));
+        CHECK_OK(c.issue(moe, om, 3, RAD_N_BATCH));
+        CHECK_OK(c.issue(dense, od, 3, RAD_N_BATCH));
+    };
+    REQUIRE(std::getenv("RADIANCE_PP_PTRACE") == nullptr);
+    setenv("RADIANCE_PP_PTRACE_RANK", "1", 1);   /* the fixture's ctx is rank 1 of 2 */
+    f.batch.n_tok_decode = 0;
+    f.batch.max_ctx_len = 0;
+    /* unset: nothing marked, the launches as always */
+    g_rec.clear();
+    CHECK_OK(f.step(2048, 1, pass));
+    f.ctx.ptrace_flush();
+    CHECK_EQ(f.ctx.ptrace_lines(), (int64_t)0);
+    CHECK_EQ(g_rec.size(), (size_t)4);
+    const int64_t waits_off = f.ctx.stream_waits();
+    /* set: the cold first chunk gets one line with the routed op at index 2 and the one wait its table put */
+    setenv("RADIANCE_PP_PTRACE", "3", 1);
+    res.slot[(size_t)w[0]].generation = 2;
+    g_rec.clear();
+    CHECK_OK(f.step(2048, 2, pass));
+    f.ctx.ptrace_flush();
+    CHECK_EQ(f.ctx.ptrace_lines(), (int64_t)1);
+    CHECK_EQ(g_rec.size(), (size_t)4);                          /* the same launches */
+    CHECK_EQ(f.ctx.stream_waits(), waits_off);                 /* the same waits (none: the table resolved at step 1) */
+    const std::string& l = f.ctx.ptrace_last();
+    CHECK(l.find("rank 1 step 2, 2048 rows at context 0") != std::string::npos);
+    CHECK(l.find("3 ops marked") != std::string::npos);          /* N = 3: the 4th op not marked */
+    CHECK(l.find("the first routed op #2") != std::string::npos);
+    CHECK(l.find("stream waits put 0") != std::string::npos);
+    /* not a cold first chunk: context > 0, fewer rows, a decode row -- no line */
+    f.batch.max_ctx_len = 2048;
+    CHECK_OK(f.step(2048, 3, pass));
+    f.batch.max_ctx_len = 0;
+    CHECK_OK(f.step(512, 4, pass));
+    f.batch.n_tok_decode = 1;
+    CHECK_OK(f.step(2048, 5, pass));
+    f.batch.n_tok_decode = 0;
+    f.ctx.ptrace_flush();
+    CHECK_EQ(f.ctx.ptrace_lines(), (int64_t)1);
+    /* a bad value is off */
+    setenv("RADIANCE_PP_PTRACE", "257", 1);
+    CHECK_OK(f.step(2048, 6, pass));
+    f.ctx.ptrace_flush();
+    CHECK_EQ(f.ctx.ptrace_lines(), (int64_t)1);
+    /* another rank than RADIANCE_PP_PTRACE_RANK's: none */
+    setenv("RADIANCE_PP_PTRACE", "3", 1);
+    setenv("RADIANCE_PP_PTRACE_RANK", "0", 1);
+    CHECK_OK(f.step(2048, 7, pass));
+    f.ctx.ptrace_flush();
+    CHECK_EQ(f.ctx.ptrace_lines(), (int64_t)1);
+    unsetenv("RADIANCE_PP_PTRACE");
+    unsetenv("RADIANCE_PP_PTRACE_RANK");
+    f.ctx.shutdown();
+    rad_event_destroy(moving);
+}
+
 /* Lever PWD (PREFILL TEAM 1126 build round 2, fn4 pp_prb_x bit 1): every weight of a unit lever PRB's bulk swap moved names its
  * layer's ONE event, which the mover records only between passes (ResidencyTable::stable_serial nonzero, bumped at each recording).
  * Off (today): one stream wait a weight. On: one wait a lane while the serial stands, every weight still read at its new address;

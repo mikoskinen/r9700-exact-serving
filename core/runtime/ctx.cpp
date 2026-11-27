@@ -163,6 +163,19 @@ void Ctx::shutdown() {
     }
     prof_ring_.clear();
 
+    /* tp8 loop P146 diagnostic PTR: after the syncs above every mark has landed; the last lines, then the events */
+    if (!ptr_pend_.empty()) ptr_report(false);
+    for (PtrTrace& t : ptr_pend_) {
+        for (const PtrMark& k : t.marks) if (k.ev) rad_event_destroy(k.ev);
+        if (t.e0) rad_event_destroy(t.e0);
+    }
+    ptr_pend_.clear();
+    for (const PtrMark& k : ptr_cur_.marks) if (k.ev) rad_event_destroy(k.ev);
+    if (ptr_cur_.e0) rad_event_destroy(ptr_cur_.e0);
+    ptr_cur_ = PtrTrace{};
+    for (RadEvent e : ptr_pool_) if (e) rad_event_destroy(e);
+    ptr_pool_.clear();
+
     for (RadEvent& e : route_done_)
         if (e) { rad_event_destroy(e); e = nullptr; }
     route_.clear();
@@ -1870,6 +1883,12 @@ int Ctx::run_pass(const RadBatch* b) {
         arch_step_(this, b);
         return RAD_OK;
     }
+    /* Lever PFR (residency.h prb_deferred): a pass recorded, audited or played issues a deferred swap's copies first -- a play
+     * puts its recorded waits and table refreshes as recorded, and a recording must not capture the swap's own records */
+    if (residency_ && residency_->prb_deferred()) {
+        const int fr = residency_->prb_flush_deferred(ResidencyTable::kPfrOther);
+        if (fr < 0) return fr;
+    }
     PassTape* t = nullptr;
     for (PassTape& x : tapes_) if (x.key == key) { t = &x; break; }
 
@@ -1973,10 +1992,17 @@ int Ctx::run_step(const RadBatch* b) {
     }
     kvstream_enter(this, b);
     if (ph_on_) ph_t_[5] = ph_now();
+    ptr_begin(b);   /* tp8 loop P146 diagnostic PTR (RADIANCE_PP_PTRACE; rank 0, a cold prompt's first chunk; log only) */
     {
         const int rc = run_pass(b);
         if (rc < 0 && step_status_ >= 0) step_status_ = rc;
     }
+    /* Lever PFR (residency.h prb_deferred): a pass that read no moved weight leaves the deferred swap's copies to its end */
+    if (residency_ && residency_->prb_deferred()) {
+        const int fr = residency_->prb_flush_deferred(ResidencyTable::kPfrPassEnd);
+        if (fr < 0 && step_status_ >= 0) step_status_ = fr;
+    }
+    ptr_end();
     if (ph_on_) ph_t_[6] = ph_now();
 
     /* Always join lane 1 back into lane 0 before the step ends: the engine syncs only the

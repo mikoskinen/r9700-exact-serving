@@ -291,6 +291,13 @@ public:
         for (RadEvent s : stable_) if (s == e) return stable_serial_;
         return 0;
     }
+    /* Lever PFR (residency.h): the owning mover installs the flush and raises / clears the flag (prompt_swap after
+     * prb_defer_next, Mover::prb_flush_deferred). */
+    bool prb_deferred() const override { return pfr_pending_; }
+    int  prb_flush_deferred(int why) override { return pfr_pending_ && pfr_flush_ ? pfr_flush_(why) : 0; }
+    void pfr_set(std::function<int(int)> f) { pfr_flush_ = std::move(f); }
+    void pfr_pending(bool on) { pfr_pending_ = on; }
+
     void stable_record(RadEvent e) {
         if (!e) return;
         bool have = false;
@@ -312,6 +319,8 @@ private:
     std::vector<uint8_t>    noted_;
     std::vector<RadEvent>   stable_;            /* lever PWD: the pass-stable events (lever PRB's layer events) */
     uint64_t                stable_serial_ = 1;
+    bool                    pfr_pending_ = false;   /* lever PFR: a deferred swap's copies not issued yet */
+    std::function<int(int)> pfr_flush_;
 };
 
 /* ------------------------------------------------------------------ configuration */
@@ -760,6 +769,23 @@ public:
      * this swap's end, so every later move, stage list or loan copy is ordered behind it as today. What it skips: transfer work queued
      * on the shared stream BEFORE the swap (the prefill stager's lists and their compute-progress waits, heat moves) -- none of which
      * writes or reads a slot the swap frees or fills (a unit in flight is never dropped, the stager writes its own ring). */
+    /* Lever PFR (tp8 loop P146, fn4 pp_prb_x bit 16384, the leader's; set by the engine before a head release's swap): the NEXT
+     * prompt_swap does all its bookkeeping at once -- the drops, the slots, every moved weight published in transfer with its
+     * layer's event (Residency::begin_transfer), the counts -- but issues no copy: its gate, its copy lists, its events' records
+     * and its marks wait for prb_flush_deferred, which the run phase calls before the first wait on a weight in transfer or the
+     * first op with a weight-table operand of the next pass (residency.h prb_deferred), before a recorded / played pass, and at
+     * every pass's end; a later prompt_swap or prb_copy_time flushes it first too. Why (START 57, FINDINGS PREFILL NOTE 06:5x): a
+     * swap issued at a head release copies 4.2 GiB a rank at 25.6 GB/s right behind its gate, and the pass's token ops before
+     * layer 0 (in-place host reads: the token embedding from the pinned host pool) wait until the copies end (PF 'pre' 162-164 ms
+     * for a 176-ms ENTER; 34-53 ms for a 50-57-ms top-up): gated at the first routed op instead, the copies start once the token
+     * ops and layer 0's attention ran and the layers wait on their own layer's copies. Same copies, slots, events and bytes;
+     * placement only (rule A). Off: the swap issues its copies at once, as before. */
+    void     prb_defer_next(bool on) { prb_defer_next_ = on; }
+    bool     prb_deferred() const { return !prb_pend_.empty(); }
+    int      prb_flush_deferred(int why);
+    struct PfrStats { int64_t deferred = 0, at_read = 0, at_pass_end = 0, at_other = 0, bytes = 0; };
+    const PfrStats& pfr_stats() const { return pfr_stats_; }
+    bool     prb_copy_pfr() const { return prb_t_pfr_; }   /* the swap prb_copy_time reads was deferred (lever PFR) */
     void     prb_own_stream(bool on) { prb_own_ = on; }
     bool     prb_own_stream() const { return prb_own_; }
     RadStream prb_swap_stream() const { return prb_stream_; }   /* null until a PSS swap made it */
@@ -1151,7 +1177,14 @@ private:
     std::vector<int32_t>  tk_classes_, tk_units_;
     bool                  tk_ready_ = false;
     int64_t               tk_keep_bytes_ = 0;
-    struct PrbLayerEv { RadEvent ev = nullptr; bool live = false; std::vector<int32_t> units; };
+    struct PrbLayerEv { RadEvent ev = nullptr; bool live = false, pend = false; std::vector<int32_t> units; };
+    /* Lever PFR: a deferred swap's copy lists, in order, each with its layer's event (prb_ev_ index) */
+    struct PrbPendList { int32_t layer = -1; std::vector<RadCopySeg> segs; size_t ev = 0; };
+    std::vector<PrbPendList> prb_pend_;
+    int64_t               prb_pend_bytes_ = 0;
+    bool                  prb_defer_next_ = false;
+    bool                  prb_t_pfr_ = false;
+    PfrStats              pfr_stats_;
     std::vector<PrbLayerEv> prb_ev_;
     RadEvent              prb_gate_ = nullptr;
     RadEvent              prb_t0_ = nullptr, prb_t1_ = nullptr;   /* lever PIE: the last swap's copy marks */

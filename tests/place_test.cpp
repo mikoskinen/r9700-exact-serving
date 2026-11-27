@@ -3204,6 +3204,98 @@ TEST(lever_prb_prompt_swap_moves_the_body_in_and_back_by_address) {
     }
 }
 
+/* Lever PFR (tp8 loop P146, Mover::prb_defer_next): a deferred swap does every piece of bookkeeping at once -- the in units resident at
+ * their new slots, each weight published in transfer with its layer's event, the out units pooled, the counts -- and issues no copy:
+ * with the transfer stream drained, the in units' slots do not hold their bytes yet, the residency says prb_deferred(), and
+ * prb_settle does not settle them (their events are not recorded). The run phase's flush (residency()->prb_flush_deferred) issues
+ * the copies: then every unit's bytes are right, the slots disjoint, the copy line reads the swap's bytes and names it deferred, and
+ * settle runs as for any swap. A second swap while one is deferred issues that one first (the order kept); a swap without
+ * prb_defer_next issues at once as before. Ten rounds with compute in flight end in the residency the swaps found. */
+TEST(lever_pfr_a_deferred_swap_publishes_now_and_copies_at_the_flush) {
+    PrbRig r;
+    REQUIRE(r.plan.dynamic);
+    CHECK_OK(r.build());
+    REQUIRE(r.m.prb_keep());
+    const std::vector<uint8_t> before = r.resident();
+    std::vector<int32_t> body_pooled, other_res;
+    for (int32_t u : r.units) {
+        const MoveUnit& mu = r.plan.units[(size_t)u];
+        if (mu.layer < PrbRig::kB && r.m.prb_pooled(u)) body_pooled.push_back(u);
+        if (mu.layer >= PrbRig::kB && r.m.prb_resident(u)) other_res.push_back(u);
+    }
+    REQUIRE(body_pooled.size() >= 2);
+    REQUIRE(other_res.size() >= body_pooled.size());
+    std::vector<int32_t> out(other_res.begin(), other_res.begin() + (ptrdiff_t)body_pooled.size());
+    rad::ResidencyTable* res = r.m.residency();
+    REQUIRE(res != nullptr);
+    CHECK(!res->prb_deferred());
+    auto slot_ok = [&](int32_t u) {
+        return std::memcmp(r.addr(u), r.want[(size_t)u].data(), r.want[(size_t)u].size()) == 0;
+    };
+    for (int k = 0; k < 10; ++k) {
+        r.work.run(r.compute);   /* readers in flight across the swap */
+        int64_t placed = 0, bytes = 0;
+        r.m.prb_defer_next(true);
+        CHECK_OK(r.m.prompt_swap(body_pooled, out, &r.h, &placed, &bytes));
+        CHECK_EQ(placed, (int64_t)body_pooled.size());
+        CHECK_EQ(bytes, (int64_t)body_pooled.size() * (int64_t)MiB);
+        CHECK(r.m.prb_deferred());
+        CHECK(res->prb_deferred());
+        for (int32_t u : body_pooled) CHECK(r.m.prb_resident(u));
+        for (int32_t u : out) CHECK(r.m.prb_pooled(u));
+        for (int32_t u : body_pooled) CHECK(res->lookup(r.plan.units[(size_t)u].weights.front())->ready != nullptr);
+        rad_stream_sync(r.compute);
+        rad_stream_sync(r.m.transfer_stream());
+        int stale = 0;
+        for (int32_t u : body_pooled) stale += slot_ok(u) ? 0 : 1;
+        CHECK(stale > 0);                        /* nothing copied yet: the slots still hold their earlier units' bytes */
+        r.m.prb_settle();                        /* not settled: the events are not recorded */
+        for (int32_t u : body_pooled) CHECK(res->lookup(r.plan.units[(size_t)u].weights.front())->ready != nullptr);
+        CHECK(r.m.prb_deferred());
+        CHECK_OK(res->prb_flush_deferred(rad::ResidencyTable::kPfrRead));
+        CHECK(!r.m.prb_deferred());
+        CHECK(!res->prb_deferred());
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+        {
+            float ms = -1.0f;
+            int64_t cb = -1;
+            int got = 0;
+            for (Deadline dl; !dl.passed() && got == 0;) got = r.m.prb_copy_time(&ms, &cb, nullptr);
+            CHECK_EQ(got, 1);
+            CHECK_EQ(cb, bytes);
+            CHECK(r.m.prb_copy_pfr());
+        }
+        r.m.prb_settle();
+        for (int32_t u : body_pooled) CHECK(res->lookup(r.plan.units[(size_t)u].weights.front())->ready == nullptr);
+        /* back: deferred, then a second (undeferred) swap before any flush issues the deferred one first */
+        r.work.run(r.compute);
+        const size_t half = out.size() / 2;
+        std::vector<int32_t> back1(out.begin(), out.begin() + (ptrdiff_t)half), drop1(body_pooled.begin(), body_pooled.begin() + (ptrdiff_t)half);
+        std::vector<int32_t> back2(out.begin() + (ptrdiff_t)half, out.end()), drop2(body_pooled.begin() + (ptrdiff_t)half, body_pooled.end());
+        r.m.prb_defer_next(true);
+        CHECK_OK(r.m.prompt_swap(back1, drop1, &r.h, &placed, &bytes));
+        CHECK_EQ(placed, (int64_t)back1.size());
+        CHECK(r.m.prb_deferred());
+        CHECK_OK(r.m.prompt_swap(back2, drop2, &r.h, &placed, &bytes));   /* not deferred: issues the first one, then its own */
+        CHECK_EQ(placed, (int64_t)back2.size());
+        CHECK(!r.m.prb_deferred());
+        CHECK(!r.m.prb_copy_pfr());
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+        r.m.prb_settle();
+        CHECK(r.resident() == before);   /* the residency the swaps found */
+    }
+    const Mover::PfrStats& st = r.m.pfr_stats();
+    CHECK_EQ(st.deferred, (int64_t)20);
+    CHECK_EQ(st.at_read, (int64_t)10);
+    CHECK_EQ(st.at_other, (int64_t)10);
+    CHECK_EQ(st.at_pass_end, (int64_t)0);
+    /* a flush with nothing deferred is a no-op */
+    CHECK_OK(res->prb_flush_deferred(rad::ResidencyTable::kPfrPassEnd));
+    CHECK_EQ(r.m.pfr_stats().at_pass_end, (int64_t)0);
+}
+
 /* PREFILL round 116 (QUEUE R116 / P143): the PRB copy line's start -- card ms from the compute stream's mark at a swap's gate to its
  * copies' start on the transfer stream. A swap on an idle transfer stream starts at its gate (~0); one queued behind earlier transfer
  * work starts that work's length later. Marks only: the same units move, with the same bytes, either way. */
