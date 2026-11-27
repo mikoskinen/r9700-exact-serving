@@ -73,6 +73,11 @@ struct GgWkArgs {
     int h_al;
     int fpp;                             /* PRO 1: lever FPP's prologue (GgWkFold pro 3; gg_fold_norm_rows) */
     int tl;                              /* round 30 bench: gg_wk3_kernel's block stamps (R4D_WK3_TL) */
+    /* Lever DHX's XGS (DRAFTER track 28.11.2026 round 278, bench): the staged activation's group sums of q6_K's chain init, precomputed
+     * once a call (gg_xgs_kernel, the stock expression) as [K / 16 groups][xgs_ld rows] f32 a weight's input; read by the AB 2048
+     * instances instead of each block summing its staged chunks. */
+    const float* xgs[2];
+    int xgs_ld;
 };
 
 /* Lever FPP (DRAFTER track 20.11.2026 round 33): fold a's norm prologue (PRO 1) with RB rows' loads in flight at once. The old loop
@@ -764,6 +769,12 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) { R4D_IKA_ENTRY
      * (rule A). PRO 0 only (the folds keep the stock staging); not with the AB ablations 1 / 2 / 4. */
     constexpr bool HS = (AB & 1024) != 0;
     static_assert(!HS || (PRO == 0 && (AB & 7) == 0), "gg_wk3_kernel: HSS is PRO 0 without the staging ablations");
+    /* Lever DHX's XGS (round 278, AB bit 2048): the group sums of each staged slab come from A.xgs (gg_xgs_kernel's, the same f32 as the
+     * stock staging's sum, DPP fold and XGK product) -- a thread loads NXG of the block's XGE sums a slab ahead with its x chunks and
+     * stores them at the stock LDS places (flat f = 256 i + tid = g BM + run BMr + row): the same values, the same reads and WMMAs, so
+     * every output is the stock form's (rule A). PRO 0, no HSS / staging ablations, q6_K (XG 16) only. */
+    constexpr bool XS = (AB & 2048) != 0;
+    static_assert(!XS || (PRO == 0 && !HS && (AB & 7) == 0 && W::XG == 16), "gg_wk3_kernel: XGS is q6_K PRO 0 with the stock staging");
     extern __shared__ __attribute__((aligned(16))) uint8_t gg_smem[];
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int kp = __builtin_amdgcn_readfirstlane(wave / NS), ns = __builtin_amdgcn_readfirstlane(wave % NS);
@@ -809,6 +820,18 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) { R4D_IKA_ENTRY
     }
     }
     r4d_u32x4 xr[NX];
+    /* XGS: sum f = 256 i + tid of the block's XGE = g BM + run BMr + row (the stock xgo of its chunk pair); its slab-0 source */
+    constexpr int NXG = XS ? (XGE + 255) / 256 : 1;
+    const float* xgsp[NXG];
+    float gs[NXG];
+    if constexpr (XS) {
+#pragma unroll
+        for (int i = 0; i < NXG; ++i) {
+            const int f = min(256 * i + tid, XGE - 1), g = f / BM, rr = f - g * BM, run = rr / BMr, row = rr - run * BMr;
+            xgsp[i] = A.xgs[mi] + ((long long)run * SW * (kWmS / 16) + g) * A.xgs_ld + min(r0 + row, r1 - 1);
+            gs[i] = 0.0f;
+        }
+    }
     /* PRO 1: the norm scale of each live row (gg_wk_kernel's prologue over up to 16 NM rows); the gain's octets a run */
     __shared__ float s_ws[PRO == 1 ? 16 * NM : 1][8], s_sc[PRO == 1 ? 16 * NM : 1];
     float4 gq[PRO == 1 ? KP : 1][2];
@@ -819,6 +842,10 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) { R4D_IKA_ENTRY
         xt = t;
 #pragma unroll
         for (int i = 0; i < NX; ++i) xr[i] = *(gg_gu128)(const void*)(xsrc[i] + t * kWmS);
+        if constexpr (XS) {
+#pragma unroll
+            for (int i = 0; i < NXG; ++i) gs[i] = *(const __attribute__((address_space(1))) float*)(const void*)(xgsp[i] + (long long)t * (kWmS / 16) * A.xgs_ld);
+        }
         if constexpr (PRO == 2) {
 #pragma unroll
             for (int i = 0; i < NX; ++i) xu[i] = *(gg_gu128)(const void*)(xsrc[i] + A.K + t * kWmS);
@@ -879,7 +906,7 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) { R4D_IKA_ENTRY
                 }
             }
             *(r4d_u32x4*)(void*)(Xs + xdo[i]) = xr[i];
-            if constexpr (W::XG > 0) {
+            if constexpr (W::XG > 0 && !XS) {
                 float sm = 0.0f;
 #pragma unroll
                 for (int k = 0; k < 4; ++k) sm += bf16w_lo(xr[i][k]) + bf16w_hi(xr[i][k]);
@@ -888,6 +915,11 @@ __global__ __launch_bounds__(256) void gg_wk3_kernel(GgWkArgs A) { R4D_IKA_ENTRY
                     sm += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(sm), 0x4E, 0xF, 0xF, false));
                 Xg[xgo[i]] = W::XGK * sm;
             }
+        }
+        if constexpr (XS) {
+#pragma unroll
+            for (int i = 0; i < NXG; ++i)
+                if (XGE % 256 == 0 || 256 * i + tid < XGE) Xg[256 * i + tid] = gs[i];
         }
     };
     const uint16_t* xa = Xs + (kp * BMr + c16) * kWmXP;
@@ -1482,10 +1514,43 @@ bool r4d_gg_wk_cif_for(int ty, long long K) { return ty == GG_Q6_K && K >= 1024 
 
 /* G2's launch (code bit 21, M 17..48, no fold): NM = ceil(M / 16) row tiles in one block row, KP = P / 2 (a run owns <= 2 parts),
  * NT = 2 column tiles a wave at NM 2 where the partials fit 64 KiB (they reuse the staging), else 1 (NM 3; bit 22: always 1). */
+/* Lever DHX's XGS (DRAFTER track 28.11.2026 round 278, bench): q6_K's chain-init group sums of x [M, K] once a call -- out[a ld + m]
+ * = XGK x (s0 + s1), s0 / s1 the two 8-value chunks of group a (values 16 a .. 16 a + 15 of row m) summed as gg_wk3_kernel's xstore
+ * sums a staged chunk (from +0.0f, (lo + hi) a word in order) and folded as its DPP add folds them (the even lane's own chunk first):
+ * the same f32 the stock staging stores in LDS. */
+__global__ __launch_bounds__(256) void gg_xgs_kernel(const uint16_t* x, long long x_ld, int M, int ng, float* out, int ld) { R4D_IKA_ENTRY();
+    const int idx = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    if (idx >= ng * M) return;
+    const int m = idx % M, a = idx / M;
+    const uint16_t* p = x + (long long)m * x_ld + 16LL * a;
+    const r4d_u32x4 c0 = *(gg_gu128)(const void*)p, c1 = *(gg_gu128)(const void*)(p + 8);
+    float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) s0 += bf16w_lo(c0[k]) + bf16w_hi(c0[k]);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) s1 += bf16w_lo(c1[k]) + bf16w_hi(c1[k]);
+    s0 += s1;
+    out[(long long)a * ld + m] = Wq<GG_Q6_K>::XGK * s0;
+}
 template <int T, int CI = 0>   /* CI 512 (lever CIF, round 196): q6_K's chain-init-free instances (AB bit 512), no bench ablation */
 static int gg_launch_wk3_t(RadStream s, int kp, int nmt, int nt, bool f32out, int pro, bool dp2, const GgWkArgs& A, dim3 grid,
-                           unsigned lds, int abo = -1, bool il = false, bool hs = false) {   /* abo 0 (round 42 bench): the stock kernel whatever R4D_WK3_AB says */
+                           unsigned lds, int abo = -1, bool il = false, bool hs = false, bool xs = false) {   /* abo 0 (round 42 bench): the stock kernel whatever R4D_WK3_AB says */
     static_assert(CI == 0 || (CI == 512 && T == GG_Q6_K), "gg_launch_wk3_t: CIF is q6_K's");
+    /* lever DHX's XGS (round 278, bench): the q6_K IL-B instances whose group sums come from A.xgs (AB 2048); no instance -> decline */
+    if (xs) {
+        if constexpr (T == GG_Q6_K && CI == 0) {
+            if (!il || pro || f32out || hs) return R4D_WK_DECLINE;
+#define GG_WK3_XGS(KPV, NMV, NTV, DPV)                                                                                   \
+            if (kp == KPV && nmt == NMV && nt == NTV && (DPV == 2) == dp2)                                                \
+                return R4D_EMIT(s, (gg_wk3_kernel<T, KPV, NMV, NTV, uint16_t, 0, DPV, 384 | 2048>), grid, dim3(256), lds, A);
+            GG_WK3_XGS(4, 3, 1, 1) GG_WK3_XGS(4, 2, 1, 1) GG_WK3_XGS(4, 3, 1, 2) GG_WK3_XGS(4, 2, 1, 2)
+            GG_WK3_XGS(4, 2, 2, 1) GG_WK3_XGS(4, 2, 2, 2) GG_WK3_XGS(2, 3, 1, 1) GG_WK3_XGS(2, 2, 1, 1)
+            GG_WK3_XGS(1, 2, 1, 1) GG_WK3_XGS(1, 3, 1, 1) GG_WK3_XGS(1, 4, 1, 1) GG_WK3_XGS(1, 2, 1, 2) GG_WK3_XGS(1, 3, 1, 2)
+            GG_WK3_XGS(1, 2, 2, 1) GG_WK3_XGS(1, 2, 2, 2)
+#undef GG_WK3_XGS
+        }
+        return R4D_WK_DECLINE;
+    }
     /* lever HSS (round 195): the half-slab instances of the IL-B forms (hs: il, no fold, the switch on) */
     if (hs && il && !pro) {
 #define GG_WK3_HSI(KPV, NMV, NTV, DPV)                                                                                   \
@@ -1783,7 +1848,38 @@ static int gg_wk3_run(RadStream s, int code, int ty, bool f32out, int nm, const 
     const int hsm = il && !pro ? r4d_gg_wk3_hss_get() : 0;
     const int hcl = ty == GG_Q8_0 ? 8 : kp == 4 ? 1 : kp == 1 && nmt == 2 ? 2 : kp == 1 && nmt == 3 ? 4 : 0;
     const bool hs = hsm > 0 && (hsm & hcl) != 0;
-    switch (ty) {
+    /* lever DHX's XGS (round 278, bench env R4D_WK3_XGS: 1 = the sums kernel before every IL q6_K call, 2 = only when the input / M /
+     * K / N0 key changes (a chain over one input: the GEMM alone)); M <= 64, K <= 6144, no fold, no HSS, no CIF, bf16 out */
+    static const int xgsm = [] { const char* e = std::getenv("R4D_WK3_XGS"); const int v = e ? std::atoi(e) : 0;
+                                 if (v) std::fprintf(stderr, "libr4d: gg_wk3 XGS bench mode %d (q6_K IL group sums precomputed)\n", v); return v; }();
+    bool xs = false;
+    if (xgsm && il && !pro && !hs && !f32out && ty == GG_Q6_K && !r4d_gg_wk_cif_for(ty, K) && M <= 64 && K / 16 <= 384) {
+        static float* xb = nullptr;
+        static long long key[7] = {};
+        if (!xb && hipMalloc((void**)&xb, (size_t)2 * 64 * 384 * 4) != hipSuccess) xb = nullptr;
+        if (xb) {
+            const int ng = (int)(K / 16);
+            const bool same = nm == 1 || (xd[1] == xd[0] && x_ld[1] == x_ld[0]);
+            const long long k2[7] = { (long long)(uintptr_t)xd[0], (long long)(uintptr_t)(nm > 1 ? xd[1] : xd[0]), x_ld[0], nm > 1 ? x_ld[1] : x_ld[0], M, K, Nv[0] };
+            const bool fresh = xgsm != 2 || std::memcmp(key, k2, sizeof key) != 0;
+            int prc = RAD_OK;
+            for (int i = 0; i < (same ? 1 : 2) && fresh; ++i)
+                prc |= R4D_EMIT(s, gg_xgs_kernel, dim3((unsigned)((ng * M + 255) / 256)), dim3(256), 0, xd[i], x_ld[i], (int)M, ng, xb + (size_t)i * 64 * 384, 64);
+            if (prc == RAD_OK) {
+                std::memcpy(key, k2, sizeof key);
+                A.xgs[0] = xb; A.xgs[1] = same ? xb : xb + (size_t)64 * 384; A.xgs_ld = 64;
+                xs = true;
+            }
+        }
+    }
+    rc = R4D_WK_DECLINE;
+    if (xs) {
+        rc = gg_launch_wk3_t<GG_Q6_K>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, true, false, true);
+        static std::atomic<int> warned{0};
+        if (rc == R4D_WK_DECLINE && !warned.exchange(1))
+            std::fprintf(stderr, "libr4d: XGS: no instance for kp %d nmt %d nt %d dp %d (stock launch)\n", kp, nmt, nt, dp2 ? 2 : 1);
+    }
+    if (rc == R4D_WK_DECLINE) switch (ty) {
     case GG_Q8_0: rc = gg_launch_wk3_t<GG_Q8_0>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0, hs); break;
     case GG_Q6_K: rc = r4d_gg_wk_cif_for(ty, K) ? gg_launch_wk3_t<GG_Q6_K, 512>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0, hs)   /* lever CIF */
                                                : gg_launch_wk3_t<GG_Q6_K>(s, kp, nmt, nt, f32out, pro, dp2, A, grid, lds, -1, il != 0, hs); break;
