@@ -16,6 +16,7 @@
 #include "place/stager.h"
 #include "place/planner.h"
 #include "place/prb_pie.h"
+#include "place/fsb_pick.h"   /* tp8 loop D171 (lever FSB) */
 
 #include <dirent.h>
 #include <unistd.h>
@@ -3299,6 +3300,111 @@ TEST(lever_pfr_a_deferred_swap_publishes_now_and_copies_at_the_flush) {
 /* PREFILL round 116 (QUEUE R116 / P143): the PRB copy line's start -- card ms from the compute stream's mark at a swap's gate to its
  * copies' start on the transfer stream. A swap on an idle transfer stream starts at its gate (~0); one queued behind earlier transfer
  * work starts that work's length later. Marks only: the same units move, with the same bytes, either way. */
+/* Lever FSB (tp8 loop D171, DECODE round 135, Mover::fsb_swap / fsb_publish / fsb_settle + place/fsb_pick.h): behind a BG body's segment
+ * the next segment's pooled units are copied into the slots of the passed layers' coldest residents. The pick takes the next segment's
+ * pooled units only (up to the budget) and as many victims of their class from the passed layers only; the swap drops the victims to
+ * their host copies at once and copies the picked units in behind the compute stream, but leaves them PUBLISHED AT THEIR HOST COPIES and
+ * in flight (busy, neither resident nor pooled: no other path takes them) until fsb_publish -- so a reader issued between reads the
+ * right bytes in place and waits on nothing; prb_settle / fsb_settle before the publish change nothing; the publish puts each unit at
+ * its slot (settled where the copy landed, else in transfer with its layer's event, settled by fsb_settle once it passed); a
+ * prompt_swap naming an in-flight unit skips it. Twenty rounds, the body walking forward and back, compute in flight across every
+ * swap: every unit's bytes are its own wherever it is published, no two share a byte, the resident count never changes, and nothing
+ * stays in flight. */
+TEST(lever_fsb_copies_the_next_segment_in_and_publishes_it_only_before_that_segment) {
+    PrbRig r;
+    REQUIRE(r.plan.dynamic);
+    CHECK_OK(r.build());
+    REQUIRE(r.m.prb_keep());
+    CHECK(r.bytes_ok());
+    rad::ResidencyTable* res = r.m.residency();
+    REQUIRE(res != nullptr);
+    auto host_addr = [&](int32_t u) {   /* the unit's published address is its host copy (not a slab slot) */
+        const MoveUnit& mu = r.plan.units[(size_t)u];
+        const rad::WeightSlot* ws = res->lookup(mu.weights.front());
+        return ws && r.h.tier(u) == Tier::HostPinned && ws->ready == nullptr;
+    };
+    auto n_res = [&]() { int n = 0; for (int32_t u : r.units) n += r.h.tier(u) == Tier::VRAM ? 1 : 0; return n; };
+    const int res0 = n_res();
+    /* the pick: layers [0, 2) passed, the next segment [2, 3), a budget of 3 */
+    {
+        const FsbPick pk = fsb_pick(r.plan, r.m, r.h, 0, 2, 2, 3, 3);
+        REQUIRE(!pk.in.empty());
+        CHECK(pk.in.size() <= 3);
+        CHECK_EQ(pk.in.size(), pk.out.size());
+        CHECK(pk.cand >= (int64_t)pk.in.size());
+        for (int32_t u : pk.in) CHECK(r.plan.units[(size_t)u].layer == 2 && r.m.prb_pooled(u));
+        for (int32_t u : pk.out) CHECK(r.plan.units[(size_t)u].layer < 2 && r.m.prb_resident(u));
+        const FsbPick none = fsb_pick(r.plan, r.m, r.h, 0, 2, 2, 3, 0);
+        CHECK(none.in.empty() && none.out.empty());
+    }
+    int64_t total_late = 0, total_landed = 0;
+    for (int k = 0; k < 20; ++k) {
+        /* odd rounds walk back: the body passed [2, 4), the next segment [0, 2) */
+        const bool fwd = (k & 1) == 0;
+        const FsbPick pk = fwd ? fsb_pick(r.plan, r.m, r.h, 0, 2, 2, 4, 4) : fsb_pick(r.plan, r.m, r.h, 2, 4, 0, 2, 4);
+        if (pk.in.empty()) continue;
+        r.work.run(r.compute);   /* readers in flight across the swap */
+        int64_t placed = 0, bytes = 0;
+        CHECK_OK(r.m.fsb_swap(pk.in, pk.out, &r.h, &placed, &bytes));
+        CHECK_EQ(placed, (int64_t)pk.in.size());
+        CHECK_EQ(bytes, placed * (int64_t)MiB);
+        CHECK(r.m.fsb_unpublished());
+        for (int32_t u : pk.in) {
+            CHECK(r.m.fsb_holds(u));
+            CHECK(r.h.busy(u));
+            CHECK(!r.m.prb_pooled(u) && !r.m.prb_resident(u));   /* in flight: no other path takes it */
+            CHECK(host_addr(u));                                 /* still read in place, waiting on nothing */
+        }
+        for (int32_t u : pk.out) CHECK(r.m.prb_pooled(u) && host_addr(u));
+        /* a prompt_swap naming them skips them (no victim, no slot) */
+        {
+            int64_t p2 = 0, b2 = 0;
+            CHECK_OK(r.m.prompt_swap(pk.in, std::vector<int32_t>{}, &r.h, &p2, &b2));
+            CHECK_EQ(p2, 0);
+        }
+        CHECK(r.disjoint());
+        std::vector<char*> at_host;
+        for (int32_t u : pk.in) at_host.push_back(r.addr(u));
+        if (k % 4 == 2) {
+            /* published before the copies are known to have landed: in transfer with their layer's event, settled behind it */
+            int64_t landed = 0, late = 0;
+            CHECK_OK(r.m.fsb_publish(&r.h, &landed, &late));
+            CHECK_EQ(landed + late, placed);
+            total_late += late;
+            total_landed += landed;
+            CHECK(!r.m.fsb_unpublished());
+            CHECK(r.bytes_ok());   /* syncs both streams: every published address holds its unit's bytes */
+            r.m.prb_settle();
+            r.m.fsb_settle(&r.h);
+        } else {
+            CHECK(r.bytes_ok());   /* the readers in between: right bytes in place (both streams drained here) */
+            r.m.prb_settle();      /* PRB's settle and FSB's before the publish change nothing */
+            r.m.fsb_settle(&r.h);
+            for (int32_t u : pk.in) CHECK(r.m.fsb_holds(u) && host_addr(u));
+            int64_t landed = 0, late = 0;
+            CHECK_OK(r.m.fsb_publish(&r.h, &landed, &late));
+            CHECK_EQ(landed, placed);   /* the copies had landed: published settled */
+            CHECK_EQ(late, 0);
+            total_landed += landed;
+        }
+        CHECK(!r.m.fsb_live());
+        for (size_t i = 0; i < pk.in.size(); ++i) CHECK(r.addr(pk.in[i]) != at_host[i]);   /* moved to its slot at the publish */
+        for (int32_t u : pk.in) {
+            CHECK(!r.m.fsb_holds(u));
+            CHECK(!r.h.busy(u));
+            CHECK(r.m.prb_resident(u));
+            CHECK(r.h.tier(u) == Tier::VRAM);
+            CHECK(res->lookup(r.plan.units[(size_t)u].weights.front())->ready == nullptr);
+        }
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+        CHECK_EQ(n_res(), res0);   /* a swap moves residency, never adds or loses a slot */
+    }
+    CHECK(total_landed > 0);
+    fprintf(stderr, "    lever FSB: 20 rounds, %lld units published settled, %lld in transfer\n", (long long)total_landed,
+            (long long)total_late);
+}
+
 TEST(lever_prb_copy_line_says_when_the_copies_started_after_the_gate) {
     PrbRig r;
     REQUIRE(r.plan.dynamic);
@@ -5142,6 +5248,137 @@ TEST(hle_the_leaders_head_stages_only_its_own_layers_and_the_tail_reads_the_same
     CHECK_EQ(h.head_layers, (uint64_t)2);   /* layers 0 and 1 only */
     CHECK(h.l2_home_in_head);
     CHECK_EQ(h.all_layers, (uint64_t)4);    /* the tail stages 2 and 3, as under V */
+}
+
+/* tp8 loop D173 (lever BRL, DECODE round 134): the leader's rung above the span's level arms the stager at a THIRD place (its own,
+ * right above the rung's buffers: Engine::arena_step sets the ring to arena base + arena_brl_off) -- the same set_ring + ring move
+ * as ring_full <-> ring_low. A pass at the third place publishes its layers' pooled units at copies inside that place only, every
+ * unit is home again at its end, and the next pass at the full plan / the span's place moves the ring back; the pool's bytes are
+ * what a unit at a copy holds (the host backend's copies land in their dispatch). Same fixture as the test above. */
+TEST(lever_brl_the_stager_arms_at_a_third_place_and_moves_back) {
+    Fixture f;
+    const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {emb}, false);
+    std::vector<rad_weight> l0, l1;
+    for (int l = 0; l < 2; ++l)
+        for (int e = 0; e < 8; ++e) {
+            const rad_weight w = f.weight("blk." + std::to_string(l) + ".ffn_gate_exps." +
+                                          std::to_string(e) + ".weight", 1 * MiB,
+                                          RAD_ACCESS_CONDITIONAL, l, e);
+            (l ? l1 : l0).push_back(w);
+        }
+    f.op("attn0", {}, false);
+    f.op("moe0", l0, false);
+    f.op("attn1", {}, false);
+    f.op("moe1", l1, false);
+    Config cfg = base_config();
+    cfg.placement = "expert_tiered";
+    cfg.vram_weights_mib = 12;
+    cfg.host_pool_mib = 64;
+    Plan plan;
+    PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+    CHECK_OK(Planner(in).plan(&plan));
+    REQUIRE(plan.dynamic);
+
+    Mover m;
+    MoverConfig mc;
+    CHECK_OK(m.init(f.prog, plan, mc));
+    RadStream compute = nullptr;
+    CHECK_OK(rad_stream_create(&compute, 0));
+    CHECK_OK(m.bind_compute_stream(compute));
+
+    auto pooled_of = [&](const std::vector<rad_weight>& ws) {
+        std::vector<rad_weight> p;
+        for (rad_weight w : ws)
+            if (plan.weight[w].tier == Tier::HostPinned) p.push_back(w);
+        return p;
+    };
+    const std::vector<rad_weight> p0 = pooled_of(l0), p1 = pooled_of(l1);
+    REQUIRE(!p0.empty() && !p1.empty());
+    std::vector<void*> home(f.prog.weights.size(), nullptr);
+    for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w)
+        home[w] = m.residency()->lookup(w)->ptr;
+    std::vector<std::vector<char>> bytes(f.prog.weights.size());
+    for (rad_weight w : p0) bytes[w].assign((const char*)home[w], (const char*)home[w] + 1 * MiB);
+    for (rad_weight w : p1) bytes[w].assign((const char*)home[w], (const char*)home[w] + 1 * MiB);
+
+    const int64_t each = align_up(1 * MiB, RAD_ALIGN_UNIT);
+    const int64_t half = each * 8;
+    /* the full plan's ring, the span's place above it, and the rung's third place above that */
+    std::vector<char> region((size_t)(6 * half));
+    char* const low = region.data() + 2 * half;
+    char* const third = region.data() + 4 * half;
+    auto in_place = [&](const std::vector<rad_weight>& ws, const char* at) {
+        for (rad_weight w : ws) {
+            const char* p = (const char*)m.residency()->lookup(w)->ptr;
+            if (p < at || p >= at + 2 * half) return false;
+        }
+        return true;
+    };
+    auto same_bytes = [&](const std::vector<rad_weight>& ws) {
+        for (rad_weight w : ws) {
+            const char* p = (const char*)m.residency()->lookup(w)->ptr;
+            if (std::memcmp(p, bytes[w].data(), (size_t)(1 * MiB)) != 0) return false;
+        }
+        return true;
+    };
+    auto at_home = [&](const std::vector<rad_weight>& ws) {
+        for (rad_weight w : ws) if (m.residency()->lookup(w)->ptr != home[w]) return false;
+        return true;
+    };
+
+    PrefillStager st;
+    CHECK_OK(st.init(f.prog, plan, &m, region.data(), low, 2 * half, 64));
+    REQUIRE(st.enabled());
+    RadBatch b{};
+    b.n_tok = 128;
+    bool resync = false;
+    const uint64_t sl0 = m.stats().stage_layers;
+    /* full plan -> third place -> span's place -> third place -> full plan: every pass publishes inside its own place only */
+    char* const order[] = { st.ring_full(), third, st.ring_low(), third, st.ring_full() };
+    int n = 0;
+    for (char* at : order) {
+        st.set_ring(at);
+        CHECK_EQ(st.want(), at);
+        CHECK(st.begin_pass(&b));
+        CHECK_OK(st.before_op(0, compute, &resync));
+        CHECK(resync);
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        CHECK(in_place(p0, at));
+        CHECK(in_place(p1, at));
+        CHECK(same_bytes(p0));
+        CHECK(same_bytes(p1));
+        CHECK_OK(st.after_op(0, compute));
+        CHECK_OK(st.before_op(2, compute, &resync));
+        CHECK_OK(st.after_op(2, compute));
+        CHECK_OK(st.before_op(4, compute, &resync));
+        CHECK(at_home(p0));
+        CHECK(in_place(p1, at));
+        CHECK_OK(st.after_op(4, compute));
+        CHECK_OK(st.end_pass(compute));
+        CHECK(at_home(p0));
+        CHECK(at_home(p1));
+        ++n;
+    }
+    CHECK_EQ(n, 5);
+    CHECK_EQ(m.stats().stage_layers, sl0 + 10);
+    CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
+    /* an unarmed pass between (no ring) leaves every unit home, then the third place again */
+    st.set_ring(nullptr);
+    CHECK(!st.begin_pass(&b));
+    CHECK(at_home(p0));
+    CHECK(at_home(p1));
+    st.set_ring(third);
+    CHECK(st.begin_pass(&b));
+    CHECK_OK(st.before_op(0, compute, &resync));
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    CHECK(in_place(p0, third));
+    CHECK(same_bytes(p0));
+    CHECK_OK(st.end_pass(compute));
+    CHECK(at_home(p0));
+    CHECK(at_home(p1));
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    rad_stream_destroy(compute);
 }
 
 /* tp8 loop R106 (RADIANCE_STAGE_LINE): the stager line adds card events only. The same passes with the line off and on

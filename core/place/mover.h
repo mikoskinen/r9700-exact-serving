@@ -758,6 +758,28 @@ public:
     bool     prb_resident(int32_t u) const;
     bool     prb_pooled(int32_t u) const;
     int64_t  prb_keep_bytes() const { return tk_keep_bytes_; }
+    /* ---- lever FSB (tp8 loop D171, DECODE round 135, fn4 pp_xo_skip + 8 x K): a BG body's next segment, copied in behind the segment
+     * just issued and published only before the next one goes out ------------------------------------------------------------
+     *
+     * fsb_swap(in, out), with the rank parked between passes: every unit of `out` (resident in a budgeted slot, settled, not busy) drops
+     * to its host copy at once, as in prompt_swap (work issued from here on reads it in place; work issued before may still read the
+     * slot, which the gate orders); the transfer stream waits for everything issued so far on the compute stream and copies the units of
+     * `in` (pooled, settled, not busy) into the freed slots of their class in the order given, one copy list and one event a layer.
+     * UNLIKE prompt_swap the `in` units stay published at their host copies -- work issued meanwhile reads them in place and waits on
+     * nothing -- and count as in flight (Mover::unit_in_flight, HeatEngine::busy) until fsb_publish().
+     * fsb_publish(): every copied unit not yet published goes to its slot -- settled if its layer's copy has landed, else in transfer
+     * with its layer's event (Residency::begin_transfer: the first kernel reading it waits for its own layer's bytes).
+     * fsb_settle(): settles the units of every published layer whose copy has passed and hands them back (not busy, not in flight).
+     * Placement only: a GEMM reads the same bytes at another address; nothing is written into a pool slot. RAD_E_STATE unless the
+     * trunk classes keep host copies (prb_keep). */
+    int      fsb_swap(const std::vector<int32_t>& in, const std::vector<int32_t>& out, HeatEngine* heat, int64_t* placed,
+                      int64_t* bytes);
+    int      fsb_publish(HeatEngine* heat, int64_t* landed, int64_t* inflight);
+    void     fsb_settle(HeatEngine* heat);
+    bool     fsb_unpublished() const { return fsb_unpub_ > 0; }
+    bool     fsb_live() const { return fsb_live_ > 0; }
+    /* whether unit u is one of FSB's copies not yet handed back (published or not) */
+    bool     fsb_holds(int32_t u) const { return (size_t)u < fsb_slot_.size() && fsb_slot_[(size_t)u] >= 0; }
     /* Lever PIE's copy line (tp8 loop P132): the last prompt_swap's copies timed on the transfer stream (a mark after
      * the gate's wait, one after the last copy list) with their bytes. 1 once per swap that copied something, when both
      * marks have passed and the backend timed them (-1 once if it could not time them); a later swap before the read
@@ -1201,6 +1223,13 @@ private:
     bool                  prbw_ready_ = false;
     PrbWin                prbw_;
     std::vector<RadEvent> prb_pending_;   /* a unit's PRB copy event until prb_settle saw it pass (republish keeps it) */
+    /* Lever FSB (tp8 loop D171): the copy lists' layer events (a pool, reused once handed back), each with its units, and each copied
+     * unit's slot until fsb_publish (-1: not FSB's); the number of layer entries not yet published / not yet handed back. */
+    struct FsbLayerEv { RadEvent ev = nullptr; bool live = false, published = false; std::vector<int32_t> units; };
+    std::vector<FsbLayerEv> fsb_ev_;
+    std::vector<int64_t>    fsb_slot_;
+    RadEvent                fsb_gate_ = nullptr;
+    int64_t                 fsb_unpub_ = 0, fsb_live_ = 0;
     /* Lever Z0-W (draft_w_setup). */
     struct DwStretch { char* dev = nullptr; int64_t bytes = 0; void* host = nullptr; };
     std::vector<DwStretch> dw_;

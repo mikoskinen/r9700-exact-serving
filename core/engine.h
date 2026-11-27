@@ -1398,6 +1398,10 @@ private:
      * full plan (log only). */
     std::vector<int64_t> arena_brp_rows_;
     int64_t brp_passes_ = 0, brp_full_ = 0;
+    /* tp8 loop D173 (lever BRL, the same variable on the LEADER + fn4 arena_hold + 200000): the rungs a leader step may NOT take
+     * (those whose stager place does not fit on some rank), and the leader's lone multi-prompt steps that ran at a rung (log only). */
+    std::vector<int64_t> arena_brl_skip_;
+    int64_t brl_steps_ = 0, brl_full_ = 0;
     /* The follower's level for a pass of `need` rows: arena_level's rule over every level but lever BRP's rungs, which a pass
      * takes only when `brp_ok` (a split pass the stager does not arm) and fn4 arena_hold carries + 100000 (tp8 loop D172). */
     int  fol_level(int64_t need, bool brp_ok) const;
@@ -1408,6 +1412,16 @@ private:
      * passes whose level reached the held ring (the stager withdrew its held places first). */
     int64_t fsa_passes_ = 0, fsa_segs_ = 0, fsa_level_drops_ = 0, fsa_seq_ = 0, fsa_last_id_ = 0;
     int64_t fsa_multi_unarmed_ = 0;   /* tp8 loop D160 (lever FS1): split passes of 2+ prompts left unarmed under stage_noyield + 32 */
+    /* tp8 loop D171 (lever FSB, fn4 pp_xo_skip + 8 x K, DECODE round 135): behind segment k of a BG newcomer body (every rank
+     * parked), up to `budget` pooled units a rank of the next segment's layers [l0, l1) go into the slots of as many resident units of
+     * the layers the body has passed [h, done) (place/fsb_pick.h, Mover::fsb_swap); fsb_publish_all() publishes them right before
+     * the next segment goes out. Rank 0's counters for the follower's FSB line (fola_line): gaps swapped, units copied in and their
+     * bytes, pooled candidates, units landed / still in flight when published, units left pooled for want of a victim. */
+    int  fsb_issue(int32_t h, int32_t done, int32_t l0, int32_t l1, int64_t budget);
+    int  fsb_publish_all();
+    int64_t fsb_gaps_ = 0, fsb_in_ = 0, fsb_bytes_ = 0, fsb_cand_ = 0, fsb_landed_ = 0, fsb_late_ = 0, fsb_short_ = 0;
+    int64_t fsb_in_all_ = 0;   /* every rank's units copied in */
+    int64_t fsb_nopass_ = 0;   /* + 128 (swap at the gap's first pass): gaps no pass ran in, nothing swapped */
     /* lever FSA: the last armed segment's time (0: never); within the hold after it (fn4 arena_hold's, else today's) arena_tick
      * regrows the loan only to lever SA's (arena_lent_sa at the span's level), so the next newcomer's body takes nothing back */
     uint64_t fsa_last_ns_ = 0;
@@ -1419,6 +1433,11 @@ private:
     int  fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id = 0, bool fsa_more = false,
                         int32_t fsa_seg_first = INT32_MIN, bool brp_ok = false);
     void fola_line(const char* when);
+    /* tp8 loop D171 (lever FSB): its counters line (once it swapped, or `always`); the follower prints it with FAL's line and at every
+     * change of fn4 pp_xo_skip that turns FSB on, off or to another budget (the arms of an in-process A/B), so a reader can difference
+     * consecutive lines by arm; fsb_sw_seen_ = the value last seen (-1: none yet) */
+    void fsb_line(const char* when, bool always = false);
+    int  fsb_sw_seen_ = -1;
     /* Lever Z0-A (RADIANCE_DS41_ARENA_DECODE_ROWS as a list, fn4 arena_d0): the largest decode rung declared
      * (the one today's decode and verify steps take), how many were accepted, and the switch. */
     int64_t          arena_dec_max_ = 0;

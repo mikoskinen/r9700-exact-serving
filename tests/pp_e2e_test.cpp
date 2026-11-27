@@ -3156,6 +3156,90 @@ TEST(d163_follower_arena_rungs_are_the_followers_own_and_serve_one_process_token
     }
 }
 
+/* tp8 loop D171 (lever FSB, fn4 pp_xo_skip + 8 x K, DECODE round 135): a pipeline follower's BG body run in segments copies the next
+ * segment's pooled units in behind each segment it issues and publishes them before the next one goes out. The llama stand-in has no
+ * expert slab (lever PRB stays off on it, so the follower's FSB path returns before any pick): the claims here are the wiring and the
+ * answers -- POST pp_xo_skip 72 / 33 / 127 / 160 / 233 (+ 128: at the gap's first pass) taken on both nodes (GET reports it on the
+ * leader and in the follower's peer switches), 256 refused naming lever FSB, and at W(1,3) 1 / 2 / 3 lanes and W(2,4) 2 lanes (split passes on the follower, its FAL 3 and RADIANCE_PP_PRB=1
+ * asked) the lane set is one process's tokens; the KL recordings at 2 and 3 lanes with RADIANCE_PP_XO_SKIP=72 on both nodes (the start
+ * form) are one process's. The swap's own claims are place_test's (lever_fsb_copies_the_next_segment_in_and_publishes_it_only_before_
+ * that_segment); cards: the follower's 'lever FSB' line, a1x / loadid32 / cold texts. */
+TEST(d171_fsb_is_both_nodes_switch_and_serves_one_process_tokens) {
+    REQUIRE(world().ok);
+    tiny::TempDir d("pp_fsb");
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", { "--max-num-seqs", "6" }));
+        ref = lane_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    const std::vector<std::string> senv = cat(kSplitEnv, { "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_PREFILL=1" });
+    struct Arm { int lanes; const char* cut; int v; };
+    for (const Arm a : { Arm{ 1, "1,3", 72 }, Arm{ 2, "1,3", 72 }, Arm{ 3, "1,3", 33 }, Arm{ 2, "2,4", 127 }, Arm{ 2, "1,3", 160 },
+                         Arm{ 3, "1,3", 233 } }) {
+        Serving sv;
+        sv.fenv_more.push_back("RADIANCE_PP_FOL_ARENA=3");
+        sv.fenv_more.push_back("RADIANCE_PP_PRB=1");
+        REQUIRE(sv.start(a.cut, lane_shape(a.lanes), senv));
+        std::string out;
+        Call c;
+        int st = c.send(sv.port, "/admin/fn4", json{ { "pp_xo_skip", a.v } }.dump()) ? c.read(&out) : -1;
+        CHECK_EQ(st, 200);
+        Call c2;
+        st = c2.send(sv.port, "/admin/fn4", json{ { "pp_xo_skip", 256 } }.dump()) ? c2.read(&out) : -1;
+        CHECK_EQ(st, 400);
+        CHECK(out.find("lever FSB, tp8 loop D171") != std::string::npos);
+        const std::vector<std::vector<int32_t>> got = lane_set(sv.port);
+        int differ = 0;
+        for (size_t k = 0; k < ref.size() && k < got.size(); ++k) differ += got[k] != ref[k];
+        CHECK_EQ(got.size(), ref.size());
+        CHECK_EQ(differ, 0);
+        Call g;
+        bool rep = false;
+        if (g.send(sv.port, "/admin/fn4", "")) {
+            st = g.read(&out);
+            const json j = json::parse(out, nullptr, false);
+            rep = st == 200 && j.is_object() && j["switches"].value("pp_xo_skip", -9) == a.v && j.contains("peer") &&
+                  j["peer"].contains("switches") && j["peer"]["switches"].value("pp_xo_skip", -9) == a.v;
+            if (!rep) fprintf(stderr, "    GET /admin/fn4: %d %s\n", st, out.substr(0, 600).c_str());
+        }
+        CHECK(rep);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        const std::string fl = sv.fol.output();
+        CHECK(sv.lead.output().find("pp_xo_skip=" + std::to_string(a.v)) != std::string::npos);   /* the leader applied it */
+        CHECK(fl.find("pp_xo_skip=" + std::to_string(a.v)) != std::string::npos);                /* the follower took it */
+        /* the stand-in swaps nothing; the follower's FSB line is printed once, at the switch's change, with 0 gaps */
+        const std::string fsbl = "(lever FSB, fn4 pp_xo_skip + 8 x K, tp8 loop D171) at fn4 pp_xo_skip 0 -> " + std::to_string(a.v) +
+                                 ": 0 gaps behind BG body segments swapped";
+        CHECK(fl.find(fsbl) != std::string::npos);
+        CHECK(fl.find("tp8 loop D171) over the run") == std::string::npos);   /* no gaps: no line at the end */
+        fprintf(stderr, "    D171 W(%s) %d lane(s), pp_xo_skip %d (FSB %d units a rank a gap), follower FAL 3 + one-layer segments: %d of %zu "
+                "sequences differ from one process\n", a.cut, a.lanes, a.v, 16 * ((a.v % 128) / 8), differ, ref.size());
+    }
+    const std::string rec = record_single(d / "single", { "--max-num-seqs", "6" });
+    REQUIRE(!rec.empty());
+    for (const int lanes : { 2, 3 }) {
+        const std::string out = d / ("pp-" + std::to_string(lanes));
+        const std::vector<std::string> lenv = cat(senv, { "RADIANCE_PP_XO_SKIP=72" });
+        const std::vector<std::string> fenv = cat(lenv, { "RADIANCE_PP_FOL_ARENA=3", "RADIANCE_PP_PRB=1" });
+        const PipeRun pr = record_pipeline(out, "1,3", lenv, lane_shape(lanes), lane_shape(lanes), fenv);
+        if (pr.leader != 0 || pr.follower != 0)
+            fprintf(stderr, "    %d lanes: leader %d, follower %d\n    leader:\n%s\n    follower:\n%s\n", lanes, pr.leader,
+                    pr.follower, tail(pr.llog, 400).c_str(), tail(pr.flog, 400).c_str());
+        CHECK_EQ(pr.leader, 0);
+        CHECK_EQ(pr.follower, 0);
+        std::string why;
+        const bool same = pr.leader == 0 && same_recording(rec, out, &why);
+        fprintf(stderr, "    D171 W(1,3) %d lanes, RADIANCE_PP_XO_SKIP=72 on both nodes, follower FAL 3 + segments: recording %s\n", lanes,
+                same ? "identical" : why.c_str());
+        CHECK(same);
+    }
+}
+
 /* tp8 loop D172 (lever BRP, RADIANCE_PP_ARENA_RUNGS_HIGH at a follower's start + fn4 arena_hold + 100000, DECODE round 134): rungs
  * above the span's shared level that only a follower's SPLIT pass takes (a BG body, a pair of them, a MIXED step in segments), so
  * such a pass keeps the arena above its rung lent instead of the full plan's nothing. The llama stand-in declares no smaller step
@@ -3180,7 +3264,8 @@ TEST(d172_follower_high_rungs_are_the_followers_own_and_serve_one_process_tokens
     const std::string rungs = "RADIANCE_PP_ARENA_RUNGS_HIGH=2560,3072";
     const std::vector<std::string> senv = cat(kSplitEnv, { "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_PREFILL=1" });
     struct Arm { int lanes; const char* cut; bool lead_too; int v; };
-    for (const Arm a : { Arm{ 1, "1,3", false, 100000 }, Arm{ 2, "1,3", true, 100300 }, Arm{ 3, "1,3", false, 100000 },
+    /* tp8 loop D173 (lever BRL): the variable on the leader too (its own rungs, + 200000), 300300 = both levers + ALH 300 ms */
+    for (const Arm a : { Arm{ 1, "1,3", false, 100000 }, Arm{ 2, "1,3", true, 300300 }, Arm{ 3, "1,3", true, 200000 },
                          Arm{ 2, "2,4", false, 100300 } }) {
         Serving sv;
         sv.fenv_more.push_back(rungs);
@@ -3217,12 +3302,13 @@ TEST(d172_follower_high_rungs_are_the_followers_own_and_serve_one_process_tokens
         CHECK(fl.find("RADIANCE_PP_ARENA_RUNGS_HIGH=2560,3072 (lever BRP, tp8 loop D172) has nothing to do here: the arena has one level") !=
               std::string::npos);
         CHECK(fl.find("RADIANCE_PP_ARENA_RUNGS_HIGH=2560,3072 (lever BRP, tp8 loop D172) is a pipeline follower's") == std::string::npos);
-        CHECK_EQ(ll.find("RADIANCE_PP_ARENA_RUNGS_HIGH=2560,3072 (lever BRP, tp8 loop D172) is a pipeline follower's: ignored on the "
-                         "leader") != std::string::npos, a.lead_too);
-        /* (the leader logs POST 160001's refusal, which names lever BRP, and the rendezvous's env lines name the follower's
+        /* tp8 loop D173: the leader takes the variable too (lever BRL), and the stand-in leaves it nothing to do there either;
+         * (the leader logs POST 160001's refusal, which names lever BRP, and the rendezvous's env lines name the follower's
          * variable: only the lever's own start lines are checked here) */
-        if (!a.lead_too) CHECK(ll.find("(lever BRP, tp8 loop D172) is a pipeline follower's") == std::string::npos);
-        CHECK(ll.find("(lever BRP, tp8 loop D172) has nothing to do here") == std::string::npos);
+        CHECK_EQ(ll.find("RADIANCE_PP_ARENA_RUNGS_HIGH=2560,3072 (lever BRP, tp8 loop D172) has nothing to do here: the arena has one level") !=
+                     std::string::npos, a.lead_too);
+        CHECK(ll.find("ignored on") == std::string::npos);
+        CHECK(fl.find("ignored on") == std::string::npos);
         CHECK(fl.find("arena_hold=" + std::to_string(a.v)) != std::string::npos);   /* the follower took it */
         CHECK(fl.find("follower arena (lever BRP") == std::string::npos);           /* no levels: no BRP stop line */
         fprintf(stderr, "    D172 W(%s) %d lane(s), high rungs on the follower%s, arena_hold %d, one-layer segments: %d of %zu sequences "
@@ -3235,7 +3321,9 @@ TEST(d172_follower_high_rungs_are_the_followers_own_and_serve_one_process_tokens
     for (const Rec r : { Rec{ 2, "1,3" }, Rec{ 3, "1,3" }, Rec{ 2, "2,4" } }) {
         const std::string out = d / ("pp-" + std::to_string(r.lanes) + "-" + std::string(r.cut).substr(0, 1));
         const std::vector<std::string> fenv = cat(senv, { rungs, "RADIANCE_PP_FOL_ARENA=3" });
-        const PipeRun pr = record_pipeline(out, r.cut, fenv, lane_shape(r.lanes), lane_shape(r.lanes), senv);
+        /* tp8 loop D173: at 3 lanes the leader carries the rungs too */
+        const std::vector<std::string> lenv = r.lanes == 3 ? cat(senv, { rungs }) : senv;
+        const PipeRun pr = record_pipeline(out, r.cut, fenv, lane_shape(r.lanes), lane_shape(r.lanes), lenv);
         if (pr.leader != 0 || pr.follower != 0)
             fprintf(stderr, "    %d lanes: leader %d, follower %d\n    leader:\n%s\n    follower:\n%s\n", r.lanes, pr.leader,
                     pr.follower, tail(pr.llog, 400).c_str(), tail(pr.flog, 400).c_str());

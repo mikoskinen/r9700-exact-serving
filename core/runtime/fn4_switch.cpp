@@ -634,15 +634,15 @@ int env_arena_hold() {
     return env;
 }
 
-/* tp8 loop D156 (lever XSK, DECODE round 125): RADIANCE_PP_XO_SKIP=0 .. 7 at start (anything else, or unset, is 0 = today; bit 4:
- * tp8 loop D158, DECODE round 127). */
+/* tp8 loop D156 (lever XSK, DECODE round 125): RADIANCE_PP_XO_SKIP=0 .. 127 at start (anything else, or unset, is 0 = today; bit 4:
+ * tp8 loop D158, DECODE round 127; + 8 x K: tp8 loop D171, lever FSB, DECODE round 135). */
 int env_pp_xo_skip() {
     static const int env = [] {
         const char* e = std::getenv("RADIANCE_PP_XO_SKIP");
         if (!e || !*e) return 0;
         char* end = nullptr;
         const long v = std::strtol(e, &end, 10);
-        return end && !*end && v >= 0 && v <= 7 ? (int)v : 0;
+        return end && !*end && v >= 0 && v <= 255 && pp_xo_skip_ok((int)v) ? (int)v : 0;   /* + 8 x K (+ 128): tp8 loop D171 (lever FSB) */
     }();
     return env;
 }
@@ -2499,18 +2499,23 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                             "tp8 loop D151: the activation arena's loan to the expert slab regrows H ms after the last larger step; a "
                             "step whose prompt continues (a follower: a full-plan pass) keeps today's hold; set on both nodes), each "
                             "+ 100000 for lever BRP (tp8 loop D172: a pipeline follower's split pass above the span's shared level takes "
-                            "the smallest RADIANCE_PP_ARENA_RUNGS_HIGH rung that holds it): 100000 .. 160000";
+                            "the smallest RADIANCE_PP_ARENA_RUNGS_HIGH rung that holds it): 100000 .. 160000; + 200000 for lever BRL (tp8 "
+                            "loop D173: a pipeline leader's lone step of 2+ prompts does, the stager's ring at the rung's place): 200000 .. "
+                            "260000; both: 300000 .. 360000";
             return false;
         }
         return true;
     }
     if (i == kPpXoSkip) {          /* tp8 loop D156 XSK: each node's own, read at every prefetch / staging call */
-        if (v < 0 || v > 7) {
+        if (!pp_xo_skip_ok(v)) {
             if (err) *err = "pp_xo_skip takes 0 (today) .. 7, bits: 1 (lever XSK, tp8 loop D156: the in-layer expert staging (lever XO) "
                             "stages nothing: a routed layer's pooled units are read in place, its xo kernels are not launched), 2 (the "
                             "expert prefetch (RADIANCE_XPREFETCH) predicts and copies nothing for the next layer), 4 (tp8 loop D158: XO's "
                             "gate_up copy job ends at the next 64 KiB above the down codes' start, so the bytes after the gate_up region "
-                            "land with it); placement only (rule A); set on both nodes";
+                            "land with it), each + 8 x K, K 1 .. 15 (8 .. 127; lever FSB, tp8 loop D171: a pipeline follower copies up "
+                            "to 16 x K pooled units a rank of a BG body's next segment into slab slots behind the segment it issued; + 128 "
+                            "with K >= 1, 136 .. 255: the swap right before the gap's first other pass, none in a gap without one); "
+                            "placement only (rule A); set on both nodes";
             return false;
         }
         return true;

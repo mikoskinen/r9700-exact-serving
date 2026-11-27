@@ -86,6 +86,8 @@ Mover::~Mover() {
         rad_stream_destroy(prb_stream_);
     }
     if (prb_end_) rad_event_destroy(prb_end_);
+    for (FsbLayerEv& e : fsb_ev_) if (e.ev) rad_event_destroy(e.ev);   /* lever FSB (tp8 loop D171) */
+    if (fsb_gate_) rad_event_destroy(fsb_gate_);
     for (Move& m : moves_) if (m.ev) rad_event_destroy(m.ev);
     for (RadEvent e : qev_) if (e) rad_event_destroy(e);
     for (RadEvent e : lead_) if (e) rad_event_destroy(e);
@@ -231,6 +233,7 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
     prb_pending_.clear();
     if (cfg.trunk_keep && plan.dynamic) {
         prb_pending_.assign(plan.units.size(), nullptr);
+        fsb_slot_.assign(plan.units.size(), -1);   /* lever FSB (tp8 loop D171) */
         const size_t nc = plan.classes.size();
         std::vector<int64_t> trunk(nc, 0), other(nc, 0);
         for (const MoveUnit& mu : plan.units) {
@@ -2811,6 +2814,174 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
     if (placed) *placed = n;
     if (bytes) *bytes = nb;
     return RAD_OK;
+}
+
+/* Lever FSB (tp8 loop D171, DECODE round 135): see mover.h. The drops and the gate are prompt_swap's; the copies' units stay at their host
+ * copies (in flight, busy) until fsb_publish. */
+int Mover::fsb_swap(const std::vector<int32_t>& in, const std::vector<int32_t>& out, HeatEngine* heat, int64_t* placed,
+                    int64_t* bytes) {
+    if (placed) *placed = 0;
+    if (bytes) *bytes = 0;
+    if (!tk_ready_ || !plan_ || !plan_->dynamic) return RAD_E_STATE;
+    if (!mover_ || !compute_) return RAD_E_STATE;
+    if (fsb_slot_.size() != unit_.size()) fsb_slot_.assign(unit_.size(), -1);
+    /* a deferred PRB swap's copies go first (the order of the copies is the order of the swaps) */
+    if (!prb_pend_.empty()) RAD_TRY(prb_flush_deferred(ResidencyTable::kPfrOther));
+    /* What the `in` units need, by class, before anything is dropped: a victim no `in` unit of its class can use stays. */
+    std::vector<int64_t> need(pools_.size(), 0);
+    for (int32_t u : in)
+        if (prb_pooled(u) && !(heat && heat->busy(u))) ++need[(size_t)unit_[(size_t)u].klass];
+    /* 1. The victims leave their slots by a change of address (prompt_swap's step 1). */
+    std::vector<std::vector<int64_t>> freed(pools_.size());
+    for (int32_t u : out) {
+        if (!prb_resident(u) || (heat && heat->busy(u))) continue;
+        UnitState& us = unit_[(size_t)u];
+        if (need[(size_t)us.klass] <= 0) continue;
+        --need[(size_t)us.klass];
+        freed[(size_t)us.klass].push_back(us.slab_slot);
+        us.slab_slot = -1;
+        us.tier = Tier::HostPinned;
+        us.site = Site::DeviceZeroCopy;
+        prb_pending_[(size_t)u] = nullptr;   /* its host copy needs no wait */
+        republish(u);
+        ++stats_.demotions;
+        ++stats_.dropped;
+        if (heat) heat->set_tier(u, Tier::HostPinned);
+    }
+    bool any = false;
+    for (auto& f : freed) {
+        std::reverse(f.begin(), f.end());   /* handed out last-first: the caller's order (coldest first) */
+        any = any || !f.empty();
+    }
+    if (!any) return RAD_OK;
+    /* 2. The transfer stream waits for everything issued so far on the compute stream (the segment just issued included), so no
+     *    copy lands in a slot a kernel issued before still reads. The shared stream: a PSS swap's stream waits on prb_end_ (below). */
+    RadStream xs = mover_;
+    if (!fsb_gate_) RAD_TRY(rad_event_create(&fsb_gate_));
+    RAD_TRY(rad_event_record(fsb_gate_, compute_));
+    RAD_TRY(rad_event_wait(xs, fsb_gate_));
+    /* 3. The `in` units into the freed slots of their class, in the order given, one copy list and one event a layer; the units keep
+     *    their host addresses (published there) and count as in flight. */
+    std::vector<RadCopySeg> segs;
+    std::vector<int32_t> group;
+    int32_t cur = INT32_MIN;
+    auto flush = [&]() -> int {
+        if (group.empty()) return RAD_OK;
+        RAD_TRY(rad_memcpy_list_async(segs.data(), (int)segs.size(), RAD_COPY_YIELD, xs));
+        FsbLayerEv* ev = nullptr;
+        for (FsbLayerEv& e : fsb_ev_)
+            if (!e.live) { ev = &e; break; }
+        if (!ev) {
+            fsb_ev_.emplace_back();
+            ev = &fsb_ev_.back();
+            RAD_TRY(rad_event_create(&ev->ev));
+        }
+        RAD_TRY(rad_event_record(ev->ev, xs));
+        res_.stable_record(ev->ev);   /* lever PWD: recorded between passes only (the serial empties every lane's wait memo) */
+        ev->live = true;
+        ev->published = false;
+        ev->units = group;
+        ++fsb_live_;
+        ++fsb_unpub_;
+        segs.clear();
+        group.clear();
+        return RAD_OK;
+    };
+    int64_t n = 0, nb = 0;
+    for (int32_t u : in) {
+        if (!prb_pooled(u) || (heat && heat->busy(u))) continue;
+        UnitState& us = unit_[(size_t)u];
+        std::vector<int64_t>& f = freed[(size_t)us.klass];
+        if (f.empty()) continue;
+        const int64_t slot = f.back();
+        f.pop_back();
+        const int32_t l = plan_->units[(size_t)u].layer;
+        if (l != cur) {
+            RAD_TRY(flush());
+            cur = l;
+        }
+        const ClassPools& cp = pools_[(size_t)us.klass];
+        segs.push_back(RadCopySeg{ (const char*)cp.pool_base + us.pool_slot * cp.stride, cp.slot_ptr(slot), us.bytes });
+        fsb_slot_[(size_t)u] = slot;
+        ++copying_[(size_t)u];
+        if (heat) heat->set_busy(u, true);
+        group.push_back(u);
+        ++n;
+        nb += us.bytes;
+        stats_.h2d_bytes += (uint64_t)us.bytes;
+    }
+    RAD_TRY(flush());
+    /* Lever PSS (R116): a later swap on PRB's own stream waits on prb_end_, so it is ordered behind these copies too. */
+    if (n > 0) {
+        if (!prb_end_) RAD_TRY(rad_event_create(&prb_end_));
+        RAD_TRY(rad_event_record(prb_end_, xs));
+        prb_end_live_ = true;
+    }
+    /* 4. Slots no `in` unit took go back to the free list (a later move into one waits on the mover's own gate). */
+    for (size_t c = 0; c < freed.size(); ++c)
+        for (int64_t sl : freed[c]) pools_[c].slab.add_free(sl);
+    if (placed) *placed = n;
+    if (bytes) *bytes = nb;
+    return RAD_OK;
+}
+
+int Mover::fsb_publish(HeatEngine* heat, int64_t* landed, int64_t* inflight) {
+    if (landed) *landed = 0;
+    if (inflight) *inflight = 0;
+    if (fsb_unpub_ <= 0) return RAD_OK;
+    for (FsbLayerEv& e : fsb_ev_) {
+        if (!e.live || e.published) continue;
+        const bool done = rad_event_query(e.ev) == 1;
+        for (int32_t u : e.units) {
+            UnitState& us = unit_[(size_t)u];
+            us.slab_slot = fsb_slot_[(size_t)u];
+            us.tier = Tier::VRAM;
+            us.site = Site::Device;
+            char* base = (char*)unit_base(u);
+            const MoveUnit& mu = plan_->units[(size_t)u];
+            for (size_t i = 0; i < mu.weights.size(); ++i) res_.begin_transfer(mu.weights[i], base + mu.offset[i], done ? nullptr : e.ev);
+            prb_pending_[(size_t)u] = done ? nullptr : e.ev;   /* republish keeps the wait until fsb_settle */
+            if (heat) heat->set_tier(u, Tier::VRAM);
+            ++stats_.promotions;
+            if (done) {
+                fsb_slot_[(size_t)u] = -1;
+                --copying_[(size_t)u];
+                if (heat) heat->set_busy(u, false);
+            }
+        }
+        if (done) {
+            if (landed) *landed += (int64_t)e.units.size();
+            e.units.clear();
+            e.live = false;
+            --fsb_live_;
+        } else if (inflight) {
+            *inflight += (int64_t)e.units.size();
+        }
+        e.published = true;
+        --fsb_unpub_;
+    }
+    return RAD_OK;
+}
+
+void Mover::fsb_settle(HeatEngine* heat) {
+    if (fsb_live_ <= 0) return;
+    for (FsbLayerEv& e : fsb_ev_) {
+        if (!e.live || !e.published) continue;
+        if (rad_event_query(e.ev) != 1) continue;
+        for (int32_t u : e.units) {
+            if (prb_pending_[(size_t)u] == e.ev) {
+                prb_pending_[(size_t)u] = nullptr;
+                const MoveUnit& mu = plan_->units[(size_t)u];
+                for (rad_weight w : mu.weights) res_.settle(w);
+            }
+            fsb_slot_[(size_t)u] = -1;
+            --copying_[(size_t)u];
+            if (heat) heat->set_busy(u, false);
+        }
+        e.units.clear();
+        e.live = false;
+        --fsb_live_;
+    }
 }
 
 void Mover::dl_count() {

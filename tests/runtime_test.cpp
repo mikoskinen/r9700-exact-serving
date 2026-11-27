@@ -2952,6 +2952,24 @@ TEST(lever_brp_a_skipped_rung_is_never_chosen_and_nothing_skipped_is_todays_rule
     CHECK_EQ(rad::arena_level_for_except(rows, 100, { 256 }), 3);
 }
 
+/* Lever BRL (tp8 loop D173): the leader's steps that may take a rung -- lone, 2+ prompts, continuing none, no encoder pass -- and the
+ * stager's place a rung keeps (right above its buffers + the guard, aligned; -1 when not below the full plan's ring). */
+TEST(lever_brl_only_a_lone_multi_prompt_step_that_continues_nothing_takes_a_rung_and_its_ring_sits_above_its_buffers) {
+    CHECK(rad::brl_step(false, true, false, 2));
+    CHECK(rad::brl_step(false, true, false, 3));
+    CHECK(!rad::brl_step(false, true, false, 1));    /* a lone newcomer / a cold chunk: today's level */
+    CHECK(!rad::brl_step(false, true, true, 2));     /* a prompt continues: the full plan stages its next chunk */
+    CHECK(!rad::brl_step(false, false, false, 2));   /* decode rows (MIXED) */
+    CHECK(!rad::brl_step(true, true, false, 2));     /* an encoder pass */
+    const int64_t MiB = 1 << 20, A = 4096;
+    CHECK_EQ(rad::brl_place(1505 * MiB, MiB, A, 2120 * MiB), 1506 * MiB);
+    CHECK_EQ(rad::brl_place(1505 * MiB + 1, MiB, A, 2120 * MiB), 1506 * MiB + A);
+    CHECK_EQ(rad::brl_place(2119 * MiB, MiB, A, 2120 * MiB), -1);   /* the place would be the full plan's ring itself */
+    CHECK_EQ(rad::brl_place(2200 * MiB, MiB, A, 2120 * MiB), -1);
+    CHECK_EQ(rad::brl_place(-1, MiB, A, 2120 * MiB), -1);
+    CHECK_EQ(rad::brl_place(100, 0, 0, 2120 * MiB), -1);
+}
+
 /* ================================================================== the rank barrier */
 /* abort() releases ranks parked on the barrier and every later arrival returns at once, so a
  * fault on one rank cannot leave the others parked and the engine can exit. */
