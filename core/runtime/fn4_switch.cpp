@@ -609,15 +609,15 @@ int env_pp_lbp() {
 }
 
 /* tp8 loop R107 (lever SNY): RADIANCE_STAGE_NOYIELD at start, 1 = on (anything else, or unset, is 0 = today); tp8 loop D154 (lever
- * FSA): 8 .. 13 and 24 .. 29 too (the switch's FSA values); 2 .. 5 stay 0 here as before (EKP's start form is
- * RADIANCE_STAGE_KEEP_EARLY). */
+ * FSA): 8 .. 13 and 24 .. 29 too (the switch's FSA values), D160 (lever FS1) 40 .. 45 and 56 .. 61; 2 .. 5 stay 0 here as before
+ * (EKP's start form is RADIANCE_STAGE_KEEP_EARLY). */
 int env_stage_noyield() {
     static const int env = [] {
         const char* e = std::getenv("RADIANCE_STAGE_NOYIELD");
         if (e && e[0] == '1' && e[1] == 0) return 1;
         char* end = nullptr;
         const long v = e && *e ? std::strtol(e, &end, 10) : 0;
-        return end && !*end && v >= 8 && v <= 29 && stage_noyield_ok((int)v) ? (int)v : 0;
+        return end && !*end && v >= 8 && v <= 61 && stage_noyield_ok((int)v) ? (int)v : 0;   /* D160: + 32 -> 61 */
     }();
     return env;
 }
@@ -2466,7 +2466,9 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                             "lever FSA (tp8 loop D154: a pipeline follower's BG newcomer body run in segments arms the prefill "
                             "stager at lever SA's place and keeps the layers it staged ahead across the passes between its "
                             "segments; the follower acts on it, the leader ignores it): 8 .. 13; + 16 more: FSA with the loan "
-                            "regrowing between newcomers (no hold at lever SA's loan): 24 .. 29";
+                            "regrowing between newcomers (no hold at lever SA's loan): 24 .. 29; + 32 more (lever FS1, tp8 loop "
+                            "D160): FSA only on a split pass of ONE prompt, a BG pass of 2+ newcomers unarmed as today: 40 .. 45, "
+                            "56 .. 61";
             return false;
         }
         return true;

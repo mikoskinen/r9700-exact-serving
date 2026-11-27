@@ -1355,6 +1355,7 @@ private:
      * whether segments follow (PrefillStager::set_cont). 0: today's rule. The split passes armed so, their segments, the
      * passes whose level reached the held ring (the stager withdrew its held places first). */
     int64_t fsa_passes_ = 0, fsa_segs_ = 0, fsa_level_drops_ = 0, fsa_seq_ = 0, fsa_last_id_ = 0;
+    int64_t fsa_multi_unarmed_ = 0;   /* tp8 loop D160 (lever FS1): split passes of 2+ prompts left unarmed under stage_noyield + 32 */
     /* lever FSA: the last armed segment's time (0: never); within the hold after it (fn4 arena_hold's, else today's) arena_tick
      * regrows the loan only to lever SA's (arena_lent_sa at the span's level), so the next newcomer's body takes nothing back */
     uint64_t fsa_last_ns_ = 0;
