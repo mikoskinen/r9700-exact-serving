@@ -7081,7 +7081,8 @@ TEST(d146_bgc_batches_newcomers_on_two_bg_lanes_and_serves_one_process_tokens) {
  * stage_noyield 40, the leader's BG line carries BGL's count, no E line; then the KL recordings at 3 lanes BG 1 and 4 lanes BG 2 W(1,3)
  * under the start form = one process's. The llama stand-in has no expert slab, so FSA / BRP arm nothing here (their claims are
  * place_test's: fsa_* / d157_* / d172_*): this is the combination's wiring and answers. */
-TEST(d180_pairing_with_fs1_and_the_rungs_serves_one_process_tokens) {
+static void d180_case(int sny, const char* what) {   /* sny = fn4 stage_noyield: 40 = FS1 (D180), 104 = FSK K 1 (D184) */
+    const std::string snys = std::to_string(sny);
     REQUIRE(world().ok);
     const std::vector<std::string> ext = { "--max-num-seqs", "10", "--max-num-batched-tokens", "2112", "--max-model-len", "2048",
                                            "--prefill-span", "2", "--checkpoint-interval", "1024" };
@@ -7104,12 +7105,12 @@ TEST(d180_pairing_with_fs1_and_the_rungs_serves_one_process_tokens) {
         env.push_back(rungs);
         if (!a.post_all) {
             env.push_back("RADIANCE_PP_BG_ROOM=" + std::to_string(kL2));
-            env.push_back("RADIANCE_STAGE_NOYIELD=40");
+            env.push_back("RADIANCE_STAGE_NOYIELD=" + snys);
         }
         Serving pp;
         pp.fenv_more.push_back("RADIANCE_PP_FOL_ARENA=3");
         REQUIRE(pp.start(a.cut, cat(ext, { "--pp-lanes", std::to_string(a.lanes) }), env));
-        const json want = a.post_all ? json{ { "pp_bg_room", kL2 }, { "stage_noyield", 40 }, { "arena_hold", 300000 } }
+        const json want = a.post_all ? json{ { "pp_bg_room", kL2 }, { "stage_noyield", sny }, { "arena_hold", 300000 } }
                                      : json{ { "arena_hold", 300000 } };
         {
             Call c;
@@ -7128,8 +7129,8 @@ TEST(d180_pairing_with_fs1_and_the_rungs_serves_one_process_tokens) {
                 const json j = json::parse(out, nullptr, false);
                 rep = st == 200 && j.is_object() && j.contains("switches") && j.contains("peer") && j["peer"].contains("switches");
                 for (const char* k : { "stage_noyield", "arena_hold" })
-                    rep = rep && j["switches"].value(k, -9) == (k[0] == 's' ? 40 : 300000) &&
-                          j["peer"]["switches"].value(k, -9) == (k[0] == 's' ? 40 : 300000);
+                    rep = rep && j["switches"].value(k, -9) == (k[0] == 's' ? sny : 300000) &&
+                          j["peer"]["switches"].value(k, -9) == (k[0] == 's' ? sny : 300000);
                 rep = rep && j["switches"].value("pp_bg_room", -9) == kL2;
                 if (!rep) fprintf(stderr, "    GET /admin/fn4: %d %s\n", st, out.substr(0, 800).c_str());
             }
@@ -7151,8 +7152,8 @@ TEST(d180_pairing_with_fs1_and_the_rungs_serves_one_process_tokens) {
         std::string line;
         if (const size_t at = llog.rfind("BG steps over the run (RADIANCE_PP_BG_ROOM="); at != std::string::npos)
             line = llog.substr(at, llog.find('\n', at) - at);
-        fprintf(stderr, "    D180 %d lanes BG %s W(%s), pairing + FS1 + rungs %s: %d of %zu requests differ; %zu E lines; exits %d / %d\n"
-                        "    D180 BG line: %s\n", a.lanes, a.bg, a.cut, a.post_all ? "POSTed in one request" : "at start (arena_hold POSTed)",
+        fprintf(stderr, "    D180 %d lanes BG %s W(%s), pairing + %s + rungs %s: %d of %zu requests differ; %zu E lines; exits %d / %d\n"
+                        "    D180 BG line: %s\n", a.lanes, a.bg, a.cut, what, a.post_all ? "POSTed in one request" : "at start (arena_hold POSTed)",
                 differ, ref.size(), elines, lrc, frc, line.substr(0, 400).c_str());
         if (differ || lrc || frc || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
         CHECK_EQ(lrc, 0);
@@ -7160,23 +7161,23 @@ TEST(d180_pairing_with_fs1_and_the_rungs_serves_one_process_tokens) {
         CHECK_EQ(differ, 0);
         CHECK_EQ(elines, (size_t)0);
         CHECK(line.find("; lever BGL (D178, at most ") != std::string::npos);   /* BGL on at its L */
-        if (a.post_all) CHECK(flog.find("stage_noyield=40") != std::string::npos);   /* the follower applied FS1 (GET's peer: rep) */
+        if (a.post_all) CHECK(flog.find("stage_noyield=" + snys) != std::string::npos);   /* the follower applied FS1 (GET's peer: rep) */
         CHECK(flog.find("lever FSA, fn4 stage_noyield + 8") == std::string::npos); /* the stand-in arms nothing */
     }
     /* the KL recordings under the start form (pp_bg_room + stage_noyield by env on both nodes, the follower's FAL 3 + rungs) */
-    tiny::TempDir d("pp_d180_rec");
+    tiny::TempDir d(sny == 40 ? "pp_d180_rec" : "pp_d184_rec");
     const std::string rec = record_single(d / "single", { "--max-num-seqs", "8" });
     REQUIRE(!rec.empty());
     for (const int lanes : { 3, 4 }) {
         const std::string out = d / ("pp-" + std::to_string(lanes) + "-1,3-lf");
         const std::vector<std::string> shp = { "--max-num-seqs", "8", "--pp-lanes", std::to_string(lanes) };
         const std::vector<std::string> renv = cat(kSplitEnv, { lanes == 4 ? "RADIANCE_PP_BG_LANE=2" : "RADIANCE_PP_BG_LANE=1",
-                                                              "RADIANCE_PP_BG_ROOM=" + std::to_string(kL2), "RADIANCE_STAGE_NOYIELD=40",
+                                                              "RADIANCE_PP_BG_ROOM=" + std::to_string(kL2), "RADIANCE_STAGE_NOYIELD=" + snys,
                                                               rungs });
         const PipeRun pr = record_pipeline(out, "1,3", renv, shp, shp, cat(renv, { "RADIANCE_PP_FOL_ARENA=3" }));
         std::string why;
         const bool same = pr.leader == 0 && pr.follower == 0 && same_recording(rec, out, &why);
-        fprintf(stderr, "    D180 %d lanes W(1,3) pairing + FS1 + rungs: KL recording %s (exits %d / %d)\n", lanes,
+        fprintf(stderr, "    D180 %d lanes W(1,3) pairing + %s + rungs: KL recording %s (exits %d / %d)\n", lanes, what,
                 same ? "identical" : why.c_str(), pr.leader, pr.follower);
         if (!same) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(pr.llog).c_str(), tail(pr.flog).c_str());
         CHECK_EQ(pr.leader, 0);
@@ -7184,6 +7185,14 @@ TEST(d180_pairing_with_fs1_and_the_rungs_serves_one_process_tokens) {
         CHECK(same);
     }
 }
+
+TEST(d180_pairing_with_fs1_and_the_rungs_serves_one_process_tokens) { d180_case(40, "FS1"); }
+
+/* tp8 loop D184 (DECODE round 139): D180's form with lever FSK K 1 (fn4 stage_noyield 104 = FS1 + 64: FSA's segments copy only what
+ * the last recorded body routed) in place of FS1 -- the form the milestone takes if mx166-fsk keeps FSK (c32 under BGL L 2 runs lone
+ * bodies): the same arms, values, reports and KL recordings as D180 with 104. The stand-in has no expert slab (FSK's pick and its
+ * hit count are place_test fsk_...'s): this is the combination's wiring and answers. */
+TEST(d184_pairing_with_fsk_and_the_rungs_serves_one_process_tokens) { d180_case(104, "FSK K 1"); }
 
 /* tp8 loop D183 (DECODE round 139, lever TBM = D51's decode tail band on the MXF pair, zero build): the band by the measured bound
  * (RADIANCE_PP_TAIL_BAND=5 at start with the plugin's band + copy, both nodes' RADIANCE_PP_NODE_IDLE and the follower's load report)
