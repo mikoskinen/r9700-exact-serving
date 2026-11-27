@@ -618,4 +618,17 @@ private:
     int  finish(int32_t b, RadStream s);
 };
 
+/* Lever HLE (tp8 loop P150, PREFILL round 119; fn4 pp_prb_x + 65536 on a two-node pipeline's leader): the layer end a leader's
+ * HEAD part gives its prefill stager. A plain head (no band, no reverse pass) issues ops of layers [0, cut_h) only; the rank's
+ * tail layers [cut_t, L) run in a later pass, after the follower's X2. PSK's end (psk_end) is the PASS's: INT32_MAX for a pass
+ * with cone rows (a cold prompt's last chunk, a newcomer), so the head's walk staged the tail's first routed layer(s) while the
+ * head ran its last layers and end_pass retired them unread; the tail pass then stages them again (START 100 mx109-flh, the
+ * leader's rank 0: every last head 0.86-0.92 GiB in 24-36 copies '0 past the layer end' + 107-129 units counted in place, its
+ * layers 7-9 +17.5..+18.8 ms over the piece before; the tail pass's own 0.86-0.92 GiB). Placement only: how far the head's walk
+ * copies, never which bytes an op reads. Off, a band / reverse pass or no cut: psk_end, today's. */
+inline int32_t hle_head_layer_end(bool on, int32_t psk_end, int cut_h, int band, int rband) {
+    if (!on || band != 0 || rband != 0 || cut_h < 0) return psk_end;
+    return psk_end < (int32_t)cut_h ? psk_end : (int32_t)cut_h;
+}
+
 }  /* namespace rad */

@@ -649,15 +649,15 @@ int env_pp_xo_skip() {
 
 /* PREFILL TEAM 1126 build round 2 (levers PWD / PTU) + PREFILL round 112 (bits 8 PEL / 16 TFL) + PREFILL round 113 (bit 32 FPIE):
  * + bits 64 / 128 / 256 FEL (+ the cone fill, + armed passes) + PREFILL round 114 bits 512 IFL / 1024 FRL / 2048 FRL's armed cone + PREFILL round 115 bit 4096 FLH
- * + PREFILL round 116 bit 8192 PSS + PREFILL round 117 bit 16384 PFR: RADIANCE_PP_PRB_X at start, 0 .. 32767
- * (anything else, or unset, is 0). */
+ * + PREFILL round 116 bit 8192 PSS + PREFILL round 117 bit 16384 PFR + PREFILL round 118 bit 32768 SSO + PREFILL round 119 bit
+ * 65536 HLE: RADIANCE_PP_PRB_X at start, 0 .. 131071 (anything else, or unset, is 0). */
 int env_pp_prb_x() {
     static const int env = [] {
         const char* e = std::getenv("RADIANCE_PP_PRB_X");
         if (!e || !*e) return 0;
         char* end = nullptr;
         const long v = std::strtol(e, &end, 10);
-        return end && !*end && v >= 0 && v <= 65535 ? (int)v : 0;   /* tp8 loop P148: + 32768 (SSO) */
+        return end && !*end && v >= 0 && v <= 131071 ? (int)v : 0;   /* tp8 loop P148: + 32768 (SSO); P150: + 65536 (HLE) */
     }();
     return env;
 }
@@ -1032,7 +1032,7 @@ int arena_hold() {   /* tp8 loop D151, lever ALH (each node's own arena, read at
     return v >= 0 ? v : env_arena_hold();
 }
 
-int pp_prb_x() {   /* PREFILL TEAM 1126 build round 2, levers PWD (bit 1) / PTU (bit 2 / 4); PREFILL r112 PEL (8) / TFL (16); r113 FPIE (32), FEL (64 / 128 / 256); r114 IFL (512), FRL (1024 / 2048); r115 FLH (4096); r116 PSS (8192); r117 PFR (16384, the leader's): each node's own */
+int pp_prb_x() {   /* PREFILL TEAM 1126 build round 2, levers PWD (bit 1) / PTU (bit 2 / 4); PREFILL r112 PEL (8) / TFL (16); r113 FPIE (32), FEL (64 / 128 / 256); r114 IFL (512), FRL (1024 / 2048); r115 FLH (4096); r116 PSS (8192); r117 PFR (16384, the leader's); r118 SSO (32768) / r119 HLE (65536), the leader's: each node's own */
     const int v = st().val[kPpPrbX].load(std::memory_order_acquire);
     return v >= 0 ? v : env_pp_prb_x();
 }
@@ -2442,8 +2442,8 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kPpPrbX) {            /* PREFILL TEAM 1126 PWD / PTU: each node's own, read at every weight wait / PRB release */
-        if (v < 0 || v > 65535) {
-            if (err) *err = "pp_prb_x takes 0 (today) .. 65535, bits: 1 (lever PWD: one stream wait a PRB layer event a lane), 2 (lever PTU on "
+        if (v < 0 || v > 131071) {
+            if (err) *err = "pp_prb_x takes 0 (today) .. 131071, bits: 1 (lever PWD: one stream wait a PRB layer event a lane), 2 (lever PTU on "
                             "the leader: body units that went back to the host while PRB holds the body are swapped in again), 4 (PTU on "
                             "the follower too), 8 (lever PEL on the leader: the body leaves behind the prompt's last head), 16 (lever TFL "
                             "with PEL: that leave also fills the tail layers' pooled units, swapped back after the tail), 32 (lever FPIE "
@@ -2462,7 +2462,8 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                             "at the pass's first routed op, behind the token ops and layer 0's attention, not before them; a follower "
                             "ignores it), 32768 (lever SSO on the leader, tp8 loop P148: RADIANCE_PP_SPAN_SHORT acts as 0 -- a lone "
                             "prompt of any length plans the pieces of the span plan an idle engine plans, not one checkpoint interval a "
-                            "piece; a follower ignores it); set on both nodes";
+                            "piece; a follower ignores it), 65536 (lever HLE on the leader, tp8 loop P150: a head part's prefill stager walks only "
+                            "the head's layers [0, h), not into the tail layers its pass never runs; a follower ignores it); set on both nodes";
             return false;
         }
         return true;

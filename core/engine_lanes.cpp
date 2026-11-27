@@ -1000,8 +1000,25 @@ int Engine::lane_head(int lane, const RadBatch* b) {
     }
     hiss_want_ = pp_stamps_ != nullptr;   /* tp8 loop D37: rank 0 times its run_step of this head */
     hiss_t0_ = hiss_t1_ = 0;
+    /* lever HLE (tp8 loop P150, fn4 pp_prb_x + 65536, the leader's): this head part's stager walks its own layers [0, h) only; the
+     * tail part's release (prepare_release -> psk_release) sets PSK's end again, and so does the line below once the ranks issued */
+    const int32_t hle_end = pp_follower() || b->phase == RAD_PHASE_DECODE || b->draft_pass != 0
+                                ? prb_end_   /* a decode step's head never arms the stager: nothing to shorten, nothing counted */
+                                : hle_head_layer_end((fn4::pp_prb_x() & 65536) != 0, prb_end_, cfg_.pp_cut_h, band, rband);
+    if (hle_end != prb_end_) {
+        for (auto& r : ranks_) r->stager.set_layer_end(hle_end);
+        ++hle_n_;
+        hle_rows_ += b->n_tok;
+        if (hle_n_ == 1 || hle_n_ % 64 == 0)
+            RAD_INFO("lever HLE (fn4 pp_prb_x + 65536, tp8 loop P150): step %d's head part (%lld rows) runs layers [0, %d), so its prefill "
+                     "stager walks no further than layer %d (the pass's PSK end %s): the tail layers are staged by the tail part; %lld "
+                     "heads so far (%lld rows)", b->step, (long long)b->n_tok, cfg_.pp_cut_h, (int)hle_end,
+                     prb_end_ == INT32_MAX ? "none" : std::to_string(prb_end_).c_str(), (long long)hle_n_, (long long)hle_rows_);
+    }
     barrier_->arrive_and_wait();      /* release the ranks */
     barrier_->arrive_and_wait();      /* and wait for them */
+    if (hle_end != prb_end_)
+        for (auto& r : ranks_) r->stager.set_layer_end(prb_end_);   /* lever HLE: PSK's end for any pass before the next release */
     if (sai && lane >= 0 && lane < RAD_PP_MAX_LANES) pph_issued_ns_[lane] = rad_mono_ns();   /* tp8 loop D91: D60's 'issued' */
     if (prb_mode_)   /* lever PEL (tp8 loop P133): the prompt's last head is issued, the body may leave now */
         if (const int pl = prb_head_issued(b); pl < 0) return pl;

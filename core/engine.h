@@ -561,6 +561,12 @@ private:
     bool       pel_on_ = false;
     int64_t    pel_n_ = 0;
     int        prb_head_issued(const RadBatch* b);
+    /* Lever HLE (tp8 loop P150, PREFILL round 119; fn4 pp_prb_x + 65536 on the leader): lane_head gives a plain head part's
+     * prefill stager the layer end pp_cut_h (stager.h hle_head_layer_end) for that part's issue, then PSK's again; the prefill /
+     * MIXED heads given the cut's end in place of a later PSK end (a body chunk's 21 too, where no routed layer lies between) and
+     * their rows, for its line. */
+    int64_t    hle_n_ = 0;
+    int64_t    hle_rows_ = 0;
     /* Lever TFL (tp8 loop P134, RADIANCE_PP_PRB_TAIL_FILL=1 on the leader, with PEL): PEL's leave also copies in the tail
      * layers' units that were pooled before the entry (PRB's leave restores only its victims), each class's coldest resident
      * body units dropped for them, so the prompt's last tail reads layers >= prb_layers_ from the card; the fill swaps back
