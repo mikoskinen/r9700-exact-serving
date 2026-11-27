@@ -3373,8 +3373,9 @@ TEST(d154_fsa_is_both_nodes_switch_and_serves_one_process_tokens) {
     /* tp8 loop D160 (lever FS1, stage_noyield + 32): 41 (FS1 + SNY) and 57 (FS1 without the loan hold) taken the same way, 46
      * refused naming FS1; the follower's FS1 line (split passes of 2+ prompts left unarmed) is printed, not checked: the lane set
      * decides whether two newcomers ever share a split pass here */
+    /* tp8 loop D181 (lever FSK, stage_noyield + 64 x K): 104 (FS1 + K 1) and 233 (FS1 + SNY + K 3) taken the same way */
     for (const Arm a : { Arm{ 1, "1,3", 8 }, Arm{ 2, "1,3", 9 }, Arm{ 3, "1,3", 25 }, Arm{ 2, "2,4", 13 }, Arm{ 2, "1,3", 41 },
-                         Arm{ 3, "1,3", 57 } }) {
+                         Arm{ 3, "1,3", 57 }, Arm{ 2, "1,3", 104 }, Arm{ 3, "2,4", 233 } }) {
         Serving sv;
         sv.fenv_more.push_back("RADIANCE_PP_FOL_ARENA=3");
         REQUIRE(sv.start(a.cut, lane_shape(a.lanes), senv));
@@ -3427,9 +3428,10 @@ TEST(d154_fsa_is_both_nodes_switch_and_serves_one_process_tokens) {
     /* the KL recordings (every scored position's log-probabilities), the switch at its start value on both nodes */
     const std::string rec = record_single(d / "single", { "--max-num-seqs", "6" });
     REQUIRE(!rec.empty());
-    for (const int lanes : { 2, 3 }) {
-        const std::string out = d / ("pp-" + std::to_string(lanes));
-        const std::vector<std::string> lenv = cat(senv, { "RADIANCE_STAGE_NOYIELD=8" });
+    for (const std::pair<int, int> lv : { std::pair<int, int>{ 2, 8 }, std::pair<int, int>{ 3, 8 }, std::pair<int, int>{ 3, 104 } }) {
+        const int lanes = lv.first;   /* D181: + the FSK start form (FS1 + K 1) at 3 lanes */
+        const std::string out = d / ("pp-" + std::to_string(lanes) + "-" + std::to_string(lv.second));
+        const std::vector<std::string> lenv = cat(senv, { "RADIANCE_STAGE_NOYIELD=" + std::to_string(lv.second) });
         const std::vector<std::string> fenv = cat(lenv, { "RADIANCE_PP_FOL_ARENA=3" });
         const PipeRun pr = record_pipeline(out, "1,3", lenv, lane_shape(lanes), lane_shape(lanes), fenv);
         if (pr.leader != 0 || pr.follower != 0)
@@ -3439,8 +3441,8 @@ TEST(d154_fsa_is_both_nodes_switch_and_serves_one_process_tokens) {
         CHECK_EQ(pr.follower, 0);
         std::string why;
         const bool same = pr.leader == 0 && same_recording(rec, out, &why);
-        fprintf(stderr, "    D154 W(1,3) %d lanes, RADIANCE_STAGE_NOYIELD=8 on both nodes, follower FAL 3 + segments: recording %s\n", lanes,
-                same ? "identical" : why.c_str());
+        fprintf(stderr, "    D154 W(1,3) %d lanes, RADIANCE_STAGE_NOYIELD=%d on both nodes, follower FAL 3 + segments: recording %s\n", lanes,
+                lv.second, same ? "identical" : why.c_str());
         CHECK(same);
     }
 }
