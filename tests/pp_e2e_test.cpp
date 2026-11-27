@@ -14211,6 +14211,53 @@ TEST(p150_hle_the_heads_stager_end_in_process_keeps_one_process_tokens) {
     }
 }
 
+/* tp8 loop P162 (lever RKL, PREFILL round 123): RADIANCE_PP_PRB_X with + 1048576 at BOTH nodes' start (the env path: 0 .. 2097151 taken)
+ * on the follower's FAL 3 + RADIANCE_PP_PRB=1 form and the split set, at W(1,3) 2 lanes and W(2,4) 3 lanes: the lane set is one process's
+ * tokens and both nodes report the 21-bit value (GET /admin/fn4, the leader and its peer). The llama stand-in declares one arena level,
+ * so the follower's arena step returns before any level and RKL keeps nothing here: the claims are the wiring and the answers; the
+ * loan rules are place_test's (lever_rkl_keeps_the_ring_region_lent_only_when_the_stager_would_stage_nothing). */
+TEST(p162_rkl_at_start_on_both_nodes_serves_one_process_tokens) {
+    REQUIRE(world().ok);
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", { "--max-num-seqs", "6" }));
+        ref = lane_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    const int v = 2086779;   /* milestone 6's 513915 + VHI (524288) + RKL (1048576) */
+    const std::vector<std::string> senv = cat(kSplitEnv, { "RADIANCE_PP_PRB_X=" + std::to_string(v) });
+    struct Arm { int lanes; const char* cut; };
+    for (const Arm a : { Arm{ 2, "1,3" }, Arm{ 3, "2,4" } }) {
+        Serving sv;
+        sv.fenv_more.push_back("RADIANCE_PP_FOL_ARENA=3");
+        sv.fenv_more.push_back("RADIANCE_PP_PRB=1");
+        REQUIRE(sv.start(a.cut, lane_shape(a.lanes), senv));
+        const std::vector<std::vector<int32_t>> got = lane_set(sv.port);
+        int differ = 0;
+        for (size_t k = 0; k < ref.size() && k < got.size(); ++k) differ += got[k] != ref[k];
+        CHECK_EQ(got.size(), ref.size());
+        CHECK_EQ(differ, 0);
+        Call g;
+        std::string out;
+        bool rep = false;
+        if (g.send(sv.port, "/admin/fn4", "")) {
+            const int st = g.read(&out);
+            const json j = json::parse(out, nullptr, false);
+            rep = st == 200 && j.is_object() && j["switches"].value("pp_prb_x", -9) == v && j.contains("peer") &&
+                  j["peer"].contains("switches") && j["peer"]["switches"].value("pp_prb_x", -9) == v;
+            if (!rep) fprintf(stderr, "    GET /admin/fn4: %d %s\n", st, out.substr(0, 600).c_str());
+        }
+        CHECK(rep);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        fprintf(stderr, "    P162 W(%s) %d lanes, RADIANCE_PP_PRB_X=%d on both nodes, follower FAL 3 + PRB: %d of %zu sequences differ from one "
+                "process; pp_prb_x reported on both nodes: %s\n", a.cut, a.lanes, v, differ, ref.size(), rep ? "yes" : "NO");
+    }
+}
+
 /* tp8 loop H1 x P70 (DECODE round 84, scratch branch ds41-pp-dev-wip-h1pf = ds41-pp-dev-pf c228f145 + H1): lever SNH's head / tail
  * split on a host family WITH state at a cut -- the tiny llama under RADIANCE_LLAMA_TEST_SWA=24 (odd layers windowed, a RAD_KV_WINDOW
  * group) and --checkpoint-interval 64, so a follow-up turn's chunk ends at a window snapshot. Three clients, three turns each (each turn =
