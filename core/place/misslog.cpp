@@ -17,6 +17,14 @@ const char* miss_log_path() {
     return v && *v ? v : nullptr;
 }
 
+int miss_items_rows() {
+    const char* v = std::getenv(kMissItemsEnv);
+    if (!v || !*v) return 0;
+    char* end = nullptr;
+    const long r = std::strtol(v, &end, 10);
+    return end && !*end && r >= 1 && r <= 4096 ? (int)r : 0;
+}
+
 const char* ml_kind_name(int kind) {
     switch (kind) {
         case kMlPrefill: return "prefill";
@@ -74,6 +82,7 @@ void MissRank::init(int rank, int n_layer, int n_trunk, int64_t n_expert,
     last_step_ = -1;
     for (Tot& t : tot_) t = Tot{};
     filed_trunk_ = filed_draft_ = stray_ = 0;
+    items_rows_ = miss_items_rows();   /* tp8 loop P167 */
 }
 
 void MissRank::reset(Rec& r, int step) {
@@ -168,7 +177,7 @@ bool MissRank::begin_credit(int layer, int step, int reports, int now_step, Cell
 void MissRank::render(Rec& r, int group, std::string* out) {
     const int lo = group == 0 ? 0 : n_trunk_, hi = group == 0 ? n_trunk_ : n_layer_;
     int first = -1, last = -1, reps = 0;
-    int64_t v = 0, h = 0, o = 0, mv = 0, hb = 0;
+    int64_t v = 0, h = 0, o = 0, mv = 0, hb = 0, hi_n = 0, hi_b = 0, h2 = 0, hb2 = 0, hi_n2 = 0, hi_b2 = 0;
     for (int l = lo; l < hi; ++l) {
         const Cell& c = r.cell[(size_t)l];
         if (!c.seen) continue;
@@ -179,6 +188,12 @@ void MissRank::render(Rec& r, int group, std::string* out) {
         o += c.o;
         mv += c.mv;
         hb += c.hbytes;
+        hi_n += c.hitems;
+        hi_b += c.hibytes;
+        h2 += c.h2;
+        hb2 += c.hbytes2;
+        hi_n2 += c.hitems2;
+        hi_b2 += c.hibytes2;
         reps = std::max(reps, c.reps);
     }
     if (first < 0) return;
@@ -215,8 +230,39 @@ void MissRank::render(Rec& r, int group, std::string* out) {
         out->append(cb, (size_t)std::max(m, 0));
     }
     out->push_back('\n');
+    /* tp8 loop P167 (RADIANCE_DEBUG_MISS_ITEMS=R): a trunk pass of more than R rows -- its host units by work items */
+    const bool xi = items_rows_ > 0 && group == 0 && tok > items_rows_;
+    if (xi) {
+        const int n2 = std::snprintf(head, sizeof head, "#xi %d %d %lld %d %lld %lld %lld %lld %lld %lld %lld %lld %d:", r.step, rank_,
+                                     (long long)tok, staged ? 1 : 0, (long long)h, (long long)hi_n, (long long)((hb + 1023) / 1024),
+                                     (long long)((hi_b + 1023) / 1024), (long long)h2, (long long)hi_n2,
+                                     (long long)((hb2 + 1023) / 1024), (long long)((hi_b2 + 1023) / 1024), first);
+        out->append(head, (size_t)std::max(n2, 0));
+        for (int l = first; l <= last; ++l) {
+            const Cell& c = r.cell[(size_t)l];
+            if (l > first) out->push_back(',');
+            if (!c.seen) {
+                out->push_back('-');
+                continue;
+            }
+            const int m = std::snprintf(cb, sizeof cb, "%d.%lld.%d.%lld", c.h, (long long)c.hitems, c.h2, (long long)c.hitems2);
+            out->append(cb, (size_t)std::max(m, 0));
+        }
+        out->push_back('\n');
+    }
 
     Tot& t = tot_[kind];
+    if (xi) {
+        ++t.xi_lines;
+        t.xi_h += (uint64_t)h;
+        t.xi_items += (uint64_t)hi_n;
+        t.xi_hbytes += (uint64_t)hb;
+        t.xi_ibytes += (uint64_t)hi_b;
+        t.xi_h2 += (uint64_t)h2;
+        t.xi_items2 += (uint64_t)hi_n2;
+        t.xi_hbytes2 += (uint64_t)hb2;
+        t.xi_ibytes2 += (uint64_t)hi_b2;
+    }
     ++t.lines;
     t.live += (uint64_t)(v + h + o);
     t.v += (uint64_t)v;
@@ -273,6 +319,16 @@ void MissRank::summary(std::string* file_lines, std::string* log_line) {
                       (unsigned long long)((t.hbytes + 1023) / 1024), (unsigned long long)t.mv,
                       (unsigned long long)t.lag_lines);
         *file_lines += b;
+        if (t.xi_lines) {   /* tp8 loop P167 */
+            std::snprintf(b, sizeof b, "# xisum rank %d kind %s lines %llu hunits %llu items %llu hkib %llu ikib %llu hunits2 %llu "
+                                       "items2 %llu hkib2 %llu ikib2 %llu rows_an_item %d\n",
+                          rank_, ml_kind_name(k), (unsigned long long)t.xi_lines, (unsigned long long)t.xi_h,
+                          (unsigned long long)t.xi_items, (unsigned long long)((t.xi_hbytes + 1023) / 1024),
+                          (unsigned long long)((t.xi_ibytes + 1023) / 1024), (unsigned long long)t.xi_h2,
+                          (unsigned long long)t.xi_items2, (unsigned long long)((t.xi_hbytes2 + 1023) / 1024),
+                          (unsigned long long)((t.xi_ibytes2 + 1023) / 1024), items_rows_);
+            *file_lines += b;
+        }
     }
     std::snprintf(b, sizeof b, "# filed rank %d trunk_passes %llu draft_passes %llu "
                                "histograms_without_trunk_pass %llu\n",
@@ -348,6 +404,13 @@ int MissLog::start(int flush_ms) {
     h += b;
     h += "# fields: step kind rank tok seq passes st lag live vram host other zc hkib mv "
          "first:layers (v[.h[.o]] per layer, - none; see core/place/misslog.h)\n";
+    if (!ranks_.empty() && ranks_[0]->items_rows_ > 0) {   /* tp8 loop P167 */
+        std::snprintf(b, sizeof b, "# items: %s=%d -- after a trunk line of more than %d rows: #xi step rank tok st hunits items hkib "
+                                   "ikib hunits2 items2 hkib2 ikib2 first:layers (h.i.h2.i2 per layer: the host-pool live units and "
+                                   "their %d-row work items, then those still host at the drain; - none)\n",
+                      kMissItemsEnv, ranks_[0]->items_rows_, ranks_[0]->items_rows_, ranks_[0]->items_rows_);
+        h += b;
+    }
     for (const auto& r : ranks_) {
         std::snprintf(b, sizeof b, "# rank %d expert_units %lld at_start vram %lld host %lld "
                                    "other %lld unit_bytes_mean %lld\n",

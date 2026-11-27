@@ -268,6 +268,84 @@ TEST(the_file_has_a_header_flushed_lines_markers_and_a_summary) {
     CHECK(bad.start() < 0);
 }
 
+/* tp8 loop P167 (RADIANCE_DEBUG_MISS_ITEMS=R, PREFILL round 125): after a trunk line of a pass of more than R rows, a '#xi' line names
+ * its live host-pool units by their R-row work items (sum of ceil(n / R)) and the bytes those items stream; the trunk line itself, the
+ * draft line and a pass of R rows or fewer are as without it; unset, empty, 0 or out of range = no '#xi' line; the summary sums them a
+ * kind; the file's header names the form. */
+TEST(p167_items_lines_name_the_host_units_work_items_of_a_long_pass_only) {
+    unsetenv(kMissItemsEnv);
+    CHECK_EQ(miss_items_rows(), 0);
+    for (const char* bad : { "", "0", "-3", "4097", "64x" }) {
+        setenv(kMissItemsEnv, bad, 1);
+        CHECK_EQ(miss_items_rows(), 0);
+    }
+    setenv(kMissItemsEnv, "64", 1);
+    CHECK_EQ(miss_items_rows(), 64);
+    auto run = [](bool on) {
+        if (on) setenv(kMissItemsEnv, "64", 1);
+        else unsetenv(kMissItemsEnv);
+        Toy t(2, 4);                                   /* units 0..11, (u + 1) KiB */
+        CHECK_EQ(t.mr.items_rows(), on ? 64 : 0);
+        for (int e = 1; e < 4; ++e) t.tier[(size_t)t.unit(0, e)] = Tier::HostPinned;
+        t.tier[(size_t)t.unit(1, 0)] = Tier::HostPinned;
+        t.tier[(size_t)t.unit(2, 1)] = Tier::HostPinned;   /* the head's */
+        t.issue(20, 0, 1, 0, 2849);                    /* a cold's last pass, unarmed */
+        t.mr.ran(20, 0, false);
+        t.tier[(size_t)t.unit(0, 3)] = Tier::VRAM;     /* restored while the pass ran (FRL's case): host in the snapshot only */
+        t.issue(20, 1, 1, 0, 1);
+        t.issue(21, 0, 1, 1, 64);                      /* 64 rows: no '#xi' line */
+        t.mr.ran(21, 0, false);
+        /* layer 0: (0,0) 300 rows in VRAM; host (0,1) 64 -> 1 item, (0,2) 65 -> 2, (0,3) 200 -> 4; layer 1: host (1,0) 1 -> 1 */
+        t.credit(0, 20, { 300, 64, 65, 200 }, 1, 22);
+        t.credit(1, 20, { 1, 0, 0, 0 }, 1, 22);
+        t.credit(2, 20, { 0, 130, 0, 0 }, 1, 22);      /* the head's layer: never a '#xi' line */
+        t.credit(0, 21, { 0, 0, 0, 64 }, 1, 22);
+        return t.drain();
+    };
+    const std::vector<std::string> off = run(false), on = run(true);
+    REQUIRE_EQ(off.size(), (size_t)3);
+    REQUIRE_EQ(on.size(), (size_t)4);
+    /* unit KiB: (0,1) 2, (0,2) 3, (0,3) 4, (1,0) 5 -> hkib 14; items 1 + 2 + 4 + 1 = 8, ikib 2 + 6 + 16 + 5 = 29; still host at the
+     * drain: (0,1) (0,2) (1,0) -> 3 units, 4 items, 10 KiB, 13 KiB of items; mv 1 = (0,3) */
+    CHECK_EQ(off[0], std::string("20 prefill 0 2849 1 1 0 0 5 1 4 0 4 14 1 0:1.3,0.1"));
+    CHECK_EQ(on[0], off[0]);
+    CHECK_EQ(on[1], std::string("#xi 20 0 2849 0 4 8 14 29 3 4 10 13 0:3.7.2.3,1.1.1.1"));
+    CHECK_EQ(on[2], off[1]);                            /* the draft line, no '#xi' */
+    CHECK_EQ(on[3], off[2]);                            /* step 21: 64 rows, no '#xi' */
+    CHECK(on[3].rfind("21 verify 0 64 ", 0) == 0);
+
+    /* the file: header line and the summary */
+    setenv(kMissItemsEnv, "64", 1);
+    const std::string path = radtest::tmp_path("miss-xi.log");
+    MlInfo info;
+    info.model = "toy";
+    info.arch = "deepseek41";
+    info.tp = 1;
+    info.n_layer = 2;
+    info.n_trunk = 1;
+    info.n_expert = 2;
+    MissLog ml;
+    ml.init(path, info);
+    ml.rank(0)->init(0, 2, 1, 2, { 0, 1, 2, 3 }, { 1024, 2048, 4096, 4096 }, { kMlVram, kMlHost, kMlHost, kMlHost });
+    CHECK_OK(ml.start(20));
+    std::vector<Tier> tier = { Tier::VRAM, Tier::HostPinned, Tier::HostPinned, Tier::HostPinned };
+    const auto tier_of = [&](int32_t u) { return tier[(size_t)u]; };
+    MissRank* m = ml.rank(0);
+    m->issued(5, 0, 1, 0, 4096, tier_of);
+    m->ran(5, 0, false);
+    const int32_t c0[2] = { 10, 129 };
+    m->credit(0, 5, c0, 2, 1, 6, tier_of);
+    m->end_drain();
+    ml.close("");
+    unsetenv(kMissItemsEnv);
+    const std::string s = slurp(path);
+    CHECK(s.find("# items: RADIANCE_DEBUG_MISS_ITEMS=64 -- after a trunk line of more than 64 rows: #xi step rank tok st hunits items") !=
+          std::string::npos);
+    CHECK(s.find("5 prefill 0 4096 1 1 0 0 2 1 1 0 1 2 0 0:1.1\n#xi 5 0 4096 0 1 3 2 6 1 3 2 6 0:1.3.1.3\n") != std::string::npos);
+    CHECK(s.find("# xisum rank 0 kind prefill lines 1 hunits 1 items 3 hkib 2 ikib 6 hunits2 1 items2 3 hkib2 2 ikib2 6 "
+                 "rows_an_item 64\n") != std::string::npos);
+}
+
 /* The size the caller asked to keep reasonable: 1000 steps x 4 ranks x 43 trunk layers and a head,
  * 96 experts a rank, ~20 live a layer (8 users verifying one draft each at top-6 over 4 ranks),
  * one in twelve of them in the host pool. */

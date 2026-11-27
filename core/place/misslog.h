@@ -65,6 +65,27 @@
  *
  *   # profile K step N [final]   --profile-ops printed its K-th table set (one per rank, counters
  *                                cumulative) behind step N; `final` is the one at shutdown
+ *
+ * ---- RADIANCE_DEBUG_MISS_ITEMS=R (tp8 loop P167, PREFILL round 125; unset / 0: nothing below) ----
+ *
+ * The routed-expert kernels walk a unit's rows in R-row work items (the MXF grouped GEMMs: R = 64),
+ * each item reading the unit's weights, so a unit read in place over the link with n routed rows
+ * streams its bytes ceil(n / R) times (DRAFTER ANSWER 23:47 27.11.: one card, real routing, +12 /
+ * +22 / +64 % of the live units' bytes at 1,270 / 2,048 / 4,096 rows). With R set, after every trunk
+ * line of a pass of more than R rows, one more line names that pass's live host-pool units by their
+ * items (no other line changes; readers skip '#' lines):
+ *
+ *   #xi step rank tok st hunits items hkib ikib hunits2 items2 hkib2 ikib2 first:layers
+ *                                                          (h.i.h2.i2 per layer, - none)
+ *
+ *   hunits / hkib   the line's host-pool live units and their KiB (= the trunk line's host / hkib)
+ *   items / ikib    sum of ceil(n / R) over those units, and of ceil(n / R) x the unit's bytes: what
+ *                   the kernels stream in place when st is 0 (a staged pass copies each unit once)
+ *   ...2            the same over the units still in the host pool at the drain: a unit restored
+ *                   while the pass ran (lever FEL / FRL's leaves inside a cold's last pass) is host
+ *                   in the snapshot yet read from VRAM -- the two bound the pass's in-place items
+ *
+ * and the summary one '# xisum rank R kind K lines L hunits H items I hkib B ikib BI' a kind.
  */
 #pragma once
 #include "../rad_core.h"
@@ -83,6 +104,10 @@ namespace rad {
 /* The environment variable, and its value or null when unset or empty. */
 constexpr const char* kMissLogEnv = "RADIANCE_DEBUG_MISS_LOG";
 const char* miss_log_path();
+/* tp8 loop P167: RADIANCE_DEBUG_MISS_ITEMS=R (1 .. 4096), the kernels' rows a work item; 0 when unset, empty or
+ * out of range (no '#xi' lines). Read by MissRank::init. */
+constexpr const char* kMissItemsEnv = "RADIANCE_DEBUG_MISS_ITEMS";
+int miss_items_rows();
 
 enum MlKind : uint8_t { kMlPrefill = 0, kMlDecode = 1, kMlVerify = 2, kMlMixed = 3, kMlDraft = 4,
                         kMlUnknown = 5 };
@@ -138,7 +163,7 @@ public:
             if (counts[e] <= 0) continue;
             const int32_t u = uo[e];
             const uint8_t now = u >= 0 ? ml_class(tier_of(u)) : (uint8_t)kMlHole;
-            count(c, snap ? snap[e] : now, now, u, snap != nullptr);
+            count(c, snap ? snap[e] : now, now, u, snap != nullptr, counts[e]);
         }
     }
     /* After a drain: renders the lines of every step it touched into the buffer. */
@@ -150,6 +175,9 @@ public:
     void summary(std::string* file_lines, std::string* log_line);
 
     int last_step() const { return last_step_; }
+    /* tp8 loop P167: the '#xi' lines' rows a work item (0 = none); init() sets it from RADIANCE_DEBUG_MISS_ITEMS. */
+    int items_rows() const { return items_rows_; }
+    void set_items_rows(int r) { items_rows_ = r > 0 ? r : 0; }
 
 private:
     friend class MissLog;
@@ -157,6 +185,9 @@ private:
     struct Cell {
         int32_t v = 0, h = 0, o = 0, mv = 0;
         int64_t hbytes = 0;
+        int64_t hitems = 0, hibytes = 0;   /* tp8 loop P167: the host units' work items and their bytes */
+        int32_t h2 = 0;                    /* ... the host units still host at the drain, */
+        int64_t hbytes2 = 0, hitems2 = 0, hibytes2 = 0;   /* their bytes, items and items' bytes */
         int32_t reps = 0;
         bool    seen = false;
     };
@@ -183,18 +214,31 @@ private:
     static void reset(Rec& r, int step);
     bool     begin_credit(int layer, int step, int reports, int now_step, Cell** c,
                           const uint8_t** snap);
-    void     count(Cell* c, uint8_t was, uint8_t now, int32_t unit, bool snapped) {
+    void     count(Cell* c, uint8_t was, uint8_t now, int32_t unit, bool snapped, int32_t rows) {
         const uint8_t k = was == kMlHole ? (uint8_t)kMlOther : was;
         if (k == kMlVram) ++c->v;
         else if (k == kMlHost) {
             ++c->h;
             if (unit >= 0) c->hbytes += bytes_[(size_t)unit];
+            if (items_rows_ > 0) {   /* tp8 loop P167 */
+                const int64_t it = ((int64_t)rows + items_rows_ - 1) / items_rows_;
+                const int64_t ub = unit >= 0 ? bytes_[(size_t)unit] : 0;
+                c->hitems += it;
+                c->hibytes += it * ub;
+                if (now == kMlHost) {
+                    ++c->h2;
+                    c->hbytes2 += ub;
+                    c->hitems2 += it;
+                    c->hibytes2 += it * ub;
+                }
+            }
         } else ++c->o;
         if (snapped && was != now) ++c->mv;
     }
     void     render(Rec& r, int group, std::string* out);
 
     int     rank_ = 0, n_layer_ = 0, n_trunk_ = 0;
+    int     items_rows_ = 0;   /* tp8 loop P167 */
     int64_t n_expert_ = 0;
     std::vector<int32_t> unit_of_;
     std::vector<int64_t> bytes_;
@@ -211,6 +255,8 @@ private:
     struct Tot {
         uint64_t lines = 0, live = 0, v = 0, h = 0, o = 0, zc_lines = 0, zc = 0, hbytes = 0,
                  mv = 0, lag_lines = 0;
+        uint64_t xi_lines = 0, xi_h = 0, xi_items = 0, xi_hbytes = 0, xi_ibytes = 0;   /* tp8 loop P167 */
+        uint64_t xi_h2 = 0, xi_items2 = 0, xi_hbytes2 = 0, xi_ibytes2 = 0;
     };
     Tot      tot_[kMlKinds];
     uint64_t filed_trunk_ = 0, filed_draft_ = 0, stray_ = 0;

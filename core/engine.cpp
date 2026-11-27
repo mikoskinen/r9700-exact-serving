@@ -826,8 +826,11 @@ int Engine::missl_open() {
         return RAD_OK;
     }
     RAD_INFO("miss log: %d routed layers (%d trunk), %lld experts a rank's row, %d rank%s, written "
-             "to %s every second and at shutdown", n_layer, info.n_trunk, (long long)n_ex,
-             info.tp, info.tp == 1 ? "" : "s", path);
+             "to %s every second and at shutdown%s", n_layer, info.n_trunk, (long long)n_ex,
+             info.tp, info.tp == 1 ? "" : "s", path,
+             miss_items_rows() > 0 ? fmt("; %s=%d: a '#xi' line names the host units' %d-row work items of every trunk pass of more "
+                                         "than %d rows (tp8 loop P167)", kMissItemsEnv, miss_items_rows(), miss_items_rows(),
+                                         miss_items_rows()).c_str() : "");
     return RAD_OK;
 }
 
