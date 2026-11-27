@@ -2652,6 +2652,45 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
                 if (checkpoint_pos) *checkpoint_pos = ts_inner ? ts : -1;
                 cone1_note(r->id, n_computed, 0);
             }
+        } else if (cone1_bal_on()) {
+            /* prefill15 lever CB2 (RADIANCE_SCHED_CONE1_BAL=1; unset = off): the piece BEFORE a join. Where this piece at `want` leaves a
+             * rest (r2) that the next piece would join through the end (its end within R of T1, the join fits) and that join is longer
+             * than this piece, this piece runs to `back` instead -- the deeper of (a) half of what is left and (b) T1 - R, on the
+             * cut grid G -- so the last two pieces run about the same rows: the leader's last head (the X1 its follower waits for in its
+             * last pass: 3,489 rows 177 ms against the follower's 2,048-row 102-ms pass before it at cold 16k, an 84-ms X1 wait in
+             * mx88) and the follower's pass before it even out, and the last pass's body runs fewer rows. Only where no target lies
+             * in this piece or between it and the end (but lever G's inner tail), as CONE1's own rule; chunking only (rule A). */
+            const int64_t Q = std::max<int64_t>(geo_.quantum, 1), G = kTailMinPiece % Q == 0 ? kTailMinPiece : Q;
+            const int64_t r2 = n_target - e, e2 = e + want;
+            bool in_way = ts > n_computed && ts < n_target && !ts_inner;
+            const int64_t keep = keep_at > 0 ? keep_at / geo_.quantum * geo_.quantum : 0;
+            if (keep > n_computed && keep < n_target) in_way = true;
+            if (!in_way && psk_k_ > 0 && (psk_mode_ == 2 || psk_mode_ == 3 || (psk_mode_ == 4 && psk_cr_ != 1))) {
+                int64_t o = 0, g = 0;
+                psk_grid(geo_, &o, &g);
+                const int64_t q32 = psk_mode_ == 3 ? psk_q(psk_i_at(32768)) : -1;
+                if (g > 0)
+                    for (int64_t i = psk_i_at(n_computed + 1), q = psk_q(i); q < n_target; q = psk_q(++i))
+                        if (q > n_computed && (i % psk_k_ == 0 || q == q32)) { in_way = true; break; }
+            }
+            const bool wide = fn4::cone1_wide(tail_inner_sw_);
+            const auto fits = [&](int64_t rows) {
+                return rows <= budget && rows <= ti_limit_ &&
+                       (span_now_ || wide || geo_.shared_tok <= 0 || rows <= geo_.shared_tok);
+            };
+            if (!in_way && r2 > want && t1 - e2 < R && fits(r2)) {
+                const int64_t back = std::min((n_computed + rest / 2) / G * G, (t1 - R) / G * G);
+                if (back > e && back % Q == 0 && fits(back - n_computed) && n_target - back <= r2 && t1 - back >= R) {
+                    static std::atomic<int> said_bal{0};
+                    if (said_bal.exchange(1) == 0)
+                        RAD_INFO("scheduler: lever CB2 (RADIANCE_SCHED_CONE1_BAL=1, prefill15): request %llu's piece from %lld runs %lld rows "
+                                 "instead of %lld, so the joined last piece runs %lld rows instead of %lld (the last two even; said once)",
+                                 (unsigned long long)r->id, (long long)n_computed, (long long)(back - n_computed), (long long)want,
+                                 (long long)(n_target - back), (long long)r2);
+                    want = back - n_computed;
+                    if (checkpoint_pos) *checkpoint_pos = -1;
+                }
+            }
         }
     }
 
@@ -2685,6 +2724,12 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
 }
 
 /* tp8 loop P128 (lever CONE1): one count a (request, piece start) and outcome; the first merge of the process is said once. */
+/* prefill15 lever CB2 (RADIANCE_SCHED_CONE1_BAL=1 at start; unset = off) */
+bool Scheduler::cone1_bal_on() {   /* read at each piece's plan (a host test sets it in process); one getenv a planned piece */
+    const char* e = std::getenv("RADIANCE_SCHED_CONE1_BAL");
+    return e && !std::strcmp(e, "1");
+}
+
 void Scheduler::cone1_note(uint64_t id, int64_t at, int kind) const {
     if (id == cone1_last_id_ && at == cone1_last_at_ && kind == cone1_last_kind_) return;
     cone1_last_id_ = id;

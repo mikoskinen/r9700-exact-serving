@@ -1240,6 +1240,7 @@ private:
     mutable int64_t  cone1_last_at_ = -1;
     mutable int      cone1_last_kind_ = -1;
     void cone1_note(uint64_t id, int64_t at, int kind) const;
+    static bool cone1_bal_on();   /* prefill15 lever CB2 (RADIANCE_SCHED_CONE1_BAL=1) */
     /* A request has latched the lever in this process: snapshots off the resume grid may exist (admit_one's short-resume
      * rule and plan_chunk's off-grid start act only then, so the switch at 0 from start is today's scheduler). */
     bool          tg_seen_ = false;

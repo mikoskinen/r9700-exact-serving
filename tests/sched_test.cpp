@@ -16395,6 +16395,103 @@ TEST(lanes_cone1_joins_the_16k_cell_once_it_spans) {
     }
 }
 
+/* prefill15 lever CB2 (RADIANCE_SCHED_CONE1_BAL=1): the cold-16k plan of the test above (span_min 8192, CONE1 2592, tail grid 256) with
+ * the piece BEFORE the join run to the deeper of half the rest and T1 - R on the 128 grid, so the last two pieces even out (today
+ * 2,048 + 3,489 rows); unset = today's 7 pieces exactly; the same count, every other piece equal, the cone (R = 2,592 rows from T1)
+ * inside the last piece, the fine tail's snapshot still inside it. */
+TEST(lanes_cb2_evens_the_last_two_pieces_of_the_16k_cell) {
+    const int64_t n_prompt = 15777;
+    std::vector<std::pair<int64_t, int64_t>> got[2];
+    int ck_last[2] = { -1, -1 };
+    for (int arm = 0; arm < 2; ++arm) {
+        if (arm) setenv("RADIANCE_SCHED_CONE1_BAL", "1", 1);
+        else unsetenv("RADIANCE_SCHED_CONE1_BAL");
+        TgSwitch tg(256);
+        TiSwitch ti(2592);
+        Lanes L;
+        L.grid = 2048;
+        L.cfg.prefill_span = 2;
+        L.cfg.pp_plan_prefix = true;
+        L.max_tok = 4160;
+        L.max_ctx = 140000;
+        L.kv_blocks = 16384;
+        L.stage_rows = 1024;
+        L.win = 16;
+        L.seqs = 6;
+        const int lanes = 2;
+        REQUIRE_EQ(L.start(lanes), RAD_OK);
+        L.set.set_span_tail(8192);
+        L.set.set_span_short(24576);
+        for (int l = 0; l < lanes; ++l) {
+            L.at(l).set_tail_inner_capable(true);
+            L.at(l).set_psk_mode(4);
+            L.at(l).set_psk_cr(1, 5152);
+            L.at(l).set_psk_k(8);
+            L.at(l).set_span_min(8192);
+        }
+        const uint64_t s = L.submit(0, (int)n_prompt, 2);
+        REQUIRE(s != 0);
+        std::vector<int> fifo;
+        std::vector<char> busy((size_t)lanes, 0);
+        int next = 0, failed = 0;
+        for (int round = 0; round < 400; ++round) {
+            const Request* rq = L.req(0, s);
+            if (!rq || rq->state == ReqState::Failed || rq->state == ReqState::Finished || !rq->output.empty()) break;
+            std::vector<int> todo;
+            for (int k = 0; k < lanes; ++k) todo.push_back((next + k) % lanes);
+            for (size_t at = 0; at < todo.size(); ++at) {
+                const int l = todo[at];
+                if (busy[(size_t)l]) continue;
+                std::vector<int> order, idle_after;
+                for (int j = 1; j < lanes; ++j)
+                    if (!busy[(size_t)((l + j) % lanes)]) {
+                        order.push_back((l + j) % lanes);
+                        idle_after.push_back((l + j) % lanes);
+                    }
+                for (int f : fifo) order.push_back(f);
+                const RadBatch* b = L.plan(l, order);
+                if (!b) continue;
+                for (const StepEntry& e : L.at(l).plan().e)
+                    if (e.is_prefill && e.seq == s) {
+                        got[arm].push_back({ e.ctx_len, e.ctx_len + e.n_tokens });
+                        if (e.ctx_len + e.n_tokens == n_prompt) ck_last[arm] = e.ckpt_tok;
+                    }
+                busy[(size_t)l] = 1;
+                fifo.push_back(l);
+                next = (l + 1) % lanes;
+                todo.insert(todo.begin() + (ptrdiff_t)at + 1, idle_after.begin(), idle_after.end());
+            }
+            if (fifo.empty()) break;
+            const int l = fifo.front();
+            fifo.erase(fifo.begin());
+            if (L.commit(l, 5) < 0) ++failed;
+            busy[(size_t)l] = 0;
+        }
+        CHECK_EQ(failed, 0);
+        REQUIRE(L.req(0, s) != nullptr);
+        CHECK_EQ(L.req(0, s)->n_computed, n_prompt);
+        std::sort(got[arm].begin(), got[arm].end());
+    }
+    unsetenv("RADIANCE_SCHED_CONE1_BAL");
+    REQUIRE_EQ(got[0].size(), (size_t)7);
+    REQUIRE_EQ(got[1].size(), (size_t)7);
+    CHECK_EQ(got[0].back().first, 12288);                         /* today: ... + 2,048 + 3,489 */
+    for (size_t i = 0; i + 2 < got[1].size(); ++i) CHECK(got[1][i] == got[0][i]);
+    const auto p5 = got[1][5], p6 = got[1][6];
+    CHECK_EQ(p5.first, 10240);
+    CHECK_EQ(p6.second, n_prompt);
+    CHECK_EQ(p5.second, p6.first);
+    CHECK_EQ(p6.first % 128, 0);
+    const int64_t tail = (n_prompt - 128) / 256 * 256;            /* lever G's inner tail = T1 */
+    CHECK(tail - p6.first >= 2592);                                /* the cone inside the last piece */
+    const int64_t a = p5.second - p5.first, bb = p6.second - p6.first;
+    CHECK(a > 2048 && bb < 3489);
+    CHECK(std::llabs(a - bb) <= 256);                              /* about even */
+    CHECK_EQ(p6.first + ck_last[1] + 1, tail);                     /* the inner tail's snapshot still inside the last piece */
+    fprintf(stderr, "    CB2: today's last two %lld + %lld rows -> %lld + %lld rows\n", (long long)(got[0][5].second - got[0][5].first),
+            (long long)(got[0][6].second - got[0][6].first), (long long)a, (long long)bb);
+}
+
 /* tp8 loop M2 (the 20:58 PROFILE: no lane step for 320-430 ms after every MIXED step): lever DST under lanes. A newcomer
  * that joins a lane beside decode rows is cut by option D on sched_mixed_tok's grid (576 -> 512-row pieces), one piece a
  * home-lane step, the same boundaries one lane plans (the plan is a function of the switches, not of the decode rows
