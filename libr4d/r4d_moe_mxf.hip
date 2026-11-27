@@ -1006,6 +1006,19 @@ int mxf_bmaj_env() {
 // u8 [N, 8 ceil(K/640) + 4] (N K / 32 -> 8.5 % / 12 % of it at K 5120 / 640), so every unit is smaller (gate_up 1280 x 5120 + down
 // 5120 x 640: 5,222,400 -> 5,063,680 B, -3.04 %; the odd class 4,177,920 -> 4,063,232 B, -2.75 %); the core sizes slots, pools and
 // copies from the layout's bytes. The kernel reads the same bytes in both. 0 / unset: the 8-bit plane with Wref in its low bits.
+// R4D_MXF_PAD4K (default 1; D3K fix 27.11.): at R4D_MXF_D3=2 the d weight's stored size rounds up to 4 KiB (zero bytes after the
+// plane + scales), so every weight of an expert unit starts on 4 KiB and the unit's byte count equals its slot stride -- the two
+// properties every release-bytes unit (D3=1 / d8 / a8) has and START 66's even class did not (5,063,680 B in 5,066,752 B slots,
+// its down weights at non-4 KiB offsets). The stride, the placement and the capacity stay START 66's; the kernel reads the same
+// bytes. 0 = START 66's layout (the negative control).
+int mxf_pad4k_env() {
+    static const int v = [] { const char* e = std::getenv("R4D_MXF_PAD4K"); return e && e[0] == '0' && !e[1] ? 0 : 1; }();
+    return v;
+}
+long long mxf_d3k_bytes(long long N, long long K) {
+    const long long b = N * (8 * ((K / 64 + 9) / 10) + 4);
+    return mxf_pad4k_env() ? (b + 4095) & ~4095LL : b;
+}
 int mxf_d3_env() {
     static const int v = [] {
         const char* e = std::getenv("R4D_MXF_D3");
@@ -1044,7 +1057,7 @@ extern "C" int r4d_rad_layout_moe_mxf(const RadParam* p, int n_p, int operand, c
     if (!r4d_enc::affine(enc, RAD_FP4E2M1, RAD_E8M0, 1, 32)) return RAD_E_DTYPE;
     if (!out || !pl || !sel || !r4d_enc::selects(enc, sel, n, d ? "scale" : "codes") || !r4d_enc::dims(pl[0], N, d ? K / 32 : K))
         return RAD_E_SHAPE;
-    if (d && mxf_d3_env() == 2) mxf_fill(out, "r4d.mxf2.d3k", RAD_U8, N, 8 * ((K / 64 + 9) / 10) + 4, N * (8 * ((K / 64 + 9) / 10) + 4));
+    if (d && mxf_d3_env() == 2) mxf_fill(out, mxf_pad4k_env() ? "r4d.mxf2.d3k4" : "r4d.mxf2.d3k", RAD_U8, N, 8 * ((K / 64 + 9) / 10) + 4, mxf_d3k_bytes(N, K));
     else if (d) mxf_fill(out, mxf_d3_env() ? "r4d.mxf2.d3cs" : "r4d.mxf2.d8w", RAD_E8M0, N, K / 32, N * K / 32);
     else mxf_fill(out, mxf_bmaj_env() ? "r4d.mxf2.rec.bm" : "r4d.mxf2.rec.tm", RAD_FP4E2M1, N, K, N * K / 2);
     return RAD_OK;
@@ -1136,7 +1149,10 @@ extern "C" int r4d_rad_relayout_moe_mxf(const RadParam* p, int n_p, int operand,
     if (!said.exchange(1))
         std::fprintf(stderr, "radiance: libr4d: lever MXF: the routed experts are relaid at load: %s code records + %s (R4D_MXF_D3=%d, "
                              "R4D_MXF_BMAJ=%d); a row of E8M0 span > %d stops the load\n", mxf_bmaj_env() ? "bundle-major" : "tile-major",
-                     mxf_d3_env() == 2 ? "the 3-bit d plane + f32 channel scales, COMPACT units (smaller than the release's)"
+                     mxf_d3_env() == 2 ? (mxf_pad4k_env() ? "the 3-bit d plane + f32 channel scales, COMPACT units (smaller than the release's), "
+                                                            "each weight on 4 KiB, unit bytes = slot stride (R4D_MXF_PAD4K=1)"
+                                                          : "the 3-bit d plane + f32 channel scales, COMPACT units (smaller than the release's), "
+                                                            "unpadded (R4D_MXF_PAD4K=0: START 66's layout)")
                      : mxf_d3_env() ? "the 3-bit d plane + f32 channel scales inside the release's byte count"
                                     : "the 8-bit d plane with the row's max exponent in its low bits (the release's byte count)",
                      mxf_d3_env(), mxf_bmaj_env(), mxf_d3_env() ? 7 : 8);
@@ -1147,6 +1163,7 @@ extern "C" int r4d_rad_relayout_moe_mxf(const RadParam* p, int n_p, int operand,
     long long N = 0, K = 0; bool d = false;
     mxf_lay_geom(p, n_p, operand, &N, &K, &d);
     long long bad_row = -1; int span = 0;
+    if (d && mxf_d3_env() == 2) std::memset(dst, 0, (size_t)dst_bytes);   // the 4 KiB pad after the plane + scales: zeros
     const int st = r4d_mxf_relayout_host((const uint8_t*)pl[0].data, N, K, d ? (mxf_d3_env() == 2 ? 4 : mxf_d3_env() ? 3 : 1) : 0, mxf_bmaj_env(), (uint8_t*)dst, &bad_row, &span);
     if (st != RAD_OK)
         std::fprintf(stderr, "radiance: libr4d: moe_mxf: an expert's E8M0 row %lld (of %lld, K %lld) spans %d > %d below its max, past the MXF "
