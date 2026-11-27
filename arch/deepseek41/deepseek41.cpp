@@ -2367,6 +2367,24 @@ static void sw_atomic_max(std::atomic<int>& a, int v) {
 static std::atomic<int> g_sw_gar_decl{0};      /* the largest bound a layer declared */
 static std::atomic<int> g_sw_shexp{0};
 static std::atomic<int> g_sw_shexp_ok{0};      /* a trunk layer's shared arm is lane-safe */
+/* Lever TLF (DRAFTER track 27.11.2026 round 254): the TRUNK MoE in lever SL2's late lane form (kMoeLateBit, rad_block_moe_fp8.h) at
+ * one-segment decode-height passes (r0 0, all T <= kMoeShexpLaneRows rows) of every trunk layer whose shared arm is lane-safe: lane 1
+ * forked behind the router chain (right before the route report) takes the shared arm (ones fill / gate, gate_up, down or fold e)
+ * and the ffn mix (mix_f_beside), lane 0 the route report, the routed gate_up and the routed down right behind it, joined before
+ * the gather. Today (one lane) the shared arm + the mix split are issued unordered behind the routed gate_up, get CUs only as its
+ * blocks retire, and the ordered mix finish holds the routed down until they end: START 88 follower stamps, a 33..48-row pass,
+ * routed gate_up end -> routed down start 35.8 us p50 a layer (21 layers = 701.9 us a pass), leader trunk 38.6 us. Declared by the
+ * start env RADIANCE_DS41_TLF=1 (=0 declares nothing either; anything else refuses the declare): the ffn mix's buffers (m.h1,
+ * pre_f, post, comb) and the MoE input act.x out of the sharing pool (Ctx::lane1_ rule 3; the arm's own are MoeFP8's); issued by the
+ * in-process switch ds41_shexp_lane + 16 (e.g. 22 = 6 + 16), accepted only where declared. The same ops over the same operands,
+ * only their lanes and queue order (rule A). */
+static std::atomic<int> g_sw_tlf_decl{0};
+static std::atomic<long long> g_tlf_passes{0};   /* the first-pass line */
+static int tlf_env() {
+    const char* e = std::getenv("RADIANCE_DS41_TLF");
+    if (!e || !*e || !std::strcmp(e, "0")) return 0;
+    return !std::strcmp(e, "1") ? 1 : -1;
+}
 static std::atomic<int> g_sw_shexp_env{-1};    /* RADIANCE_DS41_SHEXP_LANE, read once */
 /* Lever K1's exact launch folds (10.11.2026), each declared beside the ops it folds only when its environment
  * asks (RADIANCE_DS41_KVFOLD / _OFOLD / _ONEFILL = 1 or on, read at the first declare; unset: nothing more is
@@ -4010,8 +4028,12 @@ extern "C" int rad_fn4_accepts(const char* name, int value) {
     if (!std::strcmp(name, "ds41_shexp_lane")) {   /* 2: lever F4P (ds41-pf2), prefill-height passes only */
         /* tp8 loop D42: + 4 (kMoeSdfBit) = SDF, the shared down ahead of the routed down at decode-height passes whose
          * arm is on lane 0 (any trunk layer with a shared arm: no lane-safety needed); v & 3 = the lane form as before */
-        const int lf = value & 3;
-        return value >= 0 && value <= 6 && lf != 3 &&
+        /* lever TLF (round 254): + 16 (kMoeLateBit) = the late lane form at one-segment decode-height passes, where
+         * RADIANCE_DS41_TLF=1 declared it and a trunk layer's arm is lane-safe */
+        const int late = value >= 0 ? value & kMoeLateBit : 0, v = value - late;
+        const int lf = v & 3;
+        if (late && !(g_sw_tlf_decl.load(std::memory_order_relaxed) && g_sw_shexp_ok.load(std::memory_order_relaxed))) return -1;
+        return v >= 0 && v <= 6 && lf != 3 &&
                (lf == 0 || g_sw_shexp_ok.load(std::memory_order_relaxed)) ? 1 : -1;
     }
     if (const K1Switch* k = k1_switch(name))
@@ -9485,6 +9507,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* ---- end lever DIR ---- */
     }
     DS_TRY(buffers(b, m));
+    /* lever TLF (round 254): the trunk MoE's late lane form -- what its lane 1 touches beside lane 0 (the ffn mix reads h1 and
+     * writes pre_f / post / comb; the shared arm reads act.x) out of the sharing pool (Ctx::lane1_ rule 3) */
+    if (tlf_env() < 0) {
+        fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_TLF=%s is not 0 / 1\n", std::getenv("RADIANCE_DS41_TLF"));
+        return RAD_E_INVAL;
+    }
+    if (tlf_env() > 0) {
+        for (rad_buf h : { m.h1, m.pre_f, m.post, m.comb, m.act.x }) DS_TRY(rad_buf_concurrent(b, h));
+        g_sw_tlf_decl.store(1, std::memory_order_relaxed);
+        rad_note(b, "lever TLF (RADIANCE_DS41_TLF): the trunk MoE's late lane form declared (ds41_shexp_lane + 16 issues it)");
+        if (ctx->rank == 0 && !ctx->shape_probe)
+            fprintf(stderr, "radiance: deepseek41: lever TLF (RADIANCE_DS41_TLF=1): the trunk MoE's shared arm + ffn mix on lane 1 "
+                            "forked behind the router, the routed gate_up + down on lane 0, at one-segment passes of <= %lld rows "
+                            "of lane-safe layers; issued at switch ds41_shexp_lane + %d (now %d)\n",
+                    (long long)kMoeShexpLaneRows, kMoeLateBit, g_sw_shexp.load(std::memory_order_relaxed));
+    }
     /* tp8 loop P13: the buffer RADIANCE_DS41_PIPE2's lane-1 all-reduce reduces in place beside lane 0's work (the MoE's
      * output rows, act.x) stays out of the sharing pool (Ctx::lane1_ rule 3) */
     if (m.pipe2 > 0) DS_TRY(rad_buf_concurrent(b, m.act.x));
@@ -14952,6 +14990,11 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
         /* the MoE: one pass a segment (the router, the experts at the segment's rows, the shared arm, the gather and
          * the all-reduce over its rows); the ffn mix beside the first (r0 = 0) */
         pfl.sub(l, 7);   /* P42 step 2: f = the MoE */
+        if (T <= kMoeShexpLaneRows && (g_sw_shexp.load(std::memory_order_relaxed) & kMoeLateBit) && L.moe.shexp_lane_ok &&
+            rad_rank(x) == 0 && g_tlf_passes.fetch_add(1, std::memory_order_relaxed) == 0)   /* lever TLF (round 254) */
+            fprintf(stderr, "radiance: deepseek41: lever TLF: first trunk MoE issued with ds41_shexp_lane %d (late lane form at a "
+                            "one-segment pass of <= %lld rows; layer %d, %lld rows)\n",
+                    g_sw_shexp.load(std::memory_order_relaxed), (long long)kMoeShexpLaneRows, l, (long long)T);
         MixBeside mb{ &L, &m, T };
         MoeFP8::Beside bs;
         bs.fn = mix_f_beside;
