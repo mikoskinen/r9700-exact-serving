@@ -2511,7 +2511,7 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                             "gate_up copy job ends at the next 64 KiB above the down codes' start, so the bytes after the gate_up region "
                             "land with it), each + 8 x K, K 1 .. 15 (8 .. 127; lever FSB, tp8 loop D171: a pipeline follower copies up "
                             "to 16 x K pooled units a rank of a BG body's next segment into slab slots behind the segment it issued; + 128 "
-                            "with K >= 1, 136 .. 255: the swap right before the gap's first other pass, none in a gap without one); "
+                            "with K >= 1, 136 .. 255: a swap right before each other pass in the gap, none in a gap without one); "
                             "placement only (rule A); set on both nodes";
             return false;
         }
