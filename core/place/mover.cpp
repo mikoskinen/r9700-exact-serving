@@ -92,6 +92,7 @@ Mover::~Mover() {
         for (const PrbWinLayer& l : prbw_.layers) if (l.done) rad_event_destroy(l.done);
     }
     if (prb_t1_) rad_event_destroy(prb_t1_);
+    if (prb_tg_) rad_event_destroy(prb_tg_);   /* PREFILL r116 */
     for (ClassPools& c : pools_)
         if (c.park_base) rad_dev_free(c.park_base, RAD_MEM_HOST_PINNED);
     /* Lever DL's host copies are always the mover's own (outside the budget). */
@@ -2530,7 +2531,8 @@ bool Mover::prb_pooled(int32_t u) const {
     return us.tier == Tier::HostPinned && us.slab_slot < 0 && us.pool_slot >= 0 && !unit_in_flight(u);
 }
 
-int Mover::prb_copy_time(float* ms, int64_t* bytes) {
+int Mover::prb_copy_time(float* ms, int64_t* bytes, float* start) {
+    if (start) *start = -1.0f;
     if (!prb_t_live_ || !prb_t0_ || !prb_t1_) return 0;
     if (rad_event_query(prb_t1_) != 1) return 0;
     prb_t_live_ = false;
@@ -2538,6 +2540,12 @@ int Mover::prb_copy_time(float* ms, int64_t* bytes) {
     if (rad_event_elapsed_ms(prb_t0_, prb_t1_, &v) < 0) return -1;
     if (ms) *ms = v;
     if (bytes) *bytes = prb_t_bytes_;
+    /* PREFILL r116: the gate mark -> the copies' start mark (both landed: t0 precedes t1 on the transfer stream, and the gate mark
+     * precedes the wait t0 sits behind) */
+    float g = 0.0f;
+    if (start && prb_tg_live_ && prb_tg_ && rad_event_query(prb_tg_) == 1 && rad_event_elapsed_ms(prb_tg_, prb_t0_, &g) == 0)
+        *start = g < 0.0f ? 0.0f : g;
+    prb_tg_live_ = false;
     return 1;
 }
 
@@ -2614,6 +2622,10 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
     if (!prb_t1_ && rad_event_create_local(&prb_t1_) < 0) prb_t1_ = nullptr;
     const bool timed = prb_t0_ && prb_t1_ && rad_event_record(prb_t0_, mover_) >= 0;
     prb_t_live_ = false;
+    /* PREFILL round 116 (P143): the compute stream's mark at the gate, so the copy line can say how long the copies waited behind
+     * earlier transfer-stream work once the gate had passed (a card-local mark beside the gate's record; nothing waits on it) */
+    if (timed && !prb_tg_ && rad_event_create_local(&prb_tg_) < 0) prb_tg_ = nullptr;
+    prb_tg_live_ = timed && prb_tg_ && rad_event_record(prb_tg_, compute_) >= 0;
     /* 3. The `in` units into the freed slots of their class, in the order given, one copy list and one event a layer. */
     std::vector<RadCopySeg> segs;
     std::vector<std::pair<int32_t, int64_t>> group;   /* unit, slot */

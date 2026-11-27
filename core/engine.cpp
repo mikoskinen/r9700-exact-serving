@@ -5038,11 +5038,11 @@ int Engine::prb_bringup() {
 /* Lever PIE / PRB: the last swap's copies on rank 0's card, once they have landed (one line a swap). */
 void Engine::prb_copy_line() {
     if (!prb_copy_what_ || ranks_.empty()) return;
-    float ms = 0.0f;
+    float ms = 0.0f, start = -1.0f;
     int64_t bytes = 0;
     Rank& r0 = *ranks_[0];
     if (rad_dev_set(r0.device) < 0) return;
-    const int got = r0.mover.prb_copy_time(&ms, &bytes);
+    const int got = r0.mover.prb_copy_time(&ms, &bytes, &start);
     if (got == 0) return;
     if (got < 0) {   /* the marks landed but the backend did not time them: say so once */
         if (!pie_acc_.untimed++)
@@ -5055,8 +5055,12 @@ void Engine::prb_copy_line() {
     ++pie_acc_.copy_lines;
     pie_acc_.copy_ms += ms;
     pie_acc_.copy_gib += gib;
-    RAD_INFO("lever PRB: the %s's copies on rank 0's card: %.1f ms for %s = %.1f GB/s (tp8 loop P132)", prb_copy_what_, (double)ms,
-             humanb(bytes).c_str(), ms > 0.0f ? (double)bytes / ((double)ms * 1e6) : 0.0);
+    /* PREFILL round 116 (QUEUE R116 / P143): + when the copies started, counted from the compute stream's mark at the swap's gate
+     * (behind the work issued before the swap: for PEL's leave the prompt's last head) -- late = the transfer stream was still busy */
+    char st[96] = "";
+    if (start >= 0.0f) std::snprintf(st, sizeof st, ", started +%.1f ms after the swap's gate on the compute stream", (double)start);
+    RAD_INFO("lever PRB: the %s's copies on rank 0's card: %.1f ms for %s = %.1f GB/s%s (tp8 loop P132)", prb_copy_what_, (double)ms,
+             humanb(bytes).c_str(), ms > 0.0f ? (double)bytes / ((double)ms * 1e6) : 0.0, st);
     prb_copy_what_ = nullptr;
 }
 

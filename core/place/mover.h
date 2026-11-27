@@ -753,7 +753,11 @@ public:
      * the gate's wait, one after the last copy list) with their bytes. 1 once per swap that copied something, when both
      * marks have passed and the backend timed them (-1 once if it could not time them); a later swap before the read
      * replaces the marks. */
-    int      prb_copy_time(float* ms, int64_t* bytes);   /* 1 read, 0 not yet (or no swap to read), -1 landed but not timed */
+    int      prb_copy_time(float* ms, int64_t* bytes, float* start = nullptr);   /* 1 read, 0 not yet (or no swap to read), -1 landed but not timed */
+    /* PREFILL round 116 (QUEUE R116 / P143): `start` (when given) = card ms from the compute stream's mark at the swap's gate to the
+     * transfer stream's mark once the gate's wait passed, i.e. how long the copies waited behind earlier transfer-stream work after
+     * the work they are ordered behind was done (~0: they started at the gate; -1: not timed). Marks only (one card-local event
+     * recorded on the compute stream beside the gate's): the copies, their order, the events and the placement are unchanged. */
     /* prefill15 T2 (RADIANCE_PP_PRB_WINDOW, core/place/prb_window.h; default off): with prb_window_on(true) each prompt_swap that
      * copies something also records card-local marks -- g on the compute stream at its gate, c0 / c1 and one a layer list on the
      * transfer stream -- and prb_window_take hands them over once (the caller owns and destroys the events). Marks only: the copies,
@@ -1141,6 +1145,8 @@ private:
     std::vector<PrbLayerEv> prb_ev_;
     RadEvent              prb_gate_ = nullptr;
     RadEvent              prb_t0_ = nullptr, prb_t1_ = nullptr;   /* lever PIE: the last swap's copy marks */
+    RadEvent              prb_tg_ = nullptr;   /* PREFILL r116: the compute stream's mark at the last swap's gate (prb_copy_time's start) */
+    bool                  prb_tg_live_ = false;
     int64_t               prb_t_bytes_ = 0;
     bool                  prb_t_live_ = false;
     bool                  prbw_on_ = false;    /* prefill15 T2 */

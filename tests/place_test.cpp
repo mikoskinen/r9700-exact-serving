@@ -3204,6 +3204,73 @@ TEST(lever_prb_prompt_swap_moves_the_body_in_and_back_by_address) {
     }
 }
 
+/* PREFILL round 116 (QUEUE R116 / P143): the PRB copy line's start -- card ms from the compute stream's mark at a swap's gate to its
+ * copies' start on the transfer stream. A swap on an idle transfer stream starts at its gate (~0); one queued behind earlier transfer
+ * work starts that work's length later. Marks only: the same units move, with the same bytes, either way. */
+TEST(lever_prb_copy_line_says_when_the_copies_started_after_the_gate) {
+    PrbRig r;
+    REQUIRE(r.plan.dynamic);
+    CHECK_OK(r.build());
+    REQUIRE(r.m.prb_keep());
+    const std::vector<uint8_t> before = r.resident();
+    std::vector<int32_t> body_pooled, other_res;
+    for (int32_t u : r.units) {
+        const MoveUnit& mu = r.plan.units[(size_t)u];
+        if (mu.layer < PrbRig::kB && r.m.prb_pooled(u)) body_pooled.push_back(u);
+        if (mu.layer >= PrbRig::kB && r.m.prb_resident(u)) other_res.push_back(u);
+    }
+    REQUIRE(body_pooled.size() >= 2);
+    REQUIRE(other_res.size() >= body_pooled.size());
+    std::vector<int32_t> out(other_res.begin(), other_res.begin() + (ptrdiff_t)body_pooled.size());
+    /* 1. an idle transfer stream: the copies start at the gate */
+    int64_t placed = 0, bytes = 0;
+    float ms = -1.0f, st = -1.0f;
+    int64_t cb = -1;
+    CHECK_OK(r.m.prompt_swap(body_pooled, out, &r.h, &placed, &bytes));
+    CHECK_EQ(placed, (int64_t)body_pooled.size());
+    rad_stream_sync(r.compute);
+    rad_stream_sync(r.m.transfer_stream());
+    CHECK_EQ(r.m.prb_copy_time(&ms, &cb, &st), 1);
+    CHECK(ms >= 0.0f);
+    CHECK(st >= 0.0f);
+    CHECK_EQ(cb, bytes);
+    CHECK_EQ(r.m.prb_copy_time(&ms, &cb, &st), 0);   /* read once */
+    CHECK(st < 0.0f);                                 /* nothing read: no start */
+    CHECK(r.bytes_ok());
+    r.m.prb_settle();
+    /* 2. the way back, queued behind earlier transfer-stream work (a 192 MiB copy, timed by its own marks): the copies start that
+     *    copy's length after the gate (the gate's compute mark lands at once: nothing runs on the compute stream) */
+    const int64_t qb = 192 * MiB;
+    void* qa = rad_dev_alloc(qb, RAD_MEM_DEVICE);
+    void* qc = rad_dev_alloc(qb, RAD_MEM_DEVICE);
+    REQUIRE(qa && qc);
+    RadEvent q0 = nullptr, q1 = nullptr;
+    REQUIRE(rad_event_create_local(&q0) == 0 && rad_event_create_local(&q1) == 0);
+    rad_stream_sync(r.compute);
+    CHECK_OK(rad_event_record(q0, r.m.transfer_stream()));
+    CHECK_OK(rad_memcpy_async(qc, qa, qb, r.m.transfer_stream()));
+    CHECK_OK(rad_event_record(q1, r.m.transfer_stream()));
+    CHECK_OK(r.m.prompt_swap(out, body_pooled, &r.h, &placed, &bytes));
+    CHECK_EQ(placed, (int64_t)out.size());
+    rad_stream_sync(r.compute);
+    rad_stream_sync(r.m.transfer_stream());
+    float qms = -1.0f;
+    CHECK_OK(rad_event_elapsed_ms(q0, q1, &qms));
+    CHECK_EQ(r.m.prb_copy_time(&ms, &cb, &st), 1);
+    CHECK(qms > 0.0f);
+    CHECK(st >= 0.5f * qms);   /* behind the queued copy (the swap was issued right after it) */
+    CHECK(ms >= 0.0f);
+    CHECK_EQ(cb, bytes);
+    CHECK(r.bytes_ok());
+    CHECK(r.disjoint());
+    r.m.prb_settle();
+    CHECK(r.resident() == before);   /* the same moves as without the marks */
+    rad_event_destroy(q0);
+    rad_event_destroy(q1);
+    rad_dev_free(qa, RAD_MEM_DEVICE);
+    rad_dev_free(qc, RAD_MEM_DEVICE);
+}
+
 /* Lever PIE (tp8 loop P132, PREFILL round 111): the body enters while the leader is idle, the next head release adopts it
  * with a top-up -- the body units that left the card since (on the pair: the arena's recall of its lent slots) -- and the
  * prompt's leave restores the residency the idle entry found; or the next step is not a long prompt's body pass and the
