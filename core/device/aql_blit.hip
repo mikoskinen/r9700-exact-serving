@@ -162,6 +162,44 @@ __global__ __launch_bounds__(kLinkThreads) void aql_copy_link(const u32x4* __res
     }
 }
 
+/* tp8 loop D198 (lever SDK, RADIANCE_AQL_LIST_SDMA=0): aql_copy_link for a yielding copy list. Before each `piece` 16-byte words
+ * (whole rounds of kLinkDepth x kLinkThreads) one lane waits until the card's link gate is free -- the low bit of the gate
+ * signal's value clear, the test a yielding SDMA list polls before its first copy and between its 1-MiB pieces
+ * (aql.cpp a_memcpy_list_async) -- so a collective that holds the link shares it with one piece at most. `gate` null: no wait.
+ * The loads and stores are aql_copy_link's: the same bytes. */
+__global__ __launch_bounds__(kLinkThreads) void aql_copy_link_gated(const u32x4* __restrict__ src, u32x4* __restrict__ dst,
+                                                                    uint64_t n, const int64_t* gate, uint64_t piece) {
+    for (uint64_t p0 = 0; p0 < n; p0 += piece) {
+        if (gate) {
+            if (threadIdx.x == 0)
+                while (__hip_atomic_load(gate, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) & 1) __builtin_amdgcn_s_sleep(8);
+            __syncthreads();
+        }
+        const uint64_t pe = n - p0 < piece ? n : p0 + piece;
+        uint64_t i = p0 + threadIdx.x;
+        for (; i + (uint64_t)(kLinkDepth - 1) * kLinkThreads < pe; i += (uint64_t)kLinkDepth * kLinkThreads) {
+            u32x4 v[kLinkDepth];
+#pragma unroll
+            for (int k = 0; k < kLinkDepth; ++k) v[k] = src[i + (uint64_t)k * kLinkThreads];
+#pragma unroll
+            for (int k = 0; k < kLinkDepth; ++k) dst[i + (uint64_t)k * kLinkThreads] = v[k];
+        }
+        if (i < pe) {   /* the last, partial round (a piece is whole rounds, so only the copy's end has one) */
+            u32x4 v[kLinkDepth];
+#pragma unroll
+            for (int k = 0; k < kLinkDepth; ++k) {
+                const uint64_t j = i + (uint64_t)k * kLinkThreads;
+                v[k] = src[j < pe ? j : pe - 1];
+            }
+#pragma unroll
+            for (int k = 0; k < kLinkDepth; ++k) {
+                const uint64_t j = i + (uint64_t)k * kLinkThreads;
+                if (j < pe) dst[j] = v[k];
+            }
+        }
+    }
+}
+
 __device__ __forceinline__ void copy1_body(const unsigned char* __restrict__ src, unsigned char* __restrict__ dst, uint64_t n) {
     const uint64_t stride = (uint64_t)gridDim.x * kThreads;
     for (uint64_t i = (uint64_t)blockIdx.x * kThreads + threadIdx.x; i < n; i += stride)
@@ -389,6 +427,20 @@ extern "C" int rad_aql_blit_copy(void* dst, const void* src, uint64_t bytes, voi
         hipLaunchKernelGGL((link ? aql_copy1 : AQL_PICK(aql_copy1)), dim3(blocks_for(bytes, 4 * kThreads, cap)), dim3(kThreads),
                            0, s, (const unsigned char*)src, (unsigned char*)dst, bytes);
     }
+    return launched();
+}
+
+/* tp8 loop D198 (lever SDK): one link copy that waits for the link gate before each piece (aql_copy_link_gated); an unaligned
+ * copy takes rad_aql_blit_copy's link form, ungated. */
+extern "C" int rad_aql_blit_copy_gated(void* dst, const void* src, uint64_t bytes, void* stream, const void* gate,
+                                       uint64_t piece_bytes) {
+    if (bytes == 0) return 0;
+    if (!aligned16((uint64_t)(uintptr_t)dst | (uint64_t)(uintptr_t)src | bytes)) return rad_aql_blit_copy(dst, src, bytes, stream, true);
+    const uint64_t round = (uint64_t)kLinkDepth * kLinkThreads;
+    uint64_t piece = (piece_bytes / 16 + round - 1) / round * round;
+    if (piece == 0) piece = round;
+    hipLaunchKernelGGL(aql_copy_link_gated, dim3(1), dim3(kLinkThreads), 0, (hipStream_t)stream, (const u32x4*)src, (u32x4*)dst,
+                       bytes / 16, (const int64_t*)gate, piece);
     return launched();
 }
 

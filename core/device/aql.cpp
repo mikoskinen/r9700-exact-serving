@@ -4161,6 +4161,47 @@ void a_free_uncached(void* p) {
     if (p) (void)hipFree(p);
 }
 
+/* tp8 loop D198 (lever SDK, DECODE round 143; DRAFTER NOTE 03:38 ADDENDUM 03:43 28.11.): RADIANCE_AQL_LIST_SDMA=0 (read once; unset /
+ * 1 = today) runs every copy list (the mover's stage, fill and move lists, rad_memcpy_list_async) as the core's link-copy kernels on
+ * the list's own stream instead of the card's SDMA queue, in list order, each waiting for the link gate before every 1-MiB piece
+ * when the list yields (RAD_COPY_YIELD) and a collective has held the link -- the SDMA list's own pacing. Why (M, Xeon GPU1 r280i /
+ * r280j and a pair card): a resident MXF chain at 3,009 rows runs +35..+50 % (Xeon) / +8..+18 % (pair) beside SDMA H2D copies,
+ * -1 / -3 % beside the same copies as kernels; the link-copy kernel is one workgroup with 32 KiB in flight (28.9 GB/s, aql_blit.hip).
+ * Same bytes (rule A). The next-layer prefetch's lists (a_xp_list, their own SDMA queue) are unchanged. */
+extern "C" int rad_aql_blit_copy_gated(void* dst, const void* src, uint64_t bytes, void* stream, const void* gate,
+                                       uint64_t piece_bytes);   /* aql_blit.hip (declared here, not in aql.h: fn4_switch.h includes it) */
+bool list_sdma_off() {
+    static const bool off = [] {
+        const char* e = std::getenv("RADIANCE_AQL_LIST_SDMA");
+        const bool v = e && e[0] == '0' && !e[1];
+        if (v)
+            std::fprintf(stderr, "radiance: aql: RADIANCE_AQL_LIST_SDMA=0 -- copy lists run as the core's link-copy kernels on their "
+                                 "stream, paced by the link gate, not on the SDMA queue (lever SDK, tp8 loop D198)\n");
+        else if (e && *e && !(e[0] == '1' && !e[1]))
+            std::fprintf(stderr, "radiance: aql: RADIANCE_AQL_LIST_SDMA=%s is not 0 / 1: copy lists stay on the SDMA queue\n", e);
+        return v;
+    }();
+    return off;
+}
+
+/* One list segment as a link-copy kernel (lever SDK): a_memcpy_async's fences, the gated link kernel when either side is off the
+ * card, the full-grid copy when both are on it (no link to share). */
+int memcpy_link_gated(void* dst, const void* src, int64_t bytes, RadStream rs, const void* gate) {
+    Stream* s = ours(rs);
+    if (!s) return RAD_E_INVAL;
+    const void* gd = nullptr;
+    const void* gs = nullptr;
+    const Loc ld = locate(dst, s, &gd);
+    const Loc ls = locate(src, s, &gs);
+    if (ld == kPageable || ls == kPageable) return a_memcpy_async(dst, src, bytes, rs);
+    const uint8_t fence = (ls != kDevLocal ? kFenceAcquireSystem : 0) | (ld != kDevLocal ? kFenceReleaseSystem : 0);
+    if (fence == 0) return blit_copy(s, (void*)gd, gs, bytes, 0);
+    set_next_fence(fence);
+    const int rc = rad_aql_blit_copy_gated((void*)gd, gs, (uint64_t)bytes, s, gate, kYieldBytes);
+    set_next_fence(0);
+    return rc < 0 ? RAD_E_DEVICE : RAD_OK;
+}
+
 /* The engine waits for the stream, copies, and the stream waits for the engine (the two barriers
  * in `flush`). Copies the engine cannot take go as kernels, in list order: pageable memory
  * (bounced), a peer card's memory, and any copy while recording (a tape replays queue packets, and
@@ -4192,6 +4233,18 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
         DmaQueue* dq = dma_queue(s->ord);
         if (!dq) {
             for (const Dma& c : dma) RAD_TRY(a_memcpy_async(c.seg->dst, c.seg->src, c.seg->bytes, rs));
+            dma.clear();
+            card = false;
+            return RAD_OK;
+        }
+        if (list_sdma_off()) {   /* lever SDK (tp8 loop D198): kernels on this stream, paced as the SDMA list would be */
+            const void* gate = nullptr;
+            if (flags & RAD_COPY_YIELD) {
+                std::lock_guard<std::mutex> lk(dq->mu);
+                if (dq->ever_held && dq->gate.handle)
+                    gate = (const void*)((uint64_t)dq->gate.handle + offsetof(amd_signal_t, value));
+            }
+            for (const Dma& c : dma) RAD_TRY(memcpy_link_gated(c.seg->dst, c.seg->src, c.seg->bytes, rs, gate));
             dma.clear();
             card = false;
             return RAD_OK;

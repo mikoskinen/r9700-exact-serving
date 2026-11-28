@@ -14,6 +14,7 @@
 #include "device/directio.h"
 #include "device/fault_marks.h"   /* tp8 loop D157 / D158 */
 #include "runtime/xprefetch.h"     /* tp8 loop D158: rad::xo_cut */
+#include "runtime/xo_dev.h"        /* tp8 loop D197: lever XOD's switch and library lookup */
 #include "sched/advance.h"
 
 #include <algorithm>
@@ -2712,6 +2713,26 @@ TEST(fault_marks_name_the_pass_of_the_faulting_packet_per_queue_across_a_wrapped
     Stream st;
     rad::dev_fault_mark(st.s, "a mark on the host backend");
     CHECK(true);
+}
+
+/* tp8 loop D197 (DECODE round 143, lever XOD's core side): RADIANCE_XO_DEV takes 1 (on) and unset / "" / "0" (off); any other text
+ * is off and named, so a typo never turns the library staging on. The lookup finds r4d_mxf_xod_bind only in a loaded library
+ * (dl_iterate_phdr + RTLD_NOLOAD handles, as fn4's hooks): this host test binary loads none, so it is null and XO keeps its serve
+ * thread -- the fallback the engine takes on a library without lever XOD. On cards the bind prints libr4d's 'card N bound' line and
+ * the core's 'lever XOD (RADIANCE_XO_DEV=1 ...)' line a rank. */
+TEST(d197_xo_dev_takes_only_one_and_finds_no_bind_without_a_library_that_exports_it) {
+    bool bad = true;
+    CHECK(!rad::xo_dev_parse(nullptr, &bad)); CHECK(!bad);
+    CHECK(!rad::xo_dev_parse("", &bad));      CHECK(!bad);
+    CHECK(!rad::xo_dev_parse("0", &bad));     CHECK(!bad);
+    CHECK(rad::xo_dev_parse("1", &bad));      CHECK(!bad);
+    for (const char* t : { "2", "01", "10", "on", "yes", "1 ", " 1", "-1", "true" }) {
+        CHECK(!rad::xo_dev_parse(t, &bad));
+        CHECK(bad);
+    }
+    std::string where = "unset";
+    CHECK(rad::xod_bind_find(&where) == nullptr);
+    CHECK_EQ(where, std::string("unset"));
 }
 
 /* tp8 loop D158 (DECODE round 127, fn4 pp_xo_skip bit 4): XO's cut of a unit's copy into its gate_up and down jobs (rad::xo_cut, the

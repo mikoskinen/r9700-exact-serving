@@ -8368,6 +8368,58 @@ TEST(d38a_a_drafted_pipeline_serves_one_process_tokens_at_one_two_and_three_lane
     }
 }
 
+/* tp8 loop D196 (DECODE round 143; RADIANCE_ADV_NOSPILL=1, lever ADV-NOSPILL): the step advance without its run-time-indexed
+ * tables (rad_step_advance_ns: no private segment; the host backend runs adv_row<true>) on the DSpark-DRAFTED fixture serves the
+ * plain one process's tokens: one process with the flag, then the pair at one lane W(0,2), two W(1,3) (the wrap-around cut: the
+ * leader holds layers 0 and 3), three W(0,3) and two W(0,2), the flag on both nodes; drafts proposed and some accepted, the
+ * leader's 'radiance: advance: RADIANCE_ADV_NOSPILL=1' line in every flagged start, none in the reference start. */
+TEST(d196_the_advance_without_its_tables_serves_one_process_tokens_on_the_drafted_pipeline) {
+    REQUIRE(worldds().ok);
+    const std::vector<std::string> spec = { "--num-speculative-tokens", "3" };
+    const std::vector<std::string> ns = { "RADIANCE_ADV_NOSPILL=1" };
+    const char* line = "radiance: advance: RADIANCE_ADV_NOSPILL=1 --";
+    std::vector<Drafted> ref;
+    {
+        Serving one;
+        one.model = worldds().llama_rad;
+        REQUIRE(one.start("", cat(spec, { "--max-num-seqs", "6" })));
+        ref = drafted_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+        CHECK(one.lead.output().find(line) == std::string::npos);
+    }
+    struct Arm { int lanes; const char* cut; };
+    for (const Arm& arm : { Arm{ 0, "" }, Arm{ 1, "0,2" }, Arm{ 2, "1,3" }, Arm{ 3, "0,3" }, Arm{ 2, "0,2" } }) {
+        Serving pp;
+        pp.model = worldds().llama_rad;
+        if (arm.lanes == 0) REQUIRE(pp.start("", cat(spec, { "--max-num-seqs", "6" }), ns));
+        else REQUIRE(pp.start(arm.cut, cat(spec, lane_shape(arm.lanes)), cat(kSplitEnv, ns)));
+        const std::vector<Drafted> got = drafted_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        CHECK_EQ(pp.lead.finish(60), 0);
+        if (arm.lanes) CHECK_EQ(pp.fol.finish(30), 0);
+        REQUIRE_EQ(ref.size(), got.size());
+        long long drafted = 0, accepted = 0;
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!got[i].tok.empty());
+            if (ref[i].tok != got[i].tok) ++differ;
+            drafted += got[i].drafted;
+            accepted += got[i].accepted;
+        }
+        const bool said = pp.lead.output().find(line) != std::string::npos;
+        if (arm.lanes) fprintf(stderr, "    D196 %d lane(s) W(%s): %d of %zu prompts differ from the unflagged one process; %lld drafted, %lld accepted; the leader's NOSPILL line %s\n",
+                               arm.lanes, arm.cut, differ, ref.size(), drafted, accepted, said ? "printed" : "MISSING");
+        else fprintf(stderr, "    D196 one process: %d of %zu prompts differ from the unflagged one process; %lld drafted, %lld accepted; NOSPILL line %s\n",
+                     differ, ref.size(), drafted, accepted, said ? "printed" : "MISSING");
+        if (differ) fprintf(stderr, "    leader:\n%s\n", tail(pp.lead.output()).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK(drafted > accepted);
+        CHECK(accepted > 0);
+        CHECK(said);
+    }
+}
+
 /* tp8 loop D60 (RADIANCE_PP_POST_PHASES=1, the leader; a log line only): D35's decode chain by phase on the DSpark-DRAFTED fixture
  * -- every request's tokens are one process's with the line on (2 lanes W(1,3), 3 lanes W(0,3), BEST's shape 4 lanes
  * BG 2 W(1,3) + READY_FIRST), the window lines (RADIANCE_PP_BGRATE_LINE_S=1) and the run's line count closed chains, the phases

@@ -13,7 +13,14 @@
 #define RAD_ADV_FN inline
 #endif
 
+/* The same advance as adv_row<true> (no private segment; tp8 loop D196, RADIANCE_ADV_NOSPILL=1), in advance.hip.
+ * Declared here, not in advance.h, so only the advance's own translation units see it. */
+extern "C" int rad_step_advance_ns_launch(const rad::AdvanceArgs* args, void* stream);
+
 namespace rad {
+
+/* RADIANCE_ADV_NOSPILL=1 (read once, advance.cpp): step_advance runs adv_row<true> (tp8 loop D196). */
+bool adv_nospill_on();
 
 RAD_ADV_FN int32_t* adv_i32(const AdvanceArgs& a, int64_t off) {
     return reinterpret_cast<int32_t*>(a.slab + off);
@@ -60,7 +67,16 @@ RAD_ADV_FN int32_t adv_slot(const AdvanceArgs& a, const AdvGroup& e, int i, int3
  * repeat a position must not lengthen the context). `at`, when given, is where each row stores its
  * K and V instead of its position: a tree verify's rows rotate at their depth but store at their
  * row index, since siblings share a depth (ADV_TRUNK), and a context row the tree rejected stores
- * nowhere (-1, ADV_CTXTREE). */
+ * nowhere (-1, ADV_CTXTREE).
+ *
+ * `kAt` gives the same two stores without a table, for adv_row<true> (tp8 loop D196): a table
+ * indexed at run time is a private segment on the card, and ROCr keeps the scratch it needs on the
+ * queue for the whole run (544 B a work-item = 68 MiB a leader card). ADV_AT_RUN: row j stores at
+ * base + j (ADV_TRUNK's tree table); ADV_AT_PATH: row j stores at the position the caller just
+ * wrote for it when that is not `base`, else nowhere, row 0 always at its position (ADV_CTXTREE's
+ * table: the rejected rows were written at base, the path rows past it). */
+enum : int32_t { ADV_AT_TABLE = 0, ADV_AT_RUN = 1, ADV_AT_PATH = 2 };
+template <int32_t kAt = ADV_AT_TABLE>
 RAD_ADV_FN void adv_groups(const AdvanceArgs& a, int i, int32_t k, int32_t base, int32_t n,
                            int32_t len = -1, const int32_t* at = nullptr) {
     const AdvGroup* G = reinterpret_cast<const AdvGroup*>(a.slab + a.grp_off);
@@ -80,8 +96,17 @@ RAD_ADV_FN void adv_groups(const AdvanceArgs& a, int i, int32_t k, int32_t base,
         if (!e.paged) continue;
         int32_t* slot = adv_i32(a, e.slot_off);
         for (int32_t j = 0; j < n; ++j) {
-            const int32_t p = at ? at[j] : pos[k + j];
-            slot[k + j] = p >= 0 ? adv_slot(a, e, i, p) : -1;
+            if constexpr (kAt == ADV_AT_RUN) {
+                const int32_t p = base + j;
+                slot[k + j] = p >= 0 ? adv_slot(a, e, i, p) : -1;
+            } else if constexpr (kAt == ADV_AT_PATH) {
+                const int32_t q = pos[k + j];
+                const int32_t p = (j == 0 || q != base) ? q : -1;
+                slot[k + j] = p >= 0 ? adv_slot(a, e, i, p) : -1;
+            } else {
+                const int32_t p = at ? at[j] : pos[k + j];
+                slot[k + j] = p >= 0 ? adv_slot(a, e, i, p) : -1;
+            }
         }
     }
 }
@@ -107,6 +132,12 @@ RAD_ADV_FN void adv_pos(const AdvanceArgs& a, int32_t* pos, int32_t row, int32_t
     r[2 * a.rope_pitch + row] = p + shift;
 }
 
+/* kNoSpill (tp8 loop D196, RADIANCE_ADV_NOSPILL=1 picks it, advance.cpp): ADV_TRUNK's tree
+ * branch and ADV_CTXTREE without their run-time-indexed tables (dep[], at[]), so the kernel has no
+ * private segment. The stores are the same: a node's depth is read back from the position the
+ * branch wrote for its parent (base + depth, parents precede children), and the store positions
+ * are adv_groups' ADV_AT_RUN / ADV_AT_PATH. Every other mode is the same code in both forms. */
+template <bool kNoSpill = false>
 RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
     const int32_t* rows = adv_i32(a, a.row_off);
     const int32_t rtok = rows[a.row_pitch + i];
@@ -202,6 +233,20 @@ RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
                  * position cannot address them) and rotates at base + its depth, the position the
                  * token would have if its path were committed. Attention reads spec_parent to see
                  * only a row's own ancestors inside the block. */
+                if constexpr (kNoSpill) {
+                    for (int32_t j = 0; j < n; ++j) {
+                        const int32_t p = j == 0 ? -1 : adv_parent(S, j);
+                        /* node p < j rotates at base + its depth: adv_pos wrote it above */
+                        const int32_t d = j == 0 ? 0 : pos[k + p] - base + 1;
+                        tok[k + j] = S.tok[j];
+                        par[k + j] = p;
+                        adv_pos(a, pos, k + j, base + d);
+                    }
+                    ctx[i] = base;
+                    adv_i32(a, a.acc_off)[i] = S.n_acc;
+                    adv_groups<ADV_AT_RUN>(a, i, k, base, n);
+                    return;
+                }
                 int32_t dep[1 + RAD_SCHED_MAX_SPEC], at[1 + RAD_SCHED_MAX_SPEC];
                 for (int32_t j = 0; j < n; ++j) {
                     const int32_t p = j == 0 ? -1 : adv_parent(S, j);
@@ -232,6 +277,19 @@ RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
          * nowhere. Run after ADV_ACCEPT, which wrote the path, and before ADV_BTAKE. A chain
          * verify's path is its first `acc` rows (npath 0). */
         const int32_t base = S.head - S.acc;
+        if constexpr (kNoSpill) {
+            /* the same positions; a row left at base (a rejected node) then stores nowhere */
+            adv_pos(a, pos, k, base);
+            for (int32_t j = 1; j < n; ++j) adv_pos(a, pos, k + j, base);
+            for (int32_t t = 0; t < S.acc; ++t) {
+                const int32_t r = t < S.npath ? S.path[t] : t + 1;
+                if (r < 1 || r >= n) continue;
+                adv_pos(a, pos, k + r, base + t + 1);
+            }
+            ctx[i] = base;
+            adv_groups<ADV_AT_PATH>(a, i, k, base, n);
+            return;
+        }
         int32_t at[1 + RAD_SCHED_MAX_SPEC];
         at[0] = base;
         adv_pos(a, pos, k, base);

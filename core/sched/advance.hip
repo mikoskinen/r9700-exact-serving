@@ -21,6 +21,12 @@ __global__ __launch_bounds__(kThreads) void rad_step_advance(rad::AdvanceArgs a)
     if (i < a.n_seq) rad::adv_row(a, i);
 }
 
+/* tp8 loop D196 (RADIANCE_ADV_NOSPILL=1): adv_row<true>, no private segment. */
+__global__ __launch_bounds__(kThreads) void rad_step_advance_ns(rad::AdvanceArgs a) {
+    const int i = (int)(blockIdx.x * kThreads + threadIdx.x);
+    if (i < a.n_seq) rad::adv_row<true>(a, i);
+}
+
 /* The chained form (RadKernelChainFn, abi/rad_abi.h): the backend gives a kernel named r4dchain*
  * a record at RAD_CHAIN_KARG_OFF and drops its barrier bit behind another chained kernel. Before
  * the first read one lane waits for the queue's counter to reach the record's target; after the
@@ -40,7 +46,8 @@ __device__ __forceinline__ const ChainRec* chain_rec() {
     return r;
 }
 
-__global__ __launch_bounds__(kThreads) void r4dchain_step_advance(rad::AdvanceArgs a) {
+template <bool kNoSpill>
+__device__ __forceinline__ void chain_step_advance_body(const rad::AdvanceArgs& a) {
     const ChainRec* r = chain_rec();
     if (r) {
         if (threadIdx.x == 0)
@@ -50,13 +57,20 @@ __global__ __launch_bounds__(kThreads) void r4dchain_step_advance(rad::AdvanceAr
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     }
     const int i = (int)(blockIdx.x * kThreads + threadIdx.x);
-    if (i < a.n_seq) rad::adv_row(a, i);
+    if (i < a.n_seq) rad::adv_row<kNoSpill>(a, i);
     if (r) {
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
         __syncthreads();
         if (threadIdx.x == 0)
             __hip_atomic_fetch_add(r->ctr, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
     }
+}
+__global__ __launch_bounds__(kThreads) void r4dchain_step_advance(rad::AdvanceArgs a) {
+    chain_step_advance_body<false>(a);
+}
+/* tp8 loop D196 (RADIANCE_ADV_NOSPILL=1): the chained form of rad_step_advance_ns. */
+__global__ __launch_bounds__(kThreads) void r4dchain_step_advance_ns(rad::AdvanceArgs a) {
+    chain_step_advance_body<true>(a);
 }
 
 /* ADV_COMPACT: block (x, y) is work item x (a pool, layer and head) of batch row y; its threads
@@ -114,6 +128,19 @@ extern "C" int rad_step_advance_launch(const rad::AdvanceArgs* args, void* strea
                            *args);
     else
         hipLaunchKernelGGL(r4dchain_step_advance, dim3(blocks), dim3(kThreads), 0,
+                           (hipStream_t)stream, *args);
+    return hipGetLastError() == hipSuccess ? 0 : -1;
+}
+
+/* tp8 loop D196: the same launch with the kernels that keep no private segment. */
+extern "C" int rad_step_advance_ns_launch(const rad::AdvanceArgs* args, void* stream) {
+    if (!args || args->n_seq <= 0) return 0;
+    const unsigned blocks = (unsigned)((args->n_seq + kThreads - 1) / kThreads);
+    if (!rad_dev_chain_enabled())
+        hipLaunchKernelGGL(rad_step_advance_ns, dim3(blocks), dim3(kThreads), 0, (hipStream_t)stream,
+                           *args);
+    else
+        hipLaunchKernelGGL(r4dchain_step_advance_ns, dim3(blocks), dim3(kThreads), 0,
                            (hipStream_t)stream, *args);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
