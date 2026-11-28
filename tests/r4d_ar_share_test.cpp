@@ -471,4 +471,39 @@ TEST(ars2_the_pieced_raw_gather_moves_the_whole_gathers_words) {
     CHECK(ctl > 0);
 }
 
+/* tp8 loop D193 (DECODE round 142): R4D_AR_TRACE's level, and the 2-MiB-unit arithmetic its build summary uses, held to
+ * the two card readings that set the item: mx182-ars (ARS, a full slot) moved the first build's card free by -496 MiB,
+ * mx183-ars (ARS + ARS2, a half slot) by -322, on every card of both nodes. */
+TEST(d193_trace_level_and_the_first_builds_fixed_part) {
+    /* level 1 exactly where ARS's trace was on (e[0] == '1'), level 2 on '2', else off */
+    CHECK(r4d_ar_trace_parse(nullptr) == 0);
+    CHECK(r4d_ar_trace_parse("") == 0);
+    CHECK(r4d_ar_trace_parse("0") == 0);
+    CHECK(r4d_ar_trace_parse("1") == 1);
+    CHECK(r4d_ar_trace_parse("12") == 1);
+    CHECK(r4d_ar_trace_parse("2") == 2);
+    CHECK(r4d_ar_trace_parse("3") == 0);
+    CHECK(r4d_ar_trace_parse("on") == 0);
+    CHECK(r4d_ar_units_2m(0) == 0);
+    CHECK(r4d_ar_units_2m(1) == (2LL << 20));
+    CHECK(r4d_ar_units_2m(2LL << 20) == (2LL << 20));
+    CHECK(r4d_ar_units_2m((2LL << 20) + 1) == (4LL << 20));
+    /* the shared instance's four buffers as build() sizes them (flags / seq at the wide family's 64 blocks) */
+    const double M = 1048576.0;
+    double fixed[2] = { 0, 0 };
+    const double moved[2] = { -496.0, -322.0 };   /* M: the cards' first-build moves, full slot / half slot */
+    for (int div = 1; div <= 2; ++div) {
+        const long slot = r4d_ar_slot_bytes(kN, 2, div);
+        const long long sc = 8LL * slot, fl = (64LL * 4 + 2LL * 64) * 4, sq = (2LL * 64 + 32) * 4;
+        const long long lp = slot / 2 + slot / 16 + 4096;
+        const long long units = r4d_ar_units_2m(sc) + r4d_ar_units_2m(fl) + r4d_ar_units_2m(sq) + r4d_ar_units_2m(lp);
+        if (div == 1) CHECK(sc + fl + sq + lp == r4d_ar_inst_bytes(4, 0, kN, 64));   /* the sizing ARS's test holds */
+        fixed[div - 1] = moved[div - 1] + units / M;
+        std::printf("  D193: slot / %d: buffers %.1f MiB = %.0f MiB in 2-MiB units; the card moved %.0f -> beyond the buffers %.0f MiB\n",
+                    div, (sc + fl + sq + lp) / M, units / M, moved[div - 1], fixed[div - 1]);
+    }
+    CHECK(fixed[0] == -142.0);
+    CHECK(fixed[1] == -142.0);   /* the same fixed part at both slot sizes: not a share of the scratch */
+}
+
 RAD_TEST_MAIN()
