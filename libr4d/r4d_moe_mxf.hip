@@ -521,7 +521,9 @@ constexpr int mxf_lds_bytes() {
 }
 // One block's work (item by, channel group bx); false when the block has nothing to do (block-uniform). Every thread of the
 // block calls it (FUSE / XL take barriers).
-template <int TTMAX, int NW, int PF, int WPOL, int XPF, int MODE, int DB3, int EPI, int FUSE, int WAVES, int XL, int XCOH = 0, int ENG = 0>
+// lever GW8 (DRAFTER round 279): RBI 1 = a per-item row bound -- bit 30 of an item's r0 word marks a 128-row item, else the item spans
+// 64 rows; rows = min(bound, ne - r0). GW8 runs the TTMAX 8 body over the SERVED 64-row list (no bit set), so its rows are the served ones.
+template <int TTMAX, int NW, int PF, int WPOL, int XPF, int MODE, int DB3, int EPI, int FUSE, int WAVES, int XL, int XCOH = 0, int ENG = 0, int RBI = 0>
 __device__ __forceinline__ bool mxf_gemm_block(const MxfArgs& p, int bx, int by, uint8_t* ldsall, uint2* tab, uint4* stgall, float* csl = nullptr) {
     static_assert(!XL || (WAVES == 4 && TTMAX == 4 && NW == 4), "XL: the 4 x 4 form, 64-row items");
     static_assert(TTMAX != 8 || NW == 4 || NW == 2, "the 128-row form runs 4 tiles a wave (two passes above 64 rows) or 2 (one pass)");
@@ -530,7 +532,8 @@ __device__ __forceinline__ bool mxf_gemm_block(const MxfArgs& p, int bx, int by,
     uint16_t* const hball = (uint16_t*)ldsall;
     uint8_t* const xs = ldsall;
     if (by >= mxf_ldi(p.items)) return false;
-    const int e = mxf_ldi(p.items + 2 + 2 * by), r0 = mxf_ldi(p.items + 3 + 2 * by);
+    const int e = mxf_ldi(p.items + 2 + 2 * by), r0w = mxf_ldi(p.items + 3 + 2 * by);
+    const int r0 = RBI ? (r0w & 0x3fffffff) : r0w;
     const int cls = e & 1, N = cls ? p.N1 : p.N0, K = cls ? p.K1 : p.K0;
     // MXF ENGINE: the expert's code records and d plane from the class tables; a null code entry skips the expert (block-uniform)
     // (ENG: the entries read into SGPRs at once, so the null test is a uniform branch and the pointers stay scalar, as the bench's p.W[e])
@@ -540,7 +543,7 @@ __device__ __forceinline__ bool mxf_gemm_block(const MxfArgs& p, int bx, int by,
     if constexpr (FUSE) { if (bx * 256 >= N) return false; }   // whole block past this expert's h width
     else { if (bx * WAVES * NW * 16 >= N) return false; }
     const int base = mxf_u(p.off[e]), ne = mxf_u(p.off[e + 1]) - base;
-    const int rows = min(16 * TTMAX, ne - r0);
+    const int rows = min(RBI ? ((r0w >> 30) ? 128 : 64) : 16 * TTMAX, ne - r0);
     if (rows <= 0) return false;   // block-uniform
     if (threadIdx.x < 16) tab[threadIdx.x] = uint2{kMxfMag[threadIdx.x][0], kMxfMag[threadIdx.x][1]};
     // MXF ENGINE: this block's channel scales into LDS (FUSE: its 128 gate + 128 up channels; else its WAVES x NW tiles)
@@ -631,6 +634,23 @@ __global__ __launch_bounds__(32 * WAVES) void mxf_gemm_kernel(MxfArgs p) {
     __shared__ __attribute__((aligned(16))) uint8_t ldsall[mxf_lds_bytes<TTMAX, FUSE, XL>()];
     __shared__ __attribute__((aligned(16))) float csl[ENG ? 256 : 4];   // MXF ENGINE: the block's channel scales
     mxf_gemm_block<TTMAX, NW, PF, WPOL, XPF, MODE, DB3, EPI, FUSE, WAVES, XL, 0, ENG>(p, (int)blockIdx.x, (int)blockIdx.y, ldsall, tab, stgall, csl);
+}
+
+// lever GW8 (DRAFTER round 279, PREFILL ASK 01:52 / QUEUE P167 step 2; Xeon bench kit/r279, arm T8w64): the non-decode FUSED gate_up as
+// 8 waves x (1 gate + 1 up tile) a block in the TTMAX 8 instance (256 VGPRs, 35,968 B LDS a block -> 3 blocks = 24 waves a WGP, half
+// the served form's 6 blocks x 4 waves) over the SERVED 64-row work list (RBI with no bit set: rows = the served ones, so every
+// item runs the served MXF_B(tt <= 4, ...) per-element sequence -> the same bytes, rule A). Fewer work items in flight a WGP read
+// host-pooled units (in place over the link) faster: on the Xeon one card, ETP=1 rank 0 shapes, real L3 routing, a layer-chain
+// -10 % at 3,009 rows with 30 % of the live experts pooled, -28 % when the pooled ones are the most-loaded; resident-only calls
+// -2.4..-4.4 % up to 1,312 rows, +2..+3.5 % at 2,625-3,009, +7 / +14 % at 4,096 / 5,120. Launched only when R4D_MXF_GW8 > 0 and
+// the call's rows (TR / top_k) <= R4D_MXF_GW8 (mxf_gemm_launch); unset = the served launch.
+template <int DB3>
+__global__ __launch_bounds__(256) void mxf_gemm_kernel_gw8(MxfArgs p) {
+    __shared__ uint2 tab[16];
+    __shared__ uint4 stgall[1];
+    __shared__ __attribute__((aligned(16))) uint8_t ldsall[mxf_lds_bytes<8, 1, 0>()];
+    __shared__ __attribute__((aligned(16))) float csl[256];
+    mxf_gemm_block<8, 2, 2, 0, 0, 0, DB3, 0, 1, 8, 0, 0, 1, 1>(p, (int)blockIdx.x, (int)blockIdx.y, ldsall, tab, stgall, csl);
 }
 
 // ---- round 2: the served quantiser (r4d_quant_act_fp8.hip quant_act_fp8_body<false, false, false>, verbatim) and the work list in
@@ -1027,6 +1047,17 @@ int mxf_d3_env() {
     return v;
 }
 int mxf_cap(long ne, long TR) { return (int)((ne < TR ? ne : TR) + (TR + 63) / 64); }   // r4d_mxf_items_cap at RB 64
+// lever GW8: R4D_MXF_GW8=R (> 0) -> a non-decode fused gate_up call of <= R rows (TR / top_k) launches mxf_gemm_kernel_gw8; unset / 0 = off
+int mxf_gw8_env() {
+    static const int v = [] {
+        const char* e = std::getenv("R4D_MXF_GW8");
+        const int n = e ? std::atoi(e) : 0;
+        if (n > 0) std::fprintf(stderr, "radiance: libr4d: lever GW8: the non-decode MXF gate_up of <= %d rows runs as 8 waves x 2 tiles "
+                                        "in the TTMAX 8 instance over the served work list (R4D_MXF_GW8=%d; same bytes)\n", n, n);
+        return n > 0 ? n : 0;
+    }();
+    return v;
+}
 // A weight table operand (RAD_WTAB): a device array of entry pointers (stride[0] 0), each entry [n, k] of `dtype` (or u8 for d).
 bool mxf_tab(const RadTensor* t, bool d, long entries, long n, long k) {
     if (!t || !t->data || t->rank != 3 || t->stride[0] != 0 || t->shape[0] < entries || t->shape[1] != n) return false;
@@ -1248,19 +1279,22 @@ extern "C" int r4d_rad_moe_mxf_quant_items(const RadArgs* a, RadStream stream) {
 namespace {
 // The engine's four kernels (MXF2's height rule); the d plane's form by R4D_MXF_D3.
 template <int D3>
-void mxf_launch4t(const MxfArgs& p, int fuse, bool dec, long Nmax, int cap, hipStream_t s) {
+void mxf_launch4t(const MxfArgs& p, int fuse, bool dec, long Nmax, int cap, hipStream_t s, bool gw8 = false) {
     if (fuse) {
         const unsigned cg = (unsigned)((Nmax / 2 + 127) / 128);
-        if (dec) hipLaunchKernelGGL((mxf_gemm_kernel<4, 2, 2, 1, 1, 0, D3, 0, 1, 8, 0, 1>), dim3(cg, (unsigned)cap), dim3(256), 0, s, p);
+        if (gw8 && !dec) hipLaunchKernelGGL((mxf_gemm_kernel_gw8<D3>), dim3(cg, (unsigned)cap), dim3(256), 0, s, p);   // lever GW8
+        else if (dec) hipLaunchKernelGGL((mxf_gemm_kernel<4, 2, 2, 1, 1, 0, D3, 0, 1, 8, 0, 1>), dim3(cg, (unsigned)cap), dim3(256), 0, s, p);
         else hipLaunchKernelGGL((mxf_gemm_kernel<4, 4, 2, 0, 0, 0, D3, 0, 1, 4, 0, 1>), dim3(cg, (unsigned)cap), dim3(128), 0, s, p);
     } else {
         if (dec) hipLaunchKernelGGL((mxf_gemm_kernel<4, 2, 2, 1, 1, 0, D3, 0, 0, 4, 0, 1>), dim3((unsigned)((Nmax / 16 + 7) / 8), (unsigned)cap), dim3(128), 0, s, p);
         else hipLaunchKernelGGL((mxf_gemm_kernel<4, 4, 2, 0, 0, 0, D3, 0, 0, 4, 0, 1>), dim3((unsigned)((Nmax / 16 + 15) / 16), (unsigned)cap), dim3(128), 0, s, p);
     }
 }
-void mxf_launch4(const MxfArgs& p, int fuse, bool dec, long Nmax, int cap, hipStream_t s) {
-    if (mxf_d3_env()) mxf_launch4t<1>(p, fuse, dec, Nmax, cap, s);
-    else mxf_launch4t<0>(p, fuse, dec, Nmax, cap, s);
+// rows = the call's TR / top_k (lever GW8's bound; 0 = not given: GW8 not taken)
+void mxf_launch4(const MxfArgs& p, int fuse, bool dec, long Nmax, int cap, hipStream_t s, long rows = 0) {
+    const bool gw8 = fuse && !dec && rows > 0 && mxf_gw8_env() > 0 && rows <= (long)mxf_gw8_env();   // lever GW8
+    if (mxf_d3_env()) mxf_launch4t<1>(p, fuse, dec, Nmax, cap, s, gw8);
+    else mxf_launch4t<0>(p, fuse, dec, Nmax, cap, s, gw8);
 }
 // gate_up (fuse 1) and down (fuse 0): operands a, a_scale, w, w_scale, sorted_tok, expert_offset, w_odd, w_odd_scale, items, then
 // (gate_up) hq, hs or (down) y.
@@ -1321,7 +1355,7 @@ int mxf_gemm_launch(const RadArgs* a, RadStream stream, int fuse) {
     for (int q = 0; q < 2; ++q) { p.Wt[q] = (const void* const*)w[q]->data; p.Dt[q] = (const void* const*)d[q]->data; }
     const bool dec = TR <= 2 * ne;   // MXF2's rule: the decode forms up to 2 routed rows an expert
     hipStream_t s = (hipStream_t)stream;
-    mxf_launch4(p, fuse, dec, Nmax, cap, s);   // the d plane's form by R4D_MXF_D3 (the relayout reads the same env)
+    mxf_launch4(p, fuse, dec, Nmax, cap, s, TR / top);   // the d plane's form by R4D_MXF_D3 (the relayout reads the same env); TR / top = GW8's rows
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 }  // namespace
@@ -1343,7 +1377,7 @@ extern "C" int r4d_mxf_eng_gemm(const void* A, const float* As, long lda, int sl
     const bool dec = TR <= 2 * ne;
     hipStream_t s = (hipStream_t)stream;
     const long Nmax = p.Nmax;
-    mxf_launch4(p, fuse, dec, Nmax, cap, s);   // the d plane's form by R4D_MXF_D3 (the relayout reads the same env)
+    mxf_launch4(p, fuse, dec, Nmax, cap, s, topk > 0 ? TR / topk : 0);   // + lever GW8's rule (the one-card harness takes the same)
     return hipGetLastError() == hipSuccess ? 0 : 1;
 }
 extern "C" int r4d_mxf_eng_quant_items(const void* x, void* q, float* s, int M, int K, const int* off, int nE, int topk, int* items, long stream) {
