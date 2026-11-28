@@ -285,6 +285,10 @@ enum { R4D_AR_HANDLE_BYTES = 64 };
 // (up to HANDLE_BYTES) into out_handle. A refused export (beside another engine on the same cards)
 // leaves it zeroed with *out_len 0: libr4d's ranks are threads of one process and share the pointer.
 long r4d_ar_ipc_alloc(long size, int finegrained, char* out_handle, int* out_len);
+// tp8 loop D193 (R4D_AR_TRACE=2): r4d_ar_ipc_alloc with the card's free VRAM (hipMemGetInfo, MiB) read before it and after
+// each of its three steps (the allocation, the zero fill + its sync, the IPC export) into free_mib[0..3], and each step's
+// microseconds (without the readings) into us[0..2]. Both null = r4d_ar_ipc_alloc: the same HIP calls in the same order.
+long r4d_ar_ipc_alloc_steps(long size, int finegrained, char* out_handle, int* out_len, double* free_mib, double* us);
 // Strided peer (or local) device-to-device copy through the copy engines; pitches and width in
 // bytes, height in rows. Returns 0 or -100 - hipError_t.
 int r4d_p2p_copy2d_kernel(long dst, long src, long dpitch, long spitch, long width, long height,

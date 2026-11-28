@@ -24,6 +24,7 @@
 #include "r4d_ar_hc.h"      // the gather word and the hc write word, shared with the rotated wire
 #include <hip/hip_fp16.h>
 #include <hip/hip_bf16.h>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -372,14 +373,34 @@ __global__ void r4dchain_ar_gather_hc_write(
 // The IPC handle goes into a caller-owned buffer of R4D_AR_HANDLE_BYTES so this stays a C ABI.
 static_assert(sizeof(hipIpcMemHandle_t) <= R4D_AR_HANDLE_BYTES, "ipc handle larger than the ABI buffer");
 
-long r4d_ar_ipc_alloc(long size, int finegrained, char* out_handle, int* out_len) {
+/* tp8 loop D193: the card's free VRAM in MiB for the build trace (-1 when the runtime does not answer). */
+static double r4d_ar_free_mib() {
+  size_t f = 0, t = 0;
+  if (hipMemGetInfo(&f, &t) != hipSuccess) { (void)hipGetLastError(); return -1.0; }
+  return (double)f / 1048576.0;
+}
+
+long r4d_ar_ipc_alloc_steps(long size, int finegrained, char* out_handle, int* out_len, double* fm, double* us) {
+  /* D193's step readings, only when asked for (fm and us both given): the step's time first, then the free reading, so
+   * a step's microseconds leave out the readings. */
+  const bool tr = fm && us;
+  std::chrono::steady_clock::time_point t0;
+  auto lap = [&](int i) {
+    if (!tr) return;
+    if (i > 0) us[i - 1] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    fm[i] = r4d_ar_free_mib();
+    t0 = std::chrono::steady_clock::now();
+  };
+  lap(0);
   void* p = nullptr;
   if (finegrained) HIPOK(hipExtMallocWithFlags(&p, size, hipDeviceMallocFinegrained));
   else HIPOK(hipMalloc(&p, size));
+  lap(1);
   HIPOK(hipMemset(p, 0, size));
   // The zeroes must land before the pointer reaches a peer, or its first push or flag store could
   // race the queued memset.
   HIPOK(hipStreamSynchronize(nullptr));
+  lap(2);
   // The handle is for an out-of-process peer. libr4d's ranks are threads of one process and share
   // the pointer itself (r4d_ar_entry.hip), so a refused export is not fatal: beside another engine
   // on the same cards hipIpcGetMemHandle answers invalid argument while the allocation is fine.
@@ -392,7 +413,12 @@ long r4d_ar_ipc_alloc(long size, int finegrained, char* out_handle, int* out_len
     std::memset(out_handle, 0, R4D_AR_HANDLE_BYTES);
     *out_len = 0;
   }
+  lap(3);
   return (long)p;
+}
+
+long r4d_ar_ipc_alloc(long size, int finegrained, char* out_handle, int* out_len) {
+  return r4d_ar_ipc_alloc_steps(size, finegrained, out_handle, out_len, nullptr, nullptr);
 }
 // r4d_p2p_copy2d as a kernel with a bounded workgroup count.
 //

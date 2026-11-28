@@ -253,6 +253,71 @@ int ar8_settle(ArInst* in, int rank, int world) {
  * counter, padded to a cache line. */
 long kSeqWords(long nbw) { return 2L * nbw + 32; }
 
+/* tp8 loop D193 (R4D_AR_TRACE=2): one build's free-VRAM moves by step. The FIRST instance a rank builds moved the card's
+ * free VRAM by its own buffers + a fixed ~142 MiB on every card of both nodes (mx182-ars / mx183-ars: -496 / -322 MiB
+ * against 354 / 180 MiB of buffers in 2-MiB units); this names the step that takes it. One line a step (the card's free
+ * MiB after it, its move, its microseconds without the reading), then a summary: the build's move, its buffers' bytes and
+ * their 2-MiB units, the moves of the allocations' own steps, the peer enables and the barriers, and the rest. Log only:
+ * the same HIP calls in the same order as without it, plus hipMemGetInfo between them. */
+struct BuildTrace {
+    int    rank = 0, inst = 0;          /* inst 0 = off */
+    double f_start = -1, f_last = -1;   /* MiB */
+    double mv_alloc = 0, mv_zero = 0, mv_ipc = 0, mv_peer = 0, mv_barrier = 0, mv_host = 0;
+    long long bytes = 0, units = 0;
+    std::chrono::steady_clock::time_point t;
+    static double free_mib() {
+        size_t f = 0, tot = 0;
+        if (hipMemGetInfo(&f, &tot) != hipSuccess) { (void)hipGetLastError(); return -1.0; }
+        return (double)f / 1048576.0;
+    }
+    bool on() const { return inst > 0; }
+    void begin(int r, int n) {
+        rank = r; inst = n;
+        if (!on()) return;
+        f_start = f_last = free_mib();
+        t = std::chrono::steady_clock::now();
+    }
+    /* A device allocation through r4d_ar_ipc_alloc_steps: fm[0..3], us[0..2]. */
+    void alloc(const char* what, long size, int fine, const double* fm, const double* us) {
+        if (!on()) return;
+        bytes += size;
+        units += r4d_ar_units_2m(size);
+        mv_alloc += fm[1] - fm[0];
+        mv_zero += fm[2] - fm[1];
+        mv_ipc += fm[3] - fm[2];
+        std::fprintf(stderr, "[r4d] AR build step (R4D_AR_TRACE=2, tp8 loop D193): rank %d instance %d: %s %ld B %s: free %.0f "
+                             "-> allocated %.0f (%+.0f, %.0f us) -> zero fill + sync %.0f (%+.0f, %.0f us) -> IPC export %.0f "
+                             "(%+.0f, %.0f us) MiB\n", rank, inst, what, size, fine ? "fine-grained" : "coarse", fm[0], fm[1],
+                     fm[1] - fm[0], us[0], fm[2], fm[2] - fm[1], us[1], fm[3], fm[3] - fm[2], us[2]);
+        f_last = fm[3];
+        t = std::chrono::steady_clock::now();
+    }
+    /* Any other step: the free reading after it against the last one. kind 0 = host buffer, 1 = peer enable, 2 = barrier. */
+    void step(const char* what, int kind, long size = 0) {
+        if (!on()) return;
+        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t).count();
+        const double f = free_mib();
+        const double mv = f - f_last;
+        if (kind == 0) { mv_host += mv; bytes += size; }
+        else if (kind == 1) mv_peer += mv;
+        else mv_barrier += mv;
+        std::fprintf(stderr, "[r4d] AR build step (R4D_AR_TRACE=2, tp8 loop D193): rank %d instance %d: %s: free %.0f MiB (%+.0f, "
+                             "%.0f us)\n", rank, inst, what, f, mv, us);
+        f_last = f;
+        t = std::chrono::steady_clock::now();
+    }
+    void summary(int rc) {
+        if (!on()) return;
+        const double M = 1048576.0, all = f_last - f_start;
+        const double named = mv_alloc + mv_zero + mv_ipc + mv_peer + mv_barrier + mv_host;
+        std::fprintf(stderr, "[r4d] AR build (R4D_AR_TRACE=2, tp8 loop D193): rank %d instance %d%s: free %.0f -> %.0f MiB (%+.0f) "
+                             "= allocations %+.0f + their zero fills %+.0f + IPC exports %+.0f + host buffers %+.0f + peer enables "
+                             "%+.0f + barriers %+.0f + between steps %+.0f; the buffers %.1f MiB = %.0f MiB in 2-MiB units -> beyond "
+                             "them %+.0f MiB\n", rank, inst, rc == RAD_OK ? "" : " (FAILED)", f_start, f_last, all, mv_alloc,
+                     mv_zero, mv_ipc, mv_host, mv_peer, mv_barrier, all - named, bytes / M, units / M, all + units / M);
+    }
+};
+
 /* Build the world. `max_numel` is the largest message any launch on this instance carries.
  *
  * One sizing rule for the whole family: a slot holds a full message. The one-shots need exactly
@@ -264,7 +329,20 @@ long kSeqWords(long nbw) { return 2L * nbw + 32; }
  *
  * Cost: at a 4096-token chunk on a 5120-wide residual, 40 MiB a slot and 80 MiB for the pair. One
  * set serves every op with the same (rank, world, dtype, bound); see the cache below. */
-int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, int host, int slot_div = 1) {
+int build_steps(ArInst* in, int rank, int world, long long max_numel, int dtype_code, int host, int slot_div,
+                BuildTrace& bt);
+/* tp8 loop D193: tr_inst > 0 (R4D_AR_TRACE=2) traces this build as the rank's instance tr_inst (BuildTrace). */
+int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, int host, int slot_div = 1,
+          int tr_inst = 0) {
+    BuildTrace bt;
+    bt.begin(rank, tr_inst);
+    const int rc = build_steps(in, rank, world, max_numel, dtype_code, host, slot_div, bt);
+    bt.summary(rc);
+    return rc;
+}
+
+int build_steps(ArInst* in, int rank, int world, long long max_numel, int dtype_code, int host, int slot_div,
+                BuildTrace& bt) {
     if (world < 2 || world > R4D_MAX_RANKS) return RAD_E_SHAPE;
     if (rank < 0 || rank >= world) return RAD_E_INVAL;
     if (max_numel <= 0) return RAD_E_INVAL;
@@ -350,16 +428,26 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
      * reads them, and coarse-grained: only this rank's kernels touch them, with device- and
      * agent-scope atomics, which then complete in L2 rather than past it -- the first returning
      * atomic of every launch (r4d_ar_seq_take) is on the push's path. */
+    /* D193: under the trace each device allocation reports its steps; untraced, r4d_ar_ipc_alloc_steps(.., nullptr,
+     * nullptr) = r4d_ar_ipc_alloc (the same calls). */
+    double tfm[4] = { 0 }, tus[3] = { 0 };
+    double* fm = bt.on() ? tfm : nullptr;
+    double* us = bt.on() ? tus : nullptr;
     R4D_TRY("ar_ipc_alloc",
         if (hipGetDevice(&dev) != hipSuccess) return RAD_E_DEVICE;
         if (host) {
             sc = r4d_ar_host_alloc((long)nslots * in->slot_bytes);
+            bt.step("scratch (pinned host)", 0, 0);
             fl = r4d_ar_host_alloc((flag_words + 2L * maxb) * 4);
+            bt.step("flags (pinned host)", 0, 0);
         } else {
-            sc = r4d_ar_ipc_alloc((long)nslots * in->slot_bytes, 1, handle, &hlen);
-            fl = r4d_ar_ipc_alloc((flag_words + 2L * maxb) * 4, 1, handle, &hlen);
+            sc = r4d_ar_ipc_alloc_steps((long)nslots * in->slot_bytes, 1, handle, &hlen, fm, us);
+            bt.alloc("scratch", (long)nslots * in->slot_bytes, 1, tfm, tus);
+            fl = r4d_ar_ipc_alloc_steps((flag_words + 2L * maxb) * 4, 1, handle, &hlen, fm, us);
+            bt.alloc("flags", (flag_words + 2L * maxb) * 4, 1, tfm, tus);
         }
-        sq = r4d_ar_ipc_alloc(kSeqWords(maxb) * 4, 0, handle, &hlen));
+        sq = r4d_ar_ipc_alloc_steps(kSeqWords(maxb) * 4, 0, handle, &hlen, fm, us);
+        bt.alloc("sequence counters", kSeqWords(maxb) * 4, 0, tfm, tus));
 
     /* A host mailbox is read over the link past every cache, so the 2-rank kernels' push check
      * copies what it reads into this VRAM mirror for the reduce, crossing the link once
@@ -369,7 +457,8 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
     long stg = 0;
     if (host && world == 2) {
         R4D_TRY("ar_ipc_alloc(stage)",
-            stg = r4d_ar_ipc_alloc((long)nslots * in->slot_bytes, 0, handle, &hlen));
+            stg = r4d_ar_ipc_alloc_steps((long)nslots * in->slot_bytes, 0, handle, &hlen, fm, us);
+            bt.alloc("stage", (long)nslots * in->slot_bytes, 0, tfm, tus));
     }
 
     /* This rank's own packed copy, for the rotated 6-bit wire only: the reduce must fold exactly
@@ -379,8 +468,9 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
      * (enough for any row of 512 or more) plus a page. ar_rmsnorm_quant checks the fit. */
     if (in->dtype != 2) {
         R4D_TRY("ar_ipc_alloc(locpack)",
-            lp = r4d_ar_ipc_alloc(in->slot_bytes / 2 + in->slot_bytes / 16 + 4096, 0,
-                                  handle, &hlen));
+            lp = r4d_ar_ipc_alloc_steps(in->slot_bytes / 2 + in->slot_bytes / 16 + 4096, 0,
+                                        handle, &hlen, fm, us);
+            bt.alloc("packed copy", in->slot_bytes / 2 + in->slot_bytes / 16 + 4096, 0, tfm, tus));
     }
 
     in->my_scratch = sc;
@@ -398,6 +488,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
         g_rv.dev[rank]     = dev;
     }
     int rc = rv_barrier(world);
+    bt.step("publish barrier", 2);
     if (rc != RAD_OK) return rc;
 
     /* Peer access is per context, so each rank enables its own, after the publish barrier where
@@ -412,13 +503,21 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
         in->peer_scratch[j] = g_rv.scratch[r];
         in->peer_flags[j]   = g_rv.flags[r];
         ++j;
-        if (!host && g_rv.dev[r] != dev)
+        if (!host && g_rv.dev[r] != dev) {
             R4D_TRY("ar_ipc_enable_peer", r4d_ar_ipc_enable_peer((long)g_rv.dev[r]));
+            if (bt.on()) {
+                char what[64];
+                std::snprintf(what, sizeof what, "peer enable (rank %d, device %d)", r, g_rv.dev[r]);
+                bt.step(what, 1);
+            }
+        }
     }
 
     /* Second barrier: no rank may launch until every rank has enabled peer access, or the first
      * message would be pushed into a mapping the receiver has not opened. */
-    return rv_barrier(world);
+    rc = rv_barrier(world);
+    bt.step("last barrier (every peer enabled this card's buffers)", 2);
+    return rc;
 }
 
 /* ------------------------------------------------------------------ one world, shared
@@ -468,10 +567,12 @@ int ars_slot_div() {
     static const int d = r4d_ar_share_slot_parse(std::getenv("R4D_AR_SHARE_SLOT"));
     return d;
 }
-bool ars_trace() {
-    static const bool on = [] { const char* e = std::getenv("R4D_AR_TRACE"); return e && e[0] == '1'; }();
-    return on;
+/* R4D_AR_TRACE's level (r4d_ar_trace_parse): 1 = ARS's lines, 2 = those + D193's step lines a build. */
+int ars_trace_level() {
+    static const int lv = r4d_ar_trace_parse(std::getenv("R4D_AR_TRACE"));
+    return lv;
 }
+bool ars_trace() { return ars_trace_level() >= 1; }
 struct ArsTally { int n = 0; long long bytes = 0; int moved = 0; };
 ArsTally g_ars_tally[R4D_MAX_RANKS];   /* written by the rank's own declare thread only */
 
@@ -501,7 +602,8 @@ int acquire(const CacheKey& k0, ArInst** out, int gather = 0) {
     /* lever ARS2: only the shared instance itself (four-rank P2P bf16 at the share's bound) takes the half slot */
     const int div = (ars_bound() > 0 && ars_slot_div() == 2 && k.world == 4 && !k.host && k.dtype == 0 &&
                      k.numel == ars_bound()) ? 2 : 1;
-    int rc = build(in, k.rank, k.world, k.numel, k.dtype, k.host, div);
+    const int tr_inst = (tr && ars_trace_level() >= 2) ? g_ars_tally[k.rank].n + 1 : 0;   /* D193 */
+    int rc = build(in, k.rank, k.world, k.numel, k.dtype, k.host, div, tr_inst);
     if (rc != RAD_OK) { delete in; return rc; }
     if (tr) {
         if (hipMemGetInfo(&f1, &tot) != hipSuccess) { (void)hipGetLastError(); f1 = 0; }

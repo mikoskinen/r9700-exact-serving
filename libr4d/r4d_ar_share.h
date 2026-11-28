@@ -101,6 +101,24 @@ static inline int r4d_ar_rows_pieces(long sg, long slot_bytes, long* gp) {
     return (int)np;
 }
 
+/* ---- tp8 loop D193: R4D_AR_TRACE's level -----------------------------------------------------------------------------
+ * '1...' = 1 (lever ARS's lines: one a build, one an op key the share moved, as since ea080915); '2...' = 2 (those + one
+ * line a STEP of every build: each allocation split into the allocation, its zero fill + sync and its IPC export, the
+ * publish barrier, each peer enable and the last barrier, with the card's free VRAM (hipMemGetInfo) after each and its
+ * microseconds, + a summary that names the build's free-VRAM move by step); anything else = 0 (no line, no free read). */
+static inline int r4d_ar_trace_parse(const char* e) {
+    if (!e) return 0;
+    return e[0] == '1' ? 1 : e[0] == '2' ? 2 : 0;
+}
+
+/* The free-VRAM move a device buffer of `bytes` makes when the reading counts whole 2-MiB units a buffer (ASSUMED of
+ * hipMemGetInfo on amdgpu / KFD: its available figure subtracts each buffer's size aligned up to 2 MiB). D193's summary
+ * sets the build's measured move against the sum of these over its buffers; the rest is what the build cost beyond them. */
+static inline long long r4d_ar_units_2m(long long bytes) {
+    const long long u = 2LL << 20;
+    return bytes <= 0 ? 0 : (bytes + u - 1) / u * u;
+}
+
 #if defined(__HIPCC__) || defined(__HIP__)
 #define R4D_ARS_HD __host__ __device__
 #else
