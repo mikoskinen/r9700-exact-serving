@@ -31,6 +31,7 @@
 #include "../runtime/fn4_switch.h"   /* fn4 aql_acq */
 #include "device.h"
 #include "fault_marks.h"   /* tp8 loop D157 / D158 */
+#include "cwsr_ram.h"     /* tp8 loop D200: lever CWR */
 
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
 
@@ -2225,6 +2226,134 @@ namespace {
 
 using namespace aql;
 
+int64_t card_available(int ord);   /* below ("device allocations") */
+
+/* ---- lever CWR (tp8 loop D200, DECODE round 144; cwsr_ram.h): a new queue's context save area moved to host memory ----------
+ * RADIANCE_QUEUE_CWSR_RAM=1 (unset = today): rad_stream_create reads /proc/self/maps before and after hsa_queue_create (under
+ * g_cwr_mu, so two cards' queues are told apart), and each range the call mapped that cwsr_ram.h's size rule takes AND whose SVM
+ * attributes are the thunk's save area for this card (prefetch location = this card's gpu_id, preferred location = system memory;
+ * libhsakmt queues.c register_svm_range) gets its prefetch location set to system memory (AMDKFD_IOC_SVM, the driver migrates it
+ * there in the call). Nothing else is touched: a range of another card, a non-SVM range (UNDEFINED), a mixed one is left. Only
+ * streams made before the engine serves (not lever ASK's late ones: a migration quiesces the process's queues once). */
+std::mutex g_cwr_mu;
+
+bool cwr_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("RADIANCE_QUEUE_CWSR_RAM");
+        bool bad = false;
+        const bool on = cwr::env_parse(e, &bad);
+        if (bad)
+            RAD_WARN("RADIANCE_QUEUE_CWSR_RAM=%s is not 0 or 1: lever CWR (tp8 loop D200) stays off, the queues' context save "
+                     "areas stay where the driver put them", e);
+        return on;
+    }();
+    return v;
+}
+
+std::string self_maps() {
+    std::string s;
+    if (FILE* f = std::fopen("/proc/self/maps", "re")) {
+        char buf[1 << 16];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) s.append(buf, n);
+        std::fclose(f);
+    }
+    return s;
+}
+
+/* AMDKFD_IOC_SVM on the core's driver handle (the same process as the thunk's); attribute values are gpu_ids, 0 = system memory. */
+int cwr_svm(uint32_t op, uint64_t lo, uint64_t bytes, kfd_ioctl_svm_attribute* at, uint32_t n) {
+    if (G().kfd < 0 || n > 4) return -EINVAL;
+    alignas(8) unsigned char buf[sizeof(kfd_ioctl_svm_args) + 4 * sizeof(kfd_ioctl_svm_attribute)];
+    std::memset(buf, 0, sizeof buf);
+    auto* a = reinterpret_cast<kfd_ioctl_svm_args*>(buf);
+    a->start_addr = lo;
+    a->size = bytes;
+    a->op = op;
+    a->nattr = n;
+    std::memcpy(buf + sizeof(kfd_ioctl_svm_args), at, n * sizeof(kfd_ioctl_svm_attribute));
+    /* the driver copies the attributes with the arguments: their bytes ride in the command's size field (libhsakmt svm.c) */
+    const unsigned long cmd = (unsigned long)AMDKFD_IOC_SVM + ((unsigned long)(n * sizeof(kfd_ioctl_svm_attribute)) << _IOC_SIZESHIFT);
+    if (ioctl(G().kfd, cmd, buf) < 0) return -errno;
+    std::memcpy(at, buf + sizeof(kfd_ioctl_svm_args), n * sizeof(kfd_ioctl_svm_attribute));
+    return 0;
+}
+
+struct CwrCard { int queues = 0, moved = 0, none = 0, refused = 0; int64_t bytes = 0, avail_delta = 0; };
+CwrCard g_cwr[64];
+
+void cwr_move(int ord, const std::vector<cwr::Range>& before) {
+    if (ord < 0 || ord >= 64 || ord >= (int)G().dev.size()) return;
+    const uint32_t gid = G().dev[(size_t)ord].kfd_id;
+    const std::vector<cwr::Range> after = cwr::anon_rw(self_maps());
+    /* the card's first queue here also sweeps what was mapped before it: the runtime's own queues on the card (HIP's, made at the
+     * first device call) carry the same save area; later queues look only at what their own call mapped */
+    const bool sweep = g_cwr[ord].queues == 0;
+    const std::vector<cwr::Range> add = sweep ? after : cwr::added(before, after);
+    const int64_t a0 = card_available(ord);
+    int moved = 0, refused = 0;
+    int64_t bytes = 0;
+    uint64_t at0 = 0;
+    for (const cwr::Range& r : add) {
+        if (!cwr::size_ok(r)) continue;
+        kfd_ioctl_svm_attribute q[2] = { { KFD_IOCTL_SVM_ATTR_PREFETCH_LOC, 0 }, { KFD_IOCTL_SVM_ATTR_PREFERRED_LOC, 0 } };
+        if (cwr_svm(KFD_IOCTL_SVM_OP_GET_ATTR, r.lo, r.bytes(), q, 2) < 0) continue;
+        if (!gid || q[0].value != gid || q[1].value != KFD_IOCTL_SVM_LOCATION_SYSMEM) continue;
+        kfd_ioctl_svm_attribute s[1] = { { KFD_IOCTL_SVM_ATTR_PREFETCH_LOC, KFD_IOCTL_SVM_LOCATION_SYSMEM } };
+        if (cwr_svm(KFD_IOCTL_SVM_OP_SET_ATTR, r.lo, r.bytes(), s, 1) < 0) {
+            ++refused;
+            continue;
+        }
+        ++moved;
+        bytes += (int64_t)r.bytes();
+        if (!at0) at0 = r.lo;
+    }
+    /* The same through the runtime (the thunk's own driver handle), only when the core's handle saw no save area of this card:
+     * on a kernel that gives a second /dev/kfd open its own SVM context the ranges are the thunk's alone. */
+    int via_rt = 0;
+    if (moved == 0 && refused == 0) {
+        for (const cwr::Range& r : add) {
+            if (!cwr::size_ok(r)) continue;
+            hsa_amd_svm_attribute_pair_t q[1] = { { HSA_AMD_SVM_ATTRIB_PREFETCH_LOCATION, 0 } };
+            if (hsa_amd_svm_attributes_get((void*)r.lo, (size_t)r.bytes(), q, 1) != HSA_STATUS_SUCCESS) continue;
+            if (q[0].value != G().dev[(size_t)ord].agent.handle) continue;
+            hsa_signal_t sig{};
+            if (hsa_signal_create(1, 0, nullptr, &sig) != HSA_STATUS_SUCCESS) break;
+            bool ok = hsa_amd_svm_prefetch_async((void*)r.lo, (size_t)r.bytes(), G().cpu, 0, nullptr, sig) == HSA_STATUS_SUCCESS;
+            bool pending = false;
+            if (ok) {
+                const auto t_end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                while (hsa_signal_wait_scacquire(sig, HSA_SIGNAL_CONDITION_LT, 1, 100000000ull, HSA_WAIT_STATE_BLOCKED) >= 1)
+                    if (std::chrono::steady_clock::now() > t_end) { ok = false; pending = true; break; }
+            }
+            if (!pending) hsa_signal_destroy(sig);   /* a prefetch still pending past 10 s keeps its signal (it decrements it later) */
+            if (!ok) { ++refused; continue; }
+            ++moved;
+            ++via_rt;
+            bytes += (int64_t)r.bytes();
+            if (!at0) at0 = r.lo;
+        }
+    }
+    const int64_t a1 = card_available(ord);
+    CwrCard& c = g_cwr[ord];
+    const bool first = c.queues++ == 0;
+    c.moved += moved;
+    c.refused += refused;
+    c.none += moved == 0 ? 1 : 0;
+    c.bytes += bytes;
+    if (a0 >= 0 && a1 >= 0) c.avail_delta += a1 - a0;
+    if (first && moved > 0)
+        RAD_INFO("lever CWR (RADIANCE_QUEUE_CWSR_RAM=1, tp8 loop D200): card %d: %d queue context save area(s) (%.2f MiB, the first "
+                 "at 0x%llx: this queue's and any the runtime made on the card before it) moved to host memory%s; the driver's "
+                 "available VRAM %+.2f MiB (every queue the core makes before it serves does the same; the budget's 'hardware "
+                 "queues' line measures the rest)", ord, moved, (double)bytes / 1048576.0, (unsigned long long)at0,
+                 via_rt ? " through the runtime's SVM prefetch" : "", a0 >= 0 && a1 >= 0 ? (double)(a1 - a0) / 1048576.0 : 0.0);
+    if (moved == 0 && (c.none == 1 || refused > 0))
+        RAD_WARN("lever CWR (RADIANCE_QUEUE_CWSR_RAM=1, tp8 loop D200): card %d: queue %d's context save area was %s (%zu new "
+                 "range(s) the queue call mapped); it stays in VRAM", ord, c.queues,
+                 refused > 0 ? "refused by the driver's SVM call" : "not found as an SVM range of this card", add.size());
+}
+
 int a_stream_create(RadStream* out, int high_priority) {
     if (!out) return RAD_E_INVAL;
     int ord = 0;
@@ -2237,10 +2366,22 @@ int a_stream_create(RadStream* out, int high_priority) {
     s->ord = ord;
     s->agent = d.agent;
     s->late = g_streams_sealed.load(std::memory_order_acquire);   /* lever ASK (tp8 loop P155) */
+    /* lever CWR (tp8 loop D200): the maps before the queue, under the lock that keeps another card's queue out of the diff */
+    const bool cwr = cwr_on() && !s->late;
+    std::unique_lock<std::mutex> cwr_lk;
+    std::vector<cwr::Range> cwr_before;
+    if (cwr) {
+        cwr_lk = std::unique_lock<std::mutex>(g_cwr_mu);
+        cwr_before = cwr::anon_rw(self_maps());
+    }
     if (hsa_queue_create(d.agent, kQueuePackets, HSA_QUEUE_TYPE_SINGLE, on_queue_error, s.get(),
                          UINT32_MAX, UINT32_MAX, &s->q) != HSA_STATUS_SUCCESS) {
         device_set_error("rad_stream_create: hsa_queue_create failed on device %d", ord);
         return RAD_E_DEVICE;
+    }
+    if (cwr) {
+        cwr_move(ord, cwr_before);
+        cwr_lk.unlock();
     }
     s->mask = s->q->size - 1;
     hsa_amd_profiling_set_profiler_enabled(s->q, 1);
