@@ -5153,13 +5153,13 @@ extern "C" void r4d_arf_os_set(int rows);
 extern "C" int r4d_arf_osg_get();         /* r4d_ar_entry.hip: lever ARO's gather bound (DRAFTER round 186) */
 extern "C" void r4d_arf_osg_set(int rows);
 extern "C" void r4d_mxf_xsp_fn4(int on);   /* lever XSP (r4d_moe_mxf.hip): in-process on / off of the library's own staging */
-extern "C" int r4d_mxf_xsp_fn4_get(void);
+static std::atomic<int> g_wmk_xspoff{0};   /* ds41_wmk + 80000 (DRAFTER round 284): lever XSP off in process (a new name would need the core's
+                                             * switch table; the bit rides libr4d's ds41_wmk, clear = XSP where R4D_MXF_XSP bound it) */
 extern "C" int rad_fn4_accepts(const char* name, int value) {
     if (!name) return 0;
-    if (!std::strcmp(name, "mxf_xsp")) return value == 0 || value == 1 ? 1 : -1;   /* DRAFTER round 284: 1 = lever XSP where bound, 0 = the served launches */
     if (!std::strcmp(name, "ds41_tsk")) return r4d_tsk_known(value) ? 1 : -1;
     if (!std::strcmp(name, "ds41_mix_fin")) return value == 0 || value == 1 ? 1 : -1;
-    if (!std::strcmp(name, "ds41_wmk")) return (value >= 0 && value <= 20) || (value % 100 >= 1 && value % 100 <= 20 && (value / 100) % 100 <= 15 && value / 10000 <= 7 && value > 100 && ((value / 100) % 100 >= 1 || value / 10000 >= 1)) ? 1 : -1;   /* + 20000: lever HPF (DRAFTER round 197: the IL head at 17..32 rows in the prefill form 326, the same bytes); + 10000: lever CIF (DRAFTER round 196: q6_K without the chain init, RULE B); + 100 x mask: lever HSS (DRAFTER round 195: G2 half-slab staging on the tile-interleaved weights by call class -- 1 q5_K / q6_K KP 4, 2 KP 1 NM 2, 4 KP 1 NM 3, 8 q8_0; the same bytes) with mode value % 100; 2 / 3: F7's in-process A/B codes; 4: 2 without WHG / DQ8; 5: 2 + the band to 64 rows (D22); 6 / 7: 5 + another 49..64-row code, 8: 5 + the per-shape 49..64-row table (D25), 9: 8 + the per-shape 33..48-row table (D27), 10: 9 without its two q_b entries (D34), 11: 2 + HDP + TDP (DRAFTER round 23), 12: 11 with HRS's head at 17..48 rows (DRAFTER round 31) , 13: 12 + the band to 64 rows + the per-shape 33..64-row codes (DRAFTER round 32, DMX) , 14: 13 + the plain q_b GEMM in G2 (DMX), 15: 14 with fold a one launch on lever FPP's prologue at 3..32 rows (DRAFTER round 33), 16: 15 + DG2's G2 forms for the trunk's dense at 17..48 rows (DRAFTER round 35), 17: 16 + G2R's two-block-row G2 at 49..64 rows (DRAFTER round 36), 18: 17 + the head at 49..64 rows in G2R + DP 2 (HG2R, DRAFTER round 44), 19: 18 + other G2R codes at 49..64 rows for q6_K q_b / engram part and q5_K o_a (G2W, DRAFTER round 45), 20: 19 + other codes at 17..48 rows for the launches on tile-interleaved weights (G2X, DRAFTER round 48) */
+    if (!std::strcmp(name, "ds41_wmk")) return (value >= 0 && value <= 20) || (value % 100 >= 1 && value % 100 <= 20 && (value / 100) % 100 <= 15 && value / 10000 <= 15 && value > 100 && ((value / 100) % 100 >= 1 || value / 10000 >= 1)) ? 1 : -1;   /* + 20000: lever HPF (DRAFTER round 197: the IL head at 17..32 rows in the prefill form 326, the same bytes); + 10000: lever CIF (DRAFTER round 196: q6_K without the chain init, RULE B); + 100 x mask: lever HSS (DRAFTER round 195: G2 half-slab staging on the tile-interleaved weights by call class -- 1 q5_K / q6_K KP 4, 2 KP 1 NM 2, 4 KP 1 NM 3, 8 q8_0; the same bytes) with mode value % 100; 2 / 3: F7's in-process A/B codes; 4: 2 without WHG / DQ8; 5: 2 + the band to 64 rows (D22); 6 / 7: 5 + another 49..64-row code, 8: 5 + the per-shape 49..64-row table (D25), 9: 8 + the per-shape 33..48-row table (D27), 10: 9 without its two q_b entries (D34), 11: 2 + HDP + TDP (DRAFTER round 23), 12: 11 with HRS's head at 17..48 rows (DRAFTER round 31) , 13: 12 + the band to 64 rows + the per-shape 33..64-row codes (DRAFTER round 32, DMX) , 14: 13 + the plain q_b GEMM in G2 (DMX), 15: 14 with fold a one launch on lever FPP's prologue at 3..32 rows (DRAFTER round 33), 16: 15 + DG2's G2 forms for the trunk's dense at 17..48 rows (DRAFTER round 35), 17: 16 + G2R's two-block-row G2 at 49..64 rows (DRAFTER round 36), 18: 17 + the head at 49..64 rows in G2R + DP 2 (HG2R, DRAFTER round 44), 19: 18 + other G2R codes at 49..64 rows for q6_K q_b / engram part and q5_K o_a (G2W, DRAFTER round 45), 20: 19 + other codes at 17..48 rows for the launches on tile-interleaved weights (G2X, DRAFTER round 48) */
     if (!std::strcmp(name, "ds41_attn_dec")) return r4d_attn_dec_sw_known(value) ? 1 : -1;   /* tp8 loop D26: 0 the rule, N the decode attention's form N - 1 where the rule takes 4 at > 256 keys (r4d_ds41_sparse.hip says which N exist) */
     if (!std::strcmp(name, "gg_gemv_m16")) return value == 0 || value == 1 ? 1 : -1;
     if (!std::strcmp(name, "ds41_mix_wv")) return r4d_mix_wv_known(value) ? 1 : -1;
@@ -5183,7 +5183,6 @@ extern "C" int rad_fn4_accepts(const char* name, int value) {
 extern "C" int rad_fn4_switch(const char* name, int value) {
     const int ok = rad_fn4_accepts(name, value);
     if (ok <= 0) return ok;
-    if (!std::strcmp(name, "mxf_xsp")) { r4d_mxf_xsp_fn4(value); return 1; }
     if (!std::strcmp(name, "ix_lds")) { r4d_ix_lds_set(value); return 1; }
     if (!std::strcmp(name, "ix_ni")) { r4d_ix_ni_set(value); return 1; }
     if (!std::strcmp(name, "ds41_arcoded")) { r4d_arc_set(value); return 1; }
@@ -5197,6 +5196,8 @@ extern "C" int rad_fn4_switch(const char* name, int value) {
         r4d_gg_wk_cif_set((value / 10000) & 1);
         r4d_gg_hpf_set(((value / 10000) >> 1) & 1);
         r4d_gg_dq64_set(((value / 10000) >> 2) & 1);   /* + 40000: lever DQ64 (round 263) */
+        g_wmk_xspoff.store(((value / 10000) >> 3) & 1, std::memory_order_relaxed);   /* + 80000: lever XSP off (round 284) */
+        r4d_mxf_xsp_fn4(((value / 10000) >> 3) & 1 ? 0 : 1);
         return 1;
     }
     if (!std::strcmp(name, "ds41_attn_dec")) return r4d_attn_dec_sw_set(value);
@@ -5215,7 +5216,6 @@ extern "C" int rad_fn4_switch(const char* name, int value) {
 }
 extern "C" int rad_fn4_value(const char* name, int* applied) {
     if (!name || !applied) return 0;
-    if (!std::strcmp(name, "mxf_xsp")) { *applied = r4d_mxf_xsp_fn4_get(); return 1; }
     if (!std::strcmp(name, "gg_gemv")) {
         *applied = g_gg_gemv.load(std::memory_order_relaxed);
         return 1;
@@ -5229,7 +5229,8 @@ extern "C" int rad_fn4_value(const char* name, int* applied) {
     if (!std::strcmp(name, "ds41_tsk")) { *applied = r4d_tsk_get(); return 1; }
     if (!std::strcmp(name, "ds41_wmk")) {   /* lever HSS: + 100 x mask; lever CIF: + 10000; lever HPF: + 20000 */
         const int w = wmk_now(), m = r4d_gg_wk3_hss_get(), c = r4d_gg_wk_cif_get(), hp = r4d_gg_hpf_get(), dq = r4d_gg_dq64_get();
-        *applied = w + (w >= 1 && m > 0 ? 100 * m : 0) + (w >= 1 && c > 0 ? 10000 : 0) + (w >= 1 && hp > 0 ? 20000 : 0) + (w >= 1 && dq > 0 ? 40000 : 0); return 1;
+        *applied = w + (w >= 1 && m > 0 ? 100 * m : 0) + (w >= 1 && c > 0 ? 10000 : 0) + (w >= 1 && hp > 0 ? 20000 : 0) + (w >= 1 && dq > 0 ? 40000 : 0) +
+                   (w >= 1 && g_wmk_xspoff.load(std::memory_order_relaxed) ? 80000 : 0); return 1;
     }
     if (!std::strcmp(name, "ds41_attn_dec")) { *applied = r4d_attn_dec_sw_get(); return 1; }
     if (!std::strcmp(name, "gg_gemv_m16")) { *applied = r4d_gg_mr_m16_get(); return 1; }

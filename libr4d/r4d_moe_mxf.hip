@@ -1369,7 +1369,7 @@ int mxf_xsp_rows_env() {
 }
 struct XspBind { uint64_t lo[kXspMaxR], hi[kXspMaxR]; int nr; uint8_t* ring; uint64_t sb; void** stab; int32_t* plan; int S; int on; };
 XspBind g_xsp_bind[64];
-std::atomic<int> g_xsp_fn4{1};   // fn4 mxf_xsp (r4d_ds41_ggml.hip's switch): 1 = XSP where bound (the start value), 0 = the served launches
+std::atomic<int> g_xsp_fn4{1};   // fn4 ds41_wmk's + 80000 bit clear (r4d_ds41_ggml.hip): 1 = XSP where bound (the start value), 0 = served
 const XspBind* mxf_xsp_bound() {
     if (mxf_xsp_env() <= 0 || !g_xsp_fn4.load(std::memory_order_relaxed)) return nullptr;
     int d = -1;
@@ -1481,12 +1481,12 @@ extern "C" int rad_host_pool_ranges(int rank, int n, const unsigned long long* l
     if (rc != RAD_OK) std::fprintf(stderr, "radiance: libr4d: lever XSP: the card refused (%d): the served launches\n", rc);
     return rc == RAD_OK ? 0 : -1;
 }
-// fn4 mxf_xsp: the engine re-records its passes after a switch (the epoch is in the pass key), so a new value takes effect at the
+// fn4 ds41_wmk's + 80000 bit (r4d_ds41_ggml.hip; set = off): the engine re-records its passes after a switch (the epoch is in the pass key), so a new value takes effect at the
 // next recorded pass; read on the host at launch only
 extern "C" void r4d_mxf_xsp_fn4(int on) {
     const int was = g_xsp_fn4.exchange(on ? 1 : 0);
     if (was != (on ? 1 : 0))
-        std::fprintf(stderr, "radiance: libr4d: lever XSP: fn4 mxf_xsp %d (%s)\n", on ? 1 : 0, on ? "the library stages where bound" : "the served launches");
+        std::fprintf(stderr, "radiance: libr4d: lever XSP: fn4 ds41_wmk %s + 80000 (%s)\n", on ? "without" : "with", on ? "the library stages where bound" : "the served launches");
 }
 extern "C" int r4d_mxf_xsp_fn4_get(void) { return mxf_xsp_env() > 0 ? g_xsp_fn4.load(std::memory_order_relaxed) : 0; }
 // the one-card bench's arm switch (current card): 0 = the served launches, 1 = XSP again (after a bind)
