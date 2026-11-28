@@ -5892,12 +5892,18 @@ int Engine::prb_leave(const char* why, int fill_step) {
         if (rkr_on(true, fn4::pp_prb_x()) || rkl_prompt_.rung > 0)
             RAD_INFO("lever RKR (pp_prb_x + 2097152 with RKL, tp8 loop P164): this prompt's kept full-plan passes ran at a RUNGS_HIGH rung "
                      "in %lld (%lld of them grew the loan), rank 0's loan grew by %s to %s (the fills behind them = IFL's quantity line "
-                     "above); so far %lld at a rung, %lld grew, %s on rank 0%s",
+                     "above); so far %lld at a rung, %lld grew, %s on rank 0%s%s",
                      (long long)rkl_prompt_.rung, (long long)rkl_prompt_.grows, humanb(rkl_prompt_.grow0).c_str(),
                      rkl_prompt_.loan0 >= 0 ? humanb(rkl_prompt_.loan0).c_str() : "-", (long long)rkl_acc_.rung,
                      (long long)rkl_acc_.grows, humanb(rkl_acc_.grow0).c_str(),
                      rkr_on(true, fn4::pp_prb_x()) ? "; RKR on"
-                     : (fn4::pp_prb_x() & kPrbXRkr) != 0 ? "; RKR's bit without RKL's: off" : "; RKR off");
+                     : (fn4::pp_prb_x() & kPrbXRkr) != 0 ? "; RKR's bit without RKL's: off" : "; RKR off",
+                     /* lever RKG (tp8 loop P169, + 8388608): the rung passes it left ungrown after an RKL fallback of the prompt */
+                     rkg_on(true, fn4::pp_prb_x()) || rkl_prompt_.gheld > 0
+                         ? fmt("; lever RKG (pp_prb_x + 8388608, tp8 loop P169): %lld of them not grown after %lld RKL fallback(s) of this "
+                               "prompt (so far %lld)%s", (long long)rkl_prompt_.gheld, (long long)rkl_prompt_.back,
+                               (long long)rkl_acc_.gheld, rkg_on(true, fn4::pp_prb_x()) ? "" : ", RKG off now").c_str()
+                         : "");
         rkl_prompt_ = RklAcc{};
     }
     /* Lever RGH (tp8 loop P152; the leader's, once a prompt it held a regrow in) */

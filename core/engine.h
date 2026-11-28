@@ -1402,7 +1402,8 @@ private:
      * per prompt (`p*`) and over the run (log only). */
     /* Lever RKR (tp8 loop P164, + 2097152 with RKL): kept passes run at a RUNGS_HIGH rung (`rung`), those that grew the loan (`grows`),
      * the bytes rank 0's loan grew by (`grow0`) and its loan after the last such pass (`loan0`, -1 = none) */
-    struct RklAcc { int64_t kept = 0, unarmed = 0, back = 0, vres = 0, vres0 = 0, rung = 0, grows = 0, grow0 = 0, loan0 = -1; };
+    struct RklAcc { int64_t kept = 0, unarmed = 0, back = 0, vres = 0, vres0 = 0, rung = 0, grows = 0, grow0 = 0, loan0 = -1,
+                    gheld = 0; /* tp8 loop P169 (lever RKG): kept rung passes RKG left ungrown after an RKL fallback */ };
     RklAcc  rkl_acc_, rkl_prompt_;
     /* tp8 loop D163 (lever BRG, RADIANCE_PP_ARENA_RUNGS at a follower's start; empty = today): the rungs it added between the
      * ladder's (Engine::probe_arena_levels), and the follower passes that ran at one of them (fol_arena_step; log only). */

@@ -2776,9 +2776,13 @@ int Engine::fol_arena_step(const RadBatch* b, bool stage, int64_t fsa_id, bool f
         if (!rkl_would_arm) { ++rkl_acc_.unarmed; ++rkl_prompt_.unarmed; }
         if (rkr_lv > 0) {
             /* Lever RKR: the loan grows to the rung's lend (a target: the newly covered slots fill behind this pass, tiering_dispatch ->
-             * Mover::balance, the hottest pooled units first, their copies gated behind the compute stream's work so far) */
+             * Mover::balance, the hottest pooled units first, their copies gated behind the compute stream's work so far); lever RKG
+             * (tp8 loop P169, + 8388608): only while this prompt has had no RKL fallback (prb_pie.h rkr_grows) */
             bool grew = false;
+            const bool grows = rkr_grows(rkg_on(pp_follower(), fn4::pp_prb_x()), rkl_prompt_.back);
+            if (!grows) { ++rkl_acc_.gheld; ++rkl_prompt_.gheld; }
             for (auto& r : ranks_) {
+                if (!grows) break;
                 const int64_t loan = r->mover.loan(Mover::kLendArena);
                 const int64_t to = rkr_grow_to(loan, r->arena_lent[(size_t)rkr_lv]);
                 if (to <= loan) continue;

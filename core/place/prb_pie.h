@@ -124,6 +124,20 @@ inline int rkr_level(const std::vector<int64_t>& rows, const std::vector<int64_t
 }
 /* The loan a kept pass grows to under RKR (never shrinks: a larger loan is reclaimed above by the level's own allowance) */
 inline int64_t rkr_grow_to(int64_t loan, int64_t allow) { return allow > loan ? allow : loan; }
+/* Lever RKG (tp8 loop P169, PREFILL round 126; fn4 pp_prb_x + 8388608, the FOLLOWER's, only WITH RKR's 2097152 and RKL's 1048576):
+ * RKR's loan growth only on a prompt whose full-plan passes RKL has kept so far -- none taken back since the prompt's last PRB leave
+ * (RklAcc::back of the prompt) -- so a cold whose body was not whole on the card (no FLIR recall at an idle entry, or no idle entry:
+ * the straight cell) does not regrow the loan from the fallback's 0 and fill its new slots behind the last pieces. M (mx176-rkr, FINDINGS
+ * PREFILL NOTE 01:51 28.11.): Y {4167547} = RKL + VHI + RKR without FLIR: RKL took the loan back in 3 of 8 passes, RKR regrew it
+ * 0 -> 1.47 GiB on rank 0 and IFL filled 1,243 units (5.28 GiB over the ranks) behind the rung pass inside the END (the last pass's
+ * cone 437-444 vs 378 ms; plan -> token 1,380 / 1,372 vs X's 1,313 / 1,334); the straight cell under Z {8361851} the same (+33 ms vs V:
+ * RKL 3 back, RKR +1.47 GiB, 344 units filled); with FLIR (Z after an idle entry) RKL keeps all 8 passes and RKR grows +491 MiB from
+ * the kept ring region. The pass still runs at the rung's level (its buffers fit; the loan stays where RKL's rule left it). Off (the bit
+ * clear): RKR's rule exactly. Placement only. */
+constexpr int kPrbXRkg = 8388608;
+inline bool rkg_on(bool follower, int prb_x) { return rkr_on(follower, prb_x) && (prb_x & kPrbXRkg) != 0; }
+/* Whether a kept rung pass grows the loan: always under RKR alone; under RKG only while the prompt has had no RKL fallback */
+inline bool rkr_grows(bool rkg, int64_t prompt_backs) { return !rkg || prompt_backs <= 0; }
 /* prefill15 lever PBS (RADIANCE_PP_PRB_STREAM_MIB, Engine::prb_enter): of the body's pooled units an entry would copy in, the ones it
  * leaves pooled -- round-robin over the layers in ascending order, the coldest unit of each layer first (heat, then unit), each taken
  * only while the total stays within `budget` bytes -- so the budget is spread over every body layer and no layer leaves more than its

@@ -10387,6 +10387,37 @@ TEST(lever_rkr_a_kept_rung_pass_grows_the_arena_loan_and_the_dispatch_behind_it_
  *   1 FLIR: the loan recalled to 0 first, then IFL's step grows it to the cap, the entry, the fill -- every body unit is PRB-resident
  *     (in a budgeted slot), none sits in a lent slot.
  * Both keep every unit's bytes (placement only) and no two units share bytes. */
+/* tp8 loop P169 (lever RKG, PREFILL round 126; fn4 pp_prb_x + 8388608): RKR's growth only while the prompt has had no RKL fallback.
+ * The rule (prb_pie.h rkg_on / rkr_grows) and its bits; the arena step that applies it (engine_node.cpp fol_arena_step's kept branch:
+ * the rung level is set either way, only the Mover::set_loan growth is skipped and counted) is the RKR path above. */
+TEST(lever_rkg_rkrs_growth_only_while_the_prompt_had_no_rkl_fallback) {
+    CHECK(!rad::rkg_on(true, 0));
+    CHECK(!rad::rkg_on(true, 8388608));                        /* RKG alone: nothing */
+    CHECK(!rad::rkg_on(true, 8388608 + 1048576));              /* RKL + RKG without RKR: nothing */
+    CHECK(!rad::rkg_on(true, 8388608 + 2097152));              /* RKR's bit without RKL's: RKR off, so RKG off */
+    CHECK(rad::rkg_on(true, 8388608 + 2097152 + 1048576));
+    CHECK(rad::rkg_on(true, 16750459));                        /* mx176-rkr's Z 8361851 + RKG */
+    CHECK(rad::rkg_on(true, 16226171));                        /* H 5740411 (RKL + FLIR) + RKR + RKG */
+    CHECK(!rad::rkg_on(false, 16750459));                      /* a leader ignores it */
+    CHECK(!rad::rkg_on(true, 8361851));                        /* Z itself: RKR's rule as built */
+    CHECK(rad::rkr_on(true, 16750459));                        /* RKG keeps RKR on */
+    CHECK(rad::rkl_on(true, 16750459));
+    CHECK(rad::flir_on(true, 16750459));
+    CHECK(rad::vhi_on(true, 16750459));
+    /* off: RKR grows at every kept rung pass, whatever the prompt's fallbacks (today's rule) */
+    for (int64_t backs : { 0, 1, 3, 8 }) CHECK(rad::rkr_grows(false, backs));
+    /* on: only while no RKL fallback of the prompt (mx176-rkr's Y / the straight cell: 3 backs -> no regrowth from 0; Z: 0 -> grows) */
+    CHECK(rad::rkr_grows(true, 0));
+    CHECK(!rad::rkr_grows(true, 1));
+    CHECK(!rad::rkr_grows(true, 3));
+    CHECK(!rad::rkr_grows(true, 8));
+    /* the growth itself is RKR's (unchanged): from RKL's kept ring region to the rung's lend, never shrinking */
+    const int64_t GiBv = 1ll << 30;
+    CHECK_EQ(rad::rkr_grow_to(98 * GiBv / 100, 147 * GiBv / 100), 147 * GiBv / 100);
+    CHECK_EQ(rad::rkr_grow_to(0, 147 * GiBv / 100), 147 * GiBv / 100);   /* the fallback's 0: what RKG holds */
+    CHECK_EQ(rad::rkr_grow_to(2 * GiBv, 147 * GiBv / 100), 2 * GiBv);
+}
+
 TEST(lever_flir_the_followers_idle_entry_recalls_the_loan_first_so_no_body_unit_stays_in_a_lent_slot) {
     CHECK(!rad::flir_on(true, 0));
     CHECK(!rad::flir_on(true, 4194303));

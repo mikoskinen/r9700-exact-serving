@@ -1756,7 +1756,7 @@ TEST(arena_hold_carries_lever_brps_plus_100000_beside_the_alh_hold_to_the_follow
  * own (a follower switch, not a scheduler-owned one); 0 .. 4095 taken (PREFILL round 112: bits 8 PEL / 16 TFL; round 113: bit 32 FPIE, 64 / 128 / 256 FEL;
  * round 114: 512 IFL, 1024 / 2048 FRL; PREFILL round 115: 4096 FLH; PREFILL round 116: 0 .. 16383, 8192 PSS; round 117: 16384 PFR; round 118: 0 .. 65535,
  * 32768 SSO; round 119: 0 .. 262143, 65536 HLE, 131072 RGH; round 120: 262144 LIR; round 122: 0 .. 1048575, 524288 VHI; round 123: 0 .. 2097151,
- * 1048576 RKL; round 124: 0 .. 8388607, 2097152 RKR, 4194304 FLIR), 8388608 and -1 refused by name; unset it is the start's RADIANCE_PP_PRB_X
+ * 1048576 RKL; round 124: 0 .. 8388607, 2097152 RKR, 4194304 FLIR; round 126: 0 .. 16777215, 8388608 RKG), 16777216 and -1 refused by name; unset it is the start's RADIANCE_PP_PRB_X
  * (unset here: 0); the leader's request sets it, the follower takes it, 0 clears it. */
 TEST(pp_prb_x_follows_the_leaders_request_after_arena_hold) {
     const int i = fn4::switch_index("pp_prb_x");
@@ -1786,9 +1786,11 @@ TEST(pp_prb_x_follows_the_leaders_request_after_arena_hold) {
     for (int v : { 1048576, 1054587, 1546107, 1562491, 2070395, 2086779, 2097151 }) CHECK(fn4::check("pp_prb_x", v, &e));   /* PREFILL r123: + 1048576 RKL (6011 + RKL = 1054587, 497531 + RKL = 1546107, 513915 + RKL = 1562491, 1021819 + RKL = 2070395, 1038203 + RKL = 2086779) */
     for (int v : { 2097152, 3643259, 4167547, 4194303 }) CHECK(fn4::check("pp_prb_x", v, &e));   /* PREFILL r124: + 2097152 RKR (1546107 + RKR = 3643259, 2070395 + RKR = 4167547) */
     for (int v : { 4194304, 4691835, 8361851, 8388607 }) CHECK(fn4::check("pp_prb_x", v, &e));   /* PREFILL r124: + 4194304 FLIR (497531 + FLIR = 4691835, 4167547 + FLIR = 8361851) */
-    for (int v : { -1, 8388608, 12582912, 16777215 }) {
+    for (int v : { 8388608, 12031867, 12556155, 14129019, 16226171, 16750459, 16777215 }) CHECK(fn4::check("pp_prb_x", v, &e));   /* PREFILL r126: + 8388608 RKG (497531 + RKL + RKR + RKG = 12031867, 4167547 + RKG = 12556155, 5740411 + RKG = 14129019 (no RKR: RKG does nothing), 5740411 + RKR + RKG = 16226171, Z 8361851 + RKG = 16750459) */
+    for (int v : { -1, 16777216, 25165824, 33554431 }) {
         CHECK(!fn4::check("pp_prb_x", v, &e));
-        CHECK(e.find("pp_prb_x takes 0 (today) .. 8388607, bits: 1 (lever PWD") != std::string::npos);
+        CHECK(e.find("pp_prb_x takes 0 (today) .. 16777215, bits: 1 (lever PWD") != std::string::npos);
+        CHECK(e.find("8388608 (lever RKG on the follower with RKR, tp8 loop P169: RKR's loan growth only while the prompt has had no RKL fallback") != std::string::npos);
         CHECK(e.find("4194304 (lever FLIR on the follower, tp8 loop P165: at FPIE's idle entry the arena loan is recalled to 0 before IFL's step") != std::string::npos);
         CHECK(e.find("2097152 (lever RKR on the follower with RKL, tp8 loop P164: such a kept pass whose rows fit a RADIANCE_PP_ARENA_RUNGS_HIGH rung") != std::string::npos);
         CHECK(e.find("1048576 (lever RKL on the follower, tp8 loop P162: a full-plan pass the prefill stager would stage nothing in keeps the ring") != std::string::npos);
@@ -1830,7 +1832,11 @@ TEST(pp_prb_x_follows_the_leaders_request_after_arena_hold) {
     CHECK(fn4::request("pp_prb_x", 1, &why));   /* the leader's request path */
     (void)fn4::apply_pending(3, sw);
     CHECK_EQ(fn4::pp_prb_x(), 1);
-    CHECK(!fn4::request("pp_prb_x", 8388608, &why));
+    CHECK(!fn4::request("pp_prb_x", 16777216, &why));
+    CHECK(fn4::request("pp_prb_x", 16750459, &why));   /* PREFILL r126: 8361851 + RKG (8388608), the leader's request */
+    (void)fn4::apply_pending(3, sw);
+    CHECK_EQ(fn4::pp_prb_x(), 16750459);
+    CHECK_EQ(fn4::pp_prb_x() & 8388608, 8388608);
     CHECK(fn4::request("pp_prb_x", 8361851, &why));   /* PREFILL r124: 4167547 + FLIR (4194304), the leader's request */
     (void)fn4::apply_pending(3, sw);
     CHECK_EQ(fn4::pp_prb_x(), 8361851);
