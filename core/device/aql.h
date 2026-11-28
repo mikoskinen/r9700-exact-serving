@@ -364,6 +364,21 @@ inline std::vector<uint64_t> preload_skip_keys(const std::string& text, std::str
     return out;
 }
 
+/* tp8 loop D195 (RADIANCE_AQL_SCRATCH_LOG=1, log only): ROCr's scratch for a dispatch's private segment, as its runtime sizes it
+ * (ROCR-Runtime amd_gpu_agent.cpp GpuAgent::QueueCreate / AcquireQueueMainScratch): a queue keeps ('small') per-thread bytes x the
+ * card's scratch slots a CU x 64 lanes x CUs (CUs = SIMDs / SIMDs a CU, the KFD topology's simd_count / simd_per_cu), unless that
+ * exceeds the use-once limit, then the dispatch gets scratch of its own released after it ('use-once'). On gfx1201 (no async
+ * scratch reclaim) the limit is HSA_SCRATCH_SINGLE_LIMIT (strtoul base 10; unset = 140 MiB), the same bytes ROCr reserves on a
+ * card's first queue (GpuAgent::ReserveScratch). */
+inline uint64_t rocr_small_scratch(uint32_t per_thread, uint32_t slots_per_cu, uint32_t simd_count, uint32_t simd_per_cu) {
+    if (!simd_per_cu) return 0;
+    return (uint64_t)per_thread * slots_per_cu * 64u * (simd_count / simd_per_cu);
+}
+inline uint64_t rocr_scratch_single_limit(const char* e) {
+    if (!e) return 140ull << 20;
+    return (uint64_t)std::strtoull(e, nullptr, 10);
+}
+
 inline size_t cta_pack(const uint32_t* len, size_t n, size_t rec_off, size_t rec_bytes, size_t* off) {
     size_t g = 0, o = 0, end = 0;   /* the group's start, the next block's place in it */
     for (size_t i = 0; i < n; ++i) {
