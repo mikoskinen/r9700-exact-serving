@@ -6467,7 +6467,17 @@ int Engine::prb_release(const RadBatch* b, bool switches) {
      * arena's recall dropped since come in as a top-up) and leaves before any other step. */
     if (prb_on_ && pie_on_) {
         pie_on_ = false;
-        switch (pie_on_head_release(true, body, b->n_tok_decode, b->n_tok, prb_min_tok_, ahead, prb_rows_)) {
+        PieAct act = pie_on_head_release(true, body, b->n_tok_decode, b->n_tok, prb_min_tok_, ahead, prb_rows_);
+        /* Lever PLG (tp8 loop D203): an adopt above the decode bound leaves instead */
+        if (act == PieAct::kAdopt) {
+            int64_t dec = 0;
+            if (!plg_gate(&dec)) {
+                act = PieAct::kLeave;
+                ++plg_acc_.pie_left;
+                plg_line("an idle entry's adopt left", false);
+            }
+        }
+        switch (act) {
         case PieAct::kAdopt:
             ++pie_acc_.adopted;
             return prb_enter(b, ahead, 2);
@@ -6484,6 +6494,20 @@ int Engine::prb_release(const RadBatch* b, bool switches) {
     if (prb_on_) {
         if (body) {
             prb_last_ns_ = now;
+            /* Lever PLG-L (tp8 loop D203, + 1073741824): a held body leaves at a body release while more than the bound + 2
+             * requests decode (the next body release re-enters only at the bound or below) */
+            if (const int px = fn4::pp_prb_x(); !pp_follower() && plg_bound(px) >= 0 && (px & kPrbXPlgLeave)) {
+                const int64_t dec = lanes_.decoding();
+                plg_acc_.last_dec = dec;
+                if (plg_leaves(px, dec)) {
+                    ++plg_acc_.leaves;
+                    plg_acc_.max_dec = std::max(plg_acc_.max_dec, dec);
+                    plg_line("a held body left", false);
+                    return prb_leave(fmt("lever PLG-L (fn4 pp_prb_x + 1073741824, tp8 loop D203): %lld requests decode, above %lld + 2; "
+                                         "%lld such leaves so far", (long long)dec, (long long)plg_bound(px),
+                                         (long long)plg_acc_.leaves).c_str());
+                }
+            }
             /* Lever PTU: this release's arena step (just above in prepare_release) may have taken the loan back from lent slots
              * that held body units; swap them in again before the pass is issued. */
             if (fn4::pp_prb_x() & 2) return prb_topup();
@@ -6501,9 +6525,45 @@ int Engine::prb_release(const RadBatch* b, bool switches) {
         return RAD_OK;
     }
     if (body && b->n_tok_decode == 0 && b->n_tok >= prb_min_tok_ && ahead >= prb_rows_) {
+        int64_t dec = 0;
+        if (!plg_gate(&dec)) {   /* lever PLG (tp8 loop D203): more requests decode than the bound */
+            ++plg_acc_.refused;
+            plg_line("a body release did not enter", false);
+            return RAD_OK;
+        }
         return prb_enter(b, ahead);
     }
     return RAD_OK;
+}
+
+/* Lever PLG (tp8 loop D203, DECODE round 147): true when PRB's body may enter now -- the switch off (no count taken: today's path
+ * exactly), a follower (it follows the leader's frames), or at most the bound's requests decoding over the lanes. */
+bool Engine::plg_gate(int64_t* decoding) {
+    const int px = fn4::pp_prb_x();
+    if (pp_follower() || plg_bound(px) < 0) return true;
+    const int64_t dec = lanes_.decoding();
+    if (decoding) *decoding = dec;
+    plg_acc_.last_dec = dec;
+    if (plg_enters(px, dec)) return true;
+    plg_acc_.max_dec = std::max(plg_acc_.max_dec, dec);
+    return false;
+}
+
+/* Lever PLG's line: the first refusal at once, then at most one a 30 s (force: the stop's, when it ever acted). */
+void Engine::plg_line(const char* why, bool force) {
+    const uint64_t now = rad_mono_ns();
+    if (!force && plg_acc_.printed > 0 && now - plg_acc_.line_ns < 30000000000ull) return;
+    if (force && plg_acc_.refused + plg_acc_.pie_left + plg_acc_.leaves == 0) return;
+    plg_acc_.line_ns = now;
+    ++plg_acc_.printed;
+    const int px = fn4::pp_prb_x();
+    RAD_INFO("lever PLG (fn4 pp_prb_x + 67108864 x K, tp8 loop D203)%s: K %d -- PRB's body enters only while at most %lld requests "
+             "decode over the lanes (now %lld)%s; %s; so far %lld body releases did not enter (at up to %lld decoding), %lld idle-entry "
+             "adopts left, %lld held bodies left (PLG-L); PRB entries %lld, exits %lld",
+             force ? " over the run" : "", plg_k(px), (long long)plg_bound(px), (long long)plg_acc_.last_dec,
+             (px & kPrbXPlgLeave) ? ", and a held body leaves above that + 2 (PLG-L)" : "", why,
+             (long long)plg_acc_.refused, (long long)plg_acc_.max_dec, (long long)plg_acc_.pie_left, (long long)plg_acc_.leaves,
+             (long long)prb_acc_.enters, (long long)prb_acc_.exits);
 }
 
 /* Follower, per frame before its pass is issued (every rank parked). The leader's step frame says whether it holds its

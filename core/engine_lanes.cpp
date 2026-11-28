@@ -3561,6 +3561,7 @@ int Engine::step_loop_lanes() {
     if (pp_sai_n_ > 0 || pp_sai_kv_ > 0 || pp_sai_over_ > 0 || fn4::ship_after_issue())
         RAD_INFO("two-node pipeline: %s over the run", pp_sai_text().c_str());   /* tp8 loop D91 */
     short_block_line(" over the run");   /* tp8 loop D18 */
+    if (prb_mode_) plg_line("the stop", true);   /* tp8 loop D203 (lever PLG): only when it ever acted */
     if (fal_.on) fal_note(true);   /* RADIANCE_DRAFT_FORCE_AL: the realized AL by depth at the stop */
     if (dbg_inf_mode_ > 0) {   /* tp8 loop P97 round 91 (debug) */
         std::lock_guard<std::mutex> lk(dbg_inf_mu_);

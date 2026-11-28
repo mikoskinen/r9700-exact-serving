@@ -16,6 +16,7 @@
 #include "runtime/fn4_switch.h"
 #include "device/aql.h"   /* tp8 loop W1s: rad::aql::waitk_mode_now */
 #include "runtime/stager.h"   /* tp8 loop R107: stage_link_hold */
+#include "place/prb_pie.h"     /* tp8 loop D203: lever PLG's bits (plg_k / plg_bound) */
 
 #include <cstring>
 #include <map>
@@ -1820,7 +1821,7 @@ TEST(arena_hold_carries_lever_brps_plus_100000_beside_the_alh_hold_to_the_follow
  * own (a follower switch, not a scheduler-owned one); 0 .. 4095 taken (PREFILL round 112: bits 8 PEL / 16 TFL; round 113: bit 32 FPIE, 64 / 128 / 256 FEL;
  * round 114: 512 IFL, 1024 / 2048 FRL; PREFILL round 115: 4096 FLH; PREFILL round 116: 0 .. 16383, 8192 PSS; round 117: 16384 PFR; round 118: 0 .. 65535,
  * 32768 SSO; round 119: 0 .. 262143, 65536 HLE, 131072 RGH; round 120: 262144 LIR; round 122: 0 .. 1048575, 524288 VHI; round 123: 0 .. 2097151,
- * 1048576 RKL; round 124: 0 .. 8388607, 2097152 RKR, 4194304 FLIR; round 126: 0 .. 16777215, 8388608 RKG; round 127: 0 .. 33554431, 16777216 BVD; round 128: 0 .. 67108863, 33554432 LRL), 67108864 and -1 refused by name; unset it is the start's RADIANCE_PP_PRB_X
+ * 1048576 RKL; round 124: 0 .. 8388607, 2097152 RKR, 4194304 FLIR; round 126: 0 .. 16777215, 8388608 RKG; round 127: 0 .. 33554431, 16777216 BVD; round 128: 0 .. 67108863, 33554432 LRL; DECODE round 147: 0 .. 2147483647, + 67108864 x K PLG, + 1073741824 PLG-L with K), -1 and PLG-L without K refused by name; unset it is the start's RADIANCE_PP_PRB_X
  * (unset here: 0); the leader's request sets it, the follower takes it, 0 clears it. */
 TEST(pp_prb_x_follows_the_leaders_request_after_arena_hold) {
     const int i = fn4::switch_index("pp_prb_x");
@@ -1853,9 +1854,15 @@ TEST(pp_prb_x_follows_the_leaders_request_after_arena_hold) {
     for (int v : { 8388608, 12031867, 12556155, 14129019, 16226171, 16750459, 16777215 }) CHECK(fn4::check("pp_prb_x", v, &e));   /* PREFILL r126: + 8388608 RKG (497531 + RKL + RKR + RKG = 12031867, 4167547 + RKG = 12556155, 5740411 + RKG = 14129019 (no RKR: RKG does nothing), 5740411 + RKR + RKG = 16226171, Z 8361851 + RKG = 16750459) */
     for (int v : { 16777216, 23041915, 33554431 }) CHECK(fn4::check("pp_prb_x", v, &e));   /* PREFILL r127: + 16777216 BVD (F 6264699 + BVD = 23041915) */
     for (int v : { 33554432, 56596347, 67108863 }) CHECK(fn4::check("pp_prb_x", v, &e));   /* PREFILL r128: + 33554432 LRL (23041915 + LRL = 56596347) */
-    for (int v : { -1, 67108864, 100663296, 134217727 }) {
+    /* DECODE r147 (tp8 loop D203, lever PLG): + 67108864 x K, K 1 .. 15 (23041915 + K 1 = 90150779, 56596347 + K 15 = 1063229307), + 1073741824 with K
+     * (PLG-L: 67108864 + 1073741824 = 1140850688, 23041915 + K 1 + L = 1163892603, everything = 2147483647) */
+    for (int v : { 67108864, 90150779, 134217728, 201326592, 1006632960, 1063229307, 1073741823, 1140850688, 1163892603, 2147483647 })
+        CHECK(fn4::check("pp_prb_x", v, &e));
+    for (int v : { -1, 1073741824, 1073741825, 1107296255, 1096783739 }) {   /* PLG-L's bit without K (1096783739 = 23041915 + 1073741824) */
         CHECK(!fn4::check("pp_prb_x", v, &e));
-        CHECK(e.find("pp_prb_x takes 0 (today) .. 67108863, bits: 1 (lever PWD") != std::string::npos);
+        CHECK(e.find("pp_prb_x takes 0 (today) .. 2147483647, bits: 1 (lever PWD") != std::string::npos);
+        CHECK(e.find("+ 67108864 x K, K 1 .. 15 (lever PLG on the leader, tp8 loop D203: PRB's body enters -- ENTER, PIE's adopt -- only while at most 2 x (K - 1) running requests decode") != std::string::npos);
+        CHECK(e.find("+ 1073741824 with K (PLG-L: a held body also leaves at a body release while more than 2 x (K - 1) + 2 requests decode)") != std::string::npos);
         CHECK(e.find("33554432 (lever LRL on the leader with PEL, tp8 loop P163 (e): the prompt's last head rolls PEL's leave + TFL's fill") != std::string::npos);
         CHECK(e.find("16777216 (lever BVD on the follower, tp8 loop P170: a cold's last pass that is a tail band pass under FEL / FRL restores the band layers' victims behind the pass") != std::string::npos);
         CHECK(e.find("8388608 (lever RKG on the follower with RKR, tp8 loop P169: RKR's loan growth only while the prompt has had no RKL fallback") != std::string::npos);
@@ -1900,7 +1907,12 @@ TEST(pp_prb_x_follows_the_leaders_request_after_arena_hold) {
     CHECK(fn4::request("pp_prb_x", 1, &why));   /* the leader's request path */
     (void)fn4::apply_pending(3, sw);
     CHECK_EQ(fn4::pp_prb_x(), 1);
-    CHECK(!fn4::request("pp_prb_x", 67108864, &why));
+    CHECK(!fn4::request("pp_prb_x", 1073741824, &why));   /* DECODE r147: PLG-L without K (67108864 alone is PLG K 1 now) */
+    CHECK(fn4::request("pp_prb_x", 1163892603, &why));    /* DECODE r147: F + BVD + PLG K 1 + PLG-L, the leader's request */
+    (void)fn4::apply_pending(3, sw);
+    CHECK_EQ(fn4::pp_prb_x(), 1163892603);
+    CHECK_EQ(plg_k(fn4::pp_prb_x()), 1);
+    CHECK_EQ(plg_bound(fn4::pp_prb_x()), 0);
     CHECK(fn4::request("pp_prb_x", 56596347, &why));   /* PREFILL r128: F + BVD + LRL (33554432), the leader's request */
     (void)fn4::apply_pending(3, sw);
     CHECK_EQ(fn4::pp_prb_x(), 56596347);
