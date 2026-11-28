@@ -15,6 +15,7 @@
 #include "device/fault_marks.h"   /* tp8 loop D157 / D158 */
 #include "runtime/xprefetch.h"     /* tp8 loop D158: rad::xo_cut */
 #include "runtime/xo_dev.h"        /* tp8 loop D197: lever XOD's switch and library lookup */
+#include "device/cwsr_ram.h"       /* tp8 loop D200: lever CWR */
 #include "sched/advance.h"
 
 #include <algorithm>
@@ -2866,6 +2867,80 @@ TEST(d195_rocr_keeps_per_thread_x_slots_x_64_x_cus_and_the_limit_parses_as_rocr_
     CHECK(fol > rocr_scratch_single_limit("0"));     /* with 0 every scratch dispatch is use-once */
     CHECK_EQ(lead, 222298112ull);                   /* 212 MiB: use-once already at the default */
     CHECK(lead > rocr_scratch_single_limit(nullptr));
+}
+
+
+/* tp8 loop D200 (DECODE round 144, lever CWR): the backend-free part of moving a queue's context save area to host memory -- the
+ * switch, the /proc/self/maps parse (only plain private rw anonymous mappings, joined), the ranges a call mapped (the interval
+ * difference: a new mapping, one merged onto an older one, one inside a reused gap) and the size / alignment rule; the save area's
+ * size as the thunk computes it for an R9700 (gfx1201: 64 CUs, 64 KiB LDS, 0x60000 VGPR a CU) = 30,765,056 B. Mutants: a range of
+ * the wrong size, an unaligned one, a named / file / non-rw mapping, an old range that grew (only the growth is new). */
+TEST(d200_cwr_maps_parse_diff_and_size_rule_pick_only_the_new_2mib_aligned_save_area) {
+    using rad::cwr::Range;
+    bool bad = true;
+    CHECK(!rad::cwr::env_parse(nullptr, &bad)); CHECK(!bad);
+    CHECK(!rad::cwr::env_parse("", &bad));      CHECK(!bad);
+    CHECK(!rad::cwr::env_parse("0", &bad));     CHECK(!bad);
+    CHECK(rad::cwr::env_parse("1", &bad));      CHECK(!bad);
+    for (const char* t : { "2", "01", "10", "on", "yes", "1 ", " 1", "-1", "true" }) {
+        CHECK(!rad::cwr::env_parse(t, &bad));
+        CHECK(bad);
+    }
+    CHECK_EQ(rad::cwr::expect_bytes(64, 64, 0x60000), (uint64_t)30765056);   /* 29.34 MiB: the budget's 35.3 MiB a queue less ~6 */
+    CHECK_EQ(rad::cwr::expect_bytes(64, 64, 0x60000) % 4096, (uint64_t)0);
+    CHECK(rad::cwr::size_ok(Range{ 0x7f0000000000ull, 0x7f0000000000ull + rad::cwr::expect_bytes(64, 64, 0x60000) }));
+    const std::string before =
+        "5600000000-5600021000 r-xp 00000000 103:02 1234 /opt/radiance/bin/radiance\n"
+        "5600221000-5600442000 rw-p 00000000 00:00 0 [heap]\n"
+        "7f0000000000-7f0000200000 rw-p 00000000 00:00 0 \n"
+        "7f0000200000-7f0000400000 rw-p 00000000 00:00 0\n"          /* touches the one above: joined */
+        "7f1000000000-7f1000100000 rw-s 00000000 00:05 77 /dev/kfd\n"
+        "7f2000000000-7f2000800000 ---p 00000000 00:00 0 \n"
+        "7f3000000000-7f3000400000 rw-p 00000000 00:00 0 [anon:radiance]\n";
+    const std::vector<Range> b = rad::cwr::anon_rw(before);
+    CHECK_EQ(b.size(), (size_t)1);
+    CHECK_EQ(b[0].lo, 0x7f0000000000ull);
+    CHECK_EQ(b[0].hi, 0x7f0000400000ull);
+    /* after the queue call: the save area (30,765,056 B at a 2 MiB grain), a 256 KiB ring inside the reserved aperture, the old
+     * range grown by 1 MiB at its end (merged), a range at the wrong size (8 MiB) and one off the grain */
+    const std::string after =
+        "5600221000-5600442000 rw-p 00000000 00:00 0 [heap]\n"
+        "7f0000000000-7f0000500000 rw-p 00000000 00:00 0 \n"
+        "7f0a00000000-7f0a01d57000 rw-p 00000000 00:00 0 \n"
+        "7f2000000000-7f2000040000 rw-p 00000000 00:00 0 \n"
+        "7f2000040000-7f2000800000 ---p 00000000 00:00 0 \n"
+        "7f4000000000-7f4000800000 rw-p 00000000 00:00 0 \n"
+        "7f5000001000-7f5002001000 rw-p 00000000 00:00 0 \n"
+        "7f3000000000-7f3000400000 rw-p 00000000 00:00 0 [anon:radiance]\n";
+    const std::vector<Range> a = rad::cwr::anon_rw(after);
+    const std::vector<Range> n = rad::cwr::added(b, a);
+    CHECK_EQ(n.size(), (size_t)5);
+    std::vector<Range> pick;
+    for (const Range& r : n) if (rad::cwr::size_ok(r)) pick.push_back(r);
+    CHECK_EQ(pick.size(), (size_t)1);
+    CHECK_EQ(pick[0].lo, 0x7f0a00000000ull);
+    CHECK_EQ(pick[0].bytes(), (uint64_t)0x1d57000);
+    CHECK_EQ(pick[0].bytes(), rad::cwr::expect_bytes(64, 64, 0x60000));
+    /* the grown old range: only its new megabyte is new */
+    bool grown = false;
+    for (const Range& r : n) if (r.lo == 0x7f0000400000ull && r.hi == 0x7f0000500000ull) grown = true;
+    CHECK(grown);
+    /* nothing new: no range */
+    CHECK(rad::cwr::added(a, a).empty());
+    /* a gap reused inside an old span: the reused part is not new, the rest of the new span is */
+    const std::vector<Range> old2 = { Range{ 0x1000, 0x3000 }, Range{ 0x5000, 0x6000 } };
+    const std::vector<Range> new2 = { Range{ 0x0, 0x7000 } };
+    const std::vector<Range> d2 = rad::cwr::added(old2, new2);
+    CHECK_EQ(d2.size(), (size_t)3);
+    CHECK(d2[0].lo == 0x0 && d2[0].hi == 0x1000);
+    CHECK(d2[1].lo == 0x3000 && d2[1].hi == 0x5000);
+    CHECK(d2[2].lo == 0x6000 && d2[2].hi == 0x7000);
+    /* the bounds of the size rule */
+    CHECK(!rad::cwr::size_ok(Range{ 0x200000, 0x200000 + (16ull << 20) - 4096 }));
+    CHECK(rad::cwr::size_ok(Range{ 0x200000, 0x200000 + (16ull << 20) }));
+    CHECK(rad::cwr::size_ok(Range{ 0x200000, 0x200000 + (64ull << 20) }));
+    CHECK(!rad::cwr::size_ok(Range{ 0x200000, 0x200000 + (64ull << 20) + 4096 }));
+    CHECK(!rad::cwr::size_ok(Range{ 0x201000, 0x201000 + (30ull << 20) }));
 }
 
 RAD_TEST_MAIN_HOST_KARGS()
