@@ -1335,7 +1335,7 @@ int mxf_xod_env() {
     return v;
 }
 // lever XSP: R4D_MXF_XSP=S (1..16) slots on a card the core bound (r4d_mxf_xsp_bind); R4D_MXF_XSP_XB copy blocks (1..32, default 8);
-// R4D_MXF_XSP_ROWS the fewest tokens (TR / top_k) a call takes it at (default 49); unset / 0 = off
+// R4D_MXF_XSP_ROWS the fewest tokens (TR / top_k) a call takes it at (default 33); unset / 0 = off
 int mxf_xsp_env() {
     static const int v = [] {
         const char* e = std::getenv("R4D_MXF_XSP");
@@ -1355,7 +1355,7 @@ int mxf_xsp_xb_env() {
 int mxf_xsp_rows_env() {
     static const int v = [] {
         const char* e = std::getenv("R4D_MXF_XSP_ROWS");
-        int n = e && *e ? std::atoi(e) : 49;
+        int n = e && *e ? std::atoi(e) : 33;
         return n < 1 ? 1 : n;
     }();
     return v;
@@ -1417,8 +1417,9 @@ extern "C" int r4d_mxf_xod_bind(int device, const void* box, const int32_t* nrec
 // with R4D_MXF_XSP=S > 0 the library allocates S slots + its slot tables and plans in VRAM; unset = nothing allocated, the served
 // launches. Two ways in: (1) the core's existing bringup hook rad_host_pool_ranges (fn4_switch.cpp host_pools: every loaded object
 // that exports rad_fn4_switch -- libr4d does -- gets each rank's pool ranges once, its card current; lever XR's call) with the slot
-// size R4D_MXF_XSP_SLOT_KIB (default 2816 = a gate_up part of the w640 ETP unit, 2.57 MiB, fits); a call whose unit part does not
-// fit a slot reads it in place as today; (2) r4d_mxf_xsp_bind with the pools' unit strides (the one-card bench).
+// size R4D_MXF_XSP_SLOT_KIB (default 3328 KiB: the w640 ETP unit's gate_up part = 1280 x 5120 E2M1 codes 3.125 MiB + its compact
+// d plane 85 KiB = 3.21 MiB fits; its down part 1.62 MiB); a call whose unit part does not fit a slot reads it in place as today
+// (said once on stderr); (2) r4d_mxf_xsp_bind with the pools' unit strides (the one-card bench).
 static int xsp_bind_cur(const uint64_t* lo, const uint64_t* hi, int n, uint64_t sb, const char* how) {
     int d = -1;
     if (hipGetDevice(&d) != hipSuccess || d < 0 || d >= 64) return RAD_E_DEVICE;
@@ -1462,7 +1463,7 @@ extern "C" int rad_host_pool_ranges(int rank, int n, const unsigned long long* l
     if (mxf_xsp_env() <= 0) return 0;
     static const uint64_t sb = [] {
         const char* e = std::getenv("R4D_MXF_XSP_SLOT_KIB");
-        const long v = e && *e ? std::atol(e) : 2816;
+        const long v = e && *e ? std::atol(e) : 3328;
         return (uint64_t)(v < 64 ? 64 : v) << 10;
     }();
     uint64_t l[kXspMaxR] = {}, h[kXspMaxR] = {};
@@ -1750,6 +1751,14 @@ void mxf_launch4(const MxfArgs& p, int fuse, bool dec, long Nmax, int cap, hipSt
                 const long N = c ? p.N1 : p.N0, K = c ? p.K1 : p.K0;
                 x.cb[c] = (uint32_t)(N * K / 2);
                 x.db[c] = (uint32_t)(mxf_d3_env() ? N * (8 * ((K / 64 + 9) / 10) + 4) : N * (K / 32));
+            }
+            {   // said once a process: a part that fits no slot is read in place (the served path for its items)
+                static std::atomic<int> said{0};
+                for (int c = 0; c < 2; ++c)
+                    if (((uint64_t)x.cb[c] + 255) / 256 * 256 + x.db[c] > x.sb && !said.exchange(1))
+                        std::fprintf(stderr, "radiance: libr4d: lever XSP: a %s part of class %d is %.2f MiB > the slot's %.2f MiB: its pooled units "
+                                             "are read in place (raise R4D_MXF_XSP_SLOT_KIB)\n", fuse ? "gate_up" : "down", c,
+                                     (double)(((uint64_t)x.cb[c] + 255) / 256 * 256 + x.db[c]) / 1048576.0, (double)x.sb / 1048576.0);
             }
             MxfArgs pb = p;
             pb.Wt[0] = (const void* const*)x.stab; pb.Wt[1] = (const void* const*)(x.stab + kXspTab);
