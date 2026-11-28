@@ -2251,6 +2251,29 @@ unsigned long long* rgk_scratch(RadStream s, const void* lg) {
     return (unsigned long long*)p;
 #endif
 }
+/* lever RGKB (DRAFTER track round 288, tp8 loop 28.11.: the fix of RGK's launch-time block): the fused router op's instance takes
+ * ONE RGK block at init -- during declare, beside its arrival counter (rgs init below), before the engine measures free VRAM --
+ * and forms 21 / 22 read it instead of rgk_scratch's lazy block a (stream, logits address). The lazy block was made by HIP's
+ * allocator on the launch path, outside the core's ledger, one more for every new logits address (a pass's row offset: each
+ * short prompt segment's new start), never freed; on a card at the driver's floor that hipMalloc failed and form 22 refused
+ * the step (out of memory: mx204-m10k rank 0, mx205-xsp2 rank 3, loadid32). An instance's launches are ordered (the counter's
+ * rule): one block an instance is as safe as one a (stream, logits), and the bytes are the same (every key / score the tail reads
+ * is written earlier in the same launch: RULE A). R4D_RGKB=0 (read once) keeps the lazy block (today's); unset / 1 = the block at
+ * init. A failed block at init leaves the lazy path for that instance. */
+bool rgkb_on() {
+    static const bool v = [] { const char* e = std::getenv("R4D_RGKB"); return !(e && e[0] == '0' && !e[1]); }();
+    return v;
+}
+unsigned long long* rgkb_make() {
+#ifdef R4D_EMU_HOST
+    return nullptr;   /* the emulator keeps rgk_scratch's host block */
+#else
+    if (!rgkb_on()) return nullptr;
+    void* p = nullptr;
+    if (hipMalloc(&p, (size_t)kRgkRows * kRgkExperts * (8 + 4)) != hipSuccess) return nullptr;
+    return (unsigned long long*)p;
+#endif
+}
 
 /* ==================================================================== lever RGM (RULE B)
  * Lever RGM (DRAFTER track round 40, tp8 loop 20.11.2026; ds41_f32dec 10): DeepSeek-V4.1's router projection (K 5120, bf16
@@ -2634,6 +2657,7 @@ constexpr uint32_t kRgsCtrStride = 32, kRgsCtrSlots = 4096;   /* 32 since lever 
 struct RgsInst {
     int dev = 0;
     unsigned* ctr = nullptr;
+    unsigned long long* sk = nullptr;   /* lever RGKB: this instance's RGK block (nullptr = rgk_scratch's lazy one) */
 };
 #ifndef R4D_EMU_HOST
 struct RgsBlock {
@@ -2649,7 +2673,7 @@ template <typename WT, int SCORE>
 int rgs_emit(RadStream stream, const RadTensor& x, const RadTensor& w, const RadTensor& lg, const RadTensor& bias,
              const RadTensor& ids, const RadTensor& wts, const RadTensor& sorted, const RadTensor& off,
              const RadTensor& cnt, const RadTensor* inv, int m, int ne, int K, int nl, int k, int norm, float factor,
-             int base, const r4d_moesort::Protect& prot, unsigned* ctr) {
+             int base, const r4d_moesort::Protect& prot, unsigned* ctr, unsigned long long* skd) {
     k = r4d_dtk_pack(ne, k, m);   /* lever DTKG: every form below passes k to its kernel */
 #define RGS_L(R, C, U, NW, INV)                                                                                   \
     R4D_EMIT(stream, (router_gemm_scored_scatter_kernel<R, C, U, WT, 12, SCORE, NW, INV>),                       \
@@ -2713,7 +2737,7 @@ int rgs_emit(RadStream stream, const RadTensor& x, const RadTensor& w, const Rad
          * cannot be made or the expert count exceeds it) */
         case 21: {
             unsigned long long* sk = (SCORE == kSqrtSoftplus || SCORE == kSigmoid) && m <= kRgkRows && ne <= kRgkExperts
-                                         ? rgk_scratch(stream, lg.data) : nullptr;
+                                         ? (skd ? skd : rgk_scratch(stream, lg.data)) : nullptr;   /* lever RGKB */
             if (!sk) return RGP_I(4, 4, 8, 8u);
             float* sc = (float*)(sk + kRgkRows * kRgkExperts);
 #define RGK_L(R, C, U, NW, INV)                                                                                   \
@@ -2733,7 +2757,7 @@ int rgs_emit(RadStream stream, const RadTensor& x, const RadTensor& w, const Rad
          * a router's logits are one function in every pass either way. */
         case 22: {
             unsigned long long* sk = (SCORE == kSqrtSoftplus || SCORE == kSigmoid) && m <= kRgkRows && ne <= kRgkExperts
-                                         ? rgk_scratch(stream, lg.data) : nullptr;
+                                         ? (skd ? skd : rgk_scratch(stream, lg.data)) : nullptr;   /* lever RGKB */
             /* the trunk router (384 experts, the shape r4d_rgm_route takes in gemm_nt_f32); the DSpark drafter's router (128 experts)
              * only under value 12 (lever RGD, DRAFTER round 41: r4d_rgm_route then takes its context pass's gemm_nt_f32 at N 128 too,
              * so its logits are one function in every pass); below 12 it stays in form 21 (the stock arithmetic) */
@@ -2839,10 +2863,10 @@ int router_gemm_scored_scatter_body(const RadArgs* a, RadStream stream) {
     const int rc = w.dtype == RAD_BF16
                        ? rgs_emit<uint16_t, kSqrtSoftplus>(stream, x, w, lg, bias, ids, wts, sorted, off, cnt, inv,
                                                            (int)m, (int)ne, (int)K, (int)nl, (int)k, norm, factor,
-                                                           (int)base, prot, in->ctr)
+                                                           (int)base, prot, in->ctr, in->sk)
                        : rgs_emit<float, kSqrtSoftplus>(stream, x, w, lg, bias, ids, wts, sorted, off, cnt, inv,
                                                         (int)m, (int)ne, (int)K, (int)nl, (int)k, norm, factor,
-                                                        (int)base, prot, in->ctr);
+                                                        (int)base, prot, in->ctr, in->sk);
     if (rc >= 0) {
         g_rgs_launch.fetch_add(1, std::memory_order_relaxed);
         g_rgs_rows.fetch_add(m, std::memory_order_relaxed);
@@ -4417,6 +4441,7 @@ extern "C" int r4d_rad_router_gemm_scored_scatter_init(const RadParam*, int, int
     RgsInst* in = new RgsInst;
     in->dev = dev;
     in->ctr = blk.base + (size_t)blk.next * kRgsCtrStride;
+    in->sk = rgkb_make();   /* lever RGKB: this instance's RGK block, at declare (nullptr: the lazy one) */
     ++blk.next;
     ++blk.live;
     *out = in;
@@ -4430,6 +4455,13 @@ extern "C" void r4d_rad_router_gemm_scored_scatter_fini(void* inst) {
     std::free(in->ctr);
 #else
     std::lock_guard<std::mutex> lk(g_rgs_mu);
+    if (in->sk) {   /* lever RGKB: the instance's RGK block, on its card */
+        int prev = 0;
+        const bool moved = hipGetDevice(&prev) == hipSuccess && prev != in->dev && hipSetDevice(in->dev) == hipSuccess;
+        (void)hipFree(in->sk);
+        if (moved) (void)hipSetDevice(prev);
+        in->sk = nullptr;
+    }
     auto it = g_rgs_blocks.find(in->dev);
     if (it != g_rgs_blocks.end() && it->second.live > 0 && --it->second.live == 0) {
         int prev = 0;
