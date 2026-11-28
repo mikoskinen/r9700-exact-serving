@@ -1569,14 +1569,15 @@ TEST(stage_noyield_fsk_pick_rides_beside_fsa_and_fs1) {
 
 /* tp8 loop D186 (lever FSW, DECODE round 139): stage_noyield + 256 beside FSK's + 64 x K = the pick arms only an X1-waiting body:
  * every FSK value + 256 taken (328 .. 509), + 256 without FSK (256, 264, 280, 296, 312 = FSA values + 256, 320 = K without FSA + 256)
- * and 512+ refused by name; every other field read as the base value's; stage_noyield_fsw only above FSK; the follower takes 376
+ * and 512+ refused by name (tp8 loop D179: + 512 is lever PHS's since, on any value -- 512 / 520 / 584 are PHS values now, see
+ * stage_noyield_phs_...); every other field read as the base value's; stage_noyield_fsw only above FSK; the follower takes 376
  * (FSK K 1 + FS1 + regrow + FSW) from the leader's handover; RADIANCE_STAGE_NOYIELD's start parse is checked by its range. */
 TEST(stage_noyield_fsw_gates_the_fsk_pick_on_x1_waiting_bodies) {
     const int i = fn4::switch_index("stage_noyield");
     REQUIRE(i == (int)fn4::kStageNoyield);
     std::string e;
     for (int v : { 328, 329, 360, 376, 392, 424, 488, 509 }) CHECK(fn4::check("stage_noyield", v, &e));
-    for (int v : { 256, 257, 264, 280, 296, 312, 320, 384, 448, 510, 511, 512, 520, 584, 768 }) {
+    for (int v : { 256, 257, 264, 280, 296, 312, 320, 384, 448, 510, 511, 768 }) {
         CHECK(!fn4::check("stage_noyield", v, &e));
         CHECK(e.find("lever FSW, tp8 loop D186") != std::string::npos);
         CHECK(e.find(": 328 .. 509") != std::string::npos);
@@ -1585,6 +1586,10 @@ TEST(stage_noyield_fsw_gates_the_fsk_pick_on_x1_waiting_bodies) {
         const bool base_ok = v >= 0 && v < 256 && fn4::stage_noyield_ok(v);
         if (v < 256) {
             CHECK(!fn4::stage_noyield_fsw(v));
+            continue;
+        }
+        if (v >= 512) {   /* tp8 loop D179: lever PHS's bit on a valid value below it (stage_noyield_phs_...) */
+            CHECK_EQ(fn4::stage_noyield_ok(v), v < 1024 && fn4::stage_noyield_ok(v - 512));
             continue;
         }
         const int b = v - 256;
@@ -1621,6 +1626,56 @@ TEST(stage_noyield_fsw_gates_the_fsk_pick_on_x1_waiting_bodies) {
     (void)fn4::apply_pending(42, sw);
     CHECK_EQ(fn4::stage_noyield(), 0);
     CHECK(!fn4::stage_noyield_fsw(fn4::stage_noyield()));
+}
+
+/* tp8 loop D179 (lever PHS, DECODE round 145): stage_noyield + 512 on any valid value = a pipeline LEADER pre-staging a BGH-held
+ * newcomer's head (512 .. 1021); an invalid base + 512 and 1024+ refused by name; stage_noyield_phs only with the bit; every other
+ * field read as the base value's; the follower takes 512 from the leader's handover (and ignores it: phs_on() is a leader's); 0 clears. */
+TEST(stage_noyield_phs_is_bit_512_on_any_valid_value_and_the_follower_takes_it) {
+    const int i = fn4::switch_index("stage_noyield");
+    REQUIRE(i == (int)fn4::kStageNoyield);
+    std::string e;
+    for (int v : { 512, 513, 515, 517, 520, 525, 536, 552, 584, 616, 680, 744, 840, 1021 }) CHECK(fn4::check("stage_noyield", v, &e));
+    for (int v : { 518, 519, 768, 769, 776, 832, 1022, 1023, 1024, 1536, 4096 }) {
+        CHECK(!fn4::check("stage_noyield", v, &e));
+        CHECK(e.find("lever PHS, tp8 loop D179") != std::string::npos);
+        CHECK(e.find("512 .. 1021") != std::string::npos);
+    }
+    for (int v = -1; v < 512; ++v) CHECK(!fn4::stage_noyield_phs(v));
+    for (int v = 512; v < 1100; ++v) {
+        const int b = v - 512;
+        CHECK_EQ(fn4::stage_noyield_ok(v), v < 1024 && fn4::stage_noyield_ok(b));
+        if (!fn4::stage_noyield_ok(v)) continue;
+        CHECK(fn4::stage_noyield_phs(v));
+        CHECK_EQ(fn4::stage_noyield_sny(v), fn4::stage_noyield_sny(b));
+        CHECK_EQ(fn4::stage_noyield_ekp(v), fn4::stage_noyield_ekp(b));
+        CHECK_EQ(fn4::stage_noyield_fsa(v), fn4::stage_noyield_fsa(b));
+        CHECK_EQ(fn4::stage_noyield_fsa_hold(v), fn4::stage_noyield_fsa_hold(b));
+        CHECK_EQ(fn4::stage_noyield_fsa_one(v), fn4::stage_noyield_fsa_one(b));
+        CHECK_EQ(fn4::stage_noyield_fsk(v), fn4::stage_noyield_fsk(b));
+        CHECK_EQ(fn4::stage_noyield_fsw(v), fn4::stage_noyield_fsw(b));
+        for (int p : { 0, 1, 2, 3, 8 }) CHECK_EQ(fn4::stage_noyield_fsa_takes(v, p), fn4::stage_noyield_fsa_takes(b, p));
+    }
+    std::vector<uint32_t> count(fn4::kSwitches, 0), taken(fn4::kSwitches, 0);
+    std::vector<int32_t> value(fn4::kSwitches, 0);
+    std::vector<std::string> skipped;
+    int sw[fn4::kSwitches];
+    count[(size_t)i] = 51;
+    value[(size_t)i] = 512;
+    CHECK_EQ(fn4::follow(count.data(), value.data(), fn4::kSwitches, taken.data(), &skipped), 1);   /* the follower takes PHS */
+    CHECK(skipped.empty());
+    (void)fn4::apply_pending(51, sw);
+    CHECK_EQ(fn4::stage_noyield(), 512);
+    CHECK(fn4::stage_noyield_phs(fn4::stage_noyield()));
+    CHECK_EQ(fn4::stage_noyield_sny(fn4::stage_noyield()), 0);   /* SNY's link rule untouched */
+    CHECK_EQ(fn4::stage_noyield_ekp(fn4::stage_noyield()), 0);
+    CHECK_EQ(fn4::stage_noyield_fsa(fn4::stage_noyield()), 0);
+    std::string why;
+    CHECK(!fn4::request("stage_noyield", 1024, &why));
+    CHECK(fn4::request("stage_noyield", 0, &why));
+    (void)fn4::apply_pending(52, sw);
+    CHECK_EQ(fn4::stage_noyield(), 0);
+    CHECK(!fn4::stage_noyield_phs(fn4::stage_noyield()));
 }
 
 TEST(arena_hold_follows_the_leaders_request_after_stage_noyield_and_its_floor_rule) {

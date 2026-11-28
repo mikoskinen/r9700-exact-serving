@@ -7182,9 +7182,13 @@ static void d180_case(int sny, const char* what) {   /* sny = fn4 stage_noyield:
         CHECK(line.find("; lever BGL (D178, at most ") != std::string::npos);   /* BGL on at its L */
         if (a.post_all) CHECK(flog.find("stage_noyield=" + snys) != std::string::npos);   /* the follower applied FS1 (GET's peer: rep) */
         CHECK(flog.find("lever FSA, fn4 stage_noyield + 8") == std::string::npos); /* the stand-in arms nothing */
+        if (sny & 512) {   /* tp8 loop D179 (lever PHS): the leader's rule is on (its start line), the follower has none */
+            CHECK(llog.find("lever PHS (tp8 loop D179; ") != std::string::npos);
+            CHECK(flog.find("lever PHS (tp8 loop D179; ") == std::string::npos);
+        }
     }
     /* the KL recordings under the start form (pp_bg_room + stage_noyield by env on both nodes, the follower's FAL 3 + rungs) */
-    tiny::TempDir d(sny == 40 ? "pp_d180_rec" : "pp_d184_rec");
+    tiny::TempDir d(sny == 40 ? "pp_d180_rec" : sny == 512 ? "pp_d179_rec" : "pp_d184_rec");
     const std::string rec = record_single(d / "single", { "--max-num-seqs", "8" });
     REQUIRE(!rec.empty());
     for (const int lanes : { 3, 4 }) {
@@ -7222,6 +7226,12 @@ TEST(d185_pairing_with_fsk_regrow_and_the_rungs_serves_one_process_tokens) { d18
  * has not landed at its first segment (the others unarmed): its value at start and POSTed, its answers beside the pairing form (the
  * stand-in arms no FSA: the gate's counters are the cards'). */
 TEST(d186_pairing_with_fsw_and_the_rungs_serves_one_process_tokens) { d180_case(376, "FSW + FSK K 1 + regrow"); }
+
+/* tp8 loop D179 (lever PHS, DECODE round 145): the same with fn4 stage_noyield 512 = the leader pre-staging a BGH-held newcomer's head
+ * at lever SA's place -- at start (RADIANCE_STAGE_NOYIELD=512 on both nodes) and POSTed: the leader's PHS line, none on the follower,
+ * tokens and KL recordings = one process's. The stand-in has no expert slab, so PHS stages nothing here (its stager claims are
+ * place_test phs_...): this is its wiring and answers beside the pairing form. */
+TEST(d179_pairing_with_phs_and_the_rungs_serves_one_process_tokens) { d180_case(512, "PHS"); }
 
 /* tp8 loop D183 (DECODE round 139, lever TBM = D51's decode tail band on the MXF pair, zero build): the band by the measured bound
  * (RADIANCE_PP_TAIL_BAND=5 at start with the plugin's band + copy, both nodes' RADIANCE_PP_NODE_IDLE and the follower's load report)

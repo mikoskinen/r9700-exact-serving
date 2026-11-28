@@ -7237,6 +7237,262 @@ TEST(ekp_the_stager_keeps_the_early_layers_across_unarmed_passes) {
     rad_stream_destroy(compute);
 }
 
+/* Lever PHS's release rules (tp8 loop D179; Engine::phs_step): the one accepted case, then each refusal on its own input. */
+TEST(phs_a_release_prestages_only_below_the_span_level_unarmed_with_sa_able_and_the_newcomer_in_sa_rows) {
+    CHECK(phs_step_ok(1025, true, false, 2, 48, 2112, false, false));
+    CHECK(phs_step_ok(1025, true, false, 3, 2112, 2112, false, false));   /* the span's level itself */
+    CHECK(!phs_step_ok(0, true, false, 2, 48, 2112, false, false));       /* lever SA off */
+    CHECK(!phs_step_ok(1025, false, false, 2, 48, 2112, false, false));   /* not set up on every rank */
+    CHECK(!phs_step_ok(1025, true, true, 2, 48, 2112, false, false));     /* an encoder pass */
+    CHECK(!phs_step_ok(1025, true, false, 0, 4160, 2112, false, false));  /* the full plan */
+    CHECK(!phs_step_ok(1025, true, false, 4, 2560, 2112, false, false));  /* a rung above the span's level */
+    CHECK(!phs_step_ok(1025, true, false, 2, 48, 0, false, false));       /* no span level */
+    CHECK(!phs_step_ok(1025, true, false, 2, 48, 2112, true, false));     /* the step arms a stager itself */
+    CHECK(!phs_step_ok(1025, true, false, 2, 48, 2112, false, true));     /* early layers / held places in a stager */
+    CHECK(phs_rows_ok(1025, 2112, 1025));
+    CHECK(phs_rows_ok(1025, 2112, 2112));
+    CHECK(!phs_rows_ok(1025, 2112, 1024));
+    CHECK(!phs_rows_ok(1025, 2112, 2113));
+    CHECK(!phs_rows_ok(0, 2112, 1500));
+}
+
+/* Lever PHS (tp8 loop D179, DECODE round 145): prestage_early, between passes, moves the ring to the given place (lever SA's: the
+ * stager's low place here) and stages the routed layers below `layer_end` there -- published home at once, so no pass before the
+ * head reads them; they are kept across unarmed passes and across an armed pass that starts past them, in keep_early mode 0; the next
+ * armed pass at that place from the first routed layer finds them published at the copies at begin_pass and adopts them at its first
+ * op without copying them again, the copies holding the pool's bytes; an armed pass at another place (a ring move), one that starts
+ * inside them, drop_early (the loan's) and drop_early_wait (a pass's level) withdraw them; nothing is pre-staged while the stager is
+ * armed or holds early layers, and a pick that keeps no unit stages nothing. */
+TEST(phs_prestage_early_puts_a_held_heads_first_layers_at_the_low_place_kept_until_the_head_adopts_them) {
+    Fixture f;
+    const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {emb}, false);
+    constexpr int kL = 7, kE = 8;                   /* layer 6 is the draft head's */
+    std::vector<std::vector<rad_weight>> lw(kL);
+    for (int l = 0; l < kL; ++l)
+        for (int e = 0; e < kE; ++e)
+            lw[(size_t)l].push_back(f.weight("blk." + std::to_string(l) + ".ffn_gate_exps." +
+                                             std::to_string(e) + ".weight", 1 * MiB,
+                                             RAD_ACCESS_CONDITIONAL, l, e));
+    for (int l = 0; l < kL; ++l) {
+        f.op("attn" + std::to_string(l), {}, false);
+        f.op("moe" + std::to_string(l), lw[(size_t)l], false);
+    }
+    f.prog.drafter.kind = RAD_DRAFT_SERIAL;
+    f.prog.meta.n_layers = kL - 1;
+    Config cfg = base_config();
+    cfg.placement = "expert_tiered";
+    cfg.vram_weights_mib = 16;
+    cfg.host_pool_mib = 128;
+    Plan plan;
+    PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+    CHECK_OK(Planner(in).plan(&plan));
+    REQUIRE(plan.dynamic);
+
+    Mover m;
+    MoverConfig mc;
+    CHECK_OK(m.init(f.prog, plan, mc));
+    RadStream compute = nullptr;
+    CHECK_OK(rad_stream_create(&compute, 0));
+    CHECK_OK(m.bind_compute_stream(compute));
+
+    std::vector<std::vector<rad_weight>> pw(kL);
+    int64_t most = 0;
+    const int64_t each = align_up(1 * MiB, RAD_ALIGN_UNIT);
+    for (int l = 0; l < kL; ++l) {
+        for (rad_weight w : lw[(size_t)l])
+            if (plan.weight[w].tier == Tier::HostPinned) pw[(size_t)l].push_back(w);
+        most = std::max(most, each * (int64_t)pw[(size_t)l].size());
+    }
+    REQUIRE(most > 0);
+    for (int l = 0; l < kL; ++l) REQUIRE(!pw[(size_t)l].empty());
+    std::vector<void*> home(f.prog.weights.size(), nullptr);
+    for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w)
+        home[w] = m.residency()->lookup(w)->ptr;
+
+    const int64_t ring = most * 8 / (2 * RAD_ALIGN_UNIT) * (2 * RAD_ALIGN_UNIT);
+    std::vector<char> full((size_t)ring), low((size_t)ring);   /* the ring's two places: the full plan's, lever SA's */
+    PrefillStager st;
+    CHECK_OK(st.init(f.prog, plan, &m, full.data(), low.data(), ring, 64));
+    REQUIRE(st.enabled());
+    REQUIRE(st.ring_low() == low.data() && st.ring_full() == full.data());
+
+    auto in_place = [&](int l, const std::vector<char>& reg) {
+        for (rad_weight w : pw[(size_t)l]) {
+            const char* p = (const char*)m.residency()->lookup(w)->ptr;
+            if (p < reg.data() || p >= reg.data() + ring) return false;
+        }
+        return true;
+    };
+    auto at_home = [&](int l) {
+        for (rad_weight w : pw[(size_t)l]) if (m.residency()->lookup(w)->ptr != home[w]) return false;
+        return true;
+    };
+    auto copies_hold_the_pool = [&](int l) {
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        for (rad_weight w : pw[(size_t)l])
+            if (std::memcmp(m.residency()->lookup(w)->ptr, home[w],
+                            (size_t)f.prog.weights[w].logical_bytes) != 0) return false;
+        return true;
+    };
+    const int n_ops = 1 + 2 * (kL - 1);
+    auto run_from = [&](int h0, const std::vector<char>* reg) {
+        for (int h = h0; h < n_ops; ++h) {
+            bool resync = false;
+            CHECK_OK(st.before_op(h, compute, &resync));
+            if (reg && h >= 2 && h % 2 == 0) {
+                const int l = (h - 2) / 2;
+                CHECK(in_place(l, *reg));
+                CHECK(copies_hold_the_pool(l));
+            }
+            CHECK(at_home(kL - 1));
+            CHECK_OK(st.after_op(h, compute));
+        }
+    };
+    RadBatch big{};
+    big.n_tok = 128;
+    RadBatch small = big;
+    small.n_tok = 8;                                /* below min_rows: an unarmed trunk pass (a decode pass) */
+    constexpr int32_t kCut = 3;                     /* the head part's layers [0, 3) */
+    CHECK_EQ(st.keep_early(), 0);                   /* PHS's rule holds in EKP's mode 0 */
+
+    /* ---- an ordinary armed pass at the full place first (the ring is there), then the pre-staging moves it ---- */
+    st.set_ring(st.ring_full());
+    CHECK(st.begin_pass(&big));
+    run_from(0, &full);
+    CHECK_OK(st.end_pass(compute));
+    CHECK(!st.has_early());
+    for (int l = 0; l < kL; ++l) CHECK(at_home(l));
+
+    int32_t n = -1;
+    CHECK_OK(st.prestage_early(st.ring_low(), compute, 0, kCut, &n));
+    CHECK_EQ(n, kCut);
+    CHECK(st.phs());
+    CHECK(st.has_early());
+    CHECK_EQ(st.phs_stats().made, (int64_t)1);
+    CHECK_EQ(st.phs_stats().layers, (int64_t)kCut);
+    CHECK_EQ(st.phs_stats().bytes, [&] { int64_t b = 0; for (int l = 0; l < kCut; ++l) b += each * (int64_t)pw[(size_t)l].size(); return b; }());
+    for (int l = 0; l < kL; ++l) CHECK(at_home(l));   /* published home at once */
+    /* nothing more while it holds them */
+    CHECK_OK(st.prestage_early(st.ring_low(), compute, 0, kCut, &n));
+    CHECK_EQ(n, 0);
+    CHECK_EQ(st.phs_stats().made, (int64_t)1);
+    for (int k = 0; k < 2; ++k) {                   /* decode passes: kept, never read */
+        st.set_ring(nullptr);
+        CHECK(!st.begin_pass(&small));
+        CHECK(st.phs());
+        for (int l = 0; l < kL; ++l) CHECK(at_home(l));
+    }
+    CHECK_EQ(st.phs_stats().kept, (int64_t)2);
+    /* the head at the low place: published at the copies again, adopted at its first op, not copied again */
+    {
+        const uint64_t layers_before = m.stats().stage_layers, bytes_before = m.stats().staged_bytes;
+        st.set_ring(st.ring_low());
+        CHECK(st.begin_pass(&big));
+        for (int l = 0; l < kCut; ++l) { CHECK(in_place(l, low)); CHECK(copies_hold_the_pool(l)); }
+        bool resync = false;
+        CHECK_OK(st.before_op(0, compute, &resync));
+        CHECK_EQ(m.stats().stage_layers, layers_before);
+        CHECK_OK(st.after_op(0, compute));
+        run_from(1, &low);
+        CHECK_OK(st.end_pass(compute));
+        CHECK_EQ(st.phs_stats().adopted, (int64_t)1);
+        CHECK_EQ(st.phs_stats().adopted_layers, (int64_t)kCut);
+        CHECK(!st.phs());
+        CHECK(!st.has_early());
+        /* the pass copied only the layers after the adopted ones */
+        CHECK_EQ(m.stats().staged_bytes - bytes_before,
+                 [&] { uint64_t b = 0; for (int l = kCut; l < kL - 1; ++l) b += (uint64_t)(each * (int64_t)pw[(size_t)l].size()); return b; }());
+        for (int l = 0; l < kL; ++l) CHECK(at_home(l));
+    }
+
+    /* ---- a head at another place (a BRL rung / the full plan): the ring move withdraws them; that pass copies its own ---- */
+    CHECK_OK(st.prestage_early(st.ring_low(), compute, 0, kCut, &n));
+    CHECK_EQ(n, kCut);
+    st.set_ring(st.ring_full());
+    CHECK(st.begin_pass(&big));
+    CHECK(!st.has_early());
+    CHECK_EQ(st.phs_stats().drop_rebase, (int64_t)1);
+    for (int l = 0; l < kL; ++l) CHECK(at_home(l));
+    run_from(0, &full);
+    CHECK_OK(st.end_pass(compute));
+
+    /* ---- an armed pass that starts past them (the other BG lane's tail part) keeps them; the next head adopts them ---- */
+    CHECK_OK(st.prestage_early(st.ring_low(), compute, 0, kCut, &n));
+    CHECK_EQ(n, kCut);
+    st.set_ring(st.ring_low());
+    CHECK(st.begin_pass(&big));
+    run_from(1 + 2 * kCut, nullptr);                /* op 7 = layer 3's attention */
+    for (int l = 0; l < kCut; ++l) CHECK(at_home(l));
+    CHECK_OK(st.end_pass(compute));
+    CHECK_EQ(st.phs_stats().kept_armed, (int64_t)1);
+    CHECK(st.phs());
+    {
+        const uint64_t layers_before = m.stats().stage_layers;
+        CHECK(st.begin_pass(&big));
+        for (int l = 0; l < kCut; ++l) { CHECK(in_place(l, low)); CHECK(copies_hold_the_pool(l)); }
+        bool resync = false;
+        CHECK_OK(st.before_op(0, compute, &resync));
+        CHECK_EQ(m.stats().stage_layers, layers_before);
+        CHECK_OK(st.after_op(0, compute));
+        run_from(1, &low);
+        CHECK_OK(st.end_pass(compute));
+        CHECK_EQ(st.phs_stats().adopted, (int64_t)2);
+    }
+    /* ---- one that starts inside them withdraws them ---- */
+    CHECK_OK(st.prestage_early(st.ring_low(), compute, 0, kCut, &n));
+    CHECK(st.begin_pass(&big));
+    run_from(5, nullptr);                           /* op 5 = layer 2's attention */
+    CHECK_OK(st.end_pass(compute));
+    CHECK_EQ(st.phs_stats().drop_armed, (int64_t)1);
+    CHECK(!st.has_early());
+    for (int l = 0; l < kL; ++l) CHECK(at_home(l));
+    /* ---- the loan's drop_early and a pass's level's drop_early_wait ---- */
+    CHECK_OK(st.prestage_early(st.ring_low(), compute, 0, kCut, &n));
+    CHECK(st.phs());
+    st.drop_early();
+    CHECK(!st.phs());
+    CHECK_EQ(st.phs_stats().drop_loan, (int64_t)1);
+    CHECK_OK(st.prestage_early(st.ring_low(), compute, 0, kCut, &n));
+    CHECK(st.phs());
+    st.drop_early_wait(compute);
+    CHECK(!st.phs());
+    CHECK_EQ(st.phs_stats().drop_level, (int64_t)1);
+    for (int l = 0; l < kL; ++l) CHECK(at_home(l));
+
+    /* ---- refusals: while armed; while a pass's end's early layers are there (EKP's); a pick that keeps nothing ---- */
+    st.set_ring(st.ring_low());
+    CHECK(st.begin_pass(&big));
+    CHECK_OK(st.prestage_early(st.ring_low(), compute, 0, kCut, &n));
+    CHECK_EQ(n, 0);
+    CHECK(!st.phs());
+    run_from(0, &low);
+    CHECK_OK(st.end_pass(compute));
+    st.set_next_prefill(true);
+    CHECK(st.begin_pass(&big));
+    run_from(0, &low);
+    CHECK_OK(st.end_pass(compute));
+    REQUIRE(st.has_early());                        /* a pass's end staged the next prompt pass's first layers */
+    CHECK_OK(st.prestage_early(st.ring_low(), compute, 0, kCut, &n));
+    CHECK_EQ(n, 0);
+    CHECK(!st.phs());
+    st.set_next_prefill(false);
+    st.set_ring(nullptr);
+    CHECK(!st.begin_pass(&small));                  /* mode 0: EKP's early layers leave at the unarmed pass, as today */
+    CHECK(!st.has_early());
+    const int64_t made0 = st.phs_stats().made;
+    CHECK_OK(st.prestage_early(st.ring_low(), compute, 1, kCut, &n));   /* pick 1, no recorded step: no unit kept */
+    CHECK_EQ(n, 0);
+    CHECK(!st.phs());
+    CHECK_EQ(st.phs_stats().made, made0);
+    CHECK_EQ(st.phs_stats().none, (int64_t)1);
+    for (int l = 0; l < kL; ++l) CHECK(at_home(l));
+    CHECK(st.phs_text(0).find("adopted by an armed pass 2 times (6 layers)") != std::string::npos);
+    CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    rad_stream_destroy(compute);
+}
+
 /* ---- lever SA (ds41-sahb, fn4 stage_short / stage_pick) --------------------------------------------------------
  *
  * The arming rule (sahb_arms, Engine::arena_step): only with the switch on, set up, a step with prefill rows of at
