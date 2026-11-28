@@ -61,6 +61,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <new>
 #include <string>
 #include <thread>
@@ -1600,7 +1601,73 @@ int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
     return RAD_OK;
 }
 
+/* tp8 loop D195 (DECODE round 142; RADIANCE_AQL_SCRATCH_LOG=1, log only): one line the first time a kernel with a private segment
+ * is dispatched (live or recorded) on a queue -- the card, the stream, the kernel, its bytes a work-item, the scratch ROCr keeps on
+ * that queue for it (rocr_small_scratch at the card's KFD topology) and whether that exceeds HSA_SCRATCH_SINGLE_LIMIT (then ROCr runs
+ * every such dispatch use-once: scratch allocated for it and released after); plus one line a card with the limit and the geometry.
+ * Why: ROCr reserves the limit (140 MiB unless set) on a card's first queue for the whole process (FINDINGS DECODE NOTE 02:48 28.11.),
+ * and whether a served kernel needs scratch decides the price of setting it lower (QUEUE D194). Off: one load of k->private_size a
+ * dispatch, nothing else. */
+static bool scratch_log_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_AQL_SCRATCH_LOG");
+        return e && e[0] == '1' && !e[1];
+    }();
+    return on;
+}
+static void scratch_log_note(const Stream* s, const KernelRec* k) {
+    /* The dispatching thread's own record first, without a lock: a (kernel, queue) it has seen costs one set lookup. */
+    thread_local std::set<std::pair<const KernelRec*, uint32_t>> mine;
+    if (!mine.insert({ k, s->id }).second) return;
+    static std::mutex mu;
+    static std::vector<std::pair<const KernelRec*, uint32_t>> seen;
+    static std::vector<int> cards_said;
+    struct Geo { uint32_t slots = 0, simds = 0, simd_cu = 0; };
+    static std::map<int, Geo> geo;
+    std::lock_guard<std::mutex> lk(mu);
+    const uint32_t sid = s->id;
+    for (const auto& p : seen) if (p.first == k && p.second == sid) return;
+    seen.emplace_back(k, sid);
+    const char* le = std::getenv("HSA_SCRATCH_SINGLE_LIMIT");
+    const uint64_t lim = rocr_scratch_single_limit(le);
+    auto it = geo.find(s->ord);
+    if (it == geo.end()) {
+        Geo g{};
+        const uint32_t gpu_id = s->ord >= 0 && s->ord < (int)G().dev.size() ? G().dev[(size_t)s->ord].kfd_id : 0;
+        const int n = gpu_id ? topo_node(gpu_id) : -1;
+        if (n >= 0) {
+            char path[128];
+            std::snprintf(path, sizeof path, "/sys/class/kfd/kfd/topology/nodes/%d/properties", n);
+            if (FILE* f = std::fopen(path, "r")) {
+                char key[128];
+                unsigned long long v = 0;
+                while (std::fscanf(f, "%127s %llu", key, &v) == 2) {
+                    if (!std::strcmp(key, "max_slots_scratch_cu")) g.slots = (uint32_t)v;
+                    else if (!std::strcmp(key, "simd_count")) g.simds = (uint32_t)v;
+                    else if (!std::strcmp(key, "simd_per_cu")) g.simd_cu = (uint32_t)v;
+                }
+                std::fclose(f);
+            }
+        }
+        it = geo.emplace(s->ord, g).first;
+        std::fprintf(stderr, "radiance: aql: card %d: scratch geometry max_slots_scratch_cu %u, simd_count %u, simd_per_cu %u; "
+                             "HSA_SCRATCH_SINGLE_LIMIT %s = %.1f MiB (ROCr reserves it on the card's first queue and runs a dispatch "
+                             "whose kept scratch exceeds it use-once; RADIANCE_AQL_SCRATCH_LOG, tp8 loop D195)\n", s->ord, g.slots,
+                     g.simds, g.simd_cu, le ? le : "unset", (double)lim / 1048576.0);
+    }
+    const uint64_t small = rocr_small_scratch(k->private_size, it->second.slots, it->second.simds, it->second.simd_cu);
+    /* HSA_NO_SCRATCH_RECLAIM=1 (ROCr: exactly "1"): every allocation is kept by its queue, none runs use-once */
+    const char* nr = std::getenv("HSA_NO_SCRATCH_RECLAIM");
+    const bool keep_all = nr && !std::strcmp(nr, "1");
+    std::fprintf(stderr, "radiance: aql: card %d stream %u: kernel %s dispatched with %u B of scratch a work-item (first on this "
+                         "queue): ROCr keeps %.1f MiB on the queue for it%s (RADIANCE_AQL_SCRATCH_LOG, tp8 loop D195)\n", s->ord, sid,
+                 k->name.c_str(), k->private_size, (double)small / 1048576.0,
+                 small <= lim ? "" : keep_all ? " -- above HSA_SCRATCH_SINGLE_LIMIT, kept anyway (HSA_NO_SCRATCH_RECLAIM=1)"
+                                              : " -- ABOVE HSA_SCRATCH_SINGLE_LIMIT: every such dispatch runs use-once");
+}
+
 int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t shm, uint8_t fence) {
+    if (k->private_size && scratch_log_on()) scratch_log_note(s, k);   /* tp8 loop D195, log only */
     const uint64_t gx = (uint64_t)g.x * b.x, gy = (uint64_t)g.y * b.y, gz = (uint64_t)g.z * b.z;
     if (!gx || !gy || !gz) return RAD_OK;
     if (gx > UINT32_MAX || gy > UINT32_MAX || gz > UINT32_MAX) return RAD_E_INVAL;
