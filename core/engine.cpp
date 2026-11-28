@@ -2864,17 +2864,19 @@ int Engine::phs_step(const RadBatch* b, int level) {
                  "(H + 1 s) ends; placement only",
                  stage_phs_env() ? "RADIANCE_STAGE_PHS=1" : "fn4 stage_noyield + 512");
     }
-    if (!b || b->enc || ranks_.empty() || level == 0 || arena_span_rows_ <= 0 || arena_last_ > arena_span_rows_) return RAD_OK;
+    if (!b || ranks_.empty()) return RAD_OK;
     const int ssh = stage_short_.load(std::memory_order_relaxed);
-    if (ssh <= 0 || !sa_capable_) return RAD_OK;
     size_t span_k = 0;
     for (size_t k = 1; k < arena_rows_.size(); ++k)
         if (arena_rows_[k] == arena_span_rows_) span_k = k;
-    if (span_k == 0) return RAD_OK;
-    for (const auto& r : ranks_)
-        if (!r->stager.enabled() || r->stager.want() != nullptr || r->stager.has_early() || r->stager.has_held() ||
-            !r->stager.ring_low() || r->arena_sa_off < 0 || span_k >= r->arena_lent_sa.size() || (size_t)level >= r->arena_lent.size())
-            return RAD_OK;
+    bool arms = false, busy = false, capable = sa_capable_ && span_k > 0;
+    for (const auto& r : ranks_) {
+        arms = arms || r->stager.want() != nullptr;
+        busy = busy || r->stager.has_early() || r->stager.has_held();
+        capable = capable && r->stager.enabled() && r->stager.ring_low() && r->arena_sa_off >= 0 && span_k < r->arena_lent_sa.size() &&
+                  (size_t)level < r->arena_lent.size();
+    }
+    if (!phs_step_ok(ssh, capable, b->enc != 0, level, arena_last_, arena_span_rows_, arms, busy)) return RAD_OK;
     int lane = -1;
     int64_t t0 = 0, rows = 0;
     if (!lanes_.bgh_hold_now(&lane, &t0, &rows)) return RAD_OK;
@@ -2882,7 +2884,7 @@ int Engine::phs_step(const RadBatch* b, int level) {
     phs_ep_lane_ = lane;
     phs_ep_t0_ = t0;
     ++phs_eps_;
-    if (rows < (int64_t)ssh || rows > arena_span_rows_) {   /* alone it would not arm at lever SA's place */
+    if (!phs_rows_ok(ssh, arena_span_rows_, rows)) {   /* alone it would not arm at lever SA's place */
         ++phs_rows_out_;
         return RAD_OK;
     }

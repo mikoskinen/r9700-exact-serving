@@ -105,6 +105,19 @@ inline bool sahb_arms(int stage_short, bool capable, bool enc, bool has_prefill,
            span_rows > 0 && level_rows == span_rows && mixed_ok;
 }
 
+/* Lever PHS's release rules (tp8 loop D179, DECODE round 145; Engine::phs_step, pure): a step's release may pre-stage a BGH-held
+ * newcomer's head only when lever SA can arm (stage_short > 0, its place set up on every rank: capable), the step is no encoder pass,
+ * runs at a level other than the full plan whose rows are at most the span's shared level's (its buffers stay below lever SA's place),
+ * arms no stager itself, and no rank's stager holds early layers or FSA places (busy); and the held newcomer's rows are ones lever SA
+ * would arm alone (stage_short .. the span's rows). */
+inline bool phs_step_ok(int stage_short, bool capable, bool enc, int level, int64_t level_rows, int64_t span_rows, bool step_arms,
+                        bool busy) {
+    return stage_short > 0 && capable && !enc && level != 0 && span_rows > 0 && level_rows <= span_rows && !step_arms && !busy;
+}
+inline bool phs_rows_ok(int stage_short, int64_t span_rows, int64_t rows) {
+    return stage_short > 0 && rows >= (int64_t)stage_short && rows <= span_rows;
+}
+
 /* Lever SP (ds41-int9, fn4 stage_full_min; Engine::arena_step): whether a full-plan step (arena level 0: on DeepSeek-V4.1
  * at --prefill-span 2 a LONE step of 2113 .. 4160 rows -- a new turn's tail, a lone short prompt, a long prompt's spanned
  * chunk) is left UNARMED, its pooled experts read in place by the grouped GEMMs (in-kernel streaming) as at every other
@@ -182,9 +195,9 @@ public:
      * every rank thread parked and the arena's loan already below `place` (lever SA's place): the ring moves to `place` (its first
      * copy waits for the compute work queued on `s` so far, which may have used the memory: a rung's or the full plan's buffers;
      * every place in the ring is retired between passes), and the first routed layers before `layer_end` are staged there with lever
-     * SA's pick (`pick` 0: every pooled unit; K: the units one of the last K recorded steps routed), whole layers only, each within
-     * half the ring, ungated (on the transfer stream behind the decode passes queued so far), as a pass's end stages the next prompt
-     * pass's first layers -- and published home at once (EKP's hide), so nothing a pass before the head issues reads the copies.
+     * SA's pick (`pick` 0: every pooled unit; K: the units one of the last K recorded steps routed) as a pass's first op stages them
+     * (the first layer up to its need, every later one whole and within half the ring), ungated (on the transfer stream behind the
+     * decode passes queued so far) -- and published home at once (EKP's hide), so nothing a pass before the head issues reads them.
      * They are then EKP's early layers under mode 2's rule whatever keep_early() says: kept across unarmed passes and across an armed
      * pass that starts past them (the other BG lane's tail part), adopted by the next armed pass at the same ring that starts at the
      * first routed layer (the held newcomer's head when it arms at lever SA's place), withdrawn by a ring move (a head that arms at a

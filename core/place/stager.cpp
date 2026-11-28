@@ -514,7 +514,7 @@ int PrefillStager::prestage_early(char* place, RadStream s, int pick, int32_t la
     int32_t n = 0;
     for (int32_t k = 0; (size_t)k < layers_.size() && layers_[(size_t)k].layer < layer_end; ++k) {
         int got = kLater;
-        rc = stage_layer(k, /*now=*/false, nullptr, &got);
+        rc = stage_layer(k, /*now=*/k == 0, nullptr, &got);   /* the first layer as a pass's first op stages it: up to its need */
         if (rc < 0 || got == kLater) break;
         n = k + 1;
     }
