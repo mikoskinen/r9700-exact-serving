@@ -61,6 +61,9 @@ public:
     /* tp8 dev D7: whether lane `l` has prompt rows to plan (a waiting request, or a running one whose prompt is not all
      * computed or lent): its next step would carry prefill rows (MIXED / prefill), not decode rows alone. Takes the lock. */
     bool prefill_pending(int l) const;
+    /* tp8 loop D203 (lever PLG, the leader's PRB gate): how many running requests over every lane DECODE -- their prompt wholly
+     * computed (n_computed >= the prompt), so a prompt still in its pieces (lent ones too) is not counted. Takes the lock. */
+    int64_t decoding() const;
     /* ... and how many pieces other lanes lent it wait in its inbox (it must plan them in the promised order). */
     size_t inbox_n(int l) const {
         std::lock_guard<std::mutex> lk(*mu_);

@@ -514,6 +514,21 @@ bool LaneSet::prefill_pending(int l) const {
     return false;
 }
 
+int64_t LaneSet::decoding() const {
+    if (!mu_) return 0;
+    std::lock_guard<std::mutex> lk(*mu_);
+    int64_t n = 0;
+    for (const Scheduler* sp : lanes_) {
+        if (!sp) continue;
+        const Scheduler& s = *sp;
+        for (int32_t slot : s.running_) {
+            const SchedReq* q = slot >= 0 && (size_t)slot < s.reqs_.size() ? s.reqs_[(size_t)slot].get() : nullptr;
+            if (q && q->req && q->req->n_computed >= (int64_t)q->req->prompt.size()) ++n;
+        }
+    }
+    return n;
+}
+
 SchedMetrics LaneSet::observed_metrics() const {
     SchedMetrics m = lanes_.empty() ? SchedMetrics{} : lanes_[0]->observed_metrics();
     for (size_t l = 1; l < lanes_.size(); ++l) {

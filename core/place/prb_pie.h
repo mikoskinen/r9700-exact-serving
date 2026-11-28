@@ -453,6 +453,29 @@ inline std::vector<LrlPartPlan> lrl_plan(const std::vector<LrlUnit>& drop, const
     return parts;
 }
 
+/* Lever PLG (tp8 loop D203, DECODE round 147; fn4 pp_prb_x + 67108864 x K, K 1 .. 15, the LEADER's -- a follower follows the
+ * leader's frames, so it ignores it): lever PRB's body enters (ENTER at a head release, PIE's adopt) only while at most
+ * 2 x (K - 1) running requests DECODE (their prompt wholly computed) over all the leader's lanes; with + 1073741824 (PLG-L, needs
+ * K) a held body also LEAVES at a body release while more than 2 x (K - 1) + 2 requests decode (2 of hysteresis, so a load at the
+ * bound does not swap 25 GiB in and out at every chunk). PRB was built for a LONE prompt (its enter rule asks a prompt-only step,
+ * n_tok_decode 0, which every BG lane step is): M (mx209-agxkv2, AgentX c32, the leader's stop table) at 31-32 running the body is
+ * held ~continuously (ENTER 0.25 s after each LEAVE: a time-sliced 400-600k cold's every stretch looks like its last chunk to PEL),
+ * the tail layers 31-39 keep 2-5 of 385 units a rank resident, every episode swaps ~25 GiB a rank (enter, leave, TFL fill, back),
+ * and warm turns whose BG pass overlaps an episode take p50 3,165 vs 1,644 ms (mx208, PREFILL NOTE 11:32). Placement only (rule A:
+ * a GEMM reads the same bytes at another address); off (K 0) = today exactly; a lone cold (cells, a1) has 0 decoding: unchanged. */
+constexpr int kPrbXPlgK = 67108864;          /* K in bits 26 .. 29 */
+constexpr int kPrbXPlgLeave = 1073741824;    /* bit 30, with K >= 1 */
+inline int plg_k(int prb_x) { return prb_x > 0 ? (prb_x / kPrbXPlgK) & 15 : 0; }
+/* the most decoding requests at which the body may enter; -1 = off */
+inline int64_t plg_bound(int prb_x) { const int k = plg_k(prb_x); return k > 0 ? 2 * (int64_t)(k - 1) : -1; }
+inline bool plg_enters(int prb_x, int64_t decoding) { const int64_t b = plg_bound(prb_x); return b < 0 || decoding <= b; }
+inline bool plg_leaves(int prb_x, int64_t decoding) {
+    const int64_t b = plg_bound(prb_x);
+    return b >= 0 && (prb_x & kPrbXPlgLeave) != 0 && decoding > b + 2;
+}
+/* the switch's own rule for PLG's bits (fn4_switch.cpp check / env): bit 30 only with K >= 1 */
+inline bool plg_bits_ok(int prb_x) { return prb_x >= 0 && (!(prb_x & kPrbXPlgLeave) || plg_k(prb_x) > 0); }
+
 /* The follower's frame after an idle entry (Engine::prb_follow): adopt for the frame PRB's follower rule would enter at,
  * leave first for any other frame. */
 inline PieAct fpie_on_frame(bool idle_on, bool keep, bool body, int64_t n_tok_decode, int64_t n_tok, int64_t min_tok) {
