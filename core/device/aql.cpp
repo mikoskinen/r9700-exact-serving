@@ -61,6 +61,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <new>
 #include <string>
 #include <thread>
@@ -1615,6 +1616,9 @@ static bool scratch_log_on() {
     return on;
 }
 static void scratch_log_note(const Stream* s, const KernelRec* k) {
+    /* The dispatching thread's own record first, without a lock: a (kernel, queue) it has seen costs one set lookup. */
+    thread_local std::set<std::pair<const KernelRec*, uint32_t>> mine;
+    if (!mine.insert({ k, s->id }).second) return;
     static std::mutex mu;
     static std::vector<std::pair<const KernelRec*, uint32_t>> seen;
     static std::vector<int> cards_said;
