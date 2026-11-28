@@ -214,6 +214,11 @@ struct DsScoreArgs {
     long qr, wr, wc, btr, btc, nblk, ps, cs, sr, scs, row0, kr, kcs;
     int nbt, S, M, Mv, C, H, ratio, cbs, slot, block, bshift;
     int kmx;                                         /* key_format mxfp4: the cache holds packed keys */
+    /* KVIX (28.11.2026; the index keys host-backed, rad_kv_group_host_backed_all): non-null when kc is a slot pool of a host-backed
+     * group -- block blk is kres[blk]'s slot of kc when >= 0, else its row of the host mirror khost (the same bytes: the writer
+     * keeps both, the engine copies before it maps); nblk is then the group's id space. Null: kc addressed by block as before. */
+    const int* kres;
+    const unsigned char* khost;
     float wscale;
     /* lever IX-NI (ds41-int9b, libr4d fn4 ix_ni): 1 = no -inf is written past a row's reach (a row from Mv on: none
      * at all) -- index_topk reads a row only below its reach (ds_topk_reach), and index_candidates under ix_ni only
@@ -408,6 +413,14 @@ __device__ __forceinline__ bool ds_kept(const DsScoreArgs& a, const int* krow, l
     const long b = ds_keep_block(a, j);
     return (((unsigned)krow[(b >> 5) * a.kcs] >> (b & 31)) & 1u) != 0u;
 }
+/* KVIX: the index key at slot offset `off` of block blk -- the cache row as before, or under KVIX the slot's row / the mirror
+ * row in place (ds_centry's rule for the latent: the same bytes either way). */
+__device__ __forceinline__ const uint16_t* ds_ikey(const DsScoreArgs& a, long blk, long off) {
+    if (!a.kres) return a.kc + (blk * a.cbs + off) * (long)a.slot;
+    const int sl = a.kres[blk];
+    return sl >= 0 ? a.kc + ((long)sl * a.cbs + off) * (long)a.slot
+                   : (const uint16_t*)(a.khost + (blk * a.cbs + off) * (long)a.slot * 2);
+}
 /* Position j's index key in row m's sequence s, or null (past the row's reach or C, an unmapped or
  * out-of-range block). */
 __device__ __forceinline__ const uint16_t* ds_entry_key(const DsScoreArgs& a, int s, long j, long reach) {
@@ -416,7 +429,7 @@ __device__ __forceinline__ const uint16_t* ds_entry_key(const DsScoreArgs& a, in
     if (col >= a.nbt) return nullptr;
     const long blk = a.bt[(long)s * a.btr + col * a.btc];
     if (blk < 0 || blk >= a.nblk) return nullptr;
-    return a.kc + (blk * a.cbs + (j * a.ratio) % a.cbs) * (long)a.slot;
+    return ds_ikey(a, blk, (j * a.ratio) % a.cbs);
 }
 
 /* One entry's score from its key kp (null: none): the dot in d order rounded to bf16, relu x the
@@ -3614,7 +3627,7 @@ __global__ __launch_bounds__(256) void ds41_index_score_wm_kernel(DsScoreArgs a)
             const long col = (j * a.ratio) / a.cbs;
             if (col < a.nbt) {
                 const long blk = a.bt[(long)s * a.btr + col * a.btc];
-                if (blk >= 0 && blk < a.nblk) kp = a.kc + (blk * a.cbs + (j * a.ratio) % a.cbs) * (long)a.slot;
+                if (blk >= 0 && blk < a.nblk) kp = ds_ikey(a, blk, (j * a.ratio) % a.cbs);   /* KVIX */
             }
         }
         uint4 kb[8];
@@ -3677,7 +3690,7 @@ __device__ __forceinline__ const uint16_t* ds_iw_key(const DsScoreArgs& a, int s
     const long col = (j * a.ratio) / a.cbs;
     if (col < a.nbt) {
         const long blk = a.bt[(long)s * a.btr + col * a.btc];
-        if (blk >= 0 && blk < a.nblk) return a.kc + (blk * a.cbs + (j * a.ratio) % a.cbs) * (long)a.slot;
+        if (blk >= 0 && blk < a.nblk) return ds_ikey(a, blk, (j * a.ratio) % a.cbs);   /* KVIX */
     }
     return nullptr;
 }
@@ -4006,9 +4019,12 @@ __global__ __launch_bounds__(256) void ds41_index_score_ldsm_kernel(DsScoreArgs 
  * waves): the block's ue8m0 scale by quant_roundtrip's rule from its amax, the e2m1 codes of v /
  * scale (exact for a power of two), two a byte, then the scale bytes and the zero pad (layout above
  * ds_mx4_bytes). */
+/* KVIX: `res` non-null -- `cache` is a host-backed index group's slot pool and `host` its mirror rows: the entry is written to the
+ * mirror row of block pg always and to slot res[pg] when the block is resident (the same bytes); `blocks` is the id space. */
 __global__ __launch_bounds__(1024) void ds41_entry_store_mx4_kernel(const uint16_t* x, long xp, const int32_t* page,
                                                                     long pgs, unsigned char* cache, long blocks,
-                                                                    int n, long W) { R4D_IKA_ENTRY();
+                                                                    int n, long W, const int32_t* res = nullptr,
+                                                                    unsigned char* host = nullptr) { R4D_IKA_ENTRY();
     const int lane = threadIdx.x & 31, b = threadIdx.x >> 5;
     const int bytes = ds_mx4_bytes(n);
     for (long w = blockIdx.x; w < W; w += gridDim.x) {
@@ -4029,9 +4045,22 @@ __global__ __launch_bounds__(1024) void ds41_entry_store_mx4_kernel(const uint16
         const uint32_t c = ds_e2m1_code(v / scale);
         const uint32_t co = (uint32_t)__shfl_xor((int)c, 1);
         unsigned char* e = cache + pg * (long)bytes;
-        if (!(lane & 1)) e[b * 16 + lane / 2] = (unsigned char)(c | (co << 4));
-        if (lane == 0) e[n / 2 + b] = (unsigned char)(k + 127);
-        if (b == 0 && n / 2 + n / 32 + lane < bytes) e[n / 2 + n / 32 + lane] = 0;
+        unsigned char* e2 = nullptr;
+        if (res) {   /* KVIX: the mirror always, the slot when resident */
+            const int sl = res[pg];
+            e = sl >= 0 ? cache + (long)sl * (long)bytes : nullptr;
+            e2 = host + pg * (long)bytes;
+        }
+        if (e) {
+            if (!(lane & 1)) e[b * 16 + lane / 2] = (unsigned char)(c | (co << 4));
+            if (lane == 0) e[n / 2 + b] = (unsigned char)(k + 127);
+            if (b == 0 && n / 2 + n / 32 + lane < bytes) e[n / 2 + n / 32 + lane] = 0;
+        }
+        if (e2) {
+            if (!(lane & 1)) e2[b * 16 + lane / 2] = (unsigned char)(c | (co << 4));
+            if (lane == 0) e2[n / 2 + b] = (unsigned char)(k + 127);
+            if (b == 0 && n / 2 + n / 32 + lane < bytes) e2[n / 2 + n / 32 + lane] = 0;
+        }
     }
 }
 
@@ -4260,6 +4289,14 @@ int index_score_body(const RadArgs* a, RadStream stream) {
     s.cbs = (int)kc.shape[2];
     s.slot = (int)kc.shape[3];
     s.kmx = kmx ? 1 : 0;
+    s.kres = nullptr;
+    s.khost = nullptr;
+    if (const R4dKvHb* hb = r4d_kvhb_find(kc.data)) {   /* KVIX: a host-backed index group's slot pool */
+        if (hb->row != (long)kc.shape[1] * (long)kc.shape[2] * (long)kc.shape[3] * 2) return R4D_NO(RAD_E_SHAPE);
+        s.kres = hb->res;
+        s.khost = hb->host;
+        s.nblk = hb->n_blocks;
+    }
     s.wscale = wscale;
     s.keep = keep ? (const int*)keep->data : nullptr;
     s.kr = keep ? (long)keep->stride[0] : 0;
@@ -5484,9 +5521,15 @@ extern "C" int r4d_ds41_entry_store_mx4(const RadArgs* a, RadStream stream) {
     const long W = x.shape[0], pgs = lin_stride(page);
     if (pgs < 0) return R4D_NO(RAD_E_SHAPE);
     const unsigned g = (unsigned)(W < 65535 ? W : 65535);
+    if (const R4dKvHb* hb = r4d_kvhb_find(cache.data)) {   /* KVIX: both copies */
+        if (hb->row != (long)ds_mx4_bytes((int)n)) return R4D_NO(RAD_E_SHAPE);   /* one entry a block */
+        return R4D_EMIT(stream, ds41_entry_store_mx4_kernel, dim3(g), dim3((unsigned)n), 0u, (const uint16_t*)x.data,
+                        (long)x.stride[0], (const int32_t*)page.data, pgs, (unsigned char*)cache.data, hb->n_blocks, (int)n,
+                        W, hb->res, (unsigned char*)hb->host);
+    }
     return R4D_EMIT(stream, ds41_entry_store_mx4_kernel, dim3(g), dim3((unsigned)n), 0u, (const uint16_t*)x.data,
                     (long)x.stride[0], (const int32_t*)page.data, pgs, (unsigned char*)cache.data,
-                    (long)cache.shape[0], (int)n, W);
+                    (long)cache.shape[0], (int)n, W, (const int32_t*)nullptr, (unsigned char*)nullptr);
 }
 
 /* entry_store's format nvfp4 (entry_store_body hands it over): x [W, n] bf16, n a multiple of 16 up to
