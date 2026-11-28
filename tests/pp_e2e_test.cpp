@@ -20671,11 +20671,13 @@ TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
  * decode rows too -- wholly resident before the pass in the class's own slot cache (RADIANCE_KVIX_SLOT_TOKENS), a slot pinned while a
  * live sequence reads it, the leader's records in the step frame (pp_ck_list kind 2), applied by the follower before its pass. The
  * KVRAM case's bed (P85's load, W(1,3), the outbound S6 copy + the inbound tail copy, the KV check every trunk step, RADIANCE_KVRAM_VERIFY=1
- * on both nodes, the token count capped at the plain start's pool). Slot caches: 8192 tokens (holds the load), 768 (other lanes'
- * sequences unpinned for room, rows left in place past that), 256 (most rows in place). Claims: one plain process's tokens, 0 E lines,
- * KV checks > 0 with 0 differ, every verify clean, the stop line's KVIX part with promotions > 0; at 8192 no step row on a sequence not
- * wholly resident. Negative controls (each must be caught): RADIANCE_KVRAM_TEST_MUT=1 (a promotion's copy skipped), 3 (libref's writer
- * skips the mirror). */
+ * on both nodes). Slot caches: 6144 tokens = --max-num-seqs 6 x the 1,024-token context, the id space uncapped (every live table fits:
+ * no step row may be on a sequence not wholly resident), and at the plain start's token cap (P85's load pushes prefixes out) 1024
+ * (other lanes' sequences unpinned for room, rows left in place past that) and 256 (most rows in place). The pool is sized at its
+ * worst-case ceiling (6 x 1,024 tokens), so a larger strict cache does not fit the stand-in's card. Claims: one plain process's tokens,
+ * 0 E lines, KV checks > 0 with 0 differ, every verify clean, the stop line's KVIX part with promotions > 0. Negative controls (each
+ * must be caught): RADIANCE_KVRAM_TEST_MUT=1 (a promotion's copy skipped), 3 (libref's writer skips the mirror). And a pair with the
+ * strict class on the follower only is refused. */
 TEST(kvix_strict_class_serves_one_process_tokens_on_the_pair_and_alone) {
     REQUIRE(world().ok);
     const std::vector<std::string> tier_args = p85_tier_args();
@@ -20705,21 +20707,22 @@ TEST(kvix_strict_class_serves_one_process_tokens_on_the_pair_and_alone) {
         CHECK_EQ(one.lead.finish(60), 0);
     }
     REQUIRE(!ref.empty());
-    struct Arm { const char* name; const char* cut; int lanes; bool tier; int ix; int mut; };
+    struct Arm { const char* name; const char* cut; int lanes; bool tier; int ix; int mut; bool cap; };
     int caught[4] = { -1, -1, -1, -1 };
     long long unpinned_all = 0;
-    for (const Arm a : { Arm{ "pair 3 lanes W(1,3), tier, strict cache 8192", "1,3", 3, true, 8192, 0 },
-                         Arm{ "pair 3 lanes W(1,3), no tier, strict cache 8192", "1,3", 3, false, 8192, 0 },
-                         Arm{ "pair 3 lanes W(1,3), tier, strict cache 768", "1,3", 3, true, 768, 0 },
-                         Arm{ "pair 3 lanes W(1,3), tier, strict cache 256", "1,3", 3, true, 256, 0 },
-                         Arm{ "one process, tier, strict cache 8192", "", 1, true, 8192, 0 },
-                         Arm{ "one process, tier, strict cache 256", "", 1, true, 256, 0 },
-                         Arm{ "ctl 1: a promotion's copy skipped", "1,3", 3, true, 8192, 1 },
-                         Arm{ "ctl 3: the writer skips the mirror", "1,3", 3, true, 768, 3 } }) {
+    for (const Arm a : { Arm{ "pair 3 lanes W(1,3), tier, strict cache 6144 (every live table)", "1,3", 3, true, 6144, 0, false },
+                         Arm{ "pair 3 lanes W(1,3), no tier, strict cache 6144 (every live table)", "1,3", 3, false, 6144, 0, false },
+                         Arm{ "pair 3 lanes W(1,3), tier, strict cache 1024, capped", "1,3", 3, true, 1024, 0, true },
+                         Arm{ "pair 3 lanes W(1,3), tier, strict cache 256, capped", "1,3", 3, true, 256, 0, true },
+                         Arm{ "one process, tier, strict cache 6144 (every live table)", "", 1, true, 6144, 0, false },
+                         Arm{ "one process, tier, strict cache 256, capped", "", 1, true, 256, 0, true },
+                         Arm{ "ctl 1: a promotion's copy skipped", "1,3", 3, true, 1024, 1, true },
+                         Arm{ "ctl 3: the writer skips the mirror", "1,3", 3, true, 1024, 3, true } }) {
         std::vector<std::string> env = cat(cat(base, a.cut[0] ? tcopy : std::vector<std::string>{}),
                                            { "RADIANCE_KVRAM=1", "RADIANCE_LLAMA_TEST_KVRAM=2", "RADIANCE_KVRAM_SLOT_TOKENS=256",
-                                             "RADIANCE_KVIX_SLOT_TOKENS=" + std::to_string(a.ix), "RADIANCE_KVRAM_TOKENS=" + std::to_string(n),
+                                             "RADIANCE_KVIX_SLOT_TOKENS=" + std::to_string(a.ix),
                                              "RADIANCE_KVRAM_VERIFY=1", "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) });
+        if (a.cap) env.push_back("RADIANCE_KVRAM_TOKENS=" + std::to_string(n));
         if (a.mut) env.push_back("RADIANCE_KVRAM_TEST_MUT=" + std::to_string(a.mut));
         std::vector<std::string> ex = { "--max-num-seqs", "6" };
         if (a.cut[0]) ex = cat(ex, { "--pp-lanes", std::to_string(a.lanes) });
@@ -20787,7 +20790,7 @@ TEST(kvix_strict_class_serves_one_process_tokens_on_the_pair_and_alone) {
         CHECK(verify_ok > 0);
         CHECK(ixp > 0);
         CHECK(ixrows > 0);
-        if (a.ix >= 8192) CHECK_EQ(ixhost, 0);
+        if (!a.cap) CHECK_EQ(ixhost, 0);
         unpinned_all += ixun > 0 ? ixun : 0;
         if (a.cut[0]) {
             CHECK(checks > 0);
@@ -20804,12 +20807,18 @@ TEST(kvix_strict_class_serves_one_process_tokens_on_the_pair_and_alone) {
         std::vector<std::string> env = cat(cat(base, tcopy), { "RADIANCE_KVRAM=1", "RADIANCE_KVRAM_SLOT_TOKENS=256",
                                                               "RADIANCE_KVRAM_TOKENS=" + std::to_string(n), "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) });
         mix.lenv_more = { "RADIANCE_LLAMA_TEST_KVRAM=1" };
-        mix.fenv_more = { "RADIANCE_LLAMA_TEST_KVRAM=2", "RADIANCE_KVIX_SLOT_TOKENS=8192" };
+        mix.fenv_more = { "RADIANCE_LLAMA_TEST_KVRAM=2", "RADIANCE_KVIX_SLOT_TOKENS=1024" };
         const bool st = mix.start("1,3", { "--max-num-seqs", "6", "--pp-lanes", "3" }, env);
         if (st) { kill(mix.lead.child.pid, SIGTERM); mix.lead.finish(60); mix.fol.finish(30); }
         else { mix.lead.finish(30); mix.fol.finish(30); }
-        fprintf(stderr, "    KVIX on the follower only: %s\n", st ? "STARTED" : "refused");
+        /* refused where the nodes first compare what differs (the declare's layout at rendezvous 1, or the KVIX slot agreement):
+         * the first E line of either node says which */
+        std::string why;
+        for (const std::string& lg : { mix.lead.output(), mix.fol.output() })
+            if (const size_t at = lg.find("\nE "); at != std::string::npos && why.empty()) why = lg.substr(at + 1, lg.find('\n', at + 1) - at - 1);
+        fprintf(stderr, "    KVIX on the follower only: %s; %s\n", st ? "STARTED" : "refused", why.substr(0, 300).c_str());
         CHECK(!st);
+        CHECK(!why.empty());
     }
 }
 
