@@ -4649,6 +4649,75 @@ TEST(the_drafters_query_pass_weights_are_lent_and_come_back_byte_for_byte) {
     CHECK_EQ(r.m.draft_w_lends(), (uint64_t)2);
 }
 
+/* Lever CBL (tp8 loop P172, PREFILL round 128): the band layers' static weights on their OWN lender (kLendBandW) -- here layer kL's
+ * q_b / attn_kv / attn_output_b stand for the leader's band layer: lent to the trunk, recalled with their own bytes back (the
+ * recall's copies issued, then waited for), the others never touched; beside it Z0-W's lender over dspark.* keeps its own state
+ * (lend / recall of one leaves the other's loan and units as they are); the setup is once; nothing lent = nothing to do. */
+TEST(lever_cbl_the_band_layers_static_weights_are_lent_on_their_own_lender_and_come_back_byte_for_byte) {
+    CHECK_EQ((int)Mover::kLendBandW, 5);
+    CHECK_EQ((int)Mover::kLenders, 6);
+    CHECK_EQ(LentStats::kN, 6);
+    DraftLendRig r(DraftLendRig::kL, 34, true);
+    REQUIRE(r.plan.dynamic);
+    CHECK_OK(r.build());
+    REQUIRE(r.statics.size() >= 3);
+    CHECK(r.statics_ok());
+    const int32_t band = DraftLendRig::kL;
+    CHECK(!r.m.band_w_ready());
+    CHECK_OK(r.m.band_w_lend());                 /* not set up: nothing */
+    CHECK(!r.m.band_w_lent());
+    CHECK_EQ(r.m.loan_ceiling(Mover::kLendBandW), (int64_t)0);
+    CHECK_OK(r.m.band_w_setup([&](const std::string& n, int32_t layer) {
+        return layer == band && n.rfind("blk.", 0) == 0 && n.find("_exps") == std::string::npos;
+    }));
+    REQUIRE(r.m.band_w_ready());
+    CHECK(r.m.band_w_bytes() >= 6 * MiB);        /* q_b 3 + attn_kv 1 + attn_output_b 2, one stretch or more */
+    CHECK(r.m.band_w_slots() > 0);
+    CHECK_EQ(r.m.band_w_setup([](const std::string&, int32_t) { return true; }), RAD_E_STATE);   /* carved once */
+    CHECK_OK(r.m.band_w_reclaim(&r.h));          /* nothing lent: nothing to do */
+    CHECK_EQ(r.m.band_w_reclaims(), (uint64_t)0);
+    /* Z0-W beside it, over the model-level drafter weights only */
+    CHECK_OK(r.m.draft_w_setup([](const std::string& n, int32_t) { return n == "dspark.markov_w1.weight"; }));
+    const bool dw = r.m.draft_w_ready();
+    const int32_t planned = resident_count(r.h, r.plan);
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        CHECK_OK(r.m.band_w_lend());
+        CHECK(r.m.band_w_lent());
+        CHECK(r.m.loan(Mover::kLendBandW) > 0);
+        CHECK_EQ(r.m.loan(Mover::kLendDraftW), (int64_t)0);   /* the other lender untouched */
+        for (Deadline dl; (r.m.band_w_lent_units() == 0 || any_busy(r.h, r.plan)) && !dl.passed();) CHECK_OK(r.dispatch());
+        CHECK(r.m.band_w_lent_units() > 0);
+        CHECK_EQ(r.m.draft_w_lent_units(), (int64_t)0);
+        CHECK(r.trunk_in_statics());
+        CHECK(resident_count(r.h, r.plan) > planned);
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+        if (dw) {   /* Z0-W lent and recalled while the band's lend stands: the band's units stay */
+            const int64_t held = r.m.band_w_lent_units();
+            CHECK_OK(r.m.draft_w_lend());
+            for (Deadline dl; any_busy(r.h, r.plan) && !dl.passed();) CHECK_OK(r.dispatch());
+            CHECK_OK(r.m.draft_w_reclaim(&r.h));
+            CHECK_EQ(r.m.band_w_lent_units(), held);
+            CHECK(r.m.band_w_lent());
+            CHECK(r.bytes_ok());
+            CHECK(r.disjoint());
+        }
+        CHECK_OK(r.m.band_w_reclaim_issue(&r.h));
+        CHECK(!r.m.band_w_lent());
+        CHECK_OK(r.m.band_w_lend());             /* while the copies back may still run: refused (no lend) */
+        CHECK(!r.m.band_w_lent());
+        CHECK_OK(r.m.band_w_reclaim_wait());
+        CHECK_EQ(r.m.band_w_reclaims(), (uint64_t)(cycle + 1));
+        CHECK_EQ(r.m.band_w_lent_units(), (int64_t)0);
+        CHECK_EQ(r.m.loan_held(Mover::kLendBandW), (int64_t)0);
+        CHECK(!r.trunk_in_statics());
+        CHECK(r.statics_ok());                   /* the lent weights' own bytes back, the kept ones never touched */
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+    }
+    CHECK_EQ(r.m.band_w_lends(), (uint64_t)2);
+}
+
 /* Without the setup the fourth lender is not there: draft_w_lend / draft_w_reclaim do nothing. */
 TEST(an_undeclared_weight_lend_is_todays_mover) {
     DraftLendRig r(DraftLendRig::kL, 34, true);

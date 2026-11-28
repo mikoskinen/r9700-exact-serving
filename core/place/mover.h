@@ -494,7 +494,7 @@ struct MoverCounters {
  * (Mover::issue) into a free lent slot under lever SWL (fn4 place_swap_lent 1); 0 while it is off, since only fill()
  * puts a unit in a lent slot then. */
 struct LentStats {
-    static constexpr int kN = 5;   /* one a lender (Mover::Lender); the dashboard reads the first four */
+    static constexpr int kN = 6;   /* one a lender (Mover::Lender); the dashboard reads the first four */
     int64_t  covered[kN] = {}, held[kN] = {};
     uint64_t fills[kN] = {}, fills_lf[kN] = {}, fills_hot[kN] = {};
     uint64_t drop_victim[kN] = {}, drop_reserve[kN] = {}, drop_recall[kN] = {};
@@ -597,7 +597,9 @@ public:
      * classes while the drafter's experts sit at their host copies. */
     /* kLendSlots: the KVRAM slot cache's free top slots (lever KSL, RADIANCE_KVRAM_LEND=1, tp8 loop D138; one process
      * only), in tokens like the KV cache: a loan of T is the top floor(T / block_size) slots of every host-backed group. */
-    enum Lender { kLendKV = 0, kLendArena = 1, kLendDraft = 2, kLendDraftW = 3, kLendSlots = 4, kLenders = 5 };
+    /* kLendBandW: lever CBL (tp8 loop P172): the static weights of the leader's tail band layers (a cold's band passes read them,
+     * decode never does), lent while no band pass runs (band_w_setup). */
+    enum Lender { kLendKV = 0, kLendArena = 1, kLendDraft = 2, kLendDraftW = 3, kLendSlots = 4, kLendBandW = 5, kLenders = 6 };
 
     /* Registers the stretches a lender may ever lend; once per lender, after its memory is
      * carved. Each stretch is cut into slots of each class's stride from the top down, so a small
@@ -736,6 +738,28 @@ public:
     int64_t  draft_w_lent_units() const;                           /* trunk units in a kLendDraftW slot */
     /* The drafter's first layer (the lowest layer of its expert units, lever DL's), or -1 without one. */
     int32_t  draft_first_layer() const;
+
+    /* Lever CBL (tp8 loop P172, PREFILL round 128; COORDINATOR 05:43 28.11.): Z0-W's lend for ANOTHER set of static weights -- the
+     * leader's tail band layers' (lever CBD: a long cold's band passes read them, decode at W(h, t) never does). band_w_setup takes the
+     * statically placed weights `lendable(name, layer)` accepts, merges adjacent ones into stretches of the static region, keeps a pinned
+     * host copy of each and registers them as lender kLendBandW, cut into the trunk classes' strides; band_w_lend raises the loan to its
+     * ceiling (balance() fills it); band_w_reclaim_issue recalls it (Mover::reclaim: every unit there back to its host copy, both streams
+     * drained) and issues the stretches' copies back on the transfer stream, band_w_reclaim_wait waits for them (so several ranks' copies
+     * run together); band_w_reclaim = both. The engine calls them with every rank parked, the recall ahead of any band pass. Placement
+     * only: a unit lent here is read where it is published, a band weight only after its bytes are back. Its own state, so Z0-W's
+     * (kLendDraftW) is untouched. RAD_OK with band_w_ready() false when nothing is lendable. */
+    int      band_w_setup(const std::function<bool(const std::string& name, int32_t layer)>& lendable);
+    bool     band_w_ready() const { return bw_ready_; }
+    bool     band_w_lent() const { return bw_lent_; }
+    int      band_w_lend();
+    int      band_w_reclaim_issue(HeatEngine* heat);
+    int      band_w_reclaim_wait();
+    int      band_w_reclaim(HeatEngine* heat) { RAD_TRY(band_w_reclaim_issue(heat)); return band_w_reclaim_wait(); }
+    int64_t  band_w_bytes() const { return bw_bytes_; }
+    int64_t  band_w_slots() const { return bw_slots_; }
+    uint64_t band_w_lends() const { return bw_lends_; }
+    uint64_t band_w_reclaims() const { return bw_reclaims_; }
+    int64_t  band_w_lent_units() const;
 
     /* ---- lever PRB (PREFILL TEAM 1126 build round 1): the prompt-resident body --------------------
      *
@@ -1265,6 +1289,10 @@ private:
     /* Lever Z0-W (draft_w_setup). */
     struct DwStretch { char* dev = nullptr; int64_t bytes = 0; void* host = nullptr; };
     std::vector<DwStretch> dw_;
+    std::vector<DwStretch> bw_;                  /* lever CBL: the band weights' stretches */
+    bool                   bw_ready_ = false, bw_lent_ = false, bw_copying_ = false;
+    int64_t                bw_bytes_ = 0, bw_slots_ = 0;
+    uint64_t               bw_lends_ = 0, bw_reclaims_ = 0;
     bool                   dw_ready_ = false, dw_lent_ = false;
     int64_t                dw_bytes_ = 0, dw_kept_bytes_ = 0;
     uint64_t               dw_lends_ = 0, dw_reclaims_ = 0;

@@ -57,6 +57,8 @@
 
 namespace rad {
 
+int pp_tail_band_k();   /* engine_node.cpp: the tail band the plugin declared (tp8 loop D39; lever CBL's band layers) */
+
 #ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK
 namespace {
 struct KVRollbackTestEvidence {
@@ -5022,7 +5024,148 @@ static int64_t prb_env_i64(const char* name, int64_t dflt) {
 int Engine::prb_bringup() {
     const int rc = prb_bringup_body();
     if (rc >= 0) lrl_bringup();
+    if (rc >= 0) bw_bringup();
     return rc;
+}
+
+/* Lever CBL (tp8 loop P172, PREFILL round 128): RADIANCE_PP_BAND_LEND=1 on the two-node leader -- every rank's mover sets up the band
+ * layers' static weights as lender kLendBandW (Mover::band_w_setup); the first non-band head lends them. Unset: nothing here. */
+void Engine::bw_bringup() {
+    bw_capable_ = false;
+    bw_lent_ = false;
+    bw_inflight_ = 0;
+    const char* e = std::getenv("RADIANCE_PP_BAND_LEND");
+    if (!e || !*e || !std::strcmp(e, "0")) return;
+    const int j = pp_tail_band_k();
+    const int32_t t = (int32_t)cfg_.pp_cut_t;
+    if (!pp_leader() || std::strcmp(e, "1") != 0 || j <= 0 || t - j <= 0) {
+        RAD_WARN("RADIANCE_PP_BAND_LEND=%s: lever CBL stays off (%s)", e,
+                 !pp_leader() ? "the two-node leader's lever" : std::strcmp(e, "1") != 0 ? "not 0 or 1"
+                                                            : "the plugin declared no tail band (RADIANCE_DS41_PP_TBAND=1 on both nodes)");
+        return;
+    }
+    const int32_t lo = t - j;
+    bool all = !ranks_.empty();
+    int64_t bytes = 0, slots = 0;
+    for (auto& r : ranks_) {
+        if (rad_dev_set(r->device) < 0) { all = false; break; }
+        LogRank lr(r->index);
+        if (r->mover.band_w_setup([lo, t](const std::string& n, int32_t layer) {
+                return layer >= lo && layer < t && n.rfind("blk.", 0) == 0 && n.find("_exps") == std::string::npos;
+            }) < 0) {
+            all = false;
+            break;
+        }
+        all = all && r->mover.band_w_ready();
+        bytes = std::max(bytes, r->mover.band_w_bytes());
+        slots = std::max(slots, r->mover.band_w_slots());
+    }
+    if (!ranks_.empty()) (void)rad_dev_set(ranks_[0]->device);
+    bw_capable_ = all;
+    bw_lane_.assign((size_t)std::max(1, RAD_PP_MAX_LANES), 0);
+    if (const char* h = std::getenv("RADIANCE_PP_BAND_LEND_HOLD_MS"); h && *h) {
+        const long long ms = std::atoll(h);
+        if (ms >= 0 && ms <= 600000) bw_hold_ns_ = (uint64_t)ms * 1000000ull;
+    }
+    RAD_INFO("lever CBL (RADIANCE_PP_BAND_LEND=1, tp8 loop P172): %s; the band layers [%d, %d)'s static weights, %s a rank (%lld trunk "
+             "slots), lent to the expert slab while no band pass is in flight; recalled with their bytes copied back at PIE's idle entry "
+             "under fn4 pp_tband 6 and before any band head, lent again at a non-band head once every rank's last band tail passed "
+             "and %llu ms after the last band head (RADIANCE_PP_BAND_LEND_HOLD_MS)",
+             all ? "on" : "off (a rank has nothing to lend: a static plan, or no band weight placed statically)", (int)lo, (int)t,
+             humanb(bytes).c_str(), (long long)slots, (unsigned long long)(bw_hold_ns_ / 1000000ull));
+}
+
+int Engine::bw_lend(const char* why) {
+    const uint64_t t0 = rad_mono_ns();
+    for (auto& r : ranks_) {
+        RAD_TRY(rad_dev_set(r->device));
+        RAD_TRY(r->mover.band_w_lend());
+    }
+    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    bw_lent_ = true;
+    ++bw_acc_.lends;
+    bw_acc_.ms += (double)(rad_mono_ns() - t0) * 1e-6;
+    if (bw_acc_.lends <= 4 || bw_acc_.lends % 64 == 0)
+        RAD_INFO("lever CBL (tp8 loop P172): the band layers' weights lent to the slab (%s); so far %lld lends, %lld recalls (%lld at "
+                 "PIE's idle entry, %lld before a band head), %.1f ms of host time", why, (long long)bw_acc_.lends,
+                 (long long)bw_acc_.reclaims, (long long)bw_acc_.at_idle, (long long)bw_acc_.at_head, bw_acc_.ms);
+    return RAD_OK;
+}
+
+/* Every rank's recall first (each drains its streams and issues the stretches' copies back), then one wait each: their copies run
+ * together. Every rank parked. */
+int Engine::bw_reclaim(const char* why, bool at_idle) {
+    if (!bw_lent_) return RAD_OK;
+    const uint64_t t0 = rad_mono_ns();
+    int64_t units = 0;
+    for (auto& r : ranks_) {
+        RAD_TRY(rad_dev_set(r->device));
+        if (r.get() == ranks_[0].get()) units = r->mover.band_w_lent_units();
+        RAD_TRY(r->mover.band_w_reclaim_issue(&r->heat));
+    }
+    for (auto& r : ranks_) {
+        RAD_TRY(rad_dev_set(r->device));
+        RAD_TRY(r->mover.band_w_reclaim_wait());
+    }
+    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    bw_lent_ = false;
+    ++bw_acc_.reclaims;
+    ++(at_idle ? bw_acc_.at_idle : bw_acc_.at_head);
+    const double ms = (double)(rad_mono_ns() - t0) * 1e-6;
+    bw_acc_.ms += ms;
+    if (bw_acc_.reclaims <= 8 || bw_acc_.reclaims % 64 == 0)
+        RAD_INFO("lever CBL (tp8 loop P172): the band layers' weights recalled (%s): rank 0's %lld lent units to their host copies, every "
+                 "rank's weights copied back in %.2f ms of host time (streams drained); so far %lld lends, %lld recalls (%lld at PIE's idle "
+                 "entry, %lld before a band head)", why, (long long)units, ms, (long long)bw_acc_.lends, (long long)bw_acc_.reclaims,
+                 (long long)bw_acc_.at_idle, (long long)bw_acc_.at_head);
+    return RAD_OK;
+}
+
+/* lane_head, every rank parked, before the ranks issue: a band step recalls first and is counted in flight; any other step lends once
+ * no band step is in flight, the last band head is RADIANCE_PP_BAND_LEND_HOLD_MS (default 500) behind (a cold's chunks come back to
+ * back: no lend / recall between them) and every rank's last band tail has passed on its card. */
+int Engine::bw_head(int lane, int tband) {
+    if (!bw_capable_) return RAD_OK;
+    if (lane >= 0 && (size_t)lane < bw_lane_.size() && bw_lane_[(size_t)lane]) return RAD_OK;   /* that lane's band step not issued yet */
+    if (tband > 0) {
+        RAD_TRY(bw_reclaim("before a band head", false));
+        bw_band_ns_ = rad_mono_ns();
+        if (lane >= 0 && (size_t)lane < bw_lane_.size()) {
+            bw_lane_[(size_t)lane] = 1;
+            ++bw_inflight_;
+        }
+        return RAD_OK;
+    }
+    if (bw_lent_ || bw_inflight_ > 0) return RAD_OK;
+    if (bw_band_ns_ && rad_mono_ns() - bw_band_ns_ < bw_hold_ns_) return RAD_OK;   /* a cold's next chunk may band */
+    for (auto& r : ranks_) {
+        if (!r->bw_ev_live) continue;
+        if (rad_dev_set(r->device) < 0) return RAD_E_DEVICE;
+        const int q = rad_event_query(r->bw_ev);
+        if (q == 1) {
+            r->bw_ev_live = false;
+            continue;
+        }
+        if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+        return q < 0 ? q : RAD_OK;   /* a band tail still on a card: not yet */
+    }
+    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    return bw_lend("at a non-band head, nothing banded in flight");
+}
+
+/* lane_tail_issue, the ranks issued a band step's tail: a mark behind it on every rank's compute stream; the step leaves the count */
+int Engine::bw_tail_issued(int lane) {
+    if (!bw_capable_ || lane < 0 || (size_t)lane >= bw_lane_.size() || !bw_lane_[(size_t)lane]) return RAD_OK;
+    bw_lane_[(size_t)lane] = 0;
+    if (bw_inflight_ > 0) --bw_inflight_;
+    for (auto& r : ranks_) {
+        RAD_TRY(rad_dev_set(r->device));
+        if (!r->bw_ev) RAD_TRY(rad_event_create_local(&r->bw_ev));
+        RAD_TRY(rad_event_record(r->bw_ev, r->ctx.stream()));
+        r->bw_ev_live = true;
+    }
+    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    return RAD_OK;
 }
 
 /* Lever LRL (tp8 loop P163 (e), PREFILL round 128): the rolled leave's cuts and the link hold (the two-node leader's; fn4 pp_prb_x +
@@ -5364,6 +5507,11 @@ int Engine::prb_idle_tick(uint64_t now) {
         return RAD_OK;
     }
     if (!pie_idle_enters(idle_ns, pie_since_, now, prb_on_)) return RAD_OK;
+    /* Lever CBL (tp8 loop P172): under pp_tband 6 the next long cold bands -- its band weights back now, off its path */
+    if (bw_capable_ && bw_lent_) {
+        const int sv0 = fn4::get(fn4::kPpTband), sv = (sv0 < 0 ? pp_tband_start_ : sv0) & 1023;
+        if (sv == 6) RAD_TRY(bw_reclaim("at PIE's idle entry", true));
+    }
     /* Lever IFL (tp8 loop R114): the follower's arena loan at a PRB body pass's level before the entry picks its victims, the
      * lent slots filled behind the entry's copies */
     const bool ifl = pp_follower() && ifl_on(fn4::pp_prb_x());

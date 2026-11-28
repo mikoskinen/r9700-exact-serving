@@ -14567,9 +14567,11 @@ TEST(p166_cdp_on_milestone_7s_lane_switches_serves_one_process_tokens_and_plan) 
             env.push_back("RADIANCE_LLAMA_TEST_SWA=24");
             env.push_back("RADIANCE_PP_WIN_STEPS=2");
         }
-        if (arm.band)   /* tp8 loop P170: lever CBD on milestone 7's lane switches */
+        if (arm.band)   /* tp8 loop P170: lever CBD on milestone 7's lane switches; P172 (PREFILL round 128): + lever CBL's start flag
+                         * (the stand-in has no expert slab, so the band layer's weights have no slot to lend into: its start line says
+                         * off, and every band head / tail path it hooks runs with nothing to do -- wiring; the lend is place_test's) */
             for (const char* v : { "RADIANCE_LLAMA_PP_TBAND=1", "RADIANCE_PP_TAIL_BAND=6", "RADIANCE_PP_TBAND_COLD_MIN=600",
-                                   "RADIANCE_PP_BAND_MAX_ROWS=4160" })
+                                   "RADIANCE_PP_BAND_MAX_ROWS=4160", "RADIANCE_PP_BAND_LEND=1" })
                 env.push_back(v);
         Serving sv;
         sv.fenv_more.push_back("RADIANCE_PP_FOL_ARENA=3");
@@ -14648,9 +14650,13 @@ TEST(p166_cdp_on_milestone_7s_lane_switches_serves_one_process_tokens_and_plan) 
             (void)std::sscanf(llog.c_str() + at, "pp_tband 6 (lever CBD, tp8 loop P170): %lld long cold prompt steps banded, %lld", &cold_n,
                               &cold_keep);
         if (arm.band) {
-            fprintf(stderr, "    P166 + P170 CBD W(%s): %lld long cold prompt steps banded, %lld prompt-only steps kept W(h, t)'s\n", cut,
-                    cold_n, cold_keep);
+            const bool cbl = llog.find("lever CBL (RADIANCE_PP_BAND_LEND=1, tp8 loop P172): off (a rank has nothing to lend") != std::string::npos;
+            fprintf(stderr, "    P166 + P170 CBD W(%s): %lld long cold prompt steps banded, %lld prompt-only steps kept W(h, t)'s; lever CBL's "
+                    "start line %s\n", cut, cold_n, cold_keep, cbl ? "says off (no slab), as expected" : "NOT as expected");
             CHECK(cold_n > 0);
+            CHECK(cbl);
+            CHECK(flog.find("RADIANCE_PP_BAND_LEND=1: lever CBL stays off (the two-node leader's lever)") != std::string::npos);   /* the follower names it */
+            CHECK(flog.find("lever CBL (RADIANCE_PP_BAND_LEND=1, tp8 loop P172)") == std::string::npos);
         } else {
             CHECK(cold_n <= 0);
         }

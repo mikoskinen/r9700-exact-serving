@@ -620,6 +620,23 @@ private:
     struct LrlAcc { int64_t heads = 0, parts = 0, fired = 0, dropped = 0, placed = 0, bytes = 0, skipped = 0; } lrl_acc_;
     int        lrl_arm_head(const RadBatch* b, int band, int rband, bool snaph);
     int        lrl_disarm_head(const RadBatch* b);
+    /* Lever CBL (tp8 loop P172, PREFILL round 128; COORDINATOR 05:43 28.11.; RADIANCE_PP_BAND_LEND=1 on the two-node leader with the
+     * plugin's tail band declared): the static weights of the leader's band layers [t - j, t) (lever CBD's: decode at W(h, t) never
+     * reads them) lent to the expert slab (Mover kLendBandW) while no band pass is in flight -- recalled (their bytes copied back) at
+     * PIE's idle entry under pp_tband 6 and before any band head's ranks issue; lent again at a non-band head once every rank's
+     * last band tail has completed (an event behind it) and no banded prompt is in progress. The run's counts (the CBL line). */
+    bool       bw_capable_ = false;
+    bool       bw_lent_ = false;
+    int64_t    bw_inflight_ = 0;
+    std::vector<char> bw_lane_;   /* a lane's step in flight is a band step (head issued, tail not yet) */
+    uint64_t   bw_band_ns_ = 0;      /* the last band head's time: no lend within RADIANCE_PP_BAND_LEND_HOLD_MS of it (a cold's next chunk) */
+    uint64_t   bw_hold_ns_ = 500000000ull;
+    struct BwAcc { int64_t lends = 0, reclaims = 0, at_idle = 0, at_head = 0; double ms = 0; } bw_acc_;
+    void       bw_bringup();
+    int        bw_lend(const char* why);
+    int        bw_reclaim(const char* why, bool at_idle);
+    int        bw_head(int lane, int tband);   /* lane_head, every rank parked, before the ranks issue */
+    int        bw_tail_issued(int lane);       /* lane_tail_issue, the ranks issued the tail */
     int        tfl_step_ = -1;            /* the step whose tail issue swaps the fill back; -1 = no fill out */
     uint64_t   tfl_ns_ = 0;               /* when the fill went out (an idle tick 3 s later swaps it back: an aborted prompt) */
     bool       tfl_tail_ = false;         /* that step's tail is issued: the next release / idle tick swaps the fill back */

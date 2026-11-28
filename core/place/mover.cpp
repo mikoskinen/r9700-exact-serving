@@ -106,8 +106,10 @@ Mover::~Mover() {
     /* Lever DL's host copies are always the mover's own (outside the budget). */
     for (ClassPools& c : pools_)
         if (c.keep_base) rad_dev_free(c.keep_base, RAD_MEM_HOST_MAPPED);
-    /* Lever Z0-W's host copies too. */
+    /* Lever Z0-W's host copies too, and lever CBL's. */
     for (DwStretch& d : dw_)
+        if (d.host) rad_dev_free(d.host, RAD_MEM_HOST_PINNED);
+    for (DwStretch& d : bw_)
         if (d.host) rad_dev_free(d.host, RAD_MEM_HOST_PINNED);
     /* Only what this object allocated; a Pool reservation belongs to the Pool. */
     if (owns_memory_) {
@@ -1583,7 +1585,8 @@ static const char* lender_name(int lender) {
     return lender == Mover::kLendKV ? "KV cache"
          : lender == Mover::kLendArena ? "activation arena"
          : lender == Mover::kLendDraftW ? "drafter's query-pass weights"
-         : lender == Mover::kLendSlots ? "KVRAM slot cache" : "drafter's expert slab";
+         : lender == Mover::kLendSlots ? "KVRAM slot cache"
+         : lender == Mover::kLendBandW ? "tail band layers' weights" : "drafter's expert slab";
 }
 
 static char* align_down_ptr(char* p) {
@@ -2421,6 +2424,120 @@ int Mover::draft_w_reclaim(HeatEngine* heat) {
     dw_lent_ = false;
     ++dw_reclaims_;
     return RAD_OK;
+}
+
+/* Lever CBL (tp8 loop P172, mover.h): Z0-W's three calls for the band layers' weights, on their own lender and state. */
+int Mover::band_w_setup(const std::function<bool(const std::string&, int32_t)>& lendable) {
+    if (!bw_.empty()) {
+        RAD_ERR("mover: band_w_setup called twice; its stretches are carved once");
+        return RAD_E_STATE;
+    }
+    bw_ready_ = false;
+    if (!plan_ || !plan_->dynamic || !static_vram_ || !prog_ || !lendable) return RAD_OK;
+    if (!mover_ || !compute_) {
+        RAD_ERR("mover: the band weights' lend is set up after the compute stream is bound");
+        return RAD_E_STATE;
+    }
+    /* Every statically placed weight, [lo, hi) in the static region, and whether it may be lent (Z0-W's walk) */
+    struct Iv { int64_t lo, hi; bool lend; };
+    std::vector<Iv> iv;
+    for (size_t u = 0; u < plan_->units.size(); ++u) {
+        const UnitState& us = unit_[u];
+        if (us.tier != Tier::VRAM || us.static_off < 0 || us.slab_slot >= 0) continue;
+        const MoveUnit& mu = plan_->units[u];
+        const bool tower = mu.access == RAD_ACCESS_PER_REQUEST && mu.expert < 0;
+        for (size_t k = 0; k < mu.weights.size() && k < mu.offset.size(); ++k) {
+            const int64_t a = us.static_off + mu.offset[k];
+            const int64_t b = us.static_off + (k + 1 < mu.offset.size() ? mu.offset[k + 1] : mu.bytes);
+            if (b <= a) continue;
+            const WeightInfo& w = prog_->weights[(size_t)mu.weights[k]];
+            iv.push_back(Iv{ a, b, !tower && lendable(w.name, mu.layer) });
+        }
+    }
+    std::sort(iv.begin(), iv.end(), [](const Iv& x, const Iv& y) { return x.lo < y.lo; });
+    std::vector<std::pair<int64_t, int64_t>> runs;
+    for (size_t i = 0; i < iv.size(); ++i) {
+        if (!iv[i].lend) continue;
+        if (!runs.empty() && i > 0 && iv[i - 1].lend && runs.back().second <= iv[i].lo) runs.back().second = iv[i].hi;
+        else runs.push_back({ iv[i].lo, iv[i].hi });
+    }
+    std::vector<LoanStrip> strips;
+    int64_t bytes = 0;
+    for (const auto& r : runs) {
+        const int64_t n = r.second - r.first;
+        if (n <= 2 * (int64_t)RAD_ALIGN_UNIT) continue;
+        DwStretch d;
+        d.dev = (char*)static_vram_ + r.first;
+        d.bytes = n;
+        d.host = rad_dev_alloc(n, RAD_MEM_HOST_PINNED);
+        if (!d.host) {
+            RAD_ERR("mover: no pinned host memory for a %s copy of the band layers' weights", humanb(n).c_str());
+            return RAD_E_NOMEM;
+        }
+        RAD_TRY(rad_memcpy_async(d.host, d.dev, n, mover_));   /* the weights as loaded, byte for byte */
+        bw_.push_back(d);
+        LoanStrip st;
+        st.top = d.dev + n;
+        st.bytes = n;
+        st.unit_bytes = 1;
+        st.unit_tokens = 1;
+        strips.push_back(st);
+        bytes += n;
+    }
+    RAD_TRY(rad_stream_sync(mover_));
+    if (strips.empty()) return RAD_OK;
+    int64_t before = 0;
+    for (const ClassPools& cp : pools_) before += (int64_t)cp.flex_ptr.size();
+    RAD_TRY(lend_from(kLendBandW, strips));
+    int64_t slots = -before;
+    for (const ClassPools& cp : pools_) slots += (int64_t)cp.flex_ptr.size();
+    bw_bytes_ = bytes;
+    bw_slots_ = slots;
+    bw_ready_ = slots > 0 && loan_ceiling(kLendBandW) > 0;
+    RAD_INFO("mover: lever CBL: %zu stretch(es) of the tail band layers' weights, %s (a pinned host copy each), lend %lld trunk slots "
+             "while no band pass runs%s", bw_.size(), humanb(bytes).c_str(), (long long)slots, bw_ready_ ? "" : " -- nothing to lend");
+    return RAD_OK;
+}
+
+int Mover::band_w_lend() {
+    if (!bw_ready_ || bw_lent_ || bw_copying_) return RAD_OK;
+    RAD_TRY(set_loan(kLendBandW, loan_ceiling(kLendBandW)));
+    bw_lent_ = true;
+    ++bw_lends_;
+    return RAD_OK;
+}
+
+int Mover::band_w_reclaim_issue(HeatEngine* heat) {
+    if (!bw_ready_ || !bw_lent_) return RAD_OK;
+    /* Every unit in a stretch back to its host copy, both streams drained (Mover::reclaim)... */
+    RAD_TRY(reclaim(kLendBandW, 0, heat));
+    /* ...then the weights' own bytes, from their copies (waited for by band_w_reclaim_wait, before anything reads them) */
+    for (const DwStretch& d : bw_) RAD_TRY(rad_memcpy_async(d.dev, d.host, d.bytes, mover_));
+    bw_lent_ = false;
+    bw_copying_ = true;
+    ++bw_reclaims_;
+    return RAD_OK;
+}
+
+int Mover::band_w_reclaim_wait() {
+    if (!bw_copying_) return RAD_OK;
+    RAD_TRY(rad_stream_sync(mover_));
+    bw_copying_ = false;
+    return RAD_OK;
+}
+
+int64_t Mover::band_w_lent_units() const {
+    int64_t lent = 0;
+    for (size_t u = 0; u < unit_.size(); ++u) {
+        const UnitState& us = unit_[u];
+        if (us.klass < 0 || us.slab_slot < 0) continue;
+        const ClassPools& cp = pools_[(size_t)us.klass];
+        if (!cp.is_flex(us.slab_slot)) continue;
+        for (const ClassPools::Lent& l : cp.lent)
+            if (l.lender == kLendBandW && us.slab_slot >= l.first && us.slab_slot < l.first + (int64_t)l.need.size())
+                ++lent;
+    }
+    return lent;
 }
 
 int32_t Mover::draft_first_layer() const {
