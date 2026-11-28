@@ -11106,4 +11106,53 @@ TEST(lever_flir_the_followers_idle_entry_recalls_the_loan_first_so_no_body_unit_
     fprintf(stderr, "    FLIR rig: body units in lent slots after the entry: IFL alone %zu, FLIR %zu\n", lent_body[0], lent_body[1]);
 }
 
+/* tp8 loop D203 (lever PLG, DECODE round 147; core/place/prb_pie.h): fn4 pp_prb_x + 67108864 x K bounds PRB's entry by the decoding requests
+ * over the lanes (at most 2 x (K - 1)); + 1073741824 (PLG-L, with K) leaves a held body above that + 2. Off (K 0): every load enters, nothing
+ * leaves (today); the low 26 bits (the PRB sub-levers) never change PLG's decision. */
+TEST(lever_plg_bounds_prbs_entry_by_the_decoding_requests_and_plg_l_leaves_above_the_bound_plus_two) {
+    /* off: today's rule at every load, no leave */
+    for (int x : { 0, 6264699, 23041915, 56596347, 67108863 }) {
+        CHECK_EQ(rad::plg_k(x), 0);
+        CHECK_EQ(rad::plg_bound(x), (int64_t)-1);
+        for (int64_t d : { 0, 1, 4, 16, 32, 1000 }) {
+            CHECK(rad::plg_enters(x, d));
+            CHECK(!rad::plg_leaves(x, d));
+        }
+        CHECK(rad::plg_bits_ok(x));
+    }
+    /* K 1: only an idle decode (a lone cold: the cells, a1 -- 0 decoding) enters; K 2: up to 2; K 15: up to 28 */
+    CHECK_EQ(rad::plg_bound(67108864), (int64_t)0);
+    CHECK(rad::plg_enters(67108864, 0));
+    CHECK(!rad::plg_enters(67108864, 1));
+    CHECK(!rad::plg_enters(67108864, 32));
+    CHECK_EQ(rad::plg_bound(2 * 67108864), (int64_t)2);
+    CHECK(rad::plg_enters(2 * 67108864, 2));
+    CHECK(!rad::plg_enters(2 * 67108864, 3));
+    CHECK_EQ(rad::plg_k(15 * 67108864), 15);
+    CHECK_EQ(rad::plg_bound(15 * 67108864), (int64_t)28);
+    CHECK(rad::plg_enters(15 * 67108864, 28));
+    CHECK(!rad::plg_enters(15 * 67108864, 29));
+    /* the PRB sub-levers' bits beside it do not move the bound (the AgentX form's F + BVD = 23041915) */
+    CHECK_EQ(rad::plg_bound(23041915 + 67108864), (int64_t)0);
+    CHECK_EQ(rad::plg_bound(56596347 + 3 * 67108864), (int64_t)4);
+    /* without PLG-L a held body never leaves on load */
+    for (int64_t d : { 0, 3, 32 }) CHECK(!rad::plg_leaves(23041915 + 67108864, d));
+    /* PLG-L: leaves above the bound + 2 (K 1: 3 or more decoding; K 3: 7 or more) */
+    const int l1 = 23041915 + 67108864 + rad::kPrbXPlgLeave, l3 = 3 * 67108864 + rad::kPrbXPlgLeave;
+    CHECK(!rad::plg_leaves(l1, 0));
+    CHECK(!rad::plg_leaves(l1, 2));
+    CHECK(rad::plg_leaves(l1, 3));
+    CHECK(rad::plg_leaves(l1, 32));
+    CHECK(!rad::plg_leaves(l3, 6));
+    CHECK(rad::plg_leaves(l3, 7));
+    /* between the bound and bound + 2 the body neither enters nor leaves (no 25-GiB swap at every chunk of a load at the bound) */
+    CHECK(!rad::plg_enters(l3, 5) && !rad::plg_leaves(l3, 5));
+    /* the switch's rule: PLG-L only with K */
+    CHECK(rad::plg_bits_ok(l1));
+    CHECK(rad::plg_bits_ok(2147483647));
+    CHECK(!rad::plg_bits_ok(rad::kPrbXPlgLeave));
+    CHECK(!rad::plg_bits_ok(23041915 + rad::kPrbXPlgLeave));
+    CHECK(!rad::plg_bits_ok(-1));
+}
+
 RAD_TEST_MAIN()
