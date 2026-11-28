@@ -508,14 +508,15 @@ int env_pp_wait_steal() {
 }
 
 /* tp8 loop P67 (lever RBG): RADIANCE_PP_BG_RESTORE=1 at start; 2 = + tp8 loop P77 (lever RBH: a restore entry with no BG lane to take it
- * is held for one, its snapshot pinned); anything else, or unset, is 0. */
+ * is held for one, its snapshot pinned); + 4 = tp8 loop P176 (lever BGW: lever BGH holds no follow-up turn's rest), i.e. 4 / 5 / 6;
+ * anything else, or unset, is 0. */
 int env_pp_bg_restore() {
     static const int env = [] {
         const char* e = std::getenv("RADIANCE_PP_BG_RESTORE");
         if (!e || !*e) return 0;
-        if (e[1] == 0 && e[0] >= '0' && e[0] <= '2') return e[0] - '0';
-        std::fprintf(stderr, "radiance: RADIANCE_PP_BG_RESTORE=%s is not 0 / 1 / 2 (a follow-up turn's restore lent to a BG lane; 2: held for "
-                             "one, tp8 loop P77): 0 (tp8 loop P67)\n", e);
+        if (e[1] == 0 && e[0] >= '0' && e[0] <= '6' && e[0] != '3') return e[0] - '0';
+        std::fprintf(stderr, "radiance: RADIANCE_PP_BG_RESTORE=%s is not 0 / 1 / 2, + 4 (a follow-up turn's restore lent to a BG lane; 2: held "
+                             "for one, tp8 loop P77; + 4: lever BGH holds no follow-up turn, tp8 loop P176): 0 (tp8 loop P67)\n", e);
         return 0;
     }();
     return env;
@@ -983,9 +984,13 @@ int pp_long_bg() {   /* tp8 loop P59b, lever LBG */
     const int v = st().val[kPpLongBg].load(std::memory_order_acquire);
     return v >= 0 ? v : env_pp_long_bg();
 }
-int pp_bg_restore() {   /* tp8 loop P67, lever RBG */
+int pp_bg_restore() {   /* tp8 loop P67, lever RBG: 0 / 1 / 2 (the value's two low bits; + 4 is lever BGW's, pp_bgw) */
     const int v = st().val[kPpBgRestore].load(std::memory_order_acquire);
-    return v >= 0 ? v : env_pp_bg_restore();
+    return (v >= 0 ? v : env_pp_bg_restore()) & 3;
+}
+bool pp_bgw() {   /* tp8 loop P176, lever BGW: pp_bg_restore + 4 */
+    const int v = st().val[kPpBgRestore].load(std::memory_order_acquire);
+    return ((v >= 0 ? v : env_pp_bg_restore()) & 4) != 0;
 }
 int pp_snap_head() {   /* tp8 loop P70 */
     const int v = st().val[kPpSnapHead].load(std::memory_order_acquire);
@@ -2575,11 +2580,13 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kPpBgRestore) {       /* tp8 loop P67: the leader's scheduler, read at every plan of a decode lane */
-        if (v < 0 || v > 2) {
+        if (!pp_bg_restore_ok(v)) {
             if (err) *err = "pp_bg_restore takes 0 (a follow-up turn's snapshot restore stays on its home lane's MIXED step, as before), 1 "
                             "(its rest goes to a BG lane with the restore, the snapshot pinned until the piece commits; lever RBG, tp8 loop P67) "
                             "or 2 (1 + a restore no BG lane can take now is held for one, its snapshot pinned, up to RADIANCE_PP_LONG_BG_HOLD_MS; "
-                            "lever RBH, tp8 loop P77)";
+                            "lever RBH, tp8 loop P77), each + 4 = 4 / 5 / 6 (lever BGW, tp8 loop P176: lever BGH never holds a BG lane's lone "
+                            "newcomer whose piece starts past position 0 -- a follow-up turn's rest -- for company; a fresh newcomer is held "
+                            "as before)";
             return false;
         }
         return true;

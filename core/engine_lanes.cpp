@@ -2053,6 +2053,11 @@ int Engine::step_loop_lanes() {
                        (lanes_.bg_hold_load() > 0 || c.bgc[LaneSet::kBghLoad] > 0
                             ? fmt("; lever BGL (D178, at most %d decode requests now): %lld newcomers not held at a higher load",
                                   lanes_.bg_hold_max_seqs(), (long long)c.bgc[LaneSet::kBghLoad])
+                            : std::string()) +
+                       /* tp8 loop P176 (lever BGW): only once it is on or has counted */
+                       (fn4::pp_bgw() || c.bgc[LaneSet::kBghWarm] > 0
+                            ? fmt("; lever BGW (fn4 pp_bg_restore + 4, tp8 loop P176, %s now): %lld plans of a follow-up turn's rest not held",
+                                  fn4::pp_bgw() ? "on" : "off", (long long)c.bgc[LaneSet::kBghWarm])
                             : std::string())
                      : std::string()).c_str());
     };

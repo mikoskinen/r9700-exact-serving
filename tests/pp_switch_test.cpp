@@ -938,6 +938,14 @@ TEST(pp_bg_restore_is_the_leaders_alone_after_pp_wait_steal) {
     CHECK(e.find("pp_bg_restore takes 0") != std::string::npos);
     CHECK(e.find("lever RBH, tp8 loop P77") != std::string::npos);
     CHECK(!fn4::check("pp_bg_restore", -1, &e));
+    /* tp8 loop P176 (lever BGW): + 4 on 0 / 1 / 2 taken (named in the reason), 7 and 8 refused */
+    CHECK(fn4::check("pp_bg_restore", 4, &e));
+    CHECK(fn4::check("pp_bg_restore", 5, &e));
+    CHECK(fn4::check("pp_bg_restore", 6, &e));
+    CHECK(!fn4::check("pp_bg_restore", 7, &e));
+    CHECK(e.find("lever BGW, tp8 loop P176") != std::string::npos);
+    CHECK(!fn4::check("pp_bg_restore", 8, &e));
+    CHECK(fn4::pp_bg_restore_ok(6) && !fn4::pp_bg_restore_ok(3) && !fn4::pp_bg_restore_ok(7) && !fn4::pp_bg_restore_ok(-1));
     CHECK(fn4::check("bogus_bg_restore", 1, &e) == false);
     CHECK(e.find("pp_bg_restore") != std::string::npos);   /* the unknown-switch reason lists it */
     std::vector<uint32_t> count(fn4::kSwitches, 0), taken(fn4::kSwitches, 0);
@@ -949,6 +957,7 @@ TEST(pp_bg_restore_is_the_leaders_alone_after_pp_wait_steal) {
     CHECK_EQ(taken[(size_t)i], 1u);
     CHECK(skipped.empty());
     CHECK_EQ(fn4::pp_bg_restore(), 0);
+    CHECK(!fn4::pp_bgw());   /* tp8 loop P176: unset = off */
 }
 
 /* tp8 loop P70: pp_snap_head is switch 123, after pp_bg_restore, the leader's alone (its lanes' lending walks + the engine's

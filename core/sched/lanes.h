@@ -287,6 +287,10 @@ public:
     bool inbox_one_whole_locked(int lane) const {
         return lane >= 0 && (size_t)lane < inbox_.size() && inbox_[(size_t)lane].size() == 1 && inbox_[(size_t)lane][0].whole;
     }
+    /* tp8 loop P176 (lever BGW): the lane's first inbox piece starts past position 0 (a follow-up turn's rest: a prefix hit / a restore) */
+    bool inbox_front_warm_locked(int lane) const {
+        return lane >= 0 && (size_t)lane < inbox_.size() && !inbox_[(size_t)lane].empty() && inbox_[(size_t)lane][0].e.ctx_len > 0;
+    }
     int64_t inbox_age_us_locked(int lane, int64_t now_us) const {
         return lane >= 0 && (size_t)lane < inbox_t0_.size() && inbox_t0_[(size_t)lane] > 0 ? now_us - inbox_t0_[(size_t)lane] : 0;
     }
@@ -309,8 +313,9 @@ public:
     }
     /* its counts: plans where BGC put the busy BG lanes first, newcomers then lent to a busy BG lane / to an idle one (no busy lane
      * had room or the join window refused) */
-    enum { kBgcPlans, kBgcBusy, kBgcIdle, kBghHeld, kBghCompany, kBghAlone, kBghLoad, kBgcN };   /* + BGH: plans held, holds ended with company / alone;
-                                                                                                  + BGL (D178): plans BGH would have held, not held at the load */
+    enum { kBgcPlans, kBgcBusy, kBgcIdle, kBghHeld, kBghCompany, kBghAlone, kBghLoad, kBghWarm, kBgcN };   /* + BGH: plans held, holds ended with company / alone;
+                                                                                                  + BGL (D178): plans BGH would have held, not held at the load;
+                                                                                                  + BGW (P176): plans BGH would have held, not held: a follow-up turn */
     void note_bgc_locked(int which) { if (which >= 0 && which < kBgcN) ++bgc_[which]; }
     void note_bgh_held_locked(int lane) {   /* tp8 loop D146b: a plan held; the inbox's episode marked */
         ++bgc_[kBghHeld];

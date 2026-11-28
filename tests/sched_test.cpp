@@ -18473,6 +18473,122 @@ TEST(lanes_rbg_a_follow_up_turns_restore_goes_to_a_bg_lane_pinned_until_its_piec
     }
 }
 
+/* tp8 loop P176 (lever BGW = fn4 pp_bg_restore + 4): RBG's bed (4 lanes BG 2, the 512 grid, the fake cache's hit at 512 from slot 3,
+ * two decoders on lane 0) with lever BGC K 1 + BGH H 3 (RADIANCE_PP_BG_ROOM = 1048576 + 3 x 16777216: a BG lane's ONE whole newcomer
+ * waits up to 300 ms for company while a decode lane runs). Arms: (warm, BGW off) pp_bg_restore 1: the follow-up turn's 48-row rest,
+ * lent whole with its restore, is HELD (BGH's plans held > 0, alone: nobody comes) and its first token comes only after ~300 ms of
+ * rounds; (warm, BGW on) 5: the same rest is planned at the BG lane's first plan -- no plan held, BGW's count >= 1, its first token
+ * in fewer rounds and before 300 ms; (fresh, BGW on) 5 with no prefix hit: a 48-row fresh newcomer lent whole is held as before
+ * (BGW's count 0); (warm, POST) BGW set in process after the start's 1 = the on arm. pp_bg_restore() is 1 in every warm arm (the + 4
+ * never reads as lever RBH's 2), the restore runs on a BG lane, the snapshot pin is released at the commit, lane 0 decodes every
+ * round. */
+TEST(lanes_bgw_bgh_holds_no_follow_up_turns_rest) {
+    struct Env {
+        ~Env() {
+            unsetenv("RADIANCE_PP_BG_LANE");
+            unsetenv("RADIANCE_PP_BG_ROOM");
+            DstSwitches::set("pp_bg_restore", 0);
+        }
+    } env;
+    auto now_us = [] {
+        return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    struct Arm { const char* what; int start, post; bool warm; };
+    int64_t rounds_of[4] = {}, us_of[4] = {};
+    int ai = 0;
+    for (const Arm& arm : { Arm{ "warm, BGW off", 1, -1, true }, Arm{ "warm, BGW on", 5, -1, true }, Arm{ "fresh, BGW on", 5, -1, false },
+                            Arm{ "warm, BGW POSTed", 1, 5, true } }) {
+        setenv("RADIANCE_PP_BG_LANE", "2", 1);
+        setenv("RADIANCE_PP_BG_ROOM", std::to_string(1048576LL + 3 * 16777216LL).c_str(), 1);
+        REQUIRE(DstSwitches::set("pp_bg_restore", arm.start));
+        Lanes L;
+        L.grid = 512;
+        L.prefix = true;
+        L.seqs = 8;
+        L.max_ctx = 1 << 18;   /* the decoders outlast BGH's 300 ms of rounds */
+        L.kv_blocks = 16384;
+        REQUIRE_EQ(L.start(4), RAD_OK);
+        CHECK_EQ(L.set.bg_coal(), 1);
+        CHECK_EQ(L.set.bg_hold_c(), 3);
+        if (arm.post >= 0) REQUIRE(DstSwitches::set("pp_bg_restore", arm.post));
+        const int v = arm.post >= 0 ? arm.post : arm.start;
+        CHECK_EQ(fn4::pp_bg_restore(), v & 3);   /* the RBG / RBH value: + 4 never reads as 2 */
+        CHECK_EQ(fn4::pp_bgw(), (v & 4) != 0);
+        auto others = [&](int l) {
+            std::vector<int> o;
+            for (int j = 1; j < 4; ++j) o.push_back((l + j) % 4);
+            return o;
+        };
+        for (int k = 0; k < 2; ++k) (void)L.submit(0, 24 + 8 * k, 100000, 21000 + 1000 * k);
+        for (int k = 0; k < 6; ++k) {
+            std::vector<int> fl;
+            for (int l = 0; l < 4; ++l)
+                if (L.plan(l, others(l))) fl.push_back(l);
+            for (int l : fl) CHECK(L.commit(l, 7) >= 0);
+        }
+        uint64_t w = 0;
+        if (arm.warm) {
+            L.pc.seed(512);
+            L.pc.lin = 512;
+            L.pc.src = 3;
+            w = L.submit(0, 512 + 48, 2, 30000);
+        } else {
+            w = L.submit(0, 48, 2, 30000);   /* <= max_tok: lent whole at position 0, as a quick screen's newcomer */
+        }
+        REQUIRE(w != 0);
+        int on_bg = 0, restore_bg = 0, dec_missed = 0;
+        int64_t rounds = 0;
+        const int64_t t0 = now_us();
+        for (; rounds < 400000 && now_us() - t0 < 5000000 && L.req(0, w) && L.req(0, w)->output.empty(); ++rounds) {
+            std::vector<int> fl;
+            for (int l = 0; l < 4; ++l)
+                if (L.plan(l, others(l))) {
+                    fl.push_back(l);
+                    int decs = 0;
+                    for (const StepEntry& e : L.at(l).plan().e) {
+                        if (l == 0 && !e.is_prefill) ++decs;
+                        if (e.seq != w || !e.is_prefill) continue;
+                        if (l >= 2) {
+                            ++on_bg;
+                            if (e.ckpt_restore >= 0) ++restore_bg;
+                        }
+                    }
+                    if (l == 0 && decs < 2) ++dec_missed;
+                }
+            for (int l : fl) CHECK(L.commit(l, 7) >= 0);
+        }
+        const int64_t us = now_us() - t0;
+        const LaneSet::Counts c = L.set.counts();
+        CHECK(L.req(0, w) && !L.req(0, w)->output.empty());
+        CHECK_EQ(dec_missed, 0);
+        CHECK_EQ(on_bg, 1);                       /* one piece, its whole rest, on a BG lane */
+        CHECK_EQ(restore_bg, arm.warm ? 1 : 0);   /* the follow-up turn's restore rode with it */
+        CHECK(L.pc.pins.empty());
+        CHECK(L.set.broken().empty());
+        const bool bgw = (v & 4) != 0;
+        if (arm.warm && bgw) {
+            CHECK_EQ(c.bgc[LaneSet::kBghHeld], 0ll);
+            CHECK(c.bgc[LaneSet::kBghWarm] >= 1);
+            CHECK(us < 300000);                   /* not held to BGH's 300 ms */
+        } else {
+            CHECK(c.bgc[LaneSet::kBghHeld] > 0);  /* held for company as before (the fresh newcomer under BGW too) */
+            CHECK_EQ(c.bgc[LaneSet::kBghWarm], 0ll);
+            CHECK_EQ(c.bgc[LaneSet::kBghCompany], 0ll);
+            CHECK_EQ(c.bgc[LaneSet::kBghAlone], 1ll);
+            CHECK(us >= 300000);                  /* BGH's H 3 ran out first */
+        }
+        rounds_of[ai] = rounds;
+        us_of[ai] = us;
+        fprintf(stderr, "    BGW %s (pp_bg_restore %d%s): first token after %lld rounds, %.1f ms; BGH held %lld plans (alone %lld), BGW "
+                        "let %lld go; on a BG lane %d, its restore there %d\n", arm.what, v, arm.post >= 0 ? " POSTed" : " at start",
+                (long long)rounds, (double)us / 1000.0, (long long)c.bgc[LaneSet::kBghHeld], (long long)c.bgc[LaneSet::kBghAlone],
+                (long long)c.bgc[LaneSet::kBghWarm], on_bg, restore_bg);
+        ++ai;
+    }
+    CHECK(rounds_of[1] < rounds_of[0]);
+    CHECK(rounds_of[3] < rounds_of[0]);
+}
+
 /* tp8 loop P77 (lever RBH, fn4 pp_bg_restore 2): a follow-up turn (the fake cache's hit at 512 from slot 3) planned beside lane 0's
  * decoders while BOTH BG lanes' inboxes already hold a newcomer each (lane 1's two newcomers lent whole by M8 in the same round, before
  * the BG lanes planned): no BG lane has room for its restore entry now. (rbg1) pp_bg_restore 1: it runs home now (today: 'kept home ...

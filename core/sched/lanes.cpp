@@ -164,6 +164,11 @@ void LaneSet::init(std::vector<Scheduler*> lanes) {
             RAD_WARN("lanes: RADIANCE_PP_BG_RESTORE=1 (tp8 loop P67) without BG lanes (RADIANCE_PP_BG_LANE): nothing to lend to, a follow-up "
                      "turn's restore runs home as before");
     }
+    /* tp8 loop P176 (lever BGW): RADIANCE_PP_BG_RESTORE + 4 at start, named once */
+    if (lanes_.size() > 1 && std::getenv("RADIANCE_PP_BG_RESTORE") && fn4::pp_bgw() && bg_lane() >= 0)
+        RAD_INFO("lanes: RADIANCE_PP_BG_RESTORE + 4 (tp8 loop P176, lever BGW; fn4 pp_bg_restore + 4) -- lever BGH holds no BG lane's lone "
+                 "newcomer whose piece starts past position 0 (a follow-up turn's rest) for company: it plans at once; a fresh newcomer "
+                 "is held as before");
 }
 
 int LaneSet::bg_env() {
@@ -628,6 +633,11 @@ bool Scheduler::bgh_hold() {
             }
     if (!decoding) return false;
     if (lanes_->inbox_age_us_locked(lane_, mono_us()) >= lanes_->bg_hold_us()) return false;
+    /* tp8 loop P176 (lever BGW, fn4 pp_bg_restore + 4): a follow-up turn's rest (its piece past position 0) is never held for company */
+    if (fn4::pp_bgw() && lanes_->inbox_front_warm_locked(lane_)) {
+        lanes_->note_bgc_locked(LaneSet::kBghWarm);
+        return false;
+    }
     if (max_seqs > 0 && running > (size_t)max_seqs) {   /* lever BGL: above its load the newcomer goes at once (BGC alone) */
         lanes_->note_bgc_locked(LaneSet::kBghLoad);
         return false;

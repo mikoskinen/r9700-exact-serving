@@ -782,7 +782,7 @@
  *                   the --prefill-interleave arm behind it (a newcomer on that lane admitted at its plan 9, 603.7 ms at the
  *                   scheduler). The rows, the restore and the cut are the home plan's own; only step composition changes: rule A
  *                   (M8's argument). 0 = today (kept home, kBgRestore). Read at every plan of a decode lane; the leader's (not a
- *                   follower switch). Unset: the start's RADIANCE_PP_BG_RESTORE (0 / 1 / 2).
+ *                   follower switch). Unset: the start's RADIANCE_PP_BG_RESTORE (0 / 1 / 2, each + 4).
  *                   2 (tp8 loop P77, lever RBH): 1 + a restore entry that no BG lane takes NOW (M8: no room; LBG: no idle BG lane) is
  *                   HELD for one -- out of this step, planned again at the next -- instead of running home as a MIXED chunk: its
  *                   SchedReq::ckpt_src is set back (the next plan's entry restores again) and its snapshot pinned once
@@ -791,6 +791,14 @@
  *                   RADIANCE_PP_LONG_BG_HOLD_MS (default 5000) from its first hold, then home as at 1. Why (lq292-stk50's RBG arms,
  *                   read-only): 8 of 65 follow-up turns found no BG lane for the restore and ran it home -- plan -> first token
  *                   749-1,989 ms (mean 1,405) vs 762-768 ms lent. The same restore, rows and cut a later step: rule A.
+ *                   + 4 (tp8 loop P176, lever BGW; 4 / 5 / 6): lever BGH (pp_bg_room + 16777216 x H) never holds a BG lane's ONE whole
+ *                   newcomer whose piece starts past position 0 (StepEntry::ctx_len > 0: a follow-up turn's rest, from a prefix hit or
+ *                   with its restore) for company: that lane plans it at once, as BGC alone; a fresh newcomer (ctx_len 0) is held as
+ *                   before. Why (FINDINGS PREFILL NOTE 12:20 / 12:5x 28.11., mx209-agxkv2 AgentX c32): warm turns are 90 % of AgentX's
+ *                   requests and their BG pass is the TTFT gap (plan -> first token p50 1,586 ms vs the EXL3 pair's 534); BGH held 80 of
+ *                   165 BG newcomers there, 60 of them alone up to 500 ms, while the quick screens' fresh newcomers are what BGH was
+ *                   kept for (c16 +10.5 %, mx153). Which newcomers share a BG pass only: rule B (multi-prompt BG steps are one
+ *                   process's). The BG-steps line counts the plans it let go.
  *   pp_snap_head    scheduler + engine, the two-node LEADER (tp8 loop P70; 123 here, after pp_bg_restore): 1 -- at a cut W(h > 0, t)
  *                   a chunk whose snapshot sits at its END, of a sequence that started from a prefix hit (a follow-up turn: never
  *                   a P28 band / D39 tail band / P41 reverse pass, which need fresh / clean sequences), no longer holds its
@@ -1740,8 +1748,13 @@ int  pp_wait_steal();
 /* tp8 loop P80: pp_wait_steal's values = 0, or D (1 .. 8) + 256 (WSH) and / or + 512 (WSL: the bound shrinks at low load). */
 inline bool pp_wait_steal_ok(int v) { return v == 0 || (v > 0 && (v & 255) >= 1 && (v & 255) <= 8 && (v & ~(255 | 256 | 512)) == 0); }
 /* tp8 loop P67 (pp_bg_restore, lever RBG): the switch once set, else RADIANCE_PP_BG_RESTORE at start (0 = off); read at every plan of
- * a decode lane. */
+ * a decode lane. 0 / 1 / 2: the value's two low bits (+ 4 = lever BGW, pp_bgw). */
 int  pp_bg_restore();
+/* tp8 loop P176 (lever BGW = pp_bg_restore + 4): lever BGH holds no BG lane's lone newcomer whose piece starts past position 0 (a
+ * follow-up turn's rest); read at every plan of a BG lane BGH would hold. */
+bool pp_bgw();
+/* pp_bg_restore's values: 0 / 1 / 2, each + 4 (lever BGW) */
+inline bool pp_bg_restore_ok(int v) { return v >= 0 && v <= 6 && (v & 3) != 3; }
 /* tp8 loop P70 (pp_snap_head): the switch once set, else RADIANCE_PP_SNAP_HEAD at start (0 = off); read at every plan of a lane. */
 int  pp_snap_head();
 /* tp8 loop P82 (pc_keep, lever PCK): the switch once set, else RADIANCE_PC_KEEP at start (0 = today); P = v % 4 (retention:
