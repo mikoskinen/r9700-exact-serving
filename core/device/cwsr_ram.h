@@ -36,8 +36,10 @@ inline bool env_parse(const char* e, bool* bad = nullptr) {
     return false;
 }
 
-/* The private read-write anonymous mappings of a /proc/self/maps text (no path, device 00:00, inode 0), sorted, touching ones
- * joined (the kernel may merge or split VMAs of the same flags, so only addresses are compared). */
+/* The private read-write anonymous mappings of a /proc/self/maps text (no path, device 00:00, inode 0), one range a VMA, sorted.
+ * Touching VMAs stay apart: the thunk's save area is a VMA of its own (madvise DONTFORK sets flags its neighbours lack), and a range
+ * joined with a neighbour would read as mixed SVM attributes; added() compares addresses, so a VMA that grew or split still
+ * yields only its new addresses. */
 inline std::vector<Range> anon_rw(const std::string& maps) {
     std::vector<Range> v;
     size_t p = 0;
@@ -59,15 +61,10 @@ inline std::vector<Range> anon_rw(const std::string& maps) {
         v.push_back(Range{ (uint64_t)lo, (uint64_t)hi });
     }
     std::sort(v.begin(), v.end(), [](const Range& a, const Range& b) { return a.lo < b.lo; });
-    std::vector<Range> j;
-    for (const Range& r : v) {
-        if (!j.empty() && r.lo <= j.back().hi) j.back().hi = std::max(j.back().hi, r.hi);
-        else j.push_back(r);
-    }
-    return j;
+    return v;
 }
 
-/* The addresses in `after` that are not in `before` (both sorted and joined, as anon_rw gives them). */
+/* The addresses in `after` that are not in `before` (both sorted, non-overlapping, as anon_rw gives them; touching is fine). */
 inline std::vector<Range> added(const std::vector<Range>& before, const std::vector<Range>& after) {
     std::vector<Range> out;
     size_t i = 0;

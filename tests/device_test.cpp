@@ -2893,14 +2893,16 @@ TEST(d200_cwr_maps_parse_diff_and_size_rule_pick_only_the_new_2mib_aligned_save_
         "5600000000-5600021000 r-xp 00000000 103:02 1234 /opt/radiance/bin/radiance\n"
         "5600221000-5600442000 rw-p 00000000 00:00 0 [heap]\n"
         "7f0000000000-7f0000200000 rw-p 00000000 00:00 0 \n"
-        "7f0000200000-7f0000400000 rw-p 00000000 00:00 0\n"          /* touches the one above: joined */
+        "7f0000200000-7f0000400000 rw-p 00000000 00:00 0\n"          /* touches the one above: kept apart (its own VMA) */
         "7f1000000000-7f1000100000 rw-s 00000000 00:05 77 /dev/kfd\n"
         "7f2000000000-7f2000800000 ---p 00000000 00:00 0 \n"
         "7f3000000000-7f3000400000 rw-p 00000000 00:00 0 [anon:radiance]\n";
     const std::vector<Range> b = rad::cwr::anon_rw(before);
-    CHECK_EQ(b.size(), (size_t)1);
+    CHECK_EQ(b.size(), (size_t)2);
     CHECK_EQ(b[0].lo, 0x7f0000000000ull);
-    CHECK_EQ(b[0].hi, 0x7f0000400000ull);
+    CHECK_EQ(b[0].hi, 0x7f0000200000ull);
+    CHECK_EQ(b[1].lo, 0x7f0000200000ull);
+    CHECK_EQ(b[1].hi, 0x7f0000400000ull);
     /* after the queue call: the save area (30,765,056 B at a 2 MiB grain), a 256 KiB ring inside the reserved aperture, the old
      * range grown by 1 MiB at its end (merged), a range at the wrong size (8 MiB) and one off the grain */
     const std::string after =
@@ -2925,6 +2927,14 @@ TEST(d200_cwr_maps_parse_diff_and_size_rule_pick_only_the_new_2mib_aligned_save_
     bool grown = false;
     for (const Range& r : n) if (r.lo == 0x7f0000400000ull && r.hi == 0x7f0000500000ull) grown = true;
     CHECK(grown);
+    /* the first queue's sweep (every range): a save area touching an older anonymous VMA is still its own range */
+    const std::vector<Range> sw = rad::cwr::anon_rw(
+        "7f0b00000000-7f0b01d57000 rw-p 00000000 00:00 0 \n"
+        "7f0b01d57000-7f0b02000000 rw-p 00000000 00:00 0 \n");
+    CHECK_EQ(sw.size(), (size_t)2);
+    CHECK(rad::cwr::size_ok(sw[0]));
+    CHECK_EQ(sw[0].bytes(), rad::cwr::expect_bytes(64, 64, 0x60000));
+    CHECK(!rad::cwr::size_ok(sw[1]));
     /* nothing new: no range */
     CHECK(rad::cwr::added(a, a).empty());
     /* a gap reused inside an old span: the reused part is not new, the rest of the new span is */
