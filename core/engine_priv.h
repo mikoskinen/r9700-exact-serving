@@ -77,6 +77,9 @@ struct Engine::Rank {
     /* Lever TFL (tp8 loop P134): the tail units PEL's leave filled in and the body units it dropped for them (swapped back
      * behind the prompt's last tail); both empty otherwise. */
     std::vector<int32_t> tfl_in, tfl_out;
+    /* Lever LRL (tp8 loop P163 (e)): TFL's picks made at the last head's release for the rolled leave's parts (the fill units, the
+     * body units dropped for them); PEL's leave behind the head adds the ones that moved to tfl_in / tfl_out and clears both. */
+    std::vector<int32_t> lrl_fin, lrl_fout;
     /* prefill15 lever PBS (RADIANCE_PP_PRB_STREAM_MIB): the body units this rank's PRB entry left pooled on purpose (1 = left), so the
      * top-ups (FPIE / PIE's adopt, PTU) do not bring them in; cleared at the next entry. */
     std::vector<char> pbs_left;

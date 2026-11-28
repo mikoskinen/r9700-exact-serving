@@ -513,6 +513,8 @@ private:
     /* Lever VHI (tp8 loop P161, fn4 pp_prb_x + 524288, the follower's): entries whose victims' line was printed, and how many with VHI on */
     struct VhiAcc { int64_t entries = 0, on = 0; } vhi_acc_;
     int        prb_bringup();
+    int        prb_bringup_body();
+    void       lrl_bringup();   /* lever LRL (tp8 loop P163 (e)): the leader's cuts, link hold and start line, behind PRB's bring-up */
     int        prb_release(const RadBatch* b, bool switches);
     int        prb_follow(const RadBatch* b, int32_t end, bool keep);
     int        prb_enter(const RadBatch* b, int64_t ahead, int how = 0);   /* how: 0 a head release, 1 PIE's idle entry, 2 PIE's top-up */
@@ -606,6 +608,18 @@ private:
      * at the first release or idle tick after that tail's issue (lane_tail_issue -> prb_tail_issued; the swap's gate orders
      * its copies behind the tail's kernels) once the leave's copy line is read, at the next entry, or 3 s idle after it. */
     bool       tfl_on_ = false;
+    /* Lever TFL's picks for one rank (prb_leave's fill, lever LRL's arm); returns the tail candidates' count */
+    int64_t    tfl_cands(Rank& r, int32_t nl, std::vector<int32_t>* fin, std::vector<int32_t>* fout);
+    /* Lever LRL (tp8 loop P163 (e), PREFILL round 128, prb_pie.h lrl_on; fn4 pp_prb_x + 33554432 on the leader): PEL's leave + TFL's fill
+     * rolled under the prompt's last head -- lane_head arms each rank's mover with the leave's parts at RADIANCE_PP_LRL_CUTS before the
+     * ranks issue the head (lrl_arm_head) and takes their results behind it (lrl_disarm_head); the cuts (parsed at start), whether
+     * the head's collectives take the link hold (RADIANCE_PP_LRL_HOLD, default on), the run's counts (the LRL line). */
+    std::vector<int32_t> lrl_cuts_;
+    bool       lrl_hold_ = true;
+    bool       lrl_armed_ = false;
+    struct LrlAcc { int64_t heads = 0, parts = 0, fired = 0, dropped = 0, placed = 0, bytes = 0, skipped = 0; } lrl_acc_;
+    int        lrl_arm_head(const RadBatch* b, int band, int rband, bool snaph);
+    int        lrl_disarm_head(const RadBatch* b);
     int        tfl_step_ = -1;            /* the step whose tail issue swaps the fill back; -1 = no fill out */
     uint64_t   tfl_ns_ = 0;               /* when the fill went out (an idle tick 3 s later swaps it back: an aborted prompt) */
     bool       tfl_tail_ = false;         /* that step's tail is issued: the next release / idle tick swaps the fill back */

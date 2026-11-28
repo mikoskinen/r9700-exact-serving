@@ -297,6 +297,12 @@ public:
     int  prb_flush_deferred(int why) override { return pfr_pending_ && pfr_flush_ ? pfr_flush_(why) : 0; }
     void pfr_set(std::function<int(int)> f) { pfr_flush_ = std::move(f); }
     void pfr_pending(bool on) { pfr_pending_ = on; }
+    /* Lever LRL (residency.h): the owning mover installs the part trigger and raises / clears the flag (Mover::lrl_arm / lrl_disarm). */
+    bool    lrl_armed() const override { return lrl_armed_; }
+    int64_t lrl_next_op() const override { return lrl_armed_ ? lrl_next_op_ : -1; }
+    int     lrl_at_op(rad_op h) override { return lrl_armed_ && lrl_fire_ ? lrl_fire_(h) : 0; }
+    void    lrl_set(std::function<int(rad_op)> f) { lrl_fire_ = std::move(f); }
+    void    lrl_arm_flag(bool on, int64_t next_op = -1) { lrl_armed_ = on; lrl_next_op_ = on ? next_op : -1; }
 
     void stable_record(RadEvent e) {
         if (!e) return;
@@ -321,6 +327,9 @@ private:
     uint64_t                stable_serial_ = 1;
     bool                    pfr_pending_ = false;   /* lever PFR: a deferred swap's copies not issued yet */
     std::function<int(int)> pfr_flush_;
+    bool                    lrl_armed_ = false;     /* lever LRL: a rolled leave's parts armed for the pass being issued */
+    int64_t                 lrl_next_op_ = -1;
+    std::function<int(rad_op)> lrl_fire_;
 };
 
 /* ------------------------------------------------------------------ configuration */
@@ -808,6 +817,22 @@ public:
     struct PfrStats { int64_t deferred = 0, at_read = 0, at_pass_end = 0, at_other = 0, bytes = 0; };
     const PfrStats& pfr_stats() const { return pfr_stats_; }
     bool     prb_copy_pfr() const { return prb_t_pfr_; }   /* the swap prb_copy_time reads was deferred (lever PFR) */
+    /* Lever LRL (tp8 loop P163 (e), PREFILL round 128; core/place/prb_pie.h): the leader's rolled leave under the prompt's last head.
+     * lrl_arm (the engine thread, the rank parked, before the head's release): `parts` in op order, each the units it drops and the
+     * op it fires at; `back` = every unit the leave restores (PRB's victims and TFL's fill units), lowest layer first; `heat` the
+     * rank's heat engine (prompt_swap's). lrl_fire (the rank thread inside the pass, from Residency::lrl_at_op): every part whose op
+     * <= h not fired yet runs prompt_swap(the units of `back` still pooled, the part's units) -- its gate behind what the rank issued
+     * so far; the part's counts are kept. 1 = the residency changed (the run phase syncs before the op), 0 = nothing fired.
+     * lrl_disarm (the engine thread, the rank parked again): the flag down, the parts handed back with their counts (fired or not).
+     * lrl_lead: the card ms from the first fired part's gate (a mark on the compute stream) to the next timed swap's gate, read with
+     * that swap's prb_copy_time (-1: none / not timed). */
+    /* `trig` (sorted): the ops that may fire the part -- the first uses of the later head layers' units at or past `op` (empty: any
+     * op >= `op`), so an op issued out of its program order (no routed read of a later layer) never fires a part early */
+    struct LrlPart { int32_t cut = 0, op = 0; std::vector<int32_t> drop, trig; bool fired = false; int64_t dropped = 0, placed = 0, bytes = 0; };
+    int      lrl_arm(std::vector<LrlPart> parts, std::vector<int32_t> back, HeatEngine* heat);
+    int      lrl_fire(rad_op h);
+    void     lrl_disarm(std::vector<LrlPart>* parts);
+    float    lrl_lead() const { return lrl_lead_; }
     void     prb_own_stream(bool on) { prb_own_ = on; }
     bool     prb_own_stream() const { return prb_own_; }
     RadStream prb_swap_stream() const { return prb_stream_; }   /* null until a PSS swap made it */
@@ -1201,6 +1226,13 @@ private:
     int64_t               tk_keep_bytes_ = 0;
     struct PrbLayerEv { RadEvent ev = nullptr; bool live = false, pend = false; std::vector<int32_t> units; };
     /* Lever PFR: a deferred swap's copy lists, in order, each with its layer's event (prb_ev_ index) */
+    std::vector<LrlPart>  lrl_parts_;            /* lever LRL: the armed parts, in op order */
+    std::vector<int32_t>  lrl_back_;             /* lever LRL: the units the leave restores, lowest layer first */
+    HeatEngine*           lrl_heat_ = nullptr;
+    size_t                lrl_next_ = 0;
+    RadEvent              lrl_g0_ = nullptr;     /* lever LRL: a mark on the compute stream at the first fired part's gate */
+    bool                  lrl_g0_live_ = false;
+    float                 lrl_lead_ = -1.0f;
     struct PrbPendList { int32_t layer = -1; std::vector<RadCopySeg> segs; size_t ev = 0; };
     std::vector<PrbPendList> prb_pend_;
     int64_t               prb_pend_bytes_ = 0;

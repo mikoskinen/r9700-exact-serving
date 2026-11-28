@@ -1042,8 +1042,13 @@ int Engine::lane_head(int lane, const RadBatch* b) {
                      "heads so far (%lld rows)", b->step, (long long)b->n_tok, cfg_.pp_cut_h, (int)hle_end,
                      prb_end_ == INT32_MAX ? "none" : std::to_string(prb_end_).c_str(), (long long)hle_n_, (long long)hle_rows_);
     }
+    /* lever LRL (tp8 loop P163 (e)): the prompt's last head rolls PEL's leave -- each rank's mover armed with the leave's parts */
+    if (prb_mode_)
+        if (const int la = lrl_arm_head(b, band, rband, snaph); la < 0) return la;
     barrier_->arrive_and_wait();      /* release the ranks */
     barrier_->arrive_and_wait();      /* and wait for them */
+    if (prb_mode_)   /* lever LRL: the parts' results; PRB's lists without what they moved (PEL's leave below takes the rest) */
+        if (const int ld = lrl_disarm_head(b); ld < 0) return ld;
     if (hle_end != prb_end_)
         for (auto& r : ranks_) r->stager.set_layer_end(prb_end_);   /* lever HLE: PSK's end for any pass before the next release */
     if (sai && lane >= 0 && lane < RAD_PP_MAX_LANES) pph_issued_ns_[lane] = rad_mono_ns();   /* tp8 loop D91: D60's 'issued' */

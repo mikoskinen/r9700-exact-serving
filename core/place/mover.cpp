@@ -100,6 +100,7 @@ Mover::~Mover() {
     }
     if (prb_t1_) rad_event_destroy(prb_t1_);
     if (prb_tg_) rad_event_destroy(prb_tg_);   /* PREFILL r116 */
+    if (lrl_g0_) rad_event_destroy(lrl_g0_);   /* lever LRL */
     for (ClassPools& c : pools_)
         if (c.park_base) rad_dev_free(c.park_base, RAD_MEM_HOST_PINNED);
     /* Lever DL's host copies are always the mover's own (outside the budget). */
@@ -2553,8 +2554,71 @@ int Mover::prb_copy_time(float* ms, int64_t* bytes, float* start) {
     float g = 0.0f;
     if (start && prb_tg_live_ && prb_tg_ && rad_event_query(prb_tg_) == 1 && rad_event_elapsed_ms(prb_tg_, prb_t0_, &g) == 0)
         *start = g < 0.0f ? 0.0f : g;
+    /* Lever LRL: the first fired part's gate mark -> this swap's gate mark (both on the compute stream) */
+    lrl_lead_ = -1.0f;
+    float lg = 0.0f;
+    if (lrl_g0_live_ && prb_tg_live_ && lrl_g0_ && prb_tg_ && rad_event_query(lrl_g0_) == 1 && rad_event_query(prb_tg_) == 1 &&
+        rad_event_elapsed_ms(lrl_g0_, prb_tg_, &lg) == 0)
+        lrl_lead_ = lg < 0.0f ? 0.0f : lg;
+    lrl_g0_live_ = false;
     prb_tg_live_ = false;
     return 1;
+}
+
+/* Lever LRL (tp8 loop P163 (e), mover.h): the rolled leave's parts. */
+int Mover::lrl_arm(std::vector<LrlPart> parts, std::vector<int32_t> back, HeatEngine* heat) {
+    lrl_parts_ = std::move(parts);
+    lrl_back_ = std::move(back);
+    lrl_heat_ = heat;
+    lrl_next_ = 0;
+    lrl_g0_live_ = false;
+    if (lrl_parts_.empty()) {
+        res_.lrl_arm_flag(false);
+        return RAD_OK;
+    }
+    res_.lrl_set([this](rad_op h) { return lrl_fire(h); });
+    res_.lrl_arm_flag(true, lrl_parts_.front().op);
+    return RAD_OK;
+}
+
+int Mover::lrl_fire(rad_op h) {
+    int changed = 0;
+    while (lrl_next_ < lrl_parts_.size() && (int64_t)lrl_parts_[lrl_next_].op <= (int64_t)h) {
+        const LrlPart& n = lrl_parts_[lrl_next_];
+        if (!n.trig.empty() && !std::binary_search(n.trig.begin(), n.trig.end(), (int32_t)h)) break;
+        LrlPart& p = lrl_parts_[lrl_next_++];
+        prb_settle();
+        std::vector<int32_t> in;
+        in.reserve(lrl_back_.size());
+        for (int32_t u : lrl_back_) if (prb_pooled(u)) in.push_back(u);
+        lrl_back_.swap(in);
+        if (!lrl_g0_live_ && compute_) {   /* the first fired part: a mark at its gate (timing only) */
+            if (!lrl_g0_ && rad_event_create_local(&lrl_g0_) < 0) lrl_g0_ = nullptr;
+            lrl_g0_live_ = lrl_g0_ && rad_event_record(lrl_g0_, compute_) >= 0;
+        }
+        std::vector<int32_t> was;   /* the part's units on the card now (a busy or already pooled one stays as it is) */
+        for (int32_t u : p.drop) if (prb_resident(u)) was.push_back(u);
+        int64_t placed = 0, bytes = 0;
+        RAD_TRY(prompt_swap(lrl_back_, p.drop, lrl_heat_, &placed, &bytes));
+        p.fired = true;
+        p.placed = placed;
+        p.bytes = bytes;
+        p.dropped = 0;
+        for (int32_t u : was) if (prb_pooled(u)) ++p.dropped;
+        changed = 1;
+    }
+    if (lrl_next_ >= lrl_parts_.size()) res_.lrl_arm_flag(false);
+    else res_.lrl_arm_flag(true, lrl_parts_[lrl_next_].op);
+    return changed;
+}
+
+void Mover::lrl_disarm(std::vector<LrlPart>* parts) {
+    res_.lrl_arm_flag(false);
+    if (parts) *parts = std::move(lrl_parts_);
+    lrl_parts_.clear();
+    lrl_back_.clear();
+    lrl_heat_ = nullptr;
+    lrl_next_ = 0;
 }
 
 void Mover::prb_settle() {

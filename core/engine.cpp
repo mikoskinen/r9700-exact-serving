@@ -5020,6 +5020,36 @@ static int64_t prb_env_i64(const char* name, int64_t dflt) {
 }
 
 int Engine::prb_bringup() {
+    const int rc = prb_bringup_body();
+    if (rc >= 0) lrl_bringup();
+    return rc;
+}
+
+/* Lever LRL (tp8 loop P163 (e), PREFILL round 128): the rolled leave's cuts and the link hold (the two-node leader's; fn4 pp_prb_x +
+ * 33554432), one start line, after PRB's bring-up decided whether PRB holds a body at all */
+void Engine::lrl_bringup() {
+    lrl_cuts_.clear();
+    if (!pp_leader()) return;
+    const char* lc = std::getenv("RADIANCE_PP_LRL_CUTS");
+    lrl_cuts_ = lrl_cuts(lc, cfg_.pp_cut_h > 0 ? (int32_t)cfg_.pp_cut_h : 0);
+    const char* lh = std::getenv("RADIANCE_PP_LRL_HOLD");
+    lrl_hold_ = !(lh && !std::strcmp(lh, "0"));
+    std::string cuts;
+    for (int32_t c : lrl_cuts_) cuts += fmt("%s%d", cuts.empty() ? "" : ",", (int)c);
+    if (lc && *lc && lrl_cuts_.empty())
+        RAD_WARN("RADIANCE_PP_LRL_CUTS=%s: no cut inside (0, %d) (a comma list of layers 1 .. 255): lever LRL rolls nothing", lc,
+                 (int)cfg_.pp_cut_h);
+    RAD_INFO("lever LRL (tp8 loop P163 (e)): %s; with it the prompt's last head (the one PEL leaves behind) rolls that leave at "
+             "cuts %s (RADIANCE_PP_LRL_CUTS): behind each cut's layers, at the first op past their last use, every rank swaps "
+             "their body units out and PRB's victims + TFL's fill units (lowest layer first) into their slots, gated behind what "
+             "it issued; %s%s",
+             lrl_on(true, fn4::pp_prb_x()) ? "on (pp_prb_x + 33554432)" : "off unless fn4 pp_prb_x + 33554432 is set",
+             cuts.empty() ? "none" : cuts.c_str(),
+             lrl_hold_ ? "the head's collectives take the link hold (RADIANCE_PP_LRL_HOLD=0: not)" : "no link hold (RADIANCE_PP_LRL_HOLD=0)",
+             prb_mode_ ? "" : "; lever PRB holds no body at this start (RADIANCE_PP_PRB): nothing to roll");
+}
+
+int Engine::prb_bringup_body() {
     prb_mode_ = 0;
     const char* e = std::getenv("RADIANCE_PP_PRB");
     if (!e || !*e || !std::strcmp(e, "0")) return RAD_OK;
@@ -5174,6 +5204,11 @@ void Engine::prb_copy_line() {
                                 (long long)pf.deferred, (long long)pf.at_read, (long long)pf.at_pass_end, (long long)pf.at_other).c_str()
                           : "");
     }
+    /* lever LRL (tp8 loop P163 (e)): the rolled parts' first gate before this swap's (the fill's start under the head) */
+    const float lead = r0.mover.lrl_lead();
+    if (lead >= 0.0f && std::strlen(st) + 96 < sizeof st)
+        std::snprintf(st + std::strlen(st), sizeof st - std::strlen(st), "; lever LRL: the first rolled part's gate %.1f ms before it",
+                      (double)lead);
     RAD_INFO("lever PRB: the %s's copies on rank 0's card: %.1f ms for %s = %.1f GB/s%s (tp8 loop P132)", prb_copy_what_, (double)ms,
              humanb(bytes).c_str(), ms > 0.0f ? (double)bytes / ((double)ms * 1e6) : 0.0, st);
     prb_copy_what_ = nullptr;
@@ -5791,6 +5826,149 @@ int Engine::prb_leave_part(int32_t lo, int32_t hi, const char* why) {
     return RAD_OK;
 }
 
+/* Lever TFL's picks for one rank (prb_leave's fill; lever LRL's arm at the last head's release): the units of layers >= prb_layers_
+ * still pooled that are not PRB's victims or entries, each against one of its class's coldest resident body units (tfl_pick).
+ * Returns the tail candidates' count. The rank parked, its device current. */
+int64_t Engine::tfl_cands(Rank& r, int32_t nl, std::vector<int32_t>* fin, std::vector<int32_t>* fout) {
+    const Plan& P = r.plan;
+    std::vector<char> mark(P.units.size(), 0);
+    for (int32_t u : r.prb_out) mark[(size_t)u] = 1;
+    for (int32_t u : r.prb_in) mark[(size_t)u] = 1;
+    std::vector<TflCand> tail, body;
+    for (int32_t u = 0; u < (int32_t)P.units.size(); ++u) {
+        const MoveUnit& mu = P.units[(size_t)u];
+        if (mu.expert < 0 || mu.draft_head || !mu.movable || mu.layer < 0 || mu.layer >= nl || mark[(size_t)u]) continue;
+        if (r.heat.busy(u)) continue;
+        if (mu.layer >= prb_layers_) {
+            if (r.mover.prb_pooled(u)) tail.push_back(TflCand{ u, mu.slab_class, mu.layer, 0.0f });
+        } else if (!r.heat.pinned(u) && r.mover.prb_resident(u)) {
+            body.push_back(TflCand{ u, mu.slab_class, mu.layer, r.heat.heat(u) });
+        }
+    }
+    const int64_t n = (int64_t)tail.size();
+    tfl_pick(std::move(tail), std::move(body), fin, fout);
+    return n;
+}
+
+/* Lever LRL (tp8 loop P163 (e), PREFILL round 128; prb_pie.h): at the prompt's last head (the head PEL leaves behind), before the
+ * ranks issue it -- each rank's mover gets the parts of its leave at RADIANCE_PP_LRL_CUTS: part k drops the units of layers
+ * [cut_{k-1}, cut_k) the leave drops (PRB's entries, TFL's picks) and fires on the rank's thread at the first op past their last
+ * use; the victims and the fill units (lowest layer first) take the freed slots. PEL's leave behind the head takes the rest.
+ * Every rank parked. */
+int Engine::lrl_arm_head(const RadBatch* b, int band, int rband, bool snaph) {
+    lrl_armed_ = false;
+    if (pp_follower() || !prb_mode_ || !b || ranks_.empty()) return RAD_OK;
+    const int x = fn4::pp_prb_x();
+    if (!lrl_on(true, x) || lrl_cuts_.empty()) return RAD_OK;
+    const bool pel = pel_on_ || (x & 8) != 0;
+    if (!pel_leaves_at_head(pel, prb_on_, b->draft_pass, prb_exit_step_, b->step)) return RAD_OK;
+    if (band > 0 || rband > 0 || snaph) {   /* a band / reverse head or one that saves a snapshot runs PEL's leave whole */
+        ++lrl_acc_.skipped;
+        return RAD_OK;
+    }
+    const bool fill = tfl_on_ || (x & 16) != 0;
+    const int32_t nl = meta_.n_layers > 0 ? (int32_t)meta_.n_layers : INT32_MAX;
+    const int32_t h = cfg_.pp_cut_h > 0 ? (int32_t)cfg_.pp_cut_h : INT32_MAX;
+    int64_t parts = 0;
+    for (auto& rp : ranks_) {
+        Rank& r = *rp;
+        if (rad_dev_set(r.device) < 0) return RAD_E_DEVICE;
+        r.mover.prb_settle();
+        const Plan& P = r.plan;
+        std::vector<int32_t> fin, fout;
+        if (fill) (void)tfl_cands(r, nl, &fin, &fout);
+        std::vector<LrlUnit> du;
+        for (const std::vector<int32_t>* v : { &r.prb_in, &fout })
+            for (int32_t u : *v) {
+                const MoveUnit& mu = P.units[(size_t)u];
+                if (mu.layer >= 0 && mu.layer < h && mu.last_use_op >= 0) du.push_back(LrlUnit{ u, mu.layer, mu.last_use_op });
+            }
+        std::vector<Mover::LrlPart> mp;
+        for (LrlPartPlan& p : lrl_plan(du, lrl_cuts_)) {
+            Mover::LrlPart q;
+            q.cut = p.cut;
+            q.op = p.op;
+            q.drop = std::move(p.units);
+            /* the part fires only at a routed read of a later head layer (at or past its op) */
+            for (int32_t u = 0; u < (int32_t)P.units.size(); ++u) {
+                const MoveUnit& mu = P.units[(size_t)u];
+                if (mu.expert >= 0 && mu.layer >= p.cut && mu.layer < h && mu.first_use_op >= q.op) q.trig.push_back(mu.first_use_op);
+            }
+            std::sort(q.trig.begin(), q.trig.end());
+            q.trig.erase(std::unique(q.trig.begin(), q.trig.end()), q.trig.end());
+            if (q.trig.empty()) continue;   /* no later head layer reads a unit: the leave behind the head takes this part */
+            mp.push_back(std::move(q));
+        }
+        std::vector<int32_t> back = r.prb_out;
+        back.insert(back.end(), fin.begin(), fin.end());
+        std::stable_sort(back.begin(), back.end(), [&](int32_t a, int32_t c) {
+            return P.units[(size_t)a].layer < P.units[(size_t)c].layer;
+        });
+        r.lrl_fin = std::move(fin);
+        r.lrl_fout = std::move(fout);
+        const bool any = !mp.empty();
+        parts += (int64_t)mp.size();
+        r.mover.prb_own_stream(prb_pss());   /* lever PSS (R116), as the leave's swap */
+        RAD_TRY(r.mover.lrl_arm(std::move(mp), std::move(back), &r.heat));
+        if (any && lrl_hold_) r.ctx.set_link_hold_next(true);   /* lever FLH's hold: the head's collectives pause the parts' copies */
+    }
+    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    lrl_armed_ = parts > 0;
+    return RAD_OK;
+}
+
+/* Lever LRL: behind the last head's issue (every rank parked again) -- the parts' results, PRB's lists without what they moved
+ * (PEL's leave then takes the rest), one line. */
+int Engine::lrl_disarm_head(const RadBatch* b) {
+    if (!lrl_armed_) return RAD_OK;
+    lrl_armed_ = false;
+    int64_t parts = 0, fired = 0, dropped = 0, placed = 0, bytes = 0;
+    std::string p0;
+    for (auto& rp : ranks_) {
+        Rank& r = *rp;
+        if (rad_dev_set(r.device) < 0) return RAD_E_DEVICE;
+        std::vector<Mover::LrlPart> mp;
+        r.mover.lrl_disarm(&mp);
+        const bool first = rp.get() == ranks_[0].get();
+        for (const Mover::LrlPart& p : mp) {
+            ++parts;
+            if (first)
+                p0 += fmt("%s[< %d at op %d: %s]", p0.empty() ? "" : " ", (int)p.cut, (int)p.op,
+                          p.fired ? fmt("%lld out / %lld in, %s", (long long)p.dropped, (long long)p.placed, humanb(p.bytes).c_str()).c_str()
+                                  : "not fired");
+            if (!p.fired) continue;
+            ++fired;
+            dropped += p.dropped;
+            placed += p.placed;
+            bytes += p.bytes;
+        }
+        std::vector<int32_t> in, out;
+        for (int32_t u : r.prb_in) if (!r.mover.prb_pooled(u)) in.push_back(u);   /* not dropped (or busy): the leave takes it */
+        for (int32_t u : r.prb_out) if (r.mover.prb_pooled(u)) out.push_back(u);   /* not back yet */
+        r.prb_in.swap(in);
+        r.prb_out.swap(out);
+    }
+    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    ++lrl_acc_.heads;
+    lrl_acc_.parts += parts;
+    lrl_acc_.fired += fired;
+    lrl_acc_.dropped += dropped;
+    lrl_acc_.placed += placed;
+    lrl_acc_.bytes += bytes;
+    if (lrl_acc_.heads <= 8 || lrl_acc_.heads % 64 == 0) {
+        std::string cuts;
+        for (int32_t c : lrl_cuts_) cuts += fmt("%s%d", cuts.empty() ? "" : ",", (int)c);
+        RAD_INFO("lever LRL (pp_prb_x + 33554432, tp8 loop P163): step %d's last head rolled PEL's leave in %lld of %lld parts at cuts %s "
+                 "(rank 0: %s); over all ranks %lld body units out, %lld units in (%s) under the head; the leave behind it takes the "
+                 "rest; so far %lld heads, %lld of %lld parts fired, %s, %lld heads left whole (band / reverse / snapshot)%s",
+                 b ? b->step : -1, (long long)fired, (long long)parts, cuts.c_str(), p0.empty() ? "no part" : p0.c_str(),
+                 (long long)dropped, (long long)placed, humanb(bytes).c_str(), (long long)lrl_acc_.heads, (long long)lrl_acc_.fired,
+                 (long long)lrl_acc_.parts, humanb(lrl_acc_.bytes).c_str(), (long long)lrl_acc_.skipped,
+                 lrl_hold_ ? "; the head's collectives held the link" : "");
+    }
+    return RAD_OK;
+}
+
 int Engine::prb_leave(const char* why, int fill_step) {
     if (!prb_on_) return RAD_OK;
     const uint64_t t0 = rad_mono_ns();
@@ -5816,22 +5994,7 @@ int Engine::prb_leave(const char* why, int fill_step) {
          * coldest resident body units that the leave keeps (tfl_pick); one swap, so every layer's copies go in layer order. */
         std::vector<int32_t> fin, fout;
         if (fill) {
-            std::vector<char> mark(P.units.size(), 0);
-            for (int32_t u : r.prb_out) mark[(size_t)u] = 1;
-            for (int32_t u : r.prb_in) mark[(size_t)u] = 1;
-            std::vector<TflCand> tail, body;
-            for (int32_t u = 0; u < (int32_t)P.units.size(); ++u) {
-                const MoveUnit& mu = P.units[(size_t)u];
-                if (mu.expert < 0 || mu.draft_head || !mu.movable || mu.layer < 0 || mu.layer >= nl || mark[(size_t)u]) continue;
-                if (r.heat.busy(u)) continue;
-                if (mu.layer >= prb_layers_) {
-                    if (r.mover.prb_pooled(u)) tail.push_back(TflCand{ u, mu.slab_class, mu.layer, 0.0f });
-                } else if (!r.heat.pinned(u) && r.mover.prb_resident(u)) {
-                    body.push_back(TflCand{ u, mu.slab_class, mu.layer, r.heat.heat(u) });
-                }
-            }
-            n_fcand += (int64_t)tail.size();
-            tfl_pick(std::move(tail), std::move(body), &fin, &fout);
+            n_fcand += tfl_cands(r, nl, &fin, &fout);
             back.insert(back.end(), fin.begin(), fin.end());
             drop.insert(drop.end(), fout.begin(), fout.end());
         }
@@ -5850,11 +6013,20 @@ int Engine::prb_leave(const char* why, int fill_step) {
         if (fill) {
             r.tfl_in.clear();
             r.tfl_out.clear();
-            for (int32_t u : fin) if (r.mover.prb_resident(u)) r.tfl_in.push_back(u);
-            for (int32_t u : fout) if (r.mover.prb_pooled(u)) r.tfl_out.push_back(u);
+            /* lever LRL (tp8 loop P163 (e)): the rolled parts' fill units and the body units they dropped for them first (their
+             * picks at the head's release; a unit this leave picked again is counted once) */
+            std::vector<char> seen(r.lrl_fin.empty() && r.lrl_fout.empty() ? 0 : P.units.size(), 0);
+            for (const std::vector<int32_t>* v : { &r.lrl_fin, &fin })
+                for (int32_t u : *v)
+                    if (r.mover.prb_resident(u) && (seen.empty() || !seen[(size_t)u]++)) r.tfl_in.push_back(u);
+            for (const std::vector<int32_t>* v : { &r.lrl_fout, &fout })
+                for (int32_t u : *v)
+                    if (r.mover.prb_pooled(u) && (seen.empty() || !seen[(size_t)u]++)) r.tfl_out.push_back(u);
             n_fill += (int64_t)r.tfl_in.size();
             n_fout += (int64_t)r.tfl_out.size();
         }
+        r.lrl_fin.clear();
+        r.lrl_fout.clear();
     }
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
     const uint64_t now = rad_mono_ns();

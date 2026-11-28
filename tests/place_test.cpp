@@ -10550,6 +10550,178 @@ TEST(lever_bvd_holds_the_band_victims_slots_and_the_leave_behind_the_pass_restor
     }
 }
 
+/* Lever LRL (tp8 loop P163 (e), PREFILL round 128; prb_pie.h): the leader's PEL leave rolled under the prompt's last head -- the bit,
+ * the cuts' parse, the parts' plan (units by layer, the op one past their last use), and on a PRB rig the mover's parts firing from
+ * the run phase's hook (Residency::lrl_at_op) only at their op: a part's units leave by address, the victims come back lowest layer
+ * first into their slots, every unit's bytes where its table says, the slots disjoint, and the leave behind the head restores the
+ * residency the entry found (the same as one leave). */
+TEST(lever_lrl_rolls_the_leaders_leave_under_its_last_head_at_the_first_op_past_each_parts_last_use) {
+    CHECK_EQ(rad::kPrbXLrl, 33554432);
+    CHECK(!rad::lrl_on(true, 0));
+    CHECK(!rad::lrl_on(true, -1));
+    CHECK(!rad::lrl_on(true, 33554431));
+    CHECK(!rad::lrl_on(true, 23041915));                     /* milestone 10's prefill bits: today's leave */
+    CHECK(rad::lrl_on(true, 33554432));
+    CHECK(rad::lrl_on(true, 56596347));                      /* + LRL */
+    CHECK(!rad::lrl_on(false, 56596347));                    /* a follower ignores it */
+    CHECK(!rad::bvd_on(true, 33554432));                     /* no other lever's bit */
+    CHECK_EQ(rad::fel_mode(0, 33554432), 0);
+    CHECK(rad::lrl_cuts(nullptr, 10) == (std::vector<int32_t>{ 2, 5 }));   /* the default */
+    CHECK(rad::lrl_cuts("", 10) == (std::vector<int32_t>{ 2, 5 }));
+    CHECK(rad::lrl_cuts("3", 10) == (std::vector<int32_t>{ 3 }));
+    CHECK(rad::lrl_cuts("7,3,3", 10) == (std::vector<int32_t>{ 3, 7 }));
+    CHECK(rad::lrl_cuts("1,9,10,12", 10) == (std::vector<int32_t>{ 1, 9 }));   /* only inside (0, h) */
+    CHECK(rad::lrl_cuts("2,5", 3) == (std::vector<int32_t>{ 2 }));
+    CHECK(rad::lrl_cuts("2,5", 2).empty());
+    CHECK(rad::lrl_cuts("2,5", 0).empty());
+    CHECK(rad::lrl_cuts("0", 10).empty());                   /* a bad entry: no cut at all */
+    CHECK(rad::lrl_cuts("2,x", 10).empty());
+    CHECK(rad::lrl_cuts("2;5", 10).empty());
+    CHECK(rad::lrl_cuts("256", 10).empty());
+    {   /* lrl_plan: part k = layers [cut_{k-1}, cut_k), op = one past the part's last use, never below an earlier part's */
+        const std::vector<rad::LrlUnit> du = { { 10, 0, 3 }, { 11, 1, 7 }, { 12, 1, 6 }, { 13, 2, 9 }, { 14, 4, 15 }, { 15, 5, 17 },
+                                               { 16, 9, 30 }, { 17, 3, 12 } };
+        const std::vector<rad::LrlPartPlan> p = rad::lrl_plan(du, { 2, 5 });
+        REQUIRE(p.size() == 2);
+        CHECK(p[0].units == (std::vector<int32_t>{ 10, 11, 12 }));
+        CHECK_EQ(p[0].lo, 0);
+        CHECK_EQ(p[0].cut, 2);
+        CHECK_EQ(p[0].op, 8);
+        CHECK(p[1].units == (std::vector<int32_t>{ 13, 14, 17 }));
+        CHECK_EQ(p[1].lo, 2);
+        CHECK_EQ(p[1].cut, 5);
+        CHECK_EQ(p[1].op, 16);                               /* layers 5 and 9 stay for the leave behind the head */
+        const std::vector<rad::LrlPartPlan> q = rad::lrl_plan(du, { 1, 2, 3, 4 });   /* an empty part (layer 3 has unit 17) */
+        REQUIRE(q.size() == 4);
+        CHECK(q[0].units == (std::vector<int32_t>{ 10 }));
+        CHECK(q[1].units == (std::vector<int32_t>{ 11, 12 }));
+        CHECK(q[2].units == (std::vector<int32_t>{ 13 }));
+        CHECK(q[3].units == (std::vector<int32_t>{ 17 }));
+        CHECK_EQ(q[2].op, 10);
+        CHECK_EQ(q[3].op, 13);
+        const std::vector<rad::LrlUnit> late = { { 20, 0, 40 }, { 21, 1, 5 } };   /* a later part never fires before an earlier one */
+        const std::vector<rad::LrlPartPlan> o = rad::lrl_plan(late, { 1, 2 });
+        REQUIRE(o.size() == 2);
+        CHECK_EQ(o[0].op, 41);
+        CHECK_EQ(o[1].op, 41);
+        CHECK(rad::lrl_plan(du, {}).empty());
+        CHECK(rad::lrl_plan({}, { 2, 5 }).empty());
+        CHECK(rad::lrl_plan({ { 30, 7, 3 } }, { 2, 5 }).empty());   /* nothing below the cuts */
+    }
+    /* The mover on a PRB rig: layers 0-1 the body (h = 2, one cut at 1), 2-3 the tail; the entry swaps the body in against tail
+     * victims; the last head's part drops layer 0's body units at the first op past their last use. */
+    for (int rep = 0; rep < 6; ++rep) {
+        PrbRig r;
+        REQUIRE(r.plan.dynamic);
+        CHECK_OK(r.build());
+        REQUIRE(r.m.prb_keep());
+        const std::vector<uint8_t> before = r.resident();
+        std::vector<int32_t> body, vic;
+        for (int32_t u : r.units) {
+            const MoveUnit& mu = r.plan.units[(size_t)u];
+            if (mu.layer < 2 && r.m.prb_pooled(u)) body.push_back(u);
+            if (mu.layer >= 2 && r.m.prb_resident(u)) vic.push_back(u);
+        }
+        if (rep & 1) std::reverse(vic.begin(), vic.end());   /* victims in any order: the parts restore them by layer */
+        const size_t n = std::min(body.size(), vic.size());
+        REQUIRE(n >= 4);
+        body.resize(n);
+        vic.resize(n);
+        int64_t placed = 0, bytes = 0;
+        CHECK_OK(r.m.prompt_swap(body, vic, &r.h, &placed, &bytes));   /* PRB's entry */
+        CHECK_EQ(placed, (int64_t)n);
+        std::vector<int32_t> prb_in, prb_out;
+        for (int32_t u : body) if (r.m.prb_resident(u)) prb_in.push_back(u);
+        for (int32_t u : vic) if (r.m.prb_pooled(u)) prb_out.push_back(u);
+        std::vector<rad::LrlUnit> du;
+        int32_t l0 = 0;
+        for (int32_t u : prb_in) {
+            const MoveUnit& mu = r.plan.units[(size_t)u];
+            du.push_back(rad::LrlUnit{ u, mu.layer, mu.last_use_op });
+            if (mu.layer == 0) ++l0;
+        }
+        REQUIRE(l0 > 0);
+        REQUIRE(l0 < (int32_t)prb_in.size());
+        std::vector<rad::LrlPartPlan> pl = rad::lrl_plan(du, rad::lrl_cuts("1", 2));
+        REQUIRE(pl.size() == 1);
+        std::vector<Mover::LrlPart> mp(1);
+        mp[0].cut = pl[0].cut;
+        mp[0].op = pl[0].op;
+        mp[0].drop = pl[0].units;
+        const int32_t at = pl[0].op;
+        for (int32_t u : mp[0].drop) CHECK(r.plan.units[(size_t)u].last_use_op < at);
+        std::vector<int32_t> back = prb_out;
+        std::stable_sort(back.begin(), back.end(), [&](int32_t a, int32_t c) {
+            return r.plan.units[(size_t)a].layer < r.plan.units[(size_t)c].layer;
+        });
+        ResidencyTable* res = r.m.residency();
+        CHECK(!res->lrl_armed());
+        CHECK_EQ(res->lrl_next_op(), -1);
+        CHECK_OK(r.m.lrl_arm(mp, back, &r.h));
+        CHECK(res->lrl_armed());
+        CHECK_EQ(res->lrl_next_op(), (int64_t)at);
+        r.work.run(r.compute);   /* the head's layers before the part, on the compute stream */
+        if (at > 0) CHECK_EQ(res->lrl_at_op((rad_op)(at - 1)), 0);   /* before its op: nothing */
+        for (int32_t u : prb_in) CHECK(r.m.prb_resident(u));
+        CHECK(res->lrl_armed());
+        const bool trig = rep >= 3;   /* reps 3-5: the part may fire only at a later routed read, op at + 1 */
+        if (trig) {
+            std::vector<Mover::LrlPart> tp;
+            r.m.lrl_disarm(&tp);
+            REQUIRE(tp.size() == 1);
+            CHECK(!tp[0].fired);
+            mp[0].trig = { at + 1 };
+            CHECK_OK(r.m.lrl_arm(mp, back, &r.h));
+            CHECK_EQ(res->lrl_at_op((rad_op)at), 0);                  /* its op, but no later layer's read: nothing */
+            CHECK(res->lrl_armed());
+            for (int32_t u : prb_in) CHECK(r.m.prb_resident(u));
+        }
+        CHECK_EQ(res->lrl_at_op((rad_op)(trig ? at + 1 : at)), 1);   /* at its op (its trigger): the part fires */
+        CHECK(!res->lrl_armed());
+        CHECK_EQ(res->lrl_at_op((rad_op)(at + 2)), 0);               /* once */
+        for (int32_t u : prb_in) CHECK(r.m.prb_pooled(u) == (r.plan.units[(size_t)u].layer == 0));
+        std::vector<int32_t> left, still;
+        for (int32_t u : back) (r.m.prb_resident(u) ? left : still).push_back(u);
+        CHECK_EQ((int64_t)left.size(), (int64_t)l0);                 /* one victim back a slot the part freed (one class) */
+        for (int32_t u : left)                                       /* the lowest layer first */
+            for (int32_t w : still) CHECK(r.plan.units[(size_t)u].layer <= r.plan.units[(size_t)w].layer);
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+        std::vector<Mover::LrlPart> got;
+        r.m.lrl_disarm(&got);
+        REQUIRE(got.size() == 1);
+        CHECK(got[0].fired);
+        CHECK_EQ(got[0].dropped, (int64_t)l0);
+        CHECK_EQ(got[0].placed, (int64_t)l0);
+        CHECK(got[0].bytes > 0);
+        CHECK(!res->lrl_armed());
+        /* the leave behind the head: the rest of the body out, the rest of the victims in */
+        r.m.prb_settle();
+        r.work.run(r.compute);
+        std::vector<int32_t> rest_in;
+        for (int32_t u : prb_in) if (!r.m.prb_pooled(u)) rest_in.push_back(u);
+        CHECK_OK(r.m.prompt_swap(still, rest_in, &r.h, &placed, &bytes));
+        CHECK_EQ(placed, (int64_t)still.size());
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+        CHECK(r.resident() == before);   /* the residency the entry found, as after one leave */
+        /* an armed plan disarmed without its op: nothing moved, the flag down */
+        std::vector<Mover::LrlPart> mq(1);
+        mq[0].cut = 1;
+        mq[0].op = 1 << 20;
+        mq[0].drop = prb_in;
+        CHECK_OK(r.m.lrl_arm(mq, {}, &r.h));
+        CHECK(res->lrl_armed());
+        CHECK_EQ(res->lrl_at_op(5), 0);
+        r.m.lrl_disarm(&got);
+        CHECK(!got[0].fired);
+        CHECK(!res->lrl_armed());
+        CHECK(r.resident() == before);
+        CHECK_OK(r.m.lrl_arm({}, {}, &r.h));                         /* no part: never armed */
+        CHECK(!res->lrl_armed());
+    }
+}
+
 TEST(lever_flir_the_followers_idle_entry_recalls_the_loan_first_so_no_body_unit_stays_in_a_lent_slot) {
     CHECK(!rad::flir_on(true, 0));
     CHECK(!rad::flir_on(true, 4194303));

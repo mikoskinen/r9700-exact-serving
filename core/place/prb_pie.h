@@ -391,6 +391,68 @@ constexpr int kPrbXFlir = 4194304;
 inline bool flir_on(bool follower, int prb_x) { return follower && prb_x > 0 && (prb_x & kPrbXFlir) != 0; }
 inline bool lir_recalls(int64_t loan, int64_t held) { return ifl_act(loan, held, 0) == IflAct::kShrink; }
 
+/* Lever LRL (tp8 loop P163 (e), PREFILL round 128; fn4 pp_prb_x + 33554432, the LEADER's, with PEL (+ 8) and best with TFL (+ 16)):
+ * PEL's leave + TFL's fill ROLLED under the prompt's last head. M (mx192-cbd C, 16k, rank 0): the leave + tail fill copies 10.13-10.20
+ * GiB in 437-447 ms from a gate behind the WHOLE last head (126.7 ms, layers 0-9), and the tail's last layer needs them ~45-50 ms
+ * after they end; the band at depth 2 (P171: layer 29 on the leader too, +1.73 GB a rank of fill) would make the fill bind by ~20 ms.
+ * LRL: at the prompt's last head each rank's mover holds a plan of PARTS, one a cut layer b (RADIANCE_PP_LRL_CUTS, default 2,5;
+ * cuts in (0, h)): part k drops the body units of layers [b_{k-1}, b_k) that the leave drops (PRB's own entries and TFL's picks),
+ * and the units the leave restores (PRB's victims, TFL's fill units: lowest layer first) take the freed slots. The rank fires a part
+ * on its own thread at the first op it issues past the last use of every unit the part drops (Ctx::issue -> Residency::lrl_at_op),
+ * so its prompt_swap's gate lies behind those uses on the compute stream and its copies run under the head's later layers; PEL's
+ * leave behind the whole head takes the rest (as today). Same units, same slots' sets, same bytes: placement only (rule A). Off
+ * (the bit clear, a follower, no cut inside (0, h)): today's leave exactly. */
+constexpr int kPrbXLrl = 33554432;
+inline bool lrl_on(bool leader, int prb_x) { return leader && prb_x > 0 && (prb_x & kPrbXLrl) != 0; }
+/* RADIANCE_PP_LRL_CUTS: unset or empty = "2,5"; else a comma list of whole layer numbers, each in 1 .. 255 (anything else in the
+ * list = no cut at all: off). Returns the cuts strictly inside (0, h), ascending, without repeats. */
+inline std::vector<int32_t> lrl_cuts(const char* e, int32_t h) {
+    std::vector<int32_t> v;
+    const char* s = e && *e ? e : "2,5";
+    while (*s) {
+        char* end = nullptr;
+        const long x = std::strtol(s, &end, 10);
+        if (end == s || x < 1 || x > 255) return {};
+        v.push_back((int32_t)x);
+        s = end;
+        if (*s == ',') ++s;
+        else if (*s) return {};
+    }
+    std::sort(v.begin(), v.end());
+    v.erase(std::unique(v.begin(), v.end()), v.end());
+    std::vector<int32_t> in;
+    for (int32_t x : v) if (x > 0 && x < h) in.push_back(x);
+    return in;
+}
+/* One unit the leave drops: its layer and the last op that reads it (MoveUnit::last_use_op). */
+struct LrlUnit { int32_t u; int32_t layer; int32_t last_op; };
+/* One part: the units of layers [lo, cut) and the op it fires at = one past their last use (the first op issued after every
+ * reader); `cut` ascending, `op` never below an earlier part's. */
+struct LrlPartPlan { int32_t lo = 0, cut = 0, op = 0; std::vector<int32_t> units; };
+/* The parts for `cuts` (lrl_cuts) over the units the leave drops: part k takes the units of layers [cut_{k-1}, cut_k) (cut_0 = the
+ * lowest layer); a part with no unit is left out; the rest (layers >= the last cut) stays for the leave behind the head. */
+inline std::vector<LrlPartPlan> lrl_plan(const std::vector<LrlUnit>& drop, const std::vector<int32_t>& cuts) {
+    std::vector<LrlPartPlan> parts;
+    int32_t lo = INT32_MIN, op = 0;
+    for (int32_t c : cuts) {
+        LrlPartPlan p;
+        p.lo = lo == INT32_MIN ? 0 : lo;
+        p.cut = c;
+        int32_t last = -1;
+        for (const LrlUnit& x : drop)
+            if (x.layer < c && (lo == INT32_MIN || x.layer >= lo)) {
+                p.units.push_back(x.u);
+                last = std::max(last, x.last_op);
+            }
+        lo = c;
+        if (p.units.empty() || last < 0) continue;
+        op = std::max(op, last + 1);
+        p.op = op;
+        parts.push_back(std::move(p));
+    }
+    return parts;
+}
+
 /* The follower's frame after an idle entry (Engine::prb_follow): adopt for the frame PRB's follower rule would enter at,
  * leave first for any other frame. */
 inline PieAct fpie_on_frame(bool idle_on, bool keep, bool body, int64_t n_tok_decode, int64_t n_tok, int64_t min_tok) {
