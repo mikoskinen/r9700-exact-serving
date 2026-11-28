@@ -71,6 +71,15 @@ public:
     enum { kPfrRead = 0, kPfrPassEnd = 1, kPfrOther = 2 };
     virtual bool prb_deferred() const { return false; }
     virtual int  prb_flush_deferred(int why) { (void)why; return 0; }
+
+    /* Lever LRL (tp8 loop P163 (e), fn4 pp_prb_x + 33554432, the leader's; core/place/prb_pie.h): true while the placement holds a
+     * rolled leave armed for the pass this rank is issuing. The run phase calls lrl_at_op(h) before op h's tables are resolved
+     * (Ctx::issue): the placement fires every part whose op is <= h (a prompt_swap gated behind what the rank issued so far) and
+     * returns 1 when it changed the residency table (then sync_residency before the op), 0 when it did nothing, < 0 on an error.
+     * Called on the rank thread that drives this placement. false / 0: none. */
+    virtual bool    lrl_armed() const { return false; }
+    virtual int64_t lrl_next_op() const { return -1; }   /* the next part's op (fires at the first op h >= it); -1: none */
+    virtual int     lrl_at_op(rad_op h) { (void)h; return 0; }
 };
 
 }  /* namespace rad */

@@ -14469,9 +14469,16 @@ TEST(p162_rkl_at_start_on_both_nodes_serves_one_process_tokens) {
     struct Arm { int lanes; const char* cut; int v; };
     for (const Arm a : { Arm{ 2, "1,3", 2086779 }, Arm{ 3, "2,4", 2086779 }, Arm{ 2, "1,3", 2086779 + 2097152 }, Arm{ 3, "2,4", 2086779 + 2097152 + 4194304 },
                          Arm{ 2, "1,3", 2086779 + 2097152 + 4194304 + 8388608 },
-                         Arm{ 2, "1,3", 2086779 + 2097152 + 4194304 + 8388608 + 16777216 } }) {   /* P170 (PREFILL round 127): + BVD, the 25-bit value */
+                         Arm{ 2, "1,3", 2086779 + 2097152 + 4194304 + 8388608 + 16777216 },   /* P170 (PREFILL round 127): + BVD, the 25-bit value */
+                         /* P163 (e) (PREFILL round 128): + LRL (33554432), the 26-bit value, RADIANCE_PP_LRL_CUTS=1 at both nodes' start: at
+                          * W(2,4) the cut 1 lies inside the head [0, 2) (the start line names it), at W(1,3) none does (the warning) --
+                          * wiring only: the stand-in has no expert slab, so the leader's PRB holds no body to roll (place_test's
+                          * lever_lrl_rolls_the_leaders_leave_under_its_last_head_at_the_first_op_past_each_parts_last_use has the parts) */
+                         Arm{ 3, "2,4", 2086779 + 2097152 + 4194304 + 8388608 + 16777216 + 33554432 },
+                         Arm{ 2, "1,3", 2086779 + 2097152 + 4194304 + 8388608 + 16777216 + 33554432 } }) {
         const int v = a.v;
-        const std::vector<std::string> senv = cat(kSplitEnv, { "RADIANCE_PP_PRB_X=" + std::to_string(v) });
+        std::vector<std::string> senv = cat(kSplitEnv, { "RADIANCE_PP_PRB_X=" + std::to_string(v) });
+        if (v & 33554432) senv.push_back("RADIANCE_PP_LRL_CUTS=1");
         Serving sv;
         if (v & 2097152) sv.fenv_more.push_back("RADIANCE_PP_ARENA_RUNGS_HIGH=2560,3072,3584");
         sv.fenv_more.push_back("RADIANCE_PP_FOL_ARENA=3");
@@ -14496,8 +14503,20 @@ TEST(p162_rkl_at_start_on_both_nodes_serves_one_process_tokens) {
         kill(sv.lead.child.pid, SIGTERM);
         CHECK_EQ(sv.lead.finish(60), 0);
         CHECK_EQ(sv.fol.finish(30), 0);
+        bool lrl = true;
+        if (v & 33554432) {   /* P163 (e): the leader's start line, its cuts inside (0, h); the follower names no LRL */
+            const std::string ll = sv.lead.output(), fl = sv.fol.output();
+            const bool in = std::string(a.cut) == "2,4";
+            lrl = ll.find("lever LRL (tp8 loop P163 (e)): on (pp_prb_x + 33554432)") != std::string::npos &&
+                  ll.find(in ? "rolls that leave at cuts 1 (RADIANCE_PP_LRL_CUTS)" : "rolls that leave at cuts none (RADIANCE_PP_LRL_CUTS)") !=
+                      std::string::npos &&
+                  (in || ll.find("RADIANCE_PP_LRL_CUTS=1: no cut inside (0, 1)") != std::string::npos) &&
+                  fl.find("lever LRL (tp8 loop P163 (e))") == std::string::npos;
+            CHECK(lrl);
+        }
         fprintf(stderr, "    P162 W(%s) %d lanes, RADIANCE_PP_PRB_X=%d on both nodes, follower FAL 3 + PRB: %d of %zu sequences differ from one "
-                "process; pp_prb_x reported on both nodes: %s\n", a.cut, a.lanes, v, differ, ref.size(), rep ? "yes" : "NO");
+                "process; pp_prb_x reported on both nodes: %s%s\n", a.cut, a.lanes, v, differ, ref.size(), rep ? "yes" : "NO",
+                (v & 33554432) ? (lrl ? "; the LRL start lines as expected" : "; the LRL start lines NOT as expected") : "");
     }
 }
 
@@ -14524,7 +14543,10 @@ TEST(p166_cdp_on_milestone_7s_lane_switches_serves_one_process_tokens_and_plan) 
     /* the third arm: odd layers windowed (RADIANCE_LLAMA_TEST_SWA=24, a RAD_KV_WINDOW group) with the pipeline's window pool at two
      * steps of room (RADIANCE_PP_WIN_STEPS=2): every prompt is longer than the pool, so the lends run against the keep floor (P0 /
      * f2af85e); no checkpoint interval (a snapshot at every chunk end holds each next chunk for its commit: nothing would be lent) */
-    struct Arm { const char* cut; bool swa; };
+    /* tp8 loop P170 (PREFILL round 127): + an arm with lever CBD at W(1,3) -- the stand-in's tail band (RADIANCE_LLAMA_PP_TBAND=1) with
+     * RADIANCE_PP_TAIL_BAND=6 and RADIANCE_PP_TBAND_COLD_MIN=600: the multi-chunk prompts of >= 600 rows band every chunk (the one
+     * resuming from a prefix hit does not), lent to BG lanes or not; the same tokens, plan and KV copy, long cold steps banded > 0 */
+    struct Arm { const char* cut; bool swa; bool band = false; };
     std::vector<std::vector<int32_t>> refs[2];
     std::vector<std::pair<int, int>> ref_plans[2];
     for (int w = 0; w < 2; ++w) {
@@ -14541,7 +14563,7 @@ TEST(p166_cdp_on_milestone_7s_lane_switches_serves_one_process_tokens_and_plan) 
         ref_plans[w] = chunks_of(one.lead.output());
         CHECK(ref_plans[w].size() >= 12);
     }
-    for (const Arm arm : { Arm{ "1,3", false }, Arm{ "2,4", false }, Arm{ "1,3", true } }) {
+    for (const Arm arm : { Arm{ "1,3", false }, Arm{ "2,4", false }, Arm{ "1,3", true }, Arm{ "1,3", false, true } }) {
         const char* cut = arm.cut;
         const std::vector<std::vector<int32_t>>& ref = refs[arm.swa ? 1 : 0];
         const std::vector<std::pair<int, int>>& ref_plan = ref_plans[arm.swa ? 1 : 0];
@@ -14555,6 +14577,12 @@ TEST(p166_cdp_on_milestone_7s_lane_switches_serves_one_process_tokens_and_plan) 
             env.push_back("RADIANCE_LLAMA_TEST_SWA=24");
             env.push_back("RADIANCE_PP_WIN_STEPS=2");
         }
+        if (arm.band)   /* tp8 loop P170: lever CBD on milestone 7's lane switches; P172 (PREFILL round 128): + lever CBL's start flag
+                         * (the stand-in has no expert slab, so the band layer's weights have no slot to lend into: its start line says
+                         * off, and every band head / tail path it hooks runs with nothing to do -- wiring; the lend is place_test's) */
+            for (const char* v : { "RADIANCE_LLAMA_PP_TBAND=1", "RADIANCE_PP_TAIL_BAND=6", "RADIANCE_PP_TBAND_COLD_MIN=600",
+                                   "RADIANCE_PP_BAND_MAX_ROWS=4160", "RADIANCE_PP_BAND_LEND=1" })
+                env.push_back(v);
         Serving sv;
         sv.fenv_more.push_back("RADIANCE_PP_FOL_ARENA=3");
         sv.fenv_more.push_back("RADIANCE_PP_PRB=1");
@@ -14627,6 +14655,21 @@ TEST(p166_cdp_on_milestone_7s_lane_switches_serves_one_process_tokens_and_plan) 
         CHECK_EQ(fsplit, 0LL);
         CHECK(flog.find("follower: lever CDP (tp8 loop P58)") != std::string::npos);
         CHECK(flog.find("NOT the owner's bytes") == std::string::npos);
+        long long cold_n = -1, cold_keep = -1;   /* tp8 loop P170 */
+        if (const size_t at = llog.rfind("pp_tband 6 (lever CBD, tp8 loop P170): "); at != std::string::npos)
+            (void)std::sscanf(llog.c_str() + at, "pp_tband 6 (lever CBD, tp8 loop P170): %lld long cold prompt steps banded, %lld", &cold_n,
+                              &cold_keep);
+        if (arm.band) {
+            const bool cbl = llog.find("lever CBL (RADIANCE_PP_BAND_LEND=1, tp8 loop P172): off (a rank has nothing to lend") != std::string::npos;
+            fprintf(stderr, "    P166 + P170 CBD W(%s): %lld long cold prompt steps banded, %lld prompt-only steps kept W(h, t)'s; lever CBL's "
+                    "start line %s\n", cut, cold_n, cold_keep, cbl ? "says off (no slab), as expected" : "NOT as expected");
+            CHECK(cold_n > 0);
+            CHECK(cbl);
+            CHECK(flog.find("RADIANCE_PP_BAND_LEND=1: lever CBL stays off (the two-node leader's lever)") != std::string::npos);   /* the follower names it */
+            CHECK(flog.find("lever CBL (RADIANCE_PP_BAND_LEND=1, tp8 loop P172)") == std::string::npos);
+        } else {
+            CHECK(cold_n <= 0);
+        }
         if (differ || plan != ref_plan)
             fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 30).c_str());
     }

@@ -700,17 +700,34 @@ int Ctx::issue(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
             if (fr < 0) return abort_step_msg(h, fr, "lever PFR: the deferred swap's copies could not be issued");
         }
     }
+    /* Lever LRL (residency.h lrl_armed; tp8 loop P163 (e), the leader's last head): a rolled leave's part fires at the first op
+     * issued past its units' last use -- lane 1 joined into the compute stream first, so the part's gate (on that stream) lies
+     * behind everything this rank issued; the residency it changed is synced before this op's tables are resolved */
+    bool lrl_rs = false;
+    if (residency_ && residency_->lrl_armed()) {
+        const int64_t at = residency_->lrl_next_op();
+        if (at >= 0 && (int64_t)h >= at) {
+            if (lane1_) {
+                const int js = lane_join(1, 0);
+                if (js < 0) return abort_step_msg(h, js, "lever LRL: joining the second lane before a rolled leave's part failed");
+            }
+            const int lr = residency_->lrl_at_op(h);
+            if (lr < 0) return abort_step_msg(h, lr, "lever LRL: a rolled leave's part could not be issued");
+            lrl_rs = lr > 0;
+        }
+    }
     if (!staging_) {
+        if (lrl_rs) sync_residency();
         const int rc = issue_body(h, opd, n_opd, n);
         if (rc < 0 || (size_t)h >= plans_.size() || plans_[h].lora_site < 0) return rc;
         return issue_lora(h, opd, n_opd, n);
     }
     if (step_status_ < 0) return step_status_;
-    bool resync = false;
+    bool resync = lrl_rs;
     const int sb = stager_->before_op(h, cur_stream(), &resync);
     if (sb < 0)
         return abort_step_msg(h, sb, "the weight stager could not stage this op's weights");
-    if (resync) sync_residency();
+    if (resync || lrl_rs) sync_residency();
     const int rc = issue_body(h, opd, n_opd, n);
     if (rc < 0) return rc;
     const int sa = stager_->after_op(h, cur_stream());

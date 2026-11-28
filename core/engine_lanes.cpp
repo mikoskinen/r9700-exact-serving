@@ -1042,8 +1042,16 @@ int Engine::lane_head(int lane, const RadBatch* b) {
                      "heads so far (%lld rows)", b->step, (long long)b->n_tok, cfg_.pp_cut_h, (int)hle_end,
                      prb_end_ == INT32_MAX ? "none" : std::to_string(prb_end_).c_str(), (long long)hle_n_, (long long)hle_rows_);
     }
+    /* lever CBL (tp8 loop P172): a band step's weights back before its ranks issue; any other head may lend them */
+    if (bw_capable_)
+        if (const int bh = bw_head(lane, tband); bh < 0) return bh;
+    /* lever LRL (tp8 loop P163 (e)): the prompt's last head rolls PEL's leave -- each rank's mover armed with the leave's parts */
+    if (prb_mode_)
+        if (const int la = lrl_arm_head(b, band, rband, snaph); la < 0) return la;
     barrier_->arrive_and_wait();      /* release the ranks */
     barrier_->arrive_and_wait();      /* and wait for them */
+    if (prb_mode_)   /* lever LRL: the parts' results; PRB's lists without what they moved (PEL's leave below takes the rest) */
+        if (const int ld = lrl_disarm_head(b); ld < 0) return ld;
     if (hle_end != prb_end_)
         for (auto& r : ranks_) r->stager.set_layer_end(prb_end_);   /* lever HLE: PSK's end for any pass before the next release */
     if (sai && lane >= 0 && lane < RAD_PP_MAX_LANES) pph_issued_ns_[lane] = rad_mono_ns();   /* tp8 loop D91: D60's 'issued' */
@@ -3655,6 +3663,10 @@ int Engine::lane_head_seg(int lane, const RadBatch* b, int s0, int s1, bool firs
             ++pp_band_n_;
             ++pp_band_seg_n_;
         }
+        /* lever CBL (tp8 loop P172): a segmented step's first segment as lane_head -- a band step's weights back before its ranks
+         * issue (its tail reads them), any other step may lend */
+        if (bw_capable_)
+            if (const int bh = bw_head(lane, tband); bh < 0) return bh;
     } else if (const int ps = prepare_release(b, /*switches=*/false); ps < 0) {
         return ps;
     }
@@ -3860,6 +3872,8 @@ int Engine::lane_tail_issue(int lane, const RadBatch* b, StepOut& so, std::vecto
     pp_set_pass(lane, RAD_PP_PART_WHOLE);
     if (prb_mode_ && tfl_step_ >= 0)   /* lever TFL (tp8 loop P134): the tail fill goes back behind this tail's kernels */
         if (const int pt = prb_tail_issued(b); pt < 0) return pt;
+    if (bw_capable_)   /* lever CBL (tp8 loop P172): a band step's tail issued -- a mark behind it on every rank */
+        if (const int bt = bw_tail_issued(lane); bt < 0) return bt;
     if (t_on) phase_mark(PH_RANKS);
     /* tp8 S5 review: a row the sampler refused may be another lane's (a newcomer's last piece, which
      * samples its first token here): the cancel goes to the lane holding the request, or the request

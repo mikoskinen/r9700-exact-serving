@@ -1094,7 +1094,12 @@
  *                   that is a TAIL BAND pass (the leader's fn4 pp_tband 6 / 2: it ends at t - j) and runs FEL / FRL's leaves restores
  *                   the victims of layers < t - j only inside it and holds as many body units for the band layers' victims, which the
  *                   leave behind the pass (its copies gated behind every segment) puts back; one 'lever BVD' line a pass; placement only.
- *                   Unset = RADIANCE_PP_PRB_X at start (0 .. 33554431).
+ *                   33554432 = lever LRL on the LEADER with PEL (tp8 loop P163 (e), PREFILL round 128; a follower ignores it): the
+ *                   prompt's last head rolls PEL's leave (+ TFL's fill) -- at RADIANCE_PP_LRL_CUTS (default 2,5) every rank swaps the
+ *                   body units of the layers before a cut out and PRB's victims / TFL's fill units (lowest layer first) into their slots
+ *                   at the first op it issues past their last use, gated behind what it issued (the head's collectives take the link hold
+ *                   unless RADIANCE_PP_LRL_HOLD=0); PEL's leave behind the head takes the rest; one 'lever LRL' line a head; placement only.
+ *                   Unset = RADIANCE_PP_PRB_X at start (0 .. 67108863).
  *   pp_wait_steal  scheduler, the two-node LEADER (tp8 loop P65, lever WST; 121 here, after pp_long_bg): D = 1 .. 8 -- a decode
  *                   lane's plan first takes FRESH waiting requests (never planned, nothing looked up or held) from the other decode
  *                   lanes' queues while it has a free card for each and the two lanes' live counts (running + waiting) stay within D
@@ -1775,8 +1780,8 @@ inline int  lbp_cap(int v) { return v > 0 ? (v >> 3) & 3 : 0; }
  * unset, is 0 = today). Each node's own, read at every armed prefill-stager pass (Ctx::run_step): 1 = that pass's collectives take no
  * link hold, so the stager's copy lists never pause for them (stage_link_hold, runtime/stager.h). */
 int  stage_noyield();
-/* PREFILL TEAM 1126 build round 2 (pp_prb_x, levers PWD / PTU): the switch once set, else RADIANCE_PP_PRB_X at start (0 .. 33554431: bits 1 PWD, 2 / 4 PTU, 8 PEL, 16 TFL, 32 FPIE, 64 / 128 / 256 FEL, 512 IFL, 1024 / 2048 FRL, 4096 FLH, 8192 PSS, 16384 PFR, 32768 SSO,
- * 65536 HLE, 131072 RGH, 262144 LIR, 524288 VHI (the follower's PRB entries / top-ups), 1048576 RKL (the follower's full-plan passes' loan), 2097152 RKR (with RKL: such a pass at a RUNGS_HIGH rung), 4194304 FLIR (the follower's idle entry recall), 8388608 RKG (with RKR: growth only without an RKL fallback), 16777216 BVD (the follower's band victims behind a tail band last pass); anything else, or unset, is 0 = today); read at every weight wait (bit 1) and at every PRB release (bit 2: the leader's, bit 4: the
+/* PREFILL TEAM 1126 build round 2 (pp_prb_x, levers PWD / PTU): the switch once set, else RADIANCE_PP_PRB_X at start (0 .. 67108863: bits 1 PWD, 2 / 4 PTU, 8 PEL, 16 TFL, 32 FPIE, 64 / 128 / 256 FEL, 512 IFL, 1024 / 2048 FRL, 4096 FLH, 8192 PSS, 16384 PFR, 32768 SSO,
+ * 65536 HLE, 131072 RGH, 262144 LIR, 524288 VHI (the follower's PRB entries / top-ups), 1048576 RKL (the follower's full-plan passes' loan), 2097152 RKR (with RKL: such a pass at a RUNGS_HIGH rung), 4194304 FLIR (the follower's idle entry recall), 8388608 RKG (with RKR: growth only without an RKL fallback), 16777216 BVD (the follower's band victims behind a tail band last pass), 33554432 LRL (the leader's leave rolled under the last head); anything else, or unset, is 0 = today); read at every weight wait (bit 1) and at every PRB release (bit 2: the leader's, bit 4: the
  * follower's; bit 32 at the follower's idle ticks, 64 / 128 / 256 / 1024 / 2048 / 4096 at its prompt's last pass, 512 at its idle entry; 32768 at the leader's every lone prefill piece's plan;
  * 65536 at the leader's every head part's issue; 131072 at the leader's every arena tick; 262144 at the leader's PIE idle entry; 1048576 / 2097152 at the follower's every
  * full-plan pass's arena step and every PRB leave; 4194304 at the follower's FPIE idle entry). */

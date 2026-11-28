@@ -513,6 +513,8 @@ private:
     /* Lever VHI (tp8 loop P161, fn4 pp_prb_x + 524288, the follower's): entries whose victims' line was printed, and how many with VHI on */
     struct VhiAcc { int64_t entries = 0, on = 0; } vhi_acc_;
     int        prb_bringup();
+    int        prb_bringup_body();
+    void       lrl_bringup();   /* lever LRL (tp8 loop P163 (e)): the leader's cuts, link hold and start line, behind PRB's bring-up */
     int        prb_release(const RadBatch* b, bool switches);
     int        prb_follow(const RadBatch* b, int32_t end, bool keep);
     int        prb_enter(const RadBatch* b, int64_t ahead, int how = 0);   /* how: 0 a head release, 1 PIE's idle entry, 2 PIE's top-up */
@@ -606,6 +608,35 @@ private:
      * at the first release or idle tick after that tail's issue (lane_tail_issue -> prb_tail_issued; the swap's gate orders
      * its copies behind the tail's kernels) once the leave's copy line is read, at the next entry, or 3 s idle after it. */
     bool       tfl_on_ = false;
+    /* Lever TFL's picks for one rank (prb_leave's fill, lever LRL's arm); returns the tail candidates' count */
+    int64_t    tfl_cands(Rank& r, int32_t nl, std::vector<int32_t>* fin, std::vector<int32_t>* fout);
+    /* Lever LRL (tp8 loop P163 (e), PREFILL round 128, prb_pie.h lrl_on; fn4 pp_prb_x + 33554432 on the leader): PEL's leave + TFL's fill
+     * rolled under the prompt's last head -- lane_head arms each rank's mover with the leave's parts at RADIANCE_PP_LRL_CUTS before the
+     * ranks issue the head (lrl_arm_head) and takes their results behind it (lrl_disarm_head); the cuts (parsed at start), whether
+     * the head's collectives take the link hold (RADIANCE_PP_LRL_HOLD, default on), the run's counts (the LRL line). */
+    std::vector<int32_t> lrl_cuts_;
+    bool       lrl_hold_ = true;
+    bool       lrl_armed_ = false;
+    struct LrlAcc { int64_t heads = 0, parts = 0, fired = 0, dropped = 0, placed = 0, bytes = 0, skipped = 0; } lrl_acc_;
+    int        lrl_arm_head(const RadBatch* b, int band, int rband, bool snaph);
+    int        lrl_disarm_head(const RadBatch* b);
+    /* Lever CBL (tp8 loop P172, PREFILL round 128; COORDINATOR 05:43 28.11.; RADIANCE_PP_BAND_LEND=1 on the two-node leader with the
+     * plugin's tail band declared): the static weights of the leader's band layers [t - j, t) (lever CBD's: decode at W(h, t) never
+     * reads them) lent to the expert slab (Mover kLendBandW) while no band pass is in flight -- recalled (their bytes copied back) at
+     * PIE's idle entry under pp_tband 6 and before any band head's ranks issue; lent again at a non-band head once every rank's
+     * last band tail has completed (an event behind it) and no banded prompt is in progress. The run's counts (the CBL line). */
+    bool       bw_capable_ = false;
+    bool       bw_lent_ = false;
+    int64_t    bw_inflight_ = 0;
+    std::vector<char> bw_lane_;   /* a lane's step in flight is a band step (head issued, tail not yet) */
+    uint64_t   bw_band_ns_ = 0;      /* the last band head's time: no lend within RADIANCE_PP_BAND_LEND_HOLD_MS of it (a cold's next chunk) */
+    uint64_t   bw_hold_ns_ = 500000000ull;
+    struct BwAcc { int64_t lends = 0, reclaims = 0, at_idle = 0, at_head = 0; double ms = 0; } bw_acc_;
+    void       bw_bringup();
+    int        bw_lend(const char* why);
+    int        bw_reclaim(const char* why, bool at_idle);
+    int        bw_head(int lane, int tband);   /* lane_head, every rank parked, before the ranks issue */
+    int        bw_tail_issued(int lane);       /* lane_tail_issue, the ranks issued the tail */
     int        tfl_step_ = -1;            /* the step whose tail issue swaps the fill back; -1 = no fill out */
     uint64_t   tfl_ns_ = 0;               /* when the fill went out (an idle tick 3 s later swaps it back: an aborted prompt) */
     bool       tfl_tail_ = false;         /* that step's tail is issued: the next release / idle tick swaps the fill back */

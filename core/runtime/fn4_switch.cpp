@@ -651,14 +651,14 @@ int env_pp_xo_skip() {
  * + bits 64 / 128 / 256 FEL (+ the cone fill, + armed passes) + PREFILL round 114 bits 512 IFL / 1024 FRL / 2048 FRL's armed cone + PREFILL round 115 bit 4096 FLH
  * + PREFILL round 116 bit 8192 PSS + PREFILL round 117 bit 16384 PFR + PREFILL round 118 bit 32768 SSO + PREFILL round 119 bit
  * 65536 HLE + bit 131072 RGH + PREFILL round 120 bit 262144 LIR + PREFILL round 122 bit 524288 VHI + PREFILL round 123 bit 1048576 RKL
- * + PREFILL round 124 bit 2097152 RKR + bit 4194304 FLIR + PREFILL round 126 bit 8388608 RKG + PREFILL round 127 bit 16777216 BVD: RADIANCE_PP_PRB_X at start, 0 .. 33554431 (anything else, or unset, is 0). */
+ * + PREFILL round 124 bit 2097152 RKR + bit 4194304 FLIR + PREFILL round 126 bit 8388608 RKG + PREFILL round 127 bit 16777216 BVD + PREFILL round 128 bit 33554432 LRL: RADIANCE_PP_PRB_X at start, 0 .. 67108863 (anything else, or unset, is 0). */
 int env_pp_prb_x() {
     static const int env = [] {
         const char* e = std::getenv("RADIANCE_PP_PRB_X");
         if (!e || !*e) return 0;
         char* end = nullptr;
         const long v = std::strtol(e, &end, 10);
-        return end && !*end && v >= 0 && v <= 33554431 ? (int)v : 0;   /* tp8 loop P170: + 16777216 (BVD); P169: + 8388608 (RKG); tp8 loop P148: + 32768 (SSO); P150: + 65536 (HLE); P152: + 131072 (RGH); P153: + 262144 (LIR); P161: + 524288 (VHI); P162: + 1048576 (RKL); P164: + 2097152 (RKR); P165: + 4194304 (FLIR) */
+        return end && !*end && v >= 0 && v <= 67108863 ? (int)v : 0;   /* tp8 loop P163 (e): + 33554432 (LRL); P170: + 16777216 (BVD); P169: + 8388608 (RKG); tp8 loop P148: + 32768 (SSO); P150: + 65536 (HLE); P152: + 131072 (RGH); P153: + 262144 (LIR); P161: + 524288 (VHI); P162: + 1048576 (RKL); P164: + 2097152 (RKR); P165: + 4194304 (FLIR) */
     }();
     return env;
 }
@@ -2453,8 +2453,8 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kPpPrbX) {            /* PREFILL TEAM 1126 PWD / PTU: each node's own, read at every weight wait / PRB release */
-        if (v < 0 || v > 33554431) {   /* PREFILL round 127: + 16777216 (lever BVD, tp8 loop P170); PREFILL round 126: + 8388608 (lever RKG, tp8 loop P169); PREFILL round 122: + 524288 (lever VHI, tp8 loop P161); round 123: + 1048576 (lever RKL, P162); round 124: + 2097152 (lever RKR, P164), + 4194304 (lever FLIR, P165) */
-            if (err) *err = "pp_prb_x takes 0 (today) .. 33554431, bits: 1 (lever PWD: one stream wait a PRB layer event a lane), 2 (lever PTU on "
+        if (v < 0 || v > 67108863) {   /* PREFILL round 128: + 33554432 (lever LRL, tp8 loop P163 (e)); PREFILL round 127: + 16777216 (lever BVD, tp8 loop P170); PREFILL round 126: + 8388608 (lever RKG, tp8 loop P169); PREFILL round 122: + 524288 (lever VHI, tp8 loop P161); round 123: + 1048576 (lever RKL, P162); round 124: + 2097152 (lever RKR, P164), + 4194304 (lever FLIR, P165) */
+            if (err) *err = "pp_prb_x takes 0 (today) .. 67108863, bits: 1 (lever PWD: one stream wait a PRB layer event a lane), 2 (lever PTU on "
                             "the leader: body units that went back to the host while PRB holds the body are swapped in again), 4 (PTU on "
                             "the follower too), 8 (lever PEL on the leader: the body leaves behind the prompt's last head), 16 (lever TFL "
                             "with PEL: that leave also fills the tail layers' pooled units, swapped back after the tail), 32 (lever FPIE "
@@ -2483,7 +2483,7 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                             "first inside a layer, so the cone's first layers keep their residents and FRL restores the last ones' under the body; "
                             "a leader ignores it), 1048576 (lever RKL on the follower, tp8 loop P162: a full-plan pass the prefill stager would "
                             "stage nothing in keeps the ring region at the arena's top lent to the expert slab instead of taking the whole loan "
-                            "back; a leader ignores it), 2097152 (lever RKR on the follower with RKL, tp8 loop P164: such a kept pass whose rows fit a RADIANCE_PP_ARENA_RUNGS_HIGH rung runs at the smallest one and keeps its whole lend, the loan grown to it; without RKL's bit it does nothing; a leader ignores it), 4194304 (lever FLIR on the follower, tp8 loop P165: at FPIE's idle entry the arena loan is recalled to 0 before IFL's step and the entry's victims, so no body unit stays in a lent slot for the cold's first full-plan pass to recall; a leader ignores it), 8388608 (lever RKG on the follower with RKR, tp8 loop P169: RKR's loan growth only while the prompt has had no RKL fallback; without RKR's bit it does nothing; a leader ignores it), 16777216 (lever BVD on the follower, tp8 loop P170: a cold's last pass that is a tail band pass under FEL / FRL restores the band layers' victims behind the pass, not inside it; a leader ignores it); set on both nodes";
+                            "back; a leader ignores it), 2097152 (lever RKR on the follower with RKL, tp8 loop P164: such a kept pass whose rows fit a RADIANCE_PP_ARENA_RUNGS_HIGH rung runs at the smallest one and keeps its whole lend, the loan grown to it; without RKL's bit it does nothing; a leader ignores it), 4194304 (lever FLIR on the follower, tp8 loop P165: at FPIE's idle entry the arena loan is recalled to 0 before IFL's step and the entry's victims, so no body unit stays in a lent slot for the cold's first full-plan pass to recall; a leader ignores it), 8388608 (lever RKG on the follower with RKR, tp8 loop P169: RKR's loan growth only while the prompt has had no RKL fallback; without RKR's bit it does nothing; a leader ignores it), 16777216 (lever BVD on the follower, tp8 loop P170: a cold's last pass that is a tail band pass under FEL / FRL restores the band layers' victims behind the pass, not inside it; a leader ignores it), 33554432 (lever LRL on the leader with PEL, tp8 loop P163 (e): the prompt's last head rolls PEL's leave + TFL's fill -- behind each RADIANCE_PP_LRL_CUTS cut's layers every rank swaps their body units out and the victims / fill units in, gated behind what it issued; a follower ignores it); set on both nodes";
             return false;
         }
         return true;
