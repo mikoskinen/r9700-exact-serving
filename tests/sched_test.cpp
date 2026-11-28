@@ -14938,6 +14938,49 @@ TEST(lanes_take_their_own_cards) {
     for (const StepEntry& e : L.at(1).plan().e) CHECK(e.card >= 3 && e.card < 6);
 }
 
+/* tp8 loop D203 (lever PLG's count, LaneSet::decoding): the running requests over every lane whose prompt is wholly computed --
+ * a waiting one, a planned-but-uncommitted first chunk and a prompt still in its chunks are not decoding; each lane's decode
+ * counts once its prompt's last chunk committed; a finished request leaves the count. */
+TEST(the_lane_set_counts_the_decoding_requests_over_its_lanes) {
+    Lanes L;
+    REQUIRE_EQ(L.start(2), RAD_OK);
+    CHECK_EQ(L.set.decoding(), (int64_t)0);
+    const uint64_t a = L.submit(0, 40, 3), b = L.submit(0, 30, 3), c = L.submit(1, 200, 3);   /* 64-token steps: c takes 4 chunks */
+    REQUIRE(a && b && c);
+    CHECK_EQ(L.set.decoding(), (int64_t)0);   /* all waiting */
+    REQUIRE(L.plan(0, { 1 }) != nullptr);
+    CHECK_EQ(L.set.decoding(), (int64_t)0);   /* a's (and b's) chunk planned, not committed */
+    REQUIRE(L.plan(1, { 0 }) != nullptr);
+    REQUIRE(L.commit(0, 7) >= 0);
+    REQUIRE(L.commit(1, 7) >= 0);
+    const Request* ra = L.req(0, a);
+    const Request* rc = L.req(1, c);
+    REQUIRE(ra && rc);
+    const int64_t want0 = (ra->n_computed >= (int64_t)ra->prompt.size()) + (L.req(0, b) && L.req(0, b)->n_computed >= 30);
+    CHECK(want0 >= 1);
+    CHECK(rc->n_computed < (int64_t)rc->prompt.size());   /* c is in its chunks */
+    CHECK_EQ(L.set.decoding(), want0);
+    /* run both lanes to the end: c's decode joins the count once its last chunk committed, every finished request leaves it */
+    int64_t peak = 0;
+    bool saw_c = false;
+    for (int round = 0; round < 40; ++round) {
+        const RadBatch* b0 = L.plan(0, { 1 });
+        const RadBatch* b1 = L.plan(1, { 0 });
+        if (!b0 && !b1) break;
+        if (b0) REQUIRE(L.commit(0, 7) >= 0);
+        if (b1) REQUIRE(L.commit(1, 7) >= 0);
+        const Request* q = L.req(1, c);
+        int64_t want = 0;
+        for (uint64_t id : { a, b }) if (const Request* r = L.req(0, id); r && L.at(0).running(id) && r->n_computed >= (int64_t)r->prompt.size()) ++want;
+        if (q && L.at(1).running(c) && q->n_computed >= (int64_t)q->prompt.size()) { ++want; saw_c = true; }
+        CHECK_EQ(L.set.decoding(), want);
+        peak = std::max(peak, L.set.decoding());
+    }
+    CHECK(saw_c);
+    CHECK(peak >= 1);
+    CHECK_EQ(L.set.decoding(), (int64_t)0);
+}
+
 /* A new request goes to the lane with the fewest live requests; a request is found in its lane. */
 TEST(the_lane_set_routes_to_the_least_loaded_lane) {
     Lanes L;
