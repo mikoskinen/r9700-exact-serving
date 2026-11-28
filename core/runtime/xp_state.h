@@ -100,6 +100,9 @@ struct XpState {
     int          xo_layer = -1;       /* the layer the last rad_expert_stage staged, until its split 2 */
     uint32_t     xo_ne = 0;
     int64_t      xo_calls = 0;
+    /* Lever XOD (DRAFTER round 281, RADIANCE_XO_DEV=1): libr4d's resident MXF launches stage XO's planned units themselves
+     * (r4d_mxf_xod_bind took this card's mailbox / planned count / done words at XO's init) -- no serve-thread request */
+    bool         xo_dev = false;
 };
 
 }  /* namespace rad */

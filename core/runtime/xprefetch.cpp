@@ -8,7 +8,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <dlfcn.h>
 #include <immintrin.h>
+#include <link.h>
+#include <string>
 
 #if !(defined(RAD_HAVE_HIP) && RAD_HAVE_HIP)
 /* A build without HIP has no kernels to launch: rad_xp_supported is 0 there, so nothing calls these. */
@@ -64,6 +67,34 @@ constexpr int64_t  kXpWindow    = 2048;
 constexpr double   kXpMinUse    = 0.30;
 constexpr uint32_t kXpMinJudged = 512;
 constexpr int64_t  kXpRest      = 8192;
+
+/* Lever XOD (DRAFTER round 281): RADIANCE_XO_DEV=1 (read once) -- with XO on (RADIANCE_XO_SLOTS) and libr4d's copy blocks on
+ * (R4D_MXF_XOD=XB), XO's stage copies run inside the layer's resident MXF launches instead of the serve thread's SDMA lists. */
+bool xo_dev_env() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_XO_DEV");
+        return e && *e && *e != '0';
+    }();
+    return on;
+}
+/* libr4d's r4d_mxf_xod_bind, from the loaded libr4d.so (any path), else RADIANCE_HOME's, else the global scope; null if none. */
+using XodBindFn = int (*)(int, const void*, const int32_t*, uint32_t*);
+XodBindFn xod_bind_fn() {
+    std::string path;
+    dl_iterate_phdr([](struct dl_phdr_info* i, size_t, void* p) {
+        const char* n = i->dlpi_name;
+        const size_t l = n ? std::strlen(n) : 0;
+        if (l >= 10 && std::strcmp(n + l - 10, "/libr4d.so") == 0) { *(std::string*)p = n; return 1; }
+        return 0;
+    }, &path);
+    if (path.empty())
+        if (const char* home = std::getenv("RADIANCE_HOME")) path = std::string(home) + "/kernels/libr4d.so";
+    void* h = path.empty() ? nullptr : dlopen(path.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+    void* f = h ? dlsym(h, "r4d_mxf_xod_bind") : nullptr;
+    if (!f) f = dlsym(RTLD_DEFAULT, "r4d_mxf_xod_bind");
+    if (h) dlclose(h);   /* NOLOAD: drops only the reference this took */
+    return reinterpret_cast<XodBindFn>(f);
+}
 
 }  // namespace
 
@@ -159,6 +190,23 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
             std::memset(x->sdone, 0, 4 * kXpSlotsMax);
             RAD_INFO("rank %d: in-layer expert staging (lever XO) on: up to %d copies a routed layer, ring %s", rank_, x->xo_n,
                      humanb((int64_t)x->xo_n * (int64_t)x->slot).c_str());
+            /* Lever XOD: bind this card (current: rad_dev_set above) to XO's mailbox, planned count and done words, so the
+             * resident MXF launches' copy blocks stage the plan and write the done words the splits read; then xo_stage_run
+             * hands the serve thread nothing. A lib without the entry, or a refused bind, keeps XO's serve thread (logged).
+             * Rule A: a slot is read only after its done word names the plan, and the copy blocks run in a launch that
+             * precedes the reading split in stream order. The binding outlives nothing: xp_close runs at shutdown only. */
+            if (xo_dev_env()) {
+                const XodBindFn fn = xod_bind_fn();
+                const int rc = fn ? fn(-1, rad_dev_device_ptr(x->sbox), x->snrec, (uint32_t*)rad_dev_device_ptr(x->sdone))
+                                  : RAD_E_DEVICE;
+                x->xo_dev = rc == RAD_OK;
+                if (x->xo_dev)
+                    RAD_INFO("rank %d: lever XOD on (RADIANCE_XO_DEV=1): XO's copies run in libr4d's MXF launches "
+                             "(R4D_MXF_XOD), no serve-thread lists", rank_);
+                else
+                    RAD_WARN("rank %d: lever XOD off: %s; XO's serve thread stages the copies", rank_,
+                             fn ? "libr4d refused the bind" : "libr4d has no r4d_mxf_xod_bind");
+            }
         }
     }
     std::memset((void*)x->box, 0, sizeof(XpBox) * kXpGroups);
@@ -574,16 +622,18 @@ int Ctx::xo_stage_run(const RadPrefetchNext& nx, rad_buf counts) {
                             (XpBox*)rad_dev_device_ptr(x.sbox), seq, x.xo_n, x.sidx, x.ssaved, x.scls, x.xstats,
                             (fn4::pp_xo_skip() & 4) ? kXoCutAlign : 0, (void*)cur_stream()))   /* tp8 loop D158: bit 4 */
         return RAD_E_DEVICE;
-    {
-        XpReq r;
-        r.g = 0;
-        r.seq = seq;
-        r.valid = true;
-        r.stage = true;
-        std::lock_guard<std::mutex> lk(x.mu);
-        x.q.push_back(r);
+    if (!x.xo_dev) {   /* lever XOD: the bound card's MXF launches copy the plan themselves */
+        {
+            XpReq r;
+            r.g = 0;
+            r.seq = seq;
+            r.valid = true;
+            r.stage = true;
+            std::lock_guard<std::mutex> lk(x.mu);
+            x.q.push_back(r);
+        }
+        x.cv.notify_one();
     }
-    x.cv.notify_one();
     x.xo_layer = layer;
     x.xo_ne = (uint32_t)nx.n_expert;
     if (x.log_windows && ++x.xo_calls % kXpWindow == 0 &&
