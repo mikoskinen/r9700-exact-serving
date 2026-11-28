@@ -729,6 +729,79 @@ TEST(pfr_the_run_phase_flushes_a_deferred_swap_once_before_its_first_wait) {
     rad_event_destroy(ev);
 }
 
+/* Lever LRL (tp8 loop P163 (e), residency.h lrl_armed / lrl_next_op / lrl_at_op): while the placement holds a rolled leave's parts the
+ * run phase asks it only at ops at or past the next part's op, before that op's tables are resolved, and syncs what the part moved
+ * (the changed weights' table entries) before the op; nothing armed = never asked; a part whose op is never issued is never asked. */
+struct LrlResidency : TableResidency {
+    bool armed = false;
+    int64_t next = -1;
+    std::vector<rad_op> asked;
+    rad_weight move_w = 0;
+    void* move_to = nullptr;
+    bool lrl_armed() const override { return armed; }
+    int64_t lrl_next_op() const override { return armed ? next : -1; }
+    int lrl_at_op(rad_op h) override {
+        asked.push_back(h);
+        armed = false;                       /* the one part fired */
+        if (move_to) move(move_w, move_to);  /* what prompt_swap does to a weight it moves */
+        return 1;
+    }
+};
+TEST(lrl_the_run_phase_fires_an_armed_part_at_its_op_and_syncs_what_it_moved_before_it) {
+    static uint16_t expert_bytes[8][32], moved_bytes[32];
+    Fixture f;
+    rad_weight dw = f.add_weight("blk.0.attn.w", RAD_BF16, 8, 4, g_weight_bytes);
+    std::vector<rad_weight> w0, w1;
+    for (int e = 0; e < 4; ++e) w0.push_back(f.add_weight(("blk.0.e" + std::to_string(e)).c_str(), RAD_BF16, 8, 4, expert_bytes[e]));
+    for (int e = 0; e < 4; ++e) w1.push_back(f.add_weight(("blk.1.e" + std::to_string(e)).c_str(), RAD_BF16, 8, 4, expert_bytes[4 + e]));
+    rad_buf x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
+    rad_buf y = f.add_buffer("y", RAD_BF16, 64, 8, 1024);
+    rad_op dense = f.add_op("gemm_nt", "M", { 8192 }, { k_pre }, { "prefill" }, &g_gemm_schema, { dw });
+    rad_op moe0 = f.add_op("moe_gemm", "M", { 8192 }, { k_pre }, { "prefill" }, &g_moe_schema, w0);
+    rad_op moe1 = f.add_op("moe_gemm", "M", { 8192 }, { k_pre }, { "prefill" }, &g_moe_schema, w1);
+    LrlResidency res;
+    res.slot.assign(f.P.weights.size(), rad::WeightSlot{});
+    res.slot[(size_t)dw].ptr = g_weight_bytes;
+    for (int e = 0; e < 4; ++e) res.slot[(size_t)w0[(size_t)e]] = rad::WeightSlot{ expert_bytes[e], nullptr, 1 };
+    for (int e = 0; e < 4; ++e) res.slot[(size_t)w1[(size_t)e]] = rad::WeightSlot{ expert_bytes[4 + e], nullptr, 1 };
+    CHECK_OK(f.start(&res));
+    RadOperand od[3] = { RAD_B(x), RAD_W(dw), RAD_B(y) };
+    RadOperand o0[3] = { RAD_B(x), RAD_WTAB(w0[0], 4), RAD_B(y) };
+    RadOperand o1[3] = { RAD_B(x), RAD_WTAB(w1[0], 4), RAD_B(y) };
+    auto pass = [&](Ctx& c) {
+        CHECK_OK(c.issue(dense, od, 3, RAD_N_BATCH));
+        CHECK_OK(c.issue(moe0, o0, 3, RAD_N_BATCH));
+        CHECK_OK(c.issue(moe1, o1, 3, RAD_N_BATCH));
+    };
+    CHECK_OK(f.step(2048, 1, pass));   /* nothing armed: never asked (the tables checked) */
+    CHECK(res.asked.empty());
+    /* armed at moe1's op: asked once, at moe1, and the weight the part moved (one of layer 0's experts: its last reader moe0 was
+     * issued before) is synced before moe1's tables -- the residency's change list is empty behind the op */
+    res.armed = true;
+    res.next = (int64_t)moe1;
+    res.move_w = w0[1];
+    res.move_to = moved_bytes;
+    CHECK_OK(f.step(2048, 2, pass));
+    REQUIRE(res.asked.size() == 1);
+    CHECK_EQ((int64_t)res.asked[0], (int64_t)moe1);
+    CHECK(!res.armed);
+    CHECK(res.changed.empty());   /* sync_residency took the change at moe1 */
+    CHECK(res.slot[(size_t)w0[1]].ptr == moved_bytes);
+    /* armed at an op past every op the pass issues: never asked, still armed (the engine disarms it behind the head) */
+    res.asked.clear();
+    res.armed = true;
+    res.next = (int64_t)moe1 + 100;
+    res.move_to = nullptr;
+    CHECK_OK(f.step(2048, 3, pass));
+    CHECK(res.asked.empty());
+    CHECK(res.armed);
+    res.armed = false;
+    /* the next pass reads layer 0's moved expert where the residency says (moe0 re-resolves it: one lookup more than an unmoved one) */
+    CHECK_OK(f.step(2048, 4, pass));
+    CHECK(res.asked.empty());
+    f.ctx.shutdown();
+}
+
 /* tp8 loop P146 diagnostic PTR (RADIANCE_PP_PTRACE=N): on rank 0, a pass of a step at context 0 with >= 1024 prompt rows and no
  * decode row gets a mark at its start and after each of its first N device ops, and ONE line once they land: the first routed op
  * (a weight-table operand) by index, the ops by name, the waits their operands put. Every other pass (decode, a later chunk, fewer

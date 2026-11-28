@@ -1884,8 +1884,10 @@ int Ctx::play_pass(PassTape& t) {
 int Ctx::run_pass(const RadBatch* b) {
     const auto bump = [](std::atomic<int64_t>& c) { c.fetch_add(1, std::memory_order_relaxed); };
     scratch_cur_[0] = scratch_cur_[1] = 0;
-    /* A pass the stager armed for is issued live: see runtime/stager.h. */
-    if (!tape_on_ || staging_) { bump(pc_unkeyed_); arch_step_(this, b); return RAD_OK; }
+    /* A pass the stager armed for is issued live: see runtime/stager.h. Lever LRL (residency.h lrl_armed; tp8 loop P163 (e)): so is a
+     * pass with a rolled leave's parts armed (the prompt's last head) -- its parts fire from the live issue (Ctx::issue), which a play
+     * never reaches, and a recording must not capture a part's swap */
+    if (!tape_on_ || staging_ || (residency_ && residency_->lrl_armed())) { bump(pc_unkeyed_); arch_step_(this, b); return RAD_OK; }
     const uint64_t key = pass_key(b);
     if (key == 0) { bump(pc_unkeyed_); arch_step_(this, b); return RAD_OK; }
     if (std::find(tape_refused_.begin(), tape_refused_.end(), key) != tape_refused_.end()) {
