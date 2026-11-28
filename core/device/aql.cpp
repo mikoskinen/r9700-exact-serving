@@ -2233,8 +2233,9 @@ int64_t card_available(int ord);   /* below ("device allocations") */
  * g_cwr_mu, so two cards' queues are told apart), and each range the call mapped that cwsr_ram.h's size rule takes AND whose SVM
  * attributes are the thunk's save area for this card (prefetch location = this card's gpu_id, preferred location = system memory;
  * libhsakmt queues.c register_svm_range) gets its prefetch location set to system memory (AMDKFD_IOC_SVM, the driver migrates it
- * there in the call). Nothing else is touched: a range of another card, a non-SVM range (UNDEFINED), a mixed one is left. Only
- * streams made before the engine serves (not lever ASK's late ones: a migration quiesces the process's queues once). */
+ * there in the call). Nothing else is touched: a range of another card, a non-SVM range (UNDEFINED), a mixed one is left. A stream
+ * made after the engine serves (lever ASK's late ones: the second compute lane is built on first use) is moved too, since the budget
+ * charges every queue at the size it measured with the lever on; its migration quiesces the process's queues once, a few ms. */
 std::mutex g_cwr_mu;
 
 bool cwr_on() {
@@ -2345,8 +2346,8 @@ void cwr_move(int ord, const std::vector<cwr::Range>& before) {
     if (first && moved > 0)
         RAD_INFO("lever CWR (RADIANCE_QUEUE_CWSR_RAM=1, tp8 loop D200): card %d: %d queue context save area(s) (%.2f MiB, the first "
                  "at 0x%llx: this queue's and any the runtime made on the card before it) moved to host memory%s; the driver's "
-                 "available VRAM %+.2f MiB (every queue the core makes before it serves does the same; the budget's 'hardware "
-                 "queues' line measures the rest)", ord, moved, (double)bytes / 1048576.0, (unsigned long long)at0,
+                 "available VRAM %+.2f MiB (every queue the core makes does the same; the budget's 'hardware queues' line "
+                 "measures the rest)", ord, moved, (double)bytes / 1048576.0, (unsigned long long)at0,
                  via_rt ? " through the runtime's SVM prefetch" : "", a0 >= 0 && a1 >= 0 ? (double)(a1 - a0) / 1048576.0 : 0.0);
     if (moved == 0 && (c.none == 1 || refused > 0))
         RAD_WARN("lever CWR (RADIANCE_QUEUE_CWSR_RAM=1, tp8 loop D200): card %d: queue %d's context save area was %s (%zu new "
@@ -2367,7 +2368,7 @@ int a_stream_create(RadStream* out, int high_priority) {
     s->agent = d.agent;
     s->late = g_streams_sealed.load(std::memory_order_acquire);   /* lever ASK (tp8 loop P155) */
     /* lever CWR (tp8 loop D200): the maps before the queue, under the lock that keeps another card's queue out of the diff */
-    const bool cwr = cwr_on() && !s->late;
+    const bool cwr = cwr_on();
     std::unique_lock<std::mutex> cwr_lk;
     std::vector<cwr::Range> cwr_before;
     if (cwr) {
