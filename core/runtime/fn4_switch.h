@@ -910,6 +910,8 @@
  *                   + 8 lever FSA (D154; 8 .. 13), + 16 FSA without its loan hold (24 .. 29), + 32 FSA on one-prompt split passes
  *                   only (D160, lever FS1; 40 .. 45, 56 .. 61), + 64 x K (K 1 .. 3, with + 8: FSA copies only the units
  *                   one of the last K big steps routed; D181, lever FSK; 72 .. 253): see stage_noyield_fsa / _hold / _one / _fsk.
+ *                   + 512 on any value (tp8 loop D179, lever PHS, DECODE round 145; the LEADER's): a BGH-held newcomer's head's first
+ *                   routed layers pre-staged at lever SA's place while the hold lasts (stage_noyield_phs).
  *   arena_hold      core, BOTH nodes (tp8 loop D151, lever ALH, DECODE round 122; 133 here, after stage_noyield): H = 1 .. 60000 --
  *                   the activation arena's loan to the expert slab regrows H ms after the last step larger than today's (the floor
  *                   falls to the latest step's level), instead of the start's RADIANCE_ARENA_HOLD_MS (unset: 2000 ms); a step whose
@@ -1820,10 +1822,14 @@ inline bool stage_noyield_fsw(int v) { return stage_noyield_fsk(v) > 0 && (v & 2
  * + 32 more (with + 8) for FSA on one-prompt split passes only (D160), + 64 x K (with + 8) for FSA's pick (D181), + 256 (with
  * the pick) for the pick on X1-waiting bodies only (D186) */
 inline bool stage_noyield_ok(int v) {
-    const int f = (v >> 3) & 7, k = (v >> 6) & 3, w = v >> 8;
-    return v >= 0 && (v & 7) <= 5 && (f == 0 || f == 1 || f == 3 || f == 5 || f == 7) && w <= 1 && (k == 0 || (f & 1) != 0) &&
+    const int f = (v >> 3) & 7, k = (v >> 6) & 3, w = (v >> 8) & 1;   /* tp8 loop D179: + 512 (bit 9) is lever PHS's, on any value */
+    return v >= 0 && v < 1024 && (v & 7) <= 5 && (f == 0 || f == 1 || f == 3 || f == 5 || f == 7) && (k == 0 || (f & 1) != 0) &&
            (w == 0 || k != 0);
 }
+/* tp8 loop D179 (lever PHS, DECODE round 145): stage_noyield + 512 -- a pipeline LEADER pre-stages a BGH-held newcomer's head's first
+ * routed layers at lever SA's place while the hold lasts (Engine::phs_step, PrefillStager::prestage_early); a follower ignores it.
+ * Placement only (rule A). */
+inline bool stage_noyield_phs(int v) { return v > 0 && (v & 512) != 0; }
 /* tp8 loop D151 (arena_hold, lever ALH): the switch once set, else RADIANCE_ARENA_ALH_MS at start (H 1 .. 60000; anything else 0) --
  * 0 = today: the start's RADIANCE_ARENA_HOLD_MS, else 2000 ms. */
 int  arena_hold();

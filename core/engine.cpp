@@ -2781,6 +2781,7 @@ int Engine::arena_step(const RadBatch* b) {
         /* lever BRL (tp8 loop D173): an armed step at a leader rung keeps the stager's ring at the rung's place (arena_lent_sa) */
         const int64_t brl_off = brl_lvl && (size_t)level < r->arena_brl_off.size() ? r->arena_brl_off[(size_t)level] : -1;
         const bool brl_ring = brl_off >= 0 && mixed_ok && !sp_stream;
+
         const int64_t allow = sa || brl_ring ? r->arena_lent_sa[(size_t)level] : r->arena_lent[(size_t)level];
         /* Lever SA's VRAM price: the loan its step takes back beyond what the level itself would. */
         if (sa)
@@ -2807,6 +2808,13 @@ int Engine::arena_step(const RadBatch* b) {
                          : arena_last_ == arena_span_rows_ && (r->arena_low_off >= 0 || sa)
                                ? r->stager.ring_low() : nullptr;
         r->stager.set_ring(ring);
+        /* Lever PHS (tp8 loop D179): an UNARMED step whose level's buffers may reach lever SA's place (the full plan, a level above the
+         * span's) leaves no pre-staged layer there: its compute stream waits on their copies, then they leave. (An armed step at another
+         * place withdraws them at its ring move, whose first op waits on the transfer stream.) */
+        if (!ring && r->stager.phs() && (level == 0 || arena_last_ > arena_span_rows_)) {
+            RAD_TRY(rad_dev_set(r->device));
+            r->stager.drop_early_wait(r->ctx.stream());
+        }
         /* Lever SA: this step's pick (stage_pick) applies to a stage_short step only. */
         r->stager.set_short(sa, spick);
         /* Lever SP: this step's full pick (stage_full_pick) applies to a full-plan step with its ring only; the counter
@@ -2820,7 +2828,88 @@ int Engine::arena_step(const RadBatch* b) {
         /* lever EKP (tp8 loop D148): RADIANCE_STAGE_KEEP_EARLY at start, or fn4 stage_noyield + 2 x M in process (the larger) */
         r->stager.set_keep_early(std::max(stage_keep_early_mode(), fn4::stage_noyield_ekp(fn4::stage_noyield())));
     }
+    /* Lever PHS (tp8 loop D179): a BGH-held newcomer's head pre-staged behind this step (phs_step's conditions) */
+    if (phs_on())
+        if (const int ps = phs_step(b, level); ps < 0) return ps;
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    return RAD_OK;
+}
+
+/* Lever PHS (tp8 loop D179, DECODE round 145): RADIANCE_STAGE_PHS=1 at start (the leader's), else fn4 stage_noyield + 512. */
+static bool stage_phs_env() {
+    static const bool on = [] {
+        const char* e = getenv("RADIANCE_STAGE_PHS");
+        return e && !std::strcmp(e, "1");
+    }();
+    return on;
+}
+
+bool Engine::phs_on() const {
+    return pp_on() && pp_leader() && (stage_phs_env() || fn4::stage_noyield_phs(fn4::stage_noyield()));
+}
+
+/* Lever PHS (engine.h): at a step's release, every rank thread parked, after arena_step set the step's level and ring. Acts only when
+ * lever SA can arm (stage_short > 0 and its place on every rank), the step is no encoder pass, runs at or below the span's shared level
+ * (its buffers stay below lever SA's place) and arms no stager, no rank holds early layers or held places, and BGH holds a BG lane's
+ * one whole newcomer whose rows lever SA would arm alone (stage_short .. the span's rows): once a hold episode, every rank's loan to
+ * lever SA's allowance at the span's level (not above the step's own) and the head's first routed layers below the cut pre-staged at
+ * lever SA's place with stage_pick's units. */
+int Engine::phs_step(const RadBatch* b, int level) {
+    static bool said = false;
+    if (!said) {
+        said = true;
+        RAD_INFO("lever PHS (tp8 loop D179; %s): on this leader -- while BGH holds a BG lane's one whole newcomer for company, a "
+                 "release that arms nothing at or below the span's level pre-stages the newcomer's head's first routed layers at lever "
+                 "SA's place (stage_pick's units), the loan held at SA's allowance until the head adopts them or the hold's window "
+                 "(H + 1 s) ends; placement only",
+                 stage_phs_env() ? "RADIANCE_STAGE_PHS=1" : "fn4 stage_noyield + 512");
+    }
+    if (!b || b->enc || ranks_.empty() || level == 0 || arena_span_rows_ <= 0 || arena_last_ > arena_span_rows_) return RAD_OK;
+    const int ssh = stage_short_.load(std::memory_order_relaxed);
+    if (ssh <= 0 || !sa_capable_) return RAD_OK;
+    size_t span_k = 0;
+    for (size_t k = 1; k < arena_rows_.size(); ++k)
+        if (arena_rows_[k] == arena_span_rows_) span_k = k;
+    if (span_k == 0) return RAD_OK;
+    for (const auto& r : ranks_)
+        if (!r->stager.enabled() || r->stager.want() != nullptr || r->stager.has_early() || r->stager.has_held() ||
+            !r->stager.ring_low() || r->arena_sa_off < 0 || span_k >= r->arena_lent_sa.size() || (size_t)level >= r->arena_lent.size())
+            return RAD_OK;
+    int lane = -1;
+    int64_t t0 = 0, rows = 0;
+    if (!lanes_.bgh_hold_now(&lane, &t0, &rows)) return RAD_OK;
+    if (lane == phs_ep_lane_ && t0 == phs_ep_t0_) return RAD_OK;   /* this episode was tried */
+    phs_ep_lane_ = lane;
+    phs_ep_t0_ = t0;
+    ++phs_eps_;
+    if (rows < (int64_t)ssh || rows > arena_span_rows_) {   /* alone it would not arm at lever SA's place */
+        ++phs_rows_out_;
+        return RAD_OK;
+    }
+    const int spick = stage_pick_.load(std::memory_order_relaxed);
+    const int32_t cut = cfg_.pp_cut_h > 0 ? (int32_t)cfg_.pp_cut_h : INT32_MAX;   /* the head part's layers: [0, h) */
+    int32_t made = 0;
+    for (auto& r : ranks_) {
+        RAD_TRY(rad_dev_set(r->device));
+        const int64_t allow = std::min(r->arena_lent[(size_t)level], r->arena_lent_sa[span_k]);
+        if (r->mover.loan(Mover::kLendArena) > allow || r->mover.loan_held(Mover::kLendArena) > allow) {
+            const int st = r->mover.reclaim(Mover::kLendArena, allow, &r->heat);
+            if (st < 0) {
+                RAD_ERR("rank %d: lever PHS taking the arena back to lever SA's allowance: %s", r->index, rad_strerror(st));
+                return st;
+            }
+            if (r.get() == ranks_[0].get()) ++phs_recalls_;
+        }
+        int32_t n = 0;
+        RAD_TRY(r->stager.prestage_early(r->stager.ring_low(), r->ctx.stream(), spick, cut, &n));
+        if (r.get() == ranks_[0].get()) made = n;
+    }
+    if (made > 0) {
+        ++phs_made_;
+        phs_t0_ns_ = rad_mono_ns();
+    } else {
+        ++phs_busy_;
+    }
     return RAD_OK;
 }
 
@@ -2935,9 +3024,17 @@ void Engine::arena_tick(uint64_t now_ns) {
      * prompt reads its body from the held slots; a regrow's fills would share its body passes' link and its last full-plan piece's
      * recall would drop them again); the next tick after the leave regrows as before. Placement only. */
     const bool rgh = rgh_holds(!pp_follower(), (fn4::pp_prb_x() & 131072) != 0, prb_mode_, prb_on_);
+    /* Lever PHS (tp8 loop D179): while a pre-staged head's window lasts (BGH's H + 1 s from the pre-staging) the loan regrows only to
+     * lever SA's allowance at the span's level, so the pre-staged layers stay; after it, a regrow drops them first (below) */
+    size_t phs_k = 0;
+    if (!ranks_.empty() && ranks_[0]->stager.phs() && phs_t0_ns_ != 0 &&
+        now_ns - phs_t0_ns_ <= (uint64_t)(lanes_.bg_hold_us() + 1000000) * 1000ull)
+        for (size_t k = 1; k < arena_rows_.size(); ++k)
+            if (arena_rows_[k] == arena_span_rows_) phs_k = k;
     for (auto& r : ranks_) {
         int64_t want = r->arena_lent[(size_t)level];
         if (span_k > 0 && span_k < r->arena_lent_sa.size()) want = std::min(want, r->arena_lent_sa[span_k]);
+        if (phs_k > 0 && phs_k < r->arena_lent_sa.size() && r->stager.phs()) want = std::min(want, r->arena_lent_sa[phs_k]);
         if (want <= r->mover.loan(Mover::kLendArena)) continue;
         if (rgh) {
             if (r.get() == ranks_[0].get()) {
@@ -2950,7 +3047,7 @@ void Engine::arena_tick(uint64_t now_ns) {
         if (r.get() == ranks_[0].get()) ++alh_regrows_;   /* lever ALH's line (tp8 loop D151) */
         /* Lever EKP (tp8 loop D148): kept early layers leave the ring before the loan can place slab units there (every
          * rank thread is parked; the lend's copies queue behind the early ones on the mover's stream) */
-        if (r->stager.keep_early() != 0 && r->stager.has_early()) r->stager.drop_early();   /* modes 1 AND 2 (tp8 loop D151 fix) */
+        if ((r->stager.keep_early() != 0 || r->stager.phs()) && r->stager.has_early()) r->stager.drop_early();   /* modes 1 AND 2 (tp8 loop D151 fix); lever PHS's (D179) */
         /* Lever FSA (tp8 loop D154): a split pass's held places likewise (none outside its segments: the follower ticks after
          * whole frames; the lend's copies queue behind the held ones on the mover's stream, and nothing reads them) */
         if (r->stager.has_held()) r->stager.drop_held(nullptr, true);
@@ -2965,6 +3062,19 @@ void Engine::arena_tick(uint64_t now_ns) {
             ekp_line_sig_ = sig;
             ekp_line_ns_ = now_ns;
             RAD_INFO("%s", ranks_[0]->stager.early_text(ranks_[0]->index).c_str());
+        }
+    }
+    /* Lever PHS's counters (tp8 loop D179), rank 0, at most once a minute while they move (log only; only once PHS has acted) */
+    if (!ranks_.empty() && phs_eps_ > 0) {
+        const PrefillStager::PhsStats& e = ranks_[0]->stager.phs_stats();
+        const int64_t sig = phs_eps_ + e.made + e.adopted + e.kept + e.kept_armed + e.drop_armed + e.drop_rebase + e.drop_loan + e.drop_level;
+        if (sig != phs_line_sig_ && now_ns - phs_line_ns_ >= 60ull * 1000000000ull) {
+            phs_line_sig_ = sig;
+            phs_line_ns_ = now_ns;
+            RAD_INFO("%s; the engine: %lld hold episodes seen, %lld pre-staged, %lld with the newcomer's rows outside lever SA's "
+                     "(< stage_short or > the span's), %lld staged nothing, %lld loan recalls for it",
+                     ranks_[0]->stager.phs_text(ranks_[0]->index).c_str(), (long long)phs_eps_, (long long)phs_made_,
+                     (long long)phs_rows_out_, (long long)phs_busy_, (long long)phs_recalls_);
         }
     }
     alh_note(now_ns);   /* lever ALH's loan line (tp8 loop D151; log only, every mode) */

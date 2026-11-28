@@ -1538,6 +1538,20 @@ private:
     /* lever EKP (tp8 loop D148): the counters line's last sum and time (arena_tick) */
     int64_t  ekp_line_sig_ = 0;
     uint64_t ekp_line_ns_ = 0;
+    /* Lever PHS (tp8 loop D179, DECODE round 145; fn4 stage_noyield + 512 or RADIANCE_STAGE_PHS=1 at start, a pipeline LEADER's): while
+     * BGH holds a BG lane's one whole newcomer for company, a step's release that arms nothing and runs at or below the span's shared
+     * level pre-stages that newcomer's head's first routed layers at lever SA's place on every rank (PrefillStager::prestage_early),
+     * the arena's loan taken to lever SA's allowance first and held there by arena_tick while the hold lasts (its window: BGH's H +
+     * 1 s from the pre-staging); one pre-staging a hold episode (the BG lane and its inbox's first lend time). phs_step's conditions
+     * and its counters: hold episodes seen, tries by outcome, the recalls it made; the counters line's last sum and time. */
+    bool     phs_on() const;
+    int      phs_step(const RadBatch* b, int level);
+    int      phs_ep_lane_ = -1;
+    int64_t  phs_ep_t0_ = 0;
+    uint64_t phs_t0_ns_ = 0;
+    int64_t  phs_eps_ = 0, phs_made_ = 0, phs_rows_out_ = 0, phs_busy_ = 0, phs_recalls_ = 0;
+    int64_t  phs_line_sig_ = 0;
+    uint64_t phs_line_ns_ = 0;
     /* VRAM the budget reserves for allocations after start(), on top of --gpu-headroom-mib: the
      * step batch's staging (allocated by serve()) and what is built on first use, if ever (the KV
      * tiers' copy staging, the second compute lane's queue). Bring-up's final VRAM reading is

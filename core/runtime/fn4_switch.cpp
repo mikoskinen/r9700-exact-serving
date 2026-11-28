@@ -617,7 +617,7 @@ int env_stage_noyield() {
         if (e && e[0] == '1' && e[1] == 0) return 1;
         char* end = nullptr;
         const long v = e && *e ? std::strtol(e, &end, 10) : 0;
-        return end && !*end && v >= 8 && v <= 509 && stage_noyield_ok((int)v) ? (int)v : 0;   /* D160: + 32 -> 61; D181: + 64 x K -> 253; D186: + 256 -> 509 */
+        return end && !*end && v >= 8 && v <= 1021 && stage_noyield_ok((int)v) ? (int)v : 0;   /* D160: + 32 -> 61; D181: + 64 x K -> 253; D186: + 256 -> 509; D179: + 512 -> 1021 (PHS) */
     }();
     return env;
 }
@@ -2503,7 +2503,9 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                             "56 .. 61; + 64 x K, K 1 .. 3, with FSA (lever FSK, tp8 loop D181): an FSA segment copies only the "
                             "pooled units one of the last K recorded big steps routed (lever SA's stage_pick rule), the rest read "
                             "in place: 72 .. 253; + 256 more with K >= 1 (lever FSW, tp8 loop D186): the pick arms only a body whose "
-                            "X1 has not landed at its first segment, one whose X1 is in runs unarmed: 328 .. 509";
+                            "X1 has not landed at its first segment, one whose X1 is in runs unarmed: 328 .. 509; + 512 on any of these "
+                            "(lever PHS, tp8 loop D179: a pipeline leader pre-staging a BGH-held newcomer's head's first routed layers "
+                            "at lever SA's place while the hold lasts; a follower ignores it): 512 .. 1021";
             return false;
         }
         return true;

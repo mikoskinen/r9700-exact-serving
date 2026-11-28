@@ -174,6 +174,37 @@ public:
     const EarlyStats& early_stats() const { return es_; }
     /* One line of EarlyStats (log only), on `rank`. */
     std::string early_text(int rank) const;
+    /* ---- lever PHS (tp8 loop D179, DECODE round 145): a held newcomer's head PRE-STAGED -----------------------------
+     *
+     * On the pipeline leader BGH holds a BG lane's one whole newcomer up to H x 100 ms for company while the decode lanes run;
+     * the pass that ends the hold is the newcomer's head (alone or with the company), copy-bound (milestone 7's c16 heads: 166-215 ms,
+     * 141-169 ms of copy lists at ~17 GB/s). prestage_early(place, s, pick, layer_end), called by the engine between passes with
+     * every rank thread parked and the arena's loan already below `place` (lever SA's place): the ring moves to `place` (its first
+     * copy waits for the compute work queued on `s` so far, which may have used the memory: a rung's or the full plan's buffers;
+     * every place in the ring is retired between passes), and the first routed layers before `layer_end` are staged there with lever
+     * SA's pick (`pick` 0: every pooled unit; K: the units one of the last K recorded steps routed), whole layers only, each within
+     * half the ring, ungated (on the transfer stream behind the decode passes queued so far), as a pass's end stages the next prompt
+     * pass's first layers -- and published home at once (EKP's hide), so nothing a pass before the head issues reads the copies.
+     * They are then EKP's early layers under mode 2's rule whatever keep_early() says: kept across unarmed passes and across an armed
+     * pass that starts past them (the other BG lane's tail part), adopted by the next armed pass at the same ring that starts at the
+     * first routed layer (the held newcomer's head when it arms at lever SA's place), withdrawn by a ring move (a head that arms at a
+     * BRL rung or the full plan), drop_early (a loan growth) or drop_early_wait (a pass whose buffers reach the place). Placement only:
+     * an armed pass reads the pool's bytes from copies; no pass reads a copy before its own first op waited on it. Nothing (returns
+     * RAD_OK, *layers 0) when the stager is disabled, armed, holds early layers or held places, or no layer has room / a pooled unit. */
+    int  prestage_early(char* place, RadStream s, int pick, int32_t layer_end, int32_t* layers);
+    /* Whether the early layers now in the ring are PHS's. */
+    bool phs() const { return phs_ && n_early_ > 0; }
+    /* The early layers leave (none: nothing), `s` first waiting on their copies (a pass whose buffers reach them). Rank thread parked. */
+    void drop_early_wait(RadStream s);
+    /* PHS's counters (cumulative): pre-stagings made (layers, bytes), tries that staged nothing; the pre-staged layers' ends --
+     * adopted by an armed pass (passes / layers), kept across an unarmed pass / an armed pass past them, withdrawn by an armed pass not
+     * at the first routed layer, a ring move, a loan growth (drop_early), a pass's level (drop_early_wait). */
+    struct PhsStats {
+        int64_t made = 0, layers = 0, bytes = 0, none = 0, adopted = 0, adopted_layers = 0, kept = 0, kept_armed = 0;
+        int64_t drop_armed = 0, drop_rebase = 0, drop_loan = 0, drop_level = 0;
+    };
+    const PhsStats& phs_stats() const { return ps_; }
+    std::string phs_text(int rank) const;
     /* ---- lever FSA (tp8 loop D154, DECODE round 124): a split pass's segments, one walk ----------------------------
      *
      * A pipeline follower runs a BG newcomer's body (a lone prefill pass of >= RADIANCE_PP_SEG_ROWS rows) in layer segments,
@@ -431,6 +462,11 @@ private:
     int      keep_early_ = 0;
     int32_t  kept_n_ = 0;              /* mode 2: the early layers an armed pass keeps across itself (restored at its end) */
     EarlyStats es_;
+    /* Lever PHS: the early layers now in the ring are prestage_early's (cleared when they leave or are adopted), the counters, the
+     * move's wait event. */
+    bool     phs_ = false;
+    PhsStats ps_;
+    RadEvent phs_c_ = nullptr;
     void     hide_early();
     int64_t  early_bytes() const;
     /* Lever FSA: the next pass's set_cont, this pass's (taken at begin_pass), the split pass whose places are held (0:

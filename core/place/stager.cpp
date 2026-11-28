@@ -45,6 +45,7 @@ PrefillStager::~PrefillStager() {
         if (g) rad_event_destroy(g);
     if (moved_t_) rad_event_destroy(moved_t_);
     if (moved_c_) rad_event_destroy(moved_c_);
+    if (phs_c_) rad_event_destroy(phs_c_);   /* lever PHS (tp8 loop D179) */
     for (LinePend& p : line_pend_) line_give(p);
     for (RadEvent e : line_free_) rad_event_destroy(e);
 }
@@ -376,10 +377,12 @@ bool PrefillStager::begin_pass(const RadBatch* b) {
         }
     }
     if (!armed_) {
-        /* Lever EKP (tp8 loop D148): mode 1 publishes the early layers home and keeps their copies */
-        if (keep_early_ >= 1 && n_early_ > 0) {
+        /* Lever EKP (tp8 loop D148): mode 1 publishes the early layers home and keeps their copies; lever PHS's (tp8 loop D179) are
+         * kept the same way in every mode */
+        if ((keep_early_ >= 1 || phs_) && n_early_ > 0) {
             hide_early();
             ++es_.kept;
+            if (phs_) ++ps_.kept;
         } else {
             if (n_early_ > 0) ++es_.drop_unarmed;
             withdraw_early();
@@ -388,6 +391,7 @@ bool PrefillStager::begin_pass(const RadBatch* b) {
     }
     if (move) {
         if (n_early_ > 0) ++es_.drop_rebase;
+        if (n_early_ > 0 && phs_) ++ps_.drop_rebase;   /* lever PHS: a head that arms at another place (a BRL rung, the full plan) */
         if (want_ == base_) ++fs_.stale_moves;   /* tp8 loop D157: in place, behind a noted write */
         withdraw_early();
         rebase_ = true;
@@ -441,6 +445,7 @@ void PrefillStager::withdraw_early() {
         if (!p.retired) retire(p);
     }
     n_early_ = 0;
+    phs_ = false;   /* lever PHS (tp8 loop D179) */
 }
 
 /* Lever EKP: the early layers' units published at their pool slots; the copies stay where they are. */
@@ -466,7 +471,88 @@ int64_t PrefillStager::need_before_end() const {
 void PrefillStager::drop_early() {
     if (n_early_ <= 0) return;
     ++es_.drop_loan;
+    if (phs_) ++ps_.drop_loan;   /* lever PHS (tp8 loop D179) */
     withdraw_early();
+}
+
+/* ---- lever PHS (tp8 loop D179, DECODE round 145; stager.h) ---------------------------------------------------------------- */
+void PrefillStager::drop_early_wait(RadStream s) {
+    if (n_early_ <= 0) return;
+    if (s)
+        for (int32_t i : ring_order_) {
+            const Place& p = place_[i];
+            if (!p.retired && p.done) (void)rad_event_wait(s, p.done);
+        }
+    if (phs_) ++ps_.drop_level;
+    withdraw_early();
+}
+
+int PrefillStager::prestage_early(char* place, RadStream s, int pick, int32_t layer_end, int32_t* layers) {
+    if (layers) *layers = 0;
+    if (!place || !s || !enabled() || armed_ || n_early_ > 0 || kept_n_ > 0 || held_id_ > 0) return RAD_OK;
+    for (int32_t i : ring_order_)
+        if (!place_[i].retired) return RAD_OK;   /* between passes every place is retired; anything else: leave it */
+    const RadStream t = mover_->transfer_stream();
+    if (!phs_c_ && rad_event_create_local(&phs_c_) < 0) return RAD_E_DEVICE;
+    /* The move (rebase's second wait): the first copy into `place` waits for the compute work queued so far, which may have used the
+     * memory. No compute-side wait: the ring's old places are all retired (their readers waited on their copies), and the pass being
+     * released runs below `place` (the engine's rule). */
+    RAD_TRY(rad_event_record(phs_c_, s));
+    RAD_TRY(rad_event_wait(t, phs_c_));
+    while (!ring_order_.empty()) RAD_TRY(recycle_front());
+    head_ = 0;
+    base_ = place;
+    rebase_ = false;
+    stale_ = false;
+    /* lever SA's pick for these copies (stage_layer reads short_ / full_ / pick_, a pass's own; restored after) */
+    const bool short0 = short_, full0 = full_;
+    const int pick0 = pick_;
+    short_ = true;
+    full_ = false;
+    pick_ = pick > 0 ? pick : 0;
+    int rc = RAD_OK;
+    int32_t n = 0;
+    for (int32_t k = 0; (size_t)k < layers_.size() && layers_[(size_t)k].layer < layer_end; ++k) {
+        int got = kLater;
+        rc = stage_layer(k, /*now=*/false, nullptr, &got);
+        if (rc < 0 || got == kLater) break;
+        n = k + 1;
+    }
+    short_ = short0;
+    full_ = full0;
+    pick_ = pick0;
+    n_early_ = n;
+    if (rc < 0) {
+        withdraw_early();
+        return rc;
+    }
+    if (early_bytes() <= 0) {   /* nothing pooled in reach, or no room: no early layers */
+        withdraw_early();
+        ++ps_.none;
+        return RAD_OK;
+    }
+    hide_early();   /* published home: nothing a pass before the head issues reads the copies */
+    phs_ = true;
+    ++ps_.made;
+    ps_.layers += n;
+    ps_.bytes += early_bytes();
+    if (layers) *layers = n;
+    return RAD_OK;
+}
+
+std::string PrefillStager::phs_text(int rank) const {
+    const PhsStats& e = ps_;
+    char buf[768];
+    std::snprintf(buf, sizeof buf,
+                  "lever PHS (tp8 loop D179; fn4 stage_noyield + 512): rank %d -- a held newcomer's head pre-staged %lld times "
+                  "(%lld layers, %.2f GiB; %lld tries found nothing to stage); adopted by an armed pass %lld times (%lld layers); kept "
+                  "across an unarmed pass %lld times, across an armed pass past them %lld times; withdrawn by an armed pass not at the "
+                  "first routed layer %lld, by a ring move (a head at another place) %lld, before a loan growth %lld, for a pass's "
+                  "level %lld",
+                  rank, (long long)e.made, (long long)e.layers, (double)e.bytes / (1024.0 * 1024.0 * 1024.0), (long long)e.none,
+                  (long long)e.adopted, (long long)e.adopted_layers, (long long)e.kept, (long long)e.kept_armed,
+                  (long long)e.drop_armed, (long long)e.drop_rebase, (long long)e.drop_loan, (long long)e.drop_level);
+    return buf;
 }
 
 /* Lever FSA: the held places leave the ring. Nothing read them (no `free` to record); their copies may still be landing, so
@@ -758,13 +844,16 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
             first_li_ = next_;
             int32_t adopt_n = 0;
             if (n_early_ > 0 && next_ != 0) {
-                if (keep_early_ == 2 && next_ >= n_early_) {
+                /* lever PHS (tp8 loop D179): pre-staged early layers take mode 2's rule in every mode */
+                if ((keep_early_ == 2 || phs_) && next_ >= n_early_) {
                     /* lever EKP mode 2: a pass past the early layers keeps them, published home, for the pass after it */
                     hide_early();
                     kept_n_ = n_early_;
                     ++es_.kept_armed;
+                    if (phs_) ++ps_.kept_armed;
                 } else {
                     ++es_.drop_armed;   /* lever EKP's counters */
+                    if (phs_) ++ps_.drop_armed;
                     withdraw_early();
                 }
                 *resync = true;
@@ -772,6 +861,11 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
                 adopt_n = n_early_;
                 ++es_.adopted;
                 es_.adopted_layers += n_early_;
+                if (phs_) {   /* lever PHS: the head (or another armed pass from the first routed layer) adopts them */
+                    ++ps_.adopted;
+                    ps_.adopted_layers += n_early_;
+                    phs_ = false;
+                }
                 staged_any_ = true;   /* prefill15 lever PXS: the adopted layers are this pass's first staged ones */
             }
             next_ = std::max(next_, adopt_n);

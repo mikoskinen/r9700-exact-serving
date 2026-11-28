@@ -291,6 +291,22 @@ public:
         return lane >= 0 && (size_t)lane < inbox_t0_.size() && inbox_t0_[(size_t)lane] > 0 ? now_us - inbox_t0_[(size_t)lane] : 0;
     }
     bool bg_step_in_flight_locked(int lane) const { return lane >= 0 && (size_t)lane < bgt0_.size() && bgt0_[(size_t)lane] > 0; }
+    /* tp8 loop D179 (lever PHS, DECODE round 145; the engine's release, the lock NOT held): a BG lane BGH holds right now -- its inbox
+     * holds ONE whole newcomer, a plan of this inbox's episode was held (Scheduler::bgh_hold marked it), no step of the lane in flight:
+     * true with the first such lane, its episode's start (the inbox's first lend, us) and the newcomer's rows. Takes the lock. */
+    bool bgh_hold_now(int* lane, int64_t* t0_us, int64_t* rows) const {
+        if (!mu_) return false;
+        std::lock_guard<std::mutex> lk(*mu_);
+        for (int l = 0; l < (int)inbox_.size(); ++l) {
+            if (!is_bg(l) || (size_t)l >= bgh_held_.size() || !bgh_held_[(size_t)l]) continue;
+            if (!inbox_one_whole_locked(l) || bg_step_in_flight_locked(l)) continue;
+            if (lane) *lane = l;
+            if (t0_us) *t0_us = (size_t)l < inbox_t0_.size() ? inbox_t0_[(size_t)l] : 0;
+            if (rows) *rows = inbox_[(size_t)l][0].e.n_tokens;
+            return true;
+        }
+        return false;
+    }
     /* its counts: plans where BGC put the busy BG lanes first, newcomers then lent to a busy BG lane / to an idle one (no busy lane
      * had room or the join window refused) */
     enum { kBgcPlans, kBgcBusy, kBgcIdle, kBghHeld, kBghCompany, kBghAlone, kBghLoad, kBgcN };   /* + BGH: plans held, holds ended with company / alone;
