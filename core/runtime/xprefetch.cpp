@@ -187,13 +187,13 @@ static void xo_dev_open(XpState& x, int rank_) {
         return v;
     }();
     if (!on || x.xo_n <= 0) return;
-    /* The library copies only under its own R4D_MXF_XOD=1..32: bound without it, nothing would stage XO's plan (every pooled unit
-     * read in place, the ring idle) -- keep the serve thread instead. */
+    /* The library copies only under its own R4D_MXF_XOD >= 1 (atoi, taken as 32 above 32): bound without it, nothing would stage
+     * XO's plan (every pooled unit read in place, the ring idle) -- keep the serve thread instead. */
     {
         const char* xe = std::getenv("R4D_MXF_XOD");
         const int xb = xe && *xe ? std::atoi(xe) : 0;
-        if (xb < 1 || xb > 32) {
-            RAD_WARN("rank %d: RADIANCE_XO_DEV=1 needs R4D_MXF_XOD=1..32 (the library's copy blocks; it is %s): XO stages through its "
+        if (xb < 1) {
+            RAD_WARN("rank %d: RADIANCE_XO_DEV=1 needs R4D_MXF_XOD >= 1 (the library's copy blocks; it is %s): XO stages through its "
                      "serve thread, as before (lever XOD, tp8 loop D197)", rank_, xe && *xe ? xe : "unset");
             return;
         }
