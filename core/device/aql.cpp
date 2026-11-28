@@ -2283,37 +2283,29 @@ int cwr_svm(uint32_t op, uint64_t lo, uint64_t bytes, kfd_ioctl_svm_attribute* a
 struct CwrCard { int queues = 0, moved = 0, none = 0, refused = 0; int64_t bytes = 0, avail_delta = 0; };
 CwrCard g_cwr[64];
 
-void cwr_move(int ord, const std::vector<cwr::Range>& before) {
-    if (ord < 0 || ord >= 64 || ord >= (int)G().dev.size()) return;
+/* Moves every save area of card `ord` among `cand` (the size rule, then the SVM attributes); counts into the out-parameters. */
+struct CwrTake { int moved = 0, refused = 0, via_rt = 0; int64_t bytes = 0; uint64_t at0 = 0; };
+CwrTake cwr_take(int ord, const std::vector<cwr::Range>& cand) {
+    CwrTake t;
     const uint32_t gid = G().dev[(size_t)ord].kfd_id;
-    const std::vector<cwr::Range> after = cwr::anon_rw(self_maps());
-    /* the card's first queue here also sweeps what was mapped before it: the runtime's own queues on the card (HIP's, made at the
-     * first device call) carry the same save area; later queues look only at what their own call mapped */
-    const bool sweep = g_cwr[ord].queues == 0;
-    const std::vector<cwr::Range> add = sweep ? after : cwr::added(before, after);
-    const int64_t a0 = card_available(ord);
-    int moved = 0, refused = 0;
-    int64_t bytes = 0;
-    uint64_t at0 = 0;
-    for (const cwr::Range& r : add) {
+    for (const cwr::Range& r : cand) {
         if (!cwr::size_ok(r)) continue;
         kfd_ioctl_svm_attribute q[2] = { { KFD_IOCTL_SVM_ATTR_PREFETCH_LOC, 0 }, { KFD_IOCTL_SVM_ATTR_PREFERRED_LOC, 0 } };
         if (cwr_svm(KFD_IOCTL_SVM_OP_GET_ATTR, r.lo, r.bytes(), q, 2) < 0) continue;
         if (!gid || q[0].value != gid || q[1].value != KFD_IOCTL_SVM_LOCATION_SYSMEM) continue;
-        kfd_ioctl_svm_attribute s[1] = { { KFD_IOCTL_SVM_ATTR_PREFETCH_LOC, KFD_IOCTL_SVM_LOCATION_SYSMEM } };
-        if (cwr_svm(KFD_IOCTL_SVM_OP_SET_ATTR, r.lo, r.bytes(), s, 1) < 0) {
-            ++refused;
+        kfd_ioctl_svm_attribute m[1] = { { KFD_IOCTL_SVM_ATTR_PREFETCH_LOC, KFD_IOCTL_SVM_LOCATION_SYSMEM } };
+        if (cwr_svm(KFD_IOCTL_SVM_OP_SET_ATTR, r.lo, r.bytes(), m, 1) < 0) {
+            ++t.refused;
             continue;
         }
-        ++moved;
-        bytes += (int64_t)r.bytes();
-        if (!at0) at0 = r.lo;
+        ++t.moved;
+        t.bytes += (int64_t)r.bytes();
+        if (!t.at0) t.at0 = r.lo;
     }
     /* The same through the runtime (the thunk's own driver handle), only when the core's handle saw no save area of this card:
      * on a kernel that gives a second /dev/kfd open its own SVM context the ranges are the thunk's alone. */
-    int via_rt = 0;
-    if (moved == 0 && refused == 0) {
-        for (const cwr::Range& r : add) {
+    if (t.moved == 0 && t.refused == 0) {
+        for (const cwr::Range& r : cand) {
             if (!cwr::size_ok(r)) continue;
             hsa_amd_svm_attribute_pair_t q[1] = { { HSA_AMD_SVM_ATTRIB_PREFETCH_LOCATION, 0 } };
             if (hsa_amd_svm_attributes_get((void*)r.lo, (size_t)r.bytes(), q, 1) != HSA_STATUS_SUCCESS) continue;
@@ -2328,31 +2320,43 @@ void cwr_move(int ord, const std::vector<cwr::Range>& before) {
                     if (std::chrono::steady_clock::now() > t_end) { ok = false; pending = true; break; }
             }
             if (!pending) hsa_signal_destroy(sig);   /* a prefetch still pending past 10 s keeps its signal (it decrements it later) */
-            if (!ok) { ++refused; continue; }
-            ++moved;
-            ++via_rt;
-            bytes += (int64_t)r.bytes();
-            if (!at0) at0 = r.lo;
+            if (!ok) { ++t.refused; continue; }
+            ++t.moved;
+            ++t.via_rt;
+            t.bytes += (int64_t)r.bytes();
+            if (!t.at0) t.at0 = r.lo;
         }
     }
+    return t;
+}
+
+void cwr_move(int ord, const std::vector<cwr::Range>& before) {
+    if (ord < 0 || ord >= 64 || ord >= (int)G().dev.size()) return;
+    const std::vector<cwr::Range> after = cwr::anon_rw(self_maps());
+    /* the card's first queue here also sweeps what was mapped before it: the runtime's own queues on the card (HIP's, made at the
+     * first device call) carry the same save area; later queues look only at what their own call mapped */
+    const bool sweep = g_cwr[ord].queues == 0;
+    const std::vector<cwr::Range> add = sweep ? after : cwr::added(before, after);
+    const int64_t a0 = card_available(ord);
+    const CwrTake t = cwr_take(ord, add);
     const int64_t a1 = card_available(ord);
     CwrCard& c = g_cwr[ord];
     const bool first = c.queues++ == 0;
-    c.moved += moved;
-    c.refused += refused;
-    c.none += moved == 0 ? 1 : 0;
-    c.bytes += bytes;
+    c.moved += t.moved;
+    c.refused += t.refused;
+    c.none += t.moved == 0 ? 1 : 0;
+    c.bytes += t.bytes;
     if (a0 >= 0 && a1 >= 0) c.avail_delta += a1 - a0;
-    if (first && moved > 0)
+    if (first && t.moved > 0)
         RAD_INFO("lever CWR (RADIANCE_QUEUE_CWSR_RAM=1, tp8 loop D200): card %d: %d queue context save area(s) (%.2f MiB, the first "
                  "at 0x%llx: this queue's and any the runtime made on the card before it) moved to host memory%s; the driver's "
                  "available VRAM %+.2f MiB (every queue the core makes does the same; the budget's 'hardware queues' line "
-                 "measures the rest)", ord, moved, (double)bytes / 1048576.0, (unsigned long long)at0,
-                 via_rt ? " through the runtime's SVM prefetch" : "", a0 >= 0 && a1 >= 0 ? (double)(a1 - a0) / 1048576.0 : 0.0);
-    if (moved == 0 && (c.none == 1 || refused > 0))
+                 "measures the rest)", ord, t.moved, (double)t.bytes / 1048576.0, (unsigned long long)t.at0,
+                 t.via_rt ? " through the runtime's SVM prefetch" : "", a0 >= 0 && a1 >= 0 ? (double)(a1 - a0) / 1048576.0 : 0.0);
+    if (t.moved == 0 && (c.none == 1 || t.refused > 0))
         RAD_WARN("lever CWR (RADIANCE_QUEUE_CWSR_RAM=1, tp8 loop D200): card %d: queue %d's context save area was %s (%zu new "
                  "range(s) the queue call mapped); it stays in VRAM", ord, c.queues,
-                 refused > 0 ? "refused by the driver's SVM call" : "not found as an SVM range of this card", add.size());
+                 t.refused > 0 ? "refused by the driver's SVM call" : "not found as an SVM range of this card", add.size());
 }
 
 int a_stream_create(RadStream* out, int high_priority) {
@@ -5260,6 +5264,25 @@ bool waitk_stream_late(const void* rs) {
     const Stream* s = ours(rs);
     return s && s->late;
 }
+/* Lever CWR (tp8 loop D200): at bring-up's end (Engine, before the settle check) every card's save areas still in VRAM -- a queue
+ * the runtime made after the card's first core queue (a copy or fill queue of its own, made at first use) -- moved too, so the
+ * settle lines see them free; one line a card (also when none is left: the census). A no-op unless RADIANCE_QUEUE_CWSR_RAM=1. */
+void cwsr_settle_sweep() {
+    if (!cwr_on()) return;
+    std::lock_guard<std::mutex> lk(g_cwr_mu);
+    const std::vector<cwr::Range> all = cwr::anon_rw(self_maps());
+    for (int ord = 0; ord < (int)G().dev.size() && ord < 64; ++ord) {
+        const int64_t a0 = card_available(ord);
+        const CwrTake t = cwr_take(ord, all);
+        const int64_t a1 = card_available(ord);
+        const CwrCard& c = g_cwr[ord];
+        RAD_INFO("lever CWR (RADIANCE_QUEUE_CWSR_RAM=1, tp8 loop D200): card %d at bring-up's end: %d more save area(s) in VRAM moved "
+                 "(%.2f MiB%s, %d refused; the driver's available VRAM %+.2f MiB); so far %d core queue(s) made, %d area(s) moved at "
+                 "them (%.2f MiB), %d queue(s) with none found", ord, t.moved, (double)t.bytes / 1048576.0,
+                 t.via_rt ? ", through the runtime" : "", t.refused, a0 >= 0 && a1 >= 0 ? (double)(a1 - a0) / 1048576.0 : 0.0,
+                 c.queues, c.moved, (double)c.bytes / 1048576.0, c.none);
+    }
+}
 int waitk_mode_now() { return waitk_mode(); }
 bool ika_live_now() { return ika_on() && rad::fn4::aql_ika() >= 1; }
 bool ikb_live_now() { return ika_on() && rad::fn4::aql_ika() >= 2; }
@@ -5787,6 +5810,7 @@ void waitk_set_for_test(int) {}
 int waitk_mode_now() { return 0; }
 void streams_seal() {}
 bool waitk_stream_late(const void*) { return false; }
+void cwsr_settle_sweep() {}
 bool ika_live_now() { return false; }
 bool ikb_live_now() { return false; }
 bool cbl_live_now() { return false; }

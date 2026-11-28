@@ -23,6 +23,7 @@ using IqrGpuRelayout = int (*)(const void*, void*, int64_t, int64_t, uint32_t, u
 #include "build/startup.h"
 #include "build/rad_build.h"
 #include "device/device.h"
+#include "device/aql.h"          /* tp8 loop D200 (lever CWR): rad::aql::cwsr_settle_sweep */
 #include "device/directio.h"
 #include "format/radfile.h"
 #include "format/rope_override.h"
@@ -6134,6 +6135,8 @@ int Engine::start() {
     const int64_t MiB = 1024 * 1024;
     const int64_t headroom = std::max<int64_t>(cfg_.gpu_headroom_mib, 0) * MiB;
     const int64_t allowance = Config{}.gpu_headroom_mib * MiB;
+    /* lever CWR (tp8 loop D200): the queues' save areas the runtime made since the first core queue, moved before the check */
+    rad::aql::cwsr_settle_sweep();
     vram_trace("settled (arena, KV, lanes' slabs placed)");
     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
         auto& r = ranks_[ri];

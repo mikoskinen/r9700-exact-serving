@@ -117,6 +117,9 @@ WaitkCounts waitk_counts();
  * backend. waitk_stream_late: whether a stream is late (false for a foreign or null stream; tests). */
 void streams_seal();
 bool waitk_stream_late(const void* stream);
+/* Lever CWR (tp8 loop D200, cwsr_ram.h): under RADIANCE_QUEUE_CWSR_RAM=1, every card's queue context save areas still in VRAM moved
+ * to host memory, one census line a card; the Engine calls it at bring-up's end, before its settle check. A no-op otherwise. */
+void cwsr_settle_sweep();
 
 /* ------------------------------------------------------------------ test hooks */
 
