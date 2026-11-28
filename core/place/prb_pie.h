@@ -138,6 +138,35 @@ constexpr int kPrbXRkg = 8388608;
 inline bool rkg_on(bool follower, int prb_x) { return rkr_on(follower, prb_x) && (prb_x & kPrbXRkg) != 0; }
 /* Whether a kept rung pass grows the loan: always under RKR alone; under RKG only while the prompt has had no RKL fallback */
 inline bool rkr_grows(bool rkg, int64_t prompt_backs) { return !rkg || prompt_backs <= 0; }
+/* Lever BVD (tp8 loop P170 step 2, PREFILL round 127; fn4 pp_prb_x + 16777216, the FOLLOWER's): on a cold's last pass that is a
+ * TAIL BAND pass (fn4 pp_tband 6 / 2 on the leader: the pass ends at t - j, the band layers [t - j, t) run on the leader) and runs as
+ * FEL / FRL's segments, the PRB victims of the band layers are not restored inside the pass: FRL's partial leaves and FEL's leave
+ * restore the victims of layers < t - j only and hold back, per slab class, as many of the dropped body units as there are band
+ * victims still pooled, so the leave behind the pass (every segment issued, its copies gated behind them) puts the band victims
+ * back into those slots. M (mx184-rkf, F's VHI): every one of layer 30's decode residents is a victim (rank 0 182 = 0.82 GB), restored
+ * last inside the pass, where the cone's in-place reads hold the link (~23 GB/s a rank); the band layer is not read by the pass.
+ * Off (the bit clear), no band (pass_t = t: no victim is at or above it) or no FEL pass: today's leaves exactly. Placement only. */
+constexpr int kPrbXBvd = 16777216;
+inline bool bvd_on(bool follower, int prb_x) { return follower && prb_x > 0 && (prb_x & kPrbXBvd) != 0; }
+/* A leave part's units: `drop` = the body units it would drop (with their slab classes), `owed[c]` = class c's band victims still
+ * pooled minus the body units of class c already held back. Moves up to owed[c] units of each class from the END of `drop` (the
+ * segment's highest layers) into `held`, in drop order; returns how many it held. */
+inline int64_t bvd_hold(std::vector<int32_t>* drop, const std::vector<int32_t>& klass, std::map<int32_t, int64_t> owed,
+                        std::vector<int32_t>* held) {
+    held->clear();
+    if (owed.empty() || drop->empty() || klass.size() != drop->size()) return 0;
+    std::vector<char> keep(drop->size(), 0);
+    for (size_t i = drop->size(); i-- > 0;) {
+        auto it = owed.find(klass[i]);
+        if (it == owed.end() || it->second <= 0) continue;
+        --it->second;
+        keep[i] = 1;
+    }
+    std::vector<int32_t> rest;
+    for (size_t i = 0; i < drop->size(); ++i) (keep[i] ? *held : rest).push_back((*drop)[i]);
+    drop->swap(rest);
+    return (int64_t)held->size();
+}
 /* prefill15 lever PBS (RADIANCE_PP_PRB_STREAM_MIB, Engine::prb_enter): of the body's pooled units an entry would copy in, the ones it
  * leaves pooled -- round-robin over the layers in ascending order, the coldest unit of each layer first (heat, then unit), each taken
  * only while the total stays within `budget` bytes -- so the budget is spread over every body layer and no layer leaves more than its

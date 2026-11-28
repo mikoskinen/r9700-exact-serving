@@ -544,6 +544,12 @@ private:
      * each body segment but the last, its layers' body units leave and victims (lowest cone layer first) take their slots. */
     struct FrlAcc { int64_t passes = 0, parts = 0, dropped = 0, back = 0, bytes = 0; double ms = 0; } frl_acc_;
     int64_t    frl_pass_back_ = 0, frl_pass_bytes_ = 0, frl_pass_parts_ = 0;   /* this pass's partial leaves (the FRL line) */
+    /* Lever BVD (tp8 loop P170 step 2, prb_pie.h kPrbXBvd; the follower's): bvd_t_ = the band's first layer t - j while a tail band
+     * last pass runs FEL / FRL's leaves with the bit on (INT32_MAX otherwise: every leave as before); this pass's held body units
+     * (all ranks) and their bytes; the run's sums (the BVD line). */
+    int32_t    bvd_t_ = INT32_MAX;
+    int64_t    bvd_pass_held_ = 0, bvd_pass_bytes_ = 0;
+    struct BvdAcc { int64_t passes = 0, held = 0, bytes = 0, back = 0, back_bytes = 0; } bvd_acc_;
     /* Lever FLH (tp8 loop R115, prb_pie.h kPrbXFlh): this pass's segments sent with the link hold word, the run's sums, rank 0's
      * unarmed holds at the last line (the FLH line) */
     int64_t    flh_pass_parts_ = 0, flh_acc_passes_ = 0, flh_acc_parts_ = 0, flh_holds0_ = 0;
@@ -857,6 +863,12 @@ private:
      * sequence: safe both ways -- a dropped sequence only runs W(h, t)'s) */
     int  pp_tband_start_ = 1;
     int64_t pp_tband_cont_n_ = 0;   /* tail band passes with a later chunk (ctx > 0) in them */
+    /* tp8 loop P170 (lever CBD, fn4 pp_tband 6 / RADIANCE_PP_TAIL_BAND=6): only a LONG COLD prompt's chunks band -- a prompt-only
+     * step whose first-chunk entries belong to prompts of more than one chunk and at least RADIANCE_PP_TBAND_COLD_MIN rows
+     * (default 8192), later chunks while every chunk so far banded (D39b's rule); single-chunk newcomers and decode never band */
+    int64_t pp_tband_cold_min_ = 8192;
+    int64_t pp_tband_cold_n_ = 0;      /* pp_tband 6: steps that ran as tail band passes */
+    int64_t pp_tband_cold_keep_ = 0;   /* pp_tband 6: prompt-only steps kept W(h, t)'s (a short / one-chunk prompt among them) */
     std::unordered_map<uint64_t, uint8_t> pp_tband_seq_;
     void pp_tband_note(int lane, int tband);
     /* tp8 loop P41 (fn4 pp_rband / RADIANCE_PP_RBAND_EVERY on the leader, with the plugin's reverse band, rad_pp_rband l = h - 1;

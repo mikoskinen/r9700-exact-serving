@@ -1088,7 +1088,11 @@
  *                   growth only while the prompt's full-plan passes have all been kept (no RKL fallback since its last PRB leave), so a cold
  *                   whose body was not whole (no FLIR recall, or no idle entry) does not regrow the loan from 0 and fill it behind its last
  *                   pieces (mx176-rkr: Y +55-60 ms, the straight cell under Z +33 ms); the RKR line names the passes it held; placement only.
- *                   Unset = RADIANCE_PP_PRB_X at start (0 .. 16777215).
+ *                   16777216 = lever BVD on the FOLLOWER (tp8 loop P170 step 2, PREFILL round 127; a leader ignores it): a cold's last pass
+ *                   that is a TAIL BAND pass (the leader's fn4 pp_tband 6 / 2: it ends at t - j) and runs FEL / FRL's leaves restores
+ *                   the victims of layers < t - j only inside it and holds as many body units for the band layers' victims, which the
+ *                   leave behind the pass (its copies gated behind every segment) puts back; one 'lever BVD' line a pass; placement only.
+ *                   Unset = RADIANCE_PP_PRB_X at start (0 .. 33554431).
  *   pp_wait_steal  scheduler, the two-node LEADER (tp8 loop P65, lever WST; 121 here, after pp_long_bg): D = 1 .. 8 -- a decode
  *                   lane's plan first takes FRESH waiting requests (never planned, nothing looked up or held) from the other decode
  *                   lanes' queues while it has a free card for each and the two lanes' live counts (running + waiting) stay within D
@@ -1229,6 +1233,11 @@
  *                   RADIANCE_PP_TBAND_BOUND_MS (default 200) by > RADIANCE_PP_TBAND_BOUND_H permille (default 20; the follower's share
  *                   from its heartbeat load report, RADIANCE_PP_LOAD_REPORT_MS=N on the follower, RADIANCE_PP_NODE_IDLE on both), not
  *                   while the leader's did, else as the last step; no fresh report -> 3's rule. Where the band layer runs only (rule A).
+ *                   6 (tp8 loop P170, lever CBD; needs no copy) -- only a LONG COLD prompt's chunks band, on any lane: a prompt-only
+ *                   step whose first-chunk entries are prompts of more than one chunk and >= RADIANCE_PP_TBAND_COLD_MIN rows (default
+ *                   8192; read at start), and their later chunks while every chunk so far banded (2's rule); a one-chunk newcomer,
+ *                   a MIXED / decode step keeps W(h, t)'s. The cold's cone layer t - j then runs on the leader (its fill takes the
+ *                   layer's units behind the last head, TFL), the follower's last pass ends at t - j. Rule A as 2.
  *   draft_head_cut  engine (DHD, ds41-drafter round 11; 92 here, after ds41_tsk (82 on ds41-drafter, after draft_cost_age); Engine::issue_block_drafter): 0 off (today),
  *                   1: with RADIANCE_DRAFT_HEAD_CUT=1 at start, a query pass at a block drafter's own block (every row
  *                   proposing, block = depth: DSpark) runs its head and walk on the first D rows of each block, D = the head
@@ -1764,8 +1773,8 @@ inline int  lbp_cap(int v) { return v > 0 ? (v >> 3) & 3 : 0; }
  * unset, is 0 = today). Each node's own, read at every armed prefill-stager pass (Ctx::run_step): 1 = that pass's collectives take no
  * link hold, so the stager's copy lists never pause for them (stage_link_hold, runtime/stager.h). */
 int  stage_noyield();
-/* PREFILL TEAM 1126 build round 2 (pp_prb_x, levers PWD / PTU): the switch once set, else RADIANCE_PP_PRB_X at start (0 .. 16777215: bits 1 PWD, 2 / 4 PTU, 8 PEL, 16 TFL, 32 FPIE, 64 / 128 / 256 FEL, 512 IFL, 1024 / 2048 FRL, 4096 FLH, 8192 PSS, 16384 PFR, 32768 SSO,
- * 65536 HLE, 131072 RGH, 262144 LIR, 524288 VHI (the follower's PRB entries / top-ups), 1048576 RKL (the follower's full-plan passes' loan), 2097152 RKR (with RKL: such a pass at a RUNGS_HIGH rung), 4194304 FLIR (the follower's idle entry recall), 8388608 RKG (with RKR: growth only without an RKL fallback); anything else, or unset, is 0 = today); read at every weight wait (bit 1) and at every PRB release (bit 2: the leader's, bit 4: the
+/* PREFILL TEAM 1126 build round 2 (pp_prb_x, levers PWD / PTU): the switch once set, else RADIANCE_PP_PRB_X at start (0 .. 33554431: bits 1 PWD, 2 / 4 PTU, 8 PEL, 16 TFL, 32 FPIE, 64 / 128 / 256 FEL, 512 IFL, 1024 / 2048 FRL, 4096 FLH, 8192 PSS, 16384 PFR, 32768 SSO,
+ * 65536 HLE, 131072 RGH, 262144 LIR, 524288 VHI (the follower's PRB entries / top-ups), 1048576 RKL (the follower's full-plan passes' loan), 2097152 RKR (with RKL: such a pass at a RUNGS_HIGH rung), 4194304 FLIR (the follower's idle entry recall), 8388608 RKG (with RKR: growth only without an RKL fallback), 16777216 BVD (the follower's band victims behind a tail band last pass); anything else, or unset, is 0 = today); read at every weight wait (bit 1) and at every PRB release (bit 2: the leader's, bit 4: the
  * follower's; bit 32 at the follower's idle ticks, 64 / 128 / 256 / 1024 / 2048 / 4096 at its prompt's last pass, 512 at its idle entry; 32768 at the leader's every lone prefill piece's plan;
  * 65536 at the leader's every head part's issue; 131072 at the leader's every arena tick; 262144 at the leader's PIE idle entry; 1048576 / 2097152 at the follower's every
  * full-plan pass's arena step and every PRB leave; 4194304 at the follower's FPIE idle entry). */

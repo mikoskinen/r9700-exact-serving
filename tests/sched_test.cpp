@@ -3852,7 +3852,7 @@ TEST(exl3_x3d_pf_is_the_exl3r4d_plugins_switch_after_pp_seg_set) {
 }
 
 /* tp8 loop D39 step 2c (DECODE round 31): pp_tband is 97, the last, the LEADER's engine switch (not a plugin's, not the scheduler's,
- * not the follower's: a tail band pass reaches the follower as its frame's flag); 0 / 1 / 2 (D39b), 3 (D46), 4 / 4 + 1024 x N (D50), other values refused; an unregistered node
+ * not the follower's: a tail band pass reaches the follower as its frame's flag); 0 / 1 / 2 (D39b), 3 (D46), 4 / 4 + 1024 x N (D50), 5 (D51), 6 (P170: no copy needed), other values refused; an unregistered node
  * (one machine, the follower) checks the range only; a leader that took no tail band (RADIANCE_PP_TAIL_BAND unset / not taken)
  * takes 0 only and names RADIANCE_PP_TAIL_BAND; one that took it takes both. */
 TEST(pp_tband_is_the_leaders_switch_after_exl3_x3d_pf) {
@@ -3873,14 +3873,16 @@ TEST(pp_tband_is_the_leaders_switch_after_exl3_x3d_pf) {
     CHECK(fn4::check("pp_tband", 4 + 1024, &err));        /* ... and 4 + 1024 x N, N 1 .. 63 */
     CHECK(fn4::check("pp_tband", 4 + 1024 * 63, &err));
     CHECK(fn4::check("pp_tband", 5, &err));   /* tp8 loop D51: the band follows the measured bound */
-    for (const int bad : { 6, 1023, 1024, 1027, 1029, 5 + 1024, 3 + 1024 * 10, 4 + 1024 * 64, 2048 })
+    CHECK(fn4::check("pp_tband", 6, &err));   /* tp8 loop P170 (lever CBD): only a long cold prompt's chunks */
+    for (const int bad : { 7, 1023, 1024, 1027, 1029, 5 + 1024, 6 + 1024, 3 + 1024 * 10, 4 + 1024 * 64, 2048 })
         CHECK(!fn4::check("pp_tband", bad, &err));
-    CHECK(!fn4::check("pp_tband", 6, &err));
+    CHECK(!fn4::check("pp_tband", 7, &err));
     CHECK(err.find("pp_tband takes -1 (back to the start's RADIANCE_PP_TAIL_BAND), 0 (no tail band passes") != std::string::npos);
     CHECK(err.find("2 (1 + the later chunks") != std::string::npos);
     CHECK(err.find("3 (1 + a decode lane's step while a BG step is in flight") != std::string::npos);
     CHECK(err.find("4 (3 in every stretch; D50), 4 + 1024 x N, N 1 .. 63") != std::string::npos);
-    CHECK(err.find("or 5 (a decode step bands while the follower's card works more than the leader's") != std::string::npos);
+    CHECK(err.find("5 (a decode step bands while the follower's card works more than the leader's") != std::string::npos);
+    CHECK(err.find("or 6 (only a long cold prompt's chunks: a prompt of more than one chunk and >= RADIANCE_PP_TBAND_COLD_MIN rows") != std::string::npos);
     CHECK(fn4::check("pp_tband", -1, &err));    /* the never-set value, which the kit's arm undo POSTs back (loop lq215) */
     CHECK(!fn4::check("pp_tband", -2, &err));
     fn4::tband_register(false);
@@ -3893,9 +3895,12 @@ TEST(pp_tband_is_the_leaders_switch_after_exl3_x3d_pf) {
     CHECK(!fn4::check("pp_tband", 4, &err));
     CHECK(!fn4::check("pp_tband", 4 + 1024 * 10, &err));
     CHECK(!fn4::check("pp_tband", 5, &err));
+    CHECK(!fn4::check("pp_tband", 6, &err));   /* P170: no tail band taken, no 6 either */
+    CHECK(err.find("RADIANCE_PP_TAIL_BAND=1 on the leader at start") != std::string::npos);
     fn4::tband_register(true);
     CHECK(fn4::check("pp_tband", 1, &err));
     CHECK(fn4::check("pp_tband", 2, &err));
+    CHECK(fn4::check("pp_tband", 6, &err));    /* P170: 6 needs no copy */
     CHECK(fn4::check("pp_tband", 0, &err));
     CHECK(!fn4::check("pp_tband", 3, &err));   /* tp8 loop D46: a tail band without the plugin's copy */
     CHECK(err.find("the plugin declared no tail band copy") != std::string::npos);
@@ -3911,7 +3916,8 @@ TEST(pp_tband_is_the_leaders_switch_after_exl3_x3d_pf) {
     CHECK(fn4::check("pp_tband", 4, &err));
     CHECK(fn4::check("pp_tband", 4 + 1024 * 10, &err));
     CHECK(fn4::check("pp_tband", 5, &err));    /* tp8 loop D51 */
-    CHECK(!fn4::check("pp_tband", 6, &err));
+    CHECK(fn4::check("pp_tband", 6, &err));    /* tp8 loop P170 */
+    CHECK(!fn4::check("pp_tband", 7, &err));
     CHECK(!fn4::check("pp_tband", 3 + 1024 * 10, &err));
     fn4::tband_register(false);
 }

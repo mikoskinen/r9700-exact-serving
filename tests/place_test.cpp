@@ -10418,6 +10418,138 @@ TEST(lever_rkg_rkrs_growth_only_while_the_prompt_had_no_rkl_fallback) {
     CHECK_EQ(rad::rkr_grow_to(2 * GiBv, 147 * GiBv / 100), 2 * GiBv);
 }
 
+/* Lever BVD (tp8 loop P170 step 2, PREFILL round 127): pp_prb_x + 16777216, the follower's -- on a tail band last pass (it ends at
+ * t - j) FRL's partial leaves and FEL's leave restore the victims below the band only and hold, per slab class, as many dropped body
+ * units as there are band victims still pooled; the leave behind the pass puts the band victims into those slots. The bit (a leader
+ * ignores it, no FEL flag changes), bvd_hold's choice (per class, from the end of the part's drop list, an earlier part's holds
+ * counted), and on a PRB rig (layers 0, 1 the body, 2 the cone, 3 the band) the whole sequence x10: the entry (victims from layers 3
+ * and 2, alternating), the two body parts with compute in flight (the band victims stay pooled, the layer-2 victims come back, every
+ * part's held units stay resident), then the leave behind the pass: the residency the entry found, every unit's bytes, no two units
+ * sharing bytes; and the same entry under the leaves without the bit restores the band victims inside the parts (today's rule). */
+TEST(lever_bvd_holds_the_band_victims_slots_and_the_leave_behind_the_pass_restores_them) {
+    CHECK_EQ(rad::kPrbXBvd, 16777216);
+    CHECK(!rad::bvd_on(true, 0));
+    CHECK(!rad::bvd_on(true, -1));
+    CHECK(!rad::bvd_on(true, 16777215));
+    CHECK(!rad::bvd_on(true, 6264699));                      /* milestone 9's F: today's leaves */
+    CHECK(rad::bvd_on(true, 16777216));
+    CHECK(rad::bvd_on(true, 23041915));                      /* F + BVD */
+    CHECK(!rad::bvd_on(false, 23041915));                    /* a leader ignores it */
+    CHECK_EQ(rad::fel_mode(0, 23041915), rad::fel_mode(0, 6264699));   /* no FEL flag */
+    CHECK(rad::vhi_on(true, 23041915));
+    CHECK(rad::rkl_on(true, 23041915));
+    CHECK(rad::flir_on(true, 23041915));
+    CHECK(!rad::rkr_on(true, 23041915));
+    {   /* bvd_hold: per class from the end of the drop list, in drop order */
+        std::vector<int32_t> drop = { 10, 11, 12, 13, 14 }, held;
+        CHECK_EQ(rad::bvd_hold(&drop, { 0, 0, 1, 0, 1 }, { { 0, 2 }, { 1, 1 } }, &held), 3);
+        CHECK(held == (std::vector<int32_t>{ 11, 13, 14 }));
+        CHECK(drop == (std::vector<int32_t>{ 10, 12 }));
+        drop = { 10, 11, 12 };
+        CHECK_EQ(rad::bvd_hold(&drop, { 0, 0, 0 }, { { 0, 5 } }, &held), 3);   /* owed more than the part has: all of it */
+        CHECK(drop.empty());
+        drop = { 10, 11, 12 };
+        CHECK_EQ(rad::bvd_hold(&drop, { 0, 0, 0 }, {}, &held), 0);              /* nothing owed (no band victim) */
+        CHECK(drop == (std::vector<int32_t>{ 10, 11, 12 }));
+        CHECK(held.empty());
+        CHECK_EQ(rad::bvd_hold(&drop, { 0, 0, 0 }, { { 0, -2 } }, &held), 0);   /* an earlier part holds more than owed */
+        CHECK_EQ(rad::bvd_hold(&drop, { 1, 1, 1 }, { { 0, 2 } }, &held), 0);    /* another class owed */
+        CHECK_EQ(rad::bvd_hold(&drop, { 0, 0 }, { { 0, 2 } }, &held), 0);       /* class list of another length: nothing */
+        CHECK(drop == (std::vector<int32_t>{ 10, 11, 12 }));
+    }
+    constexpr int kBody = 2, kBand = 3;   /* layers 0, 1 = the body, 2 the cone, 3 the band layer (pass_t = 3) */
+    for (int arm = 0; arm < 2; ++arm) {   /* 0: BVD, 1: today's leaves (the control) */
+        for (int rep = 0; rep < (arm == 0 ? 10 : 3); ++rep) {
+            PrbRig r;
+            REQUIRE(r.plan.dynamic);
+            CHECK_OK(r.build());
+            REQUIRE(r.m.prb_keep());
+            const std::vector<uint8_t> before = r.resident();
+            std::vector<int32_t> byl[kBody], vic[2], in, out;
+            for (int32_t u : r.units) {
+                const MoveUnit& mu = r.plan.units[(size_t)u];
+                if (mu.layer < kBody && r.m.prb_pooled(u)) byl[mu.layer].push_back(u);
+                if (mu.layer >= kBody && r.m.prb_resident(u)) vic[mu.layer - kBody].push_back(u);
+            }
+            for (size_t i = 0; i < vic[0].size() || i < vic[1].size(); ++i)   /* the victims: band and cone alternating */
+                for (int k : { 1, 0 })
+                    if (i < vic[k].size()) out.push_back(vic[k][i]);
+            for (size_t i = 0; in.size() < out.size() && (i < byl[0].size() || i < byl[1].size()); ++i)
+                for (int l = 0; l < kBody; ++l)
+                    if (i < byl[l].size() && in.size() < out.size()) in.push_back(byl[l][i]);
+            out.resize(in.size());
+            REQUIRE(in.size() >= 4);
+            int64_t placed = 0, bytes = 0;
+            CHECK_OK(r.m.prompt_swap(in, out, &r.h, &placed, &bytes));
+            CHECK_EQ(placed, (int64_t)in.size());
+            std::vector<int32_t> prb_in, prb_out, band;
+            for (int32_t u : in) if (r.m.prb_resident(u)) prb_in.push_back(u);
+            for (int32_t u : out) if (r.m.prb_pooled(u)) prb_out.push_back(u);
+            for (int32_t u : prb_out) if (r.plan.units[(size_t)u].layer >= kBand) band.push_back(u);
+            REQUIRE(!band.empty());
+            REQUIRE(band.size() < prb_out.size());
+            r.m.prb_settle();
+            const int32_t bvd_t = arm == 0 ? kBand : INT32_MAX;
+            int64_t held_all = 0;
+            for (int l = 0; l < kBody; ++l) {   /* engine.cpp prb_leave_part with lever BVD's rule */
+                r.work.run(r.compute);
+                std::vector<int32_t> drop, keep;
+                for (int32_t u : prb_in) (r.plan.units[(size_t)u].layer == l ? drop : keep).push_back(u);
+                if (bvd_t != INT32_MAX) {
+                    std::map<int32_t, int64_t> owed;
+                    for (int32_t u : prb_out)
+                        if (r.m.prb_pooled(u) && r.plan.units[(size_t)u].layer >= bvd_t) ++owed[r.plan.units[(size_t)u].slab_class];
+                    for (int32_t u : keep)
+                        if (r.plan.units[(size_t)u].layer < l && r.m.prb_resident(u)) --owed[r.plan.units[(size_t)u].slab_class];
+                    std::vector<int32_t> kl, held;
+                    for (int32_t u : drop) kl.push_back(r.plan.units[(size_t)u].slab_class);
+                    held_all += rad::bvd_hold(&drop, kl, owed, &held);
+                    for (int32_t u : held) keep.push_back(u);
+                }
+                std::vector<int32_t> back;
+                for (int32_t u : prb_out)
+                    if (r.m.prb_pooled(u) && r.plan.units[(size_t)u].layer < bvd_t) back.push_back(u);
+                std::stable_sort(back.begin(), back.end(), [&](int32_t a, int32_t c) {
+                    return r.plan.units[(size_t)a].layer < r.plan.units[(size_t)c].layer;
+                });
+                if (!drop.empty()) CHECK_OK(r.m.prompt_swap(back, drop, &r.h, &placed, &bytes));
+                else placed = 0;
+                for (int32_t u : drop) CHECK(r.m.prb_pooled(u));
+                for (int32_t u : keep) CHECK(r.m.prb_resident(u));   /* later body layers and the held units stay on the card */
+                if (arm == 0)
+                    for (int32_t u : band) CHECK(r.m.prb_pooled(u));   /* the band victims wait */
+                prb_in.swap(keep);
+                std::vector<int32_t> left;
+                for (int32_t u : prb_out) if (r.m.prb_pooled(u)) left.push_back(u);
+                prb_out.swap(left);
+                CHECK(r.bytes_ok());
+                CHECK(r.disjoint());
+                r.m.prb_settle();
+            }
+            if (arm == 0) {
+                CHECK_EQ(held_all, (int64_t)band.size());   /* one held body unit a band victim (one class here) */
+                CHECK_EQ(prb_in.size(), band.size());
+                CHECK(prb_out == band);                     /* every victim below the band is back */
+            } else {
+                CHECK(prb_in.empty());
+                CHECK(prb_out.empty());                     /* today: every victim back inside the parts */
+                for (int32_t u : band) CHECK(r.m.prb_resident(u));
+            }
+            /* the leave behind the pass (engine_node.cpp: every segment issued, its copies gated behind them) */
+            r.work.run(r.compute);
+            std::sort(prb_out.begin(), prb_out.end(), [&](int32_t a, int32_t c) {
+                return r.plan.units[(size_t)a].layer < r.plan.units[(size_t)c].layer;
+            });
+            CHECK_OK(r.m.prompt_swap(prb_out, prb_in, &r.h, &placed, &bytes));
+            CHECK_EQ(placed, (int64_t)prb_out.size());
+            for (int32_t u : band) CHECK(r.m.prb_resident(u));
+            CHECK(r.bytes_ok());
+            CHECK(r.disjoint());
+            CHECK(r.resident() == before);   /* the residency the entry found */
+        }
+    }
+}
+
 TEST(lever_flir_the_followers_idle_entry_recalls_the_loan_first_so_no_body_unit_stays_in_a_lent_slot) {
     CHECK(!rad::flir_on(true, 0));
     CHECK(!rad::flir_on(true, 4194303));

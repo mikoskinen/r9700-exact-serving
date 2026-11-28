@@ -3470,6 +3470,10 @@ int Engine::follower_loop() {
         /* lever FLH (tp8 loop R115, pp_prb_x + 4096): this FEL / FRL pass's unarmed segments hold the link around their
          * collectives (read once a pass, as FEL's mode) */
         const bool flh_pass = fel && flh_hold(fn4::pp_prb_x(), true, false);
+        /* Lever BVD (tp8 loop P170 step 2, pp_prb_x + 16777216): a FEL / FRL last pass that is a tail band pass (it ends at
+         * pass_t = t - j) leaves the band layers' victims to the leave behind the pass (read once a pass, as FEL's mode); not with
+         * FEL's cone fill (that leave is the fill's) */
+        bvd_t_ = fel && tband > 0 && pass_t < cfg_.pp_cut_t && !(fel_m & kFelFill) && bvd_on(true, fn4::pp_prb_x()) ? pass_t : INT32_MAX;
         if (fel) {
             /* lever FRL (tp8 loop R114, pp_prb_x + 1024): the body cut at its declared boundaries, a partial leave behind each */
             for (const auto& pp : fel_parts(fel_m, pass_h0, (int)prb_layers_, pass_t, segs)) parts.push_back(pp);
@@ -3718,6 +3722,26 @@ int Engine::follower_loop() {
                     pp_link_->fail(fmt("the follower's lever FRL failed at step %d: %s", sstep, rad_strerror(pr)));
                     return fail_loop(pr);
                 }
+            } else if (k > 0 && fel && bvd_t_ != INT32_MAX) {
+                /* Lever BVD (tp8 loop P170 step 2): the last body segment's units leave as FRL's parts do -- the victims below the
+                 * band, lowest layer first -- and the band victims' slots stay held; PRB's leave runs behind the pass (below) */
+                if (const int pr = prb_leave_part(parts[k - 1].first, parts[k - 1].second,
+                                                  fmt("lever BVD: behind step %d's last body segment [%d, %d) of a tail band pass ending at %d",
+                                                      sstep, parts[k - 1].first, parts[k - 1].second, (int)bvd_t_).c_str()); pr < 0) {
+                    pp_link_->fail(fmt("the follower's lever BVD failed at step %d: %s", sstep, rad_strerror(pr)));
+                    return fail_loop(pr);
+                }
+                ++fel_n_;
+                if (frl_pass_parts_ > 0) {   /* lever FRL's line: this pass's partial leaves (the last one BVD's) */
+                    ++frl_acc_.passes;
+                    RAD_INFO("lever FRL (pp_prb_x + 1024, tp8 loop R114): step %d's last pass ran in %zu segments; %lld partial leaves "
+                             "behind its body segments restored %lld victims (%s) over all ranks before the final leave; so far %lld "
+                             "passes, %lld parts, %lld body units dropped early, %lld victims back early (%s), %.1f ms of host issue",
+                             sstep, parts.size(), (long long)frl_pass_parts_, (long long)frl_pass_back_,
+                             humanb(frl_pass_bytes_).c_str(), (long long)frl_acc_.passes, (long long)frl_acc_.parts,
+                             (long long)frl_acc_.dropped, (long long)frl_acc_.back, humanb(frl_acc_.bytes).c_str(), frl_acc_.ms);
+                    frl_pass_parts_ = frl_pass_back_ = frl_pass_bytes_ = 0;
+                }
             } else if (k > 0 && fel) {
                 /* Lever FEL: no other frame between the two segments; PRB's leave (+ the cone fill) now, every rank parked with
                  * the body segment issued, so its copies are gated behind that segment's kernels */
@@ -3948,12 +3972,34 @@ int Engine::follower_loop() {
         }
         /* Lever PRB: behind the prompt's pass through the cone, the body leaves and the cone's units come back (the ranks
          * are parked; the copies wait on an event behind the pass just issued). */
+        if (prb_mode_ && prb_exit_now_ && bvd_t_ != INT32_MAX) {
+            /* Lever BVD (tp8 loop P170 step 2): what this leave restores of the band layers (rank sums; the run's line) */
+            int64_t bu = 0, bb = 0;
+            for (auto& rp : ranks_)
+                for (int32_t u : rp->prb_out)
+                    if (rp->mover.prb_pooled(u) && rp->plan.units[(size_t)u].layer >= bvd_t_) {
+                        ++bu;
+                        bb += rp->mover.unit_bytes_of(u);
+                    }
+            ++bvd_acc_.passes;
+            bvd_acc_.held += bvd_pass_held_;
+            bvd_acc_.bytes += bvd_pass_bytes_;
+            bvd_acc_.back += bu;
+            bvd_acc_.back_bytes += bb;
+            RAD_INFO("lever BVD (pp_prb_x + 16777216, tp8 loop P170): step %d is a tail band last pass ending at layer %d: its leaves held "
+                     "%lld body units (%s) over all ranks for %lld band-layer victims (%s), restored by the leave behind the pass; so far "
+                     "%lld passes, %lld units held, %lld band victims (%s)", sstep, (int)bvd_t_, (long long)bvd_pass_held_,
+                     humanb(bvd_pass_bytes_).c_str(), (long long)bu, humanb(bb).c_str(), (long long)bvd_acc_.passes,
+                     (long long)bvd_acc_.held, (long long)bvd_acc_.back, humanb(bvd_acc_.back_bytes).c_str());
+        }
+        bvd_pass_held_ = bvd_pass_bytes_ = 0;
         if (prb_mode_ && prb_exit_now_) {
             if (const int pr = prb_leave("behind the follower's last pass"); pr < 0) {
                 pp_link_->fail(fmt("the follower's lever PRB failed behind step %d: %s", sstep, rad_strerror(pr)));
                 return fail_loop(pr);
             }
         }
+        bvd_t_ = INT32_MAX;   /* lever BVD: one pass's (no other leave reads it) */
         return RAD_OK;
     };
     while (!stopping_.load(std::memory_order_acquire)) {

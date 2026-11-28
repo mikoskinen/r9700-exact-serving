@@ -6329,16 +6329,21 @@ TEST(d39_tail_band_keeps_one_process_tokens_and_the_kv_copy_in_bests_shape) {
         CHECK_EQ(one.lead.finish(60), 0);
     }
     struct Arm { const char* name; bool p23; bool sw; const char* tbv = "1"; bool cont_only = false; };
-    long long tb_all = 0, cont_all = 0;
+    long long tb_all = 0, cont_all = 0, cold_all = 0;
     int ctl_differ = 0;
+    /* tp8 loop P170 (lever CBD, PREFILL round 127): RADIANCE_PP_TAIL_BAND=6 with RADIANCE_PP_TBAND_COLD_MIN=1024 -- only the prompts of more
+     * than one chunk and >= 1,024 rows band (the lone 1,900-row prompt, F75's long ones), every later chunk of them while all banded; the
+     * one-chunk newcomers keep W(2,5)'s: the same tokens and copy, long cold steps banded > 0, prompt-only steps kept > 0, later chunks > 0 */
     for (const Arm a : { Arm{ "band", false, false }, Arm{ "band+P23s", true, false }, Arm{ "band, pp_tband 0 / 1", false, true },
-                         Arm{ "band 2 (later chunks)", false, false, "2" }, Arm{ "band 2, CONT_ONLY (ctl)", false, false, "2", true } }) {
+                         Arm{ "band 2 (later chunks)", false, false, "2" }, Arm{ "band 2, CONT_ONLY (ctl)", false, false, "2", true },
+                         Arm{ "band 6 (long colds only)", false, false, "6" } }) {
         std::vector<std::string> env = kSplitEnv;
         for (const char* v : { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1", "RADIANCE_PP_FOL_ORDER=2", "RADIANCE_PP_SEG_AHEAD=0",
                                "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_ROWS=16", "RADIANCE_PP_SEG_TEST_WAIT_MS=15",
                                "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1", "RADIANCE_LLAMA_PP_TBAND=1" })
             env.push_back(v);
         env.push_back(std::string("RADIANCE_PP_TAIL_BAND=") + a.tbv);
+        if (!std::strcmp(a.tbv, "6")) env.push_back("RADIANCE_PP_TBAND_COLD_MIN=1024");
         if (a.cont_only) env.push_back("RADIANCE_PP_TEST_TBAND_CONT_ONLY=1");
         if (a.p23) { env.push_back("RADIANCE_PP_BG_ROOM=700"); env.push_back("RADIANCE_PP_BG_JOIN_MS=250"); }
         std::vector<std::string> ex = ext;
@@ -6385,6 +6390,10 @@ TEST(d39_tail_band_keeps_one_process_tokens_and_the_kv_copy_in_bests_shape) {
             if (const size_t b = llog.find("; ", at); b != std::string::npos) off = std::atoll(llog.c_str() + b + 2);
             if (const size_t b = llog.find(" pp_tband 0; ", at); b != std::string::npos) cont = std::atoll(llog.c_str() + b + 13);
         }
+        long long cold_n = -1, cold_keep = -1;   /* tp8 loop P170 */
+        if (const size_t at = llog.rfind("pp_tband 6 (lever CBD, tp8 loop P170): "); at != std::string::npos)
+            (void)std::sscanf(llog.c_str() + at, "pp_tband 6 (lever CBD, tp8 loop P170): %lld long cold prompt steps banded, %lld", &cold_n,
+                              &cold_keep);
         long long bg_n = -1, bg_newc = -1, bg_b2 = -1;
         if (const size_t at = llog.rfind("two-node pipeline: BG steps over the run (RADIANCE_PP_BG_ROOM="); at != std::string::npos)
             if (const size_t b = llog.find("): ", at); b != std::string::npos)
@@ -6399,11 +6408,20 @@ TEST(d39_tail_band_keeps_one_process_tokens_and_the_kv_copy_in_bests_shape) {
             continue;
         }
         CHECK_EQ(differ, 0);
-        if (!std::strcmp(a.tbv, "2")) {
+        if (!std::strcmp(a.tbv, "2") || !std::strcmp(a.tbv, "6")) {
             CHECK(cont > 0);
             cont_all += std::max(0LL, cont);
         } else {
             CHECK_EQ(cont, 0LL);
+        }
+        if (!std::strcmp(a.tbv, "6")) {   /* tp8 loop P170: long colds banded, the one-chunk newcomers not */
+            fprintf(stderr, "    pp_tband 6: %lld long cold prompt steps banded, %lld prompt-only steps kept W(2,5)'s\n", cold_n, cold_keep);
+            CHECK(cold_n > 0);
+            CHECK(cold_keep > 0);
+            CHECK_EQ(cold_n, tb);   /* every band pass of the arm is a long cold's */
+            cold_all += std::max(0LL, cold_n);
+        } else {
+            CHECK(cold_n <= 0);
         }
         CHECK(!notowner);
         CHECK(checks > 0);
@@ -6417,6 +6435,7 @@ TEST(d39_tail_band_keeps_one_process_tokens_and_the_kv_copy_in_bests_shape) {
             cont_all, ctl_differ);
     CHECK(tb_all > 0);
     CHECK(cont_all > 0);
+    CHECK(cold_all > 0);
     CHECK(ctl_differ > 0);
 }
 
@@ -14387,7 +14406,8 @@ TEST(p162_rkl_at_start_on_both_nodes_serves_one_process_tokens) {
      * (8388608) at W(1,3) 2 lanes, the 24-bit value (wiring only: the stand-in's arena runs no rung) */
     struct Arm { int lanes; const char* cut; int v; };
     for (const Arm a : { Arm{ 2, "1,3", 2086779 }, Arm{ 3, "2,4", 2086779 }, Arm{ 2, "1,3", 2086779 + 2097152 }, Arm{ 3, "2,4", 2086779 + 2097152 + 4194304 },
-                         Arm{ 2, "1,3", 2086779 + 2097152 + 4194304 + 8388608 } }) {
+                         Arm{ 2, "1,3", 2086779 + 2097152 + 4194304 + 8388608 },
+                         Arm{ 2, "1,3", 2086779 + 2097152 + 4194304 + 8388608 + 16777216 } }) {   /* P170 (PREFILL round 127): + BVD, the 25-bit value */
         const int v = a.v;
         const std::vector<std::string> senv = cat(kSplitEnv, { "RADIANCE_PP_PRB_X=" + std::to_string(v) });
         Serving sv;

@@ -5726,10 +5726,33 @@ int Engine::prb_leave_part(int32_t lo, int32_t hi, const char* why) {
             (l >= lo && l < hi ? drop : keep).push_back(u);
         }
         if (drop.empty()) continue;
+        /* Lever BVD (tp8 loop P170 step 2): on a tail band last pass the band layers' victims stay out of this part (the leave
+         * behind the pass restores them) and as many body units of their class stay in, for their slots */
+        if (bvd_t_ != INT32_MAX) {
+            std::map<int32_t, int64_t> owed;
+            for (int32_t u : r.prb_out)
+                if (r.mover.prb_pooled(u) && P.units[(size_t)u].layer >= bvd_t_) ++owed[P.units[(size_t)u].slab_class];
+            for (int32_t u : keep)   /* held by an earlier part (or busy there): their slots are owed already */
+                if (P.units[(size_t)u].layer < lo && r.mover.prb_resident(u)) --owed[P.units[(size_t)u].slab_class];
+            std::vector<int32_t> kl, held;
+            kl.reserve(drop.size());
+            for (int32_t u : drop) kl.push_back(P.units[(size_t)u].slab_class);
+            bvd_hold(&drop, kl, owed, &held);
+            for (int32_t u : held) {
+                keep.push_back(u);
+                ++bvd_pass_held_;
+                bvd_pass_bytes_ += r.mover.unit_bytes_of(u);
+            }
+            if (drop.empty()) {
+                r.prb_in.swap(keep);
+                continue;
+            }
+        }
         std::vector<int32_t> back;
         for (int32_t u : r.prb_out) {
-            if (r.mover.prb_pooled(u)) back.push_back(u);
-            else if (rkl_on(pp_follower(), fn4::pp_prb_x())) {   /* lever RKL's quantity: a victim resident in a slot the loan kept */
+            if (r.mover.prb_pooled(u)) {
+                if (P.units[(size_t)u].layer < bvd_t_) back.push_back(u);   /* lever BVD: a band victim waits for the leave behind the pass */
+            } else if (rkl_on(pp_follower(), fn4::pp_prb_x())) {   /* lever RKL's quantity: a victim resident in a slot the loan kept */
                 ++rkl_prompt_.vres;
                 if (rp.get() == ranks_[0].get()) ++rkl_prompt_.vres0;
             }

@@ -717,6 +717,29 @@ int Engine::pp_tband_step(int lane, const RadBatch* b, bool count) {
      * layer below the published one, W(h, t + 1), that is W(h, t)'s decode -- the in-process control); 4 + 1024 x N (N 1 .. 63) =
      * 3's band in a BG stretch, and in a clean one only while the decode lanes' last steps decoded > N sequences (the load
      * --draft-short-from reads): a clean stretch at low load keeps the band layer on the follower */
+    if (sv == 6) {
+        /* tp8 loop P170 (lever CBD): a long cold prompt's chunks only, on any lane -- every entry a prefill of no restore / draft /
+         * replay; a first chunk (ctx 0) only of a prompt of more than one chunk and >= pp_tband_cold_min_ rows, a later chunk only
+         * while its sequence ran every chunk so far as a tail band pass (D39b: the leader holds the band layer's keys of all its
+         * rows). A fresh newcomer of one chunk, a MIXED or decode step: W(h, t)'s, as pp_tband 0. Where the band layer runs only
+         * (rule A, D39's published ops). */
+        bool later = false;
+        for (const StepEntry& e : p.e) {
+            bool ok = e.is_prefill && e.ckpt_restore < 0 && e.n_spec == 0 && !e.cr_replay;
+            if (ok && e.ctx_len != 0) ok = pp_tband_seq_.count(e.seq) != 0;
+            else if (ok) ok = !e.produces_token && e.req && (int64_t)e.req->prompt.size() >= pp_tband_cold_min_;
+            if (!ok) {
+                if (count && p.e.size() > 0 && p.e[0].is_prefill) ++pp_tband_cold_keep_;
+                return 0;
+            }
+            later = later || e.ctx_len != 0;
+        }
+        if (count) {
+            ++pp_tband_cold_n_;
+            if (later) ++pp_tband_cont_n_;
+        }
+        return j;
+    }
     if (count && !lanes_.is_bg(lane)) ++pp_tband_dec_seen_;   /* tp8 loop D50: every decode lane's step judged here */
     if (sv >= 3 && !lanes_.is_bg(lane)) {
         if (!pp_tband_copy_) return 0;
@@ -1887,7 +1910,7 @@ int Engine::step_loop_lanes() {
         for (const char* c = v; *c; ++c)
             if (*c < '0' || *c > '9') return false;
         const long x = std::strtol(v, nullptr, 10);
-        return (x >= 1 && x <= 5) || (x > 1024 && x <= 4 + 1024 * 63 && (x & 1023) == 4);   /* tp8 loop D51: 5 */
+        return (x >= 1 && x <= 6) || (x > 1024 && x <= 4 + 1024 * 63 && (x & 1023) == 4);   /* tp8 loop D51: 5; P170: 6 */
     };
     if (const char* tv = std::getenv("RADIANCE_PP_TAIL_BAND"); tband_env_ok(tv)) {
         pp_tband_start_ = std::atoi(tv);   /* tp8 loop D39b: 2 = the later chunks of an all-band prompt too; D46: 3 = + decode lanes */
@@ -1902,6 +1925,14 @@ int Engine::step_loop_lanes() {
                      "steps of <= %lld rows; tp8 loop D39)%s", pp_tband_start_, cfg_.pp_cut_h, cfg_.pp_cut_t - pp_tail_band_k(),
                      cfg_.pp_cut_t - pp_tail_band_k(), pp_tail_band_k(), (long long)pp_band_max_rows_,
                      pp_tband_start_ == 2 ? "; and so does a later chunk of a prompt whose every chunk so far ran as one (D39b)" : "");
+            /* tp8 loop P170 (lever CBD): pp_tband 6's prompt floor, read at start (the leader's) */
+            pp_tband_cold_min_ = 8192;
+            if (const char* cm = std::getenv("RADIANCE_PP_TBAND_COLD_MIN"); cm && *cm) pp_tband_cold_min_ = std::max<int64_t>(1, std::atoll(cm));
+            RAD_INFO("two-node pipeline: fn4 pp_tband 6 (lever CBD, tp8 loop P170) bands only a long cold prompt's chunks: a prompt-only "
+                     "step of the first chunk of a prompt of more than one chunk and >= %lld rows (RADIANCE_PP_TBAND_COLD_MIN), and its later "
+                     "chunks while every chunk so far banded -- layer %d of their cone rows on the leader; one-chunk newcomers, MIXED and "
+                     "decode steps keep W(%d, %d)'s%s", (long long)pp_tband_cold_min_, cfg_.pp_cut_t - pp_tail_band_k(), cfg_.pp_cut_h,
+                     cfg_.pp_cut_t, pp_tband_start_ == 6 ? " -- RADIANCE_PP_TAIL_BAND=6 from the start" : "");
             /* tp8 loop D46: with the plugin's copy, pp_tband 3 (a decode lane's step while a BG step is in flight) may be set */
             pp_tband_copy_ = pp_tail_copy();
             if (pp_tband_copy_)
@@ -1927,7 +1958,7 @@ int Engine::step_loop_lanes() {
                          "on the follower, RADIANCE_PP_NODE_IDLE on both), keeps layer %d on the follower while the leader's did, else as "
                          "the last step; no fresh report -> 3's rule (tp8 loop D51; RADIANCE_PP_TBAND_BOUND_MS / _H)%s", pp_bound_h_,
                          pp_bound_ms_, cfg_.pp_cut_t - pp_tail_band_k(), pp_tband_start_ == 5 ? " -- RADIANCE_PP_TAIL_BAND=5 from the start" : "");
-            if ((pp_tband_start_ & 1023) >= 3 && !pp_tband_copy_) {
+            if ((pp_tband_start_ & 1023) >= 3 && (pp_tband_start_ & 1023) != 6 && !pp_tband_copy_) {   /* P170: 6 needs no copy */
                 RAD_WARN("two-node pipeline: RADIANCE_PP_TAIL_BAND=%d runs as 1: the plugin declared no tail band copy (tp8 loop D46: "
                          "RADIANCE_DS41_PP_TBAND_COPY=1 / RADIANCE_LLAMA_PP_TBAND_COPY=1 on both nodes)", pp_tband_start_);
                 pp_tband_start_ = 1;
@@ -3487,7 +3518,9 @@ int Engine::step_loop_lanes() {
                  "%.3f ms a flush", (long long)pp_dship_n_, (long long)pp_dship_builds_, pp_dship_n_ ? pp_dship_ms_ / (double)pp_dship_n_ : 0.0);
     if (pp_tband_on_) RAD_INFO("two-node pipeline: %lld lane steps ran as tail band passes (RADIANCE_PP_TAIL_BAND=1, tp8 loop D39); "
                                "%lld fresh BG steps ran W(h, t)'s under fn4 pp_tband 0; %lld of the tail band passes carried a later chunk "
-                               "(pp_tband 2, D39b)", (long long)pp_tband_n_, (long long)pp_tband_off_n_, (long long)pp_tband_cont_n_);
+                               "(pp_tband 2, D39b); pp_tband 6 (lever CBD, tp8 loop P170): %lld long cold prompt steps banded, %lld "
+                               "prompt-only steps kept W(h, t)'s", (long long)pp_tband_n_, (long long)pp_tband_off_n_, (long long)pp_tband_cont_n_,
+                               (long long)pp_tband_cold_n_, (long long)pp_tband_cold_keep_);
     if (pp_tband_copy_) RAD_INFO("two-node pipeline: %lld decode lanes' steps ran as tail band passes while a BG step was in flight "
                                  "(pp_tband 3, tp8 loop D46); %lld such steps kept W(h, t)'s for a sequence whose band state the leader "
                                  "does not hold; %zu sequences held; %lld of the band passes had no BG step in flight (pp_tband 4, "
