@@ -74,17 +74,26 @@ std::vector<KVGroupInfo> ds_groups(bool hb) {
     return g;
 }
 
+/* KVIX (28.11.2026): the index group host-backed too, in the STRICT class (rad_kv_group_host_backed_all) */
+std::vector<KVGroupInfo> ds_groups_ix() {
+    std::vector<KVGroupInfo> g = ds_groups(true);
+    g[1].host_backed = true;
+    g[1].hb_all = true;
+    return g;
+}
+
 struct Bed {
     Config cfg = cfg_small();
     Pools pools;
     KVManager kv;
     KvramExec x;
     RadStream st = nullptr;
-    int build(bool hb, int64_t slot_tokens, int64_t pool_mib = 2) {
+    int build(bool hb, int64_t slot_tokens, int64_t pool_mib = 2, int64_t ix_tokens = 0) {
         cfg.vram_kv_mib = pool_mib;
         RAD_TRY(pools.configure(cfg, 0, &rad_malloc_allocator(), &rad_malloc_allocator()));
-        RAD_TRY(kv.plan_groups(ds_groups(hb), cfg));
+        RAD_TRY(kv.plan_groups(ix_tokens > 0 ? ds_groups_ix() : ds_groups(hb), cfg));
         if (hb) kv.cap_kvram_slots(slot_tokens);
+        if (ix_tokens > 0) kv.cap_kvram_ix_slots(ix_tokens);
         RAD_TRY(kv.carve(pools.kv()));
         if (hb) {
             RAD_TRY(kv.alloc_kvram(rad_malloc_allocator()));
@@ -251,9 +260,17 @@ struct Sim {
     Bed fb;
     KvramResidency fr;
     int64_t f_violations = 0, f_reads = 0, f_hostile = 0, f_drains = 0, f_lend_max = 0, f_map_differs = 0, f_view_differs = 0;
+    /* KVIX: the host-backed groups the writer / readers cover ({1, 2, 3} with the index group strict), and the strict group's
+     * blocks of a step sequence NOT resident after the step's records (0 while the strict slot cache holds every live table) */
+    std::vector<int32_t> hg = { 2, 3 };
+    int64_t ix_nonres = 0, ix_checked = 0;
+    /* lanes > 1: a step holds only the live sequences of lane (step number % lanes), a sequence's lane its id % lanes */
+    int lanes = 1;
+    int64_t stepno = 0;
 
-    int build(int64_t slot_tokens, bool lend_mode = false, bool follower = false) {
-        RAD_TRY(b.build(true, slot_tokens, 3));
+    int build(int64_t slot_tokens, bool lend_mode = false, bool follower = false, int64_t ix_tokens = 0) {
+        RAD_TRY(b.build(true, slot_tokens, 3, ix_tokens));
+        if (ix_tokens > 0) hg = { 1, 2, 3 };
         lend = lend_mode;
         r.configure(b.kv, lend);
         if (lend) {
@@ -312,7 +329,7 @@ struct Sim {
     }
     void check_reads_bed(Bed& bd, int64_t* n_reads, int64_t* n_bad) {
         for (const Seq& s : live)
-            for (int32_t g : { 2, 3 }) {
+            for (int32_t g : hg) {
                 const KVGroupPlan* p = bd.kv.plan(g);
                 const int64_t row = p->layer_bytes_per_block();
                 for (const int32_t blk : b.kv.block_table(s.id, g)) {
@@ -339,7 +356,9 @@ struct Sim {
             live.push_back(s);
         }
         std::vector<KvramEntry> es;
+        const int64_t lane = stepno++ % lanes;
         for (Seq& s : live) {
+            if (lanes > 1 && (int64_t)(s.id % (uint64_t)lanes) != lane) continue;
             const int64_t n = s.prefill ? std::min<int64_t>(32, s.target - s.tokens) : 1 + (int64_t)(rng() % 3);
             if (b.kv.ensure(s.id, s.tokens + n) != RAD_OK) continue;   /* full: skip this step (no preemption here) */
             KvramEntry e;
@@ -363,6 +382,14 @@ struct Sim {
         }
         RAD_TRY(b.x.apply(lists, b.st));
         RAD_TRY(rad_stream_sync(b.st));
+        if (hg.size() == 3)   /* KVIX: every step sequence's index blocks resident on the card's map */
+            for (const KvramEntry& e : es) {
+                const KVGroupPlan* p = b.kv.plan(1);
+                for (const int32_t blk : b.kv.block_table(e.seq, 1)) {
+                    ++ix_checked;
+                    if (p->hb_res[blk] < 0) ++ix_nonres;
+                }
+            }
         if (fol) {   /* the follower: drain below the list's top promotion first (Engine::kvram_apply_words), apply, follow */
             const int64_t need = fr.follow_need(lists);
             if (need < fr.lend_tokens() && !f_skip_drain) {
@@ -383,9 +410,10 @@ struct Sim {
         }
         /* the pass's writes: every entry's newest blocks (the writer: mirror + resident slot) */
         for (const KvramEntry& e : es)
-            for (int32_t g : { 2, 3 }) {
+            for (int32_t g : hg) {
                 const auto& t = b.kv.block_table(e.seq, g);
-                const int64_t nb = std::min<int64_t>((int64_t)t.size(), (e.rows + 1) / (g == 2 ? 2 : 1) + 1);
+                const int64_t bsz = b.kv.plan(g)->block_size;
+                const int64_t nb = std::min<int64_t>((int64_t)t.size(), (e.rows + 1) / bsz + 1);
                 for (int64_t i = (int64_t)t.size() - nb; i < (int64_t)t.size(); ++i) if (i >= 0) write(g, t[(size_t)i]);
             }
         /* lever KSL: the slab's fills land at any time while the loan covers a slot -- here after the step's records AND
@@ -756,6 +784,145 @@ TEST(kvram_lend_pair_skipped_drain_is_caught) {
     CHECK_EQ(s.violations, 0);   /* the leader is untouched */
     std::printf("  KSL pair, follower drain skipped: %lld violations in %lld follower reads, %lld failed checks\n",
                 (long long)s.f_violations, (long long)s.f_reads, (long long)bad_checks);
+}
+
+/* ---------------------------------------------------------------- KVIX (28.11.2026): the index keys host-backed, the strict class */
+
+/* The carve: the strict group's pool is ITS slot cache (cap_kvram_ix_slots' tokens, not the latent's), with a map and a mirror; per
+ * token it costs a map entry, so the id space grows again past KVRAM's (the index keys were the card's last per-token cost). */
+TEST(kvix_carve_strict_slots_map_and_mirror) {
+    CHECK(g_env);
+    Bed kvram, kvix;
+    CHECK_OK(kvram.build(true, 256, 3));
+    CHECK_OK(kvix.build(true, 256, 3, 1024));
+    const KVGroupPlan* i0 = kvram.kv.plan(1);
+    const KVGroupPlan* i1 = kvix.kv.plan(1);
+    const KVGroupPlan* c2 = kvix.kv.plan(2);
+    REQUIRE(i0 && i1 && c2);
+    CHECK(!i0->kvram() && i1->kvram());
+    CHECK(i1->hb_all && !c2->hb_all);
+    CHECK(kvix.kv.kvram_ix_on() && !kvram.kv.kvram_ix_on());
+    CHECK_EQ(i1->n_slots, 512);    /* 1024 strict tokens / block 2 */
+    CHECK_EQ(c2->n_slots, 128);    /* the latent's 256 tokens / block 2 */
+    CHECK_EQ(i1->pool_bytes, 512 * i1->bytes_per_block);
+    CHECK(i1->hb_res != nullptr && i1->hb_host != nullptr);
+    CHECK_EQ(i1->hb_host_bytes, i1->n_blocks * i1->bytes_per_block);
+    CHECK(i1->n_blocks > i0->n_blocks);   /* more tokens: the index keys left the card */
+    CHECK_EQ(i1->n_blocks, c2->n_blocks);
+    std::printf("  KVIX carve: id space %lld blocks (KVRAM alone %lld), strict slots %lld, latent slots %lld\n", (long long)i1->n_blocks,
+                (long long)i0->n_blocks, (long long)i1->n_slots, (long long)c2->n_slots);
+}
+
+/* The policy with a strict slot cache that holds every live table: after every step's records EVERY step sequence (prefill or
+ * decode) has all its index blocks resident; the reads of all three groups are their latest bytes; the bookkeeping (pins = live
+ * cov entries, maps agree, free slots empty) holds after every step; no live sequence is unpinned for room. */
+TEST(kvix_policy_every_step_sequence_wholly_resident) {
+    Sim s;
+    CHECK_OK(s.build(256, false, false, 12 * 1000));
+    for (int k = 0; k < 160; ++k) {
+        CHECK_OK(s.step(900));
+        const std::string bad = s.r.check();
+        if (!bad.empty()) std::printf("  bookkeeping after step %d: %s\n", k, bad.c_str());
+        CHECK(bad.empty());
+        if (!bad.empty()) break;
+    }
+    const KvramStats& st = s.r.stats();
+    CHECK(st.ix_promoted > 0);
+    CHECK(st.ix_cleared > 0);
+    CHECK_EQ(st.ix_unpins, 0);
+    CHECK_EQ(st.ix_short, 0);
+    CHECK_EQ(st.ix_rows_host, 0);
+    CHECK_EQ(s.ix_nonres, 0);
+    CHECK(s.ix_checked > 0);
+    CHECK_EQ(s.violations, 0);
+    CHECK(s.reads > 0);
+    std::printf("  KVIX policy (strict cache holds all): %s; reads %lld, violations %lld, step index blocks checked %lld, not resident %lld\n",
+                s.r.stats_text().c_str(), (long long)s.reads, (long long)s.violations, (long long)s.ix_checked, (long long)s.ix_nonres);
+}
+
+/* A strict slot cache smaller than the live tables, two lanes: sequences not in the step (the other lane's) are unpinned for room
+ * (least recently stepped first) and, past that, rows are left in place -- the reads stay exact (the mirror's bytes), the
+ * bookkeeping holds. */
+TEST(kvix_tight_cache_unpins_and_reads_in_place_exactly) {
+    Sim s;
+    CHECK_OK(s.build(256, false, false, 1536));
+    s.lanes = 2;
+    for (int k = 0; k < 160; ++k) {
+        CHECK_OK(s.step(900));
+        const std::string bad = s.r.check();
+        if (!bad.empty()) std::printf("  bookkeeping after step %d: %s\n", k, bad.c_str());
+        CHECK(bad.empty());
+        if (!bad.empty()) break;
+    }
+    const KvramStats& st = s.r.stats();
+    CHECK(st.ix_unpins > 0);
+    CHECK(st.ix_short > 0);
+    CHECK_EQ(s.violations, 0);
+    std::printf("  KVIX tight (1536 strict tokens, two lanes): %s; violations %lld in %lld reads\n", s.r.stats_text().c_str(), (long long)s.violations,
+                (long long)s.reads);
+}
+
+/* Lanes: a sequence's pins survive the steps it is not in (another lane's), so its next step promotes only its new blocks; a
+ * sequence that ends leaves its blocks resident and unpinned, and a prefix hit pins them again without a copy. */
+TEST(kvix_pins_survive_other_lanes_and_a_hit_reuses_them) {
+    Bed b;
+    CHECK_OK(b.build(true, 128, 3, 512));
+    KvramResidency r;
+    REQUIRE(r.configure(b.kv));
+    CHECK_OK(b.kv.add_sequence(1));
+    CHECK_OK(b.kv.add_sequence(2));
+    CHECK_OK(b.kv.ensure(1, 100));
+    CHECK_OK(b.kv.ensure(2, 100));
+    std::vector<KvramList> L;
+    CHECK_OK(r.plan_step(b.kv, { { 1, true, 100 } }, &L));   /* lane A */
+    CHECK_OK(r.plan_step(b.kv, { { 2, true, 100 } }, &L));   /* lane B */
+    for (uint64_t q : { 1ull, 2ull })
+        for (int32_t blk : b.kv.block_table(q, 1)) CHECK(r.slot_of(1, blk) >= 0);
+    /* decode: one new token each, alternating lanes -- only the new blocks are promoted (block 2: one every other token) */
+    const int64_t p0 = r.stats().ix_promoted;
+    for (int k = 0; k < 8; ++k) {
+        const uint64_t q = 1 + (uint64_t)(k & 1);
+        CHECK_OK(b.kv.ensure(q, 100 + k / 2 + 1));
+        L.clear();
+        CHECK_OK(r.plan_step(b.kv, { { q, false, 1 } }, &L));
+    }
+    CHECK(r.stats().ix_promoted - p0 <= 4);
+    CHECK_EQ(r.stats().ix_unpins, 0);
+    for (uint64_t q : { 1ull, 2ull })
+        for (int32_t blk : b.kv.block_table(q, 1)) CHECK(r.slot_of(1, blk) >= 0);
+    /* sequence 1 ends, the cache keeps its index blocks: they stay resident, unpinned */
+    const std::vector<int32_t> t1 = b.kv.block_table(1, 1);
+    for (int32_t blk : t1) CHECK_OK(b.kv.retain_block(1, blk));
+    b.kv.free_sequence(1);
+    L.clear();
+    CHECK_OK(r.plan_step(b.kv, {}, &L));
+    for (int32_t blk : t1) CHECK(r.slot_of(1, blk) >= 0);
+    CHECK(r.check().empty());
+    /* a hit adopts them: pinned again, no promotion of an adopted block */
+    CHECK_OK(b.kv.add_sequence(3));
+    CHECK_OK(b.kv.adopt(3, 1, t1, (int64_t)t1.size() * 2));
+    CHECK_OK(b.kv.ensure(3, (int64_t)t1.size() * 2 + 6));
+    L.clear();
+    CHECK_OK(r.plan_step(b.kv, { { 3, true, 6 } }, &L));
+    int64_t again = 0;
+    for (const KvramList& l : L)
+        if (l.g == 1)
+            for (size_t i = 0; i < l.rec.size(); i += 2)
+                again += l.rec[i + 1] >= 0 && std::find(t1.begin(), t1.end(), l.rec[i]) != t1.end();
+    CHECK_EQ(again, 0);
+    for (int32_t blk : b.kv.block_table(3, 1)) CHECK(r.slot_of(1, blk) >= 0);
+    CHECK(r.check().empty());
+    std::printf("  KVIX lanes + hit: %s\n", r.stats_text().c_str());
+}
+
+/* Negative control: a lost clear (a freed index block's stale slot, reused for another block) is read for the id's new owner. */
+TEST(kvix_negative_control_lost_clears_break_the_reads) {
+    Sim s;
+    CHECK_OK(s.build(256, false, false, 512));
+    s.drop_clears = 1;
+    for (int k = 0; k < 200 && s.violations == 0; ++k) CHECK_OK(s.step(600));
+    CHECK(s.violations > 0);
+    std::printf("  KVIX dropped clears: %lld violations in %lld reads\n", (long long)s.violations, (long long)s.reads);
 }
 
 RAD_TEST_MAIN()

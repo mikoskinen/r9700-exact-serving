@@ -29,6 +29,7 @@ bool KvramResidency::configure(KVManager& kv0, bool lend, bool follow) {
     lend_ = lend;
     lend_tok_ = 0;
     follow_ = follow;
+    any_all_ = false;
     orphan_drop_ = kvram_knobs().orphan_drop && !follow;   /* VRAM audit 26.11. (track K): the planner decides, a follower follows */
     for (const KVGroupPlan& p : kv0.plans()) {
         if (!p.paged() || !p.host_backed || p.n_blocks <= 0 || p.n_slots <= 0) continue;
@@ -46,7 +47,14 @@ bool KvramResidency::configure(KVManager& kv0, bool lend, bool follow) {
         }
         if (lend_) std::make_heap(g.free.begin(), g.free.end(), std::greater<int32_t>());   /* lever KSL: lowest first */
         g.bs = p.block_size > 0 ? p.block_size : 1;
-        st_.slots += p.n_slots;
+        g.all = p.hb_all;   /* KVIX: the strict class */
+        if (g.all) {
+            g.readers.assign((size_t)p.n_slots, 0);
+            st_.ix_slots += p.n_slots;
+            any_all_ = true;
+        } else {
+            st_.slots += p.n_slots;
+        }
         g_.push_back(std::move(g));
     }
     kv0.kvram_track_frees(on() && !follow_);   /* its frees are drained here, each step (a follower's never: it plans nothing) */
@@ -204,6 +212,7 @@ void KvramResidency::evict_seq(int32_t idx, std::vector<KvramList>* out) {
     S& s = it->second;
     for (size_t gi = 0; gi < g_.size(); ++gi) {
         G& g = g_[gi];
+        if (g.all) continue;   /* KVIX: the strict class keeps its own pins (ix_take's victims) */
         bool any = false;
         for (int32_t sl : s.owned[gi]) {
             if (g.owner[(size_t)sl] != idx || g.blk_of[(size_t)sl] < 0) continue;
@@ -322,6 +331,7 @@ void KvramResidency::drop_seq(uint64_t seq, S& s, std::vector<KvramList>* out) {
     const bool drop = orphan_drop_ && out;
     for (size_t gi = 0; gi < g_.size(); ++gi) {
         G& g = g_[gi];
+        if (g.all) continue;   /* KVIX: an ended sequence's pins were released at the step's start (plan_step 0) */
         bool any = false;
         for (int32_t sl : s.owned[gi]) {
             if (g.owner[(size_t)sl] != s.idx || g.blk_of[(size_t)sl] < 0) continue;
@@ -353,6 +363,18 @@ int KvramResidency::plan_step(KVManager& kv0, const std::vector<KvramEntry>& ste
     ++step_;
     ++st_.steps;
     const KvramKnobs& k = kvram_knobs();
+    /* 0. KVIX: every known sequence's pins against its table now -- an ended one releases them all, a table that shrank (a
+     * rollback, a preemption) or whose last entries changed (a copy-on-write) releases the suffix -- so no freed id below is
+     * still pinned */
+    if (any_all_)
+        for (auto& [id, s] : seqs_) {
+            const bool live = kv0.has_sequence(id);
+            for (size_t gi = 0; gi < g_.size(); ++gi) {
+                if (!g_[gi].all || gi >= s.cov.size() || s.cov[gi].empty()) continue;
+                if (!live) ix_release(gi, s, 0);
+                else ix_check(gi, s, kv0.block_table(id, g_[gi].g));
+            }
+        }
     /* 1. freed ids: their slots go back, their map entries are cleared before the id is read again */
     for (size_t gi = 0; gi < g_.size(); ++gi) {
         G& g = g_[gi];
@@ -362,6 +384,15 @@ int KvramResidency::plan_step(KVManager& kv0, const std::vector<KvramEntry>& ste
             if (b < 0 || b >= g.n_blocks) continue;
             const int32_t sl = g.slot_of[(size_t)b];
             if (sl < 0) continue;
+            if (g.all) {   /* KVIX: a pinned slot stays pinned (empty) until its pins go; an unpinned one is free at once */
+                g.slot_of[(size_t)b] = -1;
+                g.blk_of[(size_t)sl] = -1;
+                if (g.readers[(size_t)sl] > 0) ++st_.ix_freed_pinned;
+                else free_push(g, sl);
+                if (k.test_mut != 2) emit(out, gi, b, -1);
+                ++st_.ix_cleared;
+                continue;
+            }
             demote(g.slot_of, g.blk_of, g.owner, sl);
             g.owner[(size_t)sl] = kNone;
             free_push(g, sl);
@@ -390,6 +421,7 @@ int KvramResidency::plan_step(KVManager& kv0, const std::vector<KvramEntry>& ste
             s.wm.assign(g_.size(), 0);
             s.wm_epoch.assign(g_.size(), 0);
             s.owned.assign(g_.size(), {});
+            s.cov.assign(g_.size(), {});
             it = seqs_.emplace(step[i].seq, std::move(s)).first;
         }
         it->second.last = step_;
@@ -406,12 +438,27 @@ int KvramResidency::plan_step(KVManager& kv0, const std::vector<KvramEntry>& ste
         if (!ss[i] || !step[i].prompt) continue;
         S& s = *ss[i];
         for (size_t gi = 0; gi < g_.size(); ++gi) {
+            if (g_[gi].all) continue;   /* KVIX: below */
             const std::vector<int32_t>& t = kv0.block_table(step[i].seq, g_[gi].g);
             int64_t from = s.wm_epoch[gi] == g_[gi].demote_epoch ? std::min<int64_t>(s.wm[gi], (int64_t)t.size()) : 0;
             s.wm[gi] = promote_walk(gi, s, t, from, true, true, nullptr, keep, in_step, out);
             s.wm_epoch[gi] = g_[gi].demote_epoch;
         }
     }
+    /* 4b. KVIX: the strict class -- every sequence of the step, prompt or decode, wholly resident (its own pins; only the
+     * pins of sequences not in the step are released for room) */
+    if (any_all_)
+        for (size_t i = 0; i < step.size(); ++i) {
+            if (!ss[i]) continue;
+            S& s = *ss[i];
+            bool whole = true;
+            for (size_t gi = 0; gi < g_.size(); ++gi) {
+                if (!g_[gi].all) continue;
+                if (!ix_walk(gi, s, kv0.block_table(step[i].seq, g_[gi].g), in_step, out)) whole = false;
+            }
+            st_.ix_rows += step[i].rows;
+            if (!whole) st_.ix_rows_host += step[i].rows;
+        }
     /* 5. the rest of the step: tails in batches, a non-resident sequence from free / orphaned slots, a budget a step */
     int64_t budget = k.dec_bytes;
     for (size_t i = 0; i < step.size(); ++i) {
@@ -419,6 +466,7 @@ int KvramResidency::plan_step(KVManager& kv0, const std::vector<KvramEntry>& ste
         S& s = *ss[i];
         bool host = false;
         for (size_t gi = 0; gi < g_.size(); ++gi) {
+            if (g_[gi].all) continue;   /* KVIX: 4b */
             const std::vector<int32_t>& t = kv0.block_table(step[i].seq, g_[gi].g);
             const int64_t n = (int64_t)t.size();
             /* a decode sequence's own watermark (an eviction of it resets it; a table that shrank -- a rollback,
@@ -438,6 +486,106 @@ int KvramResidency::plan_step(KVManager& kv0, const std::vector<KvramEntry>& ste
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ KVIX: the strict class (residency.h) */
+void KvramResidency::ix_release(size_t gi, S& s, size_t from) {
+    G& g = g_[gi];
+    std::vector<std::pair<int32_t, int32_t>>& cv = s.cov[gi];
+    for (size_t k = from; k < cv.size(); ++k) {
+        const int32_t sl = cv[k].second;
+        if (sl < 0 || sl >= (int32_t)g.n_slots) continue;
+        int32_t& r = g.readers[(size_t)sl];
+        if (r <= 0) { r = 0; continue; }   /* never: every pin is released once */
+        if (--r > 0) continue;
+        if (g.blk_of[(size_t)sl] >= 0) g.idle.push_back(sl);   /* resident, unpinned: reusable, oldest release first */
+        else free_push(g, sl);                                 /* its block was freed while pinned: nothing in it */
+    }
+    if (from < cv.size()) cv.resize(from);
+    /* stale idle entries (re-pinned, freed, released twice) are skipped when taken; keep the queue bounded */
+    if ((int64_t)g.idle.size() > 2 * g.n_slots + 4096) {
+        std::vector<char> seen((size_t)g.n_slots, 0);
+        std::deque<int32_t> q;
+        for (const int32_t x : g.idle)
+            if (g.readers[(size_t)x] == 0 && g.blk_of[(size_t)x] >= 0 && !seen[(size_t)x]) { seen[(size_t)x] = 1; q.push_back(x); }
+        g.idle.swap(q);
+    }
+}
+
+void KvramResidency::ix_check(size_t gi, S& s, const std::vector<int32_t>& table) {
+    std::vector<std::pair<int32_t, int32_t>>& cv = s.cov[gi];
+    if (cv.size() > table.size()) ix_release(gi, s, table.size());
+    /* the last covered entries against the table: a copy-on-write replaces the partial last block in place */
+    const size_t k0 = cv.size() > 4 ? cv.size() - 4 : 0;
+    for (size_t k = k0; k < cv.size(); ++k)
+        if (cv[k].first != table[k]) {
+            ix_release(gi, s, k);
+            ++st_.ix_rewalks;
+            break;
+        }
+}
+
+int32_t KvramResidency::ix_take(size_t gi, const std::vector<char>& in_step, std::vector<KvramList>* out) {
+    G& g = g_[gi];
+    for (;;) {
+        if (const int32_t s = free_pop(g); s >= 0) return s;
+        while (!g.idle.empty()) {
+            const int32_t s = g.idle.front();
+            g.idle.pop_front();
+            if (g.readers[(size_t)s] != 0 || g.blk_of[(size_t)s] < 0) continue;   /* pinned again, or freed, since */
+            const int32_t b = g.blk_of[(size_t)s];
+            g.slot_of[(size_t)b] = -1;
+            g.blk_of[(size_t)s] = -1;
+            emit(out, gi, b, -1);
+            ++st_.ix_cleared;
+            return s;
+        }
+        /* the pins of a live sequence not in the step, least recently stepped first */
+        S* best = nullptr;
+        for (auto& [id, s] : seqs_) {
+            (void)id;
+            if (s.idx < 0 || ((size_t)s.idx < in_step.size() && in_step[(size_t)s.idx])) continue;
+            if (gi >= s.cov.size() || s.cov[gi].empty()) continue;
+            if (!best || s.last < best->last) best = &s;
+        }
+        if (!best) return -1;
+        ix_release(gi, *best, 0);
+        ++st_.ix_unpins;
+    }
+}
+
+bool KvramResidency::ix_walk(size_t gi, S& s, const std::vector<int32_t>& table, const std::vector<char>& in_step,
+                             std::vector<KvramList>* out) {
+    G& g = g_[gi];
+    std::vector<std::pair<int32_t, int32_t>>& cv = s.cov[gi];
+    const int64_t n = (int64_t)table.size();
+    if ((int64_t)cv.size() > n) ix_release(gi, s, (size_t)n);   /* (plan_step 0 did this already for a known sequence) */
+    for (int64_t i = (int64_t)cv.size(); i < n; ++i) {
+        const int32_t b = table[(size_t)i];
+        if (b < 0 || b >= g.n_blocks) {
+            cv.emplace_back(b, -1);
+            continue;
+        }
+        int32_t sl = g.slot_of[(size_t)b];
+        if (sl < 0) {
+            sl = ix_take(gi, in_step, out);
+            if (sl < 0) {
+                st_.ix_short += n - i;
+                return false;
+            }
+            g.slot_of[(size_t)b] = sl;
+            g.blk_of[(size_t)sl] = b;
+            g.readers[(size_t)sl] = 0;
+            g.owner[(size_t)sl] = s.idx;   /* who promoted it (the pins are the readers) */
+            note_used(g, sl);
+            emit(out, gi, b, sl);
+            ++st_.ix_promoted;
+            st_.ix_promoted_bytes += g.block_bytes;
+        }
+        ++g.readers[(size_t)sl];
+        cv.emplace_back(b, sl);
+    }
+    return true;
+}
+
 int32_t KvramResidency::slot_of(int32_t g, int32_t b) const {
     for (const G& x : g_)
         if (x.g == g) return b >= 0 && b < x.n_blocks ? x.slot_of[(size_t)b] : -1;
@@ -445,7 +593,48 @@ int32_t KvramResidency::slot_of(int32_t g, int32_t b) const {
 }
 
 std::string KvramResidency::check() const {
+    for (size_t gi = 0; gi < g_.size(); ++gi) {
+        const G& g = g_[gi];
+        if (!g.all) continue;
+        /* KVIX: the maps agree, every pin is a live cov entry's, a pinned slot is never free, an unpinned empty slot is */
+        std::vector<int32_t> pins((size_t)g.n_slots, 0);
+        for (const auto& [id, s] : seqs_) {
+            if (gi >= s.cov.size()) continue;
+            for (const auto& [b, sl] : s.cov[gi]) {
+                if (sl < 0) continue;
+                if (sl >= (int32_t)g.n_slots) return fmt("kvix group %d: sequence %llu pins slot %d of %lld", g.g, (unsigned long long)id, sl, (long long)g.n_slots);
+                ++pins[(size_t)sl];
+                if (g.blk_of[(size_t)sl] >= 0 && g.blk_of[(size_t)sl] != b)
+                    return fmt("kvix group %d: sequence %llu pins slot %d for block %d, which holds block %d", g.g, (unsigned long long)id, sl, b,
+                               g.blk_of[(size_t)sl]);
+            }
+        }
+        std::vector<char> fr((size_t)g.n_slots, 0);
+        for (const int32_t s : g.free) {
+            if (s < 0 || s >= g.n_slots) return fmt("kvix group %d: free slot %d out of range", g.g, s);
+            if (fr[(size_t)s]) return fmt("kvix group %d: slot %d is free twice", g.g, s);
+            fr[(size_t)s] = 1;
+        }
+        for (int64_t s = 0; s < g.n_slots; ++s) {
+            if (pins[(size_t)s] != g.readers[(size_t)s])
+                return fmt("kvix group %d: slot %lld has %d pins counted, %d live", g.g, (long long)s, g.readers[(size_t)s], pins[(size_t)s]);
+            const int32_t b = g.blk_of[(size_t)s];
+            if (b >= 0 && g.slot_of[(size_t)b] != (int32_t)s)
+                return fmt("kvix group %d: slot %lld holds block %d, whose map names %d", g.g, (long long)s, b, g.slot_of[(size_t)b]);
+            if (fr[(size_t)s] && (b >= 0 || g.readers[(size_t)s] > 0))
+                return fmt("kvix group %d: free slot %lld holds block %d / %d pins", g.g, (long long)s, b, g.readers[(size_t)s]);
+            if (!fr[(size_t)s] && b < 0 && g.readers[(size_t)s] == 0)
+                return fmt("kvix group %d: slot %lld holds nothing, no pin, and is not free", g.g, (long long)s);
+        }
+        for (int64_t b = 0; b < g.n_blocks; ++b) {
+            const int32_t s = g.slot_of[(size_t)b];
+            if (s >= 0 && (s >= g.n_slots || g.blk_of[(size_t)s] != b))
+                return fmt("kvix group %d: block %lld names slot %d, which holds block %d", g.g, (long long)b, s,
+                           s < g.n_slots ? g.blk_of[(size_t)s] : -9);
+        }
+    }
     for (const G& g : g_) {
+        if (g.all) continue;   /* KVIX: above */
         int64_t resident = 0;
         std::vector<char> seen((size_t)g.n_slots, 0);
         for (int64_t b = 0; b < g.n_blocks; ++b) {
@@ -505,7 +694,20 @@ std::string KvramResidency::stats_text() const {
                             (long long)st_.lend_reclaims)
                       : std::string());
     }
-    for (const G& g : g_) res += g.n_slots - (int64_t)g.free.size();
+    int64_t ix_held = 0, ix_pinned = 0;
+    for (const G& g : g_) {
+        if (!g.all) { res += g.n_slots - (int64_t)g.free.size(); continue; }
+        ix_held += g.n_slots - (int64_t)g.free.size();
+        for (const int32_t r : g.readers) ix_pinned += r > 0;
+    }
+    const std::string kvix = !any_all_ ? std::string()
+        : fmt("; KVIX (the strict class): slots %lld, held now %lld (pinned %lld); promoted %lld blocks (%s a rank), cleared %lld, "
+              "sequences unpinned for room %lld; step rows %lld, of them %lld (%.2f %%) on a sequence not wholly resident (%lld table "
+              "entries left in place); re-walks %lld, freed while pinned %lld",
+              (long long)st_.ix_slots, (long long)ix_held, (long long)ix_pinned, (long long)st_.ix_promoted,
+              humanb(st_.ix_promoted_bytes).c_str(), (long long)st_.ix_cleared, (long long)st_.ix_unpins, (long long)st_.ix_rows,
+              (long long)st_.ix_rows_host, st_.ix_rows > 0 ? 100.0 * (double)st_.ix_rows_host / (double)st_.ix_rows : 0.0,
+              (long long)st_.ix_short, (long long)st_.ix_rewalks, (long long)st_.ix_freed_pinned);
     return fmt("%lld steps, %lld with records; promoted %lld blocks (%s a rank), cleared %lld, evictions %lld (sequences), "
                "freed %lld, orphaned %lld; prompt blocks left in place %lld; decode rows %lld, of them %lld (%.1f %%) on "
                "a sequence not wholly resident; slots %lld, held now %lld",
@@ -521,7 +723,7 @@ std::string KvramResidency::stats_text() const {
                         "by a prompt (tp8 loop D138)",
                         (long long)lend_tok_, (long long)st_.lend_max_tokens, (long long)lend_ceiling(), (long long)st_.lend_sets,
                         (long long)st_.lend_reclaims)
-                  : std::string());
+                  : std::string()) + kvix;
 }
 
 }  /* namespace rad */

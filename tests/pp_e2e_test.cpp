@@ -20884,6 +20884,162 @@ TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
     }
 }
 
+/* KVIX (28.11.2026, core/kvram/residency.h): the stand-in's kv_attn host-backed in the STRICT class (RADIANCE_LLAMA_TEST_KVRAM=2 +
+ * RADIANCE_KVRAM=1, both nodes; rad_kv_group_host_backed_all, DeepSeek's index keys under RADIANCE_KVIX=1): every sequence of a step --
+ * decode rows too -- wholly resident before the pass in the class's own slot cache (RADIANCE_KVIX_SLOT_TOKENS), a slot pinned while a
+ * live sequence reads it, the leader's records in the step frame (pp_ck_list kind 2), applied by the follower before its pass. The
+ * KVRAM case's bed (P85's load, W(1,3), the outbound S6 copy + the inbound tail copy, the KV check every trunk step, RADIANCE_KVRAM_VERIFY=1
+ * on both nodes). Slot caches: 6144 tokens = --max-num-seqs 6 x the 1,024-token context, the id space uncapped (every live table fits:
+ * no step row may be on a sequence not wholly resident), and at the plain start's token cap (P85's load pushes prefixes out) 1024
+ * (other lanes' sequences unpinned for room, rows left in place past that) and 256 (most rows in place). The pool is sized at its
+ * worst-case ceiling (6 x 1,024 tokens), so a larger strict cache does not fit the stand-in's card. Claims: one plain process's tokens,
+ * 0 E lines, KV checks > 0 with 0 differ, every verify clean, the stop line's KVIX part with promotions > 0. Negative controls (each
+ * must be caught): RADIANCE_KVRAM_TEST_MUT=1 (a promotion's copy skipped), 3 (libref's writer skips the mirror). And a pair with the
+ * strict class on the follower only is refused. */
+TEST(kvix_strict_class_serves_one_process_tokens_on_the_pair_and_alone) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> tier_args = p85_tier_args();
+    REQUIRE(!tier_args.empty());
+    const std::vector<std::string> tcopy = { "RADIANCE_LLAMA_PP_TBAND=1", "RADIANCE_LLAMA_PP_TBAND_COPY=1", "RADIANCE_PP_READY_FIRST=1",
+                                             "RADIANCE_LLAMA_PP_KVCOPY=1", "RADIANCE_PP_KV_CHECK=1" };
+    const std::vector<std::string> base = cat(kSplitEnv, { "RADIANCE_KV_TIER_PAIR=1", "RADIANCE_TEST_HOST_DEVICE_ROWS=radtest_rows" });
+    const int mib = 160;
+    long long n = -1;
+    {
+        Serving pr;
+        REQUIRE(pr.start("1,3", cat({ "--max-num-seqs", "6", "--pp-lanes", "3" }, tier_args),
+                         cat(cat(base, tcopy), { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) })));
+        n = pool_in(pr.lead.output());
+        kill(pr.lead.child.pid, SIGTERM);
+        pr.lead.finish(60);
+        pr.fol.finish(30);
+    }
+    REQUIRE(n > 0);
+    const P85Set d = p85_set(n);
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", { "--max-num-seqs", "6" }));
+        ref = p85_run(one.port, d).tok;
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    REQUIRE(!ref.empty());
+    struct Arm { const char* name; const char* cut; int lanes; bool tier; int ix; int mut; bool cap; };
+    int caught[4] = { -1, -1, -1, -1 };
+    long long unpinned_all = 0;
+    for (const Arm a : { Arm{ "pair 3 lanes W(1,3), tier, strict cache 6144 (every live table)", "1,3", 3, true, 6144, 0, false },
+                         Arm{ "pair 3 lanes W(1,3), no tier, strict cache 6144 (every live table)", "1,3", 3, false, 6144, 0, false },
+                         Arm{ "pair 3 lanes W(1,3), tier, strict cache 1024, capped", "1,3", 3, true, 1024, 0, true },
+                         Arm{ "pair 3 lanes W(1,3), tier, strict cache 256, capped", "1,3", 3, true, 256, 0, true },
+                         Arm{ "one process, tier, strict cache 6144 (every live table)", "", 1, true, 6144, 0, false },
+                         Arm{ "one process, tier, strict cache 256, capped", "", 1, true, 256, 0, true },
+                         Arm{ "ctl 1: a promotion's copy skipped", "1,3", 3, true, 1024, 1, true },
+                         Arm{ "ctl 3: the writer skips the mirror", "1,3", 3, true, 1024, 3, true } }) {
+        std::vector<std::string> env = cat(cat(base, a.cut[0] ? tcopy : std::vector<std::string>{}),
+                                           { "RADIANCE_KVRAM=1", "RADIANCE_LLAMA_TEST_KVRAM=2", "RADIANCE_KVRAM_SLOT_TOKENS=256",
+                                             "RADIANCE_KVIX_SLOT_TOKENS=" + std::to_string(a.ix),
+                                             "RADIANCE_KVRAM_VERIFY=1", "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) });
+        if (a.cap) env.push_back("RADIANCE_KVRAM_TOKENS=" + std::to_string(n));
+        if (a.mut) env.push_back("RADIANCE_KVRAM_TEST_MUT=" + std::to_string(a.mut));
+        std::vector<std::string> ex = { "--max-num-seqs", "6" };
+        if (a.cut[0]) ex = cat(ex, { "--pp-lanes", std::to_string(a.lanes) });
+        if (a.tier) ex = cat(ex, tier_args);
+        Serving sv;
+        const bool started = sv.start(a.cut, ex, env);
+        if (!started) {
+            fprintf(stderr, "    KVIX %s: the start failed\n    leader:\n%s\n    follower:\n%s\n", a.name, tail(sv.lead.output(), 30).c_str(),
+                    tail(sv.fol.output(), 20).c_str());
+            if (a.mut) { caught[a.mut] = 1; continue; }
+        }
+        REQUIRE(started);
+        const P85Run got = p85_run(sv.port, d);
+        kill(sv.lead.child.pid, SIGTERM);
+        const int lrc = sv.lead.finish(60), frc = a.cut[0] ? sv.fol.finish(30) : 0;
+        const std::string llog = sv.lead.output(), flog = a.cut[0] ? sv.fol.output() : std::string();
+        int differ = 0;
+        const bool same_n = ref.size() == got.tok.size();
+        for (size_t i = 0; same_n && i < ref.size(); ++i) if (ref[i] != got.tok[i]) ++differ;
+        if (!same_n) differ = 1 << 20;
+        long long checks = -1, kdiff = -1;
+        if (const size_t at = flog.rfind(" checks, "); at != std::string::npos)
+            if (const size_t b = flog.rfind("(", at); b != std::string::npos)
+                (void)std::sscanf(flog.c_str() + b, "(%lld checks, %lld differ)", &checks, &kdiff);
+        size_t elines = 0, verify_bad = 0, verify_ok = 0;
+        for (const std::string* lg : { &llog, &flog }) {
+            for (size_t at = 0; (at = lg->find("\nE ", at)) != std::string::npos; ++at) ++elines;
+            for (size_t at = 0; (at = lg->find("are NOT their mirror rows", at)) != std::string::npos; ++at) ++verify_bad;
+            for (size_t at = 0; (at = lg->find("every slot = its mirror rows", at)) != std::string::npos; ++at) ++verify_ok;
+        }
+        long long ixp = -1, ixun = -1, ixrows = -1, ixhost = -1, ixshort = -1;
+        if (const size_t at = llog.rfind("kvram at the stop: "); at != std::string::npos) {
+            const std::string ln = llog.substr(at, llog.find('\n', at) - at);
+            if (const size_t p = ln.find("KVIX (the strict class): "); p != std::string::npos) {
+                const std::string k = ln.substr(p);
+                if (const size_t q = k.find("promoted "); q != std::string::npos) ixp = std::atoll(k.c_str() + q + 9);
+                if (const size_t q = k.find("sequences unpinned for room "); q != std::string::npos) ixun = std::atoll(k.c_str() + q + 28);
+                if (const size_t q = k.find("step rows "); q != std::string::npos) ixrows = std::atoll(k.c_str() + q + 10);
+                if (const size_t q = k.find(", of them "); q != std::string::npos) ixhost = std::atoll(k.c_str() + q + 10);
+                if (const size_t q = k.find(" table entries left in place"); q != std::string::npos) {
+                    const size_t b = k.rfind('(', q);
+                    if (b != std::string::npos) ixshort = std::atoll(k.c_str() + b + 1);
+                }
+            }
+        }
+        const bool on_line = llog.find("; KVIX: the strict class (rad_kv_group_host_backed_all") != std::string::npos;
+        const bool agreed = !a.cut[0] || llog.find("two-node pipeline: KVIX slot cache agreed at " + std::to_string(a.ix) + " tokens") != std::string::npos;
+        fprintf(stderr, "    KVIX %s, %lld tokens: %d of %zu requests differ from one plain process; KV checks %lld, %lld differ; verify "
+                        "%zu clean / %zu differing; strict promoted %lld, unpinned %lld, step rows %lld of them %lld not wholly resident "
+                        "(%lld entries in place); exits %d / %d, E lines %zu\n",
+                a.name, n, differ, ref.size(), checks, kdiff, verify_ok, verify_bad, ixp, ixun, ixrows, ixhost, ixshort, lrc, frc, elines);
+        if (a.mut) {
+            caught[a.mut] = differ > 0 || verify_bad > 0 || kdiff > 0 || elines > 0 ? 1 : 0;
+            continue;
+        }
+        if (differ || lrc || frc || elines)
+            fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 20).c_str());
+        CHECK(on_line);
+        CHECK(agreed);
+        CHECK_EQ(lrc, 0);
+        CHECK_EQ(frc, 0);
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK_EQ(verify_bad, (size_t)0);
+        CHECK(verify_ok > 0);
+        CHECK(ixp > 0);
+        CHECK(ixrows > 0);
+        if (!a.cap) CHECK_EQ(ixhost, 0);
+        unpinned_all += ixun > 0 ? ixun : 0;
+        if (a.cut[0]) {
+            CHECK(checks > 0);
+            CHECK_EQ(kdiff, 0);
+        }
+    }
+    fprintf(stderr, "    KVIX controls caught: copy skipped %d, writer skips the mirror %d; sequences unpinned for room over the arms %lld\n",
+            caught[1], caught[3], unpinned_all);
+    CHECK_EQ(caught[1], 1);
+    CHECK_EQ(caught[3], 1);
+    /* one node with KVIX, the other without: refused at the slot agreement or the rendezvous, never served */
+    {
+        Serving mix;
+        std::vector<std::string> env = cat(cat(base, tcopy), { "RADIANCE_KVRAM=1", "RADIANCE_KVRAM_SLOT_TOKENS=256",
+                                                              "RADIANCE_KVRAM_TOKENS=" + std::to_string(n), "RADIANCE_HOST_VRAM_MIB=" + std::to_string(mib) });
+        mix.lenv_more = { "RADIANCE_LLAMA_TEST_KVRAM=1" };
+        mix.fenv_more = { "RADIANCE_LLAMA_TEST_KVRAM=2", "RADIANCE_KVIX_SLOT_TOKENS=1024" };
+        const bool st = mix.start("1,3", { "--max-num-seqs", "6", "--pp-lanes", "3" }, env);
+        if (st) { kill(mix.lead.child.pid, SIGTERM); mix.lead.finish(60); mix.fol.finish(30); }
+        else { mix.lead.finish(30); mix.fol.finish(30); }
+        /* refused where the nodes first compare what differs (the declare's layout at rendezvous 1, or the KVIX slot agreement):
+         * the first E line of either node says which */
+        std::string why;
+        for (const std::string& lg : { mix.lead.output(), mix.fol.output() })
+            if (const size_t at = lg.find("\nE "); at != std::string::npos && why.empty()) why = lg.substr(at + 1, lg.find('\n', at + 1) - at - 1);
+        fprintf(stderr, "    KVIX on the follower only: %s; %s\n", st ? "STARTED" : "refused", why.substr(0, 300).c_str());
+        CHECK(!st);
+        CHECK(!why.empty());
+    }
+}
+
 /* tp8 loop D114 (DECODE round 101): lever KVRAM FOLDED onto the DECODE tip -- the KVRAM track cut its branch at ds41-pp-dev 8a5f22f5, so
  * nothing tested it beside what the tip added since: D104's slab rows + NBT, D109 / SSQ, D110 + PCE, D111 / LSO's card form, D113 (DHA:
  * a held BG head takes its residency records when it goes, in issue order). The stand-in's kv_attn host-backed (RADIANCE_LLAMA_TEST_KVRAM=1

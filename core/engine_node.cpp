@@ -719,7 +719,7 @@ int Engine::pp_serve_setup() {
                   fmt("%s kind %d block %lld window_blocks %lld states %lld", p.name.c_str(), p.kind,
                       (long long)p.block_size, (long long)p.window_blocks, (long long)p.n_states) +
                       /* KVRAM: the leader's residency lists name slots: both nodes' slot caches are one size */
-                      (p.host_backed ? fmt(" kvram_slots %lld", (long long)p.n_slots) : std::string()));
+                      (p.host_backed ? fmt(" kvram_slots %lld%s", (long long)p.n_slots, p.hb_all ? " kvix" : "") : std::string()));
             /* Review F1: each group's carve -- block (or state) count and whether this node holds it
              * -- checked below: an id the leader hands out must exist wherever the follower holds the
              * group (pp_kv_agree capped both before the carve, so the counts come out equal). */

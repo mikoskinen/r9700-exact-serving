@@ -683,7 +683,7 @@ private:
     int  kvram_apply_lists(const std::vector<KvramList>& lists);
     int  kvram_apply_words(const int32_t* q, int32_t n);
     int  kvram_configure();   /* after the carve: mirrors, maps, the kernel libraries' table, the residency plan */
-    int  kvram_slot_agree(int64_t* tokens);   /* tp8 pair: both nodes the smaller slot cache (net kKvramCap) */
+    int  kvram_slot_agree(int64_t* tokens, int64_t* ix_tokens = nullptr);   /* tp8 pair: both nodes the smaller slot cache (net kKvramCap); KVIX's beside it */
     void kvram_verify(const char* when);
     /* VRAM audit 26.11. (track K, RADIANCE_KVRAM_LEND_PAIR=1): lever KSL's loan tick on a pipeline node, where loan_tick lends
      * nothing (a pipeline node lends no KV, lending_ stays false): the leader from its plan, the follower from the records it

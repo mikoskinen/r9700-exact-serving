@@ -628,6 +628,12 @@ int rad_kv_group_dense_read(RadBuilder* b, rad_kvgroup g);
  * groups only, never a zero or dense-read group. The engine takes it only when RADIANCE_KVRAM=1
  * (both nodes of a pipeline); otherwise the declaration is ignored with one line. Additive export. */
 int rad_kv_group_host_backed(RadBuilder* b, rad_kvgroup g);
+/* KVIX (tp8 loop, 28.11.2026): rad_kv_group_host_backed for a group read over a sequence's WHOLE history every step (an
+ * indexer's keys): every sequence of a step is made wholly resident before the pass (the residency manager's strict class, its
+ * own slot cache: RADIANCE_KVIX_SLOT_TOKENS), so no reader reads its rows in place over the link while the slot cache holds
+ * the step; past that the address rule above still gives the same bytes (the mirror row in place). Implies
+ * rad_kv_group_host_backed; taken only when RADIANCE_KVRAM=1. Additive export (a plugin may bind it weakly). */
+int rad_kv_group_host_backed_all(RadBuilder* b, rad_kvgroup g);
 
 #define RAD_BUFS(...)  ((const rad_buf[]){ __VA_ARGS__ }), \
                        (int)(sizeof((const rad_buf[]){ __VA_ARGS__ }) / sizeof(rad_buf))

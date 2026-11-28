@@ -41,6 +41,14 @@
  *                               (residency.h FOLLOW mode), lends its ranks' free top slots and drains its slabs below every
  *                               slot a list promotes into before applying it. No KV block moves; unset = today (refused on a
  *                               pipeline with a warning).
+ *   RADIANCE_KVIX_SLOT_TOKENS=N KVIX (tp8 loop, 28.11.2026): the slot cache of the STRICT class in tokens (the groups the
+ *                               architecture declares rad_kv_group_host_backed_all: DeepSeek's index keys under RADIANCE_KVIX=1,
+ *                               read over a sequence's whole history every step). Every sequence of a step is made wholly
+ *                               resident in that class before the pass; a slot is pinned while a live sequence reads it, and
+ *                               pinned slots are never victims; unpinned ones (a sequence ended, the prefix cache keeps the block)
+ *                               are reused least recently released first; when the free and unpinned slots do not reach, the
+ *                               live sequences NOT in the step are unpinned least recently stepped first, and only past that is
+ *                               a row read in place (counted: 'in place'). Unset = the latent's slot tokens.
  *   RADIANCE_KVRAM_TEST_MUT=K   tests only: 1 skip a promotion's copy, 2 skip the clear of freed
  *                               blocks, 3 the writer skips the mirror (libref), 4 the follower skips
  *                               the leader's records (negative controls); 5 (VRAM audit 26.11. track K) the follower
@@ -67,6 +75,7 @@ struct KvramKnobs {
     int64_t lend_keep = 0;         /* lever KSL: RADIANCE_KVRAM_LEND_KEEP tokens (0: two prefill chunks) */
     bool    lend_pair = false;     /* VRAM audit 26.11. (track K): RADIANCE_KVRAM_LEND_PAIR=1 */
     bool    orphan_drop = false;   /* VRAM audit 26.11. (track K): RADIANCE_KVRAM_ORPHAN_DROP=1 */
+    int64_t ix_slot_tokens = 0;    /* KVIX: RADIANCE_KVIX_SLOT_TOKENS (0 = the latent's) */
 };
 
 /* Read once from the environment. */
