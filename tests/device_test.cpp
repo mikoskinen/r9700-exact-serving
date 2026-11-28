@@ -2824,4 +2824,27 @@ TEST(cou_a_code_objects_key_is_its_bytes_hash_and_the_skip_list_parses_hex_keys_
 #endif
 }
 
+/* tp8 loop D195 (DECODE round 142): the scratch ROCr keeps on a queue for a dispatch's private segment (per-thread bytes x scratch
+ * slots a CU x 64 lanes x SIMDs / SIMDs a CU) against HSA_SCRATCH_SINGLE_LIMIT as ROCr parses it (unset = 140 MiB, the reserve it
+ * makes on a card's first queue). Held to the served modules' largest private segments (FINDINGS DECODE NOTE 02:48: the follower's
+ * gg_wk3_kernel 740 B, the leader's xm_seq_kernel 1,696 B) at a 64-CU geometry (ASSUMED: 32 slots, 128 SIMDs, 2 a CU). */
+TEST(d195_rocr_keeps_per_thread_x_slots_x_64_x_cus_and_the_limit_parses_as_rocr_reads_it) {
+    using rad::aql::rocr_small_scratch;
+    using rad::aql::rocr_scratch_single_limit;
+    CHECK_EQ(rocr_scratch_single_limit(nullptr), 140ull << 20);
+    CHECK_EQ(rocr_scratch_single_limit("0"), 0ull);
+    CHECK_EQ(rocr_scratch_single_limit(""), 0ull);
+    CHECK_EQ(rocr_scratch_single_limit("104857600"), 104857600ull);
+    CHECK_EQ(rocr_small_scratch(0, 32, 128, 2), 0ull);
+    CHECK_EQ(rocr_small_scratch(80, 32, 128, 2), 80ull * 32 * 64 * 64);
+    CHECK_EQ(rocr_small_scratch(740, 32, 0, 0), 0ull);   /* no topology read: no estimate */
+    const uint64_t fol = rocr_small_scratch(740, 32, 128, 2), lead = rocr_small_scratch(1696, 32, 128, 2);
+    CHECK_EQ(fol, 96993280ull);                     /* 92.5 MiB: kept under the default limit */
+    CHECK(fol < rocr_scratch_single_limit(nullptr));
+    CHECK(fol < rocr_scratch_single_limit("104857600"));
+    CHECK(fol > rocr_scratch_single_limit("0"));     /* with 0 every scratch dispatch is use-once */
+    CHECK_EQ(lead, 222298112ull);                   /* 212 MiB: use-once already at the default */
+    CHECK(lead > rocr_scratch_single_limit(nullptr));
+}
+
 RAD_TEST_MAIN_HOST_KARGS()
