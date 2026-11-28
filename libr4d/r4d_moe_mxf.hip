@@ -746,6 +746,177 @@ __global__ __launch_bounds__(256) void mxf_gemm_kernel_gw8_xod(MxfArgs p, XodArg
     mxf_gemm_block<8, 2, 2, 0, 0, 0, DB3, 0, 1, 8, 0, 0, 1, 1>(p, (int)blockIdx.x, (int)blockIdx.y - x.xb, ldsall, tab, stgall, csl);
 }
 
+// lever XSP (DRAFTER round 284, after mx193-xod): XOD's in-launch staging PLANNED BY THE LIBRARY ITSELF, without lever XO (no
+// xo_begin / split kernels, no table rewrites, no tape host step, no serve thread, no SDMA). The core binds a card once with its
+// pinned host pools' ranges (r4d_mxf_xsp_bind: the same lo / hi / stride xp_open gets); the library owns a VRAM ring of S slots.
+// With R4D_MXF_XSP=S on a bound card, an MXF call of >= R4D_MXF_XSP_ROWS tokens issues TWO launches instead of one:
+//   A = the served launch with XB copy blocks in front (block rows 0 .. XB - 1, column 0) -- the plan = the first S CANDIDATES in
+//       expert order (routed rows, a code entry inside a pooled range, codes + d plane fit a slot), computed identically by every
+//       block that needs it from the call's own tables and offsets (the tables are patched in stream order, wtab.h, so they are
+//       constant during a launch); the copy blocks stage each planned unit's code records (and its d plane when that is pooled)
+//       into its slot, 64-KiB chunks round robin, 4 uint4 a thread in flight (XOD's loop); copy block 0 writes this part's slot
+//       tables (null except the planned experts) and the plan (experts, first item, items). A GEMM block of a PLANNED expert
+//       returns at once; every other item runs the served block (resident, or pooled beyond S read in place, as today).
+//   B = the same kernel instance over the planned experts' items only (grid S x items-an-expert), reading the slot tables.
+// Every item is computed exactly once, by the served mxf_gemm_block instance, on the same bytes (rule A); the down's rows and h
+// rows are per (token, slot), so no sum changes order. Unset / unbound / below the row gate = the served launch.
+constexpr int kXspMaxR = 4, kXspMaxS = 16, kXspTab = 256;   // ranges; slots; table entries a class (n_expert <= 512)
+struct XspArgs {
+    uint64_t lo[kXspMaxR], hi[kXspMaxR];
+    uint8_t* ring; uint64_t sb;   // S slots of sb bytes (VRAM, the library's)
+    void** stab;                  // this part's slot tables: [codes even | codes odd | d even | d odd] x kXspTab entries
+    int32_t* plan;                // this part's plan: [0] n, [1 + s] expert, [1 + kXspMaxS + s] first item, [1 + 2 kXspMaxS + s] items
+    uint32_t cb[2], db[2];        // a unit's code-record / d-plane bytes by class
+    int nr, S, xb, ne, ipe;
+};
+__device__ __forceinline__ bool xsp_in(const XspArgs& x, uint64_t v) {
+    bool r = false;
+#pragma unroll
+    for (int i = 0; i < kXspMaxR; ++i) r |= (i < x.nr) & (v >= x.lo[i]) & (v < x.hi[i]);
+    return r;
+}
+__device__ __forceinline__ uint64_t xsp_al(uint64_t v) { return (v + 255) & ~(uint64_t)255; }
+// expert e is a staging candidate (the same answer in every block of the call)
+__device__ __forceinline__ bool xsp_cand(const MxfArgs& p, const XspArgs& x, int e) {
+    if (e < 0 || e >= x.ne || p.off[e + 1] - p.off[e] <= 0) return false;
+    const int cls = e & 1;
+    const uint64_t w = (uint64_t)(cls ? p.Wt[1] : p.Wt[0])[e >> 1];
+    if (!w || !xsp_in(x, w)) return false;
+    return xsp_al(x.cb[cls]) + x.db[cls] <= x.sb;
+}
+__device__ __forceinline__ int xsp_bsum(int v, int* red) {   // a block-wide sum (wave32), every thread gets it
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
+    const int nw = ((int)blockDim.x + 31) >> 5;
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
+    __syncthreads();
+    int s = 0;
+    for (int i = 0; i < nw; ++i) s += red[i];
+    return s;
+}
+// a GEMM block's question for its (block-uniform) expert e, a candidate: is e among the first S candidates in expert order?
+__device__ __forceinline__ bool xsp_planned(const MxfArgs& p, const XspArgs& x, int e, int* red) {
+    int c = 0;
+    for (int u = (int)threadIdx.x; u < e; u += (int)blockDim.x) c += xsp_cand(p, x, u) ? 1 : 0;
+    return xsp_bsum(c, red) < x.S;
+}
+// the copy blocks: the plan (the first S candidates in expert order, a thread a contiguous run of experts + an exclusive scan),
+// the chunks of this block (round robin over XB), and from copy block 0 the slot tables + the plan for launch B
+__device__ __forceinline__ void mxf_xsp_copy(const MxfArgs& p, const XspArgs& x, int r) {
+    __shared__ int s_sel[kXspMaxS], s_i0[kXspMaxS], s_ni[kXspMaxS], s_red[8];
+    __shared__ int s_ns;
+    const int bd = (int)blockDim.x, per = (x.ne + bd - 1) / bd, u0 = (int)threadIdx.x * per, lane = (int)threadIdx.x & 31, w = (int)threadIdx.x >> 5;
+    int c = 0;
+    for (int k = 0; k < per; ++k) c += xsp_cand(p, x, u0 + k) ? 1 : 0;
+    int inc = c;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) { const int t = __shfl_up(inc, o, 32); if (lane >= o) inc += t; }
+    if (threadIdx.x < kXspMaxS) { s_i0[threadIdx.x] = 0x7fffffff; s_ni[threadIdx.x] = 0; }
+    __syncthreads();
+    if (lane == 31) s_red[w] = inc;
+    __syncthreads();
+    int wo = 0, tot = 0;
+    for (int i = 0; i < (bd >> 5); ++i) { if (i < w) wo += s_red[i]; tot += s_red[i]; }
+    int pos = wo + inc - c;
+    for (int k = 0; k < per && pos < x.S; ++k)
+        if (xsp_cand(p, x, u0 + k)) s_sel[pos++] = u0 + k;
+    if (threadIdx.x == 0) s_ns = tot < x.S ? tot : x.S;
+    __syncthreads();
+    const int ns = s_ns;
+    if (ns == 0) {
+        if (r == 0 && threadIdx.x == 0) __hip_atomic_store(&x.plan[0], 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        return;
+    }
+    const uint32_t ubd = (uint32_t)bd;
+    int ch = 0;
+    for (int s = 0; s < ns; ++s) {
+        const int e = s_sel[s], cls = e & 1;
+        const uint8_t* wq = (const uint8_t*)(cls ? p.Wt[1] : p.Wt[0])[e >> 1];
+        const uint8_t* dq = (const uint8_t*)(cls ? p.Dt[1] : p.Dt[0])[e >> 1];
+        uint8_t* dst = x.ring + (uint64_t)s * x.sb;
+        for (int j = 0; j < 2; ++j) {
+            if (j && (!dq || !xsp_in(x, (uint64_t)dq))) continue;   // a resident d plane is read where it is
+            const uint8_t* src = j ? dq : wq;
+            uint8_t* qd = j ? dst + xsp_al(x.cb[cls]) : dst;
+            const uint64_t len = j ? x.db[cls] : x.cb[cls];
+            for (uint64_t o = 0; o < len; o += 65536, ++ch) {
+                if (ch % x.xb != r) continue;
+                const uint64_t nb = len - o < 65536 ? len - o : 65536;
+                const uint4* __restrict__ ps = (const uint4*)(src + o);
+                uint4* __restrict__ q = (uint4*)(qd + o);
+                const uint32_t n16 = (uint32_t)(nb / 16);
+                uint32_t i = threadIdx.x;
+                for (; i + 3 * ubd < n16; i += 4 * ubd) {
+                    const uint4 v0 = ps[i], v1 = ps[i + ubd], v2 = ps[i + 2 * ubd], v3 = ps[i + 3 * ubd];
+                    q[i] = v0; q[i + ubd] = v1; q[i + 2 * ubd] = v2; q[i + 3 * ubd] = v3;
+                }
+                for (; i < n16; i += ubd) q[i] = ps[i];
+                const uint32_t tb = (uint32_t)(nb & 15u);
+                if (threadIdx.x < tb) ((uint8_t*)q)[(size_t)n16 * 16 + threadIdx.x] = ((const uint8_t*)ps)[(size_t)n16 * 16 + threadIdx.x];
+            }
+        }
+    }
+    if (r != 0) return;
+    // copy block 0: the slot tables (null except the planned experts) and launch B's plan
+    for (int e = (int)threadIdx.x; e < x.ne; e += bd) {
+        int s = -1;
+        for (int k = 0; k < ns; ++k) s = s_sel[k] == e ? k : s;
+        const int cls = e & 1;
+        void* cw = nullptr; void* cd = nullptr;
+        if (s >= 0) {
+            uint8_t* dst = x.ring + (uint64_t)s * x.sb;
+            void* dq = (void*)(cls ? p.Dt[1] : p.Dt[0])[e >> 1];
+            cw = dst;
+            cd = (dq && xsp_in(x, (uint64_t)dq)) ? (void*)(dst + xsp_al(x.cb[cls])) : dq;
+        }
+        x.stab[cls * kXspTab + (e >> 1)] = cw;
+        x.stab[(2 + cls) * kXspTab + (e >> 1)] = cd;
+    }
+    const int ni = __hip_atomic_load(p.items, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    for (int i = (int)threadIdx.x; i < ni; i += bd) {
+        const int e = __hip_atomic_load(p.items + 2 + 2 * i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        int s = -1;
+        for (int k = 0; k < ns; ++k) s = s_sel[k] == e ? k : s;
+        if (s >= 0) { atomicMin(&s_i0[s], i); atomicAdd(&s_ni[s], 1); }
+    }
+    __syncthreads();
+    if (threadIdx.x < (unsigned)ns) {
+        x.plan[1 + threadIdx.x] = s_sel[threadIdx.x];
+        x.plan[1 + kXspMaxS + threadIdx.x] = s_i0[threadIdx.x];
+        x.plan[1 + 2 * kXspMaxS + threadIdx.x] = s_ni[threadIdx.x];
+    }
+    if (threadIdx.x == 0) x.plan[0] = ns;
+}
+// launch A: XB copy blocks, then the served blocks minus the planned experts' items
+template <int TTMAX, int NW, int PF, int WPOL, int XPF, int MODE, int DB3 = 0, int EPI = 0, int FUSE = 0, int WAVES = 4, int XL = 0, int ENG = 0>
+__global__ __launch_bounds__(32 * WAVES) void mxf_gemm_kernel_xsp(MxfArgs p, XspArgs x) {
+    __shared__ uint2 tab[16];
+    __shared__ uint4 stgall[EPI ? WAVES * 16 * 2 * NW : 1];
+    __shared__ __attribute__((aligned(16))) uint8_t ldsall[mxf_lds_bytes<TTMAX, FUSE, XL>()];
+    __shared__ __attribute__((aligned(16))) float csl[ENG ? 256 : 4];
+    __shared__ int red[8];
+    if ((int)blockIdx.y < x.xb) { if (blockIdx.x == 0) mxf_xsp_copy(p, x, (int)blockIdx.y); return; }
+    const int by = (int)blockIdx.y - x.xb;
+    if (by < mxf_ldi(p.items)) {
+        const int e = mxf_ldi(p.items + 2 + 2 * by);
+        if (xsp_cand(p, x, e) && xsp_planned(p, x, e, red)) return;   // block-uniform: launch B runs it from its slot
+    }
+    mxf_gemm_block<TTMAX, NW, PF, WPOL, XPF, MODE, DB3, EPI, FUSE, WAVES, XL, 0, ENG>(p, (int)blockIdx.x, by, ldsall, tab, stgall, csl);
+}
+// launch B: the planned experts' items (block row y = slot y / ipe, its (y % ipe)-th item); p's tables = the slot tables
+template <int TTMAX, int NW, int PF, int WPOL, int XPF, int MODE, int DB3 = 0, int EPI = 0, int FUSE = 0, int WAVES = 4, int XL = 0, int ENG = 0>
+__global__ __launch_bounds__(32 * WAVES) void mxf_gemm_kernel_xspb(MxfArgs p, XspArgs x) {
+    __shared__ uint2 tab[16];
+    __shared__ uint4 stgall[EPI ? WAVES * 16 * 2 * NW : 1];
+    __shared__ __attribute__((aligned(16))) uint8_t ldsall[mxf_lds_bytes<TTMAX, FUSE, XL>()];
+    __shared__ __attribute__((aligned(16))) float csl[ENG ? 256 : 4];
+    const int s = (int)blockIdx.y / x.ipe, j = (int)blockIdx.y % x.ipe;
+    if (s >= mxf_ldi(x.plan)) return;
+    if (j >= mxf_ldi(x.plan + 1 + 2 * kXspMaxS + s)) return;
+    mxf_gemm_block<TTMAX, NW, PF, WPOL, XPF, MODE, DB3, EPI, FUSE, WAVES, XL, 0, ENG>(p, (int)blockIdx.x, mxf_ldi(x.plan + 1 + kXspMaxS + s) + j, ldsall, tab, stgall, csl);
+}
+
 // ---- round 2: the served quantiser (r4d_quant_act_fp8.hip quant_act_fp8_body<false, false, false>, verbatim) and the work list in
 // ONE launch: blocks 0 .. M - 1 quantise a row each (256 threads, a wave a 128-group), block M builds the items (as
 // mxf_items_kernel, two experts a thread). Same codes and scales as r4d_quant_act_fp8 (same expression, same compiler).
@@ -1163,6 +1334,40 @@ int mxf_xod_env() {
     }();
     return v;
 }
+// lever XSP: R4D_MXF_XSP=S (1..16) slots on a card the core bound (r4d_mxf_xsp_bind); R4D_MXF_XSP_XB copy blocks (1..32, default 8);
+// R4D_MXF_XSP_ROWS the fewest tokens (TR / top_k) a call takes it at (default 49); unset / 0 = off
+int mxf_xsp_env() {
+    static const int v = [] {
+        const char* e = std::getenv("R4D_MXF_XSP");
+        int n = e ? std::atoi(e) : 0;
+        return n < 0 ? 0 : n > kXspMaxS ? kXspMaxS : n;
+    }();
+    return v;
+}
+int mxf_xsp_xb_env() {
+    static const int v = [] {
+        const char* e = std::getenv("R4D_MXF_XSP_XB");
+        int n = e && *e ? std::atoi(e) : 8;
+        return n < 1 ? 1 : n > 32 ? 32 : n;
+    }();
+    return v;
+}
+int mxf_xsp_rows_env() {
+    static const int v = [] {
+        const char* e = std::getenv("R4D_MXF_XSP_ROWS");
+        int n = e && *e ? std::atoi(e) : 49;
+        return n < 1 ? 1 : n;
+    }();
+    return v;
+}
+struct XspBind { uint64_t lo[kXspMaxR], hi[kXspMaxR]; int nr; uint8_t* ring; uint64_t sb; void** stab; int32_t* plan; int S; int on; };
+XspBind g_xsp_bind[64];
+const XspBind* mxf_xsp_bound() {
+    if (mxf_xsp_env() <= 0) return nullptr;
+    int d = -1;
+    if (hipGetDevice(&d) != hipSuccess || d < 0 || d >= 64 || !g_xsp_bind[d].on) return nullptr;
+    return &g_xsp_bind[d];
+}
 struct XodBind { const XodBox* box; const int32_t* nrec; uint32_t* done; uint32_t* cf; int on; };
 XodBind g_xod_bind[64];
 const XodBind* mxf_xod_bound() {
@@ -1207,6 +1412,78 @@ extern "C" int r4d_mxf_xod_bind(int device, const void* box, const int32_t* nrec
     std::fprintf(stderr, "radiance: libr4d: lever XOD: card %d bound to XO's mailbox %p (planned %p, done %p)%s\n", d, box, (const void*)nrec,
                  (void*)done, mxf_xod_env() > 0 ? "" : "; R4D_MXF_XOD unset: the served launches");
     return RAD_OK;
+}
+// lever XSP: a card is bound once with its pinned host pools (the device addresses [lo, hi) the card reads them at) and a slot size;
+// with R4D_MXF_XSP=S > 0 the library allocates S slots + its slot tables and plans in VRAM; unset = nothing allocated, the served
+// launches. Two ways in: (1) the core's existing bringup hook rad_host_pool_ranges (fn4_switch.cpp host_pools: every loaded object
+// that exports rad_fn4_switch -- libr4d does -- gets each rank's pool ranges once, its card current; lever XR's call) with the slot
+// size R4D_MXF_XSP_SLOT_KIB (default 2816 = a gate_up part of the w640 ETP unit, 2.57 MiB, fits); a call whose unit part does not
+// fit a slot reads it in place as today; (2) r4d_mxf_xsp_bind with the pools' unit strides (the one-card bench).
+static int xsp_bind_cur(const uint64_t* lo, const uint64_t* hi, int n, uint64_t sb, const char* how) {
+    int d = -1;
+    if (hipGetDevice(&d) != hipSuccess || d < 0 || d >= 64) return RAD_E_DEVICE;
+    if (!lo || !hi || n < 1 || sb == 0) return RAD_E_INVAL;
+    const int S = mxf_xsp_env();
+    if (S <= 0) return RAD_OK;
+    XspBind b;
+    std::memset(&b, 0, sizeof b);
+    for (int i = 0; i < n && b.nr < kXspMaxR; ++i) {
+        if (hi[i] <= lo[i]) continue;
+        b.lo[b.nr] = lo[i]; b.hi[b.nr] = hi[i]; ++b.nr;
+    }
+    if (b.nr == 0) return RAD_E_INVAL;
+    sb = (sb + 4095) & ~(uint64_t)4095;
+    XspBind& o = g_xsp_bind[d];
+    if (o.ring && (o.sb != sb || o.S != S)) { (void)hipFree(o.ring); o.ring = nullptr; }
+    b.ring = o.ring; b.stab = o.stab; b.plan = o.plan;
+    if (!b.ring && hipMalloc((void**)&b.ring, (size_t)S * sb) != hipSuccess) return RAD_E_DEVICE;
+    if (!b.stab && hipMalloc((void**)&b.stab, 2 * 4 * kXspTab * sizeof(void*)) != hipSuccess) return RAD_E_DEVICE;
+    if (!b.plan && hipMalloc((void**)&b.plan, 2 * 64 * sizeof(int32_t)) != hipSuccess) return RAD_E_DEVICE;
+    if (hipMemset(b.stab, 0, 2 * 4 * kXspTab * sizeof(void*)) != hipSuccess || hipMemset(b.plan, 0, 2 * 64 * sizeof(int32_t)) != hipSuccess)
+        return RAD_E_DEVICE;
+    b.sb = sb; b.S = S; b.on = 1;
+    o = b;
+    std::fprintf(stderr, "radiance: libr4d: lever XSP: card %d (%s) stages the first %d pooled live units of an MXF call of >= %d tokens "
+                         "itself (%d copy blocks, %d host range(s), slots %d x %.2f MiB = %.1f MiB VRAM; same bytes)\n",
+                 d, how, S, mxf_xsp_rows_env(), mxf_xsp_xb_env(), b.nr, S, (double)sb / 1048576.0, (double)S * (double)sb / 1048576.0);
+    return RAD_OK;
+}
+extern "C" int r4d_mxf_xsp_bind(int device, const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n) {
+    int d = -1;
+    if (hipGetDevice(&d) != hipSuccess || d < 0 || d >= 64) return RAD_E_DEVICE;
+    if ((device >= 0 && device != d) || !stride || n < 1) return RAD_E_INVAL;
+    uint64_t sb = 0;
+    for (int i = 0; i < n; ++i) sb = std::max<uint64_t>(sb, stride[i]);
+    return xsp_bind_cur(lo, hi, n, sb, "bound by r4d_mxf_xsp_bind");
+}
+// the core's bringup hook (core/runtime/fn4_switch.cpp host_pools), once a rank with its card current; >= 0 = taken
+extern "C" int rad_host_pool_ranges(int rank, int n, const unsigned long long* lo, const unsigned long long* hi) {
+    (void)rank;
+    if (mxf_xsp_env() <= 0) return 0;
+    static const uint64_t sb = [] {
+        const char* e = std::getenv("R4D_MXF_XSP_SLOT_KIB");
+        const long v = e && *e ? std::atol(e) : 2816;
+        return (uint64_t)(v < 64 ? 64 : v) << 10;
+    }();
+    uint64_t l[kXspMaxR] = {}, h[kXspMaxR] = {};
+    const int m = n < 0 ? 0 : n > kXspMaxR ? kXspMaxR : n;
+    for (int i = 0; i < m; ++i) { l[i] = (uint64_t)lo[i]; h[i] = (uint64_t)hi[i]; }
+    const int rc = xsp_bind_cur(l, h, m, sb, "the core's host-pool hook");
+    if (rc != RAD_OK) std::fprintf(stderr, "radiance: libr4d: lever XSP: the card refused (%d): the served launches\n", rc);
+    return rc == RAD_OK ? 0 : -1;
+}
+// the one-card bench's arm switch (current card): 0 = the served launches, 1 = XSP again (after a bind)
+extern "C" int r4d_mxf_xsp_set(int on) {
+    int d = -1;
+    if (hipGetDevice(&d) != hipSuccess || d < 0 || d >= 64 || !g_xsp_bind[d].ring) return RAD_E_DEVICE;
+    g_xsp_bind[d].on = on ? 1 : 0;
+    return RAD_OK;
+}
+// the one-card bench: fill the current card's slots with `byte` on `stream` (a planned item is right only if its copy landed)
+extern "C" int r4d_mxf_xsp_poison(int byte, long stream) {
+    int d = -1;
+    if (hipGetDevice(&d) != hipSuccess || d < 0 || d >= 64 || !g_xsp_bind[d].ring) return RAD_E_DEVICE;
+    return hipMemsetAsync(g_xsp_bind[d].ring, byte, (size_t)g_xsp_bind[d].S * g_xsp_bind[d].sb, (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
 extern "C" int r4d_rad_layout_moe_mxf(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
@@ -1432,9 +1709,55 @@ void mxf_launch4t(const MxfArgs& p, int fuse, bool dec, long Nmax, int cap, hipS
         else hipLaunchKernelGGL((mxf_gemm_kernel<4, 4, 2, 0, 0, 0, D3, 0, 0, 4, 0, 1>), dim3((unsigned)((Nmax / 16 + 15) / 16), (unsigned)cap), dim3(128), 0, s, p);
     }
 }
-// rows = the call's TR / top_k (lever GW8's bound; 0 = not given: GW8 not taken)
-void mxf_launch4(const MxfArgs& p, int fuse, bool dec, long Nmax, int cap, hipStream_t s, long rows = 0) {
+// lever XSP: launch A (copy blocks + the served blocks minus the planned items) then launch B (the planned items from the slots)
+template <int D3>
+void mxf_launch4s(const MxfArgs& p, const MxfArgs& pb, const XspArgs& x, int fuse, bool dec, long Nmax, int cap, hipStream_t s) {
+    const unsigned cy = (unsigned)(cap + x.xb), by = (unsigned)(x.S * x.ipe);
+    if (fuse) {
+        const unsigned cg = (unsigned)((Nmax / 2 + 127) / 128);
+        if (dec) {
+            hipLaunchKernelGGL((mxf_gemm_kernel_xsp<4, 2, 2, 1, 1, 0, D3, 0, 1, 8, 0, 1>), dim3(cg, cy), dim3(256), 0, s, p, x);
+            hipLaunchKernelGGL((mxf_gemm_kernel_xspb<4, 2, 2, 1, 1, 0, D3, 0, 1, 8, 0, 1>), dim3(cg, by), dim3(256), 0, s, pb, x);
+        } else {
+            hipLaunchKernelGGL((mxf_gemm_kernel_xsp<4, 4, 2, 0, 0, 0, D3, 0, 1, 4, 0, 1>), dim3(cg, cy), dim3(128), 0, s, p, x);
+            hipLaunchKernelGGL((mxf_gemm_kernel_xspb<4, 4, 2, 0, 0, 0, D3, 0, 1, 4, 0, 1>), dim3(cg, by), dim3(128), 0, s, pb, x);
+        }
+    } else {
+        if (dec) {
+            const unsigned gx = (unsigned)((Nmax / 16 + 7) / 8);
+            hipLaunchKernelGGL((mxf_gemm_kernel_xsp<4, 2, 2, 1, 1, 0, D3, 0, 0, 4, 0, 1>), dim3(gx, cy), dim3(128), 0, s, p, x);
+            hipLaunchKernelGGL((mxf_gemm_kernel_xspb<4, 2, 2, 1, 1, 0, D3, 0, 0, 4, 0, 1>), dim3(gx, by), dim3(128), 0, s, pb, x);
+        } else {
+            const unsigned gx = (unsigned)((Nmax / 16 + 15) / 16);
+            hipLaunchKernelGGL((mxf_gemm_kernel_xsp<4, 4, 2, 0, 0, 0, D3, 0, 0, 4, 0, 1>), dim3(gx, cy), dim3(128), 0, s, p, x);
+            hipLaunchKernelGGL((mxf_gemm_kernel_xspb<4, 4, 2, 0, 0, 0, D3, 0, 0, 4, 0, 1>), dim3(gx, by), dim3(128), 0, s, pb, x);
+        }
+    }
+}
+// rows = the call's TR / top_k (lever GW8's bound; 0 = not given: GW8 not taken); ne = n_expert (lever XSP; 0 = not given)
+void mxf_launch4(const MxfArgs& p, int fuse, bool dec, long Nmax, int cap, hipStream_t s, long rows = 0, long ne = 0) {
     const bool gw8 = fuse && !dec && rows > 0 && mxf_gw8_env() > 0 && rows <= (long)mxf_gw8_env();   // lever GW8
+    if (const XspBind* b = mxf_xsp_bound()) {   // lever XSP: the library's own plan, two launches (no XO)
+        if (!gw8 && p.tab == 1 && ne >= 2 && ne <= 2 * kXspTab && rows >= (long)mxf_xsp_rows_env()) {
+            XspArgs x;
+            std::memset(&x, 0, sizeof x);
+            for (int i = 0; i < kXspMaxR; ++i) { x.lo[i] = b->lo[i]; x.hi[i] = b->hi[i]; }
+            x.nr = b->nr; x.ring = b->ring; x.sb = b->sb; x.S = b->S; x.xb = mxf_xsp_xb_env(); x.ne = (int)ne;
+            x.ipe = (int)((rows + 63) / 64);
+            const int part = fuse ? 0 : 1;
+            x.stab = b->stab + (size_t)part * 4 * kXspTab; x.plan = b->plan + (size_t)part * 64;
+            for (int c = 0; c < 2; ++c) {
+                const long N = c ? p.N1 : p.N0, K = c ? p.K1 : p.K0;
+                x.cb[c] = (uint32_t)(N * K / 2);
+                x.db[c] = (uint32_t)(mxf_d3_env() ? N * (8 * ((K / 64 + 9) / 10) + 4) : N * (K / 32));
+            }
+            MxfArgs pb = p;
+            pb.Wt[0] = (const void* const*)x.stab; pb.Wt[1] = (const void* const*)(x.stab + kXspTab);
+            pb.Dt[0] = (const void* const*)(x.stab + 2 * kXspTab); pb.Dt[1] = (const void* const*)(x.stab + 3 * kXspTab);
+            if (mxf_d3_env()) mxf_launch4s<1>(p, pb, x, fuse, dec, Nmax, cap, s); else mxf_launch4s<0>(p, pb, x, fuse, dec, Nmax, cap, s);
+            return;
+        }
+    }
     if (const XodBind* b = mxf_xod_bound()) {   // lever XOD: the same launch with the bound card's copy blocks in front
         const XodArgs x{ b->box, b->nrec, b->done, b->cf, fuse ? 0 : 1, mxf_xod_env() };
         if (mxf_d3_env()) mxf_launch4x<1>(p, x, fuse, dec, Nmax, cap, s, gw8); else mxf_launch4x<0>(p, x, fuse, dec, Nmax, cap, s, gw8);
@@ -1502,7 +1825,7 @@ int mxf_gemm_launch(const RadArgs* a, RadStream stream, int fuse) {
     for (int q = 0; q < 2; ++q) { p.Wt[q] = (const void* const*)w[q]->data; p.Dt[q] = (const void* const*)d[q]->data; }
     const bool dec = TR <= 2 * ne;   // MXF2's rule: the decode forms up to 2 routed rows an expert
     hipStream_t s = (hipStream_t)stream;
-    mxf_launch4(p, fuse, dec, Nmax, cap, s, TR / top);   // the d plane's form by R4D_MXF_D3 (the relayout reads the same env); TR / top = GW8's rows
+    mxf_launch4(p, fuse, dec, Nmax, cap, s, TR / top, ne);   // the d plane's form by R4D_MXF_D3 (the relayout reads the same env); TR / top = GW8's / XSP's rows
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 }  // namespace
@@ -1524,7 +1847,7 @@ extern "C" int r4d_mxf_eng_gemm(const void* A, const float* As, long lda, int sl
     const bool dec = TR <= 2 * ne;
     hipStream_t s = (hipStream_t)stream;
     const long Nmax = p.Nmax;
-    mxf_launch4(p, fuse, dec, Nmax, cap, s, topk > 0 ? TR / topk : 0);   // + lever GW8's rule (the one-card harness takes the same)
+    mxf_launch4(p, fuse, dec, Nmax, cap, s, topk > 0 ? TR / topk : 0, ne);   // + lever GW8's / XSP's rules (the one-card harness takes the same)
     return hipGetLastError() == hipSuccess ? 0 : 1;
 }
 extern "C" int r4d_mxf_eng_quant_items(const void* x, void* q, float* s, int M, int K, const int* off, int nE, int topk, int* items, long stream) {
