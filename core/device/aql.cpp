@@ -1656,10 +1656,14 @@ static void scratch_log_note(const Stream* s, const KernelRec* k) {
                      g.simds, g.simd_cu, le ? le : "unset", (double)lim / 1048576.0);
     }
     const uint64_t small = rocr_small_scratch(k->private_size, it->second.slots, it->second.simds, it->second.simd_cu);
+    /* HSA_NO_SCRATCH_RECLAIM=1 (ROCr: exactly "1"): every allocation is kept by its queue, none runs use-once */
+    const char* nr = std::getenv("HSA_NO_SCRATCH_RECLAIM");
+    const bool keep_all = nr && !std::strcmp(nr, "1");
     std::fprintf(stderr, "radiance: aql: card %d stream %u: kernel %s dispatched with %u B of scratch a work-item (first on this "
                          "queue): ROCr keeps %.1f MiB on the queue for it%s (RADIANCE_AQL_SCRATCH_LOG, tp8 loop D195)\n", s->ord, sid,
                  k->name.c_str(), k->private_size, (double)small / 1048576.0,
-                 small > lim ? " -- ABOVE HSA_SCRATCH_SINGLE_LIMIT: every such dispatch runs use-once" : "");
+                 small <= lim ? "" : keep_all ? " -- above HSA_SCRATCH_SINGLE_LIMIT, kept anyway (HSA_NO_SCRATCH_RECLAIM=1)"
+                                              : " -- ABOVE HSA_SCRATCH_SINGLE_LIMIT: every such dispatch runs use-once");
 }
 
 int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t shm, uint8_t fence) {
