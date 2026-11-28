@@ -42,7 +42,9 @@ struct Slab {
         BT    = USED + kGroups * kSeq,          /* [kGroups][kSeq][kPitch] */
         FIRST = BT + kGroups * kSeq * kPitch,   /* [kGroups][kSeq] */
         PAR   = FIRST + kGroups * kSeq,         /* [kTok] spec_parent, when a test stages trees */
-        END   = PAR + kTok
+        RPOS  = PAR + kTok,                     /* [kGroups][kSeq] a runtime window's ring_pos (D196 test) */
+        TLEN  = RPOS + kGroups * kSeq,          /* [kGroups][kSeq] its table length in blocks */
+        END   = TLEN + kGroups * kSeq
     };
     alignas(16) int32_t w[END] = {};
     StepSlot st[kSeq];
@@ -107,6 +109,17 @@ struct Slab {
         a.n_eog = n;
     }
     void run() { for (int i = 0; i < a.n_seq; ++i) adv_row(a, i); }
+    void run_nospill() { for (int i = 0; i < a.n_seq; ++i) adv_row<true>(a, i); }
+    /* Group g as a runtime window (D196 test): ring_blocks blocks, the rows' ring_pos / table length in RPOS / TLEN. */
+    void ring(int g, int ring_blocks) {
+        AdvGroup G;
+        std::memcpy(&G, reinterpret_cast<char*>(w) + GRP * 4 + g * (int)sizeof(AdvGroup), sizeof G);
+        G.ring = 1;
+        G.ring_blocks = ring_blocks;
+        G.rpos_off = (int64_t)(RPOS + g * kSeq) * 4;
+        G.tlen_off = (int64_t)(TLEN + g * kSeq) * 4;
+        std::memcpy(reinterpret_cast<char*>(w) + GRP * 4 + g * (int)sizeof(AdvGroup), &G, sizeof G);
+    }
 };
 
 uint32_t lcg(uint32_t& s) { s = s * 1664525u + 1013904223u; return s >> 8; }
@@ -947,6 +960,162 @@ TEST(a_block_drafter_step_on_the_card_continues_where_the_verify_left_off) {
         }
         CHECK_EQ(n.w[Slab::CTX], 104);
         CHECK_EQ(n.w[Slab::ACC], 3);
+    }
+}
+
+/* ================================================================== D196: the advance without a private segment */
+
+/* adv_row<true> (RADIANCE_ADV_NOSPILL=1, tp8 loop D196) is adv_row<false> without ADV_TRUNK's dep[] / at[] tables and
+ * ADV_CTXTREE's at[] table (the card's rad_step_advance keeps 544 B of scratch a work-item for them, 68 MiB a leader card):
+ * a node's depth is read back from the position the branch wrote for its parent, the store positions are adv_groups'
+ * ADV_AT_RUN / ADV_AT_PATH. Both forms run on twin slabs from the same seeded draw, every mode, and every word the advance
+ * can write (tokens, positions, the three rotary planes, spec_parent, context, rollback, out rows, every group's used and
+ * slots) and every StepSlot must be byte-equal: trees and chains, parents out of range (adv_parent's fallback), host rows,
+ * rows that sampled nothing, positions past the table, unassigned blocks, a runtime window that wraps, a 64-node tree,
+ * and ADV_CTXTREE paths that are a tree's (npath = acc), a chain's (npath 0), out of range or repeating a row. */
+TEST(d196_the_advance_without_its_tables_writes_what_the_tables_form_writes_in_every_mode) {
+    const uint32_t seed = 0xd196a5u;
+    uint32_t rng = seed;
+    const int modes[] = { ADV_TRUNK, ADV_CTXTREE, ADV_ACCEPT, ADV_HIST, ADV_ROUND, ADV_TAKE, ADV_BLOCK, ADV_BTAKE };
+    int bad = 0, tree_rows = 0, chain_rows = 0, ctx_rows = 0, ctx_path_rows = 0, long_trees = 0, wraps = 0;
+    for (int c = 0; c < 20000 && !bad; ++c) {
+        const int mode = modes[c % 8];
+        const int n_groups = 1 + (int)(lcg(rng) % 2), block = (lcg(rng) % 2) ? 4 : 16;
+        const uint32_t draw = lcg(rng) * 2654435761u + (uint32_t)c;
+        const bool one_long = (c % 97) == 0 && (mode == ADV_TRUNK || mode == ADV_CTXTREE);
+        Slab A(mode, n_groups, block), B(mode, n_groups, block);
+        for (Slab* s : { &A, &B }) {
+            uint32_t r = draw;
+            const bool rope = lcg(r) % 2, tree = one_long || lcg(r) % 4 != 0, wrap = lcg(r) % 3 == 0;
+            s->a.parent_off = tree ? Slab::PAR * 4 : -1;
+            if (rope) { s->a.rope_off = Slab::ROPE * 4; s->a.rope_pitch = Slab::kTok; }
+            s->a.round = 1 + (int)(lcg(r) % 3);
+            s->a.src_pitch = 3;
+            s->a.shared_kv = (mode == ADV_HIST || mode == ADV_ROUND) && lcg(r) % 4 == 0;
+            if (wrap) s->ring(0, 2 + (int)(lcg(r) % 3));
+            for (int i = 0; i < Slab::kSeq; ++i) {
+                StepSlot& S = s->st[i];
+                S.ctx = (int32_t)(lcg(r) % 120); S.n_acc = 1 + (int32_t)(lcg(r) % 4);
+                S.acc = (int32_t)(lcg(r) % 9); S.head = S.ctx + S.acc + (int32_t)(lcg(r) % 3);
+                for (int j = 0; j <= RAD_SCHED_MAX_SPEC; ++j) S.tok[j] = 1000 + (int32_t)(lcg(r) % 50);
+                for (int j = 0; j < RAD_SCHED_MAX_SPEC; ++j)
+                    S.par[j] = lcg(r) % 8 == 0 ? (int32_t)(lcg(r) % 70) - 3 : (int32_t)(lcg(r) % (uint32_t)(j + 1));
+                S.ntree = one_long ? RAD_SCHED_MAX_SPEC : (int32_t)(lcg(r) % 70);
+                const uint32_t pk = lcg(r) % 4;   /* a tree's path, a chain's, a random one (may repeat or leave the run), none */
+                S.npath = pk == 0 ? S.acc : pk == 1 ? 0 : pk == 2 ? (int32_t)(lcg(r) % (uint32_t)(S.acc + 1)) : S.acc;
+                int32_t at = 0;
+                for (int t = 0; t < RAD_SCHED_MAX_SPEC; ++t) {
+                    at += 1 + (int32_t)(lcg(r) % 3);
+                    S.path[t] = pk == 2 ? (int32_t)(lcg(r) % 24) - 2 : at;
+                }
+                S.hrow = (int32_t)(lcg(r) % 64);
+                for (int g = 0; g < n_groups; ++g) {
+                    s->first(g, i) = lcg(r) % 4 == 0 ? (int32_t)(lcg(r) % 20) : 0;
+                    for (int b = 0; b < Slab::kPitch; ++b)
+                        s->bt(g, i)[b] = lcg(r) % 16 == 0 ? -1 : (int32_t)(lcg(r) % 200);
+                    s->w[Slab::RPOS + g * Slab::kSeq + i] = (int32_t)(lcg(r) % 6) * block;
+                    s->w[Slab::TLEN + g * Slab::kSeq + i] = lcg(r) % 3 == 0 ? 0 : 3 + (int32_t)(lcg(r) % 8);
+                }
+            }
+            for (int t = 0; t < Slab::kTok; ++t) {
+                s->w[Slab::TOK + t] = 50 + (int32_t)(lcg(r) % 9);
+                s->w[Slab::POS + t] = (int32_t)(lcg(r) % 150);
+                s->w[Slab::OUT + t] = (int32_t)(lcg(r) % 40);
+                s->w[Slab::PAR + t] = (int32_t)(lcg(r) % 5) - 2;
+                for (int q = 0; q < 3; ++q) s->w[Slab::ROPE + q * Slab::kTok + t] = (int32_t)(lcg(r) % 300);
+                for (int g = 0; g < n_groups; ++g) s->slot(g, t) = 7777;
+            }
+            for (int t = 0; t < 3 * Slab::kTok; ++t) s->src[t] = 1000 + (int32_t)(lcg(r) % 50);
+            s->set_eog({ 1003, 1017 });
+            /* rows: offsets in order, lengths 1..9 (one row of 64 nodes now and then) */
+            const int n_rows = one_long ? 1 : 1 + (int)(lcg(r) % Slab::kSeq);
+            int k = 0;
+            int32_t cards[Slab::kSeq];
+            for (int i = 0; i < Slab::kSeq; ++i) cards[i] = i;
+            for (int i = Slab::kSeq - 1; i > 0; --i) std::swap(cards[i], cards[lcg(r) % (i + 1)]);
+            for (int i = 0; i < n_rows; ++i) {
+                const int n = one_long ? Slab::kTok : 1 + (int)(lcg(r) % 9);
+                if (k + n > Slab::kTok) break;
+                const bool dev = lcg(r) % 8 != 0;
+                const int rout = lcg(r) % 6 == 0 ? -1 : (int)(lcg(r) % (uint32_t)(2 * Slab::kTok));
+                const int aux = (int)(lcg(r) % 9);
+                s->row(i, dev, k, n, (int)(lcg(r) % 150), cards[i], k + (int)(lcg(r) % (uint32_t)n), rout, aux);
+                if (s == &A && dev && mode == ADV_TRUNK) {
+                    const StepSlot& S = A.st[cards[i]];
+                    if (tree && n > 1 && S.ntree >= n - 1) { ++tree_rows; long_trees += n == Slab::kTok; }
+                    else ++chain_rows;
+                }
+                if (s == &A && dev && mode == ADV_CTXTREE) {
+                    ++ctx_rows;
+                    const StepSlot& S = A.st[cards[i]];
+                    for (int t = 0; t < S.acc; ++t) {
+                        const int32_t rr = t < S.npath ? S.path[t] : t + 1;
+                        if (rr >= 1 && rr < n) { ++ctx_path_rows; break; }
+                    }
+                }
+                k += n;
+            }
+            if (s == &A) wraps += wrap;
+        }
+        A.run();
+        B.run_nospill();
+        const bool same_w = std::memcmp(A.w, B.w, sizeof A.w) == 0;
+        const bool same_st = std::memcmp(A.st, B.st, sizeof A.st) == 0;
+        if (!same_w || !same_st) {
+            ++bad;
+            int first = -1;
+            for (int t = 0; t < Slab::END && first < 0; ++t) if (A.w[t] != B.w[t]) first = t;
+            std::fprintf(stderr, "  case %d (seed 0x%x) mode %d: words %s (first differing word %d: %d vs %d), StepSlots %s\n", c,
+                         seed, mode, same_w ? "equal" : "DIFFER", first, first >= 0 ? A.w[first] : 0, first >= 0 ? B.w[first] : 0,
+                         same_st ? "equal" : "DIFFER");
+        }
+    }
+    CHECK_EQ(bad, 0);
+    std::fprintf(stderr, "  D196: 20000 twin draws, ADV_TRUNK tree rows %d (64-node %d), chain rows %d, ADV_CTXTREE rows %d "
+                         "(with a path row %d), runtime windows %d, 0 differ = %s\n",
+                 tree_rows, long_trees, chain_rows, ctx_rows, ctx_path_rows, wraps, bad == 0 ? "yes" : "NO");
+    CHECK(tree_rows > 1000);
+    CHECK(long_trees > 0);
+    CHECK(ctx_path_rows > 1000);
+}
+
+/* The tree forms by hand, adv_row<true> alone: a 5-node tree (node 0 the bonus token; 1 and 2 under 0; 3 under 2; 4 under 3)
+ * rotates at base + depth and stores at base + node, and ADV_CTXTREE's accepted path {2, 3} stores at base + 1, base + 2 while
+ * the rejected nodes 1 and 4 store nowhere. */
+TEST(d196_the_tables_free_tree_forms_rotate_at_the_depth_and_store_at_the_node_or_nowhere) {
+    {
+        Slab s(ADV_TRUNK, 1, 4);
+        s.a.parent_off = Slab::PAR * 4;
+        s.row(0, true, 0, 5, 40, 3, 0, 0, 4);
+        StepSlot& S = s.st[3];
+        S.ctx = 21; S.n_acc = 2; S.ntree = 4;
+        for (int j = 0; j < 5; ++j) S.tok[j] = 300 + j;
+        S.par[0] = 0; S.par[1] = 0; S.par[2] = 2; S.par[3] = 3;   /* parents of nodes 1..4 */
+        s.run_nospill();
+        const int32_t pos[5] = { 21, 22, 22, 23, 24 }, par[5] = { -1, 0, 0, 2, 3 };
+        for (int j = 0; j < 5; ++j) {
+            CHECK_EQ(s.w[Slab::TOK + j], 300 + j);
+            CHECK_EQ(s.w[Slab::POS + j], pos[j]);
+            CHECK_EQ(s.w[Slab::PAR + j], par[j]);
+            CHECK_EQ(s.slot(0, j), 21 + j);           /* table b -> b, so slot = the store position base + j */
+        }
+        CHECK_EQ(s.w[Slab::CTX], 21);
+        CHECK_EQ(s.w[Slab::ACC], 2);
+        CHECK_EQ(s.used(0, 0), 26);
+    }
+    {
+        Slab s(ADV_CTXTREE, 1, 4);
+        s.row(0, true, 0, 5, 40, 1, 0, 0, 0);
+        StepSlot& S = s.st[1];
+        S.acc = 2; S.head = 33; S.npath = 2; S.path[0] = 2; S.path[1] = 3;
+        s.run_nospill();
+        const int32_t pos[5] = { 31, 31, 32, 33, 31 }, slot[5] = { 31, -1, 32, 33, -1 };
+        for (int j = 0; j < 5; ++j) {
+            CHECK_EQ(s.w[Slab::POS + j], pos[j]);
+            CHECK_EQ(s.slot(0, j), slot[j]);
+        }
+        CHECK_EQ(s.w[Slab::CTX], 31);
+        CHECK_EQ(s.used(0, 0), 36);
     }
 }
 
