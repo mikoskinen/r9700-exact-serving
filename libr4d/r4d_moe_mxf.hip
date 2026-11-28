@@ -653,6 +653,99 @@ __global__ __launch_bounds__(256) void mxf_gemm_kernel_gw8(MxfArgs p) {
     mxf_gemm_block<8, 2, 2, 0, 0, 0, DB3, 0, 1, 8, 0, 0, 1, 1>(p, (int)blockIdx.x, (int)blockIdx.y, ldsall, tab, stgall, csl);
 }
 
+// lever XOD (DRAFTER round 280; FINDINGS DRAFTER NOTE 03:38 / READ 03:49): lever XO's in-layer staging WITHOUT its host serve thread
+// and SDMA. Host loads queued beyond the link's need stall every concurrent VRAM read on the card (Xeon: the resident MXF chain x2.4 /
+// x6.2 beside 256 / 512 KiB in flight; the pair x1.5 / x3.6), and the served kernels read a pooled unit in place with far more in
+// flight; XO's SDMA copies are the costliest concurrent reader and its host thread lands half of them late. Under XOD the served
+// launches carry XB copy blocks in FRONT of their GEMM blocks (block rows 0 .. XB - 1, column block 0; the GEMM blocks run the same
+// mxf_gemm_block instance with their item row shifted by XB = the same bytes, rule A): the first FUSED launch after XO's plan
+// (xo_begin) for a plan number copies the plan's gate_up jobs [0, nrec), the first DOWN launch its down jobs [nrec, n), 64-KiB chunks
+// round robin, DEPTH 4 uint4 a thread (<= 16 KiB a 256-thread block in flight), and the launch's last copy block writes the jobs' done
+// words (= the plan number, what XO's splits read as 'landed') and the part's claim word, so the later launches of the same plan (the
+// pooled gate_up / down) copy nothing. Bound by the core per card (r4d_mxf_xod_bind: XO's mailbox, its planned-unit count and done
+// words); on with R4D_MXF_XOD=XB (1..32) and a bound card, else the served launches. Bench (drafter/kit/r280, XP form): routed
+// layer-chain -26.6 / -31.1 % at 64 rows 2 / 4 pooled on the Xeon, -3.6 / -26.7 % on a pair card, -9..-25 % at 1,312 rows.
+struct XodJob { uint64_t src, dst, bytes, tag; };               // = rad::XpJob (core/runtime/xprefetch.h)
+struct XodBox { XodJob jobs[16]; int32_t n; uint32_t seq; };     // = rad::XpBox (kXpSlotsMax 16)
+struct XodArgs { const XodBox* box; const int32_t* nrec; uint32_t* done; uint32_t* cf; int part; int xb; };   // cf: claim[2], fin[2]
+__device__ __forceinline__ void mxf_xod_copy(const XodArgs& x, int r) {
+    __shared__ uint64_t s_src[16], s_dst[16], s_len[16];
+    __shared__ uint32_t s_seq;
+    __shared__ int s_lo, s_hi, s_go;
+    // the plan number first (one host read) against the part's claim (device): a launch with nothing new to copy leaves at once
+    if (threadIdx.x == 0) {
+        const uint32_t seq = __hip_atomic_load(&x.box->seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        s_seq = seq; s_go = __hip_atomic_load(&x.cf[x.part], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != seq;
+        if (s_go) {
+            const int nj = __hip_atomic_load(&x.box->n, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            const int nr = __hip_atomic_load(x.nrec, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            int lo = x.part ? nr : 0, hi = x.part ? nj : nr;
+            lo = lo < 0 ? 0 : lo > 16 ? 16 : lo; hi = hi < lo ? lo : hi > 16 ? 16 : hi;
+            s_lo = lo; s_hi = hi; s_go = hi > lo;
+        }
+    }
+    __syncthreads();
+    if (!s_go) return;
+    if ((int)threadIdx.x >= s_lo && (int)threadIdx.x < s_hi) {   // a thread a job: the job words in one round trip
+        const int j = (int)threadIdx.x;
+        const uint64_t tg = __hip_atomic_load(&x.box->jobs[j].tag, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        s_src[j] = __hip_atomic_load(&x.box->jobs[j].src, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        s_dst[j] = __hip_atomic_load(&x.box->jobs[j].dst, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        s_len[j] = tg == (uint64_t)s_seq ? __hip_atomic_load(&x.box->jobs[j].bytes, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) : 0;
+    }
+    __syncthreads();
+    const uint32_t bd = blockDim.x;
+    int c = 0;
+    for (int j = s_lo; j < s_hi; ++j) {
+        const uint64_t len = s_len[j];
+        for (uint64_t o = 0; o < len; o += 65536, ++c) {
+            if (c % x.xb != r) continue;
+            const uint64_t nb = len - o < 65536 ? len - o : 65536;
+            const uint4* __restrict__ ps = (const uint4*)(uintptr_t)(s_src[j] + o);
+            uint4* __restrict__ q = (uint4*)(uintptr_t)(s_dst[j] + o);
+            const uint32_t n16 = (uint32_t)(nb / 16);
+            uint32_t i = threadIdx.x;
+            for (; i + 3 * bd < n16; i += 4 * bd) {
+                const uint4 v0 = ps[i], v1 = ps[i + bd], v2 = ps[i + 2 * bd], v3 = ps[i + 3 * bd];
+                q[i] = v0; q[i + bd] = v1; q[i + 2 * bd] = v2; q[i + 3 * bd] = v3;
+            }
+            for (; i < n16; i += bd) q[i] = ps[i];
+            const uint32_t tb = (uint32_t)(nb & 15u);
+            if (threadIdx.x < tb) ((uint8_t*)q)[(size_t)n16 * 16 + threadIdx.x] = ((const uint8_t*)ps)[(size_t)n16 * 16 + threadIdx.x];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence();
+        const uint32_t k = atomicAdd(&x.cf[2 + x.part], 1u);
+        if (k + 1 == (uint32_t)x.xb) {   // the launch's last copy block: every chunk of the part has landed
+            __threadfence_system();
+            for (int j = s_lo; j < s_hi; ++j)
+                if (s_len[j]) __hip_atomic_store(&x.done[j], s_seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            __hip_atomic_store(&x.cf[2 + x.part], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&x.cf[x.part], s_seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+}
+template <int TTMAX, int NW, int PF, int WPOL, int XPF, int MODE, int DB3 = 0, int EPI = 0, int FUSE = 0, int WAVES = 4, int XL = 0, int ENG = 0>
+__global__ __launch_bounds__(32 * WAVES) void mxf_gemm_kernel_xod(MxfArgs p, XodArgs x) {
+    __shared__ uint2 tab[16];
+    __shared__ uint4 stgall[EPI ? WAVES * 16 * 2 * NW : 1];
+    __shared__ __attribute__((aligned(16))) uint8_t ldsall[mxf_lds_bytes<TTMAX, FUSE, XL>()];
+    __shared__ __attribute__((aligned(16))) float csl[ENG ? 256 : 4];
+    if ((int)blockIdx.y < x.xb) { if (blockIdx.x == 0) mxf_xod_copy(x, (int)blockIdx.y); return; }
+    mxf_gemm_block<TTMAX, NW, PF, WPOL, XPF, MODE, DB3, EPI, FUSE, WAVES, XL, 0, ENG>(p, (int)blockIdx.x, (int)blockIdx.y - x.xb, ldsall, tab, stgall, csl);
+}
+template <int DB3>
+__global__ __launch_bounds__(256) void mxf_gemm_kernel_gw8_xod(MxfArgs p, XodArgs x) {   // lever GW8's instance + XOD's copy blocks
+    __shared__ uint2 tab[16];
+    __shared__ uint4 stgall[1];
+    __shared__ __attribute__((aligned(16))) uint8_t ldsall[mxf_lds_bytes<8, 1, 0>()];
+    __shared__ __attribute__((aligned(16))) float csl[256];
+    if ((int)blockIdx.y < x.xb) { if (blockIdx.x == 0) mxf_xod_copy(x, (int)blockIdx.y); return; }
+    mxf_gemm_block<8, 2, 2, 0, 0, 0, DB3, 0, 1, 8, 0, 0, 1, 1>(p, (int)blockIdx.x, (int)blockIdx.y - x.xb, ldsall, tab, stgall, csl);
+}
+
 // ---- round 2: the served quantiser (r4d_quant_act_fp8.hip quant_act_fp8_body<false, false, false>, verbatim) and the work list in
 // ONE launch: blocks 0 .. M - 1 quantise a row each (256 threads, a wave a 128-group), block M builds the items (as
 // mxf_items_kernel, two experts a thread). Same codes and scales as r4d_quant_act_fp8 (same expression, same compiler).
@@ -1058,6 +1151,26 @@ int mxf_gw8_env() {
     }();
     return v;
 }
+// lever XOD: R4D_MXF_XOD=XB (1..32) copy blocks a launch on a card the core bound (r4d_mxf_xod_bind); unset / 0 = off
+int mxf_xod_env() {
+    static const int v = [] {
+        const char* e = std::getenv("R4D_MXF_XOD");
+        int n = e ? std::atoi(e) : 0;
+        n = n < 0 ? 0 : n > 32 ? 32 : n;
+        if (n > 0) std::fprintf(stderr, "radiance: libr4d: lever XOD: a card bound by the core stages XO's planned pooled units with %d copy "
+                                        "blocks in front of its MXF launches (R4D_MXF_XOD=%d; same bytes)\n", n, n);
+        return n;
+    }();
+    return v;
+}
+struct XodBind { const XodBox* box; const int32_t* nrec; uint32_t* done; uint32_t* cf; int on; };
+XodBind g_xod_bind[64];
+const XodBind* mxf_xod_bound() {
+    if (mxf_xod_env() <= 0) return nullptr;
+    int d = -1;
+    if (hipGetDevice(&d) != hipSuccess || d < 0 || d >= 64 || !g_xod_bind[d].on) return nullptr;
+    return &g_xod_bind[d];
+}
 // A weight table operand (RAD_WTAB): a device array of entry pointers (stride[0] 0), each entry [n, k] of `dtype` (or u8 for d).
 bool mxf_tab(const RadTensor* t, bool d, long entries, long n, long k) {
     if (!t || !t->data || t->rank != 3 || t->stride[0] != 0 || t->shape[0] < entries || t->shape[1] != n) return false;
@@ -1079,6 +1192,22 @@ void mxf_fill(RadLayout* o, const char* tag, uint32_t dt, long long r, long long
     o->tag = tag; o->dtype = dt; o->rank = 2; o->shape[0] = r; o->shape[1] = c; o->align = 256; o->bytes = bytes;
 }
 }  // namespace
+// lever XOD: the core binds the CURRENT card (call it on the rank's thread, its device current; `device` = that HIP ordinal or -1)
+// to lever XO's mailbox (rad::XpBox, device-visible), its planned-unit count (int32, device) and its done words (uint32 [16],
+// device-visible), once at XO's init. Returns RAD_OK; the launches take the copy form only with R4D_MXF_XOD > 0 as well.
+extern "C" int r4d_mxf_xod_bind(int device, const void* box, const int32_t* nrec, uint32_t* done) {
+    int d = -1;
+    if (hipGetDevice(&d) != hipSuccess || d < 0 || d >= 64) return RAD_E_DEVICE;
+    if ((device >= 0 && device != d) || !box || !nrec || !done) return RAD_E_INVAL;
+    uint32_t* cf = g_xod_bind[d].cf;
+    if (!cf && hipMalloc((void**)&cf, 16) != hipSuccess) return RAD_E_DEVICE;
+    const uint32_t init[4] = { 0xffffffffu, 0xffffffffu, 0u, 0u };   // claim[2] (no plan number yet), fin[2]
+    if (hipMemcpy(cf, init, 16, hipMemcpyHostToDevice) != hipSuccess) return RAD_E_DEVICE;
+    g_xod_bind[d] = XodBind{ (const XodBox*)box, nrec, done, cf, 1 };
+    std::fprintf(stderr, "radiance: libr4d: lever XOD: card %d bound to XO's mailbox %p (planned %p, done %p)%s\n", d, box, (const void*)nrec,
+                 (void*)done, mxf_xod_env() > 0 ? "" : "; R4D_MXF_XOD unset: the served launches");
+    return RAD_OK;
+}
 
 extern "C" int r4d_rad_layout_moe_mxf(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
                                       const RadTensor* pl, int n, RadLayout* out) {
@@ -1279,6 +1408,19 @@ extern "C" int r4d_rad_moe_mxf_quant_items(const RadArgs* a, RadStream stream) {
 namespace {
 // The engine's four kernels (MXF2's height rule); the d plane's form by R4D_MXF_D3.
 template <int D3>
+void mxf_launch4x(const MxfArgs& p, const XodArgs& x, int fuse, bool dec, long Nmax, int cap, hipStream_t s, bool gw8) {   // lever XOD
+    const unsigned cy = (unsigned)(cap + x.xb);
+    if (fuse) {
+        const unsigned cg = (unsigned)((Nmax / 2 + 127) / 128);
+        if (gw8 && !dec) hipLaunchKernelGGL((mxf_gemm_kernel_gw8_xod<D3>), dim3(cg, cy), dim3(256), 0, s, p, x);
+        else if (dec) hipLaunchKernelGGL((mxf_gemm_kernel_xod<4, 2, 2, 1, 1, 0, D3, 0, 1, 8, 0, 1>), dim3(cg, cy), dim3(256), 0, s, p, x);
+        else hipLaunchKernelGGL((mxf_gemm_kernel_xod<4, 4, 2, 0, 0, 0, D3, 0, 1, 4, 0, 1>), dim3(cg, cy), dim3(128), 0, s, p, x);
+    } else {
+        if (dec) hipLaunchKernelGGL((mxf_gemm_kernel_xod<4, 2, 2, 1, 1, 0, D3, 0, 0, 4, 0, 1>), dim3((unsigned)((Nmax / 16 + 7) / 8), cy), dim3(128), 0, s, p, x);
+        else hipLaunchKernelGGL((mxf_gemm_kernel_xod<4, 4, 2, 0, 0, 0, D3, 0, 0, 4, 0, 1>), dim3((unsigned)((Nmax / 16 + 15) / 16), cy), dim3(128), 0, s, p, x);
+    }
+}
+template <int D3>
 void mxf_launch4t(const MxfArgs& p, int fuse, bool dec, long Nmax, int cap, hipStream_t s, bool gw8 = false) {
     if (fuse) {
         const unsigned cg = (unsigned)((Nmax / 2 + 127) / 128);
@@ -1293,6 +1435,11 @@ void mxf_launch4t(const MxfArgs& p, int fuse, bool dec, long Nmax, int cap, hipS
 // rows = the call's TR / top_k (lever GW8's bound; 0 = not given: GW8 not taken)
 void mxf_launch4(const MxfArgs& p, int fuse, bool dec, long Nmax, int cap, hipStream_t s, long rows = 0) {
     const bool gw8 = fuse && !dec && rows > 0 && mxf_gw8_env() > 0 && rows <= (long)mxf_gw8_env();   // lever GW8
+    if (const XodBind* b = mxf_xod_bound()) {   // lever XOD: the same launch with the bound card's copy blocks in front
+        const XodArgs x{ b->box, b->nrec, b->done, b->cf, fuse ? 0 : 1, mxf_xod_env() };
+        if (mxf_d3_env()) mxf_launch4x<1>(p, x, fuse, dec, Nmax, cap, s, gw8); else mxf_launch4x<0>(p, x, fuse, dec, Nmax, cap, s, gw8);
+        return;
+    }
     if (mxf_d3_env()) mxf_launch4t<1>(p, fuse, dec, Nmax, cap, s, gw8);
     else mxf_launch4t<0>(p, fuse, dec, Nmax, cap, s, gw8);
 }
