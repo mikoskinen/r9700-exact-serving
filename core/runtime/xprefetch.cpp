@@ -3,6 +3,7 @@
 #include "xp_state.h"
 #include "fn4_switch.h"   /* tp8 loop D156: pp_xo_skip */
 #include "diag/hostthreads.h"   /* tp8 loop D156: thread roles for RADIANCE_PP_PLAY_HOST */
+#include "xo_dev.h"               /* tp8 loop D197: lever XOD's core side */
 #include "rad_internal.h"
 
 #include <algorithm>
@@ -66,6 +67,8 @@ constexpr uint32_t kXpMinJudged = 512;
 constexpr int64_t  kXpRest      = 8192;
 
 }  // namespace
+
+static void xo_dev_open(XpState& x, int rank_);   /* tp8 loop D197, below */
 
 void Ctx::xp_free(XpState& x) {
     if (x.stream) rad_stream_sync(x.stream);
@@ -159,6 +162,7 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
             std::memset(x->sdone, 0, 4 * kXpSlotsMax);
             RAD_INFO("rank %d: in-layer expert staging (lever XO) on: up to %d copies a routed layer, ring %s", rank_, x->xo_n,
                      humanb((int64_t)x->xo_n * (int64_t)x->slot).c_str());
+            xo_dev_open(*x, rank_);
         }
     }
     std::memset((void*)x->box, 0, sizeof(XpBox) * kXpGroups);
@@ -169,6 +173,36 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
     RAD_INFO("rank %d: expert prefetch on: %d copies a routed layer by DMA, ring %s, passes of up to %d rows", rank_,
              x->nslots, humanb(ring).c_str(), x->max_rows);
     xp_ = std::move(x);
+}
+
+/* Lever XOD's core side (tp8 loop D197, xo_dev.h): under RADIANCE_XO_DEV=1 bind this rank's XO mailbox, planned-unit count and
+ * done words to the kernel library's MXF launches (r4d_mxf_xod_bind, on this thread with the card current: xp_open set it), so
+ * xo_stage_run hands the serve thread nothing for XO. Any refusal leaves today's XO and says why. */
+static void xo_dev_open(XpState& x, int rank_) {
+    static const bool on = [] {
+        bool bad = false;
+        const char* e = std::getenv("RADIANCE_XO_DEV");
+        const bool v = xo_dev_parse(e, &bad);
+        if (bad) RAD_WARN("RADIANCE_XO_DEV=%s is not 0 / 1: XO stages through its serve thread, as before (lever XOD, tp8 loop D197)", e);
+        return v;
+    }();
+    if (!on || x.xo_n <= 0) return;
+    std::string where;
+    const XodBindFn bind = xod_bind_find(&where);
+    if (!bind) {
+        RAD_WARN("rank %d: RADIANCE_XO_DEV=1 but no loaded kernel library exports r4d_mxf_xod_bind: XO stages through its serve "
+                 "thread, as before (lever XOD, tp8 loop D197)", rank_);
+        return;
+    }
+    const int rc = bind(-1, rad_dev_device_ptr((void*)x.sbox), x.snrec, (uint32_t*)rad_dev_device_ptr(x.sdone));
+    if (rc != 0) {
+        RAD_WARN("rank %d: r4d_mxf_xod_bind (%s) refused the card (%d): XO stages through its serve thread, as before (lever XOD, "
+                 "tp8 loop D197)", rank_, where.c_str(), rc);
+        return;
+    }
+    x.xo_dev = true;
+    RAD_INFO("rank %d: lever XOD (RADIANCE_XO_DEV=1, tp8 loop D197): XO's plan is staged by %s's MXF launches (R4D_MXF_XOD), "
+             "not by the serve thread or the SDMA queue; xo_begin / the splits / xo_end as before", rank_, where.c_str());
 }
 
 void Ctx::xp_close() {
@@ -574,16 +608,19 @@ int Ctx::xo_stage_run(const RadPrefetchNext& nx, rad_buf counts) {
                             (XpBox*)rad_dev_device_ptr(x.sbox), seq, x.xo_n, x.sidx, x.ssaved, x.scls, x.xstats,
                             (fn4::pp_xo_skip() & 4) ? kXoCutAlign : 0, (void*)cur_stream()))   /* tp8 loop D158: bit 4 */
         return RAD_E_DEVICE;
-    {
-        XpReq r;
-        r.g = 0;
-        r.seq = seq;
-        r.valid = true;
-        r.stage = true;
-        std::lock_guard<std::mutex> lk(x.mu);
-        x.q.push_back(r);
+    /* lever XOD (tp8 loop D197): the library's MXF launches copy the plan xo_begin just wrote; the serve thread gets nothing */
+    if (!x.xo_dev) {
+        {
+            XpReq r;
+            r.g = 0;
+            r.seq = seq;
+            r.valid = true;
+            r.stage = true;
+            std::lock_guard<std::mutex> lk(x.mu);
+            x.q.push_back(r);
+        }
+        x.cv.notify_one();
     }
-    x.cv.notify_one();
     x.xo_layer = layer;
     x.xo_ne = (uint32_t)nx.n_expert;
     if (x.log_windows && ++x.xo_calls % kXpWindow == 0 &&

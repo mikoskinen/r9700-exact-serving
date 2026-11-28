@@ -97,6 +97,7 @@ struct XpState {
     XoStats*     xstats = nullptr;    /* device */
     XoStats*     xstats_h = nullptr;  /* pinned host */
     uint32_t     sseq  = 0;
+    bool         xo_dev = false;      /* lever XOD (tp8 loop D197, RADIANCE_XO_DEV=1): the library's MXF launches stage the plan */
     int          xo_layer = -1;       /* the layer the last rad_expert_stage staged, until its split 2 */
     uint32_t     xo_ne = 0;
     int64_t      xo_calls = 0;
