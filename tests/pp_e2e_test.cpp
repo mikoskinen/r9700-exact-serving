@@ -14462,7 +14462,10 @@ TEST(p166_cdp_on_milestone_7s_lane_switches_serves_one_process_tokens_and_plan) 
     /* the third arm: odd layers windowed (RADIANCE_LLAMA_TEST_SWA=24, a RAD_KV_WINDOW group) with the pipeline's window pool at two
      * steps of room (RADIANCE_PP_WIN_STEPS=2): every prompt is longer than the pool, so the lends run against the keep floor (P0 /
      * f2af85e); no checkpoint interval (a snapshot at every chunk end holds each next chunk for its commit: nothing would be lent) */
-    struct Arm { const char* cut; bool swa; };
+    /* tp8 loop P170 (PREFILL round 127): + an arm with lever CBD at W(1,3) -- the stand-in's tail band (RADIANCE_LLAMA_PP_TBAND=1) with
+     * RADIANCE_PP_TAIL_BAND=6 and RADIANCE_PP_TBAND_COLD_MIN=600: the multi-chunk prompts of >= 600 rows band every chunk (the one
+     * resuming from a prefix hit does not), lent to BG lanes or not; the same tokens, plan and KV copy, long cold steps banded > 0 */
+    struct Arm { const char* cut; bool swa; bool band = false; };
     std::vector<std::vector<int32_t>> refs[2];
     std::vector<std::pair<int, int>> ref_plans[2];
     for (int w = 0; w < 2; ++w) {
@@ -14479,7 +14482,7 @@ TEST(p166_cdp_on_milestone_7s_lane_switches_serves_one_process_tokens_and_plan) 
         ref_plans[w] = chunks_of(one.lead.output());
         CHECK(ref_plans[w].size() >= 12);
     }
-    for (const Arm arm : { Arm{ "1,3", false }, Arm{ "2,4", false }, Arm{ "1,3", true } }) {
+    for (const Arm arm : { Arm{ "1,3", false }, Arm{ "2,4", false }, Arm{ "1,3", true }, Arm{ "1,3", false, true } }) {
         const char* cut = arm.cut;
         const std::vector<std::vector<int32_t>>& ref = refs[arm.swa ? 1 : 0];
         const std::vector<std::pair<int, int>>& ref_plan = ref_plans[arm.swa ? 1 : 0];
@@ -14493,6 +14496,10 @@ TEST(p166_cdp_on_milestone_7s_lane_switches_serves_one_process_tokens_and_plan) 
             env.push_back("RADIANCE_LLAMA_TEST_SWA=24");
             env.push_back("RADIANCE_PP_WIN_STEPS=2");
         }
+        if (arm.band)   /* tp8 loop P170: lever CBD on milestone 7's lane switches */
+            for (const char* v : { "RADIANCE_LLAMA_PP_TBAND=1", "RADIANCE_PP_TAIL_BAND=6", "RADIANCE_PP_TBAND_COLD_MIN=600",
+                                   "RADIANCE_PP_BAND_MAX_ROWS=4160" })
+                env.push_back(v);
         Serving sv;
         sv.fenv_more.push_back("RADIANCE_PP_FOL_ARENA=3");
         sv.fenv_more.push_back("RADIANCE_PP_PRB=1");
@@ -14565,6 +14572,17 @@ TEST(p166_cdp_on_milestone_7s_lane_switches_serves_one_process_tokens_and_plan) 
         CHECK_EQ(fsplit, 0LL);
         CHECK(flog.find("follower: lever CDP (tp8 loop P58)") != std::string::npos);
         CHECK(flog.find("NOT the owner's bytes") == std::string::npos);
+        long long cold_n = -1, cold_keep = -1;   /* tp8 loop P170 */
+        if (const size_t at = llog.rfind("pp_tband 6 (lever CBD, tp8 loop P170): "); at != std::string::npos)
+            (void)std::sscanf(llog.c_str() + at, "pp_tband 6 (lever CBD, tp8 loop P170): %lld long cold prompt steps banded, %lld", &cold_n,
+                              &cold_keep);
+        if (arm.band) {
+            fprintf(stderr, "    P166 + P170 CBD W(%s): %lld long cold prompt steps banded, %lld prompt-only steps kept W(h, t)'s\n", cut,
+                    cold_n, cold_keep);
+            CHECK(cold_n > 0);
+        } else {
+            CHECK(cold_n <= 0);
+        }
         if (differ || plan != ref_plan)
             fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 40).c_str(), tail(flog, 30).c_str());
     }
