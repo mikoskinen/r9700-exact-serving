@@ -270,6 +270,7 @@ int KVManager::plan_groups(const std::vector<KVGroupInfo>& groups, const Config&
         /* KVRAM: taken only under RADIANCE_KVRAM=1 (kvram.h); a full group only (the builder refuses
          * the rest). A zero group keeps the flag (the shared plan) and carves nothing. */
         p.host_backed = g.host_backed && kvram_knobs().on && p.kind == RAD_KV_FULL;
+        p.hb_all = p.host_backed && g.hb_all;   /* KVIX: the strict class */
         plans_.push_back(std::move(p));
     }
     bundling_ = compare_bundling(bundles);
@@ -479,9 +480,11 @@ int64_t KVManager::paged_split_slots(int64_t budget_bytes, int64_t slot_tokens, 
     kvstream_split_windows(plans_, stream_, max_ctx_, max_seqs_, &remaining, &out);
     /* KVRAM: a host-backed group's slot pool is a fixed cost (cap_kvram_slots' tokens); per token it
      * costs only its residency map, one int32 a block (its bytes are in the host mirror). */
-    for (const auto& p : plans_)
-        if (p.paged() && p.host_backed && !p.zero && p.block_size > 0 && slot_tokens > 0)   /* = kvram_slot_bytes at slot_tokens */
-            remaining -= align_up((slot_tokens / p.block_size) * p.bytes_per_block, RAD_ALIGN_UNIT);
+    for (const auto& p : plans_) {
+        const int64_t st = p.hb_all ? kvram_ix_tokens_for(slot_tokens) : slot_tokens;   /* KVIX: the strict class's own */
+        if (p.paged() && p.host_backed && !p.zero && p.block_size > 0 && st > 0)   /* = kvram_slot_bytes at slot_tokens */
+            remaining -= align_up((st / p.block_size) * p.bytes_per_block, RAD_ALIGN_UNIT);
+    }
     /* Every paged group is zero: this rank limits nothing, so take the cap, or report unbounded. */
     if (open.empty() && !zeros.empty()) {
         const int64_t tokens = tokens_cap_ > 0 ? tokens_cap_ : kUnboundedTokens;
@@ -747,10 +750,11 @@ int KVManager::carve_into(Pool& kv_pool) {
                 report_ += kvstream_report_line(p);
             if (p.host_backed)
                 report_ += fmt("    %-14s KVRAM: host mirror of %lld blocks (%s a rank, every layer), slot cache %lld blocks "
-                               "(%lld tokens) on the card, residency map %s\n",
+                               "(%lld tokens) on the card, residency map %s%s\n",
                                "", (long long)p.n_blocks, humanb(p.n_blocks * p.bytes_per_block).c_str(),
                                (long long)p.n_slots, (long long)(p.n_slots * p.block_size),
-                               humanb(p.n_blocks * (int64_t)sizeof(int32_t)).c_str());
+                               humanb(p.n_blocks * (int64_t)sizeof(int32_t)).c_str(),
+                               p.hb_all ? "; KVIX strict class (every step sequence wholly resident)" : "");
         } else
             report_ += fmt("    %-14s %-6s %3lld layers  state %8s  %7lld slots = %9s\n",
                            p.name.c_str(), kind_of(p), (long long)p.n_layers,
@@ -2051,16 +2055,28 @@ bool KVManager::kvram_on() const {
     return false;
 }
 
+bool KVManager::kvram_ix_on() const {
+    for (const auto& p : plans_) if (p.paged() && p.host_backed && p.hb_all) return true;
+    return false;
+}
+
+int64_t KVManager::kvram_ix_tokens_for(int64_t slot_tokens) const {
+    if (kvram_ix_slot_tokens_ > 0) return kvram_ix_slot_tokens_;
+    if (kvram_knobs().ix_slot_tokens > 0) return kvram_knobs().ix_slot_tokens;
+    return slot_tokens;
+}
+
 int64_t KVManager::kvram_slot_blocks(const KVGroupPlan& p) const {
     if (!p.paged() || !p.host_backed || p.block_size <= 0) return 0;
-    int64_t b = kvram_slot_tokens_ / p.block_size;
+    int64_t b = (p.hb_all ? kvram_ix_tokens_for(kvram_slot_tokens_) : kvram_slot_tokens_) / p.block_size;
     if (p.n_blocks > 0 && b > p.n_blocks) b = p.n_blocks;
     return b;
 }
 
 int64_t KVManager::kvram_slot_bytes(const KVGroupPlan& p) const {
     if (!p.paged() || !p.host_backed || p.zero || p.block_size <= 0) return 0;
-    return align_up((kvram_slot_tokens_ / p.block_size) * p.bytes_per_block, RAD_ALIGN_UNIT);
+    const int64_t t = p.hb_all ? kvram_ix_tokens_for(kvram_slot_tokens_) : kvram_slot_tokens_;   /* KVIX */
+    return align_up((t / p.block_size) * p.bytes_per_block, RAD_ALIGN_UNIT);
 }
 
 int64_t KVManager::kvram_slot_want(int64_t budget_bytes) const {
@@ -2068,11 +2084,17 @@ int64_t KVManager::kvram_slot_want(int64_t budget_bytes) const {
     const KvramKnobs& k = kvram_knobs();
     if (k.slot_tokens > 0) return k.slot_tokens;
     double per_token = 0;
-    for (const auto& p : plans_)
-        if (p.paged() && p.host_backed && !p.zero && p.block_size > 0)
-            per_token += (double)p.bytes_per_block / (double)p.block_size;
+    int64_t ix_bytes = 0;   /* KVIX: the strict class's slot caches, a fixed cost beside the share */
+    for (const auto& p : plans_) {
+        if (!p.paged() || !p.host_backed || p.zero || p.block_size <= 0) continue;
+        if (p.hb_all) {
+            const int64_t t = kvram_ix_tokens_for(0);
+            if (t > 0) { ix_bytes += align_up((t / p.block_size) * p.bytes_per_block, RAD_ALIGN_UNIT); continue; }
+        }
+        per_token += (double)p.bytes_per_block / (double)p.block_size;
+    }
     if (per_token <= 0) return KVManager::kUnboundedTokens;   /* every host-backed group is zero here */
-    const int64_t room = budget_bytes - fixed_;
+    const int64_t room = budget_bytes - fixed_ - ix_bytes;
     if (room <= 0) return 0;
     return (int64_t)((double)room * (double)k.slot_pct / 100.0 / per_token);
 }

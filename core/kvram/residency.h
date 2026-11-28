@@ -19,6 +19,16 @@
  * A slot has one owner (a sequence, or none); a shared block keeps the owner that promoted it unless
  * a mandatory sequence takes it over. None of this changes a byte any reader sees (kvram.h).
  *
+ * KVIX (tp8 loop, 28.11.2026; rad_kv_group_host_backed_all, the STRICT class: DeepSeek's index keys, read over a sequence's
+ * whole history every step): every sequence of the step -- decode rows too -- is made wholly resident before the pass. A slot of
+ * a strict group is PINNED once by every live sequence whose table it covers (`readers`); a pinned slot is never a victim. A
+ * sequence keeps its pins while it lives (other lanes' steps leave them alone), so a decode step promotes only its new blocks.
+ * Victims, in order: free slots, resident slots no one pins (a sequence ended, the prefix cache keeps the block; least recently
+ * released first -- a resumed session finds its prefix still resident while nobody needed the room), then the pins of live
+ * sequences NOT in the step, least recently stepped first (their next step walks their table again). Past that a row is left
+ * in place (counted; the reader still reads the mirror's bytes). The two classes never evict each other: each has its own slots
+ * (RADIANCE_KVIX_SLOT_TOKENS) and its own victims. None of this changes a byte any reader sees.
+ *
  * Lever KSL (RADIANCE_KVRAM_LEND=1, tp8 loop D138; configure(kv0, true)): the slot cache lends its free TOP slots to the
  * expert slab, as the KV cache lends its unheld blocks (engine.cpp loan_tick). The loan is in tokens from the top, the
  * same count in every group (floor(T / block_size) slots of each); free slots are taken lowest first (a min-heap instead
@@ -73,6 +83,13 @@ struct KvramStats {
     int64_t resident_blocks = 0, slots = 0;
     int64_t lend_max_tokens = 0, lend_reclaims = 0, lend_sets = 0;   /* lever KSL */
     int64_t orphans_dropped = 0;           /* VRAM audit 26.11. (track K): RADIANCE_KVRAM_ORPHAN_DROP=1 */
+    /* KVIX (the strict class) */
+    int64_t ix_slots = 0, ix_promoted = 0, ix_promoted_bytes = 0, ix_cleared = 0;
+    int64_t ix_short = 0;                  /* table entries of step sequences left in place (no slot to be had) */
+    int64_t ix_unpins = 0;                 /* live sequences not in the step whose pins were released for room */
+    int64_t ix_rows = 0, ix_rows_host = 0; /* step rows, and those of a sequence not wholly resident in the strict class */
+    int64_t ix_rewalks = 0;                /* a pinned prefix that no longer matched its table (released, walked again) */
+    int64_t ix_freed_pinned = 0;           /* a freed block still pinned (its pins released later; never expected) */
 };
 
 class KvramResidency {
@@ -140,6 +157,9 @@ private:
         int32_t hi = -1;                /* lever KSL: no slot above this holds a block (lowered lazily) */
         std::deque<int32_t>  orphans;   /* slots made orphans, oldest first (entries may be stale) */
         uint64_t demote_epoch = 0;      /* bumped by every eviction of a resident block */
+        bool all = false;               /* KVIX: the strict class */
+        std::vector<int32_t> readers;   /* KVIX: slot -> live sequences pinning it */
+        std::deque<int32_t>  idle;      /* KVIX: resident slots no one pins, oldest release first (entries may be stale) */
     };
     struct S {
         int32_t  idx = -1;
@@ -147,6 +167,9 @@ private:
         std::vector<int64_t>  wm;            /* per group: table entries [0, wm) were all resident at epoch */
         std::vector<uint64_t> wm_epoch;
         std::vector<std::vector<int32_t>> owned;   /* per group: slots it took (stale entries allowed) */
+        /* KVIX, per group (strict ones): table entries [0, cov.size()) are covered -- (block, slot), each slot pinned once by
+         * this sequence (slot -1: an id out of range, nothing pinned) */
+        std::vector<std::vector<std::pair<int32_t, int32_t>>> cov;
     };
     std::vector<G> g_;
     std::unordered_map<uint64_t, S> seqs_;
@@ -183,6 +206,14 @@ private:
     int64_t promote_walk(size_t gi, S& s, const std::vector<int32_t>& table, int64_t from, bool mandatory,
                          bool may_evict, int64_t* budget, const std::vector<char>& keep,
                          const std::vector<char>& in_step, std::vector<KvramList>* out);
+    /* ---- KVIX: the strict class ---- */
+    bool    any_all_ = false;
+    void    ix_release(size_t gi, S& s, size_t from);   /* unpin cov entries [from, ...) */
+    void    ix_check(size_t gi, S& s, const std::vector<int32_t>& table);   /* drop a cov suffix the table no longer has */
+    int32_t ix_take(size_t gi, const std::vector<char>& in_step, std::vector<KvramList>* out);
+    /* Cover the table from cov.size() on; false when a slot could not be had (the rest left in place). */
+    bool    ix_walk(size_t gi, S& s, const std::vector<int32_t>& table, const std::vector<char>& in_step,
+                    std::vector<KvramList>* out);
 };
 
 }  /* namespace rad */

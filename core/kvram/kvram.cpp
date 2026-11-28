@@ -41,6 +41,7 @@ const KvramKnobs& kvram_knobs() {
         s.lend_keep    = env_i64("RADIANCE_KVRAM_LEND_KEEP", 0, 0, (int64_t)1 << 40);
         s.lend_pair    = env_i64("RADIANCE_KVRAM_LEND_PAIR", 0, 0, 1) == 1;   /* VRAM audit 26.11. (track K) */
         s.orphan_drop  = env_i64("RADIANCE_KVRAM_ORPHAN_DROP", 0, 0, 1) == 1;  /* VRAM audit 26.11. (track K) */
+        s.ix_slot_tokens = env_i64("RADIANCE_KVIX_SLOT_TOKENS", 0, 0, (int64_t)1 << 40);   /* KVIX */
         return s;
     }();
     return k;

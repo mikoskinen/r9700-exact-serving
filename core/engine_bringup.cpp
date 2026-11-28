@@ -4918,15 +4918,32 @@ int Engine::configure_kv() {
             if (w == KVManager::kUnboundedTokens) continue;
             if (slots < 0 || w < slots) slots = w;
         }
-        if (pp_link_) RAD_TRY(kvram_slot_agree(&slots));
+        /* KVIX: the strict class's slot cache (RADIANCE_KVIX_SLOT_TOKENS, else the latent's), agreed beside it */
+        const bool kvix = ranks_[0]->kv.kvram_ix_on();
+        if (kvix && kvram_knobs().lend) {
+            RAD_ERR("kvram: RADIANCE_KVRAM_LEND=1 (lever KSL) and KVIX's strict class (RADIANCE_KVIX=1) are not built together: "
+                    "the slot cache's loan counts one slot depth in every group; leave one out");
+            return RAD_E_UNSUPPORTED;
+        }
+        int64_t ix = kvix ? kvram_knobs().ix_slot_tokens : -1;
+        if (kvix && slots < 0 && ix > 0) slots = ix;   /* every latent-class group zero here: the strict class's count stands for it */
+        if (pp_link_) RAD_TRY(kvram_slot_agree(&slots, &ix));
         if (slots <= 0) {
             RAD_ERR("kvram: the slot cache comes out at %lld tokens; raise RADIANCE_KVRAM_SLOTS (or give "
                     "RADIANCE_KVRAM_SLOT_TOKENS)", (long long)slots);
             return RAD_E_NOMEM;
         }
-        for (auto& r : ranks_) r->kv.cap_kvram_slots(slots);
+        if (kvix && ix <= 0) ix = slots;
+        for (auto& r : ranks_) {
+            r->kv.cap_kvram_slots(slots);
+            if (kvix) r->kv.cap_kvram_ix_slots(ix);
+        }
         RAD_INFO("kvram: host-backed KV groups on (RADIANCE_KVRAM=1): a slot cache of %lld tokens on the card a group, "
-                 "every block in a pinned host mirror a rank", (long long)slots);
+                 "every block in a pinned host mirror a rank%s", (long long)slots,
+                 kvix ? fmt("; KVIX: the strict class (rad_kv_group_host_backed_all: read over the whole history every step) "
+                            "a slot cache of %lld tokens a group%s, every sequence of a step wholly resident before the pass",
+                            (long long)ix, kvram_knobs().ix_slot_tokens > 0 ? " (RADIANCE_KVIX_SLOT_TOKENS)" : " (= the latent's)").c_str()
+                      : "");
     }
     for (size_t i = 0; i < ranks_.size(); ++i) {
         auto& r = ranks_[i];

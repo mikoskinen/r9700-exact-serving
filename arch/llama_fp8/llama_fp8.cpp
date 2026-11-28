@@ -575,6 +575,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (const char* kr = std::getenv("RADIANCE_LLAMA_TEST_KVRAM"); kr && !std::strcmp(kr, "1") && m.kv_full &&
         rad_kv_group_host_backed(b, m.kv_full) != RAD_OK)
         return RAD_E_INVAL;
+    /* KVIX host stand-in (RADIANCE_LLAMA_TEST_KVRAM=2, tests only): kv_attn host-backed in the STRICT class
+     * (rad_kv_group_host_backed_all: every sequence of a step wholly resident; its slot cache RADIANCE_KVIX_SLOT_TOKENS) */
+    if (const char* kr = std::getenv("RADIANCE_LLAMA_TEST_KVRAM"); kr && !std::strcmp(kr, "2") && m.kv_full &&
+        rad_kv_group_host_backed_all(b, m.kv_full) != RAD_OK)
+        return RAD_E_INVAL;
 
     /* tp8 loop H1: RADIANCE_LLAMA_TEST_SWA=W (a host test stand-in; unset = nothing declared, the declare as before) -- the odd
      * layers are sliding-window attention over the last W positions (attn_paged's causal `window`, gemma4's sliding class),

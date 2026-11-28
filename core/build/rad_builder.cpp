@@ -1046,6 +1046,14 @@ int Builder::kv_group_host_backed(rad_kvgroup h) {
     return RAD_OK;
 }
 
+/* KVIX (rad_kv_group_host_backed_all): host-backed, and every sequence of a step wholly resident before the pass. */
+int Builder::kv_group_host_backed_all(rad_kvgroup h) {
+    const int rc = kv_group_host_backed(h);
+    if (rc != RAD_OK) return rc;
+    prog_.kv_groups[h].hb_all = true;
+    return RAD_OK;
+}
+
 int Builder::kv_group_replicated(rad_kvgroup h) {
     if (finished_) {
         err(RAD_E_STATE, "kv_group_replicated after declare finished");
@@ -2922,6 +2930,11 @@ int rad_kv_group_replicated(RadBuilder* b, rad_kvgroup g) {
 int rad_kv_group_host_backed(RadBuilder* b, rad_kvgroup g) {
     if (!b) return RAD_E_INVAL;
     return B(b)->kv_group_host_backed(g);
+}
+
+int rad_kv_group_host_backed_all(RadBuilder* b, rad_kvgroup g) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->kv_group_host_backed_all(g);
 }
 
 int rad_decl_name_map(RadBuilder* b, const RadNameMap* m) {

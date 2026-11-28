@@ -232,10 +232,13 @@ void Engine::kvram_pair_lend_tick() {
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
 }
 
-int Engine::kvram_slot_agree(int64_t* tokens) {
+int Engine::kvram_slot_agree(int64_t* tokens, int64_t* ix_tokens) {
     if (!pp_link_) return RAD_OK;
     net::Facts f, theirs;
     f.add("kvram slot tokens", std::to_string(*tokens));
+    /* KVIX: the strict class's slot cache beside it (-1 = this node has none); a peer without the key has none */
+    const int64_t ix_mine = ix_tokens ? *ix_tokens : -1;
+    f.add("kvix slot tokens", std::to_string(ix_mine));
     std::string err;
     if (net::exchange(*pp_link_, net::kKvramCap, f, &theirs, pp_link_->opts().connect_ms, &err) < 0) {
         RAD_ERR("two-node pipeline: the KVRAM slot caches were not exchanged: %s", err.c_str());
@@ -250,6 +253,25 @@ int Engine::kvram_slot_agree(int64_t* tokens) {
     }
     const int64_t mine = *tokens;
     if (peer >= 0 && (*tokens < 0 || peer < *tokens)) *tokens = peer;
+    {   /* KVIX: both nodes declare the strict class or neither (the leader's lists name its slots on both) */
+        const std::string* x = theirs.find("kvix slot tokens");
+        char* xe = nullptr;
+        const long long xp = x ? std::strtoll(x->c_str(), &xe, 10) : -1;
+        if (x && (!xe || *xe)) {
+            pp_link_->fail("the peer's KVIX slot cache is not a token count");
+            return RAD_E_STATE;
+        }
+        if ((ix_mine >= 0) != (xp >= 0) && (ix_mine > 0 || xp > 0)) {
+            RAD_ERR("two-node pipeline: KVIX (the index keys host-backed, RADIANCE_KVIX=1) is on one node only (this node %lld, the "
+                    "peer %lld slot tokens): give RADIANCE_KVIX=1 and the same RADIANCE_KVIX_SLOT_TOKENS on both", (long long)ix_mine, xp);
+            pp_link_->fail("KVIX on one node only");
+            return RAD_E_STATE;
+        }
+        if (ix_tokens && xp > 0 && (*ix_tokens <= 0 || xp < *ix_tokens)) *ix_tokens = xp;
+        if (ix_tokens && ix_mine >= 0)
+            RAD_INFO("two-node pipeline: KVIX slot cache agreed at %lld tokens (this node %lld, the %s %lld; 0 = the latent's)",
+                     (long long)*ix_tokens, (long long)ix_mine, pp_leader() ? "follower" : "leader", xp);
+    }
     RAD_INFO("two-node pipeline: KVRAM slot cache agreed at %lld tokens (this node %lld, the %s %lld): the leader's "
              "residency lists name the same slots on both", (long long)*tokens, (long long)mine,
              pp_leader() ? "follower" : "leader", peer);

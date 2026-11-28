@@ -159,6 +159,9 @@ struct KVGroupPlan {
      * block, every layer) names block b's slot or -1. `n_blocks` is the id space as for every paged
      * group (allocator, refcounts, tables, prefix cache); only addressing goes through the map. */
     bool        host_backed = false;
+    /* KVIX (rad_kv_group_host_backed_all): the strict class -- every sequence of a step wholly resident before the pass; its
+     * slot cache is cap_kvram_ix_slots' tokens (RADIANCE_KVIX_SLOT_TOKENS), not the latent's. */
+    bool        hb_all = false;
     int32_t*    hb_res = nullptr;
     uint8_t*    hb_host = nullptr;
     int64_t     hb_host_stride = 0;
@@ -293,6 +296,15 @@ public:
      * carve (kvram_slot_want), so one residency plan serves every rank of both nodes. */
     void    cap_kvram_slots(int64_t tokens) { kvram_slot_tokens_ = tokens > 0 ? tokens : 0; }
     int64_t kvram_slot_tokens() const { return kvram_slot_tokens_; }
+    /* KVIX: the strict class's slot cache in tokens (every hb_all group, n_slots = tokens / block_size); 0 = the latent's
+     * (cap_kvram_slots). Set like cap_kvram_slots, the least any rank / node gives, before the carve. */
+    void    cap_kvram_ix_slots(int64_t tokens) { kvram_ix_slot_tokens_ = tokens > 0 ? tokens : 0; }
+    int64_t kvram_ix_slot_tokens() const { return kvram_ix_slot_tokens_; }
+    /* KVIX: whether any host-backed group of this rank's plan is of the strict class */
+    bool    kvram_ix_on() const;
+    /* KVIX: the strict class's slot tokens for a latent slot cache of `slot_tokens`: cap_kvram_ix_slots' when set, else
+     * RADIANCE_KVIX_SLOT_TOKENS, else `slot_tokens` */
+    int64_t kvram_ix_tokens_for(int64_t slot_tokens) const;
     /* What this rank would give the slot cache at the switch's share of `budget_bytes`
      * (RADIANCE_KVRAM_SLOTS percent of the pool past the fixed costs), in tokens; 0 when off. */
     int64_t kvram_slot_want(int64_t budget_bytes) const;
@@ -793,6 +805,7 @@ private:
     int64_t   ckpts_ = 0;      /* --checkpoint-slots, kept for the warning on a model with none */
     int64_t   tokens_cap_ = 0; /* cap_paged_tokens(): the least any rank can carve; 0 is none */
     int64_t   kvram_slot_tokens_ = 0;   /* cap_kvram_slots() */
+    int64_t   kvram_ix_slot_tokens_ = 0;   /* KVIX: cap_kvram_ix_slots() */
     bool      kvram_track_ = false;     /* kvram_track_frees() */
     std::vector<std::vector<int32_t>> kvram_freed_;   /* per group: see kvram_freed() */
     /* KV streaming's state by group handle (kvstream/mirror.h); empty when nothing streams. */
