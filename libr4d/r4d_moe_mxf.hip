@@ -519,12 +519,58 @@ constexpr int mxf_lds_bytes() {
     constexpr int kLdsH = FUSE ? 16 * TTMAX * kHS * 2 : 0, kLdsX = XL ? 2 * kXB : 0;
     return (kLdsH > kLdsX ? kLdsH : kLdsX) > 0 ? (kLdsH > kLdsX ? kLdsH : kLdsX) : 16;
 }
+// lever XSP (DRAFTER round 284): the library's own staging plan, see mxf_xsp_copy below
+constexpr int kXspMaxR = 4, kXspMaxS = 16, kXspTab = 256;   // ranges; slots; table entries a class (n_expert <= 512)
+struct XspArgs {
+    uint64_t lo[kXspMaxR], hi[kXspMaxR];
+    uint8_t* ring; uint64_t sb;   // S slots of sb bytes (VRAM, the library's)
+    void** stab;                  // this part's slot tables: [codes even | codes odd | d even | d odd] x kXspTab entries
+    int32_t* plan;                // this part's plan: [0] n, [1 + s] expert, [1 + kXspMaxS + s] first item, [1 + 2 kXspMaxS + s] items
+    uint32_t cb[2], db[2];        // a unit's code-record / d-plane bytes by class
+    int nr, S, xb, ne, ipe;
+};
+__device__ __forceinline__ bool xsp_in(const XspArgs& x, uint64_t v) {
+    bool r = false;
+#pragma unroll
+    for (int i = 0; i < kXspMaxR; ++i) r |= (i < x.nr) & (v >= x.lo[i]) & (v < x.hi[i]);
+    return r;
+}
+__device__ __forceinline__ uint64_t xsp_al(uint64_t v) { return (v + 255) & ~(uint64_t)255; }
+// expert e is a staging candidate (the same answer in every block of the call); w = its code entry
+__device__ __forceinline__ bool xsp_cand_w(const XspArgs& x, int e, int cnt, uint64_t w) {
+    if (e < 0 || e >= x.ne || cnt <= 0 || !w || !xsp_in(x, w)) return false;
+    return xsp_al(x.cb[e & 1]) + x.db[e & 1] <= x.sb;
+}
+__device__ __forceinline__ bool xsp_cand(const MxfArgs& p, const XspArgs& x, int e) {
+    if (e < 0 || e >= x.ne) return false;
+    return xsp_cand_w(x, e, p.off[e + 1] - p.off[e], (uint64_t)((e & 1) ? p.Wt[1] : p.Wt[0])[e >> 1]);
+}
+__device__ __forceinline__ int xsp_bsum(int v, int* red) {   // a block-wide sum (wave32), every thread gets it
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
+    const int nw = ((int)blockDim.x + 31) >> 5;
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
+    __syncthreads();
+    int s = 0;
+    for (int i = 0; i < nw; ++i) s += red[i];
+    __syncthreads();   // the scratch (launch A: the block's LUT words, filled right after) is free again
+    return s;
+}
+// a GEMM block's question for its (block-uniform) expert e, a candidate: is e among the first S candidates in expert order?
+__device__ __forceinline__ bool xsp_planned(const MxfArgs& p, const XspArgs& x, int e, int* red) {
+    int c = 0;
+    for (int u = (int)threadIdx.x; u < e; u += (int)blockDim.x) c += xsp_cand(p, x, u) ? 1 : 0;
+    return xsp_bsum(c, red) < x.S;
+}
 // One block's work (item by, channel group bx); false when the block has nothing to do (block-uniform). Every thread of the
 // block calls it (FUSE / XL take barriers).
 // lever GW8 (DRAFTER round 279): RBI 1 = a per-item row bound -- bit 30 of an item's r0 word marks a 128-row item, else the item spans
 // 64 rows; rows = min(bound, ne - r0). GW8 runs the TTMAX 8 body over the SERVED 64-row list (no bit set), so its rows are the served ones.
-template <int TTMAX, int NW, int PF, int WPOL, int XPF, int MODE, int DB3, int EPI, int FUSE, int WAVES, int XL, int XCOH = 0, int ENG = 0, int RBI = 0>
-__device__ __forceinline__ bool mxf_gemm_block(const MxfArgs& p, int bx, int by, uint8_t* ldsall, uint2* tab, uint4* stgall, float* csl = nullptr) {
+// XSPC 1 (lever XSP's launch A): after the block's own table load, an item of a PLANNED pooled expert returns (launch B runs it).
+template <int TTMAX, int NW, int PF, int WPOL, int XPF, int MODE, int DB3, int EPI, int FUSE, int WAVES, int XL, int XCOH = 0, int ENG = 0, int RBI = 0, int XSPC = 0>
+__device__ __forceinline__ bool mxf_gemm_block(const MxfArgs& p, int bx, int by, uint8_t* ldsall, uint2* tab, uint4* stgall, float* csl = nullptr,
+                                               const XspArgs* xsp = nullptr) {
     static_assert(!XL || (WAVES == 4 && TTMAX == 4 && NW == 4), "XL: the 4 x 4 form, 64-row items");
     static_assert(TTMAX != 8 || NW == 4 || NW == 2, "the 128-row form runs 4 tiles a wave (two passes above 64 rows) or 2 (one pass)");
     static_assert(!FUSE || WAVES * NW == 16, "a fused block covers 16 tiles = 128 h channels");
@@ -540,6 +586,11 @@ __device__ __forceinline__ bool mxf_gemm_block(const MxfArgs& p, int bx, int by,
     const uint8_t* Wsel = ENG ? mxf_up((const uint8_t*)(cls ? p.Wt[1] : p.Wt[0])[e >> 1]) : p.W[e];
     const uint8_t* Dsel = ENG ? mxf_up((const uint8_t*)(cls ? p.Dt[1] : p.Dt[0])[e >> 1]) : nullptr;
     if (ENG && (!Wsel || !Dsel)) return false;
+    if constexpr (XSPC) {   // block-uniform: e, Wsel and the offsets are the block's
+        if (xsp_in(*xsp, (uint64_t)Wsel) && xsp_cand_w(*xsp, e, mxf_u(p.off[e + 1]) - mxf_u(p.off[e]), (uint64_t)Wsel) &&
+            xsp_planned(p, *xsp, e, (int*)tab))
+            return false;
+    }
     if constexpr (FUSE) { if (bx * 256 >= N) return false; }   // whole block past this expert's h width
     else { if (bx * WAVES * NW * 16 >= N) return false; }
     const int base = mxf_u(p.off[e]), ne = mxf_u(p.off[e + 1]) - base;
@@ -760,47 +811,8 @@ __global__ __launch_bounds__(256) void mxf_gemm_kernel_gw8_xod(MxfArgs p, XodArg
 //   B = the same kernel instance over the planned experts' items only (grid S x items-an-expert), reading the slot tables.
 // Every item is computed exactly once, by the served mxf_gemm_block instance, on the same bytes (rule A); the down's rows and h
 // rows are per (token, slot), so no sum changes order. Unset / unbound / below the row gate = the served launch.
-constexpr int kXspMaxR = 4, kXspMaxS = 16, kXspTab = 256;   // ranges; slots; table entries a class (n_expert <= 512)
-struct XspArgs {
-    uint64_t lo[kXspMaxR], hi[kXspMaxR];
-    uint8_t* ring; uint64_t sb;   // S slots of sb bytes (VRAM, the library's)
-    void** stab;                  // this part's slot tables: [codes even | codes odd | d even | d odd] x kXspTab entries
-    int32_t* plan;                // this part's plan: [0] n, [1 + s] expert, [1 + kXspMaxS + s] first item, [1 + 2 kXspMaxS + s] items
-    uint32_t cb[2], db[2];        // a unit's code-record / d-plane bytes by class
-    int nr, S, xb, ne, ipe;
-};
-__device__ __forceinline__ bool xsp_in(const XspArgs& x, uint64_t v) {
-    bool r = false;
-#pragma unroll
-    for (int i = 0; i < kXspMaxR; ++i) r |= (i < x.nr) & (v >= x.lo[i]) & (v < x.hi[i]);
-    return r;
-}
-__device__ __forceinline__ uint64_t xsp_al(uint64_t v) { return (v + 255) & ~(uint64_t)255; }
-// expert e is a staging candidate (the same answer in every block of the call)
-__device__ __forceinline__ bool xsp_cand(const MxfArgs& p, const XspArgs& x, int e) {
-    if (e < 0 || e >= x.ne || p.off[e + 1] - p.off[e] <= 0) return false;
-    const int cls = e & 1;
-    const uint64_t w = (uint64_t)(cls ? p.Wt[1] : p.Wt[0])[e >> 1];
-    if (!w || !xsp_in(x, w)) return false;
-    return xsp_al(x.cb[cls]) + x.db[cls] <= x.sb;
-}
-__device__ __forceinline__ int xsp_bsum(int v, int* red) {   // a block-wide sum (wave32), every thread gets it
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
-    const int nw = ((int)blockDim.x + 31) >> 5;
-    __syncthreads();
-    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
-    __syncthreads();
-    int s = 0;
-    for (int i = 0; i < nw; ++i) s += red[i];
-    return s;
-}
-// a GEMM block's question for its (block-uniform) expert e, a candidate: is e among the first S candidates in expert order?
-__device__ __forceinline__ bool xsp_planned(const MxfArgs& p, const XspArgs& x, int e, int* red) {
-    int c = 0;
-    for (int u = (int)threadIdx.x; u < e; u += (int)blockDim.x) c += xsp_cand(p, x, u) ? 1 : 0;
-    return xsp_bsum(c, red) < x.S;
-}
+// (XspArgs and the plan helpers sit above mxf_gemm_block: launch A asks its question inside the served block, after the block's own
+// table load)
 // the copy blocks: the plan (the first S candidates in expert order, a thread a contiguous run of experts + an exclusive scan),
 // the chunks of this block (round robin over XB), and from copy block 0 the slot tables + the plan for launch B
 __device__ __forceinline__ void mxf_xsp_copy(const MxfArgs& p, const XspArgs& x, int r) {
@@ -895,14 +907,9 @@ __global__ __launch_bounds__(32 * WAVES) void mxf_gemm_kernel_xsp(MxfArgs p, Xsp
     __shared__ uint4 stgall[EPI ? WAVES * 16 * 2 * NW : 1];
     __shared__ __attribute__((aligned(16))) uint8_t ldsall[mxf_lds_bytes<TTMAX, FUSE, XL>()];
     __shared__ __attribute__((aligned(16))) float csl[ENG ? 256 : 4];
-    __shared__ int red[8];
     if ((int)blockIdx.y < x.xb) { if (blockIdx.x == 0) mxf_xsp_copy(p, x, (int)blockIdx.y); return; }
-    const int by = (int)blockIdx.y - x.xb;
-    if (by < mxf_ldi(p.items)) {
-        const int e = mxf_ldi(p.items + 2 + 2 * by);
-        if (xsp_cand(p, x, e) && xsp_planned(p, x, e, red)) return;   // block-uniform: launch B runs it from its slot
-    }
-    mxf_gemm_block<TTMAX, NW, PF, WPOL, XPF, MODE, DB3, EPI, FUSE, WAVES, XL, 0, ENG>(p, (int)blockIdx.x, by, ldsall, tab, stgall, csl);
+    mxf_gemm_block<TTMAX, NW, PF, WPOL, XPF, MODE, DB3, EPI, FUSE, WAVES, XL, 0, ENG, 0, 1>(p, (int)blockIdx.x, (int)blockIdx.y - x.xb, ldsall, tab, stgall,
+                                                                                    csl, &x);   // a planned expert's items return (launch B)
 }
 // launch B: the planned experts' items (block row y = slot y / ipe, its (y % ipe)-th item); p's tables = the slot tables
 template <int TTMAX, int NW, int PF, int WPOL, int XPF, int MODE, int DB3 = 0, int EPI = 0, int FUSE = 0, int WAVES = 4, int XL = 0, int ENG = 0>
