@@ -2283,15 +2283,19 @@ int cwr_svm(uint32_t op, uint64_t lo, uint64_t bytes, kfd_ioctl_svm_attribute* a
 struct CwrCard { int queues = 0, moved = 0, none = 0, refused = 0; int64_t bytes = 0, avail_delta = 0; };
 CwrCard g_cwr[64];
 
-/* Moves every save area of card `ord` among `cand` (the size rule, then the SVM attributes); counts into the out-parameters. */
-struct CwrTake { int moved = 0, refused = 0, via_rt = 0; int64_t bytes = 0; uint64_t at0 = 0; };
-CwrTake cwr_take(int ord, const std::vector<cwr::Range>& cand) {
+/* Moves every save area of card `ord` among `cand` (the size rule, then the SVM attributes); counts into the out-parameters.
+ * `rt`: the runtime's route may be tried -- only when the core's driver handle answered no attribute query at all (an old driver
+ * without the SVM ioctl): the runtime's query reads an unset value when the driver refuses it (a range unmapped meanwhile by
+ * another thread), so it is never asked about ranges the core's handle could have classified. */
+struct CwrTake { int moved = 0, refused = 0, via_rt = 0, queried = 0; int64_t bytes = 0; uint64_t at0 = 0; };
+CwrTake cwr_take(int ord, const std::vector<cwr::Range>& cand, bool rt) {
     CwrTake t;
     const uint32_t gid = G().dev[(size_t)ord].kfd_id;
     for (const cwr::Range& r : cand) {
         if (!cwr::size_ok(r)) continue;
         kfd_ioctl_svm_attribute q[2] = { { KFD_IOCTL_SVM_ATTR_PREFETCH_LOC, 0 }, { KFD_IOCTL_SVM_ATTR_PREFERRED_LOC, 0 } };
         if (cwr_svm(KFD_IOCTL_SVM_OP_GET_ATTR, r.lo, r.bytes(), q, 2) < 0) continue;
+        ++t.queried;
         if (!gid || q[0].value != gid || q[1].value != KFD_IOCTL_SVM_LOCATION_SYSMEM) continue;
         kfd_ioctl_svm_attribute m[1] = { { KFD_IOCTL_SVM_ATTR_PREFETCH_LOC, KFD_IOCTL_SVM_LOCATION_SYSMEM } };
         if (cwr_svm(KFD_IOCTL_SVM_OP_SET_ATTR, r.lo, r.bytes(), m, 1) < 0) {
@@ -2302,9 +2306,8 @@ CwrTake cwr_take(int ord, const std::vector<cwr::Range>& cand) {
         t.bytes += (int64_t)r.bytes();
         if (!t.at0) t.at0 = r.lo;
     }
-    /* The same through the runtime (the thunk's own driver handle), only when the core's handle saw no save area of this card:
-     * on a kernel that gives a second /dev/kfd open its own SVM context the ranges are the thunk's alone. */
-    if (t.moved == 0 && t.refused == 0) {
+    /* The same through the runtime (the thunk's own driver handle), only when the core's handle could not query at all. */
+    if (rt && t.queried == 0 && t.moved == 0 && t.refused == 0) {
         for (const cwr::Range& r : cand) {
             if (!cwr::size_ok(r)) continue;
             hsa_amd_svm_attribute_pair_t q[1] = { { HSA_AMD_SVM_ATTRIB_PREFETCH_LOCATION, 0 } };
@@ -2338,7 +2341,7 @@ void cwr_move(int ord, const std::vector<cwr::Range>& before) {
     const bool sweep = g_cwr[ord].queues == 0;
     const std::vector<cwr::Range> add = sweep ? after : cwr::added(before, after);
     const int64_t a0 = card_available(ord);
-    const CwrTake t = cwr_take(ord, add);
+    const CwrTake t = cwr_take(ord, add, true);
     const int64_t a1 = card_available(ord);
     CwrCard& c = g_cwr[ord];
     const bool first = c.queues++ == 0;
@@ -5273,7 +5276,7 @@ void cwsr_settle_sweep() {
     const std::vector<cwr::Range> all = cwr::anon_rw(self_maps());
     for (int ord = 0; ord < (int)G().dev.size() && ord < 64; ++ord) {
         const int64_t a0 = card_available(ord);
-        const CwrTake t = cwr_take(ord, all);
+        const CwrTake t = cwr_take(ord, all, false);
         const int64_t a1 = card_available(ord);
         const CwrCard& c = g_cwr[ord];
         RAD_INFO("lever CWR (RADIANCE_QUEUE_CWSR_RAM=1, tp8 loop D200): card %d at bring-up's end: %d more save area(s) in VRAM moved "
