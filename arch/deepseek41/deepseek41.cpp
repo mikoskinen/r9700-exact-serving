@@ -5391,6 +5391,38 @@ static bool kvram_env() {
     }();
     return on;
 }
+/* KVIX (tp8 loop, 28.11.2026; RADIANCE_KVIX=1 on every node, with RADIANCE_KVRAM=1): the index-key groups (kv_index_r*) are
+ * host-backed too, in the STRICT class (rad_kv_group_host_backed_all: every sequence of a step wholly resident in its own slot
+ * cache, RADIANCE_KVIX_SLOT_TOKENS, before the pass -- index_score reads a sequence's every key every step, so no step reads them
+ * over the link while the cache holds the step). libr4d's index_score (every form) and entry_store mxfp4 address a block through
+ * the residency map; only the packed keys (RADIANCE_DS41_IDXKEY=mxfp4: the writer that keeps both copies). A core without the
+ * export (weak) or the bf16 keys: the index keys stay on the card, one line. Unset: nothing declared differently. */
+#pragma weak rad_kv_group_host_backed_all
+static bool kvix_env() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_KVIX");
+        return e && (!std::strcmp(e, "1") || !std::strcmp(e, "on"));
+    }();
+    return on;
+}
+static rad_kvgroup index_group(RadBuilder* b, Model& m, int64_t r) {
+    const rad_kvgroup g = full_group(b, m, "kv_index_r%lld", index_slots(m), r);
+    if (g && kvix_env() && kvram_env()) {
+        static std::atomic<int> said{0};
+        if (!m.ikmx) {
+            if (!said.exchange(1))
+                fprintf(stderr, "radiance: deepseek41: RADIANCE_KVIX=1 needs the packed index keys (RADIANCE_DS41_IDXKEY=mxfp4): "
+                                "the index keys stay on the card\n");
+        } else if (!&rad_kv_group_host_backed_all) {
+            if (!said.exchange(1))
+                fprintf(stderr, "radiance: deepseek41: RADIANCE_KVIX=1 but this core has no rad_kv_group_host_backed_all: the index "
+                                "keys stay on the card\n");
+        } else if (rad_kv_group_host_backed_all(b, g) != RAD_OK) {
+            return 0;
+        }
+    }
+    return g;
+}
 static rad_kvgroup comp_group(RadBuilder* b, Model& m, int64_t hd, int64_t r) {
     const rad_kvgroup g = full_group(b, m, "kv_compressed_r%lld", latent_slots(m, hd), r);
     if (g && kvram_env()) {
@@ -5667,7 +5699,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                  * copy of the ring is small and never written. */
                 DS_TRY(rad_bind_layer_kv(b, l, m.tail[r]));
             }
-            if (!m.index.count(r) && !(m.index[r] = full_group(b, m, "kv_index_r%lld", index_slots(m), r))) return RAD_E_INVAL;
+            if (!m.index.count(r) && !(m.index[r] = index_group(b, m, r))) return RAD_E_INVAL;
             L.k_st = entry_store(b, rows, c.idim, r, m.ikn, m.page, m.ikmx ? "mxfp4" : nullptr);
             if (rad_kv_block_size(b, m.index[r]) != r) return RAD_E_INVAL;
             DS_TRY(rad_bind_layer_kv(b, l, m.index[r]));
@@ -5804,7 +5836,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                 if (m.lr.on && L.k_rope && rw(b, L.k_rope, { m.bpos }, {}) == 0) return RAD_E_INVAL;
                 L.k_q = roundtrip(b, rows, c.idim, 32, "fp4_e2m1", "ue8m0", m.ikn);
             }
-            if (!m.index.count(r) && !(m.index[r] = full_group(b, m, "kv_index_r%lld", index_slots(m), r))) return RAD_E_INVAL;
+            if (!m.index.count(r) && !(m.index[r] = index_group(b, m, r))) return RAD_E_INVAL;
             L.k_st = entry_store(b, rows, c.idim, r, m.ikn, m.page, m.ikmx ? "mxfp4" : nullptr);
             if (rad_kv_block_size(b, m.index[r]) != r) return RAD_E_INVAL;
             DS_TRY(rad_bind_layer_kv(b, l, m.index[r]));
@@ -8834,7 +8866,7 @@ static int lr_copy_layer(RadBuilder* b, Model& m, Layer& L, int l) {
         L.r = r;
         if (r <= 0) return RAD_E_INVAL;
         if (cp.index) {
-            if (!m.index.count(r) && !(m.index[r] = full_group(b, m, "kv_index_r%lld", index_slots(m), r))) return RAD_E_INVAL;
+            if (!m.index.count(r) && !(m.index[r] = index_group(b, m, r))) return RAD_E_INVAL;
             L.k_st = entry_store(b, rows, c.idim, r, m.ikn, m.page, m.ikmx ? "mxfp4" : nullptr);
             if (rad_kv_block_size(b, m.index[r]) != r) return RAD_E_INVAL;
             DS_TRY(rad_bind_layer_kv(b, l, m.index[r]));
@@ -8891,7 +8923,7 @@ static int pp_copy_layer(RadBuilder* b, Model& m, Layer& L, int l) {
     const bool zi = (size_t)r < pb.index_zero_r.size() && pb.index_zero_r[(size_t)r];
     const bool zc = (size_t)r < pb.comp_zero_r.size() && pb.comp_zero_r[(size_t)r];
     const bool new_index = !m.index.count(r), new_comp = !m.comp.count(r);
-    if (new_index && !(m.index[r] = full_group(b, m, "kv_index_r%lld", index_slots(m), r))) return RAD_E_INVAL;
+    if (new_index && !(m.index[r] = index_group(b, m, r))) return RAD_E_INVAL;
     if (new_index) {
         L.k_st = entry_store(b, rows, c.idim, r, m.ikn, m.page, m.ikmx ? "mxfp4" : nullptr);   /* the block size; never issued */
         if (rad_kv_block_size(b, m.index[r]) != r) return RAD_E_INVAL;
