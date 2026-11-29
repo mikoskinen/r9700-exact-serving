@@ -8115,7 +8115,11 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
         const char* why = nullptr;
         /* track small (29.11.2026): libr4d's step takes world <= 8 from ds41-small-lib 89b44461 (two gathered keys a lane at 5 .. 8);
          * an older library refuses world > 4 at its row, so the steps do not resolve and SD is not declared (as before) */
-        if (g.world < 2 || g.world > 8) why = "it runs over 2 .. 8 vocabulary shards (TP2 .. TP8)";
+        /* track small (29.11.2026, handover 5.7: TP1 needed --draft-coupling off): one rank runs the step over the whole
+         * vocabulary with no gather -- its keys plane is the next step's gathered plane (dspark_wsamp_keys_all = the keys
+         * plane: [rows, 16 x 1] is [rows, 16]; step l reads rows of l - 1 and writes rows of l), the step's world-1 form
+         * r4d_emu ds41wsamp holds to the plain walk (W 1) */
+        if (g.world < 1 || g.world > 8) why = "it runs over 1 .. 8 vocabulary shards (TP1 .. TP8)";
         else if (d.block > RAD_MTP_COUPLE_MAX_ROUNDS) why = "the block is longer than the coupling's rounds";
         else if (!rad_op_declared(b, "dspark_walk_sample_step")) why = "no loaded kernel plugin serves dspark_walk_sample_step";
         if (!why) {
@@ -8143,17 +8147,17 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                 d.sstate = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
                                   { d.block, g.max_seqs, (int64_t)RAD_MTP_COUPLE_STATE_WORDS }, RAD_BUF_PERSIST);
                 d.skeys = decl_b(b, nm.f("dspark_wsamp_keys"), RAD_F32, { KR, SR });
-                d.sgath = decl_b(b, nm.f("dspark_wsamp_keys_all"), RAD_F32, { KR, SR * g.world });
+                d.sgath = g.world > 1 ? decl_b(b, nm.f("dspark_wsamp_keys_all"), RAD_F32, { KR, SR * g.world }) : d.skeys;
                 d.sscr = decl_b(b, nm.f("dspark_wsamp_scratch"), RAD_F32, { d.sseqs * d.snblk, SR });
                 d.scnt = decl_b(b, nm.f("dspark_wsamp_count"), RAD_F32, { d.block, 4 });
                 if (!d.sdraw || !d.sqt || !d.sstate || !d.skeys || !d.sgath || !d.sscr || !d.scnt) return RAD_E_INVAL;
                 d.sfill = op(b, "fill", { RAD_RANGE("M", 1, d.block), RAD_INT("n", 4), RAD_STR("dtype", "f32"),
                                           RAD_F64("value", 0.0) },
                              {}, {}, { d.scnt });
-                d.sag = op(b, "all_gather", { RAD_INT("world_size", g.world), RAD_INT("numel", d.sseqs * SR),
+                d.sag = g.world == 1 ? 0 : op(b, "all_gather", { RAD_INT("world_size", g.world), RAD_INT("numel", d.sseqs * SR),
                                               RAD_STR("dtype", "f32"), RAD_INT("row", SR) },
                            {}, { d.skeys }, { d.sgath });
-                if (!d.sfill || !d.sag || !rad_op_resolved(b, d.sfill) || !rad_op_resolved(b, d.sag))
+                if (!d.sfill || (g.world > 1 && !d.sag) || !rad_op_resolved(b, d.sfill) || (d.sag && !rad_op_resolved(b, d.sag)))
                     return RAD_E_UNSUPPORTED;   /* the stock fill / gather: every device that runs the walk has them */
                 for (const rad_op w : d.sstep)
                     rw(b, w, { d.logits, d.sgath, d.skeys, d.sscr, d.scnt, d.sdraw, d.sqt, d.sstate },
@@ -8174,11 +8178,12 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                         "fn4 draft_sample (the engine's) issues it", g.world, (long long)d.sseqs, (long long)d.snblk);
             if (ctx->rank == 0 && !ctx->shape_probe)
                 fprintf(stderr, "radiance: deepseek41: DSpark lever SD: the sampled full-vocabulary walk declared "
-                                "(dspark_walk_sample_step a step over %d rank(s) + all_gather of the eight best keys, %lld "
+                                "(dspark_walk_sample_step a step over %d rank(s)%s, %lld "
                                 "sequences a pass); x ~ Q = softmax(score / (temperature x scale)) over the eight best, "
                                 "the maximal coupling at the verify; issued while fn4 draft_sample >= 1 "
                                 "(RADIANCE_DRAFT_SAMPLE at start)\n",
-                        g.world, (long long)d.sseqs);
+                        g.world, g.world > 1 ? " + all_gather of the eight best keys" : ", no gather: the keys plane is the next step's",
+                        (long long)d.sseqs);
         }
     }
 
@@ -11964,7 +11969,7 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
                         last ? RAD_NONE : brow_slice(d.skeys, l * SS, S, SR), brows(d.tokens, S),
                         last ? RAD_NONE : brows(d.sscr, S * d.snblk), last ? RAD_NONE : brow_slice(d.scnt, l, 1, 4),
                         praw(batch->seq_ids, RAD_I32, S), brows(d.sdraw, S), brows(d.sqt, S), RAD_B(d.sstate));
-            if (!last) RAD_ISSUE(x, d.sag, brow_slice(d.skeys, l * SS, S, SR), brow_slice(d.sgath, l * SS, S, GW));
+            if (!last && d.sag) RAD_ISSUE(x, d.sag, brow_slice(d.skeys, l * SS, S, SR), brow_slice(d.sgath, l * SS, S, GW));
         }
     } else if (walked && (lo ? lo->wmarkov : d.wmarkov)) {
         const RadOperand anchor = praw(batch->token_ids, RAD_I32, T);
