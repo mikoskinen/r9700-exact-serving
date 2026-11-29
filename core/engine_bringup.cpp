@@ -2854,15 +2854,21 @@ int Engine::plan() {
                     const int64_t rows = bgl ? (bgr > 0 && bgr < cfg_.max_seqs ? bgr : 0)
                                        : (l == 0 && !LaneSet::lane0_rows_env()) ? 0 : LaneSet::lane_rows(cards, lm, cfg_.max_seqs);
                     int64_t b = one;
-                    if (rows > 0 && rows < cfg_.max_seqs && (b = BatchBuilder::device_bytes(r->program, cfg_, kg, rows)) < 0)
+                    /* PRB track 29.11. lever LLP-T (RADIANCE_STEP_BT_LANE_TOKENS): the lane's slab at its own T too (unset: -1) */
+                    const int64_t lt = BatchBuilder::bt_lane_tokens_env(l);
+                    if (((rows > 0 && rows < cfg_.max_seqs) || lt >= 0) &&
+                        (b = BatchBuilder::device_bytes(r->program, cfg_, kg, rows, lt)) < 0)
                         return RAD_E_INVAL;
                     sum += b;
                 }
                 if (sum != one * nl && r->index == 0)
                     RAD_INFO("VRAM budget: the lanes' step slabs at their block-table rows (RADIANCE_PP_BG_ROWS %lld / RADIANCE_PP_LANE_ROWS "
-                             "%lld, tp8 loop D47): %.1f MiB a card for %d lanes instead of %.1f MiB, %.1f MiB a card freed",
+                             "%lld, tp8 loop D47): %.1f MiB a card for %d lanes instead of %.1f MiB, %.1f MiB a card freed%s",
                              (long long)bgr, (long long)lm, (double)sum / (1 << 20), nl, (double)(one * nl) / (1 << 20),
-                             (double)(one * nl - sum) / (1 << 20));
+                             (double)(one * nl - sum) / (1 << 20),
+                             std::getenv("RADIANCE_STEP_BT_LANE_TOKENS") && *std::getenv("RADIANCE_STEP_BT_LANE_TOKENS")
+                                 ? fmt("; lever LLP-T: each lane at its own T (RADIANCE_STEP_BT_LANE_TOKENS=%s)",
+                                       std::getenv("RADIANCE_STEP_BT_LANE_TOKENS")).c_str() : "");
                 f.staging = sum;
             }
             late_step_bytes_ = std::max(late_step_bytes_, f.staging);

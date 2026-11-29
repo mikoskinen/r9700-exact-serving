@@ -64,6 +64,24 @@ void LaneSet::init(std::vector<Scheduler*> lanes) {
     bg_ = bg_env();
     bg_rows_n_ = bg_rows_env();   /* tp8 loop D47 */
     lane_rows_m_ = lane_rows_env();   /* tp8 loop D47b */
+    /* PRB track 29.11. lever LLP-H (RADIANCE_PP_LONG_LANE=L[,M]): a decode lane, with lanes; named once with every lane's row bound */
+    long_lane_ = -1;
+    long_m_ = 16384;
+    if (int ll = -1; long_lane_env(&ll, &long_m_)) {
+        if (lanes_.size() > 1 && ll >= 0 && ll < decode_n()) {
+            long_lane_ = ll;
+            std::string b;
+            for (size_t l = 0; l < lanes_.size(); ++l) b += fmt("%s%zu: %lld", l ? ", " : "", l, (long long)row_tokens((int)l));
+            RAD_INFO("lanes: RADIANCE_PP_LONG_LANE=%d,%lld (PRB track 29.11., lever LLP-H) -- a request whose prompt + min(max_tokens, %lld) "
+                     "passes the row bound of the lane the load picks goes to lane %d when that lane's is larger; WST moves no request to "
+                     "a lane its rows pass, and a decode lane's lend walk lends no piece past a capped borrower's bound (it stays home); "
+                     "row bounds (tokens, lever SBT / LLP-T): %s", long_lane_, (long long)long_m_, (long long)long_m_, long_lane_, b.c_str());
+        } else {
+            RAD_WARN("lanes: RADIANCE_PP_LONG_LANE=%d (lever LLP-H) names no decode lane of %zu lane(s) (%d BG): off", ll, lanes_.size(), bg_n());
+        }
+    } else if (const char* v = std::getenv("RADIANCE_PP_LONG_LANE"); v && *v) {
+        RAD_WARN("lanes: RADIANCE_PP_LONG_LANE='%s' (lever LLP-H) is not L or L,M (M > 0 tokens): off", v);
+    }
     const char* bs = std::getenv("RADIANCE_PP_BG_SPLIT");
     bg_split_ = bs && !std::strcmp(bs, "1") ? 1 : bs && !std::strcmp(bs, "2") ? 2 : 0;   /* 2: tp8 loop D62 */
     if (const char* bh = std::getenv("RADIANCE_PP_BG_HOLD_MS"); bh && *bh) {
@@ -263,6 +281,11 @@ int LaneSet::wait_scan_locked(int lane, int d) {
         for (size_t ci = 0; ci < cand.size(); ++ci) {
             const int32_t slot = cand[ci];
             if (free <= 0) { ++wst_card_; continue; }
+            /* PRB track 29.11. lever LLP-H: never to a lane whose row bound its reach passes (it stays where pick() homed it) */
+            if (long_lane_ >= 0) {
+                const SchedReq* lq = at(A, slot);
+                if (lq && lq->req && llp_reach(*lq->req) > row_tokens(lane) && row_tokens(lane) < row_tokens(l)) { ++llp_wst_; continue; }
+            }
             if (live(me) + 1 - (live(A) - 1) > (int64_t)d) { ++wst_bound_; continue; }
             if (wsl && live(me) + 1 - (live(A) - 1) > (live(me) + live(A)) / 4) { ++wsl_bound_; continue; }   /* tp8 loop P80 */
             SchedReq* q = at(A, slot);
@@ -293,7 +316,30 @@ int LaneSet::wait_scan_locked(int lane, int d) {
     return moved;
 }
 
-int LaneSet::pick() const {
+bool LaneSet::long_lane_env(int* lane, int64_t* m) {   /* PRB track 29.11. lever LLP-H */
+    const char* v = std::getenv("RADIANCE_PP_LONG_LANE");
+    if (!v || !*v) return false;
+    char* end = nullptr;
+    const long l = std::strtol(v, &end, 10);
+    if (end == v || l < 0 || l > 7) return false;
+    int64_t mm = 16384;
+    if (*end == ',') {
+        const char* p = end + 1;
+        const long long x = std::strtoll(p, &end, 10);
+        if (end == p || x <= 0) return false;
+        mm = (int64_t)x;
+    }
+    if (*end) return false;
+    *lane = (int)l;
+    *m = mm;
+    return true;
+}
+
+int64_t LaneSet::row_tokens(int l) const {
+    return l >= 0 && l < (int)lanes_.size() && lanes_[(size_t)l] ? lanes_[(size_t)l]->builder_.bt_row_tokens() : 0;
+}
+
+int LaneSet::pick(int64_t reach) const {
     if (lanes_.size() <= 1) return 0;
     std::lock_guard<std::mutex> lk(*mu_);
     struct Load { int64_t live = 0, drafted = 0, free_cards = 0; };
@@ -326,6 +372,12 @@ int LaneSet::pick() const {
         for (size_t l = 0; l < nl; ++l)
             if (!better(best, l) && !better(l, best)) tie.push_back(l);
         best = tie[(size_t)(rr_.fetch_add(1, std::memory_order_relaxed) % (uint64_t)tie.size())];
+    }
+    /* PRB track 29.11. lever LLP-H: a request past the picked lane's row bound to the long lane, when that holds more */
+    if (long_lane_ >= 0 && reach > 0 && (size_t)long_lane_ < nl && (size_t)long_lane_ != best &&
+        reach > row_tokens((int)best) && row_tokens(long_lane_) > row_tokens((int)best)) {
+        ++llp_picked_;
+        return long_lane_;
     }
     return (int)best;
 }
@@ -1397,6 +1449,13 @@ void Scheduler::lane_split_own() {
             /* tp8 loop D47b (RADIANCE_PP_LANE_ROWS=M): a decode lane's block tables hold its own cards + M rows */
             if (lanes_->lane_rows_m() > 0 && (int64_t)lanes_->inbox_n_locked(to) + 1 > lanes_->lane_rows_m()) {
                 lanes_->note_lane_rows_kept_locked();
+                why = LaneSet::kRoom;
+                break;
+            }
+            /* PRB track 29.11. lever LLP-H: a piece whose end passes a capped borrower's row bound stays home (as when its rows do
+             * not fit): the borrower's own rows are then never trimmed beside it (lever SBT's rule) */
+            if (lanes_->long_lane() >= 0 && !to_bg && b && b->builder_.bt_capped() && p + n > b->builder_.bt_row_tokens()) {
+                lanes_->note_llp_lend_locked();
                 why = LaneSet::kRoom;
                 break;
             }

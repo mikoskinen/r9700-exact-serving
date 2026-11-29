@@ -214,7 +214,7 @@ void BatchBuilder::size_set(Set& s, const std::vector<KVGroupInfo>& groups) {
      * whole max_tok chunk (so such a step always fits whole, its derived passes too), max_blocks = one --max-model-len
      * row. Only where that is below R x max_blocks (a window group's rows are already short). s is set_ (init /
      * device_bytes), whose groups pitch_of reads. */
-    bt_tokens_ = bt_tokens_env();
+    bt_tokens_ = bt_tok_set_ >= 0 ? bt_tok_set_ : bt_tokens_env();   /* PRB track 29.11. lever LLP-T: the lane's own T when set */
     bt_capped_ = false;
     if (bt_tokens_ > 0 && &s == &set_) {
         const int64_t T = std::min<int64_t>(std::max<int64_t>(bt_tokens_, 1), max_ctx_), S = bt_slack(), R = bt_rows();
@@ -419,6 +419,11 @@ int BatchBuilder::init(Program& prog, const Config& cfg, const ChunkGeometry& ge
                   (long long)bt_tokens_, (long long)bt_rows(), (long long)std::min(bt_tokens_, max_ctx_), (long long)full,
                   (long long)max_ctx_, humanb(now).c_str(), humanb(was).c_str());
     }
+    /* PRB track 29.11. lever LLP-T: the lane's own T named (unset: no word, today's line) */
+    if (bt_tok_set_ >= 0)
+        sbt += bt_capped_ ? fmt(" (this lane's T, RADIANCE_STEP_BT_LANE_TOKENS, lever LLP-T)")
+                          : fmt("; lever LLP-T (RADIANCE_STEP_BT_LANE_TOKENS): this lane's tables are not capped (its T %lld; "
+                                "RADIANCE_STEP_BT_TOKENS=%lld)", (long long)bt_tok_set_, (long long)bt_tokens_env());
     RAD_INFO("step batch: %s pinned staging ring + %s device slab a rank (%s of it block "
              "tables), %d KV group(s), %d derived buffer(s)%s%s%s",
              humanb(ring_.bytes).c_str(), humanb(set_.dev_bytes).c_str(),
@@ -438,12 +443,13 @@ int BatchBuilder::init(Program& prog, const Config& cfg, const ChunkGeometry& ge
  * the builder. An uncharged reservation would eat --gpu-headroom-mib, where running out faults
  * inside the HIP runtime; the block tables grow with --max-num-seqs and the media staging with
  * --max-num-batched-tokens. Uses the same layout() and carve as init(). */
-int64_t BatchBuilder::device_bytes(Program& prog, const Config& cfg, const KVGeom& kvg, int64_t bt_rows) {
+int64_t BatchBuilder::device_bytes(Program& prog, const Config& cfg, const KVGeom& kvg, int64_t bt_rows, int64_t bt_tokens) {
     BatchBuilder b;
     b.prog_ = &prog;
     b.cfg_ = cfg;
     b.kvgeom_ = kvg;
     b.set_bt_rows(bt_rows);   /* tp8 loop D47: a BG lane's rows (0: --max-num-seqs) */
+    b.set_bt_tokens(bt_tokens);   /* PRB track 29.11. lever LLP-T: a lane's T (-1: RADIANCE_STEP_BT_TOKENS) */
     if (b.layout(prog, cfg) < 0) return -1;
     b.size_set(b.set_, prog.kv_groups);
     const MediaBytes m = b.mm_on_ ? b.media_bytes() : MediaBytes{};
@@ -1002,6 +1008,29 @@ int64_t BatchBuilder::bt_tokens_env() {
     char* end = nullptr;
     const long long t = std::strtoll(v, &end, 10);
     return end && !*end && t > 0 ? (int64_t)t : 0;
+}
+
+/* PRB track 29.11. lever LLP-T: RADIANCE_STEP_BT_LANE_TOKENS=T0,T1,.. (decimal, >= 0; an entry may be empty) -- lane `lane`'s entry */
+int64_t BatchBuilder::bt_lane_tokens_env(int lane) {
+    const char* v = std::getenv("RADIANCE_STEP_BT_LANE_TOKENS");
+    if (!v || !*v) return -1;
+    int64_t got = -1;
+    int l = 0;
+    for (const char* p = v;; ++l) {
+        const char* q = p;
+        while (*q && *q != ',') ++q;
+        if (q > p) {
+            int64_t t = 0;
+            for (const char* c = p; c < q; ++c) {
+                if (*c < '0' || *c > '9' || t > ((int64_t)1 << 40)) return -2;
+                t = t * 10 + (*c - '0');
+            }
+            if (l == lane) got = t;
+        }
+        if (!*q) break;
+        p = q + 1;
+    }
+    return l >= 64 ? -2 : got;
 }
 
 /* The composition rule. Exact: build()'s pitches of this plan. Inflated: every entry bt_slack() tokens further on (context
