@@ -1105,7 +1105,8 @@ TEST(a_stopped_stage_stops_the_chain) {
 /* P3K (29.11.2026, the KVIX line under the chain): the KV levers of the AgentX start on a looped chain -- KVRAM (the latent class,
  * RADIANCE_LLAMA_TEST_KVRAM=1) and KVIX (the strict class, =2: every sequence of a step wholly resident before the pass) with the
  * leader's residency records in every step frame, fanned out to both stages and applied by each before its frame's first pass
- * (pp_ck_apply kind 2). The stages run frames out of arrival order (a decode frame passes others), so the claim is the residency's:
+ * (pp_ck_apply kind 2); the id space capped at 8192 tokens (RADIANCE_KVRAM_TOKENS: the mirrors fit the host) on a 160 MiB stand-in
+ * card. The stages run frames out of arrival order (a decode frame passes others), so the claim is the residency's:
  * whatever the slot state at a pass, the bytes read are the mirror's. Arms at 3 lanes: KVRAM slot cache 256 tokens; KVIX 6144
  * (every live table) and 256 (rows left in place). Claims: one plain process's greedy tokens, every node exits 0, no E line, every
  * KVRAM verify clean on all three nodes, the slot caches agreed over every link. Negative controls: RADIANCE_KVRAM_TEST_MUT=1 (a
@@ -1131,7 +1132,8 @@ TEST(a_looped_chain_serves_one_process_tokens_with_kvram_and_the_kvix_strict_cla
                          Arm{ "KVIX strict class, cache 256 (rows left in place)", 2, 256, 256, 0 },
                          Arm{ "ctl: KVRAM, a promotion's copy skipped", 1, 256, -1, 1 } }) {
         std::vector<std::string> env = cat(kSplitEnv, { "RADIANCE_KVRAM=1", "RADIANCE_LLAMA_TEST_KVRAM=" + std::to_string(a.cls),
-                                                        "RADIANCE_KVRAM_SLOT_TOKENS=" + std::to_string(a.slots), "RADIANCE_KVRAM_VERIFY=1" });
+                                                        "RADIANCE_KVRAM_SLOT_TOKENS=" + std::to_string(a.slots), "RADIANCE_KVRAM_VERIFY=1",
+                                                        "RADIANCE_HOST_VRAM_MIB=160", "RADIANCE_KVRAM_TOKENS=8192" });
         if (a.ix > 0) env.push_back("RADIANCE_KVIX_SLOT_TOKENS=" + std::to_string(a.ix));
         if (a.mut) env.push_back("RADIANCE_KVRAM_TEST_MUT=" + std::to_string(a.mut));
         Serving pp;
@@ -1187,10 +1189,12 @@ TEST(a_looped_chain_serves_one_process_tokens_with_kvram_and_the_kvix_strict_cla
     }
     fprintf(stderr, "    control (a promotion's copy skipped) caught: %d\n", caught);
     CHECK_EQ(caught, 1);
-    /* KVIX's class on two of the three nodes (stage 2 the latent class): refused by name (the group facts carry ' kvix' on a chain too) */
+    /* KVIX's class on two of the three nodes (stage 2 the latent class), both caches 256 tokens so the slot counts agree: refused by
+     * name, by the class alone (the group facts carry ' kvix' on a chain too) */
     {
         const std::vector<std::string> env = cat(kSplitEnv, { "RADIANCE_KVRAM=1", "RADIANCE_LLAMA_TEST_KVRAM=2", "RADIANCE_KVRAM_SLOT_TOKENS=256",
-                                                              "RADIANCE_KVIX_SLOT_TOKENS=6144", "RADIANCE_PP_ALLOW_DIFF=env RADIANCE_LLAMA_TEST_KVRAM" });
+                                                              "RADIANCE_KVIX_SLOT_TOKENS=256", "RADIANCE_PP_ALLOW_DIFF=env RADIANCE_LLAMA_TEST_KVRAM",
+                                                              "RADIANCE_HOST_VRAM_MIB=160", "RADIANCE_KVRAM_TOKENS=8192" });
         Serving pp;
         const bool started = pp.start(w, kStages, { "--max-num-seqs", "6", "--pp-lanes", "3" }, env, {},
                                       { {}, {}, { "RADIANCE_LLAMA_TEST_KVRAM=1" } });
@@ -1198,7 +1202,7 @@ TEST(a_looped_chain_serves_one_process_tokens_with_kvram_and_the_kvix_strict_cla
         if (started) kill(pp.lead.child.pid, SIGTERM);
         pp.lead.finish(30);
         for (auto& s : pp.stage) if (s) { s->finish(30); all += s->output(); }
-        const bool named = all.find("kvram_slots") != std::string::npos && all.find("refuse to serve") != std::string::npos;
+        const bool named = all.find("kvram_slots 16 kvix") != std::string::npos && all.find("refuse to serve") != std::string::npos;
         fprintf(stderr, "    KVIX on the leader and stage 1 only (stage 2 the latent class): %s\n",
                 started ? "STARTED" : named ? "refused by name" : "failed without the name");
         CHECK(!started);
