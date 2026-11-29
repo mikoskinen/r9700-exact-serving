@@ -1083,6 +1083,21 @@ struct Model {
     ds41layers::Binds pp_binds{};
     rad_op pp_cp_lat = 0, pp_cp_idx = 0;  /* the receiver's copy stores (the crossing into this node) */
     bool pp_unsplit_cand = false;
+    /* P3 (twelve cards, --pp-stages; abi/rad_pp.h RadPpChain, ds41_layers.h chain_crossings): a follower STAGE of a chain holds
+     * one or more ranges [lo, hi) (`vis`, in layer order; a "looped" stage two or more). The engine issues each as a
+     * RAD_PP_PART_SEG pass inside one range (whole, or a segment of it), its ring X1 the crossing into that range, X2 the one out:
+     * so each range is W(lo, hi)'s follower to this plugin -- pp_rank 1, and at every pass the range's pp_h / pp_t, crossings,
+     * stage ops and copy stores are swapped in (chain_visit). The chain's leader is W(h, t)'s leader, as on two nodes (its X1 /
+     * X2 are the chain's first and last crossings; chain_crossings refuses a chain where they are not). */
+    bool chain = false;
+    int  pp_node = 0;                     /* the stage's rank (pp_rank is the plugin's role) */
+    struct Visit {
+        int lo = 0, hi = 0;
+        ds41layers::ChainX in{}, out{};
+        rad_op x1 = 0, x1_sh = 0, x2 = 0, x2_sh = 0, cp_lat = 0, cp_idx = 0;
+    };
+    std::vector<Visit> vis;
+    std::vector<ds41layers::ChainX> chain_x;
     /* tp8 dev 1a (RADIANCE_PP_FOLLOWER_EMBED=1 on both nodes, W(0, t) only; unset: nothing here): the follower looks the
      * step's embedding up itself -- the same table and op as the leader's, the vocab-sharded rows completed by the same
      * exact all-reduce, into xcol, where it took X1 -- and the leader sends no X1 (its own lookup stays: its xcol is what
@@ -1244,6 +1259,28 @@ static ds41layers::Geo lr_geo(const Model& m) {
     /* (a pipeline follower keeps the leader's drafter in pp_dsp: the taps are the model's either way) */
     for (int64_t t : (m.dsp.taps.empty() ? m.pp_dsp.taps : m.dsp.taps)) g.taps.push_back((int)t);
     return g;
+}
+
+/* P3: a chain stage's range v as the pass's / the declare's W(lo, hi): its crossings, stage ops and copy stores (rank-local) */
+static void chain_visit(Model& m, size_t v) {
+    if (!m.chain || v >= m.vis.size()) return;
+    Model::Visit& r = m.vis[v];
+    m.pp_h = r.lo;
+    m.pp_t = r.hi;
+    m.pp_cx[RAD_PP_X1] = r.in.cx;
+    m.pp_cx[RAD_PP_X2] = r.out.cx;
+    m.pp_x1 = r.x1;
+    m.pp_x1_sh = r.x1_sh;
+    m.pp_x2 = r.x2;
+    m.pp_x2_sh = r.x2_sh;
+    m.pp_cp_lat = r.cp_lat;
+    m.pp_cp_idx = r.cp_idx;
+}
+/* ... the range holding layers [l0, l1), or -1 */
+static int chain_visit_of(const Model& m, int l0, int l1) {
+    for (size_t v = 0; v < m.vis.size(); ++v)
+        if (l0 >= m.vis[v].lo && l1 <= m.vis[v].hi && l0 < l1) return (int)v;
+    return -1;
 }
 
 /* The checkpoint tensor a declared weight is read from. The declared names are llama.cpp's GGUF
@@ -3279,9 +3316,24 @@ struct PskPlan {
  * registered their steps' plans, and the one global plan then named another step: the tail found no plan and cut its
  * prefill segments otherwise than the follower, which had the step's plan in its frame. One step in flight (one machine,
  * one lane): the latest step's, as the one plan was. */
-static constexpr int kPskPlans = 8;
+/* P3 round 2 (review F2): 64 (was 8) -- a chain stage's two passes of one step have other lanes' steps between them, and the core
+ * now hands a frame's plan over again before each of its passes; a pass whose slot a NEWER step took is counted and said
+ * (g_psk_taken: the leader's head -> tail window, any other reader) */
+static constexpr int kPskPlans = 64;
 static PskPlan g_psk_plans[kPskPlans];
-static PskPlan& psk_slot(int step) { return g_psk_plans[(unsigned)step % (unsigned)kPskPlans]; }
+/* review round 2 R2-D: RADIANCE_DS41_PSK_SLOTS=N (1 .. 64; unset = 64) -- fewer slots, to force collisions in a proof run (with the
+ * core's per-pass hand-over: none read; with RADIANCE_PP_CHAIN_TEST_PSK_ONCE=1, its negative control: some) */
+static int psk_nslots() {
+    static const int n = [] {
+        const char* v = std::getenv("RADIANCE_DS41_PSK_SLOTS");
+        const int k = v && *v ? std::atoi(v) : kPskPlans;
+        return k >= 1 && k <= kPskPlans ? k : kPskPlans;
+    }();
+    return n;
+}
+static PskPlan& psk_slot(int step) { return g_psk_plans[(unsigned)step % (unsigned)psk_nslots()]; }
+static std::atomic<long long> g_psk_taken{0}, g_psk_taken_steps{0};
+static std::atomic<int> g_psk_taken_last{-1};   /* R2-D: a step counted once (its ranks and passes read the slot several times) */
 static int64_t psk_cone(int64_t n_layer, int64_t window, int64_t l) { return kPskBase + (n_layer - 1 - l) * window; }
 static int64_t psk_kv_cone(int64_t n_layer, int64_t window, int64_t l) { return psk_cone(n_layer, window, l); }
 /* The rows a prefill segment of `n` rows runs at a layer of cone C, its next target `ahead` rows past its end. */
@@ -3294,6 +3346,13 @@ static int64_t psk_rows(int64_t C, int32_t ahead, int64_t n) {
 static const PskPlan* psk_hint(const RadBatch* b) {
     if (!b || b->draft_pass != 0 || b->step < 0) return nullptr;
     const PskPlan& p = psk_slot(b->step);
+    if (p.step > b->step) {   /* review F2: a newer step took the slot */
+        if (g_psk_taken_last.exchange(b->step, std::memory_order_relaxed) != b->step)
+            g_psk_taken_steps.fetch_add(1, std::memory_order_relaxed);
+        if (g_psk_taken.fetch_add(1, std::memory_order_relaxed) < 4)
+            fprintf(stderr, "radiance: deepseek41: lever PSK design 2: VIRHE step %d's plan slot was taken by step %d before this pass "
+                            "(%d slots): the pass runs without a plan\n", b->step, p.step, psk_nslots());
+    }
     return p.step >= 0 && p.step == b->step ? &p : nullptr;
 }
 /* A prefill sequence's `ahead`: the plan's, else design 1's (0) under ds41_psk >= 1, else no cut. */
@@ -8573,7 +8632,42 @@ static int lr_read(Model& m, const RadBuildCtx* ctx) {
     std::string err;
     /* tp8 S4: a pipeline node's ranges come from its cut (--pp-cut), strict. */
     const RadPpInfo pp = rad_pp_query();
-    if (pp.nodes == 2) {
+    const RadPpChain ch = rad_pp_query_chain();   /* P3: n_hops 0 on --pp-cut's two nodes */
+    if (pp.nodes >= 2 && ch.n_hops > 0 && pp.rank != 0) {
+        /* P3: a follower stage of a chain -- its ranges, strict; the plugin's follower role a range at a time */
+        const int n = (int)m.c.n_layer;
+        if (std::getenv("RADIANCE_DS41_LAYERS") && *std::getenv("RADIANCE_DS41_LAYERS")) {
+            fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_LAYERS and --pp-stages both name the layers; unset the former\n");
+            return RAD_E_INVAL;
+        }
+        if (ch.hi[ch.n_hops - 1] != n) {
+            fprintf(stderr, "radiance: deepseek41: --pp-stages: the last range ends at %d, the model has %d layers\n",
+                    ch.hi[ch.n_hops - 1], n);
+            return RAD_E_INVAL;
+        }
+        std::string spec;
+        for (int j = 1; j + 1 < ch.n_hops; ++j)
+            if (ch.node[j] == pp.rank) {
+                spec += (spec.empty() ? "" : ",") + std::to_string(ch.lo[j]) + ":" + std::to_string(ch.hi[j]);
+                Model::Visit v;
+                v.lo = ch.lo[j];
+                v.hi = ch.hi[j];
+                m.vis.push_back(v);
+            }
+        if (m.vis.empty() || ds41layers::parse(spec.c_str(), "strict", n, &m.lr, &err) < 0) {
+            fprintf(stderr, "radiance: deepseek41: --pp-stages: stage %d: %s\n", pp.rank, m.vis.empty() ? "no range" : err.c_str());
+            return RAD_E_INVAL;
+        }
+        m.pp = true;
+        m.chain = true;
+        m.pp_node = pp.rank;
+        m.pp_rank = 1;
+        m.pp_h = m.vis.front().lo;
+        m.pp_t = m.vis.front().hi;
+        m.pp_fe = false;
+        m.pp_ids = false;
+        if (m.lr.leader) return RAD_E_STATE;
+    } else if (pp.nodes >= 2) {   /* P3: was nodes == 2 (a chain's leader is W(h, t)'s leader) */
         const int n = (int)m.c.n_layer;
         if (std::getenv("RADIANCE_DS41_LAYERS") && *std::getenv("RADIANCE_DS41_LAYERS")) {
             fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_LAYERS and --pp-nodes 2 both name the layers; unset the former\n");
@@ -8707,6 +8801,51 @@ static int lr_settle(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
      * entries for the receiver's copy, the selections, the keep words); a cut the geometry does not allow is refused */
     if (m.pp) {
         std::string err;
+        /* P3: a chain's crossings (every node checks the layout; the leader's two must be W(h, t)'s) */
+        if (const RadPpChain ch = rad_pp_query_chain(); ch.n_hops > 0) {
+            std::vector<ds41layers::Hop> hops;
+            for (int j = 0; j < ch.n_hops; ++j) hops.push_back(ds41layers::Hop{ ch.node[j], ch.lo[j], ch.hi[j] });
+            if (ds41layers::chain_crossings(lr_geo(m), hops, &m.chain_x, &err) < 0) {
+                fprintf(stderr, "radiance: deepseek41: --pp-stages: %s\n", err.c_str());
+                return RAD_E_UNSUPPORTED;
+            }
+            if (m.chain) {
+                size_t v = 0;
+                std::vector<ds41layers::ChainX> into;
+                for (int j = 1; j + 1 < ch.n_hops; ++j)
+                    if (ch.node[j] == m.pp_node && v < m.vis.size()) {
+                        m.vis[v].in = m.chain_x[(size_t)j - 1];
+                        m.vis[v].out = m.chain_x[(size_t)j];
+                        into.push_back(m.vis[v].in);
+                        ++v;
+                    }
+                m.pp_binds = ds41layers::chain_binds(lr_geo(m), m.lr, into);
+                chain_visit(m, 0);
+                for (const char* e : { "RADIANCE_DS41_PP_BAND", "RADIANCE_DS41_PP_TBAND", "RADIANCE_DS41_PP_RBAND" })
+                    if (const char* ev = std::getenv(e); ev && *ev && std::strcmp(ev, "0"))
+                        fprintf(stderr, "radiance: deepseek41: %s=%s is not taken on a stage of a chain (P3)\n", e, ev);
+                /* segment boundaries inside each range (RADIANCE_PP_SEG_LAYERS=k): every k-th layer after lo */
+                if (const char* sk = std::getenv("RADIANCE_PP_SEG_LAYERS"); sk && *sk && rad_pp_query().lanes > 1) {
+                    const int k = std::atoi(sk);
+                    for (const Model::Visit& vv : m.vis)
+                        for (int x = vv.lo + std::max(k, 1); k > 0 && x < vv.hi && (int)m.seg_b.size() < pp_seg_cap() - 1; x += k) {
+                            ds41layers::Crossing sc;
+                            std::string e2;
+                            if (ds41layers::chain_segment_crossing(lr_geo(m), vv.lo, x, vv.hi, vv.out.cx, &sc, &e2) < 0) {
+                                fprintf(stderr, "radiance: deepseek41: RADIANCE_PP_SEG_LAYERS=%d: no segment boundary at layer %d (%s)\n", k,
+                                        x, e2.c_str());
+                                continue;
+                            }
+                            m.seg_b.push_back(x);
+                            m.seg_cx.push_back(sc);
+                        }
+                }
+                for (const Model::Visit& vv : m.vis)
+                    for (const ds41layers::Crossing* cx : { &vv.in.cx, &vv.out.cx })
+                        if (cx->keep >= 0 && m.lr.held(cx->keep)) m.pp_unsplit_cand = true;
+                return RAD_OK;
+            }
+        }
         if (ds41layers::crossings(lr_geo(m), m.pp_h, m.pp_t, m.pp_cx, &err) < 0) {
             fprintf(stderr, "radiance: deepseek41: --pp-cut %d,%d: %s\n", m.pp_h, m.pp_t, err.c_str());
             return RAD_E_UNSUPPORTED;
@@ -9270,6 +9409,7 @@ static void lr_note(RadBuilder* b, const Model& m, const RadBuildCtx* ctx) {
         if (ctx->rank == 0 && !ctx->shape_probe) fprintf(stderr, "radiance: deepseek41: %s\n", bl);
     }
     if (m.pp) {
+        if (!m.chain) {
         std::string x1, x2;
         for (const CutPart& p : ds41_cut_liveset(m, RAD_PP_X1)) x1 += fmt_s("%s%s %lld B", x1.empty() ? "" : ", ", p.name, (long long)p.row_bytes);
         for (const CutPart& p : ds41_cut_liveset(m, RAD_PP_X2)) x2 += fmt_s("%s%s %lld B", x2.empty() ? "" : ", ", p.name, (long long)p.row_bytes);
@@ -9308,6 +9448,30 @@ static void lr_note(RadBuilder* b, const Model& m, const RadBuildCtx* ctx) {
                           m.pp_rank == 1 && m.pp_dsp.on ? "; the leader's drafter KV group zeroed here" : "", cp.c_str());
         rad_note(b, "%s", line);
         if (ctx->rank == 0 && !ctx->shape_probe) fprintf(stderr, "radiance: deepseek41: %s\n", line);
+        } else {   /* P3: a chain stage's ranges and the crossings into / out of each */
+        std::string vl;
+        Model& mm = const_cast<Model&>(m);
+        for (size_t v = 0; v < m.vis.size(); ++v) {
+            chain_visit(mm, v);
+            const auto parts = [&](int ring) {
+                std::string o;
+                for (const CutPart& p : ds41_cut_liveset(m, ring)) o += fmt_s("%s%s", o.empty() ? "" : "+", p.name);
+                return o;
+            };
+            const Model::Visit& r = m.vis[v];
+            vl += fmt_s("%s[%d, %d) in from stage %d (%s, %lld B a row%s), out to stage %d (%s, %lld B a row)", vl.empty() ? "" : "; ",
+                        r.lo, r.hi, r.in.from, parts(RAD_PP_X1).c_str(), (long long)cut_row_bytes(m, ds41_cut_liveset(m, RAD_PP_X1), RAD_PP_X1),
+                        r.in.store_lat || r.in.store_idx ? fmt_s(", stores a copy of source %d", r.in.cx.src).c_str()
+                        : r.in.cx.src >= 0               ? fmt_s(", source %d's entries carried on", r.in.cx.src).c_str() : "",
+                        r.out.to, parts(RAD_PP_X2).c_str(), (long long)cut_row_bytes(m, ds41_cut_liveset(m, RAD_PP_X2), RAD_PP_X2));
+        }
+        chain_visit(mm, 0);
+        std::snprintf(line, sizeof line, "pipeline chain (P3): stage %d holds %zu range(s): %s; every KV group of the published declare in its "
+                                         "order, the ones no held layer reads zeroed%s", m.pp_node, m.vis.size(), vl.c_str(),
+                      m.pp_dsp.on ? "; the leader's drafter KV group zeroed here" : "");
+        rad_note(b, "%s", line);
+        if (ctx->rank == 0 && !ctx->shape_probe) fprintf(stderr, "radiance: deepseek41: %s\n", line);
+        }
         /* tp8 dev M4: the follower's segment boundaries (RADIANCE_PP_SEG_LAYERS) */
         if (!m.seg_b.empty()) {
             std::string sb;
@@ -9689,6 +9853,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
             rad_pp_declare_crossing(ring, rb, (int)np);
         }
+        /* P3: a chain stage names each crossing into / out of its ranges by the layer it enters */
+        if (m.chain) {
+            for (size_t v = 0; v < m.vis.size(); ++v) {
+                chain_visit(m, v);
+                for (int ring : { (int)RAD_PP_X1, (int)RAD_PP_X2 }) {
+                    const std::vector<CutPart> cv = ds41_cut_liveset(m, ring);
+                    rad_pp_declare_crossing_at(ring == RAD_PP_X1 ? m.vis[v].lo : m.vis[v].hi, cut_row_bytes(m, cv, ring), (int)cv.size());
+                }
+            }
+            chain_visit(m, 0);
+        }
         if (m.pp_ids) rad_pp_declare_x1_ids(1);   /* tp8 dev D10 round 2: X1's token ids, taken first by the follower */
         if (m.band_k > 0) {
             if (m.pp_ids) {   /* tp8 loop P28: a band X1 carries no token ids (round 2c's form) */
@@ -9969,7 +10144,30 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * boundary layer has no fused pcn_a (an Engram layer, or no library serves it), issues the previous layer's
          * mhc_post itself (pp_post). The sender sends after its last layer before the cut: the leader X1 after layer h - 1
          * (h > 0), the follower X2 after layer t - 1. */
-        const bool recv_here = m.pp && ((m.pp_rank == 0 && l == m.pp_t) || (m.pp_rank == 1 && m.pp_h > 0 && l == m.pp_h));
+        /* P3: a chain stage takes the crossing into each of its ranges before the range's first layer (W(lo, hi)'s X1 receive:
+         * its parts, its row-sharded twin, the copy stores where this crossing stores its source's entries) */
+        if (m.chain)
+            for (size_t v = 0; v < m.vis.size(); ++v) {
+                if (l != m.vis[v].lo) continue;
+                chain_visit(m, v);
+                if (!(m.vis[v].x1 = pp_stage_op(b, m, RAD_PP_X1))) return RAD_E_INVAL;
+                if (m.sphc > 0 && sphc_x1_env()) m.vis[v].x1_sh = pp_stage_op(b, m, RAD_PP_X1, true);
+                if (m.vis[v].in.store_lat || m.vis[v].in.store_idx) {
+                    const ds41layers::Crossing keep = m.pp_cx[RAD_PP_X1];
+                    m.pp_cx[RAD_PP_X1].latent = m.vis[v].in.store_lat;
+                    m.pp_cx[RAD_PP_X1].index = m.vis[v].in.store_idx;
+                    m.pp_cp_lat = m.pp_cp_idx = 0;
+                    DS_TRY(pp_copy_declare(b, m, RAD_PP_X1));
+                    m.vis[v].cp_lat = m.pp_cp_lat;
+                    m.vis[v].cp_idx = m.pp_cp_idx;
+                    m.pp_cx[RAD_PP_X1] = keep;
+                }
+                if (!m.pp_post &&
+                    !(m.pp_post = op(b, "mhc_post", { RAD_RANGE("M", 1, T), RAD_INT("n", D), RAD_INT("hc", c.hc), RAD_STR("dtype", "bf16") },
+                                     {}, { m.act.x, m.h1, m.post, m.comb }, { m.h0 })))
+                    return RAD_E_INVAL;
+            }
+        const bool recv_here = m.pp && !m.chain && ((m.pp_rank == 0 && l == m.pp_t) || (m.pp_rank == 1 && m.pp_h > 0 && l == m.pp_h));
         if (recv_here) {
             const int ring = m.pp_rank == 0 ? RAD_PP_X2 : RAD_PP_X1;
             rad_op& xo = ring == RAD_PP_X2 ? m.pp_x2 : m.pp_x1;
@@ -10046,9 +10244,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             {}, { m.kvn }, { m.tkey });
             if (!m.tcopy_cp || !(m.pp_x2c = pp_stage_op_v(b, m, RAD_PP_X2, ds41_tcopy_liveset(m)))) return RAD_E_INVAL;
         }
-        if (m.pp && m.pp_rank == 1 && l == m.pp_t - 1 && !(m.pp_x2 = pp_stage_op(b, m, RAD_PP_X2))) return RAD_E_INVAL;
+        /* P3: a chain stage sends the crossing out of each range after its last layer (W(lo, hi)'s X2 and its twin) */
+        if (m.chain)
+            for (size_t v = 0; v < m.vis.size(); ++v) {
+                if (l != m.vis[v].hi - 1) continue;
+                chain_visit(m, v);
+                if (!(m.vis[v].x2 = pp_stage_op(b, m, RAD_PP_X2))) return RAD_E_INVAL;
+                if (m.sphc > 0 && sphc_x2_env()) m.vis[v].x2_sh = pp_stage_op(b, m, RAD_PP_X2, true);
+            }
+        if (m.pp && !m.chain && m.pp_rank == 1 && l == m.pp_t - 1 && !(m.pp_x2 = pp_stage_op(b, m, RAD_PP_X2))) return RAD_E_INVAL;
         /* tp8 loop P36: its row-sharded twin (RADIANCE_DS41_SPHC_X2), for a pass SP up to layer t - 1 */
-        if (m.pp && m.pp_rank == 1 && l == m.pp_t - 1 && m.sphc > 0 && sphc_x2_env()) {
+        if (m.pp && !m.chain && m.pp_rank == 1 && l == m.pp_t - 1 && m.sphc > 0 && sphc_x2_env()) {
             m.pp_x2_sh = pp_stage_op(b, m, RAD_PP_X2, true);
             if (ctx->rank == 0 && !ctx->shape_probe)
                 fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_SPHC_X2=1 (tp8 loop P36): %s\n",
@@ -12624,6 +12830,7 @@ static bool band_store_issue(RadCtx* x, Model& m, const RadBatch* batch) {
 /* tp8 dev M4: the follower segment this rank's thread issues (pp_part sets it at a pass's start): [t_seg0, t_seg1) */
 static thread_local bool t_seg = false;
 static thread_local int t_seg0 = 0, t_seg1 = 0;
+static thread_local bool t_chain_bad = false;   /* P3: a chain stage's pass outside its ranges (the engine's defect: refused) */
 /* tp8 loop P28 round 2c: where X1 crosses in the pass being issued: h, or h + k on a band pass */
 static int pp_he(const Model& m) { return m.pp_h + (t_band ? m.band_k : 0) - (t_rrev ? 1 : 0); }   /* tp8 loop P41: h - 1 */
 /* tp8 loop D39 step 2c: where X2 crosses in the pass being issued: t, or t - j on a tail band pass */
@@ -12679,7 +12886,7 @@ static int pp_send_after(const Model& m, int l) {
  * the head crosses nothing: the residual and the follower's reads come back in X2; the head's own kv / state writes are
  * paged per sequence; the selections / keep words its layers >= t read are never the head's (lanes_head_tail_reads,
  * checked at declare). Whole: one machine, one lane, the follower. */
-static int pp_part(const Model& m) {
+static int pp_part(Model& m) {   /* P3: not const -- a chain stage swaps its range in (chain_visit) */
     t_seg = false;
     t_band = false;
     t_lsp = false;
@@ -12694,6 +12901,16 @@ static int pp_part(const Model& m) {
     /* tp8 loop D39 step 2c: the engine's tail band word (0 from an engine before D39, and on every pass not marked) */
     t_tband = m.tband_j > 0 && p.reserved[2] == m.tband_j;
     if (m.pp_rank != 0) {
+        /* P3: a chain stage's every pass is one of its ranges (or a segment of it): that range is the pass's W(lo, hi) */
+        if (m.chain) {
+            const int v = p.part == RAD_PP_PART_SEG ? chain_visit_of(m, p.seg_l0, p.seg_l1) : -1;
+            t_chain_bad = v < 0;
+            if (v >= 0) chain_visit(m, (size_t)v);
+            t_seg = true;
+            t_seg0 = v >= 0 ? p.seg_l0 : 0;
+            t_seg1 = v >= 0 ? p.seg_l1 : 0;
+            return RAD_PP_PART_SEG;
+        }
         /* tp8 dev M4: a follower segment [seg_l0, seg_l1) at the boundaries this node declared */
         if (p.part != RAD_PP_PART_SEG || m.seg_b.empty()) return RAD_PP_PART_WHOLE;
         t_seg = true;
@@ -13209,6 +13426,10 @@ static void step_bi(RadCtx* x, Model& m, const RadBatch* batch, const std::vecto
     const int pfb = pf_bits(batch);   /* tp8 loop D24: 0 = no weight reads beside the all-reduces */
     pf_pass_note(x, batch, pfb);
     const int part = pp_part(m);       /* tp8 S5 + S6: the leader's head / tail part, or the whole pass */
+    if (m.chain && t_chain_bad) {   /* P3 */
+        rad_step_fail(x, "deepseek41: a pipeline stage's pass outside its ranges (--pp-stages)");
+        return;
+    }
     const bool run_head = part != RAD_PP_PART_TAIL;
     const auto& c = m.c;
     const auto& g = m.g;
@@ -15672,6 +15893,10 @@ static void step(RadCtx* x, const RadBatch* batch) {
      * send -- or its tail -- the prologue's per-step tables again, X2's receive at layer t and everything after. One lane,
      * the follower, one machine: the whole pass. */
     const int part = pp_part(m);
+    if (m.chain && t_chain_bad) {   /* P3 */
+        rad_step_fail(x, "deepseek41: a pipeline stage's pass outside its ranges (--pp-stages)");
+        return;
+    }
     if (t_rrev) {   /* tp8 loop P41 step 4: routed to step_bi above (a lone prompt); anything else is a plan defect */
         rad_step_fail(x, "deepseek41: RADIANCE_DS41_PP_RBAND: a reverse pass reached the unsegmented step (not a lone prompt chunk)");
         return;
@@ -16499,7 +16724,7 @@ extern "C" int rad_psk_stats(long long* out, int n) {
     out[12] = g_cr_rows_skip.load(std::memory_order_relaxed);
     out[13] = g_cr_chains.load(std::memory_order_relaxed);
     out[14] = g_cr_mixed.load(std::memory_order_relaxed);
-    out[15] = 0;
+    out[15] = g_psk_taken_steps.load(std::memory_order_relaxed);   /* review round 2 R2-D: steps whose slot a newer step took */
     return 16;
 }
 
