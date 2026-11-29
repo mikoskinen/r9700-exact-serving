@@ -104,6 +104,7 @@ struct KvramStats {
     int64_t psr_victims_done = 0;          /* evictions of a sequence whose last step was a decode step */
     int64_t psr_victims_pf = 0;            /* evictions of a sequence still prefilling (its next chunk promotes it again) */
     int64_t psr_dec_skipped = 0;           /* decode-sequence walks step 5 did not take (rows read in place instead) */
+    int64_t psr_need_over[5] = { 0, 0, 0, 0, 0 };   /* steps whose need passed 512k / 1M / 1.5M / 2M / 3M tokens (the cache's sizing) */
 };
 
 class KvramResidency {

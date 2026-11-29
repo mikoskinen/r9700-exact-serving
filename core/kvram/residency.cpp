@@ -471,6 +471,8 @@ int KvramResidency::plan_step(KVManager& kv0, const std::vector<KvramEntry>& ste
         if (any) ++st_.psr_need_steps;
         if (over) ++st_.psr_over;
         st_.psr_need_max = std::max(st_.psr_need_max, need);
+        static constexpr int64_t kNeedAt[5] = { 524288, 1048576, 1572864, 2097152, 3145728 };
+        for (int j = 0; j < 5; ++j) st_.psr_need_over[j] += need > kNeedAt[j];
     }
     /* 4. mandatory: a sequence with prompt rows reads its whole history this pass, in place unless resident */
     for (size_t i = 0; i < step.size(); ++i) {
@@ -772,8 +774,11 @@ std::string KvramResidency::stats_text() const {
                         (long long)st_.lend_reclaims)
                   : std::string()) +
            (psr_ ? fmt("; lever PSR (prompt steps only): the largest step's mandatory need %lld tokens, %lld of %lld such steps "
-                       "past a group's slots; victims %lld whose prompt was done, %lld still prefilling; decode walks not taken %lld",
+                       "past a group's slots (steps whose need passed 512k / 1M / 1.5M / 2M / 3M tokens: %lld / %lld / %lld / %lld / %lld); "
+                       "victims %lld whose prompt was done, %lld still prefilling; decode walks not taken %lld",
                        (long long)st_.psr_need_max, (long long)st_.psr_over, (long long)st_.psr_need_steps,
+                       (long long)st_.psr_need_over[0], (long long)st_.psr_need_over[1], (long long)st_.psr_need_over[2],
+                       (long long)st_.psr_need_over[3], (long long)st_.psr_need_over[4],
                        (long long)st_.psr_victims_done, (long long)st_.psr_victims_pf, (long long)st_.psr_dec_skipped)
                  : std::string()) + kvix;
 }
