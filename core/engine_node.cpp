@@ -5066,6 +5066,29 @@ int Engine::pp_chain_setup() {
     }
     /* P3 round 2: the shared rings this stage sends into are mapped now: their async send words */
     if (pp_follower()) pp_async_fill_sends();
+    /* P3K (29.11., run p3all1): RADIANCE_PP_CHAIN_TEST_LATE_MS=N (a test hook; pp_chain_test) -- this stage reaches its links' data
+     * paths N ms late, as stage 2 did there (still mapping stage 1's shared ring files while the leader waited in its verbs exchange) */
+    if (const char* lt = std::getenv("RADIANCE_PP_CHAIN_TEST_LATE_MS"); lt && *lt) {
+        const int ms = std::atoi(lt);
+        if (ms > 0) {
+            RAD_WARN("pipeline chain: RADIANCE_PP_CHAIN_TEST_LATE_MS=%d (a test hook): stage %d reaches its links' data paths %d ms late",
+                     ms, me, ms);
+            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        }
+    }
+    /* P3K: every link's silence watch starts at its peer's first frame after start() (NodeLink::watch_from_first_frame): the
+     * threads of a link start only after every data path of this stage, and the peer's only after every one of its own, so from
+     * start() a live stage that came to its links later than dead_ms took the chain down. RADIANCE_PP_CHAIN_WATCH_FIRST=0: from
+     * each link's start(), as before (pp_chain_test's control). */
+    const char* wf = std::getenv("RADIANCE_PP_CHAIN_WATCH_FIRST");
+    const bool watch_first = !(wf && !std::strcmp(wf, "0"));
+    if (watch_first)
+        for (PpPeer& P : pp_peers_) P.link->watch_from_first_frame();
+    RAD_INFO("pipeline chain: a link's silence (dead after %d ms) is watched from %s (RADIANCE_PP_CHAIN_WATCH_FIRST=%s)",
+             pp_peers_.empty() ? 0 : pp_peers_[0].link->opts().dead_ms,
+             watch_first ? "its peer's first frame after the link started: a stage that reaches its links late is waited for "
+                           "until the ready wait's bound (RADIANCE_PP_CONNECT_MS)"
+                         : "the link's start", watch_first ? "1" : "0");
     /* ---- the data paths, the rings, the threads */
     const int nix = pp_link_k_ * n_lanes_;
     for (PpPeer& P : pp_peers_) {
@@ -5133,10 +5156,21 @@ int Engine::pp_chain_setup() {
         }
     for (PpPeer& P : pp_peers_) {
         net::Msg m;
-        if (P.link->recv(&m, P.link->opts().connect_ms) < 0 || m.h.kind != net::kReady) {
+        const int rr = P.link->recv(&m, P.link->opts().connect_ms);
+        if (rr == RAD_E_NOTFOUND && P.link->alive()) {   /* P3K: the ready wait is the bound of a peer that never starts its link */
+            const int64_t ff = P.link->first_frame_ms();
+            P.link->fail(fmt("stage %d did not report ready within %d ms (RADIANCE_PP_CONNECT_MS); %s", P.peer, P.link->opts().connect_ms,
+                             ff >= 0 ? fmt("its first frame came %lld ms after this link started", (long long)ff).c_str()
+                                     : "no frame from it since this link started"));
+        }
+        if (rr < 0 || m.h.kind != net::kReady) {
             RAD_ERR("pipeline chain: stage %d did not report ready: %s", P.peer, P.link->why().c_str());
             return RAD_E_IO;
         }
+        if (const int64_t ff = P.link->first_frame_ms(); ff > P.link->opts().dead_ms)
+            RAD_INFO("pipeline chain: stage %d's first frame came %lld ms after this stage's link to it started (past the %d ms "
+                     "dead bound: it reached its links late; the silence watch started at that frame)", P.peer, (long long)ff,
+                     P.link->opts().dead_ms);
     }
     pp_coloc_unmark();   /* review round 2 R2-C */
     /* P3 round 2: every peer has mapped this node's ring files (its ready came after its mapping): the names go, the memory stays */

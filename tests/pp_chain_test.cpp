@@ -1270,4 +1270,80 @@ TEST(lever_prb_on_a_follower_stage_is_refused_by_name) {
     CHECK(named);
 }
 
+/* P3K (29.11., run p3all1 on the cards): a stage that reaches its links late. A stage starts its links' threads only after every one
+ * of its data paths; there the leader sat in its verbs exchange with stage 2 (stage 2 still mapping stage 1's shared ring files) while
+ * stage 1's heartbeat thread watched the silence from its own start(): 'stage 0 did not report ready: no frame from the peer for 2002
+ * ms' and a live chain went down at its first start. RADIANCE_PP_CHAIN_TEST_LATE_MS=4000 on one stage (dead after 2000 ms on every
+ * node, the followers' crossing over shared rings as on the cards): stage 2 late, then the leader late -- the chain serves one
+ * process's tokens, and every node names the late peer's first frame; the control (RADIANCE_PP_CHAIN_WATCH_FIRST=0: the watch from
+ * start(), the binary before) goes down with the cards' error. */
+TEST(a_stage_that_reaches_its_links_late_does_not_trip_the_others_silence_watch) {
+    World& w = world6();
+    REQUIRE(w.ok);
+    const char* kStages = "0:1+5:6/1:2+3:4/2:3+4:5";
+    tiny::TempDir shm("pp_chain_late");
+    const std::vector<std::string> fshm = { "RADIANCE_PP_CHAIN_LINK=shm", "RADIANCE_PP_CHAIN_SHM_DIR=" + shm.path };
+    const std::string late = "RADIANCE_PP_CHAIN_TEST_LATE_MS=4000";
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start(w, "", { "--max-num-seqs", "6" }));
+        ref = lane_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    struct Arm { const char* what; int late_rank; };
+    for (const Arm a : { Arm{ "stage 2 late", 2 }, Arm{ "the leader late", 0 } }) {
+        Serving pp;
+        const std::vector<std::string> env = a.late_rank == 0 ? cat(kSplitEnv, { late }) : kSplitEnv;
+        std::vector<std::vector<std::string>> fenv = { {}, fshm, fshm };
+        if (a.late_rank > 0) fenv[(size_t)a.late_rank].push_back(late);
+        /* the leader's env reaches the stages too (Serving::start): a late leader's hook is unset on them */
+        if (a.late_rank == 0) for (size_t k = 1; k < fenv.size(); ++k) fenv[k].push_back("RADIANCE_PP_CHAIN_TEST_LATE_MS");
+        const bool up = pp.start(w, kStages, { "--max-num-seqs", "6", "--pp-lanes", "3" }, env, {}, fenv);
+        CHECK(up);
+        if (!up) continue;
+        const std::vector<std::vector<int32_t>> got = lane_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        CHECK_EQ(pp.lead.finish(60), 0);
+        std::vector<std::string> logs = { pp.lead.output() };
+        for (auto& st : pp.stage) {
+            CHECK_EQ(st->finish(30), 0);
+            logs.push_back(st->output());
+        }
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) differ += ref[i] != got[i] ? 1 : 0;
+        /* every other node names the late one's first frame past the dead bound */
+        int named = 0, hooked = 0;
+        for (size_t k = 0; k < logs.size(); ++k) {
+            hooked += logs[k].find("RADIANCE_PP_CHAIN_TEST_LATE_MS=4000 (a test hook)") != std::string::npos;
+            if ((int)k == a.late_rank) continue;
+            named += logs[k].find("stage " + std::to_string(a.late_rank) + "'s first frame came ") != std::string::npos;
+        }
+        fprintf(stderr, "    %s (4000 ms, dead after 2000 ms): %d of %zu prompts differ; %d of 2 other nodes named its late first frame, "
+                "hook on %d node(s)\n", a.what, differ, ref.size(), named, hooked);
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(hooked, 1);
+        CHECK_EQ(named, 2);
+        for (const std::string& l : logs) CHECK(l.find("is watched from its peer's first frame") != std::string::npos);
+    }
+    /* the control: the watch from each link's start() (the binary before) -- stage 2 late takes the chain down at its start */
+    {
+        Serving b;
+        const std::vector<std::string> ctl = cat(kSplitEnv, { "RADIANCE_PP_CHAIN_WATCH_FIRST=0" });
+        std::vector<std::vector<std::string>> fenv = { {}, fshm, cat(fshm, { late }) };
+        CHECK(!b.start(w, kStages, { "--max-num-seqs", "6", "--pp-lanes", "3" }, ctl, {}, fenv));
+        CHECK(b.lead.finish(60) != 0);
+        bool silence = b.lead.output().find("no frame from the peer for") != std::string::npos;
+        for (auto& st : b.stage) {
+            if (!st) continue;
+            CHECK(st->finish(60) != 0);
+            silence = silence || st->output().find("no frame from the peer for") != std::string::npos;
+        }
+        fprintf(stderr, "    control (RADIANCE_PP_CHAIN_WATCH_FIRST=0, stage 2 late): the chain went down on the silence watch %d\n", silence);
+        CHECK(silence);
+    }
+}
+
 RAD_TEST_MAIN()

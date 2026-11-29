@@ -434,6 +434,7 @@ void NodeLink::set_data_path(std::unique_ptr<DataPath> dp) { dp_ = std::move(dp)
 void NodeLink::start() {
     if (started_.exchange(true)) return;
     last_rx_ns_ = last_tx_ns_ = now_ns();
+    start_ns_ = last_rx_ns_.load(std::memory_order_relaxed);   /* P3K: watch_from_first_frame's origin */
     rx_ = std::thread([this] { rx_loop(); });
     hb_ = std::thread([this] { hb_loop(); });
     bool any = false;
@@ -827,6 +828,10 @@ void NodeLink::rx_loop() {
                                 : "reading a frame header failed");
             return;
         }
+        /* P3K: the peer's first frame after start() -- watch_from_first_frame's silence watch starts here */
+        if (watch_first_ && first_rx_ns_.load(std::memory_order_relaxed) == 0)
+            first_rx_ns_.store(std::max<uint64_t>(last_rx_ns_.load(std::memory_order_relaxed), start_ns_ + 1),
+                               std::memory_order_release);
         const std::string bad = check_header(h, kMaxFrameBytes);
         if (!bad.empty()) { fail(bad); return; }
         {
@@ -1082,7 +1087,9 @@ void NodeLink::hb_loop() {
         const uint64_t t = now_ns();
         /* Robustness 1(b): the silence check first, never behind the socket's lock. */
         const uint64_t rx = last_rx_ns_.load(std::memory_order_relaxed);
-        if (t > rx && t - rx > dead) {
+        /* P3K: a chain link (watch_from_first_frame) is not watched before the peer's first frame after start() */
+        const bool watched = !watch_first_ || first_rx_ns_.load(std::memory_order_acquire) != 0;
+        if (watched && t > rx && t - rx > dead) {
             fail(fmt("no frame from the peer for %llu ms (heartbeat every %d ms, dead after %d ms): "
                      "the peer process or the link is gone", (unsigned long long)((t - rx) / 1000000ull),
                      o_.heartbeat_ms, o_.dead_ms));

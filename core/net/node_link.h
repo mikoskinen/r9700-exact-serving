@@ -247,6 +247,18 @@ public:
     /* P3: the stage watchdog keys on two-node roles (X1 in -> X2 out); a chain link turns it off (the rings' device deadline
      * stays). Before start(). */
     void set_stage_ms(int ms) { o_.stage_ms = ms; }
+    /* P3K (29.11., run p3all1): this link's silence is watched from the peer's FIRST frame after start(), not from start(). A
+     * chain stage starts its links' threads only after every one of its data paths (the leader: verbs to stage 1, then to stage
+     * 2), and a stage that reaches its links late (still mapping the other stage's shared ring files) sends nothing before its
+     * own start(): from start() the 2 s watch took a live chain down at its first start. A peer process that is gone still drops
+     * the link at once (the socket's EOF); one that never starts is bounded by the engine's ready wait (connect_ms). The chain
+     * sets it (RADIANCE_PP_CHAIN_WATCH_FIRST, default 1); the two-node link does not. Before start(). */
+    void watch_from_first_frame() { watch_first_ = true; }
+    /* ms from start() to the peer's first frame after it; -1 none yet (or the watch is from start()) */
+    int64_t first_frame_ms() const {
+        const uint64_t f = first_rx_ns_.load(std::memory_order_acquire);
+        return f && f >= start_ns_ ? (int64_t)((f - start_ns_) / 1000000ull) : -1;
+    }
     int fd() const { return fd_; }
     const LinkOpts& opts() const { return o_; }
 
@@ -309,6 +321,10 @@ private:
     std::atomic<uint32_t>   q_n_{0};   /* q_'s size, kept under q_mu_: what recv's spin reads (tp8 loop D61) */
 
     std::atomic<uint64_t>   last_rx_ns_{ 0 }, last_tx_ns_{ 0 };
+    /* P3K: watch_from_first_frame -- set before start(); start()'s time; the receive thread's time of the first frame after it */
+    bool                    watch_first_ = false;
+    uint64_t                start_ns_ = 0;
+    std::atomic<uint64_t>   first_rx_ns_{ 0 };
     /* Robustness 1: a writer in a frame (holding tx_mu_) and when it last moved a byte. */
     std::atomic<bool>       tx_busy_{ false };
     std::atomic<bool>       tx_torn_{ false };   /* a writer gave up mid-frame: no frame may follow */
