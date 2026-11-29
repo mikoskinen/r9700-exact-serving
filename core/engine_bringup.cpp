@@ -4092,6 +4092,16 @@ int Engine::load_weights() {
         if (const char* e = std::getenv("RADIANCE_PP_PRB"); e && !std::strcmp(e, "1")) {
             mc.trunk_keep = true;
             mc.trunk_layers = r->program.meta.n_layers > 0 ? (int32_t)r->program.meta.n_layers : -1;
+            /* Lever PHK (PRB track dev1129 29.11.): RADIANCE_PP_PRB_KEEP_FROM=L (1 .. n_layers) -- host copies only for the resident
+             * units of layers >= L (MoverConfig::trunk_keep_from); unset / empty / 0 / not a whole number in range = every unit (today). */
+            if (const char* k = std::getenv("RADIANCE_PP_PRB_KEEP_FROM"); k && *k) {
+                char* end = nullptr;
+                const long v = std::strtol(k, &end, 10);
+                if (end && !*end && v >= 1 && (mc.trunk_layers < 0 || v <= mc.trunk_layers)) mc.trunk_keep_from = (int32_t)v;
+                else if (std::strcmp(k, "0") != 0 && r->index == 0)
+                    RAD_WARN("RADIANCE_PP_PRB_KEEP_FROM=%s is not a layer in 1 .. %d: lever PHK stays off (every unit keeps its host copy)",
+                             k, (int)mc.trunk_layers);
+            }
         }
         /* Lever DL: RADIANCE_DRAFT_LEND set at start (any value; it is the switch's start value)
          * declares the drafter's lend. Only a block drafter: its experts run in its query pass alone

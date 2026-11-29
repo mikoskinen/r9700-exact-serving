@@ -368,6 +368,12 @@ struct MoverConfig {
      * Mover::prompt_swap). false (the default): today's mover. */
     bool    trunk_keep = false;
     int32_t trunk_layers = -1;
+    /* Lever PHK (PRB track dev1129 29.11., RADIANCE_PP_PRB_KEEP_FROM=L with RADIANCE_PP_PRB=1): under trunk_keep only the
+     * resident units of layers >= L get a host copy at bring-up (PRB's victims are the units of layers >= its body's end);
+     * a unit below L keeps its pool slot only while lever PRB placed it (prompt_swap's swap-ins never free one, so its leave
+     * stays a copyless drop); a heat promotion of one frees its slot as in any class, its heat demotion takes a free slot
+     * (a D2H copy) or is refused (starved_pool). -1 (the default): every resident unit keeps one, today's mover. */
+    int32_t trunk_keep_from = -1;
 };
 
 /* ------------------------------------------------------------------ the loan */
@@ -791,6 +797,9 @@ public:
     bool     prb_resident(int32_t u) const;
     bool     prb_pooled(int32_t u) const;
     int64_t  prb_keep_bytes() const { return tk_keep_bytes_; }
+    /* Lever PHK (MoverConfig::trunk_keep_from): the resident trunk units bring-up gave no host copy, and their bytes */
+    int64_t  phk_skipped() const { return tk_phk_units_; }
+    int64_t  phk_skipped_bytes() const { return tk_phk_bytes_; }
     /* ---- lever FSB (tp8 loop D171, DECODE round 135, fn4 pp_xo_skip + 8 x K): a BG body's next segment, copied in behind the segment
      * just issued and published only before the next one goes out ------------------------------------------------------------
      *
@@ -1248,6 +1257,10 @@ private:
     std::vector<int32_t>  tk_classes_, tk_units_;
     bool                  tk_ready_ = false;
     int64_t               tk_keep_bytes_ = 0;
+    int64_t               tk_phk_units_ = 0, tk_phk_bytes_ = 0;   /* lever PHK: resident trunk units left without a host copy */
+    bool tk_keeps(int32_t u) const {   /* lever PHK: this trunk unit keeps its host copy wherever it sits */
+        return cfg_.trunk_keep_from < 0 || !plan_ || plan_->units[(size_t)u].layer >= cfg_.trunk_keep_from;
+    }
     struct PrbLayerEv { RadEvent ev = nullptr; bool live = false, pend = false; std::vector<int32_t> units; };
     /* Lever PFR: a deferred swap's copy lists, in order, each with its layer's event (prb_ev_ index) */
     std::vector<LrlPart>  lrl_parts_;            /* lever LRL: the armed parts, in op order */
