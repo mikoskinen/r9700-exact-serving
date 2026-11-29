@@ -1104,6 +1104,43 @@ TEST(kvram_psr_victims_keep_a_prefilling_sequence) {
     }
 }
 
+/* dev1129 KVS round 2 (lever PSG's reading): the PSR part's 'steps past with two or more prompt sequences' and 'the most prompt
+ * sequences a step' -- a 128-token cache: a lone 160-token prompt passes the slots (over 1, multi 0), two prompts of 60 + 90 tokens in one
+ * step pass them (over 2, multi 1), two of 40 + 50 do not (over 2, multi 1); the most prompt sequences a step 2; off without PSR */
+TEST(kvram_psr_counts_steps_past_the_slots_with_two_or_more_prompts) {
+    for (const bool psr : { false, true }) {
+        Bed b;
+        CHECK_OK(b.build(true, 128, 3));
+        KvramResidency r;
+        REQUIRE(r.configure(b.kv));
+        r.set_psr(psr);
+        std::vector<KvramList> L;
+        for (uint64_t id : { 1u, 2u, 3u, 4u, 5u }) CHECK_OK(b.kv.add_sequence(id));
+        CHECK_OK(b.kv.ensure(1, 160));
+        CHECK_OK(r.plan_step(b.kv, { { 1, true, 160 } }, &L));
+        CHECK_OK(b.kv.ensure(2, 60));
+        CHECK_OK(b.kv.ensure(3, 90));
+        CHECK_OK(r.plan_step(b.kv, { { 2, true, 60 }, { 3, true, 90 } }, &L));
+        CHECK_OK(b.kv.ensure(4, 40));
+        CHECK_OK(b.kv.ensure(5, 50));
+        CHECK_OK(r.plan_step(b.kv, { { 4, true, 40 }, { 5, true, 50 }, { 1, false, 1 } }, &L));
+        const KvramStats& st = r.stats();
+        std::printf("  %s: steps past the slots %lld, of them with two or more prompt sequences %lld; the most prompt sequences a step %lld\n",
+                    psr ? "PSR" : "base", (long long)st.psr_over, (long long)st.psr_over_multi, (long long)st.psr_prompt_seqs_max);
+        if (psr) {
+            CHECK_EQ(st.psr_over, 2);
+            CHECK_EQ(st.psr_over_multi, 1);
+            CHECK_EQ(st.psr_prompt_seqs_max, 2);
+            CHECK(r.stats_text().find("steps past with two or more prompt sequences 1, the most prompt sequences a step 2") != std::string::npos);
+        } else {
+            CHECK_EQ(st.psr_over, 0);
+            CHECK_EQ(st.psr_over_multi, 0);
+            CHECK(r.stats_text().find("two or more prompt sequences") == std::string::npos);
+        }
+        CHECK(r.check().empty());
+    }
+}
+
 TEST(kvram_psr_decode_sequence_never_promoted) {
     for (const bool psr : { false, true }) {
         Bed b;
