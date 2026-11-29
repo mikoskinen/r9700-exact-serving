@@ -31,6 +31,7 @@ bool KvramResidency::configure(KVManager& kv0, bool lend, bool follow) {
     follow_ = follow;
     any_all_ = false;
     orphan_drop_ = kvram_knobs().orphan_drop && !follow;   /* VRAM audit 26.11. (track K): the planner decides, a follower follows */
+    psr_ = kvram_knobs().psr && !follow;                   /* lever PSR (dev1129 KVS): the planner's policy only */
     for (const KVGroupPlan& p : kv0.plans()) {
         if (!p.paged() || !p.host_backed || p.n_blocks <= 0 || p.n_slots <= 0) continue;
         G g;
@@ -264,6 +265,7 @@ int32_t KvramResidency::take_slot(size_t gi, bool may_evict, const std::vector<c
         int32_t best = -1;
         bool best_in = true;
         int64_t best_last = INT64_MAX;
+        bool best_pf = true;   /* lever PSR: the victim's class (still prefilling) -- ranked first under PSR */
         for (auto& [id, s] : seqs_) {
             (void)id;
             if (s.idx < 0 || ((size_t)s.idx < keep.size() && keep[(size_t)s.idx])) continue;
@@ -272,6 +274,17 @@ int32_t KvramResidency::take_slot(size_t gi, bool may_evict, const std::vector<c
                 if (g.owner[(size_t)sl] == s.idx) { owns = true; break; }
             if (!owns) continue;
             const bool ins = (size_t)s.idx < in_step.size() && in_step[(size_t)s.idx];
+            if (psr_) {   /* lever PSR: (still prefilling, in the step, last stepped) -- the least wins */
+                const bool pf = s.last_prompt >= 0 && s.last_prompt == s.last;
+                if (best < 0 || (best_pf && !pf) ||
+                    (pf == best_pf && ((best_in && !ins) || (ins == best_in && s.last < best_last)))) {
+                    best = s.idx;
+                    best_in = ins;
+                    best_last = s.last;
+                    best_pf = pf;
+                }
+                continue;
+            }
             if (best < 0 || (best_in && !ins) || (ins == best_in && s.last < best_last)) {
                 best = s.idx;
                 best_in = ins;
@@ -279,6 +292,7 @@ int32_t KvramResidency::take_slot(size_t gi, bool may_evict, const std::vector<c
             }
         }
         if (best < 0) return -1;
+        if (psr_) ++(best_pf ? st_.psr_victims_pf : st_.psr_victims_done);
         evict_seq(best, out);
     }
 }
@@ -425,6 +439,7 @@ int KvramResidency::plan_step(KVManager& kv0, const std::vector<KvramEntry>& ste
             it = seqs_.emplace(step[i].seq, std::move(s)).first;
         }
         it->second.last = step_;
+        if (step[i].prompt) it->second.last_prompt = step_;   /* lever PSR's victim class */
         ss[i] = &it->second;
     }
     std::vector<char> keep(idx_seq_.size(), 0), in_step(idx_seq_.size(), 0);
@@ -432,6 +447,32 @@ int KvramResidency::plan_step(KVManager& kv0, const std::vector<KvramEntry>& ste
         if (!ss[i]) continue;
         in_step[(size_t)ss[i]->idx] = 1;
         if (step[i].prompt) keep[(size_t)ss[i]->idx] = 1;
+    }
+    /* lever PSR: the step's mandatory need -- its prompt sequences' tokens in the latent class (a group's table times its block
+     * size; the largest group's count), and whether a group's tables pass its live slots (the rest would be read in place) */
+    if (psr_) {
+        int64_t need = 0;
+        bool over = false, any = false;
+        std::vector<int64_t> blocks(g_.size(), 0);
+        for (size_t i = 0; i < step.size(); ++i) {
+            if (!ss[i] || !step[i].prompt) continue;
+            any = true;
+            int64_t tok = 0;
+            for (size_t gi = 0; gi < g_.size(); ++gi) {
+                if (g_[gi].all) continue;
+                const int64_t n = (int64_t)kv0.block_table(step[i].seq, g_[gi].g).size();
+                blocks[gi] += n;
+                tok = std::max<int64_t>(tok, n * g_[gi].bs);
+            }
+            need += tok;
+        }
+        for (size_t gi = 0; gi < g_.size(); ++gi)
+            if (!g_[gi].all && blocks[gi] > live_slots(g_[gi])) over = true;
+        if (any) ++st_.psr_need_steps;
+        if (over) ++st_.psr_over;
+        st_.psr_need_max = std::max(st_.psr_need_max, need);
+        static constexpr int64_t kNeedAt[5] = { 524288, 1048576, 1572864, 2097152, 3145728 };
+        for (int j = 0; j < 5; ++j) st_.psr_need_over[j] += need > kNeedAt[j];
     }
     /* 4. mandatory: a sequence with prompt rows reads its whole history this pass, in place unless resident */
     for (size_t i = 0; i < step.size(); ++i) {
@@ -473,6 +514,14 @@ int KvramResidency::plan_step(KVManager& kv0, const std::vector<KvramEntry>& ste
              * a preemption -- clamps it): never the group's epoch, which would re-walk every long table after any
              * eviction. A block it shares with an evicted owner is then read in place until its next prompt step. */
             int64_t wm = std::min<int64_t>(s.wm[gi], n);
+            if (psr_) {   /* lever PSR: no decode promotion; what its prompt steps left resident stays, the rest reads in place */
+                if (n > wm) {
+                    ++st_.psr_dec_skipped;
+                    host = true;
+                }
+                s.wm[gi] = wm;
+                continue;
+            }
             if (n > wm && (n - wm >= k.tail_blocks || wm == 0))
                 wm = promote_walk(gi, s, t, wm, false, false, &budget, keep, in_step, out);
             s.wm[gi] = wm;
@@ -496,6 +545,7 @@ void KvramResidency::ix_release(size_t gi, S& s, size_t from) {
         int32_t& r = g.readers[(size_t)sl];
         if (r <= 0) { r = 0; continue; }   /* never: every pin is released once */
         if (--r > 0) continue;
+        --st_.ix_pinned_now;
         if (g.blk_of[(size_t)sl] >= 0) g.idle.push_back(sl);   /* resident, unpinned: reusable, oldest release first */
         else free_push(g, sl);                                 /* its block was freed while pinned: nothing in it */
     }
@@ -580,6 +630,7 @@ bool KvramResidency::ix_walk(size_t gi, S& s, const std::vector<int32_t>& table,
             ++st_.ix_promoted;
             st_.ix_promoted_bytes += g.block_bytes;
         }
+        if (g.readers[(size_t)sl] == 0 && ++st_.ix_pinned_now > st_.ix_pinned_max) st_.ix_pinned_max = st_.ix_pinned_now;
         ++g.readers[(size_t)sl];
         cv.emplace_back(b, sl);
     }
@@ -593,6 +644,13 @@ int32_t KvramResidency::slot_of(int32_t g, int32_t b) const {
 }
 
 std::string KvramResidency::check() const {
+    {   /* the pinned-slot count the sizing stat keeps */
+        int64_t pinned = 0;
+        for (const G& g : g_)
+            if (g.all) for (const int32_t r : g.readers) pinned += r > 0;
+        if (pinned != st_.ix_pinned_now)
+            return fmt("kvix: %lld strict slots pinned, the count says %lld", (long long)pinned, (long long)st_.ix_pinned_now);
+    }
     for (size_t gi = 0; gi < g_.size(); ++gi) {
         const G& g = g_[gi];
         if (!g.all) continue;
@@ -723,7 +781,18 @@ std::string KvramResidency::stats_text() const {
                         "by a prompt (tp8 loop D138)",
                         (long long)lend_tok_, (long long)st_.lend_max_tokens, (long long)lend_ceiling(), (long long)st_.lend_sets,
                         (long long)st_.lend_reclaims)
-                  : std::string()) + kvix;
+                  : std::string()) +
+           (psr_ ? fmt("; lever PSR (prompt steps only): the largest step's mandatory need %lld tokens, %lld of %lld such steps "
+                       "past a group's slots (steps whose need passed 512k / 1M / 1.5M / 2M / 3M tokens: %lld / %lld / %lld / %lld / %lld); "
+                       "victims %lld whose prompt was done, %lld still prefilling; decode walks not taken %lld",
+                       (long long)st_.psr_need_max, (long long)st_.psr_over, (long long)st_.psr_need_steps,
+                       (long long)st_.psr_need_over[0], (long long)st_.psr_need_over[1], (long long)st_.psr_need_over[2],
+                       (long long)st_.psr_need_over[3], (long long)st_.psr_need_over[4],
+                       (long long)st_.psr_victims_done, (long long)st_.psr_victims_pf, (long long)st_.psr_dec_skipped) +
+                       (any_all_ ? fmt("; KVIX strict slots pinned at most %lld of %lld", (long long)st_.ix_pinned_max,
+                                       (long long)st_.ix_slots)
+                                 : std::string())
+                 : std::string()) + kvix;
 }
 
 }  /* namespace rad */

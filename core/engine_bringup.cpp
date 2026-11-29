@@ -6539,10 +6539,12 @@ int Engine::kvram_configure() {
     if (!pp_follower()) kvram_.configure(ranks_[0]->kv, lend);
     else if (lend) kvram_.configure(ranks_[0]->kv, true, /*follow=*/true);
     RAD_INFO("kvram: %lld host-backed layer stripes over %zu rank(s), %s of pinned host mirror (%s a rank), read by %s; "
-             "slot share %d %%%s, tail batches of %lld blocks, decode promotions %s a step%s%s",
+             "slot share %d %%%s, tail batches of %lld blocks, decode promotions %s%s%s",
              (long long)layers, ranks_.size(), humanb(host).c_str(), humanb(ranks_.empty() ? 0 : host / (int64_t)ranks_.size()).c_str(),
              names.c_str(), k.slot_pct, k.slot_tokens > 0 ? fmt(" (slot tokens %lld given)", (long long)k.slot_tokens).c_str() : "",
-             (long long)k.tail_blocks, humanb(k.dec_bytes).c_str(),
+             (long long)k.tail_blocks,
+             k.psr ? "off (lever PSR, RADIANCE_KVRAM_PSR=1: the slot cache serves prompt steps only, decode rows read the rest in "
+                     "place)" : (humanb(k.dec_bytes) + " a step").c_str(),
              k.verify_every > 0 ? fmt(", verify every %lld steps", (long long)k.verify_every).c_str() : "",
              k.test_mut ? fmt(", TEST MUTATION %d", k.test_mut).c_str() : "");
     return RAD_OK;
