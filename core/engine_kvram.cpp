@@ -234,6 +234,17 @@ void Engine::kvram_pair_lend_tick() {
 
 int Engine::kvram_slot_agree(int64_t* tokens, int64_t* ix_tokens) {
     if (!pp_link_) return RAD_OK;
+    if (cfg_.pp_chain()) {   /* P3; P3K (29.11.): KVIX's strict-class cache agreed over every link too, on every stage or none */
+        RAD_TRY(pp_agree_min(net::kKvramCap, "kvram slot tokens", tokens, "KVRAM slot cache"));
+        if (!ix_tokens) return RAD_OK;
+        const int64_t ix_mine = *ix_tokens;   /* -1: this stage declares no strict class */
+        int64_t ix = ix_mine;
+        RAD_TRY(pp_agree_min(net::kKvramCap, "kvix slot tokens", &ix, "KVIX slot cache"));
+        /* the least of every stage's: a stage without the class (-1) next to one with it shows as a smaller agreed value only when
+         * this stage has it; the class itself is compared in rendezvous 2 (the group facts carry ' kvix') */
+        *ix_tokens = ix_mine < 0 ? ix_mine : ix;
+        return RAD_OK;
+    }
     net::Facts f, theirs;
     f.add("kvram slot tokens", std::to_string(*tokens));
     /* KVIX: the strict class's slot cache beside it (-1 = this node has none); a peer without the key has none */

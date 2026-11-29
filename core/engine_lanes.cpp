@@ -314,8 +314,16 @@ int Engine::lanes_init(const std::vector<BatchBuilder::RankIO>& rio) {
      * that reads its switches back drops it instead of stopping on a value that differs */
     /* tp8 dev D4: under RADIANCE_PP_CTXSKIP_LANES=1 the ring is one region a lane (ctxskip_setup), so the skip is taken */
     if (!(ctxs_.ready && ctxs_.lanes > 1)) fn4::ctxskip_refuse_lanes();
-    /* Every lane's batch is its own set of recordings (Ctx::pass_key reads its slab's pointers). */
-    for (auto& rk : ranks_) rk->ctx.set_tape_lanes(n_lanes_);
+    /* Every lane's batch is its own set of recordings (Ctx::pass_key reads its slab's pointers). P3 round 2: a chain stage runs one
+     * pass a range of its own each lane step (the looped layout's gpu03 stages two), each its own recording, so it keeps the cap
+     * a lane for every range: the two-node node's recordings a lane, not half of them */
+    int tape_parts = 1;
+    if (cfg_.pp_chain() && pp_follower()) {
+        tape_parts = 0;
+        for (size_t j = 1; j + 1 < cfg_.pp_hops.size(); ++j) tape_parts += cfg_.pp_hops[j].node == cfg_.pp_rank;
+        tape_parts = std::max(1, tape_parts);
+    }
+    for (auto& rk : ranks_) rk->ctx.set_tape_lanes(n_lanes_ * tape_parts);
     /* lane l holds cards [l * S / N, (l + 1) * S / N) (Scheduler::init) */
     const int64_t per = (cfg_.max_seqs + n_lanes_ - 1) / n_lanes_, least = cfg_.max_seqs / n_lanes_;
     RAD_INFO("two-node pipeline: %d lanes, each a scheduler with its own step slab on every card and at most %lld "
@@ -1891,7 +1899,15 @@ int Engine::step_loop_lanes() {
     int64_t lsp_both = 0;   /* BG steps whose segments began while another ring's were in flight */
     /* tp8 loop P28 (RADIANCE_PP_BAND=1, the leader): fresh BG steps run as band passes of the plugin's band */
     pp_band_on_ = false;
-    if (const char* bv = std::getenv("RADIANCE_PP_BAND"); bv && !std::strcmp(bv, "1")) {
+    /* P3K (29.11.2026): a --pp-stages chain's stages run no band / tail band / reverse band pass (chain_loop refuses one by name and
+     * the chain goes down), while the leader's plugin still declares them from the two-node env (RADIANCE_DS41_PP_*BAND on W(h, t)):
+     * the leader of a chain takes none of the three, whatever the env says (said once) */
+    if (cfg_.pp_chain() && pp_leader())
+        for (const char* e : { "RADIANCE_PP_BAND", "RADIANCE_PP_TAIL_BAND", "RADIANCE_PP_RBAND_EVERY" })
+            if (const char* v = std::getenv(e); v && *v && std::strcmp(v, "0"))
+                RAD_WARN("pipeline chain (P3K): %s=%s is not taken by a chain's leader -- the stages run no band / tail band / reverse "
+                         "pass (their loop refuses one): every step runs the stages' plain ranges", e, v);
+    if (const char* bv = std::getenv("RADIANCE_PP_BAND"); bv && !std::strcmp(bv, "1") && !cfg_.pp_chain()) {
         if (pp_band_k() > 0 && lanes_.bg_lane() >= 0) {
             pp_band_on_ = true;
             /* a newcomer's step, not a cold prompt's chunk (those are the cold cells' and run SP: RADIANCE_DS41_SPHC) */
@@ -1926,7 +1942,7 @@ int Engine::step_loop_lanes() {
         const long x = std::strtol(v, nullptr, 10);
         return (x >= 1 && x <= 6) || (x > 1024 && x <= 4 + 1024 * 63 && (x & 1023) == 4);   /* tp8 loop D51: 5; P170: 6 */
     };
-    if (const char* tv = std::getenv("RADIANCE_PP_TAIL_BAND"); tband_env_ok(tv)) {
+    if (const char* tv = std::getenv("RADIANCE_PP_TAIL_BAND"); tband_env_ok(tv) && !cfg_.pp_chain()) {   /* P3K: not on a chain */
         pp_tband_start_ = std::atoi(tv);   /* tp8 loop D39b: 2 = the later chunks of an all-band prompt too; D46: 3 = + decode lanes */
         if (pp_tail_band_k() > 0 && lanes_.bg_lane() >= 0 && !pp_band_on_) {
             pp_tband_on_ = true;
@@ -1989,7 +2005,7 @@ int Engine::step_loop_lanes() {
     pp_rband_start_ = 0;
     pp_rband_n_ = pp_rband_rows_ = pp_rband_unclean_ = pp_rband_end_ = pp_rkeys_n_ = 0;
     pp_rband_seq_.clear();
-    if (const char* rv = std::getenv("RADIANCE_PP_RBAND_EVERY"); rv && *rv) {
+    if (const char* rv = std::getenv("RADIANCE_PP_RBAND_EVERY"); rv && *rv && !cfg_.pp_chain()) {   /* P3K: not on a chain */
         const int v = std::atoi(rv);
         if (v < 0 || v > 511 || ((v & 15) == 0 && v != 0)) {
             RAD_WARN("two-node pipeline: RADIANCE_PP_RBAND_EVERY=%s is not taken: 0 .. 511 with p = v & 15 >= 1 (tp8 loop P41)", rv);

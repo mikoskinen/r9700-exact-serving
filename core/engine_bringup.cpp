@@ -70,6 +70,15 @@ using IqrGpuRelayout = int (*)(const void*, void*, int64_t, int64_t, uint32_t, u
 
 namespace rad {
 
+/* P3K (29.11.2026): RADIANCE_HOST_BUDGET_ONLY=1 on the host backend with RADIANCE_HOST_DEVICES -- a start that prices the card budget
+ * only (Engine::plan stops after the report; the kernel holes are said, not refused). Never on a card. */
+static bool host_budget_only() {
+    const char* v = std::getenv("RADIANCE_HOST_BUDGET_ONLY");
+    const char* d = std::getenv("RADIANCE_HOST_DEVICES");
+    return v && !std::strcmp(v, "1") && d && *d && device_is_host();
+}
+
+
 /* ================================================================== the miss report */
 /* What did not resolve, in three classes reported differently:
  *
@@ -1832,8 +1841,12 @@ int Engine::declare() {
          * one, and that step would fail at issue and stop the engine. --debug-graph serves nothing,
          * so it continues to print the graph and reports the holes in its exit status
          * (Engine::dump). */
+        /* P3K (29.11.2026, workstation only): RADIANCE_HOST_BUDGET_ONLY=1 on the host backend -- a start that only prices the card budget
+         * (the stage layouts of a chain on fake devices of a card's size): the holes are said, not refused, and the start stops right
+         * after the VRAM budget report (Engine::plan). Never on a card: device_is_host() and RADIANCE_HOST_DEVICES both required. */
+        const bool budget_only = host_budget_only();
         for (const MissReport& m : rep)
-            if (!m.device.empty() && !cfg_.debug_graph) {
+            if (!m.device.empty() && !cfg_.debug_graph && !budget_only) {
                 if (m.lossy_wire)
                     RAD_ERR("the band(s) above include the lossy wire --tp-wire wht6 asks for, "
                             "which the loaded kernel libraries do not implement at --tp %d; "
@@ -3003,11 +3016,19 @@ int Engine::plan() {
         VramBudget vb;
         RAD_TRY(vram_budget_resolve(cfg_, facts, &vb));
         kvp_claimable_ = vb.capacity > 0 ? vb.claimable : -1;   /* tp8 loop F66 (lever KVP) */
+        /* P3 round 2b (the dry check's finding 20:48): what this node allocates a card after plan(), held at the COLOC marker */
+        coloc_later_ = std::max<int64_t>(0, vb.arena + vb.stage + vb.staging + vb.queues + vb.prefetch + vb.drift);
         if (!vb.report.empty()) RAD_INFO("%s", vb.report.c_str());
         decide("vram split",
                fmt("weights %s (experts %s of it), KV cache %s, a card", humanb(vb.weights).c_str(),
                    humanb(vb.experts).c_str(), humanb(vb.kv).c_str()),
                vb.report);
+        if (host_budget_only()) {   /* P3K: the price only (see the holes' rule above) */
+            RAD_INFO("RADIANCE_HOST_BUDGET_ONLY=1 (host backend): the budget above is this start's whole job -- stopping before any pool "
+                     "is allocated (experts %lld B, KV %lld B, arena %lld B, prefill staging %lld B a card)", (long long)vb.experts,
+                     (long long)vb.kv, (long long)vb.arena, (long long)vb.stage);
+            return RAD_E_STATE;
+        }
         /* The staging region the budget took from the experts, placed above every planned buffer:
          * the arena top that smaller levels lend. */
         if (vb.stage > 0)
@@ -5602,12 +5623,15 @@ int Engine::start() {
                rows.empty() ? std::string() : "attention:\n" + rows);
     }
 
+    RAD_TRY(pp_coloc_wait());   /* P3 round 2: a stage that shares its cards sizes after the stages named first */
     RAD_TRY(plan());
     vram_trace("planned (pools allocated)");
+    pp_coloc_mark();
     RAD_TRY(load_weights());
     vram_trace("weights loaded");
     RAD_TRY(configure_kv());
     vram_trace("KV configured");
+    pp_coloc_release();   /* P3 round 2b: the later terms' hold goes right before they are allocated */
 
     for (auto& r : ranks_) {
         LogRank lr(r->index);

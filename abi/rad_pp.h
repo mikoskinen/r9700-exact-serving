@@ -336,6 +336,54 @@ static inline void rad_pp_declare_kv_copy(int32_t group, int32_t slot, int32_t l
     if (rad_pp_kv_copy) rad_pp_kv_copy(group, slot, layer);
 }
 
+/* P3 (twelve cards, 26.11.2026; --pp-stages): a pipeline of up to RAD_PP_MAX_NODES nodes whose stages each hold one or
+ * more layer ranges. A lane step runs its layers in order, so its HOPS are every stage's ranges sorted by their first
+ * layer: hop 0 is the leader's head [0, h), the last hop the leader's tail [t, n), every hop between a range of a
+ * follower stage (rank >= 1), which may hold several ranges (a "looped" stage: e.g. 7:14 and 21:28, visited twice a lane
+ * step). Crossing j (j = 1 .. n_hops - 1) carries hop j - 1's output into hop j's first layer lo[j], from node[j - 1] to
+ * node[j]. The leader sees W(h, t) as on two nodes (RadPpInfo cut_h / cut_t, rings X1 / X2: its crossings 1 and
+ * n_hops - 1). A follower stage issues each of its ranges as a RAD_PP_PART_SEG pass [seg_l0, seg_l1) inside one range
+ * (the whole range, or a segment of it at a boundary the plugin declared); RadPpInfo.ring[RAD_PP_X1] is then the ring of
+ * the crossing INTO that range (read where seg_l0 is the range's first layer) and ring[RAD_PP_X2] the ring of the
+ * crossing OUT of it (written where seg_l1 is the range's end). An engine before P3, or a two-node start by --pp-cut,
+ * answers no chain (n_hops 0). */
+#define RAD_PP_MAX_NODES 4
+#define RAD_PP_MAX_HOPS  16
+typedef struct RadPpChain {
+    int32_t n_hops;                   /* 0: no chain (one machine, or two nodes by --pp-cut: W(cut_h, cut_t)) */
+    int32_t node[RAD_PP_MAX_HOPS];    /* the stage (node rank) of each hop */
+    int32_t lo[RAD_PP_MAX_HOPS];      /* each hop's layers [lo, hi) */
+    int32_t hi[RAD_PP_MAX_HOPS];
+} RadPpChain;
+
+/* Exported by an engine that knows P3's chains; fills `out` (n_hops 0 when there is none) and returns 0. Weak. */
+#if defined(__GNUC__)
+__attribute__((weak))
+#endif
+int rad_pp_chain(RadPpChain* out);
+
+static inline RadPpChain rad_pp_query_chain(void) {
+    RadPpChain c;
+    unsigned i;
+    for (i = 0; i < sizeof c; ++i) ((unsigned char*)&c)[i] = 0;
+    if (rad_pp_chain && rad_pp_chain(&c) != 0) c.n_hops = 0;
+    if (c.n_hops < 0 || c.n_hops > RAD_PP_MAX_HOPS) c.n_hops = 0;
+    return c;
+}
+
+/* P3: a follower stage of a chain names, at declare (every rank, every sizing declare; the largest wins), each crossing it
+ * takes part in by the layer it enters (`at` = lo of the receiving hop): its bytes a row and parts, as rad_pp_crossing
+ * does for X1 / X2. The core sizes that crossing's rings by it and the second rendezvous compares the two ends of each.
+ * Weak. */
+#if defined(__GNUC__)
+__attribute__((weak))
+#endif
+void rad_pp_crossing_at(int at, int64_t row_bytes, int parts);
+
+static inline void rad_pp_declare_crossing_at(int at, int64_t row_bytes, int parts) {
+    if (rad_pp_crossing_at) rad_pp_crossing_at(at, row_bytes, parts);
+}
+
 /* The node's pipeline as the plugin should act on it: nodes 1 when the engine has no pipeline or
  * predates it. */
 static inline RadPpInfo rad_pp_query(void) {

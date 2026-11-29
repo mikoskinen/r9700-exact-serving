@@ -1440,6 +1440,18 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     }
     /* A read-ahead beside a host gather stops with its kernel (runtime/rowprefetch.h). */
     if (rowpf_beside_) row_prefetch_done();
+    /* P3 round 2, host tests only: RADIANCE_HOST_TEST_OP_US=N -- on the host backend every op takes N us more on its rank's thread
+     * (the card time of a pass, which the tiny test models do not take), so a chain's stages show a card-bound overlap */
+    static const int64_t test_op_ns = [] {
+        const char* v = std::getenv("RADIANCE_HOST_TEST_OP_US");
+        if (!v || !*v || std::strcmp(device_backend_name(), "host")) return (int64_t)0;
+        return std::max<int64_t>(0, std::atoll(v)) * 1000;
+    }();
+    if (test_op_ns > 0) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds(test_op_ns);
+        while (std::chrono::steady_clock::now() < until) {
+        }
+    }
     if (hold) {
         /* Always released, by a barrier unless the launch ended the hold itself
          * (RAD_LINK_ENDED); otherwise a list waiting on the hold never ends. */

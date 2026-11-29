@@ -674,7 +674,9 @@ private:
     /* tp8 S6: the step's checkpoint restores (before the pass) and saves (after it) for the follower's
      * own state groups (the prefix cache's snapshots), and the KV-copy check (RADIANCE_PP_KV_CHECK). */
     int  pp_ck_list(std::vector<int32_t>* out, int lane = 0);
-    int  pp_ck_apply(const int32_t* q, int32_t n, bool save);
+    /* P3 round 2 (review F1): `rows` = a save of only those layer rows of every group (KVManager's P70 row parts; null = the whole
+     * save), `whole` = false for a part save before the frame's last one (no CONV patch, not counted as a save) */
+    int  pp_ck_apply(const int32_t* q, int32_t n, bool save, const KVManager::RowParts* rows = nullptr, bool whole = true);
     /* ---- KVRAM (core/kvram): the leader's / one process's residency for the host-backed groups. kvram_step(lane)
      * runs beside restore_checkpoints: plans the lane's step (rank 0's tables, under the scheduler's lock), issues the
      * records on every rank's stream before the pass and keeps them for the lane's frame (pp_ck_list kind 2, which the
@@ -834,9 +836,70 @@ private:
     bool pp_kv_check_defer_ = false;
     /* Robustness 5: SIGTERM / SIGINT reached a follower (serve() installs the handler there). */
     bool pp_stop_requested() const;
-    bool pp_on() const { return cfg_.pp_nodes == 2; }
-    bool pp_leader() const { return cfg_.pp_nodes == 2 && cfg_.pp_rank == 0; }
-    bool pp_follower() const { return cfg_.pp_nodes == 2 && cfg_.pp_rank == 1; }
+    /* P3 (--pp-stages): 2..RAD_PP_MAX_NODES nodes; every rank > 0 is a follower stage (its loop: chain_loop on a chain) */
+    bool pp_on() const { return cfg_.pp_nodes >= 2; }
+    bool pp_leader() const { return cfg_.pp_nodes >= 2 && cfg_.pp_rank == 0; }
+    bool pp_follower() const { return cfg_.pp_nodes >= 2 && cfg_.pp_rank != 0; }
+    bool pp_chain() const { return cfg_.pp_nodes >= 2 && cfg_.pp_chain(); }
+    /* ---- P3 (twelve cards, 26.11.2026; --pp-stages, abi/rad_pp.h RadPpChain): the chain of hops, its crossings, a link to
+     * every other node (a mesh: the leader's control frames reach every stage directly; the crossings ride the link between
+     * their two nodes). Empty on one machine and on --pp-cut's two nodes. */
+    struct PpXing {                 /* crossing j (1 .. hops - 1): hop j - 1's node -> hop j's node, into layer `at` */
+        int j = 0, at = 0, from = 0, to = 0;
+        int peer = -1;              /* the other node, -1 when this node is neither end */
+        int local = 0;              /* its index among the crossings of the link between its two nodes */
+        int64_t row_bytes = 0;      /* the plugin's rad_pp_crossing_at (the leader's: X1 / X2) */
+        int parts = 0;
+        int64_t cap = 0;            /* the ring's payload capacity */
+        RadPpRing* ring[RAD_PP_MAX_LANES] = {};   /* this node's ring of it a lane (send or receive), null where not an end */
+    };
+    std::vector<PpXing> pp_xing_;   /* by j - 1 */
+    struct PpPeer {
+        int peer = -1;
+        net::NodeLink* link = nullptr;            /* pp_link_ (the leader's link to its first follower, a follower's to the leader) or own */
+        std::unique_ptr<net::NodeLink> own;
+        std::vector<int> xing;                    /* pp_xing_ indices it carries, in chain order (its local indices) */
+        std::vector<RadPpRing*> send, recv;       /* by ring id lane * pp_link_k_ + local */
+    };
+    std::vector<PpPeer> pp_peers_;  /* one a other node, by its rank */
+    int  pp_link_k_ = RAD_PP_N_RINGS;   /* ring ids a lane on every link: the most crossings any link carries (>= 2) */
+    /* P3 round 2 (RADIANCE_PP_CHAIN_LINK=shm, two follower stages on one host): the receiver's ring files in
+     * RADIANCE_PP_CHAIN_SHM_DIR, named by its nonce (rendezvous 2's own fact 'shm rings'); unlinked once every link is ready */
+    uint64_t pp_shm_nonce_ = 0;
+    std::string pp_shm_dir_;
+    std::vector<std::string> pp_shm_files_;
+    int  pp_chain_link_mode(int peer) const;   /* the data path to `peer`: 0 kernel TCP, 1 verbs, 2 a shared ring (P3 round 2) */
+    /* P3 round 2 (the dry check's finding 19:55): stages sharing cards size their VRAM one after another -- RADIANCE_PP_COLOC_DIR (a
+     * directory both see) + RADIANCE_PP_COLOC_AFTER=k[,k..] (the stages that size first): before its budget's reading a stage
+     * waits for theirs to have allocated their pools (a marker each writes in the directory after plan()) */
+    int  pp_coloc_wait();
+    void pp_coloc_mark();
+    void pp_coloc_unmark();
+    /* the dry check's finding 20:48: everything this stage allocates on its cards after plan() -- the budget's fixed terms (arena
+     * + its stage, the step slabs / staging incl. the lazy tier copies, queues, prefetch, drift) -- is held as one block a card
+     * from before the marker until configure_kv is done, so a stage that sizes after the marker sees it as taken */
+    int64_t coloc_later_ = 0;
+    std::vector<void*> coloc_hold_;
+    int64_t coloc_dev_at_mark_ = -1;
+    void pp_coloc_release();
+    int  pp_coloc_check();   /* at ready: this process's card bytes now against at the marker (RADIANCE_PP_COLOC_STRICT=1: over = refuse) */
+    /* review round 2 R2-C: the run's id -- the leader's nonce, sent in its rendezvous-1 facts ('run nonce', node-own): the COLOC
+     * markers are named by it (per chain, per run) */
+    uint64_t pp_run_nonce_ = 0;
+    /* review round 2 R2-B: the ring files this node made, each held open under LOCK_SH for the process's life, so a start's sweep
+     * (pp_shm_sweep) removes only the files of a process that is gone */
+    std::vector<int> pp_shm_fds_;
+    void pp_shm_sweep(const std::string& dir);
+    int  pp_chain_map_peer(PpPeer& P, const std::string* fact);   /* a shared link: map the peer's ring files as this node's send rings */
+    PpPeer* pp_peer_of(int node);
+    int  pp_chain_check();          /* pp_check's part for a chain */
+    int  pp_chain_connect(const void* facts);   /* pp_connect's mesh and rendezvous 1 */
+    int  pp_chain_rings();          /* pp_serve_setup's first part: the crossings and their rings */
+    int  pp_chain_setup();          /* pp_serve_setup's rest: rendezvous 2, data paths, start, ready */
+    std::map<uint64_t, std::vector<std::pair<int, std::string>>> pp_ans_multi_;   /* P3: every stage's answer to an ask (pp_ans_mu_) */
+    int  pp_agree_min(uint16_t kind, const char* key, int64_t* value, const char* what);   /* every link: the least */
+    int  chain_loop();              /* a follower stage of a chain: its ranges as passes, issued when their input landed */
+    int64_t pp_chain_lanes_shipped_ = 0;
     /* The options a two-node node refuses or changes, before the devices are opened. */
     int  pp_check();
     /* The link and the first rendezvous, after the plugins load and before declare. */
@@ -1060,6 +1123,15 @@ private:
     void pp_ash_apply();
     int pp_ash_on_ = -1;
     void pp_split_note();
+    /* P3 round 2: the async paths on a chain stage -- this node's send / receive rings whatever the form (two nodes: the X1 / X2
+     * arrays; a chain stage: every crossing it sends / receives, every lane), the largest of its crossings in one direction (the
+     * staging buffers' size), and the send-side words written into its send rings (a shared ring's sender maps it only after
+     * rendezvous 2, so a chain stage writes them again then) */
+    std::vector<RadPpRing*> pp_my_rings(bool sends) const;
+    bool pp_dir_max(bool sends, int64_t* row_bytes, int* parts) const;
+    void pp_async_fill_sends();
+    std::vector<void*> pp_ash_stage_;
+    int64_t pp_ash_stage_bytes_ = 0, pp_stage_dev_bytes_ = 0;
     /* Issue the copy of the step's sampled ids to the host, then wait for and interpret them.
      * Split so the copy is issued before draft passes overwrite the ids. With `fence` the copy
      * records tok_end_, so the wait for the ids skips the passes (StepOut::early). */
