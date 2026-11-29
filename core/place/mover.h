@@ -987,6 +987,17 @@ public:
     MoverStats stats() const { return stats_.snapshot(); }
     std::string report() const;
 
+    /* dev1129 XPF (lever XKP, fn4 xpf_klist): the flags a copy list of `path` (fn4::kXpfKlistStage / Swap / Heat) goes out with
+     * now -- RAD_COPY_YIELD as always, + RAD_COPY_KERNEL | RAD_COPY_KWG(W) where the switch names the path (the core's gated
+     * link-copy kernels instead of the SDMA queue; the same bytes in the same order). Counts the list and its bytes for the stop
+     * line. Read at every list, so an in-process flip takes the next list. */
+    unsigned xkp_flags(int path, const RadCopySeg* segs, int n);
+    /* RADIANCE_XPF_KPRIO=1 at start: the mover's transfer streams at high queue priority (1), else 0 = today. */
+    static int xkp_prio();
+    /* What went as kernels by path (index 0 stager, 1 swaps, 2 heat): lists and bytes; for the stop line and the tests. */
+    uint64_t xkp_lists(int k) const { return k >= 0 && k < 3 ? (uint64_t)xkp_lists_[k] : 0; }
+    uint64_t xkp_bytes(int k) const { return k >= 0 && k < 3 ? (uint64_t)xkp_bytes_[k] : 0; }
+
     /* ds41-lf: each lender's occupancy, fills and drops (LentStats), readable from the HTTP thread. */
     LentStats lent_stats() const { return lent_.snapshot(); }
     /* Lever LF (fn4 place_lf): true ranks fill()'s candidates -- the units that go into free lent slots, at a
@@ -1107,6 +1118,8 @@ private:
     MoverConfig    cfg_;
     Residency      res_;
     MoverCounters  stats_;
+    /* lever XKP (dev1129 XPF): copy lists and bytes that went as link-copy kernels, by path (stager, swaps, heat) */
+    Relaxed<uint64_t> xkp_lists_[3], xkp_bytes_[3];
     /* The file tier's on-read relayout (set_file_relayout): one host input per thread, which
      * holds a weight's container planes for the relayout to read. */
     struct RelayIn {

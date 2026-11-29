@@ -6,6 +6,7 @@
  */
 #include "mover.h"
 #include "../device/device.h"
+#include "../runtime/fn4_switch.h"   /* dev1129 XPF lever XKP: fn4 xpf_klist, read at every copy list */
 
 #include <algorithm>
 #include <atomic>
@@ -494,7 +495,13 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
     victims_.assign(plan.classes.size(), VictimRank{});
 
     /* ---- streams, events, move records ------------------------------------------------------ */
-    RAD_TRY(rad_stream_create(&mover_, /*high_priority=*/0));
+    RAD_TRY(rad_stream_create(&mover_, /*high_priority=*/xkp_prio()));
+    if (xkp_prio()) RAD_INFO("mover: RADIANCE_XPF_KPRIO=1 (lever XKP, dev1129 XPF): the mover's transfer streams run at HIGH queue "
+                             "priority, so their link-copy kernels take the next free slot beside busy compute");
+    if (fn4::xpf_klist() != 0)
+        RAD_INFO("mover: lever XKP (fn4 xpf_klist %d at start, RADIANCE_XPF_KLIST): copy lists of paths %d (1 stager, 2 PRB / FSB swaps, "
+                 "4 heat moves) go as gated link-copy kernels, %d workgroup(s) a copy; the rest on the SDMA queue",
+                 fn4::xpf_klist(), fn4::xpf_klist_paths(fn4::xpf_klist()), fn4::xpf_klist_wg(fn4::xpf_klist()));
     /* Every event here is local: they order the mover's queue against this card's compute queue
      * and tell the host when a slot is free, and the host never reads the ordered bytes through
      * them. A copy out to host memory carries system scope on its own packets. */
@@ -810,8 +817,8 @@ int Mover::stage_units(const std::vector<int32_t>& units, const StageSpan* spans
         stats_.h2d_bytes += (uint64_t)p.bytes;
         stats_.staged_bytes += (uint64_t)p.bytes;
     }
-    RAD_TRY(rad_memcpy_list_async(stage_segs_.data(), (int)stage_segs_.size(), RAD_COPY_YIELD,
-                                  mover_));
+    RAD_TRY(rad_memcpy_list_async(stage_segs_.data(), (int)stage_segs_.size(),
+                                  xkp_flags(fn4::kXpfKlistStage, stage_segs_.data(), (int)stage_segs_.size()), mover_));
     RAD_TRY(rad_event_record(done, mover_));
     for (const StagePick& p : stage_picks_) {
         if (!p.dst) continue;
@@ -2772,7 +2779,7 @@ int Mover::prb_flush_deferred(int why) {
     res_.pfr_pending(false);   /* first: the records below must not re-enter the run phase's flush */
     RadStream xs = mover_;
     if (prb_own_) {
-        if (!prb_stream_) RAD_TRY(rad_stream_create(&prb_stream_, /*high_priority=*/0));
+        if (!prb_stream_) RAD_TRY(rad_stream_create(&prb_stream_, /*high_priority=*/xkp_prio()));
         xs = prb_stream_;
         if (prb_end_live_) RAD_TRY(rad_event_wait(xs, prb_end_));
     }
@@ -2786,7 +2793,9 @@ int Mover::prb_flush_deferred(int why) {
     if (timed && !prb_tg_ && rad_event_create_local(&prb_tg_) < 0) prb_tg_ = nullptr;
     prb_tg_live_ = timed && prb_tg_ && rad_event_record(prb_tg_, compute_) >= 0;
     for (PrbPendList& pl : prb_pend_) {
-        if (!pl.segs.empty()) RAD_TRY(rad_memcpy_list_async(pl.segs.data(), (int)pl.segs.size(), RAD_COPY_YIELD, xs));
+        if (!pl.segs.empty())
+            RAD_TRY(rad_memcpy_list_async(pl.segs.data(), (int)pl.segs.size(),
+                                          xkp_flags(fn4::kXpfKlistSwap, pl.segs.data(), (int)pl.segs.size()), xs));
         PrbLayerEv& ev = prb_ev_[pl.ev];
         RAD_TRY(rad_event_record(ev.ev, xs));
         res_.stable_record(ev.ev);   /* lever PWD: the serial moves, every lane's wait memo empties */
@@ -2847,7 +2856,7 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
     RadStream xs = mover_;
     if (!defer) {   /* lever PFR: a deferred swap takes its stream, gate and marks in prb_flush_deferred */
     if (prb_own_) {
-        if (!prb_stream_) RAD_TRY(rad_stream_create(&prb_stream_, /*high_priority=*/0));
+        if (!prb_stream_) RAD_TRY(rad_stream_create(&prb_stream_, /*high_priority=*/xkp_prio()));
         xs = prb_stream_;
         if (prb_end_live_) RAD_TRY(rad_event_wait(xs, prb_end_));
     }
@@ -2884,7 +2893,7 @@ int Mover::prompt_swap(const std::vector<int32_t>& in, const std::vector<int32_t
     int32_t cur = INT32_MIN;
     auto flush = [&]() -> int {
         if (group.empty()) return RAD_OK;
-        if (!defer) RAD_TRY(rad_memcpy_list_async(segs.data(), (int)segs.size(), RAD_COPY_YIELD, xs));
+        if (!defer) RAD_TRY(rad_memcpy_list_async(segs.data(), (int)segs.size(), xkp_flags(fn4::kXpfKlistSwap, segs.data(), (int)segs.size()), xs));
         PrbLayerEv* ev = nullptr;
         for (PrbLayerEv& e : prb_ev_)
             if (!e.live) { ev = &e; break; }
@@ -3048,7 +3057,7 @@ int Mover::fsb_swap(const std::vector<int32_t>& in, const std::vector<int32_t>& 
     int32_t cur = INT32_MIN;
     auto flush = [&]() -> int {
         if (group.empty()) return RAD_OK;
-        RAD_TRY(rad_memcpy_list_async(segs.data(), (int)segs.size(), RAD_COPY_YIELD, xs));
+        RAD_TRY(rad_memcpy_list_async(segs.data(), (int)segs.size(), xkp_flags(fn4::kXpfKlistSwap, segs.data(), (int)segs.size()), xs));
         FsbLayerEv* ev = nullptr;
         for (FsbLayerEv& e : fsb_ev_)
             if (!e.live) { ev = &e; break; }
@@ -3294,8 +3303,8 @@ void Mover::queue_move_copy(void* dst, const void* src, int64_t bytes, int rec) 
  * kernels. The list yields to the link's collectives, like the prefill stager's. */
 int Mover::flush_moves() {
     if (move_segs_.empty()) return RAD_OK;
-    int rc = rad_memcpy_list_async(move_segs_.data(), (int)move_segs_.size(), RAD_COPY_YIELD,
-                                   mover_);
+    int rc = rad_memcpy_list_async(move_segs_.data(), (int)move_segs_.size(),
+                                   xkp_flags(fn4::kXpfKlistHeat, move_segs_.data(), (int)move_segs_.size()), mover_);
     for (int32_t rec : move_recs_) {
         const int er = rad_event_record(moves_[(size_t)rec].ev, mover_);
         if (rc >= 0) rc = er;
@@ -3449,6 +3458,29 @@ int Mover::retire(HeatEngine* heat) {
     return RAD_OK;
 }
 
+/* lever XKP (dev1129 XPF): RADIANCE_XPF_KPRIO=1 at start (read once; anything else, or unset, is 0 = today) -- the mover's own
+ * transfer stream and lever PSS's PRB stream are made at HIGH queue priority, so a link-copy kernel on them (lever XKP / SDK) is
+ * dispatched ahead of the compute queues' waiting workgroups when a slot frees (device.h: a copy kernel beside busy kernels
+ * otherwise waits for a slot, 2.3 GB/s). The SDMA lists and every byte are unchanged; only which queue's packets go first. */
+int Mover::xkp_prio() {
+    static const int v = [] {
+        const char* e = std::getenv("RADIANCE_XPF_KPRIO");
+        return e && e[0] == '1' && !e[1] ? 1 : 0;
+    }();
+    return v;
+}
+
+unsigned Mover::xkp_flags(int path, const RadCopySeg* segs, int n) {
+    const int v = fn4::xpf_klist();
+    if (!(fn4::xpf_klist_paths(v) & path)) return RAD_COPY_YIELD;
+    int64_t b = 0;
+    for (int i = 0; i < n; ++i) b += segs[i].bytes;
+    const int k = path == fn4::kXpfKlistStage ? 0 : path == fn4::kXpfKlistSwap ? 1 : 2;
+    xkp_lists_[k] += 1;
+    xkp_bytes_[k] += (uint64_t)b;
+    return RAD_COPY_YIELD | RAD_COPY_KERNEL | RAD_COPY_KWG(fn4::xpf_klist_wg(v));
+}
+
 std::string Mover::report() const {
     const double gib = 1.0 / 1073741824.0;
     std::string s = fmt("mover: %llu dispatches, %llu promotions, %llu demotions, %llu staged "
@@ -3463,6 +3495,20 @@ std::string Mover::report() const {
              "slot; %llu slots quarantined\n",
              (unsigned long long)stats_.no_record, (unsigned long long)stats_.starved_slab,
              (unsigned long long)stats_.starved_pool, (unsigned long long)stats_.quarantined);
+    /* dev1129 XPF (lever XKP): printed only once the switch was set (fn4 xpf_klist != 0 now, or a list went as kernels), so an
+     * unset start's stop lines stay as they were. 8 (no path, W 2) is a log-only value: these two lines and nothing else. */
+    if (fn4::xpf_klist() != 0 || xkp_lists(0) + xkp_lists(1) + xkp_lists(2) > 0) {
+        s += fmt("  lever XKP (fn4 xpf_klist %d now: paths %d, %d workgroup(s) a copy): as link-copy kernels -- stager %llu lists "
+                 "%.2f GiB, PRB / FSB swaps %llu lists %.2f GiB, heat moves %llu lists %.2f GiB; the rest on the SDMA queue\n",
+                 fn4::xpf_klist(), fn4::xpf_klist_paths(fn4::xpf_klist()), fn4::xpf_klist_wg(fn4::xpf_klist()),
+                 (unsigned long long)xkp_lists(0), (double)xkp_bytes(0) * gib, (unsigned long long)xkp_lists(1),
+                 (double)xkp_bytes(1) * gib, (unsigned long long)xkp_lists(2), (double)xkp_bytes(2) * gib);
+        s += fmt("  prefill stager (lever XKP's reading): %llu layers, %llu units %.2f GiB staged in %llu copies (in h2d above), "
+                 "%llu units read in place for want of room\n",
+                 (unsigned long long)stats_.stage_layers, (unsigned long long)stats_.staged_units,
+                 (double)stats_.staged_bytes * gib, (unsigned long long)stats_.stage_copies,
+                 (unsigned long long)stats_.stage_overflow);
+    }
     if (qb_)   /* lever MQB: so a card run reads that it acted */
         s += fmt("  lever MQB: %llu quarantine records for %llu quarantined moves\n",
                  (unsigned long long)stats_.quarantine_points, (unsigned long long)stats_.quarantined);
