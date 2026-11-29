@@ -1973,6 +1973,10 @@ static rad_op fused(RadBuilder* b, const char* name, std::vector<RadParam> ps,
  * resolves it. Reads d.q, d.apos, m.cs_a (+ the rows' positions, raw), writes d.o. */
 static rad_op dqr_decl(RadBuilder* b, const Model& m, const std::vector<RadParam>& dap, rad_weight sinks) {
     const auto& d = m.dsp;
+    /* track small (29.11.2026, TP8 on one node): the op takes heads % 16 == 0 only (libr4d attn_dqr_body: its epilogue's loop
+     * runs whole waves; the row does not say it, the launch refuses); TP8 gives 64 / 8 = 8 heads a rank -> not declared, the
+     * stage keeps its own q_rope + attn_sparse_sink (the form DQR folds; rule A: DQR's bytes are that chain's) */
+    if (m.g.n_head % 16) return 0;
     std::vector<RadParam> ps = dap;
     ps.push_back(RAD_INT("rot", m.c.rope));
     ps.push_back(RAD_INT("off", m.c.head_dim - m.c.rope));
@@ -8086,7 +8090,9 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
      * head's, which is how the engine finds them; every rank declares them (the engine stages the draws on all). */
     if (ctx->draft_coupling) {
         const char* why = nullptr;
-        if (g.world < 2 || g.world > 4) why = "it runs over 2 .. 4 vocabulary shards (TP2 .. TP4)";
+        /* track small (29.11.2026): libr4d's step takes world <= 8 from ds41-small-lib 89b44461 (two gathered keys a lane at 5 .. 8);
+         * an older library refuses world > 4 at its row, so the steps do not resolve and SD is not declared (as before) */
+        if (g.world < 2 || g.world > 8) why = "it runs over 2 .. 8 vocabulary shards (TP2 .. TP8)";
         else if (d.block > RAD_MTP_COUPLE_MAX_ROUNDS) why = "the block is longer than the coupling's rounds";
         else if (!rad_op_declared(b, "dspark_walk_sample_step")) why = "no loaded kernel plugin serves dspark_walk_sample_step";
         if (!why) {
@@ -8438,6 +8444,8 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
             for (rad_op a : z.attn_q) { ++nz; nzq += a != 0; }
         const char* why = dsp_awm_env() <= 0 ? "lever DAW (RADIANCE_DS41_DSPARK_AWM) is off: the op takes the WMMA form only"
                           : m.w8d ? "the drafter's window is fp8 (RADIANCE_DS41_KVWIN_FP8): the op takes the bf16 window only"
+                          : g.n_head % 16 ? "a rank's heads are not a multiple of 16 (the op's epilogue takes whole waves; TP8: 8 heads a "
+                                            "rank): each stage keeps its q_rope + attn_sparse_sink"
                           : !rad_op_declared(b, "attn_sparse_sink_dqr") ? "no kernel library here declares attn_sparse_sink_dqr (libr4d before round 69)"
                           : nq != d.st.size() ? "attn_sparse_sink_dqr does not resolve at every stage" : nullptr;
         if (why) {   /* all stages or none: a pass issues one form */
