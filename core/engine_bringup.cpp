@@ -2854,15 +2854,21 @@ int Engine::plan() {
                     const int64_t rows = bgl ? (bgr > 0 && bgr < cfg_.max_seqs ? bgr : 0)
                                        : (l == 0 && !LaneSet::lane0_rows_env()) ? 0 : LaneSet::lane_rows(cards, lm, cfg_.max_seqs);
                     int64_t b = one;
-                    if (rows > 0 && rows < cfg_.max_seqs && (b = BatchBuilder::device_bytes(r->program, cfg_, kg, rows)) < 0)
+                    /* PRB track 29.11. lever LLP-T (RADIANCE_STEP_BT_LANE_TOKENS): the lane's slab at its own T too (unset: -1) */
+                    const int64_t lt = BatchBuilder::bt_lane_tokens_env(l);
+                    if (((rows > 0 && rows < cfg_.max_seqs) || lt >= 0) &&
+                        (b = BatchBuilder::device_bytes(r->program, cfg_, kg, rows, lt)) < 0)
                         return RAD_E_INVAL;
                     sum += b;
                 }
                 if (sum != one * nl && r->index == 0)
                     RAD_INFO("VRAM budget: the lanes' step slabs at their block-table rows (RADIANCE_PP_BG_ROWS %lld / RADIANCE_PP_LANE_ROWS "
-                             "%lld, tp8 loop D47): %.1f MiB a card for %d lanes instead of %.1f MiB, %.1f MiB a card freed",
+                             "%lld, tp8 loop D47): %.1f MiB a card for %d lanes instead of %.1f MiB, %.1f MiB a card freed%s",
                              (long long)bgr, (long long)lm, (double)sum / (1 << 20), nl, (double)(one * nl) / (1 << 20),
-                             (double)(one * nl - sum) / (1 << 20));
+                             (double)(one * nl - sum) / (1 << 20),
+                             std::getenv("RADIANCE_STEP_BT_LANE_TOKENS") && *std::getenv("RADIANCE_STEP_BT_LANE_TOKENS")
+                                 ? fmt("; lever LLP-T: each lane at its own T (RADIANCE_STEP_BT_LANE_TOKENS=%s)",
+                                       std::getenv("RADIANCE_STEP_BT_LANE_TOKENS")).c_str() : "");
                 f.staging = sum;
             }
             late_step_bytes_ = std::max(late_step_bytes_, f.staging);
@@ -4092,6 +4098,16 @@ int Engine::load_weights() {
         if (const char* e = std::getenv("RADIANCE_PP_PRB"); e && !std::strcmp(e, "1")) {
             mc.trunk_keep = true;
             mc.trunk_layers = r->program.meta.n_layers > 0 ? (int32_t)r->program.meta.n_layers : -1;
+            /* Lever PHK (PRB track dev1129 29.11.): RADIANCE_PP_PRB_KEEP_FROM=L (1 .. n_layers) -- host copies only for the resident
+             * units of layers >= L (MoverConfig::trunk_keep_from); unset / empty / 0 / not a whole number in range = every unit (today). */
+            if (const char* k = std::getenv("RADIANCE_PP_PRB_KEEP_FROM"); k && *k) {
+                char* end = nullptr;
+                const long v = std::strtol(k, &end, 10);
+                if (end && !*end && v >= 1 && (mc.trunk_layers < 0 || v <= mc.trunk_layers)) mc.trunk_keep_from = (int32_t)v;
+                else if (std::strcmp(k, "0") != 0 && r->index == 0)
+                    RAD_WARN("RADIANCE_PP_PRB_KEEP_FROM=%s is not a layer in 1 .. %d: lever PHK stays off (every unit keeps its host copy)",
+                             k, (int)mc.trunk_layers);
+            }
         }
         /* Lever DL: RADIANCE_DRAFT_LEND set at start (any value; it is the switch's start value)
          * declares the drafter's lend. Only a block drafter: its experts run in its query pass alone

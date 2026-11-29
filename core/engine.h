@@ -528,6 +528,12 @@ private:
     bool       pie_on_ = false;           /* the body is in from an idle entry, not yet adopted */
     const char* prb_copy_what_ = nullptr; /* the swap whose copy line is still to be read on rank 0 */
     struct PieAcc { int64_t enters = 0, adopted = 0, left = 0, topup_units = 0, copy_lines = 0, untimed = 0; double copy_ms = 0, copy_gib = 0; } pie_acc_;
+    /* Lever PLG (tp8 loop D203, DECODE round 147; core/place/prb_pie.h; fn4 pp_prb_x + 67108864 x K, + 1073741824, the leader's):
+     * PRB's body enters only while at most 2 x (K - 1) requests decode over the lanes (LaneSet::decoding); PLG-L also leaves a held
+     * body above that + 2. The counts and the line (the first refusal at once, then at most one a 30 s, and at the stop). */
+    struct PlgAcc { int64_t refused = 0, pie_left = 0, leaves = 0, max_dec = 0, last_dec = 0, printed = 0; uint64_t line_ns = 0; } plg_acc_;
+    bool       plg_gate(int64_t* decoding);   /* true: PRB may enter now (off: always, no count taken) */
+    void       plg_line(const char* why, bool force);
     /* Lever FPIE (tp8 loop R113, prb_pie.h fpie_idle_ns): PIE on the follower -- RADIANCE_PP_FOL_PRB_IDLE_MS=N at its start (ns
      * here; 0 = unset), else fn4 pp_prb_x bit 32 at 3,000 ms; follower_loop ticks prb_idle_tick between frames, prb_follow
      * adopts / leaves at the next run frame. */

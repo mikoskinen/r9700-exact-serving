@@ -14519,6 +14519,93 @@ TEST(p162_rkl_at_start_on_both_nodes_serves_one_process_tokens) {
     }
 }
 
+/* tp8 loop D203 (lever PLG, DECODE round 147): fn4 pp_prb_x + 67108864 x K (+ 1073741824 PLG-L) -- the leader bounds PRB's entry by the
+ * decoding requests over its lanes (LaneSet::decoding). On the follower's FAL 3 + RADIANCE_PP_PRB=1 form with the AgentX start's F + BVD
+ * 23041915 low bits: at start on both nodes (the env path) at W(1,3) 1 lane, POSTed to the leader in process at W(1,3) 2 lanes and W(2,4)
+ * 3 lanes (the wrap-around cut and the 3-lane cut), and K 15 + PLG-L at W(1,3) 2 lanes: the lane set is one process's tokens, three
+ * prompts' tokens + probabilities are one process's, and both nodes report the value (GET /admin/fn4, the leader and its peer). The
+ * llama stand-in has no expert slab, so PRB never holds a body here and PLG never acts (no PLG line on either node): the claims are the
+ * wiring, the range and the answers; the gate's rule is place_test's lever_plg_bounds_prbs_entry_by_the_decoding_requests_and_plg_l_.. */
+TEST(d203_plg_at_start_and_in_process_serves_one_process_tokens_and_probabilities) {
+    REQUIRE(world().ok);
+    auto post = [](int port, const std::vector<int32_t>& p, int n) {
+        const json b = { { "prompt", p }, { "n_predict", n }, { "temperature", 0.0 }, { "ignore_eos", true }, { "return_tokens", true },
+                         { "n_probs", 3 } };
+        Call call;
+        std::string body;
+        return call.send(port, "/completion", b.dump()) && call.read(&body) == 200 ? json::parse(body, nullptr, false) : json();
+    };
+    auto key = [](const json& j) {   /* tokens + a hash of every probability */
+        std::vector<int32_t> o = j.is_object() && j.contains("tokens") ? j["tokens"].get<std::vector<int32_t>>() : std::vector<int32_t>{};
+        if (!o.empty()) o.push_back((int32_t)std::hash<std::string>{}(j.value("completion_probabilities", json::array()).dump()));
+        return o;
+    };
+    auto prb_x = [](int port, int v) {
+        Call c;
+        std::string out;
+        const int st = c.send(port, "/admin/fn4", json{ { "pp_prb_x", v } }.dump()) ? c.read(&out) : -1;
+        if (st != 200) fprintf(stderr, "    POST pp_prb_x %d: %d %s\n", v, st, out.c_str());
+        return st == 200;
+    };
+    const std::vector<std::vector<int32_t>> probes = { prompt_ids(20301, 90), prompt_ids(20302, 300), prompt_ids(20303, 610) };
+    std::vector<std::vector<int32_t>> ref, ref_p;
+    {
+        Serving one;
+        REQUIRE(one.start("", { "--max-num-seqs", "6" }));
+        ref = lane_set(one.port);
+        for (const auto& q : probes) ref_p.push_back(key(post(one.port, q, 16)));
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    for (const auto& k : ref_p) REQUIRE(!k.empty());
+    const int f = 23041915, k1 = f + 67108864, k3 = f + 3 * 67108864, k15l = f + 15 * 67108864 + 1073741824;
+    struct Arm { int lanes; const char* cut; int at_start; int posted; };
+    for (const Arm a : { Arm{ 1, "1,3", k1, 0 }, Arm{ 2, "1,3", f, k1 + 1073741824 }, Arm{ 3, "2,4", 0, k3 }, Arm{ 2, "1,3", f, k15l } }) {
+        std::vector<std::string> senv = kSplitEnv;
+        if (a.at_start) senv.push_back("RADIANCE_PP_PRB_X=" + std::to_string(a.at_start));
+        Serving sv;
+        sv.fenv_more.push_back("RADIANCE_PP_FOL_ARENA=3");
+        sv.fenv_more.push_back("RADIANCE_PP_PRB=1");
+        REQUIRE(sv.start(a.cut, lane_shape(a.lanes), senv));
+        const int v = a.posted ? a.posted : a.at_start;
+        if (a.posted) {
+            CHECK(prb_x(sv.port, a.posted));
+            Call bad;   /* a refused value names the lever: PLG-L's bit without K */
+            std::string out;
+            const int st = bad.send(sv.port, "/admin/fn4", json{ { "pp_prb_x", f + 1073741824 } }.dump()) ? bad.read(&out) : -1;
+            CHECK(st == 400 && out.find("lever PLG on the leader, tp8 loop D203") != std::string::npos);
+        }
+        const std::vector<std::vector<int32_t>> got = lane_set(sv.port);
+        int differ = 0, differ_p = 0;
+        for (size_t k = 0; k < ref.size() && k < got.size(); ++k) differ += got[k] != ref[k];
+        for (size_t k = 0; k < probes.size(); ++k) differ_p += key(post(sv.port, probes[k], 16)) != ref_p[k];
+        CHECK_EQ(got.size(), ref.size());
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(differ_p, 0);
+        Call g;
+        std::string out;
+        bool rep = false;
+        if (g.send(sv.port, "/admin/fn4", "")) {
+            const int st = g.read(&out);
+            const json j = json::parse(out, nullptr, false);
+            rep = st == 200 && j.is_object() && j["switches"].value("pp_prb_x", -9) == v && j.contains("peer") &&
+                  j["peer"].contains("switches") && j["peer"]["switches"].value("pp_prb_x", -9) == v;
+            if (!rep) fprintf(stderr, "    GET /admin/fn4: %d %s\n", st, out.substr(0, 600).c_str());
+        }
+        CHECK(rep);
+        kill(sv.lead.child.pid, SIGTERM);
+        CHECK_EQ(sv.lead.finish(60), 0);
+        CHECK_EQ(sv.fol.finish(30), 0);
+        /* the engine's own line (a refused POST's reason, which names the lever too, is the server's) */
+        const std::string pl = "lever PLG (fn4 pp_prb_x + 67108864 x K";
+        const bool quiet = sv.lead.output().find(pl) == std::string::npos && sv.fol.output().find(pl) == std::string::npos;
+        CHECK(quiet);
+        fprintf(stderr, "    D203 PLG W(%s) %d lanes, pp_prb_x %d (%s): %d of %zu lane-set sequences and %d of %zu probes (tokens + probabilities) "
+                "differ from one process; reported on both nodes: %s; no PLG line: %s\n", a.cut, a.lanes, v, a.posted ? "POSTed" : "at start",
+                differ, ref.size(), differ_p, probes.size(), rep ? "yes" : "NO", quiet ? "yes" : "NO");
+    }
+}
+
 /* tp8 loop P166 (PREFILL round 125): lever CDP (fn4 pp_cold_bg, P58) on MILESTONE 7's lane switches -- the zero-build form of P166 (the
  * leader's 0-row body tail holding its lane's next head: under READY_FIRST without ISSUE_AHEAD a lane plans its next chunk only after its
  * X2 + tail + commit, so a third chunk in flight needs a third lane). 4 lanes with two BG lanes, READY_FIRST, follower segments, the D47
@@ -22314,4 +22401,100 @@ TEST(d130_lso_pieces_carry_the_sp_word_on_their_head_segments_and_keep_one_proce
         lso_all += std::max(0LL, n);
     }
     fprintf(stderr, "    D130: LSO piece steps in segments %lld, head segments with the SP word %lld (all arms)\n", lso_all, spseg_all);
+}
+
+/* PRB track 29.11. lever LLP (RADIANCE_STEP_BT_LANE_TOKENS + RADIANCE_PP_LONG_LANE) on the pair, with lever SBT as its control: two lanes
+ * at --max-model-len 16384 / 256 rows a step, RADIANCE_STEP_BT_TOKENS=256 (the tables hold 6 rows at <= 256 tokens, 2 beside a 6k row,
+ * 1 beside a 9k or 12k one). Four short decoders, then three long newcomers (6k / 9k / 12k rows) 30 ms apart, then two short ones alone. SBT alone (both lanes
+ * capped): a step beside a long row is trimmed. LLP ("256,0" + lane 1): lane 1 carves today's tables on both nodes (the layout hash
+ * agrees lane by lane), the long newcomers go to lane 1, lane 0 takes no piece past its 256 -- no step trimmed on either lane. Tokens
+ * = one process (the same flags) in both arms. */
+static std::vector<std::vector<int32_t>> llp_set(int port) {
+    std::vector<std::future<std::vector<int32_t>>> f;
+    for (uint64_t s : { 301, 302, 303, 304 })
+        f.push_back(std::async(std::launch::async, [port, s] { return complete(port, prompt_ids(s, 40), 160); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    for (uint64_t s : { 311, 312, 313 }) {
+        const size_t n = s == 311 ? 6000 : s == 312 ? 9000 : 12000;
+        f.push_back(std::async(std::launch::async, [port, s, n] { return complete(port, prompt_ids(s, n), 12); }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    std::vector<std::vector<int32_t>> out;
+    for (auto& x : f) out.push_back(x.get());
+    for (uint64_t s : { 321, 322 }) out.push_back(complete(port, prompt_ids(s, 50), 16));
+    return out;
+}
+
+TEST(llp_long_lane_and_lane_tokens_on_the_pair_trim_no_step_and_serve_one_process_tokens) {
+    REQUIRE(world().ok);
+    const std::vector<std::string> ext = { "--max-num-seqs", "6", "--max-num-batched-tokens", "256", "--max-model-len", "16384" };
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start("", ext));
+        ref = llp_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    struct Arm { const char* name; bool llp; };
+    for (const Arm a : { Arm{ "SBT", false }, Arm{ "LLP", true } }) {
+        std::vector<std::string> env = { "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_STEP_BT_TOKENS=256" };
+        if (a.llp) {
+            env.push_back("RADIANCE_STEP_BT_LANE_TOKENS=256,0");
+            env.push_back("RADIANCE_PP_LONG_LANE=1");
+        }
+        std::vector<std::string> ex = ext;
+        ex.push_back("--pp-lanes");
+        ex.push_back("2");
+        Serving pp;
+        REQUIRE(pp.start("1,3", ex, env));
+        const std::vector<std::vector<int32_t>> got = llp_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        CHECK_EQ(pp.lead.finish(60), 0);
+        CHECK_EQ(pp.fol.finish(30), 0);
+        const std::string llog = pp.lead.output(), flog = pp.fol.output();
+        REQUIRE_EQ(ref.size(), got.size());
+        int differ = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(!ref[i].empty());
+            if (ref[i] != got[i]) ++differ;
+        }
+        const size_t elines = count_of(llog, "\nE ") + count_of(flog, "\nE ");
+        /* a lane's first trimmed step names itself (and its counts at the stop) */
+        const size_t trimmed = count_of(llog, "lever SBT (RADIANCE_STEP_BT_TOKENS=256): lane ") +
+                               count_of(llog, "lever SBT at the stop (RADIANCE_STEP_BT_TOKENS=256): lane ");
+        long long picked = -1, wst = -1, kept = -1;
+        const std::string key = "lever LLP-H (RADIANCE_PP_LONG_LANE=1) over the run -- ";
+        if (const size_t at = llog.rfind(key); at != std::string::npos)
+            (void)std::sscanf(llog.c_str() + at + key.size(), "%lld requests sent to lane 1 past the picked lane's row bound, %lld WST moves and "
+                                                              "%lld decode-lane lends", &picked, &wst, &kept);
+        const std::string capped = "(this lane's T, RADIANCE_STEP_BT_LANE_TOKENS, lever LLP-T)";
+        const std::string open = "lever LLP-T (RADIANCE_STEP_BT_LANE_TOKENS): this lane's tables are not capped (its T 0; RADIANCE_STEP_BT_TOKENS=256)";
+        fprintf(stderr, "    LLP pair %s: %d of %zu requests differ; E %zu; lanes with SBT trims at the stop %zu; LLP-H sent %lld, WST kept %lld, lends "
+                        "kept home %lld; LLP-T lines leader %d / %d, follower %d / %d\n", a.name, differ, ref.size(), elines, trimmed, picked, wst, kept,
+                (int)(llog.find(capped) != std::string::npos), (int)(llog.find(open) != std::string::npos),
+                (int)(flog.find(capped) != std::string::npos), (int)(flog.find(open) != std::string::npos));
+        if (differ || elines) fprintf(stderr, "    leader:\n%s\n    follower:\n%s\n", tail(llog, 30).c_str(), tail(flog, 30).c_str());
+        if (!a.llp && trimmed == 0)
+            for (size_t at = llog.find("step batch:"); at != std::string::npos; at = llog.find("step batch:", at + 1))
+                fprintf(stderr, "    %s\n", llog.substr(at, llog.find('\n', at) - at).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(elines, (size_t)0);
+        if (!a.llp) {
+            CHECK(trimmed > 0);   /* the control binds: a step beside a long row was trimmed */
+            CHECK(llog.find(open) == std::string::npos);
+            CHECK(llog.find("lever LLP-H") == std::string::npos);
+            continue;
+        }
+        CHECK_EQ(trimmed, (size_t)0);
+        CHECK(llog.find(capped) != std::string::npos);
+        CHECK(llog.find(open) != std::string::npos);
+        CHECK(flog.find(capped) != std::string::npos);
+        CHECK(flog.find(open) != std::string::npos);
+        CHECK(llog.find("lever LLP-T: each lane at its own T (RADIANCE_STEP_BT_LANE_TOKENS=256,0)") != std::string::npos);
+        CHECK(llog.find("RADIANCE_PP_LONG_LANE=1,16384 (PRB track 29.11., lever LLP-H)") != std::string::npos);
+        CHECK(llog.find("row bounds (tokens, lever SBT / LLP-T): 0: 256, 1: 16384") != std::string::npos);
+        CHECK(picked >= 1);
+        CHECK(kept >= 0);
+    }
 }

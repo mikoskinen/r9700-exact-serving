@@ -142,7 +142,7 @@ public:
 
     /* Bytes init() allocates on each rank's card (the step slab and, with an encoder, the media
      * regions), computed without allocating, for the VRAM budget. -1 if init() would refuse. */
-    static int64_t device_bytes(Program& prog, const Config& cfg, const KVGeom& kvg, int64_t bt_rows = 0);
+    static int64_t device_bytes(Program& prog, const Config& cfg, const KVGeom& kvg, int64_t bt_rows = 0, int64_t bt_tokens = -1);
     /* tp8 loop D47 (RADIANCE_PP_BG_ROWS=N, a BG lane's builder): its block tables are carved for `rows` rows (each
      * --max-model-len wide, as every lane's) instead of --max-num-seqs; build() / wire_replay() refuse a plan of more
      * sequences by name. 0 (default) = --max-num-seqs, today's carve. Call before init(). */
@@ -166,6 +166,16 @@ public:
      * Unset or 0: today's carve, ring, hash and build word for word. */
     static int64_t bt_tokens_env();
     bool bt_capped() const { return bt_capped_; }
+    /* PRB track 29.11. (lever LLP-T, RADIANCE_STEP_BT_LANE_TOKENS=T0,T1,..; the SAME value on both nodes -- the layout hash carries
+     * each lane's T): lane l's builder takes T_l in place of RADIANCE_STEP_BT_TOKENS -- 0 = not capped (today's --max-model-len
+     * carve), an empty or missing entry = RADIANCE_STEP_BT_TOKENS. set_bt_tokens(-1) (default) = the env, today; call before
+     * init(). bt_lane_tokens_env(l): lane l's entry (-1 none / unset, 0, T; -2 = the list does not parse). bt_tokens(): the T
+     * size_set took (0: not capped). */
+    void set_bt_tokens(int64_t t) { bt_tok_set_ = t >= 0 ? t : -1; }
+    static int64_t bt_lane_tokens_env(int lane);
+    int64_t bt_tokens() const { return bt_tokens_; }
+    /* the longest context a row may hold beside others without the rule trimming: T where capped, else --max-model-len */
+    int64_t bt_row_tokens() const { return bt_capped_ ? std::min(bt_tokens_, max_ctx_) : max_ctx_; }
     /* The slack bt_fits(plan, kv, true) adds to every entry (tokens of reach and of table): a step's derived passes (the
      * step issued ahead, the drafter's context / query / history passes) run the same sequences at most this far on. */
     int64_t bt_slack() const { return max_tok_ + 128; }
@@ -398,6 +408,7 @@ private:
     int64_t bt_rows_ = 0;   /* tp8 loop D47: the block tables' rows (0: max_seqs_); bt_rows() */
     bool    null_bt_ = false;   /* tp8 loop D106: size_set carved handle 0's table one entry a row */
     int64_t bt_tokens_ = 0;     /* lever SBT: RADIANCE_STEP_BT_TOKENS as size_set took it (0: unset) */
+    int64_t bt_tok_set_ = -1;   /* lever LLP-T: this lane's T (-1: the env, today; 0: not capped) */
     bool    bt_capped_ = false; /* lever SBT: a group's region is carved below R x max_blocks */
     /* build()'s pitch arithmetic, shared with lever SBT's bt_fits / size_set so the rule and the build cannot drift:
      * the longest table of a paged group over the plan's entries (a lane's window row: win_row), and the pitch of a

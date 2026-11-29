@@ -233,6 +233,7 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
     tk_units_.clear();
     tk_ready_ = false;
     tk_keep_bytes_ = 0;
+    tk_phk_units_ = tk_phk_bytes_ = 0;
     prb_pending_.clear();
     if (cfg.trunk_keep && plan.dynamic) {
         prb_pending_.assign(plan.units.size(), nullptr);
@@ -257,6 +258,12 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
             tk_units_.push_back((int32_t)u);
             if (mu.tier != Tier::VRAM) continue;
             const size_t c = (size_t)mu.slab_class;
+            /* Lever PHK (MoverConfig::trunk_keep_from): a resident unit below it gets no host copy (classic until PRB places it) */
+            if (cfg.trunk_keep_from >= 0 && mu.layer < cfg.trunk_keep_from) {
+                ++tk_phk_units_;
+                tk_phk_bytes_ += plan.classes[c].stride;
+                continue;
+            }
             unit_[u].pool_slot = n_pool[c] + n_keep[c]++;
             pool_layer_[c].push_back(mu.layer);
         }
@@ -2003,7 +2010,7 @@ int Mover::promote_to(int32_t unit, int64_t slot) {
      * free. Every pool unit keeps its slot on promotion: the pool is one cache, so the later demotion is a copyless drop for natives and deposits alike.
      * A drafter class under lever DL (ClassPools::keep) keeps it into a budgeted slot too, so the
      * drafter leaves the card by a change of address whenever its slab is lent. */
-    m.pool_slot = cp.is_flex(slot) || cp.keep || cp.tkeep ? -1 : us.pool_slot;   /* lever PRB: tkeep too */
+    m.pool_slot = cp.is_flex(slot) || cp.keep || (cp.tkeep && tk_keeps(unit)) ? -1 : us.pool_slot;   /* lever PRB: tkeep too; lever PHK: not below trunk_keep_from */
     m.state = Move::State::Copying;
     m.unit = unit;
     ++copying_[(size_t)unit];
@@ -2638,6 +2645,11 @@ int Mover::prb_keep_setup() {
     RAD_INFO("mover: lever PRB: %zu trunk class(es) keep a host copy of all %zu of their units (%lld resident copies, %s, "
              "filled from VRAM; pool %s outside --host-pool-mib)", tk_classes_.size(), tk_units_.size(), (long long)n,
              humanb(copied).c_str(), humanb(tk_keep_bytes_).c_str());
+    if (cfg_.trunk_keep_from >= 0)
+        RAD_INFO("mover: lever PHK (RADIANCE_PP_PRB_KEEP_FROM=%d, PRB track 29.11.): %lld resident trunk units of layers below %d keep "
+                 "no host copy (%s not pinned); one keeps its pool slot only while lever PRB placed it, a heat demotion of one takes a "
+                 "free pool slot (a copy) or waits", cfg_.trunk_keep_from, (long long)tk_phk_units_, cfg_.trunk_keep_from,
+                 humanb(tk_phk_bytes_).c_str());
     return RAD_OK;
 }
 

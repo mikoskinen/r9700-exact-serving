@@ -808,6 +808,15 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
          * lane's requests and free cards into lane 0, so it may hold every card) */
         const int64_t m = (lane_ == 0 && !LaneSet::lane0_rows_env()) ? 0 : LaneSet::lane_rows_env();   /* VRAM audit 26.11.: lane 0 too */
         builder_.set_bt_rows(bgl ? LaneSet::bg_rows_env() : m > 0 ? LaneSet::lane_rows(cards, m, cfg.max_seqs) : 0);
+        /* PRB track 29.11. lever LLP-T (RADIANCE_STEP_BT_LANE_TOKENS=T0,T1,..): this lane's block tables at its own T (0 = not
+         * capped), an empty / missing entry RADIANCE_STEP_BT_TOKENS's; unset: every lane at RADIANCE_STEP_BT_TOKENS, today */
+        const int64_t lt = BatchBuilder::bt_lane_tokens_env(lane_);
+        if (lt == -2) {
+            RAD_ERR("RADIANCE_STEP_BT_LANE_TOKENS='%s' (lever LLP-T): not a list of decimal token counts (>= 0, an entry may be empty, "
+                    "at most 64): refused", std::getenv("RADIANCE_STEP_BT_LANE_TOKENS"));
+            return RAD_E_INVAL;
+        }
+        builder_.set_bt_tokens(lt);
     }
     RAD_TRY(builder_.init(prog, cfg, geo_, kvgeom_, ranks));
     /* tp8 prefill P0: a lane's window rows from their own window (BatchBuilder::win_row) */
@@ -882,6 +891,13 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
 }
 
 void Scheduler::fini() {
+    /* PRB track 29.11. (lever SBF): lever SBT's counts over the run at the stop, once a lane trimmed (log only) */
+    if (builder_.bt_capped() && bt_n_[0] > 0)
+        RAD_INFO("lever SBT at the stop (RADIANCE_STEP_BT_TOKENS=%lld): lane %d -- %lld steps trimmed, %lld rows held, %lld prompt rows / "
+                 "%lld admissions refused, %lld steps not issued ahead, %lld refill rows deferred, kept %lld .. %lld rows a trimmed step; "
+                 "lever SBF: %lld fixed lent pieces held (their fixed rows alone past the rule)", (long long)builder_.bt_tokens(),
+                 lane_, (long long)bt_n_[0], (long long)bt_n_[1], (long long)bt_n_[2], (long long)bt_n_[3], (long long)bt_n_[4],
+                 (long long)bt_n_[5], (long long)bt_n_[7], (long long)bt_n_[6], (long long)bt_fl_);
     for (auto& s : reqs_)
         if (s && s->req && (s->running || s->pending_free)) kv_->free_sequence(s->req->id);
     builder_.fini();
@@ -2342,6 +2358,37 @@ void Scheduler::bt_trim() {
     bt_tmp_.n_spec = plan_.n_spec;
     for (size_t i = 0; i < n; ++i)
         if (fixed(plan_.e[i])) { bt_tmp_.e.push_back(plan_.e[i]); keep[i] = 1; }
+    /* PRB track 29.11. (lever SBF, the SBT livelock fix): when the fixed rows ALONE are past the rule -- a BG lane's two lent
+     * pieces that carry a snapshot (an interval-grid piece's write, RBG's restore) beside a ~690k row (s4 / s5b / s8 / cl2:
+     * 2 x 354304 > 593920 entries) -- build() refuses that same plan at every step for the rest of the run. Then only the own
+     * fixed rows stay fixed; the fixed LENT pieces are kept longest held first, then plan order, while the rule holds (the
+     * first one always: one row of --max-model-len always fits) and the rest go back to their inbox as a failed build's
+     * pieces do (lane_return_piece: the same entry, its snapshot fields and pins included, its home's lent_pending). Never
+     * reached while the fixed rows fit, so every plan the rule did not refuse is planned as before. */
+    if (!bt_tmp_.e.empty() && !builder_.bt_fits(bt_tmp_, *kv_, true)) {
+        std::vector<size_t> lent;
+        bt_tmp_.reset();
+        bt_tmp_.n_spec = plan_.n_spec;
+        for (size_t i = 0; i < n; ++i) {
+            if (!fixed(plan_.e[i])) continue;
+            if (plan_.e[i].home < 0) { bt_tmp_.e.push_back(plan_.e[i]); continue; }
+            keep[i] = 0;
+            lent.push_back(i);
+        }
+        std::stable_sort(lent.begin(), lent.end(), [&](size_t a, size_t b) { return waited(plan_.e[a]) > waited(plan_.e[b]); });
+        for (size_t i : lent) {
+            bt_tmp_.e.push_back(plan_.e[i]);
+            if (bt_tmp_.e.size() == 1 || builder_.bt_fits(bt_tmp_, *kv_, true)) keep[i] = 1;
+            else { bt_tmp_.e.pop_back(); ++bt_fl_; }
+        }
+        if (!bt_fl_noted_ && bt_fl_ > 0) {
+            bt_fl_noted_ = true;
+            RAD_INFO("lever SBF (RADIANCE_STEP_BT_TOKENS=%lld, PRB track 29.11.): lane %d's step %d -- its fixed rows alone were past "
+                     "the block tables' rule (%zu lent piece(s) with a snapshot beside a long row): the lent pieces past it went back "
+                     "to the inbox as a failed build's, longest held first next time (lever SBT refused this plan at every step "
+                     "before) -- the first such step of the run", (long long)builder_.bt_tokens(), lane_, step_, lent.size());
+        }
+    }
     for (size_t i : order) {
         bt_tmp_.e.push_back(plan_.e[i]);
         if (builder_.bt_fits(bt_tmp_, *kv_, true)) keep[i] = 1;
@@ -2386,7 +2433,7 @@ void Scheduler::bt_trim() {
         for (const StepEntry& e : plan_.e) top = std::max<int64_t>(top, e.ctx_len);
         RAD_INFO("lever SBT (RADIANCE_STEP_BT_TOKENS=%lld): lane %d's step %d kept %lld of its %lld rows beside a row at %lld tokens "
                  "(the block tables' rule, VRAM audit 26.11.); the %lld held wait a step, the longest held first next time -- the "
-                 "first such step of the run", (long long)BatchBuilder::bt_tokens_env(), lane_, step_, (long long)k,
+                 "first such step of the run", (long long)builder_.bt_tokens(), lane_, step_, (long long)k,
                  (long long)(k + held), (long long)top, (long long)held);
     } else if (bt_n_[0] % 4096 == 0) {   /* the counts now and then (a card run reads the cost from them) */
         RAD_INFO("lever SBT: lane %d -- %lld steps trimmed, %lld rows held, %lld prompt rows / %lld admissions refused, %lld steps not "

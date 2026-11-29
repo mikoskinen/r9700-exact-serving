@@ -14938,6 +14938,49 @@ TEST(lanes_take_their_own_cards) {
     for (const StepEntry& e : L.at(1).plan().e) CHECK(e.card >= 3 && e.card < 6);
 }
 
+/* tp8 loop D203 (lever PLG's count, LaneSet::decoding): the running requests over every lane whose prompt is wholly computed --
+ * a waiting one, a planned-but-uncommitted first chunk and a prompt still in its chunks are not decoding; each lane's decode
+ * counts once its prompt's last chunk committed; a finished request leaves the count. */
+TEST(the_lane_set_counts_the_decoding_requests_over_its_lanes) {
+    Lanes L;
+    REQUIRE_EQ(L.start(2), RAD_OK);
+    CHECK_EQ(L.set.decoding(), (int64_t)0);
+    const uint64_t a = L.submit(0, 40, 3), b = L.submit(0, 30, 3), c = L.submit(1, 200, 3);   /* 64-token steps: c takes 4 chunks */
+    REQUIRE(a && b && c);
+    CHECK_EQ(L.set.decoding(), (int64_t)0);   /* all waiting */
+    REQUIRE(L.plan(0, { 1 }) != nullptr);
+    CHECK_EQ(L.set.decoding(), (int64_t)0);   /* a's (and b's) chunk planned, not committed */
+    REQUIRE(L.plan(1, { 0 }) != nullptr);
+    REQUIRE(L.commit(0, 7) >= 0);
+    REQUIRE(L.commit(1, 7) >= 0);
+    const Request* ra = L.req(0, a);
+    const Request* rc = L.req(1, c);
+    REQUIRE(ra && rc);
+    const int64_t want0 = (ra->n_computed >= (int64_t)ra->prompt.size()) + (L.req(0, b) && L.req(0, b)->n_computed >= 30);
+    CHECK(want0 >= 1);
+    CHECK(rc->n_computed < (int64_t)rc->prompt.size());   /* c is in its chunks */
+    CHECK_EQ(L.set.decoding(), want0);
+    /* run both lanes to the end: c's decode joins the count once its last chunk committed, every finished request leaves it */
+    int64_t peak = 0;
+    bool saw_c = false;
+    for (int round = 0; round < 40; ++round) {
+        const RadBatch* b0 = L.plan(0, { 1 });
+        const RadBatch* b1 = L.plan(1, { 0 });
+        if (!b0 && !b1) break;
+        if (b0) REQUIRE(L.commit(0, 7) >= 0);
+        if (b1) REQUIRE(L.commit(1, 7) >= 0);
+        const Request* q = L.req(1, c);
+        int64_t want = 0;
+        for (uint64_t id : { a, b }) if (const Request* r = L.req(0, id); r && L.at(0).running(id) && r->n_computed >= (int64_t)r->prompt.size()) ++want;
+        if (q && L.at(1).running(c) && q->n_computed >= (int64_t)q->prompt.size()) { ++want; saw_c = true; }
+        CHECK_EQ(L.set.decoding(), want);
+        peak = std::max(peak, L.set.decoding());
+    }
+    CHECK(saw_c);
+    CHECK(peak >= 1);
+    CHECK_EQ(L.set.decoding(), (int64_t)0);
+}
+
 /* A new request goes to the lane with the fewest live requests; a request is found in its lane. */
 TEST(the_lane_set_routes_to_the_least_loaded_lane) {
     Lanes L;
@@ -15257,6 +15300,473 @@ TEST(lanes_sbt_holds_lent_pieces_and_decode_rows_past_the_tables_and_every_reque
         REQUIRE(it != sbt.out.end());
         CHECK(it->second == toks);
     }
+}
+
+
+/* PRB track 29.11. lever LLP-T (RADIANCE_STEP_BT_LANE_TOKENS=T0,T1,..): each lane's block tables at its own T -- 0 = not capped (the
+ * unset carve, its hash), an empty / missing entry RADIANCE_STEP_BT_TOKENS's, a lane at T the same carve and hash as lever SBT's at T;
+ * a list that does not parse refuses the start; device_bytes(.., T) is the carve's slab (the bring-up's per-lane budget). */
+TEST(llp_lane_tokens_carve_each_lane_at_its_own_t_and_unset_is_sbt_word_for_word) {
+    struct Env { ~Env() { unsetenv("RADIANCE_STEP_BT_TOKENS"); unsetenv("RADIANCE_STEP_BT_LANE_TOKENS"); } } env;
+    auto parse = [](const char* v, int l) {
+        if (v) setenv("RADIANCE_STEP_BT_LANE_TOKENS", v, 1);
+        else unsetenv("RADIANCE_STEP_BT_LANE_TOKENS");
+        const int64_t t = BatchBuilder::bt_lane_tokens_env(l);
+        unsetenv("RADIANCE_STEP_BT_LANE_TOKENS");
+        return t;
+    };
+    CHECK_EQ(parse(nullptr, 0), (int64_t)-1);
+    CHECK_EQ(parse("", 0), (int64_t)-1);
+    CHECK_EQ(parse("131072,0", 0), (int64_t)131072);
+    CHECK_EQ(parse("131072,0", 1), (int64_t)0);
+    CHECK_EQ(parse("131072,0", 2), (int64_t)-1);
+    CHECK_EQ(parse(",5", 0), (int64_t)-1);
+    CHECK_EQ(parse(",5", 1), (int64_t)5);
+    CHECK_EQ(parse("1,,3", 1), (int64_t)-1);
+    CHECK_EQ(parse("1,,3", 2), (int64_t)3);
+    CHECK_EQ(parse("1,,3,", 3), (int64_t)-1);
+    for (const char* bad : { "a", "12x", "1,-5", " 1", "1;2", "+4" }) CHECK_EQ(parse(bad, 0), (int64_t)-2);
+    struct Got { int rc = 0; bool cap[2] = {}; int64_t ent[2] = {}, t[2] = {}, row[2] = {}; uint64_t hash[2] = {}; };
+    auto run = [&](const char* g, const char* lt) {
+        Got o;
+        if (g) setenv("RADIANCE_STEP_BT_TOKENS", g, 1);
+        else unsetenv("RADIANCE_STEP_BT_TOKENS");
+        if (lt) setenv("RADIANCE_STEP_BT_LANE_TOKENS", lt, 1);
+        else unsetenv("RADIANCE_STEP_BT_LANE_TOKENS");
+        Lanes L;
+        L.max_ctx = 16384;
+        L.max_tok = 512;
+        L.seqs = 8;
+        L.kv_blocks = 8192;
+        o.rc = L.start(2);
+        unsetenv("RADIANCE_STEP_BT_TOKENS");
+        unsetenv("RADIANCE_STEP_BT_LANE_TOKENS");
+        if (o.rc != RAD_OK) return o;
+        for (int l = 0; l < 2; ++l) {
+            const BatchBuilder& b = L.at(l).batch_builder();
+            o.cap[l] = b.bt_capped();
+            o.ent[l] = b.bt_cap_entries(0);
+            o.t[l] = b.bt_tokens();
+            o.row[l] = b.bt_row_tokens();
+            o.hash[l] = L.at(l).wire_layout();
+        }
+        return o;
+    };
+    const Got un = run(nullptr, nullptr), g1 = run("1024", nullptr), g2 = run("2048", nullptr);
+    REQUIRE_EQ(un.rc, RAD_OK);
+    REQUIRE_EQ(g1.rc, RAD_OK);
+    REQUIRE_EQ(g2.rc, RAD_OK);
+    CHECK(!un.cap[0] && !un.cap[1] && g1.cap[0] && g1.cap[1]);
+    CHECK(g1.ent[0] < un.ent[0] && g2.ent[0] > g1.ent[0] && g2.ent[0] < un.ent[0]);
+    CHECK_EQ(un.row[0], (int64_t)16384);
+    CHECK_EQ(g1.row[0], (int64_t)1024);
+    /* lane 0 at the global 1024, lane 1 not capped: lane 0 = SBT 1024's carve / hash, lane 1 = the unset one's */
+    const Got a = run("1024", "1024,0");
+    REQUIRE_EQ(a.rc, RAD_OK);
+    CHECK(a.cap[0] && !a.cap[1]);
+    CHECK_EQ(a.ent[0], g1.ent[0]);
+    CHECK_EQ(a.ent[1], un.ent[1]);
+    CHECK_EQ(a.hash[0], g1.hash[0]);
+    CHECK_EQ(a.hash[1], un.hash[1]);
+    CHECK_EQ(a.row[0], (int64_t)1024);
+    CHECK_EQ(a.row[1], (int64_t)16384);
+    /* an empty entry takes the global T; a lane's own T = SBT's at that T */
+    const Got b = run("1024", ",2048");
+    REQUIRE_EQ(b.rc, RAD_OK);
+    CHECK_EQ(b.ent[0], g1.ent[0]);
+    CHECK_EQ(b.hash[0], g1.hash[0]);
+    CHECK_EQ(b.ent[1], g2.ent[1]);
+    CHECK_EQ(b.hash[1], g2.hash[1]);
+    CHECK_EQ(b.t[1], (int64_t)2048);
+    /* no global T: lane 0 not capped, lane 1 at 1024 */
+    const Got c = run(nullptr, "0,1024");
+    REQUIRE_EQ(c.rc, RAD_OK);
+    CHECK(!c.cap[0] && c.cap[1]);
+    CHECK_EQ(c.hash[0], un.hash[0]);
+    CHECK_EQ(c.ent[1], g1.ent[1]);
+    CHECK_EQ(c.hash[1], g1.hash[1]);
+    /* the list read the same at 0 entries: the global alone */
+    const Got d = run("1024", "");
+    REQUIRE_EQ(d.rc, RAD_OK);
+    CHECK_EQ(d.hash[0], g1.hash[0]);
+    CHECK_EQ(d.hash[1], g1.hash[1]);
+    /* a list that does not parse: the start refused */
+    CHECK_EQ(run("1024", "1024,x").rc, RAD_E_INVAL);
+    CHECK_EQ(run(nullptr, "-1").rc, RAD_E_INVAL);
+    /* device_bytes at a lane's T (the bring-up's per-lane slab): -1 = the env; 0 = the unset slab; T = the env at T */
+    {
+        Lanes L;
+        L.max_ctx = 16384;
+        L.max_tok = 512;
+        L.seqs = 8;
+        L.kv_blocks = 8192;
+        REQUIRE_EQ(L.start(1), RAD_OK);
+        const KVGeom kg = KVGeom::of(L.prog.kv_groups);
+        const int64_t u = BatchBuilder::device_bytes(L.prog, L.cfg, kg, 0, -1);
+        setenv("RADIANCE_STEP_BT_TOKENS", "1024", 1);
+        const int64_t e1 = BatchBuilder::device_bytes(L.prog, L.cfg, kg, 0, -1), z = BatchBuilder::device_bytes(L.prog, L.cfg, kg, 0, 0),
+                      t2 = BatchBuilder::device_bytes(L.prog, L.cfg, kg, 0, 2048), r1 = BatchBuilder::device_bytes(L.prog, L.cfg, kg, 4, 0);
+        setenv("RADIANCE_STEP_BT_TOKENS", "2048", 1);
+        const int64_t e2 = BatchBuilder::device_bytes(L.prog, L.cfg, kg, 0, -1);
+        unsetenv("RADIANCE_STEP_BT_TOKENS");
+        const int64_t r1u = BatchBuilder::device_bytes(L.prog, L.cfg, kg, 4, -1);
+        fprintf(stderr, "    LLP-T slabs: unset %lld, T 1024 %lld, T 2048 %lld, lane T 0 under 1024 %lld\n", (long long)u, (long long)e1,
+                (long long)e2, (long long)z);
+        CHECK(u > 0 && e1 > 0 && e1 < u);
+        CHECK_EQ(z, u);
+        CHECK_EQ(t2, e2);
+        CHECK_EQ(r1, r1u);
+    }
+}
+
+/* PRB track 29.11. lever LLP-H (RADIANCE_PP_LONG_LANE=L[,M]): pick(reach) -- a request whose prompt + min(max_tokens, M) passes the
+ * picked lane's row bound goes to lane L when L's bound is larger; below it, or with equal bounds, or unset, pick() as before. The
+ * switch names a decode lane, else it is off. */
+TEST(llp_pick_homes_a_request_past_the_picked_lanes_row_bound_on_the_long_lane) {
+    struct Env { ~Env() { unsetenv("RADIANCE_STEP_BT_TOKENS"); unsetenv("RADIANCE_STEP_BT_LANE_TOKENS"); unsetenv("RADIANCE_PP_LONG_LANE"); } } env;
+    auto mk = [](int64_t prompt, int32_t mt) {
+        Request r;
+        r.prompt.assign((size_t)prompt, 7);
+        r.max_tokens = mt;
+        return r;
+    };
+    {
+        int l = -1;
+        int64_t m = 0;
+        setenv("RADIANCE_PP_LONG_LANE", "1", 1);
+        CHECK(LaneSet::long_lane_env(&l, &m));
+        CHECK_EQ(l, 1);
+        CHECK_EQ(m, (int64_t)16384);
+        setenv("RADIANCE_PP_LONG_LANE", "1,100", 1);
+        CHECK(LaneSet::long_lane_env(&l, &m));
+        CHECK_EQ(m, (int64_t)100);
+        for (const char* bad : { "x", "1,0", "1,", "-1", "9", "1,5x", "" }) {
+            setenv("RADIANCE_PP_LONG_LANE", bad, 1);
+            CHECK(!LaneSet::long_lane_env(&l, &m));
+        }
+        unsetenv("RADIANCE_PP_LONG_LANE");
+        CHECK(!LaneSet::long_lane_env(&l, &m));
+    }
+    auto start = [](Lanes& L, const char* g, const char* lt, const char* ll) {
+        if (g) setenv("RADIANCE_STEP_BT_TOKENS", g, 1);
+        if (lt) setenv("RADIANCE_STEP_BT_LANE_TOKENS", lt, 1);
+        if (ll) setenv("RADIANCE_PP_LONG_LANE", ll, 1);
+        L.max_ctx = 16384;
+        L.max_tok = 512;
+        L.seqs = 8;
+        L.kv_blocks = 8192;
+        const int rc = L.start(2);
+        unsetenv("RADIANCE_STEP_BT_TOKENS");
+        unsetenv("RADIANCE_STEP_BT_LANE_TOKENS");
+        unsetenv("RADIANCE_PP_LONG_LANE");
+        return rc;
+    };
+    {   /* on: lane 0 at 1024, lane 1 not capped */
+        Lanes L;
+        REQUIRE_EQ(start(L, "1024", "1024,0", "1"), RAD_OK);
+        CHECK_EQ(L.set.long_lane(), 1);
+        CHECK_EQ(L.set.row_tokens(0), (int64_t)1024);
+        CHECK_EQ(L.set.row_tokens(1), (int64_t)16384);
+        CHECK_EQ(L.set.llp_reach(mk(1000, 100000)), (int64_t)(1000 + 16384));
+        CHECK_EQ(L.set.llp_reach(mk(1000, 6)), (int64_t)1006);
+        CHECK_EQ(L.set.pick(), 0);
+        CHECK_EQ(L.set.pick(500), 0);
+        CHECK_EQ(L.set.pick(1024), 0);
+        CHECK_EQ(L.set.pick(1025), 1);
+        CHECK_EQ(L.set.pick(L.set.llp_reach(mk(5000, 6))), 1);
+        /* lane 0 busier: a short one goes to lane 1 by load, a long one too; lane 1 busier: the short one to lane 0, the long one to 1 */
+        for (int i = 0; i < 2; ++i) CHECK(L.submit(0, 100, 6, 2000 + 100 * i) != 0);
+        CHECK_EQ(L.set.pick(500), 1);
+        CHECK_EQ(L.set.pick(5000), 1);
+        for (int i = 0; i < 4; ++i) CHECK(L.submit(1, 100, 6, 3000 + 100 * i) != 0);
+        CHECK_EQ(L.set.pick(500), 0);
+        CHECK_EQ(L.set.pick(5000), 1);
+        CHECK_EQ(L.set.pick(-1), 0);
+        CHECK_EQ(L.set.llp_counts().picked, (int64_t)3);
+    }
+    {   /* ,M bounds the max_tokens a reach counts */
+        Lanes L;
+        REQUIRE_EQ(start(L, "1024", "1024,0", "1,10"), RAD_OK);
+        CHECK_EQ(L.set.llp_reach(mk(1000, 100000)), (int64_t)1010);
+        CHECK_EQ(L.set.pick(L.set.llp_reach(mk(1000, 100000))), 0);
+        CHECK_EQ(L.set.pick(L.set.llp_reach(mk(1020, 100000))), 1);
+    }
+    {   /* equal bounds (SBT alone): nothing moves */
+        Lanes L;
+        REQUIRE_EQ(start(L, "1024", nullptr, "1"), RAD_OK);
+        CHECK_EQ(L.set.long_lane(), 1);
+        CHECK_EQ(L.set.pick(5000), 0);
+        CHECK_EQ(L.set.llp_counts().picked, (int64_t)0);
+    }
+    {   /* unset: pick(reach) = pick() */
+        Lanes L;
+        REQUIRE_EQ(start(L, "1024", "1024,0", nullptr), RAD_OK);
+        CHECK_EQ(L.set.long_lane(), -1);
+        CHECK_EQ(L.set.pick(5000), 0);
+        CHECK_EQ(L.set.pick(5000), L.set.pick());
+    }
+    {   /* not a decode lane: off */
+        Lanes L;
+        REQUIRE_EQ(start(L, "1024", "1024,0", "2"), RAD_OK);
+        CHECK_EQ(L.set.long_lane(), -1);
+        CHECK_EQ(L.set.pick(5000), 0);
+    }
+}
+
+/* PRB track 29.11. lever LLP-H's WST rule (LaneSet::wait_scan_locked, lever WST): a fresh waiting request is never moved to a lane
+ * whose row bound its reach passes -- it stays on the long lane -- while a short one moves as before; unset, both move. */
+TEST(llp_wst_moves_no_request_to_a_lane_its_rows_pass) {
+    struct Env { ~Env() { unsetenv("RADIANCE_STEP_BT_TOKENS"); unsetenv("RADIANCE_STEP_BT_LANE_TOKENS"); unsetenv("RADIANCE_PP_LONG_LANE"); } } env;
+    auto run = [&](bool on, int* moved_long, int* moved_short, int64_t* kept) -> int {
+        setenv("RADIANCE_STEP_BT_TOKENS", "1024", 1);
+        setenv("RADIANCE_STEP_BT_LANE_TOKENS", "1024,0", 1);
+        if (on) setenv("RADIANCE_PP_LONG_LANE", "1", 1);
+        Lanes L;
+        L.max_ctx = 16384;
+        L.max_tok = 512;
+        L.seqs = 8;
+        L.kv_blocks = 8192;
+        const int rc = L.start(2);
+        unsetenv("RADIANCE_STEP_BT_TOKENS");
+        unsetenv("RADIANCE_STEP_BT_LANE_TOKENS");
+        unsetenv("RADIANCE_PP_LONG_LANE");
+        if (rc != RAD_OK) return rc;
+        const uint64_t lg = L.submit(1, 5000, 6, 1000);
+        const uint64_t s1 = L.submit(1, 100, 6, 7000), s2 = L.submit(1, 100, 6, 7200), s3 = L.submit(1, 100, 6, 7400);
+        if (!lg || !s1 || !s2 || !s3) return -1;
+        L.set.wait_scan_locked(0, 8);
+        *moved_long = L.set.owner(lg) == &L.at(0) ? 1 : 0;
+        *moved_short = (L.set.owner(s1) == &L.at(0)) + (L.set.owner(s2) == &L.at(0)) + (L.set.owner(s3) == &L.at(0));
+        *kept = L.set.llp_counts().wst_kept;
+        return RAD_OK;
+    };
+    int ml = -1, ms = -1;
+    int64_t k = -1;
+    REQUIRE_EQ(run(false, &ml, &ms, &k), RAD_OK);
+    fprintf(stderr, "    LLP WST: unset -- long moved %d, short moved %d\n", ml, ms);
+    CHECK_EQ(ml, 1);   /* the control: WST moves the long one too (the oldest first) */
+    CHECK(ms >= 1);
+    CHECK_EQ(k, (int64_t)0);
+    REQUIRE_EQ(run(true, &ml, &ms, &k), RAD_OK);
+    fprintf(stderr, "    LLP WST: on -- long moved %d, short moved %d, kept %lld\n", ml, ms, (long long)k);
+    CHECK_EQ(ml, 0);
+    CHECK(ms >= 1);
+    CHECK(k >= 1);
+}
+
+/* PRB track 29.11. lever LLP (T + H) over two lanes through the engine's lane loop (lever SBT's two-lane case): a 15,000-token prompt
+ * alone in its lane, whose chunks it lends into lane 0 beside lane 0's decoders. RADIANCE_STEP_BT_TOKENS=1024 + LLP-T "1024,0" + LLP-H 1: the
+ * long prompt homes on lane 1 (pick), lane 0 lends it no piece past its bound (kept home), so no lane trims a step; LLP-T alone (the
+ * control) trims lane 0 beside the pieces lent into it. Every build inside its regions, every row its sequence's table, every request
+ * the unset run's tokens. */
+TEST(llp_lanes_long_prompt_on_the_long_lane_trims_no_step_and_every_request_ends_the_same) {
+    struct Env { ~Env() { unsetenv("RADIANCE_STEP_BT_TOKENS"); unsetenv("RADIANCE_STEP_BT_LANE_TOKENS"); unsetenv("RADIANCE_PP_LONG_LANE"); } } env;
+    struct Out { std::map<int, std::vector<int32_t>> out; int over = 0, bad = 0, builds = 0, failed = 0, home = -1; int64_t trims[2] = {}, lend_kept = 0, lent = 0;
+                 bool broken = false; };
+    auto run = [&](const char* g, const char* lt, const char* ll) {
+        Out o;
+        if (g) setenv("RADIANCE_STEP_BT_TOKENS", g, 1);
+        if (lt) setenv("RADIANCE_STEP_BT_LANE_TOKENS", lt, 1);
+        if (ll) setenv("RADIANCE_PP_LONG_LANE", ll, 1);
+        Lanes L;
+        L.max_ctx = 16384;
+        L.max_tok = 512;
+        L.seqs = 8;
+        L.kv_blocks = 8192;
+        const int rc = L.start(2);
+        unsetenv("RADIANCE_STEP_BT_TOKENS");
+        unsetenv("RADIANCE_STEP_BT_LANE_TOKENS");
+        unsetenv("RADIANCE_PP_LONG_LANE");
+        if (rc != RAD_OK) { o.failed = 1000; return o; }
+        /* the long prompt where the server's pick puts it (reach 15,006), alone in its lane (its chunks on the one-process grid,
+         * lent to the other lane); the decoders on lane 0 */
+        Request probe;
+        probe.prompt.assign(15000, 1);
+        probe.max_tokens = 6;
+        o.home = L.set.long_lane() >= 0 ? L.set.pick(L.set.llp_reach(probe)) : 1;
+        std::vector<std::pair<int, uint64_t>> ids;
+        ids.emplace_back(o.home, L.submit(o.home, 15000, 6));
+        for (int i = 0; i < 5; ++i) ids.emplace_back(0, L.submit(0, 100, 60, 3000 + 200 * i));
+        for (auto& [l, id] : ids) CHECK(id != 0);
+        auto tok_of = [](uint64_t seq, int64_t pos) { return (int32_t)(100 + (seq * 131 + (uint64_t)pos * 7) % 50000); };
+        const int lanes = 2;
+        std::vector<int> fifo;
+        std::vector<char> busy((size_t)lanes, 0);
+        int next = 0;
+        for (int round = 0; round < 6000; ++round) {
+            bool all = true;
+            for (auto& [l, id] : ids) {
+                const Request* r = L.req(l, id);
+                all = all && (!r || r->state == ReqState::Finished || r->state == ReqState::Failed);
+            }
+            if (all) break;
+            for (int k = 0; k < lanes; ++k) {
+                const int l = (next + k) % lanes;
+                if (busy[(size_t)l]) continue;
+                std::vector<int> order;
+                for (int j = 1; j < lanes; ++j)
+                    if (!busy[(size_t)((l + j) % lanes)]) order.push_back((l + j) % lanes);
+                for (int f : fifo) order.push_back(f);
+                const RadBatch* b = L.plan(l, order);
+                if (!b) continue;
+                ++o.builds;
+                const StepPlan& p = L.at(l).plan();
+                const RadKVGroupBatch& x = b->kv[0];
+                if (b->n_seq * x.block_table_pitch > L.at(l).batch_builder().bt_cap_entries(0)) ++o.over;
+                for (int64_t i = 0; i < b->n_seq; ++i) {
+                    const std::vector<int32_t>& tb = L.kv.block_table(p.e[(size_t)i].seq, 0);
+                    for (int64_t j = 0; j < x.block_table_pitch; ++j)
+                        if (x.block_table[i * x.block_table_pitch + j] != (j < (int64_t)tb.size() ? tb[(size_t)j] : -1)) { ++o.bad; break; }
+                }
+                busy[(size_t)l] = 1;
+                fifo.push_back(l);
+                next = (l + 1) % lanes;
+            }
+            if (fifo.empty()) break;
+            const int l = fifo.front();
+            fifo.erase(fifo.begin());
+            const StepPlan& p = L.at(l).plan();
+            std::vector<int32_t> a(p.e.size(), 0), tk(p.e.size(), 0);
+            std::vector<uint8_t> eo(p.e.size(), 0);
+            for (size_t i = 0; i < p.e.size(); ++i) tk[i] = tok_of(p.e[i].seq, p.e[i].ctx_len + p.e[i].n_tokens);
+            Scheduler::StepResult r;
+            r.n_seq = (int)p.e.size();
+            r.n_accepted = a.data();
+            r.token = tk.data();
+            r.eos = eo.data();
+            if (L.at(l).commit(r) < 0) ++o.failed;
+            busy[(size_t)l] = 0;
+        }
+        /* keyed by submit order (ids differ by run only through the fixture's counter, which is the same) */
+        for (size_t i = 0; i < ids.size(); ++i)
+            if (const Request* r = L.req(ids[i].first, ids[i].second)) o.out[(int)i] = r->output;
+        for (int l = 0; l < lanes; ++l) o.trims[l] = L.at(l).bt_counts()[0];
+        o.lend_kept = L.set.llp_counts().lend_kept;
+        o.lent = L.set.counts().pieces;
+        o.broken = !L.set.broken().empty();
+        return o;
+    };
+    const Out ref = run(nullptr, nullptr, nullptr);
+    const Out ctl = run("1024", "1024,0", nullptr);   /* LLP-T alone, the long prompt on lane 1 as with LLP-H */
+    const Out llp = run("1024", "1024,0", "1");
+    fprintf(stderr, "    LLP lanes: unset %d builds (%lld lent); LLP-T alone %d builds, lane 0 / 1 trims %lld / %lld (%lld lent); LLP %d builds, "
+            "home %d, trims %lld / %lld, lends kept home %lld (%lld lent); over %d / %d, bad %d / %d\n", ref.builds, (long long)ref.lent, ctl.builds,
+            (long long)ctl.trims[0], (long long)ctl.trims[1], (long long)ctl.lent, llp.builds, llp.home, (long long)llp.trims[0],
+            (long long)llp.trims[1], (long long)llp.lend_kept, (long long)llp.lent, ctl.over, llp.over, ctl.bad, llp.bad);
+    CHECK_EQ(ref.failed, 0);
+    CHECK_EQ(ctl.failed, 0);
+    CHECK_EQ(llp.failed, 0);
+    CHECK(!ref.broken && !ctl.broken && !llp.broken);
+    CHECK_EQ(llp.home, 1);
+    CHECK_EQ(ctl.over, 0);
+    CHECK_EQ(llp.over, 0);
+    CHECK_EQ(ctl.bad, 0);
+    CHECK_EQ(llp.bad, 0);
+    CHECK(ctl.trims[0] > 0);   /* the control: pieces past lane 0's bound lent into it trim its steps */
+    CHECK_EQ(ctl.trims[1], (int64_t)0);
+    CHECK_EQ(llp.trims[0], (int64_t)0);
+    CHECK_EQ(llp.trims[1], (int64_t)0);
+    CHECK(llp.lend_kept > 0);
+    REQUIRE_EQ(llp.out.size(), ref.out.size());
+    REQUIRE_EQ(ctl.out.size(), ref.out.size());
+    for (const auto& [i, toks] : ref.out) {
+        CHECK(!toks.empty());
+        CHECK(llp.out.at(i) == toks);
+        CHECK(ctl.out.at(i) == toks);
+    }
+}
+
+/* PRB track 29.11. lever SBF (the SBT livelock fix, Scheduler::bt_trim): a BG lane's step of two lent pieces that both carry a
+ * snapshot (fixed rows: never held by SBT) beside a long row, past the region together (RADIANCE_STEP_BT_TOKENS=1024, max_ctx
+ * 32768: C = 2,049 entries of attn = one 32k row; pieces at 20,000 / 18,000 tokens take a pitch of 1,472 / 1,344 each) -- lever
+ * SBT refused that plan at every step (AgentX s4 / s5b / s8 / cl2: 14k-53k refusals, the lane dead to the stop). Now the first
+ * stays, the second goes back to the lane's inbox as a failed build's piece (its snapshot field kept), the two take turns
+ * (longest held first), and a plan whose fixed rows fit is trimmed as before (a decode row held, no SBF count). */
+TEST(lanes_sbf_fixed_lent_pieces_past_the_tables_go_back_to_their_inbox_and_take_turns) {
+    struct Env { ~Env() { unsetenv("RADIANCE_STEP_BT_TOKENS"); } } env;
+    setenv("RADIANCE_STEP_BT_TOKENS", "1024", 1);
+    Lanes L;
+    L.max_ctx = 32768;
+    L.max_tok = 512;
+    L.seqs = 8;
+    L.kv_blocks = 8192;
+    REQUIRE_EQ(L.start(2), RAD_OK);
+    unsetenv("RADIANCE_STEP_BT_TOKENS");
+    Scheduler& s1 = L.at(1);
+    REQUIRE(s1.batch_builder().bt_capped());
+    const uint64_t a = 900001, b = 900002, c = 900003, g = 900004;
+    REQUIRE_EQ(L.kv.add_sequence(g), RAD_OK);
+    REQUIRE(L.kv.ensure(g, 256) >= 0);
+    REQUIRE_EQ(L.kv.add_sequence(a), RAD_OK);
+    REQUIRE_EQ(L.kv.add_sequence(b), RAD_OK);
+    REQUIRE_EQ(L.kv.add_sequence(c), RAD_OK);
+    REQUIRE(L.kv.ensure(a, 20000 + 256) >= 0);
+    REQUIRE(L.kv.ensure(b, 18000 + 256) >= 0);
+    REQUIRE(L.kv.ensure(c, 300) >= 0);
+    auto piece = [](uint64_t seq, int32_t ctx, int32_t n, int32_t ck) {
+        StepEntry e;
+        e.seq = seq;
+        e.ctx_len = ctx;
+        e.n_tokens = n;
+        e.is_prefill = true;
+        e.home = 0;
+        e.ckpt_slot = ck;
+        return e;
+    };
+    StepPlan p;
+    p.e.push_back(piece(a, 20000, 256, 3));
+    p.e.push_back(piece(b, 18000, 256, 4));
+    p.n_tok = 512;
+    p.phase = RAD_PHASE_PREFILL;
+    StepPlan one;
+    one.e.push_back(p.e[0]);
+    CHECK(s1.batch_builder().bt_fits(one, L.kv, true));       /* each alone fits (one row of max_ctx always does) */
+    CHECK(!s1.batch_builder().bt_fits(p, L.kv, true));        /* the two fixed rows together do not */
+    const size_t in0 = L.set.inbox_n_locked(1);
+    s1.bt_trim_for_test(p);
+    REQUIRE_EQ((int)s1.plan().e.size(), 1);
+    CHECK_EQ(s1.plan().e[0].seq, a);                          /* plan order at the first hold */
+    CHECK_EQ(s1.bt_fixed_lent_held(), (int64_t)1);
+    CHECK_EQ(s1.bt_held(), (int64_t)1);
+    CHECK_EQ((int64_t)L.set.inbox_n_locked(1), (int64_t)(in0 + 1));   /* b back in lane 1's inbox */
+    CHECK(s1.batch_builder().bt_fits(s1.plan(), L.kv, true));
+    CHECK_EQ(s1.plan().n_tok, (int64_t)256);
+    s1.bt_trim_for_test(p);                                   /* the next step: b waited a step, so b runs and a waits */
+    REQUIRE_EQ((int)s1.plan().e.size(), 1);
+    CHECK_EQ(s1.plan().e[0].seq, b);
+    CHECK_EQ(s1.plan().e[0].ckpt_slot, 4);
+    CHECK_EQ(s1.bt_fixed_lent_held(), (int64_t)2);
+    s1.bt_trim_for_test(p);                                   /* and back */
+    REQUIRE_EQ((int)s1.plan().e.size(), 1);
+    CHECK_EQ(s1.plan().e[0].seq, a);
+    /* fixed rows that fit: SBT's trim as before -- the fixed piece stays, the decode row beside it waits, no SBF count */
+    StepEntry d;
+    d.seq = c;
+    d.ctx_len = 300;
+    d.n_tokens = 1;
+    d.is_prefill = false;
+    d.home = -1;
+    StepPlan q;
+    q.e.push_back(piece(a, 20000, 256, 3));
+    q.e.push_back(d);
+    q.n_tok = 257;
+    CHECK(!s1.batch_builder().bt_fits(q, L.kv, true));
+    const int64_t fl = s1.bt_fixed_lent_held();
+    s1.bt_trim_for_test(q);
+    REQUIRE_EQ((int)s1.plan().e.size(), 1);
+    CHECK_EQ(s1.plan().e[0].seq, a);
+    CHECK_EQ(s1.bt_fixed_lent_held(), fl);
+    CHECK_EQ(s1.bt_held(), (int64_t)1);
+    /* a plan inside the rule: untouched */
+    StepPlan r;
+    r.e.push_back(piece(g, 0, 256, 5));
+    r.e.push_back(d);
+    r.n_tok = 257;
+    CHECK(s1.batch_builder().bt_fits(r, L.kv, true));
+    s1.bt_trim_for_test(r);
+    CHECK_EQ((int)s1.plan().e.size(), 2);
+    CHECK_EQ(s1.bt_held(), (int64_t)0);
+    CHECK_EQ(s1.bt_fixed_lent_held(), fl);
 }
 
 TEST(lanes_a_failed_build_takes_back_the_chunks_it_lent) {

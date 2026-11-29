@@ -3095,6 +3095,13 @@ struct PrbRig {
     std::vector<int32_t> units;
     std::vector<std::vector<uint8_t>> want;
     Loan        loan;   /* lever IFL's tests (tp8 loop R114): an arena lender when build(.., true) */
+    int32_t     keep_from = -1;   /* lever PHK (PRB track dev1129): MoverConfig::trunk_keep_from */
+    int         d = 0;
+    int dispatch() {   /* lever PHK's heat swaps: as LoanRig's */
+        RAD_TRY(m.begin_dispatch(d++, &h));
+        work.run(compute);
+        return m.balance(&h);
+    }
     PrbRig() {
         for (int l = 0; l < kL; ++l) {
             std::vector<rad_weight> g;
@@ -3125,6 +3132,7 @@ struct PrbRig {
         mc.turnover_slots = 0;
         mc.trunk_keep = keep;
         mc.trunk_layers = kL;
+        mc.trunk_keep_from = keep_from;
         RAD_TRY(m.init(f.prog, plan, mc));
         RAD_TRY(rad_stream_create(&compute, 0));
         RAD_TRY(m.bind_compute_stream(compute));
@@ -3203,6 +3211,93 @@ TEST(lever_prb_prompt_swap_moves_the_body_in_and_back_by_address) {
         r.m.prb_settle();
         CHECK(r.resident() == before);   /* the residency the prompt found */
     }
+}
+
+/* Lever PHK (PRB track dev1129 29.11., MoverConfig::trunk_keep_from = 1): PrbRig with the body's resident units (layer 0) given no
+ * host copy. The keep pool shrinks by exactly their bytes; they are never PRB's victims (prb_resident false) while the resident units
+ * of layers >= 1 are; prompt_swap moves the pooled body in and back by address twenty times (bytes, disjoint slots, the residency
+ * the prompt found), as with every copy kept. Then heat swaps: promoting a pooled body unit against a kept unit frees its pool slot
+ * (a classic promotion: no copy left) and the kept victim drops copylessly; demoting a resident body unit takes that free slot by a
+ * copy (its bytes its own); a second such demotion with no slot free is refused (starved_pool) and moves nothing. */
+TEST(lever_phk_host_copies_only_for_the_keep_layers_and_prb_swaps_as_before) {
+    PrbRig ref;
+    REQUIRE(ref.plan.dynamic);
+    CHECK_OK(ref.build());
+    PrbRig r;
+    r.keep_from = 1;
+    CHECK_OK(r.build());
+    REQUIRE(r.m.prb_keep());
+    int64_t body_res = 0;
+    for (int32_t u : r.units)
+        if (r.plan.units[(size_t)u].layer < 1 && r.plan.units[(size_t)u].tier == Tier::VRAM) ++body_res;
+    REQUIRE(body_res >= 2);
+    CHECK_EQ(r.m.phk_skipped(), body_res);
+    CHECK_EQ(r.m.phk_skipped_bytes(), body_res * (int64_t)MiB);
+    CHECK_EQ(ref.m.phk_skipped(), (int64_t)0);
+    CHECK_EQ(r.m.prb_keep_bytes(), ref.m.prb_keep_bytes() - body_res * (int64_t)MiB);
+    for (int32_t u : r.units)
+        if (r.h.tier(u) == Tier::VRAM) CHECK(r.m.prb_resident(u) == (r.plan.units[(size_t)u].layer >= 1));
+    CHECK(r.bytes_ok());
+    const std::vector<uint8_t> before = r.resident();
+    std::vector<int32_t> body_pooled, other_res;
+    for (int32_t u : r.units) {
+        const MoveUnit& mu = r.plan.units[(size_t)u];
+        if (mu.layer < PrbRig::kB && r.m.prb_pooled(u)) body_pooled.push_back(u);
+        if (mu.layer >= PrbRig::kB && r.m.prb_resident(u)) other_res.push_back(u);
+    }
+    REQUIRE(!body_pooled.empty());
+    REQUIRE(other_res.size() >= body_pooled.size());
+    std::vector<int32_t> out(other_res.begin(), other_res.begin() + (ptrdiff_t)body_pooled.size());
+    for (int k = 0; k < 20; ++k) {
+        r.work.run(r.compute);
+        int64_t placed = 0, bytes = 0;
+        CHECK_OK(r.m.prompt_swap(body_pooled, out, &r.h, &placed, &bytes));
+        CHECK_EQ(placed, (int64_t)body_pooled.size());
+        for (int32_t u : body_pooled) CHECK(r.m.prb_resident(u));   /* PRB's swap-ins keep their pool slot: the leave drops them */
+        for (int32_t u : out) CHECK(r.m.prb_pooled(u));
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+        r.m.prb_settle();
+        r.work.run(r.compute);
+        CHECK_OK(r.m.prompt_swap(out, body_pooled, &r.h, &placed, &bytes));
+        CHECK_EQ(placed, (int64_t)out.size());
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+        r.m.prb_settle();
+        CHECK(r.resident() == before);
+    }
+    /* heat swaps over the mixed pool */
+    int32_t pb = body_pooled.front(), kv = out.front(), q = -1, q2 = -1;
+    for (int32_t u : r.units)
+        if (r.plan.units[(size_t)u].layer < 1 && r.h.tier(u) == Tier::VRAM && !r.m.prb_resident(u)) { if (q < 0) q = u; else if (q2 < 0) q2 = u; }
+    REQUIRE(q >= 0 && q2 >= 0);
+    auto settle = [&]() { for (Deadline dl; (r.h.busy(pb) || r.h.busy(kv) || r.h.busy(q) || r.h.busy(q2)) && !dl.passed();) CHECK_OK(r.dispatch()); };
+    Swap a; a.promote = pb; a.demote = kv;
+    r.h.set_busy(pb, true); r.h.set_busy(kv, true);
+    CHECK_OK(r.m.issue(a, &r.h));
+    settle();
+    CHECK(r.h.tier(pb) == Tier::VRAM);
+    CHECK(r.h.tier(kv) != Tier::VRAM);
+    CHECK(!r.m.prb_resident(pb));   /* a classic promotion: its pool slot went back to the pool */
+    CHECK(r.m.prb_pooled(kv));      /* the kept unit dropped to its own copy */
+    CHECK(r.bytes_ok());
+    const uint64_t starved0 = r.m.stats().starved_pool;
+    Swap b; b.demote = q;
+    r.h.set_busy(q, true);
+    CHECK_OK(r.m.issue(b, &r.h));
+    settle();
+    CHECK(r.h.tier(q) != Tier::VRAM);   /* took the free slot, by a copy */
+    CHECK(r.m.prb_pooled(q));
+    CHECK(r.bytes_ok());
+    CHECK_EQ(r.m.stats().starved_pool, starved0);
+    Swap c; c.demote = q2;
+    r.h.set_busy(q2, true);
+    CHECK(r.m.issue(c, &r.h) == RAD_E_FULL);   /* no pool slot free and no donor: refused */
+    settle();
+    CHECK(r.h.tier(q2) == Tier::VRAM);
+    CHECK_EQ(r.m.stats().starved_pool, starved0 + 1);
+    CHECK(r.bytes_ok());
+    CHECK(r.disjoint());
 }
 
 /* Lever PFR (tp8 loop P146, Mover::prb_defer_next): a deferred swap does every piece of bookkeeping at once -- the in units resident at
@@ -11104,6 +11199,55 @@ TEST(lever_flir_the_followers_idle_entry_recalls_the_loan_first_so_no_body_unit_
     }
     CHECK_EQ(lent_body[1], (size_t)0);   /* FLIR: no body unit in a lent slot */
     fprintf(stderr, "    FLIR rig: body units in lent slots after the entry: IFL alone %zu, FLIR %zu\n", lent_body[0], lent_body[1]);
+}
+
+/* tp8 loop D203 (lever PLG, DECODE round 147; core/place/prb_pie.h): fn4 pp_prb_x + 67108864 x K bounds PRB's entry by the decoding requests
+ * over the lanes (at most 2 x (K - 1)); + 1073741824 (PLG-L, with K) leaves a held body above that + 2. Off (K 0): every load enters, nothing
+ * leaves (today); the low 26 bits (the PRB sub-levers) never change PLG's decision. */
+TEST(lever_plg_bounds_prbs_entry_by_the_decoding_requests_and_plg_l_leaves_above_the_bound_plus_two) {
+    /* off: today's rule at every load, no leave */
+    for (int x : { 0, 6264699, 23041915, 56596347, 67108863 }) {
+        CHECK_EQ(rad::plg_k(x), 0);
+        CHECK_EQ(rad::plg_bound(x), (int64_t)-1);
+        for (int64_t d : { 0, 1, 4, 16, 32, 1000 }) {
+            CHECK(rad::plg_enters(x, d));
+            CHECK(!rad::plg_leaves(x, d));
+        }
+        CHECK(rad::plg_bits_ok(x));
+    }
+    /* K 1: only an idle decode (a lone cold: the cells, a1 -- 0 decoding) enters; K 2: up to 2; K 15: up to 28 */
+    CHECK_EQ(rad::plg_bound(67108864), (int64_t)0);
+    CHECK(rad::plg_enters(67108864, 0));
+    CHECK(!rad::plg_enters(67108864, 1));
+    CHECK(!rad::plg_enters(67108864, 32));
+    CHECK_EQ(rad::plg_bound(2 * 67108864), (int64_t)2);
+    CHECK(rad::plg_enters(2 * 67108864, 2));
+    CHECK(!rad::plg_enters(2 * 67108864, 3));
+    CHECK_EQ(rad::plg_k(15 * 67108864), 15);
+    CHECK_EQ(rad::plg_bound(15 * 67108864), (int64_t)28);
+    CHECK(rad::plg_enters(15 * 67108864, 28));
+    CHECK(!rad::plg_enters(15 * 67108864, 29));
+    /* the PRB sub-levers' bits beside it do not move the bound (the AgentX form's F + BVD = 23041915) */
+    CHECK_EQ(rad::plg_bound(23041915 + 67108864), (int64_t)0);
+    CHECK_EQ(rad::plg_bound(56596347 + 3 * 67108864), (int64_t)4);
+    /* without PLG-L a held body never leaves on load */
+    for (int64_t d : { 0, 3, 32 }) CHECK(!rad::plg_leaves(23041915 + 67108864, d));
+    /* PLG-L: leaves above the bound + 2 (K 1: 3 or more decoding; K 3: 7 or more) */
+    const int l1 = 23041915 + 67108864 + rad::kPrbXPlgLeave, l3 = 3 * 67108864 + rad::kPrbXPlgLeave;
+    CHECK(!rad::plg_leaves(l1, 0));
+    CHECK(!rad::plg_leaves(l1, 2));
+    CHECK(rad::plg_leaves(l1, 3));
+    CHECK(rad::plg_leaves(l1, 32));
+    CHECK(!rad::plg_leaves(l3, 6));
+    CHECK(rad::plg_leaves(l3, 7));
+    /* between the bound and bound + 2 the body neither enters nor leaves (no 25-GiB swap at every chunk of a load at the bound) */
+    CHECK(!rad::plg_enters(l3, 5) && !rad::plg_leaves(l3, 5));
+    /* the switch's rule: PLG-L only with K */
+    CHECK(rad::plg_bits_ok(l1));
+    CHECK(rad::plg_bits_ok(2147483647));
+    CHECK(!rad::plg_bits_ok(rad::kPrbXPlgLeave));
+    CHECK(!rad::plg_bits_ok(23041915 + rad::kPrbXPlgLeave));
+    CHECK(!rad::plg_bits_ok(-1));
 }
 
 RAD_TEST_MAIN()

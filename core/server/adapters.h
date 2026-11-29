@@ -218,7 +218,11 @@ public:
         }
         /* tp8 S5: one API request's sequences go to one lane together, admitted before a step of
          * that lane can see any of them */
-        Scheduler* to = lanes_ ? lanes_->lane(lanes_->pick()) : s_;
+        /* PRB track 29.11. lever LLP-H (RADIANCE_PP_LONG_LANE): the longest row of them picks too (off: pick() as before) */
+        int64_t reach = -1;
+        if (lanes_ && lanes_->long_lane() >= 0)
+            for (size_t i = 0; i < n; ++i) reach = std::max(reach, lanes_->llp_reach(*ps[i]));
+        Scheduler* to = lanes_ ? lanes_->lane(lanes_->pick(reach)) : s_;
         to->add_all(ps.data(), n, rc.data());
         for (size_t i = 0; i < n; ++i) {
             if (rc[i] >= 0) continue;

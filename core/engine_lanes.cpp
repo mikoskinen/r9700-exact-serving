@@ -1343,6 +1343,12 @@ void Engine::lanes_note(int64_t lane_steps, int64_t rounds_two) {
                                          : "on: the head depth held at the deepest stop there")
                                  : "off: the adaptive window's choice", per.c_str());
     }
+    if (lanes_.long_lane() >= 0) {   /* PRB track 29.11. lever LLP-H */
+        const LaneSet::LlpCounts c = lanes_.llp_counts();
+        RAD_INFO("two-node pipeline: lever LLP-H (RADIANCE_PP_LONG_LANE=%d) over the run -- %lld requests sent to lane %d past the picked "
+                 "lane's row bound, %lld WST moves and %lld decode-lane lends turned away (kept home)", lanes_.long_lane(),
+                 (long long)c.picked, lanes_.long_lane(), (long long)c.wst_kept, (long long)c.lend_kept);
+    }
     if (lanes_.lane_rows_m() > 0)   /* tp8 loop D47b */
         RAD_INFO("two-node pipeline: a decode lane's rows (RADIANCE_PP_LANE_ROWS=%lld, tp8 loop D47b) turned away %lld lends over the run",
                  (long long)lanes_.lane_rows_m(), (long long)lanes_.lane_rows_kept());
@@ -3556,6 +3562,7 @@ int Engine::step_loop_lanes() {
     if (pp_sai_n_ > 0 || pp_sai_kv_ > 0 || pp_sai_over_ > 0 || fn4::ship_after_issue())
         RAD_INFO("two-node pipeline: %s over the run", pp_sai_text().c_str());   /* tp8 loop D91 */
     short_block_line(" over the run");   /* tp8 loop D18 */
+    if (prb_mode_) plg_line("the stop", true);   /* tp8 loop D203 (lever PLG): only when it ever acted */
     if (fal_.on) fal_note(true);   /* RADIANCE_DRAFT_FORCE_AL: the realized AL by depth at the stop */
     if (dbg_inf_mode_ > 0) {   /* tp8 loop P97 round 91 (debug) */
         std::lock_guard<std::mutex> lk(dbg_inf_mu_);

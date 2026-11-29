@@ -54,13 +54,37 @@ public:
     /* The lane a new request goes to: the fewest live requests (running + waiting), then the fewest
      * drafted rows, then the most free cards, then the lowest index (RADIANCE_PP_PICK=rr: equally
      * loaded lanes in turn). */
-    int  pick() const;
+    int  pick() const { return pick(-1); }
+    /* PRB track 29.11. lever LLP-H (RADIANCE_PP_LONG_LANE=L[,M]; the leader's, read at init): `reach` = the request's longest row
+     * (llp_reach: prompt + min(max_tokens, M)); a request whose reach passes the picked lane's row bound (bt_row_tokens: its
+     * lever SBT / LLP-T T where capped, else --max-model-len) goes to decode lane L when L's bound is larger -- the long rows of
+     * a run on the one lane whose tables hold them (RADIANCE_STEP_BT_LANE_TOKENS gives it no cap), the others' steps never
+     * trimmed beside them. Off (unset, reach < 0, merged) = pick(). Only which lane a sequence lives in moves (rule A). */
+    int  pick(int64_t reach) const;
     void set_pick_rr(bool on) { pick_rr_ = on; }
+    static bool long_lane_env(int* lane, int64_t* m);
+    int  long_lane() const { return long_lane_; }
+    int64_t llp_reach(const Request& r) const {
+        return (int64_t)r.prompt.size() + std::min<int64_t>(std::max<int32_t>(r.max_tokens, 0), long_m_);
+    }
+    /* lane l's row bound (Scheduler's builder: bt_row_tokens) */
+    int64_t row_tokens(int l) const;
+    /* LLP-H's counts: requests sent to the long lane, WST moves it turned away, decode-lane lends it kept home */
+    struct LlpCounts { int64_t picked = 0, wst_kept = 0, lend_kept = 0; };
+    LlpCounts llp_counts() const {
+        if (!mu_) return {};
+        std::lock_guard<std::mutex> lk(*mu_);
+        return LlpCounts{ llp_picked_, llp_wst_, llp_lend_ };
+    }
+    void note_llp_lend_locked() { ++llp_lend_; }
     /* The lane holding request `id`, or null. */
     Scheduler* owner(uint64_t id) const;
     /* tp8 dev D7: whether lane `l` has prompt rows to plan (a waiting request, or a running one whose prompt is not all
      * computed or lent): its next step would carry prefill rows (MIXED / prefill), not decode rows alone. Takes the lock. */
     bool prefill_pending(int l) const;
+    /* tp8 loop D203 (lever PLG, the leader's PRB gate): how many running requests over every lane DECODE -- their prompt wholly
+     * computed (n_computed >= the prompt), so a prompt still in its pieces (lent ones too) is not counted. Takes the lock. */
+    int64_t decoding() const;
     /* ... and how many pieces other lanes lent it wait in its inbox (it must plan them in the promised order). */
     size_t inbox_n(int l) const {
         std::lock_guard<std::mutex> lk(*mu_);
@@ -751,6 +775,10 @@ private:
     int64_t bg_rows_kept_ = 0;              /* lends a BG lane's rows cap turned away (tp8 loop D47) */
     int64_t lane_rows_m_ = 0;               /* RADIANCE_PP_LANE_ROWS (lane_rows_m, tp8 loop D47b) */
     int64_t lane_rows_kept_ = 0;            /* lends a decode lane's rows cap turned away (tp8 loop D47b) */
+    int     long_lane_ = -1;                /* RADIANCE_PP_LONG_LANE=L (PRB track 29.11. lever LLP-H; -1 off) */
+    int64_t long_m_ = 16384;                /* RADIANCE_PP_LONG_LANE's ,M: the max_tokens a reach counts at most */
+    mutable int64_t llp_picked_ = 0;        /* LLP-H: requests pick() sent to the long lane (under the lock) */
+    int64_t llp_wst_ = 0, llp_lend_ = 0;    /* LLP-H: WST moves / decode-lane lends turned away (under the lock) */
     std::vector<int64_t> lent_to_;          /* tp8 loop D137: counted lends by the lane that took them */
     mutable std::atomic<bool> bgn_seen_{ false };   /* tp8 loop D137: BGN set at a lend path once */
     int64_t bg_join_ms_ = 0;                /* RADIANCE_PP_BG_JOIN_MS (bg_join_ms, tp8 loop P23b) */
