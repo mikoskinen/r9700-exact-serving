@@ -178,8 +178,12 @@ struct World {
     tiny::TempDir dir;
     std::string llama, llama_rad, corpus, log;
     bool ok = false;
-    /* `ng`: the 2-gram stand-in's table in the checkpoint (RADIANCE_LLAMA_TEST_NGRAM: CONV state, Engram's form) */
-    explicit World(int layers, bool ng = false) : dir(ng ? "pp_chain_ng" : layers == 6 ? "pp_chain6" : "pp_chain8") {
+    /* `ng`: the 2-gram stand-in's table in the checkpoint (RADIANCE_LLAMA_TEST_NGRAM: CONV state, Engram's form).
+     * `ds` (P3K round 3): a DSpark block drafter merged (rad-convert --draft-model, pp_e2e_test's WorldDs form), its one tap
+     * at the last layer -- inside the chain leader's tail -- and a block of 3; the near-bigram target (branch 0.1) so a share
+     * of drafts is accepted. */
+    explicit World(int layers, bool ng = false, bool ds = false)
+        : dir(ds ? (layers == 6 ? "pp_chain_ds6" : "pp_chain_ds8") : ng ? "pp_chain_ng" : layers == 6 ? "pp_chain6" : "pp_chain8") {
         if (!dir.ok()) return;
         llama = dir / "llama";
         llama_rad = dir / "llama.rad";
@@ -188,6 +192,23 @@ struct World {
         s.layers = layers;
         s.ctx = 65536;
         s.test_ngram = ng;
+        if (ds) {
+            s.branch = 0.1f;
+            const std::string draft = dir / "dspark";
+            tiny::DsparkDraft d;
+            d.taps = { (int64_t)layers - 1 };
+            if (mkdir(draft.c_str(), 0755) != 0 || !tiny::write_llama(llama, s) || !tiny::write_dspark(draft, d) ||
+                !tiny::write_text(dir / "llama.recipe", tiny::kLlamaDsparkRecipe))
+                return;
+            const int st = tiny::run({ RAD_E2E_CONVERT, llama, "-o", llama_rad, "--recipe", dir / "llama.recipe", "--draft-model", draft,
+                                       "--max-spec", "3" }, engine_env(), &log);
+            if (st != 0) { fprintf(stderr, "    rad-convert (DSpark) exited %d:\n%s\n", st, tail(log).c_str()); return; }
+            tiny::Rng r(11);
+            corpus = dir / "corpus.jsonl";
+            if (!tiny::write_text(corpus, json{ { "prompt", words(r, 170) }, { "source", "d170" } }.dump() + "\n")) return;
+            ok = true;
+            return;
+        }
         if (!tiny::write_llama(llama, s) || !tiny::write_text(dir / "llama.recipe", tiny::kLlamaFp8Recipe)) return;
         tiny::Rng r(11);
         std::string body;
@@ -204,6 +225,8 @@ struct World {
 World& world6() { static World w(6); return w; }
 World& world8() { static World w(8); return w; }
 World& world8ng() { static World w(8, true); return w; }
+World& worldds6() { static World w(6, false, true); return w; }
+World& worldds8() { static World w(8, false, true); return w; }
 
 std::vector<std::string> shape() {
     return { "--max-num-seqs", "2", "--max-num-batched-tokens", "64", "--max-model-len", "1024", "--prefill-interleave", "0" };
@@ -1343,6 +1366,160 @@ TEST(a_stage_that_reaches_its_links_late_does_not_trip_the_others_silence_watch)
         }
         fprintf(stderr, "    control (RADIANCE_PP_CHAIN_WATCH_FIRST=0, stage 2 late): the chain went down on the silence watch %d\n", silence);
         CHECK(silence);
+    }
+}
+
+/* P3K round 3 (card run p3all2, 29.11.; COORD 22:44 / 22:52): rule B of a DRAFTED looped chain, and why the cards' identity cells
+ * broke it. p3all2's leader carried RADIANCE_DRAFT_FORCE_AL (the AgentX measurement switch, from s19's env): a chain verify of d
+ * drafts then EMITS its first f drafts AS DRAFTED, f drawn from (the lane scheduler's step number, the StepSlot, a seed)
+ * (sched/force_al.h) -- so the text a request gets depends on WHEN it runs. pp_chain_test had no drafted case. Here: the DSpark
+ * fixture (6 layers, its tap at 5 inside the leader's tail [5, 6), block 3), the looped chain 0:1+5:6 / 1:2+3:4 / 2:3+4:5 at 5
+ * lanes with S1 <-> S2 over shared rings (the card form), the cards' identity sequence: a1 (six prompts one at a time = gs: a1's
+ * form), a1b right after, a load set (the six at once beside six others = loadid's form), a1c after it:
+ *   FORCE_AL unset: a1 = a1b = a1c = the load set's six = one drafted process's tokens (rule A + B), some drafts accepted, some not;
+ *     again in the cards' lane form (BG lanes 2, ready-first, the stages' ranges in segments with 30 ms between them);
+ *   FORCE_AL on every node (the cards' golden table at depths 1-3): the forced line on the leader, and a1 vs a1b / a1c differ (the
+ *     p3all2 symptom, by construction of the switch, not the chain's), and so do two passes of ONE process under it. */
+namespace {
+struct Drafted { std::vector<int32_t> tok; long long drafted = 0, accepted = 0; };
+Drafted complete_drafted(int port, const std::vector<int32_t>& prompt, int n) {
+    const json b = { { "prompt", prompt }, { "n_predict", n }, { "temperature", 0.0 }, { "ignore_eos", true }, { "return_tokens", true } };
+    Call c;
+    std::string out;
+    Drafted d;
+    if (!(c.send(port, "/completion", b.dump()) && c.read(&out) == 200)) return d;
+    const json j = json::parse(out, nullptr, false);
+    if (!j.is_object() || !j.contains("tokens")) return d;
+    d.tok = j["tokens"].get<std::vector<int32_t>>();
+    d.drafted = j.value(json::json_pointer("/timings/draft_n"), (long long)0);
+    d.accepted = j.value(json::json_pointer("/timings/draft_n_accepted"), (long long)0);
+    return d;
+}
+/* the identity set's six prompts: one repetitive (the drafter can follow it), five of words */
+std::vector<std::pair<std::vector<int32_t>, int>> id_prompts() {
+    std::vector<std::pair<std::vector<int32_t>, int>> p;
+    std::vector<int32_t> rep;
+    for (int k = 0; k < 6; ++k) for (int32_t t : prompt_ids(21, 24)) rep.push_back(t);
+    p.push_back({ rep, 40 });
+    for (uint64_t s : { 22, 23, 24, 25, 26 }) p.push_back({ prompt_ids(s, 40 + 9 * s), 36 });
+    return p;
+}
+std::vector<Drafted> id_alone(int port) {
+    std::vector<Drafted> out;
+    for (const auto& q : id_prompts()) out.push_back(complete_drafted(port, q.first, q.second));
+    return out;
+}
+/* the six at once beside six others; the six's replies */
+std::vector<Drafted> id_load(int port) {
+    std::vector<std::future<Drafted>> f, other;
+    for (const auto& q : id_prompts())
+        f.push_back(std::async(std::launch::async, [port, q] { return complete_drafted(port, q.first, q.second); }));
+    for (uint64_t s : { 31, 32, 33, 34, 35, 36 })
+        other.push_back(std::async(std::launch::async, [port, s] { return complete_drafted(port, prompt_ids(s, 30 + 11 * s), 30); }));
+    std::vector<Drafted> out;
+    for (auto& x : f) out.push_back(x.get());
+    for (auto& x : other) x.get();
+    return out;
+}
+int n_differ(const std::vector<Drafted>& a, const std::vector<Drafted>& b) {
+    int n = 0;
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i) n += a[i].tok != b[i].tok || a[i].tok.empty();
+    return n + (int)(a.size() > b.size() ? a.size() - b.size() : b.size() - a.size());
+}
+}  // namespace
+
+TEST(a_drafted_looped_chain_keeps_rule_b_and_the_forced_acceptance_does_not) {
+    World& w = worldds6();
+    REQUIRE(w.ok);
+    REQUIRE(worldds8().ok);
+    const char* kStages = "0:1+5:6/1:2+3:4/2:3+4:5";
+    tiny::TempDir shm("pp_chain_det");
+    const std::vector<std::string> fshm = { "RADIANCE_PP_CHAIN_LINK=shm", "RADIANCE_PP_CHAIN_SHM_DIR=" + shm.path };
+    const std::vector<std::string> spec = { "--num-speculative-tokens", "3", "--max-num-seqs", "6" };
+    const std::string table = "1:1.81,2:2.43,3:2.90";
+    const std::vector<std::string> fal = { "RADIANCE_DRAFT_FORCE_AL=" + table, "RADIANCE_SPEC_DECODE_METRICS=1" };
+    /* one drafted process: the reference (FORCE_AL unset) and two passes under FORCE_AL */
+    std::vector<Drafted> ref, one_f1, one_f2;
+    for (int f = 0; f < 2; ++f) {
+        Serving one;
+        REQUIRE(one.start(w, "", spec, f ? fal : std::vector<std::string>{}));
+        if (f) { one_f1 = id_alone(one.port); one_f2 = id_alone(one.port); } else ref = id_alone(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+        if (f) CHECK(one.lead.output().find("RADIANCE_DRAFT_FORCE_AL=" + table + ": MEASUREMENT ONLY") != std::string::npos);
+    }
+    long long drafted = 0, accepted = 0;
+    for (const Drafted& d : ref) { CHECK(!d.tok.empty()); drafted += d.drafted; accepted += d.accepted; }
+    CHECK(drafted > accepted);
+    CHECK(accepted > 0);
+    const int one_ff = n_differ(one_f1, one_f2), one_fr = n_differ(ref, one_f1);
+    fprintf(stderr, "    one process, DSpark block 3: %lld drafted, %lld accepted over %zu prompts; under FORCE_AL two passes: %d of %zu "
+            "differ (vs the unforced: %d)\n", drafted, accepted, ref.size(), one_ff, ref.size(), one_fr);
+    CHECK(one_ff > 0);
+    /* arms: FORCE_AL unset; unset in the cards' lane form (BG lanes 2, ready-first, the stages' ranges in segments with 30 ms between
+     * them so other lanes' passes come between: p3all2's RADIANCE_PP_BG_LANE=2 / READY_FIRST=1 / SEG_LAYERS); FORCE_AL on */
+    struct Arm { int f; bool card; };
+    for (const Arm arm : { Arm{ 0, false }, Arm{ 0, true }, Arm{ 1, false } }) {
+        const int f = arm.f;
+        Serving pp;
+        std::vector<std::string> env = f ? cat(kSplitEnv, fal) : kSplitEnv;
+        std::vector<std::string> fe = fshm;
+        if (arm.card) {
+            env = cat(env, { "RADIANCE_PP_BG_LANE=2", "RADIANCE_PP_READY_FIRST=1" });
+            fe = cat(fe, { "RADIANCE_PP_SEG_LAYERS=1", "RADIANCE_PP_SEG_PREFILL=1", "RADIANCE_PP_SEG_ROWS=64", "RADIANCE_PP_SEG_TEST_WAIT_MS=30" });
+        }
+        /* the cards' form on 8 layers (two-layer ranges, so a range has a segment boundary): its own one-process reference */
+        World& wa = arm.card ? worldds8() : w;
+        std::vector<Drafted> ref8;
+        if (arm.card) {
+            Serving one;
+            REQUIRE(one.start(wa, "", spec));
+            ref8 = id_alone(one.port);
+            kill(one.lead.child.pid, SIGTERM);
+            CHECK_EQ(one.lead.finish(60), 0);
+        }
+        REQUIRE(pp.start(wa, arm.card ? "0:1+7:8/1:3+5:6/3:5+6:7" : kStages, cat(spec, { "--pp-lanes", "5" }), env, {}, { {}, fe, fe }));
+        const std::vector<Drafted> a1 = id_alone(pp.port), a1b = id_alone(pp.port), ld = id_load(pp.port), a1c = id_alone(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        CHECK_EQ(pp.lead.finish(60), 0);
+        std::vector<std::string> slogs;
+        for (auto& st : pp.stage) {
+            CHECK_EQ(st->finish(30), 0);
+            slogs.push_back(st->output());
+        }
+        const std::string llog = pp.lead.output();
+        long long cd = 0, ca = 0;
+        for (const Drafted& d : a1) { cd += d.drafted; ca += d.accepted; }
+        const int r1 = n_differ(arm.card ? ref8 : ref, a1), rb = n_differ(a1, a1b), rl = n_differ(a1, ld), rc = n_differ(a1, a1c);
+        const size_t at = slogs.empty() ? std::string::npos : slogs[0].rfind("the leader stopped after");
+        fprintf(stderr, "    looped chain, 5 lanes%s, shared rings, FORCE_AL %s: a1 vs one process %d, a1b vs a1 %d, load vs a1 %d, a1c vs a1 "
+                "%d (of %zu); a1 %lld drafted, %lld accepted; stage 1: %s\n", arm.card ? " (8 layers 0:1+7:8 / 1:3+5:6 / 3:5+6:7, BG 2 + segments)" : "", f ? "ON" : "unset", r1, rb,
+                rl, rc, a1.size(), cd, ca,
+                at == std::string::npos ? "(no line)" : slogs[0].substr(at, slogs[0].find('\n', at) - at).c_str());
+        for (const std::string& sl : slogs) CHECK(sl.find("shared ring file(s) unlinked") != std::string::npos);
+        if (!f) {
+            CHECK_EQ(r1, 0);
+            CHECK_EQ(rb, 0);
+            CHECK_EQ(rl, 0);
+            CHECK_EQ(rc, 0);
+            CHECK(cd > ca);
+            CHECK(ca > 0);
+            CHECK(llog.find("RADIANCE_DRAFT_FORCE_AL") == std::string::npos);
+            if (arm.card) {   /* some steps of a stage ran in segments */
+                long long segs = 0;
+                for (const std::string& sl : slogs) {
+                    const size_t q = sl.rfind(" steps in segments)");
+                    const size_t b = q == std::string::npos ? q : sl.rfind('(', q);
+                    if (b != std::string::npos) segs += std::atoll(sl.c_str() + b + 1);
+                }
+                CHECK(segs > 0);
+            }
+            if (r1 + rb + rl + rc) fprintf(stderr, "    leader:\n%s\n", tail(llog, 30).c_str());
+        } else {
+            CHECK(llog.find("RADIANCE_DRAFT_FORCE_AL=" + table + ": MEASUREMENT ONLY") != std::string::npos);
+            CHECK(llog.find("RADIANCE_DRAFT_FORCE_AL (measurement only) at the stop") != std::string::npos);
+            CHECK(rb + rc > 0);   /* the same prompts at other step numbers: other forced counts, other text */
+        }
     }
 }
 
