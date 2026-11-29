@@ -1125,9 +1125,13 @@ TEST(a_looped_chain_serves_one_process_tokens_with_kvram_and_the_kvix_strict_cla
         CHECK_EQ(one.lead.finish(60), 0);
     }
     REQUIRE(!ref.empty());
-    struct Arm { const char* name; int cls; int slots; int ix; int mut; };
+    /* dev1129 KVS round 2: `psg` = levers PSR + PSG (RADIANCE_KVRAM_PSR=1 + RADIANCE_KVRAM_PSR_GUARD=1 on every stage): the chain leader
+     * plans the latent class for prompt steps only under the step-composition guard; the stages apply its records; the leader names
+     * the guard, no stage warns about it */
+    struct Arm { const char* name; int cls; int slots; int ix; int mut; bool psg = false; };
     int caught = -1;
     for (const Arm a : { Arm{ "KVRAM latent class, slot cache 256", 1, 256, -1, 0 },
+                         Arm{ "KVRAM latent class, slot cache 256, levers PSR + PSG (dev1129 KVS)", 1, 256, -1, 0, true },
                          Arm{ "KVIX strict class, cache 6144 (every live table)", 2, 256, 6144, 0 },
                          Arm{ "KVIX strict class, cache 256 (rows left in place)", 2, 256, 256, 0 },
                          Arm{ "ctl: KVRAM, a promotion's copy skipped", 1, 256, -1, 1 } }) {
@@ -1136,6 +1140,7 @@ TEST(a_looped_chain_serves_one_process_tokens_with_kvram_and_the_kvix_strict_cla
                                                         "RADIANCE_HOST_VRAM_MIB=160", "RADIANCE_KVRAM_TOKENS=8192" });
         if (a.ix > 0) env.push_back("RADIANCE_KVIX_SLOT_TOKENS=" + std::to_string(a.ix));
         if (a.mut) env.push_back("RADIANCE_KVRAM_TEST_MUT=" + std::to_string(a.mut));
+        if (a.psg) env = cat(env, { "RADIANCE_KVRAM_PSR=1", "RADIANCE_KVRAM_PSR_GUARD=1" });
         Serving pp;
         const bool started = pp.start(w, kStages, { "--max-num-seqs", "6", "--pp-lanes", "3" }, env);
         if (!started) {
@@ -1186,6 +1191,24 @@ TEST(a_looped_chain_serves_one_process_tokens_with_kvram_and_the_kvix_strict_cla
         CHECK(verify_ok > 0);
         CHECK_EQ(applied, (size_t)2);
         CHECK_EQ(agreed, (size_t)3);
+        {   /* levers PSR + PSG: the leader's start lines and stop parts; no stage warns */
+            const bool psr = logs[0].find("decode promotions off (lever PSR, RADIANCE_KVRAM_PSR=1") != std::string::npos;
+            const bool psg = logs[0].find("kvram: lever PSG (RADIANCE_KVRAM_PSR_GUARD=1)") != std::string::npos;
+            const bool stop = logs[0].find("lever PSG at the stop (RADIANCE_KVRAM_PSR_GUARD=1") != std::string::npos;
+            const char* kMulti = "steps past with two or more prompt sequences ";
+            const size_t pm = logs[0].rfind(kMulti);
+            const long long multi = pm == std::string::npos ? -1 : std::atoll(logs[0].c_str() + pm + std::strlen(kMulti));
+            size_t warned = 0;
+            for (const std::string& lg : logs) warned += lg.find("RADIANCE_KVRAM_PSR_GUARD=1 ignored") != std::string::npos;
+            if (a.psg || psr || psg)
+                fprintf(stderr, "    %s: leader PSR line %s, PSG line %s, PSG stop lines %s, steps past with two or more prompt sequences %lld, "
+                                "nodes warning %zu\n", a.name, psr ? "yes" : "no", psg ? "yes" : "no", stop ? "yes" : "no", multi, warned);
+            CHECK_EQ(psr, a.psg);
+            CHECK_EQ(psg, a.psg);
+            CHECK_EQ(stop, a.psg);
+            if (a.psg) CHECK_EQ(multi, 0);
+            CHECK_EQ(warned, (size_t)0);
+        }
     }
     fprintf(stderr, "    control (a promotion's copy skipped) caught: %d\n", caught);
     CHECK_EQ(caught, 1);
