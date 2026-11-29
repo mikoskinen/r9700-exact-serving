@@ -2,7 +2,7 @@
  * the W1 walk over the whole vocabulary SAMPLED, on the host SIMT emulator.
  *
  * deepseek41 issues it `steps` + 1 times a query pass with an all_gather of the per-rank keys (eight u64 a sequence a
- * rank) between steps. This test runs that sequence over W = 1 .. 4 ranks (the shards as deepseek41 splits the
+ * rank) between steps. This test runs that sequence over W = 1 .. 8 ranks (5 .. 8: track small 29.11., TP8 on one node) (the shards as deepseek41 splits the
  * vocabulary; the gather as all_gather moves the bytes: rank w's eight keys of sequence s at [s][8 w .. 8 w + 8)) and
  * holds every rank's tokens AND every round's coupled state to a plain host walk byte for byte:
  *
@@ -143,6 +143,7 @@ RadParam pint(const char* k, int64_t v) { RadParam p{}; p.key = k; p.kind = RAD_
 /* The sharded sampled walk over W ranks as deepseek41 issues it: every rank's tokens (pitch steps + 2, padding -77)
  * and states ([steps][S + 1 rows][38]: the row past the batch must stay untouched). False on a refused launch or a
  * counter left nonzero. */
+int g_drop_from = 0;   /* control (track small): > 0 zeroes the gathered keys of ranks >= it (a merge that reads 32 keys only) */
 bool sharded_walk(const Walk& w, int W, std::vector<std::vector<int32_t>>& tok,
                   std::vector<std::vector<RadMtpCoupleState>>& st, std::string* why) {
     const int S = w.S, steps = w.steps, tp = steps + 2, rows = S + 1;
@@ -211,7 +212,8 @@ bool sharded_walk(const Walk& w, int W, std::vector<std::vector<int32_t>>& tok,
             for (int s = 0; s < S; ++s)
                 for (int r = 0; r < W; ++r)
                     for (int q = 0; q < 8; ++q)
-                        gath[(size_t)((s * W + r) * 8 + q)] = keys[(size_t)r][(size_t)(s * 8 + q)];
+                        gath[(size_t)((s * W + r) * 8 + q)] =
+                            g_drop_from > 0 && r >= g_drop_from ? 0ull : keys[(size_t)r][(size_t)(s * 8 + q)];
     }
     return true;
 }
@@ -349,7 +351,7 @@ int main(int argc, char** argv) {
             std::vector<uint16_t> w1, w2;
             fill_random(w, w1, w2, rng, c.ts, c.ls, c.bad, c.greedy_every, c.qt);
             check(c.greedy_every == 1 ? "random, every row greedy (temperature 0)" : c.bad ? "random, anchors out of vocab"
-                                                                                        : "random", w, { 1, 2, 3, 4 });
+                                                                                        : "random", w, { 1, 2, 3, 4, 5, 6, 7, 8 });
         }
 
     /* ---- tp8 loop D18: DSpark's short block (deepseek41 RADIANCE_DS41_DSPARK_SHORT=1 / 2): 1 / 2 steps at anchor stride 1 / 2 */
@@ -359,7 +361,7 @@ int main(int argc, char** argv) {
             w.V = c.V; w.R = c.R; w.S = c.S; w.steps = st; w.astride = st;
             std::vector<uint16_t> w1, w2;
             fill_random(w, w1, w2, rng, c.ts, c.ls, c.bad, c.greedy_every, c.qt);
-            check(st == 1 ? "short block of 1 row (one step)" : "short block of 2 rows (two steps)", w, { 1, 2, 3, 4 });
+            check(st == 1 ? "short block of 1 row (one step)" : "short block of 2 rows (two steps)", w, { 1, 2, 3, 4, 5, 8 });
         }
 
     /* ---- a draw naming another card, and q_temp 0 / -1 / inf / NaN: status -1, the greedy token */
@@ -383,7 +385,7 @@ int main(int argc, char** argv) {
         std::printf("%-54s rows 1..5 every round status -1: %s\n", "another card, q_temp 0 / -1 / inf / NaN (reference)",
                     m1 == 5 * w.steps ? "yes" : "NO");
         if (m1 != 5 * w.steps) ++g_fails;
-        check("another card, q_temp 0 / -1 / inf / NaN", w, { 1, 2, 4 });
+        check("another card, q_temp 0 / -1 / inf / NaN", w, { 1, 2, 4, 8 });
     }
     /* ---- NaN, -inf and +inf logits */
     {
@@ -399,7 +401,40 @@ int main(int argc, char** argv) {
         for (int v = 0; v < w.V; ++v) all_inf[v] = -std::numeric_limits<float>::infinity();
         all_inf[1500] = std::numeric_limits<float>::quiet_NaN();
         w.logits[(size_t)(0 * w.steps + 3) * w.V + 700] = std::numeric_limits<float>::infinity();   /* +inf: Q refused */
-        check("NaN / -inf / +inf logits, a row of NaN, a row of -inf", w, { 1, 2, 3, 4 });
+        check("NaN / -inf / +inf logits, a row of NaN, a row of -inf", w, { 1, 2, 3, 4, 6, 8 });
+    }
+
+    /* ---- track small (29.11.): TP8 on one node -- a wider shard set at the drafter's rank 256, eight sequences (one pass),
+     * the five-step block; then the controls: world 9 refused at launch, and a merge that reads only the first four ranks'
+     * gathered keys (the published one-key-a-lane form at world 8) must draft other tokens */
+    {
+        Walk w;
+        w.V = 9001; w.R = 256; w.S = 8;
+        std::vector<uint16_t> w1, w2;
+        std::mt19937 rng8(8888);   /* its own: the cases after it draw what they drew before */
+        fill_random(w, w1, w2, rng8, 0.4f, 2.5f, false, 3, 1.0f);
+        check("tp8: V 9001, eight sequences, rows 1 in 3 greedy", w, { 4, 7, 8 });
+        std::vector<std::vector<int32_t>> tok;
+        std::vector<std::vector<RadMtpCoupleState>> st;
+        std::string why;
+        ++g_cases;
+        const bool r9 = sharded_walk(w, 9, tok, st, &why);
+        std::printf("%-54s W 9: %s\n", "tp8 control: world 9", r9 ? "SERVED (want refused)" : "refused at launch (as it must)");
+        if (r9) ++g_fails;
+        std::vector<int32_t> want;
+        std::vector<RadMtpCoupleState> wst;
+        ref_walk(w, want, wst);
+        g_drop_from = 4;
+        ++g_cases;
+        const bool rc = sharded_walk(w, 8, tok, st, &why);
+        g_drop_from = 0;
+        int cbad = 0;
+        if (rc)
+            for (int s = 0; s < w.S; ++s)
+                for (int l = 0; l < w.steps; ++l) cbad += tok[0][(size_t)s * (w.steps + 2) + l] != want[(size_t)s * w.steps + l];
+        std::printf("%-54s W 8: %s (%d of %d tokens differ)\n", "tp8 control: ranks 4..7's keys dropped",
+                    rc && cbad > 0 ? "caught" : "NOT CAUGHT", cbad, w.S * w.steps);
+        if (!rc || cbad == 0) ++g_fails;
     }
 
     /* ---- the law: x ~ Q, Q = softmax(score / q_temp) over the eight best */

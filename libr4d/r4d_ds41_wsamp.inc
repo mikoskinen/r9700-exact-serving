@@ -21,7 +21,7 @@ static const RadOperandSpec oDs41WSamp[] = {
 };
 static const RadConstraint cDs41WSamp[] = {
     C_GE("M", 1), C_GE("steps", 1), C_LE("steps", 8), C_GE("step", 0), C_GE("rank", 32), C_LE("rank", 512),
-    C_DIV("rank", 32), C_GE("n_vocab", 1), C_GE("N", 0), C_GE("vocab_off", 0), C_GE("world", 1), C_LE("world", 4),
+    C_DIV("rank", 32), C_GE("n_vocab", 1), C_GE("N", 0), C_GE("vocab_off", 0), C_GE("world", 1), C_LE("world", 8),
     C_IN("dtype", "f32"),
 };
 
@@ -45,7 +45,7 @@ SCHEMA("dspark_walk_sample_step", pDs41WSamp, oDs41WSamp,
   "sequence in passes of eight (their predecessor rows in LDS, dspark_walk_step's form 0 chain); a block's eight best "
   "keys a sequence by repeated wave maxima, the shard's eight in the last block to arrive; the merge and the draw "
   "x ~ Q a wave a sequence (lane 0 runs r4d_wsamp_step)",
-  "rank a multiple of 32 up to 512, vocab_off + N <= n_vocab, world <= 4, steps <= 8, succ 16-byte aligned, keys "
+  "rank a multiple of 32 up to 512, vocab_off + N <= n_vocab, world <= 8, steps <= 8, succ 16-byte aligned, keys "
   "[M, 16] / prev [M, 16 * world] f32 planes of eight u64 keys, scratch [M * ceil(N / 128), 16] f32, count one u32 "
   "zeroed before the first step, draw [M, 8] u32, state [steps, rows >= M, 38] u32",
   "f32 logits, bf16 pred / succ (widened exactly), f32 fma in rank order, u64 keys, FP64 Q (rad_mtp_couple_build_q), "

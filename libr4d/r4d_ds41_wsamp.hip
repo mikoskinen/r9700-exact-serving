@@ -16,6 +16,7 @@
 //       the rank's eight best, keys[s][0 .. 8) (descending, 0 = none), which the plugin gathers before step l + 1;
 //   step steps: the last position's merge only (one block).
 //
+// world 1 .. 8: at world <= 4 a wave's lane holds one gathered key, at 5 .. 8 (TP8 on one node) two (ws_wave_top8_n).
 // Keys travel in 64-byte rows (eight u64 = four whole 16-byte words: libr4d's all-gather moves whole words a row).
 // Everything a block derives from the gathered bytes is a function of those bytes, so every block and every rank
 // takes the same x, and the token, the state and the predecessor agree.
@@ -57,6 +58,30 @@ __device__ __forceinline__ unsigned long long ws_wave_top8(unsigned long long k,
         if (lane == i) mine = m;
         if (m == 0ull) break;   // the same m on every lane: a uniform exit
         if (k == m) k = 0ull;
+    }
+    return mine;
+}
+
+/* TP8 one node (track small, 29.11.2026): the wave's eight greatest keys over n <= 64 keys (src[0 .. n)), lane q's being
+ * q, q + 32: each lane keeps its own eight (r4d_wsamp_insert), then the last-block merge's extraction below (repeated wave
+ * maxima of the lanes' heads). Keys are unique (the id is in them; 0 = none), so the eight are a function of the set:
+ * the same eight ws_wave_top8 takes from one key a lane. Lane i returns the i-th (descending), lanes 8 .. 31 0. */
+__device__ __forceinline__ unsigned long long ws_wave_top8_n(const unsigned long long* src, int n, int lane) {
+    uint64_t loc[kWsK];
+#pragma unroll
+    for (int i = 0; i < kWsK; ++i) loc[i] = 0ull;
+    for (int q = lane; q < n; q += 32) r4d_wsamp_insert(loc, src[q]);
+    unsigned long long mine = 0ull;
+    for (int i = 0; i < kWsK; ++i) {
+        const unsigned long long h = loc[0];
+        const unsigned long long m = ws_wave_max(h);
+        if (lane == i) mine = m;
+        if (m == 0ull) break;   // the same m on every lane: a uniform exit
+        if (h == m) {
+#pragma unroll
+            for (int t = 0; t < kWsK - 1; ++t) loc[t] = loc[t + 1];
+            loc[kWsK - 1] = 0ull;
+        }
     }
     return mine;
 }
@@ -105,8 +130,13 @@ __global__ __launch_bounds__(kWsThreads) void dspark_wsamp_kernel(WsArgs A) {
             for (int sl = wave; sl < ng; sl += kWsWaves) {
                 const int s = g0 + sl;
                 const int nk = A.world * kWsK;
-                const unsigned long long k = lane < nk ? A.prev[(long)s * A.ppitch + lane] : 0ull;
-                const unsigned long long t = ws_wave_top8(k, lane);
+                unsigned long long t;
+                if (nk <= 32) {   // world <= 4: one key a lane (the published form)
+                    const unsigned long long k = lane < nk ? A.prev[(long)s * A.ppitch + lane] : 0ull;
+                    t = ws_wave_top8(k, lane);
+                } else {          // world 5 .. 8 (TP8 one node): two keys a lane
+                    t = ws_wave_top8_n(A.prev + (long)s * A.ppitch, nk, lane);
+                }
                 uint64_t top[kWsK];   // this sequence's eight, descending, on every lane
 #pragma unroll
                 for (int i = 0; i < kWsK; ++i) top[i] = ws_shfl64(t, i);
@@ -241,7 +271,7 @@ extern "C" int r4d_rad_dspark_walk_sample_step(const RadArgs* a, RadStream strea
     const long long N = r4d_geti_or(a, "N", 0), voff = r4d_geti_or(a, "vocab_off", 0);
     const long long world = r4d_geti_or(a, "world", 1), astride = r4d_geti_or(a, "anchor_stride", 1);
     if (steps < 1 || steps > RAD_MTP_COUPLE_MAX_ROUNDS || step < 0 || step > steps || R < 32 || R > kWsMaxRank ||
-        R % 32 || V < 1 || V > INT_MAX - 1 || N < 0 || voff < 0 || voff + N > V || world < 1 || world > 4 ||
+        R % 32 || V < 1 || V > INT_MAX - 1 || N < 0 || voff < 0 || voff + N > V || world < 1 || world > 8 ||
         astride < 1)
         return R4D_NO(RAD_E_INVAL);
 
