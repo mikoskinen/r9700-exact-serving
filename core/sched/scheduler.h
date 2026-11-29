@@ -870,6 +870,9 @@ public:
     /* VRAM audit 26.11. lever SBT's counts (bt_n_: steps trimmed, rows held, prompt rows refused, admissions refused, steps
      * not issued ahead, refill rows deferred, most / fewest rows a trimmed step kept) and the rows the last trim held */
     const int64_t*       bt_counts() const { return bt_n_; }
+    /* lever PSG (dev1129 KVS round 2): its counts (tests, the stop line) -- own prompt rows / admissions held, of them admissions, lent
+     * pieces returned, steps trimmed, steps not issued ahead */
+    const int64_t*       psg_counts() const { return psg_n_; }
     int64_t              bt_fixed_lent_held() const { return bt_fl_; }   /* PRB track 29.11. lever SBF */
     int64_t              bt_held() const { return bt_held_; }
     const BatchBuilder&  batch_builder() const { return builder_; }
@@ -1285,6 +1288,18 @@ private:
     int64_t       bt_fl_ = 0;
     bool          bt_fl_noted_ = false;
     mutable StepPlan bt_tmp_;
+    /* Lever PSG (dev1129 KVS round 2, RADIANCE_KVRAM_PSR_GUARD=1 beside lever PSR; kvram.h kvram_psg_tokens): the step-composition
+     * guard -- a step's prompt sequences' histories (ctx + rows, each rounded up to the latent's largest block, + one block) inside
+     * the latent slot cache, unless the step has one prompt sequence. Its own prompt rows are asked where lever SBT asks them
+     * (bt_prefill_fits: such a row waits a step, before its KV; an admission is refused as a full step), lent prompt pieces after
+     * the whole plan (psg_trim: back to their inbox, longest held kept first), the step issued ahead not issued past it.
+     * bt_gate(): SBT capped or PSG on (the SBT sites' gate). psg_n_: own prompt rows held, admissions refused, lent pieces
+     * returned, steps trimmed, steps not issued ahead; psg_wait_: seq -> steps its lent piece was returned in a row. */
+    bool          bt_gate() const;
+    bool          psg_fits(const StepPlan& p, const StepEntry* x) const;
+    void          psg_trim();
+    mutable int64_t psg_n_[5] = {};
+    std::unordered_map<uint64_t, int32_t> psg_wait_;
     /* Lever CBH (fn4 sched_cb_hold_ms / sched_cb_hold_k, read at every step planned; RADIANCE_SCHED_CB_HOLD_MS / _K their values
      * at start): the hold in force (ms, 0 off) and K; whether a hold stands and since when (cbh_now); its counts (fn4 GET "cbh",
      * kCbhCounts: holds, by_k, by_timeout, by_idle, by_other, hold_ms, held_steps, cob_steps, cob_newcomers, single_steps; the

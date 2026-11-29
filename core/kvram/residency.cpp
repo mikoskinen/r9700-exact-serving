@@ -58,6 +58,17 @@ bool KvramResidency::configure(KVManager& kv0, bool lend, bool follow) {
         }
         g_.push_back(std::move(g));
     }
+    /* lever PSG (dev1129 KVS round 2): the planner publishes the latent class's slot tokens to the schedulers' guard; off unless
+     * PSR plans here with RADIANCE_KVRAM_PSR_GUARD=1 */
+    {
+        int64_t tok = INT64_MAX, bs = 1;
+        for (const G& g : g_) {
+            if (g.all) continue;
+            tok = std::min<int64_t>(tok, g.n_slots * g.bs);
+            bs = std::max<int64_t>(bs, g.bs);
+        }
+        kvram_set_psg(psr_ && kvram_knobs().psr_guard && tok != INT64_MAX ? tok : 0, bs);
+    }
     kv0.kvram_track_frees(on() && !follow_);   /* its frees are drained here, each step (a follower's never: it plans nothing) */
     return on();
 }
@@ -468,8 +479,12 @@ int KvramResidency::plan_step(KVManager& kv0, const std::vector<KvramEntry>& ste
         }
         for (size_t gi = 0; gi < g_.size(); ++gi)
             if (!g_[gi].all && blocks[gi] > live_slots(g_[gi])) over = true;
+        int64_t nprompt = 0;
+        for (size_t i = 0; i < step.size(); ++i) nprompt += ss[i] && step[i].prompt;
+        st_.psr_prompt_seqs_max = std::max(st_.psr_prompt_seqs_max, nprompt);
         if (any) ++st_.psr_need_steps;
         if (over) ++st_.psr_over;
+        if (over && nprompt >= 2) ++st_.psr_over_multi;
         st_.psr_need_max = std::max(st_.psr_need_max, need);
         static constexpr int64_t kNeedAt[5] = { 524288, 1048576, 1572864, 2097152, 3145728 };
         for (int j = 0; j < 5; ++j) st_.psr_need_over[j] += need > kNeedAt[j];
@@ -789,6 +804,12 @@ std::string KvramResidency::stats_text() const {
                        (long long)st_.psr_need_over[0], (long long)st_.psr_need_over[1], (long long)st_.psr_need_over[2],
                        (long long)st_.psr_need_over[3], (long long)st_.psr_need_over[4],
                        (long long)st_.psr_victims_done, (long long)st_.psr_victims_pf, (long long)st_.psr_dec_skipped) +
+                   (kvram_psg_tokens() > 0
+                        ? fmt("; lever PSG (RADIANCE_KVRAM_PSR_GUARD=1, the guard at %lld tokens): steps past with two or more prompt "
+                              "sequences %lld, the most prompt sequences a step %lld",
+                              (long long)kvram_psg_tokens(), (long long)st_.psr_over_multi, (long long)st_.psr_prompt_seqs_max)
+                        : fmt("; steps past with two or more prompt sequences %lld, the most prompt sequences a step %lld",
+                              (long long)st_.psr_over_multi, (long long)st_.psr_prompt_seqs_max)) +
                        (any_all_ ? fmt("; KVIX strict slots pinned at most %lld of %lld", (long long)st_.ix_pinned_max,
                                        (long long)st_.ix_slots)
                                  : std::string())

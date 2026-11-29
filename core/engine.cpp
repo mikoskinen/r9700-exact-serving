@@ -2,6 +2,7 @@
  * step loop and the server it runs under. Bring-up, the drafters and the buffer probe live in
  * their own files (engine_priv.h).
  */
+#include "kvram/kvram.h"
 #include "engine_priv.h"
 #include "diag/hostthreads.h"   /* tp8 loop D156: thread roles for RADIANCE_PP_PLAY_HOST */
 #include "gen/driver.h"
@@ -333,6 +334,16 @@ Engine::~Engine() {
                               "tp8 loop D138, reads only)", kvram_.stats_text().c_str(), (double)kvram_host_ns_ / 1e6,
                               (long long)kvram_host_n_, kvram_host_n_ ? (double)kvram_host_ns_ / 1e3 / (double)kvram_host_n_ : 0.0,
                               (double)kvram_host_max_ns_ / 1e6);
+    /* lever PSG (dev1129 KVS round 2): the step-composition guard's counts over the run, a lane (the planning node; log only) */
+    if (kvram_.on() && kvram_psg_tokens() > 0)
+        for (int l = 0; l < std::max(n_lanes_, 1); ++l) {
+            if (l > 0 && (size_t)(l - 1) >= lane_sched_.size()) break;
+            const int64_t* c = sched_of(l).psg_counts();
+            RAD_INFO("lever PSG at the stop (RADIANCE_KVRAM_PSR_GUARD=1, the latent guard at %lld tokens): lane %d -- %lld prompt rows / "
+                     "admissions held by the guard (%lld of them admissions), %lld lent prompt pieces returned over %lld steps, %lld steps "
+                     "not issued ahead", (long long)kvram_psg_tokens(), l, (long long)c[0], (long long)c[1], (long long)c[2],
+                     (long long)c[3], (long long)c[4]);
+        }
     /* tp8 loop D143: the records' order across the link (the leader's frames; the follower's applies) */
     if (kvram_.on() && pp_link_)
         RAD_INFO("kvram records to the follower (tp8 loop D143%s): %lld steps' records in %lld frames, %lld of them in a frame "

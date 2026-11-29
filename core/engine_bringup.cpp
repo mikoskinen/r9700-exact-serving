@@ -6547,6 +6547,15 @@ int Engine::kvram_configure() {
                      "place)" : (humanb(k.dec_bytes) + " a step").c_str(),
              k.verify_every > 0 ? fmt(", verify every %lld steps", (long long)k.verify_every).c_str() : "",
              k.test_mut ? fmt(", TEST MUTATION %d", k.test_mut).c_str() : "");
+    /* lever PSG (dev1129 KVS round 2): the step-composition guard's start line, or why it is off */
+    if (k.psr_guard && kvram_psg_tokens() > 0)
+        RAD_INFO("kvram: lever PSG (RADIANCE_KVRAM_PSR_GUARD=1): a step's prompt sequences' histories stay inside the latent slot cache, "
+                 "%lld tokens (rounded up to %lld-token blocks, one block more a sequence), unless the step has one prompt sequence: "
+                 "a prompt row past it waits a step, a lent prompt piece past it goes back to its inbox (composition only)",
+                 (long long)kvram_psg_tokens(), (long long)kvram_psg_block());
+    else if (k.psr_guard && !pp_follower())   /* a follower plans nothing: the switch is the leader's there (silent) */
+        RAD_WARN("RADIANCE_KVRAM_PSR_GUARD=1 ignored%s: lever PSG guards lever PSR's planner (RADIANCE_KVRAM_PSR=1 on the planning node)",
+                 !k.psr ? " (RADIANCE_KVRAM_PSR is not 1)" : "");
     return RAD_OK;
 }
 

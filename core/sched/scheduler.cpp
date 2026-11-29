@@ -6,6 +6,7 @@
 
 #include "server/sink.h"
 #include "runtime/fn4_switch.h"
+#include "kvram/kvram.h"
 
 #include <algorithm>
 #include <atomic>
@@ -2323,7 +2324,98 @@ StepEntry Scheduler::bt_probe(const Request& r, int64_t ctx, int64_t n) const {
     return e;
 }
 
+/* lever PSG (dev1129 KVS round 2): see scheduler.h. Exact by composition, as lever SBT: which prompt rows share a step moves no
+ * row's bytes (rows are batch-invariant); a held own prompt row is planned unchanged at the next step, a returned lent piece is a
+ * failed build's (lane_return_piece). */
+bool Scheduler::bt_gate() const { return builder_.bt_capped() || kvram_psg_tokens() > 0; }
+
+bool Scheduler::psg_fits(const StepPlan& p, const StepEntry* x) const {
+    const int64_t cap = kvram_psg_tokens();
+    if (cap <= 0) return true;
+    const int64_t B = std::max<int64_t>(kvram_psg_block(), 1);
+    /* the prompt sequences (one entry each at most a plan; a sequence twice counts its larger history once) */
+    uint64_t seqs[64];
+    int64_t  toks[64];
+    int n = 0;
+    auto add = [&](const StepEntry& e) {
+        const int64_t t = (int64_t)e.ctx_len + (int64_t)e.n_tokens;
+        for (int i = 0; i < n; ++i)
+            if (seqs[i] == e.seq) { toks[i] = std::max(toks[i], t); return true; }
+        if (n == 64) return false;
+        seqs[n] = e.seq;
+        toks[n++] = t;
+        return true;
+    };
+    bool room = true;
+    for (const StepEntry& e : p.e)
+        if (e.is_prefill) room = add(e) && room;
+    if (x && x->is_prefill) room = add(*x) && room;
+    if (n <= 1) return true;
+    if (!room) return false;   /* more than 64 prompt sequences: past any cache this guard serves */
+    int64_t need = 0;
+    for (int i = 0; i < n; ++i) need += (toks[i] + B - 1) / B * B + B;
+    return need <= cap;
+}
+
+void Scheduler::psg_trim() {
+    if (kvram_psg_tokens() <= 0 || plan_.e.empty() || psg_fits(plan_, nullptr)) {
+        if (!psg_wait_.empty())
+            for (const StepEntry& e : plan_.e) psg_wait_.erase(e.seq);
+        return;
+    }
+    /* own prompt rows stay (each asked as planned); lent prompt pieces kept longest returned first, then plan order, while the
+     * guard holds -- the first one always when no own prompt row is in the plan (one prompt sequence always runs) */
+    const size_t n = plan_.e.size();
+    std::vector<char> keep(n, 1);
+    std::vector<size_t> lent;
+    bt_tmp_.reset();
+    bt_tmp_.n_spec = plan_.n_spec;
+    for (size_t i = 0; i < n; ++i) {
+        const StepEntry& e = plan_.e[i];
+        if (!e.is_prefill) continue;
+        if (e.home < 0) { bt_tmp_.e.push_back(e); continue; }
+        keep[i] = 0;
+        lent.push_back(i);
+    }
+    auto waited = [&](const StepEntry& e) {
+        const auto it = psg_wait_.find(e.seq);
+        return it == psg_wait_.end() ? 0 : it->second;
+    };
+    std::stable_sort(lent.begin(), lent.end(), [&](size_t a, size_t b) { return waited(plan_.e[a]) > waited(plan_.e[b]); });
+    for (size_t i : lent) {
+        bt_tmp_.e.push_back(plan_.e[i]);
+        if (bt_tmp_.e.size() == 1 || psg_fits(bt_tmp_, nullptr)) keep[i] = 1;
+        else bt_tmp_.e.pop_back();
+    }
+    std::vector<StepEntry> kept;
+    kept.reserve(n);
+    int64_t held = 0;
+    for (size_t i = 0; i < n; ++i) {
+        StepEntry& e = plan_.e[i];
+        if (keep[i]) { kept.push_back(e); continue; }
+        ++held;
+        psg_wait_[e.seq] += 1;
+        lane_return_piece(e);
+    }
+    for (const StepEntry& e : kept) psg_wait_.erase(e.seq);
+    if (psg_wait_.size() > (size_t)(4 * cfg_.max_seqs + 64)) psg_wait_.clear();   /* pieces that left without coming back */
+    if (held == 0) return;
+    plan_.e.swap(kept);
+    plan_.n_tok = 0;
+    plan_.n_spec = 0;
+    for (size_t i = 0; i < plan_.e.size(); ++i) {
+        const StepEntry& e = plan_.e[i];
+        plan_.n_tok += e.n_tokens;
+        if (!e.is_prefill) plan_.n_spec = std::max(plan_.n_spec, e.n_spec);
+        if (e.home < 0 && e.slot >= 0 && (size_t)e.slot < reqs_.size() && reqs_[(size_t)e.slot]) reqs_[(size_t)e.slot]->entry = (int32_t)i;
+    }
+    ++psg_n_[3];
+    psg_n_[2] += held;
+}
+
 bool Scheduler::bt_prefill_fits(const StepEntry* x) const {
+    if (!bt_gate()) return true;
+    if (kvram_psg_tokens() > 0 && !psg_fits(plan_, x)) { ++psg_n_[0]; return false; }
     if (!builder_.bt_capped()) return true;
     bt_tmp_.reset();
     for (const StepEntry& e : plan_.e)
@@ -3843,10 +3935,14 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t w
     if (r.cr_end > r.n_computed && r.n_computed + want > r.cr_end) want = r.cr_end - r.n_computed;
     int rc = RAD_OK;
     StepEntry bt_x;   /* VRAM audit 26.11. lever SBT: the admission's prompt row, asked of the block tables' rule */
-    if (want > 0 && builder_.bt_capped()) bt_x = bt_probe(r, r.n_computed, want);
+    if (want > 0 && bt_gate()) bt_x = bt_probe(r, r.n_computed, want);   /* lever PSG asks it too (dev1129 KVS) */
     if (want <= 0)                                          rc = RAD_E_FULL;
     else if (s.card < 0 && free_cards_.empty())             rc = RAD_E_FULL;
-    else if (builder_.bt_capped() && !bt_prefill_fits(&bt_x)) { rc = RAD_E_FULL; ++bt_n_[3]; }   /* a full step's refusal */
+    else if (bt_gate() && !bt_prefill_fits(&bt_x)) {   /* a full step's refusal (lever SBT's rule, or lever PSG's guard) */
+        rc = RAD_E_FULL;
+        if (kvram_psg_tokens() > 0 && !psg_fits(plan_, &bt_x)) ++psg_n_[1];
+        else ++bt_n_[3];
+    }
     else {
         /* The cache gives way to a new request as it does to a running one; with nothing
          * running, no other path would reclaim from it and the request would wait forever. */
@@ -5143,7 +5239,7 @@ const RadBatch* Scheduler::step() {
         if (prefill && r.cr_end > r.n_computed && r.n_computed + want > r.cr_end) want = r.cr_end - r.n_computed;
         /* VRAM audit 26.11. lever SBT: a prompt row the block tables' rule cannot hold beside this plan's prompt rows waits a
          * step, before its KV (planned unchanged at the next); decode rows are bt_trim's, after the whole plan */
-        if (prefill && builder_.bt_capped()) {
+        if (prefill && bt_gate()) {   /* lever PSG (dev1129 KVS): its guard asks the same row here */
             const StepEntry x = bt_probe(r, r.n_computed, want);
             if (!bt_prefill_fits(&x)) {
                 ++bt_n_[2];
@@ -5320,7 +5416,7 @@ const RadBatch* Scheduler::step() {
             }
             /* lever PSK-CR: no piece crosses a replay's end, as the running loop's (chunk_end stops them there; a guard) */
             if (r.cr_end > r.n_computed && r.n_computed + want > r.cr_end) want = r.cr_end - r.n_computed;
-            if (builder_.bt_capped()) {   /* VRAM audit 26.11. lever SBT: as the running loop's prompt rows */
+            if (bt_gate()) {   /* VRAM audit 26.11. lever SBT (and lever PSG): as the running loop's prompt rows */
                 const StepEntry x = bt_probe(r, r.n_computed, want);
                 if (!bt_prefill_fits(&x)) { ++bt_n_[2]; continue; }
             }
@@ -5441,7 +5537,7 @@ const RadBatch* Scheduler::step() {
             int64_t want = bi_chunk_plan(s, r, target, budget, &ckpt, false);
             if (r.cr_end > r.n_computed && r.n_computed + want > r.cr_end) want = r.cr_end - r.n_computed;   /* lever PSK-CR's guard */
             if (want <= 0 || want > budget) continue;
-            if (builder_.bt_capped()) {   /* VRAM audit 26.11. lever SBT: as the running loop's prompt rows */
+            if (bt_gate()) {   /* VRAM audit 26.11. lever SBT (and lever PSG): as the running loop's prompt rows */
                 const StepEntry x = bt_probe(r, r.n_computed, want);
                 if (!bt_prefill_fits(&x)) { ++bt_n_[2]; continue; }
             }
@@ -5802,7 +5898,7 @@ const RadBatch* Scheduler::step() {
             : had;
         psk_ckpt(s, s.seq_len(), &ckpt);   /* lever PSK design 2: a snapshot at a target only */
         bool bt_ok = true;   /* VRAM audit 26.11. lever SBT: the grown chunk inside the block tables' rule, else it stays */
-        if (grown > had && builder_.bt_capped()) {
+        if (grown > had && bt_gate()) {   /* lever PSG too */
             e.n_tokens = (int32_t)grown;
             bt_ok = bt_prefill_fits(nullptr);
             e.n_tokens = (int32_t)had;
@@ -5897,7 +5993,18 @@ const RadBatch* Scheduler::step() {
         }
     }
     /* VRAM audit 26.11. track B, lever SBT: the composition rule over the whole plan as it will run (after the lanes' cut);
-     * held rows wait a step (bt_trim). Inert unless RADIANCE_STEP_BT_TOKENS capped a region. */
+     * held rows wait a step (bt_trim). Inert unless RADIANCE_STEP_BT_TOKENS capped a region. Lever PSG (dev1129 KVS) first: lent
+     * prompt pieces past its guard go back to their inbox (psg_trim; inert unless RADIANCE_KVRAM_PSR_GUARD=1 under PSR). */
+    if (kvram_psg_tokens() > 0) {
+        const size_t before = plan_.e.size();
+        psg_trim();
+        if (plan_.e.size() != before) {
+            any_pf = false;
+            n_dec = 0;
+            for (const StepEntry& e : plan_.e) { if (e.is_prefill) any_pf = true; else ++n_dec; }
+            plan_.phase = any_pf && n_dec ? RAD_PHASE_MIXED : any_pf ? RAD_PHASE_PREFILL : RAD_PHASE_DECODE;
+        }
+    }
     if (builder_.bt_capped()) {
         bt_trim();
         if (bt_held_ > 0) {
@@ -6338,6 +6445,8 @@ const RadBatch* Scheduler::step_next_locked() {
     }
     /* VRAM audit 26.11. lever SBT: the step issued ahead inside the block tables' rule (with its own derived passes), or none */
     if (builder_.bt_capped() && !builder_.bt_fits(plan_next_, *kv_, true)) { ++bt_n_[4]; plan_next_.reset(); return nullptr; }
+    /* lever PSG (dev1129 KVS): nor past the latent guard */
+    if (kvram_psg_tokens() > 0 && !psg_fits(plan_next_, nullptr)) { ++psg_n_[4]; plan_next_.reset(); return nullptr; }
     const RadBatch* b = builder_.build(plan_next_, *kv_, step_);
     if (!b) { plan_next_.reset(); return nullptr; }
     for (size_t i = 0; i < plan_next_.e.size(); ++i)

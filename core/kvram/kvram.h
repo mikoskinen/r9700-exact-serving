@@ -89,9 +89,21 @@ struct KvramKnobs {
     bool    orphan_drop = false;   /* VRAM audit 26.11. (track K): RADIANCE_KVRAM_ORPHAN_DROP=1 */
     int64_t ix_slot_tokens = 0;    /* KVIX: RADIANCE_KVIX_SLOT_TOKENS (0 = the latent's) */
     bool    psr = false;           /* lever PSR (dev1129 KVS): RADIANCE_KVRAM_PSR=1 */
+    bool    psr_guard = false;     /* lever PSG (dev1129 KVS round 2): RADIANCE_KVRAM_PSR_GUARD=1 (with PSR only) */
 };
 
 /* Read once from the environment. */
 const KvramKnobs& kvram_knobs();
+
+/* Lever PSG (dev1129 KVS round 2, 29.11.2026; RADIANCE_KVRAM_PSR_GUARD=1 beside RADIANCE_KVRAM_PSR=1): the step-composition guard.
+ * The planning node's residency (KvramResidency::configure, not a follower) publishes the latent class's slot tokens (the smallest
+ * latent group's slots x its block size) and its largest block size; the schedulers keep a step's prompt sequences' histories
+ * inside it -- a prompt row whose sequence would take the step's need past it waits a step (before its KV, as lever SBT's rows do),
+ * a lent prompt piece past it goes back to its inbox -- except the step's first prompt sequence, which always runs (a lone sequence
+ * past the slots reads the rest in place, as before). 0 = off (unset, no PSR, or a follower): the schedulers' plans are the base's.
+ * Composition only: rows are batch-invariant, so which prompt rows share a step moves no row's bytes. */
+void    kvram_set_psg(int64_t slot_tokens, int64_t block);
+int64_t kvram_psg_tokens();   /* 0 = off */
+int64_t kvram_psg_block();    /* >= 1 */
 
 }  /* namespace rad */

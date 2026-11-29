@@ -32,6 +32,7 @@
 #include <dirent.h>   /* tp8 loop P97: p97b lists the KV-check dump files */
 #include <unistd.h>
 
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <condition_variable>
@@ -20583,10 +20584,15 @@ TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
      * (no tail / decode promotions; victims after the orphans: sequences whose prompt is done before those still prefilling); the
      * plain tokens must come out, the start line says decode promotions are off, the stop line carries the PSR part; its control
      * (a promotion's copy skipped under PSR) must be caught on its own */
+    /* lever PSG (dev1129 KVS round 2): `psg` = + RADIANCE_KVRAM_PSR_GUARD=1 -- the step-composition guard keeps a step's prompt sequences'
+     * histories inside the 256-token slot cache unless the step has one prompt sequence: the plain tokens must come out, the start
+     * line names the guard, the leader's stop line says 0 steps past the slots with two or more prompt sequences, and over the PSG arms
+     * the guard held something (the PSR arms without it pass the slots with two or more: printed) */
     struct Arm { const char* name; const char* cut; int lanes; bool tier, best, pub; int mut; bool nodec = false; int tail = 2; bool ksl = false;
-                 bool kslp = false; bool psr = false; };
+                 bool kslp = false; bool psr = false; bool psg = false; };
     int caught[5] = { -1, -1, -1, -1, -1 };
     int psr_caught = -1;
+    long long psg_held_all = 0, psr_multi_all = 0;
     long long evicted_all = 0;   /* evictions over the positive arms (one arm may have none: its timing) */
     for (const Arm a : { Arm{ "pair 3 lanes W(1,3), tier", "1,3", 3, true, false, false, 0 },
                          Arm{ "pair 3 lanes W(1,3), no tier", "1,3", 3, false, false, false, 0 },
@@ -20606,6 +20612,11 @@ TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
                          Arm{ "pair 4 lanes BG 2 W(1,3), best set + D55b publish, tier, lever PSR", "1,3", 4, true, true, true, 0, false, 2, false,
                               false, true },
                          Arm{ "one process, tier, lever PSR", "", 1, true, false, false, 0, false, 2, false, false, true },
+                         Arm{ "pair 3 lanes W(1,3), tier, lever PSR + PSG (the step-composition guard)", "1,3", 3, true, false, false, 0, false, 2,
+                              false, false, true, true },
+                         Arm{ "pair 4 lanes BG 2 W(1,3), best set + D55b publish, tier, lever PSR + PSG", "1,3", 4, true, true, true, 0, false, 2,
+                              false, false, true, true },
+                         Arm{ "one process, tier, lever PSR + PSG", "", 1, true, false, false, 0, false, 2, false, false, true, true },
                          Arm{ "ctl 1 under lever PSR: a promotion's copy skipped", "1,3", 3, true, false, false, 1, false, 2, false, false, true },
                          Arm{ "ctl 1: a promotion's copy skipped", "1,3", 3, true, false, false, 1 },
                          Arm{ "ctl 2: the clears of freed ids skipped (decode reads in place)", "1,3", 3, true, false, false, 2, true },
@@ -20620,6 +20631,7 @@ TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
         if (a.ksl) env.push_back("RADIANCE_KVRAM_LEND=1");
         if (a.kslp) env.push_back("RADIANCE_KVRAM_LEND_PAIR=1");
         if (a.psr) env.push_back("RADIANCE_KVRAM_PSR=1");
+        if (a.psg) env.push_back("RADIANCE_KVRAM_PSR_GUARD=1");
         std::vector<std::string> ex = { "--max-num-seqs", a.lanes >= 4 ? "8" : "6" };
         if (a.cut[0]) ex = cat(ex, { "--pp-lanes", std::to_string(a.lanes) });
         if (a.tier) ex = cat(ex, tier_args);
@@ -20700,6 +20712,33 @@ TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
             CHECK_EQ(psr_start, a.psr);
             CHECK_EQ(ps != std::string::npos, a.psr);
             if (a.psr && !a.mut) CHECK(need > 0);
+            /* lever PSG: its start line, the stop line's multi-sequence count, the lanes' 'lever PSG at the stop' counts */
+            const bool psg_start = llog.find("kvram: lever PSG (RADIANCE_KVRAM_PSR_GUARD=1): a step's prompt sequences' histories") != std::string::npos;
+            const char* kMulti = "steps past with two or more prompt sequences ";
+            const size_t pm = llog.rfind(kMulti);
+            const long long multi = pm != std::string::npos ? std::atoll(llog.c_str() + pm + std::strlen(kMulti)) : -1;
+            long long held = 0, lanes_psg = 0;
+            for (size_t at = 0; (at = llog.find("lever PSG at the stop (RADIANCE_KVRAM_PSR_GUARD=1", at)) != std::string::npos; ++at) {
+                long long x = 0, y = 0;
+                const size_t q = llog.find(" -- ", at), r = llog.find(" lent prompt pieces returned", at);
+                if (q != std::string::npos) x = std::atoll(llog.c_str() + q + 4);
+                if (r != std::string::npos) {
+                    size_t b = r;
+                    while (b > 0 && (std::isdigit((unsigned char)llog[b - 1]))) --b;
+                    y = std::atoll(llog.c_str() + b);
+                }
+                held += x + y;
+                ++lanes_psg;
+            }
+            if (a.psr || psg_start || lanes_psg)
+                fprintf(stderr, "    KVRAM %s: PSG start line %s, its stop lines %lld (rows / admissions held + lent pieces returned %lld); steps "
+                                "past the slots with two or more prompt sequences %lld\n", a.name, psg_start ? "yes" : "no", lanes_psg, held, multi);
+            CHECK_EQ(psg_start, a.psg);
+            CHECK_EQ(lanes_psg > 0, a.psg);
+            if (a.psr && !a.mut) CHECK(multi >= 0);
+            if (a.psg) CHECK_EQ(multi, 0);
+            if (a.psg) psg_held_all += held;
+            if (a.psr && !a.psg && !a.mut) psr_multi_all += multi > 0 ? multi : 0;
         }
         if (a.mut && a.psr) {
             psr_caught = differ > 0 || verify_bad > 0 || kdiff > 0 || elines > 0 ? 1 : 0;
@@ -20768,6 +20807,9 @@ TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
     for (int k = 1; k <= 3; ++k) CHECK_EQ(caught[k], 1);
     fprintf(stderr, "    KVRAM lever PSR's control (a promotion's copy skipped under PSR) caught: %d\n", psr_caught);
     CHECK_EQ(psr_caught, 1);
+    fprintf(stderr, "    KVRAM lever PSG: held over its arms %lld (prompt rows / admissions + lent pieces); PSR alone passed the slots with two "
+                    "or more prompt sequences in %lld steps\n", psg_held_all, psr_multi_all);
+    CHECK(psg_held_all > 0);
     CHECK(evicted_all > 0);
     /* the host gate: an uncapped id space whose mirrors the host cannot pin is refused by name at start, never a crash */
     {

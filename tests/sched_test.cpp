@@ -1,6 +1,7 @@
 /* sched_test.cpp -- the scheduler, chunker, step batch, derivations and draft controller, against
  * fakes for core/mem and the device layer (sched_fakes.h).
  */
+#include "kvram/kvram.h"
 #include "rad_test.h"
 
 #include "mm/processor.h"
@@ -15298,6 +15299,118 @@ TEST(lanes_sbt_holds_lent_pieces_and_decode_rows_past_the_tables_and_every_reque
         CHECK(!toks.empty());
         auto it = sbt.out.find(id);
         REQUIRE(it != sbt.out.end());
+        CHECK(it->second == toks);
+    }
+}
+
+
+/* dev1129 KVS round 2, lever PSG (RADIANCE_KVRAM_PSR_GUARD=1 beside PSR; the residency publishes the guard with kvram_set_psg): two
+ * lanes (max_tok 512, 8 seqs), five prompts of 1,500-3,000 tokens over both lanes whose chunks the lanes lend each other, beside
+ * decoders, through the engine's lane loop. With the guard at 2,048 tokens (block 2) no build carries two or more prompt sequences
+ * whose histories (ctx + rows, each rounded up to a block, + one block) pass it; the guard held something; every request ends with the
+ * same tokens as the run without it (a token a function of the sequence and position), the lanes never broken, a prompt's chunks in
+ * order. Guard off (0) = no PSG count moves. */
+TEST(lanes_psg_keeps_a_steps_prompt_histories_inside_the_guard_and_every_request_ends) {
+    struct Env { ~Env() { kvram_set_psg(0, 1); } } env;
+    struct Out { std::map<uint64_t, std::vector<int32_t>> out; int over = 0, builds = 0, failed = 0, multi = 0; int64_t held = 0, maxneed = 0;
+                 std::map<uint64_t, std::vector<std::pair<int, int>>> chunks; bool broken = false; };
+    const int64_t B = 2;
+    auto run = [&](int64_t cap) {
+        Out o;
+        kvram_set_psg(cap, B);
+        Lanes L;
+        L.max_ctx = 16384;
+        L.max_tok = 512;
+        L.seqs = 8;
+        L.kv_blocks = 8192;
+        if (L.start(2) != RAD_OK) { o.failed = 1000; return o; }
+        std::vector<std::pair<int, uint64_t>> ids;
+        ids.emplace_back(0, L.submit(0, 3000, 6));
+        ids.emplace_back(0, L.submit(0, 2500, 6));
+        ids.emplace_back(1, L.submit(1, 2000, 6));
+        ids.emplace_back(1, L.submit(1, 1500, 6));
+        ids.emplace_back(0, L.submit(0, 1800, 6));
+        for (int i = 0; i < 2; ++i) ids.emplace_back(1, L.submit(1, 100, 40, 3000 + 200 * i));
+        for (auto& [l, id] : ids) CHECK(id != 0);
+        auto tok_of = [](uint64_t seq, int64_t pos) { return (int32_t)(100 + (seq * 131 + (uint64_t)pos * 7) % 50000); };
+        const int lanes = 2;
+        std::vector<int> fifo;
+        std::vector<char> busy((size_t)lanes, 0);
+        int next = 0;
+        for (int round = 0; round < 8000; ++round) {
+            bool all = true;
+            for (auto& [l, id] : ids) {
+                const Request* r = L.req(l, id);
+                all = all && (!r || r->state == ReqState::Finished || r->state == ReqState::Failed);
+            }
+            if (all) break;
+            for (int k = 0; k < lanes; ++k) {
+                const int l = (next + k) % lanes;
+                if (busy[(size_t)l]) continue;
+                std::vector<int> order;
+                for (int j = 1; j < lanes; ++j)
+                    if (!busy[(size_t)((l + j) % lanes)]) order.push_back((l + j) % lanes);
+                for (int f : fifo) order.push_back(f);
+                const RadBatch* b = L.plan(l, order);
+                if (!b) continue;
+                ++o.builds;
+                const StepPlan& p = L.at(l).plan();
+                std::map<uint64_t, int64_t> pr;
+                for (const StepEntry& e : p.e)
+                    if (e.is_prefill) {
+                        int64_t& t = pr[e.seq];
+                        t = std::max<int64_t>(t, (int64_t)e.ctx_len + e.n_tokens);
+                        o.chunks[e.seq].emplace_back(e.ctx_len, e.ctx_len + e.n_tokens);
+                    }
+                int64_t need = 0;
+                for (auto& [s, t] : pr) need += (t + B - 1) / B * B + B;
+                if (pr.size() >= 2) { ++o.multi; o.maxneed = std::max(o.maxneed, need); }
+                if (cap > 0 && pr.size() >= 2 && need > cap) ++o.over;
+                busy[(size_t)l] = 1;
+                fifo.push_back(l);
+                next = (l + 1) % lanes;
+            }
+            if (fifo.empty()) break;
+            const int l = fifo.front();
+            fifo.erase(fifo.begin());
+            const StepPlan& p = L.at(l).plan();
+            std::vector<int32_t> a(p.e.size(), 0), tk(p.e.size(), 0);
+            std::vector<uint8_t> eo(p.e.size(), 0);
+            for (size_t i = 0; i < p.e.size(); ++i) tk[i] = tok_of(p.e[i].seq, p.e[i].ctx_len + p.e[i].n_tokens);
+            Scheduler::StepResult r;
+            r.n_seq = (int)p.e.size();
+            r.n_accepted = a.data();
+            r.token = tk.data();
+            r.eos = eo.data();
+            if (L.at(l).commit(r) < 0) ++o.failed;
+            busy[(size_t)l] = 0;
+        }
+        for (auto& [l, id] : ids)
+            if (const Request* r = L.req(l, id)) o.out[id] = r->output;
+        for (int l = 0; l < lanes; ++l) o.held += L.at(l).psg_counts()[0] + L.at(l).psg_counts()[2] + L.at(l).psg_counts()[4];
+        o.broken = !L.set.broken().empty();
+        kvram_set_psg(0, 1);
+        return o;
+    };
+    const Out ref = run(0), psg = run(2048);
+    fprintf(stderr, "    PSG lanes: off %d builds (%d with two or more prompt sequences, the largest need %lld tokens), guard 2048: %d builds "
+                    "(%d multi, largest %lld), %lld held, %d past the guard\n", ref.builds, ref.multi, (long long)ref.maxneed, psg.builds,
+            psg.multi, (long long)psg.maxneed, (long long)psg.held, psg.over);
+    CHECK_EQ(ref.held, (int64_t)0);
+    CHECK(ref.maxneed > 2048);   /* the case is one the guard has to act in */
+    CHECK_EQ(psg.failed, 0);
+    CHECK_EQ(ref.failed, 0);
+    CHECK(!psg.broken);
+    CHECK(!ref.broken);
+    CHECK_EQ(psg.over, 0);
+    CHECK(psg.held > 0);
+    for (const auto& [s, ch] : psg.chunks)
+        for (size_t i = 1; i < ch.size(); ++i) CHECK(ch[i].first >= ch[i - 1].first);   /* each prompt's chunks planned in order */
+    REQUIRE_EQ(psg.out.size(), ref.out.size());
+    for (const auto& [id, toks] : ref.out) {
+        CHECK(!toks.empty());
+        auto it = psg.out.find(id);
+        REQUIRE(it != psg.out.end());
         CHECK(it->second == toks);
     }
 }

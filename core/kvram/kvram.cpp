@@ -3,6 +3,7 @@
 
 #include "rad_internal.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 
@@ -43,9 +44,21 @@ const KvramKnobs& kvram_knobs() {
         s.orphan_drop  = env_i64("RADIANCE_KVRAM_ORPHAN_DROP", 0, 0, 1) == 1;  /* VRAM audit 26.11. (track K) */
         s.ix_slot_tokens = env_i64("RADIANCE_KVIX_SLOT_TOKENS", 0, 0, (int64_t)1 << 40);   /* KVIX */
         s.psr          = env_i64("RADIANCE_KVRAM_PSR", 0, 0, 1) == 1;   /* lever PSR (dev1129 KVS track) */
+        s.psr_guard    = env_i64("RADIANCE_KVRAM_PSR_GUARD", 0, 0, 1) == 1;   /* lever PSG (dev1129 KVS round 2) */
         return s;
     }();
     return k;
 }
+
+/* lever PSG: one planning residency a process (the leader's, or one process's) */
+namespace {
+std::atomic<int64_t> g_psg_tokens{ 0 }, g_psg_block{ 1 };
+}
+void kvram_set_psg(int64_t slot_tokens, int64_t block) {
+    g_psg_block.store(block > 0 ? block : 1, std::memory_order_relaxed);
+    g_psg_tokens.store(slot_tokens > 0 ? slot_tokens : 0, std::memory_order_relaxed);
+}
+int64_t kvram_psg_tokens() { return g_psg_tokens.load(std::memory_order_relaxed); }
+int64_t kvram_psg_block() { return g_psg_block.load(std::memory_order_relaxed); }
 
 }  /* namespace rad */
