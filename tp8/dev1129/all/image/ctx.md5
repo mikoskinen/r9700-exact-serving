@@ -1,0 +1,5 @@
+7d3403c373d6a057f33a044fff2119cf  opt/radiance/bin/radiance
+05cda91b256572e47ba20a13ccc4c16d  opt/radiance/share/radiance-a8/architectures/deepseek41.so
+197749b331e75adf79fe0186d9bace10  opt/radiance/share/radiance-a8/kernels/libr4d.so
+bd26e937128e66c9c93af380aed1d72c  opt/radiance/share/radiance/dev1129-all-PROVENANCE.txt
+06b29851eddcb51f4aeefc15e319cfe2  Dockerfile

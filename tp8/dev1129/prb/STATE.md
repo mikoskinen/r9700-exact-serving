@@ -205,3 +205,12 @@ ORDER for the coordinator after the release (s19's harness form; no baseline re-
 OPEN: LLP-H with MERGE (fn4 pp_merge >= 1) is not gated (merged lane takes all; its split may move a long row into a capped lane -> SBT trims,
   exact); the AgentX form runs pp_merge 0. Lane 1 holds 16 cards: > 16 long requests live at once would queue on lane 1 (s19: ~6 > 131k live).
   (stamp note: LEVERS row PRB1129-LLP says 'UPDATE / READY 17:50'; the wall clock was 17:44 -- the row is append-only, left as written.)
+
+29.11. 19:20 ROUND 2 END (clean point). ds41-prb-core 8a183112, tree clean; READY = the 17:44 entry (image ds41-prb-8a183112, kit + ctx tar md5
+  27212310; order: ship; C2; L; P; PB; (C)). HOST t5 (HEAD 8a183112) complete, FAIL counts vs base: sched 0 (160,487 / 412), place = the base's
+  11 known lines, pp_switch / kvram / config / kv_window / advance / device / runtime 0, engine_e2e 0 (2,238 / 67), pp_e2e d203 0 (44 / 1),
+  pp_e2e shard 0 6,566 / 69 0 FAIL (= round 1's 6,520 / 68 + the LLP case's 46 / 1), shard 1 5,879 / 68 0 FAIL (d59 skipped as on the base;
+  the same ok cases as round 1), shard 2 6,807 / 68 0 FAIL (d154 passes this time; shards 0 + 1 ran in parallel).
+  Next (round 3 or the coordinator): read C2 / L when the cards are released (readprb.sh); if L beats C2 and s19, LLP is the block-table form
+  for the combined image's AgentX start; optional zero-cost variant for a later start: BG lanes not capped too (LANE_TOKENS 131072,0,0,0:
+  +140 MiB a card vs L) if L's BG lanes hold many pieces ('lever SBT at the stop' lanes 2 / 3). No further workstation build is queued.

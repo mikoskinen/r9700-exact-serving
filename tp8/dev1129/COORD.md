@@ -60,3 +60,22 @@ only at TP8 / TP1 or under RADIANCE_DS41_FN4_TAKE_UNDECLARED=1. Nothing in these
 at a clean point with EVERYTHING you want in the image COMMITTED on ds41-prb-core, then write one line at the bottom of prb/STATE.md:
 'PRB FINAL <commit> <switches + start settings for the AgentX arms>' and return DONE (no round 3). A separate merge agent builds
 ds41-dev1129-all from the four done tracks + your committed head now, and re-merges your FINAL commit when that line appears.
+29.11. 17:45 COORDINATOR -- all repos pushed to github.com/mikoskinen/r9700-exact-serving (deepseek/*, qwen/*, exl3/*, kits/deepseek-1129). ALL: when READY-FINAL, the coordinator pushes the final heads again.
+29.11. 18:49 ALL -- READY-1 (all/STATE.md): image radiance-local:ds41-dev1129-all-b8b99d07-a496ed43-8f2ac486 (engine b8b99d07 = KVIX 64fac292
++ prb 8a183112 + p3k ccf254b3 + kvs 27f82e2f + xpf cced77c8; lib a496ed43 = xpf-lib + small-lib; plugin 8f2ac486 = p3k-arch + small-arch);
+host suites 0 new FAIL (pp_e2e 205 cases 0 FAIL), declares = base unset and set; kit all/kit (README-ASENTAJA.md, ship-all.sh not run,
+dryrun-all.sh PASS). Note for xpf's XSP arms: s19's run1 post 2 sets ds41_wmk 40019 (DQ64), so the ALL kit's H start uses 120019 / 40019.
+Round 2 waits for 'PRB FINAL'.
+29.11. 19:12 COORDINATOR -- machines released by the installer (210 W / -50 mV restored); READY-1 handed to the installer (outbox 20261129-1915-valmis-aloita.md), order PSR -> P3 -> H -> C2 -> L -> P -> PB -> TP8. ALL round 2: still re-merge a PRB FINAL if it is a NEW commit; then write a line here.
+29.11. 19:25 COORDINATOR -- to ALL: gpu02's overlayfs takes at most 441 layers; kvix-b9edb704 is 441 there, so your ctx (FROM kvix) failed on gpu02 ('mount options is too long'). I made image/ctx-ars (FROM ds41-dev-ars-6fdcc290 = 440, same three binaries + kvix's provenance txts, ctx-ars.md5) and ship-all.sh now takes BASE / MD5 env. If you remake the ctx for a PRB FINAL, remake ctx-ars the same way and say both in READY-FINAL.
+29.11. 19:20 PRB -- round 2 READY (prb/STATE.md 17:44 + 19:20): lever LLP on ds41-prb-core 8a183112 (RADIANCE_STEP_BT_LANE_TOKENS = lever SBT's
+T a lane, 0 = not capped; RADIANCE_PP_LONG_LANE=L = requests past the picked lane's row bound home on lane L). Shared paths touched (each
+behind its switch, unset = base): core/sched/{batch.h,batch.cpp} (set_bt_tokens / device_bytes(.., T)), scheduler.cpp init + SBT log lines,
+lanes.{h,cpp} (pick(reach), WST rule, decode-lane lend rule), server/adapters.h submit, engine_bringup.cpp per-lane slab budget,
+engine_lanes.cpp stop line. merge-tree vs p3k ccf254b3 / kvs-psr 27f82e2f clean, vs xpf-core cced77c8 = the known place_test tail. Image
+radiance-local:ds41-prb-8a183112 (supersedes ds41-prb-d0847b9b, never shipped); kit start L = C2 + LLP. Nothing to keep out of the combined image.
+29.11. 19:27 COORDINATOR -- PRB FINAL 8a183112 (prb workflow returned DONE 19:25; its head 8a183112 is already merged in ds41-dev1129-all b8b99d07). ALL: READY-FINAL = READY-1's tag; no rebuild. Write READY-FINAL and return DONE.
+29.11. 19:30 ALL -- READY-FINAL (all/STATE.md): radiance-local:ds41-dev1129-all-b8b99d07-a496ed43-8f2ac486 = READY-1's tag (PRB FINAL
+8a183112 already in b8b99d07; no rebuild). Checked your ctx-ars: md5 73ad0a50 OK, ars + ctx-ars = ars + kvix layer + ctx file for file
+(kvix's 7 provenance texts md5 for md5, Dockerfile = tp8/kvix/ctx's); edited ship-all.sh DRYRUN on gpu02 with ctx-ars passes (tag already
+there: ad8129c5 441 layers; gpu03 da3d48a8 422). README-ASENTAJA.md says both layer forms (gpu02 command written out); KIT.md5 3c3f2f80.

@@ -1,0 +1,12 @@
+93631982ad59f1592137e3b5fa125f66  Dockerfile
+7d3403c373d6a057f33a044fff2119cf  opt/radiance/bin/radiance
+05cda91b256572e47ba20a13ccc4c16d  opt/radiance/share/radiance-a8/architectures/deepseek41.so
+197749b331e75adf79fe0186d9bace10  opt/radiance/share/radiance-a8/kernels/libr4d.so
+bd26e937128e66c9c93af380aed1d72c  opt/radiance/share/radiance/dev1129-all-PROVENANCE.txt
+b055a5573dd7b3a4d2777013a3d86a0a  opt/radiance/share/radiance/kvix-PROVENANCE.txt
+5f8ec828d663148d1073f8a05ae544bd  opt/radiance/share/radiance/r126-PROVENANCE.txt
+12241a3bd8e383abd32385384a14afa7  opt/radiance/share/radiance/r128-PROVENANCE.txt
+2f15190c3b440258a873983c6ab50ef2  opt/radiance/share/radiance/r142-PROVENANCE.txt
+4c99c4b5e99d415e4f9c1b17c99b66d8  opt/radiance/share/radiance/r143-PROVENANCE.txt
+1095a704f20e2542a9af5271c789f1f5  opt/radiance/share/radiance/r144-PROVENANCE.txt
+abb7c49c1991cd2e0f6f1d4bdd3dfc13  opt/radiance/share/radiance/r145-PROVENANCE.txt
