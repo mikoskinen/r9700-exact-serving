@@ -545,6 +545,7 @@ void KvramResidency::ix_release(size_t gi, S& s, size_t from) {
         int32_t& r = g.readers[(size_t)sl];
         if (r <= 0) { r = 0; continue; }   /* never: every pin is released once */
         if (--r > 0) continue;
+        --st_.ix_pinned_now;
         if (g.blk_of[(size_t)sl] >= 0) g.idle.push_back(sl);   /* resident, unpinned: reusable, oldest release first */
         else free_push(g, sl);                                 /* its block was freed while pinned: nothing in it */
     }
@@ -629,6 +630,7 @@ bool KvramResidency::ix_walk(size_t gi, S& s, const std::vector<int32_t>& table,
             ++st_.ix_promoted;
             st_.ix_promoted_bytes += g.block_bytes;
         }
+        if (g.readers[(size_t)sl] == 0 && ++st_.ix_pinned_now > st_.ix_pinned_max) st_.ix_pinned_max = st_.ix_pinned_now;
         ++g.readers[(size_t)sl];
         cv.emplace_back(b, sl);
     }
@@ -642,6 +644,13 @@ int32_t KvramResidency::slot_of(int32_t g, int32_t b) const {
 }
 
 std::string KvramResidency::check() const {
+    {   /* the pinned-slot count the sizing stat keeps */
+        int64_t pinned = 0;
+        for (const G& g : g_)
+            if (g.all) for (const int32_t r : g.readers) pinned += r > 0;
+        if (pinned != st_.ix_pinned_now)
+            return fmt("kvix: %lld strict slots pinned, the count says %lld", (long long)pinned, (long long)st_.ix_pinned_now);
+    }
     for (size_t gi = 0; gi < g_.size(); ++gi) {
         const G& g = g_[gi];
         if (!g.all) continue;
@@ -779,7 +788,10 @@ std::string KvramResidency::stats_text() const {
                        (long long)st_.psr_need_max, (long long)st_.psr_over, (long long)st_.psr_need_steps,
                        (long long)st_.psr_need_over[0], (long long)st_.psr_need_over[1], (long long)st_.psr_need_over[2],
                        (long long)st_.psr_need_over[3], (long long)st_.psr_need_over[4],
-                       (long long)st_.psr_victims_done, (long long)st_.psr_victims_pf, (long long)st_.psr_dec_skipped)
+                       (long long)st_.psr_victims_done, (long long)st_.psr_victims_pf, (long long)st_.psr_dec_skipped) +
+                       (any_all_ ? fmt("; KVIX strict slots pinned at most %lld of %lld", (long long)st_.ix_pinned_max,
+                                       (long long)st_.ix_slots)
+                                 : std::string())
                  : std::string()) + kvix;
 }
 

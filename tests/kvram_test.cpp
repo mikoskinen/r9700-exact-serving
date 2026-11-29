@@ -1137,3 +1137,31 @@ TEST(kvram_psr_negative_control_dropped_clears_caught) {
                 (long long)c.steps);
     CHECK(c.violations > 0);
 }
+
+/* Lever PSR's KVIX sizing stat: under PSR the stop text names the most strict slots pinned at once; check() holds the running count
+ * against the slots' pins after every step (a KVIX workload at two lanes, the strict cache roomy and tight). */
+TEST(kvram_psr_kvix_pinned_max_is_counted_exactly) {
+    for (const int64_t ix : { 4096ll, 512ll }) {
+        Sim s;
+        CHECK_OK(s.build(512, false, false, ix));
+        s.r.set_psr(true);
+        s.lanes = 2;
+        std::string bad;
+        for (int k = 0; k < 200 && bad.empty(); ++k) {
+            CHECK_OK(s.step(900));
+            bad = s.r.check();
+        }
+        if (!bad.empty()) std::printf("  bookkeeping: %s\n", bad.c_str());
+        CHECK(bad.empty());
+        CHECK_EQ(s.violations, 0);
+        const KvramStats& st = s.r.stats();
+        const std::string t = s.r.stats_text();
+        std::printf("  KVIX %lld strict tokens + PSR: pinned at most %lld of %lld strict slots (now %lld), unpins for room %lld, reads %lld, "
+                    "violations %lld\n", (long long)ix, (long long)st.ix_pinned_max, (long long)st.ix_slots, (long long)st.ix_pinned_now,
+                    (long long)st.ix_unpins, (long long)s.reads, (long long)s.violations);
+        CHECK(st.ix_pinned_max > 0);
+        CHECK(st.ix_pinned_max <= st.ix_slots);
+        CHECK(st.ix_pinned_max >= st.ix_pinned_now);
+        CHECK(t.find("; KVIX strict slots pinned at most ") != std::string::npos);
+    }
+}

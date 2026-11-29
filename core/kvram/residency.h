@@ -97,6 +97,7 @@ struct KvramStats {
     int64_t ix_rows = 0, ix_rows_host = 0; /* step rows, and those of a sequence not wholly resident in the strict class */
     int64_t ix_rewalks = 0;                /* a pinned prefix that no longer matched its table (released, walked again) */
     int64_t ix_freed_pinned = 0;           /* a freed block still pinned (its pins released later; never expected) */
+    int64_t ix_pinned_now = 0, ix_pinned_max = 0;   /* lever PSR's sizing stat: strict slots with a pin now / at most (check() holds it) */
     /* lever PSR (dev1129 KVS) */
     int64_t psr_need_max = 0;              /* the largest step's mandatory need: tokens of its prompt sequences (latent class) */
     int64_t psr_need_steps = 0;            /* steps with a mandatory sequence */
