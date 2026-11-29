@@ -4024,11 +4024,46 @@ static bool csplit_env();
 static int csplit_on();
 static void csplit_set(int v);
 
+/* track small (29.11.2026, handover 5.7: "the switch values written for the pipeline ranks are refused in a one-engine run"):
+ * RADIANCE_DS41_FN4_TAKE_UNDECLARED=1 TAKES a value that names a lever this engine's declare does not hold at all, instead of
+ * refusing it, so the pair's / TP4's switch files POST whole on one engine or at TP8; the issue reads what the declare holds,
+ * which is nothing for these (every one is gated at issue by its own declared ops: MoeFP8::op_gar, g_sw_p1_ok, Model::sphc /
+ * sp_seg / sp_ag_*, rsa_now / rsap_now's env), and rad_fn4_value reports that. Taken: ds41_argather with no fused gather
+ * declared (TP8: world == 4), ds41_moe1 1 with lever P not declared, ds41_sphc / ds41_sphc_seg with no SP route declared
+ * (TP8: the rows collectives are four-rank), ds41_sphc_attn's level with no SP route, its RSA bits (64 / 128) without
+ * RADIANCE_DS41_RSA=1 and its RSAP bits (16 / 32) without RADIANCE_DS41_RSAP=1 (a one-engine run without the all-layer sliced
+ * sidecar: 195 -> 3). Still refused: a level above a DECLARED one, RSA / RSAP bits where the env is set but the route is not
+ * declared, malformed values. Unset: every refusal as before. */
+static bool fn4_take_env() {
+    static const int v = [] { const char* e = std::getenv("RADIANCE_DS41_FN4_TAKE_UNDECLARED"); return e && !std::strcmp(e, "1") ? 1 : 0; }();
+    return v != 0;
+}
+static int fn4_take_undeclared(const char* name, int value) {
+    const bool sp = g_sw_sphc_decl.load(std::memory_order_relaxed) > 0;
+    if (!std::strcmp(name, "ds41_argather"))
+        return value >= 0 && g_sw_gar_decl.load(std::memory_order_relaxed) == 0 ? 1 : 0;
+    if (!std::strcmp(name, "ds41_moe1"))
+        return value == 1 && !g_sw_p1_ok.load(std::memory_order_relaxed) ? 1 : 0;
+    if (!std::strcmp(name, "ds41_sphc")) return !sp && value > 0 && value <= (1 << 24) ? 1 : 0;
+    if (!std::strcmp(name, "ds41_sphc_seg"))
+        return value > 0 && value <= 15 && g_sw_spseg_decl.load(std::memory_order_relaxed) == 0 ? 1 : 0;
+    if (!std::strcmp(name, "ds41_sphc_attn")) {
+        if (value < 0 || (value & ~255) || (value & 48) * (value & 192) != 0) return 0;
+        const int d = g_sw_spattn_decl.load(std::memory_order_relaxed);
+        const bool lv = (value & 15) <= d || !sp;                        /* a level: only where no SP route is declared */
+        const bool pb = !(value & 48) || (rsap_env() && sp) || !rsap_env();   /* RSAP bits: taken without the env */
+        const bool rb = !(value & 192) || (rsa_env() && sp) || !rsa_env();    /* RSA bits: taken without the env */
+        return lv && pb && rb ? 1 : 0;
+    }
+    return 0;
+}
+
 extern "C" int rad_fn4_accepts(const char* name, int value) {
     if (!name) return 0;
     /* tp8 S6: a two-node pipeline node runs BI segments and PSK passes (step_bi crosses at the cut, per node; S4 refused
      * them here) */
     if (const int r = idx_fn4_accepts(name, value)) return r;
+    if (fn4_take_env() && fn4_take_undeclared(name, value)) return 1;   /* track small: RADIANCE_DS41_FN4_TAKE_UNDECLARED=1 */
     if (!std::strcmp(name, "ds41_argather"))
         return value >= 0 && value <= g_sw_gar_decl.load(std::memory_order_relaxed) ? 1 : -1;
     if (!std::strcmp(name, "ds41_shexp_lane")) {   /* 2: lever F4P (ds41-pf2), prefill-height passes only */
