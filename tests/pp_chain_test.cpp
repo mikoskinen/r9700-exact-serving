@@ -1210,6 +1210,48 @@ TEST(a_looped_chain_serves_one_process_tokens_with_kvram_and_the_kvix_strict_cla
     }
 }
 
+/* P3K (29.11.2026): the leader of a chain takes no band / tail band / reverse band pass whatever its env says (the AgentX s19 env
+ * carries RADIANCE_PP_TAIL_BAND=6 + the plugin's tail band; a stage refuses such a pass and the chain goes down). The leader alone
+ * declares the stand-in's tail band (RADIANCE_LLAMA_PP_TBAND=1: a stage refuses the env) and asks for it (RADIANCE_PP_TAIL_BAND=2: a
+ * BG lane's fresh prompts and any prompt-only step, at 3 lanes with a BG lane): one process's greedy tokens, every node exits 0, the leader says the band is not
+ * taken, no stage names a band pass. */
+TEST(a_chains_leader_takes_no_tail_band_whatever_its_env_says) {
+    World& w = world6();
+    REQUIRE(w.ok);
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start(w, "", { "--max-num-seqs", "6" }));
+        ref = lane_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    Serving pp;
+    const std::vector<std::string> env = cat(kSplitEnv, { "RADIANCE_PP_BG_LANE=1", "RADIANCE_LLAMA_PP_TBAND=1", "RADIANCE_PP_TAIL_BAND=2",
+                                                          "RADIANCE_PP_ALLOW_DIFF=env RADIANCE_LLAMA_PP_TBAND,env RADIANCE_PP_TAIL_BAND" });
+    const std::vector<std::string> unset = { "RADIANCE_LLAMA_PP_TBAND", "RADIANCE_PP_TAIL_BAND" };
+    REQUIRE(pp.start(w, "0:1+5:6/1:2+3:4/2:3+4:5", { "--max-num-seqs", "6", "--pp-lanes", "3" }, env, {}, { {}, unset, unset }));
+    const std::vector<std::vector<int32_t>> got = lane_set(pp.port);
+    kill(pp.lead.child.pid, SIGTERM);
+    CHECK_EQ(pp.lead.finish(60), 0);
+    std::string slogs;
+    for (auto& st : pp.stage) {
+        CHECK_EQ(st->finish(30), 0);
+        slogs += st->output();
+    }
+    int differ = 0;
+    REQUIRE_EQ(ref.size(), got.size());
+    for (size_t i = 0; i < ref.size(); ++i) differ += ref[i] != got[i] ? 1 : 0;
+    const std::string ll = pp.lead.output();
+    const bool said = ll.find("RADIANCE_PP_TAIL_BAND=2 is not taken by a chain's leader") != std::string::npos;
+    const bool refused = slogs.find("a band / tail band / reverse pass") != std::string::npos;
+    fprintf(stderr, "    tail band asked on the chain's leader: %d of %zu prompts differ; said %d, a stage refused a band pass %d\n", differ,
+            ref.size(), said, refused);
+    CHECK_EQ(differ, 0);
+    CHECK(said);
+    CHECK(!refused);
+}
+
 /* P3K: lever PRB on a follower stage is refused by name (chain_loop runs no PRB; its host copies would stay pinned unused); the
  * leader keeps its own value. */
 TEST(lever_prb_on_a_follower_stage_is_refused_by_name) {
