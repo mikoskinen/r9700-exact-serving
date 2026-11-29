@@ -387,6 +387,38 @@ inline double __longlong_as_double(long long u) { double d; std::memcpy(&d, &u, 
 #define __builtin_amdgcn_wave_barrier() ((void)emu_ballot(true))
 /* v_exp_f32: 2^x within an ulp on the card; exp2 here (no test compares it with a host value) */
 #define __builtin_amdgcn_exp2f(x) std::exp2((float)(x))
+/* gfx12 raw buffer loads (r4d_moe_mxf.hip; dev1129 XPF round 2, lever XSP's r4d_emu test): a resource is a base and a record
+ * count in bytes (stride 0, the raw form); a byte of a load past num_records reads 0, as the card's range check returns 0 for a
+ * raw load out of range. The offset is voffset + soffset in 32 bits; the cache-policy word orders nothing here. */
+struct emu_buffer_rsrc { const unsigned char* base; unsigned n; };
+typedef emu_buffer_rsrc __amdgpu_buffer_rsrc_t;
+inline __amdgpu_buffer_rsrc_t emu_make_buffer_rsrc(const void* p, int stride, int n, int flags) {
+    (void)stride; (void)flags;
+    return emu_buffer_rsrc{ (const unsigned char*)p, (unsigned)n };
+}
+#define __builtin_amdgcn_make_buffer_rsrc(p, stride, n, flags) emu_make_buffer_rsrc((p), (stride), (n), (flags))
+inline void emu_buf_bytes(const __amdgpu_buffer_rsrc_t& r, unsigned voff, int soff, void* dst, unsigned n) {
+    const unsigned off = voff + (unsigned)soff;
+    unsigned char* d = (unsigned char*)dst;
+    for (unsigned i = 0; i < n; ++i) d[i] = (unsigned long long)off + i < (unsigned long long)r.n ? r.base[(unsigned long long)off + i] : 0;
+}
+typedef unsigned emu_v4u __attribute__((ext_vector_type(4)));
+inline unsigned char emu_rbl_b8(const __amdgpu_buffer_rsrc_t& r, unsigned v, int s) { unsigned char x; emu_buf_bytes(r, v, s, &x, 1); return x; }
+inline unsigned emu_rbl_b32(const __amdgpu_buffer_rsrc_t& r, unsigned v, int s) { unsigned x; emu_buf_bytes(r, v, s, &x, 4); return x; }
+inline emu_v4u emu_rbl_b128(const __amdgpu_buffer_rsrc_t& r, unsigned v, int s) { emu_v4u x; emu_buf_bytes(r, v, s, &x, 16); return x; }
+#define __builtin_amdgcn_raw_buffer_load_b8(r, v, s, aux) emu_rbl_b8((r), (unsigned)(v), (int)(s))
+#define __builtin_amdgcn_raw_buffer_load_b32(r, v, s, aux) emu_rbl_b32((r), (unsigned)(v), (int)(s))
+#define __builtin_amdgcn_raw_buffer_load_b128(r, v, s, aux) emu_rbl_b128((r), (unsigned)(v), (int)(s))
+/* v_rcp_f32: within an ulp on the card; 1 / x here (no test compares it with a host value: two kernels that both take it) */
+#define __builtin_amdgcn_rcpf(x) (1.0f / (float)(x))
+/* __shfl_up: lane L reads lane L - delta of its group (its own value below the group's start) */
+inline int __shfl_up(int v, unsigned delta, int width = 32) {
+    const int lane = (int)threadIdx.x & 31, in_group = lane & (width - 1);
+    return emu_shfl_from_i(v, in_group >= (int)delta ? lane - (int)delta : lane);
+}
+inline unsigned __shfl_up(unsigned v, unsigned delta, int width = 32) { return (unsigned)__shfl_up((int)v, delta, width); }
+/* a copy completes before it returns */
+inline hipError_t hipMemcpy(void* dst, const void* src, size_t n, hipMemcpyKind) { std::memmove(dst, src, n); return hipSuccess; }
 /* a system-scope fence orders nothing more between fibers on one thread */
 inline void __threadfence_system() {}
 /* every copy completes before it returns, as every launch does */
