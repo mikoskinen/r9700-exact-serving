@@ -38,6 +38,13 @@
  * loan before it returns) and evicts only when nothing is lent. Readers never see a lent slot: `res` names only slots
  * below the mark.
  *
+ * Lever PSR (RADIANCE_KVRAM_PSR=1, dev1129 KVS track 29.11.2026; set_psr): the latent class serves prompt steps only -- step 4
+ * as above, step 5 promotes nothing (a decode sequence's blocks past what its prompt steps left resident stay in the mirror and
+ * are read in place), and take_slot's victims after the orphans are ranked (prompt done, in the step, last stepped): sequences
+ * whose last step was a decode step first, a sequence still prefilling (its last step had prompt rows) only when no other is
+ * left. The strict class (KVIX) is untouched. Stats: the largest step's mandatory need (tokens, the latent groups), the steps
+ * whose need passed a group's live slots, the victims by class.
+ *
  * VRAM audit 26.11. (track K: lever KSL on a two-node pipeline, RADIANCE_KVRAM_LEND_PAIR=1 with RADIANCE_KVRAM_LEND=1 on both
  * nodes): the leader's manager plans as above (lend mode) and lends its own ranks' free top slots; the FOLLOWER's manager is
  * configured in FOLLOW mode (configure(kv0, true, true)): it plans nothing, it mirrors the leader's records (follow(), in the
@@ -90,6 +97,13 @@ struct KvramStats {
     int64_t ix_rows = 0, ix_rows_host = 0; /* step rows, and those of a sequence not wholly resident in the strict class */
     int64_t ix_rewalks = 0;                /* a pinned prefix that no longer matched its table (released, walked again) */
     int64_t ix_freed_pinned = 0;           /* a freed block still pinned (its pins released later; never expected) */
+    /* lever PSR (dev1129 KVS) */
+    int64_t psr_need_max = 0;              /* the largest step's mandatory need: tokens of its prompt sequences (latent class) */
+    int64_t psr_need_steps = 0;            /* steps with a mandatory sequence */
+    int64_t psr_over = 0;                  /* of them, steps whose need passed a latent group's live slots */
+    int64_t psr_victims_done = 0;          /* evictions of a sequence whose last step was a decode step */
+    int64_t psr_victims_pf = 0;            /* evictions of a sequence still prefilling (its next chunk promotes it again) */
+    int64_t psr_dec_skipped = 0;           /* decode-sequence walks step 5 did not take (rows read in place instead) */
 };
 
 class KvramResidency {
@@ -113,6 +127,9 @@ public:
     void    note_reclaim() { ++st_.lend_reclaims; }
     /* VRAM audit 26.11. (track K): RADIANCE_KVRAM_ORPHAN_DROP's policy (configure reads the switch; tests set it after) */
     void    set_orphan_drop(bool on) { orphan_drop_ = on && !follow_; }
+    /* lever PSR (dev1129 KVS): RADIANCE_KVRAM_PSR's policy (configure reads the switch; tests set it after) */
+    void    set_psr(bool on) { psr_ = on && !follow_; }
+    bool    psr() const { return psr_; }
 
     /* ---- lever KSL: the slot cache's loan to the expert slab (lend mode only; tokens from the top) ---- */
     bool    lend_on() const { return lend_ && on(); }
@@ -164,6 +181,7 @@ private:
     struct S {
         int32_t  idx = -1;
         int64_t  last = -1;                  /* the last step it was in */
+        int64_t  last_prompt = -1;           /* lever PSR: the last step it had prompt rows in */
         std::vector<int64_t>  wm;            /* per group: table entries [0, wm) were all resident at epoch */
         std::vector<uint64_t> wm_epoch;
         std::vector<std::vector<int32_t>> owned;   /* per group: slots it took (stale entries allowed) */
@@ -184,6 +202,7 @@ private:
     int     lend_mut_ = 0;
     bool    follow_ = false;         /* VRAM audit 26.11. (track K): FOLLOW mode */
     bool    orphan_drop_ = false;    /* VRAM audit 26.11. (track K): RADIANCE_KVRAM_ORPHAN_DROP=1 */
+    bool    psr_ = false;            /* lever PSR (dev1129 KVS): RADIANCE_KVRAM_PSR=1 */
     std::function<int(int64_t)> reclaim_;
 
     int64_t live_slots(const G& g) const {

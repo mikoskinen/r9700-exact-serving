@@ -49,6 +49,18 @@
  *                               are reused least recently released first; when the free and unpinned slots do not reach, the
  *                               live sequences NOT in the step are unpinned least recently stepped first, and only past that is
  *                               a row read in place (counted: 'in place'). Unset = the latent's slot tokens.
+ *   RADIANCE_KVRAM_PSR=1        lever PSR (dev1129 KVS track, 29.11.2026; the leader / one process plans, a follower applies its
+ *                               records as before): the latent slot cache serves PROMPT STEPS only -- a sequence with prompt rows
+ *                               in a step is made wholly resident as before, but no decode sequence is promoted (no tail batches,
+ *                               no RADIANCE_KVRAM_DEC_MB budget): decode rows read what is not resident in place, as libr4d's
+ *                               decode-band gather reads it today (latent_gather: the selected entries once a (row, selection)
+ *                               an index-source group). Victims: orphans first (as before), then sequences whose prompt is done
+ *                               (their last step was a decode step) least recently stepped first, and only then sequences
+ *                               still prefilling (a mid-prompt sequence evicted re-promotes its whole history at its next
+ *                               chunk). So the cache can be sized for one step's prompt sequences (RADIANCE_KVRAM_SLOT_TOKENS)
+ *                               instead of the sessions' working set. The stop line's PSR part: the largest step's mandatory
+ *                               need (tokens), steps whose need passed the cache, victims by class. Which copy a reader takes
+ *                               changes, never a byte it reads (exact by construction). Unset = today's policy word for word.
  *   RADIANCE_KVRAM_TEST_MUT=K   tests only: 1 skip a promotion's copy, 2 skip the clear of freed
  *                               blocks, 3 the writer skips the mirror (libref), 4 the follower skips
  *                               the leader's records (negative controls); 5 (VRAM audit 26.11. track K) the follower
@@ -76,6 +88,7 @@ struct KvramKnobs {
     bool    lend_pair = false;     /* VRAM audit 26.11. (track K): RADIANCE_KVRAM_LEND_PAIR=1 */
     bool    orphan_drop = false;   /* VRAM audit 26.11. (track K): RADIANCE_KVRAM_ORPHAN_DROP=1 */
     int64_t ix_slot_tokens = 0;    /* KVIX: RADIANCE_KVIX_SLOT_TOKENS (0 = the latent's) */
+    bool    psr = false;           /* lever PSR (dev1129 KVS): RADIANCE_KVRAM_PSR=1 */
 };
 
 /* Read once from the environment. */

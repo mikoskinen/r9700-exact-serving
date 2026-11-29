@@ -20492,9 +20492,14 @@ TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
     /* VRAM audit 26.11. (track K): `kslp` = + RADIANCE_KVRAM_LEND_PAIR=1 -- lever KSL on the pair: the leader plans in lend mode, the
      * follower follows its records (FOLLOW mode; with RADIANCE_KVRAM_VERIFY=1 its view is held against its card's map every step);
      * the stand-in has no expert slab, so both nodes say nothing borrows; the plain tokens must come out */
+    /* lever PSR (dev1129 KVS track, 29.11.2026): `psr` = RADIANCE_KVRAM_PSR=1 on both nodes -- the slot cache serves prompt steps only
+     * (no tail / decode promotions; victims after the orphans: sequences whose prompt is done before those still prefilling); the
+     * plain tokens must come out, the start line says decode promotions are off, the stop line carries the PSR part; its control
+     * (a promotion's copy skipped under PSR) must be caught on its own */
     struct Arm { const char* name; const char* cut; int lanes; bool tier, best, pub; int mut; bool nodec = false; int tail = 2; bool ksl = false;
-                 bool kslp = false; };
+                 bool kslp = false; bool psr = false; };
     int caught[5] = { -1, -1, -1, -1, -1 };
+    int psr_caught = -1;
     long long evicted_all = 0;   /* evictions over the positive arms (one arm may have none: its timing) */
     for (const Arm a : { Arm{ "pair 3 lanes W(1,3), tier", "1,3", 3, true, false, false, 0 },
                          Arm{ "pair 3 lanes W(1,3), no tier", "1,3", 3, false, false, false, 0 },
@@ -20510,6 +20515,11 @@ TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
                               false, 2, true, true },
                          Arm{ "pair 3 lanes W(1,3), tier, decode reads in place (no tail / decode promotions)", "1,3", 3, true, false, false, 0, true },
                          Arm{ "one process, decode reads in place", "", 1, true, false, false, 0, true },
+                         Arm{ "pair 3 lanes W(1,3), tier, lever PSR (prompt steps only)", "1,3", 3, true, false, false, 0, false, 2, false, false, true },
+                         Arm{ "pair 4 lanes BG 2 W(1,3), best set + D55b publish, tier, lever PSR", "1,3", 4, true, true, true, 0, false, 2, false,
+                              false, true },
+                         Arm{ "one process, tier, lever PSR", "", 1, true, false, false, 0, false, 2, false, false, true },
+                         Arm{ "ctl 1 under lever PSR: a promotion's copy skipped", "1,3", 3, true, false, false, 1, false, 2, false, false, true },
                          Arm{ "ctl 1: a promotion's copy skipped", "1,3", 3, true, false, false, 1 },
                          Arm{ "ctl 2: the clears of freed ids skipped (decode reads in place)", "1,3", 3, true, false, false, 2, true },
                          Arm{ "ctl 3: the writer skips the mirror", "1,3", 3, true, false, false, 3 },
@@ -20522,6 +20532,7 @@ TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
         if (a.mut) env.push_back("RADIANCE_KVRAM_TEST_MUT=" + std::to_string(a.mut));
         if (a.ksl) env.push_back("RADIANCE_KVRAM_LEND=1");
         if (a.kslp) env.push_back("RADIANCE_KVRAM_LEND_PAIR=1");
+        if (a.psr) env.push_back("RADIANCE_KVRAM_PSR=1");
         std::vector<std::string> ex = { "--max-num-seqs", a.lanes >= 4 ? "8" : "6" };
         if (a.cut[0]) ex = cat(ex, { "--pp-lanes", std::to_string(a.lanes) });
         if (a.tier) ex = cat(ex, tier_args);
@@ -20530,6 +20541,7 @@ TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
         if (!started) {
             fprintf(stderr, "    KVRAM %s: the start failed\n    leader:\n%s\n    follower:\n%s\n", a.name, tail(sv.lead.output(), 30).c_str(),
                     tail(sv.fol.output(), 20).c_str());
+            if (a.mut && a.psr) { psr_caught = 1; continue; }
             if (a.mut) { caught[a.mut] = 1; continue; }
         }
         REQUIRE(started);
@@ -20589,6 +20601,23 @@ TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
         fprintf(stderr, "    KVRAM %s, %lld tokens: %d of %zu requests differ from one plain process; KV checks %lld, %lld differ; verify "
                         "%zu clean / %zu differing; promoted %lld, cleared %lld, evictions %lld; exits %d / %d, E lines %zu\n",
                 a.name, n, differ, ref.size(), checks, kdiff, verify_ok, verify_bad, promoted, cleared, evictions, lrc, frc, elines);
+        /* lever PSR's lines: the start line's 'decode promotions off (lever PSR', the stop line's part */
+        {
+            const bool psr_start = llog.find("decode promotions off (lever PSR, RADIANCE_KVRAM_PSR=1") != std::string::npos;
+            const char* kNeed = "; lever PSR (prompt steps only): the largest step's mandatory need ";
+            const size_t ps = llog.rfind(kNeed);
+            const long long need = ps != std::string::npos ? std::atoll(llog.c_str() + ps + std::strlen(kNeed)) : -1;
+            if (a.psr || psr_start || ps != std::string::npos)
+                fprintf(stderr, "    KVRAM %s: PSR start line %s, stop part %s (largest step's need %lld tokens)\n", a.name, psr_start ? "yes" : "no",
+                        ps != std::string::npos ? "yes" : "no", need);
+            CHECK_EQ(psr_start, a.psr);
+            CHECK_EQ(ps != std::string::npos, a.psr);
+            if (a.psr && !a.mut) CHECK(need > 0);
+        }
+        if (a.mut && a.psr) {
+            psr_caught = differ > 0 || verify_bad > 0 || kdiff > 0 || elines > 0 ? 1 : 0;
+            continue;
+        }
         if (a.mut && a.mut < 4) {
             caught[a.mut] = differ > 0 || verify_bad > 0 || kdiff > 0 || elines > 0 ? 1 : 0;
             continue;
@@ -20650,6 +20679,8 @@ TEST(kvram_host_backed_kv_serves_one_process_tokens_on_the_pair_and_alone) {
     fprintf(stderr, "    KVRAM controls caught: copy skipped %d, clears skipped %d, writer skips the mirror %d\n", caught[1], caught[2],
             caught[3]);
     for (int k = 1; k <= 3; ++k) CHECK_EQ(caught[k], 1);
+    fprintf(stderr, "    KVRAM lever PSR's control (a promotion's copy skipped under PSR) caught: %d\n", psr_caught);
+    CHECK_EQ(psr_caught, 1);
     CHECK(evicted_all > 0);
     /* the host gate: an uncapped id space whose mirrors the host cannot pin is refused by name at start, never a crash */
     {

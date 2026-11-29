@@ -31,6 +31,7 @@ bool KvramResidency::configure(KVManager& kv0, bool lend, bool follow) {
     follow_ = follow;
     any_all_ = false;
     orphan_drop_ = kvram_knobs().orphan_drop && !follow;   /* VRAM audit 26.11. (track K): the planner decides, a follower follows */
+    psr_ = kvram_knobs().psr && !follow;                   /* lever PSR (dev1129 KVS): the planner's policy only */
     for (const KVGroupPlan& p : kv0.plans()) {
         if (!p.paged() || !p.host_backed || p.n_blocks <= 0 || p.n_slots <= 0) continue;
         G g;
@@ -264,6 +265,7 @@ int32_t KvramResidency::take_slot(size_t gi, bool may_evict, const std::vector<c
         int32_t best = -1;
         bool best_in = true;
         int64_t best_last = INT64_MAX;
+        bool best_pf = true;   /* lever PSR: the victim's class (still prefilling) -- ranked first under PSR */
         for (auto& [id, s] : seqs_) {
             (void)id;
             if (s.idx < 0 || ((size_t)s.idx < keep.size() && keep[(size_t)s.idx])) continue;
@@ -272,6 +274,17 @@ int32_t KvramResidency::take_slot(size_t gi, bool may_evict, const std::vector<c
                 if (g.owner[(size_t)sl] == s.idx) { owns = true; break; }
             if (!owns) continue;
             const bool ins = (size_t)s.idx < in_step.size() && in_step[(size_t)s.idx];
+            if (psr_) {   /* lever PSR: (still prefilling, in the step, last stepped) -- the least wins */
+                const bool pf = s.last_prompt >= 0 && s.last_prompt == s.last;
+                if (best < 0 || (best_pf && !pf) ||
+                    (pf == best_pf && ((best_in && !ins) || (ins == best_in && s.last < best_last)))) {
+                    best = s.idx;
+                    best_in = ins;
+                    best_last = s.last;
+                    best_pf = pf;
+                }
+                continue;
+            }
             if (best < 0 || (best_in && !ins) || (ins == best_in && s.last < best_last)) {
                 best = s.idx;
                 best_in = ins;
@@ -279,6 +292,7 @@ int32_t KvramResidency::take_slot(size_t gi, bool may_evict, const std::vector<c
             }
         }
         if (best < 0) return -1;
+        if (psr_) ++(best_pf ? st_.psr_victims_pf : st_.psr_victims_done);
         evict_seq(best, out);
     }
 }
@@ -425,6 +439,7 @@ int KvramResidency::plan_step(KVManager& kv0, const std::vector<KvramEntry>& ste
             it = seqs_.emplace(step[i].seq, std::move(s)).first;
         }
         it->second.last = step_;
+        if (step[i].prompt) it->second.last_prompt = step_;   /* lever PSR's victim class */
         ss[i] = &it->second;
     }
     std::vector<char> keep(idx_seq_.size(), 0), in_step(idx_seq_.size(), 0);
@@ -432,6 +447,30 @@ int KvramResidency::plan_step(KVManager& kv0, const std::vector<KvramEntry>& ste
         if (!ss[i]) continue;
         in_step[(size_t)ss[i]->idx] = 1;
         if (step[i].prompt) keep[(size_t)ss[i]->idx] = 1;
+    }
+    /* lever PSR: the step's mandatory need -- its prompt sequences' tokens in the latent class (a group's table times its block
+     * size; the largest group's count), and whether a group's tables pass its live slots (the rest would be read in place) */
+    if (psr_) {
+        int64_t need = 0;
+        bool over = false, any = false;
+        std::vector<int64_t> blocks(g_.size(), 0);
+        for (size_t i = 0; i < step.size(); ++i) {
+            if (!ss[i] || !step[i].prompt) continue;
+            any = true;
+            int64_t tok = 0;
+            for (size_t gi = 0; gi < g_.size(); ++gi) {
+                if (g_[gi].all) continue;
+                const int64_t n = (int64_t)kv0.block_table(step[i].seq, g_[gi].g).size();
+                blocks[gi] += n;
+                tok = std::max<int64_t>(tok, n * g_[gi].bs);
+            }
+            need += tok;
+        }
+        for (size_t gi = 0; gi < g_.size(); ++gi)
+            if (!g_[gi].all && blocks[gi] > live_slots(g_[gi])) over = true;
+        if (any) ++st_.psr_need_steps;
+        if (over) ++st_.psr_over;
+        st_.psr_need_max = std::max(st_.psr_need_max, need);
     }
     /* 4. mandatory: a sequence with prompt rows reads its whole history this pass, in place unless resident */
     for (size_t i = 0; i < step.size(); ++i) {
@@ -473,6 +512,14 @@ int KvramResidency::plan_step(KVManager& kv0, const std::vector<KvramEntry>& ste
              * a preemption -- clamps it): never the group's epoch, which would re-walk every long table after any
              * eviction. A block it shares with an evicted owner is then read in place until its next prompt step. */
             int64_t wm = std::min<int64_t>(s.wm[gi], n);
+            if (psr_) {   /* lever PSR: no decode promotion; what its prompt steps left resident stays, the rest reads in place */
+                if (n > wm) {
+                    ++st_.psr_dec_skipped;
+                    host = true;
+                }
+                s.wm[gi] = wm;
+                continue;
+            }
             if (n > wm && (n - wm >= k.tail_blocks || wm == 0))
                 wm = promote_walk(gi, s, t, wm, false, false, &budget, keep, in_step, out);
             s.wm[gi] = wm;
@@ -723,7 +770,12 @@ std::string KvramResidency::stats_text() const {
                         "by a prompt (tp8 loop D138)",
                         (long long)lend_tok_, (long long)st_.lend_max_tokens, (long long)lend_ceiling(), (long long)st_.lend_sets,
                         (long long)st_.lend_reclaims)
-                  : std::string()) + kvix;
+                  : std::string()) +
+           (psr_ ? fmt("; lever PSR (prompt steps only): the largest step's mandatory need %lld tokens, %lld of %lld such steps "
+                       "past a group's slots; victims %lld whose prompt was done, %lld still prefilling; decode walks not taken %lld",
+                       (long long)st_.psr_need_max, (long long)st_.psr_over, (long long)st_.psr_need_steps,
+                       (long long)st_.psr_victims_done, (long long)st_.psr_victims_pf, (long long)st_.psr_dec_skipped)
+                 : std::string()) + kvix;
 }
 
 }  /* namespace rad */

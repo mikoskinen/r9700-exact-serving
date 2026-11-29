@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <functional>
 #include <cstring>
 #include <map>
 #include <random>
@@ -267,6 +268,10 @@ struct Sim {
     /* lanes > 1: a step holds only the live sequences of lane (step number % lanes), a sequence's lane its id % lanes */
     int lanes = 1;
     int64_t stepno = 0;
+    /* lever PSR (dev1129 KVS): a look at each step's entries + records right after the plan, and at the card's maps right after the
+     * records are applied (before the pass's writes and the step's finishes) */
+    std::function<void(const std::vector<KvramEntry>&, const std::vector<KvramList>&)> on_plan;
+    std::function<void(const std::vector<KvramEntry>&)> after_apply;
 
     int build(int64_t slot_tokens, bool lend_mode = false, bool follower = false, int64_t ix_tokens = 0) {
         RAD_TRY(b.build(true, slot_tokens, 3, ix_tokens));
@@ -371,6 +376,7 @@ struct Sim {
         }
         std::vector<KvramList> lists;
         RAD_TRY(r.plan_step(b.kv, es, &lists));
+        if (on_plan) on_plan(es, lists);
         for (KvramList& L : lists) {   /* negative controls: records lost on the way */
             std::vector<int32_t> keep;
             for (size_t i = 0; i < L.rec.size(); i += 2) {
@@ -382,6 +388,7 @@ struct Sim {
         }
         RAD_TRY(b.x.apply(lists, b.st));
         RAD_TRY(rad_stream_sync(b.st));
+        if (after_apply) after_apply(es);
         if (hg.size() == 3)   /* KVIX: every step sequence's index blocks resident on the card's map */
             for (const KvramEntry& e : es) {
                 const KVGroupPlan* p = b.kv.plan(1);
@@ -926,3 +933,207 @@ TEST(kvix_negative_control_lost_clears_break_the_reads) {
 }
 
 RAD_TEST_MAIN()
+
+/* ================================================================== lever PSR (dev1129 KVS track, 29.11.2026)
+ * RADIANCE_KVRAM_PSR=1 (KvramResidency::set_psr): the latent slot cache serves prompt steps only. Held here: (1) on the simulated
+ * workload (two lanes, a cache that churns) every reader still takes its block's latest bytes (0 violations), the bookkeeping holds,
+ * NO record promotes a block of a sequence without prompt rows in that step (the base policy's decode promotions, counted on the same
+ * seed, are > 0), and every prompt sequence is wholly resident on the card's map after its step's records whenever the step's need
+ * fits the cache; (2) the victim order keeps a sequence still prefilling over one whose prompt is done (the base policy evicts the
+ * least recently stepped, the prefilling one here); (3) a decode-only sequence is never promoted (base: from free slots within
+ * RADIANCE_KVRAM_DEC_MB); (4) the dropped-clears control still breaks the reads under PSR. */
+namespace {
+struct PsrRun {
+    int64_t violations = 0, reads = 0, dec_promotions = 0, pf_nonres = 0, pf_checked = 0, steps = 0;
+    KvramStats st;
+    std::string text, bad;
+};
+PsrRun psr_run(bool psr, int64_t slot_tokens, int lanes, int n_steps, int drop_clears = 0) {
+    PsrRun out;
+    Sim s;
+    if (s.build(slot_tokens) != RAD_OK) { out.bad = "build"; return out; }
+    s.r.set_psr(psr);
+    s.lanes = lanes;
+    s.drop_clears = drop_clears;
+    int64_t over_before = 0, short_before = 0;
+    s.on_plan = [&](const std::vector<KvramEntry>& es, const std::vector<KvramList>& lists) {
+        for (const KvramList& L : lists)
+            for (size_t i = 0; i + 1 < L.rec.size(); i += 2) {
+                if (L.rec[i + 1] < 0) continue;
+                bool prompt_block = false;
+                for (const KvramEntry& e : es) {
+                    if (!e.prompt) continue;
+                    const auto& t = s.b.kv.block_table(e.seq, L.g);
+                    if (std::find(t.begin(), t.end(), L.rec[i]) != t.end()) { prompt_block = true; break; }
+                }
+                if (!prompt_block) ++out.dec_promotions;
+            }
+    };
+    s.after_apply = [&](const std::vector<KvramEntry>& es) {
+        /* this step's need passed the cache (or a walk found no slot): its prompt rows read the rest in place, as counted */
+        const bool over = s.r.stats().psr_over > over_before || s.r.stats().mandatory_short > short_before;
+        over_before = s.r.stats().psr_over;
+        short_before = s.r.stats().mandatory_short;
+        if (over) return;
+        for (const KvramEntry& e : es) {
+            if (!e.prompt) continue;
+            for (int32_t g : { 2, 3 }) {
+                const KVGroupPlan* p = s.b.kv.plan(g);
+                for (const int32_t blk : s.b.kv.block_table(e.seq, g)) {
+                    ++out.pf_checked;
+                    if (p->hb_res[blk] < 0) ++out.pf_nonres;
+                }
+            }
+        }
+    };
+    for (int k = 0; k < n_steps; ++k) {
+        if (s.step(900) != RAD_OK) { out.bad = "step"; break; }
+        ++out.steps;
+        const std::string bad = s.r.check();
+        if (!bad.empty()) { out.bad = bad; break; }
+        if (drop_clears && s.violations > 0) break;
+    }
+    out.violations = s.violations;
+    out.reads = s.reads;
+    out.st = s.r.stats();
+    out.text = s.r.stats_text();
+    return out;
+}
+}  // namespace
+
+TEST(kvram_psr_prompt_steps_only_reads_exact) {
+    for (const int lanes : { 1, 2 }) {
+        const PsrRun base = psr_run(false, 512, lanes, 240), psr = psr_run(true, 512, lanes, 240);
+        std::printf("  lanes %d, 512 slot tokens, 240 steps -- base: %lld decode promotions, decode rows %lld (%lld on a sequence not "
+                    "wholly resident), evictions %lld, promoted %lld; PSR: %lld decode promotions, decode rows %lld (%lld not wholly "
+                    "resident), evictions %lld, promoted %lld, prompt blocks checked resident %lld (%lld not), reads %lld, violations %lld\n"
+                    "  PSR stop text: %s\n",
+                    lanes, (long long)base.dec_promotions, (long long)base.st.dec_rows, (long long)base.st.dec_rows_host,
+                    (long long)base.st.evictions, (long long)base.st.promoted, (long long)psr.dec_promotions, (long long)psr.st.dec_rows,
+                    (long long)psr.st.dec_rows_host, (long long)psr.st.evictions, (long long)psr.st.promoted, (long long)psr.pf_checked,
+                    (long long)psr.pf_nonres, (long long)psr.reads, (long long)psr.violations, psr.text.c_str());
+        CHECK(base.bad.empty());
+        CHECK(psr.bad.empty());
+        CHECK_EQ(base.steps, 240);
+        CHECK_EQ(psr.steps, 240);
+        CHECK_EQ(base.violations, 0);
+        CHECK_EQ(psr.violations, 0);
+        CHECK(psr.reads > 0);
+        CHECK(base.dec_promotions > 0);      /* the base policy promotes decode sequences ... */
+        CHECK_EQ(psr.dec_promotions, 0);     /* ... PSR never */
+        CHECK(psr.pf_checked > 0);
+        CHECK_EQ(psr.pf_nonres, 0);          /* every prompt sequence wholly resident after its step's records */
+        CHECK(psr.st.promoted > 0);
+        CHECK(psr.st.evictions > 0);
+        CHECK(psr.st.psr_need_max > 0);
+        CHECK(psr.st.psr_need_steps > 0);
+        CHECK(psr.st.psr_dec_skipped > 0);
+        CHECK(psr.st.dec_rows_host > 0);
+        CHECK(psr.text.find("; lever PSR (prompt steps only): the largest step's mandatory need ") != std::string::npos);
+        CHECK(base.text.find("lever PSR") == std::string::npos);
+    }
+    /* a cache that holds most steps' prompt sequences (4096 slot tokens; the workload's tables reach ~940 tokens, 12 live): few
+     * steps past it, so the wholly-resident claim is held on most steps */
+    {
+        const PsrRun roomy = psr_run(true, 4096, 2, 240);
+        std::printf("  PSR at 4096 slot tokens, 2 lanes: steps past the cache %lld of %lld, prompt blocks checked resident %lld (%lld not), "
+                    "decode promotions %lld, reads %lld, violations %lld; %s\n",
+                    (long long)roomy.st.psr_over, (long long)roomy.st.psr_need_steps, (long long)roomy.pf_checked, (long long)roomy.pf_nonres,
+                    (long long)roomy.dec_promotions, (long long)roomy.reads, (long long)roomy.violations, roomy.text.c_str());
+        CHECK(roomy.bad.empty());
+        CHECK_EQ(roomy.violations, 0);
+        CHECK_EQ(roomy.dec_promotions, 0);
+        CHECK_EQ(roomy.pf_nonres, 0);
+        CHECK(roomy.pf_checked > 0);
+        CHECK(roomy.st.psr_over * 4 < roomy.st.psr_need_steps);   /* most steps fit */
+    }
+    /* a cache that one step's prompts can pass (64 slot tokens against up to 12 prompts of 32 rows): over-steps are counted, the
+     * rest is read in place, every read still the latest bytes */
+    const PsrRun tight = psr_run(true, 64, 2, 200);
+    std::printf("  PSR at 64 slot tokens: steps past the cache %lld of %lld, prompt blocks left in place %lld, reads %lld, violations %lld\n",
+                (long long)tight.st.psr_over, (long long)tight.st.psr_need_steps, (long long)tight.st.mandatory_short,
+                (long long)tight.reads, (long long)tight.violations);
+    CHECK(tight.bad.empty());
+    CHECK_EQ(tight.violations, 0);
+    CHECK(tight.st.psr_over > 0);
+    CHECK(tight.st.mandatory_short > 0);
+}
+
+TEST(kvram_psr_victims_keep_a_prefilling_sequence) {
+    for (const bool psr : { false, true }) {
+        Bed b;
+        CHECK_OK(b.build(true, 128, 3));
+        KvramResidency r;
+        REQUIRE(r.configure(b.kv));
+        r.set_psr(psr);
+        REQUIRE(r.psr() == psr);
+        std::vector<KvramList> L;
+        for (uint64_t id : { 1u, 2u, 3u }) CHECK_OK(b.kv.add_sequence(id));
+        CHECK_OK(b.kv.ensure(1, 60));
+        CHECK_OK(r.plan_step(b.kv, { { 1, true, 60 } }, &L));   /* 1 prefills (step 1) */
+        CHECK_OK(b.kv.ensure(2, 50));
+        CHECK_OK(r.plan_step(b.kv, { { 2, true, 50 } }, &L));   /* 2 prefills its first chunk (step 2) */
+        CHECK_OK(b.kv.ensure(1, 61));
+        CHECK_OK(r.plan_step(b.kv, { { 1, false, 1 } }, &L));   /* 1 decodes (step 3): its prompt is done */
+        CHECK_OK(b.kv.ensure(3, 60));
+        CHECK_OK(r.plan_step(b.kv, { { 3, true, 60 } }, &L));   /* 3 prefills: 60 + 50 + 60 > 128 tokens -> one victim */
+        auto resident = [&](uint64_t id) {
+            int64_t res = 0, n = 0;
+            for (int32_t g : { 2, 3 })
+                for (int32_t blk : b.kv.block_table(id, g)) { ++n; res += r.slot_of(g, blk) >= 0; }
+            return std::make_pair(res, n);
+        };
+        const auto r1 = resident(1), r2 = resident(2), r3 = resident(3);
+        std::printf("  %s: resident blocks -- 1 (prompt done) %lld / %lld, 2 (still prefilling) %lld / %lld, 3 (this step's prompt) %lld / %lld; "
+                    "evictions %lld (PSR: %lld done, %lld prefilling)\n",
+                    psr ? "PSR" : "base", (long long)r1.first, (long long)r1.second, (long long)r2.first, (long long)r2.second,
+                    (long long)r3.first, (long long)r3.second, (long long)r.stats().evictions, (long long)r.stats().psr_victims_done,
+                    (long long)r.stats().psr_victims_pf);
+        CHECK_EQ(r3.first, r3.second);
+        CHECK_EQ(r.stats().evictions, 1);
+        if (psr) {
+            CHECK_EQ(r2.first, r2.second);   /* the prefilling sequence kept */
+            CHECK_EQ(r1.first, 0);           /* the one whose prompt is done evicted, though stepped more recently */
+            CHECK_EQ(r.stats().psr_victims_done, 1);
+            CHECK_EQ(r.stats().psr_victims_pf, 0);
+        } else {
+            CHECK_EQ(r2.first, 0);           /* the base policy: the least recently stepped */
+            CHECK(r1.first > 0);
+        }
+        CHECK(r.check().empty());
+    }
+}
+
+TEST(kvram_psr_decode_sequence_never_promoted) {
+    for (const bool psr : { false, true }) {
+        Bed b;
+        CHECK_OK(b.build(true, 512, 3));
+        KvramResidency r;
+        REQUIRE(r.configure(b.kv));
+        r.set_psr(psr);
+        CHECK_OK(b.kv.add_sequence(7));
+        CHECK_OK(b.kv.ensure(7, 40));   /* e.g. a resumed sequence whose history came from the cache: decode rows only */
+        std::vector<KvramList> L;
+        CHECK_OK(r.plan_step(b.kv, { { 7, false, 3 } }, &L));
+        int64_t promos = 0;
+        for (const KvramList& l : L)
+            for (size_t i = 0; i + 1 < l.rec.size(); i += 2) promos += l.rec[i + 1] >= 0;
+        std::printf("  %s: a decode-only 40-token sequence -> %lld promotions, decode rows %lld of which %lld not wholly resident\n",
+                    psr ? "PSR" : "base", (long long)promos, (long long)r.stats().dec_rows, (long long)r.stats().dec_rows_host);
+        if (psr) {
+            CHECK_EQ(promos, 0);
+            CHECK_EQ(r.stats().dec_rows_host, 3);
+            CHECK(r.stats().psr_dec_skipped > 0);
+        } else {
+            CHECK(promos > 0);
+        }
+        CHECK(r.check().empty());
+    }
+}
+
+TEST(kvram_psr_negative_control_dropped_clears_caught) {
+    const PsrRun c = psr_run(true, 256, 2, 200, 1);
+    std::printf("  PSR + dropped clears: %lld violations in %lld reads (%lld steps)\n", (long long)c.violations, (long long)c.reads,
+                (long long)c.steps);
+    CHECK(c.violations > 0);
+}
