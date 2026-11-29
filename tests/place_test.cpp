@@ -17,6 +17,7 @@
 #include "place/planner.h"
 #include "place/prb_pie.h"
 #include "place/fsb_pick.h"   /* tp8 loop D171 (lever FSB) */
+#include "runtime/fn4_switch.h"   /* dev1129 XPF (lever XKP) */
 
 #include <dirent.h>
 #include <unistd.h>
@@ -11248,6 +11249,192 @@ TEST(lever_plg_bounds_prbs_entry_by_the_decoding_requests_and_plg_l_leaves_above
     CHECK(!rad::plg_bits_ok(rad::kPrbXPlgLeave));
     CHECK(!rad::plg_bits_ok(23041915 + rad::kPrbXPlgLeave));
     CHECK(!rad::plg_bits_ok(-1));
+}
+
+/* ---- dev1129 XPF (lever XKP, fn4 xpf_klist, 29.11.2026) ---------------------------------------------------------------------
+ * The mover marks a copy list of a path RAD_COPY_KERNEL | RAD_COPY_KWG(W) only when the switch names the path (1 the prefill
+ * stager, 2 PRB / FSB swaps, 4 heat moves; + 8 x (W - 1)), and RAD_COPY_YIELD exactly as before otherwise (unset = the base's
+ * flags); the bytes, the units and the residency are the same either way (the host backend copies alike; the device side's kernel
+ * is tests/r4d_emu/test_xkpcopy.cpp). The host backend records the flags it is handed (rad_host_list_flags_take). */
+extern "C" int rad_host_list_flags_take(unsigned* out, int cap);
+static std::vector<unsigned> xkp_take() {
+    std::vector<unsigned> v(65536);
+    const int n = rad_host_list_flags_take(v.data(), (int)v.size());
+    v.resize((size_t)std::min(n, 65536));
+    return v;
+}
+static bool xkp_set(int v) {
+    static int step = 100000;
+    std::string why;
+    if (!fn4::request("xpf_klist", v, &why)) return false;
+    int sw[fn4::kSwitches];
+    (void)fn4::apply_pending(step++, sw);
+    return fn4::xpf_klist() == v;
+}
+static unsigned xkp_want(int v, int path) {
+    return (fn4::xpf_klist_paths(v) & path) ? (RAD_COPY_YIELD | RAD_COPY_KERNEL | RAD_COPY_KWG(fn4::xpf_klist_wg(v))) : RAD_COPY_YIELD;
+}
+
+TEST(lever_xkp_the_stagers_lists_are_kernel_lists_only_under_bit_1_and_stage_the_same_bytes) {
+    REQUIRE(std::getenv("RADIANCE_XPF_KLIST") == nullptr);
+    REQUIRE(fn4::xpf_klist() == 0);
+    for (int v : { 0, 2, 4, 6, 8, 1, 1 + 8 * 3, 7 + 8 * 15 }) {
+        REQUIRE(xkp_set(v));
+        HeatFixture hf;
+        Mover m;
+        MoverConfig mc;
+        CHECK_OK(m.init(hf.f.prog, hf.plan, mc));
+        RadStream compute = nullptr;
+        CHECK_OK(rad_stream_create(&compute, 0));
+        CHECK_OK(m.bind_compute_stream(compute));
+        std::vector<int32_t> units, pooled;
+        for (int32_t u = 0; u < (int32_t)hf.plan.units.size(); ++u) {
+            if (hf.plan.units[(size_t)u].expert < 0) continue;
+            units.push_back(u);
+            if (hf.plan.units[(size_t)u].tier == Tier::HostPinned) pooled.push_back(u);
+        }
+        REQUIRE(pooled.size() >= 2);
+        std::vector<void*> before(hf.f.prog.weights.size(), nullptr);
+        for (rad_weight w = 1; (size_t)w < hf.f.prog.weights.size(); ++w) before[w] = m.residency()->lookup(w)->ptr;
+        const int64_t each = align_up(hf.plan.units[(size_t)pooled[0]].bytes, RAD_ALIGN_UNIT);
+        const int64_t cap = each * (int64_t)pooled.size();
+        std::vector<char> buf((size_t)cap);
+        RadEvent done = nullptr;
+        CHECK_OK(rad_event_create_local(&done));
+        (void)xkp_take();
+        std::vector<int32_t> staged;
+        CHECK_OK(m.stage_units(units, buf.data(), cap, nullptr, done, &staged));
+        CHECK_EQ(staged.size(), pooled.size());
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        const std::vector<unsigned> fl = xkp_take();
+        CHECK_EQ(fl.size(), (size_t)1);   /* one list a staged layer */
+        for (unsigned f : fl) CHECK_EQ(f, xkp_want(v, fn4::kXpfKlistStage));
+        if (v == 0) CHECK_EQ(fl.empty() ? 0u : fl[0], RAD_COPY_YIELD);   /* unset: the base's flags exactly */
+        const bool on = (fn4::xpf_klist_paths(v) & fn4::kXpfKlistStage) != 0;
+        CHECK_EQ(m.xkp_lists(0), on ? (uint64_t)1 : (uint64_t)0);
+        CHECK_EQ(m.xkp_bytes(0), on ? m.stats().staged_bytes : (uint64_t)0);
+        CHECK_EQ(m.xkp_lists(1) + m.xkp_lists(2), (uint64_t)0);
+        for (size_t k = 0; k < staged.size(); ++k) {   /* the same bytes at the same places whatever the flags */
+            const MoveUnit& mu = hf.plan.units[(size_t)staged[k]];
+            for (size_t i = 0; i < mu.weights.size(); ++i) {
+                const WeightSlot* sl = m.residency()->lookup(mu.weights[i]);
+                CHECK(sl->ptr == buf.data() + (int64_t)k * each + mu.offset[i]);
+                CHECK(std::memcmp(sl->ptr, before[mu.weights[i]], (size_t)hf.f.prog.weights[mu.weights[i]].logical_bytes) == 0);
+            }
+        }
+        const std::string rep = m.report();
+        CHECK_EQ(rep.find("lever XKP") != std::string::npos, v != 0);   /* the stop lines only once set */
+        CHECK_EQ(rep.find("prefill stager (lever XKP's reading): 1 layers") != std::string::npos, v != 0);
+        m.unstage_units(staged);
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        rad_event_destroy(done);
+        rad_stream_destroy(compute);
+    }
+    REQUIRE(xkp_set(0));
+}
+
+TEST(lever_xkp_prb_swaps_are_kernel_lists_only_under_bit_2_with_the_same_bytes_and_residency) {
+    REQUIRE(xkp_set(0));
+    for (int v : { 0, 1, 4, 2, 2 + 8 * 15, 7 }) {
+        REQUIRE(xkp_set(v));
+        PrbRig r;
+        REQUIRE(r.plan.dynamic);
+        CHECK_OK(r.build());
+        REQUIRE(r.m.prb_keep());
+        const std::vector<uint8_t> before = r.resident();
+        std::vector<int32_t> body_pooled, other_res;
+        for (int32_t u : r.units) {
+            const MoveUnit& mu = r.plan.units[(size_t)u];
+            if (mu.layer < PrbRig::kB && r.m.prb_pooled(u)) body_pooled.push_back(u);
+            if (mu.layer >= PrbRig::kB && r.m.prb_resident(u)) other_res.push_back(u);
+        }
+        REQUIRE(body_pooled.size() >= 2);
+        REQUIRE(other_res.size() >= body_pooled.size());
+        std::vector<int32_t> out(other_res.begin(), other_res.begin() + (ptrdiff_t)body_pooled.size());
+        rad_stream_sync(r.compute);
+        rad_stream_sync(r.m.transfer_stream());
+        (void)xkp_take();
+        int64_t placed = 0, bytes = 0;
+        CHECK_OK(r.m.prompt_swap(body_pooled, out, &r.h, &placed, &bytes));
+        CHECK_EQ(placed, (int64_t)body_pooled.size());
+        rad_stream_sync(r.compute);
+        rad_stream_sync(r.m.transfer_stream());
+        std::vector<unsigned> fl = xkp_take();
+        CHECK(!fl.empty());
+        for (unsigned f : fl) CHECK_EQ(f, xkp_want(v, fn4::kXpfKlistSwap));
+        CHECK(r.bytes_ok());
+        CHECK(r.disjoint());
+        const bool on = (fn4::xpf_klist_paths(v) & fn4::kXpfKlistSwap) != 0;
+        CHECK_EQ(r.m.xkp_lists(1), on ? (uint64_t)fl.size() : (uint64_t)0);
+        CHECK_EQ(r.m.xkp_bytes(1) > 0, on);
+        r.m.prb_settle();
+        CHECK_OK(r.m.prompt_swap(out, body_pooled, &r.h, &placed, &bytes));   /* back: the victims return */
+        rad_stream_sync(r.compute);
+        rad_stream_sync(r.m.transfer_stream());
+        fl = xkp_take();
+        for (unsigned f : fl) CHECK_EQ(f, xkp_want(v, fn4::kXpfKlistSwap));
+        CHECK(r.bytes_ok());
+        r.m.prb_settle();
+        CHECK(r.resident() == before);
+    }
+    REQUIRE(xkp_set(0));
+}
+
+/* Heat moves (flush_moves): the same promotions, demotions and link bytes, list for list, under 0 and under 4 + 8 (kernels, two
+ * workgroups); only the flags differ. */
+static void xkp_heat_run(int v, std::vector<unsigned>* flags, MoverStats* st, std::vector<int8_t>* where) {
+    REQUIRE(xkp_set(v));
+    HeatFixture hf(32, 24);
+    HeatEngine h;
+    HeatParams hp;
+    CHECK_OK(h.init(hf.plan, hp));
+    Mover m;
+    MoverConfig mc;
+    CHECK_OK(m.init(hf.f.prog, hf.plan, mc));
+    RadStream compute = nullptr;
+    CHECK_OK(rad_stream_create(&compute, 0));
+    CHECK_OK(m.bind_compute_stream(compute));
+    (void)xkp_take();
+    const int32_t counts[4] = {10, 10, 10, 10};
+    for (int d = 0; d < 120; ++d) {
+        CHECK_OK(m.begin_dispatch(d, &h));
+        const int32_t base = d < 60 ? 4 : 20;   /* two rounds of hot experts: promotions, then demotions of the first */
+        const int32_t ids[4] = {base, base + 1, base + 2, base + 3};
+        h.observe_ids(0, ids, counts, 4);
+        std::vector<Swap> sw;
+        CHECK_OK(h.step(&sw));
+        for (const Swap& s : sw) m.issue(s, &h);
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));   /* every copy lands before the next round: the same moves in both runs */
+        CHECK_OK(rad_stream_sync(compute));
+    }
+    for (int d = 120; d < 140; ++d) {
+        CHECK_OK(m.begin_dispatch(d, &h));
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    }
+    *flags = xkp_take();
+    *st = m.stats();
+    where->assign(hf.plan.units.size(), 0);
+    for (int32_t u = 0; u < (int32_t)hf.plan.units.size(); ++u) (*where)[(size_t)u] = (int8_t)h.tier(u);
+    rad_stream_destroy(compute);
+}
+
+TEST(lever_xkp_heat_moves_are_kernel_lists_only_under_bit_4_and_move_the_same_units) {
+    std::vector<unsigned> f0, f1;
+    MoverStats s0, s1;
+    std::vector<int8_t> w0, w1;
+    xkp_heat_run(0, &f0, &s0, &w0);
+    xkp_heat_run(4 + 8, &f1, &s1, &w1);
+    REQUIRE(xkp_set(0));
+    CHECK(s0.promotions > 0);
+    CHECK_EQ(s1.promotions, s0.promotions);
+    CHECK_EQ(s1.demotions, s0.demotions);
+    CHECK_EQ(s1.h2d_bytes, s0.h2d_bytes);
+    CHECK_EQ(s1.d2h_bytes, s0.d2h_bytes);
+    CHECK(w1 == w0);
+    CHECK(!f0.empty());
+    CHECK_EQ(f1.size(), f0.size());
+    for (unsigned f : f0) CHECK_EQ(f, RAD_COPY_YIELD);
+    for (unsigned f : f1) CHECK_EQ(f, RAD_COPY_YIELD | RAD_COPY_KERNEL | RAD_COPY_KWG(2));
 }
 
 RAD_TEST_MAIN()

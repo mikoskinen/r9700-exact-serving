@@ -619,12 +619,21 @@ int h_memcpy_ranges_async(void* dst, const void* src, int64_t prefix, const RadC
     return stream_push((HostStream*)st, t);
 }
 
+/* dev1129 XPF (lever XKP): the flags of the lists this backend was handed, oldest first, for the host tests (place_test reads
+ * which mover path asked for the link-copy kernels); the copies themselves are the same tasks whatever the flags say. */
+std::mutex g_list_flags_mu;
+std::vector<unsigned> g_list_flags;
+
 /* One copy task per segment, in list order. The list is read at the call, as on the device. */
-int h_memcpy_list_async(const RadCopySeg* segs, int n, unsigned, RadStream st) {
+int h_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream st) {
     RAD_TRY(check_stream(st, "rad_memcpy_list_async"));
     if (n < 0 || (n > 0 && !segs)) {
         device_set_error("rad_memcpy_list_async: %d segments at %p", n, (const void*)segs);
         return RAD_E_INVAL;
+    }
+    if (n > 0) {
+        std::lock_guard<std::mutex> lk(g_list_flags_mu);
+        if (g_list_flags.size() < 65536) g_list_flags.push_back(flags);
     }
     for (int i = 0; i < n; ++i) RAD_TRY(h_memcpy_async(segs[i].dst, segs[i].src, segs[i].bytes, st));
     return RAD_OK;
@@ -849,3 +858,13 @@ const DeviceBackend g_host = {
 const DeviceBackend* host_backend(void) { return &g_host; }
 
 }  /* namespace rad */
+
+/* dev1129 XPF (lever XKP): the host backend's list flags since the last call, oldest first, into out[0 .. cap); returns how many
+ * there were (all are cleared). Tests only. */
+extern "C" int rad_host_list_flags_take(unsigned* out, int cap) {
+    std::lock_guard<std::mutex> lk(rad::g_list_flags_mu);
+    const int n = (int)rad::g_list_flags.size();
+    for (int i = 0; i < n && i < cap; ++i) out[i] = rad::g_list_flags[(size_t)i];
+    rad::g_list_flags.clear();
+    return n;
+}

@@ -14,6 +14,7 @@
 #include <cstdint>
 
 #include "aql.h"
+#include "aql_link_w.h"
 #include "device.h"
 #include "rad_abi.h"
 
@@ -441,6 +442,25 @@ extern "C" int rad_aql_blit_copy_gated(void* dst, const void* src, uint64_t byte
     if (piece == 0) piece = round;
     hipLaunchKernelGGL(aql_copy_link_gated, dim3(1), dim3(kLinkThreads), 0, (hipStream_t)stream, (const u32x4*)src, (u32x4*)dst,
                        bytes / 16, (const int64_t*)gate, piece);
+    return launched();
+}
+
+/* dev1129 XPF (lever XKP): the gated link copy over `wgs` workgroups (aql_link_w.h), at most one a 32-KiB round and 16; one
+ * workgroup (or fewer rounds than two) = rad_aql_blit_copy_gated, lever SDK's launch. */
+extern "C" int rad_aql_blit_copy_gated_w(void* dst, const void* src, uint64_t bytes, void* stream, const void* gate,
+                                         uint64_t piece_bytes, unsigned wgs) {
+    if (bytes == 0) return 0;
+    if (wgs <= 1 || !aligned16((uint64_t)(uintptr_t)dst | (uint64_t)(uintptr_t)src | bytes))
+        return rad_aql_blit_copy_gated(dst, src, bytes, stream, gate, piece_bytes);
+    const uint64_t n = bytes / 16, round = rad_xkp::kWRound;
+    const uint64_t rounds = (n + round - 1) / round;
+    unsigned W = wgs > rad_xkp::kWMax ? rad_xkp::kWMax : wgs;
+    if ((uint64_t)W > rounds) W = (unsigned)rounds;
+    if (W <= 1) return rad_aql_blit_copy_gated(dst, src, bytes, stream, gate, piece_bytes);
+    uint64_t piece = (piece_bytes / 16 + round - 1) / round * round;
+    if (piece == 0) piece = round;
+    hipLaunchKernelGGL(rad_xkp::aql_copy_link_gated_w, dim3(W), dim3(rad_xkp::kWThreads), 0, (hipStream_t)stream,
+                       (const rad_xkp::u32x4w*)src, (rad_xkp::u32x4w*)dst, n, (const int64_t*)gate, rad_xkp::xkp_piece(piece, W));
     return launched();
 }
 

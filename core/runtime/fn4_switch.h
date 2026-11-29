@@ -985,6 +985,18 @@
  *                   event). Why (M, mx143-c31b = milestone 4 logged, follower P22b): ~40 % of c16 / c32 newcomer bodies spin on X1
  *                   at their first segment (mean 44-50 ms a body, ~110 ms where it waits) with the link idle, and FSB copies only
  *                   from segment 1 on. Placement only (rule A), FSB's mechanism; with K 0 too.
+ *   xpf_klist       core, BOTH nodes (dev1129 XPF, lever XKP, 29.11.; 136 here, after pp_xo_skip): 0 = today; bits 1 / 2 / 4 --
+ *                   the mover's copy lists of that path go as the core's gated link-copy kernels (lever SDK's aql_copy_link_gated,
+ *                   in list order on the list's stream, the link gate polled before each 1-MiB piece) instead of the card's SDMA
+ *                   queue: 1 = the prefill stager's lists (Mover::stage_units), 2 = lever PRB's and FSB's swap lists
+ *                   (prompt_swap, its deferred lists, fsb_swap), 4 = the heat moves (flush_moves: promotions + the demotions that
+ *                   write back); + 8 x (W - 1), W 1 .. 16 = workgroups a copy (each 128 threads x 16 loads = 32 KiB in flight).
+ *                   Why (zero card 29.11., dev1129/xpf/STATE.md): on the AgentX leader the stager's lists carry ~8 of the ~10 GB/s
+ *                   a rank the mover copies, beside long passes, where SDMA copies cost VRAM-bound kernels +8..+18 % (pair card,
+ *                   LEVERS SDK) and kernel copies -1..-3 %; at drafter heights the 1-WG kernel copy lost (+13..+29 %) -- so per
+ *                   path, in process. RADIANCE_AQL_LIST_SDMA=0 (lever SDK) still sends every list to the kernels, width 1.
+ *                   Placement only (rule A: the same bytes land in the same list order). Read at every list; each node's own;
+ *                   unset = the start's RADIANCE_XPF_KLIST (0 .. 127).
  *   pp_prb_x        core, BOTH nodes (PREFILL TEAM 1126 build round 2; 134 here, after arena_hold (133); PREFILL round 112 renumbered it at the merge with DECODE's ALH), bits, 0 = today:
  *                   1 = lever PWD: a rank's compute lane puts ONE stream wait on each event of lever PRB's bulk swap
  *                   (Mover::prompt_swap, one event a layer) instead of one a weight -- today every weight of every moved unit
@@ -1476,7 +1488,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kRouteCopyOv, kDs41Wmk, kDs41Moe1, kSchedTailGrid, kDraftDcap, kDraftDcapN, kExl3Dng, kDs41F32Dec,
               kExl3Xr, kSchedTailInner, kStageLone, kDraftCostAge, kDraftShortBlk, kDs41Prefetch, kDs41AttnDec, kDs41Sphc,
               kDs41SphcAttn, kDs41SphcSeg, kPpBgRoom, kPpBgJoinMs, kDs41Twin, kDs41Tsk, kDraftHeadCut,
-              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kPpWaitSteal, kPpBgRestore, kPpSnapHead, kPcKeep, kSchedBiSrpt, kTapeCap, kPcUnrest, kPcEntry, kPpDha, kPpKvf, kPpLbp, kStageNoyield, kArenaHold, kPpPrbX, kPpXoSkip, kSwitches };
+              kPpFolReserve, kPpLeadSeg, kPpSegSet, kExl3X3dPf, kPpTband, kPpMerge, kPpMergeMs, kPpRband, kSchedSrf, kAqlHdp, kDs41Csplit, kSchedLaneRoom, kPpSendAsh, kAqlWaitk, kAqlIka, kDs41Rr1, kDsparkMhr, kDsparkHs, kHostSpin, kPpBgSplit, kAqlCik, kHostSlack, kPpTbandBound, kSampleNarrow, kExl3X6w, kPpColdBg, kSchedPubInc, kPpLongBg, kPpWaitSteal, kPpBgRestore, kPpSnapHead, kPcKeep, kSchedBiSrpt, kTapeCap, kPcUnrest, kPcEntry, kPpDha, kPpKvf, kPpLbp, kStageNoyield, kArenaHold, kPpPrbX, kPpXoSkip, kXpfKlist, kSwitches };
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
  * runs (note_sched). */
 bool sched_switch(int i);
@@ -1851,6 +1863,13 @@ inline bool arena_hold_brl(int v) { return arena_hold_ok(v) && ((v / kArenaHoldB
  * in-layer staging (XO) stages nothing; bit 2: the expert prefetch (XP) predicts nothing; bit 4 (tp8 loop D158, DECODE round 127): XO's
  * gate_up copy job ends at the next 64 KiB above the down codes' start (kXoCutAlign), not at it. 0 = today. */
 int  pp_xo_skip();
+/* dev1129 XPF (xpf_klist, lever XKP): the switch once set, else RADIANCE_XPF_KLIST at start (0 .. 127; anything else 0) -- bits
+ * kXpfKlistStage / kXpfKlistSwap / kXpfKlistHeat, + kXpfKlistWgStride x (W - 1). */
+int  xpf_klist();
+constexpr int kXpfKlistStage = 1, kXpfKlistSwap = 2, kXpfKlistHeat = 4, kXpfKlistWgStride = 8, kXpfKlistWgMax = 16;
+inline bool xpf_klist_ok(int v) { return v >= 0 && v <= kXpfKlistWgStride * kXpfKlistWgMax - 1; }
+inline int  xpf_klist_paths(int v) { return xpf_klist_ok(v) ? v % kXpfKlistWgStride : 0; }
+inline int  xpf_klist_wg(int v) { return xpf_klist_ok(v) ? 1 + v / kXpfKlistWgStride : 1; }
 /* tp8 loop D171 (lever FSB, DECODE round 135): pp_xo_skip = bits (1 / 2 / 4, as above) + kXoSkipFsbStride x K, K 0 .. 15 -- a pipeline
  * FOLLOWER copies up to kFsbUnitsPerK x K pooled units a rank of a BG body's next segment into slab slots behind the segment it issued
  * (Engine::fsb_issue). K 0 = today. Pure. */

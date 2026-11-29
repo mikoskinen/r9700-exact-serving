@@ -81,6 +81,12 @@ struct RadCopySeg {
  * RAD_COPY_YIELD makes the list yield to the card's collectives: between ~1 MB pieces it waits
  * while a stream of that card holds the link (rad_link_hold). */
 #define RAD_COPY_YIELD 1u
+/* dev1129 XPF (lever XKP): the list's copies go as the core's gated link-copy kernels on `s` (lever SDK's form) instead of the
+ * card's DMA engine, in list order, with RAD_COPY_KWG(W) workgroups a copy (1 .. 16; 0 in those bits = 1). A backend without a
+ * DMA engine ignores both (its lists are copies on the stream anyway). The same bytes land in the same order either way. */
+#define RAD_COPY_KERNEL 2u
+#define RAD_COPY_KWG(w) ((((unsigned)(w) - 1u) & 15u) << 8)
+#define RAD_COPY_KWG_OF(flags) (1 + (int)(((flags) >> 8) & 15u))
 extern "C" int rad_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream s);
 
 /* Holds the card's link for the work `s` issues between two calls. `on` = 1 where step-critical

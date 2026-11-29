@@ -4319,6 +4319,8 @@ void a_free_uncached(void* p) {
  * Same bytes (rule A). The next-layer prefetch's lists (a_xp_list, their own SDMA queue) are unchanged. */
 extern "C" int rad_aql_blit_copy_gated(void* dst, const void* src, uint64_t bytes, void* stream, const void* gate,
                                        uint64_t piece_bytes);   /* aql_blit.hip (declared here, not in aql.h: fn4_switch.h includes it) */
+extern "C" int rad_aql_blit_copy_gated_w(void* dst, const void* src, uint64_t bytes, void* stream, const void* gate,
+                                         uint64_t piece_bytes, unsigned wgs);   /* dev1129 XPF lever XKP: W workgroups (aql_blit.hip) */
 bool list_sdma_off() {
     static const bool off = [] {
         const char* e = std::getenv("RADIANCE_AQL_LIST_SDMA");
@@ -4335,7 +4337,7 @@ bool list_sdma_off() {
 
 /* One list segment as a link-copy kernel (lever SDK): a_memcpy_async's fences, the gated link kernel when either side is off the
  * card, the full-grid copy when both are on it (no link to share). */
-int memcpy_link_gated(void* dst, const void* src, int64_t bytes, RadStream rs, const void* gate) {
+int memcpy_link_gated(void* dst, const void* src, int64_t bytes, RadStream rs, const void* gate, int wgs = 1) {
     Stream* s = ours(rs);
     if (!s) return RAD_E_INVAL;
     const void* gd = nullptr;
@@ -4346,7 +4348,9 @@ int memcpy_link_gated(void* dst, const void* src, int64_t bytes, RadStream rs, c
     const uint8_t fence = (ls != kDevLocal ? kFenceAcquireSystem : 0) | (ld != kDevLocal ? kFenceReleaseSystem : 0);
     if (fence == 0) return blit_copy(s, (void*)gd, gs, bytes, 0);
     set_next_fence(fence);
-    const int rc = rad_aql_blit_copy_gated((void*)gd, gs, (uint64_t)bytes, s, gate, kYieldBytes);
+    /* lever XKP (dev1129 XPF): more than one workgroup only when the list asked for it; one = lever SDK's launch as it was */
+    const int rc = wgs > 1 ? rad_aql_blit_copy_gated_w((void*)gd, gs, (uint64_t)bytes, s, gate, kYieldBytes, (unsigned)wgs)
+                           : rad_aql_blit_copy_gated((void*)gd, gs, (uint64_t)bytes, s, gate, kYieldBytes);
     set_next_fence(0);
     return rc < 0 ? RAD_E_DEVICE : RAD_OK;
 }
@@ -4386,14 +4390,17 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
             card = false;
             return RAD_OK;
         }
-        if (list_sdma_off()) {   /* lever SDK (tp8 loop D198): kernels on this stream, paced as the SDMA list would be */
+        /* lever SDK (tp8 loop D198): kernels on this stream, paced as the SDMA list would be; lever XKP (dev1129 XPF): the same for a
+         * list its caller marked RAD_COPY_KERNEL, with RAD_COPY_KWG workgroups a copy (SDK alone: one) */
+        if (list_sdma_off() || (flags & RAD_COPY_KERNEL)) {
+            const int wgs = (flags & RAD_COPY_KERNEL) ? RAD_COPY_KWG_OF(flags) : 1;
             const void* gate = nullptr;
             if (flags & RAD_COPY_YIELD) {
                 std::lock_guard<std::mutex> lk(dq->mu);
                 if (dq->ever_held && dq->gate.handle)
                     gate = (const void*)((uint64_t)dq->gate.handle + offsetof(amd_signal_t, value));
             }
-            for (const Dma& c : dma) RAD_TRY(memcpy_link_gated(c.seg->dst, c.seg->src, c.seg->bytes, rs, gate));
+            for (const Dma& c : dma) RAD_TRY(memcpy_link_gated(c.seg->dst, c.seg->src, c.seg->bytes, rs, gate, wgs));
             dma.clear();
             card = false;
             return RAD_OK;
