@@ -882,6 +882,13 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
 }
 
 void Scheduler::fini() {
+    /* PRB track 29.11. (lever SBF): lever SBT's counts over the run at the stop, once a lane trimmed (log only) */
+    if (builder_.bt_capped() && bt_n_[0] > 0)
+        RAD_INFO("lever SBT at the stop (RADIANCE_STEP_BT_TOKENS=%lld): lane %d -- %lld steps trimmed, %lld rows held, %lld prompt rows / "
+                 "%lld admissions refused, %lld steps not issued ahead, %lld refill rows deferred, kept %lld .. %lld rows a trimmed step; "
+                 "lever SBF: %lld fixed lent pieces held (their fixed rows alone past the rule)", (long long)BatchBuilder::bt_tokens_env(),
+                 lane_, (long long)bt_n_[0], (long long)bt_n_[1], (long long)bt_n_[2], (long long)bt_n_[3], (long long)bt_n_[4],
+                 (long long)bt_n_[5], (long long)bt_n_[7], (long long)bt_n_[6], (long long)bt_fl_);
     for (auto& s : reqs_)
         if (s && s->req && (s->running || s->pending_free)) kv_->free_sequence(s->req->id);
     builder_.fini();
