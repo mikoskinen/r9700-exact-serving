@@ -1465,10 +1465,12 @@ extern "C" int r4d_mxf_xsp_bind(int device, const uint64_t* lo, const uint64_t* 
     for (int i = 0; i < n; ++i) sb = std::max<uint64_t>(sb, stride[i]);
     return xsp_bind_cur(lo, hi, n, sb, "bound by r4d_mxf_xsp_bind");
 }
-// the core's bringup hook (core/runtime/fn4_switch.cpp host_pools), once a rank with its card current; >= 0 = taken
+// the core's bringup hook (core/runtime/fn4_switch.cpp host_pools), once a rank with its card current; >= 0 = taken.
+// dev1129 XPF round 2: R4D_MXF_XSP unset = NOT taken (-1), so the core's 'host pools ... named to the kernel plugins on N of M
+// ranks' line counts what the base lib (no hook) counts: unset = the base word for word, its log lines included.
 extern "C" int rad_host_pool_ranges(int rank, int n, const unsigned long long* lo, const unsigned long long* hi) {
     (void)rank;
-    if (mxf_xsp_env() <= 0) return 0;
+    if (mxf_xsp_env() <= 0) return -1;
     static const uint64_t sb = [] {
         const char* e = std::getenv("R4D_MXF_XSP_SLOT_KIB");
         const long v = e && *e ? std::atol(e) : 3328;
