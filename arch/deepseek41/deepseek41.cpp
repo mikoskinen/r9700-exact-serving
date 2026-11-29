@@ -3051,6 +3051,7 @@ static bool wsp_env() {
     return q && !std::strcmp(q, "1") && w && !std::strcmp(w, "1");
 }
 static std::atomic<int> g_sw_walk3_ok{0};
+static std::atomic<int> g_dhd_cut_bad{0};   /* track small: a real declare took RADIANCE_DRAFT_HEAD_CUT without a complete cut walk */
 static std::atomic<long long> g_wsp_passes{0};   /* the first-pass line */
 /* Lever W8S (DRAFTER track round 112): the W1 walk's succ (markov_w2, [vocab, 256] bf16: a TP4 rank's 16.5-MB shard read at every
  * step) as int8 codes + one bf16 scale a row, from a weight sidecar's twin 'dspark.markov_w2.weight#pf' (the quantiser chooses the
@@ -8078,6 +8079,28 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                 fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_WALK is set but no loaded kernel serves %s: the "
                                 "full-vocabulary walk is not declared (dspark_walk takes only 0)\n",
                         g.world > 1 ? "dspark_walk_step" : "dflash_markov_greedy_f32");
+        }
+    }
+
+    /* track small (29.11.2026, the owner's gs-t1Z2): lever DHD's capability from what this declare took. A cut query pass
+     * (n_out = sequences x H) is served only by the W1 walk's cut steps (Dsp::wcut at every H < block, with d.wfill: the
+     * issue's predicate cutw); without them the pass falls to the top-K walk, whose dflash_select reads block x sequences
+     * candidate rows and refuses the cut's fewer ('shape this kernel does not serve': TP1, where W1 is the one-rank
+     * dflash_markov_greedy_f32 and no cut walk is declared, stopped at its first cut step, 162). Where the declare holds
+     * no complete cut walk, rad_draft_head_cut_ok answers 0 and the engine runs whole blocks (its W line); TP2 .. TP8 with
+     * the walk declared answer 1 as before. */
+    if (!ctx->shape_probe) {
+        if (const char* hc = std::getenv("RADIANCE_DRAFT_HEAD_CUT"); hc && *hc && std::strcmp(hc, "0")) {
+            bool full = d.wfill && d.wcut.size() == (size_t)d.block;
+            for (int64_t H = 1; full && H < d.block; ++H) full = !d.wcut[(size_t)H].empty();
+            if (!full) {
+                g_dhd_cut_bad.store(1, std::memory_order_relaxed);
+                if (ctx->rank == 0)
+                    fprintf(stderr, "radiance: deepseek41: lever DHD (RADIANCE_DRAFT_HEAD_CUT): no cut walk declared here (%s): "
+                                    "rad_draft_head_cut_ok answers 0, the query pass runs whole blocks\n",
+                            !d.wfill ? (g.world > 1 ? "the W1 walk is not declared" : "one rank: the walk is dflash_markov_greedy_f32")
+                                     : "a head depth's walk did not resolve");
+            }
         }
     }
 
@@ -16638,7 +16661,8 @@ extern "C" int rad_psk_cr_reach(void) {
  * the issue's predicate cutw), so it answers 1 whatever its declare took: the engine cuts on deepseek41 exactly as before
  * the export (no op, buffer or switch moves). */
 extern "C" int rad_draft_head_cut_ok(void) {
-    return 1;
+    /* track small (29.11.2026): 0 where a declare of this process holds no complete cut walk (dsp_declare's line) */
+    return deepseek41::g_dhd_cut_bad.load(std::memory_order_relaxed) ? 0 : 1;
 }
 
 /* Lever PSK-DS's live counters for /stats "dspark_pfctx" (ds41-pskl20), rank 0's, cumulative: out[0] the switch
