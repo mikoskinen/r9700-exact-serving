@@ -22436,13 +22436,13 @@ TEST(llp_long_lane_and_lane_tokens_on_the_pair_trim_no_step_and_serve_one_proces
         kill(one.lead.child.pid, SIGTERM);
         CHECK_EQ(one.lead.finish(60), 0);
     }
-    struct Arm { const char* name; bool llp; };
-    for (const Arm a : { Arm{ "SBT", false }, Arm{ "LLP", true } }) {
+    /* PRB round 3 (29.11. 22:30): arm LLPT = lever LLP-T alone (RADIANCE_STEP_BT_LANE_TOKENS=256,0, no RADIANCE_PP_LONG_LANE) -- the all/kit
+     * form L3's shape: the uneven per-lane carve on both nodes with the load pick of the base (a long row may land on the capped lane: SBT trims) */
+    struct Arm { const char* name; bool llp; bool h; };
+    for (const Arm a : { Arm{ "SBT", false, false }, Arm{ "LLP", true, true }, Arm{ "LLPT", true, false } }) {
         std::vector<std::string> env = { "RADIANCE_PP_SPLIT_MIN=16", "RADIANCE_STEP_BT_TOKENS=256" };
-        if (a.llp) {
-            env.push_back("RADIANCE_STEP_BT_LANE_TOKENS=256,0");
-            env.push_back("RADIANCE_PP_LONG_LANE=1");
-        }
+        if (a.llp) env.push_back("RADIANCE_STEP_BT_LANE_TOKENS=256,0");
+        if (a.h) env.push_back("RADIANCE_PP_LONG_LANE=1");
         std::vector<std::string> ex = ext;
         ex.push_back("--pp-lanes");
         ex.push_back("2");
@@ -22483,6 +22483,15 @@ TEST(llp_long_lane_and_lane_tokens_on_the_pair_trim_no_step_and_serve_one_proces
         if (!a.llp) {
             CHECK(trimmed > 0);   /* the control binds: a step beside a long row was trimmed */
             CHECK(llog.find(open) == std::string::npos);
+            CHECK(llog.find("lever LLP-H") == std::string::npos);
+            continue;
+        }
+        if (!a.h) {   /* LLP-T alone: both nodes carve each lane at its own T; no LLP-H line; trims allowed (exact either way) */
+            CHECK(llog.find(capped) != std::string::npos);
+            CHECK(llog.find(open) != std::string::npos);
+            CHECK(flog.find(capped) != std::string::npos);
+            CHECK(flog.find(open) != std::string::npos);
+            CHECK(llog.find("lever LLP-T: each lane at its own T (RADIANCE_STEP_BT_LANE_TOKENS=256,0)") != std::string::npos);
             CHECK(llog.find("lever LLP-H") == std::string::npos);
             continue;
         }
