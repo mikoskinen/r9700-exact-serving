@@ -15302,6 +15302,99 @@ TEST(lanes_sbt_holds_lent_pieces_and_decode_rows_past_the_tables_and_every_reque
     }
 }
 
+/* PRB track 29.11. lever SBF (the SBT livelock fix, Scheduler::bt_trim): a BG lane's step of two lent pieces that both carry a
+ * snapshot (fixed rows: never held by SBT) beside a long row, past the region together (RADIANCE_STEP_BT_TOKENS=1024, max_ctx
+ * 32768: C = 2,049 entries of attn = one 32k row; pieces at 20,000 / 18,000 tokens take a pitch of 1,472 / 1,344 each) -- lever
+ * SBT refused that plan at every step (AgentX s4 / s5b / s8 / cl2: 14k-53k refusals, the lane dead to the stop). Now the first
+ * stays, the second goes back to the lane's inbox as a failed build's piece (its snapshot field kept), the two take turns
+ * (longest held first), and a plan whose fixed rows fit is trimmed as before (a decode row held, no SBF count). */
+TEST(lanes_sbf_fixed_lent_pieces_past_the_tables_go_back_to_their_inbox_and_take_turns) {
+    struct Env { ~Env() { unsetenv("RADIANCE_STEP_BT_TOKENS"); } } env;
+    setenv("RADIANCE_STEP_BT_TOKENS", "1024", 1);
+    Lanes L;
+    L.max_ctx = 32768;
+    L.max_tok = 512;
+    L.seqs = 8;
+    L.kv_blocks = 8192;
+    REQUIRE_EQ(L.start(2), RAD_OK);
+    unsetenv("RADIANCE_STEP_BT_TOKENS");
+    Scheduler& s1 = L.at(1);
+    REQUIRE(s1.batch_builder().bt_capped());
+    const uint64_t a = 900001, b = 900002, c = 900003, g = 900004;
+    REQUIRE_EQ(L.kv.add_sequence(g), RAD_OK);
+    REQUIRE(L.kv.ensure(g, 256) >= 0);
+    REQUIRE_EQ(L.kv.add_sequence(a), RAD_OK);
+    REQUIRE_EQ(L.kv.add_sequence(b), RAD_OK);
+    REQUIRE_EQ(L.kv.add_sequence(c), RAD_OK);
+    REQUIRE(L.kv.ensure(a, 20000 + 256) >= 0);
+    REQUIRE(L.kv.ensure(b, 18000 + 256) >= 0);
+    REQUIRE(L.kv.ensure(c, 300) >= 0);
+    auto piece = [](uint64_t seq, int32_t ctx, int32_t n, int32_t ck) {
+        StepEntry e;
+        e.seq = seq;
+        e.ctx_len = ctx;
+        e.n_tokens = n;
+        e.is_prefill = true;
+        e.home = 0;
+        e.ckpt_slot = ck;
+        return e;
+    };
+    StepPlan p;
+    p.e.push_back(piece(a, 20000, 256, 3));
+    p.e.push_back(piece(b, 18000, 256, 4));
+    p.n_tok = 512;
+    p.phase = RAD_PHASE_PREFILL;
+    StepPlan one;
+    one.e.push_back(p.e[0]);
+    CHECK(s1.batch_builder().bt_fits(one, L.kv, true));       /* each alone fits (one row of max_ctx always does) */
+    CHECK(!s1.batch_builder().bt_fits(p, L.kv, true));        /* the two fixed rows together do not */
+    const size_t in0 = L.set.inbox_n_locked(1);
+    s1.bt_trim_for_test(p);
+    REQUIRE_EQ((int)s1.plan().e.size(), 1);
+    CHECK_EQ(s1.plan().e[0].seq, a);                          /* plan order at the first hold */
+    CHECK_EQ(s1.bt_fixed_lent_held(), (int64_t)1);
+    CHECK_EQ(s1.bt_held(), (int64_t)1);
+    CHECK_EQ((int64_t)L.set.inbox_n_locked(1), (int64_t)(in0 + 1));   /* b back in lane 1's inbox */
+    CHECK(s1.batch_builder().bt_fits(s1.plan(), L.kv, true));
+    CHECK_EQ(s1.plan().n_tok, (int64_t)256);
+    s1.bt_trim_for_test(p);                                   /* the next step: b waited a step, so b runs and a waits */
+    REQUIRE_EQ((int)s1.plan().e.size(), 1);
+    CHECK_EQ(s1.plan().e[0].seq, b);
+    CHECK_EQ(s1.plan().e[0].ckpt_slot, 4);
+    CHECK_EQ(s1.bt_fixed_lent_held(), (int64_t)2);
+    s1.bt_trim_for_test(p);                                   /* and back */
+    REQUIRE_EQ((int)s1.plan().e.size(), 1);
+    CHECK_EQ(s1.plan().e[0].seq, a);
+    /* fixed rows that fit: SBT's trim as before -- the fixed piece stays, the decode row beside it waits, no SBF count */
+    StepEntry d;
+    d.seq = c;
+    d.ctx_len = 300;
+    d.n_tokens = 1;
+    d.is_prefill = false;
+    d.home = -1;
+    StepPlan q;
+    q.e.push_back(piece(a, 20000, 256, 3));
+    q.e.push_back(d);
+    q.n_tok = 257;
+    CHECK(!s1.batch_builder().bt_fits(q, L.kv, true));
+    const int64_t fl = s1.bt_fixed_lent_held();
+    s1.bt_trim_for_test(q);
+    REQUIRE_EQ((int)s1.plan().e.size(), 1);
+    CHECK_EQ(s1.plan().e[0].seq, a);
+    CHECK_EQ(s1.bt_fixed_lent_held(), fl);
+    CHECK_EQ(s1.bt_held(), (int64_t)1);
+    /* a plan inside the rule: untouched */
+    StepPlan r;
+    r.e.push_back(piece(g, 0, 256, 5));
+    r.e.push_back(d);
+    r.n_tok = 257;
+    CHECK(s1.batch_builder().bt_fits(r, L.kv, true));
+    s1.bt_trim_for_test(r);
+    CHECK_EQ((int)s1.plan().e.size(), 2);
+    CHECK_EQ(s1.bt_held(), (int64_t)0);
+    CHECK_EQ(s1.bt_fixed_lent_held(), fl);
+}
+
 TEST(lanes_a_failed_build_takes_back_the_chunks_it_lent) {
     Lanes L;
     L.grid = 32;

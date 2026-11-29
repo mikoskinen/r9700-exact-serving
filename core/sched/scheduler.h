@@ -870,6 +870,7 @@ public:
     /* VRAM audit 26.11. lever SBT's counts (bt_n_: steps trimmed, rows held, prompt rows refused, admissions refused, steps
      * not issued ahead, refill rows deferred, most / fewest rows a trimmed step kept) and the rows the last trim held */
     const int64_t*       bt_counts() const { return bt_n_; }
+    int64_t              bt_fixed_lent_held() const { return bt_fl_; }   /* PRB track 29.11. lever SBF */
     int64_t              bt_held() const { return bt_held_; }
     const BatchBuilder&  batch_builder() const { return builder_; }
     /* tp8 loop P58 (lever CDP): the planned step is a BG lane's carrying only a lone cold prompt's chunks (the frame's bit 128) */
@@ -905,6 +906,8 @@ public:
      * or the interval where that is lower. A prompt reaches it at kWindowSnapshotMin +
      * max(quantum, 16) tokens: 528 at a quantum of 16. */
     static constexpr int64_t kWindowSnapshotMin = 512;
+    /* PRB track 29.11. lever SBF, visible for tests: lever SBT's trim (bt_trim) over a plan given whole (it replaces plan_) */
+    void bt_trim_for_test(const StepPlan& p) { plan_ = p; bt_trim(); }
     /* Visible for tests: the chunk the scheduler would give a request at `n_computed` under a
      * token budget, and the checkpoint position it will land on (-1 for none). `keep_at` is the
      * request's own checkpoint (Request::checkpoint_at), 0 for none. */
@@ -1278,6 +1281,9 @@ private:
     int64_t       bt_held_ = 0;
     int64_t       bt_n_[8] = {};
     bool          bt_noted_ = false;
+    /* PRB track 29.11. lever SBF (bt_trim): fixed lent pieces held because the fixed rows alone were past the rule, its line once */
+    int64_t       bt_fl_ = 0;
+    bool          bt_fl_noted_ = false;
     mutable StepPlan bt_tmp_;
     /* Lever CBH (fn4 sched_cb_hold_ms / sched_cb_hold_k, read at every step planned; RADIANCE_SCHED_CB_HOLD_MS / _K their values
      * at start): the hold in force (ms, 0 off) and K; whether a hold stands and since when (cbh_now); its counts (fn4 GET "cbh",

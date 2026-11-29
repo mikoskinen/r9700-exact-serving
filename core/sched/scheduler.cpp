@@ -2342,6 +2342,37 @@ void Scheduler::bt_trim() {
     bt_tmp_.n_spec = plan_.n_spec;
     for (size_t i = 0; i < n; ++i)
         if (fixed(plan_.e[i])) { bt_tmp_.e.push_back(plan_.e[i]); keep[i] = 1; }
+    /* PRB track 29.11. (lever SBF, the SBT livelock fix): when the fixed rows ALONE are past the rule -- a BG lane's two lent
+     * pieces that carry a snapshot (an interval-grid piece's write, RBG's restore) beside a ~690k row (s4 / s5b / s8 / cl2:
+     * 2 x 354304 > 593920 entries) -- build() refuses that same plan at every step for the rest of the run. Then only the own
+     * fixed rows stay fixed; the fixed LENT pieces are kept longest held first, then plan order, while the rule holds (the
+     * first one always: one row of --max-model-len always fits) and the rest go back to their inbox as a failed build's
+     * pieces do (lane_return_piece: the same entry, its snapshot fields and pins included, its home's lent_pending). Never
+     * reached while the fixed rows fit, so every plan the rule did not refuse is planned as before. */
+    if (!bt_tmp_.e.empty() && !builder_.bt_fits(bt_tmp_, *kv_, true)) {
+        std::vector<size_t> lent;
+        bt_tmp_.reset();
+        bt_tmp_.n_spec = plan_.n_spec;
+        for (size_t i = 0; i < n; ++i) {
+            if (!fixed(plan_.e[i])) continue;
+            if (plan_.e[i].home < 0) { bt_tmp_.e.push_back(plan_.e[i]); continue; }
+            keep[i] = 0;
+            lent.push_back(i);
+        }
+        std::stable_sort(lent.begin(), lent.end(), [&](size_t a, size_t b) { return waited(plan_.e[a]) > waited(plan_.e[b]); });
+        for (size_t i : lent) {
+            bt_tmp_.e.push_back(plan_.e[i]);
+            if (bt_tmp_.e.size() == 1 || builder_.bt_fits(bt_tmp_, *kv_, true)) keep[i] = 1;
+            else { bt_tmp_.e.pop_back(); ++bt_fl_; }
+        }
+        if (!bt_fl_noted_ && bt_fl_ > 0) {
+            bt_fl_noted_ = true;
+            RAD_INFO("lever SBF (RADIANCE_STEP_BT_TOKENS=%lld, PRB track 29.11.): lane %d's step %d -- its fixed rows alone were past "
+                     "the block tables' rule (%zu lent piece(s) with a snapshot beside a long row): the lent pieces past it went back "
+                     "to the inbox as a failed build's, longest held first next time (lever SBT refused this plan at every step "
+                     "before) -- the first such step of the run", (long long)BatchBuilder::bt_tokens_env(), lane_, step_, lent.size());
+        }
+    }
     for (size_t i : order) {
         bt_tmp_.e.push_back(plan_.e[i]);
         if (builder_.bt_fits(bt_tmp_, *kv_, true)) keep[i] = 1;
