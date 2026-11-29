@@ -4424,6 +4424,16 @@ int Engine::pp_chain_check() {
             RAD_ERR("pipeline chain (P3): %s=%s is not built for a chain of stages (%s); unset it", r.env, v, r.why);
             return RAD_E_UNSUPPORTED;
         }
+    /* P3K (29.11.): lever PRB on a follower STAGE -- chain_loop never enters or leaves the prompt-resident body (prb_follow is the
+     * two-node follower's), yet RADIANCE_PP_PRB=1 makes every trunk class keep pinned host copies of every unit (~24 GiB a rank on
+     * the pair, outside --host-pool-mib): refused by name. The leader's own PRB (its head / tail units) is its own setting. */
+    if (pp_follower())
+        if (const char* v = std::getenv("RADIANCE_PP_PRB"); v && !std::strcmp(v, "1")) {
+            RAD_ERR("pipeline chain (P3K): RADIANCE_PP_PRB=1 on follower stage %d: a chain stage's loop does not run lever PRB, and its "
+                    "host copies of every unit would stay pinned unused; give RADIANCE_PP_PRB=0 on the follower stages (the leader "
+                    "keeps its own value)", cfg_.pp_rank);
+            return RAD_E_UNSUPPORTED;
+        }
     /* review F12: the two-node follower's own levers that a chain stage's loop does not run -- said, not refused (the start kit's
      * env keeps START 34's follower keys) */
     if (pp_follower())
@@ -4967,7 +4977,8 @@ int Engine::pp_chain_setup() {
             f.add(fmt("kv group %d", p.index),
                   fmt("%s kind %d block %lld window_blocks %lld states %lld", p.name.c_str(), p.kind, (long long)p.block_size,
                       (long long)p.window_blocks, (long long)p.n_states) +
-                      (p.host_backed ? fmt(" kvram_slots %lld", (long long)p.n_slots) : std::string()));
+                      /* P3K: the class named as the two-node rendezvous names it (KVIX: every stage or none) */
+                      (p.host_backed ? fmt(" kvram_slots %lld%s", (long long)p.n_slots, p.hb_all ? " kvix" : "") : std::string()));
             f.add(fmt("kv blocks %d", p.index), fmt("%lld %d", (long long)(p.paged() ? p.n_blocks : p.n_states), p.zero ? 1 : 0));
             if (p.kind == RAD_KV_FULL && p.block_size > 0 && !p.zero) {
                 const int64_t t = p.n_blocks * p.block_size;

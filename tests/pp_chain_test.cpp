@@ -1102,4 +1102,126 @@ TEST(a_stopped_stage_stops_the_chain) {
     CHECK(ls != 0);                  /* the leader cannot serve without the stage */
 }
 
+/* P3K (29.11.2026, the KVIX line under the chain): the KV levers of the AgentX start on a looped chain -- KVRAM (the latent class,
+ * RADIANCE_LLAMA_TEST_KVRAM=1) and KVIX (the strict class, =2: every sequence of a step wholly resident before the pass) with the
+ * leader's residency records in every step frame, fanned out to both stages and applied by each before its frame's first pass
+ * (pp_ck_apply kind 2). The stages run frames out of arrival order (a decode frame passes others), so the claim is the residency's:
+ * whatever the slot state at a pass, the bytes read are the mirror's. Arms at 3 lanes: KVRAM slot cache 256 tokens; KVIX 6144
+ * (every live table) and 256 (rows left in place). Claims: one plain process's greedy tokens, every node exits 0, no E line, every
+ * KVRAM verify clean on all three nodes, the slot caches agreed over every link. Negative controls: RADIANCE_KVRAM_TEST_MUT=1 (a
+ * promotion's copy skipped) must differ or be caught by the verify; KVIX on the leader and stage 1 only (stage 2 the latent
+ * class) is refused at the second rendezvous by name. */
+TEST(a_looped_chain_serves_one_process_tokens_with_kvram_and_the_kvix_strict_class) {
+    World& w = world6();
+    REQUIRE(w.ok);
+    const char* kStages = "0:1+5:6/1:2+3:4/2:3+4:5";
+    std::vector<std::vector<int32_t>> ref;
+    {
+        Serving one;
+        REQUIRE(one.start(w, "", { "--max-num-seqs", "6" }));
+        ref = lane_set(one.port);
+        kill(one.lead.child.pid, SIGTERM);
+        CHECK_EQ(one.lead.finish(60), 0);
+    }
+    REQUIRE(!ref.empty());
+    struct Arm { const char* name; int cls; int slots; int ix; int mut; };
+    int caught = -1;
+    for (const Arm a : { Arm{ "KVRAM latent class, slot cache 256", 1, 256, -1, 0 },
+                         Arm{ "KVIX strict class, cache 6144 (every live table)", 2, 256, 6144, 0 },
+                         Arm{ "KVIX strict class, cache 256 (rows left in place)", 2, 256, 256, 0 },
+                         Arm{ "ctl: KVRAM, a promotion's copy skipped", 1, 256, -1, 1 } }) {
+        std::vector<std::string> env = cat(kSplitEnv, { "RADIANCE_KVRAM=1", "RADIANCE_LLAMA_TEST_KVRAM=" + std::to_string(a.cls),
+                                                        "RADIANCE_KVRAM_SLOT_TOKENS=" + std::to_string(a.slots), "RADIANCE_KVRAM_VERIFY=1" });
+        if (a.ix > 0) env.push_back("RADIANCE_KVIX_SLOT_TOKENS=" + std::to_string(a.ix));
+        if (a.mut) env.push_back("RADIANCE_KVRAM_TEST_MUT=" + std::to_string(a.mut));
+        Serving pp;
+        const bool started = pp.start(w, kStages, { "--max-num-seqs", "6", "--pp-lanes", "3" }, env);
+        if (!started) {
+            fprintf(stderr, "    %s: the start failed\n    leader:\n%s\n", a.name, tail(pp.lead.output(), 30).c_str());
+            for (auto& s : pp.stage) if (s) fprintf(stderr, "    a stage:\n%s\n", tail(s->output(), 20).c_str());
+        }
+        REQUIRE(started);
+        const std::vector<std::vector<int32_t>> got = lane_set(pp.port);
+        kill(pp.lead.child.pid, SIGTERM);
+        const int lrc = pp.lead.finish(60);
+        std::vector<int> src;
+        std::vector<std::string> logs = { pp.lead.output() };
+        for (auto& s : pp.stage) {
+            src.push_back(s->finish(30));
+            logs.push_back(s->output());
+        }
+        int differ = 0;
+        const bool same_n = ref.size() == got.size();
+        for (size_t i = 0; same_n && i < ref.size(); ++i) if (ref[i] != got[i]) ++differ;
+        if (!same_n) differ = 1 << 20;
+        size_t elines = 0, verify_bad = 0, verify_ok = 0, applied = 0, agreed = 0;
+        for (size_t k = 0; k < logs.size(); ++k) {
+            const std::string& lg = logs[k];
+            for (size_t at = 0; (at = lg.find("\nE ", at)) != std::string::npos; ++at) ++elines;
+            for (size_t at = 0; (at = lg.find("are NOT their mirror rows", at)) != std::string::npos; ++at) ++verify_bad;
+            for (size_t at = 0; (at = lg.find("every slot = its mirror rows", at)) != std::string::npos; ++at) ++verify_ok;
+            if (k > 0 && lg.find("kvram verify (follower") != std::string::npos) ++applied;
+            if (lg.find("pipeline chain: KVRAM slot cache agreed at " + std::to_string(a.slots) + " tokens on every stage") != std::string::npos &&
+                (a.ix <= 0 || lg.find("pipeline chain: KVIX slot cache agreed at " + std::to_string(a.ix) + " tokens on every stage") != std::string::npos))
+                ++agreed;
+        }
+        const size_t at = logs[1].rfind("passes went before an older frame's");
+        fprintf(stderr, "    %s: %d of %zu prompts differ from one plain process; verify %zu clean / %zu differing, stages verifying %zu of 2, "
+                        "agreed on %zu of 3 nodes; exits %d / %d / %d, E lines %zu; stage 1: %s\n",
+                a.name, differ, ref.size(), verify_ok, verify_bad, applied, agreed, lrc, src.size() > 0 ? src[0] : -1,
+                src.size() > 1 ? src[1] : -1, elines,
+                at == std::string::npos ? "(no line)" : tail(logs[1].substr(0, logs[1].find('\n', at)), 0).c_str());
+        if (a.mut) {
+            caught = differ > 0 || verify_bad > 0 || elines > 0 ? 1 : 0;
+            continue;
+        }
+        if (differ || lrc || elines) fprintf(stderr, "    leader:\n%s\n", tail(logs[0], 30).c_str());
+        CHECK_EQ(differ, 0);
+        CHECK_EQ(lrc, 0);
+        for (int s : src) CHECK_EQ(s, 0);
+        CHECK_EQ(elines, (size_t)0);
+        CHECK_EQ(verify_bad, (size_t)0);
+        CHECK(verify_ok > 0);
+        CHECK_EQ(applied, (size_t)2);
+        CHECK_EQ(agreed, (size_t)3);
+    }
+    fprintf(stderr, "    control (a promotion's copy skipped) caught: %d\n", caught);
+    CHECK_EQ(caught, 1);
+    /* KVIX's class on two of the three nodes (stage 2 the latent class): refused by name (the group facts carry ' kvix' on a chain too) */
+    {
+        const std::vector<std::string> env = cat(kSplitEnv, { "RADIANCE_KVRAM=1", "RADIANCE_LLAMA_TEST_KVRAM=2", "RADIANCE_KVRAM_SLOT_TOKENS=256",
+                                                              "RADIANCE_KVIX_SLOT_TOKENS=6144", "RADIANCE_PP_ALLOW_DIFF=env RADIANCE_LLAMA_TEST_KVRAM" });
+        Serving pp;
+        const bool started = pp.start(w, kStages, { "--max-num-seqs", "6", "--pp-lanes", "3" }, env, {},
+                                      { {}, {}, { "RADIANCE_LLAMA_TEST_KVRAM=1" } });
+        std::string all = pp.lead.output();
+        if (started) kill(pp.lead.child.pid, SIGTERM);
+        pp.lead.finish(30);
+        for (auto& s : pp.stage) if (s) { s->finish(30); all += s->output(); }
+        const bool named = all.find("kvram_slots") != std::string::npos && all.find("refuse to serve") != std::string::npos;
+        fprintf(stderr, "    KVIX on the leader and stage 1 only (stage 2 the latent class): %s\n",
+                started ? "STARTED" : named ? "refused by name" : "failed without the name");
+        CHECK(!started);
+        CHECK(named);
+    }
+}
+
+/* P3K: lever PRB on a follower stage is refused by name (chain_loop runs no PRB; its host copies would stay pinned unused); the
+ * leader keeps its own value. */
+TEST(lever_prb_on_a_follower_stage_is_refused_by_name) {
+    World& w = world6();
+    REQUIRE(w.ok);
+    const char* kStages = "0:1+5:6/1:2+3:4/2:3+4:5";
+    const int base = free_ports(8 * 3);
+    std::string log;
+    const int st = tiny::run(engine_argv(w.llama_rad, cat(cat({ "--host", "127.0.0.1", "--port", "0" }, shape()),
+                                                          chain_args(2, kStages, base))),
+                             engine_env({ "RADIANCE_PP_PRB=1" }), &log, 60);
+    const bool named = log.find("RADIANCE_PP_PRB=1 on follower stage 2") != std::string::npos;
+    fprintf(stderr, "    PRB=1 on stage 2: exit %d, %s\n", st, named ? "refused by name" : "not named");
+    if (!named) fprintf(stderr, "%s\n", tail(log, 20).c_str());
+    CHECK(st != 0);
+    CHECK(named);
+}
+
 RAD_TEST_MAIN()
