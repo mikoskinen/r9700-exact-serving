@@ -39,6 +39,11 @@ namespace rad::net {
 
 /* ------------------------------------------------------------------ frames */
 constexpr uint32_t kWireMagic   = 0x31505052u;   /* "RPP1" */
+/* P3 (twelve cards, --pp-stages): the ring ids one link carries -- lanes x the crossings between its two nodes (a looped
+ * chain's two follower stages share three a lane). RAD_PP_MAX_RING_IX (lanes x 2) on two nodes; this bounds a link's
+ * arrays (the verbs immediate holds 8 bits of id). */
+constexpr int kLinkMaxIx = RAD_PP_MAX_LANES * 4;
+static_assert(kLinkMaxIx >= RAD_PP_MAX_RING_IX, "a chain link holds at least a two-node link's rings");
 constexpr uint16_t kWireVersion = 1;
 
 enum FrameKind : uint16_t {
@@ -152,7 +157,7 @@ public:
      * this node does not hold in that role. */
     void attach(RadPpRing* const send[RAD_PP_N_RINGS], RadPpRing* const recv[RAD_PP_N_RINGS]);
     /* tp8 S5: the rings of `n` ring indices (lane * RAD_PP_N_RINGS + crossing, abi/rad_pp.h), at most
-     * RAD_PP_MAX_RING_IX. attach() is attach_n(.., RAD_PP_N_RINGS): one lane. */
+     * kLinkMaxIx (P3; RAD_PP_MAX_RING_IX before). attach() is attach_n(.., RAD_PP_N_RINGS): one lane. */
     void attach_n(RadPpRing* const* send, RadPpRing* const* recv, int n);
 
     /* The verbs data path replaces the socket for kData frames (node_link_verbs.cpp). Before
@@ -215,8 +220,33 @@ public:
      * receive thread (TCP); publishes it to the local consumers. Checks order and overrun. */
     int land(int id, uint64_t seq, uint64_t rows, uint64_t bytes, uint64_t parts);
     /* By ring index (lane * RAD_PP_N_RINGS + crossing). */
-    RadPpRing* recv_ring(int id) const { return id >= 0 && id < RAD_PP_MAX_RING_IX ? recv_[id] : nullptr; }
-    RadPpRing* send_ring(int id) const { return id >= 0 && id < RAD_PP_MAX_RING_IX ? send_[id] : nullptr; }
+    RadPpRing* recv_ring(int id) const { return id >= 0 && id < kLinkMaxIx ? recv_[id] : nullptr; }
+    RadPpRing* send_ring(int id) const { return id >= 0 && id < kLinkMaxIx ? send_[id] : nullptr; }
+    /* P3 (a chain's mesh of links): `l` is another link of this node. fan: every control frame send() / send2() writes here
+     * is written there too, in the same order (the leader's step frames and asks reach every stage). group: a fault that takes
+     * this link down takes `l` down too (and its peer learns it by kAbort), so every node of the chain stops at once; mutual
+     * calls make a group of links. Before start(). */
+    void add_fanout(NodeLink* l) { if (l && l != this) fan_.push_back(l); }
+    /* P3 round 2 (RADIANCE_PP_FAN_ASYNC, default 1): a fan-out link takes the leader's copies through its own writer thread -- the
+     * frame is copied into its queue (in send order) and written there, so the leader's thread writes only its first stage's socket;
+     * 0 = written in the caller's thread, one link after another (as before). Bytes and order on each link are the same. A queue
+     * past 64 MiB makes the caller wait (a slow peer cannot grow it without bound). Before the first fan-out send. */
+    void set_fan_async(bool on) { fan_async_ = on; }
+    /* the fan-out copies queued and written by the writer thread, and the most bytes its queue held (for the log and the tests) */
+    uint64_t fan_async_frames() const { return fq_frames_.load(std::memory_order_relaxed); }
+    int64_t  fan_async_peak() const { return fq_peak_.load(std::memory_order_relaxed); }
+    void add_group(NodeLink* l) { if (l && l != this) group_.push_back(l); }
+    void stop_from_group(const std::string& why);
+    /* P3 round 2 (RADIANCE_PP_CHAIN_LINK=shm): send ring `id` IS the peer's receive ring -- one header and payload in a shared
+     * file both processes map and pin (two stages on one host). Nothing is copied: the proxy publishes the ring's `landed` once
+     * stage_send published `ready` (the header's rows / bytes / parts are stage_send's own), and sets `sent` -- stage_send's
+     * gate for the next payload -- only once every reader of the peer (the header's n_ranks) has taken it. The socket keeps the
+     * control frames and the heartbeats. Before start(), after attach_n(). */
+    void set_shared(int id) { if (id >= 0 && id < kLinkMaxIx) shared_[id] = true; }
+    bool shared(int id) const { return id >= 0 && id < kLinkMaxIx && shared_[id]; }
+    /* P3: the stage watchdog keys on two-node roles (X1 in -> X2 out); a chain link turns it off (the rings' device deadline
+     * stays). Before start(). */
+    void set_stage_ms(int ms) { o_.stage_ms = ms; }
     int fd() const { return fd_; }
     const LinkOpts& opts() const { return o_; }
 
@@ -235,13 +265,34 @@ private:
     void proxy_loop();
     void hb_loop();
     int  send_data(int id, RadPpRing* r);
+    /* P3 round 2: a shared ring's turn of the proxy -- publish a new payload as landed, or free the ring once every reader
+     * took the one in flight. 1 when it moved, 0 when not, < 0 when the link went down. */
+    int  shared_turn(int id, RadPpRing* r);
 
     int      fd_ = -1;
     LinkOpts o_;
-    RadPpRing* send_[RAD_PP_MAX_RING_IX] = {};
-    RadPpRing* recv_[RAD_PP_MAX_RING_IX] = {};
-    uint64_t   sent_[RAD_PP_MAX_RING_IX] = {};
-    int        n_ix_ = RAD_PP_N_RINGS;   /* ring indices attached: RAD_PP_N_RINGS a lane */
+    RadPpRing* send_[kLinkMaxIx] = {};
+    RadPpRing* recv_[kLinkMaxIx] = {};
+    uint64_t   sent_[kLinkMaxIx] = {};
+    bool       shared_[kLinkMaxIx] = {};     /* P3 round 2: set_shared */
+    bool       inflight_[kLinkMaxIx] = {};   /* a shared ring's payload landed, not yet taken by every reader (the proxy's) */
+    int        n_ix_ = RAD_PP_N_RINGS;   /* ring indices attached: RAD_PP_N_RINGS a lane (P3: a chain link's crossings a lane) */
+    std::vector<NodeLink*> fan_, group_;   /* P3 */
+    /* P3 round 2: this link as a fan-out target written by its own thread (set_fan_async) */
+    struct FanFrame { uint16_t kind; uint64_t seq, aux; std::vector<uint8_t> body; };
+    bool                    fan_async_ = false;
+    std::mutex              fan_mu_;   /* review F11: a fanned-out send's whole sequence (this link, then each fan link) at a time */
+    std::mutex              fq_mu_;
+    std::condition_variable fq_cv_;
+    std::deque<FanFrame>    fq_;
+    int64_t                 fq_bytes_ = 0;
+    bool                    fq_stop_ = false;
+    std::thread             fq_thr_;
+    std::atomic<uint64_t>   fq_frames_{ 0 };
+    std::atomic<int64_t>    fq_peak_{ 0 };
+    int  fan_enqueue(uint16_t kind, uint64_t seq, uint64_t aux, const void* a, int64_t na, const void* b, int64_t nb);
+    void fq_loop();
+    void fq_join();
     std::unique_ptr<DataPath> dp_;
 
     std::mutex              tx_mu_;

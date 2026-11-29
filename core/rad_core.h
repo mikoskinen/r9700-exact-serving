@@ -928,7 +928,19 @@ struct Config {
     /* tp8 S5: --pp-lanes N (1..8 = RAD_PP_MAX_LANES, 4 before tp8 loop D125; 0 = the default, 2 on a two-node pipeline): the
      * leader's independent step streams. 1 is tp8 S4's one step in flight. Read only when pp_nodes == 2. */
     int   pp_lanes = 0;
-    int   pp_lanes_now() const { return pp_nodes == 2 ? (pp_lanes > 0 ? pp_lanes : 2) : 1; }
+    int   pp_lanes_now() const { return pp_nodes >= 2 ? (pp_lanes > 0 ? pp_lanes : 2) : 1; }
+    /* P3 (twelve cards, 26.11.2026; abi/rad_pp.h RadPpChain): --pp-stages S0/S1/..., each stage a '+'-list of layer ranges
+     * (lo:hi, hi exclusive, or lo-hi, inclusive) -- stage k is node rank k; stage 0 (the leader) holds the first and the last
+     * range. The ranges sorted by their first layer are a lane step's hops; pp_cut_h / pp_cut_t become the leader's W(h, t)
+     * (the end of its head, the start of its tail). --pp-peers H0:P0,H1:P1,... the address of each node by rank (this node's
+     * own entry names its listening port): node b listens on P_b + a for node a < b, a mesh of links. Empty: --pp-cut's two
+     * nodes, as before. */
+    struct PpHop { int node = 0, lo = 0, hi = 0; };
+    std::string pp_stages;              /* --pp-stages as given, canonical "lo:hi+lo:hi/..." once parsed ("" none) */
+    std::vector<PpHop> pp_hops;         /* in layer order */
+    std::vector<std::string> pp_peers;  /* --pp-peers' hosts by rank */
+    std::vector<int> pp_peer_ports;     /* ... and ports */
+    bool pp_chain() const { return !pp_hops.empty(); }
     int64_t max_tok = 2048;            /* --max-num-batched-tokens */
     /* --busy-prefill-chunk: how much of a step a prefill chunk may take when other work is
      * pending in it (decode rows, another prefill, a request waiting for admission). -1 = auto:

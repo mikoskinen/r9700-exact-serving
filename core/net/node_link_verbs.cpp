@@ -170,9 +170,9 @@ struct Endpoint {
     uint32_t mtu = 0;
     uint32_t pad = 0;
     /* this side's receive rings, by ring index (tp8 S5: lane * RAD_PP_N_RINGS + crossing) */
-    uint64_t ring_addr[RAD_PP_MAX_RING_IX] = {};
-    uint32_t ring_rkey[RAD_PP_MAX_RING_IX] = {};
-    uint64_t ring_cap[RAD_PP_MAX_RING_IX] = {};
+    uint64_t ring_addr[kLinkMaxIx] = {};
+    uint32_t ring_rkey[kLinkMaxIx] = {};
+    uint64_t ring_cap[kLinkMaxIx] = {};
 };
 
 constexpr uint64_t kMailboxOff = RAD_PP_RING_HDR - 64;
@@ -185,7 +185,7 @@ public:
 
     int open(const std::string& devname, const std::string& local_ip, int gid_index,
              RadPpRing* const* send, RadPpRing* const* recv, int n_ix, std::string* err) {
-        n_ix_ = std::max<int>(RAD_PP_N_RINGS, std::min<int>(n_ix, RAD_PP_MAX_RING_IX));
+        n_ix_ = std::max<int>(RAD_PP_N_RINGS, std::min<int>(n_ix, kLinkMaxIx));
         Ibv& F = ibv();
         if (!F.load()) { *err = F.err; return RAD_E_UNSUPPORTED; }
         int nd = 0;
@@ -476,7 +476,7 @@ private:
         if (qp_) F.destroy_qp(qp_);
         if (scq_) F.destroy_cq(scq_);
         if (rcq_) F.destroy_cq(rcq_);
-        for (int i = 0; i < RAD_PP_MAX_RING_IX; ++i) {
+        for (int i = 0; i < kLinkMaxIx; ++i) {
             if (smr_[i]) F.dereg_mr(smr_[i]);
             if (rmr_[i]) F.dereg_mr(rmr_[i]);
         }
@@ -494,10 +494,10 @@ private:
     ibv_cq*       scq_ = nullptr;
     ibv_cq*       rcq_ = nullptr;
     ibv_qp*       qp_ = nullptr;
-    ibv_mr*       smr_[RAD_PP_MAX_RING_IX] = {};
-    ibv_mr*       rmr_[RAD_PP_MAX_RING_IX] = {};
-    RadPpRing*    send_[RAD_PP_MAX_RING_IX] = {};
-    RadPpRing*    recv_[RAD_PP_MAX_RING_IX] = {};
+    ibv_mr*       smr_[kLinkMaxIx] = {};
+    ibv_mr*       rmr_[kLinkMaxIx] = {};
+    RadPpRing*    send_[kLinkMaxIx] = {};
+    RadPpRing*    recv_[kLinkMaxIx] = {};
     int           n_ix_ = RAD_PP_N_RINGS;
     int           gidx_ = -1;
     int           mtu_ = 0;

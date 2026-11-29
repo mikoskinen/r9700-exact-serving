@@ -234,6 +234,7 @@ void Engine::kvram_pair_lend_tick() {
 
 int Engine::kvram_slot_agree(int64_t* tokens, int64_t* ix_tokens) {
     if (!pp_link_) return RAD_OK;
+    if (cfg_.pp_chain()) return pp_agree_min(net::kKvramCap, "kvram slot tokens", tokens, "KVRAM slot cache");   /* P3 */
     net::Facts f, theirs;
     f.add("kvram slot tokens", std::to_string(*tokens));
     /* KVIX: the strict class's slot cache beside it (-1 = this node has none); a peer without the key has none */

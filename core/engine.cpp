@@ -3615,7 +3615,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         host_thread_role("step");   /* tp8 loop D156 */
         if (stuck_) stuck_->hold();
         if (gen_) gen_loop();
-        else if (pp_follower()) (void)follower_loop();
+        else if (pp_follower()) (void)(pp_chain() ? chain_loop() : follower_loop());   /* P3: a chain's stage */
         else step_loop();
     });
 

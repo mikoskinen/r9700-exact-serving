@@ -12,6 +12,7 @@
 #include "diag/diag.h"
 #include "util/kernel_list.h"
 #include "place/planner.h"
+#include "rad_pp.h"   /* P3: RAD_PP_MAX_NODES / _HOPS */
 
 #include <nlohmann/json.hpp>
 
@@ -82,6 +83,13 @@ static const Flag g_flags[] = {
                                         "connects to it" },
     { "--pp-cut",             "CUT",    "H,T: the follower's layers [H, T) of a two-node pipeline\n"
                                         "(T alone is 0,T); both nodes give the same cut" },
+    { "--pp-stages",          "STAGES", "P3: a pipeline of 2-4 nodes by stage, stage k = --pp-rank k:\n"
+                                        "'/' between stages, '+' between a stage's layer ranges\n"
+                                        "(lo:hi, hi exclusive, or lo-hi, inclusive), e.g.\n"
+                                        "0-6+35-39/7-13+21-27/14-20+28-34; stage 0 holds the first\n"
+                                        "and the last range; every node gives the same value" },
+    { "--pp-peers",           "PEERS",  "P3: HOST:PORT of every node by rank, comma separated; node\n"
+                                        "b listens on its PORT + a for node a < b" },
     { "--pp-lanes",           "N",      "1-4: the step streams of a two-node pipeline (tp8 S5;\n"
                                         "default 2). A sequence stays in one lane; each lane has one\n"
                                         "step in flight, so both nodes work at once on different\n"
@@ -453,6 +461,85 @@ static bool parse_num(const char* flag, const char* v, double* out) {
     return true;
 }
 
+/* P3 (twelve cards, 26.11.2026): --pp-stages S0/S1/... (Config::pp_hops). Each stage a '+'-list of ranges "lo:hi" (hi
+ * exclusive) or "lo-hi" (hi inclusive); stage k is node rank k. The ranges, sorted by lo, must tile [0, n) without a gap
+ * or an overlap (n = the last range's end; the plugin checks it against the model); ranges of one stage that touch merge;
+ * stage 0 (the leader) holds the first and the last hop and nothing between (it keeps the head, the tail, the sampler);
+ * every other stage holds at least one hop and no two hops in a row (they would be one range). Fills pp_hops,
+ * pp_stages (canonical), pp_cut_h / pp_cut_t (the leader's W(h, t)). */
+static bool pp_stages_parse(const char* v, Config* c, std::string* err) {
+    std::vector<std::vector<std::pair<int, int>>> st(1);
+    const char* p = v;
+    for (;;) {
+        char* e = nullptr;
+        if (*p < '0' || *p > '9') { *err = "a range starts with a layer number"; return false; }
+        const long lo = std::strtol(p, &e, 10);
+        if (e == p || (*e != ':' && *e != '-')) { *err = "a range is lo:hi (hi exclusive) or lo-hi (hi inclusive)"; return false; }
+        const bool incl = *e == '-';
+        p = e + 1;
+        if (*p < '0' || *p > '9') { *err = "a range's end is a layer number"; return false; }
+        const long hi0 = std::strtol(p, &e, 10);
+        p = e;
+        const long hi = incl ? hi0 + 1 : hi0;
+        if (lo < 0 || hi <= lo || hi > 4096) { *err = fmt("the range %ld..%ld is empty or out of bounds", lo, hi); return false; }
+        st.back().emplace_back((int)lo, (int)hi);
+        if (*p == '+') { ++p; continue; }
+        if (*p == '/') { ++p; st.emplace_back(); continue; }
+        if (*p == '\0') break;
+        *err = fmt("unexpected '%c' (stages are separated by '/', a stage's ranges by '+')", *p);
+        return false;
+    }
+    const int nst = (int)st.size();
+    if (nst < 2 || nst > RAD_PP_MAX_NODES) { *err = fmt("%d stage(s): a pipeline has 2..%d", nst, RAD_PP_MAX_NODES); return false; }
+    std::vector<Config::PpHop> h;
+    for (int k = 0; k < nst; ++k) {
+        if (st[(size_t)k].empty()) { *err = fmt("stage %d holds no range", k); return false; }
+        for (const auto& r : st[(size_t)k]) h.push_back(Config::PpHop{ k, r.first, r.second });
+    }
+    std::sort(h.begin(), h.end(), [](const Config::PpHop& a, const Config::PpHop& b) { return a.lo < b.lo; });
+    std::vector<Config::PpHop> m;
+    for (const Config::PpHop& x : h) {
+        if (m.empty()) {
+            if (x.lo != 0) { *err = fmt("no stage holds layer 0 (the first range starts at %d)", x.lo); return false; }
+            m.push_back(x);
+            continue;
+        }
+        if (x.lo < m.back().hi) { *err = fmt("layers %d..%d are held twice", x.lo, std::min(x.hi, m.back().hi) - 1); return false; }
+        if (x.lo > m.back().hi) { *err = fmt("no stage holds layers %d..%d", m.back().hi, x.lo - 1); return false; }
+        if (x.node == m.back().node) { m.back().hi = x.hi; continue; }   /* touching ranges of one stage: one hop */
+        m.push_back(x);
+    }
+    if ((int)m.size() > RAD_PP_MAX_HOPS) { *err = fmt("%zu hops, at most %d", m.size(), RAD_PP_MAX_HOPS); return false; }
+    if (m.size() < 3 || m.front().node != 0 || m.back().node != 0) {
+        *err = "stage 0 (the leader) must hold the first range (from layer 0) and the last one (the head's layers), with "
+               "the other stages between";
+        return false;
+    }
+    for (size_t j = 1; j + 1 < m.size(); ++j)
+        if (m[j].node == 0) {
+            *err = fmt("stage 0 (the leader) holds layers %d..%d between other stages' ranges: it holds only the first and the "
+                       "last range", m[j].lo, m[j].hi - 1);
+            return false;
+        }
+    for (int k = 1; k < nst; ++k) {
+        bool any = false;
+        for (const auto& x : m) any = any || x.node == k;
+        if (!any) { *err = fmt("stage %d holds no hop", k); return false; }
+    }
+    std::string canon;
+    for (int k = 0; k < nst; ++k) {
+        std::string s;
+        for (const auto& x : m)
+            if (x.node == k) s += fmt("%s%d:%d", s.empty() ? "" : "+", x.lo, x.hi);
+        canon += (k ? "/" : "") + s;
+    }
+    c->pp_hops = std::move(m);
+    c->pp_stages = canon;
+    c->pp_cut_h = c->pp_hops.front().hi;
+    c->pp_cut_t = c->pp_hops.back().lo;
+    return true;
+}
+
 static bool parse_int(const char* flag, const char* v, int64_t lo, int64_t hi, int64_t* out) {
     char* end = nullptr;
     errno = 0;
@@ -547,6 +634,7 @@ int config_parse(int argc, char** argv, Config* c) {
         if (i + 1 >= argc) { RAD_ERR("%s needs an argument", argv[i]); return nullptr; }
         return argv[++i];
     };
+    bool pp_stages_given = false, pp_cut_given = false;   /* review F12: not both */
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -594,8 +682,53 @@ int config_parse(int argc, char** argv, Config* c) {
             else { RAD_ERR("--p2p takes auto, on or off, not '%s'", v); return RAD_E_INVAL; }
         }
         else if (S("--tp-wire-min-kb"))        { if (!num(0, INT64_MAX, &c->tp_wire_min_kb)) return RAD_E_INVAL; }
-        else if (S("--pp-nodes"))              { if (!num(1, 2, &c->pp_nodes)) return RAD_E_INVAL; }
-        else if (S("--pp-rank"))               { if (!num(0, 1, &c->pp_rank)) return RAD_E_INVAL; }
+        else if (S("--pp-nodes"))              { if (!num(1, RAD_PP_MAX_NODES, &c->pp_nodes)) return RAD_E_INVAL; }   /* P3: was 1..2 */
+        else if (S("--pp-rank"))               { if (!num(0, RAD_PP_MAX_NODES - 1, &c->pp_rank)) return RAD_E_INVAL; }
+        else if (S("--pp-stages")) {   /* P3 (twelve cards): stages of layer ranges, '/' between stages, '+' between ranges */
+            if (!(v = need(i))) return RAD_E_INVAL;
+            std::string err;
+            if (!pp_stages_parse(v, c, &err)) {
+                RAD_ERR("--pp-stages '%s': %s (e.g. 0-6+35-39/7-13+21-27/14-20+28-34)", v, err.c_str());
+                return RAD_E_INVAL;
+            }
+            if (pp_cut_given) {   /* review F12: the two forms name the cut twice */
+                RAD_ERR("--pp-stages and --pp-cut both given: a chain's cut comes from its stages; give one of them");
+                return RAD_E_INVAL;
+            }
+            pp_stages_given = true;
+        }
+        else if (S("--pp-peers")) {   /* P3: H0:P0,H1:P1,... by rank */
+            if (!(v = need(i))) return RAD_E_INVAL;
+            std::vector<std::string> hs;
+            std::vector<int> ps;
+            std::string s = v;
+            size_t at = 0;
+            while (at <= s.size()) {
+                size_t cm = s.find(',', at);
+                if (cm == std::string::npos) cm = s.size();
+                std::string e = s.substr(at, cm - at);
+                const size_t col = e.rfind(':');
+                const size_t rb = e.rfind(']');
+                if (e.empty() || col == std::string::npos || (rb != std::string::npos && col < rb)) {
+                    RAD_ERR("--pp-peers takes HOST:PORT,HOST:PORT,... (one a node, by rank), not '%s'", v);
+                    return RAD_E_INVAL;
+                }
+                int64_t pn = 0;
+                if (!parse_int(a.c_str(), e.c_str() + col + 1, 1, 65535 - RAD_PP_MAX_NODES, &pn)) return RAD_E_INVAL;
+                std::string h = e.substr(0, col);
+                if (h.size() > 2 && h.front() == '[' && h.back() == ']') h = h.substr(1, h.size() - 2);
+                if (h.empty()) { RAD_ERR("--pp-peers: an entry without a host in '%s'", v); return RAD_E_INVAL; }
+                hs.push_back(h);
+                ps.push_back((int)pn);
+                at = cm + 1;
+            }
+            if (hs.size() < 2 || hs.size() > (size_t)RAD_PP_MAX_NODES) {
+                RAD_ERR("--pp-peers names %zu node(s): a pipeline has 2..%d", hs.size(), RAD_PP_MAX_NODES);
+                return RAD_E_INVAL;
+            }
+            c->pp_peers = std::move(hs);
+            c->pp_peer_ports = std::move(ps);
+        }
         else if (S("--pp-peer")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             std::string h = v;
@@ -626,6 +759,11 @@ int config_parse(int argc, char** argv, Config* c) {
                 return RAD_E_INVAL;
             }
             if (h < 0 || t <= h) { RAD_ERR("--pp-cut takes H,T with 0 <= H < T, not '%s'", v); return RAD_E_INVAL; }
+            if (pp_stages_given) {   /* review F12: --pp-cut after --pp-stages would silently move the leader's cut */
+                RAD_ERR("--pp-stages and --pp-cut both given: a chain's cut comes from its stages; give one of them");
+                return RAD_E_INVAL;
+            }
+            pp_cut_given = true;
             c->pp_cut_h = h;
             c->pp_cut_t = t;
         }
@@ -1436,19 +1574,30 @@ const ShowRow kShow[] = {
     { "--p2p",                [](const Config& c) {
           return std::string(c.p2p == RAD_P2P_ON ? "on" : c.p2p == RAD_P2P_OFF ? "off" : "auto"); } },
     { "--pp-nodes",           [](const Config& c) {
-          return c.pp_nodes == 2 ? std::string("2 (a two-node pipeline)") : std::string("1 (one machine)"); } },
+          return c.pp_nodes == 2 ? std::string("2 (a two-node pipeline)")
+               : c.pp_nodes > 2  ? fmt("%d (a %d-node pipeline)", c.pp_nodes, c.pp_nodes) : std::string("1 (one machine)"); } },
     { "--pp-rank",            [](const Config& c) {
-          return c.pp_nodes == 2 ? std::string(c.pp_rank == 0 ? "0 (the leader)" : "1 (the follower)")
+          return c.pp_nodes == 2 && !c.pp_chain() ? std::string(c.pp_rank == 0 ? "0 (the leader)" : "1 (the follower)")
+               : c.pp_nodes >= 2 ? fmt("%d (%s)", c.pp_rank, c.pp_rank == 0 ? "the leader" : "a follower stage")
                                  : std::string("n/a"); } },
+    { "--pp-stages",          [](const Config& c) {   /* P3: compared at the rendezvous: every node gives the same */
+          return c.pp_chain() ? c.pp_stages : std::string("none"); } },
+    { "--pp-peers",           [](const Config& c) {   /* P3: each node's own (how it reaches the others) */
+          std::string s;
+          for (size_t i = 0; i < c.pp_peers.size(); ++i)
+              s += fmt("%s%s:%d", i ? "," : "", c.pp_peers[i].c_str(), i < c.pp_peer_ports.size() ? c.pp_peer_ports[i] : 0);
+          return s.empty() ? std::string("none") : s; } },
     { "--pp-peer",            [](const Config& c) {
           return c.pp_peer.empty() ? std::string("none") : c.pp_peer + ":" + std::to_string(c.pp_port); } },
     { "--pp-cut",             [](const Config& c) {
-          return c.pp_cut_t > 0 ? fmt("%d,%d (the follower's layers [%d, %d))", c.pp_cut_h, c.pp_cut_t,
+          return c.pp_chain() ? fmt("%d,%d (the leader's head [0, %d) and tail from %d, by --pp-stages)", c.pp_cut_h, c.pp_cut_t,
+                                    c.pp_cut_h, c.pp_cut_t)
+               : c.pp_cut_t > 0 ? fmt("%d,%d (the follower's layers [%d, %d))", c.pp_cut_h, c.pp_cut_t,
                                       c.pp_cut_h, c.pp_cut_t)
                                 : std::string("none"); } },
     { "--pp-lanes",           [](const Config& c) {
           /* the lanes in force, not how they were given: the rendezvous compares this row */
-          return c.pp_nodes == 2 ? fmt("%d", c.pp_lanes_now()) : std::string("n/a"); } },
+          return c.pp_nodes >= 2 ? fmt("%d", c.pp_lanes_now()) : std::string("n/a"); } },
     { "--node-link",          [](const Config& c) { return std::string(c.node_link ? "verbs" : "tcp"); } },
     { "--max-num-batched-tokens", [](const Config& c) { return num(c.max_tok); } },
     { "--busy-prefill-chunk", [](const Config& c) {

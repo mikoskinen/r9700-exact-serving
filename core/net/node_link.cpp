@@ -406,6 +406,7 @@ NodeLink::NodeLink(int fd, const LinkOpts& o) : fd_(fd), o_(o) {
 
 NodeLink::~NodeLink() {
     stopping_.store(true, std::memory_order_release);
+    fq_join();
     if (dp_) dp_->stop();
     if (fd_ >= 0) (void)shutdown(fd_, SHUT_RDWR);
     q_cv_.notify_all();
@@ -420,8 +421,8 @@ void NodeLink::attach(RadPpRing* const send[RAD_PP_N_RINGS], RadPpRing* const re
 }
 
 void NodeLink::attach_n(RadPpRing* const* send, RadPpRing* const* recv, int n) {
-    n_ix_ = std::max((int)RAD_PP_N_RINGS, std::min(n, (int)RAD_PP_MAX_RING_IX));
-    for (int i = 0; i < RAD_PP_MAX_RING_IX; ++i) {
+    n_ix_ = std::max((int)RAD_PP_N_RINGS, std::min(n, (int)kLinkMaxIx));
+    for (int i = 0; i < kLinkMaxIx; ++i) {
         send_[i] = send && i < n ? send[i] : nullptr;
         recv_[i] = recv && i < n ? recv[i] : nullptr;
         sent_[i] = send_[i] ? send_[i]->ready : 0;
@@ -436,7 +437,7 @@ void NodeLink::start() {
     rx_ = std::thread([this] { rx_loop(); });
     hb_ = std::thread([this] { hb_loop(); });
     bool any = false;
-    for (int i = 0; i < RAD_PP_MAX_RING_IX; ++i) any = any || send_[i];
+    for (int i = 0; i < kLinkMaxIx; ++i) any = any || send_[i];
     if (any) proxy_ = std::thread([this] { proxy_loop(); });
 }
 
@@ -457,7 +458,7 @@ void NodeLink::fail(const std::string& why, bool from_peer) {
         why_ = why;
     }
     down_.store(true, std::memory_order_release);
-    for (int i = 0; i < RAD_PP_MAX_RING_IX; ++i) {
+    for (int i = 0; i < kLinkMaxIx; ++i) {
         if (send_[i]) __atomic_store_n(&send_[i]->abort, 1ull, __ATOMIC_RELEASE);
         if (recv_[i]) __atomic_store_n(&recv_[i]->abort, 1ull, __ATOMIC_RELEASE);
     }
@@ -469,12 +470,30 @@ void NodeLink::fail(const std::string& why, bool from_peer) {
     if (fd_ >= 0) (void)shutdown(fd_, SHUT_RDWR);
     if (dp_) dp_->stop();
     q_cv_.notify_all();
+    fq_cv_.notify_all();   /* P3 round 2: a caller waiting on a full fan-out queue gives up */
+    /* P3: the node's other links go down with it (each tells its peer), so every stage of a chain stops; a peer's clean stop
+     * (kBye) stops them cleanly too (a kBye to their peers, the node's loop sees a clean stop on whichever link it reads) */
+    const bool clean = peer_bye_.load(std::memory_order_acquire) || stopping_.load(std::memory_order_acquire);
+    for (NodeLink* g : group_) {
+        if (clean) g->stop_from_group("another link of this node closed: " + why);
+        else       g->fail("another link of this node went down: " + why, false);
+    }
     if (stopping_.load(std::memory_order_acquire)) return;
     if (peer_bye_.load(std::memory_order_acquire)) RAD_INFO("node link: closed: %s", why.c_str());
     else                                           RAD_ERR("node link: down: %s", why.c_str());
 }
 
+/* P3: a group link's clean stop: this node stops because another of its links' peer stopped cleanly */
+void NodeLink::stop_from_group(const std::string& why) {
+    if (!alive()) return;
+    if (fd_ >= 0 && !stopping_.load(std::memory_order_acquire)) write_bounded(kBye, why, 200, 500);
+    peer_bye_.store(true, std::memory_order_release);
+    fail(why, true);
+}
+
 void NodeLink::close(const char* reason) {
+    /* P3 round 2: the fan-out copies already queued go out before the kBye (the writer drains its queue, then stops) */
+    fq_join();
     if (!stopping_.exchange(true)) {
         /* Robustness 1(d): the kBye never waits behind a stuck writer: the socket is taken if free
          * within 200 ms and the frame written within 500 ms, else the peer sees the close. */
@@ -484,7 +503,7 @@ void NodeLink::close(const char* reason) {
             if (why_.empty()) why_ = reason;
         }
         down_.store(true, std::memory_order_release);
-        for (int i = 0; i < RAD_PP_MAX_RING_IX; ++i) {
+        for (int i = 0; i < kLinkMaxIx; ++i) {
             if (send_[i]) __atomic_store_n(&send_[i]->abort, 1ull, __ATOMIC_RELEASE);
             if (recv_[i]) __atomic_store_n(&recv_[i]->abort, 1ull, __ATOMIC_RELEASE);
         }
@@ -616,12 +635,93 @@ int NodeLink::send(uint16_t kind, uint64_t seq, uint64_t aux, const void* p, int
 int NodeLink::send2(uint16_t kind, uint64_t seq, uint64_t aux, const void* a, int64_t na,
                     const void* b, int64_t nb) {
     if (!alive()) return RAD_E_IO;
+    /* review F11: two senders (the step loop's frames, an HTTP thread's switch ask) reach every stage in one order */
+    std::unique_lock<std::mutex> fl(fan_mu_, std::defer_lock);
+    if (!fan_.empty()) fl.lock();
     WireHdr h{};
     h.kind = kind;
     h.seq = seq;
     h.aux = aux;
     h.flags = kFlagCrc;
-    return write_frame(h, a, na, b, nb);
+    int st = write_frame(h, a, na, b, nb);
+    /* P3: the same frame on every fan-out link (a chain's leader to each follower stage); P3 round 2: through the link's writer
+     * thread when it is async */
+    for (NodeLink* f : fan_) {
+        if (st < 0) break;
+        if (f->fan_async_) {
+            st = f->fan_enqueue(kind, seq, aux, a, na, b, nb);
+            continue;
+        }
+        WireHdr g{};
+        g.kind = kind;
+        g.seq = seq;
+        g.aux = aux;
+        g.flags = kFlagCrc;
+        if (!f->alive()) { st = RAD_E_IO; break; }
+        st = f->write_frame(g, a, na, b, nb);
+    }
+    return st;
+}
+
+int NodeLink::fan_enqueue(uint16_t kind, uint64_t seq, uint64_t aux, const void* a, int64_t na, const void* b, int64_t nb) {
+    if (!alive()) return RAD_E_IO;
+    FanFrame f{ kind, seq, aux, {} };
+    f.body.resize((size_t)(na + nb));
+    if (na > 0) std::memcpy(f.body.data(), a, (size_t)na);
+    if (nb > 0) std::memcpy(f.body.data() + na, b, (size_t)nb);
+    constexpr int64_t kCap = (int64_t)64 << 20;
+    /* review round 2 R2-G: and a few lane steps' frames (a step frame + its drafter builds a lane step): a stalled stage holds the
+     * leader back within a few steps, not 64 MiB of frames */
+    constexpr size_t kCapFrames = 48;
+    std::unique_lock<std::mutex> lk(fq_mu_);
+    if (!fq_thr_.joinable()) fq_thr_ = std::thread([this] { fq_loop(); });
+    /* a queue past the cap: the caller waits for the writer (or the link going down) */
+    fq_cv_.wait(lk, [&] { return (fq_bytes_ < kCap && fq_.size() < kCapFrames) || fq_stop_ || !alive(); });
+    if (fq_stop_ || !alive()) return RAD_E_IO;
+    fq_bytes_ += (int64_t)f.body.size();
+    if (fq_bytes_ > fq_peak_.load(std::memory_order_relaxed)) fq_peak_.store(fq_bytes_, std::memory_order_relaxed);
+    fq_.push_back(std::move(f));
+    lk.unlock();
+    fq_cv_.notify_all();
+    return RAD_OK;
+}
+
+void NodeLink::fq_loop() {
+    for (;;) {
+        FanFrame f;
+        {
+            std::unique_lock<std::mutex> lk(fq_mu_);
+            fq_cv_.wait(lk, [&] { return !fq_.empty() || fq_stop_; });
+            if (fq_.empty()) return;
+            f = std::move(fq_.front());
+            fq_.pop_front();
+        }
+        WireHdr h{};
+        h.kind = f.kind;
+        h.seq = f.seq;
+        h.aux = f.aux;
+        h.flags = kFlagCrc;
+        const int st = alive() ? write_frame(h, f.body.data(), (int64_t)f.body.size(), nullptr, 0) : RAD_E_IO;
+        {
+            std::lock_guard<std::mutex> lk(fq_mu_);
+            fq_bytes_ -= (int64_t)f.body.size();
+            if (st < 0) {   /* the link is down (write_frame or fail said why): drop the rest */
+                for (const FanFrame& x : fq_) fq_bytes_ -= (int64_t)x.body.size();
+                fq_.clear();
+            }
+        }
+        fq_cv_.notify_all();
+        if (st >= 0) fq_frames_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void NodeLink::fq_join() {
+    {
+        std::lock_guard<std::mutex> lk(fq_mu_);
+        fq_stop_ = true;
+    }
+    fq_cv_.notify_all();
+    if (fq_thr_.joinable()) fq_thr_.join();
 }
 
 int NodeLink::send_data(int id, RadPpRing* r) {
@@ -885,6 +985,12 @@ void NodeLink::proxy_loop() {
         for (int id = 0; id < n_ix_; ++id) {
             RadPpRing* r = send_[id];
             if (!r) continue;
+            if (shared_[id]) {
+                const int st = shared_turn(id, r);
+                if (st < 0) return;
+                moved = moved || st > 0;
+                continue;
+            }
             const uint64_t rd = __atomic_load_n(&r->ready, __ATOMIC_ACQUIRE);
             if (rd == sent_[id]) continue;
             if (rd != sent_[id] + 1) {
@@ -920,6 +1026,49 @@ void NodeLink::proxy_loop() {
         }
         fn4::slack_sleep_us(o_.poll_us, fn4::kSlackLinkSend);   /* tp8 loop D63: under host_slack's timer slack */
     }
+}
+
+int NodeLink::shared_turn(int id, RadPpRing* r) {
+    if (inflight_[id]) {
+        /* the payload in flight is sent_[id] + 1: the ring is free once every reader of the peer took it */
+        const uint64_t want = sent_[id] + 1;
+        const uint64_t nr = std::min<uint64_t>(r->n_ranks, RAD_PP_MAX_RANKS);
+        for (uint64_t k = 0; k < nr; ++k)
+            if (__atomic_load_n(&r->taken[k], __ATOMIC_ACQUIRE) < want) return 0;
+        sent_[id] = want;
+        inflight_[id] = false;
+        __atomic_store_n(&r->sent, want, __ATOMIC_RELEASE);
+        return 1;
+    }
+    const uint64_t rd = __atomic_load_n(&r->ready, __ATOMIC_ACQUIRE);
+    if (rd == sent_[id]) return 0;
+    if (rd != sent_[id] + 1) {
+        fail(fmt("crossing %d: stage_send published payload %llu after %llu without the link freeing the one between (one slot a "
+                 "shared ring)", id, (unsigned long long)rd, (unsigned long long)sent_[id]));
+        return RAD_E_IO;
+    }
+    for (int k = 0; k < n_ix_; ++k)
+        for (RadPpRing* q : { send_[k], recv_[k] })
+            if (q && __atomic_load_n(&q->abort, __ATOMIC_ACQUIRE)) {
+                fail(fmt("crossing %d's stage op gave up (abort word %llu: 3 a deadline, 4 a payload of another step, 5 a stale "
+                         "payload): payload %llu of shared crossing %d is not published", k, (unsigned long long)q->abort,
+                         (unsigned long long)rd, id));
+                return RAD_E_IO;
+            }
+    if (r->bytes > r->cap) {
+        fail(fmt("crossing %d: stage_send published %llu bytes in a shared ring of %llu", id, (unsigned long long)r->bytes,
+                 (unsigned long long)r->cap));
+        return RAD_E_FULL;
+    }
+    /* the header's rows / bytes / parts are stage_send's (one memory): the payload is the reader's from here */
+    __atomic_store_n(&r->landed, rd, __ATOMIC_RELEASE);
+    inflight_[id] = true;
+    {
+        std::lock_guard<std::mutex> sl(st_mu_);
+        ++st_.data_out;
+        st_.bytes_out += r->bytes;
+    }
+    return 1;
 }
 
 void NodeLink::hb_loop() {
